@@ -125,7 +125,7 @@
          (r-su (gate-run root no-lean-env runner lib-dir script (list "--suite" "wire-checked")))
          (r-un (gate-run root no-lean-env runner lib-dir script (list "--suite" "no-such-suite")))
          (f1 (chk (fx= (at r-st 0) 0) "check-lean-extraction --self-test passes (zero lean in PATH)" fails))
-         (f2 (chk (fx= (at r-cm 0) 0) "check-lean-extraction --check-manifest passes (136 checks)" f1))
+         (f2 (chk (fx= (at r-cm 0) 0) "check-lean-extraction --check-manifest passes (138 checks)" f1))
          (f3 (chk (and (fx= (at r-js 0) 0) (s/starts-with (s/trim (at r-js 1)) "[{"))
                "check-lean-extraction --list --json emits JSON array" f2))
          (f4 (chk (and (fx= (at r-j0 0) 2) (fx= (at r-mx 0) 2) (fx= (at r-inj 0) 2)
@@ -2191,7 +2191,7 @@
         (cons (vec g (list runner "--lib-dir" lib-dir self-sc "--group" g "--td" (sh/path-join base-td g))
                    envp root 600) acc)))))
 
-;; Run independent worktree fixture groups 3-way parallel under parent-owned sh/with-temp-dir cleanup.
+;; Run independent fixture groups with at most three workers, honoring tighter pool caps.
 (def- run-tamper-checks ((root str) (runner str) (no-lean-path str) (fails i64))
   -> i64 (!io !fs !fs-ro !exec !actors !try)
   (let* ((self-sc (sh/path-join root "tests/tooling/test_lean_extraction_gate.aln"))
@@ -2201,7 +2201,9 @@
     (sh/with-temp-dir "alien-lean-gate-"
       (lambda (base-td)
         (let* ((specs (build-group-specs grps runner lib-dir self-sc base-td envp root nil))
-               (res (sh/run-parallel 3 specs)))
+               (cap (sh/getenv "ALIEN_POOL_MAX_WORKERS"))
+               (jobs (cond ((equal cap "1") 1) ((equal cap "2") 2) (t 3)))
+               (res (sh/run-parallel jobs specs)))
           (collect-group-results res fails))))))
 
 ;; Parse optional `--td <dir>` argument following `--group <g>`.

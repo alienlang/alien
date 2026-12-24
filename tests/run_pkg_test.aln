@@ -336,6 +336,10 @@
 ;;;   tiff_checked tiff_checked TIFF 6.0 & EXIF IFD cycle-free hardened validator and canonical baseline LE encoder
 ;;;         (--strict-types --caps none, -O2 --fail-on-opt-fallback, AArch64 -O2 under qemu-aarch64,
 ;;;         and Wasm32 compact).
+;;;   parquet_checked parquet_checked Apache Parquet (PAR1) File Footer + Thrift TCompactProtocol
+;;;         FileMetaData + PageHeader (v1/v2) validator and canonical minimal Parquet 1.0
+;;;         encoder (--strict-types --caps none, -O2 --fail-on-opt-fallback, AArch64 -O2 under
+;;;         qemu-aarch64, and Wasm32 compact).
 ;;;   jpeg_checked jpeg_checked ITU-T T.81 JPEG anti-CVE marker/frame/DQT/DHT/SOS/DRI/RST validator and
 ;;;         checked 1x1 baseline encoder (--strict-types --caps none, -O2 --fail-on-opt-fallback,
 ;;;         AArch64 -O2 under qemu-aarch64, and Wasm32 compact; also run under jpeg and all without duplication).
@@ -4805,6 +4809,7 @@
     (sec "brotli_checked" '((rat run-checked-codec "brotli_checked" "tests/brotli_checked_test.aln" "BROTLI_CHECKED_OK ALL_TESTS_PASSED")))
     ;; Section tiff_checked: checked TIFF 6.0 & EXIF IFD cycle-free hardened codec conformance on x86-64, AArch64, and Wasm32 compact.
     (sec "tiff_checked" '((rat run-checked-codec "tiff_checked" "tests/tiff_checked_test.aln" "TIFF_CHECKED_OK ALL_TESTS_PASSED")))
+    (sec "parquet_checked" '((rat run-checked-codec "parquet_checked" "tests/parquet_checked_test.aln" "PARQUET_CHECKED_OK ALL_TESTS_PASSED")))
     ;; Section peg: zero-caps strict compiles of text.peg_syntax/text.peg_vm/text.peg, deterministic self-hosting/JSON-oracle/LR suite,
     ;; and crafted hostile + 80,000-mutant grammar/input fuzz suite across all modes and AArch64.
     (sec "peg" '((rat run-pdf-compiles ("text.peg_syntax" "text.peg_vm" "text.peg"))
@@ -5254,7 +5259,7 @@
     "image" "gif" "gif_checked" "webp" "webp_checked" "media" "sqlite" "git" "flatbuffers" "arrow"
     "pdf" "fft" "linalg" "autodiff" "ann" "stats" "trees" "binfmt" "bpe" "audio"
     "tsdb" "search" "xlsx" "raster" "x509" "automata" "raft" "ropecrdt" "tls13" "http2"
-    "jwt" "ssh_checked" "elf_checked" "pe_checked" "macho_checked" "ogg_checked" "mp4_checked" "pcap_checked" "net_pkt_checked" "rtp_rtcp_checked" "brotli_checked" "tiff_checked" "jpeg_checked" "peg"
+    "jwt" "ssh_checked" "elf_checked" "pe_checked" "macho_checked" "ogg_checked" "mp4_checked" "pcap_checked" "net_pkt_checked" "rtp_rtcp_checked" "brotli_checked" "tiff_checked" "parquet_checked" "jpeg_checked" "peg"
     "scicomp" "vision" "pathfind" "cas" "dsp" "html5" "jsonschema" "datalog" "vector" "textidx"
     "audio_rt" "cose_checked" "multipart_checked" "tar_checked" "zip_checked" "wav_checked" "bmp_checked" "zstd_checked" "flac_checked" "ttf_checked"
     "snappy_checked" "sqlite_checked" "stack_depth"))
@@ -5302,7 +5307,7 @@
     "linalg" "autodiff" "ann" "stats" "textidx" "trees" "binfmt" "stack_depth" "bpe" "audio"
     "tsdb" "search" "xlsx" "raster" "x509" "gif" "media" "automata" "raft" "cryptoproto"
     "ropecrdt" "tls13" "http2" "jwt" "ssh_checked" "elf_checked" "pe_checked" "macho_checked" "ogg_checked" "mp4_checked"
-    "pcap_checked" "net_pkt_checked" "rtp_rtcp_checked" "brotli_checked" "tiff_checked" "peg" "scicomp" "vision" "pathfind" "cas" "dsp" "html5" "jsonschema" "datalog"
+    "pcap_checked" "net_pkt_checked" "rtp_rtcp_checked" "brotli_checked" "tiff_checked" "parquet_checked" "peg" "scicomp" "vision" "pathfind" "cas" "dsp" "html5" "jsonschema" "datalog"
     "vector" "audio_rt" "cose_checked" "multipart_checked" "tar_checked" "zip_checked" "bmp_checked"))
 
 ;; Expand "all" into every unique section name, deduplicating repeated names in deterministic order.

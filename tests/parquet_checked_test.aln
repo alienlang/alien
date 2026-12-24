@@ -1,0 +1,977 @@
+;;; Comprehensive test suite for `lib/parquet_checked.aln`:
+;;;   - Sibling interop: lib/data/parquet_write -> parquet_checked AND parquet_checked -> lib/data/parquet_meta
+;;;   - Every error code 0 and -1..-12 + parquet-err-msg
+;;;   - All policy flags 0..31 (FORBID-ENCRYPTED, FORBID-UNKNOWN-CODEC,
+;;;     REQUIRE-UNCOMPRESSED, REQUIRE-ROW-GROUPS, VALIDATE-DATA-PAGES)
+;;;   - Thrift TCompactProtocol varint/zigzag/list/map/struct/depth-8-vs-9 edge cases
+;;;   - Standalone PageHeader v1 / Dictionary / Index / v2 validator
+;;;   - Decompression bomb (-11), MAX_FIXNUM caps, 0..9 short-meta clearing
+;;;   - Non-zero wp + non-zero pay_off 0xAA-canary encoder roundtrip + golden-byte check
+;;;   - Steady-state zero-alloc encode/validate/page-header reuse probe (GC64K safe)
+(import parquet_checked :as pq)
+(import data.parquet_meta :as pm)
+(import data.parquet_write :as pw)
+(import result :as res)
+
+;; Convert an ASCII/binary string into a freshly allocated !u8-vec.
+(def- str-to-u8 ((s str)) -> !u8-vec
+  (let* ((n (len s)) ((b !u8-vec) (u8-vec-make n 0)))
+    (str-to-u8-loop s b (- n 1))))
+
+;; Copy bytes [0..i] of s into mutable byte vector b.
+(def- str-to-u8-loop ((s str) (b !u8-vec) (i i64)) -> !u8-vec
+  (if (< i 0) b (str-to-u8-loop s (u8-vec-set b i (byte s i)) (- i 1))))
+
+;; True iff every slot in v[i..n) equals want.
+(def- all-i64-eq? ((v &i64-vec) (i i64) (n i64) (want i64)) -> bool
+  (cond ((>= i n) t) ((not (= (i64-vec-ref v i) want)) nil)
+        (t (all-i64-eq? v (+ i 1) n want))))
+
+;; True iff every byte in v[i..end) equals want.
+(def- all-u8-eq? ((v &u8-vec) (i i64) (end i64) (want i64)) -> bool
+  (cond ((>= i end) t) ((not (= (u8-vec-ref v i) want)) nil)
+        (t (all-u8-eq? v (+ i 1) end want))))
+
+;; Write a 32-bit little-endian unsigned integer into b at offset p.
+(def- put-le32 ((b !u8-vec) (p i64) (v i64)) -> !u8-vec
+  (u8-vec-set (u8-vec-set (u8-vec-set (u8-vec-set b p (mod v 256))
+                                      (+ p 1) (mod (/ v 256) 256))
+                          (+ p 2) (mod (/ v 65536) 256))
+              (+ p 3) (mod (/ v 16777216) 256)))
+
+;; Write a list of byte values into b starting at offset p.
+(def- put-bytes ((b !u8-vec) (p i64) (xs (list i64))) -> !u8-vec
+  (if (null xs) b (put-bytes (u8-vec-set b p (car xs)) (+ p 1) (cdr xs))))
+
+;; Wrap raw data bytes (may be empty) and raw FileMetaData Thrift bytes in PAR1..footer_len..PAR1.
+(def- wrap-par1 ((data (list i64)) (fmd (list i64))) -> !u8-vec
+  (let* ((dn (length data)) (fn (length fmd)) (tot (+ 12 (+ dn fn)))
+         ((b !u8-vec) (u8-vec-make tot 0))
+         ((b !u8-vec) (put-bytes b 0 (list 80 65 82 49)))
+         ((b !u8-vec) (put-bytes b 4 data))
+         ((b !u8-vec) (put-bytes b (+ 4 dn) fmd))
+         ((b !u8-vec) (put-le32 b (+ 4 (+ dn fn)) fn)))
+    (put-bytes b (+ 8 (+ dn fn)) (list 80 65 82 49))))
+
+;; Build a minimal valid FileMetaData with 0 row groups (version=1, 1 schema elem "r", num_rows=0, row_groups=[]).
+(def- fmd-empty-rg () -> (list i64)
+  (list 21 2 25 28 72 1 114 0 22 0 25 12 0))
+
+;; PyArrow 27.0.0 reads this complete 91-byte file as one binary column c = [b'AAAA'].
+;; Pin the whole wire image independently of the validator and the size calculator.
+(def- pyarrow-vector? () -> bool
+  (let* ((wire (list 80 65 82 49 21 0 21 16 21 16 44 21 2 21 0 21 6 21 6 0 0 4 0 0 0 65 65 65 65
+                     21 2 25 44 72 1 115 21 2 0 21 12 37 0 24 1 99 0 22 2 25 28 25 28 38 8 28 21
+                     12 25 21 0 25 24 1 99 21 0 22 2 22 50 22 50 38 8 0 0 22 50 22 2 0 0 54 0 0 0 80 65 82 49))
+         ((actual !u8-vec) (pq/parquet-encode-min (u8-vec-make 4 65) 0 4))
+         (n (u8-vec-len actual)))
+    (and (= n (length wire))
+         (equal (bytes-from-tvec actual 0 n) (bytes-from-tvec (put-bytes (u8-vec-make n 0) 0 wire) 0 n)))))
+
+;; 1. Encoder + Canaries + Golden Bytes + Sibling parquet_meta/parquet_write Interop
+(def- test-encoder-and-interop () -> i64
+  (let* (((src !u8-vec) (u8-vec-make 24 0))
+         ((src !u8-vec) (put-bytes src 5 (list 17 34 51 68 85 102)))
+         ;; Non-zero wp=19, non-zero pay_off=5, pay_len=6 inside 0xAA-filled 200 B dst
+         (sz6 (pq/parquet-encode-min-size 6))
+         ((dst !u8-vec) (u8-vec-make 200 170))
+         ((dst !u8-vec) (pq/parquet-encode-min-into src 5 6 dst 19))
+         ;; Validate encoded slice with ALL flags (31)
+         ((meta !i64-vec) (pq/parquet-meta-new))
+         ((meta !i64-vec) (pq/parquet-validate-into dst 19 sz6 31 4096 16 16 16 65536 meta))
+         ;; Also test 200 B payload (2-byte varint for pay_len*2=400 and chunk_sz*2)
+         ((big-src !u8-vec) (u8-vec-make 210 90))
+         ((big-enc !u8-vec) (pq/parquet-encode-min big-src 3 200))
+         (big-rc (pq/parquet-validate big-enc 0 (u8-vec-len big-enc) 31 4096 16 16 16 65536))
+         ;; Empty BYTE_ARRAY still contains a four-byte length.
+         ((empty-enc !u8-vec) (pq/parquet-encode-min src 0 0))
+         ;; Sibling interop 1: lib/parquet_meta reads our parquet-encode-min output!
+         (pm-res (pm/open (bytes-from-tvec (pq/parquet-encode-min src 5 6) 0 sz6)))
+         (pm-ok (match pm-res
+                  ((res/Ok f) (and (= (pm/file-version f) 1) (= (pm/file-count f) 1)
+                                   (= (len (pm/file-leaves f)) 1) (= (len (pm/file-groups f)) 1)))
+                  (_ nil)))
+         ;; Sibling interop 2: lib/parquet_write produces real multi-col Parquet (UNCOMPRESSED & SNAPPY)
+         (c1 (pw/int32-column "id" (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-make 3 0) 0 10) 1 20) 2 30) nil))
+         (c2 (pw/string-column "tag" (list "a" "bb" "ccc") (list t nil t)))
+         (pw-u (pw/write (list c1 c2) 0 10))
+         (pw-s (pw/write (list c1 c2) 1 10))
+         (pw-u-rc (match pw-u
+                    ((res/Ok s) (let (((b !u8-vec) (str-to-u8 s)))
+                                  (pq/parquet-validate b 0 (u8-vec-len b) 31 65536 64 64 64 1048576)))
+                    (_ -99)))
+         (pw-s-ok (match pw-s
+                    ((res/Ok s) (let (((b !u8-vec) (str-to-u8 s)))
+                                  (and (= (pq/parquet-validate b 0 (u8-vec-len b) 27 65536 64 64 64 1048576) 0)
+                                       (= (pq/parquet-validate b 0 (u8-vec-len b) 31 65536 64 64 64 1048576) -8))))
+                    (_ nil)))
+         ;; Encoder error (-12) leaves dst 100% 0xAA untouched
+         ((small !u8-vec) (u8-vec-make (- sz6 1) 170))
+         ((small !u8-vec) (pq/parquet-encode-min-into src 5 6 small 0))
+         ((negd !u8-vec) (u8-vec-make 128 170))
+         ((negd !u8-vec) (pq/parquet-encode-min-into src 5 -1 negd 0))
+         ((badsrc !u8-vec) (u8-vec-make 128 170))
+         ((badsrc !u8-vec) (pq/parquet-encode-min-into src 22 6 badsrc 0))
+         ((badalloc !u8-vec) (pq/parquet-encode-min src 0 -1)))
+    (cond
+      ((not (= (pq/parquet-encode-min-size 0) 87)) 10)
+      ((not (= sz6 93)) 11)
+      ((not (= (pq/parquet-encode-min-size -1) -12)) 12)
+      ((not (= (pq/parquet-encode-min-size 536870912) -12)) 13)
+      ((not (= (pq/parquet-encode-min-check 6 (- sz6 1) 0) -12)) 14)
+      ((not (= (pq/parquet-encode-min-check 6 200 19) sz6)) 15)
+      ((not (all-u8-eq? dst 0 19 170)) 16)
+      ((not (all-u8-eq? dst (+ 19 sz6) 200 170)) 17)
+      ;; PLAIN: page header, LE32 length, then exactly the selected bytes.
+      ((not (and (= (u8-vec-ref dst 19) 80) (= (u8-vec-ref dst 20) 65)
+                 (= (u8-vec-ref dst 21) 82) (= (u8-vec-ref dst 22) 49))) 18)
+      ((not (and (= (u8-vec-ref dst 40) 6) (all-u8-eq? dst 41 44 0)
+                 (= (u8-vec-ref dst 44) 17) (= (u8-vec-ref dst 45) 34)
+                 (= (u8-vec-ref dst 46) 51) (= (u8-vec-ref dst 47) 68)
+                 (= (u8-vec-ref dst 48) 85) (= (u8-vec-ref dst 49) 102))) 19)
+      ;; Validate all 10 meta slots
+      ((not (= (i64-vec-ref meta 0) 0)) 20)
+      ((not (= (i64-vec-ref meta 1) 1)) 21)
+      ((not (= (i64-vec-ref meta 2) 31)) 22)
+      ((not (= (i64-vec-ref meta 3) 54)) 23)
+      ((not (= (i64-vec-ref meta 4) 2)) 24)
+      ((not (= (i64-vec-ref meta 5) 1)) 25)
+      ((not (= (i64-vec-ref meta 6) 1)) 26)
+      ((not (= (i64-vec-ref meta 7) 1)) 27)
+      ((not (= (i64-vec-ref meta 8) 27)) 28)
+      ((not (= (i64-vec-ref meta 9) 27)) 29)
+      ((not (= big-rc 0)) 30)
+      ((not (and (= (u8-vec-len empty-enc) 87) (pq/parquet-valid? empty-enc 0 87 31)
+                 (all-u8-eq? empty-enc 21 25 0))) 31)
+      ((not pm-ok) 32)
+      ((not (= pw-u-rc 0)) 33)
+      ((not pw-s-ok) 34)
+      ((not (all-u8-eq? small 0 (- sz6 1) 170)) 35)
+      ((not (all-u8-eq? negd 0 128 170)) 36)
+      ((not (all-u8-eq? badsrc 0 128 170)) 37)
+      ((not (= (u8-vec-len badalloc) 0)) 38)
+      ((not (pyarrow-vector?)) 39)
+      (t 0))))
+
+;; 2. Short Meta Clearing (0..9), Bad Args/Flags/Caps (-1), MAX_FIXNUM Caps
+(def- test-short-meta-loop ((buf &u8-vec) (k i64)) -> i64
+  (if (>= k 10) 0
+    (let* (((m !i64-vec) (i64-vec-make k 777))
+           ((m !i64-vec) (pq/parquet-validate-into buf 0 (u8-vec-len buf) 0 4096 16 16 16 4096 m)))
+      (if (not (all-i64-eq? m 0 k -1)) (+ 100 k) (test-short-meta-loop buf (+ k 1))))))
+
+;; Verify argument, flag, cap, short-meta clearing, and MAX_FIXNUM cap handling.
+(def- test-args-and-caps () -> i64
+  (let* (((src !u8-vec) (u8-vec-make 4 1))
+         ((enc !u8-vec) (pq/parquet-encode-min src 0 4))
+         (n (u8-vec-len enc))
+         (mx 1152921504606846975)
+         (sm-rc (test-short-meta-loop enc 0))
+         ((pm-short !i64-vec) (i64-vec-make 4 999))
+         ((pm-short !i64-vec) (pq/parquet-validate-page-header-into enc 4 21 4096 pm-short)))
+    (cond
+      ((not (= sm-rc 0)) sm-rc)
+      ((not (all-i64-eq? pm-short 0 4 -1)) 110)
+      ((not (and (pq/parquet-flags-valid? 0) (pq/parquet-flags-valid? 31)
+                 (not (pq/parquet-flags-valid? -1)) (not (pq/parquet-flags-valid? 32)))) 111)
+      ((not (= (pq/parquet-validate enc 0 n -1 4096 16 16 16 4096) -1)) 112)
+      ((not (= (pq/parquet-validate enc 0 n 32 4096 16 16 16 4096) -1)) 113)
+      ((not (= (pq/parquet-validate enc 0 n 0 0 16 16 16 4096) -1)) 114)
+      ((not (= (pq/parquet-validate enc 0 n 0 4096 0 16 16 4096) -1)) 115)
+      ((not (= (pq/parquet-validate enc 0 n 0 4096 16 0 16 4096) -1)) 116)
+      ((not (= (pq/parquet-validate enc 0 n 0 4096 16 16 0 4096) -1)) 117)
+      ((not (= (pq/parquet-validate enc 0 n 0 4096 16 16 16 0) -1)) 118)
+      ((not (= (pq/parquet-validate enc -1 n 0 4096 16 16 16 4096) -1)) 119)
+      ((not (= (pq/parquet-validate enc 1 n 0 4096 16 16 16 4096) -1)) 120)
+      ;; MAX_FIXNUM caps must succeed with zero overflow!
+      ((not (= (pq/parquet-validate enc 0 n 31 mx mx mx mx mx) 0)) 121)
+      (t 0))))
+
+;; 3. Magic (-2), Footer Length (-3), Thrift Framing (-4), Mandatory Fields (-5)
+(def- test-magic-footer-thrift-fmd () -> i64
+  (let* (((short11 !u8-vec) (u8-vec-make 11 80))
+         ((pare !u8-vec) (wrap-par1 nil (fmd-empty-rg)))
+         (pare-n (u8-vec-len pare))
+         ((pare !u8-vec) (u8-vec-set pare (- pare-n 1) 69)) ; PARE
+         ((bad-lead !u8-vec) (wrap-par1 nil (fmd-empty-rg)))
+         ((bad-lead !u8-vec) (u8-vec-set bad-lead 0 88))
+         ;; Footer len 0, > max-footer-bytes, > len - 12
+         ((fl0 !u8-vec) (wrap-par1 nil (fmd-empty-rg)))
+         (fl0-n (u8-vec-len fl0))
+         ((fl0 !u8-vec) (put-le32 fl0 (- fl0-n 8) 0))
+         ((fl-big !u8-vec) (wrap-par1 nil (fmd-empty-rg)))
+         (flb-n (u8-vec-len fl-big))
+         ((fl-big !u8-vec) (put-le32 fl-big (- flb-n 8) 999))
+         ;; -4: trailing byte after FileMetaData stop byte
+         ((trail !u8-vec) (wrap-par1 nil (list 21 2 25 28 72 1 114 0 22 0 25 12 0 0)))
+         ;; -4: missing stop byte
+         ((nostop !u8-vec) (wrap-par1 nil (list 21 2 25 28 72 1 114 0 22 0 25 12)))
+         ;; -4: unsupported wire type 13 (0x1D)
+         ((badwire !u8-vec) (wrap-par1 nil (list 29 0)))
+         ;; -4: >10 byte varint in unknown field 10 (tag 6 = i64)
+         ((longvar !u8-vec) (wrap-par1 nil (list 166 128 128 128 128 128 128 128 128 128 128 1 0)))
+         ;; -4: field ID delta overflow (>32767): delta=0, zz16(32767)=65534 -> 0xFE 0xFF 0x03, then delta=+1 -> 32768!
+         ((fidovf !u8-vec) (wrap-par1 nil (list 5 254 255 3 0 21 0 0)))
+         ;; -5: version=3 (invalid)
+         ((badver !u8-vec) (wrap-par1 nil (list 21 6 25 28 72 1 114 0 22 0 25 12 0)))
+         ;; -5: missing row_groups
+         ((missrg !u8-vec) (wrap-par1 nil (list 21 2 25 28 72 1 114 0 22 0 0)))
+         ;; -5: duplicate version (delta=0, zz16(1)=2)
+         ((dupver !u8-vec) (wrap-par1 nil (list 21 2 5 2 2 25 28 72 1 114 0 22 0 25 12 0)))
+         ;; -5: negative num_rows (zz(-1)=1)
+         ((negrows !u8-vec) (wrap-par1 nil (list 21 2 25 28 72 1 114 0 22 1 25 12 0)))
+         ;; -5: empty schema list (0x0C)
+         ((emptysc !u8-vec) (wrap-par1 nil (list 21 2 25 12 22 0 25 12 0)))
+         ;; -5: SchemaElement missing name
+         ((noname !u8-vec) (wrap-par1 nil (list 21 2 25 28 0 22 0 25 12 0)))
+         ;; -5: SchemaElement bad physical type=8 (zz(8)=16)
+         ((badpt !u8-vec) (wrap-par1 nil (list 21 2 25 28 21 16 56 1 114 0 22 0 25 12 0))))
+    (cond
+      ((not (= (pq/parquet-validate short11 0 11 0 4096 16 16 16 4096) -2)) 200)
+      ((not (= (pq/parquet-validate pare 0 (u8-vec-len pare) 1 4096 16 16 16 4096) -2)) 201)
+      ((not (= (pq/parquet-validate bad-lead 0 (u8-vec-len bad-lead) 0 4096 16 16 16 4096) -2)) 202)
+      ((not (= (pq/parquet-validate fl0 0 (u8-vec-len fl0) 0 4096 16 16 16 4096) -3)) 203)
+      ((not (= (pq/parquet-validate fl-big 0 (u8-vec-len fl-big) 0 4096 16 16 16 4096) -3)) 204)
+      ((not (= (pq/parquet-validate (wrap-par1 nil (fmd-empty-rg)) 0 25 0 4 16 16 16 4096) -3)) 205)
+      ((not (= (pq/parquet-validate trail 0 (u8-vec-len trail) 0 4096 16 16 16 4096) -4)) 206)
+      ((not (= (pq/parquet-validate nostop 0 (u8-vec-len nostop) 0 4096 16 16 16 4096) -4)) 207)
+      ((not (= (pq/parquet-validate badwire 0 (u8-vec-len badwire) 0 4096 16 16 16 4096) -4)) 208)
+      ((not (= (pq/parquet-validate longvar 0 (u8-vec-len longvar) 0 4096 16 16 16 4096) -4)) 209)
+      ((not (= (pq/parquet-validate fidovf 0 (u8-vec-len fidovf) 0 4096 16 16 16 4096) -4)) 210)
+      ((not (= (pq/parquet-validate badver 0 (u8-vec-len badver) 0 4096 16 16 16 4096) -5)) 211)
+      ((not (= (pq/parquet-validate missrg 0 (u8-vec-len missrg) 0 4096 16 16 16 4096) -5)) 212)
+      ((not (= (pq/parquet-validate dupver 0 (u8-vec-len dupver) 0 4096 16 16 16 4096) -5)) 213)
+      ((not (= (pq/parquet-validate negrows 0 (u8-vec-len negrows) 0 4096 16 16 16 4096) -5)) 214)
+      ((not (= (pq/parquet-validate emptysc 0 (u8-vec-len emptysc) 0 4096 16 16 16 4096) -5)) 215)
+      ((not (= (pq/parquet-validate noname 0 (u8-vec-len noname) 0 4096 16 16 16 4096) -5)) 216)
+      ((not (= (pq/parquet-validate badpt 0 (u8-vec-len badpt) 0 4096 16 16 16 4096) -5)) 217)
+      (t 0))))
+
+;; 4. Caps & Depth 8 vs 9 (-6), RowGroup/Chunk Bounds (-7), Codecs (-8), Policies (-9), Bomb (-11)
+(def- test-caps-bounds-codecs-policies () -> i64
+  (let* (((src !u8-vec) (u8-vec-make 4 7))
+         ((enc !u8-vec) (pq/parquet-encode-min src 0 4))
+         (n (u8-vec-len enc))
+         ;; Depth 8 nested struct in unknown FileMetaData field 10 (tag 12): 8 levels of 0x1C + 8 stops -> PASS!
+         ((d8 !u8-vec) (wrap-par1 nil (list 21 2 25 28 72 1 114 0 22 0 25 12
+                                            108 28 28 28 28 28 28 28 0 0 0 0 0 0 0 0 0)))
+         ;; Depth 9 nested struct in unknown FileMetaData field 10: 9 levels -> -6!
+         ((d9 !u8-vec) (wrap-par1 nil (list 21 2 25 28 72 1 114 0 22 0 25 12
+                                            108 28 28 28 28 28 28 28 28 0 0 0 0 0 0 0 0 0 0)))
+         ;; Empty row groups: 0 with flag 0, -9 with PQ-FLAG-REQUIRE-ROW-GROUPS (8)
+         ((erg !u8-vec) (wrap-par1 nil (fmd-empty-rg)))
+         ;; Encrypted FileMetaData field 8 (tag 12 empty struct): 0 without flag 1, -9 with flag 1
+         ((encf !u8-vec) (wrap-par1 nil (append (list 21 2 25 28 72 1 114 0 22 0 25 12 76 0 0)
+                                                (records (list 42) 28 nil))))
+         ;; Mutate codec in `enc` (offset 4+25+37 = 66 is codec byte 0x00):
+         ;; codec=8 (zz(8)=16) -> ok with flag 0, -8 with FORBID-UNKNOWN-CODEC (2)
+         ((unk-c !u8-vec) (pq/parquet-encode-min src 0 4))
+         ((unk-c !u8-vec) (u8-vec-set unk-c 66 16))
+         ;; codec=-1 (zz(-1)=1) -> -8 even with flag 0
+         ((neg-c !u8-vec) (pq/parquet-encode-min src 0 4))
+         ((neg-c !u8-vec) (u8-vec-set neg-c 66 1))
+         ;; data_page_offset must not point into PAR1.
+         ((bad-dpo !u8-vec) (pq/parquet-encode-min src 0 4))
+         ((bad-dpo !u8-vec) (u8-vec-set bad-dpo 74 6))
+         ;; Negative file_offset is invalid; zero is a legal sentinel.
+         ((bad-fo !u8-vec) (pq/parquet-encode-min src 0 4))
+         ((bad-fo !u8-vec) (u8-vec-set bad-fo 54 1))
+         ;; Compressed size 30 exceeds the 25 available bytes.
+         ((bad-csz !u8-vec) (pq/parquet-encode-min src 0 4))
+         ((bad-csz !u8-vec) (u8-vec-set bad-csz 72 60)))
+    (cond
+      ;; -6 caps: schema_count=2 > 1, row_group_count=1 > 0? (cap min is 1, test via 2 RGs or schema=1)
+      ((not (= (pq/parquet-validate enc 0 n 0 4096 1 16 16 4096) -6)) 300)
+      ;; Depth 8 passes, depth 9 fails with -6
+      ((not (= (pq/parquet-validate d8 0 (u8-vec-len d8) 0 4096 16 16 16 4096) 0)) 301)
+      ((not (= (pq/parquet-validate d9 0 (u8-vec-len d9) 0 4096 16 16 16 4096) -6)) 302)
+      ;; -7 bounds: bad dpo, bad file_offset, bad compressed_size
+      ((not (= (pq/parquet-validate bad-dpo 0 n 0 4096 16 16 16 4096) -7)) 303)
+      ((not (= (pq/parquet-validate bad-fo 0 n 0 4096 16 16 16 4096) -7)) 304)
+      ((not (= (pq/parquet-validate bad-csz 0 n 0 4096 16 16 16 4096) -7)) 305)
+      ;; -8 codecs
+      ((not (= (pq/parquet-validate unk-c 0 n 0 4096 16 16 16 4096) 0)) 306)
+      ((not (= (pq/parquet-validate unk-c 0 n 2 4096 16 16 16 4096) -8)) 307)
+      ((not (= (pq/parquet-validate neg-c 0 n 0 4096 16 16 16 4096) -8)) 308)
+      ;; -9 policies: empty row groups & encrypted metadata
+      ((not (= (pq/parquet-validate erg 0 (u8-vec-len erg) 0 4096 16 16 16 4096) 0)) 309)
+      ((not (= (pq/parquet-validate erg 0 (u8-vec-len erg) 8 4096 16 16 16 4096) -9)) 310)
+      ((not (= (pq/parquet-validate encf 0 (u8-vec-len encf) 0 4096 16 16 16 4096) 0)) 311)
+      ((not (= (pq/parquet-validate encf 0 (u8-vec-len encf) 1 4096 16 16 16 4096) -9)) 312)
+      ;; The 25-byte uncompressed extent exceeds cap=20.
+      ((not (= (pq/parquet-validate enc 0 n 0 4096 16 16 16 20) -11)) 313)
+      (t 0))))
+
+;; 5. Standalone PageHeader v1 / Dictionary / Index / v2 Validator + -10 Errors
+(def- test-page-headers () -> i64
+  (let* (((out !i64-vec) (pq/parquet-page-meta-new))
+         ;; Valid DATA_PAGE_V2 (type=3, uncomp=10, comp=6, v2: nvals=2, nulls=0, rows=2, enc=0, dl=2, rl=1) + 6 B data
+         ((v2 !u8-vec) (u8-vec-make 29 0))
+         ((v2 !u8-vec) (put-bytes v2 0 (list 21 6 21 20 21 12 92
+                                             21 4 21 0 21 4 21 0 21 4 21 2 0 0)))
+         ((out !i64-vec) (pq/parquet-validate-page-header-into v2 0 29 1024 out))
+         (v2-ok (and (= (i64-vec-ref out 0) 0) (= (i64-vec-ref out 1) 3)
+                     (= (i64-vec-ref out 2) 10) (= (i64-vec-ref out 3) 6)
+                     (= (i64-vec-ref out 4) 21) (= (i64-vec-ref out 5) 2)))
+         ;; Valid DICTIONARY_PAGE (type=2, uncomp=8, comp=4, dict_hdr: nvals=2, enc=0) + 4 B data
+         ((dp !u8-vec) (u8-vec-make 17 0))
+         ((dp !u8-vec) (put-bytes dp 0 (list 21 4 21 16 21 8 76 21 4 21 0 0 0)))
+         ((out !i64-vec) (pq/parquet-validate-page-header-into dp 0 17 1024 out))
+         (dp-ok (and (= (i64-vec-ref out 0) 0) (= (i64-vec-ref out 1) 2)
+                     (= (i64-vec-ref out 5) 2)))
+         ;; -10: V2 uncompressed_page_size > max-uncomp-bytes (10 > 9)
+         ((out !i64-vec) (pq/parquet-validate-page-header-into v2 0 29 9 out))
+         (bomb-rc (i64-vec-ref out 0))
+         ;; -10: truncated page data (only 25 B total, needs 21+6=27)
+         ((out !i64-vec) (pq/parquet-validate-page-header-into v2 0 25 1024 out))
+         (trunc-rc (i64-vec-ref out 0))
+         ;; -10: invalid page type=4 (zz(4)=8)
+         ((bad-pt !u8-vec) (u8-vec-make 29 0))
+         ((bad-pt !u8-vec) (put-bytes bad-pt 0 (list 21 8 21 20 21 12 92
+                                                     21 4 21 0 21 4 21 0 21 4 21 2 0 0)))
+         ((out !i64-vec) (pq/parquet-validate-page-header-into bad-pt 0 29 1024 out))
+         (badpt-rc (i64-vec-ref out 0))
+         ;; -10 via parquet-validate-into with PQ-FLAG-VALIDATE-DATA-PAGES (16) on corrupted page header
+         ((src !u8-vec) (u8-vec-make 4 0))
+         ((bad-pg !u8-vec) (pq/parquet-encode-min src 0 4))
+         ((bad-pg !u8-vec) (u8-vec-set bad-pg 5 8)) ; corrupt page_type to 4
+         (pg-rc (pq/parquet-validate bad-pg 0 (u8-vec-len bad-pg) 16 4096 16 16 16 4096))
+         (pg-skip (pq/parquet-validate bad-pg 0 (u8-vec-len bad-pg) 0 4096 16 16 16 4096)))
+    (cond
+      ((not v2-ok) 400)
+      ((not dp-ok) 401)
+      ((not (= bomb-rc -10)) 402)
+      ((not (= trunc-rc -10)) 403)
+      ((not (= badpt-rc -10)) 404)
+      ((not (= pg-rc -10)) 405)
+      ((not (= pg-skip 0)) 406)
+      ((not (and (> (len (pq/parquet-err-msg -1)) 0)
+                 (> (len (pq/parquet-err-msg -12)) 0)
+                 (> (len (pq/parquet-err-msg 0)) 0))) 407)
+      (t 0))))
+
+;; File bytes supplied via --file-arg by verify-parquet-checked, keeping this suite pure.
+;; All ten committed Arrow fixtures have 48 rows, with different page layouts and codecs.
+(def arrow-fixture ((raw str)) -> bool
+  (let* (((b !u8-vec) (str-to-u8 raw))
+         ((m !i64-vec) (pq/parquet-validate-into b 0 (len raw) 27 65536 128 16 128 1048576 (pq/parquet-meta-new))))
+    (and (= (pq/parquet-meta-rc m) 0) (= (i64-vec-ref m 5) 48) (> (i64-vec-ref m 6) 0)
+         (> (i64-vec-ref m 7) 0) (= (i64-vec-ref m 8) (- (i64-vec-ref m 2) 4)))))
+
+;; Insert a long-form BYTE field followed by a high-delta i64. Neither is a list.
+;; The real fixture's footer length fits in two bytes, including this extension.
+(def extension-fixture ((raw str)) -> bool
+  (let* ((n (len raw)) (stop (- n 9))
+         (size (+ (byte raw (+ stop 1)) (* 256 (byte raw (+ stop 2)))))
+         ((b !u8-vec) (str-to-u8 (cat raw "............")))
+         ((b !u8-vec) (put-bytes b stop (list 3 20 240 246 255 255 255 255 255 255 255 127 0)))
+         ((b !u8-vec) (put-le32 b (+ stop 13) (+ size 12)))
+         ((b !u8-vec) (put-bytes b (+ stop 17) (list 80 65 82 49))))
+    (and (= (byte raw stop) 0) (= (status b 27) 0) (= (status (extension-file) 16) 0))))
+
+;; Minimal 38-byte file triggering speculative list-count decoding on a BYTE.
+(def- extension-file () -> !u8-vec
+  (wrap-par1 nil (list 21 2 25 28 72 1 114 21 0 0 22 0 25 12 99 240 246 255 255 255 255 255 255 255 127 0)))
+
+;; A single BYTE_ARRAY leaf with an explicit ZigZag row count.
+(def- schema-rows ((rows i64)) -> (list i64)
+  (list 21 2 25 44 72 1 115 21 2 0 21 12 37 0 24 1 99 0 22 rows 25))
+
+;; One row for tests that supply a nonempty or opaque chunk.
+(def- schema-prefix () -> (list i64) (schema-rows 2))
+
+;; Build one chunk with file_offset zero and caller-controlled optional fields.
+(def- chunk-frame ((data (list i64)) (nv i64) (us i64) (cs i64) (dp i64)
+                   (cm (list i64)) (cc (list i64))) -> !u8-vec
+  (let* ((rows (if (= nv 0) 0 2))
+         (fields (list 28 25 28 38 0 28 21 12 25 21 0 25 24 1 99 21 0 22 (* nv 2)
+                       22 (* us 2) 22 (* cs 2) 38 (* dp 2)))
+         (tail (append cm (cons 0 (append cc (list 0 22 (* us 2) 22 rows 0 0))))))
+    (wrap-par1 data (append (schema-rows rows) (append fields tail)))))
+
+;; Check the entire slice, including the footer's terminal STOP.
+(def- status ((b &u8-vec) (flags i64)) -> i64
+  (pq/parquet-validate b 0 (u8-vec-len b) flags 65536 128 128 128 1048576))
+
+;; A 17-byte DATA_PAGE with no body, useful for exact chunk accounting.
+(def- data-header () -> (list i64)
+  (list 21 0 21 0 21 0 44 21 0 21 0 21 6 21 6 0 0))
+
+;; Repeat a fixed wire record without repeatedly appending the growing prefix.
+(def- records ((part (list i64)) (n i64) (out (list i64))) -> (list i64)
+  (if (= n 0) out (records part (- n 1) (append part out))))
+
+;; 64 complete page headers, advertised by 64 aliased chunks. Only the first scan fits.
+(def- alias-file () -> !u8-vec
+  (let ((rg (list 25 28 38 0 28 21 12 25 21 0 25 24 1 99 21 0 22 0
+                  22 128 17 22 128 17 38 8 0 0 22 128 17 22 0 0)))
+    (wrap-par1 (records (data-header) 64 nil)
+               (append (schema-rows 0) (cons 252 (cons 64 (records rg 64 (list 0))))))))
+
+;; Polars dictionary: 111 dictionary bytes, 17 data bytes, data at 115.
+;; The deprecated offset 115 + 128 = 243 is not the physical end of the chunk.
+;; With compression the dictionary expands by one byte: 115 + 129 is not a sentinel.
+(def- legacy-offset ((lo i64) (late bool) (compressed bool)) -> i64
+  (let* ((delta (if compressed 2 0)) (us (+ 128 delta))
+         (body (append (list 21 4 21 (+ 192 delta) 1 21 192 1 76 21 2 21 0 0 0) (records (list 0) 96 (data-header))))
+         (start (if late (list 28 25 28 60) (list 28 25 28 38 lo 3 28)))
+         (cm (list 21 12 25 21 0 25 24 1 99 21 delta 22 0 22 us 2 22 128 2 38 230 1 38 8 0))
+         (end (list 0 22 us 2 22 0 0 0))
+         (tail (if late (append (list 6 4 lo 3) end) end)))
+    (status (wrap-par1 body (append (schema-rows 0) (append start (append cm tail)))) 16)))
+
+;; Exercise exact totals, dictionary extent, file_offset zero, empty chunks and index pairs.
+(def- test-extents () -> i64
+  (let* ((pg (data-header)) (two (append pg pg))
+         (dict (list 21 4 21 0 21 0 76 21 0 21 0 0 0)) (both (append dict pg)))
+    (cond
+      ((not (= (status (chunk-frame nil 0 0 0 0 nil nil) 31) 0)) 501)
+      ((not (= (status (chunk-frame dict 0 13 13 0 (list 38 8) nil) 31) 0)) 502)
+      ((not (= (status (chunk-frame both 0 30 30 17 (list 38 8) nil) 31) 0)) 503)
+      ((not (= (status (chunk-frame both 1 30 31 17 (list 38 8) nil) 0) -7)) 504)
+      ((not (= (status (chunk-frame both 0 30 30 18 (list 38 8) nil) 16) -10)) 505)
+      ((not (= (status (chunk-frame two 0 34 34 4 nil nil) 31) 0)) 506)
+      ((not (= (status (chunk-frame two 0 33 34 4 nil nil) 16) -10)) 507)
+      ((not (= (status (chunk-frame two 0 35 34 4 nil nil) 16) -10)) 508)
+      ((not (= (status (chunk-frame (append pg (list 0)) 0 18 18 4 nil nil) 16) -10)) 509)
+      ((not (= (status (alias-file) 16) -11)) 510)
+      ((not (= (status (chunk-frame pg 0 17 17 4 nil (list 22 8 21 34 22 8 21 34)) 16) 0)) 511)
+      ((not (= (status (chunk-frame pg 0 17 17 4 nil (list 22 10 21 34)) 0) -7)) 512)
+      ((not (= (status (chunk-frame pg 0 17 17 4 nil (list 54 10 21 34)) 0) -7)) 513)
+      ((not (= (status (chunk-frame pg 0 17 17 4 nil (list 54 10)) 0) -7)) 514)
+      ((not (= (legacy-offset 230 nil nil) 0)) 515)
+      ((not (= (legacy-offset 230 t nil) 0)) 516)
+      ((not (= (legacy-offset 232 nil nil) -7)) 517)
+      ((not (= (legacy-offset 228 t nil) -7)) 518)
+      ((not (= (legacy-offset 230 nil t) 0)) 519)
+      ((not (= (legacy-offset 232 t t) -7)) 520)
+      (t 0))))
+
+;; Check encrypted blobs, including a clear sibling, and schema/column consistency.
+(def- test-chunk-policy () -> i64
+  (let* ((pg (data-header))
+         ((opaque !u8-vec) (wrap-par1 nil (append (schema-prefix) (list 28 25 28 38 0 120 1 97 0 22 0 22 2 0 0))))
+         ((dual !u8-vec) (chunk-frame pg 0 17 17 4 nil (list 104 1 97)))
+         ((missing !u8-vec) (wrap-par1 nil (append (schema-prefix) (list 28 25 0 22 0 22 0 0 0))))
+         ((fast !u8-vec) (wrap-par1 nil (list 21 2 25 28 72 1 114 0 22 0 25 0 0)))
+         ((badroot !u8-vec) (wrap-par1 nil (list 21 2 25 28 21 12 56 1 114 21 0 0 22 0 25 0 0))))
+    (cond
+      ((not (and (= (status opaque 0) 0) (= (status opaque 1) -9) (= (status opaque 2) -9)
+                 (= (status opaque 4) -9) (= (status opaque 16) -9) (= (status dual 16) -9))) 521)
+      ((not (= (status (chunk-frame pg 0 17 17 4 nil (list 101 0)) 0) -4)) 522)
+      ((not (= (status (chunk-frame pg 0 17 17 4 nil (list 104 1 97 8 18 1 98)) 0) -7)) 523)
+      ((not (= (status missing 0) -7)) 524)
+      ((not (= (status badroot 0) -5)) 525)
+      ((not (and (= (status fast 0) 0) (= (status fast 8) -9))) 526)
+      (t 0))))
+
+;; Check a standalone header with arbitrary trailing compact fields.
+(def- header-rc ((xs (list i64))) -> i64
+  (let* (((b !u8-vec) (put-bytes (u8-vec-make 64 0) 0 xs))
+         ((m !i64-vec) (pq/parquet-validate-page-header-into b 0 64 1024 (pq/parquet-page-meta-new))))
+    (i64-vec-ref m 0)))
+
+;; Unknown field 6 of FileMetaData contains a two-element list of compact booleans.
+(def- bool-list-rc ((x i64)) -> i64
+  (status (wrap-par1 nil (list 21 2 25 28 72 1 114 0 22 0 25 0 41 33 1 x 0)) 0))
+
+;; Exact subheaders, V2 nulls, level sizes, encoding codes, and nested extension bounds.
+(def- test-page-shapes () -> i64
+  (let ((ext (list 21 0 21 0 21 0 44 21 2 21 0 21 6 21 6 0)))
+    (cond
+      ((not (= (header-rc (list 21 2 21 0 21 0 60 0 0)) 0)) 531)
+      ((not (= (header-rc (list 21 2 21 0 21 0 0)) -10)) 532)
+      ((not (= (header-rc (list 21 0 21 0 21 0 76 21 2 21 0 0 0)) -10)) 533)
+      ((not (= (header-rc (append ext (list 28 0 0))) -10)) 534)
+      ((not (= (header-rc (list 21 6 21 2 21 8 92 21 2 21 0 21 2 21 0 21 2 21 2 0 0)) -10)) 535)
+      ((not (= (header-rc (list 21 6 21 8 21 8 92 21 2 21 4 21 2 21 0 21 0 21 0 0 0)) -10)) 536)
+      ((not (= (header-rc (list 21 6 21 8 21 8 92 21 2 21 0 21 2 21 198 1 21 0 21 0 0 0)) -10)) 537)
+      ((not (= (header-rc (append ext (list 76 28 28 28 28 28 28 28 0 0 0 0 0 0 0 0 0))) 0)) 538)
+      ((not (= (header-rc (append ext (list 76 28 28 28 28 28 28 28 28 0 0 0 0 0 0 0 0 0 0))) -10)) 539)
+      ((not (and (= (bool-list-rc 2) 0) (= (bool-list-rc 0) -4) (= (bool-list-rc 3) -4))) 540)
+      (t 0))))
+
+;; A single mutation to the canonical four-byte payload file, with all policies active.
+(def- changed ((pos i64) (v i64)) -> i64
+  (status (u8-vec-set (pq/parquet-encode-min (u8-vec-make 4 65) 0 4) pos v) 31))
+
+;; Both page totals include the header. A dictionary contributes no data values.
+(def- test-reconcile () -> i64
+  (let* ((pg (list 21 0 21 0 21 0 44 21 2 21 0 21 6 21 6 0 0))
+         (dict (list 21 4 21 0 21 0 76 21 6 21 0 0 0)) (both (append dict pg))
+         ((b !u8-vec) (pq/parquet-encode-min (u8-vec-make 3 65) 0 3))
+         ((b !u8-vec) (u8-vec-set (u8-vec-set (u8-vec-set b 7 0) 69 34) 77 34)))
+    (cond
+      ((not (= (pq/parquet-validate b 0 (u8-vec-len b) 31 4096 16 16 16 17) -10)) 551)
+      ((not (= (changed 12 4) -10)) 552)
+      ((not (= (changed 68 4) -10)) 553)
+      ((not (= (changed 48 4) -7)) 554)
+      ((not (= (changed 80 4) -7)) 555)
+      ((not (= (status (chunk-frame both 1 30 30 4 nil nil) 16) 0)) 556)
+      ((not (= (status (chunk-frame both 1 30 30 4 (list 38 0) nil) 16) 0)) 557)
+      ((not (= (status (chunk-frame (append pg dict) 1 30 30 4 nil nil) 16) -10)) 558)
+      ((not (= (status (chunk-frame (append dict both) 1 43 43 4 nil nil) 16) -10)) 559)
+      ((not (= (status (chunk-frame dict 0 13 13 4 nil nil) 16) -10)) 560)
+      ((not (= (status (chunk-frame (append pg pg) 2 34 34 4 nil nil) 16) 0)) 561)
+      ((not (= (status (chunk-frame (append pg pg) 1 34 34 4 nil nil) 16) -10)) 562)
+      ((not (= (status (extension-file) 16) 0)) 563)
+      ((not (= (changed 57 2) -7)) 564)
+      ((not (= (status (wrap-par1 nil (list 21 2 25 28 72 1 114 0 22 6 25 44
+                                             25 12 22 0 22 2 0 25 12 22 0 22 4 0 0)) 16) 0)) 565)
+      ((not (= (status (wrap-par1 nil (list 21 2 25 28 72 1 114 0 22 0 25 44
+                                             25 12 22 0 22 254 255 255 255 255 255 255 255 15 0
+                                             25 12 22 0 22 2 0 0)) 16) -7)) 566)
+      (t 0))))
+
+;; A footer extension after row_groups, with or without a signature after STOP.
+(def- footer-rc ((extra (list i64)) (sig i64) (flags i64)) -> i64
+  (status (wrap-par1 nil (append (list 21 2 25 28 72 1 114 0 22 0 25 12)
+                                (append extra (cons 0 (records (list 42) sig nil))))) flags))
+
+;; Inject optional ColumnMetaData and ColumnChunk fields at the ends of valid structs.
+(def- optional-rc ((cm (list i64)) (cc (list i64)) (flags i64)) -> i64
+  (status (chunk-frame (data-header) 0 17 17 4 cm cc) flags))
+
+;; Sentinel offsets, overflow-safe bloom lengths, plaintext signatures and external paths.
+(def- test-optional () -> i64
+  (cond
+    ((not (= (footer-rc (list 76 0) 28 0) 0)) 571)
+    ((not (= (footer-rc (list 76 0) 28 1) -9)) 572)
+    ((not (= (footer-rc (list 76 0) 27 0) -4)) 573)
+    ((not (= (footer-rc (list 76 0) 0 0) -4)) 5910)
+    ((not (= (footer-rc (list 76 0) 29 0) -4)) 5911)
+    ((not (= (footer-rc (list 76 0 12 16 0) 28 0) -4)) 5912)
+    ((not (= (optional-rc nil (list 92 0 12 16 0) 0) -7)) 5913)
+    ((not (= (header-rc (list 21 2 21 0 21 0 60 0 12 12 0 0)) -10)) 5914)
+    ((not (= (footer-rc nil 28 0) -4)) 574)
+    ((not (= (footer-rc (list 88 1 65) 28 0) -4)) 575)
+    ((not (= (optional-rc (list 22 0) nil 16) 0)) 576)
+    ((not (= (optional-rc (list 22 6) nil 16) -7)) 577)
+    ((not (= (optional-rc (list 22 42) nil 16) -7)) 578)
+    ((not (= (optional-rc (list 86 0) nil 16) -7)) 579)
+    ((not (= (optional-rc (list 86 8 21 34) nil 16) 0)) 580)
+    ((not (= (optional-rc (list 86 10 21 34) nil 16) -7)) 581)
+    ((not (= (optional-rc (list 86 8 21 0) nil 16) -7)) 582)
+    ((not (= (optional-rc (list 101 2) nil 16) -7)) 583)
+    ((not (= (optional-rc (list 101 34 6 28 8) nil 16) 0)) 584)
+    ((not (= (optional-rc nil (list 8 2 1 120) 16) -7)) 585)
+    ((not (= (optional-rc nil (list 8 2 1 120) 0) 0)) 586)
+    ((not (= (optional-rc nil (list 8 2 0) 16) 0)) 587)
+    ((not (= (optional-rc (list 38 0 73 28 0) nil 16) 0)) 588)
+    ((not (= (optional-rc (list 105 28 0) nil 16) -7)) 589)
+    ((not (= (optional-rc (list 38 0 54 8 25 28 0) nil 16) -7)) 590)
+    (t 0)))
+
+;; Validate a second encoding after a legal PLAIN entry (raw ZigZag varint bytes).
+(def- encoding-rc ((bytes (list i64))) -> i64
+  (status (wrap-par1 nil (append (schema-rows 0)
+            (append (list 28 25 28 38 0 28 21 12 25 37 0)
+                    (append bytes (list 25 24 1 99 21 0 22 0 22 0 22 0 38 0 0 0 22 0 22 0 0 0))))) 16))
+
+;; Role-specific page encodings, nested V2 rows, and the optional compression bit.
+(def- test-encodings () -> i64
+  (let ((v2 (list 21 6 21 8 21 6 92 21 4 21 0 21 2 21 0 21 0 21 0)))
+    (cond
+      ((not (= (encoding-rc (list 18)) 0)) 591)
+      ((not (= (encoding-rc (list 126)) -7)) 592)
+      ((not (= (encoding-rc (list 198 1)) -7)) 593)
+      ((not (= (encoding-rc (list 1)) -7)) 594)
+      ((not (= (encoding-rc (list 2)) -7)) 595)
+      ((not (= (encoding-rc (list 22)) -7)) 596)
+      ((not (= (encoding-rc (list 20)) 0)) 5960)
+      ((not (= (changed 16 0) -10)) 597)
+      ((not (= (changed 18 0) -10)) 598)
+      ((not (= (header-rc (list 21 4 21 0 21 0 76 21 2 21 6 0 0)) -10)) 599)
+      ((not (= (header-rc (list 21 4 21 0 21 0 76 21 2 21 4 0 0)) 0)) 600)
+      ((not (= (header-rc (append v2 (list 18 0 0))) -10)) 601)
+      ((not (= (header-rc (append v2 (list 17 0 0))) 0)) 602)
+      ((not (= (header-rc (append v2 (list 17 2 14 0 0))) -10)) 603)
+      ((not (= (header-rc (list 21 6 21 8 21 8 92 21 2 21 0 21 4 21 0 21 0 21 0 0 0)) -10)) 604)
+      (t 0))))
+
+;; Keep all unrelated fields valid, including the name and leaf count.
+(def- leaf-rc ((fields (list i64))) -> i64
+  (status (wrap-par1 nil (append (list 21 2 25 44 72 1 115 21 2 0)
+                                (append fields (list 0 22 0 25 12 0)))) 0))
+
+;; Vary a single type across a packed-word boundary. Position 32 is range-only.
+(def- wide-columns ((i i64) (bad i64) (acc (list i64))) -> (list i64)
+  (if (< i 0) acc
+    (wide-columns (- i 1) bad (append (list 38 0 28 21 (if (= bad i) 2 12) 25 21 0 25 24 1 99
+                                            21 0 22 0 22 0 22 0 38 0 0 0) acc))))
+
+;; A 33-column empty group keeps every other physical type valid.
+(def- wide-rc ((bad i64)) -> i64
+  (status (wrap-par1 nil (append (list 21 2 25 252 34 72 1 115 21 66 0)
+            (records (list 21 12 37 0 24 1 99 0) 33
+              (append (list 22 0 25 28 25 252 33) (wide-columns 32 bad (list 22 0 22 0 0 0)))))) 16))
+
+;; Exercise every checked slot, not only the first and last leaf.
+(def- wide-sweep ((i i64)) -> bool
+  (if (< i 0) (= (wide-rc 32) 0) (and (= (wide-rc i) -7) (wide-sweep (- i 1)))))
+
+;; A compact data page and caller-specified advertised list, including dictionary controls.
+(def- coded-rc ((data (list i64)) (advertised (list i64))) -> i64
+  (let* ((sz (* 2 (length data)))
+         (tail (list 25 24 1 99 21 0 22 2 22 sz 22 sz 38 8 0 0 22 sz 22 2 0 0)))
+    (status (wrap-par1 data (append (schema-prefix)
+              (append (list 28 25 28 38 0 28 21 12 25) (append advertised tail)))) 16)))
+
+;; Matching file and row-group totals must not overstate the values in a column.
+(def- exaggerated ((rows (list i64))) -> i64
+  (status (wrap-par1 (data-header)
+            (append (list 21 2 25 44 72 1 115 21 2 0 21 12 37 0 24 1 99 0 22)
+              (append rows (append (list 25 28 25 28 38 0 28 21 12 25 21 0 25 24 1 99 21 0
+                                         22 8 22 34 22 34 38 8 0 0 22 34 22) (append rows (list 0 0)))))) 0))
+
+;; Both groups have one empty column. Version and cumulative count are public results.
+(def- group-slots? () -> bool
+  (let* ((rg (list 25 28 38 0 28 21 12 25 21 0 25 24 1 99 21 0 22 0 22 0 22 0 38 0 0 0 22 0 22 0 0))
+         ((b !u8-vec) (u8-vec-set (wrap-par1 nil (append (schema-rows 0) (cons 44 (records rg 2 (list 0))))) 5 4))
+         ((m !i64-vec) (pq/parquet-validate-into b 0 (u8-vec-len b) 16 4096 16 16 16 4096 (pq/parquet-meta-new))))
+    (and (= (i64-vec-ref m 0) 0) (= (i64-vec-ref m 1) 2) (= (i64-vec-ref m 7) 2))))
+
+;; A V2 data page with independent logical row and physical value counts.
+(def- rows-page ((n i64) (r i64) (enc i64)) -> (list i64)
+  (list 21 6 21 0 21 0 92 21 (* 2 n) 21 0 21 (* 2 r) 21 (* 2 enc) 21 0 21 0 0 0))
+
+;; Keep small extent and offset fields in the single-byte ZigZag range.
+(def- rows-column ((n i64) (size i64) (pos i64) (codes (list i64))) -> (list i64)
+  (append (list 38 0 28 21 12 25) (append codes (list 25 24 1 99 21 0 22 (* 2 n)
+          22 (* 2 size) 22 (* 2 size) 38 (* 2 pos) 0 0))))
+
+;; Set repetition_type explicitly, not by inference from a page's row count.
+(def- rows-rc ((data (list i64)) (n i64) (r i64) (rep i64) (codes (list i64))) -> i64
+  (let ((sz (length data)))
+    (status (wrap-par1 data (append (list 21 2 25 44 72 1 115 21 2 0 21 12 37 (* 2 rep) 24 1 99 0
+                                          22 (* 2 r) 25 28 25 28)
+            (append (rows-column n sz 4 codes) (list 22 (* 2 sz) 22 (* 2 r) 0 0)))) 16)))
+
+;; A repeated group with an optional child, followed by a flat optional sibling.
+(def- pair-rc ((a (list i64)) (b (list i64)) (na i64) (nb i64) (rows i64) (flags i64)) -> i64
+  (let* ((x (length a)) (y (length b)) (codes (list 21 0))
+         (schema (list 21 2 25 76 72 1 115 21 4 0 53 4 24 1 103 21 2 0
+                       21 12 37 2 24 1 99 0 21 12 37 2 24 1 100 0 22 (* 2 rows) 25 28 25 44))
+         (cols (append (rows-column na x 4 codes) (rows-column nb y (+ 4 x) codes))))
+    (status (wrap-par1 (append a b) (append schema (append cols (cons 22 (append (small-zz (+ x y)) (list 22 (* 2 rows) 0 0)))))) flags)))
+
+;; Reject each off-diagonal encoding pair, including RLE vs BIT_PACKED and 9 vs ALP.
+(def- encoding-grid ((i i64) (j i64)) -> bool
+  (cond ((< i 0) t) ((or (= i 1) (< j 0)) (encoding-grid (- i 1) 10))
+        ((or (= j 1) (= i j)) (encoding-grid i (- j 1)))
+        (t (and (= (coded-rc (rows-page 1 1 i) (list 21 (* 2 j))) -10) (encoding-grid i (- j 1))))))
+
+;; A deferred nonempty group: unknown field 12 has eight struct levels inside
+;; ColumnMetaData. The uncompressed size differs from the compressed size.
+(def- deferred-slots? () -> bool
+  (let* ((prefix (list 21 2 38 2 25 28 25 28 38 0 28 21 12 25 21 0 25 24 1 99 21 2 22 2 22 48 22 34 38 8))
+         (deep (cons 60 (records (list 28) 7 (records (list 0) 8 nil))))
+         (suffix (list 0 0 22 48 22 2 0 9 4 44 72 1 115 21 2 0 21 12 37 0 24 1 99 0 0))
+         ((b !u8-vec) (wrap-par1 (data-header) (append prefix (append deep suffix))))
+         ((m !i64-vec) (pq/parquet-validate-into b 0 (u8-vec-len b) 0 4096 16 16 16 24 (pq/parquet-meta-new))))
+    (and (= (pq/parquet-meta-rc m) 0) (= (i64-vec-ref m 8) 17) (= (i64-vec-ref m 9) 24))))
+
+;; Different low and high words: 31 INT32 columns then BYTE_ARRAY at leaf 31.
+(def- deferred-wide ((last i64)) -> i64
+  (let* ((chunk (list 38 0 28 21 2 25 21 0 25 24 1 99 21 0 22 0 22 0 22 0 38 0 0 0))
+         (end (list 38 0 28 21 last 25 21 0 25 24 1 99 21 0 22 0 22 0 22 0 38 0 0 0
+                    22 0 22 0 0 9 4 252 33 72 1 115 21 64 0))
+         (leaves (records (list 21 2 37 0 24 1 99 0) 31 (list 21 12 37 0 24 1 99 0 0))))
+    (status (wrap-par1 nil (append (list 21 2 38 0 25 28 25 252 32) (records chunk 31 (append end leaves)))) 16)))
+
+;; Early groups must receive the same flags and limits as groups following the schema.
+(def- early-rc ((cols (list i64)) (n i64) (flags i64) (cap i64) (uncomp i64)) -> i64
+  (let* ((leaf (list 21 12 37 0 24 1 99 0))
+         (prefix (list 21 2 38 2 25 28 25 (+ 12 (* n 16))))
+         (tail (list 22 34 22 2 0 9 4 (+ 28 (* n 16)) 72 1 115 21 (* 2 n) 0))
+         ((b !u8-vec) (wrap-par1 (data-header) (append prefix (append cols (append tail (records leaf n (list 0))))))))
+    (pq/parquet-validate b 0 (u8-vec-len b) flags 4096 16 1 cap uncomp)))
+
+;; A stale path word of 256 must not authorize an out-of-file opaque offset of 256.
+(def- opaque-offset ((offset (list i64))) -> i64
+  (let* ((leaves (records (list 21 12 37 0 24 1 99 0) 8 (list 21 12 37 4 24 1 99 0)))
+         (cols (records (list 38 0 120 1 97 0) 8 (list 22 0 22 2 0 0)))
+         (first (append (list 22 2 25 28 25 156 38) (append offset (list 120 1 97 0)))))
+    (status (wrap-par1 nil (append (list 21 2 25 172 72 1 115 21 18 0) (append leaves (append first cols)))) 0)))
+
+;; Compare a repeated subtree, a nested repeated group and a root marked REPEATED.
+;; A root never grants repetition to a flat leaf. Each page carries two values for one row.
+(def- tree-rc ((schema (list i64)) (n i64)) -> i64
+  (let* ((page (rows-page 2 1 0)) (a (rows-column 2 21 4 (list 21 0)))
+         (cols (if (= n 1) a (append a (rows-column 2 21 25 (list 21 0)))))
+         (group (append (list 22 2 25 28 25 (+ 12 (* n 16))) (append cols (list 22 (* n 42) 22 2 0 0)))))
+    (status (wrap-par1 (records page n nil) (append (list 21 2 25) (append schema group))) 16)))
+
+;; ZigZag of a small nonnegative offset or size, in one or two compact bytes.
+(def- small-zz ((n i64)) -> (list i64)
+  (if (< n 64) (list (* 2 n)) (list (+ 128 (mod (* 2 n) 128)) (/ n 64))))
+
+;; Each column has its own 21-byte V2 page. Only the selected leaf needs repetition.
+(def- path-columns ((i i64) (target i64) (acc (list i64))) -> (list i64)
+  (if (< i 0) acc
+    (let* ((nv (if (= i target) 4 2)) (pos (small-zz (+ 4 (* 21 i))))
+           (col (list 38 0 28 21 12 25 21 0 25 24 1 99 21 0 22 nv 22 42 22 42 38)))
+      (path-columns (- i 1) target (append col (append pos (cons 0 (cons 0 acc))))))))
+
+;; Exercise both temporary growth from 10 slots and reuse of caller-owned scratch.
+(def- path-file ((n i64) (target i64) (rep i64)) -> !u8-vec
+  (let* ((flat (list 21 12 37 0 24 1 99 0)) (page (rows-page 1 1 0)) (k (- (- n 1) target))
+         (head (append (list 21 2 25 252 (+ n 1) 72 1 115 21) (small-zz n)))
+         (stop (cons 22 (append (small-zz (* n 21)) (list 22 2 0 0))))
+         (group (append (list 22 2 25 28 25 252 n) (path-columns (- n 1) target stop)))
+         (tail (if (< rep 0) (records flat n group)
+                 (records flat rep (append (list 21 12 37 4 24 1 99 0) (records flat (- (- n 1) rep) group))))))
+    (wrap-par1 (records page target (append (rows-page 2 1 0) (records page k nil))) (append head (cons 0 tail)))))
+
+;; Verify the status and the public size after temporary allocation, then change schema in place.
+(def- path-meta ((b &u8-vec) (m !i64-vec)) -> !i64-vec
+  (pq/parquet-validate-into b 0 (u8-vec-len b) 16 65536 128 1 128 4096 m))
+
+;; Opposite bits at 48 and 96 distinguish the second and third words.
+(def- test-wide-paths () -> i64
+  (let* (((a !i64-vec) (path-meta (path-file 50 48 48) (pq/parquet-meta-new)))
+         ((b !i64-vec) (path-meta (path-file 97 96 96) (i64-vec-make 12 0)))
+         (ok (and (= (i64-vec-len b) 12) (= (pq/parquet-meta-rc b) 0)))
+         ((c !i64-vec) (path-meta (path-file 97 96 -1) b)))
+    (cond ((not (= (status (path-file 49 48 -1) 16) -10)) 731)
+          ((not (= (pq/parquet-meta-rc a) 0)) 732)
+          ((not (= (i64-vec-len a) 10)) 733)
+          ((not (= (status (path-file 97 96 96) 16) 0)) 734)
+          ((not (= (status (path-file 97 96 48) 16) -10)) 735)
+          ((not ok) 736)
+          ((not (= (pq/parquet-meta-rc c) -10)) 737)
+          (t 0))))
+
+;; Every early rejection has a matching permissive control.
+(def- test-order () -> i64
+  (let* ((compressed (list 38 0 28 21 12 25 21 0 25 24 1 99 21 2 22 2 22 34 22 34 38 8 0 0))
+         (opaque (list 38 0 120 1 97 0)) (pair (append opaque opaque))
+         (leaf (list 21 12 37 2 24 1 99 0)) (root (list 72 1 115 21 2 0))
+         (group (list 53 4 24 1 103 21 2 0)) (inner (append group leaf))
+         (outer (append (list 92 72 1 115 21 2 0 53 4 24 1 111 21 4 0) (append inner leaf))))
+    (cond ((not (= (early-rc compressed 1 0 1 17) 0)) 741)
+          ((not (= (early-rc compressed 1 4 1 17) -8)) 742)
+          ((not (= (early-rc opaque 1 0 1 17) 0)) 743)
+          ((not (= (early-rc opaque 1 1 1 17) -9)) 744)
+          ((not (= (early-rc pair 2 0 2 17) 0)) 745)
+          ((not (= (early-rc pair 2 0 1 17) -6)) 746)
+          ((not (= (early-rc compressed 1 0 1 16) -11)) 747)
+          ((not (= (tree-rc (cons 60 (append root (append (list 72 1 103 21 2 0) leaf))) 1) -5)) 748)
+          ((not (= (tree-rc (cons 60 (append root inner)) 1) 0)) 749)
+          ((not (= (tree-rc outer 2) 0)) 750)
+          ((not (= (tree-rc (append (list 44 53 4 24 1 115 21 2 0) leaf) 1) -10)) 751)
+          ((not (= (opaque-offset (list 0)) 0)) 752)
+          ((not (= (opaque-offset (list 128 4)) -7)) 753)
+          ((not (= (status (wrap-par1 nil (list 21 2 38 0 25 12 9 4 44 72 1 115 21 2 0 21 12 37 4 24 1 99 0 0)) 0) 0)) 754)
+          (t (test-wide-paths)))))
+
+;; The known V2 lower bound survives every placement of V1; exact totals
+;; survive a dictionary and later V1 columns, but not a V1 page in that chunk.
+(def- test-row-paths () -> i64
+  (let* ((p (list 21 0)) (v1 (list 21 0 21 0 21 0 44 21 2 21 0 21 6 21 6 0 0))
+         (two (list 21 0 21 0 21 0 44 21 4 21 0 21 6 21 6 0 0))
+         (dict (list 21 4 21 0 21 0 76 21 2 21 0 0 0))
+         (a (rows-page 2 1 0)) (b (rows-page 2 2 0)) (c (rows-page 1 1 0)) (bb (append b b)))
+    (cond
+      ((not (= (rows-rc (rows-page 4 1 0) 4 1 0 p) -10)) 701)
+      ((not (= (rows-rc (rows-page 4 1 0) 4 1 1 p) -10)) 702)
+      ((not (= (rows-rc (rows-page 4 0 0) 4 0 2 p) -10)) 703)
+      ((not (= (header-rc (rows-page 4 0 0)) -10)) 704)
+      ((not (= (rows-rc (rows-page 0 0 0) 0 0 0 p) 0)) 705)
+      ((not (= (pair-rc a c 2 1 1 16) 0)) 706)
+      ((not (= (pair-rc a a 2 2 1 16) -10)) 707)
+      ((not (= (pair-rc v1 v1 1 5 5 0) -7)) 708)
+      ((not (= (exaggerated (list 10)) -7)) 709)
+      ((not (= (pair-rc a b 2 2 2 16) -10)) 710)
+      ((not (= (pair-rc a two 2 2 2 16) -10)) 711)
+      ((not (= (rows-rc (append dict a) 2 2 2 p) -10)) 712)
+      ((not (= (rows-rc (append v1 c) 2 2 0 p) 0)) 713)
+      ((not (= (rows-rc (append c v1) 2 2 0 p) 0)) 714)
+      ((not (= (rows-rc (append bb v1) 5 3 2 p) -10)) 715)
+      ((not (= (rows-rc (append b (append v1 b)) 5 3 2 p) -10)) 716)
+      ((not (= (rows-rc (append v1 bb) 5 3 2 p) -10)) 717)
+      ((not (= (rows-rc (append v1 bb) 5 4 2 p) 0)) 718)
+      ((not (= (rows-rc (append v1 (rows-page 1 1 8)) 2 2 0 (list 37 0 16)) -10)) 719)
+      ((not (encoding-grid 10 10)) 720)
+      ((not (= (rows-rc (data-header) 0 0 0 (list 5)) -7)) 721)
+      ((not (= (leaf-rc (list 21 12 37 6 24 1 99)) -5)) 722)
+      ((not (deferred-slots?)) 723)
+      ((not (= (deferred-wide 12) 0)) 724)
+      ((not (= (deferred-wide 2) -7)) 725)
+      ((not (= (pair-rc (append b v1) v1 3 1 1 16) -10)) 726)
+      ((not (= (pair-rc v1 (append b v1) 1 3 1 16) -10)) 727)
+      ((not (= (pair-rc (append c v1) v1 2 1 1 16) 0)) 728)
+      ((not (= (pair-rc v1 (append c v1) 1 2 1 16) 0)) 729)
+      ((not (= (pair-rc (append c v1) (append b v1) 2 3 1 16) -10)) 730)
+      (t (test-order)))))
+
+;; Mixed column counts, encoding prerequisites, page sizes and extension wire types.
+(def- test-seal () -> i64
+  (let* ((plain (list 21 0 21 0 21 0 44 21 2 21 0 21 6 21 6 0 0))
+         (v2 (list 21 6 21 0 21 0 92 21 2 21 0 21 0 21 0 21 0 21 0 0 0))
+         (nested (list 21 6 21 0 21 0 92 21 4 21 0 21 2 21 0 21 0 21 0 0 0))
+         (dict (list 21 4 21 0 21 0 76 21 2 21 0 0 0))
+         (rle (list 21 0 21 0 21 0 44 21 2 21 16 21 6 21 6 0 0))
+         (pd (list 21 0 21 0 21 0 44 21 2 21 4 21 6 21 6 0 0))
+         (small (list 21 0 21 2 21 0 44 21 2 21 0 21 6 21 6 0 0))
+         (large (list 21 0 21 0 21 2 44 21 2 21 0 21 6 21 6 0 0 0)))
+    (cond
+      ((not (wide-sweep 31)) 651)
+      ((not (group-slots?)) 652)
+      ((not (= (exaggerated (list 208 15)) -7)) 653)
+      ((not (= (exaggerated (list 254 255 255 255 255 255 255 255 15)) -7)) 654)
+      ((not (= (status (chunk-frame v2 1 21 21 4 nil nil) 16) -10)) 655)
+      ((not (= (rows-rc nested 2 1 2 (list 21 0)) 0)) 656)
+      ((not (= (rows-rc (append nested nested) 4 1 2 (list 21 0)) -10)) 657)
+      ((not (= (status (chunk-frame small 1 18 17 4 nil nil) 16) -10)) 658)
+      ((not (= (status (chunk-frame large 1 17 18 4 nil nil) 16) -10)) 659)
+      ((not (= (coded-rc plain (list 5)) -7)) 660)
+      ((not (= (coded-rc plain (list 21 6)) -10)) 661)
+      ((not (= (coded-rc rle (list 21 16)) -10)) 662)
+      ((not (= (coded-rc pd (list 21 4)) -10)) 663)
+      ((not (= (coded-rc (append dict rle) (list 37 0 16)) 0)) 664)
+      ((not (= (coded-rc (append dict pd) (list 21 4)) 0)) 665)
+      ((not (= (coded-rc plain (list 22 0)) -4)) 666)
+      ((not (= (status (chunk-frame (list 21 2 21 0 21 0 60 0 0) 0 9 9 4 nil nil) 16) -10)) 667)
+      ((not (= (changed 78 1) -7)) 668)
+      ((not (= (leaf-rc (list 21 12 56 1 99)) -5)) 669)
+      ((not (= (footer-rc (list 41 29 1) 0 0) -4)) 670)
+      ((not (= (footer-rc (list 43 1 61 0 0) 0 0) -4)) 671)
+      ((not (= (footer-rc (cons 41 (records (list 25) 7 (list 19 42))) 0 0) 0)) 672)
+      ((not (= (footer-rc (cons 41 (records (list 25) 8 (list 19 42))) 0 0) -6)) 673)
+      ((not (= (footer-rc (cons 43 (records (list 1 59 0) 7 (list 1 51 0 0))) 0 0) 0)) 674)
+      ((not (= (footer-rc (cons 43 (records (list 1 59 0) 8 (list 1 51 0 0))) 0 0) -6)) 675)
+      ((not (equal (pq/parquet-err-msg -10) "parquet: malformed PageHeader (v1/v2)")) 676)
+      ((not (equal (pq/parquet-err-msg -11) "parquet: decompression bomb or size sum overflow")) 677)
+      (t 0))))
+
+;; Vary a valid compact name byte so the same guard checks can run as fuzz seeds.
+(def- guard-cases ((x i64)) -> i64
+  (let* ((cm (list 21 12 25 21 0 25 24 1 x 21 0 22 0 22 0 22 0 38 0 0))
+         (chunk (append (list 28 25 28 38 0 28) cm)) (rg (append (schema-prefix) (append chunk (list 0))))
+         (early (append (list 21 2 38 0 25) (append chunk (list 0 22 0 22 0 0 9 4 44 72 1 115 21 2 0 21))))
+         (swapped (append early (list 2 37 0 24 1 x 0 0)))
+         (matching (append early (list 12 37 0 24 1 x 0 0))))
+    (cond
+      ((not (= (leaf-rc (list 21 12 56 1 x 21 2)) -5)) 611)
+      ((not (= (leaf-rc (list 21 14 21 0 40 1 x)) -5)) 612)
+      ((not (= (leaf-rc (list 21 16 56 1 x)) -5)) 613)
+      ((not (= (leaf-rc (list 21 12 5 2 12 56 1 x)) -5)) 614)
+      ((not (= (leaf-rc (list 21 12 56 1 x 8 8 1 x)) -5)) 615)
+      ((not (= (status (wrap-par1 nil swapped) 0) -7)) 616)
+      ((not (= (status (wrap-par1 nil matching) 16) 0)) 6160)
+      ((not (= (status (wrap-par1 nil (append rg (list 38 2 0 0))) 16) -7)) 617)
+      ((not (= (status (wrap-par1 nil (append rg (list 22 0 0 0))) 16) -7)) 618)
+      ((not (= (status (wrap-par1 nil (append rg (list 22 0 22 2 6 6 2 0 0))) 16) -7)) 619)
+      ((not (= (status (wrap-par1 nil (append (schema-prefix) (append (list 28 25 28 60) (append cm (list 0 22 0 22 2 0 0))))) 16) -7)) 620)
+      ((not (= (footer-rc (list 88 1 x) 0 1) -9)) 621)
+      ((not (= (optional-rc nil (list 104 0) 0) -7)) 622)
+      ((not (= (optional-rc nil (list 85 0) 0) -7)) 623)
+      ((not (= (footer-rc (list 3 0 x) 0 0) -4)) 624)
+      ((not (= (footer-rc (list 102 128 128 128 128 128 128 128 128 128 2) 0 0) -4)) 625)
+      ((not (= (optional-rc (list 5 2 12) nil 0) -7)) 626)
+      ((not (= (optional-rc nil (list 6 4 0) 0) -7)) 627)
+      ((not (= (optional-rc nil (append (list 12 6) cm) 0) -7)) 628)
+      ((not (= (optional-rc nil (list 22 8 21 2 6 8 8) 0) -7)) 629)
+      ((not (= (optional-rc nil (list 54 8 21 2 5 14 2) 0) -7)) 630)
+      ((not (= (footer-rc (list 9 4 28 72 1 x 0) 0 0) -5)) 631)
+      ((not (= (header-rc (list 21 0 21 0 21 0 44 21 2 21 0 21 6 21 0 0 0)) -10)) 632)
+      ((not (= (header-rc (list 21 4 21 0 21 0 76 21 2 21 6 0 0)) -10)) 633)
+      ((not (= (status (wrap-par1 nil (list 21 2 25 28 21 12 56 1 x 0 22 0 25 0 0)) 0) -5)) 634)
+      ((not (= (changed 57 2) -7)) 635)
+      (t 0))))
+
+;; Sweep every possible content byte at the guarded field boundaries.
+(def guard-sweep ((x i64)) -> i64
+  (if (< x 0) 0 (let ((r (guard-cases x))) (if (= r 0) (guard-sweep (- x 1)) r))))
+
+;; Spin encode-into, validate-into, and validate-page-header-into reusing caller buffers.
+(def- spin-reuse ((src &u8-vec) (dst !u8-vec) (meta !i64-vec) (pmeta !i64-vec)
+                  (n i64) (acc i64)) -> i64
+  (if (<= n 0) acc
+    (let* (((d2 !u8-vec) (pq/parquet-encode-min-into src 0 64 dst 0))
+           ((m2 !i64-vec) (pq/parquet-validate-into d2 0 (u8-vec-len d2) 31 4096 16 16 16 65536 meta))
+           ((pm2 !i64-vec) (pq/parquet-validate-page-header-into d2 4 87 4096 pmeta))
+           (rc (+ (i64-vec-ref m2 0) (i64-vec-ref pm2 0))))
+      (spin-reuse src d2 m2 pm2 (- n 1) (+ acc rc)))))
+
+;; Run n steady-state encode+validate+page-header reuse iterations for GC delta probing.
+(def- run-reuse-probe ((n i64)) -> i64
+  (let* (((src !u8-vec) (u8-vec-make 64 42))
+         (sz (pq/parquet-encode-min-size 64))
+         ((dst !u8-vec) (u8-vec-make sz 0))
+         ((meta !i64-vec) (pq/parquet-meta-new))
+         ((pmeta !i64-vec) (pq/parquet-page-meta-new)))
+    (spin-reuse src dst meta pmeta n 0)))
+
+;; Small reuse probe (200 iterations) for comparing steady-state GC stats.
+(def gc-probe-small () -> i64 (run-reuse-probe 200))
+
+;; Large reuse probe (20000 iterations) verifying 0 B steady-state GC allocation delta.
+(def gc-probe-large () -> i64 (run-reuse-probe 20000))
+
+;; Malformed page and extreme invalid spans must also reuse the caller's storage.
+(def- spin-invalid ((b &u8-vec) (m !i64-vec) (p !i64-vec) (k i64)) -> i64
+  (if (= k 0) 0
+    (let* ((mx 1152921504606846975) (mn -1152921504606846976)
+           ((m !i64-vec) (pq/parquet-validate-into b 0 (u8-vec-len b) 31 mx mx mx mx mx m))
+           (rc (pq/parquet-meta-rc m))
+           ((m !i64-vec) (pq/parquet-validate-into b mx mx 0 mx mx mx mx mx m))
+           ((p !i64-vec) (pq/parquet-validate-page-header-into b mn mx mx p)))
+      (if (and (= rc -10) (= (pq/parquet-meta-rc m) -1) (= (i64-vec-ref p 0) -1))
+        (spin-invalid b m p (- k 1)) 641))))
+
+;; Reuse a single inconsistent page across the requested number of iterations.
+(def gc-invalid ((k i64)) -> i64
+  (spin-invalid (u8-vec-set (pq/parquet-encode-min (u8-vec-make 4 0) 0 4) 12 4)
+                (pq/parquet-meta-new) (pq/parquet-page-meta-new) k))
+
+;; Drive malformed tenth-byte varints through the extension skipper on every iteration.
+(def- varint-loop ((b &u8-vec) (m !i64-vec) (n i64)) -> i64
+  (if (<= n 0) 0
+    (let (((r !i64-vec) (pq/parquet-validate-into b 0 (u8-vec-len b) 16 4096 16 16 16 4096 m)))
+      (if (= (pq/parquet-meta-rc r) -4) (varint-loop b r (- n 1)) 642))))
+
+;; Keep all fixture construction outside the measured loop.
+(def gc-varint ((n i64)) -> i64
+  (varint-loop (wrap-par1 nil (list 21 2 25 28 72 1 114 0 22 0 25 12 102 255 255 255 255 255 255 255 255 255 2 0))
+               (pq/parquet-meta-new) n))
+
+;; External files may exceed the smaller synthetic-test caps.
+(def corpus-rc ((raw str)) -> i64
+  (pq/parquet-validate (str-to-u8 raw) 0 (len raw) 18 16777216 65536 65536 1048576 1073741824))
+
+;; Verify the real 32-column boundary independently of the small synthetic controls.
+(def boundary-fixture ((raw str)) -> bool
+  (let (((m !i64-vec) (pq/parquet-validate-into (str-to-u8 raw) 0 (len raw) 31 65536 33 1 32 1048576 (pq/parquet-meta-new))))
+    (and (= (pq/parquet-meta-rc m) 0) (= (i64-vec-ref m 4) 33) (= (i64-vec-ref m 7) 32))))
+
+;; Run all parquet_checked conformance, interop, policy, and steady-state reuse tests.
+(def main () -> str
+  (let* ((r1 (test-encoder-and-interop))
+         (r2 (test-args-and-caps))
+         (r3 (test-magic-footer-thrift-fmd))
+         (r4 (test-caps-bounds-codecs-policies))
+         (r5 (test-page-headers))
+         (r6 (test-extents))
+         (r7 (test-chunk-policy))
+         (r8 (test-page-shapes))
+         (r9 (test-reconcile)) (r10 (test-optional)) (r11 (test-encodings)) (r12 (guard-cases 99))
+         (r13 (test-seal)) (r14 (test-row-paths)) (spin (+ (run-reuse-probe 2000) (+ (gc-invalid 200) (gc-varint 200)))))
+    (cond
+      ((not (= r1 0)) (error (cat "parquet_checked_test: encoder/interop failed: " (str r1))))
+      ((not (= r2 0)) (error (cat "parquet_checked_test: args/caps failed: " (str r2))))
+      ((not (= r3 0)) (error (cat "parquet_checked_test: magic/footer/thrift/fmd failed: " (str r3))))
+      ((not (= r4 0)) (error (cat "parquet_checked_test: caps/bounds/codecs/policies failed: " (str r4))))
+      ((not (= r5 0)) (error (cat "parquet_checked_test: page-headers failed: " (str r5))))
+      ((not (= r6 0)) (error (cat "parquet_checked_test: extents failed: " (str r6))))
+      ((not (= r7 0)) (error (cat "parquet_checked_test: column policy failed: " (str r7))))
+      ((not (= r8 0)) (error (cat "parquet_checked_test: page shape failed: " (str r8))))
+      ((not (= r9 0)) (error (cat "parquet_checked_test: reconcile failed: " (str r9))))
+      ((not (= r10 0)) (error (cat "parquet_checked_test: optional fields failed: " (str r10))))
+      ((not (= r11 0)) (error (cat "parquet_checked_test: encoding failed: " (str r11))))
+      ((not (= r12 0)) (error (cat "parquet_checked_test: guard failed: " (str r12))))
+      ((not (= r13 0)) (error (cat "parquet_checked_test: reconciliation guards failed: " (str r13))))
+      ((not (= r14 0)) (error (cat "parquet_checked_test: row paths failed: " (str r14))))
+      ((not (= spin 0)) (error (cat "parquet_checked_test: zero-alloc spin failed: " (str spin))))
+      (t "PARQUET_CHECKED_OK ALL_TESTS_PASSED"))))

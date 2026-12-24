@@ -1,0 +1,1664 @@
+#!/usr/bin/env alien-run
+;;; Real-production mutant testing + 500,000-iteration decorrelated property fuzzer
+;;; + 10,000-iteration raw random-byte robustness sweep for lib/parquet_checked.aln
+;;; (Apache Parquet PAR1 file footer, Thrift TCompactProtocol FileMetaData,
+;;; SchemaElement, RowGroup, ColumnChunk, ColumnMetaData, PageHeader v1/v2
+;;; checked validator, and canonical minimal Parquet 1.0 encoder).
+;;;
+;;; 1. Runs 500,000 deterministic decorrelated property fuzz iterations using
+;;;    xorshift32 + 32-bit splitmix avalanche mixing (`rng-mix`) with a fresh
+;;;    independent PRNG draw per field, branch-local draws, and `rng-advance` past
+;;;    byte-fill loops across 10 suites (30 distinct non-coupled scenario buckets)
+;;;    plus a 10,000-iteration raw random-byte robustness sweep.
+;;; 2. Reads bench/verify/parquet_checked/parquet_roots.txt, precompiles
+;;;    AlienPrelude.olean, AlienTypedPrelude.olean, and ParquetCheckedExtracted.olean
+;;;    once, positive-control checks unmutated ParquetCheckedProof.lean on Lean 4.36.0,
+;;;    indexes all top-level public `theorem` declarations in one single-pass O(lines)
+;;;    scan stopping at `#print axioms `, validates the 100-mutant catalog in O(M) via
+;;;    `(map str bool)` (exact count 100, zero duplicate IDs, zero duplicate edits,
+;;;    unique needles, 94 distinct public targets), injects 100 real-production faults into
+;;;    temp copies of lib/parquet_checked.aln, re-extracts ParquetCheckedExtracted with
+;;;    `--typed --import-prelude`, enforces result-count == mutant-count across all 4
+;;;    parallel phases, and asserts Lean rejects each mutant inside its pinned PUBLIC
+;;;    theorem span.
+;;;
+;;; Clean-room pattern inspired by anthropics/rattle
+;;; (https://github.com/anthropics/rattle, Anthropic PBC, Apache-2.0).
+(import sh :as sh)
+(import str :as s)
+(import parquet_checked :as pq)
+
+;; ============================================================================
+;; 1. Shared Utilities, O(lines) Public-Theorem Indexer & Diagnostic Matcher
+;; ============================================================================
+
+;; Replace the unique occurrence of needle in haystack; returns (nil . haystack) if 0 or >= 2 hits.
+(def- replace-unique ((haystack str) (needle str) (repl str)) -> (values bool str)
+  (let ((idx (string-find haystack needle 0)))
+    (if (or (fx< idx 0) (fx>= (string-find haystack needle (fx+ idx 1)) 0))
+      (values nil haystack)
+      (values t (cat (sub haystack 0 idx) (cat repl (sub haystack (fx+ idx (len needle)) (len haystack))))))))
+
+;; True iff needle occurs exactly once in haystack.
+(def- needle-unique? ((haystack str) (needle str)) -> bool
+  (let ((idx (string-find haystack needle 0)))
+    (and (fx>= idx 0) (fx< (string-find haystack needle (fx+ idx 1)) 0))))
+
+;; Lookup roots column for mod-name in bench/verify/parquet_checked/parquet_roots.txt.
+(def- find-manifest-roots ((lines (list str)) (mod-name str)) -> str
+  (if (null lines)
+    ""
+    (let* ((ln (s/trim (car lines)))
+           (cols (if (fx> (len ln) 0) (s/split-str ln "|") nil)))
+      (if (and (fx= (length cols) 4) (equal (car cols) mod-name))
+        (nth 3 cols)
+        (find-manifest-roots (cdr lines) mod-name)))))
+
+;; True when line starts a new top-level Lean declaration / boundary ending the previous theorem.
+(def- thm-boundary-line? ((t0 str)) -> bool
+  (or (s/starts-with t0 "/-") (s/starts-with t0 "theorem ") (s/starts-with t0 "private theorem ")
+      (s/starts-with t0 "set_option maxRecDepth ") (s/starts-with t0 "#print axioms ")
+      (s/starts-with t0 "inductive ") (s/starts-with t0 "def ")
+      (s/starts-with t0 "private def ") (s/starts-with t0 "end ")))
+
+;; Scan exact Lean identifier boundary starting at index i (stops at whitespace/delimiter/CR).
+(def- scan-ident-end ((st str) (i i64)) -> i64
+  (if (fx>= i (len st))
+    i
+    (let ((c (byte st i)))
+      (if (or (fx= c 32) (fx= c 9) (fx= c 13) (fx= c 58) (fx= c 40) (fx= c 123) (fx= c 91))
+        i
+        (scan-ident-end st (fx+ i 1))))))
+
+;; Single-pass O(lines) indexer for top-level public `theorem <name>` spans, stopping at `#print axioms `.
+(def- index-thm-spans-loop ((lines (list str)) (ln i64) (cur-name str) (cur-start i64)
+                            (acc (map str (pair i64 i64)))) -> (map str (pair i64 i64))
+  (if (null lines)
+    (if (fx> (len cur-name) 0) (put acc cur-name (cons cur-start (fx- ln 1))) acc)
+    (let* ((t0 (car lines))
+           (acc1 (if (and (fx> (len cur-name) 0) (thm-boundary-line? t0))
+                   (put acc cur-name (cons cur-start (fx- ln 1)))
+                   acc)))
+      (cond
+        ((s/starts-with t0 "#print axioms ") acc1)
+        ((s/starts-with t0 "theorem ")
+         (let ((nm (sub t0 8 (scan-ident-end t0 8))))
+           (index-thm-spans-loop (cdr lines) (fx+ ln 1) nm ln acc1)))
+        ((thm-boundary-line? t0)
+         (index-thm-spans-loop (cdr lines) (fx+ ln 1) "" -1 acc1))
+        (t
+         (index-thm-spans-loop (cdr lines) (fx+ ln 1) cur-name cur-start acc1))))))
+
+;; Build O(lines) map from top-level public theorem name to 1-indexed [start . end] span.
+(def- index-thm-spans ((lines (list str))) -> (map str (pair i64 i64))
+  (index-thm-spans-loop lines 1 "" -1 (make-map)))
+
+;; O(1) lookup of 1-indexed [start . end] line span for an exact public theorem name.
+(def- find-thm-span ((idx (map str (pair i64 i64))) (target-thm str)) -> (pair i64 i64)
+  (let ((sp (get idx target-thm)))
+    (if (null sp) (cons -1 -1) sp)))
+
+;; Parse decimal integer prefix starting at position i of st; returns -1 if none.
+(def- parse-uint ((st str) (i i64) (acc i64) (seen bool)) -> i64
+  (if (fx>= i (len st))
+    (if seen acc -1)
+    (let ((c (byte st i)))
+      (cond
+        ((and (fx>= c 48) (fx<= c 57)) (parse-uint st (fx+ i 1) (fx+ (fx* acc 10) (fx- c 48)) t))
+        (seen acc)
+        (t -1)))))
+
+;; Resource failures invalidate the whole job, even after a genuine proof error.
+(def- resource-error? ((diag str)) -> bool
+  (let ((d (string-downcase diag)))
+    (or (s/contains d "heartbeat") (s/contains d "timeout")
+        (s/contains d "deep recursion") (s/contains d "maxrecdepth")
+        (s/contains d "excessive memory") (s/contains d "interrupted")
+        (s/contains d "aborted") (s/contains d "std::bad_alloc")
+        (s/contains d "not enough memory") (s/contains d "memory exhausted")
+        (s/contains d "cannot allocate memory") (s/contains d "memory limit exceeded")
+        (s/contains d "segmentation fault") (s/contains d "killed")
+        (s/contains d "`sorry`") (s/contains d "'sorry'") (s/contains d "sorryax")
+        (>= (string-find d "maximum recursion" 0) 0) (>= (string-find d "stack overflow" 0) 0)
+        (>= (string-find d "out of memory" 0) 0))))
+
+;; Only proof failures qualify, not missing names, elaborator setup errors or lint.
+(def- proof-message? ((ln str)) -> bool
+  (or (>= (string-find ln "unsolved goals" 0) 0) (>= (string-find ln "Type mismatch" 0) 0)
+      (>= (string-find ln "type mismatch" 0) 0) (>= (string-find ln "omega could not prove" 0) 0)
+      (>= (string-find ln "Tactic `rewrite` failed" 0) 0) (>= (string-find ln "Tactic `rfl` failed" 0) 0)
+      (>= (string-find ln "Tactic `decide` proved" 0) 0) (>= (string-find ln "tactic 'decide' proved" 0) 0)))
+
+;; Consume a nonempty decimal coordinate and its colon, without converting it.
+(def- coordinate-end ((ln str) (start i64) (i i64)) -> i64
+  (cond ((>= i (len ln)) -1)
+        ((and (> i start) (= (byte ln i) 58)) (+ i 1))
+        ((and (>= (byte ln i) 48) (<= (byte ln i) 57)) (coordinate-end ln start (+ i 1)))
+        (t -1)))
+
+;; Check the source span before looking at a diagnostic's continuation lines.
+;; Keep two bits, not a growing copy of every prefix of a multiline message.
+(def- diag-loop ((xs (list str)) (pfx str) (lo i64) (hi i64) (inside bool) (hit bool) (refuted bool)) -> bool
+  (if (null xs) hit
+    (let* ((ln (car xs)) (file (string-find ln ".lean:" 0)) (start (+ file 6))
+           (col (if (< file 0) -1 (coordinate-end ln start start)))
+           (end (if (< col 0) -1 (coordinate-end ln col col)))
+           (header (or (>= end 0) (s/starts-with ln pfx)))
+           (row (if (and (>= end 0) (s/starts-with ln pfx) (= start (len pfx)) (<= (- col start) 11))
+                  (parse-uint ln start 0 nil) -1))
+           (target (if header (and (>= end 0) (>= row lo) (<= row hi) (= (string-find ln " error:" end) end)) inside)))
+      (cond
+        ((and header (not target)) nil)
+        ((or (>= (string-find ln "sorryAx" 0) 0) (>= (string-find ln "declaration uses" 0) 0)) nil)
+        (t (diag-loop (cdr xs) pfx lo hi target
+                      (or hit (and target (or (proof-message? ln)
+                        (and refuted (s/contains ln "Tactic `decide` failed to reduce"))))) refuted))))))
+
+;; Normal nonzero Lean rejection only. Scan both streams for global resource failures first.
+(def- direct-kill? ((rc i64) (diag str) (pfx str) (lo i64) (hi i64)) -> bool
+  (and (= rc 1) (not (resource-error? diag))
+       (diag-loop (s/split-lines diag) pfx lo hi nil nil
+         (or (s/contains diag "'ParquetCheckedProof.parquet_mutant_counterexample' depends on axioms:")
+             (s/contains diag "'ParquetCheckedProof.parquet_mutant_counterexample' does not depend on any axioms")))))
+
+;; Pin multiline failures, inherited failures, and resource contamination on either side of a hit.
+(def- diagnostic-tests? () -> bool
+  (let ((p "P.lean:") (good "P.lean:8:2: error:\nunsolved goals\n"))
+    (and (direct-kill? 1 good p 8 9) (not (direct-kill? 124 good p 8 9))
+         (not (direct-kill? 1 good p 9 11)) (not (direct-kill? 2 good p 8 9))
+         (not (direct-kill? 1 "P.lean:8:2: error: Tactic `decide` failed to reduce" p 8 9))
+         (not (direct-kill? 1 "P.lean:8:2: error:\nOther.lean:1:1: error: unsolved goals" p 8 9))
+         (not (direct-kill? 1 "P.lean:8:2: error:\ndir/X.lean:1:0: warning:\nunsolved goals" p 8 9))
+         (not (direct-kill? 1 (cat good "Aborted (core dumped)") p 8 9))
+         (not (direct-kill? 1 (cat good "Stack overflow") p 8 9))
+         (not (direct-kill? 1 (cat good "std::bad_alloc") p 8 9))
+         (not (direct-kill? 1 (cat good "not enough memory") p 8 9))
+         (not (direct-kill? 1 (cat good "memory exhausted") p 8 9))
+         (not (direct-kill? 1 (cat "worker: Cannot allocate memory\n" good) p 8 9))
+         (not (direct-kill? 1 (cat good "process: MEMORY LIMIT EXCEEDED") p 8 9))
+         (not (direct-kill? 1 (cat good "signal: Segmentation fault (core dumped)") p 8 9))
+         (not (direct-kill? 1 (cat "worker KiLLeD by signal\n" good) p 8 9))
+         (not (direct-kill? 1 (cat good "`sorry`") p 8 9))
+         (not (direct-kill? 1 (cat good "'sorry'") p 8 9))
+         (not (direct-kill? 1 (cat good "deep recursion") p 8 9))
+         (not (direct-kill? 1 (cat good "maxRecDepth") p 8 9))
+         (not (direct-kill? 1 (cat good "excessive memory consumption") p 8 9))
+         (not (direct-kill? 1 (cat good "interrupted") p 8 9))
+         (not (direct-kill? 1 (cat good "stack overflow") p 8 9))
+         (not (direct-kill? 1 (cat good "out of memory") p 8 9))
+         (not (direct-kill? 1 (cat good "depends on axioms: [sorryAx]") p 8 9))
+         (not (direct-kill? 1 (cat good "maxHeartbeats") p 8 9))
+         (not (direct-kill? 1 (cat "(deterministic) timeout\n" good) p 8 9))
+         (not (direct-kill? 1 (cat good "deterministic timeout") p 8 9))
+         (not (direct-kill? 1 (cat good "maximum recursion depth") p 8 9)))))
+
+;; Copy required production lib/*.aln modules into a scratch directory.
+(def- copy-lib-files ((files (list str)) (dst-dir str)) -> bool (!fs !try)
+  (if (null files)
+    t
+    (let* ((f (car files))
+           (body (sh/read-file-or (sh/path-join "lib" f) "")))
+      (if (or (fx= (len body) 0) (not (sh/write-atomic (sh/path-join dst-dir f) body 420)))
+        nil
+        (copy-lib-files (cdr files) dst-dir)))))
+
+;; ============================================================================
+;; 2. Decorrelated 500,000-Iteration Property Fuzzer + 10,000 Raw-Byte Sweep
+;; ============================================================================
+
+;; xorshift32 state advance (strictly unsigned 32-bit inside 61-bit fixnums, period 2^32 - 1).
+(def- rng-step ((st i64)) -> i64
+  (let* ((x (if (fx= st 0) 2463534242 st))
+         (x1 (fxxor x (fxand (fxshl x 13) 4294967295)))
+         (x2 (fxxor x1 (fxshr x1 17)))
+         (x3 (fxxor x2 (fxand (fxshl x2 5) 4294967295))))
+    (if (fx= x3 0) 2463534242 x3)))
+
+;; Full-avalanche 32-bit splitmix bijection (multiplier 0x45d9f3b = 73244475 < 2^27, 61-bit safe).
+(def- rng-mix ((x i64)) -> i64
+  (let* ((a (fxand (fx* (fxxor x (fxshr x 16)) 73244475) 4294967295))
+         (b (fxand (fx* (fxxor a (fxshr a 16)) 73244475) 4294967295)))
+    (fxxor b (fxshr b 16))))
+
+;; Advance PRNG state k steps to decorrelate past variable-length byte-fill loops.
+(def- rng-advance ((st i64) (k i64)) -> i64
+  (if (fx<= k 0) st (rng-advance (rng-step st) (fx- k 1))))
+
+;; Fill k bytes of mutable byte vector b starting at offset o with value v.
+(def- fill-u8 ((b !u8-vec) (o i64) (k i64) (v i64)) -> !u8-vec
+  (if (fx<= k 0) b (fill-u8 (u8-vec-set b o v) (fx+ o 1) (fx- k 1) v)))
+
+;; Fill k bytes of mutable byte vector b starting at o using PRNG state st.
+(def- fill-rand-u8 ((b !u8-vec) (o i64) (k i64) (st i64)) -> !u8-vec
+  (if (fx<= k 0)
+    b
+    (let ((s1 (rng-step st)))
+      (fill-rand-u8 (u8-vec-set b o (fxand (rng-mix s1) 255)) (fx+ o 1) (fx- k 1) s1))))
+
+;; True iff all n bytes of b starting at index i equal v.
+(def- all-u8-eq? ((b &u8-vec) (i i64) (n i64) (v i64)) -> bool
+  (cond
+    ((fx>= i n) t)
+    ((not (fx= (u8-vec-ref b i) v)) nil)
+    (t (all-u8-eq? b (fx+ i 1) n v))))
+
+;; True iff k-byte slices a[ao..] and b[bo..] are byte-for-byte equal.
+(def- slice-u8-eq? ((a &u8-vec) (ao i64) (b &u8-vec) (bo i64) (k i64)) -> bool
+  (cond
+    ((fx<= k 0) t)
+    ((not (fx= (u8-vec-ref a ao) (u8-vec-ref b bo))) nil)
+    (t (slice-u8-eq? a (fx+ ao 1) b (fx+ bo 1) (fx- k 1)))))
+
+;; Fill n slots of i64 vector v starting at index i with sentinel val.
+(def- dirty-i64 ((v !i64-vec) (i i64) (n i64) (val i64)) -> !i64-vec
+  (if (fx>= i n) v (dirty-i64 (i64-vec-set v i val) (fx+ i 1) n val)))
+
+;; True iff all n slots of i64 vector v starting at index i equal val.
+(def- all-i64-eq? ((v &i64-vec) (i i64) (n i64) (val i64)) -> bool
+  (cond
+    ((fx>= i n) t)
+    ((not (fx= (i64-vec-ref v i) val)) nil)
+    (t (all-i64-eq? v (fx+ i 1) n val))))
+
+;; Increment coverage counter at bucket index idx in cov.
+(def- bump-cov ((cov !i64-vec) (idx i64)) -> !i64-vec
+  (i64-vec-set cov idx (fx+ (i64-vec-ref cov idx) 1)))
+
+;; Count how many coverage buckets in cov[i..n) were hit at least once.
+(def- count-cov-pos ((cov &i64-vec) (i i64) (n i64) (acc i64)) -> i64
+  (if (fx>= i n)
+    acc
+    (count-cov-pos cov (fx+ i 1) n (if (fx> (i64-vec-ref cov i) 0) (fx+ acc 1) acc))))
+
+;; Write a list of byte values into b starting at offset p.
+(def- write-bytes-loop ((b !u8-vec) (p i64) (xs (list i64))) -> !u8-vec
+  (if (null xs) b (write-bytes-loop (u8-vec-set b p (car xs)) (fx+ p 1) (cdr xs))))
+
+;; Write an unsigned 32-bit little-endian integer into b at offset p.
+(def- write-le32 ((b !u8-vec) (p i64) (v i64)) -> !u8-vec
+  (u8-vec-set
+    (u8-vec-set
+      (u8-vec-set (u8-vec-set b p (fxand v 255))
+                  (fx+ p 1) (fxand (fxshr v 8) 255))
+      (fx+ p 2) (fxand (fxshr v 16) 255))
+    (fx+ p 3) (fxand (fxshr v 24) 255)))
+
+;; Write the 4-byte ASCII PAR1 magic into b at offset p.
+(def- write-par1 ((b !u8-vec) (p i64)) -> !u8-vec
+  (u8-vec-set (u8-vec-set (u8-vec-set (u8-vec-set b p 80) (fx+ p 1) 65) (fx+ p 2) 82) (fx+ p 3) 49))
+
+;; Write a PAR1 + 8-byte data pad + fmd + LE32(len) + PAR1 frame at offset 0 of b (total len = 20 + len(fmd)).
+(def- write-fmd-frame ((b !u8-vec) (fmd (list i64))) -> !u8-vec
+  (let* ((fl (length fmd))
+         (foff 12)
+         (tail (fx+ foff fl))
+         ((b0 !u8-vec) (write-par1 b 0))
+         ((b1 !u8-vec) (fill-u8 b0 4 8 0))
+         ((b2 !u8-vec) (write-bytes-loop b1 foff fmd))
+         ((b3 !u8-vec) (write-le32 b2 tail fl)))
+    (write-par1 b3 (fx+ tail 4))))
+
+;; Suite 1 (3 buckets): flags/err-msg, short 0..9 meta clearing, bad args (-1).
+(def- fuzz-suite1 ((rem i64) (st i64) (buf !u8-vec) (meta !i64-vec) (cov !i64-vec)) -> (values i64 i64 i64)
+  (if (fx<= rem 0)
+    (values 0 st (count-cov-pos cov 0 3 0))
+    (let* ((s1 (rng-step st))
+           (mode (fxmod (rng-mix s1) 3))
+           ((c1 !i64-vec) (bump-cov cov mode)))
+      (cond
+        ((fx= mode 0)
+         (let* ((s2 (rng-step s1))
+                (s3 (rng-step s2))
+                (fl (fx- (fxmod (rng-mix s2) 40) 4))
+                (ec (fx- (fxmod (rng-mix s3) 16) 14))
+                (fv-ok (if (pq/parquet-flags-valid? fl) (and (fx>= fl 0) (fx<= fl 31)) (or (fx< fl 0) (fx> fl 31)))))
+           (if (and fv-ok (fx> (len (pq/parquet-err-msg ec)) 0))
+             (fuzz-suite1 (fx- rem 1) s3 buf meta c1)
+             (values 101 s3 0))))
+        ((fx= mode 1)
+         (let* ((s2 (rng-step s1))
+                (sk (fxmod (rng-mix s2) 10))
+                ((sm0 !i64-vec) (i64-vec-make sk 888))
+                ((sm1 !i64-vec) (pq/parquet-validate-into buf 0 87 0 16777216 65536 65536 1048576 1073741824 sm0)))
+           (if (and (fx= (i64-vec-len sm1) sk) (fx= (pq/parquet-meta-rc sm1) -1) (all-i64-eq? sm1 0 sk -1))
+             (fuzz-suite1 (fx- rem 1) s2 buf meta c1)
+             (values 102 s2 0))))
+        (t
+         (let* ((s2 (rng-step s1))
+                (w (fxmod (rng-mix s2) 8))
+                ((m0 !i64-vec) (dirty-i64 meta 0 10 777))
+                ((m1 !i64-vec)
+                 (case w
+                   (0 (pq/parquet-validate-into buf -1 87 0 16777216 65536 65536 1048576 1073741824 m0))
+                   (1 (pq/parquet-validate-into buf 0 87 32 16777216 65536 65536 1048576 1073741824 m0))
+                   (2 (pq/parquet-validate-into buf 0 87 0 0 65536 65536 1048576 1073741824 m0))
+                   (3 (pq/parquet-validate-into buf 0 87 0 16777216 0 65536 1048576 1073741824 m0))
+                   (4 (pq/parquet-validate-into buf 0 87 0 16777216 65536 0 1048576 1073741824 m0))
+                   (5 (pq/parquet-validate-into buf 0 87 0 16777216 65536 65536 0 1073741824 m0))
+                   (6 (pq/parquet-validate-into buf 0 87 0 16777216 65536 65536 1048576 0 m0))
+                   (else (pq/parquet-validate-into buf 0 600 0 16777216 65536 65536 1048576 1073741824 m0)))))
+           (if (and (fx= (pq/parquet-meta-rc m1) -1) (all-i64-eq? m1 1 10 -1))
+             (fuzz-suite1 (fx- rem 1) s2 buf m1 c1)
+             (values 103 s2 0))))))))
+
+;; Suite 2 (3 buckets): MAX_FIXNUM caps, PAR1/PARE magic (-2), LE32 footer_len (-3).
+(def- fuzz-suite2 ((rem i64) (st i64) (src &u8-vec) (buf !u8-vec) (meta !i64-vec) (cov !i64-vec)) -> (values i64 i64 i64)
+  (if (fx<= rem 0)
+    (values 0 st (count-cov-pos cov 0 3 0))
+    (let* ((s1 (rng-step st))
+           (mode (fxmod (rng-mix s1) 3))
+           ((c1 !i64-vec) (bump-cov cov mode)))
+      (cond
+        ((fx= mode 0)
+         (let* ((s2 (rng-step s1))
+                (fl (fxand (rng-mix s2) 31))
+                ((b1 !u8-vec) (pq/parquet-encode-min-into src 0 4 buf 0))
+                ((m0 !i64-vec) (dirty-i64 meta 0 10 999))
+                ((m1 !i64-vec)
+                 (pq/parquet-validate-into b1 0 91 fl 1152921504606846975 1152921504606846975
+                                           1152921504606846975 1152921504606846975 1152921504606846975 m0)))
+           (if (and (fx= (pq/parquet-meta-rc m1) 0) (fx= (i64-vec-ref m1 1) 1)
+                    (fx= (i64-vec-ref m1 8) 25) (fx= (i64-vec-ref m1 9) 25)
+                    (pq/parquet-valid? b1 0 91 fl))
+             (fuzz-suite2 (fx- rem 1) s2 src b1 m1 c1)
+             (values 201 s2 0))))
+        ((fx= mode 1)
+         (let* ((s2 (rng-step s1))
+                (sub (fxmod (rng-mix s2) 4))
+                ((b0 !u8-vec) (pq/parquet-encode-min-into src 0 4 buf 0))
+                ((b1 !u8-vec)
+                 (case sub
+                   (0 (u8-vec-set b0 0 81))
+                   (1 (u8-vec-set b0 3 69))
+                   (2 (u8-vec-set b0 90 69))
+                   (else b0)))
+                (ln (if (fx= sub 3) 11 91))
+                ((m0 !i64-vec) (dirty-i64 meta 0 10 555))
+                ((m1 !i64-vec) (pq/parquet-validate-into b1 0 ln 31 16777216 65536 65536 1048576 1073741824 m0)))
+           (if (and (fx= (pq/parquet-meta-rc m1) -2) (all-i64-eq? m1 1 10 -1))
+             (fuzz-suite2 (fx- rem 1) s2 src b1 m1 c1)
+             (values 202 s2 0))))
+        (t
+         (let* ((s2 (rng-step s1))
+                (sub (fxmod (rng-mix s2) 3))
+                ((b0 !u8-vec) (pq/parquet-encode-min-into src 0 4 buf 0))
+                ((b1 !u8-vec)
+                 (case sub
+                   (0 (write-le32 b0 83 0))
+                   (1 (write-le32 b0 83 80))
+                   (else b0)))
+                (mf (if (fx= sub 2) 53 16777216))
+                ((m0 !i64-vec) (dirty-i64 meta 0 10 555))
+                ((m1 !i64-vec) (pq/parquet-validate-into b1 0 91 31 mf 65536 65536 1048576 1073741824 m0)))
+           (if (and (fx= (pq/parquet-meta-rc m1) -3) (all-i64-eq? m1 1 10 -1))
+             (fuzz-suite2 (fx- rem 1) s2 src b1 m1 c1)
+             (values 203 s2 0))))))))
+
+;; Suite 3 (3 buckets): trailing footer bytes (-4), invalid wire tag (-4), truncated varint/double/str (-4).
+(def- fuzz-suite3 ((rem i64) (st i64) (buf !u8-vec) (meta !i64-vec) (cov !i64-vec)) -> (values i64 i64 i64)
+  (if (fx<= rem 0)
+    (values 0 st (count-cov-pos cov 0 3 0))
+    (let* ((s1 (rng-step st))
+           (mode (fxmod (rng-mix s1) 3))
+           ((c1 !i64-vec) (bump-cov cov mode)))
+      (cond
+        ((fx= mode 0)
+         (let* (((b1 !u8-vec) (write-fmd-frame buf (list 0 0)))
+                ((m0 !i64-vec) (dirty-i64 meta 0 10 555))
+                ((m1 !i64-vec) (pq/parquet-validate-into b1 0 22 0 16777216 65536 65536 1048576 1073741824 m0)))
+           (if (fx= (pq/parquet-meta-rc m1) -4)
+             (fuzz-suite3 (fx- rem 1) s1 b1 m1 c1)
+             (values 301 s1 0))))
+        ((fx= mode 1)
+         (let* ((s2 (rng-step s1))
+                (wt (if (fx= (fxmod (rng-mix s2) 2) 0) 16 (fx+ 13 (fxmod (rng-mix s2) 3))))
+                ((b1 !u8-vec) (write-fmd-frame buf (list 105 wt 0)))
+                ((m0 !i64-vec) (dirty-i64 meta 0 10 555))
+                ((m1 !i64-vec) (pq/parquet-validate-into b1 0 23 0 16777216 65536 65536 1048576 1073741824 m0)))
+           (if (fx= (pq/parquet-meta-rc m1) -4)
+             (fuzz-suite3 (fx- rem 1) s2 b1 m1 c1)
+             (values 302 s2 0))))
+        (t
+         (let* ((s2 (rng-step s1))
+                (sub (fxmod (rng-mix s2) 3))
+                (fmd (case sub
+                       (0 (list 21 128 128))
+                       (1 (list 103 1 2 3 4))
+                       (else (list 104 10 65 66))))
+                ((b1 !u8-vec) (write-fmd-frame buf fmd))
+                ((m0 !i64-vec) (dirty-i64 meta 0 10 555))
+                ((m1 !i64-vec) (pq/parquet-validate-into b1 0 (fx+ 20 (length fmd)) 0 16777216 65536 65536 1048576 1073741824 m0)))
+           (if (fx= (pq/parquet-meta-rc m1) -4)
+             (fuzz-suite3 (fx- rem 1) s2 b1 m1 c1)
+             (values 303 s2 0))))))))
+
+;; Suite 4 (3 buckets): unknown field skip (0), Thrift depth > 8 (-6), bad FileMetaData (-5).
+(def- fuzz-suite4 ((rem i64) (st i64) (src &u8-vec) (buf !u8-vec) (meta !i64-vec) (cov !i64-vec)) -> (values i64 i64 i64)
+  (if (fx<= rem 0)
+    (values 0 st (count-cov-pos cov 0 3 0))
+    (let* ((s1 (rng-step st))
+           (mode (fxmod (rng-mix s1) 3))
+           ((c1 !i64-vec) (bump-cov cov mode)))
+      (cond
+        ((fx= mode 0)
+         (let* ((s2 (rng-step s1))
+                (sub (fxmod (rng-mix s2) 3))
+                (extra (case sub
+                         (0 (list 39 1 2 3 4 5 6 7 8))
+                         (1 (list 43 1 53 7 9))
+                         (else (list 41 21 4))))
+                (fmd (append (list 21 2 25 28 72 1 97 0 22 0 25 12) (append extra (list 0))))
+                ((b1 !u8-vec) (write-fmd-frame buf fmd))
+                ((m0 !i64-vec) (dirty-i64 meta 0 10 555))
+                ((m1 !i64-vec) (pq/parquet-validate-into b1 0 (fx+ 20 (length fmd)) 0 16777216 65536 65536 1048576 1073741824 m0)))
+           (if (and (fx= (pq/parquet-meta-rc m1) 0) (fx= (i64-vec-ref m1 4) 1))
+             (fuzz-suite4 (fx- rem 1) s2 src b1 m1 c1)
+             (values 401 s2 0))))
+        ((fx= mode 1)
+         (let* ((fmd (list 108 28 28 28 28 28 28 28 28 28 0 0 0 0 0 0 0 0 0 0 0))
+                ((b1 !u8-vec) (write-fmd-frame buf fmd))
+                ((m0 !i64-vec) (dirty-i64 meta 0 10 555))
+                ((m1 !i64-vec) (pq/parquet-validate-into b1 0 41 0 16777216 65536 65536 1048576 1073741824 m0)))
+           (if (fx= (pq/parquet-meta-rc m1) -6)
+             (fuzz-suite4 (fx- rem 1) s1 src b1 m1 c1)
+             (values 402 s1 0))))
+        (t
+         (let* ((s2 (rng-step s1))
+                (sub (fxmod (rng-mix s2) 3))
+                ((b0 !u8-vec) (pq/parquet-encode-min-into src 0 4 buf 0))
+                ((b1 !u8-vec)
+                 (case sub
+                   (0 (u8-vec-set b0 30 6))
+                   (1 (u8-vec-set b0 48 1))
+                   (else (write-fmd-frame b0 (list 0)))))
+                (ln (if (fx= sub 2) 21 91))
+                ((m0 !i64-vec) (dirty-i64 meta 0 10 555))
+                ((m1 !i64-vec) (pq/parquet-validate-into b1 0 ln 0 16777216 65536 65536 1048576 1073741824 m0)))
+           (if (fx= (pq/parquet-meta-rc m1) -5)
+             (fuzz-suite4 (fx- rem 1) s2 src b1 m1 c1)
+             (values 403 s2 0))))))))
+
+;; Vary legal name and value bytes independently of a single invalid or duplicate
+;; field. Each variant has an exact error, not just a nonzero return expectation.
+(def- guard-frame ((k i64) (x i64) (v i64)) -> (list i64)
+  (let* ((root (list 21 2 25 28 72 1 x 0 22 0 25 12))
+         (prefix (list 21 2 25 44 72 1 x 21 2 0))
+         (schema (append prefix (list 21 12 37 0 24 1 x 0 22 0 25 28 25 28)))
+         (cm (list 21 12 25 21 0 25 24 1 x 21 0 22 0 22 0 22 0 38 0 0))
+         (chunk (append (list 38 0 28) cm)) (rg (list 0 22 v 22 0 0 0)))
+    (case k
+      (0 (list 21 2 25 28 21 12 56 1 x 0 22 0 25 12 0))
+      (1 (append prefix (list 21 12 56 1 x 21 2 0 22 0 25 12 0)))
+      (2 (append prefix (list 21 14 21 0 40 1 x 0 22 0 25 12 0)))
+      (3 (append prefix (list 21 16 56 1 x 0 22 0 25 12 0)))
+      (4 (append prefix (list 21 12 5 2 12 56 1 x 0 22 0 25 12 0)))
+      (5 (append root (list 9 4 28 72 1 x 0 0)))
+      (6 (append root (list 3 0 x 0)))
+      (7 (append root (list 102 128 128 128 128 128 128 128 128 128 2 0)))
+      (8 (append root (list 88 1 x 0)))
+      (9 (list 21 0 21 0 21 0 44 21 v 21 0 21 6 21 0 0 0))
+      (10 (list 21 4 21 0 21 0 76 21 v 21 6 0 0))
+      (11 (append schema (append (list 60) (append cm rg))))
+      (12 (append schema (append chunk (list 0 38 0 0 0))))
+      (13 (append schema (append chunk (list 0 22 v 0 0))))
+      (14 (append schema (append chunk (list 0 22 v 22 0 6 6 0 0 0))))
+      (15 (append schema (append (list 38 0 28 21 12 5 2 12) (append (cdr (cdr cm)) rg))))
+      (16 (append schema (append (list 38 0 28 21 2) (append (cdr (cdr cm)) rg))))
+      (else
+       (let ((extra (case k (17 (list 104 0)) (18 (list 85 v)) (19 (list 6 4 0))
+                      (20 (append (list 12 6) cm)) (21 (list 22 8 21 2 6 8 8))
+                      (22 (list 54 8 21 2 5 14 2)) (else (list 8 2 1 x)))))
+         (append schema (append chunk (append extra rg))))))))
+
+;; Run a seeded, stratified guard sweep in addition to the raw-byte fuzzer.
+(def- fuzz-guards ((n i64) (st i64) (buf !u8-vec) (m !i64-vec)) -> i64
+  (if (= n 0) 0
+    (let* ((a (rng-step st)) (b (rng-step a)) (k (mod n 24))
+           (xs (guard-frame k (mod (rng-mix a) 256) (* 2 (mod (rng-mix b) 64))))
+           (page (or (= k 9) (= k 10)))
+           (want (cond ((< k 6) -5) ((< k 8) -4) ((= k 8) -9) (page -10) (t -7)))
+           ((buf !u8-vec) (if page (write-bytes-loop buf 0 xs) (write-fmd-frame buf xs)))
+           ((m !i64-vec) (if page (pq/parquet-validate-page-header-into buf 0 (length xs) 4096 m)
+                           (pq/parquet-validate-into buf 0 (+ 20 (length xs)) (if (= k 8) 1 16) 512 16 16 16 4096 m))))
+      (if (= (i64-vec-ref m 0) want) (fuzz-guards (- n 1) b buf m) (+ 1 k)))))
+
+;; Suite 5 (3 buckets): SchemaElement (-5), schema/col caps (-6), ColumnMetaData bounds (-7).
+(def- fuzz-suite5 ((rem i64) (st i64) (src &u8-vec) (buf !u8-vec) (meta !i64-vec) (cov !i64-vec)) -> (values i64 i64 i64)
+  (if (fx<= rem 0)
+    (values 0 st (count-cov-pos cov 0 3 0))
+    (let* ((s1 (rng-step st))
+           (mode (fxmod (rng-mix s1) 3))
+           ((c1 !i64-vec) (bump-cov cov mode)))
+      (cond
+        ((fx= mode 0)
+         (let* ((s2 (rng-step s1))
+                (sub (fxmod (rng-mix s2) 3))
+                (fmd (case sub
+                       (0 (list 21 2 25 28 0 22 0 25 12 0))
+                       (1 (list 21 2 25 28 21 16 56 1 97 0 22 0 25 12 0))
+                       (else (list 21 2 25 28 53 6 24 1 97 0 22 0 25 12 0))))
+                ((b1 !u8-vec) (write-fmd-frame buf fmd))
+                ((m0 !i64-vec) (dirty-i64 meta 0 10 555))
+                ((m1 !i64-vec) (pq/parquet-validate-into b1 0 (fx+ 20 (length fmd)) 0 16777216 65536 65536 1048576 1073741824 m0)))
+           (if (fx= (pq/parquet-meta-rc m1) -5)
+             (fuzz-suite5 (fx- rem 1) s2 src b1 m1 c1)
+             (values 501 s2 0))))
+        ((fx= mode 1)
+         (let* ((s2 (rng-step s1))
+                (sub (fxmod (rng-mix s2) 2))
+                (f2c (list 21 2 25 28 72 1 97 0 22 0 25 28 25 44 38 8 28 21 12 25 21 0 25 24 1 99 21 0 22 2 22 2 22 2 38 8 0 0 38 8 28 21 12 25 21 0 25 24 1 99 21 0 22 2 22 2 22 2 38 8 0 0 22 2 22 2 0 0))
+                ((b1 !u8-vec) (if (fx= sub 0) (pq/parquet-encode-min-into src 0 4 buf 0) (write-fmd-frame buf f2c)))
+                (ln (if (fx= sub 0) 91 (fx+ 20 (length f2c))))
+                (ms (if (fx= sub 0) 1 65536))
+                (mc (if (fx= sub 0) 1048576 1))
+                ((m0 !i64-vec) (dirty-i64 meta 0 10 555))
+                ((m1 !i64-vec) (pq/parquet-validate-into b1 0 ln 0 16777216 ms 65536 mc 1073741824 m0)))
+           (if (fx= (pq/parquet-meta-rc m1) -6)
+             (fuzz-suite5 (fx- rem 1) s2 src b1 m1 c1)
+             (values 502 s2 0))))
+        (t
+         (let* ((s2 (rng-step s1))
+                (sub (fxmod (rng-mix s2) 3))
+                ((b0 !u8-vec) (pq/parquet-encode-min-into src 0 4 buf 0))
+                ((b1 !u8-vec)
+                 (case sub
+                   (0 (u8-vec-set b0 74 0))
+                   (1 (u8-vec-set b0 74 58))
+                   (else (u8-vec-set b0 72 52))))
+                ((m0 !i64-vec) (dirty-i64 meta 0 10 555))
+                ((m1 !i64-vec) (pq/parquet-validate-into b1 0 91 0 16777216 65536 65536 1048576 1073741824 m0)))
+           (if (fx= (pq/parquet-meta-rc m1) -7)
+             (fuzz-suite5 (fx- rem 1) s2 src b1 m1 c1)
+             (values 503 s2 0))))))))
+
+;; Suite 6 (3 buckets): codec policy (-8/0), encrypted/empty-RG policy (-9), decompression bomb (-11).
+(def- fuzz-suite6 ((rem i64) (st i64) (src &u8-vec) (buf !u8-vec) (meta !i64-vec) (cov !i64-vec)) -> (values i64 i64 i64)
+  (if (fx<= rem 0)
+    (values 0 st (count-cov-pos cov 0 3 0))
+    (let* ((s1 (rng-step st))
+           (mode (fxmod (rng-mix s1) 3))
+           ((c1 !i64-vec) (bump-cov cov mode)))
+      (cond
+        ((fx= mode 0)
+         (let* ((s2 (rng-step s1))
+                (s3 (rng-step s2))
+                (codec (fx- (fxmod (rng-mix s2) 11) 1))
+                (fl (fxand (rng-mix s3) 6))
+                (zz (if (fx< codec 0) (fx- (fx* (fx- 0 codec) 2) 1) (fx* codec 2)))
+                ((b0 !u8-vec) (pq/parquet-encode-min-into src 0 4 buf 0))
+                ((b1 !u8-vec) (u8-vec-set b0 66 zz))
+                ((m0 !i64-vec) (dirty-i64 meta 0 10 555))
+                ((m1 !i64-vec) (pq/parquet-validate-into b1 0 91 fl 16777216 65536 65536 1048576 1073741824 m0))
+                (ok (and (fx>= codec 0)
+                         (or (fx= (fxand fl 2) 0) (fx<= codec 7))
+                         (or (fx= (fxand fl 4) 0) (fx= codec 0))))
+                (exp (if ok 0 -8)))
+           (if (fx= (pq/parquet-meta-rc m1) exp)
+             (fuzz-suite6 (fx- rem 1) s3 src b1 m1 c1)
+             (values 601 s3 0))))
+        ((fx= mode 1)
+         (let* ((s2 (rng-step s1))
+                (sub (fxmod (rng-mix s2) 9))
+                (prefix (list 21 2 25 44 72 1 97 21 2 0 21 12 37 0 24 1 99 0 22 0 25 28 25))
+                (fmd (case sub
+                       ((0 3) (list 21 2 25 28 72 1 97 0 22 0 25 0 0))
+                       (1 (list 136 0 0))
+                       (4 (append prefix (list 0 22 0 22 0 0 0)))
+                       (5 (append prefix (list 28 38 0 117 0 0 22 0 22 0 0 0)))
+                       (6 (append prefix (list 28 38 0 120 1 97 8 18 1 97 0 22 0 22 0 0 0)))
+                       (7 (append prefix (list 28 38 0 38 10 21 16 72 1 97 0 22 0 22 0 0 0)))
+                       (else (append prefix (list 28 38 0 120 1 97 0 22 0 22 0 0 0)))))
+                (fl (case sub (0 8) ((1 2) 1) (8 16) (else 0)))
+                (expected (case sub (3 0) ((4 6 7) -7) (5 -4) (else -9)))
+                ((b1 !u8-vec) (write-fmd-frame buf fmd))
+                ((m0 !i64-vec) (dirty-i64 meta 0 10 555))
+                ((m1 !i64-vec) (pq/parquet-validate-into b1 0 (fx+ 20 (length fmd)) fl 16777216 65536 65536 1048576 1073741824 m0)))
+           (if (fx= (pq/parquet-meta-rc m1) expected)
+             (fuzz-suite6 (fx- rem 1) s2 src b1 m1 c1)
+             (values 602 s2 0))))
+        (t
+         (let* ((s2 (rng-step s1))
+                (mu (fx+ 1 (fxmod (rng-mix s2) 20)))
+                ((b0 !u8-vec) (pq/parquet-encode-min-into src 0 4 buf 0))
+                ((m0 !i64-vec) (dirty-i64 meta 0 10 555))
+                ((m1 !i64-vec) (pq/parquet-validate-into b0 0 91 0 16777216 65536 65536 1048576 mu m0)))
+           (if (fx= (pq/parquet-meta-rc m1) -11)
+             (fuzz-suite6 (fx- rem 1) s2 src b0 m1 c1)
+             (values 603 s2 0))))))))
+
+;; Suite 7 (3 buckets): standalone PageHeader DATA_PAGE v1, INDEX_PAGE, DICTIONARY_PAGE.
+(def- fuzz-suite7 ((rem i64) (st i64) (buf !u8-vec) (pmeta !i64-vec) (cov !i64-vec)) -> (values i64 i64 i64)
+  (if (fx<= rem 0)
+    (values 0 st (count-cov-pos cov 0 3 0))
+    (let* ((s1 (rng-step st))
+           (mode (fxmod (rng-mix s1) 3))
+           ((c1 !i64-vec) (bump-cov cov mode)))
+      (cond
+        ((fx= mode 0)
+         (let* ((s2 (rng-step s1))
+                (s3 (rng-step s2))
+                (nv (fxmod (rng-mix s2) 60))
+                (csz (fxmod (rng-mix s3) 32))
+                ((b1 !u8-vec) (write-bytes-loop buf 0 (list 21 0 21 (fx* csz 2) 21 (fx* csz 2) 44 21 (fx* nv 2) 21 0 21 6 21 6 0 0)))
+                ((pm0 !i64-vec) (dirty-i64 pmeta 0 6 999))
+                ((pm1 !i64-vec) (pq/parquet-validate-page-header-into b1 0 (fx+ 17 csz) 1024 pm0)))
+           (if (and (fx= (i64-vec-ref pm1 0) 0) (fx= (i64-vec-ref pm1 1) 0)
+                    (fx= (i64-vec-ref pm1 3) csz) (fx= (i64-vec-ref pm1 4) 17)
+                    (fx= (i64-vec-ref pm1 5) nv))
+             (fuzz-suite7 (fx- rem 1) s3 b1 pm1 c1)
+             (values 701 s3 0))))
+        ((fx= mode 1)
+         (let* ((s2 (rng-step s1))
+                (csz (fxmod (rng-mix s2) 32))
+                ((b1 !u8-vec) (write-bytes-loop buf 0 (list 21 2 21 (fx* csz 2) 21 (fx* csz 2) 60 0 0)))
+                ((pm0 !i64-vec) (dirty-i64 pmeta 0 6 999))
+                ((pm1 !i64-vec) (pq/parquet-validate-page-header-into b1 0 (fx+ 9 csz) 1024 pm0)))
+           (if (and (fx= (i64-vec-ref pm1 0) 0) (fx= (i64-vec-ref pm1 1) 1)
+                    (fx= (i64-vec-ref pm1 4) 9) (fx= (i64-vec-ref pm1 5) 0))
+             (fuzz-suite7 (fx- rem 1) s2 b1 pm1 c1)
+             (values 702 s2 0))))
+        (t
+         (let* ((s2 (rng-step s1))
+                (nv (fxmod (rng-mix s2) 60))
+                ((b1 !u8-vec) (write-bytes-loop buf 0 (list 21 4 21 8 21 8 76 21 (fx* nv 2) 21 0 0 0)))
+                ((pm0 !i64-vec) (dirty-i64 pmeta 0 6 999))
+                ((pm1 !i64-vec) (pq/parquet-validate-page-header-into b1 0 21 1024 pm0)))
+           (if (and (fx= (i64-vec-ref pm1 0) 0) (fx= (i64-vec-ref pm1 1) 2)
+                    (fx= (i64-vec-ref pm1 4) 13) (fx= (i64-vec-ref pm1 5) nv))
+             (fuzz-suite7 (fx- rem 1) s2 b1 pm1 c1)
+             (values 703 s2 0))))))))
+
+;; Suite 8 (3 buckets): standalone DATA_PAGE_V2, malformed PageHeader + short page-meta, file-level flag 16 (-10).
+(def- fuzz-suite8 ((rem i64) (st i64) (src &u8-vec) (buf !u8-vec) (meta !i64-vec) (pmeta !i64-vec) (cov !i64-vec)) -> (values i64 i64 i64)
+  (if (fx<= rem 0)
+    (values 0 st (count-cov-pos cov 0 3 0))
+    (let* ((s1 (rng-step st))
+           (mode (fxmod (rng-mix s1) 3))
+           ((c1 !i64-vec) (bump-cov cov mode)))
+      (cond
+        ((fx= mode 0)
+         (let* ((s2 (rng-step s1))
+                (s3 (rng-step s2))
+                (dl (fxmod (rng-mix s2) 16))
+                (rl (fxmod (rng-mix s3) 16))
+                (csz (fx+ dl (fx+ rl 4)))
+                ((b1 !u8-vec)
+                 (write-bytes-loop buf 0 (list 21 6 21 (fx* csz 2) 21 (fx* csz 2) 92
+                                               21 2 21 0 21 2 21 0 21 (fx* dl 2) 21 (fx* rl 2) 0 0)))
+                ((pm0 !i64-vec) (dirty-i64 pmeta 0 6 999))
+                ((pm1 !i64-vec) (pq/parquet-validate-page-header-into b1 0 (fx+ 21 csz) 1024 pm0)))
+           (if (and (fx= (i64-vec-ref pm1 0) 0) (fx= (i64-vec-ref pm1 1) 3)
+                    (fx= (i64-vec-ref pm1 4) 21) (fx= (i64-vec-ref pm1 5) 1))
+             (fuzz-suite8 (fx- rem 1) s3 src b1 meta pm1 c1)
+             (values 801 s3 0))))
+        ((fx= mode 1)
+         (let* ((s2 (rng-step s1))
+                (sub (fxmod (rng-mix s2) 9)))
+           (if (fx= sub 0)
+             (let* ((s3 (rng-step s2))
+                    (sk (fxmod (rng-mix s3) 6))
+                    ((sm0 !i64-vec) (i64-vec-make sk 888))
+                    ((sm1 !i64-vec) (pq/parquet-validate-page-header-into buf 0 7 1024 sm0)))
+               (if (and (fx= (i64-vec-len sm1) sk) (all-i64-eq? sm1 0 sk -1))
+                 (fuzz-suite8 (fx- rem 1) s3 src buf meta pmeta c1)
+                 (values 802 s3 0)))
+             (let* ((xs (case sub
+                          (1 (list 21 8 21 0 21 0 0))
+                          (2 (list 21 0 21 0 21 0 0))
+                          (3 (list 21 6 21 4 21 4 92 21 2 21 0 21 2 21 0 21 4 21 4 0 0))
+                          (4 (list 21 6 21 2 21 8 92 21 2 21 0 21 2 21 0 21 2 21 2 0 0))
+                          (5 (list 21 6 21 8 21 8 92 21 2 21 4 21 2 21 0 21 0 21 0 0 0))
+                          (6 (list 21 6 21 8 21 8 92 21 2 21 0 21 2 21 198 1 21 0 21 0 0 0))
+                          (7 (list 21 0 21 0 21 0 76 21 2 21 0 0 0))
+                          (else (list 21 2 5 2 2 21 0 21 0 0))))
+                    ((b1 !u8-vec) (write-bytes-loop buf 0 xs))
+                    ((pm0 !i64-vec) (dirty-i64 pmeta 0 6 999))
+                    ((pm1 !i64-vec) (pq/parquet-validate-page-header-into b1 0 32 1024 pm0)))
+               (if (and (fx= (i64-vec-ref pm1 0) -10) (all-i64-eq? pm1 1 6 -1))
+                 (fuzz-suite8 (fx- rem 1) s2 src b1 meta pm1 c1)
+                 (values 803 s2 0))))))
+        (t
+         (let* (((b0 !u8-vec) (pq/parquet-encode-min-into src 0 4 buf 0))
+                ((b1 !u8-vec) (case (fxmod (rng-mix s1) 5)
+                                 (0 (u8-vec-set b0 70 48))
+                                 (1 (u8-vec-set b0 70 52))
+                                 (2 (u8-vec-set b0 7 18))
+                                 (3 (u8-vec-set b0 5 4))
+                                 (else (u8-vec-set b0 4 0))))
+                ((m0 !i64-vec) (dirty-i64 meta 0 10 555))
+                ((m1 !i64-vec) (pq/parquet-validate-into b1 0 91 16 16777216 65536 65536 1048576 1073741824 m0)))
+           (if (and (fx= (pq/parquet-meta-rc m1) -10) (all-i64-eq? m1 1 10 -1))
+             (fuzz-suite8 (fx- rem 1) s1 src b1 m1 pmeta c1)
+             (values 804 s1 0))))))))
+
+;; Suite 9 (3 buckets): encoder roundtrip (1B varint & 2B varint at non-zero wp & pay_off + 0xAA canaries), wrapper.
+(def- fuzz-suite9 ((rem i64) (st i64) (src !u8-vec) (buf !u8-vec) (meta !i64-vec) (cov !i64-vec)) -> (values i64 i64 i64)
+  (if (fx<= rem 0)
+    (values 0 st (count-cov-pos cov 0 3 0))
+    (let* ((s1 (rng-step st))
+           (mode (fxmod (rng-mix s1) 3))
+           ((c1 !i64-vec) (bump-cov cov mode)))
+      (if (fx< mode 2)
+        (let* ((s2 (rng-step s1))
+               (s3 (rng-step s2))
+               (s4 (rng-step s3))
+               (pl (if (fx= mode 0) (fxmod (rng-mix s2) 64) (fx+ 64 (fxmod (rng-mix s2) 128))))
+               (wp (fx+ 1 (fxmod (rng-mix s3) 24)))
+               (sp (fx+ 1 (fxmod (rng-mix s4) 16)))
+               (sz (pq/parquet-encode-min-size pl))
+               (tot (fx+ wp (fx+ sz 8)))
+               ((src1 !u8-vec) (fill-rand-u8 src sp pl s4))
+               (s5 (rng-advance s4 pl))
+               ((b0 !u8-vec) (fill-u8 buf 0 tot 170))
+               ((b1 !u8-vec) (pq/parquet-encode-min-into src1 sp pl b0 wp))
+               (ph (fx+ 15 (fx* 2 (if (fx< (fx* (fx+ pl 4) 2) 128) 1 2))))
+               ((m0 !i64-vec) (dirty-i64 meta 0 10 999))
+               ((m1 !i64-vec) (pq/parquet-validate-into b1 wp sz 31 16777216 65536 65536 1048576 1073741824 m0)))
+          (if (and (fx>= sz 87) (fx= (pq/parquet-encode-min-check pl tot wp) sz)
+                   (all-u8-eq? b1 0 wp 170) (all-u8-eq? b1 (fx+ wp sz) tot 170)
+                   (fx= (u8-vec-ref b1 (+ wp (+ 4 ph))) (mod pl 256))
+                   (fx= (u8-vec-ref b1 (+ wp (+ 5 ph))) (/ pl 256))
+                   (all-u8-eq? b1 (+ wp (+ 6 ph)) (+ wp (+ 8 ph)) 0)
+                   (slice-u8-eq? b1 (fx+ wp (fx+ 8 ph)) src1 sp pl)
+                   (fx= (pq/parquet-meta-rc m1) 0)
+                   (fx= (i64-vec-ref m1 8) (fx+ ph (fx+ 4 pl))) (fx= (i64-vec-ref m1 9) (fx+ ph (fx+ 4 pl))))
+            (fuzz-suite9 (fx- rem 1) s5 src1 b1 m1 c1)
+            (values 901 s5 0)))
+        (let* ((s2 (rng-step s1))
+               (s3 (rng-step s2))
+               (pl (fxmod (rng-mix s2) 64))
+               (sp (fxmod (rng-mix s3) 16))
+               ((src1 !u8-vec) (fill-rand-u8 src sp pl s3))
+               (s4 (rng-advance s3 pl))
+               ((out !u8-vec) (pq/parquet-encode-min src1 sp pl))
+               (sz (pq/parquet-encode-min-size pl)))
+          (if (and (fx= (u8-vec-len out) sz) (pq/parquet-valid? out 0 sz 31))
+            (fuzz-suite9 (fx- rem 1) s4 src1 buf meta c1)
+            (values 902 s4 0)))))))
+
+;; Suite 10 (3 buckets): encoder -12 checks, error-untouched dst invariant, wrapper error empty buffer.
+(def- fuzz-suite10 ((rem i64) (st i64) (src &u8-vec) (buf !u8-vec) (cov !i64-vec)) -> (values i64 i64 i64)
+  (if (fx<= rem 0)
+    (values 0 st (count-cov-pos cov 0 3 0))
+    (let* ((s1 (rng-step st))
+           (mode (fxmod (rng-mix s1) 3))
+           ((c1 !i64-vec) (bump-cov cov mode)))
+      (cond
+        ((fx= mode 0)
+         (let* ((s2 (rng-step s1))
+                (sub (fxmod (rng-mix s2) 4))
+                (rc (case sub
+                      (0 (pq/parquet-encode-min-size -1))
+                      (1 (pq/parquet-encode-min-size 536870912))
+                      (2 (pq/parquet-encode-min-check 4 86 0))
+                      (else (pq/parquet-encode-min-check 4 95 -1)))))
+           (if (fx= rc -12)
+             (fuzz-suite10 (fx- rem 1) s2 src buf c1)
+             (values 1001 s2 0))))
+        ((fx= mode 1)
+         (let* ((s2 (rng-step s1))
+                (sub (fxmod (rng-mix s2) 3))
+                ((b0 !u8-vec) (fill-u8 buf 0 80 170))
+                ((b1 !u8-vec)
+                 (case sub
+                   (0 (pq/parquet-encode-min-into src 0 -1 b0 0))
+                   (1 (pq/parquet-encode-min-into src 250 10 b0 0))
+                   (else (pq/parquet-encode-min-into src 0 4 b0 460)))))
+           (if (all-u8-eq? b1 0 80 170)
+             (fuzz-suite10 (fx- rem 1) s2 src b1 c1)
+             (values 1002 s2 0))))
+        (t
+         (let* ((s2 (rng-step s1))
+                (sub (fxmod (rng-mix s2) 2))
+                ((out !u8-vec)
+                 (if (fx= sub 0) (pq/parquet-encode-min src 0 -1) (pq/parquet-encode-min src 250 10))))
+           (if (fx= (u8-vec-len out) 0)
+             (fuzz-suite10 (fx- rem 1) s2 src buf c1)
+             (values 1003 s2 0))))))))
+
+;; 10,000-iteration raw random-byte robustness sweep (0 traps, rc in -11..0, page rc in {-10, -1, 0}).
+(def- fuzz-raw-sweep-loop ((rem i64) (st i64) (buf !u8-vec) (meta !i64-vec) (pmeta !i64-vec)) -> (values i64 i64)
+  (if (fx<= rem 0)
+    (values 0 st)
+    (let* ((s1 (rng-step st))
+           (s2 (rng-step s1))
+           (s3 (rng-step s2))
+           (ln (fxmod (rng-mix s1) 160))
+           (fl (fxand (rng-mix s2) 31))
+           (inj (fxmod (rng-mix s3) 4))
+           ((b0 !u8-vec) (fill-rand-u8 buf 0 ln s3))
+           (s4 (rng-advance s3 ln))
+           ((b1 !u8-vec)
+            (if (and (fx= inj 0) (fx>= ln 12))
+              (write-par1 (write-par1 b0 0) (fx- ln 4))
+              b0))
+           ((m1 !i64-vec) (pq/parquet-validate-into b1 0 ln fl 16777216 65536 65536 1048576 1073741824 meta))
+           (rc (pq/parquet-meta-rc m1))
+           ((pm1 !i64-vec) (pq/parquet-validate-page-header-into b1 0 ln 1024 pmeta))
+           (prc (i64-vec-ref pm1 0)))
+      (if (and (fx>= rc -11) (fx<= rc 0)
+               (or (fx= prc 0) (fx= prc -1) (fx= prc -10)))
+        (fuzz-raw-sweep-loop (fx- rem 1) s4 b1 m1 pm1)
+        (values 1101 s4)))))
+
+;; Run fuzz suites 1..5 (k iterations each) and return (violations, buckets-hit, next-state).
+(def- run-fuzz-part-a ((k i64) (st0 i64)) -> (values i64 i64 i64)
+  (bind ((r1 i64) (st1 i64) (h1 i64))
+    (fuzz-suite1 k st0 (u8-vec-make 512 0) (pq/parquet-meta-new) (i64-vec-make 3 0))
+    (if (not (fx= r1 0))
+      (values r1 st1 0)
+      (bind ((r2 i64) (st2 i64) (h2 i64))
+        (fuzz-suite2 k st1 (u8-vec-make 64 65) (u8-vec-make 512 0) (pq/parquet-meta-new) (i64-vec-make 3 0))
+        (if (not (fx= r2 0))
+          (values r2 st2 0)
+          (bind ((r3 i64) (st3 i64) (h3 i64))
+            (fuzz-suite3 k st2 (u8-vec-make 512 0) (pq/parquet-meta-new) (i64-vec-make 3 0))
+            (if (not (fx= r3 0))
+              (values r3 st3 0)
+              (bind ((r4 i64) (st4 i64) (h4 i64))
+                (fuzz-suite4 k st3 (u8-vec-make 64 65) (u8-vec-make 512 0) (pq/parquet-meta-new) (i64-vec-make 3 0))
+                (if (not (fx= r4 0))
+                  (values r4 st4 0)
+                  (bind ((r5 i64) (st5 i64) (h5 i64))
+                    (fuzz-suite5 k st4 (u8-vec-make 64 65) (u8-vec-make 512 0) (pq/parquet-meta-new) (i64-vec-make 3 0))
+                    (if (not (fx= r5 0))
+                      (values r5 st5 0)
+                      (values 0 st5 (fx+ h1 (fx+ h2 (fx+ h3 (fx+ h4 h5))))))))))))))))
+
+;; Run fuzz suites 6..10 plus 10k raw-byte sweep and return (violations, buckets-hit, next-state).
+(def- run-fuzz-part-b ((k i64) (k10 i64) (st0 i64)) -> (values i64 i64 i64)
+  (bind ((r6 i64) (st6 i64) (h6 i64))
+    (fuzz-suite6 k st0 (u8-vec-make 64 65) (u8-vec-make 512 0) (pq/parquet-meta-new) (i64-vec-make 3 0))
+    (if (not (fx= r6 0))
+      (values r6 st6 0)
+      (bind ((r7 i64) (st7 i64) (h7 i64))
+        (fuzz-suite7 k st6 (u8-vec-make 512 0) (pq/parquet-page-meta-new) (i64-vec-make 3 0))
+        (if (not (fx= r7 0))
+          (values r7 st7 0)
+          (bind ((r8 i64) (st8 i64) (h8 i64))
+            (fuzz-suite8 k st7 (u8-vec-make 64 65) (u8-vec-make 512 0) (pq/parquet-meta-new)
+                         (pq/parquet-page-meta-new) (i64-vec-make 3 0))
+            (if (not (fx= r8 0))
+              (values r8 st8 0)
+              (bind ((r9 i64) (st9 i64) (h9 i64))
+                (fuzz-suite9 k st8 (u8-vec-make 256 65) (u8-vec-make 512 0) (pq/parquet-meta-new) (i64-vec-make 3 0))
+                (if (not (fx= r9 0))
+                  (values r9 st9 0)
+                  (bind ((r10 i64) (st10 i64) (h10 i64))
+                    (fuzz-suite10 k10 st9 (u8-vec-make 256 65) (u8-vec-make 512 0) (i64-vec-make 3 0))
+                    (if (not (fx= r10 0))
+                      (values r10 st10 0)
+                      (values 0 st10 (fx+ h6 (fx+ h7 (fx+ h8 (fx+ h9 h10))))))))))))))))
+
+;; Run the 500k decorrelated property fuzz suite and 10k raw-byte robustness sweep.
+(def- run-fuzz-suite ((iters i64)) -> i64 !io
+  (let* ((k (fx/ iters 10))
+         (k10 (fx- iters (fx* k 9)))
+         (guard (fuzz-guards 2400 56789123 (u8-vec-make 512 0) (pq/parquet-meta-new))))
+    (bind ((ra i64) (sta i64) (ha i64)) (run-fuzz-part-a k 1357924681)
+      (if (not (fx= ra 0))
+        (progn (print-err (cat "[FAIL] parquet fuzzer part A violation code=" (str ra))) 1)
+        (bind ((rb i64) (stb i64) (hb i64)) (run-fuzz-part-b k k10 sta)
+          (if (not (fx= rb 0))
+            (progn (print-err (cat "[FAIL] parquet fuzzer part B violation code=" (str rb))) 1)
+            (bind ((rr i64) (strw i64))
+              (fuzz-raw-sweep-loop 10000 stb (u8-vec-make 256 0) (pq/parquet-meta-new) (pq/parquet-page-meta-new))
+              (let ((hits (fx+ ha hb)))
+                (cond
+                  ((not (= guard 0)) (progn (print-err (cat "[FAIL] guard case " (str guard))) 1))
+                  ((not (fx= rr 0))
+                   (progn (print-err (cat "[FAIL] parquet raw-byte sweep violation code=" (str rr))) 1))
+                  ((and (fx>= iters 1000) (fx< hits 30))
+                   (progn (print-err (cat "[FAIL] parquet fuzzer hit only " (str hits) "/30 scenario buckets")) 1))
+                  (else
+                   (progn
+                     (print (cat "[PASS] parquet property fuzzer: " (str iters)
+                                 " decorrelated iterations + 2400 guard cases + 10000 raw-byte sweep ("
+                                 (str hits) "/30 scenario buckets hit, 0 violations)"))
+                     0)))))))))))
+
+;; ============================================================================
+;; 3. 100 Target-Pinned Real-Production Semantic Mutants (94 Public Targets)
+;; ============================================================================
+
+;; Return the required number of semantic mutants in the catalog (100).
+(def- expected-mutant-count () -> i64 100)
+;; Return the required number of distinct pinned public proof theorems (94).
+(def- expected-public-theorems () -> i64 94)
+
+;; Return mutants 1..25 targeting flags, metadata, magic, footer, and Thrift varints.
+(def- parquet-mutants-a () -> (list (list str))
+  (list
+    (list "M01_flag_forbid_enc" "parquet_checked.aln" "parquet_flags_constants_and_bit_ops_universal"
+          "(def PQ-FLAG-FORBID-ENCRYPTED () -> i64 1)"
+          "(def PQ-FLAG-FORBID-ENCRYPTED () -> i64 2)")
+    (list "M02_low_word" "parquet_checked.aln" "parquet_packed_leaves"
+          "(slot8-at lt0 idx)" "(slot8-at lt1 idx)")
+    (list "M03_deferred_high" "parquet_checked.aln" "parquet_deferred_high"
+          "(get-i64 m 3) rn m" "(get-i64 m 2) rn m")
+    (list "M04_pack_31" "parquet_checked.aln" "parquet_pack_last"
+          "(< leaves 32)" "(< leaves 31)")
+    (list "M05_repetition_range" "parquet_checked.aln" "parquet_repetition_range"
+          "(and (= fid 3) (> v 2))" "(and (= fid 3) (> v 3))")
+    (list "M06_leaf_repetition" "parquet_checked.aln" "parquet_required_repetition"
+          "((not (bit-set? seen 8)) (put-i64 meta 0 -5))" "((not (bit-set? seen 1)) (put-i64 meta 0 -5))")
+    (list "M07_meta_new_len" "parquet_checked.aln" "parquet_meta_new_rc_and_clear_short_universal"
+          "(def parquet-meta-new () -> !i64-vec (i64-vec-make 10 -1))"
+          "(def parquet-meta-new () -> !i64-vec (i64-vec-make 9 -1))")
+    (list "M08_page_meta_new_len" "parquet_checked.aln" "parquet_metadata_layout"
+          "(def parquet-page-meta-new () -> !i64-vec (i64-vec-make 6 -1))"
+          "(def parquet-page-meta-new () -> !i64-vec (i64-vec-make 5 -1))")
+    (list "M09_codec_zero_smaller" "parquet_checked.aln" "parquet_page_size"
+          "(= cs us)" "(<= cs us)")
+    (list "M10_minimum_update" "parquet_checked.aln" "parquet_column_minimum"
+          "(if (< nvals (get-i64 meta 1)) (put-i64 meta 1 nvals) meta)" "(put-i64 meta 1 nvals)")
+    (list "M11_meta_fail_slot1" "parquet_checked.aln" "parquet_fail_slot"
+          "(meta-write meta err -1 -1 -1 -1 -1 -1 -1 -1 -1)"
+          "(meta-write meta err 0 -1 -1 -1 -1 -1 -1 -1 -1)")
+    (list "M12_par1_byte0" "parquet_checked.aln" "parquet_u8_le32_and_par1_magic_universal"
+          "(= (get-u8 buf p) 80)"
+          "(= (get-u8 buf p) 81)")
+    (list "M13_par1_byte1" "parquet_checked.aln" "parquet_magic_bytes"
+          "(= (get-u8 buf (+ p 1)) 65)"
+          "(= (get-u8 buf (+ p 1)) 66)")
+    (list "M14_duplicate_physical_type" "parquet_checked.aln" "parquet_duplicate_fields"
+          "((bit-set? seen bit) -5)"
+          "((bit-set? seen bit) -4)")
+    (list "M15_unsigned_cipher" "parquet_checked.aln" "parquet_signature"
+          "(= (- end q) 28)" "(or (= end q) (= (- end q) 28))")
+    (list "M16_le32_shift1" "parquet_checked.aln" "parquet_encoder_witness"
+          "(* (get-u8 buf (+ p 1)) 256)"
+          "(* (get-u8 buf (+ p 1)) 512)")
+    (list "M17_val_mf_zero" "parquet_checked.aln" "parquet_validate_bad_args_and_max_fixnum_universal"
+          "(<= max-footer-bytes 0)"
+          "(< max-footer-bytes 0)")
+    (list "M18_duplicate_schema" "parquet_checked.aln" "parquet_duplicate_schema"
+          "((bit-set? seen 2) (meta-fail meta -5))"
+          "((bit-set? seen 2) (meta-fail meta -4))")
+    (list "M19_val_mr_zero" "parquet_checked.aln" "parquet_bad_caps"
+          "(<= max-row-groups 0)"
+          "(< max-row-groups 0)")
+    (list "M20_rows_dict_unknown" "parquet_checked.aln" "parquet_dictionary_rows"
+          "(and exact (not (= pty 0)))" "(and exact (= pty 3))")
+    (list "M21_rows_sticky" "parquet_checked.aln" "parquet_mixed_rows"
+          "(and exact (not (= pty 0)))" "exact")
+    (list "M22_empty_list_stop" "parquet_checked.aln" "parquet_thrift_collections"
+          "(and (= n 0) (= et 0))"
+          "(and (= n 1) (= et 0))")
+    (list "M23_val_min_len12" "parquet_checked.aln" "parquet_short_magic"
+          "(< len 12)"
+          "(< len 11)")
+    (list "M24_encoding_list_type" "parquet_checked.aln" "parquet_list_types"
+          "(wet (if (= fid 2) 5 8))" "(wet (if (= fid 2) 6 8))")
+    (list "M25_empty_advertisement" "parquet_checked.aln" "parquet_empty_codes"
+          "(or (> nvals 0) (and (> csz 0) (> dpo 0)))" "(and (> nvals 0) (and (> csz 0) (> dpo 0)))")))
+
+;; Return mutants 26..50 targeting Thrift containers, depth-8 skipper, and SchemaElement.
+(def- parquet-mutants-b () -> (list (list str))
+  (list
+    (list "M26_val_flen_zero" "parquet_checked.aln" "parquet_validate_magic_and_footer_len_universal"
+          "(cond ((<= flen 0) (meta-fail meta -3))"
+          "(cond ((< flen 0) (meta-fail meta -3))")
+    (list "M27_list_depth" "parquet_checked.aln" "parquet_container_depth"
+          "(skip-d1 buf (skip-scalar buf p end et) end 0" "(skip-d1 buf (skip-scalar buf p end 3) end 0")
+    (list "M28_metadata_depth" "parquet_checked.aln" "parquet_frame_depth"
+          "(and (= mode 1) (= fid 3) (= tag 12))" "(and (= mode 1) (= fid 4) (= tag 12))")
+    (list "M29_valid_wrapper_cmp" "parquet_checked.aln" "parquet_valid_wrapper_and_err_msg_universal"
+          "(= (parquet-validate buf off len flags 16777216 65536 65536 1048576 1073741824) 0)"
+          "(>= (parquet-validate buf off len flags 16777216 65536 65536 1048576 1073741824) -1)")
+    (list "M30_early_groups" "parquet_checked.aln" "parquet_early_groups"
+          "(and (< nleaves 0) (> n 0))" "(and (< nleaves -1) (> n 0))")
+    (list "M31_index_end" "parquet_checked.aln" "parquet_index_extent"
+          "(<= n (- foff pos))"
+          "(< n (- foff pos))")
+    (list "M32_duplicate_metadata" "parquet_checked.aln" "parquet_duplicate_chunk"
+          "((bit-set? seen 2) (meta-fail meta -7))"
+          "((bit-set? seen 2) (meta-fail meta -4))")
+    (list "M33_empty_chunk_bytes" "parquet_checked.aln" "parquet_empty_extent"
+          "(< dict 0) (= usz 0)"
+          "(< dict 0) (<= usz 1)")
+    (list "M34_valid_wire_hi" "parquet_checked.aln" "parquet_thrift_varint_zigzag_and_wire_universal"
+          "(and (>= tag 1) (<= tag 12))"
+          "(and (>= tag 1) (<= tag 13))")
+    (list "M35_map_value" "parquet_checked.aln" "parquet_container_types"
+          "(mod (get-u8 buf (- q 1)) 16)" "(/ (get-u8 buf (- q 1)) 16)")
+    (list "M36_resume_total" "parquet_checked.aln" "parquet_resume_budget"
+          "(put-i64 (put-i64 meta 8 0) 9 0)" "(put-i64 (put-i64 meta 8 0) 9 end)")
+    (list "M37_data_offset_inside" "parquet_checked.aln" "parquet_dictionary_extent"
+          "(< (- dpo dict) csz)"
+          "(<= (- dpo dict) csz)")
+    (list "M38_zero_field_id" "parquet_checked.aln" "parquet_compact_limits"
+          "(or (<= fid 0) (> fid 32767))"
+          "(or (< fid 0) (> fid 32767))")
+    (list "M39_next_field_id_delta" "parquet_checked.aln" "parquet_thrift_field_and_container_headers_universal"
+          "(if (> delta 0) (+ prev delta) (rd-zz-val buf (+ p 1) end))"
+          "(if (> delta 0) (+ prev (+ delta 1)) (rd-zz-val buf (+ p 1) end))")
+    (list "M40_cross_column" "parquet_checked.aln" "parquet_cross_column"
+          "(not (= rows s2))" "(< rows s2)")
+    (list "M41_negative_total" "parquet_checked.aln" "parquet_negative_total"
+          "((< v 0) (meta-fail meta -7)) ((= fid 3) (add-rows" "((and (= fid 3) (< v 0)) (meta-fail meta -7)) ((= fid 3) (add-rows")
+    (list "M42_leaf_type" "parquet_checked.aln" "parquet_physical_type"
+          "(and (>= exp-ty 0) (not (= v exp-ty)))"
+          "(and (> exp-ty 6) (not (= v exp-ty)))")
+    (list "M43_prior_rows" "parquet_checked.aln" "parquet_prior_rows"
+          "(if (< rows 0) s2 rows)" "rows")
+    (list "M44_index_first" "parquet_checked.aln" "parquet_first_page"
+          "((= want-kind 3) (or (= pty 0)" "((= want-kind 3) (or (<= pty 1)")
+    (list "M45_dictionary_boundary" "parquet_checked.aln" "parquet_page_charge"
+          "(or (not (= kind 2)) (= cs (- limit q)))"
+          "(or (not (= kind 2)) (<= cs (- limit q)))")
+    (list "M46_skip_d8_neg_prop" "parquet_checked.aln" "parquet_thrift_skip_scalar_and_depth8_universal"
+          "(def- skip-d8 ((buf &u8-vec) (p i64) (end i64) (md i64) (et i64) (vt i64) (rem i64) (prev i64) (fuel i64)) -> i64\n    (requires (>= fuel 0)) (decreases fuel)\n    (cond ((< p 0) p)"
+          "(def- skip-d8 ((buf &u8-vec) (p i64) (end i64) (md i64) (et i64) (vt i64) (rem i64) (prev i64) (fuel i64)) -> i64\n    (requires (>= fuel 0)) (decreases fuel)\n    (cond ((< p 0) -5)")
+    (list "M47_typed_root" "parquet_checked.aln" "parquet_schema_shape"
+          "(root? (if (>= ptype 0)"
+          "(root? (if (> ptype 6)")
+    (list "M48_schema_extra" "parquet_checked.aln" "parquet_schema_topology"
+          "((<= pending 0) (put-i64 meta 0 -5))"
+          "((< pending 0) (put-i64 meta 0 -5))")
+    (list "M49_codec_unknown_hi" "parquet_checked.aln" "parquet_codec_ok_and_col_meta_step_universal"
+          "(or (not (flag-set? flags 2)) (<= codec 7))"
+          "(or (not (flag-set? flags 2)) (<= codec 8))")
+    (list "M50_duplicate_algorithm" "parquet_checked.aln" "parquet_duplicate_extensions"
+          "(or (not (= tg 12)) (bit-set? seen 16)) (meta-fail meta -4)" "(not (= tg 12)) (meta-fail meta -4)")))
+
+;; Return mutants 51..75 targeting ColumnMetaData, ColumnChunk, RowGroup, and FileMetaData.
+(def- parquet-mutants-c () -> (list (list str))
+  (list
+    (list "M51_next_dict" "parquet_checked.aln" "parquet_next_dictionary"
+          "(next-dict (if dict 1 had-dict))" "(next-dict 1)")
+    (list "M52_mixed_bound" "parquet_checked.aln" "parquet_mixed_bound"
+          "(> (get-i64 meta 5) (get-i64 meta 3))" "(> (get-i64 meta 5) (+ 1 (get-i64 meta 3)))")
+    (list "M53_missing_total_size" "parquet_checked.aln" "parquet_required_fields"
+          "((not (= seen 7)) (meta-fail meta -7))"
+          "((< seen 5) (meta-fail meta -7))")
+    (list "M54_dictionary_extent" "parquet_checked.aln" "parquet_budget_witness"
+          "(<= csz (- foff cstart))"
+          "(<= csz (+ 1 (- foff cstart)))")
+    (list "M55_uncompressed_cap" "parquet_checked.aln" "parquet_linear_scan_budget"
+          "(<= usz (- cap au))"
+          "(<= usz cap)")
+    (list "M56_compressed_recharge" "parquet_checked.aln" "parquet_budget_step"
+          "(<= csz (- (- foff 4) ac))"
+          "(<= csz (- foff 4))")
+    (list "M57_col_meta_acc_uncomp" "parquet_checked.aln" "parquet_finish_budget"
+          "(put-i64 (put-i64 (put-i64 meta 0 q) 8 (+ ac csz)) 9 (+ au usz))"
+          "(put-i64 (put-i64 (put-i64 meta 0 q) 8 (+ ac csz)) 9 au)")
+    (list "M58_col_chunk_enc_fid8" "parquet_checked.aln" "parquet_chunk_wire"
+          "((= fid 8)\n       (cond ((flag-set? flags 1)"
+          "((= fid 8)\n       (cond ((flag-set? flags 2)")
+    (list "M59_page_message" "parquet_checked.aln" "parquet_error_text"
+          "parquet: malformed PageHeader (v1/v2)" "parquet: malformed PageHeader (v1)")
+    (list "M60_flat_rows" "parquet_checked.aln" "parquet_flat_rows"
+          "(and (= pty 3) (not repeated) (not (= nr count)))" "(and (= pty 3) (not repeated) (> nr count))")
+    (list "M61_rg_column_limit" "parquet_checked.aln" "parquet_row_group_cap"
+          "(> n (- max-cols cols))"
+          "(> n (+ 1 (- max-cols cols)))")
+    (list "M62_rg_leaf_agreement" "parquet_checked.aln" "parquet_file_offset_and_columns"
+          "(and (>= expected 0) (= expected actual))"
+          "(and (>= expected 0) (<= actual expected))")
+    (list "M63_column_sum" "parquet_checked.aln" "parquet_cumulative_columns"
+          "(put-i64 meta 7 (+ cols n))" "(put-i64 meta 7 n)")
+    (list "M64_opaque_pages" "parquet_checked.aln" "parquet_encrypted_mark"
+          "(flag-set? flags 4) (flag-set? flags 16)"
+          "(flag-set? flags 4) (flag-set? flags 8)")
+    (list "M65_signing_key" "parquet_checked.aln" "parquet_column_encryption_witness"
+          "(and (or (= fid 8) (= fid 9)) (flag-set? flags 1))"
+          "(and (= fid 8) (flag-set? flags 1))")
+    (list "M66_fmd_trail_rc" "parquet_checked.aln" "parquet_stop_errors"
+          "((not (footer-end-ok? q end (get-i64 meta 2))) (meta-fail meta -4))"
+          "((not (footer-end-ok? q end (get-i64 meta 2))) (meta-fail meta -5))")
+    (list "M67_fmd_missing_rc" "parquet_checked.aln" "parquet_stop_errors"
+          "((not (= (mod (get-i64 meta 2) 16) 15)) (meta-fail meta -5))"
+          "((not (= (mod (get-i64 meta 2) 16) 15)) (meta-fail meta -4))")
+    (list "M68_fmd_slot2_foff" "parquet_checked.aln" "parquet_fmd_stop"
+          "(put-i64 (put-i64 (put-i64 meta 0 0) 2 foff) 3 fsize)"
+          "(put-i64 (put-i64 (put-i64 meta 0 0) 2 0) 3 fsize)")
+    (list "M69_page_pty0_subhdr" "parquet_checked.aln" "parquet_page_kinds"
+          "((= p 0) 8)"
+          "((= p 0) 0)")
+    (list "M70_advertisement" "parquet_checked.aln" "parquet_page_codings"
+          "(bit-set? mask (encoding-bit enc))" "(>= mask 0)")
+    (list "M71_path_growth" "parquet_checked.aln" "parquet_path_words"
+          "(= i 48)" "(= i 49)")
+    (list "M72_encoding_9_10" "parquet_checked.aln" "parquet_encoding_bits"
+          "((= enc 9) 512)" "((= enc 9) 1024)")
+    (list "M73_page_into_badarg_rc" "parquet_checked.aln" "parquet_page_dispatch"
+          "(page-meta-write out -1 -1 -1 -1 -1 -1)"
+          "(page-meta-write out -10 -1 -1 -1 -1 -1)")
+    (list "M74_repetition_encoding" "parquet_checked.aln" "parquet_page_bad_bounds"
+          "(and (= sub 5) (>= fid 3))"
+          "(and (= sub 5) (= fid 3))")
+    (list "M75_repeat_sibling" "parquet_checked.aln" "parquet_preorder_paths"
+          "(> np bound)" "(>= np bound)")))
+
+;; Return mutants 76..100 targeting PageHeader v1/v2, minimal encoder, and end-to-end witnesses.
+(def- parquet-mutants-d () -> (list (list str))
+  (list
+    (list "M76_page_hdr_dup_field" "parquet_checked.aln" "parquet_page_scalar_duplicate"
+          "(if (or (not (= tg 5)) (bit-set? seen (cm-bit fid))) -10"
+          "(if (not (= tg 5)) -10")
+    (list "M77_enc_size_max_pay" "parquet_checked.aln" "parquet_encode_min_size_and_check_universal"
+          "(> pay-len 536870911)"
+          "(> pay-len 536870912)")
+    (list "M78_enc_size_const" "parquet_checked.aln" "parquet_encoded_size"
+          "(+ 63 (+ csz (* 3 csv)))"
+          "(+ 64 (+ csz (* 3 csv)))")
+    (list "M79_group_minimum" "parquet_checked.aln" "parquet_group_bounds"
+          "(< (get-i64 meta 1) (get-i64 meta 3))" "(< (+ 1 (get-i64 meta 1)) (get-i64 meta 3))")
+    (list "M80_zero_rows" "parquet_checked.aln" "parquet_v2_counts"
+          "(or (= nv 0) (> nr 0))" "(or (= nv 0) (>= nr 0))")
+    (list "M81_enc_into_neg_clobber" "parquet_checked.aln" "parquet_encode_min_into_error_untouched_universal"
+          "((< pay-len 0) dst)"
+          "((< pay-len 0) (put-u8 dst 0 0))")
+    (list "M82_enc_into_cap_clobber" "parquet_checked.aln" "parquet_encode_min_into_error_untouched_universal"
+          "(< (parquet-encode-min-check pay-len (u8-vec-len dst) wp) 0))\n       dst)"
+          "(< (parquet-encode-min-check pay-len (u8-vec-len dst) wp) 0))\n       (put-u8 dst 0 0))")
+    (list "M83_enc_into_lead_par1" "parquet_checked.aln" "parquet_encode_min_into_canary_and_header_universal"
+          "(put-par1 dst wp)"
+          "(put-par1 dst (+ wp 1))")
+    (list "M84_cumulative_rows" "parquet_checked.aln" "parquet_cumulative_pages"
+          "(+ rows nr)" "nr")
+    (list "M85_enc_into_suffix_canary" "parquet_checked.aln" "parquet_plain_layout"
+          "(put-par1 (put-le32 d3 tail fsize) (+ tail 4))"
+          "(put-par1 (put-le32 d3 tail fsize) (+ tail 5))")
+    (list "M86_dictionary_sentinel" "parquet_checked.aln" "parquet_file_offset_and_columns"
+          "(or (< v flen) (= v legacy))" "(or (< v flen) (>= v legacy))")
+    (list "M87_enc_pay_off_shift" "parquet_checked.aln" "parquet_encode_min_into_payload_identity_universal"
+          "(copy-u8-loop d1b (+ (+ wp 4) (+ ph 4)) src sp 0 pay-len pay-len)"
+          "(copy-u8-loop d1b (+ (+ wp 4) (+ ph 4)) src (+ sp 1) 0 pay-len pay-len)")
+    (list "M88_enc_pay_len_short" "parquet_checked.aln" "parquet_plain_layout"
+          "(copy-u8-loop d1b (+ (+ wp 4) (+ ph 4)) src sp 0 pay-len pay-len)"
+          "(copy-u8-loop d1b (+ (+ wp 4) (+ ph 4)) src sp 0 (- pay-len 1) pay-len)")
+    (list "M89_enc_copy_zero" "parquet_checked.aln" "parquet_copy_step"
+          "(put-u8 dst (+ dp i) (get-u8 src (+ sp i)))"
+          "(put-u8 dst (+ dp i) 0)")
+    (list "M90_enc_wrap_min87" "parquet_checked.aln" "parquet_encode_min_wrapper_universal"
+          "(>= sz 87)"
+          "(>= sz 88)")
+    (list "M91_compressed_offset" "parquet_checked.aln" "parquet_polars_offset"
+          "(+ dpo csz)" "(+ dpo usz)")
+    (list "M92_top_drop_flags" "parquet_checked.aln" "parquet_validate_magic_and_footer_len_universal"
+          "(parse-fmd-loop buf (+ off foff) (+ off (- len 8)) off len foff flen flags"
+          "(parse-fmd-loop buf (+ off foff) (+ off (- len 8)) off len foff flen 0")
+    (list "M93_v2_levels" "parquet_checked.aln" "parquet_page_shape"
+          "(<= levels usz)"
+          "(<= levels csz)")
+    (list "M94_version_slot" "parquet_checked.aln" "parquet_version_slot"
+          "1 v) 2 (bit-add seen 1)"
+          "1 1) 2 (bit-add seen 1)")
+    (list "M95_schema_slot" "parquet_checked.aln" "parquet_schema_slot"
+          "(put-i64 m2 4 n) 5 s5"
+          "(put-i64 m2 4 (+ n 1)) 5 s5")
+    (list "M96_wit2_max_se_rc" "parquet_checked.aln" "parquet_schema_cap_error"
+          "((> n max-se) (meta-fail meta -6))"
+          "((> n max-se) (meta-fail meta -5))")
+    (list "M97_v2_nulls" "parquet_checked.aln" "parquet_v2_counts"
+          "(<= nn nv)"
+          "(<= nn (+ nv 1))")
+    (list "M98_page_exact_subheader" "parquet_checked.aln" "parquet_page_witness"
+          "(= seen (+ 7 (pty-bit pty)))"
+          "(>= seen (+ 7 (pty-bit pty)))")
+    (list "M99_page_uncomp_reconcile" "parquet_checked.aln" "parquet_scan_exact_end"
+          "(and (= left 0) (= remaining 0))"
+          "(and (>= left 0) (= remaining 0))")
+    (list "M100_encoding_limit" "parquet_checked.aln" "parquet_encoding_codes"
+          "(<= enc 10)"
+          "(<= enc 99)")))
+
+;; Concatenate all four mutant partitions into the full 100-mutant catalog.
+(def- parquet-mutants () -> (list (list str))
+  (append (parquet-mutants-a)
+          (append (parquet-mutants-b) (append (parquet-mutants-c) (parquet-mutants-d)))))
+
+;; O(M) duplicate mutant ID check via (map str bool).
+(def- find-dup-id ((ms (list (list str))) (seen (map str bool))) -> str
+  (if (null ms)
+    ""
+    (let ((id (car (car ms))))
+      (if (not (null (get seen id))) id (find-dup-id (cdr ms) (put seen id t))))))
+
+;; O(M) duplicate (needle, repl) edit check via (map str bool).
+(def- find-dup-edit ((ms (list (list str))) (seen (map str bool))) -> str
+  (if (null ms)
+    ""
+    (let* ((m (car ms))
+           (key (cat (nth 3 m) "\n=>\n" (nth 4 m))))
+      (if (not (null (get seen key))) (car m) (find-dup-edit (cdr ms) (put seen key t))))))
+
+;; Verify every mutant needle occurs uniquely in lib/parquet_checked.aln and differs from repl.
+(def- find-bad-needle ((ms (list (list str))) (src str)) -> str
+  (if (null ms)
+    ""
+    (let* ((m (car ms))
+           (needle (nth 3 m))
+           (repl (nth 4 m)))
+      (if (or (equal needle repl) (not (needle-unique? src needle)))
+        (car m)
+        (find-bad-needle (cdr ms) src)))))
+
+;; O(M) unique target theorem counter via (map str bool).
+(def- count-unique-targets ((ms (list (list str))) (seen (map str bool)) (n i64)) -> i64
+  (if (null ms)
+    n
+    (let ((thm (nth 2 (car ms))))
+      (if (not (null (get seen thm)))
+        (count-unique-targets (cdr ms) seen n)
+        (count-unique-targets (cdr ms) (put seen thm t) (fx+ n 1))))))
+
+;; O(M) missing public theorem check against O(lines) theorem index.
+(def- find-missing-target ((ms (list (list str))) (thm-idx (map str (pair i64 i64)))) -> str
+  (if (null ms)
+    ""
+    (let ((thm (nth 2 (car ms))))
+      (if (fx< (car (find-thm-span thm-idx thm)) 0)
+        thm
+        (find-missing-target (cdr ms) thm-idx)))))
+
+;; Validate catalog size, unique IDs/edits, unique needles, and 94/94 public companion theorem coverage.
+(def- validate-mutant-catalog ((ms (list (list str))) (thm-idx (map str (pair i64 i64)))
+                               (src str)) -> bool !io
+  (let ((cnt (length ms))
+        (exp (expected-mutant-count))
+        (dup (find-dup-id ms (make-map)))
+        (dup-e (find-dup-edit ms (make-map)))
+        (bad-n (find-bad-needle ms src))
+        (miss (find-missing-target ms thm-idx))
+        (ut (count-unique-targets ms (make-map) 0)))
+    (cond
+      ((not (fx= cnt exp))
+       (progn (print-err (cat "[FAIL] parquet mutants: expected " (str exp) " mutants, found " (str cnt))) nil))
+      ((fx> (len dup) 0)
+       (progn (print-err (cat "[FAIL] parquet mutants: duplicate mutant id " dup)) nil))
+      ((fx> (len dup-e) 0)
+       (progn (print-err (cat "[FAIL] parquet mutants: duplicate needle/repl edit in " dup-e)) nil))
+      ((fx> (len bad-n) 0)
+       (progn (print-err (cat "[FAIL] parquet mutants: non-unique or no-op needle in " bad-n)) nil))
+      ((fx> (len miss) 0)
+       (progn (print-err (cat "[FAIL] parquet mutants: target theorem not public in proof file: " miss)) nil))
+      ((or (not (fx= ut (expected-public-theorems))) (not (fx= ut (map-len thm-idx))))
+       (progn (print-err (cat "[FAIL] parquet mutants: expected " (str (expected-public-theorems))
+                              " public theorems covered, found " (str ut))) nil))
+      (t t))))
+
+;; ============================================================================
+;; 4. Parallel Lean 4.36.0 Mutation Runner & CLI
+;; ============================================================================
+
+;; Resolve the Lean binary path from --lean CLI flag or PATH.
+(def- parse-lean-arg ((args (list str))) -> str (!fs-ro !exec !try)
+  (cond
+    ((null args) (let ((l (sh/find-lean))) (if (stringp l) l "")))
+    ((and (equal (car args) "--lean") (pairp (cdr args))) (cadr args))
+    (else (parse-lean-arg (cdr args)))))
+
+;; Clamp parallel worker count to at most two Lean processes.
+(def- clamp-jobs ((j i64)) -> i64
+  (cond ((fx< j 1) 1) ((fx> j 2) 2) (t j)))
+
+;; Determine parallel mutant worker count from --jobs CLI flag or CPU count.
+(def- parse-jobs-arg ((args (list str))) -> i64 (!io !exec)
+  (cond
+    ((null args)
+     (let ((ev (sh/getenv "PARQUET_MUTANT_JOBS")))
+       (if (and (stringp ev) (fx> (len ev) 0)) (clamp-jobs (int ev)) 2)))
+    ((and (equal (car args) "--jobs") (pairp (cdr args))) (clamp-jobs (int (cadr args))))
+    (else (parse-jobs-arg (cdr args)))))
+
+;; Parse --fuzz-iters N from CLI arguments, defaulting to 500000.
+(def- parse-fuzz-iters-arg ((args (list str))) -> i64
+  (cond
+    ((null args) 500000)
+    ((and (equal (car args) "--fuzz-iters") (pairp (cdr args)))
+     (let ((n (int (cadr args)))) (if (fx< n 5) 5 n)))
+    (else (parse-fuzz-iters-arg (cdr args)))))
+
+;; True iff flag appears verbatim in the CLI argument list.
+(def- has-flag? ((args (list str)) (flag str)) -> bool
+  (cond
+    ((null args) nil)
+    ((equal (car args) flag) t)
+    (t (has-flag? (cdr args) flag))))
+
+;; Precompile AlienPrelude.olean, AlienTypedPrelude.olean, ParquetCheckedExtracted.olean & verify baseline.
+(def- build-positive-control ((lean-bin str) (base-dir str) (proof-file str)) -> bool (!io !fs !exec !try)
+  (let* ((lp (cat "LEAN_PATH=" base-dir))
+         (r0 (sh/exec-cmd (list "/usr/bin/env" lp lean-bin "-j1" "-DwarningAsError=true"
+                                "-o" (sh/path-join base-dir "AlienPrelude.olean")
+                                "bench/verify/AlienPrelude.lean") ""))
+         (r1 (if (fx= (at r0 0) 0)
+               (sh/exec-cmd (list "/usr/bin/env" lp lean-bin "-j1" "-DwarningAsError=true"
+                                  "-o" (sh/path-join base-dir "AlienTypedPrelude.olean")
+                                  "bench/verify/AlienTypedPrelude.lean") "")
+               r0))
+         (r2 (if (fx= (at r1 0) 0)
+               (sh/exec-cmd (list "/usr/bin/env" lp lean-bin "-j1" "-DwarningAsError=true"
+                                  "-o" (sh/path-join base-dir "ParquetCheckedExtracted.olean")
+                                  "bench/verify/parquet_checked/ParquetCheckedExtracted.lean") "")
+               r1))
+         (r3 (if (fx= (at r2 0) 0)
+               (sh/exec-cmd (list "/usr/bin/env" lp lean-bin "-j1" "-DwarningAsError=true"
+                                  proof-file) "")
+               r2)))
+    (if (and (fx= (at r3 0) 0)
+             (not (resource-error? (cat (at r0 1) (at r0 2) (at r1 1) (at r1 2)
+                                        (at r2 1) (at r2 2) (at r3 1) (at r3 2)))))
+      (progn (print "[PASS] positive control: unmutated ParquetCheckedProof.lean compiles cleanly") t)
+      (progn (print-err (cat "[FAIL] positive control failed: " (at r3 1) (at r3 2))) nil))))
+
+;; Prepare one mutant scratch workspace (copy lib/parquet_checked.aln, inject unique fault).
+(def- prep-mutant-dir ((dir str) (m (list str))) -> bool (!io !fs !try)
+  (let* ((label (car m))
+         (lib-file (nth 1 m))
+         (needle (nth 3 m))
+         (repl (nth 4 m))
+         (mdir (sh/path-join dir label))
+         (mlib (sh/path-join mdir "lib"))
+         (moln (sh/path-join mdir "olean")))
+    (if (not (and (sh/mkdir-p mlib) (sh/mkdir-p moln) (copy-lib-files (list "parquet_checked.aln") mlib)))
+      (progn (print-err (cat "[FAIL] mutant " label ": workspace setup failed")) nil)
+      (let* ((target (sh/path-join mlib lib-file))
+             (orig (sh/read-file-or target "")))
+        (bind ((matched bool) (mutated str)) (replace-unique orig needle repl)
+          (if (and matched (sh/write-atomic target mutated 420))
+            t
+            (progn (print-err (cat "[FAIL] mutant " label ": unique pattern not found in " lib-file)) nil)))))))
+
+;; Materialize mutated copies of lib/parquet_checked.aln for every catalog entry.
+(def- prep-all-mutants ((dir str) (ms (list (list str)))) -> i64 (!io !fs !try)
+  (if (null ms)
+    0
+    (fx+ (if (prep-mutant-dir dir (car ms)) 0 1) (prep-all-mutants dir (cdr ms)))))
+
+;; Collect complete typed definitions (including termination proofs) in dependency order.
+;; The full extraction and all public proofs are checked first, outside the mutation loop.
+(def- typed-blocks ((xs (list str)) (acc (list (pair str str)))) -> (list (pair str str))
+  (if (null xs) (reverse acc)
+    (let* ((block (car xs)) (start (cond ((s/starts-with block "@[simp] def ") 12)
+                                        ((s/starts-with block "def ") 4) (t -1))))
+      (if (< start 0) (typed-blocks (cdr xs) acc)
+        (let ((nm (sub block start (scan-ident-end block start))))
+          (typed-blocks (cdr xs) (if (s/ends-with nm "_typed") (cons (cons nm block) acc) acc)))))))
+
+;; True if this extracted declaration refers to a definition in the changed dependency cone.
+(def- mentions? ((body str) (names (list str))) -> bool
+  (and (pairp names) (or (s/contains body (car names)) (mentions? body (cdr names)))))
+
+;; Reject extraction drift outside a single production definition. Include affected callers
+;; so no proof can accidentally reason about an unmutated copy of a changed dependency.
+(def- changed-cone ((orig (list (pair str str))) (mut (list (pair str str))) (seen (list str))
+                    (acc (list (pair str str))) (changed str) (thm str)) -> (list (pair str str))
+  (cond
+    ((or (null orig) (null mut))
+     (if (and (null orig) (null mut) (> (len changed) 0) (s/contains thm changed)) acc nil))
+    (t (let* ((a (car orig)) (b (car mut)) (nm (car b)) (diff (not (equal (cdr a) (cdr b)))))
+         (cond ((or (not (equal (car a) nm)) (and diff (> (len changed) 0))) nil)
+               ((or diff (mentions? (cdr b) seen))
+                (changed-cone (cdr orig) (cdr mut) (cons nm seen) (cons b acc) (if diff nm changed) thm))
+               (t (changed-cone (cdr orig) (cdr mut) seen acc changed thm)))))))
+
+;; Reverse topological pass: retain every affected dependency reachable from the pin.
+(def- needed-cone ((xs (list (pair str str))) (uses (list str)) (names (list str)) (defs (list str)))
+    -> (pair (list str) (list str))
+  (if (null xs) (cons names defs)
+    (let* ((x (car xs)) (nm (car x)) (body (cdr x)))
+      (if (used-by? nm uses)
+        (needed-cone (cdr xs) (cons body uses) (cons nm names) (cons body defs))
+        (needed-cone (cdr xs) uses names defs)))))
+
+;; Match a fresh typed dependency against the theorem or a retained caller.
+(def- used-by? ((nm str) (xs (list str))) -> bool
+  (and (pairp xs) (or (s/contains (car xs) nm) (used-by? nm (cdr xs)))))
+
+;; Preserve the byte-for-byte theorem and its exact original 1-based line numbers.
+(def- pin-lines ((xs (list str)) (i i64) (lo i64) (hi i64) (acc (list str))) -> str
+  (cond ((or (null xs) (> i hi)) (string-join (reverse acc) "\n"))
+        (t (pin-lines (cdr xs) (+ i 1) lo hi (if (< i lo) acc (cons (car xs) acc))))))
+
+;; Index helper lemmas in reverse declaration order. Only the index sees public
+;; spellings; both controls and pins compile the original, unmodified bodies.
+(def- proof-helpers ((xs (list str)) (lines (list str)) (idx (map str (pair i64 i64)))
+                     (acc (list (pair str str)))) -> (list (pair str str))
+  (if (null xs) acc
+    (let* ((ln (car xs)) (start (cond ((s/starts-with ln "private theorem ") 16)
+                                    ((s/starts-with ln "theorem ") 8) (t 0))))
+      (if (= start 0) (proof-helpers (cdr xs) lines idx acc)
+        (let* ((nm (sub ln start (scan-ident-end ln start))) (span (find-thm-span idx nm))
+               (body (pin-lines lines 1 (car span) (cdr span) nil)))
+          (proof-helpers (cdr xs) lines idx (cons (cons nm body) acc)))))))
+
+;; A negative `decide +kernel` can report a stuck elaborator rather than false.
+;; For closed witnesses also prove the negation against the mutant. Its axiom
+;; report must be clean and any error before the unchanged pin disqualifies it.
+(def- kernel-counterexample ((body str)) -> str
+  (let ((pos (string-find body " := by" 0)))
+    (if (and (s/starts-with body " :") (> pos 2) (s/ends-with (s/trim body) "decide +kernel"))
+      (cat "\ntheorem parquet_mutant_counterexample : Not (" (sub body 2 pos) ") := by decide +kernel\n"
+           "#print axioms parquet_mutant_counterexample\n") "")))
+
+;; Reuse only unaffected, already kernel-checked definitions. A separate positive control
+;; checks the identical isolated theorem before any negative diagnostic is considered.
+(def- prepare-pins ((dir str) (ms (list (list str))) (idx (map str (pair i64 i64)))
+                    (orig (list (pair str str))) (lines (list str)) (helpers (list (pair str str)))) -> bool (!io !fs !try)
+  (if (null ms) t
+    (let* ((m (car ms)) (label (car m)) (path (sh/path-join dir label))
+           (span (find-thm-span idx (nth 2 m))) (lo (car span))
+           (pin (pin-lines lines 1 lo (cdr span) nil))
+           (raw (sh/read-file-or (sh/path-join path "ParquetCheckedExtracted.lean") ""))
+           (mut (typed-blocks (s/split-str raw "\n\n") nil))
+           (cone (changed-cone orig mut nil nil "" pin))
+           (body (sub pin (+ 8 (len (nth 2 m))) (len pin)))
+           (support (string-join (cdr (needed-cone helpers (list body) nil nil)) "\n\n"))
+           (slice (needed-cone cone (list pin support) nil nil))
+           (head (cat "import ParquetCheckedExtracted\nnamespace ParquetCheckedProof\nopen AlienPrelude\n"
+                      "set_option linter.unusedVariables false\nset_option linter.unusedSimpArgs false\n"
+                      "open ParquetCheckedExtracted"))
+           (neg (cat head " hiding " (string-join (car slice) " ") "\n" (string-join (cdr slice) "\n\n") "\n" support
+                     (kernel-counterexample body)))
+           (pad (- lo (+ 1 (length (s/split-str neg "\n")))))
+           (end (cat pin "\nend ParquetCheckedProof\n"))
+           (file (if (< pad 0) "" (cat neg "\n" (s/repeat "\n" pad) end)))
+           (actual (pin-lines (s/split-lines file) 1 lo (cdr span) nil)))
+      (if (and (pairp (car slice)) (>= pad 0) (equal actual pin) (s/starts-with pin (cat "theorem " (nth 2 m)))
+               (sh/write-atomic (sh/path-join path "Control.lean") (cat head "\n" support "\n" end) 420)
+               (sh/write-atomic (sh/path-join path "Pin.lean") file 420))
+        (prepare-pins dir (cdr ms) idx orig lines helpers)
+        (progn (print-err (cat "[FAIL] " label ": missing direct typed delta or mismatched proof span")) nil)))))
+
+;; Build sh/run-parallel JobSpec list for macro expansion, alien-lean --typed extraction, or Lean compile.
+(def- build-phase-specs ((phase i64) (dir str) (base-dir str) (alien str) (alien-lean str)
+                         (lean-bin str) (roots str) (proof-file str) (ms (list (list str))))
+    -> (list (tuple str (list (? str)) (? (list (pair str (? str)))) (? str) i64))
+  (if (null ms)
+    nil
+    (let* ((m (car ms))
+           (label (car m))
+           (mdir (sh/path-join dir label))
+           (mlib (sh/path-join mdir "lib"))
+           (moln (sh/path-join mdir "olean"))
+           (entry (sh/path-join mlib "parquet_checked.aln"))
+           (expanded (sh/path-join mdir "ParquetCheckedExtracted.expanded.aln"))
+           (ext-lean (sh/path-join mdir "ParquetCheckedExtracted.lean"))
+           (lp (list (cons "LEAN_PATH" (cat moln ":" base-dir))))
+           (spec (cond
+                   ((fx= phase 0)
+                    (vec label (list alien "--expand-macros" "--file" entry "--lib-dir" mlib "--out" expanded) nil nil 120))
+                   ((fx= phase 1)
+                    (vec label (list alien-lean "--file" expanded "--roots" roots "--module" "ParquetCheckedExtracted"
+                                     "--typed" "--import-prelude" "--out" ext-lean) nil nil 120))
+                   ((fx= phase 2)
+                    (vec label (list lean-bin "-j1" "-DwarningAsError=true" "Control.lean") lp mdir 360))
+                   (else
+                    (vec label (list lean-bin "-j1" "-DwarningAsError=true" "Pin.lean") lp mdir 360)))))
+      (cons spec (build-phase-specs phase dir base-dir alien alien-lean lean-bin roots proof-file (cdr ms))))))
+
+;; Assert every job in a parallel phase exited with rc == 0 and result count == expected-n.
+(def- check-all-rc0-loop ((phase-name str) (rs (list (tuple str i64 str str i64)))) -> i64 !io
+  (if (null rs)
+    0
+    (let ((r (car rs)))
+      (if (and (fx= (at r 1) 0) (not (resource-error? (cat (at r 2) (at r 3)))))
+        (check-all-rc0-loop phase-name (cdr rs))
+        (progn
+          (print-err (cat "[FAIL] mutant " (at r 0) " " phase-name " failed (rc=" (str (at r 1)) "): "
+                          (at r 2) (at r 3)))
+          (fx+ 1 (check-all-rc0-loop phase-name (cdr rs))))))))
+
+;; Verify that a parallel phase produced expected-n results all with exit code 0.
+(def- check-all-rc0 ((phase-name str) (expected-n i64) (rs (list (tuple str i64 str str i64)))) -> i64 !io
+  (if (not (fx= (length rs) expected-n))
+    (progn
+      (print-err (cat "[FAIL] " phase-name ": result count " (str (length rs)) " != mutant count " (str expected-n)))
+      1)
+    (check-all-rc0-loop phase-name rs)))
+
+;; Verify every mutant failed Lean proof checking specifically inside its pinned PUBLIC theorem span.
+(def- check-proof-kills-loop ((proof-file str) (thm-idx (map str (pair i64 i64))) (ms (list (list str)))
+                              (rs (list (tuple str i64 str str i64)))) -> i64 !io
+  (if (or (null ms) (null rs))
+    0
+    (let* ((m (car ms))
+           (r (car rs))
+           (label (car m))
+           (lib-file (nth 1 m))
+           (target-thm (nth 2 m))
+           (span (find-thm-span thm-idx target-thm))
+           (diag (cat (at r 2) "\n" (at r 3)))
+           (hit (and (equal (at r 0) label) (direct-kill? (at r 1) diag "Pin.lean:" (car span) (cdr span)))))
+      (fx+
+        (cond
+          ((fx< (car span) 0)
+           (progn (print-err (cat "[FAIL] mutant " label ": public theorem " target-thm " not found")) 1))
+          ((or (and (not (= (at r 1) 0)) (not (= (at r 1) 1))) (resource-error? diag))
+           (progn (print-err (cat "[FAIL] mutant " label ": resource failure: " diag)) 1))
+          ((fx= (at r 1) 0)
+           (progn (print-err (cat "[FAIL] mutant " label " SURVIVED Lean proof gate!")) 1))
+          ((not hit)
+           (progn (print-err (cat "[FAIL] mutant " label " did not fail inside public theorem " target-thm
+                                  " (" (str (car span)) ".." (str (cdr span)) "): " diag)) 1))
+          (else
+           (progn (print (cat "[PASS] mutant " label " KILLED directly in " target-thm
+                              " (" lib-file " -> re-extracted -> proof rejected)")) 0)))
+        (check-proof-kills-loop proof-file thm-idx (cdr ms) (cdr rs))))))
+
+;; Verify proof-phase result count matches mutant count and check every pinned kill.
+(def- check-proof-kills ((proof-file str) (thm-idx (map str (pair i64 i64))) (ms (list (list str)))
+                         (rs (list (tuple str i64 str str i64)))) -> i64 !io
+  (if (not (fx= (length rs) (length ms)))
+    (progn
+      (print-err (cat "[FAIL] proof phase: result count " (str (length rs)) " != mutant count " (str (length ms))))
+      1)
+    (check-proof-kills-loop proof-file thm-idx ms rs)))
+
+;; Return at most the first n elements of mutant list xs.
+(def- take-n ((xs (list (list str))) (n i64)) -> (list (list str))
+  (if (or (null xs) (fx<= n 0))
+    nil
+    (cons (car xs) (take-n (cdr xs) (fx- n 1)))))
+
+;; Drop at most the first n elements of mutant list xs.
+(def- drop-n ((xs (list (list str))) (n i64)) -> (list (list str))
+  (if (or (null xs) (fx<= n 0))
+    xs
+    (drop-n (cdr xs) (fx- n 1))))
+
+;; Compile isolated controls and verify proof kills in bounded parallel batches.
+(def- run-proof-batches ((dir str) (base-dir str) (alien str) (alien-lean str) (lean-bin str)
+                         (roots str) (proof-file str) (thm-idx (map str (pair i64 i64)))
+                         (jobs i64) (done i64) (total i64) (ms (list (list str)))) -> i64 (!io !fs !exec !actors !try)
+  (if (null ms)
+    0
+    (let* ((chunk (take-n ms jobs))
+           (cn (length chunk))
+           (next-done (fx+ done cn))
+           (r-oln (sh/run-parallel jobs (build-phase-specs 2 dir base-dir alien alien-lean lean-bin roots proof-file chunk)))
+           (f-oln (check-all-rc0 "isolated positive control" cn r-oln)))
+      (if (fx> f-oln 0)
+        (progn
+          (print (cat "[BATCH] " (str next-done) "/" (str total) " pin control failed (" (str f-oln) " failures)"))
+          f-oln)
+        (let* ((r-prf (sh/run-parallel jobs (build-phase-specs 3 dir base-dir alien alien-lean lean-bin roots proof-file chunk)))
+               (f-prf (check-proof-kills proof-file thm-idx chunk r-prf)))
+          (print (cat "[BATCH] " (str next-done) "/" (str total) " mutants verified (" (str f-prf) " failures)"))
+          (fx+ f-prf (run-proof-batches dir base-dir alien alien-lean lean-bin roots proof-file thm-idx jobs next-done total (drop-n ms jobs))))))))
+
+;; Execute all 4 parallel mutant phases inside a temp workspace and return total failures.
+(def- run-mutant-suite ((lean-bin str) (alien str) (alien-lean str) (roots str)
+                        (proof-file str) (jobs i64)) -> i64 (!io !fs !exec !actors !try)
+  (let* ((ms (parquet-mutants))
+         (n-ms (length ms))
+         (src (sh/read-file-or "lib/parquet_checked.aln" ""))
+         (proof (sh/read-file-or proof-file "")) (lines (s/split-lines proof))
+         (thm-idx (index-thm-spans lines))
+         (all-idx (index-thm-spans (s/split-lines (s/replace-all proof "private theorem " "theorem ")))))
+    (if (not (validate-mutant-catalog ms thm-idx src))
+      1
+      (sh/with-temp-dir "parquet-mutants"
+        (lambda ((dir str))
+          (let ((base-dir (sh/path-join dir "base")))
+            (if (not (and (sh/mkdir-p base-dir) (build-positive-control lean-bin base-dir proof-file)))
+              1
+              (let ((f-prep (prep-all-mutants dir ms)))
+                (if (fx> f-prep 0)
+                  f-prep
+                  (let* ((r-exp (sh/run-parallel jobs (build-phase-specs 0 dir base-dir alien alien-lean lean-bin roots proof-file ms)))
+                         (f-exp (check-all-rc0 "expand" n-ms r-exp)))
+                    (if (fx> f-exp 0)
+                      f-exp
+                      (progn
+                        (print (cat "[INFO] expanded " (str n-ms) "/" (str n-ms) " mutants"))
+                        (let* ((r-ext (sh/run-parallel jobs (build-phase-specs 1 dir base-dir alien alien-lean lean-bin roots proof-file ms)))
+                               (f-ext (check-all-rc0 "alien-lean extract" n-ms r-ext)))
+                          (if (fx> f-ext 0)
+                            f-ext
+                            (progn
+                              (print (cat "[INFO] extracted " (str n-ms) "/" (str n-ms) " mutants; verifying in batches of " (str jobs)))
+                              (if (prepare-pins dir ms thm-idx
+                                    (typed-blocks (s/split-str (sh/read-file-or "bench/verify/parquet_checked/ParquetCheckedExtracted.lean" "") "\n\n") nil)
+                                    lines (proof-helpers lines lines all-idx nil))
+                                (run-proof-batches dir base-dir alien alien-lean lean-bin roots proof-file thm-idx jobs 0 n-ms ms)
+                                1))))))))))))))))
+
+;; Main CLI entry point (`[--lean <path>] [--jobs <N>] [--fuzz-iters <N>] [--fuzz-only|--mutants-only]`).
+(def xa-cli-main () -> i64 (!io !fs !exec !actors !try)
+  (let* ((args (cdr (sys-argv)))
+         (fuzz-only (has-flag? args "--fuzz-only"))
+         (mutants-only (has-flag? args "--mutants-only"))
+         (fuzz-iters (parse-fuzz-iters-arg args))
+         (fuzz-rc (if mutants-only 0 (run-fuzz-suite fuzz-iters))))
+    (cond
+      ((not (diagnostic-tests?)) (progn (print-err "[FAIL] diagnostic self-tests") 1))
+      ((not (fx= fuzz-rc 0)) fuzz-rc)
+      (fuzz-only 0)
+      (else
+       (let* ((alien (sh/abs-path "build/alien"))
+              (alien-lean (sh/abs-path "build/alien-lean"))
+              (lean-bin (parse-lean-arg args))
+              (jobs (parse-jobs-arg args))
+              (r-ver (if (fx> (len lean-bin) 0)
+                       (sh/exec-cmd (list lean-bin "--version") "")
+                       (vec 1 "" "lean not found")))
+              (mraw (sh/read-file-or "bench/verify/parquet_checked/parquet_roots.txt" ""))
+              (roots (if (fx> (len mraw) 0)
+                       (find-manifest-roots (s/split-lines mraw) "ParquetCheckedExtracted")
+                       ""))
+              (proof-file "bench/verify/parquet_checked/ParquetCheckedProof.lean")
+              (ms (parquet-mutants)))
+         (cond
+           ((not (sh/exec-p alien)) (progn (print-err "[FAIL] parquet mutants: build/alien not found") 1))
+           ((not (sh/exec-p alien-lean)) (progn (print-err "[FAIL] parquet mutants: build/alien-lean not found") 1))
+           ((fx= (len roots) 0)
+            (progn (print-err "[FAIL] parquet mutants: missing ParquetCheckedExtracted in parquet_roots.txt") 1))
+           ((not (fx= (at r-ver 0) 0))
+            (progn (print-err (cat "[FAIL] parquet mutants: lean not usable: " (at r-ver 2))) 1))
+           (else
+            (let ((fails (run-mutant-suite lean-bin alien alien-lean roots proof-file jobs)))
+              (if (fx= fails 0)
+                (progn
+                  (print (cat "[PASS] all " (str (length ms)) "/" (str (length ms))
+                              " direct kills, 0 resource failures, 0 inherited kills across "
+                              (str (count-unique-targets ms (make-map) 0)) "/" (str (expected-public-theorems))
+                              " public companion theorems on "
+                              (s/trim (at r-ver 1))))
+                  0)
+                1)))))))))
