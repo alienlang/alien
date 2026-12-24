@@ -13,6 +13,7 @@
 (import sh :as sh)
 (import str :as s)
 (import android_leaf_s_helpers :as alh)
+(import android_leaf_s_bridge_fixtures :as bridge)
 (import android_leaf_s_settle_helpers :as alsh)
 (import android_leaf_s_track_helpers :as tr)
 
@@ -1491,84 +1492,23 @@
       (progn (print-err (cat "[FAIL] test_android_leaf_s shared visibility / PLT:\n" (at ds 1) (at rl 1) (at rl 2)))
              -1))))
 
-;; Independent C-ABI vectors for the bridge, not the separate generated host wrapper. Each reject exits uniquely.
-(def- bridge-plan-c () -> str
-  (cat "#include \"am_jni_leaf_s.h\"\n#include \"bridge_emit.h\"\n"
-       "int main(void) {\n"
-       "  if (am_jni_s_check_len(5, 9, 0, 1) != 9) return 11;\n"
-       "  if (am_jni_s_check_len(5, 9, 1, 1) != 0) return 12;\n"
-       "  if (am_jni_s_check_len(5, 3, 1, 0) != 3) return 13;\n"
-       "  if (am_jni_s_check_len(5, 8, 0, 2) != 0) return 14;\n"
-       "  if (am_jni_s_check_len(5, -1, 0, 0) != 0) return 15;\n"
-       "  if (am_jni_s_check_len(5, INT64_MAX, 1, 1) != 10) return 16;\n"
-       "  if (am_jni_s_check_args(6, 7, 7, 1, 7) != 2) return 21;\n"
-       "  if (am_jni_s_check_args(6, 7, 7, 1, 6) != 1) return 22;\n"
-       "  if (am_jni_s_check_args(6, 0, 0, 0, -2) != 1) return 23;\n"
-       "  if (am_jni_s_check_args(6, 0, 0, 0, -1) != 0) return 24;\n"
-       "  if (am_jni_s_check_args(6, 0, 0, 0, 0) != 2) return 25;\n"
-       "  if (am_jni_s_check_args(6, 1, 1, 0, 1) != 0) return 26;\n"
-       "  if (am_jni_s_check_args(6, 8, 7, 1, 8) != 0) return 27;\n"
-       "  if (am_jni_s_check_args(6, INT64_MAX, INT64_MAX, 1, INT64_MAX) != 0) return 28;\n"
-       "  if (am_jni_s_check_args(6, 1, 1, 1, -3) != 0) return 29;\n"
-       "  uint64_t env[9] = {42, 9, 1, 4194305};\n"
-       "  const uint8_t *p = (const uint8_t *)env;\n"
-       "  uint64_t words[11] = {0};\n"
-       "  uint8_t *m = (uint8_t *)words;\n"
-       "  words[10] = 99;\n"
-       "  if (am_jni_s_pack_staged_meta(m, 80, p, 71, 2, 0) != 0) return 31;\n"
-       "  if (am_jni_s_pack_staged_meta(m, 80, p, 31, 1, 0) != 0) return 32;\n"
-       "  if (am_jni_s_pack_staged_meta(m, 80, p, 32, 1, 0) != 2) return 33;\n"
-       "  if (am_jni_s_pack_staged_meta(m, 80, p, 72, 2, 0) != 2) return 34;\n"
-       "  if (am_jni_s_pack_staged_meta(m, 80, p, 72, -1, 0) != 0) return 35;\n"
-       "  if (words[0] != UINT64_MAX || words[1] || words[9] || words[10] != 99) return 36;\n"
-       "  if (am_jni_s_pack_staged_meta(m, 80, 0, 72, 2, 0)) return 37;\n"
-       "  return 0;\n}\n"))
-
-;; [unique production needle, replacement, expected normal exit]. A build failure or signal never counts.
-(def- bridge-plan-mutants () -> (list (vec str))
-  (list (vec "(if (= b 0) 9 10)" "(if (= b 0) 9 9)" "12")
-        (vec "(and (!= c 0) (< a words))" "(< a words)" "13")
-        (vec "(!= c 0) (< a words)" "(= c 1) (< a words)" "14")
-        (vec "(<= a 0) (and (!= c 0)" "(= a 0) (and (!= c 0)" "15")
-        (vec "(>= d a) 2 1" "(> d a) 2 1" "21")
-        (vec "(< d -2)" "(<= d -2)" "23")
-        (vec "(= d -1)" "(= d -3)" "24")
-        (vec "(call-leaf am_jni_s_check_len 4 a b c)" "(call-leaf am_jni_s_check_len 4 a b 1)" "26")
-        (vec "(if (= rc 2) 72 32)" "(if (= rc 2) 71 32)" "31")
-        (vec "(if (= rc 2) 72 32)" "(if (= rc 2) 72 31)" "32")
-        (vec "4 plen 4194304 src" "4 plen 4194305 src" "33")))
-
-;; Build the unmodified bridge first, then rebuild each one-change mutant and check raw status and both streams.
-(def- bridge-plan-runs ((cmd (list str)) (link (list str)) (wd str) (src str) (ms (list (vec str))))
-                       -> i64 (!io !fs !exec)
-  (if (null ms) 0
-    (let* ((m (car ms)) (needle (at m 0)) (want (int (at m 2)))
-           (i (string-find src needle 0))
-           (ok (or (= want 0) (and (>= i 0) (< (string-find src needle (+ i 1)) 0))))
-           (text (if (= want 0) src (s/replace-all src needle (at m 1))))
-           (_ (write-file (cat wd "/bridge.aln") text))
-           (c1 (sys-exec cmd ""))
-           (c2 (if (= (car c1) 0) (sys-exec link "") c1))
-           (r (if (= (car c2) 0) (sys-exec (list (cat wd "/bridge_probe")) "") (list -1 "" (nth 2 c2)))))
-      (if (and ok (= (car r) want) (equal (cadr r) "") (equal (nth 2 r) ""))
-        (progn
-          (if (> want 0) (print (cat "[OK] test_android_leaf_s leaf mutant killed: JNI bridge (exit " (str want) ")")))
-          (bridge-plan-runs cmd link wd src (cdr ms)))
-        (progn (print-err (cat "[FAIL] bridge plan: " needle " expected " (str want) " got " (str (car r))
-                               "\n" (cadr r) (nth 2 r))) -1)))))
-
 ;; Check the exact production prototypes and compile every plan variant with IR verification enabled.
 (def- check-bridge-plans ((root str) (wd str) (cc str) (htgt str)) -> i64 (!io !fs !fs-ro !exec)
   (let* ((inc (cat root "/ext/touch/android")) (hdr (cat wd "/bridge_emit.h")) (obj (cat wd "/bridge.o"))
-         (src (read-file (cat root "/lib/touch/am_jni_leaf_s.aln")))
+         (src (read-file (cat root "/lib/touch/am_jni_leaf_s.aln"))) (leaf (cat wd "/bridge.aln"))
+         (csrc (read-file (cat inc "/am_jni_bridge.c"))) (cfile (cat wd "/am_jni_bridge.c"))
+         (killed "leaf mutant killed: JNI bridge")
          (cmd (list (cat root "/build/alien") "--alien-s" "--hidden" "--verify-ir" "--target" htgt "-O2"
-                    "--emit-header" hdr "--file" (cat wd "/bridge.aln") "--out-obj" obj))
-         (probe (cat wd "/bridge_probe.c")) (_ (write-file probe (bridge-plan-c)))
-         (link (list cc "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" (cat "-I" inc) probe obj "-o"
-                     (cat wd "/bridge_probe"))))
-    (if (or (< (bridge-plan-runs cmd link wd src (list (vec "baseline" "" "0"))) 0)
-            (< (check-header-parity (cat inc "/am_jni_leaf_s.h") hdr) 0)) -1
-      (bridge-plan-runs cmd link wd src (bridge-plan-mutants)))))
+                    "--emit-header" hdr "--file" leaf "--out-obj" obj))
+         (probe (cat wd "/bridge_probe.c")) (_ (write-file probe (bridge/bridge-plan-c)))
+         (link (list cc "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" "-Wpedantic" "-ffunction-sections"
+                     "-fdata-sections" "-Wl,--gc-sections" (cat "-I" inc) (cat "-I" root "/ext/touch/core")
+                     probe obj "-o" (cat wd "/bridge_probe"))))
+    (if (or (< (bridge/bridge-plan-runs cmd link wd leaf src killed (list (vec "baseline" "" "0"))) 0)
+            (< (check-header-parity (cat inc "/am_jni_leaf_s.h") hdr) 0)
+            (< (bridge/bridge-plan-runs cmd link wd cfile csrc "JNI bridge mutant killed: AMDP length guard"
+                                        (bridge/bridge-guard-mutants)) 0)) -1
+      (bridge/bridge-plan-runs cmd link wd leaf src killed (bridge/bridge-plan-mutants)))))
 
 ;; Host C11 checks: shared visibility, O2 unit run, ASan/UBSan run and Valgrind Memcheck.
 (def- run-host-checks ((root str) (wd str) (re str) (htgt str)) -> i64 (!io !fs !fs-ro !exec)
@@ -1630,10 +1570,10 @@
          (miss (append (missing-needles helper (list "\"--alien-s\" \"--hidden\"" "\"aarch64-linux-android\""
                                                      "\"ext/touch/android/am_android_leaf_s.aln\""
                                                      "\"ext/touch/android/gen_android_leaf_jni.aln\""))
-                       (missing-needles apk (list "am_sdk_leaf_s.aln" "gen_sdk_jni.aln" call
-                                                  "(host-o (cat dir \"/am_android_leaf_s.o\"))"
+                       (missing-needles apk (list "(pack-core-sources)" "am_sdk_leaf_s.aln" "gen_sdk_jni.aln" call
+                                                  "(pack-common-leaves)" "(host-o (cat dir \"/am_android_leaf_s.o\"))"
                                                   "(host-c (cat dir \"/am_android_leaf_jni.c\"))"))
-                       (missing-needles link (list " sdk-c host-c" " sdk-o host-o "))
+                       (missing-needles link (list " sdk-c host-c" " sdk-o host-o " " anim-o "))
                        (missing-needles studio (list "lib/touch/am_jni_leaf_s.aln" call
                                                      "(safe-copy-file host-c (cat cpp-dir \"/am_android_leaf_jni.c\"))"
                                                      "\" am_android_leaf_jni.c\""
