@@ -4,6 +4,8 @@
 
 Build one pure, strictly typed (`--strict-types --caps none`) mobile app in Alien and ship native UIKit on iOS, native Views on Android, and a zero-framework Wasm32 PWA on the Web.
 
+[Build Alien from source](install.md#build-from-source) for the repository tools used below.
+
 ## 1. Five-Minute First App
 
 All commands below run from the repository root after building the Alien toolchain (`make build/alien-compiler build/alien build/alien-run`).

@@ -12,6 +12,8 @@
 
 This guide covers the complete syntax, type system, uniqueness and arena model, module system, hygienic macros, concurrency primitives, and exact runtime semantics of **Alien**. For per-function signatures and capability tags, see the [API & Builtins Reference](api-reference.md). For a comprehensive survey of the compiler, runtime, full-stack, and engineering methodologies behind Alien's performance, see [Why Alien Is Fast](why-alien-is-fast.md).
 
+[Install Alien](install.md) to try the examples locally.
+
 ## Table of Contents
 
 1. [Overview & Core Principles](#overview--core-principles)
