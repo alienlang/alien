@@ -1,4 +1,4 @@
-;;; ext/db_mobile/android/adm_jni_shell_leaf_s.aln -- Typed Alien-S JNI shell planning leaves (Waves 10A-14E).
+;;; ext/db_mobile/android/adm_jni_shell_leaf_s.aln -- Typed Alien-S JNI shell planning leaves.
 ;;; The byte-op, open, and scalar prechecks that pick each pinned entrypoint's call plan, the AdmOpenOptsV2 layout,
 ;;; sealed-key copy planning with the AdmSealKeyConfig layout, and the scalar result maps for
 ;;; `ext/db_mobile/android/adm_jni.c`.
@@ -16,23 +16,23 @@
 ;; Byte-op dispatch plan for kind 0..9: io[0]=flags, io[1]=allocation-failure rc (-14 unknown outcome for
 ;; write/sync-durable, else -11), io[2]=oversize-response rc (-11 for sealed sync ops 4..7, else -2); -1 on bad kind.
 (def adm_jni_s_bytes_plan ((kind i64) (io (ptr i64 mut))) -> i64
-  (if (or (< kind 0) (> kind 9) (ptr-null? io)) (return -1))
+  (if (or (u> kind 9) (ptr-null? io)) (return -1))
   (ptr-put-i64! io 0 (table-ref AdmJniBytesFlags kind))
   (ptr-put-i64! io 1 (if (or (= kind 1) (= kind 3)) -14 -11))
   (ptr-put-i64! io 2 (if (and (>= kind 4) (<= kind 7)) -11 -2))
   (return 0))
 
 ;; Byte-op JNI preamble for kind 0..9 and out-array length `out_len` (0 for NULL): io[0..2] = bytes plan and
-;; io[3] = status write width (3 meta, 1 status, 0 leaves a short status-precheck array untouched); returns 0, or
-;; -1 fail-closed on a NULL io, bad kind, short out array, sync-step role not 0/1 or negative pt/max-rows, or a
-;; negative create heap budget `x`.
+;; io[3] = exact safe write width (3 meta, 1 status, 0 no write). Negative lengths are JNI faults, not absent
+;; optional outputs. A short meta array gets BAD_ARG in slot zero only if that slot exists.
 (def adm_jni_s_bytes_pre ((kind i64) (out_len i64) (role i64) (x i64) (y i64) (io (ptr i64 mut))) -> i64
   (if (ptr-null? io) (return -1))
   (ptr-put-i64! io 3 0)
   (if (!= (call-leaf adm_jni_s_bytes_plan kind io) 0) (return -1))
   (let ((fl i64 (ptr-load-i64 io 0)))
-    (if (and (!= (bit-and fl 8) 0) (< out_len 1)) (return -1))
-    (ptr-put-i64! io 3 1)
+    (if (< out_len 0) (return -1))
+    (if (> out_len 0) (ptr-put-i64! io 3 1))
+    (if (and (!= (bit-and fl 8) 0) (= out_len 0)) (return -1))
     (if (!= (bit-and fl 4) 0)
       (progn
         (if (< out_len 3) (return -1))
@@ -46,7 +46,7 @@
   (size u32) (abi u32) (rw u32) (mmap u32) (defs u64) (defs_len u64) (verify u32) (fmt u32))
 
 ;; Open JNI precheck and option plan for mode 1=plain, 2=opts, 3=sealed and out_flags length `out_len` (0 for NULL):
-;; io[0] = status write width (3, or for a short non-plain array 1 when sealed and 0 otherwise). Returns 0 with
+;; io[0] = safe write width (3, or 1 for a short nonempty sealed array, else 0). Negative lengths fail. Returns 0 with
 ;; io[1] = call plan (name, search defs, shell pin, and the seal keys when sealed) and `u` filled as an AdmOpenOptsV2
 ;; without search defs (the shell attaches them once copied) and any nonzero `req_w` as 1; or -1 with io[1] and `u`
 ;; untouched on a NULL io, NULL or short `u`, bad mode, short non-plain out_flags, or an mmap, verify, or fmt outside
@@ -56,11 +56,12 @@
   (if (ptr-null? io) (return -1))
   (ptr-put-i64! io 0 0)
   (if (or (slice-null? u) (< (len u) 40) (< mode 1) (> mode 3)) (return -1))
+  (if (< out_len 0) (return -1))
   (if (and (!= mode 1) (< out_len 3))
     (progn
-      (if (= mode 3) (ptr-put-i64! io 0 1))
+      (if (and (= mode 3) (> out_len 0)) (ptr-put-i64! io 0 1))
       (return -1)))
-  (ptr-put-i64! io 0 3)
+  (if (>= out_len 3) (ptr-put-i64! io 0 3))
   (if (or (u> mmap 2) (u> verify 2) (u> fmt 2)) (return -1))
   (ptr-put-i64! io 1 (if (= mode 3) 1410 1154))
   (field-put! AdmJniOpenOpts size u 0 40)
@@ -79,7 +80,7 @@
 ;; dek_sync only for a 32B sy; returns the contiguous copy count (2 or 3) or rc < 0 (-1 bad arg, -19 wrong key).
 (def adm_jni_s_seal_plan ((k (ptr u64 mut)) (k_len i64) (lens (ptr i64 mut)) (group_id i64) (min_gen i64)) -> i64
   (if (or (ptr-null? k) (ptr-null? lens) (< k_len 160)) (return -1))
-  (if (or (< group_id 0) (> group_id 1152921504606846975) (< min_gen 0) (> min_gen 1152921504606846975))
+  (if (u> (bit-or group_id min_gen) 1152921504606846975)
     (return -1))
   (let ((did i64 (ptr-load-i64 lens 0)) (ar i64 (ptr-load-i64 lens 1)) (sy i64 (ptr-load-i64 lens 2)))
     (if (or (< did -1) (< ar -1) (< sy -1)) (return -1))
