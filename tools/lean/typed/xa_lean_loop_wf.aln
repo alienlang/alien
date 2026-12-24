@@ -1,4 +1,4 @@
-;;; tools/lean/xa_lean_loop_wf.aln
+;;; tools/lean/typed/xa_lean_loop_wf.aln
 ;;; Wave 2 Lane C: Structural & Well-Founded Loop Lowering
 ;;; Recognizes bounded/monotone pure self-recursive Alien tail loops and lowers them in
 ;;; `M.AlienNative` to `Nat.fold`, structural `List` recursion, or kernel-checked

@@ -725,7 +725,7 @@
     ((xal-mod-seg-char-p (at s i)) (xal-mod-valid-seg-loop s (fx+ i 1) n))
     (t nil)))
 
-;; Validates a single module alias or segment name (1–64 chars, valid start and body characters).
+;; Validates a single module alias or segment name (1 to 64 chars, valid start and body characters).
 (def xal-mod-valid-seg-p (s)
   (and (stringp s) (fx>= (len s) 1) (fx<= (len s) 64)
        (xal-mod-seg-start-p (at s 0))
@@ -749,7 +749,7 @@
          (xal-mod-valid-name-loop s (fx+ i 1) n (fx+ seg-len 1) seg-cnt))
         (t nil)))))
 
-;; Validates a full dotted module name (1–64 chars, <= 8 segments) matching the compiler's module grammar.
+;; Validates a full dotted module name (1 to 64 chars, <= 8 segments) matching the compiler's module grammar.
 (def xal-mod-valid-name-p (s)
   (and (stringp s) (fx>= (len s) 1) (fx<= (len s) 64)
        (xal-mod-valid-name-loop s 0 (len s) 0 1)))

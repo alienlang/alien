@@ -1,4 +1,4 @@
-;;; xa_lean_selftest_t18.aln -- Wave-T18D self-test suite for alien-lean:
+;;; xa_lean_selftest_container_refine.aln -- Wave-T18D self-test suite for alien-lean:
 ;;; container-element refinements (`(list R)`, `(vec R)`, `(pvec R)`, `(map K R)`),
 ;;; sound refined record field boundaries (`aIsRecRef_<h>`), and open records (`&open`),
 ;;; verified live by the Lean 4.36.0 kernel with 0 sorry, 0 warnings, and standard axioms only.

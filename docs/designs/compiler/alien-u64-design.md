@@ -113,7 +113,7 @@ Mirrors `xa-air-h2l-fp-select` over cold H2L state slots `12: u64-unbox-map` and
 
 ### 5.3 Formal Semantics and Kernel-Checked Lean 4 Proofs (`bench/u64/U64AluProofs.lean`)
 
-- Builtins modeled in Init-only Lean 4 in `tools/lean/xa_lean_prelude_bytes.aln` via `UInt64` (`aU64OfInt (n : Int) : UInt64 := UInt64.ofNat (Int.emod n 18446744073709551616).toNat`, `aU64Val (u : UInt64) : AVal := AVal.int (Int.ofNat u.toNat)`).
+- Builtins modeled in Init-only Lean 4 in `tools/lean/prelude/xa_lean_prelude_bytes.aln` via `UInt64` (`aU64OfInt (n : Int) : UInt64 := UInt64.ofNat (Int.emod n 18446744073709551616).toNat`, `aU64Val (u : UInt64) : AVal := AVal.int (Int.ofNat u.toNat)`).
 - [`bench/u64/u64_alu_proofs.aln`](../../../bench/u64/u64_alu_proofs.aln) / [`bench/u64/U64AluProofs.lean`](../../../bench/u64/U64AluProofs.lean): 16 theorems, `0 sorry`, `0 sorryAx`, `0` warnings, axioms `propext`, `Classical.choice`, `Quot.sound` only; `build/alien-lean --self-test` passes.
   - 12 universal: `u64_of_int_mod_period`, `u64_of_int_toNat`, `u64_mask63_period`, `u64_rot_roundtrip_all` (`forall u : UInt64, rotr(rotl(u, 31), 31) = u`), `u64_mul_mulhi_reconstruct`, `u64_add_carry_spec`, `u64_sub_borrow_spec`, `u64_div_wrapped_zero`, `u64_rem_wrapped_zero`, `u64_shl_mask64`, `u64_shr_mask64`, `u64_sar_mask64`.
   - 4 concrete boundary: `u64_splitmix_step_1`, `u64_sar_sign_ext`, `u64_sar_nonneg`, `u64_mulhi_max`.
