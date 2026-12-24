@@ -39,6 +39,16 @@ structure CryptoSha3Xof where
 @[simp] def crypto_sha3_xof_out (v : AVal) : AVal := match v with | AVal.err _ => aVecRef v (AVal.int 4) | _ => aGuardTy ((aIsBoxedStruct "__struct_crypto_sha3/xof" 4) v) v (let __xal_ret := (aVecRef v (AVal.int 4)); (aGuardTy (aIsStr __xal_ret) __xal_ret __xal_ret))
 @[simp] def crypto_sha3_xof_with_out (v : AVal) (nv : AVal) : AVal := aGuardTy ((aIsBoxedStruct "__struct_crypto_sha3/xof" 4) v) v (aGuardTy (aIsStr nv) nv (aVecSet v (AVal.int 4) nv))
 
+/-- Alien type: Int -/
+def crypto_mlkem_ntt_mlkem_q : AVal :=
+  (aRet61 (AVal.int 3329))
+
+def crypto_mlkem_ntt_mlkem_q_int : Int :=
+  3329
+
+@[simp] def crypto_mlkem_ntt_mlkem_q_typed : Int :=
+  3329
+
 /-- Alien type: (a : Int) -> Int -/
 def crypto_mlkem_ntt_montgomery_reduce (__xal_var_a : AVal) : AVal :=
   (aGuard (aIn61 __xal_var_a) (aRet61 (let __xal_var__95__95_mg_95_1_95_ma := __xal_var_a; (let __xal_var__95__95_mg_95_1_95_mt := (aFxSub (aFxXor (aFxAnd (aFxMul __xal_var__95__95_mg_95_1_95_ma (AVal.int 62209)) (AVal.int 65535)) (AVal.int 32768)) (AVal.int 32768)); (aFxShr (aFxSub __xal_var__95__95_mg_95_1_95_ma (aFxMul __xal_var__95__95_mg_95_1_95_mt (AVal.int 3329))) (AVal.int 16))))))

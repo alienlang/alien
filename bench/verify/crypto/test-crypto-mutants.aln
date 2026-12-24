@@ -1,0 +1,1209 @@
+#!/usr/bin/env alien-run
+;;; Faults in live Alien definitions, not edits to Lean. Use the verifier's real root/slice/expansion recipes.
+(import sh :as sh)
+(import str :as s)
+(import verify_mutants :as vm)
+
+;; A claim may fail first in a bridge it uses. Pin that diagnostic separately from the falsified clause.
+;; `bind` proves `clause` directly from `<Mod>Proof.<claim>` on the clean compiled proof ("" for private claims).
+(struct Probe (id str) (mod str) (file str) (before str) (after str) (claim str) (bridge str) (clause str) (bind str))
+(struct ProbedReq (kind str) (owner str) (ref str) (sym str) (file str))
+(struct RefCheck (kind str) (owner str) (cls str) (ref str) (syms (list str)))
+(struct Manifest (roots (map str str)) (exports (map str str)) (helpers (map str str))
+                 (probed (list ProbedReq)) (refs (list RefCheck)))
+(type Job (tuple str (list str) (list (pair str str)) (? str) i64))
+(type Outcome (tuple str i64 str str i64))
+(type ModDesc (tuple str (list str) (list str)))
+
+;; The pinned Lean binary and the worker bound shared by every Lean stage.
+(struct LeanRun (bin str) (jobs i64))
+;; An edited proof module that must build but fail its binding audit with `want`.
+(struct Forgery (probe Probe) (edits (list (pair str str))) (want str))
+;; Parsed command line: exit code 0 to run or 2 for a usage error, the raw `--jobs` value and the `--lean` path.
+(struct Cli (rc i64) (jobs str) (lean str) (msg str))
+
+;; Match the crypto proof gate's 600s per-proof Lean timeout.
+(def- lean-timeout () -> i64 600)
+
+;; True when every byte of s from index i on is an ASCII digit.
+(def- all-digits? ((s str) (i i64)) -> bool
+  (or (fx>= i (len s)) (and (fx>= (byte s i) 48) (fx<= (byte s i) 57) (all-digits? s (fx+ i 1)))))
+
+;; Clamp a raw `--jobs` or VERIFY_JOBS value to 1..4: empty or non-decimal text means 2, and values too long for a fixnum mean 4.
+(def- clamp-jobs ((raw str)) -> i64
+  (cond
+    ((or (fx= (len raw) 0) (not (all-digits? raw 0))) 2)
+    ((fx> (len raw) 4) 4)
+    (t (let ((n (s/parse-pos-int raw)))
+         (cond ((null n) 1) ((fx> n 4) 4) (t n))))))
+
+;; Bounded worker concurrency for parallel Lean 4 mutant jobs: `--jobs` wins over the VERIFY_JOBS env var.
+(def- mutant-jobs ((opt str)) -> i64 (!fs-ro !exec)
+  (let ((raw (if (equal opt "") (sh/getenv "VERIFY_JOBS") opt))) (if (null raw) 2 (clamp-jobs raw))))
+
+;; Preserve the small manifest's order through each layer of jobs.
+(def- (mapcar a b !e) ((f (fn (a) b !e)) (xs (list a))) -> (list b) !e
+  (if (null xs) nil (cons (funcall f (car xs)) (mapcar f (cdr xs)))))
+
+;; One admitted input per decision. Each clause is frozen across clean, mutant and replay, including both
+;; bounds on a TLS record, both QUIC replay paths, and the carry out of a full low nonce word.
+(def- probes () -> (list Probe)
+  (list
+    (make-Probe "rcon-next" "AesCtExtracted" "crypto_aes_ct" "(fxand 27 (fx- 0 (fxshr a 7)))"
+      "(fxand 26 (fx- 0 (fxshr a 7)))" "rcon_next_xt" "" "crypto_aes_ct_rcon_next_typed 128 = 27"
+      "exact (rcon_next_xt 128 (by decide)).trans (by rfl)")
+    (make-Probe "chacha20-qr-word" "ChaChaGhashExtracted" "crypto" "(rot 'qrx 7)" "(rot 'qrx 8)"
+      "chacha20_qr_word_exact" ""
+      "chacha20_qr_word_typed 1 0x11111111 0x01020304 0x9b8d6f43 0x01234567 = 0xcb1cf8ce"
+      (cat "exact ((chacha20_qr_word_exact 0x11111111 0x01020304 0x9b8d6f43 0x01234567 "
+           "(by decide) (by decide) (by decide) (by decide)).2.1).trans (by decide)"))
+    (make-Probe "ghash-shr-mix" "ChaChaGhashExtracted" "crypto_hpke" "(shr128-word hi lo 7)" "(shr128-word hi lo 6)"
+      "ghash_mix_exact" "" "ghash_shr_mix_typed 0 128 = 225"
+      "exact (ghash_mix_exact 0 128 (by decide) (by decide)).trans (by decide)")
+    (make-Probe "fp-add" "Field25519Extracted" "crypto_field25519"
+      "(fp-binop fx+ a b field-v0 field-v1 field-v2 field-v3 field-v4)"
+      "(fp-binop fx+ a b field-v0 field-v1 field-v2 field-v3 field-v3)" "fp_add_extracted" "fp_add_bridge"
+      (cat "let f := fun n => AVal.rawStruct 0 \"__struct_crypto_field25519/field\" [.int 0,.int 0,.int 0,.int 0,.int n]; "
+           "crypto_field25519_fp_add (f 0) (f 1) = f 1")
+      (cat "exact (fp_add_extracted (Field25519Proofs.Field51.mk 0 0 0 0 0) (Field25519Proofs.Field51.mk 0 0 0 0 1) "
+           "(by simp [Field25519Proofs.BoundedField, Field25519Proofs.R]) "
+           "(by simp [Field25519Proofs.BoundedField, Field25519Proofs.R])).1"))
+    (make-Probe "reject-combine" "MlDsaNttExtracted" "crypto_mldsa_ntt" "(fx- omega w)" "(fx- omega (fx+ w 1))"
+      "reject_combine_typed_accept_iff" "reject_combine_typed_spec" "reject_combine_typed 0 0 0 80 80 = 0"
+      (cat "exact (reject_combine_typed_accept_iff 0 0 0 80 80 (Or.inl rfl) (Or.inl rfl) (Or.inl rfl) "
+           "(by decide) (by decide)).mpr (And.intro rfl (And.intro rfl (And.intro rfl (by omega))))"))
+    (make-Probe "mlkem-q" "MlKemNttExtracted" "crypto_mlkem_ntt" "(def mlkem-q () -> i64 3329)" "(def mlkem-q () -> i64 3330)"
+      "mlkem_q_eq" "" "crypto_mlkem_ntt_mlkem_q = AVal.int 3329" "")
+    (make-Probe "compress-d" "MlKemNttExtracted" "crypto_mlkem_ntt"
+      "\n    (fxand (fxshr (fx* (fx+ (fxshl x d) 1664)" "\n    (fxand (fxshr (fx* (fx+ (fxshl x d) 1665)"
+      "compress_d_eq" "" "crypto_mlkem_ntt_compress_d_typed 832 1 = 0"
+      "exact (compress_d_eq 832 1 (by decide)).trans (by decide)")
+    (make-Probe "inc-nonce-pair" "NoiseExtracted" "noise" "(cons (fx+ hi 1) 0)" "(cons hi 0)"
+      "aval_inc_nonce_pair_exact_succ" "" "inc_nonce_pair (.int 0) (.int 4294967295) = AVal.pair (.int 1) (.int 0)"
+      (cat "have h := aval_inc_nonce_pair_exact_succ 0 4294967295 (And.intro (by omega) (by omega)) "
+           "(And.intro (by omega) (by omega)) (by omega)\n"
+           "  exact Exists.elim h (fun hi' h1 => Exists.elim h1 (fun lo' h2 => by\n"
+           "    have heq := h2.1\n    have hhi0 := h2.2.1.1\n    have hhilt := h2.2.1.2\n"
+           "    have hlo0 := h2.2.2.1.1\n    have hlolt := h2.2.2.1.2\n    have hsum := h2.2.2.2\n"
+           "    have e1 : hi' = 1 := by omega\n    have e0 : lo' = 0 := by omega\n"
+           "    rw [e1, e0] at heq\n    exact heq))"))
+    (make-Probe "borrow52" "P256Extracted" "crypto_p256" "(fxand (fxshr r 52) 1)" "(fxand (fxshr r 51) 1)"
+      "borrow_spec" "borrow_div" "borrow52_typed 2251799813685248 = 0"
+      "exact (borrow_spec 2251799813685248 (by omega)).trans (by decide)")
+    ;; The first little-endian word of the valid key [1, 0, ..., 0] gives the low limb of clampE.
+    (make-Probe "poly1305-clamp-limb" "Poly1305Extracted" "crypto" "(fxand w 67108863)" "(fxand w 67108862)"
+      "clamp_exact" "clampE_fx" "poly1305_clamp_limb_typed 1 0 = 1"
+      (cat "have hv : Poly1305Proofs.ValidBytes16 (1 :: List.replicate 15 0) := "
+           "fun i hi => (show forall j : Fin 16, Poly1305Proofs.byteAt (1 :: List.replicate 15 0) j.val < 256 by decide) "
+           "(Fin.mk i hi)\n"
+           "  exact congrArg Poly1305Proofs.FxLimbs5.h0 (clamp_exact (1 :: List.replicate 15 0) hv).1"))
+    (make-Probe "cond-add-l" "Scalar25519Extracted" "crypto_scalar25519" "(mask (fxshr s12 60))"
+      "(mask (fxxor -1 (fxshr s12 60)))" "extracted_cond_add_l" ""
+      "let v := AVal.i64vec (List.replicate 25 0); crypto_scalar25519_cond_add_l v = v"
+      (cat "have hs : Small 0 := And.intro (by decide) (by decide); "
+           "exact extracted_cond_add_l 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 "
+           "hs hs hs hs hs hs hs"))
+    (make-Probe "tls-record-limit" "TlsQuicKeyScheduleExtracted" "acr_tls_msg" "8388608 68719476736" "68719476736 8388608"
+      "tls_record_limit_spec" "" "tls_record_limit_typed 16 false = 8388608"
+      "exact (tls_record_limit_spec 16 false (And.intro (by decide) (by decide))).trans (by decide)")
+    (make-Probe "pn-window-dup" "TlsQuicKeyScheduleExtracted" "acr_quic_wire" "(fx< pn floor)" "(fx<= pn floor)"
+      "quic_replay_window_iff" "" "Not (pn_window_dup 1 .nil (.int 7) (.int 7) = aTrue)"
+      (cat "have h := (quic_replay_window_iff [] 7 7 1 (by decide) (by decide) (by decide) (by simp)).mp; "
+           "intro heq; cases h heq with | inl hl => omega | inr hr => simp at hr"))
+    (make-Probe "ranges-has" "TlsQuicKeyScheduleExtracted" "acr_quic_wire" "(fx<= pn (car (car rs)))" "(fx< pn (car (car rs)))"
+      "quic_replay_window_iff" "range_scan" "pn_window_dup 2 (.pair (.pair (.int 7) (.int 5)) .nil) (.int 0) (.int 7) = aTrue"
+      (cat "exact (quic_replay_window_iff [(7, 5)] 0 7 2 (by decide) (by decide) (by decide) "
+           "(by simp; decide)).mpr (Or.inr (Exists.intro (7, 5) (by simp)))"))
+    (make-Probe "sansio-record-len-ok-p" "TlsSansIoExtracted" "acr_tls_sansio_core"
+      "(fx<= rlen 16645) (fx= (fx+ 5 wlen) rlen) (fx<= wlen (MAX-CIPHERTEXT))"
+      "(fx<= rlen 16646) (fx= (fx+ 5 wlen) rlen) (fx<= wlen (fx+ 1 (MAX-CIPHERTEXT)))"
+      "record_len_ok_iff_exact_bounds" "" "sansio_record_len_ok_p_typed 16646 16641 = false"
+      (cat "have h := (record_len_ok_iff_exact_bounds 16646 16641 (by omega) (by omega)).mp; "
+           "cases hv : sansio_record_len_ok_p_typed 16646 16641 with | false => rfl "
+           "| true => exfalso; have hle := (h hv).2.1; omega"))))
+
+;; A redundant addition changes the reduction steps of the proof, but is an identity on fixnums.
+(def- control () -> Probe
+  (make-Probe "identity" "TlsQuicKeyScheduleExtracted" "acr_tls_msg" "8388608 68719476736" "(fx+ 8388608 0) 68719476736"
+    "tls_record_limit_spec" "" "tls_record_limit_typed 16 false = 8388608"
+    "exact (tls_record_limit_spec 16 false (And.intro (by decide) (by decide))).trans (by decide)"))
+
+;; Never let a failed child, missing input or ambiguous source edit turn into a kill.
+(def- require-ok ((ok bool) (msg str)) -> bool !try (if ok t (error (cat "[INVALID] " msg))))
+
+;; True when byte b can belong to a Lean identifier token.
+(def- lean-id-byte? ((b i64)) -> bool
+  (or (and (fx>= b 65) (fx<= b 90)) (and (fx>= b 97) (fx<= b 122))
+      (and (fx>= b 48) (fx<= b 57)) (fx= b 95) (fx= b 39)))
+
+;; Scan text from pos for ident bounded on both sides by non-identifier bytes.
+(def- contains-ident-loop ((text str) (ident str) (pos i64)) -> bool
+  (let ((idx (string-find text ident pos)))
+    (if (fx< idx 0)
+      nil
+      (let* ((end (fx+ idx (len ident)))
+             (left-ok (or (fx= idx 0) (not (lean-id-byte? (byte text (fx- idx 1))))))
+             (right-ok (or (fx>= end (len text)) (not (lean-id-byte? (byte text end))))))
+        (if (and left-ok right-ok) t (contains-ident-loop text ident (fx+ idx 1)))))))
+
+;; True iff ident appears as a whole Lean identifier token inside text.
+(def- contains-ident? ((text str) (ident str)) -> bool
+  (and (fx> (len ident) 0) (contains-ident-loop text ident 0)))
+
+;; Strip Lean -- comments, nested /- ... -/ block comments, and "..." string literals into sb.
+(def- strip-lean-loop ((text str) (i i64) (n i64) (depth i64) (in-str bool) (in-line bool) (sb !strbuf)) -> str
+  (if (fx>= i n)
+    (strbuf-to-str sb)
+    (let ((c (byte text i)) (c2 (if (fx< (fx+ i 1) n) (byte text (fx+ i 1)) -1)))
+      (cond
+        (in-line (strip-lean-loop text (fx+ i 1) n 0 nil (not (fx= c 10)) (strbuf-push-byte! sb (if (fx= c 10) 10 32))))
+        (in-str
+         (cond ((and (fx= c 92) (fx< (fx+ i 1) n)) (strip-lean-loop text (fx+ i 2) n 0 t nil (strbuf-push-byte! sb 32)))
+               ((fx= c 34) (strip-lean-loop text (fx+ i 1) n 0 nil nil (strbuf-push-byte! sb 32)))
+               (t (strip-lean-loop text (fx+ i 1) n 0 t nil (strbuf-push-byte! sb 32)))))
+        ((fx> depth 0)
+         (cond ((and (fx= c 47) (fx= c2 45)) (strip-lean-loop text (fx+ i 2) n (fx+ depth 1) nil nil (strbuf-push-byte! sb 32)))
+               ((and (fx= c 45) (fx= c2 47)) (strip-lean-loop text (fx+ i 2) n (fx- depth 1) nil nil (strbuf-push-byte! sb 32)))
+               (t (strip-lean-loop text (fx+ i 1) n depth nil nil (strbuf-push-byte! sb 32)))))
+        ((and (fx= c 45) (fx= c2 45)) (strip-lean-loop text (fx+ i 2) n 0 nil t (strbuf-push-byte! sb 32)))
+        ((and (fx= c 47) (fx= c2 45)) (strip-lean-loop text (fx+ i 2) n 1 nil nil (strbuf-push-byte! sb 32)))
+        ((fx= c 34) (strip-lean-loop text (fx+ i 1) n 0 t nil (strbuf-push-byte! sb 32)))
+        (t (strip-lean-loop text (fx+ i 1) n 0 nil nil (strbuf-push-byte! sb c)))))))
+
+;; Extract 1-indexed lines [lo..hi] joined by newline.
+(def- slice-lines ((lines (list str)) (lo i64) (hi i64) (cur i64) (acc (list str))) -> str
+  (cond
+    ((or (null lines) (fx> cur hi)) (string-join (reverse acc) "\n"))
+    ((fx< cur lo) (slice-lines (cdr lines) lo hi (fx+ cur 1) acc))
+    (t (slice-lines (cdr lines) lo hi (fx+ cur 1) (cons (car lines) acc)))))
+
+;; True iff the proof body (after `:=`) of span inside lines references bridge as a whole identifier.
+(def- claim-uses-bridge? ((lines (list str)) (span vm/ThmSpan) (bridge str)) -> bool
+  (let* ((raw (slice-lines lines (vm/ThmSpan-lo span) (vm/ThmSpan-hi span) 1 nil))
+         (clean (strip-lean-loop raw 0 (len raw) 0 nil nil (strbuf-new (len raw))))
+         (eq-idx (string-find clean ":=" 0)))
+    (and (fx>= eq-idx 0) (contains-ident? (sub clean (fx+ eq-idx 2) (len clean)) bridge))))
+
+;; Push every case-folded symbol of one `(export ...)` tail onto acc, failing on any non-symbol or improper tail.
+(def- push-export-syms ((xs any) (acc (list str))) -> (values bool (list str))
+  (cond
+    ((null xs) (values t acc))
+    ((or (not (pairp xs)) (not (symbolp (car xs)))) (values nil acc))
+    (t (push-export-syms (cdr xs) (cons (string-downcase (str (car xs))) acc)))))
+
+;; Collect exports in reverse order from parsed top-level, `(module ...)`, and `(progn ...)` forms.
+(def- collect-sexp-exports ((forms any) (acc (list str))) -> (values bool (list str))
+  (if (not (pairp forms))
+    (values (null forms) acc)
+    (let* ((f (car forms))
+           (head (if (and (pairp f) (symbolp (car f))) (string-downcase (str (car f))) "")))
+      (bind ((ok bool) (acc2 (list str)))
+        (cond
+          ((equal head "export") (push-export-syms (cdr f) acc))
+          ((and (equal head "module") (pairp (cdr f))) (collect-sexp-exports (cddr f) acc))
+          ((equal head "progn") (collect-sexp-exports (cdr f) acc))
+          (t (values t acc)))
+        (if ok (collect-sexp-exports (cdr forms) acc2) (values nil acc2))))))
+
+;; Read one Alien module with the language's own reader and return its case-folded exports, failing closed on errors.
+(def- parse-aln-exports ((text str)) -> (values bool (list str) str)
+  (let ((parsed (try-parse-lisp text)))
+    (if (not (eq (at parsed 0) 'ok))
+      (values nil nil (cat "source parse error: " (str (at parsed 1))))
+      (bind ((ok bool) (syms (list str))) (collect-sexp-exports (at parsed 1) nil)
+        (if ok (values t (reverse syms) "") (values nil nil "malformed export form"))))))
+
+;; Empty Manifest placeholder for error returns.
+(def- empty-manifest () -> Manifest (make-Manifest (map) (map) (map) nil nil))
+
+;; Trim and case-fold every symbol in a comma-separated manifest list, matching the Alien reader.
+(def- trim-syms ((syms (list str)) (acc (list str))) -> (list str)
+  (if (null syms) (reverse acc) (trim-syms (cdr syms) (cons (string-downcase (s/trim (car syms))) acc))))
+
+;; Insert comma-separated symbols into m under prefix `pfx|sym`, rejecting empty or duplicate entries.
+(def- insert-group-syms ((pfx str) (cls str) (syms (list str)) (m (map str str))) -> (values bool (map str str) str)
+  (if (null syms)
+    (values t m "")
+    (let* ((sym (car syms)) (k (cat pfx "|" sym)))
+      (cond
+        ((fx= (len sym) 0) (values nil m (cat "empty symbol in manifest under " pfx)))
+        ((has m k) (values nil m (cat "duplicate manifest entry: " k)))
+        (t (insert-group-syms pfx cls (cdr syms) (put m k cls)))))))
+
+;; Parse reviewed coverage manifest lines into structured Manifest.
+(def- parse-manifest-loop ((lines (list str)) (rm (map str str)) (em (map str str)) (hm (map str str))
+                           (preqs (list ProbedReq)) (refs (list RefCheck))) -> (values bool Manifest str)
+  (if (null lines)
+    (values t (make-Manifest rm em hm (reverse preqs) (reverse refs)) "")
+    (let ((ln (s/trim (car lines))))
+      (if (or (fx= (len ln) 0) (s/starts-with ln "#"))
+        (parse-manifest-loop (cdr lines) rm em hm preqs refs)
+        (let* ((cols (s/split-str ln "|")) (kind (car cols)))
+          (cond
+            ((or (equal kind "root-group") (equal kind "export-group"))
+             (if (not (fx= (len cols) 6))
+               (values nil (empty-manifest) (cat "malformed manifest row: " ln))
+               (let* ((owner (nth 1 cols)) (cls (nth 2 cols)) (ref (nth 3 cols)) (why (nth 4 cols))
+                      (syms (trim-syms (s/split-str (nth 5 cols) ",") nil))
+                      (valid-cls (or (equal cls "probed") (equal cls "extracted-root-pending")
+                                     (and (equal kind "export-group") (equal cls "out-of-scope-non-extracted")))))
+                 (if (or (not valid-cls) (fx= (len owner) 0) (fx= (len ref) 0) (fx= (len why) 0)
+                         (and (equal cls "probed") (not (fx= (len syms) 1))))
+                   (values nil (empty-manifest) (cat "invalid manifest fields: " ln))
+                   (bind ((ok bool) (m2 (map str str)) (err str))
+                     (insert-group-syms owner cls syms (if (equal kind "root-group") rm em))
+                     (if (not ok)
+                       (values nil (empty-manifest) err)
+                       (let ((pr2 (if (equal cls "probed")
+                                    (cons (make-ProbedReq kind owner ref (car syms)
+                                            (if (equal kind "export-group") owner "")) preqs)
+                                    preqs))
+                             (rf2 (if (equal cls "probed") refs
+                                    (cons (make-RefCheck kind owner cls ref syms) refs))))
+                         (parse-manifest-loop (cdr lines)
+                           (if (equal kind "root-group") m2 rm)
+                           (if (equal kind "export-group") m2 em) hm pr2 rf2))))))))
+            ((equal kind "helper")
+             (if (not (fx= (len cols) 7))
+               (values nil (empty-manifest) (cat "malformed helper row: " ln))
+               (let* ((mod (nth 1 cols)) (file (nth 2 cols)) (h (string-downcase (nth 3 cols))) (cls (nth 4 cols))
+                      (ref (nth 5 cols)) (why (nth 6 cols)) (k (cat file "|" h)))
+                 (if (or (not (equal cls "probed")) (fx= (len mod) 0) (fx= (len file) 0)
+                         (fx= (len h) 0) (fx= (len ref) 0) (fx= (len why) 0) (has hm k))
+                   (values nil (empty-manifest) (cat "invalid or duplicate helper row: " ln))
+                   (parse-manifest-loop (cdr lines) rm em (put hm k mod)
+                     (cons (make-ProbedReq "helper" mod ref h file) preqs) refs)))))
+            (t (values nil (empty-manifest) (cat "unknown manifest record kind: " kind)))))))))
+
+;; Parse `mod|sources|roots` lines emitted by `rv --describe-crypto-extractions`.
+(def- parse-mod-descs ((lines (list str)) (acc (list ModDesc))) -> (values bool (list ModDesc) str)
+  (if (null lines)
+    (values t (reverse acc) "")
+    (let ((ln (s/trim (car lines))))
+      (if (fx= (len ln) 0)
+        (parse-mod-descs (cdr lines) acc)
+        (let ((cols (s/split-str ln "|")))
+          (if (not (fx= (len cols) 3))
+            (values nil nil (cat "malformed describe line: " ln))
+            (parse-mod-descs (cdr lines)
+              (cons (vec (nth 0 cols) (s/split-str (nth 1 cols) ",") (s/split-str (nth 2 cols) ",")) acc))))))))
+
+;; Check every item in `keys` is classified in `allowed` and record seen keys in `seen`.
+(def- check-keys-present ((label str) (pfx str) (items (list str)) (allowed (map str str)) (seen (map str bool)))
+    -> (values bool (map str bool) str)
+  (if (null items)
+    (values t seen "")
+    (let ((k (cat pfx "|" (car items))))
+      (cond
+        ((not (has allowed k)) (values nil seen (cat "unclassified " label ": " k)))
+        ((has seen k) (values nil seen (cat "duplicate live " label ": " k)))
+        (t (check-keys-present label pfx (cdr items) allowed (put seen k t)))))))
+
+;; Fail closed if any manifest key is absent from the live `seen` set (stale manifest entry).
+(def- find-stale-key ((ks (list str)) (seen (map str bool))) -> str
+  (cond ((null ks) "") ((not (has seen (car ks))) (car ks)) (t (find-stale-key (cdr ks) seen))))
+
+;; Reconcile all live registered roots for every module in `descs` against manifest `rm`.
+(def- reconcile-roots ((descs (list ModDesc)) (rm (map str str)) (seen (map str bool))) -> (values bool i64 str)
+  (if (null descs)
+    (let ((stale (find-stale-key (map-keys rm) seen)))
+      (if (fx> (len stale) 0) (values nil 0 (cat "stale manifest root: " stale)) (values t (map-len seen) "")))
+    (let ((d (car descs)))
+      (bind ((ok bool) (seen2 (map str bool)) (err str))
+        (check-keys-present "extracted root" (at d 0) (at d 2) rm seen)
+        (if ok (reconcile-roots (cdr descs) rm seen2) (values nil 0 err))))))
+
+;; Collect unique source file paths across all described crypto modules.
+(def- collect-sources ((descs (list ModDesc)) (acc (list str))) -> (list str)
+  (if (null descs) (reverse acc)
+    (collect-sources (cdr descs) (collect-src-list (at (car descs) 1) acc))))
+
+;; Push unseen source paths from `srcs` onto `acc`.
+(def- collect-src-list ((srcs (list str)) (acc (list str))) -> (list str)
+  (if (null srcs) acc
+    (let ((f (car srcs))) (collect-src-list (cdr srcs) (if (member f acc) acc (cons f acc))))))
+
+;; Read the exports of every live source file in `dir` and reconcile 1:1 against manifest `em`.
+(def- reconcile-exports ((dir str) (files (list str)) (em (map str str)) (seen (map str bool))) -> (values bool i64 str) (!fs-ro !try)
+  (if (null files)
+    (let ((stale (find-stale-key (map-keys em) seen)))
+      (if (fx> (len stale) 0) (values nil 0 (cat "stale manifest export: " stale)) (values t (map-len seen) "")))
+    (let* ((f (car files)) (txt (sh/read-file-or (cat dir "/" f) "")))
+      (if (fx= (len txt) 0)
+        (values nil 0 (cat "missing source file in snapshot: " f))
+        (bind ((xok bool) (syms (list str)) (xerr str)) (parse-aln-exports txt)
+          (if (not xok)
+            (values nil 0 (cat f ": " xerr))
+            (bind ((ok bool) (seen2 (map str bool)) (err str))
+              (check-keys-present "production export" f syms em seen)
+              (if ok (reconcile-exports dir (cdr files) em seen2) (values nil 0 err)))))))))
+
+;; Index probes by ID, failing closed on any duplicate probe ID.
+(def- index-probes ((ps (list Probe)) (m (map str Probe))) -> (values bool (map str Probe) str)
+  (if (null ps)
+    (values t m "")
+    (let ((p (car ps)))
+      (if (has m (probe-id p))
+        (values nil m (cat "duplicate probe id: " (probe-id p)))
+        (index-probes (cdr ps) (put m (probe-id p) p))))))
+
+;; Check every `probed` manifest entry references a real probe with exact matching (id, mod, file, sym).
+(def- verify-probed-reqs ((reqs (list ProbedReq)) (pmap (map str Probe)) (used (map str bool)))
+    -> (values bool (map str bool) str)
+  (if (null reqs)
+    (values t used "")
+    (let* ((r (car reqs)) (kind (probedreq-kind r)) (owner (probedreq-owner r))
+           (pid (probedreq-ref r)) (sym (probedreq-sym r)) (rfile (probedreq-file r)))
+      (if (not (has pmap pid))
+        (values nil used (cat "missing mandatory Wave A probe: " pid))
+        (let* ((p (get pmap pid))
+               (want-file (cat "lib/" (probe-file p) ".aln"))
+               (want-owner (if (equal kind "export-group") want-file (probe-mod p)))
+               (file-ok (or (equal kind "root-group") (equal rfile want-file))))
+          (cond
+            ((not (equal sym (probe-id p)))
+             (values nil used (cat "probed symbol mismatch for " pid ": " sym " vs " (probe-id p))))
+            ((not (equal owner want-owner))
+             (values nil used (cat "probe owner mismatch for " pid ": " owner " vs " want-owner)))
+            ((not file-ok)
+             (values nil used (cat "probe file mismatch for " pid ": " rfile " vs " want-file)))
+            (t (verify-probed-reqs (cdr reqs) pmap (put used pid t)))))))))
+
+;; Map `src-file|lower-root` -> `mod` for all live extracted roots across `srcs` and `roots`.
+(def- add-file-roots-inner ((mod str) (src str) (roots (list str)) (m (map str str))) -> (map str str)
+  (if (null roots) m
+    (add-file-roots-inner mod src (cdr roots) (put m (cat src "|" (string-downcase (car roots))) mod))))
+
+;; Map all `(src, root)` pairs of one module into `m`.
+(def- add-mod-file-roots ((mod str) (srcs (list str)) (roots (list str)) (m (map str str))) -> (map str str)
+  (if (null srcs) m
+    (add-mod-file-roots mod (cdr srcs) roots (add-file-roots-inner mod (car srcs) roots m))))
+
+;; Build `file|lower-root -> mod` lookup across all described modules.
+(def- build-file-root-map ((descs (list ModDesc)) (m (map str str))) -> (map str str)
+  (if (null descs) m
+    (let ((d (car descs)))
+      (build-file-root-map (cdr descs) (add-mod-file-roots (at d 0) (at d 1) (at d 2) m)))))
+
+;; Find the probe referenced by the `probed` row of `kind` for `file` and `sym`, or "" when no such row exists.
+(def- probed-ref ((reqs (list ProbedReq)) (kind str) (file str) (sym str)) -> str
+  (cond
+    ((null reqs) "")
+    ((and (equal (probedreq-kind (car reqs)) kind) (equal (probedreq-file (car reqs)) file)
+          (equal (probedreq-sym (car reqs)) sym))
+     (probedreq-ref (car reqs)))
+    (t (probed-ref (cdr reqs) kind file sym))))
+
+;; An exported helper must be `probed` by the same probe as its helper row. Row owners are pinned to that probe's
+;; module and file by verify-probed-reqs. Every other `export-group` key is checked against live extracted roots
+;; (`frm`), `rm`, and `hm`.
+(def- check-export-classes ((ks (list str)) (em (map str str)) (rm (map str str)) (hm (map str str))
+                            (frm (map str str)) (reqs (list ProbedReq))) -> (values bool str)
+  (if (null ks)
+    (values t "")
+    (let* ((k (car ks)) (cls (get em k)) (parts (s/split-str k "|"))
+           (file (nth 0 parts)) (sym (nth 1 parts)) (low (string-downcase sym))
+           (rk (cat file "|" low)) (is-root (has frm rk)) (is-helper (has hm k)))
+      (cond
+        ((and is-helper (not (equal cls "probed")))
+         (values nil (cat "exported probed helper not marked probed: " k)))
+        ((and is-helper (not (equal (probed-ref reqs "export-group" file sym) (probed-ref reqs "helper" file sym))))
+         (values nil (cat "exported helper probe mismatch: " k)))
+        (is-root
+         (let* ((mod (get frm rk)) (rcls (get rm (cat mod "|" low))))
+           (cond
+             ((equal cls "out-of-scope-non-extracted")
+              (values nil (cat "extracted root marked out-of-scope: " k)))
+             ((not (equal cls rcls))
+              (values nil (cat "export/root class mismatch for " k ": " cls " vs " rcls)))
+             (t (check-export-classes (cdr ks) em rm hm frm reqs)))))
+        ((equal cls "extracted-root-pending")
+         (values nil (cat "non-extracted export marked extracted-root-pending: " k)))
+        ((and (equal cls "probed") (not is-helper))
+         (values nil (cat "non-extracted non-helper export marked probed: " k)))
+        (t (check-export-classes (cdr ks) em rm hm frm reqs))))))
+
+;; Check every symbol in `syms` belongs to `want-mod` in `frm` under `owner`.
+(def- syms-match-mod? ((owner str) (want-mod str) (syms (list str)) (frm (map str str))) -> bool
+  (if (null syms) t
+    (let ((rk (cat owner "|" (string-downcase (car syms)))))
+      (and (has frm rk) (equal (get frm rk) want-mod) (syms-match-mod? owner want-mod (cdr syms) frm)))))
+
+;; Verify a manifest reference file path is a safe relative path that exists on disk under `repo`.
+(def- ref-file-exists? ((repo str) (rel str)) -> bool (!fs-ro !try)
+  (bind ((ok bool) (norm str) (_ str)) (vm/normalize-rel-path rel)
+    (and ok (sh/file-p (cat repo "/" norm)))))
+
+;; Verify every non-probed manifest row references an existing file (and owning module for pending exports).
+(def- verify-manifest-refs ((repo str) (refs (list RefCheck)) (frm (map str str))) -> (values bool str) (!fs-ro !try)
+  (if (null refs)
+    (values t "")
+    (let* ((rc (car refs)) (kind (refcheck-kind rc)) (owner (refcheck-owner rc))
+           (cls (refcheck-cls rc)) (ref (refcheck-ref rc)) (parts (s/split-str ref ":")))
+      (if (and (equal kind "export-group") (equal cls "extracted-root-pending"))
+        (if (fx< (len parts) 2)
+          (values nil (cat "malformed pending export ref: " ref))
+          (let ((rmod (nth 0 parts)) (rpath (nth 1 parts)))
+            (cond
+              ((not (ref-file-exists? repo rpath))
+               (values nil (cat "missing manifest reference file: " rpath)))
+              ((not (syms-match-mod? owner rmod (refcheck-syms rc) frm))
+               (values nil (cat "pending export ref module mismatch: " owner " -> " rmod)))
+              (t (verify-manifest-refs repo (cdr refs) frm)))))
+        (let ((rpath (nth 0 parts)))
+          (if (not (ref-file-exists? repo rpath))
+            (values nil (cat "missing manifest reference file: " rpath))
+            (verify-manifest-refs repo (cdr refs) frm)))))))
+
+;; Reconcile live registered modules/roots and production `(export ...)` inventory against the reviewed manifest.
+(def- reconcile-coverage ((repo str) (dir str) (ps (list Probe))) -> (values bool str) (!fs-ro !exec !try)
+  (let* ((mtxt (sh/read-file-or (cat dir "/bench/verify/crypto/crypto_coverage_manifest.txt") ""))
+         (dr (sh/exec-in-dir dir (list (cons "ALIEN_TRUSTED_BIN_DIR" (sh/abs-path "build")))
+               (list (cat dir "/rv") "--describe-crypto-extractions") "")))
+    (if (or (fx= (len mtxt) 0) (not (fx= (at dr 0) 0)))
+      (values nil (cat "coverage manifest or describe failed: " (at dr 2)))
+      (bind ((mok bool) (mf Manifest) (merr str)) (parse-manifest-loop (s/split-lines mtxt) (map) (map) (map) nil nil)
+        (if (not mok) (values nil merr)
+          (bind ((dok bool) (descs (list ModDesc)) (derr str)) (parse-mod-descs (s/split-lines (at dr 1)) nil)
+            (if (not dok) (values nil derr)
+              (bind ((pok bool) (pmap (map str Probe)) (perr str)) (index-probes ps (map))
+                (if (not pok) (values nil perr)
+                  (bind ((rok bool) (nr i64) (rerr str)) (reconcile-roots descs (manifest-roots mf) (map))
+                    (if (not rok) (values nil rerr)
+                      (let ((srcs (collect-sources descs nil)) (frm (build-file-root-map descs (map))))
+                        (bind ((eok bool) (ne i64) (eerr str)) (reconcile-exports dir srcs (manifest-exports mf) (map))
+                          (if (not eok) (values nil eerr)
+                            (bind ((uok bool) (used (map str bool)) (uerr str))
+                              (verify-probed-reqs (manifest-probed mf) pmap (map))
+                              (if (not uok) (values nil uerr)
+                                (bind ((cok bool) (cerr str))
+                                  (check-export-classes (map-keys (manifest-exports mf)) (manifest-exports mf)
+                                    (manifest-roots mf) (manifest-helpers mf) frm (manifest-probed mf))
+                                  (if (not cok) (values nil cerr)
+                                    (bind ((fok bool) (ferr str)) (verify-manifest-refs repo (manifest-refs mf) frm)
+                                      (if (not fok) (values nil ferr)
+                                        (let ((untracked (find-stale-key (map-keys pmap) used)))
+                                          (if (fx> (len untracked) 0)
+                                            (values nil (cat "probe missing from manifest: " untracked))
+                                            (values t (cat (str (len descs)) " modules, " (str nr) " roots, "
+                                                           (str ne) " exports across " (str (len srcs)) " files"))))))))))))))))))))))))
+
+;; Regression control for VERIFY_JOBS: overlong, malformed, zero, and in-range values never crash or exceed 1..4.
+(def- jobs-control () -> bool !try
+  (require-ok (and (fx= (clamp-jobs "99999999999999999999") 4) (fx= (clamp-jobs "9999") 4) (fx= (clamp-jobs "3") 3)
+                   (fx= (clamp-jobs "0") 1) (fx= (clamp-jobs "") 2) (fx= (clamp-jobs "-1") 2) (fx= (clamp-jobs "2x") 2))
+    "VERIFY_JOBS clamp"))
+
+;; Run one disposable source-edit export negative control and verify `reconcile-coverage` rejects it.
+(def- export-neg-case ((repo str) (dir str) (ps (list Probe)) (label str) (repl str) (want str)) -> bool (!fs !exec !try)
+  (let* ((path (cat dir "/lib/crypto_mlkem_ntt.aln")) (orig (read-file path)))
+    (bind ((ok bool) (changed str)) (vm/replace-unique orig "(export mlkem-q" repl)
+      (let* ((_ (require-ok (and ok (sh/write-atomic path changed 384)) (cat "inject " label))))
+        (bind ((rok bool) (rmsg str)) (reconcile-coverage repo dir ps)
+          (let ((_ (require-ok (sh/write-atomic path orig 384) (cat "restore " label))))
+            (require-ok (and (not rok) (s/contains rmsg want))
+              (cat label " did not reject: " rmsg))))))))
+
+;; Every spelling the Alien reader accepts as an export must be reconciled, and unreadable source must fail closed.
+(def- unclassified-export-control ((repo str) (dir str) (ps (list Probe))) -> bool (!fs !exec !try)
+  (let ((want "unclassified production export: lib/crypto_mlkem_ntt.aln|review-accessor"))
+    (and (export-neg-case repo dir ps "plain-export" "(export review-accessor mlkem-q" want)
+         (export-neg-case repo dir ps "comment-prefixed-export"
+           "( ; comment\n    export review-accessor )\n  (export mlkem-q" want)
+         (export-neg-case repo dir ps "uppercase-export" "(EXPORT review-accessor)\n  (export mlkem-q" want)
+         (export-neg-case repo dir ps "hash-bar-symbol"
+           "(def- marker () -> sym '#|)\n  (export review-accessor)\n  (export mlkem-q" want)
+         (export-neg-case repo dir ps "quoted-bar-symbol"
+           "(def- marker () -> sym '|\"|)\n  (export review-accessor)\n  (export mlkem-q" want)
+         (export-neg-case repo dir ps "bar-quoted-head" "(|export| review-accessor)\n  (export mlkem-q" want)
+         (export-neg-case repo dir ps "unreadable-source" ")\n  (export mlkem-q"
+           "lib/crypto_mlkem_ntt.aln: source parse error"))))
+
+;; Run one disposable manifest edit negative control and verify `reconcile-coverage` rejects it with `want`.
+(def- manifest-neg-case ((repo str) (dir str) (ps (list Probe)) (label str) (needle str) (repl str) (want str))
+    -> bool (!fs !exec !try)
+  (let* ((path (cat dir "/bench/verify/crypto/crypto_coverage_manifest.txt")) (orig (read-file path)))
+    (bind ((ok bool) (changed str)) (vm/replace-unique orig needle repl)
+      (let* ((_ (require-ok (and ok (sh/write-atomic path changed 384)) (cat "manifest edit " label))))
+        (bind ((rok bool) (rmsg str)) (reconcile-coverage repo dir ps)
+          (let ((_ (require-ok (sh/write-atomic path orig 384) (cat "manifest restore " label))))
+            (require-ok (and (not rok) (s/contains rmsg want))
+              (cat "manifest control " label " did not reject (" want "): " rmsg))))))))
+
+;; Negative controls for strict manifest cross-checking (swap, out-of-scope root, miscredited probe, demoted helper,
+;; missing ref file).
+(def- manifest-negative-controls ((repo str) (dir str) (ps (list Probe))) -> bool (!fs !exec !try)
+  (and
+    (manifest-neg-case repo dir ps "swap-fp-add-fp-mul"
+      "root-group|Field25519Extracted|probed|fp-add|wave-a-live-semantic-mutant|fp-add\nroot-group|Field25519Extracted|extracted-root-pending|tests/run_pkg_test.aln:crypto|wave-a-root-pending-follow-on-mutant|fp-sub,fp-mul,"
+      "root-group|Field25519Extracted|probed|fp-add|wave-a-live-semantic-mutant|fp-mul\nroot-group|Field25519Extracted|extracted-root-pending|tests/run_pkg_test.aln:crypto|wave-a-root-pending-follow-on-mutant|fp-sub,fp-add,"
+      "probed symbol mismatch")
+    (manifest-neg-case repo dir ps "root-as-out-of-scope"
+      "export-group|lib/crypto_field25519.aln|extracted-root-pending|Field25519Extracted:tests/run_pkg_test.aln:crypto|wave-a-exported-root-pending-follow-on-mutant|fp-sub,fp-mul,"
+      "export-group|lib/crypto_field25519.aln|out-of-scope-non-extracted|tests/run_pkg_test.aln:crypto|bogus|fp-sub\nexport-group|lib/crypto_field25519.aln|extracted-root-pending|Field25519Extracted:tests/run_pkg_test.aln:crypto|wave-a-exported-root-pending-follow-on-mutant|fp-mul,"
+      "marked out-of-scope")
+    (manifest-neg-case repo dir ps "credit-compress-d-to-mlkem-q"
+      "root-group|MlKemNttExtracted|probed|mlkem-q|wave-a-live-semantic-mutant|mlkem-q\nroot-group|MlKemNttExtracted|probed|compress-d|wave-a-live-semantic-mutant|compress-d"
+      "root-group|MlKemNttExtracted|probed|mlkem-q|wave-a-live-semantic-mutant|compress-d\nroot-group|MlKemNttExtracted|probed|compress-d|wave-a-live-semantic-mutant|mlkem-q"
+      "probed symbol mismatch")
+    (manifest-neg-case repo dir ps "demote-exported-helper"
+      "export-group|lib/acr_quic_wire.aln|probed|ranges-has|wave-a-live-semantic-mutant|ranges-has"
+      "export-group|lib/acr_quic_wire.aln|out-of-scope-non-extracted|tests/run_pkg_test.aln:crypto|pending|ranges-has"
+      "exported probed helper not marked probed: lib/acr_quic_wire.aln|ranges-has")
+    (manifest-neg-case repo dir ps "missing-ref-file"
+      "tests/crypto/aes_ct_test.aln|wave-a-root-pending-follow-on-mutant"
+      "tests/crypto/does_not_exist_r3.aln|wave-a-root-pending-follow-on-mutant"
+      "missing manifest reference file")))
+
+;; Import only regular Lean sources (plus reviewed coverage manifest), not stale build products.
+(def- copy-sources ((base str) (files (list str)) (mods (list str))) -> bool (!fs !try)
+  (if (null files) t
+    (let* ((f (car files)) (src (cat "bench/verify/crypto/" f)))
+      (and (or (not (s/ends-with f "Extracted.lean")) (member (sub f 0 (fx- (len f) 5)) mods))
+           (or (not (or (s/ends-with f ".lean") (equal f "crypto_coverage_manifest.txt")))
+               (and (not (sh/symlink-p src)) (sh/write-atomic (cat base "/" f) (read-file src) 384)))
+           (copy-sources base (cdr files) mods)))))
+
+;; All inputs are copied, never linked. The compiled verifier detects this checkout via verif_targets.aln.
+(def- snapshot ((dir str)) -> bool (!fs !exec !try)
+  (let* ((r (sh/exec-timeout 120 nil (list "build/alien" "-O0" "--lib-dir" "lib" "--file" "bench/verify/run_verify.aln"
+                                          "--bin" (cat dir "/rv")) "")))
+    (require-ok (and (fx= (at r 0) 0) (sh/copy-tree "lib" (cat dir "/lib"))
+                     (sh/mkdir-p (cat dir "/bench/verify/crypto"))
+                     (sh/copy-tree "bench/verify/verif_targets.aln" (cat dir "/bench/verify/verif_targets.aln"))
+                     (copy-sources (cat dir "/bench/verify/crypto") (sys-readdir "bench/verify/crypto") (modules (probes) nil))
+                     (sh/write-atomic (cat dir "/bench/verify/crypto/AlienPrelude.lean") (read-file "bench/verify/AlienPrelude.lean") 384))
+      (cat "snapshot: " (at r 1) (at r 2)))))
+
+;; The same registry handles complete source modules, expanded macros and multi-source slices.
+(def- extract ((dir str) (mode str) (mod str)) -> (tuple i64 str str) (!fs-ro !exec)
+  (sh/exec-in-dir dir (list (cons "ALIEN_TRUSTED_BIN_DIR" (sh/abs-path "build"))) (list (cat dir "/rv") mode mod) ""))
+
+;; Require exact fresh bytes in both directions, not just successful execution of the extractor.
+(def- clean ((dir str) (mod str)) -> bool (!fs-ro !exec !try)
+  (let ((r (extract dir "--check-crypto-extraction" mod)))
+    (require-ok (and (fx= (at r 0) 0) (equal (s/trim (at r 1)) (cat "[PASS] " mod " matches a fresh alien-lean extraction")))
+      (cat mod " clean: " (at r 1) (at r 2)))))
+
+;; Reproduce the old blind spot: regenerate without the accessor, then check with the same narrowed roots.
+;; Even byte equality must not pass the independent coverage check in the standalone driver.
+(def- missing-root ((dir str) (base str)) -> bool (!fs !exec !try)
+  (let* ((driver "bench/verify/crypto/check-crypto-extraction.aln") (mod "MlKemNttExtracted")
+         (out (cat base "/" mod ".lean")) (original (read-file out)) (expanded (cat dir "/q.aln"))
+         (roots "montgomery-reduce,barrett-reduce,fqmul,compress-d,decompress-d"))
+    (bind ((ok bool) (text str)) (vm/replace-unique (read-file driver) (cat "mlkem-q," roots) roots)
+      (let* ((_ (require-ok (and ok (sh/write-atomic (cat dir "/" driver) text 384) (sh/mkdir-p (cat dir "/build"))) "root list"))
+             (_ (mapcar (lambda ((bin str)) (require-ok (sh/copy-tree (cat "build/" bin) (cat dir "/build/" bin)) bin))
+                  (list "alien" "alien-compiler" "alien-lean")))
+             (a (sh/exec-in-dir dir nil (list "./build/alien" "--expand-macros" "--file" "lib/crypto_mlkem_ntt.aln"
+                                              "--lib-dir" "lib" "--out" expanded) ""))
+             (b (sh/exec-in-dir dir nil (list "./build/alien-lean" "--file" expanded "--roots" roots "--module" mod
+                                              "--import-prelude" "--out" out) ""))
+             (_ (require-ok (and (fx= (at a 0) 0) (fx= (at b 0) 0) (not (equal original (read-file out)))) "narrowed extraction"))
+             (r (sh/exec-in-dir dir nil (list (sh/abs-path "build/alien-run") "--lib-dir" "lib" driver "--check") "")))
+        (require-ok (and (sh/write-atomic out original 384) (fx= (at r 0) 1) (s/contains (at r 2) "required mlkem-q root"))
+          (cat "missing-root control: " (at r 1) (at r 2)))))))
+
+;; The checked-in proof and its imports are frozen. Restore the disposable source before the next fault.
+(def- plant ((dir str) (p Probe)) -> bool (!fs !exec !try)
+  (let* ((id (probe-id p)) (mod (probe-mod p)) (path (cat dir "/lib/" (probe-file p) ".aln"))
+         (orig (read-file path)) (out (cat dir "/" id))
+         (_ (require-ok (and (not (sh/symlink-p path)) (not (sh/dir-p out)) (sh/mkdir-p out)) id)))
+    (bind ((unique bool) (changed str)) (vm/replace-unique orig (probe-before p) (probe-after p))
+      (let* ((_ (require-ok (and unique (not (equal changed orig)) (sh/write-atomic path changed 384)) (cat id " edit")))
+             (drift (extract dir "--check-crypto-extraction" mod))
+             (fresh (extract dir "--emit-crypto-extraction" mod))
+             (_ (require-ok (sh/write-atomic path orig 384) (cat id " restore")))
+             (_ (require-ok (and (fx= (at drift 0) 1) (s/contains (at drift 2) (cat mod ".lean is stale or hand-edited")))
+                  (cat id " missing drift: " (at drift 1) (at drift 2))))
+             (_ (clean dir mod)))
+        (require-ok (and (fx= (at fresh 0) 0) (fx> (len (at fresh 1)) 0)
+                         (not (equal (at fresh 1) (read-file (cat dir "/bench/verify/crypto/" mod ".lean"))))
+                         (sh/write-atomic (cat out "/" mod ".lean") (at fresh 1) 384))
+          (cat id " regeneration: " (at fresh 2)))))))
+
+;; Materialize a kernel-checkable observation without importing the failing proof or any of its conclusions.
+(def- witness ((p Probe) (negative bool)) -> str
+  (cat "import " (probe-mod p) "\nopen AlienPrelude " (probe-mod p) "\n"
+       "local instance : AValModel := { unmodelled := fun _ _ => .err \"unsupported\", isPid := fun _ => false, "
+       "isUnmodelledTag := fun _ _ => false }\n"
+       "theorem observed : " (if negative "Not " "") "(" (probe-clause p) ") := by decide +kernel\n#print axioms observed\n"))
+
+;; Shared Lean 4 dependency audit (disposable harness only). `faultsOf mod olean` lists the production functions whose
+;; compiled definitions differ between the clean module and the mutant's, plus the function that owns a differing helper
+;; such as `f._f`, since a recursive `f` only refers to its edited body by name. `requireEntails` replaces those faults
+;; and the production functions in the target's type (and in the goal's, unless `target` is a bridge) with variables, and
+;; `target` itself with a hypothesis, expanding every other constant that reaches them. The kernel must then accept the
+;; goal's own proof as `forall fns, target fns -> goal fns`. The mutant falsifies the goal, so no proof of that statement
+;; can discard the target, however the discarded copy is wrapped. A bridge must also name a fault in its own statement
+;; and share it with the goal, so a lemma about another function earns no credit. No term is normalized, so there is no
+;; combinator list and no fuel.
+(def- lean-audit-helpers () -> str
+  (cat "section BindAudit\n"
+       "open Lean Meta\n"
+       "private partial def reaches (env : Environment) (lo : Nat) (root : Name -> Bool) (c : Name) :\n"
+       "    StateRefT (Std.HashMap Name Bool) MetaM Bool := do\n"
+       "  if root c then return true\n"
+       "  if (env.getModuleIdxFor? c).any (fun i => i.toNat < lo) then return false\n"
+       "  if let some b := (<- get)[c]? then return b\n"
+       "  modify (fun m => m.insert c false)\n"
+       "  let some ci := env.find? c | return false\n"
+       "  let used := ci.type.getUsedConstants ++ ((ci.value? (allowOpaque := true)).elim #[] Expr.getUsedConstants)\n"
+       "  let r <- used.anyM (reaches env lo root)\n"
+       "  modify (fun m => m.insert c r)\n"
+       "  return r\n"
+       "private def expand (env : Environment) (lo : Nat) (sub : Name -> Option Expr) (e : Expr) : MetaM Expr :=\n"
+       "  (Core.transform (m := StateRefT (Std.HashMap Name Bool) MetaM) e (pre := fun x => do\n"
+       "    let .const c us := x | return .continue\n"
+       "    if let some y := sub c then return .done y\n"
+       "    unless <- reaches env lo (fun d => (sub d).isSome) c do return .continue\n"
+       "    let some ci := env.find? c | throwError \"missing constant {c}\"\n"
+       "    unless (ci.value? (allowOpaque := true)).isSome do throwError \"cannot expand {c}\"\n"
+       "    return .visit (ci.instantiateValueLevelParams! us (allowOpaque := true)))).run' {}\n"
+       "private def faultsOf (mod : Name) (olean : System.FilePath) : MetaM (Array Name) := do\n"
+       "  let env <- getEnv\n"
+       "  let some idx := env.getModuleIdx? mod | throwError \"missing module {mod}\"\n"
+       "  let (data, _) <- readModuleData olean\n"
+       "  let mutant : Std.HashMap Name ConstantInfo := data.constants.foldl (fun m c => m.insert c.name c) {}\n"
+       "  let mut faults := #[]\n"
+       "  for ci in env.header.moduleData[idx.toNat]!.constants do\n"
+       "    if mutant[ci.name]?.any (fun m => m.levelParams == ci.levelParams && m.type == ci.type &&\n"
+       "        m.value? (allowOpaque := true) == ci.value? (allowOpaque := true)) then continue\n"
+       "    match ci with\n"
+       "    | .defnInfo _ =>\n"
+       "      faults := faults.push ci.name\n"
+       "      let owner := ci.name.getPrefix\n"
+       "      if env.contains owner && !faults.contains owner then faults := faults.push owner\n"
+       "    | .thmInfo _ => pure ()\n"
+       "    | _ => throwError \"unsupported mutated declaration {ci.name}\"\n"
+       "  if faults.isEmpty then throwError \"no mutated production function in {mod}\"\n"
+       "  return faults\n"
+       "private def requireEntails (mod target goal : Name) (faults : Array Name) (bridge : Bool) : MetaM Unit := do\n"
+       "  let env <- getEnv\n"
+       "  let find (n : Name) : MetaM ConstantInfo := do\n"
+       "    let some ci := (env.find? n).or (env.find? (mkPrivateNameCore (mod.appendAfter \"Proof\") n))\n"
+       "      | throwError \"missing {n}\"\n"
+       "    unless ci.levelParams.isEmpty do throwError \"universe-polymorphic {n}\"\n"
+       "    return ci\n"
+       "  let some lo := (env.getModuleIdx? mod).map (fun i => i.toNat) | throwError \"missing module {mod}\"\n"
+       "  let isFn (c : Name) : Bool := (env.getModuleIdxFor? c).any (fun i => i.toNat == lo) &&\n"
+       "    ((env.find? c).bind (fun ci => ci.value?)).isSome\n"
+       "  let fnsOf (ci : ConstantInfo) : MetaM (Array Name) := do\n"
+       "    let ty <- expand env lo (fun c => if isFn c then some (mkConst c) else none) ci.type\n"
+       "    return ty.getUsedConstants.filter isFn\n"
+       "  let tci <- find target\n"
+       "  let gci <- find goal\n"
+       "  let some proof := gci.value? (allowOpaque := true) | throwError \"missing proof of {goal}\"\n"
+       "  let tfns <- fnsOf tci\n"
+       "  let linked := if bridge then tfns.filter faults.contains else tfns\n"
+       "  if linked.isEmpty then throwError \"{target} statement names no mutated production function of {faults}\"\n"
+       "  let gfns <- if bridge then pure #[] else fnsOf gci\n"
+       "  let fns := (faults ++ gfns).foldl (fun acc c => if acc.contains c then acc else acc.push c) tfns\n"
+       "  withLocalDeclsD (<- fns.mapM (fun c => return (c, fun _ => return (<- find c).type))) fun xs => do\n"
+       "    let fnSub (c : Name) : Option Expr := (fns.idxOf? c).map (fun i => xs[i]!)\n"
+       "    withLocalDeclD `claim (<- expand env lo fnSub tci.type) fun h => do\n"
+       "      let ty <- expand env lo fnSub gci.type\n"
+       "      let fail (why : MessageData) : MetaM Unit :=\n"
+       "        throwError \"{goal} proof term does not live-use {target}: {why}\"\n"
+       "      unless linked.any (fun c => (fnSub c).any (fun x => ty.containsFVar x.fvarId!)) do\n"
+       "        return <- fail \"no production function in common\"\n"
+       "      let val <- expand env lo (fun c => if c == tci.name then some h else fnSub c) proof\n"
+       "      let ys := xs.push h\n"
+       "      let decl := .thmDecl { name := `BindAudit ++ goal, levelParams := [],\n"
+       "                             type := <- mkForallFVars ys ty, value := <- mkLambdaFVars ys val }\n"
+       "      match env.addDeclCore 0 (maxRecDepth.get (<- getOptions)).toUSize decl none with\n"
+       "      | .ok _ => return ()\n"
+       "      | .error .deterministicTimeout | .error .excessiveMemory | .error .deepRecursion | .error .interrupted =>\n"
+       "        throwError \"inconclusive kernel check of {goal} from {target}\"\n"
+       "      | .error ex => fail (ex.toMessageData (<- getOptions))\n"))
+
+;; Prove `clause` on the clean compiled proof module with the probe's `bind`, then require that this proof follows from
+;; the frozen claim alone, and the claim's own proof from its bridge alone. `olean` is the compiled mutant extraction and
+;; `decls` holds extra lemmas for controls.
+(def- binding-lean ((olean str) (decls str) (p Probe)) -> str
+  (let* ((mod (probe-mod p)) (mod-proof (cat mod "Proof")) (claim-q (cat mod-proof "." (probe-claim p)))
+         (bridge (probe-bridge p)))
+    (cat "import Lean\nimport " mod-proof "\nopen AlienPrelude " mod " " mod-proof "\n"
+         "local instance : AValModel := { unmodelled := fun _ _ => .err \"unsupported\", isPid := fun _ => false, "
+         "isUnmodelledTag := fun _ _ => false }\n" decls
+         "theorem observed : (" (probe-clause p) ") := by\n  " (probe-bind p) "\n#print axioms observed\n"
+         (lean-audit-helpers)
+         "#eval show MetaM Unit from do\n"
+         "  let faults <- faultsOf `" mod " \"" (s/replace-all (s/replace-all olean "\\" "\\\\") "\"" "\\\"") "\"\n"
+         "  requireEntails `" mod " `" claim-q " `observed faults false\n"
+         (if (equal bridge "") ""
+           (cat "  requireEntails `" mod " `" mod-proof "." bridge " `" claim-q " faults true\n"))
+         "end BindAudit\n")))
+
+;; Require private `mlkem_q_eq` to prove both `crypto_mlkem_ntt_mlkem_q = AVal.int 3329` and `_typed = 3329` with no
+;; premise. The only binder allowed is the prelude's `[AValModel]`, which is instantiated here, and the kernel must accept
+;; the instantiated proof's own projections as proofs of both closed clauses. The public `barrett_reduce_eq` must also
+;; reference it, which keeps the private proof inside that theorem's axiom audit.
+(def- private-binding-lean ((p Probe)) -> str
+  (let* ((mod-proof (cat (probe-mod p) "Proof"))
+         (priv-q (cat mod-proof "." (probe-claim p))))
+    (cat "import Lean\nimport " mod-proof "\nopen AlienPrelude " (probe-mod p) " " mod-proof "\n"
+         "local instance : AValModel := { unmodelled := fun _ _ => .err \"unsupported\", isPid := fun _ => false, "
+         "isUnmodelledTag := fun _ _ => false }\n"
+         "theorem observed : (" (probe-clause p) ") := by decide +kernel\n#print axioms observed\n"
+         "def wantClause : Prop := (" (probe-clause p) ")\n"
+         "def wantTypedClause : Prop := (crypto_mlkem_ntt_mlkem_q_typed = 3329)\n"
+         "section BindAudit\nopen Lean Meta\n"
+         "private partial def conjunct? (e proof target : Expr) : MetaM (Option Expr) := do\n"
+         "  if (<- withTransparency .reducible (isDefEq e target)) then return some proof\n"
+         "  let some (a, b) := e.and? | return none\n"
+         "  if let some r <- conjunct? a (mkApp3 (mkConst ``And.left) a b proof) target then return some r\n"
+         "  conjunct? b (mkApp3 (mkConst ``And.right) a b proof) target\n"
+         "#eval show MetaM Unit from do\n"
+         "  let env <- getEnv\n"
+         "  let some bci := env.find? `" mod-proof ".barrett_reduce_eq | throwError \"missing barrett_reduce_eq\"\n"
+         "  let some bv := bci.value? (allowOpaque := true) | throwError \"missing barrett_reduce_eq proof\"\n"
+         "  let used := bv.getUsedConstants\n"
+         "  let mut found : Option Name := none\n"
+         "  for c in used do\n"
+         "    if c == `" priv-q " || privateToUserName? c == some `" priv-q " then found := some c\n"
+         "  let some pc := found | throwError \"barrett_reduce_eq does not reference " priv-q "\"\n"
+         "  let some pci := env.find? pc | throwError \"missing private constant\"\n"
+         "  let some w1ci := env.find? `wantClause | throwError \"missing wantClause\"\n"
+         "  let some w1 := w1ci.value? (allowOpaque := true) | throwError \"missing wantClause val\"\n"
+         "  let some w2ci := env.find? `wantTypedClause | throwError \"missing wantTypedClause\"\n"
+         "  let some w2 := w2ci.value? (allowOpaque := true) | throwError \"missing wantTypedClause val\"\n"
+         "  unless pci.levelParams.isEmpty do throwError \"" priv-q " is universe-polymorphic\"\n"
+         "  let (body, proof) <- match pci.type with\n"
+         "    | .forallE _ d b .instImplicit => do\n"
+         "      unless d.isConstOf ``AlienPrelude.AValModel do throwError \"" priv-q " is conditional on {d}\"\n"
+         "      let inst <- synthInstance d\n"
+         "      pure (b.instantiate1 inst, mkApp (mkConst pc) inst)\n"
+         "    | ty => pure (ty, mkConst pc)\n"
+         "  if let .forallE _ d _ _ := body then throwError \"" priv-q " is conditional on {d}\"\n"
+         "  for (label, want) in [(\"accessor\", w1), (\"typed\", w2)] do\n"
+         "    let some r <- conjunct? body proof want | throwError \"" priv-q " missing {label} conjunct\"\n"
+         "    addDecl (.thmDecl { name := .str `BindAudit label, levelParams := [], type := want, value := r })\n"
+         "end BindAudit\n")))
+
+;; Search the mutant directory first and the isolated support directory second; never load checkout oleans.
+(def- job ((lean LeanRun) (base str) (wd str) (key str) (file str) (build bool)) -> Job
+  (let ((args (list (LeanRun-bin lean) "-j1" "-DwarningAsError=true" "-R" wd)))
+    (vec key (append args (if build (list "-o" (cat wd "/" file ".olean") (cat wd "/" file ".lean"))
+                             (list (cat wd "/" file ".lean"))))
+      (list (cons "LEAN_PATH" (cat wd ":" base))) nil (lean-timeout))))
+
+;; All positive stages and both sides of the witness check must exit cleanly. Audit every temporary theorem.
+(def- successes ((rs (list Outcome)) (audit bool)) -> bool (!io !try)
+  (if (null rs) t
+    (let* ((r (car rs)) (log (cat (at r 2) (at r 3))))
+      (if (and (fx= (at r 1) 0) (or (not audit) (vm/check-refute-axioms-ok? log (list "observed"))))
+        (successes (cdr rs) audit)
+        (progn (print-err (cat "[INVALID] " (at r 0) ": " log)) (progn (successes (cdr rs) audit) nil))))))
+
+;; Run dependency layers in order, bounding all Lean workers, and reject empty or incomplete results.
+(def- check-jobs ((lean LeanRun) (jobs (list Job)) (audit bool)) -> bool (!io !fs-ro !exec !actors !try)
+  (let ((rs (sh/run-parallel (LeanRun-jobs lean) jobs)))
+    (require-ok (and (pairp jobs) (fx= (len jobs) (len rs)) (successes rs audit)) "Lean control or witness failed")))
+
+;; Use one clean build per distinct module, even when several faults share an output.
+(def- modules ((ps (list Probe)) (acc (list str))) -> (list str) !try
+  (if (null ps) acc
+    (let ((m (probe-mod (car ps)))) (modules (cdr ps) (if (member m acc) acc (cons m acc))))))
+
+;; A fresh snapshot must include exactly the reviewed set of output modules.
+(def- prepare ((dir str) (lean LeanRun) (base str) (mods (list str))) -> bool (!io !fs !exec !actors !try)
+  (let* ((deps (list "ChaChaGhashAesProofs" "Field25519Proofs" "MlKemProofs" "Poly1305Proofs" "Ed25519Proofs"))
+         (_ (require-ok (and (fx= (len mods) 11) (fx= (len (probes)) 15)) "incomplete probe inventory"))
+         (_ (mapcar (lambda ((m str)) (clean dir m)) mods))
+         (_ (check-jobs lean (list (job lean base base "AlienPrelude" "AlienPrelude" t)) nil)))
+    (check-jobs lean (mapcar (lambda ((m str)) (job lean base base m m t)) (append deps mods)) nil)))
+
+;; Check identical frozen clauses before mutation and after restoring the clean sources.
+(def- observations ((dir str) (base str) (lean LeanRun) (ps (list Probe)) (mut bool)) -> bool (!io !fs !exec !actors !try)
+  (check-jobs lean (mapcar (lambda ((p Probe))
+                        (let* ((id (probe-id p)) (wd (if mut (cat dir "/" id) base)) (name (cat "Witness_" (s/replace-all id "-" "_")))
+                               (_ (write-file (cat wd "/" name ".lean") (witness p (and mut (not (equal id "identity")))))))
+                          (job lean base wd id name nil))) ps) t))
+
+;; The snapshot's crypto proof directory, which holds every clean `.olean`.
+(def- crypto-base ((dir str)) -> str (cat dir "/bench/verify/crypto"))
+
+;; Build clean binding jobs proving each probe's frozen target theorem implies its witness clause
+;; and auditing elaborated proof-term dependencies (and private `mlkem_q_eq` conjuncts) in Lean 4 MetaM.
+;; `fault` names the mutant whose extraction defines the mutated functions, or "" for each probe's own mutant.
+(def- collect-binding-jobs ((dir str) (wd str) (lean LeanRun) (fault str) (decls str) (ps (list Probe)) (acc (list Job)))
+    -> (list Job) (!fs !try)
+  (if (null ps)
+    (reverse acc)
+    (let* ((p (car ps))
+           (name (cat "Bind_" (s/replace-all (probe-id p) "-" "_")))
+           (olean (cat dir "/" (if (equal fault "") (probe-id p) fault) "/" (probe-mod p) ".olean"))
+           (src (if (equal (probe-bind p) "") (private-binding-lean p) (binding-lean olean decls p)))
+           (_ (write-file (cat wd "/" name ".lean") src)))
+      (collect-binding-jobs dir wd lean fault decls (cdr ps)
+        (cons (job lean (crypto-base dir) wd (probe-id p) name nil) acc)))))
+
+;; Run all target-theorem-to-witness binding proofs on the clean compiled `*ExtractedProof.olean` files.
+(def- check-bindings ((dir str) (lean LeanRun) (ps (list Probe))) -> bool (!io !fs !exec !actors !try)
+  (check-jobs lean (collect-binding-jobs dir (crypto-base dir) lean "" "" ps nil) t))
+
+;; Classify one mutant proof outcome: require error in claim span, or error in bridge span + verified dependency in claim proof body.
+(def- classify-kill ((p Probe) (r Outcome) (base str)) -> (values bool str) (!fs-ro !try)
+  (let* ((id (probe-id p)) (claim (probe-claim p)) (bridge (probe-bridge p))
+         (file (cat base "/" (probe-mod p) "Proof.lean"))
+         (lines (s/split-lines (read-file file)))
+         (claim-span (vm/find-thm-col-span lines claim))
+         (log (cat (at r 2) (at r 3))))
+    (cond
+      ((or (not (equal id (at r 0))) (not (fx= (at r 1) 1))) (values nil "unexpected exit code or job id"))
+      ((fx<= (vm/ThmSpan-lo claim-span) 0) (values nil (cat "missing claim span: " claim)))
+      ((equal bridge "")
+       (if (fx> (len (vm/diag-hit-col-snippet log file claim-span)) 0)
+         (values t claim)
+         (values nil (cat "no diagnostic inside claim span " claim))))
+      ((equal bridge claim) (values nil "bridge must be distinct from claim"))
+      (t
+       (let* ((bridge-span (vm/find-thm-col-span lines bridge))
+              (hit (if (fx> (vm/ThmSpan-lo bridge-span) 0) (vm/diag-hit-col-snippet log file bridge-span) "")))
+         (cond
+           ((fx= (len hit) 0) (values nil (cat "no diagnostic inside bridge span " bridge)))
+           ((not (claim-uses-bridge? lines claim-span bridge))
+            (values nil (cat "claim " claim " proof body does not reference bridge " bridge)))
+           (t (values t bridge))))))))
+
+;; Accept only a genuine attributed error in the pinned declaration, not timeouts, failed imports or unrelated claims.
+(def- killed ((ps (list Probe)) (rs (list Outcome)) (base str) (n i64)) -> i64 (!io !fs-ro !try)
+  (if (or (null ps) (null rs)) n
+    (let* ((p (car ps)) (id (probe-id p)) (r (car rs)) (log (cat (at r 2) (at r 3))))
+      (bind ((ok bool) (detail str)) (classify-kill p r base)
+        (if ok
+          (print (cat (if (equal id "identity") "[CONTROL] " "[KILLED] ") (probe-mod p) "/" id " -> " (probe-claim p)
+                      " (" detail ") " (probe-clause p)))
+          (print-err (cat (if (fx= (at r 1) 0) "[SURVIVED] " "[INVALID] ") id " (" detail "): "
+                          (sub log 0 (if (fx> (len log) 1400) 1400 (len log))))))
+        (killed (cdr ps) (cdr rs) base (if ok (fx+ n 1) n))))))
+
+;; Find the real mutant outcome for `want-id` to feed into negative attribution controls.
+(def- find-outcome ((want-id str) (rs (list Outcome))) -> (? Outcome)
+  (cond ((null rs) nil) ((equal (at (car rs) 0) want-id) (car rs)) (t (find-outcome want-id (cdr rs)))))
+
+;; Negative control: attributing Field25519Extracted/fp-add's failure to unrelated `fp_sub_extracted` MUST be rejected.
+(def- check-false-attribution ((ps (list Probe)) (rs (list Outcome)) (base str)) -> bool (!io !fs-ro !try)
+  (let ((fp-res (find-outcome "fp-add" rs)))
+    (if (null fp-res)
+      (require-ok nil "missing fp-add outcome for false-attribution control")
+      (let* ((spoof-bridge (make-Probe "fp-add" "Field25519Extracted" "crypto_field25519" "" ""
+                             "fp_sub_extracted" "fp_add_bridge" "" ""))
+             (spoof-direct (make-Probe "fp-add" "Field25519Extracted" "crypto_field25519" "" ""
+                             "fp_sub_extracted" "" "" "")))
+        (bind ((ok1 bool) (msg1 str)) (classify-kill spoof-bridge fp-res base)
+          (bind ((ok2 bool) (msg2 str)) (classify-kill spoof-direct fp-res base)
+            (require-ok (and (not ok1) (s/contains msg1 "does not reference bridge") (not ok2))
+              (cat "false-attribution control failed: bridge=" msg1 " direct=" msg2))))))))
+
+;; The fp-add witness clause, shared by the binding controls.
+(def- fp-add-clause () -> str
+  (cat "let f := fun n => AVal.rawStruct 0 \"__struct_crypto_field25519/field\" [.int 0,.int 0,.int 0,.int 0,.int n]; "
+       "crypto_field25519_fp_add (f 0) (f 1) = f 1"))
+;; `fp_add_extracted` at the witness inputs. Its first conjunct proves the clause.
+(def- fp-add-fact () -> str
+  (cat "(fp_add_extracted (Field25519Proofs.Field51.mk 0 0 0 0 0) (Field25519Proofs.Field51.mk 0 0 0 0 1) "
+       "(by simp [Field25519Proofs.BoundedField, Field25519Proofs.R]) "
+       "(by simp [Field25519Proofs.BoundedField, Field25519Proofs.R]))"))
+;; The honest proof of the clause from `fp_add_extracted`.
+(def- fp-add-term () -> str (cat (fp-add-fact) ".1"))
+
+;; Verify a negative Lean binding control fails with exit 1 and contains `want` in diagnostics. `observed` itself must
+;; have elaborated without `sorryAx`, so a broken control proof cannot pass as a rejection.
+(def- require-lean-reject ((r Outcome) (label str) (want str)) -> bool !try
+  (let ((log (cat (at r 2) (at r 3))))
+    (require-ok (and (fx= (at r 1) 1) (s/contains log want)
+                     (s/contains log "'observed' ") (not (s/contains log "sorryAx")))
+      (cat "elaborated binding control " label " did not reject (" want "): " log))))
+
+;; Negative controls for elaborated Lean dependency & proposition verification (H1):
+;; (1) shadowed local `fp_add_bridge` + comment-only / dead `have` `fp_mul_extracted` claim,
+;; (2) comment-only `mlkem_q_eq` accessor clause with `True` as the actual conjunct.
+(def- check-elaborated-binding-controls ((dir str) (base str) (lean LeanRun)) -> bool (!io !fs !exec !actors !try)
+  (let* ((sdir (cat dir "/ctrl-shadow")) (mdir (cat dir "/ctrl-mlkem-true"))
+         (_ (require-ok (and (sh/mkdir-p sdir) (sh/mkdir-p mdir)) "mkdir H1 controls"))
+         (fsrc (read-file (cat base "/Field25519ExtractedProof.lean")))
+         (msrc (read-file (cat base "/MlKemNttExtractedProof.lean")))
+         (fp-mul-clause (cat "let f := fun n => AVal.rawStruct 0 \"__struct_crypto_field25519/field\" [.int 0,.int 0,.int 0,.int 0,.int n]; "
+                             "crypto_field25519_fp_mul (f 0) (f 0) = f 0"))
+         (fp-add-proof (cat "exact " (fp-add-term)))
+         (fp-mul-proof (cat "exact (fp_mul_extracted (Field25519Proofs.Field51.mk 0 0 0 0 0) (Field25519Proofs.Field51.mk 0 0 0 0 0) "
+                            "(by simp [Field25519Proofs.BoundedField, Field25519Proofs.R]) "
+                            "(by simp [Field25519Proofs.BoundedField, Field25519Proofs.R])).1")))
+    (bind ((ok1 bool) (fmut str))
+      (vm/replace-unique fsrc
+        "  rw [fp_mul_bridge _ _ (fix_of_bounded a ha) (fix_of_bounded b hb), fxFpMul_exact a b ha hb]"
+        (cat "  let fp_add_bridge : Unit := ()\n  cases fp_add_bridge\n"
+             "  rw [fp_mul_bridge _ _ (fix_of_bounded a ha) (fix_of_bounded b hb), fxFpMul_exact a b ha hb]"))
+      (bind ((ok2 bool) (mmut1 str))
+        (vm/replace-unique msrc "MlKemNttExtracted.crypto_mlkem_ntt_mlkem_q = AVal.int 3329"
+          "True /- MlKemNttExtracted.crypto_mlkem_ntt_mlkem_q = AVal.int 3329 -/")
+        (bind ((ok3 bool) (mmut2 str))
+          (vm/replace-unique mmut1 "exact And.intro rfl (And.intro rfl rfl)"
+            "exact And.intro trivial (And.intro rfl rfl)")
+          (let* ((_ (require-ok (and ok1 ok2 ok3
+                                     (sh/write-atomic (cat sdir "/Field25519ExtractedProof.lean") fmut 384)
+                                     (sh/write-atomic (cat mdir "/MlKemNttExtractedProof.lean") mmut2 384))
+                      "prepare H1 control proofs"))
+                 (_ (check-jobs lean (list (job lean base sdir "ctrl-shadow-build" "Field25519ExtractedProof" t)
+                                      (job lean base mdir "ctrl-mlkem-build" "MlKemNttExtractedProof" t)) nil))
+                 (p-comment (make-Probe "spoof-comment" "Field25519Extracted" "crypto_field25519" "" ""
+                              "fp_mul_extracted" "fp_add_bridge" (fp-add-clause) (cat "-- fp_mul_extracted\n  " fp-add-proof)))
+                 (p-dead (make-Probe "spoof-dead" "Field25519Extracted" "crypto_field25519" "" ""
+                           "fp_mul_extracted" "fp_add_bridge" (fp-add-clause) (cat "have _ := @fp_mul_extracted\n  " fp-add-proof)))
+                 (p-shadow (make-Probe "spoof-shadow" "Field25519Extracted" "crypto_field25519" "" ""
+                             "fp_mul_extracted" "fp_add_bridge" fp-mul-clause fp-mul-proof))
+                 (p-mlkem (make-Probe "spoof-mlkem" "MlKemNttExtracted" "crypto_mlkem_ntt" "" ""
+                            "mlkem_q_eq" "" "crypto_mlkem_ntt_mlkem_q = AVal.int 3329" ""))
+                 (_ (write-file (cat sdir "/Bind_spoof_comment.lean") (binding-lean (cat dir "/fp-add/Field25519Extracted.olean") "" p-comment)))
+                 (_ (write-file (cat sdir "/Bind_spoof_dead.lean") (binding-lean (cat dir "/fp-add/Field25519Extracted.olean") "" p-dead)))
+                 (_ (write-file (cat sdir "/Bind_spoof_shadow.lean") (binding-lean (cat dir "/fp-add/Field25519Extracted.olean") "" p-shadow)))
+                 (_ (write-file (cat mdir "/Bind_spoof_mlkem.lean") (private-binding-lean p-mlkem)))
+                 (rs (sh/run-parallel (LeanRun-jobs lean)
+                       (list (job lean base sdir "spoof-comment" "Bind_spoof_comment" nil)
+                             (job lean base sdir "spoof-dead" "Bind_spoof_dead" nil)
+                             (job lean base sdir "spoof-shadow" "Bind_spoof_shadow" nil)
+                             (job lean base mdir "spoof-mlkem" "Bind_spoof_mlkem" nil)))))
+            (and (require-ok (fx= (len rs) 4) "H1 control job count")
+                 (require-lean-reject (nth 0 rs) "comment-only-claim" "does not live-use")
+                 (require-lean-reject (nth 1 rs) "dead-have-claim" "does not live-use")
+                 (require-lean-reject (nth 2 rs) "shadowed-bridge" "does not live-use")
+                 (require-lean-reject (nth 3 rs) "mlkem-true-conjunct" "missing accessor conjunct"))))))))
+
+;; Bind the true fp-add clause with `proof` while `claim` is present only in a discarded position.
+(def- dead-probe ((id str) (claim str) (proof str)) -> Probe
+  (make-Probe id "Field25519Extracted" "crypto_field25519" "" "" claim "fp_add_bridge" (fp-add-clause) proof))
+
+;; Lemmas in scope of every dead-claim control: a projection stated as a theorem, a wrapper that hides the discarded
+;; claim behind a constant with no arguments, and an honest wrapper that must stay accepted.
+(def- control-decls () -> str
+  (let ((clause (fp-add-clause)))
+    (cat "theorem dropArg {A B : Prop} (_ : A) (h : B) : B := h\n"
+         "theorem deadLemma : " clause " := (And.intro @fp_add_extracted (by decide +kernel)).2\n"
+         "theorem liveLemma : " clause " := " (fp-add-term) "\n")))
+
+;; Proofs that mention their claim only in a dropped constructor field, function argument, match binder, or lemma.
+;; `kernel` proves the clause by running production code. The last three put the claim under an eliminator that ignores
+;; it or under an axiom, where the term is stuck and no amount of unfolding removes it.
+(def- dead-probes () -> (list Probe)
+  (let* ((kernel (cat "(by decide +kernel : " (fp-add-clause) ")")) (real (fp-add-term)) (add "@fp_add_extracted")
+         (pair (cat "(Prod.mk (PLift.up " add ") (PLift.up " kernel "))")))
+    (list
+      (dead-probe "dead-kernel-right" "fp_add_extracted" (cat "exact (And.intro " add " " kernel ").2"))
+      (dead-probe "dead-claim-right" "fp_mul_extracted" (cat "exact (And.intro @fp_mul_extracted " real ").2"))
+      (dead-probe "dead-claim-left" "fp_mul_extracted" (cat "exact And.left (And.intro " real " @fp_mul_extracted)"))
+      (dead-probe "dead-const-arg" "fp_mul_extracted" (cat "exact Function.const _ " real " @fp_mul_extracted"))
+      (dead-probe "dead-let-pair" "fp_mul_extracted"
+        (cat "exact (let p := And.intro @fp_mul_extracted " real "; p.2)"))
+      (dead-probe "dead-match-field" "fp_mul_extracted"
+        (cat "exact (match And.intro @fp_mul_extracted " real " with | And.intro _ h => h)"))
+      (dead-probe "dead-prod-swap" "fp_add_extracted" (cat "exact " pair ".swap.1.down"))
+      (dead-probe "dead-and-symm" "fp_add_extracted" (cat "exact (And.intro " add " " kernel ").symm.1"))
+      (dead-probe "dead-and-imp" "fp_add_extracted" (cat "exact (And.imp id id (And.intro " add " " kernel ")).2"))
+      (dead-probe "dead-drop-arg" "fp_add_extracted" (cat "exact dropArg " add " " kernel))
+      (dead-probe "dead-lemma" "fp_add_extracted" "exact deadLemma")
+      (dead-probe "dead-elim" "fp_add_extracted" (cat "exact And.rec (fun _ _ => " kernel ") " (fp-add-fact)))
+      (dead-probe "dead-choice" "fp_add_extracted" (cat "exact (Classical.choice (Nonempty.intro " pair ")).2.down"))
+      (dead-probe "dead-propext" "fp_add_extracted"
+        (cat "exact Eq.mpr (propext (Iff.intro (fun _ => " add ") (fun _ => " kernel "))) " add)))))
+
+;; Every dead-claim proof must elaborate, then fail for exactly its missing live dependency.
+(def- require-dead-rejects ((ps (list Probe)) (rs (list Outcome))) -> bool (!io !try)
+  (if (or (null ps) (null rs))
+    (require-ok (and (null ps) (null rs)) "dead-claim control job count")
+    (let* ((id (probe-id (car ps))) (r (car rs)))
+      (and (require-ok (equal id (at r 0)) (cat id " job order"))
+           (require-lean-reject r id
+             (cat "observed proof term does not live-use Field25519ExtractedProof." (probe-claim (car ps))))
+           (progn (print (cat "[CONTROL] " id " rejected")) (require-dead-rejects (cdr ps) (cdr rs)))))))
+
+;; Run the dead-claim controls against the clean compiled proof module. A lemma that really uses its claim still passes.
+(def- check-dead-claim-controls ((dir str) (lean LeanRun)) -> bool (!io !fs !exec !actors !try)
+  (let ((ps (dead-probes)) (decls (control-decls)) (base (crypto-base dir))
+        (live (dead-probe "live-lemma" "fp_add_extracted" "exact liveLemma")))
+    (and (check-jobs lean (collect-binding-jobs dir base lean "fp-add" decls (list live) nil) t)
+         (require-dead-rejects ps
+           (sh/run-parallel (LeanRun-jobs lean) (collect-binding-jobs dir base lean "fp-add" decls ps nil))))))
+
+;; Swap `fp_add_bridge` for `forged : statement` and prove `fp_add_extracted` (with `extra` appended to its statement and
+;; `extra-proof` to its proof) from a private copy of the real bridge, discarding the forged one. The forged proof still
+;; fails on the fp-add mutant, inside the declaration that the source-level attribution credits.
+(def- forged-bridge ((id str) (statement str) (extra str) (extra-proof str) (want str)) -> Forgery
+  (make-Forgery (dead-probe id "fp_add_extracted" (cat "exact " (fp-add-term)))
+    (list
+      (cons "theorem fp_add_bridge (a b : FieldI)"
+        (cat "theorem fp_add_bridge : " statement " := by\n  have _ : (" (fp-add-clause) ") := by rfl\n  rfl\n\n"
+             "private theorem actual_add (a b : FieldI)"))
+      (cons "(fieldVal a + fieldVal b) % P25519 := by\n"
+        (cat "(fieldVal a + fieldVal b) % P25519" extra " := by\n  have _ := @fp_add_bridge\n"))
+      (cons "fp_add_bounded a b ha hb, fp_add_val a b" (cat "fp_add_bounded a b ha hb, fp_add_val a b" extra-proof))
+      (cons "rw [fp_add_bridge _ _" "rw [actual_add _ _"))
+    want))
+
+;; Put `mlkem_q_eq` behind an instance `binder` that nobody can supply, keeping its proof and a discarded reference to it.
+(def- conditional-mlkem ((id str) (decl str) (binder str) (want str)) -> Forgery
+  (make-Forgery (make-Probe id "MlKemNttExtracted" "crypto_mlkem_ntt" "" "" "mlkem_q_eq" ""
+                  "crypto_mlkem_ntt_mlkem_q = AVal.int 3329" "")
+    (list
+      (cons "/-- The exported accessor is independent" (cat decl "/-- The exported accessor is independent"))
+      (cons "private theorem mlkem_q_eq :" (cat "private theorem mlkem_q_eq " binder " :"))
+      (cons "(by decide), mlkem_q_eq.2.1.symm, mlkem_q_eq.2.2]\n  rfl"
+        "(by decide)]\n  exact (And.intro (@mlkem_q_eq) (by rfl)).2"))
+    want))
+
+;; Proof edits that keep a claim true and its mutant failing, but no longer let the credited lemma carry the claim:
+;; a bridge about an unmutated function, a bridge that names the mutated function but says nothing about it, and
+;; `mlkem_q_eq` under an impossible instance.
+(def- forgeries () -> (list Forgery)
+  (let ((same-sub "@crypto_field25519_fp_sub = @crypto_field25519_fp_sub"))
+    (list
+      (forged-bridge "forged-bridge-unrelated" same-sub (cat " /\\ " same-sub) ", rfl"
+        "Field25519ExtractedProof.fp_add_bridge statement names no mutated production function")
+      (forged-bridge "forged-bridge-reflexive" "@crypto_field25519_fp_add = @crypto_field25519_fp_add" "" ""
+        "Field25519ExtractedProof.fp_add_extracted proof term does not live-use Field25519ExtractedProof.fp_add_bridge")
+      (conditional-mlkem "forged-mlkem-inhabited" "" "[Inhabited Empty]"
+        "MlKemNttExtractedProof.mlkem_q_eq is conditional on Inhabited Empty")
+      (conditional-mlkem "forged-mlkem-fact" "class Fact (p : Prop) : Prop where\n  out : p\n\n" "[Fact False]"
+        "MlKemNttExtractedProof.mlkem_q_eq is conditional on Fact False"))))
+
+;; Apply each edit at its unique site.
+(def- apply-edits ((id str) (text str) (edits (list (pair str str)))) -> str !try
+  (if (null edits) text
+    (bind ((ok bool) (changed str)) (vm/replace-unique text (car (car edits)) (cdr (car edits)))
+      (let ((_ (require-ok ok (cat id " edit")))) (apply-edits id changed (cdr edits))))))
+
+;; Write one forged proof module to its own directory and return the job that compiles it.
+(def- forgery-build ((dir str) (lean LeanRun) (f Forgery)) -> Job (!fs !try)
+  (let* ((id (probe-id (Forgery-probe f))) (wd (cat dir "/" id)) (base (crypto-base dir))
+         (file (cat (probe-mod (Forgery-probe f)) "Proof"))
+         (text (apply-edits id (read-file (cat base "/" file ".lean")) (Forgery-edits f)))
+         (_ (require-ok (and (sh/mkdir-p wd) (sh/write-atomic (cat wd "/" file ".lean") text 384)) id)))
+    (job lean base wd id file t)))
+
+;; Every forged proof module must compile, and its binding audit must reject it for exactly its missing link.
+(def- check-forgeries ((dir str) (lean LeanRun) (fs (list Forgery))) -> bool (!io !fs !exec !actors !try)
+  (let* ((_ (check-jobs lean (mapcar (lambda ((f Forgery)) (forgery-build dir lean f)) fs) nil))
+         (jobs (mapcar (lambda ((f Forgery))
+                         (let ((p (Forgery-probe f)))
+                           (car (collect-binding-jobs dir (cat dir "/" (probe-id p)) lean "fp-add" "" (list p) nil)))) fs))
+         (rs (sh/run-parallel (LeanRun-jobs lean) jobs))
+         (_ (require-ok (fx= (len rs) (len fs)) "forged-proof control job count"))
+         (_ (mapcar (lambda ((f Forgery))
+                      (let* ((id (probe-id (Forgery-probe f))) (r (find-outcome id rs)))
+                        (if (null r) (require-ok nil (cat id " missing"))
+                          (let ((_ (require-lean-reject r id (Forgery-want f)))) (print (cat "[CONTROL] " id " rejected"))))))
+              fs)))
+    t))
+
+;; Drop the contiguous block of mutant results to get the remaining positive controls.
+(def- after-mutants ((n i64) (rs (list Outcome))) -> (list Outcome)
+  (if (fx= n 0) rs (after-mutants (fx- n 1) (cdr rs))))
+
+;; Schedule the expensive clean AES proof alongside its mutant; emit clean .oleans for witness-to-claim binding.
+(def- proof-results ((lean LeanRun) (base str) (jobs (list Job))) -> (list Outcome) (!io !fs-ro !exec !actors !try)
+  (let* ((mods (reverse (modules (probes) nil)))
+         (controls (mapcar (lambda ((m str)) (job lean base base m (cat m "Proof") t)) mods))
+         (rs (sh/run-parallel (LeanRun-jobs lean) (cons (car controls) (append jobs (cdr controls)))))
+         (_ (require-ok (fx= (len rs) (fx+ (len controls) (len jobs))) "incomplete proof run"))
+         (_ (require-ok (successes (cons (car rs) (after-mutants (len jobs) (cdr rs))) nil) "clean proofs")))
+    (cdr rs)))
+
+;; A successful compiler exit is mandatory for every regenerated module before testing proof failure.
+(def- run-suite ((repo str) (dir str) (lean LeanRun)) -> i64 (!io !fs !exec !actors !try)
+  (let* ((base (crypto-base dir)) (ps (cons (control) (probes)))
+         (_ (jobs-control))
+         (_ (print "[CONTROL] VERIFY_JOBS clamps to 1..4 without overflow"))
+         (_ (cli-control))
+         (_ (print "[CONTROL] malformed command lines rejected"))
+         (_ (snapshot dir)))
+    (bind ((cov-ok bool) (cov-msg str)) (reconcile-coverage repo dir (probes))
+      (let* ((_ (require-ok cov-ok (cat "coverage reconciliation: " cov-msg)))
+             (_ (print (cat "[CONTROL] coverage manifest reconciled: " cov-msg)))
+             (_ (unclassified-export-control repo dir (probes)))
+             (_ (print "[CONTROL] unclassified export review-accessor (6 reader spellings) and unreadable source rejected"))
+             (_ (manifest-negative-controls repo dir (probes)))
+             (_ (print "[CONTROL] strict manifest cross-checks (swap, out-of-scope root, miscredit, demoted helper, missing ref) rejected"))
+             (_ (missing-root dir base))
+             (_ (print "[CONTROL] removing mlkem-q fails even after regeneration"))
+             (_ (prepare dir lean base (modules (probes) nil)))
+             (_ (observations dir base lean ps nil))
+             (_ (mapcar (lambda ((p Probe)) (plant dir p)) ps))
+             (_ (check-jobs lean (mapcar (lambda ((p Probe)) (job lean base (cat dir "/" (probe-id p)) (probe-id p) (probe-mod p) t)) ps) nil))
+             (_ (observations dir base lean ps t))
+             (jobs (mapcar (lambda ((p Probe))
+                             (let ((id (probe-id p)) (file (cat base "/" (probe-mod p) "Proof.lean")))
+                               (vec id (list (LeanRun-bin lean) "-j1" "-DwarningAsError=true" "-R" base file)
+                                 (list (cons "LEAN_PATH" (cat dir "/" id ":" base))) nil (lean-timeout)))) ps))
+             (rs (proof-results lean base jobs))
+             (_ (check-bindings dir lean ps))
+             (_ (print "[CONTROL] all 15 witness clauses follow from their claims alone, for any implementation of the mutated functions"))
+             (_ (check-elaborated-binding-controls dir base lean))
+             (_ (print "[CONTROL] shadowed bridge + comment-only claim + mlkem_q_eq True conjunct rejected"))
+             (_ (check-dead-claim-controls dir lean))
+             (_ (print "[CONTROL] all dead-claim proofs rejected, live wrapper lemma accepted"))
+             (_ (check-forgeries dir lean (forgeries)))
+             (_ (print "[CONTROL] unrelated and vacuous bridges and conditional mlkem_q_eq rejected"))
+             (_ (check-false-attribution ps rs base))
+             (_ (print "[CONTROL] unrelated-claim substitution fp-add -> fp_sub_extracted rejected"))
+             (n (killed ps rs base 0))
+             (_ (observations dir base lean ps nil)))
+        (if (fx= n (len ps))
+          (progn (print "[PASS] crypto mutants: 15/15 killed across 11 outputs, 0 survived, 0 invalid") 0)
+          1)))))
+
+;; Verify temporary workspace is an absolute path without `:` or `..` and strictly outside the repo checkout.
+(def- safe-temp-dir? ((dir str) (repo str)) -> bool
+  (and (fx> (len dir) 1) (s/starts-with dir "/") (not (s/contains dir ":"))
+       (not (s/contains dir "/../")) (not (s/ends-with dir "/.."))
+       (not (equal dir repo)) (not (s/starts-with dir (cat repo "/")))
+       (not (s/starts-with repo (cat dir "/")))))
+
+;; Usage line printed with every command-line error.
+(def- usage () -> str "usage: test-crypto-mutants.aln [--require-lean] [--jobs N] [--lean PATH]")
+
+;; Parse the optional flags, rejecting unknown, repeated, valueless and malformed ones. `--require-lean` asks for what
+;; this gate always does: it never skips when Lean is missing.
+(def- parse-cli ((args (list str)) (seen (list str)) (c Cli)) -> Cli
+  (if (null args) c
+    (let* ((flag (car args)) (rest (cdr args)) (val (if (pairp rest) (car rest) ""))
+           (bad (lambda ((why str)) (make-Cli 2 "" "" (cat "ERROR: " why " '" flag "' (" (usage) ")")))))
+      (cond
+        ((not (member flag (list "--require-lean" "--jobs" "--lean"))) (funcall bad "unknown argument"))
+        ((member flag seen) (funcall bad "repeated flag"))
+        ((equal flag "--require-lean") (parse-cli rest (cons flag seen) c))
+        ((or (equal val "") (s/starts-with val "-")) (funcall bad "missing value for"))
+        ((equal flag "--lean") (parse-cli (cdr rest) (cons flag seen) (make-Cli 0 (Cli-jobs c) val "")))
+        ((not (all-digits? val 0)) (funcall bad "non-numeric value for"))
+        (t (parse-cli (cdr rest) (cons flag seen) (make-Cli 0 val (Cli-lean c) "")))))))
+
+;; Parse a whole command line from the empty defaults.
+(def- cli ((args (list str))) -> Cli (parse-cli args nil (make-Cli 0 "" "" "")))
+
+;; Regression control for flag parsing: every malformed command line is a usage error, and valid flags are recorded.
+(def- cli-control () -> bool !try
+  (let ((good (cli (list "--lean" "/x/lean" "--require-lean" "--jobs" "3")))
+        (bad? (lambda ((args (list str))) (fx= (Cli-rc (cli args)) 2))))
+    (require-ok (and (fx= (Cli-rc (cli nil)) 0) (fx= (Cli-rc good) 0) (equal (Cli-jobs good) "3") (equal (Cli-lean good) "/x/lean")
+                     (funcall bad? (list "--bogus")) (funcall bad? (list "extra")) (funcall bad? (list "--jobs"))
+                     (funcall bad? (list "--jobs" "2x")) (funcall bad? (list "--lean" "")) (funcall bad? (list "--lean" "--jobs" "2"))
+                     (funcall bad? (list "--jobs" "2" "--jobs" "3")))
+      "command-line parsing")))
+
+;; Find the pinned Lean. An explicit `--lean`, or else a non-empty LEAN_BIN, is the only candidate: never fall back.
+(def- find-lean ((opt str)) -> (values bool str str) (!fs-ro !exec !try)
+  (vm/discover-lean (if (equal opt "") (sh/getenv-or "LEAN_BIN" "") opt) "4.36.0"))
+
+;; Require a well-formed command line, the pinned Lean toolchain, and an isolated temporary workspace.
+(def xa-cli-main () -> i64 (!io !fs !exec !actors !try)
+  (let ((c (cli (cdr (sys-argv)))))
+    (if (not (fx= (Cli-rc c) 0))
+      (progn (print-err (Cli-msg c)) (Cli-rc c))
+      (bind ((ok bool) (lean str) (msg str)) (find-lean (Cli-lean c))
+        (if (not ok)
+          (progn (print-err (cat "ERROR: Lean 4.36.0 required: " msg)) 1)
+          (let ((repo (sh/abs-path ".")) (run (make-LeanRun lean (mutant-jobs (Cli-jobs c)))))
+            (sh/with-temp-dir "crypto-mutants" (lambda ((dir str))
+              (if (safe-temp-dir? dir repo)
+                (run-suite repo dir run)
+                (progn (print-err (cat "ERROR: unsafe TMPDIR workspace: " dir)) 1))))))))))

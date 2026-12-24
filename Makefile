@@ -4690,11 +4690,16 @@ crypto-extract: build/alien-compiler build/alien build/alien-lean build/alien-ru
 verify-crypto-lean: build/alien-compiler build/alien build/alien-lean build/alien-run
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" build/alien-run --lib-dir lib tests/crypto/run_verify_crypto.aln --lean-only
 
+# Re-extract disposable production faults and check both the original proof and a concrete refutation.
+.PHONY: verify-crypto-mutants
+verify-crypto-mutants: build/alien-compiler build/alien build/alien-lean build/alien-run
+	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" build/alien-run --lib-dir lib bench/verify/crypto/test-crypto-mutants.aln
+
 # Canonical full cryptography CI gate (pure Alien driver tests/crypto/run_verify_crypto.aln):
 #   1. All bench/verify/crypto/*.lean files via `run_verify.aln --verify-acr-file` (0 sorry, 100% `#print axioms`)
 #      + hand-edited Field25519, ML-DSA, P-256, ChaCha20/GHASH and TLS/QUIC provenance negatives and live
 #      extraction drift checks (check-{mldsa,p256,crypto,aes-poly,chacha-ghash,tls-quic}-extraction.aln --check)
-#      (FAILS without lean).
+#      + live source mutation checks across all eleven extractions (FAILS without lean).
 #   2. `tests/run_pkg_test.aln crypto` (14 zero-cap compiles + crypto, scalar25519, ML-KEM, ML-DSA,
 #      HPKE/X-Wing, JWKS, P-256 fast path, crypto_safe, Wycheproof/ACVP, Wycheproof corpus, ACVP PQC KATs, SHA-256 and
 #      SHA-512 HW parity, linked dudect smoke across -O1/-O2/GC64K/AArch64).

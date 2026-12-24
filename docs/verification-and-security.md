@@ -563,7 +563,7 @@ Every detail below defines what a Lean 4 theorem over extracted Alien code **doe
   - **Extracted-to-model bridges:**
     - [`Field25519ExtractedProof.lean`](../bench/verify/crypto/Field25519ExtractedProof.lean) proves `fp-add`, `fp-sub`, `fp-mul`, `fp-square`, `fp-a24`, `fp-select`, `ct-eq-mask`, `fp-chain250`, and `fp-inv` ([`lib/crypto_field25519.aln`](../lib/crypto_field25519.aln)) equal [`Field25519Proofs.lean`](../bench/verify/crypto/Field25519Proofs.lean) modulo `2^255 - 19` for every `AValModel`.
     - [`Scalar25519ExtractedProof.lean`](../bench/verify/crypto/Scalar25519ExtractedProof.lean) proves `cond-add-l`, `sub-l-borrow`, and `muladd-inner` ([`lib/crypto_scalar25519.aln`](../lib/crypto_scalar25519.aln)) against [`Ed25519Proofs.lean`](../bench/verify/crypto/Ed25519Proofs.lean).
-    - [`MlKemNttExtractedProof.lean`](../bench/verify/crypto/MlKemNttExtractedProof.lean) proves `montgomery-reduce`, `barrett-reduce`, `fqmul`, `compress-d`, and `decompress-d` ([`lib/crypto_mlkem_ntt.aln`](../lib/crypto_mlkem_ntt.aln)) against [`MlKemProofs.lean`](../bench/verify/crypto/MlKemProofs.lean).
+    - [`MlKemNttExtractedProof.lean`](../bench/verify/crypto/MlKemNttExtractedProof.lean) binds `mlkem-q` to 3329 and proves `montgomery-reduce`, `barrett-reduce`, `fqmul`, `compress-d`, and `decompress-d` ([`lib/crypto_mlkem_ntt.aln`](../lib/crypto_mlkem_ntt.aln)) against [`MlKemProofs.lean`](../bench/verify/crypto/MlKemProofs.lean).
     - [`AesCtExtractedProof.lean`](../bench/verify/crypto/AesCtExtractedProof.lean) proves the bitsliced S-box, `xtime`, ShiftRows, and MixColumns ([`lib/crypto_aes_ct.aln`](../lib/crypto_aes_ct.aln)) against FIPS 197.
     - [`Poly1305ExtractedProof.lean`](../bench/verify/crypto/Poly1305ExtractedProof.lean) proves Poly1305 clamp, multiply-reduce, and freeze limbs ([`lib/crypto.aln`](../lib/crypto.aln)) exact modulo `2^130 - 5`.
   - **Parity scripts, counts & audit scope:**
@@ -577,7 +577,7 @@ Every detail below defines what a Lean 4 theorem over extracted Alien code **doe
       [`check-tls-sansio-extraction.aln`](../bench/verify/crypto/check-tls-sansio-extraction.aln), and
       [`check-noise-extraction.aln`](../bench/verify/crypto/check-noise-extraction.aln) verify standalone
       parity and fail on tampered bridges.
-    - The [crypto proof inventory](designs/crypto/crypto-audit-scope.md#4-lean-4-proof-inventory-extraction-vs-reference-model) covers `AlienPrelude.lean` + 31 crypto files (**1,339** crypto public / **1,684** total theorems; **1,446** deduplicated public with prelude), plus OpenSSL 3.5.9 / reference-oracle checks, CT-taint checks, and the machine-code leaf audit (see [Crypto Audit Scope](designs/crypto/crypto-audit-scope.md); not third-party audited or FIPS 140-3 validated).
+    - The [crypto proof inventory](designs/crypto/crypto-audit-scope.md#4-lean-4-proof-inventory-extraction-vs-reference-model) covers `AlienPrelude.lean` + 31 crypto files (**1,339** crypto public / **1,685** total theorems; **1,446** deduplicated public with prelude), plus OpenSSL 3.5.9 / reference-oracle checks, CT-taint checks, and the machine-code leaf audit (see [Crypto Audit Scope](designs/crypto/crypto-audit-scope.md); not third-party audited or FIPS 140-3 validated).
 - **ChaCha20, GHASH, Noise and QUIC/TLS models**:
   - [`ChaChaGhashExtractedProof.lean`](../bench/verify/crypto/ChaChaGhashExtractedProof.lean) proves the extracted ChaCha20 quarter round matches RFC 8439 (bijective on 32-bit words) and proves Karatsuba carry-less multiplication and polynomial reduction equal `GF(2^128)` multiplication modulo `x^128 + x^7 + x^2 + x + 1` in NIST bit order (`check-chacha-ghash-extraction.aln` supports `--check` and `--generate`).
   - [`TlsQuicKeyScheduleExtractedProof.lean`](../bench/verify/crypto/TlsQuicKeyScheduleExtractedProof.lean) proves extracted TLS suite widths, record sequence/limit guards, QUIC replay/header guards, nonce boundaries, and AEAD counter updates.
@@ -619,7 +619,7 @@ Every detail below defines what a Lean 4 theorem over extracted Alien code **doe
 
 ### Complete Lean 4 Verification Inventory
 
-Across `bench/verify/**/*.lean` (excluding negative refutation fixtures `*_neg_*.lean`), **408** Lean 4 proof files prove **15,210 public / 21,825 total deduplicated theorems** with **`0 sorry`** and **`0 axiom`** (shared `alien-lean` prelude theorems live once in [`bench/verify/AlienPrelude.lean`](../bench/verify/AlienPrelude.lean); totals include private helpers).
+Across `bench/verify/**/*.lean` (excluding negative refutation fixtures `*_neg_*.lean`), **408** Lean 4 proof files prove **15,210 public / 21,826 total deduplicated theorems** with **`0 sorry`** and **`0 axiom`** (shared `alien-lean` prelude theorems live once in [`bench/verify/AlienPrelude.lean`](../bench/verify/AlienPrelude.lean); totals include private helpers).
 
 `make check-lean-extraction` runs the fast zero-Lean parallel extraction-drift gate
 ([`bench/verify/check-lean-extraction.aln`](../bench/verify/check-lean-extraction.aln), `~5-10 s` across 139
@@ -745,7 +745,7 @@ promotion into `.github/workflows/multi-target.yml`).
   - **Directory / Files:** [`bench/verify/crypto/`](../bench/verify/crypto/) (`AesCt*`, `ChaChaGhash*`, `Ed25519Proofs`, `Field25519*`, `MlDsa*`, `MlKem*`, `Noise*`, `P256*`, `Poly1305*`, `QuicTlsStateProofs`, `Scalar25519*`, `SlhDsaProofs`, `TlsAndAsn1Proofs`, `TlsQuicKeySchedule*`, `TlsSansIo*`)
   - **Files:** 31
   - **Public Theorems:** 1,339
-  - **Total Theorems:** 1,684
+  - **Total Theorems:** 1,685
   - **Make Target / Notes:** `make verify-crypto` / `make verify-crypto-lean` (also run by `make verify`; imports `AlienPrelude.lean` for 1,446 deduplicated public theorems; breakdown in [Crypto Audit Scope](designs/crypto/crypto-audit-scope.md#4-lean-4-proof-inventory-extraction-vs-reference-model) and [Cryptography](cryptography.md))
 - **AlienWeb Safety:**
   - **Directory / Files:** [`bench/verify/web/`](../bench/verify/web/) ([`AlienWebSafety.lean`](../bench/verify/web/AlienWebSafety.lean), [`AlienWebWave6Safety.lean`](../bench/verify/web/AlienWebWave6Safety.lean), `AlienWebWave7Safety.lean`, `AlienWebWave75Safety.lean`, `AlienWebWave8Safety.lean`)
@@ -3666,7 +3666,7 @@ promotion into `.github/workflows/multi-target.yml`).
   - **Directory / Files:** `bench/verify/**/*.lean`
   - **Files:** **408**
   - **Public Theorems:** **15,210**
-  - **Total Theorems:** **21,825**
+  - **Total Theorems:** **21,826**
   - **Make Target / Notes:** **`0 sorry`, `0 axiom`**
 
 **Additional AlienWeb safety proofs:**

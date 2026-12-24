@@ -3607,6 +3607,15 @@
 
 ;; Core crypto, storage, codec, and typed-pilot verification module registry.
 (def rv-crypto-modules-core ()
+  (append (rv-modules-crypto-base)
+    (append (rv-modules-checked-codecs-a)
+      (append (rv-modules-checked-codecs-b)
+        (append (rv-modules-os-access)
+          (append (rv-modules-os-net-vault)
+            (append (rv-modules-os-typed-a) (rv-modules-os-typed-b))))))))
+
+;; Prelude, mobile contracts, core crypto, storage, media, touch, game, zstd, and swiss-map modules.
+(def rv-modules-crypto-base ()
   (list
     (vec "AlienPrelude" 'prelude "bench/verify/AlienPrelude.lean" nil nil)
     ;; Optional paired imports in mobile proofs must also pass the isolated --verify-acr-file gate.
@@ -3626,7 +3635,7 @@
          "lib/crypto_scalar25519.aln" "cond-add-l,sub-l-borrow,muladd-inner")
     (vec "Ed25519Proofs" 'proof "bench/verify/crypto/Ed25519Proofs.lean" nil nil)
     (vec "MlKemNttExtracted" 'extracted "bench/verify/crypto/MlKemNttExtracted.lean" "lib/crypto_mlkem_ntt.aln"
-         "montgomery-reduce,barrett-reduce,fqmul,compress-d,decompress-d")
+         "mlkem-q,montgomery-reduce,barrett-reduce,fqmul,compress-d,decompress-d")
     (vec "MlKemProofs" 'proof "bench/verify/crypto/MlKemProofs.lean" nil nil)
     (vec "AesCtExtracted" 'extracted "bench/verify/crypto/AesCtExtracted.lean" "lib/crypto_aes_ct.aln"
          "aes-ct-sub-word,shift-rows,rot-r1,rot-r2,mix-out,rcon-next")
@@ -3661,7 +3670,11 @@
     (vec "F32MathTypedExtracted" 'extracted-typed "bench/verify/typed_pilot/F32MathTypedExtracted.lean" "lib/f32_math.aln"
          "@manifest-slice:bench/verify/f32_math/f32_math_roots.txt#F32MathExtracted")
     (vec "SwissMapExtracted" 'extracted "bench/verify/swiss_map/SwissMapExtracted.lean" "lib/swiss_map.aln"
-         "@manifest:bench/verify/swiss_map/swiss_roots.txt")
+         "@manifest:bench/verify/swiss_map/swiss_roots.txt")))
+
+;; Checked wire/protocol/format codec extractions (WireChecked through TarChecked).
+(def rv-modules-checked-codecs-a ()
+  (list
     (vec "WireCheckedExtracted" 'extracted "bench/verify/wire_checked/WireCheckedExtracted.lean"
          "lib/wasm_checked.aln,lib/hpack_checked.aln"
          "@manifest:bench/verify/wire_checked/wire_roots.txt")
@@ -3724,7 +3737,11 @@
          "@manifest:bench/verify/png_checked/png_roots.txt")
     (vec "TarCheckedExtracted" 'extracted "bench/verify/tar_checked/TarCheckedExtracted.lean"
          "lib/tar_checked.aln"
-         "@manifest:bench/verify/tar_checked/tar_roots.txt")
+         "@manifest:bench/verify/tar_checked/tar_roots.txt")))
+
+;; Checked codec extractions (ZipChecked through NetPktChecked) plus ML-DSA, Privacy, and P-256 bridges.
+(def rv-modules-checked-codecs-b ()
+  (list
     (vec "ZipCheckedExtracted" 'extracted "bench/verify/zip_checked/ZipCheckedExtracted.lean"
          "lib/zip_checked.aln"
          "@manifest:bench/verify/zip_checked/zip_roots.txt")
@@ -3826,7 +3843,11 @@
                "  (def- sn-sub-n-if-ge " "  (def- sn-neg " "  (def- sn-add " "  (def- sn-mul " "  (def- sn-r2 "
                "  (def- sn-reduce " "  (def- divsteps " "  (def- fe-r3 "
                "  (def p256-fe-add " "  (def p256-fe-sub " "  (def p256-fe-neg " "  (def p256-fe-mul "
-               "  (def p256-fe-sqr " "  (def p256-fe-cond-sel " "  (def p256-scalar-add-n " "  (def p256-scalar-mul-n "))
+               "  (def p256-fe-sqr " "  (def p256-fe-cond-sel " "  (def p256-scalar-add-n " "  (def p256-scalar-mul-n "))))
+
+;; AlienOS access, boot, device, UI, and core networking extraction and safety proof modules.
+(def rv-modules-os-access ()
+  (list
     (vec "OsAccessExtracted" 'extracted "bench/verify/os/OsAccessExtracted.lean" "lib/os/access.aln"
          (rv-os-access-roots) (rv-os-access-heads))
     (vec "OsAccessSafety" 'proof "bench/verify/os/OsAccessSafety.lean" nil nil)
@@ -3901,7 +3922,11 @@
     (vec "OsNetH3Safety" 'proof "bench/verify/os/OsNetH3Safety.lean" nil nil)
     (vec "OsNetBrowserTabExtracted" 'extracted "bench/verify/os/OsNetBrowserTabExtracted.lean"
          "lib/browser/net_tab_access.aln" (rv-os-net-browser-tab-access-roots))
-    (vec "OsNetBrowserTabSafety" 'proof "bench/verify/os/OsNetBrowserTabSafety.lean" nil nil)
+    (vec "OsNetBrowserTabSafety" 'proof "bench/verify/os/OsNetBrowserTabSafety.lean" nil nil)))
+
+;; AlienOS network hardening, wireless state machines, vault, and whole-system proof modules.
+(def rv-modules-os-net-vault ()
+  (list
     (vec "OsNetHardeningExtracted" 'extracted "bench/verify/os_net_extract/OsNetHardeningExtracted.lean"
          "lib/os/net_quic_reasm.aln,lib/os/net_h2.aln,lib/os/net_tcp_srv.aln,lib/os/net_tcp_srv_access.aln"
          (cat "quic-reasm-max-segs,os-net-quic-compute-pto-from-rtt,"
@@ -3978,7 +4003,11 @@
     (vec "OsWholeSystemSafetyV3" 'proof "bench/verify/whole_v3/OsWholeSystemSafetyV3.lean" nil nil)
     (vec "OsWholeSystemSafetyV4" 'proof "bench/verify/whole_v4/OsWholeSystemSafetyV4.lean" nil nil)
     (vec "OsFsFlashJournalSafety" 'proof "bench/verify/os/OsFsFlashJournalSafety.lean" nil nil)
-    (vec "AlienOSModel" 'proof "bench/verify/os/AlienOSModel.lean" nil nil)
+    (vec "AlienOSModel" 'proof "bench/verify/os/AlienOSModel.lean" nil nil)))
+
+;; AlienOS typed kernel, spec, flash journal, filesystem wire, and boot/keystore extracted suites.
+(def rv-modules-os-typed-a ()
+  (list
     (vec "OsRefKernelTypedExtracted" 'extracted-typed "bench/verify/os/typed_extract/OsRefKernelTypedExtracted.lean"
          "lib/os/sys.aln,lib/os/vfs.aln"
          (cat "os-right-r,os-right-w,os-right-x,os-right-s,os-right-v,os-right-g,os-right-k,os-right-i,"
@@ -4078,7 +4107,11 @@
                                  "os-vlt-sm-store-mut-allow" "os-vlt-sm-store-next-status"
                                  "os-vlt-sm-passkey-next-sc"
                                  "os-vlt-sm-lock-next-state" "os-vlt-sm-lock-next-ep")))))
-    (vec "OsBootKeystoreTypedProofs" 'proof "bench/verify/os/typed_extract/OsBootKeystoreTypedProofs.lean" nil nil)
+    (vec "OsBootKeystoreTypedProofs" 'proof "bench/verify/os/typed_extract/OsBootKeystoreTypedProofs.lean" nil nil)))
+
+;; AlienOS typed IPC/net hardening, interlock embedded kit, and x86/MIR translation validation modules.
+(def rv-modules-os-typed-b ()
+  (list
     (vec "OsIpcCapTypedExtracted" 'extracted-typed "bench/verify/os/typed_extract/OsIpcCapTypedExtracted.lean"
          "lib/os/access.aln,lib/os/ref_ipc.aln"
          (cat "acc-max-id,acc-max-derive-depth,acc-max-dom-slots,"
@@ -14285,7 +14318,7 @@
       (t (cons 'ok nil)))))
 
 ;; Check one registered extraction without invoking Lean or maintaining a second copy of its source manifest.
-(def rv-run-crypto-extraction-check (root mod) (!io !fs !exec !try)
+(def rv-run-crypto-extraction-check (root mod emit) (!io !fs !exec !try)
   (let ((entry (rv-crypto-module-entry mod)))
     (cond
       ((null root) (progn (print-err "ERROR: could not locate the Alien repository root") 1))
@@ -14297,11 +14330,28 @@
               (r (cond
                    ((not (car rd)) (cons 'err (cdr rd)))
                    ((null work) (cons 'err "failed to create a temporary directory"))
+                   (emit (rv-crypto-regen root entry work))
                    (t (rv-crypto-regen-check root entry (cdr rd) work)))))
          (if (not (null work)) (sh/rm-rf work) nil)
          (if (eq (car r) 'ok)
-           (progn (print (cat "[PASS] " mod " matches a fresh alien-lean extraction")) 0)
+           (progn (if emit (write-stdout (cdr r)) (print (cat "[PASS] " mod " matches a fresh alien-lean extraction"))) 0)
            (progn (print-err (cat "[FAIL] " mod ": " (cdr r))) 1)))))))
+
+;; Emit mod|sources|roots lines for every registered bench/verify/crypto extracted module without writing files.
+(def- rv-describe-crypto-loop ((entries (list any))) -> i64 !io
+  (if (null entries)
+    0
+    (let ((e (car entries)))
+      (if (and (eq (at e 1) 'extracted) (s/starts-with (at e 2) "bench/verify/crypto/"))
+        (print (cat (at e 0) "|" (at e 3) "|" (at e 4)))
+        nil)
+      (rv-describe-crypto-loop (cdr entries)))))
+
+;; Print the live crypto extracted module manifest (mod|sources|roots) from the authoritative registry.
+(def rv-run-describe-crypto-extractions (root) (!io)
+  (if (null root)
+    (progn (print-err "ERROR: could not locate the Alien repository root") 1)
+    (rv-describe-crypto-loop (rv-crypto-modules))))
 
 ;; Rewrites registered 'extracted/'prelude bridge modules selected by pfx (or all non-os/non-media/non-db modules when pfx is "").
 (def rv-run-extract-prefix (root entries pfx) (!io !fs !exec !try)
@@ -14759,13 +14809,14 @@
          (other-mode
           (or (not (null (get opts "audit-lean-file"))) (not (null (get opts "scan-lean-file")))
               (not (null (get opts "verify-acr-file"))) (not (null (get opts "check-crypto-extraction")))
+              (not (null (get opts "emit-crypto-extraction"))) (get opts "describe-crypto-extractions")
               (not (null (get opts "lean"))) (not (null (get opts "lean-selftest-log")))
               (not (null (get opts "ir-verify-log"))) (get opts "summary-selftest")
               (get opts "gen-w7-vectors") (get opts "gen-w8-vectors") (get opts "check")
               (get opts "crypto-extract") (get opts "alienfs-extract") (get opts "alienhal-extract")
-              (get opts "media-extract") (get opts "db-extract") (get opts "zstd-extract")
-              (get opts "touch-extract") (get opts "touch-kit-extract") (get opts "game-extract")
-              (get opts "typed-pilot-extract") (get opts "alien-s-extract"))))
+              (get opts "media-extract") (get opts "db-extract") (get opts "db-mobile-extract")
+              (get opts "zstd-extract") (get opts "touch-extract") (get opts "touch-kit-extract")
+              (get opts "game-extract") (get opts "typed-pilot-extract") (get opts "alien-s-extract"))))
     (cond
       ((and (not (null pc)) (fx= (len pc) 0)) "ERROR: --provenance-check requires a non-empty file path")
       ((and (not (null pr)) (fx= (len pr) 0)) "ERROR: --provenance-ratchet requires a non-empty git base ref")
@@ -14773,6 +14824,53 @@
       ((and (not (null hd)) (null pr)) "ERROR: --head may only be used with --provenance-ratchet")
       ((fx> pcnt 1) "ERROR: --provenance-check, --provenance-audit, --provenance-ratchet, and --provenance-selftest are mutually exclusive")
       ((and (fx= pcnt 1) other-mode) "ERROR: --provenance-* flags cannot be combined with other mode flags")
+      (t nil))))
+
+;; Count exact occurrences of a long flag token (`--name` or `--name=...`) in raw argv.
+(def- rv-count-long-flag ((args (list str)) (name str) (acc i64)) -> i64
+  (if (null args)
+    acc
+    (let ((a (car args)) (exact (cat "--" name)) (pfx (cat "--" name "=")))
+      (if (equal a "--")
+        acc
+        (rv-count-long-flag (cdr args) name
+          (if (or (equal a exact) (s/starts-with a pfx)) (fx+ acc 1) acc))))))
+
+;; Validate single-target crypto extraction flags: forbid duplicates, empty module names, and cross-mode mixing.
+(def- rv-validate-crypto-extract-opts ((args (list str)) (opts (map str any))) -> (? str)
+  (let* ((chk (get opts "check-crypto-extraction"))
+         (emit (get opts "emit-crypto-extraction"))
+         (desc (get opts "describe-crypto-extractions"))
+         (ccnt (fx+ (if (not (null chk)) 1 0) (fx+ (if (not (null emit)) 1 0) (if desc 1 0))))
+         (other-mode
+          (or (not (null (get opts "audit-lean-file"))) (not (null (get opts "scan-lean-file")))
+              (not (null (get opts "verify-acr-file"))) (not (null (get opts "lean")))
+              (not (null (get opts "lean-selftest-log"))) (not (null (get opts "ir-verify-log")))
+              (not (null (get opts "provenance-check"))) (get opts "provenance-audit")
+              (not (null (get opts "provenance-ratchet"))) (not (null (get opts "head")))
+              (get opts "provenance-selftest") (get opts "summary-selftest")
+              (get opts "gen-w7-vectors") (get opts "gen-w8-vectors") (get opts "check")
+              (get opts "crypto-extract") (get opts "alienfs-extract") (get opts "alienhal-extract")
+              (get opts "media-extract") (get opts "db-extract") (get opts "db-mobile-extract")
+              (get opts "zstd-extract") (get opts "touch-extract") (get opts "touch-kit-extract")
+              (get opts "game-extract") (get opts "typed-pilot-extract") (get opts "alien-s-extract"))))
+    (cond
+      ((or (fx> (rv-count-long-flag args "check-crypto-extraction" 0) 1)
+           (and (not (null chk)) (not (null (cdr chk)))))
+       "ERROR: --check-crypto-extraction may only be specified once")
+      ((or (fx> (rv-count-long-flag args "emit-crypto-extraction" 0) 1)
+           (and (not (null emit)) (not (null (cdr emit)))))
+       "ERROR: --emit-crypto-extraction may only be specified once")
+      ((fx> (rv-count-long-flag args "describe-crypto-extractions" 0) 1)
+       "ERROR: --describe-crypto-extractions may only be specified once")
+      ((and (not (null chk)) (fx= (len (car chk)) 0))
+       "ERROR: --check-crypto-extraction requires a non-empty module name")
+      ((and (not (null emit)) (fx= (len (car emit)) 0))
+       "ERROR: --emit-crypto-extraction requires a non-empty module name")
+      ((fx> ccnt 1)
+       "ERROR: --check-crypto-extraction, --emit-crypto-extraction, and --describe-crypto-extractions are mutually exclusive")
+      ((and (fx= ccnt 1) other-mode)
+       "ERROR: --check-crypto-extraction, --emit-crypto-extraction, and --describe-crypto-extractions cannot be combined with other mode flags")
       (t nil))))
 
 ;; Dispatch single-mode verification and extraction commands out of xa-cli-main.
@@ -14793,7 +14891,10 @@
       ((get opts "gen-w7-vectors") (rv-run-gen-w7-vectors root (get opts "check")))
       ((get opts "gen-w8-vectors") (rv-run-gen-w8-vectors root (get opts "check")))
       ((not (null (get opts "check-crypto-extraction")))
-       (rv-run-crypto-extraction-check root (get opts "check-crypto-extraction")))
+       (rv-run-crypto-extraction-check root (car (get opts "check-crypto-extraction")) nil))
+      ((not (null (get opts "emit-crypto-extraction")))
+       (rv-run-crypto-extraction-check root (car (get opts "emit-crypto-extraction")) t))
+      ((get opts "describe-crypto-extractions") (rv-run-describe-crypto-extractions root))
       ((get opts "crypto-extract") (rv-run-extract-prefix root (rv-crypto-modules) ""))
       ((get opts "alienfs-extract") (rv-run-extract-prefix root (rv-crypto-modules) "bench/verify/os/"))
       ((get opts "alienhal-extract") (rv-run-extract-prefix root (rv-crypto-modules) "bench/verify/os/OsDev"))
@@ -14819,6 +14920,8 @@
                          (not (null (get opts "provenance-check")))
                          (not (null (get opts "provenance-ratchet")))
                          (not (null (get opts "check-crypto-extraction")))
+                         (not (null (get opts "emit-crypto-extraction")))
+                         (get opts "describe-crypto-extractions")
                          (not (null acr-file)) (not (null audit-file)) (not (null scan-file)))))
     (cond
       ((null active-ext) nil)
@@ -14863,12 +14966,163 @@
     (list "gen-w7-vectors" 'flag nil nil "Regenerate the marked W7 vector section in bench/verify/web/AlienWebWave7Safety.lean from tests/web/w7_vectors.sexp")
     (list "gen-w8-vectors" 'flag nil nil "Regenerate the marked W8 vector section in bench/verify/web/AlienWebWave8Safety.lean from tests/web/w8_vectors.sexp")
     (list "check" 'flag nil nil "Verify generated output without modifying files (used with --gen-w7-vectors / --gen-w8-vectors)")
-    (list "check-crypto-extraction" 'str nil nil "Check one registered crypto bridge module against a fresh extraction, without Lean")
+    (list "check-crypto-extraction" 'multi-str nil nil "Check one registered crypto bridge module against a fresh extraction, without Lean")
+    (list "emit-crypto-extraction" 'multi-str nil nil "Write one fresh registered extraction to stdout without updating the checkout")
+    (list "describe-crypto-extractions" 'flag nil nil "Print mod|sources|roots for every registered bench/verify/crypto extracted module")
     (list "lean" 'str nil nil "Lean 4 binary for --verify-acr-file and the full run (default: the first lean sh/find-lean locates)")
     (list "lean-selftest-log" 'str nil nil "Reuse a verified alien-lean --self-test log file")
     (list "ir-verify-log" 'str nil nil "Reuse a verified alien-ir-verify --self-test log file")))
 
-;; Main CLI entrypoint for run_verify.aln: parses flags, runs --summary-selftest or full Workload 5 verification.
+;; Validate parsed CLI options before any dispatch or filesystem write; returns nil or an exit-2 error message.
+(def- rv-validate-cli-opts ((args (list str)) (opts (map str any))) -> (? str) (!fs-ro !exec)
+  (let* ((lean-st-log (get opts "lean-selftest-log"))
+         (audit-file (get opts "audit-lean-file"))
+         (scan-file (get opts "scan-lean-file"))
+         (acr-file (get opts "verify-acr-file"))
+         (lean-opt (get opts "lean"))
+         (ir-ver-log (get opts "ir-verify-log"))
+         (prov-err (rv-validate-provenance-opts opts))
+         (crypto-err (rv-validate-crypto-extract-opts args opts))
+         (ext-conflict (rv-extract-mode-conflict opts audit-file scan-file acr-file)))
+    (cond
+      ((and (not (null lean-st-log)) (fx= (len lean-st-log) 0))
+       "ERROR: --lean-selftest-log requires a non-empty file path")
+      ((and (not (null ir-ver-log)) (fx= (len ir-ver-log) 0))
+       "ERROR: --ir-verify-log requires a non-empty file path")
+      ((and (not (null audit-file)) (fx= (len audit-file) 0))
+       "ERROR: --audit-lean-file requires a non-empty file path")
+      ((and (not (null scan-file)) (fx= (len scan-file) 0))
+       "ERROR: --scan-lean-file requires a non-empty file path")
+      ((and (not (null acr-file)) (fx= (len acr-file) 0))
+       "ERROR: --verify-acr-file requires a non-empty file path")
+      ((not (null prov-err)) prov-err)
+      ((not (null crypto-err)) crypto-err)
+      ((and (not (null lean-opt)) (not (s/starts-with lean-opt "/")))
+       (cat "ERROR: --lean needs an absolute path, got '" lean-opt "'"))
+      ((and (not (null lean-opt)) (not (sh/safe-exe-p lean-opt)))
+       (cat "ERROR: --lean '" lean-opt "' is not an executable file passing the ownership and "
+            "permission checks of sh/find-lean"))
+      ((not (null ext-conflict))
+       (cat "ERROR: --" ext-conflict " cannot be combined with other mode flags"))
+      (t nil))))
+
+;; True when any single-mode verification, provenance, or extraction flag is active in opts.
+(def- rv-single-mode-p ((opts (map str any))) -> bool
+  (or (not (null (get opts "audit-lean-file"))) (not (null (get opts "scan-lean-file")))
+      (not (null (get opts "verify-acr-file"))) (get opts "gen-w7-vectors") (get opts "gen-w8-vectors")
+      (not (null (get opts "check-crypto-extraction"))) (not (null (get opts "emit-crypto-extraction")))
+      (get opts "describe-crypto-extractions") (get opts "alien-s-extract")
+      (not (null (get opts "provenance-check"))) (get opts "provenance-audit")
+      (not (null (get opts "provenance-ratchet"))) (get opts "provenance-selftest")
+      (get opts "crypto-extract") (get opts "alienfs-extract") (get opts "alienhal-extract")
+      (get opts "media-extract") (get opts "db-extract") (get opts "db-mobile-extract")
+      (get opts "zstd-extract") (get opts "touch-extract") (get opts "touch-kit-extract")
+      (get opts "game-extract") (get opts "typed-pilot-extract")))
+
+;; Execute the partial (no-Lean) Workload 5 verification path after preflight checks succeed.
+(def- rv-run-partial-cli ((verify-dir str) (tmp-dir str) (compiler str) (alien-lean str)
+                          (alien-opt str) (alien-ir-verify str) (verify-jobs i64)
+                          (step-timeout i64) (lean-st-log (? str)) (ir-ver-log (? str))
+                          (pre-skips (list str))) -> i64 (!io !fs !exec !actors !try)
+  (let* ((vt-elf (sh/path-join tmp-dir "verif_targets.elf"))
+         (vt-spec (vec "vtc"
+                       (list compiler "--call" "xa-compile-air-m4b-elf-packed"
+                             "--aln-file-arg" (sh/path-join verify-dir "verif_targets.aln")
+                             "--out-elf" vt-elf)
+                       nil nil step-timeout))
+         (st-argv (list alien-lean "--self-test" "--jobs" (str verify-jobs)))
+         (s23-specs (if (null lean-st-log)
+                      (list vt-spec (vec "selftest" st-argv nil nil step-timeout))
+                      (list vt-spec)))
+         (s23-res (rv-index-par-results (sh/run-parallel 2 s23-specs) (map)))
+         (vtc-r (get s23-res "vtc"))
+         (st-r (if (null lean-st-log) (get s23-res "selftest") nil)))
+    (progn
+      (print "")
+      (print "--- Step 2: Run build/alien-lean --self-test ---")
+      (if (not (null lean-st-log))
+        (print "[OK] Reused verified alien-lean --self-test output")
+        (progn (rv-write-stdout (at st-r 2)) (rv-write-stderr (at st-r 3))))
+      (if (and (null lean-st-log) (not (fx= (at st-r 1) 0)))
+        (progn (sh/rm-rf tmp-dir) (at st-r 1))
+        (progn
+          (print "")
+          (print "--- Step 3: Verify verif_targets.aln compiles cleanly & Extract Lean 4 ---")
+          (if (not (fx= (at vtc-r 1) 0))
+            (progn (rv-write-stderr (cat (at vtc-r 2) (at vtc-r 3))) (sh/rm-rf tmp-dir) (at vtc-r 1))
+            (progn
+              (print "[OK] bench/verify/verif_targets.aln passed native pure-by-default compilation")
+              (rv-run-partial-branch tmp-dir alien-opt alien-ir-verify ir-ver-log pre-skips))))))))
+
+;; Run the full Workload 5 Formal Verifiability benchmark pipeline (preflight, tools, full or partial branch).
+(def- rv-run-full-cli ((self-exe str) (lean-opt (? str)) (lean-st-log (? str)) (ir-ver-log (? str)))
+    -> i64 (!io !fs !exec !actors !try)
+  (let* ((env-map (sh/getenv-many (list "HOME" "PATH" "LEAN_PATH" "VERIFY_JOBS" "VERIFY_STEP_TIMEOUT" "UPDATE_BENCH_DOCS" "ALIEN_ROOT" "ALIEN_SCRIPT_PATH")))
+         (root (rv-detect-repo-root self-exe env-map)))
+    (if (null root)
+      (progn (print-err "ERROR: could not locate Alien repository root (missing bench/verify/verif_targets.aln)") 1)
+      (let* ((verify-dir (sh/path-join root "bench/verify"))
+             (compiler (sh/path-join root "build/alien-compiler"))
+             (alien-lean (sh/path-join root "build/alien-lean"))
+             (alien-opt (sh/path-join root "build/alien-opt"))
+             (alien-ir-verify (sh/path-join root "build/alien-ir-verify"))
+             (alien-run (sh/path-join root "build/alien-run"))
+             (cpus (sh/nproc))
+             (verify-jobs (rv-detect-verify-jobs env-map cpus))
+             (step-timeout (rv-detect-step-timeout env-map))
+             (lean-bin (if (null lean-opt) (sh/find-lean) lean-opt))
+             (lean-ver (if (null lean-bin)
+                         ""
+                         (let* ((vr (sh/exec-cmd (list lean-bin "--version") ""))
+                                (vlines (s/split-lines (at vr 1))))
+                           (if (and (fx= (at vr 0) 0) (not (null vlines))) (car vlines) ""))))
+             (full-p (not (null lean-bin)))
+             (pre-skips (if full-p
+                          nil
+                          (list "[SKIP] Lean 4 proof stages (extraction kernel checks, security suites, live bridges): lean not found"))))
+        (progn
+          (print "=== Alien Workload 5: Formal Verifiability Benchmark ===")
+          (print "--- dependency preflight ---")
+          (if full-p
+            (print (cat "  lean: " lean-bin " (" lean-ver ")"))
+            (progn
+              (print "  lean: MISSING")
+              (print "[SKIP] Lean 4 proof stages (extraction kernel checks, security suites, live bridges): lean not found")))
+          (print "--- end preflight ---")
+          (print "")
+          (print "--- Step 1: Check native compiler and verification tools ---")
+          (let ((miss-tool (rv-first-missing-tool (list compiler alien-lean alien-opt alien-ir-verify alien-run))))
+            (if (not (null miss-tool))
+              (progn (print-err (cat "ERROR: " miss-tool " is missing. Run make all first.")) 1)
+              (let ((tmp-dir (sh/mktemp-dir "alien_verify_run")))
+                (if (null tmp-dir)
+                  (progn (print-err "ERROR: failed to create temporary directory") 1)
+                  (let* ((reused-st (if (null lean-st-log) nil (rv-validate-lean-selftest-log lean-st-log)))
+                         (ir-pre-ok (if (null ir-ver-log) (cons t "") (rv-validate-ir-verify-log ir-ver-log))))
+                    (cond
+                      ((and (not (null lean-st-log)) (not (car reused-st)))
+                       (progn (print-err (cdr reused-st)) (sh/rm-rf tmp-dir) 1))
+                      ((not (car ir-pre-ok))
+                       (progn (print-err (cdr ir-pre-ok)) (sh/rm-rf tmp-dir) 1))
+                      (full-p
+                       (let ((pipe-r (rv-run-full-pipeline root verify-dir tmp-dir
+                                       (vec compiler alien-lean alien-opt alien-ir-verify alien-run)
+                                       lean-bin lean-ver cpus verify-jobs step-timeout lean-st-log reused-st ir-ver-log env-map)))
+                         (cond
+                           ((eq (car pipe-r) 'err-rc) (progn (sh/rm-rf tmp-dir) (cdr pipe-r)))
+                           ((not (eq (car pipe-r) 'ok))
+                            (progn (print-err (cdr pipe-r)) (sh/rm-rf tmp-dir) 1))
+                           (t
+                            (let* ((skips-path (sh/path-join tmp-dir "skips.log"))
+                                   (all-skips (append pre-skips (cdr pipe-r)))
+                                   (_ (rv-write-skips-file skips-path all-skips))
+                                   (hl (rv-final-headline "COMPLETE" skips-path)))
+                              (progn (print (cdr hl)) (sh/rm-rf tmp-dir) (car hl)))))))
+                      (t
+                       (rv-run-partial-cli verify-dir tmp-dir compiler alien-lean alien-opt alien-ir-verify
+                         verify-jobs step-timeout lean-st-log ir-ver-log pre-skips)))))))))))))
+
+;; Main CLI entrypoint for run_verify.aln: parses flags, validates mutual exclusion, and dispatches modes.
 (def xa-cli-main () (!io !fs !exec !actors !try)
   (let* ((argv-all (sys-argv))
          (self-exe (car argv-all))
@@ -14892,154 +15146,12 @@
          2))
       (t
        (let* ((opts (cdr parsed))
-              (lean-st-log (get opts "lean-selftest-log"))
-              (audit-file (get opts "audit-lean-file"))
-              (scan-file (get opts "scan-lean-file"))
-              (acr-file (get opts "verify-acr-file"))
-              (lean-opt (get opts "lean"))
-              (ir-ver-log (get opts "ir-verify-log"))
-              (ext-conflict (rv-extract-mode-conflict opts audit-file scan-file acr-file)))
+              (err (rv-validate-cli-opts args opts)))
          (cond
-           ((and (not (null lean-st-log)) (fx= (len lean-st-log) 0))
-            (progn (print-err "ERROR: --lean-selftest-log requires a non-empty file path") 2))
-           ((and (not (null ir-ver-log)) (fx= (len ir-ver-log) 0))
-            (progn (print-err "ERROR: --ir-verify-log requires a non-empty file path") 2))
-           ((and (not (null audit-file)) (fx= (len audit-file) 0))
-            (progn (print-err "ERROR: --audit-lean-file requires a non-empty file path") 2))
-           ((and (not (null scan-file)) (fx= (len scan-file) 0))
-            (progn (print-err "ERROR: --scan-lean-file requires a non-empty file path") 2))
-           ((and (not (null acr-file)) (fx= (len acr-file) 0))
-            (progn (print-err "ERROR: --verify-acr-file requires a non-empty file path") 2))
-           ((not (null (rv-validate-provenance-opts opts)))
-            (progn (print-err (rv-validate-provenance-opts opts)) 2))
-           ((and (not (null lean-opt)) (not (s/starts-with lean-opt "/")))
-            (progn (print-err (cat "ERROR: --lean needs an absolute path, got '" lean-opt "'")) 2))
-           ((and (not (null lean-opt)) (not (sh/safe-exe-p lean-opt)))
-            (progn (print-err (cat "ERROR: --lean '" lean-opt "' is not an executable file passing the ownership and "
-                                   "permission checks of sh/find-lean")) 2))
-           ((not (null ext-conflict))
-            (progn (print-err (cat "ERROR: --" ext-conflict " cannot be combined with other mode flags")) 2))
-           ((or (not (null audit-file)) (not (null scan-file)) (get opts "gen-w7-vectors") (get opts "gen-w8-vectors")
-                (not (null (get opts "check-crypto-extraction"))) (get opts "alien-s-extract")
-                (not (null (get opts "provenance-check"))) (get opts "provenance-audit")
-                (not (null (get opts "provenance-ratchet"))) (get opts "provenance-selftest")
-                (get opts "crypto-extract") (get opts "alienfs-extract") (get opts "alienhal-extract")
-                (get opts "media-extract") (get opts "db-extract") (get opts "db-mobile-extract") (get opts "zstd-extract") (get opts "touch-extract") (get opts "touch-kit-extract") (get opts "game-extract") (get opts "typed-pilot-extract")
-                (not (null acr-file)))
-            (rv-dispatch-single-mode self-exe opts audit-file scan-file acr-file lean-opt))
-           ((get opts "summary-selftest")
-            (rv-run-summary-selftest self-exe))
-           (t
-            (let* ((env-map (sh/getenv-many (list "HOME" "PATH" "LEAN_PATH" "VERIFY_JOBS" "VERIFY_STEP_TIMEOUT" "UPDATE_BENCH_DOCS" "ALIEN_ROOT" "ALIEN_SCRIPT_PATH")))
-                   (root (rv-detect-repo-root self-exe env-map)))
-              (if (null root)
-                (progn (print-err "ERROR: could not locate Alien repository root (missing bench/verify/verif_targets.aln)") 1)
-                (let* ((verify-dir (sh/path-join root "bench/verify"))
-                       (compiler (sh/path-join root "build/alien-compiler"))
-                       (alien-lean (sh/path-join root "build/alien-lean"))
-                       (alien-opt (sh/path-join root "build/alien-opt"))
-                       (alien-ir-verify (sh/path-join root "build/alien-ir-verify"))
-                       (alien-run (sh/path-join root "build/alien-run"))
-                       (cpus (sh/nproc))
-                       (verify-jobs (rv-detect-verify-jobs env-map cpus))
-                       (step-timeout (rv-detect-step-timeout env-map))
-                       (lean-bin (if (null lean-opt) (sh/find-lean) lean-opt))
-                       (lean-ver (if (null lean-bin)
-                                   ""
-                                   (let* ((vr (sh/exec-cmd (list lean-bin "--version") ""))
-                                          (vlines (s/split-lines (at vr 1))))
-                                     (if (and (fx= (at vr 0) 0) (not (null vlines))) (car vlines) ""))))
-                       (full-p (not (null lean-bin)))
-                       (pre-skips (if full-p
-                                    nil
-                                    (list "[SKIP] Lean 4 proof stages (extraction kernel checks, security suites, live bridges): lean not found"))))
-                  (progn
-                    (print "=== Alien Workload 5: Formal Verifiability Benchmark ===")
-                    (print "--- dependency preflight ---")
-                    (if full-p
-                      (print (cat "  lean: " lean-bin " (" lean-ver ")"))
-                      (progn
-                        (print "  lean: MISSING")
-                        (print "[SKIP] Lean 4 proof stages (extraction kernel checks, security suites, live bridges): lean not found")))
-                    (print "--- end preflight ---")
-                    (print "")
-                    (print "--- Step 1: Check native compiler and verification tools ---")
-                    (let ((miss-tool (rv-first-missing-tool (list compiler alien-lean alien-opt alien-ir-verify alien-run))))
-                      (if (not (null miss-tool))
-                        (progn (print-err (cat "ERROR: " miss-tool " is missing. Run make all first.")) 1)
-                        (let ((tmp-dir (sh/mktemp-dir "alien_verify_run")))
-                          (if (null tmp-dir)
-                            (progn (print-err "ERROR: failed to create temporary directory") 1)
-                            (let* ((reused-st (if (null lean-st-log)
-                                                nil
-                                                (rv-validate-lean-selftest-log lean-st-log)))
-                                   (ir-pre-ok (if (null ir-ver-log)
-                                                (cons t "")
-                                                (rv-validate-ir-verify-log ir-ver-log))))
-                              (cond
-                                ((and (not (null lean-st-log)) (not (car reused-st)))
-                                 (progn
-                                   (print-err (cdr reused-st))
-                                   (sh/rm-rf tmp-dir)
-                                   1))
-                                ((not (car ir-pre-ok))
-                                 (progn
-                                   (print-err (cdr ir-pre-ok))
-                                   (sh/rm-rf tmp-dir)
-                                   1))
-                                (full-p
-                                 (let ((pipe-r (rv-run-full-pipeline root verify-dir tmp-dir
-                                                 (vec compiler alien-lean alien-opt alien-ir-verify alien-run)
-                                                 lean-bin lean-ver cpus verify-jobs step-timeout lean-st-log reused-st ir-ver-log env-map)))
-                                   (cond
-                                     ((eq (car pipe-r) 'err-rc)
-                                      (progn (sh/rm-rf tmp-dir) (cdr pipe-r)))
-                                     ((not (eq (car pipe-r) 'ok))
-                                      (progn
-                                        (print-err (cdr pipe-r))
-                                        (sh/rm-rf tmp-dir)
-                                        1))
-                                     (t
-                                      (let* ((skips-path (sh/path-join tmp-dir "skips.log"))
-                                             (all-skips (append pre-skips (cdr pipe-r)))
-                                             (_ (rv-write-skips-file skips-path all-skips))
-                                             (hl (rv-final-headline "COMPLETE" skips-path)))
-                                        (progn
-                                          (print (cdr hl))
-                                          (sh/rm-rf tmp-dir)
-                                          (car hl)))))))
-                                (t
-                                 (let* ((vt-elf (sh/path-join tmp-dir "verif_targets.elf"))
-                                        (vt-spec (vec "vtc"
-                                                      (list compiler "--call" "xa-compile-air-m4b-elf-packed"
-                                                            "--aln-file-arg" (sh/path-join verify-dir "verif_targets.aln")
-                                                            "--out-elf" vt-elf)
-                                                      nil nil step-timeout))
-                                        (st-argv (list alien-lean "--self-test" "--jobs" (str verify-jobs)))
-                                        (s23-specs (if (null lean-st-log)
-                                                     (list vt-spec (vec "selftest" st-argv nil nil step-timeout))
-                                                     (list vt-spec)))
-                                        (s23-res (rv-index-par-results (sh/run-parallel 2 s23-specs) (map)))
-                                        (vtc-r (get s23-res "vtc"))
-                                        (st-r (if (null lean-st-log) (get s23-res "selftest") nil)))
-                                   (progn
-                                     (print "")
-                                     (print "--- Step 2: Run build/alien-lean --self-test ---")
-                                     (if (not (null lean-st-log))
-                                       (print "[OK] Reused verified alien-lean --self-test output")
-                                       (progn
-                                         (rv-write-stdout (at st-r 2))
-                                         (rv-write-stderr (at st-r 3))))
-                                     (if (and (null lean-st-log) (not (fx= (at st-r 1) 0)))
-                                       (progn (sh/rm-rf tmp-dir) (at st-r 1))
-                                       (progn
-                                         (print "")
-                                         (print "--- Step 3: Verify verif_targets.aln compiles cleanly & Extract Lean 4 ---")
-                                         (if (not (fx= (at vtc-r 1) 0))
-                                           (progn
-                                             (rv-write-stderr (cat (at vtc-r 2) (at vtc-r 3)))
-                                             (sh/rm-rf tmp-dir)
-                                             (at vtc-r 1))
-                                           (progn
-                                             (print "[OK] bench/verify/verif_targets.aln passed native pure-by-default compilation")
-                                             (rv-run-partial-branch tmp-dir alien-opt alien-ir-verify ir-ver-log pre-skips)))))))))))))))))))))))))
+           ((not (null err)) (progn (print-err err) 2))
+           ((rv-single-mode-p opts)
+            (rv-dispatch-single-mode self-exe opts (get opts "audit-lean-file")
+              (get opts "scan-lean-file") (get opts "verify-acr-file") (get opts "lean")))
+           ((get opts "summary-selftest") (rv-run-summary-selftest self-exe))
+           (t (rv-run-full-cli self-exe (get opts "lean") (get opts "lean-selftest-log")
+                (get opts "ir-verify-log")))))))))

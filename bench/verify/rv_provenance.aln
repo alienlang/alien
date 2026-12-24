@@ -510,6 +510,13 @@
     (list 'rv-alien-s-suite
           'rv-browser-render-modules
           'rv-crypto-modules-core
+          'rv-modules-crypto-base
+          'rv-modules-checked-codecs-a
+          'rv-modules-checked-codecs-b
+          'rv-modules-os-access
+          'rv-modules-os-net-vault
+          'rv-modules-os-typed-a
+          'rv-modules-os-typed-b
           'rv-tls-quic-extraction
           'rv-tls-sansio-extraction
           'rv-noise-extraction
