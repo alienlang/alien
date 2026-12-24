@@ -73,35 +73,72 @@
                  ((not (cont? s (fx+ i 3) n 128 191)) -3) (t 4))))
         (t -1))))
 
-  ;; Single-function self-tail-recursive UTF-8 validator: inline fast path for consecutive multi-byte UTF-8
-  ;; sequences and 7-byte ASCII runs before invoking AVX2 bytes-find-non-ascii.
-  (def- utf8-valid-at ((s str) (i i64) (n i64)) -> bool
+  ;; Zero-cost narrowing of a masked byte u64 value (0..255) to fixnum i64 (fit61 elided at -O2).
+  (defmacro u64-b8 (x)
+    `(let ((ub--x (u64->i64 (u64-and ,x 255)))) (if (fixnump ub--x) ub--x 0)))
+
+  ;; Tail UTF-8 validator for the last 0..7 bytes of s[i..n).
+  (def- utf8-valid-tail ((s str) (i i64) (n i64)) -> bool
     (if (fx>= i n) t
       (let ((b (byte s i)))
         (cond
-          ((fx< b 128)
-           (if (fx<= (fx+ i 7) n)
-             (let ((hi (fxand (bytes-u56-at s i) 36170086419038336)))
-               (if (not (fx= hi 0))
-                 (utf8-valid-at s (fx+ i (fxshr (i64-ctz hi) 3)) n)
-                 (utf8-valid-at s (bytes-find-non-ascii s (fx+ i 7)) n)))
-             (utf8-valid-at s (bytes-find-non-ascii s (fx+ i 1)) n)))
+          ((fx< b 128) (utf8-valid-tail s (fx+ i 1) n))
           ((and (fx>= b 194) (fx<= b 223))
            (and (fx< (fx+ i 1) n) (fx= (fxand (byte s (fx+ i 1)) 192) 128)
-                (utf8-valid-at s (fx+ i 2) n)))
+                (utf8-valid-tail s (fx+ i 2) n)))
           ((and (fx>= b 224) (fx<= b 239))
            (and (fx< (fx+ i 2) n)
                 (let ((b1 (byte s (fx+ i 1))) (b2 (byte s (fx+ i 2))))
                   (and (fx>= b1 (if (fx= b 224) 160 128)) (fx<= b1 (if (fx= b 237) 159 191))
                        (fx= (fxand b2 192) 128)))
-                (utf8-valid-at s (fx+ i 3) n)))
+                (utf8-valid-tail s (fx+ i 3) n)))
           ((and (fx>= b 240) (fx<= b 244))
            (and (fx< (fx+ i 3) n)
                 (let ((b1 (byte s (fx+ i 1))) (b2 (byte s (fx+ i 2))) (b3 (byte s (fx+ i 3))))
                   (and (fx>= b1 (if (fx= b 240) 144 128)) (fx<= b1 (if (fx= b 244) 143 191))
                        (fx= (fxand b2 192) 128) (fx= (fxand b3 192) 128)))
-                (utf8-valid-at s (fx+ i 4) n)))
+                (utf8-valid-tail s (fx+ i 4) n)))
           (t nil)))))
+
+  ;; Validates one multibyte UTF-8 sequence at s[i..i+8) (caller proved i+8 <= len(s) and s[i] >= 128) via one u64 load:
+  ;; returns 0 on ill-formed UTF-8, 8 when remaining bytes in the 8-byte window are all ASCII, or 2..7 = offset to next non-ASCII byte.
+  (def- utf8-step8 ((s str) (i i64)) -> i64
+    (let* ((w (bytes-u64-at s i))
+           (b (u64-b8 w)))
+      (cond
+        ((and (fx>= b 194) (fx<= b 223))
+         (if (u64= (u64-and w 49152) 32768)
+           (let ((hi2 (u64-and (u64-shr w 16) 141289400074368)))
+             (if (u64= hi2 0) 8 (fx+ 2 (fxshr (i64-ctz hi2) 3))))
+           0))
+        ((and (fx>= b 224) (fx<= b 239))
+         (let ((b1 (u64-b8 (u64-shr w 8))))
+           (if (and (fx>= b1 (if (fx= b 224) 160 128))
+                    (fx<= b1 (if (fx= b 237) 159 191))
+                    (u64= (u64-and w 12582912) 8388608))
+             (let ((hi3 (u64-and (u64-shr w 24) 551911719040)))
+               (if (u64= hi3 0) 8 (fx+ 3 (fxshr (i64-ctz hi3) 3))))
+             0)))
+        ((and (fx>= b 240) (fx<= b 244))
+         (let ((b1 (u64-b8 (u64-shr w 8))))
+           (if (and (fx>= b1 (if (fx= b 240) 144 128))
+                    (fx<= b1 (if (fx= b 244) 143 191))
+                    (u64= (u64-and w 3233808384) 2155872256))
+             (let ((hi4 (u64-and (u64-shr w 32) 2155905152)))
+               (if (u64= hi4 0) 8 (fx+ 4 (fxshr (i64-ctz hi4) 3))))
+             0)))
+        (t 0))))
+
+  ;; Single-function self-tail-recursive UTF-8 validator entered strictly at non-ASCII bytes (s[i] >= 128):
+  ;; 8-byte u64 zero-bounds-check multibyte decode handing ASCII runs straight to AVX2 bytes-find-non-ascii.
+  (def- utf8-valid-at ((s str) (i i64) (n i64)) -> bool
+    (if (fx> (fx+ i 8) n)
+      (utf8-valid-tail s i n)
+      (let ((d (utf8-step8 s i)))
+        (cond
+          ((fx= d 0) nil)
+          ((fx= d 8) (utf8-valid-at s (bytes-find-non-ascii s (fx+ i 8)) n))
+          (t (utf8-valid-at s (fx+ i d) n))))))
 
   ;; True when s[i..n) is well-formed UTF-8, launching directly at the first SIMD non-ASCII byte.
   (def- utf8-valid? ((s str) (i i64) (n i64)) -> bool
@@ -549,15 +586,18 @@
            (b (if (fx> b0 max-w) max-w b0)))
       (if (fx> a b) a b)))
 
-  ;; True when all bytes of s[i..b) are HTML ASCII whitespace.
+  ;; True when all bytes of s[i..b) are HTML ASCII whitespace (inline <= 32 fast reject, zero LUT call overhead).
   (def tok-ws-only? ((s str) (i i64) (b i64)) -> bool
-    (if (fx>= i b) t (and (tok-ws? (b-at s i)) (tok-ws-only? s (fx+ i 1) b))))
+    (if (fx>= i b) t
+      (let ((c (byte s i)))
+        (and (fx<= c 32) (or (fx= c 32) (fx= c 10) (fx= c 9) (fx= c 13) (fx= c 12))
+             (tok-ws-only? s (fx+ i 1) b)))))
 
   ;; True when the bytes at lt start a token that flushes pending table character tokens.
   (def tok-table-flush-at? ((s str) (lt i64) (n i64)) -> bool
     (or (fx>= lt n)
         (and (fx< (fx+ lt 1) n)
-             (let ((c (b-at s (fx+ lt 1))))
+             (let ((c (byte s (fx+ lt 1))))
                (or (and (fx>= c 97) (fx<= c 122)) (fx= c 33)
                    (and (fx= c 47) (fx< (fx+ lt 2) n)
-                        (let ((c2 (b-at s (fx+ lt 2)))) (and (fx>= c2 97) (fx<= c2 122))))))))))
+                        (let ((c2 (byte s (fx+ lt 2)))) (and (fx>= c2 97) (fx<= c2 122))))))))))
