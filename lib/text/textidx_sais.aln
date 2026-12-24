@@ -74,29 +74,39 @@
           (t (let ((ca (u8-vec-ref x pa)) (cb (u8-vec-ref x pb)))
                (cond ((fx< ca cb) (fx- 0 steps)) ((fx> ca cb) steps) (t (sfx-cmp-lim x n lim8 a b (fx+ d 1) (fx+ steps 1))))))))))
 
-  ;; Shifts arr[j..i) right while val < arr[j], charging exact compare steps against live budget in arr[len-1] (0 = abort).
-  (def- sfx-ins-shift ((arr !i32-vec) (x u8-vec) (d i64) (lo i64) (val i64) (j i64)) -> !i32-vec
-    (if (fx< j lo) (put arr lo val)
-      (let* ((last (fx- (len arr) 1)) (cur (i32-vec-ref arr j)) (n (len x))
-             (c (sfx-cmp-lim x n (fx- n 8) val cur d 1)))
-        (if (fx= c 0)
-          (put arr last 0)
-          (let* ((cost (if (fx< c 0) (fx- 0 c) c))
-                 (rem (fx- (i32-vec-ref arr last) cost)))
-            (cond
-              ((fx<= rem 0) (put arr last 0))
-              ((fx< c 0) (sfx-ins-shift (put (put arr last rem) (fx+ j 1) cur) x d lo val (fx- j 1)))
-              (t (put (put arr last rem) (fx+ j 1) val))))))))
+  ;; Shifts arr[j..i) right while val < arr[j], inline-fast-pathing 8B u64-bswap compare at offset d before sfx-cmp-lim.
+  ;; Keeps budget in register rem (writing arr[len-1] once on exit instead of every shift step!).
+  (def- sfx-ins-shift ((arr !i32-vec) (x u8-vec) (d i64) (lo i64) (val i64) (j i64) (rem i64)) -> !i32-vec
+    (let ((last (fx- (len arr) 1)))
+      (cond
+        ((fx<= rem 0) (put arr last 0))
+        ((fx< j lo) (put (put arr last rem) lo val))
+        (t
+         (let* ((n (len x)) (lim8 (fx- n 8)) (cur (i32-vec-ref arr j))
+                (pv (fx+ val d)) (pc (fx+ cur d))
+                (c (if (and (fx<= pv lim8) (fx<= pc lim8))
+                     (let ((kv (u64-bswap (u8-vec-u64-at x pv))) (kc (u64-bswap (u8-vec-u64-at x pc))))
+                       (cond ((u64< kv kc) -1) ((u64> kv kc) 1) (t (sfx-cmp-lim x n lim8 val cur (fx+ d 8) 2))))
+                     (sfx-cmp-lim x n lim8 val cur d 1))))
+           (if (fx= c 0)
+             (put arr last 0)
+             (let ((rem1 (fx- rem (if (fx< c 0) (fx- 0 c) c))))
+               (cond
+                 ((fx<= rem1 0) (put arr last 0))
+                 ((fx< c 0) (sfx-ins-shift (put arr (fx+ j 1) cur) x d lo val (fx- j 1) rem1))
+                 (t (put (put arr last rem1) (fx+ j 1) val))))))))))
 
   ;; Insertion sort on arr[lo..hi] (<= 10 elements), charging every compare step to arr[len-1] (0 = abort to sais-bytes).
-  (def- sfx-ins ((arr !i32-vec) (x u8-vec) (d i64) (lo i64) (i i64) (hi i64)) -> !i32-vec
-    (if (fx> i hi) arr
+  (def- sfx-ins ((arr !i32-vec) (x u8-vec) (d i64) (lo i64) (i i64) (hi i64) (rem i64)) -> !i32-vec
+    (if (fx> i hi) (put arr (fx- (len arr) 1) rem)
       (let* ((val (i32-vec-ref arr i))
-             ((a1 !i32-vec) (sfx-ins-shift arr x d lo val (fx- i 1))))
-        (if (fx<= (i32-vec-ref a1 (fx- (len a1) 1)) 0) a1 (sfx-ins a1 x d lo (fx+ i 1) hi)))))
+             ((a1 !i32-vec) (sfx-ins-shift arr x d lo val (fx- i 1) rem))
+             (rem1 (i32-vec-ref a1 (fx- (len a1) 1))))
+        (if (fx<= rem1 0) a1 (sfx-ins a1 x d lo (fx+ i 1) hi rem1)))))
 
-  ;; 5-GP-param zero-TLS __pwf 3-way Dutch-flag partition of arr[lt..gt] by full 8-byte big-endian u64 key at offset d.
-  ;; Pivot offset po is loop-invariant so LICM hoists u64-bswap(u8-vec-u64-at(x, po)) into one unboxed 64-bit register!
+  ;; Call-free 5-GP-param zero-TLS __pwf 3-way Dutch-flag partition of arr[lt..gt] by 8B big-endian u64 key at offset d.
+  ;; Zero helper calls inside loop (exact inline EOF comparison for off > lim8 since po <= lim8 & EOF < 0x00), so LICM
+  ;; hoists pk = bswap(x[po..po+8)), len(x), len(arr), and lim8 out of the loop into registers!
   (def- mkq-part8 ((arr !i32-vec) (x u8-vec) (po i64) (lti i64) (dgt i64)) -> !i32-vec
     (let ((lt (fxshr lti 22))
           (i (fxand lti 4194303))
@@ -104,17 +114,25 @@
       (if (fx> i gt)
         (let ((m0 (fx- (len arr) 2))) (put (put arr m0 lt) (fx+ m0 1) gt))
         (let* ((d (fxshr dgt 22)) (n (len x)) (lim8 (fx- n 8))
-               (p (i32-vec-ref arr i)) (off (fx+ p d))
-               (cmp
-                 (if (fx<= off lim8)
-                   (let ((k (u64-bswap (u8-vec-u64-at x off)))
-                         (pk (u64-bswap (u8-vec-u64-at x po))))
-                     (cond ((u64< k pk) -1) ((u64> k pk) 1) (t 0)))
-                   (sfx-cmp-lim x n lim8 p (i32-vec-ref arr lt) d 1))))
-          (cond
-            ((fx< cmp 0) (let ((al (i32-vec-ref arr lt))) (mkq-part8 (put (put arr lt p) i al) x po (fx+ lti 4194305) dgt)))
-            ((fx> cmp 0) (let ((ag (i32-vec-ref arr gt))) (mkq-part8 (put (put arr i ag) gt p) x po lti (fx- dgt 1))))
-            (t (mkq-part8 arr x po (fx+ lti 1) dgt)))))))
+               (pk (u64-bswap (u8-vec-u64-at x po)))
+               (p (i32-vec-ref arr i)) (off (fx+ p d)))
+          (if (fx<= off lim8)
+            (let ((k (u64-bswap (u8-vec-u64-at x off))))
+              (cond
+                ((u64< k pk)
+                 (let ((al (i32-vec-ref arr lt)))
+                   (mkq-part8 (put (put arr lt p) i al) x po (fx+ lti 4194305) dgt)))
+                ((u64> k pk)
+                 (let ((ag (i32-vec-ref arr gt)))
+                   (mkq-part8 (put (put arr i ag) gt p) x po lti (fx- dgt 1))))
+                (t (mkq-part8 arr x po (fx+ lti 1) dgt))))
+            (let ((rem (fx- n off)))
+              (if (and (fx> rem 0)
+                       (u64> (u64-shl (u64-bswap (u8-vec-u64-at x lim8)) (fxshl (fx- 8 rem) 3)) pk))
+                (let ((ag (i32-vec-ref arr gt)))
+                  (mkq-part8 (put (put arr i ag) gt p) x po lti (fx- dgt 1)))
+                (let ((al (i32-vec-ref arr lt)))
+                  (mkq-part8 (put (put arr lt p) i al) x po (fx+ lti 4194305) dgt)))))))))
 
   ;; Pushes (lo, hi, d) task onto explicit stack stk at sp when lo < hi, returning updated stk (sp stored at stk[len-1]).
   (def- mkq-push ((stk !i32-vec) (lo i64) (hi i64) (d i64)) -> !i32-vec
@@ -133,17 +151,27 @@
     (if (fx>= i 65536) h
       (let ((c (i32-vec-ref h i))) (r16-prefix (put h i sum) (fx+ i 1) (fx+ sum c)))))
 
-  ;; Fused 4-pass 16-bit LSD radix scatter (d = 6, 4, 2, 0) ping-ponging dst/src & reusing ONE 65536 histogram cur!
-  (def- r16-scatter-ping ((dst !i32-vec) (cur !i32-vec) (src !i32-vec) (x u8-vec) (di i64) (cnt i64)) -> !i32-vec
-    (let ((i (fxand di 16777215)))
+  ;; Final 16-bit LSD radix scatter at d = 0 (no next histogram needed; dst at param 0 -> __pwf).
+  (def- r16-scatter-d0 ((dst !i32-vec) (cur !i32-vec) (src &i32-vec) (x u8-vec) (i i64) (cnt i64)) -> !i32-vec
+    (if (fx>= i cnt) dst
+      (let* ((p (i32-vec-ref src i)) (k (u8-be2 x p)) (pos (i32-vec-ref cur k)))
+        (r16-scatter-d0 (put dst pos p) (put cur k (fx+ pos 1)) src x (fx+ i 1) cnt))))
+
+  ;; Fused scatter(d) + next-pass hist(d - 2) using ONE 32-bit load u8-vec-u32-at(x, p + d - 2) for d in {6, 4, 2}!
+  ;; Eliminates 3 of 4 r16-hist passes and 1 of 3 zero-fills by ping-ponging (dst,src) and (cur,nxt).
+  (def- r16-scatter-fused ((dst !i32-vec) (cur !i32-vec) (nxt !i32-vec) (src !i32-vec) (x u8-vec) (di i64) (cnt i64)) -> !i32-vec
+    (let ((i (fxand di 16777215)) (d2 (fxshr di 24)))
       (if (fx>= i cnt)
-        (let ((d (fxshr di 24)))
-          (if (fx= d 0) dst
-            (let ((nd (fx- d 2)))
-              (r16-scatter-ping src (r16-prefix (r16-hist (fill-i32-loop cur 0 65536 0) dst x nd 0 cnt) 0 0)
-                dst x (fxshl nd 24) cnt))))
-        (let* ((p (i32-vec-ref src i)) (k (u8-be2 x (fx+ p (fxshr di 24)))) (pos (i32-vec-ref cur k)))
-          (r16-scatter-ping (put dst pos p) (put cur k (fx+ pos 1)) src x (fx+ di 1) cnt)))))
+        (if (fx= d2 0)
+          (r16-scatter-d0 src (r16-prefix nxt 0 0) dst x 0 cnt)
+          (r16-scatter-fused src (r16-prefix nxt 0 0) (fill-i32-loop cur 0 65536 0) dst x (fxshl (fx- d2 2) 24) cnt))
+        (let* ((p (i32-vec-ref src i))
+               (w (u8-vec-u32-at x (fx+ p d2)))
+               (kn (fxor (fxshl (fxand w 255) 8) (fxand (fxshr w 8) 255)))
+               (kc (fxor (fxshl (fxand (fxshr w 16) 255) 8) (fxshr w 24)))
+               (pos (i32-vec-ref cur kc)))
+          (r16-scatter-fused (put dst pos p) (put cur kc (fx+ pos 1))
+            (put nxt kn (fx+ (i32-vec-ref nxt kn) 1)) src x (fx+ di 1) cnt)))))
 
   ;; Copies lms[i..half) splitting p <= lim8 into out[0..cnt) and rare EOF positions p > lim8 into out[m..m+ec).
   ;; Stores cnt at out[m+4] and ec at out[m+5].
@@ -155,10 +183,6 @@
           (if (fx<= p lim8)
             (lms-split-eof (put out cnt p) lms (fx+ i 1) half lim8 (fx+ cnt 1) ec)
             (lms-split-eof (put out (fx+ m ec) p) lms (fx+ i 1) half lim8 cnt (fx+ ec 1)))))))
-
-  ;; Copies the <= 4 rare EOF LMS positions out of split[m..m+ec) so split itself is reused in-place as radix buffer A.
-  (def- copy-eof ((eof !i32-vec) (split &i32-vec) (m i64) (k i64) (ec i64)) -> i32-vec
-    (if (fx>= k ec) eof (copy-eof (put eof k (i32-vec-ref split (fx+ m k))) split m (fx+ k 1) ec)))
 
   ;; Strictly self-tail-recursive (O(1) Wasm32 stack!) fused tie resolver + 8B multikey quicksort reusing ONE stack stk.
   ;; Charges EVERY compare/partition step 1-for-1 against ONE global O(n) budget (8*n); writes remaining budget (> 0) or 0 to arr[len-1].
@@ -173,7 +197,7 @@
            (cond
              ((or (fx>= d 16384) (fx>= (fx+ sp0 10) (len stk0))) (put arr last 0))
              ((fx<= rc 9)
-              (let* (((a1 !i32-vec) (sfx-ins (put arr last budget) x d lo (fx+ lo 1) hi))
+              (let* (((a1 !i32-vec) (sfx-ins arr x d lo (fx+ lo 1) hi budget))
                      (rem (i32-vec-ref a1 last)))
                 (if (fx<= rem 0) a1 (r16-resolve-ties a1 stk0 x i cnt rem))))
              (t
@@ -193,7 +217,13 @@
         (t
          (let* ((p0 (i32-vec-ref arr i))
                 (j (r16-tie-end8 arr x p0 (fx+ i 1) cnt)))
-           (r16-resolve-ties arr (if (fx> j (fx+ i 1)) (mkq-push stk i (fx- j 1) 8) stk) x j cnt budget))))))
+           (cond
+             ((fx= j (fx+ i 1)) (r16-resolve-ties arr stk x j cnt budget))
+             ((fx<= (fx- j i) 10)
+              (let* (((a1 !i32-vec) (sfx-ins arr x 8 i (fx+ i 1) (fx- j 1) budget))
+                     (rem (i32-vec-ref a1 last)))
+                (if (fx<= rem 0) a1 (r16-resolve-ties a1 stk x j cnt rem))))
+             (t (r16-resolve-ties arr (mkq-push stk i (fx- j 1) 8) x j cnt budget))))))))
 
   ;; Advances j while arr[j] shares exact 8-byte prefix with p0 (single u64 load per element).
   (def- r16-tie-end8 ((arr &i32-vec) (x u8-vec) (p0 i64) (j i64) (m i64)) -> i64
@@ -208,7 +238,7 @@
   (def- lms-insert-eof ((arr !i32-vec) (eof i32-vec) (x u8-vec) (k i64) (ec i64) (cnt i64)) -> !i32-vec
     (if (fx>= k ec) arr
       (let ((val (i32-vec-ref eof k)))
-        (lms-insert-eof (sfx-ins-shift (put arr (fx- (len arr) 1) (fx+ (fxshl cnt 4) 16)) x 0 0 val (fx- cnt 1))
+        (lms-insert-eof (sfx-ins-shift arr x 0 0 val (fx- cnt 1) (fx+ (fxshl cnt 4) 16))
           eof x (fx+ k 1) ec (fx+ cnt 1)))))
 
   ;; Exact O(n) general i32 SA-IS over raw bytes (used for n > 4,194,304, tiny n < 4096, or budget-exceeding repeats).
@@ -216,8 +246,8 @@
     (let ((n (len x)))
       (copy-order (sais (encode x 0 1 0 (i32-vec-make (fx+ n 1) 0)) 257) 1 0 (i32-vec-make n 0))))
 
-  ;; Complete top-level byte SA-IS (n <= 4,194,304): runs 4-pass 16-bit LSD radix directly on u8-vec reusing split + ONE
-  ;; 65536 histogram + 8B tie mkq for n >= 65536 & m >= 16384, or direct 8B mkq for 4096 <= n < 65536.
+  ;; Complete top-level byte SA-IS (n <= 4,194,304): runs fused 4-pass 16-bit LSD radix directly on u8-vec (1 hist + 3 fused
+  ;; scatter+hist + 1 d=0 scatter) + 8B tie mkq for n >= 65536 & m >= 16384, or direct 8B mkq for 4096 <= n < 65536.
   (def- suffix-order-run ((x u8-vec) (n i64) (lo i64) (half i64)
                           (lms i32-vec) (counts i32-vec)) -> i32-vec
     (let ((m (fx- half lo)))
@@ -226,13 +256,13 @@
         ((and (fx>= n 4096) (fx>= m 16))
          (let* (((split !i32-vec) (lms-split-eof (i32-vec-make (fx+ m 6) 0) lms lo half (fx- n 8) 0 0))
                 (cnt (i32-vec-ref split (fx+ m 4))) (ec (i32-vec-ref split (fx+ m 5)))
-                (eof (if (fx= ec 0) (i32-vec-make 0 0) (copy-eof (i32-vec-make ec 0) split m 0 ec)))
+                (eof (if (fx= ec 0) (i32-vec-make 0 0) (copy-order split m 0 (i32-vec-make ec 0))))
                 ((stk !i32-vec) (i32-vec-make 3073 0))
                 ((res !i32-vec)
                  (if (and (fx>= n 65536) (fx>= m 16384))
                    (let (((h0 !i32-vec) (r16-prefix (r16-hist (i32-vec-make 65536 0) split x 6 0 cnt) 0 0)))
                      (r16-resolve-ties
-                       (r16-scatter-ping (i32-vec-make (fx+ m 6) 0) h0 split x 100663296 cnt)
+                       (r16-scatter-fused (i32-vec-make (fx+ m 6) 0) h0 (i32-vec-make 65536 0) split x 67108864 cnt)
                        stk x 0 cnt (fx* n 8)))
                    (r16-resolve-ties split (mkq-push stk 0 (fx- cnt 1) 0) x cnt cnt (fx* n 8)))))
            (if (fx> (i32-vec-ref res (fx- (len res) 1)) 0)
@@ -460,7 +490,7 @@
             (i32-vec-make half 0) (i32-vec-make (fx+ half 1) 0) (put (i32-vec-make alphabet 0) rl 1))))))
 
   ;; Copy a contiguous suffix-order interval into a result of the exact logical length.
-  (def- copy-order ((sa i32-vec) (lo i64) (i i64) (out !i32-vec)) -> !i32-vec
+  (def- copy-order ((sa &i32-vec) (lo i64) (i i64) (out !i32-vec)) -> !i32-vec
     (if (fx= i (len out)) out (copy-order sa lo (fx+ i 1) (put out i (i32-vec-ref sa (fx+ lo i))))))
 
   ;; Top-level byte SA-IS: uses 22-bit+8-bit packed SA induction for n <= 4,194,304 and general i32 SA-IS above.
@@ -566,18 +596,12 @@
             (plcp-2 (put (put phi i l0) i1 l1) text half (fx+ i 1)
               (if (fx> l0 0) (fx- l0 1) 0) (if (fx> l1 0) (fx- l1 1) 0)))))))
 
-  ;; Sequential PLCP pass for small texts and odd final element (phi at param 0 -> __pwf).
+  ;; Sequential PLCP pass for small texts (n < 2048) and odd final element (phi at param 0 -> __pwf).
   (def- plcp-loop ((phi !i32-vec) (text u8-vec) (lim8 i64) (n i64) (i i64) (k i64)) -> i32-vec
     (if (fx= i n) phi
-      (let ((q (i32-vec-ref phi i)))
-        (if (fx< q 0)
-          (plcp-loop (put phi i 0) text lim8 n (fx+ i 1) 0)
-          (let* ((a (fx+ i k)) (b (fx+ q k))
-                 (l (if (and (fx<= a lim8) (fx<= b lim8))
-                      (let ((d (u64-xor (u8-vec-u64-at text a) (u8-vec-u64-at text b))))
-                        (if (u64= d 0) (ext-lcp text lim8 n i q (fx+ k 8)) (fx+ k (fxshr (i64-ctz d) 3))))
-                      (ext-lcp-byte text n i q k))))
-            (plcp-loop (put phi i l) text lim8 n (fx+ i 1) (if (fx> l 0) (fx- l 1) 0)))))))
+      (let* ((q (i32-vec-ref phi i))
+             (l (plcp-one text n i q k)))
+        (plcp-loop (put phi i l) text lim8 n (fx+ i 1) (if (fx> l 0) (fx- l 1) 0)))))
 
   ;; Gather final LCP array in suffix order with 2-way load MLP: lcp[r] = plcp[sa[r]] (out at param 0 -> __pwf).
   (def- gather-lcp ((out !i32-vec) (sa i32-vec) (plcp i32-vec) (r i64) (n i64)) -> i32-vec
