@@ -1,4 +1,4 @@
-;;; xa_lean_t18.aln -- Wave-T18D formal verification support for alien-lean:
+;;; xa_lean_container_refine.aln -- Wave-T18D formal verification support for alien-lean:
 ;;; container-element refinements (`(list R)`, `(vec R)`, `(pvec R)`, `(map K R)`),
 ;;; sound refined record field boundaries (`aIsRecRef_<h>`), and open records (`&open`).
 

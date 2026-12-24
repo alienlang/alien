@@ -916,7 +916,7 @@
                 (vec 'run (list (list "hardening" lpath))
                      (vec lpath dcnt all-rej rej-cnt has-opt has-bool-true has-res-binder no-sorry-src))))))))))
 
-;; Evaluates negative rejections and live Lean kernel proofs for the F1–F7/W4 hardening suite.
+;; Evaluates negative rejections and live Lean kernel proofs for the F1-F7/W4 hardening suite.
 (def xal-st-finish-hardening (lean-bin tmp-dir prep res-map use-pre) (!io !exec)
   (let ((tag (at prep 0)))
     (cond
@@ -1053,7 +1053,7 @@
     "  (par-let ((x 10) (y x))\n"
     "    (list x y)))\n"))
 
-;; Prepares the Sprint 2–4 parity self-test covering modules, capabilities, generics, `:when` guards, and packed vectors.
+;; Prepares the Sprint 2-4 parity self-test covering modules, capabilities, generics, `:when` guards, and packed vectors.
 (def xal-st-prep-sprint234 (lean-bin tmp-dir use-pre) !fs
   (if (null lean-bin)
     (vec 'skip)
@@ -1185,7 +1185,7 @@
                           has-add-spec has-bump-spec has-opt-spec has-when-spec has-arena-spec
                           no-sorry-src))))))))))
 
-;; Evaluates rejections, capability skipping, generic ADT emission, and zero-warning Lean proofs for Sprint 2–4 parity.
+;; Evaluates rejections, capability skipping, generic ADT emission, and zero-warning Lean proofs for Sprint 2-4 parity.
 (def xal-st-finish-sprint234 (lean-bin tmp-dir prep res-map use-pre) (!io !exec)
   (let ((tag (at prep 0)))
     (cond

@@ -1804,34 +1804,30 @@
   (let ((n (len txt)))
     (xat-scan-def-lines txt 0 n fname (xat-scan-def-at txt 0 n fname sib-map))))
 
-;; Scan every regular non-symlink `.aln` file of one tools directory into a map of tool defun names (never blocks on FIFOs).
-(def xat-scan-siblings-loop (parent-dir files sib-map fcnt) (!fs-ro !try)
-  (if (null files)
-    (values sib-map fcnt)
-    (let ((fn (car files)))
-      (if (xat-endswith fn ".aln")
-        (let ((p (xat-path-join parent-dir fn)))
-          (if (xat-lstat-reg-p p)
-            (let ((m2 (xat-scan-file-defuns (read-file p) fn sib-map)))
-              (xat-scan-siblings-loop parent-dir (cdr files) m2 (fx+ fcnt 1)))
-            (xat-scan-siblings-loop parent-dir (cdr files) sib-map fcnt)))
-        (xat-scan-siblings-loop parent-dir (cdr files) sib-map fcnt)))))
+;; Classify each candidate once. Skip links and special files, but never lose a shard to a failed lstat.
+(def- xat-scan-tool-entries (dir top entries work sib-map fcnt) (!fs-ro !try)
+  (if (null entries) (values work sib-map fcnt nil)
+    (let* ((e (car entries)) (rest (cdr entries)) (aln (xat-endswith e ".aln"))
+           (skip (or (xat-startswith e ".")
+                     (and top (or (equal e "cli") (equal e "scripts") (equal e "bootstrap") (equal e "ci"))))))
+      (if (and skip (not aln)) (xat-scan-tool-entries dir top rest work sib-map fcnt)
+        (let* ((p (xat-path-join dir e)) (st (xat-try-lstat p)))
+          (if (not (pairp st)) (values work sib-map fcnt (cat "Phase 0: cannot lstat tool entry: " p))
+            (let ((kind (fxand (nth 2 st) 61440)))
+              (cond
+                ((and (fx= kind 16384) (not skip)) (xat-scan-tool-entries dir top rest (cons p work) sib-map fcnt))
+                ((and (fx= kind 32768) aln)
+                 (xat-scan-tool-entries dir top rest work (xat-scan-file-defuns (read-file p) e sib-map) (fx+ fcnt 1)))
+                (t (xat-scan-tool-entries dir top rest work sib-map fcnt))))))))))
 
-;; Fold xat-scan-siblings-loop over every real non-symlink `tools/<subdir>` shard directory (tools/cli holds the macOS
-;; compiler entrypoint and tools/scripts holds standalone scripts, so both are skipped).
-(def xat-scan-tool-subdirs-loop (tools-dir entries sib-map fcnt) (!fs-ro !try)
-  (if (null entries)
-    (values sib-map fcnt)
-    (let* ((e (car entries))
-           (p (xat-path-join tools-dir e))
-           (is-d (and (not (equal e "cli")) (not (equal e "scripts")) (not (xat-startswith e ".")) (xat-lstat-dir-p p))))
-      (if is-d
-        (let ((rd (xa-try (lambda () (sys-readdir p)))))
-          (if (and (eq (at rd 0) 'ok) (pairp (at rd 1)))
-            (bind (m2 c2) (xat-scan-siblings-loop p (at rd 1) sib-map fcnt)
-              (xat-scan-tool-subdirs-loop tools-dir (cdr entries) m2 c2))
-            (xat-scan-tool-subdirs-loop tools-dir (cdr entries) sib-map fcnt)))
-        (xat-scan-tool-subdirs-loop tools-dir (cdr entries) sib-map fcnt)))))
+;; Scan the checked tools root and its shards, reporting unreadable directories instead of losing coverage.
+(def xat-scan-tool-subdirs-loop (tools-dir work sib-map fcnt) (!fs-ro !try)
+  (if (null work) (values sib-map fcnt nil)
+    (let* ((dir (car work)) (entries (sys-readdir-result dir)))
+      (if (numberp entries)
+        (values sib-map fcnt (cat "Phase 0: cannot read " dir " (errno " (str entries) ")"))
+        (bind (next m2 c2 err) (xat-scan-tool-entries dir (equal dir tools-dir) entries (cdr work) sib-map fcnt)
+          (if err (values m2 c2 err) (xat-scan-tool-subdirs-loop tools-dir next m2 c2)))))))
 
 ;; Report any compiler `src/` definition name that collides with a `tools/*.aln` definition.
 (def xat-find-collisions-loop (names sib-map acc)

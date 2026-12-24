@@ -37,7 +37,7 @@ The library dependency graph and `docs/app-builder.md` follow the same five-leve
 
 ### 3.1 Core Decision Kernel (`lib/privacy/policy.aln`, `--caps none --strict-types`, `wasm32-web`)
 
-Every runtime check and every extracted Lean 4 theorem runs on the **same pure kernel** using fix61 integer ops (`fxand`, `fx=`, `fx<`, `fx<=`, `fx>`, `fx>=`) that `tools/lean/xa_lean_prelude.aln` models into `_typed` Lean companions.
+Every runtime check and every extracted Lean 4 theorem runs on the **same pure kernel** using fix61 integer ops (`fxand`, `fx=`, `fx<`, `fx<=`, `fx>`, `fx>=`) that `tools/lean/prelude/xa_lean_prelude.aln` models into `_typed` Lean companions.
 
 **Constants & unconditional entry range guards**:
 

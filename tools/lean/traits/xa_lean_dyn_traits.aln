@@ -1,4 +1,4 @@
-;;; xa_lean_t21.aln -- Wave-T21 Pillar D wiring for alien-lean (docs/WAVE-T21-DESIGN.md Section 5): the closed-world
+;;; xa_lean_dyn_traits.aln -- Wave-T21 Pillar D wiring for alien-lean (docs/WAVE-T21-DESIGN.md Section 5): the closed-world
 ;;; `(dyn Trait)` model and the refinement front end come from the shared core `tools/verify/xa_verify_t21.aln`
 ;;; (concatenated earlier in LEAN_MODULES); this shard adapts them to the Lean pipeline. The generated variant ADT
 ;;; extracts to one Lean `inductive` per trait (constructors named by the module-qualified z-encoded packed type)

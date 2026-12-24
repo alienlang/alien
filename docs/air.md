@@ -540,7 +540,7 @@ Ops marked privileged are accepted only in modules carrying the `privileged` att
   default NaNs are excluded from cross-target differential tests.
 - Atomics and shared words must be naturally aligned (AArch64 `ldar`/`cas` fault; x86-64 split locks raise `#AC`).
 - Loads and stores to `val` bases must stay within the object (the verifier checks constant offsets against known kinds).
-- The Lean AVal model's [`aFxDiv`](../tools/lean/xa_lean_prelude.aln#L1601) returns `AVal.err "div0"` for `b = 0` matching AIR's division-by-zero trap (whereas total typed/native helpers such as `aFx61Div` use Lean's total `Int.fdiv _ 0 = 0`, requiring a non-zero premise in partial bridge theorems).
+- The Lean AVal model's [`aFxDiv`](../tools/lean/prelude/xa_lean_prelude.aln#L1601) returns `AVal.err "div0"` for `b = 0` matching AIR's division-by-zero trap (whereas total typed/native helpers such as `aFx61Div` use Lean's total `Int.fdiv _ 0 = 0`, requiring a non-zero premise in partial bridge theorems).
 
 ### 5.4 Traps
 
