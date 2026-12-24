@@ -968,13 +968,19 @@
           (fxor id (fxor (fxshl mi 12) (fxor (fxshl slen 20) (fxshl (codec/yshape-cmask sh) 26))))
           anc ch acc dp)
         (values nil -1 0))))
-  ;; Leaf cache-hit probe for 16-slot sequence-item replay: returns slot 0..15 iff exact bytes, promoted entry, and post-item boundary match, else -1.
+  ;; Leaf cache-hit probe for 16-slot sequence-item replay: single-pass cs compare + full pp0 match + u64 sibling boundary fast path.
   (def- seq-cache-hit ((cfg YFastCfg) (sh codec/YShape) (ls i64) (ch KCache)) -> i64
-    (let ((s (yfastcfg-src cfg)) (n (yfastcfg-n cfg)) (sv (kcache-sv ch)) (tv (kcache-tv ch)) (pp0 (vec-ref (codec/yshape-pfx sh) 0)))
-      (if (and (stringp pp0) (let ((pl (string-length pp0))) (and (fx<= (fx+ ls pl) n) (if (and (fx>= pl 8) (fx<= pl 16)) (and (u64= (bytes-u64-at s ls) (bytes-u64-at pp0 0)) (u64= (bytes-u64-at s (fx- (fx+ ls pl) 8)) (bytes-u64-at pp0 (fx- pl 8)))) (string-eq-at s ls pp0)))))
-        (let* ((b0 (codec/yblk-hash16 s ls n)) (cs (vec-ref sv (fx+ 129 b0))) (cl (if (stringp cs) (string-length cs) 0)) (nx0 (fx+ ls cl)))
-          (if (and (fx> cl 0) (fx<= nx0 n) (not (eq (vec-ref tv (fx+ 160 b0)) (yfastcfg-ynull cfg))) (string-eq-at s ls cs) (or (fx>= nx0 n) (codec/indent-lt-mi? s nx0 n (fx- (codec/yshape-mi sh) 1) 0))) b0 -1))
-        -1)))
+    (let* ((s (yfastcfg-src cfg)) (n (yfastcfg-n cfg)) (sv (kcache-sv ch)) (tv (kcache-tv ch))
+           (b0 (codec/yblk-hash16 s ls n)) (cs (vec-ref sv (fx+ 129 b0))) (pp0 (vec-ref (codec/yshape-pfx sh) 0)))
+      (if (and (stringp cs) (stringp pp0))
+        (let* ((cl (string-length cs)) (pl (string-length pp0)) (nx0 (fx+ ls cl)) (mi (codec/yshape-mi sh)))
+          (if (and (fx> cl 0) (fx<= pl cl) (fx<= nx0 n) (not (eq (vec-ref tv (fx+ 160 b0)) (yfastcfg-ynull cfg)))
+                   (if (and (fx>= pl 8) (fx<= pl 16))
+                     (and (u64= (bytes-u64-at cs 0) (bytes-u64-at pp0 0)) (u64= (bytes-u64-at cs (fx- pl 8)) (bytes-u64-at pp0 (fx- pl 8))))
+                     (string-eq-at cs 0 pp0))
+                   (string-eq-at s ls cs)
+                   (or (fx>= nx0 n) (and (fx<= mi 8) (fx>= cl 8) (fx<= (fx+ nx0 8) n) (u64= (bytes-u64-at s nx0) (bytes-u64-at cs 0)))
+                       (codec/indent-lt-mi? s nx0 n (fx- mi 1) 0))) b0 -1)) -1)))
 
   ;; Warmup-only 2-hit sequence-item cache updater (sv[129..144] slices, sv[145] state: ""=warming, len 1=no-repeat, len>1=proven; tv[144..175] vals/dp).
   (def- cache-seq-item ((cfg YFastCfg) (ls0 i64) (mls i64) (drn i64) (den i64) (deb i64)

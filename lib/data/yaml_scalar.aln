@@ -860,23 +860,29 @@
                         (u64+ (u64-xor ps--w (swar8-u64 58)) (swar8-u64 127))))))
          (swar8-u64 128))))
 
-  ;; Fast 2-digit-unrolled unsigned decimal integer scanner for flow collections `[8000, ...]` / `{weight: 10}`; stops at `,`, `]`, `}`.
+  ;; Fast 1-load bytes-u32-at unsigned decimal integer scanner for flow collections `[8000, 443]` / `{weight: 10}`; stops at `,`, `]`, `}`.
   (def- scan-flow-uint ((s str) (i i64) (eol i64) (acc i64) (nd i64)) -> (values i64 i64)
-    (if (or (fx>= i eol) (fx> nd 15)) (values -1 -1)
-      (let ((b (byte s i)))
-        (cond
-          ((or (fx= b 44) (fx= b 93) (fx= b 125)) (values acc i))
-          ((and (fx>= b 48) (fx<= b 57))
-           (let ((a1 (fx+ (fx* acc 10) (fx- b 48))) (i1 (fx+ i 1)))
-             (if (and (fx< i1 eol) (fx< nd 15))
-               (let ((b1 (byte s i1)))
-                 (cond
-                   ((or (fx= b1 44) (fx= b1 93) (fx= b1 125)) (values a1 i1))
-                   ((and (fx>= b1 48) (fx<= b1 57))
-                    (scan-flow-uint s (fx+ i 2) eol (fx+ (fx* a1 10) (fx- b1 48)) (fx+ nd 2)))
-                   (t (values -1 -1))))
-               (scan-flow-uint s i1 eol a1 (fx+ nd 1)))))
-          (t (values -1 -1))))))
+    (cond
+      ((or (fx>= i eol) (fx> nd 15)) (values -1 -1))
+      ((and (fx<= (fx+ i 4) eol) (fx<= nd 12))
+       (let* ((w (bytes-u32-at s i)) (b0 (fxand w 255)) (b1 (fxand (fxshr w 8) 255))
+              (b2 (fxand (fxshr w 16) 255)) (b3 (fxshr w 24))
+              (d0 (fx- b0 48)) (d1 (fx- b1 48)) (d2 (fx- b2 48)))
+         (cond
+           ((or (fx= b0 44) (fx= b0 93) (fx= b0 125)) (values acc i))
+           ((or (fx< d0 0) (fx> d0 9)) (values -1 -1))
+           ((or (fx= b1 44) (fx= b1 93) (fx= b1 125)) (values (fx+ (fx* acc 10) d0) (fx+ i 1)))
+           ((or (fx< d1 0) (fx> d1 9)) (values -1 -1))
+           ((or (fx= b2 44) (fx= b2 93) (fx= b2 125)) (values (fx+ (fx* (fx+ (fx* acc 10) d0) 10) d1) (fx+ i 2)))
+           ((or (fx< d2 0) (fx> d2 9)) (values -1 -1))
+           ((or (fx= b3 44) (fx= b3 93) (fx= b3 125))
+            (values (fx+ (fx* (fx+ (fx* (fx+ (fx* acc 10) d0) 10) d1) 10) d2) (fx+ i 3)))
+           (t (scan-flow-uint s (fx+ i 3) eol (fx+ (fx* (fx+ (fx* (fx+ (fx* acc 10) d0) 10) d1) 10) d2) (fx+ nd 3))))))
+      (t (let ((b (byte s i)))
+           (cond
+             ((or (fx= b 44) (fx= b 93) (fx= b 125)) (values acc i))
+             ((and (fx>= b 48) (fx<= b 57)) (scan-flow-uint s (fx+ i 1) eol (fx+ (fx* acc 10) (fx- b 48)) (fx+ nd 1)))
+             (t (values -1 -1)))))))
 
   ;; Tight 1-byte LUT safe-plain span scanner over s[i..n) (fallback after non-loop 16B SWAR prefix).
   (def- scan-pnl-run ((s str) (i i64) (n i64) (lut str)) -> i64
@@ -1014,9 +1020,22 @@
               ((fx= cl 1) (if (or (fx= (fx+ i 1) eol) (let ((nb (byte s (fx+ i 1)))) (or (fx= nb 32) (fx= nb 9) (fx= nb 10)))) i -1))
               (t -1)))))
 
-  ;; Scans a simple ASCII identifier mapping key inside s[i..eol) up to ':' followed by space/EOL; returns colon pos or -1.
+  ;; Scans a simple ASCII identifier mapping key inside s[i..eol) up to ':' (1-load 8B SWAR lowercase+':' fast path via blsi).
   (def- scan-fast-key-loop ((s str) (i i64) (eol i64)) -> i64
-    (scan-key-lut s i eol (key-lut)))
+    (if (fx<= (fx+ i 8) eol)
+      (let* ((w (bytes-u64-at s i))
+             (x (u64-xor w 4195730024608447034))
+             (m (u64-and (u64-and (u64- x 72340172838076673) (u64-not x)) 9259542123273814144)))
+        (if (not (u64= m 0))
+          (let* ((ls (u64-and m (u64- 0 m)))
+                 (km (u64-and (u64- ls 1) 9259542123273814144))
+                 (bad (u64-or w (u64-or (u64+ w 361700864190383365) (u64-not (u64+ w 2242545357980376863))))))
+            (if (u64= (u64-and bad km) 0)
+              (let* ((j (fx+ i (fxshr (i64-ctz m) 3))) (j1 (fx+ j 1)))
+                (if (or (fx= j1 eol) (let ((nb (byte s j1))) (or (fx= nb 32) (fx= nb 9) (fx= nb 10)))) j -1))
+              (scan-key-lut s i eol (key-lut))))
+          (scan-key-lut s i eol (key-lut))))
+      (scan-key-lut s i eol (key-lut))))
 
   ;; Fast flow plain scalar scanner stopping at `,`, `]`, `}` (bails on '\n'); returns (values trimmed-end stop-pos) or (-1, -1).
   (def- scan-fast-flow-plain-loop ((s str) (i i64) (n i64) (last-nw i64) (prev-ws? bool)) -> (values i64 i64)
@@ -1070,7 +1089,7 @@
                 (let ((j1 (fx+ (fx+ p k) 1)))
                   (if (fx>= j1 n) (values "" -1)
                     (let* ((eb (if (fx< k 7) (let ((v (u64-and (u64-shr w0 (fx+ sh 8)) 255))) (if (fixnump v) v -1)) (byte s j1)))
-                           (out (dq-esc eb)))
+                           (out (cond ((fx= eb 34) 34) ((fx= eb 92) 92) ((fx= eb 110) 10) ((fx= eb 116) 9) (t (dq-esc eb)))))
                       (if (fx< out 0) (values "" -1)
                         (let (((s1 !strbuf) (if (fx= k 0) sb (push-u64-k-dq! sb w0 k))))
                           (scan-fast-dq-sb (strbuf-push-byte! s1 out) s (fx+ j1 1) n)))))))
@@ -1096,7 +1115,8 @@
           (cond
             ((fx= b 34) (values (sub s start j) (fx+ j 1)))
             ((and (fx= b 92) (fx< (fx+ j 1) n))
-             (let ((out (dq-esc (byte s (fx+ j 1)))))
+             (let* ((eb (byte s (fx+ j 1)))
+                    (out (cond ((fx= eb 34) 34) ((fx= eb 92) 92) ((fx= eb 110) 10) ((fx= eb 116) 9) (t (dq-esc eb)))))
                (if (fx< out 0) (values "" -1)
                  (let (((sb !strbuf) (strbuf-push-byte! (strbuf-push-slice! (strbuf-new (fx+ (fx- j start) 64)) s start j) out)))
                    (scan-fast-dq-sb sb s (fx+ j 2) n)))))
