@@ -666,6 +666,17 @@
             (,dist-var (u64-fx du3# 4294967295)) (,cd1-var (u64-fx cd1u# 72057594037927935)))
        ,body))
 
+  ;; Streamlined cmov repeat-offset resolver for unpacked leaves (`lo#`/`hi#` share one `cmp $2`, 0 `setae`/spills).
+  (defmacro resolve-dist-cd-cmov2 (v l a cd dist-var cd1-var body)
+    `(let* ((vu# (u64-or ,v 0)) (au# (u64-or (fxand ,a 268435455) 0))
+            (rep# (if (fx= ,l 0) (u64+ vu# 1) vu#)) (du# (if (u64> vu# 3) (u64- vu# 3) (u64- au# 1)))
+            (c0# (u64-or (fxand ,cd 268435455) 0)) (d0# (u64-or (fxshr ,cd 28) 0))
+            (du1# (if (u64= rep# 3) d0# du#)) (du2# (if (u64= rep# 2) c0# du1#)) (du3# (if (u64= rep# 1) au# du2#))
+            (lo# (if (u64>= rep# 2) au# c0#)) (hi# (if (u64> rep# 2) c0# d0#))
+            (cd1u# (u64-or lo# (u64-shl hi# 28)))
+            (,dist-var (u64-fx du3# 4294967295)) (,cd1-var (u64-fx cd1u# 72057594037927935)))
+       ,body))
+
   ;; Zero-cost typed conversion from bounded u64 (< 2^59) to fixnum i64.
   (defmacro u64-to-fx (x) `(let ((v# ,x)) (if (fixnump v#) v# 0)))
 
@@ -774,12 +785,12 @@
                              ((o3 !u8-vec) (if (fx<= m 16) o2 (u8-vec-copy o2 (fx+ dst 16) o2 (fx+ s0 16) 16))))
                         (seq-u8-lit s tab fw lend ocap q (fx- rem 1) lp1 sll1 sof1 sml1 dist cd1 onext o3)))))))))))))
 
-  ;; Call-free 0..128B in-place literal copy using 32B for l<=32 (avoids 64B->16B STLF stalls on Parquet int64 columns).
+  ;; Call-free 0..128B in-place literal copy using 32B for l<=32 (avoids 64B->16B STLF stalls & extra l<=16 misses on Parquet int64).
   (defmacro copy-lit-med (out o lp l)
     `(cond ((fx<= ,l 32) (u8-vec-copy ,out ,o ,out ,lp 32)) ((fx<= ,l 64) (u8-vec-copy ,out ,o ,out ,lp 64))
            (t (let (((oa0# !u8-vec) (u8-vec-copy ,out ,o ,out ,lp 64))) (u8-vec-copy oa0# (fx+ ,o 64) oa0# (fx+ ,lp 64) 64)))))
 
-  ;; Medium-literal PWF leaf loop (`2*count < lend-lp <= 16*count`): single hoisted `copy-lit-med`, inline `m<=256`, merged cold wild-match/RLE tail (`seq-u8-lit` untouched).
+  ;; Medium-literal PWF leaf loop (`2*count < lend-lp <= 16*count`): single hoisted `copy-lit-med`, 16B-first match arm, merged cold tail.
   (def- seq-u8-lit-med ((s str) (tab (&i64-vec 1280)) (fw i64) (lend i64) (ocap i64) (bit i64) (rem i64) (lp i64) (sll i64) (sof i64) (sml i64) (a i64) (cd i64) (o i64) (out !u8-vec)) -> !u8-vec
     (if (fx= rem 0) (seq-u8-exit out 0 (fx+ bit 57) 1 lp (fxor sll (fxor (fxshl sof 9) (fxshl sml 18))) a cd o)
       (let ((fl57 (fxand fw 1073741823)))
@@ -823,67 +834,72 @@
                                 (if (fx<= m 16) (seq-u8-lit-med s tab fw lend ocap q (fx- rem 1) lp1 sll1 sof1 sml1 dist cd1 onext o2)
                                   (seq-u8-exit o2 (fxor 6 (fxshl (fx- m 16) 4)) (fx+ q 57) rem lp1 (fxor sll1 (fxor (fxshl sof1 9) (fxshl sml1 18))) dist cd1 (fx+ dst 16)))))))))))))))))))
 
-  ;; Ultra-lean PWF leaf loop for high-density short-match blocks (`count >= 8192`: `leb == 0 && meb == 0` -> `l <= 15`, `m <= 34`).
-  ;; Checks `dist == 8` XOR8 first (95% of columnar int64), `dist >= 16 && m <= 16` 1x16B second (5%), keeping `nb > 48` for clean `ipa-ub` 0-BCE.
-  (def- seq-u8-fast ((s str) (tab (&i64-vec 1280)) (fw i64) (lend i64) (ocap i64) (bit i64) (rem i64) (lp i64) (sll i64) (sof i64) (sml i64) (a i64) (cd i64) (o i64) (out !u8-vec)) -> !u8-vec
-    (if (fx= rem 0) (seq-u8-exit out 0 (fx+ bit 57) 1 lp (fxor sll (fxor (fxshl sof 9) (fxshl sml 18))) a cd o)
-      (let ((fl57 (fxand fw 1073741823)))
-        (if (fx< bit fl57) (seq-u8-exit out 1 (fx+ bit 57) (fx+ rem 1) lp (fxor sll (fxor (fxshl sof 9) (fxshl sml 18))) a cd o)
-          (let* ((ll (u64 (i64-vec-ref tab sll))) (of (u64 (i64-vec-ref tab (fx+ 512 sof))))
-                 (ml (u64 (i64-vec-ref tab (fx+ 768 sml)))) (need (u64-fx (u64+ (u64+ of ml) ll) 127)) (q (fx- bit need)))
-            (if (or (fx< q fl57) (fx> need 57) (u64> (u64-and (u64-or ll ml) 63488) 0))
-              (seq-u8-exit-58 out (u64-fx of 576460752303423487) (u64-fx ml 576460752303423487) (u64-fx ll 576460752303423487) (fx+ bit 57) (fx+ rem 1) lp a cd o)
-              (let* ((raw (bytes-u64-at s (fxshr bit 3))) (word (u64-shr raw (u64- (u64+ 57 (u64-and (u64 bit) 7)) (u64 need))))
-                     (onb (u64-and (u64-shr of 7) 15)) (w1 (u64-shr word onb)) (ob (u64-shr of 19))
-                     (sof1 (u64-fx (u64+ (u64-bzhi word onb) (u64-and (u64-shr of 11) 255)) 255))
-                     (mnb (u64-and ml 15)) (w2 (u64-shr w1 mnb)) (m (u64-fx (u64-shr ml 42) 63))
-                     (sml1 (u64-fx (u64+ (u64-bzhi w1 mnb) (u64-and (u64-shr ml 16) 511)) 511))
-                     (lnb (u64-and ll 15)) (ew (u64-shr w2 lnb)) (l (u64-fx (u64-shr ll 42) 15))
-                     (sll1 (u64-fx (u64+ (u64-bzhi w2 lnb) (u64-and (u64-shr ll 16) 511)) 511))
-                     (v (u64-fx (u64+ ob (u64-and ew (u64- ob 1))) 4294967295)) (dst (fx+ o l)))
-                (resolve-dist-cd v l a cd dist cd1
-                  (let ((lp1 (fx+ lp l)) (onext (fx+ dst m)))
-                    (cond
-                      ((fx> lp1 lend) (seq-u8-exit out 3 0 0 lp 0 0 0 o))
-                      ((or (fx<= dist 0) (fx> dist dst) (fx> dist (fxshr fw 30))) (seq-u8-exit out 9 (fx+ onext (fx- lend lp1)) 0 0 0 0 0 0))
-                      ((fx> onext ocap) (exit-seq-5-fast out l m q (fx+ rem 1) lp (fxor sll1 (fxor (fxshl sof1 9) (fxshl sml1 18))) dist cd1 o))
-                      ((and (fx= dist 8) (fx<= l 4) (u64<= (u64+ (u64-or l 0) (u64-or m 0)) 16) (fx>= o 8))
-                       (let* ((msk (u64- (u64-shl (u64-or 1 0) (u64-shl (u64-or l 0) 3)) 1))
-                              (prev-u (u64-or (u8-vec-u32-at out (fx- o 8)) 0)) (lit-u (u64-or (u8-vec-u32-at out lp) 0))
-                              (val-lo (u64-fx (u64-xor prev-u (u64-and (u64-xor prev-u lit-u) msk)) 4294967295))
-                              ((o1 !u8-vec) (u8-vec-set-u32 out o val-lo)) ((o2 !u8-vec) (u8-vec-copy o1 (fx+ o 4) o1 (fx- o 4) 4))
-                              ((o3 !u8-vec) (if (u64<= (u64+ (u64-or l 0) (u64-or m 0)) 8) o2 (u8-vec-copy o2 (fx+ o 8) o2 o 8))))
-                         (seq-u8-fast s tab fw lend ocap q (fx- rem 1) lp1 sll1 sof1 sml1 dist cd1 onext o3)))
-                      ((and (fx>= dist 16) (fx<= m 16))
-                       (let* (((o1 !u8-vec) (u8-vec-copy out o out lp 16)) ((o2 !u8-vec) (u8-vec-copy o1 dst o1 (fx- dst dist) 16)))
-                         (seq-u8-fast s tab fw lend ocap q (fx- rem 1) lp1 sll1 sof1 sml1 dist cd1 onext o2)))
-                      ((fx>= dist 32)
-                       (let* (((o1 !u8-vec) (u8-vec-copy out o out lp 16)) (s0 (fx- dst dist))
-                              ((o2 !u8-vec) (u8-vec-copy o1 dst o1 s0 32)) ((o3 !u8-vec) (if (fx<= m 32) o2 (u8-vec-copy o2 (fx+ dst 32) o2 (fx+ s0 32) 4))))
-                         (seq-u8-fast s tab fw lend ocap q (fx- rem 1) lp1 sll1 sof1 sml1 dist cd1 onext o3)))
-                      ((fx>= dist 16)
-                       (let* (((o1 !u8-vec) (u8-vec-copy out o out lp 16)) (s0 (fx- dst dist)) ((o2 !u8-vec) (u8-vec-copy o1 dst o1 s0 16))
-                              ((o3 !u8-vec) (u8-vec-copy o2 (fx+ dst 16) o2 (fx+ s0 16) 16)) ((o4 !u8-vec) (if (fx<= m 32) o3 (u8-vec-copy o3 (fx+ dst 32) o3 (fx+ s0 32) 4))))
-                         (seq-u8-fast s tab fw lend ocap q (fx- rem 1) lp1 sll1 sof1 sml1 dist cd1 onext o4)))
-                      (t
-                       (let* (((o1 !u8-vec) (u8-vec-copy out o out lp 16))
-                              ((o2 !u8-vec)
-                               (if (fx= dist 4)
-                                 (let* ((w4 (u64-or (u8-vec-u32-at o1 (fx- dst 4)) 0))
-                                        (w8 (u64-or w4 (u64-shl w4 32)))
-                                        ((m0 !u8-vec) (u8-vec-set-u64 o1 dst w8)))
-                                   (u8-vec-set-u64 m0 (fx+ dst 8) w8))
-                                 (if (fx>= dist 4) (u8-wild-match16m o1 dst dist m) (u8-wild-rle16 o1 dst dist)))))
-                         (if (fx> m 16)
-                           (seq-u8-exit o2 (fxor 6 (fxshl (fx- m 16) 4)) (fx+ q 57) rem lp1 (fxor sll1 (fxor (fxshl sof1 9) (fxshl sml1 18))) dist cd1 (fx+ dst 16))
-                           (seq-u8-fast s tab fw lend ocap q (fx- rem 1) lp1 sll1 sof1 sml1 dist cd1 onext o2))))))))))))))
+  ;; Shared ultra-lean PWF leaf body for high-density short-match blocks (`leb == 0 && meb == 0` -> `l <= 15`, `m <= 34`).
+  ;; Parameterized by `use-cmov?` so low-entropy (`int64_col`) uses branchy `resolve-dist-cd` and mixed-entropy (`Parquet DOUBLE`) uses `resolve-dist-cd-cmov2`.
+  ;; `leb == 0 && meb == 0` guarantees `need <= 9 + 9 + 8 + 31 = 57` (so `need > 57` is impossible); when all 3 tables are RLE with
+  ;; offset code 0 (`need == 0`, `bit & 7 == 7`), shift reaches 64 which is benign since every field width and `ob - 1` are 0.
+  (defmacro seq-u8-fast-body (rec-fn use-cmov? s tab fw lend ocap bit rem lp sll sof sml a cd o out)
+    (let ((res-mac (if use-cmov? 'resolve-dist-cd-cmov2 'resolve-dist-cd)))
+      `(if (fx= ,rem 0) (seq-u8-exit ,out 0 (fx+ ,bit 57) 1 ,lp (fxor ,sll (fxor (fxshl ,sof 9) (fxshl ,sml 18))) ,a ,cd ,o)
+         (let ((fl57# (fxand ,fw 1073741823)))
+           (if (fx< ,bit fl57#) (seq-u8-exit ,out 1 (fx+ ,bit 57) (fx+ ,rem 1) ,lp (fxor ,sll (fxor (fxshl ,sof 9) (fxshl ,sml 18))) ,a ,cd ,o)
+             (let* ((ll# (u64-or (i64-vec-ref ,tab ,sll) 0)) (of# (u64-or (i64-vec-ref ,tab (fx+ 512 ,sof)) 0))
+                    (ml# (u64-or (i64-vec-ref ,tab (fx+ 768 ,sml)) 0)) (need# (u64-fx (u64+ (u64+ of# ml#) ll#) 127)) (q# (fx- ,bit need#)))
+               (if (or (fx< q# fl57#) (u64> (u64-and (u64-or ll# ml#) 63488) 0))
+                 (seq-u8-exit-58 ,out (u64-fx of# 576460752303423487) (u64-fx ml# 576460752303423487) (u64-fx ll# 576460752303423487) (fx+ ,bit 57) (fx+ ,rem 1) ,lp ,a ,cd ,o)
+                 (let* ((raw# (bytes-u64-at ,s (fxshr ,bit 3))) (word# (u64-shr raw# (u64- (u64+ 57 (u64-and (u64-or ,bit 0) 7)) (u64-or need# 0))))
+                        (onb# (u64-and (u64-shr of# 7) 15)) (w1# (u64-shr word# onb#)) (ob# (u64-shr of# 19))
+                        (sof1# (u64-fx (u64+ (u64-bzhi word# onb#) (u64-and (u64-shr of# 11) 255)) 255))
+                        (mnb# (u64-and ml# 15)) (w2# (u64-shr w1# mnb#)) (m# (u64-fx (u64-shr ml# 42) 63))
+                        (sml1# (u64-fx (u64+ (u64-bzhi w1# mnb#) (u64-and (u64-shr ml# 16) 511)) 511))
+                        (lnb# (u64-and ll# 15)) (ew# (u64-shr w2# lnb#)) (l# (u64-fx (u64-shr ll# 42) 15))
+                        (sll1# (u64-fx (u64+ (u64-bzhi w2# lnb#) (u64-and (u64-shr ll# 16) 511)) 511))
+                        (v# (u64-fx (u64+ ob# (u64-and ew# (u64- ob# 1))) 4294967295)) (dst# (fx+ ,o l#)))
+                   (,res-mac v# l# ,a ,cd dist# cd1#
+                     (let ((lp1# (fx+ ,lp l#)) (onext# (fx+ dst# m#)))
+                       (cond
+                         ((fx> lp1# ,lend) (seq-u8-exit ,out 3 0 0 ,lp 0 0 0 ,o))
+                         ((or (fx<= dist# 0) (fx> dist# dst#) (fx> dist# (fxshr ,fw 30))) (seq-u8-exit ,out 9 (fx+ onext# (fx- ,lend lp1#)) 0 0 0 0 0 0))
+                         ((fx> onext# ,ocap) (exit-seq-5-fast ,out l# m# q# (fx+ ,rem 1) ,lp (fxor sll1# (fxor (fxshl sof1# 9) (fxshl sml1# 18))) dist# cd1# ,o))
+                         ((and (fx= dist# 8) (fx<= l# 4) (u64<= (u64+ (u64-or l# 0) (u64-or m# 0)) 16) (fx>= ,o 8))
+                          (let* ((msk# (u64- (u64-shl (u64-or 1 0) (u64-shl (u64-or l# 0) 3)) 1)) (prev-u# (u64-or (u8-vec-u32-at ,out (fx- ,o 8)) 0)) (lit-u# (u64-or (u8-vec-u32-at ,out ,lp) 0))
+                                 (val-lo# (u64-fx (u64-xor prev-u# (u64-and (u64-xor prev-u# lit-u#) msk#)) 4294967295))
+                                 ((o1# !u8-vec) (u8-vec-set-u32 ,out ,o val-lo#)) ((o2# !u8-vec) (u8-vec-copy o1# (fx+ ,o 4) o1# (fx- ,o 4) 4))
+                                 ((o3# !u8-vec) (if (u64<= (u64+ (u64-or l# 0) (u64-or m# 0)) 8) o2# (u8-vec-copy o2# (fx+ ,o 8) o2# ,o 8))))
+                            (,rec-fn ,s ,tab ,fw ,lend ,ocap q# (fx- ,rem 1) lp1# sll1# sof1# sml1# dist# cd1# onext# o3#)))
+                         ((and (fx>= dist# 16) (fx<= m# 16))
+                          (let (((o1# !u8-vec) (u8-vec-copy ,out ,o ,out ,lp 16))) (,rec-fn ,s ,tab ,fw ,lend ,ocap q# (fx- ,rem 1) lp1# sll1# sof1# sml1# dist# cd1# onext# (u8-vec-copy o1# dst# o1# (fx- dst# dist#) 16))))
+                         ((fx>= dist# 32)
+                          (let* (((o1# !u8-vec) (u8-vec-copy ,out ,o ,out ,lp 16)) (s0# (fx- dst# dist#)) ((o2# !u8-vec) (u8-vec-copy o1# dst# o1# s0# 32))
+                                 ((o3# !u8-vec) (if (fx<= m# 32) o2# (u8-vec-copy o2# (fx+ dst# 32) o2# (fx+ s0# 32) 4))))
+                            (,rec-fn ,s ,tab ,fw ,lend ,ocap q# (fx- ,rem 1) lp1# sll1# sof1# sml1# dist# cd1# onext# o3#)))
+                         ((fx>= dist# 16)
+                          (let* (((o1# !u8-vec) (u8-vec-copy ,out ,o ,out ,lp 16)) (s0# (fx- dst# dist#)) ((o2# !u8-vec) (u8-vec-copy o1# dst# o1# s0# 16))
+                                 ((o3# !u8-vec) (u8-vec-copy o2# (fx+ dst# 16) o2# (fx+ s0# 16) 16)) ((o4# !u8-vec) (if (fx<= m# 32) o3# (u8-vec-copy o3# (fx+ dst# 32) o3# (fx+ s0# 32) 4))))
+                            (,rec-fn ,s ,tab ,fw ,lend ,ocap q# (fx- ,rem 1) lp1# sll1# sof1# sml1# dist# cd1# onext# o4#)))
+                         ((fx= dist# 4)
+                          (let* (((o1# !u8-vec) (u8-vec-copy ,out ,o ,out ,lp 16)) (w4# (u64-or (u8-vec-u32-at o1# (fx- dst# 4)) 0)) (w8# (u64-or w4# (u64-shl w4# 32)))
+                                 ((m0# !u8-vec) (u8-vec-set-u64 o1# dst# w8#)) ((o2# !u8-vec) (u8-vec-set-u64 m0# (fx+ dst# 8) w8#)))
+                            (if (fx> m# 16) (seq-u8-exit o2# (fxor 6 (fxshl (fx- m# 16) 4)) (fx+ q# 57) ,rem lp1# (fxor sll1# (fxor (fxshl sof1# 9) (fxshl sml1# 18))) dist# cd1# (fx+ dst# 16))
+                              (,rec-fn ,s ,tab ,fw ,lend ,ocap q# (fx- ,rem 1) lp1# sll1# sof1# sml1# dist# cd1# onext# o2#))))
+                         (t
+                          (let* (((o1# !u8-vec) (u8-vec-copy ,out ,o ,out ,lp 16)) ((o2# !u8-vec) (if (fx>= dist# 4) (u8-wild-match16m o1# dst# dist# m#) (u8-wild-rle16 o1# dst# dist#))))
+                            (if (fx> m# 16) (seq-u8-exit o2# (fxor 6 (fxshl (fx- m# 16) 4)) (fx+ q# 57) ,rem lp1# (fxor sll1# (fxor (fxshl sof1# 9) (fxshl sml1# 18))) dist# cd1# (fx+ dst# 16))
+                              (,rec-fn ,s ,tab ,fw ,lend ,ocap q# (fx- ,rem 1) lp1# sll1# sof1# sml1# dist# cd1# onext# o2#)))))))))))))))
 
-  ;; Shared L1i-compact `leb == 0` PWF leaf body parameterized by `has-base` and `use-cmov?` (`resolve-dist-cd` vs `resolve-dist-cd-cmov`).
+  ;; Branchy short-match PWF leaf (`int64_col` & standalone `zstd/decompress`).
+  (def- seq-u8-fast ((s str) (tab (&i64-vec 1280)) (fw i64) (lend i64) (ocap i64) (bit i64) (rem i64) (lp i64) (sll i64) (sof i64) (sml i64) (a i64) (cd i64) (o i64) (out !u8-vec)) -> !u8-vec
+    (seq-u8-fast-body seq-u8-fast nil s tab fw lend ocap bit rem lp sll sof sml a cd o out))
+
+  ;; Branchless-cmov short-match PWF leaf (`zstd_wksp` mixed-entropy high-density blocks; shaken from stateless decompress).
+  (def- seq-u8-fast-cmov ((s str) (tab (&i64-vec 1280)) (fw i64) (lend i64) (ocap i64) (bit i64) (rem i64) (lp i64) (sll i64) (sof i64) (sml i64) (a i64) (cd i64) (o i64) (out !u8-vec)) -> !u8-vec
+    (seq-u8-fast-body seq-u8-fast-cmov t s tab fw lend ocap bit rem lp sll sof sml a cd o out))
+
+  ;; Shared L1i-compact `leb == 0` PWF leaf body parameterized by `has-base` and `use-cmov?` (`resolve-dist-cd` vs `resolve-dist-cd-cmov2`).
   (defmacro seq-u8-leaf-body (rec-fn has-base use-cmov? s tab fw lb ocap bit rem lp sll sof sml a cd o out)
     (let ((lend-ex (if has-base `(fxand ,lb 268435455) lb))
           (oob-ex (if has-base `(fx< (fx- dst# dist#) (fxshr ,lb 28)) `(fx> dist# dst#)))
-          (xor8-ok (if has-base `(fx>= (fx- ,o 8) (fxshr ,lb 28)) `(fx>= ,o 8)))
-          (res-mac (if use-cmov? 'resolve-dist-cd-cmov 'resolve-dist-cd)))
+          (res-mac (if use-cmov? 'resolve-dist-cd-cmov2 'resolve-dist-cd)))
       `(if (fx= ,rem 0) (seq-u8-exit ,out 0 (fx+ ,bit 57) 1 ,lp (fxor ,sll (fxor (fxshl ,sof 9) (fxshl ,sml 18))) ,a ,cd ,o)
          (let ((fl57# (fxand ,fw 1073741823)))
            (if (fx< ,bit fl57#) (seq-u8-exit ,out 1 (fx+ ,bit 57) (fx+ ,rem 1) ,lp (fxor ,sll (fxor (fxshl ,sof 9) (fxshl ,sml 18))) ,a ,cd ,o)
@@ -920,25 +936,25 @@
                                  ((o3# !u8-vec) (if (fx<= m# 32) o2# (u8-vec-copy o2# (fx+ dst# 32) o2# (fx+ s0# 32) 32)))
                                  ((o4# !u8-vec) (if (fx<= m# 64) o3# (u8-vec-copy o3# (fx+ dst# 64) o3# (fx+ s0# 64) 32))))
                             (,rec-fn ,s ,tab ,fw ,lb ,ocap q# (fx- ,rem 1) lp1# sll1# sof1# sml1# dist# cd1# onext# o4#)))
-                         ((and (fx= dist# 8) (fx<= l# 4) (u64<= (u64+ (u64-or l# 0) (u64-or m# 0)) 16) ,xor8-ok)
-                          (let* ((msk# (u64- (u64-shl (u64-or 1 0) (u64-shl (u64-or l# 0) 3)) 1)) (prev-u# (u64-or (u8-vec-u32-at ,out (fx- ,o 8)) 0)) (lit-u# (u64-or (u8-vec-u32-at ,out ,lp) 0))
-                                 (val-lo# (u64-fx (u64-xor prev-u# (u64-and (u64-xor prev-u# lit-u#) msk#)) 4294967295))
-                                 ((o1# !u8-vec) (u8-vec-set-u32 ,out ,o val-lo#)) ((o2# !u8-vec) (u8-vec-copy o1# (fx+ ,o 4) o1# (fx- ,o 4) 4))
-                                 ((o3# !u8-vec) (if (u64<= (u64+ (u64-or l# 0) (u64-or m# 0)) 8) o2# (u8-vec-copy o2# (fx+ ,o 8) o2# ,o 8))))
-                            (,rec-fn ,s ,tab ,fw ,lb ,ocap q# (fx- ,rem 1) lp1# sll1# sof1# sml1# dist# cd1# onext# o3#)))
+                         ,@(if use-cmov? nil
+                             `(((and (fx= dist# 8) (fx<= l# 4) (u64<= (u64+ (u64-or l# 0) (u64-or m# 0)) 16) ,(if has-base `(fx>= (fx- ,o 8) (fxshr ,lb 28)) `(fx>= ,o 8)))
+                                (let* ((msk# (u64- (u64-shl (u64-or 1 0) (u64-shl (u64-or l# 0) 3)) 1)) (prev-u# (u64-or (u8-vec-u32-at ,out (fx- ,o 8)) 0)) (lit-u# (u64-or (u8-vec-u32-at ,out ,lp) 0))
+                                       (val-lo# (u64-fx (u64-xor prev-u# (u64-and (u64-xor prev-u# lit-u#) msk#)) 4294967295))
+                                       ((o1# !u8-vec) (u8-vec-set-u32 ,out ,o val-lo#)) ((o2# !u8-vec) (u8-vec-copy o1# (fx+ ,o 4) o1# (fx- ,o 4) 4))
+                                       ((o3# !u8-vec) (if (u64<= (u64+ (u64-or l# 0) (u64-or m# 0)) 8) o2# (u8-vec-copy o2# (fx+ ,o 8) o2# ,o 8))))
+                                  (,rec-fn ,s ,tab ,fw ,lb ,ocap q# (fx- ,rem 1) lp1# sll1# sof1# sml1# dist# cd1# onext# o3#)))))
                          ((and (fx>= dist# 16) (fx<= m# 36))
                           (let* (((o1# !u8-vec) (u8-vec-copy ,out ,o ,out ,lp 16)) (s0# (fx- dst# dist#)) ((o2# !u8-vec) (u8-vec-copy o1# dst# o1# s0# 16))
                                  ((o3# !u8-vec) (if (fx<= m# 16) o2# (u8-vec-copy o2# (fx+ dst# 16) o2# (fx+ s0# 16) 16)))
                                  ((o4# !u8-vec) (if (fx<= m# 32) o3# (u8-vec-copy o3# (fx+ dst# 32) o3# (fx+ s0# 32) 4))))
                             (,rec-fn ,s ,tab ,fw ,lb ,ocap q# (fx- ,rem 1) lp1# sll1# sof1# sml1# dist# cd1# onext# o4#)))
-                         ((fx<= m# 16)
-                          (let* (((o1# !u8-vec) (u8-vec-copy ,out ,o ,out ,lp 16))
-                                 ((o2# !u8-vec) (if (fx>= dist# 16) (u8-vec-copy o1# dst# o1# (fx- dst# dist#) 16) (if (fx>= dist# 4) (u8-wild-match16m o1# dst# dist# m#) (u8-wild-rle16 o1# dst# dist#)))))
-                            (,rec-fn ,s ,tab ,fw ,lb ,ocap q# (fx- ,rem 1) lp1# sll1# sof1# sml1# dist# cd1# onext# o2#)))
                          (t
                           (let* (((o1# !u8-vec) (u8-vec-copy ,out ,o ,out ,lp 16))
-                                 ((o2# !u8-vec) (if (fx>= dist# 16) (u8-vec-copy o1# dst# o1# (fx- dst# dist#) 16) (if (fx>= dist# 4) (u8-wild-match16m o1# dst# dist# 16) (u8-wild-rle16 o1# dst# dist#)))))
-                            (seq-u8-exit o2# (fxor 6 (fxshl (fx- m# 16) 4)) (fx+ q# 57) ,rem lp1# (fxor sll1# (fxor (fxshl sof1# 9) (fxshl sml1# 18))) dist# cd1# (fx+ dst# 16)))))))))))))))
+                                 ((o2# !u8-vec) (if (fx>= dist# 16) (u8-vec-copy o1# dst# o1# (fx- dst# dist#) 16)
+                                                  (if (fx>= dist# 4) (u8-wild-match16m o1# dst# dist# (if (fx< m# 16) m# 16)) (u8-wild-rle16 o1# dst# dist#)))))
+                            (if (fx<= m# 16)
+                              (,rec-fn ,s ,tab ,fw ,lb ,ocap q# (fx- ,rem 1) lp1# sll1# sof1# sml1# dist# cd1# onext# o2#)
+                              (seq-u8-exit o2# (fxor 6 (fxshl (fx- m# 16) 4)) (fx+ q# 57) ,rem lp1# (fxor sll1# (fxor (fxshl sof1# 9) (fxshl sml1# 18))) dist# cd1# (fx+ dst# 16))))))))))))))))
 
   ;; Unified L1i-compact single-frame (`base == 0`, `dn == 0`) PWF leaf sequence loop (`leb == 0` inline, rare `leb != 0` via `exit-58`).
   (def- seq-u8-leaf ((s str) (tab (&i64-vec 1280)) (fw i64) (lend i64) (ocap i64) (bit i64) (rem i64) (lp i64) (sll i64) (sof i64) (sml i64) (a i64) (cd i64) (o i64) (out !u8-vec)) -> !u8-vec
@@ -948,41 +964,45 @@
   (def- seq-u8-leaf-cmov ((s str) (tab (&i64-vec 1280)) (fw i64) (lend i64) (ocap i64) (bit i64) (rem i64) (lp i64) (sll i64) (sof i64) (sml i64) (a i64) (cd i64) (o i64) (out !u8-vec)) -> !u8-vec
     (seq-u8-leaf-body seq-u8-leaf-cmov nil t s tab fw lend ocap bit rem lp sll sof sml a cd o out))
 
-  ;; Shared IPA preheader bounds check proving 0-BCE invariants for `seq-u8-leaf*`, `seq-u8-fast`, `seq-u8-lit*`.
-  (defmacro leaf-preheader-bad? (u s o lp lend ocap bit57 count a cd)
+  ;; Shared IPA preheader bounds check proving 0-BCE invariants (including `bit57 >= fl57` once per block!).
+  (defmacro leaf-preheader-bad? (u s o lp lend ocap bit57 fw count a cd)
     `(or (fx< ,u 256) (fx< ,o 0) (fx< ,lp 0) (fx< ,lend 0) (fx< ,ocap 0) (fx>= ,ocap 268435456) (fx>= ,lend 268435456)
-         (fx> ,o ,ocap) (fx> ,lp ,lend) (fx< ,bit57 0) (fx> ,bit57 1073741823) (fx<= ,count 1) (fx> ,count 1048575)
+         (fx> ,o ,ocap) (fx> ,lp ,lend) (fx< ,bit57 0) (fx< ,bit57 (fxand ,fw 1073741823)) (fx> ,bit57 1073741823) (fx<= ,count 1) (fx> ,count 1048575)
          (fx< ,a 1) (fx>= ,a 268435456) (fx< ,cd 0) (fx>= ,cd 72057594037927936) (fx> ,ocap (fx- ,u 256))
-         (fx> ,lend (fx- ,u 256)) (fx< (len ,s) 8) (fx> ,bit57 (fxshl (fx- (len ,s) 8) 3))))
+         (fx> ,lend (fx- ,u 128)) (fx< (len ,s) 8) (fx> ,bit57 (fxshl (fx- (len ,s) 8) 3))))
 
-  ;; Non-recursive IPA preheader proving straight-line zero-BCE bounds for `seq-u8-leaf` / `seq-u8-fast` / `seq-u8-lit`.
+  ;; Heuristic routing probe on `tab[512..]` (exact at `of_lg == 8`: spread ranks 88/231 -> `34.4% <= p_0 < 90.2%`; routing only).
+  (defmacro of-high-entropy? (tab)
+    `(and (fx= (fxshr (i64-vec-ref ,tab 520) 19) 1) (not (fx= (fxshr (i64-vec-ref ,tab 533) 19) 1))))
+
+  ;; Non-recursive IPA preheader proving straight-line zero-BCE bounds for stateless `zstd/decompress` (`seq-u8-fast` branchy).
   (def- run-u8-seq-leaf ((s str) (tab (&i64-vec 1280)) (fw i64) (lend i64) (ocap i64) (bit57 i64) (count i64) (lp i64) (states i64) (a i64) (cd i64) (o i64) (out !u8-vec)) -> !u8-vec
     (cond
-      ((leaf-preheader-bad? (u8-vec-len out) s o lp lend ocap bit57 count a cd) (seq-u8-exit out 1 (fx+ bit57 57) count lp states a cd o))
-      ((fx> (fx- lend lp) (fxshl count 4))
-       (seq-u8-lit s tab fw lend ocap bit57 (fx- count 1) lp (fxand states 511) (fxand (fxshr states 9) 255) (fxand (fxshr states 18) 511) a cd o out))
-      ((fx> (fx- lend lp) (fxshl count 1))
-       (seq-u8-lit-med s tab fw lend ocap bit57 (fx- count 1) lp (fxand states 511) (fxand (fxshr states 9) 255) (fxand (fxshr states 18) 511) a cd o out))
-      ((or (fx>= count 8192) (fx<= (fx- ocap o) (fxshl count 4)))
-       (seq-u8-fast s tab fw lend ocap bit57 (fx- count 1) lp (fxand states 511) (fxand (fxshr states 9) 255) (fxand (fxshr states 18) 511) a cd o out))
+      ((leaf-preheader-bad? (u8-vec-len out) s o lp lend ocap bit57 fw count a cd) (seq-u8-exit out 1 (fx+ bit57 57) count lp states a cd o))
+      ((fx> (fx- lend lp) (fxshl count 4)) (seq-u8-lit s tab fw lend ocap bit57 (fx- count 1) lp (fxand states 511) (fxand (fxshr states 9) 255) (fxand (fxshr states 18) 511) a cd o out))
+      ((fx> (fx- lend lp) (fxshl count 1)) (seq-u8-lit-med s tab fw lend ocap bit57 (fx- count 1) lp (fxand states 511) (fxand (fxshr states 9) 255) (fxand (fxshr states 18) 511) a cd o out))
+      ((or (fx>= count 8192) (fx<= (fx- ocap o) (fxshl count 4))) (seq-u8-fast s tab fw lend ocap bit57 (fx- count 1) lp (fxand states 511) (fxand (fxshr states 9) 255) (fxand (fxshr states 18) 511) a cd o out))
       (t (seq-u8-leaf s tab fw lend ocap bit57 (fx- count 1) lp (fxand states 511) (fxand (fxshr states 9) 255) (fxand (fxshr states 18) 511) a cd o out))))
+
+  ;; Non-recursive IPA preheader proving straight-line zero-BCE bounds for mixed-entropy `seq-u8-fast-cmov` (shaken from stateless decompress).
+  (def- run-u8-seq-fcmov ((s str) (tab (&i64-vec 1280)) (fw i64) (lend i64) (ocap i64) (bit57 i64) (count i64) (lp i64) (states i64) (a i64) (cd i64) (o i64) (out !u8-vec)) -> !u8-vec
+    (if (leaf-preheader-bad? (u8-vec-len out) s o lp lend ocap bit57 fw count a cd)
+      (seq-u8-exit out 1 (fx+ bit57 57) count lp states a cd o)
+      (seq-u8-fast-cmov s tab fw lend ocap bit57 (fx- count 1) lp (fxand states 511) (fxand (fxshr states 9) 255) (fxand (fxshr states 18) 511) a cd o out)))
 
   ;; High-count 1-block cmov IPA preheader (second distinct caller keeps `seq-u8-leaf-cmov` out of `one1` inlining -> 0 spills).
   (def- run-u8-seq-cmov-hi ((s str) (tab (&i64-vec 1280)) (fw i64) (lend i64) (ocap i64) (bit57 i64) (count i64) (lp i64) (states i64) (a i64) (cd i64) (o i64) (out !u8-vec)) -> !u8-vec
-    (if (leaf-preheader-bad? (u8-vec-len out) s o lp lend ocap bit57 count a cd)
+    (if (leaf-preheader-bad? (u8-vec-len out) s o lp lend ocap bit57 fw count a cd)
       (seq-u8-exit out 1 (fx+ bit57 57) count lp states a cd o)
       (seq-u8-leaf-cmov s tab fw lend ocap bit57 (fx- count 1) lp (fxand states 511) (fxand (fxshr states 9) 255) (fxand (fxshr states 18) 511) a cd o out)))
 
-  ;; Primary 1-block cmov IPA preheader routing low/medium/fast literal ratios identically and cold-TAGE general blocks to `seq-u8-leaf-cmov`.
+  ;; Primary 1-block cmov IPA preheader routing cold-TAGE general blocks to `seq-u8-leaf-cmov` (shaken from stateless/Parquet binaries).
   (def- run-u8-seq-cmov-lo ((s str) (tab (&i64-vec 1280)) (fw i64) (lend i64) (ocap i64) (bit57 i64) (count i64) (lp i64) (states i64) (a i64) (cd i64) (o i64) (out !u8-vec)) -> !u8-vec
     (cond
-      ((leaf-preheader-bad? (u8-vec-len out) s o lp lend ocap bit57 count a cd) (seq-u8-exit out 1 (fx+ bit57 57) count lp states a cd o))
-      ((fx> (fx- lend lp) (fxshl count 4))
-       (seq-u8-lit s tab fw lend ocap bit57 (fx- count 1) lp (fxand states 511) (fxand (fxshr states 9) 255) (fxand (fxshr states 18) 511) a cd o out))
-      ((fx> (fx- lend lp) (fxshl count 1))
-       (seq-u8-lit-med s tab fw lend ocap bit57 (fx- count 1) lp (fxand states 511) (fxand (fxshr states 9) 255) (fxand (fxshr states 18) 511) a cd o out))
-      ((or (fx>= count 8192) (fx<= (fx- ocap o) (fxshl count 4)))
-       (seq-u8-fast s tab fw lend ocap bit57 (fx- count 1) lp (fxand states 511) (fxand (fxshr states 9) 255) (fxand (fxshr states 18) 511) a cd o out))
+      ((leaf-preheader-bad? (u8-vec-len out) s o lp lend ocap bit57 fw count a cd) (seq-u8-exit out 1 (fx+ bit57 57) count lp states a cd o))
+      ((fx> (fx- lend lp) (fxshl count 4)) (seq-u8-lit s tab fw lend ocap bit57 (fx- count 1) lp (fxand states 511) (fxand (fxshr states 9) 255) (fxand (fxshr states 18) 511) a cd o out))
+      ((fx> (fx- lend lp) (fxshl count 1)) (seq-u8-lit-med s tab fw lend ocap bit57 (fx- count 1) lp (fxand states 511) (fxand (fxshr states 9) 255) (fxand (fxshr states 18) 511) a cd o out))
+      ((or (fx>= count 8192) (fx<= (fx- ocap o) (fxshl count 4))) (seq-u8-fast s tab fw lend ocap bit57 (fx- count 1) lp (fxand states 511) (fxand (fxshr states 9) 255) (fxand (fxshr states 18) 511) a cd o out))
       ((fx>= count 4096) (run-u8-seq-cmov-hi s tab fw lend ocap bit57 count lp states a cd o out))
       (t (seq-u8-leaf-cmov s tab fw lend ocap bit57 (fx- count 1) lp (fxand states 511) (fxand (fxshr states 9) 255) (fxand (fxshr states 18) 511) a cd o out))))
 
@@ -993,7 +1013,7 @@
   ;; Non-recursive IPA preheader proving straight-line zero-BCE bounds for multi-frame `seq-u8-bulk-at`.
   (def- run-u8-seq-at-leaf ((s str) (tab (&i64-vec 1280)) (fw i64) (lend i64) (ocap i64) (base i64)
                              (bit57 i64) (count i64) (lp i64) (states i64) (a i64) (cd i64) (o i64) (out !u8-vec)) -> !u8-vec
-    (if (or (fx< base 0) (fx>= base 268435456) (fx< o base) (leaf-preheader-bad? (u8-vec-len out) s o lp lend ocap bit57 count a cd))
+    (if (or (fx< base 0) (fx>= base 268435456) (fx< o base) (leaf-preheader-bad? (u8-vec-len out) s o lp lend ocap bit57 fw count a cd))
       (seq-u8-exit out 1 (fx+ bit57 57) count lp states a cd o)
       (seq-u8-bulk-at s tab fw (fxor lend (fxshl base 28)) ocap bit57 (fx- count 1) lp
                       (fxand states 511) (fxand (fxshr states 9) 255) (fxand (fxshr states 18) 511) a cd o out)))
@@ -1066,20 +1086,20 @@
                                  ((o3# !u8-vec) (u8-vec-copy o2# (fx+ dst# 32) ,du8 (fx+ soff# 32) 4)))
                             (,rec-fn ,s ,du8 ,tab ,fdn ,lend ,dcap q# ,next-cb lp1# st1# dist# cd1# total# o3#))))))))))))))
 
-  ;; 14-param compact PWF single-frame (`base == 0`) dictionary sequence decoder (`fdn = floor57 | (dn << 30)`).
+  ;; 14-param single-frame (`base == 0`) dictionary PWF leaf decoder (`fdn = floor57 | (dn << 30)`).
   (def- seq-u8-dict-leaf ((s str) (du8 &u8-vec) (tab (&i64-vec 1280)) (fdn i64) (lend i64) (dcap i64)
                           (bit i64) (count i64) (lp i64) (st i64) (a i64) (cd i64) (o i64) (out !u8-vec)) -> !u8-vec
     (dict-leaf-body seq-u8-dict-leaf nil s du8 tab fdn lend dcap bit count lp st a cd o out))
 
-  ;; 14-param multi-frame (`base > 0`) dictionary sequence decoder (`cb = count | (base << 20)`, shaken out of all 12 std/dict binaries).
+  ;; 14-param multi-frame (`base > 0`) dictionary PWF leaf decoder (`cb = count | (base << 20)`, shaken from stateless decompress).
   (def- seq-u8-dict-at ((s str) (du8 &u8-vec) (tab (&i64-vec 1280)) (fdn i64) (lend i64) (dcap i64)
                         (bit i64) (cb i64) (lp i64) (st i64) (a i64) (cd i64) (o i64) (out !u8-vec)) -> !u8-vec
     (dict-leaf-body seq-u8-dict-at t s du8 tab fdn lend dcap bit cb lp st a cd o out))
 
-  ;; Non-recursive IPA preheader proving straight-line bounds for multi-frame `seq-u8-dict-at`.
+  ;; Non-recursive IPA preheader proving straight-line zero-BCE bounds for multi-frame `seq-u8-dict-at`.
   (def- run-u8-dict-at-leaf ((s str) (du8 &u8-vec) (tab (&i64-vec 1280)) (fdn i64) (lend i64) (dcap i64) (base i64)
                               (bit57 i64) (count i64) (lp i64) (states i64) (a i64) (cd i64) (o i64) (out !u8-vec)) -> !u8-vec
-    (if (or (fx< base 0) (fx>= base 268435456) (fx< o base) (leaf-preheader-bad? (u8-vec-len out) s o lp lend dcap bit57 count a cd))
+    (if (or (fx< base 0) (fx>= base 268435456) (fx< o base) (leaf-preheader-bad? (u8-vec-len out) s o lp lend dcap bit57 fdn count a cd))
       (seq-u8-exit out 1 (fx+ bit57 57) count lp states a cd o)
       (seq-u8-dict-at s du8 tab fdn lend dcap bit57 (fxor count (fxshl base 20)) lp states a cd o out)))
 
@@ -1097,25 +1117,25 @@
            (lenda (if prom? (fx+ lpa (fx- lend lp)) lend)))
       (u8-write-seq-u8-at oa fbase dict du8 lenda lpa l dist m pos)))
 
-  ;; Direct self-tail-recursive step macro for `run-u8-seq-0` / `run-u8-seq-at` so even `--wasm-no-tail-call` compiles as O(1) loop.
+  ;; Executes the final sequence of a block and stamps the zero-error exit trailer (shared across all 3 drivers).
+  (defmacro finish-final-seq-exit (out base bcap dict du8 lend lp l dist m pos rc rd)
+    `(let* ((rem# (fx- ,lend (fx+ ,lp ,l))) (fin# (fx+ (fx+ (fx+ ,pos ,l) ,m) rem#)))
+       (seq-u8-exit-full (finish-final-seq-u8 ,out ,base ,bcap ,dict ,du8 ,lend ,lp ,l ,dist ,m ,pos rem#) 0 0 0 0 0 ,dist ,rc ,rd fin#)))
+
+  ;; Direct self-tail-recursive step macro for `run-u8-seq-0` / `run-u8-seq-0-fcmov` / `run-u8-seq-0-cmov` / `run-u8-seq-at` (O(1) Wasm32 stack).
   (defmacro step-seq-u8 (rec-fn has-base s dict du8 dn tab end floor lend cap wlim base nq ncnt lp nst l dist m rc rd pos out)
-    `(let* ((bcap# (fx+ ,base ,cap))
-            (no1# (fx+ (fx+ ,pos ,l) ,m))
-            (u0# (u8-vec-len ,out))
-            (prom?# (seq-space-prom? u0# no1# ,lp ,lend))
-            (lpa# (if prom?# (fx+ bcap# 256) ,lp))
-            (lenda# (if prom?# (fx+ lpa# (fx- ,lend ,lp)) ,lend))
+    `(let* ((bcap# (fx+ ,base ,cap)) (no1# (fx+ (fx+ ,pos ,l) ,m)) (prom?# (seq-space-prom? (u8-vec-len ,out) no1# ,lp ,lend))
+            (lpa# (if prom?# (fx+ bcap# 256) ,lp)) (lenda# (if prom?# (fx+ lpa# (fx- ,lend ,lp)) ,lend))
             ((o2# !u8-vec) (write-seq-u8-prom ,out bcap# ,base ,dict ,du8 ,lend ,lp ,l ,dist ,m ,pos prom?#))
-            (u2# (u8-vec-len o2#))
-            (lp2# (fx+ lpa# ,l))
-            (ecap# (block-ecap bcap# u2# lp2# ,base ,dn no1# ,wlim)))
+            (lp2# (fx+ lpa# ,l)) (ecap# (block-ecap bcap# (u8-vec-len o2#) lp2# ,base ,dn no1# ,wlim)))
        ,(if has-base
           `(,rec-fn ,s ,dict ,du8 ,dn ,tab ,end ,floor lenda# ,cap ecap# ,wlim ,base ,nq ,ncnt lp2# ,nst ,dist ,rc ,rd no1# o2#)
           `(,rec-fn ,s ,dict ,du8 ,dn ,tab ,end ,floor lenda# ,cap ecap# ,wlim ,nq ,ncnt lp2# ,nst ,dist ,rc ,rd no1# o2#))))
 
-  ;; Shared sequence block loop body parameterized by self-recursion target (`base == 0` vs `base > 0`) and leaf preheader.
-  (defmacro run-u8-seq-core (rec-fn has-base leaf-fn s dict du8 dn tab end floor lend cap ocap wlim base bit count lp states a c d o out)
-    `(let* ((end8 (fxshl ,end 3)) (dict-active (and (fx> ,dn 0) (fx<= (fx- ,o ,base) ,wlim)))
+  ;; Shared sequence block loop body parameterized by self-recursion target (`base == 0` vs `base > 0`), leaf preheader, and `no-dict?`.
+  ;; Keep the pre-call bounds guard straight-line inline so `ipa-ub` proves 0-BCE for `seq-u8-dict-leaf` directly at the call site.
+  (defmacro run-u8-seq-core (rec-fn has-base no-dict? leaf-fn s dict du8 dn tab end floor lend cap ocap wlim base bit count lp states a c d o out)
+    `(let* ((end8 (fxshl ,end 3)) (dict-active ,(if no-dict? 'nil `(and (fx> ,dn 0) (fx<= (fx- ,o ,base) ,wlim))))
             (bit57 (fx- ,bit 57)) (floor57 (fx- ,floor 57)))
        (if (or (fx< ,base 0) (fx>= ,base 268435456) (fx> ,base ,o)
                (fx< ,ocap 0) (fx< ,lend 0) (fx< ,o 0) (fx< ,lp 0) (fx< bit57 0) (fx< floor57 0)
@@ -1123,32 +1143,36 @@
                (fx>= ,ocap 268435456) (fx> ,o ,ocap) (fx> ,lp ,lend) (fx>= ,count 1048576)
                (fx< ,floor 0) (fx>= ,floor 1073741767) (fx>= ,wlim 268435456)
                (fx> ,lend (fx- (u8-vec-len ,out) 128)) (fx>= ,lend 268435456) (fx> ,ocap (fx- (u8-vec-len ,out) 256))
-               (and dict-active (or (fx> ,ocap (fx+ ,base ,wlim)) (not (fx= (u8-vec-len ,du8) (fx+ ,dn 64))) (fx>= (fx+ ,wlim ,dn) 268435456)))
+               ,@(if no-dict? nil `((and dict-active (or (fx> ,ocap (fx+ ,base ,wlim)) (not (fx= (u8-vec-len ,du8) (fx+ ,dn 64))) (fx>= (fx+ ,wlim ,dn) 268435456)))))
                (not (can-enter-leaf? ,count ,bit end8 ,a ,c ,d ,base ,cap))
                (fx< (len ,s) 8) (fx> bit57 (fxshl (fx- (len ,s) 8) 3)))
-         (let ((final? (fx<= ,count 1)) (lpos (fx- ,o ,base)))
-           (bind ((e2 i64) (l i64) (m i64) (dist i64) (rep i64) (nq i64) (nst i64))
-                 (decode-seq-slow-1280 ,s ,tab ,end ,floor ,lend ,cap ,wlim ,dn ,bit ,lp ,states ,a ,c ,d lpos final?)
-             (if (not (fx= e2 0)) (seq-u8-exit-full ,out e2 ,bit ,count ,lp ,states ,a ,c ,d ,o)
-               (let ((ra dist) (rc (next-repeat-c rep ,a ,c)) (rd (next-repeat-d rep ,c ,d)))
-                 (if final?
-                   (let* ((rem (fx- ,lend (fx+ ,lp l))) (fin (fx+ (fx+ (fx+ ,o l) m) rem))
-                          ((o3 !u8-vec) (finish-final-seq-u8 ,out ,base (fx+ ,base ,cap) ,dict ,du8 ,lend ,lp l dist m ,o rem)))
-                     (seq-u8-exit-full o3 0 0 0 0 0 ra rc rd fin))
-                   (step-seq-u8 ,rec-fn ,has-base ,s ,dict ,du8 ,dn ,tab ,end ,floor ,lend ,cap ,wlim ,base
-                                nq (fx- ,count 1) ,lp nst l dist m rc rd ,o ,out))))))
+         ,(if no-dict?
+            `(run-u8-seq-0 ,s ,dict ,du8 ,dn ,tab ,end ,floor ,lend ,cap ,ocap ,wlim ,bit ,count ,lp ,states ,a ,c ,d ,o ,out)
+            `(let ((final? (fx<= ,count 1)))
+               (bind ((e2 i64) (l i64) (m i64) (dist i64) (rep i64) (nq i64) (nst i64))
+                     (decode-seq-slow-1280 ,s ,tab ,end ,floor ,lend ,cap ,wlim ,dn ,bit ,lp ,states ,a ,c ,d (fx- ,o ,base) final?)
+                 (if (not (fx= e2 0)) (seq-u8-exit-full ,out e2 ,bit ,count ,lp ,states ,a ,c ,d ,o)
+                   (let ((rc (next-repeat-c rep ,a ,c)) (rd (next-repeat-d rep ,c ,d)))
+                     (if final?
+                       (finish-final-seq-exit ,out ,base (fx+ ,base ,cap) ,dict ,du8 ,lend ,lp l dist m ,o rc rd)
+                       (step-seq-u8 ,rec-fn ,has-base ,s ,dict ,du8 ,dn ,tab ,end ,floor ,lend ,cap ,wlim ,base
+                                    nq (fx- ,count 1) ,lp nst l dist m rc rd ,o ,out)))))))
          (let* ((bcap (fx+ ,base ,cap)) (fw (fxor floor57 (fxshl ,wlim 30)))
-                ((o1 !u8-vec) ,(if has-base
-                                 `(if dict-active
-                                    (run-u8-dict-at-leaf ,s ,du8 ,tab (fxor floor57 (fxshl ,dn 30)) ,lend ,ocap ,base bit57 ,count ,lp ,states
-                                                         ,a (fxor ,c (fxshl ,d 28)) ,o ,out)
-                                    (run-u8-seq-at-leaf ,s ,tab fw ,lend ,ocap ,base bit57 ,count ,lp ,states
-                                                        ,a (fxor ,c (fxshl ,d 28)) ,o ,out))
-                                 `(if dict-active
-                                    (seq-u8-dict-leaf ,s ,du8 ,tab (fxor floor57 (fxshl ,dn 30)) ,lend ,ocap bit57 ,count ,lp ,states
-                                                      ,a (fxor ,c (fxshl ,d 28)) ,o ,out)
-                                    (,leaf-fn ,s ,tab fw ,lend ,ocap bit57 ,count ,lp ,states
-                                              ,a (fxor ,c (fxshl ,d 28)) ,o ,out))))
+                ((o1 !u8-vec) ,(cond
+                                 (has-base
+                                  `(if dict-active
+                                     (run-u8-dict-at-leaf ,s ,du8 ,tab (fxor floor57 (fxshl ,dn 30)) ,lend ,ocap ,base bit57 ,count ,lp ,states
+                                                          ,a (fxor ,c (fxshl ,d 28)) ,o ,out)
+                                     (run-u8-seq-at-leaf ,s ,tab fw ,lend ,ocap ,base bit57 ,count ,lp ,states
+                                                         ,a (fxor ,c (fxshl ,d 28)) ,o ,out)))
+                                 (no-dict?
+                                  `(,leaf-fn ,s ,tab fw ,lend ,ocap bit57 ,count ,lp ,states ,a (fxor ,c (fxshl ,d 28)) ,o ,out))
+                                 (t
+                                  `(if dict-active
+                                     (seq-u8-dict-leaf ,s ,du8 ,tab (fxor floor57 (fxshl ,dn 30)) ,lend ,ocap bit57 ,count ,lp ,states
+                                                       ,a (fxor ,c (fxshl ,d 28)) ,o ,out)
+                                     (,leaf-fn ,s ,tab fw ,lend ,ocap bit57 ,count ,lp ,states
+                                               ,a (fxor ,c (fxshl ,d 28)) ,o ,out)))))
                 (u (u8-vec-len o1)) (b1 (u8-vec-u56-at o1 (fx- u 40))) (err (u8-vec-u32-at o1 (fx- u 32)))
                 (cnt1 (u8-vec-u32-at o1 (fx- u 28))) (lp1 (u8-vec-u32-at o1 (fx- u 24))) (st1 (u8-vec-u32-at o1 (fx- u 20)))
                 (a1 (u8-vec-u32-at o1 (fx- u 16))) (c1 (u8-vec-u32-at o1 (fx- u 12)))
@@ -1184,32 +1208,31 @@
                       (step-seq-u8 ,rec-fn ,has-base ,s ,dict ,du8 ,dn ,tab ,end ,floor ,lend ,cap ,wlim ,base nq (fx- cnt1 1) lp1 nst l dist m rc rd pos1 o1))))))
              ((fx= err 9) (seq-u8-exit-full o1 (if (fx> b1 bcap) 4 8) 0 0 0 0 0 0 0 0))
              ((fx>= err 3) o1)
-             ((fx= err 0)
-              (bind ((e2 i64) (l i64) (m i64) (dist i64) (rep i64) (_nq i64) (_nst i64))
-                    (decode-seq-slow-1280 ,s ,tab ,end ,floor ,lend ,cap ,wlim ,dn b1 lp1 st1 a1 c1 d1 (fx- pos1 ,base) t)
-                (if (not (fx= e2 0)) (seq-u8-exit-full o1 e2 b1 cnt1 lp1 st1 a1 c1 d1 pos1)
-                  (let* ((rem (fx- ,lend (fx+ lp1 l))) (fin (fx+ (fx+ (fx+ pos1 l) m) rem))
-                         ((o3 !u8-vec) (finish-final-seq-u8 o1 ,base bcap ,dict ,du8 ,lend lp1 l dist m pos1 rem))
-                         (ra dist) (rc (next-repeat-c rep a1 c1)) (rd (next-repeat-d rep c1 d1)))
-                    (seq-u8-exit-full o3 0 0 0 0 0 ra rc rd fin)))))
              (t
-              (bind ((e2 i64) (l i64) (m i64) (dist i64) (rep i64) (nq i64) (nst i64))
-                    (decode-seq-slow-1280 ,s ,tab ,end ,floor ,lend ,cap ,wlim ,dn b1 lp1 st1 a1 c1 d1 (fx- pos1 ,base) nil)
-                (if (not (fx= e2 0)) (seq-u8-exit-full o1 e2 b1 cnt1 lp1 st1 a1 c1 d1 pos1)
-                  (let ((rc (next-repeat-c rep a1 c1)) (rd (next-repeat-d rep c1 d1)))
-                    (step-seq-u8 ,rec-fn ,has-base ,s ,dict ,du8 ,dn ,tab ,end ,floor ,lend ,cap ,wlim ,base nq (fx- cnt1 1) lp1 nst l dist m rc rd pos1 o1))))))))))
+              (let ((final? (fx= err 0)))
+                (bind ((e2 i64) (l i64) (m i64) (dist i64) (rep i64) (nq i64) (nst i64))
+                      (decode-seq-slow-1280 ,s ,tab ,end ,floor ,lend ,cap ,wlim ,dn b1 lp1 st1 a1 c1 d1 (fx- pos1 ,base) final?)
+                  (if (not (fx= e2 0)) (seq-u8-exit-full o1 e2 b1 cnt1 lp1 st1 a1 c1 d1 pos1)
+                    (let ((rc (next-repeat-c rep a1 c1)) (rd (next-repeat-d rep c1 d1)))
+                      (if final?
+                        (finish-final-seq-exit o1 ,base bcap ,dict ,du8 ,lend lp1 l dist m pos1 rc rd)
+                        (step-seq-u8 ,rec-fn ,has-base ,s ,dict ,du8 ,dn ,tab ,end ,floor ,lend ,cap ,wlim ,base nq (fx- cnt1 1) lp1 nst l dist m rc rd pos1 o1))))))))))))
 
-  ;; Single-frame (`base == 0`) sequence driver: links only `seq-u8-bulk` and `seq-u8-dict-leaf` (shakes `seq-u8-bulk-at`).
+  ;; Single-frame (`base == 0`) sequence driver: links only `seq-u8-leaf`, `seq-u8-fast`, and `seq-u8-dict-leaf` (stateless decompress).
   (def- run-u8-seq-0 ((s str) (dict str) (du8 u8-vec) (dn i64) (tab (&i64-vec 1280)) (end i64) (floor i64) (lend i64) (cap i64) (ocap i64) (wlim i64) (bit i64) (count i64) (lp i64) (states i64) (a i64) (c i64) (d i64) (o i64) (out !u8-vec)) -> !u8-vec
-    (run-u8-seq-core run-u8-seq-0 nil run-u8-seq-leaf s dict du8 dn tab end floor lend cap ocap wlim 0 bit count lp states a c d o out))
+    (run-u8-seq-core run-u8-seq-0 nil nil run-u8-seq-leaf s dict du8 dn tab end floor lend cap ocap wlim 0 bit count lp states a c d o out))
 
-  ;; Single-block (`base == 0`, cold-TAGE) sequence driver routing to branchless-cmov `seq-u8-leaf-cmov` (shaken from stateless decompress).
+  ;; Dict-free (`dn == 0`) mixed-entropy `seq-u8-fast-cmov` driver (hands off `bad?` once to `run-u8-seq-0`; shaken from stateless decompress).
+  (def- run-u8-seq-0-fcmov ((s str) (dict str) (du8 u8-vec) (dn i64) (tab (&i64-vec 1280)) (end i64) (floor i64) (lend i64) (cap i64) (ocap i64) (wlim i64) (bit i64) (count i64) (lp i64) (states i64) (a i64) (c i64) (d i64) (o i64) (out !u8-vec)) -> !u8-vec
+    (run-u8-seq-core run-u8-seq-0-fcmov nil t run-u8-seq-fcmov s dict du8 dn tab end floor lend cap ocap wlim 0 bit count lp states a c d o out))
+
+  ;; Single-block (`base == 0`, cold-TAGE) sequence driver routing to `seq-u8-leaf-cmov` (shaken from stateless/Parquet binaries).
   (def- run-u8-seq-0-cmov ((s str) (dict str) (du8 u8-vec) (dn i64) (tab (&i64-vec 1280)) (end i64) (floor i64) (lend i64) (cap i64) (ocap i64) (wlim i64) (bit i64) (count i64) (lp i64) (states i64) (a i64) (c i64) (d i64) (o i64) (out !u8-vec)) -> !u8-vec
-    (run-u8-seq-core run-u8-seq-0-cmov nil run-u8-seq-cmov-lo s dict du8 dn tab end floor lend cap ocap wlim 0 bit count lp states a c d o out))
+    (run-u8-seq-core run-u8-seq-0-cmov nil nil run-u8-seq-cmov-lo s dict du8 dn tab end floor lend cap ocap wlim 0 bit count lp states a c d o out))
 
   ;; Multi-frame (`base > 0`) sequence driver enforcing per-frame history floor `base` via `seq-u8-bulk-at`.
   (def- run-u8-seq-at ((s str) (dict str) (du8 u8-vec) (dn i64) (tab (&i64-vec 1280)) (end i64) (floor i64) (lend i64) (cap i64) (ocap i64) (wlim i64) (base i64) (bit i64) (count i64) (lp i64) (states i64) (a i64) (c i64) (d i64) (o i64) (out !u8-vec)) -> !u8-vec
-    (run-u8-seq-core run-u8-seq-at t run-u8-seq-leaf s dict du8 dn tab end floor lend cap ocap wlim base bit count lp states a c d o out))
+    (run-u8-seq-core run-u8-seq-at t nil run-u8-seq-leaf s dict du8 dn tab end floor lend cap ocap wlim base bit count lp states a c d o out))
 
   ;; General sequence driver routing `base == 0` to `run-u8-seq-0` and `base > 0` to `run-u8-seq-at`.
   (def- run-u8-seq ((s str) (dict str) (du8 u8-vec) (dn i64) (tab (&i64-vec 1280))
@@ -1346,7 +1369,7 @@
       (u8-copy-str-loop out lbase s lstart k)
       (h/decode-literals-into-at s lkind lfmt lstart start k tree lbase out)))
 
-  ;; Shared sequence-section launcher parameterized by `run-u8-seq-0` / `run-u8-seq-0-cmov` (`base == 0`) vs `run-u8-seq` (`base >= 0`).
+  ;; Shared sequence-section launcher parameterized by `has-base` and single-frame driver `seq0-fn`.
   (defmacro direct-exec-seqs-core (has-base seq0-fn s dict du8 win dn base tab end start ll-lg of-lg ml-lg lbase k cap-abs blk-cap? count r1 r2 r3 o out)
     `(let* ((floor (fxshl ,start 3)) (cur (f/reverse-end ,s ,start ,end))
             (a (fx- cur ,ll-lg)) (c (fx- a ,of-lg)) (d (fx- c ,ml-lg)))
@@ -1367,11 +1390,15 @@
                  ((fx> e2 5) (if (fx< u 36) o2 (u8-vec-set-u32 o2 (fx- u 32) 5)))
                  (t o2))))))
 
-  ;; Executes `run-u8-seq-0` (`base == 0`) for single-frame decoding without linking `seq-u8-bulk-at`.
+  ;; Executes `run-u8-seq-0` (`base == 0`) for single-frame stateless decoding without linking workspace cmov leaves.
   (def- direct-exec-seqs-0 ((s str) (dict str) (du8 u8-vec) (win i64) (dn i64) (tab (&i64-vec 1280)) (end i64) (start i64) (ll-lg i64) (of-lg i64) (ml-lg i64) (lbase i64) (k i64) (cap-abs i64) (blk-cap? bool) (count i64) (r1 i64) (r2 i64) (r3 i64) (o i64) (out !u8-vec)) -> !u8-vec
     (direct-exec-seqs-core nil run-u8-seq-0 s dict du8 win dn 0 tab end start ll-lg of-lg ml-lg lbase k cap-abs blk-cap? count r1 r2 r3 o out))
 
-  ;; Executes single-block workspace sequences via branchless-cmov `seq-u8-leaf-cmov` (shaken from stateless decompress).
+  ;; Executes `run-u8-seq-0-fcmov` (`base == 0`, `dn == 0`) for mixed-entropy high-density workspace blocks (shaken from stateless decompress).
+  (def- direct-exec-seqs-0-fcmov ((s str) (dict str) (du8 u8-vec) (win i64) (dn i64) (tab (&i64-vec 1280)) (end i64) (start i64) (ll-lg i64) (of-lg i64) (ml-lg i64) (lbase i64) (k i64) (cap-abs i64) (blk-cap? bool) (count i64) (r1 i64) (r2 i64) (r3 i64) (o i64) (out !u8-vec)) -> !u8-vec
+    (direct-exec-seqs-core nil run-u8-seq-0-fcmov s dict du8 win dn 0 tab end start ll-lg of-lg ml-lg lbase k cap-abs blk-cap? count r1 r2 r3 o out))
+
+  ;; Executes single-block workspace sequences via branchless-cmov `seq-u8-leaf-cmov` (shaken from stateless/Parquet binaries).
   (def exec-seqs-1blk-cmov ((s str) (du8 u8-vec) (win i64) (dn i64) (tab (&i64-vec 1280)) (end i64) (start i64) (ll-lg i64) (of-lg i64) (ml-lg i64) (lbase i64) (k i64) (cap-abs i64) (count i64) (out !u8-vec)) -> !u8-vec
     (direct-exec-seqs-core nil run-u8-seq-0-cmov s "" du8 win dn 0 tab end start ll-lg of-lg ml-lg lbase k cap-abs nil count 1 4 8 0 out))
 
@@ -1442,50 +1469,39 @@
                  (let ((pt (f/fse-tab prev)))
                    (copy-fse-into-1280 dst off pt 0 (b/min-size sz (i64-vec-len pt)) (fx= kind 1))))))))
 
+  ;; Tail-recursive 3-step LL(0)/OF(1)/ML(2) FSE header/count parser (single call site avoids 3x2 inlining of `read-table-meta-sc`).
+  (def- parse-fse-step ((s str) (q i64) (end i64) (mode i64) (flogs i64) (step i64) (fscr (!i32-vec 320))) -> (!i32-vec 320)
+    (if (fx>= step 3)
+      (let ((flogs1 (fxor (fx+ (i32-vec-ref fscr 260) 1) (fxor (fxshl (fx+ (i32-vec-ref fscr 264) 1) 8) (fxshl (fx+ (i32-vec-ref fscr 268) 1) 16)))))
+        (i32-vec-set (i32-vec-set (i32-vec-set fscr 272 0) 273 q) 274 flogs1))
+      (let* ((m (fxand (fxshr mode (fx- 6 (fxshl step 1))) 3)) (plg (fx- (fxand (fxshr flogs (fxshl step 3)) 255) 1))
+             (coff (fxshl (fx+ step 1) 6)) (moff (fxshl (fx+ step 1) 2))
+             ((fs1 (!i32-vec 320)) (read-table-meta-sc s q end m step plg coff moff fscr))
+             (dd (i32-vec-ref fs1 (fx+ 257 moff))))
+        (if (fx< dd 0) (i32-vec-set fs1 272 (fx+ 16 step)) (parse-fse-step s (fx+ q dd) end mode flogs (fx+ step 1) fs1)))))
+
   ;; Parse LL/OF/ML FSE headers/counts into reusable `fscr` (`!i32-vec 320`), stamping `(err, sstart, flogs1)` in `[272..274]`.
   ;; `flogs` packs +1-biased logs `(ll_lg + 1) | ((of_lg + 1) << 8) | ((ml_lg + 1) << 16)` (0 = absent, 1..10 = log 0..9).
   (def emit-u8-parse-fse ((s str) (qs i64) (end i64) (mode i64) (flogs i64) (fscr (!i32-vec 320))) -> (!i32-vec 320)
-    (let* ((m0 (fxshr mode 6)) (m1 (fxand (fxshr mode 4) 3)) (m2 (fxand (fxshr mode 2) 3))
-           (pll (fx- (fxand flogs 255) 1))
-           (pof (fx- (fxand (fxshr flogs 8) 255) 1))
-           (pml (fx- (fxand (fxshr flogs 16) 255) 1))
-           (q0 (fx+ qs 1))
-           ((fs1 (!i32-vec 320)) (read-table-meta-sc s q0 end m0 0 pll 64 4 fscr))
-           (dd0 (i32-vec-ref fs1 261)))
-      (if (fx< dd0 0)
-        (i32-vec-set fs1 272 16)
-        (let* ((q1 (fx+ q0 dd0))
-               ((fs2 (!i32-vec 320)) (read-table-meta-sc s q1 end m1 1 pof 128 8 fs1))
-               (dd1 (i32-vec-ref fs2 265)))
-          (if (fx< dd1 0)
-            (i32-vec-set fs2 272 17)
-            (let* ((q2 (fx+ q1 dd1))
-                   ((fs3 (!i32-vec 320)) (read-table-meta-sc s q2 end m2 2 pml 192 12 fs2))
-                   (dd2 (i32-vec-ref fs3 269)))
-              (if (fx< dd2 0)
-                (i32-vec-set fs3 272 18)
-                (let ((flogs1 (fxor (fx+ (i32-vec-ref fs3 260) 1)
-                                    (fxor (fxshl (fx+ (i32-vec-ref fs3 264) 1) 8)
-                                          (fxshl (fx+ (i32-vec-ref fs3 268) 1) 16)))))
-                  (i32-vec-set (i32-vec-set (i32-vec-set fs3 272 0) 273 (fx+ q2 dd2)) 274 flogs1)))))))))
+    (parse-fse-step s (fx+ qs 1) end mode flogs 0 fscr))
+
+  ;; Tail-recursive 3-step LL(0)/OF(1)/ML(2) FSE table filler for stateless `emit-u8-fill-fse*` (single call site avoids 6x inlining).
+  (def- fill-fse-sc-step ((mode i64) (in-scratch? bool) (ent (? Entropy)) (step i64) (fscr (&i32-vec 320)) (dst (!i64-vec 1280))) -> (!i64-vec 1280)
+    (if (fx>= step 3) dst
+      (let* ((m (fxand (fxshr mode (fx- 6 (fxshl step 1))) 3)) (off (cond ((fx= step 0) 0) ((fx= step 1) 512) (t 768)))
+             (coff (fxshl (fx+ step 1) 6)) (moff (fx+ 256 (fxshl (fx+ step 1) 2)))
+             (lg (i32-vec-ref fscr moff)) (rle (i32-vec-ref fscr (fx+ moff 2))) (meta (i32-vec-ref fscr (fx+ moff 3)))
+             (ep (if (or in-scratch? (null ent)) nil (entropy-packed ent)))
+             (prev (cond ((or in-scratch? (null ent)) (f/no-fse)) ((fx= step 0) (entropy-ll ent)) ((fx= step 1) (entropy-of ent)) (t (entropy-ml ent)))))
+        (fill-fse-sc-step mode in-scratch? ent (fx+ step 1) fscr (fill-table-1280-sc m step off lg rle coff meta prev in-scratch? ep fscr dst)))))
 
   ;; Populate freshly allocated `ftab` on the first FSE-table-building block, honoring optional `ent` (`nil` when dictionary-free).
   (def- emit-u8-fill-fse-init ((mode i64) (ent (? Entropy)) (fscr (&i32-vec 320)) (ftab (!i64-vec 1280))) -> (!i64-vec 1280)
-    (if (null ent)
-      (emit-u8-fill-fse mode fscr ftab)
-      (let* ((m0 (fxshr mode 6)) (m1 (fxand (fxshr mode 4) 3)) (m2 (fxand (fxshr mode 2) 3))
-             (ep (entropy-packed ent))
-             ((d1 (!i64-vec 1280)) (fill-table-1280-sc m0 0 0 (i32-vec-ref fscr 260) (i32-vec-ref fscr 262) 64 (i32-vec-ref fscr 263) (entropy-ll ent) nil ep fscr ftab))
-             ((d2 (!i64-vec 1280)) (fill-table-1280-sc m1 1 512 (i32-vec-ref fscr 264) (i32-vec-ref fscr 266) 128 (i32-vec-ref fscr 267) (entropy-of ent) nil ep fscr d1)))
-        (fill-table-1280-sc m2 2 768 (i32-vec-ref fscr 268) (i32-vec-ref fscr 270) 192 (i32-vec-ref fscr 271) (entropy-ml ent) nil ep fscr d2))))
+    (fill-fse-sc-step mode (null ent) ent 0 fscr ftab))
 
   ;; Update LL/OF/ML sections in live `ftab` (`!i64-vec 1280`, `in-scratch? = t`) from parsed `fscr` (`&i32-vec 320`).
   (def- emit-u8-fill-fse ((mode i64) (fscr (&i32-vec 320)) (ftab (!i64-vec 1280))) -> (!i64-vec 1280)
-    (let* ((m0 (fxshr mode 6)) (m1 (fxand (fxshr mode 4) 3)) (m2 (fxand (fxshr mode 2) 3))
-           (z (f/no-fse))
-           ((d1 (!i64-vec 1280)) (fill-table-1280-sc m0 0 0 (i32-vec-ref fscr 260) (i32-vec-ref fscr 262) 64 (i32-vec-ref fscr 263) z t nil fscr ftab))
-           ((d2 (!i64-vec 1280)) (fill-table-1280-sc m1 1 512 (i32-vec-ref fscr 264) (i32-vec-ref fscr 266) 128 (i32-vec-ref fscr 267) z t nil fscr d1)))
-      (fill-table-1280-sc m2 2 768 (i32-vec-ref fscr 268) (i32-vec-ref fscr 270) 192 (i32-vec-ref fscr 271) z t nil fscr d2)))
+    (fill-fse-sc-step mode t nil 0 fscr ftab))
 
   ;; True when all three +1-biased FSE log lanes in `flogs` are populated (> 0).
   (def flogs-all-valid? ((flogs i64)) -> bool
@@ -1573,38 +1589,27 @@
                        ((fx>= qs end) (direct-u8-exit out2 o p 14))
                        (t
                         (let* ((mode (byte s qs)) (nbudget (fx- budget count))
-                               (flogs-lo (fxand flogs 16777215))
-                               (blk0? (fx> (fxand flogs 16777216) 0))
-                               (ep (if (or (not blk0?) (null ent)) nil (entropy-packed ent))))
-                          (cond
-                            ((not (fx= (fxand mode 3) 0)) (direct-u8-exit out2 o p 15))
-                            ((and (fx= mode 252) (flogs-all-valid? flogs-lo) (or (not blk0?) (not (null ep))))
-                             (let* ((ll-lg (fx- (fxand flogs-lo 255) 1))
-                                    (of-lg (fx- (fxand (fxshr flogs-lo 8) 255) 1))
-                                    (ml-lg (fx- (fxand (fxshr flogs-lo 16) 255) 1))
-                                    ((o2 !u8-vec) (if (not (null ep))
-                                                    (direct-exec-seqs-0 s dict du8 win dnf ep end (fx+ qs 1) ll-lg of-lg ml-lg lbase k cap blk-cap? count r1 r2 r3 o out2)
-                                                    (direct-exec-seqs-0 s dict du8 win dnf ftab end (fx+ qs 1) ll-lg of-lg ml-lg lbase k cap blk-cap? count r1 r2 r3 o out2)))
-                                    (u (u8-vec-len o2)) (e2 (u8-vec-u32-at o2 (fx- u 32))))
-                               (if (not (fx= e2 0)) (direct-u8-exit o2 o p e2)
-                                 (let ((ra (u8-vec-u32-at o2 (fx- u 16))) (rc (u8-vec-u32-at o2 (fx- u 12)))
-                                       (rd (u8-vec-u32-at o2 (fx- u 8))) (no (u8-vec-u32-at o2 (fx- u 4))))
-                                   (if last (direct-u8-exit o2 no end 0)
-                                     (emit-u8-direct-sc-0 s send dict du8 win dnf cmax acap hmsg end tree1 flogs ent ra rc rd nbudget no ftab fscr o2))))))
-                            (t
-                             (let* (((fscr1 (!i32-vec 320)) (emit-u8-parse-fse s qs end mode flogs-lo fscr))
-                                    (ferr (i32-vec-ref fscr1 272)))
-                               (if (not (fx= ferr 0)) (direct-u8-exit out2 o p ferr)
-                                 (let* (((ftab1 (!i64-vec 1280)) (if blk0? (emit-u8-fill-fse-init mode ent fscr1 ftab) (emit-u8-fill-fse mode fscr1 ftab)))
-                                        (sstart (i32-vec-ref fscr1 273)) (flogs1 (i32-vec-ref fscr1 274))
-                                        (ll-lg (fx- (fxand flogs1 255) 1)) (of-lg (fx- (fxand (fxshr flogs1 8) 255) 1)) (ml-lg (fx- (fxand (fxshr flogs1 16) 255) 1))
-                                        ((o2 !u8-vec) (direct-exec-seqs-0 s dict du8 win dnf ftab1 end sstart ll-lg of-lg ml-lg lbase k cap blk-cap? count r1 r2 r3 o out2))
-                                        (u (u8-vec-len o2)) (e2 (u8-vec-u32-at o2 (fx- u 32))))
-                                   (if (not (fx= e2 0)) (direct-u8-exit o2 o p e2)
-                                     (let ((ra (u8-vec-u32-at o2 (fx- u 16))) (rc (u8-vec-u32-at o2 (fx- u 12)))
-                                           (rd (u8-vec-u32-at o2 (fx- u 8))) (no (u8-vec-u32-at o2 (fx- u 4))))
-                                       (if last (direct-u8-exit o2 no end 0)
-                                         (emit-u8-direct-sc-0 s send dict du8 win dnf cmax acap hmsg end tree1 flogs1 ent ra rc rd nbudget no ftab1 fscr1 o2))))))))))))))))))))))
+                               (flogs-lo (fxand flogs 16777215)) (blk0? (fx> (fxand flogs 16777216) 0))
+                               (ep (if (or (not blk0?) (null ent)) nil (entropy-packed ent)))
+                               (rep? (and (fx= mode 252) (flogs-all-valid? flogs-lo) (or (not blk0?) (not (null ep))))))
+                          (if (not (fx= (fxand mode 3) 0)) (direct-u8-exit out2 o p 15)
+                            (let* (((fscr1 (!i32-vec 320)) (if rep? fscr (emit-u8-parse-fse s qs end mode flogs-lo fscr)))
+                                   (ferr (if rep? 0 (i32-vec-ref fscr1 272))))
+                              (if (not (fx= ferr 0)) (direct-u8-exit out2 o p ferr)
+                                (let* (((ftab1 (!i64-vec 1280)) (cond (rep? ftab) (blk0? (emit-u8-fill-fse-init mode ent fscr1 ftab)) (t (emit-u8-fill-fse mode fscr1 ftab))))
+                                       (sstart (if rep? (fx+ qs 1) (i32-vec-ref fscr1 273)))
+                                       (flogs1 (if rep? flogs-lo (i32-vec-ref fscr1 274)))
+                                       (next-fl (if rep? flogs flogs1))
+                                       (ll-lg (fx- (fxand flogs1 255) 1)) (of-lg (fx- (fxand (fxshr flogs1 8) 255) 1)) (ml-lg (fx- (fxand (fxshr flogs1 16) 255) 1))
+                                       ((o2 !u8-vec) (if (and rep? (not (null ep)))
+                                                       (direct-exec-seqs-0 s dict du8 win dnf ep end sstart ll-lg of-lg ml-lg lbase k cap blk-cap? count r1 r2 r3 o out2)
+                                                       (direct-exec-seqs-0 s dict du8 win dnf ftab1 end sstart ll-lg of-lg ml-lg lbase k cap blk-cap? count r1 r2 r3 o out2)))
+                                       (u (u8-vec-len o2)) (e2 (u8-vec-u32-at o2 (fx- u 32))))
+                                  (if (not (fx= e2 0)) (direct-u8-exit o2 o p e2)
+                                    (let ((ra (u8-vec-u32-at o2 (fx- u 16))) (rc (u8-vec-u32-at o2 (fx- u 12)))
+                                          (rd (u8-vec-u32-at o2 (fx- u 8))) (no (u8-vec-u32-at o2 (fx- u 4))))
+                                      (if last (direct-u8-exit o2 no end 0)
+                                        (emit-u8-direct-sc-0 s send dict du8 win dnf cmax acap hmsg end tree1 next-fl ent ra rc rd nbudget no ftab1 fscr1 o2)))))))))))))))))))))
 
   ;; Zero-alloc section filler for reusable `(!i64-vec 1280)` using `f/build-into-1280-wksp` (`0` cursor-vec allocations).
   (def fill-table-1280-wksp ((mode i64) (kind i64) (off i64) (lg i64) (rle i64) (coff i64) (meta i64)
@@ -1628,18 +1633,21 @@
           ((fx= mode 2) (f/build-into-1280-wksp fscr coff meta lg kind off dst))
           (t dst)))
 
-  ;; Populates `ftab` for one sequence section from `fscr` via zero-alloc `fill-table-1280-wksp` / `fill-lane-scratch-wksp`.
-  (def- fill-fse-3-wksp ((mode i64) (was-dict? bool) (ent (? Entropy))
-                         (fscr (&i32-vec 320)) (ftab (!i64-vec 1280))) -> (!i64-vec 1280)
-    (let ((m0 (fxshr mode 6)) (m1 (fxand (fxshr mode 4) 3)) (m2 (fxand (fxshr mode 2) 3)))
-      (if (and was-dict? (not (null ent)))
-        (let* ((e (if (null ent) (empty-entropy) ent)) (ep (entropy-packed e))
-               ((d1 (!i64-vec 1280)) (fill-table-1280-wksp m0 0 0 (i32-vec-ref fscr 260) (i32-vec-ref fscr 262) 64 (i32-vec-ref fscr 263) (entropy-ll e) nil ep fscr ftab))
-               ((d2 (!i64-vec 1280)) (fill-table-1280-wksp m1 1 512 (i32-vec-ref fscr 264) (i32-vec-ref fscr 266) 128 (i32-vec-ref fscr 267) (entropy-of e) nil ep fscr d1)))
-          (fill-table-1280-wksp m2 2 768 (i32-vec-ref fscr 268) (i32-vec-ref fscr 270) 192 (i32-vec-ref fscr 271) (entropy-ml e) nil ep fscr d2))
-        (let* (((d1 (!i64-vec 1280)) (fill-lane-scratch-wksp m0 0 0 (i32-vec-ref fscr 260) (i32-vec-ref fscr 262) 64 (i32-vec-ref fscr 263) fscr ftab))
-               ((d2 (!i64-vec 1280)) (fill-lane-scratch-wksp m1 1 512 (i32-vec-ref fscr 264) (i32-vec-ref fscr 266) 128 (i32-vec-ref fscr 267) fscr d1)))
-          (fill-lane-scratch-wksp m2 2 768 (i32-vec-ref fscr 268) (i32-vec-ref fscr 270) 192 (i32-vec-ref fscr 271) fscr d2)))))
+  ;; Tail-recursive 3-step LL(0)/OF(1)/ML(2) FSE table filler for workspace `fill-fse-3-wksp` (avoids 6x inline expansion).
+  (def- fill-fse-wksp-step ((mode i64) (use-dict? bool) (ent (? Entropy)) (step i64) (fscr (&i32-vec 320)) (dst (!i64-vec 1280))) -> (!i64-vec 1280)
+    (if (fx>= step 3) dst
+      (let* ((m (fxand (fxshr mode (fx- 6 (fxshl step 1))) 3)) (off (cond ((fx= step 0) 0) ((fx= step 1) 512) (t 768)))
+             (coff (fxshl (fx+ step 1) 6)) (moff (fx+ 256 (fxshl (fx+ step 1) 2)))
+             (lg (i32-vec-ref fscr moff)) (rle (i32-vec-ref fscr (fx+ moff 2))) (meta (i32-vec-ref fscr (fx+ moff 3)))
+             ((d1 (!i64-vec 1280))
+              (if (and use-dict? (not (null ent)))
+                (fill-table-1280-wksp m step off lg rle coff meta (cond ((fx= step 0) (entropy-ll ent)) ((fx= step 1) (entropy-of ent)) (t (entropy-ml ent))) nil (entropy-packed ent) fscr dst)
+                (fill-lane-scratch-wksp m step off lg rle coff meta fscr dst))))
+        (fill-fse-wksp-step mode use-dict? ent (fx+ step 1) fscr d1))))
+
+  ;; Populates `ftab` for one sequence section from `fscr` via zero-alloc `fill-fse-wksp-step`.
+  (def- fill-fse-3-wksp ((mode i64) (was-dict? bool) (ent (? Entropy)) (fscr (&i32-vec 320)) (ftab (!i64-vec 1280))) -> (!i64-vec 1280)
+    (fill-fse-wksp-step mode (and was-dict? (not (null ent))) ent 0 fscr ftab))
 
   ;; Verifies frame FCS + XXH64-low trailer and continues across remaining frames in `s[..send)` reusing all 4 scratch tables.
   (def- mf-next-frame! ((s str) (send i64) (end i64) (no i64) (o0 i64) (fcs i64) (chk? bool)
@@ -1687,16 +1695,16 @@
         (t
          (h/decode-literals-into-at-wksp s kind fmt lstart r k hs htab htab2 lbase out)))))
 
-  ;; Single-frame (`base == 0`) fast path jumping directly to `direct-exec-seqs-0` (`run-u8-seq-0`) with zero wrapper hops.
-  (def exec-seqs-borrow-0 ((s str) (dict str) (du8 u8-vec) (win i64) (dnf i64)
-                           (use-ep? bool) (ent (? Entropy)) (ftab (&i64-vec 1280))
-                           (end i64) (start i64) (ll-lg i64) (of-lg i64) (ml-lg i64)
-                           (lbase i64) (k i64) (cap-abs i64) (blk-cap? bool) (count i64)
+  ;; Single-frame (`base == 0`) workspace sequence launcher routing dict-free mixed-entropy high-density blocks to `seq-u8-fast-cmov`.
+  (def exec-seqs-borrow-0 ((s str) (dict str) (du8 u8-vec) (win i64) (dnf i64) (use-ep? bool) (ent (? Entropy)) (ftab (&i64-vec 1280))
+                           (end i64) (start i64) (ll-lg i64) (of-lg i64) (ml-lg i64) (lbase i64) (k i64) (cap-abs i64) (blk-cap? bool) (count i64)
                            (r1 i64) (r2 i64) (r3 i64) (o i64) (out !u8-vec)) -> !u8-vec
     (let ((ep (if (and use-ep? (not (null ent))) (entropy-packed ent) nil)))
-      (if (not (null ep))
-        (direct-exec-seqs-0 s dict du8 win dnf ep end start ll-lg of-lg ml-lg lbase k cap-abs blk-cap? count r1 r2 r3 o out)
-        (direct-exec-seqs-0 s dict du8 win dnf ftab end start ll-lg of-lg ml-lg lbase k cap-abs blk-cap? count r1 r2 r3 o out))))
+      (cond
+        ((not (null ep)) (direct-exec-seqs-0 s dict du8 win dnf ep end start ll-lg of-lg ml-lg lbase k cap-abs blk-cap? count r1 r2 r3 o out))
+        ((and (fx= dnf 0) (fx<= k (fxshl count 1)) (or (fx>= count 8192) (fx<= (fx- cap-abs o) (fxshl count 4))) (of-high-entropy? ftab))
+         (direct-exec-seqs-0-fcmov s dict du8 win 0 ftab end start ll-lg of-lg ml-lg lbase k cap-abs blk-cap? count r1 r2 r3 o out))
+        (t (direct-exec-seqs-0 s dict du8 win dnf ftab end start ll-lg of-lg ml-lg lbase k cap-abs blk-cap? count r1 r2 r3 o out)))))
 
   ;; Executes block sequences borrowing either dictionary `ep` (when `use-ep?`) or workspace `ftab` (`&i64-vec 1280`).
   (def exec-seqs-borrow ((s str) (dict str) (du8 u8-vec) (win i64) (dnf i64) (base i64)
@@ -1716,32 +1724,20 @@
   (defmacro mf-seq-tail (s send dict du8 dnf dict-id ent o0 fcs win cmax acap orig-cap cf win-cap seq-budget
                          p end cap blk-cap? last? single-exit? cf1 bf1 nhs flogs r1 r2 r3 budget o lbase k qs count
                          ftab fs1 ht1 ht2 out2)
-    `(let ((mode (byte ,s ,qs)) (nbudget (fx- ,budget ,count)))
+    `(let* ((mode (byte ,s ,qs)) (nbudget (fx- ,budget ,count))
+            (rep? (and (fx= mode 252) (fx= (fxand ,bf1 1024) 0))))
        (cond
          ((not (fx= (fxand mode 3) 0)) (mf-fail ,single-exit? ,out2 ,o ,p 15 ,cf1))
-         ((and (fx= mode 252) (fx= (fxand ,bf1 1024) 0))
-          (if (not (flogs-all-valid? ,flogs)) (mf-fail ,single-exit? ,out2 ,o ,p 16 ,cf1)
-            (let* ((ll-lg (fx- (fxand ,flogs 255) 1)) (of-lg (fx- (fxand (fxshr ,flogs 8) 255) 1)) (ml-lg (fx- (fxand (fxshr ,flogs 16) 255) 1))
-                   ((o2 !u8-vec) (exec-seqs-borrow ,s ,dict ,du8 ,win ,dnf ,o0 (fx> (fxand ,bf1 4) 0) ,ent ,ftab
-                                                   ,end (fx+ ,qs 1) ll-lg of-lg ml-lg ,lbase ,k ,cap ,blk-cap? ,count ,r1 ,r2 ,r3 ,o ,out2))
-                   (u (u8-vec-len o2)) (e2 (u8-vec-u32-at o2 (fx- u 32))))
-              (if (not (fx= e2 0)) (mf-fail ,single-exit? o2 ,o ,p e2 ,cf1)
-                (let ((ra (u8-vec-u32-at o2 (fx- u 16))) (rc (u8-vec-u32-at o2 (fx- u 12)))
-                      (rd (u8-vec-u32-at o2 (fx- u 8))) (no (u8-vec-u32-at o2 (fx- u 4))))
-                  (if ,last?
-                    (if ,single-exit? (direct-u8-exit o2 no ,end 0)
-                      (mf-next-frame! ,s ,send ,end no ,o0 ,fcs (fx> (fxand ,bf1 8) 0) ,dict-id ,dict ,dnf ,du8 ,ent
-                                      ,orig-cap ,cf ,win-cap ,seq-budget ,ftab ,fs1 ,ht1 ,ht2 o2))
-                    (mf-blocks-wksp! ,s ,send ,dict ,du8 ,dnf ,dict-id ,ent ,o0 ,fcs ,win ,cmax ,acap ,orig-cap ,cf ,win-cap ,seq-budget
-                                     ,end ,bf1 ,nhs ,flogs ra rc rd nbudget no ,ftab ,fs1 ,ht1 ,ht2 o2)))))))
-         (t (let* (((fs2 (!i32-vec 320)) (emit-u8-parse-fse ,s ,qs ,end mode ,flogs ,fs1))
-                   (ferr (i32-vec-ref fs2 272)))
+         ((and rep? (not (flogs-all-valid? ,flogs))) (mf-fail ,single-exit? ,out2 ,o ,p 16 ,cf1))
+         (t (let* (((fs2 (!i32-vec 320)) (if rep? ,fs1 (emit-u8-parse-fse ,s ,qs ,end mode ,flogs ,fs1)))
+                   (ferr (if rep? 0 (i32-vec-ref fs2 272))))
               (if (not (fx= ferr 0)) (mf-fail ,single-exit? ,out2 ,o ,p ferr ,cf1)
-                (let* (((ft1 (!i64-vec 1280)) (fill-fse-3-wksp mode (fx> (fxand ,bf1 1028) 0) ,ent fs2 ,ftab))
-                       (sstart (i32-vec-ref fs2 273)) (flogs1 (i32-vec-ref fs2 274))
+                (let* (((ft1 (!i64-vec 1280)) (if rep? ,ftab (fill-fse-3-wksp mode (fx> (fxand ,bf1 1028) 0) ,ent fs2 ,ftab)))
+                       (sstart (if rep? (fx+ ,qs 1) (i32-vec-ref fs2 273)))
+                       (flogs1 (if rep? ,flogs (i32-vec-ref fs2 274)))
                        (ll-lg (fx- (fxand flogs1 255) 1)) (of-lg (fx- (fxand (fxshr flogs1 8) 255) 1)) (ml-lg (fx- (fxand (fxshr flogs1 16) 255) 1))
-                       (bf2 (fxand ,bf1 -1029))
-                       ((o2 !u8-vec) (direct-exec-seqs ,s ,dict ,du8 ,win ,dnf ,o0 ft1
+                       (bf2 (if rep? ,bf1 (fxand ,bf1 -1029)))
+                       ((o2 !u8-vec) (exec-seqs-borrow ,s ,dict ,du8 ,win ,dnf ,o0 (fx> (fxand bf2 4) 0) ,ent ft1
                                                        ,end sstart ll-lg of-lg ml-lg ,lbase ,k ,cap ,blk-cap? ,count ,r1 ,r2 ,r3 ,o ,out2))
                        (u (u8-vec-len o2)) (e2 (u8-vec-u32-at o2 (fx- u 32))))
                   (if (not (fx= e2 0)) (mf-fail ,single-exit? o2 ,o ,p e2 ,cf1)

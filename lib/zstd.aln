@@ -9,7 +9,7 @@
     decompress-into-u8! decompress-range-into-u8! decompress-prepared-range-into-u8!
     ZCtx make-zctx make-zctx-ftab make-zctx-fscr make-zctx-htab
     zctx-output zctx-decoded-len zctx-err
-    decompress-into-zctx! decompress-range-into-zctx! decompress-prepared-range-into-zctx!
+    decompress-into-zctx! decompress-range-into-zctx! decompress-prepared-range-into-zctx! dctx-try-fast-1blk!
     build-len-lg9-disj build-len-lg9-hi build-len-lg8-disj build-off-lg8-disj build-off-lg8-hi
     zctx-wksp-step! def-zctx-wksp-runner
     decompress-frame-budget decompress-stream-budget
@@ -1143,7 +1143,7 @@
 
   ;; Zero-allocation 1-block fast path for `dctx-decode-in!` (`decompress-*-into-u8!` / `decompress-*-into-zctx!`):
   ;; handles 1-block raw/RLE/empty frames AND 1-block prepared-dict `mode == 252` frames with 0.00 B/iter table allocs.
-  (def- dctx-try-fast-1blk! ((dst !u8-vec) (s str) (start i64) (send i64)
+  (def dctx-try-fast-1blk! ((dst !u8-vec) (s str) (start i64) (send i64)
                              (dict-id i64) (content str) (cstart i64) (du8 (? u8-vec)) (ent (? seq/Entropy))
                              (cap i64) (cf i64) (win-cap i64)) -> !u8-vec
     (if (or (fx< start 0) (fx> start send) (fx> send (len s)) (fx< (fx- send start) 8)
