@@ -155,16 +155,19 @@
                  (values 0 j (cat "semver: " what " exceeds " (str (semver-max-component))))
                  (values v j ""))))))))
 
-  ;; Scans one identifier [0-9A-Za-z-]+ in one pass, returning (values end all-digits?).
+  ;; 256-byte ASCII identifier rank table (+48): non-ident=0, '-'=1, '0'..'9'=2..11, 'A'..'Z'=12..37, 'a'..'z'=38..63.
+  (defmacro ident-lut-str ()
+    "00000000000000000000000000000000000000000000010023456789:;0000000<=>?@ABCDEFGHIJKLMNOPQRSTU000000VWXYZ[\\]^_`abcdefghijklmno0000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000")
+
+  ;; Scans one identifier [0-9A-Za-z-]+ in one pass via 256-byte rank LUT, returning (values end all-digits?).
   (def- scan-ident ((s str) (i i64) (n i64) (all-d bool)) -> (values i64 bool)
     (if (fx>= i n)
       (values i all-d)
-      (let ((b (byte s i)))
+      (let ((r (fx- (byte (ident-lut-str) (byte s i)) 48)))
         (cond
-          ((and (fx>= b 97) (fx<= b 122)) (scan-ident s (fx+ i 1) n nil))
-          ((and (fx>= b 48) (fx<= b 57)) (scan-ident s (fx+ i 1) n all-d))
-          ((or (and (fx>= b 65) (fx<= b 90)) (fx= b 45)) (scan-ident s (fx+ i 1) n nil))
-          (t (values i all-d))))))
+          ((fx= r 0) (values i all-d))
+          ((and (fx>= r 2) (fx<= r 11)) (scan-ident s (fx+ i 1) n all-d))
+          (t (scan-ident s (fx+ i 1) n nil))))))
 
   ;; True when bytes i..j are all digits.
   (def- all-digits? ((s str) (i i64) (j i64)) -> bool
@@ -226,9 +229,9 @@
       (bad-part i "semver: leading v is not allowed")
       (part-step s i n aw 0 0 0 0 0 nil)))
 
-  ;; Packs major.minor.patch + no-pre flag into one 58-bit fixnum key when components < 524288, else -1.
+  ;; Packs major.minor.patch + no-pre flag into one 58-bit fixnum key when components < 524288 (1-branch OR test), else -1.
   (def- pack-mmp ((ma SemVerComp) (mi SemVerComp) (pa SemVerComp) (no-pre bool)) -> i64
-    (if (and (fx< ma 524288) (fx< mi 524288) (fx< pa 524288))
+    (if (fx< (fxor ma (fxor mi pa)) 524288)
       (fxor (fxshl ma 39) (fxor (fxshl mi 20) (fxor (fxshl pa 1) (if no-pre 1 0))))
       -1))
 
@@ -271,22 +274,20 @@
         ((and (fx< j n) (fx= (byte s j) 46)) (check-pre-ids s (fx+ j 1) n))
         (t (values j "")))))
 
-  ;; Order-preserving 6-bit rank (1..63) for a validated [0-9A-Za-z-] byte: '-'=1, '0'..'9'=2..11, 'A'..'Z'=12..37, 'a'..'z'=38..63.
-  (def- ident-rank6 ((b i64)) -> i64
-    (cond
-      ((fx>= b 97) (fx- b 59))
-      ((fx>= b 65) (fx- b 53))
-      ((fx>= b 48) (fx- b 46))
-      (t 1)))
-
-  ;; Packs a 1..8-byte non-numeric ASCII identifier s[i..j) big-endian into bits 58..11 (with bit 59 = 1).
-  (def- pack-alnum8 ((s str) (i i64) (j i64) (sh i64) (acc i64)) -> i64
-    (if (fx>= i j) acc
-      (pack-alnum8 s (fx+ i 1) j (fx- sh 6) (fxor acc (fxshl (ident-rank6 (byte s i)) sh)))))
-
-  ;; Parses a small unsigned decimal integer s[i..j) (1..6 digits, already verified all-digits).
-  (def- parse-small-id ((s str) (i i64) (j i64) (acc i64)) -> i64
-    (if (fx>= i j) acc (parse-small-id s (fx+ i 1) j (fx+ (fx* acc 10) (fx- (byte s i) 48)))))
+  ;; Fused single-pass pre-release identifier scanner: scans [0-9A-Za-z-]+ while simultaneously accumulating
+  ;; 6-bit alnum8 key (acc, sh starting at 53) and decimal value (num, valid when all-d=t and len<=6).
+  (def- scan-pack-id ((s str) (i i64) (n i64) (sh i64) (acc i64) (num i64) (all-d bool))
+    -> (values i64 i64 i64 bool)
+    (if (fx>= i n)
+      (values i acc num all-d)
+      (let ((r (fx- (byte (ident-lut-str) (byte s i)) 48)))
+        (if (fx= r 0)
+          (values i acc num all-d)
+          (let ((acc1 (if (fx>= sh 11) (fxor acc (fxshl r sh)) acc))
+                (is-d (and (fx>= r 2) (fx<= r 11))))
+            (scan-pack-id s (fx+ i 1) n (fx- sh 6) acc1
+                          (if (and all-d is-d (fx< num 1000000)) (fx+ (fx* num 10) (fx- r 2)) num)
+                          (and all-d is-d)))))))
 
   ;; Parses optional +build (zero-alloc validation, cached in raw=s) and checks EOF after major.minor.patch[-pre].
   (def- finish-strict-build ((s str) (i i64) (n i64) (ma i64) (mi i64) (pa i64) (pk i64)) -> (r/Result SemVer str)
@@ -304,39 +305,37 @@
   (def- finish-raw-pre ((s str) (i1 i64) (i i64) (n i64)) -> (values i64 i64 str)
     (bind (end err) (check-pre-ids s i n) (values (fx- -2 i1) end err)))
 
-  ;; Scans 2nd and optional 3rd numeric pre-release identifiers after a numeric 1st id v1 <= 524287 (packs bits 39..0).
+  ;; Scans 2nd and optional 3rd numeric pre-release identifiers after a numeric 1st id v1 <= 524287 (fused 1-pass scan).
   (def- scan-strict-pre-num ((s str) (i1 i64) (i2 i64) (n i64) (base i64)) -> (values i64 i64 str)
-    (bind (j2 all-d2) (scan-ident s i2 n t)
+    (bind (j2 _a2 v2 all-d2) (scan-pack-id s i2 n 0 0 0 t)
       (let ((l2 (fx- j2 i2)) (dot2 (and (fx< j2 n) (fx= (byte s j2) 46))))
         (cond
           ((fx= l2 0) (values -1 i2 "semver: empty pre-release identifier"))
           ((and all-d2 (fx> l2 1) (fx= (byte s i2) 48))
            (values -1 i2 "semver: leading zero in numeric pre-release identifier"))
           ((and all-d2 (fx<= l2 6))
-           (let ((v2 (parse-small-id s i2 j2 0)))
-             (cond
-               ((fx> v2 524287) (if dot2 (finish-raw-pre s i1 (fx+ j2 1) n) (values (fx- -2 i1) j2 "")))
-               ((not dot2) (values (fxor base (fxshl (fx+ v2 1) 20)) j2 ""))
-               (t (let ((i3 (fx+ j2 1)))
-                    (bind (j3 all-d3) (scan-ident s i3 n t)
-                      (let ((l3 (fx- j3 i3)) (dot3 (and (fx< j3 n) (fx= (byte s j3) 46))))
-                        (cond
-                          ((fx= l3 0) (values -1 i3 "semver: empty pre-release identifier"))
-                          ((and all-d3 (fx> l3 1) (fx= (byte s i3) 48))
-                           (values -1 i3 "semver: leading zero in numeric pre-release identifier"))
-                          ((and all-d3 (fx<= l3 6) (not dot3))
-                           (let ((v3 (parse-small-id s i3 j3 0)))
-                             (values (if (fx<= v3 524287)
-                                       (fxor base (fxor (fxshl (fx+ v2 1) 20) (fx+ v3 1)))
-                                       (fx- -2 i1)) j3 "")))
-                          (dot3 (finish-raw-pre s i1 (fx+ j3 1) n))
-                          (t (values (fx- -2 i1) j3 ""))))))))))
+           (cond
+             ((fx> v2 524287) (if dot2 (finish-raw-pre s i1 (fx+ j2 1) n) (values (fx- -2 i1) j2 "")))
+             ((not dot2) (values (fxor base (fxshl (fx+ v2 1) 20)) j2 ""))
+             (t (let ((i3 (fx+ j2 1)))
+                  (bind (j3 _a3 v3 all-d3) (scan-pack-id s i3 n 0 0 0 t)
+                    (let ((l3 (fx- j3 i3)) (dot3 (and (fx< j3 n) (fx= (byte s j3) 46))))
+                      (cond
+                        ((fx= l3 0) (values -1 i3 "semver: empty pre-release identifier"))
+                        ((and all-d3 (fx> l3 1) (fx= (byte s i3) 48))
+                         (values -1 i3 "semver: leading zero in numeric pre-release identifier"))
+                        ((and all-d3 (fx<= l3 6) (not dot3))
+                         (values (if (fx<= v3 524287)
+                                   (fxor base (fxor (fxshl (fx+ v2 1) 20) (fx+ v3 1)))
+                                   (fx- -2 i1)) j3 ""))
+                        (dot3 (finish-raw-pre s i1 (fx+ j3 1) n))
+                        (t (values (fx- -2 i1) j3 "")))))))))
           (dot2 (finish-raw-pre s i1 (fx+ j2 1) n))
           (t (values (fx- -2 i1) j2 ""))))))
 
-  ;; Scans and validates strict -pre starting at i1 (after '-'), returning (values pk end err) with zero allocations.
+  ;; Scans and validates strict -pre starting at i1 (after '-') in one fused pass via 256-byte LUT (zero double scan!).
   (def- scan-strict-pre ((s str) (i1 i64) (n i64)) -> (values i64 i64 str)
-    (bind (j1 all-d1) (scan-ident s i1 n t)
+    (bind (j1 pk1 v1 all-d1) (scan-pack-id s i1 n 53 576460752303423488 0 t)
       (let ((l1 (fx- j1 i1))
             (dot1 (and (fx< j1 n) (fx= (byte s j1) 46))))
         (cond
@@ -344,16 +343,14 @@
           ((and all-d1 (fx> l1 1) (fx= (byte s i1) 48))
            (values -1 i1 "semver: leading zero in numeric pre-release identifier"))
           ((and all-d1 (fx<= l1 6))
-           (let ((v1 (parse-small-id s i1 j1 0)))
-             (cond
-               ((fx> v1 524287) (if dot1 (finish-raw-pre s i1 (fx+ j1 1) n) (values (fx- -2 i1) j1 "")))
-               ((not dot1) (values (fxshl v1 40) j1 ""))
-               (t (scan-strict-pre-num s i1 (fx+ j1 1) n (fxshl v1 40))))))
-          ((and (not all-d1) (fx<= l1 8) (not dot1))
-           (values (pack-alnum8 s i1 j1 53 576460752303423488) j1 ""))
+           (cond
+             ((fx> v1 524287) (if dot1 (finish-raw-pre s i1 (fx+ j1 1) n) (values (fx- -2 i1) j1 "")))
+             ((not dot1) (values (fxshl v1 40) j1 ""))
+             (t (scan-strict-pre-num s i1 (fx+ j1 1) n (fxshl v1 40)))))
+          ((and (not all-d1) (fx<= l1 8) (not dot1)) (values pk1 j1 ""))
           ((and (not all-d1) (fx<= l1 8) dot1)
            (let ((i2 (fx+ j1 1)))
-             (bind (j2 all-d2) (scan-ident s i2 n t)
+             (bind (j2 _a2 v2 all-d2) (scan-pack-id s i2 n 0 0 0 t)
                (let ((l2 (fx- j2 i2))
                      (dot2 (and (fx< j2 n) (fx= (byte s j2) 46))))
                  (cond
@@ -361,10 +358,7 @@
                    ((and all-d2 (fx> l2 1) (fx= (byte s i2) 48))
                     (values -1 i2 "semver: leading zero in numeric pre-release identifier"))
                    ((and all-d2 (fx<= l2 4) (not dot2))
-                    (let ((v2 (parse-small-id s i2 j2 0)))
-                      (values (if (fx<= v2 1022)
-                                (fxor (pack-alnum8 s i1 j1 53 576460752303423488) (fx+ v2 1))
-                                (fx- -2 i1)) j2 "")))
+                    (values (if (fx<= v2 1022) (fxor pk1 (fx+ v2 1)) (fx- -2 i1)) j2 ""))
                    (dot2 (finish-raw-pre s i1 (fx+ j2 1) n))
                    (t (values (fx- -2 i1) j2 "")))))))
           (dot1 (finish-raw-pre s i1 (fx+ j1 1) n))
@@ -396,7 +390,7 @@
           ((fx> acc 112589990684262) -1)
           (t (scan-fast-digits s (fx+ i 1) n (fx+ (fx* acc 10) d)))))))
 
-  ;; Fast single-value component scan for valid 0..2^50-1 numbers (len <= 256); inline 1-digit fast path, -1 for slow path.
+  ;; Fast single-value component scan for valid 0..2^50-1 numbers (len <= 256); inline 1-digit & 2-digit fast paths.
   (def- scan-fast-comp ((s str) (i i64) (n i64)) -> i64
     (if (fx>= i n)
       -1
@@ -404,8 +398,16 @@
         (cond
           ((or (fx< d0 0) (fx> d0 9)) -1)
           ((fx= d0 0) (if (and (fx< (fx+ i 1) n) (digit? (byte s (fx+ i 1)))) -1 (fx+ i 1)))
-          ((or (fx>= (fx+ i 1) n) (not (digit? (byte s (fx+ i 1))))) (fxor (fxshl d0 9) (fx+ i 1)))
-          (t (scan-fast-digits s (fx+ i 1) n d0))))))
+          (t (let ((i1 (fx+ i 1)))
+               (if (fx>= i1 n)
+                 (fxor (fxshl d0 9) i1)
+                 (let ((d1 (fx- (byte s i1) 48)))
+                   (if (or (fx< d1 0) (fx> d1 9))
+                     (fxor (fxshl d0 9) i1)
+                     (let ((i2 (fx+ i 2)) (v1 (fx+ (fx* d0 10) d1)))
+                       (if (or (fx>= i2 n) (not (digit? (byte s i2))))
+                         (fxor (fxshl v1 9) i2)
+                         (scan-fast-digits s i2 n v1))))))))))))
 
   ;; Reads one strict component at offset i for the cold error/61-bit path of semver-parse.
   (def- parse-slow-from ((s str) (i i64) (n i64) (k i64) (ma i64) (mi i64)) -> (r/Result SemVer str)
@@ -623,18 +625,23 @@
   (def- cmp-pre-raw ((sa str) (ia i64) (na i64) (sb str) (ib i64) (nb i64)) -> i64
     (if (and (eq sa sb) (fx= ia ib))
       0
-      (bind (ja da) (scan-pre-span sa ia na t)
-        (bind (jb db) (scan-pre-span sb ib nb t)
-          (let ((c (cmp-id-span sa ia ja da sb ib jb db)))
-            (if (not (fx= c 0))
-              c
-              (let ((ma (and (fx< ja na) (fx= (byte sa ja) 46)))
-                    (mb (and (fx< jb nb) (fx= (byte sb jb) 46))))
-                (cond
-                  ((and ma mb) (cmp-pre-raw sa (fx+ ja 1) na sb (fx+ jb 1) nb))
-                  (ma 1)
-                  (mb -1)
-                  (t 0)))))))))
+      (let ((b0a (byte sa ia)) (b0b (byte sb ib)))
+        (if (and (not (fx= b0a b0b))
+                 (or (fx< b0a 48) (fx> b0a 57))
+                 (or (fx< b0b 48) (fx> b0b 57)))
+          (if (fx< b0a b0b) -1 1)
+          (bind (ja da) (scan-pre-span sa ia na t)
+            (bind (jb db) (scan-pre-span sb ib nb t)
+              (let ((c (cmp-id-span sa ia ja da sb ib jb db)))
+                (if (not (fx= c 0))
+                  c
+                  (let ((ma (and (fx< ja na) (fx= (byte sa ja) 46)))
+                        (mb (and (fx< jb nb) (fx= (byte sb jb) 46))))
+                    (cond
+                      ((and ma mb) (cmp-pre-raw sa (fx+ ja 1) na sb (fx+ jb 1) nb))
+                      (ma 1)
+                      (mb -1)
+                      (t 0)))))))))))
 
   ;; Raw pre-release start offset in tail r given pre-key p, or -1 if r is absent.
   (def- raw-pre-off ((r (? str)) (p i64)) -> i64
