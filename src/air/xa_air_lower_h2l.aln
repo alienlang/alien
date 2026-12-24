@@ -100,8 +100,8 @@
   (let ((c (vec-ref st 5))) (xa-air-h2l-st-with-cold st (vec-set c 13 m))))
 ;; Read whether heavy `-O2` inline H->L lowerings (e.g. fixnum/short-string HAMT map-get) are enabled.
 (def xa-air-h2l-st-o2-p (st) (let ((v (vec-ref (vec-ref st 5) 14))) (or (eq v t) (eq v 'o2-wasm) (eq v 'o2-wasm-ns))))
-;; Read whether H->L lowering targets Wasm32 in size or `-O2` mode (`'size-wasm` / `'o2-wasm` / `*-ns`).
-(def xa-air-h2l-st-wasm-p (st) (let ((v (vec-ref (vec-ref st 5) 14))) (or (eq v 'size-wasm) (eq v 'size-wasm-ns) (eq v 'o2-wasm) (eq v 'o2-wasm-ns) (eq v 'wasm-ns))))
+;; Read whether H->L lowering targets Wasm32 in size, `-O2`, or `--wasm-no-simd` mode (`'size-wasm*` / `'o2-wasm*` / `*wasm-ns`).
+(def xa-air-h2l-st-wasm-p (st) (let ((v (vec-ref (vec-ref st 5) 14))) (or (eq v 'size-wasm) (eq v 'size-wasm-ns) (eq v 'o2-wasm) (eq v 'o2-wasm-ns) (eq v 'wasm-ns) (eq v 'o1-big-wasm-ns))))
 ;; Read whether size-compact H->L lowering (`-Os` or `--wasm-compact`) is enabled for the current function.
 (def xa-air-h2l-st-sz-p (st) (let ((v (vec-ref (vec-ref st 5) 14))) (or (eq v 'size) (eq v 'size-wasm) (eq v 'size-wasm-ns) (eq v 'size-exp) (eq v 'size-loop))))
 ;; True when H->L lowering is in native `-Os` mode for a compact `export-c` target (`'size-exp`: `nb <= 3`, `insts <= 12`),
@@ -109,7 +109,7 @@
 (def xa-air-h2l-st-sz-exp-p (st) (eq (vec-ref (vec-ref st 5) 14) 'size-exp))
 ;; True when H->L lowering is in native `-Os` mode for a compact looping function (`'size-loop`: `nb <= 14`, `insts <= 80`).
 (def xa-air-h2l-st-sz-loop-p (st) (eq (vec-ref (vec-ref st 5) 14) 'size-loop))
-;; Set the H->L optimization mode (`'size`, `t`, or `nil`) for the current function.
+;; Set the H->L optimization mode (`'size*`, `'o1*`, `t`, `'o2-wasm*`, `'wasm-ns`, or `nil`) for the current function.
 (def xa-air-h2l-st-set-o2 (st o2-p)
   (let ((c (vec-ref st 5))) (xa-air-h2l-st-with-cold st (vec-set c 14 o2-p))))
 ;; True when H->L lowering targets x86-64 (neither `tgt-a64` nor `tgt-wasm`).

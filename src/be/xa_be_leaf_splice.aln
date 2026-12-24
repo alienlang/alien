@@ -2680,56 +2680,65 @@
          (xa-be-x64-dcsp-has-cand-p (cdr xs) 0 nil))
         (t (xa-be-x64-dcsp-has-cand-p (cdr xs) 0 in-call))))))
 
-;; True when any 8-byte slot offset in `offs` overlaps read offset `d` (`|d - off| <= 7`).
-(def- xa-be-x64-dcsp-ovlp-one-p ((d i64) offs) -> bool
-  (cond ((null offs) nil)
-        ((and (fx>= d (fx- (car offs) 7)) (fx<= d (fx+ (car offs) 7))) t)
-        (t (xa-be-x64-dcsp-ovlp-one-p d (cdr offs)))))
+;; Check whether `d` overlaps any 8-byte slot in `offs` (`rfuel = -2` unbounded; `> 0` charges 1 per check; `-1` hit/exhausted).
+(def- xa-be-x64-dcsp-ovlp-scan ((d i64) offs (rfuel i64)) -> i64
+  (cond ((null offs) rfuel) ((fx= rfuel 0) -1)
+        ((and (fx>= d (fx- (car offs) 7)) (fx<= d (fx+ (car offs) 7))) -1)
+        (t (xa-be-x64-dcsp-ovlp-scan d (cdr offs) (if (fx< rfuel 0) rfuel (fx- rfuel 1))))))
 
-;; True when any read offset in `rds` overlaps any dropped 8-byte slot in `drop-offs`.
-(def- xa-be-x64-dcsp-rds-hit-p (rds drop-offs) -> bool
-  (cond ((null rds) nil)
-        ((xa-be-x64-dcsp-ovlp-one-p (car rds) drop-offs) t)
-        (t (xa-be-x64-dcsp-rds-hit-p (cdr rds) drop-offs))))
+;; Scan read offsets `rds` against `drop-offs` within budget `rfuel` (`-2` unbounded, `-1` overlap or exhaustion).
+(def- xa-be-x64-dcsp-rds-scan (rds drop-offs (rfuel i64)) -> i64
+  (cond ((null rds) rfuel) ((fx= rfuel 0) -1)
+        (t (let ((rf1 (xa-be-x64-dcsp-ovlp-scan (car rds) drop-offs rfuel)))
+             (if (fx= rf1 -1) -1 (xa-be-x64-dcsp-rds-scan (cdr rds) drop-offs rf1))))))
 
-;; Bounded forward BFS (max `fuel` block visits, fail-closed) proving no block reachable from `wl` escapes `rbp`/`rsp`
-;; or reads any 8-byte slot overlapping `drop-offs` (guarantees strict O(N + B + E) scaling).
-(def- xa-be-x64-dcsp-rejoin-clean-p (wl fwd rd-m drop-offs (vis !map) (fuel i64)) -> bool
-  (cond
-    ((null wl) t)
-    ((fx<= fuel 0) nil)
-    (t
-     (let ((b (car wl)) (rest (cdr wl)))
-       (if (has vis b)
-         (xa-be-x64-dcsp-rejoin-clean-p rest fwd rd-m drop-offs vis fuel)
-         (let ((rs (get rd-m b)))
-           (if (or (eq rs 'any) (and (pairp rs) (xa-be-x64-dcsp-rds-hit-p rs drop-offs)))
-             nil
-             (xa-be-x64-dcsp-rejoin-clean-p (xa-append-fast (get fwd b) rest) fwd rd-m drop-offs (put vis b t) (fx- fuel 1)))))))))
+;; Prepend outgoing edges `es` onto `rest` within budget `rfuel`; returns `(cons nil -1)` on exhaustion.
+(def- xa-be-x64-dcsp-push-edges (es rest (rfuel i64))
+  (cond ((null es) (cons rest rfuel)) ((fx= rfuel 0) (cons nil -1))
+        (t (xa-be-x64-dcsp-push-edges (cdr es) (cons (car es) rest) (fx- rfuel 1)))))
+
+;; Bounded forward BFS (max `fuel` visits; `rfuel > 0` also caps total read checks/edges for strict O(1) `'o1-host` scaling,
+;; while `rfuel = -2` preserves exact unbounded `-Os`/`rt_*` behavior) proving no reachable block reads `drop-offs` or escapes.
+(def- xa-be-x64-dcsp-rejoin-clean-p (wl fwd rd-m drop-offs (vis !map) (fuel i64) (rfuel i64)) -> bool
+  (cond ((null wl) t) ((or (fx<= fuel 0) (fx= rfuel 0)) nil)
+        (t
+         (let ((b (car wl)) (rest (cdr wl)))
+           (if (has vis b)
+             (if (fx< rfuel 0)
+               (xa-be-x64-dcsp-rejoin-clean-p rest fwd rd-m drop-offs vis fuel rfuel)
+               (xa-be-x64-dcsp-rejoin-clean-p rest fwd rd-m drop-offs vis (fx- fuel 1) (fx- rfuel 1)))
+             (let ((rs (get rd-m b)))
+               (if (eq rs 'any) nil
+                 (let ((rf1 (if (pairp rs) (xa-be-x64-dcsp-rds-scan rs drop-offs rfuel) rfuel)))
+                   (if (fx= rf1 -1) nil
+                     (let ((pe (if (fx< rf1 0) (cons (xa-append-fast (get fwd b) rest) rf1)
+                                 (xa-be-x64-dcsp-push-edges (get fwd b) rest rf1))))
+                       (if (fx= (cdr pe) -1) nil
+                         (xa-be-x64-dcsp-rejoin-clean-p (car pe) fwd rd-m drop-offs (put vis b t) (fx- fuel 1) (cdr pe)))))))))))))
 
 ;; Collect reload offsets `(2 _ 5 off)` / `(95 _ 5 off)` and scrub ops `(142 5 off 7)` (`off <= -16`) of a cold
 ;; safepoint tail up to `(7|8 tgt)` or epilogue teardown (`(1 4 5)`/`(19 5)`/`(21)`). Forbids phase-2 reload of any
 ;; slot whose nil scrub was dropped (`drop-m`) and proves `tgt`'s reachable CFG has zero safepoints, reads, or escapes.
-(def- xa-be-x64-dcsp-match-tail (xs lbl-m sp-live fwd rd-m (rel-m !map) (drop-m !map) phase rev-kept)
+(def- xa-be-x64-dcsp-match-tail (xs lbl-m sp-live fwd rd-m (rel-m !map) (drop-m !map) phase rev-kept (rfuel i64))
   (if (null xs)
     nil
     (let* ((ins (car xs)) (op (car ins)))
       (cond
         ((and (fx= phase 0) (or (and (fx= op 1) (equal (nth 2 ins) 0))
                                 (and (fx= op 3) (equal (nth 1 ins) 5) (equal (nth 3 ins) 0))))
-         (xa-be-x64-dcsp-match-tail (cdr xs) lbl-m sp-live fwd rd-m rel-m drop-m 0 (cons ins rev-kept)))
+         (xa-be-x64-dcsp-match-tail (cdr xs) lbl-m sp-live fwd rd-m rel-m drop-m 0 (cons ins rev-kept) rfuel))
         ((and (fx<= phase 1) (or (fx= op 2) (fx= op 95)) (fx= (nth 2 ins) 5) (numberp (nth 3 ins)) (fx<= (nth 3 ins) -16))
-         (xa-be-x64-dcsp-match-tail (cdr xs) lbl-m sp-live fwd rd-m (put rel-m (nth 3 ins) t) drop-m 1 (cons ins rev-kept)))
+         (xa-be-x64-dcsp-match-tail (cdr xs) lbl-m sp-live fwd rd-m (put rel-m (nth 3 ins) t) drop-m 1 (cons ins rev-kept) rfuel))
         ((and (fx>= phase 1) (fx= op 142) (fx= (nth 1 ins) 5) (numberp (nth 2 ins)) (fx<= (nth 2 ins) -16)
               (equal (nth 3 ins) 7) (has rel-m (nth 2 ins)))
-         (xa-be-x64-dcsp-match-tail (cdr xs) lbl-m sp-live fwd rd-m rel-m (put drop-m (nth 2 ins) t) 2 rev-kept))
+         (xa-be-x64-dcsp-match-tail (cdr xs) lbl-m sp-live fwd rd-m rel-m (put drop-m (nth 2 ins) t) 2 rev-kept rfuel))
         ((and (fx= phase 2) (or (and (fx= op 14) (fx= (nth 1 ins) 12) (fx= (nth 2 ins) 0))
                                 (and (fx= op 1) (fx= (nth 2 ins) 0))
                                 (and (fx= op 2) (fx= (nth 2 ins) 5) (numberp (nth 3 ins))
-                                     (not (xa-be-x64-dcsp-ovlp-one-p (nth 3 ins) (map-keys drop-m))))))
-         (xa-be-x64-dcsp-match-tail (cdr xs) lbl-m sp-live fwd rd-m rel-m drop-m 2 (cons ins rev-kept)))
+                                     (not (fx= (xa-be-x64-dcsp-ovlp-scan (nth 3 ins) (map-keys drop-m) -2) -1)))))
+         (xa-be-x64-dcsp-match-tail (cdr xs) lbl-m sp-live fwd rd-m rel-m drop-m 2 (cons ins rev-kept) rfuel))
         ((and (fx= phase 2) (or (fx= op 7) (fx= op 8)) (has lbl-m (nth 1 ins)) (not (has sp-live (nth 1 ins)))
-              (xa-be-x64-dcsp-rejoin-clean-p (list (nth 1 ins)) fwd rd-m (map-keys drop-m) (map) 64))
+              (xa-be-x64-dcsp-rejoin-clean-p (list (nth 1 ins)) fwd rd-m (map-keys drop-m) (map) 64 rfuel))
          (cons (cdr xs) (cons ins rev-kept)))
         ((and (fx= phase 2) (or (and (fx= op 1) (equal (nth 1 ins) 4) (equal (nth 2 ins) 5))
                                 (and (fx= op 19) (equal (nth 1 ins) 5)) (fx= op 21)))
@@ -2761,32 +2770,37 @@
 
 ;; Single O(N) pass: drop provably dead `(142 5 off 7)` GC-slot nil scrubs inside cold safepoint stubs whose rejoin
 ;; target cannot reach any safepoint/read/escape, AND dead straight-line last-use scrubs right before frame exit.
-(def- xa-be-x64-dcsp-loop (xs lbl-m sp-live fwd rd-m prev-rel-off acc chg)
+(def- xa-be-x64-dcsp-loop (xs lbl-m sp-live fwd rd-m prev-rel-off acc chg (rfuel i64))
   (if (null xs)
     (if chg (reverse acc) nil)
     (let* ((ins (car xs)) (op (car ins)))
       (cond
         ((and (fx= op 9) (not (xa-be-x64-zero-arg-trap-p (nth 1 ins))))
-         (let ((hit (xa-be-x64-dcsp-match-tail (cdr xs) lbl-m sp-live fwd rd-m (map) (map) 0 nil)))
+         (let ((hit (xa-be-x64-dcsp-match-tail (cdr xs) lbl-m sp-live fwd rd-m (map) (map) 0 nil rfuel)))
            (if (not (null hit))
-             (xa-be-x64-dcsp-loop (car hit) lbl-m sp-live fwd rd-m 0 (xa-append-fast (cdr hit) (cons ins acc)) t)
-             (xa-be-x64-dcsp-loop (cdr xs) lbl-m sp-live fwd rd-m 0 (cons ins acc) chg))))
+             (xa-be-x64-dcsp-loop (car hit) lbl-m sp-live fwd rd-m 0 (xa-append-fast (cdr hit) (cons ins acc)) t rfuel)
+             (xa-be-x64-dcsp-loop (cdr xs) lbl-m sp-live fwd rd-m 0 (cons ins acc) chg rfuel))))
         ((and (fx= op 142) (fx= (nth 1 ins) 5) (numberp (nth 2 ins)) (fx<= (nth 2 ins) -16) (equal (nth 3 ins) 7)
               (fx= (nth 2 ins) prev-rel-off) (xa-be-x64-dead-luse-after-p (cdr xs) prev-rel-off 24))
-         (xa-be-x64-dcsp-loop (cdr xs) lbl-m sp-live fwd rd-m 0 acc t))
+         (xa-be-x64-dcsp-loop (cdr xs) lbl-m sp-live fwd rd-m 0 acc t rfuel))
         (t
          (let ((nro (if (and (fx= op 2) (fx= (nth 2 ins) 5) (numberp (nth 3 ins)) (fx<= (nth 3 ins) -16))
                       (nth 3 ins) 0)))
-           (xa-be-x64-dcsp-loop (cdr xs) lbl-m sp-live fwd rd-m nro (cons ins acc) chg)))))))
+           (xa-be-x64-dcsp-loop (cdr xs) lbl-m sp-live fwd rd-m nro (cons ins acc) chg rfuel)))))))
 
-;; Public O(N+B+E) MIR pass: eliminate dead cold-safepoint and pre-epilogue last-use GC-slot nil scrubs (skips catch/arena fns).
-(def xa-be-x64-drop-dead-csp-scrubs (ir)
+;; Internal budget-parameterized dead-CSP-scrub eliminator (`rfuel = -2` unbounded `-Os`/`rt_*`, `256` `'o1-host`).
+(def- xa-be-x64-drop-dead-csp-scrubs-ex (ir (rfuel i64))
   (if (or (not (xa-be-x64-dcsp-has-cand-p ir 0 nil)) (xa-be-x64-dtl-unsafe-ir-p ir))
     ir
     (let* ((lbl-m (xa-be-x64-pn-def-lbls ir (map)))
            (r (xa-be-x64-cfg-sp-scan ir lbl-m nil t (map) (map) nil (map) (map)))
-           (out (xa-be-x64-dcsp-loop ir lbl-m (nth 0 r) (nth 1 r) (nth 2 r) 0 nil nil)))
+           (out (xa-be-x64-dcsp-loop ir lbl-m (nth 0 r) (nth 1 r) (nth 2 r) 0 nil nil rfuel)))
       (if (null out) ir out))))
+
+;; Public O(N+B+E) MIR pass: eliminate dead cold-safepoint and pre-epilogue last-use GC-slot nil scrubs (unbounded `-Os`/`rt_*`).
+(def xa-be-x64-drop-dead-csp-scrubs (ir) (xa-be-x64-drop-dead-csp-scrubs-ex ir -2))
+;; Public `'o1-host` MIR pass: dead-CSP-scrub elimination with a 256-step per-candidate rejoin scan cap (strict O(N)).
+(def xa-be-x64-drop-dead-csp-scrubs-host (ir) (xa-be-x64-drop-dead-csp-scrubs-ex ir 256))
 
 
 ;; True when direct call `tgt` never reads `rax` on entry and unconditionally overwrites `rax`.
@@ -2945,8 +2959,8 @@
         (cons (if (null r) ir r) st1)))))
 
 ;; Select post-emit `.text`-diet mode: `'(t . sr-p)` for `-Os`, per-fn `"opt-size"`, cold `-O2` `rt_*`, and `-O1` `rt_*`;
-;; `'rt-o2` for hot `-O2` ACR/par/alloc `rt_*`; `'(nil . sr-p)` for `-O2`; or `'o1` for ordinary `-O0`/`-O1`.
-;; `--compiler-host` takes no diet mode of its own: compiler self-compile speed outranks compiler `.text`.
+;; `'rt-o2` for hot `-O2` ACR/par/alloc `rt_*`; `'(nil . sr-p)` for `-O2`; `'o1-host` for `--compiler-host` `-O0`/`-O1`;
+;; or `'o1` for ordinary user `-O0`/`-O1` (plain nil-run packing only).
 (def xa-be-x64-pack-nil-mode (cmod1 sz-p rt-p air-l-fn mv-ret-p data-map)
   (let ((o2-m (xa-cmod-o2-p cmod1)))
     (cond
@@ -2958,21 +2972,29 @@
            (cons t (xa-be-x64-sr1-fn-p air-l-fn mv-ret-p data-map)))
          (cons nil (xa-be-x64-sr1-fn-p air-l-fn mv-ret-p data-map))))
       (rt-p (cons t (xa-be-x64-sr1-fn-p air-l-fn mv-ret-p data-map)))
+      ((xa-cmod-compiler-host-p cmod1) 'o1-host)
       (t 'o1))))
 
-;; Implementation of `xa-be-x64-pack-nil-runs-ex`: dead CSP scrub elimination (`-Os`/per-fn `"opt-size"`/`rt_*`),
-;; nil-run packing, and diet (`'o1` runs only cheap nil-run packing).
+;; Implementation of `xa-be-x64-pack-nil-runs-ex`: dead CSP scrub elimination, nil-run packing, and post-emit MIR diet
+;; (`'o1` runs plain nil-run packing; `'o1-host` adds linear scrub-drop/tag-shrink/reload-fwd on >= 512-inst fns).
 (def xa-be-x64-pack-nil-runs-ex-impl (ir mode)
-  (if (eq mode 'o1)
-    (car (xa-be-x64-pack-nil-runs-st ir nil))
-    (let* ((rto2-p (eq mode 'rt-o2))
-           (deep-p
-             (cond
-               (rto2-p nil)
-               ((pairp mode) (car mode))
-               (t (not (null mode)))))
-           (sr-p (if (pairp mode) (cdr mode) nil))
-           (ir0 (if (or deep-p rto2-p) (xa-be-x64-drop-dead-csp-scrubs ir) ir))
-           (pk (xa-be-x64-pack-nil-runs-st ir0 nil))
-           (r11s1 (if (eq (car pk) ir0) (cdr pk) nil)))
-      (xa-be-x64-diet-post (car pk) deep-p sr-p r11s1))))
+  (cond
+    ((eq mode 'o1) (car (xa-be-x64-pack-nil-runs-st ir nil)))
+    ((eq mode 'o1-host)
+     (if (not (xa-be-x64-dtl-len-ge-p ir 512))
+       (car (xa-be-x64-pack-nil-runs-st ir nil))
+       (let* ((ir0 (xa-be-x64-drop-dead-csp-scrubs-host ir)) (pk (xa-be-x64-pack-nil-runs-st ir0 nil))
+              (r11s1 (if (eq (car pk) ir0) (cdr pk) nil)))
+         (xa-be-x64-fwd-stack-reload (car (xa-be-x64-shrink-tag-test-st (car pk) nil r11s1))))))
+    (t
+     (let* ((rto2-p (eq mode 'rt-o2))
+            (deep-p
+              (cond
+                (rto2-p nil)
+                ((pairp mode) (car mode))
+                (t (not (null mode)))))
+            (sr-p (if (pairp mode) (cdr mode) nil))
+            (ir0 (if (or deep-p rto2-p) (xa-be-x64-drop-dead-csp-scrubs ir) ir))
+            (pk (xa-be-x64-pack-nil-runs-st ir0 nil))
+            (r11s1 (if (eq (car pk) ir0) (cdr pk) nil)))
+       (xa-be-x64-diet-post (car pk) deep-p sr-p r11s1)))))

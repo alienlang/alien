@@ -424,23 +424,46 @@
 (def- host-check ((name str) (r (list any)) (exp str) (fails i64)) -> i64 !io
   (check name (and (fx= (nth 0 r) 0) (equal (nth 1 r) exp)) (nth 3 r) fails))
 
-;; `--compiler-host` diet-mode pins: the x86-64 pack-nil mode is `'o1` for user functions and deep `(t)` for live `rt_*`
-;; and per-fn `"opt-size"`; the AArch64 post-diet stays off for plain functions and on for per-fn `"opt-size"` and
-;; `"loop-opt"`, so the compiler self-build adds no `.text` diet of its own.
+;; Build a synthetic x86-64 MIR list of `n + 2` instructions ending with a duplicate stack reload `(2 0 5 -16) (2 1 5 -16)`.
+(def- pad-mir-reloads ((n i64) acc) -> str
+  (if (fx<= n 0)
+    (cat "(" (string-join (cons "(2 0 5 -16) (2 1 5 -16)" acc) " ") ")")
+    (pad-mir-reloads (fx- n 1) (cons "(1 6 7)" acc))))
+
+;; `--compiler-host` diet-mode pins: the x86-64 pack-nil mode is `'o1-host` for `--compiler-host` plain functions (`'o1`
+;; for ordinary user `-O0`/`-O1`) and deep `(t)` for live `rt_*` and per-fn `"opt-size"`; `'o1-host` runs its linear
+;; post-emit MIR diet at `>= 512` instructions (511 stays plain nil-run packing); AArch64 post-diet stays off for plain
+;; functions and on for per-fn `"opt-size"` and `"loop-opt"`.
 (def- test-compiler-host-diet-modes ((fails i64)) -> i64 (!io !exec)
   (let* ((m0-r (comp-call "xa-cmod-new" "()" nil))
          (m1-r (if (fx= (nth 0 m0-r) 0) (comp-call "xa-cmod-with-compiler-host" (cat "(" (nth 1 m0-r) " t)") nil) m0-r))
          (uf "(air-fn \"uf\" nil nil 0 0 #() nil nil nil nil)")
          (osf "(air-fn \"uf\" nil nil 0 0 #() nil nil nil (\"opt-size\"))")
-         (lpf "(air-fn \"uf\" nil nil 0 0 #() nil nil nil (\"loop-opt\"))"))
+         (lpf "(air-fn \"uf\" nil nil 0 0 #() nil nil nil (\"loop-opt\"))")
+         (ir511 (pad-mir-reloads 509 nil))
+         (ir512 (pad-mir-reloads 510 nil))
+         (r511 (comp-call "xa-be-x64-pack-nil-runs-ex" (cat "(" ir511 " o1-host)") nil))
+         (r512h (comp-call "xa-be-x64-pack-nil-runs-ex" (cat "(" ir512 " o1-host)") nil))
+         (r512u (comp-call "xa-be-x64-pack-nil-runs-ex" (cat "(" ir512 " o1)") nil)))
     (->> fails
       (host-check "cmod-compiler-host-p" (host-call m1-r "xa-cmod-compiler-host-p" "") "t\n")
+      (host-check "x64-pack-nil-mode-user-o1"
+        (host-call m0-r "xa-be-x64-pack-nil-mode" (cat " nil nil " uf " nil nil")) "o1\n")
       (host-check "x64-pack-nil-mode-compiler-host-o1"
-        (host-call m1-r "xa-be-x64-pack-nil-mode" (cat " nil nil " uf " nil nil")) "o1\n")
+        (host-call m1-r "xa-be-x64-pack-nil-mode" (cat " nil nil " uf " nil nil")) "o1-host\n")
       (host-check "x64-pack-nil-mode-compiler-host-rt"
         (host-call m1-r "xa-be-x64-pack-nil-mode" (cat " nil t " uf " nil nil")) "(t)\n")
       (host-check "x64-pack-nil-mode-opt-size-compiler-host"
         (host-call m1-r "xa-be-x64-pack-nil-mode" (cat " t nil " uf " nil nil")) "(t)\n")
+      (check "x64-o1-host-diet-511-boundary-unchanged"
+        (and (fx= (nth 0 r511) 0) (has-sub-p (nth 1 r511) "(2 1 5 -16)") (not (has-sub-p (nth 1 r511) "(1 1 0)")))
+        (nth 3 r511))
+      (check "x64-o1-host-diet-512-boundary-forwards-reload"
+        (and (fx= (nth 0 r512h) 0) (has-sub-p (nth 1 r512h) "(1 1 0)") (not (has-sub-p (nth 1 r512h) "(2 1 5 -16)")))
+        (nth 3 r512h))
+      (check "x64-user-o1-512-stays-plain-pack-nil"
+        (and (fx= (nth 0 r512u) 0) (has-sub-p (nth 1 r512u) "(2 1 5 -16)") (not (has-sub-p (nth 1 r512u) "(1 1 0)")))
+        (nth 3 r512u))
       (host-check "a64-post-diet-p-compiler-host-false" (host-call m1-r "xa-be-a64-post-diet-p" (cat " " uf)) "nil\n")
       (host-check "a64-post-diet-p-compiler-host-opt-size"
         (host-call m1-r "xa-be-a64-post-diet-p" (cat " " osf)) "t\n")
