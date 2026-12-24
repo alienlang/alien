@@ -12,8 +12,8 @@ die() { printf '%s\n' "alien-install: error: $*" >&2; exit 1; }
 need() { command -v "$1" >/dev/null 2>&1 || die "required command not found: $1"; }
 exists() { [ -e "$1" ] || [ -L "$1" ]; }
 # Quote for POSIX shells and for fish, which also treats a backslash as special in single quotes.
-quote_sh() { printf "'"; printf '%s' "$1" | sed "s/'/'\\\\''/g"; printf "'"; }
-quote_fish() { printf "'"; printf '%s' "$1" | sed "s/[\\\\']/\\\\&/g"; printf "'"; }
+quote_sh() { q=$(printf '%s\n' "$1" | sed "s/'/'\\\\''/g") || return 1; printf "'%s'" "$q"; }
+quote_fish() { q=$(printf '%s\n' "$1" | sed "s/[\\\\']/\\\\&/g") || return 1; printf "'%s'" "$q"; }
 
 usage() {
   printf '%s\n' 'Usage: install.sh [--no-modify-path] [--help]' \
@@ -136,11 +136,11 @@ add_line() {
 }
 
 modify_path() {
-  q=$(quote_sh "$ROOT/bin")
+  q=$(quote_sh "$ROOT/bin") || die "could not quote install root"
   line="case \":\$PATH:\" in *:$q:*) ;; *) export PATH=$q:\"\$PATH\" ;; esac"
   case ${SHELL:-} in
     */fish | fish)
-      q=$(quote_fish "$ROOT/bin")
+      q=$(quote_fish "$ROOT/bin") || die "could not quote install root"
       add_line "${XDG_CONFIG_HOME:-$HOME/.config}/fish/conf.d/alien.fish" "contains -- $q \$PATH; or set -gx PATH $q \$PATH" ;;
     */zsh | zsh) add_line "${ZDOTDIR:-$HOME}/.zshrc" "$line" ;;
     */bash | bash)
