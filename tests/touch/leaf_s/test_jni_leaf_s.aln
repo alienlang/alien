@@ -217,6 +217,7 @@
         (yo (sh/path-join wd "am_layout_leaf_s_host.o"))
         (ao (sh/path-join wd "am_core_aot_leaf_s_host.o"))
         (ro (sh/path-join wd "am_core_reload_leaf_s_host.o"))
+        (delta (sh/path-join wd "am_reload_leaf_s_host.o"))
         (ho (sh/path-join wd "am_android_leaf_s_host.o"))
         (jc (sh/path-join wd "am_android_leaf_jni.c"))
         (alien (sh/path-join root "build/alien"))
@@ -242,6 +243,11 @@
       (let ((r (sh/exec-cmd (list alien "--alien-s" "--hidden" "--target" tgt "-O2" "--verify-ir"
                                   "--file" (sh/path-join root "lib/touch/am_core_reload_leaf_s.aln") "--out-obj" ro) "")))
         (if (not (fx= (at r 0) 0)) (print-err (cat "[FAIL] core reload leaf build:\n" (at r 2))) nil)))
+    (if (sh/file-p delta) nil
+      (let ((r (sh/exec-cmd (list alien "--alien-s" "--hidden" "--target" tgt "-Os" "--verify-ir"
+                                  "--file" (sh/path-join root "ext/touch/core/am_reload_leaf_s.aln")
+                                  "--out-obj" delta) "")))
+        (if (not (fx= (at r 0) 0)) (print-err (cat "[FAIL] AMDP leaf build:\n" (at r 2))) nil)))
     (if (sh/file-p ho) nil
       (let ((r (sh/exec-cmd (list alien "--alien-s" "--hidden" "--target" tgt "-O2" "--verify-ir"
                                   "--file" (sh/path-join root "ext/touch/android/am_android_leaf_s.aln")
@@ -251,19 +257,33 @@
       (let ((r (sh/exec-cmd (list (sh/path-join root "build/alien-run") "--lib-dir" (sh/path-join root "lib")
                                   (sh/path-join root "ext/touch/android/gen_android_leaf_jni.aln") jc) "")))
         (if (not (fx= (at r 0) 0)) (print-err (cat "[FAIL] Android host leaf JNI wrapper emit:\n" (at r 2))) nil)))
-    (list co ao no yo ro ho jc)))
+    (list co ao no yo ro delta ho jc)))
 
-;; Build -shared -fPIC .so in one JNI build mode and verify 0 JUMP_SLOT & 0 exported am_jni_s_*.
+;; Mirror the Android SDK CMake project: release links drop the dev-only reload leaves, AOT-only also am_reload.c.
+(def- drop-suffix ((ps (list str)) (suffix str)) -> (list str)
+  (cond ((null ps) nil)
+        ((s/ends-with (car ps) suffix) (drop-suffix (cdr ps) suffix))
+        (t (cons (car ps) (drop-suffix (cdr ps) suffix)))))
+
+;; True iff flag `f` occurs in `flags`.
+(def- has-flag ((flags (list str)) (f str)) -> bool
+  (and (not (null flags)) (or (equal (car flags) f) (has-flag (cdr flags) f))))
+
+;; Build -shared -fPIC .so in one JNI build mode and verify 0 JUMP_SLOT & 0 exported am_jni_s_*. Release and
+;; AOT-only DSOs must also carry no am_reload_s_* symbol at all, even a hidden or local one.
 (def- check-one-so ((cc str) (re str) (root str) (wd str) (obj str)
                     (label str) (extra (list str))) -> i64 (!io !exec !fs-ro)
   (let* ((so (sh/path-join wd (cat "libam_jni_" label ".so")))
-         (core-os (ensure-core-leaves root wd))
+         (aot (has-flag extra "-DALIEN_TOUCH_AOT_ONLY"))
+         (rel (or aot (has-flag extra "-DALIEN_TOUCH_RELEASE")))
+         (leaves (ensure-core-leaves root wd))
+         (core-os (if rel (drop-suffix leaves "_reload_leaf_s_host.o") leaves))
          (core (list "ext/touch/core/am_ambp_stream.c" "ext/touch/core/am_anim.c"
                      "ext/touch/core/am_codec.c" "ext/touch/core/am_layout.c"
                      "ext/touch/core/am_layout_v2.c" "ext/touch/core/am_primitives.c"
                      "ext/touch/core/am_reconcile.c" "ext/touch/core/am_reload.c"
                      "ext/touch/core/am_runtime.c" "ext/touch/core/am_vm.c"))
-         (cpaths (join-paths root core))
+         (cpaths (join-paths root (if aot (drop-suffix core "/am_reload.c") core)))
          (cmd (append (list cc "-std=c11" "-O2" "-shared" "-fPIC" "-Wall" "-Wextra" "-Werror"
                             "-DALIEN_TOUCH_ANDROID_SHIM" (cat "-I" root "/ext/touch/android")
                             (cat "-I" (sh/path-join root "ext/touch/core")))
@@ -271,7 +291,8 @@
                                           (append cpaths (cons obj (append core-os (list "-o" so))))))))
          (cr (sh/exec-cmd cmd ""))
          (rr (if (fx= (at cr 0) 0) (sh/exec-cmd (list re "-rW" so) "") (list 1 "" (at cr 2))))
-         (sr (if (fx= (at rr 0) 0) (sh/exec-cmd (list re "--dyn-syms" "-W" so) "") (list 1 "" (at rr 2)))))
+         (sr (if (fx= (at rr 0) 0) (sh/exec-cmd (list re "--dyn-syms" "-W" so) "") (list 1 "" (at rr 2))))
+         (ar (if (fx= (at sr 0) 0) (sh/exec-cmd (list re "-sW" so) "") (list 1 "" (at sr 2)))))
     (cond
       ((not (fx= (at cr 0) 0)) (progn (print-err (cat "[FAIL] shared .so " label " build:\n" (at cr 2))) -1))
       ((not (fx= (at rr 0) 0)) (progn (print-err (cat "[FAIL] readelf -rW " label ":\n" (at rr 2))) -1))
@@ -280,6 +301,9 @@
       ((not (fx= (at sr 0) 0)) (progn (print-err (cat "[FAIL] readelf --dyn-syms " label ":\n" (at sr 2))) -1))
       ((s/contains (at sr 1) "am_jni_s_")
        (progn (print-err (cat "[FAIL] shared .so " label " exports am_jni_s_* in dynsym:\n" (at sr 1))) -1))
+      ((not (fx= (at ar 0) 0)) (progn (print-err (cat "[FAIL] readelf -sW " label ":\n" (at ar 2))) -1))
+      ((and rel (s/contains (at ar 1) "am_reload_s_"))
+       (progn (print-err (cat "[FAIL] shared .so " label " retains dev-only am_reload_s_* symbols")) -1))
       (t 0))))
 
 ;; Verify 0 JUMP_SLOT & 0 exported am_jni_s_* across DEV, RELEASE, WAVE3_SHELL, and AOT_ONLY shared links.
@@ -289,7 +313,7 @@
            (r1 (if (fx= r0 0) (check-one-so cc re root wd obj "rel" (list "-DALIEN_TOUCH_RELEASE")) -1))
            (r2 (if (fx= r1 0) (check-one-so cc re root wd obj "w3"
                                 (list "-fvisibility=hidden" "-DALIEN_TOUCH_WAVE3_SHELL" "-DALIEN_TOUCH_RELEASE")) -1))
-           (aot (list "-fvisibility=hidden" "-DALIEN_TOUCH_AOT_ONLY"))
+           (aot (list "-fvisibility=hidden" "-DALIEN_TOUCH_AOT_ONLY" "-Wl,--no-undefined"))
            (r3 (if (fx= r2 0) (check-one-so cc re root wd obj "aot" aot) -1))
            ;; A prebuilt without --hidden still must not leak leaves unused by the AOT-only bridge.
            (pre (cat wd "/prebuilt.o"))

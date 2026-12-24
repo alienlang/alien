@@ -190,6 +190,7 @@
              (ao (cat out-dir "/am_core_aot_leaf_s.o"))
              (ro (cat out-dir "/am_core_reload_leaf_s.o"))
              (lo (cat out-dir "/am_layout_leaf_s.o"))
+             (delta (cat out-dir "/am_reload_leaf_s.o"))
              (res (sh/exec-cmd (list alien "--alien-s" "--hidden" "--target" tgt "-O2" "--verify-ir"
                                      "--file" "lib/touch/am_ios_leaf_s.aln" "--out-obj" o) ""))
              (rc2 (if (= (at res 0) 0)
@@ -203,13 +204,17 @@
              (rc4 (if (= (at rc3 0) 0)
                     (sh/exec-cmd (list alien "--alien-s" "--hidden" "--target" tgt "-O2" "--verify-ir"
                                        "--file" "lib/touch/am_core_reload_leaf_s.aln" "--out-obj" ro) "")
-                    rc3))
+                     rc3))
              (rc5 (if (= (at rc4 0) 0)
                     (sh/exec-cmd (list alien "--alien-s" "--hidden" "--target" tgt "-O2" "--verify-ir"
                                        "--file" "ext/touch/core/am_layout_leaf_s.aln" "--out-obj" lo) "")
-                    rc4)))
-        (if (= (at rc5 0) 0) o
-          (progn (print-err (cat "[ios-leaf] FAILED (rc=" (str (at rc5 0)) "): " (at rc5 2))) nil))))))
+                    rc4))
+             (rc6 (if (= (at rc5 0) 0)
+                    (sh/exec-cmd (list alien "--alien-s" "--hidden" "--target" tgt "-Os" "--verify-ir"
+                                       "--file" "ext/touch/core/am_reload_leaf_s.aln" "--out-obj" delta) "")
+                    rc5)))
+        (if (= (at rc6 0) 0) o
+          (progn (print-err (cat "[ios-leaf] FAILED (rc=" (str (at rc6 0)) "): " (at rc6 2))) nil))))))
 
 ;; Helper `core-c-srcs`.
 (def- core-c-srcs ((leaf-o str)) -> (list str)
@@ -230,8 +235,9 @@
 
 ;; Core C sources plus the hot-reload helper (NOT linked in release builds).
 (def- core-c-srcs-dev ((leaf-o str)) -> (list str)
-  (cons "ext/touch/core/am_reload.c"
-        (cons (cat (sh/dirname leaf-o) "/am_core_reload_leaf_s.o") (core-c-srcs leaf-o))))
+  (append (list "ext/touch/core/am_reload.c" (cat (sh/dirname leaf-o) "/am_core_reload_leaf_s.o")
+                (cat (sh/dirname leaf-o) "/am_reload_leaf_s.o"))
+          (core-c-srcs leaf-o)))
 
 ;; Compile the dev bench-engine (static engine linked against the C11 core
 ;; + mock iOS host adapter + reload symbols) and return the artifact path.

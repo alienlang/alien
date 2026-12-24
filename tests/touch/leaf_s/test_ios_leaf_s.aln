@@ -302,6 +302,7 @@
         (yo (sh/path-join wd "am_layout_leaf_s_host.o"))
         (ao (sh/path-join wd "am_core_aot_leaf_s_host.o"))
         (ro (sh/path-join wd "am_core_reload_leaf_s_host.o"))
+        (delta (sh/path-join wd "am_reload_leaf_s_host.o"))
         (alien (sh/path-join root "build/alien"))
         (tgt (host-target)))
     (if (sh/file-p co) nil
@@ -326,13 +327,27 @@
                                   "--file" (sh/path-join root "lib/touch/am_core_reload_leaf_s.aln") "--out-obj" ro)
                             "")))
         (if (not (fx= (at r 0) 0)) (print-err (cat "[FAIL] core reload leaf build:\n" (at r 2))) nil)))
-    (if with-reload (list co ao no yo ro) (list co ao no yo))))
+    (if (or (not with-reload) (sh/file-p delta)) nil
+      (let ((r (sh/exec-cmd (list alien "--alien-s" "--hidden" "--target" tgt "-Os" "--verify-ir"
+                                  "--file" (sh/path-join root "ext/touch/core/am_reload_leaf_s.aln")
+                                  "--out-obj" delta) "")))
+        (if (not (fx= (at r 0) 0)) (print-err (cat "[FAIL] AMDP leaf build:\n" (at r 2))) nil)))
+    (if with-reload (list co ao no yo ro delta) (list co ao no yo))))
+
+;; Release links never carry the dev-only AMDP patch-validation leaf.
+(def- drop-reload-leaf ((ps (list str))) -> (list str)
+  (cond ((null ps) nil)
+        ((s/ends-with (car ps) "/am_reload_leaf_s_host.o") (drop-reload-leaf (cdr ps)))
+        (t (cons (car ps) (drop-reload-leaf (cdr ps))))))
 
 ;; Build -shared -fPIC .so in one iOS reconciler build mode and verify 0 JUMP_SLOT & 0 exported am_ios_s_*.
+;; Only the dev DSO may carry am_reload_s_* symbols (hidden or local ones included), and it must carry them.
 (def- check-one-so ((cc str) (re str) (root str) (wd str) (obj str)
                     (label str) (aot-only bool) (extra (list str))) -> i64 (!io !exec !fs-ro)
   (let* ((so (sh/path-join wd (cat "libam_ios_" label ".so")))
-         (core-os (ensure-core-leaves root wd (not aot-only)))
+         (dev (equal label "dev"))
+         (leaves (ensure-core-leaves root wd (not aot-only)))
+         (core-os (if dev leaves (drop-reload-leaf leaves)))
          (core (append (list "ext/touch/core/am_ambp_stream.c" "ext/touch/core/am_anim.c"
                              "ext/touch/core/am_codec.c" "ext/touch/core/am_layout.c"
                              "ext/touch/core/am_layout_v2.c" "ext/touch/core/am_primitives.c"
@@ -348,7 +363,8 @@
                                           (append cpaths (cons obj (append core-os (list "-o" so))))))))
          (cr (sh/exec-cmd cmd ""))
          (rr (if (fx= (at cr 0) 0) (sh/exec-cmd (list re "-rW" so) "") (list 1 "" (at cr 2))))
-         (sr (if (fx= (at rr 0) 0) (sh/exec-cmd (list re "--dyn-syms" "-W" so) "") (list 1 "" (at rr 2)))))
+         (sr (if (fx= (at rr 0) 0) (sh/exec-cmd (list re "--dyn-syms" "-W" so) "") (list 1 "" (at rr 2))))
+         (ar (if (fx= (at sr 0) 0) (sh/exec-cmd (list re "-sW" so) "") (list 1 "" (at sr 2)))))
     (cond
       ((not (fx= (at cr 0) 0)) (progn (print-err (cat "[FAIL] shared .so " label " build:\n" (at cr 2))) -1))
       ((not (fx= (at rr 0) 0)) (progn (print-err (cat "[FAIL] readelf -rW " label ":\n" (at rr 2))) -1))
@@ -357,6 +373,11 @@
       ((not (fx= (at sr 0) 0)) (progn (print-err (cat "[FAIL] readelf --dyn-syms " label ":\n" (at sr 2))) -1))
       ((s/contains (at sr 1) "am_ios_s_")
        (progn (print-err (cat "[FAIL] shared .so " label " exports am_ios_s_* in dynsym:\n" (at sr 1))) -1))
+      ((not (fx= (at ar 0) 0)) (progn (print-err (cat "[FAIL] readelf -sW " label ":\n" (at ar 2))) -1))
+      ((and (not dev) (s/contains (at ar 1) "am_reload_s_"))
+       (progn (print-err (cat "[FAIL] shared .so " label " retains dev-only am_reload_s_* symbols")) -1))
+      ((and dev (not (s/contains (at ar 1) "am_reload_s_")))
+       (progn (print-err (cat "[FAIL] shared .so " label " lost the am_reload_s_* leaf")) -1))
       (t 0))))
 
 ;; Verify 0 JUMP_SLOT & 0 exported am_ios_s_* across DEV, RELEASE, and AOT_ONLY shared links.
@@ -368,7 +389,9 @@
                  (check-one-so cc re root wd obj "aot" t (list "-DALIEN_TOUCH_RELEASE" "-DALIEN_TOUCH_AOT_ONLY"))
                  -1)))
       (if (fx= r2 0)
-        (progn (print "[OK] test_ios_leaf_s (shared -fPIC .so dev+rel+aot: 0 JUMP_SLOT & 0 exported am_ios_s_*)") 0)
+        (progn (print (cat "[OK] test_ios_leaf_s (shared -fPIC .so dev+rel+aot: 0 JUMP_SLOT & 0 exported am_ios_s_*;"
+                           " am_reload_s_* in dev only)"))
+               0)
         -1))
     (progn (print "[SKIP] test_ios_leaf_s (shared .so visibility): readelf not found") 1)))
 

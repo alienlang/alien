@@ -265,15 +265,18 @@
       (layout-leaf-build "Compile layout Typed Alien-S leaf" (dbm-host-alien-target) "-O2" nil lo))
     (list o ao lo)))
 
-;; Compile dev-only lib/touch/am_core_reload_leaf_s.aln once per scratch dir (omitted from release links).
-(def- core-reload-leaf-obj ((dir str)) -> str (!io !exec !fs-ro)
-  (let ((ro (cat dir "/am_core_reload_leaf_s.o")))
-    (if (sh/file-p ro) ro
-      (progn
-        (run "Compile core reload Typed Alien-S leaf"
-          (list "build/alien" "--alien-s" "--hidden" "--target" (dbm-host-alien-target) "-O2" "--verify-ir"
-                "--file" "lib/touch/am_core_reload_leaf_s.aln" "--out-obj" ro))
-        ro))))
+;; Compile the dev-only authentication and delta validation leaves once per scratch dir.
+(def- core-reload-leaf-objs ((dir str)) -> (list str) (!io !exec !fs-ro)
+  (let ((auth (cat dir "/am_core_reload_leaf_s.o")) (delta (cat dir "/am_reload_leaf_s.o")))
+    (if (sh/file-p auth) nil
+      (run "Compile core reload Typed Alien-S leaf"
+        (list "build/alien" "--alien-s" "--hidden" "--target" (dbm-host-alien-target) "-O2" "--verify-ir"
+              "--file" "lib/touch/am_core_reload_leaf_s.aln" "--out-obj" auth)))
+    (if (sh/file-p delta) nil
+      (run "Compile AMDP Typed Alien-S leaf"
+        (list "build/alien" "--alien-s" "--hidden" "--target" (dbm-host-alien-target) "-Os" "--verify-ir"
+              "--file" "ext/touch/core/am_reload_leaf_s.aln" "--out-obj" delta)))
+    (list auth delta)))
 
 ;; Compile ext/touch/core/am_anim_leaf_s.aln (am_anim.c slot-pool leaves) once per scratch dir for the host.
 (def- anim-leaf-obj ((dir str)) -> str (!io !exec !fs-ro)
@@ -287,15 +290,27 @@
 
 ;; Core C11 sources plus all dev host Typed Alien-S core leaf objects (includes reload leaf).
 (def- core-link ((dir str)) -> (list str) (!io !exec !fs-ro)
-  (append (core-srcs) (cons (core-reload-leaf-obj dir) (core-leaf-objs dir))))
+  (append (core-srcs) (core-reload-leaf-objs dir) (core-leaf-objs dir)))
 
 ;; Release C11 core sources plus release-only Typed Alien-S core leaf objects (omits reload leaf).
 (def- core-rel-link ((dir str)) -> (list str) (!io !exec !fs-ro)
   (append (core-srcs) (core-leaf-objs dir)))
 
+;; Strip the dev-only reload leaf objects from a dev link list before a -DALIEN_TOUCH_RELEASE link.
+(def- release-srcs ((srcs (list str))) -> (list str)
+  (cond ((null srcs) nil)
+        ((s/ends-with (car srcs) "_reload_leaf_s.o") (release-srcs (cdr srcs)))
+        (t (cons (car srcs) (release-srcs (cdr srcs))))))
+
+;; AOT-only hosts omit am_reload.c and its dev leaves entirely, matching the Android SDK CMake project.
+(def- aot-only-srcs ((srcs (list str))) -> (list str)
+  (cond ((null srcs) nil)
+        ((equal (car srcs) "ext/touch/core/am_reload.c") (aot-only-srcs (cdr srcs)))
+        (t (cons (car srcs) (aot-only-srcs (cdr srcs))))))
+
 ;; Android JNI C11 core sources plus dev host Typed Alien-S core leaf objects.
 (def- jni-core-link ((dir str)) -> (list str) (!io !exec !fs-ro)
-  (append (jni-core-srcs) (cons (anim-leaf-obj dir) (cons (core-reload-leaf-obj dir) (core-leaf-objs dir)))))
+  (append (jni-core-srcs) (list (anim-leaf-obj dir)) (core-reload-leaf-objs dir) (core-leaf-objs dir)))
 
 ;; Android JNI C11 core sources plus release-only Typed Alien-S core leaf objects (omits reload leaf).
 (def- jni-core-rel-link ((dir str)) -> (list str) (!io !exec !fs-ro)
@@ -390,7 +405,7 @@
                (run "iOS release host compile"
                  (append common
                    (append (cons "-DALIEN_TOUCH_RELEASE" (cons "-Wframe-larger-than=262144" smoke-srcs))
-                     (append (core-link dir)
+                     (append (core-rel-link dir)
                        (append adapter (list "-pthread" "-o" release-bin))))))
                1))
          (f8 (if (= f7 0)
@@ -680,8 +695,8 @@
                1))
          (g5 (run "Android AOT-only JNI compile (-fvisibility=hidden)"
                (append jni-common
-                 (append (list "-fvisibility=hidden" "-DALIEN_TOUCH_AOT_ONLY")
-                   (append (jni-core-link dir) (list "-pthread" "-o" aot-so))))))
+                 (append (list "-fvisibility=hidden" "-DALIEN_TOUCH_AOT_ONLY" "-Wl,--no-undefined")
+                   (append (aot-only-srcs (jni-core-rel-link dir)) (list "-pthread" "-o" aot-so))))))
          (g6 (if (= g5 0)
                (audit-no-wave3-mutable-registry "Android AOT-only unstripped symbol audit" aot-so t)
                1))
@@ -809,6 +824,7 @@
       "lib/touch/am_core_leaf_s.aln"
       "lib/touch/am_core_aot_leaf_s.aln"
       "lib/touch/am_core_reload_leaf_s.aln"
+      "ext/touch/core/am_reload_leaf_s.aln"
       "ext/touch/core/am_anim_leaf_s.aln"
       "ext/touch/core/am_layout_leaf_s.aln"
       "lib/touch/am_ios_leaf_s.aln"
@@ -819,6 +835,7 @@
       "ext/touch/android/gen_android_leaf_jni.aln"
       "lib/touch/gen_proto_ids.aln"
       "tests/touch/leaf_s/test_core_leaf_s.aln"
+      "tests/touch/leaf_s/test_reload_leaf_s.aln"
       "tests/touch/leaf_s/test_anim_leaf_s.aln"
       "tests/touch/leaf_s/leaf_obj_audit.aln"
       "tests/touch/leaf_s/test_layout_leaf_s.aln"
@@ -1012,7 +1029,7 @@
                    (run "R15 iOS regressions release compile"
                      (append (list clang-opt "-std=c11" "-Wall" "-Wextra" "-Werror" "-O2"
                                    "-DALIEN_TOUCH_RELEASE" "-DAM_TEST_WITH_IOS" "-Iext/touch/core" "-Iext/touch/ios")
-                             (append r15-srcs (list "-o" rel))))
+                             (append (release-srcs r15-srcs) (list "-o" rel))))
                    1))
              (f5 (if (= f4 0) (run "R15 iOS regressions release run" (list rel tf)) 1))
              (adv-o (cat dir "/adv_fuzz.o"))
@@ -1129,7 +1146,7 @@
                    (run "R72 mcache thrash release compile"
                      (append (list clang-opt "-std=c11" "-Wall" "-Wextra" "-Werror" "-O2"
                                    "-DALIEN_TOUCH_RELEASE" "-Iext/touch/core")
-                             (append r72-srcs (list "-o" rel))))
+                             (append (release-srcs r72-srcs) (list "-o" rel))))
                    1))
              (f3 (if (= f2 0) (run "R72 mcache thrash release run" (list rel fixture)) 1)))
         (+ f1 (+ f2 f3))))))
@@ -1171,7 +1188,7 @@
                    (run "UI v1 iOS host release compile"
                      (append (list clang-opt "-std=c11" "-Wall" "-Wextra" "-Werror" "-O2"
                                    "-DALIEN_TOUCH_RELEASE" "-DAM_TEST_WITH_IOS" "-Iext/touch/core" "-Iext/touch/ios")
-                             (append ios-srcs (list "-lm" "-o" irel))))
+                             (append (release-srcs ios-srcs) (list "-lm" "-o" irel))))
                    1))
              (f8 (if (= f7 0) (run "UI v1 iOS host release run" (list irel)) 1)))
         (+ f1 (+ f2 (+ f3 (+ f4 (+ f5 (+ f6 (+ f7 f8)))))))))))
@@ -1205,7 +1222,7 @@
                    (run "Wave 3 AMEV validation release compile"
                      (append (list clang-opt "-std=c11" "-Wall" "-Wextra" "-Werror" "-O2"
                                    "-DALIEN_TOUCH_RELEASE" "-Iext/touch/core")
-                             (append w3-srcs (list "-o" rel))))
+                             (append (release-srcs w3-srcs) (list "-o" rel))))
                    1))
              (f5 (if (= f4 0) (run "Wave 3 AMEV validation release run" (list rel)) 1))
              (ios-w3-o (cat dir "/ios_wave3.o"))
@@ -1225,7 +1242,7 @@
                    (run "Wave 3 iOS host release compile"
                      (append (list clang-opt "-std=c11" "-Wall" "-Wextra" "-Werror" "-O2"
                                    "-DALIEN_TOUCH_RELEASE" "-DAM_TEST_WITH_IOS" "-Iext/touch/core" "-Iext/touch/ios")
-                             (append ios-srcs (list "-lm" "-o" irel))))
+                             (append (release-srcs ios-srcs) (list "-lm" "-o" irel))))
                    1))
              (f8 (if (= f7 0) (run "Wave 3 iOS host release run" (list irel counter-fx)) 1)))
         (+ f1 (+ f2 (+ f3 (+ f4 (+ f5 (+ f6 (+ f7 f8)))))))))))
@@ -1841,6 +1858,8 @@
                 (list "build/alien-run" "--no-cache" "--lib-dir" "lib" "tests/touch/leaf_s/test_anim_leaf_s.aln")))
          (f7e (run "am_layout flex and wrap placement Typed Alien-S leaf suite"
                 (list "build/alien-run" "--no-cache" "--lib-dir" "lib" "tests/touch/leaf_s/test_layout_leaf_s.aln")))
+         (f7f (run "AMDP Typed Alien-S leaf parity and sanitizer suite"
+                (list "build/alien-run" "--no-cache" "--lib-dir" "lib" "tests/touch/leaf_s/test_reload_leaf_s.aln")))
          (f9 (hygiene pure))
          (f10 (c11-warning-gate r15))
          (f11 (r15-sanitizer-suite r15 assets))
@@ -1851,7 +1870,7 @@
          (f26 (diff-reload-suite r15))
          (f28 (run "R80 ARM64 AOT Milestone 4 adversarial fuzz"
                 (list "build/alien-run" "--no-cache" "tests/touch/aot/test_r80_arm64_m4_fuzz.aln" (cat root "/r80_arm64_m4")))))
-    (+ f4 (+ f5 (+ f7c (+ f7d (+ f7e (+ f9 (+ f10 (+ f11 (+ f14 (+ f24 (+ f26 f28)))))))))))))
+    (+ f4 f5 f7c f7d f7e f7f f9 f10 f11 f14 f24 f26 f28)))
 
 ;; Shard 4 (disjoint scratch root/r15_s4, root/r48_s4, root/s4_sub): parity, UI v1, MVC, inc_compile, anim, layout_v2, DB.
 ;; Disjointness invariant: root/assets is written ONLY by emit-fixtures before any shard starts and read-only thereafter;

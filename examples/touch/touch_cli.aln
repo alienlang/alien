@@ -315,6 +315,7 @@
          (anim-o (cat dir "/am_anim_leaf_s.o"))
          (layout-o (cat dir "/am_layout_leaf_s.o"))
          (rl-o (cat dir "/am_core_reload_leaf_s.o"))
+         (delta-o (cat dir "/am_reload_leaf_s.o"))
          (alien (if (sh/file-p "build/alien") "build/alien" "alien"))
          (alien-run (if (sh/file-p "build/alien-run") "build/alien-run" "alien-run"))
          (ok-leaf
@@ -330,9 +331,12 @@
                 (pack-leaves alien dir ".o" (list "--target" "aarch64-linux-android" "--android-api" "29")
                              (pack-common-leaves))
                 (or release
-                    (run (list alien "--alien-s" "--hidden" "--target" "aarch64-linux-android"
-                               "--android-api" "29" "-O2" "--verify-ir"
-                               "--file" "lib/touch/am_core_reload_leaf_s.aln" "--out-obj" rl-o)))))
+                    (and (run (list alien "--alien-s" "--hidden" "--target" "aarch64-linux-android"
+                                    "--android-api" "29" "-O2" "--verify-ir"
+                                    "--file" "lib/touch/am_core_reload_leaf_s.aln" "--out-obj" rl-o))
+                         (run (list alien "--alien-s" "--hidden" "--target" "aarch64-linux-android"
+                                    "--android-api" "29" "-Os" "--verify-ir"
+                                    "--file" "ext/touch/core/am_reload_leaf_s.aln" "--out-obj" delta-o))))))
          (args
            (append (list cc "-shared" "-fPIC" "-Wl,-z,max-page-size=16384"
                          "-Wl,--no-undefined" (cat "-I" dir))
@@ -341,7 +345,7 @@
                          leaf-o sdk-o host-o core-o aot-o anim-o layout-o "-o" lib))))
     (cond
       ((not ok-leaf) nil)
-      ((not release) (run (append args (list "ext/touch/core/am_reload.c" rl-o))))
+      ((not release) (run (append args (list "ext/touch/core/am_reload.c" rl-o delta-o))))
       (t
        (match (aot/aot-compile-src src "am_aot")
          ((aot/AotErr code msg) (progn (fail (cat "APK AOT (" (str code) "): " msg)) nil))

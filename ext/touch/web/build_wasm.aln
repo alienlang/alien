@@ -460,7 +460,7 @@
         (tuple "am_reconcile.c" "0597caf179d10731dc33ab18987b1c7a08701d54ff1fd09da0f3ebd96a7ddc04")
         (tuple "am_vm.c" "f3b3d0c01b758139f01c26876a0ae30dbf98ba13f36406e5fa759cbf6af9a4b2")
         (tuple "am_codec.c" "212b1116693c816c1a37202ff7c8ae73ab5fad7ef1686edcd68e28af8add12ca")
-        (tuple "am_reload.c" "ed94f6241bf13155920b454532b9e42e9da4ccce9e9078b15d0e4b6768053bc4")))
+        (tuple "am_reload.c" "54345c1ca672f543ede63373148aa1258fcbc2644c348521b2b94b82056d05f0")))
 
 ;; Reject unreviewed source drift before relying on any finite recursion bound.
 (def- check-bound-sources ((core str) (pins (list (tuple str str)))) -> bool !fs-ro
@@ -658,6 +658,13 @@
                    "--file" (cat core "/am_layout_leaf_s.aln") "--out-obj" obj))
     obj))
 
+;; Dev-only patch validation must not enter the release or AOT-core links.
+(def- reload-leaf ((alien str) (core str) (tmp str)) -> (list str) !exec
+  (let ((obj (cat tmp "/am_reload_leaf_s.o")))
+    (command (list alien "--alien-s" "--hidden" "--target" "wasm32-none" "-Os" "--verify-ir"
+                   "--file" (cat core "/am_reload_leaf_s.aln") "--out-obj" obj))
+    (list obj)))
+
 ;; Stage the build privately and publish only after all gates pass.
 (def- build ((web str) (out-dir str) (tmp str) (tools (tuple str str)) (gzip str) (dev bool) (alien str))
   -> i64 (!fs-ro !fs !io !exec !try)
@@ -679,7 +686,8 @@
     (check-bound-sources core (bound-sources))
     (let ((objects (append (compile-files aux-src aux-flags tmp nil)
                            (anim-leaf alien core tmp) (list (layout-leaf alien core tmp))
-                           (compile-files core-src core-flags tmp nil))))
+                           (compile-files core-src core-flags tmp nil)
+                           (if dev (reload-leaf alien core tmp) nil))))
       (command (append (list ld "--no-entry" "--gc-sections" "--stack-first" "-z" "stack-size=262144"
                             "--strip-debug" "--compress-relocations" "--merge-data-segments"
                             "--lto-O3" "-o" wasm) objects)))

@@ -15,7 +15,8 @@ This Android `View` SDK host drives both `counter.aln` (`AlienCounterActivity`) 
   `lib/touch/am_core_aot_leaf_s.aln`, `ext/touch/core/am_anim_leaf_s.aln`, and
   `ext/touch/core/am_layout_leaf_s.aln` via `ALIEN_COMPILER`/`ALIEN_RUNNER` by default. Every build of `am_layout.c`
   requires the layout object (`--alien-s --hidden -O2 --verify-ir` for the target ABI).
-  Dev builds with `am_reload.c` also compile `lib/touch/am_core_reload_leaf_s.aln`. For Android Studio / Gradle
+  Dev builds with `am_reload.c` also compile `lib/touch/am_core_reload_leaf_s.aln` and
+  `ext/touch/core/am_reload_leaf_s.aln`. For Android Studio / Gradle
   builds without host Alien binaries, precompile the objects, emitted SDK header, and generated SDK JNI C file for the
   target ABI and pass `-DALIEN_TOUCH_JNI_LEAF_OBJ=/path/to/am_jni_leaf_s.o`,
   `-DALIEN_TOUCH_SDK_LEAF_OBJ=/path/to/am_sdk_leaf_s.o`, `-DALIEN_TOUCH_SDK_LEAF_HDR=/path/to/am_sdk_leaf_s.h`,
@@ -23,7 +24,8 @@ This Android `View` SDK host drives both `counter.aln` (`AlienCounterActivity`) 
   `-DALIEN_TOUCH_CORE_AOT_LEAF_OBJ=/path/to/am_core_aot_leaf_s.o`,
   `-DALIEN_TOUCH_ANIM_LEAF_OBJ=/path/to/am_anim_leaf_s.o`, and
   `-DALIEN_TOUCH_LAYOUT_LEAF_OBJ=/path/to/am_layout_leaf_s.o` (plus
-  `-DALIEN_TOUCH_CORE_RELOAD_LEAF_OBJ=/path/to/am_core_reload_leaf_s.o` for non-release dev builds).
+  `-DALIEN_TOUCH_CORE_RELOAD_LEAF_OBJ=/path/to/am_core_reload_leaf_s.o` and
+  `-DALIEN_TOUCH_RELOAD_LEAF_OBJ=/path/to/am_reload_leaf_s.o` for non-release dev builds).
 - Java host leaves (`ext/touch/android/am_android_leaf_s.aln` + `gen_android_leaf_jni.aln`): prebuilt-only
   builds also pass `-DALIEN_TOUCH_HOST_LEAF_OBJ=/path/to/am_android_leaf_s.o` and
   `-DALIEN_TOUCH_HOST_LEAF_JNI_C=/path/to/am_android_leaf_jni.c`; with every `-DALIEN_TOUCH_*_LEAF_OBJ`,
