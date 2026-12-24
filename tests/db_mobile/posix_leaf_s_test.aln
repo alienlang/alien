@@ -1,17 +1,17 @@
 #!/usr/bin/env alien-run
 ;;; tests/db_mobile/posix_leaf_s_test.aln -- Typed Alien-S adm_store_posix_leaf_s.aln cross-target gate (Waves 10F,
-;;; 11D, 12F, 12L, 12S, 12Z, 13C, 13H, 13S, 14F, 14S, 14W, 15D, 16E, 16K, 16R; [SKIP] if tools missing): (1) the 27
+;;; 11D, 12F, 12L, 12S, 12Z, 13C, 13H, 13S, 14F, 14S, 14W, 15D, 16E, 16K, 16R, 16X; [SKIP] if tools missing): (1) the 28
 ;;; --emit-header prototypes are the uncommented adm_leaf_s.h lines and strict C11; (2) unit +
 ;;; parity + NULL/bounds + guard pages on x86-64 (ASan/UBSan, Valgrind) and (3) freestanding AArch64 under qemu; (4)
-;;; whitebox adm_store_posix.c paths on a real tree under ASan/UBSan and Clang UBSan traps; (5) W12F to W16R generated
+;;; whitebox adm_store_posix.c paths on a real tree under ASan/UBSan and Clang UBSan traps; (5) W12F to W16X generated
 ;;; inputs vs Alien models, the real GC store.aln functions, retired GC validators, and legacy oracles, a plain-build
-;;; baseline, and a leaf mutant-kill gate (separate build, raw exit 3, exact first [MISMATCH] line); (6) a W12Z to W16R
+;;; baseline, and a leaf mutant-kill gate (separate build, raw exit 3, exact first [MISMATCH] line); (6) a W12Z to W16X
 ;;; C adapter mutant-kill gate (each mutated adm_store_posix.c rebuilt into the slim whitebox driver: raw exit 1, exact
 ;;; first [FAIL] line); (7) strict native and portable builds, readdir errors, and guarded 24 KiB pthread deletes.
 ;;; The W12L errno_status / comp_next, W12S boot_ok / intent_active, W12Z intent_name, and W13C boot_take
 ;;; tables, their C bridges, whitebox C, and mutant lists live in the imported posix_leaf_s_fixtures.aln, the W13H
 ;;; ed_verdict through W15D bounded reads and vector ancestry in posix_leaf_s_fixtures_b.aln. The W16K/R file
-;;; admission fixtures and mutants share posix_leaf_s_stat.aln.
+;;; admission and W16X record fixtures and mutants share posix_leaf_s_stat.aln.
 
 (import sh :as sh)
 (import str :as s)
@@ -1010,7 +1010,8 @@
        "  if (rc == 0) rc = reg_stat_run();\n"
        "  if (rc == 0) rc = extra_tests();\n"
        "  if (rc != 0) return rc;\n"
-       "  out_s(\"[PASS] posix_leaf_s w12f+w12l+w12s+w12z+w13c+w13h+w13s+w14f+w14s+w14w+w15d+w16e+w16k+w16r (\");\n"
+       "  out_s(\"[PASS] posix_leaf_s w12f+w12l+w12s+w12z+w13c+w13h+w13s+"
+       "w14f+w14s+w14w+w15d+w16e+w16k+w16r+w16x (\");\n"
        "  out_i(g_wchecks);\n"
        "  out_s(\" checks vs Alien-generated expectations + pre-W12F/W12L oracles + GC store.aln)\\n\");\n"
        "  return 0;\n}\n"))
@@ -1193,7 +1194,7 @@
            (_w (write-file scratch (s/replace-all hdr p (cat (car (car forms)) p (cadr (car forms)))))))
       (commented-accepted protos hdr scratch (cdr forms) (if (equal protos (sp-protos scratch)) (fx+ n 1) n)))))
 
-;; Strict C11 TU redeclaring all 27 leaves (emitted header around adm_leaf_s.h) plus typed function-pointer bindings.
+;; Strict C11 TU redeclaring all 28 leaves (emitted header around adm_leaf_s.h) plus typed function-pointer bindings.
 (def- header-tu ((hdr str)) -> str
   (cat "#include \"" hdr "\"\n"
        "#include \"adm_leaf_s.h\"\n"
@@ -1227,7 +1228,8 @@
        "int64_t (*const g_p23)(const uint8_t *, int64_t, int64_t, int64_t) = adm_sp_s_scan;\n"
        "int64_t (*const g_p24)(uint8_t *, int64_t, int64_t, int64_t, const uint8_t *, int64_t) = adm_sp_s_list;\n"
        "int64_t (*const g_p25)(int64_t, int64_t, int64_t, int64_t) = adm_sp_s_vec_stat;\n"
-       "int64_t (*const g_p26)(int64_t, int64_t, int64_t, int64_t, uint64_t *) = adm_sp_s_reg_stat;\n"))
+       "int64_t (*const g_p26)(int64_t, int64_t, int64_t, int64_t, uint64_t *) = adm_sp_s_reg_stat;\n"
+       "int64_t (*const g_p27)(uint8_t *, int64_t, int64_t, int64_t, int64_t, int64_t) = adm_sp_s_record;\n"))
 
 ;; Check (1): the uncommented adm_sp_s_* lines of adm_leaf_s.h equal the emitted ones and redeclare under strict C11.
 (def- check-header-parity ((root str) (wd str) (cc str)) -> i64 (!io !fs !fs-ro !exec)
@@ -1244,8 +1246,8 @@
          (rc (sh/exec-cmd (list cc "-std=c11" "-Wall" "-Wextra" "-Werror" "-Wpedantic" (cat "-I" core-dir)
                                 "-fsyntax-only" tu) "")))
     (cond
-      ((not (fx= (len protos) 27))
-       (progn (print-err (cat "[FAIL] posix_leaf_s header: expected 27 adm_sp_s_* prototypes, got "
+      ((not (fx= (len protos) 28))
+       (progn (print-err (cat "[FAIL] posix_leaf_s header: expected 28 adm_sp_s_* prototypes, got "
                               (str (len protos))))
               1))
       ((not same)
@@ -1255,7 +1257,7 @@
               1))
       ((not (fx= (at rc 0) 0)) (progn (print-err (cat "[FAIL] posix_leaf_s header C11 redeclaration: " (at rc 2))) 1))
       (t (progn (print (cat "[PASS] posix_leaf_s --emit-header verbatim in adm_leaf_s.h (4 commented-out forms "
-                            "rejected); strict C11 redeclaration of all 27"))
+                            "rejected); strict C11 redeclaration of all 28"))
                 0)))))
 
 ;; Build drv.c + leaf object with flags into exe and run it (optionally under a runner prefix); 0 on [PASS].
@@ -2053,7 +2055,7 @@
        "  if (rc == 0 && q_trapped) rc = 490; /* an Alien runtime trap anywhere fails the run */\n"
        "  adm_store_destroy(&st);\n"
        "  if (rc != 0) {\n"
-       "    printf(\"[FAIL] posix_leaf_s whitebox W11D to W16R check %d\\n\", rc);\n"
+       "    printf(\"[FAIL] posix_leaf_s whitebox W11D to W16X check %d\\n\", rc);\n"
        "    return rc;\n"
        "  }\n"
        "  printf(\"[PASS] posix_leaf_s whitebox (W10F ancestry flush + batch delete; W11D listings, log \"\n"
@@ -2067,7 +2069,7 @@
        "         \".write-failed check, S9 pass order, handle guard, garbage sweep, store-less scope, \"\n"
        "         \"create files, open-path different-boot flag; W13S manifest plan, slot pick + pins, log \"\n"
        "         \"ledger, nearest dir, batches, reads, premmap; W14F recovery; W14S logs; W14W S7, fds; \"\n"
-       "         \"W15D bounded reads and parents; W16E scans, W16K/R file stats)\\n\");\n"
+       "         \"W15D bounded reads and parents; W16E scans, W16K/R file stats, W16X records)\\n\");\n"
        "  return 0;\n}\n"))
 
 ;; Compile host_codec_native.o and the lib/db_mobile + core leaves the whitebox driver links; nil on success.
@@ -2177,7 +2179,7 @@
              "w12l errno_status case 245 got -7 want -5")
         (vec "unlink ENOENT is a failure" "((= site 15) (return (if (= k 0) 0 -7)))"
              "((= site 15) (return (if (= k 0) -7 -7)))" "w12l errno_status case 17 got -7 want 0")
-        (vec "op 1 other errno fails" "(t 0))))" "(t -7))))" "w12l errno_status case 29 got -7 want 0")
+        (vec "op 1 other errno fails" "7 0 6 6 0 0 0 0 0" "7 7 6 6 7 7 7 7 7" "w12l errno_status case 29 got -7 want 0")
         (vec "last errno slot ignored" "(= v err)) (set! k i))" "(= v err) (< i 16)) (set! k i))"
              "w12l errno_status case 437 got -16 want 0")
         (vec "engine EISDIR always CORRUPT" "((= k 5) (return (if (= site 11) -6 -7)))" "((= k 5) (return -6))"
@@ -2283,7 +2285,7 @@
     bad
     (run-mutants root wd cc tgt src (cdr xs) (fx+ i 1) (fx+ bad (run-mutant root wd cc tgt src i (car xs))))))
 
-;; Check (5): W12F to W16R mutant-kill gate over the leaf source (needs check (2)'s wd/pleaf_w12f.c and oracle
+;; Check (5): W12F to W16X mutant-kill gate over the leaf source (needs check (2)'s wd/pleaf_w12f.c and oracle
 ;; objects).
 ;; The bridge must compile, and the unmutated leaf must link and run to a raw exit 0 with [PASS] first, so a broken
 ;; baseline can never pass as a kill even when ASan/UBSan and Valgrind are absent.
@@ -2297,7 +2299,7 @@
       ((not (and (fx= (car ex) 0)
                  (s/contains (cadr ex)
                              (cat "[PASS] posix_leaf_s w12f+w12l+w12s+w12z+w13c+w13h+w13s+"
-                                  "w14f+w14s+w14w+w15d+w16e+w16k+w16r"))))
+                                  "w14f+w14s+w14w+w15d+w16e+w16k+w16r+w16x"))))
        (progn (print-err (cat "[FAIL] posix_leaf_s unmutated plain baseline raw=" (str (car ex)) ": " (cadr ex)
                               (nth 2 ex)))
               1))
@@ -2311,7 +2313,7 @@
                 (all (append ms (append (pst/vec-stat-mutants) (pst/reg-mutants))))
                 (bad (run-mutants root wd cc tgt src all 0 0)))
            (if (fx= bad 0)
-             (progn (print (cat "[PASS] posix_leaf_s W12F to W16R leaf mutants: plain bridge build + "
+             (progn (print (cat "[PASS] posix_leaf_s W12F to W16X leaf mutants: plain bridge build + "
                                 "unmutated baseline raw exit 0 + [PASS]; " (str (len all)) "/" (str (len all))
                                 " killed (leaf compile + "
                                 "link checked separately, raw exit 3, exact untrimmed first [MISMATCH] line, "
@@ -2354,7 +2356,7 @@
           (progn (print-err (cat label ": build failed: " (at rb 1) (at rb 2))) 1)
           (let* ((ex (sys-exec (list exe (sh/path-join dir "tree")) ""))
                  (got (first-zfail (cadr ex)))
-                 (want (cat "[FAIL] posix_leaf_s w12z+w13c+w13h+w13s+w14f+w14s+w14w+w15d+w16e+w16k+w16r check "
+                 (want (cat "[FAIL] posix_leaf_s w12z..w16x check "
                             (at m 3))))
             (if (and (fx= (car ex) 1) (equal got want) (not (s/contains (cadr ex) "[PASS]")))
               0
@@ -2388,7 +2390,7 @@
       ((not (fx= (at rb 0) 0)) (progn (print-err (cat "[FAIL] posix_leaf_s W12Z slim driver build: " (at rb 2))) 1))
       ((not (and (fx= (car ex) 0)
                  (s/contains (cadr ex)
-                             "[PASS] posix_leaf_s w12z+w13c+w13h+w13s+w14f+w14s+w14w+w15d+w16e+w16k+w16r whitebox")))
+                             "[PASS] posix_leaf_s w12z..w16x whitebox")))
        (progn (print-err (cat "[FAIL] posix_leaf_s W12Z slim baseline raw=" (str (car ex)) ": " (cadr ex) (nth 2 ex)))
               1))
       (t (let* ((src (read-file (sh/path-join core-dir "adm_store_posix.c")))
@@ -2399,7 +2401,7 @@
                 (all (append ms (append (pst/vec-stat-c-mutants) (pst/reg-c-mutants))))
                 (bad (run-zmutants root wd cc src all 0 0)))
            (if (fx= bad 0)
-             (progn (print (cat "[PASS] posix_leaf_s W12Z to W16R C adapter mutants: slim whitebox baseline raw "
+             (progn (print (cat "[PASS] posix_leaf_s W12Z to W16X C adapter mutants: slim whitebox baseline raw "
                                 "exit 0 + [PASS]; " (str (len all)) "/" (str (len all)) " killed (each mutated "
                                 "adm_store_posix.c rebuilt, raw exit 1, exact untrimmed first [FAIL] line, no [PASS])"))
                     0)

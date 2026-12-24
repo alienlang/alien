@@ -11,6 +11,7 @@
 ;;; (Wave 13S) the manifest open plan and log ledger step, (Wave 14F) the ordered S4/S9 retirement schedule,
 ;;; (Wave 14S) engine-file deletion and log descriptor routing, and (Wave 14W) S7 edition selection and fd adoption.
 ;;; Waves 15D, 16E, 16K and 16R cover bounded reads, vector ancestry, directory scans/listing and file admission.
+;;; Wave 16X publishes marker and manifest read outcomes and selects cacheable slots.
 ;;; Syscalls stay in adm_store_posix.c. All C11 prototypes are verbatim --emit-header lines in adm_leaf_s.h.
 ;;; Self-contained by design: it calls no lib/db_mobile leaf, so the object carries 0 UND relocations.
 
@@ -291,49 +292,18 @@
       (set! i (+ i 1)))
     (return k)))
 
-;; Pre-W12L errno_status ops 0..8 (open name dir, open edition dir, small read open, write/create, mmap, vec parent,
-;; vec rename, segment mmap open, vec source open) over class ec; a negative AdmStatus, or 0 (op 1 only).
-(def- adm_sp_s_errno_op ((op i64) (ec i64)) -> i64
-  (cond
-    ((= op 0)
-     (return
-       (cond
-         ((= ec 0) -3)
-         ((or (= ec 2) (= ec 3)) -6)
-         (t -7))))
-    ((= op 1)
-     (return
-       (cond
-         ((or (= ec 2) (= ec 3)) -6)
-         ((= ec 0) -7)
-         (t 0))))
-    ((= op 2)
-     (return
-       (cond
-         ((= ec 0) -3)
-         ((or (= ec 2) (= ec 4) (= ec 5)) -6)
-         (t -16))))
-    ((= op 3) (return (if (= ec 1) -10 -7)))
-    ((= op 4) (return (if (= ec 7) -11 -16)))
-    ((= op 5)
-     (return
-       (cond
-         ((= ec 0) -3)
-         ((or (= ec 2) (= ec 3)) -1)
-         (t -16))))
-    ((= op 6) (return (if (or (= ec 3) (= ec 4) (= ec 6)) -1 -16)))
-    ((= op 7)
-     (return
-       (cond
-         ((= ec 0) -3)
-         ((or (= ec 2) (= ec 5)) -6)
-         (t -16))))
-    (t
-     (return
-       (cond
-         ((= ec 0) -3)
-         ((or (= ec 2) (= ec 4) (= ec 5)) -1)
-         (t -16))))))
+;; Negated AdmStatus by site (rows 0..8) and portable errno class (columns 0..8, see errno_status).
+;; Only an edition open can yield OK: the caller classifies that edition as unreadable.
+(const-table sp_open_errors (array u8 81)
+  (3 7 6 6 7 7 7 7 7
+   7 0 6 6 0 0 0 0 0
+   3 16 6 16 6 6 16 16 16
+   7 10 7 7 7 7 7 7 7
+   16 16 16 16 16 16 16 11 16
+   3 16 1 1 16 16 16 16 16
+   16 16 16 1 1 16 1 16 16
+   3 16 6 16 16 6 16 16 16
+   3 16 1 16 1 1 16 16 16))
 
 ;; Wave 12L site policies 9..19 over errno slot k (-1 = untabled); see adm_sp_s_errno_status for the site list.
 (def- adm_sp_s_errno_site ((site i64) (k i64)) -> i64
@@ -381,7 +351,7 @@
     ;; Pre-W12L class of slot k: 0 ENOENT, 1 ENOSPC or EDQUOT, 2 ELOOP, 3 ENOTDIR, 4 EISDIR, 5 ENXIO, 6 EINVAL,
     ;; 7 ENOMEM, 8 any other errno.
     (let ((ec i64 (cond ((or (< k 0) (> k 8)) 8) ((<= k 1) k) (t (- k 1)))))
-      (return (call-leaf adm_sp_s_errno_op site ec)))))
+      (return (- 0 (table-ref sp_open_errors (+ (* 9 site) ec)))))))
 
 ;; Wave 12L no-follow path walk step: skip '/' from pos, copy the next component of rel NUL-terminated into comp, and
 ;; return the position after it and its trailing '/' run (> 0). Returns 0 when only '/' remain, or -1 for ".", "..", a
@@ -623,3 +593,20 @@
   (if (or (!= kind 1) (and (= site -1) (!= links 1))) (return -6))
   (if (not (ptr-null? out)) (ptr-put-u64! out 0 (if (or (= site -2) (= site 17) (> sz 0)) sz 0)))
   (return 0))
+
+;; Adjacent present/valid and unreadable bytes in AdmEdClass: destroying, created, stable and slots 0/1.
+(const-table sp_flags (array u16 5) (21 283 568 857 888))
+
+;; Publish the result of a marker or manifest read. Kinds 5/6 are speculative slot reads: never latch
+;; failures. Return 1 for valid, 2 to cache a readable but invalid slow slot, 0 to discard or retry.
+(def adm_sp_s_record ((ed (slice u8 mut)) (k i64) (rs i64) (n i64) (ok i64)) -> i64
+  (if (or (slice-null? ed) (< (len ed) 944) (u> k 6)) (return 0))
+  (let ((p i64 (table-ref sp_flags (if (> k 4) (- k 2) k))))
+    (if (and (= rs 2) (<= k 4)) (put! ed (+ p 1) 1))
+    (if (or (!= rs 1) (u> n (if (< k 3) 512 65536))) (return 0))
+    (if (and (!= ok 0) (or (< k 3) (= n 65536)))
+      (progn
+        (put! ed p 1)
+        (if (= k 0) (put-u32! ed 0 1)) ; DESTROYING takes precedence over every subsequent probe.
+        (return 1)))
+    (return (if (or (= k 3) (= k 4)) 2 0))))
