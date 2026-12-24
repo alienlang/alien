@@ -264,7 +264,7 @@
           (set! i (+ i 1)))
         (return 0)))))
 
-;; Appendix A.1-A.2. The C boundary checks the fixed header through file size and decodes the output slots.
+;; Appendix A.1-A.2. Validate the header and index the section table before using it to check META.
 (def xa-mlm-prefix-src ()
   '(
     ;; A slot's last word includes the reserved high half.
@@ -275,20 +275,25 @@
       (while (and (< i end) (= (at p i) 0)) (set! i (+ i 1)))
       (return i))
 
-    ;; Preserve phase order: unused slots, active records, required kinds, placement, then caps.
-    (def- ampk_sections ((p (slice u8))) -> i64
-      (if (< (len p) 640) (return (+ 5 (* 256 16))))
-      (let* ((count i64 (load-u32 p 12)) (limit i64 (+ 128 (* 32 count))) (file i64 (load-u64 p 16))
-             (i i64 32) (b i64 128) (seen i64 0) (prev i64 0) (unknown i64 0)
+    ;; Return a packed diagnostic on failure, or the complemented section indexes on success.
+    ;; Header checks precede unused slots, active records, required kinds, placement, then caps and META.
+    (def ampk_view_prefix ((p (slice u8)) (observed i64) (wasm i64)) -> i64
+      (if (< (len p) 1152) (return (+ 5 (* 256 16))))
+      (let ((count i64 (load-u32 p 12)) (size i64 (load-u64 p 16)))
+        (if (!= (load-u32 p 0) 0x4b504d41) (return 1))
+        (if (!= (load-u16 p 4) 1) (return (+ 2 (* 256 4))))
+        (if (!= (load-u32 p 8) 128) (return (+ 3 (* 256 8))))
+        (if (u> (- count 5) 11) (return (+ 4 (* 256 12))))
+        (if (or (!= size observed) (u< size 1152)) (return (+ 5 (* 256 16))))
+        (if (u>= size (if (= wasm 0) 1099511627776 4294967296)) (return (+ 6 (* 256 16)))))
+      (let* ((count i64 (load-u32 p 12)) (limit i64 (+ 128 (* 32 count))) (file i64 observed)
+             (i i64 32) (b i64 128) (seen i64 0) (indexes i64 0) (prev i64 0) (unknown i64 0)
              (ten i64 0) (weights i64 0) (tok i64 32) (after i64 0) (over i64 0))
+        (if (!= (load-u32 p 24) 0) (return (+ 7 (* 256 24))))
         (while (and (< i 56) (u< (- (at p i) 1) 127)) (set! i (+ i 1)))
-        (let ((bad i64 (cond
-                         ((!= (load-u32 p 24) 0) (+ 7 (* 256 24)))
-                         ((!= (call-leaf ampk_skip_zero p i 56) 56) (+ 8 (* 256 i)))
-                         ((!= (load-u32 p 28) 0) (+ 9 (* 256 28)))
-                         ((!= (call-leaf ampk_skip_zero p 64 128) 128) (+ 9 (* 256 64)))
-                         (t 0))))
-          (if (!= bad 0) (return bad)))
+        (if (!= (call-leaf ampk_skip_zero p i 56) 56) (return (+ 8 (* 256 i))))
+        (if (!= (load-u32 p 28) 0) (return (+ 9 (* 256 28))))
+        (if (!= (call-leaf ampk_skip_zero p 64 128) 128) (return (+ 9 (* 256 64))))
         (let ((unused i64 (call-leaf ampk_skip_zero p limit 640)))
           (if (< unused 640) (return (+ 20 (* 256 (- (shr unused 5) 4))))))
         (while (< b limit)
@@ -306,7 +311,8 @@
             (if (<= k 6)
               (progn
                 (if (and (!= (bit-and seen 8) 0) (= after 0)) (set! after (+ pos 29)))
-                (set! seen (bit-or seen (shl 1 k))))))
+                (set! seen (bit-or seen (shl 1 k)))
+                (set! indexes (bit-or indexes (shl (- (shr b 5) 3) (* 5 k)))))))
           (set! b (+ b 32)))
         (let ((missing i64 (bit-and 62 (bit-not seen))))
           (if (or (!= missing 0) (!= (load-u32 p 128) 1) (!= (load-u64 p 136) 640))
@@ -330,25 +336,21 @@
                (set! unknown (+ unknown size))
                (if (and (u> unknown 16777216) (= over 0)) (set! over (+ pos 32))))))
           (set! b (+ b 32)))
-        (let ((meta i64 (load-u64 p 144)))
-          (return (cond
-                    ((!= after 0) after)
-                    ((!= prev file) (+ 31 (* 256 (- count 1))))
-                    ((!= over 0) over)
-                    ((u> (- meta 512) (- 65536 512)) (+ 33 256))
-                    ((u> (- ten 96) (- 1064976 96)) (+ 33 512))
-                    ((u> (- tok 32) (- 50331648 32)) (+ 33 1536))
-                    ((or (= weights 0) (!= (bit-and weights 65535) 0)) (+ 36 768))
-                    (t 0))))))
-
-    ;; Validate the prefix before using any of the decoded section lengths.
-    (def ampk_view_meta ((a (slice u8)) (plan i64) (mem i64) (tok i64)) -> i64
-      (if (< (len a) 1152) (return (+ 45 (* 256 180))))
-      (if (> (load-u32 a 12) 16) (return (+ 4 (* 256 12))))
-      (let ((bad i64 (call-leaf ampk_sections a)))
-        (if (!= bad 0) (return bad)))
-      (slice-sub meta a 640 512)
-      (return (call-leaf ampk_meta_fields meta plan mem tok)))))
+        (if (!= after 0) (return after))
+        (if (!= prev file) (return (+ 31 (* 256 (- count 1)))))
+        (if (!= over 0) (return over))
+        (let ((meta-size i64 (load-u64 p 144)))
+          (if (u> (- meta-size 512) (- 65536 512)) (return (+ 33 256))))
+        (if (u> (- ten 96) (- 1064976 96)) (return (+ 33 512)))
+        (if (u> (- tok 32) (- 50331648 32)) (return (+ 33 1536)))
+        (if (or (= weights 0) (!= (bit-and weights 65535) 0)) (return (+ 36 768)))
+        ;; Five bits per known kind hold slot+1 (0 means absent); the high bits hold optional byte count.
+        (slice-sub meta p 640 512)
+        (let* ((plan i64 (load-u64 p (+ 112 (* 32 (bit-and (shr indexes 20) 31)))))
+               (mem i64 (load-u64 p (+ 112 (* 32 (bit-and (shr indexes 25) 31)))))
+               (tok-present i64 (bit-and (shr indexes 30) 31))
+               (bad i64 (call-leaf ampk_meta_fields meta plan mem tok-present)))
+          (return (if (!= bad 0) bad (bit-not (bit-or indexes (shl unknown 35))))))))))
 
 ;; META words 0..44 in wire order. Use immediates so the freestanding leaf needs no data relocations.
 (def xa-mlm-meta-src ()
@@ -450,7 +452,51 @@
                                      (u> (load-u32 a 172) (udiv 281474976710655 need)))) (return -4))
         (return need)))))
 
-;; Shared by the native archive and the freestanding Wasm32 validator.
+;; Appendix A.7 variable META tail, shared by native and staged WebAssembly open.
+(def xa-mlm-tail-src ()
+  '(
+    ;; Return the first applicable C-boundary error index, or zero. Only read inside the checked payload span.
+    (def ampk_view_tail ((s (slice u8)) (vocab i64) (kind i64)) -> i64
+      (if (= (len s) 0) (return 0))
+      (if (< (len s) 4) (return 1))
+      (let* ((cnt i64 (load-u32 s 0)) (blob i64 (+ 4 (* 12 cnt))) (rec i64 4) (seen i64 0))
+        (if (or (> cnt 64) (> blob (len s))) (return 2))
+        (while (< rec blob)
+          (let* ((key i64 (load-u32 s rec)) (mask i64 (shl 1 key))
+                 (off i64 (load-u32 s (+ rec 4))) (size i64 (load-u32 s (+ rec 8))) (end i64 (+ off size)))
+            (if (u>= (- key 1) 16) (return 3))
+            (if (and (>= key 5) (!= kind 2)) (return 4))
+            (if (!= (bit-and seen mask) 0) (return 5))
+            (if (or (< off blob) (> end (len s))) (return 6))
+            (set! seen (bit-or seen mask))
+            (if (<= key 2)
+              (while (< off end)
+                (let ((lead i64 (at s off)))
+                  (set! off (+ off 1))
+                  (if (>= lead 128)
+                    ;; A valid lead has one more leading one than the number of continuation bytes.
+                    (let ((next i64 (+ off (- (clz (shl (bit-not lead) 56)) 1))))
+                      (if (or (< lead 194) (> lead 244) (> next end)) (return 7))
+                      ;; Within valid continuation bytes, just four lead/first pairs have forbidden ranges.
+                      (let ((first i64 (+ (shl lead 8) (at s off))))
+                        (if (or (u< (- first 0xe080) 32) (u< (- first 0xeda0) 32)
+                                (u< (- first 0xf080) 16) (u< (- first 0xf490) 48)) (return 7)))
+                      (while (< off next)
+                        (if (!= (shr (at s off) 6) 2) (return 7))
+                        (set! off (+ off 1)))))))
+              (progn
+                (if (or (!= (bit-and size 3) 0) (= vocab 0)) (return 8))
+                (while (< off end)
+                  (if (>= (load-u32 s off) vocab) (return 9))
+                  (set! off (+ off 4))))))
+          (set! rec (+ rec 12))))
+      (return 0))))
+
+;; Standalone validators and execution do not have an open driver to supply the variable META tail.
+(def xa-mlm-view-core-src ()
+  (append (xa-mlm-geometry-src) (xa-mlm-tensors-src) (xa-mlm-memory-src) (xa-mlm-plan-src)
+          (xa-mlm-meta-src) (xa-mlm-prefix-src) (xa-mlm-scratch-src)))
+
+;; Native and Wasm open drivers also validate the variable META tail supplied by their reader.
 (def xa-mlm-view-src ()
-  (append (xa-mlm-geometry-src) (xa-mlm-tensors-src) (xa-mlm-memory-src)
-          (xa-mlm-plan-src) (xa-mlm-meta-src) (xa-mlm-prefix-src) (xa-mlm-scratch-src)))
+  (append (xa-mlm-view-core-src) (xa-mlm-tail-src)))

@@ -160,6 +160,27 @@
             (structures rt g (cdr qs) (fx+ count 1)))
           (structures rt g (cdr qs) count)))))
 
+  ;; A four-byte META tail with a nonzero count cannot hold a record. Reject it before the bulk stage.
+  (def- reject-meta-tail ((rt Session)) -> bool !exec
+    (let* ((h (Session-h rt)) (stage (Session-stage rt)) (ctl (Session-ctl rt)) (n (Session-size rt)))
+      (call h (vec "stage" 0 0 1152))
+      (call h (vec "store" (fx+ stage 144) 516))
+      (begin rt stage n 0)
+      (let* ((counts (call h (vec "words" (fx+ ctl 512) 2))) (g (call h (vec "u32" (fx+ ctl 224)))))
+        (reject-meta-structures rt g (requests rt (fx+ ctl 520) (at counts 0) nil) (at counts 1) nil))))
+
+  ;; Poison the first META-tail read and require the final structural write to abort the generation.
+  (def- reject-meta-structures ((rt Session) (g i64) (qs (list Request)) (left i64) (bad bool)) -> bool !exec
+    (chk (not (null qs)) "no malformed META tail read")
+    (let* ((h (Session-h rt)) (q (car qs)) (more (cdr qs)))
+      (if (not (fx= (Request-kind q) 1)) (reject-meta-structures rt g more left bad)
+        (let ((poison (and (fx= (Request-off q) 1152) (fx= (Request-n q) 4))) (last (fx= left 1)))
+          (call h (vec "stage" 0 (Request-off q) (Request-n q)))
+          (if poison (call h (vec "store" (Session-stage rt) 1)) nil)
+          (send rt g (Request-id q) 0 (Request-n q) (if last 2 0))
+          (if last (chk (or bad poison) "META tail never staged")
+            (reject-meta-structures rt g more (fx- left 1) (or bad poison)))))))
+
   ;; Incomplete reads must fail finish and invalidate the generation.
   (def- incomplete ((rt Session) (g i64)) -> bool !exec
     (let ((b (Session-ctl rt)))
@@ -235,6 +256,7 @@
   (def- browser ((h i64) (tier str) (sizes (vec i64)) (want str)) -> str !exec
     (let ((rt (start h "both" tier (at sizes 0))))
       (policies rt)
+      (reject-meta-tail rt)
       (transitions rt))
     (let* ((bud (call h (vec "budget" 0 1152 (at sizes 0) (options))))
            (vis (call h (vec "budget" 1 1152 (at sizes 1) (options))))

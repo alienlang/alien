@@ -1,33 +1,24 @@
-/* AMPK prefix and TENSORS boundaries. ampk_view_s.aln checks the section table, META and tensor storage. */
+/* AMPK prefix and TENSORS C ABI adapters. Validation lives in ampk_view_s.aln. */
 #include "ampk_internal.h"
 #define REJ(k, w) ampk_reject(d, AMPK_CHK_##k, (w))
-int64_t ampk_view_meta(const uint8_t *a_base, int64_t a_len, int64_t plan, int64_t mem, int64_t tok);
+/* All runtime targets are little-endian; the zero reserved slot word becomes struct padding. */
+_Static_assert(__BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__, "AMPK native byte order");
+_Static_assert(sizeof(ampk_section) == AMPK_SLOT_BYTES && offsetof(ampk_section, kind) == AMPK_S_KIND &&
+    offsetof(ampk_section, flags) == AMPK_S_FLAGS && offsetof(ampk_section, offset) == AMPK_S_OFFSET &&
+    offsetof(ampk_section, size) == AMPK_S_SIZE && offsetof(ampk_section, align) == AMPK_S_ALIGN, "AMPK slot ABI");
+AMPK_INTERNAL int64_t ampk_view_prefix(const uint8_t *p_base, int64_t p_len, int64_t observed, int64_t wasm);
 int ampk_validate_prefix(const uint8_t *p, uint64_t observed, int wasm32, ampk_prefix_info *out, ampk_diag *d) {
+    int64_t result = ampk_view_prefix(p, AMPK_PREFIX_BYTES, observed, wasm32);
     *d = (ampk_diag){0};
-    if (ampk_le32(p + AMPK_H_MAGIC) != AMPK_MAGIC) return REJ(MAGIC, AMPK_H_MAGIC);
-    if (ampk_le16(p + AMPK_H_MAJOR) != AMPK_MAJOR) return REJ(VERSION, AMPK_H_MAJOR);
-    if (ampk_le32(p + AMPK_H_HEADER_SIZE) != AMPK_HEADER_BYTES) return REJ(HEADER_SIZE, AMPK_H_HEADER_SIZE);
-    uint32_t count = ampk_le32(p + AMPK_H_SECTION_COUNT);
-    if (count < 5 || count > AMPK_SLOTS) return REJ(SECTION_COUNT, AMPK_H_SECTION_COUNT);
-    uint64_t fsize = ampk_le64(p + AMPK_H_FILE_SIZE);
-    if (fsize != observed || fsize < AMPK_PREFIX_BYTES) return REJ(FILE_SIZE, AMPK_H_FILE_SIZE);
-    if (fsize >= (wasm32 ? AMPK_FILE_LIMIT_WASM32 : AMPK_FILE_LIMIT)) return REJ(FILE_LIMIT, AMPK_H_FILE_SIZE);
-    out->file_size = fsize;
-    out->count = count;
+    if (result >= 0) return ampk_reject(d, result & 255, result >> 8);
+    uint64_t idx = (uint64_t)~result;
+    out->file_size = observed;
+    out->count = ampk_le32(p + AMPK_H_SECTION_COUNT);
     out->meta = p + AMPK_META_OFFSET;
-    out->unknown_optional = 0;
-    for (int k = 0; k < 7; k++) out->idx[k] = -1;
-    for (uint32_t i = 0; i < count; i++) {
-        const uint8_t *s = p + AMPK_TABLE_OFFSET + AMPK_SLOT_BYTES * i;
-        uint32_t kind = ampk_le32(s);
-        out->sec[i] = (ampk_section){kind, ampk_le32(s + 4), ampk_le64(s + 8), ampk_le64(s + 16), ampk_le32(s + 24)};
-        if (kind <= AMPK_SEC_TOKENIZER) out->idx[kind] = (int)i;
-        else out->unknown_optional += out->sec[i].size;
-    }
-    int plan = out->idx[AMPK_SEC_PLAN], mem = out->idx[AMPK_SEC_MEMPLAN];
-    int64_t prefix = ampk_view_meta(p, AMPK_PREFIX_BYTES, plan < 0 ? 0 : out->sec[plan].size,
-                                    mem < 0 ? 0 : out->sec[mem].size, out->idx[AMPK_SEC_TOKENIZER] >= 0);
-    return prefix ? ampk_reject(d, prefix & 255, prefix >> 8) : AMPK_OK;
+    out->unknown_optional = idx >> 35;
+    for (int k = 0; k < 7; k++, idx >>= 5) out->idx[k] = (int)(idx & 31) - 1;
+    AMPK_MEMCPY(out->sec, p + AMPK_TABLE_OFFSET, sizeof(out->sec));
+    return AMPK_OK;
 }
 
 int64_t ampk_view_tensors(const uint8_t *ts_base, int64_t ts_len, int64_t weights);

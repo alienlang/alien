@@ -448,18 +448,16 @@
     (let ((sp (open-leaf-spec tgt)))
       (if (null sp)
         (vec 1 "" (cat "unsupported freestanding target: " tgt))
-        (sh/exec-cmd (list "build/alien-run" "--lib-dir" "lib" "ext/ml/kernels/build_fs_leaf_obj.aln"
-                           "--src" src "--quoted-def" qdef
-                           "--target" (nth 0 sp) "--format" (nth 1 sp)
-                           "--visibility" "hidden"
-                           "--platform" (nth 2 sp) "--minos" (nth 3 sp)
-                           "--out" out) ""))))
+        (let ((args (list "build/alien-run" "--lib-dir" "lib" "ext/ml/kernels/build_fs_leaf_obj.aln"
+                          "--src" src "--quoted-def" qdef "--target" (nth 0 sp) "--format" (nth 1 sp)
+                          "--visibility" "hidden" "--platform" (nth 2 sp) "--minos" (nth 3 sp) "--out" out)))
+          (sh/exec-cmd (if (equal qdef "xa-mlm-view-src") (append args (list "--optimize-size")) args) "")))))
 
-  ;; Standalone validator links need only PLAN geometry. Wasm emits a relocatable object without native MIR.
+  ;; Compile the same size-optimized validator as the shipping Wasm open; native also emits verified MIR.
   (def view-obj ((tgt str) (dir str)) -> str !exec
-    (let* ((obj (cat dir "/ampk_view_s-" tgt ".o"))
-           (flags (if (equal tgt "wasm32-none") nil (list "--verify-ir")))
-           (r (sh/exec-cmd (append (list "build/alien" "--alien-s" "--hidden" "-O2" "--target" tgt
+    (let* ((obj (cat dir "/ampk_view_s-" tgt ".o")) (wasm (equal tgt "wasm32-none"))
+           (flags (if wasm nil (list "--verify-ir")))
+           (r (sh/exec-cmd (append (list "build/alien" "--alien-s" "--hidden" "-Os" "--target" tgt
                                          "--file" "ext/ml_mobile/ampk_view_s.aln" "--quoted-def" "xa-mlm-view-src"
                                          "--out-obj" obj) flags) "")))
       (if (fx= (at r 0) 0) obj (error (cat "PLAN geometry " tgt ": " (at r 1) (at r 2))))))

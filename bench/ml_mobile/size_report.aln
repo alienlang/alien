@@ -198,10 +198,10 @@
 ;; (--strict-unpriv --verify-ir --visibility hidden); returns sh/exec-cmd vec.
 (def- build-fs-leaf-obj ((src str) (qdef str) (tgt str) (fmt str) (plat str) (minos str) (out str))
   -> (vec any) (!io !fs-ro !exec)
-  (sh/exec-cmd (list "build/alien-run" "--lib-dir" "lib" "ext/ml/kernels/build_fs_leaf_obj.aln"
-                     "--src" src "--quoted-def" qdef
-                     "--target" tgt "--format" fmt "--visibility" "hidden"
-                     "--platform" plat "--minos" minos "--out" out) ""))
+  (let ((args (list "build/alien-run" "--lib-dir" "lib" "ext/ml/kernels/build_fs_leaf_obj.aln"
+                    "--src" src "--quoted-def" qdef "--target" tgt "--format" fmt "--visibility" "hidden"
+                    "--platform" plat "--minos" minos "--out" out)))
+    (sh/exec-cmd (if (equal src "ext/ml_mobile/ampk_view_s.aln") (append args (list "--optimize-size")) args) "")))
 
 ;; Build the native leaf objects in order, preserving the first failing command and all output paths.
 (def- build-fs-native-loop ((fmt str) (plat str) (minos str) (dir str) (sfx str) (specs (list (list str)))
@@ -214,15 +214,15 @@
       (build-fs-native-loop fmt plat minos dir sfx (cdr specs) next (cons obj paths)))))
 
 ;; Build the portable freestanding Typed Alien-S objects (open, metal, host and PLAN geometry).
-(def- build-fs-native-objs ((fmt str) (plat str) (minos str) (dir str) (sfx str))
+(def- build-fs-native-objs ((fmt str) (plat str) (minos str) (dir str) (sfx str) (hosted bool))
   -> (pair (vec any) (list str)) (!io !fs-ro !exec)
   (build-fs-native-loop fmt plat minos dir sfx
-    '(("lib/ml_mobile/open_native.aln" "xa-mlm-open-fits-src" "open_native_fits")
-      ("lib/ml_mobile/open_native.aln" "xa-mlm-open-proc-src" "open_native_proc")
-      ("lib/ml_mobile/metal_native.aln" "xa-mlm-metal-meta-src" "metal_meta_native")
-      ("lib/ml_mobile_metal_native.aln" "xa-mlm-metal-e3-meta-src" "metal_e3_native")
-      ("lib/ml_mobile_host_native.aln" "xa-mlm-host-e3-src" "host_e3_native")
-      ("ext/ml_mobile/ampk_view_s.aln" "xa-mlm-view-src" "ampk_view_s"))
+    (append '(("lib/ml_mobile/open_native.aln" "xa-mlm-open-fits-src" "open_native_fits")
+              ("lib/ml_mobile/open_native.aln" "xa-mlm-open-proc-src" "open_native_proc")
+              ("lib/ml_mobile/metal_native.aln" "xa-mlm-metal-meta-src" "metal_meta_native")
+              ("lib/ml_mobile_metal_native.aln" "xa-mlm-metal-e3-meta-src" "metal_e3_native")
+              ("lib/ml_mobile_host_native.aln" "xa-mlm-host-e3-src" "host_e3_native"))
+      (list (list "ext/ml_mobile/ampk_view_s.aln" (if hosted "xa-mlm-view-src" "xa-mlm-view-core-src") "ampk_view_s")))
     (vec 0 "" "") nil))
 
 ;; Measure hosted -Os `.text+.data` of ampk_open.c + ampk_pool.c + ampk_ffi.c (POSIX units without
@@ -342,7 +342,7 @@
      (print "[SKIP] size_report wasm32: clang lacks wasm32 target") (cons 0 1))
     (t (let* ((all-comps (append (wasm-components) (list (cons "full-attn" (wasm-attn-units)) (cons "speech-ops-whisper" (wasm-speech-units))
                                                          (cons "vision-ops" (wasm-vision-units)))))
-              (view (sh/exec-cmd (list "build/alien" "--target" "wasm32-none" "--hidden" "-O2"
+              (view (sh/exec-cmd (list "build/alien" "--target" "wasm32-none" "--hidden" "-Os"
                                        "--file" "ext/ml_mobile/ampk_view_s.aln" "--quoted-def" "xa-mlm-view-src"
                                        "--out-obj" (cat dir "/ampk_view_s.o")) ""))
               (layout (sh/exec-cmd (list "build/alien" "--alien-s" "--target" "wasm32-none" "--hidden" "-Os"
@@ -447,7 +447,7 @@
     ((null lld) (print "[SKIP] size_report linux-aarch64: ld.lld not found (set LLD)") (cons 0 1))
     ((not (target-probe-p cl "aarch64-linux-gnu" dir))
      (print "[SKIP] size_report linux-aarch64: clang lacks aarch64-linux-gnu target") (cons 0 1))
-    (t (let* ((fsb (build-fs-native-objs "elf64" "macos" "14.0" dir "a64"))
+    (t (let* ((fsb (build-fs-native-objs "elf64" "macos" "14.0" dir "a64" nil))
               (cmtl (car fsb))
               (op-ok (fx= (at cmtl 0) 0))
               (op-objs (cdr fsb))
@@ -601,7 +601,7 @@
          (mtl-obj (cat dir (cat "/ampk_metal_" (cat tag ".o"))))
          (op-plat (if (equal tag "ios") "ios" "macos"))
          (op-min (if (equal tag "ios") "15.0" "14.0"))
-         (fsb (build-fs-native-objs "macho64" op-plat op-min dir tag))
+         (fsb (build-fs-native-objs "macho64" op-plat op-min dir tag t))
          (cop (car fsb))
          (op-objs (cdr fsb))
          (ap-e3 (cat dir (cat "/metal_apple_e3_" (cat tag ".o"))))
@@ -767,7 +767,7 @@
                 (s-objs (compile-android-units acc-cc (shipping-speech-c-units) dir 40 nil))
                 (f-objs (compile-android-units acc-cc (shipping-full-c-units) dir 80 nil))
                 (v-objs (compile-android-units acc-cc (shipping-vision-c-units) dir 120 nil))
-                (fsb (build-fs-native-objs "elf64" "macos" "14.0" dir "android"))
+                (fsb (build-fs-native-objs "elf64" "macos" "14.0" dir "android" t))
                 (cop (car fsb))
                 (op-objs (cdr fsb))
                 (jni-obj (cat dir "/ampk_jni.o"))

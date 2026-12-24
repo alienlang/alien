@@ -178,9 +178,9 @@
 ;; Compile job for one freestanding Typed Alien-S ml_mobile leaf object (shared across sanitizer tiers).
 (def- mlm-fs-leaf-spec ((wd str) (label str) (src str) (qdef str) (out-name str)) -> any !exec
   (vec label
-       (list "build/alien-run" "--lib-dir" "lib" "ext/ml/kernels/build_fs_leaf_obj.aln"
-             "--src" src "--quoted-def" qdef
-             "--visibility" "hidden" "--out" (sh/path-join wd out-name))
+       (append (list "build/alien-run" "--lib-dir" "lib" "ext/ml/kernels/build_fs_leaf_obj.aln"
+                     "--src" src "--quoted-def" qdef "--visibility" "hidden" "--out" (sh/path-join wd out-name))
+               (if (equal qdef "xa-mlm-view-src") (list "--optimize-size") nil))
        nil nil 300))
 
 ;; The pure-Alien ml_mobile tests/ml_mobile/<stem>.aln harness objects as (stem flags caps), in build order.
