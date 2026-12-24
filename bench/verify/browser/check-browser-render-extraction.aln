@@ -609,12 +609,14 @@
     (lambda ((dir str))
       (let* ((out (sh/path-join dir "BrowserRenderMathExtracted.lean"))
              (target "bench/verify/browser/BrowserRenderMathExtracted.lean")
-             (r (sh/exec-cmd (list lean-bin "--file" "lib/browser/render_math.aln"
-                                   "--module" "BrowserRenderMathExtracted"
-                                   "--import-prelude" "--out" out) "")))
+             (old (sh/read-file-or target ""))
+             (typed-check-p (and (not update) (s/contains old "\nimport AlienTypedPrelude\n")))
+             (args (append (list lean-bin "--file" "lib/browser/render_math.aln" "--module" "BrowserRenderMathExtracted")
+                           (if typed-check-p (list "--typed") nil) (list "--import-prelude" "--out" out)))
+             (r (sh/exec-cmd args "")))
         (if (not (fx= (at r 0) 0))
           (progn (print-err (cat "[FAIL] alien-lean BrowserRenderMathExtracted: " (at r 1) (at r 2))) 1)
-          (let ((fresh (sh/read-file-or out "")) (old (sh/read-file-or target "")))
+          (let ((fresh (sh/read-file-or out "")))
             (cond
               ((and (fx> (len fresh) 0) (equal fresh old)) 0)
               ((and update (fx> (len fresh) 0) (sh/write-atomic target fresh 420))

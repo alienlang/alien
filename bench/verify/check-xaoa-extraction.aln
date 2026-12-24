@@ -28,17 +28,22 @@
              (epos (string-find raw emark start)))
         (if (fx< epos 0) nil (sub raw start epos))))))
 
+;; Check the same extraction mode for the positive control and mutants, never infer it for updates.
+(def- xaoa-argv ((tool str) (src str) (out str) (raw str) (update bool)) -> (list str)
+  (let ((typed-check-p (and (not update) (s/contains raw "\nimport AlienTypedPrelude\n"))))
+    (append (list tool "--file" src "--roots" (xaoa-roots) "--module" "XaoaCheckedProof")
+            (if typed-check-p (list "--typed") nil) (list "--import-prelude" "--out" out))))
+
 ;; Compare fresh `build/alien-lean` extraction against `bench/verify/xaoa_checked_proof.lean` (or update with `--update`).
 (def- run-check ((lean-bin str) (dir str) (update bool)) -> i64 (!io !fs !exec !try)
   (let* ((src "tools/xao_linker/xa_xao_checked.aln")
          (proof "bench/verify/xaoa_checked_proof.lean")
          (out (sh/path-join dir "fresh_xaoa.lean"))
-         (r (sh/exec-cmd (list lean-bin "--file" src "--roots" (xaoa-roots)
-                               "--module" "XaoaCheckedProof" "--import-prelude" "--out" out) "")))
+         (raw (if (sh/file-p proof) (sh/read-file-or proof "") ""))
+         (r (sh/exec-cmd (xaoa-argv lean-bin src out raw update) "")))
     (if (not (fx= (at r 0) 0))
       (progn (print-err (cat "[FAIL] alien-lean on " src ": " (at r 1) (at r 2))) 1)
-      (let ((fresh (if (sh/file-p out) (sh/read-file-or out "") ""))
-            (raw (if (sh/file-p proof) (sh/read-file-or proof "") "")))
+      (let ((fresh (if (sh/file-p out) (sh/read-file-or out "") "")))
         (cond
           ((fx= (len fresh) 0)
            (progn (print-err "[FAIL] fresh alien-lean extraction is empty") 1))
@@ -204,8 +209,7 @@
         (let* ((mp (sh/path-join dir (cat "mut_" (str idx) ".aln")))
                (mo (sh/path-join dir (cat "mut_" (str idx) "_ext.lean")))
                (r1 (if (sh/write-atomic mp mut-src 384)
-                     (sh/exec-cmd (list lean-bin "--file" mp "--roots" (xaoa-roots)
-                                        "--module" "XaoaCheckedProof" "--import-prelude" "--out" mo) "")
+                     (sh/exec-cmd (xaoa-argv lean-bin mp mo proof-raw nil) "")
                      (vec 1 "" "source write failed")))
                (fresh (sh/read-file-or mo ""))
                (spliced (splice-extracted proof-raw fresh)))

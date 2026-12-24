@@ -2027,6 +2027,46 @@
                 (audit-rejects-p r-l1b (cat "uncovered mechanically-extracted Lean file (add to check-lean-extraction.aln): " shd)))
         "R5 L1: shadowed top-level table (def or other return type) grants zero deferrals"))))
 
+;; Check an actual upgrade in the isolated candidate. Neither old bytes nor one extra byte may defer or pass.
+(def- typed-upgrade-checks ((root str) (wt str) (base str) (env (list (pair str (? str)))) (fails i64))
+  -> i64 (!io !fs !fs-ro !exec !try)
+  (let* ((rel "bench/verify/check-lean-extraction.aln") (sc (sh/path-join wt rel))
+         (table (sh/path-join wt "bench/verify/extraction_manifest.txt"))
+         (out (sh/path-join wt "bench/verify/codec/CodecEmitExtracted.lean"))
+         (row "codec|roots|bench/verify/codec/codec_roots.txt|")
+         (entry "(suite-entry \"codec\" \"roots\" ")
+         ;; Freeze an untyped base even after the live codec suite migrates.
+         (tr (sh/path-join (sh/dirname wt) "untyped")) (script (sh/path-join tr rel))
+         (runner (sh/path-join root "build/alien-run")) (lib-dir (sh/path-join root "lib"))
+         (_mk (sh/mkdir-p (sh/dirname script)))
+         (_copy (seed-copy-files root tr (list "bench/verify/lean_extract_manifest_ast.aln" "bench/verify/run_verify.aln")))
+         (src (s/replace-all (read-file sc) (cat entry "\"typed\"") (cat entry "\"-\"")))
+         (raw (s/replace-all (read-file table) (cat row "typed") (cat row "-")))
+         (_base (write-file script src)) (_raw (write-file table raw))
+         (args (list "--suite" "codec" "--root" wt))
+         (trusted (append args (list "--trusted-mode" "--trusted-scripts-dir" tr)))
+         (regen (append args (list "--update")))
+         (before (gate-run wt env runner lib-dir script regen))
+         (_sc (write-file sc (replace-once src (cat entry "\"-\"") (cat entry "\"typed\""))))
+         (mismatch (gate-run wt env runner lib-dir script trusted))
+         (_tab (write-file table (replace-once raw (cat row "-") (cat row "typed"))))
+         (old (gate-run wt env runner lib-dir script trusted))
+         (gen (gate-run wt env runner lib-dir sc regen))
+         (fresh (read-file out))
+         (check (gate-run wt env runner lib-dir script trusted))
+         (local (gate-run wt env runner lib-dir script args))
+         (_extra (write-file out (cat fresh "\n")))
+         (drift (gate-run wt env runner lib-dir script trusted))
+         (_reset (git-in wt (list "reset" "--hard" "-q" base))))
+    (->> fails
+      (chk (audit-rejects-p mismatch "mode/flags mismatch") "runner-only typed upgrade rejected")
+      (chk (and (fx= (at gen 0) 0) (s/contains fresh "\nimport AlienTypedPrelude\n")
+                (fx= (at check 0) 0) (s/contains (combined-out check) "[PASS] CodecEmitExtracted")
+                (fx= (at local 0) 0) (s/contains (combined-out local) "[PASS] CodecEmitExtracted"))
+        "matching typed upgrade executes fresh extraction in trusted and direct suite checks")
+      (chk (and (fx= (at before 0) 0) (audit-rejects-p old "stale or hand-edited") (audit-rejects-p drift "stale or hand-edited"))
+        "typed upgrade rejects old output and single-byte drift"))))
+
 ;; R5 M4 + L2: duplicate registration IDs fail before any write/extraction; mode/flags tamper fails closed.
 (def- r5-m4-l2-checks ((root str) (wt str) (base str) (env (list (pair str (? str)))) (fails i64))
   -> i64 (!io !fs !fs-ro !exec !try)
@@ -2079,9 +2119,8 @@
                 (audit-rejects-p r-l2c "mode/flags mismatch")
                 (audit-rejects-p r-l2d "mode/flags mismatch"))
         "R5 L2: silent mode/flags tamper in extraction_manifest.txt fails closed in normal and trusted modes")
-      (chk (and (fx= (at r-l2e 0) 0) (s/contains (combined-out r-l2e) "[TRUST-DEFER] ogg-checked:")
-                (audit-rejects-p r-l2f "mode/flags mismatch"))
-        "R5 L2: explicit candidate suite-entry mode/flags change defers only when manifest matches"))))
+      (chk (and (audit-rejects-p r-l2e "mode/flags mismatch") (audit-rejects-p r-l2f "mode/flags mismatch"))
+        "R5 L2: typed downgrade rejected even when candidate runner and manifest agree"))))
 
 ;; R6 M3: nullary helper resolution in suite-entry and fail-closed edited candidate AST validation.
 (def- r6-m3-helper-and-failclosed-checks ((root str) (wt str) (base str) (env (list (pair str (? str)))) (fails i64))
@@ -2137,6 +2176,7 @@
     (r5-m1-sibling-drift-checks root wt base env)
     (r5-m2-m3-l1-checks root wt base env)
     (r5-m4-l2-checks root wt base env)
+    (typed-upgrade-checks root wt base env)
     (r6-m3-helper-and-failclosed-checks root wt base env)))
 
 ;; Dispatch one isolated fixture group inside parent-owned temp dir td (`git clone --shared`, zero .git races).

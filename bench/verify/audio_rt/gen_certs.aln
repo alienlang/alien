@@ -15,6 +15,7 @@
 ;;; See docs/ALIEN-AUDIO-DSP-DESIGN.md section 6.4.
 
 (import sh :as sh)
+(import str :as s)
 (import audio_rt.cert :as cert)
 
 ;; Locate the Alien checkout root from a candidate directory.
@@ -64,7 +65,7 @@
 
 ;; Extract lib/audio_rt/voice_alloc.aln via build/alien --expand-macros + build/alien-lean --roots.
 ;; Returns extracted Lean text or nil on error.
-(def- extract-voice-alloc ((root str)) -> (? str) (!io !fs !fs-ro !exec !try)
+(def- extract-voice-alloc ((root str) (typed-check-p bool)) -> (? str) (!io !fs !fs-ro !exec !try)
   (let ((tdir (sh/mktemp-dir "adsp_helpers_ext")))
     (if (null tdir)
       (progn (print-err "[FAIL] gen_certs: cannot create temp dir for voice_alloc extraction") nil)
@@ -76,13 +77,10 @@
                                     "--out" exp-path)
                               ""))
              (r2 (if (fx= (at r1 0) 0)
-                   (sh/exec-cmd (list (sh/path-join root "build/alien-lean")
-                                      "--file" exp-path
-                                      "--roots" (voice-alloc-roots)
-                                      "--module" "AdspHelpers"
-                                      "--import-prelude"
-                                      "--out" lean-path)
-                                "")
+                   (sh/exec-cmd (append (list (sh/path-join root "build/alien-lean") "--file" exp-path
+                                              "--roots" (voice-alloc-roots) "--module" "AdspHelpers")
+                                        (if typed-check-p (list "--typed") nil)
+                                        (list "--import-prelude" "--out" lean-path)) "")
                    (vec 1 "" "")))
              (txt (if (and (fx= (at r1 0) 0) (fx= (at r2 0) 0) (sh/file-p lean-path)) (read-file lean-path) nil))
              (_ (sh/rm-rf tdir)))
@@ -143,7 +141,8 @@
        (let* ((text (cert/cert-render model (cert/cert-kernel-sections)))
               (mk (print-all "missing required kernel theorem " (cert/cert-missing-kernel-required text) 0))
               (n (len (cert/cert-theorem-names text)))
-              (extracted (if (fx> mk 0) nil (extract-voice-alloc root))))
+              (typed-check-p (and (equal mode "--check") (s/contains hcur "\nimport AlienTypedPrelude\n")))
+              (extracted (if (fx> mk 0) nil (extract-voice-alloc root typed-check-p))))
          (cond
            ((fx> mk 0) 1)
            ((null extracted) 1)
