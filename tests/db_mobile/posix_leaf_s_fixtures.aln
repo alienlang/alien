@@ -667,14 +667,16 @@
          "/* open_select_ed over a name fd opened after the editions exist (btrfs pins a dir fd's listing). */\n"
          "static AdmStatus wb_sel(AdmStoreHandle *h, int nfd, AdmEdClass *sel, int *sfd, size_t *cnt) {\n"
          "  char dirs[64][ADM_EDITION_DIR_BYTES + 1];\n"
-         "  size_t idx = 99u;\n"
-         "  uint32_t saw = 0u;\n"
-         "  *sfd = -1;\n"
+         "  uint32_t saw = 0;\n"
+         "  strcpy(h->enc_name, \"wbs\");\n"
          "  h->name_fd = open_dir_at(nfd, \".\");\n"
-         "  AdmStatus s = (h->name_fd < 0) ? ADM_ERR_IO\n"
-         "      : open_select_ed(h->store, h, \"wbs\", false, false, dirs, cnt, &idx, sel, &saw, sfd);\n"
+         "  int pick = h->name_fd < 0 ? ADM_ERR_IO : open_select_ed(h, false, false, dirs, cnt, sel, &saw);\n"
+         "  *sfd = h->ed_fd;\n"
+         "  h->ed_fd = -1;\n"
          "  close_fd_p(&h->name_fd);\n"
-         "  return s;\n}\n"
+         "  if (pick < 0) return (AdmStatus)pick;\n"
+         "  if ((size_t)(pick & 63) >= *cnt || strcmp(dirs[pick & 63] + 3, sel->ed_id)) return ADM_ERR_IO;\n"
+         "  return ADM_OK;\n}\n"
          "static int wb_sel_cases(AdmStoreHandle *h, int nfd) {\n"
          "  AdmEdClass sel;\n"
          "  int sfd = -1;\n"
@@ -1214,7 +1216,7 @@
          "  if (rc == 0) rc = wb_w12z_log(st, tree);\n"
          "  return rc;\n}\n"))
 
-  ;; Slim W12Z to W14S whitebox main (after the whitebox prelude, z-wb, q-wb, h-wb, and n-wb) that the C adapter mutant
+  ;; Slim W12Z to W14W whitebox main (after the whitebox prelude, z-wb, q-wb, h-wb, and n-wb) that the C adapter mutant
   ;; gate rebuilds against each mutated adm_store_posix.c: a store rooted under argv[1], then wb_w12z, wb_w13c, wb_w13h,
   ;; and wb_w13s; prints one [PASS] or [FAIL] line.
   (def z-main () -> str
@@ -1230,10 +1232,10 @@
          "  if (rc == 0) rc = wb_w13s(&st, argv[1]);\n"
          "  adm_store_destroy(&st);\n"
          "  if (rc != 0) {\n"
-         "    printf(\"[FAIL] posix_leaf_s w12z+w13c+w13h+w13s+w14f+w14s check %d\\n\", rc);\n"
+         "    printf(\"[FAIL] posix_leaf_s w12z+w13c+w13h+w13s+w14f+w14s+w14w check %d\\n\", rc);\n"
          "    return 1;\n"
          "  }\n"
-         "  printf(\"[PASS] posix_leaf_s w12z+w13c+w13h+w13s+w14f+w14s whitebox\\n\");\n"
+         "  printf(\"[PASS] posix_leaf_s w12z+w13c+w13h+w13s+w14f+w14s+w14w whitebox\\n\");\n"
          "  return 0;\n}\n"))
 
   ;; Wave 12Z leaf mutants (label, fragment occurring exactly once in the leaf source, replacement, and the exact
@@ -1273,9 +1275,9 @@
           (vec ".write-failed records an unknown boot"
                "rec.boot_known = adm_store_boot_id(store, rec.boot_id, sizeof(rec.boot_id));" "rec.boot_known = false;"
                "310")
-          (vec "hard-linked manifest.1 pinned" "(i < 2 && st.st_nlink != 1)" "(i < 1 && st.st_nlink != 1)" "322")
-          (vec "hard-linked log-1.adml rejected" "(i < 2 && st.st_nlink != 1)" "(st.st_nlink != 1)" "323")
-          (vec "log ledger starts at 0" ".end_offset = (uint64_t)st.st_size };" ".end_offset = 0u };" "323")
+          (vec "hard-linked manifest.1 pinned" "i < 2 ? PIN_MANIFEST : PIN_LOG" "i < 1 ? PIN_MANIFEST : PIN_LOG" "322")
+          (vec "hard-linked log-1.adml rejected" "site == PIN_MANIFEST && st.st_nlink" "site < 0 && st.st_nlink" "323")
+          (vec "log ledger starts at 0" ".end_offset = size };" ".end_offset = 0u };" "323")
           (vec "manifest.1 pinned without its scan bit" "(need & (32u << i))" "(need & (32u << (i & 2)))" "324")
           (vec "manifest-free pin accepted" "if (i == 2 && out->m0_fd < 0 && out->m1_fd < 0)"
                "if (i == 3 && out->m0_fd < 0 && out->m1_fd < 0)" "325")
