@@ -21,37 +21,25 @@
   (def- I59-MIN () -> i64 -288230376151711744)
   (def- I59-MAX () -> i64 288230376151711743)
   ;; Read unsigned 16-bit little-endian integer from u8-vec at off (0 if out of bounds).
-  (def aml-vm-u16-le ((code u8-vec) (off i64)) -> i64 (if (or (fx< off 0) (fx> (fx+ off 2) (u8-vec-len code))) 0
-      (fxor (at code off) (fxshl (at code (fx+ off 1)) 8))))
+  (def aml-vm-u16-le ((code u8-vec) (off i64)) -> i64
+    (if (or (fx< off 0) (fx> off (fx- (u8-vec-len code) 2))) 0 (u8-vec-u16-at code off)))
   ;; Read unsigned 32-bit little-endian integer from u8-vec at off (0 if out of bounds).
-  (def aml-vm-u32-le ((code u8-vec) (off i64)) -> i64 (if (or (fx< off 0) (fx> (fx+ off 4) (u8-vec-len code))) 0
-      (fxor (fxor (at code off) (fxshl (at code (fx+ off 1)) 8))
-            (fxor (fxshl (at code (fx+ off 2)) 16) (fxshl (at code (fx+ off 3)) 24)))))
+  (def aml-vm-u32-le ((code u8-vec) (off i64)) -> i64
+    (if (or (fx< off 0) (fx> off (fx- (u8-vec-len code) 4))) 0 (u8-vec-u32-at code off)))
   ;; Read signed 59-bit-safe 64-bit LE from 8 bytes in u8-vec at off without ever overflowing 61-bit fixnums.
   ;; Uses 58 magnitude bits: b0..b6 (56 bits) + (b7 & 3) (2 bits) = 58 bits; top 6 sign bits in (b7 & 0xFC) must be all 0 or all 1.
-  (def aml-vm-i64-le ((code u8-vec) (off i64)) -> i64 (if (or (fx< off 0) (fx> (fx+ off 8) (u8-vec-len code)))
-      288230376151711744 (let* ((lo (aml-vm-u32-le code off)) (b4 (at code (fx+ off 4))) (b5 (at code (fx+ off 5)))
-             (b6 (at code (fx+ off 6))) (b7 (at code (fx+ off 7)))
-             (hi26 (fxor (fxor b4 (fxshl b5 8)) (fxor (fxshl b6 16) (fxshl (fxand b7 3) 24))))
-             (mag (fxor lo (fxshl hi26 32)))) (cond ((fx= (fxand b7 252) 0) mag)
-          ((fx= (fxand b7 252) 252) (- mag 288230376151711744)) (t 288230376151711744)))))
+  (def aml-vm-i64-le ((code u8-vec) (off i64)) -> i64
+    (if (or (fx< off 0) (fx> off (fx- (u8-vec-len code) 8))) 288230376151711744
+      (let* ((b7 (u8-vec-ref code (fx+ off 7))) (mag (fxor (u8-vec-u56-at code off) (fxshl (fxand b7 3) 56))))
+        (cond ((fx< b7 4) mag) ((fx>= b7 252) (fx- mag 288230376151711744)) (t 288230376151711744)))))
   ;; Push little-endian u16 into !strbuf.
-  (def aml-vm-push-u16! ((sb !strbuf) (v i64)) -> !strbuf (let* (((sb1 !strbuf) (strbuf-push-byte! sb (fxand v 255))))
-      (strbuf-push-byte! sb1 (fxand (fxshr v 8) 255))))
+  (def aml-vm-push-u16! ((sb !strbuf) (v i64)) -> !strbuf (strbuf-push-u16! sb v))
   ;; Push little-endian u32 into !strbuf.
-  (def aml-vm-push-u32! ((sb !strbuf) (v i64)) -> !strbuf (let* (((sb1 !strbuf) (strbuf-push-byte! sb (fxand v 255)))
-           ((sb2 !strbuf) (strbuf-push-byte! sb1 (fxand (fxshr v 8) 255)))
-           ((sb3 !strbuf) (strbuf-push-byte! sb2 (fxand (fxshr v 16) 255))))
-      (strbuf-push-byte! sb3 (fxand (fxshr v 24) 255))))
-  ;; Push little-endian 8-byte signed i64 into !strbuf (exact 58-bit magnitude + 6-bit sign extension for 59-bit signed ints).
-  (def aml-vm-push-i64! ((sb !strbuf) (v i64)) -> !strbuf (let* ((b0 (fxand v 255)) (b1 (fxand (fxshr v 8) 255))
-           (b2 (fxand (fxshr v 16) 255)) (b3 (fxand (fxshr v 24) 255)) (b4 (fxand (fxshr v 32) 255))
-           (b5 (fxand (fxshr v 40) 255)) (b6 (fxand (fxshr v 48) 255))
-           (b7 (if (fx< v 0) (fxor (fxand (fxshr v 56) 3) 252) (fxand (fxshr v 56) 3)))
-           ((sb1 !strbuf) (strbuf-push-byte! sb b0)) ((sb2 !strbuf) (strbuf-push-byte! sb1 b1))
-           ((sb3 !strbuf) (strbuf-push-byte! sb2 b2)) ((sb4 !strbuf) (strbuf-push-byte! sb3 b3))
-           ((sb5 !strbuf) (strbuf-push-byte! sb4 b4)) ((sb6 !strbuf) (strbuf-push-byte! sb5 b5))
-           ((sb7 !strbuf) (strbuf-push-byte! sb6 b6))) (strbuf-push-byte! sb7 b7)))
+  (def aml-vm-push-u32! ((sb !strbuf) (v i64)) -> !strbuf (strbuf-push-u32! sb v))
+  ;; Append the low seven bytes together, then the two magnitude bits and six sign bits.
+  (def aml-vm-push-i64! ((sb !strbuf) (v i64)) -> !strbuf
+    (let ((hi (fxand (fxshr v 56) 3)))
+      (strbuf-push-byte! (strbuf-push-u56! sb v) (if (fx< v 0) (fxor hi 252) hi))))
   ;; Instruction total byte length (opcode + immediate operands), or -1 if unknown opcode.
   (def- instr-size ((op i64)) -> i64 (cond ((fx= op 1) 9) ((fx= op 2) 2) ((fx= op 3) 5) ((or (fx= op 4) (fx= op 5)) 3)
       ((fx= op 6) 2) ((and (fx>= op 7) (fx<= op 21)) 1) ((or (fx= op 22) (fx= op 23)) 5) ((fx= op 24) 3) ((fx= op 25) 1)
@@ -87,26 +75,15 @@
   ;; Verify every jump target lands on a valid decoded instruction boundary.
   (def- verify-jumps-ok? ((js (list i64)) (bounds u8-vec) (n i64)) -> bool (cond ((null js) t)
       ((valid-bound? bounds n (car js)) (verify-jumps-ok? (cdr js) bounds n)) (t nil)))
-  ;; Verify pure expression entrypoints contain zero STORE_FIELD, EMIT_EFFECT, or LOAD_ARG reachable ops.
-  ;; Uses a dense !u8-vec visited table and an explicit worklist for O(N) time and O(1) Wasm32 stack.
-  (def- verify-expr-pure-wl ((code u8-vec) (wl (list i64)) (n i64) (visited !u8-vec) (budget i64)) -> (res/Result bool str)
-    (cond ((null wl) (res/Ok t)) ((fx<= budget 0) (res/Err "ERR_VM_VERIFY:")) (t (let ((pc (car wl)) (rest (cdr wl))) (cond
-           ((or (fx< pc 0) (fx>= pc n)) (res/Err "ERR_VM_VERIFY:"))
-           ((fx= (u8-vec-ref visited pc) 1) (verify-expr-pure-wl code rest n visited (fx- budget 1))) (t
-            (let* ((op (at code pc)) (sz (instr-size op)) ((v1 !u8-vec) (u8-vec-set visited pc 1))) (cond
-                ((or (fx= op (ast/OP-STORE-FIELD)) (fx= op (ast/OP-EMIT-EFFECT)) (fx= op (ast/OP-LOAD-ARG)))
-                 (res/Err "ERR_VM_VERIFY:")) ((fx= op (ast/OP-HALT)) (verify-expr-pure-wl code rest n v1 (fx- budget 1)))
-                ((fx= op (ast/OP-JMP))
-                 (verify-expr-pure-wl code (cons (aml-vm-u32-le code (fx+ pc 1)) rest) n v1 (fx- budget 1)))
-                ((fx= op (ast/OP-JMP-IF-FALSE)) (let ((tgt (aml-vm-u32-le code (fx+ pc 1))) (nxt (fx+ pc sz)))
-                   (verify-expr-pure-wl code (if (fx= tgt nxt) (cons tgt rest) (cons tgt (cons nxt rest)))
-                     n v1 (fx- budget 1)))) (t (verify-expr-pure-wl code (cons (fx+ pc sz) rest) n v1 (fx- budget 1)))))))))))
-  ;; Return (pair pops pushes) for an AMLV1 opcode (matching Lean 4 amlStackStep).
-  (def- instr-pops-pushes ((code u8-vec) (pc i64) (op i64)) -> (pair i64 i64) (cond
-      ((or (fx= op 1) (fx= op 2) (fx= op 3) (fx= op 4) (fx= op 6)) (cons 0 1)) ((fx= op 5) (cons 1 0))
-      ((or (and (fx>= op 7) (fx<= op 16)) (fx= op 18) (fx= op 21)) (cons 2 1))
-      ((or (fx= op 17) (fx= op 19) (fx= op 20)) (cons 1 1)) ((fx= op 22) (cons 0 0)) ((fx= op 23) (cons 1 0))
-      ((fx= op 24) (cons (at code (fx+ pc 2)) 0)) (t (cons 0 0))))
+  ;; Return stack effects without allocating a pair per instruction (matching Lean 4 amlStackStep).
+  (def- instr-pops-pushes ((code u8-vec) (pc i64) (op i64)) -> (values i64 i64)
+    (cond
+      ((or (fx= op 5) (fx= op 23)) (values 1 0))
+      ((fx<= op 6) (values 0 1))
+      ((or (fx<= op 16) (fx= op 18) (fx= op 21)) (values 2 1))
+      ((fx<= op 20) (values 1 1))
+      ((fx= op 24) (values (u8-vec-ref code (fx+ pc 2)) 0))
+      (t (values 0 0))))
   ;; Abstract stack-height dataflow verifier: proves 0 <= depth <= 64 and join-point height agreement
   ;; along every reachable control-flow path using a dense !u8-vec (0 = unvisited, depth + 1 = visited).
   (def- verify-stack-flow-wl ((code u8-vec) (wl (list (pair i64 i64))) (n i64) (is-expr bool)
@@ -116,17 +93,22 @@
            ((or (fx< pc 0) (fx>= pc n)) (res/Err "ERR_VM_VERIFY:")) ((not (fx= (u8-vec-ref heights pc) 0))
             (if (fx= (fx- (u8-vec-ref heights pc) 1) depth) (verify-stack-flow-wl code rest n is-expr heights (fx- budget 1))
               (res/Err "ERR_VM_VERIFY:"))) (t (let* ((op (at code pc)) (sz (instr-size op))
-                   ((h1 !u8-vec) (u8-vec-set heights pc (fx+ depth 1)))) (if (fx= op (ast/OP-HALT))
-                (if (and is-expr (fx< depth 1)) (res/Err "ERR_VM_VERIFY:")
-                  (verify-stack-flow-wl code rest n is-expr h1 (fx- budget 1))) (let* ((pp (instr-pops-pushes code pc op))
-                       (pops (car pp)) (pushes (cdr pp))) (cond ((fx< depth pops) (res/Err "ERR_VM_VERIFY:"))
+                   ((h1 !u8-vec) (u8-vec-set heights pc (fx+ depth 1))))
+              ;; Purity has exactly the same successors as stack flow. Check it on the first visit to every reachable pc.
+              (cond
+                ((and is-expr (or (fx= op (ast/OP-STORE-FIELD)) (fx= op (ast/OP-EMIT-EFFECT)) (fx= op (ast/OP-LOAD-ARG))))
+                 (res/Err "ERR_VM_VERIFY:"))
+                ((fx= op (ast/OP-HALT))
+                 (if (and is-expr (fx< depth 1)) (res/Err "ERR_VM_VERIFY:")
+                   (verify-stack-flow-wl code rest n is-expr h1 (fx- budget 1))))
+                (t (bind (pops pushes) (instr-pops-pushes code pc op) (cond ((fx< depth pops) (res/Err "ERR_VM_VERIFY:"))
                     ((fx> (fx+ (fx- depth pops) pushes) 64) (res/Err "ERR_VM_VERIFY:")) (t
                      (let ((nd (fx+ (fx- depth pops) pushes))) (cond ((fx= op (ast/OP-JMP))
                           (verify-stack-flow-wl code (cons (cons (aml-vm-u32-le code (fx+ pc 1)) nd) rest) n is-expr h1 (fx- budget 1)))
                          ((fx= op (ast/OP-JMP-IF-FALSE)) (let ((tgt (aml-vm-u32-le code (fx+ pc 1))) (nxt (fx+ pc sz)))
                             (verify-stack-flow-wl code (if (fx= tgt nxt) (cons (cons tgt nd) rest)
                                 (cons (cons tgt nd) (cons (cons nxt nd) rest))) n is-expr h1 (fx- budget 1))))
-                         (t (verify-stack-flow-wl code (cons (cons (fx+ pc sz) nd) rest) n is-expr h1 (fx- budget 1))))))))))))))))
+                         (t (verify-stack-flow-wl code (cons (cons (fx+ pc sz) nd) rest) n is-expr h1 (fx- budget 1)))))))))))))))))
   ;; Verify all handlers have valid entry_pc on instruction boundaries, strictly increasing action_id,
   ;; and sound abstract stack height along every reachable path.
   (def- verify-handlers ((hs (list ast/AmlHandler)) (prev-id i64) (bounds u8-vec)
@@ -139,9 +121,8 @@
   (def- verify-exprs ((es (list ast/AmlExpr)) (prev-id i64) (bounds u8-vec) (code u8-vec) (n i64)) -> (res/Result bool str)
     (if (null es) (res/Ok t) (let* ((e (car es)) (eid (ast/amlexpr-expr-id e)) (epc (ast/amlexpr-entry-pc e))) (cond
           ((fx<= eid prev-id) (res/Err "ERR_VM_VERIFY:")) ((not (valid-bound? bounds n epc)) (res/Err "ERR_VM_VERIFY:")) (t
-           (match (verify-expr-pure-wl code (list epc) n (u8-vec-make n 0) (fx+ (fx* n 4) 32)) ((res/Err err) (res/Err err))
-             ((res/Ok _) (match (verify-stack-flow-wl code (list (cons epc 0)) n t (u8-vec-make n 0) (fx+ (fx* n 4) 32))
-                ((res/Err err) (res/Err err)) ((res/Ok _) (verify-exprs (cdr es) eid bounds code n))))))))))
+           (match (verify-stack-flow-wl code (list (cons epc 0)) n t (u8-vec-make n 0) (fx+ (fx* n 4) 32))
+             ((res/Err err) (res/Err err)) ((res/Ok _) (verify-exprs (cdr es) eid bounds code n))))))))
   ;; Statically verify an AmlActn bytecode module before instantiation.
   (def aml-vm-verify ((actn ast/AmlActn) (allow-effects bool)) -> (res/Result bool str) (let* ((code (ast/amlactn-code actn))
            (n (len code)) (nf (len (ast/amlactn-fields actn))) (ns (len (ast/amlactn-str-pool actn)))) (cond
@@ -193,15 +174,15 @@
   ;; Internal result of vm-exec-loop.
   (struct ExecRes (fields (vec VmVal)) (effs (list AmlEffect)) (stk (list VmVal)) (fuel i64) (work i64))
   ;; Run STR_CAT, INT_TO_STR, LIST_LEN, LIST_GET returning StrListRes.
-  (def- vm-op-str-list ((op i64) (stk (list VmVal))) -> (res/Result StrListRes str) (cond ((= op (ast/OP-STR-CAT))
+  (def- vm-op-str-list ((op i64) (stk (list VmVal))) -> (res/Result StrListRes str) (cond ((fx= op (ast/OP-STR-CAT))
        (if (or (null stk) (null (cdr stk))) (res/Err "ERR_VM_STACK:")
          (let ((vb (car stk)) (va (car (cdr stk))) (rst (cdr (cdr stk)))) (match va ((VStr a) (match vb ((VStr b)
-                 (if (> (+ (len a) (len b)) 65536) (res/Err "ERR_VM_LIMIT:") (let ((out (cat a b)))
-                     (res/Ok (make-strlistres (cons (VStr out) rst) -1 (/ (len out) 16)))))) (_ (res/Err "ERR_VM_TYPE:"))))
-             (_ (res/Err "ERR_VM_TYPE:")))))) ((= op (ast/OP-INT-TO-STR)) (if (null stk) (res/Err "ERR_VM_STACK:")
+                 (if (fx> (fx+ (len a) (len b)) 65536) (res/Err "ERR_VM_LIMIT:") (let ((out (cat a b)))
+                     (res/Ok (make-strlistres (cons (VStr out) rst) -1 (fxshr (len out) 4)))))) (_ (res/Err "ERR_VM_TYPE:"))))
+             (_ (res/Err "ERR_VM_TYPE:")))))) ((fx= op (ast/OP-INT-TO-STR)) (if (null stk) (res/Err "ERR_VM_STACK:")
          (match (car stk) ((VI64 a) (let ((out (str a)))
-              (res/Ok (make-strlistres (cons (VStr out) (cdr stk)) 0 (/ (len out) 16))))) (_ (res/Err "ERR_VM_TYPE:")))))
-      ((= op (ast/OP-LIST-LEN)) (if (null stk) (res/Err "ERR_VM_STACK:") (match (car stk)
+              (res/Ok (make-strlistres (cons (VStr out) (cdr stk)) 0 (fxshr (len out) 4))))) (_ (res/Err "ERR_VM_TYPE:")))))
+      ((fx= op (ast/OP-LIST-LEN)) (if (null stk) (res/Err "ERR_VM_STACK:") (match (car stk)
            ((VListI64 xs) (res/Ok (make-strlistres (cons (VI64 (len xs)) (cdr stk)) 0 0)))
            ((VListStr xs) (res/Ok (make-strlistres (cons (VI64 (len xs)) (cdr stk)) 0 0))) (_ (res/Err "ERR_VM_TYPE:"))))) (t
        (if (or (null stk) (null (cdr stk))) (res/Err "ERR_VM_STACK:")

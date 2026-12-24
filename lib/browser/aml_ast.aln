@@ -200,18 +200,25 @@
          "lazy-list" "btn" "input" "toggle" "select" "embed"
          "bind-text" "if-view" "for-each"))
 
-  ;; Zero-alloc lookup of closed node kind ID (0..50) from ASCII tag name via packed table, or -1.
+  ;; Recognize short text and box tags directly. Keep hr and other two-byte tags on the exact lookup path.
   (def node-kind-from-name ((name str)) -> i64
-    (lim/tbl-u8
-      (lit-join
-        ";p=13;box=40;h3=09;span=14;h1=07;h2=08;btn=43;vstack=36;hstack=37;"
-        "grid=39;page=00;text=34;li=22;link=31;img=32;section=01;header=02;"
-        "footer=03;nav=04;article=05;aside=06;h4=10;h5=11;h6=12;strong=15;"
-        "em=16;code=17;pre=18;blockquote=19;ul=20;ol=21;table=23;thead=24;"
-        "tbody=25;tr=26;th=27;td=28;hr=29;br=30;svg=33;flow=35;zstack=38;"
-        "scroll=41;lazy-list=42;input=44;toggle=45;select=46;embed=47;"
-        "bind-text=48;if-view=49;for-each=50;")
-      name))
+    (let ((n (len name)))
+      (cond
+        ((fx= n 1) (if (fx= (byte name 0) 112) (NK-P) -1))
+        ((and (fx= n 2) (fx= (byte name 0) 104) (fx>= (byte name 1) 49) (fx<= (byte name 1) 54))
+         (fx+ (NK-H1) (fx- (byte name 1) 49)))
+        ((and (fx= n 3) (string-eq-at name 0 "box")) (NK-BOX))
+        ((or (fx= n 0) (fx> n 10)) -1)
+        (t (lim/tbl-u8
+             (lit-join
+               ";span=14;btn=43;vstack=36;hstack=37;"
+               "grid=39;page=00;text=34;li=22;link=31;img=32;section=01;header=02;"
+               "footer=03;nav=04;article=05;aside=06;strong=15;"
+               "em=16;code=17;pre=18;blockquote=19;ul=20;ol=21;table=23;thead=24;"
+               "tbody=25;tr=26;th=27;td=28;hr=29;br=30;svg=33;flow=35;zstack=38;"
+               "scroll=41;lazy-list=42;input=44;toggle=45;select=46;embed=47;"
+               "bind-text=48;if-view=49;for-each=50;")
+             name)))))
 
   ;; Look up canonical tag name for kind ID 0..50, or "" if out of range.
   (def node-kind-name ((k i64)) -> str
