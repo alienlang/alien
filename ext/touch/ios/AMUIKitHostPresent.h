@@ -120,46 +120,40 @@ static UIView *addPresChrome(AMUIKitViewController *vc, UIView *overlay, AMUIKit
   return card;
 }
 
-/* Push one AM_PRES_NAV overlay for root n (a default title + Back bar unless n carries chrome:nav). */
-static void pushNavOverlay(AMUIKitViewController *vc, AMUIKitNode *n, const AmIosPresentation *e, uint32_t i,
-                           BOOL animate) {
-  UIView *underlay = asView(vc.modalViews.lastObject) ?: vc.rootNodeView;
+/* Project a pres_plan route. Nav owns the transition tag and optional Back bar; detached sheets and alerts
+ * use pres_layout's card and entry spring. Both mount before layout or animation. */
+static void pushOverlay(AMUIKitViewController *vc, AMUIKitNode *n, const AmIosPresentation *e, uint32_t i, uint8_t r) {
+  BOOL nav = (r & 3) == 1;
+  BOOL animate = (r & 4) && (nav || !UIAccessibilityIsReduceMotionEnabled());
+  UIView *under = nav ? (asView(vc.modalViews.lastObject) ?: vc.rootNodeView) : nil;
   UIView *overlay = [[UIView alloc] initWithFrame:vc.view.bounds];
   overlay.autoresizingMask = AMFlexible;
-  overlay.backgroundColor = UIColor.systemBackgroundColor;
-  uint8_t tx = (uint8_t)PS_VAL(n, AM_PROP_NAV_TRANSITION); /* Typed Alien-S prop state: unset = 2, push slide */
-  overlay.tag = tx;
-  [overlay addSubview:n.view];
-  applyFrame(vc, n);
-  if (!nodeHasChromeNav(n))
-    (void)addPresChrome(vc, overlay, nil, e, i, (double[12]){0}); /* default nav bar */
+  double L[12] = {0};
+  UIView *card = nil;
+  uint8_t tx = 0;
+  if (nav) {
+    overlay.backgroundColor = UIColor.systemBackgroundColor;
+    tx = (uint8_t)PS_VAL(n, AM_PROP_NAV_TRANSITION);
+    overlay.tag = tx;
+    [overlay addSubview:n.view];
+    applyFrame(vc, n);
+  }
+  if (!nav || !nodeHasChromeNav(n))
+    card = addPresChrome(vc, overlay, nav ? nil : n, e, i, L);
   [vc.view addSubview:overlay];
   [vc.modalViews addObject:overlay];
-  if (animate) {
-    [overlay layoutIfNeeded];
-    animateNav(nil, overlay, underlay, tx, vc.view.bounds.size.width, 0);
+  if (!animate) return;
+  [overlay layoutIfNeeded];
+  if (nav) {
+    animateNav(nil, overlay, under, tx, vc.view.bounds.size.width, 0);
+    return;
   }
-}
-
-/* Overlay sheet (pre-iOS-16 / detached AM_PRES_SHEET) or alert card: frames, masks, backdrop alpha, radius and the
- * entry spring all come from the Typed Alien-S am_uikit_s_pres_layout spec for e->pres_kind. */
-static void pushCardOverlay(AMUIKitViewController *vc, AMUIKitNode *n, const AmIosPresentation *e, uint32_t i,
-                            BOOL animate) {
-  UIView *overlay = [[UIView alloc] initWithFrame:vc.view.bounds];
-  overlay.autoresizingMask = AMFlexible;
-  double L[12] = {0}; /* am_uikit_s_pres_layout card spec: frame, backdrop alpha, radius, entry spring */
-  UIView *card = addPresChrome(vc, overlay, n, e, i, L);
-  [vc.view addSubview:overlay];
-  [vc.modalViews addObject:overlay];
-  if (animate) {
-    [overlay layoutIfNeeded];
-    overlay.alpha = 0.0;
-    card.transform = CGAffineTransformMake(L[8], 0, 0, L[8], 0, L[9]); /* sheet: slide up by H; alert: 1.08x */
-    [[[UIViewPropertyAnimator alloc] initWithDuration:L[7] dampingRatio:L[6] animations:^{
-      overlay.alpha = 1.0;
-      card.transform = CGAffineTransformIdentity;
-    }] startAnimation];
-  }
+  overlay.alpha = 0.0;
+  card.transform = CGAffineTransformMake(L[8], 0, 0, L[8], 0, L[9]); /* sheet slide or alert scale */
+  [[[UIViewPropertyAnimator alloc] initWithDuration:L[7] dampingRatio:L[6] animations:^{
+    overlay.alpha = 1.0;
+    card.transform = CGAffineTransformIdentity;
+  }] startAnimation];
 }
 
 /* iOS 16+ native UISheetPresentationController (custom large detent + dismiss guard) for an AM_PRES_SHEET entry; NO
@@ -204,8 +198,7 @@ static BOOL presentNativeSheet(AMUIKitViewController *vc, AMUIKitNode *n, uint32
  * route[keep..depth) then pushes in order (only the full stack's top stays accessibility-modal). */
 static int ui_present(void *c, const AmIosPresentation *es, uint8_t depth, uint32_t ep) {
   AMUIKitViewController *vc = VC(c);
-  BOOL anim = !vc.suppressAnimations && !am_ios_host_is_bulk_update(vc.alienHost) &&
-              !am_ios_host_is_full_reset(vc.alienHost);
+  BOOL anim = hostAllowsMotion(vc);
   UIView *top = asView(vc.modalViews.lastObject);
   uint8_t route[AM_IOS_MAX_PRESENT_DEPTH];
   int64_t f = (anim ? 1 : 0) | (vc.uiProfile == AM_PROFILE_UI_V1 && vc.viewIfLoaded.window ? 2 : 0) |
@@ -233,10 +226,8 @@ static int ui_present(void *c, const AmIosPresentation *es, uint8_t depth, uint3
     if (!n || r == 0)
       return AM_ERR_INVALID;
     vc->_presIds[i] = es[i].screen_id;
-    if (r == 1)
-      pushNavOverlay(vc, n, &es[i], i, (route[i] & 4) != 0);
-    else if (r == 3 || !presentNativeSheet(vc, n, i, ep))
-      pushCardOverlay(vc, n, &es[i], i, (route[i] & 4) && !UIAccessibilityIsReduceMotionEnabled());
+    if (r != 2 || !presentNativeSheet(vc, n, i, ep))
+      pushOverlay(vc, n, &es[i], i, route[i]);
   }
   for (NSUInteger i = 0; i < vc.modalViews.count; i++)
     asView(vc.modalViews[i]).accessibilityViewIsModal = i + 1U == vc.modalViews.count;

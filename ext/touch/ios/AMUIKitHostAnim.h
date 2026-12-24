@@ -44,7 +44,7 @@
       else if (act == 2)
         v.layer.cornerRadius = dv;
       else if (act == 3)
-        v.transform = am_uikit_build_transform((int32_t)xf[1], (int32_t)xf[2], (int32_t)xf[3], (int32_t)xf[0]);
+        v.transform = nodeTransform(node);
       else if (act == 4) {
         uint8_t si = outs[i].slot_index;
         AmAnimHandle slotHandle = {(uint16_t)_animSt[1], (uint16_t)(_animSt[1] >> 16)};
