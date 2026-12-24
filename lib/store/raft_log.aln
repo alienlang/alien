@@ -26,9 +26,9 @@
           persistentstate-voted-for persistentstate-log
           VoteReq make-votereq votereq-term votereq-candidate-id votereq-last-log-index votereq-last-log-term
           VoteResp make-voteresp voteresp-term voteresp-vote-granted
-          AppendReq make-appendreq appendreq-term appendreq-leader-id appendreq-prev-log-index
+          AppendReq AppendReqImpl ARFast ARFull make-appendreq appendreq-full appendreq-term appendreq-leader-id appendreq-prev-log-index
           appendreq-prev-log-term appendreq-leader-commit appendreq-seq appendreq-entries
-          AppendResp make-appendresp appendresp-term appendresp-success appendresp-match-index
+          AppendResp AppendRespImpl ASFast ASFull make-appendresp appendresp-term appendresp-success appendresp-match-index
           appendresp-conflict-term appendresp-conflict-index appendresp-seq
           InstallSnapReq make-installsnapreq installsnapreq-term installsnapreq-leader-id
           installsnapreq-last-included-index installsnapreq-last-included-term installsnapreq-peers installsnapreq-data
@@ -39,7 +39,10 @@
           raft-entry-eq-p raft-encode-conf-change raft-decode-conf-change raft-peers-valid-p raft-peers-normalize
           raft-peers-contains raft-peers-add raft-peers-remove raft-apply-conf-change
           raft-log-empty raft-log-last-index raft-log-last-term raft-log-term raft-log-entry raft-log-entry-at
-          raft-log-valid-for-restart-p raft-log-propose-one raft-log-try-append-one raft-log-try-append-rpc
+          raft-log-valid-for-restart-p raft-log-propose-one
+          raft-log-try-append-one raft-log-try-append-rpc
+          raftlogimpl-pk raftlogimpl-lt raftlogimpl-snap raftlogimpl-blocks raftlogimpl-cur-block raftlogimpl-tail make-raftlogimpl
+          logentryimpl-term logentryimpl-index logentryimpl-kind-b logentryimpl-data make-logentryimpl
           raft-log-commit-one raft-log-commit-last raft-log-tail-meta raft-log-slice raft-log-slice-bytes
           raft-log-append-one raft-log-append-list raft-log-truncate-from raft-log-find-first-term raft-log-find-last-term
           raft-log-recompute-peers raft-log-last-conf-index raft-log-compact raft-log-apply-entries
@@ -87,47 +90,56 @@
              (b (fxand (i32-vec-ref src (fxand (fx+ i sh) 255)) 4294967295)))
         (xor-crc-slice src (i32-vec-set dst (fx+ base i) (u32->s32 (fxxor a b))) base sh (fx+ i 1)))))
 
-  ;; Advance every entry of a 256-word CRC slice by one trailing zero byte via T0.
-  (def- step-crc-slice ((t0 &i32-vec) (cur !i32-vec) (i i64)) -> !i32-vec
-    (if (fx>= i 256)
-      cur
-      (let* ((v (fxand (i32-vec-ref cur i) 4294967295))
-             (nv (fxxor (fxshr v 8) (fxand (i32-vec-ref t0 (fxand v 255)) 4294967295))))
-        (step-crc-slice t0 (i32-vec-set cur i (u32->s32 nv)) (fx+ i 1)))))
+  ;; Initialize (init?=t: bas[k]=t0[1<<k]) or advance (init?=nil) the 8 GF(2) CRC basis words by one trailing zero byte via T0.
+  (def- step-crc-basis ((t0 &i32-vec) (bas !i32-vec) (k i64) (init? bool)) -> !i32-vec
+    (if (fx>= k 8) bas
+      (let ((nv (if init? (i32-vec-ref t0 (fxshl 1 k))
+                  (let ((v (fxand (i32-vec-ref bas k) 4294967295)))
+                    (u32->s32 (fxxor (fxshr v 8) (fxand (i32-vec-ref t0 (fxand v 255)) 4294967295)))))))
+        (step-crc-basis t0 (i32-vec-set bas k nv) (fx+ k 1) init?))))
+
+  ;; Reconstruct full 256-entry linear CRC slice cur[0..255] from its 8 GF(2) basis words bas[0..7] (single tail-recursive loop).
+  (def- expand-crc-basis ((bas &i32-vec) (cur !i32-vec) (k i64) (bit i64) (bv i64) (j i64)) -> !i32-vec
+    (cond
+      ((fx< j bit)
+       (let ((a (fxand (i32-vec-ref cur j) 4294967295)))
+         (expand-crc-basis bas (i32-vec-set cur (fxor bit j) (u32->s32 (fxxor a bv))) k bit bv (fx+ j 1))))
+      ((fx>= k 7) cur)
+      (t (let ((nk (fx+ k 1)))
+           (expand-crc-basis bas cur nk (fxshl bit 1) (fxand (i32-vec-ref bas nk) 4294967295) 0)))))
 
   ;; Walk packed 81-byte printable ASCII slice spec (3 bytes/entry: d+35, slice+35, sh+48) and XOR matching slices.
   (def- accum-crc-loop ((cur &i32-vec) (out !i32-vec) (d i64) (spec str) (i i64) (n i64)) -> !i32-vec
-    (if (fx>= i n)
-      out
-      (let (((o1 !i32-vec)
-             (if (fx= d (fx- (byte spec i) 35))
-               (xor-crc-slice cur out (fxshl (fx- (byte spec (fx+ i 1)) 35) 8) (fx- (byte spec (fx+ i 2)) 48) 0)
-               out)))
+    (if (fx>= i n) out
+      (let (((o1 !i32-vec) (if (fx= d (fx- (byte spec i) 35))
+                             (xor-crc-slice cur out (fxshl (fx- (byte spec (fx+ i 1)) 35) 8) (fx- (byte spec (fx+ i 2)) 48) 0) out)))
         (accum-crc-loop cur o1 d spec (fx+ i 3) n))))
 
-  ;; Walk d=0..88 accumulating all 28 GF(2) CRC-32 slices into out[0..7167]:
-  ;;   0..15 (0..4095): slice-by-16 payload tables T[0..15];
-  ;;   16..21 (4096..5631): AppendResp 6 slices; 22..27 (5632..7167): AppendReq97 6 slices.
-  (def- build-crc-slices ((t0 &i32-vec) (cur !i32-vec) (out !i32-vec) (d i64) (spec str)) -> !i32-vec
-    (let* (((o0 !i32-vec) (if (fx< d 16) (xor-crc-slice cur out (fxshl d 8) 0 0) out))
-           ((o1 !i32-vec) (accum-crc-loop cur o0 d spec 0 (len spec))))
-      (if (fx>= d 88) o1 (build-crc-slices t0 (step-crc-slice t0 cur 0) o1 (fx+ d 1) spec))))
+  ;; Walk d=0..88 using 8-word GF(2) basis stepping (32x fewer T0 steps), expanding cur[0..255] only for the 32 active d steps.
+  (def- build-crc-slices ((t0 &i32-vec) (bas !i32-vec) (cur !i32-vec) (out !i32-vec) (d i64) (spec str)) -> !i32-vec
+    (let* ((sn (len spec))
+           (need? (cond ((fx< d 16) t)
+                        ((fx< d 57) (not (fx= (fxand (fxshr 1928469798928 (fx- d 16)) 1) 0)))
+                        (t (fx= (fxand d 7) 0))))
+           ((c1 !i32-vec) (if need? (expand-crc-basis bas (i32-vec-set cur 0 0) 0 1 (fxand (i32-vec-ref bas 0) 4294967295) 0) cur))
+           ((o0 !i32-vec) (if (fx< d 16) (xor-crc-slice c1 out (fxshl d 8) 0 0) out))
+           ((o1 !i32-vec) (if need? (accum-crc-loop c1 o0 d spec 0 sn) o0)))
+      (if (fx>= d 88) o1 (build-crc-slices t0 (step-crc-basis t0 bas 0 nil) c1 o1 (fx+ d 1) spec))))
 
   ;; Push k zero u64 words into sb (compact helper for build-crc-tbl dynamic base verification).
   (def- push-zero-u64 ((sb !strbuf) (k i64)) -> !strbuf
     (if (fx<= k 0) sb (push-zero-u64 (strbuf-push-u64! sb 0) (fx- k 1))))
 
   ;; Build the 7,168-entry (28 KiB) 28-slice GF(2) + slice-by-16 IEEE CRC-32 table for hot RPC encode/decode.
-  ;; Dynamically verifies base constants 1344516823 (AppendResp ok=1) and 650917247 (AppendReq97) via crc32-ieee-str.
   (def- build-crc-tbl () -> i32-vec
     (let* ((b-resp (strbuf-to-str (push-zero-u64 (strbuf-push-byte! (push-zero-u64 (strbuf-push-u64! (strbuf-new 65) 6602712303186) 3) 1) 4)))
            (b-req (strbuf-to-str (strbuf-push-u32! (strbuf-push-byte! (push-zero-u64 (strbuf-push-u32! (push-zero-u64 (strbuf-push-u64! (strbuf-new 97) 5503200675410) 8) 1) 2) 0) 16))))
       (if (and (fx= (crc32-ieee-str 0 b-resp 0 65) 1344516823)
                (fx= (fxxor (crc32-ieee-str 0 b-req 0 97) 4294967295) 650917247))
         (let* (((t0 !i32-vec) (fill-crc-t0 (i32-vec-make 256 0) 0))
-               ((cur !i32-vec) (xor-crc-slice t0 (i32-vec-make 256 0) 0 0 0))
+               ((bas !i32-vec) (step-crc-basis t0 (i32-vec-make 8 0) 0 t))
                (spec "(80@80)70A70*60B60K50S40[30->0A>0I>0Y>0.=0B=0J=0Z=0/<1C<1K<0[<07;0S;0k;0c90{90s:0"))
-          (build-crc-slices t0 cur (i32-vec-make 7168 0) 0 spec))
+          (build-crc-slices t0 bas (i32-vec-make 256 0) (i32-vec-make 7168 0) 0 spec))
         (i32-vec-make 0 0))))
 
   ;; Internal RaftLimits representation carrying an optional prebuilt 28-slice GF(2) CRC-32 table.
@@ -210,7 +222,7 @@
   (def- kind-from-byte ((kb i64)) -> EntryKind
     (cond ((fx= kb 0) (EntryNormal)) ((fx= kb 1) (EntryConfChange)) (t (EntryNoop))))
 
-  ;; Internal LogEntry storing kind as an unboxed i64 byte (0/1/2) to avoid EntryKind ADT guards on hot paths.
+  ;; Internal LogEntry storing kind as an unboxed i64 byte (0/1/2) so driver/caller accessors inline to 1-insn loads.
   (struct LogEntryImpl (term i64) (index i64) (kind-b i64) (data str))
   ;; One replicated log entry at 1-based index with term >= 1.
   (type LogEntry LogEntryImpl)
@@ -232,18 +244,10 @@
   ;; Cold snapshot metadata (plus optional raw external pvec fallback) shared unchanged across log appends.
   (struct LogSnap (index i64) (term i64) (data str) (peers (list i64)) (raw (pvec LogEntry)) (raw-cnt i64))
 
-  ;; Packed pointer-free 32-entry columnar leaf chunk.
-  ;; const-term > 0 elides the terms i64-vec (all 32 entries share one term);
-  ;; uniform-len == -18 packs 32 reversed 16-byte EntryNormal payloads contiguously in data;
-  ;; uniform-len >= 0 elides offs i32-vec (all 32 entries are EntryNormal with equal byte length).
-  ;; Otherwise offs[i] packs (byte-offset << 2) | kind-byte; big is used only if payload > 32 MiB.
+  ;; Packed pointer-free 32-entry columnar leaf chunk (const-term > 0 elides terms; uniform-len == -18 packs 32x16B Normal).
   (struct LogChunk (const-term i64) (uniform-len i64) (terms i64-vec) (offs i32-vec) (data str) (big (vec str)))
 
-  ;; Compact 6-field (64B) replicated log indexed from snap-index + 1.
-  ;; pk >= 0 (chunked): bit 0 = (snap-index == 0);
-  ;;   bits 1..2 = fu (0=empty, 1=16B EntryNormal const-term contiguous, 2=mixed, 3=const-term general);
-  ;;   bits 3..8 = tlen (0..31); bits 9..59 = count (base-count = count - tlen).
-  ;; pk < 0 (raw external pvec): backing pvec and count live in snap.
+  ;; Compact 6-field (64B) replicated log: pk >= 0 chunked (bit0: si==0, bits1..2: fu, bits3..8: tlen, bits9..: count); pk < 0 raw.
   (struct RaftLogImpl (pk i64) (lt i64) (snap LogSnap) (blocks (vec (vec LogChunk))) (cur-block (vec LogChunk)) (tail (list LogEntry)))
   ;; Compacted replicated log indexed from snap-index + 1.
   (type RaftLog RaftLogImpl)
@@ -253,6 +257,11 @@
   ;; Encode chunked pk scalar from snap-index-zero flag (0/1), fu (0..3), tlen (0..31), and count.
   (def- pack-pk ((si0 i64) (fu i64) (tlen i64) (cnt i64)) -> i64
     (fxor (fxshl cnt 9) (fxor (fxshl tlen 3) (fxor (fxshl fu 1) si0))))
+
+  ;; Construct an empty chunked log at an explicit snapshot point.
+  (def- empty-chunked-at ((si i64) (sn LogSnap)) -> RaftLog
+    (let (((eb (vec (vec LogChunk))) (vec)) ((ec (vec LogChunk)) (vec)))
+      (make-raftlogimpl (if (fx= si 0) 1 0) (logsnap-term sn) sn eb ec nil)))
 
   ;; Construct a RaftLog from snapshot metadata, backing pvec, and entry count.
   (def make-raftlog ((si i64) (stm i64) (sdata str) (sps (list i64)) (pv (pvec LogEntry)) (cnt i64)) -> RaftLog
@@ -290,10 +299,68 @@
   (struct VoteReq (term i64) (candidate-id i64) (last-log-index i64) (last-log-term i64))
   ;; RequestVote or PreVote RPC reply.
   (struct VoteResp (term i64) (vote-granted bool))
+  ;; Compact 2-variant AppendReq: ARFast (48B) packs term(0..29)|lid(30..59) + direct seq + singleton entries (pli=e.idx-1); ARFull (80B) holds general args.
+  (data AppendReqImpl
+    (ARFast (tl i64) (seq i64) (entries (list LogEntry)))
+    (ARFull (term i64) (leader-id i64) (prev-log-index i64) (prev-log-term i64) (leader-commit i64) (seq i64) (entries (list LogEntry))))
   ;; AppendEntries RPC arguments with monotonic leader seq for linearizable ReadIndex.
-  (struct AppendReq (term i64) (leader-id i64) (prev-log-index i64) (prev-log-term i64) (leader-commit i64) (seq i64) (entries (list LogEntry)))
+  (type AppendReq AppendReqImpl)
+
+  ;; Normalize AppendReq to ARFull for cold multi-field paths (guards raw ARFast: seq outside [0,2^56) yields term=0 so callers reject).
+  (def appendreq-full ((req AppendReq)) -> AppendReq
+    (match req
+      ((ARFast tl seq es)
+       (let ((tm (fxand tl 1073741823)) (pli (if (pairp es) (fx- (logentryimpl-index (car es)) 1) 0)))
+         (ARFull (if (fx= (fxshr seq 56) 0) tm 0) (fxshr tl 30) pli tm pli seq es)))
+      (_ req)))
+
+  ;; Construct an AppendReq using canonical 48B zero-bias ARFast when a single entry fits steady-state invariants (0<=seq<2^56; equal-safe across wire roundtrips).
+  (def make-appendreq ((term i64) (lid i64) (pli i64) (plt i64) (lc i64) (seq i64) (es (list LogEntry))) -> AppendReq
+    (if (and (pairp es) (null (cdr es)) (fx= plt term) (fx= lc pli) (fx= (logentryimpl-index (car es)) (fx+ pli 1))
+             (fx> term 0) (fx< term 1073741824) (fx> lid 0) (fx< lid 1073741824)
+             (fx> pli 0) (fx= (fxshr seq 56) 0))
+      (ARFast (fxor term (fxshl lid 30)) seq es)
+      (ARFull term lid pli plt lc seq es)))
+  ;; Return leader term of AppendReq req.
+  (def appendreq-term ((req AppendReq)) -> i64 (match req ((ARFast tl _ _) (fxand tl 1073741823)) ((ARFull tm _ _ _ _ _ _) tm)))
+  ;; Return leader ID of AppendReq req.
+  (def appendreq-leader-id ((req AppendReq)) -> i64 (match req ((ARFast tl _ _) (fxshr tl 30)) ((ARFull _ lid _ _ _ _ _) lid)))
+  ;; Return prev-log-index of AppendReq req.
+  (def appendreq-prev-log-index ((req AppendReq)) -> i64 (match req ((ARFast _ _ es) (if (pairp es) (fx- (logentryimpl-index (car es)) 1) 0)) ((ARFull _ _ pli _ _ _ _) pli)))
+  ;; Return prev-log-term of AppendReq req.
+  (def appendreq-prev-log-term ((req AppendReq)) -> i64 (match req ((ARFast tl _ _) (fxand tl 1073741823)) ((ARFull _ _ _ plt _ _ _) plt)))
+  ;; Return leader-commit of AppendReq req.
+  (def appendreq-leader-commit ((req AppendReq)) -> i64 (match req ((ARFast _ _ es) (if (pairp es) (fx- (logentryimpl-index (car es)) 1) 0)) ((ARFull _ _ _ _ lc _ _) lc)))
+  ;; Return monotonic ReadIndex seq of AppendReq req.
+  (def appendreq-seq ((req AppendReq)) -> i64 (match req ((ARFast _ seq _) seq) ((ARFull _ _ _ _ _ seq _) seq)))
+  ;; Return entries list of AppendReq req.
+  (def appendreq-entries ((req AppendReq)) -> (list LogEntry) (match req ((ARFast _ _ es) es) ((ARFull _ _ _ _ _ _ es) es)))
+
+  ;; Compact 2-variant AppendResp: ASFast (40B) packs term(0..25)|mi(26..59) + direct seq when ok=t, ct=ci=0; ASFull (72B) holds general replies.
+  (data AppendRespImpl
+    (ASFast (tm-mi i64) (seq i64))
+    (ASFull (term i64) (success bool) (match-index i64) (conflict-term i64) (conflict-index i64) (seq i64)))
   ;; AppendEntries RPC reply with fast conflict-term/conflict-index backtrack fields.
-  (struct AppendResp (term i64) (success bool) (match-index i64) (conflict-term i64) (conflict-index i64) (seq i64))
+  (type AppendResp AppendRespImpl)
+
+  ;; Construct an AppendResp using canonical 40B zero-bias ASFast for positive conflict-free replies (0<=seq<2^56; equal-safe across wire roundtrips).
+  (def make-appendresp ((term i64) (ok bool) (mi i64) (ct i64) (ci i64) (seq i64)) -> AppendResp
+    (if (and ok (fx= (fxor ct ci) 0) (fx> term 0) (fx< term 67108864)
+             (fx>= mi 0) (fx< mi 17179869184) (fx= (fxshr seq 56) 0))
+      (ASFast (fxor term (fxshl mi 26)) seq)
+      (ASFull term ok mi ct ci seq)))
+  ;; Return responder term of AppendResp resp.
+  (def appendresp-term ((resp AppendResp)) -> i64 (match resp ((ASFast tmi _) (fxand tmi 67108863)) ((ASFull tm _ _ _ _ _) tm)))
+  ;; Return success flag of AppendResp resp.
+  (def appendresp-success ((resp AppendResp)) -> bool (match resp ((ASFast _ _) t) ((ASFull _ ok _ _ _ _) ok)))
+  ;; Return match-index of AppendResp resp.
+  (def appendresp-match-index ((resp AppendResp)) -> i64 (match resp ((ASFast tmi _) (fxshr tmi 26)) ((ASFull _ _ mi _ _ _) mi)))
+  ;; Return conflict-term of AppendResp resp.
+  (def appendresp-conflict-term ((resp AppendResp)) -> i64 (match resp ((ASFast _ _) 0) ((ASFull _ _ _ ct _ _) ct)))
+  ;; Return conflict-index of AppendResp resp.
+  (def appendresp-conflict-index ((resp AppendResp)) -> i64 (match resp ((ASFast _ _) 0) ((ASFull _ _ _ _ ci _) ci)))
+  ;; Return echoed ReadIndex seq of AppendResp resp.
+  (def appendresp-seq ((resp AppendResp)) -> i64 (match resp ((ASFast _ seq) seq) ((ASFull _ _ _ _ _ seq) seq)))
 
   ;; InstallSnapshot RPC arguments for atomic compacted-state transfer.
   (struct InstallSnapReq (term i64) (leader-id i64) (last-included-index i64) (last-included-term i64) (peers (list i64)) (data str))
@@ -442,33 +509,24 @@
         ((fx= ul -18)
          (let ((s0 (fxshl (fx- 31 off) 4)))
            (make-logentryimpl ct idx 0 (sub (logchunk-data ch) s0 (fx+ s0 16)))))
-        ((and (fx> ct 0) (fx>= ul 0))
-         (let ((d (if (fx= ul 0) "" (let ((s0 (fx* off ul))) (sub (logchunk-data ch) s0 (fx+ s0 ul))))))
-           (make-logentryimpl ct idx 0 d)))
+        ((fx>= ul 0)
+         (let ((tm (if (fx> ct 0) ct (_cu/ivec-fx (logchunk-terms ch) off)))
+               (d (if (fx= ul 0) "" (let ((s0 (fx* off ul))) (sub (logchunk-data ch) s0 (fx+ s0 ul))))))
+           (make-logentryimpl tm idx 0 d)))
         (t
          (let* ((tm (if (fx> ct 0) ct (_cu/ivec-fx (logchunk-terms ch) off)))
-                (big (logchunk-big ch)))
-           (if (fx>= ul 0)
-             (let ((d (if (fx= ul 0) "" (let ((s0 (fx* off ul))) (sub (logchunk-data ch) s0 (fx+ s0 ul))))))
-               (make-logentryimpl tm idx 0 d))
-             (let* ((offs (logchunk-offs ch))
-                    (w0 (i32-vec-ref offs off))
-                    (kb (fxand w0 3))
-                    (d (if (fx> (len big) 0)
-                         (vec-ref big off)
-                         (let ((s0 (fxshr w0 2))
-                               (s1 (fxshr (i32-vec-ref offs (fx+ off 1)) 2)))
-                           (if (fx= s0 s1) "" (sub (logchunk-data ch) s0 s1))))))
-               (make-logentryimpl tm idx kb d))))))))
+                (big (logchunk-big ch)) (offs (logchunk-offs ch)) (w0 (i32-vec-ref offs off))
+                (d (if (fx> (len big) 0)
+                     (vec-ref big off)
+                     (let ((s0 (fxshr w0 2)) (s1 (fxshr (i32-vec-ref offs (fx+ off 1)) 2)))
+                       (if (fx= s0 s1) "" (sub (logchunk-data ch) s0 s1))))))
+           (make-logentryimpl tm idx (fxand w0 3) d))))))
 
   ;; Read term at 0-based slot in chunked RaftLog fields (4 args <= 6, zero TLS spill).
   (def- chunked-slot-term ((lg RaftLog) (cnt i64) (bc i64) (slot i64)) -> i64
     (if (fx>= slot bc)
       (let ((tl (raftlogimpl-tail lg)) (ri (fx- (fx- cnt 1) slot)))
-        (cond
-          ((fx= ri 0) (logentryimpl-term (car tl)))
-          ((fx= ri 1) (logentryimpl-term (cadr tl)))
-          (t (logentryimpl-term (nth ri tl)))))
+        (cond ((fx= ri 0) (logentryimpl-term (car tl))) ((fx= ri 1) (logentryimpl-term (cadr tl))) (t (logentryimpl-term (nth ri tl)))))
       (chunk-term (chunk-at-raw (raftlogimpl-blocks lg) (raftlogimpl-cur-block lg) (fxshr slot 5)) (fxand slot 31))))
 
   ;; Read LogEntry at 0-based slot (and 1-based idx) in chunked RaftLog fields (5 args <= 6, zero TLS spill).
@@ -504,13 +562,7 @@
 
   ;; Construct an empty chunked log at snapshot index 0 with the initial peer configuration.
   (def raft-log-empty ((peers (list i64))) -> RaftLog
-    (let (((eb (vec (vec LogChunk))) (vec)) ((ec (vec LogChunk)) (vec)))
-      (make-raftlogimpl 1 0 (make-logsnap 0 0 "" peers (pvec-empty) 0) eb ec nil)))
-
-  ;; Construct an empty chunked log at an explicit snapshot point.
-  (def- empty-chunked-at ((si i64) (sn LogSnap)) -> RaftLog
-    (let (((eb (vec (vec LogChunk))) (vec)) ((ec (vec LogChunk)) (vec)))
-      (make-raftlogimpl (if (fx= si 0) 1 0) (logsnap-term sn) sn eb ec nil)))
+    (empty-chunked-at 0 (make-logsnap 0 0 "" peers (pvec-empty) 0)))
 
   ;; Return the highest log index (equals snap-index when no uncompacted entries exist).
   (def raft-log-last-index ((lg RaftLog)) -> i64
@@ -521,11 +573,8 @@
 
   ;; Return the term of the highest log entry (or snap-term when uncompacted count is 0).
   (def raft-log-last-term ((lg RaftLog)) -> i64
-    (if (fx>= (raftlogimpl-pk lg) 0)
-      (raftlogimpl-lt lg)
-      (let* ((sn (raftlogimpl-snap lg))
-             (pv (logsnap-raw sn))
-             (ec (raw-eff-count pv (logsnap-raw-cnt sn))))
+    (if (fx>= (raftlogimpl-pk lg) 0) (raftlogimpl-lt lg)
+      (let* ((sn (raftlogimpl-snap lg)) (pv (logsnap-raw sn)) (ec (raw-eff-count pv (logsnap-raw-cnt sn))))
         (if (fx= ec 0) (logsnap-term sn) (logentryimpl-term (pvec-ref pv (fx- ec 1)))))))
 
   ;; Return (values snap-index last-index last-term) in a single RaftLog unpack.
@@ -535,9 +584,7 @@
         (let ((si (if (not (fx= (fxand pk 1) 0)) 0 (logsnap-index (raftlogimpl-snap lg))))
               (cnt (fxshr pk 9)))
           (values si (fx+ si cnt) (raftlogimpl-lt lg)))
-        (let* ((sn (raftlogimpl-snap lg))
-               (si (logsnap-index sn))
-               (pv (logsnap-raw sn))
+        (let* ((sn (raftlogimpl-snap lg)) (si (logsnap-index sn)) (pv (logsnap-raw sn))
                (ec (raw-eff-count pv (logsnap-raw-cnt sn))))
           (values si (fx+ si ec) (if (fx= ec 0) (logsnap-term sn) (logentryimpl-term (pvec-ref pv (fx- ec 1)))))))))
 
@@ -546,8 +593,7 @@
     (let ((pk (raftlogimpl-pk lg)))
       (if (fx>= pk 0)
         (let* ((si (if (not (fx= (fxand pk 1) 0)) 0 (logsnap-index (raftlogimpl-snap lg))))
-               (cnt (fxshr pk 9))
-               (d (fx- idx si)))
+               (cnt (fxshr pk 9)) (d (fx- idx si)))
           (cond
             ((fx= idx si) (logsnap-term (raftlogimpl-snap lg)))
             ((or (fx< idx si) (fx<= d 0) (fx> d cnt)) -1)
@@ -559,11 +605,8 @@
                   (chunk-term (chunk-at-raw (raftlogimpl-blocks lg) (raftlogimpl-cur-block lg) (fxshr slot 5)) (fxand slot 31)))
                  ((not (fx= (fxand pk 2) 0)) (raftlogimpl-lt lg))
                  (t (chunked-slot-term lg cnt bc slot)))))))
-        (let* ((sn (raftlogimpl-snap lg))
-               (si (logsnap-index sn))
-               (pv (logsnap-raw sn))
-               (cnt (logsnap-raw-cnt sn))
-               (d (fx- idx si)))
+        (let* ((sn (raftlogimpl-snap lg)) (si (logsnap-index sn)) (pv (logsnap-raw sn))
+               (cnt (logsnap-raw-cnt sn)) (d (fx- idx si)))
           (cond
             ((fx= idx si) (logsnap-term sn))
             ((or (fx< idx si) (fx<= d 0) (fx> d cnt) (fx> d (pvec-len pv))) -1)
@@ -575,13 +618,10 @@
       (if (fx>= pk 0)
         (let* ((si (if (not (fx= (fxand pk 1) 0)) 0 (logsnap-index (raftlogimpl-snap lg))))
                (cnt (fxshr pk 9)) (d (fx- idx si)))
-          (if (or (fx<= idx si) (fx<= d 0) (fx> d cnt))
-            nil
+          (if (or (fx<= idx si) (fx<= d 0) (fx> d cnt)) nil
             (chunked-slot-entry lg cnt (fx- cnt (fxand (fxshr pk 3) 63)) (fx- d 1) idx)))
         (let* ((sn (raftlogimpl-snap lg)) (si (logsnap-index sn)) (pv (logsnap-raw sn)) (d (fx- idx si)))
-          (if (or (fx<= idx si) (fx<= d 0) (fx> d (logsnap-raw-cnt sn)) (fx> d (pvec-len pv)))
-            nil
-            (pvec-ref pv (fx- d 1)))))))
+          (if (or (fx<= idx si) (fx<= d 0) (fx> d (logsnap-raw-cnt sn)) (fx> d (pvec-len pv))) nil (pvec-ref pv (fx- d 1)))))))
 
   ;; Direct bounds-checked LogEntry lookup at 1-based idx (errors if compacted or out of range).
   (def raft-log-entry-at ((lg RaftLog) (idx i64)) -> LogEntry
@@ -590,8 +630,7 @@
 
   ;; O(1) lookup of an uncompacted log entry, returning None if compacted or out of bounds.
   (def raft-log-entry ((lg RaftLog) (idx i64)) -> (r/Option LogEntry)
-    (let ((e (log-entry-opt lg idx)))
-      (if (null e) (r/None) (r/Some e))))
+    (let ((e (log-entry-opt lg idx))) (if (null e) (r/None) (r/Some e))))
 
   ;; Single-pass reverse + contiguity check + columnar uniformity probe over 32 reversed entries.
   ;; Returns (values fwd total-bytes const-term uniform-len); total-bytes == -1 on non-contiguous index.
@@ -609,7 +648,7 @@
                  (ulen2 (if (and (fx>= ulen 0) (fx= dl ulen) (fx= (logentryimpl-kind-b e) 0)) ulen -1)))
             (scan-rev-chunk (cdr xs) (fx- exp 1) (fx+ tot dl) ctm2 ulen2 (cons e fwd)))))))
 
-  ;; Pack 32 uniform 16-byte EntryNormal payloads inline via 2x u56 + u16 (1 bounds check, 3 pushes, zero C-ABI call).
+  ;; Pack 32 uniform 16-byte EntryNormal payloads inline via 2x u56 + u16 (zero BigInt boxing, compact code).
   (def- pack-u16-loop ((es (list LogEntry)) (sb !strbuf)) -> str
     (if (null es)
       (strbuf-to-str sb)
@@ -623,30 +662,17 @@
   (def- pack-ustr-loop ((es (list LogEntry)) (sb !strbuf)) -> str
     (if (null es) (strbuf-to-str sb) (pack-ustr-loop (cdr es) (strbuf-push-str! sb (logentryimpl-data (car es))))))
 
-  ;; Pack 32 mixed-term/kind/length entries (total payload <= 32 MiB) into parallel affine vectors + strbuf.
-  (def- pack-mixed-loop ((es (list LogEntry)) (i i64) (off i64) (ctm i64) (terms !i64-vec)
-                         (offs !i32-vec) (sb !strbuf)) -> LogChunk
+  ;; Pack 32 mixed or oversized (>32 MiB when big? is true) entries into parallel affine vectors + strbuf/big vec.
+  (def- pack-mixed-loop ((es (list LogEntry)) (i i64) (off i64) (ctm i64) (big? bool) (terms !i64-vec)
+                         (offs !i32-vec) (sb !strbuf) (big (!vec str))) -> LogChunk
     (if (null es)
-      (let (((eb (vec str)) (vec)))
-        (make-logchunk ctm -1 terms (i32-vec-set offs 32 (fxshl off 2)) (strbuf-to-str sb) eb))
-      (let* ((e (car es))
-             (d (logentryimpl-data e))
-             (dl (len d))
-             (kb (logentryimpl-kind-b e)))
-        (pack-mixed-loop (cdr es) (fx+ i 1) (fx+ off dl) ctm
+      (make-logchunk ctm -1 terms (if big? offs (i32-vec-set offs 32 (fxshl off 2))) (if big? "" (strbuf-to-str sb)) big)
+      (let* ((e (car es)) (d (logentryimpl-data e)) (dl (len d)) (kb (logentryimpl-kind-b e)))
+        (pack-mixed-loop (cdr es) (fx+ i 1) (if big? 0 (fx+ off dl)) ctm big?
           (if (fx> ctm 0) terms (i64-vec-set terms i (logentryimpl-term e)))
-          (i32-vec-set offs i (fxor (fxshl off 2) kb))
-          (if (fx= dl 0) sb (strbuf-push-str! sb d))))))
-
-  ;; Pack 32 oversized entries (total payload > 32 MiB) keeping payload strings in big vec.
-  (def- pack-big-loop ((es (list LogEntry)) (i i64) (ctm i64) (terms !i64-vec) (offs !i32-vec) (big (!vec str))) -> LogChunk
-    (if (null es)
-      (make-logchunk ctm -1 terms offs "" big)
-      (let ((e (car es)))
-        (pack-big-loop (cdr es) (fx+ i 1) ctm
-          (if (fx> ctm 0) terms (i64-vec-set terms i (logentryimpl-term e)))
-          (i32-vec-set offs i (logentryimpl-kind-b e))
-          (vec-set big i (logentryimpl-data e))))))
+          (i32-vec-set offs i (if big? kb (fxor (fxshl off 2) kb)))
+          (if (or big? (fx= dl 0)) sb (strbuf-push-str! sb d))
+          (if big? (vec-set big i d) big)))))
 
   ;; Copy elements [i..n) of src into dst using affine in-place writes.
   (def- copy-blocks-loop ((src (vec (vec LogChunk))) (i i64) (n i64) (dst (!vec (vec LogChunk)))) -> (vec (vec LogChunk))
@@ -669,11 +695,12 @@
              (d (if (fx= ulen 0) "" (pack-ustr-loop fwd (strbuf-new tot)))))
          (make-logchunk ctm ulen (i64-vec-make 0 0) (i32-vec-make 0 0) d eb)))
       ((fx<= tot 33554432)
-       (pack-mixed-loop fwd 0 0 ctm (if (fx> ctm 0) (i64-vec-make 0 0) (i64-vec-make 32 0))
-                        (i32-vec-make 33 0) (strbuf-new tot)))
+       (let (((eb (!vec str)) (vec)))
+         (pack-mixed-loop fwd 0 0 ctm nil (if (fx> ctm 0) (i64-vec-make 0 0) (i64-vec-make 32 0))
+                          (i32-vec-make 33 0) (strbuf-new tot) eb)))
       (t
-       (pack-big-loop fwd 0 ctm (if (fx> ctm 0) (i64-vec-make 0 0) (i64-vec-make 32 0))
-                      (i32-vec-make 32 0) (vec-make 32 "")))))
+       (pack-mixed-loop fwd 0 0 ctm t (if (fx> ctm 0) (i64-vec-make 0 0) (i64-vec-make 32 0))
+                        (i32-vec-make 32 0) (strbuf-new 0) (vec-make 32 "")))))
 
   ;; Commit a newly built LogChunk into the 2-level 32-chunk block spine and reset tail + fu=0.
   (def- push-chunk-spine ((si0 i64) (sn LogSnap) (cnt i64) (bc i64) (blocks (vec (vec LogChunk)))
@@ -682,175 +709,114 @@
            (cb1 (if (fx= ib 0) (vec-make 32 ch) (vec-set cb ib ch)))
            (pk2 (fxor (fxshl (fx+ cnt 1) 9) si0)))
       (if (fx= ib 31)
-        (let (((ec (vec LogChunk)) (vec)))
-          (make-raftlogimpl pk2 last-tm sn (append-block blocks cb1) ec nil))
+        (let (((ec (vec LogChunk)) (vec))) (make-raftlogimpl pk2 last-tm sn (append-block blocks cb1) ec nil))
         (make-raftlogimpl pk2 last-tm sn blocks cb1 nil))))
 
   ;; Flush a full 32-entry reversed tail into a LogChunk (zero-scan pointer-free fast path when fu==1; raw fallback on gaps).
   (def- flush-tail-chunk ((lg RaftLog) (si0 i64) (sn LogSnap) (cnt i64) (bc i64) (fu i64)
-                          (blocks (vec (vec LogChunk))) (cb (vec LogChunk)) (rev32 (list LogEntry))
-                          (last-tm i64)) -> RaftLog
+                          (blocks (vec (vec LogChunk))) (cb (vec LogChunk)) (rev32 (list LogEntry)) (last-tm i64)) -> RaftLog
     (if (and (fx= fu 1) (fx> last-tm 0))
-      (let (((eb (vec str)) (vec))
-            (d (pack-u16-loop rev32 (strbuf-new 513))))
-        (push-chunk-spine si0 sn cnt bc blocks cb
-                          (make-logchunk last-tm -18 (i64-vec-make 0 0) (i32-vec-make 0 0) d eb)
-                          last-tm))
-      (let* ((e0 (car rev32))
-             (t0 (logentryimpl-term e0))
+      (let (((eb (vec str)) (vec)) (d (pack-u16-loop rev32 (strbuf-new 513))))
+        (push-chunk-spine si0 sn cnt bc blocks cb (make-logchunk last-tm -18 (i64-vec-make 0 0) (i32-vec-make 0 0) d eb) last-tm))
+      (let* ((e0 (car rev32)) (t0 (logentryimpl-term e0))
              (u0 (if (fx= (logentryimpl-kind-b e0) 0) (len (logentryimpl-data e0)) -1))
              (si (if (not (fx= si0 0)) 0 (logsnap-index sn))))
         (bind ((fwd (list LogEntry)) (tot i64) (ctm i64) (ulen i64))
           (scan-rev-chunk rev32 (fx+ si (fx+ bc 32)) 0 (if (fx> t0 0) t0 0) u0 nil)
           (if (fx< tot 0)
-            (let (((eb (vec (vec LogChunk))) (vec))
-                  ((ec (vec LogChunk)) (vec))
-                  (pv0 (raftlog-entries lg)))
-              (make-raftlogimpl -1 last-tm
-                (make-logsnap si (logsnap-term sn) (logsnap-data sn) (logsnap-peers sn) (pvec-push pv0 e0) (fx+ cnt 1))
-                eb ec nil))
+            (let (((eb (vec (vec LogChunk))) (vec)) ((ec (vec LogChunk)) (vec)) (pv0 (raftlog-entries lg)))
+              (make-raftlogimpl -1 last-tm (make-logsnap si (logsnap-term sn) (logsnap-data sn) (logsnap-peers sn) (pvec-push pv0 e0) (fx+ cnt 1)) eb ec nil))
             (push-chunk-spine si0 sn cnt bc blocks cb (build-log-chunk fwd tot ctm ulen) last-tm))))))
-
-  ;; Cold raw-pvec append path split out of raft-log-append-one to keep hot chunked append compact.
-  (def- append-one-raw ((lg RaftLog) (e LogEntry) (tm i64)) -> RaftLog
-    (let* ((sn (raftlogimpl-snap lg)) (pv (logsnap-raw sn)) (ec (raw-eff-count pv (logsnap-raw-cnt sn)))
-           (pv2 (if (fx< ec (pvec-len pv)) (pvec-set pv ec e) (pvec-push pv e))))
-      (make-raftlogimpl -1 tm
-        (make-logsnap (logsnap-index sn) (logsnap-term sn) (logsnap-data sn) (logsnap-peers sn) pv2 (fx+ ec 1))
-        (raftlogimpl-blocks lg) (raftlogimpl-cur-block lg) nil)))
 
   ;; Cold fallback for raft-log-append-one (si>0, tlen==0/31, fu transition, or raw external pvec).
   (def- append-one-cold ((lg RaftLog) (e LogEntry) (tm i64)) -> RaftLog
-    (let ((pk (raftlogimpl-pk lg)))
+    (let ((pk (raftlogimpl-pk lg)) (sn (raftlogimpl-snap lg))
+          (blks (raftlogimpl-blocks lg)) (cb (raftlogimpl-cur-block lg)))
       (if (fx>= pk 0)
-        (let* ((si0 (fxand pk 1)) (cnt (fxshr pk 9)) (sn (raftlogimpl-snap lg))
+        (let* ((si0 (fxand pk 1)) (cnt (fxshr pk 9))
                (si (if (not (fx= si0 0)) 0 (logsnap-index sn)))
                (tlen (fxand (fxshr pk 3) 63)) (fu (fxand (fxshr pk 1) 3))
                (same-tm? (or (fx= fu 0) (and (not (fx= (fxand pk 2) 0)) (fx= tm (raftlogimpl-lt lg)))))
                (fu2 (cond ((and (fx= (logentryimpl-index e) (fx+ si (fx+ cnt 1)))
                                 (fx= (len (logentryimpl-data e)) 16) (fx= (logentryimpl-kind-b e) 0)
                                 (or (fx= fu 0) (and (fx= fu 1) (fx= tm (raftlogimpl-lt lg))))) 1)
-                          (same-tm? 3)
-                          (t 2)))
-               (blks (raftlogimpl-blocks lg)) (cb (raftlogimpl-cur-block lg)) (tl (raftlogimpl-tail lg)))
+                          (same-tm? 3) (t 2)))
+               (tl (raftlogimpl-tail lg)))
           (if (fx< tlen 31)
             (make-raftlogimpl (fxor (fxand (fx+ pk 520) -7) (fxshl fu2 1)) tm sn blks cb (cons e tl))
             (flush-tail-chunk lg si0 sn cnt (fx- cnt 31) fu2 blks cb (cons e tl) tm)))
-        (append-one-raw lg e tm))))
+        (let* ((pv (logsnap-raw sn)) (ec (raw-eff-count pv (logsnap-raw-cnt sn)))
+               (pv2 (if (fx< ec (pvec-len pv)) (pvec-set pv ec e) (pvec-push pv e))))
+          (make-raftlogimpl -1 tm (make-logsnap (logsnap-index sn) (logsnap-term sn) (logsnap-data sn) (logsnap-peers sn) pv2 (fx+ ec 1))
+                            blks cb nil)))))
 
-  ;; Append one entry to the log; leaf-fast (fx+ pk 520) on steady-state fu==3/fu==2 tail appends (any snap-index).
+  ;; Append one entry to the log; leaf-fast (fx+ pk 520) on steady-state fu==1(16B)/fu==3/fu==2 tail appends.
   (def raft-log-append-one ((lg RaftLog) (e LogEntry)) -> RaftLog
     (let ((pk (raftlogimpl-pk lg)) (tm (logentryimpl-term e)))
       (if (and (fx>= pk 0) (fx< (fxand (fxshr pk 3) 63) 31))
-        (let ((fu-b (fxand pk 6)))
-          (if (or (and (fx= fu-b 6) (fx= tm (raftlogimpl-lt lg))) (fx= fu-b 4))
+        (let ((fu-b (fxand pk 6)) (lt (raftlogimpl-lt lg)))
+          (if (or (fx= fu-b 4)
+                  (and (fx= tm lt)
+                       (or (fx= fu-b 6)
+                           (and (fx= (fxand pk 7) 3) (fx= (logentryimpl-index e) (fx+ (fxshr pk 9) 1))
+                                (fx= (logentryimpl-kind-b e) 0) (fx= (len (logentryimpl-data e)) 16)))))
             (make-raftlogimpl (fx+ pk 520) tm (raftlogimpl-snap lg) (raftlogimpl-blocks lg)
                               (raftlogimpl-cur-block lg) (cons e (raftlogimpl-tail lg)))
             (append-one-cold lg e tm)))
         (append-one-cold lg e tm))))
 
-  ;; Cold fallback for raft-log-propose-one (fu!=1/3/2, si>0, tail flush on tlen==31, or raw external pvec).
-  (def- propose-one-cold ((lg RaftLog) (term i64) (data str)) -> (values RaftLog LogEntry i64 i64)
+  ;; Leader propose helper: steady-state 31/32 single-add fast path (supports both snap-index==0 and snap-index>0) + fallback.
+  (def raft-log-propose-one ((lg RaftLog) (term i64) (data str)) -> (values RaftLog LogEntry i64 i64)
     (let ((pk (raftlogimpl-pk lg)))
-      (if (fx>= pk 0)
-        (let* ((si0 (fxand pk 1)) (cnt (fxshr pk 9)) (sn (raftlogimpl-snap lg))
-               (si (if (not (fx= si0 0)) 0 (logsnap-index sn))) (old-last (fx+ si cnt))
-               (lt (raftlogimpl-lt lg)) (e (make-logentryimpl term (fx+ old-last 1) 0 data))
-               (fu (fxand (fxshr pk 1) 3)) (tlen (fxand (fxshr pk 3) 63))
-               (same-tm? (or (fx= fu 0) (and (not (fx= (fxand pk 2) 0)) (fx= term lt))))
-               (fu2 (cond ((and (fx= (len data) 16) (or (fx= fu 0) (and (fx= fu 1) (fx= term lt)))) 1)
-                          (same-tm? 3)
-                          (t 2)))
-               (blks (raftlogimpl-blocks lg)) (cb (raftlogimpl-cur-block lg)) (tl (raftlogimpl-tail lg)))
-          (values (if (fx< tlen 31)
-                    (make-raftlogimpl (fxor (fxand (fx+ pk 520) -7) (fxshl fu2 1)) term sn blks cb (cons e tl))
-                    (flush-tail-chunk lg si0 sn cnt (fx- cnt 31) fu2 blks cb (cons e tl) term))
+      (if (and (fx>= pk 0) (fx< (fxand (fxshr pk 3) 63) 31)
+               (let ((fu-b (fxand pk 6)) (lt (raftlogimpl-lt lg)))
+                 (or (and (fx= fu-b 2) (fx= lt term) (fx= (len data) 16)) (and (fx= fu-b 6) (fx= lt term)) (fx= fu-b 4))))
+        (let* ((sn (raftlogimpl-snap lg))
+               (old-last (if (not (fx= (fxand pk 1) 0)) (fxshr pk 9) (fx+ (logsnap-index sn) (fxshr pk 9))))
+               (lt (raftlogimpl-lt lg)) (e (make-logentryimpl term (fx+ old-last 1) 0 data)))
+          (values (make-raftlogimpl (fx+ pk 520) term sn (raftlogimpl-blocks lg)
+                                    (raftlogimpl-cur-block lg) (cons e (raftlogimpl-tail lg)))
                   e old-last lt))
         (bind ((_si i64) (old-last i64) (old-term i64)) (raft-log-tail-meta lg)
           (let ((e (make-logentryimpl term (fx+ old-last 1) 0 data)))
-            (values (append-one-raw lg e term) e old-last old-term))))))
-
-  ;; Leaf-fast leader propose helper: steady-state single-add fast path for fu==1 (16B), fu==3 (const-term), and fu==2 (mixed).
-  (def raft-log-propose-one ((lg RaftLog) (term i64) (data str)) -> (values RaftLog LogEntry i64 i64)
-    (let ((pk (raftlogimpl-pk lg)))
-      (if (and (fx>= pk 0) (fx< (fxand (fxshr pk 3) 63) 31))
-        (let ((tag (fxand pk 7)) (lt (raftlogimpl-lt lg)))
-          (if (or (and (fx= tag 3) (fx= lt term) (fx= (len data) 16))
-                  (and (fx= tag 7) (fx= lt term))
-                  (fx= tag 5))
-            (let* ((old-last (fxshr pk 9)) (sn (raftlogimpl-snap lg)) (blks (raftlogimpl-blocks lg))
-                   (cb (raftlogimpl-cur-block lg)) (tl (raftlogimpl-tail lg))
-                   (e (make-logentryimpl term (fx+ old-last 1) 0 data)))
-              (values (make-raftlogimpl (fx+ pk 520) term sn blks cb (cons e tl)) e old-last lt))
-            (propose-one-cold lg term data)))
-        (propose-one-cold lg term data))))
+            (values (raft-log-append-one lg e) e old-last old-term))))))
 
   ;; Sentinel miss return for raft-log-try-append-rpc (cold path only).
   (def- try-append-rpc-miss ((lg RaftLog)) -> (values RaftLog i64 LogEntry RaftRpc)
-    (values lg -1 (make-logentryimpl 0 0 2 "") (make-raftrpc 0 0 (BodyAppendResp (make-appendresp 0 nil 0 0 0 0)))))
+    (values lg -1 (make-logentryimpl 0 0 2 "") (make-raftrpc 0 0 (BodyAppendResp (ASFull 0 nil 0 0 0 0)))))
 
-  ;; Pre-validated flush / empty-tail / fu-transition helper for raft-log-try-append-rpc (delegates append to raft-log-append-one).
-  ;; Returns res = last-i+1 (> 0) when a commit occurred, 0 when no commit occurred (dc: 0->1).
-  (def- try-append-rpc-flush-ok ((lg RaftLog) (e LogEntry) (rterm i64) (seq i64) (hp i64) (cflag i64))
-    -> (values RaftLog i64 LogEntry RaftRpc)
-    (let* ((pk (raftlogimpl-pk lg)) (last-i (fxshr pk 9)) (last-new (fx+ last-i 1))
-           (lg2 (raft-log-append-one lg e))
-           (dc1? (not (fx= (fxand hp 288230376151711744) 0)))
-           (tl (raftlogimpl-tail lg))
-           (ce (cond ((not dc1?) e) ((pairp tl) (car tl))
-                     (t (chunk-entry (chunk-at-raw (raftlogimpl-blocks lg) (raftlogimpl-cur-block lg)
-                                                   (fxshr (fx- last-i 1) 5)) (fxand (fx- last-i 1) 31) last-i)))))
-      (values lg2 (if (fx> cflag 0) last-new 0) ce
-              (make-raftrpc (fxand (fxshr hp 8) 4095) (fxand (fxshr hp 20) 4095)
-                (BodyAppendResp (make-appendresp rterm t last-new 0 0 seq))))))
-
-  ;; General single-entry follower AppendReq fast path (dc==0 empty/caught-up log, plt<rterm, etm<rterm, EntryNoop).
-  (def- try-append-rpc-gen ((lg RaftLog) (req AppendReq) (rterm i64) (hp i64)) -> (values RaftLog i64 LogEntry RaftRpc)
-    (let ((pk (raftlogimpl-pk lg)) (es (appendreq-entries req)) (lid (fxand (fxshr hp 20) 4095)))
-      (if (and (fx>= pk 0) (not (fx= (fxand pk 1) 0)) (pairp es) (null (cdr es)) (fx> rterm 0) (fx> lid 0))
-        (let* ((last-i (fxshr pk 9)) (last-new (fx+ last-i 1)) (lt (raftlogimpl-lt lg))
-               (e (car es)) (dl (len (logentryimpl-data e))) (kb (logentryimpl-kind-b e))
-               (etm (logentryimpl-term e)) (plt (appendreq-prev-log-term req))
-               (lc (appendreq-leader-commit req)) (seq (appendreq-seq req)))
-          (if (and (fx= (appendreq-term req) rterm) (fx= (appendreq-leader-id req) lid)
-                   (fx= (appendreq-prev-log-index req) last-i) (fx= plt lt)
-                   (if (fx= last-i 0) (fx= plt 0) (fx> plt 0)) (fx<= plt rterm)
-                   (fx= (logentryimpl-index e) last-new) (fx> etm 0) (fx>= etm plt) (fx<= etm rterm)
-                   (or (fx= kb 0) (fx= kb 2)) (fx<= dl (fxand (fxshr hp 44) 4095))
-                   (fx= (fxshr (fxor (fxor (fxor (fxor rterm last-new) plt) lc) seq) 56) 0))
-            (let* ((dc1? (not (fx= (fxand hp 288230376151711744) 0)))
-                   (cflag (cond ((and dc1? (fx>= last-i 1) (fx= lc last-i)) 1)
-                                ((and (not dc1?) (fx<= lc last-i)) 0)
-                                ((and (not dc1?) (fx>= lc last-new)) 1) (t -1))))
-              (if (fx< cflag 0) (try-append-rpc-miss lg) (try-append-rpc-flush-ok lg e rterm seq hp cflag)))
-            (try-append-rpc-miss lg)))
-        (try-append-rpc-miss lg))))
-
-  ;; Ultra-lean 4-arg leaf steady-state follower AppendReq validator + log append + reply builder (left-associative zero-spill).
+  ;; Single-entry follower AppendReq fast helper (supports both snap-index==0 and snap-index>0; compact appendreq-full unpack).
   (def raft-log-try-append-rpc ((lg RaftLog) (req AppendReq) (rterm i64) (hp i64))
     -> (values RaftLog i64 LogEntry RaftRpc)
-    (let ((pk (raftlogimpl-pk lg)) (es (appendreq-entries req)) (lid (fxand (fxshr hp 20) 4095)))
-      (if (and (fx>= pk 0) (not (fx= (fxand pk 1) 0)) (not (fx= (fxand hp 288230376151711744) 0))
-               (pairp es) (null (cdr es)) (fx= (raftlogimpl-lt lg) rterm) (fx> rterm 0) (fx> lid 0))
-        (let* ((last-i (fxshr pk 9)) (last-new (fx+ last-i 1)) (e (car es))
-               (dl (len (logentryimpl-data e))) (seq (appendreq-seq req))
-               (chk (fxor (fxor (fxor (fxxor (appendreq-term req) rterm) (fxxor (appendreq-leader-id req) lid))
-                                (fxor (fxxor (appendreq-prev-log-index req) last-i) (fxxor (appendreq-prev-log-term req) rterm)))
-                          (fxor (fxor (fxxor (appendreq-leader-commit req) last-i) (fxxor (logentryimpl-term e) rterm))
-                                (fxor (fxxor (logentryimpl-index e) last-new)
-                                      (fxor (logentryimpl-kind-b e) (fxshr (fxor (fxor rterm last-new) seq) 56)))))))
-          (if (and (fx= chk 0) (fx>= last-i 1) (fx<= dl (fxand (fxshr hp 44) 4095)))
-            (let ((tl (raftlogimpl-tail lg)) (tag (fxand pk 7)))
-              (if (and (fx< (fxand (fxshr pk 3) 63) 31) (pairp tl)
-                       (if (fx= tag 3) (fx= dl 16) (or (fx= tag 7) (fx= tag 5))))
-                (let ((sn (raftlogimpl-snap lg)) (blks (raftlogimpl-blocks lg))
-                      (cb (raftlogimpl-cur-block lg)) (ce (car tl)) (self (fxand (fxshr hp 8) 4095)))
-                  (values (make-raftlogimpl (fx+ pk 520) rterm sn blks cb (cons e tl))
-                          last-new ce
-                          (make-raftrpc self lid (BodyAppendResp (make-appendresp rterm t last-new 0 0 seq)))))
-                (try-append-rpc-flush-ok lg e rterm seq hp 1)))
-            (try-append-rpc-gen lg req rterm hp)))
-        (try-append-rpc-gen lg req rterm hp))))
+    (match (appendreq-full req)
+      ((ARFull tm rlid pli plt lc seq es)
+       (let* ((pk (raftlogimpl-pk lg)) (lid (fxand (fxshr hp 20) 4095))
+              (sn (raftlogimpl-snap lg))
+              (last-i (if (not (fx= (fxand pk 1) 0)) (fxshr pk 9) (fx+ (logsnap-index sn) (fxshr pk 9))))
+              (last-new (fx+ last-i 1))
+              (ok1 (and (fx>= pk 0) (pairp es) (null (cdr es)) (fx> rterm 0) (fx> lid 0))))
+         (if ok1
+           (let* ((lt (raftlogimpl-lt lg)) (e (car es)) (dl (len (logentryimpl-data e)))
+                  (kb (logentryimpl-kind-b e)) (etm (logentryimpl-term e))
+                  (dc1? (not (fx= (fxand hp 288230376151711744) 0)))
+                  (cflag (if (and (fx= tm rterm) (fx= rlid lid) (fx= pli last-i) (fx= plt lt)
+                                  (if (fx= last-i 0) (fx= plt 0) (fx> plt 0)) (fx<= plt rterm)
+                                  (fx= (logentryimpl-index e) last-new) (fx> etm 0) (fx>= etm plt) (fx<= etm rterm)
+                                  (or (fx= kb 0) (fx= kb 2)) (fx<= dl (fxand (fxshr hp 44) 4095))
+                                  (fx= (fxshr (fxor (fxor (fxor (fxor rterm last-new) plt) lc) seq) 56) 0))
+                           (cond ((and dc1? (fx> (fxshr pk 9) 0) (fx= lc last-i)) 1)
+                                 ((and (not dc1?) (fx<= lc last-i)) 0)
+                                 ((and (not dc1?) (fx>= lc last-new)) 1) (t -1))
+                           -1)))
+             (if (fx>= cflag 0)
+               (let* ((tl (raftlogimpl-tail lg))
+                      (ce (cond ((not dc1?) e) ((pairp tl) (car tl)) (t (raft-log-entry-at lg last-i)))))
+                 (values (raft-log-append-one lg e) (if (fx> cflag 0) last-new 0) ce
+                         (make-raftrpc (fxand (fxshr hp 8) 4095) lid
+                           (BodyAppendResp (make-appendresp rterm t last-new 0 0 seq)))))
+               (try-append-rpc-miss lg)))
+           (try-append-rpc-miss lg))))
+      (_ (try-append-rpc-miss lg))))
 
   ;; Public compatibility wrapper for follower single-entry AppendReq fast path (returns ci < 0 on any miss).
   (def raft-log-try-append-one ((lg RaftLog) (req AppendReq) (rterm i64) (lid i64) (old-ci i64) (max-eb i64))
@@ -859,13 +825,13 @@
       (if (and (fx> lid 0) (fx< lid 4096) (fx>= old-ci 0) (or (fx= dc 0) (fx= dc 1)) (fx>= max-eb 0))
         (let* ((eb (if (fx> max-eb 4095) 4095 max-eb))
                (hp (fxor (if (fx= dc 1) 288230376151711744 0) (fxor (fxshl lid 20) (fxshl eb 44)))))
-          (bind ((lg2 RaftLog) (res i64) (ce LogEntry) (_rpc RaftRpc))
+          (bind ((lg2 RaftLog) (res i64) (ce LogEntry) (rpc RaftRpc))
             (raft-log-try-append-rpc lg req rterm hp)
             (if (fx< res 0)
-              (values lg -1 ce nil (make-appendresp 0 nil 0 0 0 0))
+              (values lg -1 ce nil (ASFull 0 nil 0 0 0 0))
               (values lg2 (if (fx> res 0) (fx+ old-ci 1) old-ci) ce (appendreq-entries req)
-                      (make-appendresp rterm t (fx+ last-i 1) 0 0 (appendreq-seq req))))))
-        (values lg -1 (make-logentryimpl 0 0 2 "") nil (make-appendresp 0 nil 0 0 0 0)))))
+                      (match (raftrpc-body rpc) ((BodyAppendResp ar) ar) (_ (ASFull 0 nil 0 0 0 0)))))))
+        (values lg -1 (make-logentryimpl 0 0 2 "") nil (ASFull 0 nil 0 0 0 0)))))
 
   ;; Cold fallback for raft-log-commit-last delegating directly to zero-alloc log-entry-opt.
   (def- commit-last-cold ((lg RaftLog) (idx i64) (term i64)) -> (? LogEntry)
@@ -965,18 +931,18 @@
                         (t (chunk-term (chunk-at-raw blks2 cb2 (fxshr (fx- keep 1) 5)) (fxand (fx- keep 1) 31))))))
         (make-raftlogimpl (pack-pk si0 (if (null tl2) 0 2) rem keep) lt2 sn blks2 cb2 tl2))))
 
-  ;; Cold raw-pvec truncate path split out of raft-log-truncate-from to keep Wasm32 code compact.
+  ;; Cold raw-pvec truncate path split out of raft-log-truncate-from (wraparound-safe 61-bit bounds; single empty-chunked-at site).
   (def- truncate-raw ((lg RaftLog) (sn LogSnap) (from-idx i64)) -> RaftLog
     (let* ((si (logsnap-index sn)) (pv (logsnap-raw sn)) (ec (raw-eff-count pv (logsnap-raw-cnt sn))))
-      (if (fx<= from-idx si)
-        (if (fx= ec 0) lg (make-raftlog si (logsnap-term sn) (logsnap-data sn) (logsnap-peers sn) (pvec-empty) 0))
+      (if (or (fx<= from-idx si) (fx= (fx- from-idx si) 1))
+        (if (fx= ec 0) lg (empty-chunked-at si (make-logsnap si (logsnap-term sn) (logsnap-data sn) (logsnap-peers sn) (pvec-empty) 0)))
         (let ((d (fx- from-idx si)))
-          (cond
-            ((fx= d 1) (if (fx= ec 0) lg (make-raftlog si (logsnap-term sn) (logsnap-data sn) (logsnap-peers sn) (pvec-empty) 0)))
-            ((or (fx<= d 0) (fx> d ec)) lg)
-            (t (let* ((keep (fx- d 1)) (pv2 (if (fx> (fx- (pvec-len pv) keep) 256) (copy-pvec-range pv 0 keep (pvec-empty)) pv)))
-                 (make-raftlogimpl -1 (logsnap-term sn) (make-logsnap si (logsnap-term sn) (logsnap-data sn) (logsnap-peers sn) pv2 keep)
-                   (raftlogimpl-blocks lg) (raftlogimpl-cur-block lg) nil))))))))
+          (if (or (fx<= d 0) (fx> d ec)) lg
+            (let* ((keep (fx- d 1))
+                   (pv2 (if (fx> (fx- (pvec-len pv) keep) 256) (copy-pvec-range pv 0 keep (pvec-empty)) pv)))
+              (make-raftlogimpl -1 (logsnap-term sn)
+                (make-logsnap si (logsnap-term sn) (logsnap-data sn) (logsnap-peers sn) pv2 keep)
+                (raftlogimpl-blocks lg) (raftlogimpl-cur-block lg) nil)))))))
 
   ;; Truncate all entries with index >= from-idx, reclaiming truncated chunks immediately.
   (def raft-log-truncate-from ((lg RaftLog) (from-idx i64)) -> RaftLog
@@ -1014,34 +980,25 @@
   (def raft-log-find-last-term ((lg RaftLog) (target-term i64)) -> i64
     (last-term-scan lg (raftlog-snap-index lg) (raftlog-snap-term lg) (fx- (log-eff-count lg) 1) target-term))
 
-  ;; Decode and apply one EntryConfChange payload string onto peers.
-  (def- apply-one-conf ((data str) (peers (list i64)) (max-p i64)) -> (r/Result (list i64) str)
-    (match (raft-decode-conf-change data)
-      ((r/Err err) (r/Err err))
-      ((r/Ok cc) (raft-apply-conf-change peers cc max-p))))
-
-  ;; Replay EntryConfChange records from slot i up to end (O(1) skip per all-Normal 32-entry chunk, O(1) <=31 tail).
-  (def- replay-conf-loop ((lg RaftLog) (si1 i64) (bc i64) (i i64) (end i64) (peers (list i64)) (max-p i64))
-    -> (r/Result (list i64) str)
+  ;; Replay EntryConfChange records from slot i up to end (O(1) skip per all-Normal 32-entry chunk; inlines decode+apply).
+  (def- replay-conf-loop ((lg RaftLog) (si1 i64) (bc i64) (i i64) (end i64) (peers (list i64)) (max-p i64)) -> (r/Result (list i64) str)
     (cond
       ((fx>= i end) (r/Ok peers))
-      ((fx< i bc)
-       (let ((ch (chunk-at-raw (raftlogimpl-blocks lg) (raftlogimpl-cur-block lg) (fxshr i 5))))
-         (if (not (fx= (logchunk-uniform-len ch) -1))
-           (replay-conf-loop lg si1 bc (fx+ (fxand i -32) 32) end peers max-p)
-           (let ((off (fxand i 31)))
-             (if (not (fx= (fxand (i32-vec-ref (logchunk-offs ch) off) 3) 1))
-               (replay-conf-loop lg si1 bc (fx+ i 1) end peers max-p)
-               (match (apply-one-conf (logentryimpl-data (chunk-entry ch off (fx+ si1 i))) peers max-p)
-                 ((r/Err err) (r/Err err))
-                 ((r/Ok peers2) (replay-conf-loop lg si1 bc (fx+ i 1) end peers2 max-p))))))))
+      ((and (fx< i bc) (not (fx= (logchunk-uniform-len (chunk-at-raw (raftlogimpl-blocks lg) (raftlogimpl-cur-block lg) (fxshr i 5))) -1)))
+       (replay-conf-loop lg si1 bc (fx+ (fxand i -32) 32) end peers max-p))
       (t
-       (let ((e (log-slot-entry lg i (fx+ si1 i))))
-         (if (not (fx= (logentryimpl-kind-b e) 1))
+       (let* ((e (if (fx< i bc)
+                   (let ((ch (chunk-at-raw (raftlogimpl-blocks lg) (raftlogimpl-cur-block lg) (fxshr i 5))) (off (fxand i 31)))
+                     (if (fx= (fxand (i32-vec-ref (logchunk-offs ch) off) 3) 1) (chunk-entry ch off (fx+ si1 i)) nil))
+                   (let ((e0 (log-slot-entry lg i (fx+ si1 i)))) (if (fx= (logentryimpl-kind-b e0) 1) e0 nil)))))
+         (if (null e)
            (replay-conf-loop lg si1 bc (fx+ i 1) end peers max-p)
-           (match (apply-one-conf (logentryimpl-data e) peers max-p)
+           (match (raft-decode-conf-change (logentryimpl-data e))
              ((r/Err err) (r/Err err))
-             ((r/Ok peers2) (replay-conf-loop lg si1 bc (fx+ i 1) end peers2 max-p))))))))
+             ((r/Ok cc)
+              (match (raft-apply-conf-change peers cc max-p)
+                ((r/Err err) (r/Err err))
+                ((r/Ok peers2) (replay-conf-loop lg si1 bc (fx+ i 1) end peers2 max-p))))))))))
 
   ;; Recompute active cluster peers at min(up-to-idx, last-index) from snap-peers and log entries (O(chunks)).
   (def raft-log-recompute-peers ((lg RaftLog) (up-to-idx i64) (max-peers i64)) -> (r/Result (list i64) str)
@@ -1085,11 +1042,9 @@
 
   ;; Validate mixed-term chunk slots [off..32) in O(32), returning ending term or -1 on violation.
   (def- valid-mixed-chunk ((ts i64-vec) (off i64) (prev i64) (term i64)) -> i64
-    (cond
-      ((fx>= off 32) prev)
-      ((fx>= off (i64-vec-len ts)) -1)
-      (t (let ((tm (_cu/ivec-fx ts off)))
-           (if (and (fx>= tm prev) (fx<= tm term)) (valid-mixed-chunk ts (fx+ off 1) tm term) -1)))))
+    (cond ((fx>= off 32) prev) ((fx>= off (i64-vec-len ts)) -1)
+          (t (let ((tm (_cu/ivec-fx ts off)))
+               (if (and (fx>= tm prev) (fx<= tm term)) (valid-mixed-chunk ts (fx+ off 1) tm term) -1)))))
 
   ;; Validate chunks [ci..nch) with explicit bounds guards in O(1) per uniform-term chunk, returning ending term or -1.
   (def- valid-chunks-terms ((lg RaftLog) (ci i64) (nch i64) (prev i64) (term i64)) -> i64
@@ -1105,8 +1060,7 @@
 
   ;; Single-pass O(tlen) reversed tail validator checking contiguous indices, monotonic terms, and fu=1/3 invariants (min-tm<0 encodes fu=1 with lo=-min-tm).
   (def- valid-tail-desc ((tl (list LogEntry)) (exp-hi i64) (exp-end i64) (hi-tm i64) (min-tm i64)) -> bool
-    (if (null tl)
-      (fx= exp-hi exp-end)
+    (if (null tl) (fx= exp-hi exp-end)
       (let* ((e (car tl)) (tm (logentryimpl-term e)) (lo (if (fx< min-tm 0) (fx- 0 min-tm) min-tm)))
         (and (fx= (logentryimpl-index e) exp-hi) (fx>= tm lo) (fx<= tm hi-tm)
              (if (fx< min-tm 0) (and (fx= (logentryimpl-kind-b e) 0) (fx= (len (logentryimpl-data e)) 16)) t)
@@ -1129,8 +1083,7 @@
                (tl (raftlogimpl-tail lg)) (min-tm (if (fx> stm 1) stm 1)))
           (cond
             ((or (if si0 (not (fx= si 0)) (fx= si 0)) (fx< bc 0) (fx> tlen 31) (not (fx= (fxand bc 31) 0))
-                 (if (fx= tlen 0) (not (fx= fu 0)) (fx= fu 0)))
-             nil)
+                 (if (fx= tlen 0) (not (fx= fu 0)) (fx= fu 0))) nil)
             ((fx= cnt 0) (and (fx= (len (raftlogimpl-blocks lg)) 0) (fx= (len (raftlogimpl-cur-block lg)) 0) (null tl) (fx= lt stm)))
             (t
              (let ((ch-tm (valid-chunks-terms lg 0 (fxshr bc 5) min-tm term)))
@@ -1190,22 +1143,11 @@
     (let* ((frame (strbuf-to-str (strbuf-push-u32! sb 0))) (body-end (fx- (len frame) 4)))
       (bytes-patch-u32 frame body-end (crc32-ieee-str seed frame 8 (fx- body-end 8)))))
 
-  ;; Verify RFST state frame magic, length bounds, and trailing CRC-32;
-  ;; returns body-end >= 0 on success or negative error code (-1..-5) on failure.
-  (def- verify-state-code ((raw str) (max-len i64)) -> i64
-    (let ((n (len raw)))
-      (cond
-        ((fx> n max-len) -1) ((fx< n 64) -2) ((not (fx= (bytes-u32-at raw 0) 1414743634)) -3)
-        ((not (fx= (byte raw 4) 1)) -4)
-        (t (let* ((body-end (fx- n 4)) (got (bytes-u32-at raw body-end))
-                  (exp (if (fx= (bytes-u32-at raw 4) 1) (crc32-ieee-str 2865700774 raw 8 (fx- body-end 8))
-                         (crc32-prefix raw body-end))))
-             (if (not (fx= got exp)) -5 body-end))))))
-
-  ;; Map negative verify-state-code error code to its error string.
+  ;; Map negative wire/state verification error code to its exact error string (cond avoids jump-table duplication when inlined on x64).
   (def- frame-code-err ((code i64)) -> str
     (cond ((fx= code -1) "raft: frame exceeds size limit") ((fx= code -2) "raft: truncated frame")
           ((fx= code -3) "raft: bad frame magic") ((fx= code -4) "raft: unsupported wire version")
+          ((fx= code -6) "raft: integer exceeds fixnum range") ((fx= code -7) "raft: term or index exceeds limit")
           (t "raft: frame crc32 mismatch")))
 
   ;; True when an EntryConfChange carries a decodable 9-byte ConfChange payload (trivially true for other kinds).
@@ -1221,7 +1163,7 @@
         (cond
           ((or (fx<= tm 0) (fx>= tm (raft-max-term)) (fx< tm prev-tm) (fx> tm max-tm)) (values 0 0 "raft: invalid entry term"))
           ((or (fx<= idx 0) (fx>= idx (raft-max-index)) (not (fx= idx exp-idx))) (values 0 0 "raft: non-contiguous entry index"))
-          ((not (entry-conf-ok-p e)) (values 0 0 "raft: invalid conf-change entry"))
+          ((and (fx= (logentryimpl-kind-b e) 1) (not (entry-conf-ok-p e))) (values 0 0 "raft: invalid conf-change entry"))
           ((fx> nc max-e) (values 0 0 "raft: entry count exceeds limit"))
           ((fx> dl max-eb) (values 0 0 "raft: entry payload exceeds limit"))
           ((fx> na cap) (values 0 0 "raft: encoded frame exceeds limit"))
@@ -1236,16 +1178,17 @@
         (cond
           ((or (fx<= tm 0) (fx>= tm (raft-max-term)) (fx< tm prev-tm) (fx> tm max-tm)) (r/Err "raft: invalid entry term"))
           ((or (fx<= idx 0) (fx>= idx (raft-max-index)) (not (fx= idx exp-idx))) (r/Err "raft: non-contiguous entry index"))
-          ((not (entry-conf-ok-p e)) (r/Err "raft: invalid conf-change entry"))
+          ((and (fx= (logentryimpl-kind-b e) 1) (not (entry-conf-ok-p e))) (r/Err "raft: invalid conf-change entry"))
           ((fx> dl max-eb) (r/Err "raft: entry payload exceeds limit"))
           ((fx> na cap) (r/Err "raft: encoded frame exceeds limit"))
           (t (log-wire-size lg si1 (fx+ i 1) cnt (fx+ exp-idx 1) tm max-tm max-eb na cap))))))
 
-  ;; Write one LogEntry into sb.
+  ;; Shared LogEntry serializer helper for push-entries-list! and push-entries-log! (compact on Wasm32).
   (def- push-entry! ((sb !strbuf) (e LogEntry)) -> !strbuf
     (let* ((d (logentryimpl-data e)) (dl (len d))
            ((sb1 !strbuf) (strbuf-push-u32! (strbuf-push-byte! (strbuf-push-u64!
-                            (strbuf-push-u64! sb (logentryimpl-term e)) (logentryimpl-index e)) (logentryimpl-kind-b e)) dl)))
+                            (strbuf-push-u64! sb (logentryimpl-term e)) (logentryimpl-index e))
+                            (logentryimpl-kind-b e)) dl)))
       (if (fx= dl 0) sb1 (strbuf-push-str! sb1 d))))
 
   ;; Write a list of LogEntry records into sb.
@@ -1302,11 +1245,8 @@
            ((fx> dl (fx- end ds)) (values nil 0 "raft: truncated entry payload"))
            (t
             (let ((data (if (fx= dl 0) "" (sub raw ds (fx+ ds dl)))))
-              (if (fx= kb 1)
-                (match (raft-decode-conf-change data)
-                  ((r/Err e) (values nil 0 e))
-                  ((r/Ok _cc) (read-entries-list raw (fx+ ds dl) end (fx- rem 1) (fx+ exp-idx 1) tm max-tm max-eb
-                                                 (cons (make-logentryimpl tm idx kb data) acc))))
+              (if (and (fx= kb 1) (match (raft-decode-conf-change data) ((r/Err _) t) (_ nil)))
+                (match (raft-decode-conf-change data) ((r/Err e) (values nil 0 e)) (_ (values nil 0 "")))
                 (read-entries-list raw (fx+ ds dl) end (fx- rem 1) (fx+ exp-idx 1) tm max-tm max-eb
                                    (cons (make-logentryimpl tm idx kb data) acc))))))))))
 
@@ -1336,7 +1276,7 @@
         (raw-short? (r/Err "raft: entry count exceeds stored entries"))
         ((fx>= (fx+ si cnt) (raft-max-index)) (r/Err "raft: term or index exceeds limit"))
         (t
-         (let ((fixed (fx+ 64 (fx+ (len sd) (fx* (len sps) 8)))))
+         (let* ((sdl (len sd)) (spl (len sps)) (fixed (fx+ 64 (fx+ sdl (fx* spl 8)))))
            (if (fx> fixed max-sb)
              (r/Err "raft: encoded state exceeds limit")
              (match (log-wire-size lg (fx+ si 1) 0 cnt (fx+ si 1) stm term max-eb fixed max-sb)
@@ -1344,63 +1284,57 @@
                ((r/Ok total)
                 (let* (((sb1 !strbuf) (strbuf-push-u64! (strbuf-push-u64! (strbuf-push-u64! (strbuf-push-u64!
                                         (strbuf-push-u64! (strbuf-push-u64! (strbuf-new total) 5709710930) nid) term) vf) si) stm))
-                       ((sb2 !strbuf) (strbuf-push-u32! (push-peers! (strbuf-push-u32! (strbuf-push-str! (strbuf-push-u32! sb1 (len sd)) sd) (len sps)) sps) cnt)))
+                       ((sb2 !strbuf) (strbuf-push-u32! (push-peers! (strbuf-push-u32! (strbuf-push-str! (strbuf-push-u32! sb1 sdl) sd) spl) sps) cnt)))
                   (r/Ok (finish-crc-seeded (push-entries-log! sb2 lg (fx+ si 1) 0 cnt) 2865700774)))))))))))
 
-  ;; Decode the body of a CRC-verified "RFST" state frame after the 8-byte header.
-  (def- decode-state-body ((raw str) (end i64) (lim RaftLimits)) -> (r/Result PersistentState str)
-    (let ((nid (read-u64-raw raw 8)) (term (read-u64-raw raw 16)) (vf (read-u64-raw raw 24))
-          (si (read-u64-raw raw 32)) (stm (read-u64-raw raw 40)))
-      (if (or (fx< nid 0) (fx< term 0) (fx< vf 0) (fx< si 0) (fx< stm 0))
-        (r/Err "raft: integer exceeds fixnum range")
-        (decode-state-tail raw end nid term vf si stm lim))))
-
-  ;; Decode snapshot payload, peer list, and entries of a verified "RFST" frame.
-  (def- decode-state-tail ((raw str) (end i64) (nid i64) (term i64) (vf i64) (si i64) (stm i64) (lim RaftLimits))
-    -> (r/Result PersistentState str)
-    (let ((sl (bytes-u32-at raw 48)))
-      (cond
-        ((or (fx<= nid 0) (and (fx= term 0) (not (fx= vf 0)))) (r/Err "raft: invalid state header"))
-        ((or (fx>= term (raft-max-term)) (fx>= stm (raft-max-term)) (fx>= si (raft-max-index)))
-         (r/Err "raft: term or index exceeds limit"))
-        ((or (and (fx= si 0) (not (fx= stm 0))) (and (fx> si 0) (fx<= stm 0)) (fx> stm term))
-         (r/Err "raft: inconsistent snapshot term"))
-        ((fx> sl (lim-snap-bytes lim)) (r/Err "raft: snapshot payload exceeds limit"))
-        ((fx> sl (fx- end 52)) (r/Err "raft: truncated snapshot payload"))
-        (t
-         (let ((sdata (sub raw 52 (fx+ 52 sl))) (off1 (fx+ 52 sl)))
-           (match (read-peers raw off1 end (lim-peers lim))
-             ((r/Err e) (r/Err e))
-             ((r/Ok ppr)
-              (let ((sps (car ppr)) (off2 (cdr ppr)))
-                (if (fx> (fx+ off2 4) end)
-                  (r/Err "raft: truncated entry count")
-                  (let ((cnt (bytes-u32-at raw off2)) (off3 (fx+ off2 4)))
-                    (cond
-                      ((fx> cnt (lim-entries lim)) (r/Err "raft: entry count exceeds limit"))
-                      ((fx>= (fx+ si cnt) (raft-max-index)) (r/Err "raft: term or index exceeds limit"))
-                      ((fx> (fx* cnt 21) (fx- end off3)) (r/Err "raft: truncated log entries"))
-                      (t
-                       (bind ((es (list LogEntry)) (off4 i64) (err str))
-                         (read-entries-list raw off3 end cnt (fx+ si 1) stm term (lim-entry-bytes lim) nil)
-                         (cond
-                           ((fx> (len err) 0) (r/Err err))
-                           ((not (fx= off4 end)) (r/Err "raft: trailing bytes in state frame"))
-                           (t
-                            (let ((lg (raft-log-append-list
-                                        (empty-chunked-at si (make-logsnap si stm sdata sps (pvec-empty) 0)) es)))
-                              (match (raft-log-recompute-peers lg (fx+ si cnt) (lim-peers lim))
-                                ((r/Err e) (r/Err e))
-                                ((r/Ok _ps) (r/Ok (make-persistentstate nid term vf lg))))))))))))))))))))
-
-  ;; Decode a CRC-32 framed binary WAL/state frame under RaftLimits without raising.
+  ;; Decode a CRC-32 framed binary WAL/state frame under RaftLimits without raising (single self-contained decoder).
   (def raft-decode-state ((raw str) (lim RaftLimits)) -> (r/Result PersistentState str)
-    (let ((end (verify-state-code raw (lim-state-bytes lim))))
-      (cond
-        ((fx< end 0) (r/Err (frame-code-err end)))
-        ((or (not (fx= (byte raw 5) 0)) (not (fx= (bytes-u16-at raw 6) 0)))
-         (r/Err "raft: non-zero state header flags"))
-        (t (decode-state-body raw end lim)))))
+    (let* ((n (len raw)) (max-len (lim-state-bytes lim))
+           (ec (cond ((fx> n max-len) -1) ((fx< n 64) -2)
+                     ((not (fx= (bytes-u32-at raw 0) 1414743634)) -3)
+                     ((not (fx= (byte raw 4) 1)) -4) (t 0))))
+      (if (fx< ec 0) (r/Err (frame-code-err ec))
+        (let* ((end (fx- n 4)) (w1 (bytes-u32-at raw 4))
+               (exp (if (fx= w1 1) (crc32-ieee-str 2865700774 raw 8 (fx- end 8)) (crc32-prefix raw end))))
+          (cond
+            ((not (fx= (bytes-u32-at raw end) exp)) (r/Err (frame-code-err -5)))
+            ((not (fx= w1 1)) (r/Err "raft: non-zero state header flags"))
+            (t
+             (let ((nid (read-u64-raw raw 8)) (term (read-u64-raw raw 16)) (vf (read-u64-raw raw 24))
+                   (si (read-u64-raw raw 32)) (stm (read-u64-raw raw 40)) (sl (bytes-u32-at raw 48)))
+               (cond
+                 ((or (fx< nid 0) (fx< term 0) (fx< vf 0) (fx< si 0) (fx< stm 0)) (r/Err "raft: integer exceeds fixnum range"))
+                 ((or (fx<= nid 0) (and (fx= term 0) (not (fx= vf 0)))) (r/Err "raft: invalid state header"))
+                 ((or (fx>= term (raft-max-term)) (fx>= stm (raft-max-term)) (fx>= si (raft-max-index)))
+                  (r/Err "raft: term or index exceeds limit"))
+                 ((or (and (fx= si 0) (not (fx= stm 0))) (and (fx> si 0) (fx<= stm 0)) (fx> stm term))
+                  (r/Err "raft: inconsistent snapshot term"))
+                 ((fx> sl (lim-snap-bytes lim)) (r/Err "raft: snapshot payload exceeds limit"))
+                 ((fx> sl (fx- end 52)) (r/Err "raft: truncated snapshot payload"))
+                 (t
+                  (let ((sdata (sub raw 52 (fx+ 52 sl))) (off1 (fx+ 52 sl)))
+                    (match (read-peers raw off1 end (lim-peers lim))
+                      ((r/Err e) (r/Err e))
+                      ((r/Ok ppr)
+                       (let ((sps (car ppr)) (off2 (cdr ppr)))
+                         (if (fx> (fx+ off2 4) end) (r/Err "raft: truncated entry count")
+                           (let ((cnt (bytes-u32-at raw off2)) (off3 (fx+ off2 4)))
+                             (cond
+                               ((fx> cnt (lim-entries lim)) (r/Err "raft: entry count exceeds limit"))
+                               ((fx>= (fx+ si cnt) (raft-max-index)) (r/Err "raft: term or index exceeds limit"))
+                               ((fx> (fx* cnt 21) (fx- end off3)) (r/Err "raft: truncated log entries"))
+                               (t
+                                (bind ((es (list LogEntry)) (off4 i64) (err str))
+                                  (read-entries-list raw off3 end cnt (fx+ si 1) stm term (lim-entry-bytes lim) nil)
+                                  (cond
+                                    ((fx> (len err) 0) (r/Err err))
+                                    ((not (fx= off4 end)) (r/Err "raft: trailing bytes in state frame"))
+                                    (t
+                                     (let ((lg (raft-log-append-list
+                                                 (empty-chunked-at si (make-logsnap si stm sdata sps (pvec-empty) 0)) es)))
+                                       (match (raft-log-recompute-peers lg (fx+ si cnt) (lim-peers lim))
+                                         ((r/Err e) (r/Err e))
+                                         ((r/Ok _ps) (r/Ok (make-persistentstate nid term vf lg)))))))))))))))))))))))))
 
   ;; ---------------------------------------------------------------------------
   ;; RPC wire codec ("RFRP")
@@ -1410,7 +1344,7 @@
   (def- rpc-hdr ((kind i64) (from i64) (to i64) (cap i64)) -> !strbuf
     (strbuf-push-u64! (strbuf-push-u64! (strbuf-push-u64! (strbuf-new cap) (fxor 5642536530 (fxshl kind 40))) from) to))
 
-  ;; Encode a VoteReq or PreVoteReq frame.
+  ;; Encode a VoteReq or PreVoteReq frame (coalesced 1-cap-check strbuf push chain).
   (def- encode-vote-req ((kind i64) (from i64) (to i64) (req VoteReq) (max-rb i64)) -> (r/Result str str)
     (let ((tm (votereq-term req)) (cid (votereq-candidate-id req))
           (lli (votereq-last-log-index req)) (llt (votereq-last-log-term req)))
@@ -1421,55 +1355,75 @@
         ((or (fx>= tm (raft-max-term)) (fx>= lli (raft-max-index)) (fx>= llt (raft-max-term)))
          (r/Err "raft: term or index exceeds limit"))
         (t (r/Ok (finish-crc-seeded
-                   (strbuf-push-u64! (strbuf-push-u64! (strbuf-push-u64! (strbuf-push-u64! (rpc-hdr kind from to 60) tm) cid) lli) llt)
+                   (strbuf-push-u64! (strbuf-push-u64! (strbuf-push-u64! (strbuf-push-u64!
+                     (rpc-hdr kind from to 60) tm) cid) lli) llt)
                    (rfrp-hdr-crc kind)))))))
 
-  ;; Encode a VoteResp or PreVoteResp frame.
+  ;; Encode a VoteResp or PreVoteResp frame (compact rpc-hdr chain).
   (def- encode-vote-resp ((kind i64) (from i64) (to i64) (resp VoteResp) (max-rb i64)) -> (r/Result str str)
     (let ((tm (voteresp-term resp)))
       (cond
         ((fx> 37 max-rb) (r/Err "raft: rpc exceeds size limit"))
         ((or (fx< tm 0) (and (fx= kind 4) (fx<= tm 0))) (r/Err "raft: invalid vote response"))
         ((fx>= tm (raft-max-term)) (r/Err "raft: term or index exceeds limit"))
-        (t (r/Ok (finish-crc-seeded (strbuf-push-byte! (strbuf-push-u64! (rpc-hdr kind from to 37) tm)
-                                                       (if (voteresp-vote-granted resp) 1 0)) (rfrp-hdr-crc kind)))))))
+        (t (r/Ok (finish-crc-seeded
+                   (strbuf-push-byte! (strbuf-push-u64! (rpc-hdr kind from to 37) tm)
+                     (if (voteresp-vote-granted resp) 1 0))
+                   (rfrp-hdr-crc kind)))))))
 
-  ;; Cold path: encode empty, multi-entry, ConfChange, or non-fast-range AppendEntries request frame.
-  (def- encode-append-req-slow ((from i64) (to i64) (req AppendReq) (lim RaftLimits) (max-rb i64)) -> (r/Result str str)
-    (let ((es (appendreq-entries req)) (tm (appendreq-term req)) (lid (appendreq-leader-id req))
-          (pli (appendreq-prev-log-index req)) (plt (appendreq-prev-log-term req))
-          (lc (appendreq-leader-commit req)) (seq (appendreq-seq req)))
-      (cond
-        ((or (fx<= tm 0) (fx<= lid 0) (fx< pli 0) (fx< plt 0) (fx< lc 0) (fx< seq 0)
-             (and (fx= pli 0) (not (fx= plt 0))) (and (fx> pli 0) (fx<= plt 0)) (fx> plt tm))
-         (r/Err "raft: invalid append request"))
-        ((or (fx>= tm (raft-max-term)) (fx>= plt (raft-max-term))
-             (fx>= pli (raft-max-index)) (fx>= lc (raft-max-index)) (fx>= seq (raft-max-index)))
-         (r/Err "raft: term or index exceeds limit"))
-        ((fx> 80 max-rb) (r/Err "raft: rpc exceeds size limit"))
-        (t
-         (bind ((ecnt i64) (total i64) (err str))
-           (entries-size-count es (fx+ pli 1) plt tm (lim-entries lim) (lim-entry-bytes lim) 0 80 max-rb)
-           (if (fx> (len err) 0)
-             (r/Err err)
-             (r/Ok (finish-crc-seeded
-                     (push-entries-list!
-                       (strbuf-push-u32! (strbuf-push-u64! (strbuf-push-u64! (strbuf-push-u64!
-                         (strbuf-push-u64! (strbuf-push-u64! (strbuf-push-u64! (rpc-hdr 5 from to total) tm) lid)
-                           pli) plt) lc) seq) ecnt)
-                       es)
-                     2463672360))))))))
+  ;; Compact 1-entry AppendEntries fast path taking unpacked scalar fields directly (eliminates 6-value bind & re-boxing).
+  (def- encode-append-req-gen ((from i64) (to i64) (tm i64) (lid i64) (pli i64) (plt i64) (lc i64) (seq i64)
+                               (es (list LogEntry)) (e LogEntry) (lim RaftLimits)) -> (r/Result str str)
+    (let* ((d (logentryimpl-data e)) (dl (len d)) (total (fx+ 101 dl))
+           (etm (logentryimpl-term e)) (eidx (logentryimpl-index e)) (kb (logentryimpl-kind-b e)))
+      (if (and (fx<= total (raftlimitsimpl-max-rpc-bytes lim)) (fx<= total 67108864)
+               (fx>= (raftlimitsimpl-max-entries lim) 1) (fx<= dl (raftlimitsimpl-max-entry-bytes lim))
+               (fx> tm 0) (fx> lid 0) (fx> etm 0)
+               (fx= (fxshr (fxor tm (fxor lid (fxor pli (fxor plt (fxor lc (fxor seq (fxor etm eidx))))))) 56) 0)
+               (if (fx= pli 0) (fx= plt 0) (fx> plt 0)) (fx<= plt tm)
+               (fx>= etm plt) (fx<= etm tm) (fx= eidx (fx+ pli 1)) (or (fx= kb 0) (fx= kb 2)))
+        (let* (((sb1 !strbuf) (strbuf-push-u32! (strbuf-push-byte! (strbuf-push-u64! (strbuf-push-u64!
+                                (strbuf-push-u32! (strbuf-push-u64! (strbuf-push-u64! (strbuf-push-u64!
+                                  (strbuf-push-u64! (strbuf-push-u64! (strbuf-push-u64! (strbuf-push-u64!
+                                    (strbuf-push-u64! (strbuf-push-u64! (strbuf-new total) 5503200675410) from) to)
+                                    tm) lid) pli) plt) lc) seq) 1) etm) eidx) kb) dl))
+               (frame (strbuf-to-str (strbuf-push-u32! (if (fx= dl 0) sb1 (strbuf-push-str! sb1 d)) 0)))
+               (bend (fx- total 4)))
+          (r/Ok (bytes-patch-u32 frame bend (crc32-ieee-str 2463672360 frame 8 (fx- bend 8)))))
+        (encode-append-req-slow from to tm lid pli plt lc seq es lim (lim-rpc-bytes lim)))))
 
-  ;; Inline 6-lookup GF(2) IEEE CRC-32 macro for AppendResp taking pre-extracted bytes (zero shift/mask).
+  ;; Cold AppendEntries request encoder taking unpacked scalar fields (zero ADT match, zero self-recursion, compact rpc-hdr).
+  (def- encode-append-req-slow ((from i64) (to i64) (tm i64) (lid i64) (pli i64) (plt i64) (lc i64) (seq i64)
+                                (es (list LogEntry)) (lim RaftLimits) (max-rb i64)) -> (r/Result str str)
+    (cond
+      ((or (fx<= tm 0) (fx<= lid 0) (fx< pli 0) (fx< plt 0) (fx< lc 0) (fx< seq 0)
+           (and (fx= pli 0) (not (fx= plt 0))) (and (fx> pli 0) (fx<= plt 0)) (fx> plt tm))
+       (r/Err "raft: invalid append request"))
+      ((or (fx>= tm (raft-max-term)) (fx>= plt (raft-max-term))
+           (fx>= pli (raft-max-index)) (fx>= lc (raft-max-index)) (fx>= seq (raft-max-index)))
+       (r/Err "raft: term or index exceeds limit"))
+      ((fx> 80 max-rb) (r/Err "raft: rpc exceeds size limit"))
+      (t
+       (bind ((ecnt i64) (total i64) (err str))
+         (if (null es) (values 0 80 "")
+           (entries-size-count es (fx+ pli 1) plt tm (lim-entries lim) (lim-entry-bytes lim) 0 80 max-rb))
+         (if (fx> (len err) 0) (r/Err err)
+           (let (((sb1 !strbuf) (strbuf-push-u32! (strbuf-push-u64! (strbuf-push-u64! (strbuf-push-u64!
+                                  (strbuf-push-u64! (strbuf-push-u64! (strbuf-push-u64! (strbuf-push-u64!
+                                    (strbuf-push-u64! (strbuf-push-u64! (strbuf-new total) 5503200675410) from) to)
+                                    tm) lid) pli) plt) lc) seq) ecnt)))
+             (r/Ok (finish-crc-seeded (if (null es) sb1 (push-entries-list! sb1 es)) 2463672360))))))))
+
+  ;; Inline 6-lookup balanced-tree GF(2) IEEE CRC-32 macro for AppendResp taking pre-extracted bytes.
   (defmacro crc-resp-bytes-inline (tbl from to tm m0 m1 m2)
-    `(let* ((c0# (fxxor 1344516823 (i32-vec-ref ,tbl (fx+ 5376 ,m2))))
-            (c1# (fxxor c0# (i32-vec-ref ,tbl (fx+ 5120 ,m1))))
-            (c2# (fxxor c1# (i32-vec-ref ,tbl (fx+ 4864 ,m0))))
-            (c3# (fxxor c2# (i32-vec-ref ,tbl (fx+ 4608 ,tm))))
-            (c4# (fxxor c3# (i32-vec-ref ,tbl (fx+ 4352 ,to)))))
-       (fxand (fxxor c4# (i32-vec-ref ,tbl (fx+ 4096 ,from))) 4294967295)))
+    `(let* ((p0# (fxxor 1344516823 (i32-vec-ref ,tbl (fx+ 5376 ,m2))))
+            (p1# (fxxor (i32-vec-ref ,tbl (fx+ 5120 ,m1)) (i32-vec-ref ,tbl (fx+ 4864 ,m0))))
+            (p2# (fxxor (i32-vec-ref ,tbl (fx+ 4608 ,tm)) (i32-vec-ref ,tbl (fx+ 4352 ,to))))
+            (p3# (fxxor p0# p1#))
+            (p4# (fxxor p2# (i32-vec-ref ,tbl (fx+ 4096 ,from)))))
+       (fxand (fxxor p3# p4#) 4294967295)))
 
-  ;; Inline 6-lookup GF(2) IEEE CRC-32 macro for AppendResp (ok=1, ct=ci=0, mi==seq < 2^24, from/to/tm < 256).
+  ;; Inline 6-lookup GF(2) IEEE CRC-32 macro for AppendResp (keeps explicit fxand 255 so BCE proves all 6 i32-vec-refs in-bounds).
   (defmacro crc-resp-fast6-inline (tbl from to tm mi)
     `(crc-resp-bytes-inline ,tbl (fxand ,from 255) (fxand ,to 255) (fxand ,tm 255)
                             (fxand ,mi 255) (fxand (fxshr ,mi 8) 255) (fxand (fxshr ,mi 16) 255)))
@@ -1483,33 +1437,25 @@
         (fxand (fxxor c1 (i32-vec-ref tbl (fx+ 1792 (fxand d 255)))) 4294967295))
       -1))
 
-  ;; Inline GF(2) + left-associative slice-by-16 IEEE CRC-32 macro for 113B AppendReq taking pre-extracted header bytes.
+  ;; Inline balanced-tree GF(2) + direct-byte slice-by-16 IEEE CRC-32 macro for 113B AppendReq (0 bounds checks, depth-4 tree).
   (defmacro crc-req113-bytes-inline (tbl from to tm p0 p1 p2 s off)
-    `(let* ((h0# (fxxor 650917247 (i32-vec-ref ,tbl (fx+ 6912 ,p2))))
-            (h1# (fxxor h0# (i32-vec-ref ,tbl (fx+ 6656 ,p1))))
-            (h2# (fxxor h1# (i32-vec-ref ,tbl (fx+ 6400 ,p0))))
-            (h3# (fxxor h2# (i32-vec-ref ,tbl (fx+ 6144 ,tm))))
-            (h4# (fxxor h3# (i32-vec-ref ,tbl (fx+ 5888 ,to))))
-            (w0# (fxxor (fxxor h4# (i32-vec-ref ,tbl (fx+ 5632 ,from))) (bytes-u32-at ,s ,off)))
-            (a0# (fxxor (i32-vec-ref ,tbl (fx+ 3840 (fxand w0# 255))) (i32-vec-ref ,tbl (fx+ 3584 (fxand (fxshr w0# 8) 255)))))
-            (a1# (fxxor a0# (i32-vec-ref ,tbl (fx+ 3328 (fxand (fxshr w0# 16) 255)))))
-            (a2# (fxxor a1# (i32-vec-ref ,tbl (fx+ 3072 (fxand (fxshr w0# 24) 255)))))
-            (w1# (bytes-u32-at ,s (fx+ ,off 4)))
-            (a3# (fxxor a2# (i32-vec-ref ,tbl (fx+ 2816 (fxand w1# 255)))))
-            (a4# (fxxor a3# (i32-vec-ref ,tbl (fx+ 2560 (fxand (fxshr w1# 8) 255)))))
-            (a5# (fxxor a4# (i32-vec-ref ,tbl (fx+ 2304 (fxand (fxshr w1# 16) 255)))))
-            (a6# (fxxor a5# (i32-vec-ref ,tbl (fx+ 2048 (fxand (fxshr w1# 24) 255)))))
-            (w2# (bytes-u32-at ,s (fx+ ,off 8)))
-            (a7# (fxxor a6# (i32-vec-ref ,tbl (fx+ 1792 (fxand w2# 255)))))
-            (a8# (fxxor a7# (i32-vec-ref ,tbl (fx+ 1536 (fxand (fxshr w2# 8) 255)))))
-            (a9# (fxxor a8# (i32-vec-ref ,tbl (fx+ 1280 (fxand (fxshr w2# 16) 255)))))
-            (a10# (fxxor a9# (i32-vec-ref ,tbl (fx+ 1024 (fxand (fxshr w2# 24) 255)))))
-            (w3# (bytes-u32-at ,s (fx+ ,off 12)))
-            (a11# (fxxor a10# (i32-vec-ref ,tbl (fx+ 768 (fxand w3# 255)))))
-            (a12# (fxxor a11# (i32-vec-ref ,tbl (fx+ 512 (fxand (fxshr w3# 8) 255)))))
-            (a13# (fxxor a12# (i32-vec-ref ,tbl (fx+ 256 (fxand (fxshr w3# 16) 255)))))
-            (a14# (fxxor a13# (i32-vec-ref ,tbl (fxand (fxshr w3# 24) 255)))))
-       (fxand (fxxor a14# 4294967295) 4294967295)))
+    `(let* ((b15# (byte ,s (fx+ ,off 15)))
+            (h0# (fxxor 650917247 (i32-vec-ref ,tbl (fx+ 6912 (fxand ,p2 255)))))
+            (h1# (fxxor (i32-vec-ref ,tbl (fx+ 6656 (fxand ,p1 255))) (i32-vec-ref ,tbl (fx+ 6400 (fxand ,p0 255)))))
+            (h2# (fxxor (i32-vec-ref ,tbl (fx+ 6144 (fxand ,tm 255))) (i32-vec-ref ,tbl (fx+ 5888 (fxand ,to 255)))))
+            (h3# (fxxor (fxxor h0# h1#) (fxxor h2# (i32-vec-ref ,tbl (fx+ 5632 (fxand ,from 255))))))
+            (w0# (fxxor h3# (bytes-u32-at ,s ,off)))
+            (t0# (fxxor (i32-vec-ref ,tbl (fx+ 3840 (fxand w0# 255))) (i32-vec-ref ,tbl (fx+ 3584 (fxand (fxshr w0# 8) 255)))))
+            (t1# (fxxor (i32-vec-ref ,tbl (fx+ 3328 (fxand (fxshr w0# 16) 255))) (i32-vec-ref ,tbl (fx+ 3072 (fxand (fxshr w0# 24) 255)))))
+            (t2# (fxxor (i32-vec-ref ,tbl (fx+ 2816 (byte ,s (fx+ ,off 4)))) (i32-vec-ref ,tbl (fx+ 2560 (byte ,s (fx+ ,off 5))))))
+            (t3# (fxxor (i32-vec-ref ,tbl (fx+ 2304 (byte ,s (fx+ ,off 6)))) (i32-vec-ref ,tbl (fx+ 2048 (byte ,s (fx+ ,off 7))))))
+            (t4# (fxxor (i32-vec-ref ,tbl (fx+ 1792 (byte ,s (fx+ ,off 8)))) (i32-vec-ref ,tbl (fx+ 1536 (byte ,s (fx+ ,off 9))))))
+            (t5# (fxxor (i32-vec-ref ,tbl (fx+ 1280 (byte ,s (fx+ ,off 10)))) (i32-vec-ref ,tbl (fx+ 1024 (byte ,s (fx+ ,off 11))))))
+            (t6# (fxxor (i32-vec-ref ,tbl (fx+ 768 (byte ,s (fx+ ,off 12)))) (i32-vec-ref ,tbl (fx+ 512 (byte ,s (fx+ ,off 13))))))
+            (t7# (fxxor (i32-vec-ref ,tbl (fx+ 256 (byte ,s (fx+ ,off 14)))) (i32-vec-ref ,tbl b15#)))
+            (u0# (fxxor (fxxor t0# t1#) (fxxor t2# t3#)))
+            (u1# (fxxor (fxxor t4# t5#) (fxxor t6# t7#))))
+       (fxand (fxxor (fxxor u0# u1#) 4294967295) 4294967295)))
 
   ;; Inline GF(2) + slice-by-16 IEEE CRC-32 macro for 113B AppendReq taking packed ftm and pli.
   (defmacro crc-req113-inline (tbl ftm pli s off)
@@ -1552,12 +1498,12 @@
     (let ((seed (fxand (fxxor acc 4294967295) 4294967295)))
       (if (fx= dl 0) seed (crc32-ieee-str seed s off dl))))
 
-  ;; Coalesced 16x-u56 + u32 + byte emitter for validated 117B (dl==16) GF(2) AppendReq frames (1 cap check, 5 args).
+  ;; Coalesced 16x-u56 + byte + aligned u32 emitter for validated 117B GF(2) AppendReq (5 args prevents inlining into encode-append-req-var).
   (def- encode-req-emit-16 ((ftm i64) (pli i64) (seq i64) (d str) (crc i64)) -> (r/Result str str)
-    (let* ((from (fxand ftm 255)) (to (fxand (fxshr ftm 8) 255)) (tm (fxand (fxshr ftm 16) 255))
-           (eidx (fx+ pli 1))
-           (b0 (byte d 0)) (p1 (bytes-u56-at d 1)) (p2 (bytes-u56-at d 8)) (b15 (byte d 15))
-           ((sb !strbuf) (strbuf-new 117))
+    (let* (((sb !strbuf) (strbuf-new 117))
+           (from (fxand ftm 255)) (to (fxand (fxshr ftm 8) 255))
+           (tm (fxand (fxshr ftm 16) 255)) (eidx (fx+ pli 1))
+           (b15 (byte d 15)) (b0 (byte d 0)) (p1 (bytes-u56-at d 1)) (p2 (bytes-u56-at d 8))
            ((sb !strbuf) (strbuf-push-u56! sb 5503200675410))
            ((sb !strbuf) (strbuf-push-u56! sb (fxshl from 8)))
            ((sb !strbuf) (strbuf-push-u56! sb (fxshl to 16)))
@@ -1574,147 +1520,140 @@
            ((sb !strbuf) (strbuf-push-u56! sb (fxor 1048576 (fxshl b0 48))))
            ((sb !strbuf) (strbuf-push-u56! sb p1))
            ((sb !strbuf) (strbuf-push-u56! sb p2))
-           ((sb !strbuf) (strbuf-push-u32! sb (fxor b15 (fxshl (fxand crc 16777215) 8))))
-           ((sb !strbuf) (strbuf-push-byte! sb (fxshr crc 24))))
+           ((sb !strbuf) (strbuf-push-byte! sb b15))
+           ((sb !strbuf) (strbuf-push-u32! sb crc)))
       (r/Ok (strbuf-to-str sb))))
 
-  ;; Cold tail-call emitter for non-16B / carry / seq!=eidx GF(2) AppendReq frames (keeps encode-append-req frameless).
+  ;; Cold tail-call emitter for non-16B / carry / seq!=eidx GF(2) AppendReq frames (tail-calls 5-arg encode-req-emit-16).
   (def- encode-append-req-var ((tbl i32-vec) (ftm i64) (pli i64) (seq i64) (d str) (dl i64)) -> (r/Result str str)
     (let ((crc (crc-req-finish (crc-req97-acc tbl ftm pli seq dl) d 0 dl)))
       (if (fx= dl 16)
         (encode-req-emit-16 ftm pli seq d crc)
-        (let* (((sb0 !strbuf) (strbuf-new (fx+ 101 dl))) (eidx (fx+ pli 1))
-               (from (fxand ftm 255)) (to (fxand (fxshr ftm 8) 255)) (tm (fxand (fxshr ftm 16) 255))
+        (let* (((sb0 !strbuf) (rpc-hdr 5 (fxand ftm 255) (fxand (fxshr ftm 8) 255) (fx+ 101 dl)))
+               (from (fxand ftm 255)) (tm (fxand (fxshr ftm 16) 255))
                ((sb1 !strbuf) (strbuf-push-u64! (strbuf-push-u64! (strbuf-push-u64! (strbuf-push-u64!
-                                (strbuf-push-u64! (strbuf-push-u64! (strbuf-push-u64! (strbuf-push-u64!
-                                  (strbuf-push-u64! sb0 5503200675410) from) to) tm) from) pli) tm) pli) seq))
+                                (strbuf-push-u64! (strbuf-push-u64! sb0 tm) from) pli) tm) pli) seq))
                ((sb2 !strbuf) (strbuf-push-u32! (strbuf-push-byte! (strbuf-push-u64! (strbuf-push-u64!
-                                (strbuf-push-u32! sb1 1) tm) eidx) 0) dl))
+                                (strbuf-push-u32! sb1 1) tm) (fx+ pli 1)) 0) dl))
                ((sb3 !strbuf) (if (fx= dl 0) sb2 (strbuf-push-str! sb2 d))))
           (r/Ok (strbuf-to-str (strbuf-push-u32! sb3 crc)))))))
 
-  ;; General 1-entry fast path for AppendReq encoding (arbitrary lid, plt, lc, seq, etm, kind!=ConfChange, payload len).
-  (def- encode-append-req-gen ((from i64) (to i64) (req AppendReq) (e LogEntry) (lim RaftLimits)) -> (r/Result str str)
-    (let* ((d (logentryimpl-data e)) (dl (len d)) (total (fx+ 101 dl)))
-      (if (and (fx<= total (raftlimitsimpl-max-rpc-bytes lim)) (fx<= total (raft-str-cap))
-               (fx>= (raftlimitsimpl-max-entries lim) 1) (fx<= dl (raftlimitsimpl-max-entry-bytes lim)))
-        (let* (((sb0 !strbuf) (strbuf-new total))
-               (tm (appendreq-term req)) (lid (appendreq-leader-id req))
-               (pli (appendreq-prev-log-index req)) (plt (appendreq-prev-log-term req))
-               (lc (appendreq-leader-commit req)) (seq (appendreq-seq req))
-               (etm (logentryimpl-term e)) (eidx (logentryimpl-index e)) (kb (logentryimpl-kind-b e)))
-          (if (and (fx> tm 0) (fx> lid 0) (fx> etm 0)
-                   (fx= (fxshr (fxor tm (fxor lid (fxor pli (fxor plt (fxor lc (fxor seq (fxor etm eidx))))))) 56) 0)
-                   (if (fx= pli 0) (fx= plt 0) (fx> plt 0)) (fx<= plt tm)
-                   (fx>= etm plt) (fx<= etm tm) (fx= eidx (fx+ pli 1)) (or (fx= kb 0) (fx= kb 2)))
-            (let* (((sb1 !strbuf) (strbuf-push-u32! (strbuf-push-byte! (strbuf-push-u64! (strbuf-push-u64!
-                                    (strbuf-push-u32! (strbuf-push-u64! (strbuf-push-u64! (strbuf-push-u64!
-                                      (strbuf-push-u64! (strbuf-push-u64! (strbuf-push-u64! (strbuf-push-u64!
-                                        (strbuf-push-u64! (strbuf-push-u64! sb0 5503200675410) from) to)
-                                        tm) lid) pli) plt) lc) seq) 1) etm) eidx) kb) dl))
-                   (frame (strbuf-to-str (strbuf-push-u32! (if (fx= dl 0) sb1 (strbuf-push-str! sb1 d)) 0)))
-                   (bend (fx- total 4)))
-              (r/Ok (bytes-patch-u32 frame bend (crc32-ieee-str 2463672360 frame 8 (fx- bend 8)))))
-            (encode-append-req-slow from to req lim (lim-rpc-bytes lim))))
-        (encode-append-req-slow from to req lim (lim-rpc-bytes lim)))))
-
-  ;; Encode an AppendEntries request frame: tight 16B GF(2) + generalized GF(2) (any seq/dl<65536) + general 1-entry + slow.
+  ;; AppendEntries request encoder: zero-bias ARFast GF(2) 16B & var-len fast paths + unpacked 1-entry gen + slow fallback.
   (def- encode-append-req ((from i64) (to i64) (req AppendReq) (lim RaftLimits)) -> (r/Result str str)
-    (let ((es (appendreq-entries req)) (tbl (raftlimitsimpl-crc-tbl lim)))
-      (if (and (pairp es) (null (cdr es)))
-        (let ((e (car es)))
-          (if (fx>= (i32-vec-len tbl) 7168)
-            (let* ((d (logentryimpl-data e)) (dl (len d)) (total (fx+ 101 dl)))
-              (if (and (fx< dl 65536) (fx<= total (raftlimitsimpl-max-rpc-bytes lim))
-                       (fx>= (raftlimitsimpl-max-entries lim) 1) (fx<= dl (raftlimitsimpl-max-entry-bytes lim)))
-                (let* ((tm (appendreq-term req)) (pli (appendreq-prev-log-index req))
-                       (eidx (fx+ pli 1)) (seq (appendreq-seq req))
-                       (chk (fxor (fxor (fxor (fxxor (appendreq-leader-id req) from) (fxxor (appendreq-prev-log-term req) tm))
-                                        (fxor (fxxor (appendreq-leader-commit req) pli) (fxxor (logentryimpl-term e) tm)))
-                                  (fxor (fxor (fxxor (logentryimpl-index e) eidx) (logentryimpl-kind-b e))
-                                        (fxor (fxshr (fxor (fxor from to) tm) 8) (fxshr seq 24))))))
-                  (if (and (fx= chk 0) (fx> tm 0) (fx> pli 0) (fx< pli 16777215))
-                    (let ((ftm (fxor from (fxor (fxshl to 8) (fxshl tm 16)))))
-                      (if (and (fx= dl 16) (fx= seq eidx) (fx< (fxand pli 255) 255))
-                        (encode-req-emit-16 ftm pli seq d (crc-req113-inline tbl ftm pli d 0))
-                        (encode-append-req-var tbl ftm pli seq d dl)))
-                    (encode-append-req-gen from to req e lim)))
-                (encode-append-req-gen from to req e lim)))
-            (encode-append-req-gen from to req e lim)))
-        (encode-append-req-slow from to req lim (lim-rpc-bytes lim)))))
+    (match req
+      ((ARFast tl seq es)
+       (let ((tbl (raftlimitsimpl-crc-tbl lim)) (tm (fxand tl 1073741823)) (lid (fxshr tl 30)))
+         (if (and (pairp es) (null (cdr es)))
+           (let* ((e (car es)) (eidx (logentryimpl-index e)) (pli (fx- eidx 1))
+                  (d (logentryimpl-data e)) (dl (len d))
+                  (chk (fxor (fxor (fxxor lid from) (fxxor (logentryimpl-term e) tm))
+                             (fxor (logentryimpl-kind-b e)
+                                   (fxor (fxshr (fxor (fxor from to) tm) 8) (fxshr (fxor pli seq) 24))))))
+             (if (and (fx= chk 0) (fx>= (i32-vec-len tbl) 7168)
+                      (fx> tm 0) (fx> pli 0) (fx< pli 16777215) (fx>= seq 0) (fx< dl 65536)
+                      (fx<= (fx+ 101 dl) (raftlimitsimpl-max-rpc-bytes lim))
+                      (fx>= (raftlimitsimpl-max-entries lim) 1) (fx<= dl (raftlimitsimpl-max-entry-bytes lim)))
+               (let ((ftm (fxor from (fxor (fxshl to 8) (fxshl tm 16)))))
+                 (if (and (fx= dl 16) (fx= seq eidx) (fx< (fxand pli 255) 255))
+                   (encode-req-emit-16 ftm pli seq d
+                     (crc-req113-bytes-inline tbl from to tm (fxand pli 255) (fxand (fxshr pli 8) 255) (fxshr pli 16) d 0))
+                   (encode-append-req-var tbl ftm pli seq d dl)))
+               (encode-append-req-gen from to tm lid pli tm pli seq es e lim)))
+           (let ((pli (if (pairp es) (fx- (logentryimpl-index (car es)) 1) 0)))
+             (encode-append-req-slow from to tm lid pli tm pli seq es lim (lim-rpc-bytes lim))))))
+      ((ARFull tm lid pli plt lc seq es)
+       (if (and (pairp es) (null (cdr es)))
+         (encode-append-req-gen from to tm lid pli plt lc seq es (car es) lim)
+         (encode-append-req-slow from to tm lid pli plt lc seq es lim (lim-rpc-bytes lim))))))
 
-  ;; Cold validation/error path for AppendEntries response encoding.
-  (def- encode-append-resp-slow ((from i64) (to i64) (resp AppendResp) (max-rb i64)) -> (r/Result str str)
-    (let ((tm (appendresp-term resp)) (mi (appendresp-match-index resp)) (ct (appendresp-conflict-term resp))
-          (ci (appendresp-conflict-index resp)) (seq (appendresp-seq resp)))
-      (cond
-        ((fx> 69 max-rb) (r/Err "raft: rpc exceeds size limit"))
-        ((or (fx<= tm 0) (fx< mi 0) (fx< ct 0) (fx< ci 0) (fx< seq 0)) (r/Err "raft: invalid append response"))
-        ((or (fx>= tm (raft-max-term)) (fx>= ct (raft-max-term))
-             (fx>= mi (raft-max-index)) (fx>= ci (raft-max-index)) (fx>= seq (raft-max-index)))
-         (r/Err "raft: term or index exceeds limit"))
-        (t (r/Ok (finish-crc-seeded
-                   (strbuf-push-u64! (strbuf-push-u64! (strbuf-push-u64! (strbuf-push-u64!
-                     (strbuf-push-byte! (strbuf-push-u64! (rpc-hdr 6 from to 69) tm)
-                       (if (appendresp-success resp) 1 0)) mi) ct) ci) seq)
-                   2426279537))))))
+  ;; Cold validation/error path for AppendEntries response encoding (unpacked scalar args, direct strbuf-new push chain).
+  (def- encode-append-resp-slow ((from i64) (to i64) (tm i64) (ok bool) (mi i64) (ct i64) (ci i64) (seq i64) (max-rb i64))
+    -> (r/Result str str)
+    (cond
+      ((fx> 69 max-rb) (r/Err "raft: rpc exceeds size limit"))
+      ((or (fx<= tm 0) (fx< mi 0) (fx< ct 0) (fx< ci 0) (fx< seq 0)) (r/Err "raft: invalid append response"))
+      ((or (fx>= tm (raft-max-term)) (fx>= ct (raft-max-term))
+           (fx>= mi (raft-max-index)) (fx>= ci (raft-max-index)) (fx>= seq (raft-max-index)))
+       (r/Err "raft: term or index exceeds limit"))
+      (t (r/Ok (finish-crc-seeded
+                 (strbuf-push-u64! (strbuf-push-u64! (strbuf-push-u64! (strbuf-push-u64!
+                   (strbuf-push-byte! (strbuf-push-u64! (strbuf-push-u64! (strbuf-push-u64!
+                     (strbuf-push-u64! (strbuf-new 69) 6602712303186) from) to) tm)
+                     (if ok 1 0)) mi) ct) ci) seq)
+                 2426279537)))))
 
-  ;; Coalesced 9x-u56 + u32 + u16 emitter for validated 69-byte AppendResp wire frames (1 cap check, 1 len update).
-  (def- encode-resp-emit ((from i64) (to i64) (tm i64) (mi i64) (seq i64) (crc i64)) -> (r/Result str str)
+  ;; Coalesced 9x-u56 + u16 + aligned u32 emitter for validated 69-byte AppendResp (1 cap check, zero spills).
+  (def- encode-resp-emit ((fmi i64) (seq i64) (crc i64)) -> (r/Result str str)
     (let* (((sb !strbuf) (strbuf-new 69))
+           (from (fxand fmi 255)) (to (fxand (fxshr fmi 8) 255))
+           (tm (fxand (fxshr fmi 16) 255)) (mi (fxshr fmi 24))
            ((sb !strbuf) (strbuf-push-u56! sb 6602712303186))
            ((sb !strbuf) (strbuf-push-u56! sb (fxshl from 8)))
            ((sb !strbuf) (strbuf-push-u56! sb (fxshl to 16)))
            ((sb !strbuf) (strbuf-push-u56! sb (fxshl tm 24)))
-           ((sb !strbuf) (strbuf-push-u56! sb (fxor (fxshl 1 32) (fxshl (fxand mi 65535) 40))))
+           ((sb !strbuf) (strbuf-push-u56! sb (fxor 4294967296 (fxshl (fxand mi 65535) 40))))
            ((sb !strbuf) (strbuf-push-u56! sb (fxshr mi 16)))
            ((sb !strbuf) (strbuf-push-u56! sb 0))
            ((sb !strbuf) (strbuf-push-u56! sb 0))
            ((sb !strbuf) (strbuf-push-u56! sb (fxshl seq 8)))
-           ((sb !strbuf) (strbuf-push-u32! sb (fxshl (fxand crc 65535) 16)))
-           ((sb !strbuf) (strbuf-push-u16! sb (fxshr crc 16))))
+           ((sb !strbuf) (strbuf-push-u16! sb 0))
+           ((sb !strbuf) (strbuf-push-u32! sb crc)))
       (r/Ok (strbuf-to-str sb))))
 
   ;; Cold tail-call for AppendResp seq != mi so hot seq == mi path in encode-append-resp stays frameless.
   (def- encode-resp-seq ((tbl i32-vec) (from i64) (to i64) (tm i64) (mi i64) (seq i64)) -> (r/Result str str)
-    (encode-resp-emit from to tm mi seq (crc-resp-gf2 tbl from to tm mi seq)))
+    (encode-resp-emit (fxor from (fxor (fxshl to 8) (fxor (fxshl tm 16) (fxshl mi 24)))) seq
+                      (crc-resp-gf2 tbl from to tm mi seq)))
 
-  ;; Encode an AppendEntries response frame (GF(2) fast path for any seq/mi<2^24 + seeded general path).
+  ;; Tight AppendEntries response encoder: GF(2) fast path for BOTH zero-bias ASFast AND positive ct==ci==0 ASFull.
   (def- encode-append-resp ((from i64) (to i64) (resp AppendResp) (lim RaftLimits)) -> (r/Result str str)
-    (if (fx< (raftlimitsimpl-max-rpc-bytes lim) 69)
-      (r/Err "raft: rpc exceeds size limit")
-      (let ((tbl (raftlimitsimpl-crc-tbl lim)))
-        (if (fx>= (i32-vec-len tbl) 7168)
-          (let ((tm (appendresp-term resp)) (mi (appendresp-match-index resp)))
-            (if (and (fx> tm 0) (appendresp-success resp)
-                     (fx= (fxor (appendresp-conflict-term resp) (appendresp-conflict-index resp)) 0)
-                     (fx= (fxshr (fxor from (fxor to tm)) 8) 0) (fx= (fxshr mi 24) 0))
-              (let ((seq (appendresp-seq resp)))
-                (cond
-                  ((fx= seq mi) (encode-resp-emit from to tm mi mi (crc-resp-fast6-inline tbl from to tm mi)))
-                  ((fx= (fxshr seq 24) 0) (encode-resp-seq tbl from to tm mi seq))
-                  (t (encode-append-resp-slow from to resp (lim-rpc-bytes lim)))))
-              (encode-append-resp-slow from to resp (lim-rpc-bytes lim))))
-          (encode-append-resp-slow from to resp (lim-rpc-bytes lim))))))
+    (let ((tbl (raftlimitsimpl-crc-tbl lim)) (max-rb (raftlimitsimpl-max-rpc-bytes lim)))
+      (match resp
+        ((ASFast tmi seq)
+         (let ((tm (fxand tmi 67108863)) (mi (fxshr tmi 26)))
+           (if (and (fx> tm 0) (fx>= seq 0) (fx>= max-rb 69) (fx>= (i32-vec-len tbl) 7168)
+                    (fx= (fxshr (fxor from (fxor to tm)) 8) 0) (fx= (fxshr (fxor mi seq) 24) 0))
+             (if (fx= seq mi)
+               (encode-resp-emit (fxor from (fxor (fxshl to 8) (fxor (fxshl tm 16) (fxshl mi 24)))) mi
+                                 (crc-resp-fast6-inline tbl from to tm mi))
+               (encode-resp-seq tbl from to tm mi seq))
+             (encode-append-resp-slow from to tm t mi 0 0 seq (lim-rpc-bytes lim)))))
+        ((ASFull tm ok mi ct ci seq)
+         (if (and ok (fx>= max-rb 69) (fx>= (i32-vec-len tbl) 7168) (fx> tm 0) (fx= (fxor ct ci) 0)
+                  (fx= (fxshr (fxor from (fxor to tm)) 8) 0) (fx= (fxshr (fxor mi seq) 24) 0))
+           (encode-resp-seq tbl from to tm mi seq)
+           (encode-append-resp-slow from to tm ok mi ct ci seq (lim-rpc-bytes lim)))))))
 
-  ;; Encode an InstallSnapshot request frame under RaftLimits.
+  ;; Encode an InstallSnapshot request frame under RaftLimits (hoists len ps/data so pwf proof stays intact).
   (def- encode-snap-req ((from i64) (to i64) (req InstallSnapReq) (lim RaftLimits)) -> (r/Result str str)
     (let* ((ps (installsnapreq-peers req)) (data (installsnapreq-data req)) (tm (installsnapreq-term req))
            (lid (installsnapreq-leader-id req)) (lii (installsnapreq-last-included-index req))
-           (lit (installsnapreq-last-included-term req)) (total (fx+ 68 (fx+ (fx* (len ps) 8) (len data)))))
+           (lit (installsnapreq-last-included-term req)) (plen (len ps)) (dlen (len data))
+           (total (fx+ 68 (fx+ (fx* plen 8) dlen))))
       (cond
         ((or (fx<= tm 0) (fx<= lid 0) (fx<= lii 0) (fx<= lit 0) (fx> lit tm)) (r/Err "raft: invalid install-snapshot request"))
         ((or (fx>= tm (raft-max-term)) (fx>= lit (raft-max-term)) (fx>= lii (raft-max-index))) (r/Err "raft: term or index exceeds limit"))
         ((not (raft-peers-valid-p ps (lim-peers lim))) (r/Err "raft: invalid snapshot peers"))
-        ((fx> (len data) (lim-snap-bytes lim)) (r/Err "raft: snapshot payload exceeds limit"))
+        ((fx> dlen (lim-snap-bytes lim)) (r/Err "raft: snapshot payload exceeds limit"))
         ((fx> total (lim-rpc-bytes lim)) (r/Err "raft: rpc exceeds size limit"))
         (t (r/Ok (finish-crc-seeded
                    (strbuf-push-str! (strbuf-push-u32! (push-peers! (strbuf-push-u32!
                      (strbuf-push-u64! (strbuf-push-u64! (strbuf-push-u64!
                        (strbuf-push-u64! (rpc-hdr 7 from to total) tm) lid) lii) lit)
-                     (len ps)) ps) (len data)) data) 2438757446))))))
+                     plen) ps) dlen) data) 2438757446))))))
 
-  ;; Cold encoder for rare RPC variants (PreVote/Vote/InstallSnapshot/TimeoutNow).
+  ;; Shared cold 44-byte 2-u64 RPC encoder for InstallSnapshotResp (kind=8) and TimeoutNow (kind=9).
+  (def- encode-pair-u64-rpc ((kind i64) (from i64) (to i64) (a i64) (b i64) (max-rb i64)) -> (r/Result str str)
+    (let ((is-snap? (fx= kind 8)))
+      (cond
+        ((fx> 44 max-rb) (r/Err "raft: rpc exceeds size limit"))
+        ((or (fx<= a 0) (if is-snap? (fx< b 0) (fx<= b 0)))
+         (r/Err (if is-snap? "raft: invalid install-snapshot response" "raft: invalid timeout-now request")))
+        ((or (fx>= a (raft-max-term)) (and is-snap? (fx>= b (raft-max-index)))) (r/Err "raft: term or index exceeds limit"))
+        (t (r/Ok (finish-crc-seeded (strbuf-push-u64! (strbuf-push-u64! (rpc-hdr kind from to 44) a) b)
+                                    (if is-snap? 2583706491 2613203276)))))))
+
+  ;; Cold encoder for rare RPC variants (PreVote/Vote/InstallSnapshot/TimeoutNow; matches origin/main IPA shape).
   (def- encode-rpc-cold ((from i64) (to i64) (body RpcBody) (lim RaftLimits)) -> (r/Result str str)
     (let ((max-rb (lim-rpc-bytes lim)))
       (match body
@@ -1723,24 +1662,12 @@
         ((BodyVoteReq req) (encode-vote-req 3 from to req max-rb))
         ((BodyVoteResp resp) (encode-vote-resp 4 from to resp max-rb))
         ((BodyInstallSnapReq req) (encode-snap-req from to req lim))
-        ((BodyInstallSnapResp resp)
-         (let ((tm (installsnapresp-term resp)) (mi (installsnapresp-match-index resp)))
-           (cond
-             ((fx> 44 max-rb) (r/Err "raft: rpc exceeds size limit"))
-             ((or (fx<= tm 0) (fx< mi 0)) (r/Err "raft: invalid install-snapshot response"))
-             ((or (fx>= tm (raft-max-term)) (fx>= mi (raft-max-index))) (r/Err "raft: term or index exceeds limit"))
-             (t (r/Ok (finish-crc-seeded (strbuf-push-u64! (strbuf-push-u64! (rpc-hdr 8 from to 44) tm) mi) 2583706491))))))
-        ((BodyTimeoutNow req)
-         (let ((tm (timeoutnow-term req)) (lid (timeoutnow-leader-id req)))
-           (cond
-             ((fx> 44 max-rb) (r/Err "raft: rpc exceeds size limit"))
-             ((or (fx<= tm 0) (fx<= lid 0)) (r/Err "raft: invalid timeout-now request"))
-             ((fx>= tm (raft-max-term)) (r/Err "raft: term or index exceeds limit"))
-             (t (r/Ok (finish-crc-seeded (strbuf-push-u64! (strbuf-push-u64! (rpc-hdr 9 from to 44) tm) lid) 2613203276))))))
+        ((BodyInstallSnapResp resp) (encode-pair-u64-rpc 8 from to (installsnapresp-term resp) (installsnapresp-match-index resp) max-rb))
+        ((BodyTimeoutNow req) (encode-pair-u64-rpc 9 from to (timeoutnow-term req) (timeoutnow-leader-id req) max-rb))
         ((BodyAppendReq req) (encode-append-req from to req lim))
-        ((BodyAppendResp resp) (encode-append-resp-slow from to resp max-rb)))))
+        ((BodyAppendResp resp) (encode-append-resp from to resp lim)))))
 
-  ;; Encode a RaftRpc into a CRC-32 framed wire message under RaftLimits (zero-clamp tail-call hot dispatch).
+  ;; Encode a RaftRpc into a CRC-32 framed wire message under RaftLimits (zero-recheck hot dispatch).
   (def raft-encode-rpc ((rpc RaftRpc) (lim RaftLimits)) -> (r/Result str str)
     (let ((from (raftrpc-from rpc)) (to (raftrpc-to rpc)))
       (if (or (fx<= from 0) (fx<= to 0))
@@ -1751,14 +1678,16 @@
             ((BodyAppendResp resp) (encode-append-resp from to resp lim))
             (_ (encode-rpc-cold from to body lim)))))))
 
+  ;; Cold error helper for RPC decoders sharing frame-code-err so valid RPC dispatches stay compact and frameless.
+  (def- decode-rpc-err ((code i64)) -> (r/Result RaftRpc str) (r/Err (frame-code-err code)))
+
   ;; Decode a VoteReq / PreVoteReq into a routed RaftRpc directly.
   (def- decode-vote-req ((raw str) (end i64) (from i64) (to i64) (pre? bool)) -> (r/Result RaftRpc str)
     (if (not (fx= end 56)) (r/Err "raft: invalid vote request size")
       (let ((term (read-u64-raw raw 24)) (cid (read-u64-raw raw 32)) (lli (read-u64-raw raw 40)) (llt (read-u64-raw raw 48)))
         (cond
-          ((or (fx< term 0) (fx< cid 0) (fx< lli 0) (fx< llt 0)) (r/Err "raft: integer exceeds fixnum range"))
-          ((or (fx>= term (raft-max-term)) (fx>= lli (raft-max-index)) (fx>= llt (raft-max-term)))
-           (r/Err "raft: term or index exceeds limit"))
+          ((or (fx< term 0) (fx< cid 0) (fx< lli 0) (fx< llt 0)) (decode-rpc-err -6))
+          ((or (fx>= term (raft-max-term)) (fx>= lli (raft-max-index)) (fx>= llt (raft-max-term))) (decode-rpc-err -7))
           ((or (fx<= term 0) (fx<= cid 0) (and (fx= lli 0) (not (fx= llt 0))) (and (fx> lli 0) (fx<= llt 0)) (fx> llt term))
            (r/Err "raft: invalid vote request fields"))
           (t (let ((vr (make-votereq term cid lli llt)))
@@ -1769,8 +1698,8 @@
     (if (not (fx= end 33)) (r/Err "raft: invalid vote response size")
       (let ((term (read-u64-raw raw 24)) (g (byte raw 32)))
         (cond
-          ((fx< term 0) (r/Err "raft: integer exceeds fixnum range"))
-          ((fx>= term (raft-max-term)) (r/Err "raft: term or index exceeds limit"))
+          ((fx< term 0) (decode-rpc-err -6))
+          ((fx>= term (raft-max-term)) (decode-rpc-err -7))
           ((or (and (not pre?) (fx<= term 0)) (fx> g 1)) (r/Err "raft: invalid vote response fields"))
           (t (let ((vr (make-voteresp term (fx= g 1))))
                (r/Ok (make-raftrpc from to (if pre? (BodyPreVoteResp vr) (BodyVoteResp vr))))))))))
@@ -1783,43 +1712,37 @@
       (cond ((fx> (len err) 0) (r/Err err)) ((not (fx= off end)) (r/Err "raft: trailing bytes in append request"))
             (t (r/Ok (make-raftrpc from to (BodyAppendReq (make-appendreq term lid pli plt lc seq es))))))))
 
-  ;; Cold validation/decode path for AppendEntries requests (empty, multi-entry, ConfChange, errors, >= 2^56).
-  (def- decode-append-req-slow ((raw str) (end i64) (from i64) (to i64) (lim RaftLimits)) -> (r/Result RaftRpc str)
+  ;; General AppendEntries request decoder (fast 1-entry < 2^56 arm first, then compact shared slow cond).
+  (def- decode-append-req ((raw str) (end i64) (from i64) (to i64) (lim RaftLimits)) -> (r/Result RaftRpc str)
     (if (fx< end 76) (r/Err "raft: truncated append request")
-      (let ((term (read-u64-raw raw 24)) (lid (read-u64-raw raw 32)) (pli (read-u64-raw raw 40)) (plt (read-u64-raw raw 48))
-            (lc (read-u64-raw raw 56)) (seq (read-u64-raw raw 64)) (ecnt (bytes-u32-at raw 72)))
+      (let* ((term (read-u64-raw raw 24)) (lid (read-u64-raw raw 32)) (pli (read-u64-raw raw 40)) (plt (read-u64-raw raw 48))
+             (lc (read-u64-raw raw 56)) (seq (read-u64-raw raw 64)) (ecnt (bytes-u32-at raw 72))
+             (small? (fx= (fxshr (fxor term (fxor lid (fxor pli (fxor plt (fxor lc seq))))) 56) 0)))
         (cond
-          ((or (fx< term 0) (fx< lid 0) (fx< pli 0) (fx< plt 0) (fx< lc 0) (fx< seq 0)) (r/Err "raft: integer exceeds fixnum range"))
-          ((or (fx>= term (raft-max-term)) (fx>= plt (raft-max-term))
-               (fx>= pli (raft-max-index)) (fx>= lc (raft-max-index)) (fx>= seq (raft-max-index)))
-           (r/Err "raft: term or index exceeds limit"))
+          ((and small? (fx= ecnt 1) (fx>= end 97) (fx> term 0) (fx> lid 0)
+                (fx>= (raftlimitsimpl-max-entries lim) 1)
+                (if (fx= pli 0) (fx= plt 0) (fx> plt 0)) (fx<= plt term))
+           (let ((etm (read-u64-raw raw 76)) (eidx (read-u64-raw raw 84)) (kb (byte raw 92)) (dl (bytes-u32-at raw 93)))
+             (if (and (fx> etm 0) (fx>= etm plt) (fx<= etm term) (fx= eidx (fx+ pli 1))
+                      (or (fx= kb 0) (fx= kb 2)) (fx= (fx+ 97 dl) end) (fx<= dl (raftlimitsimpl-max-entry-bytes lim)))
+               (r/Ok (make-raftrpc from to
+                       (BodyAppendReq (make-appendreq term lid pli plt lc seq
+                                                      (list (make-logentryimpl etm eidx kb (if (fx= dl 0) "" (sub raw 97 end))))))))
+               (decode-append-many raw end from to term lid pli plt lc seq ecnt lim))))
+          ((and (not small?) (or (fx< term 0) (fx< lid 0) (fx< pli 0) (fx< plt 0) (fx< lc 0) (fx< seq 0)))
+           (decode-rpc-err -6))
+          ((and (not small?)
+                (or (fx>= term (raft-max-term)) (fx>= plt (raft-max-term))
+                    (fx>= pli (raft-max-index)) (fx>= lc (raft-max-index)) (fx>= seq (raft-max-index))))
+           (decode-rpc-err -7))
           ((or (fx<= term 0) (fx<= lid 0) (and (fx= pli 0) (not (fx= plt 0))) (and (fx> pli 0) (fx<= plt 0)) (fx> plt term))
            (r/Err "raft: invalid append request fields"))
           ((fx> ecnt (lim-entries lim)) (r/Err "raft: entry count exceeds limit"))
-          ((fx>= (fx+ pli ecnt) (raft-max-index)) (r/Err "raft: term or index exceeds limit"))
+          ((and (not small?) (fx>= (fx+ pli ecnt) (raft-max-index))) (decode-rpc-err -7))
           ((fx> (fx* ecnt 21) (fx- end 76)) (r/Err "raft: truncated append entries"))
           ((fx= ecnt 0) (if (not (fx= end 76)) (r/Err "raft: trailing bytes in append request")
-                          (r/Ok (make-raftrpc from to (BodyAppendReq (make-appendreq term lid pli plt lc seq nil))))))
+                          (r/Ok (make-raftrpc from to (BodyAppendReq (ARFull term lid pli plt lc seq nil))))))
           (t (decode-append-many raw end from to term lid pli plt lc seq ecnt lim))))))
-
-  ;; Decode an AppendEntries request into a routed RaftRpc (general 1-entry fast path for any payload/fields).
-  (def- decode-append-req ((raw str) (end i64) (from i64) (to i64) (lim RaftLimits)) -> (r/Result RaftRpc str)
-    (if (and (fx>= end 97) (fx= (bytes-u32-at raw 72) 1))
-      (let ((term (read-u64-raw raw 24)) (lid (read-u64-raw raw 32)) (pli (read-u64-raw raw 40))
-            (plt (read-u64-raw raw 48)) (lc (read-u64-raw raw 56)) (seq (read-u64-raw raw 64))
-            (etm (read-u64-raw raw 76)) (eidx (read-u64-raw raw 84))
-            (kb (byte raw 92)) (dl (bytes-u32-at raw 93)))
-        (if (and (fx> term 0) (fx> lid 0) (fx> etm 0)
-                 (fx= (fxshr (fxor term (fxor lid (fxor pli (fxor plt (fxor lc (fxor seq (fxor etm eidx))))))) 56) 0)
-                 (if (fx= pli 0) (fx= plt 0) (fx> plt 0)) (fx<= plt term)
-                 (fx>= etm plt) (fx<= etm term) (fx= eidx (fx+ pli 1))
-                 (or (fx= kb 0) (fx= kb 2)) (fx= (fx+ 97 dl) end)
-                 (fx>= (raftlimitsimpl-max-entries lim) 1) (fx<= dl (raftlimitsimpl-max-entry-bytes lim)))
-          (let ((data (if (fx= dl 0) "" (sub raw 97 end))))
-            (r/Ok (make-raftrpc from to
-                    (BodyAppendReq (make-appendreq term lid pli plt lc seq (list (make-logentryimpl etm eidx kb data)))))))
-          (decode-append-req-slow raw end from to lim)))
-      (decode-append-req-slow raw end from to lim)))
 
   ;; Decode an AppendEntries response into a routed RaftRpc (single-branch range fast path + fallback).
   (def- decode-append-resp ((raw str) (end i64) (from i64) (to i64)) -> (r/Result RaftRpc str)
@@ -1829,14 +1752,14 @@
             (ct (read-u64-raw raw 41)) (ci (read-u64-raw raw 49)) (seq (read-u64-raw raw 57)))
         (cond
           ((and (fx> term 0) (fx<= okb 1) (fx= (fxshr (fxor term (fxor mi (fxor ct (fxor ci seq)))) 56) 0))
-           (r/Ok (make-raftrpc from to (BodyAppendResp (make-appendresp term (fx= okb 1) mi ct ci seq)))))
-          ((or (fx< term 0) (fx< mi 0) (fx< ct 0) (fx< ci 0) (fx< seq 0))
-           (r/Err "raft: integer exceeds fixnum range"))
+           (r/Ok (make-raftrpc from to
+                   (BodyAppendResp (if (fx= okb 0) (ASFull term nil mi ct ci seq) (make-appendresp term t mi ct ci seq))))))
+          ((or (fx< term 0) (fx< mi 0) (fx< ct 0) (fx< ci 0) (fx< seq 0)) (decode-rpc-err -6))
           ((or (fx>= term (raft-max-term)) (fx>= ct (raft-max-term))
                (fx>= mi (raft-max-index)) (fx>= ci (raft-max-index)) (fx>= seq (raft-max-index)))
-           (r/Err "raft: term or index exceeds limit"))
+           (decode-rpc-err -7))
           ((or (fx<= term 0) (fx> okb 1)) (r/Err "raft: invalid append response fields"))
-          (t (r/Ok (make-raftrpc from to (BodyAppendResp (make-appendresp term (fx= okb 1) mi ct ci seq)))))))))
+          (t (r/Ok (make-raftrpc from to (BodyAppendResp (ASFull term (fx= okb 1) mi ct ci seq)))))))))
 
   ;; Decode an InstallSnapshot request into a routed RaftRpc directly under RaftLimits.
   (def- decode-snap-req ((raw str) (end i64) (from i64) (to i64) (lim RaftLimits)) -> (r/Result RaftRpc str)
@@ -1844,9 +1767,8 @@
       (r/Err "raft: truncated install-snapshot request")
       (let ((term (read-u64-raw raw 24)) (lid (read-u64-raw raw 32)) (lii (read-u64-raw raw 40)) (lit (read-u64-raw raw 48)))
         (cond
-          ((or (fx< term 0) (fx< lid 0) (fx< lii 0) (fx< lit 0)) (r/Err "raft: integer exceeds fixnum range"))
-          ((or (fx>= term (raft-max-term)) (fx>= lit (raft-max-term)) (fx>= lii (raft-max-index)))
-           (r/Err "raft: term or index exceeds limit"))
+          ((or (fx< term 0) (fx< lid 0) (fx< lii 0) (fx< lit 0)) (decode-rpc-err -6))
+          ((or (fx>= term (raft-max-term)) (fx>= lit (raft-max-term)) (fx>= lii (raft-max-index))) (decode-rpc-err -7))
           ((or (fx<= term 0) (fx<= lid 0) (fx<= lii 0) (fx<= lit 0) (fx> lit term))
            (r/Err "raft: invalid install-snapshot fields"))
           (t
@@ -1862,21 +1784,18 @@
                       ((not (fx= (fx+ off2 dl) end)) (r/Err "raft: snapshot length mismatch"))
                       (t (r/Ok (make-raftrpc from to (BodyInstallSnapReq (make-installsnapreq term lid lii lit (car ppr) (sub raw off2 end)))))))))))))))))
 
-  ;; Decode InstallSnapshotResp or TimeoutNow into a routed RaftRpc directly.
+  ;; Decode InstallSnapshotResp or TimeoutNow into a routed RaftRpc directly (shared Result/RaftRpc tail).
   (def- decode-pair-u64-rpc ((raw str) (end i64) (from i64) (to i64) (is-snap? bool)) -> (r/Result RaftRpc str)
-    (if (not (fx= end 40))
-      (r/Err "raft: invalid rpc size")
+    (if (not (fx= end 40)) (r/Err "raft: invalid rpc size")
       (let ((a (read-u64-raw raw 24)) (b (read-u64-raw raw 32)))
         (cond
-          ((or (fx< a 0) (fx< b 0)) (r/Err "raft: integer exceeds fixnum range"))
-          ((fx>= a (raft-max-term)) (r/Err "raft: term or index exceeds limit"))
-          (is-snap?
-           (cond
-             ((fx<= a 0) (r/Err "raft: invalid install-snapshot response"))
-             ((fx>= b (raft-max-index)) (r/Err "raft: term or index exceeds limit"))
-             (t (r/Ok (make-raftrpc from to (BodyInstallSnapResp (make-installsnapresp a b)))))))
-          (t (if (or (fx<= a 0) (fx<= b 0)) (r/Err "raft: invalid timeout-now request")
-               (r/Ok (make-raftrpc from to (BodyTimeoutNow (make-timeoutnow a b))))))))))
+          ((or (fx< a 0) (fx< b 0)) (decode-rpc-err -6))
+          ((or (fx>= a (raft-max-term)) (and is-snap? (fx>= b (raft-max-index)))) (decode-rpc-err -7))
+          ((or (fx<= a 0) (and (not is-snap?) (fx<= b 0)))
+           (r/Err (if is-snap? "raft: invalid install-snapshot response" "raft: invalid timeout-now request")))
+          (t (r/Ok (make-raftrpc from to
+                     (if is-snap? (BodyInstallSnapResp (make-installsnapresp a b))
+                       (BodyTimeoutNow (make-timeoutnow a b))))))))))
 
   ;; Cold dispatch for rare RPC kinds (1..4, 7..9, or unknown).
   (def- decode-rpc-cold ((raw str) (end i64) (kind i64) (from i64) (to i64) (lim RaftLimits)) -> (r/Result RaftRpc str)
@@ -1890,62 +1809,73 @@
   (def- decode-rpc-general ((raw str) (end i64) (w1 i64) (lim RaftLimits)) -> (r/Result RaftRpc str)
     (if (not (fx= (fxand w1 4294902015) 1))
       (cond
-        ((not (fx= (fxand w1 255) 1)) (r/Err "raft: unsupported wire version"))
-        ((not (fx= (bytes-u32-at raw end) (crc32-prefix raw end))) (r/Err "raft: frame crc32 mismatch"))
+        ((not (fx= (fxand w1 255) 1)) (decode-rpc-err -4))
+        ((not (fx= (bytes-u32-at raw end) (crc32-prefix raw end))) (decode-rpc-err -5))
         (t (r/Err "raft: non-zero rpc header flags")))
       (let* ((kind (fxshr w1 8))
              (seed (cond ((fx= kind 5) 2463672360) ((fx= kind 6) 2426279537) (t (rfrp-hdr-crc kind))))
              (exp (if (fx>= seed 0) (crc32-ieee-str seed raw 8 (fx- end 8)) (crc32-prefix raw end))))
         (if (not (fx= (bytes-u32-at raw end) exp))
-          (r/Err "raft: frame crc32 mismatch")
+          (decode-rpc-err -5)
           (let ((from (read-u64-raw raw 8)) (to (read-u64-raw raw 16)))
             (cond
-              ((or (fx< from 0) (fx< to 0)) (r/Err "raft: integer exceeds fixnum range"))
+              ((or (fx< from 0) (fx< to 0)) (decode-rpc-err -6))
               ((or (fx= from 0) (fx= to 0)) (r/Err "raft: invalid rpc node id"))
               ((fx= kind 5) (decode-append-req raw end from to lim))
               ((fx= kind 6) (decode-append-resp raw end from to))
               (t (decode-rpc-cold raw end kind from to lim))))))))
 
-  ;; Aligned 8B-load GF(2) CRC-32 decoder for 69-byte AppendResp frames (exact store-forwarding match with encode-resp-emit!).
+  ;; 1-arg zero-spill, zero-STLF result builder for validated 69B AppendResp (unconditionally emits zero-bias 40B ASFast).
+  (def- decode-resp-ok-69 ((raw str)) -> (r/Result RaftRpc str)
+    (let ((from (byte raw 8)) (to (byte raw 16)) (tm (byte raw 24))
+          (mi (fxor (bytes-u16-at raw 33) (fxshl (byte raw 35) 16)))
+          (seq (bytes-u32-at raw 57)))
+      (r/Ok (make-raftrpc from to (BodyAppendResp (ASFast (fxor tm (fxshl mi 26)) seq))))))
+
+  ;; Zero-STLF, 1-bounds-check, zero-spill GF(2) CRC-32 decoder for 69B AppendResp (tail-calls 1-arg decode-resp-ok-69).
   (def- decode-append-resp-gf2 ((raw str) (lim RaftLimits) (tbl i32-vec)) -> (r/Result RaftRpc str)
-    (let* ((w8 (bytes-u64-at raw 8)) (w16 (bytes-u64-at raw 16)) (w24 (bytes-u64-at raw 24))
-           (w33 (bytes-u64-at raw 33)) (w41 (bytes-u64-at raw 41)) (w49 (bytes-u64-at raw 49))
-           (w57 (bytes-u64-at raw 57))
-           (ok0 (u64-or (u64-or w41 w49)
-                        (u64-or (u64-shr (u64-or w8 (u64-or w16 w24)) 8)
-                                (u64-shr (u64-or w33 w57) 24)))))
-      (if (and (u64= ok0 0) (fx= (byte raw 32) 1) (fx>= (i32-vec-len tbl) 7168))
-        (let* ((from (u64->fx (u64-and w8 255))) (to (u64->fx (u64-and w16 255))) (tm (u64->fx (u64-and w24 255)))
-               (mi (u64->fx (u64-and w33 16777215))) (seq (u64->fx (u64-and w57 16777215)))
-               (got (bytes-u32-at raw 65))
-               (exp (if (fx= seq mi)
-                      (crc-resp-bytes-inline tbl from to tm (fxand mi 255) (fxand (fxshr mi 8) 255) (fxshr mi 16))
-                      (crc-resp-gf2 tbl from to tm mi seq))))
-          (cond
-            ((not (fx= got exp)) (r/Err "raft: frame crc32 mismatch"))
-            ((or (fx= from 0) (fx= to 0)) (r/Err "raft: invalid rpc node id"))
-            ((fx= tm 0) (r/Err "raft: invalid append response fields"))
-            (t (r/Ok (make-raftrpc from to (BodyAppendResp (make-appendresp tm t mi 0 0 seq)))))))
-        (decode-rpc-general raw 65 1537 lim))))
+    (if (and (fx>= (len raw) 69) (fx= (byte raw 32) 1) (fx= (bytes-u16-at raw 61) 0) (fx= (bytes-u16-at raw 63) 0))
+      (let* ((w8 (bytes-u64-at raw 8)) (w16 (bytes-u64-at raw 16)) (w24 (bytes-u64-at raw 24))
+             (w33 (bytes-u64-at raw 33)) (w41 (bytes-u64-at raw 41)) (w49 (bytes-u64-at raw 49))
+             (seq (bytes-u32-at raw 57))
+             (ok0 (u64-or (u64-or w41 w49)
+                          (u64-or (u64-shr (u64-or w8 (u64-or w16 w24)) 8) (u64-shr w33 24)))))
+        (if (and (u64= ok0 0) (fx< seq 16777216) (fx>= (i32-vec-len tbl) 7168))
+          (let* ((from (u64->fx (u64-and w8 255))) (to (u64->fx (u64-and w16 255))) (tm (u64->fx (u64-and w24 255)))
+                 (mi (u64->fx (u64-and w33 16777215)))
+                 (exp (if (fx= seq mi)
+                        (crc-resp-bytes-inline tbl from to tm (fxand mi 255) (fxand (fxshr mi 8) 255) (fxshr mi 16))
+                        (crc-resp-gf2 tbl from to tm mi seq))))
+            (cond
+              ((not (fx= (bytes-u32-at raw 65) exp)) (r/Err "raft: frame crc32 mismatch"))
+              ((or (fx= from 0) (fx= to 0)) (r/Err "raft: invalid rpc node id"))
+              ((fx= tm 0) (r/Err "raft: invalid append response fields"))
+              (t (decode-resp-ok-69 raw))))
+          (decode-rpc-general raw 65 1537 lim)))
+      (decode-rpc-general raw 65 1537 lim)))
 
-  ;; Shared 4-arg validated 1-entry AppendReq result builder (tail-called by 16B & var-len GF(2) decoders).
-  (def- decode-req-ok ((ftm i64) (pli i64) (seq i64) (d str)) -> (r/Result RaftRpc str)
-    (let ((from (fxand ftm 255)) (to (fxand (fxshr ftm 8) 255)) (tm (fxand (fxshr ftm 16) 255)))
-      (r/Ok (make-raftrpc from to (BodyAppendReq (make-appendreq tm from pli tm pli seq
-              (list (make-logentryimpl tm (fx+ pli 1) 0 d))))))))
+  ;; Shared 2-arg zero-spill, zero-STLF result builder for validated GF(2) AppendReq (end<0 => hot 117B seq==eidx fast path).
+  (def- decode-req-ok-gf2 ((raw str) (end i64)) -> (r/Result RaftRpc str)
+    (let* ((d (cond ((fx< end 0) (sub raw 97 113)) ((fx= end 97) "") (t (sub raw 97 end))))
+           (from (byte raw 8)) (to (byte raw 16)) (tm (byte raw 24))
+           (eidx (fx+ (fxor (bytes-u16-at raw 40) (fxshl (byte raw 42) 16)) 1))
+           (seq (if (fx< end 0) eidx (bytes-u32-at raw 64))))
+      (r/Ok (make-raftrpc from to
+              (BodyAppendReq (ARFast (fxor tm (fxshl from 30)) seq (list (make-logentryimpl tm eidx 0 d))))))))
 
-  ;; Cold tail-call for non-16B / carry / seq!=eidx GF(2) AppendReq (shares decode-req-ok, keeps hot 16B decoder frameless).
+  ;; Cold tail-call for non-16B / carry / seq!=eidx GF(2) AppendReq (tail-calls shared decode-req-ok-gf2).
   (def- decode-append-req-gf2-var ((raw str) (end i64) (lim RaftLimits) (tbl i32-vec)
                                    (ftm i64) (pli i64) (seq i64) (dl i64)) -> (r/Result RaftRpc str)
-    (let ((exp (crc-req-finish (crc-req97-acc tbl ftm pli seq dl) raw 97 dl)))
+    (let ((exp (crc-req-finish (crc-req97-acc tbl ftm pli seq dl) raw 97 dl))
+          (from (fxand ftm 255)) (to (fxand (fxshr ftm 8) 255)) (tm (fxand (fxshr ftm 16) 255)))
       (cond
-        ((not (fx= (bytes-u32-at raw end) exp)) (r/Err "raft: frame crc32 mismatch"))
-        ((and (fx> (fxand ftm 255) 0) (fx> (fxand (fxshr ftm 8) 255) 0) (fx> (fxand (fxshr ftm 16) 255) 0)
-              (fx> pli 0) (fx>= (raftlimitsimpl-max-entries lim) 1) (fx<= dl (raftlimitsimpl-max-entry-bytes lim)))
-         (decode-req-ok ftm pli seq (if (fx= dl 0) "" (sub raw 97 end))))
+        ((not (fx= (bytes-u32-at raw end) exp)) (decode-rpc-err -5))
+        ((and (fx> from 0) (fx> to 0) (fx> tm 0) (fx> pli 0)
+              (fx>= (raftlimitsimpl-max-entries lim) 1) (fx<= dl (raftlimitsimpl-max-entry-bytes lim)))
+         (decode-req-ok-gf2 raw end))
         (t (decode-rpc-general raw end 1281 lim)))))
 
-  ;; Aligned 8B-load GF(2) + byte-direct slice-by-16 AppendReq decoder (10 aligned loads vs 22 overlapping loads!).
+  ;; Aligned 8B-load GF(2) + balanced-tree slice-by-16 AppendReq decoder (preserves 5b2040fcea bytes-u64-at; tail-calls decode-req-ok-gf2).
   (def- decode-append-req-gf2 ((raw str) (end i64) (lim RaftLimits) (tbl i32-vec)) -> (r/Result RaftRpc str)
     (let ((dl (fx- end 97)))
       (if (fx= (fxor (fxor (fxxor (bytes-u32-at raw 93) dl) (byte raw 92)) (fxxor (bytes-u32-at raw 72) 1)) 0)
@@ -1962,37 +1892,31 @@
             (let* ((from (u64->fx (u64-and w8 255))) (to (u64->fx (u64-and w16 255))) (tm (u64->fx (u64-and w24 255)))
                    (pli (u64->fx (u64-and w40 16777215))) (seq (u64->fx (u64-and w64 16777215))))
               (if (fx< pli 16777215)
-                (let ((ftm (fxor from (fxor (fxshl to 8) (fxshl tm 16)))))
-                  (if (and (fx= dl 16) (fx= seq (fx+ pli 1)) (fx< (fxand pli 255) 255))
-                    (let ((exp (crc-req113-bytes-inline tbl from to tm (fxand pli 255) (fxand (fxshr pli 8) 255) (fxshr pli 16) raw 97)))
-                      (cond
-                        ((not (fx= (bytes-u32-at raw 113) exp)) (r/Err "raft: frame crc32 mismatch"))
-                        ((and (fx> from 0) (fx> to 0) (fx> tm 0) (fx> pli 0) (fx>= (raftlimitsimpl-max-entries lim) 1)
-                              (fx<= 16 (raftlimitsimpl-max-entry-bytes lim)))
-                         (decode-req-ok ftm pli seq (sub raw 97 113)))
-                        (t (decode-rpc-general raw 113 1281 lim))))
-                    (decode-append-req-gf2-var raw end lim tbl ftm pli seq dl)))
+                (if (and (fx= dl 16) (fx= seq (fx+ pli 1)) (fx< (fxand pli 255) 255))
+                  (let ((exp (crc-req113-bytes-inline tbl from to tm (fxand pli 255) (fxand (fxshr pli 8) 255) (fxshr pli 16) raw 97)))
+                    (cond
+                      ((not (fx= (bytes-u32-at raw 113) exp)) (r/Err "raft: frame crc32 mismatch"))
+                      ((and (fx> from 0) (fx> to 0) (fx> tm 0) (fx> pli 0)
+                            (fx>= (raftlimitsimpl-max-entries lim) 1) (fx<= 16 (raftlimitsimpl-max-entry-bytes lim)))
+                       (decode-req-ok-gf2 raw -113))
+                      (t (decode-rpc-general raw 113 1281 lim))))
+                  (decode-append-req-gf2-var raw end lim tbl (fxor from (fxor (fxshl to 8) (fxshl tm 16))) pli seq dl))
                 (decode-rpc-general raw end 1281 lim)))
             (decode-rpc-general raw end 1281 lim)))
         (decode-rpc-general raw end 1281 lim))))
 
-  ;; Cold error return helper for raft-decode-rpc so all valid RPC dispatches stay 100% frameless.
-  (def- decode-rpc-err ((code i64)) -> (r/Result RaftRpc str)
-    (cond ((fx= code 1) (r/Err "raft: frame exceeds size limit")) ((fx= code 2) (r/Err "raft: truncated frame")) (t (r/Err "raft: bad frame magic"))))
-
-  ;; Decode a CRC-32 framed binary RPC under RaftLimits without raising (aligned bytes-u64-at 0 eliminates STLF stall!).
+  ;; Decode a CRC-32 framed binary RPC under RaftLimits (magic checked first; zero-STLF direct cmpb flags check on hot Append frames).
   (def raft-decode-rpc ((raw str) (lim RaftLimits)) -> (r/Result RaftRpc str)
     (let ((n (len raw)))
       (cond
-        ((or (fx> n (raftlimitsimpl-max-rpc-bytes lim)) (fx> n (raft-str-cap))) (decode-rpc-err 1))
-        ((fx< n 28) (decode-rpc-err 2))
+        ((or (fx> n (raftlimitsimpl-max-rpc-bytes lim)) (fx> n 67108864)) (decode-rpc-err -1))
+        ((fx< n 28) (decode-rpc-err -2))
+        ((not (fx= (bytes-u32-at raw 0) 1347569234)) (decode-rpc-err -3))
         (t
-         (let ((h8 (bytes-u64-at raw 0)))
+         (let ((h4 (bytes-u16-at raw 4)))
            (cond
-             ((and (u64= h8 5503200675410) (fx>= n 101) (fx< n 65637))
+             ((and (fx= h4 1281) (fx>= n 101) (fx< n 65637) (fx= (byte raw 6) 0) (fx= (byte raw 7) 0))
               (decode-append-req-gf2 raw (fx- n 4) lim (raftlimitsimpl-crc-tbl lim)))
-             ((and (fx= n 69) (u64= h8 6602712303186))
+             ((and (fx= n 69) (fx= h4 1537) (fx= (byte raw 6) 0) (fx= (byte raw 7) 0))
               (decode-append-resp-gf2 raw lim (raftlimitsimpl-crc-tbl lim)))
-             ((u64= (u64-and h8 4294967295) 1347569234)
-              (decode-rpc-general raw (fx- n 4) (u64->fx (u64-shr h8 32)) lim))
-             (t (decode-rpc-err 3)))))))))
+             (t (decode-rpc-general raw (fx- n 4) (bytes-u32-at raw 4) lim)))))))))
