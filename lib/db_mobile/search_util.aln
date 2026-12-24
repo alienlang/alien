@@ -17,7 +17,7 @@
     f64-finite-p add-pref-ord fill-terms-vec add-top200-one top200-doc-terms rev-pref-map seg-pref12-bytes-upper
     sums-to-avgs ascii-lower-space-p scan-ascii-tok-end count-ascii-toks popcount32 bitset-count
     collect-stream-rows heap-sift-down! heap-build! heap-scan-top! heap-sort-asc!
-    merge-sort-by select-topk-by push-zeros! push-uvarint! uvarint-hdr-len push-i61!)
+    merge-sort-by sort-term-pairs gallop-i32-lb select-topk-by push-zeros! push-uvarint! uvarint-hdr-len push-i61!)
 
   ;; Byte-lexicographic string comparison tail over `[i..m)` where `m = min(na, nb)` (single bound check per byte).
   (def- str-cmp-tail ((a str) (b str) (i i64) (m i64) (na i64) (nb i64)) -> i64
@@ -29,20 +29,32 @@
   ;; 8-byte SWAR string comparison loop using `bytes-u64-at` + `u64-bswap` for exact unsigned byte-lexicographic order.
   (def- str-cmp-u64 ((a str) (b str) (i i64) (m8 i64) (m i64) (na i64) (nb i64)) -> i64
     (if (fx> i m8)
-      (str-cmp-tail a b i m na nb)
-      (let ((wa (bytes-u64-at a i))
-            (wb (bytes-u64-at b i)))
+      (let ((wa (bytes-u64-at a m8)) (wb (bytes-u64-at b m8)))
+        (cond
+          ((u64= wa wb) (cond ((fx< na nb) -1) ((fx> na nb) 1) (t 0)))
+          ((u64< (u64-bswap wa) (u64-bswap wb)) -1)
+          (t 1)))
+      (let ((wa (bytes-u64-at a i)) (wb (bytes-u64-at b i)))
         (cond
           ((u64= wa wb) (str-cmp-u64 a b (fx+ i 8) m8 m na nb))
           ((u64< (u64-bswap wa) (u64-bswap wb)) -1)
           (t 1)))))
 
-  ;; Byte-lexicographic string comparison (-1, 0, +1).
+  ;; Byte-lexicographic string comparison (-1, 0, +1) with zero-loop overlapping u32 (4..7 B) & u64 (>= 8 B) SWAR paths.
   (def str-cmp ((a str) (b str)) -> i64
-    (let* ((na (len a)) (nb (len b)) (m (if (fx< na nb) na nb)))
-      (if (fx>= m 8)
-        (str-cmp-u64 a b 0 (fx- m 8) m na nb)
-        (str-cmp-tail a b 0 m na nb))))
+    (let* ((na (string-length a)) (nb (string-length b)) (m (if (fx< na nb) na nb)))
+      (cond
+        ((fx>= m 8) (str-cmp-u64 a b 0 (fx- m 8) m na nb))
+        ((fx>= m 4)
+         (let ((wa (bytes-u32-at a 0)) (wb (bytes-u32-at b 0)))
+           (if (not (fx= wa wb))
+             (if (u64< (u64-bswap (u64-shl wa 32)) (u64-bswap (u64-shl wb 32))) -1 1)
+             (let* ((o (fx- m 4)) (wa2 (bytes-u32-at a o)) (wb2 (bytes-u32-at b o)))
+               (cond
+                 ((fx= wa2 wb2) (cond ((fx< na nb) -1) ((fx> na nb) 1) (t 0)))
+                 ((u64< (u64-bswap (u64-shl wa2 32)) (u64-bswap (u64-shl wb2 32))) -1)
+                 (t 1))))))
+        (t (str-cmp-tail a b 0 m na nb)))))
 
   ;; True iff string s starts with byte prefix pref (100% tail-recursive).
   (def- str-prefix-loop ((s str) (pref str) (i i64) (np i64)) -> bool
@@ -479,14 +491,35 @@
       (let ((avg (if (fx<= live-n 0) 0.0 (f64/ (f64 (fx+ (vec-ref sums i) 0)) (f64 (fx+ live-n 0))))))
         (sums-to-avgs sums live-n (fx+ i 1) nf (f64-vec-set out i avg)))))
 
-  ;; True iff every byte of s[i..n) is lowercase ASCII alphanumeric [a-z0-9] or space (0x20), zero-alloc.
-  (def ascii-lower-space-p ((s str) (i i64) (n i64)) -> bool
+  ;; Scalar tail for `ascii-lower-space-p` over s[i..n).
+  (def- ascii-ls-tail ((s str) (i i64) (n i64)) -> bool
     (if (fx>= i n)
       t
       (let ((b (char-code-at s i)))
         (if (or (fx= b 32) (and (fx>= b 97) (fx<= b 122)) (and (fx>= b 48) (fx<= b 57)))
-          (ascii-lower-space-p s (fx+ i 1) n)
+          (ascii-ls-tail s (fx+ i 1) n)
           nil))))
+
+  ;; 8-byte zero-carry SWAR validator checking every byte of s[i..n) is in {' ', '0'..'9', 'a'..'z'}.
+  (def- ascii-ls-u64 ((s str) (i i64) (n8 i64) (n i64)) -> bool
+    (if (fx> i n8)
+      (ascii-ls-tail s i n)
+      (let* ((w (bytes-u64-at s i))
+             (hi80 (u64-shl 72340172838076673 7)))
+        (if (not (u64= (u64-and w hi80) 0))
+          nil
+          (let* ((az (u64-and (u64+ w 2242545357980376863) (u64-not (u64+ w 361700864190383365))))
+                 (d09 (u64-and (u64+ w 5787213827046133840) (u64-not (u64+ w 5063812098665367110))))
+                 (sp (u64- hi80 (u64-xor w 2314885530818453536))))
+            (if (u64= (u64-and (u64-or az (u64-or d09 sp)) hi80) hi80)
+              (ascii-ls-u64 s (fx+ i 8) n8 n)
+              nil))))))
+
+  ;; True iff every byte of s[i..n) is lowercase ASCII alphanumeric [a-z0-9] or space (0x20), zero-alloc.
+  (def ascii-lower-space-p ((s str) (i i64) (n i64)) -> bool
+    (if (fx<= (fx+ i 8) n)
+      (ascii-ls-u64 s i (fx- n 8) n)
+      (ascii-ls-tail s i n)))
 
   ;; Advance j while s[j] != 32 (space) within s[j..n) (100% tail-recursive).
   (def scan-ascii-tok-end ((s str) (j i64) (n i64)) -> i64
@@ -593,6 +626,45 @@
   ;; Generic O(n log n) bottom-up merge sort using comparator cmp.
   (def (merge-sort-by a) ((xs (list a)) (cmp (fn (a a) i64))) -> (list a)
     (sort-runs-gen (to-runs-gen xs nil) cmp))
+
+  ;; Direct monomorphic merge sort for `(pair str i64)` by key via `str-cmp` (zero indirect `funcall` or `cmp-tp` wrapper).
+  (def- merge-tp ((xs (list (pair str i64))) (ys (list (pair str i64))) (acc (list (pair str i64)))) -> (list (pair str i64))
+    (cond
+      ((null xs) (rev-app-gen acc ys))
+      ((null ys) (rev-app-gen acc xs))
+      ((fx<= (str-cmp (car (car xs)) (car (car ys))) 0) (merge-tp (cdr xs) ys (cons (car xs) acc)))
+      (t (merge-tp xs (cdr ys) (cons (car ys) acc)))))
+  (def- merge-pairs-tp ((runs (list (list (pair str i64)))) (acc (list (list (pair str i64))))) -> (list (list (pair str i64)))
+    (cond
+      ((null runs) (reverse acc))
+      ((null (cdr runs)) (reverse (cons (car runs) acc)))
+      (t (merge-pairs-tp (cdr (cdr runs)) (cons (merge-tp (car runs) (car (cdr runs)) nil) acc)))))
+  (def- sort-runs-tp ((runs (list (list (pair str i64))))) -> (list (pair str i64))
+    (cond ((null runs) nil) ((null (cdr runs)) (car runs)) (t (sort-runs-tp (merge-pairs-tp runs nil)))))
+  (def sort-term-pairs ((xs (list (pair str i64)))) -> (list (pair str i64))
+    (sort-runs-tp (to-runs-gen xs nil)))
+
+  ;; Bounded binary search lower bound on ascending `i32-vec` slice `v[lo..hi)` for `key`.
+  (def- bsearch-i32-lb ((v i32-vec) (key i64) (lo i64) (hi i64)) -> i64
+    (if (fx>= lo hi) lo
+      (let ((mid (fxshr (fx+ lo hi) 1)))
+        (if (fx< (i32-vec-ref v mid) key)
+          (bsearch-i32-lb v key (fx+ mid 1) hi)
+          (bsearch-i32-lb v key lo mid)))))
+
+  ;; Exponential galloping phase from `lo` with doubling `step` to bracket `key` in `v[lo..hi)`.
+  (def- gallop-step ((v i32-vec) (key i64) (prev i64) (step i64) (hi i64)) -> i64
+    (let ((p (fx+ prev step)))
+      (if (or (fx>= p hi) (fx>= (i32-vec-ref v p) key))
+        (bsearch-i32-lb v key (fx+ prev 1) (if (fx< p hi) (fx+ p 1) hi))
+        (gallop-step v key p (fxshl step 1) hi))))
+
+  ;; Galloping lower bound on ascending `v[lo..hi)`: O(1) when `v[lo] >= key`, O(log(pos - lo)) otherwise.
+  (def gallop-i32-lb ((v i32-vec) (key i64) (lo i64) (hi i64)) -> i64
+    (cond
+      ((fx>= lo hi) hi)
+      ((fx>= (i32-vec-ref v lo) key) lo)
+      (t (gallop-step v key lo 1 hi))))
 
   ;; Insert x into a worst-first sorted list under cmp (100% tail-recursive).
   (def- (topk-wf-ins a) ((x a) (xs (list a)) (cmp (fn (a a) i64)) (acc (list a))) -> (list a)
