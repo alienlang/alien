@@ -32,6 +32,7 @@
 (import ml.data :as mdata)
 (import ml.recsys_serve :as rs)
 (import ml.runtime_build :as rb)
+(import ml.runtime :as rt)
 (import ml_recsys_test_helpers :only (abs-f64))
 (import ml_recsys_pure_helpers :only (r16-reps))
 
@@ -114,8 +115,10 @@
       "       (let ((r (http/acr-http-request \"127.0.0.1\" port \"HEAD\" (nth 2 args) (map) \"\" 10000)))\n"
       "         (if (null r) 2 (progn (print (str (get r ':status))) (print (get r ':body)) 0))))\n"
       "      ((equal mode \"POST\")\n"
-      "       (let ((r (http/acr-http-post \"127.0.0.1\" port (nth 2 args)\n"
-      "                  (map \"content-type\" \"application/json\") (nth 3 args))))\n"
+      "       (let* ((h (map \"content-type\" \"application/json\"))\n"
+      "              (hdr (if (> (len args) 4) (put h \"authorization\" (nth 4 args)) h))\n"
+      "              (r (http/acr-http-post \"127.0.0.1\" port (nth 2 args)\n"
+      "                                     hdr (nth 3 args))))\n"
       "         (if (null r) 2 (progn (print (str (get r ':status))) (print (get r ':body)) 0))))\n"
       "      ((equal mode \"FANOUT\")\n"
       "       (let* ((lines (strx/split-lines (strx/trim (read-file (nth 2 args)))))\n"
@@ -137,12 +140,16 @@
         bin-path
         (error (cat "failed compiling http_probe: " (at rc 2)))))))
 
-;; Executes one HTTP/1.1 request via http-probe binary and returns (status . body).
-(def- http-request! ((probe-bin str) (port i64) (method str) (path str) (body str)) -> (pair i64 str) (!fs-ro !exec !try)
-  (let* ((argv (cond
-                 ((equal method "GET") (list probe-bin (str port) "GET" path))
-                 ((equal method "HEAD") (list probe-bin (str port) "HEAD" path))
-                 (t (list probe-bin (str port) "POST" path body))))
+;; Sends a request without an Authorization header.
+(def- http-request! ((probe-bin str) (port i64) (method str) (path str) (body str))
+    -> (pair i64 str) (!fs-ro !exec !try)
+  (probe-request! probe-bin port method path body ""))
+
+;; Runs the HTTP probe with optional POST authorization and returns (status . body).
+(def- probe-request! ((probe-bin str) (port i64) (method str) (path str) (body str) (auth str))
+    -> (pair i64 str) (!fs-ro !exec !try)
+  (let* ((args (list probe-bin (str port) method path body))
+         (argv (if (equal auth "") args (append args (list auth))))
          (r (sh/exec-timeout 30 nil argv "")))
     (if (not (fx= (at r 0) 0))
       (error (cat "http-request failed (" method " " path "): exit=" (str (at r 0)) " stderr=" (at r 2)))
@@ -675,9 +682,79 @@
         (print "  [OK] Gate 18: Killed daemon recovers startup --bundle outside --bundle-root (200), while POST /v1/reload -> 403")
         t))))
 
-;; Runs Gates 15-18 against fault servers whose daemon PIDs are captured via exec wrappers.
+;; Save a one-item flat index. A real retrieval and rank requires all three of the
+;; listener's retriever PID, recommendation config and query dimension.
+(def- save-route-index! ((rt-bin str) (path str)) -> bool (!io !fs !fs-ro !net !exec !try)
+  (let* ((s (assert-ok "index session" (rt/rt-start rt-bin "cpu")))
+         (res (xa-try
+                (lambda ()
+                  (let* ((idx (assert-ok "create" (rt/rt-rpc s "ANN_CREATE flat ip 8")))
+                         (h (assert-ok "upload" (rt/rt-upload-f32 s (f32-vec-make 8 1.0))))
+                         (add (cat "ANN_ADD " idx " h:" (str h) " 1 none")))
+                    (assert-ok "add" (rt/rt-rpc s add))
+                    (assert-ok "save" (rt/rt-rpc s (cat "ANN_SAVE " idx " " path)))
+                    (assert-ok "free index" (rt/rt-rpc s (cat "ANN_FREE " idx)))
+                    (assert-ok "free vector" (rt/rt-rpc s (cat "FREE " (str h)))))))))
+    (rt/rt-stop s)
+    (if (eq (at res 0) 'ok) t (error (str (at res 1))))))
+
+;; Exercise the actual serve_recsys listener, not a second copy of its forwarding lambda.
+(def- check-route-auth! ((probe str) (port i64)) -> bool (!fs-ro !exec !try)
+  (let* ((body (cat "{\"query\":[1,1,1,1,1,1,1,1],\"k\":1,\"top_n\":1,"
+                    "\"dense\":[0,0,0,0],\"sparse\":[[1],[],[2]]}"))
+         (rec (http-request! probe port "POST" "/v1/recommend" body))
+         (stop "/v1/shutdown")
+         (good "Bearer route-test"))
+    (assert-eq (cat "recommend: " (cdr rec)) 200 (car rec))
+    (assert-eq "one result" 1 (get (assert-ok "json" (sjson/decode (cdr rec)))
+                                   "num_retrieved"))
+    (assert-eq "reload missing token" 401
+               (car (http-request! probe port "POST" "/v1/reload" "")))
+    (assert-eq "shutdown missing token" 401 (car (http-request! probe port "POST" stop "")))
+    (assert-eq "wrong bearer" 403
+               (car (probe-request! probe port "POST" stop "" "Bearer route-tesX")))
+    (assert-eq "valid bearer" 200 (car (probe-request! probe port "POST" stop "" good)))))
+
+;; Reuse the suite's binaries and bundle. Bound both subprocess groups: the disabled
+;; server has no shutdown endpoint, and a wiring regression must not hang proc-wait.
+(def- test-serve-routes! ((probe str) (srv str) (rt-bin str) (dir str) (bundle str))
+    -> bool (!io !fs !fs-ro !net !exec !try)
+  (let* ((index (sh/path-join dir "route.ann"))
+         (pf (sh/path-join dir "route.port"))
+         (off (sh/path-join dir "disabled.port"))
+         (cmd (list "env" "ALIEN_RECSYS_ADMIN_TOKEN=" "timeout" "-k" "2" "45"))
+         (args (list srv "--port" "0" "--rt-bin" rt-bin "--bundle" bundle
+                     "--workers" "1" "--backend" "cpu" "--port-file"))
+         (_idx (save-route-index! rt-bin index))
+         (opts (list pf "--admin-token" "route-test" "--ann-index" index
+                     "--recommend-candidate-feature" "1"))
+         (ph (proc-spawn (append cmd (append args opts))))
+         (res (xa-try (lambda () (check-route-auth! probe (wait-for-port-file! pf 1500)))))
+         (rc (proc-wait ph)))
+    (if (not (eq (at res 0) 'ok)) (error (str (at res 1))) nil)
+    (assert-eq "authorized shutdown exits cleanly" 0 rc)
+    ;; Stop the timeout supervisor immediately after the probe. It forwards TERM
+    ;; to the whole group, so the disabled case need not sleep out its deadline.
+    (let* ((wrap (list "sh" "-c" "echo $$; exec \"$@\"" "_"))
+           (p (proc-spawn (append wrap (append cmd (append args (list off))))))
+           (supervisor (strx/parse-int-strict (strx/trim (proc-read-line p))))
+           (r (xa-try (lambda ()
+                        (let ((port (wait-for-port-file! off 1500)))
+                          (http-request! probe port "POST" "/v1/shutdown" ""))))))
+      (if (and (not (null supervisor)) (fx> supervisor 1))
+        (sh/exec-cmd (list "kill" "-TERM" (str supervisor)) "")
+        nil)
+      (proc-wait p)
+      (if (not (eq (at r 0) 'ok)) (error (str (at r 1))) nil)
+      (assert-eq "admin disabled" 403 (car (at r 1))))
+    (print "  [OK] Live serve_recsys: ANN ranking, disabled admin and bearer auth")
+    t))
+
+;; Check route wiring, then run Gates 15-18 against fault servers with PID wrappers.
 (def- test-runtime-faults! ((probe-bin str) (srv-bin str) (rt-bin str) (tmpdir str) (v1-dir str) (v2-dir str)
-                            (body0 str) (ref0-v1 (pair f64 f64))) -> bool (!io !fs !fs-ro !exec !try)
+                            (body0 str) (ref0-v1 (pair f64 f64))) -> bool
+    (!io !fs !fs-ro !net !exec !try)
+  (test-serve-routes! probe-bin srv-bin rt-bin tmpdir v1-dir)
   (assert-true "sh available for fault injection" (sh/file-p "/bin/sh"))
   ;; Fault server A: reload fence (LOW-2), then stall + recovery (MED-1/LOW-1), then a clean 0-leak shutdown.
   (let* ((rt-wrap-a (write-pid-wrapper! (sh/path-join tmpdir "fa_rt.sh") (sh/path-join tmpdir "fa_rt.pid") rt-bin))

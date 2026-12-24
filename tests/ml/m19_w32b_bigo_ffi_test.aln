@@ -682,17 +682,12 @@
                                   cc-cmd alien "lib" shim-c shim-o
                                   "tests/ml/ffi/m19_w32b_bigo_cabi_test.aln" test-o test-bin
                                   cppf eff-cf ldf ldlibs
-                                  (append (list "-DALIEN_ML_HAVE_GENERATED_PTX=1")
-                                          (append (rb/cpu-leaf-defs) (list "-DALIEN_ML_HAVE_W10B_PATH_CLUSTER_LEAVES" (cat "-I" ptx-dir) "-Iext/ml")))
-                                  (append (list dlp-o dw-o hsoc-o) (w32b-keep-objs w2f nil))
+                                  (append (list "-DALIEN_ML_HAVE_GENERATED_PTX=1"
+                                                (cat "-I" ptx-dir) "-Iext/ml")
+                                          (rb/leaf-define-flags w2f))
+                                  (append (list dlp-o dw-o hsoc-o) (rb/leaf-obj-paths w2f))
                                   (list "-pthread" "-ldl" "-lm")))))
             (if (not ok-build) nil (run-test-bin! test-bin mock-so vg tmo))))))))
-
-;; Filters out -D preprocessor flags from leaf-builder output, keeping only .o paths.
-(def- w32b-keep-objs ((xs (list str)) (acc (list str))) -> (list str)
-  (if (null xs)
-    (reverse acc)
-    (w32b-keep-objs (cdr xs) (if (s/starts-with (car xs) "-D") acc (cons (car xs) acc)))))
 
 ;; Entrypoint: runs the Pure-Alien W32B Big-O, parity, Hopper SoC, and mock-CUDA eager DLPack suite.
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)

@@ -1517,6 +1517,13 @@
        (fx= (obj-hit "rt_c8b_tts_leaves.o" flags) 1)
        (fx= (obj-hit "rt_c8b_audio_omni_leaves.o" flags) 1)))
 
+;; Use the builder's .o suffix, independent of the link helper's option-prefix filter.
+(def- built-objects ((flags (list str)) (acc (list str))) -> (list str)
+  (cond
+    ((null flags) (reverse acc))
+    ((s/ends-with (car flags) ".o") (built-objects (cdr flags) (cons (car flags) acc)))
+    (t (built-objects (cdr flags) acc))))
+
 ;; Verifies the actual w2-leaf-flags selector ("w2") and "w2+w4" return the guard plus the W1C object, a leaf-only subset
 ;; selector returns none of them, and with-cpu-leaves adds guards only to compile-only argvs and is idempotent.
 (def- verify-overlay-flags! () -> bool (!io !fs !fs-ro !exec)
@@ -1537,6 +1544,9 @@
                  (and (eq (car c8b) 'ok) (fx= (length (cdr c8b)) 4) (has-c8b-leaves-p (cdr c8b))
                       (fx= (count-w1c-objs (cdr c8b)) 0) (not (has-str-p "-DALIEN_ML_HAVE_RT_OPS_LEAVES" (cdr c8b))))
                  (str (cdr c8b)))
+    (let ((objs (rb/cpu-leaf-objs ".")))
+      (expect-true "cpu-leaf-objs returns exactly the w2+w4 objects in link order"
+                   (equal objs (built-objects (cdr ov) nil)) (string-join objs " ")))
     (expect-true "leaf-only subset selector w2d carries no W1C object (so naming it never wires a harness)"
                  (and (eq (car sub) 'ok) (fx= (count-w1c-objs (cdr sub)) 0) (not (has-str-p "-DALIEN_ML_HAVE_RT_OPS_LEAVES" (cdr sub))))
                  (str (cdr sub)))
@@ -1570,6 +1580,105 @@
       (expect-true "linking argv gets the W1C object; wrapping is idempotent"
                    (and (fx= (count-w1c-objs linked) 1) (equal (rb/with-cpu-leaves linked) linked)) (string-join linked " ")))))
 
+;; Returns t iff token f names an ISA extension tracked in the daemon host-isa-tag.
+(def- expect-isa-flag-p ((f str)) -> bool
+  (or (s/starts-with f "avx") (s/starts-with f "sse") (s/starts-with f "amx")
+      (s/starts-with f "bmi") (s/starts-with f "sve") (s/starts-with f "asimd")
+      (not (null (member f (list "fma" "f16c" "popcnt" "movbe" "adx" "aes"
+                                 "pclmulqdq" "gfni" "vaes" "vpclmulqdq"
+                                 "sha_ni" "abm" "fphp" "atomics" "sha2"
+                                 "sha3" "i8mm" "bf16"))))))
+
+;; Filters xs keeping items matching pred in original order.
+(def- filter-strs ((pred (fn (str) bool)) (xs (list str)) (acc (list str))) -> (list str)
+  (if (null xs)
+    (reverse acc)
+    (filter-strs pred (cdr xs) (if (pred (car xs)) (cons (car xs) acc) acc))))
+
+;; First line starting with "flags" or "Features" in lines, or "".
+(def- first-cpuinfo-line ((lines (list str))) -> str
+  (cond
+    ((null lines) "")
+    ((or (s/starts-with (car lines) "flags") (s/starts-with (car lines) "Features"))
+     (car lines))
+    (t (first-cpuinfo-line (cdr lines)))))
+
+;; Independent expected host-isa-tag for the current host's /proc/cpuinfo.
+(def- expected-host-isa-tag () -> str !fs-ro
+  (if (not (sh/file-p "/proc/cpuinfo"))
+    "isa=unknown"
+    (let* ((line (first-cpuinfo-line (s/split-lines (read-file "/proc/cpuinfo"))))
+           (isa (s/sort-strings (filter-strs expect-isa-flag-p (s/split-ws line) nil))))
+      (cat "isa=" (string-join isa ",")))))
+
+;; Expected compute-rt-src-hash on an empty dir with no tools on PATH for one isa tag.
+(def- expected-empty-rt-hash ((isa-tag str)) -> str
+  (s/bytes-to-hex
+    (sha256
+      (cat "rt-v6:asan=0:-O3-march=native-ffp-contract=off"
+           ":gen_ptx=0:gen_spirv=0:gen_msl=0:"
+           "w1c-cpu-leaves-v3 flags:--alien-s --hidden --allow-fp-simd -O2 --verify-ir:"
+           isa-tag))))
+
+;; Runs compute-rt-src-hash on an empty dir with empty PATH and ALIEN_RUN using libdir.
+(def- empty-fp-with-lib! ((alien-run str) (empty-dir str) (script str)
+                          (libdir str)) -> str (!io !exec)
+  (let* ((r (sh/exec-in-dir empty-dir (list (cons "PATH" "") (cons "ALIEN_RUN" ""))
+                            (list alien-run "--lib-dir" libdir script) ""))
+         (out (at r 1))
+         (i (string-find out "FP=" 0)))
+    (if (or (not (fx= (at r 0) 0)) (fx< i 0))
+      (error (cat "FAIL [empty-fp probe]: " out " " (at r 2)))
+      (s/trim (sub out (fx+ i 3) (len out))))))
+
+;; Pins host-isa-tag on live /proc/cpuinfo, synthetic x86/AArch64/missing cpuinfo, and
+;; pins the exact "cpu-leaf-objs: " error-message prefix when leaf building fails.
+(def- verify-host-isa-and-leaf-objs-err! ((dir str)) -> bool (!io !fs !fs-ro !exec !try)
+  (let* ((root (sh/abs-path "."))
+         (ar (sh/path-join root "build/alien-run"))
+         (empty (sh/path-join dir "isa_empty"))
+         (_m0 (sh/mkdir-p empty))
+         (script (sh/path-join dir "isa_fp_probe.aln"))
+         (_ws (write-file script
+                          (cat "(import ml.runtime_build :as rb)\n"
+                               ";; Prints empty-dir daemon hash for host-isa-tag check.\n"
+                               "(def xa-cli-main () -> i64 (!io !fs-ro !exec)\n"
+                               "  (print (cat \"FP=\" (rb/compute-rt-src-hash \".\" \".\" "
+                               "nil nil nil nil)))\n  0)\n")))
+         (src (read-file "lib/ml/runtime_build.aln"))
+         (want-live (expected-empty-rt-hash (expected-host-isa-tag)))
+         (got-live (empty-fp-with-lib! ar empty script (sh/path-join root "lib")))
+         (arm-f (sh/path-join dir "cpuinfo_arm"))
+         (x86-f (sh/path-join dir "cpuinfo_x86"))
+         (miss-f (sh/path-join dir "cpuinfo_missing"))
+         (_wa (write-file arm-f "processor\t: 0\nFeatures\t: fp sha2 asimd bf16\n"))
+         (_wx (write-file x86-f "processor\t: 0\nflags\t\t: fpu sse4_2 avx2 fma\n"))
+         (lib-arm (sh/path-join dir "lib_isa_arm"))
+         (lib-x86 (sh/path-join dir "lib_isa_x86"))
+         (lib-miss (sh/path-join dir "lib_isa_miss"))
+         (_la (copy-build-lib! lib-arm (s/replace-all src "/proc/cpuinfo" arm-f)))
+         (_lx (copy-build-lib! lib-x86 (s/replace-all src "/proc/cpuinfo" x86-f)))
+         (_lm (copy-build-lib! lib-miss (s/replace-all src "/proc/cpuinfo" miss-f)))
+         (got-arm (empty-fp-with-lib! ar empty script lib-arm))
+         (got-x86 (empty-fp-with-lib! ar empty script lib-x86))
+         (got-miss (empty-fp-with-lib! ar empty script lib-miss))
+         (bad-repo (sh/path-join dir "bad_leaf_repo"))
+         (_mb (sh/mkdir-p bad-repo))
+         (err-r (xa-try (lambda () -> (list str) (rb/cpu-leaf-objs bad-repo)))))
+    (expect-true "host-isa-tag matches live /proc/cpuinfo ISA fingerprint"
+                 (equal got-live want-live) (cat got-live " != " want-live))
+    (expect-true "host-isa-tag parses AArch64 Features line in sorted order"
+                 (equal got-arm (expected-empty-rt-hash "isa=asimd,bf16,sha2")) got-arm)
+    (expect-true "host-isa-tag parses x86 flags line in sorted order"
+                 (equal got-x86 (expected-empty-rt-hash "isa=avx2,fma,sse4_2")) got-x86)
+    (expect-true "host-isa-tag returns isa=unknown when /proc/cpuinfo is absent"
+                 (equal got-miss (expected-empty-rt-hash "isa=unknown")) got-miss)
+    (expect-true "cpu-leaf-objs failure raises with exact cpu-leaf-objs: prefix"
+                 (and (not (eq (at err-r 0) 'ok))
+                      (s/starts-with (str (at err-r 1))
+                                     "cpu-leaf-objs: emit-ptx-overlays: "))
+                 (str err-r))))
+
 ;; Entry point: leaf audit (0-UND + hidden), direct C-ABI + UBSan + FP traps + regressions + differentials, live daemon,
 ;; AArch64 ELF64/Mach-O cross builds, the runtime_build leaf cache, and the static caller-wiring guard with its negative controls.
 (def main () -> i64 (!io !fs !fs-ro !net !exec !try)
@@ -1587,6 +1696,7 @@
                                (_c6 (verify-with-cpu-leaves-subdir! dir))
                                (_c6b (verify-daemon-key-covers-leaf-flags! dir))
                                (_c6c (verify-missing-leaf-fails-closed! dir))
+                               (_c6d (verify-host-isa-and-leaf-objs-err! dir))
                                (_c7 (verify-caller-wiring!))
                                (_c8 (verify-wiring-negative-control! dir))
                                (_c9 (verify-overlay-flags!)))
