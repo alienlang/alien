@@ -118,9 +118,6 @@ theorem EXT5_ssh_sign_positive_witness :
 -- ---------------------------------------------------------------------------
 -- EXT6..EXT11: AlienBrowser V18 WebAuthn create() Truthful-UV Safety (EXT-2)
 -- ---------------------------------------------------------------------------
--- The 300 s window needs `0 <= uts`: production checks `uts <= pnm` but no lower bound, so the fixnum age `pnm - uts`
--- can wrap for a hugely negative `uts` and still pass. Callers must supply a nonnegative clock. Follow-up in
--- `lib/os/vault_ext_access.aln`: reject a negative `uv-ts`, then drop this premise.
 theorem EXT6_webauthn_create_common_invariants
     {cdom unt ag cdj cid lcid rpm cl ul uvr uvrm uvsl uvlk rv uts nm pnm rexp fl : Int}
     (h1 : inFix61 cdom) (h2 : inFix61 unt) (h3 : inFix61 ag) (h4 : inFix61 cdj)
@@ -134,7 +131,7 @@ theorem EXT6_webauthn_create_common_invariants
     16 <= cl /\ cl <= 128 /\ 1 <= ul /\ ul <= 64 /\
     ((uvr = 0 /\ (cdom = 5 \/ cdom = 19) /\ fl = 65) \/
      (uvr = 1 /\ cdom = 19 /\ uvrm = 1 /\ uvsl = 1 /\ uvlk = 1 /\ rv = 1 /\
-      1 <= nm /\ nm <= pnm /\ pnm <= rexp /\ uts <= pnm /\ (0 <= uts -> pnm - uts <= 300000) /\ fl = 69)) := by
+      1 <= nm /\ nm <= pnm /\ pnm <= rexp /\ uts <= pnm /\ 0 <= uts /\ pnm - uts <= 300000 /\ fl = 69)) := by
   unfold os_vault_ext_access_os_vlt_ext_webauthn_create_ok_typed at h
   simp +decide only [W h1, W h2, W h3, W h4, W h5, W h6, W h7, W h8, W h9, W h10,
              W h11, W h12, W h13, W h14, W h15, W h16, W h17, W h18, W h19,
@@ -143,11 +140,9 @@ theorem EXT6_webauthn_create_common_invariants
   refine ⟨hcdj, hunt, hag, hcid, hrpm, hcl1, hcl2, hul1, hul2, ?_⟩
   rcases hbranch with hA | hB
   · left; omega
-  . have hage : 0 <= uts -> pnm - uts <= 300000 := by
-      intro h0
-      have hfix : inFix61 (pnm - uts) := by unfold inFix61 at *; omega
-      have hle := hB.1.2
-      rwa [show aFxSubInt pnm uts = pnm - uts by unfold aFxSubInt; rw [W h17, W h15, W hfix], W hfix] at hle
+  . have hfix : inFix61 (pnm - uts) := by unfold inFix61 at *; omega
+    have hle := hB.1.2
+    simp only [aFxSubInt, W h17, W h15, W hfix] at hle
     right; omega
 
 theorem EXT7_webauthn_create_no_silent_uv_downgrade
