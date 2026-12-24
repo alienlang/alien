@@ -508,81 +508,66 @@
       (reverse acc)
       (p3-topk-to-list tk tv (fx+ i 1) sz (cons (cons (i64-vec-ref tk i) (f64-vec-ref tv i)) acc))))
 
-  ;; Compact 8-worker vector bundle so p3-merge8-pos-scan stays at 9 register-friendly params (zero 16-param stack spills!).
-  (struct P3Merge8Ctx
-    (s0 f64-vec)
-    (s1 f64-vec)
-    (s2 f64-vec)
-    (s3 f64-vec)
-    (s4 f64-vec)
-    (s5 f64-vec)
-    (s6 f64-vec)
-    (s7 f64-vec))
+  ;; Cap dense Q3 workers at 4 when per-worker accumulator exceeds the 64 KiB IPC/L1 slab
+  ;; (span > 8192) unless row-to-span work amortizes extra IPC copies (rows >= span * 128).
+  (def- p3-dense-workers ((w i64) (span i64) (rows i64)) -> i64
+    (if (and (fx> w 4) (fx> span 8192) (fx< rows (fx* span 128))) 4 w))
 
-  ;; Insert finite positive (k, v) into sorted Top-K arrays (descending v, ascending k); tail-calls back to p3-merge8-pos-scan.
-  (def- p3-pos-topk-ins8 ((mctx P3Merge8Ctx) (base-k i64) (next-i i64) (hi i64) (kl i64) (nsz i64)
+  ;; Register-resident 4-worker sum skip scan: returns first i in [i..hi) with s0[i]+..+s3[i] > kth, or hi.
+  (def- p3-next-gt4 ((s0 f64-vec) (s1 f64-vec) (s2 f64-vec) (s3 f64-vec)
+                     (i i64) (hi i64) (kth f64)) -> i64
+    (if (fx>= i hi)
+      hi
+      (let ((sv (f64+ (f64+ (f64+ (f64-vec-ref s0 i) (f64-vec-ref s1 i))
+                            (f64-vec-ref s2 i))
+                      (f64-vec-ref s3 i))))
+        (if (f64> sv kth) i (p3-next-gt4 s0 s1 s2 s3 (fx+ i 1) hi kth)))))
+
+  ;; Insert finite positive (k, v) into sorted Top-K arrays for 4-worker dense merge; tail-calls p3-merge4-pos-scan.
+  (def- p3-pos-topk-ins4 ((s0 f64-vec) (s1 f64-vec) (s2 f64-vec) (s3 f64-vec)
+                          (base-k i64) (next-i i64) (hi i64) (kl i64) (nsz i64)
                           (tk !i64-vec) (tv !f64-vec) (pos i64) (k i64) (v f64)) -> (list (pair i64 f64))
     (if (fx<= pos 0)
       (let* (((tk1 !i64-vec) (i64-vec-set tk 0 k))
              ((tv1 !f64-vec) (f64-vec-set tv 0 v))
              (kth (if (fx= nsz kl) (f64-vec-ref tv1 (fx- kl 1)) -1.0)))
-        (p3-merge8-pos-scan mctx base-k next-i hi kl nsz kth tk1 tv1))
+        (p3-merge4-pos-scan s0 s1 s2 s3 base-k next-i hi kl nsz kth tk1 tv1))
       (let* ((p (fx- pos 1))
              (pk (i64-vec-ref tk p))
              (pv (f64-vec-ref tv p)))
         (if (or (f64> v pv) (and (f64= v pv) (< k pk)))
-          (p3-pos-topk-ins8 mctx base-k next-i hi kl nsz
+          (p3-pos-topk-ins4 s0 s1 s2 s3 base-k next-i hi kl nsz
                             (i64-vec-set tk pos pk) (f64-vec-set tv pos pv) p k v)
           (let* (((tk1 !i64-vec) (i64-vec-set tk pos k))
                  ((tv1 !f64-vec) (f64-vec-set tv pos v))
                  (kth (if (fx= nsz kl) (f64-vec-ref tv1 (fx- kl 1)) -1.0)))
-            (p3-merge8-pos-scan mctx base-k next-i hi kl nsz kth tk1 tv1))))))
+            (p3-merge4-pos-scan s0 s1 s2 s3 base-k next-i hi kl nsz kth tk1 tv1))))))
 
-  ;; Register-resident 8-worker sum skip scan: returns first i in [i..hi) with s0[i]+..+s7[i] > kth, or hi when none.
-  (def- p3-next-gt8 ((s0 f64-vec) (s1 f64-vec) (s2 f64-vec) (s3 f64-vec)
-                     (s4 f64-vec) (s5 f64-vec) (s6 f64-vec) (s7 f64-vec)
-                     (i i64) (hi i64) (kth f64)) -> i64
-    (if (fx>= i hi)
-      hi
-      (let ((sv (f64+ (f64+ (f64+ (f64+ (f64+ (f64+ (f64+ (f64-vec-ref s0 i) (f64-vec-ref s1 i))
-                                                    (f64-vec-ref s2 i))
-                                              (f64-vec-ref s3 i))
-                                        (f64-vec-ref s4 i))
-                                  (f64-vec-ref s5 i))
-                            (f64-vec-ref s6 i))
-                      (f64-vec-ref s7 i))))
-        (if (f64> sv kth) i (p3-next-gt8 s0 s1 s2 s3 s4 s5 s6 s7 (fx+ i 1) hi kth)))))
-
-  ;; Fused zero-alloc 8-worker merge + Top-K scan over [i..hi) in exact 0..7 left-to-right f64+ order!
-  (def- p3-merge8-pos-scan ((mctx P3Merge8Ctx) (base-k i64) (i i64) (hi i64) (kl i64) (sz i64) (kth f64)
+  ;; Fused zero-alloc 4-worker merge + Top-K scan over [i..hi) in exact 0..3 left-to-right f64+ order.
+  (def- p3-merge4-pos-scan ((s0 f64-vec) (s1 f64-vec) (s2 f64-vec) (s3 f64-vec)
+                            (base-k i64) (i i64) (hi i64) (kl i64) (sz i64) (kth f64)
                             (tk !i64-vec) (tv !f64-vec)) -> (list (pair i64 f64))
-    (let* ((s0 (p3merge8ctx-s0 mctx)) (s1 (p3merge8ctx-s1 mctx)) (s2 (p3merge8ctx-s2 mctx)) (s3 (p3merge8ctx-s3 mctx))
-           (s4 (p3merge8ctx-s4 mctx)) (s5 (p3merge8ctx-s5 mctx)) (s6 (p3merge8ctx-s6 mctx)) (s7 (p3merge8ctx-s7 mctx))
-           (j (p3-next-gt8 s0 s1 s2 s3 s4 s5 s6 s7 i hi kth)))
+    (let ((j (p3-next-gt4 s0 s1 s2 s3 i hi kth)))
       (if (fx>= j hi)
         (p3-topk-to-list tk tv 0 sz nil)
-        (let ((sv (f64+ (f64+ (f64+ (f64+ (f64+ (f64+ (f64+ (f64-vec-ref s0 j) (f64-vec-ref s1 j))
-                                                      (f64-vec-ref s2 j))
-                                                (f64-vec-ref s3 j))
-                                          (f64-vec-ref s4 j))
-                                    (f64-vec-ref s5 j))
-                              (f64-vec-ref s6 j))
-                        (f64-vec-ref s7 j))))
+        (let ((sv (f64+ (f64+ (f64+ (f64-vec-ref s0 j) (f64-vec-ref s1 j))
+                              (f64-vec-ref s2 j))
+                        (f64-vec-ref s3 j))))
           (cond
             ((fx< sz kl)
              (if (f64> sv 0.0)
-               (p3-pos-topk-ins8 mctx base-k (fx+ j 1) hi kl (fx+ sz 1) tk tv sz (+ base-k j) sv)
-               (p3-merge8-pos-scan mctx base-k (fx+ j 1) hi kl sz kth tk tv)))
+               (p3-pos-topk-ins4 s0 s1 s2 s3 base-k (fx+ j 1) hi kl (fx+ sz 1) tk tv sz (+ base-k j) sv)
+               (p3-merge4-pos-scan s0 s1 s2 s3 base-k (fx+ j 1) hi kl sz kth tk tv)))
             (t
-             (p3-pos-topk-ins8 mctx base-k (fx+ j 1) hi kl sz tk tv (fx- kl 1) (+ base-k j) sv)))))))
+             (p3-pos-topk-ins4 s0 s1 s2 s3 base-k (fx+ j 1) hi kl sz tk tv (fx- kl 1) (+ base-k j) sv)))))))
 
-  ;; Sum worker f64-vecs [wi..nw) at slot i in exact left-to-right order (general nw != 8 fallback).
+  ;; Sum worker f64-vecs [wi..nw) at slot i in exact left-to-right order (general nw != 4 fallback).
   (def- p3-sum-workers-pos ((p1s (pvec f64-vec)) (wi i64) (nw i64) (i i64) (acc f64)) -> f64
     (if (fx>= wi nw)
       acc
       (p3-sum-workers-pos p1s (fx+ wi 1) nw i (f64+ acc (f64-vec-ref (pvec-ref p1s wi) i)))))
 
-  ;; Insert finite positive (k, v) into sorted Top-K arrays for general nw != 8 workers.
+  ;; Insert finite positive (k, v) into sorted Top-K arrays for general nw != 4 workers.
   (def- p3-pos-topk-ins-gen ((p1s (pvec f64-vec)) (nw i64) (base-k i64) (next-i i64) (hi i64) (kl i64) (nsz i64)
                              (tk !i64-vec) (tv !f64-vec) (pos i64) (k i64) (v f64)) -> (list (pair i64 f64))
     (if (fx<= pos 0)
@@ -624,10 +609,9 @@
       (if (or (fx<= k 0) (fx<= n 0))
         nil
         (let ((kl (if (fx> k n) n k)))
-          (if (fx= nw 8)
-            (let ((mctx (make-p3merge8ctx (pvec-ref p1s 0) (pvec-ref p1s 1) (pvec-ref p1s 2) (pvec-ref p1s 3)
-                                          (pvec-ref p1s 4) (pvec-ref p1s 5) (pvec-ref p1s 6) (pvec-ref p1s 7))))
-              (p3-merge8-pos-scan mctx base-k lo hi kl 0 -1.0 (i64-vec-make kl 0) (s/dw-make-f64-vec-mut kl 0.0)))
+          (if (fx= nw 4)
+            (p3-merge4-pos-scan (pvec-ref p1s 0) (pvec-ref p1s 1) (pvec-ref p1s 2) (pvec-ref p1s 3)
+                                base-k lo hi kl 0 -1.0 (i64-vec-make kl 0) (s/dw-make-f64-vec-mut kl 0.0))
             (p3-merge-pos-scan-gen p1s nw base-k lo hi kl 0 -1.0
                                    (i64-vec-make kl 0) (s/dw-make-f64-vec-mut kl 0.0)))))))
 
@@ -719,30 +703,34 @@
           (cond
             ((and (fx> nc 0) (vec-ref bnds 2) (vec-ref bnds 3))
              (let* ((mn (vec-ref bnds 0)) (span (fx+ (- (vec-ref bnds 1) mn) 1))
+                    (wd (p3-dense-workers w span (c/dwtable-total-rows tbl)))
                     (p1s (s/dw-pvec-from-list
                            (pmap (lambda ((rg (pair i64 i64))) -> f64-vec
                                    (p3-dense-chunks-pos chs (fx+ (car rg) 0) (fx+ (cdr rg) 0) key-c amt-c mn
                                                         (s/dw-make-f64-vec-mut span 0.0)))
-                                 (make-worker-ranges nc w 0 nil))))
-                    (nw (pvec-len p1s))
-                    (p2-topks (pmap (lambda ((srg (pair i64 i64))) -> (list (pair i64 f64))
-                                      (p3-dense-pos-slice-topn p1s (fx+ nw 0) mn (fx+ (car srg) 0) (fx+ (cdr srg) 0) k))
-                                    (make-worker-ranges span w 0 nil))))
-               (ea/dw-topn-i64-f64 (flatten-kv-lists p2-topks nil) k)))
+                                 (make-worker-ranges nc wd 0 nil))))
+                    (nw (pvec-len p1s)))
+               (if (and (fx<= nw 4) (fx<= span 131072))
+                 (p3-dense-pos-slice-topn p1s (fx+ nw 0) mn 0 span k)
+                 (let ((p2-topks (pmap (lambda ((srg (pair i64 i64))) -> (list (pair i64 f64))
+                                         (p3-dense-pos-slice-topn p1s (fx+ nw 0) mn (fx+ (car srg) 0) (fx+ (cdr srg) 0) k))
+                                       (make-worker-ranges span wd 0 nil))))
+                   (ea/dw-topn-i64-f64 (flatten-kv-lists p2-topks nil) k)))))
             ((and (fx> nc 0) (vec-ref bnds 2))
              (let* ((mn (vec-ref bnds 0)) (span (fx+ (- (vec-ref bnds 1) mn) 1))
+                    (wd (p3-dense-workers w span (c/dwtable-total-rows tbl)))
                     (p1s (s/dw-pvec-from-list
                            (pmap (lambda ((rg (pair i64 i64))) -> (pair f64-vec u8-vec)
                                    (p3-dense-chunks chs (fx+ (car rg) 0) (fx+ (cdr rg) 0) key-c amt-c mn
                                                     (s/dw-make-f64-vec-mut span 0.0) (u8-vec-make span 0)))
-                                 (make-worker-ranges nc w 0 nil))))
+                                 (make-worker-ranges nc wd 0 nil))))
                     (nw (pvec-len p1s))
                     (p2-topks (pmap (lambda ((srg (pair i64 i64))) -> (list (pair i64 f64))
                                       (let* ((lo (fx+ (car srg) 0)) (hi (fx+ (cdr srg) 0)) (slen (fx- hi lo))
                                              (mpr (p3-dense-merge-workers p1s 0 (fx+ nw 0) lo slen
                                                                           (s/dw-make-f64-vec-mut slen 0.0) (u8-vec-make slen 0))))
                                         (ea/dw-dense-topn-i64-f64 (car mpr) (cdr mpr) (+ mn lo) 0 slen k)))
-                                    (make-worker-ranges span w 0 nil))))
+                                    (make-worker-ranges span wd 0 nil))))
                (ea/dw-topn-i64-f64 (flatten-kv-lists p2-topks nil) k)))
             (t (par-q3-tier2 sbbf-t cfg tbl chs nc key-c amt-c k w tnm)))))))
 
