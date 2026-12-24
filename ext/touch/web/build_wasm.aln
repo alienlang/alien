@@ -360,10 +360,10 @@
                           "3e0eebf3bb0fa9bea373739272f69abf31b7f0d3216f8376ed5d210c06a182ba")
          "finish_turn" (tuple "b18ee115ff6eca61ee2a42f0162ed4caa0b6146f5b605896653a7a0971684b84"
                               "b18ee115ff6eca61ee2a42f0162ed4caa0b6146f5b605896653a7a0971684b84")
-         "lay_assign_h" (tuple "5966ff9d2ef2f5f61f2e0461ce80444d9438221024fc71be373ba01749b04407"
-                               "4930d03237c3ce6c4998a05978273d62a486972f2ea397192a7bbfd4d22839db")
-         "lay_assign_w" (tuple "53df954e8f8fb742e27a0014ea7883b8728d174a5d4ce86e23cf604ac6b372e5"
-                               "53df954e8f8fb742e27a0014ea7883b8728d174a5d4ce86e23cf604ac6b372e5")
+         "lay_assign_h" (tuple "9fcfa36f792d86502c36479f63ce5fb7c0883521b991cb513a60c91f1b98a576"
+                               "f556f446cb263e4da5b21f96e694edf91cf83278027f8dcb1e2c1e37ebdd0a8a")
+         "lay_assign_w" (tuple "7ae43e7f26ea1efc2e1d41addfbd0aac14ba2ab7648cabebd080b6b9fdec3271"
+                               "7ae43e7f26ea1efc2e1d41addfbd0aac14ba2ab7648cabebd080b6b9fdec3271")
          "lay_fill" (tuple "2b18348456d24dcffdde19373377663c9fd79d14b97b01cdadc8c6a294ffd913"
                            "ea904603ac97f5a7602ec4e2b84d40194478c67c0b473ce48b90ac55190cac7c")
          "lay_round1_iw" (tuple "75238e5ac63ab60779493608f01204bb45a05a83db9ebf436ee582cd1026f520"
@@ -386,10 +386,10 @@
                            "0141c406b79aa59451066b73cba9423b8ed7eeea370c05b2bf3545dff7052fe5")
          "finish_turn" (tuple "1d368f8af71cc6c4a4a78bbe349231168c7e3f2751399c2d5650ca4d98ea4c39"
                               "1d368f8af71cc6c4a4a78bbe349231168c7e3f2751399c2d5650ca4d98ea4c39")
-         "lay_assign_h" (tuple "5966ff9d2ef2f5f61f2e0461ce80444d9438221024fc71be373ba01749b04407"
-                               "4930d03237c3ce6c4998a05978273d62a486972f2ea397192a7bbfd4d22839db")
-         "lay_assign_w" (tuple "53df954e8f8fb742e27a0014ea7883b8728d174a5d4ce86e23cf604ac6b372e5"
-                               "53df954e8f8fb742e27a0014ea7883b8728d174a5d4ce86e23cf604ac6b372e5")
+         "lay_assign_h" (tuple "9fcfa36f792d86502c36479f63ce5fb7c0883521b991cb513a60c91f1b98a576"
+                               "f556f446cb263e4da5b21f96e694edf91cf83278027f8dcb1e2c1e37ebdd0a8a")
+         "lay_assign_w" (tuple "7ae43e7f26ea1efc2e1d41addfbd0aac14ba2ab7648cabebd080b6b9fdec3271"
+                               "7ae43e7f26ea1efc2e1d41addfbd0aac14ba2ab7648cabebd080b6b9fdec3271")
          "lay_fill" (tuple "c3a98b14b0e6ded7f109b413fd8becc44110f131c08f7eaea7e6c6bcf770f863"
                            "9deb7aa4d90357c1c8fe9f668d466ac7104f845405ba1288b0a15b279e708b09")
          "lay_round1_iw" (tuple "75238e5ac63ab60779493608f01204bb45a05a83db9ebf436ee582cd1026f520"
@@ -456,7 +456,7 @@
 ;; am_reload.c carries the depth-guarded mig_val / mig_synth_default recursion
 ;; linked into the Dev engine.
 (def- bound-sources () -> (list (tuple str str))
-  (list (tuple "am_layout.c" "6c27c22738a4d3b5becdf3be2d45b142944541c2aae2e0b682bfb7c75a1b2a71")
+  (list (tuple "am_layout.c" "aca10188a36c0a98cdcbe5e97ecd145c5818334279d3d1827cb5dd72c8db3b39")
         (tuple "am_reconcile.c" "0597caf179d10731dc33ab18987b1c7a08701d54ff1fd09da0f3ebd96a7ddc04")
         (tuple "am_vm.c" "f3b3d0c01b758139f01c26876a0ae30dbf98ba13f36406e5fa759cbf6af9a4b2")
         (tuple "am_codec.c" "212b1116693c816c1a37202ff7c8ae73ab5fad7ef1686edcd68e28af8add12ca")

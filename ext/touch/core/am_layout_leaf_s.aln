@@ -80,3 +80,175 @@
         (set! line (+ line dir))
         (set! ord (+ ord 1)))))
   (return 0))
+
+;; Clamp a signed subtraction without overflowing on a negated INT64_MIN.
+(def- sat-sub ((a i64) (b i64)) -> i64
+  (let ((d i64 (- a b)))
+    (return (if (< (bit-and (bit-xor a b) (bit-xor a d)) 0)
+                (bit-xor (sar a 63) 0x7fffffffffffffff) d))))
+
+;; Meter the same passes as the C kernel; a null budget means unmetered.
+(def- flex-charge ((work (ptr i64 mut)) (units i64)) -> i64
+  (if (ptr-null? work) (return 0))
+  (let ((left i64 (ptr-load-i64 work 0)))
+    (if (< left units)
+      (progn (ptr-put-i64! work 0 0) (return -5)))
+    (ptr-put-i64! work 0 (- left units)))
+  (return 0))
+
+;; Clamp to the flex bounds even when the upper bound is below the lower bound.
+(def- flex-cap ((v i64) (mn i64) (mx i64)) -> i64
+  (let ((upper i64 (if (< v mx) v mx)))
+    (return (if (> upper mn) upper mn))))
+
+;; AmFlexItem is four 64-bit words; word 3 packs signed grow and shrink, low to high.
+(def- flex-factor ((items (ptr i64)) (off i64) (positive i64)) -> i64
+  (let ((pair i64 (ptr-load-i64 items (+ off 3))))
+    (return (sar (if (> positive 0) (shl pair 32) pair) 32))))
+
+;; Share the high-word multiply on targets without a native instruction.
+(def- flex-umulh ((a i64) (b i64)) -> i64
+  (return (umulh a b)))
+
+;; Shrink weights scale by base size and saturate in the unsigned domain.
+(def- flex-weight ((items (ptr i64)) (off i64) (positive i64)) -> i64
+  (let ((factor i64 (call-leaf flex-factor items off positive)))
+    (if (<= factor 0) (return 0))
+    (if (> positive 0) (return factor))
+    (let ((base i64 (ptr-load-i64 items off)))
+      (if (<= base 0) (return 0))
+      (return (if (= (call-leaf flex-umulh base factor) 0) (* base factor) -1)))))
+
+;; Exact floor(magnitude * weight / sum). weight <= sum, so the high word is < sum.
+(def- flex-muldiv ((mag i64) (weight i64) (sum i64)) -> i64
+  (let ((bits i64 (* mag weight)) (rem i64 (call-leaf flex-umulh mag weight)))
+    (if (= rem 0) (return (udiv bits sum)))
+    (let ((q i64 0) (n i64 64))
+      (while (> n 0)
+        (let ((carry i64 (shr rem 63)))
+          (set! rem (bit-or (shl rem 1) (shr bits 63)))
+          (set! bits (shl bits 1))
+          (set! q (shl q 1))
+          (if (or (!= carry 0) (u>= rem sum))
+            (progn (set! rem (- rem sum)) (set! q (+ q 1)))))
+        (set! n (- n 1)))
+      (return q))))
+
+;; Add/subtract an unsigned delta against the available signed headroom.
+(def- flex-target ((items (ptr i64)) (off i64) (rem i64) (sum i64)) -> i64
+  (let* ((base i64 (ptr-load-i64 items off))
+         (mag i64 (if (> rem 0) rem (neg rem)))
+         (d i64 (call-leaf flex-muldiv mag (call-leaf flex-weight items off rem) sum)))
+    (return
+      (cond
+        ((> rem 0)
+         (if (u>= d (- 0x7fffffffffffffff base)) 0x7fffffffffffffff (+ base d)))
+        ((u>= d (- base 0x8000000000000000)) 0x8000000000000000)
+        (t (- base d))))))
+
+;; Replace the transient violation bits with final flags, or compact the survivors.
+;; Positive/negative clipping use bits 2/3; bit 1 marks slack for a zero-violation pass.
+(def- flex-finish ((flags (ptr u8 mut)) (indices (ptr u32 mut)) (un i64) (viol i64)) -> i64
+  (let ((k i64 0) (result i64 0) (freeze i64 (if (> viol 0) 4 8)))
+    (while (< k un)
+      (let* ((i i64 (ptr-load-u32 indices k)) (f i64 (ptr-load-u8 flags i))
+             (slack i64 (bit-and f 2))
+             (final i64 (if (= viol 0) (+ slack 1) (if (= (bit-and f freeze) 0) 0 1))))
+        (ptr-put-u8! flags i final)
+        (if (= viol 0)
+          (set! result (bit-or result slack))
+          (if (= final 0)
+            (progn (ptr-put-u32! indices result i) (set! result (+ result 1))))))
+      (set! k (+ k 1)))
+    (return result)))
+
+;; Spend integer rounding remainder in index order, charging each full scan.
+(def- flex-round ((items (ptr i64)) (n i64) (space i64) (sizes (ptr i64 mut))
+                  (flags (ptr u8)) (work (ptr i64 mut))) -> i64
+  (let ((rem i64 space) (i i64 0))
+    (while (< i n)
+      (set! rem (call-leaf sat-sub rem (ptr-load-i64 sizes i)))
+      (set! i (+ i 1)))
+    (while (!= rem 0)
+      (if (!= (call-leaf flex-charge work n) 0) (return -5))
+      (let ((start i64 rem) (d i64 (bit-or (sar rem 63) 1))
+            (bound i64 (if (> rem 0) 2 1)))
+        (set! i 0)
+        (while (and (< i n) (!= rem 0))
+          (if (= (ptr-load-u8 flags i) 3)
+            (let ((v i64 (ptr-load-i64 sizes i)))
+              (if (!= v (ptr-load-i64 items (+ (shl i 2) bound)))
+                (progn (ptr-put-i64! sizes i (+ v d)) (set! rem (- rem d))))))
+          (set! i (+ i 1)))
+        (if (= rem start) (return 0)))))
+  (return 0))
+
+;; Resolve main-axis grow/shrink against clamped bounds. `items`, `sizes`, `flags`,
+;; and `indices` hold n entries (0..UINT32_MAX); `work` may be null. Keep the
+;; saturating sums in C order and preserve scratch writes on the fuel-error path.
+(def am_layout_s_flex_resolve ((items (ptr i64)) (n i64) (inner i64) (gaps i64) (sizes (ptr i64 mut))
+                               (flags (ptr u8 mut)) (indices (ptr u32 mut)) (work (ptr i64 mut))) -> i64
+  (if (= n 0) (return 0))
+  (if (or (u> n 0xffffffff) (ptr-null? items) (ptr-null? sizes) (ptr-null? flags) (ptr-null? indices)) (return -1))
+  (if (!= (call-leaf flex-charge work n) 0) (return -5))
+  (let ((i i64 0) (hyp i64 0) (un i64 0) (iter i64 0))
+    (while (< i n)
+      (ptr-put-u8! flags i 0)
+      (let* ((off i64 (shl i 2))
+             (v i64 (call-leaf flex-cap (ptr-load-i64 items off)
+                              (ptr-load-i64 items (+ off 1)) (ptr-load-i64 items (+ off 2)))))
+        (ptr-put-i64! sizes i v)
+        (set! hyp (call-leaf sat-add hyp v)))
+      (set! i (+ i 1)))
+    (let ((free i64 (call-leaf sat-sub (call-leaf sat-sub inner hyp) gaps))
+          (space i64 (call-leaf sat-sub inner gaps)))
+      (set! i 0)
+      (while (< i n)
+        (let ((off i64 (shl i 2)))
+          (if (or (= free 0) (<= (call-leaf flex-factor items off free) 0)
+                  (<= (ptr-load-i64 items (+ off 2)) (ptr-load-i64 items (+ off 1))))
+            (ptr-put-u8! flags i 1)
+            (progn (ptr-put-u32! indices un i) (set! un (+ un 1)))))
+        (set! i (+ i 1)))
+      (while (and (< iter n) (> un 0))
+        (if (!= (call-leaf flex-charge work un) 0) (return -5))
+        (let ((rem i64 space) (k i64 0) (sum i64 0) (viol i64 0))
+          (set! i 0)
+          (while (< i n)
+            (if (= (ptr-load-u8 flags i) 1) (set! rem (call-leaf sat-sub rem (ptr-load-i64 sizes i))))
+            (set! i (+ i 1)))
+          (while (< k un)
+            (set! rem (call-leaf sat-sub rem (ptr-load-i64 items (shl (ptr-load-u32 indices k) 2))))
+            (set! k (+ k 1)))
+          (set! k 0)
+          (while (and (!= rem 0) (< k un))
+            (let* ((w i64 (call-leaf flex-weight items (shl (ptr-load-u32 indices k) 2) rem))
+                   (s i64 (+ sum w)))
+              (set! sum (if (u< s sum) -1 s)))
+            (set! k (+ k 1)))
+          ;; The fallback below clamps and freezes the remaining indices in order.
+          (if (= sum 0) (break))
+          (set! k 0)
+          (while (< k un)
+            (let* ((j i64 (ptr-load-u32 indices k)) (off i64 (shl j 2))
+                   (target i64 (call-leaf flex-target items off rem sum))
+                   (mn i64 (ptr-load-i64 items (+ off 1))) (mx i64 (ptr-load-i64 items (+ off 2)))
+                   (v i64 (call-leaf flex-cap target mn mx))
+                   (d i64 (call-leaf sat-sub v target)))
+              (ptr-put-i64! sizes j v)
+              (ptr-put-u8! flags j (bit-or (cond ((> d 0) 4) ((< d 0) 8) (else 0))
+                                          (if (if (> rem 0) (< v mx) (> v mn)) 2 0)))
+              (set! viol (call-leaf sat-add viol d)))
+            (set! k (+ k 1)))
+          (set! un (call-leaf flex-finish flags indices un viol))
+          (if (= viol 0)
+            (if (= un 0) (return 0) (return (call-leaf flex-round items n space sizes flags work)))))
+        (set! iter (+ iter 1))))
+    (let ((k i64 0))
+      (while (< k un)
+        (let* ((j i64 (ptr-load-u32 indices k)) (off i64 (shl j 2)))
+          (ptr-put-i64! sizes j (call-leaf flex-cap (ptr-load-i64 items off)
+                                          (ptr-load-i64 items (+ off 1)) (ptr-load-i64 items (+ off 2))))
+          (ptr-put-u8! flags j 1))
+        (set! k (+ k 1)))))
+  (return 0))

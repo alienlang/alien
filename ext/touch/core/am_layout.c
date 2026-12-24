@@ -26,7 +26,19 @@
 int64_t am_layout_s_flex_positions(const int64_t *sizes, int64_t n, int64_t inner, int64_t gap,
                                    int64_t justify, int64_t *out);
 int64_t am_layout_s_place_lines(int64_t align, int64_t wrap, int64_t avail, int64_t gap, int64_t *buf, int64_t n);
+int64_t am_layout_s_flex_resolve(const int64_t *items, int64_t n, int64_t inner, int64_t gaps,
+                                int64_t *sizes, uint8_t *flags, uint32_t *indices, int64_t *work);
 #pragma GCC visibility pop
+_Static_assert(AM_ERR_FUEL == -5 && sizeof(AmFlexItem) == 32 && _Alignof(AmFlexItem) >= _Alignof(int64_t) &&
+               offsetof(AmFlexItem, base) == 0 && offsetof(AmFlexItem, min) == 8 &&
+               offsetof(AmFlexItem, max) == 16 && offsetof(AmFlexItem, grow) == 24 &&
+               offsetof(AmFlexItem, shrink) == 28 && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__, "flex resolver ABI");
+_Static_assert(_Generic(((AmFlexItem *)0)->base, int64_t: 1, default: 0) &&
+               _Generic(((AmFlexItem *)0)->min, int64_t: 1, default: 0) &&
+               _Generic(((AmFlexItem *)0)->max, int64_t: 1, default: 0) &&
+               _Generic(((AmFlexItem *)0)->grow, int32_t: 1, default: 0) &&
+               _Generic(((AmFlexItem *)0)->shrink, int32_t: 1, default: 0),
+               "flex item field types");
 _Static_assert(AM_OK == 0 && AM_ERR_INVALID == -1 && AM_JUSTIFY_START == 0 && AM_JUSTIFY_CENTER == 1 &&
                AM_JUSTIFY_END == 2 && AM_JUSTIFY_BETWEEN == 3 && AM_JUSTIFY_AROUND == 4 && AM_JUSTIFY_EVENLY == 5,
                "layout leaf ABI");
@@ -34,142 +46,10 @@ _Static_assert(AM_OK == 0 && AM_ERR_INVALID == -1 && AM_JUSTIFY_START == 0 && AM
 /* Flexbox kernel (exported for kernel differential tests)                   */
 /* ========================================================================= */
 
-#define FX_FROZEN 0x01U
-#define FX_E      0x02U
-
-static int64_t fx_clamp(const AmFlexItem *it, int64_t v) {
-    return am_clamp_i64(v, it->min, it->max < it->min ? it->min : it->max);
-}
-
-static int fx_charge(int64_t *work, int64_t units) {
-    if (work == NULL) return AM_OK;
-    if (*work < units) { *work = 0; return AM_ERR_FUEL; }
-    *work -= units;
-    return AM_OK;
-}
-
-static int64_t fx_add_u64_sat(int64_t a, uint64_t d) {
-    uint64_t room = (uint64_t)INT64_MAX - (uint64_t)a;
-    return (d >= room) ? INT64_MAX : (int64_t)((uint64_t)a + d);
-}
-
-static int64_t fx_sub_u64_sat(int64_t a, uint64_t d) {
-    uint64_t room = (uint64_t)a - (uint64_t)INT64_MIN;
-    return (d >= room) ? INT64_MIN : (int64_t)((uint64_t)a - d);
-}
-
-static uint64_t fx_weight(const AmFlexItem *it, bool positive) {
-    if (positive) return (it->grow > 0) ? (uint64_t)it->grow : 0ULL;
-    if (it->shrink <= 0 || it->base <= 0) return 0ULL;
-    /* Portable 32-bit limb saturating multiply (avoids __multi3 on freestanding wasm32). */
-    uint64_t sh = (uint64_t)(uint32_t)it->shrink, base = (uint64_t)it->base;
-    uint64_t hi = (base >> 32) * sh;
-    if (hi > 0xFFFFFFFFULL) return UINT64_MAX;
-    uint64_t lo = (base & 0xFFFFFFFFULL) * sh, hi_s = hi << 32;
-    return (lo > UINT64_MAX - hi_s) ? UINT64_MAX : (hi_s + lo);
-}
-
-static int64_t fx_target(const AmFlexItem *it, bool positive, uint64_t mag, uint64_t sum_w) {
-    uint64_t delta = am_muldiv_floor_u64(mag, fx_weight(it, positive), sum_w);
-    return positive ? fx_add_u64_sat(it->base, delta) : fx_sub_u64_sat(it->base, delta);
-}
-
 int am_flex_resolve(const AmFlexItem *items, uint32_t n, int64_t inner, int64_t total_gaps,
                     int64_t *sizes, uint8_t *fl, uint32_t *unfrozen, int64_t *work) {
-    if (n == 0U) return AM_OK;
-    if (items == NULL || sizes == NULL || fl == NULL || unfrozen == NULL) return AM_ERR_INVALID;
-    if (fx_charge(work, (int64_t)n) != AM_OK) return AM_ERR_FUEL;
-    int64_t hyp = 0;
-    for (uint32_t i = 0; i < n; ++i) {
-        fl[i] = 0;
-        sizes[i] = fx_clamp(&items[i], items[i].base);
-        hyp = am_sat_add_i64(hyp, sizes[i]);
-    }
-    int64_t free0 = am_sat_sub_i64(am_sat_sub_i64(inner, hyp), total_gaps);
-    uint32_t un = 0;
-    for (uint32_t i = 0; i < n; ++i) {
-        const AmFlexItem *it = &items[i];
-        int64_t mx = it->max < it->min ? it->min : it->max;
-        if (free0 == 0 || (free0 > 0 && it->grow <= 0) || (free0 < 0 && it->shrink <= 0) || it->min == mx)
-            fl[i] = FX_FROZEN;
-        else
-            unfrozen[un++] = i;
-    }
-    bool have_e = false;
-    for (uint32_t iter = 0; iter < n && un > 0U; ++iter) {
-        if (fx_charge(work, (int64_t)un) != AM_OK) return AM_ERR_FUEL;
-        int64_t rem = am_sat_sub_i64(inner, total_gaps);
-        for (uint32_t i = 0; i < n; ++i)
-            if ((fl[i] & FX_FROZEN) != 0U) rem = am_sat_sub_i64(rem, sizes[i]);
-        for (uint32_t k = 0; k < un; ++k) rem = am_sat_sub_i64(rem, items[unfrozen[k]].base);
-        bool positive = rem > 0;
-        uint64_t sum_w = 0;
-        if (rem != 0) {
-            for (uint32_t k = 0; k < un; ++k) {
-                uint64_t wi = fx_weight(&items[unfrozen[k]], positive);
-                sum_w = (wi > UINT64_MAX - sum_w) ? UINT64_MAX : (sum_w + wi);
-            }
-        }
-        if (rem == 0 || sum_w == 0ULL) {
-            for (uint32_t k = 0; k < un; ++k) {
-                uint32_t i = unfrozen[k];
-                sizes[i] = fx_clamp(&items[i], items[i].base);
-                fl[i] = FX_FROZEN;
-            }
-            un = 0;
-            break;
-        }
-        uint64_t mag = am_abs_u64(rem);
-        int64_t viol = 0;
-        for (uint32_t k = 0; k < un; ++k) {
-            uint32_t i = unfrozen[k];
-            int64_t target = fx_target(&items[i], positive, mag, sum_w);
-            sizes[i] = fx_clamp(&items[i], target);
-            viol = am_sat_add_i64(viol, am_sat_sub_i64(sizes[i], target));
-        }
-        if (viol == 0) {
-            for (uint32_t k = 0; k < un; ++k) {
-                uint32_t i = unfrozen[k];
-                const AmFlexItem *it = &items[i];
-                int64_t mx = it->max < it->min ? it->min : it->max;
-                bool slack = positive ? (sizes[i] < mx) : (sizes[i] > it->min);
-                fl[i] = (uint8_t)(FX_FROZEN | (slack ? FX_E : 0U));
-                if (slack) have_e = true;
-            }
-            un = 0;
-            break;
-        }
-        uint32_t keep = 0;
-        for (uint32_t k = 0; k < un; ++k) {
-            uint32_t i = unfrozen[k];
-            int64_t target = fx_target(&items[i], positive, mag, sum_w);
-            if ((viol > 0) ? (sizes[i] > target) : (sizes[i] < target)) fl[i] = FX_FROZEN;
-            else unfrozen[keep++] = i;
-        }
-        un = keep;
-    }
-    for (uint32_t k = 0; k < un; ++k) {
-        uint32_t i = unfrozen[k];
-        sizes[i] = fx_clamp(&items[i], items[i].base);
-        fl[i] = FX_FROZEN;
-    }
-    if (have_e) {
-        int64_t rem = am_sat_sub_i64(inner, total_gaps);
-        for (uint32_t i = 0; i < n; ++i) rem = am_sat_sub_i64(rem, sizes[i]);
-        while (rem != 0) {
-            if (fx_charge(work, (int64_t)n) != AM_OK) return AM_ERR_FUEL;
-            bool progress = false;
-            for (uint32_t i = 0; i < n && rem != 0; ++i) {
-                if ((fl[i] & FX_E) == 0U) continue;
-                const AmFlexItem *it = &items[i];
-                int64_t mx = it->max < it->min ? it->min : it->max;
-                if (rem > 0 && sizes[i] < mx) { sizes[i] = am_sat_add_i64(sizes[i], 1); rem -= 1; progress = true; }
-                else if (rem < 0 && sizes[i] > it->min) { sizes[i] = am_sat_sub_i64(sizes[i], 1); rem += 1; progress = true; }
-            }
-            if (!progress) break;
-        }
-    }
-    return AM_OK;
+    return (int)am_layout_s_flex_resolve((const int64_t *)(const void *)items, n, inner, total_gaps,
+                                        sizes, fl, unfrozen, work);
 }
 
 int am_flex_positions(const int64_t *sizes, uint32_t n, int64_t inner, int64_t gap,
@@ -815,23 +695,41 @@ static int lay_round1_iw(Lay *L, uint32_t idx) {
     return AM_OK;
 }
 
+/* Share input preparation across the row and both column paths. */
+static __attribute__((noinline)) void lay_flex_inputs(Lay *L, uint32_t first, uint32_t cn,
+                                                      AmFlexItem *items, bool width) {
+    for (uint32_t i = 0; i < cn; ++i) {
+        const LAux *x = &L->aux[first + i];
+        const AmLayoutStyle *cs = &x->vn->style;
+        AmFlexItem *it = &items[i];
+        it->base = cs->flex_basis_q4 >= 0 ? cs->flex_basis_q4 : (width ? x->bw : x->bh);
+        it->min = width ? cs->min_w_q4 : cs->min_h_q4;
+        it->max = width ? cs->max_w_q4 : cs->max_h_q4;
+        it->grow = cs->flex_grow; it->shrink = cs->flex_shrink;
+    }
+}
+
 static uint8_t lay_align(const AmLayoutStyle *parent, const AmLayoutStyle *child) {
     return child->align_self != 255U ? child->align_self : parent->align_items;
 }
 
-static int32_t lay_cross_size(const AmLayoutStyle *ps, const AmLayoutStyle *cs, int32_t fixed,
-                              int32_t intrinsic, int32_t inner, int32_t mn, int32_t mx) {
-    if (mx < mn) mx = mn;
-    if (fixed >= 0) return am_clamp_i32(fixed, mn, mx);
-    if (lay_align(ps, cs) == AM_ALIGN_STRETCH) return am_clamp_i32(inner, mn, mx);
-    int32_t v = intrinsic < inner ? intrinsic : inner;
-    return am_clamp_i32(v, mn, mx);
+/* Keep one copy of cross-axis sizing across four call sites. */
+static __attribute__((noinline)) int32_t lay_cross_size(const AmLayoutStyle *ps, const AmLayoutStyle *cs,
+                              int32_t intrinsic, int32_t inner, bool width) {
+    int32_t fixed = width ? cs->w_q4 : cs->h_q4;
+    int32_t mn = width ? cs->min_w_q4 : cs->min_h_q4;
+    int32_t mx = width ? cs->max_w_q4 : cs->max_h_q4;
+    int32_t v = fixed >= 0 ? fixed : (lay_align(ps, cs) == AM_ALIGN_STRETCH || inner < intrinsic ? inner : intrinsic);
+    return am_clamp_i32(v, mn, mx < mn ? mn : mx);
 }
 
 static int64_t lay_cross_pos(const AmLayoutStyle *ps, const AmLayoutStyle *cs, int64_t inner,
                              int64_t size) {
     switch (lay_align(ps, cs)) {
-        case AM_ALIGN_CENTER: return am_floor_div(inner - size, 2);
+        case AM_ALIGN_CENTER: {
+            int64_t d = inner - size;
+            return d / 2 - (d < 0 && ((uint64_t)d & 1U) != 0U);
+        }
         case AM_ALIGN_END: return inner - size;
         default: return 0;
     }
@@ -874,6 +772,36 @@ static void lay_mirror_rtl_children(Lay *L, uint32_t idx) {
     }
 }
 
+/* Find and resolve each nonempty line. Scratch indices are reused per line. */
+static int lay_flex_lines(Lay *L, const FlexTmp *t, uint32_t n, int32_t inner, int32_t gap, uint32_t *cols,
+                          uint32_t first, uint32_t *lines) {
+    uint32_t start = 0, line = 0;
+    int64_t used = 0;
+    for (uint32_t i = 0; ; ++i) {
+        int64_t b = 0;
+        if (i < n) {
+            const AmFlexItem *it = &t->items[i];
+            b = am_clamp_i64(it->base, it->min, it->max < it->min ? it->min : it->max);
+        }
+        if (i == n || (i > start && used + gap + b > inner)) {
+            uint32_t len = i - start;
+            int rc = (int)am_layout_s_flex_resolve((const int64_t *)(const void *)&t->items[start], len,
+                inner, (int64_t)gap * (len - 1U), &t->sizes[start], t->fl, t->un, &L->ctx->work);
+            if (rc != AM_OK) return am_ctx_fail(L->ctx, rc);
+            line++;
+            if (i == n) break;
+            if (cols == NULL && line > UINT16_MAX) return AM_ERR_FRAME_LIMIT;
+            start = i;
+            used = 0;
+        }
+        used += (i > start ? gap : 0) + b;
+        if (cols != NULL) cols[i] = line;
+        else L->aux[first + i].wrap_line = (uint16_t)line;
+    }
+    if (lines != NULL) *lines = line;
+    return AM_OK;
+}
+
 static int lay_assign_w(Lay *L, uint32_t idx, int32_t W) {
     AmTNode *n = &L->nodes[idx];
     const AmLayoutStyle *s = &L->aux[idx].vn->style;
@@ -888,15 +816,7 @@ static int lay_assign_w(Lay *L, uint32_t idx, int32_t W) {
         size_t mark = L->app->scratch.used;
         FlexTmp t;
         if ((rc = lay_flex_tmp(L, cn, &t)) != AM_OK) return rc;
-        for (uint32_t i = 0; i < cn; ++i) {
-            uint32_t c = n->first_child + i;
-            const AmLayoutStyle *cs = &L->aux[c].vn->style;
-            t.items[i].base = cs->flex_basis_q4 >= 0 ? cs->flex_basis_q4 : L->aux[c].bw;
-            t.items[i].min = cs->min_w_q4;
-            t.items[i].max = cs->max_w_q4;
-            t.items[i].grow = cs->flex_grow;
-            t.items[i].shrink = cs->flex_shrink;
-        }
+        lay_flex_inputs(L, n->first_child, cn, t.items, true);
         if (wrap == 0U) {
             int64_t gaps = (int64_t)s->gap_q4 * (int64_t)(cn - 1U);
             rc = am_flex_resolve(t.items, cn, inner, gaps, t.sizes, t.fl, t.un, &L->ctx->work);
@@ -911,38 +831,8 @@ static int lay_assign_w(Lay *L, uint32_t idx, int32_t W) {
                 }
             }
         } else {
-            /* Pass 1 greedy line partition against inner width; persist line index in LAux
-             * and finalize per-line widths BEFORE Pass 2 height measurement. */
-            uint32_t line_idx = 0U;
-            uint32_t line_start = 0U;
-            int64_t cur_w = 0;
-            for (uint32_t i = 0; i < cn; ++i) {
-                int64_t mx = t.items[i].max < t.items[i].min ? t.items[i].min : t.items[i].max;
-                int64_t bw = t.items[i].base;
-                if (bw < t.items[i].min) bw = t.items[i].min;
-                if (bw > mx) bw = mx;
-                if (i > line_start && cur_w + (int64_t)s->gap_q4 + bw > (int64_t)inner) {
-                    uint32_t ln = i - line_start;
-                    int64_t lgaps = (int64_t)s->gap_q4 * (int64_t)(ln - 1U);
-                    rc = am_flex_resolve(&t.items[line_start], ln, inner, lgaps,
-                                         &t.sizes[line_start], t.fl, t.un, &L->ctx->work);
-                    if (rc != AM_OK) return am_ctx_fail(L->ctx, rc);
-                    line_idx++;
-                    if (line_idx > 65535U) return AM_ERR_FRAME_LIMIT;
-                    line_start = i;
-                    cur_w = bw;
-                } else {
-                    cur_w += (i > line_start ? (int64_t)s->gap_q4 : 0) + bw;
-                }
-                L->aux[n->first_child + i].wrap_line = (uint16_t)line_idx;
-            }
-            {
-                uint32_t ln = cn - line_start;
-                int64_t lgaps = (int64_t)s->gap_q4 * (int64_t)(ln - 1U);
-                rc = am_flex_resolve(&t.items[line_start], ln, inner, lgaps,
-                                     &t.sizes[line_start], t.fl, t.un, &L->ctx->work);
-                if (rc != AM_OK) return am_ctx_fail(L->ctx, rc);
-            }
+            rc = lay_flex_lines(L, &t, cn, inner, s->gap_q4, NULL, n->first_child, NULL);
+            if (rc != AM_OK) return rc;
             for (uint32_t i = 0; i < cn; ++i) {
                 if ((rc = lay_check_q4(t.sizes[i])) != AM_OK) return rc;
                 if ((rc = lay_assign_w(L, n->first_child + i, (int32_t)t.sizes[i])) != AM_OK) return rc;
@@ -954,7 +844,7 @@ static int lay_assign_w(Lay *L, uint32_t idx, int32_t W) {
     for (uint32_t i = 0; i < cn; ++i) {
         uint32_t c = n->first_child + i;
         const AmLayoutStyle *cs = &L->aux[c].vn->style;
-        int32_t cw = lay_cross_size(s, cs, cs->w_q4, L->aux[c].iw, inner, cs->min_w_q4, cs->max_w_q4);
+        int32_t cw = lay_cross_size(s, cs, L->aux[c].iw, inner, true);
         if (L->nodes[c].child_count == 0U) {
             L->nodes[c].w = cw;
         } else if ((rc = lay_assign_w(L, c, cw)) != AM_OK) {
@@ -1038,8 +928,10 @@ static int lay_round2_ih(Lay *L, uint32_t idx) {
     return AM_OK;
 }
 
-static int lay_set_xy(AmTNode *c, int64_t x, int64_t y) {
-    if (x < AM_Q4_COORD_MIN || x > AM_Q4_COORD_MAX || y < AM_Q4_COORD_MIN || y > AM_Q4_COORD_MAX) {
+/* Share the same coordinate check across the recursive layout passes. */
+static __attribute__((noinline)) int lay_set_xy(AmTNode *c, int64_t x, int64_t y) {
+    if ((uint64_t)x - (uint64_t)AM_Q4_COORD_MIN > (uint64_t)(AM_Q4_COORD_MAX - AM_Q4_COORD_MIN) ||
+        (uint64_t)y - (uint64_t)AM_Q4_COORD_MIN > (uint64_t)(AM_Q4_COORD_MAX - AM_Q4_COORD_MIN)) {
         return AM_ERR_OVERFLOW;
     }
     c->x = (int32_t)x;
@@ -1055,88 +947,73 @@ static int lay_assign_h(Lay *L, uint32_t idx, int32_t H);
 #define AM_LAY_WASM_INLINE static
 #endif
 
-AM_LAY_WASM_INLINE int lay_assign_h_wrap_row(Lay *L, uint32_t idx, const AmLayoutStyle *s,
-                                 FlexTmp *t, int32_t iw, int32_t ih, uint8_t ac, uint8_t wrap) {
+/* A non-wrapping stack uses one line with zero cross-axis offset. */
+AM_LAY_WASM_INLINE int lay_assign_h_stack(Lay *L, uint32_t idx, const AmLayoutStyle *s,
+                                  FlexTmp *t, int32_t iw, int32_t ih, bool vertical, bool wrapped) {
     AmTNode *n = &L->nodes[idx];
-    uint32_t cn = n->child_count, nlines = (uint32_t)L->aux[n->first_child + cn - 1U].wrap_line + 1U;
-    int rc = lay_charge(L, (int64_t)nlines);
-    if (rc != AM_OK) return rc;
-    int64_t *buf = (int64_t *)am_arena_alloc_raw(&L->app->scratch, 3U * (size_t)nlines * sizeof(int64_t));
-    if (buf == NULL) return AM_ERR_OOM;
-    int64_t *lh = buf, *ly = buf + nlines, *lsz = ly + nlines;
-    am_memset(lh, 0, (size_t)nlines * sizeof(int64_t));
-    for (uint32_t i = 0U; i < cn; ++i) {
-        uint32_t c = n->first_child + i, ln = L->aux[c].wrap_line;
-        if (ln < nlines && L->aux[c].ih > lh[ln]) lh[ln] = L->aux[c].ih;
-        t->sizes[i] = L->nodes[c].w;
-    }
-    am_layout_s_place_lines(ac, wrap, ih, s->gap_q4, buf, nlines);
-    for (uint32_t i = 0U; i < cn; ) {
-        uint32_t ln = L->aux[n->first_child + i].wrap_line, j = i + 1U;
-        while (j < cn && L->aux[n->first_child + j].wrap_line == ln) j++;
-        am_flex_positions(&t->sizes[i], j - i, iw, s->gap_q4, s->justify, &t->pos[i]);
-        int64_t line_cross = lsz[ln] > AM_Q4_COORD_MAX ? AM_Q4_COORD_MAX : lsz[ln];
-        for (uint32_t k = i; k < j; ++k) {
-            uint32_t c = n->first_child + k;
-            const AmLayoutStyle *cs = &L->aux[c].vn->style;
-            int32_t chh = lay_cross_size(s, cs, cs->h_q4, L->aux[c].ih, (int32_t)line_cross, cs->min_h_q4, cs->max_h_q4);
-            if ((rc = lay_assign_h(L, c, chh)) != AM_OK) return rc;
-            if ((rc = lay_set_xy(&L->nodes[c], (int64_t)s->pad_left_q4 + t->pos[k],
-                                 (int64_t)s->pad_top_q4 + ly[ln] + lay_cross_pos(s, cs, line_cross, chh))) != AM_OK)
-                return rc;
-        }
-        i = j;
-    }
-    return AM_OK;
-}
-
-AM_LAY_WASM_INLINE int lay_assign_h_wrap_col(Lay *L, uint32_t idx, const AmLayoutStyle *s,
-                                 FlexTmp *t, int32_t iw, int32_t ih, uint8_t ac, uint8_t wrap) {
-    AmTNode *n = &L->nodes[idx];
-    uint32_t cn = n->child_count, ncols = 0U, col_start = 0U;
-    uint32_t *c_col = (uint32_t *)am_arena_alloc_raw(&L->app->scratch, (size_t)cn * sizeof(uint32_t));
-    if (c_col == NULL) return AM_ERR_OOM;
-    int64_t cur_h = 0;
+    uint32_t base = n->first_child, cn = n->child_count, nlines = 1;
+    uint32_t *cols = NULL;
     int rc;
-    for (uint32_t i = 0U; i < cn; ++i) {
-        const AmLayoutStyle *cs = &L->aux[n->first_child + i].vn->style;
-        t->items[i].base = cs->flex_basis_q4 >= 0 ? cs->flex_basis_q4 : L->aux[n->first_child + i].bh;
-        t->items[i].min = cs->min_h_q4; t->items[i].max = cs->max_h_q4;
-        t->items[i].grow = cs->flex_grow; t->items[i].shrink = cs->flex_shrink;
-        int64_t bh = fx_clamp(&t->items[i], t->items[i].base);
-        if (i > col_start && cur_h + (int64_t)s->gap_q4 + bh > (int64_t)ih) {
-            uint32_t ln = i - col_start;
-            rc = am_flex_resolve(&t->items[col_start], ln, ih, (int64_t)s->gap_q4 * (int64_t)(ln - 1U),
-                                 &t->sizes[col_start], t->fl, t->un, &L->ctx->work);
-            if (rc != AM_OK) return am_ctx_fail(L->ctx, rc);
-            am_flex_positions(&t->sizes[col_start], ln, ih, s->gap_q4, s->justify, &t->pos[col_start]);
-            ncols++; col_start = i; cur_h = bh;
-        } else {
-            cur_h += (i > col_start ? (int64_t)s->gap_q4 : 0) + bh;
+    if (vertical) {
+        if (wrapped) {
+            cols = (uint32_t *)am_arena_alloc_raw(&L->app->scratch, (size_t)cn * sizeof(uint32_t));
+            if (cols == NULL) return AM_ERR_OOM;
         }
-        c_col[i] = ncols;
+        lay_flex_inputs(L, base, cn, t->items, false);
+        if (wrapped) {
+            if ((rc = lay_flex_lines(L, t, cn, ih, s->gap_q4, cols, 0, &nlines)) != AM_OK) return rc;
+        } else {
+            rc = am_flex_resolve(t->items, cn, ih, (int64_t)s->gap_q4 * (cn - 1U),
+                                 t->sizes, t->fl, t->un, &L->ctx->work);
+            if (rc != AM_OK) return am_ctx_fail(L->ctx, rc);
+        }
+    } else {
+        if (wrapped) nlines += L->aux[base + cn - 1U].wrap_line;
+        for (uint32_t i = 0; i < cn; ++i) t->sizes[i] = L->nodes[base + i].w;
     }
-    uint32_t ln = cn - col_start;
-    rc = am_flex_resolve(&t->items[col_start], ln, ih, (int64_t)s->gap_q4 * (int64_t)(ln - 1U),
-                         &t->sizes[col_start], t->fl, t->un, &L->ctx->work);
-    if (rc != AM_OK) return am_ctx_fail(L->ctx, rc);
-    am_flex_positions(&t->sizes[col_start], ln, ih, s->gap_q4, s->justify, &t->pos[col_start]);
-    ncols++;
-    if ((rc = lay_charge(L, (int64_t)ncols)) != AM_OK) return rc;
-    int64_t *buf = (int64_t *)am_arena_alloc_raw(&L->app->scratch, 3U * (size_t)ncols * sizeof(int64_t));
-    if (buf == NULL) return AM_ERR_OOM;
-    int64_t *cw = buf, *cx = buf + ncols, *csz = cx + ncols;
-    am_memset(cw, 0, (size_t)ncols * sizeof(int64_t));
-    for (uint32_t i = 0U; i < cn; ++i)
-        if (L->nodes[n->first_child + i].w > cw[c_col[i]]) cw[c_col[i]] = L->nodes[n->first_child + i].w;
-    am_layout_s_place_lines(ac, wrap, iw, s->gap_q4, buf, ncols);
-    for (uint32_t i = 0U; i < cn; ++i) {
-        uint32_t c = n->first_child + i, l = c_col[i];
-        const AmLayoutStyle *cs = &L->aux[c].vn->style;
-        if ((rc = lay_check_q4(t->sizes[i])) != AM_OK) return rc;
-        if ((rc = lay_assign_h(L, c, (int32_t)t->sizes[i])) != AM_OK) return rc;
-        int64_t x = (int64_t)s->pad_left_q4 + cx[l] + lay_cross_pos(s, cs, csz[l], L->nodes[c].w);
-        if ((rc = lay_set_xy(&L->nodes[c], x, (int64_t)s->pad_top_q4 + t->pos[i])) != AM_OK) return rc;
+    int64_t *buf = NULL;
+    if (wrapped) {
+        if ((rc = lay_charge(L, (int64_t)nlines)) != AM_OK) return rc;
+        buf = (int64_t *)am_arena_alloc_raw(&L->app->scratch, 3U * (size_t)nlines * sizeof(int64_t));
+        if (buf == NULL) return AM_ERR_OOM;
+        am_memset(buf, 0, (size_t)nlines * sizeof(int64_t));
+        for (uint32_t i = 0; i < cn; ++i) {
+            uint32_t c = base + i, ln = vertical ? cols[i] : L->aux[c].wrap_line;
+            int32_t cross = vertical ? L->nodes[c].w : L->aux[c].ih;
+            if (ln < nlines && cross > buf[ln]) buf[ln] = cross;
+        }
+        am_layout_s_place_lines(am_layout_flags_align_content(s->layout_flags), am_layout_flags_wrap(s->layout_flags),
+                                vertical ? iw : ih, s->gap_q4, buf, nlines);
+    }
+    for (uint32_t i = 0; i < cn; ) {
+        uint32_t j = cn;
+        int64_t cross = vertical ? iw : ih, offset = 0;
+        if (wrapped) {
+            uint32_t ln = vertical ? cols[i] : L->aux[base + i].wrap_line;
+            j = i + 1U;
+            while (j < cn && (vertical ? cols[j] : L->aux[base + j].wrap_line) == ln) j++;
+            cross = buf[2U * nlines + ln];
+            if (!vertical && cross > AM_Q4_COORD_MAX) cross = AM_Q4_COORD_MAX;
+            offset = buf[nlines + ln];
+        }
+        am_flex_positions(&t->sizes[i], j - i, vertical ? ih : iw, s->gap_q4, s->justify, &t->pos[i]);
+        for (; i < j; ++i) {
+            uint32_t c = base + i;
+            const AmLayoutStyle *cs = &L->aux[c].vn->style;
+            int32_t h;
+            if (vertical) {
+                if ((rc = lay_check_q4(t->sizes[i])) != AM_OK) return rc;
+                h = (int32_t)t->sizes[i];
+            } else {
+                h = lay_cross_size(s, cs, L->aux[c].ih, (int32_t)cross, false);
+            }
+            if (L->nodes[c].child_count == 0U && L->nodes[c].kind != AM_VIEW_SCROLL_VIEW) L->nodes[c].h = h;
+            else if ((rc = lay_assign_h(L, c, h)) != AM_OK) return rc;
+            int64_t shift = offset + lay_cross_pos(s, cs, cross, vertical ? L->nodes[c].w : h);
+            rc = lay_set_xy(&L->nodes[c], (int64_t)s->pad_left_q4 + (vertical ? shift : t->pos[i]),
+                            (int64_t)s->pad_top_q4 + (vertical ? t->pos[i] : shift));
+            if (rc != AM_OK) return rc;
+        }
     }
     return AM_OK;
 }
@@ -1182,52 +1059,12 @@ static int lay_assign_h(Lay *L, uint32_t idx, int32_t H) {
     if (n->kind == AM_VIEW_VSTACK || n->kind == AM_VIEW_HSTACK) {
         bool vertical = n->kind == AM_VIEW_VSTACK;
         uint8_t wrap = am_layout_flags_wrap(s->layout_flags);
-        uint8_t ac = am_layout_flags_align_content(s->layout_flags);
         bool do_wrap = (wrap != 0U) && (!vertical || s->h_q4 >= 0);
         size_t mark = L->app->scratch.used;
         FlexTmp t;
         if ((rc = lay_flex_tmp(L, cn, &t)) != AM_OK) return rc;
-        if (!do_wrap) {
-            for (uint32_t i = 0; i < cn; ++i) {
-                uint32_t c = n->first_child + i;
-                const AmLayoutStyle *cs = &L->aux[c].vn->style;
-                if (vertical) {
-                    t.items[i].base = cs->flex_basis_q4 >= 0 ? cs->flex_basis_q4 : L->aux[c].bh;
-                    t.items[i].min = cs->min_h_q4; t.items[i].max = cs->max_h_q4;
-                    t.items[i].grow = cs->flex_grow; t.items[i].shrink = cs->flex_shrink;
-                } else {
-                    t.sizes[i] = L->nodes[c].w;
-                }
-            }
-            if (vertical) {
-                rc = am_flex_resolve(t.items, cn, ih, (int64_t)s->gap_q4 * (int64_t)(cn - 1U),
-                                     t.sizes, t.fl, t.un, &L->ctx->work);
-                if (rc != AM_OK) return am_ctx_fail(L->ctx, rc);
-            }
-            am_flex_positions(t.sizes, cn, vertical ? ih : iw, s->gap_q4, s->justify, t.pos);
-            for (uint32_t i = 0; i < cn; ++i) {
-                uint32_t c = n->first_child + i;
-                const AmLayoutStyle *cs = &L->aux[c].vn->style;
-                int32_t chh; int64_t x, y;
-                if (vertical) {
-                    if ((rc = lay_check_q4(t.sizes[i])) != AM_OK) return rc;
-                    chh = (int32_t)t.sizes[i];
-                    x = s->pad_left_q4 + lay_cross_pos(s, cs, iw, L->nodes[c].w);
-                    y = s->pad_top_q4 + t.pos[i];
-                } else {
-                    chh = lay_cross_size(s, cs, cs->h_q4, L->aux[c].ih, ih, cs->min_h_q4, cs->max_h_q4);
-                    x = s->pad_left_q4 + t.pos[i];
-                    y = s->pad_top_q4 + lay_cross_pos(s, cs, ih, chh);
-                }
-                if (L->nodes[c].child_count == 0U && L->nodes[c].kind != AM_VIEW_SCROLL_VIEW) L->nodes[c].h = chh;
-                else if ((rc = lay_assign_h(L, c, chh)) != AM_OK) return rc;
-                if ((rc = lay_set_xy(&L->nodes[c], x, y)) != AM_OK) return rc;
-            }
-        } else {
-            rc = vertical ? lay_assign_h_wrap_col(L, idx, s, &t, iw, ih, ac, wrap)
-                          : lay_assign_h_wrap_row(L, idx, s, &t, iw, ih, ac, wrap);
-            if (rc != AM_OK) return rc;
-        }
+        rc = lay_assign_h_stack(L, idx, s, &t, iw, ih, vertical, do_wrap);
+        if (rc != AM_OK) return rc;
         L->app->scratch.used = mark;
         if (am_layout_flags_rtl(s->layout_flags) != 0U) lay_mirror_rtl_children(L, idx);
         return AM_OK;
@@ -1236,7 +1073,7 @@ static int lay_assign_h(Lay *L, uint32_t idx, int32_t H) {
     for (uint32_t i = 0; i < cn; ++i) {
         uint32_t c = n->first_child + i;
         const AmLayoutStyle *cs = &L->aux[c].vn->style;
-        int32_t chh = lay_cross_size(s, cs, cs->h_q4, L->aux[c].ih, ih, cs->min_h_q4, cs->max_h_q4);
+        int32_t chh = lay_cross_size(s, cs, L->aux[c].ih, ih, false);
         if (L->nodes[c].child_count == 0U && L->nodes[c].kind != AM_VIEW_SCROLL_VIEW) L->nodes[c].h = chh;
         else if ((rc = lay_assign_h(L, c, chh)) != AM_OK) return rc;
         if ((rc = lay_set_xy(&L->nodes[c], s->pad_left_q4 + lay_cross_pos(s, cs, iw, L->nodes[c].w),
