@@ -138,22 +138,23 @@
                  (t (css-unescape-go s (fx+ i 2) n val? (strbuf-push-byte! sb (if (and val? (css-ws? b1)) 30 b1)))))))))))
   ;; True when a CSS identifier starts at i (CSS Syntax 3 "would start an ident sequence").
   (def- ident-start? ((s str) (i i64) (n i64)) -> bool
-    (let ((b (lim/lim-b-at s i)))
+    (let ((b (byte s i)))
       (cond
         ((_cu/name-start? b) t)
         ((fx= b 92) (escape-at? s i n))
         ((fx= b 45) (and (fx< (fx+ i 1) n)
-                         (let ((c (lim/lim-b-at s (fx+ i 1))))
-                           (or (_cu/name-start? c) (fx= c 45) (escape-at? s (fx+ i 1) n)))))
+                         (let ((c (byte s (fx+ i 1))))
+                           (or (_cu/name-start? c) (fx= c 45) (and (fx= c 92) (escape-at? s (fx+ i 1) n))))))
         (t nil))))
   ;; Index just past the identifier that starts at i: its identifier bytes and escapes.
   ;; End of a CSS identifier starting at `i` (ASCII ident bytes, non-ASCII UTF-8 bytes >= 128, and valid CSS escapes).
   (def- ident-end ((s str) (i i64) (n i64)) -> i64
-    (cond
-      ((fx>= i n) n)
-      ((let ((b (lim/lim-b-at s i))) (or (_cu/ident-byte? b) (fx>= b 128))) (ident-end s (fx+ i 1) n))
-      ((escape-at? s i n) (ident-end s (escape-end s i n) n))
-      (t i)))
+    (if (fx>= i n) n
+      (let ((b (byte s i)))
+        (cond
+          ((or (_cu/ident-byte? b) (fx>= b 128)) (ident-end s (fx+ i 1) n))
+          ((and (fx= b 92) (escape-at? s i n)) (ident-end s (escape-end s i n) n))
+          (t i)))))
   ;; True when the identifier s[i, e) reads word (lowercase ASCII) in any ASCII case once escapes are decoded, so
   ;; `u\72l` and `\55 RL` read `url`; an identifier without escapes is compared directly with zero allocation.
   (def- ident-is? ((s str) (i i64) (e i64) (word str)) -> bool
@@ -166,30 +167,30 @@
   (def- url-rp ((s str) (i i64) (n i64)) -> i64
     (cond
       ((fx>= i n) n)
-      ((fx= (lim/lim-b-at s i) 41) i)
-      ((and (fx= (lim/lim-b-at s i) 92) (fx< (fx+ i 1) n)) (url-rp s (fx+ i 2) n))
+      ((fx= (byte s i) 41) i)
+      ((and (fx= (byte s i) 92) (fx< (fx+ i 1) n)) (url-rp s (fx+ i 2) n))
       (t (url-rp s (fx+ i 1) n))))
   ;; Index just past the token at i that every scanner reads as one unit: a quoted string, an unquoted url(...) token
   ;; (CSS Syntax 3 consumes it up to its `)`, quotes included, so `url(x"y)` opens no string; a quoted argument is left
   ;; to the string rule) or an identifier with its escapes (`\7d` is never a `}`); otherwise i + 1. The bytes scanners
   ;; look for (`{`, `}`, `;`, `,`, brackets) never start such a token.
   (def- atom-end ((s str) (i i64) (n i64)) -> i64
-    (let ((b (lim/lim-b-at s i)))
+    (let ((b (byte s i)))
       (cond
         ((or (fx= b 34) (fx= b 39)) (css-skip-str s (fx+ i 1) n b))
-        ((ident-start? s i n)
-         (let ((e (ident-end s i n)))
-           (if (and (fx< e n) (fx= (lim/lim-b-at s e) 40) (ident-is? s i e "url"))
+        ((or (_cu/name-start? b) (and (or (fx= b 45) (fx= b 92)) (ident-start? s i n)))
+         (let ((e (ident-end s (if (fx= b 92) (escape-end s i n) (fx+ i 1)) n)))
+           (if (and (fx< e n) (fx= (byte s e) 40) (ident-is? s i e "url"))
              (let ((j (css-trim-l s (fx+ e 1) n)))
                (cond
-                 ((and (fx< j n) (or (fx= (lim/lim-b-at s j) 34) (fx= (lim/lim-b-at s j) 39))) e)
+                 ((and (fx< j n) (or (fx= (byte s j) 34) (fx= (byte s j) 39))) e)
                  (t (let ((rp (url-rp s j n))) (if (fx< rp n) (fx+ rp 1) n)))))
              e)))
         (t (fx+ i 1)))))
   ;; First index in [i, n) of byte c1 or c2 outside strings, unquoted url(...), escapes, and `()`/`[]` nesting (`-1` if unclosed or absent).
   (def- find-unquoted ((s str) (i i64) (n i64) (c1 i64) (c2 i64) (pd i64) (bd i64)) -> i64
     (if (fx>= i n) -1
-      (let ((b (lim/lim-b-at s i)))
+      (let ((b (byte s i)))
         (cond ((and (fx= pd 0) (fx= bd 0) (or (fx= b c1) (fx= b c2))) i)
               ((fx= b 40) (find-unquoted s (fx+ i 1) n c1 c2 (fx+ pd 1) bd))
               ((fx= b 41) (find-unquoted s (fx+ i 1) n c1 c2 (if (fx> pd 0) (fx- pd 1) 0) bd))
@@ -389,7 +390,7 @@
   ;; Scan end of one top-level `sep`-terminated segment inside `s[i, end)` (when `no-bang?` is true, also stops on top-level `!` for CSSOM validation).
   (def- decl-seg-end ((s str) (i i64) (end i64) (sep i64) (depth i64) (no-bang? bool)) -> i64
     (if (fx>= i end) end
-      (let ((b (lim/lim-b-at s i)))
+      (let ((b (byte s i)))
         (if (and (fx= depth 0) (or (fx= b sep) (and no-bang? (fx= b 33)))) i
           (let ((op? (or (fx= b 40) (fx= b 91) (fx= b 123)))
                 (cl? (or (fx= b 41) (fx= b 93) (fx= b 125))))

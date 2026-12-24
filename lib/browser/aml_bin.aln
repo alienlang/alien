@@ -26,15 +26,30 @@
   ;; Zero-copy IEEE CRC-32 of AMLB buffer skipping the 4-byte CRC field at [16..20).
   (def- aml-crc32-header-body ((buf str) (n i64)) -> i64 (if (fx< n 20) 0
       (crc32-ieee-str (crc32-ieee-str 0 buf 0 16) buf 20 (fx- n 20))))
-  ;; Fast local unsigned byte-order less-than comparison (avoids cross-module calls in hot STRS loop).
-  (def- bytes-lt-go? ((a str) (b str) (i i64) (na i64) (nb i64)) -> bool (cond ((and (fx>= i na) (fx>= i nb)) nil)
-      ((fx>= i na) t) ((fx>= i nb) nil) (t (let ((ba (byte a i)) (bb (byte b i))) (cond ((fx< ba bb) t)
-           ((fx> ba bb) nil) (t (bytes-lt-go? a b (fx+ i 1) na nb)))))))
-  ;; Skip the common prefix 4 bytes at a time with big-endian word compares, then finish byte-wise.
-  (def- bytes-lt-w4? ((a str) (b str) (i i64) (na i64) (nb i64)) -> bool (if (or (fx> (fx+ i 4) na) (fx> (fx+ i 4) nb))
-      (bytes-lt-go? a b i na nb) (let ((wa (bytes-u32be-at a i)) (wb (bytes-u32be-at b i)))
-        (if (fx= wa wb) (bytes-lt-w4? a b (fx+ i 4) na nb) (fx< wa wb)))))
-  (def- bytes-lt? ((a str) (b str)) -> bool (bytes-lt-w4? a b 0 (len a) (len b)))
+  ;; Fast local unsigned byte-order less-than comparison (avoids BCE loop-versioning prelude on short strings).
+  (def- bytes-lt-go? ((a str) (b str) (i i64) (na i64) (nb i64)) -> bool
+    (cond
+      ((fx>= i nb) nil)
+      ((fx>= i na) t)
+      (t (let ((ba (byte a i)) (bb (byte b i)))
+           (if (fx= ba bb) (bytes-lt-go? a b (fx+ i 1) na nb) (fx< ba bb))))))
+  ;; Unrolled 0/4-byte big-endian word prefix compare before scalar tail (zero loop prologue for <= 8B prefixes).
+  (def- bytes-lt? ((a str) (b str)) -> bool
+    (let ((na (len a))
+          (nb (len b)))
+      (cond
+        ((or (fx= na 0) (fx= nb 0)) (fx< na nb))
+        ((not (fx= (byte a 0) (byte b 0))) (fx< (byte a 0) (byte b 0)))
+        ((and (fx>= na 4) (fx>= nb 4))
+         (let ((wa (bytes-u32be-at a 0))
+               (wb (bytes-u32be-at b 0)))
+           (cond
+             ((not (fx= wa wb)) (fx< wa wb))
+             ((and (fx>= na 8) (fx>= nb 8))
+              (let ((wa1 (bytes-u32be-at a 4)) (wb1 (bytes-u32be-at b 4)))
+                (if (not (fx= wa1 wb1)) (fx< wa1 wb1) (bytes-lt-go? a b 8 na nb))))
+             (t (bytes-lt-go? a b 4 na nb)))))
+        (t (bytes-lt-go? a b 1 na nb)))))
   ;; Zero-alloc packed canonical LEB128 uvarint reader loop: returns `(next-pos << 32) | val`, or -1 on error (1..5 bytes, [0..2^32-1]).
   (def- read-uv-pk-go ((buf str) (pos i64) (end i64) (sh i64) (acc i64)) -> i64
     (if (fx>= pos end) -1 (let ((b (byte buf pos))) (cond ((or (fx= sh 28) (fx< b 128))
@@ -94,6 +109,17 @@
                   ((and (fx= sc 2) (not (utf8-ok? s))) (res/Err "ERR_UTF8:"))
                   ((or (fx= sc 1) (and (fx= sc 2) (str-has-nul? s 0 sl)) (and has-prev (not (bytes-lt? prev s)))) (res/Err "ERR_BINARY:"))
                   (t (decode-strs-any-loop buf p2 end (fx+ idx 1) cnt s t v2? clean (fx+ cum-bytes sl) max-bytes (vec-set out idx s)))))))))))
+  ;; Fast 7-param STRS v2 clean-ASCII decoder (total section bytes <= max-bytes verified once upfront).
+  (def- decode-strs-v2-clean ((buf str) (pos i64) (end i64) (idx i64) (cnt i64) (prev str) (out (!vec str))) -> (res/Result (vec str) str)
+    (if (fx= idx cnt)
+      (if (not (fx= pos end)) (res/Err "ERR_BINARY:") (res/Ok out))
+      (bind (sl p1) (read-uv-2v buf pos end)
+        (if (fx< sl 0) (res/Err "ERR_BINARY:")
+          (let ((p2 (fx+ p1 sl)))
+            (if (or (fx> sl 65536) (fx> p2 end)) (res/Err "ERR_LIMIT:")
+              (let ((s (sub buf p1 p2)))
+                (if (and (fx> idx 0) (not (bytes-lt? prev s))) (res/Err "ERR_BINARY:")
+                  (decode-strs-v2-clean buf p2 end (fx+ idx 1) cnt s (vec-set out idx s))))))))))
   ;; Decode STRS v1 or v2 section.
   (def- decode-strs-sec-any ((buf str) (off i64) (slen i64) (v2? bool) (lims lim/BrowserLimits)) -> (res/Result (vec str) str)
     (let* ((end (fx+ off slen))
@@ -110,14 +136,16 @@
             (if (fx> cnt (lim/browserlimits-max-strings lims))
               (res/Err "ERR_LIMIT:")
               (let* ((rem-b (fx- end p1))
+                     (max-b (lim/browserlimits-max-string-bytes lims))
                      (n-alloc
                        (cond
                          ((fx< cnt rem-b) cnt)
                          ((fx> rem-b 0) rem-b)
-                         (t 0))))
-                (decode-strs-any-loop buf p1 end 0 cnt "" nil v2?
-                  (and v2? (ascii-no-nul-range? buf (if (and (fx< p1 end) (fx= (byte buf p1) 0)) (fx+ p1 1) p1) end))
-                  0 (lim/browserlimits-max-string-bytes lims) (vec-make n-alloc "")))))))))
+                         (t 0)))
+                     (clean (and v2? (ascii-no-nul-range? buf (if (and (fx< p1 end) (fx= (byte buf p1) 0)) (fx+ p1 1) p1) end))))
+                (if (and clean (fx<= rem-b max-b))
+                  (decode-strs-v2-clean buf p1 end 0 cnt "" (vec-make n-alloc ""))
+                  (decode-strs-any-loop buf p1 end 0 cnt "" nil v2? clean 0 max-b (vec-make n-alloc ""))))))))))
   ;; Invariant NODE v2 decode context (buffer, section end, limits, table counts, string pool) passed as one arg.
   (struct V2Ctx (buf str) (end i64) (max-d i64) (nc-max i64) (styl-cnt i64) (ep-cnt i64) (h-cnt i64) (e-cnt i64)
                 (strs (vec str)))
@@ -253,33 +281,63 @@
           (if (fx> prem 1)
             (values nil pfr rst (fx- prem 1) pacc (fx- depth 1))
             (v2-close-up pfr pacc rst (fx- depth 1)))))))
-  ;; Try decoding one !has-ext, !has-kids, k<47 leaf at buf[pos..end) for zero-frame 1/2-leaf container fast path.
-  (def- v2-try-leaf ((buf str) (pos i64) (end i64) (strs (vec str)) (scnt i64))
-      -> (values (? ast/AmlNode) i64 i64 bool)
-    (if (fx>= pos end) (values nil pos 0 nil)
+  ;; Try decoding one !has-ext, k<47 element at buf[pos..end): either a leaf (dc=1) or a 1-leaf box (dc=2 when can-1box?).
+  ;; Returns 4 register values `(values nd-or-nil next-pos umask-bits (dc<<1 | hs-bit))` (zero TLS spill).
+  (def- v2-try-elem ((buf str) (pos i64) (end i64) (strs (vec str)) (scnt i64) (rem-n i64) (can-1box? bool)) -> (values (? ast/AmlNode) i64 i64 i64)
+    (if (or (fx>= pos end) (fx<= rem-n 0))
+      (values nil pos 0 0)
       (let ((tag (byte buf pos)))
-        (if (or (not (fx= (fxand tag 192) 0)) (fx>= tag 47))
-          (values nil pos 0 nil)
-          (bind (sid p1) (read-uv-2v buf (fx+ pos 1) end)
-            (if (or (fx< sid 0) (fx>= sid scnt)) (values nil pos 0 nil)
-              (let ((uses-s? (not (fx= (fxand (fxshr 149565793632256 tag) 1) 0))))
-                (bind (str-id p2) (if uses-s? (read-uv-2v buf p1 end) (values 4294967295 p1))
-                  (if (or (fx< str-id 0) (and uses-s? (fx>= str-id (len strs))))
-                    (values nil pos 0 nil)
-                    (values (ast/make-amlnode tag 0 sid 65535 (if uses-s? (vec-ref strs str-id) "") 0 0 nil nil)
-                            p2 (fxshl 1 sid) (not (fx= (fxand (fxshr 140752520740864 tag) 1) 0))))))))))))
-  ;; Try decoding a 1-child or 2-child !has-ext leaf-only container without allocating V2Frame/V2Cell/acc/reverse.
+        (if (or (not (fx= (fxand tag 128) 0)) (fx>= (fxand tag 63) 47))
+          (values nil pos 0 0)
+          (let ((k (fxand tag 63))
+                (has-k (not (fx= (fxand tag 64) 0))))
+            (if (and has-k (or (not can-1box?) (fx< rem-n 2)))
+              (values nil pos 0 0)
+              (bind (sid p1) (read-uv-2v buf (fx+ pos 1) end)
+                (if (or (fx< sid 0) (fx>= sid scnt))
+                  (values nil pos 0 0)
+                  (let ((uses-s? (not (fx= (fxand (fxshr 149565793632256 k) 1) 0))))
+                    (bind (str-id p2)
+                      (if uses-s? (read-uv-2v buf p1 end) (values 4294967295 p1))
+                      (if (or (fx< str-id 0) (and uses-s? (fx>= str-id (len strs))))
+                        (values nil pos 0 0)
+                        (let ((txt (if uses-s? (vec-ref strs str-id) ""))
+                              (u0 (fxshl 1 sid))
+                              (h0 (fxand (fxshr 140752520740864 k) 1)))
+                          (cond
+                            ((not has-k)
+                             (values (ast/make-amlnode k 0 sid 65535 txt 0 0 nil nil) p2 u0 (fxor 2 h0)))
+                            ((or (fx>= p2 end) (not (fx= (byte buf p2) 1)) (fx>= (fx+ p2 1) end))
+                             (values nil pos 0 0))
+                            (t
+                             (let ((ctag (byte buf (fx+ p2 1))))
+                               (if (or (not (fx= (fxand ctag 192) 0)) (fx>= ctag 47))
+                                 (values nil pos 0 0)
+                                 (bind (csid p3) (read-uv-2v buf (fx+ p2 2) end)
+                                   (if (or (fx< csid 0) (fx>= csid scnt)) (values nil pos 0 0)
+                                     (let ((cuses? (not (fx= (fxand (fxshr 149565793632256 ctag) 1) 0))))
+                                       (bind (cstr p4) (if cuses? (read-uv-2v buf p3 end) (values 4294967295 p3))
+                                         (if (or (fx< cstr 0) (and cuses? (fx>= cstr (len strs))))
+                                           (values nil pos 0 0)
+                                           (let ((cnd (ast/make-amlnode ctag 0 csid 65535 (if cuses? (vec-ref strs cstr) "") 0 0 nil nil))
+                                                 (h1 (fxand (fxshr 140752520740864 ctag) 1)))
+                                             (values (ast/make-amlnode k 0 sid 65535 txt 0 0 nil (list cnd))
+                                                     p4 (fxor u0 (fxshl 1 csid)) (fxor 4 (fxor h0 h1)))))))))))))))))))))))))
+  ;; Try decoding a 1-child or 2-child !has-ext container of leaves/1-leaf boxes without V2Frame/V2Cell/close-up/reverse.
+  ;; Returns `(values nd-or-nil next-pos umask-bits (dc<<1 | hs-bit))`.
   (def- v2-try-small-box ((buf str) (p3 i64) (end i64) (strs (vec str)) (scnt i64)
-                          (k i64) (sid i64) (txt str) (cc i64))
-      -> (values (? ast/AmlNode) i64 i64 bool)
-    (bind (nd0 p4 u0 h0) (v2-try-leaf buf p3 end strs scnt)
+                          (k i64) (sid i64) (txt str) (cc i64) (rem-n i64) (can-1box? bool))
+      -> (values (? ast/AmlNode) i64 i64 i64)
+    (bind (nd0 p4 u0 ch0) (v2-try-elem buf p3 end strs scnt rem-n can-1box?)
       (cond
-        ((null nd0) (values nil p3 0 nil))
-        ((fx= cc 1) (values (ast/make-amlnode k 0 sid 65535 txt 0 0 nil (list nd0)) p4 u0 h0))
-        (t (bind (nd1 p5 u1 h1) (v2-try-leaf buf p4 end strs scnt)
-             (if (null nd1)
-               (values nil p3 0 nil)
-               (values (ast/make-amlnode k 0 sid 65535 txt 0 0 nil (list nd0 nd1)) p5 (fxor u0 u1) (or h0 h1))))))))
+        ((null nd0) (values nil p3 0 0))
+        ((fx= cc 1) (values (ast/make-amlnode k 0 sid 65535 txt 0 0 nil (list nd0)) p4 u0 ch0))
+        (t (let ((dc0 (fxshr ch0 1)))
+             (bind (nd1 p5 u1 ch1) (v2-try-elem buf p4 end strs scnt (fx- rem-n dc0) can-1box?)
+               (if (null nd1)
+                 (values nil p3 0 0)
+                 (values (ast/make-amlnode k 0 sid 65535 txt 0 0 nil (list nd0 nd1))
+                         p5 (fxor u0 u1) (fxor (fxshl (fx+ dc0 (fxshr ch1 1)) 1) (fxor (fxand ch0 1) (fxand ch1 1)))))))))))
   ;; Single-function self-tail-recursive NODE v2 decoder: keeps typed cur-fr & unboxed depth in loop params
   ;; (eliminating per-node V2Cell/V2Frame tag checks & cur branch), allocates 1 V2Cell on push (not 2),
   ;; and short-circuits 1/2-leaf containers with zero frame/stack/reverse allocations.
@@ -317,12 +375,13 @@
                                       (decode-v2-loop cx nfr nstk nrem nacc ndep p2 cnt1 um1 mp1 hs1)))))
                               (bind (cc p3) (read-uv-2v buf p2 end)
                                 (if (or (fx<= cc 0) (fx> cc (fx- nc-max cnt1))) (res/Err "ERR_BINARY:")
-                                  (bind (sb psb usb hsb)
+                                  (bind (sb psb usb chsb)
                                     (if (and (fx<= cc 2) (fx<= scnt 60) (fx< depth max-d))
-                                      (v2-try-small-box buf p3 end strs scnt k sid txt cc)
-                                      (values nil p3 0 nil))
+                                      (v2-try-small-box buf p3 end strs scnt k sid txt cc (fx- nc-max cnt1) (fx<= (fx+ depth 2) max-d))
+                                      (values nil p3 0 0))
                                     (if (not (null sb))
-                                      (let ((cnt2 (fx+ cnt1 cc)) (um2 (fxor um1 usb)) (hs2 (or hs1 hsb)))
+                                      (let ((cnt2 (fx+ cnt1 (fxshr chsb 1))) (um2 (fxor um1 usb))
+                                            (hs2 (or hs1 (not (fx= (fxand chsb 1) 0)))))
                                         (if (fx> rem 1)
                                           (decode-v2-loop cx cur-fr stk (fx- rem 1) (cons sb acc) depth psb cnt2 um2 mp1 hs2)
                                           (bind (root1 nfr nstk nrem nacc ndep) (v2-close-up cur-fr (cons sb acc) stk depth)
@@ -428,31 +487,42 @@
             (li (enc/aml-u32-le-str buf (fx+ off 4))) (di (enc/aml-u32-le-str buf (fx+ off 8))) (sn (len strs)))
         (if (or (fx>= ti sn) (fx>= li sn) (fx>= di sn)) (res/Err "ERR_BINARY:")
           (res/Ok (ast/make-amlmeta (at strs ti) (at strs li) (at strs di)))))))
-  ;; Decode one 64-byte ComputedStyle record and validate all enums and reserved bits.
-  (def- decode-style-rec ((raw str)) -> (res/Result ast/ComputedStyle str)
-    (let* ((pt (enc/aml-i16-le-str raw 24)) (pr (enc/aml-i16-le-str raw 26))
-           (pb (enc/aml-i16-le-str raw 28)) (pl (enc/aml-i16-le-str raw 30))
-           (aj (lim/lim-b-at raw 61)) (twf (lim/lim-b-at raw 62)) (gc (lim/lim-b-at raw 63)))
+  ;; Signed 16-bit and 32-bit little-endian readers at offset o in buf (zero cross-module calls).
+  (def- i16-at ((s str) (o i64)) -> i64 (let ((v (bytes-u16-at s o))) (if (fx>= v 32768) (fx- v 65536) v)))
+  (def- i32-at ((s str) (o i64)) -> i64 (let ((v (bytes-u32-at s o))) (if (fx>= v 2147483648) (fx- v 4294967296) v)))
+  ;; Zero-alloc 64-byte big-endian unsigned lex compare of buf[p0..p0+64) < buf[p1..p1+64).
+  (def- slice64-lt? ((buf str) (p0 i64) (p1 i64) (i i64)) -> bool
+    (if (fx>= i 64) nil
+      (let ((wa (bytes-u32be-at buf (fx+ p0 i))) (wb (bytes-u32be-at buf (fx+ p1 i))))
+        (if (fx= wa wb) (slice64-lt? buf p0 p1 (fx+ i 4)) (fx< wa wb)))))
+  ;; Decode one 64-byte ComputedStyle record directly at buf[pos..pos+64) (zero substring alloc).
+  (def- decode-style-rec-at ((buf str) (pos i64)) -> (res/Result ast/ComputedStyle str)
+    (let* ((pt (i16-at buf (fx+ pos 24))) (pr (i16-at buf (fx+ pos 26)))
+           (pb (i16-at buf (fx+ pos 28))) (pl (i16-at buf (fx+ pos 30)))
+           (aj (byte buf (fx+ pos 61))) (twf (byte buf (fx+ pos 62))) (gc (byte buf (fx+ pos 63))))
       (if (or (fx< pt 0) (fx< pr 0) (fx< pb 0) (fx< pl 0) (fx> (fxand aj 15) 4) (fx> (fxshr aj 4) 5)
               (fx= (fxand twf 3) 3) (not (fx= (fxand twf 192) 0)) (fx> gc 64))
         (res/Err "ERR_BINARY:")
-        (res/Ok (ast/make-computedstyle (enc/aml-i32-le-str raw 0) (enc/aml-i32-le-str raw 4)
-                  (enc/aml-i32-le-str raw 8) (enc/aml-i32-le-str raw 12) (enc/aml-i32-le-str raw 16) (enc/aml-i32-le-str raw 20)
-                  pt pr pb pl (enc/aml-i16-le-str raw 32) (enc/aml-i16-le-str raw 34) (enc/aml-i16-le-str raw 36) (enc/aml-i16-le-str raw 38)
-                  (enc/aml-u32-le-str raw 40) (enc/aml-u32-le-str raw 44) (enc/aml-u32-le-str raw 48)
-                  (enc/aml-u16-le-str raw 52) (enc/aml-u16-le-str raw 54) (enc/aml-u16-le-str raw 56) (enc/aml-u16-le-str raw 58)
-                  (lim/lim-b-at raw 60) aj twf gc)))))
-  ;; Decode STYL section (strictly increasing raw 64-byte unsigned lex order, exact byte consumption).
-  (def- decode-styl-loop ((buf str) (pos i64) (rem i64) (prev str) (has-prev bool) (acc (list ast/ComputedStyle)))
-      -> (res/Result (vec ast/ComputedStyle) str) (if (fx= rem 0) (res/Ok (apply vec (reverse acc)))
-      (let ((raw (ss buf pos (fx+ pos 64)))) (if (and has-prev (not (enc/aml-bytes-lt? prev raw))) (res/Err "ERR_BINARY:")
-          (match (decode-style-rec raw) ((res/Err e) (res/Err e))
-            ((res/Ok cs) (decode-styl-loop buf (fx+ pos 64) (fx- rem 1) raw t (cons cs acc))))))))
+        (res/Ok (ast/make-computedstyle (i32-at buf pos) (i32-at buf (fx+ pos 4))
+                  (i32-at buf (fx+ pos 8)) (i32-at buf (fx+ pos 12)) (i32-at buf (fx+ pos 16)) (i32-at buf (fx+ pos 20))
+                  pt pr pb pl (i16-at buf (fx+ pos 32)) (i16-at buf (fx+ pos 34)) (i16-at buf (fx+ pos 36)) (i16-at buf (fx+ pos 38))
+                  (bytes-u32-at buf (fx+ pos 40)) (bytes-u32-at buf (fx+ pos 44)) (bytes-u32-at buf (fx+ pos 48))
+                  (bytes-u16-at buf (fx+ pos 52)) (bytes-u16-at buf (fx+ pos 54)) (bytes-u16-at buf (fx+ pos 56)) (bytes-u16-at buf (fx+ pos 58))
+                  (byte buf (fx+ pos 60)) aj twf gc)))))
+  ;; Decode STYL section (strictly increasing raw 64-byte unsigned lex order, zero per-record substring alloc).
+  (def- decode-styl-loop ((buf str) (pos i64) (rem i64) (has-prev bool) (acc (list ast/ComputedStyle))) -> (res/Result (vec ast/ComputedStyle) str)
+    (cond
+      ((fx= rem 0) (res/Ok (apply vec (reverse acc))))
+      ((and has-prev (not (slice64-lt? buf (fx- pos 64) pos 0)))
+       (res/Err "ERR_BINARY:"))
+      (t
+       (match (decode-style-rec-at buf pos) ((res/Err e) (res/Err e))
+         ((res/Ok cs) (decode-styl-loop buf (fx+ pos 64) (fx- rem 1) t (cons cs acc)))))))
   (def- decode-styl-sec ((buf str) (off i64) (slen i64) (lims lim/BrowserLimits)) -> (res/Result (vec ast/ComputedStyle) str)
     (if (fx< slen 4) (res/Err "ERR_BINARY:") (let ((cnt (enc/aml-u32-le-str buf off))) (cond
           ((or (fx= cnt 0) (fx> cnt (lim/browserlimits-max-styles lims))) (res/Err "ERR_LIMIT:"))
           ((not (fx= (fx+ 4 (fx* cnt 64)) slen)) (res/Err "ERR_BINARY:"))
-          (t (decode-styl-loop buf (fx+ off 4) cnt "" nil nil))))))
+          (t (decode-styl-loop buf (fx+ off 4) cnt nil nil))))))
   ;; Native single-instruction little-endian unsigned readers for hot NODE/PROPS decode.
   (def- u16-at ((s str) (o i64)) -> i64 (bytes-u16-at s o))
   (def- u32-at ((s str) (o i64)) -> i64 (bytes-u32-at s o))
