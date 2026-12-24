@@ -1129,7 +1129,7 @@ Measured with `bench/db/bench_dist_aql_w13.aln` ([`results_dist_aql_w13.json`](.
 
 ### Cost-Based Optimizer, Copy-on-Write Branching & Agent Memory
 
-Both result files report measurements from [commit `19ecd729`](https://github.com/alienlang/alien/commit/19ecd7297f) (December 11, 2026), not the latest code. Where a baseline is shown, it is an alternative path on the same engine, not another database or an earlier release.
+Both result files report measurements from [commit `03e147d8`](https://github.com/alienlang/alien/commit/03e147d884) (December 11, 2026), not the latest code. Where a baseline is shown, it is an alternative path on the same engine, not another database or an earlier release.
 
 - **Cost-based optimizer** ([benchmark](../bench/db/bench_opt_stream_branch.aln), [recorded timings](../bench/db/results_opt_stream_w11.json)):
   - A prepared primary-key lookup took **104.3 ns** per query. Scanning 100,000 rows and applying the same filter took **35.72 ms**.

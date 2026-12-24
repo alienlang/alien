@@ -1,6 +1,6 @@
 #!/usr/bin/env alien-run
 ;;; bench/alien_os/uk_web/gen_readme.aln -- Mechanically regenerate bench/alien_os/uk_web/README.md
-;;; from Wave 5B+6 results.json and pinned Wave 3 results.json (git show 106c6a076f:bench/alien_os/uk_web/results.json).
+;;; from Wave 5B+6 results.json and pinned Wave 3 results.json (git show 45ba45df8a:bench/alien_os/uk_web/results.json).
 ;;; Usage: build/alien-run --lib-dir lib bench/alien_os/uk_web/gen_readme.aln W5B6_JSON W3_JSON OUT_README
 
 (import str :as s)
@@ -479,7 +479,7 @@
       (list
         "# AlienWeb on AlienOS vs Linux (`/dev/kvm` + vhost-net)"
         ""
-        "Since Wave 3 the KVM web unikernel runs **AlienOS below AlienWeb** (`aw-*`) instead of Wave 2's hand-written Typed Alien-S HTTP server (`uk-*`, kept as a ceiling reference): real, ordinary GC-managed Alien code (`lib/web/h1.aln` + shared `bench/web/bench_web_handlers.aln`) compiled with the general-purpose hosted `x86-64-alienos` target (`--lib --strict-types -O2 --verify-ir`), statically linked by the pure-Alien ELF64 linker (`uk_elf_link.aln`) onto the freestanding Typed Alien-S Ring-0 AlienOS kernel (`uk_os.o`: 13-function AlienOS PAL, VirtIO-Net, and AlienNet TCP/IP). Zero C and zero hand-written assembly run in the guest. Wave 5B+6 (below) builds on Wave 4 with 2-crossing fused `aos_*` keep-alive dispatch, 3-span zero-concat TX, 8-byte `u64` SWAR HTML escaping, parallel per-vCPU prefault + async TAP bring-up, fail-closed multi-vCPU TSC interval-skew checks, and pure-Alien guest-RAM SPSC render workers (`aw-3v1q-spsc-4c`, `aw-5v3q-spsc-8c`, `aw-6v2q-spsc-8c`); every headline row is compared with the best pinned Wave 3 (`106c6a076f`) arm of the same budget. Raw per-round data: [`results.json`](results.json). Design specification: [`docs/designs/os/alien-os-target.md`](../../../docs/designs/os/alien-os-target.md)."
+        "Since Wave 3 the KVM web unikernel runs **AlienOS below AlienWeb** (`aw-*`) instead of Wave 2's hand-written Typed Alien-S HTTP server (`uk-*`, kept as a ceiling reference): real, ordinary GC-managed Alien code (`lib/web/h1.aln` + shared `bench/web/bench_web_handlers.aln`) compiled with the general-purpose hosted `x86-64-alienos` target (`--lib --strict-types -O2 --verify-ir`), statically linked by the pure-Alien ELF64 linker (`uk_elf_link.aln`) onto the freestanding Typed Alien-S Ring-0 AlienOS kernel (`uk_os.o`: 13-function AlienOS PAL, VirtIO-Net, and AlienNet TCP/IP). Zero C and zero hand-written assembly run in the guest. Wave 5B+6 (below) builds on Wave 4 with 2-crossing fused `aos_*` keep-alive dispatch, 3-span zero-concat TX, 8-byte `u64` SWAR HTML escaping, parallel per-vCPU prefault + async TAP bring-up, fail-closed multi-vCPU TSC interval-skew checks, and pure-Alien guest-RAM SPSC render workers (`aw-3v1q-spsc-4c`, `aw-5v3q-spsc-8c`, `aw-6v2q-spsc-8c`); every headline row is compared with the best pinned Wave 3 (`45ba45df8a`) arm of the same budget. Raw per-round data: [`results.json`](results.json). Design specification: [`docs/designs/os/alien-os-target.md`](../../../docs/designs/os/alien-os-target.md)."
         ""
         "## Headline comparison (equal reserved host cores)"
         ""
@@ -608,7 +608,7 @@
         ""
         "- Conformance, differential Linux-vs-AlienOS HTTP/1.1 parity, GC/credit stress, W^X/guard/Page-0 triple-faults, malformed ELF64 rejection, and TAP altname lock security suite: `make test-os-uk-web` (or `build/alien-run --lib-dir lib tests/os/run_os_uk_web_test.aln --require-kvm`)."
         "- Full pinned 5-round benchmark: `build/alien-run --lib-dir lib bench/alien_os/uk_web/run_uk_web_bench.aln --rounds 5 --out-json bench/alien_os/uk_web/results.json`."
-        "- Mechanical README regeneration from `results.json` and the pinned Wave 3 baseline (`git show 106c6a076f:bench/alien_os/uk_web/results.json > /tmp/w3_results.json`): `build/alien-run --lib-dir lib bench/alien_os/uk_web/gen_readme.aln bench/alien_os/uk_web/results.json /tmp/w3_results.json bench/alien_os/uk_web/README.md`."
+        "- Mechanical README regeneration from `results.json` and the pinned Wave 3 baseline (`git show 45ba45df8a:bench/alien_os/uk_web/results.json > /tmp/w3_results.json`): `build/alien-run --lib-dir lib bench/alien_os/uk_web/gen_readme.aln bench/alien_os/uk_web/results.json /tmp/w3_results.json bench/alien_os/uk_web/README.md`."
         "")
       "\n")))
 

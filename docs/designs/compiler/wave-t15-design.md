@@ -32,7 +32,7 @@ Scope: Feature A (multi-parameter traits and associated types) and Feature B (ty
 
 ## 1. Ground Truth: What Exists Today
 
-Checked against `main` at `32c2d1daa` across `src/comp/xa_comp_traits.aln` (Pass A), `src/comp/xa_comp_traits_mono.aln` (Pass B), gradual type languages, and HAMT map representation (`subtag 168`).
+Checked against `main` at `dafcfb685` across `src/comp/xa_comp_traits.aln` (Pass A), `src/comp/xa_comp_traits_mono.aln` (Pass B), gradual type languages, and HAMT map representation (`subtag 168`).
 
 ---
 

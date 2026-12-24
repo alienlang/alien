@@ -8,9 +8,9 @@ Pure-Alien AlienDW-GPU implements a dual-architecture GPU columnar analytics and
 It targets both NVIDIA Ampere A100 (`sm_80`) and NVIDIA Hopper H100 (`sm_90`) across **28 benchmark cells spanning 6 operator families**, targeting GPU-vs-GPU wins over CUB, FAISS-GPU, and PyTorch GPU.
 It maintains `0` register spills, `0/0/0/0` 4-tool `compute-sanitizer` hygiene, and verified live equivalence (relational parity on all 21 relational cells and exact FP64 ground-truth Recall@10 on all 7 vector cells).
 
-- **Verified Freeze Baseline (Checkout `HEAD = 1f512a72d90f9821ea14dc0885bf4d3cc2c9ff23`):**
-  - Strictly **0 modified or untracked files** under `ext/`, `src/`, `lib/ml/`, `tools/`, or root `README.md` (verified via `git diff --exit-code 1f512a72..HEAD -- ext src lib/ml tools README.md` and `git status --short`).
-  - Allowed edit scope is explicitly bounded to: `lib/dw/`, `bench/dw/`, `tests/dw/`, `docs/` (including the `docs/README.md` index link), plus if required at landing: a single-line test registration in `tests/run_pkg_test.aln` and a reviewed `size.lib.loc` + matching `raises` rationale record in `bench/perf_guard/budgets.json` carrying the exact `Perf-Budget-Raise:` commit trailer (`bench/perf_guard/README.md:97`), verified via `PERF_GUARD_BASE=1f512a72 make check-perf-guard-diff`.
+- **Verified Freeze Baseline (Checkout `HEAD = 89aefcac153088130339265df743091de3eb1bbf`):**
+  - Strictly **0 modified or untracked files** under `ext/`, `src/`, `lib/ml/`, `tools/`, or root `README.md` (verified via `git diff --exit-code 89aefcac..HEAD -- ext src lib/ml tools README.md` and `git status --short`).
+  - Allowed edit scope is explicitly bounded to: `lib/dw/`, `bench/dw/`, `tests/dw/`, `docs/` (including the `docs/README.md` index link), plus if required at landing: a single-line test registration in `tests/run_pkg_test.aln` and a reviewed `size.lib.loc` + matching `raises` rationale record in `bench/perf_guard/budgets.json` carrying the exact `Perf-Budget-Raise:` commit trailer (`bench/perf_guard/README.md:97`), verified via `PERF_GUARD_BASE=89aefcac make check-perf-guard-diff`.
 - **GIR vs Raw-PTX ISA Boundary and Retirement Trigger:**
   - Existing Pure-Alien DW kernels (`lib/dw/gpu_kernels.aln`, `lib/dw/gpu_kernels_jagged.aln`) lower through frozen `ml.gpu_ir` / `ml.gpu_verify` / `ml.ptx_emit` and remain intact for existing OLAP routines.
   - Frozen `ml.ptx_emit` already lowers `shfl.sync.bfly.b32` (`ptx_emit.aln:1358-1362`), `atom.global.add.{f64,u64}` (`ptx_emit.aln:1033-1041`), and BF16 `mma.sync.m16n8k16` (`ptx_emit.aln:1547`).
@@ -18,10 +18,10 @@ It maintains `0` register spills, `0/0/0/0` 4-tool `compute-sanitizer` hygiene, 
   - Accordingly, `lib/dw_gpu_ptx_rel*.aln` and `lib/dw_gpu_ptx_vec.aln` are authored as pure `--caps none` parametric `.aln -> PTX` emitters.
     **Retirement trigger:** once a future compiler wave adds warp ballot, `popc.b32`, `%lanemask_lt`, `.nc.v4`/`.nc.v2.f64`/`.cs.{u32,v4}` cache-hint loads/stores, `atom.shared.{cas,add}`, `atom.global.cas.{b32,b64}`, `atom.global.{min,max}.u64`, FP16 `mma.sync`, and dynamic `.extern .shared` ops to `ml.gpu_ir` + `ml.ptx_emit`, these kernels migrate to GIR lowering without altering the public `lib/dw_gpu_ptx_exec.aln` interface.
 - **Explicit `size.lib.loc` & Code-Size Budget (`bench/perf_guard/budgets.json`):**
-  - On `HEAD = 1f512a72`, `bench/perf_guard/budgets.json` sets `size.lib.loc = 1,674,024` with `+2%` tolerance (`1,707,504` ceiling), while tracked `lib/**/*.aln` already measures `1,707,421` LOC (`83` lines remaining).
+  - On `HEAD = 89aefcac`, `bench/perf_guard/budgets.json` sets `size.lib.loc = 1,674,024` with `+2%` tolerance (`1,707,504` ceiling), while tracked `lib/**/*.aln` already measures `1,707,421` LOC (`83` lines remaining).
   - Every new Pure-Alien GPU module (`lib/dw_gpu_ptx_*.aln`) is capped at `<= 700` physical lines/file (well below `perf-guard`'s `2,000`-line file cap) and `<= 150` lines/function (`AGENTS.md` rule), measuring **2,655 total net LOC** across all 4 modules (`dw_gpu_ptx_exec.aln` 626 LOC, `dw_gpu_ptx_rel_scan.aln` 675 LOC, `dw_gpu_ptx_rel_agg.aln` 656 LOC, `dw_gpu_ptx_vec.aln` 698 LOC).
   - `bench/perf_guard/budgets.json` is intentionally untouched in this staging delta. Because tracked `lib/**/*.aln` (`1,707,421` LOC) plus the `2,655` new LOC (`1,710,076` total) exceeds the current `+2%` ceiling (`1,707,504`), the `origin/main` landing commit updates `size.lib.loc` and its matching `raises` rationale record in `bench/perf_guard/budgets.json`.
-    That commit carries the reviewed `Perf-Budget-Raise:` commit trailer (`make check-perf-guard-quick` and `PERF_GUARD_BASE=1f512a72 make check-perf-guard-diff`).
+    That commit carries the reviewed `Perf-Budget-Raise:` commit trailer (`make check-perf-guard-quick` and `PERF_GUARD_BASE=89aefcac make check-perf-guard-diff`).
 - **Repository Module Layout:**
   - `lib/dw_gpu_ptx_rel_scan.aln` (675 LOC) and `lib/dw_gpu_ptx_rel_agg.aln` (656 LOC) (`--caps none`, each `<= 700` LOC): Parametric dual-arch (`'sm_80` / `'sm_90`) `.aln -> PTX` emitters for Families 1 through 5, including:
     - unchecked `R5d` jagged validation and write emitters retaining in-kernel bounds clamps;
@@ -40,7 +40,7 @@ It maintains `0` register spills, `0/0/0/0` 4-tool `compute-sanitizer` hygiene, 
 
 ## 2. Verified Runtime Contract Over Frozen `ext/ml/` and `lib/ml/`
 
-All runtime contracts below match frozen `ext/ml/` and `lib/ml/` at `HEAD = 1f512a72`:
+All runtime contracts below match frozen `ext/ml/` and `lib/ml/` at `HEAD = 89aefcac`:
 
 - **PTX Target Header & Native Load Paths (`ext/ml/rt_cuda_kernels.h:2426-2523`, `ext/ml/rt_dlpack.h`):**
   - `rt_kernel_load` passes PTX text directly to `cuModuleLoadDataEx` (driver-validated). We emit **`.version 8.0 / .target sm_80`** on Ampere A100 and **`.version 8.0 / .target sm_90`** on Hopper H100 (portable SM80+/SM90 ISA without WGMMA/TMA, compiling across both `ptxas 12.8 -O3` and `ptxas 13.0 -O3` and driver JITs).
@@ -230,7 +230,7 @@ All **28 cells** run on BOTH local NVIDIA A100 (`sm_80`) and exclusive NVIDIA Ho
     - Exact Vector Top-K (`V1a`-`V1d`) and ANN (`V2a`/`V2b`/`V3a`): verified against exact FP64 ground truth on bit-identical shared binary inputs with paired bootstrap 95% CI on per-query `Recall@10` differences.
       Admission requires `alien_recall10 >= rival_recall10 - 0.005` AND `paired_ci_high >= 0.0` (no statistically significant recall deficit at alpha = 0.05), never claiming recall superiority when the 95% CI spans zero. `V3a` is strictly a non-equivalent `MATCHED_RECALL_COMPARISON` when both hold, or `ACTIVE_WIP_RECALL_GAP` otherwise.
   - **Gate P / Perf-Guard / Commit-Safe & Staging-Safe Pure-Alien Hygiene / 3-LLM Audit:**
-    - `0` edits under `ext/`, `src/`, `lib/ml/`, `tools/`, or root `README.md`; `alien-fmt --check`, `sync-doc-links --check`, `make test-dw`, `make check-perf-guard-quick` (`0 FAIL`), and `PERF_GUARD_BASE=1f512a72 make check-perf-guard-diff` (`0 FAIL` with reviewed `Perf-Budget-Raise:` trailer + `raises` rationale record at `origin/main` landing).
+    - `0` edits under `ext/`, `src/`, `lib/ml/`, `tools/`, or root `README.md`; `alien-fmt --check`, `sync-doc-links --check`, `make test-dw`, `make check-perf-guard-quick` (`0 FAIL`), and `PERF_GUARD_BASE=89aefcac make check-perf-guard-diff` (`0 FAIL` with reviewed `Perf-Budget-Raise:` trailer + `raises` rationale record at `origin/main` landing).
     - **Pure-Alien Fail-Closed Hygiene Gate (`bench/dw/check_dw_hygiene.aln`):** Scans the base-to-HEAD committed delta, working-tree diff, untracked files, and optional `--staging-manifest` / `--staging-dir`.
       Staging handling strips trailing slashes, rejects `.`/`..` components, verifies the staging root resolves without symlinks via `find -P` and `realpath -e == realpath -m -s`, and walks `--staging-dir` via NUL-separated `find -P -printf '%y\t%P\0'` with zero filename trimming.
       It rejects outer whitespace, control characters, symlinks, special files, frozen paths, unlisted files, or SHA-256 mismatches, requires `ALIEN_FORBIDDEN_TOKENS_FILE` matching `--denylist-sha256`, and asserts `0` forbidden-token hits, `0` em dashes (`U+2014`), `0` non-ASCII bytes (`>= 128`), and `0` Markdown/HTML tables across all files.

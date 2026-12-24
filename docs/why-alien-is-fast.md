@@ -639,7 +639,7 @@ The aggregate uses each suite's selected metric. It does not always compare the 
   - **Certified CDCL SAT
     ([`bench/sat`](https://github.com/alienlang/alien-sci/blob/main/bench/sat/README.md)) &
     [`bench/u64`](../bench/u64/README.md):** Identical-search 41-instance CDCL SAT (GCC 15.2.1 refresh on
-    `74ac676a83`, pinned CPU 59, 9 interleaved rounds) sweeps **41/41 (100%) #1** across all 6 languages at
+    `8e9d918984`, pinned CPU 59, 9 interleaved rounds) sweeps **41/41 (100%) #1** across all 6 languages at
     **93.47 ms** (**1.08x** faster than C `-O3` `100.72 ms`, **1.22x** faster than Rust `-O3` `113.64 ms`,
     **1.48x** faster than Go `138.27 ms`, **2.77x** Node.js `259.11 ms`, **47.06x** Python `4,399.12 ms`),
     and on AMD EPYC Genoa [`bench/u64`](../bench/u64) (GCC 15.2.1 / Clang 23.1.3 `-O3 -march=x86-64-v3`, 11
@@ -1087,7 +1087,7 @@ The aggregate uses each suite's selected metric. It does not always compare the 
     **1.61x** Erlang `84,542`, `5,280 KiB` RSS), `grpc-tls` (**166,707 calls/s**, **1.75x** Go), `grpc-h2c`
     (**212,718 calls/s**, **2.40x** Go), and `scale-100k/250k/500k` (`0.57 KiB/actor` at 500k).
   - **Core 7-language `bench/results.json` (`#1` cold compile + lowest median on all 4 steady-state
-    workloads; `16378683`, all arms `med/min <= 1.099`, runtime arms `<= 1.086`, max Alien `1.066`):** Cold
+    workloads; `00ee9b00`, all arms `med/min <= 1.099`, runtime arms `<= 1.086`, max Alien `1.066`):** Cold
     `-O1` `compile.alien_pure` flipped **`#1`** at **58.24 ms** (**1.37x** faster than Go `80.02 ms`,
     **3.59x** C `-O0` `209.01 ms`, **18.55x** C `-O2` `1,080.18 ms`, **45.10x** Rust `-O` `2,626.39 ms`;
     `-O2` **157.44 ms**, **6.86x** C `-O2`, **16.68x** Rust `-O`), `alien_jit_1shot` recovered **4.10x** to

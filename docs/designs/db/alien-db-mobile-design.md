@@ -54,7 +54,7 @@ AlienDB Mobile is one embedded local-first database SDK for iOS, Android, and We
 
 ## 3. Baseline: What Exists Today (Measured)
 
-Measured at commit `72dc3b410` (GNU `gzip -9 -n`; Wasm32 `--wasm-strip`, arm64 `.text+.data` proxy):
+Measured at commit `e3913f7c2` (GNU `gzip -9 -n`; Wasm32 `--wasm-strip`, arm64 `.text+.data` proxy):
 
 - **Module closures (Wasm32 / arm64):** floor `30.3 / 24.0 KiB`; `db.store` `78.3 / 78.6 KiB`; `db.store + aql-run` `117.0 / 106.2 KiB`; `db.store + embed_wasm_wal` `159.3 / 141.2 KiB`; `db.fts` `98.7 / 94.0 KiB`; `db.vector` `73.2 / 73.8 KiB`; `db.backup_enc` `102.3 / 89.8 KiB`; `crdt*` `113.8 / 103.0 KiB`; `full` reuse proxy `219.0 / 193.4 KiB`.
 - **Existing profiles:** `embed_lite_wasm` `84.2 KiB`, `embed_wasm` `167.6 KiB`, `embed_lite_c` arm64 `152.2 KiB` (`190.8 KiB` Darwin `.o` in [`results_lite_sizes_w12.json`](../../../bench/db/results_lite_sizes_w12.json) via [`bench_lite_sizes_w12.aln`](../../../bench/db/bench_lite_sizes_w12.aln)). Runtime routines account for `53%-82%` of uncompressed code bytes.
@@ -186,7 +186,7 @@ All files obey `<= 2,000` LOC / `<= 150` LOC/fn with zero ratchet entries:
 
 ## 18. Appendix: Reproducing the Baseline Measurements
 
-All Section 3 sizes reproduce at commit `72dc3b410` using GNU `gzip -9 -n` (`1.12`) and GNU `objcopy` (`2.37`):
+All Section 3 sizes reproduce at commit `e3913f7c2` using GNU `gzip -9 -n` (`1.12`) and GNU `objcopy` (`2.37`):
 
 - **Wasm32 recipe:** `build/alien --target wasm32 --caps none --strict-types -O2 --lib --wasm-strip --wasm-min-pages 16 --lib-dir lib --file probe.aln --out-obj probe.wasm && gzip -9 -n -c probe.wasm | wc -c`.
 - **Android arm64 proxy:** `--target aarch64-linux-android` -> `objcopy -O binary --only-section=.text/.data` concatenated -> `gzip -9 -n`.
