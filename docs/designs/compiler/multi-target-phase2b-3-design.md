@@ -1,7 +1,7 @@
 # Alien Multi-Target Phase 2B & Phase 3 Design: Apple Parity, Android NDK, WebAssembly, Windows x64, FFI v2, Exact PoC & Persistent Perf/Debug Swarm
 
 - **Status**: Approved (unanimous, Round 4).
-- **Baseline**: `origin/main` (`c723e602`, containing Phase 1 ELF64 `.o` + C-ABI `!ffi` + Phase 2A Apple Silicon Mach-O `.o` + `libSystem` PAL from `c6bc1b11`).
+- **Baseline**: `origin/main` (`5f1d68cd`, containing Phase 1 ELF64 `.o` + C-ABI `!ffi` + Phase 2A Apple Silicon Mach-O `.o` + `libSystem` PAL from `34c1a3b7`).
 - **Non-Negotiable Invariants**:
   1. Default static zero-libc Linux ELF64 executables (`--out-elf`) stay bit-for-bit unaffected (zero libc, zero new syscalls, exact Stage-2 == Stage-3 fixed point).
   2. All `src/` compiler modules obey Stage-0 rules: `xa-` prefix, zero non-tail direct self-recursion, zero src/tools name collisions, pure Alien-S v2 / Lisp, `make templates-check`, `make render-src`, `./tools/scripts/sync-doc-links.aln --check`.
@@ -49,7 +49,7 @@ Target predicates in `src/air/xa_air.aln`:
 
 - Rebase note (2026-12-04): Wave 0 was written against 33 modules (37 with the 4 new ones).
   - `Makefile:19` then listed `ir_asm`, `obj_elf`, `obj_macho`, `stdlib`, `stdlib_embed`, `air`, `air_lower`, `ffi_abi`, `air_rt`, `air_rt_pal`, `air_rt_w1_num`, `air_rt_w1_data`, `air_rt_w1_sys`, `air_rt_w2_sb`, `air_rt_w2_par`, `air_rt_x64_tmpl`, `air_opt`, `air_ra`, `be_x64`, `be_a64`, `comp_analysis`, `comp_mod`, `acr_driver`, `acr_x64_switch`, `acr_a64_switch`, `acr_links`, `acr_runtime`, `acr_dirty_io`, `acr_reactor`, `acr_par`, `acr_pass`, `acr_compile`, `acr_compile_a64`.
-  - origin/main `56e8a05` then split `xa_air_rt_x64_tmpl.aln` into a reader plus 7 generated shards (`xa_air_rt_x64_tmpl_{core,num,data,sys,sb,par,pal}.aln`), so main has 40 modules and the rebased Wave 0 base **44**; the 4 new modules keep the positions below.
+  - origin/main `c5f1b2c` then split `xa_air_rt_x64_tmpl.aln` into a reader plus 7 generated shards (`xa_air_rt_x64_tmpl_{core,num,data,sys,sb,par,pal}.aln`), so main has 40 modules and the rebased Wave 0 base **44**; the 4 new modules keep the positions below.
 - **4 new Stage-0 modules** in exact dependency order:
   1. `src/obj/xa_obj_coff.aln` (immediately after `obj_macho.aln`): PE/COFF x86-64 `.obj` + `.pdata`/`.xdata` SEH unwind writer.
   2. `src/obj/xa_obj_wasm.aln` (immediately after `obj_coff.aln`): WebAssembly binary (`.wasm`) module encoder.

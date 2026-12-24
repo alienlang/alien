@@ -47,7 +47,7 @@ A provenance header, a pin alone or an unused import proves no such connection. 
 1. Use pinned Lean `Init`, warnings as errors and `#print axioms` through private helpers. Only `propext`,
    `Classical.choice` and `Quot.sound` are allowed. No `sorry`, `admit`, `sorryAx`, `native_decide` or custom axioms.
    No new `maxHeartbeats` or `maxRecDepth` uses. Grandfather only the trusted base's exact paths and per-option
-   counts. The review baseline of 36 files / 92 uses already fell to 34 files / 84 uses at `2c063ea0`.
+   counts. The review baseline of 36 files / 92 uses already fell to 34 files / 84 uses at `00e97cb8`.
    Ratchet down from there. Never raise a limit, transfer a slot or restore a removed use. Split proofs instead.
    Wave A tightens `run_verify.aln:5233` and its permissive self-test at 7827 together.
 2. Wire the proof into its `verify-*` target and `make verify`. Run `make check-lean-extraction`,

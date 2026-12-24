@@ -10,7 +10,7 @@
 
 Combines **AlienTouch** (`ext/touch/` freestanding C11 UI engine over `AMBC`/`AMBP`/`AMEV`/`AMEF`/`AMMQ`/`AMMR`/`AMST v1`) with **AlienWeb** (`lib/web/` pure-Alien HTTP/SSR/`ALNR v1`/live views):
 
-- **Reproducible baselines (`041fd439`, LLVM 21 `clang-21 --target=wasm32 -Os`, `gzip -6`) vs v1 release budgets:**
+- **Reproducible baselines (`e2479a81`, LLVM 21 `clang-21 --target=wasm32 -Os`, `gzip -6`) vs v1 release budgets:**
   - Release `alien_touch_vm.wasm` (`-DALIEN_TOUCH_RELEASE`): `84,579 B` raw / `34,727 B` gzip baseline -> budget `<= 115 KiB` raw / **`<= 48 KiB` gzip** (`0` imports).
   - Dev `alien_touch_vm_dev.wasm`: `94,324 B` / `38,711 B` -> `<= 135 KiB` / **`<= 56 KiB` gzip**; 6 JS host ES modules **`<= 24 KiB` gzip**; `alienpic.ambc` `<= 12 KiB` / **`<= 5 KiB` gzip**; shell glue **`<= 5 KiB` gzip**; total cold web shell **`<= 85 KiB` gzip**.
   - Dev hot-reload loopback (30 runs): compile `<= 25 ms`, WS `<= 2 ms`, Wasm `hot_reload <= 3 ms`, watcher-to-commit p95 `<= 35 ms`, watcher-to-paint p95 `<= 55 ms`.

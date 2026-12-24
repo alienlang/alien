@@ -1,6 +1,6 @@
 # Alien Repo-Wide Big-O Complexity Audit
 
-Point-in-time read-only AST complexity audit of `github.com/alienlang/alien` at commit `5aeb3d2b26dd224ac5b45c1236de23fbf811c95b` (2026-12-23 UTC). Scope covers all 3,282 `.aln` files across `src/`, `lib/`, `tools/`, and `ext/` (excluding generated x86-64 runtime template shards) plus a C/C++ nested-loop scan across `ext/`. All 1,595 raw AST candidates were triaged directly in source to separate genuinely unbounded quadratic or super-linear bugs from constant-bounded (`n <= 16`) safe cases.
+Point-in-time read-only AST complexity audit of `github.com/alienlang/alien` at commit `88f101dc010dde273bcf12ec9557567ca14a8083` (2026-12-23 UTC). Scope covers all 3,282 `.aln` files across `src/`, `lib/`, `tools/`, and `ext/` (excluding generated x86-64 runtime template shards) plus a C/C++ nested-loop scan across `ext/`. All 1,595 raw AST candidates were triaged directly in source to separate genuinely unbounded quadratic or super-linear bugs from constant-bounded (`n <= 16`) safe cases.
 
 ```text
 EXECUTIVE SUMMARY

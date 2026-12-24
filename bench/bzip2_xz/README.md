@@ -12,7 +12,7 @@ All arms run pinned to a single logical CPU in rotated order and verify exact SH
 
 ## Verified Results (`results.json`, CPU 99, 7 Interleaved Rounds, 2 MiB Input, 4/4 `#1` Clean Sweep)
 
-All 13 arms `med/min <= 1.106`, exact SHA-256 round-trip parity (`bzip2 1.0.8`, `xz 5.2.5`, Go 1.27.4, Python 3.12.16), `1.79x` (`1.794x`) equal-suite geomean vs system CLIs. Input corpus is 2 MiB derived from `src/air/rt/xa_air_rt_w1_data.aln` (SHA-256 `df7c986c5f3a...`, updated from prior `6d90e0143ec4...` corpus; same-corpus 5-round `perf stat` A/B vs `9c3db737cf^` verified `-3.92%` cycles on Bzip2 encode and `-5.51%` instructions / `-4.00%` cycles on Bzip2 decode):
+All 13 arms `med/min <= 1.106`, exact SHA-256 round-trip parity (`bzip2 1.0.8`, `xz 5.2.5`, Go 1.27.4, Python 3.12.16), `1.79x` (`1.794x`) equal-suite geomean vs system CLIs. Input corpus is 2 MiB derived from `src/air/rt/xa_air_rt_w1_data.aln` (SHA-256 `df7c986c5f3a...`, updated from prior `6d90e0143ec4...` corpus; same-corpus 5-round `perf stat` A/B vs `d76d5e2ef8^` verified `-3.92%` cycles on Bzip2 encode and `-5.51%` instructions / `-4.00%` cycles on Bzip2 decode):
 
 - **Bzip2 encode (`#1`):** Alien `-O2` **`89.80 ms`** (`22 MiB/s`, `114,493 B`) beats system `bzip2` CLI (`189.25 ms`, **2.11x**, `115,219 B`) and Python (`224.04 ms`, **2.49x**, `115,219 B`).
 - **Bzip2 decode (`#1`):** Alien `-O2` **`28.58 ms`** (`69 MiB/s`) beats system `bzip2` CLI (`52.58 ms`, **1.84x**), Go stdlib (`59.34 ms`, **2.08x**), and Python (`79.20 ms`, **2.77x**).
