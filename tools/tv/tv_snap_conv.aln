@@ -1256,15 +1256,20 @@
        (if (or (not (numberp (nth 1 it))) (not (x64-gpr-p (nth 2 it)))) (cons nil "invalid x64 tcStore operand")
          (list t (cons (cat ".tcStore " (str (nth 1 it)) " 8 " (str (nth 2 it))) iacc) lcmp sp-off fp-off)))
       ((fx= op 150) ;; Real x86-64 MIR: (150 off imm) = `mov qword ptr gs:[off], imm`.
-       ;; Reserved `gs:[224] := 0` multi-value clear is ONLY permitted at verified entry/epilogue in `conv-x64-seg`;
-       ;; anywhere else it emits `.tcStore 224` and is rejected fail-closed by Lean's reserved TC bounds!
-       (if (or (not (numberp (nth 1 it))) (not (numberp (nth 2 it))))
-         (cons nil "invalid x64 tcStore-imm operand")
-         (list t (cons (cat ".tcStore " (str (nth 1 it)) " 8 99")
-                   (cons (cat ".movImm 99 " (fmt-i64-lean (nth 2 it)) " false") iacc)) lcmp sp-off fp-off)))
-      ((and (fx= op 70) (numberp (nth 2 it)) (>= (nth 2 it) 512))
-       (cons nil (cat "x86-64 stack-arg parameter TC load gs:[" (str (nth 2 it)) "] (C-ABI params >= 7) is not modeled by "
-                      "TvStage2 (paramRegs == x64Abi.argRegs, 6 regs); rejected fail-closed")))
+       ;; `(150 200 0)` (`gs:[200] := 0`) clears TC extra-arg count at entry of wide-arity fns -> `.clearTcArgc`
+       ;; (accepted in Lean ONLY at entry of `tcParamCount > 0` functions before any call!).
+       ;; Any other `(150 off imm)` emits `.tcStore` and is checked against Lean's reserved TC bounds!
+       (cond
+         ((or (not (numberp (nth 1 it))) (not (numberp (nth 2 it))))
+          (cons nil "invalid x64 tcStore-imm operand"))
+         ((and (= (nth 1 it) 200) (= (nth 2 it) 0))
+          (list t (cons ".clearTcArgc" iacc) lcmp sp-off fp-off))
+         (t (list t (cons (cat ".tcStore " (str (nth 1 it)) " 8 99")
+                      (cons (cat ".movImm 99 " (fmt-i64-lean (nth 2 it)) " false") iacc)) lcmp sp-off fp-off))))
+      ((and (fx= op 70) (x64-gpr-p (nth 1 it)) (numberp (nth 2 it)) (>= (nth 2 it) 512)
+            (fx= (fxand (fx- (nth 2 it) 512) 7) 0) (< (fxshr (fx- (nth 2 it) 512) 3) 1024))
+       (let ((d (nth 1 it)) (sl (fxshr (fx- (nth 2 it) 512) 3)))
+         (list t (cons (cat ".loadTcParam " (str d) " " (str sl)) iacc) lcmp sp-off (x64-fp-after d fp-off))))
       (t (cons nil (cat "unsupported x64 MIR opcode in faithful TV converter: " (str op))))))
 
   ;; initialized to `nil` and invalidated on ANY write to `rbp` (`reg 5`) other than `mov rbp, rsp`
@@ -1457,6 +1462,28 @@
   ;; Convert ONE x86-64 labeled segment (`seg-bid`) in a single linear pass!
   ;; Enforces exact stack-check clobber (`.clobberReg 11 true`), 16B `call` alignment, `sp-off == 0` at `ret`/tailcall,
   ;; and fail-closed unterminated stream rejection (kills Panel A C-1/L-1 & Panel B C-2/H-2/H-3 & Panel C M-2!).
+  ;; Recognize cold x86-64 noreturn trap preamble (`push rbp; mov rbp, rsp; call rt_err_*`).
+  (def- x64-trap-push-rbp-p ((insts any)) -> bool
+    (and (pairp insts) (pairp (cdr insts)) (pairp (cdr (cdr insts)))
+         (let ((i0 (nth 0 insts)) (i1 (nth 1 insts)) (i2 (nth 2 insts)))
+           (and (pairp i0) (numberp (car i0)) (fx= (car i0) 18) (numberp (nth 1 i0)) (fx= (nth 1 i0) 5)
+                (pairp i1) (numberp (car i1)) (fx= (car i1) 1) (numberp (nth 1 i1)) (fx= (nth 1 i1) 5)
+                (numberp (nth 2 i1)) (fx= (nth 2 i1) 4)
+                (pairp i2) (numberp (car i2)) (fx= (car i2) 9)
+                (not (equal (rt-trap-ctor (sym-name (nth 1 i2))) ""))))))
+
+  ;; Recognize cold AArch64 noreturn trap preamble (`stp x29, x30, [sp, #-16]!; mov x29, sp; bl rt_err_*`).
+  (def- a64-trap-stp-fp-p ((insts any)) -> bool
+    (and (pairp insts) (pairp (cdr insts)) (pairp (cdr (cdr insts)))
+         (let ((i0 (nth 0 insts)) (i1 (nth 1 insts)) (i2 (nth 2 insts)))
+           (and (pairp i0) (equal (sym-name (car i0)) "stp-pre") (numberp (nth 1 i0)) (fx= (nth 1 i0) 29)
+                (numberp (nth 2 i0)) (fx= (nth 2 i0) 30) (numberp (nth 3 i0)) (fx= (nth 3 i0) 31)
+                (numberp (nth 4 i0)) (fx= (nth 4 i0) -2)
+                (pairp i1) (equal (sym-name (car i1)) "mov-rr") (numberp (nth 1 i1)) (fx= (nth 1 i1) 29)
+                (numberp (nth 2 i1)) (fx= (nth 2 i1) 31) (pairp i2) (equal (sym-name (car i2)) "bl")
+                (not (equal (rt-trap-ctor (sym-name (nth 1 i2))) ""))))))
+
+  ;; Convert one x86-64 MIR basic-block segment into Lean Stage-2 `MirBlk` syntax while enforcing stack/FP invariants.
   (def- conv-x64-seg ((insts any) (lm (map str i64)) (lbl2fn (map str str)) (ar-m (map str i64))
                       (pregs (list i64)) (seg-bid i64) (n-segs i64) (cur-bid i64) (nxt-bid i64)
                       (iacc (list str)) (bacc (list str)) (lcmp any) (sp-off i64) (fp-off any)
@@ -1472,6 +1499,11 @@
       (let* ((it (car insts)) (rest (cdr insts))
              (op (if (and (pairp it) (numberp (car it))) (car it) -1)))
         (cond
+          ((x64-trap-push-rbp-p insts)
+           (if (not (x64-call-aligned-p (fx- sp-off 8)))
+             (cons nil (cat "misaligned x64 stack at trap preamble: sp-off=" (str sp-off)))
+             (let ((tc (rt-trap-ctor (sym-name (nth 1 (nth 2 insts))))))
+               (list t (flush-mir-blk cur-bid pregs iacc (cat ".trap " tc) bacc) nxt-bid st-m work))))
           ;; Verified x86-64 multi-value marker clear `(150 224 0)` (`gs:[224] := 0`): ONLY permitted at
           ;; true function entry (`cur-bid == 0 && iacc == nil`; synthetic fallthrough split blocks have `cur-bid >= n-segs > 0`)
           ;; or immediately before epilogue `ret`/tailcall!
@@ -1547,10 +1579,10 @@
           ((fx= op 9)
            (let* ((ts (sym-name (nth 1 it))) (tc (rt-trap-ctor ts)))
              (cond
-               ((not (equal tc ""))
-                (list t (flush-mir-blk cur-bid pregs iacc (cat ".trap " tc) bacc) nxt-bid st-m work))
                ((not (x64-call-aligned-p sp-off))
                 (cons nil (cat "misaligned x64 stack at call to " ts ": sp-off=" (str sp-off))))
+               ((not (equal tc ""))
+                (list t (flush-mir-blk cur-bid pregs iacc (cat ".trap " tc) bacc) nxt-bid st-m work))
                ((has lbl2fn ts)
                 (let* ((fnm (get lbl2fn ts)) (np (if (has ar-m fnm) (get ar-m fnm) 0)))
                   (conv-x64-seg rest lm lbl2fn ar-m pregs seg-bid n-segs cur-bid nxt-bid
@@ -1694,10 +1726,15 @@
                         (list t (cons (cat ".aluImm .shrU " (str d) " " (str (car p1)) " " (fmt-i64-lean immr) " false") (cdr p1)) lcmp sp-off fp1)
                         (list t (cons (cat ".aluImm .shl " (str d) " " (str (car p1)) " " (fmt-i64-lean (fx- 64 immr)) " false") (cdr p1)) lcmp sp-off fp1))))))))
       ((or (equal op "stur-x") (equal op "str-x")) ;; unified physical stack slots + real `xzr` (`src=31`) zero writes!
-       (if (or (not (a64-reg-p (nth 1 it))) (not (a64-reg-p (nth 2 it))) (not (numberp (nth 3 it))))
-         (cons nil "invalid a64 store operand")
-         (let ((sr (emit-a64-spill-or-store (nth 1 it) (nth 2 it) (nth 3 it) sp-off fp-off iacc)))
-           (if (car sr) (list t (cdr sr) lcmp sp-off fp-off) sr))))
+       (cond
+         ((or (not (a64-reg-p (nth 1 it))) (not (a64-reg-p (nth 2 it))) (not (numberp (nth 3 it))))
+          (cons nil "invalid a64 store operand"))
+         ((and (fx= (nth 1 it) 31) (fx= (nth 2 it) 28) (= (nth 3 it) 200))
+          (list t (cons ".clearTcArgc" iacc) lcmp sp-off fp-off))
+         ((fx= (nth 2 it) 28)
+          (cons nil (cat "unsupported a64 TC store [x28+" (str (nth 3 it)) "]")))
+         (t (let ((sr (emit-a64-spill-or-store (nth 1 it) (nth 2 it) (nth 3 it) sp-off fp-off iacc)))
+              (if (car sr) (list t (cdr sr) lcmp sp-off fp-off) sr)))))
       ((or (equal op "ldur-x") (equal op "ldr-x"))
        (if (or (not (a64-dst-p (nth 1 it))) (not (a64-reg-p (nth 2 it))) (not (numberp (nth 3 it))))
          (cons nil "invalid a64 load operand")
@@ -1706,6 +1743,11 @@
              ((and (fx= b 31) (not (a64-sp-aligned-p sp-off)))
               (cons nil (cat "misaligned a64 SP on load: sp-off=" (str sp-off))))
              ((fx= d 31) (list t iacc lcmp sp-off fp-off))
+             ((fx= b 28)
+              (if (and (>= off 512) (fx= (fxand (fx- off 512) 7) 0) (< (fxshr (fx- off 512) 3) 1024))
+                (list t (cons (cat ".loadTcParam " (str d) " " (str (fxshr (fx- off 512) 3))) iacc)
+                  lcmp sp-off (a64-fp-after d fp-off))
+                (cons nil (cat "unsupported a64 TC load [x28+" (str off) "]"))))
              ((fx= b 31)
               (if (not (stack-load-ok-p sp-off sp-off off)) (cons nil "a64 [sp+off] load out of bounds")
                 (list t (cons (cat ".reload " (str d) " " (str (stack-slot-key sp-off off))) iacc) lcmp sp-off (a64-fp-after d fp-off))))
@@ -1940,6 +1982,11 @@
       (let* ((it (car insts)) (rest (cdr insts))
              (op (if (pairp it) (sym-name (car it)) "")))
         (cond
+          ((a64-trap-stp-fp-p insts)
+           (if (not (a64-sp-aligned-p sp-off))
+             (cons nil (cat "misaligned a64 SP at trap preamble: sp-off=" (str sp-off)))
+             (let ((tc (rt-trap-ctor (sym-name (nth 1 (nth 2 insts))))))
+               (list t (flush-mir-blk cur-bid pregs iacc (cat ".trap " tc) bacc) nxt-bid st-m work))))
           ;; Verified AArch64 multi-value marker clear `(str-x 31 28 224)` (`x28+224 := xzr`): ONLY permitted at
           ;; true function entry (`cur-bid == 0 && iacc == nil`) or immediately before epilogue `ret`/tailcall!
           ((and (equal op "str-x") (numberp (nth 1 it)) (fx= (nth 1 it) 31)
@@ -2024,10 +2071,10 @@
           ((equal op "bl")
            (let* ((ts (sym-name (nth 1 it))) (tc (rt-trap-ctor ts)))
              (cond
-               ((not (equal tc ""))
-                (list t (flush-mir-blk cur-bid pregs iacc (cat ".trap " tc) bacc) nxt-bid st-m work))
                ((not (a64-sp-aligned-p sp-off))
                 (cons nil (cat "misaligned a64 SP at bl to " ts ": sp-off=" (str sp-off))))
+               ((not (equal tc ""))
+                (list t (flush-mir-blk cur-bid pregs iacc (cat ".trap " tc) bacc) nxt-bid st-m work))
                ((has lbl2fn ts)
                 (let* ((fnm (get lbl2fn ts)) (np (if (has ar-m fnm) (get ar-m fnm) 0)))
                   (conv-a64-seg rest lm lbl2fn ar-m pregs seg-bid n-segs cur-bid nxt-bid
@@ -2081,12 +2128,10 @@
            (measure-a64-frame (cdr insts) nil sp-sub has-call t))
           (t (measure-a64-frame (cdr insts) in-pro sp-sub has-call done-pro))))))
 
-  (def- real-frame-bytes ((sp-sub i64) (has-call bool) (saved-n i64) (a64-p bool)) -> i64
+  ;; Compute non-callee-saved stack frame bytes (returning misaligned sentinel `1` if undersized).
+  (def- real-frame-bytes ((sp-sub i64) (saved-n i64)) -> i64
     (let ((sav-b (fx* saved-n 8)))
-      (cond
-        ((and (fx= sp-sub 0) (fx= saved-n 0) (not has-call)) (if a64-p 0 8))
-        ((fx< sp-sub sav-b) 1) ;; undersized frame -> fails 16-byte alignment check in Lean!
-        (t (fx- sp-sub sav-b)))))
+      (if (fx< sp-sub sav-b) 1 (fx- sp-sub sav-b))))
 
   ;; Callee-saved register extraction matching System V x86-64 (`rbx, rbp, r12..r15`) & AAPCS64 (`x19..x25, fp, lr`).
   (def- callee-saved-x64-p ((r i64)) -> bool (or (fx= r 3) (fx= r 5) (fx= r 12) (fx= r 13) (fx= r 14) (fx= r 15)))
@@ -2095,25 +2140,35 @@
   (def- push-uniq ((acc (list i64)) (r i64) (ok bool)) -> (list i64)
     (if (and ok (not (list-has-i64 acc r))) (cons r acc) acc))
 
+  ;; Extract unique System V x86-64 callee-saved registers saved in the function body, skipping cold trap preambles.
   (def- extract-pushed-regs ((insts any) (acc (list i64))) -> (list i64)
-    (if (not (pairp insts)) (reverse acc)
-      (let* ((it (car insts)) (op (if (and (pairp it) (numberp (car it))) (car it) -1))
-             (r (cond ((and (fx= op 18) (numberp (nth 1 it))) (nth 1 it))
-                      ((and (fx= op 3) (numberp (nth 1 it)) (or (fx= (nth 1 it) 4) (fx= (nth 1 it) 5)) (numberp (nth 3 it))) (nth 3 it))
-                      (t -1))))
-        (extract-pushed-regs (cdr insts) (push-uniq acc r (callee-saved-x64-p r))))))
+    (cond
+      ((not (pairp insts)) (reverse acc))
+      ((x64-trap-push-rbp-p insts)
+       (extract-pushed-regs (cdr (cdr (cdr insts))) acc))
+      (t
+       (let* ((it (car insts)) (op (if (and (pairp it) (numberp (car it))) (car it) -1))
+              (r (cond ((and (fx= op 18) (numberp (nth 1 it))) (nth 1 it))
+                       ((and (fx= op 3) (numberp (nth 1 it)) (or (fx= (nth 1 it) 4) (fx= (nth 1 it) 5)) (numberp (nth 3 it))) (nth 3 it))
+                       (t -1))))
+         (extract-pushed-regs (cdr insts) (push-uniq acc r (callee-saved-x64-p r)))))))
 
+  ;; Extract unique AAPCS64 callee-saved registers saved in the function body, skipping cold trap preambles.
   (def- extract-saved-a64-regs ((insts any) (acc (list i64))) -> (list i64)
-    (if (not (pairp insts)) (reverse acc)
-      (let* ((it (car insts)) (op (if (pairp it) (sym-name (car it)) "")))
-        (extract-saved-a64-regs (cdr insts)
-          (cond
-            ((or (equal op "stp-pre") (equal op "stp-off") (equal op "stp"))
-             (push-uniq (push-uniq acc (if (numberp (nth 1 it)) (nth 1 it) -1) (callee-saved-a64-p (if (numberp (nth 1 it)) (nth 1 it) -1)))
-               (if (numberp (nth 2 it)) (nth 2 it) -1) (callee-saved-a64-p (if (numberp (nth 2 it)) (nth 2 it) -1))))
-            ((or (equal op "str-x") (equal op "str-pre") (equal op "stur-x"))
-             (push-uniq acc (if (numberp (nth 1 it)) (nth 1 it) -1) (callee-saved-a64-p (if (numberp (nth 1 it)) (nth 1 it) -1))))
-            (t acc))))))
+    (cond
+      ((not (pairp insts)) (reverse acc))
+      ((a64-trap-stp-fp-p insts)
+       (extract-saved-a64-regs (cdr (cdr (cdr insts))) acc))
+      (t
+       (let* ((it (car insts)) (op (if (pairp it) (sym-name (car it)) "")))
+         (extract-saved-a64-regs (cdr insts)
+           (cond
+             ((or (equal op "stp-pre") (equal op "stp-off") (equal op "stp"))
+              (push-uniq (push-uniq acc (if (numberp (nth 1 it)) (nth 1 it) -1) (callee-saved-a64-p (if (numberp (nth 1 it)) (nth 1 it) -1)))
+                (if (numberp (nth 2 it)) (nth 2 it) -1) (callee-saved-a64-p (if (numberp (nth 2 it)) (nth 2 it) -1))))
+             ((or (equal op "str-x") (equal op "str-pre") (equal op "stur-x"))
+              (push-uniq acc (if (numberp (nth 1 it)) (nth 1 it) -1) (callee-saved-a64-p (if (numberp (nth 1 it)) (nth 1 it) -1))))
+             (t acc)))))))
 
   ;; O(N) worklist CFG converter for x86-64 & AArch64 MIR: visits every reachable labeled segment AT MOST ONCE,
   ;; propagating exact `(sp-off, fp-off)` states and failing closed on any CFG join mismatch (kills Panel C R7-M2!).
@@ -2157,10 +2212,12 @@
                   br
                   (let* ((saved (if a64-p (extract-saved-a64-regs raw-is nil) (extract-pushed-regs raw-is nil)))
                          (fm (if a64-p (measure-a64-frame raw-is nil 0 nil nil) (measure-x64-frame raw-is nil 0 nil nil)))
-                         (fbytes (real-frame-bytes (car fm) (cdr fm) (length saved) a64-p))
+                         (fbytes (real-frame-bytes (car fm) (length saved)))
+                         (tc-cnt (if (fx> np (length pregs)) (fx- np (length pregs)) 0))
+                         (tc-s (if (fx> tc-cnt 0) (cat ", tcParamCount := " (str tc-cnt)) ""))
                          (item (cat "{ name := " (lean-str nm) ", paramRegs := " (fmt-nat-list pregs nil)
                                     ", frameBytes := " (str fbytes) ", savedCalleeRegs := " (fmt-nat-list saved nil)
-                                    ", blks := [" (string-join (cdr br) ", ") "] }")))
+                                    tc-s ", blks := [" (string-join (cdr br) ", ") "] }")))
                     (conv-mir-fns-loop (cdr fns) flm lbl2fn ar-m mir-m arch (cons item acc)))))))))))
 
   ;; ============================================================================
@@ -2415,9 +2472,7 @@
           (sub bs off (fx+ off slen)))
         (w-seg-slice-loop bs sv n s1 addr slen (strbuf-new slen)))))
 
-  ;; Collect `(va . lbl)` for `xstr_*` AND `"rt_str_empty"` (binds `""` literal too! Kills Panel A R8-L3!),
-  ;; sort once by `va` (O(X log X)), then sweep with ONE monotonic segment cursor `si` (O(S + X + bytes),
-  ;; ZERO per-label binary searches; checks header BEFORE reading trailing NUL! Kills Panel C R8-M4!).
+  ;; Collect `(va . lbl)` for `xstr_*` + `"rt_str_empty"`, sort O(X log X), and sweep monotonically O(S + X + bytes).
   (def- collect-str-va-pairs ((ks (list str)) (am (map str i64)) (acc (list any))) -> (list any)
     (if (null ks) acc
       (let ((lbl (car ks)))
@@ -2463,8 +2518,7 @@
             (scan-xstr-hdrs-p1 bs sv ns si0 (cdr vas)
               (cons (cons end-va (list va slen aligned)) cands)))))))
 
-  ;; Pass 2 (strictly monotonic cursor `si` over `sv` in ascending `end-va` order): verify trailing NUL terminators
-  ;; with ZERO segment suffix re-traversals (`O(X + S)` total! Kills Panel C R9-M3!).
+  ;; Pass 2: verify trailing NUL terminators monotonically in ascending `end-va` order (O(X + S)).
   (def- scan-xstr-nuls-p2 ((bs str) (sv any) (ns i64) (si i64) (ecands (list any)) (ok-cands (list any))) -> (list any)
     (if (null ecands) ok-cands
       (let* ((item (car ecands)) (end-va (car item)) (meta (cdr item))
@@ -2475,10 +2529,7 @@
           (scan-xstr-nuls-p2 bs sv ns si0 (cdr ecands)
             (cons (cons (nth 0 meta) (cons (nth 1 meta) (nth 2 meta))) ok-cands))))))
 
-  ;; Pass 3 (strictly monotonic cursor `si` over `sv` in ascending `va` order): read verified payloads!
-  ;; Enforces disjoint non-overlapping string ranges (`va >= min-va`) so overlapping distinct candidates
-  ;; NEVER revisit the same Section 11 payload bytes (`O(X log X + S + B_mat)` where `B_mat` is non-overlapping
-  ;; materialized verified string payload bytes, incl. zero-filled gap bytes, via affine `!strbuf`! Panel C R11-M2!).
+  ;; Pass 3: read disjoint verified payloads (`va >= min-va`, O(X log X + S + B_mat)).
   (def- scan-xstr-pays-p3 ((bs str) (sv any) (ns i64) (si i64) (min-va i64) (has-min bool) (vcands (list any))
                            (acc (map str i64)) (imms (list any))) -> any
     (if (null vcands) (cons acc (reverse imms))
@@ -2603,9 +2654,7 @@
   (def- str-list-set ((xs (list str)) (m (map str bool))) -> (map str bool)
     (if (null xs) m (str-list-set (cdr xs) (put m (car xs) t))))
 
-  ;; Collect certified user exports (`kind == 0`) using authoritative `exp2afn` map!
-  ;; In partial mode (`fset-p = t`, `--verify-compile-fn`), certifies ONLY exports in `fset` (Panel C R8-M7!).
-  ;; In whole-module mode (`fset-p = nil`), checks `exp2afn` BEFORE `is-wasm-rt-exp-p` and fails closed on any uncertified export!
+  ;; Collect certified user exports (`kind == 0`) via authoritative `exp2afn` (partial `fset` or fail-closed whole-module).
   (def- build-cert-exports ((exps any) (exp2afn (map str str)) (lmap (map str any))
                             (fset-p bool) (fset (map str bool)) (acc (list str))) -> any
     (if (not (pairp exps))
@@ -2732,10 +2781,7 @@
          (cons (cat "{ addr := " (str raddr) ", len := " (str rlen) ", isAllZero := true, expectedBytes := [], isImmutable := " is-s " }") acc))
         (t (flush-tr-bytes-split (reverse rb) raddr 0 raddr 0 nil is-s acc)))))
 
-  ;; Emit COALESCED exact-tiling `[dataBase, imageEnd)` static-data transcript with strict `isImmutable` separation
-  ;; AND sequential `dpos` map! NEVER jumps `cur-addr` from untrusted `amap`; FAILS CLOSED if `amap` disagrees with
-  ;; sequential `data-all` addresses, on unresolved `op 47`, or unknown opcodes (kills Panel A R7-C3 & Panel B R4-M3!).
-  ;; Returns `(t tr-list dpos end-addr)` or `(nil . err)`.
+  ;; Emit coalesced exact-tiling `[dataBase, imageEnd)` static-data transcript with strict `isImmutable` + sequential `dpos`.
   (def- build-wasm-transcript-run ((items any) (am (map str i64)) (cur-addr i64) (cur-imm bool)
                                    (mode i64) (raddr i64) (rlen i64) (rb (list str)) (rimm bool)
                                    (dpos (map str i64)) (acc (list str))) -> any
@@ -2808,9 +2854,7 @@
   (def- build-wasm-transcript ((items any) (am (map str i64)) (cur-addr i64)) -> any
     (build-wasm-transcript-run items am cur-addr nil 0 cur-addr 0 nil nil (map) nil))
 
-  ;; Emit UNCONDITIONAL Wasm32 `TvCert.lean` (ZERO `WasmRuntimeSpec` premise!!).
-  ;; Discharges `validateWasmModuleFull`, `checkStage1Mod`, AND `checkWasmMod` via `by decide`!
-  ;; Returns `(t . cert-txt)` or `(nil . err-msg)`.
+  ;; Emit unconditional Wasm32 `TvCert.lean` (`validateWasmModuleFull`, `checkStage1Mod`, `checkWasmMod` via `by decide`).
   (def emit-wasm-lean-cert ((hmod-sx any) (lmod-sx any) (wasm-bytes str) (wm-sx any)
                             (hmod-sha str) (lmod-sha str) (art-sha str)
                             (fn-filters (list str)) (keep-m (map str bool))) -> any

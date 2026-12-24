@@ -1,16 +1,16 @@
 #!/usr/bin/env alien-run
-;;; tests/tv/tv_lib_obj_f64_gt6_test.aln -- Mixed-width, `f64`, and wide-arity (`> 6` args) C-ABI `.o` TCB suite
-;;; 1. Positive `--verify-compile --lib --out-obj` certification (`-O2` and `-O1`, x86-64) of the mixed
-;;;    `i32`/`u32`/`i64` pure-leaf library `tests/tv/oss_mixed_abi_lib.aln` plus `-O2` end-to-end certification
-;;;    of boxed `f64` selection `tests/tv/oss_f64_select_lib.aln` (byte parity vs `--verify-ir`, cert bundle
-;;;    with populated `ExportAbiSig` commitments, default Lean 4.36.0 `--check-obj-cert` replay, `--integrity-only`,
-;;;    live `cc` link-and-run including IEEE-754 `-0.0` and NaN bit-pattern preservation).
-;;; 2. Genuine 7..10-arg (`oss_wide_abi_lib.aln`), `f64` select, and mixed-width objects pass the full TCB binder
-;;;    and run through live `cc` callers; unmodeled `f64` arithmetic, `-O1` `f64` select, and wide-arity (`> 6` args)
-;;;    fail closed at the Lean converter with zero artifacts.
-;;; 3. 41 live matched `.o` + GAS binder exploits (`E18a..E18e`, `E18g..E18z`, `E18aa..E18ap` via `tv_abi_exploit_driver.aln`),
-;;;    3 standalone `exportSigs` certificate tamper kills (`M24c..M24e`), plus
-;;;    6 end-to-end fail-closed rejections (including `E18f` AArch64 `f64` / wide-arity rejection).
+;;; tests/tv/tv_lib_obj_f64_gt6_test.aln -- Cross-Target (x86-64 + AArch64) Mixed-Width, `f64`, & Wide-Arity C-ABI `.o` Suite
+;;; 1. End-to-end `--verify-compile --lib --out-obj` certifications across BOTH x86-64 AND AArch64 (10/10 total):
+;;;    - Mixed `i32`/`u32`/`i64` pure-leaf (`tests/tv/oss_mixed_abi_lib.aln`: x86-64 -O2/-O1 + AArch64 -O2/-O1)
+;;;    - Boxed `f64` selection (`tests/tv/oss_f64_select_lib.aln`: x86-64 -O2 + AArch64 -O2)
+;;;    - Wide-arity `7..10` stack-arg C-ABI (`tests/tv/oss_wide_abi_lib.aln`: x86-64 -O2/-O1 + AArch64 -O2/-O1)
+;;;    Each verified for byte parity vs `--verify-ir`, cert bundle with `ExportAbiSig` commitments, Lean 4.36.0 replay,
+;;;    and 5/5 live x86-64 `cc` C-ABI link-and-run checks (incl. IEEE-754 `-0.0` / NaN bit patterns and 7..10 stack args).
+;;; 2. 41 live x86-64 matched `.o` + GAS binder exploits (`E18a..E18e`, `E18g..E18z`, `E18aa..E18ap`),
+;;;    24 live AArch64 matched `.o` word + `code-ir` binder exploits (`E19a..E19w`, incl. `E19i1`/`E19i2`)
+;;;    + 43 direct `tv_elf_obj_a64_abi`/`tv_elf_obj_arch` regression kills (`E19x1..E19x39`, 67 AArch64 kills total),
+;;;    3 standalone `exportSigs` certificate tamper kills (`M24c..M24e`), and
+;;;    3 end-to-end fail-closed rejections (x86-64 & AArch64 float arithmetic + x86-64 `-O1` boxed `f64`).
 
 (import sh :as sh)
 (import str :as s)
@@ -69,11 +69,13 @@
       (t 0))))
 
 ;; Full certification: `--verify-compile` + `--verify-ir` byte parity + bundle + `--check-obj-cert` (Lean replay).
-(def- certify-obj ((root str) (td str) (lean str) (name str) (src-rel str) (opt str)) -> str (!io !fs !exec !try)
+(def- certify-obj ((root str) (td str) (lean str) (name str) (src-rel str) (opt str) (a64-p bool)) -> str (!io !fs !exec !try)
   (let* ((alien (sh/path-join root "build/alien")) (alien-tv (sh/path-join root "build/alien-tv"))
          (src (sh/path-join root src-rel)) (obj (sh/path-join td (cat name ".o")))
          (obj-ir (sh/path-join td (cat name "_ir.o"))) (cd (sh/path-join td (cat "cert_" name)))
-         (common (list "--lib" "--caps" "none" opt "--file" src))
+         (tgt-fl (if a64-p (list "--target" "aarch64-linux") nil))
+         (tag (if a64-p "A64_ELF64_OBJ_BIN_AND_LEAN_TCB" "X64_ELF64_OBJ_BIN_AND_LEAN_TCB"))
+         (common (append tgt-fl (list "--lib" "--caps" "none" opt "--file" src)))
          (_tv (must-exec (cat name " --verify-compile")
                 (append (list alien "--verify-compile" "--tv-lean" lean) (append common (list "--out-obj" obj "--tv-emit-cert" cd)))))
          (_ir (must-exec (cat name " --verify-ir") (append (list alien "--verify-ir") (append common (list "--out-obj" obj-ir)))))
@@ -81,7 +83,7 @@
          (sha (cr/sha256-hex (read-file obj)))
          (_eq (if (sh/files-equal-p obj obj-ir) 0 (error (cat name ": byte parity mismatch vs --verify-ir"))))
          (rep (read-file (sh/path-join cd "tv_report.sexp")))
-         (_rp (if (and (fx>= (s/index-of rep "X64_ELF64_OBJ_BIN_AND_LEAN_TCB") 0) (fx>= (s/index-of rep sha) 0)
+         (_rp (if (and (fx>= (s/index-of rep tag) 0) (fx>= (s/index-of rep sha) 0)
                        (sh/file-p (sh/path-join cd "TvCert.lean")) (sh/file-p (sh/path-join cd "tv_obj_manifest.sexp")))
                 0 (error (cat name ": incomplete certificate bundle"))))
          (ck (must-exec (cat name " --check-obj-cert") (list alien-tv "--check-obj-cert" obj cd)))
@@ -177,11 +179,13 @@
         (error (cat name ": C-ABI output mismatch: " out))))))
 
 ;; Dump an `-O2` x86-64 snapshot bundle (`out.o` + TV snapshots) for the binder exploit driver.
-(def- dump-snap ((root str) (dir str) (src-rel str)) -> str (!io !fs !exec !try)
-  (let ((_m (must-exec "mkdir snap" (list "mkdir" "-p" dir))))
+(def- dump-snap ((root str) (dir str) (src-rel str) (a64-p bool)) -> str (!io !fs !exec !try)
+  (let* ((_m (must-exec "mkdir snap" (list "mkdir" "-p" dir)))
+         (tgt-fl (if a64-p (list "--target" "aarch64-linux") nil)))
     (must-exec (cat "snapshot " src-rel)
-      (list (sh/path-join root "build/alien") "--verify-ir" "--verify-ir-tv-dir" dir "--lib" "-O2" "--caps" "none"
-            "--file" (sh/path-join root src-rel) "--out-obj" (sh/path-join dir "out.o")))
+      (append (list (sh/path-join root "build/alien") "--verify-ir" "--verify-ir-tv-dir" dir)
+        (append tgt-fl (list "--lib" "-O2" "--caps" "none" "--file" (sh/path-join root src-rel)
+                             "--out-obj" (sh/path-join dir "out.o")))))
     (sh/path-join dir "out.o")))
 
 ;; Verify standalone `--check-obj-cert` rejects BOTH stripped `exportSigs := []` AND falsified scalar types (`.u32` -> `.f64`)
@@ -226,48 +230,61 @@
              (print "  [KILL] M24e_suffix_pipeline_export_sigs (--integrity-only rc=1, default --check-obj-cert rc=1)")
              0))))))
 
-;; Run the live binder exploit driver beside private copies of the TCB modules.
-(def- run-exploits ((root str) (td str) (sf str) (sw str) (sm str) (sp str)) -> i64 (!io !fs !exec !try)
+;; Run the live x86-64 (`E18`) and AArch64 (`E19`) binder exploit drivers beside private copies of the TCB modules.
+(def- run-exploits ((root str) (td str) (sf str) (sw str) (sm str) (sp str)
+                    (af str) (afo str) (am str) (amo str) (aw str) (awo str)) -> i64 (!io !fs !exec !try)
   (let* ((ed (sh/path-join td "exploits")) (wd (sh/path-join ed "wd"))
          (_m (must-exec "mkdir exploits" (list "mkdir" "-p" wd)))
          (_c (must-exec "copy TCB modules"
                (list "cp" (sh/path-join root "tools/tv/tv_elf_obj_bind.aln") (sh/path-join root "tools/tv/tv_elf_obj_arch.aln")
-                     (sh/path-join root "tools/tv/tv_elf_obj_abi.aln") (sh/path-join root "tools/tv/tv_native_bind.aln")
-                     (sh/path-join root "tests/tv/tv_abi_exploit_driver.aln") ed)))
-         (r (sh/exec-cmd (list (sh/path-join root "build/alien-run") "--lib-dir" (sh/path-join root "lib")
-                               (sh/path-join ed "tv_abi_exploit_driver.aln") root sf sw sm sp wd) "")))
-    (print (s/trim (at r 1)))
-    (if (fx= (at r 0) 0) 0 (error (cat "binder exploit driver failed:\n" (at r 2))))))
+                     (sh/path-join root "tools/tv/tv_elf_obj_abi.aln") (sh/path-join root "tools/tv/tv_elf_obj_a64_abi.aln")
+                     (sh/path-join root "tools/tv/tv_native_bind.aln")
+                     (sh/path-join root "tests/tv/tv_abi_exploit_driver.aln")
+                     (sh/path-join root "tests/tv/tv_a64_abi_exploit_driver.aln") ed)))
+         (r1 (sh/exec-cmd (list (sh/path-join root "build/alien-run") "--lib-dir" (sh/path-join root "lib")
+                                (sh/path-join ed "tv_abi_exploit_driver.aln") root sf sw sm sp wd) ""))
+         (_p1 (print (s/trim (at r1 1))))
+         (_e1 (if (fx= (at r1 0) 0) 0 (error (cat "x86-64 binder exploit driver failed:\n" (at r1 2)))))
+         (r2 (sh/exec-cmd (list (sh/path-join root "build/alien-run") "--lib-dir" (sh/path-join root "lib")
+                                (sh/path-join ed "tv_a64_abi_exploit_driver.aln") root af afo am amo aw awo) "")))
+    (print (s/trim (at r2 1)))
+    (if (fx= (at r2 0) 0) 0 (error (cat "AArch64 binder exploit driver failed:\n" (at r2 2))))))
 
 ;; Execute every case inside temp dir `td`; returns the number of skipped live `cc` checks.
 (def- run-all-cases ((root str) (td str) (lean str) (cc str)) -> i64 (!io !fs !exec !try)
-  (let* ((mx2 (certify-obj root td lean "mixed_x64_o2" "tests/tv/oss_mixed_abi_lib.aln" "-O2"))
+  (let* ((mx2 (certify-obj root td lean "mixed_x64_o2" "tests/tv/oss_mixed_abi_lib.aln" "-O2" nil))
          (_mt (verify-esig-cert-tampers root td mx2 (sh/path-join td "cert_mixed_x64_o2")))
          (k1 (run-c cc td "mixed_x64_o2" (mixed-c-src) mx2 "MIXED_CABI_OK"))
-         (mx1 (certify-obj root td lean "mixed_x64_o1" "tests/tv/oss_mixed_abi_lib.aln" "-O1"))
+         (mx1 (certify-obj root td lean "mixed_x64_o1" "tests/tv/oss_mixed_abi_lib.aln" "-O1" nil))
          (k2 (run-c cc td "mixed_x64_o1" (mixed-c-src) mx1 "MIXED_CABI_OK"))
-         (f64-2 (certify-obj root td lean "f64_select_x64_o2" "tests/tv/oss_f64_select_lib.aln" "-O2"))
+         (f64-2 (certify-obj root td lean "f64_select_x64_o2" "tests/tv/oss_f64_select_lib.aln" "-O2" nil))
          (k3 (run-c cc td "f64_select_x64_o2" (f64-c-src) f64-2 "F64_CABI_OK"))
+         (w2 (certify-obj root td lean "wide_abi_x64_o2" "tests/tv/oss_wide_abi_lib.aln" "-O2" nil))
+         (k4 (run-c cc td "wide_abi_x64_o2" (wide-c-src) w2 "WIDE_CABI_OK"))
+         (w1 (certify-obj root td lean "wide_abi_x64_o1" "tests/tv/oss_wide_abi_lib.aln" "-O1" nil))
+         (k5 (run-c cc td "wide_abi_x64_o1" (wide-c-src) w1 "WIDE_CABI_OK"))
+         (_am2 (certify-obj root td lean "mixed_a64_o2" "tests/tv/oss_mixed_abi_lib.aln" "-O2" t))
+         (_am1 (certify-obj root td lean "mixed_a64_o1" "tests/tv/oss_mixed_abi_lib.aln" "-O1" t))
+         (_af2 (certify-obj root td lean "f64_select_a64_o2" "tests/tv/oss_f64_select_lib.aln" "-O2" t))
+         (_aw2 (certify-obj root td lean "wide_abi_a64_o2" "tests/tv/oss_wide_abi_lib.aln" "-O2" t))
+         (_aw1 (certify-obj root td lean "wide_abi_a64_o1" "tests/tv/oss_wide_abi_lib.aln" "-O1" t))
          (sf (sh/path-join td "snap_f64")) (sw (sh/path-join td "snap_wide"))
          (sm (sh/path-join td "snap_mixed")) (sp (sh/path-join td "snap_pure"))
-         (_fo (dump-snap root sf "tests/tv/oss_f64_select_lib.aln"))
-         (wide-o (dump-snap root sw "tests/tv/oss_wide_abi_lib.aln"))
-         (_mo (dump-snap root sm "tests/tv/oss_mixed_abi_lib.aln"))
-         (_po (dump-snap root sp "tests/tv/oss_pure_leaf_lib.aln"))
-         (k4 (run-c cc td "wide_abi_x64_o2" (wide-c-src) wide-o "WIDE_CABI_OK"))
-         (_ex (run-exploits root td sf sw sm sp))
+         (_fo (dump-snap root sf "tests/tv/oss_f64_select_lib.aln" nil))
+         (_wo (dump-snap root sw "tests/tv/oss_wide_abi_lib.aln" nil))
+         (_mo (dump-snap root sm "tests/tv/oss_mixed_abi_lib.aln" nil))
+         (_po (dump-snap root sp "tests/tv/oss_pure_leaf_lib.aln" nil))
+         (af (sh/path-join td "snap_a64_f64")) (am (sh/path-join td "snap_a64_mixed")) (aw (sh/path-join td "snap_a64_wide"))
+         (afo (dump-snap root af "tests/tv/oss_f64_select_lib.aln" t))
+         (amo (dump-snap root am "tests/tv/oss_mixed_abi_lib.aln" t))
+         (awo (dump-snap root aw "tests/tv/oss_wide_abi_lib.aln" t))
+         (_ex (run-exploits root td sf sw sm sp af afo am amo aw awo))
          (fa-p (sh/path-join td "f64_arith_fail.aln"))
          (_wfa (write-file fa-p "(def f64-sum ((a f64) (b f64)) -> f64 (+ a b))\n(export-c \"f64_sum\" f64-sum ((a f64) (b f64)) -> f64)\n"))
-         (wide-why "is not modeled by TvStage2")
          (_r1 (expect-tv-reject root td lean "f64_arith_x64_o2" fa-p (list "-O2") "[TV REJECT]"))
          (_r2 (expect-tv-reject root td lean "f64_select_x64_o1" "tests/tv/oss_f64_select_lib.aln" (list "-O1") "[TV REJECT]"))
-         (_r3 (expect-tv-reject root td lean "wide_abi_x64_o2" "tests/tv/oss_wide_abi_lib.aln" (list "-O2") wide-why))
-         (_r4 (expect-tv-reject root td lean "wide_abi_x64_o1" "tests/tv/oss_wide_abi_lib.aln" (list "-O1") wide-why))
-         (_f1 (expect-tv-reject root td lean "E18f_a64_f64_fail_closed" "tests/tv/oss_f64_select_lib.aln"
-                (list "-O2" "--target" "aarch64-linux") "[TV REJECT]"))
-         (_f2 (expect-tv-reject root td lean "E18f_a64_wide_fail_closed" "tests/tv/oss_wide_abi_lib.aln"
-                (list "-O2" "--target" "aarch64-linux") "[TV REJECT]")))
-    (fx+ (fx+ k1 k2) (fx+ k3 k4))))
+         (_r3 (expect-tv-reject root td lean "f64_arith_a64_o2" fa-p (list "-O2" "--target" "aarch64-linux") "[TV REJECT]")))
+    (fx+ (fx+ k1 k2) (fx+ (fx+ k3 k4) k5))))
 
 ;; CLI entrypoint creating a unique temp dir and cleaning up unconditionally.
 (def xa-cli-main () -> i64 (!io !fs !exec !try)
@@ -281,7 +298,7 @@
           ((not (eq (at res 0) 'ok)) (progn (print-err (cat "ERROR: " (str (at res 1)))) 1))
           (t (progn
                (print (cat (if (fx> (at res 1) 0) "[PASSED-WITH-SKIPS]" "[PASS]")
-                           " tv_lib_obj_f64_gt6_test: 3/3 x86-64 certifications (mixed -O2/-O1 + f64-select -O2) + Lean 4.36.0 replay, "
-                           "4/4 genuine f64/wide/mixed/pure TCB binder accepts, 41/41 live E18 binder kills, 3/3 exportSigs cert tamper kills (M24c..M24e), 6/6 fail-closed rejections (incl. E18f AArch64), "
-                           (str (fx- 4 (at res 1))) "/4 live cc C-ABI runs"))
+                           " tv_lib_obj_f64_gt6_test: 10/10 cross-target certifications (5 x86-64 + 5 AArch64: mixed -O2/-O1, f64-select -O2, wide 7..10-arg -O2/-O1) + Lean 4.36.0 replay, "
+                           "41/41 live x86-64 E18 kills, 67/67 AArch64 E19 kills (24 live .o + 43 direct TCB), 3/3 exportSigs cert tamper kills (M24c..M24e), 3/3 fail-closed rejections, "
+                           (str (fx- 5 (at res 1))) "/5 live cc C-ABI runs"))
                0)))))))

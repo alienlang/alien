@@ -1,0 +1,1578 @@
+;;; tools/tv/tv_elf_obj_a64_abi.aln -- TCB-Owned AArch64 `export-c` C-ABI Wrapper & `xa_lf_fast_*` Leaf-Clone Verifier
+;;; Modular companion to `tools/tv/tv_elf_obj_arch.aln` (ZERO `src/` imports; pinned in the 32-file strict TCB closure).
+;;; Provides:
+;;; 1. Hardened AArch64 hybrid trampoline CFG dataflow verifier (`a64-check-tramp-cfg`):
+;;;    - Physical-label cycle-rejecting DFS over trampoline basic blocks with hard visited-state cap.
+;;;    - Full callee-saved GPR (`x19..x30`) and FPR (`d8..d15`) save/restore offset verification in canonical caller-SP coords.
+;;;    - Exact TC (`x28`) / heap (`x27`/`x26`) provenance, counted GC-frame header & slot isolation, and
+;;;      mandatory `__xa_a64_tramp_exit` / `__xa_a64_tramp_catch_{f,r}` cleanup (`exit-req`, exact `x9` save area).
+;;;    - Full arbitrary-arity marshaling: register args `x0..x7`, incoming stack args `[sp, #frame + 8*(p-8)]`,
+;;;      and Alien internal TC extra-arg slots `[x28, #512 + 8*(p-8)]` + `TC[200] == arity - 8`.
+;;; 2. Bounded symbolic AArch64 leaf-clone & pure-leaf slow-path verifier (`verify-a64-leaf-sym`):
+;;;    - Verifies AAPCS64 mixed-width (`i32`/`u32`/`i64`), boxed `f64` selection (`d0..d7`, `fcsel-d`, `fmov-dx`),
+;;;      and wide-arity (`7..10`-arg stack-arg `[sp, #8*k]` / `[x29, #16 + 8*k]`) fast clones against Lean-verified MIR.
+;;;    - Enforces mandatory `rt_lib_leaf_gate == 1`, fixnum-61 range proofs, `rt_leaf_slow_enter` status gate,
+;;;      single proven-OOR `rt_pl_set_ovf_err`, exact `:on-error` sentinels (incl. `f64` `d0 == +0.0`), and callee-saved preservation.
+
+(module tv_elf_obj_a64_abi
+  (import str :as s)
+  (export a64-pure-leaf-slow-p a64-check-tramp-cfg a64-split-user-cfg verify-a64-leaf-sym verify-a64-leaf-sym-cfg)
+
+  ;; ============================================================================
+  ;; Shared AArch64 Register, Map & Merge-Sort Helpers
+  ;; ============================================================================
+
+  ;; Convert a symbol, string, or integer token into a canonical string name.
+  (def- sym-name ((x any)) -> str
+    (cond ((symbolp x) (symbol-to-string x)) ((stringp x) x) ((numberp x) (str x)) (t "")))
+
+  ;; Canonical AArch64 label key matching `tv_elf_obj_arch.aln` (`a64-lbl-key`) bit-for-bit, incl. numeric `"#N"`.
+  (def- a64a-lbl-key ((x any)) -> str (if (numberp x) (cat "#" (str x)) (sym-name x)))
+
+  ;; Take the first `n` integers from `xs`.
+  (def- a64a-take ((n i64) (xs (list i64)) (acc (list i64))) -> (list i64)
+    (if (or (fx<= n 0) (null xs)) (reverse acc) (a64a-take (fx- n 1) (cdr xs) (cons (car xs) acc))))
+
+  ;; Drop the first `n` integers from `xs`.
+  (def- a64a-drop ((n i64) (xs (list i64))) -> (list i64)
+    (if (or (fx<= n 0) (null xs)) xs (a64a-drop (fx- n 1) (cdr xs))))
+
+  ;; Exact 64-bit unsigned reduction mod 2^64 (`[0, 2^64 - 1]`) using Alien arbitrary-precision floor modulo.
+  (def- a64a-u64 ((x any)) -> any (mod x 18446744073709551616))
+
+  ;; Exact 64-bit signed two's-complement normalization (`[-2^63, 2^63 - 1]`).
+  (def- a64a-s64 ((x any)) -> any
+    (let ((u (a64a-u64 x))) (if (>= u 9223372036854775808) (- u 18446744073709551616) u)))
+
+  ;; Exact arbitrary-precision `2^k` for `0 <= k <= 64` (never wraps at 61-bit Alien fixnum width).
+  (def- a64a-pow2 ((k i64)) -> any
+    (if (fx<= k 0) 1 (* 2 (a64a-pow2 (fx- k 1)))))
+
+  ;; Narrow a provably 32-bit unsigned integer into an Alien fixnum `i64`.
+  (def- a64a-fix ((x any)) -> i64 (if (fixnump x) (fx+ x 0) 0))
+
+  ;; Exact 64-bit bitwise `and`/`orr`/`eor` by splitting `u64` operands into two 32-bit fixnum halves.
+  (def- a64a-bitop64 ((op str) (a any) (b any)) -> any
+    (let* ((ua (a64a-u64 a)) (ub (a64a-u64 b))
+           (ha (a64a-fix (/ ua 4294967296))) (la (a64a-fix (mod ua 4294967296)))
+           (hb (a64a-fix (/ ub 4294967296))) (lb (a64a-fix (mod ub 4294967296)))
+           (rh (cond ((equal op "and") (fxand ha hb)) ((equal op "orr") (fxor ha hb)) (t (fxxor ha hb))))
+           (rl (cond ((equal op "and") (fxand la lb)) ((equal op "orr") (fxor la lb)) (t (fxxor la lb)))))
+      (a64a-s64 (+ (* rh 4294967296) rl))))
+
+  ;; Exact 64-bit `movk` lane replacement (`imm16` at 16-bit halfword `hw` in `0..3`), sign-normalized to `s64`.
+  (def- a64a-movk64 ((cur any) (imm16 i64) (hw i64)) -> any
+    (let* ((u (a64a-u64 cur)) (p16 (a64a-pow2 (fx* hw 16)))
+           (old16 (mod (/ u p16) 65536)))
+      (a64a-s64 (+ (- u (* old16 p16)) (* imm16 p16)))))
+
+  ;; Canonical AArch64 instruction destination GPR list (returns `'unknown` on unmodeled/unsafe ops!).
+  ;; NOTE: `ldp-post` writes BOTH loaded registers AND base register `rn` (`nth 3 it`)!
+  (def- a64a-inst-dst-regs ((it any)) -> any
+    (if (not (pairp it)) 'unknown
+      (let ((op (sym-name (car it))))
+        (cond
+          ((or (equal op "lbl") (equal op "align16-pad") (equal op "b") (equal op "bcond") (equal op "bcond-far")
+               (equal op "cbz") (equal op "cbnz") (equal op "tbz") (equal op "tbnz")
+               (equal op "cmp-r") (equal op "cmp-i") (equal op "cmp-i12") (equal op "cmp-sp")
+               (equal op "tst-bm") (equal op "str-x") (equal op "stur-x") (equal op "stp-off") (equal op "stp-d-off")
+               (equal op "ret") (equal op "brk")) nil)
+          ((or (equal op "ldp-d-off") (equal op "fcsel-d") (equal op "fmov-dx")) nil)
+          ((equal op "bl") '(0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 30))
+          ((or (equal op "stp-pre") (equal op "str-pre")) (list (nth 3 it)))
+          ((equal op "ldp-off") (list (nth 1 it) (nth 2 it)))
+          ((equal op "ldp-post") (list (nth 1 it) (nth 2 it) (nth 3 it)))
+          ((or (equal op "mov-rr") (equal op "movz") (equal op "movn") (equal op "movk")
+               (equal op "add-i") (equal op "add-i12") (equal op "sub-i") (equal op "sub-i12")
+               (equal op "add-r") (equal op "sub-r") (equal op "mul") (equal op "madd") (equal op "msub")
+               (equal op "neg-r") (equal op "and-r") (equal op "orr-r") (equal op "eor-r") (equal op "eor-r-lsl")
+               (equal op "and-bm") (equal op "sbfm") (equal op "ubfm")
+               (equal op "csel") (equal op "csinc") (equal op "csinv")
+               (equal op "ldr-x") (equal op "ldur-x") (equal op "ldursw-x") (equal op "ldur-w") (equal op "ldar-x")
+               (equal op "adr-lbl") (equal op "adr-lbl-add") (equal op "adr-ldr-x"))
+           (list (nth 1 it)))
+          (t 'unknown)))))
+
+  ;; FPR destination register for `fcsel-d` / `fmov-dx` (`-1` if instruction does not write an FPR).
+  (def- a64a-inst-fpr-dst ((it any)) -> i64
+    (if (not (pairp it)) -1
+      (let ((op (sym-name (car it))))
+        (if (or (equal op "fcsel-d") (equal op "fmov-dx")) (nth 1 it) -1))))
+
+  ;; Return the first destination register in `[lo, hi)`, or `-1` if none hits the range.
+  (def- a64a-dst-hits-range-p ((ds (list i64)) (lo i64) (hi i64)) -> i64
+    (cond ((null ds) -1)
+          ((and (fx>= (car ds) lo) (fx< (car ds) hi)) (car ds))
+          (t (a64a-dst-hits-range-p (cdr ds) lo hi))))
+
+  ;; Remove all entries in `m` whose value equals `v`.
+  (def- a64a-drop-val-i64 ((m (map i64 i64)) (v i64) (ks (list i64)) (acc (map i64 i64))) -> (map i64 i64)
+    (if (null ks) acc
+      (a64a-drop-val-i64 m v (cdr ks) (if (fx= (get m (car ks)) v) acc (put acc (car ks) (get m (car ks)))))))
+
+  ;; Merge two sorted `i64` lists in ascending order.
+  (def- a64a-merge-i64 ((a (list i64)) (b (list i64)) (acc (list i64))) -> (list i64)
+    (cond ((null a) (append (reverse acc) b))
+          ((null b) (append (reverse acc) a))
+          ((fx<= (car a) (car b)) (a64a-merge-i64 (cdr a) b (cons (car a) acc)))
+          (t (a64a-merge-i64 a (cdr b) (cons (car b) acc)))))
+
+  ;; Deterministic O(N log N) merge-sort for canonical map state keys.
+  (def- a64a-msort-i64 ((xs (list i64))) -> (list i64)
+    (let ((n (length xs)))
+      (if (fx<= n 1) xs
+        (let* ((mid (fxshr n 1))
+               (lo (a64a-take mid xs nil))
+               (hi (a64a-drop mid xs)))
+          (a64a-merge-i64 (a64a-msort-i64 lo) (a64a-msort-i64 hi) nil)))))
+
+  ;; Serialize an `i64 -> i64` map with sorted keys into a canonical state signature string.
+  (def- a64a-i64-map-sig ((m (map i64 i64)) (ks (list i64)) (acc (list str))) -> str
+    (if (null ks) (string-join (reverse acc) ",")
+      (a64a-i64-map-sig m (cdr ks) (cons (cat (str (car ks)) "=" (str (get m (car ks)))) acc))))
+
+  ;; Serialize an `i64 -> bool` map with sorted keys into a canonical state signature string.
+  (def- a64a-bool-map-sig ((m (map i64 bool)) (ks (list i64)) (acc (list str))) -> str
+    (if (null ks) (string-join (reverse acc) ",")
+      (a64a-bool-map-sig m (cdr ks) (cons (str (car ks)) acc))))
+
+  ;; Exact allowlist of AArch64 hybrid-trampoline parameter types (`i64`/`u64`/`i32`/`u32` only; fail-closed on others).
+  (def- a64a-tramp-ptys-ok-p ((ptys (list str))) -> bool
+    (cond ((null ptys) t)
+          ((or (equal (car ptys) "i64") (equal (car ptys) "u64")
+               (equal (car ptys) "i32") (equal (car ptys) "u32"))
+           (a64a-tramp-ptys-ok-p (cdr ptys)))
+          (t nil)))
+
+  ;; Exact allowlist of AArch64 hybrid-trampoline return types (`i64`/`u64`/`i32`/`u32`/`void` only).
+  (def- a64a-tramp-rty-ok-p ((rty str)) -> bool
+    (or (equal rty "i64") (equal rty "u64") (equal rty "i32") (equal rty "u32") (equal rty "void")))
+
+  ;; Exact 64-bit parameter FFI helper match (`i32`/`u32` MUST use narrowing loads + `ubfm`, never `i64`/`u64` helpers!).
+  (def- a64a-param-ffi-ok-p ((pty str) (fn str)) -> bool
+    (cond ((equal pty "i64") (equal fn "rt_ffi_i64_to_val"))
+          ((equal pty "u64") (equal fn "rt_ffi_u64_to_val"))
+          (t nil)))
+
+  ;; Exact return FFI helper match (width-specific `i32`/`u32`/`i64`/`u64` helpers only; zero cross-width confusion).
+  (def- a64a-ret-ffi-ok-p ((rty str) (fn str)) -> bool
+    (cond ((equal rty "i64") (equal fn "rt_ffi_val_to_i64"))
+          ((equal rty "u64") (equal fn "rt_ffi_val_to_u64"))
+          ((equal rty "i32") (equal fn "rt_ffi_val_to_i32"))
+          ((equal rty "u32") (equal fn "rt_ffi_val_to_u32"))
+          (t nil)))
+
+  ;; Scan an AArch64 slow-path IR list for `rt_leaf_slow_enter` and `rt_lib_attach_tc` calls.
+  (def- a64-pure-leaf-slow-loop ((xs (list any)) (has-enter bool) (has-tc bool)) -> bool
+    (if (null xs) (and has-enter (not has-tc))
+      (let* ((it (car xs)) (op (if (pairp it) (sym-name (car it)) ""))
+             (tl (if (equal op "bl") (sym-name (nth 1 it)) "")))
+        (a64-pure-leaf-slow-loop (cdr xs)
+          (or has-enter (equal tl "rt_leaf_slow_enter"))
+          (or has-tc (equal tl "rt_lib_attach_tc"))))))
+
+  ;; True when an AArch64 `xa_lf_slow_*` slice is a pure-leaf slow path (calls `rt_leaf_slow_enter` and NEVER `rt_lib_attach_tc`).
+  (def a64-pure-leaf-slow-p ((xs (list any))) -> bool
+    (a64-pure-leaf-slow-loop xs nil nil))
+
+  ;; ============================================================================
+  ;; Part 1: Hardened AArch64 Hybrid Trampoline CFG Verifier (Physical-Label Acyclic DFS)
+  ;; ============================================================================
+
+  ;; Split an AArch64 instruction slice into basic blocks `(list t blk-map next-map)`, failing closed on duplicate labels!
+  (def- a64t-split-blks ((xs (list any)) (cur-l str) (cur-acc (list any))
+                         (bm (map str any)) (nm (map str str))) -> any
+    (if (null xs)
+      (cond
+        ((equal cur-l "") (list t bm nm))
+        ((has bm cur-l) (cons nil (cat "duplicate AArch64 local label: " cur-l)))
+        (t (list t (put bm cur-l (reverse cur-acc)) nm)))
+      (let* ((it (car xs)) (op (sym-name (car it))))
+        (if (equal op "lbl")
+          (let ((nl (a64a-lbl-key (nth 1 it))))
+            (cond
+              ((or (has bm nl) (and (not (equal cur-l "")) (equal cur-l nl)))
+               (cons nil (cat "duplicate AArch64 local label: " nl)))
+              ((and (not (equal cur-l "")) (has bm cur-l))
+               (cons nil (cat "duplicate AArch64 local label: " cur-l)))
+              (t (let ((bm1 (if (equal cur-l "") bm (put bm cur-l (reverse cur-acc))))
+                       (nm1 (if (equal cur-l "") nm (put nm cur-l nl))))
+                   (a64t-split-blks (cdr xs) nl nil bm1 nm1)))))
+          (a64t-split-blks (cdr xs) cur-l (cons it cur-acc) bm nm)))))
+
+  ;; Find the argument index whose canonical caller-SP spill offset equals `coff`, or `-1`.
+  (def- a64t-find-spill-arg ((sp-m (map i64 i64)) (coff i64) (i i64) (arity i64)) -> i64
+    (cond ((fx>= i arity) -1)
+          ((and (has sp-m i) (fx= (get sp-m i) coff)) i)
+          (t (a64t-find-spill-arg sp-m coff (fx+ i 1) arity))))
+
+  ;; True when every integer key in `[i, hi)` is present in map `m`.
+  (def- a64t-all-in-range-p ((m (map i64 any)) (i i64) (hi i64)) -> bool
+    (if (fx>= i hi) t (and (has m i) (a64t-all-in-range-p m (fx+ i 1) hi))))
+
+  ;; Seed incoming AAPCS64 caller stack arguments `8..arity-1` at canonical caller-SP offsets `-8 * (i - 8)`.
+  (def- a64t-seed-stack-args ((sp-m (map i64 i64)) (i i64) (arity i64)) -> (map i64 i64)
+    (if (fx>= i arity) sp-m
+      (a64t-seed-stack-args (put sp-m i (fx- 0 (fx* (fx- i 8) 8))) (fx+ i 1) arity)))
+
+  ;; True when `r` is an AAPCS64 callee-saved GPR (`x19..x30`, including FP `x29` and LR `x30`).
+  (def- a64t-cs-gpr-p ((r i64)) -> bool (and (fx>= r 19) (fx<= r 30)))
+
+  ;; True when `d` is an AAPCS64 callee-saved FPR (`d8..d15`).
+  (def- a64t-cs-fpr-p ((d i64)) -> bool (and (fx>= d 8) (fx<= d 15)))
+
+  ;; True when all 12 callee-saved GPRs (`19..30`, incl. LR `30`) and 8 FPRs (`108..115`) are saved in `cs-m`.
+  (def- a64t-all-cs-saved-p ((cs (map i64 i64))) -> bool
+    (and (a64t-all-in-range-p cs 19 31) (a64t-all-in-range-p cs 108 116)))
+
+  ;; True when any entry in map `m` has canonical offset `v`.
+  (def- a64t-map-has-val ((m (map i64 i64)) (v i64) (ks (list i64))) -> bool
+    (cond ((null ks) nil)
+          ((fx= (get m (car ks)) v) t)
+          (t (a64t-map-has-val m v (cdr ks)))))
+
+  ;; True when any entry in map `m` has canonical offset inside `[lo_c, hi_c]` (caller-SP coordinates).
+  (def- a64t-map-hits-coff-rng ((m (map i64 i64)) (lo-c i64) (hi-c i64) (ks (list i64))) -> bool
+    (cond ((null ks) nil)
+          ((let ((v (get m (car ks)))) (and (fx>= v lo-c) (fx<= v hi-c))) t)
+          (t (a64t-map-hits-coff-rng m lo-c hi-c (cdr ks)))))
+
+  ;; Record a callee-saved register pair saved at canonical caller-SP offsets `(coff1, coff1 - 8)`.
+  (def- a64t-save-cs-pair ((cs (map i64 i64)) (r1 i64) (r2 i64) (coff1 i64) (is-d bool)) -> any
+    (let* ((coff2 (fx- coff1 8))
+           (k1 (cond (is-d (if (a64t-cs-fpr-p r1) (fx+ 100 r1) -1)) ((a64t-cs-gpr-p r1) r1) (t -1)))
+           (k2 (cond (is-d (if (a64t-cs-fpr-p r2) (fx+ 100 r2) -1)) ((a64t-cs-gpr-p r2) r2) (t -1))))
+      (cond
+        ((or (a64t-map-has-val cs coff1 (map-keys cs)) (a64t-map-has-val cs coff2 (map-keys cs)))
+         (cons nil "callee-saved save overwrites existing callee-saved slot"))
+        ((or (and (fx>= k1 0) (has cs k1)) (and (fx>= k2 0) (has cs k2)))
+         (cons nil "duplicate callee-saved save"))
+        (t (let* ((c1 (if (fx>= k1 0) (put cs k1 coff1) cs)))
+             (cons t (if (fx>= k2 0) (put c1 k2 coff2) c1)))))))
+
+  ;; Verify and pop a callee-saved register pair restored from canonical caller-SP offsets `(coff1, coff1 - 8)`.
+  ;; Rejects any non-callee-saved destination (including `x0..x18`, `x31`, `d0..d7`, `d16..d31`) so epilogue
+  ;; restores cannot clobber `x0` return values, reserved platform register `x18`, or scratch registers.
+  (def- a64t-rest-cs-pair ((cs (map i64 i64)) (r1 i64) (r2 i64) (coff1 i64) (is-d bool)) -> any
+    (let* ((coff2 (fx- coff1 8))
+           (k1 (cond (is-d (if (a64t-cs-fpr-p r1) (fx+ 100 r1) -1)) ((a64t-cs-gpr-p r1) r1) (t -1)))
+           (k2 (cond (is-d (if (a64t-cs-fpr-p r2) (fx+ 100 r2) -1)) ((a64t-cs-gpr-p r2) r2) (t -1))))
+      (cond
+        ((or (fx< k1 0) (fx< k2 0))
+         (cons nil "epilogue restore targets non-callee-saved register"))
+        ((or (not (has cs k1)) (not (fx= (get cs k1) coff1)))
+         (cons nil "callee-saved restore slot mismatch"))
+        ((or (not (has cs k2)) (not (fx= (get cs k2) coff2)))
+         (cons nil "callee-saved restore slot mismatch"))
+        (t (cons t (del (del cs k1) k2))))))
+
+  ;; Construct the 17-field hybrid-trampoline abstract state (all frame offsets canonical `sp_caller - addr`).
+  ;; Fields: 0:ph 1:sp-m 2:fp-m 3:rdy-m 4:x0s 5:rslot 6:rx0 7:rok 8:eval 9:spb 10:fpo 11:echk 12:cs-m 13:exreq 14:x16s 15:tcp 16:env
+  ;; where `env` = `(list tc-ok hp-st hl-st x17-tc (list gc-fp0 gc-cnt gc-init gc-rmask) (list save-coff x9-coff catf catr ckind piv-fp piv-sp))`.
+  (def- a64t-mk-st ((ph i64) (sp-m any) (fp-m any) (rdy-m any) (x0s any) (rslot i64) (rx0 bool) (rok bool)
+                    (eval any) (spb i64) (fpo i64) (echk any) (cs-m any) (exreq bool) (x16s any) (tcp any) (env any)) -> any
+    (list ph sp-m fp-m rdy-m x0s rslot rx0 rok eval spb fpo echk cs-m exreq x16s tcp env))
+
+  ;; Construct initial empty provenance/GC/cleanup environment tuple (`gc-rmask` tracks `x19..x22` nil-init bits `0..15`).
+  (def- a64t-init-env () -> any
+    (list nil 'none 'none nil (list nil nil (map) 0) (list -1 -1 "" "" 'none nil nil)))
+
+  ;; True when TC (`x28`), heap pointer (`x27`), and heap limit (`x26`) are all proven from `rt_lib_attach_tc`.
+  (def- a64t-tc-ready-p ((env any)) -> bool
+    (and (nth 0 env) (eq (nth 1 env) 'ok) (eq (nth 2 env) 'ok)))
+
+  ;; True when counted GC trampoline frame (`[x29,#0]=0`, `[x29,#-8]=arity`, `0..arity-1` slots nil) AND all 4 register roots `x19..x22 = 7` are initialized.
+  (def- a64t-gc-ready-p ((env any) (arity i64)) -> bool
+    (let ((gc (nth 4 env)))
+      (and (nth 0 gc) (nth 1 gc) (a64t-all-in-range-p (nth 2 gc) 0 arity) (fx= (nth 3 gc) 15))))
+
+  ;; Clear volatile caller-saved provenance (`x17-tc`, `x9-coff`, `catf`, `catr`) across any `bl` call.
+  (def- a64t-clobber-env-call ((env any)) -> any
+    (let ((cln (nth 5 env)))
+      (list (nth 0 env) (nth 1 env) (nth 2 env) nil (nth 4 env)
+        (list (nth 0 cln) -1 "" "" (nth 4 cln) (nth 5 cln) (nth 6 cln)))))
+
+  ;; Serialize `(lbl, st)` into a canonical memoization key for black-state deduplication.
+  (def- a64t-state-key ((lbl str) (st any)) -> str
+    (let* ((tcp (nth 15 st)) (env (nth 16 st)) (gc (nth 4 env)) (cln (nth 5 env)))
+      (cat lbl "|" (str (nth 0 st)) "|"
+           (a64a-i64-map-sig (nth 1 st) (a64a-msort-i64 (map-keys (nth 1 st))) nil) "|"
+           (a64a-i64-map-sig (nth 2 st) (a64a-msort-i64 (map-keys (nth 2 st))) nil) "|"
+           (a64a-bool-map-sig (nth 3 st) (a64a-msort-i64 (map-keys (nth 3 st))) nil) "|"
+           (format-sexp (nth 4 st)) "|" (str (nth 5 st)) "|" (if (nth 6 st) "1" "0") "|"
+           (if (nth 7 st) "1" "0") "|" (str (nth 8 st)) "|" (str (nth 9 st)) "|"
+           (str (nth 10 st)) "|" (sym-name (nth 11 st)) "|"
+           (a64a-i64-map-sig (nth 12 st) (a64a-msort-i64 (map-keys (nth 12 st))) nil) "|"
+           (if (nth 13 st) "1" "0") "|" (format-sexp (nth 14 st)) "|"
+           (a64a-bool-map-sig (car tcp) (a64a-msort-i64 (map-keys (car tcp))) nil) ":" (str (cdr tcp)) "|"
+           (if (nth 0 env) "1" "0") (sym-name (nth 1 env)) (sym-name (nth 2 env)) (if (nth 3 env) "1" "0") "|"
+           (if (nth 0 gc) "1" "0") (if (nth 1 gc) "1" "0") (a64a-bool-map-sig (nth 2 gc) (a64a-msort-i64 (map-keys (nth 2 gc))) nil) ":" (str (nth 3 gc)) "|"
+           (str (nth 0 cln)) ":" (str (nth 1 cln)) ":" (nth 2 cln) ":" (nth 3 cln) ":"
+           (sym-name (nth 4 cln)) ":" (if (nth 5 cln) "1" "0") (if (nth 6 cln) "1" "0"))))
+
+  ;; True when an 8-byte return spill slot at canonical offset `rcoff` is strictly inside frame, outside counted GC frame,
+  ;; disjoint from `cs-m`, and disjoint from helper-written regions `[0,120)` and `[136,168)` of `save-coff`.
+  ;; Non-OTel `aarch64-linux` helpers (`norm-tv-arch` rejects OTel targets) write `[0,120)` + `[136,152)` inside the
+  ;; exact 160B save area; `rslot` conservatively excludes `[136,168)` as well.
+  (def- a64t-rslot-safe-p ((rcoff i64) (spb i64) (fpo i64) (save-coff i64) (cs-m (map i64 i64))) -> bool
+    (let ((addr (fx- spb rcoff))
+          (rel (fx- save-coff rcoff)))
+      (and (fx>= addr 0) (fx<= (fx+ addr 8) spb) (fx= (fxand addr 7) 0)
+           (fx>= fpo 0) (fx<= rcoff (fx- fpo 16))
+           (not (a64t-map-has-val cs-m rcoff (map-keys cs-m)))
+           (fx>= save-coff 0)
+           (or (fx<= (fx+ rel 8) 0) (fx>= rel 120))
+           (or (fx<= (fx+ rel 8) 136) (fx>= rel 168)))))
+
+  ;; Step one Phase-1 instruction (TC/heap setup, counted GC frame setup, `x9` save area, arg marshaling, and `bl want-tgt`).
+  (def- a64t-step-p1 ((it any) (op str) (cur-l str) (want-tgt str) (ptys (list str)) (rty str) (st any)) -> any
+    (let* ((arity (length ptys)) (reg-n (if (fx> arity 8) 8 arity))
+           (sp-m (nth 1 st)) (fp-m (nth 2 st)) (rdy-m (nth 3 st)) (x0s (nth 4 st))
+           (spb (nth 9 st)) (fpo (nth 10 st)) (fps (fx>= fpo 0)) (echk (nth 11 st))
+           (cs-m (nth 12 st)) (exreq (nth 13 st)) (x16s (nth 14 st)) (tcp (nth 15 st))
+           (tc-m (car tcp)) (tc-c (cdr tcp))
+           (env (nth 16 st)) (tc-ok (nth 0 env)) (hp-st (nth 1 env)) (hl-st (nth 2 env)) (x17-tc (nth 3 env))
+           (gc (nth 4 env)) (cln (nth 5 env)) (save-coff (nth 0 cln)))
+      (cond
+        ((not (eq echk 'done))
+         (cons nil (cat "AArch64 trampoline omits mandatory cbz x0 check after rt_lib_attach_tc before " op " in " cur-l)))
+        ((equal op "bl")
+         (let ((tl (sym-name (nth 1 it))) (env1 (a64t-clobber-env-call env)))
+           (cond
+             ((equal tl want-tgt)
+              (let ((regs-ok (a64t-all-in-range-p rdy-m 0 reg-n))
+                    (tc-ok2 (if (fx<= arity 8) (fx= tc-c 0) (and (a64t-all-in-range-p tc-m 8 arity) (fx= tc-c (fx- arity 8))))))
+                (cond
+                  ((not exreq) (cons nil (cat "AArch64 trampoline calls " want-tgt " without prior __xa_a64_tramp_entry")))
+                  ((not (a64t-tc-ready-p env)) (cons nil (cat "AArch64 trampoline calls " want-tgt " without proven TC/heap registers")))
+                  ((not (a64t-gc-ready-p env arity)) (cons nil (cat "AArch64 trampoline calls " want-tgt " without initialized GC frame and x19..x22 roots")))
+                  ((not (and regs-ok tc-ok2))
+                   (cons nil (cat "AArch64 trampoline calls " want-tgt " without marshaling all " (str arity) " args from exact spill slots")))
+                  (t (cons t (a64t-mk-st 2 sp-m fp-m (map) 'none -1 t (equal rty "void") 0 spb fpo 'done cs-m exreq 'none (cons (map) 0) env1))))))
+             ((and (pairp x0s) (eq (car x0s) 'raw64) exreq (fx= tc-c 0) (a64t-tc-ready-p env) (a64t-gc-ready-p env arity)
+                   (a64a-param-ffi-ok-p (nth (cdr x0s) ptys) tl))
+              ;; Allocating `rt_ffi_*` requires `TC[200] == 0` so GC never scans uninitialized extra-arg slots; resets `tcp`.
+              (cons t (a64t-mk-st 1 sp-m fp-m (map) (cons 'marsh (cdr x0s)) -1 nil nil 0 spb fpo 'done cs-m exreq 'none (cons (map) 0) env1)))
+             (t (cons nil (cat "unexpected AArch64 phase-1 call target: " tl))))))
+        ;; Exact TC pointer provenance: `(mov-rr 28 0)` ONLY while `x0` holds non-null `rt_lib_attach_tc` result!
+        ((and (equal op "mov-rr") (fx= (nth 1 it) 28) (fx= (nth 2 it) 0) (eq x0s 'tc-ptr) (not tc-ok))
+         (cons t (a64t-mk-st 1 sp-m fp-m rdy-m x0s -1 nil nil 0 spb fpo 'done cs-m exreq x16s tcp
+                   (list t hp-st hl-st x17-tc gc cln))))
+        ;; Exact initial heap pointer (`x27 = TC[70016]`) and heap limit (`x26 = TC[70024]`) provenance strictly BEFORE `__xa_a64_tramp_entry` (`not exreq`)!
+        ((and (equal op "add-i12") tc-ok (not exreq) (fx= (nth 2 it) 28) (fx= (nth 3 it) 17)
+              (or (fx= (nth 1 it) 27) (fx= (nth 1 it) 26) (fx= (nth 1 it) 17)))
+         (let ((d (nth 1 it)))
+           (cons t (a64t-mk-st 1 sp-m fp-m rdy-m x0s -1 nil nil 0 spb fpo 'done cs-m exreq x16s tcp
+                     (list tc-ok (if (fx= d 27) 'base hp-st) (if (fx= d 26) 'base hl-st) (if (fx= d 17) t x17-tc) gc cln)))))
+        ((and (equal op "ldr-x") tc-ok (not exreq) (fx= (nth 1 it) 27) (fx= (nth 3 it) 384)
+              (or (and (fx= (nth 2 it) 27) (eq hp-st 'base)) (and (fx= (nth 2 it) 17) x17-tc)))
+         (cons t (a64t-mk-st 1 sp-m fp-m rdy-m x0s -1 nil nil 0 spb fpo 'done cs-m exreq x16s tcp
+                   (list tc-ok 'ok hl-st x17-tc gc cln))))
+        ((and (equal op "ldr-x") tc-ok (not exreq) (fx= (nth 1 it) 26) (fx= (nth 3 it) 392)
+              (or (and (fx= (nth 2 it) 26) (eq hl-st 'base)) (and (fx= (nth 2 it) 17) x17-tc)))
+         (cons t (a64t-mk-st 1 sp-m fp-m rdy-m x0s -1 nil nil 0 spb fpo 'done cs-m exreq x16s tcp
+                   (list tc-ok hp-st 'ok x17-tc gc cln))))
+        ;; Establish counted GC trampoline frame `x29 = sp + tramp_fp_off` strictly disjoint from `cs-m` and `sp-m`!
+        ((and (equal op "add-i") (fx= (nth 1 it) 29) (fx= (nth 2 it) 31) (not fps) (not exreq)
+              (let ((off (nth 3 it)))
+                (and (fx>= off (fx+ (fx* arity 8) 8)) (fx<= (fx+ off 16) spb) (fx= (fxand off 15) 0)
+                     (not (a64t-map-hits-coff-rng cs-m (fx- spb (fx+ off 8)) spb (map-keys cs-m)))
+                     (not (a64t-map-hits-coff-rng sp-m (fx- spb (fx+ off 8)) spb (map-keys sp-m))))))
+         (cons t (a64t-mk-st 1 sp-m fp-m rdy-m x0s -1 nil nil 0 spb (fx- spb (nth 3 it)) 'done cs-m exreq x16s tcp env)))
+        ;; Counted GC frame header `[x29,#0] := 0`, `[x29,#-8] := arity`, and `[x29,#-16-8*i] := 7 (nil)`.
+        ((and (or (equal op "str-x") (equal op "stur-x")) fps (not exreq) (fx= (nth 1 it) 31) (fx= (nth 2 it) 29) (fx= (nth 3 it) 0))
+         (cons t (a64t-mk-st 1 sp-m fp-m rdy-m x0s -1 nil nil 0 spb fpo 'done cs-m exreq x16s tcp
+                   (list tc-ok hp-st hl-st x17-tc (list t (nth 1 gc) (nth 2 gc) (nth 3 gc)) cln))))
+        ((and (or (equal op "stur-x") (equal op "str-x")) fps (not exreq) (fx= (nth 2 it) 29) (fx= (nth 3 it) -8)
+              (or (and (fx= (nth 1 it) 16) (pairp x16s) (eq (car x16s) 'imm) (fx= (cdr x16s) arity))
+                  (and (fx= (nth 1 it) 31) (fx= arity 0))))
+         (cons t (a64t-mk-st 1 sp-m fp-m rdy-m x0s -1 nil nil 0 spb fpo 'done cs-m exreq x16s tcp
+                   (list tc-ok hp-st hl-st x17-tc (list (nth 0 gc) t (nth 2 gc) (nth 3 gc)) cln))))
+        ((and (or (equal op "stur-x") (equal op "str-x")) fps (not exreq) (fx= (nth 1 it) 16) (fx= (nth 2 it) 29)
+              (pairp x16s) (eq (car x16s) 'imm) (fx= (cdr x16s) 7)
+              (let ((off (nth 3 it)))
+                (and (fx<= off -16) (fx= (fxand (fx- 0 off) 7) 0)
+                     (let ((ai (fxshr (fx- -16 off) 3))) (and (fx>= ai 0) (fx< ai arity))))))
+         (let ((ai (fxshr (fx- -16 (nth 3 it)) 3)))
+           (cons t (a64t-mk-st 1 sp-m fp-m rdy-m x0s -1 nil nil 0 spb fpo 'done cs-m exreq x16s tcp
+                     (list tc-ok hp-st hl-st x17-tc (list (nth 0 gc) (nth 1 gc) (put (nth 2 gc) ai t) (nth 3 gc)) cln)))))
+        ;; Initialize Alien callee-saved GC root regs `x19..x22` strictly to tagged nil (`7`) BEFORE `__xa_a64_tramp_entry` (`not exreq`).
+        ((and (equal op "movz") (not exreq) (fx>= (nth 1 it) 19) (fx<= (nth 1 it) 22) (fx= (nth 2 it) 7) (fx= (nth 3 it) 0))
+         (let ((rm1 (fxor (nth 3 gc) (fxshl 1 (fx- (nth 1 it) 19)))))
+           (cons t (a64t-mk-st 1 sp-m fp-m rdy-m x0s -1 nil nil 0 spb fpo 'done cs-m exreq x16s tcp
+                     (list tc-ok hp-st hl-st x17-tc (list (nth 0 gc) (nth 1 gc) (nth 2 gc) rm1) cln)))))
+        ;; Set helper save-area pointer `x9 = sp + save_off` (exact 160B non-OTel save area `[0,160)` strictly inside
+        ;; frame and disjoint from GC frame & `cs-m`; `norm-tv-arch` rejects OTel targets so `[152,168)` is never written).
+        ((and (equal op "add-i") (fx= (nth 1 it) 9) (fx= (nth 2 it) 31) fps (not exreq)
+              (let* ((off (nth 3 it)) (scoff (fx- spb off)))
+                (and (fx>= off 0) (fx<= (fx+ off 160) spb) (fx= (fxand off 7) 0)
+                     (fx<= scoff (fx- fpo 16))
+                     (not (a64t-map-hits-coff-rng cs-m (fx+ (fx- scoff 160) 8) scoff (map-keys cs-m)))
+                     (not (a64t-map-hits-coff-rng sp-m (fx+ (fx- scoff 160) 8) scoff (map-keys sp-m))))))
+         (cons t (a64t-mk-st 1 sp-m fp-m rdy-m x0s -1 nil nil 0 spb fpo 'done cs-m exreq x16s tcp
+                   (list tc-ok hp-st hl-st x17-tc gc (list save-coff (fx- spb (nth 3 it)) (nth 2 cln) (nth 3 cln) (nth 4 cln) (nth 5 cln) (nth 6 cln))))))
+        ;; Incoming C argument load from exact spill/stack slot (width-matched: `ldr-x` for 64b, `ldursw-x` for `i32`, `ldur-w` for `u32`!).
+        ((and exreq (fx= (nth 1 it) 0) (fx= (nth 2 it) 31)
+              (or (equal op "ldur-x") (equal op "ldr-x") (equal op "ldursw-x") (equal op "ldur-w"))
+              (fx>= (a64t-find-spill-arg sp-m (fx- spb (nth 3 it)) 0 arity) 0))
+         (let* ((ai (a64t-find-spill-arg sp-m (fx- spb (nth 3 it)) 0 arity))
+                (pty (nth ai ptys))
+                (rdy1 (if (has rdy-m 0) (del rdy-m 0) rdy-m)))
+           (cond
+             ((and (or (equal pty "i64") (equal pty "u64")) (or (equal op "ldur-x") (equal op "ldr-x")))
+              (cons t (a64t-mk-st 1 sp-m fp-m rdy1 (cons 'raw64 ai) -1 nil nil 0 spb fpo 'done cs-m exreq x16s tcp env)))
+             ((and (equal pty "i32") (equal op "ldursw-x"))
+              (cons t (a64t-mk-st 1 sp-m fp-m rdy1 (cons 'raw32 ai) -1 nil nil 0 spb fpo 'done cs-m exreq x16s tcp env)))
+             ((and (equal pty "u32") (equal op "ldur-w"))
+              (cons t (a64t-mk-st 1 sp-m fp-m rdy1 (cons 'raw32 ai) -1 nil nil 0 spb fpo 'done cs-m exreq x16s tcp env)))
+             (t (cons nil (cat "AArch64 trampoline load width mismatch for " pty " param via " op))))))
+        ;; Inline fixnum tagging `(ubfm 0 0 61 60)` for narrowed `i32`/`u32` parameters.
+        ((and (equal op "ubfm") exreq (pairp x0s) (eq (car x0s) 'raw32)
+              (fx= (nth 1 it) 0) (fx= (nth 2 it) 0) (fx= (nth 3 it) 61) (fx= (nth 4 it) 60))
+         (cons t (a64t-mk-st 1 sp-m fp-m rdy-m (cons 'marsh (cdr x0s)) -1 nil nil 0 spb fpo 'done cs-m exreq x16s tcp env)))
+        ;; Store marshaled Alien val into exact counted GC slot `[x29, #-16 - 8*ai]`.
+        ((and (or (equal op "stur-x") (equal op "str-x")) exreq fps (fx= (nth 1 it) 0) (fx= (nth 2 it) 29)
+              (pairp x0s) (eq (car x0s) 'marsh) (fx= (nth 3 it) (fx- -16 (fx* (cdr x0s) 8))))
+         (cons t (a64t-mk-st 1 sp-m (put fp-m (nth 3 it) (cdr x0s)) rdy-m 'none -1 nil nil 0 spb fpo 'done cs-m exreq x16s tcp env)))
+        ;; Reload marshaled Alien args `0..reg-n-1` into `x0..x7`.
+        ((and (or (equal op "ldur-x") (equal op "ldr-x")) exreq fps (fx= (nth 2 it) 29)
+              (fx>= (nth 1 it) 0) (fx< (nth 1 it) reg-n)
+              (has fp-m (nth 3 it)) (fx= (get fp-m (nth 3 it)) (nth 1 it)))
+         (let ((x0n (if (fx= (nth 1 it) 0) 'none x0s)))
+           (cons t (a64t-mk-st 1 sp-m fp-m (put rdy-m (nth 1 it) t) x0n -1 nil nil 0 spb fpo 'done cs-m exreq x16s tcp env))))
+        ;; Reload extra Alien args `8..arity-1` into `x16` and store to `[x28, #512 + 8*(ai-8)]`.
+        ((and (or (equal op "ldur-x") (equal op "ldr-x")) exreq fps (fx= (nth 1 it) 16) (fx= (nth 2 it) 29)
+              (has fp-m (nth 3 it)) (fx>= (get fp-m (nth 3 it)) 8) (fx< (get fp-m (nth 3 it)) arity))
+         (cons t (a64t-mk-st 1 sp-m fp-m rdy-m x0s -1 nil nil 0 spb fpo 'done cs-m exreq (cons 'marsh (get fp-m (nth 3 it))) tcp env)))
+        ((and (or (equal op "str-x") (equal op "stur-x")) exreq tc-ok (fx= (nth 1 it) 16) (fx= (nth 2 it) 28)
+              (pairp x16s) (eq (car x16s) 'marsh) (fx= (nth 3 it) (fx+ 512 (fx* (fx- (cdr x16s) 8) 8))))
+         (cons t (a64t-mk-st 1 sp-m fp-m rdy-m x0s -1 nil nil 0 spb fpo 'done cs-m exreq x16s (cons (put tc-m (cdr x16s) t) tc-c) env)))
+        ;; Load immediate into `x16` (used for GC root count, nil=7 init, and `TC[200] = arity - 8`).
+        ((and (equal op "movz") (fx= (nth 1 it) 16) (fx= (nth 3 it) 0))
+         (cons t (a64t-mk-st 1 sp-m fp-m rdy-m x0s -1 nil nil 0 spb fpo 'done cs-m exreq (cons 'imm (nth 2 it)) tcp env)))
+        ;; Publish extra-arg count `TC[200] = arity - 8` ONLY for `arity > 8` AND AFTER all extra slots `8..arity-1` are initialized!
+        ((and (or (equal op "str-x") (equal op "stur-x")) exreq tc-ok (fx> arity 8)
+              (fx= (nth 1 it) 16) (fx= (nth 2 it) 28) (fx= (nth 3 it) 200)
+              (pairp x16s) (eq (car x16s) 'imm) (fx= (cdr x16s) (fx- arity 8))
+              (a64t-all-in-range-p tc-m 8 arity))
+         (cons t (a64t-mk-st 1 sp-m fp-m rdy-m x0s -1 nil nil 0 spb fpo 'done cs-m exreq x16s (cons tc-m (cdr x16s)) env)))
+        (t (cons nil (cat "forbidden or arg/slot-clobbering AArch64 phase-1 op: " op " in " cur-l))))))
+
+  ;; Step one Phase-2 instruction (return marshaling, isolated return spill, exact `x9` + `__xa_a64_tramp_exit`, post-exit CS restores).
+  (def- a64t-step-p2 ((it any) (op str) (ds any) (want-tgt str) (rty str) (st any)) -> any
+    (let* ((sp-m (nth 1 st)) (fp-m (nth 2 st)) (rdy-m (nth 3 st))
+           (rslot (nth 5 st)) (rx0 (nth 6 st)) (rok (nth 7 st))
+           (spb (nth 9 st)) (fpo (nth 10 st)) (cs-m (nth 12 st)) (exreq (nth 13 st)) (tcp (nth 15 st))
+           (env (nth 16 st)) (cln (nth 5 env)) (save-coff (nth 0 cln)) (x9-coff (nth 1 cln)))
+      (cond
+        ((equal op "bl")
+         (let ((tl (sym-name (nth 1 it))) (env1 (a64t-clobber-env-call env)))
+           (cond
+             ((and (not rok) rx0 exreq (a64a-ret-ffi-ok-p rty tl))
+              (cons t (a64t-mk-st 2 sp-m fp-m rdy-m 'none rslot t t 0 spb fpo 'done cs-m exreq 'none tcp env1)))
+             ((and rok exreq (fx= x9-coff save-coff) (fx>= save-coff 0)
+                   (or (equal rty "void") (fx>= rslot 0))
+                   (equal tl "__xa_a64_tramp_exit"))
+              (cons t (a64t-mk-st 2 sp-m fp-m rdy-m 'none rslot (equal rty "void") t 0 spb fpo 'done cs-m nil 'none tcp env1)))
+             (t (cons nil (cat "unexpected AArch64 phase-2 call target or protocol: " tl))))))
+        ;; Spill marshaled return `x0` into an isolated slot outside GC frame, `cs-m`, and helper-written `save-coff`.
+        ((and (or (equal op "str-x") (equal op "stur-x")) rok rx0 exreq (not (equal rty "void"))
+              (fx= (nth 1 it) 0) (fx= (nth 2 it) 31)
+              (a64t-rslot-safe-p (fx- spb (nth 3 it)) spb fpo save-coff cs-m))
+         (cons t (a64t-mk-st 2 sp-m fp-m rdy-m 'none (fx- spb (nth 3 it)) t t 0 spb fpo 'done cs-m exreq 'none tcp env)))
+        ;; Set `x9 = sp + save_off` matching the EXACT `save-coff` passed to `__xa_a64_tramp_entry`.
+        ((and (equal op "add-i") exreq rok (fx= (nth 1 it) 9) (fx= (nth 2 it) 31)
+              (fx>= save-coff 0) (fx= (fx- spb (nth 3 it)) save-coff))
+         (cons t (a64t-mk-st 2 sp-m fp-m rdy-m 'none rslot rx0 rok 0 spb fpo 'done cs-m exreq 'none tcp
+                   (list (nth 0 env) (nth 1 env) (nth 2 env) (nth 3 env) (nth 4 env)
+                     (list save-coff save-coff (nth 2 cln) (nth 3 cln) (nth 4 cln) (nth 5 cln) (nth 6 cln))))))
+        ;; Reload return value from exact `rslot` AFTER `__xa_a64_tramp_exit` (`not exreq`).
+        ((and (or (equal op "ldr-x") (equal op "ldur-x")) rok (not exreq) (not rx0)
+              (fx= (nth 1 it) 0) (fx= (nth 2 it) 31) (fx>= rslot 0) (fx= (fx- spb (nth 3 it)) rslot))
+         (cons t (a64t-mk-st 2 sp-m fp-m rdy-m 'none rslot t t 0 spb fpo 'done cs-m exreq 'none tcp env)))
+        ;; Epilogue SP deallocation & callee-saved restores: ONLY permitted AFTER exit cleanup & return reload (`rok && rx0 && not exreq`),
+        ;; preserving 16-byte SP alignment (`imm % 16 == 0`), 16-byte `ldp-post` bounds (`spb >= 16`), and non-`x18` CS pairs.
+        ((and (equal op "add-i") rok rx0 (not exreq) (fx= (nth 1 it) 31) (fx= (nth 2 it) 31)
+              (fx> (nth 3 it) 0) (fx<= (nth 3 it) spb) (fx= (fxand (nth 3 it) 15) 0))
+         (cons t (a64t-mk-st 2 sp-m fp-m rdy-m 'none -1 rx0 rok 0 (fx- spb (nth 3 it)) fpo 'done cs-m exreq 'none tcp env)))
+        ((and (equal op "ldp-post") rok rx0 (not exreq) (fx= (nth 3 it) 31)
+              (fx< (a64a-dst-hits-range-p ds 0 1) 0) (fx< (a64a-dst-hits-range-p ds 18 19) 0)
+              (fx>= spb 16)
+              (let ((delta (fx* (nth 4 it) 8))) (and (fx> delta 0) (fx<= delta spb) (fx= (fxand delta 15) 0))))
+         (let ((cr (a64t-rest-cs-pair cs-m (nth 1 it) (nth 2 it) spb nil)))
+           (if (not (car cr))
+             (cons nil (cat "AArch64 trampoline clobbers return register x0 or callee-saved regs after calling " want-tgt ": " (cdr cr)))
+             (cons t (a64t-mk-st 2 sp-m fp-m rdy-m 'none -1 rx0 rok 0 (fx- spb (fx* (nth 4 it) 8)) fpo 'done (cdr cr) exreq 'none tcp env)))))
+        ((and (or (equal op "ldp-d-off") (equal op "ldp-off")) rok rx0 (not exreq) (fx= (nth 3 it) 31)
+              (fx< (a64a-dst-hits-range-p ds 0 1) 0) (fx< (a64a-dst-hits-range-p ds 18 19) 0)
+              (let ((bo (fx* (nth 4 it) 8))) (and (fx>= bo 0) (fx<= (fx+ bo 16) spb))))
+         (let ((cr (a64t-rest-cs-pair cs-m (nth 1 it) (nth 2 it) (fx- spb (fx* (nth 4 it) 8)) (equal op "ldp-d-off"))))
+           (if (not (car cr))
+             (cons nil (cat "AArch64 trampoline clobbers return register x0 or callee-saved regs after calling " want-tgt ": " (cdr cr)))
+             (cons t (a64t-mk-st 2 sp-m fp-m rdy-m 'none rslot rx0 rok 0 spb fpo 'done (cdr cr) exreq 'none tcp env)))))
+        (t (cons nil (cat "AArch64 trampoline clobbers return register x0 or shifts sp/restores regs prematurely after calling " want-tgt " via " op))))))
+
+  ;; Step one Phase-3/Phase-4 instruction (exact fast/reentrant catch protocol with `TC[344]`/`TC[352]` pivot + `x9`,
+  ;; `:on-error` materialization, and post-cleanup callee-saved restores in canonical caller-SP coordinates).
+  (def- a64t-step-p34 ((it any) (op str) (ds any) (rty str) (st any)) -> any
+    (let* ((ph (nth 0 st)) (sp-m (nth 1 st)) (fp-m (nth 2 st)) (rdy-m (nth 3 st))
+           (eval (nth 8 st)) (spb (nth 9 st)) (fpo (nth 10 st)) (cs-m (nth 12 st)) (exreq (nth 13 st)) (tcp (nth 15 st))
+           (env (nth 16 st)) (cln (nth 5 env)) (save-coff (nth 0 cln)) (x9-coff (nth 1 cln))
+           (ckind (nth 4 cln)) (piv-fp (nth 5 cln)) (piv-sp (nth 6 cln)))
+      (cond
+        ((fx= ph 3)
+         (cond
+           ;; Catch FP restore `ldr-x 29 28 344`: ONLY permitted on active fast/reentrant catch (`exreq == t`)!
+           ((and (equal op "ldr-x") exreq (or (eq ckind 'fast) (eq ckind 'reent)) (not piv-fp)
+                 (fx= (nth 1 it) 29) (fx= (nth 2 it) 28) (fx= (nth 3 it) 344))
+            (cons t (a64t-mk-st 3 sp-m fp-m rdy-m 'none -1 nil nil 0 spb fpo 'done cs-m exreq 'none tcp
+                      (list (nth 0 env) (nth 1 env) (nth 2 env) (nth 3 env) (nth 4 env)
+                        (list save-coff x9-coff (nth 2 cln) (nth 3 cln) ckind t piv-sp)))))
+           ;; Set `x9 = sp + save_off` AFTER both `TC[344]` and `TC[352]` pivots on active catch!
+           ((and (equal op "add-i") exreq (or (eq ckind 'fast) (eq ckind 'reent)) piv-fp piv-sp
+                 (fx= (nth 1 it) 9) (fx= (nth 2 it) 31) (fx>= save-coff 0) (fx= (fx- spb (nth 3 it)) save-coff))
+            (cons t (a64t-mk-st 3 sp-m fp-m rdy-m 'none -1 nil nil 0 spb fpo 'done cs-m exreq 'none tcp
+                      (list (nth 0 env) (nth 1 env) (nth 2 env) (nth 3 env) (nth 4 env)
+                        (list save-coff save-coff (nth 2 cln) (nth 3 cln) ckind piv-fp piv-sp)))))
+           ;; Exact fast vs reentrant catch helper call (fast handler MUST call `_catch_f`, reentrant MUST call `_catch_r`!).
+           ((and (equal op "bl") exreq piv-fp piv-sp (fx>= save-coff 0) (fx= x9-coff save-coff)
+                 (or (and (eq ckind 'fast) (equal (sym-name (nth 1 it)) "__xa_a64_tramp_catch_f"))
+                     (and (eq ckind 'reent) (equal (sym-name (nth 1 it)) "__xa_a64_tramp_catch_r"))))
+            (let ((nph (if (equal rty "void") 4 3)))
+              (cons t (a64t-mk-st nph sp-m fp-m rdy-m 'none -1 nil nil 0 spb fpo 'done cs-m nil 'none tcp (a64t-clobber-env-call env)))))
+           ;; Materialize `:on-error` into `x0` ONLY after cleanup (`not exreq`)!
+           ((and (equal op "movz") (not exreq) (not (equal rty "void")) (fx= (nth 1 it) 0))
+            (let ((v (a64a-s64 (* (nth 2 it) (a64a-pow2 (fx* (nth 3 it) 16))))))
+              (cons t (a64t-mk-st 4 sp-m fp-m rdy-m 'none -1 nil nil v spb fpo 'done cs-m nil 'none tcp env))))
+           ((and (equal op "movn") (not exreq) (not (equal rty "void")) (fx= (nth 1 it) 0))
+            (let ((v (a64a-s64 (- -1 (* (nth 2 it) (a64a-pow2 (fx* (nth 3 it) 16)))))))
+              (cons t (a64t-mk-st 4 sp-m fp-m rdy-m 'none -1 nil nil v spb fpo 'done cs-m nil 'none tcp env))))
+           (t (cons nil (cat "forbidden AArch64 op or invalid catch protocol in error/catch path: " op)))))
+        ;; Phase 4: ONLY permitted once cleanup is complete (`not exreq`)!
+        ((and (equal op "movk") (not exreq) (not (equal rty "void")) (fx= (nth 1 it) 0))
+         (let ((v1 (a64a-movk64 eval (nth 2 it) (nth 3 it))))
+           (cons t (a64t-mk-st 4 sp-m fp-m rdy-m 'none -1 nil nil v1 spb fpo 'done cs-m nil 'none tcp env))))
+        ((and (equal op "add-i") (not exreq) (fx= (nth 1 it) 31) (fx= (nth 2 it) 31)
+              (fx> (nth 3 it) 0) (fx<= (nth 3 it) spb) (fx= (fxand (nth 3 it) 15) 0))
+         (cons t (a64t-mk-st 4 sp-m fp-m rdy-m 'none -1 nil nil eval (fx- spb (nth 3 it)) fpo 'done cs-m nil 'none tcp env)))
+        ((and (equal op "ldp-post") (not exreq) (fx= (nth 3 it) 31)
+              (fx< (a64a-dst-hits-range-p ds 0 1) 0) (fx< (a64a-dst-hits-range-p ds 18 19) 0)
+              (fx>= spb 16)
+              (let ((delta (fx* (nth 4 it) 8))) (and (fx> delta 0) (fx<= delta spb) (fx= (fxand delta 15) 0))))
+         (let ((cr (a64t-rest-cs-pair cs-m (nth 1 it) (nth 2 it) spb nil)))
+           (if (not (car cr)) (cons nil (cat "AArch64 error epilogue clobbers callee-saved regs: " (cdr cr)))
+             (cons t (a64t-mk-st 4 sp-m fp-m rdy-m 'none -1 nil nil eval (fx- spb (fx* (nth 4 it) 8)) fpo 'done (cdr cr) nil 'none tcp env)))))
+        ((and (or (equal op "ldp-d-off") (equal op "ldp-off")) (not exreq) (fx= (nth 3 it) 31)
+              (fx< (a64a-dst-hits-range-p ds 0 1) 0) (fx< (a64a-dst-hits-range-p ds 18 19) 0)
+              (let ((bo (fx* (nth 4 it) 8))) (and (fx>= bo 0) (fx<= (fx+ bo 16) spb))))
+         (let ((cr (a64t-rest-cs-pair cs-m (nth 1 it) (nth 2 it) (fx- spb (fx* (nth 4 it) 8)) (equal op "ldp-d-off"))))
+           (if (not (car cr)) (cons nil (cat "AArch64 error epilogue clobbers callee-saved regs: " (cdr cr)))
+             (cons t (a64t-mk-st 4 sp-m fp-m rdy-m 'none -1 nil nil eval spb fpo 'done (cdr cr) nil 'none tcp env)))))
+        (t (cons nil (cat "AArch64 error epilogue clobbers :on-error return register x0 or shifts sp via " op))))))
+
+  ;; Execute one hybrid trampoline basic block, returning `(list t out-edges saw-normal-ret)` or `(nil . err)`.
+  (def- a64t-exec-blk ((xs (list any)) (cur-l str) (next-m (map str str)) (blk-m (map str any))
+                       (want-tgt str) (ptys (list str)) (rty str) (on-err any) (st any) (edges (list any))) -> any
+    (let* ((arity (length ptys)) (reg-n (if (fx> arity 8) 8 arity))
+           (ph (nth 0 st)) (sp-m (nth 1 st)) (fp-m (nth 2 st)) (rdy-m (nth 3 st))
+           (x0s (nth 4 st)) (rslot (nth 5 st)) (rx0 (nth 6 st)) (rok (nth 7 st)) (eval (nth 8 st))
+           (spb (nth 9 st)) (fpo (nth 10 st)) (echk (nth 11 st)) (cs-m (nth 12 st)) (exreq (nth 13 st))
+           (tcp (nth 15 st)) (env (nth 16 st)) (cln (nth 5 env)))
+      (if (null xs)
+        (if (has next-m cur-l)
+          (list t (cons (cons (get next-m cur-l) st) edges) nil)
+          (cons nil (cat "AArch64 trampoline falls off end of wrapper block " cur-l)))
+        (let* ((it (car xs)) (rest (cdr xs)) (op (sym-name (car it))) (ds (a64a-inst-dst-regs it)))
+          (cond
+            ((eq ds 'unknown) (cons nil (cat "forbidden AArch64 op in trampoline: " op)))
+            ((equal op "align16-pad")
+             (a64t-exec-blk rest cur-l next-m blk-m want-tgt ptys rty on-err st edges))
+            ((equal op "ret")
+             (cond
+               ((and (fx= ph 2) rok rx0 (fx= spb 0) (not exreq) (null (map-keys cs-m))) (list t edges t))
+               ((and (fx= ph 4) (or (equal rty "void") (= eval on-err)) (fx= spb 0) (not exreq) (null (map-keys cs-m))) (list t edges nil))
+               (t (cons nil (cat "AArch64 trampoline reaches ret in invalid state (phase=" (str ph)
+                                 " rok=" (if rok "t" "nil") " err=" (str eval) " sp-bal=" (str spb)
+                                 " exreq=" (if exreq "t" "nil") " cs-rem=" (str (length (map-keys cs-m))) ") at " cur-l)))))
+            ((equal op "b")
+             (let ((tl (a64a-lbl-key (nth 1 it))))
+               (if (not (has blk-m tl)) (cons nil (cat "AArch64 trampoline branches outside wrapper to " tl))
+                 (list t (cons (cons tl st) edges) nil))))
+            ((and (equal op "cbz") (fx= ph 1) (eq echk 'need-cbz) (fx= (nth 1 it) 0))
+             (let ((tl (a64a-lbl-key (nth 2 it))))
+               (if (not (has blk-m tl)) (cons nil (cat "AArch64 trampoline cbz target outside wrapper: " tl))
+                 (let* ((f-ph (if (equal rty "void") 4 3))
+                        (f-env (list nil 'none 'none nil (nth 4 env) (list -1 -1 "" "" 'fail nil nil)))
+                        (err-st (a64t-mk-st f-ph sp-m fp-m (map) 'none -1 nil nil 0 spb fpo 'done cs-m nil 'none tcp f-env))
+                        (ok-st (a64t-mk-st 1 sp-m fp-m rdy-m 'tc-ptr rslot rx0 rok eval spb fpo 'done cs-m nil 'none tcp env)))
+                   (a64t-exec-blk rest cur-l next-m blk-m want-tgt ptys rty on-err ok-st (cons (cons tl err-st) edges))))))
+            ((or (equal op "bcond") (equal op "bcond-far") (equal op "cbz") (equal op "cbnz") (equal op "tbz") (equal op "tbnz"))
+             (cons nil (cat "unexpected conditional branch " op " in AArch64 trampoline at " cur-l)))
+            ;; Stage catch handler labels into `x11` (fast catch) and `x12` (reentrant catch) before `__xa_a64_tramp_entry`.
+            ((and (equal op "adr-lbl") (fx= ph 1) (eq echk 'done) (not exreq) (or (fx= (nth 1 it) 11) (fx= (nth 1 it) 12)))
+             (let ((tl (a64a-lbl-key (nth 2 it))))
+               (if (not (has blk-m tl)) (cons nil (cat "AArch64 catch handler label outside wrapper: " tl))
+                 (let* ((cf (if (fx= (nth 1 it) 11) tl (nth 2 cln)))
+                        (cr (if (fx= (nth 1 it) 12) tl (nth 3 cln)))
+                        (env1 (list (nth 0 env) (nth 1 env) (nth 2 env) (nth 3 env) (nth 4 env)
+                                (list (nth 0 cln) (nth 1 cln) cf cr (nth 4 cln) (nth 5 cln) (nth 6 cln))))
+                        (st1 (a64t-mk-st 1 sp-m fp-m rdy-m x0s rslot rx0 rok eval spb fpo 'done cs-m exreq (nth 14 st) tcp env1)))
+                   (a64t-exec-blk rest cur-l next-m blk-m want-tgt ptys rty on-err st1 edges)))))
+            ;; Balanced `__xa_a64_tramp_entry`: requires proven TC/heap, initialized GC frame, `x9` save area, and BOTH catch handlers!
+            ((and (equal op "bl") (fx= ph 1) (eq echk 'done) (equal (sym-name (nth 1 it)) "__xa_a64_tramp_entry"))
+             (let ((x9c (nth 1 cln)) (cf (nth 2 cln)) (cr (nth 3 cln)))
+               (cond
+                 (exreq (cons nil "duplicate __xa_a64_tramp_entry call in AArch64 trampoline"))
+                 ((not (a64t-tc-ready-p env)) (cons nil "AArch64 trampoline calls __xa_a64_tramp_entry without proven TC/heap registers"))
+                 ((not (a64t-gc-ready-p env arity))
+                 (cons nil "AArch64 trampoline calls __xa_a64_tramp_entry without initialized counted GC frame and x19..x22 GC roots"))
+                 ((or (fx< x9c 0) (equal cf "") (equal cr ""))
+                  (cons nil "AArch64 trampoline calls __xa_a64_tramp_entry without x9 save-area or fast/reentrant catch handlers"))
+                 (t (let* ((e-ok (list (nth 0 env) (nth 1 env) (nth 2 env) nil (nth 4 env) (list x9c -1 "" "" 'none nil nil)))
+                           (e-cf (list (nth 0 env) (nth 1 env) (nth 2 env) nil (nth 4 env) (list x9c -1 "" "" 'fast nil nil)))
+                           (e-cr (list (nth 0 env) (nth 1 env) (nth 2 env) nil (nth 4 env) (list x9c -1 "" "" 'reent nil nil)))
+                           (st-ok (a64t-mk-st 1 sp-m fp-m (map) 'none -1 nil nil 0 spb fpo 'done cs-m t 'none (cons (map) 0) e-ok))
+                           (st-cf (a64t-mk-st 3 sp-m fp-m (map) 'none -1 nil nil 0 spb fpo 'done cs-m t 'none (cons (map) 0) e-cf))
+                           (st-cr (a64t-mk-st 3 sp-m fp-m (map) 'none -1 nil nil 0 spb fpo 'done cs-m t 'none (cons (map) 0) e-cr)))
+                      (a64t-exec-blk rest cur-l next-m blk-m want-tgt ptys rty on-err st-ok
+                        (cons (cons cf st-cf) (cons (cons cr st-cr) edges))))))))
+            ((fx= ph 0)
+             (cond
+               ((and (equal op "bl") (equal (sym-name (nth 1 it)) "rt_lib_attach_tc"))
+                (cond
+                  ((not (a64t-all-cs-saved-p cs-m))
+                   (cons nil "AArch64 trampoline calls rt_lib_attach_tc without saving all callee-saved GPRs (x19..x30) and FPRs (d8..d15)"))
+                  ((not (a64t-all-in-range-p sp-m 0 arity))
+                   (cons nil (cat "AArch64 trampoline calls rt_lib_attach_tc before spilling all " (str arity) " args")))
+                  (t (a64t-exec-blk rest cur-l next-m blk-m want-tgt ptys rty on-err
+                       (a64t-mk-st 1 sp-m fp-m (map) 'tc-ptr -1 nil nil 0 spb -1 'need-cbz cs-m nil 'none (cons (map) 0) (a64t-init-env)) edges))))
+               ((and (equal op "sub-i") (fx= (nth 1 it) 31) (fx= (nth 2 it) 31) (null (map-keys sp-m)) (fx= spb 0)
+                     (fx> (nth 3 it) 0) (fx= (fxand (nth 3 it) 15) 0))
+                (let* ((fr (nth 3 it))
+                       (sp1 (if (fx> arity 8) (a64t-seed-stack-args sp-m 8 arity) sp-m)))
+                  (a64t-exec-blk rest cur-l next-m blk-m want-tgt ptys rty on-err
+                    (a64t-mk-st 0 sp1 fp-m rdy-m x0s rslot rx0 rok eval fr -1 'none cs-m nil 'none tcp env) edges)))
+               ((and (or (equal op "stur-x") (equal op "str-x")) (fx= (nth 2 it) 31)
+                     (fx>= (nth 1 it) 0) (fx< (nth 1 it) reg-n)
+                     (fx>= (nth 3 it) 0) (fx<= (fx+ (nth 3 it) 8) spb) (fx= (fxand (nth 3 it) 7) 0)
+                     (not (a64t-map-has-val cs-m (fx- spb (nth 3 it)) (map-keys cs-m))))
+                (let* ((coff (fx- spb (nth 3 it))) (s0 (a64a-drop-val-i64 sp-m coff (map-keys sp-m) (map))))
+                  (a64t-exec-blk rest cur-l next-m blk-m want-tgt ptys rty on-err
+                    (a64t-mk-st 0 (put s0 (nth 1 it) coff) fp-m rdy-m x0s rslot rx0 rok eval spb fpo 'none cs-m nil 'none tcp env) edges)))
+               ((and (equal op "stp-off") (fx= (nth 3 it) 31)
+                     (let ((bo (fx* (nth 4 it) 8))) (and (fx>= bo 0) (fx<= (fx+ bo 16) spb))))
+                (let* ((r1 (nth 1 it)) (r2 (nth 2 it)) (bo (fx* (nth 4 it) 8)) (c1 (fx- spb bo)) (c2 (fx- c1 8))
+                       (cr (a64t-save-cs-pair cs-m r1 r2 c1 nil)))
+                  (if (not (car cr)) cr
+                    (let* ((s0 (a64a-drop-val-i64 (a64a-drop-val-i64 sp-m c1 (map-keys sp-m) (map)) c2 (map-keys sp-m) (map)))
+                           (s1 (if (and (fx>= r1 0) (fx< r1 reg-n)) (put s0 r1 c1) s0))
+                           (s2 (if (and (fx>= r2 0) (fx< r2 reg-n)) (put s1 r2 c2) s1)))
+                      (a64t-exec-blk rest cur-l next-m blk-m want-tgt ptys rty on-err
+                        (a64t-mk-st 0 s2 fp-m rdy-m x0s rslot rx0 rok eval spb fpo 'none (cdr cr) nil 'none tcp env) edges)))))
+               ((and (equal op "stp-d-off") (fx= (nth 3 it) 31)
+                     (let ((bo (fx* (nth 4 it) 8))) (and (fx>= bo 0) (fx<= (fx+ bo 16) spb))))
+                (let* ((bo (fx* (nth 4 it) 8)) (c1 (fx- spb bo)) (c2 (fx- c1 8))
+                       (cr (a64t-save-cs-pair cs-m (nth 1 it) (nth 2 it) c1 t)))
+                  (if (not (car cr)) cr
+                    (let ((s0 (a64a-drop-val-i64 (a64a-drop-val-i64 sp-m c1 (map-keys sp-m) (map)) c2 (map-keys sp-m) (map))))
+                      (a64t-exec-blk rest cur-l next-m blk-m want-tgt ptys rty on-err
+                        (a64t-mk-st 0 s0 fp-m rdy-m x0s rslot rx0 rok eval spb fpo 'none (cdr cr) nil 'none tcp env) edges)))))
+               (t (cons nil (cat "forbidden AArch64 op in trampoline phase 0: " op)))))
+            ((fx= ph 1)
+             (let ((p1r (a64t-step-p1 it op cur-l want-tgt ptys rty st)))
+               (if (not (car p1r)) p1r
+                 (a64t-exec-blk rest cur-l next-m blk-m want-tgt ptys rty on-err (cdr p1r) edges))))
+            ((fx= ph 2)
+             (let ((p2r (a64t-step-p2 it op ds want-tgt rty st)))
+               (if (not (car p2r)) p2r
+                 (a64t-exec-blk rest cur-l next-m blk-m want-tgt ptys rty on-err (cdr p2r) edges))))
+            ;; Catch SP pivot `(ldr-x 16 28 352) (add-i 31 16 0)`: ONLY allowed on active fast/reentrant catch (`exreq == t`)!
+            ((and (fx= ph 3) exreq (or (eq (nth 4 cln) 'fast) (eq (nth 4 cln) 'reent)) (not (nth 6 cln))
+                  (equal it '(ldr-x 16 28 352)) (pairp rest) (equal (car rest) '(add-i 31 16 0)))
+             (let* ((env1 (list (nth 0 env) (nth 1 env) (nth 2 env) (nth 3 env) (nth 4 env)
+                            (list (nth 0 cln) (nth 1 cln) (nth 2 cln) (nth 3 cln) (nth 4 cln) (nth 5 cln) t)))
+                    (st1 (a64t-mk-st 3 sp-m fp-m rdy-m 'none -1 nil nil 0 spb fpo 'done cs-m exreq 'none tcp env1)))
+               (a64t-exec-blk (cdr rest) cur-l next-m blk-m want-tgt ptys rty on-err st1 edges)))
+            ((or (fx= ph 3) (fx= ph 4))
+             (let ((p3r (a64t-step-p34 it op ds rty st)))
+               (if (not (car p3r)) p3r
+                 (a64t-exec-blk rest cur-l next-m blk-m want-tgt ptys rty on-err (cdr p3r) edges))))
+            (t (cons nil "invalid AArch64 trampoline verifier state")))))))
+
+  ;; Physical-label cycle-rejecting DFS over AArch64 trampoline CFG with separate `on-stack` map and hard `visits` cap.
+  (def- a64t-dfs ((stack (list any)) (on-stack (map str bool)) (done-m (map str bool)) (blk-m (map str any)) (next-m (map str str))
+                  (want-tgt str) (ptys (list str)) (rty str) (on-err any) (saw-norm bool) (visits i64)) -> any
+    (cond
+      ((fx<= visits 0) (cons nil "AArch64 trampoline CFG exceeded visited-state budget"))
+      ((null stack)
+       (if saw-norm (cons t "ok") (cons nil (cat "AArch64 trampoline has no reachable normal return path calling " want-tgt))))
+      (t (let ((top (car stack)))
+           (if (eq (car top) 'exit)
+             (let ((elbl (car (cdr top))) (ek (cdr (cdr top))))
+               (a64t-dfs (cdr stack) (del on-stack elbl)
+                 (put done-m ek t) blk-m next-m want-tgt ptys rty on-err saw-norm visits))
+             (let* ((lbl (car top)) (st (cdr top)) (k (a64t-state-key lbl st)))
+               (cond
+                 ((has on-stack lbl) (cons nil (cat "cycle detected in AArch64 trampoline CFG at " lbl)))
+                 ((has done-m k) (a64t-dfs (cdr stack) on-stack done-m blk-m next-m want-tgt ptys rty on-err saw-norm visits))
+                 ((not (has blk-m lbl)) (cons nil (cat "missing AArch64 trampoline block: " lbl)))
+                 (t (let ((r (a64t-exec-blk (get blk-m lbl) lbl next-m blk-m want-tgt ptys rty on-err st nil)))
+                      (if (not (car r)) r
+                        (a64t-dfs (append (nth 1 r) (cons (cons 'exit (cons lbl k)) (cdr stack)))
+                          (put on-stack lbl t) done-m blk-m next-m want-tgt ptys rty on-err (or saw-norm (nth 2 r)) (fx- visits 1))))))))))))
+
+  ;; Top-level AArch64 hybrid trampoline CFG verifier (`a64-check-tramp-cfg`): rejects unsupported ABI types & duplicate labels fail-closed.
+  (def a64-check-tramp-cfg ((xs (list any)) (entry-lbl str) (want-tgt str) (ptys (list str)) (rty str) (on-err any)) -> any
+    (cond
+      ((not (a64a-tramp-ptys-ok-p ptys))
+       (cons nil (cat "unsupported AArch64 hybrid trampoline parameter type in " entry-lbl)))
+      ((not (a64a-tramp-rty-ok-p rty))
+       (cons nil (cat "unsupported AArch64 hybrid trampoline return type " rty " in " entry-lbl)))
+      (t (let ((sp (a64t-split-blks xs "" nil (map) (map))))
+           (if (not (car sp)) sp
+             (let* ((blk-m (nth 1 sp)) (next-m (nth 2 sp))
+                    (st0 (a64t-mk-st 0 (map) (map) (map) 'none -1 nil nil 0 0 -1 'none (map) nil 'none (cons (map) 0) (a64t-init-env))))
+               (if (not (has blk-m entry-lbl))
+                 (cons nil (cat "AArch64 trampoline missing entry label " entry-lbl))
+                 (a64t-dfs (list (cons entry-lbl st0)) (map) (map) blk-m next-m want-tgt ptys rty (a64a-s64 on-err) nil 4096))))))))
+
+  ;; ============================================================================
+  ;; Part 2: Bounded Symbolic AArch64 Leaf-Clone & Pure-Leaf Slow-Path Verifier
+  ;; ============================================================================
+
+  ;; Count AST nodes of symbolic expression `e` up to `lim + 1`.
+  (def- a64s-term-sz ((e any) (lim i64)) -> i64
+    (if (or (fx<= lim 0) (not (pairp e))) 1
+      (let* ((s1 (a64s-term-sz (car e) (fx- lim 1)))
+             (rem (fx- lim s1)))
+        (if (fx<= rem 0) (fx+ s1 1) (fx+ s1 (a64s-term-sz (cdr e) rem))))))
+
+  ;; True when symbolic expression `e` is the fail-closed budget-exceeded sentinel (never equal-folded!).
+  (def- a64s-bad-p ((e any)) -> bool
+    (and (pairp e) (equal (car e) "budget-exceeded")))
+
+  ;; Cap symbolic term size at 384 nodes, emitting `'("budget-exceeded")` so callers fail closed immediately.
+  (def- a64s-cap ((e any)) -> any
+    (cond ((a64s-bad-p e) e)
+          ((fx> (a64s-term-sz e 384) 384) '("budget-exceeded"))
+          (t e)))
+
+  ;; True when `x` is an exact integer constant (61-bit fixnum OR 64-bit BigInt).
+  (def- a64s-int-p ((x any)) -> bool (numberp x))
+
+  ;; Symbolic 32-bit sign-extension (`sxtw`) with exact 64-bit constant folding.
+  (def- a64s-sx32 ((e any)) -> any
+    (cond ((a64s-bad-p e) e)
+          ((a64s-int-p e) (let ((lo (mod (a64a-u64 e) 4294967296))) (if (>= lo 2147483648) (- lo 4294967296) lo)))
+          (t (a64s-cap (list "sx32" e)))))
+
+  ;; Symbolic 32-bit zero-extension (`uxtw`) with exact 64-bit constant folding.
+  (def- a64s-zx32 ((e any)) -> any
+    (cond ((a64s-bad-p e) e)
+          ((a64s-int-p e) (mod (a64a-u64 e) 4294967296))
+          (t (a64s-cap (list "zx32" e)))))
+
+  ;; Symbolic 64-bit left shift with exact mod-2^64 constant folding (never truncates at 61-bit fixnum width).
+  (def- a64s-shl ((e any) (k i64)) -> any
+    (cond
+      ((a64s-bad-p e) e)
+      ((fx= k 0) e)
+      ((a64s-int-p e) (a64a-s64 (* (a64a-u64 e) (a64a-pow2 k))))
+      ((and (pairp e) (equal (car e) "shl") (a64s-int-p (nth 2 e)) (fx< (fx+ (nth 2 e) k) 64))
+       (a64s-cap (list "shl" (nth 1 e) (fx+ (nth 2 e) k))))
+      (t (a64s-cap (list "shl" e k)))))
+
+  ;; Symbolic 64-bit arithmetic right shift with exact floor-division constant folding and proven 61-bit untagging.
+  (def- a64s-sar ((e any) (k i64) (fix-m (map str bool))) -> any
+    (cond
+      ((a64s-bad-p e) e)
+      ((fx= k 0) e)
+      ((a64s-int-p e) (/ (a64a-s64 e) (a64a-pow2 k)))
+      ((and (fx= k 3) (pairp e) (equal (car e) "shl") (equal (nth 2 e) 3) (a64s-fit61-p (nth 1 e) fix-m))
+       (nth 1 e))
+      ((and (fx= k 3) (pairp e) (equal (car e) "add") (pairp (nth 1 e)) (equal (car (nth 1 e)) "shl") (equal (nth 2 (nth 1 e)) 3)
+            (a64s-int-p (nth 2 e)) (= (mod (nth 2 e) 8) 0)
+            (a64s-fit61-p (a64s-add (nth 1 (nth 1 e)) (/ (nth 2 e) 8)) fix-m))
+       (a64s-add (nth 1 (nth 1 e)) (/ (nth 2 e) 8)))
+      ((and (pairp e) (equal (car e) "ite"))
+       (a64s-ite (nth 1 e) (a64s-sar (nth 2 e) k fix-m) (a64s-sar (nth 3 e) k fix-m)))
+      (t (a64s-cap (list "sar" e k)))))
+
+  ;; Symbolic 64-bit addition with exact two's-complement wraparound on constants.
+  (def- a64s-add ((a any) (b any)) -> any
+    (cond ((or (a64s-bad-p a) (a64s-bad-p b)) '("budget-exceeded"))
+          ((and (a64s-int-p a) (a64s-int-p b)) (a64a-s64 (+ a b)))
+          ((equal b 0) a) ((equal a 0) b)
+          (t (a64s-cap (list "add" a b)))))
+
+  ;; Symbolic 64-bit subtraction with exact two's-complement wraparound on constants.
+  (def- a64s-sub ((a any) (b any)) -> any
+    (cond ((or (a64s-bad-p a) (a64s-bad-p b)) '("budget-exceeded"))
+          ((and (a64s-int-p a) (a64s-int-p b)) (a64a-s64 (- a b)))
+          ((equal b 0) a)
+          (t (a64s-cap (list "sub" a b)))))
+
+  ;; Symbolic 64-bit multiplication with exact two's-complement wraparound on constants.
+  (def- a64s-mul ((a any) (b any)) -> any
+    (cond ((or (a64s-bad-p a) (a64s-bad-p b)) '("budget-exceeded"))
+          ((and (a64s-int-p a) (a64s-int-p b)) (a64a-s64 (* a b)))
+          ((or (equal a 0) (equal b 0)) 0)
+          ((equal a 1) b) ((equal b 1) a)
+          (t (a64s-cap (list "mul" a b)))))
+
+  ;; Symbolic 64-bit bitwise AND with exact split-32b constant folding.
+  (def- a64s-and ((a any) (b any)) -> any
+    (cond ((or (a64s-bad-p a) (a64s-bad-p b)) '("budget-exceeded"))
+          ((and (a64s-int-p a) (a64s-int-p b)) (a64a-bitop64 "and" a b))
+          ((or (equal a 0) (equal b 0)) 0)
+          ((and (equal b 7) (pairp a) (equal (car a) "shl") (a64s-int-p (nth 2 a)) (>= (nth 2 a) 3)) 0)
+          ((and (equal b 7) (pairp a) (equal (car a) "box-f64")) 5)
+          ((and (equal b 248) (equal a '("f64-hdr"))) 216)
+          (t (a64s-cap (list "and" a b)))))
+
+  ;; Symbolic 64-bit bitwise OR with exact split-32b constant folding.
+  (def- a64s-orr ((a any) (b any)) -> any
+    (cond ((or (a64s-bad-p a) (a64s-bad-p b)) '("budget-exceeded"))
+          ((and (a64s-int-p a) (a64s-int-p b)) (a64a-bitop64 "orr" a b))
+          ((equal a 0) b) ((equal b 0) a)
+          (t (a64s-cap (list "orr" a b)))))
+
+  ;; Symbolic 64-bit bitwise XOR with exact split-32b constant folding (never folds `budget-exceeded == budget-exceeded`!).
+  (def- a64s-eor ((a any) (b any)) -> any
+    (cond ((or (a64s-bad-p a) (a64s-bad-p b)) '("budget-exceeded"))
+          ((and (a64s-int-p a) (a64s-int-p b)) (a64a-bitop64 "eor" a b))
+          ((equal a b) 0) ((equal a 0) b) ((equal b 0) a)
+          (t (a64s-cap (list "eor" a b)))))
+
+  ;; Decode 64-bit ARMv8.0 `N=1` logical bitmask `(immr, imms)` in exact arbitrary precision; rejects unallocated `imms == 63`!
+  (def- a64s-bm-mask ((immr i64) (imms i64)) -> any
+    (if (or (fx< immr 0) (fx> immr 63) (fx< imms 0) (fx> imms 62))
+      (cons nil (cat "invalid or reserved AArch64 N=1 logical bitmask immr=" (str immr) " imms=" (str imms)))
+      (let* ((w (fx+ imms 1))
+             (ones (- (a64a-pow2 w) 1))
+             (r (fxand immr 63)))
+        (if (fx= r 0) (cons t (a64a-s64 ones))
+          (let* ((pr (a64a-pow2 r)) (p64r (a64a-pow2 (fx- 64 r)))
+                 (u (+ (/ ones pr) (* (mod ones pr) p64r))))
+            (cons t (a64a-s64 u)))))))
+
+  ;; Exact residue mod 8 (`0..7`) of symbolic expression `e`, or `-1` when unknown (fail-closed fixnum tag-0 proof).
+  (def- a64s-res8 ((e any)) -> i64
+    (cond
+      ((a64s-bad-p e) -1)
+      ((a64s-int-p e)
+       (let ((m (mod (a64a-u64 e) 8)))
+         (cond ((= m 0) 0) ((= m 1) 1) ((= m 2) 2) ((= m 3) 3)
+               ((= m 4) 4) ((= m 5) 5) ((= m 6) 6) (t 7))))
+      ((not (pairp e)) -1)
+      ((and (equal (car e) "shl") (a64s-int-p (nth 2 e)))
+       (cond ((>= (nth 2 e) 3) 0)
+             ((>= (nth 2 e) 0)
+              (let ((a (a64s-res8 (nth 1 e))))
+                (if (fx< a 0) -1 (fxand (fxshl a (if (= (nth 2 e) 0) 0 (if (= (nth 2 e) 1) 1 2))) 7))))
+             (t -1)))
+      ((equal (car e) "box-f64") 5)
+      ((or (equal (car e) "zx32") (equal (car e) "sx32") (equal (car e) "sx61")) (a64s-res8 (nth 1 e)))
+      ((equal (car e) "ite")
+       (let ((a (a64s-res8 (nth 2 e))) (b (a64s-res8 (nth 3 e))))
+         (if (and (fx>= a 0) (fx= a b)) a -1)))
+      ((or (equal (car e) "add") (equal (car e) "sub") (equal (car e) "and")
+           (equal (car e) "orr") (equal (car e) "eor") (equal (car e) "mul"))
+       (let ((a (a64s-res8 (nth 1 e))) (b (a64s-res8 (nth 2 e))) (o (car e)))
+         (cond ((and (or (equal o "and") (equal o "mul")) (or (fx= a 0) (fx= b 0))) 0)
+               ((or (fx< a 0) (fx< b 0)) -1)
+               ((equal o "add") (fxand (fx+ a b) 7))
+               ((equal o "sub") (fxand (fx- a b) 7))
+               ((equal o "and") (fxand a b))
+               ((equal o "orr") (fxor a b))
+               ((equal o "eor") (fxxor a b))
+               (t (fxand (fx* a b) 7)))))
+      (t -1)))
+
+  ;; True when symbolic expression `e` is proven within signed 61-bit range (`-2^60 <= e < 2^60`, so `e * 8` cannot overflow i64!).
+  (def- a64s-fit61-p ((e any) (fix-m (map str bool))) -> bool
+    (cond
+      ((a64s-bad-p e) nil)
+      ((a64s-int-p e) (and (>= e -1152921504606846976) (<= e 1152921504606846975)))
+      ((stringp e) (has fix-m e))
+      ((and (pairp e) (or (equal (car e) "sx32") (equal (car e) "zx32"))) t)
+      ((and (pairp e) (equal (car e) "add") (pairp (nth 1 e))
+            (or (equal (car (nth 1 e)) "sx32") (equal (car (nth 1 e)) "zx32"))
+            (a64s-int-p (nth 2 e)) (>= (nth 2 e) -2147483648) (<= (nth 2 e) 2147483647)) t)
+      ((and (pairp e) (equal (car e) "ite"))
+       (and (a64s-fit61-p (nth 2 e) fix-m) (a64s-fit61-p (nth 3 e) fix-m)))
+      (t nil)))
+
+  ;; Unscale `8 * x` -> `(t . x)` ONLY when `x` is proven within signed 61-bit range (exact bit-for-bit order preservation!).
+  (def- a64s-unscale8 ((e any) (fix-m (map str bool))) -> any
+    (cond
+      ((a64s-bad-p e) (cons nil nil))
+      ((and (a64s-int-p e) (= (mod e 8) 0) (a64s-fit61-p (/ e 8) fix-m)) (cons t (/ e 8)))
+      ((and (pairp e) (equal (car e) "shl") (equal (nth 2 e) 3) (a64s-fit61-p (nth 1 e) fix-m))
+       (cons t (nth 1 e)))
+      ((and (pairp e) (equal (car e) "add") (pairp (nth 1 e)) (equal (car (nth 1 e)) "shl") (equal (nth 2 (nth 1 e)) 3)
+            (a64s-int-p (nth 2 e)) (= (mod (nth 2 e) 8) 0))
+       (let ((u (a64s-add (nth 1 (nth 1 e)) (/ (nth 2 e) 8))))
+         (if (a64s-fit61-p u fix-m) (cons t u) (cons nil nil))))
+      (t (cons nil nil))))
+
+  ;; Normalize ARMv8.0 condition code aliases to canonical names (`""` on unsupported/unknown codes).
+  (def- a64s-norm-cc ((cc str)) -> str
+    (cond ((or (equal cc "eq") (equal cc "e")) "eq")
+          ((equal cc "ne") "ne")
+          ((or (equal cc "lt") (equal cc "l")) "lt")
+          ((equal cc "le") "le")
+          ((or (equal cc "gt") (equal cc "g")) "gt")
+          ((equal cc "ge") "ge")
+          ((or (equal cc "lo") (equal cc "cc")) "lo")
+          ((or (equal cc "hs") (equal cc "cs")) "hs")
+          ((or (equal cc "ls") (equal cc "be")) "ls")
+          ((or (equal cc "hi") (equal cc "a")) "hi")
+          ((or (equal cc "mi") (equal cc "pl") (equal cc "vs") (equal cc "vc")) cc)
+          (t "")))
+
+  ;; True when canonical condition `cc` is an exact order/equality predicate preserved under `x -> 8*x` on signed 61-bit values.
+  (def- a64s-order-cc-p ((cc str)) -> bool
+    (or (equal cc "eq") (equal cc "ne") (equal cc "lt") (equal cc "le") (equal cc "gt") (equal cc "ge")
+        (equal cc "lo") (equal cc "ls") (equal cc "hi") (equal cc "hs")))
+
+  ;; Evaluate/normalize a condition over `(fl = (list lhs rhs is-test))`, rejecting non-eq/ne after `tst-bm`
+  ;; and restricting `8*a op 8*b` unscaling strictly to order/equality conditions (never `mi`/`pl`/`vs`/`vc`).
+  (def- a64s-cmp-norm ((raw-cc str) (fl any) (fix-m (map str bool))) -> any
+    (let ((cc (a64s-norm-cc raw-cc))
+          (a (nth 0 fl)) (b (nth 1 fl)) (is-tst (nth 2 fl)))
+      (cond
+        ((equal cc "") (cons nil (cat "unsupported AArch64 condition code: " raw-cc)))
+        ((and is-tst (not (or (equal cc "eq") (equal cc "ne"))))
+         (cons nil (cat "AArch64 condition " cc " is unsound after tst-bm (carry/overflow flags differ from cmp)")))
+        ((or (a64s-bad-p a) (a64s-bad-p b)) (cons nil "AArch64 symbolic expression exceeded size budget"))
+        ((and (a64s-int-p a) (a64s-int-p b))
+         (let ((sa (a64a-s64 a)) (sb (a64a-s64 b)) (ua (a64a-u64 a)) (ub (a64a-u64 b)))
+           (cond ((equal cc "eq") (cons t (if (= sa sb) 1 0)))
+                 ((equal cc "ne") (cons t (if (= sa sb) 0 1)))
+                 ((equal cc "lt") (cons t (if (< sa sb) 1 0)))
+                 ((equal cc "le") (cons t (if (<= sa sb) 1 0)))
+                 ((equal cc "gt") (cons t (if (> sa sb) 1 0)))
+                 ((equal cc "ge") (cons t (if (>= sa sb) 1 0)))
+                 ((equal cc "lo") (cons t (if (< ua ub) 1 0)))
+                 ((equal cc "ls") (cons t (if (<= ua ub) 1 0)))
+                 ((equal cc "hi") (cons t (if (> ua ub) 1 0)))
+                 ((equal cc "hs") (cons t (if (>= ua ub) 1 0)))
+                 (t (cons t (a64s-cap (list "cmp" cc sa sb)))))))
+        ((a64s-order-cc-p cc)
+         (let* ((ua (a64s-unscale8 a fix-m)) (ub (a64s-unscale8 b fix-m))
+                (res (if (and (car ua) (car ub)) (a64s-cap (list "cmp" cc (cdr ua) (cdr ub)))
+                       (a64s-cap (list "cmp" cc a b)))))
+           (if (a64s-bad-p res) (cons nil "AArch64 symbolic expression exceeded size budget") (cons t res))))
+        (t (let ((res (a64s-cap (list "cmp" cc a b))))
+             (if (a64s-bad-p res) (cons nil "AArch64 symbolic expression exceeded size budget") (cons t res)))))))
+
+  ;; Symbolic if-then-else combiner (propagates `budget-exceeded` without false equality collapse).
+  (def- a64s-ite ((cond-e any) (t-e any) (f-e any)) -> any
+    (cond ((or (a64s-bad-p cond-e) (a64s-bad-p t-e) (a64s-bad-p f-e)) '("budget-exceeded"))
+          ((equal cond-e 1) t-e) ((equal cond-e 0) f-e) ((equal t-e f-e) t-e)
+          (t (a64s-cap (list "ite" cond-e t-e f-e)))))
+
+  ;; Unbox a symbolic `("box-f64" v)` expression across `ite` trees.
+  (def- a64s-unbox-f64 ((e any)) -> any
+    (cond
+      ((a64s-bad-p e) (cons nil "AArch64 symbolic expression exceeded size budget"))
+      ((and (pairp e) (equal (car e) "box-f64")) (cons t (nth 1 e)))
+      ((and (pairp e) (equal (car e) "ite"))
+       (let ((rt (a64s-unbox-f64 (nth 2 e))) (rf (a64s-unbox-f64 (nth 3 e))))
+         (if (and (car rt) (car rf))
+           (let ((res (a64s-ite (nth 1 e) (cdr rt) (cdr rf))))
+             (if (a64s-bad-p res) (cons nil "AArch64 symbolic expression exceeded size budget") (cons t res)))
+           (cons nil "non-f64 branch"))))
+      (t (cons nil "user return is not a boxed f64"))))
+
+  ;; Prove `u32` range (`0 <= val <= 4294967295`) on symbolic expression `e`.
+  (def- a64s-u32-ok-p ((e any)) -> bool
+    (cond
+      ((a64s-bad-p e) nil)
+      ((a64s-int-p e) (and (>= e 0) (<= e 4294967295)))
+      ((and (pairp e) (equal (car e) "zx32")) t)
+      ((and (pairp e) (equal (car e) "and") (a64s-int-p (nth 2 e)) (>= (nth 2 e) 0) (<= (nth 2 e) 4294967295)) t)
+      ((and (pairp e) (equal (car e) "sar") (equal (nth 2 e) 3) (pairp (nth 1 e)) (equal (car (nth 1 e)) "and")
+            (a64s-int-p (nth 2 (nth 1 e))) (>= (nth 2 (nth 1 e)) 0) (<= (nth 2 (nth 1 e)) 34359738360)) t)
+      ((and (pairp e) (equal (car e) "ite")) (and (a64s-u32-ok-p (nth 2 e)) (a64s-u32-ok-p (nth 3 e))))
+      (t nil)))
+
+  ;; Build AAPCS64 initial C-ABI register state with strict allowlist (`i64`/`i32`/`u32`/`f64` only; fail-closed on others).
+  (def- a64s-init-cabi-loop ((ptys (list str)) (idx i64) (gi i64) (fi i64)
+                             (grm (map i64 any)) (frm (map i64 any)) (stkm (map i64 any)) (i64s (list str))) -> any
+    (if (null ptys) (list t grm frm stkm (reverse i64s))
+      (let ((pt (car ptys)))
+        (cond
+          ((equal pt "f64")
+           (if (fx>= fi 8) (cons nil "unsupported >8 f64 args in AArch64 symbolic leaf")
+             (a64s-init-cabi-loop (cdr ptys) (fx+ idx 1) gi (fx+ fi 1)
+               grm (put frm fi (cat "f" (str idx))) stkm i64s)))
+          ((or (equal pt "i64") (equal pt "i32") (equal pt "u32"))
+           (let* ((cn (cat "c" (str idx)))
+                  (i64s1 (if (equal pt "i64") (cons cn i64s) i64s)))
+             (if (fx< gi 8)
+               (a64s-init-cabi-loop (cdr ptys) (fx+ idx 1) (fx+ gi 1) fi
+                 (put grm gi cn) frm stkm i64s1)
+               (a64s-init-cabi-loop (cdr ptys) (fx+ idx 1) (fx+ gi 1) fi
+                 grm frm (put stkm (fx* (fx- gi 8) 8) cn) i64s1))))
+          (t (cons nil (cat "unsupported AArch64 symbolic leaf parameter type: " pt)))))))
+
+  ;; Build Alien internal-ABI entry state for Lean-verified user MIR (`x0..x7` + TC `[x28, #512 + 8*(p-8)]`).
+  (def- a64s-init-user-loop ((ptys (list str)) (idx i64) (grm (map i64 any)) (tcm (map i64 any))) -> any
+    (if (null ptys) (list t grm tcm)
+      (let ((pt (car ptys)))
+        (if (not (or (equal pt "f64") (equal pt "i32") (equal pt "u32") (equal pt "i64")))
+          (cons nil (cat "unsupported AArch64 symbolic leaf parameter type: " pt))
+          (let ((v (cond ((equal pt "f64") (list "box-f64" (cat "f" (str idx))))
+                         ((equal pt "i32") (a64s-shl (a64s-sx32 (cat "c" (str idx))) 3))
+                         ((equal pt "u32") (a64s-shl (a64s-zx32 (cat "c" (str idx))) 3))
+                         (t (a64s-shl (cat "c" (str idx)) 3)))))
+            (if (fx< idx 8)
+              (a64s-init-user-loop (cdr ptys) (fx+ idx 1) (put grm idx v) tcm)
+              (a64s-init-user-loop (cdr ptys) (fx+ idx 1) grm (put tcm (fx+ 512 (fx* (fx- idx 8) 8)) v))))))))
+
+  ;; Recognize `(orr (add "c<i>" 2^60) ...)` fixnum-61 bias-OR range check -> `(t . list-of-c-names)` or `(nil . nil)`.
+  (def- a64s-collect-bias-args ((e any) (acc (list str))) -> any
+    (cond
+      ((and (pairp e) (equal (car e) "add") (stringp (nth 1 e)) (s/starts-with (nth 1 e) "c")
+            (equal (nth 2 e) 1152921504606846976))
+       (cons t (cons (nth 1 e) acc)))
+      ((and (pairp e) (equal (car e) "add") (stringp (nth 2 e)) (s/starts-with (nth 2 e) "c")
+            (equal (nth 1 e) 1152921504606846976))
+       (cons t (cons (nth 2 e) acc)))
+      ((and (pairp e) (equal (car e) "orr"))
+       (let ((r1 (a64s-collect-bias-args (nth 1 e) acc)))
+         (if (not (car r1)) r1 (a64s-collect-bias-args (nth 2 e) (cdr r1)))))
+      (t (cons nil nil))))
+
+  ;; Mark every parameter name in `xs` as proven within signed 61-bit fixnum range.
+  (def- a64s-mark-fix-list ((xs (list str)) (m (map str bool))) -> (map str bool)
+    (if (null xs) m (a64s-mark-fix-list (cdr xs) (put m (car xs) t))))
+
+  ;; True when every `i64` parameter name in `xs` is proven within signed 61-bit fixnum range.
+  (def- a64s-all-fix-p ((xs (list str)) (m (map str bool))) -> bool
+    (if (null xs) t (and (has m (car xs)) (a64s-all-fix-p (cdr xs) m))))
+
+  ;; Read GPR `r` for instructions whose ARMv8.0 encoding interprets `r == 31` as `XZR` (`0`); fails closed on undefined regs!
+  (def- a64s-rg-xzr ((m (map i64 any)) (r i64)) -> any
+    (cond ((fx= r 31) (cons t 0))
+          ((has m r) (cons t (get m r)))
+          (t (cons nil (cat "AArch64 symbolic leaf reads undefined register x" (str r))))))
+
+  ;; Read GPR `r` for instructions whose ARMv8.0 encoding interprets `r == 31` as `SP` (rejects `r == 31` fail-closed!).
+  (def- a64s-rg-nosp ((m (map i64 any)) (r i64)) -> any
+    (if (fx= r 31) (cons nil "AArch64 symbolic leaf op uses SP (reg 31)") (a64s-rg-xzr m r)))
+
+  ;; Read FPR `d` (`0..31`), failing closed if undefined.
+  (def- a64s-fg ((m (map i64 any)) (d i64)) -> any
+    (if (has m d) (cons t (get m d)) (cons nil (cat "AArch64 symbolic leaf reads undefined FPR d" (str d)))))
+
+  ;; Commit symbolic value `v` to GPR `d` (rejecting `d == 31` and `budget-exceeded` fail-closed).
+  (def- a64s-put-gpr ((grm (map i64 any)) (frm (map i64 any)) (fl any) (d i64) (v any)) -> any
+    (cond ((fx= d 31) (cons nil "AArch64 symbolic leaf op writes SP/XZR (reg 31)"))
+          ((a64s-bad-p v) (cons nil "AArch64 symbolic expression exceeded size budget"))
+          (t (list t (put grm d v) frm fl))))
+
+  ;; Commit symbolic value `v` to FPR `d` (rejecting `budget-exceeded` fail-closed).
+  (def- a64s-put-fpr ((grm (map i64 any)) (frm (map i64 any)) (fl any) (d i64) (v any)) -> any
+    (if (a64s-bad-p v) (cons nil "AArch64 symbolic expression exceeded size budget")
+      (list t grm (put frm d v) fl)))
+
+  ;; Execute ONE pure AArch64 ALU/bitfield/move/compare/select instruction over `(grm, frm, fl, fix-m)`.
+  ;; Enforces exact 64-bit arithmetic, opcode-specific Reg 31 (`SP` vs `XZR`), undefined-reg rejection, and budget fail-close.
+  (def- a64s-step-pure ((it any) (op str) (grm (map i64 any)) (frm (map i64 any)) (fl any) (fix-m (map str bool))) -> any
+    (cond
+      ((or (equal op "lbl") (equal op "align16-pad")) (list t grm frm fl))
+      ((equal op "mov-rr")
+       (let ((s (a64s-rg-nosp grm (nth 2 it))))
+         (if (not (car s)) s (a64s-put-gpr grm frm fl (nth 1 it) (cdr s)))))
+      ((equal op "movz")
+       (a64s-put-gpr grm frm fl (nth 1 it) (a64a-s64 (* (nth 2 it) (a64a-pow2 (fx* (nth 3 it) 16))))))
+      ((equal op "movn")
+       (a64s-put-gpr grm frm fl (nth 1 it) (a64a-s64 (- -1 (* (nth 2 it) (a64a-pow2 (fx* (nth 3 it) 16)))))))
+      ((equal op "movk")
+       (let ((cur (a64s-rg-nosp grm (nth 1 it))))
+         (cond ((not (car cur)) cur)
+               ((not (a64s-int-p (cdr cur))) (cons nil "movk on symbolic value"))
+               (t (a64s-put-gpr grm frm fl (nth 1 it) (a64a-movk64 (cdr cur) (nth 2 it) (nth 3 it)))))))
+      ((or (equal op "add-r") (equal op "sub-r") (equal op "mul") (equal op "and-r") (equal op "orr-r") (equal op "eor-r"))
+       (let ((r1 (a64s-rg-xzr grm (nth 2 it))) (r2 (a64s-rg-xzr grm (nth 3 it))))
+         (cond ((not (car r1)) r1) ((not (car r2)) r2)
+               (t (let ((v (cond ((equal op "add-r") (a64s-add (cdr r1) (cdr r2)))
+                                 ((equal op "sub-r") (a64s-sub (cdr r1) (cdr r2)))
+                                 ((equal op "mul") (a64s-mul (cdr r1) (cdr r2)))
+                                 ((equal op "and-r") (a64s-and (cdr r1) (cdr r2)))
+                                 ((equal op "orr-r") (a64s-orr (cdr r1) (cdr r2)))
+                                 (t (a64s-eor (cdr r1) (cdr r2))))))
+                    (a64s-put-gpr grm frm fl (nth 1 it) v))))))
+      ((or (equal op "add-i") (equal op "sub-i"))
+       (let ((r1 (a64s-rg-nosp grm (nth 2 it))))
+         (if (not (car r1)) r1
+           (a64s-put-gpr grm frm fl (nth 1 it)
+             (if (equal op "add-i") (a64s-add (cdr r1) (nth 3 it)) (a64s-sub (cdr r1) (nth 3 it)))))))
+      ((or (equal op "madd") (equal op "msub"))
+       (let ((r1 (a64s-rg-xzr grm (nth 2 it))) (r2 (a64s-rg-xzr grm (nth 3 it))) (r3 (a64s-rg-xzr grm (nth 4 it))))
+         (cond ((not (car r1)) r1) ((not (car r2)) r2) ((not (car r3)) r3)
+               (t (a64s-put-gpr grm frm fl (nth 1 it)
+                    (if (equal op "madd") (a64s-add (cdr r3) (a64s-mul (cdr r1) (cdr r2)))
+                      (a64s-sub (cdr r3) (a64s-mul (cdr r1) (cdr r2)))))))))
+      ((equal op "neg-r")
+       (let ((r1 (a64s-rg-xzr grm (nth 2 it))))
+         (if (not (car r1)) r1 (a64s-put-gpr grm frm fl (nth 1 it) (a64s-sub 0 (cdr r1))))))
+      ((equal op "eor-r-lsl")
+       (let ((r1 (a64s-rg-xzr grm (nth 2 it))) (r2 (a64s-rg-xzr grm (nth 3 it))))
+         (cond ((not (car r1)) r1) ((not (car r2)) r2)
+               (t (a64s-put-gpr grm frm fl (nth 1 it) (a64s-eor (cdr r1) (a64s-shl (cdr r2) (nth 4 it))))))))
+      ((equal op "and-bm")
+       (let ((r1 (a64s-rg-xzr grm (nth 2 it))) (mr (a64s-bm-mask (nth 3 it) (nth 4 it))))
+         (cond ((not (car r1)) r1) ((not (car mr)) mr)
+               (t (a64s-put-gpr grm frm fl (nth 1 it) (a64s-and (cdr r1) (cdr mr)))))))
+      ((equal op "tst-bm")
+       (let ((r1 (a64s-rg-xzr grm (nth 1 it))) (mr (a64s-bm-mask (nth 2 it) (nth 3 it))))
+         (cond ((not (car r1)) r1) ((not (car mr)) mr)
+               (t (let ((v (a64s-and (cdr r1) (cdr mr))))
+                    (if (a64s-bad-p v) (cons nil "AArch64 symbolic expression exceeded size budget")
+                      (list t grm frm (list v 0 t))))))))
+      ((equal op "sbfm")
+       (let ((r1 (a64s-rg-xzr grm (nth 2 it)))
+             (immr (nth 3 it))
+             (imms (nth 4 it)))
+         (cond
+           ((not (car r1)) r1)
+           ((and (fx= immr 0) (fx= imms 31)) (a64s-put-gpr grm frm fl (nth 1 it) (a64s-sx32 (cdr r1))))
+           ((and (fx= immr 0) (fx= imms 60)) (a64s-put-gpr grm frm fl (nth 1 it) (a64s-cap (list "sx61" (cdr r1)))))
+           ((fx= imms 63) (a64s-put-gpr grm frm fl (nth 1 it) (a64s-sar (cdr r1) immr fix-m)))
+           (t (cons nil (cat "unsupported sbfm " (format-sexp it)))))))
+      ((equal op "ubfm")
+       (let ((r1 (a64s-rg-xzr grm (nth 2 it)))
+             (immr (nth 3 it))
+             (imms (nth 4 it)))
+         (cond
+           ((not (car r1)) r1)
+           ((and (fx= immr 0) (fx= imms 31)) (a64s-put-gpr grm frm fl (nth 1 it) (a64s-zx32 (cdr r1))))
+           ((fx= imms 63) (a64s-put-gpr grm frm fl (nth 1 it) (a64s-cap (list "lsr" (cdr r1) immr))))
+           ((fx= (fx+ imms 1) immr) (a64s-put-gpr grm frm fl (nth 1 it) (a64s-shl (cdr r1) (fx- 64 immr))))
+           ((and (fx= immr 61) (fx= imms 31)) (a64s-put-gpr grm frm fl (nth 1 it) (a64s-shl (a64s-zx32 (cdr r1)) 3)))
+           (t (cons nil (cat "unsupported ubfm " (format-sexp it)))))))
+      ((equal op "cmp-i")
+       (let ((r1 (a64s-rg-nosp grm (nth 1 it))))
+         (if (not (car r1)) r1 (list t grm frm (list (cdr r1) (nth 2 it) nil)))))
+      ((equal op "cmp-i12")
+       (let ((r1 (a64s-rg-nosp grm (nth 1 it))))
+         (if (not (car r1)) r1 (list t grm frm (list (cdr r1) (* (nth 2 it) 4096) nil)))))
+      ((equal op "cmp-r")
+       (let ((r1 (a64s-rg-xzr grm (nth 1 it))) (r2 (a64s-rg-xzr grm (nth 2 it))))
+         (cond ((not (car r1)) r1) ((not (car r2)) r2)
+               (t (list t grm frm (list (cdr r1) (cdr r2) nil))))))
+      ((or (equal op "csel") (equal op "csinc") (equal op "csinv"))
+       (if (null fl) (cons nil (cat op " without prior cmp"))
+         (let ((cr (a64s-cmp-norm (nth 4 it) fl fix-m)) (r1 (a64s-rg-xzr grm (nth 2 it))) (r2 (a64s-rg-xzr grm (nth 3 it))))
+           (cond ((not (car cr)) cr) ((not (car r1)) r1) ((not (car r2)) r2)
+                 (t (let ((alt (cond ((equal op "csel") (cdr r2))
+                                     ((equal op "csinc") (a64s-add (cdr r2) 1))
+                                     (t (a64s-sub -1 (cdr r2))))))
+                      (a64s-put-gpr grm frm fl (nth 1 it) (a64s-ite (cdr cr) (cdr r1) alt))))))))
+      ((equal op "fcsel-d")
+       (if (null fl) (cons nil "fcsel-d without prior cmp")
+         (let ((cr (a64s-cmp-norm (nth 4 it) fl fix-m)) (f1 (a64s-fg frm (nth 2 it))) (f2 (a64s-fg frm (nth 3 it))))
+           (cond ((not (car cr)) cr) ((not (car f1)) f1) ((not (car f2)) f2)
+                 (t (a64s-put-fpr grm frm fl (nth 1 it) (a64s-ite (cdr cr) (cdr f1) (cdr f2))))))))
+      ((equal op "fmov-dx")
+       (let ((r1 (a64s-rg-xzr grm (nth 2 it))))
+         (if (not (car r1)) r1 (a64s-put-fpr grm frm fl (nth 1 it) (cdr r1)))))
+      (t (cons nil (cat "unsupported AArch64 symbolic leaf op: " op)))))
+
+  ;; Project register map `m` strictly down to keys in `rs` (strips all entry scratch regs like `x9 = 1`).
+  (def- a64s-project-regs ((rs (list i64)) (m (map i64 any)) (acc (map i64 any))) -> (map i64 any)
+    (if (null rs) acc
+      (let ((r (car rs)))
+        (a64s-project-regs (cdr rs) m (if (has m r) (put acc r (get m r)) acc)))))
+
+  ;; True when every register in `rs` holds identical symbolic values in `m1` and `m2`.
+  (def- a64s-regs-match-p ((rs (list i64)) (m1 (map i64 any)) (m2 (map i64 any))) -> bool
+    (if (null rs) t
+      (and (equal (if (has m1 (car rs)) (get m1 (car rs)) nil)
+                  (if (has m2 (car rs)) (get m2 (car rs)) nil))
+           (a64s-regs-match-p (cdr rs) m1 m2))))
+
+  ;; True when string `s` appears in string list `xs`.
+  (def- a64s-str-in-p ((s str) (xs (list str))) -> bool
+    (cond ((null xs) nil) ((equal (car xs) s) t) (t (a64s-str-in-p s (cdr xs)))))
+
+  ;; True when every string in `vs` appears in `xs`.
+  (def- a64s-all-in-strs-p ((vs (list str)) (xs (list str))) -> bool
+    (cond ((null vs) t) ((a64s-str-in-p (car vs) xs) (a64s-all-in-strs-p (cdr vs) xs)) (t nil)))
+
+  ;; Verify AArch64 leaf entry `<c>`: proves `rt_lib_leaf_gate == 1`, fixnum-61 range of ALL `i64` args,
+  ;; zero callee-saved/`x18` clobbers, AND pristine C-ABI `(grm0, frm0)` at EVERY branch targeting `slow-nm`!
+  (def- a64s-exec-entry ((xs (list any)) (slow-nm str) (grm (map i64 any)) (frm (map i64 any))
+                         (grm0 (map i64 any)) (frm0 (map i64 any)) (w-rs (list i64)) (w-fs (list i64))
+                         (stkm (map i64 any)) (fl any) (gate-ok bool) (fix-m (map str bool)) (i64s (list str))) -> any
+    (if (null xs)
+      (cond
+        ((not gate-ok) (cons nil "AArch64 leaf entry omits mandatory rt_lib_leaf_gate == 1 guard"))
+        ((not (a64s-all-fix-p i64s fix-m)) (cons nil "AArch64 leaf entry enters fast clone without proving all i64 args in fixnum-61 range"))
+        (t (list t (a64s-project-regs w-rs grm (map)) (a64s-project-regs w-fs frm (map)) fix-m)))
+      (let* ((it (car xs)) (rest (cdr xs)) (op (sym-name (car it)))
+             (ds (a64a-inst-dst-regs it)) (fd (a64a-inst-fpr-dst it)))
+        (cond
+          ((eq ds 'unknown) (cons nil (cat "forbidden AArch64 op in leaf entry: " op)))
+          ((or (fx>= (a64a-dst-hits-range-p ds 18 32) 0) (and (fx>= fd 8) (fx<= fd 15)))
+           (cons nil (cat "AArch64 leaf entry clobbers callee-saved register, x18, or sp via " op)))
+          ;; Exact mandatory 4-instruction gate: `(adr-lbl r "rt_lib_leaf_gate") (ldar-x r r) (cmp-i r 1) (bcond "ne" slow-nm)`
+          ((and (equal op "adr-lbl") (equal (a64a-lbl-key (nth 2 it)) "rt_lib_leaf_gate")
+                (pairp rest) (pairp (cdr rest)) (pairp (cdr (cdr rest))))
+           (let ((r (nth 1 it)) (i1 (nth 0 rest)) (i2 (nth 1 rest)) (i3 (nth 2 rest)))
+             (cond
+               ((or (not (equal i1 (list 'ldar-x r r))) (not (equal i2 (list 'cmp-i r 1)))
+                    (not (equal (sym-name (car i3)) "bcond")) (not (equal (nth 1 i3) "ne"))
+                    (not (equal (a64a-lbl-key (nth 2 i3)) slow-nm)))
+                (cons nil "AArch64 leaf entry has malformed or inverted rt_lib_leaf_gate guard"))
+               ((not (and (a64s-regs-match-p w-rs (put grm r 1) grm0) (a64s-regs-match-p w-fs frm frm0)))
+                (cons nil "AArch64 leaf entry clobbers C argument register before branching to slow path"))
+               (t (a64s-exec-entry (cdr (cdr (cdr rest))) slow-nm (put grm r 1) frm grm0 frm0 w-rs w-fs stkm nil t fix-m i64s)))))
+          ;; Single-param fix61 check: `cmp-r r, ("sx61" r)` + `bcond "ne" slow-nm` (strictly for `i64` params in `i64s`!)
+          ((and (equal op "bcond") (equal (nth 1 it) "ne") (equal (a64a-lbl-key (nth 2 it)) slow-nm) (pairp fl) (not (nth 2 fl)))
+           (let* ((a (nth 0 fl)) (b (nth 1 fl))
+                  (cn (cond ((and (stringp a) (pairp b) (equal (car b) "sx61") (equal (nth 1 b) a)) a)
+                            ((and (stringp b) (pairp a) (equal (car a) "sx61") (equal (nth 1 a) b)) b)
+                            (t ""))))
+             (cond
+               ((or (equal cn "") (not (a64s-str-in-p cn i64s)))
+                (cons nil "AArch64 leaf entry bcond ne does not prove an i64 fixnum-61 argument check"))
+               ((not (and (a64s-regs-match-p w-rs grm grm0) (a64s-regs-match-p w-fs frm frm0)))
+                (cons nil "AArch64 leaf entry clobbers C argument register before branching to slow path"))
+               (t (a64s-exec-entry rest slow-nm grm frm grm0 frm0 w-rs w-fs stkm fl gate-ok (put fix-m cn t) i64s)))))
+          ;; Multi-param fix61 check: `("lsr" (orr (add c_i 2^60) ...) 61)` + `cbnz r slow-nm` (all params strictly in `i64s`!)
+          ((and (equal op "cbnz") (equal (a64a-lbl-key (nth 2 it)) slow-nm))
+           (let ((rv (a64s-rg-xzr grm (nth 1 it))))
+             (cond
+               ((not (car rv)) rv)
+               ((not (and (pairp (cdr rv)) (equal (car (cdr rv)) "lsr") (equal (nth 2 (cdr rv)) 61)))
+                (cons nil "AArch64 leaf entry cbnz does not test a 61-bit range shift"))
+               ((not (and (a64s-regs-match-p w-rs grm grm0) (a64s-regs-match-p w-fs frm frm0)))
+                (cons nil "AArch64 leaf entry clobbers C argument register before branching to slow path"))
+               (t (let ((br (a64s-collect-bias-args (nth 1 (cdr rv)) nil)))
+                    (if (and (car br) (pairp (cdr br)) (a64s-all-in-strs-p (cdr br) i64s))
+                      (a64s-exec-entry rest slow-nm grm frm grm0 frm0 w-rs w-fs stkm fl gate-ok (a64s-mark-fix-list (cdr br) fix-m) i64s)
+                      (cons nil "AArch64 leaf entry cbnz bias-OR check does not prove i64 fixnum-61 range")))))))
+          ;; Incoming C stack-arg load `[sp, #8*k]` (read-only before frame push; rejects writing `x18..x31`!).
+          ((and (or (equal op "ldr-x") (equal op "ldur-x")) (fx= (nth 2 it) 31) (has stkm (nth 3 it)) (fx< (nth 1 it) 18))
+           (a64s-exec-entry rest slow-nm (put grm (nth 1 it) (get stkm (nth 3 it))) frm grm0 frm0 w-rs w-fs stkm fl gate-ok fix-m i64s))
+          (t (let ((sr (a64s-step-pure it op grm frm fl fix-m)))
+               (if (not (car sr)) sr
+                 (a64s-exec-entry rest slow-nm (nth 1 sr) (nth 2 sr) grm0 frm0 w-rs w-fs stkm (nth 3 sr) gate-ok fix-m i64s))))))))
+
+  ;; Symbolically execute `xa_lf_fast_<c>` over CFG basic blocks (with projected argument-only live-ins and fail-closed budget).
+  (def- a64s-exec-fast ((xs (list any)) (bm (map str any)) (nm (map str str)) (cur-l str)
+                        (grm (map i64 any)) (frm (map i64 any)) (stkm (map i64 any))
+                        (fl any) (fix-m (map str bool)) (fp-saved bool) (rty str) (depth i64)) -> any
+    (cond
+      ((fx<= depth 0) (cons nil "AArch64 fast clone exceeded symbolic CFG depth budget"))
+      ((null xs)
+       (if (has nm cur-l)
+         (let ((nl (get nm cur-l)))
+           (a64s-exec-fast (get bm nl) bm nm nl grm frm stkm fl fix-m fp-saved rty (fx- depth 1)))
+         (cons nil "AArch64 fast clone falls off end without ret")))
+      (t
+       (let* ((it (car xs)) (rest (cdr xs)) (op (sym-name (car it)))
+              (ds (a64a-inst-dst-regs it)) (fd (a64a-inst-fpr-dst it)))
+         (cond
+           ((eq ds 'unknown) (cons nil (cat "forbidden AArch64 op in fast clone: " op)))
+           ((equal op "ret")
+            (cond
+              (fp-saved (cons nil "AArch64 fast clone returns without restoring x29/x30 frame"))
+              ((equal rty "f64")
+               (let ((f0 (a64s-fg frm 0)))
+                 (if (not (car f0)) f0 (list t 0 (cdr f0)))))
+              (t (let ((r0 (a64s-rg-nosp grm 0)))
+                   (if (not (car r0)) r0 (list t (cdr r0) 0))))))
+           ((equal op "b")
+            (let ((tl (a64a-lbl-key (nth 1 it))))
+              (if (not (has bm tl)) (cons nil (cat "missing fast clone branch target " tl))
+                (a64s-exec-fast (get bm tl) bm nm tl grm frm stkm fl fix-m fp-saved rty (fx- depth 1)))))
+           ((and (equal op "bcond") (pairp fl))
+            (let ((cr (a64s-cmp-norm (nth 1 it) fl fix-m)) (tl (a64a-lbl-key (nth 2 it))))
+              (cond
+                ((not (car cr)) cr)
+                ((not (has bm tl)) (cons nil (cat "missing fast clone branch target " tl)))
+                ((equal (cdr cr) 0) (a64s-exec-fast rest bm nm cur-l grm frm stkm fl fix-m fp-saved rty (fx- depth 1)))
+                ((equal (cdr cr) 1) (a64s-exec-fast (get bm tl) bm nm tl grm frm stkm fl fix-m fp-saved rty (fx- depth 1)))
+                (t (let ((rt (a64s-exec-fast (get bm tl) bm nm tl grm frm stkm fl fix-m fp-saved rty (fx- depth 1)))
+                         (rf (a64s-exec-fast rest bm nm cur-l grm frm stkm fl fix-m fp-saved rty (fx- depth 1))))
+                     (cond
+                       ((not (car rt)) rt)
+                       ((not (car rf)) rf)
+                       (t (let ((x0v (a64s-ite (cdr cr) (nth 1 rt) (nth 1 rf)))
+                                (d0v (a64s-ite (cdr cr) (nth 2 rt) (nth 2 rf))))
+                            (if (or (a64s-bad-p x0v) (a64s-bad-p d0v))
+                              (cons nil "AArch64 symbolic expression exceeded size budget")
+                              (list t x0v d0v))))))))))
+           ;; Optional leaf frame prologue for wide stack-arg access: `(stp-pre 29 30 31 -2) (mov-rr 29 31)`
+           ((and (not fp-saved) (equal it '(stp-pre 29 30 31 -2)) (pairp rest) (equal (car rest) '(mov-rr 29 31)))
+            (a64s-exec-fast (cdr rest) bm nm cur-l grm frm stkm fl fix-m t rty depth))
+           ;; Matching frame epilogue: `(mov-rr 31 29) (ldp-post 29 30 31 2)`
+           ((and fp-saved (equal it '(mov-rr 31 29)) (pairp rest) (equal (car rest) '(ldp-post 29 30 31 2)))
+            (a64s-exec-fast (cdr rest) bm nm cur-l grm frm stkm fl fix-m nil rty depth))
+           ;; Stack-arg load via `[x29, #16 + 8*k]` when `fp-saved` (maps to caller stack offset `8*k` in `stkm`!)
+           ((and fp-saved (or (equal op "ldr-x") (equal op "ldur-x")) (fx= (nth 2 it) 29)
+                 (fx>= (nth 3 it) 16) (has stkm (fx- (nth 3 it) 16)) (fx< (nth 1 it) 18))
+            (a64s-exec-fast rest bm nm cur-l (put grm (nth 1 it) (get stkm (fx- (nth 3 it) 16))) frm stkm fl fix-m fp-saved rty depth))
+           ((or (fx>= (a64a-dst-hits-range-p ds 18 32) 0) (and (fx>= fd 8) (fx<= fd 15)))
+            (cons nil (cat "AArch64 fast clone clobbers callee-saved register, x18, or sp via " op)))
+           (t (let ((sr (a64s-step-pure it op grm frm fl fix-m)))
+                (if (not (car sr)) sr
+                  (a64s-exec-fast rest bm nm cur-l (nth 1 sr) (nth 2 sr) stkm (nth 3 sr) fix-m fp-saved rty depth)))))))))
+
+  ;; Symbolically execute Lean-verified AArch64 user MIR (`xfn_<i>` from `tv_a64_mir.sexp`) along its valid-input path.
+  (def- a64s-exec-user ((xs (list any)) (bm (map str any)) (nm (map str str)) (cur-l str)
+                        (grm (map i64 any)) (tcm (map i64 any)) (fl any) (fix-m (map str bool)) (steps i64)) -> any
+    (cond
+      ((fx<= steps 0) (cons nil "AArch64 symbolic user MIR exceeded step budget"))
+      ((null xs)
+       (if (has nm cur-l)
+         (let ((nl (get nm cur-l)))
+           (a64s-exec-user (get bm nl) bm nm nl grm tcm fl fix-m (fx- steps 1)))
+         (cons nil "AArch64 symbolic user MIR fell off end without ret")))
+      (t
+       (let* ((it (car xs)) (rest (cdr xs)) (op (sym-name (car it))))
+         (cond
+           ((equal op "ret") (a64s-rg-nosp grm 0))
+           ((equal op "b")
+            (let ((tl (a64a-lbl-key (nth 1 it))))
+              (if (not (has bm tl)) (cons nil (cat "missing user MIR block " tl))
+                (a64s-exec-user (get bm tl) bm nm tl grm tcm fl fix-m (fx- steps 1)))))
+           ;; Entry stack-limit check `(ldr-x 16 28 504) (cmp-sp 31 16) (bcond "ls" "rt_sb_stack_err")`
+           ((and (equal it '(ldr-x 16 28 504)) (pairp rest) (pairp (cdr rest))
+                 (equal (nth 0 rest) '(cmp-sp 31 16))
+                 (equal (nth 1 rest) '(bcond "ls" "rt_sb_stack_err")))
+            (a64s-exec-user (cdr (cdr rest)) bm nm cur-l grm tcm nil fix-m (fx- steps 1)))
+           ;; TC extra-arg parameter load `(ldr-x d 28 512+8*k)`
+           ((and (or (equal op "ldr-x") (equal op "ldur-x")) (fx= (nth 2 it) 28) (has tcm (nth 3 it)) (fx< (nth 1 it) 31))
+            (a64s-exec-user rest bm nm cur-l (put grm (nth 1 it) (get tcm (nth 3 it))) tcm fl fix-m (fx- steps 1)))
+           ;; Boxed f64 header load `(ldur-x d r -5)` on `("box-f64" ...)` -> exact symbolic `("f64-hdr")`
+           ((and (equal op "ldur-x") (fx= (nth 3 it) -5) (fx< (nth 1 it) 31)
+                 (let ((bv (a64s-rg-xzr grm (nth 2 it)))) (and (car bv) (pairp (cdr bv)) (equal (car (cdr bv)) "box-f64"))))
+            (a64s-exec-user rest bm nm cur-l (put grm (nth 1 it) '("f64-hdr")) tcm fl fix-m (fx- steps 1)))
+           ;; Verified TC clears `TC[200] := 0` and `TC[224] := 0`
+           ((and (or (equal op "str-x") (equal op "stur-x")) (fx= (nth 1 it) 31) (fx= (nth 2 it) 28)
+                 (or (fx= (nth 3 it) 200) (fx= (nth 3 it) 224)))
+            (a64s-exec-user rest bm nm cur-l grm tcm fl fix-m (fx- steps 1)))
+           ;; Conditional branch (`bcond cc tgt`): resolves statically if 0/1, else bounded symbolic `ite`!
+           ((and (equal op "bcond") (pairp fl))
+            (let ((cr (a64s-cmp-norm (nth 1 it) fl fix-m)) (tl (a64a-lbl-key (nth 2 it))))
+              (cond
+                ((not (car cr)) cr)
+                ((equal (cdr cr) 0) (a64s-exec-user rest bm nm cur-l grm tcm fl fix-m (fx- steps 1)))
+                ((equal (cdr cr) 1)
+                 (if (not (has bm tl)) (cons nil (cat "missing user MIR branch target " tl))
+                   (a64s-exec-user (get bm tl) bm nm tl grm tcm fl fix-m (fx- steps 1))))
+                ((and (has bm tl) (fx> steps 24))
+                 (let ((rt (a64s-exec-user (get bm tl) bm nm tl grm tcm fl fix-m (fx- steps 24)))
+                       (rf (a64s-exec-user rest bm nm cur-l grm tcm fl fix-m (fx- steps 24))))
+                   (cond
+                     ((not (car rt)) rt)
+                     ((not (car rf)) rf)
+                     (t (let ((res (a64s-ite (cdr cr) (cdr rt) (cdr rf))))
+                          (if (a64s-bad-p res) (cons nil "AArch64 symbolic expression exceeded size budget") (cons t res)))))))
+                (t (cons nil (cat "unresolved symbolic branch in AArch64 user MIR: " (format-sexp it)))))))
+           (t (let ((sr (a64s-step-pure it op grm (map) fl fix-m)))
+                (if (not (car sr)) sr
+                  (a64s-exec-user rest bm nm cur-l (nth 1 sr) tcm (nth 3 sr) fix-m (fx- steps 1))))))))))
+
+  ;; Verify AArch64 pure-leaf slow path (`xa_lf_slow_<c>`): exact `stp-pre`/`ldp-post` balance (single restore only!),
+  ;; mandatory `cbnz 9 err`, exact `oor == ovfc` (`rt_pl_set_ovf_err` iff proven OOR), no `bl fast-nm` with active frame
+  ;; when stack args exist, exact `:on-error` sentinel, and matching argument registers before `bl fast-nm`.
+  (def- a64s-pure-slow-dfs ((stack (list any)) (bm (map str any)) (nm (map str str))
+                            (fast-nm str) (rty str) (on-err any) (i64s (list str)) (stkm (map i64 any))
+                            (want-grm (map i64 any)) (want-frm (map i64 any)) (want-regs (list i64)) (want-fregs (list i64))
+                            (saw-fast bool) (steps i64)) -> any
+    (cond
+      ((fx<= steps 0) (cons nil "AArch64 pure-leaf slow path exceeded step budget"))
+      ((null stack)
+       (if saw-fast (cons t "ok") (cons nil "AArch64 pure-leaf slow path never reaches xa_lf_fast")))
+      (t (let* ((top (car stack)) (rest-s (cdr stack))
+                (lbl (nth 0 top)) (xs (nth 1 top)) (st (nth 2 top))
+                ;; st = `(list 0:ph 1:grm 2:frm 3:fl 4:fix-m 5:oor 6:ovf-called 7:fp-saved 8:called-fast)`
+                (ph (nth 0 st)) (grm (nth 1 st)) (frm (nth 2 st)) (fl (nth 3 st))
+                (fix-m (nth 4 st)) (oor (nth 5 st)) (ovfc (nth 6 st)) (fps (nth 7 st)) (cfast (nth 8 st)))
+           (if (null xs)
+             (if (has nm lbl)
+               (let ((nl (get nm lbl)))
+                 (a64s-pure-slow-dfs (cons (list nl (get bm nl) st) rest-s) bm nm fast-nm rty on-err i64s stkm want-grm want-frm want-regs want-fregs saw-fast (fx- steps 1)))
+               (cons nil (cat "AArch64 pure-leaf slow path fell off end at " lbl)))
+             (let* ((it (car xs)) (rx (cdr xs)) (op (sym-name (car it)))
+                    (ds (a64a-inst-dst-regs it)) (fd (a64a-inst-fpr-dst it)))
+               (cond
+                 ((eq ds 'unknown) (cons nil (cat "forbidden op in AArch64 pure-leaf slow path: " op)))
+                 ((and (fx= ph 0) (equal it '(stp-pre 29 30 31 -2)) (pairp rx) (equal (car rx) '(mov-rr 29 31)))
+                  (a64s-pure-slow-dfs (cons (list lbl (cdr rx) (list 1 grm frm nil fix-m nil nil t nil)) rest-s)
+                    bm nm fast-nm rty on-err i64s stkm want-grm want-frm want-regs want-fregs saw-fast (fx- steps 1)))
+                 ((and (fx= ph 1) (equal op "bl") (equal (sym-name (nth 1 it)) "rt_leaf_slow_enter"))
+                  (a64s-pure-slow-dfs (cons (list lbl rx (list 2 grm frm nil fix-m nil nil fps nil)) rest-s)
+                    bm nm fast-nm rty on-err i64s stkm want-grm want-frm want-regs want-fregs saw-fast (fx- steps 1)))
+                 ;; Mandatory `cbnz 9 err-lbl` immediately after `rt_leaf_slow_enter`!
+                 ((and (fx= ph 2) (equal op "cbnz") (fx= (nth 1 it) 9))
+                  (let ((tl (a64a-lbl-key (nth 2 it))))
+                    (if (not (has bm tl)) (cons nil (cat "missing AArch64 pure-leaf error label " tl))
+                      (let ((err-st (list 4 grm frm nil fix-m nil nil fps nil))
+                            (ok-st (list 3 grm frm nil fix-m nil nil fps nil)))
+                        (a64s-pure-slow-dfs (cons (list lbl rx ok-st) (cons (list tl (get bm tl) err-st) rest-s))
+                          bm nm fast-nm rty on-err i64s stkm want-grm want-frm want-regs want-fregs saw-fast (fx- steps 1))))))
+                 ((fx= ph 2) (cons nil "AArch64 pure-leaf slow path omits mandatory cbnz x9 after rt_leaf_slow_enter"))
+                 ;; Range-check branch in phase 3 -> `ovf` branch has `oor = t`, fallthrough proves `fix61` (strictly for `i64` params in `i64s`!)
+                 ((and (fx= ph 3) (equal op "bcond") (equal (nth 1 it) "ne") (pairp fl) (not (nth 2 fl)))
+                  (let* ((tl (a64a-lbl-key (nth 2 it))) (a (nth 0 fl)) (b (nth 1 fl))
+                         (cn (cond ((and (stringp a) (pairp b) (equal (car b) "sx61") (equal (nth 1 b) a)) a)
+                                   ((and (stringp b) (pairp a) (equal (car a) "sx61") (equal (nth 1 a) b)) b)
+                                   (t ""))))
+                    (if (or (equal cn "") (not (a64s-str-in-p cn i64s)) (not (has bm tl)))
+                      (cons nil "AArch64 pure-leaf slow path bcond ne is not a valid i64 fixnum-61 check")
+                      (let ((ovf-st (list 4 grm frm nil fix-m t nil fps nil))
+                            (ok-st (list 3 grm frm fl (put fix-m cn t) nil nil fps nil)))
+                        (a64s-pure-slow-dfs (cons (list lbl rx ok-st) (cons (list tl (get bm tl) ovf-st) rest-s))
+                          bm nm fast-nm rty on-err i64s stkm want-grm want-frm want-regs want-fregs saw-fast (fx- steps 1))))))
+                 ;; Call `xa_lf_fast_<c>` in phase 3: requires active saved-LR frame `fps == t` and forbids with stack args!
+                 ((and (fx= ph 3) (equal op "bl") (equal (sym-name (nth 1 it)) fast-nm))
+                  (cond
+                    ((not fps) (cons nil "AArch64 pure-leaf slow path calls fast clone without active saved-LR stack frame"))
+                    ((not (null (map-keys stkm)))
+                     (cons nil "AArch64 pure-leaf slow path cannot bl fast clone with active stack frame when stack args exist"))
+                    ((not (a64s-all-fix-p i64s fix-m))
+                     (cons nil "AArch64 pure-leaf slow path calls fast clone without proving all i64 args in fixnum-61 range"))
+                    ((not (a64s-regs-match-p want-regs grm want-grm))
+                     (cons nil "AArch64 pure-leaf slow path GPR arg preparation mismatches leaf entry"))
+                    ((not (a64s-regs-match-p want-fregs frm want-frm))
+                     (cons nil "AArch64 pure-leaf slow path FPR arg preparation mismatches leaf entry"))
+                    (t (a64s-pure-slow-dfs (cons (list lbl rx (list 5 grm frm nil fix-m nil nil fps t)) rest-s)
+                         bm nm fast-nm rty on-err i64s stkm want-grm want-frm want-regs want-fregs t (fx- steps 1)))))
+                 ;; Call `rt_pl_set_ovf_err` in phase 4: ONLY with active saved-LR frame `fps == t`, `oor == t`, and AT MOST ONCE!
+                 ((and (fx= ph 4) (equal op "bl") (equal (sym-name (nth 1 it)) "rt_pl_set_ovf_err"))
+                  (cond
+                    ((not fps) (cons nil "call rt_pl_set_ovf_err without active saved-LR stack frame"))
+                    ((not oor) (cons nil "call rt_pl_set_ovf_err without a proven C argument range violation"))
+                    (ovfc (cons nil "duplicate call to rt_pl_set_ovf_err in AArch64 slow path"))
+                    (t (a64s-pure-slow-dfs (cons (list lbl rx (list 4 (map) (map) nil fix-m oor t fps nil)) rest-s)
+                         bm nm fast-nm rty on-err i64s stkm want-grm want-frm want-regs want-fregs saw-fast (fx- steps 1)))))
+                 ;; Single exact frame restore `(ldp-post 29 30 31 2)`: requires active frame `fps == t`!
+                 ((and (or (fx= ph 4) (fx= ph 5)) (equal it '(ldp-post 29 30 31 2)))
+                  (if (not fps)
+                    (cons nil "duplicate ldp-post frame restore in AArch64 pure-leaf slow path")
+                    (a64s-pure-slow-dfs (cons (list lbl rx (list ph grm frm fl fix-m oor ovfc nil cfast)) rest-s)
+                      bm nm fast-nm rty on-err i64s stkm want-grm want-frm want-regs want-fregs saw-fast (fx- steps 1))))
+                 ((equal op "ret")
+                  (cond
+                    (fps (cons nil "AArch64 pure-leaf slow path returns without restoring x29/x30"))
+                    ((and (fx= ph 5) cfast)
+                     (a64s-pure-slow-dfs rest-s bm nm fast-nm rty on-err i64s stkm want-grm want-frm want-regs want-fregs t (fx- steps 1)))
+                    ((and (fx= ph 4) (not cfast))
+                     (cond
+                       ((and oor (not ovfc))
+                        (cons nil "AArch64 pure-leaf slow path omits mandatory rt_pl_set_ovf_err call on proven overflow"))
+                       ((and (equal rty "f64") (not (and (= on-err 0) (equal (if (has frm 0) (get frm 0) nil) 0))))
+                        (cons nil "AArch64 pure-leaf slow path error return leaves non-zero f64 :on-error sentinel in d0"))
+                       ((and (not (equal rty "f64")) (not (equal (if (has grm 0) (get grm 0) nil) on-err)))
+                        (cons nil "AArch64 pure-leaf slow path error return mismatches :on-error sentinel in x0"))
+                       (t (a64s-pure-slow-dfs rest-s bm nm fast-nm rty on-err i64s stkm want-grm want-frm want-regs want-fregs saw-fast (fx- steps 1)))))
+                    (t (cons nil (cat "AArch64 pure-leaf slow path invalid ret in phase " (str ph))))))
+                 ((or (fx>= (a64a-dst-hits-range-p ds 18 32) 0) (and (fx>= fd 8) (fx<= fd 15)))
+                  (cons nil (cat "AArch64 pure-leaf slow path clobbers callee-saved reg, x18, or sp via " op)))
+                 ((or (fx= ph 3) (fx= ph 4))
+                  (let ((sr (a64s-step-pure it op grm frm fl fix-m)))
+                    (if (not (car sr)) sr
+                      (a64s-pure-slow-dfs (cons (list lbl rx (list ph (nth 1 sr) (nth 2 sr) (nth 3 sr) fix-m oor ovfc fps cfast)) rest-s)
+                        bm nm fast-nm rty on-err i64s stkm want-grm want-frm want-regs want-fregs saw-fast (fx- steps 1)))))
+                 (t (cons nil (cat "unexpected op " op " in phase " (str ph) " of AArch64 pure-leaf slow path"))))))))))
+
+  ;; Count parameters belonging to either the FPR (`want-f64 == t`) or GPR (`want-f64 == nil`) AAPCS64 bank.
+  (def- a64s-count-bank ((ptys (list str)) (want-f64 bool) (n i64)) -> i64
+    (if (null ptys) n
+      (let ((isf (equal (car ptys) "f64")))
+        (a64s-count-bank (cdr ptys) want-f64 (if (eq isf want-f64) (fx+ n 1) n)))))
+
+  ;; Build ascending integer list `[i, hi)`.
+  (def- a64s-iota ((i i64) (hi i64) (acc (list i64))) -> (list i64)
+    (if (fx>= i hi) (reverse acc) (a64s-iota (fx+ i 1) hi (cons i acc))))
+
+  ;; Split a Lean-verified user MIR body into a cached `(t bm nm)` basic-block CFG once per target function label.
+  (def a64-split-user-cfg ((u-mir (list any))) -> any
+    (a64t-split-blks u-mir "" nil (map) (map)))
+
+  ;; Top-level AArch64 symbolic leaf verifier accepting a pre-split cached user MIR CFG `u-cfg` (or `nil` to split on demand).
+  ;; Verifies `<c>` entry, `xa_lf_fast_<c>` vs Lean-verified `xfn_<i>` MIR (including mandatory fixnum tag-0 proof on
+  ;; `i64`/`u32` returns before untagging), AND `xa_lf_slow_<c>` (pure-leaf `rt_leaf_slow_enter` or hybrid trampoline).
+  (def verify-a64-leaf-sym-cfg ((cs str) (flbl str) (ptys (list str)) (rty str) (on-err any)
+                                (c-ir (list any)) (f-ir (list any)) (s-ir (list any))
+                                (u-mir (list any)) (u-cfg any)) -> any
+    (let* ((fast-nm (cat "xa_lf_fast_" cs)) (slow-nm (cat "xa_lf_slow_" cs))
+           (init (a64s-init-cabi-loop ptys 0 0 0 (map) (map) (map) nil)))
+      (if (not (car init)) init
+        (let* ((grm0 (nth 1 init)) (frm0 (nth 2 init)) (stkm0 (nth 3 init)) (i64s (nth 4 init))
+               (ng (a64s-count-bank ptys nil 0)) (nf (a64s-count-bank ptys t 0))
+               (w-rs (a64s-iota 0 (if (fx> ng 8) 8 ng) nil))
+               (w-fs (a64s-iota 0 (if (fx> nf 8) 8 nf) nil))
+               (ent-r (a64s-exec-entry c-ir slow-nm grm0 frm0 grm0 frm0 w-rs w-fs stkm0 nil nil (map) i64s)))
+          (if (not (car ent-r)) ent-r
+            (let* ((grm1 (nth 1 ent-r)) (frm1 (nth 2 ent-r)) (fix-m (nth 3 ent-r))
+                   (fsp (a64t-split-blks (cons (list 'lbl "__fent") f-ir) "" nil (map) (map))))
+              (if (not (car fsp)) fsp
+                (let* ((fbm (nth 1 fsp)) (fnm (nth 2 fsp))
+                       (f-ent-ins (get fbm "__fent"))
+                       ;; Delete synthetic entry key from branch-target map so branches resolve strictly to genuine physical labels inside `f-ir`.
+                       (fbm-real (del fbm "__fent"))
+                       (fast-r (a64s-exec-fast f-ent-ins fbm-real fnm "__fent" grm1 frm1 stkm0 nil fix-m nil rty 16)))
+                  (if (not (car fast-r)) fast-r
+                    (let* ((fast-x0 (nth 1 fast-r)) (fast-d0 (nth 2 fast-r))
+                           (u-init (a64s-init-user-loop ptys 0 (map) (map)))
+                           (usp (if (pairp u-cfg) u-cfg (a64-split-user-cfg u-mir))))
+                      (cond
+                        ((not (car u-init)) u-init)
+                        ((not (car usp)) usp)
+                        ((not (has (nth 1 usp) flbl)) (cons nil (cat "missing Lean-verified user MIR entry " flbl)))
+                        (t (let* ((ubm (nth 1 usp)) (unm (nth 2 usp))
+                                  (user-r (a64s-exec-user (get ubm flbl) ubm unm flbl (nth 1 u-init) (nth 2 u-init) nil fix-m 400)))
+                             (if (not (car user-r)) user-r
+                               (let* ((user-x0 (cdr user-r))
+                                      (eq-ck (cond
+                                               ((equal rty "f64")
+                                                (let ((ub (a64s-unbox-f64 user-x0)))
+                                                  (cond ((not (car ub)) ub)
+                                                        ((equal fast-d0 (cdr ub)) (cons t "ok"))
+                                                        (t (cons nil (cat "AArch64 leaf fast clone f64 result mismatch: fast d0="
+                                                                          (format-sexp fast-d0) " vs user=" (format-sexp (cdr ub))))))))
+                                               ((equal rty "u32")
+                                                (let ((want (a64s-sar user-x0 3 fix-m)))
+                                                  (cond ((not (fx= (a64s-res8 user-x0) 0))
+                                                         (cons nil (cat "AArch64 leaf Lean-verified user u32 result not provably a fixnum: " (format-sexp user-x0))))
+                                                        ((a64s-bad-p want) (cons nil "AArch64 symbolic expression exceeded size budget"))
+                                                        ((and (equal fast-x0 want) (a64s-u32-ok-p fast-x0)) (cons t "ok"))
+                                                        (t (cons nil (cat "AArch64 leaf fast clone u32 result mismatch or unproven range: fast x0="
+                                                                          (format-sexp fast-x0) " vs user=" (format-sexp want)))))))
+                                               ((equal rty "i64")
+                                                (let ((want (a64s-sar user-x0 3 fix-m)))
+                                                  (cond ((not (fx= (a64s-res8 user-x0) 0))
+                                                         (cons nil (cat "AArch64 leaf Lean-verified user i64 result not provably a fixnum: " (format-sexp user-x0))))
+                                                        ((a64s-bad-p want) (cons nil "AArch64 symbolic expression exceeded size budget"))
+                                                        ((equal fast-x0 want) (cons t "ok"))
+                                                        (t (cons nil (cat "AArch64 leaf fast clone i64 result mismatch: fast x0="
+                                                                          (format-sexp fast-x0) " vs user=" (format-sexp want)))))))
+                                               (t (cons nil (cat "unsupported AArch64 symbolic leaf return type: " rty))))))
+                                 (cond
+                                   ((not (car eq-ck)) eq-ck)
+                                   ((a64-pure-leaf-slow-p s-ir)
+                                    (let ((ssp (a64t-split-blks s-ir "" nil (map) (map))))
+                                      (cond
+                                        ((and (equal rty "f64") (not (= on-err 0)))
+                                         (cons nil "AArch64 pure-leaf slow path requires exact :on-error 0 for f64 return"))
+                                        ((not (car ssp)) ssp)
+                                        ((not (has (nth 1 ssp) slow-nm)) (cons nil (cat "missing AArch64 pure-leaf slow entry " slow-nm)))
+                                        (t (a64s-pure-slow-dfs
+                                             (list (list slow-nm (get (nth 1 ssp) slow-nm) (list 0 grm0 frm0 nil (map) nil nil nil nil)))
+                                             (nth 1 ssp) (nth 2 ssp) fast-nm rty (a64a-s64 on-err) i64s stkm0 grm1 frm1 w-rs w-fs nil 400)))))
+                                   (t (a64-check-tramp-cfg s-ir slow-nm flbl ptys rty on-err))))))))))))))))))
+
+  ;; Convenience wrapper around `verify-a64-leaf-sym-cfg` splitting `u-mir` on demand.
+  (def verify-a64-leaf-sym ((cs str) (flbl str) (ptys (list str)) (rty str) (on-err any)
+                            (c-ir (list any)) (f-ir (list any)) (s-ir (list any)) (u-mir (list any))) -> any
+    (verify-a64-leaf-sym-cfg cs flbl ptys rty on-err c-ir f-ir s-ir u-mir nil)))

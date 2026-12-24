@@ -314,7 +314,7 @@
          (_cr7tvc (if (not (fx= (at rr7tvc 0) 0)) (print "[KILL R7-C1-rv] run_verify.aln --audit-lean-file rejected TvCert.lean Char-literal bypass") (error "R7-C1 run_verify escaped")))
          ;; Panel C R7-M1 & Panel A R7-L2: multiline `(import\n  ...)` and same-line 2nd `(import ...)` rejected by `--check-tcb-closure --strict`!
          (tcb-chk-r (sh/exec-cmd (list alien-tv "--check-tcb-closure" "--strict") ""))
-         (_ctcbok (if (fx= (at tcb-chk-r 0) 0) (print "[POS R7-TCB] stock --check-tcb-closure --strict verified exact 31-file closure") (error "stock TCB closure failed")))
+         (_ctcbok (if (fx= (at tcb-chk-r 0) 0) (print "[POS R7-TCB] stock --check-tcb-closure --strict verified exact 32-file closure") (error "stock TCB closure failed")))
          ;; M30a-sorry: forged sorry rejected by run_verify.aln!
          (m30a-sr (sh/path-join td "TvCert.lean"))
          (_wsr (write-file m30a-sr "import TvSemantics\ntheorem tv_cert_main : True := by sorry\n#print axioms tv_cert_main\n"))
@@ -474,14 +474,22 @@
          (_cps2 (sh/exec-cmd (list "cp" (sh/path-join root "tools/tv/tv_elf_obj_bind.aln") (sh/path-join cv-d "tv_elf_obj_bind.aln")) ""))
          (_cps2b (sh/exec-cmd (list "cp" (sh/path-join root "tools/tv/tv_elf_obj_arch.aln") (sh/path-join cv-d "tv_elf_obj_arch.aln")) ""))
          (_cps2c (sh/exec-cmd (list "cp" (sh/path-join root "tools/tv/tv_elf_obj_abi.aln") (sh/path-join cv-d "tv_elf_obj_abi.aln")) ""))
+         (_cps2d (sh/exec-cmd (list "cp" (sh/path-join root "tools/tv/tv_elf_obj_a64_abi.aln") (sh/path-join cv-d "tv_elf_obj_a64_abi.aln")) ""))
          (_cps3 (sh/exec-cmd (list "cp" (sh/path-join root "tools/tv/tv_native_bind.aln") (sh/path-join cv-d "tv_native_bind.aln")) ""))
          (cv-test (sh/path-join cv-d "run_r7_conv.aln"))
          (_wct (write-file cv-test
            (cat "(import tv_snap_conv :as sc)\n"
                 "(import sh :as sh)\n"
+                "(import str :as s)\n"
                 "(def- must-reject-conv ((lbl str) (r any)) -> nil (!io)\n"
                 "  (if (not (car r)) (print (cat \"[KILL \" lbl \"] converter rejected: \" (cdr r)))\n"
                 "    (error (cat lbl \" unexpectedly accepted by converter!\"))))\n"
+                "(def- must-reject-conv-sub ((lbl str) (r any) (want str)) -> nil (!io)\n"
+                "  (if (and (not (car r)) (s/contains (cdr r) want)) (print (cat \"[KILL \" lbl \"] converter rejected: \" (cdr r)))\n"
+                "    (error (cat lbl \" expected reject containing '\" want \"', got: \" (format-sexp r)))))\n"
+                "(def- must-accept-conv ((lbl str) (r any)) -> nil (!io)\n"
+                "  (if (car r) (print (cat \"[POS \" lbl \"] converter accepted cleanly\"))\n"
+                "    (error (cat lbl \" unexpectedly rejected by converter: \" (cdr r)))))\n"
                 "(def- must-reject-lean ((lbl str) (r any) (p str) (lean str) (od str)) -> nil (!io !fs !exec !try)\n"
                 "  (if (not (car r)) (print (cat \"[KILL \" lbl \"] converter rejected: \" (cdr r)))\n"
                 "    (progn (write-file p (cdr r))\n"
@@ -511,6 +519,11 @@
                 "         (r-h3x (sc/emit-native-lean-cert \"x86-64\" air-call air-call m2 '(xa-mir-dump 0 0 0 ((\"xfn_0\" 1 0 0 ((0 \"xfn_0\") (1 0 7) (21))) (\"xfn_1\" 1 0 0 ((0 \"xfn_1\") (9 \"xfn_0\") (21))))) \"h\" \"l\" \"a\"))\n"
                 "         ;; R7-PB-H3b: AArch64 misaligned bl (sp-off = -8)\n"
                 "         (r-h3a (sc/emit-native-lean-cert \"aarch64\" air-call air-call m2 '(xa-air-a64-mir-dump 0 0 0 ((\"xfn_0\" 1 0 0 ((lbl \"xfn_0\") (ret))) (\"xfn_1\" 1 0 0 ((lbl \"xfn_1\") (stp-pre 29 30 31 -2) (add-i 31 31 8) (bl \"xfn_0\") (sub-i 31 31 8) (ldp-post 29 30 31 2) (ret))))) \"h\" \"l\" \"a\"))\n"
+                "         ;; R8-PB-M1: recognized runtime trap call alignment (aligned positive + misaligned negative on BOTH x86-64 & AArch64)\n"
+                "         (r-tx-ok (sc/emit-native-lean-cert \"x86-64\" air-id air-id m1 '(xa-mir-dump 0 0 0 ((\"xfn_1\" 1 0 0 ((0 \"xfn_1\") (12 4 8) (9 \"rt_err_type\"))))) \"h\" \"l\" \"a\"))\n"
+                "         (r-tx-bad (sc/emit-native-lean-cert \"x86-64\" air-id air-id m1 '(xa-mir-dump 0 0 0 ((\"xfn_1\" 1 0 0 ((0 \"xfn_1\") (9 \"rt_err_type\"))))) \"h\" \"l\" \"a\"))\n"
+                "         (r-ta-ok (sc/emit-native-lean-cert \"aarch64\" air-id air-id m1 '(xa-air-a64-mir-dump 0 0 0 ((\"xfn_1\" 1 0 0 ((lbl \"xfn_1\") (stp-pre 29 30 31 -2) (bl \"rt_err_type\"))))) \"h\" \"l\" \"a\"))\n"
+                "         (r-ta-bad (sc/emit-native-lean-cert \"aarch64\" air-id air-id m1 '(xa-air-a64-mir-dump 0 0 0 ((\"xfn_1\" 1 0 0 ((lbl \"xfn_1\") (stp-pre 29 30 31 -2) (add-i 31 31 8) (bl \"rt_err_type\"))))) \"h\" \"l\" \"a\"))\n"
                 "         ;; R7-PA-L1 / R7-PB-L1: duplicate label, non-label entry, unterminated stream\n"
                 "         (r-dup (sc/emit-native-lean-cert \"aarch64\" air-id air-id m1 '(xa-air-a64-mir-dump 0 0 0 ((\"xfn_1\" 1 0 0 ((lbl \"xfn_1\") (b \"L1\") (lbl \"L1\") (ret) (lbl \"L1\") (ret))))) \"h\" \"l\" \"a\"))\n"
                 "         (r-nlb (sc/emit-native-lean-cert \"x86-64\" air-id air-id m1 '(xa-mir-dump 0 0 0 ((\"xfn_1\" 1 0 0 ((1 0 7) (21))))) \"h\" \"l\" \"a\"))\n"
@@ -523,6 +536,10 @@
                 "    (must-reject-lean \"R7-PA-C1c-a64-stk-x16\" r-c1a (cat td \"/c1a.lean\") lean od)\n"
                 "    (must-reject-conv \"R7-PB-H3a-x64-call-align\" r-h3x)\n"
                 "    (must-reject-conv \"R7-PB-H3b-a64-bl-align\" r-h3a)\n"
+                "    (must-accept-conv \"R8-PB-M1-x64-trap-aligned\" r-tx-ok)\n"
+                "    (must-reject-conv-sub \"R8-PB-M1-x64-trap-misalign\" r-tx-bad \"misaligned x64 stack at call to rt_err_type\")\n"
+                "    (must-accept-conv \"R8-PB-M1-a64-trap-aligned\" r-ta-ok)\n"
+                "    (must-reject-conv-sub \"R8-PB-M1-a64-trap-misalign\" r-ta-bad \"misaligned a64 SP at bl to rt_err_type\")\n"
                 "    (must-reject-conv \"R7-PA-L1-dup-lbl\" r-dup)\n"
                 "    (must-reject-conv \"R7-PB-L1-nonlbl-entry\" r-nlb)\n"
                 "    (must-reject-conv \"R7-PA-L1-unterminated\" r-unt)\n"
@@ -761,6 +778,7 @@
          (_cps2 (write-file (sh/path-join r9d "tv_elf_obj_bind.aln") (read-file (sh/path-join root "tools/tv/tv_elf_obj_bind.aln"))))
          (_cps2b (write-file (sh/path-join r9d "tv_elf_obj_arch.aln") (read-file (sh/path-join root "tools/tv/tv_elf_obj_arch.aln"))))
          (_cps2c (write-file (sh/path-join r9d "tv_elf_obj_abi.aln") (read-file (sh/path-join root "tools/tv/tv_elf_obj_abi.aln"))))
+         (_cps2d (write-file (sh/path-join r9d "tv_elf_obj_a64_abi.aln") (read-file (sh/path-join root "tools/tv/tv_elf_obj_a64_abi.aln"))))
          (_cps3 (write-file (sh/path-join r9d "tv_native_bind.aln") (read-file (sh/path-join root "tools/tv/tv_native_bind.aln"))))
          (pop-p (sh/path-join r9d "r9_pop_underflow.aln"))
          (_wpop (write-file pop-p
@@ -1072,6 +1090,7 @@
          (_cps2 (write-file (sh/path-join cd "tv_elf_obj_bind.aln") (read-file (sh/path-join root "tools/tv/tv_elf_obj_bind.aln"))))
          (_cps2b (write-file (sh/path-join cd "tv_elf_obj_arch.aln") (read-file (sh/path-join root "tools/tv/tv_elf_obj_arch.aln"))))
          (_cps2c (write-file (sh/path-join cd "tv_elf_obj_abi.aln") (read-file (sh/path-join root "tools/tv/tv_elf_obj_abi.aln"))))
+         (_cps2d (write-file (sh/path-join cd "tv_elf_obj_a64_abi.aln") (read-file (sh/path-join root "tools/tv/tv_elf_obj_a64_abi.aln"))))
          (_cps3 (write-file (sh/path-join cd "tv_native_bind.aln") (read-file (sh/path-join root "tools/tv/tv_native_bind.aln"))))
          (cv-p (sh/path-join cd "check_conv_snd.aln"))
          (_wcv (write-file cv-p
@@ -1097,8 +1116,8 @@
                       "    (write-file (cat cd \"/ok40.lean\") (cdr r40)) (write-file (cat cd \"/ok44.lean\") (cdr r44))\n"
                       "    (let* ((sx (cdr rfpx)) (ix (s/index-of sx \"theorem tv_stage1_ok\"))\n"
                       "           (sa (cdr rfpa)) (ia (s/index-of sa \"theorem tv_stage1_ok\")))\n"
-                      "      (write-file (cat cd \"/fpx.lean\") (cat (sub sx 0 ix) \"theorem fp_x64_clob : (match tv_mir_fn_0.blks with | b :: _ => symExecMirTree x64Abi tv_mir_fn_0 [] 32 (initMirEntrySymMap tv_mir_fn_0.savedCalleeRegs tv_mir_fn_0.paramRegs) .empty none [] 0 b.insts b.term | [] => some (.ret [])) = none := by decide\\n\"))\n"
-                      "      (write-file (cat cd \"/fpa.lean\") (cat (sub sa 0 ia) \"theorem fp_a64_clob : (match tv_mir_fn_0.blks with | b :: _ => symExecMirTree a64Abi tv_mir_fn_0 [] 32 (initMirEntrySymMap tv_mir_fn_0.savedCalleeRegs tv_mir_fn_0.paramRegs) .empty none [] 0 b.insts b.term | [] => some (.ret [])) = none := by decide\\n\")))\n"
+                      "      (write-file (cat cd \"/fpx.lean\") (cat (sub sx 0 ix) \"theorem fp_x64_clob : (match tv_mir_fn_0.blks with | b :: _ => symExecMirTree x64Abi tv_mir_fn_0 [] 32 (initMirEntrySymMap tv_mir_fn_0.savedCalleeRegs tv_mir_fn_0.paramRegs) .empty none [] 0 none b.insts b.term | [] => some (.ret [])) = none := by decide\\n\"))\n"
+                      "      (write-file (cat cd \"/fpa.lean\") (cat (sub sa 0 ia) \"theorem fp_a64_clob : (match tv_mir_fn_0.blks with | b :: _ => symExecMirTree a64Abi tv_mir_fn_0 [] 32 (initMirEntrySymMap tv_mir_fn_0.savedCalleeRegs tv_mir_fn_0.paramRegs) .empty none [] 0 none b.insts b.term | [] => some (.ret [])) = none := by decide\\n\")))\n"
                       "    (if (not (and (fx= (at (sh/exec-cmd (list \"/usr/bin/env\" (cat \"LEAN_PATH=\" od) lean \"-DwarningAsError=true\" (cat cd \"/ok40.lean\")) \"\") 0) 0)\n"
                       "                  (fx= (at (sh/exec-cmd (list \"/usr/bin/env\" (cat \"LEAN_PATH=\" od) lean \"-DwarningAsError=true\" (cat cd \"/ok44.lean\")) \"\") 0) 0)))\n"
                       "      (error \"real 5-elem op 40/44 failed Lean\") (print \"[POS op40/op44] real 5-elem x86-64 op 40 (scale=1) & op 44 (scale=8) certified\"))\n"
@@ -1493,6 +1512,7 @@
          (_cps2 (sh/exec-cmd (list "cp" (sh/path-join root "tools/tv/tv_elf_obj_bind.aln") (sh/path-join gd "tv_elf_obj_bind.aln")) ""))
          (_cps2b (sh/exec-cmd (list "cp" (sh/path-join root "tools/tv/tv_elf_obj_arch.aln") (sh/path-join gd "tv_elf_obj_arch.aln")) ""))
          (_cps2c (sh/exec-cmd (list "cp" (sh/path-join root "tools/tv/tv_elf_obj_abi.aln") (sh/path-join gd "tv_elf_obj_abi.aln")) ""))
+         (_cps2d (sh/exec-cmd (list "cp" (sh/path-join root "tools/tv/tv_elf_obj_a64_abi.aln") (sh/path-join gd "tv_elf_obj_a64_abi.aln")) ""))
          (_cps3 (sh/exec-cmd (list "cp" (sh/path-join root "tools/tv/tv_native_bind.aln") (sh/path-join gd "tv_native_bind.aln")) ""))
          (cv-p (sh/path-join gd "gap_conv_neg.aln"))
          (_wcv (write-file cv-p

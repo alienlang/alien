@@ -619,7 +619,7 @@ Every detail below defines what a Lean 4 theorem over extracted Alien code **doe
 
 ### Complete Lean 4 Verification Inventory
 
-Across `bench/verify/**/*.lean` (excluding negative refutation fixtures `*_neg_*.lean`), **408** Lean 4 proof files prove **15,209 public / 21,819 total deduplicated theorems** with **`0 sorry`** and **`0 axiom`** (shared `alien-lean` prelude theorems live once in [`bench/verify/AlienPrelude.lean`](../bench/verify/AlienPrelude.lean); totals include private helpers).
+Across `bench/verify/**/*.lean` (excluding negative refutation fixtures `*_neg_*.lean`), **408** Lean 4 proof files prove **15,210 public / 21,825 total deduplicated theorems** with **`0 sorry`** and **`0 axiom`** (shared `alien-lean` prelude theorems live once in [`bench/verify/AlienPrelude.lean`](../bench/verify/AlienPrelude.lean); totals include private helpers).
 
 `make check-lean-extraction` runs the fast zero-Lean parallel extraction-drift gate
 ([`bench/verify/check-lean-extraction.aln`](../bench/verify/check-lean-extraction.aln), `~5-10 s` across 139
@@ -1229,11 +1229,12 @@ promotion into `.github/workflows/multi-target.yml`).
 - **Translation Validation (`--verify-compile`, [`bench/verify/tv/`](../bench/verify/tv/)):**
   - **Directory / Files:** [`bench/verify/tv/`](../bench/verify/tv/) (`TvSemantics`, `TvStage1`, `TvStage2`, `TvWasmDecode`, `TvStage3Wasm`, `TvElfObj`, `TvCompose`, `TvMutantsNeg`)
   - **Files:** 8
-  - **Public Theorems:** 178
-  - **Total Theorems:** 495
+  - **Public Theorems:** 179
+  - **Total Theorems:** 501
   - **Make Target / Notes:** `make verify-tv` (also run by `make verify` and `make check`; Init-only Lean
     4.36.0 unconditional cutpoint `SymTree` soundness kernel for per-compile `--verify-compile` Translation
-    Validation across AIR-H -> AIR-L -> x86-64/AArch64 MIR, AIR-L -> exact Wasm32 `ByteTree` with full
+    Validation across AIR-H -> AIR-L -> x86-64/AArch64 MIR (including wide-arity `tcParamCount` TC extra-arg
+    parameter loads `.loadTcParam` / `.clearTcArgc`), AIR-L -> exact Wasm32 `ByteTree` with full
     linear-time operand-stack type validation, `i64.{clz,ctz,popcnt}`, strict O(|tree|)
     `foldPureBranchTreeWasm` via pure O(1) constructor-swap `normCondPol`/`normSelectPol`, cached
     once-per-module `init`/`reset`/`restore` helper verification (`collectVerifiedFnsBy`), guard- and
@@ -1245,12 +1246,12 @@ promotion into `.github/workflows/multi-target.yml`).
     commitment (`TvElfObj` with strict O(B) build / O(|q|) lookup bitwise UTF-8 `StrTrie` + AIR/MIR
     arity-bound & manifest-pinned `ExportAbiSig` / `requireFullExportSigs` emitted in `--lib --out-obj`
     certs + `ObjProfile.freestandingLeaf`/`STV_HIDDEN` Lean library policy + `MirRefinesAirH_ElfCommitted` /
-    `source_to_mir_elf_committed_sound`) with 31-file TCB-owned x86-64/AArch64 binary binders
-    (`tv_elf_obj_{bind,arch,abi}.aln`), typed-vector `h.check`/`h.is` subtags, `l.clz`, hardware-exact x86-64
-    sign-flag `sfSet`/`sfClr`, O(n) multi-branch `cond` folding, and 33 universal/boundary/ABI/visibility/guard
-    mutant impossibility proofs; `0 sorry`, `0 native_decide`, 178/178 `#print axioms` audited; see
-    [Translation Validation](translation-validation.md) and
-    [Translation Validation Design](designs/compiler/alien-tv-design.md))
+    `source_to_mir_elf_committed_sound`) with 32-file TCB-owned x86-64/AArch64 binary binders
+    (`tv_elf_obj_{bind,arch,abi,a64_abi}.aln`), typed-vector `h.check`/`h.is` subtags, `l.clz`,
+    hardware-exact x86-64 sign-flag `sfSet`/`sfClr`, O(n) multi-branch `cond` folding, and 34
+    universal/boundary/ABI/visibility/guard/TC-param mutant impossibility proofs; `0 sorry`, `0
+    native_decide`, 179/179 `#print axioms` audited; see [Translation Validation](translation-validation.md)
+    and [Translation Validation Design](designs/compiler/alien-tv-design.md))
 - **Alien TV Stage-3 x86-64 Subset Semantics, Packed ELF64 Bridge & Rideau-Leroy / CFG Validators (`bench/verify/tv/`):**
   - **Directory / Files:** [`bench/verify/tv/`](../bench/verify/tv/) (`x86/X64Syntax`, `x86/X64Decode`, `x86/X64Encode`, `x86/X64Sem`, `x86/X64Elf`, `x86/X64Mir`, `x86/X64Bridge`, `x86/X64MutantsNeg`, `TvCheckAlloc`, `TvCheckAllocNeg`, `TvCheckReshape`, `TvCheckReshapeNeg`)
   - **Files:** 12
@@ -3664,8 +3665,8 @@ promotion into `.github/workflows/multi-target.yml`).
 - **Total:**
   - **Directory / Files:** `bench/verify/**/*.lean`
   - **Files:** **408**
-  - **Public Theorems:** **15,209**
-  - **Total Theorems:** **21,819**
+  - **Public Theorems:** **15,210**
+  - **Total Theorems:** **21,825**
   - **Make Target / Notes:** **`0 sorry`, `0 axiom`**
 
 **Additional AlienWeb safety proofs:**

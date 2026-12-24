@@ -281,6 +281,7 @@
 (def- pinned-tcb-files () -> (list str)
   (list "tools/tv/alien_tv_driver.aln" "tools/tv/tv_snap_conv.aln" "tools/tv/tv_native_bind.aln"
         "tools/tv/tv_elf_obj_bind.aln" "tools/tv/tv_elf_obj_arch.aln" "tools/tv/tv_elf_obj_abi.aln"
+        "tools/tv/tv_elf_obj_a64_abi.aln"
         "tools/tv/tv_wasm_validate.aln"
         "tools/tv/tv_witness_s1.aln" "tools/tv/tv_witness_s2.aln" "tools/tv/tv_witness_s3.aln"
         "bench/verify/run_verify.aln" "bench/verify/opt_law_obligations.aln" "bench/verify/rv_pins.aln"

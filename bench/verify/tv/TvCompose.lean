@@ -207,7 +207,7 @@ theorem MirRefinesAirH_ElfCommitted.export_abi
     sig.ValidFor spec.eMachine spec.profile ∧
     ∃ ce ∈ spec.certifiedExports, ce.cSym = sig.cSym ∧
       (∃ fH ∈ srcMod.funcs, fH.name = ce.airFn ∧ fH.params.length = sig.params.length) ∧
-      (∃ fM ∈ mirMod.funcs, fM.name = ce.airFn ∧ fM.paramRegs.length = sig.params.length) ∧
+      (∃ fM ∈ mirMod.funcs, fM.name = ce.airFn ∧ fM.arity = sig.params.length) ∧
       ∀ ast args tgtObs,
         ¬ AirBehavAt ast srcMod ce.airFn args (.fin .ub) →
         MirBehavAt ast abi mirMod ce.airFn args tgtObs →

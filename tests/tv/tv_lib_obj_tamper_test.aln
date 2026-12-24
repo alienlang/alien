@@ -715,7 +715,7 @@
        "             (must-rej \"E6_x64_missing_hybrid_mir_sym\" r6 \"required verified MIR function missing from .symtab: xfn_12\")\n"
        "             (must-rej \"E7a_x64_wrapper_arg_clobber\" r7a \"clobbers argument register rdi\")\n"
        "             (must-rej \"E7b_a64_wrapper_ret_clobber\" r7b \"clobbers return register x0\")\n"
-       "             (must-rej \"E8_a64_raw61_const_scale\" r8 \"AArch64 leaf fast clone mismatch\")\n"
+       "             (must-rej \"E8_a64_raw61_const_scale\" r8 \"AArch64 leaf fast clone i64 result mismatch\")\n"
        "             (must-rej \"E9_x64_tmpl_xstr_retarget\" r9 \"template reloc mismatch\")\n"
        "             (must-rej \"E10_x64_epilogue_rax_clobber\" r10 \"clobbers return register rax\")\n"
        "             (must-rej \"E11_a64_epilogue_ldp_x0_clobber\" r11 \"clobbers return register x0\")\n"
@@ -995,6 +995,7 @@
                  (list "cp" (sh/path-join root "tools/tv/tv_elf_obj_bind.aln")
                        (sh/path-join root "tools/tv/tv_elf_obj_arch.aln")
                        (sh/path-join root "tools/tv/tv_elf_obj_abi.aln")
+                       (sh/path-join root "tools/tv/tv_elf_obj_a64_abi.aln")
                        (sh/path-join root "tools/tv/tv_native_bind.aln") ed)))
          (drv (sh/path-join ed "run_exploits.aln"))
          (_wd (write-file drv (cat (recert-exploit-prelude) (recert-exploit-r6-fn) (recert-exploit-r5-fn) (recert-exploit-body root sx sa ed))))
