@@ -2021,15 +2021,15 @@
       (t (let ((po (xa-air-rt-emit1 "po_" "i64" "l.shl" (list idx (xa-air-iop (if (= scale 4) 2 3))) st1)))
            (xa-air-rt-s-addr ptr (car (car po)) 0 (cdr po)))))))
 
-;; Checked non-null 16-byte vector address on a Typed Alien-S `(ptr u8|f32)` parameter.
+;; Checked non-null 16-byte vector address on a Typed Alien-S `(ptr u8|f32|f64)` parameter.
 (def- xa-air-rt-s-ptr-v128-addr (scale ptr base idx st)
-  (let* ((max-idx (if (= scale 4) 2305843009213693948 9223372036854775791))
+  (let* ((max-idx (cond ((= scale 8) 1152921504606846974) ((= scale 4) 2305843009213693948) (t 9223372036854775791)))
          (st1 (xa-air-rt-s-guarded (list (list "l.eq" base (xa-air-iop 0)) (list "l.ugt" idx (xa-air-iop max-idx))) st)))
     (cond
       ((= scale 1) (xa-air-rt-s-addr ptr idx 0 st1))
       ((eq (xa-air-v-op-tag idx) 'imm-i)
-       (xa-air-rt-s-addr ptr (xa-air-iop (* (xa-air-v-op-arg1 idx) 4)) 0 st1))
-      (t (let ((po (xa-air-rt-emit1 "po_" "i64" "l.shl" (list idx (xa-air-iop 2)) st1)))
+       (xa-air-rt-s-addr ptr (xa-air-iop (* (xa-air-v-op-arg1 idx) scale)) 0 st1))
+      (t (let ((po (xa-air-rt-emit1 "po_" "i64" "l.shl" (list idx (xa-air-iop (if (= scale 8) 3 2))) st1)))
            (xa-air-rt-s-addr ptr (car (car po)) 0 (cdr po)))))))
 
 ;; Checked scalar `f32`/`f64` load and store helpers for Typed Alien-S slices and pointers.
@@ -2050,10 +2050,10 @@
 
 ;; Checked 16-byte `v128` load and store helpers for Typed Alien-S slices and pointers.
 (def xa-air-rt-s-load-v128 (vty scale mode ptr len idx st)
-  (let ((ad (xa-air-rt-s-slice-scaled-addr scale (if (= scale 4) 4 16) mode ptr len idx st)))
+  (let ((ad (xa-air-rt-s-slice-scaled-addr scale (cond ((= scale 8) 2) ((= scale 4) 4) (t 16)) mode ptr len idx st)))
     (xa-air-rt-emit1 "vl_" vty "v.load" (list (xa-air-top vty) (car (car ad)) (cdr (car ad))) (cdr ad))))
 (def xa-air-rt-s-put-v128 (vty scale mode ptr len idx val st)
-  (let ((ad (xa-air-rt-s-slice-scaled-addr scale (if (= scale 4) 4 16) mode ptr len idx st)))
+  (let ((ad (xa-air-rt-s-slice-scaled-addr scale (cond ((= scale 8) 2) ((= scale 4) 4) (t 16)) mode ptr len idx st)))
     (xa-air-rt-emit0 "v.store" (list (xa-air-top vty) (car (car ad)) (cdr (car ad)) val) (cdr ad))))
 (def xa-air-rt-s-ptr-load-v128 (vty scale ptr base idx st)
   (let ((ad (xa-air-rt-s-ptr-v128-addr scale ptr base idx st)))

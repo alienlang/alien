@@ -2789,9 +2789,8 @@
                          "call.rt (sym relay)" "tailcall.rt (str \"rt_other\")" "call.rt (str \"rt_other\")")
          '(live dead size outside))))
 
-;;; The verifier accepts a stray block operand in two places: as a surplus operand of `v.broadcast`, and in a direct
-;;; call or tailcall whose target is not in the module. It then checks that edge like any other, so the block
-;;; parameter must keep the type of the operand.
+;;; A call or tailcall whose target is outside the module can pass a block operand. The verifier checks that
+;;; edge like any other, so the block parameter must keep the type of the operand. Splats have no such edge.
 
 ;; Narrow the join `p` unless `inst`, or the exit of the other branch, also passes it an f64 literal.
 (def- xa-air-nf-st-blk-use (inst exit narrow)
@@ -2810,7 +2809,6 @@
        (xa-air-nf-st-blk-use "(= (b (v f32 4)) (v.broadcast (type (v f32 4)) x))" "(ret x)" t)
        (xa-air-nf-st-blk-use "(= (v f64) (call (sym absent) (f 1.0)))" "(ret x)" t)
        (xa-air-nf-st-blk-use "" "(tailcall (sym absent) (f 1.0))" t)
-       (xa-air-nf-st-blk-use "(= (b (v f32 4)) (v.broadcast x (blk j (f 1.0))))" "(ret x)" nil)
        (xa-air-nf-st-blk-use "(= (v f64) (call (sym absent) (blk j (f 1.0))))" "(ret x)" nil)
        (xa-air-nf-st-blk-use "(= (v f64) (call.u (str \"absent\") (blk j (f 1.0))))" "(ret x)" nil)
        (xa-air-nf-st-blk-use "" "(tailcall (sym absent) (blk j (f 1.0)))" nil)

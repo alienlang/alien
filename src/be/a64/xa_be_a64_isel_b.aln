@@ -1757,9 +1757,11 @@
 
 ;; Lower `v.*` portable SIMD AIR-L opcodes via O(1) third-byte dispatch.
 (def- xa-be-a64-lower-inst-op-v (st opstr args data-map loc-map vmap fr valtbl d0-ty d0-xloc)
-  (if (not (xa-be-a64-v-chk-inst opstr args d0-ty valtbl))
-    st
-    (case (if (fx> (len opstr) 2) (char-code-at opstr 2) 0)
+  (cond
+    ((not (xa-be-a64-v-chk-inst opstr args d0-ty valtbl)) st)
+    ((xa-s3-v128-air-op-p opstr)
+     (xa-s3-v128-a64-emit opstr args d0-xloc d0-ty loc-map vmap fr data-map st))
+    (t (case (if (fx> (len opstr) 2) (char-code-at opstr 2) 0)
       (108 ;; 'l': v.load
        (if (equal opstr "v.load")
          (let* ((has-ty (and (pairp args) (eq (xa-air-v-op-tag (car args)) 'imm-type)))
@@ -1848,7 +1850,7 @@
          (error (cat "Unsupported AIR-L instruction in xa_be_a64: " opstr))))
       (122 ;; 'z': v.zeroupper (no-op on AArch64)
        (if (equal opstr "v.zeroupper") st (error (cat "Unsupported AIR-L instruction in xa_be_a64: " opstr))))
-      (else (error (cat "Unsupported AIR-L instruction in xa_be_a64: " opstr))))))
+      (else (error (cat "Unsupported AIR-L instruction in xa_be_a64: " opstr)))))))
 
 ;; Shared helper for portable NEON binary vector ops (`v.add`..`v.div`).
 (def- xa-be-a64-lower-v-bin (opstr args d0-xloc valtbl loc-map vmap fr data-map st)

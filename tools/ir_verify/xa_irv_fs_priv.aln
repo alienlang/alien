@@ -373,7 +373,7 @@
          (values (cat fn-name "@" (str idx) ": external call rt_prim_oob forbidden in hw-isr (inline traps required)") nil))
         (t (xav-hw-isr-strip-body (cdr xs) fn-name (fx+ idx 1) k (cons ins acc)))))))
 
-;; Strictly validate operand shapes of EVERY MIR opcode `0..446` BEFORE privileged CFG passes run so malformed
+;; Strictly validate operand shapes of EVERY MIR opcode `0..454` BEFORE privileged CFG passes run so malformed
 ;; operands (including unlisted ops like `(285 "bad")` or `(63 "bad")`) ALWAYS return structured `IR-VERIFY FAIL`.
 (def- xav-s3-chk-one-shape (ins (fn-name str) (idx i64) (strict-p bool) (allow-priv bool)) -> (? str)
   (if (not (pairp ins))
@@ -381,8 +381,8 @@
     (let ((op (car ins)) (alen (xav-list-len ins)))
       (cond
         ((fx< alen 1) (cat fn-name "@" (str idx) ": malformed dotted MIR instruction"))
-        ((or (not (fixnump op)) (fx< op 0) (fx> op 446) (fx= op 149) (fx= op 182))
-         (cat fn-name "@" (str idx) ": MIR opcode out of range 0..446: " (str op)))
+        ((or (not (fixnump op)) (fx< op 0) (fx> op 454) (fx= op 149) (fx= op 182))
+         (cat fn-name "@" (str idx) ": MIR opcode out of range 0..454: " (str op)))
         ((or (fx= op 0) (fx= op 7) (fx= op 8) (fx= op 9) (fx= op 47))
          (if (and (fx= alen 2) (xav-lbl-operand-ok-p (xav-i1 ins))) nil
            (cat fn-name "@" (str idx) ": invalid label/jump/call operand in op " (str op))))
@@ -1961,3 +1961,84 @@
                        (vec (map) (map) (map) (map) lo0 ls0 (map) (map) (map)
                             (map) (map) (map) (map) (map) (map) (map) (map) (map) (map) (map)))))
         (if (fx= n 0) nil (xav-fpu-xfer-cfg-loop ivec fprev n lmap fn-name (put (map) 0 st0) (list 0)))))))
+
+;; Lane count of a canonical 16-byte AIR vector type string, or 0 for non-16-byte types.
+(def- xav-air-vec16-lanes (ty) -> i64
+  (cond
+    ((not (stringp ty)) 0)
+    ((equal ty "vec:i8:16") 16)
+    ((equal ty "vec:i16:8") 8)
+    ((or (equal ty "vec:i32:4") (equal ty "vec:f32:4")) 4)
+    ((or (equal ty "vec:i64:2") (equal ty "vec:f64:2")) 2)
+    (t 0)))
+
+;; True when `x` is an exact 2-element proper `(i n)` integer immediate with `0 <= n < hi` (BigInt-safe).
+(def- xav-air-v128-imm-range-p (x (hi i64)) -> bool
+  (and (xav-air-int-imm-p x)
+       (let ((n (nth 1 x))) (and (integerp n) (>= n 0) (< n hi)))))
+
+;; Broadcasts also accept lane-width integer SSA values. Only float literals can narrow from f64 to f32.
+(def- xav-air-lane-scalar-p (x ety (val-ty xai-str-str-map) (broadcast-p bool)) -> bool
+  (let ((ty (xav-air-opnd-ty x val-ty)))
+    (if (xav-air-raw-int-ty-p ety)
+      (or (equal ty "i64") (and broadcast-p (xav-air-var-opnd-p x) (equal ty ety)))
+      (and (xav-air-ty-in-p ety "float")
+           (or (equal ty ety) (and (equal ty "f64") (not (xav-air-var-opnd-p x))))))))
+
+;; Check v128 operations and the shared v.broadcast (splat) instruction, including wider vectors.
+(def xav-air-v128-typing-err ((dsts xai-str-pair-list) (op str) args mty rem d0 (val-ty xai-str-str-map)) -> (? str)
+  (let* ((n (xav-list-len args)) (d1 (and (pairp dsts) (null (cdr dsts))))
+         (t0 (xav-air-opnd-ty (xav-air-nth-opnd args 0) val-ty))
+         (t1 (xav-air-opnd-ty (xav-air-nth-opnd args 1) val-ty)))
+    (cond
+      ((equal op "v.broadcast")
+       (let ((end (if (xav-air-vec-ty-p d0) (string-find d0 ":" 4) -1)))
+         (if (and d1 (fx> end 4) (or (null mty) (equal mty d0)) (pairp rem) (null (cdr rem))
+                  (xav-air-lane-scalar-p (car rem) (sub d0 4 end) val-ty t))
+           nil "v.broadcast expects a matching vector type and lane scalar")))
+      ((equal op "v.bitcast")
+       (let ((a0 (xav-air-nth-opnd args 0))
+             (st (xav-air-opnd-ty (xav-air-nth-opnd rem 0) val-ty)))
+         (if (and d1 (fx= n 2) (pairp a0) (equal (xav-air-id (car a0)) "type")
+                  (pairp (cdr a0)) (null (cdr (cdr a0)))
+                  (stringp mty) (equal d0 mty) (fx> (xav-air-vec16-lanes mty) 0)
+                  (fx= (xav-list-len rem) 1) (fx> (xav-air-vec16-lanes st) 0))
+           nil "v.bitcast expects leading (type vec16), matching vec16 dst, and vec16 src")))
+      ((equal op "v.duplane")
+       (let* ((nl (xav-air-vec16-lanes d0))
+              (k (xav-air-nth-opnd args 1)))
+         (if (and d1 (fx= n 2) (fx>= nl 4) (equal t0 d0) (xav-air-v128-imm-range-p k nl))
+           nil "v.duplane expects matching 8/16/32-bit vec16 src/dst and in-range lane imm")))
+      ((or (equal op "v.unpacklo") (equal op "v.unpackhi"))
+       (if (and d1 (fx= n 2) (fx> (xav-air-vec16-lanes d0) 0) (equal t0 d0) (equal t1 d0))
+         nil (cat op " expects two matching 16-byte vectors and matching dst")))
+      ((equal op "v.swizzle")
+       (if (and d1 (fx= n 2) (equal d0 "vec:i8:16") (equal t0 "vec:i8:16") (equal t1 "vec:i8:16"))
+         nil "v.swizzle expects two (vec i8 16) operands and (vec i8 16) dst"))
+      ((equal op "v.pack.s16")
+       (if (and d1 (fx= n 2) (equal d0 "vec:i16:8") (equal t0 "vec:i32:4") (equal t1 "vec:i32:4"))
+         nil "v.pack.s16 expects two (vec i32 4) operands and (vec i16 8) dst"))
+      ((equal op "v.pack.u8")
+       (if (and d1 (fx= n 2) (equal d0 "vec:i8:16") (equal t0 "vec:i16:8") (equal t1 "vec:i16:8"))
+         nil "v.pack.u8 expects two (vec i16 8) operands and (vec i8 16) dst"))
+      ((or (equal op "v.mull.lo") (equal op "v.mull.hi"))
+       (let ((ok32 (and (equal d0 "vec:i32:4") (equal t0 "vec:i16:8") (equal t1 "vec:i16:8")))
+             (ok16 (and (equal d0 "vec:i16:8") (equal t0 "vec:i8:16") (equal t1 "vec:i8:16"))))
+         (if (and d1 (fx= n 2) (or ok32 ok16))
+           nil (cat op " expects (vec i16 8)->(vec i32 4) or (vec i8 16)->(vec i16 8)"))))
+      ((or (equal op "v.umull.lo") (equal op "v.umull.hi"))
+       (if (and d1 (fx= n 2) (equal d0 "vec:i16:8") (equal t0 "vec:i8:16") (equal t1 "vec:i8:16"))
+         nil (cat op " expects two (vec i8 16) operands and (vec i16 8) dst")))
+      ((equal op "v.shuf32")
+       (let ((k (xav-air-nth-opnd args 2)))
+         (if (and d1 (fx= n 3) (equal d0 "vec:f32:4") (equal t0 "vec:f32:4") (equal t1 "vec:f32:4")
+                  (xav-air-v128-imm-range-p k 256))
+           nil "v.shuf32 expects two (vec f32 4) operands, matching dst, and imm8 0..255")))
+      (t
+       (let* ((f32-p (equal d0 "vec:f32:4")) (i32-p (equal d0 "vec:i32:4"))
+              (k (xav-air-nth-opnd args 1))
+              (scalar (xav-air-nth-opnd args 2)))
+         (if (and d1 (fx= n 3) (or f32-p i32-p) (equal t0 d0)
+                  (xav-air-v128-imm-range-p k 4)
+                  (xav-air-lane-scalar-p scalar (if f32-p "f32" "i32") val-ty nil))
+           nil "v.insert expects (vec f32|i32 4), lane imm 0..3, and matching f32|i64 scalar"))))))

@@ -417,7 +417,7 @@
       (xav-gen-cross 357 (list r r (list 0 1 7 31)))
       (xav-gen-cross 358 rrr) (xav-gen-cross 359 rrr)
       (xav-gen-cross 360 (list r r (list 0 1 7 31)))
-      (xav-gen-rr-ops (list 362 363 364 365 371 372 379 380 411 412 413 414 415 416 417 418) rrs)
+      (xav-gen-rr-ops (list 362 363 364 365 371 372 379 380 411 412 413 414 415 416 417 418 447 448 449 450 451 452 453 454) rrs)
       (xav-gen-cross 366 rrr) (xav-gen-cross 367 rrr) (xav-gen-cross 368 rrr) (xav-gen-cross 369 rrr) (xav-gen-cross 370 rrr)
       (xav-gen-sse-mem 373 r bs (list 0 1 -1 127 -128 128 -129))
       (xav-gen-cross 374 rrr) (xav-gen-cross 375 rrr) (xav-gen-cross 376 rrr) (xav-gen-cross 377 rrr) (xav-gen-cross 378 rrr)
@@ -2905,6 +2905,16 @@
 ;; Convert `bid -> state` map `ins` into a vector of length `nb`.
 (def- xav-a64-csp-mir-a8-vec ((ins map) (i i64) (acc list)) -> vec
   (if (fx< i 0) (apply vec acc) (xav-a64-csp-mir-a8-vec ins (fx- i 1) (cons (get-or ins i nil) acc))))
+
+;; Structural equality on MIR `a8` states.
+(def xav-a64-csp-mir-a8-eq-p ((a vec) (b vec)) -> bool
+  (and (fx= (at a 0) (at b 0)) (eq (at a 1) (at b 1)) (eq (at a 2) (at b 2))
+       (fx= (at a 4) (at b 4)) (fx= (at a 5) (at b 5))
+       (fx= (map-len (at a 3)) (map-len (at b 3)))
+       (map-fold (lambda ((ok bool) (k i64) _v) -> bool (and ok (has (at b 3) k))) t (at a 3))
+       (xav-a64-csp-mir-map-eq-p (at a 6) (at b 6))
+       (xav-a64-csp-mir-map-eq-p (at a 7) (at b 7))
+       (xav-a64-csp-mir-map-eq-p (at a 8) (at b 8))))
 
 ;; Monotone worklist fixpoint for pure-MIR `a8`/provenance facts across all CFG edges (nil on budget exhaustion -> fail closed).
 (def- xav-a64-csp-mir-a8-wl ((v vec) (cfg vec) (est vec) (rpfix map) (fvj map) (pend map) (c i64) (ins map) (outs map) (nb i64) (u0 i64) (fuel i64)) -> any

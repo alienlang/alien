@@ -826,6 +826,8 @@
     ;; (v-zip2-d vd vn vm) = ZIP2 Vd.2D (= {Vn.D[1], Vm.D[1]}).
     (v-zip1-s4 (xa-be-a64-dproc2-word 1317025792 a1 a2 a3)) (v-zip2-s4 (xa-be-a64-dproc2-word 1317042176 a1 a2 a3))
     (v-zip2-d (xa-be-a64-dproc2-word 1321236480 a1 a2 a3))
+    (v-zip1-b16 (xa-be-a64-dproc2-word 1308637184 a1 a2 a3)) (v-zip2-b16 (xa-be-a64-dproc2-word 1308653568 a1 a2 a3))
+    (v-zip1-h8 (xa-be-a64-dproc2-word 1312831488 a1 a2 a3)) (v-zip2-h8 (xa-be-a64-dproc2-word 1312847872 a1 a2 a3))
     ;; 64-bit add with carry: (adcs xd xn xm) sets flags, (adc xd xn xm) does not.
     (adcs (xa-be-a64-dproc2-word 3120562176 a1 a2 a3))
     (adc (xa-be-a64-dproc2-word 2583691264 a1 a2 a3))
@@ -838,6 +840,10 @@
     (v-umull-s2 (xa-be-a64-dproc2-word 782286848 a1 a2 a3)) (v-smull-s2 (xa-be-a64-dproc2-word 245415936 a1 a2 a3))
     (v-smull-s4 (xa-be-a64-dproc2-word 241221632 a1 a2 a3)) (v-smull2-s4 (xa-be-a64-dproc2-word 1314963456 a1 a2 a3))
     (v-smull-h8 (xa-be-a64-dproc2-word 237027328 a1 a2 a3)) (v-smull2-h8 (xa-be-a64-dproc2-word 1310769152 a1 a2 a3))
+    (v-umull-h8 (xa-be-a64-dproc2-word 773898240 a1 a2 a3)) (v-umull2-h8 (xa-be-a64-dproc2-word 1847640064 a1 a2 a3))
+    (v-sqxtn-h4 (xa-be-a64-dproc2-word 241256448 a1 a2 0)) (v-sqxtn2-h8 (xa-be-a64-dproc2-word 1314998272 a1 a2 0))
+    (v-sqxtun-b8 (xa-be-a64-dproc2-word 773924864 a1 a2 0)) (v-sqxtun2-b16 (xa-be-a64-dproc2-word 1847666688 a1 a2 0))
+    (v-ins-elt-s (xa-be-a64-dproc2-word (fxor 1845756928 (fxor (fxshl (xa-be-a64-chk-u a3 3 "ins-elt dst") 19) (fxshl (xa-be-a64-chk-u a4 3 "ins-elt src") 13))) a1 a2 0))
     (v-saddlp-s4 (xa-be-a64-dproc2-word 1314924544 a1 a2 0))
     ;; ARMv8.0 binary16 conversions (distinct from the FEAT_FP16 half arithmetic instructions).
     (fcvt-sh (xa-be-a64-dproc2-word 518144000 a1 a2 0))
@@ -2734,11 +2740,11 @@
           fadd-d fsub-d fmul-d fdiv-d fsqrt-d fneg-d fabs-d frintm-d frintp-d frintz-d fmadd-d fmsub-d fcmp-d fcsel-d
           fmov-dd fmov-dx scvtf-dx fmov-di fmov-si
           fadd-s fsub-s fmul-s fdiv-s fsqrt-s fneg-s fabs-s fmadd-s fmsub-s fcmp-s fcsel-s fmov-ss fmov-sx fcvt-ds fcvt-sd fcvt-sh fcvt-hs
-          v-fcvtl-h v-fcvtl2-h v-fcvtn-h v-fcvtn2-h v-ins-b1-8 cnt-8b addv-8b v-mov v-fcvtl v-fcvtl2 v-sxtl v-addp-d v-faddp-d
+          v-fcvtl-h v-fcvtl2-h v-fcvtn-h v-fcvtn2-h v-ins-b1-8 v-ins-elt-s v-sqxtn-h4 v-sqxtn2-h8 v-sqxtun-b8 v-sqxtun2-b16 cnt-8b addv-8b v-mov v-fcvtl v-fcvtl2 v-sxtl v-addp-d v-faddp-d
           v-dup-s v-dup-d v-movi0 v-movi-b16 v-fmov-s4 v-fmov-d2 v-add v-sub v-mul v-mla v-smin v-smax v-umin v-umax v-uqadd v-uqsub v-uabd v-cmeq v-cmgt
           v-fadd v-fsub v-fmul v-fdiv v-fsqrt v-fmla v-fmls v-fcmeq v-fcmgt v-orr v-and v-eor v-bsl v-rev32
           v-sha1c v-sha1p v-sha1m v-sha1su0 v-sha1h v-sha1su1 v-sha256h v-sha256h2 v-sha256su0 v-sha256su1
-          v-smull-h8 v-smull2-h8 v-smull-s4 v-smull2-s4 v-addp-s4 v-saddlp-s4 v-uaddlp-h8 v-uaddlp-s4 v-uaddlp-d2 v-sdot-s4
+          v-smull-h8 v-smull2-h8 v-smull-s4 v-smull2-s4 v-umull-h8 v-umull2-h8 v-zip1-s4 v-zip2-s4 v-zip2-d v-zip1-b16 v-zip2-b16 v-zip1-h8 v-zip2-h8 v-addp-s4 v-saddlp-s4 v-uaddlp-h8 v-uaddlp-s4 v-uaddlp-d2 v-sdot-s4
           v-ushr v-usra v-sshr v-shl v-addv v-sminv v-smaxv v-dup-gpr v-dup-elt) nil)
         (else (let ((d (nth 1 ins))) (or (equal d 29) (equal d 31))))))))
 ;; Rewrite raw callee-saved `x23..x25` restore off `x29` to SP-relative `[sp, #sp_off]` (`0 <= sp_off <= 128`), else nil.

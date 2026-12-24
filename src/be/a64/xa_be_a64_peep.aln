@@ -422,7 +422,7 @@
            v-mov v-movi0 v-movi-b16 v-fmov-s4 v-fmov-d2 v-add v-sub v-mul v-mla v-smin v-smax v-umin v-umax v-uqadd v-uqsub v-uabd v-cmeq v-cmgt
            v-fadd v-fsub v-fmul v-fdiv v-fsqrt v-fmla v-fmls v-fcmeq v-fcmgt
            v-orr v-and v-eor v-bsl v-ushr v-usra v-sshr v-shl v-addv v-sminv v-smaxv v-dup-gpr v-dup-elt
-           v-uaddlp-h8 v-uaddlp-s4 v-uaddlp-d2 v-ins-b1-8)
+           v-uaddlp-h8 v-uaddlp-s4 v-uaddlp-d2 v-ins-b1-8 v-ins-elt-s v-sqxtn-h4 v-sqxtn2-h8 v-sqxtun-b8 v-sqxtun2-b16 v-umull-h8 v-umull2-h8 v-zip1-d v-zip2-d v-zip1-s4 v-zip2-s4 v-zip1-h8 v-zip2-h8 v-zip1-b16 v-zip2-b16 v-tbl1-16b)
           t)
          (else nil))
        copy-m)
@@ -2480,7 +2480,7 @@
       ((member op '(fadd-d fsub-d fmul-d fdiv-d fsqrt-d fneg-d fabs-d frintm-d frintp-d frintz-d fmadd-d fmsub-d fmov-dd fmov-dx scvtf-dx fcsel-d ldr-d ldur-d fmov-di fmov-si
                     fadd-s fsub-s fmul-s fdiv-s fsqrt-s fneg-s fabs-s fmadd-s fmsub-s fcsel-s fmov-ss fmov-sx fcvt-ds fcvt-sd ldr-s ldur-s
                     ldr-q ldur-q ldr-rd ldr-rs ldr-rq cnt-8b addv-8b v-mov v-fcvtl v-fcvtl2 v-sxtl v-addp-d v-faddp-d
-                    v-uaddlp-h8 v-uaddlp-s4 v-uaddlp-d2 v-ins-b1-8 v-dup-s v-dup-d v-movi0 v-movi-b16 v-fmov-s4 v-fmov-d2))
+                    v-uaddlp-h8 v-uaddlp-s4 v-uaddlp-d2 v-ins-b1-8 v-ins-elt-s v-sqxtn-h4 v-sqxtn2-h8 v-sqxtun-b8 v-sqxtun2-b16 v-umull-h8 v-umull2-h8 v-zip1-d v-zip2-d v-zip1-s4 v-zip2-s4 v-zip1-h8 v-zip2-h8 v-zip1-b16 v-zip2-b16 v-tbl1-16b v-dup-s v-dup-d v-movi0 v-movi-b16 v-fmov-s4 v-fmov-d2))
        (cat "d" (str (nth 1 ins))))
       ((member op '(v-add v-sub v-mul v-mla v-smin v-smax v-umin v-umax v-uqadd v-uqsub v-uabd v-cmeq v-cmgt v-fadd v-fsub v-fmul v-fmla v-fcmeq v-fcmgt v-orr
                     v-and v-bsl v-addv v-sminv v-smaxv v-dup-gpr v-ushr v-usra v-sshr v-shl v-dup-elt v-fdiv v-fsqrt))

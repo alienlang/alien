@@ -295,6 +295,23 @@
         (xav-all-digits-p s (fx+ i 1) end)
         nil))))
 
+;; Skip an optional sign on a decimal significand or exponent.
+(def- xav-skip-sign ((s str) (i i64) (n i64)) -> i64
+  (if (and (fx< i n) (or (fx= (at s i) 43) (fx= (at s i) 45))) (fx+ i 1) i))
+
+;; Match xa-std-fl-lit-p: require integer digits and a fraction or exponent, each with its own digits.
+(def xav-decimal-float-p ((s str)) -> bool
+  (let* ((n (len s)) (start (xav-skip-sign s 0 n)) (whole (xav-amir-digit-end s start n))
+         (dot (and (fx< whole n) (fx= (at s whole) 46)))
+         (end (if dot (xav-amir-digit-end s (fx+ whole 1) n) whole)))
+    (cond
+      ((or (fx= whole start) (and dot (fx= end (fx+ whole 1)))) nil)
+      ((fx= end n) dot)
+      ((or (fx= (at s end) 101) (fx= (at s end) 69))
+       (let ((exp (xav-skip-sign s (fx+ end 1) n)))
+         (and (fx< exp n) (xav-all-digits-p s exp n))))
+      (t nil))))
+
 ;; Return true if a byte is an ASCII hexadecimal digit.
 (def xav-is-hex-char-p ((cc i64)) -> bool
   (or (and (fx>= cc 48) (fx<= cc 57))
@@ -312,6 +329,18 @@
 (def xav-all-hex-p ((s str)) -> bool
   (let ((n (len s)))
     (if (fx= n 0) nil (xav-all-hex-loop s 0 n))))
+
+;; Mirror xa-air-parse-operand-f: only strings (not escaped symbols) can spell decimal floats.
+(def- xav-air-float-payload-p (v) -> bool
+  (or (numberp v) (f64p v)
+      (and (or (symbolp v) (stringp v))
+           (let* ((s (if (symbolp v) (symbol-to-string v) v)) (n (len s)))
+             (or (and (fx>= n 3) (fx<= n 18) (fx= (at s 0) 35) (or (fx= (at s 1) 120) (fx= (at s 1) 88))
+                      (xav-all-hex-loop s 2 n))
+                 (and (or (fx= n 3) (fx= n 4))
+                      (let ((low (string-downcase s)))
+                        (or (equal low "inf") (equal low "+inf") (equal low "-inf") (equal low "nan"))))
+                 (and (stringp v) (xav-decimal-float-p s)))))))
 
 ;; Decode a single ASCII hex digit byte to 0..15, or -1 if invalid.
 (def xav-hex-val ((cc i64)) -> i64
@@ -2963,13 +2992,3 @@
     (xav-a64-csp-mir-map-eq-join (at a 6) (at b 6))
     (xav-a64-csp-mir-map-eq-join (at a 7) (at b 7))
     (xav-a64-csp-mir-ub-join (at a 8) (at b 8))))
-
-;; Structural equality on MIR `a8` states.
-(def xav-a64-csp-mir-a8-eq-p ((a vec) (b vec)) -> bool
-  (and (fx= (at a 0) (at b 0)) (eq (at a 1) (at b 1)) (eq (at a 2) (at b 2))
-       (fx= (at a 4) (at b 4)) (fx= (at a 5) (at b 5))
-       (fx= (map-len (at a 3)) (map-len (at b 3)))
-       (map-fold (lambda ((ok bool) (k i64) _v) -> bool (and ok (has (at b 3) k))) t (at a 3))
-       (xav-a64-csp-mir-map-eq-p (at a 6) (at b 6))
-       (xav-a64-csp-mir-map-eq-p (at a 7) (at b 7))
-       (xav-a64-csp-mir-map-eq-p (at a 8) (at b 8))))

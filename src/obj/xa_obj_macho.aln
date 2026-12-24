@@ -2520,19 +2520,15 @@
 ;; True when `ty` is an allowed Typed Alien-S scalar parameter/return type (`i64`, `u64`, `usize`, `isize`, `c-ptr`, `f32`, or `f64`).
 (def xa-air-rt-s-scalar-ty-p (ty) (or (xa-air-rt-s-int-ty-p ty) (eq ty 'f32) (eq ty 'f64)))
 
-;; True when `ty` is an internal Typed Alien-S 128-bit vector type (`v128-f32` or `v128-u8`).
-(def xa-air-rt-s-v128-ty-p (ty) (or (eq ty 'v128-f32) (eq ty 'v128-u8)))
+;; True when `ty` is an internal Typed Alien-S 128-bit vector type.
+(def xa-air-rt-s-v128-ty-p (ty) (xa-s3-v128-ty-p ty))
 
-;; True when `ty` is an allowed `let`/`let*` annotation (`i64`, `u64`, `usize`, `isize`, `c-ptr`, `f32`, `f64`, `v128`, `f32x4`, `u8x16`).
+;; True when `ty` is an allowed `let`/`let*` annotation (`i64`, `u64`, `usize`, `isize`, `c-ptr`, `f32`, `f64`, `v128`, `f32x4`, `f64x2`, `u8x16`, `i16x8`, `i32x4`, `i64x2`).
 (def xa-air-rt-s-let-ty-p (ty)
-  (or (xa-air-rt-s-scalar-ty-p ty) (eq ty 'v128) (eq ty 'f32x4) (eq ty 'u8x16)))
+  (or (xa-air-rt-s-scalar-ty-p ty) (xa-s3-v128-let-ty-p ty)))
 
 ;; Map an internal Typed Alien-S local type to its Alien-S v2 routine AST type.
-(def xa-air-rt-s-v2-ty (ty)
-  (cond
-    ((eq ty 'v128-f32) '(vec f32 4))
-    ((eq ty 'v128-u8) '(vec i8 16))
-    (t ty)))
+(def xa-air-rt-s-v2-ty (ty) (xa-s3-v128-v2-ty ty))
 
 ;; Parse `(slice elem [mut])` into `(cons elem mut-p)` for `u8`, `f32`, `f64`, or nil.
 (def xa-air-rt-s-slice-ty-info (ty)
@@ -2571,8 +2567,8 @@
          (xa-fs-p3-opt-wasm-p (xa-sb-get-val "xa-s-opt-size" env)))))
     ((eq ty-sym 'f32) (cons 'f32 (xa-air-rt-s-expr init-e 'f32 env fs)))
     ((eq ty-sym 'f64) (cons 'f64 (xa-air-rt-s-expr init-e 'f64 env fs)))
-    ((eq ty-sym 'f32x4) (cons 'v128-f32 (xa-air-rt-s-expr init-e 'v128-f32 env fs)))
-    ((eq ty-sym 'u8x16) (cons 'v128-u8 (xa-air-rt-s-expr init-e 'v128-u8 env fs)))
+    ((not (null (xa-s3-v128-let-to-ty ty-sym)))
+     (let ((vt (xa-s3-v128-let-to-ty ty-sym))) (cons vt (xa-air-rt-s-expr init-e vt env fs))))
     ((eq ty-sym 'v128)
      (let* ((typed (xa-air-rt-s-expr-type-pub init-e env fs))
             (actual (car typed)))
@@ -2585,9 +2581,10 @@
 
 ;; True when `op` is a Typed Alien-S scalar FP or `v128` SIMD expression operator.
 (def xa-air-rt-s-fp-expr-op-p (op)
-  (and (symbolp op)
-       (xa-set-has (symbol-to-string op)
-         " f32 f64 f32+ f32- f32* f32/ f32-neg f32-abs f32-min f32-max f32-sqrt f32-eq f32-ne f32-lt f32-le f32-gt f32-ge f64+ f64- f64* f64/ f64-neg f64-abs f64-min f64-max f64-sqrt f64-eq f64-ne f64-lt f64-le f64-gt f64-ge f32->f64 f64->f32 i64->f32 f32->i64 i64->f64 f64->i64 f32->bits bits->f32 f64->bits bits->f64 load-f32 load-f64 ptr-load-f32 ptr-load-f64 load-v128 load-v128-f32 load-v128-u8 ptr-load-v128 ptr-load-v128-f32 ptr-load-v128-u8 v128-splat-f32 v128-splat-u8 v128-f32x4-add v128-f32x4-sub v128-f32x4-mul v128-f32x4-min v128-f32x4-max v128-f32x4-extract v128-f32x4-hsum v128-u8x16-add-sat v128-u8x16-sub-sat v128-u8x16-and v128-u8x16-or v128-u8x16-xor v128-u8x16-min v128-u8x16-max ")))
+  (or (xa-s3-v128-expr-op-p op)
+      (and (symbolp op)
+           (xa-set-has (symbol-to-string op)
+             " f32 f64 f32+ f32- f32* f32/ f32-neg f32-abs f32-min f32-max f32-sqrt f32-eq f32-ne f32-lt f32-le f32-gt f32-ge f64+ f64- f64* f64/ f64-neg f64-abs f64-min f64-max f64-sqrt f64-eq f64-ne f64-lt f64-le f64-gt f64-ge f32->f64 f64->f32 i64->f32 f32->i64 i64->f64 f64->i64 f32->bits bits->f32 f64->bits bits->f64 load-f32 load-f64 ptr-load-f32 ptr-load-f64 load-v128 load-v128-f32 load-v128-u8 ptr-load-v128 ptr-load-v128-f32 ptr-load-v128-u8 v128-splat-f32 v128-splat-u8 v128-f32x4-add v128-f32x4-sub v128-f32x4-mul v128-f32x4-min v128-f32x4-max v128-f32x4-extract v128-f32x4-hsum v128-u8x16-add-sat v128-u8x16-sub-sat v128-u8x16-and v128-u8x16-or v128-u8x16-xor v128-u8x16-min v128-u8x16-max "))))
 
 ;; True when `op` is a Typed Alien-S scalar FP or `v128` SIMD store statement operator.
 (def xa-air-rt-s-fp-stmt-op-p (op)
@@ -2667,25 +2664,25 @@
     (cond
       ((and (pairp b) (or (eq (car b) 'ptr) (eq (car b) 'stack-ptr)))
        (let* ((elem (nth 4 b))
-              (_eok (if (or (eq elem 'u8) (eq elem 'f32)) t
-                      (error "Alien-S: load-v128 requires (ptr u8) or (ptr f32)")))
-              (scale (if (eq elem 'f32) 4 1))
-              (vty (cond (force-f32 'v128-f32) (force-u8 'v128-u8) ((eq elem 'f32) 'v128-f32) (t 'v128-u8))))
+              (_eok (if (or (eq elem 'u8) (eq elem 'f32) (eq elem 'f64)) t
+                      (error "Alien-S: load-v128 requires (ptr u8), (ptr f32), or (ptr f64)")))
+              (scale (cond ((eq elem 'f64) 8) ((eq elem 'f32) 4) (t 1)))
+              (vty (cond (force-f32 'v128-f32) (force-u8 'v128-u8) ((eq elem 'f64) 'v128-f64) ((eq elem 'f32) 'v128-f32) (t 'v128-u8))))
          (if (and (eq (car b) 'stack-ptr) (>= (nth 6 b) 0))
            (let* ((mc (xa-fs-p3-sptr-max-cnt (nth 6 b) scale 0 16))
                   (_ic (xa-fs-p3-sptr-check-idx idx-e mc (cat "stack-ptr " (symbol-to-string op))))
                   (bp (if (not (null (nth 1 b))) (cons (nth 1 b) t) (cons (nth 3 b) nil))))
              (cons vty (list 'xa-s-sptr-load (list 16 nil scale 0 mc (nth 6 b) (xa-air-rt-parse-ty (xa-air-rt-s-v2-ty vty)) (cdr bp)) (car bp) idx)))
            (cons vty (list 'xa-s-ptr-load-v128 (xa-air-rt-s-v2-ty vty) scale (xa-air-rt-s-ptr-base-ast b) (nth 3 b) idx)))))
-      (ptr-only (error (cat "Alien-S: " (cat (symbol-to-string op) " requires a (ptr u8|f32) parameter"))))
+      (ptr-only (error (cat "Alien-S: " (cat (symbol-to-string op) " requires a (ptr u8|f32|f64) parameter"))))
       ((and (pairp b) (not (eq (car b) 'const-table)))
        (let* ((elem (xa-air-rt-s-slice-elem b))
-              (_eok (if (or (eq elem 'u8) (eq elem 'f32)) t
-                      (error "Alien-S: load-v128 requires (slice u8) or (slice f32)")))
-              (scale (if (eq elem 'f32) 4 1))
-              (vty (cond (force-f32 'v128-f32) (force-u8 'v128-u8) ((eq elem 'f32) 'v128-f32) (t 'v128-u8))))
+              (_eok (if (or (eq elem 'u8) (eq elem 'f32) (eq elem 'f64)) t
+                      (error "Alien-S: load-v128 requires (slice u8), (slice f32), or (slice f64)")))
+              (scale (cond ((eq elem 'f64) 8) ((eq elem 'f32) 4) (t 1)))
+              (vty (cond (force-f32 'v128-f32) (force-u8 'v128-u8) ((eq elem 'f64) 'v128-f64) ((eq elem 'f32) 'v128-f32) (t 'v128-u8))))
          (cons vty (list 'xa-s-load-v128 (xa-air-rt-s-v2-ty vty) scale 'both (nth 0 b) (nth 1 b) idx))))
-      (t (error "Alien-S: load-v128 expects a (slice u8|f32) or (ptr u8|f32) parameter")))))
+      (t (error "Alien-S: load-v128 expects a (slice u8|f32|f64) or (ptr u8|f32|f64) parameter")))))
 
 ;; Expand scalar FP unary/conversion/bitcast expressions (`f32-neg`..`bits->f64`).
 (def- xa-air-rt-s-expand-fp-unop (op a1 env fs)
@@ -2715,7 +2712,9 @@
 
 ;; Expand any Typed Alien-S scalar FP or `v128` SIMD expression into `(cons ty v2-ast)`.
 (def xa-air-rt-s-expand-fp-expr (x env fs)
-  (let* ((op (car x)) (n (xa-list-len x))
+  (if (xa-s3-v128-expr-op-p (car x))
+    (xa-s3-v128-expand-expr x env fs)
+    (let* ((op (car x)) (n (xa-list-len x))
          (ci (xa-air-rt-s-fp-cmp-info op))
          (vi (xa-air-rt-s-v128-bin-info op)))
     (cond
@@ -2751,7 +2750,7 @@
       ((and (fx= n 3) (or (eq op 'load-v128) (eq op 'load-v128-f32) (eq op 'load-v128-u8)
                           (eq op 'ptr-load-v128) (eq op 'ptr-load-v128-f32) (eq op 'ptr-load-v128-u8)))
        (xa-air-rt-s-expand-v128-load op (nth 1 x) (nth 2 x) env fs))
-      (t (error (cat "Alien-S: invalid operand count for FP/SIMD op " (symbol-to-string op)))))))
+      (t (error (cat "Alien-S: invalid operand count for FP/SIMD op " (symbol-to-string op))))))))
 
 ;;; ---- Scalar FP & v128 SIMD Store Statement Expansion ----
 
@@ -2804,10 +2803,10 @@
          (_vok (if (xa-air-rt-s-v128-ty-p vty) t (error "Alien-S: put-v128! value must be a 128-bit SIMD vector"))))
     (cond
       ((and (pairp b) (or (eq (car b) 'ptr) (eq (car b) 'stack-ptr)))
-       (let* ((elem (nth 4 b)) (scale (if (eq elem 'f32) 4 1)))
+       (let* ((elem (nth 4 b)) (scale (cond ((eq elem 'f64) 8) ((eq elem 'f32) 4) (t 1))))
          (cond
            ((not (nth 2 b)) (error "Alien-S: put-v128! requires a (ptr ... mut) parameter"))
-           ((not (or (eq elem 'u8) (eq elem 'f32))) (error "Alien-S: put-v128! requires (ptr u8 mut) or (ptr f32 mut)"))
+           ((not (or (eq elem 'u8) (eq elem 'f32) (eq elem 'f64))) (error "Alien-S: put-v128! requires (ptr u8|f32|f64 mut)"))
            ((and (or force-f32 (and (not force-u8) (eq elem 'f32))) (not (eq vty 'v128-f32)))
             (error (if force-f32 (cat "Alien-S: " (cat (symbol-to-string op) " requires an f32x4 vector"))
                      "Alien-S: put-v128! on (ptr f32 mut) requires an f32x4 vector")))
@@ -2819,12 +2818,12 @@
                    (bp (if (not (null (nth 1 b))) (cons (nth 1 b) t) (cons (nth 3 b) nil))))
               (list (list 'xa-s-sptr-put (list 16 nil scale 0 mc (nth 6 b) (xa-air-rt-parse-ty (xa-air-rt-s-v2-ty vty)) (cdr bp)) (car bp) idx val) fs nil brk)))
            (t (list (list 'xa-s-ptr-put-v128 (xa-air-rt-s-v2-ty vty) scale (xa-air-rt-s-ptr-base-ast b) (nth 3 b) idx val) fs nil brk)))))
-      (ptr-only (error (cat "Alien-S: " (cat (symbol-to-string op) " requires a (ptr u8|f32 mut) parameter"))))
+      (ptr-only (error (cat "Alien-S: " (cat (symbol-to-string op) " requires a (ptr u8|f32|f64 mut) parameter"))))
       ((and (pairp b) (not (eq (car b) 'const-table)))
-       (let* ((elem (xa-air-rt-s-slice-elem b)) (scale (if (eq elem 'f32) 4 1)))
+       (let* ((elem (xa-air-rt-s-slice-elem b)) (scale (cond ((eq elem 'f64) 8) ((eq elem 'f32) 4) (t 1))))
          (cond
            ((not (nth 2 b)) (error "Alien-S: put-v128! requires a mutable slice parameter"))
-           ((not (or (eq elem 'u8) (eq elem 'f32))) (error "Alien-S: put-v128! requires (slice u8 mut) or (slice f32 mut)"))
+           ((not (or (eq elem 'u8) (eq elem 'f32) (eq elem 'f64))) (error "Alien-S: put-v128! requires (slice u8|f32|f64 mut)"))
            ((and (or force-f32 (and (not force-u8) (eq elem 'f32))) (not (eq vty 'v128-f32)))
             (error (if force-f32 (cat "Alien-S: " (cat (symbol-to-string op) " requires an f32x4 vector"))
                      "Alien-S: put-v128! on (slice f32 mut) requires an f32x4 vector")))
@@ -2850,7 +2849,7 @@
 ;; True when `ty` in a Typed Alien-S signature uses FP/SIMD types.
 (def- xa-fs-sig-ty-fp-p (ty)
   (cond
-    ((or (eq ty 'f32) (eq ty 'f64) (eq ty 'v128) (eq ty 'f32x4) (eq ty 'u8x16)) t)
+    ((or (eq ty 'f32) (eq ty 'f64) (xa-s3-v128-let-ty-p ty)) t)
     ((and (pairp ty) (or (eq (car ty) 'ptr) (eq (car ty) 'slice)) (pairp (cdr ty)))
      (or (eq (nth 1 ty) 'f32) (eq (nth 1 ty) 'f64)))
     (t nil)))
@@ -2955,27 +2954,26 @@
          (_ps (xa-fs-check-params-fp ps raw-nm isr-p allow-fp)))
     (xa-fs-check-body-fp-stk body raw-nm isr-p allow-fp)))
 
-;; True when AIR-L type `ty` is an opt-in `--allow-fp-simd` freestanding type (`f32`, `f64`, `(vec f32 4)`, `(vec i8 16)`).
+;; True when AIR-L type `ty` is an opt-in `--allow-fp-simd` freestanding type (`f32`, `f64`, or any 128-bit `vec`).
 (def xa-fs-air-ty-fp-p (ty)
   (cond
-    ((pairp ty)
-     (and (eq (car ty) 'vec) (pairp (cdr ty)) (pairp (cdr (cdr ty))) (null (cdr (cdr (cdr ty))))
-          (let ((es (if (stringp (nth 1 ty)) (nth 1 ty) (str (nth 1 ty)))) (n (nth 2 ty)))
-            (or (and (equal es "f32") (equal n 4)) (and (equal es "i8") (equal n 16))))))
+    ((pairp ty) (xa-s3-v128-air-ty-p ty))
     (t (let ((s (if (stringp ty) ty (str ty)))) (or (equal s "f32") (equal s "f64"))))))
 
 ;; True when AIR-L opcode `op` is in the strict positive opt-in `--allow-fp-simd` freestanding allowlist.
 (def xa-fs-air-op-fp-p (op)
-  (xa-set-has op " l.popcnt l.fadd l.fsub l.fmul l.fdiv l.fsqrt l.fneg l.fabs l.fmin l.fmax l.fcmp l.cvt.f64.i64 l.cvt.i64.f64 l.cvt.f64.f32 l.cvt.f32.f64 l.bitcast v.load v.store v.add v.sub v.mul v.min v.max v.umin v.umax v.uadd.sat v.usub.sat v.and v.or v.xor v.broadcast v.extract v.reduce "))
+  (or (xa-s3-v128-air-op-p op)
+      (xa-set-has op " l.popcnt l.fadd l.fsub l.fmul l.fdiv l.fsqrt l.fneg l.fabs l.fmin l.fmax l.fcmp l.cvt.f64.i64 l.cvt.i64.f64 l.cvt.f64.f32 l.cvt.f32.f64 l.bitcast v.load v.store v.add v.sub v.mul v.min v.max v.umin v.umax v.uadd.sat v.usub.sat v.and v.or v.xor v.broadcast v.extract v.reduce ")))
 
-;; True when x86-64 MIR instruction `ins` is in the strict positive baseline SSE/SSE2 `--allow-fp-simd` allowlist.
+;; True when x86-64 MIR instruction `ins` is in the strict positive baseline SSE/SSE2/SSSE3 `--allow-fp-simd` allowlist.
 (def xa-fs-x64-op-fp-ok-p (ins)
   (let ((op (car ins)))
     (case op
       ((69 79 80 81 82 83 84 85 86 87 88 89 90 91 92 93 94 95 96 97 98 99 100 101 102
-        114 115 116 117 118 119 151 152 153 154 155 168 169 170 179 181 184 185
+        114 115 116 117 118 119 151 152 153 154 155 156 168 169 170 179 181 184 185
         192 193 194 195 196 197 198 199 200 201 202 203 204 205 206 208 209
-        218 219 221 223 224 319 320 362 363 364 411 412 413 414 415 416 417 418) t)
+        218 219 220 221 222 223 224 319 320 362 363 364 411 412 413 414 415 416 417 418
+        447 448 449 450 451 452 453 454) t)
       ((210 211) (let ((k (nth 6 ins))) (and (numberp k) (or (fx= k 0) (fx= k 1) (and (fx= op 211) (or (fx= k 9) (fx= k 10)))))))
       (else nil))))
 
@@ -2994,5 +2992,8 @@
       v-cmeq v-cmgt v-fcmeq v-fcmgt v-fcvtl v-fcvtl2 v-faddp-d v-addp-d
       v-addv v-sminv v-smaxv v-dup-elt v-dup-gpr v-dup-s v-dup-d
       v-movi0 v-movi-b16 v-fmov-s4 v-fmov-d2 v-umov-b v-umov-h v-umov-s v-umov-d
-      v-smov-b v-smov-h v-smov-s v-zip1-d) t)
+      v-smov-b v-smov-h v-smov-s v-zip1-d v-zip2-d v-zip1-s4 v-zip2-s4
+      v-zip1-h8 v-zip2-h8 v-zip1-b16 v-zip2-b16 v-tbl1-16b
+      v-smull-h8 v-smull2-h8 v-smull-s4 v-smull2-s4 v-umull-h8 v-umull2-h8
+      v-sqxtn-h4 v-sqxtn2-h8 v-sqxtun-b8 v-sqxtun2-b16 v-ins-elt-s) t)
     (else nil)))

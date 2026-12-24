@@ -2390,10 +2390,14 @@
          (ma1 (if (and opt-size (not (xa-air-v-has-attr-p ma0 "opt-size"))) (cons "opt-size" ma0) ma0))
          (m1 (if o2-p (xa-air-mk-mod (xa-air-mod-name m0) (xa-air-mod-data m0) (xa-fs-tag-o2-fns (xa-air-mod-funcs m0) opt-size nil) ma1) m0))
          (opt (xa-air-opt-l-mod m1))
-         (lmod0 (if (xa-air-err-p opt) (error (cat "freestanding AIR-L opt failed: " (str (cdr opt)))) (cdr opt))))
+         (lmod0 (if (xa-air-err-p opt) (error (cat "freestanding AIR-L opt failed: " (str (cdr opt)))) (cdr opt)))
+         (licm (if (and o2-p (not opt-size)) (xa-fs-s3-licm-mod lmod0) (cons lmod0 nil)))
+         (lmod1 (if (not (cdr licm)) lmod0
+                  (let ((opt2 (xa-air-opt-l-mod (car licm))))
+                    (if (xa-air-err-p opt2) (error (cat "freestanding AIR-L opt2 failed: " (str (cdr opt2)))) (cdr opt2))))))
     (if (and o2-p (not is-wasm))
-      (xa-air-mk-mod (xa-air-mod-name lmod0) (xa-air-mod-data lmod0) (xa-fs-hoist-imm64-fns (xa-air-mod-funcs lmod0) is-x64 nil) (xa-air-mod-attrs lmod0))
-      lmod0)))
+      (xa-air-mk-mod (xa-air-mod-name lmod1) (xa-air-mod-data lmod1) (xa-fs-hoist-imm64-fns (xa-air-mod-funcs lmod1) is-x64 nil) (xa-air-mod-attrs lmod1))
+      lmod1)))
 
 ;; Assemble requested `wasm32-none` outputs (`--out-obj`, optional `--emit-header`, optional `--emit-symmap`).
 (def- xa-fs-build-wasm-outputs (cfg structs leaves wr)

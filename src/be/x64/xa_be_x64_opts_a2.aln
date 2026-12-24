@@ -948,7 +948,7 @@
          (xa-be-x64-lea-cse-loop r1 ref (xa-be-x64-lcse-kill lm (nth 2 ins) nil) pending acc orig))
         ((or (and (fx>= op 289) (fx<= op 382) (not (fx= op 292)) (not (fx= op 307))
                   (not (fx= op 327)) (not (fx= op 340)))
-             (fx= op 387) (and (fx>= op 393) (fx<= op 395)) (and (fx>= op 398) (fx<= op 404)) (and (fx>= op 406) (fx<= op 409)) (and (fx>= op 411) (fx<= op 418)) (fx= op 419)
+             (fx= op 387) (and (fx>= op 393) (fx<= op 395)) (and (fx>= op 398) (fx<= op 404)) (and (fx>= op 406) (fx<= op 409)) (and (fx>= op 411) (fx<= op 418)) (fx= op 419) (and (fx>= op 447) (fx<= op 454))
              (and (fx>= op 192) (fx<= op 226) (not (fx= op 207)))
              (and (fx>= op 152) (fx<= op 185) (not (fx= op 163)) (not (fx= op 177))
                   (not (fx= op 178)) (not (fx= op 182)) (not (fx= op 183)))
@@ -1222,7 +1222,7 @@
 ;; Returning direct calls (op 9) preserve `saved-cs` in uncounted frames (`r12`/`r13` only enter `saved-cs` in NHR).
 (def- xa-be-x64-fcs-write-cs-mask (ins)
   (let ((op (car ins)))
-    (if (or (and (fx>= op 289) (fx<= op 382)) (fx= op 387) (fx= op 389) (and (fx>= op 393) (fx<= op 395)) (and (fx>= op 398) (fx<= op 404)) (and (fx>= op 406) (fx<= op 409)) (and (fx>= op 411) (fx<= op 418)) (fx= op 419) (fx= op 420)
+    (if (or (and (fx>= op 289) (fx<= op 382)) (fx= op 387) (fx= op 389) (and (fx>= op 393) (fx<= op 395)) (and (fx>= op 398) (fx<= op 404)) (and (fx>= op 406) (fx<= op 409)) (and (fx>= op 411) (fx<= op 418)) (fx= op 419) (fx= op 420) (and (fx>= op 447) (fx<= op 454))
             (and (fx>= op 192) (fx<= op 226) (not (fx= op 207)))
             (and (fx>= op 150) (fx<= op 186) (not (fx= op 163))
                  (not (fx= op 177)) (not (fx= op 182)) (not (fx= op 183))))

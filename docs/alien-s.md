@@ -789,17 +789,36 @@ Both freestanding bare-metal compilation and direct mechanized Lean 4 extraction
       results are engine- and host-defined per the WebAssembly specification (so TurboFan NaN bit patterns
       may differ from Liftoff or x86-64, whereas all non-NaN IEEE-754 results, Liftoff on x86-64 hosts,
       conversions, compares, min/max, neg/abs, and loads/stores stay bit-exact).
-    - Enables portable 128-bit baseline SSE2 (x86-64), NEON (AArch64 ELF64 + Mach-O64), and Wasm32 SIMD128
-      (`wasm32-none`) `v128` SIMD locals and computations only (`v128`, `f32x4`, `u8x16`; `v128` is not
-      supported for ABI parameters or returns and crosses C/Wasm boundaries via memory) with bounds-checked
-      16-byte `load-v128`/`put-v128!` (and explicit `-f32`/`-u8` variants) on `(slice u8|f32 [mut])` and
-      `(ptr u8|f32 [mut])`, `v128-splat-f32`, `v128-splat-u8`,
-      `v128-f32x4-{add,sub,mul,min,max,extract,hsum}`, and `v128-u8x16-{add-sat,sub-sat,and,or,xor,min,max}`
-      (lowering to `paddusb`/`psubusb` on x86-64, `uqadd.16b`/`uqsub.16b` on AArch64, and `0xFD` SIMD128
-      opcodes with `+simd128` in `target_features` on `wasm32-none`, with zero `.rodata` constant pools,
-      zero libc math calls, zero `gs:`, and zero `x18`/`x28`). On `wasm32-none`, `f64->i64` / `f32->i64` use
-      guarded total truncation returning `INT64_MIN` on NaN, infinity, or out-of-range inputs without
-      trapping (matching x86-64 and AArch64 bit-for-bit).
+    - Enables portable 128-bit baseline SSE/SSE2/SSSE3 (x86-64), ARMv8 NEON (AArch64 ELF64 + Mach-O64), and
+      Wasm32 SIMD128 (`wasm32-none`) `v128` SIMD locals and computations (`v128`, `f32x4`, `f64x2`, `u8x16`,
+      `i16x8`, `i32x4`, `i64x2`; `v128` is not supported for ABI parameters or returns and crosses C/Wasm
+      boundaries via memory) with bounds-checked 16-byte `load-v128`/`put-v128!` (and explicit `-f32`/`-u8`
+      variants) on `(slice u8|f32|f64 [mut])` and `(ptr u8|f32|f64 [mut])`, plus full cross-target parity for:
+      - Lane broadcast and lane duplication: `v128-splat-{u8,i16,i32,i64,f32,f64}` and compile-time
+        `v128-dup-lane-{f32,i32,i16,u8}` (`0..3`/`0..7`/`0..15`).
+      - Elementwise arithmetic and bitwise ops: `v128-f32x4-{add,sub,mul,min,max,extract,hsum}` and
+        `v128-u8x16-{add-sat,sub-sat,and,or,xor,min,max}`.
+      - Unpack, shuffle, dynamic swizzle, saturating pack, and lane insert/extract:
+        `v128-unpacklo-{f32,f64,i32,i16,u8}`, `v128-unpackhi-{f32,f64,i32,i16,u8}`,
+        `v128-shuffle-f32` (compile-time `imm8` `0..255`), `v128-swizzle-u8` (dynamic byte permute with
+        bit-exact `idx >= 16 -> 0` zero-fill across x86-64 `paddusb+pshufb`, NEON `tbl`, and Wasm32
+        `i8x16.swizzle`), `v128-pack-i32->i16` (signed saturating), `v128-pack-i16->u8` (signed `i16` to
+        unsigned `u8` saturating), and `v128-insert-{f32,i32}` / `v128-extract-{f32,i32}` (`0..3`, with
+        `v128-extract-i32` sign-extending to `i64`).
+      - Widening multiplies: `v128-mull-{lo,hi}-{i16->i32,u8->u16,i8->i16}`.
+      - All lowered with zero `.rodata` constant pools, zero libc math calls, zero `gs:`, and zero
+        `x18`/`x28`, and verified by `--verify-ir` across x86-64, AArch64, and `wasm32-none`
+        (`--verify-wasm-fs`). On `wasm32-none`, `f64->i64` / `f32->i64` use guarded total truncation
+        returning `INT64_MIN` on NaN, infinity, or out-of-range inputs without trapping (matching x86-64
+        and AArch64 bit-for-bit).
+    - At `-O2` (excluding `-Os`), general-purpose loop check hoisting (LICM) lifts loop-invariant pointer-NULL
+      and slice-length guards plus range-proven monotonic affine bounds and index-overflow checks
+      (`c0 + k * stride`, including nested loops and strided `v128` loops) once into guarded loop preheaders
+      across x86-64, AArch64, and `wasm32-none`. Hoisting is strictly fail-closed: `0`-trip loops never trap
+      (even on NULL pointers or empty slices), `>= 1`-trip OOB/NULL/64-bit-overflow cases trap deterministically,
+      and loops with early `break`/`return` exits or conditional accesses are left untouched. So are loops that
+      bounds-check a value that may be a 64-bit memory load, received directly or through an internal call:
+      `--strict-unpriv` needs that check to dominate each access.
   - **Opt-in zero-GC direct C-ABI imports & callbacks (`--allow-extern-c`, `--out-obj` only):**
     - Strictly fail-closed by default: any top-level
       `(extern-c alias ((p1 ty1) ...) -> ret-ty "c_sym" [:variadic nfixed])` declaration, `(leaf-addr f)`, or

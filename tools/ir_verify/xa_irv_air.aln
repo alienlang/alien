@@ -47,25 +47,32 @@
     (t (xav-air-clauses-proper-p (cdr cls)))))
 
 ;; Strip trailing (facts ...) / (src ...) / (attr ...) clauses, returning (values ok-p core-args clauses err).
-(def xav-air-split-clauses-loop ((xs any) (args list) (cls list))
+(def- xav-air-bad-float-p (x) -> bool
+  (and (pairp x) (equal (xav-air-id (car x)) "f") (not (xav-air-float-imm-p x))))
+
+(def- xav-air-bad-block-args-p (xs) -> bool
+  (and (pairp xs) (or (xav-air-bad-float-p (car xs)) (xav-air-bad-block-args-p (cdr xs)))))
+
+(def xav-air-split-clauses-loop ((op str) (xs any) (args list) (cls list))
   (cond
-    ((null xs)
-     (values t (reverse args) (reverse cls) nil))
-    ((not (pairp xs))
-     (values nil nil nil "malformed AIR instruction (dotted tail)"))
+    ((null xs) (values t (reverse args) (reverse cls) nil))
+    ((not (pairp xs)) (values nil nil nil "malformed AIR instruction (dotted tail)"))
     (t
      (let ((x (car xs)))
        (cond
+         ((and (xav-air-bad-float-p x)
+               (not (and (equal op "br") (pairp args) (fx<= (xav-list-len args) 2)))
+               (not (and (equal op "jump") (null args))))
+          (values nil nil nil "malformed AIR float literal"))
          ((xav-air-tail-clause-p x)
           (if (or (fx< (xav-list-len x) 1) (not (xav-air-clauses-proper-p (cdr x))))
             (values nil nil nil "malformed AIR tail clause (dotted tail)")
-            (xav-air-split-clauses-loop (cdr xs) args (cons x cls))))
+            (xav-air-split-clauses-loop op (cdr xs) args (cons x cls))))
          ((and (pairp x)
                (or (equal (xav-air-id (car x)) "blk") (equal (xav-air-id (car x)) "default"))
                (fx< (xav-list-len x) 2))
           (values nil nil nil "malformed AIR block/default operand (dotted tail)"))
-         (t
-          (xav-air-split-clauses-loop (cdr xs) (cons x args) cls)))))))
+         (t (xav-air-split-clauses-loop op (cdr xs) (cons x args) cls)))))))
 
 ;; Check whether clause list contains (attr key val) or bare key inside (attrs ...).
 (def xav-air-clauses-has-attr-p ((cls any) (key str)) -> bool
@@ -186,18 +193,18 @@
                     (let ((op (xav-air-id (car rhs))))
                       (if (null op)
                         (values nil nil "missing op in '=' RHS")
-                        (bind (ok-s args cls0 err-s) (xav-air-split-clauses-loop (cdr rhs) nil nil)
+                        (bind (ok-s args cls0 err-s) (xav-air-split-clauses-loop op (cdr rhs) nil nil)
                           (if (null ok-s)
-                            (values nil nil err-s)
+                            (values nil nil (cat op ": " err-s))
                             (let ((ce-err (xav-air-check-call-ext-args op args)))
                               (if (not (null ce-err))
                                 (values nil nil ce-err)
                                 (values t (list dsts op args (xav-append-fast cls0 tcls)) nil))))))))))))))
         ((null hd) (values nil nil "missing op in AIR instruction"))
         (t
-         (bind (ok-s args cls err-s) (xav-air-split-clauses-loop (cdr form) nil nil)
+         (bind (ok-s args cls err-s) (xav-air-split-clauses-loop hd (cdr form) nil nil)
            (if (null ok-s)
-             (values nil nil err-s)
+             (values nil nil (cat hd ": " err-s))
              (let ((ce-err (xav-air-check-call-ext-args hd args)))
                (if (not (null ce-err))
                  (values nil nil ce-err)
@@ -209,7 +216,9 @@
     ((and (symbolp x) (not (null x)) (not (eq x t)))
      (values t (cons (str x) nil) nil))
     ((and (pairp x) (fx>= (xav-list-len x) 1) (not (null (xav-air-id (car x)))))
-     (values t (cons (xav-air-id (car x)) (cdr x)) nil))
+     (if (xav-air-bad-block-args-p (cdr x))
+       (values nil nil "malformed AIR float literal")
+       (values t (cons (xav-air-id (car x)) (cdr x)) nil)))
     (t (values nil nil "malformed block reference"))))
 
 ;; Extract all SSA variable names (strings) referenced by a single AIR operand
@@ -282,11 +291,10 @@
       ((equal op "jump")
        (if (null args)
          (values nil nil nil "jump missing target block")
-         (let ((bn (xav-air-id (car args)))
-               (bargs (cdr args)))
-           (if (null bn)
-             (values nil nil nil "jump target must be block name")
-             (values t (list (cons bn bargs)) (xav-air-opnds-vars-loop bargs nil) nil)))))
+         (bind (ok ref err) (xav-air-parse-blk-ref (if (and (null (cdr args)) (not (stringp (car args)))) (car args) args))
+           (if (null ok)
+             (values nil nil nil err)
+             (values t (list ref) (xav-air-opnds-vars-loop (cdr ref) nil) nil)))))
       ((equal op "br")
        (if (not (fx= (xav-list-len args) 3))
          (values nil nil nil "br requires (br cond then-tgt else-tgt)")
@@ -960,7 +968,7 @@
     ("l.zext" 1 2 nil) ("v.load" 3 3 nil) ("v.store" 4 4 nil) ("v.add" 2 2 nil) ("v.sub" 2 2 nil) ("v.mul" 2 2 nil) ("v.min" 2 2 nil) ("v.max" 2 2 nil) ("v.umin" 2 2 nil) ("v.umax" 2 2 nil) ("v.uadd.sat" 2 2 nil) ("v.usub.sat" 2 2 nil) ("v.sad" 2 2 nil)
     ("v.div" 2 2 nil) ("v.sqrt" 1 1 nil) ("v.sdot" 3 3 nil)
     ("v.f16.widen" 2 2 nil) ("v.f16.narrow" 2 2 nil) ("l.f16.widen" 1 1 nil) ("l.f16.narrow" 1 1 nil)
-    ("v.or" 2 2 nil) ("v.and" 2 2 nil) ("v.xor" 2 2 nil) ("v.fma" 3 3 nil) ("v.umulhs" 3 3 nil) ("v.shr" 2 2 nil) ("v.shl" 2 2 nil) ("v.sar" 2 2 nil) ("v.shufb" 2 2 nil) ("v.unpcklq" 2 2 nil) ("v.broadcast" 1 2 nil) ("v.pack" 3 3 nil) ("v.packh" 3 3 nil) ("v.cmpeq" 2 2 nil) ("v.cmpgt" 2 2 nil) ("v.select" 3 3 nil) ("v.movemask" 1 2 nil)
+    ("v.or" 2 2 nil) ("v.and" 2 2 nil) ("v.xor" 2 2 nil) ("v.fma" 3 3 nil) ("v.umulhs" 3 3 nil) ("v.shr" 2 2 nil) ("v.shl" 2 2 nil) ("v.sar" 2 2 nil) ("v.shufb" 2 2 nil) ("v.unpcklq" 2 2 nil) ("v.bitcast" 2 2 nil) ("v.duplane" 2 2 nil) ("v.unpacklo" 2 2 nil) ("v.unpackhi" 2 2 nil) ("v.shuf32" 3 3 nil) ("v.swizzle" 2 2 nil) ("v.pack.s16" 2 2 nil) ("v.pack.u8" 2 2 nil) ("v.insert" 3 3 nil) ("v.mull.lo" 2 2 nil) ("v.mull.hi" 2 2 nil) ("v.umull.lo" 2 2 nil) ("v.umull.hi" 2 2 nil) ("v.broadcast" 1 2 nil) ("v.pack" 3 3 nil) ("v.packh" 3 3 nil) ("v.cmpeq" 2 2 nil) ("v.cmpgt" 2 2 nil) ("v.select" 3 3 nil) ("v.movemask" 1 2 nil)
     ("v.reduce" 1 3 nil) ("v.widen" 1 2 nil) ("v.extract" 3 3 nil) ("v.zeroupper" 0 0 nil) ("call" 1 -1 nil)
     ("call.u" 1 -1 nil) ("call.clo" 1 -1 nil) ("call.rt" 1 -1 nil) ("call.ext" 2 66 nil) ("call.ext.raw" 2 66 nil) ("call.ext.ind" 3 -1 nil)
     ("jump" 1 -1 nil) ("br" 3 3 nil)
@@ -1166,8 +1174,11 @@
 (def xav-air-ty-name (ty) -> str
   (if (stringp ty) ty "none"))
 
-;; Type of an operand as xa-air-v-op-type infers it: an SSA variable's declared type, i64 for (i N), f64 for (f X),
-;; val for nil, t, (sym S), (str S), (data D) and string literals, and nil for non-value forms ((type T), blocks).
+;; Validate tagged floats even when the op does not infer operand types.
+(def- xav-air-float-imm-p (x) -> bool
+  (and (pairp (cdr x)) (null (cdr (cdr x))) (xav-air-float-payload-p (nth 1 x))))
+
+;; Mirror xa-air-v-op-type; non-value forms such as blocks have no type.
 (def xav-air-opnd-ty (x (val-ty xai-str-str-map)) -> (? str)
   (cond
     ((xav-air-var-opnd-p x) (get-or val-ty (str x) nil))
@@ -1177,8 +1188,8 @@
     ((pairp x)
      (let ((h (xav-air-id (car x))))
        (cond
-         ((equal h "i") "i64")
-         ((equal h "f") "f64")
+         ((equal h "i") (if (xav-air-int-imm-p x) "i64" nil))
+         ((equal h "f") (if (xav-air-float-imm-p x) "f64" nil))
          ((or (equal h "sym") (equal h "str") (equal h "data")) "val")
          (t nil))))
     (t nil)))
@@ -1234,9 +1245,10 @@
     ((equal (cdr (car dsts)) "ptr") t)
     (t (xav-air-has-ptr-dst-p (cdr dsts)))))
 
-;; The type of a leading (type T) operand (canonicalized by xav-air-type-str), or nil when there is none.
+;; The type of a leading exact 2-element proper (type T) operand (canonicalized by xav-air-type-str), or nil.
 (def xav-air-lead-ty (args) -> (? str)
-  (if (and (pairp args) (pairp (car args)) (equal (xav-air-id (car (car args))) "type") (pairp (cdr (car args))))
+  (if (and (pairp args) (pairp (car args)) (equal (xav-air-id (car (car args))) "type")
+           (pairp (cdr (car args))) (null (cdr (cdr (car args)))))
     (xav-air-type-str (nth 1 (car args)))
     nil))
 
@@ -1263,9 +1275,9 @@
 (def xav-air-sym-opnd-p (x) -> bool
   (and (pairp x) (equal (xav-air-id (car x)) "sym") (pairp (cdr x))))
 
-;; Tests whether an operand is an integer (i N) immediate.
+;; Tests whether an operand is an exact 2-element proper integer (i N) immediate.
 (def xav-air-int-imm-p (x) -> bool
-  (and (pairp x) (equal (xav-air-id (car x)) "i") (pairp (cdr x)) (numberp (nth 1 x)) (not (f64p (nth 1 x)))))
+  (and (pairp x) (equal (xav-air-id (car x)) "i") (pairp (cdr x)) (null (cdr (cdr x))) (integerp (nth 1 x))))
 
 ;; Tests whether `op` starts with the two-character family prefix `pfx` ("h." or "v.").
 (def xav-air-op-family-p ((op str) (pfx str)) -> bool
@@ -1761,8 +1773,10 @@
            (equal op "v.fma") (equal op "v.cmpeq") (equal op "v.cmpgt") (equal op "v.or") (equal op "v.and")
            (equal op "v.xor") (equal op "v.div") (equal op "v.sqrt"))
        (or (xav-air-dst1-err dsts "vec" op) (xav-air-opnds-in-err args "vec" val-ty op 0)))
-      ((equal op "v.broadcast")
-       (or (xav-air-dst1-err dsts "vec" op) (xav-air-opnd-in-err (xav-air-nth-opnd rem 0) "scalar" val-ty "v.broadcast lane")))
+      ((or (equal op "v.unpacklo") (equal op "v.unpackhi") (equal op "v.swizzle") (equal op "v.pack.s16") (equal op "v.pack.u8")
+           (equal op "v.mull.lo") (equal op "v.mull.hi") (equal op "v.umull.lo") (equal op "v.umull.hi")
+           (equal op "v.bitcast") (equal op "v.duplane") (equal op "v.shuf32") (equal op "v.insert") (equal op "v.broadcast"))
+       (xav-air-v128-typing-err dsts op args mty rem d0 val-ty))
       ((or (equal op "v.pack") (equal op "v.packh"))
        (let* ((t0 (xav-air-opnd-ty (xav-air-nth-opnd rem 0) val-ty))
               (t1 (xav-air-opnd-ty (xav-air-nth-opnd rem 1) val-ty))

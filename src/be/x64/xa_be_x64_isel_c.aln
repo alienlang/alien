@@ -1010,6 +1010,8 @@
            (equal opstr "v.uadd.sat") (equal opstr "v.usub.sat") (equal opstr "v.sad")
            (equal opstr "v.cmpeq") (equal opstr "v.cmpgt") (equal opstr "v.div"))
        (xa-be-x64-emit-v-binop opstr d0-xloc args valtbl loc-map vmap fr data-map st))
+      ((xa-s3-v128-air-op-p opstr)
+       (xa-s3-v128-x64-emit opstr args d0-xloc d0-ty loc-map vmap fr data-map st))
       ((equal opstr "v.sqrt") (xa-be-x64-emit-v-sqrt-mem d0-xloc d0-ty (car args) loc-map vmap fr data-map st))
       ((equal opstr "v.select") (xa-be-x64-emit-v-select d0-xloc args loc-map vmap fr data-map st))
       ((equal opstr "v.sdot") (xa-be-x64-emit-vsdot d0-xloc args valtbl loc-map vmap fr data-map st))
@@ -1056,6 +1058,9 @@
               (dx (xa-be-x64-op-xmm-id d0-xloc))
               (f64-p (and (equal (str d0-ty) "f64") (or (fx= k 0) (fx= k 1)))))
          (cond
+           ((and (equal (str d0-ty) "i32") (fx>= k 0) (fx<= k 3)
+                 (xa-air-type-eq-p (xa-air-v-op-type src-op valtbl) '(vec "i32" 4)))
+            (xa-s3-x64-emit-extract-i32 src-op k d0-xloc loc-map vmap fr data-map st))
            ((and f64-p (fx= k 0) (fx>= sx 0)) (xa-be-x64-store-xmm d0-xloc sx fr st))
            ;; Spilled `(vec f64 2)` at `off(%rbp)` -> single direct `movsd (off + 8*k)(%rbp), dst`!
            ((and f64-p (pairp s-xloc) (or (eq (car s-xloc) 'mem) (eq (car s-xloc) 'mem-simd)) (numberp (cdr s-xloc)) (fx>= dx 0))
@@ -1457,7 +1462,7 @@
         ((82 83 85 86 87 88 89 90 91 94 99 100 101 102 108 109 110 112 113 116 117 118 119 123 124 125 129 130 131
           133 152 153 154 155 156 157 161 162 164 165 166 167 168 169 170 172 173 174 175 176 179 180 181 184 185
           192 193 194 195 198 199 200 201 202 203 204 205 206 212 213 214 215 216 249 250 251 252 253 254 255 256
-          257 258 264 265 289 290 293 295 296 297 298 299 300 301 302 303 304 305 308 310 311 312 313 314 315 316 317 318 319 320 321 322 323 324 325 328 329 330 331 332 333 334 335 336 337 338 341 345 346 347 348 349 350 351 352 353 354 355 356 357 358 359 360 361 387 393 394 395 398 399 400 401 402 403 404 406 407 408 409 411 412 413 414 415 416 417 418 420) 0)
+          257 258 264 265 289 290 293 295 296 297 298 299 300 301 302 303 304 305 308 310 311 312 313 314 315 316 317 318 319 320 321 322 323 324 325 328 329 330 331 332 333 334 335 336 337 338 341 345 346 347 348 349 350 351 352 353 354 355 356 357 358 359 360 361 387 393 394 395 398 399 400 401 402 403 404 406 407 408 409 411 412 413 414 415 416 417 418 420 447 448 449 450 451 452 453 454) 0)
         (419 (xa-op419-gpr-mask ins))
         (else -1)))))
 
