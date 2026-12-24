@@ -8,7 +8,7 @@
 (module posix_leaf_s_fixtures_b
   (import posix_leaf_s_fixtures :as pf)
   (export h-tables h-bridge h-guard h-wb h-leaf-mutants h-c-mutants n-tables n-bridge n-guard n-wb n-leaf-mutants
-          n-c-mutants f-leaf-mutants f-c-mutants io-leaf-mutants)
+          n-c-mutants f-leaf-mutants f-c-mutants io-leaf-mutants pick-hooks pick-mutants pick-c-mutants)
 
   ;; ---------------------------------------------------------------------------
   ;; Wave 13H: the edition evidence + verdict table (each expectation from an Alien model of the retired
@@ -691,7 +691,7 @@
 
   ;; Wave 13H adapter mutants: label, unique fragment, replacement and exact first whitebox failure code.
   (def h-c-mutants () -> (list (vec any))
-    (list (vec "open drops the different-boot .write-failed flag" "&out->had_diff_boot_wf" "&(bool){false}" "593")
+    (list (vec "open drops the different-boot .write-failed flag" "&h->had_diff_boot_wf" "&(bool){false}" "593")
           (vec "a non-regular log-1.adml reads readable" "(S_ISREG(lst.st_mode) ? 2 : 1)"
                "(S_ISREG(lst.st_mode) ? 2 : 0)" "514")
           (vec "a log-1.adml stat error reads absent" "(lr == -1 && errno != ENOENT) ? 3 : 0"
@@ -1133,9 +1133,38 @@
          "  return 0;\n"
          "}\n"))
 
-  ;; The W13S, W14F and W14S C bridges and their common runner.
+  ;; Compare the token after each row with a count and a saved first-live index, independent of directory order.
+  (def- pick-bridge () -> str
+    (cat "static int pick_run(void) {\n"
+         "  W_EQ(\"w14w bound\", 0, adm_sp_s_pick(-3, 0, 65, 1, 0, 0), -6);\n"
+         "  W_EQ(\"w14w bound\", 1, adm_sp_s_pick(-3, -1, 1, 1, 0, 0), -6);\n"
+         "  W_EQ(\"w14w bound\", 2, adm_sp_s_pick(-3, 1, 1, 1, 0, 0), -6);\n"
+         "  W_EQ(\"w14w bound\", 3, adm_sp_s_pick(-3, 0, 1, 0, 0, 0), -6);\n"
+         "  W_EQ(\"w14w bound\", 4, adm_sp_s_pick(-3, 0, 1, 7, 0, 0), -6);\n"
+         "  int id = 0;\n"
+         "  for (int n = 1; n <= 64; n++) for (int j = 0; j <= n; j++) {\n"
+         "    for (int state = 1; state <= 6; state++) for (int f = 0; f < 4; f++) {\n"
+         "      int fd = (f & 1) - 1, known = f >> 1;\n"
+         "      int64_t pick = -3;\n"
+         "      int live = 0, want = -3;\n"
+         "      for (int i = 0; i < n; i++) {\n"
+         "        int k = i == j || i == j + 2 ? state : 6;\n"
+         "        if (k != 6 && ++live == 1) {\n"
+         "          int reuse = fd >= 0 && (known || n == 1);\n"
+         "          want = i + (!reuse ? 128 : n > 1 ? 64 : 0);\n"
+         "        }\n"
+         "        pick = adm_sp_s_pick(pick, i, n, k, fd, known);\n"
+         "        W_EQ(\"w14w pick\", id, pick, live > 1 ? -6 : want);\n"
+         "        id++;\n"
+         "      }\n"
+         "    }\n"
+         "  }\n"
+         "  return 0;\n"
+         "}\n"))
+
+  ;; The W13S through W14W C bridges and their common runner.
   (def n-bridge () -> str
-    (cat (n-bridge-a) (n-bridge-b) (f-bridge) (io-bridge)
+    (cat (n-bridge-a) (n-bridge-b) (f-bridge) (io-bridge) (pick-bridge)
          "static int n_run(void) {\n"
          "  int rc = n_run_man();\n"
          "  if (rc == 0) rc = n_run_row();\n"
@@ -1145,6 +1174,7 @@
          "  if (rc == 0) rc = f_run();\n"
          "  if (rc == 0) rc = io_names();\n"
          "  if (rc == 0) rc = io_logs();\n"
+         "  if (rc == 0) rc = pick_run();\n"
          "  return rc;\n"
          "}\n"))
 
@@ -1734,13 +1764,114 @@
          "  int rc = io_rotate(&h);\n"
          "  if (!rc) rc = io_map(&h);\n"
          "  adm_store_handle_close(&h);\n"
+         "  if (!rc) rc = io_faults(st, fd);\n"
          "  close(fd);\n"
          "  return rc;\n"
          "}\n"))
 
-  ;; W13S, W14F and W14S whitebox C and their shared runner.
+  ;; Intercept only adapter calls. Counting EBADF as well as live fds catches a second close of the same number.
+  (def pick-hooks () -> str
+    (cat "#include <unistd.h>\n#include <errno.h>\n"
+         "static unsigned n_stats, bad_closes;\n"
+         "static ino_t pick_ino;\n"
+         "static int pick_fault, pick_stats;\n"
+         "static int wb_close(int fd) {\n"
+         "  int r = close(fd);\n"
+         "  if (r && errno == EBADF) bad_closes++;\n"
+         "  return r;\n"
+         "}\n"
+         "static int wb_stat(int fd, struct stat *st) {\n"
+         "  n_stats++;\n"
+         "  int r = fstat(fd, st);\n"
+         "  if (!r && pick_fault && st->st_ino == pick_ino && ++pick_stats == 1 && pick_fault == 1) {\n"
+         "    errno = EIO;\n"
+         "    return -1;\n"
+         "  }\n"
+         "  return r;\n"
+         "}\n"
+         "static int wb_statat(int fd, const char *nm, struct stat *st, int flags) {\n"
+         "  int r = fstatat(fd, nm, st, flags);\n"
+         "  if (!r && pick_fault == 2 && st->st_ino == pick_ino) st->st_ino ^= 1;\n"
+         "  return r;\n"
+         "}\n"
+         "#define fstat wb_stat\n#define fstatat wb_statat\n#define close wb_close\n"))
+
+  ;; Fail writes and transient syncs separately so one poison latch cannot satisfy both tests.
+  (def- io-faults () -> str
+    (cat "static int io_faults(AdmStore *s, int fd) {\n"
+         "  const uint8_t byte = 42;\n"
+         "  int before = z_nfds();\n"
+         "  if (before < 0 || mkdirat(fd, \"not-regular\", 0700)) return 780;\n"
+         "  if (open_reg_in_ed(fd, \"not-regular\", O_RDONLY, 7, NULL, NULL) != ADM_ERR_CORRUPT) return 781;\n"
+         "  if (z_nfds() != before) return 782;\n"
+         "  AdmStoreHandle h;\n"
+         "  z_handle(&h, s, fd, ADM_DUR_MODE_NORMAL);\n"
+         "  h.writable = false;\n"
+         "  if (adm_store_handle_append_log(&h, 3, 1, &byte, 1) != ADM_ERR_DURABILITY_DEGRADED) return 783;\n"
+         "  if (n_fsize(fd, \"log-3.adml\") != -1 || h.active_log_fd >= 0) return 784;\n"
+         "  h.writable = true;\n"
+         "  s->faults.fail_op = ADM_FAULT_FILE_WRITE;\n"
+         "  s->faults.fail_errno = ENOSPC;\n"
+         "  AdmStatus rc = adm_store_handle_append_log(&h, 3, 1, &byte, 1);\n"
+         "  adm_store_reset_faults(s);\n"
+         "  if (rc != ADM_ERR_QUOTA_FULL || z_lend(&h, 3) != 0) return 785;\n"
+         "  if (adm_store_handle_append_log(&h, 3, 2, &byte, 1) != ADM_ERR_POISONED || !h.poisoned) return 786;\n"
+         "  adm_store_handle_close(&h);\n"
+         "  z_handle(&h, s, fd, ADM_DUR_MODE_NORMAL);\n"
+         "  strcpy(h.enc_name, \"w14wf\");\n"
+         "  strcpy(h.ed_id, k_zid);\n"
+         "  if (adm_store_handle_append_log(&h, 4, 3, &byte, 1)) return 787;\n"
+         "  int pin = h.active_log_fd, count = z_nfds();\n"
+         "  unsigned bad = bad_closes;\n"
+         "  uint64_t lsn = 99;\n"
+         "  s->faults.fail_op = ADM_FAULT_FILE_FLUSH;\n"
+         "  rc = adm_store_handle_flush_log(&h, 3, &lsn);\n"
+         "  adm_store_reset_faults(s);\n"
+         "  if (rc != ADM_ERR_PERSIST_FAILED || lsn != 99 || !h.poisoned) return 788;\n"
+         "  if (count != before + 2 || z_nfds() != count || bad_closes != bad) return 789;\n"
+         "  if (h.active_log_fd != pin || fcntl(pin, F_GETFD) < 0) return 790;\n"
+         "  adm_store_handle_close(&h);\n"
+         "  return z_nfds() == before ? 0 : 791;\n"
+         "}\n"))
+
+  ;; Exercise S7 under a real name lock with a garbage sibling, missing identity and identity mismatch.
+  (def- pick-wb () -> str
+    (cat "static int pick_wb(AdmStore *s) {\n"
+         "  const char *name = \"w14wp\";\n"
+         "  char id[17], path[1400];\n"
+         "  struct stat st;\n"
+         "  int before = z_nfds();\n"
+         "  s->faults.override_class = ADM_DUR_CLASS_TERM;\n"
+         "  if (h_create(s, name, id) || !h_path(s, name, id, NULL, path, sizeof(path))) return 800;\n"
+         "  int fd = open(path, O_RDONLY | O_DIRECTORY);\n"
+         "  if (fd < 0 || fstat(fd, &st) || unlinkat(fd, \"manifest.0\", 0) || n_putman(fd, 0, 1, 1)) return 801;\n"
+         "  pick_ino = st.st_ino;\n"
+         "  if (close(fd) || !h_path(s, name, k_zid, NULL, path, sizeof(path)) || mk(path)) return 802;\n"
+         "  for (int fault = 0; fault < 3; fault++) {\n"
+         "    AdmStoreHandle h;\n"
+         "    AdmStoreOpenOpts opts = {0};\n"
+         "    pick_stats = 0;\n"
+         "    pick_fault = fault;\n"
+         "    AdmStatus rc = adm_store_open_edition(s, name, &opts, &h);\n"
+         "    pick_fault = 0;\n"
+         "    if (fault == 2) {\n"
+         "      if (rc != ADM_ERR_PERSIST_FAILED || h.ed_fd != -1 || h.lock_held) return 803;\n"
+         "    } else {\n"
+         "      if (rc || !h.had_garbage_eds || !h.ed_stat_valid || h.ed_ino != pick_ino) return 804;\n"
+         "      if (strcmp(h.ed_id, id) || !h.writable || h.m0_fd < 0 || h.selected_manifest_gen != 1) return 805;\n"
+         "      if (fault && (pick_stats < 2 || h.cached_m0 || h.cached_eng_valid)) return 806;\n"
+         "      if (!fault && !h.cached_m0) return 807;\n"
+         "      adm_store_handle_close(&h);\n"
+         "    }\n"
+         "    if (before < 0 || z_nfds() != before || s->slot_scratch_in_use) return 808;\n"
+         "  }\n"
+         "  adm_store_reset_faults(s);\n"
+         "  return 0;\n"
+         "}\n"))
+
+  ;; W13S through W14W whitebox C and their shared runner.
   (def n-wb () -> str
-    (cat (n-wb-plan) (n-wb-pick) (n-wb-log) (n-wb-near) (n-wb-del) (f-wb) (io-wb)
+    (cat (n-wb-plan) (n-wb-pick) (n-wb-log) (n-wb-near) (n-wb-del) (f-wb) (io-faults) (io-wb) (pick-wb)
          "/* Every W13S whitebox part, in order. */\n"
          "static int wb_w13s(AdmStore *st, const char *tree) {\n"
          "  int rc = wb_w13s_plan(tree);\n"
@@ -1752,8 +1883,41 @@
          "  if (rc == 0) rc = wb_w13s_premap(st);\n"
          "  if (rc == 0) rc = wb_w14f(st, tree);\n"
          "  if (rc == 0) rc = io_wb(st, tree);\n"
+         "  if (rc == 0) rc = pick_wb(st);\n"
          "  return rc;\n"
          "}\n"))
+
+  ;; Exact first divergent row for bounds, garbage, duplicates and each descriptor action.
+  (def pick-mutants () -> (list (vec any))
+    (list (vec "65 rows" "(u> n 64) (u>= i n)" "(u> n 65) (u>= i n)" "w14w bound case 0 got 128 want -6")
+          (vec "negative row" "(u>= i n) (< state" "(>= i n) (< state" "w14w bound case 1 got -1 want -6")
+          (vec "row beyond end" "(u>= i n) (< state" "(u> i n) (< state" "w14w bound case 2 got 1 want -6")
+          (vec "zero state" "(< state 1)" "(< state 0)" "w14w bound case 3 got 0 want -6")
+          (vec "unknown state" "(> state 6)" "(> state 7)" "w14w bound case 4 got 0 want -6")
+          (vec "missing fd adopted" "(or (< fd 0) (and (> n 1)" "(or (< fd -1) (and (> n 1)"
+               "w14w pick case 0 got 0 want 128")
+          (vec "reopen sole fd" "(and (> n 1) (= known 0))" "(= known 0)" "w14w pick case 1 got 128 want 0")
+          (vec "lost selection" "(= state 6) (return prev)" "(= state 6) (return -3)"
+               "w14w pick case 49 got -3 want 128")
+          (vec "missing identity reused" "(and (> n 1) (= known 0))" "(and (> n 2) (= known 0))"
+               "w14w pick case 50 got 64 want 128")
+          (vec "skip recheck" "(if (= n 1) i (+ i 64))" "i" "w14w pick case 54 got 0 want 64")
+          (vec "accept duplicate" "(if (!= prev -3) (return -6))" "(if (!= prev -3) (return prev))"
+               "w14w pick case 194 got 128 want -6")))
+
+  ;; Errors must release exactly the transient descriptor and prevent subsequent writes.
+  (def pick-c-mutants () -> (list (vec any))
+    (list (vec "non-regular fd leak" "        close(fd);\n        return rc < 0 && site == 7"
+               "        if (site != 7) close(fd);\n        return rc < 0 && site == 7" "782")
+          (vec "read-only append" "h->poisoned, h->writable);" "h->poisoned, 1);" "783")
+          (vec "failed write not poisoned" "h->poisoned = true;\n    return errno_to_write_status(err);"
+               "return errno_to_write_status(err);" "786")
+          (vec "failed transient flush leaks fd" "if (transient) close(fd);" "if (transient && !bad) close(fd);" "789")
+          (vec "failed transient flush closes twice" "if (transient) close(fd);"
+               "if (transient) close(fd);\n    if (transient && bad) close(fd);" "789")
+          (vec "skip inode recheck" "(uint64_t)st.st_ino != ed.ed_ino" "false" "803")
+          (vec "reuse unverified fd" "else if (pick & 128)" "else if (false)" "804")
+          (vec "lose generation" "h->selected_manifest_gen = (uint64_t)ev[0];" "h->selected_manifest_gen = 0;" "805")))
 
   ;; Wave 13S leaf mutants (label, fragment occurring exactly once in the leaf source, replacement, and the exact
   ;; "<wave> <check> case <i> got <g> want <w>" tail of the first [MISMATCH] line the bridge must print for it).
@@ -1877,8 +2041,10 @@
     (list (vec "null actions accepted" "(slice-null? a) (slice-null? ops)" "(slice-null? ops)"
                "w14f bounds case 0 got 0 want -1")
           (vec "null plan accepted" "(slice-null? ops) (u> n 64)" "(u> n 64)" "w14f bounds case 1 got 0 want -1")
-          (vec "negative length accepted" "(u> n 64)" "(> n 64)" "w14f bounds case 2 got 0 want -1")
-          (vec "index spills into opcode" "(u> n 64)" "(u> n 65)" "w14f bounds case 3 got 65 want -1")
+          (vec "negative length accepted" "(u> n 64) (< (len ops)" "(> n 64) (< (len ops)"
+               "w14f bounds case 2 got 0 want -1")
+          (vec "index spills into opcode" "(u> n 64) (< (len ops)" "(u> n 65) (< (len ops)"
+               "w14f bounds case 3 got 65 want -1")
           (vec "negative capacity accepted" "(< (len ops) (* 2 n))" "(u< (len ops) (* 2 n))"
                "w14f bounds case 4 got 0 want -1")
           (vec "last row not checked" "(while (< i n)\n      (let ((v i64 (at a i)))"
