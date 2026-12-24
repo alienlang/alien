@@ -67,7 +67,7 @@ void hx_puts(int fd, const char *s) {
     }
 }
 
-long hx_read_file(const char *path, char **out) {
+int64_t hx_read_file(const char *path, char **out) {
     long fd = sys4(56, -100, (long)path, 0, 0); /* openat(AT_FDCWD, path, O_RDONLY) */
     if (fd < 0) return -1;
     size_t len = 0;
@@ -87,7 +87,7 @@ long hx_read_file(const char *path, char **out) {
     sys3(57, fd, 0, 0);
     g_file[len] = '\0';
     *out = g_file;
-    return (long)len;
+    return (int64_t)len;
 }
 
 static long sys6(long n, long a, long b, long c, long d, long e, long f) {
@@ -109,7 +109,7 @@ static size_t hx_page_sz(void) {
     return pg ? pg : 4096u;
 }
 
-static void *hx_guarded_impl(size_t bytes, int lead) {
+static void *hx_guarded_impl(uint64_t bytes, int lead) {
     size_t pg = hx_page_sz();
     if (bytes > ~(size_t)0 - 2 * pg) return 0;
     size_t data = (bytes + pg - 1) / pg * pg;
@@ -124,11 +124,11 @@ static void *hx_guarded_impl(size_t bytes, int lead) {
     return lead ? (unsigned char *)base + pg : (unsigned char *)base + data - bytes;
 }
 
-void *hx_guarded(size_t bytes) { return hx_guarded_impl(bytes, 0); }
-void *hx_guarded_lead(size_t bytes) { return hx_guarded_impl(bytes, 1); }
+void *hx_guarded(uint64_t bytes) { return hx_guarded_impl(bytes, 0); }
+void *hx_guarded_lead(uint64_t bytes) { return hx_guarded_impl(bytes, 1); }
 void *hx_alloc_untyped(size_t bytes) { return hx_guarded_impl(bytes, 0); }
 
-void hx_guarded_free(void *ptr, size_t bytes, int lead) {
+void hx_guarded_free(void *ptr, uint64_t bytes, int lead) {
     if (!ptr) return;
     size_t pg = hx_page_sz();
     if (bytes > ~(size_t)0 - 2 * pg) return;

@@ -42,7 +42,7 @@ void *ampk_bench_sampler_start(void);
 int ampk_bench_sampler_stop(void *h, uint64_t *out_peak);
 uint64_t ampk_bench_mono_ns(void);
 void ampk_bench_snap_paging(int64_t *out_ru4, uint64_t *out_ap5);
-uint32_t ampk_bench_read_p_cap(const char *path);
+int32_t ampk_bench_pread4(const char *path, uint32_t offset, uint8_t *out);
 int32_t ampk_bench_is_physical_ios(void);
 
 _Static_assert(AMPK_OK == 0 && sizeof(ampk_err) == 16u && offsetof(ampk_err, message) == 8u, "ampk_err ABI pin");
@@ -80,48 +80,44 @@ static void ampk_bench_abi_pins(void) {
 #endif
 
 #if defined(__linux__) && !defined(__APPLE__)
-static int parse_status_kb(const char *buf, const char *key, uint64_t *out) {
+/* Shared with the sampler pthread, which has no Alien runtime context. Match only complete field names. */
+static int parse_status_kb(const char *p, const char *key, uint64_t *out) {
     size_t kl = strlen(key);
-    const char *p = buf;
-    while (*p) {
-        if (strncmp(p, key, kl) == 0) {
-            p += kl;
-            while (*p == ' ' || *p == '\t') p++;
-            if (*p < '0' || *p > '9') return 0;
-            uint64_t kb = 0u;
-            while (*p >= '0' && *p <= '9') {
-                uint64_t d = (uint64_t)(*p - '0');
-                if (kb > (UINT64_MAX - d) / 10u) return 0;
-                kb = kb * 10u + d;
-                p++;
-            }
-            if (kb > UINT64_MAX / 1024ull) return 0;
-            *out = kb * 1024ull;
-            return 1;
-        }
-        while (*p && *p != '\n') p++;
-        if (*p == '\n') p++;
+    while (strncmp(p, key, kl) != 0) {
+        p = strchr(p, '\n');
+        if (!p) return 0;
+        p++;
     }
-    return 0;
+    p += kl;
+    while (*p == ' ' || *p == '\t') p++;
+    if (*p < '0' || *p > '9') return 0;
+    /* strtoull overflow saturates above the maximum convertible KiB value. */
+    unsigned long long kb = strtoull(p, NULL, 10);
+    if (kb > UINT64_MAX / 1024u) return 0;
+    *out = kb * 1024u;
+    return 1;
 }
 
-#if !defined(AMPK_ADAPTER_ONLY)
-static int read_linux_anon_swap(uint64_t *out_anon_swap) {
+static void linux_snapshot(uint64_t *out, int full) {
     FILE *f = fopen("/proc/self/status", "r");
-    if (!f) return 0;
+    if (!f) return;
     char buf[8192];
     size_t n = fread(buf, 1u, sizeof(buf) - 1u, f);
     fclose(f);
     buf[n] = '\0';
-    uint64_t anon = 0u, swp = 0u;
+    uint64_t anon, swp;
     if (parse_status_kb(buf, "RssAnon:", &anon) && parse_status_kb(buf, "VmSwap:", &swp) &&
         anon <= UINT64_MAX - swp) {
-        *out_anon_swap = anon + swp;
-        return 1;
+        out[1] = 1u;
+        out[6] = anon + swp;
     }
-    return 0;
+    if (full) {
+        out[0] = parse_status_kb(buf, "VmHWM:", &out[5]);
+        out[2] = parse_status_kb(buf, "RssFile:", &out[7]);
+    }
 }
 
+#if !defined(AMPK_ADAPTER_ONLY)
 typedef struct {
     _Atomic int stop;
     _Atomic int ok;
@@ -130,16 +126,21 @@ typedef struct {
     int started;
 } anon_sampler;
 
+/* The three writers are serialized by pthread_create and pthread_join. */
+static void sample_peak(anon_sampler *s) {
+    uint64_t snapshot[10] = {0};
+    linux_snapshot(snapshot, 0);
+    if (!snapshot[1]) return;
+    atomic_store_explicit(&s->ok, 1, memory_order_relaxed);
+    if (snapshot[6] > atomic_load_explicit(&s->peak, memory_order_relaxed))
+        atomic_store_explicit(&s->peak, snapshot[6], memory_order_relaxed);
+}
+
 static void *anon_sampler_fn(void *arg) {
     anon_sampler *s = (anon_sampler *)arg;
     struct timespec ts = {0, 10000000L}; /* 10 ms sampling cadence (Section 7.4 / 11.3) */
     while (!atomic_load_explicit(&s->stop, memory_order_relaxed)) {
-        uint64_t v = 0u;
-        if (read_linux_anon_swap(&v)) {
-            atomic_store_explicit(&s->ok, 1, memory_order_relaxed);
-            uint64_t cur = atomic_load_explicit(&s->peak, memory_order_relaxed);
-            if (v > cur) atomic_store_explicit(&s->peak, v, memory_order_relaxed);
-        }
+        sample_peak(s);
         nanosleep(&ts, NULL);
     }
     return NULL;
@@ -161,21 +162,7 @@ void ampk_bench_snap_mem(uint64_t *out10) {
         out10[5] = (uint64_t)ru.ru_maxrss;
     }
 #elif defined(__linux__)
-    FILE *f = fopen("/proc/self/status", "r");
-    if (f) {
-        char buf[8192];
-        size_t n = fread(buf, 1u, sizeof(buf) - 1u, f);
-        fclose(f);
-        buf[n] = '\0';
-        uint64_t anon = 0u, swp = 0u;
-        out10[0] = (uint64_t)parse_status_kb(buf, "VmHWM:", &out10[5]);
-        if (parse_status_kb(buf, "RssAnon:", &anon) && parse_status_kb(buf, "VmSwap:", &swp) &&
-            anon <= UINT64_MAX - swp) {
-            out10[1] = 1u;
-            out10[6] = anon + swp;
-        }
-        out10[2] = (uint64_t)parse_status_kb(buf, "RssFile:", &out10[7]);
-    }
+    linux_snapshot(out10, 1);
 #endif
 }
 
@@ -185,8 +172,7 @@ void *ampk_bench_sampler_start(void) {
 #if defined(__linux__) && !defined(__APPLE__)
     anon_sampler *s = (anon_sampler *)calloc(1u, sizeof(*s));
     if (!s) return NULL;
-    uint64_t v = 0u;
-    if (read_linux_anon_swap(&v)) { atomic_store(&s->ok, 1); atomic_store(&s->peak, v); }
+    sample_peak(s);
     if (pthread_create(&s->th, NULL, anon_sampler_fn, s) == 0) s->started = 1;
     return s;
 #else
@@ -201,11 +187,7 @@ int ampk_bench_sampler_stop(void *h, uint64_t *out_peak) {
     if (!s) return 0;
     atomic_store_explicit(&s->stop, 1, memory_order_relaxed);
     if (s->started) pthread_join(s->th, NULL);
-    uint64_t v = 0u;
-    if (read_linux_anon_swap(&v)) {
-        atomic_store(&s->ok, 1);
-        if (v > atomic_load(&s->peak)) atomic_store(&s->peak, v);
-    }
+    sample_peak(s);
     int ok = s->started ? atomic_load(&s->ok) : 0;
     if (out_peak) *out_peak = atomic_load(&s->peak);
     free(s);
@@ -244,8 +226,8 @@ void ampk_bench_snap_paging(int64_t *out_ru4, uint64_t *out_ap5) {
 #endif
 }
 
-uint32_t ampk_bench_read_p_cap(const char *path) {
-    if (!path) return 0u;
+int32_t ampk_bench_pread4(const char *path, uint32_t offset, uint8_t *out) {
+    if (!path || !out) return 0;
 #ifdef O_CLOEXEC
     int fd = open(path, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
 #else
@@ -254,16 +236,15 @@ uint32_t ampk_bench_read_p_cap(const char *path) {
     if (fd < 0) return 0u;
     struct stat st;
     if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) { close(fd); return 0u; }
-    uint8_t b[4] = {0u, 0u, 0u, 0u};
     size_t got = 0u;
     while (got < 4u) {
-        ssize_t r = pread(fd, b + got, 4u - got, (off_t)(640L + 72L + (long)got));
-        if (r < 0) { if (errno == EINTR) continue; close(fd); return 0u; }
-        if (r == 0) { close(fd); return 0u; }
+        ssize_t r = pread(fd, out + got, 4u - got, (off_t)offset + (off_t)got);
+        if (r < 0 && errno == EINTR) continue;
+        if (r <= 0) break;
         got += (size_t)r;
     }
     close(fd);
-    return (uint32_t)b[0] | ((uint32_t)b[1] << 8) | ((uint32_t)b[2] << 16) | ((uint32_t)b[3] << 24);
+    return got == 4u;
 }
 
 int32_t ampk_bench_is_physical_ios(void) {

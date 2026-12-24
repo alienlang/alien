@@ -11,7 +11,7 @@
 (extern-c c-sampler-stop "ampk_bench_sampler_stop" ((h c-ptr) (out-peak c-ptr)) -> i32)
 (extern-c c-mono-ns "ampk_bench_mono_ns" () -> u64)
 (extern-c c-snap-paging "ampk_bench_snap_paging" ((out-ru4 c-ptr) (out-ap5 c-ptr)) -> void)
-(extern-c c-read-p-cap "ampk_bench_read_p_cap" ((path c-ptr)) -> u32)
+(extern-c c-pread4 "ampk_bench_pread4" ((path c-ptr) (offset u32) (out c-ptr)) -> i32)
 (extern-c c-is-phys-ios "ampk_bench_is_physical_ios" () -> i32)
 (extern-c c-open-path "ampk_open_path" ((path c-ptr) (opts c-ptr) (out-m c-ptr) (err c-ptr)) -> i32)
 (extern-c c-sample "ampk_sample" ((m c-ptr) (samp c-ptr) (out-tok c-ptr) (err c-ptr)) -> i32)
@@ -21,6 +21,12 @@
 (extern-c c-logits "ampk_logits" ((m c-ptr) (out-v c-ptr)) -> c-ptr)
 (extern-c c-metal-profile "ampk_metal_active_profile" ((m c-ptr)) -> u32)
 (extern-c c-close "ampk_close" ((m c-ptr)) -> void)
+
+;; Read META.P as little-endian before the timed region, using the unused gap before sampling options.
+(def- read-p-cap ((path int) (tmp int)) -> i64 !ffi
+  (if (fx= (c-pread4 path (fx+ 640 72) (ffi-ptr-add tmp 24)) 0) 0
+    (fx+ (fx+ (ffi-read-u8 tmp 24) (fxshl (ffi-read-u8 tmp 25) 8))
+         (fx+ (fxshl (ffi-read-u8 tmp 26) 16) (fxshl (ffi-read-u8 tmp 27) 24)))))
 
 ;; Initialize greedy ampk_sampling struct at samp48 ({0.0, 0, 1.0, 0.0, 1.0, 0u}).
 (def- init-greedy-samp ((samp int)) -> i64 (!ffi)
@@ -573,7 +579,7 @@
                       (st
                         (if (not (fx= orc 0))
                           3
-                          (let* ((pcap (c-read-p-cap mp-buf))
+                          (let* ((pcap (read-p-cap mp-buf tmp))
                                  (pchunks (if (fx> pcap 0) (fx/ (fx+ np (fx- pcap 1)) pcap) 1))
                                  (rv (if (and warm (verify-warm-reset m pbuf np tmp err)) 1 0)))
                             (if (and warm (fx= rv 0))
