@@ -1,0 +1,366 @@
+;;; tests/web/web_ambient_shadow_test.aln -- A program's own *, u64 and u64-or are harmless.
+;;; Top-level definitions of a program are ambient: they shadow builtins inside imported
+;;; modules, macro bodies included (tests/regress/neon/neon_r16_macro_cache_parity.aln).
+;;; This program defines a fixnum *, a lossy u64 and a lossy (u64-or word 0), then checks the
+;;; URL gate, the HTML text escaper and the request-target validators against a spec for every
+;;; byte value at every position: their SWAR gates once took 8-byte splat constants from such
+;;; calls. It also checks the literal words of the HTTP/1.1 keep-alive head match and of the
+;;; word-store emitters (response head, keep-alive tail, ID tables, table pages).
+;;; Run with:
+;;;   build/alien --lib-dir lib --strict-types -O2 --caps none \
+;;;     --file tests/web/web_ambient_shadow_test.aln --run main
+;;;   (also -O1 and --gc-size 65536)
+
+(import result :as res)
+(import web.html :as wh)
+(import web.html_escape :as esc)
+(import web.types :as wt)
+(import web.h1 :as h1)
+
+;; App-local fixnum multiply: wraps at the fixnum width instead of growing an exact integer.
+(def * ((a i64) (b i64)) -> i64 (fx* a b))
+
+;; App-local u64 helper (not the builtin cast): 0 becomes the lane 7 high bit, a word loses
+;; byte lane 3 and bit 1, a number below 2^32 has bit 1 flipped: no literal survives a cast.
+(def u64 ((x int)) -> int
+  (cond ((u64= x 0) 9223372036854775808)
+        ((u64< x 4294967296) (u64-xor x 2))
+        (t (u64-and x 18446744069431361533))))
+
+;; App-local u64-or: exact, except that a nonzero word or-ed with 0 changes: 0x80 in every
+;; lane loses lane 7, a number below 2^24 has bits 0 and 24 flipped and any other word keeps
+;; only the high bit of lane 3. SWAR verdicts read only high bits: just wrapped literals break.
+(def u64-or ((a int) (b int)) -> int
+  (cond ((not (u64= b 0)) (u64-xor (u64-xor a b) (u64-and a b)))
+        ((u64= a 9259542123273814144) 36170086419038336)
+        ((u64= a 0) 0)
+        ((u64< a 16777216) (u64-xor a 16777217))
+        (t (u64-and a 18446744071578845183))))
+
+;; Abort on the first failing check with its label.
+(def- chk ((label str) (ok bool)) -> bool
+  (if ok t (error (cat "FAIL web_ambient_shadow_test: " label))))
+
+;; s repeated n times after acc.
+(def- repeat-str ((s str) (n i64) (acc str)) -> str
+  (if (fx<= n 0) acc (repeat-str s (fx- n 1) (cat acc s))))
+
+;; Spec HTML text escaper for the 5 special bytes.
+(def- spec-esc ((s str) (i i64) (sb !strbuf)) -> str
+  (if (fx>= i (len s)) (strbuf-to-str sb)
+    (let ((b (byte s i)))
+      (spec-esc s (fx+ i 1)
+        (cond ((fx= b 60) (strbuf-push-str! sb "&lt;"))
+              ((fx= b 62) (strbuf-push-str! sb "&gt;"))
+              ((fx= b 38) (strbuf-push-str! sb "&amp;"))
+              ((fx= b 34) (strbuf-push-str! sb "&quot;"))
+              ((fx= b 39) (strbuf-push-str! sb "&#x27;"))
+              (t (strbuf-push-byte! sb b)))))))
+
+;; Spec URL attribute value: the allowlist gate result, HTML-escaped.
+(def- spec-url ((u str)) -> str (spec-esc (esc/html-safe-url u) 0 (strbuf-new 16)))
+
+;; Emitted URL attribute value.
+(def- got-url ((u str)) -> str (strbuf-to-str (esc/strbuf-push-safe-url! (strbuf-new 16) u)))
+
+;; Escaped HTML text.
+(def- got-text ((s str)) -> str (strbuf-to-str (esc/strbuf-push-html-text! (strbuf-new 16) s)))
+
+;; True iff b is an ASCII hex digit.
+(def- hexd ((b i64)) -> bool
+  (or (and (fx>= b 48) (fx<= b 57)) (and (fx>= b 65) (fx<= b 70))
+      (and (fx>= b 97) (fx<= b 102))))
+
+;; Spec request target s[i..end): -2 invalid, -1 valid without '?', else the first '?' index.
+(def- spec-vt ((s str) (i i64) (end i64) (q i64)) -> i64
+  (if (fx>= i end) q
+    (let ((b (byte s i)))
+      (cond
+        ((fx= b 37)
+         (if (and (fx< (fx+ i 2) end) (hexd (byte s (fx+ i 1))) (hexd (byte s (fx+ i 2))))
+           (spec-vt s (fx+ i 3) end q)
+           -2))
+        ((fx= b 63) (spec-vt s (fx+ i 1) end (if (fx< q 0) i q)))
+        ((and (fx>= b 33) (fx<= b 126) (not (fx= b 35))) (spec-vt s (fx+ i 1) end q))
+        (t -2)))))
+
+;; Every byte value at every position j of pfx + n filler bytes matches the spec URL gate
+;; (an empty pfx also sweeps the bytes of a scheme prefix carried in fill).
+(def- url-sweep ((pfx str) (n i64) (maxn i64) (j i64) (b i64) (fill str) (k i64)) -> i64
+  (cond
+    ((fx> n maxn) k)
+    ((fx>= j n) (url-sweep pfx (fx+ n 1) maxn 0 0 fill k))
+    ((fx>= b 256) (url-sweep pfx n maxn (fx+ j 1) 0 fill k))
+    (t (let ((u (cat pfx (sub fill 0 j) (bytes-byte b) (sub fill (fx+ j 1) n))))
+         (chk (cat "url " pfx " n=" (str n) " j=" (str j) " b=" (str b))
+              (equal (got-url u) (spec-url u)))
+         (url-sweep pfx n maxn j (fx+ b 1) fill (fx+ k 1))))))
+
+;; Every byte value at every position j of n filler bytes is escaped as the spec says.
+(def- text-sweep ((n i64) (maxn i64) (j i64) (b i64) (fill str) (k i64)) -> i64
+  (cond
+    ((fx> n maxn) k)
+    ((fx>= j n) (text-sweep (fx+ n 1) maxn 0 0 fill k))
+    ((fx>= b 256) (text-sweep n maxn (fx+ j 1) 0 fill k))
+    (t (let ((s (cat (sub fill 0 j) (bytes-byte b) (sub fill (fx+ j 1) n))))
+         (chk (cat "text n=" (str n) " j=" (str j) " b=" (str b))
+              (equal (got-text s) (spec-esc s 0 (strbuf-new 16))))
+         (text-sweep n maxn j (fx+ b 1) fill (fx+ k 1))))))
+
+;; A special byte at every position p, a second one at every position q >= p.
+(def- text-pair-sweep ((n i64) (maxn i64) (p i64) (q i64) (fill str) (k i64)) -> i64
+  (cond
+    ((fx> n maxn) k)
+    ((fx>= p n) (text-pair-sweep (fx+ n 1) maxn 0 0 fill k))
+    ((fx>= q n) (text-pair-sweep n maxn (fx+ p 1) (fx+ p 1) fill k))
+    (t (let* ((c (fxmod (fx+ p (fx+ q n)) 5))
+              (sp (sub "<>&\"'<" c (fx+ c 1)))
+              (s1 (cat (sub fill 0 p) sp (sub fill (fx+ p 1) n)))
+              (s (cat (sub s1 0 q) sp (sub s1 (fx+ q 1) n))))
+         (chk (cat "text2 n=" (str n) " p=" (str p) " q=" (str q))
+              (equal (got-text s) (spec-esc s 0 (strbuf-new 16))))
+         (text-pair-sweep n maxn p (fx+ q 1) fill (fx+ k 1))))))
+
+;; Keep-alive fast GET builder result for target tg as "len(path):path?query" (or "nil"); a
+;; target without '?' also shows the request id, which must be the one carried by base.
+(def- fast-get ((tg str) (tail str) (base wt/WebReq)) -> str
+  (let* ((raw (cat "GET " tg tail))
+         (r (h1/try-fast-get-req-base raw (len raw) 65536 tail (len tail) base)))
+    (cond ((null r) "nil")
+          ((fx= (spec-vt tg 0 (len tg) -1) -1)
+           (cat (wt/webreq-path r) "?" (wt/webreq-raw-query r) "#" (wt/webreq-req-id r)))
+          (t (cat (str (len (wt/webreq-path r))) ":" (wt/webreq-path r) "?"
+                  (wt/webreq-raw-query r))))))
+
+;; Spec of fast-get (origin-form targets only).
+(def- spec-fast ((tg str)) -> str
+  (let ((q (spec-vt tg 0 (len tg) -1)))
+    (cond ((or (fx< q -1) (not (fx= (byte tg 0) 47))) "nil")
+          ((fx< q 0) (cat tg "?#rid"))
+          (t (cat (str q) ":" (sub tg 0 q) "?" (sub tg (fx+ q 1) (len tg)))))))
+
+;; Every byte value at every position j of a target of length n (2..maxn), "/"-led unless
+;; j = 0, through valid-target-split (alone and behind a hostile 3-byte prefix) and the fast
+;; GET builder.
+(def- target-sweep ((n i64) (maxn i64) (j i64) (b i64) (fill str) (tail str) (base wt/WebReq)
+                    (k i64)) -> i64
+  (cond
+    ((fx> n maxn) k)
+    ((fx>= j n) (target-sweep (fx+ n 1) maxn 0 0 fill tail base k))
+    ((fx>= b 256) (target-sweep n maxn (fx+ j 1) 0 fill tail base k))
+    (t (let* ((tg (if (fx= j 0) (cat (bytes-byte b) (sub fill 1 n))
+                    (cat "/" (sub fill 1 j) (bytes-byte b) (sub fill (fx+ j 1) n))))
+              (want (spec-vt tg 0 n -1))
+              (pre (cat "x#?" tg " "))
+              (lbl (cat " n=" (str n) " j=" (str j) " b=" (str b))))
+         (chk (cat "vt" lbl) (fx= (h1/valid-target-split tg 0 0 n) want))
+         (chk (cat "vt-off" lbl)
+              (fx= (h1/valid-target-split pre 3 3 (fx+ n 3))
+                   (if (fx< want 0) want (fx+ want 3))))
+         (chk (cat "fast" lbl) (equal (fast-get tg tail base) (spec-fast tg)))
+         (target-sweep n maxn j (fx+ b 1) fill tail base (fx+ k 3))))))
+
+;; m copies of the 8-byte word with byte b in lane j of fill.
+(def- lane-str ((m i64) (j i64) (b i64) (fill str)) -> str
+  (repeat-str (cat (sub fill 0 j) (bytes-byte b) (sub fill (fx+ j 1) 8)) m ""))
+
+;; Every byte value in lane j of all m words at once: the words of one input share their SWAR
+;; constants, so a constant that is wrong in one lane shows only when no other word objects.
+(def- lane-sweep ((m i64) (j i64) (b i64) (fill str) (tail str) (base wt/WebReq)
+                  (k i64)) -> i64
+  (cond
+    ((fx> m 6) k)
+    ((fx>= j 8) (lane-sweep (fx+ m 1) 0 0 fill tail base k))
+    ((fx>= b 256) (lane-sweep m (fx+ j 1) 0 fill tail base k))
+    (t (let* ((s (lane-str m j b fill)) (n (fx* m 8)) (tg (cat "/" (sub s 1 n)))
+              (u (cat "https://" s)) (v (cat "/" s))
+              (lbl (cat " m=" (str m) " j=" (str j) " b=" (str b))))
+         (chk (cat "lane vt" lbl) (fx= (h1/valid-target-split s 0 0 n) (spec-vt s 0 n -1)))
+         (chk (cat "lane fast" lbl) (equal (fast-get tg tail base) (spec-fast tg)))
+         (chk (cat "lane url" lbl) (equal (got-url u) (spec-url u)))
+         (chk (cat "lane path" lbl) (equal (got-url v) (spec-url v)))
+         (chk (cat "lane text" lbl) (equal (got-text s) (spec-esc s 0 (strbuf-new 16))))
+         (lane-sweep m j (fx+ b 1) fill tail base (fx+ k 5))))))
+
+;; '?' at every position p, then a second '?', '#', '%' or '%4' at every position q > p.
+(def- qmark-sweep ((n i64) (maxn i64) (p i64) (q i64) (fill str) (tail str) (base wt/WebReq)
+                   (k i64)) -> i64
+  (cond
+    ((fx> n maxn) k)
+    ((fx>= p n) (qmark-sweep (fx+ n 1) maxn 1 1 fill tail base k))
+    ((fx>= q n) (qmark-sweep n maxn (fx+ p 1) (fx+ p 1) fill tail base k))
+    (t (let* ((t1 (cat "/" (sub fill 1 p) "?" (sub fill (fx+ p 1) n)))
+              (ins (case (fxand q 3) (0 "?") (1 "#") (2 "%") (else "%4")))
+              (tg (if (fx= q p) t1
+                    (sub (cat (sub t1 0 q) ins (sub t1 (fx+ q 1) n) "zzz") 0 n)))
+              (lbl (cat " n=" (str n) " p=" (str p) " q=" (str q))))
+         (chk (cat "q vt" lbl) (fx= (h1/valid-target-split tg 0 0 n) (spec-vt tg 0 n -1)))
+         (chk (cat "q fast" lbl) (equal (fast-get tg tail base) (spec-fast tg)))
+         (qmark-sweep n maxn p (fx+ q 1) fill tail base (fx+ k 2))))))
+
+;; '?' at position p, then every byte value at every position j > p (the '?'-found tails).
+(def- qbyte-sweep ((n i64) (maxn i64) (p i64) (j i64) (b i64) (fill str) (tail str)
+                   (base wt/WebReq) (k i64)) -> i64
+  (cond
+    ((fx> n maxn) k)
+    ((fx>= j n) (qbyte-sweep (fx+ n 1) maxn p (fx+ p 1) 0 fill tail base k))
+    ((fx>= b 256) (qbyte-sweep n maxn p (fx+ j 1) 0 fill tail base k))
+    (t (let* ((tg (cat "/" (sub fill 1 p) "?" (sub fill (fx+ p 1) j) (bytes-byte b)
+                       (sub fill (fx+ j 1) n)))
+              (lbl (cat " n=" (str n) " p=" (str p) " j=" (str j) " b=" (str b))))
+         (chk (cat "qb vt" lbl) (fx= (h1/valid-target-split tg 0 0 n) (spec-vt tg 0 n -1)))
+         (chk (cat "qb fast" lbl) (equal (fast-get tg tail base) (spec-fast tg)))
+         (qbyte-sweep n maxn p j (fx+ b 1) fill tail base (fx+ k 2))))))
+
+;; Status-200 response head prefix (with or without "content-length: ").
+(def- head-200 ((bl bool)) -> str
+  (strbuf-to-str (h1/push-head-prefix! 200 nil bl (strbuf-new 64))))
+
+;; "name=value;" for every header.
+(def- show-hdrs ((hs (list (pair str str))) (sb !strbuf)) -> str
+  (if (null hs) (strbuf-to-str sb)
+    (show-hdrs (cdr hs)
+      (strbuf-push-str! sb (cat (car (car hs)) "=" (cdr (car hs)) ";")))))
+
+;; Parse of "GET / HTTP/1.1", "Host: " host, the header line ln, then extra: the keep-alive
+;; flag and the headers, or the error status.
+(def- parse-host-line ((host str) (ln str) (extra str)) -> str
+  (let ((raw (cat "GET / HTTP/1.1\r\nHost: " host "\r\n" ln extra)))
+    (match (h1/parse-h1-at (cat raw "\r\n\r\n") 0 (len raw) nil nil)
+      ((res/Err st) (cat "err " (str st)))
+      ((res/Ok hd) (cat (if (h1/h1head-keep-alive hd) "ka " "close ")
+                        (show-hdrs (h1/h1head-headers hd) (strbuf-new 64)))))))
+
+;; parse-host-line with host "a".
+(def- parse-line ((ln str) (extra str)) -> str (parse-host-line "a" ln extra))
+
+;; Every byte value at every position j of the 22-byte line ln: the two-header fast head match
+;; agrees with the general header loop, which a third header forces.
+(def- conn-sweep ((ln str) (j i64) (b i64) (k i64)) -> i64
+  (cond
+    ((fx>= j (len ln)) k)
+    ((fx>= b 256) (conn-sweep ln (fx+ j 1) 0 k))
+    (t (let* ((s (cat (sub ln 0 j) (bytes-byte b) (sub ln (fx+ j 1) (len ln))))
+              (got (parse-line s "")) (ref (parse-line s "\r\nx: y")))
+         (chk (cat "conn j=" (str j) " b=" (str b))
+              (equal got (if (string-eq-at ref 0 "err") ref (sub ref 0 (fx- (len ref) 4)))))
+         (conn-sweep ln j (fx+ b 1) (fx+ k 1))))))
+
+;; The keep-alive head match compares three whole words: 22 NUL bytes, and the exact line with
+;; one word replaced by its (u64 word) image, are bad header lines.
+(def- conn-checks () -> i64
+  (let ((z (bytes-byte 0)) (ln "Connection: keep-alive"))
+    (chk "conn valid" (equal (parse-line ln "") "ka host=a;connection=keep-alive;"))
+    (chk "conn 22 NUL" (equal (parse-line (repeat-str z 22 "") "") "err 400"))
+    (chk "conn word 0" (equal (parse-line (cat "Aon" z "ection: keep-alive") "") "err 400"))
+    (chk "conn word 1" (equal (parse-line (cat "Connectimn:" z "keep-alive") "") "err 400"))
+    (chk "conn word 2" (equal (parse-line (cat "Connection: keep-" z "live") "") "err 400"))
+    (chk "conn word 0 NUL"
+         (equal (parse-line (cat (repeat-str z 8 "") "on: keep-alive") "") "err 400"))
+    (chk "conn tail in host"
+         (equal (parse-host-line "step-alive1234" "Connection: keep-dead1" "")
+                "ka host=step-alive1234;connection=keep-dead1;"))
+    (conn-sweep ln 0 0 7)))
+
+;; Spec link cell of ID-table row i: the alternate URL on every stride-th row, else pfx + id
+;; (blocked for a rejected, nil pfx).
+(def- id-href ((i i64) (v str) (stride i64) (pfx (? str))) -> str
+  (cond ((and (fx> stride 0) (fx= (fxmod i stride) 0)) "/alt?a&amp;b")
+        ((null pfx) "#blocked-url")
+        (t (cat pfx v))))
+
+;; Spec ID-table rows i..rows-1 (names "a<" id "b", mid / last row tails "\n" / "!").
+(def- id-rows ((i i64) (rows i64) (base i64) (stride i64) (pfx (? str)) (acc str)) -> str
+  (if (fx>= i rows) acc
+    (let ((v (str (fx+ base i))))
+      (id-rows (fx+ i 1) rows base stride pfx
+        (cat acc v "</td><td>a&lt;" v "b</td><td><a href=\"" (id-href i v stride pfx)
+             (if (fx< (fx+ i 1) rows) "\n" "!"))))))
+
+;; Seven emitted ID-table rows from base match the spec.
+(def- id-check ((base i64) (stride i64) (pfx (? str))) -> bool
+  (let ((rows (esc/strbuf-push-id-table-rows! (strbuf-push-str! (strbuf-new 64) "<t>") 7 base
+                "a<" "b" pfx stride "/alt?a&b" "\n" "!" 65536)))
+    (chk (cat "id rows " (str base) " / " (str stride))
+         (equal (strbuf-to-str rows) (cat "<t>" (id-rows 0 7 base stride pfx ""))))))
+
+;; ID-table rows at every id width and stride, with a valid and a rejected URL prefix.
+(def- id-checks ((bases (list i64)) (stride i64) (k i64)) -> i64
+  (cond
+    ((null bases) k)
+    ((fx> stride 5) (id-checks (cdr bases) 0 k))
+    (t (id-check (car bases) stride "/u/")
+       (id-check (car bases) stride nil)
+       (id-checks bases (fx+ stride 1) (fx+ k 2)))))
+
+;; Spec table-page rows i..rows-1: name "n<" id, URL "https://e.x/" id (blocked for odd ids).
+(def- page-rows ((i i64) (rows i64) (base i64) (acc str)) -> str
+  (if (fx>= i rows) acc
+    (let* ((id (fx+ base i)) (v (str id)))
+      (page-rows (fx+ i 1) rows base
+        (cat acc "<tr><td>" v "</td><td>n&lt;" v "</td><td><a href=\""
+             (if (fx= (fxand id 1) 0) (cat "https://e.x/" v) "#blocked-url")
+             "\">go</a></td></tr>")))))
+
+;; A table page of six rows from base matches its spec markup.
+(def- page-check ((base i64)) -> bool
+  (chk (cat "table page " (str base))
+       (equal (wh/safehtml-bytes
+                (wh/html-render-table-page-safe "T" base 6
+                  (lambda ((i i64)) -> str (cat "n<" (str i)))
+                  (lambda ((i i64)) -> str
+                    (cat (if (fx= (fxand i 1) 0) "https://e.x/" "javascript:") (str i)))
+                  "go"))
+              (cat "<!doctype html><html><head><title>T</title></head><body><table><tbody>"
+                   (page-rows 0 6 base "") "</tbody></table></body></html>"))))
+
+;; Response head prefix, keep-alive framing tail and both table row loops match their spec.
+(def- word-checks () -> i64
+  (let ((nosniff "HTTP/1.1 200 OK\r\nx-content-type-options: nosniff\r\n"))
+    (chk "head 200" (equal (head-200 nil) (cat nosniff "content-length: ")))
+    (chk "head 200 bodyless" (equal (head-200 t) nosniff))
+    (chk "ka tail" (equal (strbuf-to-str (h1/append-framing-tail! nil 5 t (strbuf-new 64)))
+                          "5\r\nconnection: keep-alive\r\n\r\n"))
+    (page-check 7) (page-check 9996) (page-check 1000000000000)
+    (id-checks '(0 7 97 997 9997 1000000000000) 0 6)))
+
+;; Witnesses first (the fixed XSS / SP / LF bypass inputs), then the per-position sweeps.
+(def main () -> str
+  (let* ((fill "abcdefghijklmnopqrstuvwxyz0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ-._~")
+         (nohex "ghijklmnopqrstuvwxyzGHIJKLMNOPQRSTUVWXYZghijklmnopqrstuvwxyz")
+         (tail " HTTP/1.1\r\nHost: example.com\r\nConnection: keep-alive\r\n\r\n")
+         (base (wt/make-webreq (wt/ProtoH1) "GET" "" "" "example.com" nil (vec) (wt/ReqEmpty)
+                 "" "" 0 "rid")))
+    (chk "witness xss" (equal (got-url "https://a.b/xxx\"onclick=alert(1)")
+                              "https://a.b/xxx&quot;onclick=alert(1)"))
+    (chk "witness blocked" (equal (got-url "") "#blocked-url"))
+    (chk "witness NUL scheme"
+         (equal (got-url (cat (repeat-str (bytes-byte 0) 8 "") "abcdefgh")) "#blocked-url"))
+    (chk "witness js" (equal (got-url "javascript:alert(1)") "#blocked-url"))
+    (chk "witness sp" (fx= (h1/valid-target-split "/abcdef g" 0 0 9) -2))
+    (chk "witness lf"
+         (fx= (h1/valid-target-split (cat "/abcdef" (bytes-byte 10) "x") 0 0 9) -2))
+    (chk "witness fast sp" (equal (fast-get "/abcdef g/zz" tail base) "nil"))
+    (chk "witness text" (equal (got-text "<b>") "&lt;b&gt;"))
+    (chk "witness img" (equal (got-text "<img src=x onerror=alert(1)>")
+                              "&lt;img src=x onerror=alert(1)&gt;"))
+    (chk "own *, u64 and u64-or"
+         (and (fx= (* 6 7) 42) (u64= (u64 0) 9223372036854775808) (u64= (u64 5) 7)
+              (u64= (u64 18446744073709551615) 18446744069431361533)
+              (u64= (u64-or 6 3) 7) (u64= (u64-or 0 0) 0) (u64= (u64-or 6 0) 16777223)
+              (u64= (u64-or 18446744073709551615 0) 18446744071578845183)
+              (u64= (u64-or 9259542123273814144 0) 36170086419038336)))
+    (let* ((kw (fx+ (word-checks) (conn-checks)))
+           (kt (text-pair-sweep 1 40 0 0 fill (text-sweep 0 40 0 0 fill kw)))
+           (k0 (url-sweep "" 0 24 0 0 "https://example.com/p?q=1" kt))
+           (k1 (url-sweep "https://" 0 40 0 0 fill k0))
+           (k2 (url-sweep "/" 0 40 0 0 fill k1))
+           (k3 (url-sweep "http://" 0 33 0 0 fill k2))
+           (kn (target-sweep 41 48 0 0 nohex tail base
+                 (target-sweep 2 17 0 0 nohex tail base k3)))
+           (kl (lane-sweep 1 0 0 nohex tail base (lane-sweep 1 0 0 "00000000" tail base kn)))
+           (k4 (target-sweep 2 48 0 0 fill tail base kl))
+           (k5 (qmark-sweep 2 48 1 1 fill tail base k4))
+           (k6 (qbyte-sweep 5 48 3 4 0 fill tail base k5))
+           (k7 (qbyte-sweep 13 48 11 12 0 fill tail base k6)))
+      (cat "PASS web_ambient_shadow_test (" (str (fx+ k7 10)) " checks)"))))

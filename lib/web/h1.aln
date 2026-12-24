@@ -161,11 +161,6 @@
             (25 (equal k "strict-transport-security"))
             (else nil))
           (and (fx> kn 0) (fx<= kn 256) (slice-tchar-loop k 0 kn)))))
-  ;; Compile-time 8-byte little-endian splat of octet b into an unsigned 64-bit integer literal.
-  (defmacro h1-u64-splat (b)
-    (let ((go (lambda (me k acc) (if (= k 0) acc (me me (- k 1) (+ (* acc 256) b))))))
-      (go go 8 0)))
-
   ;; Compact 8-byte u64 SWAR target validator: high-bit mask (& 0x80..80) is 0 iff all 8 bytes are [33..126] excluding '#' (35) and '%' (37).
   (defmacro target-u64-bad-k (w lo33 one m25 m23)
     `(let ((tu--w ,w))
@@ -174,10 +169,11 @@
                        (u64- (u64-xor tu--w ,m23) ,one)))))
 
   ;; Standalone 8-byte u64 SWAR target validator returning high-bit mask (0 iff all 8 bytes are valid non-'#'/non-'%' target ASCII).
+  ;; Literal splats: a program's top-level * or u64 shadows macro-time math and u64 casts here.
   (defmacro target-u64-bad (w)
-    `(u64-and (target-u64-bad-k ,w (u64 (h1-u64-splat 33)) (u64 (h1-u64-splat 1))
-                                (u64 (h1-u64-splat 37)) (u64 (h1-u64-splat 35)))
-              (u64 (h1-u64-splat 128))))
+    `(u64-and (target-u64-bad-k ,w 2387225703656530209 72340172838076673
+                                2676586395008836901 2531906049332683555)
+              9259542123273814144))
 
   ;; Compute 8-byte u64 SWAR high-bit mask for any '?' (0x3F) byte inside w sharing constants one, m3f, hi.
   (defmacro qmark-u64-mask-k (w one m3f hi)
@@ -186,7 +182,7 @@
 
   ;; Standalone 8-byte u64 SWAR '?' high-bit mask.
   (defmacro qmark-u64-mask (w)
-    `(qmark-u64-mask-k ,w (u64 (h1-u64-splat 1)) (u64 (h1-u64-splat 63)) (u64 (h1-u64-splat 128))))
+    `(qmark-u64-mask-k ,w 72340172838076673 4557430888798830399 9259542123273814144))
 
   ;; Branchless 4-byte u32 SWAR target validator: 0 iff all 4 bytes are visible ASCII [33..126] excluding '#' (35) and '%' (37).
   (defmacro target-u32-bad (w)
@@ -213,11 +209,11 @@
             (valid-target-loop s start (fx+ i 1) end stop))
            (t nil))))
       ((fx<= (fx+ i 8) end)
-       (if (u64= (target-u64-bad (bytes-u64-at s i)) (u64 0))
+       (if (u64= (target-u64-bad (bytes-u64-at s i)) 0)
          (valid-target-loop s start (fx+ i 8) end stop)
          (valid-target-loop s start i end (fx+ i 8))))
       ((fx>= i end) t)
-      ((and (fx>= (fx- end 8) start) (u64= (target-u64-bad (bytes-u64-at s (fx- end 8))) (u64 0))) t)
+      ((and (fx>= (fx- end 8) start) (u64= (target-u64-bad (bytes-u64-at s (fx- end 8))) 0)) t)
       (t (valid-target-loop s start i end end))))
   ;; Scalar fallback target validator and first-'?' finder over s[i..end) (-2 invalid, -1 no '?').
   (def- valid-target-split-slow ((s str) (i i64) (end i64) (qpos i64)) -> i64
@@ -235,24 +231,26 @@
     (cond
       ((fx<= (fx+ i 8) end)
        (let ((w (bytes-u64-at s i)))
-         (if (u64= (target-u64-bad w) (u64 0))
+         (if (u64= (target-u64-bad w) 0)
            (let ((qm (qmark-u64-mask w)) (nxt (fx+ i 8)))
-             (if (u64= qm (u64 0))
+             (if (u64= qm 0)
                (if (fx= nxt end) -1 (valid-target-split-u64 s start nxt end))
                (let ((q (fx+ i (fxshr (i64-ctz qm) 3))) (rem (fx- end nxt)))
                  (cond ((fx<= rem 0) q)
                        ((and (fx<= rem 8) (fx>= (fx- end 8) start)
-                             (u64= (target-u64-bad (bytes-u64-at s (fx- end 8))) (u64 0))) q)
+                             (u64= (target-u64-bad (bytes-u64-at s (fx- end 8))) 0)) q)
                        ((and (fx> rem 8) (fx<= rem 16)
                              (u64= (u64-or (target-u64-bad (bytes-u64-at s nxt))
-                                           (target-u64-bad (bytes-u64-at s (fx- end 8)))) (u64 0))) q)
+                                           (target-u64-bad (bytes-u64-at s (fx- end 8))))
+                                   0))
+                        q)
                        ((valid-target-loop s start nxt end 0) q) (t -2)))))
            (valid-target-split-slow s i end -1))))
       ((fx>= i end) -1)
       ((fx>= (fx- end 8) start)
        (let* ((t0 (fx- end 8)) (w (bytes-u64-at s t0)))
-         (if (u64= (target-u64-bad w) (u64 0))
-           (let ((qm (qmark-u64-mask w))) (if (u64= qm (u64 0)) -1 (fx+ t0 (fxshr (i64-ctz qm) 3))))
+         (if (u64= (target-u64-bad w) 0)
+           (let ((qm (qmark-u64-mask w))) (if (u64= qm 0) -1 (fx+ t0 (fxshr (i64-ctz qm) 3))))
            (valid-target-split-slow s i end -1))))
       ((fx<= (fx+ i 4) end)
        (let ((w0 (bytes-u32-at s i)))
@@ -273,9 +271,9 @@
   ;; Compact loop-free 9..40 B u64 SWAR target validator + first-'?' finder (tlen == 8 is inlined in try-fast-get-req-base).
   (def- valid-target-split-short ((s str) (start i64) (end i64)) -> i64
     (let* ((tlen (fx- end start))
-           (lo33 (u64-or (h1-u64-splat 33) 0)) (one (u64-or (h1-u64-splat 1) 0))
-           (m25 (u64-or (h1-u64-splat 37) 0)) (m23 (u64-or (h1-u64-splat 35) 0))
-           (m3f (u64-or (h1-u64-splat 63) 0)) (hi (u64-or (h1-u64-splat 128) 0))
+           (lo33 2387225703656530209) (one 72340172838076673)
+           (m25 2676586395008836901) (m23 2531906049332683555)
+           (m3f 4557430888798830399) (hi 9259542123273814144)
            (w0 (bytes-u64-at s start))
            (b0 (target-u64-bad-k w0 lo33 one m25 m23))
            (t0 (fx- end 8))
@@ -390,9 +388,10 @@
       (let* ((p6 (fx+ pos 6)) (eol (find-crlf buf p6)) (host-only (fx= eol end))
              (with-conn (and (not host-only) (fx>= eol pos) (fx= (fx- end eol) 24)
                              (let ((c (fx+ eol 2)))
-                               (and (u64= (bytes-u64-at buf c) (u64 7598807758576447299))
-                                    (u64= (bytes-u64-at buf (fx+ c 8)) (u64 8098991015672311407))
-                                    (u64= (bytes-u64-at buf (fx+ c 14)) (u64 7311146959290331237)))))))
+                               (and
+                                 (u64= (bytes-u64-at buf c) 7598807758576447299)
+                                 (u64= (bytes-u64-at buf (fx+ c 8)) 8098991015672311407)
+                                 (u64= (bytes-u64-at buf (fx+ c 14)) 7311146959290331237))))))
         (if (or host-only with-conn)
           (let ((host (parse-host-value buf p6 eol)))
             (if (null host) nil
@@ -529,10 +528,8 @@
                (qpos (cond
                        ((fx= tlen 8)
                         (let ((w0 (bytes-u64-at raw 4)))
-                          (if (u64= (u64-and (target-u64-bad-k w0 (h1-u64-splat 33) (h1-u64-splat 1)
-                                                               (h1-u64-splat 37) (h1-u64-splat 35))
-                                             (h1-u64-splat 128)) 0)
-                            (let ((qm (qmark-u64-mask-k w0 (h1-u64-splat 1) (h1-u64-splat 63) (h1-u64-splat 128))))
+                          (if (u64= (target-u64-bad w0) 0)
+                            (let ((qm (qmark-u64-mask w0)))
                               (if (u64= qm 0) -1 (fx+ 4 (fxshr (i64-ctz qm) 3))))
                             (valid-target-split-slow raw 4 sp2 -1))))
                        ((and (fx>= tlen 4) (fx< tlen 8))
@@ -629,14 +626,21 @@
   (def response-bytes ((resp wt/WebResp)) -> str
     (match (wt/webresp-body resp) ((wt/RespBytes b) b) ((wt/RespHtml doc) (html/safehtml-bytes doc)) (_ "")))
   ;; Push HTTP/1.1 status line, non-reserved headers, canonical nosniff, and optional "content-length: " onto sb0.
+  ;; Literal words fit a fixnum (at most 7 bytes): no cast to shadow, no boxed constant.
   (def push-head-prefix! ((st i64) (hs (list (pair str str))) (bodyless bool) (sb0 !strbuf)) -> !strbuf
     (let* (((sb1 !strbuf)
             (if (fx= st 200)
-              (strbuf-push-byte! (strbuf-push-u64! (strbuf-push-u64! sb0 (u64 3543824036068086856)) (u64 957946345412375072)) 10)
+              (strbuf-push-byte!
+                (strbuf-push-u16!
+                  (strbuf-push-u56! (strbuf-push-u56! sb0 13001928209617992) 22271914499252273)
+                  3403)
+                10)
               (strbuf-push-str! sb0 (cat "HTTP/1.1 " (str st) " " (wt/http-status-reason st) "\r\n"))))
            ((sb2 !strbuf) (strbuf-push-str! (emit-resp-hdrs! hs sb1) "x-content-type-options: nosniff\r\n")))
       (if bodyless sb2
-        (strbuf-push-u64! (strbuf-push-u64! sb2 (u64 3275364211029340003)) (u64 2322283407023695212)))))
+        (strbuf-push-u16!
+          (strbuf-push-u56! (strbuf-push-u56! sb2 32772479322582883) 29401385160502317)
+          8250))))
   ;; Return the validated head prefix for resp as a (possibly reused) HdrCache entry, or nil when resp is invalid.
   (def resp-hdr-cache ((resp wt/WebResp) (hc HdrCache)) -> (? HdrCache)
     (match resp
@@ -663,7 +667,11 @@
       (strbuf-push-str! sb0 (if ka "connection: keep-alive\r\n\r\n" "connection: close\r\n\r\n"))
       (let (((sb1 !strbuf) (strbuf-push-i64! sb0 cl)))
         (if ka
-          (strbuf-push-u32! (strbuf-push-u64! (strbuf-push-u64! (strbuf-push-u64! sb1 (u64 7162252202996861453)) (u64 7307970255671748980)) (u64 7311146959290331237)) 168626701)
+          (strbuf-push-u56!
+            (strbuf-push-u56!
+              (strbuf-push-u56! (strbuf-push-u56! sb1 28550393241995789) 9071445244736611)
+              30506145271866731)
+            2829086592693865)
           (strbuf-push-str! sb1 "\r\nconnection: close\r\n\r\n")))))
   ;; Append a cached head prefix and framing tail onto sb.
   (def append-response-head! ((bodyless bool) (prefix str) (cl i64) (ka bool) (sb !strbuf)) -> !strbuf

@@ -110,11 +110,6 @@
          u)
         (t "#blocked-url"))))
 
-  ;; Compile-time 8-byte little-endian splat of octet b into an unsigned 64-bit integer literal.
-  (defmacro esc-u64-splat (b)
-    (let ((go (lambda (me k acc) (if (= k 0) acc (me me (- k 1) (+ (* acc 256) b))))))
-      (go go 8 0)))
-
   ;; Nonzero iff some byte of the 7-byte word v is zero; its lowest set bit is bit 7 of the lowest zero byte.
   (defmacro swar-zero (v)
     `(let ((v# ,v))
@@ -147,13 +142,13 @@
   ;; (0x01, 0x02, 0x07, 0x1E, 0x20, 0x7F) is a 1-instruction AArch64 logical immediate (zero movk chains) while reusing
   ;; 0x01 and 0x02 on x86-64 (6 constants instead of 7).
   (defmacro html-special-mask64 (w)
-    `(let* ((w20# (u64-xor ,w (u64 (esc-u64-splat 32))))
-            (m01# (u64 (esc-u64-splat 1)))
-            (m02# (u64 (esc-u64-splat 2)))
-            (m7f# (u64 (esc-u64-splat 127)))
+    `(let* ((w20# (u64-xor ,w 2314885530818453536))
+            (m01# 72340172838076673)
+            (m02# 144680345676153346)
+            (m7f# 9187201950435737471)
             (t1# (u64-xor w20# m02#))
-            (t2# (u64-xor (u64-or w20# m01#) (u64 (esc-u64-splat 7))))
-            (t3# (u64-xor (u64-or w20# m02#) (u64 (esc-u64-splat 30))))
+            (t2# (u64-xor (u64-or w20# m01#) 506381209866536711))
+            (t3# (u64-xor (u64-or w20# m02#) 2170205185142300190))
             (y1# (u64-or (u64+ (u64-and t1# m7f#) m7f#) t1#))
             (y2# (u64-or (u64+ (u64-and t2# m7f#) m7f#) t2#))
             (y3# (u64-or (u64+ (u64-and t3# m7f#) m7f#) t3#))
@@ -182,12 +177,14 @@
   (defmacro short-word (s n)
     `(let ((s# ,s) (n# ,n))
        (cond
-         ((fx= n# 1) (u64 (byte s# 0)))
-         ((fx< n# 4) (u64 (if (fx= n# 2) (bytes-u16-at s# 0) (fxor (bytes-u16-at s# 0) (fxshl (byte s# 2) 16)))))
-         ((fx= n# 4) (u64 (bytes-u32-at s# 0)))
-         ((fx= n# 5) (u64 (fxor (bytes-u32-at s# 0) (fxshl (byte s# 4) 32))))
-         ((fx= n# 6) (u64 (fxor (bytes-u32-at s# 0) (fxshl (bytes-u16-at s# 4) 32))))
-         (t (u64 (bytes-u56-at s# 0))))))
+         ((fx= n# 1) (byte s# 0))
+         ((fx< n# 4)
+          (if (fx= n# 2) (bytes-u16-at s# 0)
+            (fxor (bytes-u16-at s# 0) (fxshl (byte s# 2) 16))))
+         ((fx= n# 4) (bytes-u32-at s# 0))
+         ((fx= n# 5) (fxor (bytes-u32-at s# 0) (fxshl (byte s# 4) 32)))
+         ((fx= n# 6) (fxor (bytes-u32-at s# 0) (fxshl (bytes-u16-at s# 4) 32)))
+         (t (bytes-u56-at s# 0)))))
 
   ;; SWAR HTML text escaper for short spans (a 1..7 byte string is one zero-extended window): walks s in 8-byte
   ;; unboxed u64 windows (the last one overlapping, with already scanned bytes masked off), escapes every special byte
@@ -466,15 +463,18 @@
 
   ;; Single-pass 8-byte u64 SWAR check that u[i..n) is printable ASCII with zero bad URL bytes and zero HTML specials.
   ;; Uses an overlapping 8-byte tail when n >= 8; callers fall back to exact bad-byte + escape checks on any nil.
+  ;; Literal splats: a program's top-level * or u64 shadows macro-time math and u64 casts here.
   (def- url-clean-swar-p ((u str) (i i64) (n i64)) -> bool
-    (let ((hi (u64 (esc-u64-splat 128))) (lo40 (u64 (esc-u64-splat 40))) (one (u64 (esc-u64-splat 1)))
-          (m9d (u64 (esc-u64-splat 157))) (m1c (u64 (esc-u64-splat 28))))
+    (let ((hi 9259542123273814144) (lo40 2893606913523066920) (one 72340172838076673)
+          (m9d 11357407135578037661) (m1c 2025524839466146844))
       (cond
         ((fx<= (fx+ i 8) n)
-         (and (u64= (u64-and (url-clean-u64-bad-k (bytes-u64-at u i) lo40 one m9d m1c) hi) (u64 0))
+         (and (u64= (u64-and (url-clean-u64-bad-k (bytes-u64-at u i) lo40 one m9d m1c) hi) 0)
               (url-clean-swar-p u (fx+ i 8) n)))
         ((fx>= i n) t)
-        ((fx>= n 8) (u64= (u64-and (url-clean-u64-bad-k (bytes-u64-at u (fx- n 8)) lo40 one m9d m1c) hi) (u64 0)))
+        ((fx>= n 8)
+         (u64= (u64-and (url-clean-u64-bad-k (bytes-u64-at u (fx- n 8)) lo40 one m9d m1c) hi)
+               0))
         (t nil))))
 
   ;; First-byte dispatched allowlist check returning the known-clean prefix length (>= 0) or -1 if blocked.
@@ -506,35 +506,42 @@
 
   ;; Inline loop-free 8-byte u64 SWAR cleanliness check for "https://" URLs of length 8..32 sharing all 5 SWAR constants.
   (defmacro https-short-clean-p (u n)
-    `(let ((hs--hi (u64 (esc-u64-splat 128))) (hs--lo40 (u64 (esc-u64-splat 40))) (hs--one (u64 (esc-u64-splat 1)))
-           (hs--m9d (u64 (esc-u64-splat 157))) (hs--m1c (u64 (esc-u64-splat 28))))
+    `(let ((hs--hi 9259542123273814144) (hs--lo40 2893606913523066920)
+           (hs--one 72340172838076673) (hs--m9d 11357407135578037661)
+           (hs--m1c 2025524839466146844))
        (cond
          ((fx<= ,n 16)
-          (u64= (u64-and (url-clean-u64-bad-k (bytes-u64-at ,u (fx- ,n 8)) hs--lo40 hs--one hs--m9d hs--m1c) hs--hi) (u64 0)))
+          (u64= (u64-and (url-clean-u64-bad-k (bytes-u64-at ,u (fx- ,n 8)) hs--lo40 hs--one
+                                              hs--m9d hs--m1c) hs--hi) 0))
          ((fx<= ,n 24)
           (u64= (u64-and (u64-or (url-clean-u64-bad-k (bytes-u64-at ,u 8) hs--lo40 hs--one hs--m9d hs--m1c)
                                  (url-clean-u64-bad-k (bytes-u64-at ,u (fx- ,n 8)) hs--lo40 hs--one hs--m9d hs--m1c))
-                         hs--hi) (u64 0)))
+                         hs--hi) 0))
          (t
           (u64= (u64-and (u64-or (u64-or (url-clean-u64-bad-k (bytes-u64-at ,u 8) hs--lo40 hs--one hs--m9d hs--m1c)
                                          (url-clean-u64-bad-k (bytes-u64-at ,u 16) hs--lo40 hs--one hs--m9d hs--m1c))
                                  (url-clean-u64-bad-k (bytes-u64-at ,u (fx- ,n 8)) hs--lo40 hs--one hs--m9d hs--m1c))
-                         hs--hi) (u64 0))))))
+                         hs--hi) 0)))))
+
+  ;; Push "#blocked-url" as fixnum literal words: no cast to shadow, no boxed constant.
+  (defmacro push-blocked-url! (sb)
+    `(strbuf-push-byte!
+       (strbuf-push-u32! (strbuf-push-u56! ,sb 28547047463084579) 1920281956) 108))
 
   ;; Single-pass validated URL emitter into !strbuf (output equals html-safe-url + attr escaping).
   (def strbuf-push-safe-url! ((sb !strbuf) (u str)) -> !strbuf
     (let ((n (len u)))
       (if (fx= n 0)
-        (strbuf-push-u32! (strbuf-push-u64! sb (u64 7234306451255878179)) 1819440429)
+        (push-blocked-url! sb)
         (let ((b0 (byte u 0)))
           (cond
-            ((and (fx>= n 8) (u64= (bytes-u64-at u 0) (u64 3400000511170344040)))
+            ((and (fx>= n 8) (u64= (bytes-u64-at u 0) 3400000511170344040))
              (cond
                ((if (fx<= n 32) (https-short-clean-p u n) (url-clean-swar-p u 8 n)) (strbuf-push-str! sb u))
-               ((url-has-bad-fast-p u n) (strbuf-push-u32! (strbuf-push-u64! sb (u64 7234306451255878179)) 1819440429))
+               ((url-has-bad-fast-p u n) (push-blocked-url! sb))
                (t (strbuf-push-html-text! sb u))))
             ((not (or (fx= b0 104) (fx= b0 47) (fx= b0 72) (fx= b0 109) (fx= b0 77) (fx= b0 46) (fx= b0 35) (fx= b0 63)))
-             (strbuf-push-u32! (strbuf-push-u64! sb (u64 7234306451255878179)) 1819440429))
+             (push-blocked-url! sb))
             (t
              (let ((plen (url-scheme-prefix-len u n)))
                (cond
