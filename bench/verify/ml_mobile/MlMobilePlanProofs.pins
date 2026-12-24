@@ -8,7 +8,7 @@
 
 (ml-mobile-pin
   (lean-version "4.36.0")
-  (prefix-sha256 "a6f30a54cc3c9aca3dd093391c1e937ddeb6bfddfded36f0a06a595f4df71157")
+  (prefix-sha256 "d8948e17bd0096c789cc950b49a688dc0cf2dd319abac2882f68cd11a94b5356")
   (lean-file "bench/verify/ml_mobile/MlMobilePlanProofs.lean")
   (vector-harness "bench/verify/ml_mobile/check-ml-mobile-vectors.aln")
   (pinned-constants

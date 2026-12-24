@@ -9,8 +9,9 @@
 ;;; The native validator (ampk_validate.c and ampk_view_s.aln, through rt_format_core.aln) and the Alien
 ;;; checker (lib/ml_mobile/ampk_check.aln) must give the same verdict, rule and location for every fixture,
 ;;; natively at every level, under trapping UBSan and ASan+UBSan, on AArch64 under qemu and on wasm32 under node
-;;; and bun; every source mutation of ext/ml_mobile/ampk_validate.c and ext/ml_mobile/ampk_internal.h in the
-;;; tables below must change some verdict; and leading/trailing guard canaries must fault.
+;;; and bun; every source mutation in the tables below, of ext/ml_mobile/ampk_validate.c,
+;;; ext/ml_mobile/ampk_internal.h and ext/ml_mobile/ampk_view_s.aln (including the Alien-S prefix mutants),
+;;; must change some verdict; and leading/trailing guard canaries must fault.
 ;;; Usage: test_format.aln [--fast|--full] SCRATCH_DIR
 ;;;        test_format.aln --emit DIR   (writes DIR/format_fixtures.bin and DIR/format_expected.txt)
 
@@ -532,35 +533,43 @@
 ;; Source mutations of ext/ml_mobile/ampk_validate.c.
 (def- mutations () -> (list (pair str str))
   (list (cons "ampk_le32(p + AMPK_H_MAGIC) != AMPK_MAGIC" "0") (cons "ampk_le16(p + AMPK_H_MAJOR) != AMPK_MAJOR" "0")
-        (cons "ampk_le32(p + AMPK_H_HEADER_SIZE) != AMPK_HEADER_BYTES" "0") (cons "count < 5 || " "") (cons " || count > AMPK_SLOTS" "")
-        (cons "fsize != observed || " "") (cons " || fsize < AMPK_PREFIX_BYTES" "") (cons ": AMPK_FILE_LIMIT)) return" ": UINT64_MAX)) return")
-        (cons "wasm32 ? AMPK_FILE_LIMIT_WASM32" "wasm32 ? AMPK_FILE_LIMIT") (cons "ampk_le32(p + AMPK_H_FLAGS) != 0" "0")
-        (cons "if (c > 0x7F) return" "if (0) return") (cons "if (!all_zero(p + AMPK_H_PACKER + i, AMPK_H_PACKER_BYTES - i))" "if (0)")
-        (cons "ampk_le32(p + AMPK_H_RESERVED0) != 0" "0") (cons "if (!all_zero(p + AMPK_H_RESERVED1, AMPK_HEADER_BYTES - AMPK_H_RESERVED1)) {" "if (0) {")
-        (cons "if (!all_zero(p + AMPK_TABLE_OFFSET + AMPK_SLOT_BYTES * i, AMPK_SLOT_BYTES)) return" "if (0) return")
-        (cons "if (ampk_le32(s + AMPK_S_RESERVED) != 0) return" "if (0) return") (cons "(sec->flags & ~AMPK_SEC_FLAG_OPTIONAL) != 0 || " "")
-        (cons " || (required && sec->flags != 0)" "") (cons "sec->align < AMPK_ALIGN_MIN || " "") (cons "sec->align > AMPK_ALIGN_MAX ||" "0 ||")
-        (cons "(sec->kind == AMPK_SEC_META && sec->align > 7) || " "") (cons " || (sec->kind == AMPK_SEC_WEIGHTS && sec->align != 16)" "")
-        (cons "sec->kind == 0 || " "") (cons " || (!known && (sec->flags & AMPK_SEC_FLAG_OPTIONAL) == 0)" "")
-        (cons "if (pi->sec[j].kind == sec->kind)" "if (known && pi->sec[j].kind == sec->kind)") (cons "if (pi->idx[k] < 0) return" "if (0) return")
-        (cons "pi->idx[AMPK_SEC_META] != 0 || " "") (cons " || pi->sec[0].offset != AMPK_META_OFFSET" "")
-        (cons "s->size > pi->file_size || " "") (cons " || s->offset > pi->file_size - s->size" "") (cons "if (s->offset != want) return" "if (0) return")
-        (cons "if (pi->sec[i].kind >= AMPK_SEC_META && pi->sec[i].kind <= AMPK_SEC_TOKENIZER) return ampk_reject(d, AMPK_CHK_WEIGHTS_LAST, i);" "")
-        (cons "if (prev_end != pi->file_size) return" "if (0) return") (cons "if (pi->sec[i].size > AMPK_UNKNOWN_OPTIONAL_CAP - unknown) return" "if (0) return")
-        (cons "unknown += pi->sec[i].size;" "unknown = 0;") (cons "meta->size < AMPK_META_PREFIX_BYTES || " "") (cons " || meta->size > AMPK_META_CAP" "")
-        (cons "ten->size < AMPK_TENSORS_HEADER + AMPK_TENSOR_ENTRY + AMPK_SPAN_ENTRY || " "") (cons " || ten->size > ten_max" "")
-        (cons "tok->size < 32 || " "") (cons " || tok->size > AMPK_TOKENIZER_CAP" "") (cons "w == 0 || " "") (cons " || (w & 0xFFFFu) != 0" "")
+        (cons "ampk_le32(p + AMPK_H_HEADER_SIZE) != AMPK_HEADER_BYTES" "0") (cons "count < 5 || " "")
+        (cons "REJ(SECTION_COUNT, AMPK_H_SECTION_COUNT)" "REJ(SECTION_COUNT, count > AMPK_SLOTS ? 0 : 12)")
+        (cons "fsize != observed || " "") (cons " || fsize < AMPK_PREFIX_BYTES" "")
+        (cons ": AMPK_FILE_LIMIT)) return" ": UINT64_MAX)) return")
+        (cons "wasm32 ? AMPK_FILE_LIMIT_WASM32" "wasm32 ? AMPK_FILE_LIMIT")
         (cons "out->idx[AMPK_SEC_TOKENIZER] >= 0" "0")
-        (cons "ampk_view_meta(out->meta, AMPK_META_PREFIX_BYTES," "ampk_view_meta(out->meta, 511,")
-        (cons "diag, result & 255" "diag, AMPK_CHK_META_FIELD")
-        (cons "diag, result & 255, result >> 8" "diag, result & 255, 0")
+        (cons "ampk_view_meta(p, AMPK_PREFIX_BYTES," "ampk_view_meta(p, 1151,")
+        (cons "prefix & 255" "AMPK_CHK_META_FIELD") (cons "prefix >> 8" "0")
         (cons "if (len != pi->sec[pi->idx[AMPK_SEC_TENSORS]].size)" "if (0)")
         (cons "ampk_view_tensors(sec, len," "ampk_view_tensors(sec, 15,")
         (cons "d, result & 255, result >> 8" "d, result & 255, 0")
-        (cons "size > AMPK_UNKNOWN_OPTIONAL_CAP - unknown" "size >= AMPK_UNKNOWN_OPTIONAL_CAP - unknown")
-        (cons "meta->size > AMPK_META_CAP" "meta->size >= AMPK_META_CAP") (cons "ten->size > ten_max" "ten->size >= ten_max")
-        (cons "tok->size > AMPK_TOKENIZER_CAP" "tok->size >= AMPK_TOKENIZER_CAP")
         (cons "count > AMPK_SLOTS" "count >= AMPK_SLOTS") (cons "if (fsize >= (wasm32" "if (fsize > (wasm32")))
+
+;; Mutate the production header, section table and placement checks, including both sides of the caps.
+(def- prefix-mutations () -> (list (pair str str))
+  (list (cons "(!= (load-u32 p 24) 0)" "(< i 0)") (cons "(u< (- (at p i) 1) 127)" "(!= (at p i) 0)")
+        (cons "(!= (call-leaf ampk_skip_zero p i 56) 56)" "(> (at p i) 127)")
+        (cons "(!= (load-u32 p 28) 0)" "(< i 0)") (cons "(!= (call-leaf ampk_skip_zero p 64 128) 128)" "(< i 0)")
+        (cons "(< unused 640)" "(< unused 0)") (cons "(!= (shr exp 32) 0)" "(< exp 0)")
+        (cons "(> flags 1)" "(< flags 0)") (cons "(u< (- k 1) 5)" "(< k 0)")
+        (cons "(u> (- exp 6) 10)" "(> exp 16)") (cons "(u> (- exp 6) 10)" "(< exp 6)")
+        (cons "(> exp 7)" "(> exp 16)") (cons "(!= exp 16)" "(> exp 16)")
+        (cons "(= k 0)" "(< k 0)") (cons "(and (> k 6) (= flags 0))" "(< k 0)")
+        (cons "(!= (load-u32 p j) k)" "(or (> k 6) (!= (load-u32 p j) k))")
+        (cons "(bit-and 62 (bit-not seen))" "0") (cons "(!= (load-u32 p 128) 1)" "(< count 0)")
+        (cons "(!= (load-u64 p 136) 640)" "(< count 0)")
+        (cons "(u> size file)" "(< b 0)") (cons "(u> off (- file size))" "(< b 0)")
+        (cons "(and (> b 128) (!= off" "(and (< b 0) (!= off") (cons "(!= after 0)" "(< after 0)")
+        (cons "(!= prev file)" "(< count 0)") (cons "(!= over 0)" "(< count 0)")
+        (cons "(+ unknown size)" "size") (cons "(u> unknown 16777216)" "(u>= unknown 16777216)")
+        (cons "(u> (- meta 512) (- 65536 512))" "(> meta 65536)")
+        (cons "(u> (- meta 512) (- 65536 512))" "(< meta 512)") (cons "(u> (- meta 512)" "(u>= (- meta 512)")
+        (cons "(u> (- ten 96) (- 1064976 96))" "(> ten 1064976)")
+        (cons "(u> (- ten 96) (- 1064976 96))" "(< ten 96)") (cons "(u> (- ten 96)" "(u>= (- ten 96)")
+        (cons "(u> (- tok 32) (- 50331648 32))" "(> tok 50331648)")
+        (cons "(u> (- tok 32) (- 50331648 32))" "(< tok 32)") (cons "(u> (- tok 32)" "(u>= (- tok 32)")
+        (cons "(= weights 0)" "(< weights 0)") (cons "(bit-and weights 65535)" "0")))
 
 ;; Check both sides of each count range and the independently declared PLAN and MEMPLAN lengths.
 (def- count-mutations () -> (list (pair str str))
@@ -657,7 +666,7 @@
       (tc/skip "format mutation self-check: no gcc or clang")
       (let* ((hosted (inputs-of "format-hosted"))
              (others (list "ext/ml_mobile/ampk_plan.c" "ext/ml_mobile/ampk_plan_ops.c"))
-             (leaves (append (tensor-mutations) (count-mutations) (meta-mutations)))
+             (leaves (append (prefix-mutations) (tensor-mutations) (count-mutations) (meta-mutations)))
              (failed (leaf-loop cc dir (fx/leaf-companions cc hosted dir) (list fix expected)
                                 (read-file "ext/ml_mobile/ampk_view_s.aln") leaves))
              (bad (+ failed (fx/run-c-mutations "format" cc "ext/ml_mobile/ampk_validate.c" others hosted
