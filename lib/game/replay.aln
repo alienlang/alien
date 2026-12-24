@@ -1,0 +1,429 @@
+;;; lib/game/replay.aln -- Generic deterministic fixed-step input-log recorder,
+;;; 6-byte RLE frame codec, state-hash verifier, and ghost playback cursor.
+;;;
+;;; Composes cleanly with lib/game/rollback.aln (reuses rb-ghost-next-idx).
+;;; Each record is repeat:u8, buttons:u8, x:u16le, y:u16le. Empty logs are valid.
+;;; Checksums detect simulation drift, not forgery. Supply the same initial state
+;;; and pure callbacks on each target; seed and config are metadata, not a loader.
+
+(module game.replay
+  (import result :as res)
+  (import game.rollback :as rb)
+  (export
+    REPLAY-RECORD-BYTES REPLAY-MAX-REPEAT REPLAY-MAX-SPANS-DEFAULT REPLAY-MAX-TICKS
+    ReplayErr ReplayBadInput ReplayBudgetExceeded ReplayCorrupt ReplayHashMismatch replay-err-msg
+    InputFrame make-inputframe inputframe-p inputframe-buttons inputframe-tx inputframe-ty
+    RleSpan make-rlespan rlespan-p rlespan-repeat rlespan-buttons rlespan-tx rlespan-ty
+    ReplayRecorder replayrecorder-p replayrecorder-total-ticks replayrecorder-max-spans
+    ReplayHeader make-replayheader replayheader-p replayheader-seed replayheader-config-bits
+    replayheader-ticks replayheader-score replayheader-state-hash replayheader-checksum
+    GhostCursor ghostcursor-p ghostcursor-tick ghostcursor-total-ticks ghostcursor-done
+    input-frame-valid? rle-span-valid?
+    recorder-new recorder-new-capped recorder-push recorder-finish recorder-span-count
+    replay-encode-bytes replay-decode-bytes replay-encode-hex replay-decode-hex
+    replay-total-ticks replay-mix-u60 replay-state-hash-step replay-checksum-hex
+    replay-verify-checksum ghost-cursor-new ghost-cursor-sample ghost-cursor-step
+    ghost-cursor-seek replay-run-deterministic)
+
+  ;; Encoded binary width in bytes of one 6-byte RLE input span record.
+  (def REPLAY-RECORD-BYTES () -> i64 6)
+  ;; Maximum repeat tick count stored in one u8 RLE span header.
+  (def REPLAY-MAX-REPEAT () -> i64 255)
+  ;; Wire limit and default recorder budget: 16,384 spans (96 KiB raw).
+  (def REPLAY-MAX-SPANS-DEFAULT () -> i64 16384)
+  ;; Every accepted span fits in one byte of repeats, so even the largest log fits a fixnum.
+  (def REPLAY-MAX-TICKS () -> i64 (fx* (REPLAY-MAX-SPANS-DEFAULT) (REPLAY-MAX-REPEAT)))
+
+  ;; Typed errors for replay recording, codec validation, and checksum verification.
+  (data ReplayErr
+    (ReplayBadInput (msg str))
+    (ReplayBudgetExceeded (msg str))
+    (ReplayCorrupt (msg str))
+    (ReplayHashMismatch (expected str) (actual str)))
+
+  ;; Format a ReplayErr into a concise diagnostic string.
+  (def replay-err-msg ((e ReplayErr)) -> str
+    (match e
+      ((ReplayBadInput m) (cat "replay-bad-input: " m))
+      ((ReplayBudgetExceeded m) (cat "replay-budget-exceeded: " m))
+      ((ReplayCorrupt m) (cat "replay-corrupt: " m))
+      ((ReplayHashMismatch exp act) (cat "replay-hash-mismatch: expected=" exp " actual=" act))))
+
+  ;; One fixed-step player input sample (8-bit buttons + 16-bit quantized X/Y).
+  (struct InputFrame
+    (buttons i64)
+    (tx i64)
+    (ty i64))
+
+  ;; One RLE-compressed span of identical InputFrames lasting repeat ticks (1..255).
+  (struct RleSpan
+    (repeat i64)
+    (buttons i64)
+    (tx i64)
+    (ty i64))
+
+  ;; Incremental RLE input-log recorder holding reversed completed spans and active run.
+  (struct ReplayRecorder
+    (rev-spans (list RleSpan))
+    (span-count i64)
+    (cur-repeat i64)
+    (cur-buttons i64)
+    (cur-tx i64)
+    (cur-ty i64)
+    (has-cur bool)
+    (total-ticks i64)
+    (max-spans i64))
+
+  ;; Deterministic replay header carrying simulation parameters and verification checksum.
+  (struct ReplayHeader
+    (seed i64)
+    (config-bits i64)
+    (ticks i64)
+    (score i64)
+    (state-hash i64)
+    (checksum str))
+
+  ;; Immutable cursor sharing compressed spans; stepping never expands the recording.
+  (struct GhostCursor
+    (spans (vec RleSpan))
+    (span-idx i64)
+    (sub-tick i64)
+    (tick i64)
+    (total-ticks i64)
+    (done bool))
+
+  ;; Validate buttons in [0, 255] and quantized coordinates tx, ty in [0, 65535].
+  (def input-frame-valid? ((f InputFrame)) -> bool
+    (let ((b (inputframe-buttons f)) (x (inputframe-tx f)) (y (inputframe-ty f)))
+      (and (fx>= b 0) (fx<= b 255) (fx>= x 0) (fx<= x 65535) (fx>= y 0) (fx<= y 65535))))
+
+  ;; Validate repeat in [1, 255], buttons in [0, 255], and tx, ty in [0, 65535].
+  (def rle-span-valid? ((sp RleSpan)) -> bool
+    (let ((r (rlespan-repeat sp)) (b (rlespan-buttons sp)) (x (rlespan-tx sp)) (y (rlespan-ty sp)))
+      (and (fx>= r 1) (fx<= r (REPLAY-MAX-REPEAT))
+           (fx>= b 0) (fx<= b 255) (fx>= x 0) (fx<= x 65535) (fx>= y 0) (fx<= y 65535))))
+
+  ;; Clamp the requested budget to [0, wire limit] so every recording can be encoded.
+  (def recorder-new-capped ((max-spans i64)) -> ReplayRecorder
+    (let ((cap (cond ((fx< max-spans 0) 0)
+                     ((fx> max-spans (REPLAY-MAX-SPANS-DEFAULT)) (REPLAY-MAX-SPANS-DEFAULT))
+                     (t max-spans))))
+      (make-replayrecorder nil 0 0 0 0 0 nil 0 cap)))
+
+  ;; Create an empty recorder with the default span cap (16,384 spans).
+  (def recorder-new () -> ReplayRecorder
+    (recorder-new-capped (REPLAY-MAX-SPANS-DEFAULT)))
+
+  ;; Return the total number of spans including the active open span.
+  (def recorder-span-count ((rec ReplayRecorder)) -> i64
+    (fx+ (replayrecorder-span-count rec) (if (replayrecorder-has-cur rec) 1 0)))
+
+  ;; Push one fixed-step InputFrame with O(1) RLE coalescing and budget enforcement.
+  (def recorder-push ((rec ReplayRecorder) (f InputFrame)) -> (res/Result ReplayRecorder ReplayErr)
+    (cond
+      ((not (input-frame-valid? f))
+       (res/Err (ReplayBadInput "input frame fields out of u8/u16 range")))
+      ((fx= (replayrecorder-max-spans rec) 0)
+       (res/Err (ReplayBudgetExceeded "no span budget")))
+      ((fx>= (replayrecorder-total-ticks rec) (REPLAY-MAX-TICKS))
+       (res/Err (ReplayBudgetExceeded "total ticks exceeds REPLAY-MAX-TICKS")))
+      ((not (replayrecorder-has-cur rec))
+       (res/Ok (make-replayrecorder (replayrecorder-rev-spans rec) (replayrecorder-span-count rec)
+                                    1 (inputframe-buttons f) (inputframe-tx f) (inputframe-ty f)
+                                    t (fx+ (replayrecorder-total-ticks rec) 1) (replayrecorder-max-spans rec))))
+      ((and (fx= (replayrecorder-cur-buttons rec) (inputframe-buttons f))
+            (fx= (replayrecorder-cur-tx rec) (inputframe-tx f))
+            (fx= (replayrecorder-cur-ty rec) (inputframe-ty f))
+            (fx< (replayrecorder-cur-repeat rec) (REPLAY-MAX-REPEAT)))
+       (res/Ok (make-replayrecorder (replayrecorder-rev-spans rec) (replayrecorder-span-count rec)
+                                    (fx+ (replayrecorder-cur-repeat rec) 1)
+                                    (replayrecorder-cur-buttons rec) (replayrecorder-cur-tx rec)
+                                    (replayrecorder-cur-ty rec) t
+                                    (fx+ (replayrecorder-total-ticks rec) 1) (replayrecorder-max-spans rec))))
+      (t
+       (let ((closed-count (fx+ (replayrecorder-span-count rec) 1)))
+         (if (fx>= closed-count (replayrecorder-max-spans rec))
+           (res/Err (ReplayBudgetExceeded "span count exceeds recorder max-spans"))
+           (let ((done-sp (make-rlespan (replayrecorder-cur-repeat rec) (replayrecorder-cur-buttons rec)
+                                        (replayrecorder-cur-tx rec) (replayrecorder-cur-ty rec))))
+             (res/Ok (make-replayrecorder (cons done-sp (replayrecorder-rev-spans rec)) closed-count
+                                          1 (inputframe-buttons f) (inputframe-tx f) (inputframe-ty f)
+                                          t (fx+ (replayrecorder-total-ticks rec) 1)
+                                          (replayrecorder-max-spans rec)))))))))
+
+  ;; Copy reversed list of RleSpans into a pre-sized affine vector in O(n) with zero resizes.
+  (def- fill-span-vec-rev ((xs (list RleSpan)) (idx i64) (out (!vec RleSpan))) -> (vec RleSpan)
+    (if (null xs)
+      out
+      (fill-span-vec-rev (cdr xs) (fx- idx 1) (vec-set out idx (car xs)))))
+
+  ;; Flush the active RLE run and freeze all spans into an ordered vector.
+  (def recorder-finish ((rec ReplayRecorder)) -> (vec RleSpan)
+    (let* ((rev0 (replayrecorder-rev-spans rec))
+           (has-c (replayrecorder-has-cur rec))
+           (rev1 (if has-c
+                   (cons (make-rlespan (replayrecorder-cur-repeat rec) (replayrecorder-cur-buttons rec)
+                                       (replayrecorder-cur-tx rec) (replayrecorder-cur-ty rec))
+                         rev0)
+                   rev0))
+           (cnt (recorder-span-count rec)))
+      (if (fx= cnt 0)
+        (vec)
+        (fill-span-vec-rev rev1 (fx- cnt 1) (vec-make cnt (car rev1))))))
+
+  ;; Sum total ticks across decoded spans, returning -1 if any span is invalid or exceeds REPLAY-MAX-TICKS.
+  (def- total-ticks-loop ((spans (vec RleSpan)) (i i64) (n i64) (acc i64)) -> i64
+    (if (fx>= i n)
+      acc
+      (let ((sp (at spans i)))
+        (if (not (rle-span-valid? sp))
+          -1
+          (let ((nxt (fx+ acc (rlespan-repeat sp))))
+            (if (fx> nxt (REPLAY-MAX-TICKS)) -1 (total-ticks-loop spans (fx+ i 1) n nxt)))))))
+
+  ;; Return -1 on invalid or over-budget input, including hand-built span vectors.
+  (def replay-total-ticks ((spans (vec RleSpan))) -> i64
+    (if (fx> (len spans) (REPLAY-MAX-SPANS-DEFAULT)) -1 (total-ticks-loop spans 0 (len spans) 0)))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 6-Byte RLE Binary & Lowercase Hex Wire Codec (O(n) via !strbuf)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Append encoded 6-byte records for spans[i..n) into sb.
+  (def- encode-bytes-loop ((spans (vec RleSpan)) (i i64) (n i64) (sb !strbuf)) -> (res/Result str ReplayErr)
+    (if (fx>= i n)
+      (res/Ok (strbuf-to-str sb))
+      (let ((sp (at spans i)))
+        (if (not (rle-span-valid? sp))
+          (res/Err (ReplayBadInput "cannot encode invalid RleSpan"))
+          (encode-bytes-loop spans (fx+ i 1) n
+            (strbuf-push-u16!
+              (strbuf-push-u16!
+                (strbuf-push-byte! (strbuf-push-byte! sb (rlespan-repeat sp)) (rlespan-buttons sp))
+                (rlespan-tx sp))
+              (rlespan-ty sp)))))))
+
+  ;; Encode spans into packed 6-byte little-endian binary records.
+  (def replay-encode-bytes ((spans (vec RleSpan))) -> (res/Result str ReplayErr)
+    (let ((n (len spans)))
+      (if (fx> n (REPLAY-MAX-SPANS-DEFAULT))
+        (res/Err (ReplayBudgetExceeded "span count exceeds REPLAY-MAX-SPANS-DEFAULT"))
+        (encode-bytes-loop spans 0 n (strbuf-new (fx* n (REPLAY-RECORD-BYTES)))))))
+
+  ;; Decode packed 6-byte records from raw[off..n) into pre-sized affine vector out.
+  (def- decode-bytes-loop ((raw str) (off i64) (idx i64) (n i64) (ticks i64) (out (!vec RleSpan)))
+      -> (res/Result (vec RleSpan) ReplayErr)
+    (if (fx>= off n)
+      (res/Ok out)
+      (let* ((rep (byte raw off))
+             (btn (byte raw (fx+ off 1)))
+             (tx (bytes-u16-at raw (fx+ off 2)))
+             (ty (bytes-u16-at raw (fx+ off 4))))
+        (cond
+          ((fx< rep 1) (res/Err (ReplayCorrupt "zero repeat count in RLE record")))
+          ((fx> (fx+ ticks rep) (REPLAY-MAX-TICKS))
+           (res/Err (ReplayBudgetExceeded "decoded ticks exceeds REPLAY-MAX-TICKS")))
+          (t
+           (decode-bytes-loop raw (fx+ off 6) (fx+ idx 1) n (fx+ ticks rep)
+                              (vec-set out idx (make-rlespan rep btn tx ty))))))))
+
+  ;; Decode packed 6-byte little-endian binary records into a validated span vector.
+  (def replay-decode-bytes ((raw str)) -> (res/Result (vec RleSpan) ReplayErr)
+    (let* ((n (len raw)) (cnt (fx/ n (REPLAY-RECORD-BYTES))))
+      (cond
+        ((not (fx= (fxmod n (REPLAY-RECORD-BYTES)) 0))
+         (res/Err (ReplayCorrupt "binary replay length is not a multiple of 6")))
+        ((fx> cnt (REPLAY-MAX-SPANS-DEFAULT))
+         (res/Err (ReplayBudgetExceeded "span count exceeds REPLAY-MAX-SPANS-DEFAULT")))
+        ((fx= cnt 0) (res/Ok (vec)))
+        (t (decode-bytes-loop raw 0 0 n 0 (vec-make cnt (make-rlespan 1 0 0 0)))))))
+
+  ;; Convert a 4-bit nibble 0..15 to its lowercase ASCII hex byte.
+  (def- nibble-to-hex ((v i64)) -> i64
+    (if (fx< v 10) (fx+ 48 v) (fx+ 87 v)))
+
+  ;; Keep the codec strict and small: str has dynamic aliases, and only ASCII pairs are legal.
+  (def- hex-to-nibble ((b i64)) -> i64
+    (cond
+      ((and (fx>= b 48) (fx<= b 57)) (fx- b 48))
+      ((and (fx>= b 97) (fx<= b 102)) (fx- b 87))
+      ((and (fx>= b 65) (fx<= b 70)) (fx- b 55))
+      (t -1)))
+
+  ;; Write two lowercase digits for each byte in a single pre-sized buffer.
+  (def- bytes-to-hex-loop ((raw str) (i i64) (n i64) (sb !strbuf)) -> str
+    (if (fx>= i n)
+      (strbuf-to-str sb)
+      (let ((b (byte raw i)))
+        (bytes-to-hex-loop raw (fx+ i 1) n
+          (strbuf-push-byte! (strbuf-push-byte! sb (nibble-to-hex (fxshr b 4)))
+                             (nibble-to-hex (fxand b 15)))))))
+
+  ;; Decode complete pairs only after the caller bounds the payload to whole records.
+  (def- hex-to-bytes-loop ((hx str) (i i64) (n i64) (sb !strbuf)) -> (res/Result str ReplayErr)
+    (if (fx>= i n)
+      (res/Ok (strbuf-to-str sb))
+      (let ((hi (hex-to-nibble (byte hx i))) (lo (hex-to-nibble (byte hx (fx+ i 1)))))
+        (if (or (fx< hi 0) (fx< lo 0))
+          (res/Err (ReplayCorrupt "invalid hexadecimal character in replay payload"))
+          (hex-to-bytes-loop hx (fx+ i 2) n (strbuf-push-byte! sb (fxor (fxshl hi 4) lo)))))))
+
+  ;; Encode spans into a lowercase hexadecimal wire string (12 chars per span).
+  (def replay-encode-hex ((spans (vec RleSpan))) -> (res/Result str ReplayErr)
+    (match (replay-encode-bytes spans)
+      ((res/Err e) (res/Err e))
+      ((res/Ok raw) (res/Ok (bytes-to-hex-loop raw 0 (len raw) (strbuf-new (fx* (len raw) 2)))))))
+
+  ;; Decode a hexadecimal wire string into validated 6-byte RLE spans.
+  (def replay-decode-hex ((hx str)) -> (res/Result (vec RleSpan) ReplayErr)
+    (let ((n (len hx)))
+      (cond
+        ((not (fx= (fxmod n 12) 0))
+         (res/Err (ReplayCorrupt "hex replay length is not a multiple of 12")))
+        ((fx> (fx/ n 12) (REPLAY-MAX-SPANS-DEFAULT))
+         (res/Err (ReplayBudgetExceeded "hex span count exceeds REPLAY-MAX-SPANS-DEFAULT")))
+        (t
+         (match (hex-to-bytes-loop hx 0 n (strbuf-new (fx/ n 2)))
+           ((res/Err e) (res/Err e))
+           ((res/Ok raw) (replay-decode-bytes raw)))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Cross-ISA Deterministic 60-Bit State Hashing & 16-Hex Checksum
+  ;; ---------------------------------------------------------------------------
+
+  ;; Mask a signed fixnum into an exact 60-bit non-negative unsigned lane [0, 2^60-1].
+  (def- u60-mask ((x i64)) -> i64
+    (fxand x 1152921504606846975))
+
+  ;; Fold bit 60 into alternating low bits before fx* wraps modulo 2^61. Otherwise a
+  ;; sign-only change to a seed, config, score or digest would vanish under the mask.
+  (def replay-mix-u60 ((acc i64) (v i64)) -> i64
+    (let* ((x (fxxor acc v))
+           (folded (if (fx< x 0) (fxxor x 384307168202282325) x))
+           (comb (u60-mask (fx* folded 16777619))))
+      (fxxor comb (fxshr comb 27))))
+
+  ;; Fold one simulation tick's input and domain state summary into a running 60-bit state hash.
+  (def replay-state-hash-step ((acc i64) (tick i64) (f InputFrame) (sim-digest i64)) -> i64
+    (let* ((h1 (replay-mix-u60 acc tick))
+           (h2 (replay-mix-u60 h1 (fxor (inputframe-buttons f) (fxshl (inputframe-tx f) 8))))
+           (h3 (replay-mix-u60 h2 (inputframe-ty f))))
+      (replay-mix-u60 h3 sim-digest)))
+
+  ;; Render the 60-bit checksum with one leading zero and 15 lowercase hex digits.
+  (def- u60-to-hex16-loop ((x i64) (shift i64) (sb !strbuf)) -> str
+    (if (fx< shift 0)
+      (strbuf-to-str sb)
+      (u60-to-hex16-loop x (fx- shift 4) (strbuf-push-byte! sb (nibble-to-hex (fxand (fxshr x shift) 15))))))
+
+  ;; Compute canonical 16-hex verification checksum over (seed, config-bits, ticks, score, state-hash).
+  (def replay-checksum-hex ((seed i64) (config-bits i64) (ticks i64) (score i64) (state-hash i64)) -> str
+    (let* ((h0 412345678901234567)
+           (h1 (replay-mix-u60 h0 seed))
+           (h2 (replay-mix-u60 h1 config-bits))
+           (h3 (replay-mix-u60 h2 ticks))
+           (h4 (replay-mix-u60 h3 score))
+           (h5 (replay-mix-u60 h4 state-hash)))
+      (u60-to-hex16-loop h5 60 (strbuf-new 16))))
+
+  ;; Verify that a ReplayHeader's checksum matches its fields and final state hash.
+  (def replay-verify-checksum ((hdr ReplayHeader)) -> (res/Result bool ReplayErr)
+    (let ((actual (replay-checksum-hex (replayheader-seed hdr) (replayheader-config-bits hdr)
+                                       (replayheader-ticks hdr) (replayheader-score hdr)
+                                       (replayheader-state-hash hdr)))
+          (expected (replayheader-checksum hdr)))
+      (cond
+        ((or (fx< (replayheader-ticks hdr) 0) (fx> (replayheader-ticks hdr) (REPLAY-MAX-TICKS))
+             (fx< (replayheader-state-hash hdr) 0) (not (fx= (len expected) 16)))
+         (res/Err (ReplayCorrupt "invalid tick count, state hash or checksum length")))
+        ((equal actual expected) (res/Ok t))
+        (t (res/Err (ReplayHashMismatch expected actual))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Ghost Playback Cursor & Generic Deterministic Replay Verifier
+  ;; ---------------------------------------------------------------------------
+
+  ;; Start at tick zero. Empty or invalid logs yield a finished cursor.
+  (def ghost-cursor-new ((spans (vec RleSpan))) -> GhostCursor
+    (let ((tot (replay-total-ticks spans)))
+      (if (fx<= tot 0)
+        (make-ghostcursor spans 0 0 0 0 t)
+        (make-ghostcursor spans 0 0 0 tot nil))))
+
+  ;; Sample the InputFrame active at the cursor's current tick, or None when finished.
+  (def ghost-cursor-sample ((cur GhostCursor)) -> (res/Option InputFrame)
+    (if (or (ghostcursor-done cur) (fx>= (ghostcursor-span-idx cur) (len (ghostcursor-spans cur))))
+      (res/None)
+      (let ((sp (at (ghostcursor-spans cur) (ghostcursor-span-idx cur))))
+        (res/Some (make-inputframe (rlespan-buttons sp) (rlespan-tx sp) (rlespan-ty sp))))))
+
+  ;; Advance GhostCursor by one tick using game.rollback/rb-ghost-next-idx for bounded progression.
+  (def ghost-cursor-step ((cur GhostCursor)) -> GhostCursor
+    (if (ghostcursor-done cur)
+      cur
+      (let* ((spans (ghostcursor-spans cur))
+             (sidx (ghostcursor-span-idx cur))
+             (tot (ghostcursor-total-ticks cur))
+             (nxt-tick (rb/rb-ghost-next-idx (ghostcursor-tick cur) tot)))
+        (if (fx>= nxt-tick tot)
+          (make-ghostcursor spans (len spans) 0 tot tot t)
+          (let* ((sp (at spans sidx))
+                 (nxt-sub (fx+ (ghostcursor-sub-tick cur) 1)))
+            (if (fx< nxt-sub (rlespan-repeat sp))
+              (make-ghostcursor spans sidx nxt-sub nxt-tick tot nil)
+              (let ((nxt-sidx (fx+ sidx 1)))
+                (if (fx>= nxt-sidx (len spans))
+                  (make-ghostcursor spans nxt-sidx 0 tot tot t)
+                  (make-ghostcursor spans nxt-sidx 0 nxt-tick tot nil)))))))))
+
+  ;; Seek GhostCursor forward across spans to locate target-tick in O(spans).
+  (def- seek-loop ((spans (vec RleSpan)) (i i64) (n i64) (rem i64) (target i64) (tot i64)) -> GhostCursor
+    (if (fx>= i n)
+      (make-ghostcursor spans n 0 tot tot t)
+      (let* ((sp (at spans i)) (rep (rlespan-repeat sp)))
+        (if (fx< rem rep)
+          (make-ghostcursor spans i rem target tot nil)
+          (seek-loop spans (fx+ i 1) n (fx- rem rep) target tot)))))
+
+  ;; Seek GhostCursor to any tick in [0, total-ticks] deterministically.
+  (def ghost-cursor-seek ((spans (vec RleSpan)) (target-tick i64)) -> GhostCursor
+    (let ((tot (replay-total-ticks spans)))
+      (cond
+        ((fx<= tot 0) (make-ghostcursor spans 0 0 0 0 t))
+        ((fx<= target-tick 0) (make-ghostcursor spans 0 0 0 tot nil))
+        ((fx>= target-tick tot) (make-ghostcursor spans (len spans) 0 tot tot t))
+        (t (seek-loop spans 0 (len spans) target-tick target-tick tot)))))
+
+  ;; Tail-recursive simulation playback loop for replay-run-deterministic.
+  (def- (run-det-loop s) ((st s) (cur GhostCursor) (step-fn (fn (s InputFrame i64) s))
+                          (digest-fn (fn (s) i64)) (h i64)) -> (pair s i64)
+    (match (ghost-cursor-sample cur)
+      ((res/None) (cons st h))
+      ((res/Some frame)
+       (let* ((tk (ghostcursor-tick cur))
+              (st1 (step-fn st frame tk))
+              (h1 (replay-state-hash-step h tk frame (digest-fn st1))))
+         (run-det-loop st1 (ghost-cursor-step cur) step-fn digest-fn h1)))))
+
+  ;; Validate before invoking callbacks, then compare score and state hash exactly.
+  (def (replay-run-deterministic s) ((init-state s) (step-fn (fn (s InputFrame i64) s))
+                                     (digest-fn (fn (s) i64)) (score-fn (fn (s) i64))
+                                     (spans (vec RleSpan)) (hdr ReplayHeader))
+      -> (res/Result s ReplayErr)
+    (let ((tot (replay-total-ticks spans)))
+      (cond
+        ((or (fx< tot 0) (not (fx= tot (replayheader-ticks hdr))))
+         (res/Err (ReplayCorrupt "invalid spans or mismatched tick count")))
+        (t
+         (match (replay-verify-checksum hdr)
+           ((res/Err e) (res/Err e))
+           ((res/Ok _)
+            (let* ((cur (make-ghostcursor spans 0 0 0 tot (fx= tot 0)))
+                   (pr (run-det-loop init-state cur step-fn digest-fn 0))
+                   (final-score (score-fn (car pr))))
+              (cond
+                ((not (fx= final-score (replayheader-score hdr)))
+                 (res/Err (ReplayHashMismatch (str (replayheader-score hdr)) (str final-score))))
+                ((not (fx= (cdr pr) (replayheader-state-hash hdr)))
+                 (res/Err (ReplayHashMismatch (str (replayheader-state-hash hdr)) (str (cdr pr)))))
+                (t (res/Ok (car pr))))))))))))
