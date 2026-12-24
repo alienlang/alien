@@ -58,14 +58,14 @@ EL1/EL0 AArch64 capstone design see
 
 ## 2. Pure-`.aln` VMM Boundary & VirtIO Data-Plane Invariants
 
-- **Razor-thin C shim (`<= 900` LOC) + 92 `--strict-unpriv` Alien-S functions:**
-  [`uk_vmm.c`](../../../bench/alien_os/uk_web/uk_vmm.c) (`898` LOC, `0` lines over 120 cols,
+- **Razor-thin C shim (`<= 870` LOC) + 109 `--strict-unpriv` Alien-S functions:**
+  [`uk_vmm.c`](../../../bench/alien_os/uk_web/uk_vmm.c) (`862` LOC, `0` lines over 120 cols,
   `gcc` and `clang -std=gnu11 -O2 -Wall -Wextra -Werror` clean) retains only KVM, `vhost-net`, TAP,
   rtnetlink, pthread, and signal syscalls, guarded by `_Static_assert` ABI checks (`kvm_regs`,
   `kvm_msrs`, `kvm_msr_entry`, `bpf_attr`, `sockaddr_un`, `vhost_vring_addr`, ioctl codes, and
-  prefault errno values). All pure VMM logic lives in `92` `--strict-unpriv` Typed Alien-S functions
-  (`91` exported leaves) in [`uk_vmm_leaves.aln`](../../../bench/alien_os/uk_web/uk_vmm_leaves.aln)
-  (`2,154` LOC): CLI/IP parsing, guest memory layout (rejecting flat `nqueues < ncpu` while
+  prefault errno values). All pure VMM logic lives in `109` `--strict-unpriv` Typed Alien-S functions
+  (`105` exported leaves) in [`uk_vmm_leaves.aln`](../../../bench/alien_os/uk_web/uk_vmm_leaves.aln)
+  (`2,387` LOC): CLI/IP parsing, guest memory layout (rejecting flat `nqueues < ncpu` while
   supporting ELF SPSC worker layouts), linear-time ELF64 validation (the full-read fallback copies
   `PT_LOAD` bytes from the already-validated image buffer so post-validation file swaps cannot reach
   guest RAM), 4-level W^X page tables, `vmm_plan_vhost_prepare`/`vmm_plan_vhost_start` ioctl plans,
@@ -73,8 +73,9 @@ EL1/EL0 AArch64 capstone design see
   prefault planning/retry state machine, rtnetlink packing/parsing, index-addressed TAP altname
   locking (`uk_vmm.if<ifindex>` plus `IFLA_TUN_NUM_QUEUES == 0` and
   `IFLA_TUN_NUM_DISABLED_QUEUES == 0`), and `UK_STATS`/`UK_CAL`/`UK_MEM`/`UK_HEAP`/`UK_SPSC_STATS`/
-  `UK_READY` formatting (`-1.0` overflow sentinel on wrapping ns phases; `0.0` guest boot phases for
-  zero-queue SPSC helpers without reading queue 0).
+  `UK_READY`/`UK_BOOT` formatting (`-1.0` overflow sentinel on wrapping ns phases; `0.0` guest boot
+  phases for zero-queue SPSC helpers without reading queue 0; multi-queue `K-T-VNET` max across all
+  owned queues; direct pre-`KVM_RUN` guest TSC `first_kvm_run_to_entry_us`).
 - **Always-on async TAP bring-up & `link_lock`/`restore_link` safety:** `setup_tap_queues` always
   runs asynchronously overlapping kernel validation and VM creation (returning `77` on missing
   `/dev/kvm` before spawning `tap_th`). Under `link_lock`, `g.link_held` and `atexit(restore_link)`
@@ -142,14 +143,19 @@ EL1/EL0 AArch64 capstone design see
     `MADV_POPULATE_WRITE` (skipping loader-written `p_filesz` pages) + checked
     `KVM_PRE_FAULT_MEMORY` retry loop run in parallel across vCPU threads over disjoint owned ranges
     (page tables, active `PAL_META`, stack tops, `PT_LOAD`, contiguous owned queue blocks, SPSC
-    slabs, and minimal halt-mode heap working sets), with `prefault_us` measured across the parallel
-    completion barrier and lazy post-prefault `MADV_HUGEPAGE` THP. In halt mode `vmm_lazy_bounds`
-    backfills the remaining heap tail in `64 KiB` chunks during idle gaps.
+    slabs, and minimal split heap working sets in both halt and poll modes), with `prefault_us`
+    measured across the parallel completion barrier and lazy post-prefault `MADV_HUGEPAGE` THP. In
+    both halt and poll modes, `vmm_lazy_bounds` backfills the remaining heap tail in `64 KiB` chunks
+    during idle gaps (via `halt_wait` in halt mode and vendor MMIO `0xf4` / `vmm_poll_backfill` in
+    poll mode, falling back to the guest's own EPT warmer when `KVM_PRE_FAULT_MEMORY` is
+    unavailable).
   - **Async TAP bring-up:** `setup_tap_queues` and per-queue `vhost_prepare` threads run
     asynchronously across all topologies, overlapping kernel validation, `vcpu_init`, and boot
     prefault.
-  - **Mode-gated bulk-padded KV init:** `build-kv-table-pure` runs only when `K-BP-APPMODE == 1`
-    (after `UK_READY`, so W1/W4 pay `0` KV init) and pads each 32-byte slot with one bulk slice copy
+  - **Mode-gated bulk-padded KV init:** router setup and `build-kv-table-pure` (run only when
+    `K-BP-APPMODE == 1`, so W1/W4 pay `0` KV init) complete before `aos-ready` (reported as
+    `guest_app_init_us` in `UK_BOOT`, while `guest_net_us` in both `UK_READY` and `UK_BOOT` ends at
+    the pre-app barrier timestamp `K-T-BAR`) and pad each 32-byte slot with one bulk slice copy
     instead of per-byte appends (byte-identical 320,000-byte table).
 
 ## 5. Live `aarch64-alienos` AlienWeb & Full AArch64 KVM Bring-Up Checklist
