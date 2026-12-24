@@ -97,11 +97,21 @@
           (has-nonblank-comment-p (sx/snode-lead nm))
           (has-nonblank-comment-p (sx/snode-trail nm)))))
 
-  ;; Returns t iff a node must bypass idiomatic printing to preserve interior comments or pragmas verbatim.
+  ;; Returns t iff cs contains any actual ';' pragma comment ("@opt-hot" or "lint:").
+  (def- trail-has-pragma-p ((cs list)) -> bool
+    (if (null cs)
+      nil
+      (let ((txt (at (car cs) 3)))
+        (if (or (fx>= (string-find txt "@opt-hot" 0) 0)
+                (fx>= (string-find txt "lint:" 0) 0))
+          t
+          (trail-has-pragma-p (cdr cs))))))
+
+  ;; Returns t iff a node must bypass idiomatic printing to preserve interior comments or pragmas verbatim (1 tree walk, not 2).
   (def- node-needs-verbatim-sexp-p ((node any)) -> bool
     (if (is-module-node-p node)
       (module-head-has-comment-p node)
-      (or (sx/snode-has-pragma-comment-p node)
+      (or (trail-has-pragma-p (sx/snode-trail node))
           (sx/snode-has-interior-comment-p node))))
 
   ;; Extracts node's exact verbatim source slice when orig-src is available, else falls back to node-to-raw-aln.

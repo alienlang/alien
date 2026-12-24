@@ -3,9 +3,9 @@
 
 (module surface.parse_types
   (export
-    ps-new ps-new-with-src ps-kind ps-text ps-start ps-end ps-line ps-col ps-lead ps-trail
+    ps-new ps-new-with-src ps-cur ps-kind ps-text ps-start ps-end ps-line ps-col ps-lead ps-trail
     ps-toks ps-idx ps-len ps-has-pend ps-seek
-    ps-depth ps-with-depth ps-in-loop ps-with-in-loop
+    ps-depth ps-with-depth ps-next-with-depth ps-skip2-with-depth ps-in-loop ps-with-in-loop
     ps-next ps-peek-kind ps-peek-text ps-peek-start ps-is-kw ps-eof-p
     ps-expect ps-expect-kw ps-expect-gt ps-split-lambda-bar ps-is-colon-p ps-split-colon
     p-err-p p-fail p-fail-at tok-end-lc ps-end-col
@@ -68,6 +68,35 @@
   (def ps-with-in-loop ((ps ParseState) (in-l bool)) -> ParseState
     (make-parsestate (parsestate-ctx ps) (parsestate-idx ps) (parsestate-cur ps) (parsestate-pend ps)
                      (fxor (fxand (parsestate-flags ps) -2) (if in-l 1 0))))
+
+  ;; Returns the current lx/Tok struct directly for single-call multi-field access.
+  (def ps-cur ((ps ParseState)) -> lx/Tok
+    (parsestate-cur ps))
+
+  ;; Returns a copy of ps advanced by one token with updated recursion nesting depth d (1 struct alloc instead of 2).
+  (def ps-next-with-depth ((ps ParseState) (d i64)) -> ParseState
+    (let* ((ctx (parsestate-ctx ps))
+           (toks (parsectx-toks ctx))
+           (idx (parsestate-idx ps))
+           (nf (fxor (fxshl d 1) (fxand (parsestate-flags ps) 1))))
+      (if (parsestate-pend ps)
+        (make-parsestate ctx idx (vec-ref toks idx) nil nf)
+        (let ((ni (if (fx< (fx+ idx 1) (parsectx-n ctx)) (fx+ idx 1) idx)))
+          (make-parsestate ctx ni (vec-ref toks ni) nil nf)))))
+
+  ;; Advances by 2 tokens with updated depth d in 1 ParseState alloc (used by ident(...) call fast path).
+  (def ps-skip2-with-depth ((ps ParseState) (d i64)) -> ParseState
+    (if (parsestate-pend ps)
+      (ps-next-with-depth (ps-next ps) d)
+      (let* ((ctx (parsestate-ctx ps))
+             (toks (parsectx-toks ctx))
+             (n (parsectx-n ctx))
+             (idx (parsestate-idx ps))
+             (ni (cond ((fx< (fx+ idx 2) n) (fx+ idx 2))
+                       ((fx< (fx+ idx 1) n) (fx+ idx 1))
+                       (t idx)))
+             (nf (fxor (fxshl d 1) (fxand (parsestate-flags ps) 1))))
+        (make-parsestate ctx ni (vec-ref toks ni) nil nf))))
 
   ;; Returns the token kind of the current stream head, honoring any split pending token in 1 struct load.
   (def ps-kind ((ps ParseState)) -> sym

@@ -219,21 +219,35 @@
           (fast-range-pk sc (u16b data (fx+ end-base idx)) (i16be data (fx+ st segx2)) ng)
           281474976710657))))
 
-  ;; Builds a 128-entry ASCII left-gid -> packed `lo | (hi << 15)` index over sorted Format 0 kern pairs in <= 128 jumps.
-  (def- build-kern-idx-loop ((data str) (koff i64) (pos i64) (kaend i64) (prev-lg i64) (idx !i32-vec)) -> (? i32-vec)
-    (if (fx>= pos kaend) idx
-      (let ((lg (fxshr (bytes-u32be-at data (fx+ koff (fx* pos 6))) 16)))
-        (cond
-          ((fx>= lg 128) idx)
-          ((fx<= lg prev-lg) nil)
-          (t (let ((nxt (kern-lb data koff (fxshl (fx+ lg 1) 16) (fx+ pos 1) kaend)))
-               (build-kern-idx-loop data koff nxt kaend lg (i32-vec-set idx lg (fxor pos (fxshl nxt 15))))))))))
+  ;; Single-pass builder populating 1152-entry ASCII kern index (`[0..128)` = `lo | (hi << 15)` spans, `[128..1152)` = 128x128 16-bit bitmap).
+  ;; Uses 16 bits per i32 slot (values strictly in 0..65535) so bit 31 is never set and signed i32 range checks never overflow.
+  (def- build-kern-idx-loop ((data str) (koff i64) (pos i64) (kaend i64) (cur-lg i64) (cur-start i64)
+                             (prev-k i64) (idx !i32-vec)) -> (? i32-vec)
+    (if (fx>= pos kaend)
+      (if (fx>= cur-lg 0) (i32-vec-set idx cur-lg (fxor cur-start (fxshl kaend 15))) idx)
+      (let ((k (bytes-u32be-at data (fx+ koff (fx* pos 6)))))
+        (if (fx<= k prev-k)
+          nil
+          (let* ((lg (fxshr k 16)) (rg (fxand k 65535)))
+            (if (fx>= lg 128)
+              (if (fx>= cur-lg 0) (i32-vec-set idx cur-lg (fxor cur-start (fxshl pos 15))) idx)
+              (let* (((idx1 !i32-vec)
+                      (if (and (fx>= cur-lg 0) (not (fx= lg cur-lg)))
+                        (i32-vec-set idx cur-lg (fxor cur-start (fxshl pos 15)))
+                        idx))
+                     (nstart (if (fx= lg cur-lg) cur-start pos))
+                     ((idx2 !i32-vec)
+                      (if (fx< rg 128)
+                        (let ((slot (fx+ 128 (fxor (fxshl lg 3) (fxshr rg 4)))))
+                          (i32-vec-set idx1 slot (fxor (i32-vec-ref idx1 slot) (fxshl 1 (fxand rg 15)))))
+                        idx1)))
+                (build-kern-idx-loop data koff (fx+ pos 1) kaend lg nstart k idx2))))))))
 
-  ;; Builds optional O(1) ASCII left-gid kern range table for spec-sorted Format 0 kern tables (unsorted tables unspecified).
+  ;; Builds optional O(1) ASCII left-gid kern range + 128x128 exact presence bitmap for spec-sorted Format 0 kern tables.
   (def- build-kern-idx ((data str) (koff i64) (knp i64) (kmin i64) (kmax i64)) -> (? i32-vec)
     (if (and (fx> knp 0) (fx< knp 32768) (fx<= kmin kmax) (fx< kmin 8388608))
       (let ((kaend (if (fx< kmax 8388608) knp (kern-lb data koff 8388608 0 knp))))
-        (if (fx> kaend 0) (build-kern-idx-loop data koff 0 kaend -1 (i32-vec-make 128 0)) nil))
+        (if (fx> kaend 0) (build-kern-idx-loop data koff 0 kaend -1 0 -1 (i32-vec-make 1152 0)) nil))
       nil))
 
   ;; Validates required TrueType tables (head, hhea, maxp, hmtx, cmap, loca, glyf) and builds TtfFont.
@@ -766,7 +780,7 @@
                           (cp (utf8-cont-acc s (fx+ pos 1) (fx- step 1) (fxand b0 mask))))
                      (if (fx< cp 0) 16842749 (fxor cp (fxshl step 24))))))))))))
 
-  ;; Fast hoisted-field UTF-8 measurement loop for power-of-2 upem fonts: 2 unboxed XMMs (sc, pen), zero boxed f64 spill.
+  ;; Fast hoisted-field UTF-8 measurement loop for power-of-2 upem fonts: 2 unboxed XMMs (sc, pen), O(1) ASCII kern bitmap.
   (def- measure-loop-fast ((font TtfFont) (data str) (text str) (pos i64) (n i64) (prev-gid i64)
                            (cmap-pk i64) (hmtx-pk i64) (kern-pk i64) (kidx (? i32-vec))
                            (sc f64) (pen f64)) -> f64
@@ -785,11 +799,15 @@
              (knp (fxand (fxshr kern-pk 26) 65535))
              (k-u (if (and (fx>= prev-gid 0) (fx> knp 0))
                     (if (and (not (null kidx)) (fx< prev-gid 128))
-                      (let ((span (i32-vec-ref kidx prev-gid)))
-                        (if (fx= span 0)
-                          0
-                          (kern-lookup-range data (fxand kern-pk 67108863) (fxand span 32767) (fxshr span 15)
-                                             (fxor (fxshl prev-gid 16) gid))))
+                      (if (and (fx< gid 128)
+                               (fx= (fxand (i32-vec-ref kidx (fx+ 128 (fxor (fxshl prev-gid 3) (fxshr gid 4))))
+                                           (fxshl 1 (fxand gid 15))) 0))
+                        0
+                        (let ((span (i32-vec-ref kidx prev-gid)))
+                          (if (fx= span 0)
+                            0
+                            (kern-lookup-range data (fxand kern-pk 67108863) (fxand span 32767) (fxshr span 15)
+                                               (fxor (fxshl prev-gid 16) gid)))))
                       (let ((key (fxor (fxshl prev-gid 16) gid)))
                         (if (or (fx< key (ttffont-kern-min-key font)) (fx> key (ttffont-kern-max-key font)))
                           0
@@ -954,7 +972,7 @@
   (def- q24-mat ((a i64) (b i64) (c i64) (d i64) (e i64) (f i64)) -> i64-vec
     (v-set! (v-set! (v-set! (v-set! (v-set! (v-set! (i64-vec-make 6 0) 0 a) 1 b) 2 c) 3 d) 4 e) 5 f))
 
-  ;; Out-of-line clamp of `v` into `[lo, hi]`.
+  ;; Out-of-line cold clamp of `v` into `[lo, hi]` (non-acyclic prevents Wasm32 inline bloat on cold error/overflow paths).
   (def- q12-clamp ((v i64) (lo i64) (hi i64)) -> i64
     (cond
       ((fx> lo hi) (q12-clamp v hi lo))
@@ -977,15 +995,17 @@
            (nc (if (fx> nc1 65541) 65541 nc1)))
       (q12-copy! (i64-vec-make nc 0) ed 0 pos)))
 
-  ;; Cold out-of-range Q12 coordinate clamp helper (keeps hot loop of q12-xform-aa! tiny in L1i and Wasm32).
+  ;; Cold out-of-range Q12 coordinate clamp helper (non-acyclic keeps hot loop of q12-xform-aa! tiny in L1i and Wasm32).
   (def- q12-xform-aa-cold! ((xy !i32-vec) (i i64) (yi i64) (rx i64) (ry i64)
                             (ma i64) (md i64) (me2 i64) (mf2 i64)) -> !i32-vec
-    (let* ((x (q12-clamp rx -1048576 1048576))
-           (y (q12-clamp ry -1048576 1048576))
-           (vx (q12-clamp (fxshr (fx+ (fx* ma x) me2) 12) -67108864 67108864))
-           (vy (q12-clamp (fxshr (fx+ (fx* md y) mf2) 12) -67108864 67108864))
-           ((xy1 !i32-vec) (i32-vec-set xy yi vy)))
-      (i32-vec-set xy1 (fx+ 1 i) vx)))
+    (if (fx< i 0)
+      (q12-xform-aa-cold! xy 0 yi rx ry ma md me2 mf2)
+      (let* ((x (q12-clamp rx -1048576 1048576))
+             (y (q12-clamp ry -1048576 1048576))
+             (vx (q12-clamp (fxshr (fx+ (fx* ma x) me2) 12) -67108864 67108864))
+             (vy (q12-clamp (fxshr (fx+ (fx* md y) mf2) 12) -67108864 67108864))
+             ((xy1 !i32-vec) (i32-vec-set xy yi vy)))
+        (i32-vec-set xy1 (fx+ 1 i) vx))))
 
   ;; Axis-aligned (mb=0, mc=0) in-place Q12 coordinate transform: straight-line in-range hot path + high-offset-first BCE.
   (def- q12-xform-aa! ((xy !i32-vec) (i i64) (npts i64) (yoff i64)
@@ -1007,14 +1027,10 @@
   (def- q12-xform-xy! ((xy !i32-vec) (i i64) (npts i64) (yoff i64)
                        (ma i64) (mb i64) (mc i64) (md i64) (me i64) (mf i64)) -> !i32-vec
     (if (fx>= i npts) xy
-      (let* ((rx (i32-vec-ref xy (fx+ 1 i)))
-             (ry (i32-vec-ref xy (fx+ yoff i)))
-             (x (cond ((fx< rx -1048576) -1048576) ((fx> rx 1048576) 1048576) (t rx)))
-             (y (cond ((fx< ry -1048576) -1048576) ((fx> ry 1048576) 1048576) (t ry)))
-             (vx (fxshr (fx+ (fx+ (fx* ma x) (if (fx= mc 0) 0 (fx* mc y))) (fx+ me 2048)) 12))
-             (vy (fxshr (fx+ (fx+ (if (fx= mb 0) 0 (fx* mb x)) (fx* md y)) (fx+ mf 2048)) 12))
-             (px (cond ((fx< vx -67108864) -67108864) ((fx> vx 67108864) 67108864) (t vx)))
-             (py (cond ((fx< vy -67108864) -67108864) ((fx> vy 67108864) 67108864) (t vy)))
+      (let* ((x (q12-clamp (i32-vec-ref xy (fx+ 1 i)) -1048576 1048576))
+             (y (q12-clamp (i32-vec-ref xy (fx+ yoff i)) -1048576 1048576))
+             (px (q12-clamp (fxshr (fx+ (fx+ (fx* ma x) (if (fx= mc 0) 0 (fx* mc y))) (fx+ me 2048)) 12) -67108864 67108864))
+             (py (q12-clamp (fxshr (fx+ (fx+ (if (fx= mb 0) 0 (fx* mb x)) (fx* md y)) (fx+ mf 2048)) 12) -67108864 67108864))
              ((xy1 !i32-vec) (i32-vec-set xy (fx+ 1 i) px)))
         (q12-xform-xy! (i32-vec-set xy1 (fx+ yoff i) py) (fx+ i 1) npts yoff ma mb mc md me mf))))
 
@@ -1058,6 +1074,15 @@
              (nx (fxshr ax1 sh2)) (ny (fxshr ay1 sh2))
              ((e4 !i64-vec) (q12-put-edge! ed pos px py nx ny)))
         (q12-quad-fast! e4 (fx+ pos 4) ax1 ay1 (fx+ dx ddx) (fx+ dy ddy) ddx ddy nx ny (fx- rem 1) sh2))))
+
+  ;; Inline single-edge append macro for `q12-contour-pts!` (`len(ed) <= 65541` invariant; cold grow/cap delegates to `q12-push-edge!`).
+  (defmacro q12-push-edge-m! (ed-e x0-e y0-e x1-e y1-e)
+    `(let* (((pe--ed !i64-vec) ,ed-e)
+            (pe--pos (i64-vec-ref pe--ed 0))
+            (pe--npos (fx+ pe--pos 4)))
+       (if (fx<= pe--npos (i64-vec-len pe--ed))
+         (i64-vec-set (q12-put-edge! pe--ed pe--pos ,x0-e ,y0-e ,x1-e ,y1-e) 0 pe--npos)
+         (q12-push-edge! pe--ed ,x0-e ,y0-e ,x1-e ,y1-e))))
 
   ;; Emit flattened Q12 quadratic Bezier `(x0, y0) -> (qx, qy) -> (x1, y1)` with flatness-adaptive subdivision.
   ;; Zero-loop bit-exact fast paths for sh=1 (2 edges) and sh=2 (4 edges) with deferred single-pass bbox.
@@ -1107,7 +1132,7 @@
   (def- q12-close! ((ed !i64-vec) (cx i64) (cy i64) (sx i64) (sy i64)) -> !i64-vec
     (if (or (not (fx= cx sx)) (not (fx= cy sy))) (q12-push-edge! ed cx cy sx sy) ed))
 
-  ;; Walk pre-transformed Q12 contour points `[i .. end]` emitting Q12 edges directly into `ed` from packed xy + u8 flags.
+  ;; Walk pre-transformed Q12 contour points `[i .. end]` emitting Q12 edges directly into `ed` (pwf-hoisted inline straight edges).
   (def- q12-contour-pts! ((xy &i32-vec) (flags &u8-vec) (yoff i64) (i i64) (end i64)
                           (sx i64) (sy i64) (cx i64) (cy i64) (has-off bool) (ox i64) (oy i64) (ed !i64-vec)) -> !i64-vec
     (if (fx> i end)
@@ -1115,7 +1140,7 @@
       (let* ((py (i32-vec-ref xy (fx+ yoff i))) (px (i32-vec-ref xy (fx+ 1 i)))
              (on (not (fx= (fxand (u8-vec-ref flags (fx+ i 4)) 1) 0))))
         (cond
-          (on (let (((ed1 !i64-vec) (if has-off (q12-quad! ed cx cy ox oy px py) (q12-push-edge! ed cx cy px py))))
+          (on (let (((ed1 !i64-vec) (if has-off (q12-quad! ed cx cy ox oy px py) (q12-push-edge-m! ed cx cy px py))))
                 (q12-contour-pts! xy flags yoff (fx+ i 1) end sx sy px py nil 0 0 ed1)))
           (has-off (let* ((mx (fxshr (fx+ ox px) 1)) (my (fxshr (fx+ oy py) 1))
                           ((ed1 !i64-vec) (q12-quad! ed cx cy ox oy mx my)))
