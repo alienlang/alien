@@ -210,7 +210,9 @@ static void load_and_validate_kernel(void) {
   if (raw == MAP_FAILED) die("mmap guest RAM");
   g.mem = (uint8_t *)(((uintptr_t)raw + 0x1fffff) & ~(uintptr_t)0x1fffff);
   madvise(g.mem, g.mem_size, MADV_NOHUGEPAGE);
-  if (!g.is_elf) (void)madvise(g.mem + SHARED_GPA_FLAT, 0x200000, MADV_HUGEPAGE);
+  if (!g.is_elf || (!g.mode && g.ncpu >= 2))
+    (void)madvise(g.mem + (g.is_elf ? g.q_gpa : SHARED_GPA_FLAT),
+                  g.is_elf ? g.mem_size - g.q_gpa : 0x200000, MADV_HUGEPAGE);
   if (g.is_elf) {
     int64_t rc = vmm_elf_load_plan(hdr, hlen, sz, OUTPUT(g.elf_perms), OUTPUT(g.elf_meta));
     if (rc == 0) { /* section headers in the tail after PT_LOAD data */
@@ -317,7 +319,7 @@ static void sample_vcpu_tsc(struct vcpu *v) {
 }
 
 static void finalize_elf_pal_meta(void) {
-  (void)madvise(g.mem + g.q_gpa, g.mem_size - g.q_gpa, MADV_HUGEPAGE); /* after the 4 KiB boot prefault */
+  (void)madvise(g.mem + g.q_gpa, g.mem_size - g.q_gpa, MADV_HUGEPAGE); /* halt & 1v poll: THP after 4 KiB prefault */
   unsigned a, b, c, d, leaf1 = 0, power = 0;
   __get_cpuid(1u, &a, &b, &leaf1, &d);
   __get_cpuid(0x80000007u, &a, &b, &c, &power);

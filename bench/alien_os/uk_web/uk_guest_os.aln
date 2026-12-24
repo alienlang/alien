@@ -1086,9 +1086,11 @@
       (x64-out32! K-EVPORT (+ K-EV-READY (bit-and v 255)))
       (return 0))
 
-    ;; Round robin among idle rings only (qmax = 1). Primary owners use [nq + io, ncpu) by nq. With
-    ;; nh = ncpu - nq helpers, orphans use [io - nh, nh) by nq - nh. These disjoint residue classes give
-    ;; each ring a single producer. The fourth control line is a private cursor indexed by io, not ring.
+    ;; Least-loaded round robin among owned rings up to depth 2 (qmax = 2, idle q == 0 preferred first so an idle
+    ;; helper always wakes immediately while depth-2 pipelining eliminates round-trip bubbles on 4-slot rings).
+    ;; Primary owners use [nq + io, ncpu) by nq. With nh = ncpu - nq helpers, orphans use [io - nh, nh) by nq - nh.
+    ;; These disjoint residue classes give each ring a single producer. The fourth control line is a private cursor
+    ;; indexed by io, not ring.
     (def aos_spsc_pick_worker ((s (slice u8 mut)) (io i64) (nq i64) (ncpu i64)) -> i64
       (if (or (< (len s) K-SLEN) (< io 0) (>= io nq) (<= ncpu nq) (> ncpu 8)) (return -1))
       (let* ((nh i64 (- ncpu nq))
@@ -1101,18 +1103,25 @@
              (w i64 start)
              (tries i64 0))
         (if (>= base hi) (return -1))
-        (while (< tries 8)
-          (let* ((co i64 (+ K-SPSC-CTRL (shl w 8)))
-                 (q i64 (- (load-u64 s co) (load-u64 s (+ co 128)))))
-            (if (= q 0)
-              (let ((nxt i64 (+ w step)))
-                (put-u64! s rro (if (< nxt hi) nxt base))
-                (return w))))
-          (set! w (+ w step))
-          (if (>= w hi) (set! w base))
-          (if (= w start) (return -1))
-          (set! tries (+ tries 1)))
-        (return -1)))
+        (let ((best-w i64 -1) (best-q i64 2))
+          (while (< tries 8)
+            (let* ((co i64 (+ K-SPSC-CTRL (shl w 8)))
+                   (q i64 (- (load-u64 s co) (load-u64 s (+ co 128)))))
+              (if (= q 0)
+                (let ((nxt i64 (+ w step)))
+                  (put-u64! s rro (if (< nxt hi) nxt base))
+                  (return w)))
+              (if (< q best-q)
+                (progn (set! best-q q) (set! best-w w))))
+            (set! w (+ w step))
+            (if (>= w hi) (set! w base))
+            (if (= w start) (break))
+            (set! tries (+ tries 1)))
+          (if (>= best-w 0)
+            (let ((nxt i64 (+ best-w step)))
+              (put-u64! s rro (if (< nxt hi) nxt base))
+              (return best-w)))
+          (return -1))))
 
     ;; Enqueues one W4 render job `(page_id, cid, gen, dev)` into worker `w`'s SPSC ring (128 B cache-line-isolated
     ;; metadata slot: I/O request fields at +0..39, worker response blen at +64); returns new `req_prod`, or -1 if full.
@@ -1132,9 +1141,10 @@
           (put-u64! s co (+ seq 1))
           (return (+ seq 1)))))
 
-    ;; Fused 1-crossing SPSC submit: picks an idle owned ring, pins `cid`'s TX ring for zero-copy direct-TXB
-    ;; body rendering when idle (`txlen == 0 && zcinfl == 0`, reclaiming completed TX descriptors first if needed),
-    ;; publishes the job into the 128 B metadata slot, and consumes `rx_len` RX bytes. Returns worker id `w >= 0` or -1.
+    ;; Fused 1-crossing SPSC submit: picks an owned ring via aos_spsc_pick_worker (idle first, up to depth 2),
+    ;; pins `cid`'s TX ring for zero-copy direct-TXB body rendering when idle (`txlen == 0 && zcinfl == 0`,
+    ;; reclaiming completed TX descriptors first if needed), publishes the job into the 128 B metadata slot, and
+    ;; consumes `rx_len` RX bytes. Returns worker id `w >= 0` or -1.
     (def aos_spsc_submit ((q (slice u8 mut)) (s (slice u8 mut)) (io i64) (nq i64) (ncpu i64)
                           (page-id i64) (cid i64) (gen i64) (dev i64) (rx-len i64)) -> i64
       (if (or (< (len q) K-QLEN) (< (len s) K-SLEN) (< cid 0) (>= cid K-NCONN) (< io 0) (< nq 1) (<= ncpu nq))
