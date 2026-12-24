@@ -1307,6 +1307,52 @@
                (ent-until-lt-eq? 64 "&amp;0123456789&lt;z<" 0 0 21 "&0123456789<z" 20)
                (ent-until-lt-eq? 64 "&amp;01234567890<z" 0 0 18 "&01234567890" 16)))))))
 
+;; Builds a pvec of n strings for O(1) StrArr non-conversion regression checks.
+(def- mk-str-pv ((i i64) (acc (pvec str))) -> (pvec str)
+  (if (fx<= i 0) acc (mk-str-pv (fx- i 1) (pvec-push acc "x"))))
+
+;; Loops dom/insert-element + dom/pop-open i times with large strs pvec (must stay O(i), zero pvec->strarr).
+(def- ins-el-loop ((m !i64-vec) (pv (pvec str)) (i i64)) -> !i64-vec
+  (if (fx<= i 0) m (ins-el-loop (dom/pop-open (dom/insert-element m "" pv 42 0 nil)) pv (fx- i 1))))
+
+;; Loops dom/tattr-names-map i times with large strs pvec (must stay O(i), zero pvec->strarr).
+(def- ta-map-loop ((m &i64-vec) (pv (pvec str)) (i i64) (acc i64)) -> i64
+  (if (fx<= i 0) acc (ta-map-loop m pv (fx- i 1) (fx+ acc (len (dom/tattr-names-map m "" pv 0 (map)))))))
+
+;; Counts css-matches-compiled? hits across ns (must stay O(N), zero StrArr->pvec per match).
+(def- count-comp-hits ((doc h/HtmlDoc) (ns (list i64)) (sel cp/CssSelector) (k i64)) -> i64
+  (if (null ns) k (count-comp-hits doc (cdr ns) sel (if (css/css-matches-compiled? doc (car ns) sel) (fx+ k 1) k))))
+
+;; Verifies O(1) html-doc-strarr in css_selector and O(1) direct ref-str in html5_dom insert-element/tattr-names-map (incl. MathML annotation-xml).
+(def- strarr-bigo-regress ((fails (list str))) -> (list str) !try
+  (->> fails
+    (probe "O(1) html-doc-strarr in css_selector matches 2000 entity-bearing elements cleanly without pvec conversion"
+      (lambda () -> bool
+        (let* ((src (cat "<!DOCTYPE html><body>" (strbuf-to-str (rep-chunk (strbuf-new 65536) "<div data-t='a&amp;b'></div>" 2000)) "</body>"))
+               (doc (doc-of (h/html-parse src)))
+               (sel (sel-of (css/css-compile "div")))
+               (sa (h/html-doc-strarr doc)))
+          (and (fx>= (dom/strarr-len sa) 2000)
+               (fx= (count-comp-hits doc (h/html-elements doc) sel 0) 2000)))))
+    (probe "html5_dom insert-element and tattr-names-map stay O(1) on large strs pvec and preserve MathML annotation-xml encoding bit"
+      (lambda () -> bool
+        (let* ((pv (pvec-push (pvec-push (mk-str-pv 2000 (pvec-empty)) "encoding") "text/html"))
+               (idx-k 2000) (idx-v 2001)
+               ((m0 !i64-vec) (dom/mem-new 65536 128 8000 16000 1000000))
+               ((m1 !i64-vec) (dom/node-new m0 0 0 0))
+               (did (dom/reg m1 tmp0))
+               ((m2 !i64-vec) (dom/push-open (dom/set-reg m1 doc did) did))
+               ((m3 !i64-vec) (ins-el-loop m2 pv 500))
+               (ta-sum (ta-map-loop m3 pv 500 0))
+               (tb (dom/reg m3 tattr))
+               ((m4 !i64-vec) (dom/set-reg (dom/write-tattrs m3 tb (list idx-k 0 8 idx-v 0 9)) tacnt 1))
+               (am (dom/tattr-names-map m4 "" pv 1 (map)))
+               ((m5 !i64-vec) (dom/insert-element m4 "" pv (tg/tag annotation-xml) 2 t))
+               (ax (dom/reg m5 tmp0)))
+          (and (fx= ta-sum 0)
+               (has am "encoding")
+               (fx= (fxand (dom/mr m5 ax) 256) 256)))))))
+
 ;; Runs every finding's checks and reports the failures by id.
 (def main () -> str !try
   (let ((fails (reverse (->> nil (h1) (h2) (h3) (h4) (m1) (m2) (m3) (m4) (r361) (m5) (stack-safety)
@@ -1316,6 +1362,6 @@
                              (fastpath-ent-utf8-stack-regress) (nth-of-boundary-regress)
                              (slice-and-tidx-bounds-regress) (u64-ent-decode-regress)
                              (wasm-o1-stack-regress) (ptw-fastpath-regress) (ptw-fastpath-regress-2)
-                             (fp-unpacked-regress)))))
+                             (fp-unpacked-regress) (strarr-bigo-regress)))))
     (if (null fails) "REGRESS_OK H1-H4 M1-M4 ALL_TESTS_PASSED"
       (error (cat "REGRESSIONS FAILED (" (str (length fails)) "): " (string-join fails "; "))))))

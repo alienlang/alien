@@ -288,22 +288,23 @@
       ((caption col colgroup frame head tbody td tfoot th thead tr) m)
       (else (ins (if (fx= (d/reg m afn) 0) m (d/reconstruct-afe m)) ps t0))))
 
-  ;; End tags of block containers: O(1) top-of-stack fast path, else full scope walk.
-  (def- end-block ((m !i64-vec) (t0 i64)) -> !i64-vec
+  ;; Unified top-of-stack fast path + scope close for block (`kind=0`), li/dd/dt (`kind=1`), heading (`kind=2`).
+  (def- end-scoped ((m !i64-vec) (t0 i64) (kind i64)) -> !i64-vec
     (let ((sp (d/reg m sp)))
       (if (fx<= sp 0) m
         (let ((cur (at m (fx+ (d/reg m stack) (fx- sp 1)))))
-          (if (d/is-tag? m cur t0)
-            (pop-top m cur sp)
-            (let* (((m1 !i64-vec) (d/in-scope m t0 0)))
-              (if (fx= (d/reg m1 res) 0) m1 (d/pop-until-tag (d/gen-implied m1 0) t0))))))))
+          (if (d/is-tag? m cur t0) (pop-top m cur sp)
+            (let (((m1 !i64-vec) (if (fx= kind 2) (d/heading-in-scope m)
+                                   (d/in-scope m t0 (if (and (fx= kind 1) (fx= t0 (tg/tag li))) 1 0)))))
+              (if (fx= (d/reg m1 res) 0) m1
+                (let (((m2 !i64-vec) (d/gen-implied m1 (if (fx= kind 1) t0 0))))
+                  (if (fx= kind 2) (d/pop-until-heading m2) (d/pop-until-tag m2 t0))))))))))
 
   ;; End tag form: inside template contents the nearest form in scope closes, elsewhere the form element pointer.
   (def- end-form ((m !i64-vec)) -> !i64-vec
     (let* (((m1 !i64-vec) (parsing-template m)))
       (if (fx= (d/reg m1 res) 1)
-        (let* (((m2 !i64-vec) (d/in-scope m1 (tg/tag form) 0)))
-          (if (fx= (d/reg m2 res) 0) m2 (d/pop-until-tag (d/gen-implied m2 0) (tg/tag form))))
+        (end-scoped m1 (tg/tag form) 0)
         (let* ((node (d/reg m1 form))
                ((m2 !i64-vec) (d/set-reg m1 form -1)))
           (if (fx< node 0) m2
@@ -317,26 +318,6 @@
         (pop-top m cur sp)
         (let* (((m1 !i64-vec) (d/in-scope m (tg/tag p) 2)))
           (if (fx= (d/reg m1 res) 1) (d/close-p m1) (d/close-p (ins-empty m1 ps (tg/tag p))))))))
-
-  ;; End tags li, dd and dt (O(1) top-of-stack fast path; gen-implied excludes t0 so it is a no-op when top == t0).
-  (def- end-li ((m !i64-vec) (t0 i64)) -> !i64-vec
-    (let ((sp (d/reg m sp)))
-      (if (fx<= sp 0) m
-        (let ((cur (at m (fx+ (d/reg m stack) (fx- sp 1)))))
-          (if (d/is-tag? m cur t0)
-            (pop-top m cur sp)
-            (let* (((m1 !i64-vec) (d/in-scope m t0 (if (fx= t0 (tg/tag li)) 1 0))))
-              (if (fx= (d/reg m1 res) 0) m1 (d/pop-until-tag (d/gen-implied m1 t0) t0))))))))
-
-  ;; End tags h1-h6 close the innermost open heading (O(1) top-of-stack fast path when top == t0).
-  (def- end-heading ((m !i64-vec) (t0 i64)) -> !i64-vec
-    (let ((sp (d/reg m sp)))
-      (if (fx<= sp 0) m
-        (let ((cur (at m (fx+ (d/reg m stack) (fx- sp 1)))))
-          (if (d/is-tag? m cur t0)
-            (pop-top m cur sp)
-            (let* (((m1 !i64-vec) (d/heading-in-scope m)))
-              (if (fx= (d/reg m1 res) 0) m1 (d/pop-until-heading (d/gen-implied m1 0)))))))))
 
   ;; End tags applet, marquee and object also clear the formatting list to the last marker.
   (def- end-applet ((m !i64-vec) (t0 i64)) -> !i64-vec
@@ -358,11 +339,11 @@
       ((html) (end-body m t))
       ((address article aside blockquote button center details dialog dir div dl fieldset figcaption figure footer
         header hgroup listing main menu nav ol pre search section select summary ul)
-       (end-block m t0))
+       (end-scoped m t0 0))
       ((form) (end-form m))
       ((p) (end-p m ps))
-      ((li dd dt) (end-li m t0))
-      ((h1 h2 h3 h4 h5 h6) (end-heading m t0))
+      ((li dd dt) (end-scoped m t0 1))
+      ((h1 h2 h3 h4 h5 h6) (end-scoped m t0 2))
       ((a b big code em font i nobr s small strike strong tt u)
        (let* (((m1 !i64-vec) (adoption-agency m t0)))
          (if (fx= (d/reg m1 res) 1) m1 (body-any-end m1 t0))))

@@ -47,6 +47,8 @@
 (def- gb ((st (map i64 any)) (k i64)) -> bool (get-or st k nil))
 ;; Read string slot `k` from flat `BwState` map `st` (default `""`).
 (def- gs ((st (map i64 any)) (k i64)) -> str (get-or st k ""))
+;; Read string-list slot `k` from flat `BwState` map `st` (default `nil`).
+(def- gl ((st (map i64 any)) (k i64)) -> (list str) (get-or st k nil))
 ;; Read map slot `k` from flat `BwState` map `st` (default empty `(map)`).
 (def- gm ((st (map i64 any)) (k i64)) -> any (get-or st k (map)))
 ;; Read `PresentedFrame` slot `k` (`25` live or `26` staged) from `st` (default empty frame).
@@ -69,7 +71,7 @@
 
 ;; Clear V9 subresource/form slots (`28..38`) on `st` and set `url` (`27`) and `dirty` (`38`).
 (def- clear-sub-slots ((st (map i64 any)) (url str) (raw str) (dirty bool)) -> (map i64 any)
-  (let* ((s1 (sp3 (sp3 st 27 url 28 raw 29 "") 30 0 31 0 32 (map)))
+  (let* ((s1 (sp3 (sp3 st 27 url 28 raw 29 nil) 30 0 31 0 32 (map)))
          (s2 (sp3 (sp3 s1 33 (map) 34 0 35 0) 36 (map) 37 "" 38 dirty)))
     s2))
 
@@ -210,7 +212,7 @@
 ;; Re-lay out `pg` with `st` fonts/subresources and caller-specified form/JS state overlay.
 (def- render-nojs-core ((st (map i64 any)) (url str) (html str) (vw i64) (vh i64) (dk bool) (fvs (map str str)) (fid str)
                         (prev (? we/WebPage)) (jst (map str str)) (logs (list str)) (ran i64) (ckeys (list str)) (pgen i64)) -> we/WebPage
-  (we/web-render-page-nojs url html (gs st 29) (gm st 33) fvs fid vw vh dk
+  (we/web-render-page-nojs-sheets url html (lim/lim-rv (gl st 29)) (gm st 33) fvs fid vw vh dk
     (sg st 0) (sg st 2) (sg st 3) (sg st 5) (sg st 6) (sg st 8)
     (lim/browser-default-limits) prev jst logs ran ckeys pgen))
 
@@ -280,7 +282,7 @@
 
 ;; Execute click on already-resolved display box `bi` on pre-scrolled `pg1`, reconcile state, and write JSON response.
 (def- commit-click-box ((st (map i64 any)) (pg1 we/WebPage) (pf wl17/PresentedFrame) (bi i64) (sy i64) (out-buf any) (out-cap i64)) -> i64 !ffi
-  (let* ((info0 (cdr (wb/wb-box-click-by-uid pg1 bi sy)))
+  (let* ((info0 (lim/lim-kd (wb/wb-box-click-by-uid pg1 bi sy)))
          (fvs (wb/wb-click-fvs-prepare-info pg1 info0 (gm st 36)))
          (s (we/web-click-box-step pg1 bi)) (nav (va s 0)) (hid (va s 1)) (chg (va s 3))
          (pg2 (if chg (rerender-vp st pg1 (we/webpage-vw pg1) (we/webpage-vh pg1) fvs (gs st 37) (ws/ps (we/webpage-js-state pg1) hid (va s 2))) pg1))
@@ -341,9 +343,9 @@
     (let* ((st (bw-state)) (url (ffi-read-str url-ptr url-len)) (cu (gm st 32)))
       (cond
         ((has cu url) 0)
-        ((not (fx= (vs/sec-subresource-css-ok (ws/clampi (gi st 30) -1 1000000) (ws/clampi (gi st 31) -1 100000000) css-len) 1)) -1)
-        (t (let* ((cs (read-opt-str css-ptr css-len)) (e0 (gs st 29)) (ext (if (fx= (len e0) 0) cs (cat (cat e0 "\n") cs))))
-             (commit-st (sp2 (sp3 st 29 ext 30 (fx+ (gi st 30) 1) 31 (fx+ (gi st 31) (len cs))) 32 (put cu url t) 38 t))
+        ((not (fx= (vs/sec-subresource-css-ok (cl-lim (gi st 30) 1000000) (cl-lim (gi st 31) 100000000) css-len) 1)) -1)
+        (t (let ((cs (read-opt-str css-ptr css-len)))
+             (commit-st (sp2 (sp3 st 29 (if (fx= (len cs) 0) (gl st 29) (cons cs (gl st 29))) 30 (fx+ (gi st 30) 1) 31 (fx+ (gi st 31) (len cs))) 32 (put cu url t) 38 t))
              0))))))
 
 ;; Stub redirecting raw image byte decoding to 64 MiB `alien_browser_imgdec.wasm` + `browser_web_put_image_rgba`.
@@ -367,7 +369,7 @@
            (old-px (if rep (let ((b0 (wp/bm-gs im url))) (fx* (pt/bitmapasset-w b0) (pt/bitmapasset-h b0))) 0))
            (base-px (if rep (ws/pos0 (fx- (gi st 35) old-px)) (gi st 35)))
            (cnt0 (if rep (ws/pos0 (fx- ic 1)) ic)))
-      (if (not (fx= (vs/sec-subresource-img-ok (ws/clampi cnt0 -1 1000000) (ws/clampi base-px -1 100000000) new-px) 1)) -1
+      (if (not (fx= (vs/sec-subresource-img-ok (cl-lim cnt0 1000000) (cl-lim base-px 100000000) new-px) 1)) -1
         (let ((bm (read-rgba-bm 0 "web" 1 w h rgba-ptr rgba-len)))
           (commit-st (sp (sp3 st 33 (wp/bm-ps im url bm) 34 (if rep ic (fx+ ic 1)) 35 (fx+ base-px new-px)) 38 t))
           0)))))
@@ -407,8 +409,8 @@
       (let ((env (wb/wb-parse-js-state-env-bounded (ffi-read-str in-ptr in-len) 8)))
         (if (not (wb/jsstateenv-ok env)) -1
           (let* ((fvs0 (gm st 36)) (add (wb/jsstateenv-st env)) (m (wb/wb-merge-safe-form-vals (lim/lim-mkeys-s add) add fvs0 (len fvs0) 0)))
-            (commit-st (sp2 st 36 (car m) 38 t))
-            (cdr m)))))))
+            (commit-st (sp2 st 36 (lim/lim-ka m) 38 t))
+            (lim/lim-kd m)))))))
 
 ;; V12/V17 bounded live Find-in-Page tagged with `content_rev` & `frame_id`.
 (def- browser-web-find-v12-json ((q-ptr any) (q-len i64) (out-ptr any) (out-cap i64)) -> i64 !ffi
@@ -536,6 +538,12 @@
 (def- fence-val ((st (map i64 any)) (hdr str) (has-fc? bool) (idx i64)) -> i64
   (if has-fc? (gi st (fx+ 39 idx)) (wb/wb-parse-pipe-i64 hdr 0 idx 0 (len hdr))))
 
+;; Clamp non-negative counter `v` into `[-1, hi]` for `verify_sec` admission checks.
+(def- cl-lim ((v i64) (hi i64)) -> i64 (ws/clampi v -1 hi))
+;; True when `(nav, inc)` matches the active V16/V17 realm fence in `st` / persisted `fv`.
+(def- v16-match-realm? ((st (map i64 any)) (fv any) (nav i64) (inc i64)) -> bool
+  (let ((hdr (ws/gs-or fv (wb/wb-v16-reg-hdr-key) "0|0|0")) (has-fc? (or (fx> (gi st 40) 0) (gb st 42))))
+    (and (fx= nav (fence-val st hdr has-fc? 0)) (fx= inc (fence-val st hdr has-fc? 1)))))
 ;; True when incoming `env` violates V16/V17 closed-ingress, bounds, or monotonic watermark checks against `st`/`fv0`.
 (def- v16-stale? ((st (map i64 any)) (fv0 any) (env any) (hk str) (has-hdr? bool)) -> bool
   (let* ((v16? (wb/jsstateenv-has-v16 env)) (has-fc? (or (fx> (gi st 40) 0) (gb st 42)))
@@ -543,9 +551,7 @@
          (n-nav (wb/jsstateenv-nav-seq env)) (n-inc (wb/jsstateenv-inc env)) (n-turn (wb/jsstateenv-st-turn env)))
     (or (gb st 42) (and has-hdr? (not v16?))
         (and v16? (not (and (wb/wb-in-rng? n-nav 0 2147483647) (wb/wb-in-rng? n-inc 1 2147483646) (wb/wb-in-rng? n-turn 1 2147483647))))
-        (and v16? has-hdr? (or (not (fx= n-nav (fence-val st hdr0 has-fc? 0)))
-                               (not (fx= n-inc (fence-val st hdr0 has-fc? 1)))
-                               (fx<= n-turn (fence-val st hdr0 has-fc? 2)))))))
+        (and v16? has-hdr? (or (not (v16-match-realm? st fv0 n-nav n-inc)) (fx<= n-turn (fence-val st hdr0 has-fc? 2)))))))
 
 ;; Apply a lazy-JS state overlay onto the active page, enforcing V16 monotonic watermarks and canvas reconciliation.
 (def- browser-web-apply-js-state-json ((state-ptr any) (state-len i64) (out-buf any) (out-cap i64)) -> i64 !ffi
@@ -563,11 +569,11 @@
                         (base-fv (if v16? (ws/ps (purge-nul fv0) hk (hdr-str n-nav n-inc n-turn)) fv0))
                         (base-im (if v16? (purge-nul im0) im0))
                         (rec (if v16? (wb/wb-reconcile-canv-sb (wb/jsstateenv-canvases env) n-inc (if has-hdr? fv0 em) (if has-hdr? im0 em) base-fv base-im) (cons (cons base-fv base-im) "[]")))
-                        (fv1 (car (car rec))) (st1 (sp2 st 33 (cdr (car rec)) 36 fv1)) (dp? (wb/jsstateenv-dp env)) (es (wb/jsstateenv-st env))
+                        (fv1 (lim/lim-ka (lim/lim-ka rec))) (st1 (sp2 st 33 (lim/lim-kd (lim/lim-ka rec)) 36 fv1)) (dp? (wb/jsstateenv-dp env)) (es (wb/jsstateenv-st env))
                         (pg1 (render-nojs-core st1 (we/webpage-url pg) (we/webpage-raw-html pg) (we/webpage-vw pg) (we/webpage-vh pg) (gb st 18) fv1 (gs st 37) pg
                                (if dp? (ws/ps es "t:prev" "1") es) (wb/jsstateenv-logs env) (wb/jsstateenv-ran env) (wb/jsstateenv-ckeys env) (we/webpage-parse-gen pg)))
                         (out (wb/wb-jdone (wb/wb-jks-k (wb/wb-jkb-k (wb/wb-jki-k (wb/wb-jki-k (wb/wb-jki-k (wb/wb-jkq-k (wb/wb-ok-sb t 256) 109777 (we/webpage-title pg1))
-                               4608 (we/webpage-content-h pg1)) 7177 (len (we/webpage-boxes pg1))) 12814 (we/webpage-scripts-ran pg1)) 142084 dp?) 150293 (cdr rec))))
+                               4608 (we/webpage-content-h pg1)) 7177 (len (we/webpage-boxes pg1))) 12814 (we/webpage-scripts-ran pg1)) 142084 dp?) 150293 (lim/lim-kd rec))))
                         (s2 (bw-set-page st1 pg1 (gb st 18) 0)))
                    (write-commit out out-buf out-cap t (if v16? (sp (sp3 s2 39 n-nav 40 n-inc 41 n-turn) 42 nil) s2)))))))))))
 
@@ -639,8 +645,8 @@
 (def- browser-web-put-canvas-rgba ((nav-seq i64) (inc i64) (cturn i64) (uid i64) (cgen i64) (w i64) (h i64) (rgba-ptr any) (rgba-len i64)) -> i64 !ffi
   (if (or (fx< nav-seq 0) (not (wb/wb-in-rng? inc 1 2147483646)) (fx< cturn 0) (fx< uid 0) (fx<= cgen 0)
           (not (rgba-upload-ok? w h 1024 262144 rgba-ptr rgba-len))) -1
-    (let* ((st (bw-state)) (fv (gm st 36)) (hdr (ws/gs-or fv (wb/wb-v16-reg-hdr-key) "0|0|0")) (has-fc? (fx> (gi st 40) 0)))
-      (if (or (gb st 42) (not (fx= nav-seq (fence-val st hdr has-fc? 0))) (not (fx= inc (fence-val st hdr has-fc? 1)))
+    (let* ((st (bw-state)) (fv (gm st 36)))
+      (if (or (gb st 42) (not (v16-match-realm? st fv nav-seq inc))
               (not (lim/lim-se? (ws/gs fv (wb/wb-v16-canvas-meta-key uid)) (wb/wb-canv-meta-val inc cturn cgen w h)))) 0
         (let ((bm (read-rgba-bm uid "canvas" cgen w h rgba-ptr rgba-len)))
           (commit-st (sp3 st 33 (wp/bm-ps (gm st 33) (wb/wb-v16-canvas-bmp-key uid) bm) 38 t 43 (put (gm st 43) uid bm)))

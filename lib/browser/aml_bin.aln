@@ -19,8 +19,8 @@
   ;; Re-export canonical v1 and compact v2 encoders.
   (def aml-encode-bin ((doc ast/AmlDoc) (risk-tier i64)) -> (res/Result str str) (enc/aml-encode-bin doc risk-tier))
   (def aml-encode-bin-v2 ((doc ast/AmlDoc) (risk-tier i64)) -> (res/Result str str) (enc/aml-encode-bin-v2 doc risk-tier))
-  ;; Out-of-line non-inlined string slice helper (deduplicates Wasm32 -O1 bounds traps).
-  (def- ss ((s str) (a i64) (b i64)) -> str (if (fx< (len s) 0) (ss s a b) (sub s a b)))
+  ;; Out-of-line string slice helper delegating to shared `lim/lim-sub`.
+  (def- ss ((s str) (a i64) (b i64)) -> str (lim/lim-sub s a b))
   ;; True when byte string s is valid UTF-8.
   (def- utf8-ok? ((s str)) -> bool (fx>= (uc/valid-to s 0 (len s)) (len s)))
   ;; Zero-copy IEEE CRC-32 of AMLB buffer skipping the 4-byte CRC field at [16..20).
@@ -434,7 +434,7 @@
       (if (not (fx= exp-off total)) (res/Err "ERR_BINARY:") (res/Ok (apply vec (reverse acc))))
       (let* ((doff (fx+ 24 (fx* idx 12))) (soff (enc/aml-u32-le-str buf (fx+ doff 4)))
              (slen (enc/aml-u32-le-str buf (fx+ doff 8))) (end-raw (fx+ soff slen)) (end-pad (fx+ soff (align4 slen))))
-        (if (or (not (equal (ss buf doff (fx+ doff 4)) (at tags idx))) (not (fx= soff exp-off))
+        (if (or (not (lim/lim-se? (ss buf doff (fx+ doff 4)) (at tags idx))) (not (fx= soff exp-off))
                 (fx> end-pad total) (not (all-zero-bytes? buf end-raw end-pad)))
           (res/Err "ERR_BINARY:")
           (verify-dir-loop buf (fx+ idx 1) scnt end-pad total tags (cons (cons soff slen) acc))))))
@@ -664,7 +664,7 @@
   (def- aml-decode-bin-core ((buf str) (limits lim/BrowserLimits)) -> (res/Result (pair ast/AmlDoc bool) str)
     (let* ((lims (lim/browser-clamp-limits limits)) (n (len buf))) (cond ((fx< n 84) (res/Err "ERR_BINARY:"))
         ((fx> n (lim/browserlimits-max-doc-bytes lims)) (res/Err "ERR_LIMIT:"))
-        ((not (equal (sub buf 0 4) "AMLB")) (res/Err "ERR_BINARY:")) (t
+        ((not (lim/lim-se? (ss buf 0 4) "AMLB")) (res/Err "ERR_BINARY:")) (t
          (let* ((ver (enc/aml-u16-le-str buf 4)) (flags (enc/aml-u16-le-str buf 6))
                 (scnt (enc/aml-u16-le-str buf 12)) (tier (lim/lim-b-at buf 14)))
            (if (not (check-amlb-hdr buf n ver flags (enc/aml-u32-le-str buf 8) scnt tier

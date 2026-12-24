@@ -162,33 +162,33 @@ private theorem mid_field {p : Int} (s k : Nat) (m : Int) (hm : m = (2 : Int) ^ 
   exact and_eq k hk hq0 (by omega)
 
 private theorem pn17_pack_value {iv fv pos : Int} (neg ovf : Bool) (hiv : 0 <= iv /\ iv <= 1000000000)
-    (hfv : 0 <= fv /\ fv < 16384) (hpos : 0 <= pos /\ pos < 4096) :
+    (hfv : 0 <= fv /\ fv < 131072) (hpos : 0 <= pos /\ pos < 1024) :
     browser_render_math_pn17_pack_typed iv fv neg ovf pos =
-      pos + 4096 * bit ovf + 8192 * bit neg + 16384 * fv + 268435456 * iv := by
-  have hs1 : aFxShlInt fv 14 = fv * 16384 := shl_eq (a := fv) 14 (by omega) (by unfold Fx; omega)
-  have hs2 : aFxShlInt iv 28 = iv * 268435456 := shl_eq (a := iv) 28 (by omega) (by unfold Fx; omega)
-  have o1 : aFxOrInt (fv * 16384) (iv * 268435456) = fv * 16384 + iv * 268435456 :=
-    or_eq 28 iv (by omega) (by omega) hiv.1 (by omega) (by omega)
-  have hn : (if _h : neg = true then (8192 : Int) else 0) = 8192 * bit neg := by cases neg <;> rfl
-  have ho : (if _h : ovf = true then (4096 : Int) else 0) = 4096 * bit ovf := by cases ovf <;> rfl
+      pos + 1024 * bit ovf + 2048 * bit neg + 4096 * fv + 536870912 * iv := by
+  have hs1 : aFxShlInt fv 12 = fv * 4096 := shl_eq (a := fv) 12 (by omega) (by unfold Fx; omega)
+  have hs2 : aFxShlInt iv 29 = iv * 536870912 := shl_eq (a := iv) 29 (by omega) (by unfold Fx; omega)
+  have o1 : aFxOrInt (fv * 4096) (iv * 536870912) = fv * 4096 + iv * 536870912 :=
+    or_eq 29 iv (by omega) (by omega) hiv.1 (by omega) (by omega)
+  have hn : (if _h : neg = true then (2048 : Int) else 0) = 2048 * bit neg := by cases neg <;> rfl
+  have ho : (if _h : ovf = true then (1024 : Int) else 0) = 1024 * bit ovf := by cases ovf <;> rfl
   have bn := bit_range neg
   have bo := bit_range ovf
-  have o2 : aFxOrInt (8192 * bit neg) (fv * 16384 + iv * 268435456) = 8192 * bit neg + (fv * 16384 + iv * 268435456) :=
-    or_eq 14 (fv + iv * 16384) (by omega) (by omega) (by omega) (by omega) (by omega)
-  have o3 : aFxOrInt (4096 * bit ovf) (8192 * bit neg + (fv * 16384 + iv * 268435456)) =
-      4096 * bit ovf + (8192 * bit neg + (fv * 16384 + iv * 268435456)) :=
-    or_eq 13 (bit neg + 2 * fv + iv * 32768) (by omega) (by omega) (by omega) (by omega) (by omega)
-  have o4 : aFxOrInt pos (4096 * bit ovf + (8192 * bit neg + (fv * 16384 + iv * 268435456))) =
-      pos + (4096 * bit ovf + (8192 * bit neg + (fv * 16384 + iv * 268435456))) :=
-    or_eq 12 (bit ovf + 2 * bit neg + 4 * fv + iv * 65536) (by omega) (by omega) (by omega) (by omega) (by omega)
+  have o2 : aFxOrInt (2048 * bit neg) (fv * 4096 + iv * 536870912) = 2048 * bit neg + (fv * 4096 + iv * 536870912) :=
+    or_eq 12 (fv + iv * 131072) (by omega) (by omega) (by omega) (by omega) (by omega)
+  have o3 : aFxOrInt (1024 * bit ovf) (2048 * bit neg + (fv * 4096 + iv * 536870912)) =
+      1024 * bit ovf + (2048 * bit neg + (fv * 4096 + iv * 536870912)) :=
+    or_eq 11 (bit neg + 2 * fv + iv * 262144) (by omega) (by omega) (by omega) (by omega) (by omega)
+  have o4 : aFxOrInt pos (1024 * bit ovf + (2048 * bit neg + (fv * 4096 + iv * 536870912))) =
+      pos + (1024 * bit ovf + (2048 * bit neg + (fv * 4096 + iv * 536870912))) :=
+    or_eq 10 (bit ovf + 2 * bit neg + 4 * fv + iv * 524288) (by omega) (by omega) (by omega) (by omega) (by omega)
   simp only [browser_render_math_pn17_pack_typed, hs1, hs2, hn, ho, o1, o2, o3, o4]
   omega
 
-/-- The layout shipped in `browser.web_v17/pk-pn` stays below `2^58` for every fraction that fits its 14-bit field. -/
+/-- The layout shipped in `browser.web_v17/pk-pn` stays below `2^59` for every five-digit fraction that fits its 17-bit field. -/
 theorem pn17_pack_bounds {iv fv pos : Int} (neg ovf : Bool) (hiv : 0 <= iv /\ iv <= 1000000000)
-    (hfv : 0 <= fv /\ fv < 16384) (hpos : 0 <= pos /\ pos < 4096) :
+    (hfv : 0 <= fv /\ fv < 131072) (hpos : 0 <= pos /\ pos < 1024) :
     0 <= browser_render_math_pn17_pack_typed iv fv neg ovf pos /\
-    browser_render_math_pn17_pack_typed iv fv neg ovf pos < 288230376151711744 := by
+    browser_render_math_pn17_pack_typed iv fv neg ovf pos < 576460752303423488 := by
   have bn := bit_range neg
   have bo := bit_range ovf
   rw [pn17_pack_value neg ovf hiv hfv hpos]
@@ -196,7 +196,7 @@ theorem pn17_pack_bounds {iv fv pos : Int} (neg ovf : Bool) (hiv : 0 <= iv /\ iv
 
 /-- Unpacking the shipped `browser.web_v17/pk-pn` layout returns all five fields exactly. -/
 theorem pn17_pack_roundtrip {iv fv pos : Int} (neg ovf : Bool) (hiv : 0 <= iv /\ iv <= 1000000000)
-    (hfv : 0 <= fv /\ fv < 16384) (hpos : 0 <= pos /\ pos < 4096) :
+    (hfv : 0 <= fv /\ fv < 131072) (hpos : 0 <= pos /\ pos < 1024) :
     browser_render_math_pn17_pos_typed (browser_render_math_pn17_pack_typed iv fv neg ovf pos) = pos /\
     browser_render_math_pn17_ovf_typed (browser_render_math_pn17_pack_typed iv fv neg ovf pos) = bit ovf /\
     browser_render_math_pn17_neg_typed (browser_render_math_pn17_pack_typed iv fv neg ovf pos) = bit neg /\
@@ -208,12 +208,12 @@ theorem pn17_pack_roundtrip {iv fv pos : Int} (neg ovf : Bool) (hiv : 0 <= iv /\
   have hv := pn17_pack_value neg ovf hiv hfv hpos
   generalize browser_render_math_pn17_pack_typed iv fv neg ovf pos = p at hb hv
   have hp : p < 1152921504606846976 := by omega
-  have e0 : aFxAndInt p 4095 = p % 4096 := low_field 12 4095 (by decide) (by omega) hb.1 hp
-  have e1 : aFxAndInt (aFxShrInt p 12) 1 = p / 4096 % 2 := mid_field 12 1 1 (by decide) (by omega) (by omega) hb.1 hp
-  have e2 : aFxAndInt (aFxShrInt p 13) 1 = p / 8192 % 2 := mid_field 13 1 1 (by decide) (by omega) (by omega) hb.1 hp
-  have e3 : aFxAndInt (aFxShrInt p 14) 16383 = p / 16384 % 16384 :=
-    mid_field 14 14 16383 (by decide) (by omega) (by omega) hb.1 hp
-  have e4 : aFxShrInt p 28 = p / 268435456 := shr_eq 28 (by omega) (by unfold Fx; omega)
+  have e0 : aFxAndInt p 1023 = p % 1024 := low_field 10 1023 (by decide) (by omega) hb.1 hp
+  have e1 : aFxAndInt (aFxShrInt p 10) 1 = p / 1024 % 2 := mid_field 10 1 1 (by decide) (by omega) (by omega) hb.1 hp
+  have e2 : aFxAndInt (aFxShrInt p 11) 1 = p / 2048 % 2 := mid_field 11 1 1 (by decide) (by omega) (by omega) hb.1 hp
+  have e3 : aFxAndInt (aFxShrInt p 12) 131071 = p / 4096 % 131072 :=
+    mid_field 12 17 131071 (by decide) (by omega) (by omega) hb.1 hp
+  have e4 : aFxShrInt p 29 = p / 536870912 := shr_eq 29 (by omega) (by unfold Fx; omega)
   simp only [browser_render_math_pn17_pos_typed, browser_render_math_pn17_ovf_typed, browser_render_math_pn17_neg_typed,
     browser_render_math_pn17_fv_typed, browser_render_math_pn17_iv_typed, e0, e1, e2, e3, e4]
   refine And.intro ?_ (And.intro ?_ (And.intro ?_ (And.intro ?_ ?_))) <;> omega

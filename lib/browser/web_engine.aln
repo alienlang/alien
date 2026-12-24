@@ -4,7 +4,7 @@
 ;;; 100% pure (--caps none --strict-types), zero !dyn.
 
 (module browser.web_engine
-  (export WebBox make-webbox webbox-p webbox-id webbox-kind webbox-x webbox-y webbox-w webbox-h webbox-bg-rgba webbox-fg-rgba webbox-bdr-rgba webbox-bdr-px webbox-rad-px webbox-font-slot webbox-font-px webbox-text webbox-href webbox-dom-id webbox-underline webbox-shadow webbox-opacity WebImgBox make-webimgbox webimgbox-p webimgbox-x webimgbox-y webimgbox-w webimgbox-h webimgbox-bm WebControl make-webcontrol webcontrol-p webcontrol-id webcontrol-kind webcontrol-name webcontrol-form-action webcontrol-form-id webcontrol-placeholder webcontrol-value webcontrol-x webcontrol-y webcontrol-w webcontrol-h WebSticky make-websticky websticky-p websticky-b0 websticky-b1 websticky-orig-y websticky-top-px websticky-h WebPage make-webpage make-webpage-v9 webpage-p webpage-url webpage-title webpage-bg-rgba webpage-content-h webpage-vw webpage-vh webpage-boxes webpage-scripts-ran webpage-scripts-skipped webpage-ignored-tags webpage-console-logs webpage-js-state webpage-raw-html webpage-imgs webpage-controls webpage-img-cache webpage-stickies webpage-fixeds webpage-clips webpage-parse-gen web-page-with-strip-offset web-page-with-view web-page-visible-view web-has-scripts? web-render-page-nojs web-click-page-nojs web-input-page-nojs web-key-page-nojs web-load-page web-load-page-v9 web-load-page-gen web-click-page web-click-page-v9 web-relayout-page web-relayout-page-v9 web-hover-url web-paint-page! web-paint-page-scroll! web-click-info-json web-click-info-json-vp web-find-text-json web-find-in-page-v12-json web-focus-next-control-json web-page-img-count web-page-control-count)
+  (export WebBox make-webbox webbox-p webbox-id webbox-kind webbox-x webbox-y webbox-w webbox-h webbox-bg-rgba webbox-fg-rgba webbox-bdr-rgba webbox-bdr-px webbox-rad-px webbox-font-slot webbox-font-px webbox-text webbox-href webbox-dom-id webbox-underline webbox-shadow webbox-opacity WebImgBox make-webimgbox webimgbox-p webimgbox-x webimgbox-y webimgbox-w webimgbox-h webimgbox-bm WebControl make-webcontrol webcontrol-p webcontrol-id webcontrol-kind webcontrol-name webcontrol-form-action webcontrol-form-id webcontrol-placeholder webcontrol-value webcontrol-x webcontrol-y webcontrol-w webcontrol-h WebSticky make-websticky websticky-p websticky-b0 websticky-b1 websticky-orig-y websticky-top-px websticky-h WebPage make-webpage make-webpage-v9 webpage-p webpage-url webpage-title webpage-bg-rgba webpage-content-h webpage-vw webpage-vh webpage-boxes webpage-scripts-ran webpage-scripts-skipped webpage-ignored-tags webpage-console-logs webpage-js-state webpage-raw-html webpage-imgs webpage-controls webpage-img-cache webpage-stickies webpage-fixeds webpage-clips webpage-parse-gen web-page-with-strip-offset web-page-with-view web-page-visible-view web-has-scripts? web-render-page-nojs web-render-page-nojs-sheets web-click-page-nojs web-input-page-nojs web-key-step web-key-page-nojs web-key-page-nojs-sheets web-load-page web-load-page-v9 web-load-page-gen web-load-page-gen-sheets web-click-page web-click-page-v9 web-click-page-v9-sheets web-relayout-page web-relayout-page-v9 web-relayout-page-v9-sheets web-hover-url web-paint-page! web-paint-page-scroll! web-click-info-json web-click-info-json-vp web-find-text-json web-find-in-page-v12-json web-focus-next-control-json web-page-img-count web-page-control-count)
 
   (import ttf :as ttf)
   (import html5 :as h5)
@@ -142,6 +142,21 @@
   (def web-focus-next-control-json ((pg WebPage) (cur-ctl str) (key str)) -> str (wec/web-focus-next-control-json pg cur-ctl key))
 
   ;; Re-export JS-free rendering and interaction helpers from browser.web_engine_core.
+  (def web-render-page-nojs-sheets ((base-url str) (raw-html str) (ext-sheets (list str)) (imgs (map str pt/BitmapAsset))
+                                    (form-vals (map str str)) (focus-ctl str) (vw0 i64) (vh i64) (dark bool)
+                                    (f0 (? ttf/TtfFont)) (a0 (? ga/GlyphAtlas)) (f1 (? ttf/TtfFont)) (a1 (? ga/GlyphAtlas))
+                                    (f2 (? ttf/TtfFont)) (a2 (? ga/GlyphAtlas)) (limits lim/BrowserLimits)
+                                    (prev (? WebPage)) (js-state (map str str)) (js-logs (list str))
+                                    (scripts-ran i64) (js-click-keys (list str)) (pgen i64)) -> WebPage
+    (wec/web-render-page-nojs-sheets base-url raw-html ext-sheets imgs form-vals focus-ctl vw0 vh dark
+                                     f0 a0 f1 a1 f2 a2 limits prev js-state js-logs scripts-ran js-click-keys pgen))
+  (def web-key-page-nojs-sheets ((pg WebPage) (focus-ctl str) (key str) (shift bool) (ext-sheets (list str))
+                                 (imgs (map str pt/BitmapAsset)) (form-vals (map str str)) (f0 (? ttf/TtfFont)) (a0 (? ga/GlyphAtlas))
+                                 (f1 (? ttf/TtfFont)) (a1 (? ga/GlyphAtlas)) (f2 (? ttf/TtfFont)) (a2 (? ga/GlyphAtlas))
+                                 (limits lim/BrowserLimits)) -> (tuple WebPage (map str str) str str bool)
+    (wec/web-key-page-nojs-sheets pg focus-ctl key shift ext-sheets imgs form-vals f0 a0 f1 a1 f2 a2 limits))
+  (def web-key-step ((cs (vec WebControl)) (focus-ctl str) (key str) (shift bool) (form-vals (map str str))) -> (tuple (map str str) str str bool)
+    (wec/web-key-step cs focus-ctl key shift form-vals))
   (def web-render-page-nojs ((base-url str) (raw-html str) (ext-css str) (imgs (map str pt/BitmapAsset))
                              (form-vals (map str str)) (focus-ctl str) (vw0 i64) (vh i64) (dark bool)
                              (f0 (? ttf/TtfFont)) (a0 (? ga/GlyphAtlas)) (f1 (? ttf/TtfFont)) (a1 (? ga/GlyphAtlas))
@@ -194,15 +209,15 @@
 
   ;; Prepend reversed child list onto worklist so left-to-right pre-order traversal stays O(1) stack on Wasm32.
   (def- rev-prepend-ln ((xs (list lh/LegacyNode)) (tail (list lh/LegacyNode))) -> (list lh/LegacyNode)
-    (if (null xs) tail (rev-prepend-ln (cdr xs) (cons (car xs) tail))))
+    (if (null xs) tail (rev-prepend-ln (lim/lim-kd xs) (cons (lim/lim-ka xs) tail))))
 
   ;; Assign DOM keys and build mediated JS DOM nodes for elements reachable by inline scripts (iterative worklist).
   (def- walk-dom ((hdoc (? h5/HtmlDoc)) (ns (list lh/LegacyNode)) (need-cls? bool) (need-txt? bool) (has-oc? bool) (w Walk)) -> Walk
     (if (null ns)
       w
-      (let* ((nd (car ns)) (tg (lh/legacynode-tag nd)))
+      (let* ((nd (lim/lim-ka ns)) (tg (lh/legacynode-tag nd)))
         (if (se? tg "#text")
-          (walk-dom hdoc (cdr ns) need-cls? need-txt? has-oc? w)
+          (walk-dom hdoc (lim/lim-kd ns) need-cls? need-txt? has-oc? w)
           (let* ((attrs (lh/legacynode-attrs nd)) (nid (lh/legacynode-dom-id nd))
                  (id0 (get-or attrs "id" ""))
                  (idv (if (fx= (len id0) 0) "" (ws/trim id0)))
@@ -224,38 +239,38 @@
                  (w1 (make-walk (if (fx= (len key) 0) (walk-keys w) (put (walk-keys w) nid key)) dom2
                                 (if (or (fx= (len key) 0) (fx= (len oc) 0)) (walk-clicks w) (cons (cons key oc) (walk-clicks w)))
                                 (fx+ (walk-ignored w) (if (ws/ignored-tag? tg) 1 0)) (fx+ (walk-cnt w) (if new? 1 0))))
-                 (nxt (if (ws/skip-tag? tg) (cdr ns) (rev-prepend-ln (reverse (lh/legacynode-children nd)) (cdr ns)))))
+                 (nxt (if (ws/skip-tag? tg) (lim/lim-kd ns) (rev-prepend-ln (reverse (lh/legacynode-children nd)) (lim/lim-kd ns)))))
             (walk-dom hdoc nxt need-cls? need-txt? has-oc? w1))))))
 
   ;; Register inline onclick="..." handlers on the JS realm.
   (def- add-clicks ((cs (list (pair str str))) (r js/JsRealm)) -> js/JsRealm
-    (if (null cs) r (add-clicks (cdr cs) (js/js-add-listener r (car (car cs)) "click" (cdr (car cs))))))
+    (if (null cs) r (add-clicks (lim/lim-kd cs) (js/js-add-listener r (lim/lim-ka (lim/lim-ka cs)) "click" (lim/lim-kd (lim/lim-ka cs))))))
 
   ;; Run inline scripts in document order with the forgiving runner: (realm ran skipped).
   (def- run-scripts ((ss (list str)) (r js/JsRealm) (lims lim/BrowserLimits) (ran i64) (sk i64)) -> (tuple js/JsRealm i64 i64)
     (cond
       ((null ss) (vec r ran sk))
-      ((fx= (len (ws/trim (car ss))) 0) (run-scripts (cdr ss) r lims ran sk))
-      (t (let ((x (jc/js-exec-forgiving (car ss) r lims)))
-           (run-scripts (cdr ss) (at x 0) lims (fx+ ran (at x 1)) (fx+ sk (at x 2)))))))
+      ((fx= (len (ws/trim (lim/lim-ka ss))) 0) (run-scripts (lim/lim-kd ss) r lims ran sk))
+      (t (let ((x (jc/js-exec-forgiving (lim/lim-ka ss) r lims)))
+           (run-scripts (lim/lim-kd ss) (at x 0) lims (fx+ ran (at x 1)) (fx+ sk (at x 2)))))))
 
   ;; Collect DOM keys that have click listeners registered in realm r.
   (def- clickables ((r js/JsRealm) (ks (list str)) (acc (map str i64))) -> (map str i64)
-    (if (null ks) acc (clickables r (cdr ks) (if (null (js/js-listeners-for r (car ks) "click")) acc (ws/pi acc (car ks) 1)))))
+    (if (null ks) acc (clickables r (lim/lim-kd ks) (if (null (js/js-listeners-for r (lim/lim-ka ks) "click")) acc (ws/pi acc (lim/lim-ka ks) 1)))))
 
   ;; Compute DOM text/attribute overrides (`d:<key>`, `a:<key>\x01<attr>`) produced by scripts.
   (def- diff-dom ((d0 (map str js/JsDomNode)) (d1 (map str js/JsDomNode)) (ks (list str)) (acc (map str str))) -> (map str str)
     (if (null ks)
       acc
-      (let* ((k (car ks)) (n1 (get d1 k)) (n0 (get-or d0 k n1))
+      (let* ((k (lim/lim-ka ks)) (n1 (get d1 k)) (n0 (get-or d0 k n1))
              (a1 (if (equal (js/jsdomnode-text n1) (js/jsdomnode-text n0)) acc (put acc (cat "d:" k) (js/jsdomnode-text n1)))))
-        (diff-dom d0 d1 (cdr ks) (wgt/diff-attrs-map k (js/jsdomnode-attrs n0) (js/jsdomnode-attrs n1) (map-keys (js/jsdomnode-attrs n1)) a1)))))
+        (diff-dom d0 d1 (lim/lim-kd ks) (wgt/diff-attrs-map k (js/jsdomnode-attrs n0) (js/jsdomnode-attrs n1) (map-keys (js/jsdomnode-attrs n1)) a1)))))
 
   ;; Apply persisted text/attribute overrides onto the freshly parsed JS DOM.
   (def- apply-state ((dom (map str js/JsDomNode)) (st (map str str)) (ks (list str))) -> (map str js/JsDomNode)
     (if (null ks)
       dom
-      (let* ((k (car ks)) (v (get st k)) (sep (bytes-find-byte k 0 1)))
+      (let* ((k (lim/lim-ka ks)) (v (get st k)) (sep (bytes-find-byte k 0 1)))
         (apply-state
           (cond
             ((and (fx> (len k) 2) (se? (sub k 0 2) "d:") (has dom (sub k 2 (len k))))
@@ -267,7 +282,7 @@
                     (js/make-jsdomnode (js/jsdomnode-id nd) (js/jsdomnode-tag nd) (js/jsdomnode-text nd)
                                        (put (js/jsdomnode-attrs nd) (sub k (fx+ sep 1) (len k)) v) nil))))
             (t dom))
-          st (cdr ks)))))
+          st (lim/lim-kd ks)))))
 
   ;; Persisted page state: script snapshot, DOM overrides and clickable markers `c:<key>`.
   (def- page-state ((r js/JsRealm) (over (map str str)) (clk (list str))) -> (map str str)
@@ -288,8 +303,8 @@
         (vec (at x 0) (fx+ (webpage-scripts-ran prev) (at x 1)) (fx+ (webpage-scripts-skipped prev) (at x 2))
              (if (fx> (len logs) 256) (ws/drop-s logs (fx- (len logs) 256)) logs)))))
 
-  ;; Full page build with forgiving HTML5 parse, optional JS execution, DOM diffing, and core layout delegation.
-  (def- build ((base-url str) (raw str) (ext-css str) (imgs (map str pt/BitmapAsset)) (form-vals (map str str))
+  ;; Full page build with forgiving HTML5 parse, optional JS execution, DOM diffing, and core layout delegation (isolated `ext-sheets`).
+  (def- build ((base-url str) (raw str) (ext-sheets (list str)) (imgs (map str pt/BitmapAsset)) (form-vals (map str str))
                (focus-ctl str) (vw0 i64) (vh i64) (dark bool) (fonts wp/PaintFonts) (limits lim/BrowserLimits)
                (prev (? WebPage)) (click-key str) (pgen i64)) -> WebPage
     (let* ((lims (lim/browser-clamp-limits limits))
@@ -324,14 +339,14 @@
            (pstate0 (if need-js (page-state r1 over (map-keys clk)) (map)))
            (pstate1 (put (w12/merge-ui-keys-v12 pstate0 over (map-keys over)) "t:dark" (if dark "1" "0")))
            (pstate (if (and need-js (js/js-event-default-prevented? r1)) (put pstate1 "t:prev" "1") pstate1)))
-      (wec/web-layout-parsed base-url raw ldoc ext-css imgs form-vals focus-ctl vw0 vh dark fonts lims prev
-                             (walk-keys w) need-js over clk (at sx 1) (at sx 2) (walk-ignored w) (at sx 3) pstate pgen)))
+      (wec/web-layout-parsed-sheets base-url raw ldoc ext-sheets imgs form-vals focus-ctl vw0 vh dark fonts lims prev
+                                    (walk-keys w) need-js over clk (at sx 1) (at sx 2) (walk-ignored w) (at sx 3) pstate pgen)))
 
   ;; Load a real web page from raw HTML with proportional TrueType layout at viewport width vw (CSS px). Never fails.
   (def web-load-page ((base-url str) (raw-html str) (vw i64) (vh i64) (dark bool)
                       (f0 (? ttf/TtfFont)) (a0 (? ga/GlyphAtlas)) (f1 (? ttf/TtfFont)) (a1 (? ga/GlyphAtlas))
                       (f2 (? ttf/TtfFont)) (a2 (? ga/GlyphAtlas)) (limits lim/BrowserLimits)) -> WebPage
-    (build base-url raw-html "" (map) (map) "" vw vh dark (wp/make-paintfonts-adv f0 a0 f1 a1 f2 a2) limits nil "" 0))
+    (build base-url raw-html nil (map) (map) "" vw vh dark (wp/make-paintfonts-adv f0 a0 f1 a1 f2 a2) limits nil "" 0))
 
   ;; V9 page loader: merges external stylesheets, decodes/lays out real `<img>` & inline `<svg>` bitmaps,
   ;; and binds live interactive form values & focused control styling.
@@ -339,7 +354,14 @@
                          (focus-ctl str) (vw i64) (vh i64) (dark bool)
                          (f0 (? ttf/TtfFont)) (a0 (? ga/GlyphAtlas)) (f1 (? ttf/TtfFont)) (a1 (? ga/GlyphAtlas))
                          (f2 (? ttf/TtfFont)) (a2 (? ga/GlyphAtlas)) (lims lim/BrowserLimits)) -> WebPage
-    (build base-url raw-html ext-css imgs form-vals focus-ctl vw vh dark (wp/make-paintfonts-adv f0 a0 f1 a1 f2 a2) lims nil "" 0))
+    (build base-url raw-html (if (fx= (len ext-css) 0) nil (list ext-css)) imgs form-vals focus-ctl vw vh dark (wp/make-paintfonts-adv f0 a0 f1 a1 f2 a2) lims nil "" 0))
+
+  ;; Generation-scoped page loader with individually isolated external stylesheets `ext-sheets`.
+  (def web-load-page-gen-sheets ((base-url str) (raw-html str) (ext-sheets (list str)) (imgs (map str pt/BitmapAsset)) (form-vals (map str str))
+                                 (focus-ctl str) (vw i64) (vh i64) (dark bool)
+                                 (f0 (? ttf/TtfFont)) (a0 (? ga/GlyphAtlas)) (f1 (? ttf/TtfFont)) (a1 (? ga/GlyphAtlas))
+                                 (f2 (? ttf/TtfFont)) (a2 (? ga/GlyphAtlas)) (lims lim/BrowserLimits) (parse-gen i64)) -> WebPage
+    (build base-url raw-html ext-sheets imgs form-vals focus-ctl vw vh dark (wp/make-paintfonts-adv f0 a0 f1 a1 f2 a2) lims nil "" parse-gen))
 
   ;; Generation-scoped page loader: binds all control handles (`n:<gen>:<nid>`) and password storage (`p:<gen>:<nid>`)
   ;; to parse generation `parse-gen` so stale handles from an earlier streamed partial parse can never match.
@@ -347,49 +369,64 @@
                           (focus-ctl str) (vw i64) (vh i64) (dark bool)
                           (f0 (? ttf/TtfFont)) (a0 (? ga/GlyphAtlas)) (f1 (? ttf/TtfFont)) (a1 (? ga/GlyphAtlas))
                           (f2 (? ttf/TtfFont)) (a2 (? ga/GlyphAtlas)) (lims lim/BrowserLimits) (parse-gen i64)) -> WebPage
-    (build base-url raw-html ext-css imgs form-vals focus-ctl vw vh dark (wp/make-paintfonts-adv f0 a0 f1 a1 f2 a2) lims nil "" parse-gen))
+    (build base-url raw-html (if (fx= (len ext-css) 0) nil (list ext-css)) imgs form-vals focus-ctl vw vh dark (wp/make-paintfonts-adv f0 a0 f1 a1 f2 a2) lims nil "" parse-gen))
 
   ;; Click at viewport (x, y) with the page scrolled by scroll-y: (page nav-url hit-id changed?).
   (def web-click-page ((pg WebPage) (x-px i64) (y-px i64) (scroll-y i64)
                        (f0 (? ttf/TtfFont)) (a0 (? ga/GlyphAtlas)) (f1 (? ttf/TtfFont)) (a1 (? ga/GlyphAtlas))
                        (f2 (? ttf/TtfFont)) (a2 (? ga/GlyphAtlas)) (limits lim/BrowserLimits)) -> (tuple WebPage str str bool)
-    (web-click-page-v9 pg x-px y-px scroll-y "" (map) (map) "" f0 a0 f1 a1 f2 a2 limits))
+    (web-click-page-v9-sheets pg x-px y-px scroll-y nil (map) (map) "" f0 a0 f1 a1 f2 a2 limits))
 
   ;; Re-lay out pg at a new viewport (vw, vh) and theme, restoring persisted script state without re-running scripts.
   (def web-relayout-page ((pg WebPage) (vw i64) (vh i64) (dark bool)
                           (f0 (? ttf/TtfFont)) (a0 (? ga/GlyphAtlas)) (f1 (? ttf/TtfFont)) (a1 (? ga/GlyphAtlas))
                           (f2 (? ttf/TtfFont)) (a2 (? ga/GlyphAtlas)) (limits lim/BrowserLimits)) -> WebPage
-    (build (webpage-url pg) (webpage-raw-html pg) "" (map) (map) "" vw vh dark
+    (build (webpage-url pg) (webpage-raw-html pg) nil (map) (map) "" vw vh dark
            (wp/make-paintfonts-adv f0 a0 f1 a1 f2 a2) limits pg "" (webpage-parse-gen pg)))
 
-  ;; V9 click handler preserving external CSS, decoded images, form values, and focus control across script-driven rebuilds.
-  (def web-click-page-v9 ((pg WebPage) (x-px i64) (y-px i64) (scroll-y i64) (ext-css str) (imgs (map str pt/BitmapAsset))
-                          (form-vals (map str str)) (focus-ctl str) (f0 (? ttf/TtfFont)) (a0 (? ga/GlyphAtlas))
-                          (f1 (? ttf/TtfFont)) (a1 (? ga/GlyphAtlas)) (f2 (? ttf/TtfFont)) (a2 (? ga/GlyphAtlas))
-                          (limits lim/BrowserLimits)) -> (tuple WebPage str str bool)
+  ;; V9 click handler preserving individually isolated external CSS sheets, decoded images, form values, and focus control across script-driven rebuilds.
+  (def web-click-page-v9-sheets ((pg WebPage) (x-px i64) (y-px i64) (scroll-y i64) (ext-sheets (list str)) (imgs (map str pt/BitmapAsset))
+                                 (form-vals (map str str)) (focus-ctl str) (f0 (? ttf/TtfFont)) (a0 (? ga/GlyphAtlas))
+                                 (f1 (? ttf/TtfFont)) (a1 (? ga/GlyphAtlas)) (f2 (? ttf/TtfFont)) (a2 (? ga/GlyphAtlas))
+                                 (limits lim/BrowserLimits)) -> (tuple WebPage str str bool)
     (let* ((bs (webpage-boxes pg)) (i (wec/hit-viewport pg x-px y-px scroll-y)))
       (if (fx< i 0) (vec pg "" "" nil)
         (let* ((b (at bs i)) (did (webbox-dom-id b)) (href (webbox-href b))
                (js-clk? (and (not (fx= (len did) 0)) (has (webpage-js-state pg) (cat "c:" did)))))
           (cond
             (js-clk?
-             (let* ((pg1 (build (webpage-url pg) (webpage-raw-html pg) ext-css imgs form-vals focus-ctl (webpage-vw pg) (webpage-vh pg)
+             (let* ((pg1 (build (webpage-url pg) (webpage-raw-html pg) ext-sheets imgs form-vals focus-ctl (webpage-vw pg) (webpage-vh pg)
                                 (fx= (wec/webpage-bg-dark-flag pg) 1) (wp/make-paintfonts-adv f0 a0 f1 a1 f2 a2) limits pg did (webpage-parse-gen pg)))
                     (prev? (se? (get-or (webpage-js-state pg1) "t:prev" "0") "1")))
                (vec pg1 (if prev? "" href) did t)))
             ((not (fx= (len href) 0)) (vec pg href did nil))
             ((w12/ui-toggle-key-v12? did)
-             (vec (build (webpage-url pg) (webpage-raw-html pg) ext-css imgs form-vals focus-ctl (webpage-vw pg) (webpage-vh pg)
+             (vec (build (webpage-url pg) (webpage-raw-html pg) ext-sheets imgs form-vals focus-ctl (webpage-vw pg) (webpage-vh pg)
                          (fx= (wec/webpage-bg-dark-flag pg) 1) (wp/make-paintfonts-adv f0 a0 f1 a1 f2 a2) limits pg did (webpage-parse-gen pg))
                   "" (sub did 0 (bytes-find-byte did 0 1)) t))
             (t (vec pg "" did nil)))))))
+
+  ;; V9 click handler preserving external CSS, decoded images, form values, and focus control across script-driven rebuilds.
+  (def web-click-page-v9 ((pg WebPage) (x-px i64) (y-px i64) (scroll-y i64) (ext-css str) (imgs (map str pt/BitmapAsset))
+                          (form-vals (map str str)) (focus-ctl str) (f0 (? ttf/TtfFont)) (a0 (? ga/GlyphAtlas))
+                          (f1 (? ttf/TtfFont)) (a1 (? ga/GlyphAtlas)) (f2 (? ttf/TtfFont)) (a2 (? ga/GlyphAtlas))
+                          (limits lim/BrowserLimits)) -> (tuple WebPage str str bool)
+    (web-click-page-v9-sheets pg x-px y-px scroll-y (if (fx= (len ext-css) 0) nil (list ext-css)) imgs form-vals focus-ctl f0 a0 f1 a1 f2 a2 limits))
+
+  ;; V9 resize/relayout preserving persisted script state, individually isolated external CSS sheets, decoded images, form values, and focus control.
+  (def web-relayout-page-v9-sheets ((pg WebPage) (vw i64) (vh i64) (dark bool) (ext-sheets (list str)) (imgs (map str pt/BitmapAsset))
+                                    (form-vals (map str str)) (focus-ctl str) (f0 (? ttf/TtfFont)) (a0 (? ga/GlyphAtlas))
+                                    (f1 (? ttf/TtfFont)) (a1 (? ga/GlyphAtlas)) (f2 (? ttf/TtfFont)) (a2 (? ga/GlyphAtlas))
+                                    (limits lim/BrowserLimits)) -> WebPage
+    (build (webpage-url pg) (webpage-raw-html pg) ext-sheets imgs form-vals focus-ctl vw vh dark
+           (wp/make-paintfonts-adv f0 a0 f1 a1 f2 a2) limits pg "" (webpage-parse-gen pg)))
 
   ;; V9 resize/relayout preserving persisted script state, external CSS, decoded images, form values, and focus control.
   (def web-relayout-page-v9 ((pg WebPage) (vw i64) (vh i64) (dark bool) (ext-css str) (imgs (map str pt/BitmapAsset))
                              (form-vals (map str str)) (focus-ctl str) (f0 (? ttf/TtfFont)) (a0 (? ga/GlyphAtlas))
                              (f1 (? ttf/TtfFont)) (a1 (? ga/GlyphAtlas)) (f2 (? ttf/TtfFont)) (a2 (? ga/GlyphAtlas))
                              (limits lim/BrowserLimits)) -> WebPage
-    (build (webpage-url pg) (webpage-raw-html pg) ext-css imgs form-vals focus-ctl vw vh dark
+    (build (webpage-url pg) (webpage-raw-html pg) (if (fx= (len ext-css) 0) nil (list ext-css)) imgs form-vals focus-ctl vw vh dark
            (wp/make-paintfonts-adv f0 a0 f1 a1 f2 a2) limits pg "" (webpage-parse-gen pg)))
 
   (def web-paint-page-scroll! ((buf !u8-vec) (w i64) (h i64) (dpr-q4 i64) (old-sy i64) (new-sy i64) (same-env bool)

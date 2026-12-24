@@ -1,9 +1,5 @@
 ;;; lib/browser/web_media_cold.aln -- Cold Codec-Free Media Utilities & Canonical 3-Consumer Inline-Media Enumerator
 ;;; 100% pure (--caps none --strict-types), zero !dyn, zero image/SVG decoder imports.
-;;; Diet Wave 8 cold shard: keeps JSON escape, form GET URL encoding, clipped/styled RGBA blitting,
-;;; WHATWG subresource URL discovery, and the single serializer-independent `(dom_tree_rev, stable_guest_uid)`
-;;; inline-media enumerator (`WEB-INLINE-DATA-URI-CAP = 262144`) shared across cold detector, lazy extractor,
-;;; and `web_paint_v11` lookup. SVG XML serialization stays strictly in non-cold `browser.web_media_core`.
 
 (module browser.web_media_cold
   (export WEB-INLINE-DATA-URI-CAP InlineMediaDesc inlinemediadesc-key inlinemediadesc-kind inlinemediadesc-nid inlinemediadesc-payload web-h5-enum-inline-media web-h5-has-inline-media? web-h5-subresources-json web-encode-form-get-url web-blit-image-clipped! web-blit-image-styled! web-json-escape web-jarr-go web-url-scheme-code)
@@ -20,54 +16,42 @@
 
   ;; Unified inline `data:image/*` byte cap across cold detector, lazy extractor & paint (256 KiB).
   (def WEB-INLINE-DATA-URI-CAP () -> i64 262144)
-
   ;; Serializer-independent inline media descriptor (keyed by canonical kind/ordinal + HtmlDoc nid).
   (struct InlineMediaDesc (key str) (kind str) (nid i64) (ord i64) (payload str))
-
-
-
+  ;; Push ASCII byte `b` onto `!strbuf` (out-of-line helper deduplicating Wasm32 `-O1` calls).
+  (def- pb! ((sb !strbuf) (b i64)) -> !strbuf (strbuf-push-byte! sb b))
+  ;; Escape JSON string `s[i..n)` into `!strbuf`.
   (def- json-esc-go ((s str) (i i64) (n i64) (sb !strbuf)) -> str
     (if (fx>= i n) (strbuf-to-str sb)
       (let* ((b (lim/lim-b-at s i))
              (e (cond ((fx= b 34) 34) ((fx= b 92) 92) ((fx= b 10) 110) ((fx= b 13) 114) ((fx= b 9) 116) (t 0))))
         (json-esc-go s (fx+ i 1) n
-          (cond ((fx> e 0) (strbuf-push-byte! (strbuf-push-byte! sb 92) e))
-                ((fx< b 32) (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-str! sb "\\u00") (_cu/hex-nib (fxshr b 4))) (_cu/hex-nib (fxand b 15))))
-                (t (strbuf-push-byte! sb b)))))))
-
-  (def web-json-escape ((s str)) -> str
-    (json-esc-go s 0 (len s) (strbuf-new (fx+ (len s) 16))))
-
+          (cond ((fx> e 0) (pb! (pb! sb 92) e))
+                ((fx< b 32) (pb! (pb! (strbuf-push-str! sb "\\u00") (_cu/hex-nib (fxshr b 4))) (_cu/hex-nib (fxand b 15))))
+                (t (pb! sb b)))))))
+  ;; Escape `s` for embedding inside a JSON string literal.
+  (def web-json-escape ((s str)) -> str (json-esc-go s 0 (len s) (strbuf-new (fx+ (len s) 16))))
   ;; Stream string list `xs` as a JSON array into `!strbuf` (closing with `]`).
   (def- jarr-sb! ((xs (list str)) (first bool) (sb !strbuf)) -> !strbuf
-    (if (null xs) (strbuf-push-byte! sb 93)
-      (jarr-sb! (cdr xs) nil
-        (strbuf-push-byte! (strbuf-push-str! (strbuf-push-byte! (if first sb (strbuf-push-byte! sb 44)) 34) (web-json-escape (car xs))) 34))))
-
+    (if (null xs) (pb! sb 93)
+      (jarr-sb! (lim/lim-kd xs) nil (pb! (strbuf-push-str! (pb! (if first sb (pb! sb 44)) 34) (web-json-escape (lim/lim-ka xs))) 34))))
   ;; Serialize string list `xs` as a JSON array into `!strbuf`.
-  (def web-jarr-go ((xs (list str)) (first bool) (sb !strbuf)) -> str
-    (strbuf-to-str (jarr-sb! xs first sb)))
-
+  (def web-jarr-go ((xs (list str)) (first bool) (sb !strbuf)) -> str (strbuf-to-str (jarr-sb! xs first sb)))
   ;; Parse `base-url` under default URL policy, returning `(safe-url . is-https?)`.
   (def- parse-base-url ((base-url str)) -> (pair (? u/SafeUrl) bool)
     (match (u/sec-url-parse base-url (u/url-default-policy))
-      ((res/Err _) (cons nil nil))
-      ((res/Ok su) (cons su (lim/lim-se? (u/origin-scheme (u/safeurl-origin su)) "https")))))
-
+      ((res/Err _) (cons nil nil)) ((res/Ok su) (cons su (lim/lim-se? (u/origin-scheme (u/safeurl-origin su)) "https")))))
   ;; Audit and resolve subresource URL `raw` against optional `base`, enforcing HTTP(S) and no HTTPS->HTTP downgrade.
   (def- audit-sub-url ((base (? u/SafeUrl)) (https-base bool) (raw str)) -> str
     (let ((tr (w17/v17-trim raw)))
-      (if (or (fx= (len tr) 0) (fx> (len tr) 2048))
-        ""
+      (if (or (fx= (len tr) 0) (fx> (len tr) 2048)) ""
         (let ((pol (u/url-default-policy)))
           (match (if (null base) (u/sec-url-parse tr pol) (u/sec-url-resolve base tr pol))
             ((res/Err _) "")
             ((res/Ok su)
-             (let* ((sch (u/origin-scheme (u/safeurl-origin su)))
-                    (is-http (lim/lim-se? sch "http")))
-               (if (or (and is-http (not https-base)) (lim/lim-se? sch "https"))
+             (let ((sch (u/origin-scheme (u/safeurl-origin su))))
+               (if (or (and (lim/lim-se? sch "http") (not https-base)) (lim/lim-se? sch "https"))
                  (u/safeurl-canonical su) ""))))))))
-
   ;; True when ASCII whitespace-delimited token list `s[i..n)` contains lowercase `"stylesheet"`.
   (def- has-rel-tok? ((s str) (i i64) (n i64)) -> bool
     (let ((p (string-find s "stylesheet" i)))
@@ -75,38 +59,32 @@
             ((and (or (fx= p 0) (_cu/ws?-2 (lim/lim-b-at s (fx- p 1))))
                   (or (fx= (fx+ p 10) n) (_cu/ws?-2 (lim/lim-b-at s (fx+ p 10))))) t)
             (t (has-rel-tok? s (fx+ p 10) n)))))
-
   ;; Audit `sr` and add unique non-empty URL to bucket `kind` of `bkts` up to packed `caps`.
   (def- bkt-add ((bkts (vec (pair (list str) (pair i64 (map str bool))))) (kind i64) (base (? u/SafeUrl)) (caps i64) (sr str))
       -> (vec (pair (list str) (pair i64 (map str bool))))
     (let* ((u0 (audit-sub-url base (fx> (fxand caps 4398046511104) 0) sr))
-           (b (at-bkt bkts kind)) (ns (cdr b)) (cnt (car ns)) (sn (cdr ns)))
+           (b (at-bkt bkts kind)) (ns (lim/lim-kd b)) (cnt (lim/lim-ka ns)) (sn (lim/lim-kd ns)))
       (if (or (fx= (len u0) 0) (fx>= cnt (fxand (fxshr caps (fx* kind 14)) 16383)) (has sn u0)) bkts
-        (put bkts kind (cons (cons u0 (car b)) (cons (fx+ cnt 1) (put sn u0 t)))))))
-
+        (put bkts kind (cons (cons u0 (lim/lim-ka b)) (cons (fx+ cnt 1) (put sn u0 t)))))))
+  ;; Read attribute `name` on HtmlDoc node `nid`, or `""` when absent.
   (def- h5-attr-str ((doc h5/HtmlDoc) (nid i64) (name str)) -> str
     (match (h5/html-attr doc nid name) ((res/Some v) v) ((res/None) "")))
-
+  ;; True when `raw` is a valid bounded `data:image/*` URI.
   (def- is-admitted-data-img? ((raw str)) -> bool
     (let ((sr (w17/v17-trim raw)))
       (and (fx>= (len sr) 11) (fx<= (len sr) (WEB-INLINE-DATA-URI-CAP))
-           (lim/lim-se? (bytes-ascii-downcase (sub sr 0 11)) "data:image/"))))
-
+           (lim/lim-se? (bytes-ascii-downcase (lim/lim-sub sr 0 11)) "data:image/"))))
   ;; True when element tag `tg` is a non-visual container skipped during subresource / inline-media walks.
-  (def- skip-sub-tag? ((tg str)) -> bool
-    (lim/tbl-has? ";template;script;style;noscript;" tg))
-
+  (def- skip-sub-tag? ((tg str)) -> bool (lim/tbl-has? ";template;script;style;noscript;" tg))
   ;; Out-of-line monomorphic bucket vector lookup.
   (def- at-bkt ((v (vec (pair (list str) (pair i64 (map str bool))))) (i i64)) -> (pair (list str) (pair i64 (map str bool))) (at v i))
-
-  ;; Depth-bounded (`depth <= 96`, `visited <= 8192`) pre-order subresource walker (`caps = mc | mi<<14 | ma<<28 | hb<<42`, `vst = visited | has_inl<<16`, `df = depth | in_aud<<16`).
+  ;; Depth-bounded (`depth <= 96`, `visited <= 8192`) pre-order subresource walker.
   (def- h5-sub-loop ((doc h5/HtmlDoc) (cs (list i64)) (df i64) (base (? u/SafeUrl)) (caps i64)
                      (st (pair i64 (vec (pair (list str) (pair i64 (map str bool)))))))
       -> (pair i64 (vec (pair (list str) (pair i64 (map str bool)))))
-    (let ((vst (car st)) (depth (fxand df 65535)))
-      (if (or (null cs) (fx> depth 96) (fx>= (fxand vst 65535) 8192))
-        st
-        (let* ((nid (car cs)) (vst0 (fx+ vst 1)) (bkts (cdr st))
+    (let ((vst (lim/lim-ka st)) (depth (fxand df 65535)))
+      (if (or (null cs) (fx> depth 96) (fx>= (fxand vst 65535) 8192)) st
+        (let* ((nid (lim/lim-ka cs)) (vst0 (fx+ vst 1)) (bkts (lim/lim-kd st))
                (k (h5/html-node-kind doc nid)) (el? (eq k 'element)) (tg (if el? (h5/html-tag-name doc nid) ""))
                (go? (and (or el? (eq k 'document)) (not (skip-sub-tag? tg))))
                (html-ns? (and el? (eq (h5/html-namespace doc nid) 'html)))
@@ -120,145 +98,102 @@
                (st2 (if go? (h5-sub-loop doc (h5/html-children doc nid)
                               (fxor (fx+ depth 1) (if (or (fx> df 65535) (and html-ns? (fx= tk 2))) 65536 0))
                               base caps st1) st1)))
-          (h5-sub-loop doc (cdr cs) df base caps st2)))))
-
+          (h5-sub-loop doc (lim/lim-kd cs) df base caps st2)))))
   ;; Clamp subresource category cap to `[0, 8192]` without 8-bit wraparound.
   (def- clamp-cap ((x i64)) -> i64 (_cu/clampi x 0 8192))
   ;; Run subresource/inline-media walker on parsed `HtmlDoc` root with empty buckets.
   (def- h5-sub-run ((doc h5/HtmlDoc) (base (? u/SafeUrl)) (hb bool) (mc i64) (mi i64) (ma i64))
       -> (pair i64 (vec (pair (list str) (pair i64 (map str bool)))))
-    (let ((eb (cons nil (cons 0 (map))))
-          (caps (fxor (clamp-cap mc) (fxor (fxshl (clamp-cap mi) 14) (fxor (fxshl (clamp-cap ma) 28) (if hb 4398046511104 0))))))
-      (h5-sub-loop doc (list (h5/html-document doc)) 0 base caps (cons 0 (vec-make 3 eb)))))
-
+    (let ((caps (fxor (clamp-cap mc) (fxor (fxshl (clamp-cap mi) 14) (fxor (fxshl (clamp-cap ma) 28) (if hb 4398046511104 0))))))
+      (h5-sub-loop doc (list (h5/html-document doc)) 0 base caps (cons 0 (vec-make 3 (cons nil (cons 0 (map))))))))
   ;; Parse HTML under subresource/inline-media limits.
   (def- h5-parse-sub ((raw-html str)) -> (res/Result h5/HtmlDoc str)
     (h5/html-parse-opts-std raw-html (h5/html-limits-i64 2097152 128 16384 256 2097152)))
-
   ;; Append JSON array of reversed URL list `xs` onto `sb` after prefix `pfx` (`]` closed).
   (def- push-bkt-json! ((sb !strbuf) (pfx str) (xs (list str))) -> !strbuf
-    (jarr-sb! (reverse xs) t (strbuf-push-byte! (strbuf-push-str! sb pfx) 91)))
-
+    (jarr-sb! (reverse xs) t (pb! (strbuf-push-str! sb pfx) 91)))
   ;; Discover and audit external stylesheet, image, and audio subresource URLs in `raw-html` as JSON.
   (def web-h5-subresources-json ((base-url str) (raw-html str) (max-css i64) (max-imgs i64) (max-aud i64)) -> str
     (let ((bp (parse-base-url base-url)))
       (match (h5-parse-sub raw-html)
         ((res/Err _) "{\"stylesheets\":[],\"images\":[],\"audios\":[]}")
         ((res/Ok doc)
-         (let ((bs (cdr (h5-sub-run doc (car bp) (cdr bp) max-css max-imgs max-aud))))
-           (strbuf-to-str (strbuf-push-byte!
-             (push-bkt-json! (push-bkt-json! (push-bkt-json! (strbuf-new 128)
-               "{\"stylesheets\":" (car (at-bkt bs 0))) ",\"images\":" (car (at-bkt bs 1))) ",\"audios\":" (car (at-bkt bs 2)))
-             125)))))))
-
-  ;; --- Canonical serializer-independent inline-media enumerator (shared by detector, extractor & paint) ---
-
+         (let ((bs (lim/lim-kd (h5-sub-run doc (lim/lim-ka bp) (lim/lim-kd bp) max-css max-imgs max-aud))))
+           (strbuf-to-str (pb! (push-bkt-json! (push-bkt-json! (push-bkt-json! (strbuf-new 128)
+               "{\"stylesheets\":" (lim/lim-ka (at-bkt bs 0))) ",\"images\":" (lim/lim-ka (at-bkt bs 1))) ",\"audios\":" (lim/lim-ka (at-bkt bs 2))) 125)))))))
   ;; Self-tail-recursive pre-order inline-media enumerator (`st = visited | (didx<<16) | (sidx<<32) | (cnt<<48)`).
   (def- h5-enum-loop ((doc h5/HtmlDoc) (cs (list i64)) (depth i64) (stk (list (pair (list i64) i64)))
                       (cap i64) (st i64) (items (list InlineMediaDesc))) -> (list InlineMediaDesc)
     (let ((vis (fxand st 65535)) (di (fxand (fxshr st 16) 65535)) (si (fxand (fxshr st 32) 65535)) (cnt (fxshr st 48)))
       (cond
         ((or (fx>= cnt cap) (fx>= vis 8192)) items)
-        ((or (null cs) (fx> depth 96))
-         (if (null stk) items (h5-enum-loop doc (car (car stk)) (cdr (car stk)) (cdr stk) cap st items)))
-        (t
-         (let* ((nid (car cs)) (rest (cdr cs)) (st0 (fx+ st 1)) (k (h5/html-node-kind doc nid)))
-           (if (not (or (eq k 'document) (eq k 'element)))
-             (h5-enum-loop doc rest depth stk cap st0 items)
-             (let* ((el? (eq k 'element)) (tg (if el? (h5/html-tag-name doc nid) ""))
-                    (ns (if el? (h5/html-namespace doc nid) 'html)))
-               (cond
-                 ((skip-sub-tag? tg) (h5-enum-loop doc rest depth stk cap st0 items))
-                 ((and (eq ns 'html) (lim/lim-se? tg "img"))
-                  (let ((sr (w17/v17-trim (h5-attr-str doc nid "src"))))
-                    (if (is-admitted-data-img? sr)
-                      (h5-enum-loop doc rest depth stk cap (fx+ (fx+ st0 65536) 281474976710656)
-                                    (cons (make-inlinemediadesc (cat "idata:" (lim/lim-i64->str di)) "data" nid di sr) items))
-                      (h5-enum-loop doc rest depth stk cap st0 items))))
-                 ((lim/lim-se? tg "svg")
-                  (h5-enum-loop doc rest depth stk cap (fx+ (fx+ st0 4294967296) 281474976710656)
-                                (cons (make-inlinemediadesc (cat "iseq:" (lim/lim-i64->str si)) "svg" nid si "") items)))
-                 (t (let ((kids (h5/html-children doc nid)))
-                      (if (null kids) (h5-enum-loop doc rest depth stk cap st0 items)
-                        (h5-enum-loop doc kids (fx+ depth 1) (if (null rest) stk (cons (cons rest depth) stk)) cap st0 items))))))))))))
-
+        ((or (null cs) (fx> depth 96)) (if (null stk) items (h5-enum-loop doc (lim/lim-ka (lim/lim-ka stk)) (lim/lim-kd (lim/lim-ka stk)) (lim/lim-kd stk) cap st items)))
+        (t (let* ((nid (lim/lim-ka cs)) (rest (lim/lim-kd cs)) (st0 (fx+ st 1)) (k (h5/html-node-kind doc nid)))
+             (if (not (or (eq k 'document) (eq k 'element))) (h5-enum-loop doc rest depth stk cap st0 items)
+               (let* ((el? (eq k 'element)) (tg (if el? (h5/html-tag-name doc nid) "")) (ns (if el? (h5/html-namespace doc nid) 'html)))
+                 (cond
+                   ((skip-sub-tag? tg) (h5-enum-loop doc rest depth stk cap st0 items))
+                   ((and (eq ns 'html) (lim/lim-se? tg "img"))
+                    (let ((sr (w17/v17-trim (h5-attr-str doc nid "src"))))
+                      (if (is-admitted-data-img? sr)
+                        (h5-enum-loop doc rest depth stk cap (fx+ (fx+ st0 65536) 281474976710656)
+                          (cons (make-inlinemediadesc (cat "idata:" (lim/lim-i64->str di)) "data" nid di sr) items))
+                        (h5-enum-loop doc rest depth stk cap st0 items))))
+                   ((lim/lim-se? tg "svg")
+                    (h5-enum-loop doc rest depth stk cap (fx+ (fx+ st0 4294967296) 281474976710656)
+                      (cons (make-inlinemediadesc (cat "iseq:" (lim/lim-i64->str si)) "svg" nid si "") items)))
+                   (t (let ((kids (h5/html-children doc nid)))
+                        (if (null kids) (h5-enum-loop doc rest depth stk cap st0 items)
+                          (h5-enum-loop doc kids (fx+ depth 1) (if (null rest) stk (cons (cons rest depth) stk)) cap st0 items))))))))))))
+  ;; Enumerate up to `max-items` inline `data:image/*` and `<svg>` descriptors in document order.
   (def web-h5-enum-inline-media ((doc h5/HtmlDoc) (max-items i64)) -> (list InlineMediaDesc)
     (reverse (h5-enum-loop doc (list (h5/html-document doc)) 0 nil (_cu/clampi max-items 0 64) 0 nil)))
-
-  ;; Fast cold detector reusing the exact same subresource walker (zero duplicate HtmlDoc walker in cold Wasm32!).
+  ;; Fast cold detector reusing the exact same subresource walker (zero duplicate HtmlDoc walker in cold Wasm32).
   (def web-h5-has-inline-media? ((raw-html str)) -> bool
-    (match (h5-parse-sub raw-html)
-      ((res/Err _) nil)
-      ((res/Ok doc) (fx> (car (h5-sub-run doc nil nil 0 0 0)) 65535))))
-
-  ;; --- Form GET URL encoding ---
-
-  (def- unreserved? ((b i64)) -> bool
-    (or (_cu/ascii-alpha? b) (_cu/digit? b) (fx= b 45) (fx= b 95) (fx= b 46) (fx= b 126)))
-
+    (match (h5-parse-sub raw-html) ((res/Err _) nil) ((res/Ok doc) (fx> (lim/lim-ka (h5-sub-run doc nil nil 0 0 0)) 65535))))
+  ;; URL-encode `s[i..n)` into `sb` up to `cap`.
   (def- form-enc-go ((s str) (i i64) (n i64) (cap i64) (sb !strbuf)) -> !strbuf
-    (if (or (fx>= i n) (fx>= (strbuf-len sb) cap))
-      sb
+    (if (or (fx>= i n) (fx>= (strbuf-len sb) cap)) sb
       (let ((b (lim/lim-b-at s i)))
         (form-enc-go s (fx+ i 1) n cap
-          (cond
-            ((fx= b 32) (strbuf-push-byte! sb 43))
-            ((unreserved? b) (strbuf-push-byte! sb b))
-            (t (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! sb 37)
-                 (_cu/hex-hi (fxand (fxshr b 4) 15))) (_cu/hex-hi (fxand b 15)))))))))
-
+          (cond ((fx= b 32) (pb! sb 43))
+                ((or (_cu/ascii-alpha? b) (_cu/digit? b) (fx= b 45) (fx= b 95) (fx= b 46) (fx= b 126)) (pb! sb b))
+                (t (pb! (pb! (pb! sb 37) (_cu/hex-hi (fxand (fxshr b 4) 15))) (_cu/hex-hi (fxand b 15)))))))))
   ;; Append one URL-encoded `k=v` form pair (with `&` separator if `sb` is non-empty) up to byte cap `cap`.
   (def- form-one-pair ((k str) (v str) (cap i64) (sb !strbuf)) -> !strbuf
     (if (or (fx= (len k) 0) (fx>= (strbuf-len sb) cap)) sb
-      (let* (((s1 !strbuf) (if (fx= (strbuf-len sb) 0) sb (strbuf-push-byte! sb 38)))
-             ((s2 !strbuf) (form-enc-go k 0 (len k) cap s1))
-             ((s3 !strbuf) (if (fx>= (strbuf-len s2) cap) s2 (strbuf-push-byte! s2 61))))
-        (form-enc-go v 0 (len v) cap s3))))
-
+      (let* (((s1 !strbuf) (form-enc-go k 0 (len k) cap (if (fx= (strbuf-len sb) 0) sb (pb! sb 38))))
+             ((s2 !strbuf) (if (fx>= (strbuf-len s1) cap) s1 (pb! s1 61))))
+        (form-enc-go v 0 (len v) cap s2))))
   ;; Append all form key/value pairs from `vals` into `sb` up to `cap`.
   (def- form-pairs-go ((vals (map str str)) (ks (list str)) (cap i64) (sb !strbuf)) -> !strbuf
     (if (or (null ks) (fx>= (strbuf-len sb) cap)) sb
-      (let ((k (car ks))) (form-pairs-go vals (cdr ks) cap (form-one-pair k (get vals k) cap sb)))))
-
+      (let ((k (lim/lim-ka ks))) (form-pairs-go vals (lim/lim-kd ks) cap (form-one-pair k (get vals k) cap sb)))))
+  ;; Strip `#fragment` and `?query` from canonical URL `u0`.
   (def- strip-frag-query ((u0 str)) -> str
-    (let* ((h (bytes-find-byte u0 0 35))
-           (s1 (if (fx< h 0) u0 (sub u0 0 h)))
-           (q (bytes-find-byte s1 0 63)))
-      (if (fx< q 0) s1 (sub s1 0 q))))
-
+    (let* ((h (bytes-find-byte u0 0 35)) (s1 (if (fx< h 0) u0 (lim/lim-sub u0 0 h))) (q (bytes-find-byte s1 0 63)))
+      (if (fx< q 0) s1 (lim/lim-sub s1 0 q))))
   ;; Map canonical URL scheme prefix to Lean-verified `SCHEME-*` id.
   (def web-url-scheme-code ((u0 str)) -> i64
-    (cond
-      ((and (fx>= (len u0) 8) (string-eq-at u0 0 "https://")) (vs/SCHEME-HTTPS))
-      ((and (fx>= (len u0) 7) (string-eq-at u0 0 "http://")) (vs/SCHEME-HTTP))
-      (t (vs/SCHEME-UNKNOWN))))
-
+    (cond ((and (fx>= (len u0) 8) (string-eq-at u0 0 "https://")) (vs/SCHEME-HTTPS))
+          ((and (fx>= (len u0) 7) (string-eq-at u0 0 "http://")) (vs/SCHEME-HTTP)) (t (vs/SCHEME-UNKNOWN))))
   ;; Encode an audited HTTP(S) GET form submission URL with optional submit button pair.
-  (def web-encode-form-get-url ((base-url str) (action str) (vals (map str str))
-                                (submit-name str) (submit-val str)) -> str
-    (let* ((bp (parse-base-url base-url)) (base (car bp)) (hb (cdr bp))
-           (act (w17/v17-trim action))
+  (def web-encode-form-get-url ((base-url str) (action str) (vals (map str str)) (submit-name str) (submit-val str)) -> str
+    (let* ((bp (parse-base-url base-url)) (base (lim/lim-ka bp)) (hb (lim/lim-kd bp)) (act (w17/v17-trim action))
            (resolved (audit-sub-url base hb (if (fx= (len act) 0) (w17/v17-trim base-url) act))))
       (if (fx= (len resolved) 0) ""
-        (let* ((clean (strip-frag-query resolved))
-               (qcap (_cu/imax 1 (fx- 4097 (len clean))))
+        (let* ((clean (strip-frag-query resolved)) (qcap (_cu/imax 1 (fx- 4097 (len clean))))
                (qs (strbuf-to-str (form-one-pair submit-name submit-val qcap (form-pairs-go vals (lim/lim-mkeys-s vals) qcap (strbuf-new 128)))))
                (full (if (fx= (len qs) 0) clean (cat (cat clean "?") qs))))
           (if (fx= (vs/sec-form-url-ok (web-url-scheme-code full) (_cu/imin (len full) 1000000000)) 1)
             (audit-sub-url base hb full) "")))))
-
-  ;; --- Clipped & styled RGBA bitmap blitter ---
-
   ;; Pack opaque RGB into little-endian RGBA u32 (`alpha = 255`).
   (def- pack-le-rgb ((r i64) (g i64) (b i64)) -> i64
     (fxor (fxand r 255) (fxor (fxshl (fxand g 255) 8) (fxor (fxshl (fxand b 255) 16) (fxshl 255 24)))))
-
   ;; Blend one 8-bit image channel `s` over `d` with alpha `ea` and `inv = 255 - ea`.
   (def- bl-ch ((s i64) (d i64) (ea i64) (inv i64)) -> i64 (lim/lim-fxd (fx+ (fx+ (fx* s ea) (fx* d inv)) 127) 255))
-
   ;; Out-of-line `u8-vec-ref` helper (eliminates 7 inline bounds checks in `blit-styled-row!`).
-  (def- ur-m ((v u8-vec) (i i64)) -> i64 (u8-vec-ref v i))
-
+  (def- ur-m ((v &u8-vec) (i i64)) -> i64 (if (fx< (u8-vec-len v) 0) (ur-m v i) (u8-vec-ref v i)))
   ;; Nearest-neighbor scaled RGBA row blit with opacity `op`.
   (def- blit-styled-row! ((buf !u8-vec) (w i64) (src u8-vec) (bw i64) (x0 i64) (rw i64)
                           (sy i64) (dy i64) (dx i64) (dx1 i64) (op i64)) -> !u8-vec
@@ -272,10 +207,9 @@
                    (sr (ur-m src soff)) (sg (ur-m src (fx+ soff 1))) (sb (ur-m src (fx+ soff 2)))
                    (px (if (fx>= ea 255) (pack-le-rgb sr sg sb)
                          (let ((inv (fx- 255 ea)))
-                           (pack-le-rgb (bl-ch sr (u8-vec-ref buf doff) ea inv) (bl-ch sg (u8-vec-ref buf (fx+ doff 1)) ea inv) (bl-ch sb (u8-vec-ref buf (fx+ doff 2)) ea inv))))))
+                           (pack-le-rgb (bl-ch sr (ur-m buf doff) ea inv) (bl-ch sg (ur-m buf (fx+ doff 1)) ea inv) (bl-ch sb (ur-m buf (fx+ doff 2)) ea inv))))))
               (u8-vec-set-u32 buf doff px)))
           w src bw x0 rw sy dy (fx+ dx 1) dx1 op))))
-
   ;; Clipped rounded-corner row loop for `web-blit-image-styled!`.
   (def- blit-styled-rows! ((buf !u8-vec) (w i64) (src u8-vec) (bw i64) (bh i64) (x0 i64) (y0 i64) (rw i64) (rh i64)
                            (cx0 i64) (cx1 i64) (dy i64) (dy1 i64) (op i64) (rad i64)) -> !u8-vec
@@ -287,25 +221,18 @@
              (sy (_cu/clampi (lim/lim-fxd (fx* ry bh) rh) 0 (fx- bh 1)))
              ((b1 !u8-vec) (if (fx< rx0 rx1) (blit-styled-row! buf w src bw x0 rw sy dy rx0 rx1 op) buf)))
         (blit-styled-rows! b1 w src bw bh x0 y0 rw rh cx0 cx1 (fx+ dy 1) dy1 op rad))))
-
   ;; True when `(a, b)` are both in `[1..hi]`.
   (def- dims-ok? ((a i64) (b i64) (hi i64)) -> bool (and (fx> a 0) (fx<= a hi) (fx> b 0) (fx<= b hi)))
-
   ;; Blit RGBA `BitmapAsset` scaled to `(x0, y0, rw, rh)` with opacity `op`, corner radius `rad0`, and `clip`.
   (def web-blit-image-styled! ((buf !u8-vec) (w i64) (h i64) (x0 i64) (y0 i64) (rw i64) (rh i64)
                                (bm pt/BitmapAsset) (op i64) (rad0 i64) (clip r/ClipRect)) -> !u8-vec
     (let ((bw (pt/bitmapasset-w bm)) (bh (pt/bitmapasset-h bm)) (src (pt/bitmapasset-rgba bm)))
       (if (or (fx<= op 0) (not (dims-ok? w h 16384)) (not (dims-ok? rw rh 65536)) (not (dims-ok? bw bh 16384))
-              (fx< (u8-vec-len buf) (fxshl (fx* w h) 2)) (fx< (u8-vec-len src) (fxshl (fx* bw bh) 2)))
-        buf
-        (let ((cx0 (_cu/imax x0 (_cu/clampi (r/cliprect-x0 clip) 0 w)))
-              (cy0 (_cu/imax y0 (_cu/clampi (r/cliprect-y0 clip) 0 h)))
-              (cx1 (_cu/imin (fx+ x0 rw) (_cu/clampi (r/cliprect-x1 clip) 0 w)))
-              (cy1 (_cu/imin (fx+ y0 rh) (_cu/clampi (r/cliprect-y1 clip) 0 h))))
+              (fx< (u8-vec-len buf) (fxshl (fx* w h) 2)) (fx< (u8-vec-len src) (fxshl (fx* bw bh) 2))) buf
+        (let ((cx0 (_cu/imax x0 (_cu/clampi (r/cliprect-x0 clip) 0 w))) (cy0 (_cu/imax y0 (_cu/clampi (r/cliprect-y0 clip) 0 h)))
+              (cx1 (_cu/imin (fx+ x0 rw) (_cu/clampi (r/cliprect-x1 clip) 0 w))) (cy1 (_cu/imin (fx+ y0 rh) (_cu/clampi (r/cliprect-y1 clip) 0 h))))
           (if (or (fx>= cx0 cx1) (fx>= cy0 cy1)) buf
-            (blit-styled-rows! buf w src bw bh x0 y0 rw rh cx0 cx1 cy0 cy1 (_cu/clampi op 0 255)
-              (_cu/imin rad0 (fxshr (_cu/imin rw rh) 1))))))))
-
-  (def web-blit-image-clipped! ((buf !u8-vec) (w i64) (h i64) (x0 i64) (y0 i64) (rw i64) (rh i64)
-                                (bm pt/BitmapAsset)) -> !u8-vec
+            (blit-styled-rows! buf w src bw bh x0 y0 rw rh cx0 cx1 cy0 cy1 (_cu/clampi op 0 255) (_cu/imin rad0 (fxshr (_cu/imin rw rh) 1))))))))
+  ;; Blit RGBA `BitmapAsset` clipped to full `(w x h)` framebuffer at full opacity.
+  (def web-blit-image-clipped! ((buf !u8-vec) (w i64) (h i64) (x0 i64) (y0 i64) (rw i64) (rh i64) (bm pt/BitmapAsset)) -> !u8-vec
     (web-blit-image-styled! buf w h x0 y0 rw rh bm 255 0 (r/make-cliprect 0 0 w h))))

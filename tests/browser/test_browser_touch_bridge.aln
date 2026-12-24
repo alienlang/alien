@@ -1,0 +1,56 @@
+;;; tests/browser/test_browser_touch_bridge.aln -- Focused O(1)-stack and 61-bit clamp regression tests for
+;;; `browser.touch_bridge` (split from `test_browser_regress.aln` to keep the combined import graph under the 256-module cap).
+;;; Compile & run: build/alien --lib-dir lib -O2 --file tests/browser/test_browser_touch_bridge.aln --bin /tmp/ttb && /tmp/ttb --call main
+
+(import result :as res)
+(import browser.limits :as lim)
+(import browser.aml_ast :as ast)
+(import browser.touch_bridge :as tb)
+
+;; Record pass or fail for one named assertion; returns updated count (or -1 on first failure).
+(def- check ((ok bool) (name str) (acc i64)) -> i64 !io
+  (if ok
+    (if (fx< acc 0) acc (fx+ acc 1))
+    (progn (print (cat "[FAIL] " name "\n")) -1)))
+
+;; Build a d-deep nested NK-BOX AmlNode spine for O(1)-stack touch_bridge regression tests.
+(def- mk-deep-aml-box ((d i64) (acc ast/AmlNode)) -> ast/AmlNode
+  (if (fx<= d 0) acc
+    (mk-deep-aml-box (fx- d 1) (ast/make-amlnode (ast/NK-BOX) 0 0 (ast/SENTINEL-ACTION-NONE) "" 0 0 nil (list acc)))))
+
+;; Unwrap a Result Ok value or return nil on Err.
+(def- touch-scroll-ok? ((aml-doc ast/AmlDoc) (lims128 lim/BrowserLimits)) -> bool
+  (let ((i61min (fx- -1152921504606846975 1)))
+    (match (tb/touch-bridge-new aml-doc lims128)
+      ((res/Ok ts0)
+       (match (tb/touch-bridge-dispatch ts0 (tb/TouchScroll 1000))
+         ((res/Ok r1)
+          (match (tb/touch-bridge-dispatch (tb/touchdispatchresult-session r1) (tb/TouchScroll 1152921504606846975))
+            ((res/Ok r2)
+             (match (tb/touch-bridge-dispatch (tb/touchdispatchresult-session r2) (tb/TouchScroll i61min))
+               ((res/Ok r3)
+                (and (fx= (tb/touchbridgesession-scroll-y-q4 (tb/touchdispatchresult-session r2)) 1073741824)
+                     (fx= (tb/touchbridgesession-scroll-y-q4 (tb/touchdispatchresult-session r3)) 0)))
+               ((res/Err _) nil)))
+            ((res/Err _) nil)))
+         ((res/Err _) nil)))
+      ((res/Err _) nil))))
+
+;; Run all `browser.touch_bridge` regression assertions.
+(def main () -> i64 (!io !try)
+  (let* ((lims128 (lim/browser-clamp-limits
+                    (lim/make-browserlimits 4194304 16777216 50 5 128 50000 2048 8 32768 4194304
+                      3686400 8388608 4194304 33554432 524288 4194304 64 4096 8388608 100000 8
+                      500000 1000000 20000000 16384 8388608 10000 32 256 200000 4 4 67108864)))
+         (aml-root (mk-deep-aml-box 120 (ast/make-amlnode (ast/NK-TEXT) 0 0 (ast/SENTINEL-ACTION-NONE) "hi" 0 0 nil nil)))
+         (aml-doc (ast/make-amldoc 1 (ast/make-amlmeta "t" "en" "") (ast/empty-cap-manifest)
+                    (vec (ast/default-computed-style)) aml-root nil 0))
+         (tb-sum (tb/aml-doc-touch-summary aml-doc lims128))
+         (p1 (check (and (res/ok-p (tb/aml-doc-to-touch-vnode aml-doc lims128))
+                         (fx= (tb/touchbridgesummary-vnodes tb-sum) 121)
+                         (fx= (tb/touchbridgesummary-max-depth tb-sum) 120))
+                    "touch-bridge-lower-and-summary-depth-120-o1-stack" 0))
+         (p2 (check (touch-scroll-ok? aml-doc lims128) "touch-bridge-scroll-61b-clamp-no-wrap" p1)))
+    (if (fx< p2 0)
+      (error "FAIL: test_browser_touch_bridge failed")
+      (progn (print (cat "[PASS] test_browser_touch_bridge: " (str p2) "/" (str p2) " checks PASSED\nALL_TESTS_PASSED\n")) 0))))

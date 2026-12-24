@@ -195,20 +195,23 @@
       ((and (fx= k (d/tt start)) (fx= t0 (tg/tag tr))) (d/set-reg (bd/ins (clear-tbody m) ps t0) mode (d/md in-row)))
       ((and (fx= k (d/tt start)) (or (fx= t0 (tg/tag th)) (fx= t0 (tg/tag td))))
        (d/set-redo (d/set-reg (bd/ins-empty (clear-tbody m) ps (tg/tag tr)) mode (d/md in-row))))
-      ((and (fx= k (d/tt end)) (section-tag? t0))
-       (let* (((m1 !i64-vec) (in-table-scope m t0)))
-         (if (fx= (d/reg m1 res) 0) m1 (d/set-reg (d/pop-open (clear-tbody m1)) mode (d/md in-table)))))
+      ((and (fx= k (d/tt end)) (section-tag? t0)) (leave-scoped m t0 1 (d/md in-table) nil))
       ((or (and (fx= k (d/tt start)) (table-tag? t0)) (and (fx= k (d/tt end)) (fx= t0 (tg/tag table))))
        (leave-section m))
       ((and (fx= k (d/tt end)) (body-or-table-tag? t0)) m)
       (t (d/set-use m (d/md in-table)))))
 
+  ;; Shared table-scope check: runs `in-table-scope`, and when `res == 1` clears/pops/sets mode with optional `redo?`.
+  (def- leave-scoped ((m !i64-vec) (t0 i64) (clr i64) (md i64) (redo? bool)) -> !i64-vec
+    (let* (((m1 !i64-vec) (in-table-scope m t0)))
+      (if (fx= (d/reg m1 res) 0) m1
+        (let* (((m2 !i64-vec) (if (fx= clr 1) (clear-tbody m1) (clear-row m1)))
+               ((m3 !i64-vec) (d/set-reg (d/pop-open m2) mode md)))
+          (if redo? (d/set-redo m3) m3)))))
+
   ;; Leaves the current row when a tr is in table scope (redo? reprocesses in table body).
   (def- leave-row ((m !i64-vec) (redo? bool)) -> !i64-vec
-    (let* (((m1 !i64-vec) (in-table-scope m (tg/tag tr))))
-      (if (fx= (d/reg m1 res) 0) m1
-        (let (((m2 !i64-vec) (d/set-reg (d/pop-open (clear-row m1)) mode (d/md in-table-body))))
-          (if redo? (d/set-redo m2) m2)))))
+    (leave-scoped m (tg/tag tr) 2 (d/md in-table-body) redo?))
 
   ;; The in row insertion mode (13.2.6.4.14).
   (def- in-row-mode ((m !i64-vec) (ps d/ParseSrc) (k i64) (t0 i64)) -> !i64-vec

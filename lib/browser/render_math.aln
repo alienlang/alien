@@ -25,19 +25,19 @@
 
   ;; --- 1. CSS number and math-expression bit packing ---
 
-  ;; Mirror: browser.web_v17/pk-pn (`pos:0..11 | ovf:12 | neg:13 | frac4:14..27 | int:28..57`).
+  ;; Mirror: browser.web_v17/pk-pn (`pos:0..9 | ovf:10 | neg:11 | frac5:12..28 | int:29..58`).
   (def pn17-pack ((iv i64) (fv i64) (neg bool) (ovf bool) (pos i64)) -> i64
-    (fxor pos (fxor (if ovf 4096 0) (fxor (if neg 8192 0) (fxor (fxshl fv 14) (fxshl iv 28))))))
+    (fxor pos (fxor (if ovf 1024 0) (fxor (if neg 2048 0) (fxor (fxshl fv 12) (fxshl iv 29))))))
   ;; End position field of `pn17-pack`.
-  (def pn17-pos ((pn i64)) -> i64 (fxand pn 4095))
+  (def pn17-pos ((pn i64)) -> i64 (fxand pn 1023))
   ;; Overflow flag field (`0` or `1`) of `pn17-pack`.
-  (def pn17-ovf ((pn i64)) -> i64 (fxand (fxshr pn 12) 1))
+  (def pn17-ovf ((pn i64)) -> i64 (fxand (fxshr pn 10) 1))
   ;; Sign flag field (`0` or `1`) of `pn17-pack`.
-  (def pn17-neg ((pn i64)) -> i64 (fxand (fxshr pn 13) 1))
-  ;; Four-digit fraction field of `pn17-pack`.
-  (def pn17-fv ((pn i64)) -> i64 (fxand (fxshr pn 14) 16383))
+  (def pn17-neg ((pn i64)) -> i64 (fxand (fxshr pn 11) 1))
+  ;; Five-digit fraction field of `pn17-pack`.
+  (def pn17-fv ((pn i64)) -> i64 (fxand (fxshr pn 12) 131071))
   ;; Integer-part field of `pn17-pack`.
-  (def pn17-iv ((pn i64)) -> i64 (fxshr pn 28))
+  (def pn17-iv ((pn i64)) -> i64 (fxshr pn 29))
 
   ;; Mirror: browser.web_v17/pk-pe (`pos:0..9 | ops:10..15 | dim:16 | (q16+2^35):17..53`).
   (def pe-pack ((q16 i64) (dim i64) (ops i64) (pos i64)) -> i64

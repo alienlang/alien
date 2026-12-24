@@ -55,13 +55,13 @@
   (def- filter-attrs-loop ((pairs (list (pair str str))) (tname str) (acc (map str str)) (ls (vec (list str))))
       -> (pair (map str str) (vec (list str)))
     (if (null pairs) (cons acc ls)
-      (let* ((kv (car pairs)) (k (fast-downcase (car kv))) (v (cdr kv)))
+      (let* ((kv (lim/lim-ka pairs)) (k (fast-downcase (lim/lim-ka kv))) (v (lim/lim-kd kv)))
         (cond
           ((and (fx>= (len k) 2) (fx= (lim/lim-b-at k 0) 111) (fx= (lim/lim-b-at k 1) 110))
-           (filter-attrs-loop (cdr pairs) tname acc (ls-add ls 2 (cat "blocked:attr:" k))))
+           (filter-attrs-loop (lim/lim-kd pairs) tname acc (ls-add ls 2 (cat "blocked:attr:" k))))
           ((and (lim/lim-se? tname "a") (lim/lim-se? k "ping"))
-           (filter-attrs-loop (cdr pairs) tname acc (ls-add ls 2 "blocked:<a ping>")))
-          (t (filter-attrs-loop (cdr pairs) tname (lp-ps acc k v) (if (url-attr? k) (ls-add ls 3 v) ls)))))))
+           (filter-attrs-loop (lim/lim-kd pairs) tname acc (ls-add ls 2 "blocked:<a ping>")))
+          (t (filter-attrs-loop (lim/lim-kd pairs) tname (lp-ps acc k v) (if (url-attr? k) (ls-add ls 3 v) ls)))))))
   ;; True when a <script type="..."> attribute denotes executable JavaScript (empty/absent or standard JS MIME).
   (def- script-is-js-type? ((ty0 str)) -> bool
     (let ((ty (fast-downcase (trim-ascii ty0))))
@@ -83,7 +83,7 @@
   ;; Pop one finished element frame back into its parent accumulator.
   (def- walk-pop-frame ((fr WalkFrame) (acc WalkAcc)) -> WalkAcc
     (make-walkacc
-      (cons (make-legacynode (walkframe-tname fr) (walkframe-attrs fr) "" (reverse (walkacc-nodes acc)) (walkframe-nid fr))
+      (cons (make-legacynode (walkframe-tname fr) (walkframe-attrs fr) "" (lim/lim-rv (walkacc-nodes acc)) (walkframe-nid fr))
         (walkframe-parent-nodes fr))
       (walkacc-cnt acc) (walkacc-ls acc) (walkacc-title acc)))
   ;; Handle a leaf element for `walk-h5-iter` (`tk`: `1=style, 2=script, 3=title, 4=meta`).
@@ -113,10 +113,10 @@
         ((and (not forg) over-n) (res/Err "ERR_LIMIT: HTML node count exceeds max_nodes"))
         ((or over-d over-n (null kids))
          (if (null frames) (res/Ok acc)
-           (let ((fr (car frames)))
-             (walk-h5-iter doc (walkframe-rest-kids fr) (fx- depth 1) lims forg empty-m (walk-pop-frame fr acc) (cdr frames)))))
+           (let ((fr (lim/lim-ka frames)))
+             (walk-h5-iter doc (walkframe-rest-kids fr) (fx- depth 1) lims forg empty-m (walk-pop-frame fr acc) (lim/lim-kd frames)))))
         (t
-         (let* ((nid (car kids)) (kind (h5/html-node-kind doc nid)) (rst (cdr kids)))
+         (let* ((nid (lim/lim-ka kids)) (kind (h5/html-node-kind doc nid)) (rst (lim/lim-kd kids)))
            (cond
              ((eq kind 'text)
               (let ((txt (h5/html-text doc nid)))
@@ -128,9 +128,9 @@
                      (tk (lim/tbl-u8 ";style=01;script=02;title=03;meta=04;" tname))
                      (raw-attrs (h5/html-attrs doc nid)) (has-a (not (null raw-attrs))) (ls0 (walkacc-ls acc))
                      (fa (if has-a (filter-attrs-loop raw-attrs tname empty-m ls0) (cons empty-m ls0)))
-                     (attrs (car fa))
+                     (attrs (lim/lim-ka fa))
                      (is-mr (and has-a (fx= tk 4) (lim/lim-se? (fast-downcase (trim-ascii (lp-gs attrs "http-equiv"))) "refresh")))
-                     (ls2 (if is-mr (ls-add (cdr fa) 2 "blocked:<meta http-equiv=refresh>") (cdr fa)))
+                     (ls2 (if is-mr (ls-add (lim/lim-kd fa) 2 "blocked:<meta http-equiv=refresh>") (lim/lim-kd fa)))
                      (sub-kids (if (or is-mr (and (fx>= tk 1) (fx<= tk 3))
                                        (and forg (forgiving-skip-subtree? tname)) (void-tag? tname))
                                  nil (h5/html-children doc nid))))
@@ -144,8 +144,8 @@
   ;; Construct `LegacyDoc` from finished `WalkAcc` and raw `HtmlDoc`.
   (def- finish-walk ((hdoc h5/HtmlDoc) (doc-id i64) (empty-m (map str str)) (acc WalkAcc)) -> LegacyDoc
     (let ((ls (walkacc-ls acc)))
-      (make-legacydoc (walkacc-title acc) (make-legacynode "document" empty-m "" (reverse (walkacc-nodes acc)) doc-id)
-        (reverse (ls-at ls 0)) (reverse (ls-at ls 1)) (reverse (ls-at ls 2)) (reverse (ls-at ls 3)) hdoc)))
+      (make-legacydoc (walkacc-title acc) (make-legacynode "document" empty-m "" (lim/lim-rv (walkacc-nodes acc)) doc-id)
+        (lim/lim-rv (ls-at ls 0)) (lim/lim-rv (ls-at ls 1)) (lim/lim-rv (ls-at ls 2)) (lim/lim-rv (ls-at ls 3)) hdoc)))
   ;; Walk children of an html5 node with depth and node-count caps (iterative O(1) stack for `--wasm-no-tail-call`).
   (def- walk-h5-children ((doc h5/HtmlDoc) (kids (list i64)) (depth i64) (lims lim/BrowserLimits) (forg bool)
                           (empty-m (map str str)))
@@ -542,13 +542,13 @@
                    (cx (vec max-d max-n empty-m (fx< (fp-find-char raw 0 n 38) 0)))
                    (r (fp-parse-iter cx raw i1 n "" 0 1 nil 0 nil "" nil nil "" empty-m)))
               (if (and (fpres-ok r) (fx= (len (fpres-nodes r)) 1))
-                (let* ((hnd (car (fpres-nodes r)))
+                (let* ((hnd (lim/lim-ka (fpres-nodes r)))
                        (hkids (legacynode-children hnd)))
                   (if (and (fx= (len hkids) 2)
-                           (lim/lim-se? (legacynode-tag (car hkids)) "head")
-                           (lim/lim-se? (legacynode-tag (car (cdr hkids))) "body"))
+                           (lim/lim-se? (legacynode-tag (lim/lim-ka hkids)) "head")
+                           (lim/lim-se? (legacynode-tag (lim/lim-ka (lim/lim-kd hkids))) "body"))
                     (let ((root (make-legacynode "document" empty-m "" (fpres-nodes r) 0)))
-                      (make-legacydoc (fpres-title r) root (reverse (fpres-styles r)) nil nil (reverse (fpres-ext r)) nil))
+                      (make-legacydoc (fpres-title r) root (lim/lim-rv (fpres-styles r)) nil nil (lim/lim-rv (fpres-ext r)) nil))
                     nil))
                 nil)))))))
   ;; Parse legacy HTML via fast-path (clean HTML5 >= 1024 B) with automatic instant fallback to full WHATWG html5 parser.
@@ -697,21 +697,21 @@
       did (legacynode-children nd) nil))
   ;; O(1)-stack iterative pre-order dom-id >= 1 normalizer (exact 1:1 numbering with recursive pre-order).
   (def- assign-uniq-loop ((stk (list UniqFrame)) (nxt i64)) -> LegacyNode
-    (let* ((fr (car stk))
-           (rst (cdr stk))
+    (let* ((fr (lim/lim-ka stk))
+           (rst (lim/lim-kd stk))
            (rem (uniqframe-rem fr)))
       (if (null rem)
         (let ((built (make-legacynode (uniqframe-tag fr) (uniqframe-attrs fr) (uniqframe-text fr)
-                       (reverse (uniqframe-rev-kids fr)) (uniqframe-did fr))))
+                       (lim/lim-rv (uniqframe-rev-kids fr)) (uniqframe-did fr))))
           (if (null rst)
             built
-            (let* ((pfr (car rst))
+            (let* ((pfr (lim/lim-ka rst))
                    (pfr1 (make-uniqframe (uniqframe-tag pfr) (uniqframe-attrs pfr) (uniqframe-text pfr)
                            (uniqframe-did pfr) (uniqframe-rem pfr) (cons built (uniqframe-rev-kids pfr)))))
-              (assign-uniq-loop (cons pfr1 (cdr rst)) nxt))))
-        (let* ((c (car rem))
+              (assign-uniq-loop (cons pfr1 (lim/lim-kd rst)) nxt))))
+        (let* ((c (lim/lim-ka rem))
                (fr1 (make-uniqframe (uniqframe-tag fr) (uniqframe-attrs fr) (uniqframe-text fr)
-                      (uniqframe-did fr) (cdr rem) (uniqframe-rev-kids fr))))
+                      (uniqframe-did fr) (lim/lim-kd rem) (uniqframe-rev-kids fr))))
           (assign-uniq-loop (cons (make-uniq-frame c nxt) (cons fr1 rst)) (fx+ nxt 1))))))
   ;; Assign unique positive pre-order dom-id >= 1 to every node in a LegacyNode tree (O(1) call stack).
   (def normalize-legacy-dom-ids ((root LegacyNode)) -> LegacyNode

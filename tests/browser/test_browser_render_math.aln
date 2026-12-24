@@ -195,7 +195,7 @@
            (if (fx< sc 0)
              (scan-ref-go s (fx+ i 1) n (rm/num-iv-next iv d ovf) 0 -1 (rm/num-ovf-next iv d ovf) neg)
              (scan-ref-go s (fx+ i 1) n iv (rm/num-fv-next fv d sc) (rm/num-sc-next sc) ovf neg))))
-        ((and (fx< sc 0) (fx= b 46)) (scan-ref-go s (fx+ i 1) n iv 0 1000 ovf neg))
+        ((and (fx< sc 0) (fx= b 46)) (scan-ref-go s (fx+ i 1) n iv 0 10000 ovf neg))
         (t (rm/pn17-pack iv fv neg ovf i))))))
 
 ;; Compute expected Q16 pixel value for a decimal `px` literal using `scan-ref-go` and `pe-pack`/`pe-*` kernels.
@@ -203,7 +203,7 @@
   (let* ((n (len lit)) (neg (and (fx> n 0) (fx= (byte lit 0) 45))) (i0 (if neg 1 0))
          (pn (scan-ref-go lit i0 n 0 0 -1 nil neg))
          (iv (rm/pn17-iv pn)) (fv (rm/pn17-fv pn))
-         (mag (fx+ (fx* iv 65536) (fx/ (fx* fv 65536) 10000)))
+         (mag (fx+ (fx* iv 65536) (fx/ (fx+ (fx* fv 65536) 50000) 100000)))
          (q16 (if (fx= (rm/pn17-neg pn) 1) (fx- 0 mag) mag)))
     (rm/pe-q16 (rm/pe-pack q16 1 0 (rm/pn17-pos pn)))))
 
@@ -276,6 +276,14 @@
       (rm/num-ovf-next 100000000 1 nil)
       (fx= (rm/num-iv-next 100000000 1 nil) 1000000000)
       (rm/num-ovf-next 100000001 0 nil)
+      ;; 5-digit fractional precision + nearest-Q16 decimal calc() / Q-unit rounding
+      (fx= (w17/v17-eval-css-len-px "calc(100px * 0.1)" 800 600 800 16 16 nil -65536 65536) 10)
+      (fx= (w17/v17-eval-css-len-px "calc(0.1px * 10)" 800 600 800 16 16 nil -65536 65536) 1)
+      (fx= (w17/v17-eval-css-len-px "105.83334Q" 800 600 800 16 16 nil -65536 65536) 100)
+      (fx= (w17/v17-eval-css-len-px "105.83333q" 800 600 800 16 16 nil -65536 65536) 100)
+      (fx= (w17/v17-eval-css-len-px "calc(-100px * 0.1)" 800 600 800 16 16 nil -65536 65536) -10)
+      (fx= (w17/v17-eval-css-len-px "calc(-0.1px * 10)" 800 600 800 16 16 nil -65536 65536) -1)
+      (fx= (w17/v17-eval-css-len-px "-105.83334Q" 800 600 800 16 16 nil -65536 65536) -100)
       (fx= (css-px "536870911px") 65536)
       (fx= (css-px "536870912px") 65536)
       (fx= (css-px "1000000000px") 65536)
@@ -629,9 +637,9 @@
 
 ;; Run every differential check and print the PASS line.
 (def main () -> i64 !io
-  (let* ((p0 (check (and (pn17-ok? 1000000000 9999 t t 4095) (pn17-ok? 536870912 0 nil nil 1) (pn17-ok? 0 16383 t nil 1)) "pn17-pack-roundtrip" 0))
+  (let* ((p0 (check (and (pn17-ok? 1000000000 99999 t t 1023) (pn17-ok? 536870912 0 nil nil 1) (pn17-ok? 0 131071 t nil 1)) "pn17-pack-roundtrip" 0))
          (p1 (check (and (pe-ok? 34359738368 1 63 1023) (pe-ok? -34359738368 0 0 0) (pe-ok? -1 1 32 512)) "pe-pack-roundtrip" p0))
-         (p2 (check (fx= (rm/pn17-pack 0 16384 nil nil 7) (rm/pn17-pack 1 0 nil nil 7)) "pn17-five-digit-fraction-collides" p1))
+         (p2 (check (and (pn17-ok? 0 99999 nil nil 7) (fx= (rm/pn17-pack 0 131072 nil nil 7) (rm/pn17-pack 1 0 nil nil 7))) "pn17-five-digit-fraction-no-collision" p1))
          (p3 (check (web-v17-parity-ok?) "web-v17-css-math-production-parity" p2))
          (p4 (check (q4-parity-ok?) "q4-end-production-parity" p3))
          (p5 (check (fx= (div-diff -300 66000 0) 0) "div255-production-parity" p4))
