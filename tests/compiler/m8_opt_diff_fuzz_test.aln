@@ -454,8 +454,8 @@
         "src/be/wasm/xa_be_wasm_vec.aln" "src/be/wasm/xa_be_wasm_vec_b.aln"
         "tools/ir_verify/xa_irv_a64_csp.aln" "tools/ir_verify/xa_irv_a64_csp_b.aln"
         "tools/ir_verify/xa_irv_a64_frame.aln" "tools/ir_verify/xa_irv_a64_frame_b.aln"
-        "tools/ir_verify/xa_irv_tests_a64.aln" "tools/ir_verify/xa_irv_tests_a64_b.aln"
-        "tools/ir_verify/xa_irv_tests_neg_b.aln" "tools/ir_verify/xa_irv_tests_neg_c.aln"
+        "tests/ir_verify/xa_irv_tests_a64.aln" "tests/ir_verify/xa_irv_tests_a64_b.aln"
+        "tests/ir_verify/xa_irv_tests_neg_b.aln" "tests/ir_verify/xa_irv_tests_neg_c.aln"
         "tools/xao_linker/xa_xao_interfaces.aln" "tools/xao_linker/xa_xao_interfaces_b.aln"
         "tools/xao_linker/xa_xao_build.aln" "tools/xao_linker/xa_xao_build_b.aln"
         "tools/alien_cli/xa_cli_compile.aln" "tools/alien_cli/xa_cli_compile_b.aln"))

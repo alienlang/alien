@@ -1,5 +1,5 @@
 ;;; tests/ir_verify/xa_irv_tests_a64_hof.aln -- AArch64 HOF, xa_try, FP-Bank, and CFG sclo Self-Test Fixtures
-;;; Concatenated right after tools/ir_verify/xa_irv_tests_leaf.aln in Makefile IR_VERIFY_MODULES.
+;;; Concatenated right after tests/ir_verify/xa_irv_tests_leaf.aln in Makefile IR_VERIFY_MODULES.
 
 ;; Build indirect multi-value `x1` high-lane pin (`sink-p`: nil emits a sink-free control): an address-taken closure
 ;; publishes a tag-5 static in `x1` (with clean `x0 = 7`, so `clo-gen` bit 41 is 0) and the caller receives `x1` via
