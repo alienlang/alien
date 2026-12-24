@@ -34,7 +34,7 @@ const on=(t,f,ps)=>el.addEventListener(t,f,{passive:ps});
 if(b[PINCH]&&!el.amP){el.amP=1;on("touchmove",(e)=>this.touch(e,id),!1);on("wheel",(e)=>this.wheel(e,id),!1);}
 if(el.amG)return;el.amG=new Map();
 for(const p of "click,pointerdown:down,pointermove:move,pointerup:up,pointercancel:cancel,lostpointercapture:cancel,touchstart:touch,touchend:touch,touchcancel:touch,change,input".split(",")){const[t,f=t]=p.split(":");on(t,(e)=>this[f](e,id,el),!0);}
-for(const s of[0,1])on("composition"+(s?"start":"end"),(e)=>{if(!(el.amIme=s))this.input(e,id,el);},!0);
+for(const s of[0,1])on("composition"+(s?"start":"end"),(e)=>(el.amIme=s)||this.input(e,id,el),!0);
 }
 rec(kind,id,a){return{kind,target:id,handler:this.h.bound(id,kind),arg0:0,arg1:0,arg2:0,arg3:this.h.epoch(),arg4:0,aux:0,...a};}
 click(e,id){
@@ -49,7 +49,7 @@ if(prev&&this.now()-prev.at<=300&&dist(prev,p)<=24){const[x,y]=h.local(id,p.x,p.
 const ep=h.epoch();this.taps.set(id,{...p,at:this.now(),timer:this.t.setTimeout(()=>{this.taps.delete(id);tapH&&h.epoch()===ep&&h.bound(id,TAP)===tapH&&h.emitDirect(this.rec(TAP,id),null);},300)});
 }
 change(e,id,el){el.type==="checkbox"&&this.h.bound(id,TOGGLE)&&this.h.emitDirect(this.rec(TOGGLE,id,{arg1:+el.checked}),e);}
-input(e,id,el){if(el.amIme||e?.isComposing)return;el.amRev=(((el.amRev&~1)+2)>>>0)||2;if(this.h.bound(id,TEXT))this.h.emitDirect(this.rec(TEXT,id,{arg1:el.amRev,str:capUtf8(el.value||"")}),e);}
+input(e,id,el){el.amIme||e?.isComposing||!this.h.bound(id,TEXT)||(el.amRev=((el.amRev&~1)+2)>>>0||2,this.h.emitDirect(this.rec(TEXT,id,{arg1:el.amRev,str:el.amOk=capUtf8(el.value||"")}),e));}
 begin(id,kind,pts){
 if(this.sess.has(id))this.end(id,2);
 const h=this.h,s={kind,T:h.transform(id),inv:h.parentInv(id),p0:pts[0],last:{...pts[0],at:this.now()},v:[0,0],d:[0,0]};
