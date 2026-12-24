@@ -17,6 +17,7 @@
         (cons "emu-aln" (list "tests/ml_mobile/rt_msl_cpu_emu.aln"))
         (cons "ftz-aln" (list "tests/ml_mobile/rt_msl_ftz_emu.aln"))
         (cons "mxcsr-aln" (list "tests/ml_mobile/rt_msl_mxcsr_smoke.aln"))
+        (cons "open-native" (list "lib/ml_mobile/open_native.aln"))
         (cons "metal-native" (list "lib/ml_mobile/metal_native.aln"))))
 
 ;; Lookup single input file by group name.
@@ -165,7 +166,9 @@
          (b (if (and (car co) (fx= (at mfs3 0) 0))
               (sh/exec-cmd (cons cxx (append (list "-std=c++17" "-O2" "-DAMPK_EMU_DUMP" "-Wall" "-Wextra"
                                                    "-Werror" "-Iext/ml_mobile" (input-of "emu") mobj m3obj
-                                                   (tc/view-obj (tc/host-alien-target) dir))
+                                                   (tc/view-obj (tc/host-alien-target) dir)
+                                                   (tc/layout-obj (input-of "open-native")
+                                                                  (tc/host-alien-target) dir))
                                              (append (cdr co) (list "-o" dump-bin)))) "")
               (vec 1 "" (at mfs3 2)))))
     (if (not (fx= (at b 0) 0))

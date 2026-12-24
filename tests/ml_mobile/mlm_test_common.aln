@@ -12,7 +12,7 @@
           host-os-arch host-alien-target host-link-libs host-isa host-isa-feat host-dotprod host-i8mm native-tiers
           opt-list find-lld find-wasm-clang find-wasm-ld wasm-compile-objs build-open-native-pair
           build-metal-native-obj build-metal-e3-obj build-metal-apple-e3-obj open-native-objs
-          audit-freestanding-targets obj-symtab-hidden-ok-p find-llvm-bin view-obj
+          audit-freestanding-targets obj-symtab-hidden-ok-p find-llvm-bin view-obj layout-obj
           strip-index first-diff at-list compare-verdicts
           canary-run mutate-source mutant-outcome memory-cap
           check-header-constants wasm-mem-grow-count)
@@ -463,6 +463,14 @@
                                          "--file" "ext/ml_mobile/ampk_view_s.aln" "--quoted-def" "xa-mlm-view-src"
                                          "--out-obj" obj) flags) "")))
       (if (fx= (at r 0) 0) obj (error (cat "PLAN geometry " tgt ": " (at r 1) (at r 2))))))
+
+  ;; Standalone runtime links without open_native_fits.o need its portable layout leaf.
+  (def layout-obj ((src str) (tgt str) (dir str)) -> str !exec
+    (let* ((obj (cat dir "/layout-" tgt ".o"))
+           (r (sh/exec-cmd (list "build/alien" "--alien-s" "--hidden" "--verify-ir" "-Os" "--target" tgt
+                                 "--file" src "--quoted-def" "xa-mlm-layout-src"
+                                 "--out-obj" obj) "")))
+      (if (fx= (at r 0) 0) obj (error (cat "slab layout " tgt ": " (at r 1) (at r 2))))))
 
   ;; Return the built freestanding native object paths in archive order.
   (def open-native-objs ((dir str)) -> (list str)
