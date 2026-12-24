@@ -207,13 +207,6 @@ static inline int32_t am_u32_to_i32(uint32_t u) {
     return -(int32_t)(0xFFFFFFFFU - u) - 1;
 }
 
-/* Floor division for (possibly negative) numerators by positive d. */
-static inline int64_t am_floor_div(int64_t a, int64_t d) {
-    int64_t q = a / d;
-    if ((a % d != 0) && (a < 0)) q -= 1;
-    return q;
-}
-
 #ifdef __cplusplus
 }
 #endif

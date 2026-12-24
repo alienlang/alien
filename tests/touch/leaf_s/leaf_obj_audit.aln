@@ -6,7 +6,7 @@
 (module leaf_obj_audit
   (import sh :as sh)
   (import str :as s)
-  (export find-tool not= target-specs run-targets c-protos header-drift check-a64-regs)
+  (export find-tool not= need-absent outputs-written target-specs run-targets c-protos header-drift check-a64-regs)
 
   ;; Probe a host binary on PATH, then the conventional LLVM prefix.
   (def find-tool ((name str)) -> (? str) (!exec !fs-ro)
@@ -38,6 +38,18 @@
   ;; True iff string `x` occurs in `xs`.
   (def- includes ((x str) (xs (list str))) -> bool
     (and (not (null xs)) (or (equal x (car xs)) (includes x (cdr xs)))))
+
+  ;; Refuse pre-existing output paths, so a tool that exits 0 without writing can never hand back stale bytes.
+  (def need-absent ((paths (list str))) -> bool !fs-ro
+    (cond ((null paths) t)
+          ((sh/exists-p (car paths)) (error (cat "stale output path: " (car paths))))
+          (t (need-absent (cdr paths)))))
+
+  ;; True iff every path now names a non-empty file.
+  (def outputs-written ((paths (list str))) -> bool !fs-ro
+    (or (null paths)
+        (let ((n (sh/file-size (car paths))))
+          (and (not (null n)) (> n 0) (outputs-written (cdr paths))))))
 
   ;; Integer inequality (regular Alien has no `!=`).
   (def not= ((a i64) (b i64)) -> bool (not (= a b)))
@@ -175,12 +187,13 @@
            (obj (sh/path-join wd (cat (at job 1) "_" tgt ".o")))
            (hdr (sh/path-join wd (cat (at job 1) "_" tgt ".h")))
            (vir (if (= fmt 2) nil (list "--verify-ir")))
+           (_ (need-absent (list obj hdr)))
            (r (sh/exec-cmd (append (list alien "--alien-s" "--hidden" "--target" tgt)
                                    (append (append (at job 3) (at sp 1))
                                            (append vir (list "--emit-header" hdr "--file" src "--out-obj" obj))))
                            "")))
-      (if (not= (at r 0) 0)
-        (progn (print-err (cat "[FAIL] alien-s compile " tgt ":\n" (at r 2))) -1)
+      (if (or (not= (at r 0) 0) (not (outputs-written (list obj hdr))))
+        (progn (print-err (cat "[FAIL] alien-s compile (status or missing output) " tgt ":\n" (at r 2))) -1)
         (let* ((bs (read-file obj))
                (a (cond ((= fmt 0) (audit-elf lf bs (at sp 3)))
                         ((= fmt 1) (audit-macho lf bs))

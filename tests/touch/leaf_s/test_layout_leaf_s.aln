@@ -22,7 +22,7 @@
 ;; Exact C11 copy of the replaced am_layout.c kernels (the oracle). `stage` is the exit code of the running check.
 (def- drv-ref () -> str
   (cat
-    "#include <stddef.h>\n#include <stdint.h>\n#include \"layout.h\"\n"
+    "#include <stdbool.h>\n#include <stddef.h>\n#include <stdint.h>\n#include \"layout.h\"\n"
     "static volatile int stage = 255;\n"
     "static int64_t ref_sat_add(int64_t a, int64_t b) {\n"
     "  if (b > 0 && a > INT64_MAX - b) return INT64_MAX;\n"
@@ -250,16 +250,253 @@
     "    AT(201, place_same(sizes, n, avail, gap, (uint8_t)(k % 7), (uint8_t)((k / 7) % 3)));\n"
     "  }\n"
     "  return 0;\n}\n"
+    (drv-resolve-corpus)
     "int run(void) {\n"
     "  int rc = guards();\n"
     "  if (rc == 0) rc = goldens();\n"
     "  if (rc == 0) rc = rows();\n"
     "  if (rc == 0) rc = corpora();\n"
+    "  if (rc == 0) rc = resolve_guards();\n"
+    "  if (rc == 0) rc = resolve_corpus();\n"
     "  return rc;\n}\n"))
+
+;; C11 reference arithmetic from the previous flex resolver.
+(def- drv-resolve-helpers () -> str
+  (cat
+    "typedef struct { int64_t base, min, max; int32_t grow, shrink; } FlexRef;\n"
+    "static uint64_t ref_abs(int64_t v) { return v < 0 ? (uint64_t)(-(v + 1)) + 1U : (uint64_t)v; }\n"
+    "static int64_t ref_clamp(int64_t v, int64_t lo, int64_t hi) { return v < lo ? lo : (v > hi ? hi : v); }\n"
+    "static uint64_t ref_muldiv(uint64_t a, uint64_t b, uint64_t d) {\n"
+    "    uint64_t a_lo = a & 0xFFFFFFFFULL, a_hi = a >> 32;\n"
+    "    uint64_t b_lo = b & 0xFFFFFFFFULL, b_hi = b >> 32;\n"
+    "    uint64_t p0 = a_lo * b_lo, p1 = a_lo * b_hi, p2 = a_hi * b_lo, p3 = a_hi * b_hi;\n"
+    "    uint64_t mid = (p0 >> 32) + (p1 & 0xFFFFFFFFULL) + (p2 & 0xFFFFFFFFULL);\n"
+    "    uint64_t lo = (p0 & 0xFFFFFFFFULL) | (mid << 32);\n"
+    "    uint64_t hi = p3 + (p1 >> 32) + (p2 >> 32) + (mid >> 32);\n"
+    "    if (hi == 0) return lo / d;\n"
+    "    uint64_t q = 0, rem = hi % d;\n"
+    "    for (int i = 63; i >= 0; --i) {\n"
+    "        uint64_t bit = (lo >> (unsigned)i) & 1ULL;\n"
+    "        bool carry = (rem >> 63) != 0;\n"
+    "        rem = (rem << 1) | bit;\n"
+    "        if (carry || rem >= d) { rem -= d; q |= (1ULL << (unsigned)i); }\n"
+    "    }\n"
+    "    return q;\n"
+    "}\n"))
+
+;; Original C11 flex resolver, embedded so shallow checkouts need no Git history.
+(def- drv-resolve-oracle () -> str
+  (cat
+    "#define FX_FROZEN 0x01U\n"
+    "#define FX_E      0x02U\n"
+    "\n"
+    "static int64_t fx_clamp(const FlexRef *it, int64_t v) {\n"
+    "    return ref_clamp(v, it->min, it->max < it->min ? it->min : it->max);\n"
+    "}\n"
+    "\n"
+    "static int fx_charge(int64_t *work, int64_t units) {\n"
+    "    if (work == NULL) return 0;\n"
+    "    if (*work < units) { *work = 0; return -5; }\n"
+    "    *work -= units;\n"
+    "    return 0;\n"
+    "}\n"
+    "\n"
+    "static int64_t fx_add_u64_sat(int64_t a, uint64_t d) {\n"
+    "    uint64_t room = (uint64_t)INT64_MAX - (uint64_t)a;\n"
+    "    return (d >= room) ? INT64_MAX : (int64_t)((uint64_t)a + d);\n"
+    "}\n"
+    "\n"
+    "static int64_t fx_sub_u64_sat(int64_t a, uint64_t d) {\n"
+    "    uint64_t room = (uint64_t)a - (uint64_t)INT64_MIN;\n"
+    "    return (d >= room) ? INT64_MIN : (int64_t)((uint64_t)a - d);\n"
+    "}\n"
+    "\n"
+    "static uint64_t fx_weight(const FlexRef *it, bool positive) {\n"
+    "    if (positive) return (it->grow > 0) ? (uint64_t)it->grow : 0ULL;\n"
+    "    if (it->shrink <= 0 || it->base <= 0) return 0ULL;\n"
+    "    /* Portable 32-bit limb saturating multiply (avoids __multi3 on freestanding wasm32). */\n"
+    "    uint64_t sh = (uint64_t)(uint32_t)it->shrink, base = (uint64_t)it->base;\n"
+    "    uint64_t hi = (base >> 32) * sh;\n"
+    "    if (hi > 0xFFFFFFFFULL) return UINT64_MAX;\n"
+    "    uint64_t lo = (base & 0xFFFFFFFFULL) * sh, hi_s = hi << 32;\n"
+    "    return (lo > UINT64_MAX - hi_s) ? UINT64_MAX : (hi_s + lo);\n"
+    "}\n"
+    "\n"
+    "static int64_t fx_target(const FlexRef *it, bool positive, uint64_t mag, uint64_t sum_w) {\n"
+    "    uint64_t delta = ref_muldiv(mag, fx_weight(it, positive), sum_w);\n"
+    "    return positive ? fx_add_u64_sat(it->base, delta) : fx_sub_u64_sat(it->base, delta);\n"
+    "}\n"
+    "\n"
+    "int ref_resolve(const FlexRef *items, uint32_t n, int64_t inner, int64_t total_gaps,\n"
+    "                    int64_t *sizes, uint8_t *fl, uint32_t *unfrozen, int64_t *work) {\n"
+    "    if (n == 0U) return 0;\n"
+    "    if (items == NULL || sizes == NULL || fl == NULL || unfrozen == NULL) return -1;\n"
+    "    if (fx_charge(work, (int64_t)n) != 0) return -5;\n"
+    "    int64_t hyp = 0;\n"
+    "    for (uint32_t i = 0; i < n; ++i) {\n"
+    "        fl[i] = 0;\n"
+    "        sizes[i] = fx_clamp(&items[i], items[i].base);\n"
+    "        hyp = ref_sat_add(hyp, sizes[i]);\n"
+    "    }\n"
+    "    int64_t free0 = ref_sat_sub(ref_sat_sub(inner, hyp), total_gaps);\n"
+    "    uint32_t un = 0;\n"
+    "    for (uint32_t i = 0; i < n; ++i) {\n"
+    "        const FlexRef *it = &items[i];\n"
+    "        int64_t mx = it->max < it->min ? it->min : it->max;\n"
+    "        if (free0 == 0 || (free0 > 0 && it->grow <= 0) || (free0 < 0 && it->shrink <= 0) || it->min == mx)\n"
+    "            fl[i] = FX_FROZEN;\n"
+    "        else\n"
+    "            unfrozen[un++] = i;\n"
+    "    }\n"
+    "    bool have_e = false;\n"
+    "    for (uint32_t iter = 0; iter < n && un > 0U; ++iter) {\n"
+    "        if (fx_charge(work, (int64_t)un) != 0) return -5;\n"
+    "        int64_t rem = ref_sat_sub(inner, total_gaps);\n"
+    "        for (uint32_t i = 0; i < n; ++i)\n"
+    "            if ((fl[i] & FX_FROZEN) != 0U) rem = ref_sat_sub(rem, sizes[i]);\n"
+    "        for (uint32_t k = 0; k < un; ++k) rem = ref_sat_sub(rem, items[unfrozen[k]].base);\n"
+    "        bool positive = rem > 0;\n"
+    "        uint64_t sum_w = 0;\n"
+    "        if (rem != 0) {\n"
+    "            for (uint32_t k = 0; k < un; ++k) {\n"
+    "                uint64_t wi = fx_weight(&items[unfrozen[k]], positive);\n"
+    "                sum_w = (wi > UINT64_MAX - sum_w) ? UINT64_MAX : (sum_w + wi);\n"
+    "            }\n"
+    "        }\n"
+    "        if (rem == 0 || sum_w == 0ULL) {\n"
+    "            for (uint32_t k = 0; k < un; ++k) {\n"
+    "                uint32_t i = unfrozen[k];\n"
+    "                sizes[i] = fx_clamp(&items[i], items[i].base);\n"
+    "                fl[i] = FX_FROZEN;\n"
+    "            }\n"
+    "            un = 0;\n"
+    "            break;\n"
+    "        }\n"
+    "        uint64_t mag = ref_abs(rem);\n"
+    "        int64_t viol = 0;\n"
+    "        for (uint32_t k = 0; k < un; ++k) {\n"
+    "            uint32_t i = unfrozen[k];\n"
+    "            int64_t target = fx_target(&items[i], positive, mag, sum_w);\n"
+    "            sizes[i] = fx_clamp(&items[i], target);\n"
+    "            viol = ref_sat_add(viol, ref_sat_sub(sizes[i], target));\n"
+    "        }\n"
+    "        if (viol == 0) {\n"
+    "            for (uint32_t k = 0; k < un; ++k) {\n"
+    "                uint32_t i = unfrozen[k];\n"
+    "                const FlexRef *it = &items[i];\n"
+    "                int64_t mx = it->max < it->min ? it->min : it->max;\n"
+    "                bool slack = positive ? (sizes[i] < mx) : (sizes[i] > it->min);\n"
+    "                fl[i] = (uint8_t)(FX_FROZEN | (slack ? FX_E : 0U));\n"
+    "                if (slack) have_e = true;\n"
+    "            }\n"
+    "            un = 0;\n"
+    "            break;\n"
+    "        }\n"
+    "        uint32_t keep = 0;\n"
+    "        for (uint32_t k = 0; k < un; ++k) {\n"
+    "            uint32_t i = unfrozen[k];\n"
+    "            int64_t target = fx_target(&items[i], positive, mag, sum_w);\n"
+    "            if ((viol > 0) ? (sizes[i] > target) : (sizes[i] < target)) fl[i] = FX_FROZEN;\n"
+    "            else unfrozen[keep++] = i;\n"
+    "        }\n"
+    "        un = keep;\n"
+    "    }\n"
+    "    for (uint32_t k = 0; k < un; ++k) {\n"
+    "        uint32_t i = unfrozen[k];\n"
+    "        sizes[i] = fx_clamp(&items[i], items[i].base);\n"
+    "        fl[i] = FX_FROZEN;\n"
+    "    }\n"
+    "    if (have_e) {\n"
+    "        int64_t rem = ref_sat_sub(inner, total_gaps);\n"
+    "        for (uint32_t i = 0; i < n; ++i) rem = ref_sat_sub(rem, sizes[i]);\n"
+    "        while (rem != 0) {\n"
+    "            if (fx_charge(work, (int64_t)n) != 0) return -5;\n"
+    "            bool progress = false;\n"
+    "            for (uint32_t i = 0; i < n && rem != 0; ++i) {\n"
+    "                if ((fl[i] & FX_E) == 0U) continue;\n"
+    "                const FlexRef *it = &items[i];\n"
+    "                int64_t mx = it->max < it->min ? it->min : it->max;\n"
+    "                if (rem > 0 && sizes[i] < mx) {\n"
+    "                    sizes[i] = ref_sat_add(sizes[i], 1); rem -= 1; progress = true;\n"
+    "                }\n"
+    "                else if (rem < 0 && sizes[i] > it->min) {\n"
+    "                    sizes[i] = ref_sat_sub(sizes[i], 1); rem += 1; progress = true;\n"
+    "                }\n"
+    "            }\n"
+    "            if (!progress) break;\n"
+    "        }\n"
+    "    }\n"
+    "    return 0;\n"
+    "}\n"))
+
+;; Compare all scratch words, canaries, return code, and remaining fuel.
+(def- drv-resolve-checks () -> str
+  (cat
+    "static int64_t resolve_leaf(const FlexRef *items, int64_t n, int64_t inner, int64_t gaps,\n"
+    "                            int64_t *sizes, uint8_t *flags, uint32_t *un, int64_t *work) {\n"
+    "  return am_layout_s_flex_resolve((const int64_t *)(const void *)items, n, inner, gaps, sizes, flags, un, work);\n"
+    "}\n"
+    "static int resolve_same(const FlexRef *items, uint32_t n, int64_t inner, int64_t gaps,\n"
+    "                        int64_t fuel, bool unmetered) {\n"
+    "  int64_t a[COUNT + 2], b[COUNT + 2], wf = fuel, af = fuel;\n"
+    "  uint8_t f[COUNT + 2], g[COUNT + 2];\n"
+    "  uint32_t u[COUNT + 2], v[COUNT + 2];\n"
+    "  for (int i = 0; i < COUNT + 2; ++i) { a[i] = b[i] = -372; f[i] = g[i] = 175; u[i] = v[i] = 8213; }\n"
+    "  int ref = ref_resolve(items, n, inner, gaps, a + 1, f + 1, u + 1, unmetered ? NULL : &wf);\n"
+    "  int64_t got = resolve_leaf(items, n, inner, gaps, b + 1, g + 1, v + 1, unmetered ? NULL : &af);\n"
+    "  if (got != ref || wf != af) return 0;\n"
+    "  for (int i = 0; i < COUNT + 2; ++i) if (a[i] != b[i] || f[i] != g[i] || u[i] != v[i]) return 0;\n"
+    "  return 1;\n"
+    "}\n"
+    "static int resolve_guards(void) {\n"
+    "  FlexRef it = {2, 0, 10, 1, 1};\n"
+    "  int64_t b = 10, z = 54;\n"
+    "  uint8_t f = 91;\n"
+    "  uint32_t u = 73;\n"
+    "  AT(91, resolve_leaf(NULL, 0, 1, 0, NULL, NULL, NULL, &b) == 0 && b == 10);\n"
+    "  AT(92, resolve_leaf(&it, -1, 1, 0, &z, &f, &u, &b) == -1 && b == 10);\n"
+    "  AT(93, resolve_leaf(&it, INT64_C(0x100000000), 1, 0, &z, &f, &u, &b) == -1 && b == 10);\n"
+    "  AT(94, resolve_leaf(NULL, 1, 1, 0, &z, &f, &u, &b) == -1 && z == 54);\n"
+    "  AT(95, resolve_leaf(&it, 1, 1, 0, NULL, &f, &u, &b) == -1 && b == 10);\n"
+    "  AT(96, resolve_leaf(&it, 1, 1, 0, &z, NULL, &u, &b) == -1 && b == 10);\n"
+    "  AT(97, resolve_leaf(&it, 1, 1, 0, &z, &f, NULL, &b) == -1 && b == 10);\n"
+    "  AT(98, resolve_same(&it, 1, 6, 0, -1, false));\n"
+    "  AT(99, resolve_same(&it, 1, 6, 0, 1, false));\n"
+    "  return 0;\n"
+    "}\n"))
+
+;; Deterministic mixed normal and saturating integer cases (exit 202).
+(def- drv-resolve-corpus () -> str
+  (cat
+    "static int32_t factor(void) {\n"
+    "  const uint64_t v = draw();\n"
+    "  if (v % 8 == 0) return INT32_MIN;\n"
+    "  if (v % 8 == 1) return INT32_MAX;\n"
+    "  return (int32_t)((v >> 3) % 33) - 5;\n"
+    "}\n"
+    "static int resolve_corpus(void) {\n"
+    "  FlexRef it[COUNT];\n"
+    "  for (unsigned k = 0; k < 16000; ++k) {\n"
+    "    const uint32_t n = 1 + (uint32_t)(draw() % (COUNT - 1));\n"
+    "    const bool wide = k % 4 == 0;\n"
+    "    const int64_t inner = dimension(wide), gap = dimension(wide);\n"
+    "    for (uint32_t i = 0; i < n; ++i) {\n"
+    "      it[i].base = dimension(wide);\n"
+    "      it[i].min = dimension(wide);\n"
+    "      it[i].max = dimension(wide);\n"
+    "      it[i].grow = factor();\n"
+    "      it[i].shrink = (k & 1) ? INT32_MAX : factor();\n"
+    "    }\n"
+    "    // Cap wide-case rounding work. Some raw extreme inputs can require many scans.\n"
+    "    AT(202, resolve_same(it, n, inner, gap, (int64_t)(draw() % 120), !wide && k % 11 == 0));\n"
+    "  }\n"
+    "  return 0;\n"
+    "}\n"))
 
 ;; The freestanding-capable differential driver shared by native, AArch64 and Wasm32 legs.
 (def- driver () -> str
-  (cat (drv-ref) (drv-guards) (drv-diff) (drv-rows) (drv-corpus)))
+  (cat (drv-ref) (drv-guards) (drv-diff) (drv-rows) (drv-resolve-helpers)
+       (drv-resolve-oracle) (drv-resolve-checks) (drv-corpus)))
 
 ;; Native entry: a fault inside a check exits with that check's code, so crashing mutants stay exact-exit.
 (def- host-main () -> str
@@ -269,10 +506,27 @@
        "  signal(SIGSEGV, trap);\n  signal(SIGBUS, trap);\n  signal(SIGILL, trap);\n  signal(SIGFPE, trap);\n"
        "  return run();\n}\n"))
 
+;; Demand fresh non-empty outputs: an exit 0 that wrote nothing must never pass.
+(def- need-written ((paths (list str))) -> bool !fs-ro
+  (if (oa/outputs-written paths) t (error (cat "missing or empty output: " (s/join-nonempty paths " ")))))
+
+;; Create and return a private output subdirectory, so one leg can never read another leg's outputs.
+(def- subdir ((dir str) (name str)) -> str !fs
+  (let ((d (cat dir "/" name)))
+    (if (not (sh/mkdir-p d)) (error (cat "cannot create " d)))
+    d))
+
+;; The per-optimization-level output directory.
+(def- opt-dir ((dir str) (opt str)) -> str !fs
+  (subdir dir (if (equal opt "-O2") "o2" "os")))
+
 ;; Compile and verify the production leaf used by all C ABI checks.
-(def- compile-leaf ((src str) (target str) (opt str) (obj str) (hdr str)) -> str (!io !exec)
-  (need-run (list "build/alien" "--alien-s" "--target" target opt "--hidden" "--verify-ir"
-                  "--file" src "--out-obj" obj "--emit-header" hdr) 0))
+(def- compile-leaf ((src str) (target str) (opt str) (obj str) (hdr str)) -> str (!io !exec !fs-ro)
+  (oa/need-absent (list obj hdr))
+  (let ((out (need-run (list "build/alien" "--alien-s" "--target" target opt "--hidden" "--verify-ir"
+                             "--file" src "--out-obj" obj "--emit-header" hdr) 0)))
+    (need-written (list obj hdr))
+    out))
 
 ;; Strict C11 flags at optimization level `opt`.
 (def- c-flags ((cc str) (opt str)) -> (list str)
@@ -292,7 +546,8 @@
         (mu 42 "prod (bit-xor (sar gap 63) 0x7fffffffffffffff)" "prod 0x7fffffffffffffff")
         (mu 41 "prod (bit-xor (sar gap 63) 0x7fffffffffffffff)" "prod (sar gap 63)")
         (mu 40 "(= hi (sar prod 63))" "(= hi 0)")
-        (mu 1 "(if (= n 0) (return 0))" "(if (= n -1) (return 0))")
+        (mu 1 "(if (= n 0) (return 0))\n  (if (or (u> n 0xffffffff) (ptr-null? sizes)"
+              "(if (= n -1) (return 0))\n  (if (or (u> n 0xffffffff) (ptr-null? sizes)")
         (mu 4 "(or (u> n 0xffffffff) (ptr-null? sizes)" "(or (> n 0xffffffff) (ptr-null? sizes)")
         (mu 5 "(or (u> n 0xffffffff) (ptr-null? sizes)" "(or (u> n 0x1ffffffff) (ptr-null? sizes)")
         (mu 2 "(ptr-null? sizes) (ptr-null? out))" "(ptr-null? out) (ptr-null? out))")
@@ -333,45 +588,101 @@
         (mu 28 "(if (= align 5) (+ size (+ q bump)) size)" "size")
         (mu 28 "(+ size (+ step bump))" "(+ size step)")))
 
-;; Build each bad leaf, then demand the corresponding check's exact status.
+;; Mutate argument checks and work metering independently of the arithmetic cases.
+(def- resolve-guard-mutants () -> (list (tuple i64 str str))
+  (list (mu 91 "(if (= n 0) (return 0))\n  (if (or (u> n 0xffffffff) (ptr-null? items)"
+               "(if (= n -2) (return 0))\n  (if (or (u> n 0xffffffff) (ptr-null? items)")
+        (mu 92 "(u> n 0xffffffff) (ptr-null? items)" "(> n 0xffffffff) (ptr-null? items)")
+        (mu 93 "(u> n 0xffffffff) (ptr-null? items)" "(u> n 0x1ffffffff) (ptr-null? items)")
+        (mu 94 "(ptr-null? items) (ptr-null? sizes)" "(ptr-null? sizes) (ptr-null? sizes)")
+        (mu 95 "(ptr-null? items) (ptr-null? sizes)" "(ptr-null? items) (ptr-null? items)")
+        (mu 96 "(ptr-null? flags) (ptr-null? indices)" "(ptr-null? indices) (ptr-null? indices)")
+        (mu 97 "(ptr-null? flags) (ptr-null? indices)" "(ptr-null? flags) (ptr-null? flags)")
+        (mu 202 "(if (ptr-null? work) (return 0))" "(if (ptr-null? work) (return -5))")
+        (mu 98 "(ptr-put-i64! work 0 0) (return -5)" "(ptr-put-i64! work 0 -1) (return -5)")
+        (mu 99 "(if (< left units)" "(if (<= left units)")
+        (mu 99 "(ptr-put-i64! work 0 (- left units))" "(ptr-put-i64! work 0 left)")
+        (mu 99 "(call-leaf flex-charge work un)" "(call-leaf flex-charge work 0)")))
+
+;; Exercise saturation, weighting and exact wide division independently of the resolver's flag logic.
+(def- resolve-math-mutants () -> (list (tuple i64 str str))
+  (list (mu 202 "(bit-xor a b) (bit-xor a d)" "(bit-xor a b) (bit-xor b d)")
+        (mu 99 "(if (< v mx) v mx)" "(if (> v mx) v mx)")
+        (mu 202 "(if (> upper mn) upper mn)" "(if (> upper mn) upper v)")
+        (mu 202 "(if (> positive 0) (shl pair 32) pair)" "(if (> positive 0) pair (shl pair 32))")
+        (mu 202 "(if (<= factor 0) (return 0))" "(if (<= factor 0) (return 1))")
+        (mu 202 "(if (> positive 0) (return factor))" "(if (> positive 0) (return 1))")
+        (mu 202 "(if (<= base 0) (return 0))" "(if (<= base 0) (return 1))")
+        (mu 202 "(* base factor) -1" "(* base factor) (* base factor)")
+        (mu 202 "(if (= rem 0) (return (udiv bits sum)))" "(if (= rem 0) (return 0))")
+        (mu 202 "(q i64 0) (n i64 64)" "(q i64 0) (n i64 63)")
+        (mu 202 "(shr bits 63)" "(shr bits 62)")
+        (mu 202 "(or (!= carry 0) (u>= rem sum))" "(u>= rem sum)")
+        (mu 202 "0x7fffffffffffffff (+ base d)" "0x7fffffffffffffff (- base d)")
+        (mu 202 "(t (- base d))" "(t (+ base d))")))
+
+;; Probe frozen/surviving indices and the charged, source-order rounding pass.
+(def- resolve-state-mutants () -> (list (tuple i64 str str))
+  (list (mu 202 "(if (> viol 0) 4 8)" "(if (> viol 0) 8 4)")
+        (mu 202 "(slack i64 (bit-and f 2))" "(slack i64 (bit-and f 0))")
+        (mu 202 "(ptr-put-u32! indices result i)" "(ptr-put-u32! indices result k)")
+        (mu 202 "(bound i64 (if (> rem 0) 2 1))" "(bound i64 (if (> rem 0) 1 2))")
+        (mu 202 "(while (and (< i n) (!= rem 0))" "(while (and (< i (- n 1)) (!= rem 0))")
+        (mu 202 "(if (= (ptr-load-u8 flags i) 3)" "(if (= (ptr-load-u8 flags i) 1)")
+        (mu 202 "(set! rem (- rem d))" "(set! rem 0)")
+        (mu 202 "(if (= rem start) (return 0))" "(if (!= rem start) (return 0))")
+        (mu 202 "(if (u< s sum) -1 s)" "(if (< s sum) -1 s)")
+        (mu 202 "(if (= sum 0) (break))" "(if (= sum 0) (return 0))")
+        (mu 202 "(while (and (< iter n) (> un 0))" "(while (and (< iter 1) (> un 0))")
+        (mu 202 "(if (or (= free 0) (<= (call-leaf flex-factor" "(if (or (= free 1) (<= (call-leaf flex-factor")))
+
+;; Build each bad leaf at unique paths indexed by `done`, then demand the corresponding check's exact status.
+;; `dir` holds native.c and the production layout.h.
 (def- run-mutants ((cases (list (tuple i64 str str))) (cc str) (target str) (dir str) (src str) (done i64))
-  -> i64 (!io !exec !fs)
+  -> i64 (!io !exec !fs !fs-ro)
   (if (null cases) done
     (let* ((m (car cases)) (code (at m 0)) (old (at m 1))
-           (bad (cat dir "/mutant.aln")) (obj (cat dir "/mutant.o")) (bin (cat dir "/mutant")))
+           (stem (cat dir "/mutant-" (str done)))
+           (bad (cat stem ".aln")) (obj (cat stem ".o")) (hdr (cat stem ".h")) (bin (cat stem ".bin")))
       (if (not (= (len (s/split-str src old)) 2)) (error (cat "non-unique mutant anchor: " old)))
+      (oa/need-absent (list bad bin))
       (write-file bad (s/replace-all src old (at m 2)))
-      (compile-leaf bad target "-O2" obj (cat dir "/mutant.h"))
+      (compile-leaf bad target "-O2" obj hdr)
       (need-run (append (c-flags cc "-O1") (list (cat dir "/native.c") obj "-o" bin)) 0)
-      (need-run (list bin) code)
+      (need-written (list bin))
+      (let ((r (sh/exec-cmd (list bin) "")))
+        (if (not (= (at r 0) code))
+          (error (cat "layout mutant " old ": expected exit " (str code) ", got " (str (at r 0)) "\n" (at r 2)))))
       (run-mutants (cdr cases) cc target dir src (+ done 1)))))
 
 ;; One optimization level natively: production C link, differential run, ASan+UBSan and Valgrind.
 (def- native-opt ((dir str) (cc str) (target str) (opt str)) -> i64 (!io !fs !fs-ro !exec)
-  (let* ((c (cat dir "/native.c")) (obj (cat dir "/native" opt ".o")) (bin (cat dir "/native" opt))
-         (san (cat dir "/san" opt)) (hdr (cat dir "/layout.h")) (vg (oa/find-tool "valgrind")))
+  (let* ((od (opt-dir dir opt))
+         (c (cat od "/native.c")) (obj (cat od "/native.o")) (bin (cat od "/native"))
+         (san (cat od "/san")) (hdr (cat od "/layout.h")) (vg (oa/find-tool "valgrind")))
+    (write-file c (cat (driver) (host-main)))
     (compile-leaf (source) target opt obj hdr)
     (need-run (append (c-flags cc opt) (list "-include" hdr "-c" "ext/touch/core/am_layout.c"
-                                           "-o" (cat dir "/layout.o"))) 0)
+                                           "-o" (cat od "/layout.o"))) 0)
     (need-run (append (c-flags cc opt) (list c obj "-o" bin)) 0)
     (need-run (list bin) 0)
     (need-run (append (c-flags cc opt) (list "-g" "-fsanitize=address,undefined" "-fno-sanitize-recover=all"
                                            c obj "-o" san)) 0)
     (need-run (list san) 0)
-    (print (cat "[PASS] layout leaf native " opt " + ASan/UBSan: guards, rows and 24,000 oracle cases"))
+    (print (cat "[PASS] layout leaf native " opt " + ASan/UBSan: guards, rows and 40,000 oracle cases"))
     (if vg
-      (progn (need-run (list vg "--quiet" "--error-exitcode=97" (cat "--log-file=" dir "/valgrind.log") bin) 0)
+      (progn (need-run (list vg "--quiet" "--error-exitcode=97" (cat "--log-file=" od "/valgrind.log") bin) 0)
              (print (cat "[PASS] layout leaf Valgrind " opt)))
       (print "[SKIP] layout leaf Valgrind: valgrind not found"))
     0))
 
 ;; Check x86-64/AArch64 (Linux) or arm64 (Darwin) natively at both shipped levels, then kill every mutant.
 (def- native ((dir str) (cc str) (target str)) -> i64 (!io !fs !fs-ro !exec)
-  (let ((cases (append (flex-guard-mutants) (justify-mutants) (place-mutants))))
-    (write-file (cat dir "/native.c") (cat (driver) (host-main)))
+  (let ((cases (append (flex-guard-mutants) (justify-mutants) (place-mutants)
+                       (resolve-guard-mutants) (resolve-math-mutants) (resolve-state-mutants))))
     (native-opt dir cc target "-O2")
     (native-opt dir cc target "-Os")
-    (let ((kills (run-mutants cases cc target dir (read-file (source)) 0)))
+    (let ((kills (run-mutants cases cc target (opt-dir dir "-Os") (read-file (source)) 0)))
       (print (cat "[PASS] layout leaf exact-exit mutants: " (str kills) "/" (str (len cases)))))
     0))
 
@@ -386,7 +697,8 @@
 (def- arm64 ((dir str) (cc str)) -> i64 (!io !fs !fs-ro !exec)
   (let ((qemu (sh/find-qemu-aarch64)) (lld (linker cc "ld.lld")))
     (if (and qemu lld)
-      (let ((c (cat dir "/arm.c")) (obj (cat dir "/arm.o")) (bin (cat dir "/arm")))
+      (let* ((od (subdir dir "a64"))
+             (c (cat od "/arm.c")) (obj (cat od "/arm.o")) (bin (cat od "/arm")))
         (write-file c (cat (driver)
                           "void _start(void) {\n"
                           "  register long x0 __asm__(\"x0\") = run();\n"
@@ -394,12 +706,12 @@
                           "  __asm__ volatile(\"svc #0\" : : \"r\"(x0), \"r\"(x8) : \"memory\");\n"
                           "  __builtin_unreachable();\n"
                           "}\n"))
-        (compile-leaf (source) "aarch64-linux" "-Os" obj (cat dir "/layout.h"))
+        (compile-leaf (source) "aarch64-linux" "-Os" obj (cat od "/layout.h"))
         (need-run (append (c-flags cc "-O2")
                     (list "--target=aarch64-linux-gnu" "-ffreestanding" "-fno-builtin" "-nostdlib" "-static"
                           (cat "--ld-path=" lld) "-Wl,-e,_start" c obj "-o" bin)) 0)
         (need-run (list qemu bin) 0)
-        (print "[PASS] layout leaf AArch64 via QEMU: guards, rows and 24,000 oracle cases"))
+        (print "[PASS] layout leaf AArch64 via QEMU: guards, rows and 40,000 oracle cases"))
       (print "[SKIP] layout leaf AArch64: qemu-aarch64 or ld.lld not found")))
   0)
 
@@ -407,47 +719,58 @@
 (def- wasm32 ((dir str) (cc str)) -> i64 (!io !fs !fs-ro !exec)
   (let ((node (sh/which "node")) (ld (linker cc "wasm-ld")))
     (if (and node ld)
-      (let ((c (cat dir "/wasm.c")) (obj (cat dir "/wasm-leaf.o"))
-            (abi (cat dir "/wasm-c.o")) (bin (cat dir "/layout.wasm")))
+      (let* ((od (subdir dir "w32"))
+             (c (cat od "/wasm.c")) (obj (cat od "/wasm-leaf.o"))
+             (abi (cat od "/wasm-c.o")) (bin (cat od "/layout.wasm")))
         (write-file c (driver))
-        (compile-leaf (source) "wasm32-none" "-Os" obj (cat dir "/layout.h"))
+        (compile-leaf (source) "wasm32-none" "-Os" obj (cat od "/layout.h"))
         (need-run (append (c-flags cc "-O2") (list "--target=wasm32" "-ffreestanding" "-fno-builtin"
                                                  "-c" c "-o" abi)) 0)
         (need-run (list ld "--no-entry" "--export=run" obj abi "-o" bin) 0)
         (need-run (list node "-e"
                     (cat "const m=new WebAssembly.Module(require('fs').readFileSync(process.argv[1]));"
                          "process.exit(new WebAssembly.Instance(m,{}).exports.run());") bin) 0)
-        (print "[PASS] layout leaf Wasm32 via Node: guards, rows and 24,000 oracle cases"))
+        (print "[PASS] layout leaf Wasm32 via Node: guards, rows and 40,000 oracle cases"))
       (print "[SKIP] layout leaf Wasm32: node or wasm-ld not found")))
   0)
 
 ;; Compile job for the shared 8-target audit at level `opt`.
 (def- job ((opt str)) -> (tuple str str (tuple str (list str)) (list str))
   (vec (source) "am_layout_leaf_s"
-       (vec "am_layout_s_" (list "am_layout_s_flex_positions" "am_layout_s_place_lines")) (list opt)))
+       (vec "am_layout_s_"
+            (list "am_layout_s_flex_positions" "am_layout_s_flex_resolve" "am_layout_s_place_lines"))
+       (list opt)))
 
-;; 8 targets at `opt`: 0 UND, two hidden leaves, headers == am_layout.c, no AArch64 x18/x28 (scanned per opt).
-(def- audit-opt ((dir str) (opt str)) -> i64 (!io !exec !fs-ro)
-  (let* ((specs (oa/target-specs))
-         (bad (oa/run-targets "build/alien" (job opt) dir specs 0))
+;; 8 targets at `opt`: 0 UND, three hidden leaves, headers == am_layout.c, no AArch64 x18/x28 (scanned per opt).
+(def- audit-opt ((dir str) (opt str)) -> i64 (!io !exec !fs !fs-ro)
+  (let* ((od (opt-dir dir opt))
+         (specs (oa/target-specs))
+         (bad (oa/run-targets "build/alien" (job opt) od specs 0))
          (want (oa/c-protos "am_layout_s_" "ext/touch/core/am_layout.c")))
     (if (> bad 0) (error (cat "layout leaf object audit failed at " opt)))
-    (if (not (= (len want) 2)) (error "am_layout.c leaf prototype count drift"))
-    (let ((drift (oa/header-drift (job opt) dir specs want)))
+    (if (not (= (len want) 3)) (error "am_layout.c leaf prototype count drift"))
+    (let ((drift (oa/header-drift (job opt) od specs want)))
       (if (not (null drift)) (error (cat "--emit-header drift at " opt " on " (at drift 0)))))
-    (if (< (oa/check-a64-regs dir "am_layout_leaf_s") 0)
-      (error (cat "layout leaf AArch64 reserved-register audit failed at " opt)))
-    (print (cat "[PASS] layout leaf 8-target audit " opt ": 0 UND, 2 hidden leaves, --emit-header == am_layout.c"))
+    (if (not (= (oa/check-a64-regs od "am_layout_leaf_s") 0))
+      (error (cat "layout leaf AArch64 reserved-register audit did not pass at " opt)))
+    (print (cat "[PASS] layout leaf 8-target audit " opt ": 0 UND, 3 hidden leaves, --emit-header == am_layout.c"))
     0))
 
 ;; The verifier must accept the Wasm32 object with no shadow stack at all.
-(def- audit-wasm-stack ((dir str) (opt str)) -> i64 (!io !exec)
-  (let ((obj (cat dir "/stack" opt ".o")))
-    (compile-leaf (source) "wasm32-none" opt obj (cat dir "/stack.h"))
+(def- audit-wasm-stack ((dir str) (opt str)) -> i64 (!io !exec !fs !fs-ro)
+  (let* ((od (opt-dir dir opt))
+         (obj (cat od "/stack.o")))
+    (compile-leaf (source) "wasm32-none" opt obj (cat od "/stack.h"))
     (need-run (list "build/alien-ir-verify" "--target" "wasm32-none" "--strict-unpriv" "--max-stack-bytes" "0"
                     "--verify-wasm-fs" obj) 0)
     (print (cat "[PASS] layout leaf Wasm32 verifier " opt ": --strict-unpriv --max-stack-bytes 0 --verify-wasm-fs"))
     0))
+
+;; Every hidden kernel must survive the shared link.
+(def- need-symbols ((table str) (names (list str))) -> bool
+  (cond ((null names) t)
+        ((not (s/contains table (car names))) (error (cat ".so lost the layout leaf " (car names))))
+        (t (need-symbols table (cdr names)))))
 
 ;; A real shared link of am_layout.c + leaf must neither export nor relocate (PLT/GOT) the private kernels.
 (def- audit-so ((dir str) (cc str)) -> i64 (!io !exec !fs-ro)
@@ -458,8 +781,8 @@
         (compile-leaf (source) "x86-64-linux" "-O2" obj (cat dir "/so.h"))
         (need-run (list cc "-std=c11" "-O2" "-shared" "-fPIC" "-fvisibility=hidden" "-Iext/touch/core"
                         "ext/touch/core/am_layout.c" obj "-o" so) 0)
-        (if (not (s/contains (need-run (list re "-sW" so) 0) "am_layout_s_place_lines"))
-          (error ".so lost the layout leaf"))
+        (need-symbols (need-run (list re "-sW" so) 0)
+                      (list "am_layout_s_flex_positions" "am_layout_s_flex_resolve" "am_layout_s_place_lines"))
         (if (or (s/contains (need-run (list re "-rW" so) 0) "am_layout_s_")
                 (s/contains (need-run (list re "--dyn-syms" "-W" so) 0) "am_layout_s_"))
           (error ".so exports or relocates am_layout_s_*"))
@@ -467,7 +790,7 @@
         0))))
 
 ;; Object-level gates that do not execute the leaf.
-(def- audits ((dir str) (cc str) (target str)) -> i64 (!io !exec !fs-ro)
+(def- audits ((dir str) (cc str) (target str)) -> i64 (!io !exec !fs !fs-ro)
   (audit-opt dir "-O2")
   (audit-opt dir "-Os")
   (audit-wasm-stack dir "-O2")
