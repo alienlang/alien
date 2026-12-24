@@ -1594,7 +1594,15 @@
        (xav-a64-csp-step-tc-store st ins (fx+ tco (car (cdr ss))) (fx+ tco (cdr (cdr ss)))))
       ((and (pairp ls) (fixnump tco) (fx< (fx+ tco (car (cdr ls))) 8704) (fx> (fx+ tco (fx+ (car (cdr ls)) (cdr (cdr ls)))) 512))
        (xav-a64-csp-step-tc-load st ins j (fx+ tco (car (cdr ls))) (fx+ tco (fx+ (car (cdr ls)) (cdr (cdr ls))))))
-      ((pairp ss) (if (and (eq bt 'fpu) (not (equal ins '(str-x 16 31 0)))) (put st 64 (map)) st))
+      ((pairp ss)
+       (if (and (eq bt 'fpu) (not (equal ins '(str-x 16 31 0))))
+         (if (and (fx>= (vec-len cx) 12) (not (null (at cx 11))) (fx= (at cx 3) 0) (null (at cx 2)))
+           (put st 64 (map-fold (lambda ((m map) (k i64) t1) -> map
+                                  (cond ((fx= k 999999) (put m k t1))
+                                        ((and (fx< k 0) (not (eq t1 'undef))) (put m k (cons 'ni j)))
+                                        (t m))) (map) (at st 64)))
+           (put st 64 (map)))
+         st))
       ((and (pairp ls) (fixnump fo)) (xav-a64-csp-step-load st ins j fo cx))
       ((and (pairp ls) (eq bt 'fpu)) (xav-a64-csp-step-fpu-load st ins j cx))
       ((and (pairp ls) (eq bt 'tcu)) (xav-a64-csp-step-tcu-load st ins j))
@@ -1887,7 +1895,7 @@
   (map-fold (lambda ((m xai-int-int-map) (k i64) _v) -> xai-int-int-map
               (let* ((va (get-or a k 0))
                      (vb (get-or b k 0))
-                     (v (fxor (fxand (fxand va vb) and-m) (fxand (fxor va vb) (fxxor and-m 127)))))
+                     (v (fxor (fxand (fxand va vb) and-m) (fxand (fxor va vb) (fxxor and-m 255)))))
                 (cond ((fx= v 0) (if (has m k) (del m k) m)) ((fx= (get-or m k -1) v) m) (t (put m k v)))))
     acc src))
 
@@ -1903,14 +1911,16 @@
 ;; removed, `old` is the map before the store, `dsa` whether the stored data is tainted): a whole word written by GPR
 ;; `src` takes its eligibility and taint (preserving `hi`-only taint in bit 16 on `es-p` stack words), a whole FP/SIMD
 ;; word only `dsa`, and a partial write folds old taint (including clearable bit 16) into non-clearable bit 2 + `dsa` +
-;; old stack-word bits 4,8 (never keeping bit 16).
+;; old stack-word bits 4,8,64,128 (never keeping bit 16).
 (def xav-a64-word-mark-loop ((ins list) (m xai-int-int-map) (old xai-int-int-map) (w i64) (elo i64) (ehi i64)
                               (em i64) (sa-raw i64) (dsa bool) (es-p bool) (xm i64)) -> xai-int-int-map
   (if (fx>= w ehi)
     m
-    (let* ((whole (and (fx<= elo w) (fx>= ehi (fx+ w 8))))
+    (let* ((op (car ins))
+           (is-rmw (or (xav-a64-stxr-p op) (xav-a64-lse-cas-p op) (xav-a64-lse-rmw-p op)))
+           (whole (and (not is-rmw) (fx<= elo w) (fx>= ehi (fx+ w 8))))
            (src (if whole (xav-a64-word-src ins w elo) -1))
-           (fpw (and whole (xav-a64-fp-store-op-p (car ins))))
+           (fpw (and whole (xav-a64-fp-store-op-p op)))
            (e (xav-a64-elig-reg-p src em))
            (sa-lo (fxand sa-raw 1073741823))
            (sa-hi (fxshr sa-raw 30))
@@ -1926,7 +1936,7 @@
                         (fpw nil)
                         (t (not (fx= (fxand (get-or old w 0) 32) 0))))))
            (v (fxor (fxor (if (eq e es-p) 1 0) (fxor (if s-lo 2 0) (fxor (if s-hi 16 0) (if s-xt 32 0))))
-                (if whole 0 (fxand (get-or old w 0) 76)))))
+                (if whole 0 (fxand (get-or old w 0) 460)))))
       (xav-a64-word-mark-loop ins (if (fx= v 0) m (put m w v)) old (fx+ w 8) elo ehi em sa-raw dsa es-p xm))))
 
 ;; True when `op` stores an FP/SIMD register (its words are never eligible; their taint comes from `fsa-m`).
@@ -1960,13 +1970,17 @@
                                                            (if (or (eq op 'stp-d-off) (eq op 'stp-q-off))
                                                              (xav-a64-vbit (xav-i2 ins)) 0))) 0))
                              (xav-a64-store-data-sa-p ins sa)))
-                      (es1 (cond
-                             (is-stk
-                              (let ((elo (fx+ boff lo)) (ehi (fx+ boff hi)))
-                                (xav-a64-word-mark-loop ins (xav-a64-del-overlap es elo ehi) es
-                                  (fxand elo -8) elo ehi em sa-raw dsa t (get-or (at st 13) 900 0))))
-                             (dsa (xav-a64-step-dyn-sa-words ins st es ctx fn-name))
-                             (t es)))
+                      (es1a (cond
+                              (is-stk
+                               (let* ((elo (fx+ boff lo)) (ehi (fx+ boff hi))
+                                      (m0 (xav-a64-word-mark-loop ins (xav-a64-del-overlap es elo ehi) es
+                                            (fxand elo -8) elo ehi em sa-raw dsa t (get-or (at st 13) 900 0)))
+                                      (pbits (case (xav-a64-s3-al-kind st base) (1 128) (2 256) (3 384) (else 0))))
+                                 ;; Anchor safety after dynamic realignment (Sol H1): FP-anchored preserves SP bit 128, SP preserves FP bit 256, MIXED preserves both.
+                                 (if (fx> pbits 0) (xav-a64-s3-preserve-out-bit m0 es (fxand elo -8) ehi pbits) m0)))
+                              (dsa (xav-a64-step-dyn-sa-words ins st es ctx fn-name))
+                              (t es)))
+                      (es1 (xav-a64-s3-expand-eslots-sa ins st is-stk base (if is-stk (fx+ boff lo) 0) (if is-stk (fx+ boff hi) 0) dsa es1a))
                       (tcf0 (if is-tc
                               (let* ((elo (fx+ toff lo)) (ehi (fx+ toff hi))
                                      (m0 (xav-a64-word-mark-loop ins (xav-a64-del-overlap tcf elo ehi) tcf
@@ -2479,31 +2493,6 @@
     (let ((k1 (xav-a64-sa-find-k48 imap (fx- i 1) (if (fx> (fx- i 12) 0) (fx- i 12) 0) sr)))
       (if (xav-a64-k48-p k1) (put (if (null so1a) (map) so1a) 390 k1) so1a))
     so1a))
-
-;; Advance the AArch64 unwritten stack byte set (state slot 32, entry-SP-relative ascending disjoint ranges via `xav-us-*`):
-;; lowering sp adds newly allocated bytes as unwritten, raising sp drops freed bytes, `stp-pre` writes `[nsp, nsp+16)`
-;; (except the frame-record and catch-top spills, which stay protected separately) and any own-frame store cuts its span.
-(def xav-a64-step-us ((ins list) (st vec) (nsp i64))
-  (let ((op (car ins))
-        (old-sp (at st 0))
-        (u0 (at st 32)))
-    (cond
-      ((and (eq op 'stp-pre) (fx= (xav-i3 ins) 31))
-       (let ((u1 (if (fx< (fx+ nsp 16) old-sp) (xav-us-add u0 (fx+ nsp 16) old-sp nil) u0)))
-         (if (or (equal ins '(stp-pre 29 30 31 -2)) (equal ins '(stp-pre 9 30 31 -2)))
-           u1
-           (xav-us-cut u1 nsp (fx+ nsp 16)))))
-      ((fx< nsp old-sp) (xav-us-add u0 nsp old-sp nil))
-      ((fx> nsp old-sp) (xav-us-drop-below u0 nsp))
-      ((null u0) nil)
-      (t
-       (case op
-         ((stur-x str-x stur-d str-d stur-w str-w stur-s str-s stur-h str-h stur-b str-b stur-q str-q
-                  stp-off stp-d-off stp-q-off)
-          (bind (_s base lo hi) (xav-a64-store-span ins)
-            (bind (is-stk boff) (xav-a64-stk-base-off base st)
-              (if is-stk (xav-us-cut u0 (fx+ boff lo) (fx+ boff hi)) u0))))
-         (else u0))))))
 
 ;; Update `sp-off` across `ldp-off r1 r2 29 off` for spilled `4000+off` (`xstr_*` / `xba_dfk_*`) markers.
 (def xav-a64-sa-ldp-spoff ((op sym) (ins list) (so0 any) (sp-off any))

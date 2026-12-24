@@ -1997,41 +1997,7 @@
 (def xa-air-alloca-alias (inst)
   (let ((as (xa-air-inst-attrs inst)))
     (if (pairp as) (xa-air-alloca-alias-loop as) nil)))
-;; Accumulates 16-byte-aligned stack offsets for constant-sized `l.alloca` instructions in one AIR block,
-;; sharing one slot across rematerialized `(alloca-alias <orig>)` clones so buffer addresses stay identical.
-(def- xa-air-ra-scan-allocas-insts (insts i n tot offs-m)
-  (if (fx>= i n)
-    (cons tot offs-m)
-    (let* ((inst (xa-air-v-inst-at insts i)) (opstr (str (xa-air-inst-op inst))))
-      (if (equal opstr "l.alloca")
-        (let* ((dsts (xa-air-inst-dsts inst))
-               (args (xa-air-inst-args inst))
-               (d0 (if (pairp dsts) (xa-air-v-dst-name (car dsts)) nil))
-               (a0 (if (pairp args) (car args) nil))
-               (sz (if (and (not (null a0)) (eq (xa-air-v-op-tag a0) 'imm-i)) (xa-air-v-op-arg1 a0) 0))
-               (asz (if (fx> sz 0) (xa-air-ra-align-up sz 16) 0))
-               (al (xa-air-alloca-alias inst))
-               (key (if (null al) d0 al)))
-          (cond
-            ((or (null d0) (fx<= asz 0))
-             (xa-air-ra-scan-allocas-insts insts (fx+ i 1) n tot offs-m))
-            ((has offs-m key)
-             (xa-air-ra-scan-allocas-insts insts (fx+ i 1) n tot (put offs-m d0 (get offs-m key))))
-            (t
-             (xa-air-ra-scan-allocas-insts insts (fx+ i 1) n (fx+ tot asz) (put (put offs-m key tot) d0 tot)))))
-        (xa-air-ra-scan-allocas-insts insts (fx+ i 1) n tot offs-m)))))
-;; Scans all AIR blocks to compute total static `l.alloca` bytes and per-destination stack offsets.
-(def- xa-air-ra-scan-allocas-blks (blocks b nb tot offs-m)
-  (if (fx>= b nb)
-    (cons tot offs-m)
-    (let* ((blk (xa-air-v-blk-at blocks b))
-           (insts (xa-air-blk-insts blk))
-           (res (xa-air-ra-scan-allocas-insts insts 0 (xa-air-v-ninsts insts) tot offs-m)))
-      (xa-air-ra-scan-allocas-blks blocks (fx+ b 1) nb (car res) (cdr res)))))
-;; Entry point computing `(total-bytes . dst-offset-map)` for fixed-size `l.alloca` buffers in an AIR function.
-(def xa-air-ra-scan-allocas (fn)
-  (let ((blocks (xa-air-fn-blocks fn)))
-    (xa-air-ra-scan-allocas-blks blocks 0 (xa-air-v-nblks blocks) 0 (map))))
+;; (`xa-air-ra-scan-allocas` shares alias slots via `xa-fs-p3-scan-allocas` in `src/comp/fs/xa_fs_s3_ffi.aln`.)
 ;; True when `ins` is a wide 64-bit `i64` constant (needs 10-byte `movabs` on x86-64).
 (def- xa-air-ra-remat-wide-i64-p (ins)
   (and (not (null ins)) (equal (str (xa-air-inst-op ins)) "l.add")

@@ -2284,7 +2284,8 @@
       ivinfo
       (nth 0 splan) (nth 3 splan) ec-v2e (fxor (if (fx> gc-next 0) 1 0) (if (fx> raw-next 0) 2 0)))))
 
-;; (`xa-air-ra-scan-allocas` lives in `src/air/opt/xa_air_opt_dense.aln`.)
+;; Entry point computing `(total-bytes . dst-offset-map)` for fixed-size `l.alloca` buffers in an AIR function.
+(def xa-air-ra-scan-allocas (fn) (xa-fs-p3-scan-allocas fn))
 
 ;; Detects trivial single-block functions (no edges, edge copies, or catch) that can bypass RPO and liveness.
 (def- xa-air-ra-single-blk-p (mfn)

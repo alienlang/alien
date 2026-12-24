@@ -2603,7 +2603,7 @@
             (cond
               ((and (eq op 'mov-rr) (equal (xav-i2 ins) 29) (not (equal (xav-i1 ins) 31)))
                (cat fn-name "@" (str i) ": raw Alien-S forbids copying x29 to non-sp register"))
-              ((and (or (eq op 'add-i) (eq op 'add-i12)) (equal (xav-i2 ins) 29))
+              ((and (or (eq op 'add-i) (eq op 'add-i12)) (equal (xav-i2 ins) 29) (not (xav-a64-restore-sp-p ins)))
                (cat fn-name "@" (str i) ": raw Alien-S forbids positive add from x29"))
               ((and (xav-t2-a64-dyn-store-p ins) (or (fx= (xav-a64-any-mem-base ins) 29) (fx= (xav-a64-any-mem-base ins) 31)))
                (cat fn-name "@" (str i) ": raw Alien-S forbids dynamic store through x29/sp"))

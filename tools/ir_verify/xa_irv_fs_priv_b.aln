@@ -853,7 +853,7 @@
   (if (fx>= b nb) ""
     (let* ((rng (at bmap b)) (s (car rng)) (e (cdr rng)))
       (cond
-        ((not (has vis b))
+        ((and (not (has vis b)) (not (has vis (fx+ b nb))))
          (let ((ci (xav-s3-a64-blk-code imap s e)))
            (if (fx>= ci 0)
              (cat fname "@" (str ci) ": unreachable AArch64 instruction in freestanding ELF binding"

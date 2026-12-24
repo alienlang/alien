@@ -2957,3 +2957,37 @@
                  (or (not hm) (fx= (fxand (xa-be-x64-ccw-ins-gpr-mask n0) (fxshl 1 d)) 0))
                  (xa-be-x64-pp-r2-dead-sr-p a rest lt-m no-mv-ret-p 64) (xa-be-x64-pp-r2-flags-dead-lt-p rest lt-m 16))
           (cons (if hm (list (list 148 d d a k 0) n0) (list (list 148 d d a k 0))) rest) nil)))))
+
+;; MIR uses of an x86-64 call: the argument registers (fixed ABI layout, or the no-fixed integer/vector forms) plus, for
+;; a `call.ext.raw` through a variable (`raw-args` head), the indirect callee so it stays live until `call r10`.
+(def xa-be-x64-mir-call-uses (fixed-call-p ext-raw-p target lay call-ucfg raw-args use-args vmap vrep-m)
+  (let ((fn-vid (if (and ext-raw-p (pairp raw-args) (eq (xa-air-v-op-tag (car raw-args)) 'var))
+                  (xa-air-ra-vmap-get vmap (xa-air-v-op-arg1 (car raw-args))) nil))
+        (uses0
+          (cond
+            (fixed-call-p
+             (let ((ucfg (if (null lay) call-ucfg (xa-be-x64-mir-call-use-cfg target nil lay))))
+               (xa-be-x64-mir-add-uses-raw use-args 0 vmap vrep-m ucfg 0 0 nil nil)))
+            ((null vrep-m) (xa-be-x64-mir-add-uses-nofixed-int use-args vmap nil))
+            (t (xa-be-x64-mir-add-uses-nofixed use-args vmap vrep-m nil)))))
+    (if (null fn-vid) uses0 (cons (xa-air-ra-mk-use fn-vid 'any) uses0))))
+
+;; Return true if `op` defines a single destination GPR in operand slot 1 (O(1) jump-table dispatch).
+(def xa-be-x64-peep-single-gpr-def-p (op)
+  (if (fx<= op 78)
+    (case op
+      ((1 2 4 11 12 14 15 16 23 24 25 26 27 29 30 31 32 33 34 35 36 37 38 40 42 44 56 57 58 61 62 67 69 70 77 78) t)
+      (else nil))
+    (case op
+      ((80 84 93 120 132 135 137 138 139 141 143 148 183 187 189 207 245 246 247 261 266 271 272 279 280 281 282 283 284 285 286 287 288 383 384 385 386 391 392 396 397 405) t)
+      (else nil))))
+
+;; Emit Mode 5 preheader guards (trip-count, signed overflow, and CPUID flag `feat`) using only `g-tmp`.
+(def xa-be-x64-st-emit-guards (lh kind cnt lim step g-tmp l-sc (feat str))
+  (let* ((a0 (list (list 0 lh)))
+         (a1 (cond ((eq kind 'jl-m) (xa-cl3 5 "o" l-sc (xa-cl3 11 g-tmp step (xa-cl3 5 "ge" l-sc (xa-cl3 22 cnt g-tmp (xa-cl4 2 g-tmp 5 (car lim) a0))))))
+                   ((eq kind 'jl-r) (xa-cl3 5 "o" l-sc (xa-cl3 11 g-tmp step (xa-cl3 1 g-tmp lim (xa-cl3 5 "ge" l-sc (xa-cl3 22 cnt lim a0))))))
+                   (t (xa-cl3 5 "ge" l-sc (xa-cl3 10 cnt lim a0)))))
+         (a2 (xa-cl3 5 "l" l-sc (xa-cl3 10 g-tmp (fx* 4 step) (xa-cl3 5 "o" l-sc (xa-cl3 24 g-tmp cnt (cons (cond ((eq kind 'jl-m) (list 2 g-tmp 5 (car lim)))
+                                                     ((eq kind 'jl-r) (list 1 g-tmp lim)) (t (list 4 g-tmp lim))) a1)))))))
+    (xa-cl3 5 "e" l-sc (xa-cl3 28 g-tmp g-tmp (xa-cl3 16 g-tmp feat a2)))))

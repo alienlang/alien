@@ -52,24 +52,6 @@
 ;; True when `x` is a freestanding `(fs-elf-manifest-v1 ...)` metadata trailer attached by `--out-elf --emit-mir`.
 (def xav-fs-elf-manifest-elem-p (x) -> bool
   (and (pairp x) (equal (xav-air-id (car x)) "fs-elf-manifest-v1") (fx= (xav-list-len x) 9)))
-
-;; Constrain the root to five elements, except x86-64 v2 linked-image, AArch64 v2 `(a64-target <triple> <minos>)`,
-;; `(syscall-abi ...)`, or freestanding `"x64-alien-s"`/`"a64-alien-s"` dumps with a trailing `(fs-elf-manifest-v1 ...)`.
-(def xav-mir-dump-len-ok-p (ri form) -> bool
-  (let ((n (xav-list-len form))
-        (fs-m (and (pairp form) (pairp (cdr form))
-                   (or (equal (nth 1 form) "x64-alien-s") (equal (nth 1 form) "a64-alien-s")))))
-    (or (fx= n 5)
-        (and (pairp ri) (fx= n 6)
-             (or (xav-dump-syscall-abi-elem-p (nth 5 form))
-                 (and fs-m (xav-fs-elf-manifest-elem-p (nth 5 form)))
-                 (and (equal (nth 1 ri) 2)
-                      (or (equal (car ri) "x64")
-                          (and (equal (car ri) "a64") (xav-a64-dump-target-elem-p (nth 5 form)))))))
-        (and fs-m (pairp ri) (fx= n 7) (xav-fs-elf-manifest-elem-p (nth 6 form))
-             (or (xav-dump-syscall-abi-elem-p (nth 5 form))
-                 (and (equal (car ri) "a64") (equal (nth 1 ri) 2) (xav-a64-dump-target-elem-p (nth 5 form))))))))
-
 ;; `-v2` evidence diagnostic (xav-mir-dump-ev-err) of a dump form whose root names `arch`, or nil.
 (def xav-mir-dump-form-ev-err (form (arch str)) -> (? str)
   (let ((ri (xav-mir-dump-root-of form arch))) (if (pairp ri) (xav-mir-dump-ev-err (nth 1 ri) (nth 4 form)) nil)))
@@ -454,13 +436,18 @@
 ;; minsd/maxsd 184..185, I/O fences 186, scale-1 SIB qword load/store 187/188, tzcnt 189, SIB qword read-modify-write 190, align32 191,
 ;; SSE SIB movsd/movss 196/197, SIB vector moves 210/211, AVX2 int 249..260; rejects Win64
 ;; probe 182); label ops route to `xav-amir-check-inst-labels`.
-;; Check label/call/rip opcodes, admitting Tier A verified `rt_otel_catch_unwind` brackets before label policy checks.
+;; Check label/call/rip opcodes, admitting Tier A verified `rt_otel_catch_unwind` brackets and raw Alien-S `--allow-extern-c` calls.
 (def- (xav-amir-check-inst-lbl-wrap v) ((ins list) (fn-name str) (idx i64) (local-lbls (map str v)) (fn-entries xai-str-set)
-                                        (code-lbls xai-str-set) (strict-p bool) ext-m op (alen i64) (all-insts xai-inst-vec))
-  (if (and (fx= op 9) (not strict-p) (fx= alen 2) (equal (xav-i1 ins) "rt_otel_catch_unwind")
-           (xav-amir-otel-catch-unwind-p all-insts (fx- idx 6) (vec-len all-insts)))
-    nil
-    (xav-amir-check-inst-labels ins fn-name idx local-lbls fn-entries code-lbls strict-p ext-m op alen)))
+                                        (code-lbls xai-str-set) (strict-p bool) bopts op (alen i64) (all-insts xai-inst-vec))
+  (cond
+    ((and (fx= op 9) (not strict-p) (fx= alen 2) (equal (xav-i1 ins) "rt_otel_catch_unwind")
+          (xav-amir-otel-catch-unwind-p all-insts (fx- idx 6) (vec-len all-insts)))
+     nil)
+    ((and (fx= op 9) (fx= alen 2) (stringp (xav-i1 ins))
+          (not (has fn-entries (xav-i1 ins))) (not (has local-lbls (xav-i1 ins)))
+          (xav-bopts-extc-ok-p bopts (xav-i1 ins)))
+     nil)
+    (t (xav-amir-check-inst-labels ins fn-name idx local-lbls fn-entries code-lbls strict-p (xav-bopts-extl bopts) op alen))))
 
 ;; Validate operands of AVX2 memory-operand op 419 (`vex-ym-op`).
 (def- xav-amir-check-op419 (ins (fn-name str) (idx i64) (alen i64)) -> (? str)
@@ -482,7 +469,7 @@
         (cat fn-name "@" (str idx) ": MIR opcode out of range 0..446: " (str op))
         (case op
           ((0 5 6 7 8 9 15 16 17 47 180 420)
-           (xav-amir-check-inst-lbl-wrap ins fn-name idx local-lbls fn-entries code-lbls strict-p (if (pairp bopts) (cdr bopts) nil) op alen all-insts))
+           (xav-amir-check-inst-lbl-wrap ins fn-name idx local-lbls fn-entries code-lbls strict-p bopts op alen all-insts))
           ((177 178)
            (cond
              ((not (and (fx= alen 2) (xav-reg-ok-p (xav-i1 ins))))
@@ -1642,6 +1629,10 @@
             (not (and (fx= (map-len fpm1) 0) (fx= (map-len fpm2) 0)))
             (not (fx= (get-or fpm1 38 0) (get-or fpm2 38 0))))
        (values nil (cat fn-name " blk#" (str blk) ": MIR no-heap-regs frame header mismatch at merge")))
+      ((and raw-s-p (not (eq fpm1 fpm2))
+            (not (and (fx= (map-len fpm1) 0) (fx= (map-len fpm2) 0)))
+            (not (fx= (get-or fpm1 68 0) (get-or fpm2 68 0))))
+       (values nil (cat fn-name " blk#" (str blk) ": MIR stack realignment pad mismatch at merge")))
       ((and (not (eq fpm1 fpm2))
             (not (and (fx= (map-len fpm1) 0) (fx= (map-len fpm2) 0)))
             (not (fx= (fxand (get-or fpm1 39 0) 3) (fxand (get-or fpm2 39 0) 3))))
@@ -1659,7 +1650,7 @@
               (mrs (xav-rslots-merge (at old 6) (at new 6)))
               (maux (fxand (at old 8) (at new 8)))
               (mnfx (xav-nfx-merge (at old 9) (at new 9)))
-              (mfpm0 (xav-fpm-merge fpm1 fpm2))
+              (mfpm0 (xav-fpm-merge fpm1 fpm2 raw-s-p))
               (mcd (xav-cd-join (at old 13) (at new 13))))
          (bind (mub mum) (xav-ubnd-merge (at old 11) (at old 12) (at new 11) (at new 12))
            (let ((mfpm (if (not raw-s-p) mfpm0 (xav-amir-merge-nn49 mfpm0 fpm1 fpm2 (at old 12) (at new 12) mum))))
@@ -2495,8 +2486,8 @@
            (f2 (cond ((fx= e0 e1) f1) ((fx= e1 0) (del f1 37)) (t (put f1 37 e1)))))
       (cond ((fx= r0 r1) f2) ((fx= r1 0) (del f2 47)) (t (put f2 47 r1))))))
 
-;; True when GPR `r` holds a raw freestanding read-only `.rodata` pointer (`xbx_dr_*`, fpm key 47): reads are
-;; permitted (yielding plain `i64`), while stores through it are strictly forbidden.
+;; True when GPR `r` may hold a raw freestanding read-only `.rodata` pointer (`xbx_dr_*`, fpm key 47, may-analysis):
+;; stores through it are strictly forbidden.
 (def- xav-amir-ro-reg-p ((fpm xai-fp-map) r) -> bool
   (and (fx> (map-len fpm) 0) (numberp r) (fx>= r 0) (fx< r 16) (not (fx= (fxand (get-or fpm 47 0) (xav-bitm r)) 0))))
 
@@ -2506,8 +2497,7 @@
        (not (and (not (null code-lbls)) (has code-lbls (xav-lbl-key (nth 2 ins)))))
        (xav-amir-user-ns-p (nth 2 ins) "xbx_dr_")))
 
-;; Advance the raw read-only `.rodata` pointer mask (`fpm` key 47): set on `lea-rip xbx_dr_*` in `raw-s-p`,
-;; propagated across pointer moves/arithmetic, and cleared on memory loads or unrelated writes.
+;; Advance the MAY `.rodata` pointer mask (`fpm` key 47) to forbid stores/escapes.
 (def- xav-amir-ro-step ((ins list) (ro0 i64) (rmask i64) (wmask i64) (raw-ro-p bool)) -> i64
   (let ((op (car ins)) (notw (fxand (fxxor wmask 65535) 65535)))
     (cond

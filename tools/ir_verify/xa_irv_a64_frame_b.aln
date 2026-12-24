@@ -6,8 +6,8 @@
 ;; `DLV` + `FRESH` for any dead `x1..x7` lanes so a verified multi-value receive cascade can revive them.
 (def xav-a64-step-post ((ins list) (st vec) (nst vec) (mv-en bool)) -> vec
   (let ((op (car ins)))
-    (if (and (fx= (at st 31) 0)
-             (not (case op ((bl blr str-x stur-x stp-off stp-pre ldr-x ldur-x) t) (else nil))))
+    (if (and (fx= (at st 31) 0) (not (has (at st 13) 49999))
+             (not (case op ((bl blr str-x stur-x str-rx stp-off stp-pre ldr-x ldur-x ldp-off) t) (else nil))))
       nst
       (let* ((n0 (cond
                    ((fx= (at st 33) 0) nst)
@@ -20,7 +20,8 @@
                      (let ((w (fx+ boff (xav-i3 ins))))
                        (put n0 23 (put (at n0 23) w (fxor (get-or (at n0 23) w 0) 4)))))
                    n0))
-             (n2 (xav-a64-hdlv-post ins st n1)))
+             (n1b (xav-a64-s3-mark-ptbl-post ins op st n1))
+             (n2 (xav-a64-hdlv-post ins st n1b)))
         (if (or (eq op 'bl) (eq op 'blr))
           (let* ((cd7 (if (and mv-en (not (fx= (fxand (at st 20) 16) 0))) (fxand (at n2 33) 254) 0))
                  (h0 (fxor (at n2 31) (xav-a64-dead-bits 196608)))
@@ -163,7 +164,8 @@
 ;; xav-a64-refine-branch plus the receive's marker check (EQM/MKOK), sound multi-value `x0`-discriminant clearing, and
 ;; tag-5 high-half (`clo-gen`) clearing when every address-taken closure's static `x0` return is proven `(x0 & 7) != 5`.
 (def xav-a64-refine-branch-mv ((imap vec) (s i64) (e i64) (st vec) (sa-info vec)) -> (values vec vec)
-  (bind (st-t0 st-f0) (xav-a64-refine-branch imap s e st)
+  (bind (st-t0a st-f0a) (xav-a64-refine-branch imap s e st)
+    (bind (st-t0 st-f0) (xav-a64-refine-s-nz imap s e st-t0a st-f0a)
     (let* ((i0 (fx- e 1))
            (ins0 (at imap i0))
            (is-bc (eq (car ins0) 'bcond))
@@ -206,7 +208,7 @@
                 ((equal cc "eq")
                  (values (xav-a64-st-set-bit st-t 31 512)
                    (if (fx= (fxand (at st 31) 256) 0) st-f (xav-a64-st-set-bit st-f 20 16))))
-                (t (values st-t st-f))))))))))
+                (t (values st-t st-f)))))))))))
 
 ;;; ---- Inter-procedural static-label (`sa-m` / `fsa-m`) return & pass-through summary ----
 
@@ -835,31 +837,6 @@
          (so2 (if (and nt-ok (fixnump d) (fx>= d 0) (fx< d 29)) (put (if (null so1) (map) so1) 397 (fxor (if (null so1) 0 (get-or so1 397 0)) (xav-bit d))) so1))
          (tcm1 (if (fixnump d) (xav-a64-tcm-set-nt5 tcm d nt-ok) tcm)))
     (values spm1 so2 tcm1)))
-
-;; Build merged `(100..104)` discriminant correlation preserving `ca`'s correlation against `cb`/`eb`/`sa-b`, or nil.
-(def xav-a64-merge-disc-keep ((c1 xai-int-int-map) (ca xai-int-int-map) (cb xai-int-int-map)
-                              (eb xai-int-int-map) (sa-b i64)) -> any
-  (if (not (and (has ca 100) (has ca 101)))
-    nil
-    (let* ((k (get ca 100)) (w (get ca 101)) (dr0 (get-or ca 102 0))
-           (dm (get-or ca 104 (xav-bit dr0)))
-           (clean-b (if (fx< w 0) (fx= (fxand (get-or eb w 0) 18) 0) (fx= (fxand sa-b w) 0)))
-           (same-b (and (has cb 100) (has cb 101) (fx= (get cb 100) k) (fx= (get cb 101) w)))
-           (dmb (if same-b (fxand dm (get-or cb 104 (xav-bit (get-or cb 102 0)))) 0))
-           (mr (xav-a64-disc-match-dr dm cb k))
-           (ndm (cond (clean-b dm) ((fx> dmb 0) dmb) ((fx>= mr 0) (xav-bit mr)) (t 0))))
-      (if (fx= ndm 0)
-        nil
-        (let* ((dr (if (not (fx= (fxand ndm (xav-bit dr0)) 0)) dr0 (xav-a64-first-bit ndm 0)))
-               (m0 (put (put (put c1 100 k) 101 w) 102 dr))
-               (m (if (not (fx= ndm (xav-bit dr))) (put m0 104 ndm) m0)))
-          (if (and (has ca 103)
-                   (let ((sw (get ca 103)))
-                     (or (fx= (fxand (get-or eb sw 0) 18) 0)
-                         (and same-b (fx> dmb 0) (fx= (fxand ndm (fxxor dmb 1073741823)) 0)
-                              (has cb 103) (fx= (get cb 103) sw))
-                         (and (fx= ndm (xav-bit dr)) (has cb dr) (xav-a64-k48-p (get cb dr)) (fx= (get cb dr) k)))))
-            (put m 103 (get ca 103)) m))))))
 
 ;; Find a register `r` in 30-bit mask `dm` whose exact 48-bit constant in `cb` equals `k`, or `-1`.
 (def xav-a64-disc-match-dr ((dm i64) (cb xai-int-int-map) (k i64)) -> i64
@@ -2616,7 +2593,7 @@
               (om1 (del (del (xav-a64-gc-orrm-kill (xav-a64-gc-orrm-kill-all-stk om) wm) 129) 131)))
          (values t (xav-a64-gc-mk (at st0 0) t (at st0 0) -1
                      (fxor rr wm) (fxand nfx nwm) (fxand am nwm) vn (at st0 8) (del cs 29) (at st0 10) (at st0 11) 0 -2 (fxand pf nwm) om1) "")))
-      ((and (eq op 'mov-rr) (equal (xav-i1 ins) 31) (equal (xav-i2 ins) 29))
+      ((xav-a64-restore-sp-p ins)
        (values t (xav-a64-gc-mk (at st0 2) (at st0 1) (at st0 2) (at st0 3) rr nfx am vn (at st0 8) cs (at st0 10) (at st0 11) 0 -2 pf om) ""))
       ((and (eq op 'sub-i) (equal (xav-i1 ins) 31) (equal (xav-i2 ins) 31))
        (values t (xav-a64-gc-mk (fx- (at st0 0) (xav-i3 ins)) (at st0 1) (at st0 2) (at st0 3) rr nfx am vn (at st0 8) cs (at st0 10) (at st0 11) (at st0 12) (at st0 13) pf om) ""))

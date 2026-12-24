@@ -2854,6 +2854,8 @@
                 (stur-x 0 29 -24) (ldr-x 0 28 512) (ldur-x 1 29 -24) (bl "xfn_sp_w")
                 (movz 5 7 0) (str-x 5 0 0) (movz 0 7 0) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret))))) err))))
 
+;; `xav-s-ub-*` helpers live in `tools/ir_verify/xa_irv_fs_p3_c.aln` (keeping this file <= 3000 LOC).
+
 ;;; ---- Pure-MIR A-CSP 8-byte alignment (`a8`) & provenance fixpoint ----
 
 ;; Run pure-MIR `a8`/provenance transfer over `v[j..e)` from `st`.

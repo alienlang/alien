@@ -913,15 +913,23 @@
                   (equal hd "xa-s-ptr-atomic-load") (equal hd "xa-s-ptr-atomic-store")
                   (equal hd "xa-s-ptr-atomic-cas") (equal hd "xa-s-ptr-atomic-xadd") (equal hd "xa-s-ptr-atomic-xchg")
                   (equal hd "xa-s-ptr-atomic-xbor") (equal hd "xa-s-ptr-atomic-xband")
-                  (equal hd "xa-s-ptr-load-w") (equal hd "xa-s-ptr-put-w"))
+                  (equal hd "xa-s-ptr-load-w") (equal hd "xa-s-ptr-put-w")
+                  (equal hd "xa-s-ptr-load-ex") (equal hd "xa-s-ptr-put-ex")
+                  (equal hd "xa-s-sptr-load") (equal hd "xa-s-sptr-put")
+                  (equal hd "xa-s-sptr-step") (equal hd "xa-s-sptr-align-chk")
+                  (equal hd "xa-s-spill-store")
+                  (equal hd "xa-s-ptr-step") (equal hd "xa-s-call-ext")
+                  (equal hd "xa-s-ptr-diff") (equal hd "xa-s-ptr-tbl-set"))
               (xa-air-rt-raw-scan-body (xa-obj-wasm-bs (cdr (cdr form)) rem) target bclo-tbl
                 (cons "rt_prim_oob" acc)))
-             ((or (equal hd "xa-s-load-w") (equal hd "xa-s-put-w"))
+             ((or (equal hd "xa-s-load-w") (equal hd "xa-s-put-w")
+                  (equal hd "xa-s-load-signed-w") (equal hd "xa-s-put-signed-w"))
               (let ((mode (xa-air-rt-kw-str (nth 3 form)))
                     (w (nth 1 form))
                     (args-rem (cdr (cdr (cdr (cdr form))))))
                 (xa-air-rt-raw-scan-body (xa-obj-wasm-bs args-rem rem) target bclo-tbl
-                  (if (and (equal mode "none") (or (equal hd "xa-s-load-w") (= w 8)))
+                  (if (and (equal mode "none")
+                           (or (equal hd "xa-s-load-w") (equal hd "xa-s-load-signed-w") (= w 8)))
                     acc
                     (cons "rt_prim_oob" acc)))))
              ((or (equal hd "xa-s-call-leaf") (equal hd "xa-s-call-leaf-sync"))
@@ -2052,21 +2060,21 @@
     (t (error "Alien-S: struct-layout field type must be u8, u16, u32, u64, or i64"))))
 ;; Rounds non-negative byte offset up to the next multiple of power-of-two alignment `align`.
 (def xa-air-rt-s-align-up (off align) (let ((rem (mod off align))) (if (= rem 0) off (+ off (- align rem)))))
-;; Parses struct-layout fields into `(total-size max-align field-map)`, supporting nested structs and target `ptr-bytes`.
-(def- xa-air-rt-s-parse-fields (fs packed-p off maxa fmap stbl ptr-bytes)
+;; Parses struct-layout fields into `(total-size max-align field-map packed-p has-ptr-p)`, supporting nested structs, pointers, `c-fn`, and target `ptr-bytes`.
+(def- xa-air-rt-s-parse-fields (fs packed-p off maxa fmap has-ptr stbl ptr-bytes)
   (if (null fs)
     (let ((tot (if packed-p off (xa-air-rt-s-align-up off maxa))))
-      (if (> tot 65536) (error "Alien-S: struct-layout exceeds 65536-byte limit") (list tot maxa fmap)))
+      (if (> tot 65536) (error "Alien-S: struct-layout exceeds 65536-byte limit") (list tot maxa fmap packed-p has-ptr)))
     (let* ((f (car fs))
-           (ok (if (xa-air-rt-s-form-p f 2) t (error "Alien-S: expected (field type) in struct-layout")))
+           (_ok (if (xa-air-rt-s-form-p f 2) t (error "Alien-S: expected (field type) in struct-layout")))
            (fnm (xa-air-rt-s-name (car f)))
-           (dup (if (null (xa-sb-get fnm fmap)) t (error (cat "Alien-S: duplicate struct field " fnm))))
-           (lo (xa-fs-p3-field-layout (nth 1 f) stbl ptr-bytes))
-           (w (car lo))
-           (fa (if packed-p 1 (cdr lo)))
+           (_dup (if (null (xa-sb-get fnm fmap)) t (error (cat "Alien-S: duplicate struct field " fnm))))
+           (fi (xa-air-rt-s-parse-field-ty-w (nth 1 f) stbl ptr-bytes))
+           (fty (nth 0 fi)) (w (nth 1 fi)) (fa (if packed-p 1 (nth 2 fi)))
+           (fhp (xa-air-rt-s-fty-has-ptr-p fty stbl))
            (aoff (xa-air-rt-s-align-up off fa))
            (nmaxa (if (> fa maxa) fa maxa)))
-      (xa-air-rt-s-parse-fields (cdr fs) packed-p (+ aoff w) nmaxa (xa-sb-put fnm (list aoff w (nth 1 f)) fmap) stbl ptr-bytes))))
+      (xa-air-rt-s-parse-fields (cdr fs) packed-p (+ aoff w) nmaxa (xa-sb-put fnm (list aoff w fty) fmap) (or has-ptr fhp) stbl ptr-bytes))))
 ;; Parses one `(struct-layout [:packed] Name (field ty) ...)` form with target pointer width `ptr-bytes` into `stbl`.
 (def xa-air-rt-s-parse-struct-w (form stbl ptr-bytes)
   (let* ((rest (cdr form))
@@ -2076,7 +2084,7 @@
       (error "Alien-S: expected (struct-layout [:packed] Name (field ty) ...)")
       (let* ((snm (xa-air-rt-s-name (car after)))
              (dup (if (null (xa-sb-get snm stbl)) t (error (cat "Alien-S: duplicate struct-layout " snm))))
-             (desc (xa-air-rt-s-parse-fields (cdr after) packed-p 0 1 (map) stbl ptr-bytes)))
+             (desc (xa-air-rt-s-parse-fields (cdr after) packed-p 0 1 (map) nil stbl ptr-bytes)))
         (xa-sb-put snm desc stbl)))))
 ;; Parses one `(struct-layout [:packed] Name (field ty) ...)` form (64-bit native pointer default) into `stbl`.
 (def xa-air-rt-s-parse-struct (form stbl) (xa-air-rt-s-parse-struct-w form stbl 8))
@@ -2113,11 +2121,12 @@
   (let ((abi (xa-fs-inst-syscall-abi ins)))
     (if (and abi (equal abi (xa-fs-syscall-abi-for-target td))) t
       (error "freestanding: raw l.sys ABI does not match the target"))))
-;; Identifies the Typed Alien-S operations that introduce hardware I/O, ISA, volatile wipe, atomic synchronization,
+;; Identifies the Typed Alien-S operations that introduce hardware I/O, ISA, volatile wipe, FFI, atomic synchronization,
 ;; static atomics, or Wasm32 linear-memory size/grow effects.
 (def- xa-air-rt-s-io-op-p (op)
   (or (eq op 'fence-acq) (eq op 'fence-rel) (eq op 'fence-seq) (eq op 'secure-wipe!)
-      (xa-air-rt-s-syscall-op-p op) (eq op 'mmio-load-u8) (eq op 'mmio-load-u16)
+      (xa-air-rt-s-syscall-op-p op) (eq op 'call-extern) (eq op 'call-fn-ptr)
+      (eq op 'mmio-load-u8) (eq op 'mmio-load-u16)
       (eq op 'mmio-load-u32) (eq op 'mmio-load-u64) (eq op 'mmio-put-u8!) (eq op 'mmio-put-u16!)
       (eq op 'mmio-put-u32!) (eq op 'mmio-put-u64!) (xa-fs-at-any-op-p op)
       (xa-air-rt-s-isa-expr-p op) (xa-air-rt-s-isa-stmt-p op)
@@ -2147,12 +2156,14 @@
              (xa-air-rt-s-collect-deps-map (xa-air-rt-s-push-inits (car args) (xa-append-fast (cdr args) rest)) callees seen sync))
             ((and (eq op 'let-mv) (pairp args) (pairp (cdr args)))
              (xa-air-rt-s-collect-deps-map (xa-append-fast (cdr args) rest) callees seen sync))
-            ((and (eq op 'call-leaf) (pairp args) (symbolp (car args)))
+            ((and (or (eq op 'call-leaf) (eq op 'leaf-addr)) (pairp args) (symbolp (car args)))
              (let* ((nm (symbol-to-string (car args)))
                     (hit (xa-sb-has-p nm seen))
                     (cs (if hit callees (cons nm callees)))
                     (sn (if hit seen (xa-sb-put nm t seen))))
                (xa-air-rt-s-collect-deps-map (xa-append-fast (cdr args) rest) cs sn sync)))
+            ((eq op 'call-fn-ptr)
+             (xa-air-rt-s-collect-deps-map (xa-append-fast args rest) callees seen t))
             (t
              (let* ((tail (xa-append-fast args rest)) (todo (if (pairp op) (cons op tail) tail)))
                (xa-air-rt-s-collect-deps-map todo callees seen (or sync (xa-air-rt-s-io-op-p op)))))))))))
@@ -2249,16 +2260,243 @@
     ((not (null (xa-sb-get (car def-names) ext-syms)))
      (error (cat "Alien-S: leaf def collides with extern-leaf link symbol " (car def-names))))
     (t (xa-air-rt-s-chk-ext-def-col (cdr def-names) ext-syms))))
-;; Expand a checked `(table-ref T idx)` / `(slice-ref T idx)` / `(at T idx)` on a typed `const-table` (`u16|u32|u64|i64`).
-(def xa-air-rt-s-table-ref (tb idx-src env fs)
-  (let* ((psym (nth 1 tb)) (ew (nth 5 tb)) (ecnt (nth 6 tb))
-         (sh (cond ((fx= ew 2) 1) ((fx= ew 4) 2) (t 3)))
-         (idx (xa-air-rt-s-expr idx-src 'i64 env fs))
-         (el (xa-air-rt-s-lin idx-src env fs))
-         (lo (xa-air-rt-s-nonneg-p fs el))
-         (hi (and (not (null el)) (xa-air-rt-s-prove fs (car el) (xa-air-rt-s-zero) (- (- ecnt 1) (cdr el)))))
-         (boff (if (and (numberp idx) (not (f64p idx))) (* idx ew) (list 'shl idx sh))))
-    (if (and lo hi)
-      (let ((ld (list 'load (cond ((fx= ew 2) 'i16) ((fx= ew 4) 'i32) (t 'i64)) psym boff)))
-        (if (fx= ew 8) ld (list 'zext 'i64 ld)))
-      (list 'xa-s-tbl-load ew ecnt psym idx))))
+
+;;; ============================================================================
+;;; Typed Alien-S Opt-In Zero-GC (extern-c ...) Parsing, Validation & Expansion
+;;; ============================================================================
+
+;; True when string `s` starts with prefix `pfx`.
+(def- xa-air-rt-s-extc-pfx-p (s pfx)
+  (let ((n (len pfx))) (and (fx>= (len s) n) (equal (sub s 0 n) pfx))))
+
+;; True when every byte of `s[i..n)` is an ASCII C identifier character `[A-Za-z0-9_]`.
+(def- xa-air-rt-s-extc-cid-loop (s i n)
+  (if (fx>= i n)
+    t
+    (let ((c (char-code-at s i)))
+      (if (or (and (fx>= c 48) (fx<= c 57)) (and (fx>= c 65) (fx<= c 90))
+              (and (fx>= c 97) (fx<= c 122)) (fx= c 95))
+        (xa-air-rt-s-extc-cid-loop s (fx+ i 1) n)
+        nil))))
+
+;; Validate an `extern-c` C link symbol name (`[A-Za-z_][A-Za-z0-9_]*`, rejecting reserved Alien runtime prefixes).
+;; Leading underscores (including `--wrap`/`__real_*`, `_exit`, `__errno_location`) are explicitly permitted.
+(def xa-air-rt-s-extc-csym-ok-p (s)
+  (if (or (not (stringp s)) (fx= (len s) 0))
+    nil
+    (let ((c0 (char-code-at s 0)))
+      (and (or (and (fx>= c0 65) (fx<= c0 90)) (and (fx>= c0 97) (fx<= c0 122)) (fx= c0 95))
+           (xa-air-rt-s-extc-cid-loop s 1 (len s))
+           (not (xa-air-rt-s-extc-pfx-p s "rt_")) (not (xa-air-rt-s-extc-pfx-p s "_rt_")) (not (xa-air-rt-s-extc-pfx-p s "__rt_"))
+           (not (xa-air-rt-s-extc-pfx-p s "xa_")) (not (xa-air-rt-s-extc-pfx-p s "_xa_")) (not (xa-air-rt-s-extc-pfx-p s "__xa_"))
+           (not (xa-air-rt-s-extc-pfx-p s "xfn_")) (not (xa-air-rt-s-extc-pfx-p s "_xfn_")) (not (xa-air-rt-s-extc-pfx-p s "xfn:"))
+           (not (xa-air-rt-s-extc-pfx-p s "m4b_")) (not (xa-air-rt-s-extc-pfx-p s "acr_"))
+           (not (xa-air-rt-s-extc-pfx-p s "alien_")) (not (xa-air-rt-s-extc-pfx-p s "_alien_")) (not (xa-air-rt-s-extc-pfx-p s "__alien_"))
+           (not (xa-air-rt-s-extc-pfx-p s "xclo_")) (not (xa-air-rt-s-extc-pfx-p s "xstr_")) (not (xa-air-rt-s-extc-pfx-p s "xsym_"))
+           (not (xa-air-rt-s-extc-pfx-p s "xbig_")) (not (xa-air-rt-s-extc-pfx-p s "xen_")) (not (xa-air-rt-s-extc-pfx-p s "xq_"))
+           (not (xa-air-rt-s-extc-pfx-p s "xjtbl_")) (not (xa-air-rt-s-extc-pfx-p s "xglb_")) (not (xa-air-rt-s-extc-pfx-p s "xbx_"))))))
+
+;; True when `nm` collides with any Typed Alien-S special form, operator, or built-in name.
+(def- xa-air-rt-s-extc-reserved-anm-p (nm)
+  (xa-set-has nm
+    " def def- extern-c extern-leaf struct-layout const-table const-bytes attrs isr let let* let-mv set! if cond while break continue return progn local-buf slice-sub secure-wipe! call-leaf bytes sizeof offsetof field-get field-put! at at-unchecked len slice-len slice-ref slice-set! slice-null? ptr-null? ptr-addr table-ref load-u8 load-u16 load-u32 load-u64 load-i64 load-f32 load-f64 load-v128 load-v128-f32 load-v128-u8 put! put-u8! put-u16! put-u32! put-u64! put-i64! put-f32! put-f64! put-v128! put-v128-f32! put-v128-u8! ptr-load-u8 ptr-load-u16 ptr-load-u32 ptr-load-u64 ptr-load-i64 ptr-load-f32 ptr-load-f64 ptr-put-u8! ptr-put-u16! ptr-put-u32! ptr-put-u64! ptr-put-i64! ptr-put-f32! ptr-put-f64! mmio-load-u8 mmio-load-u16 mmio-load-u32 mmio-load-u64 mmio-put-u8! mmio-put-u16! mmio-put-u32! mmio-put-u64! fence-acq fence-rel fence-seq atomic-load-acq-u64 atomic-store-rel-u64! atomic-cas-u64! atomic-xadd-u64! atomic-load-acq-u32 atomic-store-rel-u32! atomic-cas-u32! atomic-xadd-u32! atomic-fetch-or-u32! atomic-fetch-and-u32! + - * / mod umulh mulh udiv urem sdiv srem neg bit-and bit-or bit-xor bit-not shl shr sar ctz clz popcnt popcnt-swar bswap64 crc32c-u8 crc32c-u16 crc32c-u32 crc32c-u64 crc32c-slice = != < <= > >= u< u<= u> u>= and or not f32 f64 v128 f32x4 u8x16 f32+ f32- f32* f32/ f32-neg f32-abs f32-min f32-max f32-sqrt f64+ f64- f64* f64/ f64-neg f64-abs f64-min f64-max f64-sqrt f32-eq f32-ne f32-lt f32-le f32-gt f32-ge f64-eq f64-ne f64-lt f64-le f64-gt f64-ge f32->f64 f64->f32 i64->f32 f32->i64 i64->f64 f64->i64 f32->bits bits->f32 f64->bits bits->f64 v128-splat-f32 v128-splat-u8 v128-f32x4-add v128-f32x4-sub v128-f32x4-mul v128-f32x4-min v128-f32x4-max v128-f32x4-extract v128-f32x4-hsum v128-u8x16-add-sat v128-u8x16-sub-sat v128-u8x16-and v128-u8x16-or v128-u8x16-xor v128-u8x16-min v128-u8x16-max x64-in8 x64-in16 x64-in32 x64-out8! x64-out16! x64-out32! x64-rdmsr x64-wrmsr! x64-cpuid x64-rdtsc x64-rdrand x64-rdseed x64-hlt a64-mrs a64-msr! a64-rndr a64-rndrrs a64-hvc0 a64-smc0 a64-wfi a64-dc-cvac a64-dc-civac a64-dc-ivac a64-ic-ivau a64-dsb-sy a64-dsb-ish a64-dsb-ishst a64-isb quote quasiquote nil t "))
+
+;; Parse one Typed Alien-S `extern-c` parameter type into canonical kind (`i64..u8|f32|f64|slice-ro|slice-mut|(ptr elem mut)|(c-fn ...)`).
+(def- xa-air-rt-s-extc-param-ty (ty anm)
+  (cond
+    ((xa-air-rt-in-list-p ty '(i64 u64 i32 u32 i16 u16 i8 u8 f32 f64)) ty)
+    ((equal ty '(slice u8)) 'slice-ro)
+    ((equal ty '(slice u8 mut)) 'slice-mut)
+    ((equal ty '(ptr c-ptr)) '(ptr c-ptr nil))
+    ((equal ty '(ptr c-ptr mut)) '(ptr c-ptr t))
+    ((and (pairp ty) (eq (car ty) 'c-fn)) (xa-air-rt-s-parse-cfn-ty ty 0))
+    (t
+     (let ((pi (xa-air-rt-s-ptr-ty-info-ex ty)))
+       (if (not (null pi))
+         (list 'ptr (car pi) (cdr pi))
+         (error (cat "Alien-S: unsupported extern-c parameter type " (cat (format-sexp ty) (cat " in " anm)))))))))
+
+;; Parse a Typed Alien-S `extern-c` return type (`void` or any supported `extern-c` scalar/pointer/c-fn type).
+(def- xa-air-rt-s-extc-ret-ty (ty anm)
+  (cond
+    ((eq ty 'void) 'void)
+    ((or (equal ty '(slice u8)) (equal ty '(slice u8 mut)))
+     (error (cat "Alien-S: extern-c cannot return a slice in " anm)))
+    (t (xa-air-rt-s-extc-param-ty ty anm))))
+
+;; Parse an `extern-c` parameter list `((p0 ty0) ...)` into canonical kinds (0..64 params, unique names).
+(def- xa-air-rt-s-extc-params (ps anm seen cnt acc)
+  (cond
+    ((null ps) (reverse acc))
+    ((fx>= cnt 64) (error (cat "Alien-S: extern-c exceeds 64 parameters: " anm)))
+    (t
+     (let* ((p (car ps))
+            (_ok (if (xa-air-rt-s-form-p p 2) t
+                   (error (cat "Alien-S: extern-c parameter must be (name type) in " anm))))
+            (pnm (xa-air-rt-s-name (car p)))
+            (_dup (if (has seen pnm)
+                    (error (cat "Alien-S: duplicate extern-c parameter " (cat pnm (cat " in " anm)))) t))
+            (k (xa-air-rt-s-extc-param-ty (nth 1 p) anm)))
+       (xa-air-rt-s-extc-params (cdr ps) anm (put seen pnm t) (fx+ cnt 1) (cons k acc))))))
+
+;; Parse optional trailing `:variadic K` clause from `tail`, returning `(cons nfixed-or-nil rest-ok)`.
+;; Also verifies that no variadic tail parameter has unpromoted `f32` type.
+(def- xa-air-rt-s-extc-check-var-f32 (ks idx nfixed anm)
+  (cond
+    ((null ks) t)
+    ((and (fx>= idx nfixed) (eq (car ks) 'f32))
+     (error (cat "Alien-S: extern-c variadic argument cannot be f32 (use f64) in " anm)))
+    (t (xa-air-rt-s-extc-check-var-f32 (cdr ks) (fx+ idx 1) nfixed anm))))
+
+;; Parse top-level `(extern-c <name> ["csym"] ((p ty) ...) -> <ret> ["csym"] [:variadic k])`
+;; into `(list alien-nm c-sym param-kinds ret-kind nfixed)`.
+(def xa-air-rt-s-parse-extern-c (form)
+  (let* ((n (if (and (pairp form) (xa-air-proper-list-p form)) (xa-list-len form) 0))
+         (_hd (if (and (fx>= n 5) (eq (car form) 'extern-c)) t
+                (error "Alien-S: expected (extern-c name [\"c_sym\"] ((arg ty) ...) -> ret [\"c_sym\"])")))
+         (anm (xa-air-rt-s-name (nth 1 form)))
+         (_res (if (xa-air-rt-s-extc-reserved-anm-p anm)
+                 (error (cat "Alien-S: extern-c name collides with reserved form/operator: " anm)) t))
+         (lead-str (stringp (nth 2 form)))
+         (p-idx (if lead-str 3 2))
+         (arr-idx (fx+ p-idx 1))
+         (ret-idx (fx+ p-idx 2))
+         (_len (if (fx> n ret-idx) t
+                 (error (cat "Alien-S: malformed extern-c declaration for " anm))))
+         (ps-raw (nth p-idx form))
+         (_psok (if (and (or (null ps-raw) (pairp ps-raw)) (xa-air-proper-list-p ps-raw)) t
+                  (error (cat "Alien-S: extern-c parameter list must be a proper list in " anm))))
+         (_arr (if (eq (nth arr-idx form) '->) t
+                 (error (cat "Alien-S: expected -> before return type in extern-c " anm))))
+         (tail0 (let ((t1 (cdr (cdr (cdr (cdr (cdr form))))))) (if lead-str (cdr t1) t1)))
+         (trail-str (and (not lead-str) (pairp tail0) (stringp (car tail0))))
+         (csym (cond (lead-str (nth 2 form)) (trail-str (car tail0)) (t anm)))
+         (tail1 (if trail-str (cdr tail0) tail0))
+         (_csok (if (xa-air-rt-s-extc-csym-ok-p csym) t
+                  (error (cat "Alien-S: invalid or reserved extern-c C symbol name: " (str csym)))))
+         (kinds (xa-air-rt-s-extc-params ps-raw anm (map) 0 nil))
+         (argc (xa-list-len kinds))
+         (rkind (xa-air-rt-s-extc-ret-ty (nth ret-idx form) anm))
+         (var-p (not (null tail1)))
+         (nfixed
+           (cond
+             ((not var-p) 0)
+             ((and (fx= (xa-list-len tail1) 2) (symbolp (car tail1))
+                   (equal (symbol-to-string (car tail1)) ":variadic")
+                   (numberp (nth 1 tail1)) (not (f64p (nth 1 tail1)))
+                   (fx>= (nth 1 tail1) 1) (fx<= (nth 1 tail1) argc))
+              (let ((nf (nth 1 tail1)))
+                (xa-air-rt-s-extc-check-var-f32 kinds 0 nf anm)
+                nf))
+             (t (error (cat "Alien-S: invalid trailing clause in extern-c " anm))))))
+    (list anm csym kinds rkind nfixed var-p)))
+
+;; True when an `extern-c` parameter/return kind uses floating-point (`f32`/`f64`, requiring `--allow-fp-simd`).
+(def xa-air-rt-s-extc-kind-fp-p (k)
+  (or (eq k 'f32) (eq k 'f64)
+      (and (pairp k) (eq (car k) 'ptr) (or (eq (nth 1 k) 'f32) (eq (nth 1 k) 'f64)))))
+
+;; True when any parameter or return kind in `ext-rec` uses FP (`f32`/`f64`).
+(def- xa-air-rt-s-extc-kinds-fp-p (ks)
+  (cond ((null ks) nil) ((xa-air-rt-s-extc-kind-fp-p (car ks)) t) (t (xa-air-rt-s-extc-kinds-fp-p (cdr ks)))))
+
+;; True when parsed `extern-c` record `rec` requires `--allow-fp-simd`.
+(def xa-air-rt-s-extc-sig-fp-p (rec)
+  (or (xa-air-rt-s-extc-kind-fp-p (nth 3 rec)) (xa-air-rt-s-extc-kinds-fp-p (nth 2 rec))))
+
+;; Map canonical `extern-c` kind to its canonical FFI ABI type string (for AArch64/Apple stack-arg classification).
+(def xa-air-rt-s-extc-to-ffi-ty (k)
+  (cond
+    ((pairp k) "c-ptr")
+    ((eq k 'c-ptr) "c-ptr")
+    ((eq k 'void) "void")
+    (t (symbol-to-string k))))
+
+;; Convert `extern-c` kinds list into `((name . ffi-ty) ...)` pairs for `xa-ffi-mk-extern` (flattening slices to 2 words).
+(def- xa-air-rt-s-extc-ffi-params (ks idx acc)
+  (if (null ks)
+    (reverse acc)
+    (let ((k (car ks)))
+      (if (or (eq k 'slice-ro) (eq k 'slice-mut))
+        (xa-air-rt-s-extc-ffi-params (cdr ks) (fx+ idx 2)
+          (cons (cons (cat "a" (str (fx+ idx 1))) "i64") (cons (cons (cat "a" (str idx)) "c-ptr") acc)))
+        (xa-air-rt-s-extc-ffi-params (cdr ks) (fx+ idx 1)
+          (cons (cons (cat "a" (str idx)) (xa-air-rt-s-extc-to-ffi-ty k)) acc))))))
+
+;; Convert list of parsed Typed Alien-S `extern-c` records into `xa-ffi-mk-extern` records for backend ABI tables.
+(def xa-air-rt-s-extc-to-ffi-list (recs acc)
+  (if (null recs)
+    (reverse acc)
+    (let ((r (car recs)))
+      (xa-air-rt-s-extc-to-ffi-list (cdr recs)
+        (cons (xa-ffi-mk-extern (nth 0 r) (nth 1 r)
+                (xa-air-rt-s-extc-ffi-params (nth 2 r) 0 nil)
+                (xa-air-rt-s-extc-to-ffi-ty (nth 3 r))) acc)))))
+
+;; Collect and validate all top-level `(extern-c ...)` declarations in `forms`.
+;; Returns `(list extc-list extc-by-anm extc-by-csym)`; fails closed without `allow-extc` or `allow-fp`.
+(def xa-air-rt-s-collect-extc-loop (forms allow-extc allow-fp by-anm by-csym acc)
+  (if (null forms)
+    (list (reverse acc) by-anm by-csym)
+    (let ((f (car forms)))
+      (if (and (pairp f) (xa-air-proper-list-p f) (eq (car f) 'extern-c))
+        (cond
+          ((not allow-extc) (error "freestanding: (extern-c ...) requires --allow-extern-c"))
+          (t
+           (let* ((rec (xa-air-rt-s-parse-extern-c f))
+                  (anm (nth 0 rec)) (csym (nth 1 rec))
+                  (_fp (if (and (not allow-fp) (xa-air-rt-s-extc-sig-fp-p rec))
+                         (error (cat "freestanding: FP type in extern-c requires --allow-fp-simd: " anm)) t))
+                  (_dup (if (has by-anm anm)
+                          (error (cat "Alien-S: duplicate extern-c declaration " anm)) t))
+                  (prev (if (has by-csym csym) (get by-csym csym) nil))
+                  (_sig (if (or (null prev)
+                                (and (equal (nth 2 prev) (nth 2 rec))
+                                     (equal (nth 3 prev) (nth 3 rec))
+                                     (equal (nth 4 prev) (nth 4 rec))))
+                          t
+                          (error (cat "Alien-S: conflicting extern-c signatures for C symbol " csym)))))
+             (xa-air-rt-s-collect-extc-loop (cdr forms) allow-extc allow-fp
+               (put by-anm anm rec) (put by-csym csym rec) (cons rec acc)))))
+        (xa-air-rt-s-collect-extc-loop (cdr forms) allow-extc allow-fp by-anm by-csym acc)))))
+
+;; Collect and validate all `(extern-c ...)` declarations in `forms`.
+(def xa-air-rt-s-collect-extc (forms allow-extc allow-fp)
+  (xa-air-rt-s-collect-extc-loop forms allow-extc allow-fp (map) (map) nil))
+
+;; Convert source-level `nfixed` into flattened ABI parameter count (counting each `(slice T)` as 2 ABI words, Astra H4).
+(def xa-air-rt-s-extc-abi-nfixed (ks nf acc)
+  (if (or (null ks) (fx<= nf 0))
+    acc
+    (let ((k (car ks)))
+      (xa-air-rt-s-extc-abi-nfixed (cdr ks) (fx- nf 1)
+        (fx+ acc (if (or (eq k 'slice-ro) (eq k 'slice-mut)) 2 1))))))
+
+;; Expand a Typed Alien-S direct call `(<extern-c-name> arg...)` into unified zero-GC `xa-s-call-ext`.
+;; Returns `(cons ret-ty lowered-form)` for expression context, or `lowered-form` when `void-ctx` is true.
+(def xa-air-rt-s-expand-extc-call (rec args void-ctx env fs)
+  (let* ((anm (nth 0 rec))
+         (csym (nth 1 rec))
+         (kinds (nth 2 rec))
+         (rkind (nth 3 rec))
+         (nfixed (nth 4 rec))
+         (abi-nf (if (fx> nfixed 0) (xa-air-rt-s-extc-abi-nfixed kinds nfixed 0) 0))
+         (_isr (if (xa-sb-get-val "xa-s-isr" env)
+                 (error (cat "Alien-S: (attrs isr) leaf cannot call extern-c " anm)) t))
+         (_void (if (and (not void-ctx) (eq rkind 'void))
+                  (error (cat "Alien-S: void extern-c " (cat anm " cannot be used as an expression"))) t))
+         (ar (xa-air-rt-s-ext-call-args args kinds env fs (map) 0 nil nil))
+         (rtag (xa-fs-p3-ext-rtag rkind env))
+         (ast (cons 'xa-s-call-ext (cons (list csym rtag (cdr ar) abi-nf) (car ar)))))
+    (if void-ctx ast (cons (xa-air-rt-s-ext-ret-expr-ty rkind) ast))))
+
+;; True when any expression/statement in `stk` invokes a declared `extern-c` symbol in `extc-m` (for sync/unroll guards).
+(def xa-air-rt-s-uses-extc-p (stk extc-m)
+  (cond
+    ((or (null stk) (null extc-m) (fx= (map-len extc-m) 0)) nil)
+    (t
+     (let ((x (car stk)) (rest (cdr stk)))
+       (cond
+         ((not (pairp x)) (xa-air-rt-s-uses-extc-p rest extc-m))
+         ((and (symbolp (car x)) (has extc-m (symbol-to-string (car x)))) t)
+         (t (xa-air-rt-s-uses-extc-p (cons (car x) (cons (cdr x) rest)) extc-m)))))))

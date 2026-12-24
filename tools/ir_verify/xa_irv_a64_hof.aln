@@ -839,7 +839,7 @@
          (nfsa (if (and sa-zero (or (not (fx= w30 0)) (fx= lw 0)))
                  0 (xav-a64-step-fsa ins st csa raw-s-p)))
          (nsys (xav-a64-step-sys-d op ins st wmask is-call ctx))
-         (nst0 (xav-a64-mk-st nsp nfr nfps nfpo ndirty nsaves nub num nhp-pre
+         (next (xav-a64-mk-st nsp nfr nfps nfpo ndirty nsaves nub num nhp-pre
                  hp-cand nhp-rem clo-m clofn-m nconsts ntc nstk nunk nctop nccand ncrec f2b nx9s
                  (if (fx= ncd 0) nelig (fxand nelig (fxxor ncd 2147483647))) neslots ntcf
                  nsa (at st 26)
@@ -850,14 +850,16 @@
                    0 (xav-a64-step-fuel ins st wmask))
                  (if (and (fx= (at st 30) 0) (not (eq op 'mov-rr)) (not (eq op 'ldur-x)))
                    0 (xav-a64-step-env ins st wmask clofn-m))
-                 (at st 31) nus ncd nsys)))
+                 (at st 31) nus ncd nsys))
+         (nst0 (if (and (or (eq op 'mov-rr) (eq op 'add-i)) (equal (xav-i1 ins) 31)
+                        (fx> (get-or (at st 13) 29990 0) 0) (xav-a64-restore-sp-p ins)) (xav-a64-retire-stack st next) next)))
     (values t
-      (if (and (fx= (at st 31) 0)
+      (if (and (fx= (at st 31) 0) (not (has (at st 13) 49999))
                (or (and nonst-gpr (or (fx= (map-len (at st 23)) 0)
-                                      (not (or (eq op 'ldr-x) (eq op 'ldur-x)))))
-                   (not (or is-call (eq op 'str-x) (eq op 'stur-x)
+                                      (not (or (eq op 'ldr-x) (eq op 'ldur-x) (eq op 'ldp-off)))))
+                   (not (or is-call (eq op 'str-x) (eq op 'stur-x) (eq op 'str-rx)
                             (eq op 'stp-off) (eq op 'stp-pre)
-                            (and (or (eq op 'ldr-x) (eq op 'ldur-x)) (fx> (map-len (at st 23)) 0))))))
+                            (and (or (eq op 'ldr-x) (eq op 'ldur-x) (eq op 'ldp-off)) (fx> (map-len (at st 23)) 0))))))
         nst0
         (xav-a64-step-post ins st nst0 (at ctx 7)))
       "")))
@@ -1071,7 +1073,11 @@
                (let* ((sa-raw (at st 25))
                       (t5-trap (fx= (get-or (at sa-info 6) tgt 0) 2))
                       (sa-hi (if t5-trap (fxand (fxshr sa-raw 30) 1073741822) (fxshr sa-raw 30)))
-                      (sa8 (fxand (fxor (fxand sa-raw 1073741823) sa-hi) 255))
+                      (sa8a (fxand (fxor (fxand sa-raw 1073741823) sa-hi) 255))
+                      (sm-ro (if (and (fx> (vec-len ctx) 14) (vecp (at ctx 14)) (mapp (at (at ctx 14) 0)))
+                               (fxand (fxand (get-or (at st 13) 15194 0) 255)
+                                      (fxxor (fxand (get-or (at (at ctx 14) 0) tgt 255) 255) 255)) 0))
+                      (sa8 (fxand sa8a (fxxor sm-ro 255)))
                       (fin (if (fx= fsa-all 0) 0 256))
                       (tr-sv (if (fx>= (vec-len sv) 8)
                                (let ((tr7 (at sv 7))) (fxor (fxand tr7 8589934591) (fxshl (fxand (fxshr tr7 51) 255) 51)))
@@ -1080,7 +1086,9 @@
                       ;; An accepted raw Alien-S call cannot return a label from `x0..x7`: the escape summary covers those.
                       ;; It does not cover `d1..d7` and `d8..d31` on return, so a label in any FP register stays an input.
                       (in10 (if (and (fx> (vec-len ctx) 14) (vecp (at ctx 14)) (has (at (at ctx 14) 0) tgt))
-                                fin
+                                ;; `pesc` bit 2048 clear proves the callee neither stores nor returns an entry `d8..d31` value, so a
+                                ;; label held only in the preserved `d8..d15` cannot reach any result register.
+                                (if (and (fx= (fxand fsa-all 4294902015) 0) (fx= (fxand (get (at (at ctx 14) 0) tgt) 2048) 0)) 0 fin)
                                 (fxor sa8 (fxor fin tcin))))
                       (x1-gen-only (if (and (not (fx= (fxand (at sv 0) 2) 0))
                                             (fx= (fxand (fxand (fxshr (at sv 1) 10) 1023) in10) 0))

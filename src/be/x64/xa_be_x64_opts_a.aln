@@ -559,7 +559,7 @@
          nil))
       (else nil))))
 ;; Fold `(14 r base disp)` into a directly following memory op `ins1` whose base is `r` (when `r` is dead after `ins1`,
-;; even when `dst != r`), returning the folded memory op or nil.
+;; even when `dst != r`), returning the folded memory op or nil. An rsp base (realigned `l.alloca`) is never indexed.
 (def- xa-be-x64-lv-fold-lea-mem (r base disp ins1)
   (let ((op1 (car ins1)))
     (cond
@@ -575,18 +575,18 @@
            (list op1 base sum (nth 3 ins1))
            nil)))
       ((and (or (fx= op1 40) (fx= op1 42) (fx= op1 44) (fx= op1 187) (fx= op1 120) (fx= op1 246) (fx= op1 247))
-            (fx= (nth 2 ins1) r) (not (fx= (nth 3 ins1) r)) (xa-be-x64-sib-regs-ok-p base (nth 3 ins1)))
+            (fx= (nth 2 ins1) r) (not (fx= base 4)) (not (fx= (nth 3 ins1) r)) (xa-be-x64-sib-regs-ok-p base (nth 3 ins1)))
        (let* ((t4 (cdr (cdr (cdr (cdr ins1))))) (disp2 (if (pairp t4) (car t4) 0)) (sum (+ disp disp2)))
          (if (and (xa-be-x64-i32-fits sum) (not (and (fx= base 5) (fx< sum 0))))
            (if (fx= sum 0) (list op1 (nth 1 ins1) base (nth 3 ins1)) (list op1 (nth 1 ins1) base (nth 3 ins1) sum))
            nil)))
       ((and (or (fx= op1 41) (fx= op1 43) (fx= op1 45) (fx= op1 188) (fx= op1 248) (fx= op1 389)) (fx= (nth 1 ins1) r)
-            (not (fx= (nth 2 ins1) r)) (not (fx= (nth 3 ins1) r)) (xa-be-x64-sib-regs-ok-p base (nth 2 ins1)))
+            (not (fx= base 4)) (not (fx= (nth 2 ins1) r)) (not (fx= (nth 3 ins1) r)) (xa-be-x64-sib-regs-ok-p base (nth 2 ins1)))
        (let* ((t4 (cdr (cdr (cdr (cdr ins1))))) (disp2 (if (pairp t4) (car t4) 0)) (sum (+ disp disp2)))
          (if (and (xa-be-x64-i32-fits sum) (not (and (fx= base 5) (fx< sum 0))))
            (if (fx= sum 0) (list op1 base (nth 2 ins1) (nth 3 ins1)) (list op1 base (nth 2 ins1) (nth 3 ins1) sum))
            nil)))
-      ((and (fx= op1 148) (fx= (nth 2 ins1) r) (not (fx= (nth 3 ins1) r)) (xa-be-x64-sib-regs-ok-p base (nth 3 ins1)))
+      ((and (fx= op1 148) (fx= (nth 2 ins1) r) (not (fx= base 4)) (not (fx= (nth 3 ins1) r)) (xa-be-x64-sib-regs-ok-p base (nth 3 ins1)))
        (let ((sum (+ disp (nth 5 ins1))))
          (if (and (xa-be-x64-i32-fits sum) (not (and (fx= base 5) (fx< sum 0))))
            (list 148 (nth 1 ins1) base (nth 3 ins1) (nth 4 ins1) sum)
@@ -1554,7 +1554,7 @@
                         (kept0 (xa-be-x64-crf-filter-saves saves used-cs nil))
                         (dem (xa-be-x64-crf-demote-loop ir1 kept0 (xa-be-x64-pp-lbl-tails ir1 (map)) nil))
                         (ir2 (car dem)) (kept (cdr dem)) (k (xa-list-len kept)) (even-k (fx= (fxand k 1) 0))
-                        (tail-opt (and (fx= k 0) has-ret-call (xa-be-x64-crf-all-tail-p ir2 saves)))
+                        (tail-opt (and (fx= k 0) has-ret-call (not (xa-be-x64-fn-has-ext-raw-p air-fn)) (xa-be-x64-crf-all-tail-p ir2 saves)))
                         (eff-ret-call (and has-ret-call (not tail-opt)))
                         (pad8 (and eff-ret-call even-k)) (pad-traps has-trap-call))
                    (if (or (xa-be-x64-crf-has-heap-p kept) (and has-trap-jmp (or (not even-k) pad8)))
@@ -2745,16 +2745,6 @@
                          ((eq op 'mul) (list 77 v v (cdr arg)))
                          (t (list (case op (add 11) (sub 12) (and 31) (or 32) (else 33)) v (cdr arg))))))
           (xa-be-x64-st-emit-fold v k-tmp (cdr fops) (cons ins acc)))))))
-
-;; Emit Mode 5 preheader guards (trip-count, signed overflow, and CPUID flag `feat`) using only `g-tmp`.
-(def xa-be-x64-st-emit-guards (lh kind cnt lim step g-tmp l-sc (feat str))
-  (let* ((a0 (list (list 0 lh)))
-         (a1 (cond ((eq kind 'jl-m) (xa-cl3 5 "o" l-sc (xa-cl3 11 g-tmp step (xa-cl3 5 "ge" l-sc (xa-cl3 22 cnt g-tmp (xa-cl4 2 g-tmp 5 (car lim) a0))))))
-                   ((eq kind 'jl-r) (xa-cl3 5 "o" l-sc (xa-cl3 11 g-tmp step (xa-cl3 1 g-tmp lim (xa-cl3 5 "ge" l-sc (xa-cl3 22 cnt lim a0))))))
-                   (t (xa-cl3 5 "ge" l-sc (xa-cl3 10 cnt lim a0)))))
-         (a2 (xa-cl3 5 "l" l-sc (xa-cl3 10 g-tmp (fx* 4 step) (xa-cl3 5 "o" l-sc (xa-cl3 24 g-tmp cnt (cons (cond ((eq kind 'jl-m) (list 2 g-tmp 5 (car lim)))
-                                                     ((eq kind 'jl-r) (list 1 g-tmp lim)) (t (list 4 g-tmp lim))) a1)))))))
-    (xa-cl3 5 "e" l-sc (xa-cl3 28 g-tmp g-tmp (xa-cl3 16 g-tmp feat a2)))))
 
 ;; Build 4 forward lane extract+fold lists for prepped Mode 5H vector `py`.
 (def- xa-be-x64-st-fold-lanes (py hi ty k vs fops)

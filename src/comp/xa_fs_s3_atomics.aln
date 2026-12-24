@@ -129,7 +129,7 @@
              (_ew (xa-air-rt-s-ptr-check-elem pb (xa-fs-at-ptr-elem w) op))
              (idx (xa-air-rt-s-expr (nth 2 x) 'i64 env fs))
              (ptag (list w ord tsan-p))
-             (bargs (list ptag (nth 1 pb) (nth 3 pb) idx)))
+             (bargs (list ptag (xa-air-rt-s-ptr-base-ast pb) (nth 3 pb) idx)))
         (cond
           (is-ld (cons 'xa-s-ptr-atomic-load bargs))
           ((eq kind 'store) (cons 'xa-s-ptr-atomic-store (append bargs (list (xa-air-rt-s-expr (nth 3 x) 'i64 env fs)))))
@@ -598,7 +598,7 @@
         "__tsan_atomic64_load" "__tsan_atomic64_store" "__tsan_atomic64_fetch_add" "__tsan_atomic64_fetch_or" "__tsan_atomic64_fetch_and" "__tsan_atomic64_exchange" "__tsan_atomic64_compare_exchange_val"
         "__tsan_atomic_thread_fence") m)))
 
-;; Tag `ro-pack`'s offset map with `"__xa_tsan_on"` when `tsan-p` is true so `xa-fs-encode-authoritative-ro` emits relocs.
+;; Tag `ro-pack`'s offset map with `"__xa_tsan_on"` when `tsan-p` is true so `xa-fs-encode-authoritative-ext` emits relocs.
 (def xa-fs-tsan-mark-ro-pack (ro-pack tsan-p)
   (if (not tsan-p) ro-pack
     (cons (nth 0 ro-pack) (cons (nth 1 ro-pack) (cons (put (nth 2 ro-pack) "__xa_tsan_on" t) (cdr (cdr (cdr ro-pack))))))))

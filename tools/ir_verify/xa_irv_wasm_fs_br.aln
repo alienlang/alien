@@ -886,7 +886,7 @@
 
 ;; Drop `hi`-only taint from a `mov-rr` copy before an `and-bm` tag test or from a framed `ldur-x`/`ldr-x` reload slot
 ;; (`eslots` bit 16, refusing to drop bit 16 when `xtry` bit 32 is set unless `both-p`). Dropping the label bit 2 also
-;; drops the slot from `consts[15037]`, so every tracked table-base slot stays a label slot.
+;; drops the slot from `consts[15196]`, so every tracked table-base slot stays a label slot.
 (def xav-a64-st-drop-slot-from-ld ((st vec) (imap vec) (j i64) (r i64) (both-p bool)) -> vec
   (if (or (fx< j 0) (fx< r 0) (fx>= r 30))
     st
@@ -917,9 +917,9 @@
                  st
                  (let* ((nv (fxand ov (fxxor clr 127)))
                         (c (at st 13))
-                        (ro (if both-p (fxand (get-or c 15037 0) (fxxor (xav-a64-ro-slot (xav-i3 ins)) -1)) 0))
+                        (ro (if both-p (fxand (get-or c 15196 0) (fxxor (xav-a64-ro-slot (xav-i3 ins)) -1)) 0))
                         (st1 (put (xav-a64-st-clone st) 23 (if (fx= nv 0) (del es w) (put es w nv)))))
-                   (if both-p (put st1 13 (xav-a64-set-fact-mask c 15037 ro)) st1))))
+                   (if both-p (put st1 13 (xav-a64-set-fact-mask c 15196 ro)) st1))))
              st)))))))
 
 ;;; ============================================================================

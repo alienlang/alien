@@ -878,6 +878,12 @@
     (xm-fail (cat "IRV neg: " name) need
       (append (list irv "--air-file" mf "--strict-unpriv" "--arch" arch) extra))))
 
+;; A forgery that also writes through a pointer it loaded from memory. Plain `--strict-unpriv` rejects that dereference first
+;; (Wave S3-1), so check both layers: the ban without `--allow-extern-c`, and the leak guard (`need`) with it.
+(def- irv-neg-ban ((irv str) (d str) (name str) (arch str) (need str) (mir str)) -> bool (!io !fs !exec)
+  (irv-neg irv d name arch nil "forbidden dereference of memory-loaded pointer without bounds proof" mir)
+  (irv-neg irv d (cat name "-extc") arch '("--allow-extern-c") need mir))
+
 (def- irv-ok ((irv str) (d str) (name str) (arch str) (extra (list str)) (mir str)) -> bool (!io !fs !exec)
   (let ((mf (cat d "/irv_ok_" name ".mir")))
     (write-file mf mir)
@@ -1057,6 +1063,45 @@
                     (cat d "/m5a_m.o") (cat d "/m5bb_m.o") "-o" (cat d "/m5_m_bad.dylib")))
             sk2)
           (xm-skip-or-fail req-all "M5 Mach-O link-time sig check" "Mach-O capable ld64.lld not found" sk2))))))
+
+;; `xa_leafsig_*` covers struct layouts: a definer and an importer that disagree on `Node`, directly, through a nested struct or behind a
+;; pointer field, must not link on ELF64 or Mach-O64. `definer` and `importer` are the struct declarations of each side.
+(def- xm-struct-sig-case ((alien str) (d str) tool (tgt str) (macho bool) (tag str) (definer str) (importer str) (ok bool)) -> bool (!io !fs !exec)
+  (let* ((fa (cat d "/ss_a.aln")) (fb (cat d "/ss_b_" tag ".aln")) (oa (cat d "/ss_a_" tag "_" tgt ".o")) (ob (cat d "/ss_b_" tag "_" tgt ".o"))
+         (lbl (cat "struct sig " tgt " " tag))
+         (cmd (if macho
+                (list tool "-arch" "arm64" "-platform_version" "macos" "14.0" "14.0" "-dylib" oa ob "-o" (cat d "/ss_" tag ".dylib"))
+                (list tool "-static" "-e" "go" ob oa "-o" (cat d "/ss_" tag "_" tgt ".elf")))))
+    (write-file fa (cat definer "(def el ((p (ptr Node mut)) (x i64)) -> i64 (field-put! Node v p x) (return 0))\n"))
+    (write-file fb (cat importer "(extern-leaf el ((p (ptr Node mut)) (x i64)) -> i64)\n(def go ((p (ptr Node mut)) (x i64)) -> i64 (return (+ 1 (call-leaf el p x))))\n"))
+    (xm-ok (cat lbl " definer compiles") (list alien "--target" tgt "--caps" "none" "-O2" "--emit-leaf-sigs" "--file" fa "--out-obj" oa))
+    (xm-ok (cat lbl " importer compiles") (list alien "--target" tgt "--caps" "none" "-O2" "--file" fb "--out-obj" ob))
+    (if ok (xm-ok (cat lbl " links") cmd) (xm-fail (cat lbl " rejected at link time") "xa_leafsig_el_" cmd))
+    t))
+
+(def- xm-struct-sig-tgt ((alien str) (d str) tool (tgt str) (macho bool)) -> bool (!io !fs !exec)
+  (let* ((in "(struct-layout In (a u32) (b u32))\n") (def0 (cat in "(struct-layout Node (v i64) (pad i64) (n In))\n"))
+         (wrap "(struct-layout Node (v i64) (in (ptr In mut)))\n") (self "(struct-layout Node (v i64) (next (ptr Node mut)))\n")
+         (mn "(struct-layout Node (v i64) (o (ptr Oth mut)))\n") (mo "(struct-layout Oth (k i64) (up (ptr Node mut)))\n"))
+    (xm-struct-sig-case alien d tool tgt macho "same" def0 def0 t)
+    (xm-struct-sig-case alien d tool tgt macho "missing" def0 "(struct-layout Node (v i64))\n" nil)
+    (xm-struct-sig-case alien d tool tgt macho "swapped" def0 (cat in "(struct-layout Node (pad i64) (v i64) (n In))\n") nil)
+    (xm-struct-sig-case alien d tool tgt macho "nested" def0 "(struct-layout In (a u64))\n(struct-layout Node (v i64) (pad i64) (n In))\n" nil)
+    ;; Same outer `Node`, different pointee size; then self- and mutually-referential layouts, whose declaration order does not matter.
+    (xm-struct-sig-case alien d tool tgt macho "pointee-same" (cat in wrap) (cat in wrap) t)
+    (xm-struct-sig-case alien d tool tgt macho "pointee-size" (cat in wrap) (cat "(struct-layout In (a u32) (b u32) (c u64))\n" wrap) nil)
+    (xm-struct-sig-case alien d tool tgt macho "self-ref" self self t)
+    (xm-struct-sig-case alien d tool tgt macho "mutual" (cat mn mo) (cat mo mn) t)
+    (xm-struct-sig-case alien d tool tgt macho "mutual-type" (cat mn mo) (cat mn "(struct-layout Oth (k u64) (up (ptr Node mut)))\n") nil)))
+
+(def- test-suite4b-struct-sigs ((alien str) (req-all bool) (d str) (skips i64)) -> i64 (!io !fs !exec !try)
+  (let* ((lld (xm-find-lld)) (ld64 (xm-find-ld64 d))
+         (sk1 (if (and (stringp lld) (sh/exec-p lld))
+                (progn (xm-struct-sig-tgt alien d lld "x86-64-none" nil) (xm-struct-sig-tgt alien d lld "aarch64-none" nil) skips)
+                (xm-skip-or-fail req-all "struct layout signatures on ELF64" "ld.lld not found" skips))))
+    (if (and (stringp ld64) (sh/exec-p ld64))
+      (progn (xm-struct-sig-tgt alien d ld64 "aarch64-apple-none" t) sk1)
+      (xm-skip-or-fail req-all "struct layout signatures on Mach-O64" "Mach-O capable ld64.lld not found" sk1))))
 
 (def- test-suite5-irv-negs ((irv str) (d str)) -> bool (!io !fs !exec)
   (let ((x64-hd "(xa-air-mir-dump-v2 \"x64-alien-s\" nil nil (\n")
@@ -1412,9 +1457,19 @@
       (cat a64-hd a64-pre "(sub-i 2 29 96) (movz 4 0 0) (str-x 4 2 0) (str-x 4 2 8) (adr-lbl 3 \"xbx_dr_fs_u_0\") (stur-x 3 29 -16) (movz 3 0 0) (movz 5 0 0) (ldr-rb 0 2 5 0) (bl \"ext1\") "
            a64-epi "(csp-v1 0 -1 (imap) (def) (use) (calls (14 (call \"ext1\") 1))) (air-fn \"f\") " t2-1))
     ;; L3: AArch64 ldp-off loading scalar pair from .rodata table passed to ext2 PASSES!
-    (irv-ok irv d "r4-a64-ldp-ro-pos" "aarch64" '("--allow-extern-leaf" "ext2:2:gpr:0")
-      (cat a64-hd "(\"f\" 0 32 t ((lbl \"f\") (stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 16) (stur-x 31 29 -8) (adr-lbl 2 \"xbx_dr_fs_u_0\") (ldp-off 0 1 2 0) (bl \"ext2\") "
-           a64-epi "(csp-v1 0 -1 (imap) (def) (use) (calls (7 (call \"ext2\") 1))) (air-fn \"f\") " t2-1))
+    ;; Loaded values may only go to words the driver marked as declared integers (fifth field); any other word counts as a pointer.
+    (let ((ldp-mir (cat a64-hd "(\"f\" 0 32 t ((lbl \"f\") (stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 16) (stur-x 31 29 -8) (adr-lbl 2 \"xbx_dr_fs_u_0\") (ldp-off 0 1 2 0) (bl \"ext2\") "
+           a64-epi "(csp-v1 0 -1 (imap) (def) (use) (calls (7 (call \"ext2\") 1))) (air-fn \"f\") " t2-1)))
+      (irv-ok irv d "r4-a64-ldp-ro-pos" "aarch64" '("--allow-extern-leaf" "ext2:2:gpr:0:3") ldp-mir)
+      (irv-neg irv d "s31-a64-ext-loaded-nomask-neg" "aarch64" '("--allow-extern-leaf" "ext2:2:gpr:0") "forbidden passing memory-loaded pointer in x0 to dereferencing parameter of ext2" ldp-mir)
+      (irv-neg irv d "s31-a64-ext-loaded-noarity-neg" "aarch64" '("--allow-extern-leaf" "ext2") "forbidden passing memory-loaded pointer in x0 to dereferencing parameter of ext2" ldp-mir)
+      (irv-neg irv d "s31-a64-ext-loaded-ptr1-neg" "aarch64" '("--allow-extern-leaf" "ext2:2:gpr:0:1") "forbidden passing memory-loaded pointer in x1 to dereferencing parameter of ext2" ldp-mir)
+      (irv-neg irv d "s31-ext-intmask-range-neg" "aarch64" '("--allow-extern-leaf" "ext2:2:gpr:0:4") "invalid --allow-extern-leaf integer-word mask" ldp-mir)
+      (irv-neg irv d "s31-ext-intmask-empty-neg" "aarch64" '("--allow-extern-leaf" "ext2:2:gpr:0:") "invalid --allow-extern-leaf integer-word mask" ldp-mir))
+    (let ((ld-mir (cat x64-hd "(\"xfn:f\" 0 16 t ((0 \"xfn:f\") (12 4 8) (2 7 7 0) (9 \"ext1\") (11 4 8) (21)) nil (ev 1 (air-fn \"f\") (tier2-v1 (sig (params i64) (rets i64) legacy) (layout (0 i64 gpr 0)) 0 0 (entry-copy 0 0) (calls))))))\n")))
+      (irv-ok irv d "s31-x64-ext-loaded-int-ok" "x86-64" '("--allow-extern-leaf" "ext1:1:gpr:0:1") ld-mir)
+      (irv-neg irv d "s31-x64-ext-loaded-nomask-neg" "x86-64" '("--allow-extern-leaf" "ext1:1:gpr:0") "forbidden passing memory-loaded pointer in rdi to dereferencing parameter of ext1" ld-mir)
+      (irv-neg irv d "s31-x64-ext-loaded-noarity-neg" "x86-64" '("--allow-extern-leaf" "ext1") "forbidden passing memory-loaded pointer in rdi to dereferencing parameter of ext1" ld-mir))
     ;; M1 + L1: forged x86-64 FP-returning local leaf with bare ret (valid layout arg index 0!) revives dead xmm0 -> REJECTED!
     (irv-neg irv d "r4-x64-xmm-bare-ret-revive" "x86-64" '("--allow-fp-simd" "--allow-extern-leaf" "ext_ok:1:gpr:0") "call-clobbered XMM register xmm0 passed to xfn:h"
       (cat x64-hd "(\"xfn:h\" 0 0 t ((0 \"xfn:h\") (21)) nil (ev 1 (air-fn \"h\") (tier2-v1 (sig (params i64) (rets f64) legacy) (layout (0 i64 gpr 0)) 0 0 (entry-copy 0 0) (calls))))\n"
@@ -1557,11 +1612,19 @@
         (t2-1 "(tier2-v1 (sig (params i64) (rets i64) legacy) (layout (0 i64 gpr 0)) 0 0 (entry-copy 0 0) (calls))))))\n")
         (sig9 "(sig (params i64 i64 i64 i64 i64 i64 i64 i64 i64) (rets i64) (fs-stack)) (layout (0 i64 gpr 0) (1 i64 gpr 1) (2 i64 gpr 2) (3 i64 gpr 3) (4 i64 gpr 4) (5 i64 gpr 5) (6 i64 gpr 6) (7 i64 gpr 7) (8 i64 tier2 0))"))
     ;; Guard 1: dynamic-reload mask 18->2 (callee-returned adr-lbl bit 16 stored to local-buf, reloaded via ldr-rx).
-    (irv-neg irv d "r5-l1-dyn-mask18" "aarch64" '("--allow-extern-leaf" "ext1:1:gpr:0") "forbidden static code/data label address passed in x0 to ext1"
+    ;; `g` is now rejected for returning the label, before `f` can store and reload it.
+    (irv-neg irv d "r5-l1-dyn-mask18" "aarch64" '("--allow-extern-leaf" "ext1:1:gpr:0") "ret returns a static code/label address in x0"
       (cat a64-hd
            "(\"g\" 0 0 t ((lbl \"g\") (adr-lbl 0 \"xbx_dr_fs_u_0\") (ret)) nil (ev 1 (csp-v1 0 -1 (imap) (def) (use) (calls)) (air-fn \"g\") (tier2-v1 (sig (params i64) (rets i64) legacy) (layout (0 i64 gpr 0)) 0 0 (entry-copy 0 0) (calls))))\n"
            a64-pre "(sub-i 2 29 96) (movz 4 0 0) (str-x 4 2 0) (str-x 4 2 8) (bl \"g\") (sub-i 2 29 96) (stur-x 0 2 0) (movz 5 0 0) (ldr-rx 0 2 5 0) (bl \"ext1\") "
            a64-epi "(csp-v1 0 -1 (imap) (def) (use) (calls (9 (call \"g\") 1) (14 (call \"ext1\") 1))) (air-fn \"f\") " t2-1))
+    ;; With `f` first, its own sink is reached before `g` is checked: the label reloaded at a dynamic index keeps bit 16 up to `ext1`.
+    (irv-neg irv d "r5-l1-dyn-mask18-sink" "aarch64" '("--allow-extern-leaf" "ext1:1:gpr:0") "forbidden static code/data label address passed in x0 to ext1"
+      (cat a64-hd
+           a64-pre "(sub-i 2 29 96) (movz 4 0 0) (str-x 4 2 0) (str-x 4 2 8) (bl \"g\") (sub-i 2 29 96) (stur-x 0 2 0) (movz 5 0 0) (ldr-rx 0 2 5 0) (bl \"ext1\") "
+           a64-epi "(csp-v1 0 -1 (imap) (def) (use) (calls (9 (call \"g\") 1) (14 (call \"ext1\") 1))) (air-fn \"f\") "
+           "(tier2-v1 (sig (params i64) (rets i64) legacy) (layout (0 i64 gpr 0)) 0 0 (entry-copy 0 0) (calls))))\n"
+           "(\"g\" 0 0 t ((lbl \"g\") (adr-lbl 0 \"xbx_dr_fs_u_0\") (ret)) nil (ev 1 (csp-v1 0 -1 (imap) (def) (use) (calls)) (air-fn \"g\") " t2-1))
     (irv-ok irv d "r5-l1-dyn-mask18-ok" "aarch64" '("--allow-extern-leaf" "ext1:1:gpr:0")
       (cat a64-hd
            "(\"g\" 0 0 t ((lbl \"g\") (movz 0 42 0) (ret)) nil (ev 1 (csp-v1 0 -1 (imap) (def) (use) (calls)) (air-fn \"g\") (tier2-v1 (sig (params i64) (rets i64) legacy) (layout (0 i64 gpr 0)) 0 0 (entry-copy 0 0) (calls))))\n"
@@ -2519,9 +2582,9 @@
     (irv-neg irv d "r12-cs-2nd-store-lb-neg" "x86-64" nil m-rbx
       (cat v1-hd w2-ret w-pre "(3 5 -16 3) (3 5 -32 3)" w-suf f-lb))
     ;; 2. Exact R11 witness #2 (w2 writes through [rdi]) on v1 + v2: MUST REJECT.
-    (irv-neg irv d "r12-cs-2nd-store-wr-v1-neg" "x86-64" nil m-rbx
+    (irv-neg-ban irv d "r12-cs-2nd-store-wr-v1-neg" "x86-64" m-rbx
       (cat v1-hd w2-wr w-pre "(3 5 -16 3) (3 5 -32 3)" w-suf f-ro))
-    (irv-neg irv d "r12-cs-2nd-store-wr-v2-neg" "x86-64" nil m-rbx
+    (irv-neg-ban irv d "r12-cs-2nd-store-wr-v2-neg" "x86-64" m-rbx
       (cat v2-hd w2-wr2 w-pre "(3 5 -16 3) (3 5 -32 3)" w-suf2 f-ro2))
     ;; 3. Reloaded-from-save-slot / copy-to-r14 / push-then-store second frame stores: MUST REJECT.
     (irv-neg irv d "r12-cs-reload-store-neg" "x86-64" nil m-rbx
@@ -2566,16 +2629,16 @@
     (irv-neg irv d "r13-route-a-push-ret-v1-neg" "x86-64" nil m-rbx (cat v1-hd w2-ret wa-v1 f-ro))
     (irv-neg irv d "r13-route-a-push-ret-v2-neg" "x86-64" nil m-rbx (cat v2-hd w2-ret2 wa-v2 f-ro2))
     (irv-neg irv d "r13-route-a-push-ret-lb-neg" "x86-64" nil m-rbx (cat v1-hd w2-ret wa-v1 f-lb))
-    (irv-neg irv d "r13-route-a-push-wr-v1-neg" "x86-64" nil m-rbx (cat v1-hd w2-wr wa-v1 f-ro))
-    (irv-neg irv d "r13-route-a-push-wr-v2-neg" "x86-64" nil m-rbx (cat v2-hd w2-wr2 wa-v2 f-ro2))
-    (irv-neg irv d "r13-route-a-push-wr-lb-neg" "x86-64" nil m-rbx (cat v1-hd w2-wr wa-v1 f-lb))
+    (irv-neg-ban irv d "r13-route-a-push-wr-v1-neg" "x86-64" m-rbx (cat v1-hd w2-wr wa-v1 f-ro))
+    (irv-neg-ban irv d "r13-route-a-push-wr-v2-neg" "x86-64" m-rbx (cat v2-hd w2-wr2 wa-v2 f-ro2))
+    (irv-neg-ban irv d "r13-route-a-push-wr-lb-neg" "x86-64" m-rbx (cat v1-hd w2-wr wa-v1 f-lb))
     ;; Route B (`save-restore-reuse`): BOTH w2 variants (return + write) on v1, v2, local-buf -> ALL REJECT.
     (irv-neg irv d "r13-route-b-srr-ret-v1-neg" "x86-64" nil m-rbx (cat v1-hd w2-ret wb-v1 f-ro))
     (irv-neg irv d "r13-route-b-srr-ret-v2-neg" "x86-64" nil m-rbx (cat v2-hd w2-ret2 wb-v2 f-ro2))
     (irv-neg irv d "r13-route-b-srr-ret-lb-neg" "x86-64" nil m-rbx (cat v1-hd w2-ret wb-v1 f-lb))
-    (irv-neg irv d "r13-route-b-srr-wr-v1-neg" "x86-64" nil m-rbx (cat v1-hd w2-wr wb-v1 f-ro))
-    (irv-neg irv d "r13-route-b-srr-wr-v2-neg" "x86-64" nil m-rbx (cat v2-hd w2-wr2 wb-v2 f-ro2))
-    (irv-neg irv d "r13-route-b-srr-wr-lb-neg" "x86-64" nil m-rbx (cat v1-hd w2-wr wb-v1 f-lb))
+    (irv-neg-ban irv d "r13-route-b-srr-wr-v1-neg" "x86-64" m-rbx (cat v1-hd w2-wr wb-v1 f-ro))
+    (irv-neg-ban irv d "r13-route-b-srr-wr-v2-neg" "x86-64" m-rbx (cat v2-hd w2-wr2 wb-v2 f-ro2))
+    (irv-neg-ban irv d "r13-route-b-srr-wr-lb-neg" "x86-64" m-rbx (cat v1-hd w2-wr wb-v1 f-lb))
     ;; L2 guard pins: (a) op-3 check in cs-save-p (`136` dword store -> `w2` dword read); (b) pop taint 320 vs 64.
     (irv-neg irv d "r13-l2-op3-dword-store-neg" "x86-64" nil m-rbx (cat v1-hd w2-dw w-l2a f-ro))
     (irv-neg irv d "r13-l2-pop-taint320-neg" "x86-64" nil m-rbx (cat v1-hd w2-ret w-l2b f-ro))
@@ -2714,16 +2777,27 @@
          (l1 "(18 0) (19 2) (3 7 0 2) (4 0 0)"))
     (irv-neg irv d "r16-rax-spill-ret-v1-neg" "x86-64" nil m-rbx (funcall rax-mir nil rd t sp-rax))
     (irv-neg irv d "r16-rax-spill-ret-v2-neg" "x86-64" nil m-rbx (funcall rax-mir t rd t sp-rax))
-    (irv-neg irv d "r16-rax-spill-wr-v1-neg" "x86-64" nil m-rbx (funcall rax-mir nil wr t sp-rax))
-    (irv-neg irv d "r16-rax-spill-wr-v2-neg" "x86-64" nil m-rbx (funcall rax-mir t wr t sp-rax))
+    (irv-neg-ban irv d "r16-rax-spill-wr-v1-neg" "x86-64" m-rbx (funcall rax-mir nil wr t sp-rax))
+    (irv-neg-ban irv d "r16-rax-spill-wr-v2-neg" "x86-64" m-rbx (funcall rax-mir t wr t sp-rax))
     (irv-neg irv d "r16-rax-push-rsp-neg" "x86-64" nil m-rbx
       (funcall rax-mir t rd t "(18 0) (18 0) (1 7 4) (9 \"xfn:w3\") (11 4 16)"))
     (irv-neg irv d "r16-rdi-spill-ret-v1-neg" "x86-64" nil m-rdi (funcall rdi-mir nil rd))
     (irv-neg irv d "r16-rdi-spill-ret-v2-neg" "x86-64" nil m-rdi (funcall rdi-mir t rd))
-    (irv-neg irv d "r16-rdi-spill-wr-v1-neg" "x86-64" nil m-rdi (funcall rdi-mir nil wr))
-    (irv-neg irv d "r16-rdi-spill-wr-v2-neg" "x86-64" nil m-rdi (funcall rdi-mir t wr))
-    ;; A frame address never reaches memory, so no callee can find it there either.
-    (irv-neg irv d "r16-frame-addr-store-neg" "x86-64" nil "frame-derived address escapes through a memory store"
+    (irv-neg-ban irv d "r16-rdi-spill-wr-v1-neg" "x86-64" m-rdi (funcall rdi-mir nil wr))
+    (irv-neg-ban irv d "r16-rdi-spill-wr-v2-neg" "x86-64" m-rdi (funcall rdi-mir t wr))
+    ;; `w2` may keep its own frame address in its own frame, but not hand that slot to a callee that reads it. `f` holds no pointer here,
+    ;; so only the stored-frame-pointer check can reject these.
+    (let ((slot-mir (lambda ((v2 bool) (w3 str) (disp str)) -> str
+                      (cat (funcall hd v2) (r16-x64-fn v2 "w3" nil w3 "")
+                           (r16-x64-fn v2 "f" t (cat "(142 5 -16 0) (142 5 -32 0) (14 1 5 -16) (3 5 -24 1) (14 7 5 " disp ") (9 \"xfn:w3\")") "))\n"))))
+          (need "exposes a stored frame pointer to xfn:w3"))
+      (irv-neg irv d "r16-frame-addr-store-neg" "x86-64" nil need (funcall slot-mir t rd "-24"))
+      (irv-neg irv d "r16-frame-addr-store-v1-neg" "x86-64" nil need (funcall slot-mir nil rd "-24"))
+      (irv-neg irv d "r16-frame-addr-store-extc-neg" "x86-64" '("--allow-extern-c") need (funcall slot-mir t rd "-24"))
+      (irv-neg irv d "r16-frame-addr-store-span-neg" "x86-64" nil need (funcall slot-mir t "(2 0 7 8)" "-32"))
+      (irv-ok irv d "r16-frame-addr-store-disjoint-ok" "x86-64" nil (funcall slot-mir t rd "-32")))
+    ;; Reloading that address and passing it on still exposes the entry `rax` spilled at `[rbp-16]`, caught where `f` holds a label in `rbx`.
+    (irv-neg irv d "r16-frame-addr-reload-neg" "x86-64" nil m-rbx
       (funcall rax-mir t rd t "(3 5 -16 0) (14 1 5 -16) (3 5 -24 1) (2 7 5 -24) (9 \"xfn:w3\")"))
     ;; Controls: spill without a frame argument, and a frame argument without an entry spill.
     (irv-ok irv d "r16-rax-spill-no-fp-ok" "x86-64" nil (funcall rax-mir t "(4 0 0)" t "(3 5 -16 0) (4 7 0) (9 \"xfn:w3\")"))
@@ -2792,15 +2866,18 @@
                      (r16-a64-fn "f" 64 (cat "(adr-lbl 1 \"xbx_dr_fs_u_0\") (stur-x 31 29 -40) (stur-x 1 29 -16) (sub-i 0 29 " off ") (bl \"w3\") (movz 0 0 0)")
                                  " (8 (call \"w3\") 1)" "))\n")))))
     (irv-neg irv d "r16-a64-x29-spill-ret-neg" "aarch64" nil m-w2 (funcall spill rd "(stur-x 0 29 -16) (sub-i 0 29 16) (bl \"w3\")" "6"))
-    (irv-neg irv d "r16-a64-x29-spill-wr-neg" "aarch64" nil m-w2 (funcall spill wr "(stur-x 0 29 -16) (sub-i 0 29 16) (bl \"w3\")" "6"))
+    (irv-neg-ban irv d "r16-a64-x29-spill-wr-neg" "aarch64" m-w2 (funcall spill wr "(stur-x 0 29 -16) (sub-i 0 29 16) (bl \"w3\")" "6"))
     (irv-neg irv d "r16-a64-sp-spill-ret-neg" "aarch64" nil m-w2 (funcall spill rd "(str-x 0 31 0) (mov-rr 0 31) (bl \"w3\")" "6"))
-    (irv-neg irv d "r16-a64-sp-spill-wr-neg" "aarch64" nil m-w2 (funcall spill wr "(str-x 0 31 0) (mov-rr 0 31) (bl \"w3\")" "6"))
-    (irv-neg irv d "r16-a64-stp-spill-wr-neg" "aarch64" nil m-w2 (funcall spill wr "(movz 1 0 0) (stp-off 1 0 29 -4) (sub-i 0 29 24) (bl \"w3\")" "7"))
+    (irv-neg-ban irv d "r16-a64-sp-spill-wr-neg" "aarch64" m-w2 (funcall spill wr "(str-x 0 31 0) (mov-rr 0 31) (bl \"w3\")" "6"))
+    (irv-neg-ban irv d "r16-a64-stp-spill-wr-neg" "aarch64" m-w2 (funcall spill wr "(movz 1 0 0) (stp-off 1 0 29 -4) (sub-i 0 29 24) (bl \"w3\")" "7"))
     (irv-ok irv d "r16-a64-spill-no-fp-ok" "aarch64" nil (funcall spill "(movz 0 0 0)" "(stur-x 0 29 -16) (movz 0 0 0) (bl \"w3\")" "6"))
     (irv-ok irv d "r16-a64-fp-no-spill-ok" "aarch64" nil (funcall spill rd "(stur-x 31 29 -16) (sub-i 0 29 16) (bl \"w3\")" "6"))
     (irv-neg irv d "r16-a64-own-label-ret-neg" "aarch64" nil m-w3 (funcall own rd "16"))
-    (irv-neg irv d "r16-a64-own-label-wr-neg" "aarch64" nil m-w3 (funcall own wr "16"))
-    (irv-ok irv d "r16-a64-own-label-disjoint-ok" "aarch64" nil (funcall own wr "40"))
+    (irv-neg-ban irv d "r16-a64-own-label-wr-neg" "aarch64" m-w3 (funcall own wr "16"))
+    ;; `wr` writes through a pointer it loaded from memory, so plain `--strict-unpriv` rejects it even with a disjoint label; the
+    ;; read-only callee is the accepted disjoint case.
+    (irv-ok irv d "r16-a64-own-label-disjoint-ok" "aarch64" nil (funcall own rd "40"))
+    (irv-neg irv d "r16-a64-own-label-disjoint-wr-neg" "aarch64" nil "forbidden dereference of memory-loaded pointer without bounds proof" (funcall own wr "40"))
     ;; A label stored by an exclusive, compare-and-swap, or read-modify-write atomic escapes like any other store.
     (r16-a64-atomic-label irv d
       (list "swp-x 1 2 0" "swpal-x 1 2 0" "ldadd-x 1 2 0" "ldclral-x 1 2 0" "ldset-x 1 2 0" "cas-x 2 1 0" "casal-x 2 1 0" "stxr-x 2 1 0" "stlxr-x 2 1 0"))
@@ -3029,9 +3106,9 @@
     ;; A slot that lost its label bit on an equality edge is no longer a table base, even after joining an edge that kept it.
     (let ((ne "(bcond \"ne\" 100)") (eq2 "(bcond \"eq\" 101) (b 100) (lbl 101)")
           (ci " (14 (call \"g\") 1) (20 (call \"mix\") 1)") (m-mix "forbidden static code/data label address passed in x0 to mix"))
-      (irv-neg irv d "m1_cmp0_drop_eslots_overwrite" "aarch64" nil m-mix (m1-drop-mir "40" "0" ne ci))
-      (irv-neg irv d "m1_cmp5_drop_eslots_overwrite" "aarch64" nil m-mix (m1-drop-mir "40" "5" ne ci))
-      (irv-neg irv d "m1_cmp0_drop_eslots_overwrite_eq" "aarch64" nil m-mix
+      (irv-neg-ban irv d "m1_cmp0_drop_eslots_overwrite" "aarch64" m-mix (m1-drop-mir "40" "0" ne ci))
+      (irv-neg-ban irv d "m1_cmp5_drop_eslots_overwrite" "aarch64" m-mix (m1-drop-mir "40" "5" ne ci))
+      (irv-neg-ban irv d "m1_cmp0_drop_eslots_overwrite_eq" "aarch64" m-mix
         (m1-drop-mir "40" "0" eq2 " (16 (call \"g\") 1) (22 (call \"mix\") 1)"))
       (irv-ok irv d "m1_cmp0_other_slot" "aarch64" nil (m1-drop-mir "16" "0" ne ci)))))
 
@@ -3059,7 +3136,8 @@
                                 (_s5a (test-suite5-compile-negs alien d))
                                 (_s5b (test-suite5-irv-negs irv d))
                                 (s6 (test-suite6-r2-seal alien req-all d s3))
-                                (s7a (test-suite7a-r3-seal alien req-all d s6))
+                                (s6b (test-suite4b-struct-sigs alien req-all d s6))
+                                (s7a (test-suite7a-r3-seal alien req-all d s6b))
                                 (s7b (test-suite7b-r3-seal alien comp req-all d s7a))
                                 (_s8a (test-suite8a-r4-irv irv d))
                                 (s8b (test-suite8b-r4-compile alien req-all d s7b))

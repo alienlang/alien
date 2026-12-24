@@ -21,6 +21,7 @@
     ((equal a "--allow-wasm-atomics") "allow-wasm-atomics")
     ((equal a "--tsan-atomics") "tsan-atomics")
     ((equal a "--emit-leaf-sigs") "emit-leaf-sigs")
+    ((equal a "--allow-extern-c") "allow-extern-c")
     ((equal a "--standalone-leaves") "standalone-leaves")
     ((equal a "--emit-prelude") "emit-prelude")
     ((equal a "--import-prelude") "import-prelude")
@@ -87,6 +88,7 @@
     (print "  --tsan-atomics            Instrument Typed Alien-S atomics/fences with C11 __tsan_atomic* calls (--out-obj only)")
     (print "  --allow-extern-leaf <s..> Authorize external Typed Alien-S call-leaf symbols (<sym[:ngpr[:gpr|fp[:nfp]]],...>, repeatable)")
     (print "  --emit-leaf-sigs          Emit hidden zero-size xa_leafsig_* link-time ABI companion symbols on public defs (--out-obj only)")
+    (print "  --allow-extern-c          Permit opt-in zero-GC (extern-c ...) declarations, (leaf-addr ...), and (call-fn-ptr ...) C callbacks (--out-obj only)")
     (print "  --ir-verify-bin <path>    Path to native alien-ir-verify binary for --verify-ir (wasm32-none: --verify-wasm-fs .o audit)")
     (print "  --source <file[:d1,...]>  Repeatable multi-source input for --lean --alien-s (excludes --file)")
     (print "  --standalone-leaves       Allow standalone runtime-leaf quoted defs in --lean --alien-s")
@@ -166,7 +168,7 @@
       (equal k "hidden")
       (equal k "trap-mode") (equal k "allow-priv-isa") (equal k "allow-fp-simd") (equal k "allow-crc32") (equal k "allow-syscall")
       (equal k "allow-static-mut") (equal k "allow-tls") (equal k "allow-wasm-grow") (equal k "allow-wasm-atomics") (equal k "tsan-atomics") (equal k "tls-model")
-      (equal k "allow-extern-leaf-rev") (equal k "emit-leaf-sigs")
+      (equal k "allow-extern-c") (equal k "allow-extern-leaf-rev") (equal k "emit-leaf-sigs")
       (equal k "minos") (equal k "sdk-version") (equal k "android-api")
       (equal k "verify-ir")))
 
@@ -189,7 +191,7 @@
                       "embed-blobs-rev" "smap" "section" "sym-prefix" "leaf-align" "trap-mode"
                       "allow-priv-isa" "allow-fp-simd" "allow-crc32" "allow-syscall"
                       "allow-static-mut" "allow-tls" "allow-wasm-grow" "allow-wasm-atomics" "tsan-atomics" "tls-model"
-                      "allow-extern-leaf-rev" "emit-leaf-sigs" "ir-verify-bin")))
+                      "allow-extern-c" "allow-extern-leaf-rev" "emit-leaf-sigs" "ir-verify-bin")))
         (ln-f (xac-first-active-key opts
                 (list "sources-rev" "standalone-leaves" "roots" "emit-prelude" "import-prelude"
                       "prelude-module" "mmio-model" "isa-oracle" "model-unchecked-as-checked"
@@ -324,6 +326,8 @@
        (cat (if (equal (get opts "a64-lse") "off") "--no-a64-lse" "--a64-lse") " requires an AArch64 target"))
       ((and (not (null (get opts "ir-verify-bin"))) (not (get opts "verify-ir")))
        "--ir-verify-bin requires --verify-ir")
+      ((and (get opts "allow-extern-c") (or (not has-obj) has-elf has-bin))
+       "--allow-extern-c requires --out-obj (not --out-elf or --out-bin)")
       ((not (null (xac-fs-leaf-align-err opts))) (xac-fs-leaf-align-err opts))
       ((not (null (xac-fs-trap-mode-err opts))) (xac-fs-trap-mode-err opts))
       ((not (null serr)) serr)
@@ -573,6 +577,7 @@
               (cons "allow-wasm-grow" "--allow-wasm-grow")
               (cons "allow-wasm-atomics" "--allow-wasm-atomics")
               (cons "tsan-atomics" "--tsan-atomics")
+              (cons "allow-extern-c" "--allow-extern-c")
               (cons "verify-ir" "--verify-ir")))
       ((lambda (rv) (xac-push-opt-flag rv "--emit-leaf-sigs"
                       (or (get opts "emit-leaf-sigs") (not (null (get opts "allow-extern-leaf-rev")))))))
@@ -690,7 +695,17 @@
         ((and (pairp ty) (eq (car ty) 'slice)) (xac-fs-ext-param-counts (cdr ps) (fx+ ngpr 2) nfp))
         (t (xac-fs-ext-param-counts (cdr ps) (fx+ ngpr 1) nfp))))))
 
-;; Extract `{lsym -> (vec ngpr ret-cls nfp)}` from parsed Typed Alien-S forms, failing closed on malformed or duplicate `extern-leaf`.
+;; Bitmask of flattened GPR words of an `(extern-leaf ...)` param list declared as plain `i64`/`u64` (word 0 = bit 0).
+(def- xac-fs-ext-int-mask ((ps list) (k i64) (acc i64)) -> i64
+  (if (not (pairp ps)) acc
+    (let* ((p (car ps)) (ty (if (and (pairp p) (pairp (cdr p))) (nth 1 p) nil)))
+      (cond
+        ((or (eq ty 'f32) (eq ty 'f64)) (xac-fs-ext-int-mask (cdr ps) k acc))
+        ((and (pairp ty) (eq (car ty) 'slice)) (xac-fs-ext-int-mask (cdr ps) (fx+ k 2) acc))
+        ((and (or (eq ty 'i64) (eq ty 'u64)) (fx< k 16)) (xac-fs-ext-int-mask (cdr ps) (fx+ k 1) (fxor acc (fxshl 1 k))))
+        (t (xac-fs-ext-int-mask (cdr ps) (fx+ k 1) acc))))))
+
+;; Extract `{lsym -> (vec ngpr ret-cls nfp int-mask)}` from parsed Typed Alien-S forms, failing closed on malformed or duplicate `extern-leaf`.
 (def- xac-fs-collect-ext-specs ((forms list) (m (map str any)) (order xac-StrList)) -> (xac-Result any)
   (if (not (pairp forms))
     (cons t (cons m (reverse order)))
@@ -715,7 +730,7 @@
                  (cons nil (cat "duplicate (extern-leaf ...) declaration for: " lsym)))
                 (t (let ((cnts (xac-fs-ext-param-counts ps 0 0)))
                      (xac-fs-collect-ext-specs (cdr forms)
-                       (put m lsym (vec (car cnts) rcls (cdr cnts)))
+                       (put m lsym (vec (car cnts) rcls (cdr cnts) (xac-fs-ext-int-mask ps 0 0)))
                        (cons lsym order))))))))
         (xac-fs-collect-ext-specs (cdr forms) m order)))))
 
@@ -823,33 +838,160 @@
             ((and (fx>= u-nf 0) (not (fx= u-nf s-nf)))
              (cons nil (cat "--allow-extern-leaf FP count mismatch for '" lsym "': allowed " (str u-nf) ", source declares " (str s-nf))))
             (t (xac-fs-check-ext-allow (cdr order) src-m allow-m
-                 (cons (cat lsym ":" (str s-ng) ":" s-ret ":" (str s-nf)) acc)))))))))
+                 (cons (cat lsym ":" (str s-ng) ":" s-ret ":" (str s-nf) ":" (str (at sp 3))) acc)))))))))
 
-;; Authorize in-memory snapshot `src-bytes` against explicit caller `--allow-extern-leaf` (zero second filesystem read).
-(def- xac-fs-authorize-ext-leaves ((opts xac-Opts) (src-bytes str)) -> (xac-Result any)
+;; Typed Alien-S forms of in-memory snapshot `src-bytes`, with `--quoted-def` bodies expanded (zero second filesystem read).
+(def- xac-fs-snapshot-forms ((opts xac-Opts) (src-bytes str)) -> (xac-Result any)
   (let ((pr (try-parse-lisp src-bytes)))
     (if (not (and (vecp pr) (eq (at pr 0) 'ok)))
-      (cons nil "failed to parse source snapshot for --allow-extern-leaf verification")
+      (cons nil "failed to parse source snapshot for --verify-ir / --allow-extern-leaf")
       (let* ((raw (at pr 1))
-             (qrev (map-get-or opts "quoted-defs-rev" nil))
-             (fr (if (null qrev)
-                   (cons t raw)
-                   (let* ((ix (xac-fs-index-qdefs raw (map) (map)))
-                          (qns (xac-fs-split-qnames (reverse qrev) nil))
-                          (qr (xac-fs-qnames-stk qns 0 nil)))
-                     (if (null (car qr))
-                       qr
-                       (xac-fs-expand-qdefs-src (cdr (cdr qr)) (car ix) (cdr ix) (map) (car (cdr qr)) nil))))))
-        (if (null (car fr))
-          fr
-          (let ((sr (xac-fs-collect-ext-specs (cdr fr) (map) nil)))
-            (if (null (car sr))
-              sr
-              (let* ((src-m (car (cdr sr))) (order (cdr (cdr sr)))
-                     (ar (xac-fs-parse-allow-ext-list (reverse (map-get-or opts "allow-extern-leaf-rev" nil)) (map))))
-                (if (null (car ar))
-                  ar
-                  (xac-fs-check-ext-allow order src-m (cdr ar) nil))))))))))
+             (qrev (map-get-or opts "quoted-defs-rev" nil)))
+        (if (null qrev)
+          (cons t raw)
+          (let* ((ix (xac-fs-index-qdefs raw (map) (map)))
+                 (qns (xac-fs-split-qnames (reverse qrev) nil))
+                 (qr (xac-fs-qnames-stk qns 0 nil)))
+            (if (null (car qr))
+              qr
+              (xac-fs-expand-qdefs-src (cdr (cdr qr)) (car ix) (cdr ix) (map) (car (cdr qr)) nil))))))))
+
+;; Authorize source `forms` against explicit caller `--allow-extern-leaf`.
+(def- xac-fs-authorize-ext-leaves ((opts xac-Opts) (forms list)) -> (xac-Result any)
+  (let ((sr (xac-fs-collect-ext-specs forms (map) nil)))
+    (if (null (car sr))
+      sr
+      (let* ((src-m (car (cdr sr))) (order (cdr (cdr sr)))
+             (ar (xac-fs-parse-allow-ext-list (reverse (map-get-or opts "allow-extern-leaf-rev" nil)) (map))))
+        (if (null (car ar))
+          ar
+          (xac-fs-check-ext-allow order src-m (cdr ar) nil))))))
+
+;; Count `(cons nfp ngpr)` across a Typed Alien-S param list `((nm ty [:borrowed]) ...)` (slices count as 2 GPR words).
+(def- xac-fs-sig-counts ((ps any) (nfp i64) (ngpr i64)) -> (pair i64 i64)
+  (if (not (pairp ps))
+    (cons nfp ngpr)
+    (let* ((p (car ps)) (ty (if (and (pairp p) (pairp (cdr p))) (nth 1 p) nil)))
+      (cond
+        ((or (eq ty 'f32) (eq ty 'f64)) (xac-fs-sig-counts (cdr ps) (fx+ nfp 1) ngpr))
+        ((or (eq ty 'slice-ro) (eq ty 'slice-mut) (and (pairp ty) (eq (car ty) 'slice)))
+         (xac-fs-sig-counts (cdr ps) nfp (fx+ ngpr 2)))
+        (t (xac-fs-sig-counts (cdr ps) nfp (fx+ ngpr 1)))))))
+
+(def- xac-fs-nfp-mask ((nfp i64)) -> i64
+  (cond ((fx<= nfp 0) 0) ((fx>= nfp 8) 255) (t (fx- (fxshl 1 nfp) 1))))
+
+;; `(list csym ret-ty fp-arg-mask)` of one `(extern-c name ["csym"] (params...) -> ret ["csym"] ...)` form, or nil.
+(def- xac-fs-extc-info ((f any)) -> any
+  (if (not (and (pairp f) (eq (car f) 'extern-c) (fx>= (len f) 5)))
+    nil
+    (let* ((lead (stringp (nth 2 f))) (pi (if lead 3 2)) (ri (if lead 5 4)) (nm (nth 1 f)))
+      (if (fx<= (len f) ri)
+        nil
+        (let* ((csym (cond (lead (nth 2 f))
+                           ((and (fx> (len f) 5) (stringp (nth 5 f))) (nth 5 f))
+                           ((symbolp nm) (symbol-to-string nm))
+                           (t (str nm))))
+               (cnt (xac-fs-sig-counts (nth pi f) 0 0)))
+          (list csym (nth ri f) (xac-fs-nfp-mask (car cnt))))))))
+
+;; `(cons link-sym ret-ty)` of one `(extern-leaf name ["link_sym"] (params...) -> ret)` form, or nil.
+(def- xac-fs-extl-ret ((f any)) -> any
+  (if (not (and (pairp f) (eq (car f) 'extern-leaf) (fx>= (len f) 5)))
+    nil
+    (let* ((lead (stringp (nth 2 f))) (ri (if lead 5 4)) (nm (nth 1 f)))
+      (if (fx<= (len f) ri)
+        nil
+        (cons (cond (lead (nth 2 f)) ((symbolp nm) (symbol-to-string nm)) (t (str nm))) (nth ri f))))))
+
+;; Tail-recursive explicit-stack AST scan collecting `(vec has-cb max-args cfn-fp-mask cfn-stk-p needs-mod leaf-syms)`.
+(def- xac-fs-scan-cb-ast ((stk list) (is-a64 bool) (has-cb bool) (max-a i64) (fpm i64) (stkp bool) (nmod bool) (lsyms xac-StrList)) -> (vec any)
+  (if (null stk)
+    (vec has-cb max-a fpm stkp nmod lsyms)
+    (let ((x (car stk)) (rest (cdr stk)))
+      (if (not (pairp x))
+        (xac-fs-scan-cb-ast rest is-a64 has-cb max-a fpm stkp nmod lsyms)
+        (let ((hd (car x)))
+          (cond
+            ((eq hd 'call-fn-ptr)
+             (let* ((na (fx- (len x) 2)) (ma1 (if (fx> na max-a) na max-a))
+                    (fe (if (pairp (cdr x)) (nth 1 x) nil))
+                    (nm1 (or nmod (and (pairp fe) (not (eq (car fe) 'leaf-addr))))))
+               (xac-fs-scan-cb-ast (cons (cdr x) rest) is-a64 t ma1 fpm stkp nm1 lsyms)))
+            ((and (eq hd 'c-fn) (pairp (cdr x)))
+             (let* ((cnt (xac-fs-sig-counts (nth 1 x) 0 0))
+                    (nf (car cnt)) (ng (cdr cnt))
+                    (fm1 (fxor fpm (xac-fs-nfp-mask nf)))
+                    (sp1 (or stkp (fx> nf 8) (fx> ng (if is-a64 8 6)))))
+               (xac-fs-scan-cb-ast (cons (cdr x) rest) is-a64 has-cb max-a fm1 sp1 nmod lsyms)))
+            ((and (eq hd 'leaf-addr) (pairp (cdr x)))
+             (let ((t0 (nth 1 x)))
+               (xac-fs-scan-cb-ast rest is-a64 has-cb max-a fpm stkp nmod
+                 (cons (if (symbolp t0) (symbol-to-string t0) (str t0)) lsyms))))
+            ((eq hd 'field-get)
+             (xac-fs-scan-cb-ast (cons (cdr x) rest) is-a64 has-cb max-a fpm stkp t lsyms))
+            (t (xac-fs-scan-cb-ast (cons hd (cons (cdr x) rest)) is-a64 has-cb max-a fpm stkp nmod lsyms))))))))
+
+;; Collect `(cons mod-cfn-info def-info-map)` across module `forms` for callback FP-arg & stack-arg corroboration.
+(def- xac-fs-collect-cb-ctx ((forms any) (is-a64 bool) (mfm i64) (mstk bool) (dm map)) -> (pair (pair i64 bool) map)
+  (if (not (pairp forms))
+    (cons (cons mfm mstk) dm)
+    (let ((f (car forms)))
+      (cond
+        ((and (pairp f) (or (eq (car f) 'struct-layout) (eq (car f) 'extern-c)))
+         (let ((r (xac-fs-scan-cb-ast (list f) is-a64 nil 0 0 nil nil nil)))
+           (xac-fs-collect-cb-ctx (cdr forms) is-a64 (fxor mfm (at r 2)) (or mstk (at r 3)) dm)))
+        ((and (pairp f) (or (eq (car f) 'def) (eq (car f) 'def-)) (fx>= (len f) 5))
+         (let* ((nm (nth 1 f)) (ns (if (symbolp nm) (symbol-to-string nm) (str nm)))
+                (cnt (xac-fs-sig-counts (nth 2 f) 0 0)) (nf (car cnt)) (ng (cdr cnt)))
+           (xac-fs-collect-cb-ctx (cdr forms) is-a64 mfm mstk
+             (put dm ns (cons (xac-fs-nfp-mask nf) (or (fx> nf 8) (fx> ng (if is-a64 8 6))))))))
+        (t (xac-fs-collect-cb-ctx (cdr forms) is-a64 mfm mstk dm))))))
+
+(def- xac-fs-or-leaf-cb ((ls xac-StrList) (dm map) (fm i64) (stkp bool)) -> (pair i64 bool)
+  (if (null ls)
+    (cons fm stkp)
+    (let ((e (get-or dm (car ls) nil)))
+      (xac-fs-or-leaf-cb (cdr ls) dm (if (pairp e) (fxor fm (car e)) fm) (or stkp (and (pairp e) (cdr e)))))))
+
+;; Push `--extern-c-fp-args @fn=mask[:0]` for every `def`/`def-` containing `(call-fn-ptr ...)`.
+(def- xac-fs-push-cb-fp-args ((forms any) (is-a64 bool) (pfx str) (mci (pair i64 bool)) (dm map) (acc xac-StrList)) -> xac-StrList
+  (if (not (pairp forms))
+    acc
+    (let ((f (car forms)))
+      (if (not (and (pairp f) (or (eq (car f) 'def) (eq (car f) 'def-)) (fx>= (len f) 5)))
+        (xac-fs-push-cb-fp-args (cdr forms) is-a64 pfx mci dm acc)
+        (let ((r (xac-fs-scan-cb-ast (list (nth 2 f) (cdr (cdr (cdr (cdr f))))) is-a64 nil 0 0 nil nil nil)))
+          (if (not (at r 0))
+            (xac-fs-push-cb-fp-args (cdr forms) is-a64 pfx mci dm acc)
+            (let* ((nm (nth 1 f)) (ns (if (symbolp nm) (symbol-to-string nm) (str nm)))
+                   (lcb (xac-fs-or-leaf-cb (at r 5) dm (at r 2) (at r 3)))
+                   (nmod (at r 4))
+                   (fpm (fxor (car lcb) (if nmod (car mci) 0)))
+                   (stkp (or (cdr lcb) (and nmod (cdr mci)) (fx> (at r 1) (if is-a64 8 6))))
+                   (suf (cat "=" (cat (str fpm) (if stkp "" ":0"))))
+                   (a1 (cons (cat "@" (cat ns suf)) (cons "--extern-c-fp-args" acc)))
+                   (a2 (if (fx> (len pfx) 0) (cons (cat "@" (cat pfx (cat ns suf))) (cons "--extern-c-fp-args" a1)) a1)))
+              (xac-fs-push-cb-fp-args (cdr forms) is-a64 pfx mci dm a2))))))))
+
+;; Push `--extern-c-fp`, `--extern-c-scalar`, and `--extern-c-fp-args` corroboration flags from immutable source `forms`.
+(def- xac-fs-push-extc-scalars ((forms any) (seen xac-StrSet) (acc xac-StrList)) -> xac-StrList
+  (if (not (pairp forms))
+    acc
+    (let* ((f (car forms)) (ec (xac-fs-extc-info f)) (el (if (null ec) (xac-fs-extl-ret f) nil)))
+      (cond
+        ((and (pairp ec) (not (has seen (nth 0 ec))))
+         (let* ((cs (nth 0 ec)) (ty (nth 1 ec)) (fm (nth 2 ec))
+                (a0 (cons (cat cs (cat "=" (str fm))) (cons "--extern-c-fp-args" acc)))
+                (a1 (cond
+                      ((or (eq ty 'f32) (eq ty 'f64)) (cons cs (cons "--extern-c-fp" a0)))
+                      ((or (eq ty 'void) (eq ty 'i64) (eq ty 'u64) (eq ty 'i32) (eq ty 'u32))
+                       (cons cs (cons "--extern-c-scalar" a0)))
+                      (t a0))))
+           (xac-fs-push-extc-scalars (cdr forms) (put seen cs t) a1)))
+        ((and (pairp el) (not (has seen (car el))) (or (eq (cdr el) 'f32) (eq (cdr el) 'f64)))
+         (xac-fs-push-extc-scalars (cdr forms) (put seen (car el) t) (cons (car el) (cons "--extern-c-fp" acc))))
+        (t (xac-fs-push-extc-scalars (cdr forms) seen acc))))))
 
 ;; True when the freestanding target is `wasm32-none` (verified from the staged `.o`, not a MIR dump).
 (def- xac-fs-wasm-p ((opts xac-Opts)) -> bool
@@ -885,9 +1027,70 @@
           "--allow-tls" (get opts "allow-tls"))
         "--tsan-atomics" (get opts "tsan-atomics")))))
 
+;; Map one Typed Alien-S `extern-c` type AST to its Wasm32 `--verify-wasm-fs` valtype string(s) onto reversed `acc`.
+(def- xac-fs-wasm-ty-vts ((ty any) (acc xac-StrList)) -> xac-StrList
+  (cond
+    ((or (eq ty 'i64) (eq ty 'u64)) (cons "i64" acc))
+    ((eq ty 'f32) (cons "f32" acc))
+    ((eq ty 'f64) (cons "f64" acc))
+    ((and (pairp ty) (eq (car ty) 'slice)) (cons "i64" (cons "i32" acc)))
+    (t (cons "i32" acc))))
+
+;; Format Wasm32 `--verify-wasm-fs` parameter list from Typed Alien-S `extern-c` params `((nm ty [:borrowed]) ...)`.
+(def- xac-fs-wasm-extc-params ((ps any) (acc xac-StrList)) -> xac-StrList
+  (if (not (pairp ps))
+    (reverse acc)
+    (let ((p (car ps)))
+      (xac-fs-wasm-extc-params (cdr ps)
+        (if (and (pairp p) (pairp (cdr p))) (xac-fs-wasm-ty-vts (nth 1 p) acc) acc)))))
+
+;; Join strings with `","` tail-recursively.
+(def- xac-fs-join-comma ((xs xac-StrList) (acc xac-StrList)) -> str
+  (if (null xs)
+    (bytes-concat (reverse acc))
+    (xac-fs-join-comma (cdr xs) (if (null acc) (cons (car xs) acc) (cons (car xs) (cons "," acc))))))
+
+;; Format one `(extern-c name ["csym"] (params...) -> ret ["csym"])` form as `"sym:params->results"` for `--verify-wasm-fs`, or nil.
+(def- xac-fs-wasm-extc-entry ((f any)) -> any
+  (if (not (and (pairp f) (eq (car f) 'extern-c) (pairp (cdr f)) (pairp (cdr (cdr f)))
+                (pairp (cdr (cdr (cdr f)))) (pairp (cdr (cdr (cdr (cdr f)))))))
+    nil
+    (let* ((nm (nth 1 f))
+           (lead-sym (stringp (nth 2 f)))
+           (ok (or (not lead-sym) (pairp (cdr (cdr (cdr (cdr (cdr f))))))))
+           (ps (if lead-sym (nth 3 f) (nth 2 f)))
+           (rty (if (and lead-sym ok) (nth 5 f) (nth 4 f)))
+           (tail (if lead-sym (if ok (cdr (cdr (cdr (cdr (cdr (cdr f)))))) nil) (cdr (cdr (cdr (cdr (cdr f)))))))
+           (csym
+             (cond
+               (lead-sym (nth 2 f))
+               ((and (pairp tail) (stringp (car tail))) (car tail))
+               ((symbolp nm) (symbol-to-string nm))
+               (t (str nm))))
+           (pvs (if ok (xac-fs-wasm-extc-params ps nil) nil))
+           (pstr (if (null pvs) "()" (xac-fs-join-comma pvs nil)))
+           (rstr (if (eq rty 'void) "()" (car (xac-fs-wasm-ty-vts rty nil)))))
+      (if ok (cons csym (cat csym (cat ":" (cat pstr (cat "->" rstr))))) nil))))
+
+;; Scan parsed top-level module forms collecting unique `extern-c` allowlist entries in declaration order.
+(def- xac-fs-wasm-extc-scan ((forms any) (seen map) (acc xac-StrList)) -> xac-StrList
+  (if (not (pairp forms))
+    (reverse acc)
+    (let ((e (xac-fs-wasm-extc-entry (car forms))))
+      (if (and (pairp e) (not (has seen (car e))))
+        (xac-fs-wasm-extc-scan (cdr forms) (put seen (car e) t) (cons (cdr e) acc))
+        (xac-fs-wasm-extc-scan (cdr forms) seen acc)))))
+
+;; Synthesize exact `--allow-extern-c <sym:sig,...|none>` manifest for `alien-ir-verify --verify-wasm-fs` from the immutable
+;; source snapshot `src-bytes` (zero second filesystem read).
+(def- xac-fs-wasm-extc-manifest ((src-bytes str)) -> str (!try)
+  (let* ((pr (xac-parse-lisp src-bytes))
+         (ents (if (car pr) (xac-fs-wasm-extc-scan (cdr pr) (map) nil) nil)))
+    (if (null ents) "none" (xac-fs-join-comma ents nil))))
+
 ;; Run independent Tier-B alien-ir-verify over the staged MIR dump (or staged wasm32-none `.o`) using the caller-authorized
-;; extern-leaf allowlist (never auto-granted from source) before publishing.
-(def- xac-fs-run-ir-verify ((opts xac-Opts) (irv-bin str) (mir-path str) (obj-path any) (ext-arg any) (t0 i64)) -> (xac-Result i64) (!io !fs !exec !try)
+;; extern-leaf allowlist (never auto-granted from source) and the scalar `extern-c` returns of source `forms` before publishing.
+(def- xac-fs-run-ir-verify ((opts xac-Opts) (irv-bin str) (mir-path str) (obj-path any) (ext-arg any) (src-bytes str) (forms any) (t0 i64)) -> (xac-Result i64) (!io !fs !exec !try)
   (if (not (xac-regular-file-p mir-path))
     (cons nil (xac-err-opts opts "verify-ir" (if (xac-fs-wasm-p opts) "compiler produced no .o for --verify-ir"
                                                "compiler produced no MIR dump for --verify-ir") 1 t0))
@@ -898,10 +1101,20 @@
            (r3s (xac-push-opt-flag r3 "--smap" (get opts "smap")))
            (r4 (xac-push-opt-flag r3s "--allow-fp-simd" (get opts "allow-fp-simd")))
            (r5 (xac-push-opt-flag r4 "--allow-bounded-recursion" (get opts "allow-bounded-recursion")))
-           (r6 (xac-push-opt-kv r5 "--max-stack-bytes" (get opts "max-stack-bytes")))
-           (r7 (xac-push-opt-flag r6 "--allow-crc32" (get opts "allow-crc32")))
-           (r8 (xac-push-opt-kv r7 "--allow-extern-leaf" ext-arg))
-           (ex (sys-exec (reverse (xac-push-opt-flag r8 "--allow-syscall" (get opts "allow-syscall"))) ""))
+           (r5b (xac-push-opt-kv r5 "--max-stack-bytes" (get opts "max-stack-bytes")))
+           (r5c (xac-push-opt-flag r5b "--allow-crc32" (get opts "allow-crc32")))
+           (r5d (xac-push-opt-flag r5c "--allow-syscall" (get opts "allow-syscall")))
+           (r6 (if (and (xac-fs-wasm-p opts) (get opts "allow-extern-c"))
+                 (xac-push-opt-kv r5d "--allow-extern-c" (xac-fs-wasm-extc-manifest src-bytes))
+                 (let ((r5e (xac-push-opt-flag r5d "--allow-extern-c" (get opts "allow-extern-c"))))
+                   (if (get opts "allow-extern-c")
+                     (let* ((is-a64 (xac-starts-with-p (xac-target-name opts) "aarch64"))
+                            (pfx (if (stringp (get opts "sym-prefix")) (get opts "sym-prefix") ""))
+                            (cbctx (xac-fs-collect-cb-ctx forms is-a64 0 nil (map)))
+                            (r5f (xac-fs-push-extc-scalars forms (map) r5e)))
+                       (xac-fs-push-cb-fp-args forms is-a64 pfx (car cbctx) (cdr cbctx) r5f))
+                     r5e))))
+           (ex (sys-exec (reverse (xac-push-opt-kv r6 "--allow-extern-leaf" ext-arg)) ""))
            (rc (nth 0 ex))
            (out (nth 1 ex))
            (err (nth 2 ex))
@@ -932,14 +1145,15 @@
               (xac-emit-json-err "compile" (xac-pick-err-msg out err miss-err) 1 t0)
               (progn (xac-forward-io out err) (xac-err miss-err))))
           (let* ((need-auth (or (get opts "verify-ir") (not (null (get opts "allow-extern-leaf-rev")))))
-                 (auth-res (if need-auth (xac-fs-authorize-ext-leaves opts src-bytes) (cons t nil))))
+                 (fr (if need-auth (xac-fs-snapshot-forms opts src-bytes) (cons t nil)))
+                 (auth-res (if (and need-auth (car fr)) (xac-fs-authorize-ext-leaves opts (cdr fr)) fr)))
             (if (null (car auth-res))
               (progn (xac-fs-rm-dirs all-dirs)
                      (xac-err-opts opts (if (get opts "verify-ir") "verify-ir" "cli") (cdr auth-res) 1 t0))
               (let* ((mir-path (if (xac-fs-wasm-p opts) (xac-fs-find-staged staged "out-obj")
                                  (or tmp-mir (xac-fs-find-staged staged "emit-mir"))))
                      (iv-res (if (get opts "verify-ir")
-                               (xac-fs-run-ir-verify opts irv-bin mir-path (xac-fs-find-staged staged "out-obj") (cdr auth-res) t0)
+                               (xac-fs-run-ir-verify opts irv-bin mir-path (xac-fs-find-staged staged "out-obj") (cdr auth-res) src-bytes (cdr fr) t0)
                                (cons t 0))))
                 (if (null (car iv-res))
                   (progn (xac-fs-rm-dirs all-dirs) (cdr iv-res))

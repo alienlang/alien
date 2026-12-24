@@ -2141,7 +2141,7 @@
     (let ((lf (car leaves)))
       (xa-fs-def-sym-set (cdr leaves) (put (put m (nth 0 lf) t) (nth 1 lf) t)))))
 ;; Validate `extern-leaf` symbols against reserved names, `--trap-mode`, duplicates, local leaves, and `.rodata`; returns `{link-sym -> meta}`.
-(def- xa-fs-validate-ext-loop (exts def-m ro-set trap-mode trap-sym ext-m)
+(def- xa-fs-validate-ext-loop (exts def-m ro-set trap-mode trap-sym om cache ext-m)
   (if (null exts)
     ext-m
     (let* ((ex (car exts)) (lsym (nth 1 ex)))
@@ -2158,12 +2158,84 @@
          (error (cat "freestanding: extern-leaf symbol collides with .rodata symbol: " lsym)))
         ((has ext-m lsym)
          (error (cat "freestanding: duplicate extern-leaf symbol: " lsym)))
-        (t (xa-fs-validate-ext-loop (cdr exts) def-m ro-set trap-mode trap-sym (put ext-m lsym ex)))))))
-;; Validate all `extern-leaf` declarations and return map `{link-sym -> ext-meta}`.
-(def xa-fs-validate-ext-syms (ext-leaves leaves ro-set trap-mode trap-sym)
+        (t (let ((pr (xa-fs-leaf-sig-sym-cached lsym (nth 2 ex) (nth 4 ex) om cache)))
+             (xa-fs-validate-ext-loop (cdr exts) def-m ro-set trap-mode trap-sym om (cdr pr)
+               (put ext-m lsym (xa-append-fast ex (list (car pr)))))))))))
+;; Validate all `extern-leaf` declarations and return map `{link-sym -> ext-meta}` (`nth 7` = its `xa_leafsig_*` companion symbol).
+(def xa-fs-validate-ext-syms (ext-leaves leaves ro-set trap-mode trap-sym structs)
   (if (null ext-leaves)
     (map)
-    (xa-fs-validate-ext-loop ext-leaves (xa-fs-def-sym-set leaves (map)) ro-set trap-mode trap-sym (map))))
+    (xa-fs-validate-ext-loop ext-leaves (xa-fs-def-sym-set leaves (map)) ro-set trap-mode trap-sym (xa-fs-struct-sigs structs (map)) (map) (map))))
+;; Format struct fields `(name off width type)` as `(cons text type-list)` for `xa-fs-struct-sigs`.
+(def- xa-fs-struct-sig-fields (fs acc tys)
+  (if (null fs)
+    (cons (bytes-concat (reverse acc)) (reverse tys))
+    (let* ((f (car fs)) (fty (nth 3 f)))
+      (xa-fs-struct-sig-fields (cdr fs)
+        (cons (cat ";" (cat (nth 0 f) (cat "@" (cat (str (nth 1 f)) (cat "+" (cat (str (nth 2 f)) (cat ":" (str fty)))))))) acc)
+        (cons fty tys)))))
+;; Map each struct in `structs` (`(name size fields packed-p)`) to `(cons own-layout-text field-types)`.
+(def- xa-fs-struct-own-sigs (structs m)
+  (if (null structs)
+    m
+    (let ((s (car structs)))
+      (xa-fs-struct-own-sigs (cdr structs)
+        (put m (nth 0 s) (xa-fs-struct-sig-fields (nth 2 s) (list (cat (str (nth 1 s)) (if (nth 3 s) ":packed" ""))) nil))))))
+;; Tail-recursive Tarjan-lowlink DFS computing canonical transitive SHA-256 layout hashes in aggregate O(V + E)
+;; across all leaves: every acyclic or self-contained-cycle struct (`low >= depth`) is memoized once in `cache`
+;; so an N-struct chain with 1 leaf per struct visits O(N) nodes total, while mutual-cycle back-edges emit
+;; `@cycle:<nm>` without poisoning `cache` for interior SCC nodes (preserving declaration-order independence).
+(def- xa-fs-struct-hash-dfs (stk om active cache)
+  (let* ((fr (car stk)) (nm (nth 0 fr)) (rem (nth 1 fr)) (acc (nth 2 fr)) (dep (nth 3 fr)) (low (nth 4 fr))
+         (tail (cdr stk)))
+    (if (null rem)
+      (let* ((h (xa-xif-sha256-hex (bytes-concat (reverse acc))))
+             (act1 (del active nm))
+             (cache1 (if (fx>= low dep) (put cache nm h) cache)))
+        (if (null tail)
+          (cons h cache1)
+          (let* ((p (car tail)) (pl (nth 4 p))
+                 (p1 (list (nth 0 p) (nth 1 p) (cons (cat "|" (cat nm (cat "=" h))) (nth 2 p)) (nth 3 p) (if (fx< low pl) low pl))))
+            (xa-fs-struct-hash-dfs (cons p1 (cdr tail)) om act1 cache1))))
+      (let ((x (car rem)) (r1 (cdr rem)))
+        (if (pairp x)
+          (xa-fs-struct-hash-dfs (cons (list nm (cons (car x) (cons (cdr x) r1)) acc dep low) tail) om active cache)
+          (let ((ch (cond ((stringp x) x) ((and (not (null x)) (symbolp x)) (symbol-to-string x)) (t ""))))
+            (cond
+              ((not (has om ch))
+               (xa-fs-struct-hash-dfs (cons (list nm r1 acc dep low) tail) om active cache))
+              ((has cache ch)
+               (xa-fs-struct-hash-dfs (cons (list nm r1 (cons (cat "|" (cat ch (cat "=" (get cache ch)))) acc) dep low) tail) om active cache))
+              ((has active ch)
+               (let* ((cd (get active ch)) (nl (if (fx< cd low) cd low)))
+                 (xa-fs-struct-hash-dfs (cons (list nm r1 (cons (cat "|@cycle:" ch) acc) dep nl) tail) om active cache)))
+              (t
+               (let* ((own (get om ch)) (nd (fx+ dep 1))
+                      (cfr (list ch (cdr own) (list (cat ch (cat "=" (car own)))) nd 999999))
+                      (pfr (list nm r1 acc dep low)))
+                 (xa-fs-struct-hash-dfs (cons cfr (cons pfr tail)) om (put active ch nd) cache))))))))))
+
+;; Map each declared struct name in `structs` to `(cons own-layout-text field-types)` in O(total fields);
+;; transitive SHA-256 layout hashes are computed lazily and memoized in O(V + E) aggregate ONLY for reachable structs.
+(def xa-fs-struct-sigs (structs m)
+  (xa-fs-struct-own-sigs structs m))
+;; Concatenate `:name=hash` for every struct in `om` named anywhere in the types on work stack `stk`, memoizing
+;; every acyclic/closed reachable struct's SHA-256 hash in `cache` in aggregate O(V + E).
+(def- xa-fs-sig-layouts (stk om cache acc)
+  (if (null stk)
+    (cons (bytes-concat (reverse acc)) cache)
+    (let ((x (car stk)))
+      (if (pairp x)
+        (xa-fs-sig-layouts (cons (car x) (cons (cdr x) (cdr stk))) om cache acc)
+        (let ((nm (cond ((stringp x) x) ((and (not (null x)) (symbolp x)) (symbol-to-string x)) (t ""))))
+          (if (not (has om nm))
+            (xa-fs-sig-layouts (cdr stk) om cache acc)
+            (let* ((pr (if (has cache nm)
+                         (cons (get cache nm) cache)
+                         (let ((own (get om nm)))
+                           (xa-fs-struct-hash-dfs (list (list nm (cdr own) (list (cat nm (cat "=" (car own)))) 0 999999))
+                             om (put (map) nm 0) cache)))))
+              (xa-fs-sig-layouts (cdr stk) om (cdr pr) (cons (cat ":" (cat nm (cat "=" (car pr)))) acc)))))))))
 ;; Format one parsed Typed Alien-S parameter kind into its canonical link-time ABI signature token.
 (def- xa-fs-sig-pkind (pk)
   (cond
@@ -2178,40 +2250,50 @@
     ((and (pairp pk) (eq (car pk) 'ptr))
      (cat "ptr:" (cat (str (nth 1 pk)) (if (nth 2 pk) ":mut" ":ro"))))
     (t (str pk))))
-;; Join canonical parameter kind strings with `","`.
-(def- xa-fs-sig-params-str (ps acc)
+;; Join canonical parameter kind strings with `","`, each followed by the layout hashes of structs it names, returning `(cons text cache')`.
+(def- xa-fs-sig-params-str (ps om cache acc)
   (if (null ps)
-    (bytes-concat (reverse acc))
-    (let ((tok (xa-fs-sig-pkind (nth 1 (car ps)))))
-      (xa-fs-sig-params-str (cdr ps) (if (null acc) (cons tok acc) (cons tok (cons "," acc)))))))
-;; Compute the deterministic link-time ABI companion symbol `xa_leafsig_<sym>_<sha256_16>` for a public or external leaf.
-(def xa-fs-leaf-sig-sym (sym params ret-ty)
-  (let* ((s (cat "(" (cat (xa-fs-sig-params-str params nil) (cat ")->" (str ret-ty)))))
+    (cons (bytes-concat (reverse acc)) cache)
+    (let* ((pk (nth 1 (car ps))) (pr (xa-fs-sig-layouts (list pk) om cache nil))
+           (tok (cat (xa-fs-sig-pkind pk) (car pr))))
+      (xa-fs-sig-params-str (cdr ps) om (cdr pr) (if (null acc) (cons tok acc) (cons tok (cons "," acc)))))))
+;; Compute `(cons sig cache')` for `xa_leafsig_<sym>_<sha256_16>` covering only structs reachable from `(params, ret-ty)`.
+(def- xa-fs-leaf-sig-sym-cached (sym params ret-ty om cache)
+  (let* ((pp (xa-fs-sig-params-str params om cache nil))
+         (rp (xa-fs-sig-layouts (list ret-ty) om (cdr pp) nil))
+         (s (cat "(" (cat (car pp) (cat ")->" (cat (str ret-ty) (car rp))))))
          (h (sub (xa-xif-sha256-hex s) 0 16)))
-    (cat "xa_leafsig_" (cat sym (cat "_" h)))))
+    (cons (cat "xa_leafsig_" (cat sym (cat "_" h))) (cdr rp))))
+;; Compute the deterministic link-time ABI companion symbol `xa_leafsig_<sym>_<sha256_16>` for a public or external leaf, covering the
+;; layout (`sm`, from `xa-fs-struct-sigs`) of every struct its signature names.
+(def xa-fs-leaf-sig-sym (sym params ret-ty sm)
+  (car (xa-fs-leaf-sig-sym-cached sym params ret-ty sm (map))))
 ;; Extract optional tail metadata slot `(text-sec-name text-align explicit-sizes-map [gc-implicit])` from `bundle`,
 ;; defaulting to `(".text" 64 nil nil)`.
 ;; Build global definitions for public `def` leaves, plus optional zero-size hidden `xa_leafsig_<emit>_<h16>` ABI
 ;; companion symbols (`.bss` offset 0 size 0 `STT_NOTYPE` `STV_HIDDEN` on ELF64 so they never shadow `emit` in
 ;; debuggers/symbolizers or `.dynsym` AND link cleanly under GNU `ld.bfd` 2.35-2.41 `-fPIE -pie`/`-shared -z defs`,
-;; `gold`, and `lld`; `N_PEXT` `N_ALT_ENTRY` on Mach-O64) ONLY when `emit-sigs-p` is enabled.
-(def xa-fs-layout-to-gdefs-sig (lay leaves hidden-p emit-sigs-p is-macho acc)
+;; `gold`, and `lld`; `N_PEXT` `N_ALT_ENTRY` on Mach-O64) ONLY when `emit-sigs-p` is enabled
+;; (then it is the `xa-fs-struct-sigs` map, else nil).
+(def- xa-fs-layout-to-gdefs-sig-loop (lay leaves hidden-p emit-sigs-p cache is-macho acc)
   (if (or (null lay) (null leaves))
     (reverse acc)
     (let* ((e (car lay)) (lf (car leaves)))
       (if (nth 8 e)
-        (xa-fs-layout-to-gdefs-sig (cdr lay) (cdr leaves) hidden-p emit-sigs-p is-macho acc)
+        (xa-fs-layout-to-gdefs-sig-loop (cdr lay) (cdr leaves) hidden-p emit-sigs-p cache is-macho acc)
         (let* ((emit (nth 2 e)) (off (nth 3 e)) (sz (nth 4 e))
                (g1 (if hidden-p (list emit 'text off sz 'func 'hidden)
-                     (xa-obj-mk-sym emit 'text off sz 'func)))
-               (acc1 (if (not emit-sigs-p)
-                       (cons g1 acc)
-                       (let* ((sig (xa-fs-leaf-sig-sym emit (nth 2 lf) (nth 6 lf)))
-                              (g2 (if is-macho
-                                    (list sig 'text off 0 'notype 'hidden)
-                                    (list sig 'bss 0 0 'notype 'hidden))))
-                         (cons g2 (cons g1 acc))))))
-          (xa-fs-layout-to-gdefs-sig (cdr lay) (cdr leaves) hidden-p emit-sigs-p is-macho acc1))))))
+                     (xa-obj-mk-sym emit 'text off sz 'func))))
+          (if (not emit-sigs-p)
+            (xa-fs-layout-to-gdefs-sig-loop (cdr lay) (cdr leaves) hidden-p emit-sigs-p cache is-macho (cons g1 acc))
+            (let* ((pr (xa-fs-leaf-sig-sym-cached emit (nth 2 lf) (nth 6 lf) emit-sigs-p cache))
+                   (g2 (if is-macho
+                         (list (car pr) 'text off 0 'notype 'hidden)
+                         (list (car pr) 'bss 0 0 'notype 'hidden))))
+              (xa-fs-layout-to-gdefs-sig-loop (cdr lay) (cdr leaves) hidden-p emit-sigs-p (cdr pr) is-macho
+                (cons g2 (cons g1 acc))))))))))
+(def xa-fs-layout-to-gdefs-sig (lay leaves hidden-p emit-sigs-p is-macho acc)
+  (xa-fs-layout-to-gdefs-sig-loop lay leaves hidden-p emit-sigs-p (map) is-macho acc))
 ;; Collect deduplicated referenced `extern-leaf` symbol names (excluding trap symbols) from `trelocs`.
 (def- xa-fs-used-ext-leaf-syms (trelocs ext-set seen acc)
   (if (null trelocs)
@@ -2225,7 +2307,7 @@
   (if (null syms)
     (list (reverse nt) (reverse nr) (reverse ne) es)
     (let* ((sn (car syms)) (ex (get ext-set sn))
-           (sig (xa-fs-leaf-sig-sym sn (nth 2 ex) (nth 4 ex))))
+           (sig (nth 7 ex)))
       (xa-fs-elf-sig-loop (cdr syms) ext-set
         (cons (xa-obj-mk-treloc 0 'elf-none 'ext sig 0 0) nt)
         (cons (list 0 0 sig 0) nr)
@@ -2254,7 +2336,7 @@
   (if (null syms)
     (cons (cons '(brk 0) (reverse acc)) es)
     (let* ((sn (car syms)) (ex (get ext-set sn))
-           (sig (xa-fs-leaf-sig-sym sn (nth 2 ex) (nth 4 ex))))
+           (sig (nth 7 ex)))
       (xa-fs-macho-fn-sig-insts (cdr syms) ext-set (put es sig 'sig) (cons (list 'macho-sig-b sig) acc)))))
 ;; Inject per-atom Mach-O64 signature-check stubs inside EVERY calling leaf's own subsection (atom) so `ld64.lld -dead_strip`
 ;; can never strip a signature check while keeping the calling leaf alive; leaves with zero extern calls pay +0 B.
@@ -2333,8 +2415,9 @@
               (fx= (char-code-at code (fx+ off 2)) 0) (fx= (char-code-at code (fx+ off 3)) 0)
               (fx= (char-code-at code (fx+ off 4)) 15) (fx= (char-code-at code (fx+ off 5)) 11))
          (xa-fs-x64-verify-relocs-ext (cdr r4s) code trap-sym ext-set))
-        ((and (fx= rt 4) (or (and (mapp ext-set) (pairp (get ext-set sym))) (xa-fs-tsan-sym-p sym)) (fx= add -4) (fx>= off 1) (fx<= (fx+ off 4) (len code))
-              (let ((opb (char-code-at code (fx- off 1)))) (or (fx= opb 232) (fx= opb 233)))
+        ((and (fx= rt 4) (or (and (mapp ext-set) (has ext-set sym) (not (eq (get ext-set sym) 'sig))) (xa-fs-tsan-sym-p sym)) (fx= add -4) (fx>= off 1) (fx<= (fx+ off 4) (len code))
+              ;; Only `extern-leaf` (pair metadata) and TSan hooks may be tail-jumped; `extern-c` must keep `call`.
+              (let ((opb (char-code-at code (fx- off 1)))) (or (fx= opb 232) (and (fx= opb 233) (or (pairp (get ext-set sym)) (xa-fs-tsan-sym-p sym)))))
               (fx= (char-code-at code off) 0) (fx= (char-code-at code (fx+ off 1)) 0)
               (fx= (char-code-at code (fx+ off 2)) 0) (fx= (char-code-at code (fx+ off 3)) 0))
          (xa-fs-x64-verify-relocs-ext (cdr r4s) code trap-sym ext-set))
@@ -2363,7 +2446,7 @@
         ((and (fx= rt 283) (xa-fs-tsan-sym-p sym) (fx= add 0) (fx>= off 0) (fx<= (fx+ off 4) (len code))
               (let ((w4 (sub code off (fx+ off 4)))) (or (equal w4 (bytes-u32 2483027968)) (equal w4 (bytes-u32 335544320)))))
          (xa-fs-a64-verify-relocs-ext (cdr r4s) code trap-sym ext-set))
-        ((and (fx= rt 283) (mapp ext-set) (pairp (get ext-set sym)) (fx= add 0) (fx>= off 0) (fx<= (fx+ off 4) (len code))
+        ((and (fx= rt 283) (mapp ext-set) (has ext-set sym) (not (eq (get ext-set sym) 'sig)) (fx= add 0) (fx>= off 0) (fx<= (fx+ off 4) (len code))
               (equal (sub code off (fx+ off 4)) (bytes-u32 2483027968)))
          (xa-fs-a64-verify-relocs-ext (cdr r4s) code trap-sym ext-set))
         ((and (fx= rt 282) (mapp ext-set) (eq (get ext-set sym) 'sig) (fx= add 0) (fx>= off 0) (fx<= (fx+ off 4) (len code))

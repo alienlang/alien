@@ -344,7 +344,7 @@ Calls and control (H and L share these):
 - **`call.clo c args`:** closure call
 - **`call.rt R args`:** runtime ABI call (§7.4)
 - **`call.ext (sym S) (i N) args`:** privileged external C-ABI call (`N` = fixed arg count for variadics, `0` = non-variadic); raw scalar operands/return only (never `val`), `may-safepoint`, flushes `hp`/`hl`, chains FP-segment, clobbers caller-saved + root regs
-- **`call.ext.raw (sym S) (i N) args`:** privileged host-ABI raw C call (`nogc`); emits a plain C call without touching TC, `gs:`/`x28`, `hp`/`hl`, or FP-segment (used inside `--lib` lifecycle routines running on host TLS)
+- **`call.ext.raw (sym S) (i N) args`:** privileged host-ABI raw C call (`nogc`); emits a plain C call without touching TC, `gs:`/`x28`, `hp`/`hl`, or FP-segment (used inside `--lib` lifecycle routines running on host TLS). Typed Alien-S `extern-c` and `call-fn-ptr` calls whose declared return type is `(c-fn ...)` carry the `ext-cb-ret` attribute; the backends mark those call sites and freestanding `--emit-mir` dumps record their instruction indices as `(ext-cb-ret IDX ...)` evidence, which `alien-ir-verify --strict-unpriv --allow-extern-c` validates before granting the returned value callback provenance
 - **`tailcall` `tailcall.u` `tailcall.clo` `tailcall.rt`:** guaranteed, terminators
 - **`h.mv.call`:** dynamic-arity values
 - **`h.catch.enter` `h.catch.exit` `h.catch-ret`:** [`catch-return`](language-guide.md#conditionals-branching--non-local-return-catch-return) region (§5.6)

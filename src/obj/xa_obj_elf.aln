@@ -1913,6 +1913,16 @@
          (ehdr-str (xa-obj-elf-blist-str-loop (reverse (xa-obj-elf-push-ehdr e-machine (nth 2 lay) (xa-list-len secs1) sh-shstr nil)) nil 0 nil)))
     (bytes-concat (list ehdr-str (nth 0 lay) (nth 1 lay)))))
 
+;; Index global `.text` symbols `(name -> (1 . off))` into `local-m` so internal `a64-adrp`/`a64-add-lo12` can reference public leaves.
+(def- xa-obj-elf-add-glob-text-locs (gdefs m)
+  (if (null gdefs)
+    m
+    (let ((g (car gdefs)))
+      (xa-obj-elf-add-glob-text-locs (cdr gdefs)
+        (if (and (eq (xa-obj-sym-sec g) 'text) (not (has m (xa-obj-sym-name g))))
+          (put m (xa-obj-sym-name g) (cons 1 (xa-obj-sym-off g)))
+          m)))))
+
 ;; Emit a standard ELF64 relocatable object (ET_REL) from an ObjBundle (single-`.text` by default, or per-function
 ;; `.text.<sym>` + `.data.<xclo>` sections under `--lib --function-sections`). When `want-shift-p` is true, returns
 ;; `(obj-bytes . shift-info)` where `shift-info` is `(troots . cum-pad)` whenever NOP prefix padding was inserted.
@@ -1937,7 +1947,7 @@
          (gpair (xa-obj-elf-scan-defs global-defs text-sz data-sz bss-sz ro-sz t (map) nil))
          (gseen (car gpair))
          (lpair (xa-obj-elf-scan-defs local-defs text-sz data-sz bss-sz ro-sz nil (map) (cdr gpair)))
-         (local-m (car lpair)) (_ (xa-obj-elf-check-exts ext-syms gseen))
+         (local-m (xa-obj-elf-add-glob-text-locs global-defs (car lpair))) (_ (xa-obj-elf-check-exts ext-syms gseen))
          (nxt (xa-obj-elf-next-map (xa-obj-elf-sort-ints (cdr lpair)) text-sz (map)))
          (gr0 (xa-obj-b-gc-roots bundle))
          (gc-req (and (not (null gr0)) (xa-obj-b-lib-p bundle) (equal (xa-obj-b-fmt bundle) "elf64")
@@ -2819,14 +2829,6 @@
              ((not (fx= (fxand rd xbit) 0)) nil)
              ((not (fx= (fxand wr xbit) 0)) t)
              (t (xa-avx-xmm-dead-p rest xbit xlive-m (fx- fuel 1))))))))))
-;; Exact byte size of 128-bit VEX (`0F` map, W=0, L=0) reg-reg op: 4 B (`C5`) when `rm < 8`, else 5 B (`C4`).
-(def- xa-vex128-rr-size (rm) (if (fx< rm 8) 4 5))
-;; Emit 128-bit VEX (`0F` map, W=0, L=0) reg-reg op `opc` with `pp`, `dst`, `vvvv`, `rm`.
-(def- xa-enc-vex128-rr (pp opc dst vvvv rm acc)
-  (let ((b2 (xa-vex-b2-pp 0 vvvv 0 pp)) (mrm (xa-modrm 3 (xa-reg-lo dst) (xa-reg-lo rm))))
-    (if (fx< rm 8)
-      (cons (xa-pk4 197 (fxor (fxshl (fx- 1 (xa-reg-hi dst)) 7) b2) opc mrm) acc)
-      (cons (xa-pk5 196 (xa-vex-b1 (xa-reg-hi dst) 1 1) b2 opc mrm) acc))))
 ;; Exact byte size of 128-bit VEX (`0F` map, W=0, L=0) `[base+disp]` op.
 (def- xa-vex128-mem-size (base disp) (fx+ (if (fx< base 8) 3 4) (xa-mem-tail-len base disp)))
 ;; Emit 128-bit VEX (`0F` map, W=0, L=0) `[base+disp]` op `opc` with `pp`, `reg`, `vvvv`, `base`, `disp`.

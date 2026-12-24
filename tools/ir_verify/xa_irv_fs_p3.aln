@@ -2485,14 +2485,14 @@
               (xav-s-vec-or (at a 2) (at b 2) 0 (vec-len (at a 2))) (fxor (at a 3) (at b 3))
               (xav-p3-css-union (at a 4) (at b 4)))))))
 
-;; Set `t0[r] = val` (replace!) for all set bits `r` in `n`-bit AArch64 register mask `m`.
-(def xav-a64-s-put-mask ((t0 vec) (m i64) (val i64) (r i64) (n i64)) -> vec
+;; Set `t0[r] = val` (replace!) for all set bits `r` in `n`-bit register mask `m`.
+(def xav-s-put-mask ((t0 vec) (m i64) (val i64) (r i64) (n i64)) -> vec
   (cond
     ((or (fx= m 0) (fx>= r n)) t0)
-    ((fx= (fxand m 1) 0) (xav-a64-s-put-mask t0 (fxshr m 1) val (fx+ r 1) n))
-    (t (xav-a64-s-put-mask (put t0 r val) (fxshr m 1) val (fx+ r 1) n))))
+    ((fx= (fxand m 1) 0) (xav-s-put-mask t0 (fxshr m 1) val (fx+ r 1) n))
+    (t (xav-s-put-mask (put t0 r val) (fxshr m 1) val (fx+ r 1) n))))
 
-;; Union (`fxor`) `val` into `t0[r]` for all set bits `r` in `n`-bit AArch64 register mask `m`.
+;; Union (`fxor`) `val` into `t0[r]` for all set bits `r` in `n`-bit register mask `m`.
 (def xav-a64-s-or-put-mask ((t0 vec) (m i64) (val i64) (r i64) (n i64)) -> vec
   (cond
     ((or (fx= m 0) (fx= val 0) (fx>= r n)) t0)
@@ -2506,12 +2506,12 @@
     ((stp-d-off stp-q-off) (fxor (xav-a64-vbit (xav-i1 ins)) (xav-a64-vbit (xav-i2 ins))))
     (else 0)))
 
-;; Bitwise OR of `t0[r]` for all set bits `r` in `n`-bit AArch64 register mask `m`.
-(def xav-a64-s-or-mask ((t0 vec) (m i64) (r i64) (acc i64) (n i64)) -> i64
+;; Bitwise OR of `t0[r]` for all set bits `r` in `n`-bit register mask `m`.
+(def xav-s-or-mask ((t0 vec) (m i64) (r i64) (acc i64) (n i64)) -> i64
   (cond
     ((or (fx= m 0) (fx>= r n)) acc)
-    ((fx= (fxand m 1) 0) (xav-a64-s-or-mask t0 (fxshr m 1) (fx+ r 1) acc n))
-    (t (xav-a64-s-or-mask t0 (fxshr m 1) (fx+ r 1) (fxor acc (at t0 r)) n))))
+    ((fx= (fxand m 1) 0) (xav-s-or-mask t0 (fxshr m 1) (fx+ r 1) acc n))
+    (t (xav-s-or-mask t0 (fxshr m 1) (fx+ r 1) (fxor acc (at t0 r)) n))))
 
 ;; Collapse all entries of outgoing-stack taint map `ostk` into conservative key `-1` (used when SP shifts after stores).
 (def xav-s-ostk-collapse (ostk) -> map
@@ -2556,12 +2556,31 @@
     (xav-s-ostk-mask-loop ostk (fx+ k 1) lim (fxshr sm 1)
       (if (fx= (fxand sm 1) 0) acc (fxor acc (get-or ostk k 0))))))
 
-;; O(1) outgoing-stack query for lanes `[0, min(mc, 10))` selected by bitmask `sm` (plus conservative `-1`).
+;; O(1) outgoing-stack query for lanes `[0, mc)` selected by bitmask `sm` (plus conservative `-1`). An opaque callee may read any number of
+;; stack words, so `mc < 0` (unknown count) and `mc > 10` return every stored word: all lanes `0..9`, `-1`, and the above-window `-2`.
 (def xav-s-ostk-mask-window (ostk (sm i64) (mc i64)) -> i64
-  (if (or (not (mapp ostk)) (fx= (map-len ostk) 0) (fx<= mc 0) (fx= sm 0))
-    0
-    (xav-s-ostk-mask-loop ostk 0 (if (fx> mc 10) 10 mc) sm (get-or ostk -1 0))))
+  (cond
+    ((or (not (mapp ostk)) (fx= (map-len ostk) 0) (fx= mc 0) (fx= sm 0)) 0)
+    ((or (fx< mc 0) (fx> mc 10)) (map-fold (lambda ((acc i64) _k (v i64)) -> i64 (fxor acc v)) 0 ostk))
+    (t (xav-s-ostk-mask-loop ostk 0 mc sm (get-or ostk -1 0)))))
 
-;; O(1) outgoing-stack query for all lanes `[0, min(mc, 10))` (plus conservative key `-1`).
+;; Escape mask `e` with the stack-buffer-only bits folded in from bit `sh` (`10` on x86-64, `29` on AArch64): an entry arg that reaches an opaque
+;; callee, or a stack word of a callee whose stack-parameter accesses no `pw`/`pr` summary bounds, may never be a stack buffer.
+(def xav-s-esc-any ((e i64) (sh i64)) -> i64 (fxor e (fxand (fxshr e sh) 255)))
+
+;; Entry args of local callee `tgt` (AArch64 `x0..x7` bits) that its summary `e` hands to an opaque callee or a callee's stack words. They count as
+;; live even where argument liveness, which ignores an indirect call's unknown arity, says otherwise. An exhausted summary counts as all.
+(def xav-a64-s-opaque-regs (tgt (sm any)) -> i64
+  (let ((e (if (and (stringp tgt) (vecp sm)) (get-or (at sm (if (fx> (vec-len sm) 12) 10 0)) tgt 0) 0)))
+    (if (fx= (fxand e 268435455) 268435455) 255 (fxand (fxshr e 29) 255))))
+
+;; x86-64 GPR mask counterpart of `xav-a64-s-opaque-regs` (`ss` slot 12, SysV args `rdi, rsi, rdx, rcx, r8, r9`).
+(def xav-amir-s-opaque-regs (tgt (ss any)) -> i64
+  (let* ((e (if (and (stringp tgt) (vecp ss) (fx> (vec-len ss) 12)) (get-or (at ss 12) tgt 0) 0))
+         (b (if (fx= (fxand e 767) 767) 63 (fxand (fxshr e 10) 63))))
+    (fxor (fxor (if (fx= (fxand b 1) 0) 0 128) (fxor (if (fx= (fxand b 2) 0) 0 64) (if (fx= (fxand b 4) 0) 0 4)))
+          (fxor (if (fx= (fxand b 8) 0) 0 2) (fxor (if (fx= (fxand b 16) 0) 0 256) (if (fx= (fxand b 32) 0) 0 512))))))
+
+;; O(1) outgoing-stack query for all lanes `[0, mc)` (plus conservative key `-1`; every stored word when `mc < 0` or `mc > 10`).
 (def xav-s-ostk-window (ostk (mc i64)) -> i64
   (xav-s-ostk-mask-window ostk 1023 mc))
