@@ -144,13 +144,13 @@ function instantiateWebCodecMod(src) {
   const { mod, e } = instantiateZeroImportMod(src, 'web_codec.wasm', WC_FNS);
   const [ioPtr, outPtr] = allocDisjointPair(e, WC_IO_CAP, WC_OUT_CAP, 'scratch alloc', 'out alloc');
   const w = { mod, e, ioPtr, ioCap: WC_IO_CAP, outPtr, outCap: WC_OUT_CAP };
-  // Op 0 ABI probe ([] -> MvU32 7): older (v1..v6) or trapping codecs fail closed here, never at first use.
+  // Op 0 ABI probe ([] -> MvU32 8): older or trapping codecs fail closed here, never at first use.
   let r = -1, ok = false;
   try {
     wcU8(w, ioPtr, 5).set([7, 0, 0, 0, 0]);
     r = e.adm_web_ctl(0, ioPtr, 5, ioPtr + WC_CTL_IN_CAP, outPtr, WC_OUT_CAP);
     const o = r === 5 ? wcU8(w, outPtr, 5) : null;
-    ok = o !== null && o[0] === 9 && readU32LE(o, 1) === 7;
+    ok = o !== null && o[0] === 9 && readU32LE(o, 1) === 8;
   } catch { ok = false; }
   if (!ok) { teardownWc(w); throw dbErr('unsupported-platform', `web_codec.wasm: incompatible ctl ABI (${r})`); }
   return w;
@@ -227,7 +227,7 @@ function wcCtlExec(w, op, inP, inCap, inSt, bLen, needOut) {
     _wc = null;
     throw err;
   } finally {
-    // Ctl ABI v7 wipes the scratch each op wrote (op 20 stays in this fixed 192 KiB span); JS wipes it all on failure.
+    // Ctl ABI v8 wipes the scratch each op wrote (op 20 stays in this fixed 192 KiB span); JS wipes it all on failure.
     if (!ok) zeroSpan(w.e, scP, WC_SC_CAP);
     zeroSpan(w.e, outP, outCap, ok ? r : outCap);
     if (dynOut) safeFree(w.e, outP, outCap);
@@ -516,8 +516,8 @@ function decodeMsg(raw, isReq, budget = ADMP_MAX_HEAP_BYTES) {
 export const admqDecode = (r, b = ADMP_MAX_HEAP_BYTES) => decodeMsg(r, true, b);
 export const admrDecode = (r, b = ADMP_MAX_HEAP_BYTES) => decodeMsg(r, false, b);
 const chkS = (s, max) => typeof s === 'string' && s.length > 0 && utf8LenWithin(s, max) > 0;
-// Ops 4/5 take [kind Number, MvStr]; reject empty, ill-formed or over-limit strings locally.
-const strCtl = (op, k, s, max) => (requireWc(), chkS(s, max) ? wcCtl(op, [k, s]) : undefined);
+// Reject empty, ill-formed or over-limit names before reading Wasm scratch.
+const strCtl = (op, k, s, max) => (requireWc(), chkS(s, max) ? wcCtl(op, op < 6 ? [k, s] : [s]) : undefined);
 export const rpcEnum = (k, s) => { const r = strCtl(4, k, s, 64); return r === undefined ? -1 : Number(r); };
 export const durModeFromName = (n) => {
   const m = rpcEnum(5, n); if (m < 0) throw dbErr('bad-argument', 'invalid durability mode'); return m;
@@ -529,14 +529,13 @@ export const isValidBootId = mkStrChk(4, 128), isLogFileName = mkStrChk(5, 32);
 export const isSegFileName = mkStrChk(6, 32), isEngineFileName = mkStrChk(7, 32);
 export const isPostCreateEngineFile = mkStrChk(8, 32);
 export function encodeDbName(name) {
-  requireWc(); const out = chkS(name, 120) ? wcCtl(6, [name]) : null;
-  if (typeof out !== 'string') throw dbErr('bad-argument', 'invalid database name');
-  return out;
+  const out = strCtl(6, null, name, STORE_MAX_NAME_BYTES);
+  return need(typeof out === 'string' ? out : null, 'bad-argument', 'invalid database name');
 }
 export const isProtectedDbFile = (fn, act = null) => (
   requireWc(), !chkS(fn, 256) ? true : wcCtl(7, [fn, chkS(act, 256) ? act : null]) === true
 );
-export const parseLogSeq = (f) => (requireWc(), chkS(f, 32) ? wcCtl(8, [f]) : null);
+export const parseLogSeq = (f) => strCtl(8, null, f, 32) ?? null;
 export const segKindFromName = (f) => (requireWc(), chkS(f, 64) ? Number(wcCtl(9, [0n, f, 0n])) : 0);
 export const segKindFromAdms = (b, fb = 0) => (
   (requireWc(), !(b instanceof Uint8Array) || b.byteLength < 9 || !isI32(fb))
@@ -544,13 +543,11 @@ export const segKindFromAdms = (b, fb = 0) => (
 );
 export function checkAdmlFrame(fb, expLsn = null) {
   requireWc();
-  if (!(fb instanceof Uint8Array) || fb.byteLength < 24 || !isI31(fb.byteLength))
-    throw dbErr('protocol-error', 'short');
+  if (!(fb instanceof Uint8Array) || !isIntIn(fb.byteLength, 24, 0x7fffffff)) throw dbErr('protocol-error', 'short');
   // Wasm op 10 takes expLsn as null, a u60 bigint, or a non-negative safe-integer Number (else MvNull).
   const r = wcCtlIn(10, [fb.subarray(0, 24), fb.byteLength, expLsn]);
   if (r === null) throw dbErr('bad-argument', 'expLsn');
-  if (!r || typeof r !== 'object') throw dbErr('protocol-error', r === -3n ? 'ADML LSN' : 'ADML len');
-  return r;
+  return need(typeof r === 'object' ? r : null, 'protocol-error', r === -3n ? 'ADML LSN' : 'ADML len');
 }
 // Wasm op 11 checks byte Number mode/cls, edId/encName/bootId (<= 16/240/128 B), and ADMK/ADMT u60 heapBudget >= 1.
 function encRec(kind, r) {
@@ -606,8 +603,7 @@ export function verifySealedInnerV1(rawPt, expLen, expCrc, expKind = 2) {
 }
 export function inspectEditionWasm(expEd, expName, aCls, sCls, m) {
   const { destRv, creRv, stbRv, slot0Rv, slot1Rv, log1Stat, log1HeadRv = null, filesLv } = m;
-  if (!isWellFormedStr(expEd, 16) || !isWellFormedStr(expName, 240))
-    throw dbErr('bad-argument', 'edition/name len');
+  if (!isWellFormedStr(expEd, 16) || !isWellFormedStr(expName, 240)) throw dbErr('bad-argument', 'edition/name len');
   // Wasm op 19 enforces exact record/slot/log-head span lengths; JS only forwards bounded 'ok' payloads.
   let fl = log1Stat?.kind === 'size' ? 256 : 0;
   const rvB = [destRv, creRv, stbRv, slot0Rv, slot1Rv, log1Stat, filesLv, log1HeadRv].map((r, i) => {

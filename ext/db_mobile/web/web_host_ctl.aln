@@ -1,6 +1,6 @@
 ;;; Pure-Alien Wasm32 unified ADMP-value control dispatcher (`adm_web_ctl`) for AlienDB Mobile Web SDK.
 ;;; Reads raw Mv argument lists in-place from linear memory (zero GC copy for 64 KiB ADMN slots),
-;;; dispatches all 33 probe/codec/OPFS/policy/planner/protocol/stats ops, and encodes Mv or MvRec responses into out.
+;;; dispatches all 34 probe/codec/OPFS/policy/planner/protocol/stats ops, and encodes Mv or MvRec responses into out.
 (module web_host_ctl
   (export web-ctl web-ctl-i)
   (import web_host_codec :as wc)
@@ -497,26 +497,40 @@
       (ffi-zeroize! sc (cond ((fx>= rc 0) rc) ((fx< scap worst) scap) (t worst)))
       r))
 
-  ;; O(N) pack MvList of [seq, firstLsn, replayEndLsn] starting at cur into 24B structs at dst; returns cnt/-1.
-  (def- pack-ring-loop ((in int) (n i64) (cur i64) (i i64) (cnt i64) (dst int)) -> i64 !ffi
+  ;; Emit one unseal argument tail per validated [firstLsn, replayEndLsn] pair. Each pair spans 23 bytes;
+  ;; the next pair's firstLsn is the only lookahead. Salts and log payloads never cross this boundary.
+  (def- replay-tails ((in int) (cur i64) (rem i64) (cut i64) (dur i64) (sc int)
+                      (out int) (cap i64) (p i64)) -> i64 !ffi
+    (if (or (fx< p 0) (fx= rem 0))
+      p
+      (let* ((next (fx+ cur 23)) (more (fx> rem 1))
+             (first (ffi-read-i64 in (fx+ cur 6))) (end (ffi-read-i64 in (fx+ cur 15)))
+             (nf (if more (ffi-read-i64 in (fx+ next 6)) 0)))
+        (if (not (fx= (ws/web-plan-seal-log-window (if more 1 0) end nf dur sc 20) 0))
+          -1
+          (let* ((p (mw-i64 out cap (mw-i64 out cap (mw-list out cap p 6) first) cut))
+                 (p (mw-i64 out cap (mw-i64 out cap p (ffi-read-u64 sc 0)) (ffi-read-i64 sc 8)))
+                 (p (mw-bool out cap p (fx= (ffi-read-u32 sc 16) 1))))
+            (replay-tails in next (fx- rem 1) cut dur sc out cap (mw-num out cap p 1000000)))))))
+
+  ;; Validate every pair before emitting even the first window. Nonnegative canonical i61 values are u60.
+  (def- replay-ring-p ((in int) (n i64) (cur i64) (rem i64)) -> bool !ffi
     (cond
-      ((fx>= i cnt) cnt)
-      ((or (fx< cur 0) (fx> (fx+ cur 5) n) (not (fx= (ffi-read-u8 in cur) 7))
-           (fx< (ffi-read-u32 in (fx+ cur 1)) 3))
-       -1)
-      (t
-       (let* ((o (fx* i 24))
-              (f0 (fx+ cur 5))
-              (f1 (mv-skip in n f0 0))
-              (f2 (mv-skip in n f1 0))
-              (nxt (mv-skip in n cur 0)))
-         (if (or (fx< f1 0) (fx< f2 0) (fx< nxt 0))
-           -1
-           (progn
-             (ffi-write-u64 dst o (mv-i64 in n f0 0))
-             (ffi-write-u64 dst (fx+ o 8) (mv-i64 in n f1 0))
-             (ffi-write-u64 dst (fx+ o 16) (mv-i64 in n f2 0))
-             (pack-ring-loop in n nxt (fx+ i 1) cnt dst)))))))
+      ((fx= rem 0) (fx= cur n))
+      ((or (not (list-ge-p in n cur 2)) (not (fx= (ffi-read-u32 in (fx+ cur 1)) 2))
+           (fx< (mv-i64 in n (fx+ cur 5) -1) 0) (fx< (mv-i64 in n (fx+ cur 14) -1) 0)) nil)
+      (t (replay-ring-p in n (fx+ cur 23) (fx- rem 1)))))
+
+  ;; Op 39: plan [cut, durable, pairs] once per OPEN, with at most 16 pairs (empty ring is valid).
+  (def- ctl-replay ((in int) (n i64) (sc int) (out int) (cap i64)) -> i64 !ffi
+    (let ((cut (mv-i64 in n 5 -1)) (dur (mv-i64 in n 14 -1)))
+      (if (or (fx< cut 0) (fx< dur 0) (not (list-ge-p in n 0 3)) (not (fx= (ffi-read-u32 in 1) 3))
+              (not (list-ge-p in n 23 0)))
+        -1
+        (let ((cnt (ffi-read-u32 in 24)))
+          (if (or (fx> cnt 16) (not (replay-ring-p in n 28 cnt)))
+            -1
+            (replay-tails in 28 cnt cut dur sc out cap (mw-list out cap 0 cnt)))))))
 
   ;; Handle op 10: [hdr24, frameLen, expLsn] -> {opcode, plen, flsn} MvRec or MvInt rc; MvNull when expLsn is
   ;; not null/absent, a u60 MvInt, or a non-negative safe-integer JS Number (checked before the frame).
@@ -538,9 +552,8 @@
   ;; Dispatch ops 0..10 (ABI probe, strings, enums, scalar queries, ADML frame check).
   (def- ctl-lo ((op i64) (in int) (n i64) (sc int) (out int) (cap i64)) -> i64 !ffi
     (cond
-      ;; Op 0: ctl ABI version probe (7: op 19 answers the op 20 edition summary, heap-charge op 29 is retired);
-      ;; older codecs answer -1 or 2..6, so mixed-version hosts fail closed at init.
-      ((fx= op 0) (mw-num out cap 0 7))
+      ;; Op 0: ABI 8 requires OPEN segment reads and batched replay (38/39); 23 is retired.
+      ((fx= op 0) (mw-num out cap 0 8))
       ((fx= op 1)
        (let ((rl (wc/web-err-str (arg-int in n 0 -1) (arg-int in n 1 0) (ffi-ptr-add out 5) (fx- cap 5))))
          (if (fx< rl 0) -1 (progn (ffi-write-u8 out 0 5) (wc/write-u32-le! out 1 rl) (fx+ 5 rl)))))
@@ -653,7 +666,7 @@
                        (fx= (wc/web-check-inner-adms-v1 (mv-sp-ptr in n o0) (arg-int in n 1 0)) 1)))))
       (t -1)))
 
-  ;; Dispatch ops 19..26 (OPFS inspect and lifecycle, open policy, seal ring, durability lost, checkpoint chunk,
+  ;; Dispatch ops 19..26 (OPFS inspect and lifecycle, open policy, durability lost, checkpoint chunk,
   ;; admission).
   (def- ctl-hi ((op i64) (in int) (n i64) (sc int) (out int) (cap i64)) -> i64 !ffi
     (cond
@@ -667,21 +680,6 @@
            (mw-i64 out cap 0 (ws/web-plan-open-policy (arg-int in n 0 0) (arg-int in n 1 0) (arg-int in n 2 0)
                                                       (arg-int in n 3 0) (arg-int in n 4 0) (arg-int in n 5 0)
                                                       (arg-int in n 6 0) (arg-int in n 7 0))))))
-      ((fx= op 23)
-       (let ((lo (mv-at in n 0 1)))
-         (if (or (fx< lo 0) (fx> (fx+ lo 5) n) (not (fx= (ffi-read-u8 in lo) 7)))
-           (mw-null out cap 0)
-           (let ((cnt (ffi-read-u32 in (fx+ lo 1))))
-             (if (or (fx< cnt 1) (fx> cnt 16) (fx< (pack-ring-loop in n (fx+ lo 5) 0 cnt sc) 0))
-               (mw-null out cap 0)
-               (let ((res (ffi-ptr-add sc 512)))
-                 (if (not (fx= (ws/web-seal-ring-plan (arg-int in n 0 0) cnt sc (fx* cnt 24)
-                                                      (arg-int in n 2 0) res 24) 0))
-                   (mw-null out cap 0)
-                   (let* ((p (mw-list out cap 0 4)) (p (mw-i64 out cap p (ffi-read-u64 res 0)))
-                          (p (mw-i64 out cap p (ffi-read-i64 res 8)))
-                          (p (mw-bool out cap p (fx= (ffi-read-u32 res 16) 1))))
-                     (mw-i64 out cap p (ffi-read-u32 res 20))))))))))
       ((fx= op 24) (ctl-dur-lost in n sc out cap))
       ;; Op 25: [off, len, tot, expTot, max] i32 JS Numbers + done -> chunk check MvInt (-1 on non-i32 args).
       ((fx= op 25)
@@ -835,7 +833,19 @@
              (mw-copy-mv in n (mv-at in n 0 11) out cap (mw-copy-mv in n (mv-at in n 0 10) out cap p)))
             (t p))))))
 
-  ;; Dispatch protocol ops 30..37 (schema, query, create/open opts, sync and maintain policy). Op 34 takes openVerify
+  ;; Op 38 plans a bounded OPEN read before allocation: -1 mismatch, -2 stream, else bytes to read.
+  ;; Unknown plain sizes above one chunk retain the empty LOAD sentinel. Sealed lengths include envelope overhead.
+  (def- open-seg-read ((in int) (n i64)) -> i64 !ffi
+    (let ((sealed (mv-bool in n (mv-at in n 0 0) -1)) (expected (arg-int in n 1 -1)) (size (arg-num in n 2 nil)))
+      (cond
+        ((or (fx< sealed 0) (fx< expected 0) (fx< size 0) (not (fx= n 24)) (not (fx= (ffi-read-u32 in 1) 3))) -1)
+        ((fx= sealed 1) (if (fx> size 67371192) -1 size))
+        ((fx= expected 0) (if (fx> size 1048576) 0 size))
+        ((not (fx= size expected)) -1)
+        ((fx> size 1048576) -2)
+        (t size))))
+
+  ;; Dispatch protocol ops 30..38 (schema, query, create/open opts, sync and maintain policy). Op 34 takes openVerify
   ;; as null, an enum MvStr, or a safe-integer JS Number, and segFormat as null, a JS Number, or a non-zero MvInt;
   ;; it answers the OPEN_BEGIN tail: [] when both codes are 0, else [ov, sf] MvInts.
   (def- ctl-proto ((op i64) (in int) (n i64) (out int) (cap i64)) -> i64 !ffi
@@ -878,6 +888,7 @@
       ;; Op 37: raw maintain act policy [v] over an exact JS integer v (MvInt or integral Number) -> MvBool (v is a
       ;; raw checkpoint/rotate/set-seg-format act 1/2/30).
       ((fx= op 37) (mw-bool out cap 0 (fx= (wc/web-parse-opt 2 (arg-int in n 0 -1)) 1)))
+      ((fx= op 38) (mw-i64 out cap 0 (open-seg-read in n)))
       (t -1)))
 
   ;; Op 36 direction argument idx: MvNull -> -2 (role-default sentinel, reserved for null), Number 1/2 -> itself,
@@ -933,7 +944,7 @@
   ;; Scratch prefix bytes op may write (op 20 wipes its own variable-size plan); web-ctl zeroizes it on every return.
   (def- sc-used ((op i64)) -> i64
     (cond
-      ((fx= op 19) 136320) ((fx= op 12) 832) ((fx= op 23) 536) ((fx= op 11) 512)
+      ((fx= op 19) 136320) ((fx= op 12) 832) ((fx= op 39) 20) ((fx= op 11) 512)
       ((or (fx= op 13) (fx= op 15) (fx= op 16) (fx= op 17)) 32) ((fx= op 3) 24) ((or (fx= op 10) (fx= op 24)) 16)
       (t 0)))
 
@@ -943,12 +954,13 @@
       ((fx<= op 10) (ctl-lo op in-ptr in-len sc out cap))
       ((fx<= op 18) (ctl-mid op in-ptr in-len sc out cap))
       ((fx<= op 26) (ctl-hi op in-ptr in-len sc out cap))
-      ((fx<= op 37) (ctl-proto op in-ptr in-len out cap))
+      ((fx<= op 38) (ctl-proto op in-ptr in-len out cap))
+      ((fx= op 39) (ctl-replay in-ptr in-len sc out cap))
       ((fx= op 44) (shape-stats in-ptr in-len out cap))
       (t -1)))
 
   ;; Unified C-ABI control entrypoint: decodes the op's MvList (op 44: the raw stats body, also an MvList) at
-  ;; in-ptr[0..in-len), answers -1 for unknown or retired ops (22, 27..29, 31, 35), uses scratch sc (which must span at
+  ;; in-ptr[0..in-len), rejects unknown/retired ops (22, 23, 27..29, 31, 35) with -1, uses scratch sc (spanning at
   ;; least sc-used(op) bytes; op 20 uses at most its scCap, input arg 3 defaulting to and clamped at the host's fixed
   ;; 196608-byte = 192 KiB scratch, so sc must span min(scCap, 192 KiB) bytes, and stages its 12 * count packed
   ;; editions in out, so cap must exceed them), writes Mv to out, and zeroizes the scratch the op may have written
