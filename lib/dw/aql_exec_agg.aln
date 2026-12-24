@@ -332,7 +332,16 @@
               (minmax-flt-lp col is-max idx (fx+ i 1) n best t)))
           (minmax-flt-lp col is-max idx (fx+ i 1) n best has)))))
 
-  ;; Fast ChunkStrDict distinct collector: marks u8-vec[dict_len] per chunk, inserts only unique seen dict strings!
+  ;; Fast ChunkStrDict distinct collector with early-exit 60-bit fixnum mask (nd <= 60) and dict-pointer cache across chunks!
+  (def- dict-mark-bm60 ((codes i32-vec) (nd i64) (i i64) (n i64) (bm i64) (full i64)) -> i64
+    (if (or (fx>= i n) (fx= bm full)) bm
+      (let ((c0 (i32-vec-ref codes i)))
+        (if (or (fx< c0 0) (fx>= c0 nd)) (error "dictionary code out of bounds")
+          (dict-mark-bm60 codes nd (fx+ i 1) n (fxor bm (fxshl 1 c0)) full)))))
+  (def- dict-add-bm60 ((dict (pvec str)) (bm i64) (i i64) (nd i64) (m (map str bool))) -> (map str bool)
+    (if (or (fx>= i nd) (fx= bm 0)) m
+      (let ((tz (i64-ctz bm)))
+        (dict-add-bm60 dict (fxand bm (fx- bm 1)) (fx+ tz 1) nd (map-put m (pvec-ref dict tz) t)))))
   (def- dict-mark-all ((codes i32-vec) (i i64) (n i64) (seen !u8-vec)) -> u8-vec
     (if (fx>= i n) seen
       (let ((c0 (i32-vec-ref codes i)))
@@ -347,15 +356,37 @@
   (def- dict-add-seen ((dict (pvec str)) (seen u8-vec) (i i64) (nd i64) (m (map str bool))) -> (map str bool)
     (if (fx>= i nd) m
       (dict-add-seen dict seen (fx+ i 1) nd (if (fx= (u8-vec-ref seen i) 1) (map-put m (pvec-ref dict i) t) m))))
-  (def- dist-str-chunk-lp ((col c/DwColChunk) (idx (? i32-vec)) (i i64) (n i64) (m (map str bool))) -> (map str bool)
-    (match col
-      ((c/ChunkStrDict codes dict bm)
-       (let* ((nd (pvec-len dict))
-              (seen (if (and (null idx) (null bm))
-                      (dict-mark-all codes 0 n (u8-vec-make nd 0))
-                      (dict-mark-sel codes bm idx 0 n (u8-vec-make nd 0)))))
-         (dict-add-seen dict seen 0 nd m)))
-      (_ (dist-str-gen-lp col idx i n m))))
+  ;; Dict-pointer-caching global string COUNT(DISTINCT) slice loop (60-bit early-exit mask for nd <= 60).
+  (def- glob-dist-str-slice-lp ((items (pvec (pair c/DwChunk (? c/DwSelVec)))) (lo i64) (hi i64) (ci i64)
+                                (pd (? (pvec str))) (pbm i64) (pfull i64) (m (map str bool))) -> GlobSlot
+    (if (fx>= lo hi)
+      (GSlotDistStr (if (null pd) m (dict-add-bm60 pd pbm 0 (pvec-len pd) m)))
+      (let* ((it (pvec-ref items lo)) (ch (car it)) (sel (cdr it))
+             (n (if (null sel) (c/dwchunk-rows ch) (c/dwselvec-len sel))))
+        (if (fx= n 0)
+          (glob-dist-str-slice-lp items (fx+ lo 1) hi ci pd pbm pfull m)
+          (let ((col (pvec-ref (c/dwchunk-cols ch) ci)))
+            (match col
+              ((c/ChunkStrDict codes dict bm)
+               (let ((nd (pvec-len dict)))
+                 (if (and (null sel) (null bm) (fx> nd 0) (fx<= nd 60))
+                   (if (and (not (null pd)) (eq dict pd))
+                     (let ((bm1 (if (fx= pbm pfull) pbm (dict-mark-bm60 codes nd 0 n pbm pfull))))
+                       (glob-dist-str-slice-lp items (fx+ lo 1) hi ci pd bm1 pfull m))
+                     (let* ((m1 (if (null pd) m (dict-add-bm60 pd pbm 0 (pvec-len pd) m)))
+                            (fl (fx- (fxshl 1 nd) 1))
+                            (bm1 (dict-mark-bm60 codes nd 0 n 0 fl)))
+                       (glob-dist-str-slice-lp items (fx+ lo 1) hi ci dict bm1 fl m1)))
+                   (let* ((m1 (if (null pd) m (dict-add-bm60 pd pbm 0 (pvec-len pd) m)))
+                          (idx (if (null sel) nil (c/dwselvec-idx sel)))
+                          (seen (if (and (null idx) (null bm))
+                                  (dict-mark-all codes 0 n (u8-vec-make nd 0))
+                                  (dict-mark-sel codes bm idx 0 n (u8-vec-make nd 0)))))
+                     (glob-dist-str-slice-lp items (fx+ lo 1) hi ci nil 0 0 (dict-add-seen dict seen 0 nd m1))))))
+              (_
+               (let ((m1 (if (null pd) m (dict-add-bm60 pd pbm 0 (pvec-len pd) m))))
+                 (glob-dist-str-slice-lp items (fx+ lo 1) hi ci nil 0 0
+                                         (dist-str-gen-lp col (if (null sel) nil (c/dwselvec-idx sel)) 0 n m1))))))))))
   (def- dist-str-gen-lp ((col c/DwColChunk) (idx (? i32-vec)) (i i64) (n i64) (m (map str bool))) -> (map str bool)
     (if (fx>= i n) m
       (let ((r (if (null idx) i (i32-vec-ref idx i))))
@@ -446,9 +477,54 @@
                        (_ slot)))
                     ((GSlotIntMM mx b h) (let ((pr (minmax-int-lp (pvec-ref cols ci) mx idx 0 n b h))) (GSlotIntMM mx (car pr) (cdr pr))))
                     ((GSlotFltMM mx b h) (let ((pr (minmax-flt-lp (pvec-ref cols ci) mx idx 0 n b h))) (GSlotFltMM mx (car pr) (cdr pr))))
-                    ((GSlotDistStr m) (GSlotDistStr (dist-str-chunk-lp (pvec-ref cols ci) idx 0 n m)))
+                    ((GSlotDistStr m) (GSlotDistStr (dist-str-gen-lp (pvec-ref cols ci) idx 0 n m)))
                     (_ slot))))
             (glob-slot-slice-lp items (fx+ lo 1) hi sp fk s1))))))
+  ;; Unboxed global integer SUM/AVG slice loop (zero IntSum117/GSlotIntSum allocation per chunk while fixnum-safe!).
+  (def- glob-intsum-slice-lp ((items (pvec (pair c/DwChunk (? c/DwSelVec)))) (lo i64) (hi i64) (ci i64)
+                              (acc i64) (cnt i64) (is (? s/IntSum117))) -> GlobSlot
+    (if (fx>= lo hi)
+      (GSlotIntSum (if (null is) (if (fx= cnt 0) (s/dw-isum-zero) (isum-add-bulk-fx (s/dw-isum-zero) acc cnt))
+                     (if (fx= cnt 0) is (isum-add-bulk-fx is acc cnt))))
+      (let* ((it (pvec-ref items lo)) (ch (car it)) (sel (cdr it))
+             (n (if (null sel) (c/dwchunk-rows ch) (c/dwselvec-len sel)))
+             (idx (if (null sel) nil (c/dwselvec-idx sel))))
+        (if (fx= n 0)
+          (glob-intsum-slice-lp items (fx+ lo 1) hi ci acc cnt is)
+          (match (pvec-ref (c/dwchunk-cols ch) ci)
+            ((c/ChunkI32 d bm)
+             (if (null bm)
+               (let* ((tot (if (null idx) (i32-vec-sum d) (sum-i32-sel-nn d idx 0 n 0)))
+                      (tfx (if (fixnump tot) tot 0)))
+                 (if (and (fixnump tot) (fx> acc -144115188075855872) (fx< acc 144115188075855872)
+                          (fx> tfx -144115188075855872) (fx< tfx 144115188075855872))
+                   (glob-intsum-slice-lp items (fx+ lo 1) hi ci (fx+ acc tfx) (fx+ cnt n) is)
+                   (let* ((is0 (if (null is) (s/dw-isum-zero) is))
+                          (is1 (if (fx= cnt 0) is0 (isum-add-bulk-fx is0 acc cnt))))
+                     (glob-intsum-slice-lp items (fx+ lo 1) hi ci 0 0 (if (fixnump tot) (isum-add-bulk-fx is1 tfx n) is1)))))
+               (let* ((is0 (if (null is) (s/dw-isum-zero) is))
+                      (is1 (if (fx= cnt 0) is0 (isum-add-bulk-fx is0 acc cnt)))
+                      (pr (sum-i32-sel-nl d bm (if (null idx) (c/dwselvec-idx (c/dw-sel-all n)) idx) 0 n 0 0)))
+                 (glob-intsum-slice-lp items (fx+ lo 1) hi ci 0 0 (isum-add-bulk-fx is1 (car pr) (cdr pr))))))
+            ((c/ChunkI64 d bm)
+             (if (null bm)
+               (if (null idx)
+                 (let ((tot (i64-vec-sum d)))
+                   (if (and (fixnump tot) (fx> acc -144115188075855872) (fx< acc 144115188075855872)
+                            (fx> tot -144115188075855872) (fx< tot 144115188075855872))
+                     (glob-intsum-slice-lp items (fx+ lo 1) hi ci (fx+ acc tot) (fx+ cnt n) is)
+                     (let* ((is0 (if (null is) (s/dw-isum-zero) is))
+                            (is1 (if (fx= cnt 0) is0 (isum-add-bulk-fx is0 acc cnt))))
+                       (glob-intsum-slice-lp items (fx+ lo 1) hi ci 0 0
+                                             (if (fixnump tot) (isum-add-bulk-fx is1 tot n) (sum-i64-all-nn d 0 n is1))))))
+                 (let* ((is0 (if (null is) (s/dw-isum-zero) is))
+                        (is1 (if (fx= cnt 0) is0 (isum-add-bulk-fx is0 acc cnt))))
+                   (glob-intsum-slice-lp items (fx+ lo 1) hi ci 0 0 (sum-i64-sel-nn d idx 0 n is1))))
+               (let* ((is0 (if (null is) (s/dw-isum-zero) is))
+                      (is1 (if (fx= cnt 0) is0 (isum-add-bulk-fx is0 acc cnt))))
+                 (glob-intsum-slice-lp items (fx+ lo 1) hi ci 0 0
+                                       (sum-i64-sel-nl d bm (if (null idx) (c/dwselvec-idx (c/dw-sel-all n)) idx) 0 n is1)))))
+            (_ (glob-intsum-slice-lp items (fx+ lo 1) hi ci acc cnt is)))))))
   ;; Unboxed global F64 SUM/AVG slice loop (zero GSlotFltSum ADT allocation per chunk!).
   (def- glob-fltsum-slice-lp ((items (pvec (pair c/DwChunk (? c/DwSelVec)))) (lo i64) (hi i64)
                               (fk F64ExprKind) (cur f64) (cnt i64)) -> GlobSlot
@@ -468,7 +544,7 @@
       (cond
         ((match op (p/AggCountDistinct t) (_ nil))
          (if (ty-str? ty)
-           (glob-slot-slice-lp items lo hi sp fk (GSlotDistStr (make-map)))
+           (glob-dist-str-slice-lp items lo hi ci nil 0 0 (make-map))
            (let ((dom (if (null tbl) nil (dense-int-dom tbl ci 262144))))
              (if (not (null dom))
                (GSlotDistDense (au/dw-dense-dist-slice items lo hi ci (car dom) (u8-vec-make (cdr dom) 0)))
@@ -477,7 +553,7 @@
          (glob-slot-slice-lp items lo hi sp fk (GSlotCnt 0)))
         ((match op (p/AggSum t) (p/AggAvg t) (_ nil))
          (if (and (null ex) (ty-int? ty))
-           (glob-slot-slice-lp items lo hi sp fk (GSlotIntSum (s/dw-isum-zero)))
+           (glob-intsum-slice-lp items lo hi ci 0 0 nil)
            (glob-fltsum-slice-lp items lo hi fk 0.0 0)))
         (t
          (let ((is-max (match op (p/AggMax t) (_ nil))))
