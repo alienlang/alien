@@ -2,7 +2,7 @@
 (module ml_cpu_pure_helpers
   (export
     abs-f64 assert-true check! dot-f64-loop dv-to-list f64-list-max hr href iota lsum make-seq-slots numel
-    pos-vals pos-vals-loop present range-list slice-loop trap-cflags trap-wrapper-src)
+    pos-vals pos-vals-loop present range-list slice-loop trap-cflags trap-wrapper-with-include)
 
   ;; Returns |x| for f64.
   (def abs-f64 ((x f64)) -> f64
@@ -95,9 +95,9 @@
   (def trap-cflags () -> (list str)
     (list "-std=c11" "-O3" "-march=native" "-ffp-contract=off" "-fno-fast-math" "-Wall" "-Wextra" "-Werror"))
 
-  ;; The wrapper that enables the traps in main before the daemon starts.
-  (def trap-wrapper-src () -> str
-    (cat "#define main rt_daemon_main\n#include \"alien_ml_rt.c\"\n#undef main\n#include <fenv.h>\n"
+  ;; Keep the runtime include in each compiling harness so the W1C scanner checks its leaf link inputs.
+  (def trap-wrapper-with-include ((runtime-include str)) -> str
+    (cat "#define main rt_daemon_main\n" runtime-include "\n#undef main\n#include <fenv.h>\n"
          "int feenableexcept(int);\nint main(int argc, char **argv) {\n"
          "    feenableexcept(FE_INVALID | FE_OVERFLOW | FE_DIVBYZERO);\n"
          "    return rt_daemon_main(argc, argv);\n}\n")))
