@@ -77,7 +77,12 @@ theorem Obl_V4 :
       inFix61 rle -> inFix61 rde -> inFix61 rdec -> inFix61 nm -> inFix61 rexp ->
       os_vault_access_os_vlt_lease_mint_ok_typed rv ru rcd rtk ram rbe rle rde rdec rst nm rexp mexp
         pmu pmt ad aa ais cat ed ck am rqU rqT cU cT tl uk tot al = true ->
-      rdec = 1 /\ rcd = 18 /\ rtk = 6 /\ ru = 1 /\ ram = 1 /\ rbe = 1 /\ rle = 1 /\ rde = 1 /\ nm <= rexp) :=
+      rdec = 1 /\ rcd = 18 /\ rtk = 6 /\ ru = 1 /\ ram = 1 /\ rbe = 1 /\ rle = 1 /\ rde = 1 /\ nm <= rexp) /\
+    (forall x y : Int, inFix61 x -> inFix61 y ->
+      (os_vault_access_os_vlt_valid_id_p_typed x = true <-> 1 <= x /\ x <= 4503599627370495) /\
+      (os_vault_access_os_vlt_valid_ts_p_typed x = true <-> 0 <= x /\ x <= 4503599627370495) /\
+      (os_vault_access_os_vlt_flag_p_typed x = true <-> x = 0 \/ x = 1) /\
+      (os_vault_access_os_vlt_lease_time_ok_typed x y = true <-> 1 <= x /\ x <= y /\ y <= 4503599627370495)) :=
   V4_consent_and_allow_decision_required
 
 /-- Obl_V5: Finite narrowed leases and overflow-free mint expiry obligation. -/

@@ -328,9 +328,31 @@ theorem VS8_well_formed_invariant_preservation {s0 s : V2State}
   | refl => exact h0
   | step a _ ha ih => exact step_preserves_inv _ a ih ha
 
-/-- VS1: min_sync_epoch is monotonically non-decreasing across arbitrary finite traces. -/
+/-- VS1: The epoch is monotonically non-decreasing across arbitrary finite traces, advances only from a finalized
+    epoch (into an unfinalized one), and is finalized only by a certificate. -/
 theorem VS1_epoch_monotonic {s0 s : V2State}
-    (h0 : V2Inv s0) (hr : V2Reachable s0 s) : s.ep ≥ s0.ep := by
+    (h0 : V2Inv s0) (hr : V2Reachable s0 s) :
+    s.ep >= s0.ep /\
+    (forall a : V2Action, V2ActWf a ->
+      (Not ((v2Step s a).ep = s.ep) -> a.op = 6 /\ s.fin = 1 /\ (v2Step s a).fin = 0) /\
+      (s.fin = 0 -> (v2Step s a).fin = 1 -> a.op = 7 /\ a.certOk = 1)) := by
+  refine And.intro ?_ (fun a ha => ?_)
+  case refine_2 =>
+    have hi := VS8_well_formed_invariant_preservation h0 hr
+    have hf := inv_fix hi
+    simp +decide only [v2Step, os_vault_v2_sm_os_vlt_v2_sm_next_ep_typed, os_vault_v2_sm_os_vlt_v2_sm_next_fin_typed,
+      W ha.1, W ha.2.2.2.1, W hf.1, W hf.2.1, Bool.and_eq_true, decide_eq_true_eq, wl]
+    have hfin := hi.2.1
+    constructor
+    . intro hne
+      split at hne
+      . rename_i hc
+        simp [hc]
+      . exact absurd rfl hne
+    . intro h0fin
+      simp only [h0fin]
+      split <;> try split
+      all_goals omega
   induction hr with
   | refl => omega
   | step a hr' ha ih =>
@@ -383,14 +405,30 @@ theorem VS4_restore_blocks_outbound_emit (s : V2State) (hi : V2Inv s)
   simp only [W hf1.2.2.2.2.2.2.2.2.2.2.2.2, hen1, hrp1]
   rfl
 
-/-- VS5: Hardware sign_count is monotonic, and once revoked (hwAct=0, hwVmk=0), unlock stays permanently denied. -/
+/-- VS5: Hardware sign_count is monotonic, and once revoked (hwAct=0, hwVmk=0), unlock stays permanently denied.
+    Revocation (op=9) clears both, and every admitted unlock carries a strictly newer counter (no replay). -/
 theorem VS5_hw_revocation_irreversible_and_sc_monotonic {s0 s : V2State}
     (h0 : V2Inv s0) (hr : V2Reachable s0 s) :
     s.hwSc ≥ s0.hwSc ∧
     (s0.hwAct = 0 → s0.hwVmk = 0 →
       s.hwAct = 0 ∧ s.hwVmk = 0 ∧
       ∀ scNew : Int, inFix61 scNew →
-        os_vault_v2_sm_os_vlt_v2_sm_hw_unlock_ok_typed s.hwAct s.hwVmk s.hwSc scNew = false) := by
+        os_vault_v2_sm_os_vlt_v2_sm_hw_unlock_ok_typed s.hwAct s.hwVmk s.hwSc scNew = false) /\
+    (forall a : V2Action, a.op = 9 -> (v2Step s a).hwAct = 0 /\ (v2Step s a).hwVmk = 0) /\
+    (forall scNew : Int, inFix61 scNew ->
+      os_vault_v2_sm_os_vlt_v2_sm_hw_unlock_ok_typed s.hwAct s.hwVmk s.hwSc scNew = true -> s.hwSc < scNew) := by
+  refine (and_assoc.mp (And.intro ?_ (And.intro ?_ ?_)))
+  case refine_2 =>
+    intro a h9
+    simp +decide only [v2Step, os_vault_v2_sm_os_vlt_v2_sm_next_hw_act_typed,
+      os_vault_v2_sm_os_vlt_v2_sm_next_hw_vmk_typed, h9]
+    exact And.intro rfl rfl
+  case refine_3 =>
+    intro scNew hsc hok
+    have hf := inv_fix (VS8_well_formed_invariant_preservation h0 hr)
+    simp only [os_vault_v2_sm_os_vlt_v2_sm_hw_unlock_ok_typed, W hf.2.2.2.2.2.2.2.2.2.1, W hsc,
+      Bool.and_eq_true, decide_eq_true_eq] at hok
+    omega
   induction hr with
   | refl =>
     refine ⟨by omega, ?_⟩

@@ -5,15 +5,21 @@
 ;;;   1. `--emit-prelude` -> `AlienSModel.lean`, `--check` exact match + 1-byte drift rejection.
 ;;;   2. `--target aarch64-none` auto-forwarding `--isa-oracle aarch64` on AArch64 HAL quoted defs.
 ;;;   3. `--standalone-leaves` multi-source extraction of the 4 portable runtime leaves.
-;;;   4. `--lean-exe` + `--import-prelude --verify-lean` (prints `[SKIP]` only if `lean` is absent).
+;;;   4. `--lean-exe` + `--import-prelude --verify-lean` (prints `[SKIP]` only if Lean 4.36.0 is absent).
 ;;;   5. Negative CLI rejections (`--opt`, `--no-typecheck`, `--strict-types`, hosted `--target`,
 ;;;      conflicting `--target`/`--isa-oracle`, sticky `--lean-out a --out b` alias, mutual exclusions).
 ;;;   6. Live compiler-expander vs Lean-extractor conformance across shared positive & negative
 ;;;      Typed Alien-S fixtures (bounds, struct-layout, MMIO, atomics, ISR, sysreg, variable-capture)
 ;;;      plus documented Track B v1 exclusions (mixed RAM+MMIO slices and excluded ISA ops).
+;;;   7. Linear extraction scaling of division chains.
+;;;   8. Live semantic mutants of all four extracted modules (alien_s_lean_mutants_test.aln), always the full set.
+;;; Usage: run_alien_s_lean_extract_test.aln [--lean FILE] [--jobs N] [--require-lean]
+;;; With `--require-lean` or `ALIEN_REQUIRE_LEAN=1` a missing Lean fails; an unusable `--lean FILE` always fails.
 
 (import sh :as sh)
 (import str :as s)
+(import verify_mutants :as vm)
+(import lean_mutant_gate :as g)
 
 ;; Print PASS or abort immediately with a concrete diagnostic.
 (def- aslt-check ((name str) (ok bool)) -> bool !io
@@ -25,18 +31,6 @@
 (def- aslt-bin ((env str) (rel str)) -> str (!fs-ro !exec)
   (let ((v (sh/getenv env)))
     (if (and (stringp v) (fx> (len v) 0) (sh/file-p v)) v rel)))
-
-;; Discover a host `lean` executable via LEAN_BIN, $HOME/.local/bin/lean, or PATH without hardcoding usernames.
-(def- aslt-find-lean () -> (? str) (!fs-ro !exec)
-  (let* ((env-l (sh/getenv-or "LEAN_BIN" ""))
-         (home (sh/getenv-or "HOME" ""))
-         (local-l (if (fx> (len home) 0) (sh/path-join home ".local/bin/lean") ""))
-         (path-l (sh/which "lean")))
-    (cond
-      ((and (fx> (len env-l) 0) (sh/exec-p env-l)) env-l)
-      ((and (fx> (len local-l) 0) (sh/exec-p local-l)) local-l)
-      ((and (stringp path-l) (sh/exec-p path-l)) path-l)
-      (t nil))))
 
 ;; Run a command and assert exit code 0, printing PASS and returning combined stdout + stderr.
 (def- aslt-ok ((label str) (argv (list str))) -> str (!io !exec)
@@ -58,11 +52,9 @@
          (error (cat "[FAIL] " label ": expected '" substr "' in output, got:\n" out)))
         (t (aslt-check label t))))))
 
-;; Append `--verify-lean --lean-exe <lean>` when a host `lean` binary is available.
-(def- aslt-with-lean ((argv (list str)) (lean-bin (? str))) -> (list str)
-  (if (null lean-bin)
-    argv
-    (append argv (list "--verify-lean" "--lean-exe" lean-bin))))
+;; Extraction commands to repeat with `--verify-lean`, each with its label. They dominate the run time, so they wait for
+;; the fast tests and then share the CPUs with the mutant suite.
+(type LeanChecks (list (pair str (list str))))
 
 ;; Verify `--check` exact-match PASS followed by 1-byte mutation fail-closed rejection on `out-path`.
 (def- aslt-verify-check-and-tamper ((label str) (base-argv (list str)) (out-path str)) -> bool (!io !fs !exec)
@@ -75,12 +67,12 @@
     t))
 
 ;; Test 1: `--emit-prelude` -> `AlienSModel.lean`, optional `--verify-lean`, `--check` match & 1-byte tamper.
-(def- test-prelude-passthrough ((alien str) (lean-bin (? str)) (dir str)) -> i64 (!io !fs !exec)
+(def- test-prelude-passthrough ((alien str) (dir str)) -> LeanChecks (!io !fs !exec)
   (let* ((d (cat dir "/t1_prelude"))
          (out-p (cat d "/AlienSModel.lean"))
          (base (list alien "--lean" "--alien-s" "--emit-prelude" "--out" out-p "--stats")))
     (sh/mkdir-p d)
-    (let* ((stdout (aslt-ok "emit-prelude writes AlienSModel.lean" (aslt-with-lean base lean-bin)))
+    (let* ((stdout (aslt-ok "emit-prelude writes AlienSModel.lean" base))
            (txt (read-file out-p)))
       (aslt-check "AlienSModel.lean defines SRes, IoEnv, and sPopcntSwar_eq_sPopcnt"
         (and (s/contains stdout "ALIEN-S prelude=1")
@@ -89,12 +81,10 @@
              (s/contains txt "structure IoEnv")
              (s/contains txt "theorem sPopcntSwar_eq_sPopcnt")))
       (aslt-verify-check-and-tamper "AlienSModel.lean" base out-p)
-      (if (null lean-bin)
-        (progn (print "[SKIP] emit-prelude --verify-lean: lean not found") 1)
-        0))))
+      (list (cons "emit-prelude --verify-lean" base)))))
 
 ;; Test 2: `--target aarch64-none` auto-forwarding `--isa-oracle aarch64` on AArch64 HAL quoted defs.
-(def- test-a64-hal-passthrough ((alien str) (lean-bin (? str)) (dir str)) -> i64 (!io !fs !exec)
+(def- test-a64-hal-passthrough ((alien str) (dir str)) -> LeanChecks (!io !fs !exec)
   (let* ((d (cat dir "/t2_a64_hal"))
          (out-p (cat d "/ExtractedA64Hal.lean"))
          (hal-src "examples/alien_os/unified_a64/a64_hal_leaves.aln")
@@ -109,7 +99,7 @@
                            "--mmio-model" "trace")))
     (sh/mkdir-p d)
     (let* ((stdout (aslt-ok "AArch64 HAL --target aarch64-none auto-forwards --isa-oracle aarch64"
-                     (aslt-with-lean base lean-bin)))
+                     base))
            (txt (read-file out-p)))
       (aslt-check "AArch64 HAL stats report 13 leaves (5 priv) with AlienSModel import"
         (and (s/contains stdout "leaves=13")
@@ -123,12 +113,10 @@
       (aslt-verify-check-and-tamper "ExtractedA64HalSplit.lean (comma-split)"
         (append split-qdef (list "--out" (cat d "/ExtractedA64HalSplit.lean")))
         (cat d "/ExtractedA64HalSplit.lean"))
-      (if (null lean-bin)
-        (progn (print "[SKIP] AArch64 HAL --verify-lean: lean not found") 1)
-        0))))
+      (list (cons "AArch64 HAL --verify-lean" base)))))
 
 ;; Test 3: `--standalone-leaves` multi-source extraction of the 4 portable runtime leaves.
-(def- test-standalone-runtime-leaves ((alien str) (lean-bin (? str)) (dir str)) -> i64 (!io !fs !exec)
+(def- test-standalone-runtime-leaves ((alien str) (dir str)) -> LeanChecks (!io !fs !exec)
   (let* ((d (cat dir "/t3_runtime_leaves"))
          (out-p (cat d "/ExtractedRuntimeLeaves.lean"))
          (base (list alien "--lean" "--alien-s" "--standalone-leaves"
@@ -139,7 +127,7 @@
                      "--out" out-p "--stats")))
     (sh/mkdir-p d)
     (let* ((stdout (aslt-ok "standalone-leaves extracts 4 portable runtime leaves"
-                     (aslt-with-lean base lean-bin)))
+                     base))
            (txt (read-file out-p)))
       (aslt-check "ExtractedRuntimeLeaves.lean contains all 4 runtime leaves"
         (and (s/contains stdout "leaves=4")
@@ -148,9 +136,7 @@
              (s/contains txt "def rt_w1d_find_byte_raw")
              (s/contains txt "def rt_w1n_scan_dec_exp")))
       (aslt-verify-check-and-tamper "ExtractedRuntimeLeaves.lean" base out-p)
-      (if (null lean-bin)
-        (progn (print "[SKIP] standalone-leaves --verify-lean: lean not found") 1)
-        0))))
+      (list (cons "standalone-leaves --verify-lean" base)))))
 
 ;; Test 4: Negative CLI rejections on `build/alien --lean --alien-s` (flags, hosted targets, conflicts, sticky aliases).
 (def- test-negative-cli-rejections ((alien str) (dir str)) -> bool (!io !fs !exec)
@@ -259,7 +245,7 @@
     "      (return (+ t0 (+ b0 (+ rnd ok)))))))\n"))
 
 ;; Test 5: Live compiler-expander vs Lean-extractor conformance on positive fixtures and struct-layout parity.
-(def- test-conformance-positive ((alien str) (lean-bin (? str)) (dir str)) -> i64 (!io !fs !exec)
+(def- test-conformance-positive ((alien str) (dir str)) -> LeanChecks (!io !fs !exec)
   (let* ((d (cat dir "/t5_conf_pos"))
          (f-unpriv (cat d "/unpriv.aln"))
          (f-varcap (cat d "/varcap.aln"))
@@ -269,7 +255,13 @@
          (l-unpriv (cat d "/UnprivConf.lean"))
          (l-varcap (cat d "/VarCapConf.lean"))
          (l-a64 (cat d "/A64PrivConf.lean"))
-         (l-x64 (cat d "/X64PrivConf.lean")))
+         (l-x64 (cat d "/X64PrivConf.lean"))
+         (extract (lambda ((target str) (src str) (module str) (out str)) -> (list str)
+                    (list alien "--lean" "--alien-s" "--target" target "--file" src "--module" module "--import-prelude" "--out" out)))
+         (c-unpriv (funcall extract "x86-64-none" f-unpriv "UnprivConf" l-unpriv))
+         (c-varcap (funcall extract "x86-64-none" f-varcap "VarCapConf" l-varcap))
+         (c-a64 (funcall extract "aarch64-none" f-a64 "A64PrivConf" l-a64))
+         (c-x64 (funcall extract "x86-64-none" f-x64 "X64PrivConf" l-x64)))
     (sh/mkdir-p d)
     (write-file f-unpriv (conf-pos-unpriv-src))
     (write-file f-varcap (conf-pos-varcap-src))
@@ -282,10 +274,7 @@
       (list alien "--target" "aarch64-none" "--file" f-unpriv
             "--out-bin" (cat d "/u_a64.bin") "--verify-ir"))
     (aslt-ok "conformance pos: Lean extractor accepts unpriv fixture"
-      (aslt-with-lean
-        (list alien "--lean" "--alien-s" "--target" "x86-64-none" "--file" f-unpriv
-              "--module" "UnprivConf" "--import-prelude" "--out" l-unpriv)
-        lean-bin))
+      c-unpriv)
     (let ((htxt (read-file hdr))
           (ltxt (read-file l-unpriv)))
       (aslt-check "conformance pos: struct-layout sizeof/offsetof agree between C header and Lean"
@@ -301,29 +290,21 @@
       (list alien "--target" "x86-64-none" "--file" f-varcap
             "--out-bin" (cat d "/vc_x64.bin") "--verify-ir"))
     (aslt-ok "conformance pos: Lean extractor accepts hyphenated var-capture fixture"
-      (aslt-with-lean
-        (list alien "--lean" "--alien-s" "--target" "x86-64-none" "--file" f-varcap
-              "--module" "VarCapConf" "--import-prelude" "--out" l-varcap)
-        lean-bin))
+      c-varcap)
     (aslt-ok "conformance pos: aarch64-none --allow-priv-isa compiles A64 sysreg fixture"
       (list alien "--target" "aarch64-none" "--allow-priv-isa" "--file" f-a64
             "--out-bin" (cat d "/a64p.bin") "--verify-ir"))
     (aslt-ok "conformance pos: Lean extractor accepts A64 sysreg fixture via --target aarch64-none"
-      (aslt-with-lean
-        (list alien "--lean" "--alien-s" "--target" "aarch64-none" "--file" f-a64
-              "--module" "A64PrivConf" "--import-prelude" "--out" l-a64)
-        lean-bin))
+      c-a64)
     (aslt-ok "conformance pos: x86-64-none --allow-priv-isa compiles x64 ISA fixture"
       (list alien "--target" "x86-64-none" "--allow-priv-isa" "--file" f-x64
             "--out-bin" (cat d "/x64p.bin") "--verify-ir"))
     (aslt-ok "conformance pos: Lean extractor accepts x64 ISA fixture via --target x86-64-none"
-      (aslt-with-lean
-        (list alien "--lean" "--alien-s" "--target" "x86-64-none" "--file" f-x64
-              "--module" "X64PrivConf" "--import-prelude" "--out" l-x64)
-        lean-bin))
-    (if (null lean-bin)
-      (progn (print "[SKIP] conformance positive --verify-lean: lean not found") 1)
-      0)))
+      c-x64)
+    (list (cons "conformance pos: unpriv fixture --verify-lean" c-unpriv)
+          (cons "conformance pos: hyphenated var-capture fixture --verify-lean" c-varcap)
+          (cons "conformance pos: A64 sysreg fixture --verify-lean" c-a64)
+          (cons "conformance pos: x64 ISA fixture --verify-lean" c-x64))))
 
 ;; Shared negative conformance cases: `(label target priv-p pass-target-to-lean src comp-err lean-err)`.
 (def- conf-shared-neg-cases () -> (list (list any))
@@ -472,8 +453,15 @@
       (list alien "--lean" "--alien-s" "--file" fp "--module" "DivScale" "--import-prelude" "--out" lp))
     (len (read-file lp))))
 
+;; Write one 128-step chain and return its `--verify-lean` command.
+(def- div-verify-check ((alien str) (d str) (what str) (fnm str) (mode sym) (module str)) -> (pair str (list str)) !fs
+  (let ((src (cat d "/v_" fnm ".aln")))
+    (write-file src (build-div-chain-leaf fnm 128 mode))
+    (cons (cat "div 128-step " what " chain --verify-lean")
+          (list alien "--lean" "--alien-s" "--file" src "--module" module "--import-prelude" "--out" (cat d "/" module ".lean")))))
+
 ;; Test 7: Linear O(N) Lean extraction scaling (N=32/64/128) and live `--verify-lean` on 128-step lit-1 and dynamic chains.
-(def- test-div-linear-scaling ((alien str) (lean-bin (? str)) (dir str)) -> i64 (!io !fs !exec)
+(def- test-div-linear-scaling ((alien str) (dir str)) -> LeanChecks (!io !fs !exec)
   (let* ((d (cat dir "/t7_div_scale"))
          (_mk (sh/mkdir-p d))
          (l32 (extract-div-chain-bytes alien d "lit1" 32 'lit1))
@@ -491,46 +479,70 @@
       (and (fx< (fx* d64 10) (fx* d32 23)) (fx< (fx* d128 10) (fx* d64 23))))
     (aslt-check (cat "div linear scaling dist N=32/64/128 (" (str x32) "/" (str x64) "/" (str x128) " B)")
       (and (fx< (fx* x64 10) (fx* x32 23)) (fx< (fx* x128 10) (fx* x64 23))))
+    (list (div-verify-check alien d "lit-1" "lit128" 'lit1 "VLit128")
+          (div-verify-check alien d "dynamic-divisor" "dyn128" 'dyn "VDyn128")
+          (div-verify-check alien d "distinct-divisor / & mod" "dist128" 'dist "VDist128"))))
+
+;; Test 8: Every live mutant of the four extracted modules is refuted by the Lean kernel. Command of the full suite.
+(def- mutant-suite-argv ((o g/GateOpts) (lean-bin (? str))) -> (list str)
+  (append (list "./build/alien-run" "--lib-dir" "lib" "tests/alien_s/alien_s_lean_mutants_test.aln"
+                "--jobs" (str (vm/RunOpts-jobs (g/GateOpts-run o))))
+          (append (if (null lean-bin) nil (list "--lean" lean-bin)) (if (g/GateOpts-required o) (list "--require-lean") nil))))
+
+;; Bounded child specs of the queued Lean checks.
+(def- lean-check-specs ((checks LeanChecks) (lean-bin str) (acc (list any))) -> (list any)
+  (if (null checks) (reverse acc)
+    (let ((argv (append (cdr (car checks)) (list "--verify-lean" "--lean-exe" lean-bin))))
+      (lean-check-specs (cdr checks) lean-bin (cons (vec (car (car checks)) argv nil nil 600) acc)))))
+
+;; Require success of every child; the mutant suite, last, also prints its report.
+(def- report-children ((results (list any))) -> bool !io
+  (if (null results) t
+    (let* ((r (car results)) (out (cat (at r 2) (at r 3))) (label (str (at r 0))))
+      (if (null (cdr results)) (print (s/rstrip-nl out)) nil)
+      (if (fx= (at r 1) 0) (aslt-check label t)
+        (error (cat "[FAIL] " label " (rc=" (str (at r 1)) ")" (if (null (cdr results)) "" (cat ":\n" out)))))
+      (report-children (cdr results)))))
+
+;; Print one skip line per check that needs Lean.
+(def- print-skips ((checks LeanChecks)) -> i64 !io
+  (if (null checks) 0 (progn (print (cat "[SKIP] " (car (car checks)) ": Lean 4.36.0 not found")) (print-skips (cdr checks)))))
+
+;; Run every test inside `dir`; returns the exit code. The fast tests run first; the Lean checks they queue then run
+;; beside the mutant suite.
+(def- run-tests ((o g/GateOpts) (lean-bin (? str)) (dir str)) -> i64 (!io !fs !fs-ro !exec !actors !try)
+  (let* ((alien (aslt-bin "ALIEN_CLI" "./build/alien"))
+         (c1 (test-prelude-passthrough alien dir))
+         (c2 (test-a64-hal-passthrough alien dir))
+         (c3 (test-standalone-runtime-leaves alien dir))
+         (_n (test-negative-cli-rejections alien dir))
+         (c5 (test-conformance-positive alien dir))
+         (_c (test-conformance-negative alien dir))
+         (c7 (test-div-linear-scaling alien dir))
+         (checks (append c1 (append c2 (append c3 (append c5 c7)))))
+         (label "live Lean mutants of all four extracted modules")
+         (suite (vec label (mutant-suite-argv o lean-bin) nil nil 900)))
     (if (null lean-bin)
-      (progn (print "[SKIP] div 128-step --verify-lean: lean not found") 1)
-      (let ((f-lit (cat d "/v_lit128.aln"))
-            (o-lit (cat d "/V_Lit128.lean"))
-            (f-dyn (cat d "/v_dyn128.aln"))
-            (o-dyn (cat d "/V_Dyn128.lean"))
-            (f-dst (cat d "/v_dist128.aln"))
-            (o-dst (cat d "/V_Dist128.lean")))
-        (write-file f-lit (build-div-chain-leaf "lit128" 128 'lit1))
-        (write-file f-dyn (build-div-chain-leaf "dyn128" 128 'dyn))
-        (write-file f-dst (build-div-chain-leaf "dist128" 128 'dist))
-        (aslt-ok "div 128-step lit-1 chain --verify-lean"
-          (aslt-with-lean
-            (list alien "--lean" "--alien-s" "--file" f-lit "--module" "VLit128" "--import-prelude" "--out" o-lit)
-            lean-bin))
-        (aslt-ok "div 128-step dynamic-divisor chain --verify-lean"
-          (aslt-with-lean
-            (list alien "--lean" "--alien-s" "--file" f-dyn "--module" "VDyn128" "--import-prelude" "--out" o-dyn)
-            lean-bin))
-        (aslt-ok "div 128-step distinct-divisor / & mod chain --verify-lean"
-          (aslt-with-lean
-            (list alien "--lean" "--alien-s" "--file" f-dst "--module" "VDist128" "--import-prelude" "--out" o-dst)
-            lean-bin))
+      (progn (print-skips (append checks (list (cons label nil))))
+             (print (cat "[PASSED-WITH-SKIPS] Alien-S Lean extract CLI & conformance suite (" (str (fx+ (len checks) 1))
+                         " lean checks skipped)"))
+             0)
+      (let* ((specs (cons suite (lean-check-specs checks lean-bin nil)))
+             (results (sh/run-parallel (vm/RunOpts-jobs (g/GateOpts-run o)) specs)))
+        (if (fx= (len results) (len specs)) nil (error "[FAIL] missing Lean check result"))
+        (report-children (append (cdr results) (list (car results))))
+        (print "[OK] Alien-S Lean extract CLI & conformance suite passed (0 skips)!")
         0))))
 
 ;; Run the complete Alien-S Lean extraction CLI passthrough & conformance test suite.
-(def xa-cli-main () -> i64 (!io !fs !exec)
-  (let* ((alien (aslt-bin "ALIEN_CLI" "./build/alien"))
-         (lean-bin (aslt-find-lean))
-         (dir (sh/mktemp-dir "alien-s-lean-extract"))
-         (s1 (test-prelude-passthrough alien lean-bin dir))
-         (s2 (test-a64-hal-passthrough alien lean-bin dir))
-         (s3 (test-standalone-runtime-leaves alien lean-bin dir))
-         (_n (test-negative-cli-rejections alien dir))
-         (s5 (test-conformance-positive alien lean-bin dir))
-         (_c (test-conformance-negative alien dir))
-         (s7 (test-div-linear-scaling alien lean-bin dir))
-         (skips (fx+ (fx+ s1 s2) (fx+ (fx+ s3 s5) s7))))
-    (sh/rm-rf dir)
-    (if (fx> skips 0)
-      (print (cat "[PASSED-WITH-SKIPS] Alien-S Lean extract CLI & conformance suite (" (str skips) " lean checks skipped)"))
-      (print "[OK] Alien-S Lean extract CLI & conformance suite passed (0 skips)!"))
-    0))
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !actors !try)
+  (bind ((ok bool) (o g/GateOpts) (err str)) (g/parse-gate-opts (cdr (sys-argv)))
+    (let ((asked (vm/RunOpts-lean-bin (g/GateOpts-run o))))
+      (bind ((found bool) (lean str) (ver str)) (vm/discover-lean asked "4.36.0")
+        (cond ((or (not ok) (pairp (vm/RunOpts-only-ids (g/GateOpts-run o))))
+               (print-err (cat "[FAIL] usage: [--lean FILE] [--jobs N] [--require-lean] " err)) 2)
+              ((and (not found) (or (g/GateOpts-required o) (not (equal asked ""))))
+               (print (cat "[FAIL] Lean 4.36.0 is required (" ver ")")) 1)
+              (t (g/run-owned "alien-s-lean-extract" 1200
+                   (lambda () -> i64
+                     (sh/with-temp-dir "tests" (lambda ((dir str)) -> i64 (run-tests o (if found lean nil) dir)))))))))))

@@ -1,0 +1,207 @@
+;;; tests/alien_s/lean_source_manifest.aln -- Reviewed coverage denominator read from production `.aln` sources.
+;;; Generated Lean cannot show what was never extracted, so the names come from the sources themselves: exported and
+;;; private definitions of a module, or the public definitions and quoted Typed Alien-S leaves of a script. Every name
+;;; must be a reviewed root of the same visibility or carry a stated reason for staying unextracted. A new name, a dropped
+;;; root, a helper turned export (or the reverse), a stale reason and an extracted definition nobody reviewed all fail.
+;;; New source files are noticed only in the two watched families, `lib/os/vault*.aln` and `src/xa_air_rt_w1_*.aln`. The
+;;; HAL (`examples/alien_os/unified_a64/`), AlienFS (`bench/alien_os/`) and ISR fixture (`bench/verify/alien_s/`) sources
+;;; are reviewed one file at a time: their directories mostly hold leaves, benchmarks and tools outside these proofs, so
+;;; a new file there goes unnoticed here.
+
+(module lean_source_manifest
+  (import sh :as sh)
+  (import str :as s)
+  (export Source make-Source Source-file Family make-Family canon reviewed-roots review-target review-family)
+
+  ;; A production source: exported and private names it must contribute to the extraction, and `(names . reason)` for its
+  ;; other public names. A script has no private roots; its quoted leaves count as public.
+  (struct Source (file str) (roots str) (private str) (skipped (list (pair str str))))
+  ;; Every `dir/prefix*.aln` file must be a target source or appear in `outside` as `(file-names . reason)`.
+  (struct Family (dir str) (prefix str) (outside (list (pair str str))))
+
+  (type Names (map str bool))
+  ;; Raw reading of one source: exported names, `def` names, `def-` names and struct layouts.
+  (struct Found (exports Names) (defs Names) (hidden Names) (layouts Names))
+  ;; Names by visibility; `odd` holds names whose definition and export list disagree.
+  (struct Surface (public Names) (private Names) (odd Names) (layouts Names))
+
+  ;; Extractor spelling of a source name.
+  (def canon ((name str)) -> str (s/replace-all (string-downcase name) "-" "_"))
+
+  ;; Add whitespace-separated names in extractor spelling.
+  (def- add-words ((ws (list str)) (acc Names)) -> Names
+    (if (null ws) acc (add-words (cdr ws) (put acc (canon (car ws)) t))))
+  (def- words ((text str)) -> Names (add-words (s/split-ws text) (make-map)))
+
+  ;; Names covered by the reasons of a skipped or outside list.
+  (def- reasoned ((rows (list (pair str str))) (acc Names)) -> Names
+    (if (null rows) acc (reasoned (cdr rows) (add-words (s/split-ws (car (car rows))) acc))))
+
+  ;; True iff every row states a reason.
+  (def- reasons? ((rows (list (pair str str)))) -> bool
+    (or (null rows) (and (fx> (len (s/trim (cdr (car rows)))) 0) (reasons? (cdr rows)))))
+
+  ;; Reviewed roots of the sources, in extractor spelling and source order.
+  (def reviewed-roots ((srcs (list Source)) (acc (list str))) -> (list str)
+    (if (null srcs) (reverse acc)
+      (reviewed-roots (cdr srcs)
+        (push-canon (s/split-ws (Source-private (car srcs))) (push-canon (s/split-ws (Source-roots (car srcs))) acc)))))
+  (def- push-canon ((ws (list str)) (acc (list str))) -> (list str)
+    (if (null ws) acc (push-canon (cdr ws) (cons (canon (car ws)) acc))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Source reader
+  ;; ---------------------------------------------------------------------------
+
+  ;; True iff form `x` starts with the symbol `head`.
+  (def- headed? ((x any) (head sym)) -> bool (and (pairp x) (eq (car x) head)))
+
+  ;; Name declared by a `(def name ...)` or `(def (name a) ...)` form, or "".
+  (def- declared ((x any)) -> str
+    (let ((n (if (pairp (cdr x)) (cadr x) nil)))
+      (cond ((pairp n) (canon (str (car n)))) ((and (symbolp n) (not (null n))) (canon (str n))) (t ""))))
+
+  ;; Struct name of a `(struct-layout [:packed] Name ...)` form.
+  (def- layout-name ((xs any)) -> str
+    (cond ((not (pairp xs)) "") ((s/starts-with (str (car xs)) ":") (layout-name (cdr xs))) (t (canon (str (car xs))))))
+
+  ;; Record a `def` name; "" is no name.
+  (def- add-def ((name str) (f Found)) -> Found
+    (if (equal name "") f (make-Found (Found-exports f) (put (Found-defs f) name t) (Found-hidden f) (Found-layouts f))))
+
+  ;; Record a nested definition or layout, then search every element for more.
+  (def- walk ((x any) (f Found)) -> Found
+    (cond ((not (pairp x)) f)
+          ((headed? x 'def) (walk-all (cdr x) (add-def (declared x) f)))
+          ((headed? x 'struct-layout)
+           (make-Found (Found-exports f) (Found-defs f) (Found-hidden f) (put (Found-layouts f) (layout-name (cdr x)) t)))
+          (t (walk-all x f))))
+  (def- walk-all ((xs any) (f Found)) -> Found (if (pairp xs) (walk-all (cdr xs) (walk (car xs) f)) f))
+
+  ;; Add the symbols of an export list.
+  (def- add-exports ((xs any) (acc Names)) -> Names
+    (if (pairp xs) (add-exports (cdr xs) (put acc (canon (str (car xs))) t)) acc))
+
+  ;; Scan top-level forms, module bodies included. A `def-` name is recorded, and its body is searched for quoted leaves.
+  (def- scan ((forms any) (f Found)) -> Found
+    (if (not (pairp forms)) f
+      (let ((x (car forms)))
+        (scan (cdr forms)
+          (cond ((headed? x 'module) (scan (cdr (cdr x)) f))
+                ((headed? x 'export)
+                 (make-Found (add-exports (cdr x) (Found-exports f)) (Found-defs f) (Found-hidden f) (Found-layouts f)))
+                ((headed? x 'def-)
+                 (walk-all (cdr x)
+                   (make-Found (Found-exports f) (Found-defs f) (put (Found-hidden f) (declared x) t) (Found-layouts f))))
+                (t (walk x f)))))))
+
+  ;; True iff a top-level form is a module.
+  (def- module? ((forms any)) -> bool (and (pairp forms) (or (headed? (car forms) 'module) (module? (cdr forms)))))
+
+  ;; Classify a module's names. An export needs a `def` and no `def-`, and a helper needs a `def-` and nothing else.
+  (def- classify ((ks (list str)) (f Found) (acc Surface)) -> Surface
+    (if (null ks) acc
+      (let* ((k (car ks)) (e (has (Found-exports f) k)) (d (has (Found-defs f) k)) (h (has (Found-hidden f) k))
+             (pub (Surface-public acc)) (priv (Surface-private acc)) (odd (Surface-odd acc)) (lay (Surface-layouts acc)))
+        (classify (cdr ks) f
+          (cond ((and e d (not h)) (make-Surface (put pub k t) priv odd lay))
+                ((and h (not e) (not d)) (make-Surface pub (put priv k t) odd lay))
+                (t (make-Surface pub priv (put odd k t) lay)))))))
+
+  ;; Names found in source text, or nil when it is empty or does not parse. A script's private definitions only matter for
+  ;; the leaves they quote; a module's are extracted with its roots, so they count.
+  (def- read-source ((text str)) -> (? Surface)
+    (let ((r (try-parse-lisp text)) (none (make-map)))
+      (if (and (eq (at r 0) 'ok) (pairp (at r 1)))
+        (let* ((f (scan (at r 1) (make-Found none none none none))) (public (add-words (map-keys (Found-exports f)) (Found-defs f))))
+          (if (module? (at r 1))
+            (classify (map-keys (add-words (map-keys (Found-hidden f)) public)) f (make-Surface none none none (Found-layouts f)))
+            (make-Surface public none none (Found-layouts f))))
+        nil)))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Reconciliation
+  ;; ---------------------------------------------------------------------------
+
+  ;; Names of `ks` missing from both sets, in order.
+  (def- absent ((ks (list str)) (a Names) (b Names) (acc (list str))) -> (list str)
+    (cond ((null ks) (reverse acc))
+          ((or (has a (car ks)) (has b (car ks))) (absent (cdr ks) a b acc))
+          (t (absent (cdr ks) a b (cons (car ks) acc)))))
+
+  ;; Names of `ks` present in the set.
+  (def- shared ((ks (list str)) (a Names) (acc (list str))) -> (list str)
+    (if (null ks) (reverse acc) (shared (cdr ks) a (if (has a (car ks)) (cons (car ks) acc) acc))))
+
+  ;; Prepend one message naming the offenders, if any.
+  (def- blame ((what str) (names (list str)) (acc (list str))) -> (list str)
+    (if (null names) acc (cons (cat what ": " (string-join names ", ")) acc)))
+
+  ;; Compare one source's names, by visibility, with its reviewed roots and reasons.
+  (def- review-source ((src Source) (f Surface) (acc (list str))) -> (list str)
+    (let* ((roots (words (Source-roots src))) (helpers (words (Source-private src))) (none (make-map))
+           (skipped (reasoned (Source-skipped src) (make-map))) (public (Surface-public f)) (private (Surface-private f))
+           (file (Source-file src)))
+      (->> (if (reasons? (Source-skipped src)) acc (cons (cat file " excludes names without a reason") acc))
+        (blame (cat file " lists names as both root and excluded") (shared (map-keys roots) skipped nil))
+        (blame (cat file " no longer defines excluded names") (absent (map-keys skipped) public none nil))
+        (blame (cat file " no longer keeps reviewed helpers private") (absent (map-keys helpers) private none nil))
+        (blame (cat file " no longer exports reviewed roots") (absent (map-keys roots) public none nil))
+        (blame (cat file " has names whose definition and export list disagree") (map-keys (Surface-odd f)))
+        (blame (cat file " has unreviewed private definitions") (absent (map-keys private) helpers none nil))
+        (blame (cat file " has unreviewed public definitions") (absent (map-keys public) roots skipped nil)))))
+
+  ;; True iff `name` is a loop body, companion or layout constant (one of `marks`) of a reviewed root or source layout.
+  (def- derived? ((name str) (marks (list str)) (roots Names) (layouts Names)) -> bool
+    (and (pairp marks)
+         (or (let* ((i (string-find name (car marks) 0)) (base (if (fx> i 0) (sub name 0 i) "")))
+               (or (has roots base) (has layouts base)))
+             (derived? name (cdr marks) roots layouts))))
+
+  ;; Extracted definitions that lack the target prefix or are neither a reviewed root nor derived from one.
+  (def- strangers ((defs (list str)) (prefix str) (marks (list str)) (roots Names) (layouts Names) (acc (list str))) -> (list str)
+    (if (null defs) (reverse acc)
+      (let* ((d (car defs)) (ok (s/starts-with d prefix)) (name (if ok (sub d (len prefix) (len d)) "")))
+        (strangers (cdr defs) prefix marks roots layouts
+          (if (and ok (or (has roots name) (derived? name marks roots layouts))) acc (cons d acc))))))
+
+  ;; Prefix every reviewed root with the target prefix.
+  (def- prefixed ((names (list str)) (prefix str) (acc (list str))) -> (list str)
+    (if (null names) (reverse acc) (prefixed (cdr names) prefix (cons (cat prefix (car names)) acc))))
+
+  ;; Review every source of a target, collecting struct layouts, then its extracted definitions.
+  (def- review-loop ((root str) (srcs (list Source)) (layouts Names) (acc (list str))) -> (pair Names (list str)) (!fs-ro !try)
+    (if (null srcs) (cons layouts acc)
+      (let ((f (read-source (sh/read-file-or (sh/path-join root (Source-file (car srcs))) ""))))
+        (if (null f) (review-loop root (cdr srcs) layouts (cons (cat "cannot parse " (Source-file (car srcs))) acc))
+          (review-loop root (cdr srcs) (add-words (map-keys (Surface-layouts f)) layouts) (review-source (car srcs) f acc))))))
+
+  ;; Problems of one target: sources under `root` against the manifest, and the manifest against extracted `defs`.
+  (def review-target ((root str) (srcs (list Source)) (prefix str) (marks (list str)) (defs (list str))) -> (list str) (!fs-ro !try)
+    (let* ((r (review-loop root srcs (make-map) nil)) (names (reviewed-roots srcs nil)))
+      (reverse
+        (blame "extracted definitions outside the manifest" (strangers defs prefix marks (add-words names (make-map)) (car r) nil)
+          (blame "reviewed roots missing from the extraction"
+            (absent (prefixed names prefix nil) (add-words defs (make-map)) (make-map) nil) (cdr r))))))
+
+  ;; Paths of the family's files among directory entries.
+  (def- members ((names (list str)) (fam Family) (acc (list str))) -> (list str)
+    (cond ((null names) acc)
+          ((and (s/starts-with (car names) (Family-prefix fam)) (s/ends-with (car names) ".aln"))
+           (members (cdr names) fam (cons (car names) acc)))
+          (t (members (cdr names) fam acc))))
+
+  ;; File names of the listed sources that live in the family directory.
+  (def- listed ((files (list str)) (dir str) (acc Names)) -> Names
+    (cond ((null files) acc)
+          ((equal (sh/dirname (car files)) dir) (listed (cdr files) dir (put acc (sh/basename (car files)) t)))
+          (t (listed (cdr files) dir acc))))
+
+  ;; Problems of a source family: files nobody listed, and outside entries that are gone or are also sources.
+  (def review-family ((root str) (fam Family) (files (list str))) -> (list str) (!fs-ro !try)
+    (let* ((found (members (sys-readdir (sh/path-join root (Family-dir fam))) fam nil)) (srcs (listed files (Family-dir fam) (make-map)))
+           (outside (reasoned (Family-outside fam) (make-map))))
+      (blame (cat "unreviewed source files in " (Family-dir fam)) (absent found srcs outside nil)
+        (blame "excluded source files that no longer exist" (absent (map-keys outside) (add-words found (make-map)) (make-map) nil)
+          (blame "source files listed as both target and excluded" (shared (map-keys outside) srcs nil)
+            (if (reasons? (Family-outside fam)) nil (list "source files excluded without a reason"))))))))

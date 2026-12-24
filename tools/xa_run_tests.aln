@@ -1918,7 +1918,7 @@
     (xrt-cmd-job "alien-s-num-selftest" "" (xrt-aln-script repo "tests/alien_s/run_alien_s_num_selftest.aln" (list "--use-compiler" "build/alien-compiler"))
       env-s wd nil)
     (xrt-cmd-job "alien-s-lean-extract" "" (xrt-aln-script repo "tests/alien_s/run_alien_s_lean_extract_test.aln" nil)
-      env-s wd 180)
+      env-s wd 1200)
     (xrt-mk-job 'temp-cmd "air-selftest" ""
       (vec repo need-cd "air-st" (xrt-aln-script repo "tests/air/run_air_selftest.aln" nil) env-s))
     (xrt-mk-job 'temp-cmd "air-m1-selftest" ""

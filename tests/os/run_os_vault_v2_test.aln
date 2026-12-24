@@ -908,7 +908,7 @@
 
 ;; Entry point: runs the v2 vault check groups, threading a (pass . fail) tally; exits 0 only with zero failures.
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
-  (let* ((req-lean (has-flag (sys-argv) "--require-lean"))
+  (let* ((req-lean (or (has-flag (sys-argv) "--require-lean") (not (member (sh/getenv-or "ALIEN_REQUIRE_LEAN" "") (list "" "0")))))
          (t0 (cons 0 0))
          (t1 (run-v2-lean-checks t0 req-lean))
          (t2 (run-v2-mutant-suite t1))
