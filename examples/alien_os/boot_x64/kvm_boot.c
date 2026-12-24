@@ -1,4 +1,4 @@
-/* Minimal /dev/kvm VMM C boundary shim: formal-model KVM anchors and Linux UAPI ABI locks.
+/* Minimal /dev/kvm VMM C boundary shim: Linux UAPI ABI locks and libc diagnostics.
  * Host CLI, COM1, VirtIO-blk, warm vCPU/MSR/XSAVE/TSC, KVM/POSIX syscalls, KVM_RUN loop,
  * ELF slot buffers, and benchmarks live in Pure Alien (kvm_boot_*.aln, boot_host_emit.aln). */
 #define _GNU_SOURCE
@@ -132,19 +132,14 @@ _Static_assert(KVM_CAP_ENFORCE_PV_FEATURE_CPUID == 190, "KVM_CAP_ENFORCE_PV_FEAT
 #include "kvm_boot_elf.h"
 #include "kvm_boot_policy.h"
 
-static int vm_register_slot(Vm *vm, unsigned slot, unsigned flags, uint64_t start, uint64_t end) {
-  struct kvm_userspace_memory_region region = {
-      .slot = slot,
-      .flags = flags,
-      .guest_phys_addr = start,
-      .memory_size = end - start,
-      .userspace_addr = (uint64_t)(uintptr_t)(vm->ram + start),
-  };
-  if (ioctl(vm->vm_fd, KVM_SET_USER_MEMORY_REGION, &region) == 0)
-    return 0;
-  fprintf(stderr, "kvm_boot: register RAM slot %u: %s\n", slot, strerror(errno));
-  return -1;
-}
+_Static_assert(SYS_ioctl == 16 && KVM_SET_USER_MEMORY_REGION == 0x4020ae46 &&
+                   KVM_MEM_LOG_DIRTY_PAGES == 1 && sizeof(struct kvm_userspace_memory_region) == 32 &&
+                   offsetof(struct kvm_userspace_memory_region, slot) == 0 &&
+                   offsetof(struct kvm_userspace_memory_region, flags) == 4 &&
+                   offsetof(struct kvm_userspace_memory_region, guest_phys_addr) == 8 &&
+                   offsetof(struct kvm_userspace_memory_region, memory_size) == 16 &&
+                   offsetof(struct kvm_userspace_memory_region, userspace_addr) == 24,
+               "KVM memory slot ABI must match boot_slots.aln");
 
 int kb_vm_load_elf(const char *kern, ElfImage *image, int hybrid) {
   if (elf64_load_image(kern, GUEST_RAM_SIZE, image) != 0)
@@ -160,15 +155,17 @@ int kb_vm_load_elf(const char *kern, ElfImage *image, int hybrid) {
 
 int kb_vm_register_ram(Vm *vm, const ElfImage *image, int hybrid) {
   elf64_image_copy_to_ram(image, vm->ram);
-  if (!hybrid)
-    return vm_register_slot(vm, 0u, 0u, 0u, GUEST_RAM_SIZE);
-  vm->rw_start = image->rw_start;
-  vm->rw_end = image->rw_end;
-  if (vm_register_slot(vm, 0u, 0u, vm->rw_start, vm->rw_end) != 0 ||
-      vm_register_slot(vm, 1u, KVM_MEM_LOG_DIRTY_PAGES, 0u, vm->rw_start) != 0 ||
-      vm_register_slot(vm, 2u, KVM_MEM_LOG_DIRTY_PAGES, vm->rw_end, GUEST_RAM_SIZE) != 0)
-    return -1;
-  return 0;
+  uint64_t region[4] = {0};
+  if (hybrid) {
+    vm->rw_start = image->rw_start;
+    vm->rw_end = image->rw_end;
+  }
+  int64_t rc = boot_register_ram(region, vm->vm_fd, (uintptr_t)vm->ram, hybrid, vm->rw_start,
+                                 vm->rw_end);
+  if (rc == 0)
+    return 0;
+  fprintf(stderr, "kvm_boot: register RAM slot %u: %s\n", (unsigned)region[0], strerror((int)-rc));
+  return -1;
 }
 
 int kb_warm_faults_on(void) {
@@ -177,20 +174,4 @@ int kb_warm_faults_on(void) {
 #else
   return 0;
 #endif
-}
-
-uint64_t kb_check_io(Vm *vm) {
-  uint16_t port = vm->run->io.port;
-  if (!boot_io_allowed(port, vm->run->io.direction, vm->run->io.size, vm->run->io.count,
-                       vm->com1.packed_tx, vm->com1.lcr & 0x80u)) {
-    fprintf(stderr, "kvm_boot: unmodeled port I/O %#x (dir=%u size=%u count=%u)\n", (unsigned)port,
-            vm->run->io.direction, vm->run->io.size, vm->run->io.count);
-    return 0;
-  }
-  if (!boot_io_payload_valid(vm->run, vm->vcpu_mmap_size)) {
-    fprintf(stderr, "kvm_boot: KVM_EXIT_IO data out of kvm_run bounds\n");
-    return 0;
-  }
-  uint8_t *data = (uint8_t *)vm->run + vm->run->io.data_offset;
-  return (uint64_t)(uintptr_t)data;
 }

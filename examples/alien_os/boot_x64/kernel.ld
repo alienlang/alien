@@ -17,18 +17,31 @@ SECTIONS {
     .text : { *(.text .text.*) } :text
     . = ALIGN(4096);
     __kernel_text_end = .;
-    .rodata : { *(.rodata .rodata.*) KEEP(*(.user.elf)) } :ro
+    .rodata : { KEEP(*user-images.o(.rodata)) *(.rodata .rodata.*) } :ro
+    ASSERT(((elf_kv | elf_mover | elf_rogue) & 15) == 0, "misaligned embedded user ELF")
+    ASSERT(elf_kv < elf_kv_end && elf_kv_end <= elf_mover && elf_mover < elf_mover_end &&
+           elf_mover_end <= elf_rogue && elf_rogue < elf_rogue_end && elf_rogue_end <= .,
+           "overlapping or empty user ELF")
     . = ALIGN(4096);
     __kernel_ro_end = .;
     .data : { *(.data .data.*) } :data
     .bss (NOLOAD) : {
         . = ALIGN(4096);
-        *(.bss .bss.? .bss.?? .bss.??? .bss.[!c]* .bss.c[!o]* .bss.co[!l]* .bss.col[!d]* .bss.cold?* COMMON)
+        *(EXCLUDE_FILE (*user-domain.o) .bss .bss.? .bss.?? .bss.??? .bss.[!c]* .bss.c[!o]* .bss.co[!l]* .bss.col[!d]* .bss.cold?* COMMON)
+        /* Pack the process records into the tail of the last warm page. */
+        . = ALIGN(16);
+        __ud_hot = .;
+        *user-domain.o(.bss)
+        ASSERT(ud_proc == __ud_hot && ud_owners == ud_proc + 1920 && . == ud_owners + 64,
+               "invalid process or owner array");
         . = ALIGN(4096);
         __hot_bss_end = .;
     } :data
     .bss.cold (NOLOAD) : {
         __cold_bss_start = .;
+        *user-domain.o(.bss.cold)
+        ASSERT(ud_table == __cold_bss_start && (ud_table & 4095) == 0 && . == ud_table + 65536,
+               "invalid per-domain page tables");
         *(.bss.cold)
         . = ALIGN(4096);
         __bss_end = .;

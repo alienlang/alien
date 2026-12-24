@@ -1,13 +1,9 @@
-;;; examples/alien_os/boot_x64/boot_warm_emit.aln -- Pure-Alien 0-SIMD EM_X86_64 PIC entry-table
-;;; and Linux syscall/CPUID/RDTSC bridge linked with boot-warm-leaves.o into boot-warm-vmm.bin.
+;;; Pure-Alien Linux syscall/CPUID/RDTSC bridge. Both VMMs resolve its named
+;;; ELF symbols at link time, never by mapping a sibling file executable.
 
 (module boot_warm_emit
   (import boot_x64_asm :as a)
   (export emit-boot-warm-entry-obj)
-
-  ;; Emit one 8-byte jump-table slot (jmp rel32 + 3 NOPs).
-  (def- jslot ((dst str)) -> (list any)
-    (list (a/x-jmp dst) (a/bs (list 144 144 144))))
 
   ;; Emit internal near call (0xe8 rel32) and unsigned <= branch (0x0f 0x86 rel32).
   (def- x-call ((dst str)) -> any (a/rel32 (list 232) dst))
@@ -20,26 +16,13 @@
   ;; Emit RIP-relative LEA into reg (rex=72, modrm: rax=5, rcx=13, rdx=21, rsi=53, rdi=61, r8/r9.. with rex=76).
   (def- lea-lbl ((rex i64) (modrm i64) (dst str)) -> any (a/rel32 (list rex 141 modrm) dst))
 
-  ;; Emit 8-byte magic header + 17 fixed 8-byte jump slots (total 144 bytes).
-  (def- hdr-insns () -> (list any)
-    (append (list (a/lbl "_start") (cat "BVMM" (a/u32le 1)))
-      (append (jslot "bw_pread_exact")
-        (append (jslot "bw_vblk_open_disk")
-          (append (jslot "bw_vblk_init")
-            (append (jslot "bw_vblk_window_access")
-              (append (jslot "bw_msr_discover")
-                (append (jslot "bw_cpu_valid")
-                  (append (jslot "bw_cpu_capture")
-                    (append (jslot "bw_cpu_restore")
-                      (append (jslot "bw_cpu_dirty_witness")
-                        (append (jslot "bw_cpu_verify")
-                          (append (jslot "bw_elf_prep_hdr")
-                            (append (jslot "bw_elf_stage_segs")
-                              (append (jslot "bw_dirty_bitmap_valid")
-                                (append (jslot "bw_elf_destroy")
-                                  (append (jslot "bw_elf_copy_to_ram")
-                                    (append (jslot "bw_snapshot_ram_valid")
-                                      (jslot "bw_path_arg_valid")))))))))))))))))))
+  ;; Export only the C-ABI boundary, not the local syscall helpers.
+  (def- warm-exports () -> (list str)
+    (list "bw_pread_exact" "bw_vblk_open_disk" "bw_vblk_init" "bw_vblk_window_access"
+          "bw_msr_discover" "bw_cpu_valid" "bw_cpu_capture" "bw_cpu_restore"
+          "bw_cpu_dirty_witness" "bw_cpu_verify" "bw_elf_prep_hdr" "bw_elf_destroy"
+          "bw_elf_copy_to_ram" "bw_elf_stage_segs" "bw_dirty_bitmap_valid"
+          "bw_snapshot_ram_valid" "bw_path_arg_valid"))
 
   ;; Emit low-level Linux syscall helpers: bw_monotonic_ns, bw_mmap_anon, bw_munmap.
   (def- sys-util-insns () -> (list any)
@@ -761,24 +744,23 @@
                   (pad64 "kvm_boot: ELF64 PT_LOAD filesz > memsz\n")
                   (pad64 "kvm_boot: ELF64 PT_LOAD has unsupported flags\n")))))
 
-  ;; Emit boot-warm-entry.o for linking with boot-warm-leaves.o into boot-warm-vmm.bin.
+  ;; Emit boot-warm-entry.o for linking with the verified boot-warm-leaves.o.
   (def emit-boot-warm-entry-obj ((out-path str)) -> bool !fs
     (let* ((ext (list "bw_vblk_validate_queue" "bw_vblk_init_s" "bw_vblk_mmio_rd" "bw_vblk_mmio_wr"
                       "bw_vblk_parse_chain" "bw_vblk_pub_used" "bw_cpu_valid_s" "bw_cpu_msr_op"
                       "bw_elf_scan_pvh_note" "bw_elf_check_ehdr" "bw_elf_check_phdrs"
                       "bw_snapshot_ram_valid_s" "bw_path_arg_valid_s" "bw_dirty_bitmap_valid_s"))
            (sm (a/build-sym-map ext 2 (map)))
-           (insns (append (hdr-insns)
-                    (append (sys-util-insns)
+           (insns (append (sys-util-insns)
                       (append (vblk-sys-insns sm)
                         (append (vblk-mmio-insns sm)
                           (append (warm-msr-insns sm)
                             (append (warm-cpu-insns sm)
                               (append (warm-verify-insns sm)
-                                (append (elf-prep-insns sm) (elf-pol-insns sm))))))))))
+                                (append (elf-prep-insns sm) (elf-pol-insns sm)))))))))
            (lnk (a/asm-link insns))
            (tx (str (at lnk 0)))
            (rt (str (at lnk 1)))
            (s0 (list (vec "" 0 3 1 0 0) (vec "" 0 0 0 0 0)))
-           (syms (reverse (cons (vec "_start" 1 2 1 0 (len tx)) (a/push-ext-syms ext s0)))))
+           (syms (reverse (a/push-exp-syms (warm-exports) (at lnk 2) (len tx) (a/push-ext-syms ext s0)))))
       (a/write-elf-obj out-path tx "" 0 1 ".bss.cold" 0 1 rt syms 2))))

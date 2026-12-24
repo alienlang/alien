@@ -112,7 +112,8 @@
                        (_ (write-disk-image disk))
                        (cr (run-bounded 60 (list cc "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror"
                                                  "-I" "examples/alien_os/boot_x64"
-                                                 "bench/alien_os/warm_kvm/warm_kvm_bench.c" "-o" bin))))
+                                                 "-iquote" work "bench/alien_os/warm_kvm/warm_kvm_bench.c"
+                                                 (cat work "/boot-host.o") "-o" bin))))
                   (if (not (= (at cr 0) 0))
                     (progn (print-err (cat "FAIL: compile warm_kvm_bench.c:\n" (at cr 1) (at cr 2)))
                            (sh/rm-rf work) 1)

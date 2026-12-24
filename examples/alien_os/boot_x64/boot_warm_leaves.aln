@@ -375,7 +375,7 @@
           (return 0))))
 
     ;; Check non-anchored ELF64 phdr rules (PT_INTERP/DYNAMIC/TLS, exec PT_GNU_STACK, filesz>memsz,
-    ;; unsupported p_flags); skips phdrs with OOB file spans so anchored C checks report them first.
+    ;; unsupported p_flags); skips phdrs with OOB file spans so boot_elf_s.aln reports them first.
     ;; Returns 0 ok, or -7..-10 on rejection.
     (def bw_elf_check_phdrs ((phdrs (slice u8 mut)) (nph i64) (fsz i64)) -> i64
       (if (or (u> nph 64) (u< (len phdrs) (* nph 56))) (return -7))
@@ -433,7 +433,7 @@
           (append (xa-bw-vblk-mmio-src)
                   (append (xa-bw-vblk-chain-src) (xa-bw-cpu-elf-src)))))
 
-;; Exported C-ABI symbols of boot-warm-leaves.o linked into boot-warm-vmm.bin.
+;; Exported C-ABI symbols of boot-warm-leaves.o linked into both VMMs.
 (def xa-boot-warm-exports ()
   '("bw_vblk_validate_queue" "bw_vblk_init_s" "bw_vblk_mmio_rd" "bw_vblk_mmio_wr"
     "bw_vblk_parse_chain" "bw_vblk_pub_used" "bw_cpu_valid_s" "bw_cpu_msr_op"

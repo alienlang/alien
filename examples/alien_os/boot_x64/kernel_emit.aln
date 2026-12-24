@@ -422,8 +422,7 @@
              ".incbin \"" name "\"," (str (- base 4194304)) "," (str size) "\n"
              ".section .note.GNU-stack,\"\",@progbits\n")))))
 
-;; Privileged D4a x86-64 ISA leaves replacing raw inline-asm port I/O, RDTSC, and MSR helpers in guest.c
-;; and user_domain.c.
+;; Privileged D4a x86-64 port I/O, RDTSC and MSR leaves for the guest.
 (def xa-boot-isa-src ()
   '((def boot_in8 ((port i64)) -> i64
       (return (x64-in8 port)))

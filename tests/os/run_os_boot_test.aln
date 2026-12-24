@@ -1561,7 +1561,7 @@
       (progn (print-err "FAIL: warm fault controls require the boot build's cc") nil)
       (let ((build (sh/exec-timeout 60 nil
                      (list cc "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" "-DALIENOS_TEST_WARM_FAULTS"
-                           (cat work "/kvm_boot_aln.o") "examples/alien_os/boot_x64/kvm_boot.c"
+                           "-iquote" work (cat work "/kvm_boot_aln.o") "examples/alien_os/boot_x64/kvm_boot.c"
                            "-lm" "-o" vmm) "")))
         (if (not (fx= (at build 0) 0))
           (progn (print-err (cat "FAIL: build warm fault controls: " (at build 2))) nil)
@@ -2211,26 +2211,22 @@
       (if (and (fx= (at r 0) 1) (s/contains (at r 2) (cdr (car cases)))) (input-path-loop (cdr cases) (fx+ idx 1))
         (cat "case " (str idx) " (want \"" (cdr (car cases)) "\"): rc=" (str (at r 0)) " " (s/trim (at r 2)))))))
 
-;; Exercise shared I/O bounds and warm restore metadata with no KVM or payload execution.
+;; Run the production span, I/O and warm restore checks without KVM. Only this
+;; executable links the ABI accessors for synthetic PTEs in its own copy of guest BSS.
 (def- check-vmm-policy-p ((work str)) -> bool (!fs-ro !exec !io)
   (let ((cc (sh/which "cc"))
-        (pol-o (cat work "/kvm_boot_policy.o"))
+        (pol-o (cat work "/boot-host.o"))
         (aln-o (cat work "/vmm_policy_test.o"))
         (exe (cat work "/vmm-policy-test")))
     (if (null cc)
       (progn (print-err "FAIL: VMM policy check requires the boot build's cc") nil)
-      (let* ((b-pol (sh/exec-timeout 30 nil
-                      (list cc "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror"
-                        "-DALIEN_OS_KVM_BOOT_POLICY_EXPORT"
-                        "-c" "examples/alien_os/boot_x64/kvm_boot.c" "-o" pol-o) ""))
-             (b-aln (if (= (at b-pol 0) 0)
-                      (sh/exec-timeout 60 nil
-                        (list "./build/alien" "--strict-types" "--lib-dir" "examples/alien_os/boot_x64"
-                          "--out-obj" aln-o
-                          "--file" "examples/alien_os/boot_x64/vmm_policy_test.aln") "")
-                      b-pol))
+      (let* ((b-aln (sh/exec-timeout 60 nil
+                      (list "./build/alien" "--strict-types" "--lib-dir" "examples/alien_os/boot_x64"
+                        "--out-obj" aln-o "--file" "examples/alien_os/boot_x64/vmm_policy_test.aln") ""))
              (build (if (= (at b-aln 0) 0)
-                      (sh/exec-timeout 30 nil (list cc aln-o pol-o "-lm" "-lpthread" "-o" exe) "")
+                      (sh/exec-timeout 30 nil
+                        (list cc aln-o pol-o (cat work "/user-domain.o") "-std=c11" "-Wall" "-Wextra" "-Werror"
+                              "-iquote" work "examples/alien_os/boot_x64/user_domain.c" "-lm" "-lpthread" "-o" exe) "")
                       b-aln))
              (res (if (= (at build 0) 0) (sh/exec-timeout 10 nil (list exe) "") build)))
         (if (and (= (at res 0) 0) (s/contains (at res 1) "VMM-POLICY PASS")) t
@@ -2242,7 +2238,8 @@
     (if (null cc) (progn (print-err "FAIL: standalone warm guards require the boot build's cc") nil)
       (let* ((build (sh/exec-timeout 30 nil
                       (list cc "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" "-DALIENOS_TEST_WARM_FAULTS"
-                        "-I" "examples/alien_os/boot_x64" "bench/alien_os/warm_kvm/warm_kvm_bench.c" "-o" bench) ""))
+                        "-I" "examples/alien_os/boot_x64" "-iquote" work "bench/alien_os/warm_kvm/warm_kvm_bench.c"
+                        (cat work "/boot-host.o") "-o" bench) ""))
              (disk (cat work "/elf-guard.img"))
              (probe (cat work "/boot_probe"))
              (bad (cat work "/bad-kernel-0.elf"))
@@ -2296,7 +2293,7 @@
     (if (null cc) (progn (print-err "FAIL: filesystem fault control requires cc") nil)
       (let ((build (sh/exec-timeout 30 nil
                      (list cc "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" "-DALIENOS_TEST_WARM_FAULTS"
-                       (cat work "/kvm_boot_aln.o") "examples/alien_os/boot_x64/kvm_boot.c"
+                       "-iquote" work (cat work "/kvm_boot_aln.o") "examples/alien_os/boot_x64/kvm_boot.c"
                        "-lm" "-o" vmm) "")))
         (if (not (fx= (at build 0) 0)) (progn (print-err (at build 2)) nil)
           (and (fs-post-replay-stall-p work vmm elf-path "append"
