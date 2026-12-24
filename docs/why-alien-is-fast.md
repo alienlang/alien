@@ -225,17 +225,17 @@ Alien's type system is not a separate linter bolted onto a dynamic runtime; it d
 - **Zero-syscall context switches ([`xa_acr_x64_switch.aln`](../src/acr/xa_acr_x64_switch.aln), [`xa_acr_a64_switch.aln`](../src/acr/xa_acr_a64_switch.aln)):** Saves a 56-byte callee-saved frame and switches Thread Context via a single 5-byte `wrgsbase` (`HWCAP2_FSGSBASE`) on x86-64 or pinned `x28` on AArch64.
 - **3-instruction reduction polls ([`xa_acr_pass.aln`](../src/acr/xa_acr_pass.aln)):** Post-RA CFG verification ([`PreemptSafe.lean`](../bench/verify/acr/PreemptSafe.lean)) guarantees bounded preemption with zero poll-free cycles.
 - **256-slot Split Chase-Lev work-stealing deque ([`xa_acr_compile.aln`](../src/acr/xa_acr_compile.aln), [`xa_acr_runtime_sched.aln`](../src/acr/xa_acr_runtime_sched.aln)):** Cache-line-separated `CL_TOP`/`CL_SPLIT`/`CL_BOT` keep up to 8 items private for fence-free local pops and zero-atomic empty checks while publishing immediately whenever any peer sleeps.
-- **Direct actor-to-actor handoff & sub-KiB template-delta parking:** `runnext` LIFO direct handoff skips the scheduler stack on untimed `recv`, lock-free Treiber lanes handle fan-in, and parked actors detach their 128 KiB TC into compact template-delta images (`0.64 KiB/actor` at 50k and `0.57 KiB/actor` at 500k live actors in the separate fan-out and scale benchmarks).
+- **Direct actor-to-actor handoff & sub-KiB template-delta parking:** `runnext` LIFO direct handoff skips the scheduler stack on untimed `recv`, lock-free Treiber lanes handle fan-in, and parked actors detach their 128 KiB TC into compact template-delta images (`0.69 KiB/actor` at 50k and `0.57 KiB/actor` at 500k live actors in the separate fan-out and scale benchmarks).
 - **Zero-copy messaging & `mremap` page transfers ([`acr_linear.aln`](../lib/acr_linear.aln)):** Immutable binaries `>= 4 KiB` share atomically ref-counted `SHARED_BIN` buffers; sending affine `!i64-vec`/`!f64-vec` `>= 64 KiB` transfers whole 4 KiB pages via Linux `mremap(MREMAP_MAYMOVE | MREMAP_DONTUNMAP)`.
 - **Per-worker `epoll` shards & opt-in `io_uring` ([`xa_acr_uring_pbuf.aln`](../src/acr/xa_acr_uring_pbuf.aln), [`acr.md`](acr.md)):**
   - Generational socket tables use asymmetric `sys_membarrier` hazard pins (zero atomic RMW on hot borrows).
   - Opt-in `SINGLE_ISSUER | DEFER_TASKRUN` `io_uring` with 256-entry provided buffer rings reaches **481.6k req/s** keep-alive HTTP (**1.087x** over `epoll`).
 - **Verified concurrency results ([`conc_bench/results.json`](../bench/acr/conc_bench/results.json), [`proto_bench/results.json`](../bench/acr/proto_bench/results.json)):**
-  - `pingpong`: **53.05 ns/hop** (**2.96x** Go).
-  - `ring` (1,000 actors): **97.87 ns/hop** (**1.87x** Go).
-  - `fanout` (50k live actors): **38.48 ms** (**2.77x** faster than Go).
-  - `fanout` peak RSS: **0.64 KiB/actor** (**4.38x** less than Go).
-  - `http_ka` / `http_ka_varied`: **519.4k / 480.6k req/s** (**#1** across all 6 languages: **1.17x / 1.03x** C `epoll`, **1.30x / 1.19x** Rust `std`, **2.97x / 2.73x** Go).
+  - `pingpong`: **51.92 ns/hop** (**2.97x** Go).
+  - `ring` (1,000 actors): **101.21 ns/hop** (**1.73x** Go).
+  - `fanout` (50k live actors): **32.51 ms** (**2.99x** faster than Go).
+  - `fanout` peak RSS: **0.69 KiB/actor** (**4.08x** less than Go).
+  - `http_ka` / `http_ka_varied`: **608.5k / 589.8k req/s** (**#1** across all 6 languages on the shared 16-CPU two-block mask: **1.10x / 1.17x** C `epoll`, **1.98x / 1.33x** Rust `std` [Rust's `http_ka` median reflects a `35.2 ms` outlier; representative Alien/Rust ratio is **1.30x-1.45x**], **2.94x / 2.91x** Go; in a single 8-CPU block probe `16..30`, C edged Alien `0.980x` on `http_ka_varied`, see [conc_bench methodology](../bench/acr/conc_bench/README.md)).
   - `scale-500k` (500k live actors): **399.69 ms** total wall time (**2.00x** faster than Node.js, **2.18x** Go).
   - `scale-500k` peak RSS: **0.57 KiB/actor** (**2.45x** less than Node.js, **5.04x** less than Go).
   - `https` (TLS 1.3): **342,627.78 req/s** (**1.66x** Go), **13,328 KiB** peak RSS (**-17.6%** lower than Go `16,184 KiB`).
@@ -1075,13 +1075,16 @@ The aggregate uses each suite's selected metric. It does not always compare the 
   - On 64-voice `W3_synth64` (Apple M4 Pro), direct AArch64 NEON (`16.63 us`) beats bare `<arm_neon.h>` C++ SIMD (`17.81 us`) and JUCE (`17.38 us`) and trails only `-ffast-math` C++ (`14.50 us`), where Alien strictly compiles with `-fno-fast-math` 0-ULP semantics and inline NaN/denormal guards.
   - **Active WIP (optimization in progress):** On Apple M4 Pro `W6_comp_lim`, direct AArch64 NEON (`3.44 us`, timing the full public `_process` ABI) trails strict `-fno-fast-math` bit-exact scalar C++ (`3.22 us`, `1.07x`), whereas Alien freestanding C11 (`3.20 us`) matches it; on `W2_svf16`, direct NEON (`0.89 us`) trails bit-exact `cpp_simd` (`0.86 us`, `1.04x`).
 - **Raw unsandboxed OS threads, tiny dynamic libc binaries, and subsystem gaps:**
-  - **HTTP/1.1 & actor concurrency (shared 16-CPU mask, `conc_bench/results.json`):** ACR holds the highest
-    median across all 6 workloads, including `http_ka` (**519.4k req/s**, **1.17x** C `epoll` `442.8k`,
-    **1.30x** Rust `std` `400.7k`, **2.97x** Go `174.7k`) and a narrow `+2.7%` (`1.03x`) median lead on
-    `http_ka_varied` (**480.6k req/s** vs C `epoll` `468.0k`; **1.19x** Rust `std` `403.9k`, **2.73x** Go
-    `176.3k`; `conc_bench/results.json` stores one median sample per cell without per-round `med/min`
-    spread), alongside `pingpong` (**53.05 ns/hop**), `ring` (**97.87 ns/hop**), `fanout` (**38.48 ms** /
-    **0.64 KiB/actor**), and `churn` (**0.41 us/actor**).
+  - **HTTP/1.1 & actor concurrency (shared 16-CPU two-block mask, `conc_bench/results.json`):** ACR holds the
+    highest median across all 6 workloads, including `http_ka` (**608.5k req/s**, **1.10x** C `epoll`
+    `551.1k`, **1.98x** Rust `std` `306.7k` [inflated by a `35.2 ms` Rust outlier; representative
+    **1.30x-1.45x** across prior, scattered, and 15-round interleaved checks], **2.77x** Erlang `219.7k`,
+    **2.94x** Go `207.0k`) and `http_ka_varied` (**589.8k req/s**, **1.17x** C `epoll` `502.9k`, **1.33x**
+    Rust `std` `443.9k`, **2.84x** Erlang `207.3k`, **2.91x** Go `202.8k`; `conc_bench/results.json` stores
+    one median sample per cell without per-round `med/min` spread, and in a single 8-CPU block probe
+    `16..30` both arms rose to `~607-658k` with C edging Alien `0.980x` on `http_ka_varied`), alongside
+    `pingpong` (**51.92 ns/hop**), `ring` (**101.21 ns/hop**), `fanout` (**32.51 ms** / **0.69
+    KiB/actor**), and `churn` (**0.42 us/actor**).
   - **Resolved (9/9 `#1` clean sweep, `bench/acr/proto_bench/results.json`, 30 ranked cells
     `med/min <= 1.096`):** ACR leads Go, Node.js, and Erlang across all 9 ranked workloads: `https`
     **342,628 req/s** (**1.66x** Go, p99 **361.2 us** `3.80x` lower, peak RSS **13,328 KiB** `-17.6%` vs Go

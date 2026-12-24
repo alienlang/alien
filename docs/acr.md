@@ -623,13 +623,13 @@ Within-round paired ratios (**median ratio, wins/11**):
 
 The [concurrency runner](../bench/acr/conc_bench/run_conc_bench.sh) checks all 252 samples across seven rounds (`W=4`). The six arms and shared HTTP client inherit the same 16-CPU mask. The [results JSON](../bench/acr/conc_bench/results.json) stores one elapsed-time median run per cell.
 
-- **Ping-pong:** **53.05 ns/hop** (**2.96x** Go).
-- **1,000-actor ring:** **97.87 ns/hop** (**1.87x** Go).
-- **50,000-actor fan-out:** **38.48 ms** wall time (**2.77x** Go).
-- **Fan-out memory:** **0.64 KiB/actor** (**4.38x** less peak RSS than Go).
-- **Actor churn:** **0.41 µs/actor** (**1.67x** Node.js by elapsed time).
-- **HTTP/1.1 keep-alive (`http_ka`):** **519,449.8 req/s** (**#1**: **1.17x** C `epoll` `442,804.9`, **1.30x** Rust `std` `400,703.9`, **2.97x** Go `174,729.4`).
-- **HTTP/1.1 unique request IDs (`http_ka_varied`):** **480,604.8 req/s** (narrow `+2.7%` / `1.03x` median lead over C `epoll` `468,027.1`; **1.19x** Rust `std` `403,911.1`, **2.73x** Go `176,330.6`; single median sample stored per cell).
+- **Ping-pong:** **51.92 ns/hop** (**2.97x** Go).
+- **1,000-actor ring:** **101.21 ns/hop** (**1.73x** Go).
+- **50,000-actor fan-out:** **32.51 ms** wall time (**2.99x** Go).
+- **Fan-out memory:** **0.69 KiB/actor** (**4.08x** less peak RSS than Go).
+- **Actor churn:** **0.42 us/actor** (**1.54x** Node.js by elapsed time; **1.91x** Go).
+- **HTTP/1.1 keep-alive (`http_ka`):** **608,451.6 req/s** (**#1**: **1.10x** C `epoll` `551,078.5`, **1.98x** Rust `std` `306,697.2` [inflated by a noisy `35.2 ms` `max_us` outlier on Rust's median sample; representative Alien/Rust ratio is **1.30x** in prior and scattered captures to **1.45x** in a 15-round interleaved check], **2.77x** Erlang `219,650.3`, **2.94x** Go `206,951.1`).
+- **HTTP/1.1 unique request IDs (`http_ka_varied`):** **589,777.6 req/s** (**#1**: **1.17x** C `epoll` `502,941.1`, **1.33x** Rust `std` `443,946.0`, **2.84x** Erlang `207,327.1`, **2.91x** Go `202,794.3`; single median sample stored per cell; see [methodology](../bench/acr/conc_bench/README.md) for two-block vs single-block 8-CPU affinity details).
 
 ### Protocol and actor scale benchmark
 
