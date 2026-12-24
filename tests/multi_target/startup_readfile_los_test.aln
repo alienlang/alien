@@ -738,7 +738,7 @@
        "         (ok (and ok-a ok-act ok-pw)))\n"
        "    (progn (print (if ok \"WRFAST-OK\" \"WRFAST-FAIL\")) (if ok 0 1))))\n"))
 
-;; Direct >= 12 MiB LOS zero-minor-GC smoke fixture (verifies MINOR=0 on 14 MiB i32-vec FBIP fill and -O2 0x120d0).
+;; Direct >= 12 MiB LOS zero-minor-GC smoke fixture (verifies MINOR=0 on 14 MiB i32-vec FBIP fill).
 (def- src-los-zero-minor () -> str
   (cat "(def- fill-loop ((v !i32-vec) (i i64) (n i64)) -> !i32-vec\n"
        "  (if (fx>= i n) v (fill-loop (i32-vec-set v i (fxand i 255)) (fx+ i 1) n)))\n"
@@ -748,7 +748,7 @@
        "         (ok (and (fx= (i32-vec-ref v1 0) 0) (fx= (i32-vec-ref v1 3599999) (fxand 3599999 255)))))\n"
        "    (progn (print (if ok \"ZMIN-OK\" \"ZMIN-FAIL\")) (if ok 0 1))))\n"))
 
-;; Library fixture exercising --lib-tc=r15 and Win64 COFF encodings of the inline exclusive-LOS probe.
+;; Library fixture exercising -O2/-O1/-Os, --lib-tc=r15, and Win64 COFF encodings of the inline exclusive-LOS probe.
 (def- src-los-lib-enc () -> str
   (cat "(def- fill-loop ((v !i32-vec) (i i64) (n i64)) -> !i32-vec\n"
        "  (if (fx>= i n) v (fill-loop (i32-vec-set v i (fxand i 255)) (fx+ i 1) n)))\n"
@@ -783,10 +783,13 @@
     (if (fx= (at r 0) 0) (int (s/trim (at r 2))) -1)))
 
 ;; Verify -O2/-O1/-Os/--lib-tc=r15/Win64 encodings and sparse/churn RSS bounds for exclusive LOS.
-(def- run-los-enc-rss ((dir str) (bz str) (zsrc str) (fail i64)) -> i64 (!fs !io !exec !try)
+(def- run-los-enc-rss ((dir str) (zsrc str) (fail i64)) -> i64 (!fs !io !exec !try)
   (let* ((bz1 (cat dir "/zmin_o1"))
          (bzs (cat dir "/zmin_os"))
          (esrc (cat dir "/los_enc.aln"))
+         (eo2 (cat dir "/los_enc_o2.o"))
+         (eo1 (cat dir "/los_enc_o1.o"))
+         (eos (cat dir "/los_enc_os.o"))
          (er15 (cat dir "/los_enc_r15.o"))
          (ew64 (cat dir "/los_enc_w64.obj"))
          (ssrc (cat dir "/sparse.aln"))
@@ -798,19 +801,23 @@
          (_w3 (write-file csrc (src-los-churn-rss)))
          (co1 (sh/exec-cmd (list "./build/alien" "-O1" "-g" "--caps" "io" "--out-elf" bz1 "--file" zsrc) ""))
          (cos (sh/exec-cmd (list "./build/alien" "-O2" "-Os" "-g" "--caps" "io" "--out-elf" bzs "--file" zsrc) ""))
+         (ce2 (sh/exec-cmd (list "./build/alien" "-O2" "--lib" "--verify-ir" "--out-obj" eo2 "--file" esrc) ""))
+         (ce1 (sh/exec-cmd (list "./build/alien" "-O1" "--lib" "--out-obj" eo1 "--file" esrc) ""))
+         (ces (sh/exec-cmd (list "./build/alien" "-O2" "-Os" "--lib" "--out-obj" eos "--file" esrc) ""))
          (cr15 (sh/exec-cmd (list "./build/alien" "-O2" "--lib" "--lib-tc=r15" "--verify-ir" "--out-obj" er15 "--file" esrc) ""))
          (cw64 (sh/exec-cmd (list "./build/alien" "-O2" "--target" "x86-64-pc-windows-msvc" "--lib" "--verify-ir" "--out-obj" ew64 "--file" esrc) ""))
          (cs (sh/exec-cmd (list "./build/alien" "-O2" "--caps" "io" "--out-elf" sbin "--file" ssrc) ""))
          (cc (sh/exec-cmd (list "./build/alien" "-O2" "--caps" "io" "--out-elf" cbin "--file" csrc) ""))
-         (f1 (chk (and (fx= (at co1 0) 0) (fx= (at cos 0) 0) (fx= (at cr15 0) 0) (fx= (at cw64 0) 0)
+         (f1 (chk (and (fx= (at co1 0) 0) (fx= (at cos 0) 0) (fx= (at ce2 0) 0) (fx= (at ce1 0) 0)
+                       (fx= (at ces 0) 0) (fx= (at cr15 0) 0) (fx= (at cw64 0) 0)
                        (fx= (at cs 0) 0) (fx= (at cc 0) 0))
-                  "los_enc_rss compile (-O1/-Os/r15/win64/sparse/churn)"
-                  (cat (at cr15 2) (at cw64 2) (at cs 2) (at cc 2)) fail))
+                  "los_enc_rss compile (-O1/-Os/-O2-lib/r15/win64/sparse/churn)"
+                  (cat (at co1 2) (at cos 2) (at ce2 2) (at ce1 2) (at ces 2) (at cr15 2) (at cw64 2) (at cs 2) (at cc 2)) fail))
          (od (sh/which "objdump"))
          (f2 (if (stringp od)
-               (let* ((d2 (sh/exec-cmd (list "/bin/sh" "-c" (cat "'" od "' -d '" bz "' | grep -c '%gs:0x120d0,%r10' || true")) ""))
-                      (d1 (sh/exec-cmd (list "/bin/sh" "-c" (cat "'" od "' -d '" bz1 "' | grep -c '%gs:0x120d0,%r10' || true")) ""))
-                      (ds (sh/exec-cmd (list "/bin/sh" "-c" (cat "'" od "' -d '" bzs "' | grep -c '%gs:0x120d0,%r10' || true")) ""))
+               (let* ((d2 (sh/exec-cmd (list "/bin/sh" "-c" (cat "'" od "' -d '" eo2 "' | grep -c '%gs:0x120d0,%r10' || true")) ""))
+                      (d1 (sh/exec-cmd (list "/bin/sh" "-c" (cat "'" od "' -d '" eo1 "' | grep -c '%gs:0x120d0,%r10' || true")) ""))
+                      (ds (sh/exec-cmd (list "/bin/sh" "-c" (cat "'" od "' -d '" eos "' | grep -c '%gs:0x120d0,%r10' || true")) ""))
                       (dr (sh/exec-cmd (list "/bin/sh" "-c" (cat "'" od "' -d '" er15 "' | grep -c '0x120d0(%r15)' || true")) ""))
                       (dg (sh/exec-cmd (list "/bin/sh" "-c" (cat "'" od "' -d '" er15 "' | grep -c '%gs:' || true")) ""))
                       (n2 (int (s/trim (at d2 1)))) (n1 (int (s/trim (at d1 1))))
@@ -863,7 +870,7 @@
                        (fx>= (string-find (at rz 2) "MINOR=0" 0) 0)
                        (fx>= (parse-kv-int (at rz 2) "PEAK_LOS=") 14000000))
                   "los_zero_minor run x64 -O2 (MINOR=0 & PEAK_LOS >= 14M on 14 MiB i32-vec FBIP)" (cat (at rz 1) (at rz 2)) f7))
-         (f9 (run-los-enc-rss dir bz zsrc f8)))
+         (f9 (run-los-enc-rss dir zsrc f8)))
     (if (fx> (len qemu) 0)
       (let ((ra (sh/exec-cmd (list qemu ba) "")))
         (chk (and (fx= (at ra 0) 0) (equal (s/trim (at ra 1)) "WRFAST-OK"))
