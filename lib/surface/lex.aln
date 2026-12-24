@@ -33,12 +33,12 @@
         (fx= cc 95)
         (and (fx>= cc 65) (fx<= cc 90))))
 
-  ;; Tests whether cc can continue a plain .al identifier ([a-z0-9_A-Z]).
+  ;; Tests whether cc can continue a plain .al identifier ([a-z0-9_A-Z], 2-step range tree).
   (def- is-ident-cont ((cc i64)) -> bool
-    (or (and (fx>= cc 97) (fx<= cc 122))
-        (fx= cc 95)
-        (and (fx>= cc 48) (fx<= cc 57))
-        (and (fx>= cc 65) (fx<= cc 90))))
+    (cond
+      ((fx>= cc 97) (fx<= cc 122))
+      ((fx< cc 48) nil)
+      (t (or (fx<= cc 57) (fx= cc 95) (and (fx>= cc 65) (fx<= cc 90))))))
 
   ;; Maps an ASCII hex digit byte to 0..15, or -1 if invalid.
   (def- hex-val ((cc i64)) -> i64
@@ -143,7 +143,7 @@
   (def- read-line-comment ((s str) (idx i64) (n i64) (line i64) (col i64)) -> (values i64 any)
     (bind ((kind sym) (plen i64)) (classify-slash-comment s idx n)
       (let* ((body (fx+ idx plen))
-             (nl (string-find s "\n" body))
+             (nl (bytes-find-byte s body 10))
              (eol (if (fx< nl 0) n nl))
              (tend (if (and (fx> eol body) (fx= (byte s (fx- eol 1)) 13)) (fx- eol 1) eol)))
         (values eol (vec line col kind (sub s body tend))))))
@@ -492,37 +492,47 @@
           ((or (fx= cc 92) (fx= cc 10) (fx= cc 13)) -1)
           (t (scan-plain-quoted s (fx+ idx 1) n term))))))
 
-  ;; Attaches trailing comments to one finished token with zero-alloc same-line and newline+indent fast paths.
+  ;; Attaches trailing comments to one finished token with 1-byte/1-space zero-call fast path before scan-horiz-ws.
   (def- emit-tok-and-loop ((s str) (n i64) (kind sym) (text str) (start i64) (end i64)
                            (line i64) (col i64) (eline i64) (ecol i64)
                            (lead list) (acc list) (shebang any)) -> (tuple sym any)
-    (let* ((j (scan-horiz-ws s end n))
-           (jcol (fx+ ecol (fx- j end))))
-      (if (and (fx< j n)
-               (let ((cj (byte s j)))
-                 (or (not (fx= cj 47))
-                     (fx>= (fx+ j 1) n)
-                     (let ((c2 (byte s (fx+ j 1)))) (and (not (fx= c2 47)) (not (fx= c2 42)))))))
-        (let ((tok (make-tok kind text start end line col lead nil))
-              (cj (byte s j)))
-          (cond
-            ((and (fx> cj 32) (not (fx= cj 47)))
-             (lex-tok s j n eline jcol nil (cons tok acc) shebang))
-            ((fx= cj 10)
-             (let* ((j1 (fx+ j 1))
-                    (k (scan-horiz-ws s j1 n)))
-               (if (and (fx< k n)
-                        (let ((ck (byte s k))) (and (fx> ck 32) (not (fx= ck 47)))))
-                 (lex-tok s k n (fx+ eline 1) (fx+ 1 (fx- k j1)) nil (cons tok acc) shebang)
-                 (lex-loop s j1 n (fx+ eline 1) 1 t (cons tok acc) shebang nil))))
-            (t (lex-loop s j n eline jcol nil (cons tok acc) shebang nil))))
-        (bind ((err (? str)) (nidx i64) (ncol i64) (trail list)) (read-trail-comments s end n eline ecol)
-          (if (not (null err))
-            (vec 'err err)
-            (let* ((fwd (and (not (null trail)) (forward-trail-p kind)))
-                   (tok (make-tok kind text start end line col lead (if fwd nil trail))))
-              (lex-loop s nidx n eline ncol nil (cons tok acc) shebang
-                        (if fwd (mark-cmts-inline trail nil) nil))))))))
+    (if (fx< end n)
+      (let ((c0 (byte s end)))
+        (cond
+          ((and (fx> c0 32) (not (fx= c0 47)))
+           (lex-tok s end n eline ecol nil (cons (make-tok kind text start end line col lead nil) acc) shebang))
+          ((and (fx= c0 32) (fx< (fx+ end 1) n)
+                (let ((c1 (byte s (fx+ end 1)))) (and (fx> c1 32) (not (fx= c1 47)))))
+           (lex-tok s (fx+ end 1) n eline (fx+ ecol 1) nil (cons (make-tok kind text start end line col lead nil) acc) shebang))
+          (t
+           (let* ((j (scan-horiz-ws s end n))
+                  (jcol (fx+ ecol (fx- j end))))
+             (if (and (fx< j n)
+                      (let ((cj (byte s j)))
+                        (or (not (fx= cj 47))
+                            (fx>= (fx+ j 1) n)
+                            (let ((c2 (byte s (fx+ j 1)))) (and (not (fx= c2 47)) (not (fx= c2 42)))))))
+               (let ((tok (make-tok kind text start end line col lead nil))
+                     (cj (byte s j)))
+                 (cond
+                   ((and (fx> cj 32) (not (fx= cj 47)))
+                    (lex-tok s j n eline jcol nil (cons tok acc) shebang))
+                   ((fx= cj 10)
+                    (let* ((j1 (fx+ j 1))
+                           (k (scan-horiz-ws s j1 n)))
+                      (if (and (fx< k n)
+                               (let ((ck (byte s k))) (and (fx> ck 32) (not (fx= ck 47)))))
+                        (lex-tok s k n (fx+ eline 1) (fx+ 1 (fx- k j1)) nil (cons tok acc) shebang)
+                        (lex-loop s j1 n (fx+ eline 1) 1 t (cons tok acc) shebang nil))))
+                   (t (lex-loop s j n eline jcol nil (cons tok acc) shebang nil))))
+               (bind ((err (? str)) (nidx i64) (ncol i64) (trail list)) (read-trail-comments s end n eline ecol)
+                 (if (not (null err))
+                   (vec 'err err)
+                   (let* ((fwd (and (not (null trail)) (forward-trail-p kind)))
+                          (tok (make-tok kind text start end line col lead (if fwd nil trail))))
+                     (lex-loop s nidx n eline ncol nil (cons tok acc) shebang
+                               (if fwd (mark-cmts-inline trail nil) nil))))))))))
+      (lex-loop s end n eline ecol nil (cons (make-tok kind text start end line col lead nil) acc) shebang nil)))
 
   ;; Lexes a ':' token: 'colon2 (::), 'kw (:ident or :`raw`), or 'colon (:).
   (def- lex-colon ((s str) (idx i64) (n i64) (line i64) (col i64)

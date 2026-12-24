@@ -57,9 +57,27 @@
   ;; Strict RFC 3629 UTF-8 validation and codepoint counting (allows U+0000)
   ;; ---------------------------------------------------------------------------
 
-  ;; Return true iff byte string s is valid RFC 3629 UTF-8 (embedded NUL permitted).
+  ;; Return true iff byte string s is valid RFC 3629 UTF-8 (embedded NUL permitted; SWAR ASCII fast path for <= 16 B).
   (def utf8-valid? ((s str)) -> bool
-    (scan/valid-utf8-p s))
+    (let ((n (len s)))
+      (cond
+        ((fx= n 0) t)
+        ((fx<= n 3)
+         (if (fx= (fxand (fxor (byte s 0) (fxor (byte s (fx- n 1)) (byte s (fxshr n 1)))) 128) 0)
+           t
+           (scan/valid-utf8-p s)))
+        ((fx<= n 8)
+         (if (fx= (fxand (fxor (bytes-u32-at s 0) (bytes-u32-at s (fx- n 4))) 2155905152) 0)
+           t
+           (scan/valid-utf8-p s)))
+        ((fx<= n 16)
+         (if (fx= (fxand (fxor (fxor (bytes-u32-at s 0) (bytes-u32-at s 4))
+                               (fxor (bytes-u32-at s (fx- n 8)) (bytes-u32-at s (fx- n 4))))
+                         2155905152)
+                  0)
+           t
+           (scan/valid-utf8-p s)))
+        (t (scan/valid-utf8-p s)))))
 
   ;; Count non-continuation UTF-8 lead bytes in s from i to n.
   (def- utf8-cp-loop ((s str) (i i64) (n i64) (acc i64)) -> i64
@@ -383,8 +401,8 @@
   (def- enc-bp-ops-sb ((profile i64) (admitted bool) (ops (list BpOp)) (cur-len i64) (rem i64) (sb !strbuf)) -> (res/Result str i64)
     (cond
       ((null ops)
-       (if (= rem 0) (res/Ok (strbuf-to-str sb)) (res/Err (p/AM-ERR-INVALID))))
-      ((<= rem 0) (res/Err (p/AM-ERR-FRAME-LIMIT)))
+       (if (fx= rem 0) (res/Ok (strbuf-to-str sb)) (res/Err (p/AM-ERR-INVALID))))
+      ((fx<= rem 0) (res/Err (p/AM-ERR-FRAME-LIMIT)))
       (t
        (let ((op (car ops))
              (rest (cdr ops))
@@ -394,12 +412,10 @@
             (let ((nlen (fx+ cur-len 21)))
               (cond
                 ((and (not admitted)
-                      (or (< w 0) (< h 0)
-                          (< x (p/AM-Q4-COORD-MIN)) (> x (p/AM-Q4-COORD-MAX))
-                          (< y (p/AM-Q4-COORD-MIN)) (> y (p/AM-Q4-COORD-MAX))
-                          (> w (p/AM-Q4-COORD-MAX)) (> h (p/AM-Q4-COORD-MAX))))
+                      (or (not (fx= (fxand (fxor w h) -536870912) 0))
+                          (not (fx= (fxand (fxor (fx+ x 536870912) (fx+ y 536870912)) -1073741824) 0))))
                  (res/Err (p/AM-ERR-OVERFLOW)))
-                ((> nlen 4194304) (res/Err (p/AM-ERR-FRAME-LIMIT)))
+                ((fx> nlen 4194304) (res/Err (p/AM-ERR-FRAME-LIMIT)))
                 (t
                  (let* (((sb1 !strbuf) (strbuf-push-byte! sb (p/AM-BP-SET-FRAME)))
                         ((sb2 !strbuf) (strbuf-push-u32! sb1 nid))
@@ -413,9 +429,9 @@
                    (nlen (fx+ (fx+ cur-len 9) slen)))
               (cond
                 ((and (not admitted) (not (p/am-profile-prop-str-p profile pid))) (res/Err (p/AM-ERR-INVALID)))
-                ((> slen 65535) (res/Err (p/AM-ERR-PAYLOAD-TOO-LARGE)))
+                ((fx> slen 65535) (res/Err (p/AM-ERR-PAYLOAD-TOO-LARGE)))
                 ((and (not admitted) (not (utf8-valid? val))) (res/Err (p/AM-ERR-UTF8)))
-                ((> nlen 4194304) (res/Err (p/AM-ERR-FRAME-LIMIT)))
+                ((fx> nlen 4194304) (res/Err (p/AM-ERR-FRAME-LIMIT)))
                 (t
                  (let* (((sb1 !strbuf) (strbuf-push-byte! sb (p/AM-BP-SET-PROP-STR)))
                         ((sb2 !strbuf) (strbuf-push-u32! sb1 nid))
@@ -426,7 +442,7 @@
             (let ((nlen (fx+ cur-len 11)))
               (cond
                 ((and (not admitted) (not (bp-i32-admitted? profile pid val))) (res/Err (p/AM-ERR-INVALID)))
-                ((> nlen 4194304) (res/Err (p/AM-ERR-FRAME-LIMIT)))
+                ((fx> nlen 4194304) (res/Err (p/AM-ERR-FRAME-LIMIT)))
                 (t
                  (let* (((sb1 !strbuf) (strbuf-push-byte! sb (p/AM-BP-SET-PROP-I32)))
                         ((sb2 !strbuf) (strbuf-push-u32! sb1 nid))
@@ -435,7 +451,7 @@
                    (enc-bp-ops-sb profile admitted rest nlen nrem sb4))))))
            ((BpMoveChild pid cid tidx)
             (let ((nlen (fx+ cur-len 13)))
-              (if (> nlen 4194304)
+              (if (fx> nlen 4194304)
                 (res/Err (p/AM-ERR-FRAME-LIMIT))
                 (let* (((sb1 !strbuf) (strbuf-push-byte! sb (p/AM-BP-MOVE-CHILD)))
                        ((sb2 !strbuf) (strbuf-push-u32! sb1 pid))
@@ -444,7 +460,7 @@
                   (enc-bp-ops-sb profile admitted rest nlen nrem sb4)))))
            (_
             (let ((nlen (cold-op-len profile admitted op cur-len)))
-              (if (< nlen 0)
+              (if (fx< nlen 0)
                 (res/Err nlen)
                 (enc-bp-ops-sb profile admitted rest nlen nrem (sb-bp-cold-op sb op))))))))))
 

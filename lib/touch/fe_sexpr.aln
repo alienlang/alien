@@ -203,6 +203,54 @@
               ((and neg (fx> next 288230376151711744)) (SBigInt (sub s p0 end)))
               (t (parse-int-slice s p0 (fx+ i 1) end neg next))))))))
 
+  ;; Single-pass unsigned decimal parser for slices of length <= 17 (cannot overflow I_MOB); returns -1 on non-digit.
+  (def- parse-uint-fast ((s str) (i i64) (end i64) (acc i64)) -> i64
+    (if (fx>= i end)
+      acc
+      (let ((d (fx- (byte s i) 48)))
+        (if (or (fx< d 0) (fx> d 9))
+          -1
+          (parse-uint-fast s (fx+ i 1) end (fx+ (fx* acc 10) d))))))
+
+  ;; Lowercase ASCII slice s[i..end) directly into an affine !strbuf without allocating an intermediate substring.
+  (def- ascii-lower-slice ((s str) (i i64) (end i64) (sb !strbuf)) -> str
+    (if (fx>= i end)
+      (strbuf-to-str sb)
+      (let* ((b (byte s i))
+             (lb (if (and (fx>= b 65) (fx<= b 90)) (fx+ b 32) b)))
+        (ascii-lower-slice s (fx+ i 1) end (strbuf-push-byte! sb lb)))))
+
+  ;; Static 1-byte string table for common operators and local variable names (single out-of-line copy for Wasm32).
+  (def- sym-1byte ((b i64)) -> str
+    (if (fx< b 0) (sym-1byte 0)
+      (case b
+        (43 "+") (45 "-") (42 "*") (47 "/") (61 "=") (60 "<") (62 ">")
+        (97 "a") (98 "b") (99 "c") (100 "d") (101 "e") (102 "f") (107 "k") (120 "x")
+        (else ""))))
+
+  ;; Inline short-list reversal for 1..4 element S-expression lists before falling back to rt_b_reverse.
+  (def- rev-sexpr-list ((xs (list SExpr))) -> (list SExpr)
+    (let ((r1 (cdr xs)))
+      (if (null r1)
+        xs
+        (let ((r2 (cdr r1)))
+          (if (null r2)
+            (cons (car r1) (cons (car xs) nil))
+            (let ((r3 (cdr r2)))
+              (cond
+                ((null r3)
+                 (cons (car r2) (cons (car r1) (cons (car xs) nil))))
+                ((null (cdr r3))
+                 (cons (car r3) (cons (car r2) (cons (car r1) (cons (car xs) nil)))))
+                (t (reverse xs)))))))))
+
+  ;; Classify a non-integer atom slice that may be a float literal or symbol (shared cold helper for compact Wasm32).
+  (def- classify-float-or-sym ((s str) (p0 i64) (end i64) (has-up bool)) -> SExpr
+    (let ((tok (sub s p0 end)))
+      (if (looks-like-float? tok)
+        (SFloat tok)
+        (SSym (if has-up (ascii-lower-slice tok 0 (fx- end p0) (strbuf-new (fx- end p0))) tok)))))
+
   ;; Classify a scanned bare atom slice s[p0..end) directly without allocating substrings for integers/bools/nil.
   (def- classify-atom-slice ((s str) (p0 i64) (end i64) (has-up bool)) -> SExpr
     (let ((n (fx- end p0)))
@@ -211,25 +259,27 @@
         (let ((b0 (byte s p0)))
           (cond
             ((and (fx>= b0 48) (fx<= b0 57))
-             (if (all-digits? s (fx+ p0 1) end)
-               (parse-int-slice s p0 p0 end nil 0)
-               (let ((tok (sub s p0 end)))
-                 (if (looks-like-float? tok)
-                   (SFloat tok)
-                   (SSym (if has-up (ascii-lower-loop tok 0 n (strbuf-new n)) tok))))))
+             (let ((v (if (fx<= n 17) (parse-uint-fast s (fx+ p0 1) end (fx- b0 48)) -1)))
+               (cond
+                 ((fx>= v 0) (SInt v))
+                 ((all-digits? s (fx+ p0 1) end) (parse-int-slice s p0 p0 end nil 0))
+                 (t (classify-float-or-sym s p0 end has-up)))))
             ((fx= b0 45)
-             (if (and (fx> n 1) (all-digits? s (fx+ p0 1) end))
-               (parse-int-slice s p0 (fx+ p0 1) end t 0)
-               (let ((tok (sub s p0 end)))
-                 (if (looks-like-float? tok)
-                   (SFloat tok)
-                   (SSym (if has-up (ascii-lower-loop tok 0 n (strbuf-new n)) tok))))))
+             (if (fx= n 1)
+               (SSym "-")
+               (let ((v (if (fx<= n 18) (parse-uint-fast s (fx+ p0 1) end 0) -1)))
+                 (cond
+                   ((fx>= v 0) (SInt (fx- 0 v)))
+                   ((all-digits? s (fx+ p0 1) end) (parse-int-slice s p0 (fx+ p0 1) end t 0))
+                   (t (classify-float-or-sym s p0 end has-up))))))
             ((fx= b0 43)
-             (let ((tok (sub s p0 end)))
-               (if (looks-like-float? tok)
-                 (SFloat tok)
-                 (SSym (if has-up (ascii-lower-loop tok 0 n (strbuf-new n)) tok)))))
-            ((and (fx= n 1) (or (fx= b0 116) (fx= b0 84))) (SBool t))
+             (if (fx= n 1) (SSym "+") (classify-float-or-sym s p0 end has-up)))
+            ((fx= n 1)
+             (if (or (fx= b0 116) (fx= b0 84))
+               (SBool t)
+               (let ((c1 (sym-1byte (if has-up (fx+ b0 32) b0))))
+                 (SSym (if (fx> (len c1) 0) c1
+                         (if has-up (bytes-byte (fx+ b0 32)) (sub s p0 end)))))))
             ((and (fx= n 3) (or (fx= b0 110) (fx= b0 78))
                   (let ((b1 (byte s (fx+ p0 1))) (b2 (byte s (fx+ p0 2))))
                     (and (or (fx= b1 105) (fx= b1 73)) (or (fx= b2 108) (fx= b2 76)))))
@@ -242,8 +292,7 @@
                          (or (fx= b3 115) (fx= b3 83)) (or (fx= b4 101) (fx= b4 69)))))
              (SBool nil))
             (t
-             (let ((tok (sub s p0 end)))
-               (SSym (if has-up (ascii-lower-loop tok 0 n (strbuf-new n)) tok)))))))))
+             (SSym (if has-up (ascii-lower-slice s p0 end (strbuf-new n)) (sub s p0 end)))))))))
 
   ;; Explicit continuation frame for O(1)-stack SExpr parsing on Wasm32 --wasm-compact --wasm-no-tail-call.
   (data ParseFrame
@@ -259,34 +308,48 @@
       ((fx= mode 1)
        (if (fx> depth 128)
          (StepErr (p/AM-ERR-INVALID) "expression nesting depth exceeds 128")
-         (let ((p0 (skip-ws s pos n)))
-           (cond
-             ((fx>= p0 n) (StepErr (p/AM-ERR-INVALID) "unterminated list"))
-             (t
-              (let ((b (byte s p0)))
-                (cond
-                  ((fx= b 41)
-                   (parse-loop 2 s (fx+ p0 1) n (fx- depth 1) nil nil
-                     (if cur-vec (SVec (reverse cur-acc)) (if (null cur-acc) (SNil) (SList (reverse cur-acc)))) stk))
-                  ((fx= b 40)
-                   (parse-loop 1 s (fx+ p0 1) n (fx+ depth 1) nil nil val (cons (PFList cur-acc cur-vec depth) stk)))
-                  ((or (fx= b 34) (fx= b 39) (fx= b 96) (fx= b 44) (fx= b 124)
-                       (and (fx= b 35) (fx< (fx+ p0 1) n) (fx= (byte s (fx+ p0 1)) 40)))
-                   (parse-loop 0 s p0 n depth nil nil val (cons (PFList cur-acc cur-vec depth) stk)))
-                  ((and (fx= b 46) (pairp cur-acc)
-                        (or (fx>= (fx+ p0 1) n) (delim-byte? (byte s (fx+ p0 1)))))
-                   (let ((p1 (skip-ws s (fx+ p0 1) n)))
-                     (if (or (fx>= p1 n) (fx= (byte s p1) 41))
-                       (parse-loop 1 s (fx+ p0 1) n depth (cons (SSym ".") cur-acc) cur-vec val stk)
-                       (parse-loop 0 s p1 n depth nil nil val (cons (PFDot cur-acc cur-vec depth) stk)))))
-                  (t
-                   (let* ((pk (scan-atom-end-pk s p0 n 0))
-                          (end (fxand pk 288230376151711743)))
-                     (if (fx= end p0)
-                       (StepErr (p/AM-ERR-INVALID) "unexpected character in form")
-                       (parse-loop 1 s end n depth
-                                   (cons (classify-atom-slice s p0 end (not (fx= (fxand pk 288230376151711744) 0))) cur-acc)
-                                   cur-vec val stk)))))))))))
+         (let ((p0 (if (fx>= pos n) pos
+                     (let ((c0 (byte s pos)))
+                       (cond
+                         ((and (fx> c0 32) (not (fx= c0 59))) pos)
+                         ((fx= c0 32)
+                          (let ((p1 (fx+ pos 1)))
+                            (if (and (fx< p1 n) (let ((c1 (byte s p1))) (and (fx> c1 32) (not (fx= c1 59)))))
+                              p1
+                              (skip-ws s p1 n))))
+                         (t (skip-ws s pos n)))))))
+           (if (fx>= p0 n)
+             (StepErr (p/AM-ERR-INVALID) "unterminated list")
+             (let ((b (byte s p0))
+                   (p1 (fx+ p0 1)))
+               (cond
+                 ((fx= b 41)
+                  (parse-loop 2 s p1 n (fx- depth 1) nil nil
+                    (if cur-vec (SVec (reverse cur-acc))
+                      (if (null cur-acc) (SNil) (SList (rev-sexpr-list cur-acc)))) stk))
+                 ((fx= b 40)
+                  (parse-loop 1 s p1 n (fx+ depth 1) nil nil val (cons (PFList cur-acc cur-vec depth) stk)))
+                 ((and (fx< p1 n) (let ((nb (byte s p1))) (or (fx= nb 32) (fx= nb 41)))
+                       (or (and (fx>= b 48) (fx<= b 57)) (fx> (len (sym-1byte b)) 0)))
+                  (let ((atom (if (and (fx>= b 48) (fx<= b 57)) (SInt (fx- b 48)) (SSym (sym-1byte b)))))
+                    (parse-loop 1 s p1 n depth (cons atom cur-acc) cur-vec val stk)))
+                 ((or (fx= b 34) (fx= b 39) (fx= b 96) (fx= b 44) (fx= b 124)
+                      (and (fx= b 35) (fx< p1 n) (fx= (byte s p1) 40)))
+                  (parse-loop 0 s p0 n depth nil nil val (cons (PFList cur-acc cur-vec depth) stk)))
+                 ((and (fx= b 46) (pairp cur-acc)
+                       (or (fx>= p1 n) (delim-byte? (byte s p1))))
+                  (let ((p2 (skip-ws s p1 n)))
+                    (if (or (fx>= p2 n) (fx= (byte s p2) 41))
+                      (parse-loop 1 s p1 n depth (cons (SSym ".") cur-acc) cur-vec val stk)
+                      (parse-loop 0 s p2 n depth nil nil val (cons (PFDot cur-acc cur-vec depth) stk)))))
+                 (t
+                  (let* ((pk (scan-atom-end-pk s p0 n 0))
+                         (end (fxand pk 288230376151711743)))
+                    (if (fx= end p0)
+                      (StepErr (p/AM-ERR-INVALID) "unexpected character in form")
+                      (parse-loop 1 s end n depth
+                                  (cons (classify-atom-slice s p0 end (not (fx= (fxand pk 288230376151711744) 0))) cur-acc)
+                                  cur-vec val stk))))))))))
       ((fx= mode 0)
        (let ((p0 (skip-ws s pos n)))
          (cond
@@ -379,19 +442,11 @@
           t
           (has-ascii-upper? s (fx+ i 1) n)))))
 
-  ;; Convert ASCII uppercase letters in s to lowercase directly into an affine !strbuf (zero cons/bytes-concat).
-  (def- ascii-lower-loop ((s str) (i i64) (n i64) (sb !strbuf)) -> str
-    (if (fx>= i n)
-      (strbuf-to-str sb)
-      (let* ((b (byte s i))
-             (lb (if (and (fx>= b 65) (fx<= b 90)) (fx+ b 32) b)))
-        (ascii-lower-loop s (fx+ i 1) n (strbuf-push-byte! sb lb)))))
-
   ;; Return ASCII-lowercased copy of string s (zero allocation when already lowercase).
   (def ascii-lower ((s str)) -> str
     (let ((n (len s)))
       (if (has-ascii-upper? s 0 n)
-        (ascii-lower-loop s 0 n (strbuf-new n))
+        (ascii-lower-slice s 0 n (strbuf-new n))
         s)))
 
   ;; Return true iff string s starts with prefix pre (zero allocation).
@@ -416,17 +471,15 @@
   (def effect-tag? ((name str)) -> bool
     (and (fx> (len name) 1) (fx= (byte name 0) 33)))
 
-  ;; True iff byte b may appear in a user identifier: ASCII letters, digits and
-  ;; `- _ ? ! * + < > =`. Excluding `/`, quotes, `\`, `|`, `;`, `#`,
-  ;; whitespace and control bytes keeps every name a plain One-Reader symbol
-  ;; that can never open or close a C comment, start a preprocessor line, or
-  ;; splice a line when a backend interpolates it (R15 C-1).
+  ;; True iff byte b may appear in a user identifier: ASCII letters, digits and `- _ ? ! * + < > =`.
+  ;; 58-bit mask covers [33..90]; [97..122] and 95 checked directly (verified exact on all 256 bytes).
   (def- ident-byte? ((b i64)) -> bool
-    (or (and (fx>= b 97) (fx<= b 122))
-        (and (fx>= b 65) (fx<= b 90))
-        (and (fx>= b 48) (fx<= b 57))
-        (fx= b 45) (fx= b 95) (fx= b 63) (fx= b 33) (fx= b 42)
-        (fx= b 43) (fx= b 60) (fx= b 62) (fx= b 61)))
+    (cond
+      ((fx>= b 97) (fx<= b 122))
+      ((fx= b 95) t)
+      ((and (fx>= b 33) (fx<= b 90))
+       (not (fx= (fxand (fxshr 288230373903537665 (fx- b 33)) 1) 0)))
+      (t nil)))
 
   ;; Scan name bytes [i, n) for any byte outside the identifier alphabet.
   (def- ident-bytes-ok? ((name str) (i i64) (n i64)) -> bool
@@ -435,14 +488,12 @@
       ((ident-byte? (byte name i)) (ident-bytes-ok? name (fx+ i 1) n))
       (t nil)))
 
-  ;; Validate a user-introduced name (type, field, constructor, function,
-  ;; parameter, local or pattern binder): 1..255 identifier bytes starting
-  ;; with an ASCII letter or `_`, never using the `__` prefix that is
-  ;; reserved for compiler-generated temporaries such as `__let_tmp_*`
-  ;; (R15 C-1 + H-4). Returns None when valid, else Some diagnostic.
+  ;; Validate a user-introduced name (1..255 ident bytes starting with [A-Za-z_], never "__").
   (def check-user-ident ((what str) (name str)) -> (res/Option str)
     (let ((n (len name)))
       (cond
+        ((and (fx= n 1) (let ((b0 (byte name 0))) (and (fx>= b0 97) (fx<= b0 122))))
+         (res/None))
         ((or (fx< n 1) (fx> n 255))
          (res/Some (cat what " name must be 1..255 bytes")))
         ((not (ident-bytes-ok? name 0 n))
