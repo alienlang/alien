@@ -128,14 +128,18 @@
              (u64-and (u64-not (u64+ yb--w ,c60))
                       (u64+ (u64-xor yb--w ,c0a) ,c7f)))))))
 
-  ;; 64-byte (8x u64) leaf 6-op SWAR ASCII+LF fast-scanner (1-reg OR accumulator, zero spills, exact 16B hit locator).
+  ;; 64-byte (8x u64) leaf 6-op SWAR ASCII+LF fast-scanner (left-linear 1-reg OR accumulator, zero spills, exact 16B hit locator).
   (def- validate-clean-lf-swar ((s str) (i i64) (n i64)) -> i64
     (cond
       ((fx<= (fx+ i 64) n)
-       (let ((a (u64-or (u64-or (u64-or (yaml-bad-raw (bytes-u64-at s i)) (yaml-bad-raw (bytes-u64-at s (fx+ i 8))))
-                                (u64-or (yaml-bad-raw (bytes-u64-at s (fx+ i 16))) (yaml-bad-raw (bytes-u64-at s (fx+ i 24)))))
-                        (u64-or (u64-or (yaml-bad-raw (bytes-u64-at s (fx+ i 32))) (yaml-bad-raw (bytes-u64-at s (fx+ i 40))))
-                                (u64-or (yaml-bad-raw (bytes-u64-at s (fx+ i 48))) (yaml-bad-raw (bytes-u64-at s (fx+ i 56))))))))
+       (let* ((a0 (yaml-bad-raw (bytes-u64-at s i)))
+              (a1 (u64-or a0 (yaml-bad-raw (bytes-u64-at s (fx+ i 8)))))
+              (a2 (u64-or a1 (yaml-bad-raw (bytes-u64-at s (fx+ i 16)))))
+              (a3 (u64-or a2 (yaml-bad-raw (bytes-u64-at s (fx+ i 24)))))
+              (a4 (u64-or a3 (yaml-bad-raw (bytes-u64-at s (fx+ i 32)))))
+              (a5 (u64-or a4 (yaml-bad-raw (bytes-u64-at s (fx+ i 40)))))
+              (a6 (u64-or a5 (yaml-bad-raw (bytes-u64-at s (fx+ i 48)))))
+              (a (u64-or a6 (yaml-bad-raw (bytes-u64-at s (fx+ i 56))))))
          (if (u64= (u64-and a 9259542123273814144) 0)
            (validate-clean-lf-swar s (fx+ i 64) n)
            (validate-clean-lf-16 s i (fx+ i 64)))))
