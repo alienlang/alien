@@ -13,23 +13,17 @@
 ;; 8=int[1] status precheck, and 32=step args; a shell pin also requires a non-negative heap budget.
 (const-table AdmJniBytesFlags (array u16 10) (513 513 512 513 537 585 518 551 643 907))
 
-;; Byte-op dispatch plan for kind 0..9: io[0]=flags, io[1]=allocation-failure rc (-14 unknown outcome for
-;; write/sync-durable, else -11), io[2]=oversize-response rc (-11 for sealed sync ops 4..7, else -2); -1 on bad kind.
-(def adm_jni_s_bytes_plan ((kind i64) (io (ptr i64 mut))) -> i64
-  (if (or (u> kind 9) (ptr-null? io)) (return -1))
-  (ptr-put-i64! io 0 (table-ref AdmJniBytesFlags kind))
-  (ptr-put-i64! io 1 (if (or (= kind 1) (= kind 3)) -14 -11))
-  (ptr-put-i64! io 2 (if (and (>= kind 4) (<= kind 7)) -11 -2))
-  (return 0))
-
-;; Byte-op JNI preamble for kind 0..9 and out-array length `out_len` (0 for NULL): io[0..2] = bytes plan and
-;; io[3] = exact safe write width (3 meta, 1 status, 0 no write). Negative lengths are JNI faults, not absent
-;; optional outputs. A short meta array gets BAD_ARG in slot zero only if that slot exists.
-(def adm_jni_s_bytes_pre ((kind i64) (out_len i64) (role i64) (x i64) (y i64) (io (ptr i64 mut))) -> i64
+;; Plan a byte call in one lookup: io[0..2] = flags, allocation error (-14 for write/durable) and oversize error.
+;; io[3] is the safe write width (3 meta, 1 status, 0 absent or faulted); io[4] is the core arg, boolean for write.
+(def adm_jni_s_bytes_pre ((kind i64) (out_len i64) (arg i64) (x i64) (y i64) (io (ptr i64 mut))) -> i64
   (if (ptr-null? io) (return -1))
   (ptr-put-i64! io 3 0)
-  (if (!= (call-leaf adm_jni_s_bytes_plan kind io) 0) (return -1))
-  (let ((fl i64 (ptr-load-i64 io 0)))
+  (if (u> kind 9) (return -1))
+  (let ((fl i64 (table-ref AdmJniBytesFlags kind)))
+    (ptr-put-i64! io 0 fl)
+    (ptr-put-i64! io 1 (if (or (= kind 1) (= kind 3)) -14 -11))
+    (ptr-put-i64! io 2 (if (and (>= kind 4) (<= kind 7)) -11 -2))
+    (ptr-put-i64! io 4 (if (= kind 1) (if (!= arg 0) 1 0) arg))
     (if (< out_len 0) (return -1))
     (if (> out_len 0) (ptr-put-i64! io 3 1))
     (if (and (!= (bit-and fl 8) 0) (= out_len 0)) (return -1))
@@ -37,7 +31,7 @@
       (progn
         (if (< out_len 3) (return -1))
         (ptr-put-i64! io 3 3)))
-    (if (and (!= (bit-and fl 32) 0) (or (u> role 1) (< x 0) (< y 0))) (return -1))
+    (if (and (!= (bit-and fl 32) 0) (or (u> arg 1) (< (bit-or x y) 0))) (return -1))
     (if (and (!= (bit-and fl 128) 0) (< x 0)) (return -1))
     (return 0)))
 
@@ -103,24 +97,21 @@
 ;; failure maps to -1, and bits 8..15 = call plan (128=shell pin, else a DB pin; 2=DB name).
 (const-table AdmJniCallFlags (array u16 11) (33286 32768 32814 32886 32772 32772 82 0 182 4 5))
 
-;; Scalar entrypoint precheck for kind 0..10 given `has_env`, `live` (no JNI exception pending once the out array
-;; length is read) and out length `out_len` (0 for NULL): io[0] = out write width (0 none, 1 int, 2 long),
-;; io[1] = call plan (128 for a shell pin, 0 for a DB pin, plus 2 for destroy-db's DB name; 0 on a bad kind); returns
-;; 0, or -1 on a NULL io, bad kind, NULL env, pending exception, missing or short required out array, or a seg-fmt
-;; format outside 1..2.
-(def adm_jni_s_call_pre ((kind i64) (has_env i64) (live i64) (out_len i64) (arg i64) (io (ptr i64 mut))) -> i64
+;; Decode the JNI length (negative on fault, zero for absent) and plan width, pin flags and core argument in io[0..2].
+;; Only set-mmap and dur-cb use booleans; preserve the checked format for seg-fmt. Leave io[2] untouched on failure.
+(def adm_jni_s_call_pre ((kind i64) (has_env i64) (out_len i64) (arg i64) (io (ptr i64 mut))) -> i64
   (if (ptr-null? io) (return -1))
   (ptr-put-i64! io 0 0)
   (ptr-put-i64! io 1 0)
   (if (or (< kind 0) (> kind 10)) (return -1))
-  (let ((fl i64 (table-ref AdmJniCallFlags kind))
-        (has_out i64 (if (and (!= live 0) (>= out_len 1)) 1 0)))
+  (let ((fl i64 (table-ref AdmJniCallFlags kind)))
     (ptr-put-i64! io 1 (shr fl 8))
     (if (and (!= (bit-and fl 2) 0) (= has_env 0)) (return -1))
-    (if (and (!= (bit-and fl 4) 0) (!= has_env 0) (= live 0)) (return -1))
-    (if (and (!= (bit-and fl 32) 0) (= has_out 0)) (return -1))
+    (if (and (!= (bit-and fl 4) 0) (!= has_env 0) (< out_len 0)) (return -1))
+    (if (and (!= (bit-and fl 32) 0) (<= out_len 0)) (return -1))
     (if (and (!= (bit-and fl 1) 0) (or (< arg 1) (> arg 2))) (return -1))
-    (if (!= has_out 0) (ptr-put-i64! io 0 (bit-and (shr fl 3) 3)))
+    (if (> out_len 0) (ptr-put-i64! io 0 (bit-and (shr fl 3) 3)))
+    (ptr-put-i64! io 2 (if (and (!= arg 0) (!= kind 10)) 1 arg))
     (return 0)))
 
 ;; Scalar entrypoint result map for kind 0..10, core rc, raw scalar `v` (u64 bits), and io[0] = out width from
