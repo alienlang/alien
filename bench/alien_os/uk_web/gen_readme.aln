@@ -1,10 +1,19 @@
 #!/usr/bin/env alien-run
 ;;; bench/alien_os/uk_web/gen_readme.aln -- Mechanically regenerate bench/alien_os/uk_web/README.md
-;;; from Wave 7 results.json and pinned Wave 3 results.json (git show 45ba45df8a:bench/alien_os/uk_web/results.json).
-;;; Usage: build/alien-run --lib-dir lib bench/alien_os/uk_web/gen_readme.aln W7_JSON W3_JSON OUT_README
+;;; from the recorded Wave 7 run and the pinned Wave 3 baseline (see wave3-link).
+;;; Usage: build/alien-run --lib-dir lib bench/alien_os/uk_web/gen_readme.aln W7_JSON W3_JSON OUT_README|--check
+;;; Run with --self-test in a checkout to exercise the commit-link regressions.
 
+(import doc.markdown :as md)
+(import sh :as sh)
 (import str :as s)
 (import sjson :as json)
+(import regex :as rx)
+(import result :as r)
+
+;; Use the same baseline for the headline and the regeneration instructions.
+(def- wave3-link () -> str
+  "[`45ba45df8a`](https://github.com/alienlang/alien/commit/45ba45df8acde238a245d0f64bf5d840701aa5c6)")
 
 ;; Format float with commas and 0 decimals.
 (def- f0 ((x f64)) -> str
@@ -226,7 +235,7 @@
     (cat "`" arm "` " rs " `[" (f0 p25) ".." (f0 p75) "]` (" (f1 p50) " / " (f1 p99) ", " (f1 cpu) ")")))
 
 ;; Return the best arm (highest median rps) among `arms` for `wl`.
-;; When `req-p` is true (Wave 4), fails closed if any listed arm or its `rps` is missing/non-positive.
+;; When `req-p` is true (the measured run), fails closed if any listed arm or its `rps` is missing/non-positive.
 (def- best-of ((cells any) (arms (list str)) (wl str) (req-p bool) (ba str) (br f64)) -> str
   (if (null arms) ba
     (let* ((a (car arms))
@@ -277,7 +286,7 @@
     (fmt-arms cells (cdr arms) wl best clear (cons (fmt-arm cells (car arms) wl best clear) acc))))
 
 ;; Summarize best AlienWeb-on-AlienOS arm (`aw-arms`) vs all matched Linux/C rivals (`lo` & `veth`), the same-run
-;; Wave 2 `uk` ceiling, and the best pinned Wave 3 `aw` arm of the same budget. Fails closed if any required Wave 4
+;; Wave 2 `uk` ceiling, and the best pinned Wave 3 `aw` arm of the same budget. Fails closed if any required measured
 ;; operand is missing/non-positive; optional pinned Wave 3 missing cells render `n/a`; marks rows trailing ANY
 ;; matched rival (Linux lo, Linux veth, C lo, C veth) as Active WIP per docs/agents/perf.md.
 (def- summary-row ((w3 any) (w2 any) (wl str) (label str) (aw-arms (list str)) (uk-arms (list str))
@@ -417,11 +426,8 @@
              (f0 (req-pos! sz "alienweb" "sizes_bytes")) " B; Linux `bench_web_c` "
              (f0 (req-pos! sz "c" "sizes_bytes")) " B; Linux `bench_web_go` "
              (f0 (req-pos! sz "go" "sizes_bytes")) " B.")
-        (cat "- **Wave 7 (7A+7B+7C+7D) measured baseline:** Artifact sizes, throughput, cold-start, warm-wake, and peak RSS figures above are live 5-round Wave 7 measurements (`uk_alienweb.elf` "
-             (f0 (req-pos! sz "uk_alienweb_elf" "sizes_bytes")) " B, `uk_vmm` "
-             (f0 (req-pos! sz "uk_vmm" "sizes_bytes")) " B; host loadavg `"
-             (mstr doc "loadavg_before") "` -> `" (mstr doc "loadavg_after")
-             "`, THP `" (mstr doc "thp_enabled") "`, 20 idle-picked CPUs).")
+        (cat "- **Measurement scope:** Sizes, throughput, cold start, warm wake, and peak RSS come from the five-round Wave 7A-7D run recorded in [`23452f580f`](https://github.com/alienlang/alien/commit/23452f580f263ef6152fde7b016af938c70b68fa) (THP `"
+             (mstr doc "thp_enabled") "`, 20 idle-picked CPUs). The run predates the VMM syscall split, HTTP admission fix, and later network and PAL changes.")
         (cat "- **Peak RSS (`VmHWM`) and per-vCPU PAL heap:** "
              "`aw-1v-halt-1c` W1 **" (f2 (/ (req-pos! aw1w1 "srv_hwm_kib" "aw-1v-halt-1c/w1") 1024.0)) " MiB** (PAL heap HWM "
              (f0 (req-pos! aw1w1 "uk_heap_hwm_kib" "aw-1v-halt-1c/w1")) " KiB, "
@@ -442,13 +448,20 @@
              (f2 (/ (req-pos! al8 "srv_hwm_kib" "alienweb-8/w1") 1024.0)) " MiB, `c-1` "
              (f2 (/ (req-pos! c1 "srv_hwm_kib" "c-1/w1") 1024.0)) " MiB, `node-4` "
              (f2 (/ (req-pos! n4 "srv_hwm_kib" "node-4/w1") 1024.0)) " MiB.")
-        "- **Measurement scope:** The recorded sizes and timings predate the VMM system-call and control-flow moves to Typed Alien-S, the HTTP/1.1 overload changes and the guest TCP and polling split. The source counts below describe the current tree."
-        (cat "- **Host C source:** " (f0 (f64 vmm-loc)) " lines vs 2,100 lines of C and Go in Wave 3 (" (str delta-loc) " lines). The guest contains no C or hand-written assembly.")
-        (cat "  - `uk_vmm.c`: " (f0 (f64 vmm-loc)) " lines, down from 864 before the system-call split. It starts threads, installs the signal handler, reads CPUID, and turns mapped addresses into slices.")
-        "  - The test probes are Alien: `uk_wire_probe.aln` checks raw frames, and `uk_http_probe.aln` checks HTTP/1.1 conformance and exact W4 bytes."
+        ""
+        "### Current source (not measured by the Wave 7A-7D run)"
+        ""
+        (cat "- **VMM and probes:** " (f0 (f64 vmm-loc)) " lines of C and 0 lines of Go vs 2,100 lines of C and Go in Wave 3 (" (str delta-loc) " lines). The guest contains no C or hand-written assembly.")
+        (cat "  - `uk_vmm.c`: " (f0 (f64 vmm-loc)) " lines, down from 864 before the syscall split and 212 before the move to Typed Alien-S in [`99e61e29e6`](https://github.com/alienlang/alien/commit/99e61e29e6ad3fdbdf9454f3b62f7f7c57d5af9b).")
+        "  - The linked `uk_vmm` imports 3 strong glibc symbols: `__libc_start_main`, `pthread_create`, and `sigaction`. The C shim also reads CPUID and turns mapped addresses into slices."
+        "  - `uk_wire_probe.aln` (`--strict-types`) checks raw frames. `uk_http_probe.aln` checks HTTP/1.1 conformance and exact W4 bytes. The separate load generator still uses Go."
         (cat "- **Host Typed Alien-S source:** `uk_vmm_leaves.aln` handles pure operations (" (f0 (f64 leaves-loc))
              " lines). `uk_vmm_sys.aln` handles Linux system calls and VMM setup (" (f0 (f64 sys-loc))
-             " lines). `uk_vmm_main.aln` handles control flow (" (f0 (f64 main-loc)) " lines)."))
+             " lines). `uk_vmm_main.aln` handles control flow (" (f0 (f64 main-loc)) " lines).")
+        "- **Network paths:** Waves 7G and 7I added early TX publication and refined kick deferral. In 7K, eligible shared-core halt configurations began serving TAP queues on the vCPU thread at `HLT` exits by default (`--inline-net 0` restores vhost-net). Waves 7L and 7M added a vhost RX/TX recheck before sleeping and split cold TCP paths out of line."
+        "- **Guest polling and PAL:** [`78a1c1873f`](https://github.com/alienlang/alien/commit/78a1c1873f3da30486d97598947eb37aefadc12c) split out cold polling paths and moved the PAL null check outside the page-zeroing loop. The following counts are static stack-slot references in `uk_os.o`, not runtime spill counts or throughput gains:"
+        "  - `aos_net_poll_any`: 98 to 22."
+        "  - `rx_poll_os`: 36 to 4.")
       "\n")))
 
 ;; Number of arms recorded in a results document (`arm_cores` entries, O(1) map size).
@@ -472,9 +485,22 @@
              (f2 (/ (req-pos! w1 "srv_hwm_kib" "aw-1v-halt-1c/w1") 1024.0)) " MiB, W4 "
              (f2 (/ (req-pos! w4 "srv_hwm_kib" "aw-1v-halt-1c/w4") 1024.0)) " MiB). Linux `bench_web_alien` keeps its default nursery.")
         "- **8-byte `u64` SWAR HTML escaping, `IdTablePlan`, `DIGITS2` partitioned loops, and zero-copy `sb-freeze-id-table` (shared `lib/web/html_escape.aln` + `lib/web/html.aln`):** Wave 5B+6 adds an exact 8-byte `u64` SWAR special-byte mask (`html-special-mask64`) and packed integer formatting (`strbuf-push-i64-fast!`), and Wave 7C-2 adds pre-validated immutable `IdTablePlan`, 200-byte `DIGITS2` decimal-width-partitioned 2-row-unrolled loops, and isolated in-place FBIP `strbuf` freezing (`rt_fbip_strbuf_to_str`), preserving byte-identical W4 checksums while speeding up both AlienOS and Linux `alienweb`."
-        "- **Zero-copy TX lifetime, ZC TSO templates, and RX-repost kicks:** each connection counts its in-flight zero-copy TX frames (O(1) per completion, no descriptor scans) and uses pre-built 64-byte TCP/IP TSO header templates; every TX-ring writer is back-pressured while such a frame is in flight, even after an early ACK, and a closed connection slot stays quarantined until its last frame completes. Every RX repost kicks the device unless it muted notifications, so a burst that drains the RX ring (for example a UDP flood) can no longer starve it; live KVM regression tests cover both."
+        "- **Zero-copy TX lifetime, ZC TSO templates, and RX-repost kicks:** each connection counts its in-flight zero-copy TX frames (O(1) per completion, no descriptor scans) and uses pre-built 64-byte TCP/IP TSO header templates; every TX-ring writer is back-pressured while such a frame is in flight, even after an early ACK, and a closed connection slot stays quarantined until its last frame completes. The measured run requested a kick on RX repost unless notifications were muted. Since 7I, the shared-core deferred and dedicated busy-poll paths check for fewer than 128 buffers available before the repost, avoiding steady-state kicks while guarding against RX starvation."
         "- **Asymmetric poll, Wave 6+7D depth-2 SPSC render-worker pools, THP bulk prefault, and fast local W4 fallback:** `aw-3v1h-poll-4c`, `aw-6v2h-poll-8c`, and `aw-7v1h-poll-8c` share vhost cores, while Wave 6+7D lock-free depth-2 guest-RAM SPSC render-worker pools (`aw-3v1q-spsc-4c`, `aw-5v3q-spsc-8c`, `aw-6v2q-spsc-8c`) and multi-vCPU THP bulk heap prefault let dedicated helper vCPUs render W4 HTML pages directly into pinned guest-RAM TX buffers (falling back to 32 KiB per-slot slabs when needed), with single-parse `try-local-w4-fast-fn` fallback on the I/O vCPU when helper rings are busy.")
       "\n")))
+
+;; Keep the linked revision outside shell code so the Markdown renderer makes it clickable.
+(def- regeneration-steps () -> str
+  (string-join
+    (list
+      (cat "- Set `W3` to the full commit ID of the Wave 3 baseline " (wave3-link) ". From the repository root, check commit links and byte-for-byte regeneration. To regenerate instead, replace `--check` with `\"$uk/README.md\"`.")
+      ""
+      "```sh"
+      "uk=bench/alien_os/uk_web"
+      "git show \"${W3:?Set W3 to the Wave 3 commit ID}:$uk/results.json\" > build/w3_results.json &&"
+      "  build/alien-run --lib-dir lib \"$uk/gen_readme.aln\" \"$uk/results.json\" build/w3_results.json --check"
+      "```")
+    "\n"))
 
 ;; Generate the full README.md content from the Wave 7 and pinned Wave 3 JSON documents.
 (def- render-readme ((w3-doc any) (w2-doc any)) -> str !fs-ro
@@ -492,7 +518,8 @@
       (list
         "# AlienWeb on AlienOS vs Linux (`/dev/kvm` + vhost-net)"
         ""
-        "Since Wave 3 the KVM web unikernel runs **AlienOS below AlienWeb** (`aw-*`) instead of Wave 2's hand-written Typed Alien-S HTTP server (`uk-*`, kept as a ceiling reference): real, ordinary GC-managed Alien code (`lib/web/h1.aln` + shared `bench/web/bench_web_handlers.aln`) compiled with the general-purpose hosted `x86-64-alienos` target (`--lib --strict-types -O2 --verify-ir`), statically linked by the pure-Alien ELF64 linker (`uk_elf_link.aln`) onto the freestanding Typed Alien-S Ring-0 AlienOS kernel (`uk_os.o`: 13-function AlienOS PAL, VirtIO-Net, and AlienNet TCP/IP). Zero C and zero hand-written assembly run in the guest. Wave 7 (7A+7B+7C+7D, below) builds on Waves 4-6 with 2-crossing fused `aos_*` keep-alive dispatch, 3-span zero-concat TX, ZC TSO header templates, 8-byte `u64` SWAR HTML escaping, pre-compiled `IdTablePlan` + `DIGITS2` partitioned 2-row-unrolled loops + zero-copy `sb-freeze-id-table`, multi-vCPU THP bulk prefault + async TAP bring-up, fail-closed multi-vCPU TSC interval-skew checks, depth-2 pure-Alien guest-RAM SPSC render workers (`aw-3v1q-spsc-4c`, `aw-5v3q-spsc-8c`, `aw-6v2q-spsc-8c`), and single-parse local W4 fallback; every headline row is compared with the best pinned Wave 3 (`45ba45df8a`) arm of the same budget. Raw per-round data: [`results.json`](results.json). Design specification: [`docs/designs/os/alien-os-target.md`](../../../docs/designs/os/alien-os-target.md)."
+        (cat "Since Wave 3 the KVM web unikernel runs **AlienOS below AlienWeb** (`aw-*`) instead of Wave 2's hand-written Typed Alien-S HTTP server (`uk-*`, kept as a ceiling reference): real, ordinary GC-managed Alien code (`lib/web/h1.aln` + shared `bench/web/bench_web_handlers.aln`) compiled with the general-purpose hosted `x86-64-alienos` target (`--lib --strict-types -O2 --verify-ir`), statically linked by the pure-Alien ELF64 linker (`uk_elf_link.aln`) onto the freestanding Typed Alien-S Ring-0 AlienOS kernel (`uk_os.o`: 13-function AlienOS PAL, VirtIO-Net, and AlienNet TCP/IP). Zero C and zero hand-written assembly run in the guest. Wave 7 (7A+7B+7C+7D, below) builds on Waves 4-6 with 2-crossing fused `aos_*` keep-alive dispatch, 3-span zero-concat TX, ZC TSO header templates, 8-byte `u64` SWAR HTML escaping, pre-compiled `IdTablePlan` + `DIGITS2` partitioned 2-row-unrolled loops + zero-copy `sb-freeze-id-table`, multi-vCPU THP bulk prefault + async TAP bring-up, fail-closed multi-vCPU TSC interval-skew checks, depth-2 pure-Alien guest-RAM SPSC render workers (`aw-3v1q-spsc-4c`, `aw-5v3q-spsc-8c`, `aw-6v2q-spsc-8c`), and single-parse local W4 fallback."
+             " Each headline row compares the recorded run with the best Wave 3 arm at the same core budget (" (wave3-link) "). Raw per-round data: [`results.json`](results.json). Design specification: [`docs/designs/os/alien-os-target.md`](../../../docs/designs/os/alien-os-target.md).")
         ""
         "## Headline comparison (equal reserved host cores)"
         ""
@@ -518,7 +545,12 @@
         ""
         "- **General-purpose hosted AlienOS targets (`x86-64-alienos`, `aarch64-alienos`):** implemented in `src/xa_air_rt_pal_lib.aln` and compiler backends; compile ordinary GC-managed `.aln` libraries (`--lib --out-obj`) with zero `syscall`/`svc`, zero `%gs:`/`TPIDR_EL0`, zero `pthread_*`, and runtime imports restricted to a subset of the 13-function `alienos_pal_*` C-ABI (plus explicitly declared application `extern-c` kernel leaves). On `alienos`, `rt_w1s_ring_ok` / `rt_w1s_ring_cap` enable a bounded 2-slot old-gen ping-pong ring so steady-state major GCs avoid `mmap`/`munmap`/page-zeroing churn."
         "- **Shared pure HTTP/1.1 engine and benchmark handlers:** `lib/web/h1.aln` provides the transport-agnostic RFC 9112 parser, serializer, `H1Conn` state machine, and unified 2 MiB heap-footprint credit account (`--caps try`, zero `acr_net`/`!actors`/`!fs-ro`), re-exported by `lib/web/server.aln`. Both Linux `bench/web/bench_web_alien.aln` and AlienOS `bench/alien_os/uk_web/uk_alienweb.aln` import the exact same pure handlers from `bench/web/bench_web_handlers.aln`."
-        "- **Overload never truncates a response:** the engine writes the first byte of a response only when the admission credit covers its largest unsent remainder or the TX ring has room for all of it. Otherwise a GET, HEAD or OPTIONS request stays unconsumed and parked until the peer acknowledges data or credit is freed. Other methods park before their handler runs, until the largest response they may produce is sure to fit. The 2 MiB budget keeps separate shares for that response (262,272 B by default), for new connection slots (192 KiB) and for one full upload; slots, header caches and buffered request heads always leave the first and the last free, only a POST response may use the first, and when request buffers reach their limit one connection at a time may go on, so uploads always finish and a stalled one does not hold up other requests. Queued GET responses stop lower still, so peers that never read do not lock out uploads or new connections. One response may take at most half the budget (about 1 MB with 2 MiB), however high `max-resp-bytes` is; a larger one is a 500, and a body whose buffers can never fit is an immediate 413. Header caches stop at 821 KB, about 280 small-header connections per I/O vCPU; connections beyond that parse every request in full, so a vCPU that polls several queues with more connections needs a larger budget to keep its peak throughput. SPSC completions draw on credit reserved before submission. A response that is still cut (for example by a stalled peer timeout) ends in an immediate TCP RST, even behind a zero window, never in a clean FIN."
+        "- **HTTP admission under load:** Since [`f0e99e5e5e`](https://github.com/alienlang/alien/commit/f0e99e5e5ecf1551921322bf0824610cdd9693cf), the engine checks that the TX ring can hold the whole response or that credit covers its largest unsent remainder before sending the first byte."
+        "  - GET, HEAD and OPTIONS can wait for an ACK or free credit. Other methods wait before running the handler, so a retry cannot repeat its side effects. SPSC completions use credit reserved before submission."
+        "  - The 2 MiB budget reserves space for an unsafe method's response (262,272 B by default), new connection slots (192 KiB) and one full upload. At the request buffer limit, one connection at a time can continue buffering."
+        "  - Queued GET responses never use the unsafe-response reserve. They normally leave the slot and upload reserves free. A GET response can draw on those reserves only if it is the sole queued response or the queue totals at most 192 KiB."
+        "  - A response larger than half the budget gets a 500 even if `max-resp-bytes` is higher. A body that can never fit gets a 413. If a timeout cuts a response short, TCP sends a reset instead of a clean FIN, even with a zero window."
+        "  - The 821 KB header cache fits about 280 small-header connections per I/O vCPU. Beyond that, the engine parses each request in full, which can lower throughput when one vCPU polls several queues."
         "- **Freestanding Ring-0 kernel and static W^X ELF64 linking:** `uk_os.o` (`uk_guest_{layout,pal,virtio,l3,tcp,os}.aln`, strict-unpriv MIR verified) provides the 13 `alienos_pal_*` leaves (RFC 8439 ChaCha20 fast-key-erasure DRBG, per-vCPU 64 MiB lossless O(log P) segment-tree bitmap heap shard, atomic monotonic/realtime TSC clocks) and decoupled circular-ring multi-queue `aos_*` TCP/VirtIO leaves. `uk_elf_link.aln` statically links `uk_os.o` + `uk_alienweb.o` into 3 disjoint 4 KiB-aligned W^X `PT_LOAD` segments (`R E` `.text` at `0x400000`, `R` `.rodata` at `0x700000`, `RW` `.data/.bss` at `0x800000`, unmapped Page 0 and per-vCPU 4 KiB stack guard pages)."
         "- **VMM boundary:** `uk_vmm_leaves.aln` handles CLI/IP parsing, ELF64 validation, W^X page tables, prefault planning and `NETLINK_ROUTE` messages. `uk_vmm_main.aln` holds the control flow: arguments, boot order, thread roles, shutdown and errors. `uk_vmm.c` only makes the calls that Typed Alien-S cannot express yet. The `vmm_sys_tap_claim` helper in `uk_vmm_sys.aln` locks the TAP interface by index, so alternate names cannot bypass the lock. Both active and disabled queue counts must be zero."
         ""
@@ -526,10 +558,10 @@
         ""
         (cat "Measured on `" (mstr w3-doc "cpu_model") "` (nested `/dev/kvm`, Linux " (mstr w3-doc "linux_release")
              ", " (mstr w3-doc "gcc") ", " (mstr w3-doc "go") ", Node " (mstr w3-doc "node") ", "
-             (str (get-or w3-doc "rounds" 5)) " rounds, vhost busyloop " (mstr w3-doc "vhost_busyloop_us")
-             " us; loadavg `" (mstr w3-doc "loadavg_before") "` -> `" (mstr w3-doc "loadavg_after")
+             (str (get-or w3-doc "rounds" 5)) " rounds, requested vhost busyloop " (mstr w3-doc "vhost_busyloop_us")
+             " us, raised to at least 5,000 us for dedicated busy-poll workers; loadavg `" (mstr w3-doc "loadavg_before") "` -> `" (mstr w3-doc "loadavg_after")
              "`; CPUs server `" (mstr cpus "server") "`, vhost `" (mstr cpus "vhost") "`, loadgen `"
-             (mstr cpus "loadgen") "`). Fastest arm in each budget is bolded when its IQR clears the runner-up; the `aw-1v-halt-1c-nopf` prefault ablation is listed for reference only and is excluded from bolding, IQR ranking and the headline rows."
+             (mstr cpus "loadgen") "`). The fastest arm in each budget is bolded when its IQR clears every other ranked arm; the `aw-1v-halt-1c-nopf` prefault ablation is listed for reference only and is excluded from bolding, IQR ranking and the headline rows."
              " Order-bound body checksum parity is verified across all " (str (arm-count w3-doc)) " arms on W1 and W8a, and across all "
              (str (- (arm-count w3-doc) 1)) " non-Go arms on W4 (Go `go-4` uses `html/template`, which encodes double quotes as `&#34;` rather than `&quot;`, and is verified round-to-round against its own per-arm reference digest).")
         ""
@@ -616,8 +648,8 @@
         "## Reproducing and testing"
         ""
         "- Conformance, differential Linux-vs-AlienOS HTTP/1.1 parity, GC/credit stress, W^X/guard/Page-0 triple-faults, malformed ELF64 rejection, and TAP altname lock security suite: `make test-os-uk-web` (or `build/alien-run --lib-dir lib tests/os/run_os_uk_web_test.aln --require-kvm`)."
-        "- Full pinned 5-round benchmark: `build/alien-run --lib-dir lib bench/alien_os/uk_web/run_uk_web_bench.aln --rounds 5 --out-json bench/alien_os/uk_web/results.json`."
-        "- Mechanical README regeneration from `results.json` and the pinned Wave 3 baseline (`git show 45ba45df8a:bench/alien_os/uk_web/results.json > /tmp/w3_results.json`): `build/alien-run --lib-dir lib bench/alien_os/uk_web/gen_readme.aln bench/alien_os/uk_web/results.json /tmp/w3_results.json bench/alien_os/uk_web/README.md`."
+        "- Run a new five-round benchmark without overwriting the recorded data: `build/alien-run --lib-dir lib bench/alien_os/uk_web/run_uk_web_bench.aln --rounds 5 --out-json build/uk_web_results.json`."
+        (regeneration-steps)
         "")
       "\n")))
 
@@ -626,14 +658,119 @@
   (let ((r (json/decode (read-file path))))
     (if (eq (car r) 'ok) (cdr r) (error (cat "bad json " path ": " (str (cdr r)))))))
 
-;; Entry: gen_readme.aln W5B6_JSON W3_JSON OUT_README
-(def xa-cli-main () -> i64 (!fs-ro !fs !io)
+;; Scan the source, including shell examples. Only the GCC build date and the PID fields of the two
+;; /proc/loadavg readings have a non-revision meaning for long decimal tokens in this report.
+(def- ref-tokens ((source str)) -> (list rx/RegexMatch)
+  (let* ((load "`(?:[0-9]{1,6}\\.[0-9]{2} ){3}[0-9]{1,6}/[0-9]{1,6} [0-9]{1,8}`")
+         (date "20[0-9]{2}(?:0[1-9]|1[0-2])(?:0[1-9]|[12][0-9]|3[01])")
+         (pattern (cat "\\[`([0-9a-f]{7,39})`\\]\\(https://github\\.com/alienlang/alien/commit/([0-9a-f]{40})\\)"
+                       "|(, gcc \\(GCC\\) [0-9]{1,3}\\.[0-9]{1,3}\\.[0-9]{1,3} " date "[ ,]"
+                       "|; loadavg " load " -> " load "; CPUs )"
+                       "|\\b[0-9a-fA-F]{7,40}\\b")))
+    (match (rx/regex-compile pattern)
+      ((r/Ok re) (rx/regex-find-all re source))
+      ((r/Err msg) (error msg)))))
+
+;; Match each source link to a distinct rendered anchor in order. Markdown handles fences and arbitrary
+;; backtick runs, so a link in code cannot count even if the same revision is clickable elsewhere.
+(def- check-refs! ((refs (list rx/RegexMatch)) (html str) (pos i64) (seen (map str bool)) (baselines i64)) -> (list str)
+  (if (null refs)
+    (if (< baselines 2) (error "gen_readme: missing Wave 3 link in headline or instructions") (map-keys seen))
+    (let* ((m (car refs)) (text (rx/regexmatch-text m)) (short (rx/regex-group m 1)) (full (rx/regex-group m 2)))
+      (cond
+        ((rx/regex-group m 3) (check-refs! (cdr refs) html pos seen baselines))
+        ((and short full (s/starts-with full short))
+         (let* ((anchor (cat "<a href=\"https://github.com/alienlang/alien/commit/" full "\"><code>" short "</code></a>"))
+                (i (string-find html anchor pos)))
+           (if (< i 0) (error (cat "gen_readme: commit link is not clickable: " text)))
+           (check-refs! (cdr refs) html (+ i (len anchor)) (put seen full t)
+                        (if (equal text (wave3-link)) (+ baselines 1) baselines))))
+        (t (error (cat "gen_readme: bare or mismatched commit reference: " text)))))))
+
+;; Peeling to a commit forces Git to look up the object, not just accept a syntactically valid SHA.
+(def- verify-commits! ((git str) (ids (list str))) -> nil (!fs-ro !exec)
+  (if (null ids) nil
+    (let ((res (sh/exec-timeout 10 nil (list git "rev-parse" "--verify" "--quiet" (cat (car ids) "^{commit}")) nil)))
+      (if (and (= (at res 0) 0) (equal (s/trim (at res 1)) (car ids)))
+        (verify-commits! git (cdr ids))
+        (error (s/trim (cat "gen_readme: cannot verify git commit: " (car ids) " " (at res 2))))))))
+
+;; Look for .git in dir and its ancestors, as Git does, but use lstat so a dangling symlink still counts.
+(def- git-entry-p ((dir str)) -> bool !fs-ro
+  (let ((up (sh/dirname dir)))
+    (cond
+      ((not (null (sys-lstat (sh/path-join dir ".git")))) t)
+      ((equal up dir) nil)
+      (t (git-entry-p up)))))
+
+;; A source archive has no history. Never treat a broken checkout or a timed-out probe as an archive.
+(def- git-repo-p ((git str) (dir str)) -> bool (!fs-ro !exec)
+  (let ((res (sh/exec-timeout 10 nil (list git "-C" dir "rev-parse" "--git-dir") nil)))
+    (cond
+      ((= (at res 0) 0) t)
+      ((and (= (at res 0) 128) (not (git-entry-p dir))) nil)
+      (t (error (cat "gen_readme: git repository probe failed: " (at res 2)))))))
+
+;; Find Git, or fail so that a missing binary cannot skip verification.
+(def- git-path () -> str (!fs-ro !exec)
+  (or (sh/sys-which "git") (error "gen_readme: git not found")))
+
+;; Check every commit link, and its Git object unless this is a source archive.
+(def- check-links! ((source str)) -> nil (!fs-ro !exec)
+  (let* ((html (match (md/md-to-html source) ((r/Ok body) body) ((r/Err msg) (error msg))))
+         (ids (check-refs! (ref-tokens source) html 0 (map) 0))
+         (git (git-path)))
+    (if (git-repo-p git (or (sh/cwd) (error "gen_readme: cannot read current directory")))
+      (verify-commits! git ids))))
+
+;; Require the intended diagnostic so an unrelated failure cannot make a negative case pass.
+(def- expect-rejection! ((source str) (reason str)) -> nil (!fs-ro !exec !try)
+  (let ((res (xa-try (lambda () (check-links! source)))))
+    (if (not (and (eq (at res 0) 'err) (s/contains (at res 1) reason)))
+      (error (cat "gen_readme: expected rejection: " reason)))
+    nil))
+
+;; Report whether the probe fails with its own diagnostic instead of accepting dir as an archive.
+(def- probe-fails-p ((git str) (dir str)) -> bool (!fs-ro !exec !try)
+  (let ((res (xa-try (lambda () (git-repo-p git dir)))))
+    (and (eq (at res 0) 'err) (s/contains (at res 1) "git repository probe failed"))))
+
+;; An empty directory is an archive until it, or its parent, has a dangling .git symlink.
+(def- archive-test! ((dir str)) -> nil (!fs-ro !fs !exec !try)
+  (let ((git (git-path)) (sub (sh/path-join dir "sub")))
+    (if (git-repo-p git dir) (error "gen_readme: temporary directory is inside a Git repository"))
+    (if (not (and (sh/mkdir-p sub)
+                  (= (at (sh/exec-cmd (list "ln" "-s" "/nonexistent_target" (sh/path-join dir ".git")) nil) 0) 0)))
+      (error "gen_readme: cannot create dangling .git symlink"))
+    (if (not (and (probe-fails-p git dir) (probe-fails-p git sub)))
+      (error "gen_readme: dangling .git symlink was accepted as an archive"))))
+
+;; Keep two good baseline links as a control, including when testing an additional missing Git object.
+(def- self-test () -> i64 (!fs-ro !fs !exec !io !try)
+  (let* ((link (wave3-link)) (pair (cat link "\n\n" link)))
+    (check-links! pair)
+    (expect-rejection! (cat pair "\n\n```sh\ngit show 34379719:bench/alien_os/uk_web/results.json\n```") "bare or mismatched")
+    (expect-rejection! (cat pair "\n\ncommit 20240719") "bare or mismatched")
+    (expect-rejection! (cat "`" link "`\n\n" link) "not clickable")
+    (expect-rejection! (s/replace-all pair link (cat "``" link "``")) "not clickable")
+    (expect-rejection! (cat "```md\n" pair "\n```") "not clickable")
+    (expect-rejection! (cat pair "\n\n" (s/replace-all link "6)" "7)")) "cannot verify git commit")
+    (sh/with-temp-dir "gen-readme" archive-test!)
+    (print "GEN-README link self-test PASS")
+    0))
+
+;; Validate before writing, or compare the checked-in file without touching it.
+(def xa-cli-main () -> i64 (!fs-ro !fs !io !exec !try)
   (let ((args (cdr (sys-argv))))
-    (if (not (= (length args) 3))
-      (progn (print-err "usage: gen_readme.aln W5B6_JSON W3_JSON OUT_README") 2)
-      (let* ((w3 (load-json! (nth 0 args)))
-             (w2 (load-json! (nth 1 args)))
-             (md (render-readme w3 w2)))
-        (write-file (nth 2 args) md)
-        (print (cat "GEN-README PASS (" (str (len md)) " B) -> " (nth 2 args)))
-        0))))
+    (cond
+      ((equal args '("--self-test")) (self-test))
+      ((not (= (length args) 3)) (print-err "usage: gen_readme.aln W7_JSON W3_JSON OUT_README|--check or --self-test") 2)
+      (t
+       (let* ((md (render-readme (load-json! (nth 0 args)) (load-json! (nth 1 args))))
+              (out (nth 2 args)))
+         (check-links! md)
+         (if (equal out "--check")
+           (if (not (equal md (read-file "bench/alien_os/uk_web/README.md"))) (error "gen_readme: README.md is stale"))
+           (write-file out md))
+         (print (cat "GEN-README PASS (" (str (len md)) " B) " out))
+         0)))))

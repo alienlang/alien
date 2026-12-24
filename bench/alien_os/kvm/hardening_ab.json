@@ -1,7 +1,7 @@
 {
   "schema": "alien-os-kvm-hardening-ab/1",
   "harness": "bench/alien_os/run_kvm_bench.aln + bench/alien_os/kvm/kvm_os_bench.c",
-  "design": "paired A/B: 5 VMM processes per side in ABBA order (run order B A A B B A A B B A), each 11 interleaved rotated rounds x 200000 iterations; before = kvm_os_bench.c at bf99567f9, after = this hardening; the Alien-S aos.elf and offsets.txt are byte-identical on both sides",
+  "design": "paired A/B: 5 VMM processes per side in ABBA order (run order B A A B B A A B B A), each 11 interleaved rotated rounds x 200000 iterations; before = kvm_os_bench.c at 0dfcaeaa0, after = this hardening; the Alien-S aos.elf and offsets.txt are byte-identical on both sides",
   "cpu": 24,
   "affinity": "24-27",
   "processes_per_side": 5,
