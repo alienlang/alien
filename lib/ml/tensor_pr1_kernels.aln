@@ -7,7 +7,8 @@
   (import ml.num :as num)
   (import ml.math_pure :as mp)
   (export eval-istft-f64-pv eval-conv-transpose2d-pv eval-conv-transpose2d-pv-cap
-          eval-istft-f64-node eval-conv-transpose2d-node)
+          eval-istft-f64-node eval-conv-transpose2d-node
+          eval-matmul-r4-cb eval-gather-cb eval-scatter-add-cb eval-concat-cb eval-where-cb)
 
   ;; Coerces a numeric buffer element (i64, f64, or bool) to f64.
   (def- to-f64 ((v any)) -> f64
@@ -603,4 +604,323 @@
       (eval-conv-transpose2d-pv (car vecs) (car (cdr vecs)) bpv has-b
                                 (nth 0 attrs) (nth 1 attrs) (nth 2 attrs) (nth 3 attrs)
                                 (nth 4 attrs) (nth 5 attrs) (nth 6 attrs) (nth 7 attrs)
-                                (nth 8 attrs) dt))))
+                                (nth 8 attrs) dt)))
+
+  ;; Widens f32-vec src[i..n) into !f64-vec dst (8-wide AVX-512 / 4-wide AVX2).
+  (def- mm-f32v->f64v ((src f32-vec) (i i64) (n i64) (dst !f64-vec)) -> f64-vec
+    (if (fx>= i n) dst (mm-f32v->f64v src (fx+ i 1) n (f64-vec-set dst i (f32-vec-ref src i)))))
+
+  ;; Packs pvec src[i..n) into !f64-vec dst.
+  (def- mm-pvec->f64v ((src any) (i i64) (n i64) (dst !f64-vec)) -> f64-vec
+    (if (fx>= i n) dst (mm-pvec->f64v src (fx+ i 1) n (f64-vec-set dst i (to-f64 (pvec-ref src i))))))
+
+  ;; Normalizes any pure-buf input to flat f64-vec (zero copy when already f64-vec).
+  (def- mm-to-f64v ((buf any)) -> f64-vec
+    (cond
+      ((f64-vecp buf) buf)
+      ((f32-vecp buf) (let ((n (f32-vec-len buf))) (mm-f32v->f64v buf 0 n (f64-vec-make n 0.0))))
+      (t (let ((n (pvec-len buf))) (mm-pvec->f64v buf 0 n (f64-vec-make n 0.0))))))
+
+  ;; Zeroes !f64-vec acc[i..n) in place (8-wide AVX-512 / 4-wide AVX2).
+  (def- mm-zero-acc ((acc !f64-vec) (i i64) (n i64)) -> !f64-vec
+    (if (fx>= i n) acc (mm-zero-acc (f64-vec-set acc i 0.0) (fx+ i 1) n)))
+
+  ;; Stores acc[soff..soff+cnt) into !f32-vec dst[doff..doff+cnt) (8-wide AVX-512 / 4-wide AVX2).
+  (def- mm-store-f32 ((acc &f64-vec) (soff i64) (doff i64) (j i64) (cnt i64) (dst !f32-vec)) -> !f32-vec
+    (if (fx>= j cnt) dst (mm-store-f32 acc soff doff (fx+ j 1) cnt (f32-vec-set dst (fx+ doff j) (f64-vec-ref acc (fx+ soff j))))))
+
+  ;; Stores acc[soff..soff+cnt) into !f64-vec dst[doff..doff+cnt) (8-wide AVX-512 / 4-wide AVX2).
+  (def- mm-store-f64 ((acc &f64-vec) (soff i64) (doff i64) (j i64) (cnt i64) (dst !f64-vec)) -> !f64-vec
+    (if (fx>= j cnt) dst (mm-store-f64 acc soff doff (fx+ j 1) cnt (f64-vec-set dst (fx+ doff j) (f64-vec-ref acc (fx+ soff j))))))
+
+  ;; Accumulates 4 unit-stride B rows into 4 tiled output rows acc[0,64,128,192 + j] (exact sequential-k IEEE-754 order).
+  (def- mm-r4-axpy4 ((apv f64-vec) (bpv f64-vec) (a0 i64) (ks i64) (bk i64) (n i64)
+                     (j i64) (tc i64) (acc !f64-vec)) -> !f64-vec
+    (if (fx>= j tc) acc
+      (let* ((a1 (fx+ a0 ks)) (a2 (fx+ a1 ks)) (a3 (fx+ a2 ks))
+             (bk1 (fx+ bk n)) (bk2 (fx+ bk1 n)) (bk3 (fx+ bk2 n))
+             (b0 (f64-vec-ref bpv (fx+ bk j))) (b1 (f64-vec-ref bpv (fx+ bk1 j)))
+             (b2 (f64-vec-ref bpv (fx+ bk2 j))) (b3 (f64-vec-ref bpv (fx+ bk3 j)))
+             (j1 (fx+ j 64)) (j2 (fx+ j 128)) (j3 (fx+ j 192))
+             (r0 (f64+ (f64+ (f64+ (f64+ (f64-vec-ref acc j) (f64* (f64-vec-ref apv a0) b0))
+                                   (f64* (f64-vec-ref apv (fx+ a0 1)) b1))
+                             (f64* (f64-vec-ref apv (fx+ a0 2)) b2)) (f64* (f64-vec-ref apv (fx+ a0 3)) b3)))
+             (r1 (f64+ (f64+ (f64+ (f64+ (f64-vec-ref acc j1) (f64* (f64-vec-ref apv a1) b0))
+                                   (f64* (f64-vec-ref apv (fx+ a1 1)) b1))
+                             (f64* (f64-vec-ref apv (fx+ a1 2)) b2)) (f64* (f64-vec-ref apv (fx+ a1 3)) b3)))
+             (r2 (f64+ (f64+ (f64+ (f64+ (f64-vec-ref acc j2) (f64* (f64-vec-ref apv a2) b0))
+                                   (f64* (f64-vec-ref apv (fx+ a2 1)) b1))
+                             (f64* (f64-vec-ref apv (fx+ a2 2)) b2)) (f64* (f64-vec-ref apv (fx+ a2 3)) b3)))
+             (r3 (f64+ (f64+ (f64+ (f64+ (f64-vec-ref acc j3) (f64* (f64-vec-ref apv a3) b0))
+                                   (f64* (f64-vec-ref apv (fx+ a3 1)) b1))
+                             (f64* (f64-vec-ref apv (fx+ a3 2)) b2)) (f64* (f64-vec-ref apv (fx+ a3 3)) b3))))
+        (mm-r4-axpy4 apv bpv a0 ks bk n (fx+ j 1) tc
+                     (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set acc j r0) j1 r1) j2 r2) j3 r3)))))
+
+  ;; Accumulates 1 unit-stride B row into 4 tiled output rows acc[0,64,128,192 + j].
+  (def- mm-r4-axpy1 ((bpv f64-vec) (bk i64) (a0 f64) (a1 f64) (a2 f64) (a3 f64)
+                     (j i64) (tc i64) (acc !f64-vec)) -> !f64-vec
+    (if (fx>= j tc) acc
+      (let* ((bv (f64-vec-ref bpv (fx+ bk j)))
+             (j1 (fx+ j 64)) (j2 (fx+ j 128)) (j3 (fx+ j 192))
+             (r0 (f64+ (f64-vec-ref acc j) (f64* a0 bv))) (r1 (f64+ (f64-vec-ref acc j1) (f64* a1 bv)))
+             (r2 (f64+ (f64-vec-ref acc j2) (f64* a2 bv))) (r3 (f64+ (f64-vec-ref acc j3) (f64* a3 bv))))
+        (mm-r4-axpy1 bpv bk a0 a1 a2 a3 (fx+ j 1) tc
+                     (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set acc j r0) j1 r1) j2 r2) j3 r3)))))
+
+  ;; Steps p across [0, k) accumulating B rows into 4-row tiled accumulator acc[0..256).
+  (def- mm-r4-k-loop ((apv f64-vec) (bpv f64-vec) (a0 i64) (ks i64) (bk i64) (left i64)
+                      (n i64) (tc i64) (acc !f64-vec)) -> !f64-vec
+    (cond
+      ((fx>= left 4)
+       (mm-r4-k-loop apv bpv (fx+ a0 4) ks (fx+ bk (fxshl n 2)) (fx- left 4) n tc
+                     (mm-r4-axpy4 apv bpv a0 ks bk n 0 tc acc)))
+      ((fx<= left 0) acc)
+      (t
+       (let* ((a1 (fx+ a0 ks)) (a2 (fx+ a1 ks)))
+         (mm-r4-k-loop apv bpv (fx+ a0 1) ks (fx+ bk n) (fx- left 1) n tc
+                       (mm-r4-axpy1 bpv bk (f64-vec-ref apv a0) (f64-vec-ref apv a1)
+                                    (f64-vec-ref apv a2) (f64-vec-ref apv (fx+ a2 ks)) 0 tc acc))))))
+
+  ;; Accumulates 1 unit-stride B row into 1 tiled output row acc[0..tc).
+  (def- mm-r1-axpy1 ((bpv f64-vec) (bk i64) (a0 f64) (j i64) (tc i64) (acc !f64-vec)) -> !f64-vec
+    (if (fx>= j tc) acc
+      (mm-r1-axpy1 bpv bk a0 (fx+ j 1) tc (f64-vec-set acc j (f64+ (f64-vec-ref acc j) (f64* a0 (f64-vec-ref bpv (fx+ bk j))))))))
+
+  ;; Steps p across [0, k) accumulating B rows into 1-row tiled accumulator acc[0..tc).
+  (def- mm-r1-k-loop ((apv f64-vec) (bpv f64-vec) (a0 i64) (bk i64) (left i64) (n i64) (tc i64) (acc !f64-vec)) -> !f64-vec
+    (if (fx<= left 0) acc
+      (mm-r1-k-loop apv bpv (fx+ a0 1) (fx+ bk n) (fx- left 1) n tc
+                    (mm-r1-axpy1 bpv bk (f64-vec-ref apv a0) 0 tc acc))))
+
+  ;; Column-panel-outer (j0 outer, i inner) 4-row/1-row tiled 2D matmul into !f32-vec dst.
+  (def- mm-2d-f32 ((apv f64-vec) (bpv f64-vec) (j0 i64) (i i64) (m i64) (k i64) (n i64)
+                   (acc !f64-vec) (dst !f32-vec)) -> f32-vec
+    (cond
+      ((fx>= j0 n) dst)
+      ((fx<= (fx+ i 4) m)
+       (let* ((rem (fx- n j0)) (tc (if (fx> rem 64) 64 rem))
+              (c0 (fx+ (fx* i n) j0))
+              ((acc1 !f64-vec) (mm-r4-k-loop apv bpv (fx* i k) k j0 k n tc (mm-zero-acc acc 0 (fx+ 192 tc))))
+              ((d1 !f32-vec)
+               (mm-store-f32 acc1 192 (fx+ c0 (fx* n 3)) 0 tc
+                 (mm-store-f32 acc1 128 (fx+ c0 (fxshl n 1)) 0 tc
+                   (mm-store-f32 acc1 64 (fx+ c0 n) 0 tc (mm-store-f32 acc1 0 c0 0 tc dst))))))
+         (mm-2d-f32 apv bpv j0 (fx+ i 4) m k n acc1 d1)))
+      ((fx< i m)
+       (let* ((rem (fx- n j0)) (tc (if (fx> rem 64) 64 rem))
+              ((acc1 !f64-vec) (mm-r1-k-loop apv bpv (fx* i k) j0 k n tc (mm-zero-acc acc 0 tc)))
+              ((d1 !f32-vec) (mm-store-f32 acc1 0 (fx+ (fx* i n) j0) 0 tc dst)))
+         (mm-2d-f32 apv bpv j0 (fx+ i 1) m k n acc1 d1)))
+      (t (mm-2d-f32 apv bpv (fx+ j0 64) 0 m k n acc dst))))
+
+  ;; Column-panel-outer (j0 outer, i inner) 4-row/1-row tiled 2D matmul into !f64-vec dst.
+  (def- mm-2d-f64 ((apv f64-vec) (bpv f64-vec) (j0 i64) (i i64) (m i64) (k i64) (n i64)
+                   (acc !f64-vec) (dst !f64-vec)) -> f64-vec
+    (cond
+      ((fx>= j0 n) dst)
+      ((fx<= (fx+ i 4) m)
+       (let* ((rem (fx- n j0)) (tc (if (fx> rem 64) 64 rem))
+              (c0 (fx+ (fx* i n) j0))
+              ((acc1 !f64-vec) (mm-r4-k-loop apv bpv (fx* i k) k j0 k n tc (mm-zero-acc acc 0 (fx+ 192 tc))))
+              ((d1 !f64-vec)
+               (mm-store-f64 acc1 192 (fx+ c0 (fx* n 3)) 0 tc
+                 (mm-store-f64 acc1 128 (fx+ c0 (fxshl n 1)) 0 tc
+                   (mm-store-f64 acc1 64 (fx+ c0 n) 0 tc (mm-store-f64 acc1 0 c0 0 tc dst))))))
+         (mm-2d-f64 apv bpv j0 (fx+ i 4) m k n acc1 d1)))
+      ((fx< i m)
+       (let* ((rem (fx- n j0)) (tc (if (fx> rem 64) 64 rem))
+              ((acc1 !f64-vec) (mm-r1-k-loop apv bpv (fx* i k) j0 k n tc (mm-zero-acc acc 0 tc)))
+              ((d1 !f64-vec) (mm-store-f64 acc1 0 (fx+ (fx* i n) j0) 0 tc dst)))
+         (mm-2d-f64 apv bpv j0 (fx+ i 1) m k n acc1 d1)))
+      (t (mm-2d-f64 apv bpv (fx+ j0 64) 0 m k n acc dst))))
+
+  ;; DCE-friendly 4-row tiled 2D f32/f64 matmul callback attached by ml.ops/t-matmul (0 Wasm32 bytes when unused).
+  (def eval-matmul-r4-cb ((pvs (list any)) (args (list any))) -> any
+    (let ((apv (mm-to-f64v (car pvs))) (bpv (mm-to-f64v (cadr pvs)))
+          (dt (car args)) (m (cadr args)) (k (at args 2)) (n (at args 3)))
+      (if (eq dt 'f32)
+        (mm-2d-f32 apv bpv 0 0 m k n (f64-vec-make 256 0.0) (f32-vec-make (fx* m n) 0.0))
+        (mm-2d-f64 apv bpv 0 0 m k n (f64-vec-make 256 0.0) (f64-vec-make (fx* m n) 0.0)))))
+
+  ;; Converts any pure-buf to flat f32-vec (zero copy when already f32-vec).
+  (def- p1k-f64v->f32v ((src f64-vec) (i i64) (n i64) (dst !f32-vec)) -> f32-vec
+    (if (fx>= i n) dst (p1k-f64v->f32v src (fx+ i 1) n (f32-vec-set dst i (f64-vec-ref src i)))))
+
+  (def- p1k-pvec->f32v ((src any) (i i64) (n i64) (dst !f32-vec)) -> f32-vec
+    (if (fx>= i n) dst (p1k-pvec->f32v src (fx+ i 1) n (f32-vec-set dst i (to-f64 (pvec-ref src i))))))
+
+  (def- p1k-to-f32v ((buf any)) -> f32-vec
+    (cond
+      ((f32-vecp buf) buf)
+      ((f64-vecp buf) (let ((n (f64-vec-len buf))) (p1k-f64v->f32v buf 0 n (f32-vec-make n 0.0))))
+      (t (let ((n (pvec-len buf))) (p1k-pvec->f32v buf 0 n (f32-vec-make n 0.0))))))
+
+  ;; Reads element idx from any pure-buf (f32-vec, f64-vec, or pvec).
+  (def- p1k-buf-ref ((buf any) (idx i64)) -> any
+    (cond ((f32-vecp buf) (f32-vec-ref buf idx)) ((f64-vecp buf) (f64-vec-ref buf idx)) (t (pvec-ref buf idx))))
+
+  ;; Vectorized flat row copy and accumulate helpers for gather, scatter-add, and concat.
+  (def- p1k-f32v-copy ((src f32-vec) (so i64) (do i64) (j i64) (d i64) (dst !f32-vec)) -> !f32-vec
+    (if (fx>= j d) dst (p1k-f32v-copy src so do (fx+ j 1) d (f32-vec-set dst (fx+ do j) (f32-vec-ref src (fx+ so j))))))
+
+  (def- p1k-f64v-copy ((src f64-vec) (so i64) (do i64) (j i64) (d i64) (dst !f64-vec)) -> !f64-vec
+    (if (fx>= j d) dst (p1k-f64v-copy src so do (fx+ j 1) d (f64-vec-set dst (fx+ do j) (f64-vec-ref src (fx+ so j))))))
+
+  (def- p1k-f32v-add ((src f32-vec) (so i64) (do i64) (j i64) (d i64) (dst !f32-vec)) -> !f32-vec
+    (if (fx>= j d) dst
+      (let ((di (fx+ do j)))
+        (p1k-f32v-add src so do (fx+ j 1) d (f32-vec-set dst di (f64+ (f32-vec-ref dst di) (f32-vec-ref src (fx+ so j))))))))
+
+  (def- p1k-f64v-add ((src f64-vec) (so i64) (do i64) (j i64) (d i64) (dst !f64-vec)) -> !f64-vec
+    (if (fx>= j d) dst
+      (let ((di (fx+ do j)))
+        (p1k-f64v-add src so do (fx+ j 1) d (f64-vec-set dst di (f64+ (f64-vec-ref dst di) (f64-vec-ref src (fx+ so j))))))))
+
+  ;; Gathers f32-vec rows at idx-pv[i..n-idx) into flat !f32-vec dst with exact OOB validation.
+  (def- gather-f32v-loop ((tbl f32-vec) (idx-pv any) (v-rows i64) (row-len i64) (i i64) (n-idx i64) (dst !f32-vec)) -> f32-vec
+    (if (fx>= i n-idx) dst
+      (let ((r (p1k-buf-ref idx-pv i)))
+        (if (or (not (fixnump r)) (fx< r 0) (fx>= r v-rows))
+          (error "ml-eval-pure: gather index out of bounds")
+          (gather-f32v-loop tbl idx-pv v-rows row-len (fx+ i 1) n-idx
+                            (p1k-f32v-copy tbl (fx* r row-len) (fx* i row-len) 0 row-len dst))))))
+
+  ;; Gathers f64-vec rows at idx-pv[i..n-idx) into flat !f64-vec dst with exact OOB validation.
+  (def- gather-f64v-loop ((tbl f64-vec) (idx-pv any) (v-rows i64) (row-len i64) (i i64) (n-idx i64) (dst !f64-vec)) -> f64-vec
+    (if (fx>= i n-idx) dst
+      (let ((r (p1k-buf-ref idx-pv i)))
+        (if (or (not (fixnump r)) (fx< r 0) (fx>= r v-rows))
+          (error "ml-eval-pure: gather index out of bounds")
+          (gather-f64v-loop tbl idx-pv v-rows row-len (fx+ i 1) n-idx
+                            (p1k-f64v-copy tbl (fx* r row-len) (fx* i row-len) 0 row-len dst))))))
+
+  ;; Copies row from pvec table directly into flat !f32-vec / !f64-vec dst (avoids full V*D table conversion).
+  (def- p1k-pv-copy-f32 ((tbl any) (so i64) (do i64) (j i64) (d i64) (dst !f32-vec)) -> !f32-vec
+    (if (fx>= j d) dst (p1k-pv-copy-f32 tbl so do (fx+ j 1) d (f32-vec-set dst (fx+ do j) (to-f64 (pvec-ref tbl (fx+ so j)))))))
+
+  (def- p1k-pv-copy-f64 ((tbl any) (so i64) (do i64) (j i64) (d i64) (dst !f64-vec)) -> !f64-vec
+    (if (fx>= j d) dst (p1k-pv-copy-f64 tbl so do (fx+ j 1) d (f64-vec-set dst (fx+ do j) (to-f64 (pvec-ref tbl (fx+ so j)))))))
+
+  ;; Gathers pvec table rows directly into flat !f32-vec dst (O(n-idx * row-len) instead of O(V * row-len)).
+  (def- gather-pv-f32-loop ((tbl any) (idx-pv any) (v-rows i64) (row-len i64) (i i64) (n-idx i64) (dst !f32-vec)) -> f32-vec
+    (if (fx>= i n-idx) dst
+      (let ((r (p1k-buf-ref idx-pv i)))
+        (if (or (not (fixnump r)) (fx< r 0) (fx>= r v-rows))
+          (error "ml-eval-pure: gather index out of bounds")
+          (gather-pv-f32-loop tbl idx-pv v-rows row-len (fx+ i 1) n-idx
+                              (p1k-pv-copy-f32 tbl (fx* r row-len) (fx* i row-len) 0 row-len dst))))))
+
+  ;; Gathers pvec table rows directly into flat !f64-vec dst (O(n-idx * row-len) instead of O(V * row-len)).
+  (def- gather-pv-f64-loop ((tbl any) (idx-pv any) (v-rows i64) (row-len i64) (i i64) (n-idx i64) (dst !f64-vec)) -> f64-vec
+    (if (fx>= i n-idx) dst
+      (let ((r (p1k-buf-ref idx-pv i)))
+        (if (or (not (fixnump r)) (fx< r 0) (fx>= r v-rows))
+          (error "ml-eval-pure: gather index out of bounds")
+          (gather-pv-f64-loop tbl idx-pv v-rows row-len (fx+ i 1) n-idx
+                              (p1k-pv-copy-f64 tbl (fx* r row-len) (fx* i row-len) 0 row-len dst))))))
+
+  ;; DCE-friendly flat gather callback attached by ml.ops/t-embedding for f32/f64 tables.
+  (def eval-gather-cb ((pvs (list any)) (args (list any))) -> any
+    (let* ((tpv (car pvs)) (ipv (cadr pvs)) (dt (car args))
+           (v-rows (cadr args)) (row-len (at args 2)) (n-idx (at args 3)) (out-n (fx* n-idx row-len)))
+      (cond
+        ((and (eq dt 'f32) (f32-vecp tpv)) (gather-f32v-loop tpv ipv v-rows row-len 0 n-idx (f32-vec-make out-n 0.0)))
+        ((eq dt 'f32) (gather-pv-f32-loop tpv ipv v-rows row-len 0 n-idx (f32-vec-make out-n 0.0)))
+        ((f64-vecp tpv) (gather-f64v-loop tpv ipv v-rows row-len 0 n-idx (f64-vec-make out-n 0.0)))
+        (t (gather-pv-f64-loop tpv ipv v-rows row-len 0 n-idx (f64-vec-make out-n 0.0))))))
+
+  ;; Scatters and adds f32-vec src rows at idx-pv[i..n) into flat !f32-vec dst with exact OOB validation.
+  (def- scatter-f32v-loop ((idx-pv any) (src f32-vec) (rows i64) (cols i64) (i i64) (n i64) (dst !f32-vec)) -> f32-vec
+    (if (fx>= i n) dst
+      (let ((r (p1k-buf-ref idx-pv i)))
+        (if (or (not (fixnump r)) (fx< r 0) (fx>= r rows))
+          (error "ml-eval-pure: scatter-add index out of bounds")
+          (scatter-f32v-loop idx-pv src rows cols (fx+ i 1) n
+                             (p1k-f32v-add src (fx* i cols) (fx* r cols) 0 cols dst))))))
+
+  ;; Scatters and adds f64-vec src rows at idx-pv[i..n) into flat !f64-vec dst with exact OOB validation.
+  (def- scatter-f64v-loop ((idx-pv any) (src f64-vec) (rows i64) (cols i64) (i i64) (n i64) (dst !f64-vec)) -> f64-vec
+    (if (fx>= i n) dst
+      (let ((r (p1k-buf-ref idx-pv i)))
+        (if (or (not (fixnump r)) (fx< r 0) (fx>= r rows))
+          (error "ml-eval-pure: scatter-add index out of bounds")
+          (scatter-f64v-loop idx-pv src rows cols (fx+ i 1) n
+                             (p1k-f64v-add src (fx* i cols) (fx* r cols) 0 cols dst))))))
+
+  ;; DCE-friendly flat scatter-add callback attached by ml.ops/t-scatter-add for f32/f64 tensors.
+  (def eval-scatter-add-cb ((pvs (list any)) (args (list any))) -> any
+    (let* ((ipv (car pvs)) (spv (cadr pvs)) (dt (car args))
+           (rows (cadr args)) (cols (at args 2)) (n (at args 3)) (out-n (fx* rows cols)))
+      (if (eq dt 'f32)
+        (scatter-f32v-loop ipv (p1k-to-f32v spv) rows cols 0 n (f32-vec-make out-n 0.0))
+        (scatter-f64v-loop ipv (mm-to-f64v spv) rows cols 0 n (f64-vec-make out-n 0.0)))))
+
+  ;; Converts input pure-buf list to flat f32-vec / f64-vec list once before outer concat loop.
+  (def- pvs->f32vs ((pvs (list any)) (acc (list f32-vec))) -> (list f32-vec)
+    (if (null pvs) (reverse acc) (pvs->f32vs (cdr pvs) (cons (p1k-to-f32v (car pvs)) acc))))
+
+  (def- pvs->f64vs ((pvs (list any)) (acc (list f64-vec))) -> (list f64-vec)
+    (if (null pvs) (reverse acc) (pvs->f64vs (cdr pvs) (cons (mm-to-f64v (car pvs)) acc))))
+
+  ;; Copies one outer slice of every f32-vec input into flat !f32-vec dst.
+  (def- concat-f32-ins ((vs (list f32-vec)) (lens (list i64)) (o i64) (inner i64) (doff i64) (dst !f32-vec)) -> !f32-vec
+    (if (null vs) dst
+      (let ((chunk (fx* (car lens) inner)))
+        (concat-f32-ins (cdr vs) (cdr lens) o inner (fx+ doff chunk)
+                        (p1k-f32v-copy (car vs) (fx* o chunk) doff 0 chunk dst)))))
+
+  ;; Loops over outer slices for flat f32-vec concat.
+  (def- concat-f32-outer ((vs (list f32-vec)) (lens (list i64)) (o i64) (outer i64) (inner i64)
+                          (row-stride i64) (dst !f32-vec)) -> f32-vec
+    (if (fx>= o outer) dst
+      (concat-f32-outer vs lens (fx+ o 1) outer inner row-stride
+                        (concat-f32-ins vs lens o inner (fx* o row-stride) dst))))
+
+  ;; Copies one outer slice of every f64-vec input into flat !f64-vec dst.
+  (def- concat-f64-ins ((vs (list f64-vec)) (lens (list i64)) (o i64) (inner i64) (doff i64) (dst !f64-vec)) -> !f64-vec
+    (if (null vs) dst
+      (let ((chunk (fx* (car lens) inner)))
+        (concat-f64-ins (cdr vs) (cdr lens) o inner (fx+ doff chunk)
+                        (p1k-f64v-copy (car vs) (fx* o chunk) doff 0 chunk dst)))))
+
+  ;; Loops over outer slices for flat f64-vec concat.
+  (def- concat-f64-outer ((vs (list f64-vec)) (lens (list i64)) (o i64) (outer i64) (inner i64)
+                          (row-stride i64) (dst !f64-vec)) -> f64-vec
+    (if (fx>= o outer) dst
+      (concat-f64-outer vs lens (fx+ o 1) outer inner row-stride
+                        (concat-f64-ins vs lens o inner (fx* o row-stride) dst))))
+
+  ;; DCE-friendly flat concat callback attached by ml.ops/t-concat for f32/f64 tensors.
+  (def eval-concat-cb ((pvs (list any)) (args (list any))) -> any
+    (let* ((dt (car args)) (outer (cadr args)) (inner (at args 2))
+           (lens (at args 3)) (out-n (at args 4))
+           (row-stride (if (fx> outer 0) (fx/ out-n outer) 0)))
+      (cond
+        ((eq dt 'f32)
+         (if (fx<= out-n 0) (f32-vec-make 0 0.0)
+           (concat-f32-outer (pvs->f32vs pvs nil) lens 0 outer inner row-stride (f32-vec-make out-n 0.0))))
+        ((fx<= out-n 0) (f64-vec-make 0 0.0))
+        (t
+         (concat-f64-outer (pvs->f64vs pvs nil) lens 0 outer inner row-stride (f64-vec-make out-n 0.0))))))
+
+  ;; Flat f32-vec ternary selection from pvec bool mask cpv[0..n) into !f32-vec dst.
+  (def- where-f32v-loop ((cpv any) (xv f32-vec) (yv f32-vec) (i i64) (n i64) (dst !f32-vec)) -> f32-vec
+    (if (fx>= i n) dst
+      (let* ((c (pvec-ref cpv i))
+             (v (if (not (fx= c 0)) (f32-vec-ref xv i) (f32-vec-ref yv i))))
+        (where-f32v-loop cpv xv yv (fx+ i 1) n (f32-vec-set dst i v)))))
+
+  ;; Flat f64-vec ternary selection from pvec bool mask cpv[0..n) into !f64-vec dst.
+  (def- where-f64v-loop ((cpv any) (xv f64-vec) (yv f64-vec) (i i64) (n i64) (dst !f64-vec)) -> f64-vec
+    (if (fx>= i n) dst
+      (let* ((c (pvec-ref cpv i))
+             (v (if (not (fx= c 0)) (f64-vec-ref xv i) (f64-vec-ref yv i))))
+        (where-f64v-loop cpv xv yv (fx+ i 1) n (f64-vec-set dst i v)))))
+
+  ;; DCE-friendly flat where callback attached by ml.ops/t-where for f32/f64 tensors.
+  (def eval-where-cb ((pvs (list any)) (args (list any))) -> any
+    (let ((cpv (car pvs)) (xpv (cadr pvs)) (ypv (at pvs 2)) (dt (car args)) (n (cadr args)))
+      (if (eq dt 'f32)
+        (where-f32v-loop cpv (p1k-to-f32v xpv) (p1k-to-f32v ypv) 0 n (f32-vec-make n 0.0))
+        (where-f64v-loop cpv (mm-to-f64v xpv) (mm-to-f64v ypv) 0 n (f64-vec-make n 0.0))))))

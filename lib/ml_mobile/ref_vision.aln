@@ -98,79 +98,102 @@
   ;; PIL clip8 of a Q22 accumulator.
   (def- clip8 ((v i64)) -> i64 (if (fx<= v 0) 0 (let ((q (fxshr v 22))) (if (fx> q 255) 255 q))))
 
-  ;; Sum of src[p + 3 i] * k_i over the coefficient list.
-  (def- tap-sum ((src str) (p i64) (ks (list i64)) (acc i64)) -> i64
-    (if (null ks) acc (tap-sum src (fx+ p 3) (cdr ks) (fx+ acc (fx* (byte src p) (car ks))))))
+  ;; Returns total tap count across cs, or -1 if any column has empty coefficients (tap bound violated).
+  (def- check-count-ck ((cs (list (pair i64 (list i64)))) (acc i64)) -> i64
+    (cond ((null cs) acc) ((null (cdr (car cs))) -1) (t (check-count-ck (cdr cs) (fx+ acc (len (cdr (car cs))))))))
 
-  ;; Horizontal pass of the source row at byte base into one flat !u8-vec of 3*s bytes (zero per-pixel string alloc).
-  (def- hrow-u8! ((src str) (base i64) (cs (list (pair i64 (list i64)))) (off i64) (dst !u8-vec)) -> str
+  ;; Writes one tap coefficient list ks into flat !i64-vec ck starting at p.
+  (def- write-ks ((ks (list i64)) (p i64) (ck !i64-vec)) -> !i64-vec
+    (if (null ks) ck (write-ks (cdr ks) (fx+ p 1) (i64-vec-set ck p (car ks)))))
+
+  ;; Packs column tap start offsets cx, prefix counts coff, and coefficients ck into flat i64-vecs.
+  (def- pack-cs ((cs (list (pair i64 (list i64)))) (j i64) (p i64)
+                 (cx !i64-vec) (coff !i64-vec) (ck !i64-vec)) -> (values i64-vec i64-vec i64-vec)
     (if (null cs)
-      (bytes-from-tvec dst 0 off)
-      (let* ((p (fx+ base (fx* 3 (car (car cs))))) (ks (cdr (car cs)))
-             ((d1 !u8-vec) (u8-vec-set dst off (clip8 (tap-sum src p ks 2097152))))
-             ((d2 !u8-vec) (u8-vec-set d1 (fx+ off 1) (clip8 (tap-sum src (fx+ p 1) ks 2097152))))
-             ((d3 !u8-vec) (u8-vec-set d2 (fx+ off 2) (clip8 (tap-sum src (fx+ p 2) ks 2097152)))))
-        (hrow-u8! src base (cdr cs) (fx+ off 3) d3))))
+      (values cx (i64-vec-set coff j p) ck)
+      (let* ((ks (cdr (car cs))) (nk (len ks)))
+        (pack-cs (cdr cs) (fx+ j 1) (fx+ p nk)
+                 (i64-vec-set cx j (car (car cs))) (i64-vec-set coff j p) (write-ks ks p ck)))))
+
+  ;; Flat horizontal tap sum over RGB string src[p + 3*i] * ck[k0..k1).
+  (def- htap-sum ((src str) (p i64) (ck i64-vec) (k i64) (k1 i64) (acc i64)) -> i64
+    (if (fx>= k k1) acc (htap-sum src (fx+ p 3) ck (fx+ k 1) k1 (fx+ acc (fx* (byte src p) (i64-vec-ref ck k))))))
+
+  ;; Horizontal pass for source row y directly into flat !u8-vec hbuf[hoff..hoff+3*s) (0 string/cons alloc).
+  (def- hrow-flat! ((src str) (base i64) (cx i64-vec) (coff i64-vec) (ck i64-vec)
+                    (j i64) (s i64) (off i64) (hbuf !u8-vec)) -> !u8-vec
+    (if (fx>= j s) hbuf
+      (let* ((p (fx+ base (fx* 3 (i64-vec-ref cx j))))
+             (k0 (i64-vec-ref coff j)) (k1 (i64-vec-ref coff (fx+ j 1)))
+             ((d1 !u8-vec) (u8-vec-set hbuf off (clip8 (htap-sum src p ck k0 k1 2097152))))
+             ((d2 !u8-vec) (u8-vec-set d1 (fx+ off 1) (clip8 (htap-sum src (fx+ p 1) ck k0 k1 2097152))))
+             ((d3 !u8-vec) (u8-vec-set d2 (fx+ off 2) (clip8 (htap-sum src (fx+ p 2) ck k0 k1 2097152)))))
+        (hrow-flat! src base cx coff ck (fx+ j 1) s (fx+ off 3) d3))))
 
   ;; Column coefficient lists for crop columns j .. s - 1.
   (def- col-coefs ((w i64) (fw i64) (x0 i64) (j i64) (s i64) (km i64) (acc (list (pair i64 (list i64)))))
     -> (list (pair i64 (list i64)))
     (if (fx>= j s) (reverse acc) (col-coefs w fw x0 (fx+ j 1) s km (cons (vis-axis-coefs w fw (fx+ x0 j) km) acc))))
 
-  ;; True when any coefficient list is empty (tap bound violated).
-  (def- any-empty-p ((cs (list (pair i64 (list i64))))) -> bool
-    (cond ((null cs) nil) ((null (cdr (car cs))) t) (t (any-empty-p (cdr cs)))))
+  ;; Computes missing horizontally resampled rows [y..yend) into km-slot ring buffer hbuf (borrows htag read-only).
+  (def- ensure-ring-buf! ((y i64) (yend i64) (km i64) (s i64) (nb i64) (rgb str) (stride i64)
+                          (cx i64-vec) (coff i64-vec) (ck i64-vec) (htag &i64-vec) (hbuf !u8-vec)) -> !u8-vec
+    (if (fx>= y yend) hbuf
+      (let ((slot (fxmod y km)))
+        (if (fx= (i64-vec-ref htag slot) y)
+          (ensure-ring-buf! (fx+ y 1) yend km s nb rgb stride cx coff ck htag hbuf)
+          (ensure-ring-buf! (fx+ y 1) yend km s nb rgb stride cx coff ck htag
+                            (hrow-flat! rgb (fx* y stride) cx coff ck 0 s (fx* slot nb) hbuf))))))
 
-  ;; The horizontally resampled row y, cached in hm.
-  (def- hrow-of ((hm (map i64 str)) (y i64) (s i64) (rgb str) (stride i64) (cs (list (pair i64 (list i64))))) -> (pair str (map i64 str))
-    (let ((c (get hm y)))
-      (if (null c)
-        (let ((r (hrow-u8! rgb (fx* y stride) cs 0 (u8-vec-make (fx* 3 s) 0)))) (cons r (put hm y r)))
-        (cons c hm))))
+  ;; Marks ring slots for rows [y..yend) as cached in !i64-vec htag.
+  (def- mark-ring-tags! ((y i64) (yend i64) (km i64) (htag !i64-vec)) -> !i64-vec
+    (if (fx>= y yend) htag (mark-ring-tags! (fx+ y 1) yend km (i64-vec-set htag (fxmod y km) y))))
 
-  ;; Gather the rows ymin .. ymin + n - 1 (computing missing ones): (rows . cache).
-  (def- vrows ((hm (map i64 str)) (y i64) (n i64) (s i64) (rgb str) (stride i64) (cs (list (pair i64 (list i64))))
-               (acc (list str))) -> (pair (list str) (map i64 str))
-    (if (fx<= n 0)
-      (cons (reverse acc) hm)
-      (let ((r (hrow-of hm y s rgb stride cs))) (vrows (cdr r) (fx+ y 1) (fx- n 1) s rgb stride cs (cons (car r) acc)))))
+  ;; Branchless zero-multiply vertical tap sum over contiguous hbuf slice [pos + i*nb] * yk[i..end).
+  (def- vsum-flat ((hbuf &u8-vec) (pos i64) (nb i64) (yk &i64-vec) (i i64) (end i64) (acc i64)) -> i64
+    (if (fx>= i end) acc
+      (vsum-flat hbuf (fx+ pos nb) nb yk (fx+ i 1) end (fx+ acc (fx* (u8-vec-ref hbuf pos) (i64-vec-ref yk i))))))
 
-  ;; Vertical tap sum at byte b of the gathered rows.
-  (def- vsum ((rows (list str)) (b i64) (ks (list i64)) (acc i64)) -> i64
-    (if (null ks) acc (vsum (cdr rows) b (cdr ks) (fx+ acc (fx* (byte (car rows) b) (car ks))))))
-
-  ;; Writes one vertical output row directly into final !u8-vec dst at [doff..doff+nb) (zero string/cons alloc).
-  (def- vrow-out-u8! ((rows (list str)) (ks (list i64)) (b i64) (nb i64) (doff i64) (dst !u8-vec)) -> !u8-vec
+  ;; Writes one vertical output row directly into !u8-vec dst[doff..doff+nb) from km-slot ring (no wrap branch in inner loop).
+  (def- vrow-flat! ((hbuf &u8-vec) (yoff i64) (nb i64) (yk &i64-vec) (n1 i64) (nk i64)
+                    (b i64) (doff i64) (dst !u8-vec)) -> !u8-vec
     (if (fx>= b nb) dst
-      (vrow-out-u8! rows ks (fx+ b 1) nb doff (u8-vec-set dst (fx+ doff b) (clip8 (vsum rows b ks 2097152))))))
+      (let* ((a1 (vsum-flat hbuf (fx+ yoff b) nb yk 0 n1 2097152))
+             (a2 (if (fx= n1 nk) a1 (vsum-flat hbuf b nb yk n1 nk a1))))
+        (vrow-flat! hbuf yoff nb yk n1 nk (fx+ b 1) doff (u8-vec-set dst (fx+ doff b) (clip8 a2))))))
 
-  ;; Output rows r .. s - 1 of the resize written directly into one pre-sized !u8-vec dst.
-  (def- resize-rows ((r i64) (s i64) (h i64) (fh i64) (y0 i64) (km i64) (rgb str) (stride i64)
-                     (cs (list (pair i64 (list i64)))) (hm (map i64 str)) (dst !u8-vec)) -> (? str)
+  ;; Output rows r .. s - 1 of the resize written directly into !u8-vec dst using O(km*3*s) ring cache (safe for any h).
+  (def- resize-rows-flat ((r i64) (s i64) (h i64) (fh i64) (y0 i64) (km i64) (rgb str) (stride i64)
+                          (cx i64-vec) (coff i64-vec) (ck i64-vec) (htag !i64-vec) (hbuf !u8-vec)
+                          (yk !i64-vec) (dst !u8-vec)) -> (? str)
     (let ((nb (fx* 3 s)))
       (if (fx>= r s)
         (bytes-from-tvec dst 0 (fx* s nb))
         (let ((yc (vis-axis-coefs h fh (fx+ y0 r) km)))
-          (if (null (cdr yc))
-            nil
-            (let ((g (vrows hm (car yc) (len (cdr yc)) s rgb stride cs nil)))
-              (resize-rows (fx+ r 1) s h fh y0 km rgb stride cs (cdr g)
-                           (vrow-out-u8! (car g) (cdr yc) 0 nb (fx* r nb) dst))))))))
+          (if (null (cdr yc)) nil
+            (let* ((ymin (car yc)) (ks (cdr yc)) (nk (len ks)) (yend (fx+ ymin nk))
+                   (s0 (fxmod ymin km)) (rem (fx- km s0)) (n1 (if (fx< rem nk) rem nk))
+                   ((yk1 !i64-vec) (write-ks ks 0 yk))
+                   ((hb1 !u8-vec) (ensure-ring-buf! ymin yend km s nb rgb stride cx coff ck htag hbuf))
+                   ((ht1 !i64-vec) (mark-ring-tags! ymin yend km htag))
+                   ((d1 !u8-vec) (vrow-flat! hb1 (fx* s0 nb) nb yk1 n1 nk 0 (fx* r nb) dst)))
+              (resize-rows-flat (fx+ r 1) s h fh y0 km rgb stride cx coff ck ht1 hb1 yk1 d1)))))))
 
   ;; AMPK-RS1 resize and crop of a w x h RGB8 image (rows stride bytes apart) for architecture arch and image_size
   ;; s: the 3 s s bytes of RGB_IN (HWC), or nil when inputs are invalid, truncated, or a tap bound is violated.
   (def ref-resize ((arch i64) (s i64) (rgb str) (w i64) (h i64) (stride i64)) -> (? str)
-    (let* ((row-b (ad/mul48 3 w))
-           (prev-b (if (fx> h 0) (ad/mul48 (fx- h 1) stride) -1)))
+    (let* ((row-b (ad/mul48 3 w)) (prev-b (if (fx> h 0) (ad/mul48 (fx- h 1) stride) -1)))
       (if (or (fx<= s 0) (fx<= w 0) (fx<= h 0) (fx< row-b 0) (fx< stride row-b)
               (fx< prev-b 0) (fx< (len rgb) (fx+ prev-b row-b)))
         nil
         (let* ((g (vis-geometry arch s w h)) (km (vis-kmax s))
-               (cs (col-coefs w (car g) (car (cdr (cdr g))) 0 s km nil)))
-          (if (any-empty-p cs)
-            nil
-            (resize-rows 0 s h (cadr g) (car (cdr (cdr (cdr g)))) km rgb stride cs (map)
-                         (u8-vec-make (fx* 3 (fx* s s)) 0)))))))
+               (cs (col-coefs w (car g) (car (cdr (cdr g))) 0 s km nil)) (tot-ck (check-count-ck cs 0)))
+          (if (fx< tot-ck 0) nil
+            (let ((nb (fx* 3 s)))
+              (bind (cx coff ck) (pack-cs cs 0 0 (i64-vec-make s 0) (i64-vec-make (fx+ s 1) 0) (i64-vec-make tot-ck 0))
+                (resize-rows-flat 0 s h (cadr g) (car (cdr (cdr (cdr g)))) km rgb stride cx coff ck
+                                  (i64-vec-make km -1) (u8-vec-make (fx* km nb) 0) (i64-vec-make km 0)
+                                  (u8-vec-make (fx* nb s) 0)))))))))
 
   ;; ---- Vision ops ----
 
@@ -194,10 +217,11 @@
         (let* ((last3 (fx* 3 (fx- n 1)))
                (l2 (norm-lut-fill 0 (norm-mean arch 2) (norm-std arch 2) (f64-vec-make 256 0.0)))
                (l1 (norm-lut-fill 0 (norm-mean arch 1) (norm-std arch 1) (f64-vec-make 256 0.0)))
-               (l0 (norm-lut-fill 0 (norm-mean arch 0) (norm-std arch 0) (f64-vec-make 256 0.0)))
-               (p2 (norm-plane-lut rgb l2 (fx+ last3 2) nil))
-               (p1 (norm-plane-lut rgb l1 (fx+ last3 1) p2)))
-          (norm-plane-lut rgb l0 last3 p1)))))
+               (l0 (norm-lut-fill 0 (norm-mean arch 0) (norm-std arch 0) (f64-vec-make 256 0.0))))
+          (->> nil
+            (norm-plane-lut rgb l2 (fx+ last3 2))
+            (norm-plane-lut rgb l1 (fx+ last3 1))
+            (norm-plane-lut rgb l0 last3))))))
 
   ;; Gathers one patch (channel, ky, kx) from flat CHW f32-vec img into !f32-vec g (0 fx/, 0 fxmod, 0 cons).
   (def- gather-f32v ((img f32-vec) (s i64) (ss i64) (ps i64) (y0 i64) (x0 i64)
@@ -248,21 +272,27 @@
   ;; CLS_PREPEND: the class token followed by the input rows.
   (def ref-cls-prepend ((rows (list (list f64))) (cls (list f64))) -> (list (list f64)) (cons cls rows))
 
-  ;; Peel the head column and remaining row tails from rows in O(N) time (eliminates O(N * emb^2) nth-f).
-  (def- peel-col ((rows (list (list f64))) (col (list f64)) (rest (list (list f64))))
-    -> (pair (list f64) (list (list f64)))
-    (if (null rows)
-      (cons (reverse col) (reverse rest))
-      (let ((r (car rows)))
-        (peel-col (cdr rows) (cons (car r) col) (cons (cdr r) rest)))))
+  ;; Accumulates one row's emb elements into flat 8-partial lane acc[base..base+emb) (0 cons cells, 0 ULP diff).
+  (def- pool-add-row ((row (list f64)) (base i64) (d i64) (emb i64) (acc !f32-vec)) -> !f32-vec
+    (if (fx>= d emb) acc
+      (let ((idx (fx+ base d)))
+        (pool-add-row (cdr row) base (fx+ d 1) emb (f32-vec-set acc idx (rn/r32-add (f32-vec-ref acc idx) (car row)))))))
 
-  ;; Mean columns d .. emb - 1 in O(N * emb) time with zero-alloc 8-partial sums.
-  (def- mean-cols ((rows (list (list f64))) (d i64) (emb i64) (nf f64) (acc (list f64))) -> (? (list f64))
-    (if (fx>= d emb)
-      (reverse acc)
-      (let* ((p (peel-col rows nil nil))
-             (y (rn/r32-div (rn/sum8-f32 (car p)) nf)))
-        (if (num/f64-finite-p y) (mean-cols (cdr p) (fx+ d 1) emb nf (cons y acc)) nil))))
+  ;; Single-pass 8-partial row accumulation into flat !f32-vec acc[0..8*emb).
+  (def- pool-accum-rows ((rows (list (list f64))) (r i64) (emb i64) (acc !f32-vec)) -> f32-vec
+    (if (null rows) acc
+      (pool-accum-rows (cdr rows) (fx+ r 1) emb (pool-add-row (car rows) (fx* (fxand r 7) emb) 0 emb acc))))
+
+  ;; Reduces 8-partial lanes for columns d..0 descending into output list (0 reverse, exact pairwise reduce8).
+  (def- pool-reduce-cols ((acc f32-vec) (d i64) (emb i64) (nf f64) (out (list f64))) -> (? (list f64))
+    (if (fx< d 0) out
+      (let* ((e2 (fxshl emb 1)) (e3 (fx+ e2 emb)) (e4 (fxshl emb 2))
+             (s (red8 (f32-vec-ref acc d) (f32-vec-ref acc (fx+ d emb))
+                      (f32-vec-ref acc (fx+ d e2)) (f32-vec-ref acc (fx+ d e3))
+                      (f32-vec-ref acc (fx+ d e4)) (f32-vec-ref acc (fx+ d (fx+ e4 emb)))
+                      (f32-vec-ref acc (fx+ d (fx+ e4 e2))) (f32-vec-ref acc (fx+ d (fx+ e4 e3)))))
+             (y (rn/r32-div s nf)))
+        (if (num/f64-finite-p y) (pool-reduce-cols acc (fx- d 1) emb nf (cons y out)) nil))))
 
   ;; True iff xs has at least n elements (bounded traversal stopping after at most n cells).
   (def- has-at-least-n-p ((xs (list f64)) (n i64)) -> bool
@@ -272,11 +302,12 @@
   (def- rows-len-ge-p ((rows (list (list f64))) (emb i64)) -> bool
     (cond ((null rows) t) ((has-at-least-n-p (car rows) emb) (rows-len-ge-p (cdr rows) emb)) (t nil)))
 
-  ;; POOL mode 1: 8-partial mean over the rows divided by f32(rows), checked finite.
+  ;; POOL mode 1: 8-partial mean over the rows divided by f32(rows), checked finite (single-pass flat f32-vec).
   (def ref-pool-mean ((rows (list (list f64))) (emb i64)) -> (pair i64 (list f64))
     (if (or (null rows) (fx<= emb 0) (not (rows-len-ge-p rows emb)))
       (cons (rn/err-arg) nil)
-      (let ((r (mean-cols rows 0 emb (f64 (len rows)) nil)))
+      (let* ((acc (pool-accum-rows rows 0 emb (f32-vec-make (fxshl emb 3) 0.0)))
+             (r (pool-reduce-cols acc (fx- emb 1) emb (f64 (len rows)) nil)))
         (if (null r) (cons (rn/err-nonfinite) nil) (cons (rn/err-ok) r)))))
 
   ;; Absolute value of a binary32 in an f64 (sign cleared).
@@ -292,9 +323,18 @@
   (def- div-all ((xs (list f64)) (d f64) (acc (list f64))) -> (list f64)
     (if (null xs) (reverse acc) (div-all (cdr xs) d (cons (rn/r32-div (car xs) d) acc))))
 
-  ;; Squares of a list.
-  (def- squares ((xs (list f64)) (acc (list f64))) -> (list f64)
-    (if (null xs) (reverse acc) (squares (cdr xs) (cons (rn/r32-mul (car xs) (car xs)) acc))))
+  ;; Pairwise balanced-tree reduction of 8 binary32 partial sums.
+  (def- red8 ((p0 f64) (p1 f64) (p2 f64) (p3 f64) (p4 f64) (p5 f64) (p6 f64) (p7 f64)) -> f64
+    (rn/r32-add (rn/r32-add (rn/r32-add p0 p1) (rn/r32-add p2 p3))
+                (rn/r32-add (rn/r32-add p4 p5) (rn/r32-add p6 p7))))
+
+  ;; Fused 8-partial sum of (x - mean)^2 over xs via flat 8-slot !f32-vec (zero intermediate list; mean=0.0 -> sum of squares).
+  (def- devsq-sum8 ((xs (list f64)) (mean f64) (p !f32-vec) (k i64)) -> f64
+    (if (null xs)
+      (red8 (f32-vec-ref p 0) (f32-vec-ref p 1) (f32-vec-ref p 2) (f32-vec-ref p 3)
+            (f32-vec-ref p 4) (f32-vec-ref p 5) (f32-vec-ref p 6) (f32-vec-ref p 7))
+      (let* ((d (rn/r32-sub (car xs) mean)) (l (fxand k 7)))
+        (devsq-sum8 (cdr xs) mean (f32-vec-set p l (rn/r32-add (f32-vec-ref p l) (rn/r32-mul d d))) (fx+ k 1)))))
 
   ;; n +0 values.
   (def- zeros-f ((n i64) (acc (list f64))) -> (list f64) (if (fx<= n 0) acc (zeros-f (fx- n 1) (cons 0.0 acc))))
@@ -306,7 +346,7 @@
         ((null a) (cons (rn/err-nonfinite) nil))
         ((f64= a 0.0) (cons (rn/err-ok) (zeros-f (len xs) nil)))
         (t (let ((sv (div-all xs a nil)))
-             (cons (rn/err-ok) (div-all sv (rs/sqrt32 (rn/sum8-f32 (squares sv nil))) nil)))))))
+             (cons (rn/err-ok) (div-all sv (rs/sqrt32 (devsq-sum8 sv 0.0 (f32-vec-make 8 0.0) 0)) nil)))))))
 
   ;; One GELU value with the executor's check points: (ok . value).
   (def- gelu-one ((x f64) (variant i64)) -> (pair bool f64)
@@ -337,10 +377,6 @@
       (let* ((v (rn/r32-mul (rn/r32-div (rn/r32-sub (car xs) mean) den) (car ws))) (y (if (null bs) v (rn/r32-add v (car bs)))))
         (ln-vals (cdr xs) mean den (cdr ws) (if (null bs) nil (cdr bs)) (cons y acc)))))
 
-  ;; Squared deviations from mean.
-  (def- devsq ((xs (list f64)) (mean f64) (acc (list f64))) -> (list f64)
-    (if (null xs) (reverse acc) (let ((d (rn/r32-sub (car xs) mean))) (devsq (cdr xs) mean (cons (rn/r32-mul d d) acc)))))
-
   ;; LAYERNORM of one row (mirrors ampk_op_norm): (rc . values), ERR_ARG on bad lengths/eps, NONFINITE on non-finite var + eps.
   (def ref-layernorm ((xs (list f64)) (ws (list f64)) (bs (? (list f64))) (eps f64)) -> (pair i64 (list f64))
     (let ((n (len xs)))
@@ -349,23 +385,46 @@
         (cons (rn/err-arg) nil)
         (let* ((inv (rn/r32-div 1.0 (f64 n)))
                (mean (rn/r32-mul (rn/sum8-f32 xs) inv))
-               (ve (rn/r32-add (rn/r32-mul (rn/sum8-f32 (devsq xs mean nil)) inv) eps)))
+               (ve (rn/r32-add (rn/r32-mul (devsq-sum8 xs mean (f32-vec-make 8 0.0) 0) inv) eps)))
           (if (num/f64-finite-p ve)
             (cons (rn/err-ok) (ln-vals xs mean (rs/sqrt32 ve) ws bs nil))
             (cons (rn/err-nonfinite) nil))))))
 
-  ;; F32-weight MATMUL of one row: dot(w_o, x) (+ bias) for every weight row (no finite check, as the executor).
+  ;; 8-wide unrolled dot product of a float list w against flat f32-vec xv[0..k) (eliminates x list chasing).
+  (def- dot-list-f32v ((w (list f64)) (xv f32-vec) (i i64) (k i64)
+                       (p0 f64) (p1 f64) (p2 f64) (p3 f64) (p4 f64) (p5 f64) (p6 f64) (p7 f64)) -> f64
+    (if (or (null w) (fx>= i k)) (red8 p0 p1 p2 p3 p4 p5 p6 p7)
+      (let ((q0 (rn/r32-add p0 (rn/r32-mul (car w) (f32-vec-ref xv i)))) (w1 (cdr w)) (i1 (fx+ i 1)))
+        (if (or (null w1) (fx>= i1 k)) (red8 q0 p1 p2 p3 p4 p5 p6 p7)
+          (let ((q1 (rn/r32-add p1 (rn/r32-mul (car w1) (f32-vec-ref xv i1)))) (w2 (cdr w1)) (i2 (fx+ i 2)))
+            (if (or (null w2) (fx>= i2 k)) (red8 q0 q1 p2 p3 p4 p5 p6 p7)
+              (let ((q2 (rn/r32-add p2 (rn/r32-mul (car w2) (f32-vec-ref xv i2)))) (w3 (cdr w2)) (i3 (fx+ i 3)))
+                (if (or (null w3) (fx>= i3 k)) (red8 q0 q1 q2 p3 p4 p5 p6 p7)
+                  (let ((q3 (rn/r32-add p3 (rn/r32-mul (car w3) (f32-vec-ref xv i3)))) (w4 (cdr w3)) (i4 (fx+ i 4)))
+                    (if (or (null w4) (fx>= i4 k)) (red8 q0 q1 q2 q3 p4 p5 p6 p7)
+                      (let ((q4 (rn/r32-add p4 (rn/r32-mul (car w4) (f32-vec-ref xv i4)))) (w5 (cdr w4)) (i5 (fx+ i 5)))
+                        (if (or (null w5) (fx>= i5 k)) (red8 q0 q1 q2 q3 q4 p5 p6 p7)
+                          (let ((q5 (rn/r32-add p5 (rn/r32-mul (car w5) (f32-vec-ref xv i5)))) (w6 (cdr w5)) (i6 (fx+ i 6)))
+                            (if (or (null w6) (fx>= i6 k)) (red8 q0 q1 q2 q3 q4 q5 p6 p7)
+                              (let ((q6 (rn/r32-add p6 (rn/r32-mul (car w6) (f32-vec-ref xv i6)))) (w7 (cdr w6)) (i7 (fx+ i 7)))
+                                (if (or (null w7) (fx>= i7 k)) (red8 q0 q1 q2 q3 q4 q5 q6 p7)
+                                  (dot-list-f32v (cdr w7) xv (fx+ i 8) k q0 q1 q2 q3 q4 q5 q6
+                                                 (rn/r32-add p7 (rn/r32-mul (car w7) (f32-vec-ref xv i7))))))))))))))))))))
+
+  ;; F32-weight MATMUL of one row: dot(w_o, x) (+ bias) via flat f32-vec x (x holds binary32 values in f64).
   (def ref-matmul-f32 ((ws (list (list f64))) (bs (? (list f64))) (x (list f64))) -> (list f64)
     (if (and (not (null bs)) (fx< (len bs) (len ws)))
       (error "ref_vision: ref-matmul-f32 bias length shorter than weight rows")
-      (mm-f32-loop ws bs x nil)))
+      (let* ((k (len x)) (xv (rn/list->f32v-at x 0 k (f32-vec-make k 0.0))))
+        (mm-f32-loop ws bs xv k nil))))
 
   ;; Loop of ref-matmul-f32.
-  (def- mm-f32-loop ((ws (list (list f64))) (bs (? (list f64))) (x (list f64)) (acc (list f64))) -> (list f64)
+  (def- mm-f32-loop ((ws (list (list f64))) (bs (? (list f64))) (xv f32-vec) (k i64) (acc (list f64))) -> (list f64)
     (if (null ws)
       (reverse acc)
-      (let* ((d (rn/dot-f32 (car ws) x)) (y (if (null bs) d (rn/r32-add d (car bs)))))
-        (mm-f32-loop (cdr ws) (if (null bs) nil (cdr bs)) x (cons y acc)))))
+      (let* ((d (dot-list-f32v (car ws) xv 0 k 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0))
+             (y (if (null bs) d (rn/r32-add d (car bs)))))
+        (mm-f32-loop (cdr ws) (if (null bs) nil (cdr bs)) xv k (cons y acc)))))
 
   ;; ---- IMAGE_ENCODE plan interpreter ----
 
@@ -546,9 +605,6 @@
                          (if q8 nil (ten-rows-f k (op-v k o 0))) (if q8 (ten-rows-q8 k (op-v k o 0)) nil)
                          (bias-of k (not (fx= (fxand fl 4) 0)) (op-v k o 3))))))
 
-  ;; Quantize xs to A8_32 bytes: (rc . bytes).
-  (def- quant32 ((xs (list f64))) -> (pair i64 (list i64)) (rn/quant-a8-32 xs))
-
   ;; Op 3: LAYERNORM rows r .. n - 1 (optional bias, optional fused A8_32 output).
   (def- ln-rows ((k VPkg) (st VSt) (o i64) (fl i64) (r i64) (n i64) (ws (list f64)) (bs (? (list f64))) (eps f64)) -> OpR
     (if (fx>= r n)
@@ -557,7 +613,7 @@
         (cond
           ((not (fx= (car y) 0)) (make-opr (car y) st))
           ((fx= (fxand fl 1) 0) (ln-rows k (wr-f k st (op-v k o 2) r (cdr y)) o fl (fx+ r 1) n ws bs eps))
-          (t (let ((q (quant32 (cdr y))))
+          (t (let ((q (rn/quant-a8-32 (cdr y))))
                (if (fx= (car q) 0)
                  (ln-rows k (wr-b k st (op-v k o 2) r (cdr q)) o fl (fx+ r 1) n ws bs eps)
                  (make-opr (car q) st))))))))
@@ -566,7 +622,7 @@
   (def- qa-rows ((k VPkg) (st VSt) (o i64) (r i64) (n i64)) -> OpR
     (if (fx>= r n)
       (make-opr (rn/err-ok) st)
-      (let ((q (quant32 (rd-f k st (op-v k o 0) r (op-i k o 0)))))
+      (let ((q (rn/quant-a8-32 (rd-f k st (op-v k o 0) r (op-i k o 0)))))
         (if (fx= (car q) 0) (qa-rows k (wr-b k st (op-v k o 1) r (cdr q)) o (fx+ r 1) n) (make-opr (car q) st)))))
 
   ;; Pairwise binary32 sums.

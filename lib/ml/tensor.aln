@@ -185,14 +185,14 @@
   ;; Acyclic single-step 120-bit sponge absorption returning unboxed (values lo hi) with zero allocations.
   (def- h120-step-in ((a i64) (b i64) (x i64) (y i64)) -> (values i64 i64)
     (let* ((p0 (fxxor a x))
-           (p1 (fxand (fx* (fxxor p0 (fx/ p0 1073741824)) 484763065) 1152921504606846975))
-           (p2 (fxand (fx* (fxxor p1 (fx/ p1 134217728)) 321982955) 1152921504606846975))
-           (a1 (fxxor p2 (fx/ p2 2147483648)))
+           (p1 (fxand (fx* (fxxor p0 (fxshr p0 30)) 484763065) 1152921504606846975))
+           (p2 (fxand (fx* (fxxor p1 (fxshr p1 27)) 321982955) 1152921504606846975))
+           (a1 (fxxor p2 (fxshr p2 31)))
            (q0 (fxxor b (fxxor y a1)))
-           (q1 (fxand (fx* (fxxor q0 (fx/ q0 1073741824)) 321982955) 1152921504606846975))
-           (q2 (fxand (fx* (fxxor q1 (fx/ q1 134217728)) 484763065) 1152921504606846975))
-           (b1 (fxxor q2 (fx/ q2 2147483648))))
-      (values (fxxor a1 (fx/ b1 131072)) b1)))
+           (q1 (fxand (fx* (fxxor q0 (fxshr q0 30)) 321982955) 1152921504606846975))
+           (q2 (fxand (fx* (fxxor q1 (fxshr q1 27)) 484763065) 1152921504606846975))
+           (b1 (fxxor q2 (fxshr q2 31))))
+      (values (fxxor a1 (fxshr b1 17)) b1)))
 
   ;; Non-acyclic sponge step for cold generic fallback arms (h120-any-mv, rare dtype fallback, non-empty attrs tail).
   (def- h120-step-cold ((a i64) (b i64) (x i64) (y i64) (tag str)) -> (values i64 i64)
@@ -589,15 +589,15 @@
        (error (cat fn-name ": element count does not match shape")))
       (t t)))
 
-  ;; Builds a packed !f32-vec and 120-bit hash and constructs the realized f32 Tensor directly (zero multi-value _rmv bloat).
+  ;; Builds a packed !f32-vec and 120-bit hash and constructs the realized f32 Tensor directly (inline f32 bits, raw u64).
   (def- build-f32-tensor ((shape (list i64)) (xs (list f64)) (i i64) (dst !f32-vec) (a i64) (b i64)) -> Tensor
     (if (null xs)
       (make-tensor a b 'f32 shape (shf/fast-contiguous-strides shape) 0 (list 'pure-buf dst) '(const))
       (let* ((raw (car xs))
-             (v (num/f32-round (if (f64p raw) raw (kern/to-f64 raw))))
-             (bits (bc/f32-rounded-to-bits v)))
-        (bind (a b) (h120-int-mv a b bits)
-          (build-f32-tensor shape (cdr xs) (fx+ i 1) (f32-vec-set dst i v) a b)))))
+             (x (if (f64p raw) raw (kern/to-f64 raw)))
+             (bits (if (f64= x x) (f64->f32-bits x) 2143289344)))
+        (bind (a b) (h120-step-in a b bits (fxxor (fxshr bits 1) 1013904223))
+          (build-f32-tensor shape (cdr xs) (fx+ i 1) (f32-vec-set dst i x) a b)))))
 
   ;; Non-acyclic f64-vec store helper for cold polymorphic loops (avoids pwf fallback & Wasm32 clone bloat).
   (def- ten-f64v-set ((dst !f64-vec) (i i64) (v f64) (tag str)) -> !f64-vec
@@ -1509,11 +1509,9 @@
       ((fx>= b nb) dst)
       ((fx>= j0 n)
        (if (fx= (fxand m 1) 1)
-         (let* ((last (fx- m 1)) (ar (fx+ ab (fx* last k))) (doff (fx* (fx+ (fx* b m) last) n))
-                ((acc0 !f64-vec) (matmul-zero-acc acc 0 n))
-                ((acc1 !f64-vec) (matmul-row-k-loop apv bpv ar bb k n acc0))
-                ((d1 !f32-vec) (if bf16-p (matmul-store-bf16-only acc1 0 doff 0 n dst)
-                                 (matmul-store-f32-only acc1 0 doff 0 n dst)))
+         (let* ((last (fx- m 1)) (doff (fx* (fx+ (fx* b m) last) n))
+                ((acc1 !f64-vec) (matmul-row-k-loop apv bpv (fx+ ab (fx* last k)) bb k n (matmul-zero-acc acc 0 n)))
+                ((d1 !f32-vec) (if bf16-p (matmul-store-bf16-only acc1 0 doff 0 n dst) (matmul-store-f32-only acc1 0 doff 0 n dst)))
                 (b1 (fx+ b 1)))
            (if (fx>= b1 nb) d1
              (matmul-batch-f32-loop apv bpv bsh-rev ast-rev bst-rev bf16-p b1 nb 0 0 m
@@ -1526,14 +1524,12 @@
                                     (linear-to-offset-loop b1 bsh-rev bst-rev 0) k n acc dst)))))
       ((fx<= (fx+ i 2) m)
        (let* ((rem (fx- n j0)) (tc (if (fx> rem 64) 64 rem))
-              (a0 (fx+ ab (fx* i k))) (c0 (fx* (fx+ (fx* b m) i) n))
+              (a0 (fx+ ab (fx* i k))) (c0 (fx+ (fx* (fx+ (fx* b m) i) n) j0))
               ((acc0 !f64-vec) (matmul-zero-acc (matmul-zero-acc acc 0 tc) 64 (fx+ 64 tc)))
               ((acc1 !f64-vec) (matmul-r2-k-loop apv bpv a0 (fx+ a0 k) (fx+ bb j0) k n tc acc0))
               ((d1 !f32-vec) (if bf16-p
-                               (matmul-store-bf16-only acc1 64 (fx+ (fx+ c0 n) j0) 0 tc
-                                                       (matmul-store-bf16-only acc1 0 (fx+ c0 j0) 0 tc dst))
-                               (matmul-store-f32-only acc1 64 (fx+ (fx+ c0 n) j0) 0 tc
-                                                      (matmul-store-f32-only acc1 0 (fx+ c0 j0) 0 tc dst)))))
+                               (matmul-store-bf16-only acc1 64 (fx+ c0 n) 0 tc (matmul-store-bf16-only acc1 0 c0 0 tc dst))
+                               (matmul-store-f32-only acc1 64 (fx+ c0 n) 0 tc (matmul-store-f32-only acc1 0 c0 0 tc dst)))))
          (matmul-batch-f32-loop apv bpv bsh-rev ast-rev bst-rev bf16-p b nb j0 (fx+ i 2) m ab bb k n acc1 d1)))
       (t (matmul-batch-f32-loop apv bpv bsh-rev ast-rev bst-rev bf16-p b nb (fx+ j0 64) 0 m ab bb k n acc dst))))
 
