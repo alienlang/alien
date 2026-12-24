@@ -2141,7 +2141,10 @@
                (mf (if (numberp mfo) mfo -1)))
           (if (not (and (fx= (nth 0 rt) 0) (fx> mf 0)))
             (error (cat "thp_large_nursery time probe failed: mf=" (str mf))) t)
-          (if (and (fx>= fb0 0) (fx= fb0 fb1) (fx>= mf 2500))
+          ;; With active 2 MiB THP (0 fallbacks), irreducible 4 KiB faults are ~4,055:
+          ;; 10x 1 MiB LOS (2,570) + 1.5 MiB LOS (385) + unaligned 4 MiB LOS (513) + 2 MiB nursery skip (512) + ~75 THP/rt
+          ;; vs ~24,749 without THP; < 6000 catches losing THP on any of the 16 MiB LOS, 64 MiB old-gen, or nursery.
+          (if (and (fx>= fb0 0) (fx= fb0 fb1) (fx>= mf 6000))
             (error (cat "thp_large_nursery ru_minflt too high with 0 kernel THP fallbacks: " (str mf))) t)
           (print (cat "PASS thp_large_nursery (x64 -O1/-O2/GC64K, aarch64, MADV_HUGEPAGE, active THP ru_minflt="
                       (str mf) " fb_delta=" (str (if (fx>= fb0 0) (fx- fb1 fb0) -1)) ")")))

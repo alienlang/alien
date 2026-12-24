@@ -455,7 +455,7 @@
 (def- xa-air-rt-core-vec-io-part-4 ()
   '(
     (routine "rt_b_error_str" ((msg val)) -> () (attrs noguard noreturn)
-      (impl (static (progn)) (wasm32 (progn)) (freestanding (progn))
+      (impl (wasm32 (progn)) (freestanding (progn))
         (portable (store i64 (i64->ptr (+ (tc-load base) 73984)) 0 0)))
       (if (!= (and (val->i64 msg) 7) 2) (set! msg (data "rt_d_msg_error")))
       (if (or (!= (tc-load sandbox) 0) (!= (load i64 (i64->ptr (+ (tc-load base) 63392)) 0) 0))
