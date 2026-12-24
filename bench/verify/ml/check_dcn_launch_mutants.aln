@@ -1,0 +1,247 @@
+#!/usr/bin/env alien-run
+;;; DCN claim-level fault gate. Run from the checkout root, optionally --lean PATH.
+;;; Only mutate scratch files. Reuse run_verify's exact extraction path, including
+;;; macro expansion, qualified roots, dependency closure and the typed prelude.
+;;; For bridges we pair the clean AVal side with the faulty native namespace:
+;;; changing both sides together would test agreement of two identical mistakes.
+(import sh :as sh)
+(import str :as s)
+
+;; Drop both alignment conjuncts: unlike a single-axis fault this reaches B=1, D=7.
+(def- alignment () -> str "(fx= (fxmod n 8) 0) (fx= (fxmod k 8) 0)")
+
+;; Each row: source, exact substitution, first affected claim, concrete applications.
+;; The theorem signatures (including all preconditions) come from the unchanged file.
+(def- cases () -> (list (tuple str str str str (list str)))
+  (let ((u "cuda_attn_util") (g "cuda_dcn_tc_gemm") (y "cuda_dcn_tc_dyn"))
+    (list
+      (vec u "(def ceil-div ((a i64) (b i64)) -> i64\n    (fx/ (fx+ a (fx- b 1)) b)"
+        "(def ceil-div ((a i64) (b i64)) -> i64\n    (fx/ a b)" "tiles_exact"
+        (list "tiles_exact 17 16" "tiles_cover 17 16" "tiles_minimal 17 16 1" "tiles_bridge 17 16"))
+      (vec g "(au/ceil-div n 16)" "(fx/ n 16)" "columns_exact"
+        (list "columns_exact 17" "columns_span 17" "column_owner 17 16" "fallback_lane 17 16 15" "columns_bridge 17"))
+      (vec g "(au/ceil-div n 16)" "n" "columns_exact"
+        (list "column_guard 2 1" "columns_append 1 1" "columns_growth 1 16"))
+      (vec g "(au/ceil-div m 16)" "(fx/ m 16)" "rows_exact"
+        (list "rows_exact 17" "row_passes 17" "rows_bridge 17"))
+      (vec g "((fx> g 65535) 65535)" "((fx> g 65535) 0)" "rows_exact"
+        (list "row_cap 1048561" "row_saturation 1048560 1" "row_stride_safe 1048561 0" "row_assignment 1048561 16"))
+      (vec g "(au/ceil-div (fx/ n 2) 256)" "(fx/ n 512)" "prep_x_exact"
+        (list "prep_x_exact 2" "prep_span 2" "prep_range 2" "prep_pair_owner 2 1" "prep_vec_savings 2"
+              "prep_strip_packing 2" "prep_x_bridge 2"))
+      (vec g "(au/ceil-div n 256)" "(au/ceil-div n 512)" "prep_x_exact"
+        (list "prep_scalar_tail 257" "prep_growth 1 1"))
+      (vec g "(if (fx> g 64) 64 g)" "(if (fx> g 64) 1 g)" "prep_y_exact"
+        (list "prep_y_exact 8193" "prep_row_cap 8193" "prep_row_growth 8192 1" "prep_row_packing 8193"
+              "prep_row_load 16777217" "prep_y_bridge 8193"))
+      (vec g "(if (fx> g 64) 64 g)" "g" "prep_y_exact"
+        (list "prep_row_passes 8193" "prep_row_owner 8320 8319" "prep_grid_bound 8320 1073741823"))
+      (vec u "(fx/ 1073741823 b)" "(fx/ 2147483647 b)" "index_iff"
+        (list "index_iff 536870912 2" "index_address 536870913 2 536870912 0" "fast_shape_limit 134217728 8"
+              "index_bridge 536870912 2"))
+      (vec u "(fx> a 0) (fx> b 0)" "(fx> a 1) (fx> b 0)" "index_iff"
+        (list "index_symmetric 1 2" "index_downward 2 2 1 1"))
+      (vec g "(fx= (fxmod n 8) 0)" "t" "fast_iff"
+        (list "fast_iff 1 7 8" "fast_transpose 1 7 8" "fast_bridge 1 7 8"))
+      (vec g (alignment) "t" "fast_iff" (list "fast_cross_layer 1 7"))
+      (vec g "(fx> m 0) (fx> n 0)" "(fx> m 1) (fx> n 0)" "fast_iff" (list "fast_shrink_batch 2 8 8 1"))
+      (vec g "(au/ceil-div n 128)" "(fx/ n 128)" "grid_exact"
+        (list "grid_exact 129 8" "grid_launchable 129 8" "grid_capacity 129 8" "grid_batch_step 1 8"
+              "grid_fallback_relation 129 8" "grid_prep_relation 129 8" "grid_bridge 129 8"))
+      (vec y (alignment) "t" "dyn_dispatch" (list "dyn_dispatch 1 7" "dyn_fast_bridge 1 7 7"))
+      (vec y "(au/ceil-div n 128)" "(fx/ n 128)" "dyn_grid_capacity"
+        (list "dyn_grid_capacity 129 8" "dyn_grid_bridge 129 8"))
+      (vec y "(def dcn-tc-dyn-block () -> i64 128)" "(def dcn-tc-dyn-block () -> i64 64)"
+        "dyn_warps" (list "dyn_warps 64"))
+      (vec y "(def dcn-tc-dyn-smem-bytes () -> i64 65536)" "(def dcn-tc-dyn-smem-bytes () -> i64 32768)"
+        "dyn_stage" (list "dyn_stage 32768"))
+      (vec y "(def dcn-tc-dyn-general-block () -> i64 256)" "(def dcn-tc-dyn-general-block () -> i64 128)"
+        "dyn_fallback_lane" (list "dyn_fallback_lane 16 15 15"))
+      (vec y "(au/ceil-div n 16)" "(fx/ n 16)" "dyn_fallback_lane"
+        (list "dyn_strip_packing 257" "dyn_columns_bridge 17"))
+      (vec y "(au/ceil-div m 16)" "(fx/ m 16)" "dyn_row_passes" (list "dyn_row_passes 17" "dyn_rows_bridge 17"))
+      (vec y "((fx= (fxmod n 8) 0) 8)" "((fx= (fxmod n 8) 0) 2)" "dyn_width_exact"
+        (list "dyn_width_exact 8" "dyn_width_bridge 8"))
+      (vec y "(au/ceil-div (fx/ n (bwd-prep-vec-width n)) 256)" "(au/ceil-div (fx/ n (bwd-prep-vec-width n)) 512)"
+        "dyn_prep_x" (list "dyn_prep_x 257" "dyn_vector_owner 257 256" "dyn_x_bridge 257"))
+      (vec y "(au/ceil-div m 32)" "(au/ceil-div m 128)" "dyn_prep_y"
+        (list "dyn_prep_y 33" "dyn_row_partition 33" "dyn_y_bridge 33")))))
+
+;; Fail closed on a missed or ambiguous anchor, including a declaration format change.
+(def- change ((src str) (old str) (new str)) -> str !try
+  (if (fx= (len (s/split-str src old)) 2) (s/replace-all src old new) (error (cat "non-unique anchor: " old))))
+
+;; Compile the same plan probe against either the live checkout or scratch modules.
+;; Require the expected first mismatch, never a compiler or runtime error.
+(def- plans! ((root str) (expected str)) -> bool (!io !fs-ro !exec !try)
+  (let* ((probe "bench/verify/ml/check_dcn_launch_plans.aln")
+         (r (sh/exec-cmd (list "build/alien-run" "--lib-dir" (cat root "/lib") (cat root "/" probe)) ""))
+         (msg (s/trim (at r 1))) (clean (equal expected "")))
+    (if (and (fx= (at r 0) (if clean 0 1)) (equal (at r 2) "")
+             (equal msg (if clean "[PASS] DCN plans: 17 training plans, 54 launches" (cat "[MISMATCH] " expected))))
+      (progn (print (if clean msg (cat "[KILLED] plan " expected))) t)
+      (error (cat "unexpected plan result: " msg (at r 2))))))
+
+;; Eight faults outside the scalar slice exercise forward, prep and dX wiring.
+(def- wiring! ((dir str) (module str) (old str) (new str) (expected str)) -> bool (!io !fs !exec !try)
+  (let* ((src (cat "lib/ml/cuda_dcn_tc_" module ".aln")) (path (cat dir "/" src)) (original (read-file src)))
+    (write-file path (change original old new))
+    (plans! dir expected)
+    (write-file path original) t))
+
+;; Test the actual serialized records before trusting any mutation result.
+(def- check-wiring! ((dir str)) -> bool (!io !fs !exec !try)
+  (and (plans! "." "") (plans! dir "")
+       (wiring! dir "gemm" "(if fast 128 256) args" "(if fast 128 128) args" "static 1x7")
+       (wiring! dir "gemm" "(if fast 1 (dcn-tc-general-grid-y b)) (if fast 128 256) dx-args"
+         "1 (if fast 128 256) dx-args" "static 17x17")
+       (wiring! dir "dyn" "(if (or wide fast) 1 (dcn-tc-dyn-general-grid-y b)) bx" "1 bx" "dynamic 17x17")
+       (wiring! dir "dyn" "(if fast (dcn-tc-dyn-block) (dcn-tc-dyn-general-block))" "256" "dynamic 64x64")
+       (wiring! dir "gemm" "kname (if fast (dcn-tc-grid-x b d)" "kname (if fast (dcn-tc-grid-x d d)" "static 257x136")
+       (wiring! dir "dyn" "kdx (if fast (dcn-tc-dyn-grid-x b d)" "kdx (if fast (dcn-tc-dyn-grid-x b b)" "dynamic 257x136")
+       (wiring! dir "dyn" "(_cu/u32a b) (_cu/u32a d))))\n             (p5"
+         "(_cu/u32a 0) (_cu/u32a b) (_cu/u32a d))))\n             (p5" "dynamic 1x7")
+       (wiring! dir "dyn" "(dcn-tc-dyn-bwd-prep-grid-x d)"
+         "(let ((x (dcn-tc-dyn-bwd-prep-grid-x d))) (if (fx> x 64) 64 x))" "dynamic 17x16385")
+       (plans! dir "")))
+
+;; Compile isolated modules; neither a warning nor a timeout is evidence of a kill.
+(def- compile! ((lean str) (dir str) (name str) (src str)) -> bool (!fs !exec !try)
+  (let* ((path (cat dir "/" name)) (_w (write-file (cat path ".lean") src))
+         (r (sh/exec-timeout 300 (list (cons "LEAN_PATH" dir))
+              (list lean "-j1" "-DwarningAsError=true" (cat "--root=" dir) "-o" (cat path ".olean") (cat path ".lean")) "")))
+    (if (and (fx= (at r 0) 0) (equal (at r 1) "") (equal (at r 2) "")) t
+      (error (cat name ": " (at r 1) (at r 2))))))
+
+;; Return the exact quantified type and whether the bridge needs a model instance.
+;; Alpha-rename unused proof binders for the linter in the standalone forall.
+(def- signature ((proof str) (name str)) -> (tuple str str) !try
+  (let* ((tag (cat "\ntheorem " name " ")) (parts (s/split-str proof tag))
+         (body (if (fx= (len parts) 2) (nth 1 parts) (error (cat "missing or ambiguous claim: " name))))
+         (head (car (s/split-str body " := by"))) (pair (s/split-str head " :\n"))
+         (inst (if (s/starts-with head "[AValModel] ") "[AValModel] " "")))
+    (if (fx= (len pair) 2)
+      (vec inst (cat "forall " (s/replace-all (sub (car pair) (len inst) (len (car pair))) "(h" "(_h") ",\n" (nth 1 pair)))
+      (error (cat "expected a single statement delimiter: " name)))))
+
+;; Clean: Lean checks each type against the real declaration. Mutant: the exact
+;; same proposition implies False, witnessed by its concrete arguments. Reverting
+;; the specialized implication makes decide check the hypotheses as well.
+(def- probes ((proof str) (apps (list str)) (mode str) (acc str)) -> str !try
+  (if (null apps) acc
+    (let* ((app (car apps)) (name (car (s/split-ws app))) (sig (signature proof name))
+           (inst (at sig 0)) (ty (at sig 1)) (bridge (not (equal inst "")))
+           (p (cond
+                ((equal mode "clean") (cat "example " inst ": " ty " := DcnLaunchProofs." name "\n"))
+                ((not (eq bridge (equal mode "bridge"))) "")
+                (t (cat "-- " app "\nexample " inst "(h : " ty ") : False := by\n  specialize h"
+                        (sub app (len name) (len app)) "\n  revert h\n  try unfold alienInFix61I64\n  try unfold alienInFix61\n  decide +kernel\n")))))
+      (probes proof (cdr apps) mode (cat acc p)))))
+
+;; Require distinct, Lean-resolved names and the canonical gate's full count.
+(def- applications ((ms (list (tuple str str str str (list str))))) -> (list str)
+  (if (null ms) nil (append (at (car ms) 4) (applications (cdr ms)))))
+
+;; Reject repeated names even if their concrete input lists differ.
+(def- unique-p ((apps (list str)) (seen (map str bool))) -> bool
+  (if (null apps) t
+    (let ((n (car (s/split-ws (car apps)))))
+      (and (not (has seen n)) (unique-p (cdr apps) (put seen n t))))))
+
+;; The extraction runner finds this minimal checkout by its regular verif_targets
+;; file. No source or olean in the working checkout is ever mutated.
+(def- extract ((runner str) (dir str)) -> str (!fs-ro !exec !try)
+  (let ((r (sh/exec-in-dir dir (list (cons "ALIEN_TRUSTED_BIN_DIR" (sh/abs-path "build")))
+             (list runner "--emit-crypto-extraction" "DcnLaunchExtracted") "")))
+    (if (and (fx= (at r 0) 0) (s/contains (at r 1) "namespace AlienNative")) (at r 1)
+      (error (cat "DCN extraction failed: " (at r 1) (at r 2))))))
+
+;; A clean module must also replay after the last fault.
+(def- replay! ((runner str) (dir str) (lean str) (proof str) (clean str)) -> bool (!fs !exec !try)
+  (if (not (equal (extract runner dir) clean)) (error "DCN extraction drift")
+    (and (compile! lean dir "DcnLaunchExtracted" clean) (compile! lean dir "DcnLaunchProofs" proof))))
+
+;; Compile the fresh mutant and the checked refutations. A bridge divergence
+;; takes the complete native section from that same fresh extraction.
+(def- refute! ((dir str) (lean str) (pre str) (ext str) (body str)) -> bool (!fs !exec !try)
+  (or (equal body "") (and (compile! lean dir "DcnLaunchExtracted" ext) (compile! lean dir "Refute" (cat pre body)))))
+
+;; The unchanged proofs must also fail inside the indicated declaration, not
+;; merely somewhere in the module. Only accept an ordinary Lean error exit.
+(def- fails-at-p ((dir str) (lean str) (proof str) (name str)) -> bool (!fs-ro !exec !try)
+  (let* ((path (cat dir "/DcnLaunchProofs.lean"))
+         (r (sh/exec-timeout 300 (list (cons "LEAN_PATH" dir)) (list lean "-j1" "-DwarningAsError=true" (cat "--root=" dir) path) ""))
+         (out (s/split-str (cat (at r 1) (at r 2)) "DcnLaunchProofs.lean:"))
+         (line (if (null (cdr out)) nil (s/parse-pos-int (car (s/split-str (nth 1 out) ":")))))
+         (i (string-find proof (cat "\ntheorem " name " ") 0)) (j (string-find proof "\n\n" (fx+ i 1))))
+    (and (fx= (at r 0) 1) (not (null line)) (fx>= i 0) (fx> j i)
+         (fx> line (len (s/split-lines (sub proof 0 i)))) (fx<= line (len (s/split-lines (sub proof 0 j)))))))
+
+;; For each automatically bridged constant, negate the exact generated statement
+;; in the mixed module. The unmodified generated theorem is checked in both the
+;; clean and the uniformly mutated extraction before this divergence test.
+(def- auto-bridge! ((lean str) (dir str) (mixed str) (name str)) -> bool (!fs !exec !try)
+  (let* ((tag (cat "theorem ml_cuda_dcn_tc_dyn_dcn_tc_dyn_" name "_aval_bridge :"))
+         (decl (car (s/split-str (nth 1 (s/split-str mixed tag)) "\n\n")))
+         (claim (car (s/split-str decl " := by"))))
+    (compile! lean dir "AutoRefute" (change mixed (cat tag decl) (cat "example : Not (" claim ") := by decide +kernel")))))
+
+;; Run serially, sharing the three immutable prelude oleans across all cases.
+(def- faults! ((runner str) (dir str) (lean str) (proof str) (pre str) (clean str)
+               (ms (list (tuple str str str str (list str))))) -> bool (!io !fs !exec !try)
+  (if (null ms) (replay! runner dir lean proof clean)
+    (let* ((m (car ms)) (src (cat "lib/ml/" (at m 0) ".aln")) (path (cat dir "/" src)) (original (read-file src))
+           (_w (write-file path (change original (at m 1) (at m 2)))) (ext (extract runner dir))
+           (_live (if (equal (at m 1) (alignment)) (plans! dir (if (equal (at m 0) "cuda_dcn_tc_gemm") "static 1x7" "dynamic 1x7")) t))
+           (_r (write-file path original))
+           (tag "namespace AlienNative") (mixed (cat (car (s/split-str clean tag)) tag (nth 1 (s/split-str ext tag))))
+           (apps (at m 4)) (target (at m 3)))
+      (if (and (not (equal ext clean)) (refute! dir lean pre ext (probes proof apps "fault" ""))
+               (fails-at-p dir lean proof target)
+               (cond
+                 ((equal target "dyn_warps") (auto-bridge! lean dir mixed "block"))
+                 ((equal target "dyn_stage") (auto-bridge! lean dir mixed "smem_bytes"))
+                 ((s/starts-with (at m 1) "(def dcn-tc-dyn-general-block ") (auto-bridge! lean dir mixed "general_block"))
+                 (t (refute! dir lean pre mixed (probes proof apps "bridge" "")))))
+        (progn (print (cat "[KILLED] " target ": " (string-join apps "; "))) (faults! runner dir lean proof pre clean (cdr ms)))
+        (error (cat "not killed in " target))))))
+
+;; Seed regular files only, never links back into the checkout.
+(def- copy-files! ((dir str) (files (list str))) -> bool (!fs !try)
+  (if (null files) t
+    (progn (write-file (cat dir "/" (car files)) (read-file (car files))) (copy-files! dir (cdr files)))))
+
+;; Build one fresh registry runner, audit the proof census and seed the scratch tree.
+(def- run! ((dir str) (lean str)) -> i64 (!io !fs !exec !try)
+  (let* ((p "bench/verify/ml/DcnLaunchProofs.lean") (proof (read-file p)) (apps (applications (cases)))
+         (r (sh/exec-cmd (list "build/alien-run" "--lib-dir" "lib" "--build-only" "bench/verify/run_verify.aln") ""))
+         (runner (s/trim (at r 1))) (scan (sh/exec-cmd (list runner "--scan-lean-file" p) ""))
+         (open-names "open AlienPrelude AlienTypedPrelude AlienSimp DcnLaunchExtracted\n")
+         (pre (cat "import DcnLaunchExtracted\nimport AlienSimp\n" open-names
+                   "namespace DcnLaunchProofs\n" (nth 1 (s/split-str (car (s/split-str proof "private theorem")) open-names))))
+         (clean (read-file "bench/verify/ml/DcnLaunchExtracted.lean")))
+    (if (not (and (fx= (at r 0) 0) (fx= (at scan 0) 0) (unique-p apps (map)) (fx= (len apps) 74)
+                  (equal (nth 2 (s/split-ws (at scan 1))) (str (len apps))))) (error "DCN claim coverage mismatch")
+      (progn
+        (sh/mkdir-p (cat dir "/lib/ml")) (sh/mkdir-p (cat dir "/bench/verify/ml"))
+        (copy-files! dir (list "lib/common_util.aln" "lib/str.aln" "lib/ml/cuda_attn_util.aln" "lib/ml/cuda_dcn_tc_gemm.aln"
+                               "lib/ml/cuda_dcn_tc_dyn.aln" "lib/ml/cuda_dcn_tc_bwd.aln" "lib/ml/cuda_dcn_tc_wide.aln"
+                               "lib/ml/cuda_dcn_tc_dw.aln" "bench/verify/ml/check_dcn_launch_plans.aln"
+                               "bench/verify/verif_targets.aln" "bench/verify/ml/dcn_launch_roots.txt" "bench/verify/ml/DcnLaunchExtracted.lean"))
+        (check-wiring! dir)
+        (compile! lean dir "AlienPrelude" (read-file "bench/verify/AlienPrelude.lean"))
+        (compile! lean dir "AlienTypedPrelude" (read-file "bench/verify/AlienTypedPrelude.lean"))
+        (compile! lean dir "AlienSimp" (read-file "bench/verify/AlienSimp.lean"))
+        (replay! runner dir lean proof clean)
+        (compile! lean dir "Claims" (cat "import DcnLaunchProofs\nopen DcnLaunchProofs\n" open-names (probes proof apps "clean" "")))
+        (faults! runner dir lean proof pre clean (cases))
+        (print (cat "[PASS] DCN launch: " (str (len (cases))) " production faults; " (str (len apps)) " checked claims + 3 generated bridges; 8 wiring faults; clean replay")) 0))))
+
+;; Honor the same Lean override as the other ML gates.
+(def xa-cli-main () -> i64 (!io !fs !exec !try)
+  (let* ((args (cdr (sys-argv)))
+         (lean (cond ((null args) (sh/find-lean))
+                     ((and (fx= (len args) 2) (equal (car args) "--lean") (sh/safe-exe-p (nth 1 args))) (nth 1 args))
+                     (t nil))))
+    (if (null lean) (error "DCN fault gate needs Lean (optional --lean PATH)")
+      (sh/with-temp-dir "dcn-faults" (lambda ((dir str)) -> i64 (run! dir lean))))))

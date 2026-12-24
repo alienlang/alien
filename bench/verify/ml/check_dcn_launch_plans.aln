@@ -1,0 +1,85 @@
+#!/usr/bin/env alien-run
+;;; Exercise the real host emitters without a CUDA device. The fault gate also
+;;; compiles this probe against isolated copies with call-site wiring faults.
+(import ml.cuda_dcn_tc_gemm :as g)
+(import ml.cuda_dcn_tc_dyn :as y)
+(import str :as s)
+
+;; Retain launch order across forward layers and reverse-order backward pairs.
+(def- launches ((lines (list str)) (acc (list str))) -> (list str)
+  (cond
+    ((null lines) (reverse acc))
+    ((s/starts-with (car lines) "KERNEL_LAUNCH ") (launches (cdr lines) (cons (car lines) acc)))
+    (t (launches (cdr lines) acc))))
+
+;; Ten header tokens (including argc) precede the buffer arguments. Prep takes B,D; GEMMs take B,D,D.
+(def- launch-p ((line str) (kid i64) (gx i64) (gy i64) (bx i64) (buffers i64) (b i64) (d i64) (prep bool) (smem bool)) -> bool
+  (let* ((tokens (s/split-ws line)) (i (fx+ 10 buffers)) (end (fx+ i (if prep 2 3))) (dim (cat "s:u32:" (str d))))
+    (and (s/starts-with line (cat "KERNEL_LAUNCH " (str kid) " " (str gx) " " (str gy) " 1 " (str bx) " 1 1 0 "))
+         (fx= (len tokens) (if smem (fx+ end 1) end)) (equal (nth 9 tokens) (str (fx- end 10)))
+         (equal (nth i tokens) (cat "s:u32:" (str b))) (equal (nth (fx+ i 1) tokens) dim)
+         (or prep (equal (nth (fx+ i 2) tokens) dim))
+         (or (not smem) (equal (nth end tokens) "smem=65536")))))
+
+;; Kernel IDs distinguish fast from general even when both grids have one CTA.
+(def- plan-p ((lines (list str)) (b i64) (d i64) (fast bool) (gx i64) (gy i64) (px i64) (py i64) (smem bool) (two bool)) -> bool
+  (let* ((ops (launches lines nil)) (bx (if fast 128 256)) (fwd (if fast 1 4)))
+    (and (fx= (len ops) (if two 6 3))
+         (launch-p (nth 0 ops) fwd gx gy bx 7 b d nil smem)
+         (or (not two)
+             (and (launch-p (nth 1 ops) fwd gx gy bx 7 b d nil smem)
+                  (launch-p (nth 2 ops) 2 px py 256 6 b d t nil)
+                  (launch-p (nth 3 ops) 6 gx gy bx 4 b d nil smem)))
+         (launch-p (nth (if two 4 1) ops) (if two 7 2) px py 256 6 b d t nil)
+         (launch-p (nth (if two 5 2) ops) (if fast 3 5) gx gy bx 5 b d nil smem))))
+
+;; Bind distinct inputs and loaded IDs, not mock launch records.
+(def- refs () -> (map str str) (map "x0" "i0" "d_out" "i1" "w.0" "i2" "b.0" "i3" "w.1" "i4" "b.1" "i5"))
+
+;; Static launch sizes are literals at the emit sites, not accessor calls.
+(def- static-p ((b i64) (d i64) (fast bool)) -> bool
+  (let* ((cfg (g/make-dcntccfg b d 1 'bf16 t t 'f32))
+         (kids (map (g/dcn-tc-fwd-train-name 'bf16 t 'f32) 1
+                    (g/dcn-tc-bwd-prep-name 'bf16 nil (fx= (fxmod d 2) 0)) 2
+                    (g/dcn-tc-bwd-dx-name 'bf16 nil t) 3
+                    (g/dcn-tc-general-fwd-name 'bf16 t 'f32 t) 4
+                    (g/dcn-tc-general-bwd-dx-name 'bf16 nil t) 5))
+         (ops (g/dcntcplan-lines (g/dcn-tc-plan-compile! cfg kids (refs)))))
+    (and (eq fast (g/dcn-tc-fast-p b d d))
+         (plan-p ops b d fast (if fast (g/dcn-tc-grid-x b d) (g/dcn-tc-general-grid-x d))
+           (if fast 1 (g/dcn-tc-general-grid-y b)) (g/dcn-tc-bwd-prep-grid-x d) (g/dcn-tc-bwd-prep-grid-y b) nil nil))))
+
+;; Use the deterministic dX entry point used by RecSys auto-lowering. Select
+;; shapes outside the separate wide and eight-warp paths; check the vector ID too.
+(def- dynamic-p ((b i64) (d i64) (fast bool) (width i64) (two bool)) -> bool
+  (let* ((cfg (y/make-dcntcdyncfg b d (if two 2 1) 'bf16 t t 'f32))
+         (kids (map (y/dcn-tc-dyn-fwd-train-name 'bf16 t 'f32) 1
+                    (y/dcn-tc-dyn-bwd-prep-name 'bf16 nil width) 2
+                    (y/dcn-tc-dyn-bwd-dx-name 'bf16 nil t) 3
+                    (y/dcn-tc-dyn-general-fwd-name 'bf16 t 'f32 t) 4
+                    (y/dcn-tc-dyn-general-bwd-dx-name 'bf16 nil t) 5
+                    (y/dcn-tc-dyn-bwd-dx-name 'bf16 nil nil) 6
+                    (y/dcn-tc-dyn-bwd-prep-name 'bf16 t width) 7))
+         (ops (y/dcntcdynplan-lines (y/dcn-tc-dyn-plan-compile-ex! cfg kids (refs) t))))
+    (and (eq fast (y/dcn-tc-dyn-fast-p b d d))
+         (fx= (if fast (y/dcn-tc-dyn-block) (y/dcn-tc-dyn-general-block)) (if fast 128 256))
+         (fx= (y/dcn-tc-dyn-smem-bytes) 65536)
+         (plan-p ops b d fast (if fast (y/dcn-tc-dyn-grid-x b d) (y/dcn-tc-dyn-general-grid-x d))
+           (if fast 1 (y/dcn-tc-dyn-general-grid-y b)) (y/dcn-tc-dyn-bwd-prep-grid-x d)
+           (y/dcn-tc-dyn-bwd-prep-grid-y b) fast two))))
+
+;; Pin dispatch independently of either helper, including the diagonal mutant.
+(def- check-shapes ((xs (list (tuple i64 i64 bool i64)))) -> i64 !io
+  (if (null xs)
+    (if (dynamic-p 257 136 t 8 t) (progn (print "[PASS] DCN plans: 17 training plans, 54 launches") 0)
+      (progn (print "[MISMATCH] dynamic 257x136 layers=2") 1))
+    (let* ((x (car xs)) (b (at x 0)) (d (at x 1)) (fast (at x 2)) (shape (cat (str b) "x" (str d))))
+      (cond
+        ((not (static-p b d fast)) (progn (print (cat "[MISMATCH] static " shape)) 1))
+        ((not (dynamic-p b d fast (at x 3) nil)) (progn (print (cat "[MISMATCH] dynamic " shape)) 1))
+        (t (check-shapes (cdr xs)))))))
+
+;; Unequal axes, clipped Y, multi-CTA fast grids, scalar and paired tails.
+(def xa-cli-main () -> i64 !io
+  (check-shapes (list (vec 1 7 nil 1) (vec 17 17 nil 1) (vec 100 13 nil 1) (vec 64 64 t 8)
+                      (vec 257 136 t 8) (vec 17 16385 nil 1) (vec 8193 514 nil 2) (vec 1048561 257 nil 1))))

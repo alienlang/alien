@@ -3624,6 +3624,9 @@
     (vec "MlMobilePlanContracts" 'extracted-typed "bench/verify/ml_mobile/MlMobilePlanContracts.lean" "lib/ml_mobile/verify_plan.aln" nil)
     (vec "RecSysServingKernelExtracted" 'extracted-typed "bench/verify/ml/RecSysServingKernelExtracted.lean"
          "lib/ml/recsys_serving_contracts.aln" nil)
+    (vec "DcnLaunchExtracted" 'extracted-typed "bench/verify/ml/DcnLaunchExtracted.lean"
+         "lib/ml/cuda_dcn_tc_gemm.aln,lib/ml/cuda_dcn_tc_dyn.aln"
+         "@manifest-slice-modules:bench/verify/ml/dcn_launch_roots.txt")
     (vec "OcpMxfpCdna4Extracted" 'extracted-typed "bench/verify/ml/OcpMxfpCdna4Extracted.lean"
          "lib/ml/ocp_mxfp_cdna4_contracts.aln" nil)
     (vec "AlienTypedPrelude" 'support-lib "bench/verify/AlienTypedPrelude.lean" nil nil)
@@ -11546,6 +11549,13 @@
          ((null (member "RecSysServingKernelExtracted" imps))
           (cons 'err (cat label ": missing mandatory 'import RecSysServingKernelExtracted'")))
          (t (cons 'ok nil)))))
+    ((equal label "DcnLaunchProofs.lean")
+     (let* ((imps (rv-lean-file-imports raw))
+            (bad (rv-first-disallowed-import imps (list "Init" "AlienPrelude" "AlienTypedPrelude" "AlienSimp" "DcnLaunchExtracted"))))
+       (cond
+         ((not (null bad)) (cons 'err (cat label ": forbidden DCN launch import '" bad "'")))
+         ((null (member "DcnLaunchExtracted" imps)) (cons 'err (cat label ": missing mandatory 'import DcnLaunchExtracted'")))
+         (t (cons 'ok nil)))))
     ((equal label "OcpMxfpCdna4Proofs.lean")
      (let* ((imps (rv-lean-file-imports raw))
             (bad (rv-first-disallowed-import imps (list "Init" "AlienPrelude" "AlienTypedPrelude" "AlienSimp" "OcpMxfpCdna4Extracted"))))
@@ -14157,14 +14167,38 @@
                     (s/join-nonempty (at r 1) "\n") ")\n")))
         (rv-slice-find-mod (cdr forms) roots)))))
 
+;; A multi-module slice keeps the original import aliases and module boundaries.
+;; Empty dependency modules carry no logic. Only exact, qualified manifest roots
+;; survive expansion; alien-lean must resolve every call from those definitions.
+(def- rv-slice-imports (body acc)
+  (cond
+    ((null body) (s/join-nonempty (reverse acc) " "))
+    ((and (pairp (car body)) (eq (car (car body)) 'import))
+     (rv-slice-imports (cdr body) (cons (format-sexp (car body)) acc)))
+    (t (rv-slice-imports (cdr body) acc))))
+
+;; Retain every expanded module so that the extractor resolves qualified calls.
+(def- rv-slice-modules (forms roots count acc)
+  (if (null forms)
+    (vec count (string-join (reverse acc) ""))
+    (let ((f (car forms)))
+      (if (not (and (pairp f) (eq (car f) 'module) (pairp (cdr f))))
+        (if (and (pairp f) (eq (car f) 'import)) (rv-slice-modules (cdr forms) roots count acc) nil)
+        (let* ((name (str (car (cdr f)))) (body (cdr (cdr f)))
+               (r (rv-slice-mod-defs name body roots nil nil))
+               (src (cat "(module " name " " (rv-slice-imports body nil) " (export "
+                         (s/join-nonempty (at r 2) " ") ")\n" (s/join-nonempty (at r 1) "\n") ")\n")))
+          (rv-slice-modules (cdr forms) roots (fx+ count (at r 0)) (cons src acc)))))))
+
 ;; Slice only manifest root defs from expanded module source so unmodelled sibling float defs do not block alien-lean.
-(def- rv-slice-expanded-file (expanded roots-csv out-path mod) (!fs !try)
+(def- rv-slice-expanded-file (expanded roots-csv out-path mod modules-p) (!fs !try)
   (let ((rd (rv-read-nonlink-file expanded)))
     (if (not (car rd))
       (cons 'err (cat mod ": cannot read expanded source: " (cdr rd)))
       (let* ((roots (s/split-str roots-csv ","))
              (forms (parse-lisp (cdr rd)))
-             (res (rv-slice-find-mod forms roots)))
+             (res (if modules-p (rv-slice-modules forms roots 0 nil)
+                    (rv-slice-find-mod forms roots))))
         (cond
           ((null res) (cons 'err (cat mod ": no (module ...) form in expanded source")))
           ((not (fx= (at res 0) (length roots)))
@@ -14254,9 +14288,10 @@
              (if (not (fx= (at r1 0) 0))
                (cons 'err (cat mod ": alien --expand-macros failed on " (at entry 3) ": " (at r1 1) (at r1 2)))
                (let* ((roots-raw (at entry 4))
-                      (slice-p (and (stringp roots-raw) (s/starts-with roots-raw "@manifest-slice:")))
+                      (modules-p (and (stringp roots-raw) (s/starts-with roots-raw "@manifest-slice-modules:")))
+                      (slice-p (or modules-p (and (stringp roots-raw) (s/starts-with roots-raw "@manifest-slice:"))))
                       (roots-r (cond
-                                 (slice-p (rv-resolve-manifest-roots root (sub roots-raw 16 (len roots-raw)) mod))
+                                 (slice-p (rv-resolve-manifest-roots root (sub roots-raw (fx+ (string-find roots-raw ":" 0) 1) (len roots-raw)) mod))
                                  ((and (stringp roots-raw) (s/starts-with roots-raw "@manifest:"))
                                   (rv-resolve-manifest-roots root (sub roots-raw 10 (len roots-raw)) mod))
                                  (t (cons 'ok roots-raw)))))
@@ -14265,7 +14300,7 @@
                    (let* ((roots-s (cdr roots-r))
                           (in-r (if slice-p
                                   (rv-slice-expanded-file expanded roots-s
-                                    (sh/path-join work-dir (cat mod ".roots.aln")) mod)
+                                    (sh/path-join work-dir (cat mod ".roots.aln")) mod modules-p)
                                   (cons 'ok expanded))))
                      (if (not (eq (car in-r) 'ok))
                        in-r
