@@ -874,17 +874,16 @@
   (def st-pack-i32-list ((xs (list i64))) -> str
     (_cu/i32-bytes xs nil))
 
-  ;; Unpacks little-endian signed 32-bit integers from raw string.
-  (def- unpack-i32-loop ((raw str) (i i64) (n i64) (acc (list i64))) -> (list i64)
-    (if (fx>= i n)
-      (reverse acc)
-      (let* ((u (bytes-u32-at raw (fx* i 4)))
-             (v (if (fx>= u 2147483648) (fx- u 4294967296) u)))
-        (unpack-i32-loop raw (fx+ i 1) n (cons v acc)))))
+  ;; Read aligned words backwards so each decoded element needs just one list cell.
+  ;; @opt-hot
+  (def- unpack-i32-loop ((raw str) (end i64) (acc (list i64))) -> (list i64)
+    (if (fx= end 0) acc
+      (let* ((off (fx- end 4)) (u (bytes-u32-at raw off)))
+        (unpack-i32-loop raw off (cons (if (fx>= u 2147483648) (fx- u 4294967296) u) acc)))))
 
   ;; Unpacks a zero-copy I32 tensor slice into (ok . (list i64)) or (err . msg).
   (def st-unpack-i32-list ((sl slice)) -> (pair sym any)
     (let ((nb (len sl)))
       (if (not (fx= (fxmod nb 4) 0))
         (cons 'err "st-unpack-i32-list: byte length is not a multiple of 4")
-        (cons 'ok (unpack-i32-loop (slice-to-string sl) 0 (fx/ nb 4) nil))))))
+        (cons 'ok (unpack-i32-loop (slice-to-string sl) nb nil))))))

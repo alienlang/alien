@@ -20,9 +20,11 @@
           pa-context-lens-next)
   (import internal_util :as _iu)
 
+  ;; Positive request identifier for the V1 protocol.
   (def- next-id () -> i64 !io
     (fx+ 1 (fxmod (fxand (sys-time-ns) 1073741823) 999999999)))
 
+  ;; Match the response identifier before exposing its payload.
   (def- rpc! ((sess rt/RtSession) (cmd str)) -> (pair sym any) (!io !net !try)
     (let* ((rid (str (next-id)))
            (rr (rt/rt-raw-rpc sess (cat "V1 " rid " " cmd))))
@@ -40,9 +42,11 @@
                  (cons 'ok payload))))
             (t (cons 'err resp)))))))
 
+  ;; Preserve invalid fields as nil for plan validation.
   (def- parse-ints ((toks (list str))) -> (list any)
     (if (null toks) nil (cons (s/parse-int-strict (car toks)) (parse-ints (cdr toks)))))
 
+  ;; Detect a failed field conversion.
   (def- any-null ((xs (list any))) -> bool
     (cond ((null xs) nil) ((null (car xs)) t) (t (any-null (cdr xs)))))
 
@@ -121,16 +125,22 @@
   (def pa-bm-free-count ((free (list i64))) -> i64
     (length free))
 
-  (def- take-go ((free (list i64)) (n i64) (acc (list i64))) -> (pair (list i64) (list i64))
-    (if (fx<= n 0) (cons (reverse acc) free) (take-go (cdr free) (fx- n 1) (cons (car free) acc))))
+  ;; Probe at most n pairs before copying. Return the available count on exhaustion (like length,
+  ;; stop at any non-pair), otherwise the split pair with the original list guard on the suffix.
+  ;; @opt-hot
+  (def- take-go ((free (list i64)) (n i64) (probe any) (have i64) (acc (list i64))) -> any
+    (cond ((fx< have n) (if (pairp probe) (take-go free n (cdr probe) (fx+ have 1) nil) have))
+          ;; An exact fit can return the whole immutable pool without a second walk.
+          ((null probe) (cons free nil))
+          ((fx= n 0) (cons (reverse acc) free))
+          (t (take-go (cdr free) (fx- n 1) probe have (cons (car free) acc)))))
 
   ;; Takes n blocks: (ok . (taken . rest-free)), or (err . msg) when n < 0 or the pool is exhausted.
   (def pa-bm-alloc ((free (list i64)) (n i64)) -> (pair sym any)
-    (cond
-      ((fx< n 0) (cons 'err (cat "pa-bm-alloc: block count must be non-negative, got " (str n))))
-      ((fx> n (length free))
-       (cons 'err (cat "paged KV pool exhausted: need " (str n) " blocks, " (str (length free)) " free")))
-      (t (cons 'ok (take-go free n nil)))))
+    (if (fx< n 0) (cons 'err (cat "pa-bm-alloc: block count must be non-negative, got " (str n)))
+      (let ((r (take-go free n free 0 nil)))
+        (if (pairp r) (cons 'ok r)
+          (cons 'err (cat "paged KV pool exhausted: need " (str n) " blocks, " (str r) " free"))))))
 
   ;; Returns a finished sequence's blocks to the free list.
   (def pa-bm-release ((free (list i64)) (blocks (list i64))) -> (list i64)
@@ -172,14 +182,17 @@
           (t (let ((j (fxmod p bs)))
                (pa-slots-go (if (fx= j (fx- bs 1)) (cdr bl) bl) (fx+ p 1) n bs (cons (fx+ (fx* (car bl) bs) j) acc))))))
 
+  ;; Pad the row with physical block zero.
   (def- pad-go ((xs (list i64)) (n i64) (acc (list i64))) -> (list i64)
     (cond ((fx<= n 0) (reverse acc))
           ((null xs) (pad-go nil (fx- n 1) (cons 0 acc)))
           (t (pad-go (cdr xs) (fx- n 1) (cons (car xs) acc)))))
 
+  ;; Reject oversized rows before allocating the table.
   (def- too-long ((seqs (list (list i64))) (max-blocks i64)) -> bool
     (cond ((null seqs) nil) ((fx> (length (car seqs)) max-blocks) t) (t (too-long (cdr seqs) max-blocks))))
 
+  ;; Flatten validated rows in batch order.
   (def- table-go ((seqs (list (list i64))) (max-blocks i64)) -> (list i64)
     (if (null seqs) nil (append (pad-go (car seqs) max-blocks nil) (table-go (cdr seqs) max-blocks))))
 

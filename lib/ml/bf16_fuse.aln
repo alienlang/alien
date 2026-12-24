@@ -36,9 +36,8 @@
   ;; Symbol and 16-bit conversion AST builders
   ;; ---------------------------------------------------------------------------
 
-  ;; Builds a symbol from string parts.
-  (def- ksym ((parts (list str))) -> sym
-    (sym (string-join parts "")))
+  ;; Keep the stride parameter and its references identical without a temporary list.
+  (def- stride-sym ((j i64) (k i64)) -> sym (sym (cat "s" (str j) "_" (str k))))
 
   ;; Builds an indexed variable symbol with an optional lane suffix ("" or "_0" / "_1").
   (def- kvar-lane ((pfx str) (n any) (sfx str)) -> sym
@@ -74,37 +73,32 @@
 
   ;; Builds (l<j> (slice dt global)) leaf params with u32 storage for 16-bit leaves.
   (def- leaf-params ((dts (list sym)) (j i64) (acc (list any))) -> (list any)
-    (if (null dts)
-      (reverse acc)
+    (if (null dts) acc
       (leaf-params (cdr dts) (fx+ j 1)
                    (cons (list (kvar-lane "l" j "") (list 'slice (if (bf16-half-dt-p (car dts)) 'u32 (car dts)) 'global)) acc))))
 
   ;; Builds (out<k> (slice dt global mut)) stored-output params with u32 storage for 16-bit outputs.
   (def- stored-params ((sms (list any)) (k i64) (acc (list any))) -> (list any)
-    (if (null sms)
-      (reverse acc)
+    (if (null sms) acc
       (let ((dt (ten/tensor-dtype (cdr (car sms)))))
         (stored-params (cdr sms) (fx+ k 1)
                        (cons (list (kvar-lane "out" k "") (list 'slice (if (bf16-half-dt-p dt) 'u32 dt) 'global 'mut)) acc)))))
 
   ;; Builds (d<k> ity) params for coordinate dims kmin..rank-1 (dim 0 never needs its extent).
-  (def- dim-params ((rank i64) (kmin i64) (k i64) (ity sym) (acc (list any))) -> (list any)
-    (if (fx>= k rank)
-      (reverse acc)
-      (dim-params rank kmin (fx+ k 1) ity
-                  (if (and (fx>= k kmin) (fx> k 0)) (cons (list (kvar-lane "d" k "") ity) acc) acc))))
+  (def- dim-params ((rank i64) (k i64) (ity sym) (acc (list any))) -> (list any)
+    (if (fx>= k rank) acc
+      (dim-params rank (fx+ k 1) ity (cons (list (kvar-lane "d" k "") ity) acc))))
 
   ;; Builds s<j>_<k> params for every 'p stride code of leaf j.
   (def- stride-params ((codes (list sym)) (j i64) (k i64) (ity sym) (acc (list any))) -> (list any)
     (if (null codes)
       acc
       (stride-params (cdr codes) j (fx+ k 1) ity
-                     (if (eq (car codes) 'p) (cons (list (ksym (list "s" (str j) "_" (str k))) ity) acc) acc))))
+                     (if (eq (car codes) 'p) (cons (list (stride-sym j k) ity) acc) acc))))
 
   ;; Builds stride and offset scalar params for strided and scalar leaves.
   (def- leaf-val-params ((modes (list any)) (j i64) (ity sym) (acc (list any))) -> (list any)
-    (if (null modes)
-      (reverse acc)
+    (if (null modes) acc
       (let* ((m (car modes))
              (acc1 (cond
                      ((eq (car m) 'scalar) (cons (list (kvar-lane "o" j "") ity) acc))
@@ -120,16 +114,14 @@
       (const-params (cdr cs) (fx+ q 1)
                     (cons (list (kvar-lane "k" q "") (bf16-wide-dt (car (car cs)))) acc))))
 
-  ;; Complete parameter list for a paired-u32 fused kernel.
+  ;; Thread one reversed parameter list through all builders in launch order.
   (def- paired-params ((out-dt sym) (stored (list any)) (leaf-dts (list sym)) (leaf-modes (list any))
                        (rank i64) (kmin i64) (ity sym) (consts (list any))) -> (list any)
     (let* ((lps (leaf-params leaf-dts 0 nil))
-           (ops (cons (list 'out (list 'slice (if (bf16-half-dt-p out-dt) 'u32 out-dt) 'global 'mut))
-                      (append (stored-params stored 1 nil) '((n i64)))))
-           (dps (if (fx>= kmin rank) nil (dim-params rank kmin 0 ity nil)))
-           (vps (leaf-val-params leaf-modes 0 ity nil))
-           (cps (const-params consts 0 nil)))
-      (append lps (append ops (append dps (append vps cps))))))
+           (out (list 'out (list 'slice (if (bf16-half-dt-p out-dt) 'u32 out-dt) 'global 'mut)))
+           (ops (cons '(n i64) (stored-params stored 1 (cons out lps))))
+           (dps (dim-params rank (if (fx> kmin 0) kmin 1) ity ops)))
+      (const-params consts 0 (leaf-val-params leaf-modes 0 ity dps))))
 
   ;; ---------------------------------------------------------------------------
   ;; Per-lane coordinate, leaf-load, and member expression builders
@@ -161,7 +153,7 @@
       acc
       (strided-index-lane (cdr codes) j (fx+ k 1) sfx
                           (if (eq (car codes) 'p)
-                            (list '+ acc (list '* (kvar-lane "c" k sfx) (ksym (list "s" (str j) "_" (str k)))))
+                            (list '+ acc (list '* (kvar-lane "c" k sfx) (stride-sym j k)))
                             acc))))
 
   ;; Builds the i64 element index expression of leaf j for one lane.
@@ -278,36 +270,18 @@
   ;; Output store builders and complete paired-u32 kernel AST
   ;; ---------------------------------------------------------------------------
 
-  ;; Emits store statements for one output (packed u32 for 16-bit, two scalar stores otherwise).
-  (def- paired-out-puts ((out-sym sym) (dt sym) (mi i64)) -> (list any)
-    (let ((v0 (kvar-lane "v" mi "_0"))
-          (v1 (kvar-lane "v" mi "_1")))
-      (if (bf16-half-dt-p dt)
-        (list (list 'put! out-sym 'tid (half-pack-u32 dt v0 v1)))
-        (list (list 'put! out-sym 'e0 v0) (list 'put! out-sym 'e1 v1)))))
-
-  ;; Emits store statements for all stored extra outputs in the paired fast path.
-  (def- stored-puts-paired ((sms (list any)) (k i64) (acc (list any))) -> (list any)
-    (if (null sms)
-      acc
-      (let* ((sm (car sms))
-             (puts (paired-out-puts (kvar-lane "out" k "") (ten/tensor-dtype (cdr sm)) (car sm))))
-        (stored-puts-paired (cdr sms) (fx+ k 1) (append acc puts)))))
-
-  ;; Emits the single-lane store statement for one output on the odd-length tail thread.
-  (def- single-out-put ((out-sym sym) (dt sym) (mi i64)) -> any
-    (let ((v0 (kvar-lane "v" mi "_0")))
-      (if (bf16-half-dt-p dt)
-        (list 'put! out-sym 'tid (half-narrow dt v0))
-        (list 'put! out-sym 'e0 v0))))
-
-  ;; Emits store statements for all stored extra outputs on the odd-length tail thread.
-  (def- stored-puts-single ((sms (list any)) (k i64) (acc (list any))) -> (list any)
-    (if (null sms)
-      (reverse acc)
-      (let ((sm (car sms)))
-        (stored-puts-single (cdr sms) (fx+ k 1)
-                            (cons (single-out-put (kvar-lane "out" k "") (ten/tensor-dtype (cdr sm)) (car sm)) acc)))))
+  ;; Emit both paths in one walk. The odd tail shares lane zero with the full pair for scalar stores.
+  ;; @opt-hot
+  (def- output-puts ((o sym) (dt sym) (mi i64) (sms (list any)) (k i64) (pairs (list any)) (tails (list any)))
+    -> (pair (list any) (list any))
+    (let* ((v0 (kvar-lane "v" mi "_0")) (v1 (kvar-lane "v" mi "_1")) (half (bf16-half-dt-p dt))
+           (one (if half (list 'put! o 'tid (half-narrow dt v0)) (list 'put! o 'e0 v0)))
+           (ps (if half (cons (list 'put! o 'tid (half-pack-u32 dt v0 v1)) pairs)
+                 (cons (list 'put! o 'e1 v1) (cons one pairs))))
+           (ts (cons one tails)))
+      (if (null sms) (cons (reverse ps) (reverse ts))
+        (let ((sm (car sms)))
+          (output-puts (kvar-lane "out" k "") (ten/tensor-dtype (cdr sm)) (car sm) (cdr sms) (fx+ k 1) ps ts)))))
 
   ;; Builds the complete paired-u32 (def-kernel ...) Alien-S-GPU AST for a fused group with any 16-bit output.
   (def bf16-fused-kernel-ast ((name str) (out-dt sym) (block i64) (ity sym) (rank i64) (kmin i64)
@@ -315,16 +289,13 @@
                               (consts (list any)) (members (list any))) -> any
     (let* ((last-i (fx- (length members) 1))
            (params (paired-params out-dt stored leaf-dts leaf-modes rank kmin ity consts))
-           (binds-pair (append (coord-binds-lane rank kmin ity 'e0 "_0")
-                               (append (coord-binds-lane rank kmin ity 'e1 "_1")
-                                       (append (leaf-loads-paired leaf-dts leaf-modes 0 ity nil)
-                                               (append (member-binds-lane members 0 "_0" nil)
-                                                       (member-binds-lane members 0 "_1" nil))))))
-           (puts-pair (append (paired-out-puts 'out out-dt last-i) (stored-puts-paired stored 1 nil)))
-           (binds-tail (append (coord-binds-lane rank kmin ity 'e0 "_0")
-                               (append (leaf-loads-single leaf-dts leaf-modes 0 ity nil)
-                                       (member-binds-lane members 0 "_0" nil))))
-           (puts-tail (cons (single-out-put 'out out-dt last-i) (stored-puts-single stored 1 nil))))
+           (coords (coord-binds-lane rank kmin ity 'e0 "_0"))
+           (coords1 (coord-binds-lane rank kmin ity 'e1 "_1"))
+           (loads (leaf-loads-paired leaf-dts leaf-modes 0 ity nil))
+           (lane0 (member-binds-lane members 0 "_0" nil))
+           (binds-pair (append coords (append coords1 (append loads (append lane0 (member-binds-lane members 0 "_1" nil))))))
+           (puts (output-puts 'out out-dt last-i stored 1 nil nil))
+           (binds-tail (append coords (append (leaf-loads-single leaf-dts leaf-modes 0 ity nil) lane0))))
       (list 'def-kernel (sym name)
             params
             (list ':block (list block 1 1))
@@ -332,6 +303,6 @@
                           (e0 i64 (shl tid 1))
                           (e1 i64 (+ e0 1)))
                   (list 'if '(< e1 n)
-                        (cons 'let* (cons binds-pair puts-pair))
+                        (cons 'let* (cons binds-pair (car puts)))
                         (list 'if '(< e0 n)
-                              (cons 'let* (cons binds-tail puts-tail)))))))))
+                              (cons 'let* (cons binds-tail (cdr puts))))))))))

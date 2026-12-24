@@ -321,7 +321,8 @@
   (def bucket-slice-cap-numel ((sl BucketSlice)) -> i64
     (fx* (bucketslice-cap-rows sl) (bucketslice-cols sl)))
 
-  ;; Appends n copies of v onto acc (tail-recursive).
+  ;; Prepend n copies directly onto the completed suffix.
+  ;; @opt-hot
   (def- cons-repeat-f64 ((n i64) (v f64) (acc (list f64))) -> (list f64)
     (if (fx<= n 0) acc (cons-repeat-f64 (fx- n 1) v (cons v acc))))
 
@@ -382,8 +383,7 @@
 
   ;; Builds a length cap-rows binary mask (1.0 for active rows, 0.0 for padded tail rows).
   (def bucket-slice-row-mask ((sl BucketSlice)) -> (list f64)
-    (append (cons-repeat-f64 (bucketslice-actual-rows sl) 1.0 nil)
-            (cons-repeat-f64 (bucket-slice-pad-rows sl) 0.0 nil)))
+    (cons-repeat-f64 (bucketslice-actual-rows sl) 1.0 (cons-repeat-f64 (bucket-slice-pad-rows sl) 0.0 nil)))
 
   ;; Tail loop copying n elements from src into affine !f32-vec dst.
   (def- copy-f32v-loop ((src f32-vec) (dst !f32-vec) (i i64) (n i64)) -> f32-vec

@@ -89,10 +89,17 @@
   (def nonzero ((xs (list i64)) (acc (list i64))) -> (list i64)
     (if (null xs) acc (nonzero (cdr xs) (if (fx> (car xs) 0) (cons (car xs) acc) acc))))
 
+  ;; Write into the shared reversed table, without materializing and reversing a temporary row.
+  ;; @opt-hot
+  (def- block-row-onto ((xs (list i64)) (n i64) (acc (list i64))) -> (list i64)
+    (cond ((fx<= n 0) acc) ((null xs) (block-row-onto nil (fx- n 1) (cons -1 acc)))
+          (t (block-row-onto (cdr xs) (fx- n 1) (cons (car xs) acc)))))
+
   ;; Tail-recursive row-major flattener for block-table.
+  ;; @opt-hot
   (def- block-table-go ((seqs (list any)) (mbps i64) (acc (list i64))) -> (list i64)
     (if (null seqs) (reverse acc)
-      (block-table-go (cdr seqs) mbps (_cu/rev-onto (_cu/bt-row (car seqs) mbps nil) acc))))
+      (block-table-go (cdr seqs) mbps (block-row-onto (car seqs) mbps acc))))
 
   ;; Flattens per-sequence block lists into a row-major [B, mbps] table in O(total cells).
   (def block-table ((seqs (list any)) (mbps i64)) -> (list i64)

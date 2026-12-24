@@ -583,20 +583,18 @@
   ;; Parameter keys owned by stage of n-stages (stage 0 adds tok_emb, the last adds ln_f/lm_head).
   (def pp-stage-keys ((cfg nn/MiniGptCfg) (stage i64) (n-stages i64)) -> (list str)
     (let* ((lps (fx/ (nn/minigptcfg-n-layers cfg) n-stages))
-           (blk (block-keys-loop (fx* stage lps) (fx* (fx+ stage 1) lps) nil))
-           (pre (if (fx= stage 0) (cons "tok_emb" blk) blk))
-           (all (if (fx= stage (fx- n-stages 1)) (append pre (list "ln_f.w" "lm_head.w")) pre)))
-      (s/sort-strings all)))
+           (tail (if (fx= stage (fx- n-stages 1)) '("ln_f.w" "lm_head.w") nil))
+           (blk (block-keys-loop (fx* stage lps) (fx* (fx+ stage 1) lps) "" nil tail)))
+      (s/sort-strings (if (fx= stage 0) (cons "tok_emb" blk) blk))))
 
-  ;; Collects the nine canonical block parameter keys for layers [li, end).
-  (def- block-keys-loop ((li i64) (end i64) (acc (list str))) -> (list str)
-    (if (fx>= li end)
-      acc
-      (let ((p (cat "blocks." (str li))))
-        (block-keys-loop (fx+ li 1) end
-                         (append acc (list (cat p ".norm1.w") (cat p ".attn.wq") (cat p ".attn.wk")
-                                           (cat p ".attn.wv") (cat p ".attn.wo") (cat p ".norm2.w")
-                                           (cat p ".mlp.w_gate") (cat p ".mlp.w_up") (cat p ".mlp.w_down")))))))
+  ;; Reuse each layer prefix for all nine suffixes, then sort the complete stage once in the caller.
+  ;; @opt-hot
+  (def- block-keys-loop ((li i64) (end i64) (p str) (suffixes (list str)) (acc (list str))) -> (list str)
+    (cond ((pairp suffixes) (block-keys-loop li end p (cdr suffixes) (cons (cat p (car suffixes)) acc)))
+          ((fx>= li end) acc)
+          (t (block-keys-loop (fx+ li 1) end (cat "blocks." (str li))
+                              '(".norm1.w" ".attn.wq" ".attn.wk" ".attn.wv" ".attn.wo" ".norm2.w"
+                                ".mlp.w_gate" ".mlp.w_up" ".mlp.w_down") acc))))
 
   ;; Applies transformer blocks [li, end) to x.
   (def- stage-blocks ((cfg nn/MiniGptCfg) (params any) (li i64) (end i64) (x ten/Tensor)) -> ten/Tensor
@@ -616,17 +614,10 @@
                        (nn/rmsnorm-fwd (map-get-or params "ln_f.w" nil) (nn/minigptcfg-eps cfg) h))
         h)))
 
-  ;; Repeats the action list xs n times.
+  ;; Prepend a fixed action group n times without copying the schedule suffix.
+  ;; @opt-hot
   (def- rep-actions ((xs (list sym)) (n i64) (acc (list sym))) -> (list sym)
-    (if (fx<= n 0) acc (rep-actions xs (fx- n 1) (append acc xs))))
-
-  ;; Builds the steady-state 1F1B body for rem microbatches.
-  (def- steady-actions ((i i64) (rem i64) (acc (list sym))) -> (list sym)
-    (if (fx>= i rem)
-      acc
-      (steady-actions (fx+ i 1) rem
-                      (append acc (list 'fwd 'send-fwd-recv-bwd 'bwd
-                                        (if (fx= i (fx- rem 1)) 'send-bwd 'send-bwd-recv-fwd))))))
+    (if (fx<= n 0) acc (rep-actions xs (fx- n 1) (append xs acc))))
 
   ;; Pure 1F1B (PipeDream-flush) action list for stage s of n-stages with m microbatches:
   ;; warmup forwards, steady one-forward-one-backward with combined grouped exchanges, cooldown backwards.
@@ -634,36 +625,30 @@
     (let* ((w0 (fx- (fx- n-stages s) 1))
            (warm (if (fx< w0 m) w0 m))
            (rem (fx- m warm))
-           (w (rep-actions (list 'recv-fwd 'fwd 'send-fwd) warm nil))
-           (pre (if (fx> rem 0) (append w (list 'recv-fwd)) w))
-           (st (steady-actions 0 rem pre)))
-      (rep-actions (list 'recv-bwd 'bwd 'send-bwd) warm st)))
+           (cool (rep-actions '(recv-bwd bwd send-bwd) warm nil))
+           (body (if (fx<= rem 0) cool
+                   (let ((last (cons 'fwd (cons 'send-fwd-recv-bwd (cons 'bwd (cons 'send-bwd cool))))))
+                     (cons 'recv-fwd (rep-actions '(fwd send-fwd-recv-bwd bwd send-bwd-recv-fwd) (fx- rem 1) last))))))
+      (rep-actions '(recv-fwd fwd send-fwd) warm body)))
 
-  ;; Expands one action into the ordered P2P messages it posts: (dir peer) with dir 'send or 'recv.
-  (def- action-msgs ((a sym) (s i64) (n i64)) -> (list any)
-    (let* ((has-prev (fx> s 0))
-           (has-next (fx< s (fx- n 1)))
-           (sn (if has-next (list (list 'send (fx+ s 1))) nil))
-           (rn (if has-next (list (list 'recv (fx+ s 1))) nil))
-           (sp (if has-prev (list (list 'send (fx- s 1))) nil))
-           (rp (if has-prev (list (list 'recv (fx- s 1))) nil)))
-      (cond
-        ((eq a 'recv-fwd) rp)
-        ((eq a 'send-fwd) sn)
-        ((eq a 'send-fwd-recv-bwd) (append sn rn))
-        ((eq a 'send-bwd) sp)
-        ((eq a 'send-bwd-recv-fwd) (append sp rp))
-        ((eq a 'recv-bwd) rn)
-        (t nil))))
-
-  ;; Per-stage ordered P2P message trace of a schedule; the cert checks that for every stage pair the
-  ;; k-th send from a to b lines up with the k-th recv on b from a (NCCL in-order P2P matching).
+  ;; Share immutable (direction peer) messages across the stage. Absent peers post nothing.
   (def pp-schedule-comm-trace ((s i64) (n-stages i64) (m i64)) -> (list any)
-    (trace-loop (pp-1f1b-schedule s n-stages m) s n-stages nil))
+    (let* ((acts (pp-1f1b-schedule s n-stages m))
+           (prev (if (fx> s 0) (fx- s 1) nil)) (next (if (fx< s (fx- n-stages 1)) (fx+ s 1) nil)))
+      (trace-loop acts (if prev (list 'send prev) nil) (if prev (list 'recv prev) nil)
+                  (if next (list 'send next) nil) (if next (list 'recv next) nil) nil)))
 
-  ;; Concatenates action-msgs over an action list.
-  (def- trace-loop ((acts (list sym)) (s i64) (n i64) (acc (list any))) -> (list any)
-    (if (null acts) acc (trace-loop (cdr acts) s n (append acc (action-msgs (car acts) s n)))))
+  ;; A grouped exchange sends first. Reverse once to restore NCCL wire order for the matching cert.
+  ;; @opt-hot
+  (def- trace-loop ((acts (list sym)) (sp any) (rp any) (sn any) (rn any) (acc (list any))) -> (list any)
+    (if (null acts) (reverse acc)
+      (let* ((a (car acts))
+             (send (cond ((or (eq a 'send-bwd) (eq a 'send-bwd-recv-fwd)) sp)
+                         ((or (eq a 'send-fwd) (eq a 'send-fwd-recv-bwd)) sn) (t nil)))
+             (recv (cond ((or (eq a 'recv-fwd) (eq a 'send-bwd-recv-fwd)) rp)
+                         ((or (eq a 'recv-bwd) (eq a 'send-fwd-recv-bwd)) rn) (t nil)))
+             (sent (if send (cons send acc) acc)))
+        (trace-loop (cdr acts) sp rp sn rn (if recv (cons recv sent) sent)))))
 
   ;; Mutable-free executor state threaded through the schedule.
   (struct PpState

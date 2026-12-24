@@ -1,0 +1,159 @@
+;;; CPU-only pipeline, paged KV, tensor decoding and fusion regression checks. No GPU or daemon required.
+(import sh :as sh)
+(import sjson :as json)
+(import ml.num :as num)
+(import ml.nn :as nn)
+(import ml.tensor :as ten)
+(import ml.dist_4gpu :as d)
+(import ml.pp_1f1b_8gpu :as pp)
+(import ml.cuda_paged_attn :as pa)
+(import ml.ml_run_util :as mr)
+(import ml.graph_bucket :as gb)
+(import ml.recsys_metrics :as rm)
+(import ml.bf16_fuse :as bf)
+(import ml.cuda_fuse_vec :as cv)
+
+;; Include the failing fixture name in package-runner diagnostics.
+(def- check ((label str) (ok bool)) -> bool (if ok t (error (cat "M53: " label))))
+
+;; Exact sorted standalone target sets, independent of imported modules.
+(def- specs () -> (list any)
+  (list '("dist_4gpu" "block-keys-loop" "rep-actions" "trace-loop")
+        '("pp_1f1b_8gpu" "group-mb-go" "group-tasks" "interleaved-tasks-go" "owned-layers-go")
+        '("cuda_paged_attn" "take-go") '("ml_run_util" "block-row-onto" "block-table-go")
+        '("bf16_fuse" "output-puts") '("cuda_fuse_vec" "concat-puts" "lane-loads" "stored-puts")
+        '("graph_bucket" "cons-repeat-f64") '("recsys_metrics" "unpack-i32-loop")))
+
+;; Ask the native compiler for the annotated targets, not an explicit function filter.
+(def- jobs ((xs (list any)) (dir str)) -> (list any)
+  (if (null xs) nil
+    (let* ((m (car (car xs))) (path (cat "lib/ml/" m ".aln"))
+           (cmd (list "./build/alien" "--lib-dir" "lib" "--file" path "-O2" "--check-only" "--opt-notes" "--json"
+                      "--fail-on-opt-fallback")))
+      (cons (vec m cmd (list (cons "TMPDIR" dir)) nil 300) (jobs (cdr xs) dir)))))
+
+;; Both vectors must match one-to-one; a missing, inlined-only or extra target fails the gate.
+(def- active ((m str) (fs (list str)) (names any) (states any) (i i64)) -> bool
+  (if (null fs) (and (fx= i (len names)) (fx= i (len states)))
+    (let ((name (cat "ml." m "/" (car fs))))
+      (and (fx< i (len names)) (fx< i (len states)) (equal name (at names i))
+           (equal name (get (at states i) "function")) (equal "active" (get (at states i) "status"))
+           (active m (cdr fs) names states (fx+ i 1))))))
+
+;; Reject incomplete jobs, failed compilations and optimizer fallback separately.
+(def- verify ((xs (list any)) (rs (list any))) -> bool
+  (if (null xs) (check "extra result" (null rs))
+    (let* ((m (car (car xs))) (_ (check (cat m ": missing compiler result") (pairp rs))) (r (car rs))
+           (_ (check (cat m ": unexpected result for " (at r 0)) (equal (at r 0) m))) (rc (at r 1))
+           (_ (if (fx= rc 0) t
+                (error (cat "M53: " m (cond ((fx= rc 124) ": compiler timed out")
+                                            ((fx= rc 137) ": compiler killed (possible timeout)")
+                                            (t ": compiler failed"))
+                            " (exit " (str rc) ", " (str (at r 4)) " ms)\nstderr: " (at r 3) "\nstdout: " (at r 2)))))
+           (doc (json/decode (at r 2))) (_ (check (cat m ": invalid compiler JSON") (eq (car doc) 'ok)))
+           (notes (get (cdr doc) "opt_notes")))
+      (check (cat m " fallback") (fx= (get notes "target_bailout_count") 0))
+      (check (cat m " targets") (active m (cdr (car xs)) (get notes "targets") (get notes "target_status") 0))
+      (verify (cdr xs) (cdr rs)))))
+
+;; Isolate temporary compiler outputs and check cleanup before the directory is removed.
+(def- opt-gate () -> bool (!io !fs-ro !exec !actors !try)
+  (let ((dir (sh/with-temp-dir "m53_opt"
+               (lambda (root)
+                 (let* ((xs (specs)) (before (sys-readdir root)) (rs (sh/run-parallel 2 (jobs xs root))))
+                   (verify xs rs)
+                   (check "compiler scratch" (equal before (sys-readdir root))) root)))))
+    (check "scratch cleanup" (and (stringp dir) (not (sh/exists-p dir))))))
+
+;; Warmup, both grouped exchanges, final unpaired send, cooldown and boundary ranks.
+(def- schedules () -> bool !try
+  (check "empty schedule" (null (d/pp-1f1b-schedule 1 3 0)))
+  (check "one stage" (null (d/pp-schedule-comm-trace 0 1 5)))
+  (check "middle stage" (equal (d/pp-1f1b-schedule 1 3 3)
+                               '(recv-fwd fwd send-fwd recv-fwd fwd send-fwd-recv-bwd bwd send-bwd-recv-fwd
+                                 fwd send-fwd-recv-bwd bwd send-bwd recv-bwd bwd send-bwd)))
+  (check "wire order" (equal (d/pp-schedule-comm-trace 1 3 3)
+                             '((recv 0) (send 2) (recv 0) (send 2) (recv 2) (send 0)
+                               (recv 0) (send 2) (recv 2) (send 0) (recv 2) (send 0))))
+  (check "long trace" (fx= 16384 (len (d/pp-schedule-comm-trace 1 3 4096))))
+  (let* ((cfg (nn/make-minigptcfg 128 8 2 2 16 32 10000.0 0.01)) (keys (d/pp-stage-keys cfg 0 1))
+         (sch (pp/pp-build-schedule 0 2 2 4)) (std (pp/pp-build-schedule 0 0 1 3)))
+    (check "stage keys" (and (fx= 21 (len keys)) (equal (car keys) "blocks.0.attn.wk") (equal (nth 20 keys) "tok_emb")))
+    (check "standard" (equal (get std "fwd-tasks") '((0 . 0) (0 . 1) (0 . 2))))
+    (check "interleaving" (and (fx= 4 (get sch "warm")) (fx= 8 (get sch "total"))
+      (equal (get sch "fwd-tasks") '((0 . 0) (0 . 1) (1 . 0) (1 . 1) (0 . 2) (0 . 3) (1 . 2) (1 . 3)))
+      (equal (get sch "bwd-tasks") '((1 . 0) (1 . 1) (0 . 0) (0 . 1) (1 . 2) (1 . 3) (0 . 2) (0 . 3)))))
+    (check "first rank warmup capped" (fx= 2 (get (pp/pp-build-schedule 0 8 1 2) "warm")))
+    (check "last rank no warmup" (fx= 0 (get (pp/pp-build-schedule 7 8 1 8) "warm")))
+    (check "last rank interleaved" (fx= 8 (get (pp/pp-build-schedule 7 8 2 8) "warm")))
+    (check "empty interleaved" (equal (pp/pp-build-schedule 0 8 2 0)
+                                      (map "warm" 0 "total" 0 "fwd-tasks" nil "bwd-tasks" nil)))
+    (check "partial group" (equal (get (pp/pp-build-schedule 1 3 2 5) "fwd-tasks")
+                                  '((0 . 0) (0 . 1) (0 . 2) (1 . 0) (1 . 1) (1 . 2))))
+    (check "zero width" (equal (xa-try (lambda () (pp/pp-build-schedule 1 0 2 3))) (vec 'err "Division by zero\n")))))
+
+;; Exercise the dynamic boundary without having the static checker reject the dotted input first.
+(def- dotted-pool () -> any '(2 4 . bad))
+
+;; Check pool exhaustion before an improper tail, padding/truncation, and signed little-endian decoding.
+(def- buffers () -> bool !try
+  (check "split" (equal (pa/pa-bm-alloc '(9 5 2) 2) '(ok (9 5) 2)))
+  (check "zero" (equal (pa/pa-bm-alloc '(4) 0) '(ok nil 4)))
+  (check "negative" (equal (pa/pa-bm-alloc nil -2) (cons 'err "pa-bm-alloc: block count must be non-negative, got -2")))
+  (check "empty pool" (equal (pa/pa-bm-alloc nil 1) (cons 'err "paged KV pool exhausted: need 1 blocks, 0 free")))
+  (check "exact fit" (equal (pa/pa-bm-alloc '(5 3) 2) '(ok (5 3))))
+  (check "large shortfall" (equal (pa/pa-bm-alloc (pa/pa-bm-new 4096) 4097)
+                                  (cons 'err "paged KV pool exhausted: need 4097 blocks, 4096 free")))
+  (let ((err (cons 'err "paged KV pool exhausted: need 3 blocks, 2 free")))
+    (check "short" (equal (pa/pa-bm-alloc '(2 4) 3) err))
+    (check "short dotted" (equal (pa/pa-bm-alloc (dotted-pool) 3) err)))
+  (check "split guard" (equal (xa-try (lambda () (pa/pa-bm-alloc (dotted-pool) 2))) (vec 'err "Runtime type error\n")))
+  (check "table" (equal (mr/block-table '((9 3 1) nil (0)) 2) '(9 3 -1 -1 0 -1)))
+  (check "negative width" (null (mr/block-table '((5)) -1)))
+  (check "row mask" (equal (gb/bucket-slice-row-mask (gb/make-bucketslice 2 5 8)) '(1.0 1.0 0.0 0.0 0.0)))
+  (let* ((xs '(-2147483648 -1 0 1 2147483647)) (s (cat "x" (rm/st-pack-i32-list xs) "y")))
+    (check "i32 subview" (equal (rm/st-unpack-i32-list (slice s 1 21)) (cons 'ok xs)))
+    (check "empty i32" (equal (rm/st-unpack-i32-list (slice s 2 2)) '(ok)))
+    (check "short i32" (equal (rm/st-unpack-i32-list (slice s 1 4))
+                              (cons 'err "st-unpack-i32-list: byte length is not a multiple of 4")))))
+
+;; Alternate scalar and packed output buffers to cover lane ordering and odd tails.
+(def- stores ((n i64) (acc (list any))) -> (list any)
+  (if (fx= n 0) acc
+    (let ((dt (if (fx= (fxmod n 2) 0) 'bf16 'f32)))
+      (stores (fx- n 1) (cons (cons (fx- n 1) (ten/make-tensor 0 0 dt '(4) '(1) 0 nil '(const))) acc)))))
+
+;; Each member reads the same contiguous leaf and has a distinct output index.
+(def- members ((n i64) (acc (list any))) -> (list any)
+  (if (fx= n 0) acc (members (fx- n 1) (cons '(neg f32 f32 ((l . 0))) acc))))
+
+;; Pin the complete serialized AST against the parent, including both guarded and full-width paths.
+(def- golden ((label str) (ast any) (expected any)) -> bool
+  (let ((s (format-sexp ast)))
+    (check label (equal expected (list (len s) (num/hash120-mix-str (num/hash120-init) s))))))
+
+;; Test primary-only, mixed and long lists of extra stores.
+(def- fusion ((n i64) (q i64) (pair-ref any) (quad-ref any)) -> bool
+  (let ((s (stores n nil)) (m (members (fx+ n 1) nil)))
+    (golden "paired" (bf/bf16-fused-kernel-ast "pair" 'bf16 256 'i64 1 1 '(f32) '((contig)) s nil m) pair-ref)
+    (golden "quad" (cv/vec-kernel-ast "quad" q 'f32 'i64 1 1 '(f32) '((contig)) '(vq) s nil m) quad-ref)))
+
+;; Dimension zero uses the remaining quotient, not a d0 parameter. Each quad shares lane zero's load.
+(def- broadcast () -> bool
+  (let ((m (members 1 nil)) (modes '((strided (p z)))))
+    (golden "paired kmin=0" (bf/bf16-fused-kernel-ast "pair" 'bf16 256 'i32 2 0 '(f32) modes nil nil m)
+            '(933 (193057833428585482 . 542403947039180795)))
+    (golden "broadcast kmin=0" (cv/vec-kernel-ast "quad" 2 'f32 'i32 2 0 '(f32) modes '(bc) nil nil m)
+            '(2073 (1125636233347273797 . 862983259325809685)))))
+
+;; Run the value checks before starting compiler jobs.
+(def main () -> i64 (!io !fs !fs-ro !exec !actors !try)
+  (schedules)
+  (buffers)
+  (broadcast)
+  (fusion 0 1 '(529 (103015262702968662 . 263418929152684221)) '(978 (139228522733231221 . 969638786450954630)))
+  (fusion 3 2 '(1067 (771058424337850727 . 893715302778332184)) '(4822 (68823982473213504 . 350916962628103624)))
+  (fusion 64 4 '(13275 (815894385012123989 . 923867340492526715)) '(147820 (406086666273220935 . 196721562819634806)))
+  (opt-gate)
+  (print "M53_CPU_OPT_HOT_BATCH9_OK")
+  0)
