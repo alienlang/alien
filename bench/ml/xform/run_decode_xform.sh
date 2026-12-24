@@ -2,13 +2,12 @@
 # Driver for the Alien fused-kernel KV-cache decode benchmark (Stream S2):
 #   1. decode_ref_pt.py builds the seed-42 PyTorch models, dumps weights + reference logits
 #   2. bench_decode_xform.aln is compiled once and run per config under the GPU0 lock
-#   3. decode_ref_pt.py --check recomputes parity on the CPU from the logits Alien wrote
-#      and prints a summary table.
+#   3. decode_ref_pt.py --check recomputes CPU parity and prints a summary table.
 # Env overrides: WT, DATA, OUT, ITERS, CONFIGS, PN_CONFIGS (perturbed-norm parity runs),
 # SKIP_REF=1 (reuse existing reference data), PYTHON3.
 set -euo pipefail
 
-WT=${WT:-/tmp/alien-swarm/wt-s2}
+WT="${WT:-$PWD}"
 HERE="$WT/bench/ml/xform"
 DATA=${DATA:-/tmp/alien-swarm/s2-work/decode_data}
 OUT=${OUT:-/tmp/alien-swarm/s2-work/decode_out}
@@ -42,7 +41,7 @@ for c in $PN_CONFIGS; do runs="$runs ${c}_pn"; done
 rc=0
 for run in $runs; do
   mkdir -p "$OUT/$run"
-  CUDA_VISIBLE_DEVICES=0 flock "$LOCK" "$BIN" --call main -- "${run%_pn}" "$DATA/$run" "$ITERS" "$OUT/$run" \
+  CUDA_VISIBLE_DEVICES=0 flock "$LOCK" "$BIN" --call main -- "${run%_pn}" "$DATA/$run" "$ITERS" "$OUT/$run" "$WT/build/alien-ml-rt" \
     | tee "$OUT/$run/log.txt" | grep -v '^RESULT' || rc=1
 done
 

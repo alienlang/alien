@@ -10,7 +10,7 @@ pack, through the Alien client `lib/ml/cuda_xform_ops.aln`.
 Environment used on the A100 host:
 
 ```bash
-export WT=/tmp/alien-swarm/wt-s2 LD_LIBRARY_PATH=/tmp/cuda_libs PATH="$WT/build:/usr/local/cuda/bin:$PATH"
+export WT="$PWD" LD_LIBRARY_PATH=/tmp/cuda_libs PATH="$WT/build:/usr/local/cuda/bin:$PATH"
 mkdir -p ext/ml/build && W2=$(./build/alien-run --lib-dir lib ext/ml/kernels/build_fs_leaf_obj.aln --batch-w2 all --repo . --out-dir ext/ml/build --cache)
 gcc -std=c11 -O2 -Wall -Wextra -Werror -pthread ext/ml/alien_ml_rt.c $W2 -o build/alien-ml-rt -lm -ldl
 ```

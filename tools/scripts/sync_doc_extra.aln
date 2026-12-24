@@ -5,7 +5,7 @@
 ;;;      outside fenced code blocks and HTML comments.
 ;;;   2. [VERIFY-TARGET-DOC] brace-group sync: verifies every `make verify` (`verify-{a,b,...}`) brace
 ;;;      summary stays in exact sync with Makefile `verify:` prerequisites.
-;;;   3. [CODE-HOME-LEAK]: catches hardcoded local /home/<user>/, /Users/<user>/, /data/repos/<repo>/, and /data/users/<user>/ paths in code/tests.
+;;;   3. [CODE-HOME-LEAK]: catches hardcoded local home and scratch-build paths in code/tests.
 ;;;   4. [X64-OPCODE-MAX]: verifies x86-64 opcode ceilings (0..N) in core docs match live src/ir/xa_ir_asm.aln.
 ;;;   5. [BENCH-OUTPUT-COUNT]: verifies managed benchmark output and A100/H100 chart counts match live bench scripts.
 ;;;   6. [BROWSER-BENCH-SYNC]: verifies AlienBrowser export, gate, assertion, and iOS Mach-O byte counts match bench/browser/results.json.
@@ -460,7 +460,33 @@
                  t)
                 (t (sde-code-prefix-leak-loop hay s0 s0 n needle nl)))))))))
 
-  ;; Checks one source/test line for hardcoded local /home/<user>/, /Users/<user>/, /data/repos/<repo>/, or /data/users/<user>/ developer paths.
+  ;; True when byte b ends a path token in scratch-build scanning.
+  (def- sde-scratch-stop-p ((b i64)) -> bool (or (fx<= b 32)
+      (fx>= (bytes-find-byte "\"'`()[]{}<>,;\\:=?&|" 0 b) 0)))
+  ;; Scans hay[j..n) for CI segment 'build/alien'; returns -1 on hit, else token end.
+  (def- sde-scan-build-alien-seg ((hay str) (j i64) (n i64) (at-seg bool)) -> i64
+    (if (fx>= j n) j (let ((b (byte hay j))) (cond ((sde-scratch-stop-p b) j)
+          ((and at-seg (fx<= (fx+ j 11) n)
+                (sde-ci-at-p hay j (cat "build/" "alien") 0 11)) -1)
+          ((fx= b 47) (sde-scan-build-alien-seg hay (fx+ j 1) n t))
+          (t (sde-scan-build-alien-seg hay (fx+ j 1) n nil))))))
+  ;; Strictly O(N) scanner for standalone scratch-build paths (`<pfx>.../build/alien*`).
+  (def- sde-code-scratch-build-loop ((hay str) (pos i64) (n i64) (pfx str) (nl i64)) -> bool
+    (let ((hit (sde-find-slash-ci hay pos n pfx nl))) (if (fx< hit 0) nil
+        (let ((s0 (fx+ hit nl))) (if (not (sde-home-start-p hay hit))
+            (sde-code-scratch-build-loop hay s0 n pfx nl)
+            (let ((end (sde-scan-build-alien-seg hay s0 n t)))
+              (if (fx< end 0) t (sde-code-scratch-build-loop hay end n pfx nl))))))))
+  ;; Checks line against scratch-build prefixes; returns matched label or "".
+  (def- sde-scratch-build-hit-loop ((ln str) (n i64) (pfxs (list str))) -> str
+    (if (null pfxs) "" (let ((px (car pfxs)))
+        (if (sde-code-scratch-build-loop ln 0 n px (len px)) (cat px ".../build/" "alien*")
+          (sde-scratch-build-hit-loop ln n (cdr pfxs))))))
+  (def- sde-scratch-build-hit ((line str) (n i64)) -> str (sde-scratch-build-hit-loop line n
+      (list (cat "/" "tmp/") (cat "/" "var/tmp/") (cat "/" "private/tmp/")
+            (cat "/" "private/var/tmp/") (cat "/" "dev/shm/"))))
+
+  ;; Checks one source/test line for hardcoded developer home or scratch-build binary paths.
   (def sde-check-code-home-line ((rel str) (ln i64) (line str) (errs-rev (list str))) -> (list str)
     (let* ((n (len line))
            (e1 (if (sde-code-prefix-leak-loop line 0 0 n "/home/" 6)
@@ -471,10 +497,13 @@
                  e1))
            (e3 (if (sde-code-prefix-leak-loop line 0 0 n (cat "/" "data/repos/") 12)
                  (cons (cat "[CODE-HOME-LEAK] " rel ":" (str ln) ": hardcoded local path '/data/repos/'") e2)
-                 e2)))
-      (if (sde-code-prefix-leak-loop line 0 0 n (cat "/" "data/users/") 12)
-        (cons (cat "[CODE-HOME-LEAK] " rel ":" (str ln) ": hardcoded local path '/data/users/'") e3)
-        e3)))
+                 e2))
+           (e4 (if (sde-code-prefix-leak-loop line 0 0 n (cat "/" "data/users/") 12)
+                 (cons (cat "[CODE-HOME-LEAK] " rel ":" (str ln)
+                            ": hardcoded local path '/data/users/'") e3) e3))
+           (sb (sde-scratch-build-hit line n)))
+      (if (fx> (len sb) 0) (cons (cat "[CODE-HOME-LEAK] " rel ":" (str ln)
+                                      ": hardcoded scratch build path '" sb "'") e4) e4)))
 
   ;; ===========================================================================
   ;; Guard 4: [X64-OPCODE-MAX] x86-64 Encoder Opcode Ceiling Sync

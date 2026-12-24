@@ -2,10 +2,9 @@
 """parity_xform_pt.py -- strict per-kernel numerical parity of the XFORM fused-Transformer kernel pack
 (ext/ml/rt_cuda_xform_ops.h, client lib/ml/cuda_xform_ops.aln) against PyTorch f32 on CUDA.
 
-Single command (generates inputs + PyTorch references, compiles and runs parity_xform.aln once per
-kernel group under the shared GPU0 flock, then compares every output):
+Run (generates PyTorch refs, compiles/runs parity_xform.aln per group, compares outputs):
 
-  export WT=/tmp/alien-swarm/wt-s2 LD_LIBRARY_PATH=/tmp/cuda_libs PATH="$WT/build:/usr/local/cuda/bin:$PATH"
+  export WT="$PWD" LD_LIBRARY_PATH=/tmp/cuda_libs PATH="$WT/build:/usr/local/cuda/bin:$PATH"
   /tmp/torch_python $WT/bench/ml/xform/parity_xform_pt.py --run
 
 Tolerances: f32 outputs max_abs_diff < 1e-5; bf16 outputs < 5e-3 vs the f32 reference rounded to bf16;
@@ -37,7 +36,7 @@ torch.backends.cuda.matmul.allow_tf32 = False
 torch.backends.cudnn.allow_tf32 = False
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-WT = os.environ.get("WT", "/tmp/alien-swarm/wt-s2")
+WT = os.environ.get("WT") or os.getcwd()
 DEV = "cuda"
 F32, F64, BF16 = torch.float32, torch.float64, torch.bfloat16
 TDT = {"f32": torch.float32, "bf16": torch.bfloat16, "i32": torch.int32, "i64": torch.int64, "f16": torch.float16}
@@ -1728,7 +1727,7 @@ def run_group(S, g, timeout):
     with open(mpath, "w") as f:
         f.write("\n".join(g.forms) + "\n")
     env = dict(ORIG_ENV)
-    env.update(XF_MANIFEST=mpath, CUDA_VISIBLE_DEVICES="0")
+    env.update(XF_MANIFEST=mpath, XF_RT_BIN=os.path.join(WT, "build", "alien-ml-rt"), CUDA_VISIBLE_DEVICES="0")
     env.setdefault("LD_LIBRARY_PATH", "/tmp/cuda_libs")
     t0 = time.time()
     with gpu_lock():

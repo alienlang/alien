@@ -198,7 +198,7 @@
 
 (def main () (!io !fs !fs-ro !net !exec !try !dyn)
   (let* ((mpath (sh/getenv "XF_MANIFEST"))
-         (rt-bin (sh/getenv-or "XF_RT_BIN" "/tmp/alien-swarm/wt-s2/build/alien-ml-rt")))
+         (rt-bin (sh/getenv-or "XF_RT_BIN" "build/alien-ml-rt")))
     (if (null mpath)
       (progn (print "XF_MANIFEST not set") 2)
       (let* ((forms (parse-lisp (read-file mpath)))

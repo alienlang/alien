@@ -496,7 +496,7 @@
          (dir (arg-or args 1 (cat "/tmp/alien-swarm/s2-work/decode_data/" name)))
          (iters (int (arg-or args 2 "30")))
          (out-dir (arg-or args 3 "-"))
-         (rt-bin (arg-or args 4 "/tmp/alien-swarm/wt-s2/build/alien-ml-rt"))
+         (rt-bin (arg-or args 4 "build/alien-ml-rt"))
          (gmode (arg-or args 5 "tune"))
          (c0 (cfg-of name))
          (c (if (null c0) (error (cat "unknown config " name)) c0))
