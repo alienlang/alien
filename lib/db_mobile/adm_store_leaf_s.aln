@@ -372,6 +372,26 @@
         (return -6)))
     (return -6)))
 
+;; A keyring open returns a handle, close returns zero, and buffer operations return a bounded byte count.
+(def adm_s_seal_reply ((kind i64) (rc i64) (cap i64)) -> i64
+  (if (= kind 11) (return (if (= rc 0) 0 (call-leaf adm_s_map_status 3 rc))))
+  (if (< rc 0) (return (call-leaf adm_s_map_status 3 rc)))
+  (if (or (= rc 0) (and (!= kind 10) (> rc cap))) (return -13))
+  (return (if (and (= kind 0) (!= rc cap)) -6 0)))
+
+;; Plan public seal/open input bytes (8/9), or post-commit routing (0: empty, 1: caller, 2: pending).
+;; A sync envelope adds 64 bytes. Salt occupies the first 24 bytes of the seal request only.
+(def adm_s_sync_io ((kind i64) (dir i64) (n i64) (dst i64) (cap i64)) -> i64
+  (if (and (= dst 0) (!= cap 0)) (return -1))
+  (if (= kind 0)
+    (progn
+      (if (= n 0) (return 0))
+      (if (u> n 3669952) (return -1))
+      (return (if (u< cap (+ n 64)) 2 1))))
+  (if (or (= n 0) (and (!= dir 1) (!= dir 2))) (return -1))
+  (if (= kind 9) (return (if (u> n 3670016) -1 n)))
+  (return (if (or (!= kind 8) (u> n 3669952)) -1 (+ n 24))))
+
 ;; Verify 16-byte ADMR v1 framing + hardware-computed CRC32C; writes status into out_st[0] and returns 1 iff valid.
 (def adm_s_admr_verify_hdr ((resp (slice u8)) (calc_crc i64) (out_st (ptr i64 mut))) -> i64
   (let ((n i64 (len resp)))
@@ -582,7 +602,13 @@
           (return 1)))))
   (return -1))
 
-;; Plan core ops: mode 0=drain_log_scan/lost_range, 1=ckpt_plan, 2=vec_reopen_plan, 3=vec_export_cap, 4=sync_precheck/page_round/cap.
+;; Bound the ADMQ frame before adding peer and plaintext lengths. Pass reserves 16 spare bytes.
+(def adm_s_sync_cap ((pass i64) (peer i64) (raw i64)) -> i64
+  (if (!= pass 0) (return (if (u> peer 16777168) -11 (+ peer 64))))
+  (if (or (u> peer 16777154) (u> raw (- 16777154 peer))) (return -11))
+  (return (+ (+ 62 peer) raw)))
+
+;; Core plans: 0 drain scan/loss, 1 checkpoint, 2 vector reopen, 3 export capacity, 4 page rounding.
 (def adm_s_core_op_plan ((mode i64) (buf (slice u8)) (vals (ptr i64)) (out (ptr i64 mut))) -> i64
   (if (ptr-null? vals) (return -1))
   (if (= mode 0)
@@ -631,20 +657,13 @@
       (return (if (u> cap mx) mx cap))))
   (if (= mode 4)
     (let ((sub i64 (ptr-load-i64 vals 0)))
-      (if (= sub 0)
-        (let ((dir i64 (ptr-load-i64 vals 1)) (il i64 (ptr-load-i64 vals 2)) (mi i64 (ptr-load-i64 vals 3))
-              (hb i64 (ptr-load-i64 vals 4)) (oc i64 (ptr-load-i64 vals 5)))
-          (if (or (= il 0) (u> il mi) (and (!= dir 1) (!= dir 2)) (and (= hb 0) (!= oc 0))) (return -1))
-          (return 0)))
       (if (= sub 1)
         (let* ((ba i64 (ptr-load-i64 vals 1)) (ml i64 (ptr-load-i64 vals 2)) (ps i64 (ptr-load-i64 vals 3))
                (pg i64 (if (>= ps 4096) ps 4096)) (rd i64 (bit-and (+ ml (- pg 1)) (bit-not (- pg 1)))))
           (if (ptr-null? out) (return 0))
-          (ptr-put-i64! out 0 ba) (ptr-put-i64! out 1 (+ ba rd)) (return 1)))
-      (if (= sub 2)
-        (let ((pl i64 (ptr-load-i64 vals 1)) (rl i64 (ptr-load-i64 vals 2)))
-          (if (or (u> pl 16777154) (u> rl (- 16777154 pl))) (return -11))
-          (return (+ (+ 62 pl) rl))))))
+          (ptr-put-i64! out 0 ba)
+          (ptr-put-i64! out 1 (+ ba rd))
+          (return 1)))))
   (if (= mode 5)
     (let ((sub i64 (ptr-load-i64 vals 0)))
       (if (= sub 0)
@@ -1166,16 +1185,12 @@
           (return 0)))))
   (if (= mode 4)
     (let ((isp i64 (ptr-load-i64 vals 0)) (role i64 (ptr-load-i64 vals 1)) (inl i64 (ptr-load-i64 vals 2))
-          (v0 i64 (ptr-load-i64 vals 3)) (v1 i64 (ptr-load-i64 vals 4)) (pl i64 (ptr-load-i64 vals 5)))
-      (if (ptr-null? out) (return -1))
-      (if (= isp 0)
-        (progn
-          (if (or (and (!= role 0) (!= role 1)) (u< inl 1) (u> inl 3670016) (< v0 0) (< v1 0)) (return -1))
-          (ptr-put-i64! out 0 (if (= role 0) 1 2)) (ptr-put-i64! out 1 (if (= role 0) 2 1))
-          (return 0)))
-      (if (or (< v0 0) (< v1 0)) (return -1))
-      (if (u> pl 16777168) (return -11))
-      (ptr-put-i64! out 0 0) (ptr-put-i64! out 1 1) (ptr-put-i64! out 2 (+ pl 64))
+          (v0 i64 (ptr-load-i64 vals 3)) (v1 i64 (ptr-load-i64 vals 4)))
+      (if (or (ptr-null? out) (< v0 0) (< v1 0)) (return -1))
+      (if (and (= isp 0) (or (u> role 1) (u< inl 1) (u> inl 3670016))) (return -1))
+      (let ((dir i64 (if (!= isp 0) 0 (+ role 1))))
+        (ptr-put-i64! out 0 dir)
+        (ptr-put-i64! out 1 (if (= dir 1) 2 1)))
       (return 0)))
   (if (= mode 5)
     (let ((sub i64 (ptr-load-i64 vals 0)) (a i64 (ptr-load-i64 vals 1)) (b i64 (ptr-load-i64 vals 2)))
