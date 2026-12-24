@@ -1108,8 +1108,9 @@ guest reset a live device (unsupported)")
       (let ((_c2 i64 (linux-syscall 3 tfd))) (put-u32! fds 8 0xffffffff)))
     (return 0)))
 
-;; Handles KVM_EXIT_HLT for one vCPU: flushes deferred kicks (vmm_halt_queue), runs idle lazy prefault backfill
-;; when no event is pending and wakes >= 3, then polls call eventfds (2 ms timeout) and drains ready notifications.
+;; Handles KVM_EXIT_HLT for one vCPU: flushes deferred kicks (vmm_halt_queue), rechecks guest RX/TX used rings
+;; before polling, runs idle lazy prefault backfill when no event is pending and wakes >= 3, then polls call
+;; eventfds (2 ms timeout) and drains ready notifications.
 ;; vinfo packs vfd | (lo << 32) | (hi << 40). dev_meta[0..288): fds[8][8] u32 @0, configured[8] u32 @256.
 ;; vstate[0..80): ctr[7]@0, lazy[3]@56.
 ;; scr needs >= 288 bytes (pf_scr[128]@0, one[8]@128, x[8]@136, pollfd[16]@144..272).
@@ -1122,6 +1123,8 @@ guest reset a live device (unsupported)")
         (lo i64 (bit-and (shr vinfo 32) 255))
         (hi i64 (bit-and (shr vinfo 40) 255))
         (nfds i64 0)
+        (cfg_mask i64 0)
+        (txwait_mask i64 0)
         (k i64 0))
     (if (or (> lo hi) (> hi 8)) (return (call-leaf vmm_err 63 22)))
     (put-u64! scr 128 1)
@@ -1135,7 +1138,8 @@ guest reset a live device (unsupported)")
                  (k1 i64 (load-u32 dev_meta (+ fo 16)))
                  (c0 i64 (load-u32 dev_meta (+ fo 20)))
                  (c1 i64 (load-u32 dev_meta (+ fo 24))))
-            (slice-sub qsub mem qo 24578)
+            (slice-sub qsub mem qo 24580)
+            (set! cfg_mask (bit-or cfg_mask (shl 1 kk)))
             (let ((plan i64 (call-leaf vmm_halt_queue qsub)))
               (if (!= (bit-and plan 1) 0)
                 (let ((_w1 i64 (linux-syscall 1 k1 (+ scr_addr 128) 8))) (set! _w1 0)))
@@ -1148,12 +1152,30 @@ guest reset a live device (unsupported)")
                 (set! nfds (+ nfds 1)))
               (if (!= (bit-and plan 4) 0)
                 (let ((po i64 (+ 144 (shl nfds 3))))
+                  (set! txwait_mask (bit-or txwait_mask (shl 1 kk)))
                   (put-u32! scr po c1)
                   (put-u16! scr (+ po 4) 1)
                   (put-u16! scr (+ po 6) 0)
                   (set! nfds (+ nfds 1))))))))
       (set! k (+ k 1)))
     (if (= nfds 0) (return 0))
+    ;; Fast-RX/TX recheck: if vhost-net already advanced RX used idx (K-RXU+2 @12290 vs K-H-RXLAST @80),
+    ;; or TX used idx while guest is waiting on TX completions (K-TXU+2 @24578 vs K-H-TXLAST @104),
+    ;; wake immediately without entering poll().
+    (fence-acq)
+    (set! k lo)
+    (while (and (< k hi) (< k 8))
+      (let* ((kk i64 (bit-and k 7))
+             (bit i64 (shl 1 kk)))
+        (if (!= (bit-and cfg_mask bit) 0)
+          (let ((qo i64 (+ q_gpa (shl kk 23))))
+            (if (or (!= (load-u16 mem (+ qo 12290)) (bit-and (load-u64 mem (+ qo 80)) 65535))
+                    (and (!= (bit-and txwait_mask bit) 0)
+                         (!= (load-u16 mem (+ qo 24578)) (bit-and (load-u64 mem (+ qo 104)) 65535))))
+              (progn
+                (put-u64! vstate 32 (+ (load-u64 vstate 32) 1))
+                (return 0))))))
+      (set! k (+ k 1)))
     (slice-sub lazy vstate 56 24)
     (let ((at_gpa i64 (load-u64 lazy 0)))
       (if (and (u< at_gpa (load-u64 lazy 8)) (u>= (load-u64 vstate 32) 3)
