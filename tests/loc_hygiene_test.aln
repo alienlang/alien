@@ -211,6 +211,52 @@
                       "check_pre_push.aln still exits 0 and suppresses output when advisory child exits non-zero" fa))))))
     f3))
 
+;; E2E check: sync-doc-links & check_pre_push reject hardcoded scratch build paths.
+(def- test-scratch-build-hygiene ((run-bin str) (root str) (fails i64)) -> i64
+  (!io !fs-ro !fs !exec !try)
+  (sh/with-temp-dir "scratch-hyg-" (lambda ((td str)) -> i64
+    (let* ((lib-d (sh/path-join root "lib"))
+           (sdl (sh/path-join root "tools/scripts/sync-doc-links.aln"))
+           (cpp (sh/path-join root "tools/scripts/check_pre_push.aln"))
+           (ba (cat "build/" "alien"))
+           (env-p (append (clean-git-env)
+                    (list (cons "PATH" (cat (sh/path-join root "build") ":"
+                                            (sh/getenv-or "PATH" "/usr/bin:/bin"))))))
+           (_i (init-git-repo td))
+           (_w0 (list (wr-rel td "README.md" "# Repo\n")
+                      (wr-rel td "docs/README.md" "# Docs\n")
+                      (wr-rel td "tests/ok.aln" "(def ok () \"/tmp/my_test_out\")\n")))
+           (_a0 (git-ok td (list "add" "-A")))
+           (_c0 (git-ok td (list "commit" "-q" "-m" "seed")))
+           (_wb (wr-rel td "tests/leak.aln"
+                  (cat "(def a () \"/" "tmp/abc/" ba "-compiler\")\n"
+                       "(def b () \"/" "tmp/" ba "-run\")\n")))
+           (_ab (git-ok td (list "add" "tests/leak.aln")))
+           (r-sdl-b (sh/exec-env env-p
+                      (list run-bin "--lib-dir" lib-d sdl "--root" td "--check") ""))
+           (r-cpp-b (sh/exec-in-dir td env-p
+                      (list run-bin "--lib-dir" lib-d cpp "--staged"
+                            "--trusted-ref" "HEAD") ""))
+           (f1 (chk (and (fx= (at r-sdl-b 0) 1)
+                         (s/contains (at r-sdl-b 2) "[CODE-HOME-LEAK] tests/leak.aln:1:")
+                         (s/contains (at r-sdl-b 2) "[CODE-HOME-LEAK] tests/leak.aln:2:")
+                         (not (fx= (at r-cpp-b 0) 0))
+                         (s/contains (at r-cpp-b 1) (cat "tmp/.../" ba "*")))
+                    "sync-doc-links & check_pre_push reject hardcoded scratch build paths"
+                    fails))
+           (_wo (wr-rel td "tests/leak.aln"
+                  (cat "(def ok () (list \"/tmp/foo/build/other\" \"" ba
+                       "\" \"var/tmp/x/" ba "\"))\n")))
+           (_ao (git-ok td (list "add" "tests/leak.aln")))
+           (r-sdl-o (sh/exec-env env-p
+                      (list run-bin "--lib-dir" lib-d sdl "--root" td "--check") ""))
+           (r-cpp-o (sh/exec-in-dir td env-p
+                      (list run-bin "--lib-dir" lib-d cpp "--staged"
+                            "--trusted-ref" "HEAD") "")))
+      (chk (and (fx= (at r-sdl-o 0) 0) (fx= (at r-cpp-o 0) 0))
+           "sync-doc-links & check_pre_push allow non-leak /tmp outputs & relative paths"
+           f1)))))
+
 ;; Entry point: runs self-test, --help, --summary (serial, parallel, edges), --advisory-diff, and check_pre_push trust/failure tests.
 (def xa-cli-main () -> i64 (!io !fs-ro !fs !exec !try)
   (let* ((sc (sh/getenv "ALIEN_SCRIPT_PATH"))
@@ -228,6 +274,7 @@
                           (fb (test-advisory-modes run-bin root td fa))
                           (fc (test-summary-edges run-bin root td fb)))
                      (test-pre-push-trust run-bin root td fc)))))
-             (f2 (test-summary-parallel run-bin root f1)))
+             (f1b (test-summary-parallel run-bin root f1))
+             (f2 (test-scratch-build-hygiene run-bin root f1b)))
         (print (if (fx= f2 0) "[PASS] loc_hygiene_test: ALL PASSED" (cat "[FAIL] loc_hygiene_test: " (str f2) " FAILED")))
         (if (fx= f2 0) 0 1)))))

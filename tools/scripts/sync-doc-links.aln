@@ -2472,7 +2472,8 @@
                    (and (not (hyg/sdh-ci-contains raw "/home/"))
                         (not (hyg/sdh-ci-contains raw "/users/"))
                         (not (hyg/sdh-ci-contains raw (cat "/" "data/repos/")))
-                        (not (hyg/sdh-ci-contains raw (cat "/" "data/users/")))))
+                        (not (hyg/sdh-ci-contains raw (cat "/" "data/users/")))
+                        (not (hyg/sdh-ci-contains raw (cat "/build/" "alien")))))
              errs-rev
              (scan-code-lines-home rel (s/split-lines raw) 1 errs-rev))))))))
 
@@ -2518,10 +2519,11 @@
           (scan-code-dir-entries root rel-dir abs (s/sort-strings ents) depth errs-rev)))
       errs-rev)))
 
-;; Checks tools/scripts, non-regress tests, bench, and examples scripts (.aln/.mjs/.js/.py/.sh) for hardcoded local home paths.
+;; Checks lib, tools, non-regress tests, bench, and examples scripts for home/scratch leaks.
 (def- check-code-home-leaks ((root str)) -> StrList (!fs-ro !try)
   (->> nil
-    (scan-code-home-root root "tools/scripts" 3)
+    (scan-code-home-root root "lib" 4)
+    (scan-code-home-root root "tools" 4)
     (scan-code-home-root root "tests" 4)
     (scan-code-home-root root "bench" 4)
     (scan-code-home-root root "examples" 4)

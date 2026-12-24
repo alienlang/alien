@@ -2556,6 +2556,104 @@
                (cat (nth 1 r-bex-ok) (nth 2 r-bex-ok)))))
     t))
 
+;; Verify [CODE-HOME-LEAK] rejects hardcoded scratch-build compiler/binary paths
+;; (/tmp|var/tmp|private/tmp|private/var/tmp|dev/shm/.../build/alien*) with zero FPs.
+(def- test-sync-code-scratch-build-leaks ((root str) (work str)) -> bool (!io !fs !exec)
+  (let* ((runner (cat root "/build/alien-run"))
+         (script (cat root "/tools/scripts/sync-doc-links.aln"))
+         (repo (cat work "/code_scratch_repo"))
+         (ba (cat "build/" "alien"))
+         (_mk (r13-exec (list "mkdir" "-p" (cat repo "/docs") (cat repo "/tests/sub")
+                              (cat repo "/lib") (cat repo "/tools/t")
+                              (cat repo "/bench/b") (cat repo "/examples/e"))))
+         (_rm (write-file (cat repo "/README.md") "# Repo\n"))
+         (_dr (write-file (cat repo "/docs/README.md") "# Docs\n"))
+         (_t-bad
+           (write-file (cat repo "/tests/sub/scratch_test.aln")
+             (cat "/" "tmp/abc/" ba "\n"
+                  "(def f1 () \"/" "tmp/a/b/" ba "-compiler\")\n"
+                  "(def f2 () '/" "tmp/x/" ba "-run')\n"
+                  ";; /" "tmp/x/" ba "-link\n"
+                  "(def f3 () \"/" "tmp/" ba "\")\n"
+                  "(def f4 () (list \"/" "tmp/ok\" \"/" "tmp/bad/" ba "\"))\n"
+                  "(def f5 () \"/" "tmp/x/build/other/" ba "-fmt\")\n"
+                  "(def f6 () \"PATH=http://proxy:/" "tmp/x/" ba "\")\n"
+                  "(def f7 () \"https://example.com?bin=/" "tmp/x/" ba "\")\n"
+                  "(def f8 () \"file:///" "tmp/x/" ba "\")\n"
+                  "(def f9 () \"file://localhost/" "tmp/x/" ba "\")\n"
+                  "(def f10 () \"-I/" "tmp/x/" ba "\")\n"
+                  "(def f11 () \"/" "TMP/Foo/Build/Alien-Run\")\n"
+                  "(def f12 () (list \"/" "home/jdoe/x\" \"/" "tmp/z/" ba "\"))\n"
+                  "(def f13 () \"/" "var/tmp/x/" ba "\")\n"
+                  "(def f14 () \"/" "private/tmp/x/" ba "\")\n"
+                  "(def f15 () \"/" "private/var/tmp/x/" ba "\")\n"
+                  "(def f16 () \"/" "dev/shm/x/" ba "\")\n"
+                  "(def f17 () \"https://example.com/tmp/ok /" "tmp/bad/" ba "\")\n"
+                  "(def f18 () \"var/tmp/ok /" "tmp/bad/" ba "\")\n")))
+         (_l-bad (write-file (cat repo "/lib/leak.aln")
+                   (cat "(def lb () \"/" "tmp/w1/" ba "\")\n")))
+         (_tl-bad (write-file (cat repo "/tools/t/leak.aln")
+                    (cat "(def tl () \"/" "tmp/w2/" ba "-run\")\n")))
+         (_b-bad (write-file (cat repo "/bench/b/run.sh")
+                   (cat "BIN=/" "tmp/w3/" ba "-ml-rt\n")))
+         (_e-bad (write-file (cat repo "/examples/e/demo.aln")
+                   (cat "(def ex () \"/" "tmp/w4/" ba "\")\n")))
+         (r-bad (r13-exec (list runner script "--root" repo "--check")))
+         (eb (nth 2 r-bad))
+         (p-t "[CODE-HOME-LEAK] tests/sub/scratch_test.aln:")
+         (_0 (r13-assert
+               (and (fx= (nth 0 r-bad) 1)
+                    (r13-contains eb (cat p-t "1: hardcoded scratch build path '/"
+                                          "tmp/.../" ba "*'"))
+                    (r13-contains eb (cat p-t "2:")) (r13-contains eb (cat p-t "3:"))
+                    (r13-contains eb (cat p-t "4:")) (r13-contains eb (cat p-t "5:"))
+                    (r13-contains eb (cat p-t "6:")) (r13-contains eb (cat p-t "7:"))
+                    (r13-contains eb (cat p-t "8:")) (r13-contains eb (cat p-t "9:"))
+                    (r13-contains eb (cat p-t "10:")) (r13-contains eb (cat p-t "11:"))
+                    (r13-contains eb (cat p-t "12:")) (r13-contains eb (cat p-t "13:"))
+                    (r13-contains eb (cat p-t "14: hardcoded local home path '/home/'"))
+                    (r13-contains eb (cat p-t "14: hardcoded scratch build path '/"
+                                          "tmp/.../" ba "*'"))
+                    (r13-contains eb (cat p-t "15: hardcoded scratch build path '/"
+                                          "var/tmp/.../" ba "*'"))
+                    (r13-contains eb (cat p-t "16: hardcoded scratch build path '/"
+                                          "private/tmp/.../" ba "*'"))
+                    (r13-contains eb (cat p-t "17: hardcoded scratch build path '/"
+                                          "private/var/tmp/.../" ba "*'"))
+                    (r13-contains eb (cat p-t "18: hardcoded scratch build path '/"
+                                          "dev/shm/.../" ba "*'"))
+                    (r13-contains eb (cat p-t "19:")) (r13-contains eb (cat p-t "20:"))
+                    (r13-contains eb "[CODE-HOME-LEAK] lib/leak.aln:1:")
+                    (r13-contains eb "[CODE-HOME-LEAK] tools/t/leak.aln:1:")
+                    (r13-contains eb "[CODE-HOME-LEAK] bench/b/run.sh:1:")
+                    (r13-contains eb "[CODE-HOME-LEAK] examples/e/demo.aln:1:"))
+               "sync-doc-extra catches scratch-build leaks in tests/lib/tools/bench/examples"
+               (cat (nth 1 r-bad) eb)))
+         (_t-ok
+           (write-file (cat repo "/tests/sub/scratch_test.aln")
+             (cat "(def ok1 () \"/tmp/my_test_out\")\n"
+                  "(def ok2 () \"/tmp/foo/build/other\")\n"
+                  "/tmp/foo/build/alie\n"
+                  "(def ok3 () (list \"" ba "\" \"./" ba "\"))\n"
+                  "(def ok4 () \"var/tmp/foo/" ba "\")\n"
+                  "(def ok5 () \"/tmp/x/my" ba "\")\n"
+                  "(def ok6 () \"exec -a /tmp/fake_dir/alien ./" ba "\")\n"
+                  "(def ok7 () \"/tmp/ok:./" ba "\")\n"
+                  "(def ok8 () \"/tmp/ok=./" ba "\")\n"
+                  "(def ok9 () \"/tmp/ok?./" ba "\")\n"
+                  "(def ok10 () \"/tmp/ok&./" ba "\")\n"
+                  "(def ok11 () \"https://example.com/tmp/foo/" ba "\")\n"
+                  "trailing /tmp/\n")))
+         (_l-ok (write-file (cat repo "/lib/leak.aln") "(def lb () 0)\n"))
+         (_tl-ok (write-file (cat repo "/tools/t/leak.aln") "(def tl () 0)\n"))
+         (_b-ok (write-file (cat repo "/bench/b/run.sh") (cat "BIN=" ba "\n")))
+         (_e-ok (write-file (cat repo "/examples/e/demo.aln") "(def ex () 0)\n"))
+         (r-ok (r13-exec (list runner script "--root" repo "--check")))
+         (_1 (r13-assert (fx= (nth 0 r-ok) 0)
+               "sync-doc-extra allows non-leak /tmp outputs, build/other, var/tmp, URLs"
+               (cat (nth 1 r-ok) (nth 2 r-ok)))))
+    t))
+
 ;; Verify [X64-OPCODE-MAX] and automatic docs/*-GUIDE.md [GUIDE-TIMELESS] enforcement.
 (def- test-sync-x64-opcode-max ((root str) (work str)) -> bool (!io !fs !exec)
   (let* ((runner (cat root "/build/alien-run"))
@@ -3118,6 +3216,7 @@ theorem t2 : True := trivial
                  (test-sync-lean-cross-docs root work)
                  (test-sync-lean-pillar-drift root work)
                  (test-sync-code-home-leaks root work)
+                 (test-sync-code-scratch-build-leaks root work)
                  (test-sync-x64-opcode-max root work)
                  (test-sync-bench-output-count root work)
                  (test-sync-bench-output-audio-rt root work)

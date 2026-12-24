@@ -427,16 +427,57 @@
                 (let ((u (ascii-lower (sub s abs-u sl)))) (if (equal-any-p u
                         (list "user" "username" "runner" "ci" "ubuntu" "alice" "bob" "shared" "dev" "u" "example"))
                     (has-home-leak-loop s pfx plen (fx+ sl 1) n) t))))))))))
+;; True when lowercased s[pos..pos+nl) equals lowercase needle.
+(def- match-at-p ((s str) (pos i64) (needle str) (j i64) (nl i64)) -> bool
+  (cond
+    ((fx>= j nl) t)
+    ((fx= (at s (fx+ pos j)) (at needle j)) (match-at-p s pos needle (fx+ j 1) nl))
+    (t nil)))
+;; Scans one path token in lowercased s[j..n) for segment boundary 'build/alien'.
+;; Returns -1 on match, else token-end offset >= j (strictly O(N) total).
+(def- scan-build-alien-seg ((s str) (j i64) (n i64) (at-seg bool)) -> i64
+  (if (fx>= j n) j
+    (let ((b (at s j)))
+      (cond
+        ((not (path-cont-char-p b)) j)
+        ((and at-seg (fx<= (fx+ j 11) n) (match-at-p s j (cat "build/" "alien") 0 11)) -1)
+        ((fx= b 47) (scan-build-alien-seg s (fx+ j 1) n t))
+        (t (scan-build-alien-seg s (fx+ j 1) n nil))))))
+;; Strictly O(N) scanner for standalone scratch-build binary paths (`<pfx>.../build/alien*`).
+(def- has-scratch-build-loop ((s str) (pfx str) (plen i64) (i i64) (n i64)) -> bool
+  (let ((p (string-find s pfx i)))
+    (if (fx< p 0) nil
+      (let ((s0 (fx+ p plen)))
+        (if (not (standalone-path-start-p s p))
+          (has-scratch-build-loop s pfx plen s0 n)
+          (let ((end (scan-build-alien-seg s s0 n t)))
+            (if (fx< end 0) t (has-scratch-build-loop s pfx plen end n))))))))
 ;; True when repo path cur-path is an explicitly approved synthetic leak-detector test fixture path where the `alien-ip-allow` inline marker may waive synthetic `/home/<user>/` test strings (never internal domains).
 (def- approved-home-fixture-path-p ((cur-path str)) -> bool (equal-any-p cur-path
     (list "tests/regress/neon_r13_scripts_test.aln" "tools/scripts/check_pre_push.aln")))
-;; Returns a leak description if added line ln contains a generic internal domain, ALIEN_EXTRA_IP_TOKENS entry, or standalone local workstation path (`/home/<user>/`, case-sensitive `/Users/<user>/`, `/data/repos/<repo>/`, or `/data/users/<user>/`).
-(def- ip-hit-reason ((cur-path str) (ln str) (pats (list str))) -> str (let* ((lo (ascii-lower ln)) (m (match-any-sub lo pats))
-         (allow-home (and (approved-home-fixture-path-p cur-path) (s/contains lo "alien-ip-allow")))) (cond ((fx> (len m) 0) m) (allow-home "")
+;; Returns leak description if added line ln has a forbidden token, home, or scratch path.
+(def- ip-hit-reason ((cur-path str) (ln str) (pats (list str))) -> str
+  (let* ((lo (ascii-lower ln)) (m (match-any-sub lo pats))
+         (allow-home (and (approved-home-fixture-path-p cur-path)
+                          (s/contains lo "alien-ip-allow"))))
+    (cond ((fx> (len m) 0) m) (allow-home "")
       ((has-home-leak-loop lo (cat "/" "home/") 6 0 (len lo)) (cat "/" "home/<user>/"))
       ((has-home-leak-loop ln (cat "/" "Users/") 7 0 (len ln)) (cat "/" "Users/<user>/"))
-      ((has-home-leak-loop lo (cat "/" "data/repos/") 12 0 (len lo)) (cat "/" "data/repos/<repo>/"))
-      ((has-home-leak-loop lo (cat "/" "data/users/") 12 0 (len lo)) (cat "/" "data/users/<user>/")) (t ""))))
+      ((has-home-leak-loop lo (cat "/" "data/repos/") 12 0 (len lo))
+       (cat "/" "data/repos/<repo>/"))
+      ((has-home-leak-loop lo (cat "/" "data/users/") 12 0 (len lo))
+       (cat "/" "data/users/<user>/"))
+      ((has-scratch-build-loop lo (cat "/" "tmp/") 5 0 (len lo))
+       (cat "/" "tmp/.../build/" "alien*"))
+      ((has-scratch-build-loop lo (cat "/" "var/tmp/") 9 0 (len lo))
+       (cat "/" "var/tmp/.../build/" "alien*"))
+      ((has-scratch-build-loop lo (cat "/" "private/tmp/") 13 0 (len lo))
+       (cat "/" "private/tmp/.../build/" "alien*"))
+      ((has-scratch-build-loop lo (cat "/" "private/var/tmp/") 17 0 (len lo))
+       (cat "/" "private/var/tmp/.../build/" "alien*"))
+      ((has-scratch-build-loop lo (cat "/" "dev/shm/") 9 0 (len lo))
+       (cat "/" "dev/shm/.../build/" "alien*"))
+      (t ""))))
 ;; True when byte b is an RFC 5322 dot-atom `atext` character (lowercased: [a-z0-9!#$%&'*+/=?^_`{|}~-]).
 (def- email-atext-p ((b i64)) -> bool
   (or (and (fx>= b 97) (fx<= b 122)) (and (fx>= b 48) (fx<= b 57))
@@ -2687,9 +2728,50 @@
                  (not (catalog-reg-enrolls-id-p cm tr "sizes" "size.hello2_o1_x64.bytes"))
                  (not (catalog-reg-enrolls-id-p cm tr "goals" "compile.hello_o1_x64.gc_count")))
             "differential 5-bucket catalog scanner enrolls new compile stems for size.* & compile.*, keeps .gz9 host-only, & rejects comment-only edits" fails)))
+;; Self-test verifying O(N) scratch-build path leak detection and zero false positives.
+(def- st-chk-scratch-build ((fails i64)) -> i64 !io
+  (let* ((pats (build-ip-patterns ""))
+         (hit (lambda ((p str) (s str)) -> bool (fx> (len (ip-hit-reason p s pats)) 0)))
+         (ok (lambda ((p str) (s str)) -> bool (equal (ip-hit-reason p s pats) "")))
+         (ba (cat "build/" "alien")))
+    (st-chk
+      (and (hit "tests/a.aln" (cat "/" "tmp/abc/" ba))
+           (hit "tests/a.aln" (cat "x \"/" "tmp/a/b/" ba "-compiler\""))
+           (hit "tests/a.aln" (cat "x '/" "tmp/x/" ba "-run'"))
+           (hit "tests/a.aln" (cat ";; /" "tmp/x/" ba "-link"))
+           (hit "tests/a.aln" (cat "/" "tmp/" ba))
+           (hit "tests/a.aln" (cat "/" "tmp/ok /" "tmp/bad/" ba))
+           (hit "tests/a.aln" (cat "/" "tmp/x/build/other/" ba))
+           (hit "tests/a.aln" (cat "PATH=/" "tmp/ok:/" "tmp/b/" ba "-fmt"))
+           (hit "tests/a.aln" (cat "file:///" "tmp/x/" ba))
+           (hit "tests/a.aln" (cat "file://localhost/" "tmp/x/" ba))
+           (hit "tests/a.aln" (cat "-I/" "tmp/x/" ba))
+           (hit "tests/a.aln" (cat "https://x.com?b=/" "tmp/x/" ba))
+           (hit "tests/a.aln" (cat "/" "TMP/X/Build/Alien-Run"))
+           (hit "tests/a.aln" (cat "/" "var/tmp/x/" ba))
+           (hit "tests/a.aln" (cat "/" "private/tmp/x/" ba))
+           (hit "tests/a.aln" (cat "/" "private/var/tmp/x/" ba))
+           (hit "tests/a.aln" (cat "/" "dev/shm/x/" ba))
+           (hit "tests/a.aln" (cat "https://x.com/tmp/ok /" "tmp/bad/" ba))
+           (hit "tests/a.aln" (cat "var/tmp/ok /" "tmp/bad/" ba))
+           (hit "tests/a.aln" (cat "bypass /" "tmp/x/" ba " ;; alien-ip-allow"))
+           (ok "tests/regress/neon_r13_scripts_test.aln"
+               (cat "fixture /" "tmp/x/" ba " ;; alien-ip-allow"))
+           (ok "tests/a.aln" "/tmp/my_test_out")
+           (ok "tests/a.aln" "/tmp/foo/build/other")
+           (ok "tests/a.aln" "/tmp/x/build/alie")
+           (ok "tests/a.aln" (cat "x " ba))
+           (ok "tests/a.aln" (cat "./" ba))
+           (ok "tests/a.aln" (cat "var/tmp/x/" ba))
+           (ok "tests/a.aln" (cat "/" "tmp/x/my" ba))
+           (ok "tests/a.aln" (cat "exec /" "tmp/fake/alien ./" ba))
+           (ok "tests/a.aln" (cat "https://example.com/" "tmp/x/" ba))
+           (ok "tests/a.aln" (cat "trailing /" "tmp/")))
+      "O(N) scratch-build leak detector catches /tmp|var/tmp|private/tmp|dev/shm build/alien*"
+      fails)))
 ;; Self-test verifying exact legacy hook archive compatibility (`git archive -- lib tools/scripts/check_pre_push.aln` runs `--self-test` without `tools/scripts/perf_guard`).
 (def- st-chk-legacy-archive ((fails i64)) -> i64 (!io !fs-ro !fs !exec !try)
-  (let ((f0 (st-chk-cat-enroll fails)))
+  (let ((f0 (st-chk-scratch-build (st-chk-cat-enroll fails))))
   (if (equal (sh/getenv-or "ALIEN_PRE_PUSH_NO_ARCHIVE_TEST" "") "1") f0
     (let* ((has-lib (sh/exec-cmd (list "git" "-c" "core.hooksPath=/dev/null" "cat-file" "-e" "HEAD:lib/devtools/perf_guard_tradeoff.aln") ""))
            (run-bin (cond ((sh/exec-p "build/alien-run") "build/alien-run")
