@@ -69,7 +69,7 @@
       nil nil "make crypto-extract")
     (direct-entry "alien-extracted" "bench/verify/verif_targets.aln" "AlienExtracted"
       "bench/verify/alien_extracted.lean" t nil (list "bench/verify/alien_proofs.lean")
-      "./build/alien-lean --file bench/verify/verif_targets.aln --module AlienExtracted --import-prelude --out bench/verify/alien_extracted.lean")
+      "./build/alien-lean --file bench/verify/verif_targets.aln --module AlienExtracted --import-prelude --typed --out bench/verify/alien_extracted.lean" "typed")
     (direct-entry "contracts-demo" "bench/verify/contracts_demo.aln" "ContractsDemo"
       "bench/verify/contracts_demo.lean" nil nil (list "bench/verify/contracts_demo.lean")
       "./build/alien-lean --file bench/verify/contracts_demo.aln --module ContractsDemo --out bench/verify/contracts_demo.lean")
@@ -127,17 +127,17 @@
 ;; Compression, math, SwissTable, and checked wire-protocol extraction checks.
 (def- manifest-codecs-and-wire () -> (list CheckEntry)
   (list
-    (suite-entry "zstd" "roots" "-"
+    (suite-entry "zstd" "roots" "typed"
       (list "bench/verify/zstd/ZstdFseExtracted.lean" "bench/verify/zstd/ZstdFrameExtracted.lean")
       (list "lib/zstd_fse.aln" "lib/zstd_huff.aln" "lib/zstd.aln" "lib/zstd_seq.aln"
             "lib/compress_bytes.aln" "lib/compress_output.aln" "lib/compress_xxh.aln"
             "bench/verify/zstd/zstd_roots.txt" "bench/verify/zstd/ZstdFseHuffContract.txt"
             "bench/verify/zstd/ZstdSeqFrameContract.txt")
       (list "bench/verify/zstd/ZstdFseHuffProof.lean" "bench/verify/zstd/ZstdSeqFrameProof.lean"))
-    (suite-entry "codec" "roots" "-" (list "bench/verify/codec/CodecEmitExtracted.lean")
+    (suite-entry "codec" "roots" "typed" (list "bench/verify/codec/CodecEmitExtracted.lean")
       (list "lib/codec_emit.aln" "bench/verify/codec/codec_roots.txt")
       (list "bench/verify/codec/CodecEmitProof.lean"))
-    (suite-entry "f32-math" "slice-roots" "-" (list "bench/verify/f32_math/F32MathExtracted.lean")
+    (suite-entry "f32-math" "slice-roots" "typed" (list "bench/verify/f32_math/F32MathExtracted.lean")
       (list "lib/f32_math.aln" "bench/verify/f32_math/f32_math_roots.txt")
       (list "bench/verify/f32_math/F32MathProof.lean"))
     (rv-entry "typed-pilot-f32" "F32MathTypedExtracted"
@@ -164,7 +164,7 @@
             "lib/db/acr_dist_alnr.aln" "lib/db/sql_render.aln" "lib/db/pager_inline.aln")
       (list "bench/verify/typed_pilot/AlienDbTypedPilot.lean")
       "./bench/verify/run_verify.aln --typed-pilot-extract")
-    (suite-entry "swiss-map" "roots" "-" (list "bench/verify/swiss_map/SwissMapExtracted.lean")
+    (suite-entry "swiss-map" "roots" "typed" (list "bench/verify/swiss_map/SwissMapExtracted.lean")
       (list "lib/swiss_map.aln" "bench/verify/swiss_map/swiss_roots.txt")
       (list "bench/verify/swiss_map/SwissMapProof.lean"))
     (suite-entry "wire-checked" "imports" "typed" (list "bench/verify/wire_checked/WireCheckedExtracted.lean")
@@ -2416,6 +2416,7 @@
   (cond
     ((equal p "bench/verify/alien_proofs.lean")
      (cons t (list (cons "bench/verify/AlienPrelude.lean" "AlienPrelude")
+                   (cons "bench/verify/AlienTypedPrelude.lean" "AlienTypedPrelude")
                    (cons "bench/verify/alien_extracted.lean" "alien_extracted"))))
     ((equal p "bench/u64/U64AluProofs.lean")
      (cons t nil))

@@ -3663,19 +3663,19 @@
     (rv-touch-extraction)
     (rv-touch-kit-extraction)
     (rv-game-extraction)
-    (vec "ZstdFseExtracted" 'extracted "bench/verify/zstd/ZstdFseExtracted.lean" "lib/zstd_huff.aln"
+    (vec "ZstdFseExtracted" 'extracted-typed "bench/verify/zstd/ZstdFseExtracted.lean" "lib/zstd_huff.aln"
          "@manifest:bench/verify/zstd/zstd_roots.txt")
     (vec "ZstdFseTypedExtracted" 'extracted-typed "bench/verify/typed_pilot/ZstdFseTypedExtracted.lean" "lib/zstd_huff.aln"
          "@manifest:bench/verify/zstd/zstd_roots.txt#ZstdFseExtracted")
-    (vec "ZstdFrameExtracted" 'extracted "bench/verify/zstd/ZstdFrameExtracted.lean" "lib/zstd.aln"
+    (vec "ZstdFrameExtracted" 'extracted-typed "bench/verify/zstd/ZstdFrameExtracted.lean" "lib/zstd.aln"
          "@manifest:bench/verify/zstd/zstd_roots.txt")
-    (vec "CodecEmitExtracted" 'extracted "bench/verify/codec/CodecEmitExtracted.lean" "lib/codec_emit.aln"
+    (vec "CodecEmitExtracted" 'extracted-typed "bench/verify/codec/CodecEmitExtracted.lean" "lib/codec_emit.aln"
          "@manifest:bench/verify/codec/codec_roots.txt")
-    (vec "F32MathExtracted" 'extracted "bench/verify/f32_math/F32MathExtracted.lean" "lib/f32_math.aln"
+    (vec "F32MathExtracted" 'extracted-typed "bench/verify/f32_math/F32MathExtracted.lean" "lib/f32_math.aln"
          "@manifest-slice:bench/verify/f32_math/f32_math_roots.txt")
     (vec "F32MathTypedExtracted" 'extracted-typed "bench/verify/typed_pilot/F32MathTypedExtracted.lean" "lib/f32_math.aln"
          "@manifest-slice:bench/verify/f32_math/f32_math_roots.txt#F32MathExtracted")
-    (vec "SwissMapExtracted" 'extracted "bench/verify/swiss_map/SwissMapExtracted.lean" "lib/swiss_map.aln"
+    (vec "SwissMapExtracted" 'extracted-typed "bench/verify/swiss_map/SwissMapExtracted.lean" "lib/swiss_map.aln"
          "@manifest:bench/verify/swiss_map/swiss_roots.txt")))
 
 ;; Checked wire/protocol/format codec extractions (WireChecked through TarChecked).
@@ -4684,7 +4684,7 @@
 ;; reactive PAL offsets, wasm32 staging row-cap guards, ALNR routing/move-ranges, SQL identifier filters, and
 ;; pager inline codec bounds directly from eleven shipped lib/db/*.aln modules.
 (def rv-db-extraction ()
-  (vec "AlienDbExtracted" 'extracted "bench/verify/db/AlienDbExtracted.lean"
+  (vec "AlienDbExtracted" 'extracted-typed "bench/verify/db/AlienDbExtracted.lean"
        (cat "lib/db/backup_enc.aln,lib/db/embed_wasm_wal.aln,lib/db/types.aln,"
             "lib/db/pager_wb.aln,lib/db/pager_vacuum.aln,lib/db/dw_dist_htap.aln,"
             "lib/db/embed_reactive_core.aln,lib/db/embed_wasm_accounts.aln,"
@@ -4736,7 +4736,7 @@
 ;; Extract pure AlienDB Mobile HLC, LWW register, 120-bit RowDigest, 61-bit MixedKey, ADML/ADMP/ADMC bounds,
 ;; wasm32 decode budget, and checkpoint net-gain roots directly from seven shipped lib/db_mobile/*.aln modules.
 (def rv-db-mobile-extraction ()
-  (vec "DbMobileExtracted" 'extracted "bench/verify/db_mobile/DbMobileExtracted.lean"
+  (vec "DbMobileExtracted" 'extracted-typed "bench/verify/db_mobile/DbMobileExtracted.lean"
        (cat "lib/db_mobile/scalar.aln,lib/db_mobile/registers.aln,lib/db_mobile/sync_tree.aln,"
             "lib/db_mobile/log.aln,lib/db_mobile/proto.aln,lib/db_mobile/admit.aln,"
             "lib/db_mobile/sync.aln")
@@ -9045,7 +9045,7 @@
       (let ((pr (rv-check-extracted-fresh verify-dir prelude "--emit-prelude")))
         (if (eq (car pr) 'ok)
           (rv-check-extracted-fresh verify-dir extracted
-            "--file bench/verify/verif_targets.aln --module AlienExtracted --import-prelude")
+            "--file bench/verify/verif_targets.aln --module AlienExtracted --import-prelude --typed")
           pr)))))
 
 ;; Reject workload diagnostics that would invalidate an otherwise successful proof run.
@@ -9065,7 +9065,7 @@
     (let* ((t0 (sys-time-ns))
            (res (sh/exec-timeout timeout-s nil
                   (list alien-lean "--file" verif-targets "--out" extracted-lean "--module" "AlienExtracted"
-                        "--import-prelude" "--stats")
+                        "--import-prelude" "--typed" "--stats")
                   ""))
            (t1 (sys-time-ns))
            (rc (at res 0)))
@@ -9664,7 +9664,6 @@
   (let* ((compiler (at tools 0))
          (alien-lean (at tools 1))
          (alien-opt (at tools 2))
-         (alien-ir-verify (at tools 3))
          (alien-run (at tools 4))
          (verif-targets (sh/path-join verify-dir "verif_targets.aln"))
          (vt-elf (sh/path-join tmp-dir "verif_targets.elf"))
@@ -9717,6 +9716,7 @@
                                      (mk-snap (and (sh/mkdir-p snap-dir) (sh/chmod "700" snap-dir)))
                                      (audit-specs (list
                                                     (vec "alien_prelude" prelude-lean)
+                                                    (vec "typed_prelude" (sh/path-join verify-dir "AlienTypedPrelude.lean"))
                                                     (vec "extracted" extracted-lean)
                                                     (vec "alien_proofs" alien-proofs)
                                                     (vec "c_proofs" c-proofs)
@@ -9772,165 +9772,195 @@
                                                              (cons 'err (cat "Failed to write " oc-in ": " (cdr w-oc))))))
                                             (if (not (eq (car mac-sp-r) 'ok))
                                               mac-sp-r
-                                              (let* ((mac-specs (cdr mac-sp-r))
-                                                     (lth (rv-lean-threads cpus verify-jobs))
-                                                     (hj (at lth 0))
-                                                     (mj (at lth 1))
-                                                     (sj (at lth 2))
-                                                     (st-jobs (rv-selftest-jobs cpus verify-jobs))
-                                                     (old-lp (if (has env-map "LEAN_PATH") (get env-map "LEAN_PATH") nil))
-                                                     (lp-ap (list (cons "LEAN_PATH" (rv-prepend-lean-path tmp-dir old-lp))))
-                                                     (lp-ir (list (cons "LEAN_PATH" (rv-prepend-lean-path tmp-dir old-lp))))
-                                                     ;; Dispatch the longest independent kernel checks first, reading ONLY private snapshots.
-                                                     (heavy-first (list
-                                                                    (vec "suite:macro_proofs" (list lean-bin "-j" hj (get snap-map "macro_proofs")) nil nil step-timeout)
-                                                                    (vec "suite:security_invariants" (list lean-bin "-j" hj (get snap-map "security_invariants")) nil nil step-timeout)))
-                                                     (w1-core (list
-                                                                (vec "suite:actor_sandbox_proofs" (list lean-bin "-j" hj (get snap-map "actor_sandbox_proofs")) nil nil step-timeout)
-                                                                (vec "suite:compiler_proofs" (list lean-bin "-j" hj "-R" snap-dir "-o" compiler-proofs-olean (get snap-map "compiler_proofs")) nil nil step-timeout)
-                                                                (vec "alien_prelude" (list lean-bin "-j" hj "-DwarningAsError=true" "-R" snap-dir "-o" prelude-olean (get snap-map "alien_prelude")) nil nil step-timeout)
-                                                                (vec "suite:opt_rules" (list lean-bin "-j" hj "-R" snap-dir "-o" opt-rules-olean (get snap-map "opt_rules")) nil nil step-timeout)
-                                                                (vec "suite:gc_hamt_proofs" (list lean-bin "-j" mj (get snap-map "gc_hamt_proofs")) nil nil step-timeout)
-                                                                (vec "ir_o1_prep" (list compiler "--call" "xa-dump-air-lean-to" "--aln-file-arg" verif-targets "--arg" ir-o1-lean) nil nil step-timeout)
-                                                                (vec "ir_o2_prep" (list compiler "--call" "xa-dump-air-lean-o2-to" "--aln-file-arg" verif-targets "--arg" ir-o2-lean) nil nil step-timeout)
-                                                                (vec "oc_prep" (list alien-opt "--file" oc-in "--out" oc-out-lisp "--emit-lean-proof" oc-lean "--stats") nil nil step-timeout)
-                                                                (vec "c_proofs" (list lean-bin "-j" mj (get snap-map "c_proofs")) nil nil step-timeout)
-                                                                (vec "vtc" (list compiler "--call" "xa-compile-air-m4b-elf-packed" "--aln-file-arg" verif-targets "--out-elf" vt-elf) nil nil step-timeout)
-                                                                (vec "builtin_laws" (list alien-opt "--list-builtin-laws") nil nil step-timeout)
-                                                                (vec "neg:t15_record_neg_missing" (list lean-bin (sh/path-join verify-dir "t15_record_neg_missing.lean")) nil nil step-timeout)
-                                                                (vec "neg:t15_record_neg_extra" (list lean-bin (sh/path-join verify-dir "t15_record_neg_extra.lean")) nil nil step-timeout)
-                                                                (vec "neg:t15_record_neg_dupkey" (list lean-bin (sh/path-join verify-dir "t15_record_neg_dupkey.lean")) nil nil step-timeout)
-                                                                (vec "neg:t18_neg_record_port_zero" (list lean-bin (sh/path-join verify-dir "t18_neg_record_port_zero.lean")) nil nil step-timeout)
-                                                                (vec "neg:t18_neg_open_extra_absent" (list lean-bin (sh/path-join verify-dir "t18_neg_open_extra_absent.lean")) nil nil step-timeout)
-                                                                (vec "neg:t18_neg_list_bad_elem" (list lean-bin (sh/path-join verify-dir "t18_neg_list_bad_elem.lean")) nil nil step-timeout)
-                                                                (vec "neg:t18_neg_vec_set_bad_elem" (list lean-bin (sh/path-join verify-dir "t18_neg_vec_set_bad_elem.lean")) nil nil step-timeout)
-(vec "neg:t18a_neg_closed_skip" (list lean-bin (sh/path-join verify-dir "t18a_neg_closed_skip.lean")) nil nil step-timeout)
-                                                                (vec "neg:t18a_neg_fix61_bigint" (list lean-bin (sh/path-join verify-dir "t18a_neg_fix61_bigint.lean")) nil nil step-timeout)
-                                                                (vec "neg:t18a_neg_trap_default" (list lean-bin (sh/path-join verify-dir "t18a_neg_trap_default.lean")) nil nil step-timeout)
-                                                                (vec "neg:t18b_forged_pure_io_neg"
-                                                                     (list alien-lean "--file" (sh/path-join verify-dir "t18b_forged_pure_io_neg.aln")
-                                                                           "--out" (sh/path-join tmp-dir "t18b_forged_pure_io_neg.lean")
-                                                                           "--module" "T18bForgedPureIoNeg")
-                                                                     nil nil step-timeout)))
+                                              (let ((rmap (rv-run-workload-jobs root verify-dir tmp-dir tools lean-bin cpus verify-jobs
+                                                            step-timeout lean-st-log ir-verify-log env-map snap-dir snap-map (cdr mac-sp-r)
+                                                            compiler-proofs-olean opt-rules-olean prelude-olean extracted-olean
+                                                            verif-targets vt-elf ir-o1-lean ir-o2-lean oc-in oc-out-lisp oc-lean)))
+                                                (rv-check-workload-results root verify-dir tmp-dir alien-run alien-lean lean-bin lean-ver
+                                                  verify-jobs step-timeout lean-st-log reused-st ir-verify-log env-map rmap
+                                                  extract-ms ext-stats live-defs suites raw-map strip-map lean-bpf-len rt-bpf-len
+                                                  mac-static-ms extracted-lean extracted-olean opt-rules-olean compiler-proofs-olean
+                                                  ir-o1-lean ir-o2-lean oc-lean)))))))))))))))))))))))))
 
-                                                     (w1-st (if (null lean-st-log)
-                                                              (cons (vec "selftest" (list alien-lean "--self-test" "--lean" lean-bin "--jobs" (str st-jobs)) nil nil step-timeout) w1-core)
-                                                              w1-core))
-                                                     (w1-cfg (if (null ir-verify-log)
-                                                               (append w1-st (list (vec "ir_cfg" (list alien-ir-verify "--self-test" "--compiler" compiler) nil root step-timeout)))
-                                                               w1-st))
-                                                     (init-specs (append heavy-first (append w1-cfg mac-specs)))
-                                                     (wait-entries (list
-                                                                     (vec (list "alien_prelude")
-                                                                          (vec "extracted" (list lean-bin "-j" hj "-DwarningAsError=true" "-R" snap-dir "-o" extracted-olean (get snap-map "extracted")) lp-ap nil step-timeout))
-                                                                     (vec (list "suite:compiler_proofs" "ir_o1_prep")
-                                                                          (vec "live_ir_o1" (list lean-bin (rv-live-ir-tstack-flag) "-j" mj ir-o1-lean) lp-ir nil step-timeout))
-                                                                     (vec (list "suite:compiler_proofs" "ir_o2_prep")
-                                                                          (vec "live_ir_o2" (list lean-bin (rv-live-ir-tstack-flag) "-j" mj ir-o2-lean) lp-ir nil step-timeout))
-                                                                     (vec (list "extracted")
-                                                                          (vec "alien_proofs" (list lean-bin "-j" sj "alien_proofs.lean") lp-ap snap-dir step-timeout))
-                                                                     (vec (list "suite:opt_rules" "oc_prep")
-                                                                          (vec "opt_cert" (list lean-bin "-j" sj oc-lean) lp-ir nil step-timeout))))
-                                                     (rmap (rv-run-dag verify-jobs init-specs wait-entries))
-                                                     (st-r (if (null lean-st-log) (get rmap "selftest") nil))
-                                                     (vtc-r (get rmap "vtc")))
-                                                (progn
-                                                  (print "")
-                                                  (print "--- Step 2: Run build/alien-lean --self-test ---")
-                                                  (if (not (null lean-st-log))
-                                                    (print "[OK] Reused verified alien-lean --self-test output")
-                                                    (progn
-                                                      (rv-write-stdout (at st-r 2))
-                                                      (rv-write-stderr (at st-r 3))))
-                                                  (if (and (null lean-st-log) (not (fx= (at st-r 1) 0)))
-                                                    (cons 'err-rc (at st-r 1))
-                                                    (let ((st-out (if (null lean-st-log) (at st-r 2) (cdr reused-st))))
-                                                      (progn
-                                                        (print "")
-                                                        (print "--- Step 3: Verify verif_targets.aln compiles cleanly & Extract Lean 4 ---")
-                                                        (if (not (fx= (at vtc-r 1) 0))
-                                                          (progn
-                                                            (rv-write-stderr (cat (at vtc-r 2) (at vtc-r 3)))
-                                                            (cons 'err-rc (at vtc-r 1)))
-                                                          (progn
-                                                            (print "[OK] bench/verify/verif_targets.aln passed native pure-by-default compilation")
-                                                            (print (cat "  Extraction (" (if (rv-gate-mode-p env-map) "1 run, gate mode" "median of 5") "): "
-                                                                        (f64->str extract-ms) " ms | " ext-stats))
-                                                            (print "[OK] AlienPrelude.lean and alien_extracted.lean match fresh alien-lean output")
-                                                            (let* ((r-pre (get rmap "alien_prelude"))
-                                                                   (r-ext (get rmap "extracted"))
-                                                                   (r-c (get rmap "c_proofs"))
-                                                                   (r-laws (get rmap "builtin_laws"))
-                                                                   (r-ir1-p (get rmap "ir_o1_prep"))
-                                                                   (r-ir2-p (get rmap "ir_o2_prep"))
-                                                                   (r-oc-p (get rmap "oc_prep"))
-                                                                   (sw1-rc (rv-check-wave1-suites-rc suites rmap))
-                                                                   (mac-pr-r (rv-verify-macro-probes rmap))
-                                                                   (t21-r (rv-t21-live-negatives alien-lean lean-bin verify-dir tmp-dir verify-jobs step-timeout))
-                                                                   (mac-probe-max (rv-max-probe-ms
-                                                                                    (list "mac:big_id" "mac:huge_id" "mac:vec_mtop" "mac:vec_vlit"
-                                                                                          "mac:dag2" "mac:cyc2" "mac:p5" "mac:p6a" "mac:p6b"
-                                                                                          "mac:p7" "mac:p8")
-                                                                                    rmap 0))
-                                                                   (live-macro-ms (rv-round-ms-2 (f64+ mac-static-ms (f64 mac-probe-max)))))
-                                                              (cond
-                                                                ((not (fx= (at r-pre 1) 0))
-                                                                 (cons 'err (cat "Lean failed on AlienPrelude.lean (exit " (str (at r-pre 1)) ")\n" (at r-pre 2) (at r-pre 3))))
-                                                                ((not (fx= (at r-ext 1) 0))
-                                                                 (cons 'err (cat "Lean failed on alien_extracted.lean (exit " (str (at r-ext 1)) ")\n" (at r-ext 2) (at r-ext 3))))
-                                                                ((not (eq (car sw1-rc) 'ok)) sw1-rc)
-                                                                ((not (fx= (at r-c 1) 0))
-                                                                 (cons 'err (cat "Lean failed on c_model_proofs.lean (exit " (str (at r-c 1)) ")\n" (at r-c 2) (at r-c 3))))
-                                                                ((not (eq (car (rv-t15-expected-failures (rv-t15-neg-fixtures) rmap)) 'ok))
-                                                                 (rv-t15-expected-failures (rv-t15-neg-fixtures) rmap))
-                                                                ((not (fx>= (string-find st-out "[PASS] t15-traits-records-lean4" 0) 0))
-                                                                 (cons 'err (cat "alien-lean --self-test did not report [PASS] t15-traits-records-lean4 (live aIsRec_<h>"
-                                                                                 " predicates, eager aMapGetOr and their kernel-refuted negatives)")))
-                                                                ((not (fx>= (string-find st-out "[PASS] t18-refcontainers-records-lean4" 0) 0))
-                                                                 (cons 'err (cat "alien-lean --self-test did not report [PASS] t18-refcontainers-records-lean4 (live"
-                                                                                 " refined containers, refined record fields, open records and their kernel-refuted negatives)")))
-                                                                ((not (fx>= (string-find st-out "[PASS] t18a-patterns-lean4" 0) 0))
-                                                                 (cons 'err (cat "alien-lean --self-test did not report [PASS] t18a-patterns-lean4 (live record and"
-                                                                                 " type patterns, aIsFix61, lazy defaults and their kernel-refuted negatives)")))
-                                                                ((not (eq (car (rv-t18b-expected-failures rmap)) 'ok))
-                                                                 (rv-t18b-expected-failures rmap))
-                                                                ((not (fx>= (string-find st-out "[PASS] t18b-eff-traits-dyn-lean4" 0) 0))
-                                                                 (cons 'err (cat "alien-lean --self-test did not report [PASS] t18b-eff-traits-dyn-lean4"
-                                                                                 " (pure effect-trait monomorphization, fail-closed impure/dyn checks, and kernel-refuted negative)")))
-                                                                ((not (fx>= (string-find st-out "[PASS] t21d-dyn-refines-lean4" 0) 0))
-                                                                 (cons 'err (cat "alien-lean --self-test did not report [PASS] t21d-dyn-refines-lean4"
-                                                                                 " (closed-world dyn, inline refinements, kernel-refuted negatives and decide witnesses)")))
-                                                                ((not (eq (car t21-r) 'ok)) t21-r)
-                                                                ((not (fx= (at r-laws 1) 0))
-                                                                 (cons 'err (cat "alien-opt --list-builtin-laws failed (exit " (str (at r-laws 1)) "):\n" (at r-laws 3))))
-                                                                ((not (fx= (at r-ir1-p 1) 0))
-                                                                 (cons 'err (cat "xa-dump-air-lean-to failed (exit " (str (at r-ir1-p 1)) "):\n" (at r-ir1-p 3))))
-                                                                ((not (fx= (at r-ir2-p 1) 0))
-                                                                 (cons 'err (cat "xa-dump-air-lean-o2-to failed (exit " (str (at r-ir2-p 1)) "):\n" (at r-ir2-p 3))))
-                                                                ((not (fx= (at r-oc-p 1) 0))
-                                                                 (cons 'err (cat "alien-opt --emit-lean-proof failed (exit " (str (at r-oc-p 1)) "):\n" (at r-oc-p 3))))
-                                                                ((not (eq (car mac-pr-r) 'ok)) mac-pr-r)
-                                                                ((not (sh/file-p extracted-olean))
-                                                                 (cons 'err "Missing precompiled alien_extracted.olean!"))
-                                                                ((not (sh/file-p compiler-proofs-olean))
-                                                                 (cons 'err "Missing precompiled alien_compiler_proofs.olean!"))
-                                                                ((not (sh/file-p opt-rules-olean))
-                                                                 (cons 'err "Missing precompiled alien_opt_rules.olean!"))
-                                                                (t
-                                                                 (let ((ir1-v (rv-validate-live-ir-prep ir-o1-lean "xa-dump-air-lean-to"))
-                                                                       (ir2-v (rv-validate-live-ir-prep ir-o2-lean "xa-dump-air-lean-o2-to"))
-                                                                       (oc-v (rv-validate-opt-cert-prep oc-lean)))
-                                                                   (cond
-                                                                     ((not (eq (car ir1-v) 'ok)) ir1-v)
-                                                                     ((not (eq (car ir2-v) 'ok)) ir2-v)
-                                                                     ((not (eq (car oc-v) 'ok)) oc-v)
-                                                                     (t
-                                                                      (rv-finish-after-waves root verify-dir tmp-dir alien-run lean-ver st-out ir-verify-log
-                                                                        env-map extract-ms ext-stats live-defs suites raw-map strip-map
-                                                                        lean-bpf-len rt-bpf-len live-macro-ms
-                                                                        extracted-lean extracted-olean opt-rules-olean compiler-proofs-olean
-                                                                        ir-o1-lean ir-o2-lean oc-lean (cdr ir1-v) (cdr ir2-v) (cdr oc-v)
-                                                                        rmap rmap)))))))))))))))))))))))))))))))))))))
+;; Compile audited sources in dependency order; the typed prelude needs the boxed prelude first.
+(def rv-run-workload-jobs
+  (root verify-dir tmp-dir tools lean-bin cpus verify-jobs step-timeout lean-st-log ir-verify-log env-map
+   snap-dir snap-map mac-specs compiler-proofs-olean opt-rules-olean prelude-olean extracted-olean
+   verif-targets vt-elf ir-o1-lean ir-o2-lean oc-in oc-out-lisp oc-lean) (!io !fs !exec !actors !try)
+  (let* ((compiler (at tools 0))
+         (alien-lean (at tools 1))
+         (alien-opt (at tools 2))
+         (alien-ir-verify (at tools 3))
+         (lth (rv-lean-threads cpus verify-jobs))
+         (hj (at lth 0))
+         (mj (at lth 1))
+         (sj (at lth 2))
+         (st-jobs (rv-selftest-jobs cpus verify-jobs))
+         (old-lp (if (has env-map "LEAN_PATH") (get env-map "LEAN_PATH") nil))
+         (lp-ap (list (cons "LEAN_PATH" (rv-prepend-lean-path tmp-dir old-lp))))
+         (lp-ir (list (cons "LEAN_PATH" (rv-prepend-lean-path tmp-dir old-lp))))
+         ;; Dispatch the longest independent kernel checks first, reading ONLY private snapshots.
+         (heavy-first (list
+                        (vec "suite:macro_proofs" (list lean-bin "-j" hj (get snap-map "macro_proofs")) nil nil step-timeout)
+                        (vec "suite:security_invariants" (list lean-bin "-j" hj (get snap-map "security_invariants")) nil nil step-timeout)))
+         (w1-core (list
+                    (vec "suite:actor_sandbox_proofs" (list lean-bin "-j" hj (get snap-map "actor_sandbox_proofs")) nil nil step-timeout)
+                    (vec "suite:compiler_proofs" (list lean-bin "-j" hj "-R" snap-dir "-o" compiler-proofs-olean (get snap-map "compiler_proofs")) nil nil step-timeout)
+                    (vec "alien_prelude" (list lean-bin "-j" hj "-DwarningAsError=true" "-R" snap-dir "-o" prelude-olean (get snap-map "alien_prelude")) nil nil step-timeout)
+                    (vec "suite:opt_rules" (list lean-bin "-j" hj "-R" snap-dir "-o" opt-rules-olean (get snap-map "opt_rules")) nil nil step-timeout)
+                    (vec "suite:gc_hamt_proofs" (list lean-bin "-j" mj (get snap-map "gc_hamt_proofs")) nil nil step-timeout)
+                    (vec "ir_o1_prep" (list compiler "--call" "xa-dump-air-lean-to" "--aln-file-arg" verif-targets "--arg" ir-o1-lean) nil nil step-timeout)
+                    (vec "ir_o2_prep" (list compiler "--call" "xa-dump-air-lean-o2-to" "--aln-file-arg" verif-targets "--arg" ir-o2-lean) nil nil step-timeout)
+                    (vec "oc_prep" (list alien-opt "--file" oc-in "--out" oc-out-lisp "--emit-lean-proof" oc-lean "--stats") nil nil step-timeout)
+                    (vec "c_proofs" (list lean-bin "-j" mj (get snap-map "c_proofs")) nil nil step-timeout)
+                    (vec "vtc" (list compiler "--call" "xa-compile-air-m4b-elf-packed" "--aln-file-arg" verif-targets "--out-elf" vt-elf) nil nil step-timeout)
+                    (vec "builtin_laws" (list alien-opt "--list-builtin-laws") nil nil step-timeout)
+                    (vec "neg:t15_record_neg_missing" (list lean-bin (sh/path-join verify-dir "t15_record_neg_missing.lean")) nil nil step-timeout)
+                    (vec "neg:t15_record_neg_extra" (list lean-bin (sh/path-join verify-dir "t15_record_neg_extra.lean")) nil nil step-timeout)
+                    (vec "neg:t15_record_neg_dupkey" (list lean-bin (sh/path-join verify-dir "t15_record_neg_dupkey.lean")) nil nil step-timeout)
+                    (vec "neg:t18_neg_record_port_zero" (list lean-bin (sh/path-join verify-dir "t18_neg_record_port_zero.lean")) nil nil step-timeout)
+                    (vec "neg:t18_neg_open_extra_absent" (list lean-bin (sh/path-join verify-dir "t18_neg_open_extra_absent.lean")) nil nil step-timeout)
+                    (vec "neg:t18_neg_list_bad_elem" (list lean-bin (sh/path-join verify-dir "t18_neg_list_bad_elem.lean")) nil nil step-timeout)
+                    (vec "neg:t18_neg_vec_set_bad_elem" (list lean-bin (sh/path-join verify-dir "t18_neg_vec_set_bad_elem.lean")) nil nil step-timeout)
+(vec "neg:t18a_neg_closed_skip" (list lean-bin (sh/path-join verify-dir "t18a_neg_closed_skip.lean")) nil nil step-timeout)
+                    (vec "neg:t18a_neg_fix61_bigint" (list lean-bin (sh/path-join verify-dir "t18a_neg_fix61_bigint.lean")) nil nil step-timeout)
+                    (vec "neg:t18a_neg_trap_default" (list lean-bin (sh/path-join verify-dir "t18a_neg_trap_default.lean")) nil nil step-timeout)
+                    (vec "neg:t18b_forged_pure_io_neg"
+                         (list alien-lean "--file" (sh/path-join verify-dir "t18b_forged_pure_io_neg.aln")
+                               "--out" (sh/path-join tmp-dir "t18b_forged_pure_io_neg.lean")
+                               "--module" "T18bForgedPureIoNeg")
+                         nil nil step-timeout)))
+
+         (w1-st (if (null lean-st-log)
+                  (cons (vec "selftest" (list alien-lean "--self-test" "--lean" lean-bin "--jobs" (str st-jobs)) nil nil step-timeout) w1-core)
+                  w1-core))
+         (w1-cfg (if (null ir-verify-log)
+                   (append w1-st (list (vec "ir_cfg" (list alien-ir-verify "--self-test" "--compiler" compiler) nil root step-timeout)))
+                   w1-st))
+         (init-specs (append heavy-first (append w1-cfg mac-specs)))
+         (wait-entries (list
+                         (vec (list "alien_prelude")
+                              (vec "typed_prelude" (list lean-bin "-j" hj "-DwarningAsError=true" "-R" snap-dir "-o" (sh/path-join tmp-dir "AlienTypedPrelude.olean") (get snap-map "typed_prelude")) lp-ap nil step-timeout))
+                         (vec (list "typed_prelude")
+                              (vec "extracted" (list lean-bin "-j" hj "-DwarningAsError=true" "-R" snap-dir "-o" extracted-olean (get snap-map "extracted")) lp-ap nil step-timeout))
+                         (vec (list "suite:compiler_proofs" "ir_o1_prep")
+                              (vec "live_ir_o1" (list lean-bin (rv-live-ir-tstack-flag) "-j" mj ir-o1-lean) lp-ir nil step-timeout))
+                         (vec (list "suite:compiler_proofs" "ir_o2_prep")
+                              (vec "live_ir_o2" (list lean-bin (rv-live-ir-tstack-flag) "-j" mj ir-o2-lean) lp-ir nil step-timeout))
+                         (vec (list "extracted")
+                              (vec "alien_proofs" (list lean-bin "-j" sj "alien_proofs.lean") lp-ap snap-dir step-timeout))
+                         (vec (list "suite:opt_rules" "oc_prep")
+                              (vec "opt_cert" (list lean-bin "-j" sj oc-lean) lp-ir nil step-timeout)))))
+    (rv-run-dag verify-jobs init-specs wait-entries)))
+
+;; Fail closed on missing evidence before forwarding the snapshot to the final checks.
+(def rv-check-workload-results
+  (root verify-dir tmp-dir alien-run alien-lean lean-bin lean-ver verify-jobs step-timeout lean-st-log
+   reused-st ir-verify-log env-map rmap extract-ms ext-stats live-defs suites raw-map strip-map
+   lean-bpf-len rt-bpf-len mac-static-ms extracted-lean extracted-olean opt-rules-olean compiler-proofs-olean
+   ir-o1-lean ir-o2-lean oc-lean) (!io !fs !exec !actors !try)
+  (let* ((st-r (if (null lean-st-log) (get rmap "selftest") nil))
+         (vtc-r (get rmap "vtc")))
+    (progn
+      (print "")
+      (print "--- Step 2: Run build/alien-lean --self-test ---")
+      (if (not (null lean-st-log))
+        (print "[OK] Reused verified alien-lean --self-test output")
+        (progn
+          (rv-write-stdout (at st-r 2))
+          (rv-write-stderr (at st-r 3))))
+      (if (and (null lean-st-log) (not (fx= (at st-r 1) 0)))
+        (cons 'err-rc (at st-r 1))
+        (let ((st-out (if (null lean-st-log) (at st-r 2) (cdr reused-st))))
+          (progn
+            (print "")
+            (print "--- Step 3: Verify verif_targets.aln compiles cleanly & Extract Lean 4 ---")
+            (if (not (fx= (at vtc-r 1) 0))
+              (progn
+                (rv-write-stderr (cat (at vtc-r 2) (at vtc-r 3)))
+                (cons 'err-rc (at vtc-r 1)))
+              (progn
+                (print "[OK] bench/verify/verif_targets.aln passed native pure-by-default compilation")
+                (print (cat "  Extraction (" (if (rv-gate-mode-p env-map) "1 run, gate mode" "median of 5") "): "
+                            (f64->str extract-ms) " ms | " ext-stats))
+                (print "[OK] AlienPrelude.lean and alien_extracted.lean match fresh alien-lean output")
+                (let* ((r-pre (get rmap "alien_prelude"))
+                       (r-typed (get rmap "typed_prelude"))
+                       (r-ext (get rmap "extracted"))
+                       (r-c (get rmap "c_proofs"))
+                       (r-laws (get rmap "builtin_laws"))
+                       (r-ir1-p (get rmap "ir_o1_prep"))
+                       (r-ir2-p (get rmap "ir_o2_prep"))
+                       (r-oc-p (get rmap "oc_prep"))
+                       (sw1-rc (rv-check-wave1-suites-rc suites rmap))
+                       (mac-pr-r (rv-verify-macro-probes rmap))
+                       (t21-r (rv-t21-live-negatives alien-lean lean-bin verify-dir tmp-dir verify-jobs step-timeout))
+                       (mac-probe-max (rv-max-probe-ms
+                                        (list "mac:big_id" "mac:huge_id" "mac:vec_mtop" "mac:vec_vlit"
+                                              "mac:dag2" "mac:cyc2" "mac:p5" "mac:p6a" "mac:p6b"
+                                              "mac:p7" "mac:p8")
+                                        rmap 0))
+                       (live-macro-ms (rv-round-ms-2 (f64+ mac-static-ms (f64 mac-probe-max)))))
+                  (cond
+                    ((not (fx= (at r-pre 1) 0))
+                     (cons 'err (cat "Lean failed on AlienPrelude.lean (exit " (str (at r-pre 1)) ")\n" (at r-pre 2) (at r-pre 3))))
+                    ((not (fx= (at r-typed 1) 0))
+                     (cons 'err (cat "Lean failed on AlienTypedPrelude.lean (exit " (str (at r-typed 1)) ")\n" (at r-typed 2) (at r-typed 3))))
+                    ((not (fx= (at r-ext 1) 0))
+                     (cons 'err (cat "Lean failed on alien_extracted.lean (exit " (str (at r-ext 1)) ")\n" (at r-ext 2) (at r-ext 3))))
+                    ((not (eq (car sw1-rc) 'ok)) sw1-rc)
+                    ((not (fx= (at r-c 1) 0))
+                     (cons 'err (cat "Lean failed on c_model_proofs.lean (exit " (str (at r-c 1)) ")\n" (at r-c 2) (at r-c 3))))
+                    ((not (eq (car (rv-t15-expected-failures (rv-t15-neg-fixtures) rmap)) 'ok))
+                     (rv-t15-expected-failures (rv-t15-neg-fixtures) rmap))
+                    ((not (fx>= (string-find st-out "[PASS] t15-traits-records-lean4" 0) 0))
+                     (cons 'err (cat "alien-lean --self-test did not report [PASS] t15-traits-records-lean4 (live aIsRec_<h>"
+                                     " predicates, eager aMapGetOr and their kernel-refuted negatives)")))
+                    ((not (fx>= (string-find st-out "[PASS] t18-refcontainers-records-lean4" 0) 0))
+                     (cons 'err (cat "alien-lean --self-test did not report [PASS] t18-refcontainers-records-lean4 (live"
+                                     " refined containers, refined record fields, open records and their kernel-refuted negatives)")))
+                    ((not (fx>= (string-find st-out "[PASS] t18a-patterns-lean4" 0) 0))
+                     (cons 'err (cat "alien-lean --self-test did not report [PASS] t18a-patterns-lean4 (live record and"
+                                     " type patterns, aIsFix61, lazy defaults and their kernel-refuted negatives)")))
+                    ((not (eq (car (rv-t18b-expected-failures rmap)) 'ok))
+                     (rv-t18b-expected-failures rmap))
+                    ((not (fx>= (string-find st-out "[PASS] t18b-eff-traits-dyn-lean4" 0) 0))
+                     (cons 'err (cat "alien-lean --self-test did not report [PASS] t18b-eff-traits-dyn-lean4"
+                                     " (pure effect-trait monomorphization, fail-closed impure/dyn checks, and kernel-refuted negative)")))
+                    ((not (fx>= (string-find st-out "[PASS] t21d-dyn-refines-lean4" 0) 0))
+                     (cons 'err (cat "alien-lean --self-test did not report [PASS] t21d-dyn-refines-lean4"
+                                     " (closed-world dyn, inline refinements, kernel-refuted negatives and decide witnesses)")))
+                    ((not (eq (car t21-r) 'ok)) t21-r)
+                    ((not (fx= (at r-laws 1) 0))
+                     (cons 'err (cat "alien-opt --list-builtin-laws failed (exit " (str (at r-laws 1)) "):\n" (at r-laws 3))))
+                    ((not (fx= (at r-ir1-p 1) 0))
+                     (cons 'err (cat "xa-dump-air-lean-to failed (exit " (str (at r-ir1-p 1)) "):\n" (at r-ir1-p 3))))
+                    ((not (fx= (at r-ir2-p 1) 0))
+                     (cons 'err (cat "xa-dump-air-lean-o2-to failed (exit " (str (at r-ir2-p 1)) "):\n" (at r-ir2-p 3))))
+                    ((not (fx= (at r-oc-p 1) 0))
+                     (cons 'err (cat "alien-opt --emit-lean-proof failed (exit " (str (at r-oc-p 1)) "):\n" (at r-oc-p 3))))
+                    ((not (eq (car mac-pr-r) 'ok)) mac-pr-r)
+                    ((not (sh/file-p extracted-olean))
+                     (cons 'err "Missing precompiled alien_extracted.olean!"))
+                    ((not (sh/file-p compiler-proofs-olean))
+                     (cons 'err "Missing precompiled alien_compiler_proofs.olean!"))
+                    ((not (sh/file-p opt-rules-olean))
+                     (cons 'err "Missing precompiled alien_opt_rules.olean!"))
+                    (t
+                     (let ((ir1-v (rv-validate-live-ir-prep ir-o1-lean "xa-dump-air-lean-to"))
+                           (ir2-v (rv-validate-live-ir-prep ir-o2-lean "xa-dump-air-lean-o2-to"))
+                           (oc-v (rv-validate-opt-cert-prep oc-lean)))
+                       (cond
+                         ((not (eq (car ir1-v) 'ok)) ir1-v)
+                         ((not (eq (car ir2-v) 'ok)) ir2-v)
+                         ((not (eq (car oc-v) 'ok)) oc-v)
+                         (t
+                          (rv-finish-after-waves root verify-dir tmp-dir alien-run lean-ver st-out ir-verify-log
+                            env-map extract-ms ext-stats live-defs suites raw-map strip-map
+                            lean-bpf-len rt-bpf-len live-macro-ms
+                            extracted-lean extracted-olean opt-rules-olean compiler-proofs-olean
+                            ir-o1-lean ir-o2-lean oc-lean (cdr ir1-v) (cdr ir2-v) (cdr oc-v)
+                            rmap rmap)))))))))))))))
 
 ;; Complete post-wave checks, write timings.json, invoke audit_verif.aln, and run optional docs update.
 (def rv-finish-after-waves
@@ -11761,9 +11791,14 @@
          ((null (member "GameExtracted" imps))
           (cons 'err (cat label ": missing mandatory 'import GameExtracted'")))
          (t (cons 'ok nil)))))
+    (t (rv-check-data-imports raw label))))
+
+;; Data, compression, math and their typed pilot proofs.
+(def rv-check-data-imports (raw label)
+  (cond
     ((equal label "AlienDbExtractedProof.lean")
      (let* ((imps (rv-lean-file-imports raw))
-            (bad (rv-first-disallowed-import imps (list "Init" "AlienPrelude" "AlienDbExtracted"))))
+            (bad (rv-first-disallowed-import imps (list "Init" "AlienPrelude" "AlienTypedPrelude" "AlienDbExtracted"))))
        (cond
          ((not (null bad))
           (cons 'err (cat label ": forbidden import '" bad "' outside strict AlienDB Init-only allowlist")))
@@ -11781,7 +11816,7 @@
          (t (cons 'ok nil)))))
     ((equal label "ZstdFseHuffProof.lean")
      (let* ((imps (rv-lean-file-imports raw))
-            (bad (rv-first-disallowed-import imps (list "Init" "AlienPrelude" "ZstdFseExtracted"))))
+            (bad (rv-first-disallowed-import imps (list "Init" "AlienPrelude" "AlienTypedPrelude" "ZstdFseExtracted"))))
        (cond
          ((not (null bad))
           (cons 'err (cat label ": forbidden import '" bad "' outside strict Zstd Init-only allowlist")))
@@ -11835,7 +11870,7 @@
          (t (cons 'ok nil)))))
     ((equal label "F32MathProof.lean")
      (let* ((imps (rv-lean-file-imports raw))
-            (bad (rv-first-disallowed-import imps (list "Init" "AlienPrelude" "F32MathExtracted"))))
+            (bad (rv-first-disallowed-import imps (list "Init" "AlienPrelude" "AlienTypedPrelude" "F32MathExtracted"))))
        (cond
          ((not (null bad))
           (cons 'err (cat label ": forbidden import '" bad "' outside strict f32_math Init-only allowlist")))
@@ -11851,6 +11886,11 @@
          ((null (member "SwissMapExtracted" imps))
           (cons 'err (cat label ": missing mandatory 'import SwissMapExtracted'")))
          (t (cons 'ok nil)))))
+    (t (rv-check-wire-imports raw label))))
+
+;; Checked wire protocols and key formats.
+(def rv-check-wire-imports (raw label)
+  (cond
     ((equal label "WireCheckedProof.lean")
      (let* ((imps (rv-lean-file-imports raw))
             (bad (rv-first-disallowed-import imps (list "Init" "AlienPrelude" "AlienTypedPrelude" "AlienSimp" "WireCheckedExtracted"))))
@@ -11986,6 +12026,11 @@
          ((null (member "X509CheckedExtracted" imps))
           (cons 'err (cat label ": missing mandatory 'import X509CheckedExtracted'")))
          (t (cons 'ok nil)))))
+    (t (rv-check-format-imports raw label))))
+
+;; Checked message, executable, archive and image formats.
+(def rv-check-format-imports (raw label)
+  (cond
     ((equal label "CoseCheckedProof.lean")
      (let* ((imps (rv-lean-file-imports raw))
             (bad (rv-first-disallowed-import imps (list "Init" "AlienPrelude" "AlienTypedPrelude" "AlienSimp" "CoseCheckedExtracted"))))
@@ -12103,6 +12148,11 @@
          ((null (member "ZstdCheckedExtracted" imps))
           (cons 'err (cat label ": missing mandatory 'import ZstdCheckedExtracted'")))
          (t (cons 'ok nil)))))
+    (t (rv-check-codec-imports raw label))))
+
+;; Checked compression and storage codecs.
+(def rv-check-codec-imports (raw label)
+  (cond
     ((equal label "Lz4CheckedProof.lean")
      (let* ((imps (rv-lean-file-imports raw))
             (bad (rv-first-disallowed-import imps (list "Init" "AlienPrelude" "AlienTypedPrelude" "AlienSimp" "Lz4CheckedExtracted"))))
@@ -12229,6 +12279,11 @@
          ((null (member "NetPktCheckedExtracted" imps))
           (cons 'err (cat label ": missing mandatory 'import NetPktCheckedExtracted'")))
          (t (cons 'ok nil)))))
+    (t (rv-check-container-imports raw label))))
+
+;; Checked media and columnar containers.
+(def rv-check-container-imports (raw label)
+  (cond
     ((equal label "RtpRtcpCheckedProof.lean")
      (let* ((imps (rv-lean-file-imports raw))
             (bad (rv-first-disallowed-import imps (list "Init" "AlienPrelude" "AlienTypedPrelude" "RtpRtcpCheckedExtracted"))))
@@ -12283,6 +12338,11 @@
          ((null (member "EbmlCheckedExtracted" imps))
           (cons 'err (cat label ": missing mandatory 'import EbmlCheckedExtracted'")))
          (t (cons 'ok nil)))))
+    (t (rv-check-model-imports raw label))))
+
+;; Model, hardware, validator and OS imports.
+(def rv-check-model-imports (raw label)
+  (cond
     ((equal label "AlienDbSafety.lean")
      (let ((bad (rv-first-disallowed-import (rv-lean-file-imports raw) (list "Init"))))
        (if (null bad)

@@ -415,7 +415,7 @@ Passing `--typed` with `--import-prelude` to `build/alien-lean` emits an additiv
   scalar/fx/u64/tuple fragment (`inductive` ADT lowering is deferred).
 - **Structural & well-founded loop lowering:** Recognizes bounded/monotone pure self-recursive tail loops and lowers them inside `M.AlienNative` to `Nat.fold`, structural `List` recursion, or kernel-checked well-founded recursion (`termination_by ... decreasing_by ...`), emitting explicit fail-closed `-- [unbridged: manual conditional fuel bridge required; ...]` comments where manual conditional fuel bridges apply (`Array.foldl` and automatic loop fuel bridges are deferred).
 - **Two-module shared proof library (`make verify-typed-support`):**
-  [`bench/verify/AlienTypedPrelude.lean`](../bench/verify/AlienTypedPrelude.lean) (`287` public
+  [`bench/verify/AlienTypedPrelude.lean`](../bench/verify/AlienTypedPrelude.lean) (`289` public
   axiom-verified theorems, macro-free, leaving
   [`bench/verify/AlienPrelude.lean`](../bench/verify/AlienPrelude.lean) 100% untouched) supplies native
   helpers, embeddings, and 6 reusable lemma families; proof-only
@@ -620,7 +620,7 @@ Every detail below defines what a Lean 4 theorem over extracted Alien code **doe
 ### Complete Lean 4 Verification Inventory
 
 Across `bench/verify/**/*.lean` (excluding negative refutation fixtures `*_neg_*.lean`),
-**418** Lean 4 proof files prove **15,767 public / 22,450 total deduplicated theorems** with
+**418** Lean 4 proof files prove **15,935 public / 22,618 total deduplicated theorems** with
 **`0 sorry`** and **`0 axiom`** (shared `alien-lean` prelude theorems live once in
 [`bench/verify/AlienPrelude.lean`](../bench/verify/AlienPrelude.lean); totals include private
 helpers).
@@ -711,8 +711,8 @@ promotion into `.github/workflows/multi-target.yml`).
 - **Shared Typed Support Library & Proof-Only Tactic Pack:**
   - **Directory / Files:** [`bench/verify/`](../bench/verify/) (`AlienTypedPrelude.lean`, `AlienSimp.lean`)
   - **Files:** 2
-  - **Public Theorems:** 287
-  - **Total Theorems:** 294
+  - **Public Theorems:** 289
+  - **Total Theorems:** 296
   - **Make Target / Notes:** `make verify-typed-support` (also run by `make verify`; macro-free shared `alien-lean --typed` library + proof-only exact-4-macro tactic pack with negative containment tests)
 - **Core Security, Opt, Macro, Compiler, GC & Actor Suites:**
   - **Directory / Files:** [`bench/verify/`](../bench/verify/) (`alien_{security_invariants,opt_rules,macro_proofs,compiler_proofs,actor_sandbox_proofs,gc_hamt_proofs}.lean`)
@@ -813,14 +813,14 @@ promotion into `.github/workflows/multi-target.yml`).
 - **AlienDB Safety & Extracted Code:**
   - **Directory / Files:** [`bench/verify/db/`](../bench/verify/db/) ([`AlienDbSafety.lean`](../bench/verify/db/AlienDbSafety.lean), [`AlienDbExtracted.lean`](../bench/verify/db/AlienDbExtracted.lean), [`AlienDbExtractedProof.lean`](../bench/verify/db/AlienDbExtractedProof.lean))
   - **Files:** 3
-  - **Public Theorems:** 424
-  - **Total Theorems:** 626
+  - **Public Theorems:** 463
+  - **Total Theorems:** 665
   - **Make Target / Notes:** `make verify-db` (via `verify-domains`; `AlienDbSafety.lean` 356 public / 510 total + `AlienDbExtractedProof.lean` 68 public / 116 total, imports `AlienPrelude.lean`, frozen `AlienDbSafetyContract.txt` & `AlienDbExtractedContract.txt` verified in a clean Lean scope, extracted/prelude shadow rejection, and [`run_verify.aln --check-crypto-extraction AlienDbExtracted`](../bench/verify/run_verify.aln) 0-drift gate; regenerate via `./bench/verify/run_verify.aln --db-extract`)
 - **AlienDB Mobile Safety & Convergence:**
   - **Directory / Files:** [`bench/verify/db_mobile/`](../bench/verify/db_mobile/) ([`DbMobileExtracted.lean`](../bench/verify/db_mobile/DbMobileExtracted.lean), [`DbMobileExtractedProof.lean`](../bench/verify/db_mobile/DbMobileExtractedProof.lean), [`DbMobileProofs.lean`](../bench/verify/db_mobile/DbMobileProofs.lean))
   - **Files:** 3
-  - **Public Theorems:** 85
-  - **Total Theorems:** 295
+  - **Public Theorems:** 143
+  - **Total Theorems:** 353
   - **Make Target / Notes:** `make verify-db-mobile` (via `verify-domains`; `DbMobileExtractedProof.lean`
     (`-- @alien-proof: extracted`, 35 public / 82 total Init-only theorems directly over
     `alien-lean`-extracted `DbMobileExtracted.lean` from 7 shipped `lib/db_mobile/*.aln` modules, frozen by
@@ -1180,8 +1180,8 @@ promotion into `.github/workflows/multi-target.yml`).
 - **Zstandard RFC 8878 (Extracted + Operational Models):**
   - **Directory / Files:** [`bench/verify/zstd/`](../bench/verify/zstd/) (`ZstdFseExtracted`, `ZstdFrameExtracted`, `ZstdFseHuffProof`, `ZstdSeqFrameProof`)
   - **Files:** 4
-  - **Public Theorems:** 76
-  - **Total Theorems:** 140
+  - **Public Theorems:** 106
+  - **Total Theorems:** 170
   - **Make Target / Notes:** `make verify-zstd` (also run by `make verify` and `make check`; pins exact Lean
     4.36.0 and runs Init-only proofs over all 45 live byte-identical `alien-lean`-extracted production
     functions from [`lib/zstd_fse.aln`](../lib/zstd_fse.aln), [`lib/zstd_huff.aln`](../lib/zstd_huff.aln),
@@ -1264,8 +1264,8 @@ promotion into `.github/workflows/multi-target.yml`).
 - **Checked Codec Token Emitter & Validator (Heuristic-vs-Checked Proof Split):**
   - **Directory / Files:** [`bench/verify/codec/`](../bench/verify/codec/) (`CodecEmitExtracted`, `CodecEmitProof`)
   - **Files:** 2
-  - **Public Theorems:** 18
-  - **Total Theorems:** 48
+  - **Public Theorems:** 21
+  - **Total Theorems:** 51
   - **Make Target / Notes:** `make verify-codec` (also run by `make verify` and `make check`;
     pins Lean 4.36.0 and checks byte-identical `alien-lean` extraction of all 22 roots from
     [`lib/codec_emit.aln`](../lib/codec_emit.aln) via
@@ -1432,8 +1432,8 @@ promotion into `.github/workflows/multi-target.yml`).
 - **Correctly-Rounded Binary32 Math Ziv Rounding Proofs (`bench/verify/f32_math/`):**
   - **Directory / Files:** [`bench/verify/f32_math/`](../bench/verify/f32_math/) (`F32MathExtracted`, `F32MathProof`)
   - **Files:** 2
-  - **Public Theorems:** 18
-  - **Total Theorems:** 40
+  - **Public Theorems:** 28
+  - **Total Theorems:** 50
   - **Make Target / Notes:** `make verify-f32-math` (also run by `make verify` and `make check`;
     pins Lean 4.36.0 and checks byte-identical `alien-lean` extraction of all 12 production Ziv roots from
     [`lib/f32_math.aln`](../lib/f32_math.aln) via
@@ -1447,8 +1447,8 @@ promotion into `.github/workflows/multi-target.yml`).
 - **16-Byte SIMD SwissTable Map Formal Proofs (`bench/verify/swiss_map/`):**
   - **Directory / Files:** [`bench/verify/swiss_map/`](../bench/verify/swiss_map/) (`SwissMapExtracted`, `SwissMapProof`)
   - **Files:** 2
-  - **Public Theorems:** 21
-  - **Total Theorems:** 60
+  - **Public Theorems:** 47
+  - **Total Theorems:** 86
   - **Make Target / Notes:** `make verify-swiss-map` (also run by `make verify` and `make check`;
     pins Lean 4.36.0 and checks byte-identical `alien-lean` extraction of all 29 single-source production
     roots from [`lib/swiss_map.aln`](../lib/swiss_map.aln) via
@@ -3875,8 +3875,8 @@ promotion into `.github/workflows/multi-target.yml`).
 - **Total:**
   - **Directory / Files:** `bench/verify/**/*.lean`
   - **Files:** **418**
-  - **Public Theorems:** **15,767**
-  - **Total Theorems:** **22,450**
+  - **Public Theorems:** **15,935**
+  - **Total Theorems:** **22,618**
   - **Make Target / Notes:** **`0 sorry`, `0 axiom`**
 
 **Additional AlienWeb safety proofs:**

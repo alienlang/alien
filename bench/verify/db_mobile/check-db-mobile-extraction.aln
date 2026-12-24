@@ -6,7 +6,7 @@
 ;;;   1. Exactly one `-- @alien-proof: extracted` header within the first 30 lines of DbMobileExtractedProof.lean,
 ;;;      zero duplicate or conflicting `-- @alien-proof:` headers anywhere in the file, and `import DbMobileExtracted`
 ;;;      within the first 30 lines.
-;;;   2. Byte-exact freshness of DbMobileExtracted.lean against live `alien-lean` extraction of the seven
+;;;   2. Byte-exact freshness of DbMobileExtracted.lean against live `alien-lean --typed` extraction of the seven
 ;;;      shipped `lib/db_mobile/*.aln` modules (delegating to `run_verify.aln --check-crypto-extraction`).
 ;;;   3. Static anti-cheating, Init-only import allowlist, extracted/prelude shadow rejection, required theorem
 ;;;      manifest, 100% `#print axioms` audit coverage, and frozen `DbMobileExtractedContract.txt` integrity
@@ -228,13 +228,14 @@
          (extracted "bench/verify/db_mobile/DbMobileExtracted.lean")
          (proofs "bench/verify/db_mobile/DbMobileExtractedProof.lean")
          (contract "bench/verify/db_mobile/DbMobileExtractedContract.txt")
-         (prelude "bench/verify/AlienPrelude.lean"))
+         (prelude "bench/verify/AlienPrelude.lean")
+         (typed-prelude "bench/verify/AlienTypedPrelude.lean"))
     (cond
       ((not (and (sh/exec-p runner) (sh/exec-p lean-ext)))
        (progn (print-err "[FAIL] db-mobile extraction: build/alien-run or build/alien-lean not found") 1))
       ((equal args (list "--update"))
        (forward-result (sh/exec-cmd (list runner "--lib-dir" lib-dir rv-path "--db-mobile-extract") "")))
-      ((not (and (sh/file-p extracted) (sh/file-p proofs) (sh/file-p contract) (sh/file-p prelude)))
+      ((not (and (sh/file-p extracted) (sh/file-p proofs) (sh/file-p contract) (sh/file-p prelude) (sh/file-p typed-prelude)))
        (progn (print-err "[FAIL] db-mobile extraction: missing Lean verification files or DbMobileExtractedContract.txt") 1))
       ((equal args (list "--self-test"))
        (run-self-test runner lib-dir rv-path extracted proofs))

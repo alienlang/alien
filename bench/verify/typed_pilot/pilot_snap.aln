@@ -275,8 +275,8 @@
                  (valid-typed-tail-p tail typed-mod nxt n))
                 (t nil))))))))
 
-  ;; Validate complete baseline header from byte 0 and extract exact raw body slice before `\nend <base-mod>\n`.
-  (def raw-base-m-slice ((raw str) (base-mod str)) -> (? str)
+  ;; Older trusted snapshots have an inline M body without an AlienNative section.
+  (def- raw-legacy-m-slice ((raw str) (base-mod str)) -> (? str)
     (let* ((hdr (expected-base-header base-mod)) (hlen (len hdr))
            (end-mk (cat "\nend " base-mod "\n")) (elen (len end-mk)) (rlen (len raw)))
       (if (or (fx< rlen (fx+ hlen elen))
@@ -294,6 +294,12 @@
       (if (or (fx< t1 0) (fx< e1 0)) nil
         (let ((tail (sub raw (fx+ e1 (len end-ns)) (len raw))))
           (if (valid-typed-tail-p tail typed-mod 0 (len tail)) (sub raw hlen t1) nil)))))
+
+  ;; A migrated baseline must pass the same header, namespace and tail checks as the pilot.
+  (def raw-base-m-slice ((raw str) (base-mod str)) -> (? str)
+    (if (s/starts-with raw (expected-typed-header base-mod))
+      (raw-typed-m-slice raw base-mod)
+      (raw-legacy-m-slice raw base-mod)))
 
   ;; Compare complete validated headers + raw top-level `M` body slices byte-for-byte directly on in-memory bytes.
   (def top-m-slices-equal-p ((braw str) (base-mod str) (traw str) (typed-mod str)) -> bool

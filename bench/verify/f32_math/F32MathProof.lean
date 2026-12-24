@@ -38,6 +38,7 @@
 -/
 
 import AlienPrelude
+import AlienTypedPrelude
 import F32MathExtracted
 
 namespace F32MathProof

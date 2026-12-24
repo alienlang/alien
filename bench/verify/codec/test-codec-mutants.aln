@@ -104,7 +104,7 @@
 ;; Shared Lean oracle header defining minimal LZ4 wire decoder for M10 & M11 checks.
 (def- lean-wire-prefix () -> str
   (cat
-    "import AlienPrelude\n"
+    "import AlienPrelude\nimport AlienTypedPrelude\n"
     "import MutantExtracted\n"
     "open AlienPrelude MutantExtracted\n"
     "def mCopy (out : List Int) (dist : Nat) : Nat -> List Int\n"
@@ -243,7 +243,7 @@
                       "codec_emit" "4.36.0" "bench/verify/AlienPrelude.lean" "lib/codec_emit.aln"
                       nil "bench/verify/codec/codec_roots.txt" "CodecEmitExtracted" ""
                       "MutantExtracted" "" (lean-wire-prefix)
-                      (list "--no-macro-cache") (list "--import-prelude")
+                      (list "--no-macro-cache") (list "--import-prelude" "--typed")
                       nil (codec-mutants)))
              (rc (vm/print-report (vm/run-mutant-suite suite opts) opts)))
         (if (and (fx= rc 0) (not (vm/RunOpts-json-out opts))) (print "test-codec-mutants: PASS") 0)
