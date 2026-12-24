@@ -144,10 +144,6 @@
                     (se? ess "text/plain")))))
         (t nil))))
 
-  ;; True if string `x` is already in list `xs`.
-  (def- str-in-list? ((x str) (xs (list str))) -> bool
-    (cond ((null xs) nil) ((equal x (car xs)) t) (t (str-in-list? x (cdr xs)))))
-
   ;; Sum total trimmed byte lengths of all CORS-safelisted request headers (WHATWG Fetch 1024-byte cap).
   (def- sum-safelisted-bytes ((hs (list (pair str str))) (acc i64)) -> i64
     (if (null hs)
@@ -160,20 +156,21 @@
   ;; Collect deduplicated lowercased names of all non-safelisted request headers.
   ;; Per WHATWG Fetch, when cumulative safelisted header value length exceeds 1024 bytes, EVERY header
   ;; (including previously safelisted ones) is marked non-safelisted so preflight ACAH covers all of them.
-  (def- non-safe-hdrs-loop ((hs (list (pair str str))) (cap-exceeded? bool) (acc (list str))) -> (list str)
+  (def- non-safe-hdrs-loop ((hs (list (pair str str))) (cap-exceeded? bool)
+                            (seen (map str bool)) (acc (list str))) -> (list str)
     (if (null hs)
       (reverse acc)
       (let* ((k (car (car hs)))
              (v (cdr (car hs)))
              (lk (bytes-ascii-downcase (trim-ows k)))
              (skip? (and (not cap-exceeded?) (cors-is-safelisted-header? k v))))
-        (if (or skip? (str-in-list? lk acc))
-          (non-safe-hdrs-loop (cdr hs) cap-exceeded? acc)
-          (non-safe-hdrs-loop (cdr hs) cap-exceeded? (cons lk acc))))))
+        (if (or skip? (has seen lk))
+          (non-safe-hdrs-loop (cdr hs) cap-exceeded? seen acc)
+          (non-safe-hdrs-loop (cdr hs) cap-exceeded? (put seen lk t) (cons lk acc))))))
 
   ;; Return lowercased list of request header names requiring a CORS preflight check.
   (def cors-non-safelisted-headers ((headers (list (pair str str)))) -> (list str)
-    (non-safe-hdrs-loop headers (fx> (sum-safelisted-bytes headers 0) 1024) nil))
+    (non-safe-hdrs-loop headers (fx> (sum-safelisted-bytes headers 0) 1024) (map) nil))
 
   ;; True when credentials should be sent on a request from `origin` to `target` under `creds`.
   (def cors-send-credentials? ((origin u/Origin) (target u/Origin) (creds i64)) -> bool
@@ -182,13 +179,6 @@
       ((fx= creds (CRED-SAME-ORIGIN)) (u/origin-same? origin target))
       ((fx= creds (CRED-INCLUDE)) (not (u/origin-opaque origin)))
       (t nil)))
-
-  ;; True when a cross-origin CORS request requires a preflight OPTIONS exchange.
-  (def- cors-needs-preflight? ((req CorsReq)) -> bool
-    (and (fx= (corsreq-mode req) (CORS-CORS))
-         (not (u/origin-same? (corsreq-origin req) (corsreq-target req)))
-         (or (not (cors-is-safelisted-method? (corsreq-method req)))
-             (not (null (cors-non-safelisted-headers (corsreq-headers req)))))))
 
   ;; Evaluate outbound request admission against CORS mode, credential policy, and preflight requirements.
   (def cors-check-request ((req CorsReq)) -> CorsDecision
@@ -235,16 +225,16 @@
   (def- hdr-get-ci ((hdrs (map str str)) (key-lower str)) -> str
     (hdr-scan-ci-all hdrs (map-keys hdrs) key-lower nil ""))
 
-  ;; Split comma-separated CORS list header into trimmed tokens (optionally lowercased).
-  (def- split-csv-loop ((s str) (i i64) (n i64) (down? bool) (acc (list str))) -> (list str)
+  ;; Index allowed tokens once. Methods are case-sensitive; header names are not.
+  (def- split-csv-loop ((s str) (i i64) (n i64) (down? bool) (acc (map str bool))) -> (map str bool)
     (if (fx>= i n)
-      (reverse acc)
+      acc
       (let* ((c (bytes-find-byte s i 44))
              (e (if (fx< c 0) n c))
              (tok0 (trim-ows (sub s i e)))
              (tok (if down? (bytes-ascii-downcase tok0) tok0))
              (next-i (if (fx< c 0) n (fx+ c 1))))
-        (split-csv-loop s next-i n down? (if (fx> (len tok) 0) (cons tok acc) acc)))))
+        (split-csv-loop s next-i n down? (if (fx> (len tok) 0) (put acc tok t) acc)))))
 
   ;; Validate `Access-Control-Allow-Origin` and `Access-Control-Allow-Credentials` on a cross-origin response.
   ;; Strictly forbids `ACAO: *` whenever credentials mode is CRED-INCLUDE (or credentials are sent) and
@@ -287,11 +277,11 @@
 
   ;; Verify that every required non-safelisted header is covered by `Access-Control-Allow-Headers`.
   ;; Per WHATWG Fetch, wildcard `*` does NOT authorize the `authorization` header.
-  (def- allow-hdrs-cover? ((need (list str)) (allowed (list str)) (allow-star? bool)) -> bool
+  (def- allow-hdrs-cover? ((need (list str)) (allowed (map str bool)) (allow-star? bool)) -> bool
     (if (null need)
       t
       (let ((h (car need)))
-        (if (or (str-in-list? h allowed) (and allow-star? (not (se? h "authorization")) (str-in-list? "*" allowed)))
+        (if (or (has allowed h) (and allow-star? (not (se? h "authorization"))))
           (allow-hdrs-cover? (cdr need) allowed allow-star?)
           nil))))
 
@@ -307,20 +297,20 @@
                                   (not (cors-send-credentials? (corsreq-origin req) (corsreq-target req) creds))))
                 (meth (corsreq-method req))
                 (acam-raw (hdr-get-ci resp-hdrs "access-control-allow-methods"))
-                (acam (split-csv-loop acam-raw 0 (len acam-raw) nil nil))
+                (acam (split-csv-loop acam-raw 0 (len acam-raw) nil (map)))
                 (acah-raw (hdr-get-ci resp-hdrs "access-control-allow-headers"))
-                (acah (split-csv-loop acah-raw 0 (len acah-raw) t nil))
+                (acah (split-csv-loop acah-raw 0 (len acah-raw) t (map)))
                 (need-hdrs (cors-non-safelisted-headers (corsreq-headers req)))
                 (meth-ok? (or (cors-is-safelisted-method? meth)
-                              (str-in-list? meth acam)
-                              (and allow-star? (str-in-list? "*" acam)))))
+                              (has acam meth)
+                              (and allow-star? (has acam "*")))))
            (cond
              ((not (list-val-clean? acam-raw))
               (res/Err "ERR_CORS_PREFLIGHT_METHOD: invalid or duplicate ACAM header"))
              ((not (list-val-clean? acah-raw))
               (res/Err "ERR_CORS_PREFLIGHT_HEADERS: invalid or duplicate ACAH header"))
              ((not meth-ok?) (res/Err "ERR_CORS_PREFLIGHT_METHOD: method not allowed by ACAM"))
-             ((not (allow-hdrs-cover? need-hdrs acah allow-star?))
+             ((not (allow-hdrs-cover? need-hdrs acah (and allow-star? (has acah "*"))))
               (res/Err "ERR_CORS_PREFLIGHT_HEADERS: request header not allowed by ACAH"))
              (t (res/Ok t))))))))
 

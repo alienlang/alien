@@ -524,22 +524,15 @@
                   (t (scan-cookie-attrs s nxt n path dom sec ho ss ma has-path has-dom))))))))))
 
   ;; Evict expired entries (`expires-ms > 0 && now-ms >= expires-ms`) before enforcing cookie quotas.
-  (def- purge-expired-cookies ((ks (list str)) (es (map str CookieEntry)) (cnt i64) (now-ms i64)) -> CookieJar
-    (if (null ks)
-      (make-cookiejar es cnt)
-      (let* ((k (car ks))
-             (ce (get es k))
-             (exp-ms (cookieentry-expires-ms ce)))
-        (if (and (fx> exp-ms 0) (fx>= now-ms exp-ms))
-          (purge-expired-cookies (cdr ks) (del es k) (if (fx> cnt 0) (fx- cnt 1) 0) now-ms)
-          (purge-expired-cookies (cdr ks) es cnt now-ms)))))
+  (def- purge-expired-cookies ((es (map str CookieEntry)) (now-ms i64)) -> (map str CookieEntry)
+    (map-fold (lambda ((live (map str CookieEntry)) (k str) (ce CookieEntry)) -> (map str CookieEntry)
+                (let ((exp (cookieentry-expires-ms ce)))
+                  (if (and (fx> exp 0) (fx>= now-ms exp)) (del live k) live))) es es))
 
-  ;; Count how many cookies are currently stored for `top-origin-key` (enforces 64/origin quota -- Opus M9 fix!).
-  (def- count-origin-cookies ((ks (list str)) (es (map str CookieEntry)) (tok str) (acc i64)) -> i64
-    (if (null ks)
-      acc
-      (let ((ce (get es (car ks))))
-        (count-origin-cookies (cdr ks) es tok (if (equal (cookieentry-top-origin ce) tok) (fx+ acc 1) acc)))))
+  ;; No sorting or temporary key lists are needed for the per-origin quota.
+  (def- count-origin-cookies ((es (map str CookieEntry)) (tok str)) -> i64
+    (map-fold (lambda ((n i64) (_k str) (ce CookieEntry)) -> i64
+                (if (equal (cookieentry-top-origin ce) tok) (fx+ n 1) n)) 0 es))
 
   ;; True when every byte of cookie name `s` is a valid RFC 6265 / RFC 9110 tchar token byte.
   (def- cookie-name-ok-loop ((s str) (i i64) (n i64)) -> bool
@@ -601,28 +594,27 @@
                    ((and (fx> (len cdom) 0) (not (equal (bytes-ascii-downcase cdom) host)))
                     (res/Err "ERR_COOKIE_DOMAIN: cross-host cookie domain rejected"))
                    (t
-                    (let* ((jar0 (purge-expired-cookies (map-keys (cookiejar-entries jar))
-                                   (cookiejar-entries jar) (cookiejar-count jar) now-ms))
+                    (let* ((es (purge-expired-cookies (cookiejar-entries jar) now-ms))
+                           (cnt (map-len es))
                            (tok (orig-key top-origin))
                            (k (cat (cat (cat (cat (cat (cat (cat (cat (cat (cat (cat (cat (str (len tok)) ":") tok) "|") (str (len host))) ":") host) "|") (str (len cpath))) ":") cpath) "|") cname))
-                           (es (cookiejar-entries jar0))
                            (existed? (has es k))
                            (exp-ms (if (fx> cma 0) (sat-add-ms now-ms (fx* cma 1000)) 0)))
                       (if (or (fx= cma 0) (and (fx> cma 0) (fx<= exp-ms 0)))
                         ;; Max-Age <= 0 or pre-epoch expiry deletes cookie cleanly (never stores a finite cookie as immortal session).
                         (if existed?
-                          (res/Ok (make-cookiejar (del es k) (fx- (cookiejar-count jar0) 1)))
-                          (res/Ok jar0))
-                        (let ((orig-cnt (count-origin-cookies (map-keys es) es tok 0)))
+                          (res/Ok (make-cookiejar (del es k) (fx- cnt 1)))
+                          (res/Ok (make-cookiejar es cnt)))
+                        (let ((orig-cnt (if (or existed? (fx< cnt 64)) 0 (count-origin-cookies es tok))))
                           (cond
                             ((and (not existed?) (fx>= orig-cnt 64))
                              (res/Err "ERR_LIMIT: per-origin cookie quota (64) exceeded"))
-                            ((and (not existed?) (fx>= (cookiejar-count jar0) 512))
+                            ((and (not existed?) (fx>= cnt 512))
                              (res/Err "ERR_LIMIT: total CookieJar capacity (512) exceeded"))
                             (t
                              (let ((ce (make-cookieentry tok host cpath cname cval csec cho css exp-ms)))
                                (res/Ok (make-cookiejar (put es k ce)
-                                         (if existed? (cookiejar-count jar0) (fx+ (cookiejar-count jar0) 1))))))))))))))))))))
+                                         (if existed? cnt (fx+ cnt 1))))))))))))))))))))
 
   ;; Convenience wrapper using now-ms=0 (session cookies or explicit Max-Age relative to 0).
   (def cookie-jar-set-header ((jar CookieJar) (top-origin u/Origin) (req-url u/SafeUrl)
@@ -635,7 +627,7 @@
       (cond
         ((se? cpath "/") t)
         ((or (fx= cn 0) (fx< rn cn)) nil)
-        ((not (equal (sub req-path 0 cn) cpath)) nil)
+        ((not (string-eq-at req-path 0 cpath)) nil)
         (t (or (fx= rn cn) (fx= (lim/lim-b-at cpath (fx- cn 1)) 47) (fx= (lim/lim-b-at req-path cn) 47))))))
 
   ;; Collect non-expired matching first-party cookies for `(top-origin, req-url)` at `now-ms`.

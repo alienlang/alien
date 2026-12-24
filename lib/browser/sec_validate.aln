@@ -86,20 +86,6 @@
       (res/Err "ERR_LIMIT: origin allowlist exceeds 16 entries")
       (resolve-origin-list-go xs final-origin pol nil)))
 
-  ;; Substring search (ASCII case-insensitive needle already lowercased) in lowercased haystack.
-  (def- contains-sub-at? ((h str) (n str) (hi i64) (ni i64) (nl i64)) -> bool
-    (cond
-      ((fx>= ni nl) t)
-      ((fx= (byte h (fx+ hi ni)) (byte n ni))
-       (contains-sub-at? h n hi (fx+ ni 1) nl))
-      (t nil)))
-
-  (def- contains-sub? ((h str) (needle str) (i i64) (hl i64) (nl i64)) -> bool
-    (cond
-      ((fx> (fx+ i nl) hl) nil)
-      ((contains-sub-at? h needle i 0 nl) t)
-      (t (contains-sub? h needle (fx+ i 1) hl nl))))
-
   ;; Strict SVG attribute/style scanner: rejects <script, <foreignobject, on* handlers, &# entity obfuscation,
   ;; url(/import in styles, and requires EVERY href/xlink:href/src value to begin with '#' (internal fragment only).
   (def- svg-skip-ws ((s str) (i i64) (n i64)) -> i64
@@ -173,13 +159,11 @@
 
   ;; True when any `url(` in `lo` is NOT a strictly-local `#id` fragment reference.
   (def- svg-has-ext-url? ((lo str) (i i64) (hl i64)) -> bool
-    (cond
-      ((fx> (fx+ i 4) hl) nil)
-      ((contains-sub-at? lo "url(" i 0 4)
-       (if (svg-url-is-local-frag? lo (fx+ i 4) hl)
-         (svg-has-ext-url? lo (fx+ i 4) hl)
-         t))
-      (t (svg-has-ext-url? lo (fx+ i 1) hl))))
+    (let ((hit (string-find lo "url(" i)))
+      (cond
+        ((fx< hit 0) nil)
+        ((svg-url-is-local-frag? lo (fx+ hit 4) hl) (svg-has-ext-url? lo (fx+ hit 4) hl))
+        (t t))))
 
   ;; Normative inline SVG external-reference & active-content detector (H2 fix).
   (def svg-has-external-ref? ((svg-bytes str)) -> bool
