@@ -83,6 +83,9 @@ final class TextMeasureCache {
         if (scalarOp(6, 10, 2, 4, 0, 0) != 256) {
             throw new UnsatisfiedLinkError("Incompatible SDK chrome walk");
         }
+        if (poolTypoOp(new long[10], 17, 1, 1, 1) != 274 || scalarOp(6, 11, 15, 0, 0, 0) != 257) {
+            throw new UnsatisfiedLinkError("Incompatible SDK pool plan");
+        }
     }
 
     @SuppressWarnings("restricted")
@@ -144,17 +147,9 @@ final class TextMeasureCache {
         return scalarOp(2, op, a0, a1, 0, 0);
     }
 
-    static int chromeFlags(int id) {
-        return (int) scalarOp(3, id, 0, 0, 0, 0);
-    }
-
     static float animEaseF32(int curve, float u) {
         int bits = (int) scalarOp(4, curve, Float.floatToRawIntBits(u), 0, 0, 0);
         return Float.intBitsToFloat(bits);
-    }
-
-    static int chromeTransition(int oldId, int newId, int hasOtherTinted) {
-        return (int) scalarOp(5, oldId, newId, hasOtherTinted, 0, 0);
     }
 
     static int nodeReset(long[] st, int kind) {
