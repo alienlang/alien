@@ -1,0 +1,95 @@
+;;; Pass 2: decisions left between the existing shape checks and driver calls.
+;;; No pointers to driver state cross this ABI. All sizes are signed byte counts.
+(def xa-c9e-src ()
+  '(
+    ;; CPU top-k: one private heap per worker, at least one word for K=0.
+    ;; W7 bounds B,N to INT32_MAX, so B*N and all worker ranges fit i64.
+    (def c9e_topk_scratch ((b i64) (n i64) (k i64) (out (slice u8 mut))) -> i64
+      (if (or (slice-null? out) (< (len out) 8) (< b 0) (> b 2147483647)
+              (< n 0) (> n 2147483647) (< k 0) (> k n)) (return -1))
+      (let ((nt i64 (if (and (>= b 2) (>= (* b n) 65536)) (if (< b 16) b 16) 1)))
+        (put-u64! out 0 (* (* nt 8) (if (= k 0) 1 k)))
+        (return nt)))
+
+    ;; Reference HSTU: skip after zeroing (-2), or size the forward / dKV launch.
+    (def c9e_hstu_smem ((b i64) (qkv i64) (tiles i64) (red i64) (back i64)) -> i64
+      (if (or (< b 0) (> b 65535) (< qkv 0) (< tiles 0) (> tiles 4294967295)
+              (< red 0) (> red 4294967295) (< back 0) (> back 1)) (return -1))
+      (if (or (= b 0) (= qkv 0)) (return -2))
+      (let ((bytes i64 (+ tiles (* red (+ 1 back)))))
+        (return (if (> bytes 4294967295) -1 bytes))))
+
+    ;; Memo key for LT_GEMM. Addresses are opaque bits, not signed offsets.
+    ;; A missing bias is tagged -1, distinct from an aligned address of zero.
+    (def c9e_lt_tag ((dt i64) (odt i64) (bias i64) (acc i64) (bp i64) (op i64)
+                     (abc i64) (cast i64) (half i64)) -> i64
+      (let ((tag i64 (+ (+ (bit-and dt 15) (shl (bit-and odt 15) 4))
+                        (+ (shl (bit-and bias 15) 8) (shl (bit-and acc 15) 12)))))
+        (if (!= bias -1)
+          (progn
+            (if (= (bit-and bp 255) 0) (set! tag (+ tag 65536)))
+            (if (= (bit-and bp 15) 0) (set! tag (+ tag 131072)))))
+        (if (= (bit-and op 15) 0) (set! tag (+ tag 262144)))
+        (if (!= cast 0) (set! tag (+ tag 524288)))
+        (if (!= half 0) (set! tag (+ tag 1048576)))
+        (if (= (bit-and abc 255) 0) (set! tag (+ tag 2097152)))
+        (return tag)))
+
+    ;; The driver's API return and per-result status must BOTH indicate success.
+    (def c9e_lt_eligible ((status i64) (state i64) (bytes i64) (cap i64)) -> i64
+      (return (if (and (= status 0) (= state 0) (>= bytes 0) (<= bytes cap)) 1 0)))
+
+    ;; Input is the normalized magnitude (the caller scans only leading zeroes
+    ;; and at most 25 further bytes). A rejected token consumes no output space.
+    (def c9e_lt_token ((src (slice u8)) (minus i64) (out (slice u8 mut)) (pos i64)) -> i64
+      (if (or (slice-null? src) (slice-null? out) (< minus 0) (> minus 1)
+              (< (len src) 0) (> (len src) (- 24 minus)) (< pos 0) (> pos (len out))
+              (> (+ (len src) minus) (- (len out) pos))) (return -1))
+      (let ((i i64 0) (p i64 pos))
+        (if (= minus 1) (progn (put! out p 45) (set! p (+ p 1))))
+        (while (< i (len src))
+          (put! out p (at src i))
+          (set! i (+ i 1))
+          (set! p (+ p 1)))
+        (return p)))
+
+    ;; Idle memory can be reclaimed only outside capture and warmup.
+    (def c9e_reclaim ((cuda i64) (loaded i64) (can_free i64) (capture i64) (poison i64) (limit i64)) -> i64
+      (return (if (and (= cuda 1) (= loaded 1) (= can_free 1) (= capture 0) (= poison 0) (= limit 0)) 1 0)))
+
+    ;; Row copy: 0 empty, 1 contiguous DMA, 2 fast divisors, 3 general, -1 invalid.
+    ;; Only DMA converts count (= inner) to signed f32 bytes. Kernels can revisit one element.
+    (def c9e_stride_route ((count i64) (fast i64) (dma i64)) -> i64
+      (if (or (< count 0) (< fast 0) (> fast 2)) (return -1))
+      (if (= count 0) (return 0))
+      (if (and (= fast 1) (= dma 1)) (return (if (> count 2305843009213693951) -1 1)))
+      (return (if (= fast 2) 2 3)))
+
+    ;; A capture never waits on an eager event. Return 0 for no event,
+    ;; 1 for ev_done or 2 for ev_cap_order. A first record needs no predecessor.
+    (def c9e_dma_order ((capture i64) (record i64) (prev i64) (done i64)) -> i64
+      (if (= capture 1) (return (if (or (= record 1) (= prev 1)) 2 0)))
+      (return (if (or (= record 1) (= done 1)) 1 0)))
+
+    ;; Replace the already copied wire header's element counts with packet
+    ;; offsets in the host scratch array. Empty (including self) gets zero.
+    ;; Half rows are unit-sized; int8 rows carry two extra f32 values.
+    (def c9e_wire_offsets ((splits (slice u8 mut)) (w i64) (mode i64) (row i64) (packet i64)) -> i64
+      (if (or (< w 1) (> w 256) (slice-null? splits) (< mode 1) (> mode 3)
+              (< row 0) (and (= mode 3) (< row 3))) (return -1))
+      ;; An empty split has no row, so even an unrepresentable padded stride is harmless there.
+      (let ((i i64 0) (off i64 (* w 8)) (unit i64 (if (= mode 3) row 1))
+            (stride i64 (if (= mode 3) (if (> row 9223372036854775799) 0 (+ row 8)) 2)))
+        (if (or (< (len splits) off) (< packet off)) (return -1))
+        (while (< i (* w 8))
+          (let ((n i64 (load-u64 splits i)))
+            (if (< n 0) (return -1))
+            (if (> n 0)
+              (let ((rows i64 (/ n unit)))
+                (if (or (= stride 0) (!= (* rows unit) n) (!= (umulh rows stride) 0)) (return -1))
+                (let ((size i64 (* rows stride)))
+                  (if (or (< size 0) (> size (- packet off))) (return -1))
+                  (put-u64! splits i off)
+                  (set! off (+ off size))))))
+          (set! i (+ i 8)))
+        (return (if (= off packet) 0 -1))))))

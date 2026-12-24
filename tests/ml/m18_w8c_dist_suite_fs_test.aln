@@ -580,10 +580,10 @@
 ;; Gate 1: Fail-closed #error on ALL 5 Target Headers
 ;; =========================================================================
 
+;; Verifies one W8C distributed header fails closed with #error without -DALIEN_ML_HAVE_W8C_DIST_LEAVES.
 (def- check-one-fail-closed! ((cc str) (dir str) (hdr str) (idx i64)) -> bool (!io !fs !exec)
   (let* ((src (sh/path-join dir (cat "fc_" (str idx) ".c")))
          (obj (sh/path-join dir (cat "fc_" (str idx) ".o")))
-         (_w (write-file src (cat "#include \"alien_ml_rt.c\"\n")))
          ;; Probe direct header inclusion after minimal guards so each of the 5 headers hits its own #error.
          (psrc (cond
                  ((equal hdr "rt_dist.h") "#define ALIEN_ML_HAVE_W2H_LEAVES 1\n#include \"rt_dist.h\"\n")
@@ -591,7 +591,7 @@
                  ((equal hdr "rt_dist_graph.h") "#define ALIEN_ML_HAVE_W2H_LEAVES 1\n#define ALIEN_ML_HAVE_W3C_LEAVES 1\n#include \"rt_dist_graph.h\"\n")
                  ((equal hdr "rt_dist_hostred.h") "#define ALIEN_ML_HAVE_W3C_LEAVES 1\n#include \"rt_dist_hostred.h\"\n")
                  (t "#define ALIEN_ML_HAVE_W2H_LEAVES 1\n#include \"rt_dist_shm_dma.h\"\n")))
-         (_w2 (write-file src psrc))
+         (_w (write-file src psrc))
          (r (sh/exec-cmd (list cc "-std=c11" "-Iext/ml" "-E" src "-o" obj) "")))
     (check! (cat hdr " must fail closed without -DALIEN_ML_HAVE_W8C_DIST_LEAVES; stderr=" (at r 2))
             (and (not (fx= (at r 0) 0))
@@ -693,6 +693,22 @@
                 (null pleaks))))
     t))
 
+;; Only these audited objects may come from the W8C archive instead of the aggregate overlay.
+(def- w8c-members () -> (list str)
+  (list "rt_w8c_dist_leaves_a.o" "rt_w8c_dist_leaves_b.o" "rt_w8c_dist_leaves_c.o"))
+
+;; Reject extra guards or objects in either the standalone selector or its private archive.
+(def- check-w8c-closure! ((out str) (archive str)) -> bool (!io !exec)
+  (let* ((flags (s/split-lines out))
+         (members (sh/exec-cmd (list "ar" "t" archive) "")))
+    (check! (cat "unexpected w8c-dist output: " out)
+            (and (fx= (length flags) 4) (equal (car flags) "-DALIEN_ML_HAVE_W8C_DIST_LEAVES")
+                 (equal (list (sh/basename (nth 1 flags)) (sh/basename (nth 2 flags)) (sh/basename (nth 3 flags)))
+                        (w8c-members))))
+    (check! (cat "unexpected W8C archive: " (at members 1) (at members 2))
+            (and (fx= (at members 0) 0) (equal (s/split-lines (at members 1)) (w8c-members))))))
+
+;; Certify both targets, cache integrity, guarded archive publication, liveness and visibility.
 (def- gate2-verify! ((cc str) (dir str) (w2-defs (list str))) -> (pair str str) (!io !fs !fs-ro !exec !actors !try)
   (let* ((ar (find-bin "build/alien-run" "alien-run"))
          (alien (find-bin "build/alien" "alien"))
@@ -721,6 +737,7 @@
          (rc2 (sh/exec-env cenv (list ar "--lib-dir" "lib" "ext/ml/kernels/build_fs_leaf_obj.aln"
                                       "--alien" sym-alien "--batch" "w8c-dist" "--out-dir" d-warm "--archive" w8c-a) ""))
          (_c2 (check! (cat "warm w8c-dist batch failed: " (at rc2 2)) (fx= (at rc2 0) 0)))
+         (_closure (check-w8c-closure! (at rc2 1) w8c-a))
          (rsy (sh/exec-env cenv (list ar "--lib-dir" "lib" "ext/ml/kernels/build_fs_leaf_obj.aln"
                                       "--batch" "w8c-dist" "--out-dir" d-warm "--archive" sym-a) ""))
          (_csy (check! "refuse symlinked --archive" (and (not (fx= (at rsy 0) 0)) (s/contains (at rsy 2) "refused symlinked"))))
@@ -1349,15 +1366,15 @@
   (print "[PASS] Gate 5: all 3 rt_w8c_dist_leaves_{a,b,c}.aln modules are <= 1,500 LOC")
   t)
 
-;; Filters -D flags or excludes rt_w8c_dist_leaves_ objects.
-(def- filter-flags ((xs (list str)) (want-def bool) (drop-w8c bool) (acc (list str))) -> (list str)
+;; Partition compile guards from link inputs, replacing only exact W8C members with the archive.
+(def- filter-flags ((xs (list str)) (want-def bool) (acc (list str))) -> (list str)
   (if (null xs) (reverse acc)
     (let* ((x (car xs))
-           (keep (cond (want-def (s/starts-with x "-D"))
-                       (drop-w8c (not (s/contains x "rt_w8c_dist_leaves_")))
-                       (t t))))
-      (filter-flags (cdr xs) want-def drop-w8c (if keep (cons x acc) acc)))))
+           (keep (if (s/starts-with x "-D") want-def
+                   (and (not want-def) (null (member (sh/basename x) (w8c-members)))))))
+      (filter-flags (cdr xs) want-def (if keep (cons x acc) acc)))))
 
+;; Use the aggregate for sibling inputs, including C9E, and a private W8C-only archive.
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !net !exec !try !actors)
   (let ((cc (or (sh/which "gcc") (sh/which "cc") (sh/which "clang"))))
     (if (null cc)
@@ -1370,8 +1387,8 @@
                  (w2r (rb/emit-ptx-overlays-into "." ldir "w2+w4"))
                  (_ok (check! (cat "emit w2+w4 leaves failed: " (str (cdr w2r))) (eq (car w2r) 'ok)))
                  (w2f (cdr w2r))
-                 (w2-defs (filter-flags w2f t nil nil))
-                 (other-flags (filter-flags w2f nil t nil))
+                 (w2-defs (filter-flags w2f t nil))
+                 (other-flags (filter-flags w2f nil nil))
                  (g2 (gate2-verify! (str cc) dir w2-defs))
                  (rt-bin (gate3-abi-fuzz-valgrind! (str cc) dir (car g2) (cdr g2) w2-defs other-flags)))
             (gate4-cpu-daemon! rt-bin)

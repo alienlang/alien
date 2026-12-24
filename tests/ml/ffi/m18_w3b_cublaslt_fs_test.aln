@@ -148,7 +148,7 @@
                          "-DALIEN_ML_HAVE_CUDA_KV_LEAVES" "-DALIEN_ML_HAVE_CPU_BF16_FFI_LEAVES" "-DALIEN_ML_HAVE_W6_PLAN_LEAVES" "-DALIEN_ML_HAVE_W7_CPUFUSED_LEAVES"
                          "-DALIEN_ML_HAVE_W7_CUDA_OPS_LEAVES" "-DALIEN_ML_HAVE_W7_RT_LEAVES"
                          "-DALIEN_ML_HAVE_W7_TBE_ANN_LEAVES" "-DALIEN_ML_HAVE_CUDA_RECSYS_FAST_LEAVES"
-                         "-DALIEN_ML_HAVE_W8B_CUDA_CORE_LEAVES" "-DALIEN_ML_HAVE_W8A_CUBLAS_LEAVES" "-DALIEN_ML_HAVE_W8C_DIST_LEAVES" "-DALIEN_ML_HAVE_DIST_LLM_LEAVES"
+                         "-DALIEN_ML_HAVE_W8B_CUDA_CORE_LEAVES" "-DALIEN_ML_HAVE_W8A_CUBLAS_LEAVES" "-DALIEN_ML_HAVE_W8C_DIST_LEAVES" "-DALIEN_ML_HAVE_C9E_LEAVES" "-DALIEN_ML_HAVE_DIST_LLM_LEAVES"
                          "-DALIEN_ML_HAVE_W8F_SHAMPOO_PRETRAIN_LEAVES" "-DALIEN_ML_HAVE_W8E_IO_CKPT_LEAVES" "-DALIEN_ML_HAVE_W7_DLPACK_FEAT_LEAVES" "-DALIEN_ML_HAVE_W10_HOPPER_FLASH_LEAVES" "-DALIEN_ML_HAVE_C7B_LEAVES" "-DALIEN_ML_HAVE_W8D_NCCL_TP_EP_LEAVES" "-DALIEN_ML_HAVE_W11_CUDA_DIST_GRAPH_LEAVES" "-DALIEN_ML_HAVE_W10A_PLAN_P2_LEAVES" "-DALIEN_ML_HAVE_W10B_PATH_CLUSTER_LEAVES" "-DALIEN_ML_HAVE_W10C_CUDA_ATTN_OPT_LEAVES" "-DALIEN_ML_HAVE_W10D_CUDA_SHAMPOO_CG_LEAVES"))
          (r-err (sh/exec-cmd (append (list cc "-std=c11" "-O0" "-DALIEN_ML_HAVE_GENERATED_PTX")
                                      (append w3-other (list "-Iext/ml/build" "-fsyntax-only" "ext/ml/alien_ml_rt.c"))) ""))
@@ -579,17 +579,19 @@
          (bin (sh/path-join tmp "w3b_ubsan"))
          (cmn (rb/emit-ptx-overlays-into "." tmp "common"))
          (w8a (rb/emit-ptx-overlays-into "." tmp "w8a-cublas"))
-         (w11 (rb/emit-ptx-overlays-into "." tmp "w11-cuda-dist-graph")))
+         (w11 (rb/emit-ptx-overlays-into "." tmp "w11-cuda-dist-graph"))
+         (c9e (rb/emit-ptx-overlays-into "." tmp "c9e")))
     (check! (not (null clang)) "clang required for trapping UBSan parity harness")
     (check! (eq (car cmn) 'ok) (cat "build common leaf for W3B UBSan harness: " (str (cdr cmn))))
     (check! (eq (car w8a) 'ok) (cat "build w8a leaves for W3B UBSan harness: " (str (cdr w8a))))
     (check! (eq (car w11) 'ok) (cat "build w11 leaves for W3B UBSan harness: " (str (cdr w11))))
+    (check! (eq (car c9e) 'ok) (cat "build C9E leaves for W3B UBSan harness: " (str (cdr c9e))))
     (write-file cpath (cat (ubsan-harness-p1) "\n" (ubsan-fuzz-src) "\n" (ubsan-harness-p2) "\n"))
     (let* ((cmd (append (list (str clang) "-std=c11" "-O2" "-ffp-contract=off" "-fno-fast-math"
                               "-Wall" "-Wextra" "-Werror" "-Wno-unused-function"
                               "-fsanitize=undefined" "-fsanitize-trap=undefined"
                               "-DALIEN_ML_HAVE_W3B_LEAVES" "-Iext/ml" cpath)
-                        (append (cdr cmn) (append (cdr w8a) (append (cdr w11) (append objs (list "-o" bin "-pthread" "-ldl" "-lm")))))))
+                        (append (cdr cmn) (append (cdr c9e) (append (cdr w8a) (append (cdr w11) (append objs (list "-o" bin "-pthread" "-ldl" "-lm"))))))))
            (b (sh/exec-cmd cmd "")))
       (check! (fx= (at b 0) 0) (cat "clang UBSan compile failed: " (at b 2)))
       (let ((r (sh/exec-cmd (list bin) "")))

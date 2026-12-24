@@ -119,6 +119,13 @@ static bool rt_cuda_ensure_plan_recsys_mod(RtState *st, char *errcode, char *err
 #ifndef ALIEN_ML_HAVE_W7_CUDA_OPS_LEAVES
 #error "ext/ml/rt_cuda_plan_ops.h requires -DALIEN_ML_HAVE_W7_CUDA_OPS_LEAVES + rt_w7_planops_leaves.o"
 #endif
+#ifndef ALIEN_ML_HAVE_C9E_LEAVES
+#error "rt_cuda_plan_ops.h requires ALIEN_ML_HAVE_C9E_LEAVES"
+#endif
+_Static_assert(RT_POOL_MAX_THREADS == 16 && sizeof(size_t) == 8 && DT_U8 == 9, "C9E planner ABI");
+extern int64_t c9e_topk_scratch(int64_t, int64_t, int64_t, size_t *, int64_t);
+extern int64_t c9e_hstu_smem(int64_t, int64_t, int64_t, int64_t, int64_t);
+extern int64_t c9e_lt_tag(int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t);
 
 /* Forward declarations shared with rt_cuda_kernels.h / alien_ml_rt.c. */
 static bool rt_cuda_alloc_dev(RtState *st, size_t nbytes, CUdeviceptr *out_ptr, size_t *out_alloc);
@@ -639,12 +646,8 @@ static bool rt_cuda_op_tbe_fwd(RtState *st, const RtSlot *w, const RtSlot *ro, c
     CUdeviceptr pw = w->dev_ptr, pro = ro->dev_ptr, pidx = idx->dev_ptr, pbo = bo->dev_ptr;
     CUdeviceptr ppsw = psw ? psw->dev_ptr : (CUdeviceptr)0, pout = st->slots[slot].dev_ptr;
     void *params[16] = { &pw, &pro, &pidx, &pbo, &ppsw, &pout, &B, &T, &D, &L, &R, &mi, &wdt, &i64, &ro64, &bo64 };
-    if (!rt_pr_launch(st, st->cu.fn_pr_tbe_fwd, (unsigned int)po[3], (unsigned int)po[4], 1u,
-                      (unsigned int)po[1], (unsigned int)po[2], 0u, params, "TBE_FWD", CP_E)) {
-        rt_free_slot_idx(st, slot); *out_h = 0;
-        return false;
-    }
-    return true;
+    return rt_po_launch_or_free(st, slot, out_h, st->cu.fn_pr_tbe_fwd, (unsigned int)po[3], (unsigned int)po[4],
+                                (unsigned int)po[1], (unsigned int)po[2], 0u, params, "TBE_FWD", CP_E);
 }
 
 /* TBE_QUANT_FWD on CUDA: fused INT8 / INT4 / FP8 row-wise dequant + bag pooling. */
@@ -672,12 +675,8 @@ static bool rt_cuda_op_tbe_quant_fwd(RtState *st, const RtSlot *q, const RtSlot 
     CUdeviceptr ppsw = psw ? psw->dev_ptr : (CUdeviceptr)0, pout = st->slots[slot].dev_ptr;
     void *params[18] = { &pq, &pqp, &pro, &pidx, &pbo, &ppsw, &pout, &B, &T, &D, &L, &R, &qstride,
                          &bi, &mi, &i64, &ro64, &bo64 };
-    if (!rt_pr_launch(st, st->cu.fn_pr_tbe_qfwd, (unsigned int)po[3], (unsigned int)po[4], 1u,
-                      (unsigned int)po[1], (unsigned int)po[2], 0u, params, "TBE_QUANT_FWD", CP_E)) {
-        rt_free_slot_idx(st, slot); *out_h = 0;
-        return false;
-    }
-    return true;
+    return rt_po_launch_or_free(st, slot, out_h, st->cu.fn_pr_tbe_qfwd, (unsigned int)po[3], (unsigned int)po[4],
+                                (unsigned int)po[1], (unsigned int)po[2], 0u, params, "TBE_QUANT_FWD", CP_E);
 }
 
 /* TBE_QUANT_PACK on CUDA: host pack (bit-identical to CPU) + upload. Never captured. */
@@ -919,12 +918,8 @@ static bool rt_cuda_op_interact_common(RtState *st, const RtSlot *dout, const Rt
     bool sm = po[6] != 0;
     CUfunction fn = is_bwd ? (sm ? st->cu.fn_pr_interact_bwd_smem : st->cu.fn_pr_interact_bwd)
                            : (sm ? st->cu.fn_pr_interact_fwd_smem : st->cu.fn_pr_interact_fwd);
-    if (!rt_pr_launch(st, fn, (unsigned int)po[7], 1u, 1u, 256u, 1u, (unsigned int)po[5],
-                      is_bwd ? pbwd : pfwd, what, CP_E)) {
-        rt_free_slot_idx(st, slot); *out_h = 0;
-        return false;
-    }
-    return true;
+    return rt_po_launch_or_free(st, slot, out_h, fn, (unsigned int)po[7], 1u, 256u, 1u, (unsigned int)po[5],
+                                is_bwd ? pbwd : pfwd, what, CP_E);
 }
 
 static bool rt_cuda_op_interact_fwd(RtState *st, const RtSlot *dense, const RtSlot *sparse,
@@ -1042,12 +1037,8 @@ static bool rt_cuda_op_gemm_epi(RtState *st, const char *act_str, const RtSlot *
     CUdeviceptr pc = out->dev_ptr, pb = bias ? bias->dev_ptr : (CUdeviceptr)0, pr = res ? res->dev_ptr : (CUdeviceptr)0;
     CUdeviceptr pa = k1 ? a->dev_ptr : (CUdeviceptr)0, pbb = k1 ? b->dev_ptr : (CUdeviceptr)0;
     void *params[8] = { &pc, &pb, &pr, &M, &N, &ai, &pa, &pbb };
-    if (!rt_pr_launch(st, st->cu.fn_pr_gemm_epi, (unsigned int)po[1], 1u, 1u, 256u, 1u, 0u,
-                      params, "GEMM_EPI epilogue", CP_E)) {
-        rt_free_slot_idx(st, slot); *out_h = 0;
-        return false;
-    }
-    return true;
+    return rt_po_launch_or_free(st, slot, out_h, st->cu.fn_pr_gemm_epi, (unsigned int)po[1], 1u, 256u, 1u, 0u,
+                                params, "GEMM_EPI epilogue", CP_E);
 }
 
 static inline RtGemmEpiAct rt_pr_lt_epi_act(RtLtEpilogue ep) {
@@ -1281,11 +1272,9 @@ static bool rt_cuda_op_lt_gemm(RtState *st, RtLtEpilogue ep, int tf32, RtDtype o
         rt_free_slot_idx(st, slot); *out_h = 0;
         return CP_ERR("ERR_INVALID_ARG", "LT_GEMM output aliases bias");
     }
-    int rtag = ((int)a->dtype & 15) | (((int)odt & 15) << 4) | (((bias ? (int)bias->dtype : 15) & 15) << 8) |
-               (((c_in ? (int)c_in->dtype : 15) & 15) << 12) | ((bias && !(bias->dev_ptr & 255u)) << 16) |
-               ((bias && !(bias->dev_ptr & 15u)) << 17) | ((!(q.out->dev_ptr & 15u)) << 18) |
-               ((has_cast ? 1 : 0) << 19) | ((st->cu.half_mod ? 1 : 0) << 20) |
-               ((!(a->dev_ptr & 255u) && !(b->dev_ptr & 255u) && (!c_in || !(c_in->dev_ptr & 255u))) << 21);
+    int rtag = (int)c9e_lt_tag(a->dtype, odt, bias ? (int)bias->dtype : -1, c_in ? (int)c_in->dtype : -1,
+                               bias ? bias->dev_ptr : 0, q.out->dev_ptr,
+                               a->dev_ptr | b->dev_ptr | (c_in ? c_in->dev_ptr : 0), has_cast, !!st->cu.half_mod);
     int memo = *route, mr = (memo && (memo >> 2) == rtag) ? (memo & 3) : 0;
     int rc = mr == 2 ? 0 : rt_pr_lt_gemm_lt(st, &q, CP_E);
     if (rc == 0 && st->cu.is_capturing && (memo & 3) == 1) {
@@ -1332,19 +1321,12 @@ static bool rt_cuda_op_bmm_ex(RtState *st, RtSlot *a, RtSlot *b,
         return CP_ERR("ERR_INVALID_ARG", "CUDA BMM_EX output aliases input");
     }
     /* BLAS rule: empty K or alpha == 0 yields exact zero without reading A/B (no 0 * NaN). */
-    if (zero_out) {
-        if (!rt_cublas_zero_slot(st, out, out->nbytes, errbuf, errsz)) {
-            rt_free_slot_idx(st, out_slot); *out_h = 0;
-            return CP_CODE(st->poisoned ? "ERR_SESSION_POISONED" : "ERR_CUDA");
-        }
-        return true;
-    }
-    if (!need_f32_ab && !need_f32_out) {
-        if (!rt_cublas_bmm_ex_raw(st, a, b, out, B, M, N, K, ta, tb, alpha, errbuf, errsz)) {
-            rt_free_slot_idx(st, out_slot); *out_h = 0;
-            return CP_CODE(st->poisoned ? "ERR_SESSION_POISONED" : "ERR_CUDA");
-        }
-        return true;
+    if (zero_out || (!need_f32_ab && !need_f32_out)) {
+        if (zero_out ? rt_cublas_zero_slot(st, out, out->nbytes, errbuf, errsz)
+                     : rt_cublas_bmm_ex_raw(st, a, b, out, B, M, N, K, ta, tb, alpha, errbuf, errsz)) return true;
+        rt_free_slot_idx(st, out_slot);
+        *out_h = 0;
+        return CP_CODE(st->poisoned ? "ERR_SESSION_POISONED" : "ERR_CUDA");
     }
     if (errcode) errcode[0] = '\0';
     RtPrLtTmp t;
@@ -1418,8 +1400,10 @@ static bool rt_pr_hstu_launch_ref(RtState *st, const RtHstuFastArgs *fa, RtSlot 
                                   int32_t smdb, unsigned int smem_dq, bool is_bwd,
                                   char *errcode, char *errbuf, size_t errsz) {
     if (!rt_pr_zero_bytes(st, out->dev_ptr, out->nbytes, CP_E)) return false;
-    if (fa->B == 0 || fa->g->n_qkv == 0) return true;
     const RtPrHstuGeo *g = fa->g;
+    int64_t smem = c9e_hstu_smem(fa->B, g->n_qkv, g->smem_tiles, g->smem_red, is_bwd);
+    if (smem == -2) return true;
+    if (smem < 0) return CP_ERR("ERR_INVALID_ARG", "invalid HSTU shared memory geometry");
     int64_t total_L = fa->total_L;
     int32_t Hi = (int32_t)fa->H, Di = (int32_t)fa->D, mS = (int32_t)fa->max_S;
     int32_t nm = (int32_t)fa->norm_mode, ca = (int32_t)fa->causal;
@@ -1434,11 +1418,11 @@ static bool rt_pr_hstu_launch_ref(RtState *st, const RtHstuFastArgs *fa, RtSlot 
                          &biasH, &dBb, &dHb, &nm, &ca, &bf, &o64, &lgG, &smdb, &fs };
     if (!is_bwd)
         return rt_pr_launch(st, st->cu.fn_pr_hstu_fwd, g->gx, (unsigned int)fa->H, (unsigned int)fa->B, g->threads, 1u,
-                            g->smem_tiles + g->smem_red, params, "HSTU_ATTN_FWD", CP_E);
+                            (unsigned)smem, params, "HSTU_ATTN_FWD", CP_E);
     return rt_pr_launch(st, st->cu.fn_pr_hstu_dq, g->gx, (unsigned int)fa->H, (unsigned int)fa->B, g->threads, 1u,
                         smem_dq, params, "HSTU_ATTN_BWD dq", CP_E) &&
            rt_pr_launch(st, st->cu.fn_pr_hstu_dkv, g->gx, (unsigned int)fa->H, (unsigned int)fa->B, g->threads, 1u,
-                        g->smem_tiles + 2u * g->smem_red, params, "HSTU_ATTN_BWD dkv", CP_E);
+                        (unsigned)smem, params, "HSTU_ATTN_BWD dkv", CP_E);
 }
 
 /* HSTU_ATTN_FWD on CUDA. */
@@ -1457,14 +1441,7 @@ static bool rt_cuda_op_hstu_fwd(RtState *st, const RtSlot *Q, const RtSlot *K, c
     RtSlot *out = &st->slots[slot];
     RtHstuFastArgs fa = { NULL, Q, K, V, offs, bias, &g, B, total_L, H, D, max_S, scale, norm_mode, causal };
     int fr = rt_hstu_fast_fwd(st, &fa, out->dev_ptr, CP_E);
-    if (fr != 0) {
-        if (fr < 0) {
-            rt_free_slot_idx(st, slot);
-            *out_h = 0;
-        }
-        return fr > 0;
-    }
-    if (!rt_pr_hstu_launch_ref(st, &fa, out, 0, 0, 0, false, CP_E)) {
+    if (fr < 0 || (!fr && !rt_pr_hstu_launch_ref(st, &fa, out, 0, 0, 0, false, CP_E))) {
         rt_free_slot_idx(st, slot);
         *out_h = 0;
         return false;
@@ -1546,9 +1523,9 @@ static void rt_topk_worker(void *ctx, int tid, int nt) {
 static bool rt_op_topk_f32(RtState *st, const RtSlot *x, int64_t B, int64_t N, int64_t K, RtSlot *idx,
                            uint64_t *out_h, char *errcode, char *errbuf, size_t errsz) {
     if (!rt_topk_check(st, x, B, N, K, idx, CP_E)) return false;
-    int nt = (B >= 2 && B * N >= 65536) ? (int)(B < RT_POOL_MAX_THREADS ? B : RT_POOL_MAX_THREADS) : 1;
-    size_t hbytes = 0;
-    if (__builtin_mul_overflow((size_t)nt * (size_t)(K > 0 ? K : 1), sizeof(uint64_t), &hbytes))
+    size_t hbytes;
+    int nt = (int)c9e_topk_scratch(B, N, K, &hbytes, sizeof(hbytes));
+    if (nt < 1)
         return CP_ERR("ERR_INVALID_ARG", "TOPK_F32 scratch overflow");
     uint64_t *heaps = (uint64_t *)malloc(hbytes);
     if (!heaps) return CP_ERR("ALLOC_FAIL", "TOPK_F32 scratch OOM");
@@ -1589,11 +1566,8 @@ static bool rt_cuda_topk_f32(RtState *st, const RtSlot *x, int64_t B, int64_t N,
     uint32_t n32 = (uint32_t)N, k32 = (uint32_t)K;
     CUdeviceptr px = x->dev_ptr, pv = st->slots[slot].dev_ptr, pi = idx->dev_ptr;
     void *params[6] = { &px, &pv, &pi, &n32, &k32, &s32 };
-    if (!rt_pr_launch(st, st->cu.fn_pr_topk, (unsigned int)B, 1u, 1u, 1024u, 1u, 0u, params, "TOPK_F32", CP_E)) {
-        rt_free_slot_idx(st, slot); *out_h = 0;
-        return false;
-    }
-    return true;
+    return rt_po_launch_or_free(st, slot, out_h, st->cu.fn_pr_topk, (unsigned int)B, 1u, 1024u, 1u, 0u,
+                                params, "TOPK_F32", CP_E);
 }
 
 /* Batched DtoD copies for PLAN_RUN replays (up to 128 copies/launch via alien_plan_batch_copy). */
