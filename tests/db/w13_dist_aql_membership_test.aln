@@ -326,9 +326,304 @@
          (check "daq-serve scan limit=4096 returns exact 4096 rows in O(N)"
                 (and (not (null sdec)) (not (car sdec)) (fx= (len (cdr (cdr sdec))) 4096))))))
 
+;; Reference naive O(S * R) min-head index for differential equivalence checks.
+(def- km-ref-min ((ls (list (list (vec dbt/DbVal)))) (ks (list (pair i64 bool))) (i i64) (best i64)
+                  (bv (? (vec dbt/DbVal)))) -> i64
+  (cond
+    ((null ls) best)
+    ((null (car ls)) (km-ref-min (cdr ls) ks (fx+ i 1) best bv))
+    ((or (null bv) (fx< (aq/aql-rows-cmp (car (car ls)) bv ks) 0))
+     (km-ref-min (cdr ls) ks (fx+ i 1) i (car (car ls))))
+    (t (km-ref-min (cdr ls) ks (fx+ i 1) best bv))))
+
+;; Reference naive shard head pop at index i.
+(def- km-ref-pop ((ls (list (list (vec dbt/DbVal)))) (i i64) (acc (list (list (vec dbt/DbVal)))))
+    -> (list (list (vec dbt/DbVal)))
+  (cond
+    ((null ls) (reverse acc))
+    ((fx= i 0) (append (reverse acc) (cons (cdr (car ls)) (cdr ls))))
+    (t (km-ref-pop (cdr ls) (fx- i 1) (cons (car ls) acc)))))
+
+;; Reference naive O(S * R) k-way merge (wrap-free limit < 0 unlimited semantics; identical to pre-heap (fx- lim 1)
+;; for all lim >= -1 with < 2^60 rows while avoiding 61-bit fixnum wrap at FX_MIN).
+(def- km-ref-merge ((ls (list (list (vec dbt/DbVal)))) (ks (list (pair i64 bool))) (lim i64)
+                    (acc (list (vec dbt/DbVal)))) -> (list (vec dbt/DbVal))
+  (let ((i (if (fx= lim 0) -1 (km-ref-min ls ks 0 -1 nil))))
+    (if (fx< i 0)
+      (reverse acc)
+      (km-ref-merge (km-ref-pop ls i nil) ks (if (fx> lim 0) (fx- lim 1) lim) (cons (car (nth i ls)) acc)))))
+
+;; Sort each non-empty shard of ls under ks so fixtures satisfy the sorted-shard precondition for any direction.
+(def- km-sort-shards ((ls (list (list (vec dbt/DbVal)))) (ks (list (pair i64 bool)))
+                      (acc (list (list (vec dbt/DbVal))))) -> (list (list (vec dbt/DbVal)))
+  (if (null ls)
+    (reverse acc)
+    (km-sort-shards (cdr ls) ks (cons (if (or (null ks) (null (car ls))) (car ls) (aq/aql-order-by (car ls) ks)) acc))))
+
+;; Bit-exact DbVal equality (distinguishes -0.0 from +0.0 and matches identical NaN bit patterns).
+(def- km-val-eq ((a dbt/DbVal) (b dbt/DbVal)) -> bool
+  (match a
+    ((dbt/DbReal ra) (match b ((dbt/DbReal rb) (= (f64->bits ra) (f64->bits rb))) (_ nil)))
+    (_ (equal a b))))
+
+;; Bit-exact row vector equality from column i..n-1.
+(def- km-row-eq-at ((a (vec dbt/DbVal)) (b (vec dbt/DbVal)) (i i64) (n i64)) -> bool
+  (cond ((fx>= i n) t) ((km-val-eq (at a i) (at b i)) (km-row-eq-at a b (fx+ i 1) n)) (t nil)))
+
+;; Bit-exact list-of-rows equality (handles NaN payloads and -0.0/+0.0 faithfully).
+(def- km-rows-eq ((xs (list (vec dbt/DbVal))) (ys (list (vec dbt/DbVal)))) -> bool
+  (cond
+    ((and (null xs) (null ys)) t)
+    ((or (null xs) (null ys)) nil)
+    (t (let ((a (car xs)) (b (car ys)))
+         (and (fx= (len a) (len b)) (km-row-eq-at a b 0 (len a)) (km-rows-eq (cdr xs) (cdr ys)))))))
+
+;; True when both dist-aql-kmerge (flat affine heap) and dist-aql-kmerge-cap (cap=0 Braun tree fallback) match km-ref-merge.
+(def- km-eq-lims ((ls (list (list (vec dbt/DbVal)))) (ks (list (pair i64 bool))) (lims (list i64))) -> bool
+  (if (null lims)
+    t
+    (let* ((lim (car lims))
+           (want (km-ref-merge ls ks lim nil)))
+      (and (km-rows-eq (daq/dist-aql-kmerge ls ks lim) want)
+           (km-rows-eq (daq/dist-aql-kmerge-cap ls ks lim 0) want)
+           (km-eq-lims ls ks (cdr lims))))))
+
+;; Build one deterministic sorted shard with ties and unique provenance tag col 2.
+(def- km-fuzz-shard ((seed i64) (s i64) (i i64) (n i64) (acc (list (vec dbt/DbVal)))) -> (list (vec dbt/DbVal))
+  (if (fx>= i n)
+    (reverse acc)
+    (let* ((h (fxand (fx+ (fx* (fx+ seed (fx* s 31)) 1103515245) (fx* i 12345)) 1073741823))
+           (k1 (fxmod (fx+ i (fxmod h 3)) 7))
+           (k2 (fxmod (fxshr h 3) 4)))
+      (km-fuzz-shard seed s (fx+ i 1) n
+                     (cons (vec (dbt/DbInt k1) (dbt/DbInt k2) (dbt/DbInt (fx+ (fx* s 100) i))) acc)))))
+
+;; Build ns sorted shards (with occasional empty shards) for differential fuzz trial seed.
+(def- km-fuzz-shards ((seed i64) (s i64) (ns i64) (ks (list (pair i64 bool)))
+                      (acc (list (list (vec dbt/DbVal))))) -> (list (list (vec dbt/DbVal)))
+  (if (fx>= s ns)
+    (reverse acc)
+    (let* ((cnt (if (fx= (fxmod (fx+ seed s) 5) 0) 0 (fx+ 1 (fxmod (fx+ (fx* seed 7) (fx* s 3)) 6))))
+           (raw (km-fuzz-shard seed s 0 cnt nil))
+           (srt (if (null ks) raw (aq/aql-order-by raw ks))))
+      (km-fuzz-shards seed (fx+ s 1) ns ks (cons srt acc)))))
+
+;; Run 24 deterministic multi-shard differential trials across ASC, DESC, multi-col, and empty ks.
+(def- km-fuzz-loop ((t0 i64) (n i64)) -> bool
+  (if (fx>= t0 n)
+    t
+    (let* ((mode (fxmod t0 4))
+           (ks (cond
+                 ((fx= mode 0) (list (cons 0 nil)))
+                 ((fx= mode 1) (list (cons 0 t)))
+                 ((fx= mode 2) (list (cons 0 t) (cons 1 nil)))
+                 (t nil)))
+           (ns (fx+ 1 (fxmod (fx* t0 5) 16)))
+           (ls (km-fuzz-shards t0 0 ns ks nil))
+           (lims (list 0 -1 -1152921504606846976 1 3 7 100 1152921504606846975)))
+      (and (km-eq-lims ls ks lims) (km-fuzz-loop (fx+ t0 1) n)))))
+
+;; Build one sorted shard of per rows with interleaved primary keys k = i * ns + s.
+(def- km-scale-shard ((s i64) (ns i64) (i i64) (per i64) (acc (list (vec dbt/DbVal)))) -> (list (vec dbt/DbVal))
+  (if (fx>= i per)
+    (reverse acc)
+    (let ((k (fx+ (fx* i ns) s)))
+      (km-scale-shard s ns (fx+ i 1) per (cons (vec (dbt/DbInt k) (dbt/DbInt s)) acc)))))
+
+;; Build ns sorted shards totalling ns * per rows.
+(def- km-scale-shards ((s i64) (ns i64) (per i64) (acc (list (list (vec dbt/DbVal)))))
+    -> (list (list (vec dbt/DbVal)))
+  (if (fx>= s ns)
+    (reverse acc)
+    (km-scale-shards (fx+ s 1) ns per (cons (km-scale-shard s ns 0 per nil) acc))))
+
+;; Verify merged rows equal exact ascending sequence 0..n-1.
+(def- km-seq-ok ((rs (list (vec dbt/DbVal))) (i i64) (n i64)) -> bool
+  (cond
+    ((fx= i n) (null rs))
+    ((null rs) nil)
+    (t (and (match (at (car rs) 0) ((dbt/DbInt x) (fx= x i)) (_ nil))
+            (km-seq-ok (cdr rs) (fx+ i 1) n)))))
+
+;; Order-sensitive checksum of merged rows (prevents DCE and checks output contents on every timed run).
+(def- km-rows-ck ((rs (list (vec dbt/DbVal))) (i i64) (acc i64)) -> i64
+  (if (null rs)
+    acc
+    (let ((id (match (at (car rs) 0) ((dbt/DbInt x) x) (_ -1))))
+      (km-rows-ck (cdr rs) (fx+ i 1) (fxand (fx+ (fx* acc 131) (fx+ id (fx+ i 1))) 1073741823)))))
+
+;; Analytic checksum for exact sequence (i * step) for i = 0..n-1 (independent of merge implementation).
+(def- km-step-ck ((step i64) (i i64) (n i64) (acc i64)) -> i64
+  (if (fx>= i n)
+    acc
+    (km-step-ck step (fx+ i 1) n (fxand (fx+ (fx* acc 131) (fx+ (fx* i step) (fx+ i 1))) 1073741823))))
+
+;; Run dist-aql-kmerge-cap inner times, validate each output checksum against want-ck, and return total elapsed ns.
+(def- km-bench-batch ((ls (list (list (vec dbt/DbVal)))) (ks (list (pair i64 bool))) (lim i64) (cap i64)
+                      (inner i64) (want-ck i64) (t0 i64)) -> i64 !io
+  (if (fx<= inner 0)
+    (fx- (sys-time-ns) t0)
+    (let* ((out (daq/dist-aql-kmerge-cap ls ks lim cap))
+           (ck (km-rows-ck out 0 0)))
+      (if (fx= ck want-ck)
+        (km-bench-batch ls ks lim cap (fx- inner 1) want-ck t0)
+        (error "kmerge scaling checksum mismatch")))))
+
+;; Alternating A-B / B-A min-time probe over reps rounds (after warmup), returning (minA . minB).
+(def- km-time-ab ((a (list (list (vec dbt/DbVal)))) (b (list (list (vec dbt/DbVal))))
+                  (ks (list (pair i64 bool))) (lim i64) (cap i64) (inner i64) (ck-a i64) (ck-b i64)
+                  (reps i64) (ba i64) (bb i64)) -> (pair i64 i64) !io
+  (if (fx<= reps 0)
+    (cons ba bb)
+    (let* ((flip (fx= (fxand reps 1) 1))
+           (da (if flip (km-bench-batch a ks lim cap inner ck-a (sys-time-ns)) 0))
+           (db (km-bench-batch b ks lim cap inner ck-b (sys-time-ns)))
+           (da2 (if flip da (km-bench-batch a ks lim cap inner ck-a (sys-time-ns))))
+           (nba (if (or (fx< ba 0) (fx< da2 ba)) da2 ba))
+           (nbb (if (or (fx< bb 0) (fx< db bb)) db bb)))
+      (km-time-ab a b ks lim cap inner ck-a ck-b (fx- reps 1) nba nbb))))
+
+;; Format integer ratio100 (e.g. 134) as "1.34x".
+(def- km-fmt-ratio ((r100 i64)) -> str
+  (cat (str (fx/ r100 100)) "." (if (fx< (fxmod r100 100) 10) "0" "") (str (fxmod r100 100)) "x"))
+
+;; Verify Braun-tree fallback scaling at reduced cap=8 (zero O(B * R) work amplification across 4x shards).
+(def- check-kmerge-fallback-scaling ((s64 (list (list (vec dbt/DbVal)))) (s256 (list (list (vec dbt/DbVal))))
+                                     (ks-asc (list (pair i64 bool))) (ck4k i64)) -> bool !io
+  (let* ((ck64 (km-step-ck 1 0 64 0))
+         (o-fb (daq/dist-aql-kmerge-cap s256 ks-asc -1 8))
+         (fb-seq-ok (km-seq-ok o-fb 0 4096))
+         (tm-fb (km-time-ab s64 s256 ks-asc -1 8 1 ck4k ck4k 11 -1 -1))
+         (rfb (if (fx> (car tm-fb) 0) (fx/ (fx* (cdr tm-fb) 100) (car tm-fb)) 9999))
+         (fb-ok (and (fx> (car tm-fb) 0) (fx> (cdr tm-fb) 0) (fx< (fx* (cdr tm-fb) 100) (fx* (car tm-fb) 260))))
+         ;; Output-sensitive small-limit check at cap=8: S=64 vs S=256 with limit=64 (O(S + R log S), no B*R blowup).
+         (tm-fl (km-time-ab s64 s256 ks-asc 64 8 8 ck64 ck64 11 -1 -1))
+         (rfl (if (fx> (car tm-fl) 0) (fx/ (fx* (cdr tm-fl) 100) (car tm-fl)) 9999))
+         (fl-ok (and (fx> (car tm-fl) 0) (fx> (cdr tm-fl) 0) (fx< (fx* (cdr tm-fl) 100) (fx* (car tm-fl) 300)))))
+    (and (check "dist-aql-kmerge-cap (cap=8 Braun fallback) S=256 (R=4096) exact sequence" fb-seq-ok)
+         (check (cat "dist-aql-kmerge-cap (cap=8 Braun fallback) 4x shards S=64 (" (str (car tm-fb)) " ns) vs S=256 ("
+                     (str (cdr tm-fb)) " ns): ratio=" (km-fmt-ratio rfb) " (< 2.60x, strict O(S + R log S))")
+                fb-ok)
+         (check (cat "dist-aql-kmerge-cap (cap=8 Braun fallback) limit=64 S=64 (" (str (car tm-fl)) " ns) vs S=256 ("
+                     (str (cdr tm-fl)) " ns): ratio=" (km-fmt-ratio rfl) " (< 3.00x, output-sensitive, no B*R blowup)")
+                fl-ok))))
+
+;; Verify multi-axis Big-O scaling with independent analytic checksums across flat heap, Braun fallback, and empty-ks.
+(def- check-kmerge-scaling () -> bool !io
+  (let* ((ks-asc (list (cons 0 nil)))
+         (vcap 33554432)
+         (s64 (km-scale-shards 0 64 64 nil))
+         (s256 (km-scale-shards 0 256 16 nil))
+         (o64 (daq/dist-aql-kmerge s64 ks-asc -1))
+         (o256 (daq/dist-aql-kmerge s256 ks-asc -1))
+         (seq-ok (and (km-seq-ok o64 0 4096) (km-seq-ok o256 0 4096)))
+         (ck4k (km-step-ck 1 0 4096 0))
+         (ck1k (km-step-ck 1 0 1024 0))
+         (ck32 (km-step-ck 1 0 32 0))
+         (tm-s (km-time-ab s64 s256 ks-asc -1 vcap 1 ck4k ck4k 11 -1 -1))
+         (t64 (car tm-s))
+         (t256 (cdr tm-s))
+         (rs (if (fx> t64 0) (fx/ (fx* t256 100) t64) 9999))
+         (scale-s-ok (and (fx> t64 0) (fx> t256 0) (fx< (fx* t256 100) (fx* t64 260))))
+         ;; Small-limit check: 4x2048 (N=8192) vs 4x16384 (N=65536) with limit=32 rules out flatten-and-sort O(N log N).
+         (n8k (km-scale-shards 0 4 2048 nil))
+         (n64k (km-scale-shards 0 4 16384 nil))
+         (o-n8k (daq/dist-aql-kmerge n8k ks-asc 32))
+         (o-n64k (daq/dist-aql-kmerge n64k ks-asc 32))
+         (lim-seq-ok (and (km-seq-ok o-n8k 0 32) (km-seq-ok o-n64k 0 32)))
+         (tm-n (km-time-ab n8k n64k ks-asc 32 vcap 64 ck32 ck32 11 -1 -1))
+         (rn (if (fx> (car tm-n) 0) (fx/ (fx* (cdr tm-n) 100) (car tm-n)) 9999))
+         (scale-n-ok (and (fx> (car tm-n) 0) (fx> (cdr tm-n) 0) (fx< (fx* (cdr tm-n) 100) (fx* (car tm-n) 300))))
+         ;; Fixed-S increasing-R check: S=16, R=1024 vs R=4096 rules out O(R^2).
+         (r1k (km-scale-shards 0 16 64 nil))
+         (r4k (km-scale-shards 0 16 256 nil))
+         (tm-r (km-time-ab r1k r4k ks-asc -1 vcap 1 ck1k ck4k 11 -1 -1))
+         (rr (if (fx> (car tm-r) 0) (fx/ (fx* (cdr tm-r) 100) (car tm-r)) 9999))
+         (scale-r-ok (and (fx> (car tm-r) 0) (fx> (cdr tm-r) 0) (fx< (fx* (cdr tm-r) 100) (fx* (car tm-r) 700))))
+         ;; Empty-ks fast-path check: S=64 vs S=512 (8x shards) with ks=nil, limit=16 (analytic shard-0 checksums).
+         (k64 (km-scale-shards 0 64 16 nil))
+         (k512 (km-scale-shards 0 512 16 nil))
+         (ck-k64 (km-step-ck 64 0 16 0))
+         (ck-k512 (km-step-ck 512 0 16 0))
+         (tm-k (km-time-ab k64 k512 nil 16 vcap 128 ck-k64 ck-k512 11 -1 -1))
+         (rk (if (fx> (car tm-k) 0) (fx/ (fx* (cdr tm-k) 100) (car tm-k)) 9999))
+         (scale-k-ok (and (fx> (car tm-k) 0) (fx> (cdr tm-k) 0) (fx< (fx* (cdr tm-k) 100) (fx* (car tm-k) 300)))))
+    (and (check "dist-aql-kmerge S=64 & S=256 (R=4096) and limit=32 exact output sequences" (and seq-ok lim-seq-ok))
+         (check (cat "dist-aql-kmerge 4x shard scaling S=64 (" (str t64) " ns) vs S=256 (" (str t256)
+                     " ns): ratio=" (km-fmt-ratio rs) " (< 2.60x, O(S + R log S))")
+                scale-s-ok)
+         (check (cat "dist-aql-kmerge limit=32 over 8x total input N=8192 (" (str (car tm-n)) " ns) vs N=65536 ("
+                     (str (cdr tm-n)) " ns): ratio=" (km-fmt-ratio rn) " (< 3.00x, rules out O(N log N) sort)")
+                scale-n-ok)
+         (check (cat "dist-aql-kmerge fixed-S=16 4x output R=1024 (" (str (car tm-r)) " ns) vs R=4096 ("
+                     (str (cdr tm-r)) " ns): ratio=" (km-fmt-ratio rr) " (< 7.00x, linear O(R))")
+                scale-r-ok)
+         (check (cat "dist-aql-kmerge empty-ks limit=16 over 8x shards S=64 (" (str (car tm-k)) " ns) vs S=512 ("
+                     (str (cdr tm-k)) " ns): ratio=" (km-fmt-ratio rk) " (< 3.00x, O(limit) fast path)")
+                scale-k-ok)
+         (check-kmerge-fallback-scaling s64 s256 ks-asc ck4k))))
+
+;; Verify stable binary min-heap k-way merge parity (empty/single/ties/dups/ASC/DESC/limits/all DbVal) and scaling.
+(def- check-kmerge-heap () -> bool !io
+  (let* ((fxmin -1152921504606846976)
+         (fxmax 1152921504606846975)
+         (ks-asc (list (cons 0 nil)))
+         (ks-desc (list (cons 0 t)))
+         (ks-mc (list (cons 1 t) (cons 0 nil)))
+         (lims (list 0 -1 fxmin 1 2 3 4 6 7 12 16 20 fxmax))
+         (r0 (vec (dbt/DbInt 10) (dbt/DbInt 5) (dbt/DbInt 100)))
+         (r1 (vec (dbt/DbInt 10) (dbt/DbInt 5) (dbt/DbInt 101)))
+         (r2 (vec (dbt/DbInt 20) (dbt/DbInt 5) (dbt/DbInt 102)))
+         (r3 (vec (dbt/DbInt 10) (dbt/DbInt 5) (dbt/DbInt 200)))
+         (r4 (vec (dbt/DbInt 10) (dbt/DbInt 5) (dbt/DbInt 201)))
+         (r5 (vec (dbt/DbInt 10) (dbt/DbInt 5) (dbt/DbInt 300)))
+         (r6 (vec (dbt/DbInt 5) (dbt/DbInt 9) (dbt/DbInt 400)))
+         (tie-ls (list nil (list r0 r1 r2) nil (list r3 r4) (list r5) (list r6) nil))
+         (pinf (f64/ 1.0 0.0))
+         (ninf (f64/ -1.0 0.0))
+         (nan1 (bits->f64 9221120237041090561))
+         (nan2 (bits->f64 9221120237041090562))
+         (b-nul (cat (bytes-byte 0) (bytes-byte 255)))
+         (b-hi (cat (bytes-byte 255) (bytes-byte 0)))
+         (mix-raw (list (list (vec (dbt/DbNull) (dbt/DbInt 1)) (vec (dbt/DbBool t) (dbt/DbInt 11))
+                              (vec (dbt/DbReal ninf) (dbt/DbInt 12)) (vec (dbt/DbReal -0.0) (dbt/DbInt 2))
+                              (vec (dbt/DbReal nan1) (dbt/DbInt 3)) (vec (dbt/DbBytes b-nul) (dbt/DbInt 13)))
+                        (list (vec (dbt/DbNull) (dbt/DbInt 4)) (vec (dbt/DbReal 0.0) (dbt/DbInt 5))
+                              (vec (dbt/DbReal pinf) (dbt/DbInt 14)) (vec (dbt/DbReal nan2) (dbt/DbInt 10))
+                              (vec (dbt/DbText "a") (dbt/DbInt 6)) (vec (dbt/DbBytes b-hi) (dbt/DbInt 15)))
+                        (list (vec (dbt/DbBool nil) (dbt/DbInt 7)) (vec (dbt/DbReal -1.5) (dbt/DbInt 8))
+                              (vec (dbt/DbText "a") (dbt/DbInt 9)) (vec (dbt/DbBytes b-nul) (dbt/DbInt 16)))))
+         (empty-ok (and (km-eq-lims nil ks-asc lims) (km-eq-lims (list nil nil nil nil) ks-asc lims)
+                        (km-eq-lims nil nil lims) (km-eq-lims (list nil nil) nil lims)))
+         (single-ok (and (km-eq-lims (list (list r0 r1 r2)) ks-asc lims)
+                         (km-eq-lims (list nil nil (list r0 r1 r2) nil) ks-asc lims)
+                         (km-eq-lims (list nil (list r0 r1 r2) nil) nil lims)))
+         (tie-asc (km-sort-shards tie-ls ks-asc nil))
+         (tie-want (km-ref-merge tie-asc ks-asc -1 nil))
+         (cap-ok (and (km-rows-eq (daq/dist-aql-kmerge-cap tie-asc ks-asc -1 -1) tie-want)
+                      (km-rows-eq (daq/dist-aql-kmerge-cap tie-asc ks-asc -1 3) tie-want)
+                      (km-rows-eq (daq/dist-aql-kmerge-cap tie-asc ks-asc -1 4) tie-want)
+                      (km-rows-eq (daq/dist-aql-kmerge-cap tie-asc ks-asc -1 fxmax) tie-want)))
+         (ties-ok (and (km-eq-lims tie-asc ks-asc lims)
+                       (km-eq-lims (km-sort-shards tie-ls ks-desc nil) ks-desc lims)
+                       (km-eq-lims (km-sort-shards tie-ls ks-mc nil) ks-mc lims)
+                       (km-eq-lims tie-ls nil lims)))
+         (mix-ok (and (km-eq-lims (km-sort-shards mix-raw ks-asc nil) ks-asc lims)
+                      (km-eq-lims (km-sort-shards mix-raw ks-desc nil) ks-desc lims)))
+         (unsorted-ok (and (km-eq-lims tie-ls ks-desc lims) (km-eq-lims mix-raw ks-desc lims)))
+         (fuzz-ok (km-fuzz-loop 0 24)))
+    (and (check "dist-aql-kmerge empty & all-empty shards parity (incl. limit=0/neg/FX_MIN/FX_MAX)" empty-ok)
+         (check "dist-aql-kmerge single shard fast path parity (exact len=3 + bounds)" single-ok)
+         (check "dist-aql-kmerge-cap boundary caps (-1, m-1=3, m=4, FX_MAX clamp) parity" cap-ok)
+         (check "dist-aql-kmerge sorted cross-shard ties, dups, ASC/DESC/multi-col/empty-ks parity" ties-ok)
+         (check "dist-aql-kmerge all DbVal types (NULL, Bool, -/+Inf, -0.0/+0.0, NaN1/2, Text, Bytes) parity" mix-ok)
+         (check "dist-aql-kmerge unsorted-shard differential parity == reference" unsorted-ok)
+         (check "dist-aql-kmerge 24 deterministic multi-shard differential trials == reference" fuzz-ok)
+         (check-kmerge-scaling))))
+
 ;; Run every phase.
 (def- run-all ((exe str) (base str)) -> bool (!io !fs !fs-ro !actors !try !exec)
-  (and (check-dan-codec-guards) (aql-phase exe base) (member-phase exe base)))
+  (and (check-dan-codec-guards) (check-kmerge-heap) (aql-phase exe base) (member-phase exe base)))
 
 ;; Own the scratch root and remove it, and every node process, even when a phase fails.
 (def- run-suite () -> i64 (!fs !fs-ro !io !actors !try !exec)
