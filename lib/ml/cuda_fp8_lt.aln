@@ -1,15 +1,12 @@
 ;;; lib/ml/cuda_fp8_lt.aln -- Typed in-process FFI client for production cuBLASLt FP8 GEMM
 ;;; + epilogues + tensorwise/rowwise scaling + amax over libalien_ml_rt.so
 ;;; (ext/ml/rt_ffi_fp8_lt.h / ext/ml/rt_cublaslt_fp8.h).
-;;;
 ;;; Kept separate from pure modules so pure callers never pull in transitive (extern-c ...)
 ;;; forms. All calls operate on opaque runtime session and tensor handles and are strictly
 ;;; CUDA-Graph capture safe once prepared via fp8-lt-prepare!.
-;;;
 ;;; Link programs using this module natively with:
 ;;;   build/alien --lib-dir lib --file app.aln --link-exe app \
 ;;;     --link-lib alien_ml_rt --link-dir ext/ml/build
-
 (module ml.cuda_fp8_lt
   (import ml.num :as num)
   (export Fp8LtCtx make-fp8ltctx fp8ltctx-p fp8ltctx-st fp8ltctx-sid fp8ltctx-owned
@@ -32,9 +29,7 @@
           fp8-lt-prepare! fp8-lt-gemm-ex!)
   (import internal_util :as _iu)
 
-  ;; ---------------------------------------------------------------------------
   ;; C ABI imports (ext/ml/rt_ffi_api.h + ext/ml/rt_ffi_fp8_lt.h)
-  ;; ---------------------------------------------------------------------------
 
   (extern-c c-fp8-malloc "malloc" ((n u64)) -> c-ptr)
   (extern-c c-fp8-free "free" ((p c-ptr)) -> void)
@@ -54,9 +49,7 @@
   (extern-c c-fp8-gemm-ex "alien_ml_ffi_fp8_lt_gemm_ex"
             ((st c-ptr) (desc c-ptr)) -> i32)
 
-  ;; ---------------------------------------------------------------------------
   ;; Session struct, enum constants, and GEMM descriptor record
-  ;; ---------------------------------------------------------------------------
 
   ;; Live in-process runtime session handle with never-reused session id and ownership flag.
   (struct Fp8LtCtx
@@ -183,9 +176,7 @@
                         amax-d-h row-amax-d-h m n k alpha beta a-dtype b-dtype d-dtype
                         bias-dtype epilogue scale-mode trans-a trans-b fast-accum))
 
-  ;; ---------------------------------------------------------------------------
   ;; Pure validation helpers
-  ;; ---------------------------------------------------------------------------
 
   ;; True when x is finite both as f64 and after rounding to IEEE binary32.
   (def- finite-f32-p ((x f64)) -> bool
@@ -237,6 +228,7 @@
          (fx>= (fp8ltgemmdesc-row-amax-d-h desc) 0)))
 
   ;; Validates Fp8LtGemmDesc scalars and handle contracts before crossing FFI; returns (ok . codes-list) or (err . msg).
+  ;; @opt-hot
   (def validate-fp8-lt-gemm-desc ((desc Fp8LtGemmDesc)) -> (pair sym any)
     (let* ((adt (fp8-lt-dtype-code (fp8ltgemmdesc-a-dtype desc)))
            (bdt (fp8-lt-dtype-code (fp8ltgemmdesc-b-dtype desc)))
@@ -286,9 +278,7 @@
          (cons 'err "fp8-lt-gemm-ex!: beta != 0 requires non-zero c-h"))
         (t (cons 'ok (list adt bdt ddt (if has-bias bias-dt 4) epi sm))))))
 
-  ;; ---------------------------------------------------------------------------
   ;; Internal FFI error and memory helpers
-  ;; ---------------------------------------------------------------------------
 
   ;; Reads this thread's last error string from libalien_ml_rt.so.
   (def- last-err-str () -> str !ffi
@@ -304,6 +294,7 @@
       (cons 'err (cat op ": " (if (fx> (len msg) 0) msg (cat "rc=" (str rc)))))))
 
   ;; Copies bytes [i..n) of bs into C buffer buf.
+  ;; @opt-hot
   (def- write-c-bytes-loop ((buf i64) (bs str) (i i64) (n i64)) -> i64 !ffi
     (if (fx>= i n)
       buf
@@ -319,9 +310,7 @@
   (def- read-c-bytes ((buf i64) (n i64)) -> str !ffi
     (if (fx<= n 0) "" (ffi-read-str buf n)))
 
-  ;; ---------------------------------------------------------------------------
   ;; Session lifecycle and tensor I/O helpers
-  ;; ---------------------------------------------------------------------------
 
   ;; Checks whether ctx still refers to a live runtime session with a positive handle and original id.
   (def fp8-lt-live-p ((ctx Fp8LtCtx)) -> bool !ffi
@@ -363,6 +352,7 @@
          (if (fx= rc 0) (cons 'ok nil) (ffi-err "fp8-lt-close" rc))))))
 
   ;; Uploads raw little-endian tensor bytes of dtype and numel, returning (ok . handle).
+  ;; @opt-hot
   (def fp8-lt-upload-bytes ((ctx Fp8LtCtx) (dtype sym) (bs str) (numel i64)) -> (pair sym any) !ffi
     (let* ((dc (rt-dtype-code dtype))
            (eb (if (fx>= dc 0) (rt-dtype-bytes dc) 0))
@@ -434,9 +424,7 @@
         (if (not (fx= cell 0)) (c-fp8-free cell) nil)
         res)))
 
-  ;; ---------------------------------------------------------------------------
   ;; cuBLASLt FP8 Engine Prepare & GEMM Operations
-  ;; ---------------------------------------------------------------------------
 
   ;; Pre-warms the cuBLASLt FP8 engine, 32 MiB stream/graph workspaces, and optional scratch before capture.
   (def fp8-lt-prepare! ((ctx Fp8LtCtx) (scratch-bytes i64)) -> (pair sym any) !ffi
@@ -448,6 +436,7 @@
          (if (fx= rc 0) (cons 'ok t) (ffi-err "fp8-lt-prepare!" rc))))))
 
   ;; Serializes Fp8LtGemmDesc into a 160-byte RtFfiFp8LtGemmDesc buffer.
+  ;; @opt-hot
   (def- pack-gemm-desc! ((buf i64) (desc Fp8LtGemmDesc) (codes (list i64))) -> i64 !ffi
     (ffi-write-i64 buf 0 (fp8ltgemmdesc-a-h desc))
     (ffi-write-i64 buf 8 (fp8ltgemmdesc-b-h desc))

@@ -304,6 +304,8 @@
         nil (vec 'strict-tail "M65_CPU_OPT_HOT_BATCH19_OK" "0") (ml-modes))
       (run-modes repo-dir alien "m66_cpu_opt_hot_batch20_test" "tests/ml/cpu/m66_cpu_opt_hot_batch20_test.aln"
         nil (vec 'strict-tail "M66_CPU_OPT_HOT_BATCH20_OK" "0") (ml-modes))
+      (run-modes repo-dir alien "m67_cpu_opt_hot_batch21_test" "tests/ml/cpu/m67_cpu_opt_hot_batch21_test.aln"
+        nil (vec 'strict-tail "M67_CPU_OPT_HOT_BATCH21_OK" "0") (ml-modes))
       (run-modes repo-dir alien "m43_deferred_ops_test" "tests/ml/cpu/m43_deferred_ops_test.aln"
         nil (vec 'strict-tail "M43_DEFERRED_OPS_PASSED" "0") (ml-modes))
       (run-modes repo-dir alien "ml_deferred_ops --caps none" "tests/ml/cpu/ml_deferred_ops.aln"

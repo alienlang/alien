@@ -1,10 +1,8 @@
 ;;; lib/ml/cuda_graph.aln -- Native NVIDIA CUDA Graphs & Fused GPU RecSys/Optimizer Client
-;;;
 ;;; Provides CUDA Graph capture/replay (CGRAPH_BEGIN/END/RUN/FREE),
 ;;; in-place stream-ordered cuBLAS GEMM_INTO/BMM_INTO & COPY_INTO, and fused GPU PTX
 ;;; RecSys & Optimizer primitives (TBE_FWD, sparse TBE_BWD_ADAGRAD, DLRM_INTERACT_FWD/BWD,
 ;;; BIAS_RELU_FWD, RELU_BIAS_BWD, BCE_FWD_BWD, HINGE_FWD_BWD, ADAM_ADVANCE, ADAM_STEP).
-
 (module ml.cuda_graph
   (import str :as s)
   (import common_util :as _cu)
@@ -23,6 +21,7 @@
     (fx+ 1 (fxmod (fxand (sys-time-ns) 1073741823) 999999999)))
 
   ;; Sends a single V1 RPC command over the runtime socket and returns (ok . payload) or (err . msg).
+  ;; @opt-hot
   (def- rpc! ((sess rt/RtSession) (cmd str)) -> (pair sym any) (!io !net !try)
     (let* ((rid (str (next-id)))
            (rr (rt/rt-raw-rpc sess (cat "V1 " rid " " cmd))))
@@ -39,6 +38,7 @@
             (t (cons 'err resp)))))))
 
   ;; Parses an opaque positive handle within the runtime's signed 61-bit range.
+  ;; @opt-hot
   (def- rpc-i64! ((sess rt/RtSession) (cmd str)) -> (pair sym any) (!io !net !try)
     (let ((r (rpc! sess cmd)))
       (if (eq (car r) 'err)

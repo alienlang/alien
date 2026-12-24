@@ -1,12 +1,10 @@
 ;;; lib/ml/cuda_dlrm_small_mlp.aln -- Pure-PTX small-batch DLRM fused MLP & INT8 TBE kernels.
-;;;
 ;;; 100% pure (--caps none). Emits zero-spill, 0-stack, 0-bra.uni sm_80+ PTX kernels with
 ;;; fail-closed 719 launch traps and +4B/byte alignment fallbacks for small-batch DLRM inference:
 ;;;   * dlrm_sb_gemm_b32_bn4_sk_f32: BM=32 BN=4 BK=32 block=128 in-block split-K GEMM+Bias+ReLU.
 ;;;   * dlrm_sb_gemm_b32_sk_f32: BM=32 BN=8 BK=16 block=128 in-block split-K GEMM+Bias+ReLU.
 ;;;   * dlrm_sb_gemm_bias_sigmoid_f32: warp-per-row fused sigmoid(X @ W + b[0]) for [M, K] @ [K, 1].
 ;;;   * dlrm_tbe_u8_v4_fwd_f32: half-warp-per-bag vectorized u32 INT8 TBE SUM pooling for D=64.
-
 (module ml.cuda_dlrm_small_mlp
   (export SbKSpec make-sbkspec sbkspec-p sbkspec-name sbkspec-ptx sbkspec-threads
           sb-cdiv sb-gemm-args-ok-p sb-sig-args-ok-p sb-tbe-u8-args-ok-p
@@ -36,8 +34,11 @@
 
   ;; Canonical PTX entry names.
   (def sb-gemm32-name () -> str "dlrm_sb_gemm_b32_bn4_sk_f32")
+  ;; Canonical entry name for the BN=8 split-K GEMM kernel.
   (def sb-gemm16-name () -> str "dlrm_sb_gemm_b32_sk_f32")
+  ;; Canonical entry name for the fused GEMM and sigmoid kernel.
   (def sb-sig-name () -> str "dlrm_sb_gemm_bias_sigmoid_f32")
+  ;; Canonical entry name for the INT8 embedding-bag kernel.
   (def sb-tbe-u8-name () -> str "dlrm_tbe_u8_v4_fwd_f32")
   ;; Wraps PTX entry text in a valid sm_80 module header.
   (def- wrap-ptx ((body str)) -> str (cat ".version 7.0\n.target sm_80\n.address_size 64\n\n" body))
@@ -62,6 +63,7 @@
       (sb-ptr4-guard)))
 
   ;; Shared warp-0 reduction + Bias+ReLU coalesced store for one row owned by lane.
+  ;; @opt-hot
   (def- sb-red-store ((row-idx i64) (row-step i64) (sm-step i64) (freg str)) -> str
     (let ((row-off (fx* row-idx row-step)) (sm-off (fx* row-idx 128)))
       (cat
@@ -69,6 +71,7 @@
   ;; Emits prologue and 719 launch traps for BM=32 BN=4 BK=32 split-K GEMM+Bias+ReLU.
   (def- gemm32-prologue () -> str (sb-gemm-prologue (sb-gemm32-name) 1280 16 3 2))
   ;; Emits 1 of 8 FMA steps on 4 rows (%f0..%f3) for BN=4 BK=32 (sm_x stride 36 = 144B, sm_w stride 4 = 16B).
+  ;; @opt-hot
   (def- bn4-fma-step ((j i64)) -> str
     (let ((xo (fx* j 4))
           (wo (fx* j 16)))
@@ -109,6 +112,7 @@
   ;; Emits prologue and 719 launch traps for in-block split-K 32x8 GEMM+Bias+ReLU.
   (def- gemm32x8-prologue () -> str (sb-gemm-prologue (sb-gemm16-name) 768 20 7 3))
   ;; Emits one inner FMA step for in-block split-K 32x8 at local K offset j (0..3).
+  ;; @opt-hot
   (def- sk-fma-step ((j i64)) -> str
     (let ((xo (fx* j 4))
           (wo (fx* j 32)))
@@ -145,6 +149,7 @@
   (def sb-gemm16-ptx () -> str (wrap-ptx (cat (gemm32x8-prologue) (gemm32x8-body))))
 
   ;; Emits the warp-per-row skinny sigmoid head PTX with v4.f32 + scalar alignment fallback.
+  ;; @opt-hot
   (def sb-sig-ptx () -> str
     (wrap-ptx
       (cat
@@ -184,6 +189,7 @@
   ;; Full PTX module for vectorized D=64 INT8 TBE SUM forward.
   (def sb-tbe-u8-ptx () -> str (wrap-ptx (cat (tbe-u8-prologue) (tbe-u8-body))))
   ;; Returns all small-batch DLRM PTX kernel specs to load once per session.
+  ;; @opt-hot
   (def sb-dlrm-small-kernels () -> (list SbKSpec)
     (list (make-sbkspec (sb-gemm32-name) (sb-gemm32-ptx) 128)
           (make-sbkspec (sb-gemm16-name) (sb-gemm16-ptx) 128)
