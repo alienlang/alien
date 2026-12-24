@@ -954,9 +954,8 @@
                                     (bytes-u32 n-extdef) (bytes-u32 after-glob) (bytes-u32 n-undef) (xa-obj-elf-zeros-str 48)))))
     (xa-dwo-m-header 8192 bver dysym vmsize filesize sects sym-off nsyms str-off str-sz fo)))
 
-;; Emit a standard Mach-O 64-bit ARM64 relocatable object (MH_OBJECT) with MH_SUBSECTIONS_VIA_SYMBOLS from an ObjBundle
-;; as one flat byte string (sections are packed into bounded string blocks, never one cons cell per output byte).
-(def xa-obj-macho-emit (bundle0)
+;; Lay out MH_OBJECT once. Keep the file regions separate so their sum need not fit in one runtime string.
+(def- xa-obj-macho-parts (bundle0)
   (let* ((ro-ok-p (and (fx> (xa-list-len bundle0) 18) (eq (nth 18 bundle0) 'ro-split-ok)))
          (rsp (xa-obj-split-rodata-bundle (xa-obj-prune-bss-bundle bundle0)))
          (ro-str (car rsp))
@@ -1071,24 +1070,37 @@
                     sym-off nsyms str-off str-sz n-loc n-extdef after-glob n-undef
                     (if (null leaf-str) nil (vec leaf-addr leaf-sz (fx+ fileoff leaf-addr))))))
     ;; __text, pad16, [__const, pad16], __data (addend-patched), [__ALIEN,__leaf], pad8, relocs, nlist_64, strings
-    (bytes-concat
-      (list hdr-str
-            text-str2
-            (xa-macho-zeros-str text-pad)
-            ro-str
-            (xa-macho-zeros-str ro-pad)
-            (xa-macho-patch-data-str data-str 0 data-pats nil)
-            (xa-macho-zeros-str leaf-pad)
-            (if (null leaf-str) "" leaf-str)
-            (xa-macho-zeros-str rel-pad)
-            trel-str
-            (xa-macho-relocs-str-loop drel-enc nil 0 nil)
-            nlists-str
-            str-bytes))))
+    (list hdr-str text-str2 (xa-macho-zeros-str text-pad) ro-str (xa-macho-zeros-str ro-pad)
+          (xa-macho-patch-data-str data-str 0 data-pats nil)
+          (xa-macho-zeros-str leaf-pad) (if (null leaf-str) "" leaf-str) (xa-macho-zeros-str rel-pad)
+          trel-str (xa-macho-relocs-str-loop drel-enc nil 0 nil) nlists-str str-bytes)))
+
+;; In-memory consumers (including DWARF rewriting) require a flat byte string.
+(def xa-obj-macho-emit (bundle) (bytes-concat (xa-obj-macho-parts bundle)))
+
+;; Native file output can exceed the 64 MiB string bound. The bootstrap VM only provides whole-file writes.
+(def xa-obj-macho-output (bundle)
+  (if (xa-stage0-p) (xa-obj-macho-emit bundle) (vec 'macho-parts (xa-obj-macho-parts bundle))))
+
+;; fd-pwrite retries EINTR and short writes. Fail closed if a region was not completely written.
+(def- xa-macho-write-parts (fd parts off) !fs-rw
+  (if (null parts) t
+    (let ((n (len (car parts))))
+      (if (or (fx= n 0) (fx= (fd-pwrite fd (car parts) off) n))
+        (xa-macho-write-parts fd (cdr parts) (fx+ off n)) nil))))
+
+;; Use one descriptor for all regions (WRONLY | CREAT | TRUNC | NOFOLLOW | REGONLY), closing even on I/O failure.
+(def- xa-obj-write-output (path obj) !fs-rw
+  (if (and (vecp obj) (eq (at obj 0) 'macho-parts))
+    (let ((fd (fd-open path 341 420)))
+      (if (fx< fd 0) (error (cat "Cannot open Mach-O output: " path))
+        (let* ((ok (xa-macho-write-parts fd (at obj 1) 0)) (rc (fd-close fd)))
+          (if (and ok (fx= rc 0)) t (error (cat "Cannot write Mach-O output: " path))))))
+    (xa-obj-write-file path obj)))
 
 ;; Emit Mach-O 64 `.o` from `bundle` to `path` (CLI helper for synthetic Mach-O tests).
 (def xa-obj-macho-emit-file (bundle path) !fs-rw
-  (progn (xa-obj-write-file path (xa-obj-macho-emit bundle)) 0))
+  (progn (xa-obj-write-output path (xa-obj-macho-output bundle)) 0))
 
 ;;; ============================================================================
 ;;; Typed Alien-S Native ARM64 Mach-O64 Relocatable Object Builder & Verifier

@@ -1488,7 +1488,10 @@
          (bundle (xa-obj-mark-ro-ok (xa-be-a64-emit-obj-bundle-chunks rt-code (xa-append-fast u-chunks top-chunks)
                                       data-all (cadr rt-split) '("main") td opts)))
          (_xchk (xa-obj-check-exts (xa-obj-b-exts bundle) (xa-obj-allowed-exts-td nil td)))
-         (obj-bytes (if apple-p (xa-obj-leaf-apple-emit (xa-obj-prune-bss-bundle bundle) td) (xa-obj-elf-emit bundle))))
+         ;; Fused builds have no debug or shared-runtime post-pass. Stream Mach-O without flattening its regions.
+         (obj-bytes (cond ((not apple-p) (xa-obj-elf-emit bundle))
+                          ((xa-obj-leaf-twin-mode td) (xa-obj-leaf-apple-emit (xa-obj-prune-bss-bundle bundle) td))
+                          (t (xa-obj-macho-output bundle)))))
     (if on-p (list obj-bytes (xa-on-cmod-get-fns cmod2) (xa-on-cmod-get-ev cmod2)) obj-bytes)))
 ;; Fast-path large non-lib, non-debug, non-FFI AArch64 object builds (`>= 2048` defs at `-O1`, `>= 4096` defs at `-O2`)
 ;; via 8-way fused parallel chunks so 37k-fn objects like `stage1_macos.o` bound memory (`~5 GB` vs `> 13 GB` OOM) by
