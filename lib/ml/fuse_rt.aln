@@ -111,40 +111,18 @@
   ;; op, dt, dt-s, shape, numel and attrs for the cond clauses, then bind the clause's (ok ref . st) to the node.
   (defmacro rt-op-lower (nd node-map st &rest clauses)
     `(let ((lk (lookup-in-nodes-refs (gr/mlnode-input-idxs ,nd) ,node-map (execstate-node-refs ,st) nil nil)))
-       (if (eq (car lk) 'err)
-         (cons 'err (cons (cdr lk) ,st))
-         (let* ((ins (car (cdr lk)))
-                (in-refs (cdr (cdr lk)))
-                (op (gr/mlnode-op ,nd))
-                (dt (gr/mlnode-dtype ,nd))
-                (dt-s (str dt))
-                (shape (gr/mlnode-shape ,nd))
-                (numel (sh/shape-numel shape))
-                (attrs (gr/mlnode-attrs ,nd))
-                (res (cond ,@clauses)))
-           (if (eq (car res) 'err)
-             res
-             (let* ((ref (car (cdr res)))
-                    (st1 (cdr (cdr res))))
-               (cons 'ok (bind-node st1 (gr/mlnode-idx ,nd) ref))))))))
-
-  ;; ---------------------------------------------------------------------------
-  ;; CompiledGraph struct and accessors
-  ;; ---------------------------------------------------------------------------
+       (if (eq (car lk) 'err) (cons 'err (cons (cdr lk) ,st))
+         (let* ((ins (cadr lk)) (in-refs (cddr lk)) (op (gr/mlnode-op ,nd)) (dt (gr/mlnode-dtype ,nd))
+                (dt-s (str dt)) (shape (gr/mlnode-shape ,nd)) (numel (sh/shape-numel shape))
+                (attrs (gr/mlnode-attrs ,nd)) (res (cond ,@clauses)))
+           (if (eq (car res) 'err) res (cons 'ok (bind-node (cddr res) (gr/mlnode-idx ,nd) (cadr res))))))))
 
   ;; Holds a fused plan and its preloaded alien-ml-rt kernel IDs.
-  (struct CompiledGraph
-    (plan fu/FusedPlan)
-    (step-kids any)
-    (kernel-ids (list i64)))
-
+  (struct CompiledGraph (plan fu/FusedPlan) (step-kids any) (kernel-ids (list i64)))
   ;; Returns the FusedPlan stored in a CompiledGraph.
-  (def compiled-graph-plan ((cg CompiledGraph)) -> fu/FusedPlan
-    (compiledgraph-plan cg))
-
+  (def compiled-graph-plan ((cg CompiledGraph)) -> fu/FusedPlan (compiledgraph-plan cg))
   ;; Returns the list of preloaded daemon kernel IDs in a CompiledGraph.
-  (def compiled-graph-kernel-ids ((cg CompiledGraph)) -> (list i64)
-    (compiledgraph-kernel-ids cg))
+  (def compiled-graph-kernel-ids ((cg CompiledGraph)) -> (list i64) (compiledgraph-kernel-ids cg))
 
   ;; ---------------------------------------------------------------------------
   ;; Plan compilation and kernel preloading
@@ -156,25 +134,21 @@
       (if (null prog) nil
         (let ((rp (rt/rt-plan-create sess (length (gr/mlgraph-input-specs g)) '(0) (list (cdr prog)))))
           (if (eq (car rp) 'err) nil
-            (let* ((nodes (gr/mlgraph-nodes g))
-                   (io-pair (collect-io-nodes-loop nodes nil nil))
+            (let* ((nodes (gr/mlgraph-nodes g)) (io-pair (collect-io-nodes-loop nodes nil nil))
                    (sk0 (put (put (put (map) "__plan:node-map" (build-node-map-loop nodes (map)))
-                                  "__plan:in-nodes" (car io-pair))
-                             "__plan:const-nodes" (cdr io-pair)))
-                   (sk (put (put (put sk0 "__plan:id" (cdr rp))
-                                  "__runtime:session-dir" (rt/rtsession-dir sess))
-                             "__cpu:native" t)))
+                                  "__plan:in-nodes" (car io-pair)) "__plan:const-nodes" (cdr io-pair)))
+                   (sk (put (put (put sk0 "__plan:id" (cdr rp)) "__runtime:session-dir" (rt/rtsession-dir sess))
+                            "__cpu:native" t)))
               (make-compiledgraph (car prog) sk nil)))))))
 
   ;; Keeps daemon-native CUDA operations (RecSys verbs, GEMM_EPI, TOPK_F32) out of the generic PTX preloader.
   (def- cuda-preload-steps ((steps (list fu/FusedStep)) (acc (list fu/FusedStep))) -> (list fu/FusedStep)
-    (if (null steps)
-      (reverse acc)
+    (if (null steps) (reverse acc)
       (let* ((step (car steps))
              (op (if (eq (fu/fusedstep-kind step) 'rt-op) (gr/mlnode-op (fu/fusedstep-rt-node step)) 'none)))
         (cuda-preload-steps (cdr steps)
-                            (if (or (cr/cuda-recsys-wire-op-p op) (eq op 'cuda-gemm-epi) (cfb/topk-op-p op) (bl/half-native-step-p step))
-                              acc (cons step acc))))))
+          (if (or (cr/cuda-recsys-wire-op-p op) (eq op 'cuda-gemm-epi) (cfb/topk-op-p op) (bl/half-native-step-p step))
+            acc (cons step acc))))))
 
   ;; Synthesizes, verifies, and preloads kernels for CUDA and CPU graphs outside the native subset.
   ;; bwd-p enables the CR7 CUDA forward/backward pointwise extensions (cuda_fuse_bwd.aln).
@@ -182,17 +156,11 @@
     (let* ((is-cuda (equal (rt/rtsession-backend sess) "cuda"))
            (has-cublas (and is-cuda (rt/rt-session-has-cublas sess)))
            (rf (if is-cuda (fu/fuse-graph-cuda-x g0 has-cublas bwd-p) (fu/fuse-graph g0))))
-      (if (eq (car rf) 'err)
-        rf
-        (let* ((plan (cdr rf))
-               (g (fu/fusedplan-graph plan))
-               (nodes (gr/mlgraph-nodes g))
-               (node-map (build-node-map-loop nodes (map)))
-               (io-pair (collect-io-nodes-loop nodes nil nil))
-               (steps (fu/fusedplan-steps plan))
-               (cuda-arch (if is-cuda (rt/rt-session-arch sess) 'sm_80))
-               (sk-base (put (put (put (map) "__plan:node-map" node-map)
-                                  "__plan:in-nodes" (car io-pair))
+      (if (eq (car rf) 'err) rf
+        (let* ((plan (cdr rf)) (g (fu/fusedplan-graph plan)) (nodes (gr/mlgraph-nodes g))
+               (node-map (build-node-map-loop nodes (map))) (io-pair (collect-io-nodes-loop nodes nil nil))
+               (steps (fu/fusedplan-steps plan)) (cuda-arch (if is-cuda (rt/rt-session-arch sess) 'sm_80))
+               (sk-base (put (put (put (map) "__plan:node-map" node-map) "__plan:in-nodes" (car io-pair))
                              "__plan:const-nodes" (cdr io-pair)))
                (tskip (if is-cuda (bl/half-fold-skips nodes node-map (gr/mlgraph-output-idxs g)) (map)))
                (sk-cuda (if is-cuda
@@ -201,16 +169,12 @@
                (sk0 (if (null tbe) sk-cuda (put sk-cuda "__tbe:update" tbe)))
                (rp (preload-kernels-loop! sess (if is-cuda (cuda-preload-steps steps nil) steps)
                                           node-map is-cuda has-cublas cuda-arch sk0 nil)))
-          (if (eq (car rp) 'err)
-            rp
-            (let* ((pair (cdr rp))
-                   (step-kids (car pair))
-                   (kids (cdr pair))
+          (if (eq (car rp) 'err) rp
+            (let* ((pair (cdr rp)) (step-kids (car pair)) (kids (cdr pair))
                    (ro (if is-cuda
                          (preload-output-copies-cuda! sess (gr/mlgraph-output-idxs g) node-map (map) cuda-arch step-kids (reverse kids))
                          (cons 'ok (cons step-kids (reverse kids))))))
-              (if (eq (car ro) 'err)
-                ro
+              (if (eq (car ro) 'err) ro
                 (let* ((opair (cdr ro))
                        (sk-owned (put (car opair) "__runtime:session-dir" (rt/rtsession-dir sess)))
                        (final-sk (if (bl/half-views-folded-p nodes tskip) (attach-daemon-plan! sess plan sk-owned is-cuda) sk-owned))
@@ -220,12 +184,8 @@
                     (cons 'ok (make-compiledgraph plan final-sk final-kids)))))))))))
 
   ;; Captures a graph once, preferring the zero-JIT executor on CPU when it supports the graph.
-  (def (ml-compile-plan !e) ((sess rt/RtSession)
-                             (name str)
-                             (version i64)
-                             (f (fn (any) any !e))
-                             (input-specs (list any))
-                             (fast-math-p bool)) -> (pair sym any) (!io !fs !net !try !e)
+  (def (ml-compile-plan !e) ((sess rt/RtSession) (name str) (version i64) (f (fn (any) any !e))
+                             (input-specs (list any)) (fast-math-p bool)) -> (pair sym any) (!io !fs !net !try !e)
     (let ((rc (gr/ml-capture name version f input-specs fast-math-p)))
       (if (eq (car rc) 'err) rc
         (let ((cg (if (equal (rt/rtsession-backend sess) "cpu") (compile-cpu-program! sess (cdr rc)) nil)))
@@ -239,11 +199,9 @@
 
   ;; Releases daemon-side compiled plan, pinned constants, and any client-side resources.
   (def ml-free-compiled! ((sess rt/RtSession) (cg CompiledGraph)) -> (pair sym any) (!io !net !try)
-    (let* ((sk (compiledgraph-step-kids cg))
-           (pid (map-get-or sk "__plan:id" 0))
+    (let* ((sk (compiledgraph-step-kids cg)) (pid (map-get-or sk "__plan:id" 0))
            (chs (map-get-or sk "__plan:const-hs" nil))
-           (_fp (if (fx> pid 0) (rt/rt-plan-free sess pid) nil))
-           (_fc (free-handles-loop! sess chs)))
+           (_fp (if (fx> pid 0) (rt/rt-plan-free sess pid) nil)) (_fc (free-handles-loop! sess chs)))
       (cons 'ok t)))
 
   ;; ---------------------------------------------------------------------------
@@ -251,20 +209,12 @@
   ;; ---------------------------------------------------------------------------
 
   ;; Threaded state for lowering a FusedPlan into one BATCH_RUN RPC.
-  (struct ExecState
-    (ops (list str))
-    (next-reg i64)
-    (node-refs any)
-    (temp-hs (list i64))
-    (is-cuda bool)
-    (has-cublas bool)
-    (cuda-arch sym)
-    (kcache any))
+  (struct ExecState (ops (list str)) (next-reg i64) (node-refs any) (temp-hs (list i64))
+    (is-cuda bool) (has-cublas bool) (cuda-arch sym) (kcache any))
 
   ;; Emits one batch op line into ExecState and returns (cons reg-ref new-state).
   (def- emit-op ((st ExecState) (line str)) -> (pair str ExecState)
-    (let* ((r (execstate-next-reg st))
-           (ref (cat "r:" (str r)))
+    (let* ((r (execstate-next-reg st)) (ref (cat "r:" (str r)))
            (st1 (execstate-with st (ops (cons line (execstate-ops st))) (next-reg (fx+ r 1)))))
       (cons ref st1)))
 
@@ -588,31 +538,18 @@
     (concat2-tree-reduce (concat2-collect-items ins in-refs ax inner) rows st))
 
   ;; Copies disjoint concat regions and selects between them without rounding their values.
-  (def- lower-concat-loop ((in-nodes (list gr/MlNode))
-                           (refs (list str))
-                           (ax i64)
-                           (cum-ax i64)
-                           (inner i64)
-                           (out-numel i64)
-                           (out-strides (list i64))
-                           (acc-ref any)
+  (def- lower-concat-loop ((in-nodes (list gr/MlNode)) (refs (list str)) (ax i64) (cum-ax i64)
+                           (inner i64) (out-numel i64) (out-strides (list i64)) (acc-ref any)
                            (st ExecState)) -> (pair str ExecState)
-    (if (null in-nodes)
-      (cons acc-ref st)
-      (let* ((cur-nd (car in-nodes))
-             (in-sh (gr/mlnode-shape cur-nd))
-             (in-n (sh/shape-numel in-sh))
-             (ax-len (list-nth-i64 in-sh ax))
-             (next-nodes (cdr in-nodes))
+    (if (null in-nodes) (cons acc-ref st)
+      (let* ((cur-nd (car in-nodes)) (in-sh (gr/mlnode-shape cur-nd)) (in-n (sh/shape-numel in-sh))
+             (ax-len (list-nth-i64 in-sh ax)) (next-nodes (cdr in-nodes))
              (combined
                ;; Keep one empty copy only when every input is empty, to supply an output ref.
-               (if (and (fx= in-n 0) (or acc-ref next-nodes))
-                 (cons acc-ref st)
-                 (let* ((in-st (sh/shape-contiguous-strides in-sh))
-                        (out-off (if (fx= in-n 0) 0 (fx* cum-ax inner)))
+               (if (and (fx= in-n 0) (or acc-ref next-nodes)) (cons acc-ref st)
+                 (let* ((in-st (sh/shape-contiguous-strides in-sh)) (out-off (if (fx= in-n 0) 0 (fx* cum-ax inner)))
                         (part (emit-op st (fmt-copy-strided (car refs) 0 in-sh in-st out-numel out-off out-strides))))
-                   (if (null acc-ref)
-                     part
+                   (if (null acc-ref) part
                      (let* ((ones (emit-op (cdr part) (cat "FILL bool " (str in-n) " 1")))
                             (mask (emit-op (cdr ones) (fmt-copy-strided (car ones) 0 in-sh in-st out-numel out-off out-strides))))
                        (emit-op (cdr mask) (cat "EW_TERNARY where " (car mask) " " (car part) " " acc-ref))))))))
@@ -620,18 +557,12 @@
                            (car combined) (cdr combined)))))
 
   ;; Looks up input MlNodes and their current batch refs for an 'rt-op node.
-  (def- lookup-in-nodes-refs ((in-idxs (list i64))
-                              (node-map any)
-                              (refs any)
-                              (nds-acc (list gr/MlNode))
-                              (refs-acc (list str))) -> (pair sym any)
-    (if (null in-idxs)
-      (cons 'ok (cons (reverse nds-acc) (reverse refs-acc)))
+  (def- lookup-in-nodes-refs ((in-idxs (list i64)) (node-map any) (refs any)
+                              (nds-acc (list gr/MlNode)) (refs-acc (list str))) -> (pair sym any)
+    (if (null in-idxs) (cons 'ok (cons (reverse nds-acc) (reverse refs-acc)))
       (let ((idx (car in-idxs)))
-        (if (not (has refs idx))
-          (cons 'err (cat "ml-exec-compiled!: unbound input node " (str idx)))
-          (lookup-in-nodes-refs (cdr in-idxs) node-map refs
-                                (cons (get node-map idx) nds-acc)
+        (if (not (has refs idx)) (cons 'err (cat "ml-exec-compiled!: unbound input node " (str idx)))
+          (lookup-in-nodes-refs (cdr in-idxs) node-map refs (cons (get node-map idx) nds-acc)
                                 (cons (get refs idx) refs-acc))))))
 
   ;; CR1-W7 begin
@@ -776,20 +707,13 @@
   ;; rt-op-wire-line (fuse_rt_wire); multi-line ops thread ExecState through their own helpers.
   (def- lower-rt-op-node ((nd gr/MlNode) (node-map any) (st ExecState)) -> (pair sym any)
     (rt-op-lower nd node-map st
-      ((or (eq op 'contiguous) (eq op 'reshape))
-       (cons 'ok (cons (car in-refs) st)))
+      ((or (eq op 'contiguous) (eq op 'reshape)) (cons 'ok (cons (car in-refs) st)))
       ((and (rt-view-op-p op) (view-op-identity-p op (gr/mlnode-shape (car ins)) attrs))
        (cons 'ok (cons (car in-refs) st)))
-      ((or (eq op 'matmul) (eq op 'bmm))
-       (lower-rt-matmul ins in-refs st))
-      ((eq op 'concat)
-       (lower-rt-concat ins in-refs attrs shape numel st))
-      ((eq op 'tril-mask)
-       (lower-rt-tril-mask dt attrs shape st))
-      ;; CR1-W7 begin
-      ((or (eq op 'hstu-attn-fwd) (eq op 'hstu-attn-bwd))
-       (lower-hstu-attn-line op ins in-refs attrs st))
-      ;; CR1-W7 end
+      ((or (eq op 'matmul) (eq op 'bmm)) (lower-rt-matmul ins in-refs st))
+      ((eq op 'concat) (lower-rt-concat ins in-refs attrs shape numel st))
+      ((eq op 'tril-mask) (lower-rt-tril-mask dt attrs shape st))
+      ((or (eq op 'hstu-attn-fwd) (eq op 'hstu-attn-bwd)) (lower-hstu-attn-line op ins in-refs attrs st))
       (t (emit-rt-line (rt-op-wire-line op dt shape numel attrs ins in-refs) st))))
 
   ;; ---------------------------------------------------------------------------
@@ -797,62 +721,34 @@
   ;; ---------------------------------------------------------------------------
 
   ;; Looks up a CUDA op kernel in ExecState kcache, loading it once on miss.
-  (def- cuda-ensure-kernel! ((sess rt/RtSession)
-                             (st ExecState)
-                             (key str)
-                             (family sym)
-                             (arg1 any)
-                             (arg2 any)) -> (pair sym any) (!io !fs !net !try)
+  (def- cuda-ensure-kernel! ((sess rt/RtSession) (st ExecState) (key str) (family sym)
+                             (arg1 any) (arg2 any)) -> (pair sym any) (!io !fs !net !try)
     (let ((kc (execstate-kcache st)))
-      (if (has kc key)
-        (cons 'ok (cons (get kc key) st))
+      (if (has kc key) (cons 'ok (cons (get kc key) st))
         (let ((rk (build-cuda-op-kernel family arg1 arg2)))
-          (if (eq (car rk) 'err)
-            (cons 'err (cons (cdr rk) st))
-            (let* ((gir (ir/gir-with-checked (cdr rk) nil))
-                   (rl (rt/rt-kernel-load-arch sess gir (execstate-cuda-arch st))))
-              (if (eq (car rl) 'err)
-                (cons 'err (cons (cdr rl) st))
-                (let* ((kid (cdr rl))
-                       (st1 (kcache-put st key kid)))
-                  (cons 'ok (cons kid st1))))))))))
+          (if (eq (car rk) 'err) (cons 'err (cons (cdr rk) st))
+            (let ((rl (rt/rt-kernel-load-arch sess (ir/gir-with-checked (cdr rk) nil) (execstate-cuda-arch st))))
+              (if (eq (car rl) 'err) (cons 'err (cons (cdr rl) st))
+                (let ((kid (cdr rl))) (cons 'ok (cons kid (kcache-put st key kid)))))))))))
 
   ;; Allocates a zero-filled GPU output buffer register via native FILL.
   (def- cuda-alloc-zero ((dt sym) (numel i64) (st ExecState)) -> (pair sym any)
     (let ((rz (format-zero-scalar dt)))
-      (if (eq (car rz) 'err)
-        (cons 'err (cons (cdr rz) st))
+      (if (eq (car rz) 'err) (cons 'err (cons (cdr rz) st))
         (cons 'ok (emit-op st (cat "FILL " (str dt) " " (str numel) " " (cdr rz)))))))
 
   ;; Launches copy-strided into an existing output register out-ref (handling rank-0 scalars as (1)).
-  (def- cuda-copy-strided-into! ((sess rt/RtSession)
-                                 (dt sym)
-                                 (in-ref str)
-                                 (out-ref str)
-                                 (in-off i64)
-                                 (shape (list i64))
-                                 (in-strides (list i64))
-                                 (out-off i64)
-                                 (out-strides (list i64))
-                                 (st ExecState)) -> (pair sym any) (!io !fs !net !try)
-    (let* ((is-scalar (null shape))
-           (sh-u (if is-scalar (list 1) shape))
-           (ist-u (if is-scalar (list 1) in-strides))
-           (ost-u (if is-scalar (list 1) out-strides))
-           (rank (length sh-u))
-           (iter-n (sh/shape-numel sh-u))
-           (dt-s (str dt))
-           (key (cat "copy-strided:" dt-s ":" (str rank)))
-           (rk (cuda-ensure-kernel! sess st key 'copy-strided dt rank)))
-      (if (eq (car rk) 'err)
-        rk
-        (let* ((kid (car (cdr rk)))
-               (st1 (cdr (cdr rk))))
-          (if (fx<= iter-n 0)
-            (cons 'ok st1)
-            (let* ((bx (cops/cuda-op-block-1d))
-                   (gd (cops/cuda-op-grid-1d iter-n bx))
-                   (bd (list bx 1 1))
+  (def- cuda-copy-strided-into! ((sess rt/RtSession) (dt sym) (in-ref str) (out-ref str) (in-off i64)
+                                 (shape (list i64)) (in-strides (list i64)) (out-off i64)
+                                 (out-strides (list i64)) (st ExecState)) -> (pair sym any) (!io !fs !net !try)
+    (let* ((is-scalar (null shape)) (sh-u (if is-scalar (list 1) shape))
+           (ist-u (if is-scalar (list 1) in-strides)) (ost-u (if is-scalar (list 1) out-strides))
+           (rank (length sh-u)) (iter-n (sh/shape-numel sh-u)) (dt-s (str dt))
+           (rk (cuda-ensure-kernel! sess st (cat "copy-strided:" dt-s ":" (str rank)) 'copy-strided dt rank)))
+      (if (eq (car rk) 'err) rk
+        (let* ((kid (cadr rk)) (st1 (cddr rk)))
+          (if (fx<= iter-n 0) (cons 'ok st1)
+            (let* ((bx (cops/cuda-op-block-1d)) (gd (cops/cuda-op-grid-1d iter-n bx)) (bd (list bx 1 1))
                    (acc0 (list (cat "s:i64:" (str out-off))
                                (cat "s:i64:" (str in-off))
                                (cat "s:i64:" (str iter-n))
@@ -923,71 +819,41 @@
                                 (cat "s:i64:" (str numel))))))
 
   ;; Emits CUDA binary elementwise op via FILL + cuda-op-binary-kernel.
-  (def- cuda-emit-binary! ((sess rt/RtSession)
-                           (op sym)
-                           (in-dt sym)
-                           (out-dt sym)
-                           (a-ref str)
-                           (b-ref str)
-                           (numel i64)
-                           (st ExecState)) -> (pair sym any) (!io !fs !net !try)
-    (let ((in-dt-s (str in-dt))
-          (out-dt-s (str out-dt)))
+  (def- cuda-emit-binary! ((sess rt/RtSession) (op sym) (in-dt sym) (out-dt sym) (a-ref str)
+                           (b-ref str) (numel i64) (st ExecState)) -> (pair sym any) (!io !fs !net !try)
+    (let ((in-dt-s (str in-dt)) (out-dt-s (str out-dt)))
       (cuda-launch-fresh! st (cat "binary:" (str op) ":" in-dt-s) 'binary op in-dt out-dt numel (fx<= numel 0) (1d numel)
-                          (list (cat "r:" in-dt-s ":" a-ref)
-                                (cat "r:" in-dt-s ":" b-ref)
-                                (cat "w:" out-dt-s ":" out-ref)
-                                (cat "s:i64:" (str numel))))))
+                          (list (cat "r:" in-dt-s ":" a-ref) (cat "r:" in-dt-s ":" b-ref)
+                                (cat "w:" out-dt-s ":" out-ref) (cat "s:i64:" (str numel))))))
 
   ;; Emits CUDA ternary where op via FILL + cuda-op-where-kernel.
-  (def- cuda-emit-where! ((sess rt/RtSession)
-                          (dt sym)
-                          (cond-ref str)
-                          (a-ref str)
-                          (b-ref str)
-                          (numel i64)
-                          (st ExecState)) -> (pair sym any) (!io !fs !net !try)
+  (def- cuda-emit-where! ((sess rt/RtSession) (dt sym) (cond-ref str) (a-ref str) (b-ref str)
+                          (numel i64) (st ExecState)) -> (pair sym any) (!io !fs !net !try)
     (let ((dt-s (str dt)))
       (cuda-launch-fresh! st (cat "where:" dt-s) 'where dt nil dt numel (fx<= numel 0) (1d numel)
-                          (list (cat "r:bool:" cond-ref)
-                                (cat "r:" dt-s ":" a-ref)
-                                (cat "r:" dt-s ":" b-ref)
-                                (cat "w:" dt-s ":" out-ref)
+                          (list (cat "r:bool:" cond-ref) (cat "r:" dt-s ":" a-ref)
+                                (cat "r:" dt-s ":" b-ref) (cat "w:" dt-s ":" out-ref)
                                 (cat "s:i64:" (str numel))))))
 
   ;; Emits CUDA cast op via FILL + cuda-op-cast-kernel.
-  (def- cuda-emit-cast! ((sess rt/RtSession)
-                         (src-dt sym)
-                         (dst-dt sym)
-                         (in-ref str)
-                         (numel i64)
-                         (st ExecState)) -> (pair sym any) (!io !fs !net !try)
-    (let ((src-s (str src-dt))
-          (dst-s (str dst-dt)))
+  (def- cuda-emit-cast! ((sess rt/RtSession) (src-dt sym) (dst-dt sym) (in-ref str)
+                         (numel i64) (st ExecState)) -> (pair sym any) (!io !fs !net !try)
+    (let ((src-s (str src-dt)) (dst-s (str dst-dt)))
       (cuda-launch-fresh! st (cat "cast:" src-s ":" dst-s) 'cast src-dt dst-dt dst-dt numel (fx<= numel 0) (1d numel)
-                          (list (cat "r:" src-s ":" in-ref)
-                                (cat "w:" dst-s ":" out-ref)
+                          (list (cat "r:" src-s ":" in-ref) (cat "w:" dst-s ":" out-ref)
                                 (cat "s:i64:" (str numel))))))
 
   ;; Broadcasts a contiguous matmul operand to target batch-shape on CUDA if needed.
-  (def- cuda-maybe-bcast-matmul-op! ((sess rt/RtSession)
-                                    (dt sym)
-                                    (ref str)
-                                    (src-shape (list i64))
-                                    (batch-shape (list i64))
-                                    (rows i64)
-                                    (cols i64)
+  (def- cuda-maybe-bcast-matmul-op! ((sess rt/RtSession) (dt sym) (ref str) (src-shape (list i64))
+                                    (batch-shape (list i64)) (rows i64) (cols i64)
                                     (st ExecState)) -> (pair sym any) (!io !fs !net !try)
     (let ((bl (matmul-bcast-layout src-shape batch-shape rows cols)))
       (cond
         ((null bl) (cons 'ok (cons ref st)))
         ((eq (car bl) 'err) (cons 'err (cons (cdr bl) st)))
         (t
-         (let* ((ns (car (cdr bl)))
-                (nst (car (cdr (cdr bl))))
-                (out-n (sh/shape-numel ns))
-                (out-st (sh/shape-contiguous-strides ns)))
-           (cuda-emit-copy-strided! sess dt ref 0 ns nst out-n 0 out-st st))))))
+         (let* ((ns (cadr bl)) (nst (at bl 2)) (out-n (sh/shape-numel ns)))
+           (cuda-emit-copy-strided! sess dt ref 0 ns nst out-n 0 (sh/shape-contiguous-strides ns) st))))))
 
   ;; Copies each concat input node into its disjoint slice of out-ref on CUDA.
   (def- cuda-lower-concat-loop! ((sess rt/RtSession)
@@ -1154,12 +1020,9 @@
         (cuda-launch-fresh! st (cat "gemm:" dt-s ":nn") 'gemm dt nil dt (fx* m n)
                             (or (fx<= m 0) (fx<= n 0))
                             (b2 (cops/cuda-op-block-2d) (cops/cuda-op-grid-2d m n b2 b2) (list b2 b2 1))
-                            (list (cat "r:" dt-s ":" (car in-refs))
-                                  (cat "r:" dt-s ":" (car (cdr in-refs)))
-                                  (cat "w:" dt-s ":" out-ref)
-                                  (cat "s:i64:" (str m))
-                                  (cat "s:i64:" (str n))
-                                  (cat "s:i64:" (str k)))))))
+                            (list (cat "r:" dt-s ":" (car in-refs)) (cat "r:" dt-s ":" (cadr in-refs))
+                                  (cat "w:" dt-s ":" out-ref) (cat "s:i64:" (str m))
+                                  (cat "s:i64:" (str n)) (cat "s:i64:" (str k)))))))
 
   ;; Lowers a batched matmul of already-broadcast operands on CUDA to cuBLAS BMM or the bmm PTX kernel.
   (def- cuda-lower-bmm! ((sess rt/RtSession) (dt sym) (a-ref str) (b-ref str) (nb i64) (m i64) (n i64) (k i64)
@@ -1171,39 +1034,27 @@
         (cuda-launch-fresh! st1 (cat "bmm:" dt-s ":nn") 'bmm dt nil dt (fx* nb (fx* m n))
                             (or (fx<= nb 0) (fx<= m 0) (fx<= n 0))
                             (b2 (cops/cuda-op-block-2d) (cops/cuda-op-grid-3d nb m n b2 b2) (list b2 b2 1))
-                            (list (cat "r:" dt-s ":" a-ref)
-                                  (cat "r:" dt-s ":" b-ref)
-                                  (cat "w:" dt-s ":" out-ref)
-                                  (cat "s:i64:" (str nb))
-                                  (cat "s:i64:" (str m))
-                                  (cat "s:i64:" (str n))
-                                  (cat "s:i64:" (str k)))))))
+                            (list (cat "r:" dt-s ":" a-ref) (cat "r:" dt-s ":" b-ref)
+                                  (cat "w:" dt-s ":" out-ref) (cat "s:i64:" (str nb))
+                                  (cat "s:i64:" (str m)) (cat "s:i64:" (str n)) (cat "s:i64:" (str k)))))))
 
   ;; Lowers matmul / bmm on CUDA, broadcasting both operands to the batch shape before a batched launch.
   (def- cuda-lower-matmul! ((sess rt/RtSession) (dt sym) (ins (list gr/MlNode)) (in-refs (list str))
                             (st ExecState)) -> (pair sym any) (!io !fs !net !try)
-    (let* ((a (car ins))
-           (b (car (cdr ins)))
+    (let* ((a (car ins)) (b (cadr ins))
            (mr (unwrap-sh-res (sh/shape-matmul (gr/mlnode-shape a) (gr/mlnode-shape b)))))
       (if (not (eq (car mr) 'ok))
         (cons 'err (cons (cat "ml-exec-compiled!: matmul shape error: " (cdr mr)) st))
-        (let* ((info (cdr mr))
-               (bsh (car (cdr info)))
-               (m (car (cdr (cdr info))))
-               (k (car (cdr (cdr (cdr info)))))
-               (n (car (cdr (cdr (cdr (cdr info))))))
-               (use-cublas (and (execstate-has-cublas st)
-                                (or (eq dt 'f32) (eq dt 'f64)))))
+        (let* ((info (cdr mr)) (bsh (cadr info)) (m (at info 2)) (k (at info 3)) (n (at info 4))
+               (use-cublas (and (execstate-has-cublas st) (or (eq dt 'f32) (eq dt 'f64)))))
           (if (null bsh)
             (cuda-lower-gemm! sess dt in-refs m n k use-cublas st)
             (let ((ra-bc (cuda-maybe-bcast-matmul-op! sess dt (car in-refs) (gr/mlnode-shape a) bsh m k st)))
-              (if (eq (car ra-bc) 'err)
-                ra-bc
-                (let ((rb-bc (cuda-maybe-bcast-matmul-op! sess dt (car (cdr in-refs)) (gr/mlnode-shape b) bsh k n (cdr (cdr ra-bc)))))
-                  (if (eq (car rb-bc) 'err)
-                    rb-bc
-                    (cuda-lower-bmm! sess dt (car (cdr ra-bc)) (car (cdr rb-bc)) (sh/shape-numel bsh) m n k
-                                     use-cublas (cdr (cdr rb-bc))))))))))))
+              (if (eq (car ra-bc) 'err) ra-bc
+                (let ((rb-bc (cuda-maybe-bcast-matmul-op! sess dt (cadr in-refs) (gr/mlnode-shape b) bsh k n (cddr ra-bc))))
+                  (if (eq (car rb-bc) 'err) rb-bc
+                    (cuda-lower-bmm! sess dt (cadr ra-bc) (cadr rb-bc) (sh/shape-numel bsh) m n k
+                                     use-cublas (cddr rb-bc)))))))))))
 
   ;; Returns (ok outer alen inner) for a sum / reduce-max over axis (nil reduces everything), or (err . msg).
   (def- cuda-reduce-dims ((src gr/MlNode) (axis any) (keepdim any)) -> (pair sym any)
@@ -1212,24 +1063,16 @@
       (let ((rr (unwrap-sh-res (sh/shape-reduce (gr/mlnode-shape src) axis keepdim))))
         (if (not (eq (car rr) 'ok))
           (cons 'err (cat "ml-exec-compiled!: reduce shape error: " (cdr rr)))
-          (let ((info (cdr rr)))
-            (cons 'ok (list (car (cdr (cdr info)))
-                            (car (cdr (cdr (cdr info))))
-                            (car (cdr (cdr (cdr (cdr info))))))))))))
+          (let ((info (cdr rr))) (cons 'ok (list (at info 2) (at info 3) (at info 4))))))))
 
   ;; Lowers sum / reduce-max on CUDA via the reduce-axis kernel (max over an empty axis is rejected).
   (def- cuda-lower-reduce! ((sess rt/RtSession) (op sym) (dt sym) (ins (list gr/MlNode)) (in-refs (list str))
                             (attrs any) (st ExecState)) -> (pair sym any) (!io !fs !net !try)
-    (let* ((dt-s (str dt))
-           (rop-sym (if (eq op 'sum) 'sum 'max))
-           (dims-res (cuda-reduce-dims (car ins) (car attrs) (car (cdr attrs)))))
+    (let* ((dt-s (str dt)) (rop-sym (if (eq op 'sum) 'sum 'max))
+           (dims-res (cuda-reduce-dims (car ins) (car attrs) (cadr attrs))))
       (if (eq (car dims-res) 'err)
         (cons 'err (cons (cdr dims-res) st))
-        (let* ((dims (cdr dims-res))
-               (outer (car dims))
-               (d1 (cdr dims))
-               (alen (car d1))
-               (inner (car (cdr d1)))
+        (let* ((dims (cdr dims-res)) (outer (car dims)) (alen (cadr dims)) (inner (at dims 2))
                (out-n (fx* outer inner)))
           (cond
             ((and (eq rop-sym 'max) (fx<= alen 0))
@@ -1242,59 +1085,39 @@
             (t
              (cuda-launch-fresh! st (cat "reduce:" (str rop-sym) ":" dt-s) 'reduce-axis rop-sym dt dt out-n
                                  (or (fx<= out-n 0) (fx<= inner 0)) (1d out-n)
-                                 (list (cat "r:" dt-s ":" (car in-refs))
-                                       (cat "w:" dt-s ":" out-ref)
-                                       (cat "s:i64:" (str outer))
-                                       (cat "s:i64:" (str alen))
+                                 (list (cat "r:" dt-s ":" (car in-refs)) (cat "w:" dt-s ":" out-ref)
+                                       (cat "s:i64:" (str outer)) (cat "s:i64:" (str alen))
                                        (cat "s:i64:" (str inner))))))))))
 
   ;; Lowers a row gather on CUDA via the gather kernel.
   (def- cuda-lower-gather! ((sess rt/RtSession) (dt sym) (ins (list gr/MlNode)) (in-refs (list str))
                             (st ExecState)) -> (pair sym any) (!io !fs !net !try)
-    (let* ((dt-s (str dt))
-           (tbl (car ins))
-           (idx (car (cdr ins)))
-           (idx-dt (gr/mlnode-dtype idx))
-           (idx-dt-s (str idx-dt))
-           (rows (car (gr/mlnode-shape tbl)))
-           (cols (sh/shape-numel (cdr (gr/mlnode-shape tbl))))
-           (idx-n (sh/shape-numel (gr/mlnode-shape idx)))
-           (out-n (fx* idx-n cols)))
+    (let* ((dt-s (str dt)) (tbl (car ins)) (idx (cadr ins))
+           (idx-dt (gr/mlnode-dtype idx)) (idx-dt-s (str idx-dt))
+           (rows (car (gr/mlnode-shape tbl))) (cols (sh/shape-numel (cdr (gr/mlnode-shape tbl))))
+           (idx-n (sh/shape-numel (gr/mlnode-shape idx))) (out-n (fx* idx-n cols)))
       (cuda-launch-fresh! st (cat "gather:" dt-s ":" idx-dt-s) 'gather dt idx-dt dt out-n
                           (or (fx<= out-n 0) (fx<= idx-n 0) (fx<= cols 0)) (1d out-n)
-                          (list (cat "r:" dt-s ":" (car in-refs))
-                                (cat "r:" idx-dt-s ":" (car (cdr in-refs)))
-                                (cat "w:" dt-s ":" out-ref)
-                                "s:i64:1"
-                                (cat "s:i64:" (str rows))
-                                (cat "s:i64:" (str idx-n))
-                                (cat "s:i64:" (str cols))))))
+                          (list (cat "r:" dt-s ":" (car in-refs)) (cat "r:" idx-dt-s ":" (cadr in-refs))
+                                (cat "w:" dt-s ":" out-ref) "s:i64:1" (cat "s:i64:" (str rows))
+                                (cat "s:i64:" (str idx-n)) (cat "s:i64:" (str cols))))))
 
   ;; Lowers scatter-add on CUDA via the scatter-add kernel (atomic dtypes launch one thread per source cell).
   (def- cuda-lower-scatter-add! ((sess rt/RtSession) (dt sym) (shape (list i64)) (attrs any)
                                  (ins (list gr/MlNode)) (in-refs (list str)) (st ExecState))
     -> (pair sym any) (!io !fs !net !try)
-    (let* ((dt-s (str dt))
-           (idx (car ins))
-           (src (car (cdr ins)))
-           (idx-dt (gr/mlnode-dtype idx))
-           (idx-dt-s (str idx-dt))
+    (let* ((dt-s (str dt)) (idx (car ins)) (src (cadr ins))
+           (idx-dt (gr/mlnode-dtype idx)) (idx-dt-s (str idx-dt))
            (rows (if (pairp attrs) (car attrs) (car shape)))
-           (idx-rank (sh/shape-rank (gr/mlnode-shape idx)))
-           (cols (sh/shape-numel (list-drop-i64 (gr/mlnode-shape src) idx-rank)))
-           (idx-n (sh/shape-numel (gr/mlnode-shape idx)))
-           (out-n (fx* rows cols))
+           (cols (sh/shape-numel (list-drop-i64 (gr/mlnode-shape src) (sh/shape-rank (gr/mlnode-shape idx)))))
+           (idx-n (sh/shape-numel (gr/mlnode-shape idx))) (out-n (fx* rows cols))
            (work-n (if (cops/cuda-op-scatter-add-uses-atomic-p dt) (fx* idx-n cols) out-n)))
       (cuda-launch-fresh! st (cat "scatter-add:" dt-s ":" idx-dt-s) 'scatter-add dt idx-dt dt out-n
                           (or (fx<= work-n 0) (fx<= rows 0) (fx<= idx-n 0) (fx<= cols 0))
                           (bx (cops/cuda-op-block-1d) (cops/cuda-op-scatter-add-grid dt 1 rows idx-n cols) (list bx 1 1))
-                          (list (cat "r:" dt-s ":" (car (cdr in-refs)))
-                                (cat "r:" idx-dt-s ":" (car in-refs))
-                                (cat "w:" dt-s ":" out-ref)
-                                "s:i64:1"
-                                (cat "s:i64:" (str rows))
-                                (cat "s:i64:" (str idx-n))
-                                (cat "s:i64:" (str cols))))))
+                          (list (cat "r:" dt-s ":" (cadr in-refs)) (cat "r:" idx-dt-s ":" (car in-refs))
+                                (cat "w:" dt-s ":" out-ref) "s:i64:1" (cat "s:i64:" (str rows))
+                                (cat "s:i64:" (str idx-n)) (cat "s:i64:" (str cols))))))
 
   ;; Lowers concat on CUDA, eliding single-nonempty-input concats and copying others into one buffer.
   (def- cuda-lower-concat! ((sess rt/RtSession) (dt sym) (ins (list gr/MlNode)) (in-refs (list str))
@@ -1572,44 +1395,84 @@
                          (new-idx (ref-reg-index (car em))))
                     (ensure-output-regs! sess (cdr out-idxs) node-map (put used new-idx t) (cdr em) (cons new-idx acc)))))))))))
 
-  ;; Collects the graph input positions of all persistent TBE weight tables.
-  (def- tbe-weights-positions ((tbes any) (acc (list i64))) -> (list i64)
-    (if (null tbes)
-      (reverse acc)
-      (tbe-weights-positions (cdr tbes) (cons (cr/tbeupdate-weights-pos (car (car tbes))) acc))))
+  ;; Returns t iff a or b appears in i64 list xs in one fixnum-specialized zero-alloc pass.
+  ;; @opt-hot
+  (def- i64-mem2-p ((a i64) (b i64) (xs (list i64))) -> bool
+    (if (null xs) nil
+      (let ((h (car xs)))
+        (if (or (fx= h a) (fx= h b)) t (i64-mem2-p a b (cdr xs))))))
 
-  ;; Returns the persistent weight handle bound at in-pos, or 0 if in-pos is a normal positional input.
-  (def- tbe-lookup-weight-h ((in-pos i64) (tbes any)) -> i64
+  ;; Returns smallest power of two >= need (minimum 16) for open-addressed i64-vec handle sets.
+  ;; @opt-hot
+  (def- tbe-hset-cap ((need i64) (cap i64)) -> i64
+    (if (fx>= cap need) cap (tbe-hset-cap need (fxshl cap 1))))
+
+  ;; Hash slot in [0, mask] for positive i64 handle h.
+  (def- tbe-slot ((h i64) (mask i64)) -> i64
+    (fxand (fxxor (fx* (fxand h 268435455) 2654435761) (fxshr h 16)) mask))
+
+  ;; Returns t iff positive handle h is present in flat open-addressed &i64-vec hash set hs.
+  ;; @opt-hot
+  (def- tbe-hset-has-loop ((hs &i64-vec) (mask i64) (idx i64) (h i64)) -> bool
+    (let ((v (i64-vec-ref hs idx)))
+      (cond ((fx= v 0) nil) ((fx= v h) t) (t (tbe-hset-has-loop hs mask (fxand (fx+ idx 1) mask) h)))))
+
+  ;; Returns t iff h > 0 is present in open-addressed &i64-vec hash set hs.
+  (def- tbe-hset-has ((hs &i64-vec) (mask i64) (h i64)) -> bool
+    (and (fx> h 0) (tbe-hset-has-loop hs mask (tbe-slot h mask) h)))
+
+  ;; Inserts positive handle h into flat open-addressed !i64-vec hash set hs in-place (zero heap alloc).
+  ;; @opt-hot
+  (def- tbe-hset-put-loop! ((hs !i64-vec) (mask i64) (idx i64) (h i64)) -> !i64-vec
+    (let ((v (i64-vec-ref hs idx)))
+      (if (or (fx= v 0) (fx= v h))
+        (put hs idx h)
+        (tbe-hset-put-loop! hs mask (fxand (fx+ idx 1) mask) h))))
+
+  ;; Marks each TBE table's persistent weight handle at its input position in !i64-vec v (nil on conflicting duplicate pos).
+  ;; @opt-hot
+  (def- tbe-mark-wh-loop ((tbes any) (ni i64) (v !i64-vec)) -> (? i64-vec)
+    (if (null tbes) v
+      (let* ((e (car tbes)) (pos (at (car e) 1)) (wh (cadr e)))
+        (if (and (fx>= pos 0) (fx< pos ni))
+          (let ((prev (i64-vec-ref v pos)))
+            (if (and (fx> prev 0) (not (fx= prev wh)))
+              nil
+              (let (((v1 !i64-vec) (put v pos wh))) (tbe-mark-wh-loop (cdr tbes) ni v1))))
+          (tbe-mark-wh-loop (cdr tbes) ni v)))))
+
+  ;; Builds pos -> daemon wire position (-1 at TBE weight positions) in one O(N) prefix-sum pass.
+  ;; @opt-hot
+  (def- tbe-wpos-scan ((wh-v i64-vec) (i i64) (ni i64) (shift i64) (out !i64-vec)) -> !i64-vec
     (cond
-      ((null tbes) 0)
-      ((fx= in-pos (cr/tbeupdate-weights-pos (car (car tbes)))) (cadr (car tbes)))
-      (t (tbe-lookup-weight-h in-pos (cdr tbes)))))
+      ((fx>= i ni) out)
+      ((fx> (i64-vec-ref wh-v i) 0)
+       (let (((o1 !i64-vec) (put out i -1))) (tbe-wpos-scan wh-v (fx+ i 1) ni (fx+ shift 1) o1)))
+      (t
+       (let (((o1 !i64-vec) (put out i (fx- i shift)))) (tbe-wpos-scan wh-v (fx+ i 1) ni shift o1)))))
 
-  ;; Maps a graph input position to its daemon wire position after omitting all TBE weight positions.
-  (def- tbe-multi-wire-pos ((pos i64) (w-positions (list i64)) (shift i64)) -> i64
-    (if (null w-positions)
-      (fx- pos shift)
-      (tbe-multi-wire-pos pos (cdr w-positions)
-                          (if (fx< (car w-positions) pos) (fx+ shift 1) shift))))
-
-  ;; Binds each symbolic input, using persistent handles for all TBE tables updated by the plan.
-  (def- prebind-plan-inputs-loop ((in-nodes (list gr/MlNode)) (tbes any) (w-positions (list i64))
+  ;; Binds each symbolic input in O(1) using precomputed weight-handle and wire-position vectors.
+  (def- prebind-plan-inputs-loop ((in-nodes (list gr/MlNode)) (wh-v (? i64-vec)) (wpos-v (? i64-vec))
                                   (st ExecState)) -> ExecState
-    (if (null in-nodes)
-      st
-      (let* ((nd (car in-nodes))
-             (nidx (gr/mlnode-idx nd))
-             (in-pos (gr/mlnode-attrs nd))
-             (wh (if (null tbes) 0 (tbe-lookup-weight-h in-pos tbes)))
+    (if (null in-nodes) st
+      (let* ((nd (car in-nodes)) (nidx (gr/mlnode-idx nd)) (in-pos (gr/mlnode-attrs nd))
+             (wh (if (null wh-v) 0 (i64-vec-ref wh-v in-pos)))
              (ref (cond
                     ((fx> wh 0) (cat "h:" (str wh)))
-                    ((null tbes) (cat "p:" (str in-pos)))
-                    (t (cat "p:" (str (tbe-multi-wire-pos in-pos w-positions 0)))))))
-        (prebind-plan-inputs-loop (cdr in-nodes) tbes w-positions (bind-node st nidx ref)))))
+                    ((null wpos-v) (cat "p:" (str in-pos)))
+                    (t (cat "p:" (str (i64-vec-ref wpos-v in-pos)))))))
+        (prebind-plan-inputs-loop (cdr in-nodes) wh-v wpos-v (bind-node st nidx ref)))))
 
-  ;; Entrypoint for prebinding symbolic plan inputs with optional multi-TBE persistent handles.
-  (def- prebind-plan-inputs ((in-nodes (list gr/MlNode)) (tbes any) (st ExecState)) -> ExecState
-    (prebind-plan-inputs-loop in-nodes tbes (if (null tbes) nil (tbe-weights-positions tbes nil)) st))
+  ;; Prebinds symbolic plan inputs in O(N + M), caching wpos-v in ExecState.kcache so lowering builds it once.
+  (def- prebind-plan-inputs ((in-nodes (list gr/MlNode)) (tbes any) (ni i64) (st ExecState)) -> ExecState
+    (if (null tbes)
+      (prebind-plan-inputs-loop in-nodes nil nil st)
+      (let* ((wh-v (tbe-mark-wh-loop tbes ni (i64-vec-make ni 0))))
+        (if (null wh-v)
+          (prebind-plan-inputs-loop in-nodes nil nil st)
+          (let* ((wpos-v (tbe-wpos-scan wh-v 0 ni 0 (i64-vec-make ni 0)))
+                 (st1 (execstate-with st (kcache (put (execstate-kcache st) "__tbe:wpos-v" wpos-v)))))
+            (prebind-plan-inputs-loop in-nodes wh-v wpos-v st1))))))
 
   ;; Emits FILL ops for uniform/scalar const nodes inside a daemon plan (zero persistent handles; small CUDA
   ;; consts are uploaded instead).
@@ -1641,73 +1504,64 @@
           (t (cons 'err (cons "non-uniform const requires upload" st)))))))
 
   ;; Returns true when v is a valid positive fixnum handle id (non-f64, within fixnum range).
-  (def- pos-i64-p ((v any)) -> bool
-    (and (numberp v) (not (f64p v)) (> v 0) (<= v 1152921504606846975)))
-
+  (def- pos-i64-p ((v any)) -> bool (and (numberp v) (not (f64p v)) (> v 0) (<= v 1152921504606846975)))
   ;; Returns true when i is a valid non-negative integer index below n.
-  (def- tbe-idx-valid-p ((i any) (n i64)) -> bool
-    (and (numberp i) (not (f64p i)) (>= i 0) (< i n)))
-
+  (def- tbe-idx-valid-p ((i any) (n i64)) -> bool (and (numberp i) (not (f64p i)) (>= i 0) (< i n)))
   ;; Returns true when u is an ml.cuda_fuse_recsys/TbeUpdate struct instance.
   (def- tbeupdate-struct-p ((u any)) -> bool
     (and (vecp u) (fx= (len u) 11) (eq (at u 0) '__struct_ml.cuda_fuse_recsys/tbeupdate)))
 
-  ;; Formats a TBE_BWD_ADAGRAD daemon op structurally using w-positions without reparsing text.
-  (def- format-multi-tbe-line ((u any) (wh i64) (ah i64) (w-positions (list i64)) (specs (list any))
-                               (outputs (list i64)) (regs (list i64)) (nodes any)) -> (pair sym str)
+  ;; Formats a TBE_BWD_ADAGRAD daemon op in O(1) using precomputed wpos-v.
+  (def- format-multi-tbe-line ((u any) (wh i64) (ah i64) (wpos-v i64-vec)
+                               (specs-v vec) (outputs-v vec) (regs-v vec) (nodes any)) -> (pair sym str)
     (let* ((wp (at u 1)) (gp (at u 2)) (ro (at u 3)) (ix (at u 4)) (bo (at u 5)) (ps (at u 6))
-           (lr (at u 7)) (eps (at u 8)) (wd (at u 9)) (mode (at u 10))
-           (ni (length specs)))
+           (lr (at u 7)) (eps (at u 8)) (wd (at u 9)) (mode (at u 10)) (ni (vec-len specs-v)))
       (cond
         ((or (fx<= wh 0) (fx<= ah 0) (fx= wh ah))
          (cons 'err "ml-compile-fast-multi-tbe!: TBE optimizer requires distinct weight and accumulator handles"))
-        ((not (and (tbe-idx-valid-p wp ni) (tbe-idx-valid-p gp (length outputs))
+        ((not (and (tbe-idx-valid-p wp ni) (tbe-idx-valid-p gp (vec-len outputs-v))
                    (tbe-idx-valid-p ro ni) (tbe-idx-valid-p ix ni) (tbe-idx-valid-p bo ni)
                    (or (null ps) (tbe-idx-valid-p ps ni))
-                   (not (or (member ro w-positions) (member ix w-positions) (member bo w-positions)
-                            (and (not (null ps)) (member ps w-positions))))))
+                   (fx>= (i64-vec-ref wpos-v ro) 0) (fx>= (i64-vec-ref wpos-v ix) 0)
+                   (fx>= (i64-vec-ref wpos-v bo) 0) (or (null ps) (fx>= (i64-vec-ref wpos-v ps) 0))))
          (cons 'err "ml-compile-fast-multi-tbe!: TBE optimizer positions are invalid or alias weights"))
         ((not (or (eq mode 'sum) (eq mode 'mean)))
          (cons 'err "ml-compile-fast-multi-tbe!: TBE optimizer mode must be sum or mean"))
         (t
-         (let* ((grad (get nodes (nth gp outputs)))
-                (grad-reg (nth gp regs))
-                (dims (gr/mlnode-shape grad))
-                (w-spec (nth wp specs))
-                (wdt (at w-spec 1))
-                (wsh (at w-spec 2)))
+         (let* ((grad (get nodes (at outputs-v gp))) (grad-reg (at regs-v gp))
+                (dims (gr/mlnode-shape grad)) (w-spec (at specs-v wp))
+                (wdt (at w-spec 1)) (wsh (at w-spec 2)))
            (if (not (and (eq (gr/mlnode-dtype grad) 'f32) (fx= (length dims) 3)
                          (fx> (sh/shape-numel dims) 0) (fx= (length wsh) 2) (fx= (cadr wsh) (at dims 2))
                          (or (eq wdt 'f32) (eq wdt 'bf16) (eq wdt 'f16))))
              (cons 'err "ml-compile-fast-multi-tbe!: TBE optimizer needs an f32 [B,T,D] gradient and [rows,D] weights")
              (cons 'ok (cat "TBE_BWD_ADAGRAD h:" (str wh) ":" (str wdt) ":" (str (sh/shape-numel wsh))
                             " h:" (str ah) ":f32:" (str (car wsh)) " r:" (str grad-reg)
-                            " p:" (str (tbe-multi-wire-pos ro w-positions 0))
-                            " p:" (str (tbe-multi-wire-pos ix w-positions 0))
-                            " p:" (str (tbe-multi-wire-pos bo w-positions 0))
-                            " " (if (null ps) "none" (cat "p:" (str (tbe-multi-wire-pos ps w-positions 0))))
+                            " p:" (str (i64-vec-ref wpos-v ro)) " p:" (str (i64-vec-ref wpos-v ix))
+                            " p:" (str (i64-vec-ref wpos-v bo))
+                            " " (if (null ps) "none" (cat "p:" (str (i64-vec-ref wpos-v ps))))
                             " " (str (car dims)) " " (str (cadr dims)) " " (str (at dims 2))
                             " " (ew/fmt-f64-hex lr) " " (ew/fmt-f64-hex eps)
                             " " (ew/fmt-f64-hex wd) " " (if (eq mode 'sum) "0" "1") " 1"))))))))
 
-  ;; Appends all explicit TBE optimizer steps in order after value computation and output copies.
-  (def- plan-wire-ops-loop ((g gr/MlGraph) (tbes any) (w-positions (list i64))
-                            (regs (list i64)) (nodes any) (rev (list str))) -> (pair sym any)
-    (if (null tbes)
-      (cons 'ok (reverse rev))
+  ;; Appends all explicit TBE optimizer steps in O(M) after value computation and output copies.
+  (def- plan-wire-ops-loop ((tbes any) (wpos-v i64-vec)
+                            (specs-v vec) (outputs-v vec) (regs-v vec) (nodes any) (rev (list str))) -> (pair sym any)
+    (if (null tbes) (cons 'ok (reverse rev))
       (let* ((e (car tbes))
-             (r (format-multi-tbe-line (car e) (cadr e) (at e 2) w-positions (gr/mlgraph-input-specs g)
-                                       (gr/mlgraph-output-idxs g) regs nodes)))
-        (if (eq (car r) 'err)
-          r
-          (plan-wire-ops-loop g (cdr tbes) w-positions regs nodes (cons (cdr r) rev))))))
+             (r (format-multi-tbe-line (car e) (cadr e) (at e 2) wpos-v specs-v outputs-v regs-v nodes)))
+        (if (eq (car r) 'err) r
+          (plan-wire-ops-loop (cdr tbes) wpos-v specs-v outputs-v regs-v nodes (cons (cdr r) rev))))))
 
-  ;; Appends any explicit optimizer steps after all value computation and output copies.
+  ;; Appends any explicit optimizer steps using precomputed wpos-v from ExecState.kcache (fails closed if missing).
   (def- plan-wire-ops ((g gr/MlGraph) (tbes any) (regs (list i64)) (nodes any) (st ExecState)) -> (pair sym any)
-    (let ((rev (execstate-ops st)))
-      (if (null tbes)
-        (cons 'ok (reverse rev))
-        (plan-wire-ops-loop g tbes (tbe-weights-positions tbes nil) regs nodes rev))))
+    (let ((rev (execstate-ops st))
+          (wpos-v (get-or (execstate-kcache st) "__tbe:wpos-v" nil)))
+      (cond
+        ((null tbes) (cons 'ok (reverse rev)))
+        ((null wpos-v) (cons 'err "ml-compile-fast-multi-tbe!: duplicate TBE weights input position"))
+        (t (plan-wire-ops-loop tbes wpos-v (apply vec (gr/mlgraph-input-specs g))
+                               (apply vec (gr/mlgraph-output-idxs g)) (apply vec regs) nodes rev)))))
 
   ;; Lowers and registers the daemon plan, keeping temp handles on either result for cleanup.
   ;; Returns (ok plan-id . temp-handles) or (err msg . temp-handles).
@@ -1745,13 +1599,14 @@
            (pre (xa-try
                   (lambda ()
                     (let ((st0 (prebind-plan-inputs (get sk "__plan:in-nodes") (get-or sk "__tbe:update" nil)
+                                                    (length (gr/mlgraph-input-specs (fu/fusedplan-graph plan)))
                                                     (make-execstate nil 0 (map) nil is-cuda has-cublas cuda-arch
                                                                     (put sk "__lower:plan-p" t)))))
                       (prebind-plan-consts! sess (get sk "__plan:const-nodes") allow-upload-p st0))))))
       (cond
         ((not (eq (at pre 0) 'ok)) sk)
         ((eq (car (at pre 1)) 'err)
-         (let ((_fr (free-handles-quietly! sess (execstate-temp-hs (cdr (cdr (at pre 1)))))))
+         (let ((_fr (free-handles-quietly! sess (execstate-temp-hs (cddr (at pre 1))))))
            sk))
         (t
          (let* ((st1 (cdr (at pre 1)))
@@ -1804,54 +1659,62 @@
         (if (eq (car rc) 'err) rc (compile-kernel-plan! sess (cdr rc) nil bwd-p)))
       (ml-compile-fast sess name version f input-specs fast-math-p)))
 
-  ;; Checks that no TBE table's metadata inputs alias any table's weights position before kernel preload.
-  (def- check-multi-tbe-meta-aliasing ((entries any) (w-positions (list i64))) -> (? str)
-    (if (null entries)
-      nil
-      (let* ((u (car (car entries)))
-             (ro (at u 3)) (ix (at u 4)) (bo (at u 5)) (ps (at u 6)))
-        (if (or (member ro w-positions) (member ix w-positions) (member bo w-positions)
-                (and (not (null ps)) (member ps w-positions)))
+  ;; Checks metadata aliasing against TBE weight positions in O(1) via w-v bitmap (or single wp0 when w-v is nil).
+  (def- check-multi-tbe-meta-aliasing ((entries any) (wp0 i64) (w-v (? i64-vec))) -> (? str)
+    (if (null entries) nil
+      (let* ((u (car (car entries))) (ro (at u 3)) (ix (at u 4)) (bo (at u 5)) (ps (at u 6))
+             (hit (if (null w-v)
+                    (or (fx= ro wp0) (fx= ix wp0) (fx= bo wp0) (and (not (null ps)) (fx= ps wp0)))
+                    (or (fx> (i64-vec-ref w-v ro) 0) (fx> (i64-vec-ref w-v ix) 0)
+                        (fx> (i64-vec-ref w-v bo) 0) (and (not (null ps)) (fx> (i64-vec-ref w-v ps) 0))))))
+        (if hit
           "ml-compile-fast-multi-tbe!: TBE metadata input aliases a TBE weights position"
-          (check-multi-tbe-meta-aliasing (cdr entries) w-positions)))))
+          (check-multi-tbe-meta-aliasing (cdr entries) wp0 w-v)))))
 
-  ;; Validates every (update weights-h acc-h) entry for types, bounds, distinct positions/handles, and f32 scalars.
-  (def- validate-multi-tbe-entries ((entries any) (ni i64) (seen-pos (list i64)) (seen-hs (list i64))) -> (? str)
+  ;; Single read-only pass returning (count . nil) if all entries pass type/scalar/bounds checks, else (first-err-idx . msg).
+  (def- validate-all-tbe-entries-idx ((entries any) (ni i64) (idx i64)) -> (pair i64 (? str))
     (cond
-      ((null entries) nil)
-      ((not (pairp entries))
-       "ml-compile-fast-multi-tbe!: updates must be a proper list")
+      ((null entries) (cons idx nil))
+      ((not (pairp entries)) (cons idx "ml-compile-fast-multi-tbe!: updates must be a proper list"))
       (t
        (let ((e (car entries)))
          (if (not (and (pairp e) (pairp (cdr e)) (pairp (cddr e)) (null (cdr (cddr e)))))
-           "ml-compile-fast-multi-tbe!: each update entry must be (list TbeUpdate weights-h acc-h)"
-           (let ((u (car e))
-                 (wh (cadr e))
-                 (ah (at e 2)))
+           (cons idx "ml-compile-fast-multi-tbe!: each update entry must be (list TbeUpdate weights-h acc-h)")
+           (let ((u (car e)) (wh (cadr e)) (ah (at e 2)))
              (cond
                ((not (tbeupdate-struct-p u))
-                "ml-compile-fast-multi-tbe!: first element of each entry must be a TbeUpdate")
+                (cons idx "ml-compile-fast-multi-tbe!: first element of each entry must be a TbeUpdate"))
                ((not (and (pos-i64-p wh) (pos-i64-p ah)))
-                "ml-compile-fast-multi-tbe!: TBE weight and accumulator handles must be positive i64")
+                (cons idx "ml-compile-fast-multi-tbe!: TBE weight and accumulator handles must be positive i64"))
                ((fx= wh ah)
-                "ml-compile-fast-multi-tbe!: TBE optimizer requires distinct positive weight and accumulator handles")
+                (cons idx "ml-compile-fast-multi-tbe!: TBE optimizer requires distinct positive weight and accumulator handles"))
                ((not (cr/tbe-scalars-valid-p u))
-                "ml-compile-fast-multi-tbe!: invalid f32 optimizer parameters")
+                (cons idx "ml-compile-fast-multi-tbe!: invalid f32 optimizer parameters"))
                ((not (and (tbe-idx-valid-p (at u 1) ni) (tbe-idx-valid-p (at u 3) ni)
                           (tbe-idx-valid-p (at u 4) ni) (tbe-idx-valid-p (at u 5) ni)
                           (or (null (at u 6)) (tbe-idx-valid-p (at u 6) ni))))
-                "ml-compile-fast-multi-tbe!: TBE optimizer input positions are out of range")
+                (cons idx "ml-compile-fast-multi-tbe!: TBE optimizer input positions are out of range"))
                ((not (or (eq (at u 10) 'sum) (eq (at u 10) 'mean)))
-                "ml-compile-fast-multi-tbe!: TBE optimizer mode must be sum or mean")
-               ((member (at u 1) seen-pos)
-                "ml-compile-fast-multi-tbe!: duplicate TBE weights input position")
-               ((or (member wh seen-hs) (member ah seen-hs))
-                "ml-compile-fast-multi-tbe!: TBE tables must use distinct weight and accumulator handles")
-               (t (validate-multi-tbe-entries (cdr entries) ni (cons (at u 1) seen-pos)
-                                              (cons wh (cons ah seen-hs)))))))))))
+                (cons idx "ml-compile-fast-multi-tbe!: TBE optimizer mode must be sum or mean"))
+               (t (validate-all-tbe-entries-idx (cdr entries) ni (fx+ idx 1))))))))))
+
+  ;; Pure !i64-vec O(M) expected uniqueness check for entries [0, stop) (FBIP-clean, exact base first-error order).
+  (def- validate-tbe-uniq-idx ((entries any) (stop i64) (idx i64) (pvec !i64-vec) (hs !i64-vec) (mask i64)) -> (pair sym any)
+    (if (or (null entries) (fx>= idx stop))
+      (cons 'ok pvec)
+      (let* ((e (car entries)) (wp (at (car e) 1)) (wh (cadr e)) (ah (at e 2))
+             (s0 (tbe-slot wh mask)) (s1 (tbe-slot ah mask)))
+        (cond
+          ((fx> (i64-vec-ref pvec wp) 0)
+           (cons 'err "ml-compile-fast-multi-tbe!: duplicate TBE weights input position"))
+          ((or (tbe-hset-has-loop hs mask s0 wh) (tbe-hset-has-loop hs mask s1 ah))
+           (cons 'err "ml-compile-fast-multi-tbe!: TBE tables must use distinct weight and accumulator handles"))
+          (t (let* (((pv1 !i64-vec) (put pvec wp 1))
+                    ((hs1 !i64-vec) (tbe-hset-put-loop! hs mask s0 wh))
+                    ((hs2 !i64-vec) (tbe-hset-put-loop! hs1 mask s1 ah)))
+               (validate-tbe-uniq-idx (cdr entries) stop (fx+ idx 1) pv1 hs2 mask)))))))
 
   ;; Compiles a CUDA training graph with 1..M explicit terminal sparse TBE updates in a single plan.
-  ;; Each entry in updates is (list cr/TbeUpdate weights-h acc-h) with distinct positions and handles.
   (def (ml-compile-fast-multi-tbe! !e) ((sess rt/RtSession) (name str) (version i64) (f (fn (any) any !e))
                                         (specs (list any)) (fast-math-p bool) (updates (list any)))
     -> (pair sym any) (!io !fs !net !try !e)
@@ -1859,8 +1722,16 @@
       ((not (equal (rt/rtsession-backend sess) "cuda")) (cons 'err "ml-compile-fast-multi-tbe!: CUDA required"))
       ((null updates) (cons 'err "ml-compile-fast-multi-tbe!: updates list must be non-empty"))
       (t
-       (let* ((verr (validate-multi-tbe-entries updates (length specs) nil nil))
-              (aerr (if (null verr) (check-multi-tbe-meta-aliasing updates (tbe-weights-positions updates nil)) verr)))
+       (let* ((ni (length specs))
+              (fe (validate-all-tbe-entries-idx updates ni 0))
+              (lim (car fe)) (fmsg (cdr fe))
+              (ur (if (fx<= lim 1)
+                    (if (null fmsg) (cons 'ok nil) (cons 'err fmsg))
+                    (let ((cap (tbe-hset-cap (fxshl lim 2) 16)))
+                      (validate-tbe-uniq-idx updates lim 0 (i64-vec-make ni 0) (i64-vec-make cap 0) (fx- cap 1)))))
+              (vr (cond ((eq (car ur) 'err) ur) ((not (null fmsg)) (cons 'err fmsg)) (t ur)))
+              (aerr (if (eq (car vr) 'err) (cdr vr)
+                      (check-multi-tbe-meta-aliasing updates (if (null (cdr vr)) (at (car (car updates)) 1) -1) (cdr vr)))))
          (if (not (null aerr))
            (cons 'err aerr)
            (let ((rc (gr/ml-capture name version f specs fast-math-p)))
@@ -1899,102 +1770,182 @@
                 rb
                 (cons 'ok (wrap-output-tensors out-idxs node-map (cdr rb) nil)))))))))
 
-  ;; Removes all permanently bound TBE table handles from the daemon's positional inputs.
-  (def- omit-positions ((idx i64) (w-positions (list i64)) (ins (list i64)) (acc (list i64))) -> (list i64)
-    (if (null ins)
-      (reverse acc)
-      (omit-positions (fx+ idx 1) w-positions (cdr ins)
-                      (if (member idx w-positions) acc (cons (car ins) acc)))))
+  ;; Returns t iff tbes have strictly increasing non-negative weight positions.
+  (def- tbe-sorted-p ((tbes any) (prev i64)) -> bool
+    (if (null tbes) t
+      (let ((p (at (car (car tbes)) 1)))
+        (if (fx> p prev) (tbe-sorted-p (cdr tbes) p) nil))))
 
-  ;; Verifies every TBE table's weight handle matches its positional input and no persistent handle aliases wire/donate.
-  (def- check-tbe-run-entries ((tbes any) (ins (list i64)) (n-ins i64) (wire (list i64))
-                               (donate (list i64))) -> (? str)
-    (if (null tbes)
-      nil
-      (let* ((e (car tbes))
-             (pos (cr/tbeupdate-weights-pos (car e)))
-             (wh (cadr e)) (ah (at e 2)))
+  ;; Packs all weight positions into a 60-bit fixnum bitmask (returns -1 if any pos < 0 or >= 60).
+  ;; @opt-hot
+  (def- tbe-wpos-mask ((tbes any) (mask i64)) -> i64
+    (if (null tbes) mask
+      (let ((p (at (car (car tbes)) 1)))
+        (if (or (fx< p 0) (fx>= p 60)) -1
+          (tbe-wpos-mask (cdr tbes) (fxor mask (fxshl 1 p)))))))
+
+  ;; Tail-recursive O(N) wire extractor skipping every index whose bit is set in wmask (zero aux alloc).
+  ;; @opt-hot
+  (def- tbe-omit-mask ((wmask i64) (ins (list i64)) (acc (list i64))) -> (list i64)
+    (if (null ins) (reverse acc)
+      (tbe-omit-mask (fxshr wmask 1) (cdr ins)
+                     (if (fx= (fxand wmask 1) 0) (cons (car ins) acc) acc))))
+
+  ;; Shifts sorted pv[j] > p right by one slot and inserts p in-place into !i64-vec pv.
+  (def- tbe-ins-vec! ((pv !i64-vec) (j i64) (p i64)) -> !i64-vec
+    (if (fx< j 0)
+      (put pv 0 p)
+      (let ((v (i64-vec-ref pv j)))
+        (if (fx<= v p)
+          (put pv (fx+ j 1) p)
+          (let (((pv1 !i64-vec) (put pv (fx+ j 1) v)))
+            (tbe-ins-vec! pv1 (fx- j 1) p))))))
+
+  ;; Fills and sorts all weight positions from tbes into !i64-vec pv[0..m) (sparse pos >= 60 fallback).
+  (def- tbe-sort-wpos ((tbes any) (i i64) (pv !i64-vec)) -> i64-vec
+    (if (null tbes) pv
+      (let* ((p (at (car (car tbes)) 1))
+             ((pv1 !i64-vec) (tbe-ins-vec! pv (fx- i 1) p)))
+        (tbe-sort-wpos (cdr tbes) (fx+ i 1) pv1))))
+
+  ;; Tail-recursive O(N + M) wire extractor skipping sorted i64-vec positions pv[k..m) (handles neg & duplicates).
+  (def- tbe-omit-pos-vec ((idx i64) (k i64) (m i64) (pv &i64-vec)
+                          (ins (list i64)) (acc (list i64))) -> (list i64)
+    (cond
+      ((null ins) (reverse acc))
+      ((and (fx< k m) (fx< (i64-vec-ref pv k) idx))
+       (tbe-omit-pos-vec idx (fx+ k 1) m pv ins acc))
+      ((and (fx< k m) (fx= (i64-vec-ref pv k) idx))
+       (tbe-omit-pos-vec (fx+ idx 1) (fx+ k 1) m pv (cdr ins) acc))
+      (t (tbe-omit-pos-vec (fx+ idx 1) k m pv (cdr ins) (cons (car ins) acc)))))
+
+  ;; Zero-alloc left-to-right replay verifier for M <= 8 (and cold exact error resolver for M > 8).
+  (def- check-tbe-run-exact ((tbes any) (ins (list i64)) (ni i64) (cur-idx i64) (cur-ins (list i64))
+                             (wire (list i64)) (donate (list i64))) -> (? str)
+    (if (null tbes) nil
+      (let* ((e (car tbes)) (pos (at (car e) 1)) (wh (cadr e)) (ah (at e 2)))
+        (if (or (fx< pos 0) (fx>= pos ni))
+          "ml-exec-compiled!: TBE plan requires resident inputs including the original weight handle"
+          (let ((tail (if (fx>= pos cur-idx)
+                        (list-drop-i64 cur-ins (fx- pos cur-idx))
+                        (list-drop-i64 ins pos))))
+            (if (or (not (fx= (car tail) wh))
+                    (i64-mem2-p wh ah wire)
+                    (and (not (null donate)) (i64-mem2-p wh ah donate)))
+              "ml-exec-compiled!: TBE plan requires resident inputs and the original unaliased, undonated state handles"
+              (check-tbe-run-exact (cdr tbes) ins ni pos tail wire donate)))))))
+
+  ;; Validates bounds/positivity and inserts 2*M handles into flat !i64-vec hash set hs (nil on any failure).
+  (def- tbe-fill-hset! ((tbes any) (ni i64) (hs !i64-vec) (mask i64)) -> (? i64-vec)
+    (if (null tbes) hs
+      (let* ((e (car tbes)) (pos (at (car e) 1)) (wh (cadr e)) (ah (at e 2)))
+        (if (or (fx< pos 0) (fx>= pos ni) (fx<= wh 0) (fx<= ah 0))
+          nil
+          (let* (((hs1 !i64-vec) (tbe-hset-put-loop! hs mask (tbe-slot wh mask) wh))
+                 ((hs2 !i64-vec) (tbe-hset-put-loop! hs1 mask (tbe-slot ah mask) ah)))
+            (tbe-fill-hset! (cdr tbes) ni hs2 mask))))))
+
+  ;; Tail-recursive O(N) expected replay splitter for sorted M > 8 tbes probing flat 2*M-handle hash set hs.
+  ;; @opt-hot
+  (def- tbe-split-wire-sorted ((idx i64) (tbes any) (hs &i64-vec) (mask i64)
+                               (ins (list i64)) (acc (list i64))) -> any
+    (if (null ins) (reverse acc)
+      (let ((h (car ins)))
         (cond
-          ((or (fx< pos 0) (fx>= pos n-ins))
-           "ml-exec-compiled!: TBE plan requires resident inputs including the original weight handle")
-          ((or (not (fx= (nth pos ins) wh)) (member wh wire) (member ah wire)
-               (member wh donate) (member ah donate))
-           "ml-exec-compiled!: TBE plan requires resident inputs and the original unaliased, undonated state handles")
-          (t (check-tbe-run-entries (cdr tbes) ins n-ins wire donate))))))
+          ((and (pairp tbes) (fx= idx (at (car (car tbes)) 1)))
+           (if (fx= h (cadr (car tbes)))
+             (tbe-split-wire-sorted (fx+ idx 1) (cdr tbes) hs mask (cdr ins) acc)
+             'fallback))
+          ((tbe-hset-has hs mask h) 'fallback)
+          (t (tbe-split-wire-sorted (fx+ idx 1) tbes hs mask (cdr ins) (cons h acc)))))))
 
-  ;; Rejects substituting, aliasing or donating persistent state, and excludes it from staging.
+  ;; Tail-recursive O(N) expected replay splitter for unsorted M > 8 tbes probing wh-v and flat 2*M-handle hash set hs.
+  ;; @opt-hot
+  (def- tbe-split-wire-hset ((idx i64) (wh-v &i64-vec) (hs &i64-vec) (mask i64)
+                             (ins (list i64)) (acc (list i64))) -> any
+    (if (null ins) (reverse acc)
+      (let ((h (car ins)) (exp-wh (i64-vec-ref wh-v idx)))
+        (cond
+          ((fx> exp-wh 0)
+           (if (fx= h exp-wh) (tbe-split-wire-hset (fx+ idx 1) wh-v hs mask (cdr ins) acc) 'fallback))
+          ((tbe-hset-has hs mask h) 'fallback)
+          (t (tbe-split-wire-hset (fx+ idx 1) wh-v hs mask (cdr ins) (cons h acc)))))))
+
+  ;; Checks O(D) expected donate handles against flat 2*M-handle hash set hs with zero map allocations.
+  (def- tbe-check-donate-hset ((donate (list i64)) (hs &i64-vec) (mask i64)) -> bool
+    (cond
+      ((null donate) nil)
+      ((tbe-hset-has hs mask (car donate)) t)
+      (t (tbe-check-donate-hset (cdr donate) hs mask))))
+
+  ;; Rejects substituting, aliasing or donating persistent state (0-aux-alloc bitmask for M<=8, flat 2*M hash set for M>8).
   (def- tbe-run-inputs ((tbes any) (ins (list i64)) (donate (list i64))) -> (pair sym any)
-    (if (null tbes)
-      (cons 'ok ins)
-      (let* ((w-positions (tbe-weights-positions tbes nil))
-             (wire (omit-positions 0 w-positions ins nil))
-             (cerr (check-tbe-run-entries tbes ins (length ins) wire donate)))
-        (if (null cerr) (cons 'ok wire) (cons 'err cerr)))))
+    (if (null tbes) (cons 'ok ins)
+      (let* ((ni (length ins)) (m (length tbes))
+             (fast (if (fx<= m 8) 'fallback
+                     (let* ((cap (tbe-hset-cap (fx+ (fxshl m 1) (fx+ (fxshr m 1) 1)) 16))
+                            (mask (fx- cap 1))
+                            (hs (tbe-fill-hset! tbes ni (i64-vec-make cap 0) mask)))
+                       (if (null hs) 'fallback
+                         (let ((r (if (tbe-sorted-p tbes -1)
+                                    (tbe-split-wire-sorted 0 tbes hs mask ins nil)
+                                    (let ((wm (tbe-mark-wh-loop tbes ni (i64-vec-make ni 0))))
+                                      (if (null wm) 'fallback (tbe-split-wire-hset 0 wm hs mask ins nil))))))
+                           (if (or (eq r 'fallback)
+                                   (and (not (null donate)) (tbe-check-donate-hset donate hs mask)))
+                             'fallback r)))))))
+        (if (not (eq fast 'fallback))
+          (cons 'ok fast)
+          (let* ((wmask (tbe-wpos-mask tbes 0))
+                 (wire (if (fx>= wmask 0)
+                         (tbe-omit-mask wmask ins nil)
+                         (tbe-omit-pos-vec 0 0 m (tbe-sort-wpos tbes 0 (i64-vec-make m 0)) ins nil)))
+                 (cerr (check-tbe-run-exact tbes ins ni 0 ins wire donate)))
+            (if (null cerr) (cons 'ok wire) (cons 'err cerr)))))))
 
   ;; Executes a precompiled CompiledGraph via daemon PLAN_RUN (fast path) or BATCH_RUN fallback.
-  (def ml-exec-compiled! ((sess rt/RtSession)
-                          (cg CompiledGraph)
-                          (input-tensors (list ten/Tensor))
+  (def ml-exec-compiled! ((sess rt/RtSession) (cg CompiledGraph) (input-tensors (list ten/Tensor))
                           (donate-tensors (list ten/Tensor))) -> (pair sym any) (!io !fs !net !try)
-    (let* ((plan (compiledgraph-plan cg))
-           (g (fu/fusedplan-graph plan))
+    (let* ((plan (compiledgraph-plan cg)) (g (fu/fusedplan-graph plan))
            (owner (map-get-or (compiledgraph-step-kids cg) "__runtime:session-dir" ""))
            (rv (if (equal owner (rt/rtsession-dir sess))
                  (validate-inputs-loop (gr/mlgraph-input-specs g) input-tensors 0)
                  (cons 'err "ml-exec-compiled!: graph was not compiled for this runtime session"))))
-      (if (eq (car rv) 'err)
-        rv
+      (if (eq (car rv) 'err) rv
         (let ((rd (collect-donate-handles donate-tensors nil)))
-          (if (eq (car rd) 'err)
-            rd
-            (let* ((donate-hs (cdr rd))
-                   (out-idxs (gr/mlgraph-output-idxs g))
-                   (sk (compiledgraph-step-kids cg))
-                   (node-map (if (has sk "__plan:node-map")
-                               (get sk "__plan:node-map")
+          (if (eq (car rd) 'err) rd
+            (let* ((donate-hs (cdr rd)) (out-idxs (gr/mlgraph-output-idxs g)) (sk (compiledgraph-step-kids cg))
+                   (node-map (if (has sk "__plan:node-map") (get sk "__plan:node-map")
                                (build-node-map-loop (gr/mlgraph-nodes g) (map))))
                    (pid (map-get-or sk "__plan:id" 0))
-                   (fast-in-hs
-                     (cond
-                       ((and (fx> pid 0) (not (null input-tensors)))
-                        (collect-fast-input-hs input-tensors nil))
-                       ((and (fx> pid 0) (null input-tensors)) '())
-                       (t nil)))
+                   (fast-in-hs (cond
+                                 ((and (fx> pid 0) (not (null input-tensors))) (collect-fast-input-hs input-tensors nil))
+                                 ((and (fx> pid 0) (null input-tensors)) '())
+                                 (t nil)))
                    (run-ins (tbe-run-inputs (get-or sk "__tbe:update" nil) fast-in-hs donate-hs)))
               (cond
                 ((eq (car run-ins) 'err) run-ins)
                 ((and (fx> pid 0) (or (null input-tensors) (not (null fast-in-hs))))
-                (let ((rp (rt/rt-plan-run sess pid (cdr run-ins) donate-hs)))
-                  (if (eq (car rp) 'err)
-                    rp
-                    (cons 'ok (wrap-output-tensors out-idxs node-map (cdr rp) nil)))))
+                 (let ((rp (rt/rt-plan-run sess pid (cdr run-ins) donate-hs)))
+                   (if (eq (car rp) 'err) rp (cons 'ok (wrap-output-tensors out-idxs node-map (cdr rp) nil)))))
                 (t
                  (let* ((is-cuda (equal (rt/rtsession-backend sess) "cuda"))
-                       (has-cublas (if is-cuda
-                                     (if (has sk "__cuda:has-cublas")
-                                       (get sk "__cuda:has-cublas")
-                                       (rt/rt-session-has-cublas sess))
-                                     nil))
-                       (cuda-arch (if is-cuda
-                                    (if (has sk "__cuda:arch")
-                                      (get sk "__cuda:arch")
-                                      (rt/rt-session-arch sess))
-                                    'sm_80))
-                       (st0 (make-execstate nil 0 (map) nil is-cuda has-cublas cuda-arch sk))
-                       (in-vec (if (null input-tensors) (vec) (apply vec input-tensors)))
-                       (rp (if (and (has sk "__plan:in-nodes") (has sk "__plan:const-nodes"))
-                             (let ((ri (prebind-input-nodes! sess (get sk "__plan:in-nodes") in-vec st0)))
-                               (if (eq (car ri) 'err)
-                                 ri
-                                 (prebind-const-nodes! sess (get sk "__plan:const-nodes") (cdr ri))))
-                             (prebind-inputs-consts! sess (gr/mlgraph-nodes g) in-vec st0))))
-                  (if (eq (car rp) 'err)
-                    (let ((_fr (free-handles-loop! sess (execstate-temp-hs (cdr (cdr rp))))))
-                      (cons 'err (car (cdr rp))))
-                    (let* ((st1 (cdr rp))
-                           (tr (xa-try (lambda () (exec-batch-lowered! sess plan sk node-map out-idxs donate-hs st1)))))
-                      (if (eq (at tr 0) 'ok)
-                        (at tr 1)
-                        ;; A throwing phase lost its state: free the uploads made before it.
-                        (let ((_fr (free-handles-quietly! sess (execstate-temp-hs st1))))
-                          (cons 'err (caught-msg (at tr 1)))))))))))))))))
+                        (has-cublas (if is-cuda (if (has sk "__cuda:has-cublas") (get sk "__cuda:has-cublas")
+                                                  (rt/rt-session-has-cublas sess)) nil))
+                        (cuda-arch (if is-cuda (if (has sk "__cuda:arch") (get sk "__cuda:arch")
+                                                 (rt/rt-session-arch sess)) 'sm_80))
+                        (st0 (make-execstate nil 0 (map) nil is-cuda has-cublas cuda-arch sk))
+                        (in-vec (if (null input-tensors) (vec) (apply vec input-tensors)))
+                        (rp (if (and (has sk "__plan:in-nodes") (has sk "__plan:const-nodes"))
+                              (let ((ri (prebind-input-nodes! sess (get sk "__plan:in-nodes") in-vec st0)))
+                                (if (eq (car ri) 'err) ri (prebind-const-nodes! sess (get sk "__plan:const-nodes") (cdr ri))))
+                              (prebind-inputs-consts! sess (gr/mlgraph-nodes g) in-vec st0))))
+                   (if (eq (car rp) 'err)
+                     (let ((_fr (free-handles-loop! sess (execstate-temp-hs (cdr (cdr rp))))))
+                       (cons 'err (car (cdr rp))))
+                     (let* ((st1 (cdr rp))
+                            (tr (xa-try (lambda () (exec-batch-lowered! sess plan sk node-map out-idxs donate-hs st1)))))
+                       (if (eq (at tr 0) 'ok) (at tr 1)
+                         ;; A throwing phase lost its state: free the uploads made before it.
+                         (let ((_fr (free-handles-quietly! sess (execstate-temp-hs st1))))
+                           (cons 'err (caught-msg (at tr 1)))))))))))))))))

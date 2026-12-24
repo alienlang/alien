@@ -260,6 +260,8 @@
         (list "--strict-types" "--caps" "io") "ML_NUM_CAST_PASSED" (ml-modes))
       (run-modes repo-dir alien "m44_cpu_opt_hot_test" "tests/ml/cpu/m44_cpu_opt_hot_test.aln"
         nil (vec 'strict-tail "M44_CPU_OPT_HOT_OK" "0") (ml-modes))
+      (run-modes repo-dir alien "m45_cpu_opt_hot_batch2_test" "tests/ml/cpu/m45_cpu_opt_hot_batch2_test.aln"
+        nil (vec 'strict-tail "M45_CPU_OPT_HOT_B2_OK" "0") (ml-modes))
       (run-modes repo-dir alien "m46_cpu_opt_hot_batch3_test" "tests/ml/cpu/m46_cpu_opt_hot_batch3_test.aln"
         nil (vec 'strict-tail "M46_CPU_OPT_HOT_BATCH3_OK" "0") (ml-modes))
       (run-modes repo-dir alien "m49_bigo_fixes_test" "tests/ml/cpu/m49_bigo_fixes_test.aln"
