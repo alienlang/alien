@@ -22,9 +22,9 @@
   (data BS
     (BType (id i64) (svg-ok bool) (math-ok bool))
     (BAny)
-    (BId (name str) (lc str) (bits i64) (w i64))
-    (BClass (name str) (lc str) (bits i64) (w i64) (no-ws bool))
-    (BAttr (name str) (op i64) (val str) (val-lc str) (ci i64) (nw i64) (vw i64) (lps (? i32-vec)) (lps-lc (? i32-vec)))
+    (BId (name str) (lc str) (bits i64) (w i64) (wm i64))
+    (BClass (name str) (lc str) (bits i64) (w i64) (wm i64) (no-ws bool))
+    (BAttr (name str) (op i64) (val str) (val-lc str) (ci i64) (nw i64) (vw i64) (vm i64) (lps (? i32-vec)) (lps-lc (? i32-vec)))
     (BPseudo (kind i64))
     (BNth (kind i64) (a i64) (b i64) (of (list BC)))
     (BNot (sels (list BC)))
@@ -45,22 +45,25 @@
   (def css-compile ((src str)) -> (res/Result cp/CssSelector str)
     (cp/css-parse-selector src))
 
-  ;; Zero-jo unboxed u64 Bloom containment predicate (zero imul/jo tag traps, zero control-flow diamond!).
+  ;; Zero-jo unboxed u64 bitfield extractors & Bloom containment (eliminates imul $8 + jo traps across all hot loops!).
   (defmacro bloom-has? (w mask) `(u64= (u64-and ,w ,mask) ,mask))
+  (defmacro u64-lo (w mask) `(let ((ul--v (u64-and ,w ,mask))) (if (fixnump ul--v) ul--v 0)))
+  (defmacro u64-bf (w sh mask) `(let ((ub--v (u64-and (u64-shr ,w ,sh) ,mask))) (if (fixnump ub--v) ub--v 0)))
+  (defmacro sw-tagged? (sw) `(u64< (u64- -2 ,sw) 72057594037927936))
 
-  ;; Fast typed i64-vec-ref node accessors private to css_selector hot loops (eliminates rt_b_at at minimal Wasm32 cost).
-  (defmacro m-kind (m id) `(fxand (i64-vec-ref ,m ,id) 15))
-  (defmacro m-ns (m id) `(fxand (fxshr (i64-vec-ref ,m ,id) 4) 3))
-  (defmacro m-tag (m id) `(fxand (fxshr (i64-vec-ref ,m ,id) 10) 2097151))
-  (defmacro m-idx (m id) `(fxand (fxshr (i64-vec-ref ,m ,id) 31) 33554431))
-  (defmacro m-nelem (m id) `(fxand (i64-vec-ref ,m (fx+ ,id 1)) 67108863))
-  (defmacro m-esib (m id) `(fxshr (i64-vec-ref ,m (fx+ ,id 1)) 26))
-  (defmacro m-parent (m id) `(fx- (fxand (i64-vec-ref ,m (fx+ ,id 2)) 67108863) 1))
-  (defmacro m-prev (m id) `(fx- (fxshr (i64-vec-ref ,m (fx+ ,id 2)) 26) 1))
+  ;; Fast unboxed u64 i64-vec-ref node accessors private to css_selector hot loops (zero rt_b_at, zero imul/jo!).
+  (defmacro m-kind (m id) `(u64-lo (i64-vec-ref ,m ,id) 15))
+  (defmacro m-ns (m id) `(u64-bf (i64-vec-ref ,m ,id) 4 3))
+  (defmacro m-tag (m id) `(u64-bf (i64-vec-ref ,m ,id) 10 2097151))
+  (defmacro m-idx (m id) `(u64-bf (i64-vec-ref ,m ,id) 31 33554431))
+  (defmacro m-nelem (m id) `(u64-lo (i64-vec-ref ,m (fx+ ,id 1)) 67108863))
+  (defmacro m-esib (m id) `(u64-bf (i64-vec-ref ,m (fx+ ,id 1)) 26 67108863))
+  (defmacro m-parent (m id) `(fx- (u64-lo (i64-vec-ref ,m (fx+ ,id 2)) 67108863) 1))
+  (defmacro m-prev (m id) `(fx- (u64-bf (i64-vec-ref ,m (fx+ ,id 2)) 26 67108863) 1))
   (defmacro m-next (m id) `(i64-vec-ref ,m (fx+ ,id 3)))
   (defmacro m-first (m id) `(i64-vec-ref ,m (fx+ ,id 4)))
-  (defmacro m-x (m id) `(fx- (fxand (i64-vec-ref ,m (fx+ ,id 5)) 67108863) 1))
-  (defmacro m-y (m id) `(fx- (fxshr (i64-vec-ref ,m (fx+ ,id 5)) 26) 1))
+  (defmacro m-x (m id) `(fx- (u64-lo (i64-vec-ref ,m (fx+ ,id 5)) 67108863) 1))
+  (defmacro m-y (m id) `(fx- (u64-bf (i64-vec-ref ,m (fx+ ,id 5)) 26 67108863) 1))
   (defmacro m-z (m id) `(i64-vec-ref ,m (fx+ ,id 6)))
   (defmacro m-cls (m id) `(i64-vec-ref ,m (fx+ ,id 7)))
 
@@ -108,7 +111,25 @@
           ((6) (fxor (bytes-u32-at s 0) (fxshl (bytes-u16-at s 4) 32)))
           (else (bytes-u56-at s 0))))))
 
-  ;; Cold edge-of-string helper comparing x[a..a+lw) against 1..7B word w when fewer than 7 bytes remain in x.
+  ;; Packs 1..7 bytes of s (NUL allowed!) into an unboxed i64 fixnum (< 2^56) for 3-insn u64-and value compares.
+  (def- word7-of-str ((s str)) -> i64
+    (let ((n (len s)))
+      (if (or (fx< n 1) (fx> n 7)) 0
+        (case n
+          ((1) (byte s 0))
+          ((2) (bytes-u16-at s 0))
+          ((3) (fxor (bytes-u16-at s 0) (fxshl (byte s 2) 16)))
+          ((4) (bytes-u32-at s 0))
+          ((5) (fxor (bytes-u32-at s 0) (fxshl (byte s 4) 32)))
+          ((6) (fxor (bytes-u32-at s 0) (fxshl (bytes-u16-at s 4) 32)))
+          (else (bytes-u56-at s 0))))))
+
+  ;; Precomputed fixnum mask for 1..7B strings (0xff..0xffffffffffffff < 2^56; 0 for empty or >= 8B), zero dynamic shift!
+  (def- word7-mask ((s str)) -> i64
+    (let ((n (len s)))
+      (if (or (fx< n 1) (fx> n 7)) 0 (fx- (fxshl 1 (fxshl n 3)) 1))))
+
+  ;; Cold edge-of-string helper comparing x[a..a+lw) against 1..7B word w when fewer than 8 bytes remain in x.
   (def- str-eq-word-tail? ((x str) (a i64) (lw i64) (w i64)) -> bool
     (cond
       ((fx= lw 4) (fx= (bytes-u32-at x a) w))
@@ -119,39 +140,46 @@
       ((fx= lw 1) (fx= (byte x a) w))
       (t (fx= (bytes-u56-at x a) w))))
 
-  ;; Inline single-load macro comparing x[a..a+lw) against precomputed 1..7B word w (zero 7-way branch when a+7 <= len).
+  ;; 3-instruction unboxed u64 single-load compare for any 1..7B string (zero bytes-u56 shift, zero dynamic mask shift!).
+  (defmacro str-eq-u64-m? (x a lw w wm)
+    `(let ((sw--x ,x) (sw--a ,a) (sw--l ,lw) (sw--w ,w) (sw--m ,wm))
+       (if (fx<= (fx+ sw--a 8) (len sw--x))
+         (u64= (u64-and (bytes-u64-at sw--x sw--a) sw--m) sw--w)
+         (str-eq-word-tail? sw--x sw--a sw--l sw--w))))
+
+  ;; Inline single-load macro comparing x[a..a+lw) against 1..7B name word w (used by cold attr-scan-w fallback).
   (defmacro str-eq-word-m? (x a lw w)
     `(let ((sw--x ,x) (sw--a ,a) (sw--l ,lw) (sw--w ,w))
        (if (fx<= (fx+ sw--a 7) (len sw--x))
          (fx= (fxand (bytes-u56-at sw--x sw--a) (fx- (fxshl 1 (fxshl sw--l 3)) 1)) sw--w)
          (str-eq-word-tail? sw--x sw--a sw--l sw--w))))
 
-  ;; Inline 1..8B case-sensitive prefix compare avoiding out-of-line prefix-eq-cs? call on the 95% hot path.
-  (defmacro prefix-eq-cs-inline? (x a v lw vw)
-    `(let ((pe--x ,x) (pe--a ,a) (pe--v ,v) (pe--l ,lw) (pe--w ,vw))
+  ;; Inline 1..7B (u64-and) and 8B (u64=) case-sensitive prefix compare using precomputed (vw, vm).
+  (defmacro prefix-eq-cs-inline? (x a v lw vw vm)
+    `(let ((pe--x ,x) (pe--a ,a) (pe--v ,v) (pe--l ,lw) (pe--w ,vw) (pe--m ,vm))
        (cond
-         ((fx>= pe--w 0) (str-eq-word-m? pe--x pe--a pe--l pe--w))
+         ((not (fx= pe--m 0)) (str-eq-u64-m? pe--x pe--a pe--l pe--w pe--m))
          ((fx= pe--l 8) (u64= (bytes-u64-at pe--x pe--a) (bytes-u64-at pe--v 0)))
-         (t (prefix-eq-cs? pe--x pe--a pe--v pe--l pe--w)))))
+         (t (prefix-eq-cs? pe--x pe--a pe--v pe--l pe--w pe--m)))))
 
-  ;; Compares x[a..a+lw) against precomputed little-endian word w (1 <= lw <= 7, bounds already checked) without C-ABI calls.
-  (def- str-eq-word? ((x str) (a i64) (lw i64) (w i64)) -> bool
-    (str-eq-word-m? x a lw w))
+  ;; Compares x[a..a+lw) against precomputed 1..7B word (w, wm) without C-ABI calls.
+  (def- str-eq-word? ((x str) (a i64) (lw i64) (w i64) (wm i64)) -> bool
+    (str-eq-u64-m? x a lw w wm))
 
-  ;; Returns the attribute record of e named w (lowercase), or -1 (single load of word 5!).
+  ;; Returns the attribute record of e named w (lowercase), or -1 (single unboxed u64 load of word 5!).
   (def- attr-rec ((cx Ctx) (e i64) (w str)) -> i64
-    (let* ((m (ctx-m cx)) (xy (i64-vec-ref m (fx+ e 5))) (cnt (fx- (fxand xy 67108863) 1)))
+    (let* ((m (ctx-m cx)) (xy (i64-vec-ref m (fx+ e 5))) (cnt (fx- (u64-lo xy 67108863) 1)))
       (if (fx<= cnt 0) -1
         (let ((lw (len w)))
-          (attr-scan m cx (fx- (fxshr xy 26) 1) cnt w lw)))))
+          (attr-scan m cx (fx- (u64-bf xy 26 67108863) 1) cnt w lw)))))
 
-  ;; 4-arg unboxed fast scanner for inline-tagged 1..7B attributes (sw = -2 - nw); returns >= 0 hit, -1 miss, -2 slow fallback.
+  ;; 4-arg unboxed u64 fast scanner for inline-tagged 1..7B attributes (sw = -2 - nw; zero imul/jo!); >=0 hit, -1 miss, -2 slow.
   (def- attr-scan-fast ((m i64-vec) (r i64) (cnt i64) (nsw i64)) -> i64
     (if (fx<= cnt 0) -1
       (let ((sw (i64-vec-ref m r)))
         (cond
-          ((fx= sw nsw) r)
-          ((fx< sw -1) (attr-scan-fast m (fx+ r 3) (fx- cnt 1) nsw))
+          ((u64= sw nsw) r)
+          ((sw-tagged? sw) (attr-scan-fast m (fx+ r 3) (fx- cnt 1) nsw))
           (t -2)))))
 
   ;; Scans cnt packed 3-word attribute records for 1..7B name word nw (slow fallback when an untagged record appears).
@@ -159,44 +187,44 @@
     (if (fx<= cnt 0) -1
       (let ((sw (i64-vec-ref m r)) (nsw (fx- -2 nw)))
         (cond
-          ((fx= sw nsw) r)
-          ((fx< sw -1) (attr-scan-w m s strs (fx+ r 3) (fx- cnt 1) lw nw))
-          (t (let* ((w1 (i64-vec-ref m (fx+ r 1))) (a1 (fxand w1 268435455)))
-               (if (fx= (fx- (fxshr w1 28) a1) lw)
-                 (if (fx< sw 0)
+          ((u64= sw nsw) r)
+          ((sw-tagged? sw) (attr-scan-w m s strs (fx+ r 3) (fx- cnt 1) lw nw))
+          (t (let* ((w1 (i64-vec-ref m (fx+ r 1))) (a1 (u64-lo w1 268435455)))
+               (if (fx= (fx- (u64-bf w1 28 268435455) a1) lw)
+                 (if (u64= sw -1)
                    (if (str-eq-word-m? s a1 lw nw) r (attr-scan-w m s strs (fx+ r 3) (fx- cnt 1) lw nw))
-                   (let* ((ns (fx- (fxand sw 268435455) 1))
+                   (let* ((ns (fx- (u64-lo sw 268435455) 1))
                           (hs0 (if (fx< ns 0) s (pvec-ref strs ns)))
                           (hs (if (stringp hs0) hs0 s))
                           (ok (str-eq-word-m? hs a1 lw nw)))
                      (if ok r (attr-scan-w m s strs (fx+ r 3) (fx- cnt 1) lw nw))))
                  (attr-scan-w m s strs (fx+ r 3) (fx- cnt 1) lw nw))))))))
 
-  ;; Fast 5-arg scanner for >= 8B inline-src attribute names: skips tagged 1..7B attrs (sw < -1) + inline 8B u64= compare.
+  ;; Fast unboxed u64 scanner for >= 8B inline-src attribute names: skips tagged 1..7B attrs (zero imul/jo!) + inline 8B u64=.
   (def- attr-scan-long-fast ((m i64-vec) (s str) (r i64) (cnt i64) (w str) (lw i64)) -> i64
     (if (fx<= cnt 0) -1
       (let ((sw (i64-vec-ref m r)))
         (cond
-          ((fx< sw -1) (attr-scan-long-fast m s (fx+ r 3) (fx- cnt 1) w lw))
-          ((fx>= sw 0) -2)
-          (t (let* ((nw (i64-vec-ref m (fx+ r 1))) (a1 (fxand nw 268435455)))
-               (if (and (fx= (fx- (fxshr nw 28) a1) lw)
-                        (if (fx= lw 8) (u64= (bytes-u64-at s a1) (bytes-u64-at w 0)) (prefix-eq-cs? s a1 w lw -1)))
+          ((sw-tagged? sw) (attr-scan-long-fast m s (fx+ r 3) (fx- cnt 1) w lw))
+          ((not (u64= sw -1)) -2)
+          (t (let* ((nw (i64-vec-ref m (fx+ r 1))) (a1 (u64-lo nw 268435455)))
+               (if (and (fx= (fx- (u64-bf nw 28 268435455) a1) lw)
+                        (if (fx= lw 8) (u64= (bytes-u64-at s a1) (bytes-u64-at w 0)) (prefix-eq-cs? s a1 w lw 0 0)))
                  r
                  (attr-scan-long-fast m s (fx+ r 3) (fx- cnt 1) w lw))))))))
 
-  ;; 6-arg zero-spill scanner for >= 8B attribute name w: skips tagged 1..7B attrs (sw < -1) in 1 cycle + u64= for 8..16B!
+  ;; 6-arg zero-spill scanner for >= 8B attribute name w: skips tagged 1..7B attrs in 1 cycle + u64= for 8..16B!
   (def- attr-scan ((m i64-vec) (cx Ctx) (r i64) (cnt i64) (w str) (lw i64)) -> i64
     (if (fx<= cnt 0) -1
       (let ((sw (i64-vec-ref m r)))
-        (if (and (fx>= lw 8) (fx< sw -1))
+        (if (and (fx>= lw 8) (sw-tagged? sw))
           (attr-scan m cx (fx+ r 3) (fx- cnt 1) w lw)
-          (let* ((nw (i64-vec-ref m (fx+ r 1))) (a1 (fxand nw 268435455)))
-            (if (fx= (fx- (fxshr nw 28) a1) lw)
+          (let* ((nw (i64-vec-ref m (fx+ r 1))) (a1 (u64-lo nw 268435455)))
+            (if (fx= (fx- (u64-bf nw 28 268435455) a1) lw)
               (if (fx= lw 0) r
                 (let* ((s (ctx-s cx))
-                       (hs (if (fx< sw 0) s
-                             (let ((ns (fx- (fxand sw 268435455) 1)))
+                       (hs (if (or (u64= sw -1) (sw-tagged? sw)) s
+                             (let ((ns (fx- (u64-lo sw 268435455) 1)))
                                (if (fx< ns 0) s (let ((hs0 (pvec-ref (ctx-strs cx) ns))) (if (stringp hs0) hs0 s)))))))
                   (if (if (fx>= lw 8) (prefix-eq-long? hs a1 w lw) (string-eq-at hs a1 w))
                     r
@@ -205,8 +233,8 @@
 
   ;; Returns the string and range holding the value of 3-word attribute record r as (values str a b).
   (def- val-ref ((cx Ctx) (r i64)) -> (values str i64 i64)
-    (let* ((m (ctx-m cx)) (src (d/attr-vsrc m r)) (vw (at m (fx+ r 2))))
-      (values (if (fx< src 0) (ctx-s cx) (pvec-ref (ctx-strs cx) src)) (fxand vw 268435455) (fxshr vw 28))))
+    (let* ((m (ctx-m cx)) (src (d/attr-vsrc m r)) (vw (i64-vec-ref m (fx+ r 2))))
+      (values (if (fx< src 0) (ctx-s cx) (pvec-ref (ctx-strs cx) src)) (u64-lo vw 268435455) (u64-bf vw 28 268435455))))
 
   ;; Zero-alloc ASCII case-insensitive byte-range match of x[a..a+n) against pre-lowercased w[0..n).
   (def- ascii-eq-at? ((x str) (a i64) (w str) (j i64) (n i64)) -> bool
@@ -215,10 +243,10 @@
              (lx (if (and (fx>= bx 65) (fx<= bx 90)) (fx+ bx 32) bx)))
         (and (fx= lx (byte w j)) (ascii-eq-at? x a w (fx+ j 1) n)))))
 
-  ;; 5-arg zero-spill case-sensitive prefix matcher (1..7B inline word, 8B u64=, 9..16B 2x u64=, else string-eq-at; 1 copy on Wasm32!).
-  (def- prefix-eq-cs? ((x str) (a i64) (v str) (lw i64) (vw i64)) -> bool
+  ;; 6-arg zero-spill case-sensitive prefix matcher (1..7B inline u64-and, 8B u64=, 9..16B 2x u64=, else string-eq-at).
+  (def- prefix-eq-cs? ((x str) (a i64) (v str) (lw i64) (vw i64) (vm i64)) -> bool
     (cond
-      ((fx>= vw 0) (str-eq-word-m? x a lw vw))
+      ((not (u64= vm 0)) (str-eq-u64-m? x a lw vw vm))
       ((fx< lw 8) (string-eq-at x a v))
       ((fx= lw 8) (u64= (bytes-u64-at x a) (bytes-u64-at v 0)))
       ((fx<= lw 16)
@@ -228,15 +256,15 @@
 
   ;; 4-arg unboxed helper for >= 8B case-sensitive prefix match (used by attr-scan for >=8B attribute names).
   (def- prefix-eq-long? ((x str) (a i64) (v str) (lw i64)) -> bool
-    (prefix-eq-cs? x a v lw -1))
+    (prefix-eq-cs? x a v lw 0 0))
 
-  ;; 5-arg cold ASCII case-insensitive prefix matcher (zero stack spills; used only in quirks mode / [attr=... i]).
-  (def- prefix-eq-ci? ((x str) (a i64) (vl str) (lw i64) (vw i64)) -> bool
-    (or (and (fx>= vw 0) (str-eq-word-m? x a lw vw)) (ascii-eq-at? x a vl 0 lw)))
+  ;; 6-arg cold ASCII case-insensitive prefix matcher (used only in quirks mode / [attr=... i]).
+  (def- prefix-eq-ci? ((x str) (a i64) (vl str) (lw i64) (vw i64) (vm i64)) -> bool
+    (or (and (not (u64= vm 0)) (str-eq-u64-m? x a lw vw vm)) (ascii-eq-at? x a vl 0 lw)))
 
-  ;; Zero-alloc prefix match macro dispatching to 5-arg zero-spill helpers (tiny Wasm32 footprint, zero 7-arg spills!).
-  (defmacro prefix-eq-w? (x a v vl lw vw ci?)
-    `(if ,ci? (prefix-eq-ci? ,x ,a ,vl ,lw ,vw) (prefix-eq-cs? ,x ,a ,v ,lw ,vw)))
+  ;; Zero-alloc prefix match macro dispatching to 6-arg zero-spill helpers (tiny Wasm32 footprint).
+  (defmacro prefix-eq-w? (x a v vl lw vw vm ci?)
+    `(if ,ci? (prefix-eq-ci? ,x ,a ,vl ,lw ,vw ,vm) (prefix-eq-cs? ,x ,a ,v ,lw ,vw ,vm)))
 
   ;; Zero-alloc prefix match of x[a..a+lw) against v (or pre-lowercased vl when ci? holds).
   (def- prefix-eq? ((x str) (a i64) (v str) (vl str) (lw i64) (ci? bool)) -> bool
@@ -255,28 +283,28 @@
                 (and (fx<= ws--b 13) (or (fx= ws--b 9) (fx= ws--b 10) (fx= ws--b 12) (fx= ws--b 13)))))))
 
   ;; True when x[a..b) contains w as a whitespace-separated token (Selectors-4: empty or whitespace-containing w never matches).
-  (def- has-token-w? ((x str) (a i64) (b i64) (w str) (w-lc str) (vw i64) (ci? bool)) -> bool
+  (def- has-token-w? ((x str) (a i64) (b i64) (w str) (w-lc str) (vw i64) (vm i64) (ci? bool)) -> bool
     (let ((lw (len w)) (n (fx- b a)))
       (cond
         ((or (fx<= lw 0) (fx< n lw)) nil)
-        ((fx= n lw) (and (prefix-eq-w? x a w w-lc lw vw ci?) (fx= (token-end x a b) b)))
-        (t (has-token-loop x a b w w-lc lw vw ci?)))))
+        ((fx= n lw) (and (prefix-eq-w? x a w w-lc lw vw vm ci?) (fx= (token-end x a b) b)))
+        (t (has-token-loop x a b w w-lc lw vw vm ci?)))))
 
-  ;; 6-arg zero-spill case-sensitive whitespace-separated token loop (skips lc and ci? for standard-mode class-match?).
-  (def- has-token-cs-loop ((x str) (a i64) (b i64) (w str) (lw i64) (vw i64)) -> bool
+  ;; 6-arg zero-spill case-sensitive whitespace-separated token loop (all 6 args in rdi..r9, zero TLS spills!).
+  (def- has-token-cs-loop ((x str) (a i64) (b i64) (w str) (vw i64) (vm i64)) -> bool
+    (let ((lw (len w)) (i (skip-ws x a b)))
+      (and (fx<= (fx+ i lw) b)
+           (let ((j (token-end x i b)))
+             (or (and (fx= (fx- j i) lw) (prefix-eq-cs-inline? x i w lw vw vm))
+                 (has-token-cs-loop x j b w vw vm))))))
+
+  ;; Scans whitespace-separated tokens of x[a..b) for w (length lw, optional inline word vw/vm).
+  (def- has-token-loop ((x str) (a i64) (b i64) (w str) (w-lc str) (lw i64) (vw i64) (vm i64) (ci? bool)) -> bool
     (let ((i (skip-ws x a b)))
       (and (fx<= (fx+ i lw) b)
            (let ((j (token-end x i b)))
-             (or (and (fx= (fx- j i) lw) (prefix-eq-cs-inline? x i w lw vw))
-                 (has-token-cs-loop x j b w lw vw))))))
-
-  ;; Scans whitespace-separated tokens of x[a..b) for w (length lw, optional inline word vw).
-  (def- has-token-loop ((x str) (a i64) (b i64) (w str) (w-lc str) (lw i64) (vw i64) (ci? bool)) -> bool
-    (let ((i (skip-ws x a b)))
-      (and (fx<= (fx+ i lw) b)
-           (let ((j (token-end x i b)))
-             (or (and (fx= (fx- j i) lw) (prefix-eq-w? x i w w-lc lw vw ci?))
-                 (has-token-loop x j b w w-lc lw vw ci?))))))
+             (or (and (fx= (fx- j i) lw) (prefix-eq-w? x i w w-lc lw vw vm ci?))
+                 (has-token-loop x j b w w-lc lw vw vm ci?))))))
 
   ;; Skips whitespace in x from i.
   (def- skip-ws ((x str) (i i64) (b i64)) -> i64
@@ -321,13 +349,13 @@
              (t (kmp-ci-loop x (fx+ i 1) b w-lc lw lps 0)))))))
 
   ;; True when w (length lw > 0, first byte w0) occurs in x[a..b), strictly bounded by lim = b - lw, using SIMD byte search.
-  (def- contains-cs? ((x str) (a i64) (lim i64) (w str) (lw i64) (vw i64) (w0 i64)) -> bool
+  (def- contains-cs? ((x str) (a i64) (lim i64) (w str) (lw i64) (vw i64) (vm i64) (w0 i64)) -> bool
     (if (fx> a lim) nil
       (let ((k (bytes-find-byte-in x a (fx+ lim 1) w0)))
         (and (fx>= k 0)
              (or (fx= lw 1)
-                 (if (fx>= vw 0) (str-eq-word? x k lw vw) (string-eq-at x k w))
-                 (contains-cs? x (fx+ k 1) lim w lw vw w0))))))
+                 (if (not (u64= vm 0)) (str-eq-word? x k lw vw vm) (string-eq-at x k w))
+                 (contains-cs? x (fx+ k 1) lim w lw vw vm w0))))))
 
   ;; True when pre-lowercased w-lc (length lw > 0, first byte w0) occurs in x[a..b) ignoring ASCII case.
   (def- contains-ci? ((x str) (a i64) (lim i64) (w-lc str) (lw i64) (w0 i64)) -> bool
@@ -357,61 +385,63 @@
           ((118) (or (equal nm "valign") (equal nm "valuetype") (equal nm "vlink")))
           (else nil)))))
 
-  ;; Returns the string holding the value of 3-word attribute record r (inlined macro avoids 1.3M calls).
+  ;; Returns the string holding the value of 3-word attribute record r (inlined macro avoids 1.3M calls, zero imul/jo!).
   (defmacro val-src (cx m r)
-    `(let ((vs--w (at ,m ,r))) (if (fx< vs--w 0) (ctx-s ,cx) (let ((vs--s (fx- (fxshr vs--w 28) 1))) (if (fx< vs--s 0) (ctx-s ,cx) (pvec-ref (ctx-strs ,cx) vs--s))))))
+    `(let ((vs--w (i64-vec-ref ,m ,r)))
+       (if (or (u64= vs--w -1) (sw-tagged? vs--w)) (ctx-s ,cx)
+         (let ((vs--s (fx- (u64-bf vs--w 28 268435455) 1))) (if (fx< vs--s 0) (ctx-s ,cx) (pvec-ref (ctx-strs ,cx) vs--s))))))
 
   ;; Cold fallback attribute selector matcher for slow attr lookup, case-insensitive, token (~=), and substring (*=) ops.
   ;; Non-acyclic so it stays out of attr-match-bs?'s register frame (eliminating 13-slot GC root zeroing on the hot path!).
   (def- attr-match-slow? ((cx Ctx) (m i64-vec) (e i64) (ba BS)) -> bool
     (if (fx< (len (ctx-s cx)) 0) (attr-match-slow? cx m e ba)
       (match ba
-        ((BAttr nm op v vl ci nw vw lps lps-lc)
-         (let* ((xy (i64-vec-ref m (fx+ e 5))) (cnt (fx- (fxand xy 67108863) 1)))
+        ((BAttr nm op v vl ci nw vw vm lps lps-lc)
+         (let* ((xy (i64-vec-ref m (fx+ e 5))) (cnt (fx- (u64-lo xy 67108863) 1)))
            (and (fx> cnt 0)
-             (let* ((s (ctx-s cx)) (y (fx- (fxshr xy 26) 1))
+             (let* ((s (ctx-s cx)) (y (fx- (u64-bf xy 26 67108863) 1))
                     (r (if (fx>= nw 0) (attr-scan-w m s (ctx-strs cx) y cnt (len nm) nw) (attr-scan m cx y cnt nm (len nm)))))
                (and (fx>= r 0)
                  (or (fx= op 0)
                    (let* ((sw (i64-vec-ref m r))
-                          (x (if (fx< sw 0) s
-                               (let ((vs (fx- (fxshr sw 28) 1)))
+                          (x (if (or (u64= sw -1) (sw-tagged? sw)) s
+                               (let ((vs (fx- (u64-bf sw 28 268435455) 1)))
                                  (if (fx< vs 0) s (let ((x0 (pvec-ref (ctx-strs cx) vs))) (if (stringp x0) x0 s))))))
-                          (vwd (i64-vec-ref m (fx+ r 2))) (a (fxand vwd 268435455)) (b (fxshr vwd 28))
+                          (vwd (i64-vec-ref m (fx+ r 2))) (a (u64-lo vwd 268435455)) (b (u64-bf vwd 28 268435455))
                           (ci? (or (fx= ci 1) (and (fx= ci 2) (fx= (m-ns m e) 0))))
                           (lw (len v)))
                      (case op
-                       ((1) (and (fx= (fx- b a) lw) (prefix-eq-w? x a v vl lw vw ci?)))
-                       ((2) (and (fx> lw 0) (has-token-w? x a b v vl vw ci?)))
-                       ((3) (or (and (fx= (fx- b a) lw) (prefix-eq-w? x a v vl lw vw ci?))
-                                (and (fx> (fx- b a) lw) (fx= (byte x (fx+ a lw)) 45) (prefix-eq-w? x a v vl lw vw ci?))))
-                       ((4) (and (fx> lw 0) (fx<= (fx+ a lw) b) (prefix-eq-w? x a v vl lw vw ci?)))
-                       ((5) (and (fx> lw 0) (fx<= (fx+ a lw) b) (prefix-eq-w? x (fx- b lw) v vl lw vw ci?)))
+                       ((1) (and (fx= (fx- b a) lw) (prefix-eq-w? x a v vl lw vw vm ci?)))
+                       ((2) (and (fx> lw 0) (has-token-w? x a b v vl vw vm ci?)))
+                       ((3) (or (and (fx= (fx- b a) lw) (prefix-eq-w? x a v vl lw vw vm ci?))
+                                (and (fx> (fx- b a) lw) (fx= (byte x (fx+ a lw)) 45) (prefix-eq-w? x a v vl lw vw vm ci?))))
+                       ((4) (and (fx> lw 0) (fx<= (fx+ a lw) b) (prefix-eq-w? x a v vl lw vw vm ci?)))
+                       ((5) (and (fx> lw 0) (fx<= (fx+ a lw) b) (prefix-eq-w? x (fx- b lw) v vl lw vw vm ci?)))
                        (else
                          (and (fx> lw 0) (fx<= (fx+ a lw) b)
                            (cond
                              (ci? (if (not (null lps-lc)) (kmp-ci-loop x a b vl lw lps-lc 0) (contains-ci? x a (fx- b lw) vl lw (byte vl 0))))
                              ((not (null lps)) (kmp-cs-loop x a b v lw lps 0))
-                             (t (contains-cs? x a (fx- b lw) v lw vw (byte v 0))))))))))))))
+                             (t (contains-cs? x a (fx- b lw) v lw vw vm (byte v 0))))))))))))))
         (_ nil))))
 
-  ;; Compact fast-path attribute selector evaluator: inline 2-attr probe, handles ci!=0 op=1 (=) and ci=0 op=2 (~=) without attr-match-slow?.
+  ;; Unboxed u64 fast-path attribute selector evaluator (zero imul/jo traps + 3-insn 1..7B u64-and / 8B u64= compares!).
   (def- attr-match-bs? ((cx Ctx) (m i64-vec) (e i64) (ba BS)) -> bool
     (match ba
-      ((BAttr nm op v vl ci nw vw lps _)
-       (let* ((xy (i64-vec-ref m (fx+ e 5))) (cnt (fx- (fxand xy 67108863) 1)))
+      ((BAttr nm op v vl ci nw vw vm lps _)
+       (let* ((xy (i64-vec-ref m (fx+ e 5))) (cnt (fx- (u64-lo xy 67108863) 1)))
          (and (fx> cnt 0)
-           (let* ((s (ctx-s cx)) (y (fx- (fxshr xy 26) 1))
+           (let* ((s (ctx-s cx)) (y (fx- (u64-bf xy 26 67108863) 1))
                   (r0 (if (fx>= nw 0)
                         (let ((sw0 (i64-vec-ref m y)) (nsw (fx- -2 nw)))
                           (cond
-                            ((fx= sw0 nsw) y)
-                            ((fx< sw0 -1)
+                            ((u64= sw0 nsw) y)
+                            ((sw-tagged? sw0)
                              (if (fx= cnt 1) -1
                                (let ((sw1 (i64-vec-ref m (fx+ y 3))))
                                  (cond
-                                   ((fx= sw1 nsw) (fx+ y 3))
-                                   ((fx< sw1 -1) (if (fx= cnt 2) -1 (attr-scan-fast m (fx+ y 6) (fx- cnt 2) nsw)))
+                                   ((u64= sw1 nsw) (fx+ y 3))
+                                   ((sw-tagged? sw1) (if (fx= cnt 2) -1 (attr-scan-fast m (fx+ y 6) (fx- cnt 2) nsw)))
                                    (t -2)))))
                             (t -2)))
                         (attr-scan-long-fast m s y cnt nm (len nm)))))
@@ -422,95 +452,95 @@
                ((or (and (not (fx= ci 0)) (not (fx= op 1))) (and (fx= op 6) (not (null lps))))
                 (attr-match-slow? cx m e ba))
                (t (let* ((vwd (i64-vec-ref m (fx+ r0 2)))
-                         (a (fxand vwd 268435455)) (b (fxshr vwd 28)) (lw (len v)))
+                         (a (u64-lo vwd 268435455)) (b (u64-bf vwd 28 268435455)) (lw (len v)))
                     (cond
                       ((fx= op 1)
                        (and (fx= (fx- b a) lw)
-                            (or (prefix-eq-cs-inline? s a v lw vw)
+                            (or (prefix-eq-cs-inline? s a v lw vw vm)
                                 (and (not (fx= ci 0))
                                      (or (fx= ci 1) (fx= (m-ns m e) 0))
                                      (ascii-eq-at? s a vl 0 lw)))))
-                      ((fx= op 4) (and (fx> lw 0) (fx<= (fx+ a lw) b) (prefix-eq-cs-inline? s a v lw vw)))
+                      ((fx= op 4) (and (fx> lw 0) (fx<= (fx+ a lw) b) (prefix-eq-cs-inline? s a v lw vw vm)))
                       ((fx= op 5)
                        (if (fx= lw 1)
                          (and (fx< a b) (fx= (byte s (fx- b 1)) vw))
-                         (and (fx> lw 0) (fx<= (fx+ a lw) b) (prefix-eq-cs-inline? s (fx- b lw) v lw vw))))
-                      ((fx= op 6) (and (fx> lw 0) (fx<= (fx+ a lw) b) (contains-cs? s a (fx- b lw) v lw vw (byte v 0))))
-                      ((fx= op 2) (and (fx> lw 0) (fx<= (fx+ a lw) b) (has-token-cs-loop s a b v lw vw)))
-                      (t (or (and (fx= (fx- b a) lw) (prefix-eq-cs-inline? s a v lw vw))
-                             (and (fx> (fx- b a) lw) (fx= (byte s (fx+ a lw)) 45) (prefix-eq-cs-inline? s a v lw vw))))))))))))
+                         (and (fx> lw 0) (fx<= (fx+ a lw) b) (prefix-eq-cs-inline? s (fx- b lw) v lw vw vm))))
+                      ((fx= op 6) (and (fx> lw 0) (fx<= (fx+ a lw) b) (contains-cs? s a (fx- b lw) v lw vw vm (byte v 0))))
+                      ((fx= op 2) (and (fx> lw 0) (fx<= (fx+ a lw) b) (has-token-cs-loop s a b v vw vm)))
+                      (t (or (and (fx= (fx- b a) lw) (prefix-eq-cs-inline? s a v lw vw vm))
+                             (and (fx> (fx- b a) lw) (fx= (byte s (fx+ a lw)) 45) (prefix-eq-cs-inline? s a v lw vw vm))))))))))))
       (_ nil)))
 
-  ;; Cold fallback class matcher for quirks mode or untagged/external attribute strings (tiny Wasm32 footprint!).
-  (def- class-match-slow? ((cx Ctx) (m i64-vec) (e i64) (nm str) (lc str) (w i64)) -> bool
-    (if (fx< (len nm) 0) (class-match-slow? cx m e nm lc w)
-      (let* ((xy (i64-vec-ref m (fx+ e 5))) (cnt (fx- (fxand xy 67108863) 1)))
+  ;; Cold fallback class matcher for quirks mode or untagged/external attribute strings (6 args in rdi..r9; nm is already pre-lowercased lc in quirks mode!).
+  (def- class-match-slow? ((cx Ctx) (m i64-vec) (e i64) (nm str) (w i64) (wm i64)) -> bool
+    (if (fx< (len nm) 0) (class-match-slow? cx m e nm w wm)
+      (let* ((xy (i64-vec-ref m (fx+ e 5))) (cnt (fx- (u64-lo xy 67108863) 1)))
         (and (fx> cnt 0)
-             (let* ((s (ctx-s cx)) (r (attr-scan-class m s (ctx-strs cx) (fx- (fxshr xy 26) 1) cnt)))
+             (let* ((s (ctx-s cx)) (r (attr-scan-class m s (ctx-strs cx) (fx- (u64-bf xy 26 67108863) 1) cnt)))
                (and (fx>= r 0)
-                    (let* ((vw (i64-vec-ref m (fx+ r 2))) (a (fxand vw 268435455)) (b (fxshr vw 28))
+                    (let* ((vw (i64-vec-ref m (fx+ r 2))) (a (u64-lo vw 268435455)) (b (u64-bf vw 28 268435455))
                            (sw (i64-vec-ref m r))
-                           (x (if (fx< sw 0) s
-                                (let ((vs (fx- (fxshr sw 28) 1)))
+                           (x (if (or (u64= sw -1) (sw-tagged? sw)) s
+                                (let ((vs (fx- (u64-bf sw 28 268435455) 1)))
                                   (if (fx< vs 0) s (let ((x0 (pvec-ref (ctx-strs cx) vs))) (if (stringp x0) x0 s)))))))
-                      (has-token-w? x a b nm lc w (ctx-quirks cx)))))))))
+                      (has-token-w? x a b nm nm w wm (ctx-quirks cx)))))))))
 
   ;; Specialized 3-word attribute scanner for `"class"` (slow fallback when an untagged record appears).
   (def- attr-scan-class ((m i64-vec) (s str) (strs (pvec str)) (r i64) (cnt i64)) -> i64
     (if (fx<= cnt 0) -1
       (let ((sw (i64-vec-ref m r)))
         (cond
-          ((fx= sw -495857003621) r)
-          ((fx< sw -1) (attr-scan-class m s strs (fx+ r 3) (fx- cnt 1)))
-          (t (let* ((nw (i64-vec-ref m (fx+ r 1))) (a1 (fxand nw 268435455)))
-               (if (fx= (fx- (fxshr nw 28) a1) 5)
-                 (if (fx< sw 0)
+          ((u64= sw -495857003621) r)
+          ((sw-tagged? sw) (attr-scan-class m s strs (fx+ r 3) (fx- cnt 1)))
+          (t (let* ((nw (i64-vec-ref m (fx+ r 1))) (a1 (u64-lo nw 268435455)))
+               (if (fx= (fx- (u64-bf nw 28 268435455) a1) 5)
+                 (if (u64= sw -1)
                    (if (and (fx= (bytes-u32-at s a1) 1935764579) (fx= (byte s (fx+ a1 4)) 115)) r
                      (attr-scan-class m s strs (fx+ r 3) (fx- cnt 1)))
-                   (let* ((ns (fx- (fxand sw 268435455) 1))
+                   (let* ((ns (fx- (u64-lo sw 268435455) 1))
                           (hs0 (if (fx< ns 0) s (pvec-ref strs ns)))
                           (hs (if (stringp hs0) hs0 s))
                           (ok (and (fx= (bytes-u32-at hs a1) 1935764579) (fx= (byte hs (fx+ a1 4)) 115))))
                      (if ok r (attr-scan-class m s strs (fx+ r 3) (fx- cnt 1)))))
                  (attr-scan-class m s strs (fx+ r 3) (fx- cnt 1)))))))))
 
-  ;; Lean zero-spill standard-mode class matcher (unboxed u64 loads -> zero imul/jo traps; cold quirks split out).
-  (def- class-match? ((cx Ctx) (m i64-vec) (e i64) (nm str) (lc str) (w i64)) -> bool
+  ;; Lean 6-arg zero-TLS-spill unboxed u64 standard-mode class matcher (all 6 args in rdi..r9; 3-insn 1..7B u64-and!).
+  (def- class-match? ((cx Ctx) (m i64-vec) (e i64) (nm str) (w i64) (wm i64)) -> bool
     (if (ctx-quirks cx)
-      (class-match-slow? cx m e nm lc w)
-      (let* ((xy (i64-vec-ref m (fx+ e 5))) (cnt (fx- (fxand xy 67108863) 1)))
+      (class-match-slow? cx m e nm w wm)
+      (let* ((xy (i64-vec-ref m (fx+ e 5))) (cnt (fx- (u64-lo xy 67108863) 1)))
         (and (fx> cnt 0)
-             (let* ((y (fx- (fxshr xy 26) 1)) (sw0 (i64-vec-ref m y))
+             (let* ((y (fx- (u64-bf xy 26 67108863) 1)) (sw0 (i64-vec-ref m y))
                     (r0 (cond
-                          ((fx= sw0 -495857003621) y)
-                          ((fx< sw0 -1)
+                          ((u64= sw0 -495857003621) y)
+                          ((sw-tagged? sw0)
                            (if (fx= cnt 1) -1
                              (let ((sw1 (i64-vec-ref m (fx+ y 3))))
                                (cond
-                                 ((fx= sw1 -495857003621) (fx+ y 3))
-                                 ((fx< sw1 -1) (if (fx= cnt 2) -1 (attr-scan-fast m (fx+ y 6) (fx- cnt 2) -495857003621)))
+                                 ((u64= sw1 -495857003621) (fx+ y 3))
+                                 ((sw-tagged? sw1) (if (fx= cnt 2) -1 (attr-scan-fast m (fx+ y 6) (fx- cnt 2) -495857003621)))
                                  (t -2)))))
                           (t -2))))
                (cond
                  ((fx= r0 -1) nil)
-                 ((fx= r0 -2) (class-match-slow? cx m e nm lc w))
+                 ((fx= r0 -2) (class-match-slow? cx m e nm w wm))
                  (t (let* ((s (ctx-s cx)) (vw (i64-vec-ref m (fx+ r0 2)))
-                           (a (fxand vw 268435455)) (b (fxshr vw 28)) (n (fx- b a)) (lw (len nm)))
+                           (a (u64-lo vw 268435455)) (b (u64-bf vw 28 268435455)) (n (fx- b a)) (lw (len nm)))
                       (cond
                         ((fx< n lw) nil)
-                        ((fx= n lw) (prefix-eq-cs-inline? s a nm lw w))
-                        ((and (fx= (byte s (fx+ a lw)) 32) (prefix-eq-cs-inline? s a nm lw w)) t)
-                        ((and (fx= (byte s (fx- (fx- b lw) 1)) 32) (prefix-eq-cs-inline? s (fx- b lw) nm lw w)) t)
-                        (t (has-token-cs-loop s a b nm lw w)))))))))))
+                        ((fx= n lw) (prefix-eq-cs-inline? s a nm lw w wm))
+                        ((and (fx= (byte s (fx+ a lw)) 32) (prefix-eq-cs-inline? s a nm lw w wm)) t)
+                        ((and (fx= (byte s (fx- (fx- b lw) 1)) 32) (prefix-eq-cs-inline? s (fx- b lw) nm lw w wm)) t)
+                        (t (has-token-cs-loop s a b nm w wm)))))))))))
 
-  ;; True when e's id attribute equals nm (zero allocation in both standard and quirks mode; single word-5 load!).
-  (def- id-match? ((cx Ctx) (m i64-vec) (e i64) (nm str) (lc str) (w i64)) -> bool
-    (let* ((xy (i64-vec-ref m (fx+ e 5))) (cnt (fx- (fxand xy 67108863) 1)))
+  ;; True when e's id attribute equals nm (zero allocation in both standard and quirks mode; unboxed u64 loads!).
+  (def- id-match? ((cx Ctx) (m i64-vec) (e i64) (nm str) (lc str) (w i64) (wm i64)) -> bool
+    (let* ((xy (i64-vec-ref m (fx+ e 5))) (cnt (fx- (u64-lo xy 67108863) 1)))
       (and (fx> cnt 0)
-           (let ((r (attr-scan-w m (ctx-s cx) (ctx-strs cx) (fx- (fxshr xy 26) 1) cnt 2 25705)))
+           (let ((r (attr-scan-w m (ctx-s cx) (ctx-strs cx) (fx- (u64-bf xy 26 67108863) 1) cnt 2 25705)))
              (and (fx>= r 0)
-                  (let* ((vw (i64-vec-ref m (fx+ r 2))) (a (fxand vw 268435455)) (b (fxshr vw 28)) (lw (len nm)))
-                    (and (fx= (fx- b a) lw) (prefix-eq-w? (val-src cx m r) a nm lc lw w (ctx-quirks cx)))))))))
+                  (let* ((vw (i64-vec-ref m (fx+ r 2))) (a (u64-lo vw 268435455)) (b (u64-bf vw 28 268435455)) (lw (len nm)))
+                    (and (fx= (fx- b a) lw) (prefix-eq-w? (val-src cx m r) a nm lc lw w wm (ctx-quirks cx)))))))))
 
   ;; True when sibling position i (1-based) is of the form a*n+b for some n >= 0 (division-free for a in {-2,-1,0,1,2}).
   (def- nth? ((a i64) (b i64) (i i64)) -> bool
@@ -633,8 +663,8 @@
       (fx- -1 steps)
       (let ((w0 (i64-vec-ref m a)))
         (cond
-          ((not (fx= (fxand w0 15) 1)) (fx- -1 steps))
-          ((and (or (fx= ft -3) (fx= (fxand (fxshr w0 10) 2097151) ft))
+          ((not (fx= (u64-lo w0 15) 1)) (fx- -1 steps))
+          ((and (or (fx= ft -3) (fx= (u64-bf w0 10 2097151) ft))
                 (or (fx= fb 0) (bloom-has? (m-cls m a) fb)))
            (fxor (fxshl a 32) steps))
           ((and (not (fx= need 0)) (not (bloom-has? (m-z m a) need))) (fx- -1 (fx+ steps 1)))
@@ -696,15 +726,15 @@
   ;; Zero-alloc leaf simple selector evaluator shared by scan-compound and flat-xs-match? (zero rt_b_at calls!).
   (def- leaf-simple? ((cx Ctx) (m i64-vec) (x BS) (e i64)) -> bool
     (match x
-      ((BClass nm lc _ w no-ws) (and no-ws (class-match? cx m e nm lc w)))
-      ((BAttr _ _ _ _ _ _ _ _ _) (attr-match-bs? cx m e x))
+      ((BClass nm lc _ w wm no-ws) (and no-ws (class-match? cx m e lc w wm)))
+      ((BAttr _ _ _ _ _ _ _ _ _ _) (attr-match-bs? cx m e x))
       ((BPseudo k) (pseudo? cx m e k))
       ((BNth k a b _)
        (let* ((p (m-parent m e)) (esib (m-esib m e)) (cnt (if (fx>= p 0) (m-nelem m p) 1)))
          (cond ((fx= k 0) (nth? a b esib))
                ((fx= k 1) (nth? a b (fx+ (fx- cnt esib) 1)))
                (t (bind (i c) (type-pos cx m e) (nth? a b (if (fx= k 2) i (fx+ (fx- c i) 1))))))))
-      ((BId nm lc _ w) (id-match? cx m e nm lc w))
+      ((BId nm lc _ w wm) (id-match? cx m e nm lc w wm))
       ((BType id svg-ok math-ok)
        (and (fx= (m-tag m e) id) (case (m-ns m e) ((0) t) ((1) svg-ok) (else math-ok))))
       ((BAny) t)
@@ -936,8 +966,8 @@
                      ((null ixs) t)
                      ((null (cdr ixs))
                       (match (car ixs)
-                        ((BClass nm lc _ w no-ws) (and no-ws (class-match? cx m e nm lc w)))
-                        ((BAttr _ _ _ _ _ _ _ _ _) (attr-match-bs? cx m e (car ixs)))
+                        ((BClass _ lc _ w wm no-ws) (and no-ws (class-match? cx m e lc w wm)))
+                        ((BAttr _ _ _ _ _ _ _ _ _ _) (attr-match-bs? cx m e (car ixs)))
                         (_ (leaf-simple? cx m (car ixs) e))))
                      (t (flat-xs-match-c? cx m ixs e cls)))))
           t
@@ -948,8 +978,8 @@
     (if (null xs) t
       (let* ((x (car xs))
              (ok (match x
-                   ((BClass nm lc _ w no-ws) (and no-ws (class-match? cx m e nm lc w)))
-                   ((BAttr _ _ _ _ _ _ _ _ _) (attr-match-bs? cx m e x))
+                   ((BClass _ lc _ w wm no-ws) (and no-ws (class-match? cx m e lc w wm)))
+                   ((BAttr _ _ _ _ _ _ _ _ _ _) (attr-match-bs? cx m e x))
                    ((BNth k a b _)
                     (if (fx< k 2)
                       (let ((esib (m-esib m e)))
@@ -1090,17 +1120,18 @@
     (and (fx> (len v) 0) (fx>= (token-end v 0 (len v)) (len v))))
 
   ;; Binds an attribute selector: [class~=v] (case-sensitive, outside quirks mode) becomes a class selector with
-  ;; bloom bits, and the value's lowercase copy, case rule, and 1..7B inline words are computed once here.
+  ;; bloom bits, and the value's lowercase copy, case rule, and 1..7B inline words/masks are computed once here.
   (def- bind-attr ((doc h/HtmlDoc) (nm str) (op i64) (v str) (flag i64)) -> BS
     (cond
       ((and (fx= op 2) (equal nm "class") (not (fx= flag 1)) (not (fx= (h/htmldoc-quirks doc) 1)) (token-value? v))
-       (BClass v v (cp/css-class-bits v) (word-of-str v) t))
+       (BClass v v (cp/css-class-bits v) (word7-of-str v) (word7-mask v) t))
       (t (let* ((ci (cond ((fx= flag 1) 1) ((fx= flag 2) 0) ((ci-attr? nm) 2) (t 0)))
                 (vl (if (fx> ci 0) (bytes-ascii-downcase v) v))
+                (vref (if (fx= ci 1) vl v))
                 (long-sub (and (fx= op 6) (fx>= (len v) 16)))
                 (lps (if (and long-sub (not (fx= ci 1))) (kmp-build v) nil))
                 (lps-lc (if (and long-sub (fx> ci 0)) (kmp-build vl) nil)))
-           (BAttr nm op v vl ci (word-of-str nm) (word-of-str (if (fx= ci 1) vl v)) lps lps-lc)))))
+           (BAttr nm op v vl ci (word-of-str nm) (word7-of-str vref) (word7-mask vref) lps lps-lc)))))
 
   ;; Cost tier of a bound simple selector so compounds evaluate cheapest tests first.
   (def- simple-tier ((x BS)) -> i64
@@ -1109,9 +1140,9 @@
       ((BAny) 0)
       ((BPseudo _) 1)
       ((BNth _ _ _ of) (if (null of) 2 4))
-      ((BId _ _ _ _) 3)
-      ((BClass _ _ _ _ _) 3)
-      ((BAttr _ _ _ _ _ _ _ _ _) 3)
+      ((BId _ _ _ _ _) 3)
+      ((BClass _ _ _ _ _ _) 3)
+      ((BAttr _ _ _ _ _ _ _ _ _ _) 3)
       (_ 4)))
 
   ;; Prepends elements of xs in reverse order onto tail in O(n) time and O(1) stack.
@@ -1154,9 +1185,12 @@
        (let ((lc (bytes-ascii-downcase nm)))
          (BType (h/html-tag-id-of doc lc) (equal (tg/html-svg-tag-case lc) nm) (equal lc nm))))
       ((cp/SUniversal) (BAny))
-      ((cp/SId nm) (BId nm (if (fx= (h/htmldoc-quirks doc) 1) (bytes-ascii-downcase nm) nm) (h/html-id-bits nm 0 (len nm)) (word-of-str nm)))
+      ((cp/SId nm)
+       (BId nm (if (fx= (h/htmldoc-quirks doc) 1) (bytes-ascii-downcase nm) nm)
+            (h/html-id-bits nm 0 (len nm)) (word7-of-str nm) (word7-mask nm)))
       ((cp/SClass nm bits)
-       (BClass nm (if (fx= (h/htmldoc-quirks doc) 1) (bytes-ascii-downcase nm) nm) bits (word-of-str nm) (token-value? nm)))
+       (let ((lc (if (fx= (h/htmldoc-quirks doc) 1) (bytes-ascii-downcase nm) nm)))
+         (BClass nm lc bits (word7-of-str lc) (word7-mask lc) (token-value? nm))))
       ((cp/SAttr nm op v flag) (bind-attr doc nm op v flag))
       ((cp/SPseudo k) (BPseudo k))
       ((cp/SNth k a b _) (BNth k a b nil))
@@ -1223,11 +1257,11 @@
                    (let ((ft2 (cond ((fx= ft -3) id) ((fx= ft id) ft) (t -1))))
                      (bind-vm doc quirks? 2 cs cur-c bc-acc ps bp-acc dead? rxs ft2 fb
                        (if (and svg-ok math-ok) b0 (cons bx b0)) b1 b2 b3 b4 stk)))
-                  ((BClass _ _ bits _ _)
+                  ((BClass _ _ bits _ _ _)
                    (bind-vm doc quirks? 2 cs cur-c bc-acc ps bp-acc dead? rxs ft (if quirks? fb (fxor fb bits)) b0 b1 b2 (cons bx b3) b4 stk))
-                  ((BId _ _ bits _)
+                  ((BId _ _ bits _ _)
                    (bind-vm doc quirks? 2 cs cur-c bc-acc ps bp-acc dead? rxs ft (if quirks? fb (fxor fb bits)) b0 b1 b2 (cons bx b3) b4 stk))
-                  ((BAttr nm op v _ ci _ _ _ _)
+                  ((BAttr nm op v _ ci _ _ _ _ _)
                    (cond
                      ((and (fx= ci 0) (or (fx= op 1) (fx= op 2)) (equal nm "class") (token-value? v))
                       (bind-vm doc quirks? 2 cs cur-c bc-acc ps bp-acc dead? rxs ft
@@ -1391,9 +1425,9 @@
       (cond
         ((fx< hk 0) (values acc steps))
         ((fx> steps (default-budget)) (values (cons -1 acc) steps))
-        (t (let* ((e (fxshr (i64-vec-ref order hk) 20)) (cls (i64-vec-ref order (fx+ hk 1)))
+        (t (let* ((e (u64-bf (i64-vec-ref order hk) 20 1099511627775))
                   (w (if (and (scan1-flat? q) (null (scan1-rest q)))
-                       (pk (if (flat-xs-match-c? (scan1-cx q) (scan1-m q) (bp-xs (scan1-bp q)) e cls) 0 1) (fx+ steps 1))
+                       (pk (if (flat-xs-match-c? (scan1-cx q) (scan1-m q) (bp-xs (scan1-bp q)) e -1) 0 1) (fx+ steps 1))
                        (scan1-eval q e steps)))
                   (st (pk-steps w)))
              (cond ((fx> st (default-budget)) (values (cons -1 acc) st))
@@ -1435,18 +1469,18 @@
                 (tidx-next-hit order tidx (i32-vec-ref tidx (fx+ 160 ei)) fe fb anc)
                 ei1)))))))
 
-  ;; Inline 1-simple fast check avoiding flat-xs-match-c? call for single BClass/BAttr compounds.
+  ;; Inline 1-simple fast check avoiding flat-xs-match-c? call for single BClass/BAttr compounds (lc == nm when not quirks!).
   (defmacro xs-match-fast? (cx m xs e cls)
     `(cond
        ((null ,xs) t)
        ((null (cdr ,xs))
         (match (car ,xs)
-          ((BClass xm--nm xm--lc _ xm--w xm--nw) (and xm--nw (class-match? ,cx ,m ,e xm--nm xm--lc xm--w)))
-          ((BAttr _ _ _ _ _ _ _ _ _) (attr-match-bs? ,cx ,m ,e (car ,xs)))
+          ((BClass _ xm--lc _ xm--w xm--m xm--nw) (and xm--nw (class-match? ,cx ,m ,e xm--lc xm--w xm--m)))
+          ((BAttr _ _ _ _ _ _ _ _ _ _) (attr-match-bs? ,cx ,m ,e (car ,xs)))
           (_ (flat-xs-match-c? ,cx ,m ,xs ,e ,cls))))
        (t (flat-xs-match-c? ,cx ,m ,xs ,e ,cls))))
 
-  ;; Unified reverse-chain per-tag scan over tidx with unboxed u64 loads (zero imul/jo traps!) and lazy cls load!
+  ;; Unified reverse-chain per-tag scan over tidx: caches parent ancestor-chain verdict FIRST before cold doc.html xs reads!
   (def- scan-tidx ((q Scan1) (order i64-vec) (tidx i32-vec) (pc i64) (ei1 i64) (fe i64) (acc (list i64)) (steps i64))
     -> (values (list i64) i64)
     (let* ((fb (scan1-fb q)) (anc (scan1-anc q))
@@ -1464,7 +1498,7 @@
         ((fx> steps (default-budget)) (values (cons -1 acc) steps))
         (t (let* ((ei (fx- hei1 1)) (prev (i32-vec-ref tidx (fx+ 160 ei)))
                   (k (fx+ (fxshl ei 1) ei))
-                  (e (fxshr (i64-vec-ref order k) 20)) (cls (i64-vec-ref order (fx+ k 1))) (m (scan1-m q)) (sf (scan1-sf q))
+                  (e (u64-bf (i64-vec-ref order k) 20 1099511627775)) (m (scan1-m q)) (sf (scan1-sf q))
                   (sf-ok (cond ((fx= sf 0) t)
                                ((fx= sf 1) (fx= (m-esib m e) 1))
                                ((fx= sf 2) (let ((p (m-parent m e))) (fx= (m-esib m e) (if (fx>= p 0) (m-nelem m p) 1))))
@@ -1477,20 +1511,32 @@
                        (xs (if (and (fx> sf 0) (not (null xs0))) (cdr xs0) xs0))
                        (rest (scan1-rest q)))
                   (cond
-                    ((not (xs-match-fast? (scan1-cx q) m xs e cls))
-                     (scan-tidx q order tidx pc prev fe acc (fx+ steps 1)))
                     ((null rest)
-                     (scan-tidx q order tidx pc prev fe (cons e acc) (fx+ steps 1)))
+                     (if (xs-match-fast? (scan1-cx q) m xs e -1)
+                       (scan-tidx q order tidx pc prev fe (cons e acc) (fx+ steps 1))
+                       (scan-tidx q order tidx pc prev fe acc (fx+ steps 1))))
                     ((fx<= (car (scan1-combs q)) 1)
-                     (let ((mp (m-parent m e)))
-                       (if (and (fx>= mp 0) (fx= mp (fxshr pc 1)))
-                         (scan-tidx q order tidx pc prev fe (if (fx= (fxand pc 1) 1) (cons e acc) acc) (fx+ steps 2))
-                         (let* ((w (flat-chain-match (scan1-cx q) m rest (scan1-combs q) e (fx+ steps 1)))
-                                (st (pk-steps w)) (ok (if (fx= (pk-code w) 0) 1 0))
-                                (npc (if (and (fx>= mp 0) (fx= (m-kind m mp) 1)) (fxor (fxshl mp 1) ok) -2)))
-                           (cond ((fx> st (default-budget)) (values (cons -1 acc) st))
-                                 ((fx= ok 1) (scan-tidx q order tidx npc prev fe (cons e acc) st))
-                                 (t (scan-tidx q order tidx npc prev fe acc st)))))))
+                     (let ((mp (m-parent m e)) (cb0 (car (scan1-combs q))))
+                       (cond
+                         ((and (fx>= mp 0) (fx= mp (fxshr pc 1)))
+                          (if (and (fx= (fxand pc 1) 1) (xs-match-fast? (scan1-cx q) m xs e -1))
+                            (scan-tidx q order tidx pc prev fe (cons e acc) (fx+ steps 2))
+                            (scan-tidx q order tidx pc prev fe acc (fx+ steps 2))))
+                         ((and (fx= cb0 1)
+                               (let ((pbp (car rest)))
+                                 (or (fx< mp 0) (not (fx= (m-kind m mp) 1))
+                                     (not (elem-pf? m mp (bp-ftag pbp) (bp-fbits pbp))))))
+                          (scan-tidx q order tidx (if (and (fx>= mp 0) (fx= (m-kind m mp) 1)) (fxshl mp 1) -2) prev fe acc (fx+ steps 2)))
+                         ((not (xs-match-fast? (scan1-cx q) m xs e -1))
+                          (scan-tidx q order tidx pc prev fe acc (fx+ steps 1)))
+                         (t (let* ((w (flat-chain-match (scan1-cx q) m rest (scan1-combs q) e (fx+ steps 1)))
+                                   (st (pk-steps w)) (ok (if (fx= (pk-code w) 0) 1 0))
+                                   (npc (if (and (fx>= mp 0) (fx= (m-kind m mp) 1)) (fxor (fxshl mp 1) ok) -2)))
+                              (cond ((fx> st (default-budget)) (values (cons -1 acc) st))
+                                    ((fx= ok 1) (scan-tidx q order tidx npc prev fe (cons e acc) st))
+                                    (t (scan-tidx q order tidx npc prev fe acc st))))))))
+                    ((not (xs-match-fast? (scan1-cx q) m xs e -1))
+                     (scan-tidx q order tidx pc prev fe acc (fx+ steps 1)))
                     (t (let* ((w (flat-chain-match (scan1-cx q) m rest (scan1-combs q) e (fx+ steps 1)))
                               (st (pk-steps w)))
                          (cond ((fx> st (default-budget)) (values (cons -1 acc) st))
@@ -1509,7 +1555,7 @@
 
   ;; True when xs contains an #id selector.
   (def- xs-has-id? ((xs (list BS))) -> bool
-    (and (not (null xs)) (or (match (car xs) ((BId _ _ _ _) t) (_ nil)) (xs-has-id? (cdr xs)))))
+    (and (not (null xs)) (or (match (car xs) ((BId _ _ _ _ _) t) (_ nil)) (xs-has-id? (cdr xs)))))
 
   ;; Drops the first k elements from a list.
   (def- (drop-n a) ((xs (list a)) (k i64)) -> (list a)

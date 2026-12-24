@@ -198,19 +198,12 @@
   (def browser-os-boot ((boot-id i64) (entropy-seed str)) -> (res/Result BrowserOsState str) (boot-with boot-id entropy-seed (browser-os-manifest)))
   ;; Unsigned bytewise string order (the canonical map-keys order for string keys, shorter prefix first).
   (def- cid-lt? ((a str) (b str) (i i64) (na i64) (nb i64)) -> bool
-    (cond
-      ((fx>= i nb) nil)
-      ((fx>= i na) t)
-      ((fx= (lim/lim-b-at a i) (lim/lim-b-at b i)) (cid-lt? a b (fx+ i 1) na nb))
-      (t (fx< (lim/lim-b-at a i) (lim/lim-b-at b i)))))
-  ;; True when capability record c is live for dom's current generation, targets obj-id, and grants req-r.
+    (cond ((fx>= i nb) nil) ((fx>= i na) t) ((fx= (byte a i) (byte b i)) (cid-lt? a b (fx+ i 1) na nb)) (t (fx< (byte a i) (byte b i)))))
+  ;; True when capability record c is live for dom's current generation, targets obj-id, and grants req-r ("obj" checked first).
   (def- cap-matches? ((c any) (dom str) (dom-gen i64) (obj-id str) (req-r i64)) -> bool
-    (and (mapp c)
-      (eq (get-or c "active" nil) t)
-      (not (eq (get-or c "slot_retired" nil) t))
-      (equal (get-or c "owner" nil) dom)
+    (and (mapp c) (equal (get-or c "obj" nil) obj-id) (equal (get-or c "owner" nil) dom)
+      (eq (get-or c "active" nil) t) (not (eq (get-or c "slot_retired" nil) t))
       (let ((og (get-or c "owner_gen" -1))) (and (fixnump og) (fx= og dom-gen)))
-      (equal (get-or c "obj" nil) obj-id)
       (let ((rt (get-or c "rights" 0))) (and (fixnump rt) (not (fx= (fxand rt req-r) 0))))))
   ;; Smallest matching live current-generation capability ID in canonical map-keys order; "" when none matches.
   (def- find-cap-slot ((kst (map str any)) (dom str) (obj-id str) (req-r i64)) -> str
@@ -459,31 +452,27 @@
           (if (not (at tr 1))
             (res/Err (str (at tr 2)))
             (res/Ok (with-kst bs (at tr 0))))))))
-  ;; Fold step of find-drain-slots: offer capability cid to every (doms[i], gens[i], objs[i]) lookup it matches,
-  ;; keeping the canonical-order smallest cid per lookup (best[i] is "" while nothing matched).
-  (def- offer-drain-cap ((best (vec str)) (cid str) (c (map str any)) (doms (vec str)) (gens (vec i64))
-                         (objs (vec str)) (i i64)) -> (vec str)
-    (if (fx>= i (len doms))
-      best
-      (let ((b (at best i)))
-        (offer-drain-cap
-          (if (and (cap-matches? c (at doms i) (at gens i) (at objs i) 16)
-                   (or (fx= (len b) 0) (cid-lt? cid b 0 (len cid) (len b))))
-            (put best i cid)
-            best)
-          cid c doms gens objs (fx+ i 1)))))
-  ;; One map-fold pass answering find-cap-slot (rights bit 16) for all DRAIN_SLOT lookups at once:
-  ;; element i equals (find-cap-slot kst doms[i] objs[i] 16).
-  (def- find-drain-slots ((kst (map str any)) (doms (vec str)) (objs (vec str))) -> (vec str)
-    (let ((gens (vec (y/principal-gen (r/ref-principal-of kst (at doms 0)))
-                     (y/principal-gen (r/ref-principal-of kst (at doms 1)))
-                     (y/principal-gen (r/ref-principal-of kst (at doms 2)))
-                     (y/principal-gen (r/ref-principal-of kst (at doms 3)))
-                     (y/principal-gen (r/ref-principal-of kst (at doms 4))))))
+  ;; One map-fold pass answering find-cap-slot (rights bit 16) for all 5 DRAIN_SLOT lookups:
+  ;; filters by "obj" once per cap (rejecting ~97% in 1 map lookup) and dispatches "owner" in O(1).
+  (def- find-drain-slots ((kst (map str any)) (csvc str) (ccomp str) (has-svc bool) (has-comp bool)) -> (vec str)
+    (let ((g0 (y/principal-gen (r/ref-principal-of kst "chrome"))) (g1 (y/principal-gen (r/ref-principal-of kst "net")))
+          (g2 (y/principal-gen (r/ref-principal-of kst "storage"))) (g3 (y/principal-gen (r/ref-principal-of kst "decode")))
+          (g4 (y/principal-gen (r/ref-principal-of kst "compositor"))))
       (map-fold (lambda ((best (vec str)) (cid any) (c any)) -> (vec str)
-                  (if (and (stringp cid) (mapp c) (and (eq (get-or c "active" nil) t) (not (eq (get-or c "slot_retired" nil) t))))
-                    (offer-drain-cap best cid c doms gens objs 0)
-                    best))
+                  (if (not (and (stringp cid) (mapp c))) best
+                    (let* ((obj (get-or c "obj" nil)) (is-svc (and has-svc (equal obj csvc)))
+                           (is-comp (and (not is-svc) has-comp (equal obj ccomp))))
+                      (if (not (or is-svc is-comp)) best
+                        (let* ((own (get-or c "owner" nil))
+                               (idx (cond (is-comp (if (equal own "compositor") 4 -1)) ((equal own "chrome") 0)
+                                          ((equal own "net") 1) ((equal own "storage") 2) ((equal own "decode") 3) (t -1))))
+                          (if (fx< idx 0) best
+                            (let ((want-g (case idx ((0) g0) ((1) g1) ((2) g2) ((3) g3) (else g4)))
+                                  (og (get-or c "owner_gen" -1)) (rt (get-or c "rights" 0)))
+                              (if (and (eq (get-or c "active" nil) t) (not (eq (get-or c "slot_retired" nil) t))
+                                       (fixnump og) (fx= og want-g) (fixnump rt) (not (fx= (fxand rt 16) 0))
+                                       (let ((b (at best idx))) (or (fx= (len b) 0) (cid-lt? cid b 0 (len cid) (len b)))))
+                                (put best idx cid) best))))))))
                 (vec "" "" "" "" "") (get kst "caps"))))
   ;; Drain all pending frames addressed to `svc-dom` on `chan-obj`, releasing every frame immediately.
   ;; `slot` is precomputed by the caller; reuses `slot` whenever `"caps"` map identity is unchanged,
@@ -534,8 +523,7 @@
                (has-comp (chan-has-queued? qs ccomp)))
           (if (not (or has-svc has-comp))
             k0
-            (let* ((slots (find-drain-slots k0 (vec "chrome" "net" "storage" "decode" "compositor")
-                                            (vec csvc csvc csvc csvc ccomp)))
+            (let* ((slots (find-drain-slots k0 csvc ccomp has-svc has-comp))
                    (k1 (if has-svc (drain-chan-slot k0 "chrome" csvc 65 (at slots 0)) k0))
                    (k2 (if has-svc (drain-next k0 k1 slots 1 "net" csvc) k1))
                    (k3 (if has-svc (drain-next k0 k2 slots 2 "storage" csvc) k2))

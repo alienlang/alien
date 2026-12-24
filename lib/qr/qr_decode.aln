@@ -54,10 +54,16 @@
           (or (fx< (i64-popcnt (fxxor expected (metadata m n inv rot 0 17 t 0))) 4)
               (fx< (i64-popcnt (fxxor expected (metadata m n inv rot 1 17 t 0))) 4)))))
 
-  ;; Strided zero-multiply byte copy from interleaved wire stream s[slot + k*step] into !strbuf.
+  ;; Strided 4x-unrolled zero-multiply byte gather from s[slot + k*step] into !strbuf using packed u32 pushes.
   (def- gather-stride ((out !strbuf) (s str) (slot i64) (step i64) (i i64) (end i64)) -> !strbuf
-    (if (fx>= i end) out
-      (gather-stride (strbuf-push-byte! out (byte s slot)) s (fx+ slot step) step (fx+ i 1) end)))
+    (cond
+      ((fx<= (fx+ i 4) end)
+       (let* ((s1 (fx+ slot step)) (s2 (fx+ s1 step)) (s3 (fx+ s2 step))
+              (w (fxor (fxor (byte s slot) (fxshl (byte s s1) 8))
+                       (fxor (fxshl (byte s s2) 16) (fxshl (byte s s3) 24)))))
+         (gather-stride (strbuf-push-u32! out w) s (fx+ s3 step) step (fx+ i 4) end)))
+      ((fx>= i end) out)
+      (t (gather-stride (strbuf-push-byte! out (byte s slot)) s (fx+ slot step) step (fx+ i 1) end))))
 
   ;; Gathers one complete systematic block directly into a zero-copy !strbuf (no u8-vec + bytes-from-tvec double alloc).
   (def- gather ((lay q/QrLayout) (s str) (b i64) (d i64) (n i64)) -> str

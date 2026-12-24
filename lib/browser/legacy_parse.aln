@@ -152,26 +152,27 @@
       -> (res/Result WalkAcc str)
     (walk-h5-iter doc kids depth lims forg empty-m (make-walkacc nil 0 (vec-make 4 nil) "") nil))
   ;; --- Perf Wave 10: Fast-Path Well-Formed HTML5 Direct Parser (100% AST-exact; instant fallback to WHATWG html5 on any edge case) ---
+  (def- fp-se? ((a str) (b str)) -> bool (equal a b))
   (def- fp-skip-ws ((s str) (i i64) (n i64)) -> i64
     (if (fx< i n)
-      (let ((b (lim/lim-b-at s i)))
+      (let ((b (byte s i)))
         (if (or (fx= b 32) (fx= b 10) (fx= b 9) (fx= b 12)) (fp-skip-ws s (fx+ i 1) n) i))
       i))
   (def- fp-tag-end ((s str) (i i64) (n i64)) -> i64
     (if (fx>= i n) n
-      (let ((b (lim/lim-b-at s i)))
+      (let ((b (byte s i)))
         (if (or (and (fx>= b 97) (fx<= b 122)) (and (fx>= b 48) (fx<= b 57)))
           (fp-tag-end s (fx+ i 1) n) i))))
   (def- fp-attr-end ((s str) (i i64) (n i64)) -> i64
     (if (fx>= i n) n
-      (let ((b (lim/lim-b-at s i)))
+      (let ((b (byte s i)))
         (if (or (and (fx>= b 97) (fx<= b 122)) (and (fx>= b 48) (fx<= b 57)) (fx= b 45))
           (fp-attr-end s (fx+ i 1) n) i))))
   ;; Zero-alloc ASCII case-insensitive match of s[i..i+plen) against lowercase ASCII literal pat.
   (def- fp-ci-eq-at? ((s str) (i i64) (pat str) (k i64) (plen i64)) -> bool
     (cond
       ((fx>= k plen) t)
-      ((let ((b (lim/lim-b-at s (fx+ i k))) (p (lim/lim-b-at pat k)))
+      ((let ((b (byte s (fx+ i k))) (p (byte pat k)))
          (or (fx= b p) (and (fx>= p 97) (fx<= p 122) (fx= (fxor b 32) p))))
        (fp-ci-eq-at? s i pat (fx+ k 1) plen))
       (t nil)))
@@ -181,33 +182,33 @@
       (cond
         ((or (fx= tn 0) (fx> tn 7)) nil)
         ((and (fx= tn 3) (equal tg "div")) t)
-        ((and (fx= tn 1) (fx= (lim/lim-b-at tg 0) 112)) t)
-        ((and (fx= tn 2) (fx= (lim/lim-b-at tg 0) 104) (fx>= (lim/lim-b-at tg 1) 49) (fx<= (lim/lim-b-at tg 1) 54)) t)
+        ((and (fx= tn 1) (fx= (byte tg 0) 112)) t)
+        ((and (fx= tn 2) (fx= (byte tg 0) 104) (fx>= (byte tg 1) 49) (fx<= (byte tg 1) 54)) t)
         ((and (fx= tn 4) (equal tg "span")) t)
         (t (lim/tbl-has? ";html;head;body;title;style;div;span;p;section;article;header;footer;nav;main;aside;h1;h2;h3;h4;h5;h6;ul;ol;li;a;strong;em;code;small;br;hr;img;" tg)))))
   (def- fp-void-tag? ((tg str)) -> bool
-    (let ((b0 (lim/lim-b-at tg 0)))
+    (let ((b0 (byte tg 0)))
       (or (and (fx= b0 98) (equal tg "br"))
           (and (fx= b0 104) (equal tg "hr"))
           (and (fx= b0 105) (equal tg "img")))))
   (def- fp-trim-r ((s str) (i i64) (lo i64)) -> i64
-    (if (and (fx> i lo) (_cu/ws?-2 (lim/lim-b-at s (fx- i 1)))) (fp-trim-r s (fx- i 1) lo) i))
+    (if (and (fx> i lo) (_cu/ws?-2 (byte s (fx- i 1)))) (fp-trim-r s (fx- i 1) lo) i))
   ;; True when ASCII byte b may start a plain CSS identifier (a-z, A-Z, _).
   (def- fp-css-id-start? ((b i64)) -> bool
     (or (and (fx>= b 97) (fx<= b 122)) (and (fx>= b 65) (fx<= b 90)) (fx= b 95)))
   ;; True when every byte in s[i, end) is a plain ASCII CSS identifier continuation character.
   (def- fp-css-id-ok? ((s str) (i i64) (end i64)) -> bool
     (if (fx>= i end) t
-      (let ((b (lim/lim-b-at s i)))
+      (let ((b (byte s i)))
         (if (or (fp-css-id-start? b) (and (fx>= b 48) (fx<= b 57)) (fx= b 45))
           (fp-css-id-ok? s (fx+ i 1) end) nil))))
   ;; True when s[i, end) is a valid plain ASCII CSS identifier per CSS Syntax 4.3.10.
   (def- fp-css-ident-ok? ((s str) (i i64) (end i64)) -> bool
     (and (fx< i end)
-         (let ((b0 (lim/lim-b-at s i)))
+         (let ((b0 (byte s i)))
            (if (fx= b0 45)
              (and (fx< (fx+ i 1) end)
-                  (let ((b1 (lim/lim-b-at s (fx+ i 1))))
+                  (let ((b1 (byte s (fx+ i 1))))
                     (and (or (fp-css-id-start? b1) (fx= b1 45)) (fp-css-id-ok? s (fx+ i 2) end))))
              (and (fp-css-id-start? b0) (fp-css-id-ok? s (fx+ i 1) end))))))
   ;; Exact single-atom selector grammar matching `rules-simple-only?` (CSS Syntax 4.3.10 ASCII idents; rejects comments/nesting).
@@ -216,21 +217,21 @@
            (b (fp-trim-r s end a)))
       (cond
         ((fx>= a b) nil)
-        ((and (fx= (fx- b a) 1) (fx= (lim/lim-b-at s a) 42)) t)
+        ((and (fx= (fx- b a) 1) (fx= (byte s a) 42)) t)
         (t
-         (let ((st (if (or (fx= (lim/lim-b-at s a) 46) (fx= (lim/lim-b-at s a) 35)) (fx+ a 1) a)))
+         (let ((st (if (or (fx= (byte s a) 46) (fx= (byte s a) 35)) (fx+ a 1) a)))
            (fp-css-ident-ok? s st b))))))
   ;; True iff stylesheet css[i, n) contains only flat simple-atom rules (bails on CSS comments `/*` or nested `{`).
   (def- fp-css-simple-only? ((css str) (i i64) (n i64) (in-blk bool) (q i64) (sel-st i64)) -> bool
     (if (fx>= i n)
       (and (not in-blk) (fx= q 0) (fx>= (fp-skip-ws css sel-st n) n))
-      (let ((b (lim/lim-b-at css i)))
+      (let ((b (byte css i)))
         (cond
           ((not (fx= q 0))
            (if (and (fx= b 92) (fx< (fx+ i 1) n))
              (fp-css-simple-only? css (fx+ i 2) n t q sel-st)
              (fp-css-simple-only? css (fx+ i 1) n t (if (fx= b q) 0 q) sel-st)))
-          ((and (fx= b 47) (fx< (fx+ i 1) n) (fx= (lim/lim-b-at css (fx+ i 1)) 42)) nil)
+          ((and (fx= b 47) (fx< (fx+ i 1) n) (fx= (byte css (fx+ i 1)) 42)) nil)
           (in-blk
            (cond
              ((fx= b 123) nil)
@@ -251,16 +252,16 @@
     (let ((i (fp-skip-ws s i0 n)))
       (cond
         ((fx>= i n) (values nil i ext))
-        ((fx= (lim/lim-b-at s i) 62) (values acc (fx+ i 1) ext))
+        ((fx= (byte s i) 62) (values acc (fx+ i 1) ext))
         (t
          (let ((ae (fp-attr-end s i n)))
-           (if (or (fx<= ae i) (fx>= (fx+ ae 2) n) (not (fx= (lim/lim-b-at s ae) 61)) (not (fx= (lim/lim-b-at s (fx+ ae 1)) 34)))
+           (if (or (fx<= ae i) (fx>= (fx+ ae 2) n) (not (fx= (byte s ae) 61)) (not (fx= (byte s (fx+ ae 1)) 34)))
              (values nil i ext)
-             (let* ((aname (sub s i ae)) (vs (fx+ ae 2)) (ve (fp-find-char s vs n 34)))
+             (let* ((aname (sub s i ae)) (vs (fx+ ae 2)) (ve (fp-find-char s vs n 34)) (ab0 (byte aname 0)))
                (if (or (fx< ve 0) (fx>= (fp-find-char s vs ve 38) 0) (has acc aname)
-                       (and (fx= (lim/lim-b-at aname 0) 112) (equal aname "ping"))
-                       (and (fx>= (len aname) 2) (fx= (lim/lim-b-at aname 0) 111) (fx= (lim/lim-b-at aname 1) 110))
-                       (and (not (and (fx= (lim/lim-b-at aname 0) 115) (equal aname "style")))
+                       (and (fx= ab0 112) (equal aname "ping"))
+                       (and (fx>= (len aname) 2) (fx= ab0 111) (fx= (byte aname 1) 110))
+                       (and (not (and (fx= ab0 115) (equal aname "style")))
                             (fx>= (fp-find-char s vs ve 58) 0)))
                  (values nil i ext)
                  (let ((val (sub s vs ve)))
@@ -276,20 +277,20 @@
              (amp (fp-find-char s i lt 38)))
         (if (fx>= amp 0) -1 lt))))
   (def- fp-heading? ((tg str)) -> bool
-    (and (fx= (len tg) 2) (fx= (lim/lim-b-at tg 0) 104) (fx>= (lim/lim-b-at tg 1) 49) (fx<= (lim/lim-b-at tg 1) 54)))
-  ;; Out-of-line ancestor conflict check for `fp-parse-iter` (uses monomorphic `lim/lim-se?` for compact Wasm32).
+    (and (fx= (len tg) 2) (fx= (byte tg 0) 104) (fx>= (byte tg 1) 49) (fx<= (byte tg 1) 54)))
+  ;; Fast ancestor conflict check for `fp-parse-iter` (byte-guarded to skip head/html compares on common body tags).
   (def- fp-anc-conflict? ((tg str) (tb0 i64) (parent-tag str) (anc i64)) -> bool
     (let ((pt-len (len parent-tag)))
-      (or (and (fx= tb0 104) (lim/lim-se? tg "html") (not (fx= pt-len 0)))
-          (and (or (and (fx= tb0 104) (lim/lim-se? tg "head")) (and (fx= tb0 98) (lim/lim-se? tg "body")))
-               (not (lim/lim-se? parent-tag "html")))
-          (and (fx= pt-len 4) (lim/lim-se? parent-tag "head")
-               (not (or (lim/lim-se? tg "title") (lim/lim-se? tg "style"))))
+      (or (and (fx= tb0 104) (fp-se? tg "html") (not (fx= pt-len 0)))
+          (and (or (and (fx= tb0 104) (fp-se? tg "head")) (and (fx= tb0 98) (fp-se? tg "body")))
+               (not (fp-se? parent-tag "html")))
+          (and (fx= pt-len 4) (fx= (byte parent-tag 0) 104) (fp-se? parent-tag "head")
+               (not (or (fp-se? tg "title") (fp-se? tg "style"))))
           (and (not (fx= anc 0))
-               (or (and (not (fx= (fxand anc 1) 0)) (lim/lim-se? tg "a"))
+               (or (and (not (fx= (fxand anc 1) 0)) (fp-se? tg "a"))
                    (and (not (fx= (fxand anc 2) 0))
                         (lim/tbl-has? ";p;div;section;article;header;footer;nav;main;aside;h1;h2;h3;h4;h5;h6;ul;ol;li;hr;" tg))
-                   (and (not (fx= (fxand anc 4) 0)) (lim/lim-se? tg "li"))
+                   (and (not (fx= (fxand anc 4) 0)) (fp-se? tg "li"))
                    (and (not (fx= (fxand anc 8) 0)) (fp-heading? tg)))))))
   ;; Ancestor bitmask update for tag `tg` (`bit0=a, bit1=p, bit2=li, bit3=h1..h6`).
   (def- fp-anc-bit ((tg str) (tb0 i64)) -> i64
@@ -316,17 +317,17 @@
       ((or (fx> depth max-d) (fx> cnt max-n)) (fp-fail))
       ((fx>= i n)
        (if (and (null frames) (fx= (len parent-tag) 0)) (make-fpres t i (reverse nodes) cnt styles title ext) (fp-fail)))
-      ((not (fx= (lim/lim-b-at s i) 60))
+      ((not (fx= (byte s i) 60))
        (let ((te (fp-text-end s i n)))
-         (if (or (fx< te 0) (and (fx= (len parent-tag) 4) (fx= (lim/lim-b-at parent-tag 0) 104)
+         (if (or (fx< te 0) (and (fx= (len parent-tag) 4) (fx= (byte parent-tag 0) 104)
                                  (or (equal parent-tag "html") (equal parent-tag "head"))))
            (fp-fail)
            (let ((nid1 (fx+ cnt 1)))
              (fp-parse-iter s te n parent-tag anc depth max-d max-n empty-m
                (cons (make-legacynode "#text" empty-m (sub s i te) nil nid1) nodes) nid1 styles title ext frames)))))
-      ((and (fx< (fx+ i 1) n) (fx= (lim/lim-b-at s (fx+ i 1)) 47))
+      ((and (fx< (fx+ i 1) n) (fx= (byte s (fx+ i 1)) 47))
        (let* ((cs (fx+ i 2)) (te (fp-tag-end s cs n)))
-         (if (and (fx< te n) (fx= (lim/lim-b-at s te) 62) (fx= (fx- te cs) (len parent-tag)) (string-eq-at s cs parent-tag))
+         (if (and (fx< te n) (fx= (byte s te) 62) (fx= (fx- te cs) (len parent-tag)) (string-eq-at s cs parent-tag))
            (if (null frames)
              (make-fpres t (fx+ te 1) (reverse nodes) cnt styles title ext)
              (let* ((fr (car frames))
@@ -334,15 +335,15 @@
                (fp-parse-iter s (fx+ te 1) n (fpframe-parent-tag fr) (fpframe-parent-anc fr) (fx- depth 1)
                  max-d max-n empty-m (cons built (fpframe-parent-nodes fr)) cnt styles title ext (cdr frames))))
            (fp-fail))))
-      ((and (fx< (fx+ i 1) n) (fx= (lim/lim-b-at s (fx+ i 1)) 33)) (fp-fail))
+      ((and (fx< (fx+ i 1) n) (fx= (byte s (fx+ i 1)) 33)) (fp-fail))
       (t
        (let* ((te (fp-tag-end s (fx+ i 1) n))
               (tg (sub s (fx+ i 1) te))
-              (tb0 (if (fx> (len tg) 0) (lim/lim-b-at tg 0) 0)))
+              (tb0 (if (fx> (len tg) 0) (byte tg 0) 0)))
          (if (or (not (fp-safe-fast-tag? tg)) (fx>= te n) (fp-anc-conflict? tg tb0 parent-tag anc))
            (fp-fail)
            (bind (attrs after-gt ext1)
-             (if (fx= (lim/lim-b-at s te) 62) (values empty-m (fx+ te 1) ext) (fp-attrs-go s te n empty-m ext))
+             (if (fx= (byte s te) 62) (values empty-m (fx+ te 1) ext) (fp-attrs-go s te n empty-m ext))
              (let ((nid1 (fx+ cnt 1)))
                (cond
                  ((null attrs) (fp-fail))

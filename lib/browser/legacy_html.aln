@@ -50,9 +50,9 @@
     (lp/legacy-parse-html-forgiving raw0 limits))
   (def legacy-decode-entities ((s str)) -> str (lp/legacy-decode-entities s))
 
-  (def- fp-skip-ws ((s str) (i i64) (n i64)) -> i64 (if (and (fx< i n) (_cu/ws?-2 (lim/lim-b-at s i))) (fp-skip-ws s (fx+ i 1) n) i))
-  (def- skip-ws ((s str) (i i64) (n i64)) -> i64 (if (and (fx< i n) (_cu/ws? (lim/lim-b-at s i))) (skip-ws s (fx+ i 1) n) i))
-  (def- trim-r ((s str) (i i64)) -> i64 (if (and (fx> i 0) (_cu/ws? (lim/lim-b-at s (fx- i 1)))) (trim-r s (fx- i 1)) i))
+  (def- fp-skip-ws ((s str) (i i64) (n i64)) -> i64 (if (and (fx< i n) (_cu/ws?-2 (byte s i))) (fp-skip-ws s (fx+ i 1) n) i))
+  (def- skip-ws ((s str) (i i64) (n i64)) -> i64 (if (and (fx< i n) (_cu/ws? (byte s i))) (skip-ws s (fx+ i 1) n) i))
+  (def- trim-r ((s str) (i i64)) -> i64 (if (and (fx> i 0) (_cu/ws? (byte s (fx- i 1)))) (trim-r s (fx- i 1)) i))
   (def- trim-ascii ((s str)) -> str
     (let* ((n (len s))
            (a (skip-ws s 0 n))
@@ -242,17 +242,17 @@
   ;; True when every byte in s[i, n) is a plain ASCII CSS identifier continuation character.
   (def- single-atom-sel? ((s str) (i i64) (n i64)) -> bool
     (if (fx>= i n) t
-      (let ((b (lim/lim-b-at s i)))
+      (let ((b (byte s i)))
         (if (or (ascii-id-start? b) (and (fx>= b 48) (fx<= b 57)) (fx= b 45))
           (single-atom-sel? s (fx+ i 1) n) nil))))
 
   ;; True when s[i, n) is a valid CSS Syntax 4.3.10 ASCII identifier (rejects leading digits and lone/digit-followed `-`).
   (def- simple-ident? ((s str) (i i64) (n i64)) -> bool
     (and (fx< i n)
-         (let ((b0 (lim/lim-b-at s i)))
+         (let ((b0 (byte s i)))
            (if (fx= b0 45)
              (and (fx< (fx+ i 1) n)
-                  (let ((b1 (lim/lim-b-at s (fx+ i 1))))
+                  (let ((b1 (byte s (fx+ i 1))))
                     (and (or (ascii-id-start? b1) (fx= b1 45)) (single-atom-sel? s (fx+ i 2) n))))
              (and (ascii-id-start? b0) (single-atom-sel? s (fx+ i 1) n))))))
 
@@ -265,19 +265,19 @@
     (if (null rs) t
       (let* ((sel (css/cssrule-selector (car rs))) (n (len sel)))
         (if (and (fx> n 0)
-                 (or (and (fx= n 1) (fx= (lim/lim-b-at sel 0) 42))
-                     (and (not quirks?) (fx> n 1) (or (fx= (lim/lim-b-at sel 0) 46) (fx= (lim/lim-b-at sel 0) 35)) (simple-ident? sel 1 n))
+                 (or (and (fx= n 1) (fx= (byte sel 0) 42))
+                     (and (not quirks?) (fx> n 1) (or (fx= (byte sel 0) 46) (fx= (byte sel 0) 35)) (simple-ident? sel 1 n))
                      (simple-ident? sel 0 n)))
           (rules-simple-only? (cdr rs) quirks?) nil))))
 
   (def- fp-ws-end ((s str) (i i64) (n i64)) -> i64
-    (if (and (fx< i n) (not (_cu/ws?-2 (lim/lim-b-at s i)))) (fp-ws-end s (fx+ i 1) n) i))
+    (if (and (fx< i n) (not (_cu/ws?-2 (byte s i)))) (fp-ws-end s (fx+ i 1) n) i))
 
   ;; Zero-alloc byte-range equality of a[ia..ia+k) and b[ib..ib+k).
   (def- slice-eq? ((a str) (ia i64) (b str) (ib i64) (k i64)) -> bool
     (cond
       ((fx<= k 0) t)
-      ((fx= (lim/lim-b-at a ia) (lim/lim-b-at b ib)) (slice-eq? a (fx+ ia 1) b (fx+ ib 1) (fx- k 1)))
+      ((fx= (byte a ia) (byte b ib)) (slice-eq? a (fx+ ia 1) b (fx+ ib 1) (fx- k 1)))
       (t nil)))
 
   ;; Zero-alloc check whether whitespace-separated class list `cl` contains `sel[1..wn+1)`.
@@ -292,11 +292,11 @@
     (let ((n (len sel)))
       (cond
         ((fx= n 0) nil)
-        ((and (fx= n 1) (fx= (lim/lim-b-at sel 0) 42)) t)
-        ((fx= (lim/lim-b-at sel 0) 46)
+        ((and (fx= n 1) (fx= (byte sel 0) 42)) t)
+        ((fx= (byte sel 0) 46)
          (let ((cl (at-g attrs "class")))
            (and (fx> (len cl) 0) (has-cls-word-at? cl sel 0 (len cl) (fx- n 1)))))
-        ((fx= (lim/lim-b-at sel 0) 35)
+        ((fx= (byte sel 0) 35)
          (let ((idv (at-g attrs "id")))
            (and (fx= (len idv) (fx- n 1)) (string-eq-at sel 1 idv))))
         (html-ns? (equal tg (fast-downcase sel)))
@@ -428,27 +428,30 @@
                     (res/Ok (LwrLeaf (ast/make-amlnode kd 0 sid (ast/SENTINEL-ACTION-NONE) txt 0 0 nil nil) tab1))
                     (res/Ok (LwrPush (make-lwrframe kd sid txt cs nil) tab1))))))))))))
 
-  ;; Single-branch self-tail-recursive HTML->AML lowering loop (O(1) stack on Wasm32 --wasm-no-tail-call).
-  (def- lower-styled-loop ((cur (? ast/AmlNode)) (stk (list LwrFrame))
+  ;; Single-branch self-tail-recursive HTML->AML lowering loop keeping top rem/acc in registers (zero per-sibling LwrFrame alloc + inline #text!).
+  (def- lower-styled-loop ((stk (list LwrFrame)) (rem (list LegacyNode)) (acc (list ast/AmlNode))
                            (sheet css/CssSheet) (cidx (map str (list css/CompiledRule)))
                            (simple? bool) (hdoc (? h5/HtmlDoc)) (lims lim/BrowserLimits) (tab StyleTab))
       -> (res/Result (pair (? ast/AmlNode) StyleTab) str)
-    (if (null stk)
-      (res/Ok (cons cur tab))
-      (let* ((fr (car stk))
-             (acc1 (if (null cur) (lwrframe-acc fr) (cons cur (lwrframe-acc fr))))
-             (rem (lwrframe-rem fr)))
-        (if (null rem)
-          (let ((done (ast/make-amlnode (lwrframe-kind fr) 0 (lwrframe-sid fr) (ast/SENTINEL-ACTION-NONE)
-                        (lwrframe-txt fr) 0 0 nil (reverse acc1))))
-            (lower-styled-loop done (cdr stk) sheet cidx simple? hdoc lims tab))
-          (let ((fr1 (make-lwrframe (lwrframe-kind fr) (lwrframe-sid fr) (lwrframe-txt fr) (cdr rem) acc1)))
-            (match (lower-node-head (car rem) sheet cidx simple? hdoc lims tab)
-              ((res/Err e) (res/Err e))
-              ((res/Ok stp)
-               (match stp
-                 ((LwrLeaf n0 t1) (lower-styled-loop n0 (cons fr1 (cdr stk)) sheet cidx simple? hdoc lims t1))
-                 ((LwrPush nfr t1) (lower-styled-loop nil (cons nfr (cons fr1 (cdr stk))) sheet cidx simple? hdoc lims t1))))))))))
+    (if (null rem)
+      (if (null stk) (res/Ok (cons (if (null acc) nil (car acc)) tab))
+        (let* ((fr (car stk)) (rst (cdr stk))
+               (done (ast/make-amlnode (lwrframe-kind fr) 0 (lwrframe-sid fr) 65535 (lwrframe-txt fr) 0 0 nil (reverse acc))))
+          (if (null rst) (res/Ok (cons done tab))
+            (let ((pfr (car rst))) (lower-styled-loop rst (lwrframe-rem pfr) (cons done (lwrframe-acc pfr)) sheet cidx simple? hdoc lims tab)))))
+      (let* ((nd (car rem)) (rem1 (cdr rem)) (tg (legacynode-tag nd)))
+        (if (and (fx= (len tg) 5) (fx= (byte tg 0) 35) (equal tg "#text"))
+          (lower-styled-loop stk rem1 (cons (sr-nd 34 (legacynode-text nd) nil) acc) sheet cidx simple? hdoc lims tab)
+          (match (lower-node-head nd sheet cidx simple? hdoc lims tab)
+            ((res/Err e) (res/Err e))
+            ((res/Ok stp)
+             (match stp
+               ((LwrLeaf n0 t1) (lower-styled-loop stk rem1 (if (null n0) acc (cons n0 acc)) sheet cidx simple? hdoc lims t1))
+               ((LwrPush nfr t1)
+                (let ((p (car stk)))
+                  (lower-styled-loop
+                    (cons nfr (cons (make-lwrframe (lwrframe-kind p) (lwrframe-sid p) (lwrframe-txt p) rem1 acc) (cdr stk)))
+                    (lwrframe-rem nfr) nil sheet cidx simple? hdoc lims t1))))))))))
 
   ;; Lower LegacyDoc + concatenated CSS rules into unified AmlDoc ready for layout.aln + paint.aln.
   (def legacy-lower-to-aml-doc ((ldoc LegacyDoc) (vw-px i64) (dark bool) (limits lim/BrowserLimits))
@@ -470,8 +473,9 @@
                 (d0 (ast/default-computed-style))
                 (tab0 (make-styletab (list d0) 1 (map (style-key d0) 0) (map) (map) tix
                         (w16/make-mres nil (fx* (lim/browserlimits-max-selector-work lims) 1000) sc0)))
-                (root-fr (make-lwrframe (ast/NK-PAGE) 0 "" (legacynode-children (legacydoc-root ldoc)) nil)))
-           (match (lower-styled-loop nil (list root-fr) sheet cidx simple? hdoc lims tab0)
+                (root-kids (legacynode-children (legacydoc-root ldoc)))
+                (root-fr (make-lwrframe (ast/NK-PAGE) 0 "" nil nil)))
+           (match (lower-styled-loop (list root-fr) root-kids nil sheet cidx simple? hdoc lims tab0)
              ((res/Err e) (res/Err e))
              ((res/Ok cr)
               (let* ((r0 (car cr))
@@ -493,7 +497,7 @@
   (def- form-url-enc-into! ((s str) (i i64) (n i64) (sb !strbuf)) -> !strbuf
     (if (or (fx>= i n) (fx> (strbuf-len sb) 65536))
       sb
-      (let ((b (lim/lim-b-at s i)))
+      (let ((b (byte s i)))
         (cond
           ((or (and (fx>= b 48) (fx<= b 57))
                (and (fx>= b 65) (fx<= b 90))
