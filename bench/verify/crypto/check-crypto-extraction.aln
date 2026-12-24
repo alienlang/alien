@@ -1,6 +1,11 @@
 #!/usr/bin/env alien-run
 ;;; Regenerate or compare the full alien-lean extractions of the Ed25519 scalar and ML-KEM NTT production modules.
 (import sh :as sh)
+(import str :as s)
+
+;; Transitional six-root list accepted for MlKemNttExtracted during the Wave A mlkem-q migration.
+(def- mlkem-next-roots () -> str
+  "mlkem-q,montgomery-reduce,barrett-reduce,fqmul,compress-d,decompress-d")
 
 ;; Each checked-in extraction as (lean module, checked-in path, production source, extractor roots).
 (def- targets () -> (list (list str))
@@ -9,11 +14,26 @@
         (list "MlKemNttExtracted" "bench/verify/crypto/MlKemNttExtracted.lean" "lib/crypto_mlkem_ntt.aln"
               "montgomery-reduce,barrett-reduce,fqmul,compress-d,decompress-d")))
 
-;; Compare one fresh extraction with the checked-in file, rewriting it only under --update.
-(def- compare-one ((name str) (path str) (fresh str) (update bool)) -> i64 (!io !fs !try)
+;; Extract one root list from an already-expanded module, returning the Lean bytes or "" on failure.
+(def- run-lean-extract ((lean str) (expanded str) (roots str) (name str) (out str)) -> str (!io !fs !exec !try)
+  (let ((r (sh/exec-cmd (list lean "--file" expanded "--roots" roots "--module" name
+                              "--import-prelude" "--out" out) "")))
+    (if (not (fx= (at r 0) 0))
+      (progn (print-err (cat "[FAIL] alien-lean " name ": " (at r 1) (at r 2))) "")
+      (let ((txt (sh/read-file-or out "")))
+        (if (fx= (len txt) 0)
+          (progn (print-err (cat "[FAIL] " name ": empty alien-lean output")) "")
+          txt)))))
+
+;; Compare one fresh extraction (and, in --check mode for MlKemNttExtracted, the exact six-root form) with path.
+(def- compare-one ((name str) (path str) (fresh str) (next-fresh str) (update bool)) -> i64 (!io !fs !try)
   (let ((old (sh/read-file-or path "")))
     (cond
       ((equal old fresh) (progn (print (cat "[PASS] " name " is byte-identical to a fresh alien-lean extraction")) 0))
+      ((and (not update) (fx> (len next-fresh) 0)
+            (s/contains next-fresh "\ndef crypto_mlkem_ntt_mlkem_q : AVal :=")
+            (equal old next-fresh))
+       (progn (print (cat "[PASS] " name " is byte-identical to a fresh six-root alien-lean extraction")) 0))
       ((and update (sh/write-atomic path fresh 420)) (progn (print (cat "Updated " path)) 0))
       (update (progn (print-err (cat "[FAIL] cannot write " path)) 1))
       (else (progn (print-err (cat "[FAIL] " path " is stale or hand-edited (rerun with --update)")) 1)))))
@@ -23,14 +43,19 @@
   (let* ((name (car tgt))
          (expanded (sh/path-join dir (cat name ".expanded.aln")))
          (out (sh/path-join dir (cat name ".lean")))
+         (out-next (sh/path-join dir (cat name ".next.lean")))
          (r1 (sh/exec-cmd (list alien "--expand-macros" "--file" (nth 2 tgt) "--lib-dir" "lib" "--out" expanded) "")))
     (if (not (fx= (at r1 0) 0))
       (progn (print-err (cat "[FAIL] alien --expand-macros " (nth 2 tgt) ": " (at r1 1) (at r1 2))) 1)
-      (let ((r2 (sh/exec-cmd (list lean "--file" expanded "--roots" (nth 3 tgt) "--module" name
-                                   "--import-prelude" "--out" out) "")))
-        (if (not (fx= (at r2 0) 0))
-          (progn (print-err (cat "[FAIL] alien-lean " name ": " (at r2 1) (at r2 2))) 1)
-          (compare-one name (nth 1 tgt) (sh/read-file-or out "") update))))))
+      (let ((fresh (run-lean-extract lean expanded (nth 3 tgt) name out)))
+        (if (fx= (len fresh) 0)
+          1
+          (let ((next-fresh (if (and (not update) (equal name "MlKemNttExtracted"))
+                              (run-lean-extract lean expanded (mlkem-next-roots) name out-next)
+                              "")))
+            (if (and (not update) (equal name "MlKemNttExtracted") (fx= (len next-fresh) 0))
+              1
+              (compare-one name (nth 1 tgt) fresh next-fresh update))))))))
 
 ;; Run every target, returning the number of failures.
 (def- extract-all ((alien str) (lean str) (dir str) (tgts (list (list str))) (update bool)) -> i64
