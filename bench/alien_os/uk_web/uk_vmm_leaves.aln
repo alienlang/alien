@@ -645,7 +645,7 @@
             (bytes "Usage: uk_vmm --kernel BIN|ELF [--entry-off N] --cpus V [--queues M] --tap NAME --ip A.B.C.D
   --mode poll|halt [--port N] [--busyloop-us N] [--pin C0,...] [--vhost-pin C0,...] [--mac-last N]
   [--calibrate 0|1] [--idle-ms N] [--offload 0|1] [--spin-us N] [--steer rr|hash] [--app-mode http|kv]
-  [--simd sse2|avx2|max] [--prefault 0|1]
+  [--simd sse2|avx2|max] [--prefault 0|1] [--inline-net 0|1]
 "))))
 
 ;; Little-endian u64 of the bytes s[off..off+8) (zero past the end of s): one key or enum word for exact compares.
@@ -659,7 +659,8 @@
 
 ;; Option id of CLI key k (exact match): one-shot 1 --kernel, 2 --tap, 3 --entry-off, 4 --cpus, 5 --queues, 6 --ip,
 ;; 7 --mode, 8 --pin, 9 --vhost-pin; repeatable 10 --port, 11 --busyloop-us, 12 --calibrate, 13 --idle-ms,
-;; 14 --mac-last, 15 --offload, 16 --spin-us, 17 --steer, 18 --app-mode, 19 --simd, 20 --prefault; 0 if unknown.
+;; 14 --mac-last, 15 --offload, 16 --spin-us, 17 --steer, 18 --app-mode, 19 --simd, 20 --prefault, 21 --inline-net;
+;; 0 if unknown.
 (def vmm_cli_key ((k (slice u8))) -> i64
   (if (or (< (len k) 4) (> (len k) 16)) (return 0))
   (let ((a i64 (call-leaf vmm_pack8 k 0)) (b i64 (call-leaf vmm_pack8 k 8)))
@@ -686,6 +687,7 @@
     (if (and (= a 8443526275526765869) (= b 115)) (return 16))
     (if (and (= a 8029123671616466221) (= b 25956)) (return 18))
     (if (and (= a 8458154161076186413) (= b 29804)) (return 20))
+    (if (and (= a 7308895159698664749) (= b 1952804397)) (return 21))
     (return 0)))
 
 ;; Value of a CLI enum word v (at most 8 bytes): mode poll 0 / halt 1, steer hash 0 / rr 1, app-mode http 0 / kv 1,
@@ -745,7 +747,7 @@
         (put-u64! cfg (if (= id 8) 144 152) n)
         (return 0)))
     (if (or (= id 7) (>= id 17))
-      (if (!= id 20)
+      (if (< id 20)
         (let ((e i64 (call-leaf vmm_cli_enum id v)))
           (if (< e 0) (return -1))
           (put-u64! cfg (if (= id 7) 48 (+ 112 (shl (- id 17) 3))) e)
@@ -762,6 +764,11 @@
     (if (= id 20) (set! slot 136))
     (let ((x i64 (call-leaf vmm_parse_num v lo hi)))
       (if (< x 0) (return -1))
+      ;; --inline-net has no slot of its own: seen-key mask bit 22 records an explicit 0 (last one wins).
+      (if (= id 21)
+        (let ((m i64 (load-u64 cfg 0)))
+          (put-u64! cfg 0 (if (= x 0) (bit-or m 0x400000) (bit-and m (bit-not 0x400000))))
+          (return 0)))
       (put-u64! cfg slot x)
       (return 0))))
 
@@ -792,7 +799,10 @@
 ;; workers both pinned: 2 (dedicated vhost core) in poll mode with --busyloop-us > 0 when no other vhost worker and no
 ;; vCPU shares queue k's vhost core (busyloop raised to at least 5000 us, so the guest may wait for TX completions
 ;; instead of kicking); 1 (shared-core halt kick coalescing) in halt mode without adaptive spin when the owning vCPU
-;; drives only queue k and shares its core with queue k's vhost worker; otherwise 0 (busyloop --busyloop-us).
+;; drives only queue k and shares its core with queue k's vhost worker; otherwise 0 (busyloop --busyloop-us). When every
+;; queue is planned 1 (and neither --inline-net 0 nor --calibrate 1 is given), all become 3: no vhost worker at all, the
+;; vCPU thread itself serves its virtqueues against the TAP at each HLT exit (vmm_sys_inline_serve). The guest still sees
+;; K-H-KICKMODE 1 (defer kicks to the HLT exit).
 (def vmm_plan_vhost ((cfg (slice u8 mut))) -> i64
   (if (< (len cfg) 608) (return -1))
   (let ((mode i64 (load-u64 cfg 48))
@@ -801,6 +811,7 @@
         (nc i64 (load-u64 cfg 24))
         (nq i64 (load-u64 cfg 32))
         (pinned i64 (if (and (!= (load-u64 cfg 144) 0) (!= (load-u64 cfg 152) 0)) 1 0))
+        (shared i64 1)
         (k i64 0))
     (if (or (< nc 1) (> nc 8) (< nq 1) (> nq 8)) (return -1))
     (while (< k nq)
@@ -821,9 +832,16 @@
         (if (and (= pinned 1) (= mode 1) (= spin 0) (= (load-u64 cfg (+ 160 (shl v 3))) vc)
                  (= (- (load-u64 cfg (+ 352 (shl v 3))) (load-u64 cfg (+ 288 (shl v 3)))) 1))
           (set! kick 1))
+        (if (!= kick 1) (set! shared 0))
         (put-u64! cfg (+ 480 (shl k 3)) kick)
         (put-u64! cfg (+ 544 (shl k 3)) eff))
       (set! k (+ k 1)))
+    (if (and (= shared 1) (= (bit-and (load-u64 cfg 0) 0x400000) 0) (= (load-u64 cfg 72) 0))
+      (progn
+        (set! k 0)
+        (while (< k nq)
+          (put-u64! cfg (+ 480 (shl k 3)) 3)
+          (set! k (+ k 1)))))
     (return 0)))
 
 ;; 1 when device registers vr (struct vdev_regs) describe a startable device: both queues valid inside the device's
@@ -1243,7 +1261,8 @@
     (put-u64! bp 608 (load-u64 cli 120))
     (put-u64! bp 616 (- (load-u64 cli (+ 352 (shl v 3))) (load-u64 cli (+ 288 (shl v 3)))))
     (put-u64! bp 624 (load-u64 cli 32))
-    (put-u64! bp 712 (load-u64 cli (+ 480 (shl k 3))))
+    (let ((km i64 (load-u64 cli (+ 480 (shl k 3)))))
+      (put-u64! bp 712 (if (= km 3) 1 km)))
     (put-u64! bp 720 0)
     (put-u64! bp 728 0)
     (put-u64! bp 1328 (if (= mode 1) (udiv (* (load-u64 cli 104) khz) 1000) 0))

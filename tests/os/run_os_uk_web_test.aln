@@ -412,6 +412,7 @@
          (check-zc-uaf-unit work)
          (check-bcfg-width-unit work)
          (check-vmm-leaves-unit work)
+         (check-inline-net-unit work)
          (check-vmm-planners-unit work)
          (check-vhost-plans-unit work)
          (check-prefault-partition-unit work)
@@ -736,6 +737,148 @@
            "                     (fx= (fxand (ffi-read-i64-fx vr 64) 4294967295) 256) (fx= (ffi-read-i64-fx vr 72) 20480)\n"
            "                     (fx= (ffi-read-i64-fx vr 24) gf))) 15)\n"
            "          (t 0))))\n")
+      (list (cat work "/uk_vmm_leaves.o")))))
+
+;; Host-linked unit test of the inline virtio-net backend (kick mode 3, uk_vmm_leaves.o) with a datagram socketpair as
+;; the TAP queue. A chained TX frame and an RX frame round-trip byte-exactly in one HLT service over rings of different
+;; sizes, also across the 65535 -> 0 index wrap. 20 malformed rings (window / length / address overflow, cycles, bad
+;; next / head / avail.idx, wrong direction, INDIRECT, over-long chains, short RX buffers) stop with the malformed
+;; virtqueue error before any buffer is completed or sent; empty, header-only, runt and oversize TX frames are dropped and
+;; completed. An idle HLT keeps the 2 ms tick (also without a posted RX buffer while a frame is queued, on a hung-up peer
+;; and on a dead TAP queue); QueueNotify, delivered TX completions and a pending stop request skip the sleep.
+(def- check-inline-net-unit ((work str)) -> bool (!fs-ro !fs !exec !io)
+  (check-unit "w7/inline-net-ring-validation"
+    (host-unit work "inline_net_unit"
+      (cat "(extern-c c-calloc \"calloc\" ((n u64) (sz u64)) -> i64)\n"
+           "(extern-c c-mmap \"mmap\" ((a i64) (n u64) (pr i32) (fl i32) (fd i32) (off i64)) -> i64)\n"
+           "(extern-c c-pair \"socketpair\" ((d i32) (ty i32) (p i32) (sv i64)) -> i32)\n"
+           "(extern-c c-close \"close\" ((fd i32)) -> i32)\n"
+           "(extern-c c-recv \"recv\" ((fd i32) (b i64) (n u64) (fl i32)) -> i64)\n"
+           "(extern-c c-write \"write\" ((fd i32) (b i64) (n u64)) -> i64)\n"
+           "(extern-c c-clk \"vmm_sys_clk_ns\" ((clk i64) (ts i64)) -> i64)\n"
+           "(extern-c nb-start \"vmm_sys_inline_start\" ((vr i64) (vl i64) (fd i64) (lo i64) (nb i64) (nl i64)) -> i64)\n"
+           "(extern-c nb-serve \"vmm_sys_inline_serve\" ((hi i64) (qg i64) (m i64) (ml i64) (ma i64) (dm i64) (dml i64) (vs i64) (vsl i64) (gf i64) (gfl i64) (w i64) (s i64) (sl i64) (sa i64)) -> i64)\n"
+           "(def w32 ((p i64) (o i64) (v i64)) -> i64 !ffi\n"
+           "  (ffi-write-u16 p o (fxand v 65535)) (ffi-write-u16 p (fx+ o 2) (fxand (fxshr v 16) 65535)) 0)\n"
+           "(def r16 ((p i64) (o i64)) -> i64 !ffi (fxand (ffi-read-u32 p o) 65535))\n"
+           "(def fill ((p i64) (i i64) (n i64) (b i64)) -> i64 !ffi (if (fx>= i n) 0 (progn (ffi-write-u8 p i b) (fill p (fx+ i 1) n b))))\n"
+           "(def all-p ((p i64) (i i64) (n i64) (b i64)) -> bool !ffi (or (fx>= i n) (and (fx= (ffi-read-u8 p i) b) (all-p p (fx+ i 1) n b))))\n"
+           "(def desc ((m i64) (t i64) (id i64) (ga i64) (n i64) (fl i64) (nx i64)) -> i64 !ffi\n"
+           "  (let ((d (fx+ t (fxshl id 4))))\n"
+           "    (ffi-write-u64 m d ga) (w32 m (fx+ d 8) n) (ffi-write-u16 m (fx+ d 12) fl) (ffi-write-u16 m (fx+ d 14) nx) 0))\n"
+           "(defstruct Env (m i64) (vr i64) (vs i64) (dm i64) (gf i64) (sc i64) (b i64) (fd i64) (pr i64))\n"
+           ";; Valid rings (8 TX, 4 RX entries): TX chain 0 -> 1 (14 B 'H' + 20 B 'P'), RX buffer 2; restarts the backend at index 0.\n"
+           "(def setup ((e Env)) -> i64 !ffi\n"
+           "  (let ((m (env-m e)))\n"
+           "    (fill m 4096 28672 0)\n"
+           "    (desc m 16384 0 65536 14 1 1) (desc m 16384 1 70000 20 0 0) (desc m 4096 2 80000 2048 2 0)\n"
+           "    (ffi-write-u16 m 20482 1) (ffi-write-u16 m 8194 1) (ffi-write-u16 m 8196 2)\n"
+           "    (nb-start (env-vr e) 96 (env-fd e) 0 (fx+ (env-vs e) 96) 88)))\n"
+           "(def serve-w ((e Env) (wait i64)) -> i64 !ffi\n"
+           "  (nb-serve 1099511627776 0 (env-m e) 8388608 (env-m e) (env-dm e) 288 (env-vs e) 184 (env-gf e) 8 wait (env-sc e) 384 (env-sc e)))\n"
+           "(def serve ((e Env)) -> i64 !ffi (serve-w e 1))\n"
+           ";; Fails closed: malformed-virtqueue error, no buffer completed, nothing sent.\n"
+           "(def bad-p ((e Env)) -> bool !ffi\n"
+           "  (let ((rc (serve e)))\n"
+           "    (and (fx= rc (fx- 0 (fxshl 72 12))) (fx= (r16 (env-m e) 12290) 0) (fx= (r16 (env-m e) 24578) 0)\n"
+           "         (fx< (c-recv (env-pr e) (env-b e) 4096 64) 0))))\n"
+           ";; Dropped: chain completed, nothing sent.\n"
+           "(def drop-p ((e Env)) -> bool !ffi\n"
+           "  (and (fx= (serve e) 0) (fx= (r16 (env-m e) 24578) 1) (fx< (c-recv (env-pr e) (env-b e) 4096 64) 0)))\n"
+           "(def bad-tx ((e Env) (id i64) (ga i64) (n i64) (fl i64) (nx i64)) -> bool !ffi\n"
+           "  (progn (setup e) (desc (env-m e) 16384 id ga n fl nx) (bad-p e)))\n"
+           "(def bad-rx ((e Env) (ga i64) (n i64) (fl i64)) -> bool !ffi\n"
+           "  (progn (setup e) (ffi-write-u16 (env-m e) 20482 0) (desc (env-m e) 4096 2 ga n fl 0) (bad-p e)))\n"
+           "(def bad-u16 ((e Env) (off i64) (v i64)) -> bool !ffi\n"
+           "  (progn (setup e) (ffi-write-u16 (env-m e) off v) (bad-p e)))\n"
+           "(def chain5 ((e Env)) -> bool !ffi\n"
+           "  (let ((m (env-m e)))\n"
+           "    (setup e) (desc m 16384 1 70000 20 1 2) (desc m 16384 2 70000 20 1 3) (desc m 16384 3 70000 20 1 4)\n"
+           "    (desc m 16384 4 70000 20 0 0) (bad-p e)))\n"
+           "(def elapsed-w ((e Env) (wait i64)) -> i64 !ffi\n"
+           "  (let* ((ts (env-b e)) (t0 (c-clk 1 ts)) (rc (serve-w e wait)) (t1 (c-clk 1 ts))) (if (fx= rc 0) (fx- t1 t0) -1)))\n"
+           ";; The service kept the 2 ms idle tick.\n"
+           "(def ticks-p ((e Env)) -> bool !ffi (fx>= (elapsed-w e 1) 1500000))\n"
+           ";; Rings with only the RX buffer posted (tx = 0) or also the TX chain published (tx = 1), and K-H-TXBLK = blk.\n"
+           "(def idle-rings ((e Env) (tx i64) (blk i64)) -> i64 !ffi\n"
+           "  (progn (setup e) (ffi-write-u16 (env-m e) 20482 tx) (ffi-write-u64 (env-m e) 560 blk) 0))\n"
+           ";; Some of 5 attempts returned without the 2 ms sleep (host preemption can only lengthen an attempt).\n"
+           "(def fast-p ((e Env) (tx i64) (blk i64) (wait i64) (i i64)) -> bool !ffi\n"
+           "  (let* ((_r (idle-rings e tx blk)) (ns (elapsed-w e wait)) (_d (c-recv (env-pr e) (env-b e) 4096 64)))\n"
+           "    (cond ((and (fx>= ns 0) (fx< ns 1500000)) t) ((fx>= i 4) nil) (t (fast-p e tx blk wait (fx+ i 1))))))\n"
+           "(def main () -> i64 (!io !ffi)\n"
+           "  (let* ((m (c-mmap 0 8388608 3 34 -1 0)) (vr (c-calloc 1 96)) (dm (c-calloc 1 288)) (gf (c-calloc 1 8))\n"
+           "         (sv (c-calloc 1 8)) (b (c-calloc 1 4096)) (_sp (c-pair 1 2 0 sv)) (fd (ffi-read-u32 sv 0)) (pr (ffi-read-u32 sv 4))\n"
+           "         (vs (c-calloc 1 184)) (e (make-env m vr vs dm gf (c-calloc 1 384) b fd pr)))\n"
+           "    (w32 vr 32 4) (w32 vr 64 8) (w32 dm 8 fd)\n"
+           "    (ffi-write-u64 vr 40 4096) (ffi-write-u64 vr 48 8192) (ffi-write-u64 vr 56 12288)\n"
+           "    (ffi-write-u64 vr 72 16384) (ffi-write-u64 vr 80 20480) (ffi-write-u64 vr 88 24576)\n"
+           "    (fill m 65536 65550 72) (fill m 70000 70020 80) (fill b 0 50 82)\n"
+           "    (cond\n"
+           "      ((not (fx= (setup e) 0)) 10)\n"
+           "      ((not (fx= (c-write pr b 50) 50)) 11)\n"
+           "      ((not (fx= (serve e) 0)) 12)\n"
+           "      ((not (and (fx= (c-recv pr b 4096 64) 34) (all-p b 0 14 72) (all-p b 14 34 80))) 13)\n"
+           "      ((not (and (fx= (r16 m 24578) 1) (fx= (ffi-read-u32 m 24580) 0))) 14)\n"
+           "      ((not (and (fx= (r16 m 12290) 1) (fx= (ffi-read-u32 m 12292) 2) (fx= (ffi-read-u32 m 12296) 50)\n"
+           "                 (fx= (r16 m 80010) 1) (all-p m 80012 80050 82))) 15)\n"
+           "      ;; Out of window, length overflow, address overflow, self-cycle, 2-cycle, next out of range, WRITE, INDIRECT, 5-chain.\n"
+           "      ((not (bad-tx e 0 8388604 16 0 0)) 20)\n"
+           "      ((not (bad-tx e 0 65536 4294967295 0 0)) 21)\n"
+           "      ((progn (setup e) (desc m 16384 0 0 64 0 0) (w32 m 16384 4294967264) (w32 m 16388 4294967295) (not (bad-p e))) 22)\n"
+           "      ((not (bad-tx e 0 65536 14 1 0)) 23)\n"
+           "      ((not (bad-tx e 1 70000 20 1 0)) 24)\n"
+           "      ((not (bad-tx e 0 65536 14 1 9)) 25)\n"
+           "      ((not (bad-tx e 0 65536 14 2 0)) 26)\n"
+           "      ((not (bad-tx e 0 65536 16 4 0)) 27)\n"
+           "      ((not (chain5 e)) 28)\n"
+           "      ;; TX head out of range and avail.idx more than one ring ahead; the same for RX.\n"
+           "      ((not (bad-u16 e 20484 8)) 29)\n"
+           "      ((not (bad-u16 e 20482 9)) 30)\n"
+           "      ((progn (setup e) (ffi-write-u16 m 20482 0) (ffi-write-u16 m 8196 4) (desc m 4096 4 80000 2048 2 0) (not (bad-p e))) 31)\n"
+           "      ((progn (setup e) (ffi-write-u16 m 20482 0) (ffi-write-u16 m 8194 5) (not (bad-p e))) 32)\n"
+           "      ;; RX buffer not writable, chained, indirect, out of window, shorter than the header.\n"
+           "      ((not (bad-rx e 80000 2048 0)) 33)\n"
+           "      ((not (bad-rx e 80000 2048 3)) 34)\n"
+           "      ((not (bad-rx e 80000 2048 6)) 35)\n"
+           "      ((not (bad-rx e 1099511627776 2048 2)) 36)\n"
+           "      ((not (bad-rx e 80000 11 2)) 37)\n"
+           "      ;; Device isolation: a TX or RX buffer below this device's window (base 72000) belongs to another queue.\n"
+           "      ((progn (setup e) (ffi-write-u64 vs 168 72000) (not (bad-p e))) 38)\n"
+           "      ((progn (setup e) (ffi-write-u64 vs 168 80001) (ffi-write-u16 m 20482 0) (not (bad-p e))) 39)\n"
+           "      ;; Empty, header-only, sub-Ethernet and > 65535-byte frames are dropped and completed.\n"
+           "      ((progn (setup e) (desc m 16384 0 65536 0 0 0) (not (drop-p e))) 40)\n"
+           "      ((progn (setup e) (desc m 16384 0 65536 12 0 0) (not (drop-p e))) 41)\n"
+           "      ((progn (setup e) (desc m 16384 0 65536 25 0 0) (not (drop-p e))) 42)\n"
+           "      ((progn (setup e) (desc m 16384 0 65536 65548 0 0) (not (drop-p e))) 43)\n"
+           "      ;; 65535 -> 0 index wrap in both directions (slot 65535 & 7 = 7 TX, 65535 & 3 = 3 RX).\n"
+           "      ((progn (setup e) (ffi-write-u64 vs 152 65535) (ffi-write-u64 vs 160 65535)\n"
+           "              (desc m 16384 5 65536 14 1 1) (ffi-write-u16 m 20482 0) (ffi-write-u16 m 20498 5) (ffi-write-u16 m 8194 0) (ffi-write-u16 m 8202 2)\n"
+           "              (ffi-write-u16 m 12290 65535) (ffi-write-u16 m 24578 65535) (fill b 0 50 83)\n"
+           "              (not (and (fx= (c-write pr b 50) 50) (fx= (serve e) 0) (fx= (c-recv pr b 4096 64) 34)\n"
+           "                        (fx= (r16 m 24578) 0) (fx= (r16 m 12290) 0) (fx= (ffi-read-u32 m 12316) 2) (fx= (ffi-read-u32 m 24636) 5)\n"
+           "                        (fx= (ffi-read-i64-fx vs 152) 0) (fx= (ffi-read-i64-fx vs 160) 0)))) 50)\n"
+           "      ;; Idle HLT sleeps for the 2 ms tick; a pending stop request returns without sleeping.\n"
+           "      ((progn (idle-rings e 0 0) (not (ticks-p e))) 60)\n"
+           "      ((progn (w32 gf 0 1) (not (fast-p e 0 0 1 0))) 61)\n"
+           "      ;; QueueNotify never sleeps. An HLT waiting for TX completions returns once it sent something, else it sleeps.\n"
+           "      ((progn (w32 gf 0 0) (not (fast-p e 0 0 0 0))) 62)\n"
+           "      ((not (fast-p e 1 1 1 0)) 63)\n"
+           "      ((progn (idle-rings e 0 1) (not (ticks-p e))) 64)\n"
+           "      ;; No posted RX buffer: a queued frame keeps POLLIN raised, yet the tick holds; posting one then delivers it.\n"
+           "      ((progn (idle-rings e 0 0) (ffi-write-u16 m 8194 0) (fill b 0 50 84) (c-write pr b 50)\n"
+           "              (not (and (ticks-p e) (ticks-p e) (fx= (r16 m 12290) 0)))) 65)\n"
+           "      ((progn (ffi-write-u16 m 8194 1) (not (and (fx= (serve e) 0) (fx= (r16 m 12290) 1) (all-p m 80012 80050 84)))) 66)\n"
+           "      ;; A frame that is ready while idle ends the poll and is delivered by the same service: the first receive pass\n"
+           "      ;; stops at a headerless 5-byte datagram, so only the poll wakeup can deliver the frame behind it.\n"
+           "      ((progn (idle-rings e 0 0) (fill b 0 50 85) (c-write pr b 5) (c-write pr b 50)\n"
+           "              (not (and (fx= (serve e) 0) (fx= (r16 m 12290) 1) (fx= (ffi-read-u32 m 12296) 50)\n"
+           "                        (all-p m 80012 80050 85)))) 69)\n"
+           "      ;; Hung-up peer (POLLIN | POLLHUP, read returns 0) and dead queue (POLLNVAL, never POLLIN) keep the tick.\n"
+           "      ((let* ((_p (c-pair 1 1 0 sv)) (hfd (ffi-read-u32 sv 0)) (_c (c-close (ffi-read-u32 sv 4))))\n"
+           "         (idle-rings e 0 0) (w32 dm 8 hfd) (not (and (ticks-p e) (ticks-p e) (fx= (r16 m 12290) 0)))) 67)\n"
+           "      ((progn (w32 dm 8 fd) (idle-rings e 0 0) (c-close fd) (not (ticks-p e))) 68)\n"
+           "      (t 0))))\n")
       (list (cat work "/uk_vmm_leaves.o")))))
 
 ;; Host-linked unit test of the Wave 5 uk_vmm_leaves.o report, layout and boundary-record leaves: UK_READY rounding
@@ -1162,6 +1305,7 @@
            "(extern-c link-plan \"vmm_link_plan\" ((li i64) (ll i64) (nq i64)) -> i64)\n"
            "(extern-c steer \"vmm_steering_step\" ((a i64) (al i64) (p i64) (pl i64) (addr i64) (lic i64)\n"
            "  (n i64) (rr i64) (f i64) (g i64) (h i64)) -> i64)\n"
+           "(extern-c plan-vhost \"vmm_plan_vhost\" ((c i64) (cl i64)) -> i64)\n"
            "(extern-c offload \"vmm_tap_offload\" ((n i64) (features i64) (cur i64)) -> i64)\n"
            "(extern-c backfill \"vmm_poll_backfill\" ((l i64) (ll i64) (d i64) (dl i64) (av i64)) -> i64)\n"
            "(extern-c port-exit \"vmm_port_exit\" ((d i64) (dl i64) (dir i64) (port i64) (size i64) (count i64)\n"
@@ -1279,9 +1423,19 @@
            "                     (has a1 \"guest_vnet_us=1000.0 guest_net_us=500.0 guest_app_init_us=320.0\"))) 42)\n"
            "          ((not (and (has b \"UK_BOOT vcpu=2\") (has b \"vhost_join_us=0.0 first_kvm_run_to_entry_us=0.0 guest_vnet_us=0.0 guest_net_us=0.0 guest_app_init_us=0.0\"))) 41)\n"
            "          (t 0))))\n"
+           ";; K-H-KICKMODE pair (kick0 * 10 + kick1) planned for 2 halt-mode vCPUs pinned to cores 4 and 5, vhost on 4 and vh1.\n"
+           "(def kicks ((cal i64) (seen i64) (vh1 i64)) -> i64 !ffi\n"
+           "  (let ((c (alloc 1 608)))\n"
+           "    (w c 0 seen) (w c 24 2) (w c 32 2) (w c 48 1) (w c 72 cal) (w c 144 2) (w c 152 2) (w c 160 4) (w c 168 5)\n"
+           "    (w c 224 4) (w c 232 vh1) (w c 296 1) (w c 352 1) (w c 360 2) (w c 424 1)\n"
+           "    (if (fx= (plan-vhost c 608) 0) (fx+ (fx* 10 (r c 480)) (r c 488)) -1)))\n"
+           ";; Inline backend (3) only when every queue shares its vCPU's core, without --calibrate 1 or --inline-net 0 (bit 22).\n"
+           "(def inline-plan () -> i64 !ffi\n"
+           "  (cond ((not (fx= (kicks 0 0 5) 33)) 50) ((not (fx= (kicks 1 0 5) 11)) 51)\n"
+           "        ((not (fx= (kicks 0 4194304 5) 11)) 52) ((not (fx= (kicks 0 0 6) 10)) 53) (t 0)))\n"
            "(def main () -> i64 !ffi\n"
-           "  (let ((a (images)) (b (templates)) (c (network)) (d (exits)))\n"
-           "    (cond ((> a 0) a) ((> b 0) b) ((> c 0) c) ((> d 0) d) (t (milestones)))))\n")
+           "  (let ((a (images)) (b (templates)) (c (network)) (d (exits)) (e (inline-plan)))\n"
+           "    (cond ((> a 0) a) ((> b 0) b) ((> c 0) c) ((> d 0) d) ((> e 0) e) (t (milestones)))))\n")
       (list (cat work "/uk_vmm_leaves.o")))))
 
 ;; Prepare can run with an unattached TAP. Start must reject that sentinel, then snapshot the attached fd for both rings.
@@ -2873,6 +3027,7 @@
                     "#include <linux/rtnetlink.h>\n#include <linux/sockios.h>\n#include <linux/vhost.h>\n"
                     "#include <poll.h>\n#include <pthread.h>\n#include <signal.h>\n#include <stddef.h>\n"
                     "#include <stdint.h>\n#include <sys/mman.h>\n#include <sys/prctl.h>\n#include <sys/socket.h>\n"
+                    "#include <fcntl.h>\n#include <linux/virtio_net.h>\n#include <linux/virtio_ring.h>\n#include <sys/uio.h>\n"
                     "#include <sys/stat.h>\n#include <sys/syscall.h>\n#include <sys/un.h>\n"
                     "_Static_assert(sizeof(struct kvm_userspace_memory_region) == 32 && offsetof(struct kvm_cpuid2, entries) == 8 &&\n"
                     "               sizeof(struct kvm_cpuid_entry2) == 40 && sizeof(struct kvm_sregs) == 312 &&\n"
@@ -2922,6 +3077,17 @@
                     "               EINTR == 4 && EIO == 5 && E2BIG == 7 && EBADF == 9 && EAGAIN == 11 && ENODEV == 19 && EINVAL == 22 &&\n"
                     "               EMSGSIZE == 90 && EADDRINUSE == 98 && ETIMEDOUT == 110,\n"
                     "               \"Linux syscall/ioctl/futex/errno constants must match uk_vmm_leaves.aln / uk_vmm_sys.aln\");\n"
+                    "_Static_assert(SYS_writev == 20 && sizeof(struct iovec) == 16 && offsetof(struct iovec, iov_len) == 8 &&\n"
+                    "               F_GETFL == 3 && F_SETFL == 4 && O_NONBLOCK == 2048 && POLLIN == 1 &&\n"
+                    "               offsetof(struct pollfd, events) == 4 && offsetof(struct pollfd, revents) == 6 &&\n"
+                    "               VRING_DESC_F_NEXT == 1 && VRING_DESC_F_WRITE == 2 && VRING_DESC_F_INDIRECT == 4 &&\n"
+                    "               sizeof(struct vring_desc) == 16 && offsetof(struct vring_desc, len) == 8 &&\n"
+                    "               offsetof(struct vring_desc, flags) == 12 && offsetof(struct vring_desc, next) == 14 &&\n"
+                    "               offsetof(struct vring_avail, idx) == 2 && offsetof(struct vring_avail, ring) == 4 &&\n"
+                    "               offsetof(struct vring_used, idx) == 2 && offsetof(struct vring_used, ring) == 4 &&\n"
+                    "               sizeof(struct vring_used_elem) == 8 && sizeof(struct virtio_net_hdr_v1) == 12 &&\n"
+                    "               offsetof(struct virtio_net_hdr_v1, num_buffers) == 10,\n"
+                    "               \"virtqueue / writev layouts must match the inline backend in uk_vmm_sys.aln\");\n"
                     "#ifdef MADV_POPULATE_WRITE\n"
                     "_Static_assert(MADV_POPULATE_WRITE == 23, \"MADV_POPULATE_WRITE\");\n"
                     "#endif\n"
@@ -3856,8 +4022,9 @@
 ;; by the guest, so they only drain and recycle the 256-entry RX ring) each followed by a W1 load that must complete
 ;; within 10 s: a guest that reposts RX buffers without kicking the device after it ran dry starves forever.
 ;; Layouts: poll with --busyloop-us 0 and 50 (vCPU and vhost on 2 dedicated pinned cores: kick mode 2), halt on 2
-;; dedicated cores (kick mode 0), halt sharing 1 core with vhost (kick mode 1, deferred kicks), and the same shared core
-;; with --spin-us 500 (kick mode 0: an adaptive spin before HLT would delay every deferred kick).
+;; dedicated cores (kick mode 0), halt sharing 1 core with vhost (--inline-net 0: kick mode 1, deferred kicks), the same
+;; layout with the default inline backend (kick mode 3, no vhost worker), and the shared core with --spin-us 500 (kick
+;; mode 0: an adaptive spin before HLT would delay every deferred kick).
 (def- aw-burst-script () -> str
   (cat "set -u; ip link set lo up && ip tuntap add dev tap0 mode tap multi_queue vnet_hdr && "
        "ip addr add 10.0.0.1/24 dev tap0 && ip link set tap0 up || exit 9; R=0; "
@@ -3882,7 +4049,8 @@
        "run_burst poll0 --mode poll --busyloop-us 0; "
        "run_burst poll50 --mode poll --busyloop-us 50 --pin \"$C0\" --vhost-pin \"$C1\"; "
        "run_burst haltded --mode halt --pin \"$C0\" --vhost-pin \"$C1\"; "
-       "run_burst haltshr --mode halt --pin \"$C0\" --vhost-pin \"$C0\"; "
+       "run_burst haltshr --mode halt --pin \"$C0\" --vhost-pin \"$C0\" --inline-net 0; "
+       "run_burst haltinl --mode halt --pin \"$C0\" --vhost-pin \"$C0\"; "
        "run_burst spin500 --mode halt --pin \"$C0\" --vhost-pin \"$C0\" --spin-us 500; "
        "exit $R"))
 
@@ -4017,7 +4185,7 @@
     (and (= (at c 0) 0) (= (at l 0) 0))))
 
 ;; Checks one layout of the RX-starvation suite: 3 W1 loads after UDP floods, the planned kick mode / busyloop, at
-;; least one full RX ring of flood frames received (drop_ip >= 256), deferred TX kicks (kick_skip > 0) in kick mode 1
+;; least one full RX ring of flood frames received (drop_ip >= 256), deferred TX kicks (kick_skip > 0) in kick modes 1 and 3
 ;; and an active adaptive idle spin (spin_hit + spin_miss > 0) with --spin-us 500.
 (def- burst-ok ((name str) (ls (list str)) (tag str) (kick i64) (bl i64)) -> bool !io
   (let* ((st (strip-prefix (filter-prefix ls (cat "B_" tag "_UK_STATS")) (cat "B_" tag "_") nil))
@@ -4036,7 +4204,7 @@
                      (equal (field-str r0 "guest_net_us") (field-str (car bt) "guest_net_us"))
                      (> pf-req 0) (< pf-req 2097152) (>= pf-done 0) (>= lpf 0)
                      (if (> pf-done 0) (or (not (s/starts-with tag "poll")) (> lpf 0)) (= lpf 0))))
-         (sig (cond ((= kick 1) (> skip 0))
+         (sig (cond ((or (= kick 1) (= kick 3)) (> skip 0))
                     ((equal tag "spin500") (> spins 0))
                     (t t))))
     (check name
@@ -4060,6 +4228,7 @@
          (burst-ok "w4/udp-burst-rx-poll-busyloop50-dedicated" ls "poll50" 2 5000)
          (burst-ok "w4/udp-burst-rx-halt-dedicated" ls "haltded" 0 0)
          (burst-ok "w4/udp-burst-rx-halt-shared-deferred-kicks" ls "haltshr" 1 0)
+         (burst-ok "w7/udp-burst-rx-halt-shared-inline" ls "haltinl" 3 0)
          (burst-ok "w4/shared-core-halt-spin500-no-kick-deferral" ls "spin500" 0 0)
          (check "w4/udp-burst-suite-rc" (= (at r 1) 0) (cat "rc=" (str (at r 1)) " " (at r 3))))))
 
