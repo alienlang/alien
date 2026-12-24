@@ -110,7 +110,7 @@
   (def- line-safe-p ((s str)) -> bool
     (and (fx<= (len s) 65536) (fx< (bytes-find-byte s 0 13) 0) (fx< (bytes-find-byte s 0 10) 0)))
 
-  ;; Append CRLF ("\r\n") directly into !strbuf.
+  ;; Append CRLF ("\r\n") directly into !strbuf via two inline byte writes (faster than strbuf-push-str! memcpy call).
   (def- sb-push-crlf! ((sb !strbuf)) -> !strbuf
     (strbuf-push-byte! (strbuf-push-byte! sb 13) 10))
 
@@ -118,10 +118,10 @@
   (def- sb-push-line! ((sb !strbuf) (tag i64) (s str)) -> !strbuf
     (sb-push-crlf! (strbuf-push-str! (strbuf-push-byte! sb tag) s)))
 
-  ;; Append a tagged integer header "<tag><n>\r\n" directly into !strbuf (zero-div fast path for 0..9).
+  ;; Append a tagged integer header "<tag><n>\r\n" directly into !strbuf (1x strbuf-push-u32! fast path for 0..9).
   (def- sb-push-hdr! ((sb !strbuf) (tag i64) (n i64)) -> !strbuf
     (if (and (fx>= n 0) (fx< n 10))
-      (sb-push-crlf! (strbuf-push-byte! (strbuf-push-byte! sb tag) (fx+ 48 n)))
+      (strbuf-push-u32! sb (fxor tag (fxor (fxshl (fx+ 48 n) 8) 168624128)))
       (sb-push-crlf! (strbuf-push-i64! (strbuf-push-byte! sb tag) n))))
 
   ;; Append a length-prefixed bulk blob "<tag><len>\r\n<bytes>\r\n" directly into !strbuf.
@@ -139,19 +139,57 @@
       (let ((kv (car rxs)))
         (push-enc-pairs-rev (cdr rxs) depth (cons (cons (car kv) depth) (cons (cons (cdr kv) depth) rest))))))
 
-  ;; Direct zero-alloc self-tail encoder for flat top-level RespArray of bulk/int/simple leaves (falls back on nested/rare).
+  ;; Return t iff v is a valid flat leaf RespVal (bulk <= 16 MiB, int, line-safe simple, null, bool).
+  (def- flat-leaf-ok-p ((v RespVal)) -> bool
+    (match v
+      ((RespBulk s) (fx<= (len s) 16777216))
+      ((RespInt _) t)
+      ((RespSimple s) (line-safe-p s))
+      ((RespNull) t)
+      ((RespBool _) t)
+      (_ nil)))
+
+  ;; Return t iff every RespVal in xs is a valid flat leaf.
+  (def- flat-leaves-ok-p ((xs (list RespVal))) -> bool
+    (cond ((null xs) t) ((flat-leaf-ok-p (car xs)) (flat-leaves-ok-p (cdr xs))) (t nil)))
+
+  ;; Append one validated flat leaf RespVal directly into sb (single shared leaf encoder -> compact Wasm32!).
+  (def- sb-push-leaf! ((sb !strbuf) (v RespVal)) -> !strbuf
+    (match v
+      ((RespBulk s) (sb-push-blob! sb 36 s))
+      ((RespInt n) (sb-push-hdr! sb 58 n))
+      ((RespSimple s) (sb-push-line! sb 43 s))
+      ((RespNull) (strbuf-push-str! sb "_\r\n"))
+      ((RespBool b) (strbuf-push-u32! sb (if b 168653859 168650275)))
+      (_ sb)))
+
+  ;; Append validated flat leaf RespVals directly into sb (strictly self-tail, O(1) Wasm32 stack).
+  (def- push-flat-leaves! ((xs (list RespVal)) (sb !strbuf)) -> !strbuf
+    (if (null xs) sb (push-flat-leaves! (cdr xs) (sb-push-leaf! sb (car xs)))))
+
+  ;; Direct zero-alloc self-tail encoder for flat top-level RespArray of bulk/int/simple/null/bool leaves.
   (def- encode-flat-arr ((xs (list RespVal)) (sb !strbuf)) -> (Result str str)
-    (if (null xs) (Ok (strbuf-to-str sb))
-      (let ((v (car xs)) (rest (cdr xs)))
-        (match v
-          ((RespBulk s)
-           (if (fx> (len s) 16777216) (Err "limit: RESP bulk payload exceeds 16 MiB")
-             (encode-flat-arr rest (sb-push-blob! sb 36 s))))
-          ((RespInt n) (encode-flat-arr rest (sb-push-hdr! sb 58 n)))
-          ((RespSimple s)
-           (if (line-safe-p s) (encode-flat-arr rest (sb-push-line! sb 43 s))
-             (Err "protocol: CR/LF in RESP simple string")))
-          (_ (encode-stack-loop (push-enc-items-rev (reverse xs) 1 nil) sb))))))
+    (cond
+      ((null xs) (Ok (strbuf-to-str sb)))
+      ((flat-leaf-ok-p (car xs)) (encode-flat-arr (cdr xs) (sb-push-leaf! sb (car xs))))
+      (t (encode-stack-loop (push-enc-items-rev (reverse xs) 1 nil) sb))))
+
+  ;; Strictly self-tail zero-worklist encoder for flat/1-level-array RespMap entries (compact + O(1) Wasm32 stack!).
+  (def- encode-flat-map ((es (list (pair RespVal RespVal))) (sb !strbuf)) -> (Result str str)
+    (if (null es) (Ok (strbuf-to-str sb))
+      (let* ((kv (car es)) (k (car kv)) (v (cdr kv)) (rest (cdr es)))
+        (if (flat-leaf-ok-p k)
+          (let (((sbk !strbuf) (sb-push-leaf! sb k)))
+            (if (flat-leaf-ok-p v)
+              (encode-flat-map rest (sb-push-leaf! sbk v))
+              (match v
+                ((RespArray items)
+                 (let ((cnt (len items)))
+                   (if (and (fx<= cnt 65536) (flat-leaves-ok-p items))
+                     (encode-flat-map rest (push-flat-leaves! items (sb-push-hdr! sbk 42 cnt)))
+                     (encode-stack-loop (cons (cons v 1) (push-enc-pairs-rev (reverse rest) 1 nil)) sbk))))
+                (_ (encode-stack-loop (cons (cons v 1) (push-enc-pairs-rev (reverse rest) 1 nil)) sbk)))))
+          (encode-stack-loop (push-enc-pairs-rev (reverse es) 1 nil) sb)))))
 
   ;; Strictly self-tail-recursive explicit-worklist RESP3 encoder writing into a single !strbuf (O(1) Wasm32 stack).
   (def- encode-stack-loop ((work (list (pair RespVal i64))) (sb !strbuf)) -> (Result str str)
@@ -191,35 +229,24 @@
                  (if (fx> n 16777216) (Err "limit: RESP bulk payload exceeds 16 MiB")
                    (let* (((sb1 !strbuf) (strbuf-push-byte! (strbuf-push-str! (sb-push-hdr! sb 61 n) enc) 58)))
                      (encode-stack-loop tail (sb-push-crlf! (strbuf-push-str! sb1 s))))))))
-            ((RespArray items)
-             (let ((cnt (len items)))
-               (if (fx> cnt 65536) (Err "limit: RESP aggregate exceeds 65536 elements")
-                 (encode-stack-loop (push-enc-items-rev (reverse items) (fx+ depth 1) tail) (sb-push-hdr! sb 42 cnt)))))
             ((RespMap entries)
              (let ((cnt (len entries)))
                (if (fx> cnt 65536) (Err "limit: RESP aggregate exceeds 65536 elements")
                  (encode-stack-loop (push-enc-pairs-rev (reverse entries) (fx+ depth 1) tail) (sb-push-hdr! sb 37 cnt)))))
-            ((RespSet items)
-             (let ((cnt (len items)))
-               (if (fx> cnt 65536) (Err "limit: RESP aggregate exceeds 65536 elements")
-                 (encode-stack-loop (push-enc-items-rev (reverse items) (fx+ depth 1) tail) (sb-push-hdr! sb 126 cnt)))))
-            ((RespPush items)
-             (let ((cnt (len items)))
-               (if (fx> cnt 65536) (Err "limit: RESP aggregate exceeds 65536 elements")
-                 (encode-stack-loop (push-enc-items-rev (reverse items) (fx+ depth 1) tail) (sb-push-hdr! sb 62 cnt))))))))))
+            (_
+             (bind ((tag i64) (items (list RespVal)))
+                   (match v
+                     ((RespArray xs) (values 42 xs))
+                     ((RespSet xs) (values 126 xs))
+                     ((RespPush xs) (values 62 xs))
+                     (_ (values 42 nil)))
+               (let ((cnt (len items)))
+                 (if (fx> cnt 65536) (Err "limit: RESP aggregate exceeds 65536 elements")
+                   (encode-stack-loop (push-enc-items-rev (reverse items) (fx+ depth 1) tail) (sb-push-hdr! sb tag cnt)))))))))))
 
   ;; Encode any RespVal into canonical RESP3 wire bytes in a single !strbuf pass, or (Err msg) on error.
   (def resp-encode ((v RespVal)) -> (Result str str)
     (match v
-      ((RespSimple s) (if (line-safe-p s) (Ok (strbuf-to-str (sb-push-line! (strbuf-new (fx+ (len s) 3)) 43 s)))
-                        (Err "protocol: CR/LF in RESP simple string")))
-      ((RespError s) (if (line-safe-p s) (Ok (strbuf-to-str (sb-push-line! (strbuf-new (fx+ (len s) 3)) 45 s)))
-                       (Err "protocol: CR/LF in RESP simple error")))
-      ((RespInt n) (Ok (strbuf-to-str (sb-push-hdr! (strbuf-new 24) 58 n))))
-      ((RespBulk s)
-       (let ((n (len s)))
-         (if (fx> n 16777216) (Err "limit: RESP bulk payload exceeds 16 MiB")
-           (Ok (strbuf-to-str (sb-push-blob! (strbuf-new (fx+ n 16)) 36 s))))))
       ((RespNull) (Ok "_\r\n"))
       ((RespBool b) (Ok (if b "#t\r\n" "#f\r\n")))
       ((RespArray items)
@@ -227,7 +254,14 @@
          (if (fx> cnt 65536) (Err "limit: RESP aggregate exceeds 65536 elements")
            (let ((est (fx+ (fxshl cnt 4) 32)))
              (encode-flat-arr items (sb-push-hdr! (strbuf-new (if (fx> est 65536) 65536 est)) 42 cnt))))))
-      (_ (encode-stack-loop (list (cons v 0)) (strbuf-new 128)))))
+      ((RespMap entries)
+       (let ((cnt (len entries)))
+         (if (fx> cnt 65536) (Err "limit: RESP aggregate exceeds 65536 elements")
+           (let ((est (fx+ (fxshl cnt 5) 48)))
+             (encode-flat-map entries (sb-push-hdr! (strbuf-new (if (fx> est 65536) 65536 est)) 37 cnt))))))
+      (_ (if (flat-leaf-ok-p v)
+           (Ok (strbuf-to-str (sb-push-leaf! (strbuf-new 32) v)))
+           (encode-stack-loop (list (cons v 0)) (strbuf-new 128))))))
 
   ;; Sum total argument byte lengths and count in one pass to pre-size resp-encode-cmd !strbuf exactly.
   (def- cmd-args-size ((args (list str)) (cnt i64) (bytes i64)) -> (values i64 i64)
@@ -386,17 +420,20 @@
                       (list (list 'Ok v) (self self (cdr bs)))))))))
       (go go bnds)))
 
+  ;; Shared bailout return for decode-bulk-payload-v (eliminates 4 repeated 3-tuple constructors).
+  (def- blk-err ((msg str)) -> (values i64 str str) (values -1 "" msg))
+
   ;; Unboxed bulk-payload helper returning (values ok-next payload err) with zero Ok/cons boxes.
   (def- decode-bulk-payload-v ((buf str) (n i64) (body-start i64) (blen i64)) -> (values i64 str str)
     (cond
-      ((fx> blen 16777216) (values -1 "" "limit: RESP bulk length exceeds 16 MiB"))
-      ((fx< blen 0) (values -1 "" "protocol: invalid negative RESP bulk length"))
+      ((fx> blen 16777216) (blk-err "limit: RESP bulk length exceeds 16 MiB"))
+      ((fx< blen 0) (blk-err "protocol: invalid negative RESP bulk length"))
       (t (let ((end (fx+ body-start blen)))
            (cond
-             ((fx>= end n) (values -1 "" "incomplete: bulk payload truncated"))
-             ((not (fx= (byte buf end) 13)) (values -1 "" "protocol: missing CRLF after RESP bulk payload"))
-             ((fx>= (fx+ end 1) n) (values -1 "" "incomplete: bulk payload truncated"))
-             ((not (fx= (byte buf (fx+ end 1)) 10)) (values -1 "" "protocol: missing CRLF after RESP bulk payload"))
+             ((fx>= end n) (blk-err "incomplete: bulk payload truncated"))
+             ((not (fx= (byte buf end) 13)) (blk-err "protocol: missing CRLF after RESP bulk payload"))
+             ((fx>= (fx+ end 1) n) (blk-err "incomplete: bulk payload truncated"))
+             ((not (fx= (byte buf (fx+ end 1)) 10)) (blk-err "protocol: missing CRLF after RESP bulk payload"))
              (t (values (fx+ end 2) (sub buf body-start end) "")))))))
 
   ;; Explicit continuation frame for O(1)-stack RESP3 aggregate decoding under Wasm32 --wasm-no-tail-call.
@@ -428,23 +465,29 @@
            (if (fx= rem-vals 0) (deliver-resp-frames val rest (fx- depth 1))
              (values nil val (cons (DecAttr (fx- rem-vals 1)) rest) depth)))))))
 
+  ;; Shared cold error tuple builder for RESP decode steps (eliminates 30+ inline 5-tuple constructors -> tiny Wasm32!).
+  (def- dec-err ((msg str)) -> (values i64 i64 RespVal RespDecFrame str)
+    (values -1 0 (RespNull) (DecAttr 0) msg))
+
+  ;; Shared value tuple builder for RESP decode steps.
+  (def- dec-ok ((np i64) (v RespVal)) -> (values i64 i64 RespVal RespDecFrame str)
+    (values 0 np v (DecAttr 0) ""))
+
   ;; General bulk string decoder fallback after prefix '$' returning unboxed (values kind next-pos val frame err).
   (def- decode-bulk-slow ((buf str) (n i64) (lstart i64)) -> (values i64 i64 RespVal RespDecFrame str)
     (let ((cr (find-crlf buf n lstart 65536)))
       (cond
-        ((fx= cr -1) (values -1 0 (RespNull) (DecAttr 0) "incomplete: header line awaiting CRLF"))
-        ((fx= cr -2) (values -1 0 (RespNull) (DecAttr 0) "limit: RESP header line exceeds 64 KiB"))
-        ((fx= cr -3) (values -1 0 (RespNull) (DecAttr 0) "protocol: bare CR or LF in RESP header line"))
+        ((fx= cr -1) (dec-err "incomplete: header line awaiting CRLF"))
+        ((fx= cr -2) (dec-err "limit: RESP header line exceeds 64 KiB"))
+        ((fx= cr -3) (dec-err "protocol: bare CR or LF in RESP header line"))
         (t
          (let ((blen (parse-resp-len-i buf lstart cr t -1)))
            (cond
-             ((fx< blen -1) (values -1 0 (RespNull) (DecAttr 0) (resp-len-err blen)))
-             ((fx= blen -1) (values 0 (fx+ cr 2) (RespNull) (DecAttr 0) ""))
+             ((fx< blen -1) (dec-err (resp-len-err blen)))
+             ((fx= blen -1) (dec-ok (fx+ cr 2) (RespNull)))
              (t
               (bind ((np i64) (body str) (emsg str)) (decode-bulk-payload-v buf n (fx+ cr 2) blen)
-                (if (fx< np 0)
-                  (values -1 0 (RespNull) (DecAttr 0) emsg)
-                  (values 0 np (RespBulk body) (DecAttr 0) ""))))))))))
+                (if (fx< np 0) (dec-err emsg) (dec-ok np (RespBulk body)))))))))))
 
   ;; Shared 1-2 digit bulk header fast matcher returning packed (bs << 8) | blen when payload+CRLF fit, else -1 (single i64!).
   (def- fast-bulk-packed ((buf str) (n i64) (lstart i64)) -> i64
@@ -466,124 +509,161 @@
     (let ((pk (fast-bulk-packed buf n lstart)))
       (if (fx>= pk 0)
         (let* ((bs (fxshr pk 8)) (end (fx+ bs (fxand pk 255))))
-          (values 0 (fx+ end 2) (RespBulk (sub buf bs end)) (DecAttr 0) ""))
+          (dec-ok (fx+ end 2) (RespBulk (sub buf bs end))))
         (decode-bulk-slow buf n lstart))))
 
   ;; Decode one leaf (non-aggregate) RESP3/RESP2 frame returning unboxed (values kind next-pos val frame err).
   (def- decode-leaf-frame ((prefix i64) (buf str) (n i64) (lstart i64) (cr i64) (next i64))
       -> (values i64 i64 RespVal RespDecFrame str)
     (cond
-      ((fx= prefix 43) (values 0 next (RespSimple (sub buf lstart cr)) (DecAttr 0) ""))
+      ((fx= prefix 43) (dec-ok next (RespSimple (sub buf lstart cr))))
       ((fx= prefix 58)
        (match (parse-strict-int-range buf lstart cr)
-         ((Err e) (values -1 0 (RespNull) (DecAttr 0) e))
-         ((Ok v) (values 0 next (RespInt v) (DecAttr 0) ""))))
-      ((fx= prefix 45) (values 0 next (RespError (sub buf lstart cr)) (DecAttr 0) ""))
+         ((Err e) (dec-err e))
+         ((Ok v) (dec-ok next (RespInt v)))))
+      ((fx= prefix 45) (dec-ok next (RespError (sub buf lstart cr))))
       ((fx= prefix 95)
-       (if (fx= cr lstart) (values 0 next (RespNull) (DecAttr 0) "")
-         (values -1 0 (RespNull) (DecAttr 0) "protocol: non-empty RESP3 null frame")))
+       (if (fx= cr lstart) (dec-ok next (RespNull))
+         (dec-err "protocol: non-empty RESP3 null frame")))
       ((fx= prefix 35)
        (if (fx= (fx- cr lstart) 1)
          (let ((bc (byte buf lstart)))
-           (cond ((fx= bc 116) (values 0 next (RespBool t) (DecAttr 0) ""))
-                 ((fx= bc 102) (values 0 next (RespBool nil) (DecAttr 0) ""))
-                 (t (values -1 0 (RespNull) (DecAttr 0) "protocol: invalid RESP3 boolean (expected t or f)"))))
-         (values -1 0 (RespNull) (DecAttr 0) "protocol: invalid RESP3 boolean (expected t or f)")))
+           (cond ((fx= bc 116) (dec-ok next (RespBool t)))
+                 ((fx= bc 102) (dec-ok next (RespBool nil)))
+                 (t (dec-err "protocol: invalid RESP3 boolean (expected t or f)"))))
+         (dec-err "protocol: invalid RESP3 boolean (expected t or f)")))
       ((fx= prefix 44)
        (match (parse-resp-double (sub buf lstart cr))
-         ((Err e) (values -1 0 (RespNull) (DecAttr 0) e))
-         ((Ok d) (values 0 next (RespDouble d) (DecAttr 0) ""))))
+         ((Err e) (dec-err e))
+         ((Ok d) (dec-ok next (RespDouble d)))))
       ((fx= prefix 40)
        (let ((line (sub buf lstart cr)))
-         (if (valid-bignum-p line) (values 0 next (RespBigNum line) (DecAttr 0) "")
-           (values -1 0 (RespNull) (DecAttr 0) "protocol: invalid RESP3 bignum"))))
+         (if (valid-bignum-p line) (dec-ok next (RespBigNum line))
+           (dec-err "protocol: invalid RESP3 bignum"))))
       ((fx= prefix 33)
        (let ((blen (parse-resp-len-i buf lstart cr nil -1)))
-         (if (fx< blen 0) (values -1 0 (RespNull) (DecAttr 0) (resp-len-err blen))
+         (if (fx< blen 0) (dec-err (resp-len-err blen))
            (bind ((np i64) (body str) (emsg str)) (decode-bulk-payload-v buf n next blen)
-             (if (fx< np 0) (values -1 0 (RespNull) (DecAttr 0) emsg)
-               (values 0 np (RespBlobError body) (DecAttr 0) ""))))))
+             (if (fx< np 0) (dec-err emsg) (dec-ok np (RespBlobError body)))))))
       ((fx= prefix 61)
        (let ((blen (parse-resp-len-i buf lstart cr nil -1)))
          (cond
-           ((fx< blen 0) (values -1 0 (RespNull) (DecAttr 0) (resp-len-err blen)))
-           ((fx< blen 4) (values -1 0 (RespNull) (DecAttr 0) "protocol: RESP3 verbatim length < 4"))
+           ((fx< blen 0) (dec-err (resp-len-err blen)))
+           ((fx< blen 4) (dec-err "protocol: RESP3 verbatim length < 4"))
            (t (bind ((np i64) (body str) (emsg str)) (decode-bulk-payload-v buf n next blen)
                 (cond
-                  ((fx< np 0) (values -1 0 (RespNull) (DecAttr 0) emsg))
-                  ((not (fx= (byte body 3) 58)) (values -1 0 (RespNull) (DecAttr 0) "protocol: RESP3 verbatim missing ':' separator"))
-                  (t (values 0 np (RespVerbatim (sub body 0 3) (sub body 4 (len body))) (DecAttr 0) ""))))))))
-      (t (values -1 0 (RespNull) (DecAttr 0) "protocol: unknown RESP prefix byte"))))
+                  ((fx< np 0) (dec-err emsg))
+                  ((not (fx= (byte body 3) 58)) (dec-err "protocol: RESP3 verbatim missing ':' separator"))
+                  (t (dec-ok np (RespVerbatim (sub body 0 3) (sub body 4 (len body)))))))))))
+      (t (dec-err "protocol: unknown RESP prefix byte"))))
 
   ;; Decode one RESP leaf or container step returning unboxed (values kind next-pos val frame err):
   ;; kind=0 deliver val, kind=1 push frame, kind=-1 return Err err (zero Ok/cons boxes per token).
   (def- decode-resp-step ((buf str) (n i64) (prefix i64) (lstart i64)) -> (values i64 i64 RespVal RespDecFrame str)
     (cond
-      ((or (fx= prefix 13) (fx= prefix 10)) (values -1 0 (RespNull) (DecAttr 0) "protocol: bare CR or LF in RESP header line"))
+      ((or (fx= prefix 13) (fx= prefix 10)) (dec-err "protocol: bare CR or LF in RESP header line"))
       ((fx= prefix 36) (decode-bulk-fast buf n lstart))
       (t
        (let ((cr (find-crlf buf n lstart 65536)))
          (cond
-           ((fx= cr -1) (values -1 0 (RespNull) (DecAttr 0) "incomplete: header line awaiting CRLF"))
-           ((fx= cr -2) (values -1 0 (RespNull) (DecAttr 0) "limit: RESP header line exceeds 64 KiB"))
-           ((fx= cr -3) (values -1 0 (RespNull) (DecAttr 0) "protocol: bare CR or LF in RESP header line"))
+           ((fx= cr -1) (dec-err "incomplete: header line awaiting CRLF"))
+           ((fx= cr -2) (dec-err "limit: RESP header line exceeds 64 KiB"))
+           ((fx= cr -3) (dec-err "protocol: bare CR or LF in RESP header line"))
            (t
             (let ((next (fx+ cr 2)))
               (cond
                 ((or (fx= prefix 42) (fx= prefix 126) (fx= prefix 62))
-                 (let ((cnt (parse-resp-len-i buf lstart cr (fx= prefix 42) -1)))
+                 (let ((sk (cond ((fx= prefix 42) 0) ((fx= prefix 126) 1) (t 2)))
+                       (cnt (parse-resp-len-i buf lstart cr (fx= prefix 42) -1)))
                    (cond
-                     ((fx< cnt -1) (values -1 0 (RespNull) (DecAttr 0) (resp-len-err cnt)))
-                     ((and (fx= prefix 42) (fx= cnt -1)) (values 0 next (RespNull) (DecAttr 0) ""))
+                     ((fx< cnt -1) (dec-err (resp-len-err cnt)))
+                     ((and (fx= sk 0) (fx= cnt -1)) (dec-ok next (RespNull)))
                      ((or (fx< cnt 0) (fx> cnt 65536))
-                      (values -1 0 (RespNull) (DecAttr 0)
-                        (cond ((fx= prefix 42) "limit: RESP array length out of bounds")
-                              ((fx= prefix 126) "limit: RESP3 set length out of bounds")
-                              (t "limit: RESP3 push length out of bounds"))))
-                     ((fx= cnt 0)
-                      (values 0 next (cond ((fx= prefix 42) (RespArray nil)) ((fx= prefix 126) (RespSet nil)) (t (RespPush nil)))
-                        (DecAttr 0) ""))
-                     (t (values 1 next (RespNull) (DecSeq (cond ((fx= prefix 42) 0) ((fx= prefix 126) 1) (t 2)) cnt nil) "")))))
+                      (dec-err (case sk (0 "limit: RESP array length out of bounds")
+                                 (1 "limit: RESP3 set length out of bounds")
+                                 (else "limit: RESP3 push length out of bounds"))))
+                     ((fx= cnt 0) (dec-ok next (wrap-seq-val sk nil)))
+                     (t (values 1 next (RespNull) (DecSeq sk cnt nil) "")))))
                 ((fx= prefix 37)
                  (let ((cnt (parse-resp-len-i buf lstart cr nil -1)))
                    (cond
-                     ((fx< cnt 0) (values -1 0 (RespNull) (DecAttr 0) (resp-len-err cnt)))
-                     ((fx> cnt 65536) (values -1 0 (RespNull) (DecAttr 0) "limit: RESP3 map length out of bounds"))
-                     ((fx= cnt 0) (values 0 next (RespMap nil) (DecAttr 0) ""))
+                     ((fx< cnt 0) (dec-err (resp-len-err cnt)))
+                     ((fx> cnt 65536) (dec-err "limit: RESP3 map length out of bounds"))
+                     ((fx= cnt 0) (dec-ok next (RespMap nil)))
                      (t (values 1 next (RespNull) (DecMap cnt nil nil) "")))))
                 ((fx= prefix 124)
                  (let ((cnt (parse-resp-len-i buf lstart cr nil -1)))
                    (cond
-                     ((fx< cnt 0) (values -1 0 (RespNull) (DecAttr 0) (resp-len-err cnt)))
-                     ((fx> cnt 65536)
-                      (values -1 0 (RespNull) (DecAttr 0) "limit: RESP3 attribute length out of bounds"))
+                     ((fx< cnt 0) (dec-err (resp-len-err cnt)))
+                     ((fx> cnt 65536) (dec-err "limit: RESP3 attribute length out of bounds"))
                      (t (values 1 next (RespNull) (DecAttr (fxshl cnt 1)) "")))))
                 (t (decode-leaf-frame prefix buf n lstart cr next))))))))))
 
-  ;; Purely self-tail-recursive flat DecSeq leaf decoder returning (values npos rem items) (zero DecSeq/Ok/DecAttr churn).
+  ;; Shared bailout return for decode-leaf-fast (avoids 7 repeated (values -1 (RespNull)) constructors -> compact Wasm32!).
+  (def- dlf-miss () -> (values i64 RespVal) (values -1 (RespNull)))
+
+  ;; Decode one flat RESP3 leaf ($, _, #, :, +) at pos, returning (values next-pos val) or (-1, RespNull) to bail out.
+  ;; Shared by both decode-seq-fast and decode-map-fast for zero duplication and tiny Wasm32 footprint!
+  (def- decode-leaf-fast ((buf str) (n i64) (pos i64)) -> (values i64 RespVal)
+    (let ((prefix (byte buf pos)) (lstart (fx+ pos 1)))
+      (cond
+        ((fx= prefix 36)
+         (let ((pk (fast-bulk-packed buf n lstart)))
+           (if (fx>= pk 0)
+             (let* ((bs (fxshr pk 8)) (end (fx+ bs (fxand pk 255))))
+               (values (fx+ end 2) (RespBulk (sub buf bs end))))
+             (dlf-miss))))
+        ((fx= prefix 95)
+         (if (and (fx< (fx+ pos 2) n) (fx= (byte buf lstart) 13) (fx= (byte buf (fx+ pos 2)) 10))
+           (values (fx+ pos 3) (RespNull)) (dlf-miss)))
+        ((fx= prefix 35)
+         (if (and (fx< (fx+ pos 3) n) (fx= (byte buf (fx+ pos 2)) 13) (fx= (byte buf (fx+ pos 3)) 10))
+           (let ((bc (byte buf lstart)))
+             (cond ((fx= bc 116) (values (fx+ pos 4) (RespBool t)))
+                   ((fx= bc 102) (values (fx+ pos 4) (RespBool nil)))
+                   (t (dlf-miss))))
+           (dlf-miss)))
+        ((or (fx= prefix 58) (fx= prefix 43))
+         (let ((cr (find-crlf buf n lstart 65536)))
+           (cond
+             ((fx< cr 0) (dlf-miss))
+             ((fx= prefix 43) (values (fx+ cr 2) (RespSimple (sub buf lstart cr))))
+             (t (let ((v (parse-resp-len-i buf lstart cr nil -1)))
+                  (if (fx< v 0) (dlf-miss) (values (fx+ cr 2) (RespInt v))))))))
+        (t (dlf-miss)))))
+
+  ;; Purely self-tail-recursive flat DecSeq leaf decoder returning (values npos rem items) (zero DecSeq/Ok/DecAttr churn!).
   (def- decode-seq-fast ((buf str) (n i64) (pos i64) (rem i64) (items (list RespVal)))
       -> (values i64 i64 (list RespVal))
     (if (or (fx<= rem 0) (fx>= pos n))
       (values pos rem items)
-      (let ((prefix (byte buf pos)) (lstart (fx+ pos 1)))
-        (cond
-          ((fx= prefix 36)
-           (let ((pk (fast-bulk-packed buf n lstart)))
-             (if (fx>= pk 0)
-               (let* ((bs (fxshr pk 8)) (end (fx+ bs (fxand pk 255))))
-                 (decode-seq-fast buf n (fx+ end 2) (fx- rem 1) (cons (RespBulk (sub buf bs end)) items)))
-               (values pos rem items))))
-          ((or (fx= prefix 58) (fx= prefix 43))
-           (let ((cr (find-crlf buf n lstart 65536)))
-             (cond
-               ((fx< cr 0) (values pos rem items))
-               ((fx= prefix 43) (decode-seq-fast buf n (fx+ cr 2) (fx- rem 1) (cons (RespSimple (sub buf lstart cr)) items)))
-               (t (let ((v (parse-resp-len-i buf lstart cr nil -1)))
-                    (if (fx< v 0) (values pos rem items)
-                      (decode-seq-fast buf n (fx+ cr 2) (fx- rem 1) (cons (RespInt v) items))))))))
-          (t (values pos rem items))))))
+      (bind ((p1 i64) (v RespVal)) (decode-leaf-fast buf n pos)
+        (if (fx< p1 0)
+          (values pos rem items)
+          (decode-seq-fast buf n p1 (fx- rem 1) (cons v items))))))
 
-  ;; Strictly self-tail-recursive explicit-stack RESP3/RESP2 decoder with zero-churn flat DecSeq fast path (O(1) stack).
+  ;; Purely self-tail-recursive flat DecMap pair decoder returning (values npos rem entries) (zero DecMap heap churn!).
+  (def- decode-map-fast ((buf str) (n i64) (pos i64) (rem i64) (depth i64) (entries (list (pair RespVal RespVal))))
+      -> (values i64 i64 (list (pair RespVal RespVal)))
+    (if (or (fx<= rem 0) (fx>= pos n))
+      (values pos rem entries)
+      (bind ((vp i64) (k RespVal)) (decode-leaf-fast buf n pos)
+        (if (or (fx< vp 0) (fx>= vp n))
+          (values pos rem entries)
+          (bind ((p2 i64) (v RespVal))
+                (if (and (fx= (byte buf vp) 42) (fx< depth 64))
+                  (let* ((cr (find-crlf buf n (fx+ vp 1) 65536))
+                         (cnt (if (fx< cr 0) -1 (parse-resp-len-i buf (fx+ vp 1) cr nil -1))))
+                    (if (or (fx<= cnt 0) (fx> cnt 65536))
+                      (dlf-miss)
+                      (bind ((ap i64) (ar i64) (its (list RespVal))) (decode-seq-fast buf n (fx+ cr 2) cnt nil)
+                        (if (fx= ar 0) (values ap (RespArray (reverse its))) (dlf-miss)))))
+                  (decode-leaf-fast buf n vp))
+            (if (fx< p2 0)
+              (values pos rem entries)
+              (decode-map-fast buf n p2 (fx- rem 1) depth (cons (cons k v) entries))))))))
+
+  ;; Strictly self-tail-recursive explicit-stack RESP3/RESP2 decoder with zero-churn flat DecSeq & DecMap fast paths (O(1) stack).
   (def- decode-resp-loop ((buf str) (n i64) (pos i64) (depth i64) (frames (list RespDecFrame)))
       -> (Result (pair RespVal i64) str)
     (cond
@@ -592,27 +672,31 @@
       (t
        (bind ((kind i64) (npos i64) (lval RespVal) (frm RespDecFrame) (emsg str))
              (decode-resp-step buf n (byte buf pos) (fx+ pos 1))
-         (cond
-           ((fx= kind 0)
-            (bind ((done bool) (v RespVal) (fs (list RespDecFrame)) (d1 i64))
-              (deliver-resp-frames lval frames depth)
-              (if done (Ok (cons v npos)) (decode-resp-loop buf n npos d1 fs))))
-           ((fx= kind 1)
-            (let ((d1 (fx+ depth 1)))
-              (if (fx> d1 64)
-                (Err "limit: RESP nesting depth exceeds 64")
-                (match frm
-                  ((DecSeq sk srem sitems)
-                   (bind ((p2 i64) (r2 i64) (its2 (list RespVal))) (decode-seq-fast buf n npos srem sitems)
-                     (cond
-                       ((and (fx= r2 0) (null frames)) (Ok (cons (wrap-seq-val sk (reverse its2)) p2)))
-                       ((fx= r2 0)
-                        (bind ((dn2 bool) (v2 RespVal) (fs2 (list RespDecFrame)) (d2 i64))
-                          (deliver-resp-frames (wrap-seq-val sk (reverse its2)) frames depth)
-                          (if dn2 (Ok (cons v2 p2)) (decode-resp-loop buf n p2 d2 fs2))))
-                       (t (decode-resp-loop buf n p2 d1 (cons (DecSeq sk r2 its2) frames))))))
-                  (_ (decode-resp-loop buf n npos d1 (cons frm frames)))))))
-           (t (Err emsg)))))))
+         (if (fx< kind 0)
+           (Err emsg)
+           (let ((d1 (fx+ depth 1)))
+             (if (and (fx= kind 1) (fx> d1 64))
+               (Err "limit: RESP nesting depth exceeds 64")
+               (bind ((dp i64) (dv (? RespVal)) (dfrm RespDecFrame))
+                     (if (fx= kind 0)
+                       (values npos lval frm)
+                       (match frm
+                         ((DecSeq sk srem sitems)
+                          (bind ((p2 i64) (r2 i64) (its2 (list RespVal))) (decode-seq-fast buf n npos srem sitems)
+                            (if (fx= r2 0)
+                              (values p2 (wrap-seq-val sk (reverse its2)) frm)
+                              (values p2 nil (DecSeq sk r2 its2)))))
+                         ((DecMap mrem _ mentries)
+                          (bind ((p2 i64) (r2 i64) (es2 (list (pair RespVal RespVal)))) (decode-map-fast buf n npos mrem d1 mentries)
+                            (if (fx= r2 0)
+                              (values p2 (RespMap (reverse es2)) frm)
+                              (values p2 nil (DecMap r2 nil es2)))))
+                         (_ (values npos nil frm))))
+                 (if (null dv)
+                   (decode-resp-loop buf n dp d1 (cons dfrm frames))
+                   (bind ((done bool) (v RespVal) (fs (list RespDecFrame)) (d2 i64))
+                     (deliver-resp-frames dv frames depth)
+                     (if done (Ok (cons v dp)) (decode-resp-loop buf n dp d2 fs))))))))))))
 
   ;; Decode one RESP3/RESP2 frame starting at pos, returning (Ok (cons RespVal next-pos)).
   (def resp-decode-at ((buf str) (pos i64)) -> (Result (pair RespVal i64) str)

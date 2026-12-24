@@ -126,9 +126,14 @@
       ((str-lt (car b) (car a)) (merge-str-lists a (cdr b) (cons (car b) acc)))
       (t (merge-str-lists (cdr a) b (cons (car a) acc)))))
 
-  ;; Wrap each string in a singleton run for bottom-up merge sort.
+  ;; Group input strings into ascending 2-element runs for bottom-up merge sort (halves merge passes and cons churn!).
   (def- msort-str-init ((xs (list str)) (acc (list (list str)))) -> (list (list str))
-    (if (null xs) acc (msort-str-init (cdr xs) (cons (list (car xs)) acc))))
+    (cond
+      ((null xs) acc)
+      ((null (cdr xs)) (cons (list (car xs)) acc))
+      (t
+       (let ((a (car xs)) (b (cadr xs)))
+         (msort-str-init (cddr xs) (cons (if (str-lt b a) (list b a) (list a b)) acc))))))
 
   ;; Perform one pairwise merge pass over sorted string runs.
   (def- msort-str-pass ((runs (list (list str))) (acc (list (list str)))) -> (list (list str))
@@ -319,11 +324,12 @@
         (any-live-dot-map (get adds elem) (orset-tombstones s))
         nil)))
 
-  ;; Return the sorted list of all elements currently present in the OR-Set (zero map-keys allocation).
+  ;; Return the sorted list of all elements currently present in the OR-Set (zero map-keys alloc + O(1) zero-tombstone fast path).
   (def orset-elements ((s ORSet)) -> (list str)
     (let* ((tombs (orset-tombstones s))
+           (has-t (fx> (len tombs) 0))
            (live (map-fold (lambda ((acc (list str)) (e str) (edots (map str bool))) -> (list str)
-                             (if (any-live-dot-map edots tombs) (cons e acc) acc))
+                             (if (if has-t (any-live-dot-map edots tombs) (fx> (len edots) 0)) (cons e acc) acc))
                            nil (orset-adds s))))
       (sort-strings live)))
 
@@ -526,22 +532,27 @@
     (strbuf-push-byte! (strbuf-push-i64! sb n) 59))
 
   ;; Parse canonical unsigned decimal digits from pos up to delim (-1 = end of string), returning (values next-pos val);
-  ;; next-pos == -1 on empty, leading zero, bad char, or > crdt-fx-cap (zero hardware division, zero cons allocation).
+  ;; next-pos == -1 on empty, leading zero, bad char, or > crdt-fx-cap (1-digit inline fast path, zero division/cons!).
   (def- dec-uint-until ((s str) (pos i64) (n i64) (delim i64) (acc i64) (ndig i64)) -> (values i64 i64)
-    (if (fx>= pos n)
-      (if (and (fx= delim -1) (fx> ndig 0)) (values pos acc) (values -1 0))
-      (let ((b (byte s pos)))
-        (cond
-          ((fx= b delim) (if (fx> ndig 0) (values (fx+ pos 1) acc) (values -1 0)))
-          ((and (fx>= b 48) (fx<= b 57))
-           (let ((d (fx- b 48)))
-             (cond
-               ((and (fx= ndig 1) (fx= acc 0)) (values -1 0))
-               ((or (fx> acc 115292150460684697)
-                    (and (fx= acc 115292150460684697) (fx> d 5)))
-                (values -1 0))
-               (t (dec-uint-until s (fx+ pos 1) n delim (fx+ (fx* acc 10) d) (fx+ ndig 1))))))
-          (t (values -1 0))))))
+    (cond
+      ((and (fx= ndig 0) (fx>= delim 0) (fx< (fx+ pos 1) n) (fx= (byte s (fx+ pos 1)) delim))
+       (let ((d0 (fx- (byte s pos) 48)))
+         (if (and (fx>= d0 0) (fx<= d0 9)) (values (fx+ pos 2) d0) (values -1 0))))
+      ((fx>= pos n)
+       (if (and (fx= delim -1) (fx> ndig 0)) (values pos acc) (values -1 0)))
+      (t
+       (let ((b (byte s pos)))
+         (cond
+           ((fx= b delim) (if (fx> ndig 0) (values (fx+ pos 1) acc) (values -1 0)))
+           ((and (fx>= b 48) (fx<= b 57))
+            (let ((d (fx- b 48)))
+              (cond
+                ((and (fx= ndig 1) (fx= acc 0)) (values -1 0))
+                ((or (fx> acc 115292150460684697)
+                     (and (fx= acc 115292150460684697) (fx> d 5)))
+                 (values -1 0))
+                (t (dec-uint-until s (fx+ pos 1) n delim (fx+ (fx* acc 10) d) (fx+ ndig 1))))))
+           (t (values -1 0)))))))
 
   ;; Decode a ";"-terminated canonical signed integer in [-cap, cap] starting at pos ("-0" rejected); next-pos -1 on err.
   (def- dec-i64 ((s str) (pos i64) (n i64)) -> (values i64 i64)
@@ -562,8 +573,7 @@
     (bind ((start i64) (slen i64)) (dec-uint-until s pos n 58 0 0)
       (if (or (fx< start 0) (fx> slen (fx- n start)))
         (values -1 "")
-        (let ((end (fx+ start slen)))
-          (values end (sub s start end))))))
+        (let ((end (fx+ start slen))) (values end (sub s start end))))))
 
   ;; Return t iff key k may follow prev in a canonical strictly ascending (duplicate-free) key sequence.
   (def- key-follows ((prev (? str)) (k str)) -> bool
@@ -576,10 +586,15 @@
       (let ((k (car ks)))
         (sb-enc-i64-map-loop! (cdr ks) m (sb-enc-i64! (sb-enc-str! sb k) (get-or m k 0))))))
 
-  ;; Append a deterministic count-prefixed (map str i64) directly into !strbuf.
+  ;; Append a deterministic count-prefixed (map str i64) directly into !strbuf (0-entry & 1-entry zero-sort fast paths!).
   (def- sb-enc-i64-map! ((sb !strbuf) (m (map str i64))) -> !strbuf
-    (let ((ks (sort-strings (map-keys m))))
-      (sb-enc-i64-map-loop! ks m (sb-enc-i64! sb (len m)))))
+    (let ((cnt (len m)))
+      (cond
+        ((fx= cnt 0) (strbuf-push-str! sb "0;"))
+        ((fx= cnt 1)
+         (let ((k (car (map-keys m))))
+           (sb-enc-i64! (sb-enc-str! (strbuf-push-str! sb "1;") k) (get-or m k 0))))
+        (t (sb-enc-i64-map-loop! (sort-strings (map-keys m)) m (sb-enc-i64! sb cnt))))))
 
   ;; Decode rem entries of a canonical (map str i64) into affine !map: strictly ascending keys, values in [1, cap].
   (def- dec-i64-map-loop ((s str) (pos i64) (n i64) (rem i64) (prev (? str))
@@ -605,10 +620,13 @@
   (def- sb-enc-bool-map-loop! ((ks (list str)) (sb !strbuf)) -> !strbuf
     (if (null ks) sb (sb-enc-bool-map-loop! (cdr ks) (sb-enc-str! sb (car ks)))))
 
-  ;; Append a deterministic count-prefixed (map str bool) set directly into !strbuf.
+  ;; Append a deterministic count-prefixed (map str bool) set directly into !strbuf (0-entry & 1-entry zero-sort fast paths!).
   (def- sb-enc-bool-map! ((sb !strbuf) (m (map str bool))) -> !strbuf
-    (let ((ks (sort-strings (map-keys m))))
-      (sb-enc-bool-map-loop! ks (sb-enc-i64! sb (len m)))))
+    (let ((cnt (len m)))
+      (cond
+        ((fx= cnt 0) (strbuf-push-str! sb "0;"))
+        ((fx= cnt 1) (sb-enc-str! (strbuf-push-str! sb "1;") (car (map-keys m))))
+        (t (sb-enc-bool-map-loop! (sort-strings (map-keys m)) (sb-enc-i64! sb cnt))))))
 
   ;; Decode rem strictly ascending keys of a (map str bool) set into affine !map starting at pos.
   (def- dec-bool-map-loop ((s str) (pos i64) (n i64) (rem i64) (prev (? str))
