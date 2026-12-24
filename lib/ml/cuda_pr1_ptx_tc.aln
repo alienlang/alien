@@ -72,10 +72,7 @@
                      (o0 str) (o1 str) (o2 str) (o3 str) (o4 str) (o5 str)) -> (list str)
     (list (cat "mul.f32 " o0 ", " a0 ", 0f3E800000")
           (cat "add.f32 %ft0, " a0 ", " a2) (cat "add.f32 %ft1, %ft0, " a1) (cat "sub.f32 %ft2, %ft0, " a1)
-          (cat "mul.f32 " o1 ", %ft1, 0fBE2AAAAB") (cat "mul.f32 " o2 ", %ft2, 0fBE2AAAAB")
-          (cat "mul.f32 %ft0, " a0 ", 0f3D2AAAAB") (cat "fma.rn.f32 %ft0, " a2 ", 0f3E2AAAAB, %ft0")
-          (cat "mul.f32 %ft1, " a1 ", 0f3DAAAAAB")
-          (cat "add.f32 " o3 ", %ft0, %ft1") (cat "sub.f32 " o4 ", %ft0, %ft1") (cat "mov.f32 " o5 ", " a2)))
+          (cat "  mul.f32 " o1 ", %ft1, 0fBE2AAAAB;\n  mul.f32 " o2 ", %ft2, 0fBE2AAAAB;\n  mul.f32 %ft0, " a0 ", 0f3D2AAAAB;\n  fma.rn.f32 %ft0, " a2 ", 0f3E2AAAAB, %ft0;\n  mul.f32 %ft1, " a1 ", 0f3DAAAAAB;\n  add.f32 " o3 ", %ft0, %ft1;\n  sub.f32 " o4 ", %ft0, %ft1;") (cat "mov.f32 " o5 ", " a2)))
 
   ;; Emits 1D Winograd B^T transform (6 -> 6): in = (d0..d5) -> out = (y0..y5). Uses %ft0..%ft3.
   (def- emit-wino-bt ((d0 str) (d1 str) (d2 str) (d3 str) (d4 str) (d5 str)
@@ -85,8 +82,7 @@
           (cat "fma.rn.f32 %ft0, " d2 ", 0fC0800000, " d4) (cat "fma.rn.f32 %ft1, " d1 ", 0fC0800000, " d3)
           (cat "add.f32 " y1 ", %ft0, %ft1") (cat "sub.f32 " y2 ", %ft0, %ft1")
           (cat "sub.f32 %ft0, " d4 ", " d2) (cat "fma.rn.f32 %ft1, " d1 ", 0fC0000000, " d3)
-          (cat "add.f32 %ft1, %ft1, " d3) (cat "add.f32 " y3 ", %ft0, %ft1") (cat "sub.f32 " y4 ", %ft0, %ft1")
-          (cat "mul.f32 %ft0, " d1 ", 0f40800000") (cat "fma.rn.f32 %ft0, " d3 ", 0fC0A00000, %ft0")
+          (cat "add.f32 %ft1, %ft1, " d3) (cat "  add.f32 " y3 ", %ft0, %ft1;\n  sub.f32 " y4 ", %ft0, %ft1;\n  mul.f32 %ft0, " d1 ", 0f40800000;\n  fma.rn.f32 %ft0, " d3 ", 0fC0A00000, %ft0;")
           (cat "add.f32 " y5 ", %ft0, " d5)))
 
   ;; Emits 1D Winograd A^T transform (6 -> 4): in = (m0..m5) -> out = (o0..o3). Uses %ft0..%ft3.
@@ -94,23 +90,15 @@
                       (o0 str) (o1 str) (o2 str) (o3 str)) -> (list str)
     (list (cat "add.f32 %ft0, " m1 ", " m2) (cat "sub.f32 %ft1, " m1 ", " m2)
           (cat "add.f32 %ft2, " m3 ", " m4) (cat "sub.f32 %ft3, " m3 ", " m4)
-          (cat "add.f32 " o0 ", " m0 ", %ft0") (cat "add.f32 " o0 ", " o0 ", %ft2")
-          (cat "fma.rn.f32 " o1 ", %ft3, 0f40000000, %ft1")
-          (cat "fma.rn.f32 " o2 ", %ft2, 0f40800000, %ft0")
-          (cat "fma.rn.f32 " o3 ", %ft3, 0f41000000, %ft1") (cat "add.f32 " o3 ", " o3 ", " m5)))
+          (cat "  add.f32 " o0 ", " m0 ", %ft0;\n  add.f32 " o0 ", " o0 ", %ft2;\n  fma.rn.f32 " o1 ", %ft3, 0f40000000, %ft1;\n  fma.rn.f32 " o2 ", %ft2, 0f40800000, %ft0;\n  fma.rn.f32 " o3 ", %ft3, 0f41000000, %ft1;") (cat "add.f32 " o3 ", " o3 ", " m5)))
 
   ;; 1. Winograd F(4x4, 3x3) filter transform FP32: w[Co, Ci, 3, 3] -> U[36, Co, Ci].
   (def pr1-wino4-filter-f32-ptx () -> str
     (ptx-entry "pr1_wino4_filter_f32"
-      '("  .param .u64 p_w, .param .u64 p_wl, .param .u64 p_u, .param .u64 p_ul,"
-        "  .param .u32 p_Co, .param .u32 p_Ci")
+      '("  .param .u64 p_w, .param .u64 p_wl, .param .u64 p_u, .param .u64 p_ul,\n  .param .u32 p_Co, .param .u32 p_Ci")
       ".maxntid 256, 1, 1"
       (list
-        '("  .reg .pred %p<2>;" "  .reg .b32 %r<10>;" "  .reg .f32 %g<9>, %t<18>, %u<6>, %ft<4>;" "  .reg .b64 %rd<10>;"
-          "ld.param.u64 %rd1, [p_w]" "ld.param.u64 %rd2, [p_u]" "ld.param.u32 %r1, [p_Co]" "ld.param.u32 %r2, [p_Ci]"
-          "mul.lo.u32 %r3, %r1, %r2" "mov.u32 %r4, %ctaid.x" "shl.b32 %r4, %r4, 8" "mov.u32 %r5, %tid.x"
-          "add.u32 %r6, %r4, %r5" "setp.ge.u32 %p1, %r6, %r3" "@%p1 bra L_done"
-          "mul.wide.u32 %rd3, %r6, 36" "add.u64 %rd3, %rd1, %rd3")
+        '("  .reg .pred %p<2>;\n  .reg .b32 %r<10>;\n  .reg .f32 %g<9>, %t<18>, %u<6>, %ft<4>;\n  .reg .b64 %rd<10>;\n  ld.param.u64 %rd1, [p_w];\n  ld.param.u64 %rd2, [p_u];\n  ld.param.u32 %r1, [p_Co];\n  ld.param.u32 %r2, [p_Ci];\n  mul.lo.u32 %r3, %r1, %r2;\n  mov.u32 %r4, %ctaid.x;\n  shl.b32 %r4, %r4, 8;\n  mov.u32 %r5, %tid.x;\n  add.u32 %r6, %r4, %r5;\n  setp.ge.u32 %p1, %r6, %r3;\n  @%p1 bra L_done;\n  mul.wide.u32 %rd3, %r6, 36;\n  add.u64 %rd3, %rd1, %rd3;")
         (map-range 0 9 (lambda ((i i64)) (list (cat "ld.global.nc.f32 %g" (str i) ", [%rd3 + " (str (fx* i 4)) "]"))))
         (map-range 0 3 (lambda ((c i64))
           (emit-wino-g (lr "g" c) (lr "g" (fx+ 3 c)) (lr "g" (fx+ 6 c))
@@ -127,38 +115,25 @@
   ;; 2. Winograd F(4x4, 3x3) input transform FP32: x[B, Ci, H, W] -> V[36, Ci, P] (P = B * nH * nW, pad=1).
   (def pr1-wino4-input-f32-ptx () -> str
     (ptx-entry "pr1_wino4_input_f32"
-      '("  .param .u64 p_x, .param .u64 p_xl, .param .u64 p_v, .param .u64 p_vl,"
-        "  .param .u32 p_Ci, .param .u32 p_H, .param .u32 p_W, .param .u32 p_nH, .param .u32 p_nW, .param .u32 p_P")
+      '("  .param .u64 p_x, .param .u64 p_xl, .param .u64 p_v, .param .u64 p_vl,\n  .param .u32 p_Ci, .param .u32 p_H, .param .u32 p_W, .param .u32 p_nH, .param .u32 p_nW, .param .u32 p_P")
       ".maxntid 256, 1, 1"
       (list
-        '("  .reg .pred %p<4>;" "  .reg .b32 %r<20>;" "  .reg .f32 %d<6>, %t<36>, %y<6>, %ft<4>;" "  .reg .b64 %rd<12>;"
-          "ld.param.u64 %rd1, [p_x]" "ld.param.u64 %rd2, [p_v]"
-          "ld.param.u32 %r1, [p_Ci]" "ld.param.u32 %r2, [p_H]" "ld.param.u32 %r3, [p_W]"
-          "ld.param.u32 %r4, [p_nH]" "ld.param.u32 %r5, [p_nW]" "ld.param.u32 %r6, [p_P]"
-          "mov.u32 %r7, %ctaid.x" "shl.b32 %r7, %r7, 8" "mov.u32 %r8, %tid.x" "add.u32 %r9, %r7, %r8"
-          "setp.ge.u32 %p1, %r9, %r6" "@%p1 bra L_done" "mov.u32 %r10, %ctaid.y"
-          "mul.lo.u32 %r11, %r4, %r5" "div.u32 %r12, %r9, %r11" "rem.u32 %r13, %r9, %r11"
-          "div.u32 %r14, %r13, %r5" "rem.u32 %r15, %r13, %r5"
-          "shl.b32 %r14, %r14, 2" "sub.s32 %r14, %r14, 1" "shl.b32 %r15, %r15, 2" "sub.s32 %r15, %r15, 1"
-          "mul.lo.u32 %r16, %r12, %r1" "add.u32 %r16, %r16, %r10"
-          "mul.wide.u32 %rd3, %r16, %r2" "mul.wide.u32 %rd4, %r3, 4" "mul.lo.u64 %rd3, %rd3, %rd4" "add.u64 %rd3, %rd1, %rd3")
+        '("  .reg .pred %p<4>;\n  .reg .b32 %r<20>;\n  .reg .f32 %d<6>, %t<36>, %y<6>, %ft<4>;\n  .reg .b64 %rd<12>;\n  ld.param.u64 %rd1, [p_x];\n  ld.param.u64 %rd2, [p_v];\n  ld.param.u32 %r1, [p_Ci];\n  ld.param.u32 %r2, [p_H];\n  ld.param.u32 %r3, [p_W];\n  ld.param.u32 %r4, [p_nH];\n  ld.param.u32 %r5, [p_nW];\n  ld.param.u32 %r6, [p_P];\n  mov.u32 %r7, %ctaid.x;\n  shl.b32 %r7, %r7, 8;\n  mov.u32 %r8, %tid.x;\n  add.u32 %r9, %r7, %r8;\n  setp.ge.u32 %p1, %r9, %r6;\n  @%p1 bra L_done;"
+          "  mov.u32 %r10, %ctaid.y;\n  mul.lo.u32 %r11, %r4, %r5;\n  div.u32 %r12, %r9, %r11;\n  rem.u32 %r13, %r9, %r11;\n  div.u32 %r14, %r13, %r5;\n  rem.u32 %r15, %r13, %r5;\n  shl.b32 %r14, %r14, 2;\n  sub.s32 %r14, %r14, 1;\n  shl.b32 %r15, %r15, 2;\n  sub.s32 %r15, %r15, 1;\n  mul.lo.u32 %r16, %r12, %r1;\n  add.u32 %r16, %r16, %r10;\n  mul.wide.u32 %rd3, %r16, %r2;\n  mul.wide.u32 %rd4, %r3, 4;\n  mul.lo.u64 %rd3, %rd3, %rd4;\n  add.u64 %rd3, %rd1, %rd3;")
         (map-range 0 6 (lambda ((r i64))
           (let ((b (fx* r 6)))
             (flat (list
-                    (list (cat "add.s32 %r17, %r14, " (str r)) "setp.lt.u32 %p2, %r17, %r2"
-                          "mul.wide.u32 %rd5, %r17, %r3" "shl.b64 %rd5, %rd5, 2" "add.u64 %rd5, %rd3, %rd5")
+                    (list (cat "add.s32 %r17, %r14, " (str r)) "  setp.lt.u32 %p2, %r17, %r2;\n  mul.wide.u32 %rd5, %r17, %r3;\n  shl.b64 %rd5, %rd5, 2;\n  add.u64 %rd5, %rd3, %rd5;")
                     (map-range 0 6 (lambda ((c i64))
                       (let ((lbl (cat "L_i" (str r) "_" (str c))))
                         (list (cat "mov.f32 %d" (str c) ", 0f00000000") (cat "add.s32 %r18, %r15, " (str c))
                               "setp.lt.u32 %p3, %r18, %r3" "and.pred %p3, %p2, %p3" (cat "@!%p3 bra " lbl)
-                              "mul.wide.u32 %rd6, %r18, 4" "add.u64 %rd6, %rd5, %rd6"
-                              (cat "ld.global.nc.f32 %d" (str c) ", [%rd6]") (cat lbl ":")))))
+                              (cat "  mul.wide.u32 %rd6, %r18, 4;\n  add.u64 %rd6, %rd5, %rd6;\n  ld.global.nc.f32 %d" (str c) ", [%rd6];\n" lbl ":")))))
                     (emit-wino-bt "%d0" "%d1" "%d2" "%d3" "%d4" "%d5"
                                   (lr "t" b) (lr "t" (fx+ b 1)) (lr "t" (fx+ b 2))
                                   (lr "t" (fx+ b 3)) (lr "t" (fx+ b 4)) (lr "t" (fx+ b 5))))
                   nil))))
-        '("mul.wide.u32 %rd7, %r10, %r6" "cvt.u64.u32 %rd8, %r9" "add.u64 %rd7, %rd7, %rd8"
-          "shl.b64 %rd7, %rd7, 2" "add.u64 %rd7, %rd2, %rd7" "mul.wide.u32 %rd9, %r1, %r6" "shl.b64 %rd9, %rd9, 2")
+        '("  mul.wide.u32 %rd7, %r10, %r6;\n  cvt.u64.u32 %rd8, %r9;\n  add.u64 %rd7, %rd7, %rd8;\n  shl.b64 %rd7, %rd7, 2;\n  add.u64 %rd7, %rd2, %rd7;\n  mul.wide.u32 %rd9, %r1, %r6;\n  shl.b64 %rd9, %rd9, 2;")
         (map-range 0 6 (lambda ((c i64))
           (append (emit-wino-bt (lr "t" c) (lr "t" (fx+ 6 c)) (lr "t" (fx+ 12 c))
                                 (lr "t" (fx+ 18 c)) (lr "t" (fx+ 24 c)) (lr "t" (fx+ 30 c))
@@ -171,10 +146,7 @@
   ;; Helper for pr1_wino4_bgemm_f32_64: emits 4x8 strict-IEEE FMA outer-product step for 1 K iteration.
   (def- emit-bgemm-kstep () -> (list str)
     (append
-      '("mul.lo.u32 %r14, %r13, 272" "add.u32 %r15, %r14, %r11" "add.u32 %r15, %r15, %r20"
-        "ld.shared.v4.f32 {%u0, %u1, %u2, %u3}, [%r15]"
-        "add.u32 %r16, %r14, %r12" "add.u32 %r16, %r16, %r21"
-        "ld.shared.v4.f32 {%v0, %v1, %v2, %v3}, [%r16]" "ld.shared.v4.f32 {%v4, %v5, %v6, %v7}, [%r16 + 128]")
+      '("  mul.lo.u32 %r14, %r13, 272;\n  add.u32 %r15, %r14, %r11;\n  add.u32 %r15, %r15, %r20;\n  ld.shared.v4.f32 {%u0, %u1, %u2, %u3}, [%r15];\n  add.u32 %r16, %r14, %r12;\n  add.u32 %r16, %r16, %r21;\n  ld.shared.v4.f32 {%v0, %v1, %v2, %v3}, [%r16];\n  ld.shared.v4.f32 {%v4, %v5, %v6, %v7}, [%r16 + 128];")
       (map-range 0 4 (lambda ((i i64))
         (map-range 0 8 (lambda ((j i64))
           (let ((a (lr "a" (fx+ (fx* i 8) j))))
@@ -183,46 +155,22 @@
   ;; 3. Winograd F(4x4, 3x3) 0-spill 68-reg strict-IEEE FP32 batched GEMM (Co=Ci=64).
   (def pr1-wino4-bgemm-f32-64-ptx () -> str
     (ptx-entry "pr1_wino4_bgemm_f32_64"
-      '("  .param .u64 p_u, .param .u64 p_ul, .param .u64 p_v, .param .u64 p_vl,"
-        "  .param .u64 p_m, .param .u64 p_ml, .param .u32 p_P")
+      '("  .param .u64 p_u, .param .u64 p_ul, .param .u64 p_v, .param .u64 p_vl,\n  .param .u64 p_m, .param .u64 p_ml, .param .u32 p_P")
       ".maxntid 128, 1, 1"
       (list
-        '("  .shared .align 16 .f32 sU[4352];" "  .shared .align 16 .f32 sV[4352];"
-          "  .reg .pred %p<4>;" "  .reg .b32 %r<26>;" "  .reg .f32 %a<32>, %u<4>, %v<8>;" "  .reg .b64 %rd<14>;"
-          "ld.param.u64 %rd1, [p_u]" "ld.param.u64 %rd2, [p_v]" "ld.param.u64 %rd3, [p_m]" "ld.param.u32 %r1, [p_P]"
-          "mov.u32 %r2, %ctaid.x" "shl.b32 %r2, %r2, 6" "mov.u32 %r3, %ctaid.y"
-          "mov.u32 %r4, %tid.x" "shr.u32 %r5, %r4, 3" "and.b32 %r6, %r4, 7" "mov.u32 %r20, sU" "mov.u32 %r21, sV"
-          "mul.wide.u32 %rd4, %r3, 16384" "add.u64 %rd1, %rd1, %rd4"
-          "mul.wide.u32 %rd5, %r3, %r1" "shl.b64 %rd5, %rd5, 8" "add.u64 %rd2, %rd2, %rd5" "add.u64 %rd3, %rd3, %rd5"
-          "mov.u32 %r7, %r4" "L_lu:" "setp.ge.u32 %p1, %r7, 1024" "@%p1 bra L_lu_d"
-          "shr.u32 %r8, %r7, 4" "and.b32 %r9, %r7, 15" "shl.b32 %r9, %r9, 2"
-          "mul.wide.u32 %rd6, %r7, 16" "add.u64 %rd6, %rd1, %rd6" "ld.global.nc.v4.f32 {%u0, %u1, %u2, %u3}, [%rd6]"
-          "mul.lo.u32 %r10, %r9, 68" "add.u32 %r10, %r10, %r8" "shl.b32 %r10, %r10, 2" "add.u32 %r10, %r10, %r20"
-          "st.shared.f32 [%r10], %u0" "st.shared.f32 [%r10 + 272], %u1"
-          "st.shared.f32 [%r10 + 544], %u2" "st.shared.f32 [%r10 + 816], %u3"
-          "add.u32 %r7, %r7, 128" "bra L_lu" "L_lu_d:"
-          "mov.u32 %r7, %r4" "L_lv:" "setp.ge.u32 %p1, %r7, 1024" "@%p1 bra L_lv_d"
-          "shr.u32 %r8, %r7, 4" "and.b32 %r9, %r7, 15" "shl.b32 %r9, %r9, 2" "add.u32 %r10, %r2, %r9"
-          "mov.f32 %v0, 0f00000000" "mov.f32 %v1, 0f00000000" "mov.f32 %v2, 0f00000000" "mov.f32 %v3, 0f00000000"
-          "add.u32 %r11, %r10, 4" "setp.le.u32 %p2, %r11, %r1" "@!%p2 bra L_lv0"
-          "mul.wide.u32 %rd6, %r8, %r1" "cvt.u64.u32 %rd7, %r10" "add.u64 %rd6, %rd6, %rd7"
-          "shl.b64 %rd6, %rd6, 2" "add.u64 %rd6, %rd2, %rd6" "ld.global.nc.v4.f32 {%v0, %v1, %v2, %v3}, [%rd6]"
-          "L_lv0:" "mul.lo.u32 %r12, %r8, 68" "add.u32 %r12, %r12, %r9"
-          "shl.b32 %r12, %r12, 2" "add.u32 %r12, %r12, %r21" "st.shared.v4.f32 [%r12], {%v0, %v1, %v2, %v3}"
-          "add.u32 %r7, %r7, 128" "bra L_lv" "L_lv_d:" "bar.sync 0")
+        '("  .shared .align 16 .f32 sU[4352];\n  .shared .align 16 .f32 sV[4352];\n  .reg .pred %p<4>;\n  .reg .b32 %r<26>;\n  .reg .f32 %a<32>, %u<4>, %v<8>;\n  .reg .b64 %rd<14>;\n  ld.param.u64 %rd1, [p_u];\n  ld.param.u64 %rd2, [p_v];\n  ld.param.u64 %rd3, [p_m];\n  ld.param.u32 %r1, [p_P];\n  mov.u32 %r2, %ctaid.x;\n  shl.b32 %r2, %r2, 6;\n  mov.u32 %r3, %ctaid.y;\n  mov.u32 %r4, %tid.x;\n  shr.u32 %r5, %r4, 3;\n  and.b32 %r6, %r4, 7;\n  mov.u32 %r20, sU;\n  mov.u32 %r21, sV;"
+          "  mul.wide.u32 %rd4, %r3, 16384;\n  add.u64 %rd1, %rd1, %rd4;\n  mul.wide.u32 %rd5, %r3, %r1;\n  shl.b64 %rd5, %rd5, 8;\n  add.u64 %rd2, %rd2, %rd5;\n  add.u64 %rd3, %rd3, %rd5;\n  mov.u32 %r7, %r4;\nL_lu:\n  setp.ge.u32 %p1, %r7, 1024;\n  @%p1 bra L_lu_d;\n  shr.u32 %r8, %r7, 4;\n  and.b32 %r9, %r7, 15;\n  shl.b32 %r9, %r9, 2;\n  mul.wide.u32 %rd6, %r7, 16;\n  add.u64 %rd6, %rd1, %rd6;\n  ld.global.nc.v4.f32 {%u0, %u1, %u2, %u3}, [%rd6];\n  mul.lo.u32 %r10, %r9, 68;"
+          "  add.u32 %r10, %r10, %r8;\n  shl.b32 %r10, %r10, 2;\n  add.u32 %r10, %r10, %r20;\n  st.shared.f32 [%r10], %u0;\n  st.shared.f32 [%r10 + 272], %u1;\n  st.shared.f32 [%r10 + 544], %u2;\n  st.shared.f32 [%r10 + 816], %u3;\n  add.u32 %r7, %r7, 128;\n  bra L_lu;\nL_lu_d:\n  mov.u32 %r7, %r4;\nL_lv:\n  setp.ge.u32 %p1, %r7, 1024;\n  @%p1 bra L_lv_d;\n  shr.u32 %r8, %r7, 4;\n  and.b32 %r9, %r7, 15;\n  shl.b32 %r9, %r9, 2;\n  add.u32 %r10, %r2, %r9;\n  mov.f32 %v0, 0f00000000;"
+          "  mov.f32 %v1, 0f00000000;\n  mov.f32 %v2, 0f00000000;\n  mov.f32 %v3, 0f00000000;\n  add.u32 %r11, %r10, 4;\n  setp.le.u32 %p2, %r11, %r1;\n  @!%p2 bra L_lv0;\n  mul.wide.u32 %rd6, %r8, %r1;\n  cvt.u64.u32 %rd7, %r10;\n  add.u64 %rd6, %rd6, %rd7;\n  shl.b64 %rd6, %rd6, 2;\n  add.u64 %rd6, %rd2, %rd6;\n  ld.global.nc.v4.f32 {%v0, %v1, %v2, %v3}, [%rd6];\nL_lv0:\n  mul.lo.u32 %r12, %r8, 68;\n  add.u32 %r12, %r12, %r9;\n  shl.b32 %r12, %r12, 2;\n  add.u32 %r12, %r12, %r21;"
+          "  st.shared.v4.f32 [%r12], {%v0, %v1, %v2, %v3};\n  add.u32 %r7, %r7, 128;\n  bra L_lv;\nL_lv_d:\n  bar.sync 0;")
         (zero-f32s "a" 32)
-        '("shl.b32 %r11, %r5, 4" "shl.b32 %r12, %r6, 4" "mov.u32 %r13, 0"
-          "L_k:" "setp.ge.u32 %p1, %r13, 64" "@%p1 bra L_kd")
+        '("  shl.b32 %r11, %r5, 4;\n  shl.b32 %r12, %r6, 4;\n  mov.u32 %r13, 0;\nL_k:\n  setp.ge.u32 %p1, %r13, 64;\n  @%p1 bra L_kd;")
         (emit-bgemm-kstep)
-        '("add.u32 %r13, %r13, 1" "bra L_k" "L_kd:"
-          "shl.b32 %r17, %r6, 2" "add.u32 %r18, %r2, %r17" "add.u32 %r19, %r18, 32"
-          "add.u32 %r22, %r18, 4" "setp.le.u32 %p2, %r22, %r1"
-          "add.u32 %r23, %r19, 4" "setp.le.u32 %p3, %r23, %r1" "shl.b32 %r24, %r5, 2")
+        '("  add.u32 %r13, %r13, 1;\n  bra L_k;\nL_kd:\n  shl.b32 %r17, %r6, 2;\n  add.u32 %r18, %r2, %r17;\n  add.u32 %r19, %r18, 32;\n  add.u32 %r22, %r18, 4;\n  setp.le.u32 %p2, %r22, %r1;\n  add.u32 %r23, %r19, 4;\n  setp.le.u32 %p3, %r23, %r1;\n  shl.b32 %r24, %r5, 2;")
         (map-range 0 4 (lambda ((i i64))
           (let ((b (fx* i 8)))
             (list (cat "add.u32 %r25, %r24, " (str i))
-                  "mul.wide.u32 %rd8, %r25, %r1" "cvt.u64.u32 %rd9, %r18"
-                  "add.u64 %rd8, %rd8, %rd9" "shl.b64 %rd8, %rd8, 2" "add.u64 %rd8, %rd3, %rd8"
+                  "  mul.wide.u32 %rd8, %r25, %r1;\n  cvt.u64.u32 %rd9, %r18;\n  add.u64 %rd8, %rd8, %rd9;\n  shl.b64 %rd8, %rd8, 2;\n  add.u64 %rd8, %rd3, %rd8;"
                   (cat "@%p2 st.global.v4.f32 [%rd8], " (lr4 "a" b))
                   (cat "@%p3 st.global.v4.f32 [%rd8 + 128], " (lr4 "a" (fx+ b 4))))))))
       nil))
@@ -230,40 +178,25 @@
   ;; 4. Winograd F(4x4, 3x3) output transform FP32: M[36, Co, P] + bias[Co] -> Y[B, Co, H, W].
   (def pr1-wino4-output-f32-ptx () -> str
     (ptx-entry "pr1_wino4_output_f32"
-      '("  .param .u64 p_m, .param .u64 p_ml, .param .u64 p_b, .param .u64 p_bl,"
-        "  .param .u64 p_y, .param .u64 p_yl,"
-        "  .param .u32 p_Co, .param .u32 p_H, .param .u32 p_W, .param .u32 p_nH, .param .u32 p_nW, .param .u32 p_P")
+      '("  .param .u64 p_m, .param .u64 p_ml, .param .u64 p_b, .param .u64 p_bl,\n  .param .u64 p_y, .param .u64 p_yl,\n  .param .u32 p_Co, .param .u32 p_H, .param .u32 p_W, .param .u32 p_nH, .param .u32 p_nW, .param .u32 p_P")
       ".maxntid 256, 1, 1"
       (list
-        '("  .reg .pred %p<4>;" "  .reg .b32 %r<20>;" "  .reg .f32 %m<6>, %t<24>, %o<4>, %fb, %ft<4>;" "  .reg .b64 %rd<12>;"
-          "ld.param.u64 %rd1, [p_m]" "ld.param.u64 %rd2, [p_b]" "ld.param.u64 %rd3, [p_y]"
-          "ld.param.u32 %r1, [p_Co]" "ld.param.u32 %r2, [p_H]" "ld.param.u32 %r3, [p_W]"
-          "ld.param.u32 %r4, [p_nH]" "ld.param.u32 %r5, [p_nW]" "ld.param.u32 %r6, [p_P]"
-          "mov.u32 %r7, %ctaid.x" "shl.b32 %r7, %r7, 8" "mov.u32 %r8, %tid.x" "add.u32 %r9, %r7, %r8"
-          "setp.ge.u32 %p1, %r9, %r6" "@%p1 bra L_done" "mov.u32 %r10, %ctaid.y"
-          "mul.wide.u32 %rd4, %r10, 4" "add.u64 %rd4, %rd2, %rd4" "ld.global.nc.f32 %fb, [%rd4]"
-          "mul.wide.u32 %rd5, %r10, %r6" "cvt.u64.u32 %rd6, %r9" "add.u64 %rd5, %rd5, %rd6"
-          "shl.b64 %rd5, %rd5, 2" "add.u64 %rd5, %rd1, %rd5" "mul.wide.u32 %rd7, %r1, %r6" "shl.b64 %rd7, %rd7, 2")
+        '("  .reg .pred %p<4>;\n  .reg .b32 %r<20>;\n  .reg .f32 %m<6>, %t<24>, %o<4>, %fb, %ft<4>;\n  .reg .b64 %rd<12>;\n  ld.param.u64 %rd1, [p_m];\n  ld.param.u64 %rd2, [p_b];\n  ld.param.u64 %rd3, [p_y];\n  ld.param.u32 %r1, [p_Co];\n  ld.param.u32 %r2, [p_H];\n  ld.param.u32 %r3, [p_W];\n  ld.param.u32 %r4, [p_nH];\n  ld.param.u32 %r5, [p_nW];\n  ld.param.u32 %r6, [p_P];\n  mov.u32 %r7, %ctaid.x;\n  shl.b32 %r7, %r7, 8;\n  mov.u32 %r8, %tid.x;\n  add.u32 %r9, %r7, %r8;\n  setp.ge.u32 %p1, %r9, %r6;"
+          "  @%p1 bra L_done;\n  mov.u32 %r10, %ctaid.y;\n  mul.wide.u32 %rd4, %r10, 4;\n  add.u64 %rd4, %rd2, %rd4;\n  ld.global.nc.f32 %fb, [%rd4];\n  mul.wide.u32 %rd5, %r10, %r6;\n  cvt.u64.u32 %rd6, %r9;\n  add.u64 %rd5, %rd5, %rd6;\n  shl.b64 %rd5, %rd5, 2;\n  add.u64 %rd5, %rd1, %rd5;\n  mul.wide.u32 %rd7, %r1, %r6;\n  shl.b64 %rd7, %rd7, 2;")
         (map-range 0 6 (lambda ((c i64))
           (append (map-range 0 6 (lambda ((r i64))
                     (list (cat "mul.lo.u64 %rd8, %rd7, " (str (fx+ (fx* r 6) c)))
                           "add.u64 %rd8, %rd5, %rd8" (cat "ld.global.nc.f32 %m" (str r) ", [%rd8]"))))
                   (emit-wino-at "%m0" "%m1" "%m2" "%m3" "%m4" "%m5"
                                 (lr "t" c) (lr "t" (fx+ 6 c)) (lr "t" (fx+ 12 c)) (lr "t" (fx+ 18 c))))))
-        '("mul.lo.u32 %r11, %r4, %r5" "div.u32 %r12, %r9, %r11" "rem.u32 %r13, %r9, %r11"
-          "div.u32 %r14, %r13, %r5" "rem.u32 %r15, %r13, %r5" "shl.b32 %r14, %r14, 2" "shl.b32 %r15, %r15, 2"
-          "mul.lo.u32 %r16, %r12, %r1" "add.u32 %r16, %r16, %r10"
-          "mul.wide.u32 %rd9, %r16, %r2" "mul.wide.u32 %rd10, %r3, 4" "mul.lo.u64 %rd9, %rd9, %rd10" "add.u64 %rd9, %rd3, %rd9")
+        '("  mul.lo.u32 %r11, %r4, %r5;\n  div.u32 %r12, %r9, %r11;\n  rem.u32 %r13, %r9, %r11;\n  div.u32 %r14, %r13, %r5;\n  rem.u32 %r15, %r13, %r5;\n  shl.b32 %r14, %r14, 2;\n  shl.b32 %r15, %r15, 2;\n  mul.lo.u32 %r16, %r12, %r1;\n  add.u32 %r16, %r16, %r10;\n  mul.wide.u32 %rd9, %r16, %r2;\n  mul.wide.u32 %rd10, %r3, 4;\n  mul.lo.u64 %rd9, %rd9, %rd10;\n  add.u64 %rd9, %rd3, %rd9;")
         (map-range 0 4 (lambda ((r i64))
           (let ((b (fx* r 6)) (lbl (cat "L_or" (str r))))
             (append (emit-wino-at (lr "t" b) (lr "t" (fx+ b 1)) (lr "t" (fx+ b 2))
                                   (lr "t" (fx+ b 3)) (lr "t" (fx+ b 4)) (lr "t" (fx+ b 5)) "%o0" "%o1" "%o2" "%o3")
-                    (list "add.f32 %o0, %o0, %fb" "add.f32 %o1, %o1, %fb"
-                          "add.f32 %o2, %o2, %fb" "add.f32 %o3, %o3, %fb"
+                    (list "  add.f32 %o0, %o0, %fb;\n  add.f32 %o1, %o1, %fb;\n  add.f32 %o2, %o2, %fb;\n  add.f32 %o3, %o3, %fb;"
                           (cat "add.u32 %r17, %r14, " (str r)) "setp.ge.u32 %p2, %r17, %r2" (cat "@%p2 bra " lbl)
-                          "mul.wide.u32 %rd11, %r17, %r3" "cvt.u64.u32 %rd8, %r15" "add.u64 %rd11, %rd11, %rd8"
-                          "shl.b64 %rd11, %rd11, 2" "add.u64 %rd11, %rd9, %rd11"
-                          "st.global.v4.f32 [%rd11], {%o0, %o1, %o2, %o3}" (cat lbl ":")))))))
+                          (cat "  mul.wide.u32 %rd11, %r17, %r3;\n  cvt.u64.u32 %rd8, %r15;\n  add.u64 %rd11, %rd11, %rd8;\n  shl.b64 %rd11, %rd11, 2;\n  add.u64 %rd11, %rd9, %rd11;\n  st.global.v4.f32 [%rd11], {%o0, %o1, %o2, %o3};\n" lbl ":")))))))
       t))
 
   ;; Helper for pr1_conv2d_3x3_bf16: precomputes loop-invariant SMEM offsets for weights, spatial tiles, & cp.async.
@@ -271,32 +204,20 @@
     (append
       (map-range 0 2 (lambda ((ks i64))
         (map-range 0 4 (lambda ((nj i64))
-          (list "and.b32 %r30, %r9, 7" (cat "add.u32 %r30, %r30, " (str (fx* nj 8))) "add.u32 %r30, %r30, %r11"
-                "shr.u32 %r31, %r9, 3" "and.b32 %r31, %r31, 1" (cat "add.u32 %r31, %r31, " (str (fx* ks 2)))
-                "and.b32 %r32, %r30, 3" "xor.b32 %r31, %r31, %r32"
-                "shl.b32 %r30, %r30, 6" "shl.b32 %r31, %r31, 4"
-                (cat "add.u32 " (lr "wo" (fx+ (fx* ks 4) nj)) ", %r30, %r31"))))))
-      '("and.b32 %r32, %r9, 7" "shr.u32 %r33, %r9, 4" "and.b32 %r33, %r33, 1"
-        "shl.b32 %r33, %r33, 3" "add.u32 %r32, %r32, %r33" "mul.lo.u32 %r32, %r32, 336"
-        "shr.u32 %r33, %r9, 3" "and.b32 %r33, %r33, 1" "add.u32 %r33, %r33, %r12" "shl.b32 %r33, %r33, 4"
-        "add.u32 %xo0, %r32, %r33" "add.u32 %xo1, %xo0, 5376"
-        "shr.u32 %r30, %r8, 2" "and.b32 %r31, %r8, 3" "and.b32 %r35, %r30, 3" "xor.b32 %r35, %r31, %r35"
-        "shl.b32 %r34, %r30, 6" "shl.b32 %r35, %r35, 4" "add.u32 %r47, %r34, %r35"
-        "add.u32 %r32, %r6, %r30" "mul.wide.u32 %rd15, %r32, %r1"
-        "shl.b32 %r33, %r31, 3" "cvt.u64.u32 %rd14, %r33" "add.u64 %rd15, %rd15, %rd14"
-        "shl.b64 %rd15, %rd15, 1" "add.u64 %rd15, %rd2, %rd15")))
+          (list "and.b32 %r30, %r9, 7" (cat "add.u32 %r30, %r30, " (str (fx* nj 8))) "  add.u32 %r30, %r30, %r11;\n  shr.u32 %r31, %r9, 3;\n  and.b32 %r31, %r31, 1;" (cat "add.u32 %r31, %r31, " (str (fx* ks 2)))
+                (cat "  and.b32 %r32, %r30, 3;\n  xor.b32 %r31, %r31, %r32;\n  shl.b32 %r30, %r30, 6;\n  shl.b32 %r31, %r31, 4;\n  add.u32 " (lr "wo" (fx+ (fx* ks 4) nj)) ", %r30, %r31;"))))))
+      '("  and.b32 %r32, %r9, 7;\n  shr.u32 %r33, %r9, 4;\n  and.b32 %r33, %r33, 1;\n  shl.b32 %r33, %r33, 3;\n  add.u32 %r32, %r32, %r33;\n  mul.lo.u32 %r32, %r32, 336;\n  shr.u32 %r33, %r9, 3;\n  and.b32 %r33, %r33, 1;\n  add.u32 %r33, %r33, %r12;\n  shl.b32 %r33, %r33, 4;\n  add.u32 %xo0, %r32, %r33;\n  add.u32 %xo1, %xo0, 5376;\n  shr.u32 %r30, %r8, 2;\n  and.b32 %r31, %r8, 3;\n  and.b32 %r35, %r30, 3;\n  xor.b32 %r35, %r31, %r35;\n  shl.b32 %r34, %r30, 6;\n  shl.b32 %r35, %r35, 4;"
+        "  add.u32 %r47, %r34, %r35;\n  add.u32 %r32, %r6, %r30;\n  mul.wide.u32 %rd15, %r32, %r1;\n  shl.b32 %r33, %r31, 3;\n  cvt.u64.u32 %rd14, %r33;\n  add.u64 %rd15, %rd15, %rd14;\n  shl.b64 %rd15, %rd15, 1;\n  add.u64 %rd15, %rd2, %rd15;")))
 
   ;; Helper: emits 1 ks (k16) Tensor Core block (4 wb + 4 xa -> 16 MMAs).
   (def- emit-conv3x3-mma-k16 ((ks i64)) -> (list str)
     (flat (list
             (map-range 0 4 (lambda ((nj i64))
               (list (cat "add.u32 %r30, %r41, " (lr "wo" (fx+ (fx* ks 4) nj)))
-                    (cat "ldmatrix.sync.aligned.x2.m8n8.shared.b16 {"
-                         (lr "wb" (fx* nj 2)) ", " (lr "wb" (fx+ (fx* nj 2) 1)) "}, [%r30]"))))
+                    (cat "  ldmatrix.sync.aligned.x2.m8n8.shared.b16 {" (lr "wb" (fx* nj 2)) ", " (lr "wb" (fx+ (fx* nj 2) 1)) "}, [%r30];"))))
             (list "shl.b32 %r34, %r26, 4" (cat "add.u32 %r34, %r34, " (lr "xo" ks)) "add.u32 %r34, %r34, %r42")
             (map-range 0 4 (lambda ((mi i64))
-              (list (cat "ldmatrix.sync.aligned.x4.trans.m8n8.shared.b16 " (lr4 "xa" (fx* mi 4))
-                         ", [%r34 + " (str (fx* mi 32)) "]"))))
+              (list (cat "  ldmatrix.sync.aligned.x4.trans.m8n8.shared.b16 " (lr4 "xa" (fx* mi 4)) ", [%r34 + " (str (fx* mi 32)) "];"))))
             (map-range 0 4 (lambda ((mi i64))
               (map-range 0 4 (lambda ((nj i64))
                 (list (mma-bf16 "c" (fx* (fx+ (fx* mi 4) nj) 4) "xa" (fx* mi 4)
@@ -305,112 +226,50 @@
 
   ;; Helper: loads 2x64=128 rows x 32 Ci of weights for tap treg into sw stage sreg.
   (def- emit-conv3x3-cp-w ((treg str) (sreg str) (lbl str)) -> (list str)
-    (list (cat "mul.wide.u32 %rd12, " treg ", %r19") "shl.b64 %rd12, %rd12, 1" "add.u64 %rd13, %rd15, %rd12"
-          "cvt.u64.u32 %rd14, %r18" "shl.b64 %rd14, %rd14, 1" "add.u64 %rd13, %rd13, %rd14"
-          (cat "add.u32 %r34, %r47, " sreg) "cp.async.cg.shared.global [%r34], [%rd13], 16"
-          "mul.wide.u32 %rd14, %r1, 128" "add.u64 %rd13, %rd13, %rd14"
-          "cp.async.cg.shared.global [%r34 + 4096], [%rd13], 16" "cp.async.commit_group" (cat lbl ":")))
+    (list (cat "  mul.wide.u32 %rd12, " treg ", %r19;\n  shl.b64 %rd12, %rd12, 1;\n  add.u64 %rd13, %rd15, %rd12;\n  cvt.u64.u32 %rd14, %r18;\n  shl.b64 %rd14, %rd14, 1;\n  add.u64 %rd13, %rd13, %rd14;")
+          (cat "add.u32 %r34, %r47, " sreg) (cat "  cp.async.cg.shared.global [%r34], [%rd13], 16;\n  mul.wide.u32 %rd14, %r1, 128;\n  add.u64 %rd13, %rd13, %rd14;\n  cp.async.cg.shared.global [%r34 + 4096], [%rd13], 16;\n  cp.async.commit_group;\n" lbl ":")))
 
   ;; Helper: loads 32 Ci x 20 rows and writes 3 shifted kw=0/1/2 st.shared.v4.u32 tiles into sx.
   (def- emit-conv3x3-load-sx () -> (list str)
-    '("mov.u32 %r28, %r8" "L_lx:" "setp.ge.u32 %p2, %r28, 640" "@%p2 bra L_lx_done"
-      "mul.hi.u32 %r30, %r28, 0xcccccccd" "shr.u32 %r30, %r30, 4"
-      "mul.lo.u32 %r31, %r30, 20" "sub.u32 %r31, %r28, %r31" "setp.ge.u32 %p3, %r31, 10"
-      "selp.u32 %r32, %r21, %r20, %p3" "selp.u32 %r33, %r23, %r22, %p3" "selp.u32 %r34, %r25, %r24, %p3"
-      "sub.u32 %r35, %r31, 10" "selp.u32 %r35, %r35, %r31, %p3" "add.s32 %r33, %r33, %r35" "sub.s32 %r33, %r33, 1"
-      "mov.u32 %v0, 0" "mov.u32 %v1, 0" "mov.u32 %v2, 0" "mov.u32 %v3, 0" "mov.u32 %r36, 0" "mov.u32 %r37, 0"
-      "setp.lt.u32 %p4, %r32, %r5" "setp.lt.u32 %p5, %r33, %r3" "and.pred %p4, %p4, %p5" "@!%p4 bra L_lx_sh"
-      "add.u32 %r38, %r18, %r30" "mad.lo.u32 %r39, %r32, %r1, %r38" "mul.wide.u32 %rd9, %r39, %r17"
-      "mad.lo.u32 %r38, %r33, %r4, %r34" "cvt.u64.u32 %rd10, %r38" "add.u64 %rd9, %rd9, %rd10"
-      "shl.b64 %rd9, %rd9, 1" "add.u64 %rd9, %rd1, %rd9" "ld.global.nc.v4.u32 {%v0, %v1, %v2, %v3}, [%rd9]"
-      "sub.u64 %rd11, %rd9, 2" "setp.gt.u32 %p5, %r34, 0" "@%p5 ld.global.nc.u16 %r36, [%rd11]"
-      "add.u32 %r38, %r34, 8" "setp.lt.u32 %p5, %r38, %r4" "@%p5 ld.global.nc.u16 %r37, [%rd9 + 16]"
-      "L_lx_sh:"
-      "shl.b32 %k0, %v0, 16" "or.b32 %k0, %k0, %r36"
-      "shl.b32 %k1, %v1, 16" "shr.u32 %r38, %v0, 16" "or.b32 %k1, %k1, %r38"
-      "shl.b32 %k2, %v2, 16" "shr.u32 %r38, %v1, 16" "or.b32 %k2, %k2, %r38"
-      "shl.b32 %k3, %v3, 16" "shr.u32 %r38, %v2, 16" "or.b32 %k3, %k3, %r38"
-      "shl.b32 %r38, %r31, 3" "mad.lo.u32 %r39, %r30, 168, %r38" "shl.b32 %r39, %r39, 1" "add.u32 %r39, %r39, %r14"
-      "st.shared.v4.u32 [%r39], {%k0, %k1, %k2, %k3}" "st.shared.v4.u32 [%r39 + 10752], {%v0, %v1, %v2, %v3}"
-      "shr.u32 %k0, %v0, 16" "shl.b32 %r38, %v1, 16" "or.b32 %k0, %k0, %r38"
-      "shr.u32 %k1, %v1, 16" "shl.b32 %r38, %v2, 16" "or.b32 %k1, %k1, %r38"
-      "shr.u32 %k2, %v2, 16" "shl.b32 %r38, %v3, 16" "or.b32 %k2, %k2, %r38"
-      "shr.u32 %k3, %v3, 16" "shl.b32 %r38, %r37, 16" "or.b32 %k3, %k3, %r38"
-      "st.shared.v4.u32 [%r39 + 21504], {%k0, %k1, %k2, %k3}" "add.u32 %r28, %r28, 256" "bra L_lx" "L_lx_done:"))
+    '("  mov.u32 %r28, %r8;\nL_lx:\n  setp.ge.u32 %p2, %r28, 640;\n  @%p2 bra L_lx_done;\n  mul.hi.u32 %r30, %r28, 0xcccccccd;\n  shr.u32 %r30, %r30, 4;\n  mul.lo.u32 %r31, %r30, 20;\n  sub.u32 %r31, %r28, %r31;\n  setp.ge.u32 %p3, %r31, 10;\n  selp.u32 %r32, %r21, %r20, %p3;\n  selp.u32 %r33, %r23, %r22, %p3;\n  selp.u32 %r34, %r25, %r24, %p3;\n  sub.u32 %r35, %r31, 10;\n  selp.u32 %r35, %r35, %r31, %p3;\n  add.s32 %r33, %r33, %r35;\n  sub.s32 %r33, %r33, 1;\n  mov.u32 %v0, 0;\n  mov.u32 %v1, 0;"
+      "  mov.u32 %v2, 0;\n  mov.u32 %v3, 0;\n  mov.u32 %r36, 0;\n  mov.u32 %r37, 0;\n  setp.lt.u32 %p4, %r32, %r5;\n  setp.lt.u32 %p5, %r33, %r3;\n  and.pred %p4, %p4, %p5;\n  @!%p4 bra L_lx_sh;\n  add.u32 %r38, %r18, %r30;\n  mad.lo.u32 %r39, %r32, %r1, %r38;\n  mul.wide.u32 %rd9, %r39, %r17;\n  mad.lo.u32 %r38, %r33, %r4, %r34;\n  cvt.u64.u32 %rd10, %r38;\n  add.u64 %rd9, %rd9, %rd10;\n  shl.b64 %rd9, %rd9, 1;\n  add.u64 %rd9, %rd1, %rd9;\n  ld.global.nc.v4.u32 {%v0, %v1, %v2, %v3}, [%rd9];"
+      "  sub.u64 %rd11, %rd9, 2;\n  setp.gt.u32 %p5, %r34, 0;\n  @%p5 ld.global.nc.u16 %r36, [%rd11];\n  add.u32 %r38, %r34, 8;\n  setp.lt.u32 %p5, %r38, %r4;\n  @%p5 ld.global.nc.u16 %r37, [%rd9 + 16];\nL_lx_sh:\n  shl.b32 %k0, %v0, 16;\n  or.b32 %k0, %k0, %r36;\n  shl.b32 %k1, %v1, 16;\n  shr.u32 %r38, %v0, 16;\n  or.b32 %k1, %k1, %r38;\n  shl.b32 %k2, %v2, 16;\n  shr.u32 %r38, %v1, 16;\n  or.b32 %k2, %k2, %r38;\n  shl.b32 %k3, %v3, 16;\n  shr.u32 %r38, %v2, 16;\n  or.b32 %k3, %k3, %r38;"
+      "  shl.b32 %r38, %r31, 3;\n  mad.lo.u32 %r39, %r30, 168, %r38;\n  shl.b32 %r39, %r39, 1;\n  add.u32 %r39, %r39, %r14;\n  st.shared.v4.u32 [%r39], {%k0, %k1, %k2, %k3};\n  st.shared.v4.u32 [%r39 + 10752], {%v0, %v1, %v2, %v3};\n  shr.u32 %k0, %v0, 16;\n  shl.b32 %r38, %v1, 16;\n  or.b32 %k0, %k0, %r38;\n  shr.u32 %k1, %v1, 16;\n  shl.b32 %r38, %v2, 16;\n  or.b32 %k1, %k1, %r38;\n  shr.u32 %k2, %v2, 16;\n  shl.b32 %r38, %v3, 16;\n  or.b32 %k2, %k2, %r38;\n  shr.u32 %k3, %v3, 16;"
+      "  shl.b32 %r38, %r37, 16;\n  or.b32 %k3, %k3, %r38;\n  st.shared.v4.u32 [%r39 + 21504], {%k0, %k1, %k2, %k3};\n  add.u32 %r28, %r28, 256;\n  bra L_lx;\nL_lx_done:"))
 
   ;; Helper: stages 128 Co x 16 rows x 8 cols through dead smem -> 8 coalesced STG.128/thread.
   (def- emit-conv3x3-epilogue () -> (list str)
     (flat (list
-            '("bar.sync 0" "shr.u32 %r28, %r9, 2" "and.b32 %r29, %r9, 3" "shl.b32 %r29, %r29, 1"
-              "shr.u32 %r30, %r10, 2" "shl.b32 %r30, %r30, 3")
+            '("  bar.sync 0;\n  shr.u32 %r28, %r9, 2;\n  and.b32 %r29, %r9, 3;\n  shl.b32 %r29, %r29, 1;\n  shr.u32 %r30, %r10, 2;\n  shl.b32 %r30, %r30, 3;")
             (map-range 0 4 (lambda ((nj i64))
               (append
-                (list (cat "add.u32 %r31, %r11, " (str (fx* nj 8))) "add.u32 %r31, %r31, %r29"
-                      "add.u32 %r32, %r6, %r31" "mul.wide.u32 %rd10, %r32, 2" "add.u64 %rd10, %rd3, %rd10"
-                      "ld.global.nc.b16 %h0, [%rd10]" "ld.global.nc.b16 %h1, [%rd10 + 2]"
-                      "cvt.u32.u16 %r33, %h0" "shl.b32 %r33, %r33, 16" "mov.b32 %f0, %r33"
-                      "cvt.u32.u16 %r33, %h1" "shl.b32 %r33, %r33, 16" "mov.b32 %f1, %r33")
+                (list (cat "add.u32 %r31, %r11, " (str (fx* nj 8))) "  add.u32 %r31, %r31, %r29;\n  add.u32 %r32, %r6, %r31;\n  mul.wide.u32 %rd10, %r32, 2;\n  add.u64 %rd10, %rd3, %rd10;\n  ld.global.nc.b16 %h0, [%rd10];\n  ld.global.nc.b16 %h1, [%rd10 + 2];\n  cvt.u32.u16 %r33, %h0;\n  shl.b32 %r33, %r33, 16;\n  mov.b32 %f0, %r33;\n  cvt.u32.u16 %r33, %h1;\n  shl.b32 %r33, %r33, 16;\n  mov.b32 %f1, %r33;")
                 (map-range 0 4 (lambda ((mi i64))
                   (let ((c0 (fx* (fx+ (fx* mi 4) nj) 4)))
                     (list (cat "add.u32 %r34, %r30, " (str (fx* mi 2)))
-                          "shl.b32 %r35, %r31, 7" "shl.b32 %r36, %r34, 3" "add.u32 %r35, %r35, %r36"
-                          "add.u32 %r35, %r35, %r28" "shl.b32 %r35, %r35, 1" "add.u32 %r35, %r35, %r14"
-                          (cat "add.f32 %f2, " (lr "c" c0) ", %f0") "cvt.rn.bf16.f32 %h0, %f2" "st.shared.b16 [%r35], %h0"
-                          (cat "add.f32 %f2, " (lr "c" (fx+ c0 1)) ", %f1") "cvt.rn.bf16.f32 %h0, %f2" "st.shared.b16 [%r35 + 256], %h0"
-                          (cat "add.f32 %f2, " (lr "c" (fx+ c0 2)) ", %f0") "cvt.rn.bf16.f32 %h0, %f2" "st.shared.b16 [%r35 + 16], %h0"
-                          (cat "add.f32 %f2, " (lr "c" (fx+ c0 3)) ", %f1") "cvt.rn.bf16.f32 %h0, %f2" "st.shared.b16 [%r35 + 272], %h0")))))))
-            '("bar.sync 0" "mov.u32 %r28, %r8" "L_ef:" "setp.ge.u32 %p2, %r28, 2048" "@%p2 bra L_ef_d"
-              "shr.u32 %r30, %r28, 4" "and.b32 %r31, %r28, 15" "setp.ge.u32 %p3, %r31, 8"
-              "selp.u32 %r32, %r21, %r20, %p3" "selp.u32 %r33, %r23, %r22, %p3" "selp.u32 %r34, %r25, %r24, %p3"
-              "and.b32 %r35, %r31, 7" "add.u32 %r33, %r33, %r35"
-              "setp.lt.u32 %p4, %r32, %r5" "setp.lt.u32 %p5, %r33, %r3" "and.pred %p4, %p4, %p5" "@!%p4 bra L_ef_n"
-              "shl.b32 %r36, %r28, 4" "add.u32 %r36, %r36, %r14" "ld.shared.v4.u32 {%v0, %v1, %v2, %v3}, [%r36]"
-              "add.u32 %r37, %r6, %r30" "mad.lo.u32 %r38, %r32, %r2, %r37" "mul.wide.u32 %rd10, %r38, %r17"
-              "mad.lo.u32 %r39, %r33, %r4, %r34" "cvt.u64.u32 %rd11, %r39" "add.u64 %rd10, %rd10, %rd11"
-              "shl.b64 %rd10, %rd10, 1" "add.u64 %rd10, %rd4, %rd10" "st.global.v4.u32 [%rd10], {%v0, %v1, %v2, %v3}"
-              "L_ef_n:" "add.u32 %r28, %r28, 256" "bra L_ef" "L_ef_d:"))
+                          (cat "  shl.b32 %r35, %r31, 7;\n  shl.b32 %r36, %r34, 3;\n  add.u32 %r35, %r35, %r36;\n  add.u32 %r35, %r35, %r28;\n  shl.b32 %r35, %r35, 1;\n  add.u32 %r35, %r35, %r14;\n  add.f32 %f2, " (lr "c" c0) ", %f0;\n  cvt.rn.bf16.f32 %h0, %f2;\n  st.shared.b16 [%r35], %h0;\n  add.f32 %f2, " (lr "c" (fx+ c0 1)) ", %f1;\n  cvt.rn.bf16.f32 %h0, %f2;\n  st.shared.b16 [%r35 + 256], %h0;\n  add.f32 %f2, " (lr "c" (fx+ c0 2)) ", %f0;\n  cvt.rn.bf16.f32 %h0, %f2;\n  st.shared.b16 [%r35 + 16], %h0;")
+                          (cat "  add.f32 %f2, " (lr "c" (fx+ c0 3)) ", %f1;\n  cvt.rn.bf16.f32 %h0, %f2;\n  st.shared.b16 [%r35 + 272], %h0;"))))))))
+            '("  bar.sync 0;\n  mov.u32 %r28, %r8;\nL_ef:\n  setp.ge.u32 %p2, %r28, 2048;\n  @%p2 bra L_ef_d;\n  shr.u32 %r30, %r28, 4;\n  and.b32 %r31, %r28, 15;\n  setp.ge.u32 %p3, %r31, 8;\n  selp.u32 %r32, %r21, %r20, %p3;\n  selp.u32 %r33, %r23, %r22, %p3;\n  selp.u32 %r34, %r25, %r24, %p3;\n  and.b32 %r35, %r31, 7;\n  add.u32 %r33, %r33, %r35;\n  setp.lt.u32 %p4, %r32, %r5;\n  setp.lt.u32 %p5, %r33, %r3;\n  and.pred %p4, %p4, %p5;\n  @!%p4 bra L_ef_n;\n  shl.b32 %r36, %r28, 4;"
+              "  add.u32 %r36, %r36, %r14;\n  ld.shared.v4.u32 {%v0, %v1, %v2, %v3}, [%r36];\n  add.u32 %r37, %r6, %r30;\n  mad.lo.u32 %r38, %r32, %r2, %r37;\n  mul.wide.u32 %rd10, %r38, %r17;\n  mad.lo.u32 %r39, %r33, %r4, %r34;\n  cvt.u64.u32 %rd11, %r39;\n  add.u64 %rd10, %rd10, %rd11;\n  shl.b64 %rd10, %rd10, 1;\n  add.u64 %rd10, %rd4, %rd10;\n  st.global.v4.u32 [%rd10], {%v0, %v1, %v2, %v3};\nL_ef_n:\n  add.u32 %r28, %r28, 256;\n  bra L_ef;\nL_ef_d:"))
           nil))
 
   ;; 5. Direct NCHW 2x(8x8) BF16 3x3 Tensor Core Conv2D (128 Co/CTA, 2-stage cp.async ring).
   (def pr1-conv2d-3x3-bf16-ptx () -> str
     (ptx-entry "pr1_conv2d_3x3_bf16"
-      '("  .param .u64 p_x, .param .u64 p_xl, .param .u64 p_wp, .param .u64 p_wpl,"
-        "  .param .u64 p_b, .param .u64 p_bl, .param .u64 p_y, .param .u64 p_yl,"
-        "  .param .u32 p_B, .param .u32 p_Ci, .param .u32 p_Co, .param .u32 p_H, .param .u32 p_W")
+      '("  .param .u64 p_x, .param .u64 p_xl, .param .u64 p_wp, .param .u64 p_wpl,\n  .param .u64 p_b, .param .u64 p_bl, .param .u64 p_y, .param .u64 p_yl,\n  .param .u32 p_B, .param .u32 p_Ci, .param .u32 p_Co, .param .u32 p_H, .param .u32 p_W")
       ".maxntid 256, 1, 1 .minnctapersm 2"
       (list
-        '("  .shared .align 16 .b8 smem[48640];" "  .reg .pred %p<8>;" "  .reg .b16 %h<4>;"
-          "  .reg .b32 %r<48>, %xa<16>, %wb<8>, %wo<8>, %xo<2>, %v<4>, %k<4>;"
-          "  .reg .f32 %c<64>, %f<4>;" "  .reg .b64 %rd<16>;"
-          "ld.param.u64 %rd1, [p_x]" "ld.param.u64 %rd2, [p_wp]" "ld.param.u64 %rd3, [p_b]" "ld.param.u64 %rd4, [p_y]"
-          "ld.param.u32 %r5, [p_B]" "ld.param.u32 %r1, [p_Ci]" "ld.param.u32 %r2, [p_Co]"
-          "ld.param.u32 %r3, [p_H]" "ld.param.u32 %r4, [p_W]"
-          "mov.u32 %r6, %ctaid.y" "shl.b32 %r6, %r6, 7" "mov.u32 %r8, %tid.x" "shr.u32 %r10, %r8, 5" "and.b32 %r9, %r8, 31"
-          "and.b32 %r11, %r10, 3" "shl.b32 %r11, %r11, 5" "shr.u32 %r12, %r10, 2" "mul.lo.u32 %r12, %r12, 10"
-          "mov.u32 %r14, smem" "add.u32 %r15, %r14, 32256"
-          "add.u32 %r16, %r4, 7" "shr.u32 %r16, %r16, 3" "add.u32 %r13, %r3, 7" "shr.u32 %r13, %r13, 3"
-          "mul.lo.u32 %r13, %r13, %r16" "mul.lo.u32 %r17, %r3, %r4" "mul.lo.u32 %r19, %r2, %r1"
-          "mov.u32 %r7, %ctaid.x" "shl.b32 %r7, %r7, 1"
-          "div.u32 %r20, %r7, %r13" "rem.u32 %r28, %r7, %r13" "div.u32 %r22, %r28, %r16" "rem.u32 %r24, %r28, %r16"
-          "shl.b32 %r22, %r22, 3" "shl.b32 %r24, %r24, 3" "add.u32 %r7, %r7, 1"
-          "div.u32 %r21, %r7, %r13" "rem.u32 %r28, %r7, %r13" "div.u32 %r23, %r28, %r16" "rem.u32 %r25, %r28, %r16"
-          "shl.b32 %r23, %r23, 3" "shl.b32 %r25, %r25, 3")
+        '("  .shared .align 16 .b8 smem[48640];\n  .reg .pred %p<8>;\n  .reg .b16 %h<4>;\n  .reg .b32 %r<48>, %xa<16>, %wb<8>, %wo<8>, %xo<2>, %v<4>, %k<4>;\n  .reg .f32 %c<64>, %f<4>;\n  .reg .b64 %rd<16>;\n  ld.param.u64 %rd1, [p_x];\n  ld.param.u64 %rd2, [p_wp];\n  ld.param.u64 %rd3, [p_b];\n  ld.param.u64 %rd4, [p_y];\n  ld.param.u32 %r5, [p_B];\n  ld.param.u32 %r1, [p_Ci];\n  ld.param.u32 %r2, [p_Co];\n  ld.param.u32 %r3, [p_H];\n  ld.param.u32 %r4, [p_W];\n  mov.u32 %r6, %ctaid.y;"
+          "  shl.b32 %r6, %r6, 7;\n  mov.u32 %r8, %tid.x;\n  shr.u32 %r10, %r8, 5;\n  and.b32 %r9, %r8, 31;\n  and.b32 %r11, %r10, 3;\n  shl.b32 %r11, %r11, 5;\n  shr.u32 %r12, %r10, 2;\n  mul.lo.u32 %r12, %r12, 10;\n  mov.u32 %r14, smem;\n  add.u32 %r15, %r14, 32256;\n  add.u32 %r16, %r4, 7;\n  shr.u32 %r16, %r16, 3;\n  add.u32 %r13, %r3, 7;\n  shr.u32 %r13, %r13, 3;\n  mul.lo.u32 %r13, %r13, %r16;\n  mul.lo.u32 %r17, %r3, %r4;\n  mul.lo.u32 %r19, %r2, %r1;\n  mov.u32 %r7, %ctaid.x;"
+          "  shl.b32 %r7, %r7, 1;\n  div.u32 %r20, %r7, %r13;\n  rem.u32 %r28, %r7, %r13;\n  div.u32 %r22, %r28, %r16;\n  rem.u32 %r24, %r28, %r16;\n  shl.b32 %r22, %r22, 3;\n  shl.b32 %r24, %r24, 3;\n  add.u32 %r7, %r7, 1;\n  div.u32 %r21, %r7, %r13;\n  rem.u32 %r28, %r7, %r13;\n  div.u32 %r23, %r28, %r16;\n  rem.u32 %r25, %r28, %r16;\n  shl.b32 %r23, %r23, 3;\n  shl.b32 %r25, %r25, 3;")
         (emit-conv3x3-init-offs) (zero-f32s "c" 64)
-        '("mov.u32 %r18, 0" "L_ci:" "setp.ge.u32 %p1, %r18, %r1" "@%p1 bra L_ci_done"
-          "mov.u32 %r45, 0" "mov.u32 %r46, %r15")
+        '("  mov.u32 %r18, 0;\nL_ci:\n  setp.ge.u32 %p1, %r18, %r1;\n  @%p1 bra L_ci_done;\n  mov.u32 %r45, 0;\n  mov.u32 %r46, %r15;")
         (emit-conv3x3-cp-w "%r45" "%r46" "L_p0") (emit-conv3x3-load-sx)
-        '("mov.u32 %r40, 0" "mov.u32 %r26, 0" "mov.u32 %r27, 0"
-          "L_tap:" "setp.ge.u32 %p2, %r40, 9" "@%p2 bra L_tap_done"
-          "and.b32 %r43, %r40, 1" "shl.b32 %r43, %r43, 13" "add.u32 %r41, %r15, %r43"
-          "cp.async.wait_group 0" "bar.sync 0"
-          "add.u32 %r45, %r40, 1" "setp.lt.u32 %p7, %r45, 9" "@!%p7 bra L_np"
-          "xor.b32 %r44, %r43, 8192" "add.u32 %r46, %r15, %r44")
+        '("  mov.u32 %r40, 0;\n  mov.u32 %r26, 0;\n  mov.u32 %r27, 0;\nL_tap:\n  setp.ge.u32 %p2, %r40, 9;\n  @%p2 bra L_tap_done;\n  and.b32 %r43, %r40, 1;\n  shl.b32 %r43, %r43, 13;\n  add.u32 %r41, %r15, %r43;\n  cp.async.wait_group 0;\n  bar.sync 0;\n  add.u32 %r45, %r40, 1;\n  setp.lt.u32 %p7, %r45, 9;\n  @!%p7 bra L_np;\n  xor.b32 %r44, %r43, 8192;\n  add.u32 %r46, %r15, %r44;")
         (emit-conv3x3-cp-w "%r45" "%r46" "L_np")
         '("mad.lo.u32 %r42, %r27, 10752, %r14")
         (emit-conv3x3-mma-k16 0) (emit-conv3x3-mma-k16 1)
-        '("add.u32 %r40, %r40, 1" "add.u32 %r27, %r27, 1" "setp.eq.u32 %p6, %r27, 3"
-          "@%p6 mov.u32 %r27, 0" "@%p6 add.u32 %r26, %r26, 1" "bra L_tap"
-          "L_tap_done:" "bar.sync 0" "add.u32 %r18, %r18, 32" "bra L_ci" "L_ci_done:")
+        '("  add.u32 %r40, %r40, 1;\n  add.u32 %r27, %r27, 1;\n  setp.eq.u32 %p6, %r27, 3;\n  @%p6 mov.u32 %r27, 0;\n  @%p6 add.u32 %r26, %r26, 1;\n  bra L_tap;\nL_tap_done:\n  bar.sync 0;\n  add.u32 %r18, %r18, 32;\n  bra L_ci;\nL_ci_done:")
         (emit-conv3x3-epilogue))
       nil))
 
@@ -436,38 +295,30 @@
   (def- sdpa-scale-acc ((n i64)) -> (list str)
     (map-range 0 n (lambda ((j i64))
       (let ((b (fx* j 4)))
-        (list (cat "mul.f32 " (lr "a" b) ", " (lr "a" b) ", %al0")
-              (cat "mul.f32 " (lr "a" (fx+ b 1)) ", " (lr "a" (fx+ b 1)) ", %al0")
-              (cat "mul.f32 " (lr "a" (fx+ b 2)) ", " (lr "a" (fx+ b 2)) ", %al1")
-              (cat "mul.f32 " (lr "a" (fx+ b 3)) ", " (lr "a" (fx+ b 3)) ", %al1"))))))
+        (list (cat "  mul.f32 " (lr "a" b) ", " (lr "a" b) ", %al0;\n  mul.f32 " (lr "a" (fx+ b 1)) ", " (lr "a" (fx+ b 1)) ", %al0;\n  mul.f32 " (lr "a" (fx+ b 2)) ", " (lr "a" (fx+ b 2)) ", %al1;\n  mul.f32 " (lr "a" (fx+ b 3)) ", " (lr "a" (fx+ b 3)) ", %al1;"))))))
 
   ;; Emits FlashAttention BF16 normalized output store for n 8-col groups (row2-off = 1024 for D=64, 2048 for D=128).
   (def- sdpa-store-out ((n i64) (row2-off i64) (t0 str) (t1 str)) -> (list str)
     (map-range 0 n (lambda ((j i64))
       (let ((b (fx* j 4)) (off (str (fx* j 16))))
         (list (cat "mul.f32 " t0 ", " (lr "a" b) ", %ft0") (cat "mul.f32 " t1 ", " (lr "a" (fx+ b 1)) ", %ft0")
-              (cat "cvt.rn.bf16x2.f32 %r28, " t1 ", " t0) (cat "st.global.u32 [%rd10 + " off "], %r28")
-              (cat "mul.f32 " t0 ", " (lr "a" (fx+ b 2)) ", %ft1") (cat "mul.f32 " t1 ", " (lr "a" (fx+ b 3)) ", %ft1")
+              (cat "cvt.rn.bf16x2.f32 %r28, " t1 ", " t0) (cat "  st.global.u32 [%rd10 + " off "], %r28;\n  mul.f32 " t0 ", " (lr "a" (fx+ b 2)) ", %ft1;\n  mul.f32 " t1 ", " (lr "a" (fx+ b 3)) ", %ft1;")
               (cat "cvt.rn.bf16x2.f32 %r28, " t1 ", " t0)
               (cat "st.global.u32 [%rd10 + " (str (fx+ (fx* j 16) row2-off)) "], %r28"))))))
 
   ;; Emits Q fragment loads from SMEM sreg into %qr0.. into n*4 regs (row-sh=7 for D=64, 8 for D=128).
   (def- sdpa-load-qr ((n i64) (row-sh str) (sreg str)) -> (list str)
     (map-range 0 n (lambda ((k i64))
-      (list "and.b32 %r20, %r6, 15" "add.u32 %r20, %r20, %r7"
-            "shr.u32 %r21, %r6, 4" (cat "add.u32 %r21, %r21, " (str (fx* k 2)))
+      (list "  and.b32 %r20, %r6, 15;\n  add.u32 %r20, %r20, %r7;\n  shr.u32 %r21, %r6, 4;" (cat "add.u32 %r21, %r21, " (str (fx* k 2)))
             "and.b32 %r22, %r20, 7" "xor.b32 %r21, %r21, %r22"
-            (cat "shl.b32 %r20, %r20, " row-sh) "shl.b32 %r21, %r21, 4"
-            "add.u32 %r20, %r20, %r21" (cat "add.u32 %r20, %r20, " sreg)
+            (cat "shl.b32 %r20, %r20, " row-sh) "  shl.b32 %r21, %r21, 4;\n  add.u32 %r20, %r20, %r21;" (cat "add.u32 %r20, %r20, " sreg)
             (cat "ldmatrix.sync.aligned.x4.m8n8.shared.b16 " (lr4 "qr" (fx* k 4)) ", [%r20]")))))
 
   ;; Emits 512-chunk cp.async.cg 8 KB tile copy loop for sdpa-bias-bf16-d64.
   (def- sdpa-bias-cp-loop ((lp-lbl str) (dn-lbl str) (sreg str)) -> (list str)
     (list "mov.u32 %r18, %r5" (cat lp-lbl ":") "setp.ge.u32 %p2, %r18, 512" (cat "@%p2 bra " dn-lbl)
-          "shr.u32 %r19, %r18, 3" "and.b32 %r20, %r18, 7" "and.b32 %r21, %r19, 7" "xor.b32 %r21, %r20, %r21"
-          "shl.b32 %r22, %r19, 7" "shl.b32 %r21, %r21, 4" "add.u32 %r22, %r22, %r21"
-          (cat "add.u32 %r23, %r22, " sreg) "mul.wide.u32 %rd13, %r18, 16" "add.u64 %rd14, %rd15, %rd13"
-          "cp.async.cg.shared.global [%r23], [%rd14], 16" "add.u32 %r18, %r18, 128" (cat "bra " lp-lbl)
+          "  shr.u32 %r19, %r18, 3;\n  and.b32 %r20, %r18, 7;\n  and.b32 %r21, %r19, 7;\n  xor.b32 %r21, %r20, %r21;\n  shl.b32 %r22, %r19, 7;\n  shl.b32 %r21, %r21, 4;\n  add.u32 %r22, %r22, %r21;"
+          (cat "add.u32 %r23, %r22, " sreg) "  mul.wide.u32 %rd13, %r18, 16;\n  add.u64 %rd14, %rd15, %rd13;\n  cp.async.cg.shared.global [%r23], [%rd14], 16;\n  add.u32 %r18, %r18, 128;" (cat "bra " lp-lbl)
           (cat dn-lbl ":") "cp.async.commit_group"))
 
   ;; Helper for pr1_sdpa_bias_bf16_d64: QK^T (16x64 over D=64 via 4 k16 steps x 4 j2 pairs).
@@ -475,16 +326,12 @@
     (map-range 0 4 (lambda ((kk i64))
       (append
         (list "and.b32 %r20, %r6, 15" "add.u32 %r20, %r20, %r7" "shr.u32 %r21, %r6, 4" "and.b32 %r21, %r21, 1"
-              (cat "add.u32 %r21, %r21, " (str (fx* kk 2))) "and.b32 %r22, %r20, 7" "xor.b32 %r21, %r21, %r22"
-              "shl.b32 %r20, %r20, 7" "shl.b32 %r21, %r21, 4" "add.u32 %r20, %r20, %r21" "add.u32 %r20, %r20, %r14"
-              "ldmatrix.sync.aligned.x4.m8n8.shared.b16 {%qa0, %qa1, %qa2, %qa3}, [%r20]")
+              (cat "add.u32 %r21, %r21, " (str (fx* kk 2))) "  and.b32 %r22, %r20, 7;\n  xor.b32 %r21, %r21, %r22;\n  shl.b32 %r20, %r20, 7;\n  shl.b32 %r21, %r21, 4;\n  add.u32 %r20, %r20, %r21;\n  add.u32 %r20, %r20, %r14;\n  ldmatrix.sync.aligned.x4.m8n8.shared.b16 {%qa0, %qa1, %qa2, %qa3}, [%r20];")
         (map-range 0 4 (lambda ((j2 i64))
           (let ((s0 (fx* j2 8)) (s1 (fx+ (fx* j2 8) 4)))
             (list "and.b32 %r20, %r6, 15" (cat "add.u32 %r20, %r20, " (str (fx* j2 16)))
                   "shr.u32 %r21, %r6, 4" "and.b32 %r21, %r21, 1" (cat "add.u32 %r21, %r21, " (str (fx* kk 2)))
-                  "and.b32 %r22, %r20, 7" "xor.b32 %r21, %r21, %r22" "shl.b32 %r20, %r20, 7" "shl.b32 %r21, %r21, 4"
-                  "add.u32 %r20, %r20, %r21" "add.u32 %r20, %r20, %r15"
-                  "ldmatrix.sync.aligned.x4.m8n8.shared.b16 {%kb0, %kb1, %kb2, %kb3}, [%r20]"
+                  "  and.b32 %r22, %r20, 7;\n  xor.b32 %r21, %r21, %r22;\n  shl.b32 %r20, %r20, 7;\n  shl.b32 %r21, %r21, 4;\n  add.u32 %r20, %r20, %r21;\n  add.u32 %r20, %r20, %r15;\n  ldmatrix.sync.aligned.x4.m8n8.shared.b16 {%kb0, %kb1, %kb2, %kb3}, [%r20];"
                   (mma-bf16 "s" s0 "qa" 0 "%kb0" "%kb2") (mma-bf16 "s" s1 "qa" 0 "%kb1" "%kb3")))))))))
 
   ;; Helper for pr1_sdpa_bias_bf16_d64: adds bias, online softmax -> %pr<16> + rescales acc.
@@ -500,21 +347,12 @@
               '("mov.f32 %mx0, 0fFF7FFFFF" "mov.f32 %mx1, 0fFF7FFFFF")
               (map-range 0 8 (lambda ((j i64))
                 (let ((b (fx* j 4)) (off (str (fx* j 16))))
-                  (list (cat "ld.global.nc.u32 %r23, [%rd10 + " off "]") (cat "ld.global.nc.u32 %r24, [%rd11 + " off "]")
-                        "shl.b32 %r25, %r23, 16" "mov.b32 %ft0, %r25" "and.b32 %r25, %r23, 0xffff0000" "mov.b32 %ft1, %r25"
-                        "shl.b32 %r25, %r24, 16" "mov.b32 %ft2, %r25" "and.b32 %r25, %r24, 0xffff0000" "mov.b32 %ft3, %r25"
-                        (cat "fma.rn.f32 " (lr "s" b) ", " (lr "s" b) ", %fsc, %ft0")
-                        (cat "fma.rn.f32 " (lr "s" (fx+ b 1)) ", " (lr "s" (fx+ b 1)) ", %fsc, %ft1")
-                        (cat "fma.rn.f32 " (lr "s" (fx+ b 2)) ", " (lr "s" (fx+ b 2)) ", %fsc, %ft2")
-                        (cat "fma.rn.f32 " (lr "s" (fx+ b 3)) ", " (lr "s" (fx+ b 3)) ", %fsc, %ft3")
+                  (list (cat "  ld.global.nc.u32 %r23, [%rd10 + " off "];\n  ld.global.nc.u32 %r24, [%rd11 + " off "];\n  shl.b32 %r25, %r23, 16;\n  mov.b32 %ft0, %r25;\n  and.b32 %r25, %r23, 0xffff0000;\n  mov.b32 %ft1, %r25;\n  shl.b32 %r25, %r24, 16;\n  mov.b32 %ft2, %r25;\n  and.b32 %r25, %r24, 0xffff0000;\n  mov.b32 %ft3, %r25;\n  fma.rn.f32 " (lr "s" b) ", " (lr "s" b) ", %fsc, %ft0;\n  fma.rn.f32 " (lr "s" (fx+ b 1)) ", " (lr "s" (fx+ b 1)) ", %fsc, %ft1;")
+                        (cat "  fma.rn.f32 " (lr "s" (fx+ b 2)) ", " (lr "s" (fx+ b 2)) ", %fsc, %ft2;\n  fma.rn.f32 " (lr "s" (fx+ b 3)) ", " (lr "s" (fx+ b 3)) ", %fsc, %ft3;")
                         (cat "max.f32 %ft0, " (lr "s" b) ", " (lr "s" (fx+ b 1))) "max.f32 %mx0, %mx0, %ft0"
                         (cat "max.f32 %ft2, " (lr "s" (fx+ b 2)) ", " (lr "s" (fx+ b 3))) "max.f32 %mx1, %mx1, %ft2"))))
               (sdpa-shfl2 "max.f32" "%mx0" "%mx1")
-              '("max.f32 %mn0, %m0, %mx0" "max.f32 %mn1, %m1, %mx1"
-                "sub.f32 %ft0, %m0, %mn0" "mul.f32 %ft0, %ft0, 0f3FB8AA3B" "ex2.approx.ftz.f32 %al0, %ft0"
-                "sub.f32 %ft1, %m1, %mn1" "mul.f32 %ft1, %ft1, 0f3FB8AA3B" "ex2.approx.ftz.f32 %al1, %ft1"
-                "setp.eq.u32 %p2, %r17, 0" "@%p2 mov.f32 %al0, 0f00000000" "@%p2 mov.f32 %al1, 0f00000000"
-                "mov.f32 %rs0, 0f00000000" "mov.f32 %rs1, 0f00000000")
+              '("  max.f32 %mn0, %m0, %mx0;\n  max.f32 %mn1, %m1, %mx1;\n  sub.f32 %ft0, %m0, %mn0;\n  mul.f32 %ft0, %ft0, 0f3FB8AA3B;\n  ex2.approx.ftz.f32 %al0, %ft0;\n  sub.f32 %ft1, %m1, %mn1;\n  mul.f32 %ft1, %ft1, 0f3FB8AA3B;\n  ex2.approx.ftz.f32 %al1, %ft1;\n  setp.eq.u32 %p2, %r17, 0;\n  @%p2 mov.f32 %al0, 0f00000000;\n  @%p2 mov.f32 %al1, 0f00000000;\n  mov.f32 %rs0, 0f00000000;\n  mov.f32 %rs1, 0f00000000;")
               (map-range 0 4 (lambda ((c i64))
                 (let ((b0 (fx* c 8)) (b1 (fx+ (fx* c 8) 4)) (p0 (fx* c 4)))
                   (flat (list (ex2-pair b0 "%mn0" "%rs0" (lr "pr" p0) "%ft0" "%ft1")
@@ -522,8 +360,7 @@
                               (ex2-pair b1 "%mn0" "%rs0" (lr "pr" (fx+ p0 2)) "%ft0" "%ft1")
                               (ex2-pair (fx+ b1 2) "%mn1" "%rs1" (lr "pr" (fx+ p0 3)) "%ft2" "%ft3")) nil))))
               (sdpa-shfl2 "add.f32" "%rs0" "%rs1")
-              '("fma.rn.f32 %l0, %l0, %al0, %rs0" "fma.rn.f32 %l1, %l1, %al1, %rs1"
-                "mov.f32 %m0, %mn0" "mov.f32 %m1, %mn1")
+              '("  fma.rn.f32 %l0, %l0, %al0, %rs0;\n  fma.rn.f32 %l1, %l1, %al1, %rs1;\n  mov.f32 %m0, %mn0;\n  mov.f32 %m1, %mn1;")
               (sdpa-scale-acc 8))
             nil)))
 
@@ -534,77 +371,42 @@
         (let ((a0 (fx* t2 8)) (a1 (fx+ (fx* t2 8) 4)))
           (list "and.b32 %r20, %r6, 15" (cat "add.u32 %r20, %r20, " (str (fx* c 16)))
                 "shr.u32 %r21, %r6, 4" "and.b32 %r21, %r21, 1" (cat "add.u32 %r21, %r21, " (str (fx* t2 2)))
-                "and.b32 %r22, %r20, 7" "xor.b32 %r21, %r21, %r22" "shl.b32 %r20, %r20, 7" "shl.b32 %r21, %r21, 4"
-                "add.u32 %r20, %r20, %r21" "add.u32 %r20, %r20, %r16"
-                "ldmatrix.sync.aligned.x4.trans.m8n8.shared.b16 {%vb0, %vb1, %vb2, %vb3}, [%r20]"
+                "  and.b32 %r22, %r20, 7;\n  xor.b32 %r21, %r21, %r22;\n  shl.b32 %r20, %r20, 7;\n  shl.b32 %r21, %r21, 4;\n  add.u32 %r20, %r20, %r21;\n  add.u32 %r20, %r20, %r16;\n  ldmatrix.sync.aligned.x4.trans.m8n8.shared.b16 {%vb0, %vb1, %vb2, %vb3}, [%r20];"
                 (mma-bf16 "a" a0 "pr" (fx* c 4) "%vb0" "%vb1") (mma-bf16 "a" a1 "pr" (fx* c 4) "%vb2" "%vb3"))))))))
 
   ;; 6. Fused register-P BF16 FlashAttention D=64 with additive [1, H, Sq, Sk] bias.
   (def pr1-sdpa-bias-bf16-d64-ptx () -> str
     (ptx-entry "pr1_sdpa_bias_bf16_d64"
-      '("  .param .u64 p_q, .param .u64 p_ql, .param .u64 p_k, .param .u64 p_kl,"
-        "  .param .u64 p_v, .param .u64 p_vl, .param .u64 p_bias, .param .u64 p_bl,"
-        "  .param .u64 p_o, .param .u64 p_ol,"
-        "  .param .u32 p_H, .param .u32 p_Sq, .param .u32 p_Sk, .param .f32 p_scale")
+      '("  .param .u64 p_q, .param .u64 p_ql, .param .u64 p_k, .param .u64 p_kl,\n  .param .u64 p_v, .param .u64 p_vl, .param .u64 p_bias, .param .u64 p_bl,\n  .param .u64 p_o, .param .u64 p_ol,\n  .param .u32 p_H, .param .u32 p_Sq, .param .u32 p_Sk, .param .f32 p_scale")
       ".maxntid 128, 1, 1"
       (list
-        '("  .shared .align 16 .b8 sQ[8192];" "  .shared .align 16 .b8 sK[8192];" "  .shared .align 16 .b8 sV[8192];"
-          "  .reg .pred %p<4>;" "  .reg .b32 %r<30>, %qa<4>, %kb<4>, %vb<4>, %pr<16>;"
-          "  .reg .f32 %a<32>, %s<32>, %m<2>, %l<2>, %mx<2>, %mn<2>, %al<2>, %rs<2>, %ft<4>, %fsc;" "  .reg .b64 %rd<16>;"
-          "ld.param.u64 %rd1, [p_q]" "ld.param.u64 %rd2, [p_k]" "ld.param.u64 %rd3, [p_v]"
-          "ld.param.u64 %rd4, [p_bias]" "ld.param.u64 %rd5, [p_o]"
-          "ld.param.u32 %r1, [p_H]" "ld.param.u32 %r2, [p_Sq]" "ld.param.u32 %r3, [p_Sk]" "ld.param.f32 %fsc, [p_scale]"
-          "mov.u32 %r4, %ctaid.x" "mov.u32 %r8, %ctaid.y" "shl.b32 %r8, %r8, 6"
-          "mov.u32 %r5, %tid.x" "shr.u32 %r7, %r5, 5" "shl.b32 %r7, %r7, 4" "and.b32 %r6, %r5, 31"
-          "mov.u32 %r14, sQ" "mov.u32 %r15, sK" "mov.u32 %r16, sV" "rem.u32 %r9, %r4, %r1"
-          "mul.wide.u32 %rd6, %r4, %r2" "cvt.u64.u32 %rd7, %r8" "add.u64 %rd6, %rd6, %rd7" "shl.b64 %rd6, %rd6, 7"
-          "add.u64 %rd1, %rd1, %rd6" "add.u64 %rd5, %rd5, %rd6"
-          "mul.wide.u32 %rd8, %r4, %r3" "shl.b64 %rd8, %rd8, 7" "add.u64 %rd2, %rd2, %rd8" "add.u64 %rd3, %rd3, %rd8"
-          "shr.u32 %r10, %r6, 2" "and.b32 %r11, %r6, 3" "shl.b32 %r11, %r11, 1"
-          "add.u32 %r12, %r8, %r7" "add.u32 %r12, %r12, %r10" "mul.lo.u32 %r13, %r9, %r2" "add.u32 %r13, %r13, %r12"
-          "mul.wide.u32 %rd9, %r13, %r3" "cvt.u64.u32 %rd7, %r11" "add.u64 %rd9, %rd9, %rd7"
-          "shl.b64 %rd9, %rd9, 1" "add.u64 %rd9, %rd4, %rd9" "mul.wide.u32 %rd12, %r3, 16"
-          "mov.u32 %r18, %r5" "L_lq:" "setp.ge.u32 %p1, %r18, 512" "@%p1 bra L_lq_d"
-          "shr.u32 %r19, %r18, 3" "and.b32 %r20, %r18, 7" "and.b32 %r21, %r19, 7" "xor.b32 %r21, %r20, %r21"
-          "shl.b32 %r22, %r19, 7" "shl.b32 %r21, %r21, 4" "add.u32 %r22, %r22, %r21" "mul.wide.u32 %rd13, %r18, 16"
-          "add.u32 %r23, %r22, %r14" "add.u64 %rd14, %rd1, %rd13" "cp.async.cg.shared.global [%r23], [%rd14], 16"
-          "add.u32 %r23, %r22, %r15" "add.u64 %rd14, %rd2, %rd13" "cp.async.cg.shared.global [%r23], [%rd14], 16"
-          "add.u32 %r18, %r18, 128" "bra L_lq" "L_lq_d:" "cp.async.commit_group" "cp.async.wait_group 0" "bar.sync 0")
+        '("  .shared .align 16 .b8 sQ[8192];\n  .shared .align 16 .b8 sK[8192];\n  .shared .align 16 .b8 sV[8192];\n  .reg .pred %p<4>;\n  .reg .b32 %r<30>, %qa<4>, %kb<4>, %vb<4>, %pr<16>;\n  .reg .f32 %a<32>, %s<32>, %m<2>, %l<2>, %mx<2>, %mn<2>, %al<2>, %rs<2>, %ft<4>, %fsc;\n  .reg .b64 %rd<16>;\n  ld.param.u64 %rd1, [p_q];\n  ld.param.u64 %rd2, [p_k];\n  ld.param.u64 %rd3, [p_v];\n  ld.param.u64 %rd4, [p_bias];\n  ld.param.u64 %rd5, [p_o];\n  ld.param.u32 %r1, [p_H];\n  ld.param.u32 %r2, [p_Sq];"
+          "  ld.param.u32 %r3, [p_Sk];\n  ld.param.f32 %fsc, [p_scale];\n  mov.u32 %r4, %ctaid.x;\n  mov.u32 %r8, %ctaid.y;\n  shl.b32 %r8, %r8, 6;\n  mov.u32 %r5, %tid.x;\n  shr.u32 %r7, %r5, 5;\n  shl.b32 %r7, %r7, 4;\n  and.b32 %r6, %r5, 31;\n  mov.u32 %r14, sQ;\n  mov.u32 %r15, sK;\n  mov.u32 %r16, sV;\n  rem.u32 %r9, %r4, %r1;\n  mul.wide.u32 %rd6, %r4, %r2;\n  cvt.u64.u32 %rd7, %r8;\n  add.u64 %rd6, %rd6, %rd7;\n  shl.b64 %rd6, %rd6, 7;\n  add.u64 %rd1, %rd1, %rd6;\n  add.u64 %rd5, %rd5, %rd6;"
+          "  mul.wide.u32 %rd8, %r4, %r3;\n  shl.b64 %rd8, %rd8, 7;\n  add.u64 %rd2, %rd2, %rd8;\n  add.u64 %rd3, %rd3, %rd8;\n  shr.u32 %r10, %r6, 2;\n  and.b32 %r11, %r6, 3;\n  shl.b32 %r11, %r11, 1;\n  add.u32 %r12, %r8, %r7;\n  add.u32 %r12, %r12, %r10;\n  mul.lo.u32 %r13, %r9, %r2;\n  add.u32 %r13, %r13, %r12;\n  mul.wide.u32 %rd9, %r13, %r3;\n  cvt.u64.u32 %rd7, %r11;\n  add.u64 %rd9, %rd9, %rd7;\n  shl.b64 %rd9, %rd9, 1;\n  add.u64 %rd9, %rd4, %rd9;\n  mul.wide.u32 %rd12, %r3, 16;"
+          "  mov.u32 %r18, %r5;\nL_lq:\n  setp.ge.u32 %p1, %r18, 512;\n  @%p1 bra L_lq_d;\n  shr.u32 %r19, %r18, 3;\n  and.b32 %r20, %r18, 7;\n  and.b32 %r21, %r19, 7;\n  xor.b32 %r21, %r20, %r21;\n  shl.b32 %r22, %r19, 7;\n  shl.b32 %r21, %r21, 4;\n  add.u32 %r22, %r22, %r21;\n  mul.wide.u32 %rd13, %r18, 16;\n  add.u32 %r23, %r22, %r14;\n  add.u64 %rd14, %rd1, %rd13;\n  cp.async.cg.shared.global [%r23], [%rd14], 16;\n  add.u32 %r23, %r22, %r15;\n  add.u64 %rd14, %rd2, %rd13;"
+          "  cp.async.cg.shared.global [%r23], [%rd14], 16;\n  add.u32 %r18, %r18, 128;\n  bra L_lq;\nL_lq_d:\n  cp.async.commit_group;\n  cp.async.wait_group 0;\n  bar.sync 0;")
         (zero-f32s "a" 32)
-        '("mov.f32 %m0, 0fFF7FFFFF" "mov.f32 %m1, 0fFF7FFFFF" "mov.f32 %l0, 0f00000000" "mov.f32 %l1, 0f00000000"
-          "mov.u32 %r17, 0" "L_k:" "setp.ge.u32 %p1, %r17, %r3" "@%p1 bra L_k_done"
-          "mul.wide.u32 %rd15, %r17, 128" "add.u64 %rd15, %rd3, %rd15")
+        '("  mov.f32 %m0, 0fFF7FFFFF;\n  mov.f32 %m1, 0fFF7FFFFF;\n  mov.f32 %l0, 0f00000000;\n  mov.f32 %l1, 0f00000000;\n  mov.u32 %r17, 0;\nL_k:\n  setp.ge.u32 %p1, %r17, %r3;\n  @%p1 bra L_k_done;\n  mul.wide.u32 %rd15, %r17, 128;\n  add.u64 %rd15, %rd3, %rd15;")
         (sdpa-bias-cp-loop "L_lv" "L_lv_d" "%r16")
         (zero-f32s "s" 32) (emit-sdpa-qkt)
-        '("bar.sync 0" "add.u32 %r26, %r17, 64" "setp.lt.u32 %p3, %r26, %r3" "@!%p3 bra L_nk_d"
-          "mul.wide.u32 %rd15, %r26, 128" "add.u64 %rd15, %rd2, %rd15")
+        '("  bar.sync 0;\n  add.u32 %r26, %r17, 64;\n  setp.lt.u32 %p3, %r26, %r3;\n  @!%p3 bra L_nk_d;\n  mul.wide.u32 %rd15, %r26, 128;\n  add.u64 %rd15, %rd2, %rd15;")
         (sdpa-bias-cp-loop "L_nk" "L_nk_c" "%r15")
         '("L_nk_d:" "mul.wide.u32 %rd10, %r17, 2" "add.u64 %rd10, %rd9, %rd10" "add.u64 %rd11, %rd10, %rd12")
         (emit-sdpa-bias-softmax)
         '("@%p3 cp.async.wait_group 1" "@!%p3 cp.async.wait_group 0" "bar.sync 0")
         (emit-sdpa-pv)
-        '("@%p3 cp.async.wait_group 0" "@%p3 bar.sync 0" "add.u32 %r17, %r17, 64" "bra L_k"
-          "L_k_done:"
-          "rcp.rn.f32 %ft0, %l0" "setp.gt.f32 %p2, %l0, 0f00000000" "selp.f32 %ft0, %ft0, 0f00000000, %p2"
-          "rcp.rn.f32 %ft1, %l1" "setp.gt.f32 %p2, %l1, 0f00000000" "selp.f32 %ft1, %ft1, 0f00000000, %p2"
-          "add.u32 %r27, %r7, %r10" "mul.wide.u32 %rd10, %r27, 128" "mul.wide.u32 %rd11, %r11, 2"
-          "add.u64 %rd10, %rd10, %rd11" "add.u64 %rd10, %rd5, %rd10")
+        '("  @%p3 cp.async.wait_group 0;\n  @%p3 bar.sync 0;\n  add.u32 %r17, %r17, 64;\n  bra L_k;\nL_k_done:\n  rcp.rn.f32 %ft0, %l0;\n  setp.gt.f32 %p2, %l0, 0f00000000;\n  selp.f32 %ft0, %ft0, 0f00000000, %p2;\n  rcp.rn.f32 %ft1, %l1;\n  setp.gt.f32 %p2, %l1, 0f00000000;\n  selp.f32 %ft1, %ft1, 0f00000000, %p2;\n  add.u32 %r27, %r7, %r10;\n  mul.wide.u32 %rd10, %r27, 128;\n  mul.wide.u32 %rd11, %r11, 2;\n  add.u64 %rd10, %rd10, %rd11;\n  add.u64 %rd10, %rd5, %rd10;")
         (sdpa-store-out 8 1024 "%ft2" "%ft3"))
       nil))
 
   ;; 7a. 1D Winograd F(4, 3) filter transform FP32: w[Co, Ci, 3] -> U[6, Co, Ci].
   (def pr1-wino1d4-filt-f32-ptx () -> str
     (ptx-entry "pr1_wino1d4_filt_f32"
-      '("  .param .u64 p_w, .param .u64 p_wl, .param .u64 p_u, .param .u64 p_ul,"
-        "  .param .u32 p_Co, .param .u32 p_Ci")
+      '("  .param .u64 p_w, .param .u64 p_wl, .param .u64 p_u, .param .u64 p_ul,\n  .param .u32 p_Co, .param .u32 p_Ci")
       ".maxntid 256, 1, 1"
       (list
-        '("  .reg .pred %p<2>;" "  .reg .b32 %r<10>;" "  .reg .f32 %g<3>, %u<6>, %ft<4>;" "  .reg .b64 %rd<8>;"
-          "ld.param.u64 %rd1, [p_w]" "ld.param.u64 %rd2, [p_u]" "ld.param.u32 %r1, [p_Co]" "ld.param.u32 %r2, [p_Ci]"
-          "mul.lo.u32 %r3, %r1, %r2" "mov.u32 %r4, %ctaid.x" "shl.b32 %r4, %r4, 8" "mov.u32 %r5, %tid.x"
-          "add.u32 %r6, %r4, %r5" "setp.ge.u32 %p1, %r6, %r3" "@%p1 bra L_done"
-          "mul.wide.u32 %rd3, %r6, 12" "add.u64 %rd3, %rd1, %rd3"
-          "ld.global.nc.f32 %g0, [%rd3 + 0]" "ld.global.nc.f32 %g1, [%rd3 + 4]" "ld.global.nc.f32 %g2, [%rd3 + 8]")
+        '("  .reg .pred %p<2>;\n  .reg .b32 %r<10>;\n  .reg .f32 %g<3>, %u<6>, %ft<4>;\n  .reg .b64 %rd<8>;\n  ld.param.u64 %rd1, [p_w];\n  ld.param.u64 %rd2, [p_u];\n  ld.param.u32 %r1, [p_Co];\n  ld.param.u32 %r2, [p_Ci];\n  mul.lo.u32 %r3, %r1, %r2;\n  mov.u32 %r4, %ctaid.x;\n  shl.b32 %r4, %r4, 8;\n  mov.u32 %r5, %tid.x;\n  add.u32 %r6, %r4, %r5;\n  setp.ge.u32 %p1, %r6, %r3;\n  @%p1 bra L_done;\n  mul.wide.u32 %rd3, %r6, 12;\n  add.u64 %rd3, %rd1, %rd3;\n  ld.global.nc.f32 %g0, [%rd3 + 0];"
+          "  ld.global.nc.f32 %g1, [%rd3 + 4];\n  ld.global.nc.f32 %g2, [%rd3 + 8];")
         (emit-wino-g "%g0" "%g1" "%g2" "%u0" "%u1" "%u2" "%u3" "%u4" "%u5")
         '("mul.wide.u32 %rd4, %r3, 4" "mul.wide.u32 %rd5, %r6, 4" "add.u64 %rd5, %rd2, %rd5")
         (map-range 0 6 (lambda ((a i64)) (list (cat "st.global.f32 [%rd5], " (lr "u" a)) "add.u64 %rd5, %rd5, %rd4"))))
@@ -613,54 +415,32 @@
   ;; 7b. 1D Winograd F(4, 3) input transform FP32 (pad=1, stride=1): x[B, Ci, L] -> V[6, Ci, P].
   (def pr1-wino1d4-in-f32-ptx () -> str
     (ptx-entry "pr1_wino1d4_in_f32"
-      '("  .param .u64 p_x, .param .u64 p_xl, .param .u64 p_v, .param .u64 p_vl,"
-        "  .param .u32 p_Ci, .param .u32 p_L, .param .u32 p_nt, .param .u32 p_P")
+      '("  .param .u64 p_x, .param .u64 p_xl, .param .u64 p_v, .param .u64 p_vl,\n  .param .u32 p_Ci, .param .u32 p_L, .param .u32 p_nt, .param .u32 p_P")
       ".maxntid 256, 1, 1"
       (list
-        '("  .reg .pred %p<4>;" "  .reg .b32 %r<16>;" "  .reg .f32 %d<6>, %y<6>, %ft<4>;" "  .reg .b64 %rd<10>;"
-          "ld.param.u64 %rd1, [p_x]" "ld.param.u64 %rd2, [p_v]"
-          "ld.param.u32 %r1, [p_Ci]" "ld.param.u32 %r2, [p_L]" "ld.param.u32 %r3, [p_nt]" "ld.param.u32 %r4, [p_P]"
-          "mov.u32 %r5, %ctaid.x" "shl.b32 %r5, %r5, 8" "mov.u32 %r6, %tid.x" "add.u32 %r7, %r5, %r6"
-          "mov.u32 %r8, %ctaid.y" "setp.ge.u32 %p1, %r7, %r4" "@%p1 bra L_done"
-          "div.u32 %r9, %r7, %r3" "rem.u32 %r10, %r7, %r3" "mad.lo.u32 %r11, %r9, %r1, %r8"
-          "mul.wide.u32 %rd3, %r11, %r2" "shl.b64 %rd3, %rd3, 2" "add.u64 %rd3, %rd1, %rd3"
-          "shl.b32 %r12, %r10, 2" "sub.s32 %r12, %r12, 1")
+        '("  .reg .pred %p<4>;\n  .reg .b32 %r<16>;\n  .reg .f32 %d<6>, %y<6>, %ft<4>;\n  .reg .b64 %rd<10>;\n  ld.param.u64 %rd1, [p_x];\n  ld.param.u64 %rd2, [p_v];\n  ld.param.u32 %r1, [p_Ci];\n  ld.param.u32 %r2, [p_L];\n  ld.param.u32 %r3, [p_nt];\n  ld.param.u32 %r4, [p_P];\n  mov.u32 %r5, %ctaid.x;\n  shl.b32 %r5, %r5, 8;\n  mov.u32 %r6, %tid.x;\n  add.u32 %r7, %r5, %r6;\n  mov.u32 %r8, %ctaid.y;\n  setp.ge.u32 %p1, %r7, %r4;\n  @%p1 bra L_done;\n  div.u32 %r9, %r7, %r3;\n  rem.u32 %r10, %r7, %r3;"
+          "  mad.lo.u32 %r11, %r9, %r1, %r8;\n  mul.wide.u32 %rd3, %r11, %r2;\n  shl.b64 %rd3, %rd3, 2;\n  add.u64 %rd3, %rd1, %rd3;\n  shl.b32 %r12, %r10, 2;\n  sub.s32 %r12, %r12, 1;")
         (map-range 0 6 (lambda ((k i64))
           (let ((dr (lr "d" k)) (lbl (cat "L_ld" (str k))))
-            (list (cat "add.s32 %r13, %r12, " (str k)) (cat "mov.f32 " dr ", 0f00000000")
-                  "setp.lt.u32 %p2, %r13, %r2" (cat "@!%p2 bra " lbl)
-                  "mul.wide.u32 %rd4, %r13, 4" "add.u64 %rd4, %rd3, %rd4"
-                  (cat "ld.global.nc.f32 " dr ", [%rd4]") (cat lbl ":")))))
+            (list (cat "add.s32 %r13, %r12, " (str k)) (cat "  mov.f32 " dr ", 0f00000000;\n  setp.lt.u32 %p2, %r13, %r2;") (cat "@!%p2 bra " lbl)
+                  (cat "  mul.wide.u32 %rd4, %r13, 4;\n  add.u64 %rd4, %rd3, %rd4;\n  ld.global.nc.f32 " dr ", [%rd4];\n" lbl ":")))))
         (emit-wino-bt "%d0" "%d1" "%d2" "%d3" "%d4" "%d5" "%y0" "%y1" "%y2" "%y3" "%y4" "%y5")
-        '("mul.wide.u32 %rd5, %r1, %r4" "shl.b64 %rd5, %rd5, 2" "mad.lo.u32 %r14, %r8, %r4, %r7"
-          "mul.wide.u32 %rd6, %r14, 4" "add.u64 %rd6, %rd2, %rd6")
+        '("  mul.wide.u32 %rd5, %r1, %r4;\n  shl.b64 %rd5, %rd5, 2;\n  mad.lo.u32 %r14, %r8, %r4, %r7;\n  mul.wide.u32 %rd6, %r14, 4;\n  add.u64 %rd6, %rd2, %rd6;")
         (map-range 0 6 (lambda ((a i64)) (list (cat "st.global.f32 [%rd6], " (lr "y" a)) "add.u64 %rd6, %rd6, %rd5"))))
       t))
 
   ;; 7c. 1D Winograd F(4, 3) output transform + fused bias FP32: M[6, Co, P], bias[Co] -> y[B, Co, L].
   (def pr1-wino1d4-out-f32-ptx () -> str
     (ptx-entry "pr1_wino1d4_out_f32"
-      '("  .param .u64 p_m, .param .u64 p_ml, .param .u64 p_b, .param .u64 p_bl,"
-        "  .param .u64 p_y, .param .u64 p_yl,"
-        "  .param .u32 p_Co, .param .u32 p_L, .param .u32 p_nt, .param .u32 p_P")
+      '("  .param .u64 p_m, .param .u64 p_ml, .param .u64 p_b, .param .u64 p_bl,\n  .param .u64 p_y, .param .u64 p_yl,\n  .param .u32 p_Co, .param .u32 p_L, .param .u32 p_nt, .param .u32 p_P")
       ".maxntid 256, 1, 1"
       (list
-        '("  .reg .pred %p<4>;" "  .reg .b32 %r<16>;" "  .reg .f32 %m<6>, %o<4>, %ft<4>, %fb;" "  .reg .b64 %rd<10>;"
-          "ld.param.u64 %rd1, [p_m]" "ld.param.u64 %rd2, [p_b]" "ld.param.u64 %rd3, [p_y]"
-          "ld.param.u32 %r1, [p_Co]" "ld.param.u32 %r2, [p_L]" "ld.param.u32 %r3, [p_nt]" "ld.param.u32 %r4, [p_P]"
-          "mov.u32 %r5, %ctaid.x" "shl.b32 %r5, %r5, 8" "mov.u32 %r6, %tid.x" "add.u32 %r7, %r5, %r6"
-          "mov.u32 %r8, %ctaid.y" "setp.ge.u32 %p1, %r7, %r4" "@%p1 bra L_done"
-          "mul.wide.u32 %rd4, %r1, %r4" "shl.b64 %rd4, %rd4, 2" "mad.lo.u32 %r9, %r8, %r4, %r7"
-          "mul.wide.u32 %rd5, %r9, 4" "add.u64 %rd5, %rd1, %rd5")
+        '("  .reg .pred %p<4>;\n  .reg .b32 %r<16>;\n  .reg .f32 %m<6>, %o<4>, %ft<4>, %fb;\n  .reg .b64 %rd<10>;\n  ld.param.u64 %rd1, [p_m];\n  ld.param.u64 %rd2, [p_b];\n  ld.param.u64 %rd3, [p_y];\n  ld.param.u32 %r1, [p_Co];\n  ld.param.u32 %r2, [p_L];\n  ld.param.u32 %r3, [p_nt];\n  ld.param.u32 %r4, [p_P];\n  mov.u32 %r5, %ctaid.x;\n  shl.b32 %r5, %r5, 8;\n  mov.u32 %r6, %tid.x;\n  add.u32 %r7, %r5, %r6;\n  mov.u32 %r8, %ctaid.y;\n  setp.ge.u32 %p1, %r7, %r4;\n  @%p1 bra L_done;"
+          "  mul.wide.u32 %rd4, %r1, %r4;\n  shl.b64 %rd4, %rd4, 2;\n  mad.lo.u32 %r9, %r8, %r4, %r7;\n  mul.wide.u32 %rd5, %r9, 4;\n  add.u64 %rd5, %rd1, %rd5;")
         (map-range 0 6 (lambda ((a i64)) (list (cat "ld.global.nc.f32 " (lr "m" a) ", [%rd5]") "add.u64 %rd5, %rd5, %rd4")))
         (emit-wino-at "%m0" "%m1" "%m2" "%m3" "%m4" "%m5" "%o0" "%o1" "%o2" "%o3")
-        '("mul.wide.u32 %rd6, %r8, 4" "add.u64 %rd6, %rd2, %rd6" "ld.global.nc.f32 %fb, [%rd6]"
-          "add.f32 %o0, %o0, %fb" "add.f32 %o1, %o1, %fb" "add.f32 %o2, %o2, %fb" "add.f32 %o3, %o3, %fb"
-          "div.u32 %r10, %r7, %r3" "rem.u32 %r11, %r7, %r3" "mad.lo.u32 %r12, %r10, %r1, %r8"
-          "mul.wide.u32 %rd7, %r12, %r2" "shl.b64 %rd7, %rd7, 2" "add.u64 %rd7, %rd3, %rd7"
-          "shl.b32 %r13, %r11, 2" "add.u32 %r14, %r13, 3" "setp.lt.u32 %p2, %r14, %r2" "@!%p2 bra L_tail"
-          "mul.wide.u32 %rd8, %r13, 4" "add.u64 %rd8, %rd7, %rd8" "st.global.v4.f32 [%rd8], {%o0, %o1, %o2, %o3}"
-          "bra L_done" "L_tail:")
+        '("  mul.wide.u32 %rd6, %r8, 4;\n  add.u64 %rd6, %rd2, %rd6;\n  ld.global.nc.f32 %fb, [%rd6];\n  add.f32 %o0, %o0, %fb;\n  add.f32 %o1, %o1, %fb;\n  add.f32 %o2, %o2, %fb;\n  add.f32 %o3, %o3, %fb;\n  div.u32 %r10, %r7, %r3;\n  rem.u32 %r11, %r7, %r3;\n  mad.lo.u32 %r12, %r10, %r1, %r8;\n  mul.wide.u32 %rd7, %r12, %r2;\n  shl.b64 %rd7, %rd7, 2;\n  add.u64 %rd7, %rd3, %rd7;\n  shl.b32 %r13, %r11, 2;\n  add.u32 %r14, %r13, 3;\n  setp.lt.u32 %p2, %r14, %r2;\n  @!%p2 bra L_tail;"
+          "  mul.wide.u32 %rd8, %r13, 4;\n  add.u64 %rd8, %rd7, %rd8;\n  st.global.v4.f32 [%rd8], {%o0, %o1, %o2, %o3};\n  bra L_done;\nL_tail:")
         (map-range 0 4 (lambda ((j i64))
           (let ((lbl (cat "L_st" (str j))))
             (list (cat "add.u32 %r14, %r13, " (str j)) "setp.lt.u32 %p3, %r14, %r2" (cat "@!%p3 bra " lbl)
@@ -671,9 +451,7 @@
   ;; Helper for pr1_sdpa_full_bf16_d128: computes swizzled SMEM base + 8 cp.async.cg transfers.
   (def- emit-sdpa128-cp ((dst-reg str) (src-reg str)) -> (list str)
     (flat (list
-            (list "mov.u32 %r19, %tid.x" "and.b32 %r20, %r19, 15" "shr.u32 %r19, %r19, 4"
-                  "and.b32 %r21, %r19, 7" "xor.b32 %r21, %r20, %r21" "shl.b32 %r22, %r19, 8"
-                  "shl.b32 %r21, %r21, 4" "add.u32 %r23, %r22, %r21" (cat "add.u32 %r23, " dst-reg ", %r23"))
+            (list (cat "  mov.u32 %r19, %tid.x;\n  and.b32 %r20, %r19, 15;\n  shr.u32 %r19, %r19, 4;\n  and.b32 %r21, %r19, 7;\n  xor.b32 %r21, %r20, %r21;\n  shl.b32 %r22, %r19, 8;\n  shl.b32 %r21, %r21, 4;\n  add.u32 %r23, %r22, %r21;\n  add.u32 %r23, " dst-reg ", %r23;"))
             (map-range 0 8 (lambda ((i i64))
               (let ((off (str (fx* i 2048))))
                 (list (cat "cp.async.cg.shared.global [%r23 + " off "], [" src-reg " + " off "], 16")))))
@@ -687,8 +465,7 @@
         (append (list (cat "xor.b32 %r20, %ko0, " (str (fx* k 32))) "add.u32 %r20, %r20, %r15")
                 (map-range 0 4 (lambda ((n2 i64))
                   (let ((s0 (fx* (fx* n2 2) 4)) (s1 (fx* (fx+ (fx* n2 2) 1) 4)))
-                    (list (cat "ldmatrix.sync.aligned.x4.m8n8.shared.b16 {%kb0, %kb1, %kb2, %kb3}, [%r20 + "
-                               (str (fx* n2 4096)) "]")
+                    (list (cat "  ldmatrix.sync.aligned.x4.m8n8.shared.b16 {%kb0, %kb1, %kb2, %kb3}, [%r20 + " (str (fx* n2 4096)) "];")
                           (mma-bf16 "s" s0 "qr" q0 "%kb0" "%kb1") (mma-bf16 "s" s1 "qr" q0 "%kb2" "%kb3"))))))))))
 
   ;; Unified 32-score ex2 + pack emitter for D=128 (diag=nil, f2=%ft0, f3=%ft1) and D=64 causal (f2=%ft2, f3=%ft3).
@@ -706,16 +483,13 @@
                 (sc b "%m0" "%al0" "%ft0" "%ft1")
                 '("ex2.approx.ftz.f32 %ft0, %ft0" "ex2.approx.ftz.f32 %ft1, %ft1")
                 (if diag
-                  (list (cat "@%p4 add.u32 %r21, %r29, " (str (fx* t 8))) "@%p4 add.u32 %r22, %r21, 1"
-                        "@%p4 setp.gt.u32 %p2, %r21, %r27" "@%p4 selp.f32 %ft0, 0f00000000, %ft0, %p2"
-                        "@%p4 setp.gt.u32 %p2, %r22, %r27" "@%p4 selp.f32 %ft1, 0f00000000, %ft1, %p2")
+                  (list (cat "@%p4 add.u32 %r21, %r29, " (str (fx* t 8))) "  @%p4 add.u32 %r22, %r21, 1;\n  @%p4 setp.gt.u32 %p2, %r21, %r27;\n  @%p4 selp.f32 %ft0, 0f00000000, %ft0, %p2;\n  @%p4 setp.gt.u32 %p2, %r22, %r27;\n  @%p4 selp.f32 %ft1, 0f00000000, %ft1, %p2;")
                   nil)
                 (list "add.f32 %rs0, %rs0, %ft0" "add.f32 %rs0, %rs0, %ft1" (cat "cvt.rn.bf16x2.f32 " pr0 ", %ft1, %ft0"))
                 (sc (fx+ b 2) "%m1" "%al1" f2 f3)
                 (list (cat "ex2.approx.ftz.f32 " f2 ", " f2) (cat "ex2.approx.ftz.f32 " f3 ", " f3))
                 (if diag
-                  (list "@%p4 setp.gt.u32 %p2, %r21, %r28" (cat "@%p4 selp.f32 " f2 ", 0f00000000, " f2 ", %p2")
-                        "@%p4 setp.gt.u32 %p2, %r22, %r28" (cat "@%p4 selp.f32 " f3 ", 0f00000000, " f3 ", %p2"))
+                  (list (cat "  @%p4 setp.gt.u32 %p2, %r21, %r28;\n  @%p4 selp.f32 " f2 ", 0f00000000, " f2 ", %p2;\n  @%p4 setp.gt.u32 %p2, %r22, %r28;\n  @%p4 selp.f32 " f3 ", 0f00000000, " f3 ", %p2;"))
                   nil)
                 (list (cat "add.f32 %rs1, %rs1, " f2) (cat "add.f32 %rs1, %rs1, " f3)
                       (cat "cvt.rn.bf16x2.f32 " pr1 ", " f3 ", " f2)))
@@ -726,17 +500,9 @@
     (flat (list
             '("mov.f32 %rs0, %m0" "mov.f32 %rs1, %m1")
             (sdpa-scores-max "%rs0" "%rs1") (sdpa-shfl2 "max.f32" "%rs0" "%rs1")
-            '("ld.param.f32 %fsc, [p_scale_log2]"
-              "sub.f32 %ft0, %m0, %rs0" "mul.f32 %ft0, %ft0, %fsc" "ex2.approx.ftz.f32 %al0, %ft0"
-              "sub.f32 %ft1, %m1, %rs1" "mul.f32 %ft1, %ft1, %fsc" "ex2.approx.ftz.f32 %al1, %ft1"
-              "setp.eq.u32 %p2, %r17, 0" "@%p2 mov.f32 %al0, 0f00000000" "@%p2 mov.f32 %al1, 0f00000000"
-              "mul.f32 %l0, %l0, %al0" "mul.f32 %l1, %l1, %al1" "mov.f32 %m0, %rs0" "mov.f32 %m1, %rs1")
+            '("  ld.param.f32 %fsc, [p_scale_log2];\n  sub.f32 %ft0, %m0, %rs0;\n  mul.f32 %ft0, %ft0, %fsc;\n  ex2.approx.ftz.f32 %al0, %ft0;\n  sub.f32 %ft1, %m1, %rs1;\n  mul.f32 %ft1, %ft1, %fsc;\n  ex2.approx.ftz.f32 %al1, %ft1;\n  setp.eq.u32 %p2, %r17, 0;\n  @%p2 mov.f32 %al0, 0f00000000;\n  @%p2 mov.f32 %al1, 0f00000000;\n  mul.f32 %l0, %l0, %al0;\n  mul.f32 %l1, %l1, %al1;\n  mov.f32 %m0, %rs0;\n  mov.f32 %m1, %rs1;")
             (sdpa-scale-acc 16)
-            '("mov.f32 %rs0, 0f00000000" "mov.f32 %rs1, 0f00000000"
-              "neg.f32 %al0, %m0" "mul.f32 %al0, %al0, %fsc" "neg.f32 %al1, %m1" "mul.f32 %al1, %al1, %fsc"
-              "abs.f32 %ft0, %al0" "abs.f32 %ft1, %al1"
-              "setp.lt.f32 %p2, %ft0, 0f43800000" "setp.lt.and.f32 %p2, %ft1, 0f43800000, %p2"
-              "vote.sync.all.pred %p2, %p2, 0xffffffff" "@!%p2 bra L_sm_safe")
+            '("  mov.f32 %rs0, 0f00000000;\n  mov.f32 %rs1, 0f00000000;\n  neg.f32 %al0, %m0;\n  mul.f32 %al0, %al0, %fsc;\n  neg.f32 %al1, %m1;\n  mul.f32 %al1, %al1, %fsc;\n  abs.f32 %ft0, %al0;\n  abs.f32 %ft1, %al1;\n  setp.lt.f32 %p2, %ft0, 0f43800000;\n  setp.lt.and.f32 %p2, %ft1, 0f43800000, %p2;\n  vote.sync.all.pred %p2, %p2, 0xffffffff;\n  @!%p2 bra L_sm_safe;")
             (emit-sdpa-ex2 nil t "%ft0" "%ft1") '("bra L_sm_sum" "L_sm_safe:")
             (emit-sdpa-ex2 nil nil "%ft0" "%ft1") '("L_sm_sum:")
             (sdpa-shfl2 "add.f32" "%rs0" "%rs1") '("add.f32 %l0, %l0, %rs0" "add.f32 %l1, %l1, %rs1"))
@@ -755,60 +521,30 @@
   ;; 8. High-occupancy non-causal BF16 FA2 kernel (D=128, Br=Bc=64, 48 KB SMEM, 3 CTAs/SM).
   (def pr1-sdpa-full-bf16-d128-ptx () -> str
     (ptx-entry "pr1_sdpa_full_bf16_d128"
-      '("  .param .u64 p_q, .param .u64 p_ql, .param .u64 p_k, .param .u64 p_kl,"
-        "  .param .u64 p_v, .param .u64 p_vl, .param .u64 p_o, .param .u64 p_ol,"
-        "  .param .u32 p_Sq, .param .u32 p_Sk, .param .f32 p_scale_log2")
+      '("  .param .u64 p_q, .param .u64 p_ql, .param .u64 p_k, .param .u64 p_kl,\n  .param .u64 p_v, .param .u64 p_vl, .param .u64 p_o, .param .u64 p_ol,\n  .param .u32 p_Sq, .param .u32 p_Sk, .param .f32 p_scale_log2")
       ".maxntid 128, 1, 1 .minnctapersm 3"
       (list
-        '("  .shared .align 256 .b8 sK0[16384];" "  .shared .align 256 .b8 sK1[16384];" "  .shared .align 256 .b8 sV[16384];"
-          "  .reg .pred %p<5>;" "  .reg .b32 %r<29>, %qr<32>, %kb<4>, %pr<16>, %ko0;"
-          "  .reg .f32 %a<64>, %s<32>, %m<2>, %l<2>, %al<2>, %rs<2>, %ft<2>, %fsc;" "  .reg .b64 %rd<16>;"
-          "ld.param.u64 %rd1, [p_q]" "ld.param.u32 %r2, [p_Sq]" "ld.param.u32 %r3, [p_Sk]"
-          "mov.u32 %r8, %ctaid.x" "shl.b32 %r8, %r8, 6" "mov.u32 %r4, %ctaid.y"
-          "mov.u32 %r5, %tid.x" "shr.u32 %r7, %r5, 5" "shl.b32 %r7, %r7, 4" "and.b32 %r6, %r5, 31" "mov.u32 %r15, sK0"
-          "mul.wide.u32 %rd6, %r4, %r2" "cvt.u64.u32 %rd7, %r8" "add.u64 %rd6, %rd6, %rd7" "shl.b64 %rd6, %rd6, 8"
-          "mul.wide.u32 %rd13, %r5, 16" "add.u64 %rd1, %rd1, %rd6" "add.u64 %rd1, %rd1, %rd13"
-          "mul.wide.u32 %rd8, %r4, %r3" "shl.b64 %rd8, %rd8, 8" "add.u64 %rd8, %rd8, %rd13")
+        '("  .shared .align 256 .b8 sK0[16384];\n  .shared .align 256 .b8 sK1[16384];\n  .shared .align 256 .b8 sV[16384];\n  .reg .pred %p<5>;\n  .reg .b32 %r<29>, %qr<32>, %kb<4>, %pr<16>, %ko0;\n  .reg .f32 %a<64>, %s<32>, %m<2>, %l<2>, %al<2>, %rs<2>, %ft<2>, %fsc;\n  .reg .b64 %rd<16>;\n  ld.param.u64 %rd1, [p_q];\n  ld.param.u32 %r2, [p_Sq];\n  ld.param.u32 %r3, [p_Sk];\n  mov.u32 %r8, %ctaid.x;\n  shl.b32 %r8, %r8, 6;\n  mov.u32 %r4, %ctaid.y;\n  mov.u32 %r5, %tid.x;\n  shr.u32 %r7, %r5, 5;"
+          "  shl.b32 %r7, %r7, 4;\n  and.b32 %r6, %r5, 31;\n  mov.u32 %r15, sK0;\n  mul.wide.u32 %rd6, %r4, %r2;\n  cvt.u64.u32 %rd7, %r8;\n  add.u64 %rd6, %rd6, %rd7;\n  shl.b64 %rd6, %rd6, 8;\n  mul.wide.u32 %rd13, %r5, 16;\n  add.u64 %rd1, %rd1, %rd6;\n  add.u64 %rd1, %rd1, %rd13;\n  mul.wide.u32 %rd8, %r4, %r3;\n  shl.b64 %rd8, %rd8, 8;\n  add.u64 %rd8, %rd8, %rd13;")
         (emit-sdpa128-cp "%r15" "%rd1") '("cp.async.wait_group 0" "bar.sync 0")
         (sdpa-load-qr 8 "8" "%r15")
         '("bar.sync 0" "ld.param.u64 %rd14, [p_k]" "add.u64 %rd14, %rd14, %rd8") (emit-sdpa128-cp "%r15" "%rd14")
         '("mov.u32 %r24, sV" "ld.param.u64 %rd14, [p_v]" "add.u64 %rd14, %rd14, %rd8") (emit-sdpa128-cp "%r24" "%rd14")
         (zero-f32s "a" 64)
-        '("mov.f32 %m0, 0fFF7FFFFF" "mov.f32 %m1, 0fFF7FFFFF" "mov.f32 %l0, 0f00000000" "mov.f32 %l1, 0f00000000"
-          "mov.u32 %r17, 0" "L_k:" "ld.param.u32 %r3, [p_Sk]" "setp.ge.u32 %p1, %r17, %r3" "@%p1 bra L_k_done"
-          "add.u32 %r20, %r17, 64" "setp.lt.u32 %p3, %r20, %r3" "@!%p3 bra L_wnk"
-          "mul.wide.u32 %rd14, %r20, 256" "ld.param.u64 %rd15, [p_k]"
-          "add.u64 %rd14, %rd14, %rd8" "add.u64 %rd14, %rd14, %rd15"
-          "mov.u32 %r24, sK0" "mov.u32 %r25, sK1" "add.u32 %r24, %r24, %r25" "sub.u32 %r24, %r24, %r15")
+        '("  mov.f32 %m0, 0fFF7FFFFF;\n  mov.f32 %m1, 0fFF7FFFFF;\n  mov.f32 %l0, 0f00000000;\n  mov.f32 %l1, 0f00000000;\n  mov.u32 %r17, 0;\nL_k:\n  ld.param.u32 %r3, [p_Sk];\n  setp.ge.u32 %p1, %r17, %r3;\n  @%p1 bra L_k_done;\n  add.u32 %r20, %r17, 64;\n  setp.lt.u32 %p3, %r20, %r3;\n  @!%p3 bra L_wnk;\n  mul.wide.u32 %rd14, %r20, 256;\n  ld.param.u64 %rd15, [p_k];\n  add.u64 %rd14, %rd14, %rd8;\n  add.u64 %rd14, %rd14, %rd15;\n  mov.u32 %r24, sK0;\n  mov.u32 %r25, sK1;\n  add.u32 %r24, %r24, %r25;"
+          "  sub.u32 %r24, %r24, %r15;")
         (emit-sdpa128-cp "%r24" "%rd14")
         '("cp.async.wait_group 2" "bra L_kready" "L_wnk:" "cp.async.wait_group 1" "L_kready:" "bar.sync 0")
         (zero-f32s "s" 32)
-        '("mov.u32 %r20, %tid.x" "and.b32 %r23, %r20, 31" "and.b32 %r20, %r23, 7"
-          "shr.u32 %r21, %r23, 4" "shl.b32 %r21, %r21, 3" "add.u32 %r20, %r20, %r21"
-          "and.b32 %r22, %r20, 7" "shl.b32 %r20, %r20, 8" "shr.u32 %r23, %r23, 3" "and.b32 %r23, %r23, 1"
-          "xor.b32 %r21, %r23, %r22" "shl.b32 %r21, %r21, 4" "add.u32 %ko0, %r20, %r21")
+        '("  mov.u32 %r20, %tid.x;\n  and.b32 %r23, %r20, 31;\n  and.b32 %r20, %r23, 7;\n  shr.u32 %r21, %r23, 4;\n  shl.b32 %r21, %r21, 3;\n  add.u32 %r20, %r20, %r21;\n  and.b32 %r22, %r20, 7;\n  shl.b32 %r20, %r20, 8;\n  shr.u32 %r23, %r23, 3;\n  and.b32 %r23, %r23, 1;\n  xor.b32 %r21, %r23, %r22;\n  shl.b32 %r21, %r21, 4;\n  add.u32 %ko0, %r20, %r21;")
         (emit-sdpa128-qkt) (emit-sdpa128-softmax)
-        '("@%p3 cp.async.wait_group 1" "@!%p3 cp.async.wait_group 0" "bar.sync 0"
-          "mov.u32 %r20, %tid.x" "and.b32 %r23, %r20, 31" "and.b32 %r20, %r23, 15"
-          "and.b32 %r22, %r20, 7" "shl.b32 %r20, %r20, 8" "shr.u32 %r23, %r23, 4"
-          "xor.b32 %r21, %r23, %r22" "shl.b32 %r21, %r21, 4" "add.u32 %ko0, %r20, %r21"
-          "mov.u32 %r20, sV" "add.u32 %ko0, %ko0, %r20")
+        '("  @%p3 cp.async.wait_group 1;\n  @!%p3 cp.async.wait_group 0;\n  bar.sync 0;\n  mov.u32 %r20, %tid.x;\n  and.b32 %r23, %r20, 31;\n  and.b32 %r20, %r23, 15;\n  and.b32 %r22, %r20, 7;\n  shl.b32 %r20, %r20, 8;\n  shr.u32 %r23, %r23, 4;\n  xor.b32 %r21, %r23, %r22;\n  shl.b32 %r21, %r21, 4;\n  add.u32 %ko0, %r20, %r21;\n  mov.u32 %r20, sV;\n  add.u32 %ko0, %ko0, %r20;")
         (emit-sdpa128-pv)
-        '("@!%p3 bra L_nv_done" "bar.sync 0" "mov.u32 %r24, sV" "add.u32 %r23, %r17, 64"
-          "mul.wide.u32 %rd14, %r23, 256" "ld.param.u64 %rd15, [p_v]"
-          "add.u64 %rd14, %rd14, %rd8" "add.u64 %rd14, %rd14, %rd15")
+        '("  @!%p3 bra L_nv_done;\n  bar.sync 0;\n  mov.u32 %r24, sV;\n  add.u32 %r23, %r17, 64;\n  mul.wide.u32 %rd14, %r23, 256;\n  ld.param.u64 %rd15, [p_v];\n  add.u64 %rd14, %rd14, %rd8;\n  add.u64 %rd14, %rd14, %rd15;")
         (emit-sdpa128-cp "%r24" "%rd14")
-        '("L_nv_done:" "mov.u32 %r24, sK0" "mov.u32 %r25, sK1" "add.u32 %r24, %r24, %r25" "sub.u32 %r15, %r24, %r15"
-          "add.u32 %r17, %r17, 64" "bra L_k" "L_k_done:"
-          "ld.param.u64 %rd4, [p_o]" "ld.param.u32 %r2, [p_Sq]" "mov.u32 %r4, %ctaid.y"
-          "mov.u32 %r8, %ctaid.x" "shl.b32 %r8, %r8, 6"
-          "mov.u32 %r5, %tid.x" "shr.u32 %r7, %r5, 5" "shl.b32 %r7, %r7, 4" "and.b32 %r6, %r5, 31"
-          "mul.wide.u32 %rd6, %r4, %r2" "cvt.u64.u32 %rd7, %r8" "add.u64 %rd6, %rd6, %rd7"
-          "shl.b64 %rd6, %rd6, 8" "add.u64 %rd4, %rd4, %rd6"
-          "rcp.rn.f32 %ft0, %l0" "setp.gt.f32 %p2, %l0, 0f00000000" "selp.f32 %ft0, %ft0, 0f00000000, %p2"
-          "rcp.rn.f32 %ft1, %l1" "setp.gt.f32 %p2, %l1, 0f00000000" "selp.f32 %ft1, %ft1, 0f00000000, %p2"
-          "shr.u32 %r10, %r6, 2" "and.b32 %r11, %r6, 3" "shl.b32 %r11, %r11, 2" "add.u32 %r27, %r7, %r10"
-          "mul.wide.u32 %rd10, %r27, 256" "cvt.u64.u32 %rd11, %r11" "add.u64 %rd10, %rd10, %rd11" "add.u64 %rd10, %rd4, %rd10")
+        '("L_nv_done:"
+          "  mov.u32 %r24, sK0;\n  mov.u32 %r25, sK1;\n  add.u32 %r24, %r24, %r25;\n  sub.u32 %r15, %r24, %r15;\n  add.u32 %r17, %r17, 64;\n  bra L_k;\nL_k_done:\n  ld.param.u64 %rd4, [p_o];\n  ld.param.u32 %r2, [p_Sq];\n  mov.u32 %r4, %ctaid.y;\n  mov.u32 %r8, %ctaid.x;\n  shl.b32 %r8, %r8, 6;\n  mov.u32 %r5, %tid.x;\n  shr.u32 %r7, %r5, 5;\n  shl.b32 %r7, %r7, 4;\n  and.b32 %r6, %r5, 31;\n  mul.wide.u32 %rd6, %r4, %r2;\n  cvt.u64.u32 %rd7, %r8;\n  add.u64 %rd6, %rd6, %rd7;\n  shl.b64 %rd6, %rd6, 8;"
+          "  add.u64 %rd4, %rd4, %rd6;\n  rcp.rn.f32 %ft0, %l0;\n  setp.gt.f32 %p2, %l0, 0f00000000;\n  selp.f32 %ft0, %ft0, 0f00000000, %p2;\n  rcp.rn.f32 %ft1, %l1;\n  setp.gt.f32 %p2, %l1, 0f00000000;\n  selp.f32 %ft1, %ft1, 0f00000000, %p2;\n  shr.u32 %r10, %r6, 2;\n  and.b32 %r11, %r6, 3;\n  shl.b32 %r11, %r11, 2;\n  add.u32 %r27, %r7, %r10;\n  mul.wide.u32 %rd10, %r27, 256;\n  cvt.u64.u32 %rd11, %r11;\n  add.u64 %rd10, %rd10, %rd11;\n  add.u64 %rd10, %rd4, %rd10;")
         (sdpa-store-out 16 2048 "%rs0" "%rs1"))
       nil))
 
@@ -819,17 +555,12 @@
   (def- emit-sdpa64c-init () -> (list str)
     (flat (list
             (map-range 0 4 (lambda ((i i64))
-              (list (cat "add.u32 %r19, %r5, " (str (fx* i 128))) "shr.u32 %r20, %r19, 3" "and.b32 %r21, %r19, 7"
-                    "and.b32 %r22, %r20, 7" "xor.b32 %r21, %r21, %r22" "shl.b32 %r20, %r20, 7" "shl.b32 %r21, %r21, 4"
-                    (cat "add.u32 " (lr "cs" i) ", %r20, %r21"))))
+              (list (cat "add.u32 %r19, %r5, " (str (fx* i 128))) (cat "  shr.u32 %r20, %r19, 3;\n  and.b32 %r21, %r19, 7;\n  and.b32 %r22, %r20, 7;\n  xor.b32 %r21, %r21, %r22;\n  shl.b32 %r20, %r20, 7;\n  shl.b32 %r21, %r21, 4;\n  add.u32 " (lr "cs" i) ", %r20, %r21;"))))
             (map-range 0 4 (lambda ((t2 i64))
-              (list "and.b32 %r20, %r6, 15" (cat "add.u32 %r20, %r20, " (str (fx* t2 16))) "shr.u32 %r21, %r6, 4"
-                    "and.b32 %r22, %r20, 7" "xor.b32 %r21, %r21, %r22" "shl.b32 %r20, %r20, 7" "shl.b32 %r21, %r21, 4"
-                    (cat "add.u32 " (lr "ko" t2) ", %r20, %r21"))))
+              (list "and.b32 %r20, %r6, 15" (cat "add.u32 %r20, %r20, " (str (fx* t2 16))) (cat "  shr.u32 %r21, %r6, 4;\n  and.b32 %r22, %r20, 7;\n  xor.b32 %r21, %r21, %r22;\n  shl.b32 %r20, %r20, 7;\n  shl.b32 %r21, %r21, 4;\n  add.u32 " (lr "ko" t2) ", %r20, %r21;"))))
             (map-range 0 4 (lambda ((d2 i64))
               (list "and.b32 %r20, %r6, 15" "shr.u32 %r21, %r6, 4" (cat "add.u32 %r21, %r21, " (str (fx* d2 2)))
-                    "and.b32 %r22, %r20, 7" "xor.b32 %r21, %r21, %r22" "shl.b32 %r20, %r20, 7" "shl.b32 %r21, %r21, 4"
-                    (cat "add.u32 " (lr "vo" d2) ", %r20, %r21")))))
+                    (cat "  and.b32 %r22, %r20, 7;\n  xor.b32 %r21, %r21, %r22;\n  shl.b32 %r20, %r20, 7;\n  shl.b32 %r21, %r21, 4;\n  add.u32 " (lr "vo" d2) ", %r20, %r21;")))))
           nil))
 
   ;; Helper for pr1_sdpa_causal_bf16_d64: 4 unrolled cp.async.cg 16B transfers (8 KB tile).
@@ -851,8 +582,7 @@
                   (if is-pv
                     (list (cat "add.u32 %r23, %r16, " (lr "vo" idx))
                           (cat "ldmatrix.sync.aligned.x4.trans.m8n8.shared.b16 " (lr4 "vb" br) ", [%r23 + " koff "]"))
-                    (list (cat "xor.b32 %r23, " (lr "ko" idx) ", " kxor) "add.u32 %r23, %r23, %r15"
-                          (cat "ldmatrix.sync.aligned.x4.m8n8.shared.b16 " (lr4 "kb" br) ", [%r23]"))))))
+                    (list (cat "xor.b32 %r23, " (lr "ko" idx) ", " kxor) (cat "  add.u32 %r23, %r23, %r15;\n  ldmatrix.sync.aligned.x4.m8n8.shared.b16 " (lr4 "kb" br) ", [%r23];"))))))
               (map-range 0 2 (lambda ((j i64))
                 (let* ((idx (fx+ g0 j)) (br (fx* j 4))
                        (c0 (fx* (fx* idx 2) 4)) (c1 (fx* (fx+ (fx* idx 2) 1) 4)))
@@ -868,23 +598,12 @@
             '("@!%p4 bra L_sm_max")
             (map-range 0 8 (lambda ((j i64))
               (let ((b (fx* j 4)))
-                (list (cat "add.u32 %r21, %r29, " (str (fx* j 8))) "add.u32 %r22, %r21, 1"
-                      "setp.gt.u32 %p2, %r21, %r27" (cat "selp.f32 " (lr "s" b) ", 0fFF7FFFFF, " (lr "s" b) ", %p2")
-                      "setp.gt.u32 %p2, %r22, %r27" (cat "selp.f32 " (lr "s" (fx+ b 1)) ", 0fFF7FFFFF, " (lr "s" (fx+ b 1)) ", %p2")
-                      "setp.gt.u32 %p2, %r21, %r28" (cat "selp.f32 " (lr "s" (fx+ b 2)) ", 0fFF7FFFFF, " (lr "s" (fx+ b 2)) ", %p2")
-                      "setp.gt.u32 %p2, %r22, %r28" (cat "selp.f32 " (lr "s" (fx+ b 3)) ", 0fFF7FFFFF, " (lr "s" (fx+ b 3)) ", %p2")))))
+                (list (cat "add.u32 %r21, %r29, " (str (fx* j 8))) (cat "  add.u32 %r22, %r21, 1;\n  setp.gt.u32 %p2, %r21, %r27;\n  selp.f32 " (lr "s" b) ", 0fFF7FFFFF, " (lr "s" b) ", %p2;\n  setp.gt.u32 %p2, %r22, %r27;\n  selp.f32 " (lr "s" (fx+ b 1)) ", 0fFF7FFFFF, " (lr "s" (fx+ b 1)) ", %p2;\n  setp.gt.u32 %p2, %r21, %r28;\n  selp.f32 " (lr "s" (fx+ b 2)) ", 0fFF7FFFFF, " (lr "s" (fx+ b 2)) ", %p2;\n  setp.gt.u32 %p2, %r22, %r28;\n  selp.f32 " (lr "s" (fx+ b 3)) ", 0fFF7FFFFF, " (lr "s" (fx+ b 3)) ", %p2;")))))
             '("L_sm_max:" "mov.f32 %mx0, %m0" "mov.f32 %mx1, %m1")
             (sdpa-scores-max "%mx0" "%mx1") (sdpa-shfl2 "max.f32" "%mx0" "%mx1")
-            '("sub.f32 %ft0, %m0, %mx0" "mul.f32 %ft0, %ft0, %fsc" "ex2.approx.ftz.f32 %al0, %ft0"
-              "sub.f32 %ft1, %m1, %mx1" "mul.f32 %ft1, %ft1, %fsc" "ex2.approx.ftz.f32 %al1, %ft1"
-              "setp.eq.u32 %p2, %r17, 0" "@%p2 mov.f32 %al0, 0f00000000" "@%p2 mov.f32 %al1, 0f00000000"
-              "mul.f32 %l0, %l0, %al0" "mul.f32 %l1, %l1, %al1" "mov.f32 %m0, %mx0" "mov.f32 %m1, %mx1")
+            '("  sub.f32 %ft0, %m0, %mx0;\n  mul.f32 %ft0, %ft0, %fsc;\n  ex2.approx.ftz.f32 %al0, %ft0;\n  sub.f32 %ft1, %m1, %mx1;\n  mul.f32 %ft1, %ft1, %fsc;\n  ex2.approx.ftz.f32 %al1, %ft1;\n  setp.eq.u32 %p2, %r17, 0;\n  @%p2 mov.f32 %al0, 0f00000000;\n  @%p2 mov.f32 %al1, 0f00000000;\n  mul.f32 %l0, %l0, %al0;\n  mul.f32 %l1, %l1, %al1;\n  mov.f32 %m0, %mx0;\n  mov.f32 %m1, %mx1;")
             (sdpa-scale-acc 8)
-            '("mov.f32 %rs0, 0f00000000" "mov.f32 %rs1, 0f00000000" "@%p4 bra L_sm_diag_p"
-              "neg.f32 %al0, %m0" "mul.f32 %al0, %al0, %fsc" "neg.f32 %al1, %m1" "mul.f32 %al1, %al1, %fsc"
-              "abs.f32 %ft0, %al0" "abs.f32 %ft1, %al1"
-              "setp.lt.f32 %p2, %ft0, 0f43800000" "setp.lt.and.f32 %p2, %ft1, 0f43800000, %p2"
-              "vote.sync.all.pred %p2, %p2, 0xffffffff" "@!%p2 bra L_sm_diag_p")
+            '("  mov.f32 %rs0, 0f00000000;\n  mov.f32 %rs1, 0f00000000;\n  @%p4 bra L_sm_diag_p;\n  neg.f32 %al0, %m0;\n  mul.f32 %al0, %al0, %fsc;\n  neg.f32 %al1, %m1;\n  mul.f32 %al1, %al1, %fsc;\n  abs.f32 %ft0, %al0;\n  abs.f32 %ft1, %al1;\n  setp.lt.f32 %p2, %ft0, 0f43800000;\n  setp.lt.and.f32 %p2, %ft1, 0f43800000, %p2;\n  vote.sync.all.pred %p2, %p2, 0xffffffff;\n  @!%p2 bra L_sm_diag_p;")
             (emit-sdpa-ex2 nil t "%ft2" "%ft3") '("bra L_sm_sum" "L_sm_diag_p:")
             (emit-sdpa-ex2 t nil "%ft2" "%ft3") '("L_sm_sum:")
             (sdpa-shfl2 "add.f32" "%rs0" "%rs1") '("add.f32 %l0, %l0, %rs0" "add.f32 %l1, %l1, %rs1"))
@@ -893,46 +612,22 @@
   ;; 10. High-occupancy causal BF16 FA2 kernel (D=64, Br=Bc=64, 32 KB double-buffered SMEM, 4 CTAs/SM).
   (def pr1-sdpa-causal-bf16-d64-ptx () -> str
     (ptx-entry "pr1_sdpa_causal_bf16_d64"
-      '("  .param .u64 p_q, .param .u64 p_ql, .param .u64 p_k, .param .u64 p_kl,"
-        "  .param .u64 p_v, .param .u64 p_vl, .param .u64 p_o, .param .u64 p_ol,"
-        "  .param .u32 p_S, .param .f32 p_scale_log2")
+      '("  .param .u64 p_q, .param .u64 p_ql, .param .u64 p_k, .param .u64 p_kl,\n  .param .u64 p_v, .param .u64 p_vl, .param .u64 p_o, .param .u64 p_ol,\n  .param .u32 p_S, .param .f32 p_scale_log2")
       ".maxntid 128, 1, 1 .minnctapersm 4"
       (list
-        '("  .shared .align 128 .b8 sK0[8192];" "  .shared .align 128 .b8 sK1[8192];"
-          "  .shared .align 128 .b8 sV0[8192];" "  .shared .align 128 .b8 sV1[8192];"
-          "  .reg .pred %p<6>;" "  .reg .b32 %r<32>, %qr<16>, %kb<8>, %vb<8>, %pr<16>, %cs<4>, %ko<4>, %vo<4>;"
-          "  .reg .f32 %a<32>, %s<32>, %m<2>, %l<2>, %mx<2>, %al<2>, %rs<2>, %ft<4>, %fsc;" "  .reg .b64 %rd<16>;"
-          "ld.param.u64 %rd1, [p_q]" "ld.param.u64 %rd2, [p_k]" "ld.param.u64 %rd3, [p_v]" "ld.param.u64 %rd4, [p_o]"
-          "ld.param.u32 %r2, [p_S]" "ld.param.f32 %fsc, [p_scale_log2]" "mov.u32 %r4, %ctaid.x"
-          "shr.u32 %r8, %r2, 6" "sub.u32 %r8, %r8, 1" "mov.u32 %r9, %ctaid.y"
-          "sub.u32 %r8, %r8, %r9" "shl.b32 %r8, %r8, 6" "add.u32 %r3, %r8, 64"
-          "mov.u32 %r5, %tid.x" "shr.u32 %r7, %r5, 5" "shl.b32 %r7, %r7, 4" "and.b32 %r6, %r5, 31"
-          "shr.u32 %r10, %r6, 2" "and.b32 %r11, %r6, 3" "shl.b32 %r11, %r11, 1"
-          "add.u32 %r27, %r8, %r7" "add.u32 %r27, %r27, %r10" "add.u32 %r28, %r27, 8"
-          "mov.u32 %r14, sK0" "mov.u32 %r15, sK0" "mov.u32 %r24, sK1" "mov.u32 %r16, sV0" "mov.u32 %r30, sV1"
-          "mul.wide.u32 %rd6, %r4, %r2" "shl.b64 %rd8, %rd6, 7" "cvt.u64.u32 %rd7, %r8"
-          "add.u64 %rd6, %rd6, %rd7" "shl.b64 %rd6, %rd6, 7" "add.u64 %rd1, %rd1, %rd6" "add.u64 %rd4, %rd4, %rd6"
-          "mul.wide.u32 %rd13, %r5, 16" "add.u64 %rd1, %rd1, %rd13"
-          "add.u64 %rd2, %rd2, %rd8" "add.u64 %rd2, %rd2, %rd13" "add.u64 %rd3, %rd3, %rd8" "add.u64 %rd3, %rd3, %rd13")
+        '("  .shared .align 128 .b8 sK0[8192];\n  .shared .align 128 .b8 sK1[8192];\n  .shared .align 128 .b8 sV0[8192];\n  .shared .align 128 .b8 sV1[8192];\n  .reg .pred %p<6>;\n  .reg .b32 %r<32>, %qr<16>, %kb<8>, %vb<8>, %pr<16>, %cs<4>, %ko<4>, %vo<4>;\n  .reg .f32 %a<32>, %s<32>, %m<2>, %l<2>, %mx<2>, %al<2>, %rs<2>, %ft<4>, %fsc;\n  .reg .b64 %rd<16>;\n  ld.param.u64 %rd1, [p_q];\n  ld.param.u64 %rd2, [p_k];\n  ld.param.u64 %rd3, [p_v];\n  ld.param.u64 %rd4, [p_o];\n  ld.param.u32 %r2, [p_S];"
+          "  ld.param.f32 %fsc, [p_scale_log2];\n  mov.u32 %r4, %ctaid.x;\n  shr.u32 %r8, %r2, 6;\n  sub.u32 %r8, %r8, 1;\n  mov.u32 %r9, %ctaid.y;\n  sub.u32 %r8, %r8, %r9;\n  shl.b32 %r8, %r8, 6;\n  add.u32 %r3, %r8, 64;\n  mov.u32 %r5, %tid.x;\n  shr.u32 %r7, %r5, 5;\n  shl.b32 %r7, %r7, 4;\n  and.b32 %r6, %r5, 31;\n  shr.u32 %r10, %r6, 2;\n  and.b32 %r11, %r6, 3;\n  shl.b32 %r11, %r11, 1;\n  add.u32 %r27, %r8, %r7;\n  add.u32 %r27, %r27, %r10;\n  add.u32 %r28, %r27, 8;\n  mov.u32 %r14, sK0;"
+          "  mov.u32 %r15, sK0;\n  mov.u32 %r24, sK1;\n  mov.u32 %r16, sV0;\n  mov.u32 %r30, sV1;\n  mul.wide.u32 %rd6, %r4, %r2;\n  shl.b64 %rd8, %rd6, 7;\n  cvt.u64.u32 %rd7, %r8;\n  add.u64 %rd6, %rd6, %rd7;\n  shl.b64 %rd6, %rd6, 7;\n  add.u64 %rd1, %rd1, %rd6;\n  add.u64 %rd4, %rd4, %rd6;\n  mul.wide.u32 %rd13, %r5, 16;\n  add.u64 %rd1, %rd1, %rd13;\n  add.u64 %rd2, %rd2, %rd8;\n  add.u64 %rd2, %rd2, %rd13;\n  add.u64 %rd3, %rd3, %rd8;\n  add.u64 %rd3, %rd3, %rd13;")
         (emit-sdpa64c-init) (emit-sdpa64c-cp "%r14" "%rd1") '("cp.async.wait_group 0" "bar.sync 0")
         (sdpa-load-qr 4 "7" "%r14") '("bar.sync 0")
         (emit-sdpa64c-cp "%r15" "%rd2") (emit-sdpa64c-cp "%r16" "%rd3") (zero-f32s "a" 32)
-        '("mov.f32 %m0, 0fFF7FFFFF" "mov.f32 %m1, 0fFF7FFFFF" "mov.f32 %l0, 0f00000000" "mov.f32 %l1, 0f00000000"
-          "mov.u32 %r17, 0" "L_k:" "setp.ge.u32 %p1, %r17, %r3" "@%p1 bra L_k_done"
-          "add.u32 %r26, %r17, 64" "setp.lt.u32 %p3, %r26, %r3" "setp.ge.u32 %p4, %r17, %r8"
-          "add.u32 %r29, %r17, %r11" "@!%p3 bra L_wnk" "mul.wide.u32 %rd14, %r26, 128" "add.u64 %rd14, %rd2, %rd14")
+        '("  mov.f32 %m0, 0fFF7FFFFF;\n  mov.f32 %m1, 0fFF7FFFFF;\n  mov.f32 %l0, 0f00000000;\n  mov.f32 %l1, 0f00000000;\n  mov.u32 %r17, 0;\nL_k:\n  setp.ge.u32 %p1, %r17, %r3;\n  @%p1 bra L_k_done;\n  add.u32 %r26, %r17, 64;\n  setp.lt.u32 %p3, %r26, %r3;\n  setp.ge.u32 %p4, %r17, %r8;\n  add.u32 %r29, %r17, %r11;\n  @!%p3 bra L_wnk;\n  mul.wide.u32 %rd14, %r26, 128;\n  add.u64 %rd14, %rd2, %rd14;")
         (emit-sdpa64c-cp "%r24" "%rd14")
         '("cp.async.wait_group 2" "bra L_kready" "L_wnk:" "cp.async.wait_group 1" "L_kready:" "bar.sync 0")
         (zero-f32s "s" 32) (emit-sdpa64c-gemm nil) (emit-sdpa64c-softmax)
-        '("@%p3 cp.async.wait_group 1" "@!%p3 cp.async.wait_group 0" "bar.sync 0"
-          "@!%p3 bra L_nv_done" "mul.wide.u32 %rd14, %r26, 128" "add.u64 %rd14, %rd3, %rd14")
+        '("  @%p3 cp.async.wait_group 1;\n  @!%p3 cp.async.wait_group 0;\n  bar.sync 0;\n  @!%p3 bra L_nv_done;\n  mul.wide.u32 %rd14, %r26, 128;\n  add.u64 %rd14, %rd3, %rd14;")
         (emit-sdpa64c-cp "%r30" "%rd14") '("L_nv_done:") (emit-sdpa64c-gemm t)
-        '("mov.u32 %r25, %r15" "mov.u32 %r15, %r24" "mov.u32 %r24, %r25"
-          "mov.u32 %r25, %r16" "mov.u32 %r16, %r30" "mov.u32 %r30, %r25"
-          "add.u32 %r17, %r17, 64" "bra L_k" "L_k_done:"
-          "rcp.rn.f32 %ft0, %l0" "setp.gt.f32 %p2, %l0, 0f00000000" "selp.f32 %ft0, %ft0, 0f00000000, %p2"
-          "rcp.rn.f32 %ft1, %l1" "setp.gt.f32 %p2, %l1, 0f00000000" "selp.f32 %ft1, %ft1, 0f00000000, %p2"
-          "add.u32 %r27, %r7, %r10" "mul.wide.u32 %rd10, %r27, 128" "mul.wide.u32 %rd11, %r11, 2"
-          "add.u64 %rd10, %rd10, %rd11" "add.u64 %rd10, %rd4, %rd10")
+        '("  mov.u32 %r25, %r15;\n  mov.u32 %r15, %r24;\n  mov.u32 %r24, %r25;\n  mov.u32 %r25, %r16;\n  mov.u32 %r16, %r30;\n  mov.u32 %r30, %r25;\n  add.u32 %r17, %r17, 64;\n  bra L_k;\nL_k_done:\n  rcp.rn.f32 %ft0, %l0;\n  setp.gt.f32 %p2, %l0, 0f00000000;\n  selp.f32 %ft0, %ft0, 0f00000000, %p2;\n  rcp.rn.f32 %ft1, %l1;\n  setp.gt.f32 %p2, %l1, 0f00000000;\n  selp.f32 %ft1, %ft1, 0f00000000, %p2;\n  add.u32 %r27, %r7, %r10;\n  mul.wide.u32 %rd10, %r27, 128;\n  mul.wide.u32 %rd11, %r11, 2;"
+          "  add.u64 %rd10, %rd10, %rd11;\n  add.u64 %rd10, %rd4, %rd10;")
         (sdpa-store-out 8 1024 "%ft2" "%ft3"))
       nil)))

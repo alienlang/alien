@@ -496,15 +496,11 @@
 
   ;; Emits 3-line blockDim == (bx, 1, 1) immediate trap string using scratch u32 reg r and pred p.
   (def guard-ntid-1d ((r str) (bx i64) (p str)) -> str
-    (cat "  mov.u32 " r ", %ntid.x; setp.ne.u32 " p ", " r ", " (str bx) "; @" p " trap;\n"
-         "  mov.u32 " r ", %ntid.y; setp.ne.u32 " p ", " r ", 1; @" p " trap;\n"
-         "  mov.u32 " r ", %ntid.z; setp.ne.u32 " p ", " r ", 1; @" p " trap;"))
+    (cat "  mov.u32 " r ", %ntid.x; setp.ne.u32 " p ", " r ", " (str bx) "; @" p " trap;\n  mov.u32 " r ", %ntid.y; setp.ne.u32 " p ", " r ", 1; @" p " trap;\n  mov.u32 " r ", %ntid.z; setp.ne.u32 " p ", " r ", 1; @" p " trap;"))
 
   ;; Emits 3-line 1D gridDim upper-bound trap string (ny==1, nz==1, nx<=max-gx) using r and p.
   (def guard-grid-1d ((r str) (max-gx i64) (p str)) -> str
-    (cat "  mov.u32 " r ", %nctaid.y; setp.ne.u32 " p ", " r ", 1; @" p " trap;\n"
-         "  mov.u32 " r ", %nctaid.z; setp.ne.u32 " p ", " r ", 1; @" p " trap;\n"
-         "  mov.u32 " r ", %nctaid.x; setp.gt.u32 " p ", " r ", " (str max-gx) "; @" p " trap;"))
+    (cat "  mov.u32 " r ", %nctaid.y; setp.ne.u32 " p ", " r ", 1; @" p " trap;\n  mov.u32 " r ", %nctaid.z; setp.ne.u32 " p ", " r ", 1; @" p " trap;\n  mov.u32 " r ", %nctaid.x; setp.gt.u32 " p ", " r ", " (str max-gx) "; @" p " trap;"))
 
   ;; Emits non-null pointer traps for a list of u64 registers using pred p.
   (def guard-nonnull ((regs (list str)) (p str)) -> (list str)
@@ -519,9 +515,7 @@
   ;; Computes CTA idx-reg's [start=%r7, end=%r8) row range across rows-reg split into s-reg tiles in u64.
   (def split-range-u64 ((idx-reg str) (rows-reg str) (s-reg str)) -> (list str)
     (il (cat "cvt.u64.u32 %rd39, " rows-reg "|cvt.u64.u32 %rd40, " s-reg
-             "|add.u64 %rd41, %rd39, %rd40|sub.u64 %rd41, %rd41, 1|div.u64 %rd41, %rd41, %rd40"
-             "|cvt.u64.u32 %rd40, " idx-reg "|mul.lo.u64 %rd40, %rd40, %rd41|min.u64 %rd40, %rd40, %rd39"
-             "|cvt.u32.u64 %r7, %rd40|add.u64 %rd40, %rd40, %rd41|min.u64 %rd40, %rd40, %rd39|cvt.u32.u64 %r8, %rd40")))
+             "|add.u64 %rd41, %rd39, %rd40|sub.u64 %rd41, %rd41, 1|div.u64 %rd41, %rd41, %rd40|cvt.u64.u32 %rd40, " idx-reg "|mul.lo.u64 %rd40, %rd40, %rd41|min.u64 %rd40, %rd40, %rd39|cvt.u32.u64 %r7, %rd40|add.u64 %rd40, %rd40, %rd41|min.u64 %rd40, %rd40, %rd39|cvt.u32.u64 %r8, %rd40")))
 
   ;; Byte address out = base + idx32 * esz (64-bit mul.wide).
   (def addr ((out str) (base str) (idx str) (esz i64)) -> (list str)
@@ -581,11 +575,8 @@
     (let ((bcl (cat lbl bc-sfx)))
       (cat-lines
         (list (shfl-op op reg tmp0 '(16 8 4 2 1))
-              (il (cat "mov.u32 %r93, %tid.x|shr.u32 %r90, %r93, 5|and.b32 %r91, %r93, 31|setp.ne.u32 %p25, %r91, 0|"
-                       "@%p25 bra " lbl "_w0|shl.b32 %r93, %r90, 2|add.u32 %r93, %r94, %r93|st.shared.f32 [%r93], " reg "|"
-                       lbl "_w0:|bar.sync 0|setp.ne.u32 %p26, %r90, 0|@%p26 bra " bcl "|mov.f32 " tmp1 ", " init-lit "|"
-                       "setp.ge.u32 %p27, %r91, 8|@%p27 bra " lbl "_r8|shl.b32 %r93, %r91, 2|add.u32 %r93, %r94, %r93|"
-                       "ld.shared.f32 " tmp1 ", [%r93]|" lbl "_r8:"))
+              (il (cat "mov.u32 %r93, %tid.x|shr.u32 %r90, %r93, 5|and.b32 %r91, %r93, 31|setp.ne.u32 %p25, %r91, 0|@%p25 bra " lbl "_w0|shl.b32 %r93, %r90, 2|add.u32 %r93, %r94, %r93|st.shared.f32 [%r93], " reg "|"
+                       lbl "_w0:|bar.sync 0|setp.ne.u32 %p26, %r90, 0|@%p26 bra " bcl "|mov.f32 " tmp1 ", " init-lit "|setp.ge.u32 %p27, %r91, 8|@%p27 bra " lbl "_r8|shl.b32 %r93, %r91, 2|add.u32 %r93, %r94, %r93|ld.shared.f32 " tmp1 ", [%r93]|" lbl "_r8:"))
               (shfl-op op tmp1 tmp0 '(4 2 1))
               (il (cat "setp.ne.u32 %p27, %r91, 0|@%p27 bra " bcl "|st.shared.f32 [%r94], " tmp1 "|"
                        bcl ":|bar.sync 0|ld.shared.f32 " reg ", [%r94]|bar.sync 0"))))))

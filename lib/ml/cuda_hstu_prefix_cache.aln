@@ -84,13 +84,8 @@
   ;; Emit uniform 22-parameter signature, static SMEM declaration (when > 0), regs, and param loads.
   (def- prefix-params ((name str) (smem-bytes i64) (reg-decls (list str))) -> (list str)
     (au/cat-lines
-      (list (list (cat ".visible .entry " name "(")
-                  "  .param .u64 p_q, .param .u64 p_q_len," "  .param .u64 p_kp, .param .u64 p_kp_len,"
-                  "  .param .u64 p_vp, .param .u64 p_vp_len," "  .param .u64 p_kc, .param .u64 p_kc_len,"
-                  "  .param .u64 p_vc, .param .u64 p_vc_len," "  .param .u64 p_plens, .param .u64 p_plens_len,"
-                  "  .param .u64 p_out, .param .u64 p_out_len," "  .param .u32 p_b, .param .u32 p_h, .param .u32 p_c,"
-                  "  .param .u32 p_max_lp, .param .u32 p_d, .param .u32 p_include_self,"
-                  "  .param .f32 p_scale, .param .f32 p_inv_norm" ") .maxntid 128, 1, 1 {")
+      (list (list (cat ".visible .entry " name "(\n  .param .u64 p_q, .param .u64 p_q_len,\n  .param .u64 p_kp, .param .u64 p_kp_len,\n  .param .u64 p_vp, .param .u64 p_vp_len,\n  .param .u64 p_kc, .param .u64 p_kc_len,\n  .param .u64 p_vc, .param .u64 p_vc_len,\n  .param .u64 p_plens, .param .u64 p_plens_len,\n  .param .u64 p_out, .param .u64 p_out_len,\n  .param .u32 p_b, .param .u32 p_h, .param .u32 p_c,\n  .param .u32 p_max_lp, .param .u32 p_d, .param .u32 p_include_self,")
+                  "  .param .f32 p_scale, .param .f32 p_inv_norm\n) .maxntid 128, 1, 1 {")
             (if (fx> smem-bytes 0) (list (cat "  .shared .align 16 .b8 smem[" (str smem-bytes) "];")) nil)
             reg-decls
             (au/ins-s "ld.param.u64 %rd1, [p_q]|ld.param.u64 %rd10, [p_q_len]|ld.param.u64 %rd2, [p_kp]|ld.param.u64 %rd11, [p_kp_len]|ld.param.u64 %rd3, [p_vp]|ld.param.u64 %rd12, [p_vp_len]|ld.param.u64 %rd4, [p_kc]|ld.param.u64 %rd13, [p_kc_len]|ld.param.u64 %rd5, [p_vc]|ld.param.u64 %rd14, [p_vc_len]|ld.param.u64 %rd6, [p_plens]|ld.param.u64 %rd15, [p_plens_len]|ld.param.u64 %rd7, [p_out]|ld.param.u64 %rd16, [p_out_len]|ld.param.u32 %r20, [p_b]|ld.param.u32 %r21, [p_h]|ld.param.u32 %r22, [p_c]|ld.param.u32 %r23, [p_max_lp]|ld.param.u32 %r24, [p_d]|ld.param.u32 %r25, [p_include_self]|ld.param.f32 %f30, [p_scale]|ld.param.f32 %f31, [p_inv_norm]"))))
@@ -220,9 +215,7 @@
     (let* ((n-k (fx/ d 16)) (n-o (fx* (fx/ d 8) 4)) (s-stride (fx+ (fx* d 2) 16)) (v-off (fx* 32 s-stride)))
       (au/cat-lines
         (list (prefix-params (hstu-prefix-kernel-name dt d) (fx* 64 s-stride)
-                             (list "  .reg .pred %p<32>;" "  .reg .b16 %h<4>;"
-                                   (cat "  .reg .b32 %r<56>, %w<8>, %qa<" (str (fx* n-k 4)) ">, %pw<8>;")
-                                   (cat "  .reg .f32 %f<36>, %s<16>, %o<" (str n-o) ">;") "  .reg .b64 %rd<36>;"))
+                             (list (cat "  .reg .pred %p<32>;\n  .reg .b16 %h<4>;\n  .reg .b32 %r<56>, %w<8>, %qa<" (str (fx* n-k 4)) ">, %pw<8>;\n  .reg .f32 %f<36>, %s<16>, %o<" (str n-o) ">;\n  .reg .b64 %rd<36>;")))
               (prefix-guards dt 64 d)
               (au/ins-s (cat "mov.u32 %r0, %tid.x|shr.u32 %r1, %r0, 5|and.b32 %r2, %r0, 31|and.b32 %r3, %r2, 3|shl.b32 %r4, %r3, 2|cvt.u64.u32 %rd17, %r4|shr.u32 %r5, %r2, 2|shl.b32 %r6, %r1, 4|add.u32 %r50, %r29, %r6|add.u32 %r50, %r50, %r5|add.u32 %r51, %r50, 8|setp.lt.u32 %p1, %r50, %r22|setp.lt.u32 %p2, %r51, %r22|mov.u32 %r37, smem|and.b32 %r7, %r2, 15|add.u32 %r7, %r7, %r6|mul.lo.u32 %r7, %r7, " (str s-stride) "|add.u32 %r7, %r37, %r7|shr.u32 %r8, %r2, 4|shl.b32 %r8, %r8, 4|add.u32 %r7, %r7, %r8|and.b32 %r9, %r2, 7|shr.u32 %r10, %r2, 4|shl.b32 %r10, %r10, 3|add.u32 %r9, %r9, %r10|mul.lo.u32 %r38, %r9, " (str s-stride) "|shr.u32 %r10, %r2, 3|and.b32 %r10, %r10, 1|shl.b32 %r10, %r10, 4|add.u32 %r38, %r38, %r10|add.u32 %r38, %r38, %r37|and.b32 %r9, %r2, 15|mul.lo.u32 %r39, %r9, " (str s-stride) "|add.u32 %r39, %r39, %r8|add.u32 %r39, %r39, %r37|add.u32 %r39, %r39, " (str v-off)))
               (tc-load-tile "q" 64 d "%rd1" "%r29" "%r22" 0) (list "  bar.sync 0;")
@@ -257,8 +250,7 @@
     (let* ((hd (fx/ d 2)) (row-b (fx* d 4)) (v-off (fx* 32 row-b)))
       (au/cat-lines
         (list (prefix-params (hstu-prefix-kernel-name 'f32 d) (fx* 64 row-b)
-                             (list "  .reg .pred %p<32>;" "  .reg .b32 %r<56>;"
-                                   (cat "  .reg .f32 %f<36>, %q<" (str hd) ">, %o<" (str hd) ">;") "  .reg .b64 %rd<36>;"))
+                             (list (cat "  .reg .pred %p<32>;\n  .reg .b32 %r<56>;\n  .reg .f32 %f<36>, %q<" (str hd) ">, %o<" (str hd) ">;\n  .reg .b64 %rd<36>;")))
               (prefix-guards 'f32 64 d)
               (au/ins-s (cat "mov.u32 %r0, %tid.x|shr.u32 %r1, %r0, 1|and.b32 %r2, %r0, 1|add.u32 %r50, %r29, %r1|setp.lt.u32 %p26, %r50, %r22|mul.lo.u32 %r3, %r2, " (str (fx* hd 4)) "|cvt.u64.u32 %rd17, %r3|mov.u32 %r37, smem|mul.wide.u32 %rd30, %r50, %r30|add.u64 %rd30, %rd1, %rd30|add.u64 %rd30, %rd30, %rd17"))
               (lfor hd (lambda ((j i64)) -> (list str) (au/ins-s (cat "mov.f32 " (lr "q" j) ", 0f00000000|@%p26 ld.global.nc.f32 " (lr "q" j) ", [%rd30+" (str (fx* j 4)) "]|mov.f32 " (lr "o" j) ", 0f00000000"))))

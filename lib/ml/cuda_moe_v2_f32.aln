@@ -63,14 +63,7 @@
 
   ;; Header with double-buffered 12,800 B static SMEM (2 stages x 6,400 B: A 2176 B + B 4096 B).
   (def- f32-head ((name str) (ps (list any))) -> (list str)
-    (list (cat ".visible .entry " name "(" (string-join (mr/decl-params ps) ", ") ")")
-          ".maxntid 128, 1, 1" "{"
-          "  .shared .align 16 .b8 smem[12800];"
-          "  .reg .pred %p<32>;"
-          "  .reg .b32 %r<100>;"
-          "  .reg .f32 %f<100>;"
-          "  .reg .b64 %rd<48>;"
-          "  mov.u32 %r94, smem;"))
+    (list (cat ".visible .entry " name "(" (string-join (mr/decl-params ps) ", ") ")\n.maxntid 128, 1, 1\n{\n  .shared .align 16 .b8 smem[12800];\n  .reg .pred %p<32>;\n  .reg .b32 %r<100>;\n  .reg .f32 %f<100>;\n  .reg .b64 %rd<48>;\n  mov.u32 %r94, smem;")))
 
   ;; Emits NULL-pointer guard into %p29 (true iff any register in ptrs is 0).
   (def- null-ptr-check ((ptrs (list str))) -> (list str)
@@ -105,32 +98,12 @@
   (def- f32-prologue ((mode sym)) -> (list str)
     (let ((bn (if (eq mode 'swiglu) 64 128))
           (nw-line (if (eq mode 'swiglu) "shl.b32 %r6, %r82, 1" "mov.u32 %r6, %r82")))
-      (mr/map-ins
-        (list "mov.u32 %r0, %tid.x"
-              "mov.u32 %r1, %ctaid.z"
-              "mov.u32 %r2, %ctaid.y" "shl.b32 %r2, %r2, 6"
-              "mov.u32 %r3, %ctaid.x" (cat "mul.lo.u32 %r3, %r3, " (str bn))
-              "setp.ge.u32 %p0, %r2, %r81" "@%p0 bra L_exit"
-              "setp.ge.u32 %p0, %r3, %r82" "@%p0 bra L_exit"
-              "mul.wide.u32 %rd30, %r1, 4" "add.u64 %rd30, %rd3, %rd30"
-              "ld.global.nc.s32 %r4, [%rd30]"
-              "max.s32 %r4, %r4, 0" "min.u32 %r4, %r4, %r81"
-              "setp.ge.u32 %p0, %r2, %r4" "@%p0 bra L_exit"
-              "sub.u32 %r5, %r4, %r2" "min.u32 %r5, %r5, 64"
-              nw-line
+      (list (cat "  mov.u32 %r0, %tid.x;\n  mov.u32 %r1, %ctaid.z;\n  mov.u32 %r2, %ctaid.y;\n  shl.b32 %r2, %r2, 6;\n  mov.u32 %r3, %ctaid.x;\n  mul.lo.u32 %r3, %r3, " (str bn) ";\n  setp.ge.u32 %p0, %r2, %r81;\n  @%p0 bra L_exit;\n  setp.ge.u32 %p0, %r3, %r82;\n  @%p0 bra L_exit;\n  mul.wide.u32 %rd30, %r1, 4;\n  add.u64 %rd30, %rd3, %rd30;\n  ld.global.nc.s32 %r4, [%rd30];\n  max.s32 %r4, %r4, 0;\n  min.u32 %r4, %r4, %r81;\n  setp.ge.u32 %p0, %r2, %r4;\n  @%p0 bra L_exit;\n  sub.u32 %r5, %r4, %r2;")
+              (cat "  min.u32 %r5, %r5, 64;\n  " nw-line ";")
               ;; Expert base pointers (%rd5=x_e, %rd6=w_e, %rd7=out_e)
-              "mul.wide.u32 %rd30, %r81, %r83" "cvt.u64.u32 %rd31, %r1"
-              "mul.lo.u64 %rd30, %rd30, %rd31" "shl.b64 %rd30, %rd30, 2" "add.u64 %rd5, %rd1, %rd30"
-              "mul.wide.u32 %rd30, %r83, %r6" "mul.lo.u64 %rd30, %rd30, %rd31"
-              "shl.b64 %rd30, %rd30, 2" "add.u64 %rd6, %rd2, %rd30"
-              "mul.wide.u32 %rd30, %r81, %r82" "mul.lo.u64 %rd30, %rd30, %rd31"
-              "shl.b64 %rd30, %rd30, 2" "add.u64 %rd7, %rd4, %rd30"
+              "  mul.wide.u32 %rd30, %r81, %r83;\n  cvt.u64.u32 %rd31, %r1;\n  mul.lo.u64 %rd30, %rd30, %rd31;\n  shl.b64 %rd30, %rd30, 2;\n  add.u64 %rd5, %rd1, %rd30;\n  mul.wide.u32 %rd30, %r83, %r6;\n  mul.lo.u64 %rd30, %rd30, %rd31;\n  shl.b64 %rd30, %rd30, 2;\n  add.u64 %rd6, %rd2, %rd30;\n  mul.wide.u32 %rd30, %r81, %r82;\n  mul.lo.u64 %rd30, %rd30, %rd31;\n  shl.b64 %rd30, %rd30, 2;\n  add.u64 %rd7, %rd4, %rd30;"
               ;; Fast path: K%4==0, N_out%4==0, 16-byte aligned base pointers
-              "or.b32 %r9, %r82, %r83" "and.b32 %r9, %r9, 3" "setp.ne.u32 %p1, %r9, 0"
-              "or.b64 %rd30, %rd1, %rd2" "or.b64 %rd30, %rd30, %rd4"
-              "and.b64 %rd30, %rd30, 15" "setp.ne.u64 %p2, %rd30, 0"
-              "or.pred %p1, %p1, %p2" "@%p1 bra L_scalar"
-              "shr.u32 %r7, %r0, 4" "and.b32 %r8, %r0, 15"))))
+              "  or.b32 %r9, %r82, %r83;\n  and.b32 %r9, %r9, 3;\n  setp.ne.u32 %p1, %r9, 0;\n  or.b64 %rd30, %rd1, %rd2;\n  or.b64 %rd30, %rd30, %rd4;\n  and.b64 %rd30, %rd30, 15;\n  setp.ne.u64 %p2, %rd30, 0;\n  or.pred %p1, %p1, %p2;\n  @%p1 bra L_scalar;\n  shr.u32 %r7, %r0, 4;\n  and.b32 %r8, %r0, 15;")))
 
   ;; Sets up global & SMEM pointers for 64x128x8 double-buffered f32 mainloop.
   ;; Stage layout (6400 B): A[8, 68] f32 at +0 (2176 B, stride 272 B), B[8, 128] f32 at +2176 (4096 B, stride 512 B).
@@ -161,15 +134,8 @@
                         "shr.u32 %r31, %r0, 5"
                         "and.b32 %r11, %r0, 31"))
           (if swiglu
-            (mr/map-ins '("and.b32 %r12, %r11, 15" "shl.b32 %r12, %r12, 2"
-                          "add.u32 %r13, %r3, %r12"
-                          "setp.lt.u32 %p4, %r13, %r82"
-                          "setp.ge.u32 %p5, %r11, 16"
-                          "add.u32 %r14, %r13, %r82"
-                          "selp.u32 %r13, %r14, %r13, %p5"))
-            (mr/map-ins '("shl.b32 %r12, %r11, 2"
-                          "add.u32 %r13, %r3, %r12"
-                          "setp.lt.u32 %p4, %r13, %r82")))
+            (list "  and.b32 %r12, %r11, 15;\n  shl.b32 %r12, %r12, 2;\n  add.u32 %r13, %r3, %r12;\n  setp.lt.u32 %p4, %r13, %r82;\n  setp.ge.u32 %p5, %r11, 16;\n  add.u32 %r14, %r13, %r82;\n  selp.u32 %r13, %r14, %r13, %p5;")
+            (list "  shl.b32 %r12, %r11, 2;\n  add.u32 %r13, %r3, %r12;\n  setp.lt.u32 %p4, %r13, %r82;"))
           (mr/map-ins '("mul.wide.u32 %rd14, %r6, 4"      ;; 1 K-row byte stride
                         "shl.b64 %rd15, %rd14, 2"          ;; 4 K-rows byte stride
                         "shl.b64 %rd13, %rd14, 3"          ;; 8 K-rows byte stride
@@ -190,48 +156,21 @@
     (let ((la (cat lbl "_a")) (lb0 (cat lbl "_b0")) (lb1 (cat lbl "_b1")))
       (mr/cat-lines
         (list
-          (mr/map-ins (list "mov.f32 %f80, 0f00000000" "mov.f32 %f81, 0f00000000"
-                            "mov.f32 %f82, 0f00000000" "mov.f32 %f83, 0f00000000"
-                            (cat "add.u32 %r40, " k-reg ", %r30")
-                            "setp.lt.u32 %p8, %r40, %r83" "and.pred %p8, %p8, %p3"
-                            (cat "@!%p8 bra " la)
-                            "ld.global.nc.v4.f32 {%f80, %f81, %f82, %f83}, [%rd10]"))
+          (list (cat "  mov.f32 %f80, 0f00000000;\n  mov.f32 %f81, 0f00000000;\n  mov.f32 %f82, 0f00000000;\n  mov.f32 %f83, 0f00000000;\n  add.u32 %r40, " k-reg ", %r30;\n  setp.lt.u32 %p8, %r40, %r83;\n  and.pred %p8, %p8, %p3;\n  @!%p8 bra " la ";\n  ld.global.nc.v4.f32 {%f80, %f81, %f82, %f83}, [%rd10];"))
           (list (cat la ":"))
-          (mr/map-ins (list "mov.f32 %f84, 0f00000000" "mov.f32 %f85, 0f00000000"
-                            "mov.f32 %f86, 0f00000000" "mov.f32 %f87, 0f00000000"
-                            (cat "add.u32 %r40, " k-reg ", %r31")
-                            "setp.lt.u32 %p8, %r40, %r83" "and.pred %p8, %p8, %p4"
-                            (cat "@!%p8 bra " lb0)
-                            "ld.global.nc.v4.f32 {%f84, %f85, %f86, %f87}, [%rd11]"))
+          (list (cat "  mov.f32 %f84, 0f00000000;\n  mov.f32 %f85, 0f00000000;\n  mov.f32 %f86, 0f00000000;\n  mov.f32 %f87, 0f00000000;\n  add.u32 %r40, " k-reg ", %r31;\n  setp.lt.u32 %p8, %r40, %r83;\n  and.pred %p8, %p8, %p4;\n  @!%p8 bra " lb0 ";\n  ld.global.nc.v4.f32 {%f84, %f85, %f86, %f87}, [%rd11];"))
           (list (cat lb0 ":"))
-          (mr/map-ins (list "mov.f32 %f88, 0f00000000" "mov.f32 %f89, 0f00000000"
-                            "mov.f32 %f90, 0f00000000" "mov.f32 %f91, 0f00000000"
-                            "add.u32 %r40, %r40, 4"
-                            "setp.lt.u32 %p8, %r40, %r83" "and.pred %p8, %p8, %p4"
-                            (cat "@!%p8 bra " lb1)
-                            "ld.global.nc.v4.f32 {%f88, %f89, %f90, %f91}, [%rd12]"))
+          (list (cat "  mov.f32 %f88, 0f00000000;\n  mov.f32 %f89, 0f00000000;\n  mov.f32 %f90, 0f00000000;\n  mov.f32 %f91, 0f00000000;\n  add.u32 %r40, %r40, 4;\n  setp.lt.u32 %p8, %r40, %r83;\n  and.pred %p8, %p8, %p4;\n  @!%p8 bra " lb1 ";\n  ld.global.nc.v4.f32 {%f88, %f89, %f90, %f91}, [%rd12];"))
           (list (cat lb1 ":"))
-          (mr/map-ins '("add.u64 %rd10, %rd10, 32"
-                        "add.u64 %rd11, %rd11, %rd13" "add.u64 %rd12, %rd12, %rd13"))))))
+          (list "  add.u64 %rd10, %rd10, 32;\n  add.u64 %rd11, %rd11, %rd13;\n  add.u64 %rd12, %rd12, %rd13;")))))
 
   ;; Unchecked interior prefetch for full interior tiles (zero branches!).
   (def- emit-prefetch-int () -> (list str)
-    (mr/map-ins '("ld.global.nc.v4.f32 {%f80, %f81, %f82, %f83}, [%rd10]"
-                  "ld.global.nc.v4.f32 {%f84, %f85, %f86, %f87}, [%rd11]"
-                  "ld.global.nc.v4.f32 {%f88, %f89, %f90, %f91}, [%rd12]"
-                  "add.u64 %rd10, %rd10, 32"
-                  "add.u64 %rd11, %rd11, %rd13" "add.u64 %rd12, %rd12, %rd13")))
+    (list "  ld.global.nc.v4.f32 {%f80, %f81, %f82, %f83}, [%rd10];\n  ld.global.nc.v4.f32 {%f84, %f85, %f86, %f87}, [%rd11];\n  ld.global.nc.v4.f32 {%f88, %f89, %f90, %f91}, [%rd12];\n  add.u64 %rd10, %rd10, 32;\n  add.u64 %rd11, %rd11, %rd13;\n  add.u64 %rd12, %rd12, %rd13;"))
 
   ;; Stores prefetched %f80..%f91 into SMEM stage at offset woff-reg.
   (def- emit-store-smem ((woff-reg str)) -> (list str)
-    (mr/map-ins (list (cat "add.u32 %r41, %r20, " woff-reg)
-                      "st.shared.f32 [%r41], %f80"
-                      "st.shared.f32 [%r41+272], %f81"
-                      "st.shared.f32 [%r41+544], %f82"
-                      "st.shared.f32 [%r41+816], %f83"
-                      (cat "add.u32 %r41, %r21, " woff-reg)
-                      "st.shared.v4.f32 [%r41], {%f84, %f85, %f86, %f87}"
-                      "st.shared.v4.f32 [%r41+2048], {%f88, %f89, %f90, %f91}")))
+    (list (cat "  add.u32 %r41, %r20, " woff-reg ";\n  st.shared.f32 [%r41], %f80;\n  st.shared.f32 [%r41+272], %f81;\n  st.shared.f32 [%r41+544], %f82;\n  st.shared.f32 [%r41+816], %f83;\n  add.u32 %r41, %r21, " woff-reg ";\n  st.shared.v4.f32 [%r41], {%f84, %f85, %f86, %f87};\n  st.shared.v4.f32 [%r41+2048], {%f88, %f89, %f90, %f91};")))
 
   ;; Emits 16 fma.rn.f32 for row quadrant r0..r0+3 x col quadrant c0..c0+3.
   (def- emit-fma-4x4 ((r0 i64) (c0 i64)) -> (list str)
@@ -248,10 +187,7 @@
   (def- emit-ksubs-8 ((a-base str) (b-base str)) -> (list str)
     (mr/cat-lines
       (list
-        (mr/map-ins (list (cat "ld.shared.v4.f32 {%f64, %f65, %f66, %f67}, [" a-base "+0]")
-                          (cat "ld.shared.v4.f32 {%f72, %f73, %f74, %f75}, [" b-base "+0]")
-                          (cat "ld.shared.v4.f32 {%f68, %f69, %f70, %f71}, [" a-base "+128]")
-                          (cat "ld.shared.v4.f32 {%f76, %f77, %f78, %f79}, [" b-base "+256]")))
+        (list (cat "  ld.shared.v4.f32 {%f64, %f65, %f66, %f67}, [" a-base "+0];\n  ld.shared.v4.f32 {%f72, %f73, %f74, %f75}, [" b-base "+0];\n  ld.shared.v4.f32 {%f68, %f69, %f70, %f71}, [" a-base "+128];\n  ld.shared.v4.f32 {%f76, %f77, %f78, %f79}, [" b-base "+256];"))
         (mr/for-n 8
           (lambda ((k i64))
             (let* ((has-next (fx< k 7))
@@ -269,8 +205,7 @@
                         nil)
                       (emit-fma-4x4 4 4)
                       (if has-next
-                        (list (mr/ins (cat "ld.shared.v4.f32 {%f68, %f69, %f70, %f71}, [" a-base "+" (str (fx+ nao 128)) "]"))
-                              (mr/ins (cat "ld.shared.v4.f32 {%f76, %f77, %f78, %f79}, [" b-base "+" (str (fx+ nbo 256)) "]")))
+                        (list (cat "  ld.shared.v4.f32 {%f68, %f69, %f70, %f71}, [" a-base "+" (str (fx+ nao 128)) "];\n  ld.shared.v4.f32 {%f76, %f77, %f78, %f79}, [" b-base "+" (str (fx+ nbo 256)) "];"))
                         nil)))))))))
 
   ;; Emits double-buffered 64x128x8 f32 mainloop with fast interior loop + tail loop.
@@ -285,26 +220,17 @@
           ;; Load first K-tile (k=0) into stage 0
           (emit-prefetch-tile "%r50" "Lp0")
           (emit-store-smem "%r51")
-          (mr/map-ins (list "bar.sync 0"
-                            "mov.u32 %r50, 8"
+          (list "  bar.sync 0;\n  mov.u32 %r50, 8;"
                             ;; Check interior fast loop: m_rem==64 && n0+bn<=N_out
-                            "setp.eq.u32 %p10, %r5, 64"
-                            (cat "add.u32 %r53, %r3, " (str bn))
-                            "setp.le.u32 %p11, %r53, %r82"
-                            "and.pred %p10, %p10, %p11"
-                            "@!%p10 bra L_kloop"))
+                            (cat "  setp.eq.u32 %p10, %r5, 64;\n  add.u32 %r53, %r3, " (str bn) ";\n  setp.le.u32 %p11, %r53, %r82;\n  and.pred %p10, %p10, %p11;\n  @!%p10 bra L_kloop;"))
           ;; Interior loop: while k + 8 <= K
           (list "L_int_loop:")
-          (mr/map-ins '("add.u32 %r54, %r50, 8"
-                        "setp.le.u32 %p10, %r54, %r83"
-                        "@!%p10 bra L_kloop"))
+          (list "  add.u32 %r54, %r50, 8;\n  setp.le.u32 %p10, %r54, %r83;\n  @!%p10 bra L_kloop;")
           (emit-prefetch-int)
           (mr/map-ins '("add.u32 %r55, %r22, %r51" "add.u32 %r56, %r23, %r51"))
           (emit-ksubs-8 "%r55" "%r56")
           (emit-store-smem "%r52")
-          (mr/map-ins '("bar.sync 0"
-                        "xor.b32 %r51, %r51, 6400" "xor.b32 %r52, %r52, 6400"
-                        "add.u32 %r50, %r50, 8" "bra L_int_loop"))
+          (list "  bar.sync 0;\n  xor.b32 %r51, %r51, 6400;\n  xor.b32 %r52, %r52, 6400;\n  add.u32 %r50, %r50, 8;\n  bra L_int_loop;")
           ;; Tail loop: while k < K
           (list "L_kloop:")
           (mr/map-ins '("setp.lt.u32 %p10, %r50, %r83" "@!%p10 bra L_klast"))
@@ -312,9 +238,7 @@
           (mr/map-ins '("add.u32 %r55, %r22, %r51" "add.u32 %r56, %r23, %r51"))
           (emit-ksubs-8 "%r55" "%r56")
           (emit-store-smem "%r52")
-          (mr/map-ins '("bar.sync 0"
-                        "xor.b32 %r51, %r51, 6400" "xor.b32 %r52, %r52, 6400"
-                        "add.u32 %r50, %r50, 8" "bra L_kloop"))
+          (list "  bar.sync 0;\n  xor.b32 %r51, %r51, 6400;\n  xor.b32 %r52, %r52, 6400;\n  add.u32 %r50, %r50, 8;\n  bra L_kloop;")
           ;; Final tile compute (already in SMEM at %r51)
           (list "L_klast:")
           (mr/map-ins '("add.u32 %r55, %r22, %r51" "add.u32 %r56, %r23, %r51"))
@@ -330,12 +254,7 @@
            (base (fx* r 8)))
       (mr/cat-lines
         (list
-          (mr/map-ins (list (cat "add.u32 %r40, %r32, " (str r-off))
-                            "setp.ge.u32 %p12, %r40, %r5" (cat "@%p12 bra " lbl)
-                            "add.u32 %r41, %r2, %r40"
-                            "mul.wide.u32 %rd30, %r41, %r82"
-                            "cvt.u64.u32 %rd31, %r33" "add.u64 %rd30, %rd30, %rd31"
-                            "shl.b64 %rd30, %rd30, 2" "add.u64 %rd30, %rd7, %rd30"))
+          (list (cat "  add.u32 %r40, %r32, " (str r-off) ";\n  setp.ge.u32 %p12, %r40, %r5;\n  @%p12 bra " lbl ";\n  add.u32 %r41, %r2, %r40;\n  mul.wide.u32 %rd30, %r41, %r82;\n  cvt.u64.u32 %rd31, %r33;\n  add.u64 %rd30, %rd30, %rd31;\n  shl.b64 %rd30, %rd30, 2;\n  add.u64 %rd30, %rd7, %rd30;"))
           (cond
             (swiglu
              (mr/cat-lines
@@ -346,27 +265,12 @@
                      (list (mr/ins "st.global.v4.f32 [%rd30], {%f94, %f95, %f96, %f97}")))))
             (relu
              (mr/cat-lines
-               (list (mr/map-ins (list (cat "max.NaN.f32 %f94, " (ff base) ", 0f00000000")
-                                       (cat "max.NaN.f32 %f95, " (ff (fx+ base 1)) ", 0f00000000")
-                                       (cat "max.NaN.f32 %f96, " (ff (fx+ base 2)) ", 0f00000000")
-                                       (cat "max.NaN.f32 %f97, " (ff (fx+ base 3)) ", 0f00000000")
-                                       "st.global.v4.f32 [%rd30], {%f94, %f95, %f96, %f97}"
-                                       (cat "@!%p13 bra " lbl2)
-                                       (cat "max.NaN.f32 %f94, " (ff (fx+ base 4)) ", 0f00000000")
-                                       (cat "max.NaN.f32 %f95, " (ff (fx+ base 5)) ", 0f00000000")
-                                       (cat "max.NaN.f32 %f96, " (ff (fx+ base 6)) ", 0f00000000")
-                                       (cat "max.NaN.f32 %f97, " (ff (fx+ base 7)) ", 0f00000000")
-                                       "st.global.v4.f32 [%rd30+256], {%f94, %f95, %f96, %f97}"))
+               (list (list (cat "  max.NaN.f32 %f94, " (ff base) ", 0f00000000;\n  max.NaN.f32 %f95, " (ff (fx+ base 1)) ", 0f00000000;\n  max.NaN.f32 %f96, " (ff (fx+ base 2)) ", 0f00000000;\n  max.NaN.f32 %f97, " (ff (fx+ base 3)) ", 0f00000000;\n  st.global.v4.f32 [%rd30], {%f94, %f95, %f96, %f97};\n  @!%p13 bra " lbl2 ";\n  max.NaN.f32 %f94, " (ff (fx+ base 4)) ", 0f00000000;\n  max.NaN.f32 %f95, " (ff (fx+ base 5)) ", 0f00000000;\n  max.NaN.f32 %f96, " (ff (fx+ base 6)) ", 0f00000000;")
+                                       (cat "  max.NaN.f32 %f97, " (ff (fx+ base 7)) ", 0f00000000;\n  st.global.v4.f32 [%rd30+256], {%f94, %f95, %f96, %f97};"))
                      (list (cat lbl2 ":")))))
             (t
              (mr/cat-lines
-               (list (mr/map-ins (list (cat "st.global.v4.f32 [%rd30], {"
-                                            (ff base) ", " (ff (fx+ base 1)) ", "
-                                            (ff (fx+ base 2)) ", " (ff (fx+ base 3)) "}")
-                                       (cat "@!%p13 bra " lbl2)
-                                       (cat "st.global.v4.f32 [%rd30+256], {"
-                                            (ff (fx+ base 4)) ", " (ff (fx+ base 5)) ", "
-                                            (ff (fx+ base 6)) ", " (ff (fx+ base 7)) "}")))
+               (list (list (cat "  st.global.v4.f32 [%rd30], {" (ff base) ", " (ff (fx+ base 1)) ", " (ff (fx+ base 2)) ", " (ff (fx+ base 3)) "};\n  @!%p13 bra " lbl2 ";\n  st.global.v4.f32 [%rd30+256], {" (ff (fx+ base 4)) ", " (ff (fx+ base 5)) ", " (ff (fx+ base 6)) ", " (ff (fx+ base 7)) "};"))
                      (list (cat lbl2 ":"))))))
           (list (cat lbl ":"))))))
 
@@ -390,45 +294,21 @@
       (mr/cat-lines
         (list
           (list "L_scalar:")
-          (mr/map-ins (list "sub.u32 %r10, %r82, %r3"
-                            (cat "min.u32 %r10, %r10, " (str bn))
-                            "mul.lo.u32 %r11, %r5, %r10"
-                            "mov.u32 %r12, %r0"))
+          (list (cat "  sub.u32 %r10, %r82, %r3;\n  min.u32 %r10, %r10, " (str bn) ";\n  mul.lo.u32 %r11, %r5, %r10;\n  mov.u32 %r12, %r0;"))
           (list "L_sc_loop:")
-          (mr/map-ins '("setp.ge.u32 %p14, %r12, %r11" "@%p14 bra L_exit"
-                        "div.u32 %r13, %r12, %r10"
-                        "mul.lo.u32 %r14, %r13, %r10" "sub.u32 %r14, %r12, %r14"
-                        "add.u32 %r15, %r2, %r13" "add.u32 %r16, %r3, %r14"
-                        "mul.wide.u32 %rd30, %r15, %r83" "shl.b64 %rd30, %rd30, 2"
-                        "add.u64 %rd32, %rd5, %rd30"
-                        "cvt.u64.u32 %rd31, %r16" "shl.b64 %rd31, %rd31, 2"
-                        "add.u64 %rd33, %rd6, %rd31"
-                        "mul.wide.u32 %rd34, %r6, 4"
-                        "mov.f32 %f0, 0f00000000" "mov.f32 %f1, 0f00000000"
-                        "mov.u32 %r17, 0"))
+          (list "  setp.ge.u32 %p14, %r12, %r11;\n  @%p14 bra L_exit;\n  div.u32 %r13, %r12, %r10;\n  mul.lo.u32 %r14, %r13, %r10;\n  sub.u32 %r14, %r12, %r14;\n  add.u32 %r15, %r2, %r13;\n  add.u32 %r16, %r3, %r14;\n  mul.wide.u32 %rd30, %r15, %r83;\n  shl.b64 %rd30, %rd30, 2;\n  add.u64 %rd32, %rd5, %rd30;\n  cvt.u64.u32 %rd31, %r16;\n  shl.b64 %rd31, %rd31, 2;\n  add.u64 %rd33, %rd6, %rd31;\n  mul.wide.u32 %rd34, %r6, 4;\n  mov.f32 %f0, 0f00000000;\n  mov.f32 %f1, 0f00000000;\n  mov.u32 %r17, 0;")
           (list "L_sc_k:")
-          (mr/map-ins '("setp.ge.u32 %p15, %r17, %r83" "@%p15 bra L_sc_kdone"
-                        "ld.global.nc.f32 %f2, [%rd32]"
-                        "ld.global.nc.f32 %f3, [%rd33]"
-                        "fma.rn.f32 %f0, %f2, %f3, %f0"))
+          (list "  setp.ge.u32 %p15, %r17, %r83;\n  @%p15 bra L_sc_kdone;\n  ld.global.nc.f32 %f2, [%rd32];\n  ld.global.nc.f32 %f3, [%rd33];\n  fma.rn.f32 %f0, %f2, %f3, %f0;")
           (if swiglu
-            (mr/map-ins '("cvt.u64.u32 %rd35, %r82" "shl.b64 %rd35, %rd35, 2"
-                          "add.u64 %rd35, %rd33, %rd35"
-                          "ld.global.nc.f32 %f4, [%rd35]"
-                          "fma.rn.f32 %f1, %f2, %f4, %f1"))
+            (list "  cvt.u64.u32 %rd35, %r82;\n  shl.b64 %rd35, %rd35, 2;\n  add.u64 %rd35, %rd33, %rd35;\n  ld.global.nc.f32 %f4, [%rd35];\n  fma.rn.f32 %f1, %f2, %f4, %f1;")
             nil)
-          (mr/map-ins '("add.u64 %rd32, %rd32, 4" "add.u64 %rd33, %rd33, %rd34"
-                        "add.u32 %r17, %r17, 1" "bra L_sc_k"))
+          (list "  add.u64 %rd32, %rd32, 4;\n  add.u64 %rd33, %rd33, %rd34;\n  add.u32 %r17, %r17, 1;\n  bra L_sc_k;")
           (list "L_sc_kdone:")
           (cond
             (swiglu (mr/silu-mul-with "%f0" "%f0" "%f1" "%f92" "%f93"))
             (relu (list (mr/ins "max.NaN.f32 %f0, %f0, 0f00000000")))
             (t nil))
-          (mr/map-ins '("mul.wide.u32 %rd30, %r15, %r82"
-                        "cvt.u64.u32 %rd31, %r16" "add.u64 %rd30, %rd30, %rd31"
-                        "shl.b64 %rd30, %rd30, 2" "add.u64 %rd32, %rd7, %rd30"
-                        "st.global.f32 [%rd32], %f0"
-                        "add.u32 %r12, %r12, 128" "bra L_sc_loop"))
+          (list "  mul.wide.u32 %rd30, %r15, %r82;\n  cvt.u64.u32 %rd31, %r16;\n  add.u64 %rd30, %rd30, %rd31;\n  shl.b64 %rd30, %rd30, 2;\n  add.u64 %rd32, %rd7, %rd30;\n  st.global.f32 [%rd32], %f0;\n  add.u32 %r12, %r12, 128;\n  bra L_sc_loop;")
           (list "L_exit:" (mr/ins "ret") "}")))))
 
   ;; Builds one complete strict FP32 grouped-MoE kernel entry.

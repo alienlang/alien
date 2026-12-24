@@ -96,68 +96,25 @@
   (def- rl-guard ((threads i64) (needs (list any)) (extra (list (list str)))) -> (list str)
     (mr/cat-lines
       (list
-        (mr/map-ins
-          (list "mov.u32 %r92, %ntid.x" (cat "setp.ne.u32 %p28, %r92, " (str threads))
-                "mov.u32 %r92, %ntid.y" "setp.ne.u32 %p29, %r92, 1" "or.pred %p28, %p28, %p29"
-                "mov.u32 %r92, %ntid.z" "setp.ne.u32 %p29, %r92, 1" "or.pred %p28, %p28, %p29"
-                "mov.u32 %r92, %nctaid.z" "setp.ne.u32 %p29, %r92, 1" "or.pred %p28, %p28, %p29"))
+        (list (cat "  mov.u32 %r92, %ntid.x;\n  setp.ne.u32 %p28, %r92, " (str threads) ";\n  mov.u32 %r92, %ntid.y;\n  setp.ne.u32 %p29, %r92, 1;\n  or.pred %p28, %p28, %p29;\n  mov.u32 %r92, %ntid.z;\n  setp.ne.u32 %p29, %r92, 1;\n  or.pred %p28, %p28, %p29;\n  mov.u32 %r92, %nctaid.z;\n  setp.ne.u32 %p29, %r92, 1;\n  or.pred %p28, %p28, %p29;"))
         (mr/need-lines needs nil)
         (mr/extra-lines extra)
         (list (mr/ins "@%p28 trap")))))
 
   ;; Stable FP32 sigmoid(z) (%f2), log(1 + exp(-|z|)) (%f3), and z >= 0 predicate (%p6).
   (def- sig-and-log1p-f32 () -> (list str)
-    (mr/map-ins
-      (list "abs.f32 %f4, %f0"
-            "neg.f32 %f5, %f4"
-            "mul.rn.f32 %f5, %f5, 0f3FB8AA3B"
-            "ex2.approx.f32 %f5, %f5"
-            "add.rn.f32 %f6, %f5, 0f3F800000"
-            "lg2.approx.f32 %f3, %f6"
-            "mul.rn.f32 %f3, %f3, 0f3F317218"
-            "rcp.rn.f32 %f6, %f6"
-            "mul.rn.f32 %f4, %f5, %f6"
-            "setp.ge.f32 %p6, %f0, 0f00000000"
-            "selp.f32 %f2, %f6, %f4, %p6")))
+    (list "  abs.f32 %f4, %f0;\n  neg.f32 %f5, %f4;\n  mul.rn.f32 %f5, %f5, 0f3FB8AA3B;\n  ex2.approx.f32 %f5, %f5;\n  add.rn.f32 %f6, %f5, 0f3F800000;\n  lg2.approx.f32 %f3, %f6;\n  mul.rn.f32 %f3, %f3, 0f3F317218;\n  rcp.rn.f32 %f6, %f6;\n  mul.rn.f32 %f4, %f5, %f6;\n  setp.ge.f32 %p6, %f0, 0f00000000;\n  selp.f32 %f2, %f6, %f4, %p6;"))
 
   ;; Stable FP32 BCE loss (%f7) and d_logit (%f8) avoiding cancellation and 0*Inf/Inf-Inf NaNs.
   (def- bce-math-f32 () -> (list str)
-    (mr/map-ins
-      (list "sub.rn.f32 %f4, 0f3F800000, %f1"
-            "neg.f32 %f5, %f1"
-            "selp.f32 %f4, %f4, %f5, %p6"
-            "setp.eq.f32 %p9, %f4, 0f00000000"
-            "mul.rn.f32 %f7, %f4, %f0"
-            "selp.f32 %f7, 0f00000000, %f7, %p9"
-            "add.rn.f32 %f7, %f3, %f7"
-            "sub.rn.f32 %f8, %f2, %f1")))
+    (list "  sub.rn.f32 %f4, 0f3F800000, %f1;\n  neg.f32 %f5, %f1;\n  selp.f32 %f4, %f4, %f5, %p6;\n  setp.eq.f32 %p9, %f4, 0f00000000;\n  mul.rn.f32 %f7, %f4, %f0;\n  selp.f32 %f7, 0f00000000, %f7, %p9;\n  add.rn.f32 %f7, %f3, %f7;\n  sub.rn.f32 %f8, %f2, %f1;"))
 
   ;; Singularity-free FP32 sigmoid focal loss (%f7) and exact gradient (%f8) preserving subnormals and Inf/NaN.
   (def- focal-math-f32 () -> (list str)
     (append
       (bce-math-f32)
-      (mr/map-ins
-        (list "abs.f32 %f9, %f8"
-              "sub.rn.f32 %f10, 0f3F800000, %f9"
-              "setp.eq.f32 %p7, %f14, 0f00000000"
-              "setp.le.f32 %p8, %f9, 0f00000000"
-              "selp.f32 %f11, 0f3F800000, %f9, %p8"
-              "lg2.approx.f32 %f11, %f11"
-              "mul.rn.f32 %f11, %f14, %f11"
-              "ex2.approx.f32 %f11, %f11"
-              "selp.f32 %f11, 0f00000000, %f11, %p8"
-              "selp.f32 %f11, 0f3F800000, %f11, %p7"
-              "fma.rn.f32 %f12, %f1, 0fC0000000, 0f3F800000"
-              "mul.rn.f32 %f12, %f12, %f10"
-              "mul.rn.f32 %f12, %f12, %f14"
-              "setp.eq.f32 %p9, %f12, 0f00000000"
-              "setp.num.f32 %p10, %f7, %f7"
-              "and.pred %p9, %p9, %p10"
-              "mul.rn.f32 %f12, %f12, %f7"
-              "selp.f32 %f12, 0f00000000, %f12, %p9"
-              "add.rn.f32 %f8, %f8, %f12"
-              "mul.rn.f32 %f8, %f8, %f11"
-              "mul.rn.f32 %f7, %f7, %f11"))))
+      (list "  abs.f32 %f9, %f8;\n  sub.rn.f32 %f10, 0f3F800000, %f9;\n  setp.eq.f32 %p7, %f14, 0f00000000;\n  setp.le.f32 %p8, %f9, 0f00000000;\n  selp.f32 %f11, 0f3F800000, %f9, %p8;\n  lg2.approx.f32 %f11, %f11;\n  mul.rn.f32 %f11, %f14, %f11;\n  ex2.approx.f32 %f11, %f11;\n  selp.f32 %f11, 0f00000000, %f11, %p8;\n  selp.f32 %f11, 0f3F800000, %f11, %p7;\n  fma.rn.f32 %f12, %f1, 0fC0000000, 0f3F800000;\n  mul.rn.f32 %f12, %f12, %f10;\n  mul.rn.f32 %f12, %f12, %f14;\n  setp.eq.f32 %p9, %f12, 0f00000000;"
+              "  setp.num.f32 %p10, %f7, %f7;\n  and.pred %p9, %p9, %p10;\n  mul.rn.f32 %f12, %f12, %f7;\n  selp.f32 %f12, 0f00000000, %f12, %p9;\n  add.rn.f32 %f8, %f8, %f12;\n  mul.rn.f32 %f8, %f8, %f11;\n  mul.rn.f32 %f7, %f7, %f11;")))
 
   ;; ---------------------------------------------------------------------------
   ;; Kernel 1: rl_bce_fwd_bwd_{f32,bf16,f16}
@@ -180,46 +137,17 @@
     (mr/cat-lines
       (list
         ;; Store 4 f32s per thread into moe_smem[tid * 16 .. +12] (4 KiB total!)
-        (mr/map-ins (list "mov.u32 %r30, %tid.x"
-                          "shl.b32 %r31, %r30, 4"
-                          "add.u32 %r32, %r94, %r31"
-                          "st.shared.v4.f32 [%r32], {%f20, %f21, %f22, %f23}"
-                          "bar.sync 0"
-                          "mov.u32 %r33, 128"))
+        (list "  mov.u32 %r30, %tid.x;\n  shl.b32 %r31, %r30, 4;\n  add.u32 %r32, %r94, %r31;\n  st.shared.v4.f32 [%r32], {%f20, %f21, %f22, %f23};\n  bar.sync 0;\n  mov.u32 %r33, 128;")
         (list "L_RED_STEP:")
-        (mr/map-ins (list "setp.lt.u32 %p12, %r30, %r33"
-                          "@!%p12 bra L_RED_SYNC"
-                          "add.u32 %r34, %r30, %r33"
-                          "shl.b32 %r34, %r34, 4"
-                          "add.u32 %r34, %r94, %r34"
-                          "ld.shared.v4.f32 {%f24, %f25, %f26, %f27}, [%r34]"
-                          "add.rn.f32 %f20, %f20, %f24"
-                          "add.rn.f32 %f21, %f21, %f25"
-                          "add.rn.f32 %f22, %f22, %f26"
-                          "add.rn.f32 %f23, %f23, %f27"
-                          "st.shared.v4.f32 [%r32], {%f20, %f21, %f22, %f23}"))
+        (list "  setp.lt.u32 %p12, %r30, %r33;\n  @!%p12 bra L_RED_SYNC;\n  add.u32 %r34, %r30, %r33;\n  shl.b32 %r34, %r34, 4;\n  add.u32 %r34, %r94, %r34;\n  ld.shared.v4.f32 {%f24, %f25, %f26, %f27}, [%r34];\n  add.rn.f32 %f20, %f20, %f24;\n  add.rn.f32 %f21, %f21, %f25;\n  add.rn.f32 %f22, %f22, %f26;\n  add.rn.f32 %f23, %f23, %f27;\n  st.shared.v4.f32 [%r32], {%f20, %f21, %f22, %f23};")
         (list "L_RED_SYNC:")
-        (mr/map-ins (list "bar.sync 0"
-                          "shr.u32 %r33, %r33, 1"
-                          "setp.gt.u32 %p13, %r33, 0"
-                          "@%p13 bra L_RED_STEP"
-                          "setp.ne.u32 %p14, %r30, 0"
-                          "@%p14 bra L_RL_DONE"
+        (list "  bar.sync 0;\n  shr.u32 %r33, %r33, 1;\n  setp.gt.u32 %p13, %r33, 0;\n  @%p13 bra L_RED_STEP;\n  setp.ne.u32 %p14, %r30, 0;\n  @%p14 bra L_RL_DONE;"
                           ;; Write part[ctaid.y * T + ctaid.x] (fast v4.f32 when 16B-aligned, else 4x scalar f32)
-                          "mov.u32 %r35, %ctaid.y"
-                          "mov.u32 %r36, %ctaid.x"
-                          "mad.lo.u32 %r37, %r35, %r81, %r36"))
+                          "  mov.u32 %r35, %ctaid.y;\n  mov.u32 %r36, %ctaid.x;\n  mad.lo.u32 %r37, %r35, %r81, %r36;")
         (mr/addr "%rd33" part-rd "%r37" 16)
-        (mr/map-ins (list "and.b64 %rd32, %rd33, 15"
-                          "setp.eq.u64 %p15, %rd32, 0"
-                          "@!%p15 bra L_RL_ST_SC"
-                          "st.global.v4.f32 [%rd33], {%f20, %f21, %f22, %f23}"
-                          "bra L_RL_DONE"))
+        (list "  and.b64 %rd32, %rd33, 15;\n  setp.eq.u64 %p15, %rd32, 0;\n  @!%p15 bra L_RL_ST_SC;\n  st.global.v4.f32 [%rd33], {%f20, %f21, %f22, %f23};\n  bra L_RL_DONE;")
         (list "L_RL_ST_SC:")
-        (mr/map-ins (list "st.global.f32 [%rd33], %f20"
-                          "st.global.f32 [%rd33+4], %f21"
-                          "st.global.f32 [%rd33+8], %f22"
-                          "st.global.f32 [%rd33+12], %f23")))))
+        (list "  st.global.f32 [%rd33], %f20;\n  st.global.f32 [%rd33+4], %f21;\n  st.global.f32 [%rd33+8], %f22;\n  st.global.f32 [%rd33+12], %f23;"))))
 
   ;; Emits complete PTX entry body for fused multi-task BCE or Focal loss forward+backward.
   (def- bce-entry ((dt sym) (focal bool)) -> (list str)
@@ -258,41 +186,27 @@
               (mr/load-params ps 1 80)
               (rl-guard 256 needs extra)
               ;; %r1 = task t = ctaid.x, %f15 = task_w[t], %f16 = grad_scale, [%f14 = gamma]
-              (mr/map-ins (list "mov.u32 %r1, %ctaid.x"
-                                "mov.b32 %f16, %r83"))
+              (list "  mov.u32 %r1, %ctaid.x;\n  mov.b32 %f16, %r83;")
               (if focal (list (mr/ins "mov.b32 %f14, %r84")) nil)
               (mr/ld-elem 'f32 "%f15" "%rd4" "%r1")
-              (mr/map-ins (list "mul.rn.f32 %f17, %f15, %f16" ;; %f17 = task_w[t] * grad_scale
-                                "mov.f32 %f20, 0f00000000"    ;; acc_loss
-                                "mov.f32 %f21, 0f00000000"    ;; acc_pred (weighted sum p)
-                                "mov.f32 %f22, 0f00000000"    ;; acc_pos  (weighted sum y)
-                                "mov.f32 %f23, 0f00000000"    ;; acc_w    (sum w)
-                                "mov.u32 %r2, %ctaid.y"
-                                "mov.u32 %r3, %tid.x"
+              (list "  mul.rn.f32 %f17, %f15, %f16;" ;; %f17 = task_w[t] * grad_scale
+                                "  mov.f32 %f20, 0f00000000;"    ;; acc_loss
+                                "  mov.f32 %f21, 0f00000000;"    ;; acc_pred (weighted sum p)
+                                "  mov.f32 %f22, 0f00000000;"    ;; acc_pos  (weighted sum y)
+                                "  mov.f32 %f23, 0f00000000;"    ;; acc_w    (sum w)
+                                "  mov.u32 %r2, %ctaid.y;\n  mov.u32 %r3, %tid.x;"
                                 ;; 64-bit row index and stride prevent 32-bit wraparound infinite loops.
-                                "mul.wide.u32 %rd7, %r2, 256"
-                                "cvt.u64.u32 %rd8, %r3"
-                                "add.u64 %rd7, %rd7, %rd8"
-                                "mul.wide.u32 %rd8, %r82, 256"
-                                "cvt.u64.u32 %rd9, %r80"))
+                                "  mul.wide.u32 %rd7, %r2, 256;\n  cvt.u64.u32 %rd8, %r3;\n  add.u64 %rd7, %rd7, %rd8;\n  mul.wide.u32 %rd8, %r82, 256;\n  cvt.u64.u32 %rd9, %r80;")
               (list "L_RL_B:")
-              (mr/map-ins (list "setp.ge.u64 %p1, %rd7, %rd9" "@%p1 bra L_RL_RED"
-                                "cvt.u32.u64 %r4, %rd7"
-                                "mad.lo.u32 %r6, %r4, %r81, %r1")) ;; idx = b*T + t
+              (list "  setp.ge.u64 %p1, %rd7, %rd9;\n  @%p1 bra L_RL_RED;\n  cvt.u32.u64 %r4, %rd7;\n  mad.lo.u32 %r6, %r4, %r81, %r1;") ;; idx = b*T + t
               (mr/ld-elem 'f32 "%f13" "%rd3" "%r4") ;; %f13 = row_w[b]
               ;; Fast zero-weight mask bypass (avoids NaN if masked label is garbage & writes 0.0 grad)
-              (mr/map-ins (list "setp.le.f32 %p2, %f13, 0f00000000"
-                                "@%p2 bra L_RL_ZERO"))
+              (list "  setp.le.f32 %p2, %f13, 0f00000000;\n  @%p2 bra L_RL_ZERO;")
               (mr/ld-elem dt "%f0" "%rd1" "%r6")
               (mr/ld-elem dt "%f1" "%rd2" "%r6")
               (sig-and-log1p-f32)
               (if focal (focal-math-f32) (bce-math-f32))
-              (mr/map-ins (list "mul.rn.f32 %f8, %f8, %f13"
-                                "mul.rn.f32 %f8, %f8, %f17"
-                                "fma.rn.f32 %f20, %f7, %f13, %f20"
-                                "fma.rn.f32 %f21, %f2, %f13, %f21"
-                                "fma.rn.f32 %f22, %f1, %f13, %f22"
-                                "add.rn.f32 %f23, %f23, %f13"))
+              (list "  mul.rn.f32 %f8, %f8, %f13;\n  mul.rn.f32 %f8, %f8, %f17;\n  fma.rn.f32 %f20, %f7, %f13, %f20;\n  fma.rn.f32 %f21, %f2, %f13, %f21;\n  fma.rn.f32 %f22, %f1, %f13, %f22;\n  add.rn.f32 %f23, %f23, %f13;")
               (mr/st-elem dt "%rd5" "%r6" "%f8")
               (mr/map-ins (list "bra L_RL_NEXT"))
               (list "L_RL_ZERO:")
@@ -352,70 +266,35 @@
               (mr/load-params ps 1 80)
               (rl-guard 256 needs extra)
               ;; Thread tid reduces tasks t = tid, tid+256, ... across s = 0..S-1
-              (mr/map-ins (list "and.b64 %rd30, %rd1, 15"
-                                "setp.eq.u64 %p10, %rd30, 0"
-                                "and.b64 %rd30, %rd3, 15"
-                                "setp.eq.u64 %p11, %rd30, 0"
-                                "mov.u32 %r1, %tid.x"
-                                "mov.f32 %f30, 0f00000000" ;; thread total_loss acc
-                                "mov.u32 %r2, %r1"))
+              (list "  and.b64 %rd30, %rd1, 15;\n  setp.eq.u64 %p10, %rd30, 0;\n  and.b64 %rd30, %rd3, 15;\n  setp.eq.u64 %p11, %rd30, 0;\n  mov.u32 %r1, %tid.x;\n  mov.f32 %f30, 0f00000000;" ;; thread total_loss acc
+                                "  mov.u32 %r2, %r1;")
               (list "L_RR_T:")
-              (mr/map-ins (list "setp.ge.u32 %p1, %r2, %r81" "@%p1 bra L_RR_SUM"
-                                "mov.f32 %f20, 0f00000000" "mov.f32 %f21, 0f00000000"
-                                "mov.f32 %f22, 0f00000000" "mov.f32 %f23, 0f00000000"
-                                "mov.u32 %r3, 0"))
+              (list "  setp.ge.u32 %p1, %r2, %r81;\n  @%p1 bra L_RR_SUM;\n  mov.f32 %f20, 0f00000000;\n  mov.f32 %f21, 0f00000000;\n  mov.f32 %f22, 0f00000000;\n  mov.f32 %f23, 0f00000000;\n  mov.u32 %r3, 0;")
               (list "L_RR_S:")
-              (mr/map-ins (list "setp.ge.u32 %p2, %r3, %r80" "@%p2 bra L_RR_ST"
-                                "mad.lo.u32 %r4, %r3, %r81, %r2"))
+              (list "  setp.ge.u32 %p2, %r3, %r80;\n  @%p2 bra L_RR_ST;\n  mad.lo.u32 %r4, %r3, %r81, %r2;")
               (mr/addr "%rd32" "%rd1" "%r4" 16)
-              (mr/map-ins (list "@!%p10 bra L_RR_LD_SC"
-                                "ld.global.nc.v4.f32 {%f0, %f1, %f2, %f3}, [%rd32]"
-                                "bra L_RR_LD_OK"))
+              (list "  @!%p10 bra L_RR_LD_SC;\n  ld.global.nc.v4.f32 {%f0, %f1, %f2, %f3}, [%rd32];\n  bra L_RR_LD_OK;")
               (list "L_RR_LD_SC:")
-              (mr/map-ins (list "ld.global.nc.f32 %f0, [%rd32]"
-                                "ld.global.nc.f32 %f1, [%rd32+4]"
-                                "ld.global.nc.f32 %f2, [%rd32+8]"
-                                "ld.global.nc.f32 %f3, [%rd32+12]"))
+              (list "  ld.global.nc.f32 %f0, [%rd32];\n  ld.global.nc.f32 %f1, [%rd32+4];\n  ld.global.nc.f32 %f2, [%rd32+8];\n  ld.global.nc.f32 %f3, [%rd32+12];")
               (list "L_RR_LD_OK:")
-              (mr/map-ins (list "add.rn.f32 %f20, %f20, %f0" "add.rn.f32 %f21, %f21, %f1"
-                                "add.rn.f32 %f22, %f22, %f2" "add.rn.f32 %f23, %f23, %f3"
-                                "add.u32 %r3, %r3, 1" "bra L_RR_S"))
+              (list "  add.rn.f32 %f20, %f20, %f0;\n  add.rn.f32 %f21, %f21, %f1;\n  add.rn.f32 %f22, %f22, %f2;\n  add.rn.f32 %f23, %f23, %f3;\n  add.u32 %r3, %r3, 1;\n  bra L_RR_S;")
               (list "L_RR_ST:")
               (mr/addr "%rd33" "%rd3" "%r2" 16)
-              (mr/map-ins (list "@!%p11 bra L_RR_ST_SC"
-                                "st.global.v4.f32 [%rd33], {%f20, %f21, %f22, %f23}"
-                                "bra L_RR_ST_OK"))
+              (list "  @!%p11 bra L_RR_ST_SC;\n  st.global.v4.f32 [%rd33], {%f20, %f21, %f22, %f23};\n  bra L_RR_ST_OK;")
               (list "L_RR_ST_SC:")
-              (mr/map-ins (list "st.global.f32 [%rd33], %f20"
-                                "st.global.f32 [%rd33+4], %f21"
-                                "st.global.f32 [%rd33+8], %f22"
-                                "st.global.f32 [%rd33+12], %f23"))
+              (list "  st.global.f32 [%rd33], %f20;\n  st.global.f32 [%rd33+4], %f21;\n  st.global.f32 [%rd33+8], %f22;\n  st.global.f32 [%rd33+12], %f23;")
               (list "L_RR_ST_OK:")
               ;; Accumulate task_w[t] * (loss_sum / max.NaN(w_sum, 1e-12))
               (mr/ld-elem 'f32 "%f4" "%rd2" "%r2")
-              (mr/map-ins (list "max.NaN.f32 %f5, %f23, 0f2B8CBCCC" ;; 1e-12f, preserves NaN w_sum
-                                "div.rn.f32 %f6, %f20, %f5"
-                                "fma.rn.f32 %f30, %f4, %f6, %f30"
-                                "add.u32 %r2, %r2, 256" "bra L_RR_T"))
+              (list "  max.NaN.f32 %f5, %f23, 0f2B8CBCCC;" ;; 1e-12f, preserves NaN w_sum
+                                "  div.rn.f32 %f6, %f20, %f5;\n  fma.rn.f32 %f30, %f4, %f6, %f30;\n  add.u32 %r2, %r2, 256;\n  bra L_RR_T;")
               ;; SMEM halving-tree reduction of %f30 across 256 threads -> out_loss[0]
               (list "L_RR_SUM:")
-              (mr/map-ins (list "shl.b32 %r5, %r1, 2"
-                                "add.u32 %r6, %r94, %r5"
-                                "st.shared.f32 [%r6], %f30"
-                                "bar.sync 0"
-                                "mov.u32 %r7, 128"))
+              (list "  shl.b32 %r5, %r1, 2;\n  add.u32 %r6, %r94, %r5;\n  st.shared.f32 [%r6], %f30;\n  bar.sync 0;\n  mov.u32 %r7, 128;")
               (list "L_RR_HALVE:")
-              (mr/map-ins (list "setp.lt.u32 %p3, %r1, %r7" "@!%p3 bra L_RR_HSYNC"
-                                "add.u32 %r8, %r1, %r7" "shl.b32 %r8, %r8, 2"
-                                "add.u32 %r8, %r94, %r8"
-                                "ld.shared.f32 %f7, [%r8]"
-                                "add.rn.f32 %f30, %f30, %f7"
-                                "st.shared.f32 [%r6], %f30"))
+              (list "  setp.lt.u32 %p3, %r1, %r7;\n  @!%p3 bra L_RR_HSYNC;\n  add.u32 %r8, %r1, %r7;\n  shl.b32 %r8, %r8, 2;\n  add.u32 %r8, %r94, %r8;\n  ld.shared.f32 %f7, [%r8];\n  add.rn.f32 %f30, %f30, %f7;\n  st.shared.f32 [%r6], %f30;")
               (list "L_RR_HSYNC:")
-              (mr/map-ins (list "bar.sync 0" "shr.u32 %r7, %r7, 1"
-                                "setp.gt.u32 %p4, %r7, 0" "@%p4 bra L_RR_HALVE"
-                                "setp.ne.u32 %p5, %r1, 0" "@%p5 bra L_RR_DONE"
-                                "st.global.f32 [%rd4], %f30"))
+              (list "  bar.sync 0;\n  shr.u32 %r7, %r7, 1;\n  setp.gt.u32 %p4, %r7, 0;\n  @%p4 bra L_RR_HALVE;\n  setp.ne.u32 %p5, %r1, 0;\n  @%p5 bra L_RR_DONE;\n  st.global.f32 [%rd4], %f30;")
               (list "L_RR_DONE:" (mr/ins "ret") "}")))))
 
   (def rl-reduce-ptx-for ((arch str)) -> str

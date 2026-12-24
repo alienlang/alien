@@ -78,32 +78,8 @@
   (def- scan-32-warps-for ((e-reg str) (skip-lbl str)) -> (list str)
     (mr/cat-lines
       (list
-        (mr/map-ins (list (cat "setp.ge.u32 %p8, " e-reg ", %r81")
-                          (cat "@%p8 bra " skip-lbl)
-                          (cat "shl.b32 %r24, " e-reg ", 2")
-                          "add.u32 %r25, %r34, %r24"
-                          "add.u32 %r25, %r25, %r30"
-                          "ld.shared.u32 %r26, [%r25]"
-                          "add.u32 %r28, %r94, %r24"
-                          "ld.shared.u32 %r29, [%r28+512]"
-                          "mov.u32 %r27, %r26"
-                          "shfl.sync.up.b32 %r28|%p11, %r27, 1, 0, 0xffffffff"
-                          "@%p11 add.u32 %r27, %r27, %r28"
-                          "shfl.sync.up.b32 %r28|%p11, %r27, 2, 0, 0xffffffff"
-                          "@%p11 add.u32 %r27, %r27, %r28"
-                          "shfl.sync.up.b32 %r28|%p11, %r27, 4, 0, 0xffffffff"
-                          "@%p11 add.u32 %r27, %r27, %r28"
-                          "shfl.sync.up.b32 %r28|%p11, %r27, 8, 0, 0xffffffff"
-                          "@%p11 add.u32 %r27, %r27, %r28"
-                          "shfl.sync.up.b32 %r28|%p11, %r27, 16, 0, 0xffffffff"
-                          "@%p11 add.u32 %r27, %r27, %r28"
-                          "sub.u32 %r35, %r27, %r26"
-                          "add.u32 %r35, %r35, %r29"
-                          "st.shared.u32 [%r25], %r35"
-                          "setp.eq.u32 %p11, %r33, 31"
-                          "add.u32 %r28, %r94, %r24"
-                          "add.u32 %r35, %r29, %r27"
-                          "@%p11 st.shared.u32 [%r28+512], %r35"))
+        (list (cat "  setp.ge.u32 %p8, " e-reg ", %r81;\n  @%p8 bra " skip-lbl ";\n  shl.b32 %r24, " e-reg ", 2;\n  add.u32 %r25, %r34, %r24;\n  add.u32 %r25, %r25, %r30;\n  ld.shared.u32 %r26, [%r25];\n  add.u32 %r28, %r94, %r24;\n  ld.shared.u32 %r29, [%r28+512];\n  mov.u32 %r27, %r26;\n  shfl.sync.up.b32 %r28|%p11, %r27, 1, 0, 0xffffffff;\n  @%p11 add.u32 %r27, %r27, %r28;\n  shfl.sync.up.b32 %r28|%p11, %r27, 2, 0, 0xffffffff;\n  @%p11 add.u32 %r27, %r27, %r28;")
+                          "  shfl.sync.up.b32 %r28|%p11, %r27, 4, 0, 0xffffffff;\n  @%p11 add.u32 %r27, %r27, %r28;\n  shfl.sync.up.b32 %r28|%p11, %r27, 8, 0, 0xffffffff;\n  @%p11 add.u32 %r27, %r27, %r28;\n  shfl.sync.up.b32 %r28|%p11, %r27, 16, 0, 0xffffffff;\n  @%p11 add.u32 %r27, %r27, %r28;\n  sub.u32 %r35, %r27, %r26;\n  add.u32 %r35, %r35, %r29;\n  st.shared.u32 [%r25], %r35;\n  setp.eq.u32 %p11, %r33, 31;\n  add.u32 %r28, %r94, %r24;\n  add.u32 %r35, %r29, %r27;\n  @%p11 st.shared.u32 [%r28+512], %r35;")
         (list (cat skip-lbl ":")))))
 
   ;; Emits PTX entry for moe-v2-scan-slots (counts [E], topk_ids [TK] -> offsets [E+1], scatter [TK]).
@@ -120,19 +96,9 @@
                         "mov.u32 %r16, 4294967295"
                         "@!%p5 bra Lv2s_m0"))
           (mr/addr "%rd32" "%rd2" "%r15" 4)
-          (mr/map-ins '("ld.global.nc.u32 %r16, [%rd32]"
-                        "setp.ge.u32 %p6, %r16, %r81" "@%p6 trap"))
+          (list "  ld.global.nc.u32 %r16, [%rd32];\n  setp.ge.u32 %p6, %r16, %r81;\n  @%p6 trap;")
           (list "Lv2s_m0:")
-          (mr/map-ins '("match.any.sync.b32 %r17, %r16, 0xffffffff"
-                        "and.b32 %r18, %r17, %r3"
-                        "popc.b32 %r19, %r18"
-                        "popc.b32 %r20, %r17"
-                        "setp.eq.u32 %p7, %r19, 0"
-                        "and.pred %p7, %p7, %p5"
-                        "@!%p7 bra Lv2s_c1"
-                        "shl.b32 %r21, %r16, 2" "add.u32 %r21, %r13, %r21"
-                        "add.u32 %r21, %r21, %r30"
-                        "st.shared.u32 [%r21], %r20"))
+          (list "  match.any.sync.b32 %r17, %r16, 0xffffffff;\n  and.b32 %r18, %r17, %r3;\n  popc.b32 %r19, %r18;\n  popc.b32 %r20, %r17;\n  setp.eq.u32 %p7, %r19, 0;\n  and.pred %p7, %p7, %p5;\n  @!%p7 bra Lv2s_c1;\n  shl.b32 %r21, %r16, 2;\n  add.u32 %r21, %r13, %r21;\n  add.u32 %r21, %r21, %r30;\n  st.shared.u32 [%r21], %r20;")
           (list "Lv2s_c1:")
           (mr/map-ins '("bar.warp.sync 0xffffffff"
                         ;; Chunk 1: idx1 = idx0 + 32
@@ -141,26 +107,11 @@
                         "mov.u32 %r38, 4294967295"
                         "@!%p13 bra Lv2s_m1"))
           (mr/addr "%rd32" "%rd2" "%r37" 4)
-          (mr/map-ins '("ld.global.nc.u32 %r38, [%rd32]"
-                        "setp.ge.u32 %p6, %r38, %r81" "@%p6 trap"))
+          (list "  ld.global.nc.u32 %r38, [%rd32];\n  setp.ge.u32 %p6, %r38, %r81;\n  @%p6 trap;")
           (list "Lv2s_m1:")
-          (mr/map-ins '("match.any.sync.b32 %r39, %r38, 0xffffffff"
-                        "and.b32 %r18, %r39, %r3"
-                        "popc.b32 %r40, %r18"
-                        "popc.b32 %r41, %r39"
-                        "setp.eq.u32 %p14, %r40, 0"
-                        "and.pred %p14, %p14, %p13"
-                        "mov.u32 %r42, 0"
-                        "@!%p13 bra Lv2s_c1w"
-                        "shl.b32 %r44, %r38, 2" "add.u32 %r45, %r13, %r44"
-                        "add.u32 %r45, %r45, %r30"
-                        "ld.shared.u32 %r42, [%r45]"
-                        "add.u32 %r40, %r40, %r42"))
+          (list "  match.any.sync.b32 %r39, %r38, 0xffffffff;\n  and.b32 %r18, %r39, %r3;\n  popc.b32 %r40, %r18;\n  popc.b32 %r41, %r39;\n  setp.eq.u32 %p14, %r40, 0;\n  and.pred %p14, %p14, %p13;\n  mov.u32 %r42, 0;\n  @!%p13 bra Lv2s_c1w;\n  shl.b32 %r44, %r38, 2;\n  add.u32 %r45, %r13, %r44;\n  add.u32 %r45, %r45, %r30;\n  ld.shared.u32 %r42, [%r45];\n  add.u32 %r40, %r40, %r42;")
           (list "Lv2s_c1w:")
-          (mr/map-ins '("bar.warp.sync 0xffffffff"
-                        "@!%p14 bra Lv2s_s2"
-                        "add.u32 %r42, %r42, %r41"
-                        "st.shared.u32 [%r45], %r42"))
+          (list "  bar.warp.sync 0xffffffff;\n  @!%p14 bra Lv2s_s2;\n  add.u32 %r42, %r42, %r41;\n  st.shared.u32 [%r45], %r42;")
           (list "Lv2s_s2:")
           (mr/map-ins '("bar.sync 0"
                         ;; Clear next bank %r31 while scanning cur bank %r30
@@ -170,41 +121,21 @@
                         "@%p12 st.shared.u32 [%r32+8960], 0"))
           (scan-32-warps-for "%r2" "Lv2s_sc1")
           (scan-32-warps-for "%r36" "Lv2s_sc2")
-          (mr/map-ins '("bar.sync 0"
-                        "@!%p5 bra Lv2s_out1"
-                        "shl.b32 %r21, %r16, 2" "add.u32 %r22, %r13, %r21"
-                        "add.u32 %r22, %r22, %r30"
-                        "ld.shared.u32 %r23, [%r22]"
-                        "add.u32 %r23, %r23, %r19"
-                        "mov.u32 %r29, 4294967295"
-                        "setp.eq.u32 %p9, %r82, 0" "@%p9 bra Lv2s_ok0"
-                        "setp.ge.u32 %p10, %r23, %r82" "@%p10 bra Lv2s_st0"))
+          (list "  bar.sync 0;\n  @!%p5 bra Lv2s_out1;\n  shl.b32 %r21, %r16, 2;\n  add.u32 %r22, %r13, %r21;\n  add.u32 %r22, %r22, %r30;\n  ld.shared.u32 %r23, [%r22];\n  add.u32 %r23, %r23, %r19;\n  mov.u32 %r29, 4294967295;\n  setp.eq.u32 %p9, %r82, 0;\n  @%p9 bra Lv2s_ok0;\n  setp.ge.u32 %p10, %r23, %r82;\n  @%p10 bra Lv2s_st0;")
           (list "Lv2s_ok0:")
-          (mr/map-ins '("add.u32 %r22, %r94, %r21"
-                        "ld.shared.u32 %r28, [%r22+256]"
-                        "add.u32 %r29, %r28, %r23"
-                        "setp.gt.u32 %p10, %r29, 2147483647" "@%p10 trap"))
+          (list "  add.u32 %r22, %r94, %r21;\n  ld.shared.u32 %r28, [%r22+256];\n  add.u32 %r29, %r28, %r23;\n  setp.gt.u32 %p10, %r29, 2147483647;\n  @%p10 trap;")
           (list "Lv2s_st0:")
           (mr/addr "%rd33" "%rd4" "%r15" 4)
           (mr/map-ins '("st.global.u32 [%rd33], %r29"))
           (list "Lv2s_out1:")
-          (mr/map-ins '("@!%p13 bra Lv2s_tnext"
-                        "ld.shared.u32 %r23, [%r45]"
-                        "add.u32 %r23, %r23, %r40"
-                        "mov.u32 %r29, 4294967295"
-                        "setp.eq.u32 %p9, %r82, 0" "@%p9 bra Lv2s_ok1"
-                        "setp.ge.u32 %p10, %r23, %r82" "@%p10 bra Lv2s_st1"))
+          (list "  @!%p13 bra Lv2s_tnext;\n  ld.shared.u32 %r23, [%r45];\n  add.u32 %r23, %r23, %r40;\n  mov.u32 %r29, 4294967295;\n  setp.eq.u32 %p9, %r82, 0;\n  @%p9 bra Lv2s_ok1;\n  setp.ge.u32 %p10, %r23, %r82;\n  @%p10 bra Lv2s_st1;")
           (list "Lv2s_ok1:")
-          (mr/map-ins '("add.u32 %r22, %r94, %r44"
-                        "ld.shared.u32 %r28, [%r22+256]"
-                        "add.u32 %r29, %r28, %r23"
-                        "setp.gt.u32 %p10, %r29, 2147483647" "@%p10 trap"))
+          (list "  add.u32 %r22, %r94, %r44;\n  ld.shared.u32 %r28, [%r22+256];\n  add.u32 %r29, %r28, %r23;\n  setp.gt.u32 %p10, %r29, 2147483647;\n  @%p10 trap;")
           (list "Lv2s_st1:")
           (mr/addr "%rd33" "%rd4" "%r37" 4)
           (mr/map-ins '("st.global.u32 [%rd33], %r29"))
           (list "Lv2s_tnext:")
-          (mr/map-ins '("mov.u32 %r30, %r31"
-                        "add.u32 %r14, %r14, 2048" "bra Lv2s_tlp"))
+          (list "  mov.u32 %r30, %r31;\n  add.u32 %r14, %r14, 2048;\n  bra Lv2s_tlp;")
           (list "Lv2s_end:" (mr/ins "ret") "}")))
 
   ;;   +768 wcnt0[32][65] (8320 B), +9216 wcnt1[32][65] (8320 B). Bank stride = 8448 B.
@@ -244,27 +175,13 @@
                         "setp.lt.u32 %p0, %r1, %r81"
                         "@!%p0 bra Lv2s_s0"))
           (mr/addr "%rd32" "%rd1" "%r1" 4)
-          (mr/map-ins '("ld.global.nc.u32 %r6, [%rd32]"
-                        "st.shared.u32 [%r5], %r6"
-                        "st.shared.u32 [%r5+512], 0"))
+          (list "  ld.global.nc.u32 %r6, [%rd32];\n  st.shared.u32 [%r5], %r6;\n  st.shared.u32 [%r5+512], 0;")
           (list "Lv2s_s0:")
-          (mr/map-ins '("bar.sync 0"
-                        "setp.ne.u32 %p1, %r1, 0" "@%p1 bra Lv2s_s1"
-                        "mov.u32 %r7, 0" "mov.u32 %r8, 0"))
+          (list "  bar.sync 0;\n  setp.ne.u32 %p1, %r1, 0;\n  @%p1 bra Lv2s_s1;\n  mov.u32 %r7, 0;\n  mov.u32 %r8, 0;")
           (list "Lv2s_plp:")
           (mr/map-ins '("setp.ge.u32 %p2, %r8, %r81" "@%p2 bra Lv2s_pdone"))
           (mr/addr "%rd33" "%rd3" "%r8" 4)
-          (mr/map-ins '("st.global.u32 [%rd33], %r7"
-                        "shl.b32 %r9, %r8, 2" "add.u32 %r10, %r94, %r9"
-                        "mul.lo.u32 %r11, %r8, %r82"
-                        "setp.gt.u32 %p3, %r82, 0"
-                        "selp.u32 %r11, %r11, %r7, %p3"
-                        "st.shared.u32 [%r10+256], %r11"
-                        "ld.shared.u32 %r12, [%r10]"
-                        "sub.u32 %r11, 2147483647, %r7"
-                        "setp.gt.u32 %p3, %r12, %r11" "@%p3 trap"
-                        "add.u32 %r7, %r7, %r12"
-                        "add.u32 %r8, %r8, 1" "bra Lv2s_plp"))
+          (list "  st.global.u32 [%rd33], %r7;\n  shl.b32 %r9, %r8, 2;\n  add.u32 %r10, %r94, %r9;\n  mul.lo.u32 %r11, %r8, %r82;\n  setp.gt.u32 %p3, %r82, 0;\n  selp.u32 %r11, %r11, %r7, %p3;\n  st.shared.u32 [%r10+256], %r11;\n  ld.shared.u32 %r12, [%r10];\n  sub.u32 %r11, 2147483647, %r7;\n  setp.gt.u32 %p3, %r12, %r11;\n  @%p3 trap;\n  add.u32 %r7, %r7, %r12;\n  add.u32 %r8, %r8, 1;\n  bra Lv2s_plp;")
           (list "Lv2s_pdone:")
           (mr/addr "%rd33" "%rd3" "%r81" 4)
           (mr/map-ins '("st.global.u32 [%rd33], %r7"))
@@ -345,31 +262,20 @@
           (mr/head (moe-v2-permute-name dt) (mr/decl-params ps) 128 0)
           (mr/load-params ps 1 80)
           (mr/guard-2d 128 needs extra)
-          (mr/map-ins (list "mov.u32 %r1, %ctaid.x"          ;; tok = ctaid.x
-                            "setp.ge.u32 %p0, %r1, %r80" "@%p0 bra Lv2p_end"
-                            "mov.u32 %r2, %ctaid.y" "mov.u32 %r3, %tid.x"
-                            "mad.lo.u32 %r4, %r2, 128, %r3"  ;; col_tid
-                            "mul.lo.u32 %r5, %r1, %r81"      ;; tok * D
-                            "mul.lo.u32 %r6, %r1, %r82"      ;; tok * K
-                            (cat "and.b32 %r7, %r81, " vmask)
-                            "setp.ne.u32 %p1, %r7, 0" "@%p1 bra Lv2p_scalar"
-                            (cat "shl.b32 %r8, %r4, " vshift) ;; col = col_tid * vw
-                            "setp.ge.u32 %p2, %r8, %r81" "@%p2 bra Lv2p_end"
-                            "or.b64 %rd30, %rd1, %rd3" "and.b64 %rd30, %rd30, 15"
-                            "setp.ne.u64 %p3, %rd30, 0" "@%p3 bra Lv2p_unaligned"
+          (list "  mov.u32 %r1, %ctaid.x;"          ;; tok = ctaid.x
+                            "  setp.ge.u32 %p0, %r1, %r80;\n  @%p0 bra Lv2p_end;\n  mov.u32 %r2, %ctaid.y;\n  mov.u32 %r3, %tid.x;\n  mad.lo.u32 %r4, %r2, 128, %r3;"  ;; col_tid
+                            "  mul.lo.u32 %r5, %r1, %r81;"      ;; tok * D
+                            "  mul.lo.u32 %r6, %r1, %r82;"      ;; tok * K
+                            (cat "  and.b32 %r7, %r81, " vmask ";\n  setp.ne.u32 %p1, %r7, 0;\n  @%p1 bra Lv2p_scalar;\n  shl.b32 %r8, %r4, " vshift ";") ;; col = col_tid * vw
+                            "  setp.ge.u32 %p2, %r8, %r81;\n  @%p2 bra Lv2p_end;\n  or.b64 %rd30, %rd1, %rd3;\n  and.b64 %rd30, %rd30, 15;\n  setp.ne.u64 %p3, %rd30, 0;\n  @%p3 bra Lv2p_unaligned;"
                             ;; Fast path: load X[tok, col..col+vw) ONCE, scatter to all K valid slots!
-                            "add.u32 %r9, %r5, %r8"))
+                            "  add.u32 %r9, %r5, %r8;")
           (mr/addr "%rd32" "%rd1" "%r9" esz)
-          (mr/map-ins '("ld.global.nc.v4.b32 {%r20, %r21, %r22, %r23}, [%rd32]"
-                        "mov.u32 %r10, 0"))
+          (list "  ld.global.nc.v4.b32 {%r20, %r21, %r22, %r23}, [%rd32];\n  mov.u32 %r10, 0;")
           (list "Lv2p_klp:")
-          (mr/map-ins '("setp.ge.u32 %p4, %r10, %r82" "@%p4 bra Lv2p_end"
-                        "add.u32 %r11, %r6, %r10"))
+          (list "  setp.ge.u32 %p4, %r10, %r82;\n  @%p4 bra Lv2p_end;\n  add.u32 %r11, %r6, %r10;")
           (mr/addr "%rd32" "%rd2" "%r11" 4)
-          (mr/map-ins '("ld.global.nc.s32 %r12, [%rd32]"
-                        "setp.lt.s32 %p5, %r12, 0" "@%p5 bra Lv2p_knext"
-                        "setp.ge.u32 %p6, %r12, %r83" "@%p6 trap"
-                        "mad.lo.u32 %r13, %r12, %r81, %r8"))
+          (list "  ld.global.nc.s32 %r12, [%rd32];\n  setp.lt.s32 %p5, %r12, 0;\n  @%p5 bra Lv2p_knext;\n  setp.ge.u32 %p6, %r12, %r83;\n  @%p6 trap;\n  mad.lo.u32 %r13, %r12, %r81, %r8;")
           (mr/addr "%rd33" "%rd3" "%r13" esz)
           (mr/map-ins '("st.global.v4.b32 [%rd33], {%r20, %r21, %r22, %r23}"))
           (list "Lv2p_knext:")
@@ -378,18 +284,11 @@
           (list "Lv2p_unaligned:")
           (mr/map-ins '("mov.u32 %r10, 0"))
           (list "Lv2p_uklp:")
-          (mr/map-ins '("setp.ge.u32 %p4, %r10, %r82" "@%p4 bra Lv2p_end"
-                        "add.u32 %r11, %r6, %r10"))
+          (list "  setp.ge.u32 %p4, %r10, %r82;\n  @%p4 bra Lv2p_end;\n  add.u32 %r11, %r6, %r10;")
           (mr/addr "%rd32" "%rd2" "%r11" 4)
-          (mr/map-ins '("ld.global.nc.s32 %r12, [%rd32]"
-                        "setp.lt.s32 %p5, %r12, 0" "@%p5 bra Lv2p_uknext"
-                        "setp.ge.u32 %p6, %r12, %r83" "@%p6 trap"
-                        "mul.lo.u32 %r13, %r12, %r81"
-                        "mov.u32 %r14, 0"))
+          (list "  ld.global.nc.s32 %r12, [%rd32];\n  setp.lt.s32 %p5, %r12, 0;\n  @%p5 bra Lv2p_uknext;\n  setp.ge.u32 %p6, %r12, %r83;\n  @%p6 trap;\n  mul.lo.u32 %r13, %r12, %r81;\n  mov.u32 %r14, 0;")
           (list "Lv2p_ulp:")
-          (mr/map-ins (list (cat "setp.ge.u32 %p7, %r14, " (str vw)) "@%p7 bra Lv2p_uknext"
-                            "add.u32 %r15, %r8, %r14"
-                            "add.u32 %r16, %r5, %r15" "add.u32 %r17, %r13, %r15"))
+          (list (cat "  setp.ge.u32 %p7, %r14, " (str vw) ";\n  @%p7 bra Lv2p_uknext;\n  add.u32 %r15, %r8, %r14;\n  add.u32 %r16, %r5, %r15;\n  add.u32 %r17, %r13, %r15;"))
           (mr/addr "%rd32" "%rd1" "%r16" esz)
           (mr/addr "%rd33" "%rd3" "%r17" esz)
           (if (eq dt 'f32)
@@ -400,20 +299,15 @@
           (mr/map-ins '("add.u32 %r10, %r10, 1" "bra Lv2p_uklp"))
           ;; Scalar fallback (odd D)
           (list "Lv2p_scalar:")
-          (mr/map-ins '("setp.ge.u32 %p2, %r4, %r81" "@%p2 bra Lv2p_end"
-                        "add.u32 %r9, %r5, %r4"))
+          (list "  setp.ge.u32 %p2, %r4, %r81;\n  @%p2 bra Lv2p_end;\n  add.u32 %r9, %r5, %r4;")
           (mr/addr "%rd32" "%rd1" "%r9" esz)
           (if (eq dt 'f32)
             (mr/map-ins '("ld.global.nc.b32 %r20, [%rd32]" "mov.u32 %r10, 0"))
             (mr/map-ins '("ld.global.nc.b16 %h0, [%rd32]" "mov.u32 %r10, 0")))
           (list "Lv2p_sklp:")
-          (mr/map-ins '("setp.ge.u32 %p4, %r10, %r82" "@%p4 bra Lv2p_end"
-                        "add.u32 %r11, %r6, %r10"))
+          (list "  setp.ge.u32 %p4, %r10, %r82;\n  @%p4 bra Lv2p_end;\n  add.u32 %r11, %r6, %r10;")
           (mr/addr "%rd32" "%rd2" "%r11" 4)
-          (mr/map-ins '("ld.global.nc.s32 %r12, [%rd32]"
-                        "setp.lt.s32 %p5, %r12, 0" "@%p5 bra Lv2p_sknext"
-                        "setp.ge.u32 %p6, %r12, %r83" "@%p6 trap"
-                        "mad.lo.u32 %r13, %r12, %r81, %r4"))
+          (list "  ld.global.nc.s32 %r12, [%rd32];\n  setp.lt.s32 %p5, %r12, 0;\n  @%p5 bra Lv2p_sknext;\n  setp.ge.u32 %p6, %r12, %r83;\n  @%p6 trap;\n  mad.lo.u32 %r13, %r12, %r81, %r4;")
           (mr/addr "%rd33" "%rd3" "%r13" esz)
           (if (eq dt 'f32)
             (mr/map-ins '("st.global.b32 [%rd33], %r20"))
