@@ -72,6 +72,7 @@
 
   ;; Re-export CsrBag and DlrmCfg from ml.recsys_cfg for 100% source and type compatibility.
   (type CsrBag rcfg/CsrBag)
+  ;; Alias for DLRM model configuration defined in ml.recsys_cfg.
   (type DlrmCfg rcfg/DlrmCfg)
 
   ;; Constructs a compact CSR bag batch descriptor.
@@ -194,17 +195,20 @@
         v)))
 
   ;; Prepends bag index b repeated k times onto reversed accumulator acc.
+  ;; @opt-hot
   (def- repeat-bag-id ((b i64) (k i64) (acc (list i64))) -> (list i64)
     (if (fx<= k 0)
       acc
       (repeat-bag-id b (fx- k 1) (cons b acc))))
 
   ;; Returns true when the remaining offsets assign exactly one input to every bag.
+  ;; @opt-hot
   (def- singleton-offsets-p ((rest (list i64)) (i i64)) -> bool
     (or (null rest)
         (and (fx= (car rest) i) (singleton-offsets-p (cdr rest) (fx+ i 1)))))
 
   ;; Builds reversed bag-ids and per-bag safe counts, checking bounds before allocating each segment.
+  ;; @opt-hot
   (def- expand-offsets-loop ((prev i64) (rest (list i64)) (b i64) (total i64)
                              (bag-acc (list i64)) (cnt-acc (list f64))) -> (pair (list i64) (list f64))
     (if (null rest)
@@ -218,6 +222,7 @@
             (expand-offsets-loop cur (cdr rest) (fx+ b 1) total bag-acc1 (cons safe-cnt cnt-acc)))))))
 
   ;; Converts a list of non-negative per-bag lengths into a monotonic offsets list starting at 0.
+  ;; @opt-hot
   (def- lengths-to-offsets-loop ((lens (list i64)) (cur i64) (acc (list i64))) -> (list i64)
     (if (null lens)
       (reverse acc)
@@ -415,49 +420,33 @@
                         (weights-opt (? ten/Tensor)) (reduction sym)) -> ten/Tensor
     (let* ((dt (ten/tensor-dtype logits)))
       (cond
-        ((not (float-dtype-p dt))
-         (error "bce-with-logits: logits must have floating-point dtype"))
+        ((not (float-dtype-p dt)) (error "bce-with-logits: logits must have floating-point dtype"))
         ((not (equal (ten/tensor-shape logits) (ten/tensor-shape targets)))
          (error "bce-with-logits: logits and targets shapes must match"))
-        ((and (not (null weights-opt))
-              (not (equal (ten/tensor-shape weights-opt) (ten/tensor-shape logits))))
+        ((and (not (null weights-opt)) (not (equal (ten/tensor-shape weights-opt) (ten/tensor-shape logits))))
          (error "bce-with-logits: weights shape must match logits shape"))
         ((not (or (eq reduction 'mean) (eq reduction 'sum) (eq reduction 'none)))
          (error "bce-with-logits: reduction must be 'mean, 'sum, or 'none"))
         (t
-         (let* ((cdt (opmath-dtype dt))
-                (x (cast-if-needed logits cdt))
-                (tgt (cast-if-needed targets cdt))
-                (zero (ten/tensor-full '() cdt 0.0))
-                (one (ten/tensor-full '() cdt 1.0))
-                (half (ten/tensor-full '() cdt 0.5))
-                (thresh (ten/tensor-full '() cdt 1e-4))
+         (let* ((cdt (opmath-dtype dt)) (x (cast-if-needed logits cdt)) (tgt (cast-if-needed targets cdt))
+                (zero (ten/tensor-full '() cdt 0.0)) (one (ten/tensor-full '() cdt 1.0))
+                (half (ten/tensor-full '() cdt 0.5)) (thresh (ten/tensor-full '() cdt 1e-4))
                 (negative (ops/t-lt x zero))
                 ;; Choose the nonnegative branch at zero to get the smooth slope 0.5 - target.
-                (neg-abs (ops/t-where negative x (ops/t-neg x)))
-                (u (ops/t-exp neg-abs))
+                (neg-abs (ops/t-where negative x (ops/t-neg x))) (u (ops/t-exp neg-abs))
                 ;; Preserve small-tail log1p(u) accuracy (e.g. logit=20 -> exp(-20) != 0 in f32).
-                (log1p-small (ops/t-sub u (ops/t-mul half (ops/t-mul u u))))
-                (log1p-big (ops/t-log (ops/t-add one u)))
-                (log1p-term (ops/t-where (ops/t-lt u thresh) log1p-small log1p-big))
+                (log1p-term (ops/t-where (ops/t-lt u thresh)
+                                         (ops/t-sub u (ops/t-mul half (ops/t-mul u u))) (ops/t-log (ops/t-add one u))))
                 (factor (ops/t-where negative (ops/t-neg tgt) (ops/t-sub tgt one)))
                 ;; At saturated hard labels use a constant coefficient only for infinite logits.
-                ;; This keeps the logit gradient (sigmoid(x)-y) and avoids an infinite target cotangent.
                 (inf-p (ops/t-eq neg-abs (ten/tensor-full '() cdt (num/f64-ninf))))
-                (false-t (ten/tensor-zeros '() 'bool))
-                (zero-at-inf (ops/t-where inf-p (ops/t-eq factor zero) false-t))
-                (minus-one (ten/tensor-full '() cdt -1.0))
-                (minus-one-at-inf (ops/t-where inf-p (ops/t-eq factor minus-one) false-t))
-                (linear-x (ops/t-where zero-at-inf zero neg-abs))
-                (linear-factor (ops/t-where minus-one-at-inf minus-one factor))
+                (false-t (ten/tensor-zeros '() 'bool)) (minus-one (ten/tensor-full '() cdt -1.0))
+                (linear-x (ops/t-where (ops/t-where inf-p (ops/t-eq factor zero) false-t) zero neg-abs))
+                (linear-factor (ops/t-where (ops/t-where inf-p (ops/t-eq factor minus-one) false-t) minus-one factor))
                 (raw (ops/t-add (ops/t-mul linear-x linear-factor) log1p-term))
-                (weighted (if (null weights-opt)
-                            raw
-                            (ops/t-mul raw (cast-if-needed weights-opt cdt))))
-                (reduced (cond
-                           ((eq reduction 'none) weighted)
-                           ((eq reduction 'sum) (ops/t-sum weighted nil nil))
-                           (t (ops/t-mean weighted nil nil)))))
+                (weighted (if (null weights-opt) raw (ops/t-mul raw (cast-if-needed weights-opt cdt))))
+                (reduced (cond ((eq reduction 'none) weighted) ((eq reduction 'sum) (ops/t-sum weighted nil nil))
+                               (t (ops/t-mean weighted nil nil)))))
            (cast-if-needed reduced dt))))))
 
   ;; Rejects invalid concrete weights before building the metric graph.
@@ -499,21 +488,14 @@
               (host-weights (if (null weights-opt) nil
                               (and (ten/tensor-is-pure-p weights-opt)
                                    (check-entropy-weight-list (ten/tensor-to-list weights-opt) 'f64))))
-              (x64 (cast-if-needed logits 'f64))
-              (tgt (cast-if-needed targets 'f64))
+              (x64 (cast-if-needed logits 'f64)) (tgt (cast-if-needed targets 'f64))
               (w (if (null weights-opt) nil (cast-if-needed weights-opt 'f64)))
-              (eps64 (ten/tensor-scalar-f64 eps))
-              (one64 (ten/tensor-scalar-f64 1.0))
-              (total (if (null w)
-                       (ten/tensor-full '() 'f64 (f64 (ten/tensor-numel logits)))
-                       (ops/t-sum w nil nil)))
+              (eps64 (ten/tensor-scalar-f64 eps)) (one64 (ten/tensor-scalar-f64 1.0))
+              (total (if (null w) (ten/tensor-full '() 'f64 (f64 (ten/tensor-numel logits))) (ops/t-sum w nil nil)))
               (w-sum (ops/t-max total eps64))
-              (bce-sum (bce-with-logits x64 tgt w 'sum))
-              (avg-bce (ops/t-div bce-sum w-sum))
-              (pos-sum (ops/t-sum (if (null w) tgt (ops/t-mul w tgt)) nil nil))
-              (rate (ops/t-div pos-sum w-sum))
-              (hi (f64- 1.0 eps))
-              (pos-rate (t-clamp rate eps hi))
+              (avg-bce (ops/t-div (bce-with-logits x64 tgt w 'sum) w-sum))
+              (rate (ops/t-div (ops/t-sum (if (null w) tgt (ops/t-mul w tgt)) nil nil) w-sum))
+              (hi (f64- 1.0 eps)) (pos-rate (t-clamp rate eps hi))
               (one-m-p (t-clamp (ops/t-sub one64 rate) eps hi))
               (bg-ent (ops/t-neg (ops/t-add (ops/t-mul pos-rate (ops/t-log pos-rate))
                                             (ops/t-mul one-m-p (ops/t-log one-m-p)))))
@@ -521,33 +503,24 @@
          (cond
            ((null weights-opt) ne)
            ((or (null w) host-weights (fx= (ten/tensor-numel w) 0)) ne)
-           (t (ops/t-where (invalid-entropy-weight-p weights-opt w)
-                           (ten/tensor-full '() dt (num/f64-nan)) ne)))))))
+           (t (ops/t-where (invalid-entropy-weight-p weights-opt w) (ten/tensor-full '() dt (num/f64-nan)) ne)))))))
 
   ;; L2-normalizes x along its last dimension with safe finite gradients on zero vectors.
   (def l2-normalize ((x ten/Tensor) (eps f64)) -> ten/Tensor
     (cond
-      ((not (float-dtype-p (ten/tensor-dtype x)))
-       (error "l2-normalize: input must have floating-point dtype"))
-      ((or (not (num/f64-finite-p eps)) (not (f64> eps 0.0)))
-       (error "l2-normalize: eps must be finite and positive"))
+      ((not (float-dtype-p (ten/tensor-dtype x))) (error "l2-normalize: input must have floating-point dtype"))
+      ((or (not (num/f64-finite-p eps)) (not (f64> eps 0.0))) (error "l2-normalize: eps must be finite and positive"))
       (t
-       (let* ((dt (ten/tensor-dtype x))
-              (_ce (check-eps-dtype "l2-normalize" (accum-dtype x) eps))
-              (sq-eps (f64* eps eps))
-              ;; f64 safely squares even the largest finite f32 and bf16 inputs.
-              (work-dt 'f64)
-              (xp (cast-if-needed x work-dt))
+       (let* ((dt (ten/tensor-dtype x)) (_ce (check-eps-dtype "l2-normalize" (accum-dtype x) eps))
+              (sq-eps (f64* eps eps)) (work-dt 'f64) (xp (cast-if-needed x work-dt))
               (sq-sum (ops/t-sum (ops/t-mul xp xp) -1 t))
               (norm
                 (if (and (f64> sq-eps 0.0) (num/f64-finite-p sq-eps))
                   ;; Clamp before sqrt, so the VJP never sees 0/(2*sqrt(0)).
                   (let ((floor (ten/tensor-full '() work-dt sq-eps)))
                     (ops/t-sqrt (ops/t-where (ops/t-lt sq-sum floor) floor sq-sum)))
-                  (let* ((zero (ten/tensor-full '() work-dt 0.0))
-                         (one (ten/tensor-full '() work-dt 1.0))
-                         (nonzero (ops/t-ne sq-sum zero))
-                         (safe (ops/t-where nonzero sq-sum one))
+                  (let* ((zero (ten/tensor-full '() work-dt 0.0)) (one (ten/tensor-full '() work-dt 1.0))
+                         (nonzero (ops/t-ne sq-sum zero)) (safe (ops/t-where nonzero sq-sum one))
                          (raw (ops/t-where nonzero (ops/t-sqrt safe) zero)))
                     (ops/t-max raw (ten/tensor-full '() work-dt eps))))))
          (cast-if-needed (ops/t-div xp norm) dt)))))
@@ -555,26 +528,17 @@
   ;; Applies a named scalar activation to tensor x.
   (def- apply-activation ((act sym) (x ten/Tensor)) -> ten/Tensor
     (cond
-      ((eq act 'none) x)
-      ((eq act 'relu) (ops/t-relu x))
-      ((eq act 'silu) (ops/t-silu x))
-      ((eq act 'gelu) (ops/t-gelu x))
-      ((eq act 'tanh) (ops/t-tanh x))
-      ((eq act 'sigmoid) (ops/t-sigmoid x))
+      ((eq act 'none) x) ((eq act 'relu) (ops/t-relu x)) ((eq act 'silu) (ops/t-silu x))
+      ((eq act 'gelu) (ops/t-gelu x)) ((eq act 'tanh) (ops/t-tanh x)) ((eq act 'sigmoid) (ops/t-sigmoid x))
       (t (error (cat "mlp-fwd: unsupported activation: " (str act))))))
 
   ;; Initializes linear weight and bias entries for an MLP starting at layer index idx.
-  (def- init-mlp-loop ((key (pair i64 i64)) (prefix str) (idx i64)
-                       (in-dim i64) (sizes (list i64))
-                       (params (map str ten/Tensor))) -> (map str ten/Tensor)
-    (if (null sizes)
-      params
-      (let* ((out-dim (car sizes))
-             (lkey (ph/rng-split key idx))
-             (lin (minit/init-linear lkey in-dim out-dim t))
+  (def- init-mlp-loop ((key (pair i64 i64)) (prefix str) (idx i64) (in-dim i64)
+                       (sizes (list i64)) (params (map str ten/Tensor))) -> (map str ten/Tensor)
+    (if (null sizes) params
+      (let* ((out-dim (car sizes)) (lin (minit/init-linear (ph/rng-split key idx) in-dim out-dim t))
              (base (cat prefix (cat "." (str idx))))
-             (p1 (put params (cat base ".w") (param-get lin "w")))
-             (p2 (put p1 (cat base ".b") (param-get lin "b"))))
+             (p2 (put (put params (cat base ".w") (param-get lin "w")) (cat base ".b") (param-get lin "b"))))
         (init-mlp-loop key prefix (fx+ idx 1) out-dim (cdr sizes) p2))))
 
   ;; Initializes an MLP with canonical keys <prefix>.<i>.w and <prefix>.<i>.b inside params.
@@ -586,19 +550,12 @@
       (t (init-mlp-loop key prefix 0 in-dim layer-sizes params))))
 
   ;; Evaluates MLP layers idx .. num-layers - 1 with optional activation on the final layer.
-  (def- mlp-fwd-loop ((params (map str ten/Tensor)) (prefix str) (idx i64)
-                      (num-layers i64) (activation sym) (final-act-p bool)
-                      (x ten/Tensor)) -> ten/Tensor
-    (if (fx>= idx num-layers)
-      x
+  (def- mlp-fwd-loop ((params (map str ten/Tensor)) (prefix str) (idx i64) (num-layers i64)
+                      (activation sym) (final-act-p bool) (x ten/Tensor)) -> ten/Tensor
+    (if (fx>= idx num-layers) x
       (let* ((base (cat prefix (cat "." (str idx))))
-             (w (param-get params (cat base ".w")))
-             (b (map-get-or params (cat base ".b") nil))
-             (y (ops/t-linear x w b))
-             (last-p (fx= (fx+ idx 1) num-layers))
-             (y2 (if (and last-p (not final-act-p))
-                   y
-                   (apply-activation activation y))))
+             (y (ops/t-linear x (param-get params (cat base ".w")) (map-get-or params (cat base ".b") nil)))
+             (y2 (if (and (fx= (fx+ idx 1) num-layers) (not final-act-p)) y (apply-activation activation y))))
         (mlp-fwd-loop params prefix (fx+ idx 1) num-layers activation final-act-p y2))))
 
   ;; Evaluates a multi-layer perceptron from flat parameter map keys <prefix>.<i>.{w,b}.
@@ -707,44 +664,51 @@
                 (p2 (ops/t-sub p1 delta)))
            (cons (cast-if-needed p2 (ten/tensor-dtype p)) (cast-if-needed s1 (ten/tensor-dtype s))))))))
 
-  ;; Pushes reversed map keys onto the RowWiseAdagrad worklist, validating matching grad/state keys.
+  ;; Validates shared Adagrad/RowWiseAdagrad hyperparameters and returns decayed learning rate clr.
+  (def- check-adagrad-args ((who str) (step i64) (lr f64) (lr-decay f64) (wd f64) (eps f64)) -> f64
+    (cond
+      ((fx< step 0) (error (cat who ": step must be non-negative")))
+      ((or (not (num/f64-finite-p lr)) (not (num/f64-ge lr 0.0))) (error (cat who ": lr must be finite and non-negative")))
+      ((or (not (num/f64-finite-p lr-decay)) (not (num/f64-ge lr-decay 0.0)))
+       (error (cat who ": lr-decay must be finite and non-negative")))
+      ((or (not (num/f64-finite-p wd)) (not (num/f64-ge wd 0.0)))
+       (error (cat who ": weight-decay must be finite and non-negative")))
+      ((or (not (num/f64-finite-p eps)) (not (f64> eps 0.0))) (error (cat who ": eps must be finite and positive")))
+      (t (f64/ lr (f64+ 1.0 (f64* (f64 step) lr-decay))))))
+
+  ;; Pops map entries in reverse key order into affine (!map any any) tables ((np . ns) . (pvals . svals)).
+  (def- rwa-pop-map ((rev-ks (list any)) (pvals (list any)) (svals (list any))
+                     (np (!map any any)) (ns (!map any any))) -> (pair (pair any any) (pair (list any) (list any)))
+    (if (null rev-ks)
+      (cons (cons np ns) (cons pvals svals))
+      (let ((k (car rev-ks)))
+        (rwa-pop-map (cdr rev-ks) (cdr pvals) (cdr svals) (put np k (car pvals)) (put ns k (car svals))))))
+
+  ;; Pushes reversed map keys onto the RowWiseAdagrad worklist, validating matching grad/state keys in exact base order.
   (def- rwa-push-map ((rev-ks (list any)) (pm any) (gm any) (sm any) (stk (list any))) -> (list any)
     (if (null rev-ks)
       stk
       (let ((k (car rev-ks)))
         (if (or (not (has gm k)) (not (has sm k)))
           (error (cat "rowwise-adagrad-step: missing grad or state key: " (str k)))
-          (rwa-push-map (cdr rev-ks) pm gm sm
-                        (cons (list 'visit (get pm k) (get gm k) (get sm k)) stk))))))
+          (rwa-push-map (cdr rev-ks) pm gm sm (cons (cons 'visit (cons (get pm k) (cons (get gm k) (get sm k)))) stk))))))
 
-  ;; Pops map entries in reverse key order from (pvals, svals) into (list np ns rest-pvals rest-svals).
-  (def- rwa-pop-map ((rev-ks (list any)) (pvals (list any)) (svals (list any)) (np any) (ns any)) -> (list any)
-    (if (null rev-ks)
-      (list np ns pvals svals)
-      (let ((k (car rev-ks)))
-        (rwa-pop-map (cdr rev-ks) (cdr pvals) (cdr svals) (put np k (car pvals)) (put ns k (car svals))))))
-
-  ;; Iterative explicit-stack PyTree walker for fused RowWiseAdagrad (O(1) stack, Wasm32 --wasm-compact safe).
+  ;; Iterative explicit-stack PyTree walker dedicated to RowWiseAdagrad (O(1) stack, affine !map output).
   (def- rwa-step-walk ((stk (list any)) (pvals (list any)) (svals (list any))
                        (lr f64) (clr f64) (wd f64) (eps f64)) -> (pair any any)
     (if (null stk)
       (cons (car pvals) (car svals))
-      (let* ((fr (car stk))
-             (rest (cdr stk))
-             (tag (car fr)))
+      (let* ((fr (car stk)) (rest (cdr stk)) (tag (car fr)))
         (cond
           ((eq tag 'fin-map)
-           (let ((res (rwa-pop-map (nth 1 fr) pvals svals (map) (map))))
-             (rwa-step-walk rest (cons (nth 0 res) (nth 2 res)) (cons (nth 1 res) (nth 3 res)) lr clr wd eps)))
+           (let* (((np0 (!map any any)) (make-map)) ((ns0 (!map any any)) (make-map))
+                  (res (rwa-pop-map (cdr fr) pvals svals np0 ns0)))
+             (rwa-step-walk rest (cons (car (car res)) (car (cdr res))) (cons (cdr (car res)) (cdr (cdr res))) lr clr wd eps)))
           ((eq tag 'fin-pair)
-           (rwa-step-walk rest
-                          (cons (cons (cadr pvals) (car pvals)) (cddr pvals))
-                          (cons (cons (cadr svals) (car svals)) (cddr svals))
-                          lr clr wd eps))
+           (rwa-step-walk rest (cons (cons (cadr pvals) (car pvals)) (cddr pvals))
+                          (cons (cons (cadr svals) (car svals)) (cddr svals)) lr clr wd eps))
           (t
-           (let ((p (nth 1 fr))
-                 (g (nth 2 fr))
-                 (s (nth 3 fr)))
+           (let* ((d (cdr fr)) (p (car d)) (gs (cdr d)) (g (car gs)) (s (cdr gs)))
              (cond
                ((ten/tensor-p p)
                 (let ((res (rwa-step-leaf p g s lr clr wd eps)))
@@ -753,44 +717,27 @@
                 (if (or (not (mapp g)) (not (mapp s)))
                   (error "rowwise-adagrad-step: PyTree structure mismatch (expected map)")
                   (let* ((rev-ks (reverse (map-keys p)))
-                         (stk1 (rwa-push-map rev-ks p g s (cons (list 'fin-map rev-ks) rest))))
+                         (stk1 (rwa-push-map rev-ks p g s (cons (cons 'fin-map rev-ks) rest))))
                     (rwa-step-walk stk1 pvals svals lr clr wd eps))))
                ((pairp p)
                 (if (or (not (pairp g)) (not (pairp s)))
                   (error "rowwise-adagrad-step: PyTree structure mismatch (expected pair/list)")
-                  (let ((stk1 (cons (list 'visit (car p) (car g) (car s))
-                                    (cons (list 'visit (cdr p) (cdr g) (cdr s))
-                                          (cons (list 'fin-pair) rest)))))
-                    (rwa-step-walk stk1 pvals svals lr clr wd eps))))
-               ((null p)
-                (rwa-step-walk rest (cons nil pvals) (cons nil svals) lr clr wd eps))
+                  (rwa-step-walk (cons (cons 'visit (cons (car p) (cons (car g) (car s))))
+                                       (cons (cons 'visit (cons (cdr p) (cons (cdr g) (cdr s)))) (cons (cons 'fin-pair nil) rest)))
+                                 pvals svals lr clr wd eps)))
+               ((null p) (rwa-step-walk rest (cons nil pvals) (cons nil svals) lr clr wd eps))
                (t (error "rowwise-adagrad-step: unsupported PyTree node")))))))))
-
-  ;; Dispatches PyTree leaves/maps/pairs for fused RowWiseAdagrad.
-  (def- rwa-step-tree ((p any) (g any) (s any) (lr f64) (clr f64) (wd f64) (eps f64)) -> (pair any any)
-    (rwa-step-walk (list (list 'visit p g s)) nil nil lr clr wd eps))
 
   ;; Performs one RowWiseAdagrad step (per-row mean squared gradient accumulator, fused AVX-512F on 2D tables).
   ;; Weight decay is coupled and dense (torch.optim.Adagrad style), so it also decays rows absent from the batch.
   (def rowwise-adagrad-step ((params any) (grads any) (state AdagradState)
                              (lr f64) (lr-decay f64) (weight-decay f64)
                              (eps f64)) -> (pair any AdagradState)
-    (let ((step (adagradstate-step state)))
-      (cond
-        ((fx< step 0) (error "rowwise-adagrad-step: step must be non-negative"))
-        ((or (not (num/f64-finite-p lr)) (not (num/f64-ge lr 0.0)))
-         (error "rowwise-adagrad-step: lr must be finite and non-negative"))
-        ((or (not (num/f64-finite-p lr-decay)) (not (num/f64-ge lr-decay 0.0)))
-         (error "rowwise-adagrad-step: lr-decay must be finite and non-negative"))
-        ((or (not (num/f64-finite-p weight-decay)) (not (num/f64-ge weight-decay 0.0)))
-         (error "rowwise-adagrad-step: weight-decay must be finite and non-negative"))
-        ((or (not (num/f64-finite-p eps)) (not (f64> eps 0.0)))
-         (error "rowwise-adagrad-step: eps must be finite and positive"))
-        (t
-         (let* ((step1 (fx+ step 1))
-                (clr (f64/ lr (f64+ 1.0 (f64* (f64 step) lr-decay))))
-                (upd (rwa-step-tree params grads (adagradstate-sums state) lr clr weight-decay eps)))
-           (cons (car upd) (make-adagradstate step1 (cdr upd))))))))
+    (let* ((step (adagradstate-step state))
+           (clr (check-adagrad-args "rowwise-adagrad-step" step lr lr-decay weight-decay eps))
+           (upd (rwa-step-walk (list (cons 'visit (cons params (cons grads (adagradstate-sums state)))))
+                               nil nil lr clr weight-decay eps)))
+      (cons (car upd) (make-adagradstate (fx+ step 1) (cdr upd)))))
 
   ;; Initializes elementwise Adagrad state with accumulators matching each parameter shape.
   (def adagrad-init ((params any) (init-acc f64)) -> AdagradState
@@ -804,53 +751,71 @@
                     params)))
         (make-adagradstate 0 sums))))
 
+  ;; Read-only check returning t iff string-keyed maps pm/gm/sm have identical keys, all tensors, and valid accum shapes/dtypes.
+  (def- ada-flat-ok-p ((ks (list any)) (pm any) (gm any) (sm any)) -> bool
+    (if (null ks) t
+      (let ((k (car ks)))
+        (if (and (stringp k) (has gm k) (has sm k))
+          (let ((p (get pm k)) (g (get gm k)) (s (get sm k)))
+            (if (and (ten/tensor-p p) (ten/tensor-p g) (ten/tensor-p s)
+                     (equal (ten/tensor-shape s) (ten/tensor-shape p))
+                     (float-dtype-p (ten/tensor-dtype s)))
+              (ada-flat-ok-p (cdr ks) pm gm sm)
+              nil))
+          nil))))
+
+  ;; Single-pass affine !map fast path for flat string-keyed Adagrad tensor maps in canonical (map-keys p) order.
+  (def- ada-flat-loop ((ks (list any)) (pm any) (gm any) (sm any) (np (!map any any)) (ns (!map any any))
+                       (lr f64) (clr f64) (wd f64) (eps f64)) -> (pair any any)
+    (if (null ks) (cons np ns)
+      (let* ((k (car ks)) (p (get pm k)) (g1 (optimizer-grad "adagrad-step" p (get gm k) lr wd eps))
+             (dt (ten/tensor-dtype g1))
+             (s1 (ops/t-add (cast-if-needed (get sm k) dt) (ops/t-mul g1 g1)))
+             (std (ops/t-add (ops/t-sqrt s1) (ten/tensor-full '() dt eps)))
+             (delta (ops/t-mul (ten/tensor-full '() dt clr) (ops/t-div g1 std)))
+             (p2 (cast-if-needed (ops/t-sub (cast-if-needed p dt) delta) (ten/tensor-dtype p))))
+        (ada-flat-loop (cdr ks) pm gm sm (put np k p2) (put ns k s1) lr clr wd eps))))
+
   ;; Performs one PyTorch-exact elementwise Adagrad step, returning (new-params . new-state).
   (def adagrad-step ((params any) (grads any) (state AdagradState)
                      (lr f64) (lr-decay f64) (weight-decay f64)
                      (eps f64)) -> (pair any AdagradState)
-    (let ((step (adagradstate-step state)))
-      (cond
-        ((fx< step 0) (error "adagrad-step: step must be non-negative"))
-        ((or (not (num/f64-finite-p lr)) (not (num/f64-ge lr 0.0)))
-         (error "adagrad-step: lr must be finite and non-negative"))
-        ((or (not (num/f64-finite-p lr-decay)) (not (num/f64-ge lr-decay 0.0)))
-         (error "adagrad-step: lr-decay must be finite and non-negative"))
-        ((or (not (num/f64-finite-p weight-decay)) (not (num/f64-ge weight-decay 0.0)))
-         (error "adagrad-step: weight-decay must be finite and non-negative"))
-        ((or (not (num/f64-finite-p eps)) (not (f64> eps 0.0)))
-         (error "adagrad-step: eps must be finite and positive"))
-        (t
-         (let* ((step1 (fx+ step 1))
-                (clr (f64/ lr (f64+ 1.0 (f64* (f64 step) lr-decay))))
-                (eff-grads (ag/tree-map2
-                             (lambda ((p ten/Tensor) (g ten/Tensor)) -> ten/Tensor
-                               (optimizer-grad "adagrad-step" p g lr weight-decay eps))
-                             params grads))
-                (new-sums (ag/tree-map2
-                            (lambda ((s ten/Tensor) (g ten/Tensor)) -> ten/Tensor
-                              (cond
-                                ((not (equal (ten/tensor-shape s) (ten/tensor-shape g)))
-                                 (error "adagrad-step: accumulator shape must match the parameter shape"))
-                                ((not (float-dtype-p (ten/tensor-dtype s)))
-                                 (error "adagrad-step: accumulator must have floating-point dtype"))
-                                (t
-                                 (let* ((dt (ten/tensor-dtype g))
-                                        (s0 (cast-if-needed s dt)))
-                                   (ops/t-add s0 (ops/t-mul g g))))))
-                            (adagradstate-sums state) eff-grads))
-                (step-delta (ag/tree-map2
-                              (lambda ((g ten/Tensor) (s1 ten/Tensor)) -> ten/Tensor
-                                (let* ((dt (ten/tensor-dtype g))
-                                       (std (ops/t-add (ops/t-sqrt s1) (ten/tensor-full '() dt eps))))
-                                  (ops/t-mul (ten/tensor-full '() dt clr) (ops/t-div g std))))
-                              eff-grads new-sums))
-                (new-params (ag/tree-map2
-                              (lambda ((p ten/Tensor) (delta ten/Tensor)) -> ten/Tensor
-                                (let* ((dt (ten/tensor-dtype delta))
-                                       (p1 (cast-if-needed p dt)))
-                                  (cast-if-needed (ops/t-sub p1 delta) (ten/tensor-dtype p))))
-                              params step-delta)))
-           (cons new-params (make-adagradstate step1 new-sums)))))))
+    (let* ((step (adagradstate-step state))
+           (sums (adagradstate-sums state))
+           (clr (check-adagrad-args "adagrad-step" step lr lr-decay weight-decay eps))
+           (ks (if (and (mapp params) (mapp grads) (mapp sums)
+                        (fx= (map-len params) (map-len grads)) (fx= (map-len params) (map-len sums)))
+                 (map-keys params) nil)))
+      (if (and (not (null ks)) (ada-flat-ok-p ks params grads sums))
+        (let* (((np0 (!map any any)) (make-map)) ((ns0 (!map any any)) (make-map))
+               (upd (ada-flat-loop ks params grads sums np0 ns0 lr clr weight-decay eps)))
+          (cons (car upd) (make-adagradstate (fx+ step 1) (cdr upd))))
+      (let* ((eff-grads (ag/tree-map2
+                          (lambda ((p ten/Tensor) (g ten/Tensor)) -> ten/Tensor
+                            (optimizer-grad "adagrad-step" p g lr weight-decay eps))
+                          params grads))
+             (new-sums (ag/tree-map2
+                         (lambda ((s ten/Tensor) (g ten/Tensor)) -> ten/Tensor
+                           (cond
+                             ((not (equal (ten/tensor-shape s) (ten/tensor-shape g)))
+                              (error "adagrad-step: accumulator shape must match the parameter shape"))
+                             ((not (float-dtype-p (ten/tensor-dtype s)))
+                              (error "adagrad-step: accumulator must have floating-point dtype"))
+                             (t (let ((dt (ten/tensor-dtype g)))
+                                  (ops/t-add (cast-if-needed s dt) (ops/t-mul g g))))))
+                         sums eff-grads))
+             (step-delta (ag/tree-map2
+                           (lambda ((g ten/Tensor) (s1 ten/Tensor)) -> ten/Tensor
+                             (let* ((dt (ten/tensor-dtype g))
+                                    (std (ops/t-add (ops/t-sqrt s1) (ten/tensor-full '() dt eps))))
+                               (ops/t-mul (ten/tensor-full '() dt clr) (ops/t-div g std))))
+                           eff-grads new-sums))
+             (new-params (ag/tree-map2
+                           (lambda ((p ten/Tensor) (delta ten/Tensor)) -> ten/Tensor
+                             (cast-if-needed (ops/t-sub (cast-if-needed p (ten/tensor-dtype delta)) delta)
+                                             (ten/tensor-dtype p)))
+                           params step-delta)))
+        (cons new-params (make-adagradstate (fx+ step 1) new-sums))))))
 
   ;; Performs one PyTorch-exact Adam step (coupled L2 weight decay applied to gradients before moments).
   (def adam-step ((params any) (grads any) (state opt/AdamState)
@@ -1299,13 +1264,13 @@
          (ten/t-contiguous bias))
         (t nil))))
 
-  ;; Builds the (S, S) i64 Toeplitz index map i - j + S - 1 (row-major), the column of a
-  ;; (1|H, 2*S - 1) relative bias read at within-sequence positions (i, j) by the fused kernel.
+  ;; Builds the (S, S) i64 Toeplitz index map i - j + S - 1 (row-major) in reverse without reversing.
+  ;; @opt-hot
   (def- hstu-toeplitz-idx ((i i64) (j i64) (s i64) (acc (list i64))) -> (list i64)
     (cond
-      ((fx>= i s) (reverse acc))
-      ((fx>= j s) (hstu-toeplitz-idx (fx+ i 1) 0 s acc))
-      (t (hstu-toeplitz-idx i (fx+ j 1) s (cons (fx+ (fx- i j) (fx- s 1)) acc)))))
+      ((fx< i 0) acc)
+      ((fx< j 0) (hstu-toeplitz-idx (fx- i 1) (fx- s 1) s acc))
+      (t (hstu-toeplitz-idx i (fx- j 1) s (cons (fx+ (fx- i j) (fx- s 1)) acc)))))
 
   ;; Returns the composed-path bias: a Toeplitz (1|H, 2*S - 1) bias (any rank-2 bias other than (S, S))
   ;; is expanded differentiably into the dense (1, 1|H, S, S) bias the fused kernel applies, so the
@@ -1316,7 +1281,7 @@
                (not (and (fx= (car bsh) s) (fx= (_cu/nth-i64 bsh 1) s)))
                (or (fx= (car bsh) 1) (fx= (car bsh) h))
                (fx= (_cu/nth-i64 bsh 1) (fx- (fx* 2 s) 1)))
-        (let* ((ids (ten/tensor-from-i64-list (list s s) (hstu-toeplitz-idx 0 0 s nil)))
+        (let* ((ids (ten/tensor-from-i64-list (list s s) (hstu-toeplitz-idx (fx- s 1) (fx- s 1) s nil)))
                (g (ops/t-embedding (ten/t-contiguous (ten/t-transpose bias 0 1)) ids)))
           (ten/t-reshape (ten/t-contiguous (ten/t-permute g '(2 0 1))) (list 1 (car bsh) s s)))
         bias)))
@@ -1437,33 +1402,25 @@
   ;; offsets (norm 1/max_S), equal to the padded block on every valid row (padding never reaches them).
   (def- hstu-jagged-layer-fwd ((cfg HstuCfg) (params (map str ten/Tensor)) (prefix str)
                                (x ten/Tensor) (offsets ten/Tensor) (bias (? ten/Tensor))) -> ten/Tensor
-    (let* ((l (car (ten/tensor-shape x)))
-           (h (hstucfg-num-heads cfg))
-           (dq (hstucfg-qk-dim cfg))
-           (hd (fx* h dq))
-           (eps (hstucfg-eps cfg))
-           (xn (ops/t-layer-norm x (param-get params (cat prefix ".norm1.w"))
-                                 (param-get params (cat prefix ".norm1.b")) eps))
-           (uvqk (ops/t-silu (ops/t-linear xn (param-get params (cat prefix ".uvqk.w"))
-                                           (param-get params (cat prefix ".uvqk.b")))))
+    (let* ((l (car (ten/tensor-shape x))) (h (hstucfg-num-heads cfg)) (dq (hstucfg-qk-dim cfg))
+           (hd (fx* h dq)) (eps (hstucfg-eps cfg))
+           (xn (ops/t-layer-norm x (param-get params (cat prefix ".norm1.w")) (param-get params (cat prefix ".norm1.b")) eps))
+           (uvqk (ops/t-silu (ops/t-linear xn (param-get params (cat prefix ".uvqk.w")) (param-get params (cat prefix ".uvqk.b")))))
            (u (ten/t-slice uvqk -1 0 hd))
            (v3 (ten/t-reshape (ten/t-contiguous (ten/t-slice uvqk -1 hd (fx* 2 hd))) (list l h dq)))
            (q3 (ten/t-reshape (ten/t-contiguous (ten/t-slice uvqk -1 (fx* 2 hd) (fx* 3 hd))) (list l h dq)))
            (k3 (ten/t-reshape (ten/t-contiguous (ten/t-slice uvqk -1 (fx* 3 hd) (fx* 4 hd))) (list l h dq)))
            (av3 (ops/t-hstu-attn q3 k3 v3 offsets bias 1.0 0 t (hstucfg-max-seq-len cfg)))
            (av-norm (ops/t-layer-norm (ten/t-reshape av3 (list l hd))
-                                      (param-get params (cat prefix ".norm2.w"))
-                                      (param-get params (cat prefix ".norm2.b")) eps))
-           (proj (ops/t-linear (ops/t-mul av-norm u) (param-get params (cat prefix ".out.w"))
-                               (param-get params (cat prefix ".out.b")))))
+                                      (param-get params (cat prefix ".norm2.w")) (param-get params (cat prefix ".norm2.b")) eps))
+           (proj (ops/t-linear (ops/t-mul av-norm u) (param-get params (cat prefix ".out.w")) (param-get params (cat prefix ".out.b")))))
       (ops/t-add x proj)))
 
   ;; Evaluates jagged layers idx..n-1 of an HSTU stack without padding.
   (def- hstu-jagged-stack-loop ((cfg HstuCfg) (params (map str ten/Tensor)) (prefix str)
                                 (idx i64) (n i64) (x ten/Tensor) (offsets ten/Tensor)
                                 (bias (? ten/Tensor))) -> ten/Tensor
-    (if (fx>= idx n)
-      x
+    (if (fx>= idx n) x
       (let ((x1 (hstu-jagged-layer-fwd cfg params (cat prefix (cat "." (str idx))) x offsets bias)))
         (hstu-jagged-stack-loop cfg params prefix (fx+ idx 1) n x1 offsets bias))))
 
@@ -1472,18 +1429,15 @@
   (def- hstu-jagged-fast-p ((cfg HstuCfg) (jagged-x ten/Tensor) (offsets ten/Tensor)
                             (rel-bias-opt (? ten/Tensor)) (fast-bias (? ten/Tensor))
                             (attn-mask-opt (? ten/Tensor))) -> bool
-    (and (eq (ten/tensor-dtype jagged-x) 'f32)
-         (fx= (ten/tensor-rank jagged-x) 2)
+    (and (eq (ten/tensor-dtype jagged-x) 'f32) (fx= (ten/tensor-rank jagged-x) 2)
          (fx= (_cu/nth-i64 (ten/tensor-shape jagged-x) 1) (hstucfg-d-model cfg))
-         (fx= (ten/tensor-rank offsets) 1)
-         (fx>= (car (ten/tensor-shape offsets)) 2)
-         (hstucfg-causal-p cfg)
-         (fx= (hstucfg-qk-dim cfg) (hstucfg-v-dim cfg))
-         (null attn-mask-opt)
-         (or (null rel-bias-opt) (not (null fast-bias)))))
+         (fx= (ten/tensor-rank offsets) 1) (fx>= (car (ten/tensor-shape offsets)) 2)
+         (hstucfg-causal-p cfg) (fx= (hstucfg-qk-dim cfg) (hstucfg-v-dim cfg))
+         (null attn-mask-opt) (or (null rel-bias-opt) (not (null fast-bias)))))
 
   ;; Folds the max segment length over CSR offsets, or returns -1 when offsets break the fused-op
   ;; contract (offsets[0] = 0, non-decreasing, offsets[B] = L).
+  ;; @opt-hot
   (def- hstu-offsets-max-len ((xs (list any)) (prev i64) (mx i64) (l i64)) -> i64
     (cond
       ((null xs) (if (fx= prev l) mx -1))
