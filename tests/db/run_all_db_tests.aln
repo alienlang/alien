@@ -1,6 +1,6 @@
 #!/usr/bin/env alien-run
 ;;; tests/db/run_all_db_tests.aln -- Parallel runner for all AlienDB test suites in tests/db/
-;;; Usage: build/alien-run --lib-dir lib tests/db/run_all_db_tests.aln [--jobs N] [--filter SUBSTR]
+;;; Usage: build/alien-run --lib-dir lib tests/db/run_all_db_tests.aln [--jobs N] [--filter SUBSTR] [--skip-lean-mutants]
 
 (import cli :as cli)
 (import sh :as sh)
@@ -16,7 +16,12 @@
 (def- db-options ()
   (list (list "jobs" 'pos-int "-j" 16 "Maximum parallel test processes (1..64)")
         (list "filter" 'str "-f" "" "Run only suites whose filename contains this substring")
+        (list "skip-lean-mutants" 'flag nil nil "Leave out db_lean_mutants_test.aln (refused under ALIEN_REQUIRE_LEAN=1)")
         (list "help" 'flag "-h" nil "Show usage")))
+
+;; The Lean mutant suite. It re-checks a whole proof module per mutant, so it alone gets a longer limit, and
+;; `--skip-lean-mutants` can leave it out of time-boxed runs.
+(def- lean-suite () -> str "db_lean_mutants_test.aln")
 
 ;; Locate the Alien checkout root from candidate directories.
 (def- find-root ((dir (? str))) -> (? str) !fs-ro
@@ -81,13 +86,28 @@
                           (list "--lib-dir" "lib" "--file" rel "--run" "main"))))))
     (vec (vec name check-ret) argv env root 120)))
 
+;; Job of the Lean mutant suite: `jobs` workers (at most 8), and a TMPDIR owned by this runner, so its snapshots are
+;; removed even when the time limit kills the suite before it can clean up.
+(def- make-lean-job ((runner str) (root str) (env db-env) (jobs i64) (tmp str)) -> db-job
+  (vec (vec (lean-suite) nil)
+       (list runner "--lib-dir" "lib" (cat "tests/db/" (lean-suite)) "--jobs" (str (if (fx< jobs 8) jobs 8)))
+       (cons (cons "TMPDIR" tmp) env) root (if (fx<= jobs 1) 2400 1200)))
+
 ;; Build the list of parallel jobs for all discovered AlienDB tests.
-(def- build-db-jobs ((root str) (alien str) (runner str) (env db-env)
+(def- build-db-jobs ((root str) (alien str) (runner str) (env db-env) (jobs i64) (tmp str)
                      (names (list str)) (acc (list db-job))) -> (list db-job) !fs-ro
   (if (null names)
     (reverse acc)
-    (build-db-jobs root alien runner env (cdr names)
-                   (cons (make-db-job root alien runner env (car names)) acc))))
+    (build-db-jobs root alien runner env jobs tmp (cdr names)
+                   (cons (if (equal (car names) (lean-suite)) (make-lean-job runner root env jobs tmp)
+                           (make-db-job root alien runner env (car names)))
+                         acc))))
+
+;; Remove the Lean mutant suite from the selected files.
+(def- drop-lean-suite ((names (list str)) (acc (list str))) -> (list str)
+  (cond ((null names) (reverse acc))
+        ((equal (car names) (lean-suite)) (drop-lean-suite (cdr names) acc))
+        (t (drop-lean-suite (cdr names) (cons (car names) acc)))))
 
 ;; Return the last non-empty trimmed line of stdout, or "".
 (def- last-nonempty-line ((lines (list str)) (last str)) -> str
@@ -139,8 +159,8 @@
           (print (s/rstrip-nl (cat out "\n" err)))
           (report-db-results (cdr results) pass (fx+ fail 1) skips))))))
 
-;; Execute all discovered AlienDB test suites in parallel and return process exit code.
-(def- run-db-suite ((root str) (jobs i64) (filt str)) -> i64 (!io !fs-ro !exec !actors !try)
+;; Execute all discovered AlienDB test suites in parallel and return process exit code. `tmp` is a private directory.
+(def- run-db-suite ((root str) (jobs i64) (filt str) (skip-lean bool) (tmp str)) -> i64 (!io !fs-ro !exec !actors !try)
   (let* ((start (sys-time-ns))
          (alien (sh/path-join root "build/alien"))
          (runner (sh/path-join root "build/alien-run"))
@@ -149,13 +169,18 @@
          (env (list (cons "ALIEN_NODE_COOKIE" cookie)
                     (cons "PATH" (cat (sh/path-join root "build") ":" cur-path))))
          (entries (sys-readdir (sh/path-join root "tests/db")))
-         (files (collect-db-files entries filt nil))
-         (job-list (build-db-jobs root alien runner env files nil)))
-    (if (null job-list)
+         (found (collect-db-files entries filt nil))
+         (files (if skip-lean (drop-lean-suite found nil) found))
+         (left-out (fx- (len found) (len files)))
+         (job-list (build-db-jobs root alien runner env jobs tmp files nil)))
+    (if (null found)
       (progn (print-err "[FAIL] AlienDB: no matching tests found in tests/db/") 1)
       (let* ((_ (print (cat "AlienDB: running " (str (len job-list)) " suites (jobs=" (str jobs) ")")))
+             (_s (if (fx= left-out 0) nil
+                   (print (cat "[SKIP] " (lean-suite) " (skipped in test-quick 180s budget; run tests/db/" (lean-suite)
+                               " --require-lean)"))))
              (results (sh/run-parallel jobs job-list))
-             (tally (report-db-results results 0 0 0))
+             (tally (report-db-results results 0 0 left-out))
              (passed (at tally 0))
              (failed (at tally 1))
              (skips (at tally 2))
@@ -180,7 +205,10 @@
           ((get opts "help")
            (print (cli/format-usage "run_all_db_tests.aln" "Parallel AlienDB test runner" specs)) 0)
           ((or (fx< jobs 1) (fx> jobs 64))
-           (print-err "Usage: run_all_db_tests.aln [--jobs N(1..64)] [--filter SUBSTR]") 2)
+           (print-err "Usage: run_all_db_tests.aln [--jobs N(1..64)] [--filter SUBSTR] [--skip-lean-mutants]") 2)
+          ((and (get opts "skip-lean-mutants") (equal (sh/getenv "ALIEN_REQUIRE_LEAN") "1"))
+           (print-err "[FAIL] AlienDB: --skip-lean-mutants is refused because ALIEN_REQUIRE_LEAN=1") 1)
           ((null root)
            (print-err "[FAIL] AlienDB: run from the Alien checkout") 1)
-          (t (run-db-suite root jobs filt)))))))
+          (t (sh/with-temp-dir "alien-db-suites"
+               (lambda ((tmp str)) -> i64 (run-db-suite root jobs filt (get opts "skip-lean-mutants") tmp)))))))))
