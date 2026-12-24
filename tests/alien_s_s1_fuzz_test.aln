@@ -1125,15 +1125,15 @@
 ;; Rejection cases for call-leaf graph shape, ABI width, slice aliasing and mutability.
 (def xa-s1f-reject-calls () !try
   (list
-    (xa-s1f-reject "self-cycle" '((def a ((x i64)) -> i64 (return (call-leaf a x)))) "recursive call-leaf cycle")
+    (xa-s1f-reject "self-cycle" '((def a ((x i64)) -> i64 (return (call-leaf a x)))) "cyclic call-leaf graph")
     (xa-s1f-reject "cycle-in-arg"
       '((def b ((x i64)) -> i64 (return x)) (def a ((x i64)) -> i64 (return (call-leaf b (call-leaf a x)))))
-      "recursive call-leaf cycle")
+      "cyclic call-leaf graph")
     (xa-s1f-reject "three-cycle"
       '((def a ((x i64)) -> i64 (return (call-leaf b x))) (def b ((x i64)) -> i64 (return (call-leaf c x)))
-        (def c ((x i64)) -> i64 (return (call-leaf a x)))) "recursive call-leaf cycle")
+        (def c ((x i64)) -> i64 (return (call-leaf a x)))) "cyclic call-leaf graph")
     (xa-s1f-reject "dead-branch-cycle"
-      '((def a ((x i64)) -> i64 (if (= x 0) (return 0) (return (call-leaf a x))))) "recursive call-leaf cycle")
+      '((def a ((x i64)) -> i64 (if (= x 0) (return 0) (return (call-leaf a x))))) "cyclic call-leaf graph")
     (xa-s1f-reject "seventeen-i64-words"
       '((def f ((a i64) (b i64) (c i64) (d i64) (e i64) (g i64) (h i64) (i i64) (j i64) (k i64) (l i64) (m i64) (n i64) (o i64) (p i64) (q i64) (r i64)) -> i64 (return a))) "exceeds 16")
     (xa-s1f-reject "eight-slices-plus-i64"
