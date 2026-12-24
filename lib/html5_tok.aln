@@ -179,43 +179,22 @@
         (if (fx= start 0) src (sub src 3 n))
         (strbuf-to-str (norm-loop src start start n (if (fx< cr 0) n cr) (strbuf-new (fx+ (fx- n start) 16)))))))
 
-  ;; Scalar tail scan for DATA-state delimiters `<` (60), `&` (38), or NUL (0) in s[i..n).
-  (def- data-end-tail ((s str) (i i64) (n i64)) -> i64
+  ;; Strictly O(N) DATA-state scanner for `<` (60), `&` (38), or NUL (0): inline 16B scalar fast path for short text runs,
+  ;; then 256 B chunked SIMD memchr (prevents O(N^2) on NUL-dense inputs).
+  (def- data-end-short ((s str) (i i64) (lim i64)) -> i64
+    (if (fx>= i lim) lim
+      (let ((c (b-at s i))) (if (or (fx= c 60) (fx= c 38) (fx= c 0)) i (data-end-short s (fx+ i 1) lim)))))
+  (def- data-end-chunks ((s str) (i i64) (n i64)) -> i64
     (if (fx>= i n) n
-      (let ((c (b-at s i)))
-        (if (or (fx= c 60) (fx= c 38) (fx= c 0)) i (data-end-tail s (fx+ i 1) n)))))
-
-  ;; SIMD scan of a long DATA run: the first `<`, then `&` and NUL bounded by it (each a bounded memchr), or n.
-  (def- data-end-simd ((s str) (i i64) (n i64)) -> i64
-    (let* ((lt (bytes-find-byte-in s i n 60)) (e1 (if (fx< lt 0) n lt))
-           (am (bytes-find-byte-in s i e1 38)) (e2 (if (fx< am 0) e1 am))
-           (nu (bytes-find-byte-in s i e2 0)))
-      (if (fx< nu 0) e2 nu)))
-
-  ;; 7-byte SWAR DATA-state scanner finding the first `<` (60), `&` (38), or NUL (0) in s[i..n) via bytes-u56-at + i64-ctz;
-  ;; after k empty words (a long run) it hands the rest to the SIMD scanner.
-  (def- data-end-swar ((s str) (i i64) (n i64) (k i64)) -> i64
-    (cond
-      ((fx> (fx+ i 7) n) (data-end-tail s i n))
-      ((fx<= k 0) (data-end-simd s i n))
-      (t
-       (let* ((w (bytes-u56-at s i))
-              (m7 36170086419038336) (l7 282578800148737)
-              (x1 (fxxor w 16954728008924220))
-              (x2 (fxxor w 10737994405652006))
-              (hit (fxor (fxand (fxand (fx- w l7) (fxxor -1 w)) m7)
-                         (fxor (fxand (fxand (fx- x1 l7) (fxxor -1 x1)) m7)
-                               (fxand (fxand (fx- x2 l7) (fxxor -1 x2)) m7)))))
-         (if (fx= hit 0) (data-end-swar s (fx+ i 7) n (fx- k 1)) (fx+ i (fxshr (i64-ctz hit) 3)))))))
-
-  ;; Finds the first `<` (60), `&` (38), or NUL (0) in s[i..n), or n; checks the first byte inline for 1-byte whitespace runs.
+      (let* ((end (let ((e (fx+ i 256))) (if (fx< e n) e n)))
+             (lt (bytes-find-byte-in s i end 60)) (e1 (if (fx< lt 0) end lt))
+             (am (bytes-find-byte-in s i e1 38)) (e2 (if (fx< am 0) e1 am))
+             (nu (bytes-find-byte-in s i e2 0)) (h (if (fx< nu 0) e2 nu)))
+        (if (or (fx< h end) (fx>= end n)) h (data-end-chunks s end n)))))
   (def tok-data-end ((s str) (i i64) (n i64)) -> i64
-    (cond
-      ((fx>= i n) n)
-      ((let ((c (b-at s i))) (or (fx= c 60) (fx= c 38) (fx= c 0))) i)
-      ((fx>= (fx+ i 1) n) n)
-      ((let ((c (b-at s (fx+ i 1)))) (or (fx= c 60) (fx= c 38) (fx= c 0))) (fx+ i 1))
-      (t (data-end-swar s (fx+ i 2) n 4))))
+    (if (fx>= i n) n
+      (let* ((lim (let ((e (fx+ i 16))) (if (fx< e n) e n))) (h (data-end-short s i lim)))
+        (if (or (fx< h lim) (fx>= lim n)) h (data-end-chunks s lim n)))))
 
   ;; Finds the first `<` (60) or NUL (0) in s[i..n) for entity-bearing DATA runs via bounded SIMD memchr.
   (def tok-lt-or-nul-end ((s str) (i i64) (n i64)) -> i64
@@ -520,21 +499,53 @@
                  (if (fx>= e n) (make-doctok (tok-name-string s j e) nil nil t n)
                    (doc-after-name s e n (tok-name-string s j e))))))))
 
-  ;; Packed `|`-delimited public identifier prefixes that put a document in quirks mode (13.2.6.4.1; zero cons list).
-  (def- quirk-prefixes-s () -> str
-    "+//silmaril//dtd html pro v0r11 19970101//|-//as//dtd html 3.0 aswedit + extensions//|-//advasoft ltd//dtd html 3.0 aswedit + extensions//|-//ietf//dtd html 2.0 level 1//|-//ietf//dtd html 2.0 level 2//|-//ietf//dtd html 2.0 strict level 1//|-//ietf//dtd html 2.0 strict level 2//|-//ietf//dtd html 2.0 strict//|-//ietf//dtd html 2.0//|-//ietf//dtd html 2.1e//|-//ietf//dtd html 3.0//|-//ietf//dtd html 3.2 final//|-//ietf//dtd html 3.2//|-//ietf//dtd html 3//|-//ietf//dtd html level 0//|-//ietf//dtd html level 1//|-//ietf//dtd html level 2//|-//ietf//dtd html level 3//|-//ietf//dtd html strict level 0//|-//ietf//dtd html strict level 1//|-//ietf//dtd html strict level 2//|-//ietf//dtd html strict level 3//|-//ietf//dtd html strict//|-//ietf//dtd html//|-//metrius//dtd metrius presentational//|-//microsoft//dtd internet explorer 2.0 html strict//|-//microsoft//dtd internet explorer 2.0 html//|-//microsoft//dtd internet explorer 2.0 tables//|-//microsoft//dtd internet explorer 3.0 html strict//|-//microsoft//dtd internet explorer 3.0 html//|-//microsoft//dtd internet explorer 3.0 tables//|-//netscape comm. corp.//dtd html//|-//netscape comm. corp.//dtd strict html//|-//o'reilly and associates//dtd html 2.0//|-//o'reilly and associates//dtd html extended 1.0//|-//o'reilly and associates//dtd html extended relaxed 1.0//|-//sq//dtd html 2.0 hotmetal + extensions//|-//softquad software//dtd hotmetal pro 6.0::19990601::extensions to html 4.0//|-//softquad//dtd hotmetal pro 4.0::19970916::extensions to html 4.0//|-//spyglass//dtd html 2.0 extended//|-//sun microsystems corp.//dtd hotjava html//|-//sun microsystems corp.//dtd hotjava strict html//|-//w3c//dtd html 3 1995-03-24//|-//w3c//dtd html 3.2 draft//|-//w3c//dtd html 3.2 final//|-//w3c//dtd html 3.2//|-//w3c//dtd html 3.2s draft//|-//w3c//dtd html 4.0 frameset//|-//w3c//dtd html 4.0 transitional//|-//w3c//dtd html experimental 19960712//|-//w3c//dtd html experimental 970421//|-//w3c//dtd w3 html//|-//w3o//dtd w3 html 3.0//|-//webtechs//dtd mozilla html 2.0//|-//webtechs//dtd mozilla html//")
+  ;; 1-level token dictionary (`1..21`) for WHATWG quirks-mode DOCTYPE public-ID prefixes (13.2.6.4.1; zero heap alloc).
+  (def- quirk-dict () -> str
+    "-//ietf//dtd html |-//microsoft//dtd internet explorer |-//w3c//dtd html |-//o'reilly and associates//dtd html |-//sun microsystems corp.//dtd hotjava |-//netscape comm. corp.//dtd |-//webtechs//dtd mozilla html|//dtd html | strict level | level | hotmetal pro | + extensions//| html strict//| html//| strict//|2.0 |3.0 |3.2 |2.0//|3.0//|3.2//|extensions|extended|-//")
 
-  ;; True when `s[0..ln)` equals `tbl[off..off+ln)`.
-  (def- pfx-eq? ((s str) (tbl str) (off i64) (k i64) (ln i64)) -> bool
+  ;; Compile-time 1-level dictionary-encoded `|`-delimited quirks-mode DOCTYPE public-ID prefixes (13.2.6.4.1).
+  (defmacro quirk-prefixes-enc ()
+    (let* ((raw "+//silmaril//dtd html pro v0r11 19970101//|-//as//dtd html 3.0 aswedit + extensions//|-//advasoft ltd//dtd html 3.0 aswedit + extensions//|-//ietf//dtd html 2.0 level 1//|-//ietf//dtd html 2.0 level 2//|-//ietf//dtd html 2.0 strict level 1//|-//ietf//dtd html 2.0 strict level 2//|-//ietf//dtd html 2.0 strict//|-//ietf//dtd html 2.0//|-//ietf//dtd html 2.1e//|-//ietf//dtd html 3.0//|-//ietf//dtd html 3.2 final//|-//ietf//dtd html 3.2//|-//ietf//dtd html 3//|-//ietf//dtd html level 0//|-//ietf//dtd html level 1//|-//ietf//dtd html level 2//|-//ietf//dtd html level 3//|-//ietf//dtd html strict level 0//|-//ietf//dtd html strict level 1//|-//ietf//dtd html strict level 2//|-//ietf//dtd html strict level 3//|-//ietf//dtd html strict//|-//ietf//dtd html//|-//metrius//dtd metrius presentational//|-//microsoft//dtd internet explorer 2.0 html strict//|-//microsoft//dtd internet explorer 2.0 html//|-//microsoft//dtd internet explorer 2.0 tables//|-//microsoft//dtd internet explorer 3.0 html strict//|-//microsoft//dtd internet explorer 3.0 html//|-//microsoft//dtd internet explorer 3.0 tables//|-//netscape comm. corp.//dtd html//|-//netscape comm. corp.//dtd strict html//|-//o'reilly and associates//dtd html 2.0//|-//o'reilly and associates//dtd html extended 1.0//|-//o'reilly and associates//dtd html extended relaxed 1.0//|-//sq//dtd html 2.0 hotmetal + extensions//|-//softquad software//dtd hotmetal pro 6.0::19990601::extensions to html 4.0//|-//softquad//dtd hotmetal pro 4.0::19970916::extensions to html 4.0//|-//spyglass//dtd html 2.0 extended//|-//sun microsystems corp.//dtd hotjava html//|-//sun microsystems corp.//dtd hotjava strict html//|-//w3c//dtd html 3 1995-03-24//|-//w3c//dtd html 3.2 draft//|-//w3c//dtd html 3.2 final//|-//w3c//dtd html 3.2//|-//w3c//dtd html 3.2s draft//|-//w3c//dtd html 4.0 frameset//|-//w3c//dtd html 4.0 transitional//|-//w3c//dtd html experimental 19960712//|-//w3c//dtd html experimental 970421//|-//w3c//dtd w3 html//|-//w3o//dtd w3 html 3.0//|-//webtechs//dtd mozilla html 2.0//|-//webtechs//dtd mozilla html//")
+           (ds (quirk-dict)) (dn (len ds))
+           (rep1 (lambda (self src pat code i acc)
+                   (let ((p (string-find src pat i)))
+                     (if (< p 0) (bytes-concat (reverse (cons (sub src i (len src)) acc)))
+                       (self self src pat code (+ p (len pat)) (cons code (cons (sub src i p) acc)))))))
+           (loop (lambda (self src di code)
+                   (if (>= di dn) src
+                     (let* ((sep (bytes-find-byte ds di 124)) (e (if (< sep 0) dn sep))
+                            (pat (sub ds di e)))
+                       (self self (rep1 rep1 src pat (bytes-byte code) 0 nil) (+ e 1) (+ code 1)))))))
+      (loop loop raw 0 1)))
+
+  ;; Packed dictionary-encoded `|`-delimited quirks-mode DOCTYPE public-ID prefixes.
+  (def- quirk-prefixes-s () -> str (quirk-prefixes-enc))
+
+  ;; Return `k`-th `|`-delimited span `(start << 16) | len` in `dict` (`0`-based).
+  (def- dict-span ((dict str) (i i64) (k i64)) -> i64
+    (let* ((p (bytes-find-byte dict i 124)) (e (if (fx< p 0) (len dict) p)))
+      (if (fx<= k 0) (fxor (fxshl i 16) (fx- e i)) (dict-span dict (fx+ e 1) (fx- k 1)))))
+
+  ;; True when `s[si..si+ln)` equals `d[di..di+ln)`.
+  (def- sub-eq? ((s str) (si i64) (d str) (di i64) (k i64) (ln i64)) -> bool
     (cond ((fx>= k ln) t)
-          ((fx= (b-at s k) (b-at tbl (fx+ off k))) (pfx-eq? s tbl off (fx+ k 1) ln))
+          ((fx= (b-at s (fx+ si k)) (b-at d (fx+ di k))) (sub-eq? s si d di (fx+ k 1) ln))
           (t nil)))
+
+  ;; True when `s[si..sn)` starts with the 1-level expanded dictionary string `tbl[off..end)`.
+  (def- pfx-eq? ((s str) (sn i64) (si i64) (tbl str) (off i64) (end i64)) -> bool
+    (if (fx>= off end) t
+      (let ((b (b-at tbl off)))
+        (if (fx>= b 32)
+          (and (fx< si sn) (fx= (b-at s si) b) (pfx-eq? s sn (fx+ si 1) tbl (fx+ off 1) end))
+          (let* ((d (quirk-dict)) (sp (dict-span d 0 (fx- b 1))) (di (fxshr sp 16)) (dl (fxand sp 65535)))
+            (and (fx<= (fx+ si dl) sn) (sub-eq? s si d di 0 dl) (pfx-eq? s sn (fx+ si dl) tbl (fx+ off 1) end)))))))
 
   ;; True when lowercase s starts with any `|`-delimited prefix in `tbl[i..tn)`.
   (def- any-prefix-s? ((s str) (sn i64) (tbl str) (i i64) (tn i64)) -> bool
     (if (fx>= i tn) nil
-      (let* ((p (bytes-find-byte tbl i 124)) (e (if (fx< p 0) tn p)) (ln (fx- e i)))
-        (if (and (fx>= sn ln) (pfx-eq? s tbl i 0 ln)) t (any-prefix-s? s sn tbl (fx+ e 1) tn)))))
+      (let* ((p (bytes-find-byte tbl i 124)) (e (if (fx< p 0) tn p)))
+        (if (pfx-eq? s sn 0 tbl i e) t (any-prefix-s? s sn tbl (fx+ e 1) tn)))))
 
   ;; Lowercases an optional identifier for comparison; nil stays nil.
   (def- lower-opt ((x (? str))) -> (? str)
@@ -560,19 +571,11 @@
          2)
         (t 0))))
 
-  ;; Scalar tail for exact capped `<` (0x3C) counting.
-  (def- count-lt-tail ((s str) (i i64) (n i64) (acc i64) (lim i64)) -> i64
-    (if (or (fx>= i n) (fx>= acc lim)) acc
-      (count-lt-tail s (fx+ i 1) n (if (fx= (b-at s i) 60) (fx+ acc 1) acc) lim)))
-
-  ;; Exact borrow-free 7-byte SWAR `<` (0x3C) counter over s[i..n) capped at lim (memchr skips `<`-free words).
+  ;; Exact capped `<` (0x3C) counter over s[i..n) via bounded SIMD memchr.
   (def- count-lt-swar ((s str) (i i64) (n i64) (acc i64) (lim i64)) -> i64
-    (cond ((fx>= acc lim) lim)
-          ((fx> (fx+ i 7) n) (count-lt-tail s i n acc lim))
-          (t (let* ((x (fxxor (bytes-u56-at s i) 16954728008924220))
-                    (z (fxand (fxxor -1 (fxor (fx- (fxor (fxand x 35887507618889599) 36170086419038336) 282578800148737) x)) 36170086419038336)))
-               (if (fx> z 0) (count-lt-swar s (fx+ i 7) n (fx+ acc (i64-popcnt z)) lim)
-                 (let ((j (bytes-find-byte-in s (fx+ i 7) n 60))) (if (fx< j 0) acc (count-lt-swar s j n acc lim))))))))
+    (if (or (fx>= i n) (fx>= acc lim)) acc
+      (let ((j (bytes-find-byte-in s i n 60)))
+        (if (fx< j 0) acc (count-lt-swar s (fx+ j 1) n (fx+ acc 1) lim)))))
 
   ;; 8-window `<` density sampler (8 x 128 B = 1 KiB) for arena sizing on inputs > 16 KiB.
   (def- sample-lt-8 ((s str) (n i64) (k i64) (tot i64)) -> i64

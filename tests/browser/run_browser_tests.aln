@@ -553,8 +553,8 @@
        "a(nonCust(wb).equals(nonCust(sb)),\"ab_web.wasm vs ab_web.sym.wasm non-custom section byte parity failed\");"
        "const parseMods=(buf)=>{let p=8,mods=new Set(),fns=new Set(),vsFns=[],bodyLens=[],nCnt=0;const u=()=>{let r=0,s=0;while(true){const b=buf[p++];r|=(b&127)<<s;if(!(b&128))return r;s+=7;}};while(p<buf.length){const id=buf[p++],l=u(),end=p+l;if(id===10){const c=u();for(let i=0;i<c;i++){const bl=u();bodyLens.push(bl);p+=bl;}}else if(id===0){const nl=u(),sn=buf.subarray(p,p+nl).toString(\"utf8\");p+=nl;if(sn===\"name\"){while(p<end){const sid=buf[p++],sl=u(),send=p+sl;if(sid===1){const c=u();for(let i=0;i<c;i++){const fidx=u(),fl=u(),fn=buf.subarray(p,p+fl).toString(\"utf8\");p+=fl;nCnt++;fns.add(fn);const si=fn.indexOf(\"/\");if(si>0){const md=fn.slice(0,si);mods.add(md);if(md===\"browser.verify_sec\")vsFns.push([fidx,fn.slice(si+1)]);}}}p=send;}}}p=end;}return{mods,fns,vsFns,bodyLens,nCnt};};"
        "const pm=parseMods(sb);a(pm.nCnt>1000,\"sym.wasm name section missing functions: \"+pm.nCnt);"
-       "const banned52=[\"png\",\"png_enc\",\"png_filter\",\"png_unfilter\",\"png_zlib\",\"deflate\",\"image\",\"image_codec\",\"image_ops\",\"raster\",\"raster_stroke\",\"unicode\",\"unicode_norm\",\"unicode_data_norm\",\"unicode_case\",\"unicode_data_case\",\"unicode_seg\",\"unicode_data_seg\",\"browser.paint\",\"browser.paint_fx\",\"browser.layout\",\"browser.aml_vm\",\"browser.aml_ast\",\"browser.js_vm\",\"browser.aml_style\",\"browser.legacy_html\",\"browser.css_parse\",\"css_selector\",\"css_selector_parse\",\"browser.web_media_scan\",\"browser.web_media_core\",\"json\",\"browser.js_dom_v16\",\"browser.js_dom_v18\",\"browser.js_es6_desugar\",\"browser.js_sched_v18\",\"browser.web_canvas2d\",\"browser.web_native_v17\",\"browser.webauthn_v18\",\"browser.os_browser_v18\",\"browser.net_ws_sse\",\"browser.verify_sec_v18\",\"os_vault_browser\",\"os_vault_browser_v17\",\"os_vault_hw_uv\",\"os_vault_store\",\"os_vault_lease\",\"os_vault_broker\",\"crypto\",\"gif_decode\",\"webp\",\"webp_vp8_decode\"];"
-       "for(const m of banned52){a(!pm.mods.has(m),\"BANNED cold module linked in name section: \"+m);}"
+       "const banned54=[\"png\",\"png_enc\",\"png_filter\",\"png_unfilter\",\"png_zlib\",\"deflate\",\"image\",\"image_codec\",\"image_ops\",\"raster\",\"raster_stroke\",\"unicode\",\"unicode_norm\",\"unicode_data_norm\",\"unicode_case\",\"unicode_data_case\",\"unicode_seg\",\"unicode_data_seg\",\"browser.paint\",\"browser.paint_fx\",\"browser.layout\",\"browser.aml_vm\",\"browser.aml_ast\",\"browser.js_vm\",\"browser.aml_style\",\"browser.legacy_html\",\"browser.css_parse\",\"css_selector\",\"css_selector_parse\",\"text.css_selector\",\"text.css_selector_parse\",\"browser.web_media_scan\",\"browser.web_media_core\",\"json\",\"browser.js_dom_v16\",\"browser.js_dom_v18\",\"browser.js_es6_desugar\",\"browser.js_sched_v18\",\"browser.web_canvas2d\",\"browser.web_native_v17\",\"browser.webauthn_v18\",\"browser.os_browser_v18\",\"browser.net_ws_sse\",\"browser.verify_sec_v18\",\"os.vault_browser\",\"os.vault_browser_v17\",\"os.vault_hw_uv\",\"os.vault_store\",\"os.vault_lease\",\"os.vault_broker\",\"crypto\",\"gif_decode\",\"webp\",\"webp_vp8_decode\"];"
+       "for(const m of banned54){a(!pm.mods.has(m),\"BANNED cold module linked in name section: \"+m);}"
        "const vsAllow=new Set([\"scheme-aml\",\"scheme-data-img\",\"scheme-http\",\"scheme-https\",\"scheme-unknown\",\"sec-css-gradient-ok\",\"sec-css-sel-pseudo-ok\",\"sec-css-shadow-ok\",\"sec-find-budget-ok\",\"sec-form-input-iso-v17-ok\",\"sec-form-url-ok\",\"sec-hidpi-strip-r0\",\"sec-img-dim-clamp\",\"sec-live-v16-fx-budget-v17-ok\",\"sec-media-scroll-ok\",\"sec-strip-scroll-bounds-ok\",\"sec-subresource-css-ok\",\"sec-subresource-img-ok\",\"sec-transform-sticky-ok\",\"sec-wasm-viewport-dim-clamp\",\"sec-zindex-stack-ok\"]);"
        "let vsBytes=0;for(const [fi,nm] of pm.vsFns){a(vsAllow.has(nm),\"BANNED non-cold verify_sec kernel linked in cold Wasm32: browser.verify_sec/\"+nm);vsBytes+=pm.bodyLens[fi]||0;}"
        "a(pm.vsFns.length<=21&&vsBytes<=4096,\"cold verify_sec count/code bytes exceeded budget: \"+pm.vsFns.length+\" / \"+vsBytes);"
@@ -605,6 +605,13 @@
        "const lj=JSON.parse(TD.decode(new Uint8Array(je.memory.buffer,jout,ln)));a.strictEqual(lj.value,\"undefined|undefined\",\"guest JS must never see host-only image/canvas buffers\");"
        "const cssUrlBig=alloc(we,\"<!doctype html><html><head><style>a{background:\"+\"a \".repeat(5000)+\"url(https://v17.example/x.png);}</style></head><body>ok</body></html>\");"
        "a.strictEqual(Number(we.browser_render_web_rgba(...u,...cssUrlBig,320n,180n,16n,0n,0n,fb,BigInt(320*180*4))),320*180*4,\"cold ab_web.wasm css_core extract-all-urls must stay O(1)-stack under --wasm-no-tail-call\");"
+       "a.strictEqual(Number(we.browser_web_clear_subresources()),0);"
+       "const iu=alloc(we,\"https://iso.example/\"),ih=alloc(we,\"<!doctype html><body style=\\\"margin:0\\\"><div style=\\\"width:100px;height:100px\\\"></div></body>\");"
+       "a.strictEqual(Number(we.browser_render_web_rgba(...iu,...ih,320n,180n,16n,0n,0n,fb,BigInt(320*180*4))),320*180*4);"
+       "const ic1u=alloc(we,\"https://iso.example/a.css\"),ic1b=alloc(we,\"p{color:rgb(}\"),ic2u=alloc(we,\"https://iso.example/b.css\"),ic2b=alloc(we,\"div{background:#00ff00}\");"
+       "a.strictEqual(Number(we.browser_web_add_css(...ic1u,...ic1b)),0);a.strictEqual(Number(we.browser_web_add_css(...ic2u,...ic2b)),0);"
+       "a.strictEqual(Number(we.browser_web_scroll_rgba(0n,320n,180n,16n,fb,BigInt(320*180*4))),320*180*4);"
+       "const ip0=new Uint8Array(we.memory.buffer,fb+(10*320+10)*4,4);a(ip0[0]===0&&ip0[1]===255&&ip0[2]===0,\"external multi-sheet isolation: green div must paint after unclosed sheet 1\");"
        "const jsCmtBig=alloc(je,\"//c\\n\".repeat(6000)+\"var _r493=42; _r493;\");"
        "const jcn=Number(je.browser_js_realm_exec_v15(...jsCmtBig,jout,8192n));"
        "const jcj=JSON.parse(TD.decode(new Uint8Array(je.memory.buffer,jout,jcn)));a.strictEqual(jcj.ok,true,\"ab_js.wasm js_compile_emit skip-ws must stay O(1)-stack under --wasm-no-tail-call\");"
@@ -709,6 +716,10 @@
                     (run-bin-zero (cat tmp "/treg") "--call main") " && "
                     "./build/alien --lib-dir lib -O1 --check-contracts --file tests/browser/test_browser_regress.aln --bin " tmp "/treg_c && "
                     (run-bin-zero (cat tmp "/treg_c") "--call main") " && "
+                    "./build/alien --lib-dir lib -O2 --file tests/browser/test_browser_touch_bridge.aln --bin " tmp "/ttb && "
+                    (run-bin-zero (cat tmp "/ttb") "--call main") " && printf '%s\\n' \"$out\" | grep -qF 'ALL_TESTS_PASSED' && "
+                    "./build/alien --lib-dir lib -O1 --check-contracts --file tests/browser/test_browser_touch_bridge.aln --bin " tmp "/ttb_c && "
+                    (run-bin-zero (cat tmp "/ttb_c") "--call main") " && printf '%s\\n' \"$out\" | grep -qF 'ALL_TESTS_PASSED' && "
                     "./build/alien --lib-dir lib -O2 --file tests/browser/test_browser_r106.aln --bin " tmp "/tr106 && "
                     (run-bin-zero (cat tmp "/tr106") "--call main") " && "
                     "./build/alien --lib-dir lib -O2 --strict-types --file "
@@ -787,7 +798,7 @@
                   (gate21-v16-live-e2e-cmd tmp))
                 (progn (print "[SKIP] 21. V16 Live Wasm32 E2E (node not on PATH)\n") (cons 0 1))))
          (r21 (if (has-bin? "node")
-                (run-cmd "22. AlienBrowser V18 Diet Wave 8 (<440 KiB gz9, <=483,488 B GNU gz9 & <=484,921 B Node gz9, 0/52 banned cold modules + <=21 leaf verify_sec (<=4 KiB) + 0 poly rt fns + sym parity, 0 imports) + Live Dev-Px Scroll/Click/Hover/Close-Ingress & Canvas 2D E2E"
+                (run-cmd "22. AlienBrowser V18 Diet Wave 8 (<440 KiB gz9, <=483,488 B GNU gz9 & <=484,921 B Node gz9, 0/54 banned cold modules + <=21 leaf verify_sec (<=4 KiB) + 0 poly rt fns + sym parity, 0 imports) + Live Dev-Px Scroll/Click/Hover/Close-Ingress & Canvas 2D E2E"
                   (gate22-v17-live-e2e-cmd tmp))
                 (progn (print "[SKIP] 22. V17/V18 Live Wasm32 E2E (node not on PATH)\n") (cons 0 1))))
          (r22 (if (has-bin? "node")
@@ -799,10 +810,10 @@
          (r24 (run-cmd "25. Industry-Standard Spec Conformance & Monotonic Layout Ratchet (69 Official WPT CSS Reftests across 14 suites + 24 html5lib-tests + Acid2 smoke + 191 Layout-Tree Box-Dump Snapshots & Invariants, -O2 + -O1 --check-contracts)"
                 (cat "./build/alien --lib-dir lib -O2 --file tests/browser/test_browser_wpt_reftests.aln --bin " tmp "/twpt && "
                      (run-bin-zero (cat tmp "/twpt") "--call main")
-                     " && printf '%s\\n' \"$out\" | grep -qF '354/354 WPT/html5lib/Acid2/layout-snapshot checks PASSED' && "
+                     " && printf '%s\\n' \"$out\" | grep -qF '461/461 WPT/html5lib/Acid2/layout-snapshot checks PASSED' && "
                      "./build/alien --lib-dir lib -O1 --check-contracts --file tests/browser/test_browser_wpt_reftests.aln --bin " tmp "/twpt_c && "
                      (run-bin-zero (cat tmp "/twpt_c") "--call main")
-                     " && printf '%s\\n' \"$out\" | grep -qF '354/354 WPT/html5lib/Acid2/layout-snapshot checks PASSED'"))))
+                     " && printf '%s\\n' \"$out\" | grep -qF '461/461 WPT/html5lib/Acid2/layout-snapshot checks PASSED'"))))
     (add-res r0 (add-res r1 (add-res r2 (add-res r3 (add-res r4 (add-res r5 (add-res r6 (add-res r7
       (add-res r8 (add-res r9 (add-res r10 (add-res r11 (add-res r12 (add-res r13 (add-res r14 (add-res r15
         (add-res r16 (add-res r17 (add-res r18 (add-res r19 (add-res r20 (add-res r21 (add-res r22 (add-res r23 r24))))))))))))))))))))))))))

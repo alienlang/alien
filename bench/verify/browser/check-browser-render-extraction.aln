@@ -195,11 +195,11 @@
 ;; Together with the 21 direct mirrors, this covers 42/42 exported kernels with zero unpinned exports.
 (def- rm-compound-pins () -> (list (list str))
   (list
-    (list "pn17-pos" "(((pn i64)) -> i64 (fxand pn 4095))")
-    (list "pn17-ovf" "(((pn i64)) -> i64 (fxand (fxshr pn 12) 1))")
-    (list "pn17-neg" "(((pn i64)) -> i64 (fxand (fxshr pn 13) 1))")
-    (list "pn17-fv" "(((pn i64)) -> i64 (fxand (fxshr pn 14) 16383))")
-    (list "pn17-iv" "(((pn i64)) -> i64 (fxshr pn 28))")
+    (list "pn17-pos" "(((pn i64)) -> i64 (fxand pn 1023))")
+    (list "pn17-ovf" "(((pn i64)) -> i64 (fxand (fxshr pn 10) 1))")
+    (list "pn17-neg" "(((pn i64)) -> i64 (fxand (fxshr pn 11) 1))")
+    (list "pn17-fv" "(((pn i64)) -> i64 (fxand (fxshr pn 12) 131071))")
+    (list "pn17-iv" "(((pn i64)) -> i64 (fxshr pn 29))")
     (list "num-ovf-next"
       "(((iv i64) (d i64) (ovf bool)) -> bool (cond (ovf t) ((fx> iv 100000000) t) ((fx= iv 100000000) (fx> d 0)) (t nil)))")
     (list "num-iv-next"
@@ -248,21 +248,21 @@
            "(scan-num-go s (fx+ i 1) n (if novf 1000000000 (fx+ (fx* iv 10) d)) 0 -1 novf (fx+ cnt 1) neg)) "
            "(scan-num-go s (fx+ i 1) n iv (if (fx> sc 0) (fx+ fv (fx* d sc)) fv) "
            "(if (fx> sc 0) (lim/lim-fxd sc 10) 0) ovf (fx+ cnt 1) neg)))) "
-           "((and (fx< sc 0) (fx< i n) (fx= (lim/lim-b-at s i) 46)) (scan-num-go s (fx+ i 1) n iv 0 1000 ovf 0 neg)) "
+           "((and (fx< sc 0) (fx< i n) (fx= (lim/lim-b-at s i) 46)) (scan-num-go s (fx+ i 1) n iv 0 10000 ovf 0 neg)) "
            "((fx= cnt 0) -1) (t (pk-pn iv fv neg ovf i))))"))
     (list "lib/browser/web_v17.aln" "scale-num-expr"
       (cat "(((pn i64) (num i64) (den i64) (dim i64) (plain? bool) (min-px i64) (max-px i64) (u1 i64)) -> i64 "
            "(let ((sf (if (and plain? (fx>= min-px -65536) (fx<= max-px 65536) (fx<= min-px max-px)) "
-           "(pk-pe (fx* (if (fx> (fxand pn 8192) 0) min-px max-px) 65536) dim 0 u1) -1))) "
-           "(cond ((fx< num 0) -1) ((fx= num 0) (pk-pe 0 dim 0 u1)) ((fx> (fxand pn 4096) 0) sf) "
-           "(t (let* ((iv (fxshr pn 28)) (fv (fxand (fxshr pn 14) 16383)) (bound (dim-bnd dim)) "
+           "(pk-pe (fx* (if (fx> (fxand pn 2048) 0) min-px max-px) 65536) dim 0 u1) -1))) "
+           "(cond ((fx< num 0) -1) ((fx= num 0) (pk-pe 0 dim 0 u1)) ((fx> (fxand pn 1024) 0) sf) "
+           "(t (let* ((iv (fxshr pn 29)) (fv (fxand (fxshr pn 12) 131071)) (bound (dim-bnd dim)) "
            "(lim-iv-num (fx+ (fx* (lim/lim-fxd bound 65536) den) den))) "
            "(if (and (fx> iv 0) (fx> num (lim/lim-fxd lim-iv-num iv))) sf "
            "(let* ((prod-i (fx* iv num)) (qi (lim/lim-fxd prod-i den)) (ri (lim/lim-fxmod prod-i den)) "
-           "(rem-q16 (lim/lim-fxd (fx* (fx+ (fx* ri 10000) (fx* fv num)) 65536) (fx* den 10000))) "
+           "(rem-q16 (lim/lim-fxd (fx+ (fx* (fx+ (fx* ri 100000) (fx* fv num)) 65536) (fx* den 50000)) (fx* den 100000))) "
            "(mag (fx+ (fx* qi 65536) rem-q16))) "
            "(if (or (fx< mag 0) (fx> mag bound)) sf "
-           "(pk-pe (if (fx> (fxand pn 8192) 0) (fx- 0 mag) mag) dim 0 u1)))))))))"))
+           "(pk-pe (if (fx> (fxand pn 2048) 0) (fx- 0 mag) mag) dim 0 u1)))))))))"))
     (list "lib/browser/web_grid_table.aln" "clamp-content-w"
       (cat "(((st ws/Sty) (cap i64) (padh i64) (w i64)) -> i64 "
            "(if (not (ws/sty-has-box st)) w (let ((bb (bb? st))) "

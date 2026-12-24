@@ -6,16 +6,17 @@
   (import common_util :as _cu)
   (import browser.limits :as lim)
   (import browser.web_v17 :as w17)
-  (export css-color4-rgba c4-tab-k c4-unit-kind c4-mq-len-cmp c4-mq-ratio-cmp c4-exact-zero? c4-unit-start c4-parse-milli c4-parse-micro c4-progress-pct C4-INT-NONE c4-eval-css-int c4-angle-udeg c4-media-any)
-
-  ;; True when every byte in `s[i..n)` is ASCII lowercase `a..z`.
-  (def- all-alpha-lower? ((s str) (i i64) (n i64)) -> bool
-    (cond ((fx>= i n) t) ((and (fx>= (lim/lim-b-at s i) 97) (fx<= (lim/lim-b-at s i) 122)) (all-alpha-lower? s (fx+ i 1) n)) (t nil)))
-
+  (export css-color4-rgba c4-color-rgba c4-color-ext-rgba c4-rgb-rgba c4-hsl-rgba c4-rgb->hsl c4-value-tokens c4-hex-val c4-find-top-ch c4-tab-k c4-unit-kind c4-mq-len-cmp c4-mq-ratio-cmp c4-exact-zero? c4-unit-start c4-parse-milli c4-parse-micro c4-progress-pct C4-INT-NONE c4-eval-css-int c4-angle-udeg c4-media-any c4-contrast-color c4-bstyle-code c4-bwidth-kw c4-bside-info c4-ori-kw c4-split-top-cm c4-tr-arg-ok? c4-tr-fn-fk MqRat mqrat-hdr c4-angle-acc c4-rat-udeg c4-sup-fn-eval c4-sup-split-op c4-sup-trim c4-sup-mp-max c4-sup-val-ok?)
+  ;; Out-of-line list head/tail and pair accessors (deduplicates Wasm32 `-O1` inline pair guards).
+  ;; True when every byte in `s[i..n)` is ASCII lowercase `a..z` (`id?=t`: also `0..9`, `-`, `_`).
+  (def- all-alpha-lower? ((s str) (i i64) (n i64) (id? bool)) -> bool
+    (if (fx>= i n) t
+      (let ((b (lim/lim-b-at s i)))
+        (if (or (and (fx>= b 97) (fx<= b 122)) (and id? (or (and (fx>= b 48) (fx<= b 57)) (fx= b 45) (fx= b 95))))
+          (all-alpha-lower? s (fx+ i 1) n id?) nil))))
   ;; Decode `k` base-64-offset chars from `s[i..)` into an `i64`.
   (def- b64n ((s str) (i i64) (k i64) (acc i64)) -> i64
     (if (fx<= k 0) acc (let ((c (lim/lim-b-at s i))) (b64n s (fx+ i 1) (fx- k 1) (fxor (fxshl acc 6) (fx- c (if (fx> c 92) 49 48)))))))
-
   ;; Search alias-grouped named-color table `tab` for exact `|key` followed by `|` or `~`, returning index of `~` + 1 or `-1`.
   (def- find-named-go ((tab str) (pat str) (pn i64) (pos i64)) -> i64
     (let ((p (string-find tab pat pos)))
@@ -24,7 +25,6 @@
           (if (or (fx= nb 124) (fx= nb 126))
             (fx+ (bytes-find-byte tab (fx+ p pn) 126) 1)
             (find-named-go tab pat pn (fx+ p 1)))))))
-
   ;; Compress lowercase color key `k` using `|`-delimited dictionary `d[i..n)` (`code` = `'A'..`).
   (def- enc-cname ((k str) (d str) (i i64) (n i64) (code i64)) -> str
     (if (fx>= i n) k
@@ -32,30 +32,17 @@
              (tok (sub d i e)) (p (string-find k tok 0)))
         (if (fx< p 0) (enc-cname k d (fx+ e 1) n (fx+ code 1))
           (enc-cname (cat (cat (sub k 0 p) (bytes-byte code)) (sub k (fx+ p (len tok)) (len k))) d i n code)))))
-
-  ;; Lookup ASCII-lowercase named/system CSS Color 4 color (folding `grey` -> `gray`), returning `0xRRGGBBFF` or `-1`.
-  (def- find-named ((key str) (kn i64)) -> i64
-    (let* ((gp (string-find key "grey" 0))
-           (k0 (if (fx< gp 0) key (cat (cat (sub key 0 gp) "gray") (sub key (fx+ gp 4) kn))))
-           (d "light|green|blue|dark|text|medium|active|goldenrod|turquoise|in|gray|te|button|threed|violet|yellow|or|caption|hi|shadow|al|an|brown|la|er|purple")
-           (k1 (enc-cname k0 d 0 (len d) 65))
-           (tab "|accentcolQ|SghA|selecLdiLm~07SG|accentcolQE|GR|appwQkspace|background|cVvas|field|SghAE|JGR|Jfobackground|menu|scrollbar|selecLdiLmE|wSL|wJdow~pppp|GbQdY|MbQdY|JGbQdY|NDT|NSghA|NAT|NT|wJdowframe~MWIg|GE|red~pa00|UiceC~m?Sp|VtiquewSL~o_`G|aqua|cyV~0?pp|aquamarJe~OppD|azure~m?pp|beige~nOGL|bisque~poC4|bXck|ME|cVvasE|RE|fieldE|JfoE|markE|menuE|wJdowE~0000|blVchedUmond~po`=|C~003p|CO~RR`R|W~YBXZ|burlywood~h[R7|Mface|MSghA|MT|Nface~m?3a|cadetC~GjkP|chartreuse~Opm0|chocoXL~eVTN|cQU~phn@|cQnflowYC~I9G^|cQnsilk~ppSL|crimson~h1@m|DC~002;|DcyV~08_;|DH~_8H;|DK~ZJVY|DB~06@0|Dkhaki~`KM[|Dmagenta~Ra2;|DoliveB~EF]`|DQVge~pia0|DQcSd~VC;<|Dred~Ra00|DsUmon~kIIk|DseaB~Slc?|DsXLC~B3g;|DsXLK~;en?|DI~0<lA|DO~U03C|deeppJk~pbBC|deepskyC~0;pp|dimK~JFUY|dodgYC~7Y3p|firebrick~]R8R|flQUwSL~pp[a|fQestB~8X]R|fuchsia|magenta~pa3p|gaJsbQo~h=dL|ghostwSL~o?Sp|gold~pnL0|H~gZDP|K~P820|KE|JGRE~KFf^|B~0800|BP~[Om`|honeydew~m?pa|hotpJk~pgVe|JdiVred~dEbL|Jdigo~Ba22|ivQy~pppa|khaki~m>J<|XvendY~j_Kk|XvendYblush~pp3f|XwnB~O?a0|lemoncSffon~pp[=|AC~[MSV|AcQU~m820|AcyV~i?pp|AHP~o`[B|AK~en?C|AB~T>k@|ApJk~plK1|AsUmon~pk1k|AseaB~8;:Z|AskyC~Qmlk|AsXLK~MiRI|AsLelC~]<CN|AP~pppP|lime~0?m0|limeB~<]ec|lJen~o`3V|lJkE~003_|mark|P~ppm0|maroon~P000|FaquamarJe~I]gZ|FC~003=|FQcSd~_UGC|FZ~Th3K|FseaB~?;=b|FsXLC~NgS_|FsprJgB~0?ZJ|FI~B=7<|FOred~bbF5|midnightC~6AUa|mJtcream~nOpk|mistyrose~poCQ|moccasJ~poBf|navajowSL~pnk^|navy~0020|oldXce~pOGV|olive~P800|olivedrab~JiiS|QVge~pkD0|QVgYed~peD0|QcSd~gW3F|pUeH~l_RZ|pUeB~V?_H|pUeI~[ol_|pUeOred~gh2C|papayawSp~popE|peachpuff~pnZj|pYu~dHDp|pJk~pm3;|plum~hJ3M|powdYC~]>3V|Z~P020|rebeccaZ~IS>I|rosyW~`8o?|royUC~@FWQ|saddleW~ReDC|sUmon~oX1c|sVdyW~n:AP|seaB~;X^G|seashell~ppG_|sienna~X58^|silvY~a<30|skyC~Qml[|sXLC~JU[=|sXLK~L82@|snow~pp[k|sprJgB~0?np|sLelC~AX:e|tV~e[B<|LU~0820|tSstle~g;pH|tomato~pg=7|I~@>3@|O~lX;_|visiLdE~EAZ;|wheat~nMkd|wSLsmoke~nOGf|PB~V]ec|")
-           (vo (find-named-go tab (cat "|" k1) (fx+ (len k1) 1) 0)))
-      (if (fx< vo 0) -1 (fxor (fxshl (b64n tab vo 4 0) 8) 255))))
-
   ;; Parse unsigned exponent integer saturated at `10^12`, returning packed `(acc << 19) | end`.
   (def- p-exp-int ((s str) (i i64) (n i64) (acc i64)) -> i64
     (if (and (fx< i n) (_cu/digit? (lim/lim-b-at s i)))
       (p-exp-int s (fx+ i 1) n (if (fx>= acc 100000000000) 1000000000000 (fx+ (fx* acc 10) (fx- (lim/lim-b-at s i) 48))))
       (fxor (fxshl acc 19) i)))
-
   ;; Parse `[eE][+-]?<digits>` at `s[i..n)`, returning packed `((ex + 10^12) << 19) | end`, or `-1` when absent/invalid.
   (def- parse-exp-at ((s str) (i i64) (n i64)) -> i64
     (if (or (fx>= i n) (not (or (fx= (lim/lim-b-at s i) 101) (fx= (lim/lim-b-at s i) 69)))) -1
       (let* ((e0 (fx+ i 1)) (eb (if (fx< e0 n) (lim/lim-b-at s e0) 0)) (en (fx= eb 45))
              (es (if (or en (fx= eb 43)) (fx+ e0 1) e0)) (r (p-exp-int s es n 0)) (ee (fxand r 524287)) (ev (fxshr r 19)))
         (if (fx<= ee es) -1 (fxor (fxshl (fx+ (if en (fx- 0 ev) ev) 1000000000000) 19) ee)))))
-
   ;; Unified decimal mantissa scanner over `s[i..n)` returning packed `((dot + 1) << 19) | me`, or `-1` when invalid.
   (def- dec-scan ((s str) (i i64) (n i64) (dot i64) (digs i64) (adigs i64) (td? bool)) -> i64
     (cond
@@ -68,7 +55,6 @@
       ((and (fx> digs 0) (or (fx< dot 0) (fx> adigs 0) td?))
        (fxor (fxshl (fx+ dot 1) 19) n))
       (t -1)))
-
   ;; Scale positive mantissa `v` by `10^e`, saturating at `10^14` (`m <= 0`) or reducing modulo `m` (`m > 0`).
   (def- scale-micro-g ((v i64) (e i64) (m i64)) -> i64
     (cond
@@ -82,7 +68,6 @@
          (t (scale-micro-g (fx* v 10) (fx- e 1) 0))))
       ((fx< e -16) 0)
       (t (scale-micro-g (lim/lim-fxd v 10) (fx+ e 1) m))))
-
   ;; Read up to 14 significant digits from validated mantissa `s[i..me)` and scale by `10^(ex+6)` modulo `m`.
   (def- read-micro-g ((s str) (i i64) (me i64) (dot i64) (mant i64) (sig i64) (sh i64) (ex i64) (m i64)) -> i64
     (if (fx>= i me) (scale-micro-g mant (fx+ (fx+ sh ex) 6) m)
@@ -91,69 +76,48 @@
           (let* ((d (fx- b 48)) (fr? (and (fx>= dot 0) (fx> i dot))) (z? (and (fx= mant 0) (fx= d 0))) (add? (and (not z?) (fx< sig 14))))
             (read-micro-g s (fx+ i 1) me dot (if add? (fx+ (fx* mant 10) d) mant) (if add? (fx+ sig 1) sig)
               (cond ((or z? add?) (if fr? (fx- sh 1) sh)) (fr? sh) (t (fx+ sh 1))) ex m))))))
-
-  ;; Parse CSS decimal prefix in `s[0..n)` modulo `m` (`0` = saturate), returning `(val . end-idx)`.
-  (def- parse-dec-m ((s str) (n i64) (m i64)) -> (pair i64 i64)
-    (if (fx<= n 0) (cons 0 0)
+  ;; Parse CSS decimal prefix in `s[0..n)` modulo `m` (`0` = saturate), returning `(values val end-idx)`.
+  (def- parse-dec-m ((s str) (n i64) (m i64)) -> (values i64 i64)
+    (if (fx<= n 0) (values 0 0)
       (let* ((b0 (lim/lim-b-at s 0)) (neg (fx= b0 45)) (st (if (or neg (fx= b0 43)) 1 0)) (ds (dec-scan s st n -1 0 0 nil)))
-        (if (fx< ds 0) (cons 0 0)
+        (if (fx< ds 0) (values 0 0)
           (let* ((dot (fx- (fxshr ds 19) 1)) (me (fxand ds 524287)) (er (parse-exp-at s me n))
                  (ex (if (fx>= er 0) (fx- (fxshr er 19) 1000000000000) 0)) (end (if (fx>= er 0) (fxand er 524287) me))
                  (v1 (read-micro-g s st me dot 0 0 0 ex m)))
-            (cons (if neg (fx- 0 v1) v1) end))))))
-
+            (values (if neg (fx- 0 v1) v1) end))))))
   ;; Parse CSS decimal prefix into `(micro . end-idx)` (`1.5` -> `1500000`, `end-idx = 0` when invalid).
-  (def c4-parse-micro ((s str)) -> (pair i64 i64) (parse-dec-m s (len s) 0))
-
+  (def c4-parse-micro ((s str)) -> (pair i64 i64) (bind (v e) (parse-dec-m s (len s) 0) (cons v e)))
   ;; Overflow-safe `(v * mul) / den`.
   (def- mul-div-safe ((v i64) (mul i64) (den i64)) -> i64
     (fx+ (fx* (lim/lim-fxd v den) mul) (lim/lim-fxd (fx* (lim/lim-fxmod v den) mul) den)))
-
   ;; Fixed-point multiply `(a * b) / 1000000`.
   (def- mmul ((a i64) (b i64)) -> i64 (lim/lim-fxd (fx* a b) 1000000))
-
   ;; Parse channel value clamped to `[-1e11, 1e11]`, returning `-200000000000` on invalid syntax.
   (def- parse-comp ((tok str) (pct-ref i64) (num-scale i64)) -> i64
     (if (lim/lim-se? tok "none") 0
-      (let* ((n (len tok)) (pr (c4-parse-micro tok)) (v (car pr)) (e (cdr pr)))
-        (cond ((fx= e 0) -200000000000)
-              ((and (fx= (fx+ e 1) n) (fx= (lim/lim-b-at tok e) 37)) (_cu/clampi (mul-div-safe v pct-ref 100000000) -100000000000 100000000000))
-              ((and (fx> num-scale 0) (fx= e n))
-               (_cu/clampi (if (fx= num-scale 1000000) v (mul-div-safe v num-scale 1000000)) -100000000000 100000000000))
-              (t -200000000000)))))
-
+      (let ((n (len tok)))
+        (bind (v e) (parse-dec-m tok n 0)
+          (cond ((fx= e 0) -200000000000)
+                ((and (fx= (fx+ e 1) n) (fx= (lim/lim-b-at tok e) 37)) (_cu/clampi (mul-div-safe v pct-ref 100000000) -100000000000 100000000000))
+                ((and (fx> num-scale 0) (fx= e n))
+                 (_cu/clampi (if (fx= num-scale 1000000) v (mul-div-safe v num-scale 1000000)) -100000000000 100000000000))
+                (t -200000000000))))))
   ;; Classify lowercase CSS length/angle/percentage unit: `1`=length, `2`=angle, `4`=`%`, `5`=`q`, `0`=other.
   (def c4-unit-kind ((u str)) -> i64
     (c4-tab-k "|%=4|px=1|em=1|rem=1|vw=1|vh=1|vmin=1|vmax=1|ch=1|ex=1|cm=1|mm=1|in=1|pt=1|pc=1|q=5|deg=2|rad=2|grad=2|turn=2|" u 0))
-
   ;; Exact `|key=digit|` table lookup returning ASCII digit value (`'0'`->0, ...), or `d` when absent.
   (def c4-tab-k ((tbl str) (k str) (d i64)) -> i64
     (if (or (fx= (len k) 0) (fx>= (bytes-find-byte k 0 124) 0) (fx>= (bytes-find-byte k 0 61) 0)) d
       (let ((p (string-find tbl (cat (cat "|" k) "=") 0))) (if (fx< p 0) d (fx- (lim/lim-b-at tbl (fx+ (fx+ p (len k)) 2)) 48)))))
-
-  ;; Parse angle token (`deg`, `grad`, `rad`, `turn`, bare degrees, or `none`) into `[0, 359999999]` micro-degrees, or `-200000000000`.
+  ;; Parse angle token (`deg`, `grad`, `rad`, `turn`, bare degrees, `calc`/`min`/`max`/`clamp`, or `none`) into `[0, 359999999]` micro-degrees, or `-200000000000`.
   (def c4-angle-udeg ((tok str)) -> i64
-    (if (lim/lim-se? tok "none") 0
-      (let* ((n (len tok)) (u0 (c4-unit-start tok n nil))
-             (k (if (fx= u0 n) 0 (c4-tab-k "|deg=0|turn=1|grad=2|rad=3|" (sub tok u0 n) -1))))
-        (if (or (fx<= u0 0) (fx< k 0)) -200000000000
-          (let* ((c360 360000000)
-                 (m (cond ((fx= k 0) c360) ((fx= k 1) 1000000) ((fx= k 2) 400000000) (t 6283185307)))
-                 (mu (cond ((fx= k 0) 1) ((fx= k 1) 360) ((fx= k 2) 9) (t 57295780)))
-                 (dv (cond ((fx= k 2) 10) ((fx= k 3) 1000000) (t 1)))
-                 (pr (parse-dec-m tok u0 m)))
-            (if (not (fx= (cdr pr) u0)) -200000000000
-              (let ((d0 (lim/lim-fxmod (mul-div-safe (car pr) mu dv) c360)))
-                (if (fx< d0 0) (fx+ d0 c360) d0))))))))
-
+    (if (lim/lim-se? tok "none") 0 (c4-rat-udeg (c4-angle-acc nil tok))))
   ;; --- Compact zero-LUT IEEE-754 f64 math (`ln`, `exp`, `pow`, `sin`) for CSS Color 4 transfer curves ---
-
   ;; Scale `x` by `2^k` cleanly across full IEEE-754 binary64 exponent range (call with `b = 2.0`).
   (def- prog-ldexp ((x f64) (k i64) (b f64)) -> f64
     (cond ((fx< k 0) (prog-ldexp x (fx- 0 k) 0.5))
           ((fx= k 0) x)
           (t (prog-ldexp (if (fx= (fxand k 1) 1) (f64* x b) x) (fxshr k 1) (f64* b b)))))
-
   ;; Sum Taylor/power series (`mode 0`: `ln`, `mode 1`: `exp`, `mode 2`: `sin`) with zero polynomial LUT constants.
   (def- f64-ser ((x f64) (t0 f64) (k i64) (lim i64) (m i64) (acc f64)) -> f64
     (if (fx>= k lim) acc
@@ -162,20 +126,17 @@
                        (t (f64/ (f64* t0 x) (f64 (fx* (fx* 2 k) (fx+ (fx* 2 k) 1)))))))
              (add (if (fx= m 0) (f64/ nt (f64 (fx+ (fx* 2 k) 1))) nt)))
         (f64-ser x nt (fx+ k 1) lim m (f64+ acc add)))))
-
   ;; Natural logarithm of positive `x` via range reduction into `[sqrt(1/2), sqrt(2)]`.
   (def- f64-ln ((x f64) (k i64)) -> f64
     (cond ((f64> x 1.4142135623730951) (f64-ln (f64* x 0.5) (fx+ k 1)))
           ((f64< x 0.7071067811865475) (f64-ln (f64* x 2.0) (fx- k 1)))
           (t (let ((t0 (f64/ (f64- x 1.0) (f64+ x 1.0))))
                (f64+ (f64* (f64 k) 0.6931471805599453) (f64* (f64* 2.0 t0) (f64-ser (f64* t0 t0) 1.0 1 6 0 1.0)))))))
-
-  ;; Out-of-line `f64->int` (avoids duplicating ~60B BigInt-overflow fallback codegen across 5 sites).
+  ;; Out-of-line `i64->f64` and `f64->int` (guarantees static `i64` lowering without polymorphic `rt_b_f64` pull-in).
+  (def- i2f ((x i64)) -> f64 (f64 x))
   (def- f2i ((x f64)) -> i64 (f64->int x))
-
   ;; Scale and round positive `f64` by `sc` to nearest `i64`.
   (def- f2r ((x f64) (sc f64)) -> i64 (f2i (f64+ (f64* x sc) 0.5)))
-
   ;; Positive real power `x^g` (`0.0` when `x <= 0`).
   (def- f64-pow ((x f64) (g f64)) -> f64
     (if (not (f64> x 0.0)) 0.0
@@ -183,7 +144,6 @@
              (k (f2i (f64+ (f64* y 1.4426950408889634) (if (f64< y 0.0) -0.5 0.5))))
              (r (f64- y (f64* (f64 k) 0.6931471805599453))))
         (prog-ldexp (f64-ser r 1.0 1 8 1 1.0) k 2.0))))
-
   ;; Apply CSS Color 4 transfer curve (`3=display-p3`, `4=a98-rgb`, `5=prophoto-rgb`, `6=rec2020`) to signed micro channel.
   (def- xfer-c4 ((k i64) (x i64)) -> i64
     (if (fx> k 6) x
@@ -194,7 +154,6 @@
                            (cond ((fx= k 4) 2.19921875) ((fx= k 5) 1.8) (t 2.4))))))
              (m (f2r v 1000000.0)))
         (if neg? (fx- 0 m) m))))
-
   ;; Encode linear (`lin?=t`) or gamma (`lin?=nil`) sRGB micro channel `[0..1000000]` to 8-bit `[0..255]`.
   (def- ch->srgb8 ((lin? bool) (x i64)) -> i64
     (cond ((fx<= x 0) 0) ((fx>= x 1000000) 255)
@@ -202,45 +161,37 @@
           (t (let* ((u (f64* (f64 x) 1.0e-6))
                     (s (if (not (f64> u 0.0031308)) (f64* u 12.92) (f64- (f64* 1.055 (f64-pow u 0.4166666666666667)) 0.055))))
                (_cu/clampi (f2r s 255.0) 0 255)))))
-
   ;; Pack three sRGB micro channels (`lin?=t`: linear, `nil`: gamma) plus 8-bit alpha into `0xRRGGBBAA`.
   (def- pack-rgb ((lin? bool) (r0 i64) (g0 i64) (b0 i64) (a i64)) -> i64
     (fxor (fxshl (ch->srgb8 lin? r0) 24) (fxor (fxshl (ch->srgb8 lin? g0) 16) (fxor (fxshl (ch->srgb8 lin? b0) 8) a))))
-
-  ;; Evaluate one packed 3x3 color-matrix row at `off` in `tab` against `(x0, x1, x2)` -> linear micro channel.
+  ;; Evaluate one packed 3x3 color-matrix row at `off` in `tab` against `(x0, x1, x2)` -> rounded linear micro channel.
   (def- mat-row ((tab str) (off i64) (x0 i64) (x1 i64) (x2 i64)) -> i64
-    (let ((m0 (fx- (b64n tab off 4 0) 4194304)) (m1 (fx- (b64n tab (fx+ off 4) 4 0) 4194304)) (m2 (fx- (b64n tab (fx+ off 8) 4 0) 4194304)))
-      (lim/lim-fxd (fx+ (fx* m0 x0) (fx+ (fx* m1 x1) (fx* m2 x2))) 1000000)))
-
+    (let* ((m0 (fx- (b64n tab off 4 0) 4194304)) (m1 (fx- (b64n tab (fx+ off 4) 4 0) 4194304)) (m2 (fx- (b64n tab (fx+ off 8) 4 0) 4194304))
+           (s (fx+ (fx* m0 x0) (fx+ (fx* m1 x1) (fx* m2 x2)))))
+      (lim/lim-fxd (fx+ s (if (fx< s 0) -500000 500000)) 1000000)))
   ;; Apply indexed 3x3 color matrix `k` (`0=d50, 1=oklab, 2=d65, 3=p3, 4=a98, 5=prophoto, 6=rec2020`) and pack sRGB RGBA.
   (def- mat-apply ((k i64) (c0 i64) (c1 i64) (c2 i64) (a i64)) -> i64
     (let* ((tab "Kn:i9f8F>8=J<A2DGCfO@8:S@ATC?86?EG7:OSC63HM0@iHk;:DZIn9M>]Zj?ooL=DA5FPjOLG@::8ZI>6A=<CGTG:00@:9C@=U>?><hD23<D[3]?95D@000?f_hCoJ9@000?l=:?]dDD<8REEID>N`]@000@000Ce90@000@000?fQ?CoWbGa[0=>F^>f7C?88UD]_:?pBA?nkB?JU<DKYSFEI;=aR7?_=_?QUkDDUT?nnS?lTI?WLMDA8:")
            (o (fx* k 36)) (x0 (_cu/clampi c0 -20000000 20000000)) (x1 (_cu/clampi c1 -20000000 20000000)) (x2 (_cu/clampi c2 -20000000 20000000)))
       (pack-rgb t (mat-row tab o x0 x1 x2) (mat-row tab (fx+ o 12) x0 x1 x2) (mat-row tab (fx+ o 24) x0 x1 x2) a)))
-
   ;; Fixed-point sine of micro-degrees in `[-1000000, 1000000]`.
   (def- sin-udeg ((udeg0 i64)) -> i64
     (let* ((d (lim/lim-fxmod udeg0 360000000)) (neg? (fx> d 180000000)) (d1 (if neg? (fx- d 180000000) d))
            (q (if (fx> d1 90000000) (fx- 180000000 d1) d1)) (r (f64* (f64 q) 1.7453292519943295e-8))
            (m (f2r (f64-ser (f64- 0.0 (f64* r r)) r 1 6 2 r) 1000000.0)))
       (if neg? (fx- 0 m) m)))
-
   ;; Compute one HWB channel `[0..1000000]` for hue offset `nn`, micro-degree hue `h`, scale `sc`, and whiteness `w0`.
   (def- hwb-c ((nn i64) (h i64) (sc i64) (w0 i64)) -> i64
     (let* ((k (lim/lim-fxmod (fx+ (fx* nn 1000) (lim/lim-fxd h 30000)) 12000))
            (m1 (_cu/clampi (_cu/imin (fx- k 3000) (fx- 9000 k)) -1000 1000)))
       (fx+ (mmul (fx* (fx- 500 (lim/lim-fxd (fx* 500 m1) 1000)) 1000) sc) w0)))
-
   ;; Fixed-point cube `x^3 / 10^12` for clamped micro coordinates.
   (def- cube-m ((x i64)) -> i64 (let ((c (_cu/clampi x -2000000 2000000))) (mmul (mmul c c) c)))
-
   ;; CIE Lab inverse transfer `f^-1(f)` in fixed-point micro units.
   (def- lab-f-inv ((f i64)) -> i64 (if (fx> f 206897) (cube-m f) (lim/lim-fxd (fx* (fx- (_cu/clampi f -2000000 2000000) 137931) 1000000) 7787037)))
-
   ;; Compute one cubed Oklab LMS channel `cube(l0 + (ca*a1 + cb*b1) / 10^6)`.
   (def- ok-c ((l0 i64) (a1 i64) (b1 i64) (ca i64) (cb i64)) -> i64
     (cube-m (fx+ l0 (lim/lim-fxd (fx+ (fx* ca a1) (fx* cb b1)) 1000000))))
-
   ;; Pure unboxed-`i64` CSS Color 4 evaluator (zero GC roots) for `1=color, 2=oklab, 3=oklch, 4=hwb, 5=lab, 6=lch`.
   (def- eval-c4 ((k i64) (sp i64) (c0 i64) (c1 i64) (c2 i64) (a i64)) -> i64
     (let ((M 1000000))
@@ -252,32 +203,23 @@
            (if (fx>= wb M) (let ((g (lim/lim-fxd (fx* w0 M) wb))) (pack-rgb nil g g g a))
              (let ((sc (fx- M wb))) (pack-rgb nil (hwb-c 0 c0 sc w0) (hwb-c 8 c0 sc w0) (hwb-c 4 c0 sc w0) a)))))
         (t (let* ((lch? (or (fx= k 3) (fx= k 6))) (ok? (fx<= k 3)) (lmax (if ok? M 100000000)) (l0 (_cu/clampi c0 0 lmax)) (eps (if ok? 10 1000)))
-             (if (or (fx<= l0 eps) (fx>= l0 (fx- lmax eps)))
-               (if (fx<= l0 eps) a (fxor 4294967040 a))
-               (let* ((lim (if ok? 10000000 10000000000)) (cm (if lch? (_cu/clampi c1 0 lim) c1))
-                      (a1 (_cu/clampi (if lch? (mmul cm (sin-udeg (fx+ c2 90000000))) cm) (fx- 0 lim) lim))
-                      (b1 (_cu/clampi (if lch? (mmul cm (sin-udeg c2)) c2) (fx- 0 lim) lim)))
-                 (if ok?
-                   (mat-apply 1 (ok-c l0 a1 b1 396338 215804) (ok-c l0 a1 b1 -105561 -63854) (ok-c l0 a1 b1 -89484 -1291486) a)
-                   (let ((fy (lim/lim-fxd (fx+ l0 16000000) 116)))
-                     (mat-apply 0 (mmul (lab-f-inv (fx+ fy (lim/lim-fxd a1 500))) 964296)
-                       (if (fx> l0 7999625) (cube-m fy) (lim/lim-fxd l0 903))
-                       (mmul (lab-f-inv (fx- fy (lim/lim-fxd b1 200))) 825105) a))))))))))
-
-  ;; Parse channel `ch` (`0..2`) of CSS Color 4 function `k` (`1..6`) via compact 18-byte spec table.
-  (def- parse-c4-ch ((tok str) (k i64) (ch i64)) -> i64
-    (let ((cd (fx- (lim/lim-b-at "111122120033455460" (fx+ (fx* (fx- k 1) 3) ch)) 48)))
-      (if (fx= cd 0) (c4-angle-udeg tok)
-        (parse-comp tok
-          (cond ((fx= cd 2) 400000) ((fx= cd 4) 100000000) ((fx= cd 5) 125000000) ((fx= cd 6) 150000000) (t 1000000))
-          (if (fx= cd 3) 0 1000000)))))
-
+             (cond
+               ((fx<= l0 eps) a)
+               ((fx>= l0 (fx- lmax eps)) (fxor 4294967040 a))
+               (t (let* ((lim (if ok? 10000000 10000000000)) (cm (if lch? (_cu/clampi c1 0 lim) c1))
+                         (a1 (_cu/clampi (if lch? (mmul cm (sin-udeg (fx+ c2 90000000))) cm) (fx- 0 lim) lim))
+                         (b1 (_cu/clampi (if lch? (mmul cm (sin-udeg c2)) c2) (fx- 0 lim) lim)))
+                    (if ok?
+                      (mat-apply 1 (ok-c l0 a1 b1 396338 215804) (ok-c l0 a1 b1 -105561 -63854) (ok-c l0 a1 b1 -89484 -1291486) a)
+                      (let ((fy (lim/lim-fxd (fx+ l0 16000000) 116)))
+                        (mat-apply 0 (mmul (lab-f-inv (fx+ fy (lim/lim-fxd a1 500))) 964296)
+                          (if (fx> l0 7999625) (cube-m fy) (lim/lim-fxd l0 903))
+                          (mmul (lab-f-inv (fx- fy (lim/lim-fxd b1 200))) 825105) a)))))))))))
   ;; Skip separator (`tok?=nil`) or non-separator (`tok?=t`) bytes in `s[i..n)`.
   (def- c4-skip ((s str) (i i64) (n i64) (tok? bool)) -> i64
     (if (fx>= i n) i
       (let* ((b (lim/lim-b-at s i)) (sp? (or (_cu/ws?-2 b) (fx= b 31))))
         (if (if tok? sp? (not sp?)) i (c4-skip s (fx+ i 1) n tok?)))))
-
   ;; Zero-list tail-recursive scanner for CSS Color 4 functional arguments feeding `eval-c4`.
   (def- scan-c4-fn ((s str) (i0 i64) (e i64) (k i64) (idx i64) (sp i64) (c0 i64) (c1 i64) (c2 i64) (a i64)) -> i64
     (let ((i (c4-skip s i0 e nil)))
@@ -289,18 +231,13 @@
            (if (fx< idx 0)
              (let ((sp1 (c4-tab-k "|srgb=1|srgb-linear=2|display-p3=3|display-p3-linear=9|a98-rgb=4|prophoto-rgb=5|rec2020=6|xyz=7|xyz-d65=7|xyz-d50=8|" tok 0)))
                (if (fx= sp1 0) -1 (scan-c4-fn s j e k 0 sp1 c0 c1 c2 a)))
-             (let ((v (parse-c4-ch tok k idx)))
+             (let* ((cd (fx- (lim/lim-b-at "111122120033455460" (fx+ (fx* (fx- k 1) 3) idx)) 48))
+                    (v (if (fx= cd 0) (c4-angle-udeg tok)
+                         (parse-comp tok
+                           (cond ((fx= cd 2) 400000) ((fx= cd 4) 100000000) ((fx= cd 5) 125000000) ((fx= cd 6) 150000000) (t 1000000))
+                           (if (fx= cd 3) 0 1000000)))))
                (if (fx< v -100000000000) -1
                  (scan-c4-fn s j e k (fx+ idx 1) sp (if (fx= idx 0) v c0) (if (fx= idx 1) v c1) (if (fx= idx 2) v c2) a)))))))))
-
-  ;; Unified CSS Color 4 functional color parser dispatching into root-free `eval-c4`.
-  (def- parse-c4-fn ((s str) (n i64) (lp i64) (k i64)) -> i64
-    (let* ((a0 (fx+ lp 1)) (b0 (fx- n 1)) (sl (_cu/find-char s a0 b0 47))
-           (a (if (fx< sl 0) 255
-                (let ((av (parse-comp (w17/v17-trim (sub s (fx+ sl 1) b0)) 255000000 255000000)))
-                  (if (fx< av -100000000000) -1 (_cu/clampi (lim/lim-fxd (fx+ av 500000) 1000000) 0 255))))))
-      (if (fx< a 0) -1 (scan-c4-fn s a0 (if (fx< sl 0) b0 sl) k (if (fx= k 1) -1 0) 1 0 0 0 a))))
-
   ;; Decode CSS Color 4 named/system/functional color string `s` of length `n` into `0xRRGGBBAA`, or `-1`.
   (def css-color4-rgba ((s str) (n i64)) -> i64
     (cond
@@ -309,27 +246,36 @@
        (let ((lp (bytes-find-byte s 0 40)))
          (if (or (fx< lp 3) (fx> lp 6)) -1
            (let ((k (c4-tab-k "|color=1|oklab=2|oklch=3|hwb=4|lab=5|lch=6|" (sub s 0 lp) 0)))
-             (if (fx> k 0) (parse-c4-fn s n lp k) -1)))))
-      ((and (fx<= n 24) (all-alpha-lower? s 0 n)) (find-named s n))
+             (if (fx<= k 0) -1
+               (let* ((a0 (fx+ lp 1)) (b0 (fx- n 1)) (sl (_cu/find-char s a0 b0 47))
+                      (a (if (fx< sl 0) 255
+                           (let ((av (parse-comp (w17/v17-trim (sub s (fx+ sl 1) b0)) 255000000 255000000)))
+                             (if (fx< av -100000000000) -1 (_cu/clampi (lim/lim-fxd (fx+ av 500000) 1000000) 0 255))))))
+                 (if (fx< a 0) -1 (scan-c4-fn s a0 (if (fx< sl 0) b0 sl) k (if (fx= k 1) -1 0) 1 0 0 0 a))))))))
+      ((and (fx<= n 24) (all-alpha-lower? s 0 n nil))
+       (let* ((gp (string-find s "grey" 0))
+              (k0 (if (fx< gp 0) s (cat (cat (sub s 0 gp) "gray") (sub s (fx+ gp 4) n))))
+              (d "light|green|blue|dark|text|medium|active|goldenrod|turquoise|in|gray|te|button|threed|violet|yellow|or|caption|hi|shadow|al|an|brown|la|er|purple")
+              (k1 (enc-cname k0 d 0 (len d) 65))
+              (tab "|accentcolQ|SghA|selecLdiLm~07SG|accentcolQE|GR|appwQkspace|background|cVvas|field|SghAE|JGR|Jfobackground|menu|scrollbar|selecLdiLmE|wSL|wJdow~pppp|GbQdY|MbQdY|JGbQdY|NDT|NSghA|NAT|NT|wJdowframe~MWIg|GE|red~pa00|UiceC~m?Sp|VtiquewSL~o_`G|aqua|cyV~0?pp|aquamarJe~OppD|azure~m?pp|beige~nOGL|bisque~poC4|bXck|ME|cVvasE|RE|fieldE|JfoE|markE|menuE|wJdowE~0000|blVchedUmond~po`=|C~003p|CO~RR`R|W~YBXZ|burlywood~h[R7|Mface|MSghA|MT|Nface~m?3a|cadetC~GjkP|chartreuse~Opm0|chocoXL~eVTN|cQU~phn@|cQnflowYC~I9G^|cQnsilk~ppSL|crimson~h1@m|DC~002;|DcyV~08_;|DH~_8H;|DK~ZJVY|DB~06@0|Dkhaki~`KM[|Dmagenta~Ra2;|DoliveB~EF]`|DQVge~pia0|DQcSd~VC;<|Dred~Ra00|DsUmon~kIIk|DseaB~Slc?|DsXLC~B3g;|DsXLK~;en?|DI~0<lA|DO~U03C|deeppJk~pbBC|deepskyC~0;pp|dimK~JFUY|dodgYC~7Y3p|firebrick~]R8R|flQUwSL~pp[a|fQestB~8X]R|fuchsia|magenta~pa3p|gaJsbQo~h=dL|ghostwSL~o?Sp|gold~pnL0|H~gZDP|K~P820|KE|JGRE~KFf^|B~0800|BP~[Om`|honeydew~m?pa|hotpJk~pgVe|JdiVred~dEbL|Jdigo~Ba22|ivQy~pppa|khaki~m>J<|XvendY~j_Kk|XvendYblush~pp3f|XwnB~O?a0|lemoncSffon~pp[=|AC~[MSV|AcQU~m820|AcyV~i?pp|AHP~o`[B|AK~en?C|AB~T>k@|ApJk~plK1|AsUmon~pk1k|AseaB~8;:Z|AskyC~Qmlk|AsXLK~MiRI|AsLelC~]<CN|AP~pppP|lime~0?m0|limeB~<]ec|lJen~o`3V|lJkE~003_|mark|P~ppm0|maroon~P000|FaquamarJe~I]gZ|FC~003=|FQcSd~_UGC|FZ~Th3K|FseaB~?;=b|FsXLC~NgS_|FsprJgB~0?ZJ|FI~B=7<|FOred~bbF5|midnightC~6AUa|mJtcream~nOpk|mistyrose~poCQ|moccasJ~poBf|navajowSL~pnk^|navy~0020|oldXce~pOGV|olive~P800|olivedrab~JiiS|QVge~pkD0|QVgYed~peD0|QcSd~gW3F|pUeH~l_RZ|pUeB~V?_H|pUeI~[ol_|pUeOred~gh2C|papayawSp~popE|peachpuff~pnZj|pYu~dHDp|pJk~pm3;|plum~hJ3M|powdYC~]>3V|Z~P020|rebeccaZ~IS>I|rosyW~`8o?|royUC~@FWQ|saddleW~ReDC|sUmon~oX1c|sVdyW~n:AP|seaB~;X^G|seashell~ppG_|sienna~X58^|silvY~a<30|skyC~Qml[|sXLC~JU[=|sXLK~L82@|snow~pp[k|sprJgB~0?np|sLelC~AX:e|tV~e[B<|LU~0820|tSstle~g;pH|tomato~pg=7|I~@>3@|O~lX;_|visiLdE~EAZ;|wheat~nMkd|wSLsmoke~nOGf|PB~V]ec|")
+              (vo (find-named-go tab (cat "|" k1) (fx+ (len k1) 1) 0)))
+         (if (fx< vo 0) -1 (fxor (fxshl (b64n tab vo 4 0) 8) 255))))
       (t -1)))
-
   ;; --- Shared Exact Base-10^9 Bignum & Rational Math ---
-
   ;; Find start index of trailing CSS unit suffix (`a..z` and optional `%`) ending at `i`.
   (def c4-unit-start ((s str) (i i64) (pct? bool)) -> i64
     (if (fx<= i 0) 0
       (let ((b (lim/lim-b-at s (fx- i 1))))
         (if (or (and pct? (fx= b 37)) (and (fx>= b 97) (fx<= b 122))) (c4-unit-start s (fx- i 1) pct?) i))))
-
-  ;; Lookup MQ4 length/resolution unit returning packed `(dim << 36) | (mul << 13) | den`, or `-1` if unknown.
+  ;; Lookup MQ4 length/resolution/angle unit returning packed `(dim << 36) | (mul << 13) | den` (`dim`: 1=len, 2=res, 3=angle; `den = 0` marks exact 21-digit `rad` convergent), or `-1` if unknown.
   (def- mq-unit-scale ((u str) (ctx i64)) -> i64
-    (let ((k (c4-tab-k "|px=0|in=1|em=2|rem=2|pc=2|pt=3|cm=4|mm=5|q=6|dppx=7|x=7|dpi=8|dpcm=9|vw=:|vh=;|vmin=<|vmax=>|" u -1)))
+    (let ((k (c4-tab-k "|px=0|in=1|em=2|rem=2|pc=2|pt=3|cm=4|mm=5|q=6|dppx=7|x=7|dpi=8|dpcm=9|vw=:|vh=;|vmin=<|vmax=>|deg=?|turn=@|grad=A|rad=B|" u -1)))
       (cond ((fx< k 0) -1)
             ((fx<= k 9) (fxor (fxshl (if (fx>= k 7) 2 1) 36) (b64n "002010300100P01008032F01p0?01p03a1p002010021P03p;0" (fx* k 5) 5 0)))
+            ((fx>= k 15) (fxor (fxshl 3 36) (cond ((fx= k 15) 8193) ((fx= k 16) 2949121) ((fx= k 17) 73738) (t 0))))
             (t (let* ((vw (fxand (fxshr ctx 5) 1048575)) (vh (fxand (fxshr ctx 25) 1048575))
                       (m (cond ((fx= k 10) vw) ((fx= k 11) vh) ((fx= k 12) (_cu/imin vw vh)) (t (_cu/imax vw vh)))))
                  (fxor (fxshl 1 36) (fxor (fxshl m 13) 100)))))))
-
   ;; Exact base-10^9 rational (`hdr` packs `work << 4 | neg << 3 | dim`, or `-1` for error).
   (struct MqRat (hdr i64) (num (list i64)) (den (list i64)) (e10 i64))
   (def- rdim ((r MqRat)) -> i64 (let ((h (mqrat-hdr r))) (if (fx< h 0) -1 (fxand h 7))))
@@ -339,65 +285,53 @@
   (def- rat-err () -> MqRat (make-mqrat -1 nil (list 1) 0))
   (def- rat-with-w ((r MqRat) (w i64)) -> MqRat (make-mqrat (phdr (rdim r) (rneg r) w) (mqrat-num r) (mqrat-den r) (mqrat-e10 r)))
   (def- pow10 ((k i64) (acc i64)) -> i64 (if (fx<= k 0) acc (pow10 (fx- k 1) (fx* acc 10))))
-  (def- bn-drop0 ((xs (list i64))) -> (list i64) (if (and (not (null xs)) (fx= (car xs) 0)) (bn-drop0 (cdr xs)) xs))
+  (def- bn-drop0 ((xs (list i64))) -> (list i64) (if (and (not (null xs)) (fx= (lim/lim-hd xs) 0)) (bn-drop0 (lim/lim-tl xs)) xs))
   (def- bn-from-i64 ((v i64)) -> (list i64) (if (fx<= v 0) nil (cons (lim/lim-fxmod v 1000000000) (bn-from-i64 (lim/lim-fxd v 1000000000)))))
-  (def- bn1? ((a (list i64)) (la i64)) -> bool (and (fx= la 1) (fx= (car a) 1)))
-
+  (def- bn1? ((a (list i64)) (la i64)) -> bool (and (fx= la 1) (fx= (lim/lim-hd a) 1)))
   ;; Strip leading zeros from reversed bignum limbs (prepending carry `c > 0`) and reverse to little-endian.
-  (def- bn-fin ((c i64) (acc (list i64))) -> (list i64) (reverse (if (fx> c 0) (cons c acc) (bn-drop0 acc))))
-
+  (def- bn-fin ((c i64) (acc (list i64))) -> (list i64) (lim/lim-rv (if (fx> c 0) (cons c acc) (bn-drop0 acc))))
   ;; Add (`sub?=nil`) or subtract (`sub?=t`, `a >= b`) two little-endian base-10^9 bignums.
   (def- bn-as ((a (list i64)) (b (list i64)) (sub? bool) (c i64) (acc (list i64))) -> (list i64)
     (if (and (null a) (null b)) (bn-fin c acc)
-      (let* ((bs 1000000000) (x (if (null a) 0 (car a))) (y (if (null b) 0 (car b)))
+      (let* ((bs 1000000000) (x (if (null a) 0 (lim/lim-hd a))) (y (if (null b) 0 (lim/lim-hd b)))
              (s (if sub? (fx- (fx- x y) c) (fx+ (fx+ x y) c)))
              (ov (if sub? (fx< s 0) (fx>= s bs))))
-        (bn-as (if (null a) nil (cdr a)) (if (null b) nil (cdr b)) sub? (if ov 1 0)
+        (bn-as (if (null a) nil (lim/lim-tl a)) (if (null b) nil (lim/lim-tl b)) sub? (if ov 1 0)
           (cons (if ov (if sub? (fx+ s bs) (fx- s bs)) s) acc)))))
-
   ;; Compare two normalized little-endian base-10^9 bignums (`-1`, `0`, `1`).
   (def- bn-cmp ((a (list i64)) (b (list i64)) (acc i64)) -> i64
     (cond ((and (null a) (null b)) acc) ((null a) -1) ((null b) 1)
-          (t (let ((x (car a)) (y (car b))) (bn-cmp (cdr a) (cdr b) (cond ((fx< x y) -1) ((fx> x y) 1) (t acc)))))))
-
+          (t (let ((x (lim/lim-hd a)) (y (lim/lim-hd b))) (bn-cmp (lim/lim-tl a) (lim/lim-tl b) (cond ((fx< x y) -1) ((fx> x y) 1) (t acc)))))))
   ;; Multiply base-10^9 bignum `a` by scalar `k` with initial carry `c`.
   (def- bn-mul1 ((a (list i64)) (k i64) (c i64) (acc (list i64))) -> (list i64)
     (if (null a) (bn-fin c acc)
-      (let ((v (fx+ (fx* (car a) k) c))) (bn-mul1 (cdr a) k (lim/lim-fxd v 1000000000) (cons (lim/lim-fxmod v 1000000000) acc)))))
-
+      (let ((v (fx+ (fx* (lim/lim-hd a) k) c))) (bn-mul1 (lim/lim-tl a) k (lim/lim-fxd v 1000000000) (cons (lim/lim-fxmod v 1000000000) acc)))))
   ;; Prepend `k` zero limbs to non-empty base-10^9 bignum `xs`.
   (def- bn-pre0 ((xs (list i64)) (k i64)) -> (list i64) (if (or (null xs) (fx<= k 0)) xs (bn-pre0 (cons 0 xs) (fx- k 1))))
-
   ;; Schoolbook multiplication of base-10^9 bignums `a` and `b`.
   (def- bn-mul ((a (list i64)) (b (list i64)) (sh i64) (acc (list i64))) -> (list i64)
     (if (or (null a) (null b)) acc
-      (let ((d (car a)))
-        (bn-mul (cdr a) b (fx+ sh 1) (if (fx= d 0) acc (let ((p (bn-pre0 (bn-mul1 b d 0 nil) sh))) (if (null acc) p (bn-as acc p nil 0 nil))))))))
-
+      (let ((d (lim/lim-hd a)))
+        (bn-mul (lim/lim-tl a) b (fx+ sh 1) (if (fx= d 0) acc (let ((p (bn-pre0 (bn-mul1 b d 0 nil) sh))) (if (null acc) p (bn-as acc p nil 0 nil))))))))
   ;; Upper-bound limb length of `a * b`.
   (def- bn-mlen ((a (list i64)) (b (list i64)) (la i64) (lb i64)) -> i64
     (cond ((bn1? b lb) la) ((bn1? a la) lb) (t (fx+ la lb))))
-
   ;; Multiply `a * b` with fast paths for unit operands and shorter outer loop.
   (def- bn-mul-u ((a (list i64)) (b (list i64))) -> (list i64)
     (if (or (null a) (null b)) nil
       (let ((la (len a)) (lb (len b)))
         (cond ((bn1? b lb) a) ((bn1? a la) b) ((fx<= la lb) (bn-mul a b 0 nil)) (t (bn-mul b a 0 nil))))))
-
   ;; Exact limb-op work budget for multiplying lengths `la` and `lb`.
   (def- bn-mul-cost ((la i64) (lb i64)) -> i64
     (if (or (fx<= la 0) (fx<= lb 0)) 0 (let ((a (_cu/imin la lb)) (b (_cu/imax la lb))) (fx+ (fx* (fx- (fx* 2 a) 1) b) (fxshr (fx* a (fx- a 1)) 1)))))
-
   ;; Multiply bignum `a` by `10^k`.
   (def- bn-mul10 ((a (list i64)) (k i64)) -> (list i64)
     (if (or (null a) (fx<= k 0)) a (let ((m (pow10 (lim/lim-fxmod k 9) 1))) (bn-pre0 (if (fx= m 1) a (bn-mul1 a m 0 nil)) (lim/lim-fxd k 9)))))
-
   ;; Multiply bignum `a` by `2^k` (`p2?=t`) or `5^k` (`p2?=nil`).
   (def- bn-mul-p ((a (list i64)) (p2? bool) (k i64)) -> (list i64)
     (if (fx<= k 0) a
       (let* ((s (if p2? 29 12)) (big? (fx>= k s)))
         (bn-mul-p (bn-mul1 a (if big? (if p2? 536870912 244140625) (if p2? 2 5)) 0 nil) p2? (fx- k (if big? s 1))))))
-
   ;; Parse decimal digits (ignoring `.`) in `s[i..j)` into little-endian base-10^9 limbs.
   (def- bn-parse-dec ((s str) (i i64) (j i64) (ch i64) (mul i64) (acc (list i64))) -> (list i64)
     (if (fx<= j i) (bn-fin (if (fx> mul 1) ch 0) acc)
@@ -405,28 +339,25 @@
         (if (fx= b 46) (bn-parse-dec s i (fx- j 1) ch mul acc)
           (let ((nc (fx+ ch (fx* (fx- b 48) mul))) (nm (fx* mul 10)))
             (if (fx= nm 1000000000) (bn-parse-dec s i (fx- j 1) 0 1 (cons nc acc)) (bn-parse-dec s i (fx- j 1) nc nm acc)))))))
-
   ;; Normalize `MqRat` by stripping trailing zero limbs and enforcing the 52-limb cap.
   (def- rat-norm ((dim i64) (neg bool) (nn (list i64)) (dd (list i64)) (e i64) (rem i64)) -> MqRat
     (cond ((fx< rem 0) (rat-err))
           ((null nn) (make-mqrat (phdr dim nil rem) nil (list 1) 0))
-          ((fx= (car nn) 0) (rat-norm dim neg (cdr nn) dd (fx+ e 9) rem))
-          ((and (not (null dd)) (fx= (car dd) 0)) (rat-norm dim neg nn (cdr dd) (fx- e 9) rem))
+          ((fx= (lim/lim-hd nn) 0) (rat-norm dim neg (lim/lim-tl nn) dd (fx+ e 9) rem))
+          ((and (not (null dd)) (fx= (lim/lim-hd dd) 0)) (rat-norm dim neg nn (lim/lim-tl dd) (fx- e 9) rem))
           ((or (fx> (len nn) 52) (fx> (len dd) 52)) (rat-err))
           (t (make-mqrat (phdr dim neg rem) nn dd e))))
-
   ;; Budgeted cross-product limb/work check for `e1 >= e2` (`add?=t` includes `d1*d2` for `rat-op`, `nil` for `rat-cmp-w`), returning remaining budget or `-1`.
   (def- xprod-rem ((n1 (list i64)) (d1 (list i64)) (n2 (list i64)) (d2 (list i64)) (de i64) (rem i64) (add? bool)) -> i64
-    (let* ((dm (lim/lim-fxd (fx+ de 8) 9)) (ln1 (len n1)) (ld1 (len d1)) (ln2 (len n2)) (ld2 (len d2))
+    (let* ((dm (lim/lim-fxd de 9)) (ln1 (len n1)) (ld1 (len d1)) (ln2 (len n2)) (ld2 (len d2))
            (sc (if (fx= de 0) 0 (fx+ (fx+ ln1 ld2) dm)))
            (c0 (fx+ (fx+ (bn-mul-cost ln1 ld2) (bn-mul-cost ln2 ld1)) (fx+ (if add? (bn-mul-cost ld1 ld2) 0) sc)))
-           (cost (if (and add? (fx<= ln1 1) (fx<= ld1 1) (fx<= ln2 1) (fx<= ld2 1) (fx= dm 0)) 1 (_cu/imax c0 1)))
+           (cost (if (and (fx<= ln1 1) (fx<= ld1 1) (fx<= ln2 1) (fx<= ld2 1) (fx= dm 0)) 1 (_cu/imax c0 1)))
            (rem1 (fx- rem cost)))
-      (if (or (fx< rem1 0) (fx> de 450) (fx> (fx+ (bn-mlen n1 d2 ln1 ld2) dm) 52)
+      (if (or (fx< rem1 0) (fx> (fx+ (bn-mlen n1 d2 ln1 ld2) dm) 52)
               (fx> (bn-mlen n2 d1 ln2 ld1) 52) (and add? (fx> (bn-mlen d1 d2 ld1 ld2) 52)))
         -1 rem1)))
-
-  ;; Exact budgeted rational arithmetic (`+`, `-`, `*`, `/`) on `MqRat`.
+  ;; Exact budgeted rational arithmetic (`+`, `-`, `*`, `/`) on `MqRat` (equal-denominator `+`/`-` fast path avoids denominator squaring).
   (def- rat-op ((a MqRat) (b MqRat) (op i64) (rd i64) (rem i64)) -> MqRat
     (let ((n1 (mqrat-num a)) (d1 (mqrat-den a)) (e1 (mqrat-e10 a)) (g1 (rneg a))
           (n2 (mqrat-num b)) (d2 (mqrat-den b)) (e2 (mqrat-e10 b)) (g2 (if (fx= op 45) (not (rneg b)) (rneg b))))
@@ -440,13 +371,13 @@
         ((or (null n2) (null n1))
          (if (null n2) (rat-norm rd g1 n1 d1 e1 (fx- rem 1)) (rat-norm rd g2 n2 d2 e2 (fx- rem 1))))
         ((fx< e1 e2) (rat-op (if (fx= op 45) (make-mqrat (fxxor (mqrat-hdr b) 8) n2 d2 e2) b) a 43 rd rem))
-        (t (let* ((de (fx- e1 e2)) (rem1 (xprod-rem n1 d1 n2 d2 de rem t)))
+        (t (let* ((de (fx- e1 e2)) (eqd? (fx= (bn-cmp d1 d2 0) 0)) (u1 (if eqd? (list 1) d2))
+                  (u2 (if eqd? u1 d1)) (rem1 (xprod-rem n1 u2 n2 u1 de rem (not eqd?))))
              (if (fx< rem1 0) (rat-err)
-               (let* ((t1 (bn-mul10 (bn-mul-u n1 d2) de)) (t2 (bn-mul-u n2 d1))
+               (let* ((t1 (bn-mul10 (bn-mul-u n1 u1) de)) (t2 (bn-mul-u n2 u2))
                       (cmp (if (eq g1 g2) 2 (bn-cmp t1 t2 0)))
                       (nr (if (fx= cmp 0) nil (bn-as (if (fx< cmp 0) t2 t1) (if (fx< cmp 0) t1 t2) (not (fx= cmp 2)) 0 nil))))
-                 (rat-norm rd (if (fx< cmp 0) g2 g1) nr (bn-mul-u d1 d2) e2 rem1))))))))
-
+                 (rat-norm rd (if (fx< cmp 0) g2 g1) nr (if eqd? d1 (bn-mul-u d1 d2)) e2 rem1))))))))
   ;; Parse one numeric or dimension atom into an exact `MqRat`.
   (def- rf-atom ((tok str) (ctx i64) (rem i64)) -> MqRat
     (let* ((n (len tok)) (u0 (c4-unit-start tok n nil)))
@@ -462,11 +393,11 @@
                   (if (fx= u0 n) (rat-norm 0 neg? nn (list 1) ex rem1)
                     (let ((sc (mq-unit-scale (sub tok u0 n) ctx)))
                       (if (fx< sc 0) (rat-err)
-                        (rat-norm (fxshr sc 36) neg? (bn-mul1 nn (fxand (fxshr sc 13) 8388607) 0 nil) (bn-from-i64 (fxand sc 8191)) ex rem1))))))))))))
-
+                        (let* ((rad? (fx= (fxand sc 8191) 0))
+                               (nu (if rad? (bn-mul-u nn (bn-from-i64 402089235540)) (bn-mul1 nn (fxand (fxshr sc 13) 8388607) 0 nil))))
+                          (rat-norm (fxshr sc 36) neg? nu (bn-from-i64 (if rad? 7017781047 (fxand sc 8191))) ex rem1)))))))))))))
   ;; Pack comparison result `(cm in -1..1, w >= 0)` into `(w << 2) | (cm + 1)`, or `-1` on budget failure.
   (def- pk-cmp ((cm i64) (w i64)) -> i64 (if (fx< w 0) -1 (fxor (fxshl w 2) (fx+ cm 1))))
-
   ;; Budgeted exact rational comparison returning packed `(rem1 << 2) | (cm + 1)`, or `-1` on budget overflow.
   (def- rat-cmp-w ((a MqRat) (b MqRat) (rem i64)) -> i64
     (if (fx<= rem 0) -1
@@ -483,18 +414,15 @@
                        (if (fx< rem1 0) -1
                          (let ((cm (bn-cmp (bn-mul10 (bn-mul-u n1 d2) de) (bn-mul-u n2 d1) 0)))
                            (pk-cmp (if g1 (fx- 0 cm) cm) rem1)))))))))))
-
   ;; Construct dimensionless `MqRat` from signed `i64`.
   (def- rat-i64 ((k i64)) -> MqRat (make-mqrat (phdr 0 (fx< k 0) 0) (bn-from-i64 (if (fx< k 0) (fx- 0 k) k)) (list 1) 0))
-
   ;; Return `min(a, b)` (`min?=t`) or `max(a, b)` (`min?=nil`) threading remaining work budget from `b`.
   (def- rat-mm ((a MqRat) (b MqRat) (min? bool)) -> MqRat
     (if (or (fx< (rdim a) 0) (fx< (rdim b) 0)) (rat-err)
       (let ((cr (rat-cmp-w a b (rwrk b))))
         (if (fx< cr 0) (rat-err)
           (let ((cm (fx- (fxand cr 3) 1))) (rat-with-w (if (if min? (fx< cm 0) (fx> cm 0)) a b) (fxshr cr 2)))))))
-
-  ;; Unified paren-aware scanner over `s[i..e)` (`mode`: 0=mul/div, 1=add/sub with ws, 2=matching `)`, 3=top `,` with `-2` on unmatched `)` / unclosed `(`).
+  ;; Unified paren-aware scanner over `s[i..e)` (`mode`: 0=mul/div, 1=add/sub with ws, 2=matching `)`, 3=top `,` with `-2` on unmatched `)` / unclosed `(`, 4=top `/`).
   (def- mq-scan ((s str) (st i64) (i i64) (e i64) (mode i64) (par i64)) -> i64
     (if (fx>= i e) (if (and (fx= mode 3) (not (fx= par 0))) -2 -1)
       (let ((b (lim/lim-b-at s i)))
@@ -505,19 +433,19 @@
                  ((and (fx= mode 3) (fx<= par 0)) -2)
                  (t (mq-scan s st (fx+ i 1) e mode (if (fx> par 0) (fx- par 1) 0)))))
           ((and (fx= par 0)
-                (cond ((fx= mode 3) (fx= b 44))
-                      ((fx= mode 1) (and (or (fx= b 43) (fx= b 45)) (fx> i st) (fx< (fx+ i 1) e) (_cu/ws?-2 (lim/lim-b-at s (fx- i 1))) (_cu/ws?-2 (lim/lim-b-at s (fx+ i 1)))))
-                      ((fx= mode 0) (or (fx= b 42) (fx= b 47)))
-                      (t nil))) i)
+                (case mode
+                  ((3) (fx= b 44))
+                  ((4) (fx= b 47))
+                  ((1) (and (or (fx= b 43) (fx= b 45)) (fx> i st) (fx< (fx+ i 1) e) (_cu/ws?-2 (lim/lim-b-at s (fx- i 1))) (_cu/ws?-2 (lim/lim-b-at s (fx+ i 1)))))
+                  ((0) (or (fx= b 42) (fx= b 47)))
+                  (else nil))) i)
           (t (mq-scan s st (fx+ i 1) e mode par))))))
-
   ;; Classify math function wrapper `calc=0`, `min=1`, `max=2`, `clamp=3`, or `-1`.
   (def- mq-head-kind ((s str) (i i64) (e i64)) -> i64
     (if (or (fx< (fx- e i) 5) (not (fx= (lim/lim-b-at s (fx- e 1)) 41))) -1
       (let ((lp (_cu/find-char s i e 40)))
         (if (or (fx< lp (fx+ i 3)) (fx> lp (fx+ i 5)) (not (fx= (mq-scan s i lp e 2 0) (fx- e 1)))) -1
           (c4-tab-k "|calc=0|min=1|max=2|clamp=3|" (sub s i lp) -1)))))
-
   ;; Evaluate one comma-separated argument of `min`/`max`/`clamp` (`ck` packs `cnt << 2 | k`).
   (def- int-args-step ((s str) (st i64) (en i64) (ck i64) (ctx i64) (rem i64) (lo MqRat) (acc MqRat)) -> MqRat
     (let* ((v (calc-df-eval s st en ctx rem))
@@ -530,7 +458,6 @@
         ((fx= cnt 0) v)
         ((fx= k 3) (cond ((fx= cnt 1) v) ((fx= cnt 2) (rat-mm lo (rat-mm acc v t) nil)) (t (rat-err))))
         (t (rat-mm (rat-with-w acc (rwrk v)) v (fx= k 1))))))
-
   ;; Scan comma-separated argument list of `min`/`max`/`clamp` up to 16 arguments (`ck` packs `cnt << 2 | k`).
   (def- int-args-go ((s str) (st i64) (e i64) (ck i64) (ctx i64) (rem i64) (lo MqRat) (acc MqRat)) -> MqRat
     (if (or (fx> ck 67) (fx<= rem 0)) (rat-err)
@@ -541,17 +468,15 @@
           (t (let ((nacc (int-args-step s st p ck ctx rem lo acc)))
                (if (fx< (rdim nacc) 0) (rat-err)
                  (int-args-go s (fx+ p 1) e (fx+ ck 4) ctx (rwrk nacc) (if (fx< ck 4) nacc lo) nacc))))))))
-
-  ;; Evaluate parenthesized subexpression, nested math function, or numeric/dimension atom.
+  ;; Evaluate parenthesized subexpression, nested math function, or numeric/dimension atom (`calc-df-eval` enforces `ctx & 15 <= 8` and `ctx >> 45 <= 5`).
   (def- calc-atom-eval ((s str) (i0 i64) (e0 i64) (ctx i64) (rem i64)) -> MqRat
     (let* ((i (w17/v17-skip-ws s i0 e0)) (e (w17/v17-trim-r s e0 i)) (n (fx- e i)))
-      (if (or (fx<= n 0) (fx> (fxand ctx 15) 8) (fx<= rem 0)) (rat-err)
+      (if (or (fx<= n 0) (fx<= rem 0)) (rat-err)
         (let ((hk (mq-head-kind s i e)))
           (cond ((or (fx= hk 0) (and (fx>= n 2) (fx= (lim/lim-b-at s i) 40) (fx= (mq-scan s i i e 2 0) (fx- e 1))))
-                 (calc-df-eval s (fx+ i (if (fx= hk 0) 5 1)) (fx- e 1) (fx+ ctx 1) rem))
+                 (calc-df-eval s (fx+ i (if (fx= hk 0) 5 1)) (fx- e 1) (fx+ ctx (if (fx= hk 0) 35184372088833 1)) rem))
                 ((fx> hk 0) (let ((s1 (fx+ i (if (fx= hk 3) 6 4)))) (int-args-go s s1 (fx- e 1) hk (fx+ ctx 1) rem (rat-err) (rat-err))))
                 (t (let ((r (rf-atom (sub s i e) ctx rem))) (if (and (not (fx= (fxand ctx 16) 0)) (not (fx= (rdim r) 0))) (rat-err) r))))))))
-
   ;; Evaluate additive (`add?=t`) or multiplicative (`add?=nil`) operator chain.
   (def- calc-op-loop ((s str) (i i64) (e i64) (ctx i64) (add? bool) (rem i64) (acc MqRat) (op i64)) -> MqRat
     (let* ((p (mq-scan s i i e (if add? 1 0) 0)) (te (if (fx< p 0) e p))
@@ -563,19 +488,12 @@
                                     ((fx= da 0) db) ((fx= db 0) da) (t -1))))
                      (if (fx< rd 0) (rat-err) (rat-op acc rhs op rd (rwrk rhs)))))))
       (if (or (fx< (rdim acc1) 0) (fx< p 0)) acc1 (calc-op-loop s (fx+ p 1) e ctx add? (rwrk acc1) acc1 (lim/lim-b-at s p)))))
-
-  ;; Evaluate trimmed math expression `s[i0..e0)` with bounded nesting depth and work budget.
+  ;; Evaluate trimmed math expression `s[i0..e0)` with bounded nesting depth (`<= 8`, `calc(` depth `<= 5`) and work budget.
   (def- calc-df-eval ((s str) (i0 i64) (e0 i64) (ctx i64) (rem i64)) -> MqRat
     (let* ((i (w17/v17-skip-ws s i0 e0)) (e (w17/v17-trim-r s e0 i)))
-      (if (or (fx>= i e) (fx> (fxand ctx 15) 8) (fx<= rem 0)) (rat-err) (calc-op-loop s i e ctx t rem (rat-err) 0))))
-
-  ;; Count `calc(` occurrences in `s` to cap nested calc expressions.
-  (def- mq-calc-cnt ((s str) (i i64) (c i64)) -> i64
-    (let ((p (string-find s "calc(" i))) (if (fx< p 0) c (mq-calc-cnt s (fx+ p 5) (fx+ c 1)))))
-
+      (if (or (fx>= i e) (fx> (fxand ctx 15) 8) (fx> (fxshr ctx 45) 5) (fx<= rem 0)) (rat-err) (calc-op-loop s i e ctx t rem (rat-err) 0))))
   ;; True when `s` is an exact dimensionless zero numeric atom.
   (def c4-exact-zero? ((s str)) -> bool (let ((r (rf-atom s 0 64))) (and (fx= (rdim r) 0) (null (mqrat-num r)))))
-
   ;; Parse and evaluate an MQ4 numeric/dimension/calc expression into an exact `MqRat`.
   (def- mq-eval-rat ((raw str) (ctx i64) (no-neg? bool)) -> MqRat
     (let* ((t0 (w17/v17-trim raw))
@@ -584,15 +502,12 @@
         (rat-err)
         (let ((s (bytes-ascii-downcase t0)))
           (cond
-            ((fx>= (mq-head-kind s 0 n) 0)
-             (if (fx> (mq-calc-cnt s 0 0) 4) (rat-err) (calc-df-eval s 0 n ctx 2048)))
+            ((fx>= (mq-head-kind s 0 n) 0) (calc-df-eval s 0 n ctx 2048))
             ((and no-neg? (fx= (lim/lim-b-at s 0) 45)) (rat-err))
             (t (rf-atom s ctx 64)))))))
-
   ;; Parse one MQ4 `<ratio>` operand, clamping negative `calc()` results to `0`.
   (def- mq-ratio-part ((raw str)) -> MqRat
     (let ((r (mq-eval-rat raw 16 t))) (if (and (fx= (rdim r) 0) (rneg r)) (make-mqrat 0 nil (list 1) 0) r)))
-
   ;; Exact MQ4 viewport aspect-ratio comparison (`-2` invalid, `-3` infinite `x/0`, else `-1`/`0`/`1`).
   (def c4-mq-ratio-cmp ((vw i64) (vh i64) (sa str) (sb str)) -> i64
     (if (or (fx<= vw 0) (fx> vw 1000000) (fx<= vh 0) (fx> vh 1000000)) -2
@@ -606,16 +521,13 @@
                      (let ((cr (rat-cmp-w (make-mqrat 0 nbv (mqrat-den rb) (mqrat-e10 rb))
                                           (make-mqrat 0 nah (mqrat-den ra) (mqrat-e10 ra)) w)))
                        (if (fx< cr 0) -2 (fx- (fxand cr 3) 1))))))))))
-
   ;; Sentinel returned by `c4-eval-css-int` for invalid or out-of-budget expressions.
   (def C4-INT-NONE () -> i64 -2147483649)
-
   ;; Binary search the exact half-away-from-zero rounded 32-bit integer for `r2 = 2 * r`.
   (def- int-bsearch ((r2 MqRat) (lo i64) (hi i64) (w i64)) -> i64
     (if (fx>= lo hi) lo
       (let* ((mid (fx+ lo (lim/lim-fxd (fx+ (fx- hi lo) 1) 2))) (cr (rat-cmp-w r2 (rat-i64 (fx- (fx* mid 2) 1)) w)))
         (cond ((fx< cr 0) (C4-INT-NONE)) ((fx>= (fxand cr 3) 1) (int-bsearch r2 mid hi (fxshr cr 2))) (t (int-bsearch r2 lo (fx- mid 1) (fxshr cr 2)))))))
-
   ;; Evaluate CSS `<integer>` math function (`calc`/`min`/`max`/`clamp`) rounded and clamped to signed 32-bit.
   (def c4-eval-css-int ((raw str)) -> i64
     (let* ((t0 (w17/v17-trim raw)) (n (len t0)))
@@ -627,20 +539,17 @@
                     (t (let* ((nr (mqrat-num r)) (w0 (fx- (rwrk r) (len nr))) (nr2 (bn-dbl nr)))
                          (if (or (fx< w0 0) (fx> (len nr2) 52)) (C4-INT-NONE)
                            (int-bsearch (make-mqrat (phdr 0 (rneg r) 0) nr2 (mqrat-den r) (mqrat-e10 r)) -2147483648 2147483647 w0)))))))))))
-
   ;; --- Exact HTML `<progress>` Floating-Point Parser Reusing Shared `dec-scan` & `bn-*` ---
-
   ;; Truncate significant digits at 770 and pack `(cut << 12) | (nd << 1) | sticky`.
   (def- prog-cut770 ((s str) (i i64) (e i64) (nd i64) (cut i64)) -> i64
-    (cond ((fx>= i e) (fxor (fxshl (if (fx< cut 0) e cut) 12) (fxshl nd 1)))
-          ((fx= (lim/lim-b-at s i) 46) (prog-cut770 s (fx+ i 1) e nd cut))
-          ((fx< nd 770) (prog-cut770 s (fx+ i 1) e (fx+ nd 1) (if (fx= nd 769) (fx+ i 1) cut)))
-          ((not (fx= (lim/lim-b-at s i) 48)) (fxor (fxshl cut 12) 1541))
-          (t (prog-cut770 s (fx+ i 1) e nd cut))))
-
+    (if (fx>= i e) (fxor (fxshl (if (fx< cut 0) e cut) 12) (fxshl nd 1))
+      (let ((b (lim/lim-b-at s i)))
+        (cond ((fx= b 46) (prog-cut770 s (fx+ i 1) e nd cut))
+              ((fx< nd 770) (prog-cut770 s (fx+ i 1) e (fx+ nd 1) (if (fx= nd 769) (fx+ i 1) cut)))
+              ((not (fx= b 48)) (fxor (fxshl cut 12) 1541))
+              (t (prog-cut770 s (fx+ i 1) e nd cut))))))
   ;; Double a base-10^9 bignum.
   (def- bn-dbl ((a (list i64))) -> (list i64) (bn-mul1 a 2 0 nil))
-
   ;; Compute 53-bit IEEE-754 binary64 significand with exact round-to-nearest-even (`-1.0` on overflow).
   (def- prog-div53 ((num (list i64)) (den (list i64)) (rem i64) (m i64) (be i64)) -> f64
     (if (fx<= rem 0)
@@ -652,28 +561,15 @@
         (if (fx>= (bn-cmp n2 den 0) 0)
           (prog-div53 (bn-as n2 den t 0 nil) den (fx- rem 1) (fxor (fxshl m 1) 1) be)
           (prog-div53 n2 den (fx- rem 1) (fxshl m 1) be)))))
-
   ;; Normalize `(num / den) * 2^be` into `[0.5, 1)` (or subnormal `be = -1074`) and round via `prog-div53`.
   (def- prog-norm-div ((num (list i64)) (den (list i64)) (be i64)) -> f64
     (cond ((fx>= (bn-cmp num den 0) 0) (prog-norm-div num (bn-dbl den) (fx+ be 1)))
           ((and (fx> be -1074) (fx< (bn-cmp (bn-dbl num) den 0) 0)) (prog-norm-div (bn-dbl num) den (fx- be 1)))
           ((fx> be 971) -1.0)
           (t (prog-div53 num den 53 0 be))))
-
   ;; First non-zero digit index in `s[i..me)` ignoring `.`, or `-1` when all digits are zero.
   (def- find-nz ((s str) (i i64) (me i64)) -> i64
-    (cond ((fx>= i me) -1) ((or (fx= (lim/lim-b-at s i) 48) (fx= (lim/lim-b-at s i) 46)) (find-nz s (fx+ i 1) me)) (t i)))
-
-  ;; Convert exact decimal slice `s[fnz..me)` with base-10 exponent `de` into IEEE-754 `f64` (`-1.0` on overflow).
-  (def- prog-bn-f64 ((s str) (fnz i64) (me i64) (de i64)) -> f64
-    (let* ((pk (prog-cut770 s fnz me 0 -1)) (cut (fxshr pk 12)) (nd0 (fxand (fxshr pk 1) 2047)) (st? (fx= (fxand pk 1) 1))
-           (nd (if st? (fx+ nd0 1) nd0)) (e10 (fx- de (fx- nd 1)))
-           (be0 (_cu/imax (fx- (lim/lim-fxd (fx* de 3321928) 1000000) 52) -1074)) (sh (fx- e10 be0))
-           (n0 (bn-parse-dec s fnz cut 0 1 nil)) (n1 (if st? (bn-mul1 n0 10 1 nil) n0))
-           (num (bn-mul-p (bn-mul-p n1 nil (_cu/imax e10 0)) t (_cu/imax sh 0)))
-           (den (bn-mul-p (bn-mul-p (list 1) nil (_cu/imax (fx- 0 e10) 0)) t (if (fx< sh 0) (fx- 53 sh) 53))))
-      (prog-norm-div num den be0)))
-
+    (if (fx>= i me) -1 (let ((b (lim/lim-b-at s i))) (if (or (fx= b 48) (fx= b 46)) (find-nz s (fx+ i 1) me) i))))
   ;; Parse HTML `<progress>` `value`/`max` attribute into finite non-negative `f64` (negative finite -> `0.0`, invalid/non-finite -> `-1.0`).
   (def- prog-parse ((raw str)) -> f64
     (let* ((s (w17/v17-trim raw)) (n (len s)))
@@ -688,9 +584,15 @@
                   (if (fx< fnz 0) 0.0
                     (let* ((ex (if (fx= me n) 0 (fx- (fxshr er 19) 1000000000000)))
                            (de (fx+ ex (fx- (if (fx< dot 0) me dot) (if (or (fx< dot 0) (fx< fnz dot)) (fx+ fnz 1) fnz))))
-                           (v (cond ((fx> de 308) -1.0) ((fx< de -324) 0.0) (t (prog-bn-f64 s fnz me de)))))
+                           (v (cond ((fx> de 308) -1.0) ((fx< de -324) 0.0)
+                                    (t (let* ((pk (prog-cut770 s fnz me 0 -1)) (cut (fxshr pk 12)) (nd0 (fxand (fxshr pk 1) 2047)) (st? (fx= (fxand pk 1) 1))
+                                              (nd (if st? (fx+ nd0 1) nd0)) (e10 (fx- de (fx- nd 1)))
+                                              (be0 (_cu/imax (fx- (lim/lim-fxd (fx* de 3321928) 1000000) 52) -1074)) (sh (fx- e10 be0))
+                                              (n0 (bn-parse-dec s fnz cut 0 1 nil)) (n1 (if st? (bn-mul1 n0 10 1 nil) n0))
+                                              (num (bn-mul-p (bn-mul-p n1 nil (_cu/imax e10 0)) t (_cu/imax sh 0)))
+                                              (den (bn-mul-p (bn-mul-p (list 1) nil (_cu/imax (fx- 0 e10) 0)) t (if (fx< sh 0) (fx- 53 sh) 53))))
+                                         (prog-norm-div num den be0))))))
                       (if (or (f64< v 0.0) (not neg?)) v 0.0)))))))))))
-
   ;; Compute `<progress>` fill percentage `[0..100]`, or `-1` when `val-s` is indeterminate/invalid.
   (def c4-progress-pct ((val-s str) (max-s str)) -> i64
     (let ((v (prog-parse val-s)))
@@ -699,13 +601,11 @@
                  (if (not (f64< v m)) 100
                    (let ((hi? (not (f64< v 1.0e305))))
                      (_cu/clampi (f2i (f64/ (f64* (if hi? (f64* v 0.0009765625) v) 100.0) (if hi? (f64* m 0.0009765625) m))) 0 100))))))))
-
   ;; Parse trimmed CSS number into `(ok? . milli)` (`1.5` -> `(t . 1500)`).
   (def c4-parse-milli ((s str)) -> (pair bool i64)
     (let* ((t0 (w17/v17-trim s)) (n (len t0)))
       (if (or (fx= n 0) (fx> n 24)) (cons nil 0)
-        (let ((pr (c4-parse-micro t0))) (if (fx= (cdr pr) n) (cons t (lim/lim-fxd (car pr) 1000)) (cons nil 0))))))
-
+        (bind (v e) (parse-dec-m t0 n 0) (if (fx= e n) (cons t (lim/lim-fxd v 1000)) (cons nil 0))))))
   ;; Compare MQ4 dimension value `val` against integer reference `ref` (`-2` invalid, else `-1`/`0`/`1`).
   (def- mq-dim-cmp ((val str) (ref i64) (vw i64) (vh i64) (wd i64) (z0? bool) (no-neg? bool)) -> i64
     (if (or (fx< ref (if no-neg? 1 0)) (fx> ref 1000000) (fx< vw 0) (fx> vw 1000000) (fx< vh 0) (fx> vh 1000000)) -2
@@ -713,130 +613,91 @@
         (cond ((fx= (rdim r) wd) (let ((cr (rat-cmp-w (rat-i64 ref) r (rwrk r)))) (if (fx< cr 0) -2 (fx- (fxand cr 3) 1))))
               ((and z0? (fx= (rdim r) 0) (null (mqrat-num r)) (fx< (bytes-find-byte val 0 40) 0)) (if (fx= ref 0) 0 1))
               (t -2)))))
-
   ;; Compare MQ4 length expression `val` against viewport dimension `dim`.
   (def c4-mq-len-cmp ((val str) (dim i64) (vw i64) (vh i64)) -> i64 (mq-dim-cmp val dim vw vh 1 t nil))
-
-  ;; Compare MQ4 resolution expression `val` against `dppx`.
-  (def- c4-mq-res-cmp ((val str) (dppx i64) (unitless? bool)) -> i64 (mq-dim-cmp val dppx 0 0 (if unitless? 0 2) nil t))
-
   ;; Map exact comparison `c` (`-2`=malformed, `-1/0/+1`) via range op `1:<, 2:<=, 3:>, 4:>=, 5:=` to tri-state `1/0/-1`.
   (def- mq-op-cmp ((c i64) (op i64)) -> i64
     (cond ((fx< c -1) -1)
-          ((cond ((fx= op 1) (fx< c 0)) ((fx= op 2) (fx<= c 0)) ((fx= op 3) (fx> c 0)) ((fx= op 4) (fx>= c 0)) (t (fx= c 0))) 1)
+          ((case op ((1) (fx< c 0)) ((2) (fx<= c 0)) ((3) (fx> c 0)) ((4) (fx>= c 0)) (else (fx= c 0))) 1)
           (t 0)))
-
-  ;; Unified paren-aware scanner (`ch=47`: top-level `/`; `ch=41`: matching `)` from opening `(`).
-  (def- mq-find-ch ((s str) (i i64) (n i64) (d i64) (ch i64)) -> i64
-    (if (fx>= i n) -1
-      (let ((b (lim/lim-b-at s i)))
-        (cond ((and (fx= b ch) (fx= d (if (fx= ch 41) 1 0))) i)
-              ((fx= b 40) (mq-find-ch s (fx+ i 1) n (fx+ d 1) ch))
-              ((and (fx= b 41) (fx> d 0)) (mq-find-ch s (fx+ i 1) n (fx- d 1) ch))
-              (t (mq-find-ch s (fx+ i 1) n d ch))))))
-
-  ;; Exact arbitrary-precision comparison of viewport ratio `vw/vh` against MQ4 `<ratio>`.
-  (def- mq-ratio-cmp ((v str) (env i64) (op i64)) -> i64
-    (let* ((s (w17/v17-trim v)) (n (len s)) (sl (mq-find-ch s 0 n 0 47))
-           (c (c4-mq-ratio-cmp (fxand (fxshr env 3) 1048575) (fxshr env 23)
-                (w17/v17-trim (if (fx< sl 0) s (sub s 0 sl))) (if (fx< sl 0) "1" (w17/v17-trim (sub s (fx+ sl 1) n))))))
-      (if (fx= c -3) (if (or (fx= op 1) (fx= op 2)) 1 0) (mq-op-cmp c op))))
-
-  ;; Shared fixed render-environment media keyword table.
-  (def- css-mq-env-kw ((kv str)) -> i64
-    (c4-tab-k "|hover:hover=1|hover:none=0|pointer:fine=1|pointer:coarse=0|pointer:none=0|prefers-contrast:no-preference=1|prefers-contrast:more=0|prefers-contrast:high=0|prefers-contrast:forced=0|prefers-contrast:less=0|forced-colors:none=1|forced-colors:active=0|scripting:none=1|scripting:enabled=0|scripting:initial-only=0|" kv -1))
-
-  ;; Range operator helpers (`<`, `>`, `=`, flip, feature kind & evaluation).
+  ;; Range operator helpers (`<`, `>`, `=`, feature kind & evaluation).
   (def- c4-media-op-pos ((c str) (i i64) (n i64)) -> i64
-    (cond ((fx>= i n) -1) ((or (fx= (lim/lim-b-at c i) 60) (fx= (lim/lim-b-at c i) 62) (fx= (lim/lim-b-at c i) 61)) i) (t (c4-media-op-pos c (fx+ i 1) n))))
+    (if (fx>= i n) -1 (let ((b (lim/lim-b-at c i))) (if (and (fx>= b 60) (fx<= b 62)) i (c4-media-op-pos c (fx+ i 1) n)))))
   (def- media-op-code ((c str) (p i64) (n i64)) -> i64
-    (let ((eq (and (fx< (fx+ p 1) n) (fx= (lim/lim-b-at c (fx+ p 1)) 61))))
-      (cond ((fx= (lim/lim-b-at c p) 60) (if eq 2 1)) ((fx= (lim/lim-b-at c p) 62) (if eq 4 3)) (t 5))))
+    (let ((b (lim/lim-b-at c p)) (eq (and (fx< (fx+ p 1) n) (fx= (lim/lim-b-at c (fx+ p 1)) 61))))
+      (cond ((fx= b 60) (if eq 2 1)) ((fx= b 62) (if eq 4 3)) (t 5))))
   (def- media-range-fk ((tok str)) -> i64
     (c4-tab-k "|width=1|device-width=1|height=2|device-height=2|aspect-ratio=3|device-aspect-ratio=3|resolution=4|" tok -1))
-  (def- flip-op ((op i64)) -> i64 (cond ((fx<= op 2) (fx+ op 2)) ((fx<= op 4) (fx- op 2)) (t 5)))
   (def- media-range-eval ((fk i64) (op i64) (val str) (env i64)) -> i64
     (let ((vw (fxand (fxshr env 3) 1048575)) (vh (fxshr env 23)))
-      (cond ((fx= fk 3) (mq-ratio-cmp val env op)) ((fx= fk 4) (mq-op-cmp (c4-mq-res-cmp val 1 nil) op))
-            (t (mq-op-cmp (c4-mq-len-cmp val (if (fx= fk 1) vw vh) vw vh) op)))))
+      (cond ((fx= fk 3)
+             (let* ((s (w17/v17-trim val)) (n (len s)) (sl (mq-scan s 0 0 n 4 0))
+                    (c (c4-mq-ratio-cmp vw vh (w17/v17-trim (if (fx< sl 0) s (sub s 0 sl))) (if (fx< sl 0) "1" (w17/v17-trim (sub s (fx+ sl 1) n))))))
+               (if (fx= c -3) (if (or (fx= op 1) (fx= op 2)) 1 0) (mq-op-cmp c op))))
+            ((fx= fk 4) (mq-op-cmp (mq-dim-cmp val 1 0 0 2 nil t) op))
+            (t (mq-op-cmp (mq-dim-cmp val (if (fx= fk 1) vw vh) vw vh 1 t nil) op)))))
   (def- media-range-pair ((a str) (op i64) (b str) (env i64)) -> i64
     (let ((fa (media-range-fk a)) (fb (media-range-fk b)))
-      (cond ((and (fx>= fa 1) (fx< fb 0)) (media-range-eval fa op b env)) ((and (fx>= fb 1) (fx< fa 0)) (media-range-eval fb (flip-op op) a env)) (t -1))))
+      (cond ((and (fx>= fa 1) (fx< fb 0)) (media-range-eval fa op b env))
+            ((and (fx>= fb 1) (fx< fa 0)) (media-range-eval fb (cond ((fx<= op 2) (fx+ op 2)) ((fx<= op 4) (fx- op 2)) (t 5)) a env))
+            (t -1))))
   ;; Tri-state conjunction (`0` dominates `-1`; `1` is identity) for range clauses.
   (def- mq-and ((a i64) (b i64)) -> i64 (cond ((or (fx= a 0) (fx= b 0)) 0) ((and (fx= a 1) (fx= b 1)) 1) (t -1)))
-
-  ;; Tri-state value of a `name: value` media feature against packed `env`.
-  (def- c4-media-feat ((nm0 str) (v str) (env i64)) -> i64
-    (let* ((n0 (len nm0))
-           (pk (cond ((lim/tbl-has? ";any-pointer;any-hover;" nm0) 4)
-                     ((and (fx>= n0 26) (string-eq-at nm0 0 "-webkit-") (string-eq-at nm0 (fx- n0 18) "device-pixel-ratio")) 8)
-                     (t 0)))
-           (nm1 (if (fx> pk 0) (sub nm0 pk n0) nm0)) (l1 (len nm1))
-           (op (cond ((and (fx> l1 4) (string-eq-at nm1 0 "min-")) 4) ((and (fx> l1 4) (string-eq-at nm1 0 "max-")) 2) (t 5)))
-           (b0 (if (fx= op 5) nm1 (sub nm1 4 l1))) (bk (media-range-fk b0))
-           (nk (c4-tab-k "|prefers-color-scheme=1|prefers-reduced-motion=2|orientation=3|color=4|min-color=5|monochrome=6|" nm1 -1)))
-      (cond
-        ((and (fx>= bk 1) (fx<= bk 4)) (media-range-eval bk op v env))
-        ((and (fx= pk 8) (lim/lim-se? b0 "device-pixel-ratio")) (mq-op-cmp (c4-mq-res-cmp v 1 t) op))
-        ((and (fx>= nk 1) (fx<= nk 3))
-         (let ((k (c4-tab-k "|1dark=1|1light=0|2reduce=1|2no-preference=0|3portrait=1|3landscape=0|" (cat (bytes-byte (fx+ 48 nk)) v) -1)))
-           (cond ((fx< k 0) -1) ((not (fx= (fxand (fxshr env (fx- nk 1)) 1) 0)) k) (t (fx- 1 k)))))
-        ((fx>= nk 4)
-         (let* ((pr (w17/v17-parse-css-int v)) (iv (cdr pr)))
-           (cond ((or (not (car pr)) (fx< iv 0)) -1) ((cond ((fx= nk 6) (fx= iv 0)) ((fx= nk 4) (fx= iv 8)) (t (fx<= iv 8))) 1) (t 0))))
-        (t (css-mq-env-kw (cat (cat nm1 ":") v))))))
-
-  ;; Media Queries 4 range clause `(width >= 768px)`, `(aspect-ratio >= 1 / 1)`, or `(768px <= width < 1024px)`.
-  (def- c4-media-range ((c str) (p1 i64) (env i64)) -> i64
-    (let* ((n (len c)) (op1 (media-op-code c p1 n)) (e1 (fx+ p1 (fx- 2 (fxand op1 1))))
-           (a (w17/v17-trim (sub c 0 p1))) (p2 (c4-media-op-pos c e1 n)))
-      (if (fx< p2 0) (media-range-pair a op1 (w17/v17-trim (sub c e1 n)) env)
-        (let* ((op2 (media-op-code c p2 n)) (b (w17/v17-trim (sub c e1 p2)))
-               (d (w17/v17-trim (sub c (fx+ p2 (fx- 2 (fxand op2 1))) n)))
-               (same (or (and (fx<= op1 2) (fx<= op2 2)) (and (or (fx= op1 3) (fx= op1 4)) (or (fx= op2 3) (fx= op2 4))))))
-          (if (and same (fx>= (media-range-fk b) 1)) (mq-and (media-range-pair a op1 b env) (media-range-pair b op2 d env)) -1)))))
-
   ;; MQ4 separator, identifier, paren, and Kleene tri-state clause helpers.
   (def- mq-sep? ((b i64)) -> bool (or (_cu/ws?-2 b) (fx= b 31)))
   (def- mq-skip-sep ((s str) (i i64) (n i64)) -> i64 (if (and (fx< i n) (mq-sep? (lim/lim-b-at s i))) (mq-skip-sep s (fx+ i 1) n) i))
   (def- mq-kw? ((q str) (kw str)) -> bool (let ((k (len kw))) (and (fx> (len q) k) (string-eq-at q 0 kw) (mq-sep? (lim/lim-b-at q k)))))
   (def- mq-or ((a i64) (b i64)) -> i64 (cond ((or (fx= a 1) (fx= b 1)) 1) ((or (fx< a 0) (fx< b 0)) -1) (t 0)))
-  (def- mq-not ((a i64)) -> i64 (if (fx< a 0) a (fx- 1 a)))
   (def- mq-word-end ((q str) (i i64) (n i64)) -> i64
-    (if (and (fx< i n) (not (mq-sep? (lim/lim-b-at q i))) (not (fx= (lim/lim-b-at q i) 40)) (not (fx= (lim/lim-b-at q i) 41))) (mq-word-end q (fx+ i 1) n) i))
-  (def- mq-id-go ((s str) (i i64) (n i64)) -> bool
-    (if (fx>= i n) t
-      (let ((b (lim/lim-b-at s i)))
-        (if (or (and (fx>= b 97) (fx<= b 122)) (and (fx>= b 48) (fx<= b 57)) (fx= b 45) (fx= b 95)) (mq-id-go s (fx+ i 1) n) nil))))
-  (def- mq-type-id? ((s str) (n i64)) -> bool
-    (and (fx> n 0)
-         (let* ((b0 (lim/lim-b-at s 0)) (d? (fx= b0 45)) (j (if d? 1 0)))
-           (and (fx< j n)
-                (let ((b (lim/lim-b-at s j))) (or (and (fx>= b 97) (fx<= b 122)) (fx= b 95) (and d? (fx= b 45))))
-                (mq-id-go s (fx+ j 1) n)))))
+    (if (fx>= i n) n (let ((b (lim/lim-b-at q i))) (if (or (mq-sep? b) (fx= b 40) (fx= b 41)) i (mq-word-end q (fx+ i 1) n)))))
   (def- mq-clause ((c str) (env i64) (dep i64)) -> i64
     (let* ((n (len c)) (col (_cu/find-char c 0 n 58)) (op (c4-media-op-pos c 0 n)))
       (cond ((or (fx= n 0) (fx> dep 8)) -1)
             ((fx= (lim/lim-b-at c 0) 40) (mq-terms c 0 n (fxshl (fx+ dep 1) 4) 1 0 env))
             ((and (fx> n 4) (string-eq-at c 0 "not") (mq-sep? (lim/lim-b-at c 3)))
              (let* ((sub-s (w17/v17-trim (sub c (mq-skip-sep c 3 n) n))) (sn (len sub-s)))
-               (if (and (fx>= sn 2) (fx= (lim/lim-b-at sub-s 0) 40) (fx= (mq-find-ch sub-s 0 sn 0 41) (fx- sn 1)))
-                 (mq-not (mq-clause (w17/v17-trim (sub sub-s 1 (fx- sn 1))) env (fx+ dep 1))) -1)))
-            ((fx>= col 0) (c4-media-feat (w17/v17-trim (sub c 0 col)) (w17/v17-trim (sub c (fx+ col 1) n)) env))
-            ((fx>= op 0) (c4-media-range c op env))
+               (if (and (fx>= sn 2) (fx= (lim/lim-b-at sub-s 0) 40) (fx= (mq-scan sub-s 0 0 sn 2 0) (fx- sn 1)))
+                 (let ((r (mq-clause (w17/v17-trim (sub sub-s 1 (fx- sn 1))) env (fx+ dep 1)))) (if (fx< r 0) r (fx- 1 r))) -1)))
+            ((fx>= col 0)
+             (let* ((nm0 (w17/v17-trim (sub c 0 col))) (v (w17/v17-trim (sub c (fx+ col 1) n))) (n0 (len nm0))
+                    (pk (cond ((lim/tbl-has? ";any-pointer;any-hover;" nm0) 4)
+                              ((and (fx>= n0 26) (string-eq-at nm0 0 "-webkit-") (string-eq-at nm0 (fx- n0 18) "device-pixel-ratio")) 8)
+                              (t 0)))
+                    (nm1 (if (fx> pk 0) (sub nm0 pk n0) nm0)) (l1 (len nm1))
+                    (op (if (fx> l1 4) (cond ((string-eq-at nm1 0 "min-") 4) ((string-eq-at nm1 0 "max-") 2) (t 5)) 5))
+                    (b0 (if (fx= op 5) nm1 (sub nm1 4 l1))) (bk (media-range-fk b0))
+                    (nk (c4-tab-k "|prefers-color-scheme=1|prefers-reduced-motion=2|orientation=3|color=4|min-color=5|monochrome=6|hover=7|pointer=8|prefers-contrast=9|forced-colors=:|scripting=;|" nm1 -1)))
+               (cond
+                 ((fx>= bk 1) (media-range-eval bk op v env))
+                 ((and (fx= pk 8) (lim/lim-se? b0 "device-pixel-ratio")) (mq-op-cmp (mq-dim-cmp v 1 0 0 0 nil t) op))
+                 ((and (fx>= nk 4) (fx<= nk 6))
+                  (let* ((pr (w17/v17-parse-css-int v)) (iv (lim/lim-kd pr)))
+                    (cond ((or (not (lim/lim-ka pr)) (fx< iv 0)) -1) ((cond ((fx= nk 6) (fx= iv 0)) ((fx= nk 4) (fx= iv 8)) (t (fx<= iv 8))) 1) (t 0))))
+                 ((fx>= nk 1)
+                  (let ((k (c4-tab-k "|1dark=1|1light=0|2reduce=1|2no-preference=0|3portrait=1|3landscape=0|7hover=1|7none=0|8fine=1|8coarse=0|8none=0|9no-preference=1|9more=0|9high=0|9forced=0|9less=0|:none=1|:active=0|;none=1|;enabled=0|;initial-only=0|" (cat (bytes-byte (fx+ 48 nk)) v) -1)))
+                    (cond ((or (fx< k 0) (fx>= nk 7)) k) ((not (fx= (fxand (fxshr env (fx- nk 1)) 1) 0)) k) (t (fx- 1 k)))))
+                 (t -1))))
+            ((fx>= op 0)
+             (let* ((op1 (media-op-code c op n)) (e1 (fx+ op (fx- 2 (fxand op1 1))))
+                    (a (w17/v17-trim (sub c 0 op))) (p2 (c4-media-op-pos c e1 n)))
+               (if (fx< p2 0) (media-range-pair a op1 (w17/v17-trim (sub c e1 n)) env)
+                 (let* ((op2 (media-op-code c p2 n)) (b (w17/v17-trim (sub c e1 p2)))
+                        (d (w17/v17-trim (sub c (fx+ p2 (fx- 2 (fxand op2 1))) n))))
+                   (if (and (fx<= op1 4) (fx<= op2 4) (eq (fx<= op1 2) (fx<= op2 2)) (fx>= (media-range-fk b) 1))
+                     (mq-and (media-range-pair a op1 b env) (media-range-pair b op2 d env)) -1)))))
             ((lim/lim-se? c "prefers-reduced-motion") (if (fx= (fxand env 2) 0) 0 1))
             (t (c4-tab-k "|color=1|hover=1|any-hover=1|pointer=1|any-pointer=1|width=1|height=1|resolution=1|orientation=1|prefers-color-scheme=1|monochrome=0|grid=0|scripting=0|prefers-contrast=0|forced-colors=0|" c -1)))))
   (def- mq-terms ((q str) (i0 i64) (n i64) (m i64) (ac i64) (oc i64) (env i64)) -> i64
-    (let ((i (mq-skip-sep q i0 n)) (st (fxand m 7)) (dep (fxand (fxshr m 4) 15)) (cnt (fxshr m 8)))
+    (let ((i (mq-skip-sep q i0 n)) (st (fxand m 7)) (m0 (fxand m -8)) (dep (fxand (fxshr m 4) 15)) (cnt (fxshr m 8)))
       (cond
         ((fx>= i n) (cond ((or (fx= st 0) (fx= st 3) (fx= st 6)) -1) ((fx= st 4) oc) (t ac)))
         ((fx>= cnt 8) -1)
         ((fx= (lim/lim-b-at q i) 40)
          (if (not (or (fx= st 0) (fx= st 3) (fx= st 6))) -1
-           (let ((cp (mq-find-ch q i n 0 41)))
+           (let ((cp (mq-scan q i i n 2 0)))
              (if (fx< cp 0) -1
                (let ((v (mq-clause (w17/v17-trim (sub q (fx+ i 1) cp)) env dep)) (ns (cond ((fx= st 0) 1) ((fx= st 3) 2) (t 4))))
-                 (mq-terms q (fx+ cp 1) n (fx+ (fxor (fxand m -8) ns) 256) (mq-and ac v) (mq-or oc v) env))))))
+                 (mq-terms q (fx+ cp 1) n (fx+ (fxor m0 ns) 256) (mq-and ac v) (mq-or oc v) env))))))
         (t
          (let* ((e (mq-word-end q i n)) (w (sub q i e)))
            (cond
@@ -845,23 +706,554 @@
               (let ((and? (fx= (lim/lim-b-at w 0) 97)))
                 (if (and (fx< e n) (mq-sep? (lim/lim-b-at q e))
                          (if and? (or (fx= st 1) (fx= st 2) (fx= st 5)) (and (fx= (fxand m 8) 0) (or (fx= st 1) (fx= st 4)))))
-                  (mq-terms q e n (fxor (fxand m -8) (if and? 3 6)) ac oc env) -1)))
+                  (mq-terms q e n (fxor m0 (if and? 3 6)) ac oc env) -1)))
              ((or (not (fx= st 0)) (fx> dep 0)) -1)
              (t (let* ((kw (c4-tab-k "|screen=1|all=1|print=0|speech=0|not=2|only=2|layer=2|" w -1))
-                       (v (cond ((or (fx= kw 0) (fx= kw 1)) kw) ((and (fx< kw 0) (mq-type-id? w (len w))) 0) (t -1))))
-                  (mq-terms q e n (fx+ (fxor (fxand m -8) 13) 256) (mq-and ac v) (mq-or oc v) env)))))))))
-  (def- mq-query ((q0 str) (env i64)) -> bool
-    (let* ((q1 (w17/v17-trim q0))
-           (mod (cond ((mq-kw? q1 "not") 1) ((mq-kw? q1 "only") 2) (t 0)))
-           (q (if (fx= mod 0) q1 (let ((k0 (mq-skip-sep q1 (if (fx= mod 1) 3 4) (len q1)))) (w17/v17-trim (sub q1 k0 (len q1))))))
-           (qn (len q)))
-      (cond
-        ((fx= qn 0) nil)
-        ((fx= (lim/lim-b-at q 0) 40)
-         (cond ((fx= mod 2) nil)
-               ((fx= mod 1) (and (fx= (mq-find-ch q 0 qn 0 41) (fx- qn 1)) (fx= (mq-clause (w17/v17-trim (sub q 1 (fx- qn 1))) env 0) 0)))
-               (t (fx= (mq-terms q 0 qn 0 1 0 env) 1))))
-        (t (let ((v (mq-terms q 0 qn 8 1 0 env))) (if (fx= mod 1) (fx= v 0) (fx= v 1)))))))
+                       (wn (len w))
+                       (id? (and (fx> wn 0)
+                                 (let* ((b0 (lim/lim-b-at w 0)) (d? (fx= b0 45)) (j (if d? 1 0)))
+                                   (and (fx< j wn)
+                                        (let ((b (lim/lim-b-at w j))) (or (and (fx>= b 97) (fx<= b 122)) (fx= b 95) (and d? (fx= b 45))))
+                                        (all-alpha-lower? w (fx+ j 1) wn t)))))
+                       (v (cond ((or (fx= kw 0) (fx= kw 1)) kw) ((and (fx< kw 0) id?) 0) (t -1))))
+                  (mq-terms q e n (fx+ (fxor m0 13) 256) (mq-and ac v) (mq-or oc v) env)))))))))
   ;; True when any query in comma-separated list `qs` matches packed MQ4 environment `env`.
   (def c4-media-any ((qs (list str)) (env i64)) -> bool
-    (cond ((null qs) nil) ((mq-query (car qs) env) t) (t (c4-media-any (cdr qs) env)))))
+    (if (null qs) nil
+      (let* ((q1 (w17/v17-trim (lim/lim-hd qs)))
+             (mod (cond ((mq-kw? q1 "not") 1) ((mq-kw? q1 "only") 2) (t 0)))
+             (q (if (fx= mod 0) q1 (let ((k0 (mq-skip-sep q1 (if (fx= mod 1) 3 4) (len q1)))) (w17/v17-trim (sub q1 k0 (len q1))))))
+             (qn (len q))
+             (hit (cond
+                    ((fx= qn 0) nil)
+                    ((fx= (lim/lim-b-at q 0) 40)
+                     (cond ((fx= mod 2) nil)
+                           ((fx= mod 1) (and (fx= (mq-scan q 0 0 qn 2 0) (fx- qn 1)) (fx= (mq-clause (w17/v17-trim (sub q 1 (fx- qn 1))) env 0) 0)))
+                           (t (fx= (mq-terms q 0 qn 0 1 0 env) 1))))
+                    (t (let ((v (mq-terms q 0 qn 8 1 0 env))) (if (fx= mod 1) (fx= v 0) (fx= v 1)))))))
+        (or hit (c4-media-any (lim/lim-tl qs) env)))))
+  ;; Linearize 8-bit sRGB channel `c` (`0..255`) into `[0..1000000]` via exact WCAG 2.1 / CSS Color 4 transfer curve.
+  (def- srgb8-lin ((c i64)) -> i64 (xfer-c4 3 (lim/lim-fxd (fx+ (fx* c 1000000) 127) 255)))
+  ;; CSS Color 5 `contrast-color(<color>)`: black (`0x000000FF`) or white (`0xFFFFFFFF`) with higher WCAG 2.1 contrast against `rgba`.
+  (def c4-contrast-color ((rgba i64)) -> i64
+    (let ((lr (srgb8-lin (fxand (fxshr rgba 24) 255))) (lg (srgb8-lin (fxand (fxshr rgba 16) 255))) (lb (srgb8-lin (fxand (fxshr rgba 8) 255))))
+      (if (fx> (fx+ (fx* 2126 lr) (fx+ (fx* 7152 lg) (fx* 722 lb))) 1791287847) 255 4294967295)))
+  ;; --- Shared CSS Color 4/5 (`#hex`, `rgb()`, `hsl()`, `color-mix()`, RCS, `light-dark()`, `contrast-color()`) & Tokenizers ---
+  ;; Safe O(k) string-list element lookup defaulting to `d`.
+  (def- nth-s ((xs (list str)) (k i64) (d str)) -> str
+    (cond ((null xs) d) ((fx<= k 0) (lim/lim-hd xs)) (t (nth-s (lim/lim-tl xs) (fx- k 1) d))))
+  ;; Hex value of `s[i..e)`, or `-1` if any byte is not ASCII hex (shared with `css_core`).
+  (def c4-hex-val ((s str) (i i64) (e i64) (acc i64)) -> i64
+    (if (fx>= i e) acc
+      (let ((h (_cu/hex-val (lim/lim-b-at s i)))) (if (fx< h 0) -1 (c4-hex-val s (fx+ i 1) e (fx+ (fxshl acc 4) h))))))
+  ;; Whitespace- or `0x1F`-separated top-level tokens of a CSS value (`col?=t` also splits on `,`/`/`; `rem >= 0` caps count).
+  (def c4-value-tokens ((s str) (i i64) (n i64) (st0 i64) (depth i64) (rem i64) (col? bool) (acc (list str))) -> (list str)
+    (cond
+      ((fx= rem 0) (lim/lim-rv acc))
+      ((fx>= i n) (lim/lim-rv (if (fx> i st0) (cons (sub s st0 i) acc) acc)))
+      ((and (not col?) (let ((b (lim/lim-b-at s i))) (or (fx= b 34) (fx= b 39))))
+       (let ((e (w17/v17-css-string-end s (fx+ i 1) n (lim/lim-b-at s i))))
+         (c4-value-tokens s (if (fx< e n) (fx+ e 1) n) n st0 depth rem col? acc)))
+      ((and (not col?) (fx= (lim/lim-b-at s i) 40)) (c4-value-tokens s (fx+ i 1) n st0 (fx+ depth 1) rem col? acc))
+      ((and (not col?) (fx= (lim/lim-b-at s i) 41)) (c4-value-tokens s (fx+ i 1) n st0 (if (fx> depth 0) (fx- depth 1) 0) rem col? acc))
+      ((and (fx= depth 0) (let ((b (lim/lim-b-at s i))) (or (mq-sep? b) (and col? (or (fx= b 44) (fx= b 47))))))
+       (if (fx> i st0) (c4-value-tokens s (fx+ i 1) n (fx+ i 1) 0 (if (fx> rem 0) (fx- rem 1) rem) col? (cons (sub s st0 i) acc))
+         (c4-value-tokens s (fx+ i 1) n (fx+ i 1) 0 rem col? acc)))
+      (t (c4-value-tokens s (fx+ i 1) n st0 depth rem col? acc))))
+  ;; First top-level byte `ch` (`,`, `/`, or `]`) in `s[i..end)` outside `(...)`/`[...]` (when `ch==44`) and optionally strings/escapes (`q?=t`), or `-1`.
+  (def c4-find-top-ch ((s str) (i i64) (end i64) (d i64) (ch i64) (q? bool)) -> i64
+    (if (fx>= i end) -1
+      (let ((b (lim/lim-b-at s i)))
+        (if (and (fx= b ch) (fx= d 0)) i
+          (let ((ni (cond ((and q? (or (fx= b 34) (fx= b 39))) (let ((e (w17/v17-css-string-end s (fx+ i 1) end b))) (if (fx< e end) (fx+ e 1) end)))
+                          ((and q? (fx= b 92) (fx< (fx+ i 1) end)) (fx+ i 2)) (t (fx+ i 1))))
+                (nd (cond ((fx= ch 93) d) ((or (fx= b 40) (and (fx= ch 44) (fx= b 91))) (fx+ d 1))
+                          ((and (or (fx= b 41) (and (fx= ch 44) (fx= b 93))) (fx> d 0)) (fx- d 1)) (t d))))
+            (c4-find-top-ch s ni end nd ch q?))))))
+  ;; Split `s[i..n)` on top-level commas capped at `rem` trimmed segments (shared with `web_v14`).
+  (def c4-split-top-cm ((s str) (i i64) (n i64) (rem i64) (acc (list str))) -> (list str)
+    (if (fx<= rem 0) (lim/lim-rv acc)
+      (let ((e (c4-find-top-ch s i n 0 44 t)))
+        (if (fx< e 0) (lim/lim-rv (cons (w17/v17-trim (sub s i n)) acc))
+          (c4-split-top-cm s (fx+ e 1) n (fx- rem 1) (cons (w17/v17-trim (sub s i e)) acc))))))
+  ;; Decode one `rgb()`/`hsl()` channel token (`mul=1/255`, or `-1..-4` for HSL S/L).
+  (def- color-chan ((tok str) (mul i64)) -> i64
+    (let* ((n (len tok)) (pr (c4-parse-micro tok)) (v (lim/lim-fxd (lim/lim-ka pr) 1000)) (e (lim/lim-kd pr))
+           (pct? (and (fx= (fx+ e 1) n) (fx= (lim/lim-b-at tok e) 37))))
+      (cond ((or (fx= e 0) (not (or (fx= e n) pct?)) (and (or (fx= mul -2) (fx= mul -4)) (not pct?))) (if (fx< mul 0) -999999999 -1))
+            ((fx< mul 0) (if (or (fx= mul -1) (fx= mul -2)) (_cu/clampi v 0 100000000) (_cu/clampi v -10000000 10000000)))
+            (pct? (_cu/clampi (lim/lim-fxd (fx+ (fx* v 255) 50000) 100000) 0 255))
+            (t (_cu/clampi (lim/lim-fxd (fx+ (fx* v mul) 500) 1000) 0 255)))))
+  ;; Scan delimiter counts `(commas<<16) | slashes` inside `s[i..end)`.
+  (def- color-delims ((s str) (i i64) (end i64) (cc i64) (sc i64)) -> i64
+    (if (fx>= i end) (fxor (fxshl cc 16) sc)
+      (let ((b (lim/lim-b-at s i))) (color-delims s (fx+ i 1) end (if (fx= b 44) (fx+ cc 1) cc) (if (fx= b 47) (fx+ sc 1) sc)))))
+  ;; Extract `(values legacy-comma? args)` (3 or 4 tokens) from `fn(...)`, or `(values nil nil)`.
+  (def- color-fn-args ((s str) (n i64)) -> (values bool (list str))
+    (if (or (fx< n 2) (fx> n (len s)) (not (fx= (lim/lim-b-at s (fx- n 1)) 41))) (values nil nil)
+      (let ((lp (_cu/find-char s 0 n 40)))
+        (if (fx< lp 0) (values nil nil)
+          (let* ((a0 (fx+ lp 1)) (b0 (fx- n 1)) (dm (color-delims s a0 b0 0 0)) (cc (fxshr dm 16)) (sc (fxand dm 65535))
+                 (as (c4-value-tokens s a0 b0 a0 0 6 t nil)) (k (len as))
+                 (ok (and (or (fx= k 3) (fx= k 4)) (if (fx> cc 0) (and (fx= sc 0) (fx= cc (fx- k 1))) (and (fx<= sc 1) (fx= sc (fx- k 3)))))))
+            (if ok (values (fx> cc 0) as) (values nil nil)))))))
+  ;; Pack up to 3 RGB channel tokens into 24-bit integer, or `-1`.
+  (def- rgb-pack-go ((as (list str)) (rem i64) (leg? bool) (pm i64) (acc i64)) -> i64
+    (if (or (fx<= rem 0) (null as)) acc
+      (let* ((tk (lim/lim-hd as)) (tn (len tk)) (c (color-chan tk 1))
+             (bit (if (and (fx> tn 0) (fx= (lim/lim-b-at tk (fx- tn 1)) 37)) 2 1)) (pm1 (fxor pm bit)))
+        (if (or (fx< c 0) (and leg? (fx= pm1 3))) -1 (rgb-pack-go (lim/lim-tl as) (fx- rem 1) leg? pm1 (fxor (fxshl acc 8) c))))))
+  ;; Decode an `rgb(...)` / `rgba(...)` prefix `s[0, n)` to 0xRRGGBBAA, or -1.
+  (def c4-rgb-rgba ((s str) (n i64)) -> i64
+    (bind (leg as) (color-fn-args s n)
+      (if (null as) -1
+        (let* ((rgb (rgb-pack-go as 3 leg 0 0)) (t3 (nth-s as 3 "")) (a (if (fx= (len t3) 0) 255 (color-chan t3 255))))
+          (if (or (fx< rgb 0) (fx< a 0)) -1 (fxor (fxshl rgb 8) a))))))
+  ;; One RGB channel (0..255) of micro-degree hue `hu`, saturation `s` and lightness `l` (`100% = 100000`).
+  (def- hsl-chan ((nn i64) (hu i64) (s i64) (l i64)) -> i64 (let* ((k (lim/lim-fxmod (fx+ (fx* nn 1000) (lim/lim-fxd hu 30000)) 12000))
+           (a (lim/lim-fxd (fx* s (_cu/imin l (fx- 100000 l))) 100000)) (am0 (fx* a (_cu/clampi (_cu/imin (fx- k 3000) (fx- 9000 k)) -1000 1000)))
+           (c (fx- l (lim/lim-fxd (fx+ am0 (if (fx< am0 0) -500 500)) 1000)))) (_cu/clampi (lim/lim-fxd (fx+ (fx* c 255) (if (fx< c 0) -50000 50000)) 100000) 0 255)))
+  ;; Pack `(hu, sa, li, a)` into 0xRRGGBBAA.
+  (def- pack-hsl ((hu i64) (sa i64) (li i64) (a i64)) -> i64
+    (if (or (fx< hu 0) (fx= sa -999999999) (fx= li -999999999) (fx< a 0)) -1
+      (fxor (fxshl (hsl-chan 0 hu sa li) 24) (fxor (fxshl (hsl-chan 8 hu sa li) 16) (fxor (fxshl (hsl-chan 4 hu sa li) 8) a)))))
+  ;; Decode one `hsl()` channel token allowing `"none" -> 0` in modern syntax.
+  (def- hsl-c ((tk str) (leg bool) (mul i64)) -> i64 (if (and (not leg) (lim/lim-se? tk "none")) 0 (color-chan tk mul)))
+  ;; Decode an `hsl(...)` / `hsla(...)` prefix `s[0, n)` to 0xRRGGBBAA, or -1.
+  (def c4-hsl-rgba ((s str) (n i64)) -> i64
+    (bind (leg as) (color-fn-args s n)
+      (if (null as) -1
+        (let* ((t0 (lim/lim-hd as)) (t3 (nth-s as 3 ""))
+               (hu (if (lim/lim-se? t0 "none") (if leg -1 0) (c4-angle-udeg t0))))
+          (pack-hsl hu (hsl-c (nth-s as 1 "") leg (if leg -2 -1)) (hsl-c (nth-s as 2 "") leg (if leg -4 -3))
+            (if (fx= (len t3) 0) 255 (hsl-c t3 leg 255)))))))
+  ;; Parse percentage token `0%..100%` into `0..100000`, or `-1`.
+  (def- pct-u5 ((tok str)) -> i64
+    (let* ((n (len tok)) (pr (c4-parse-micro tok)) (v (lim/lim-fxd (lim/lim-ka pr) 1000)) (e (lim/lim-kd pr)))
+      (if (and (fx> e 0) (fx= (fx+ e 1) n) (fx= (lim/lim-b-at tok e) 37) (fx>= v 0) (fx<= v 100000)) v -1)))
+  ;; Compact 4-arg helper for non-color `c4-value-tokens` slicing `s[a..b)` capped at `mx` tokens.
+  (def- sup-toks ((s str) (a i64) (b i64) (mx i64)) -> (list str) (c4-value-tokens s a b a 0 mx nil nil))
+  ;; Parse one `color-mix()` argument `<color> [pct%]` or `[pct%] <color>` into `((pct+1)<<32)|rgba` (`d <= 16`).
+  (def- mix-arg ((raw str) (d i64)) -> i64 (let* ((ts (sup-toks raw 0 (len raw) 4)) (k (len ts))) (if (or (fx< k 1) (fx> k 2)) -1
+        (let* ((a (lim/lim-hd ts)) (b (nth-s ts 1 "")) (pa (if (fx= k 2) (pct-u5 a) -1)) (pb (if (and (fx= k 2) (fx< pa 0)) (pct-u5 b) -1))
+               (p (if (fx>= pa 0) pa pb)) (r (if (and (fx= k 2) (fx< p 0)) -1 (color-rgba-go (if (fx>= pa 0) b a) t (fx+ d 1)))))
+          (if (fx< r 0) -1 (fxor (fxshl (fx+ p 1) 32) r))))))
+  ;; Premultiplied sRGB RGB-channel loop (`sh = 24, 16, 8`).
+  (def- mix-rgb ((r1 i64) (r2 i64) (sh i64) (a1 i64) (a2 i64) (w1 i64) (w2 i64) (ad i64) (acc i64)) -> i64 (if (or (fx<= sh 0) (fx<= ad 0)) acc
+      (let* ((c1 (fxand (fxshr r1 sh) 255)) (c2 (fxand (fxshr r2 sh) 255)) (v (_cu/clampi (lim/lim-fxd (fx+ (fx+ (fx* (fx* c1 a1) w1) (fx* (fx* c2 a2) w2)) (fxshr ad 1)) ad) 0 255))) (mix-rgb r1 r2 (fx- sh 8) a1 a2 w1 w2 ad (fxor acc (fxshl v sh))))))
+  ;; Unpack sRGB `0xRRGGBB__` into `hue-mdeg | (sat_u6 << 20) | (light_u6 << 40)` (`hue = 400000` for achromatic; bit 0 = `1` snaps near-integer gradient hues, `0` keeps exact hue for relative colors).
+  (def c4-rgb->hsl ((c i64)) -> i64
+    (let* ((r (fxand (fxshr c 24) 255)) (g (fxand (fxshr c 16) 255)) (b (fxand (fxshr c 8) 255))
+           (mn (_cu/imin (_cu/imin g b) r)) (mx (_cu/imax (_cu/imax g b) r)) (d (fx- mx mn))
+           (e0 (fxshl (lim/lim-fxd (fx* (fx+ mx mn) 1000000) 510) 40)))
+      (if (fx= d 0) (fxor 400000 e0)
+        (let* ((h0 (cond ((fx= mx r) (fx+ (lim/lim-fxd (fx* (fx- g b) 60000) d) 360000))
+                         ((not (fx= mx g)) (fx+ 240000 (lim/lim-fxd (fx* (fx- r g) 60000) d)))
+                         (t (fx+ 120000 (lim/lim-fxd (fx* (fx- b r) 60000) d)))))
+               (h (if (fx= (fxand c 1) 1) (let ((rm (fx- (lim/lim-fxmod (fx+ h0 500) 1000) 500))) (if (fx>= 30255 (fx* (_cu/iabs rm) d)) (fx- h0 rm) h0)) h0)))
+          (fxor (lim/lim-fxmod h 360000) (fxor e0 (fxshl (lim/lim-fxd (fx* d 1000000) (_cu/imin (fx+ mx mn) (fx- 510 (fx+ mx mn)))) 20)))))))
+  ;; Resolve 3 `rgb(from ...)` channels recursively into 0xRRGGBBAA (`-1` on invalid).
+  (def- rcs-rgb-go ((ch (list str)) (r0 i64) (g0 i64) (b0 i64) (sh i64) (acc i64)) -> i64 (if (null ch) acc
+      (let* ((tk (lim/lim-hd ch)) (k (c4-tab-k "|r=1|g=2|b=3|none=4|" tk 0)) (v (cond ((fx= k 1) r0) ((fx= k 2) g0) ((fx= k 3) b0) ((fx= k 4) 0) (t (color-chan tk 1)))))
+        (if (fx< v 0) -1 (rcs-rgb-go (lim/lim-tl ch) r0 g0 b0 (fx- sh 8) (fxor acc (fxshl v sh)))))))
+  ;; Internal CSS color decoder (`mix?=t` enables `color-mix(in srgb, ...)`; nesting depth capped at 16).
+  (def- color-rgba-go ((raw str) (mix? bool) (d i64)) -> i64 (if (fx> d 16) -1 (let* ((s0 (w17/v17-trim raw)) (n (len s0)))
+      (cond ((fx= n 0) -1)
+            ((fx= (lim/lim-b-at s0 0) 35)
+             (if (not (or (fx= n 4) (fx= n 5) (fx= n 7) (fx= n 9))) -1
+               (let ((v (c4-hex-val s0 1 n 0)))
+                 (cond ((fx< v 0) -1) ((fx= n 7) (fxor (fxshl v 8) 255)) ((fx= n 9) v)
+                       (t (let ((w (if (fx= n 4) (fxor (fxshl v 4) 15) v)))
+                            (fxor (fxshl (fx* (fxand (fxshr w 12) 15) 17) 24) (fxor (fxshl (fx* (fxand (fxshr w 8) 15) 17) 16)
+                                (fxor (fxshl (fx* (fxand (fxshr w 4) 15) 17) 8) (fx* (fxand w 15) 17))))))))))
+            (t (let* ((s (if (_cu/has-upper? s0 0 n) (bytes-ascii-downcase s0) s0)) (lp (if (and (fx> n 5) (fx= (lim/lim-b-at s (fx- n 1)) 41)) (bytes-find-byte s 0 40) -1))
+                      (fn (if (fx> lp 0) (sub s 0 lp) "")) (ck (if (and (fx>= lp 3) (fx<= lp 14)) (c4-tab-k "|rgb=1|rgba=1|hsl=2|hsla=2|color-mix=3|light-dark=4|color=5|contrast-color=6|" fn 0) 0)))
+                 (cond ((and (fx> lp 0) (let ((j (w17/v17-skip-ws s (fx+ lp 1) n))) (and (fx<= (fx+ j 5) n) (string-eq-at s j "from") (mq-sep? (lim/lim-b-at s (fx+ j 4))))))
+                        (let ((ts (sup-toks s (fx+ lp 1) (fx- n 1) 8)))
+                          (if (or (not (lim/lim-se? (nth-s ts 0 "") "from")) (null (lim/lim-tl ts))) -1
+                            (let* ((orig (color-rgba-go (nth-s ts 1 "") nil (fx+ d 1))) (rest (lim/lim-tl (lim/lim-tl ts))) (ch (if (fx= ck 5) (if (null rest) nil (lim/lim-tl rest)) rest)))
+                              (if (or (fx< orig 0) (not (fx= (len ch) 3))) -1
+                                (let ((c1 (lim/lim-hd ch)) (c2 (nth-s ch 1 "")) (c3 (nth-s ch 2 "")))
+                                  (cond ((or (fx= ck 1) (fx= ck 2))
+                                         (let ((a0 (fxand orig 255)))
+                                           (if (fx= ck 1) (rcs-rgb-go ch (fxand (fxshr orig 24) 255) (fxand (fxshr orig 16) 255) (fxand (fxshr orig 8) 255) 24 a0)
+                                             (let* ((pk (c4-rgb->hsl (fxand orig -2))) (hu (fxand pk 1048575)))
+                                               (pack-hsl (if (lim/lim-se? c1 "h") (fx* (if (fx= hu 400000) 0 hu) 1000) (c4-angle-udeg c1))
+                                                 (if (lim/lim-se? c2 "s") (lim/lim-fxd (fx+ (fxand (fxshr pk 20) 1048575) 5) 10) (hsl-c c2 nil -1))
+                                                 (if (lim/lim-se? c3 "l") (lim/lim-fxd (fx+ (fxshr pk 40) 5) 10) (hsl-c c3 nil -3)) a0)))))
+                                        ((lim/tbl-has? ";hwb:hwb;lab:lab;oklab:lab;lch:lch;oklch:lch;color:rgb;color:xyz;" (cat fn (cat ":" (cat c1 (cat c2 c3))))) orig) (t -1))))))))
+                   ((fx= ck 1) (c4-rgb-rgba s n)) ((fx= ck 2) (c4-hsl-rgba s n))
+                   ((and mix? (fx= ck 3))
+                    (let ((ps (c4-split-top-cm s 10 (fx- n 1) 4 nil)))
+                      (if (or (not (fx= (len ps) 3)) (not (lim/lim-se? (lim/lim-hd ps) "in srgb"))) -1
+                        (let* ((m1 (mix-arg (nth-s ps 1 "") d)) (m2 (mix-arg (nth-s ps 2 "") d))
+                               (r1 (fxand m1 4294967295)) (r2 (fxand m2 4294967295)) (q1 (fx- (fxshr m1 32) 1)) (q2 (fx- (fxshr m2 32) 1))
+                               (p1 (cond ((fx>= q1 0) q1) ((fx< q2 0) 50000) (t (fx- 100000 q2)))) (p2 (if (fx>= q2 0) q2 (fx- 100000 p1))) (sm (fx+ p1 p2)))
+                          (if (or (fx< m1 0) (fx< m2 0) (fx<= sm 0)) -1
+                            (let* ((w1 (lim/lim-fxd (fx* p1 10000) sm)) (w2 (fx- 10000 w1)) (a1 (fxand r1 255)) (a2 (fxand r2 255)) (ad (fx+ (fx* a1 w1) (fx* a2 w2)))
+                                   (oa (_cu/clampi (lim/lim-fxd (fx+ (fx* ad (_cu/imin sm 100000)) 500000000) 1000000000) 0 255))) (mix-rgb r1 r2 24 a1 a2 w1 w2 ad oa)))))))
+                   ((fx= ck 4) (let ((cm (c4-find-top-ch s 11 (fx- n 1) 0 44 t))) (if (or (fx< cm 0) (fx>= (c4-find-top-ch s (fx+ cm 1) (fx- n 1) 0 44 t) 0)) -1 (color-rgba-go (sub s 11 cm) mix? (fx+ d 1)))))
+                   ((fx= ck 6) (let ((bg (color-rgba-go (sub s 15 (fx- n 1)) mix? (fx+ d 1)))) (if (fx< bg 0) -1 (c4-contrast-color bg))))
+                   (t (css-color4-rgba s n)))))))))
+  ;; Packed 0xRRGGBBAA of any CSS Color 4/5 color value (excluding `color-mix()`), or -1.
+  (def c4-color-rgba ((raw str)) -> i64 (color-rgba-go raw nil 0))
+  ;; Packed 0xRRGGBBAA of any CSS Color 4/5 color value including `color-mix(in srgb, ...)`, or -1.
+  (def c4-color-ext-rgba ((raw str)) -> i64 (color-rgba-go raw t 0))
+  ;; --- Compact `@supports` Property, Value, and Functional Feature Validator ---
+  ;; Advance past a CSS backslash escape starting after `\` at `s[i..n)` (1..6 hex digits + optional single ASCII ws, else 1 byte).
+  (def- sup-esc-end ((s str) (i i64) (n i64) (h i64)) -> i64
+    (cond
+      ((and (fx< i n) (fx< h 6) (fx>= (c4-hex-val s i (fx+ i 1) 0) 0))
+       (sup-esc-end s (fx+ i 1) n (fx+ h 1)))
+      ((fx= h 0) (if (fx< i n) (fx+ i 1) n))
+      ((and (fx< i n) (_cu/ws?-2 (lim/lim-b-at s i))) (fx+ i 1))
+      (t i)))
+  ;; Advance past a CSS identifier in `s[i..n)` (ASCII ident bytes, non-ASCII, or CSS backslash escape).
+  (def- sup-id-end ((s str) (i i64) (n i64)) -> i64
+    (if (fx>= i n) n (let ((b (lim/lim-b-at s i)))
+      (cond ((or (_cu/ident-byte? b) (fx>= b 128)) (sup-id-end s (fx+ i 1) n))
+            ((and (fx= b 92) (fx< (fx+ i 1) n) (not (fx= (lim/lim-b-at s (fx+ i 1)) 10))) (sup-id-end s (sup-esc-end s (fx+ i 1) n 0) n)) (t i)))))
+  ;; Advance past a CSS `<ident-token>` at `s[i..n)` (ASCII alpha/`_`, non-ASCII, `\`, or `-` + ident-start/`-`/`\`), returning end index or `-1`.
+  (def- sup-id? ((s str) (i i64) (n i64)) -> i64
+    (if (fx>= i n) -1
+      (let* ((b (lim/lim-b-at s i))
+             (ok (cond ((or (_cu/name-start? b) (fx>= b 128)) t)
+                       ((fx= b 92) (and (fx< (fx+ i 1) n) (not (fx= (lim/lim-b-at s (fx+ i 1)) 10))))
+                       ((fx= b 45) (and (fx< (fx+ i 1) n) (let ((c (lim/lim-b-at s (fx+ i 1)))) (or (_cu/name-start? c) (fx= c 45) (fx>= c 128) (and (fx= c 92) (fx< (fx+ i 2) n))))))
+                       (t nil))))
+        (if ok (sup-id-end s i n) -1))))
+  ;; Scan top-level `and` (`1`) / `or` (`2`) in `@supports` condition `s[i..n)`: `(first-pos<<2)|op`, `-1` none, `-2` mixed.
+  (def c4-sup-split-op ((s str) (i i64) (n i64) (d i64) (op i64) (pos i64)) -> i64
+    (if (fx>= i n) (if (fx> op 0) (fxor (fxshl pos 2) op) -1)
+      (let ((b (lim/lim-b-at s i)))
+        (cond
+          ((or (fx= b 34) (fx= b 39)) (let ((e (w17/v17-css-string-end s (fx+ i 1) n b))) (c4-sup-split-op s (if (fx< e n) (fx+ e 1) n) n d op pos)))
+          ((or (fx= b 40) (fx= b 91) (fx= b 123)) (c4-sup-split-op s (fx+ i 1) n (fx+ d 1) op pos))
+          ((or (fx= b 41) (fx= b 93) (fx= b 125)) (c4-sup-split-op s (fx+ i 1) n (if (fx> d 0) (fx- d 1) 0) op pos))
+          ((and (fx= d 0) (fx> i 0) (mq-sep? (lim/lim-b-at s (fx- i 1))))
+           (let ((f (cond ((and (fx< (fx+ i 3) n) (string-eq-at s i "and") (mq-sep? (lim/lim-b-at s (fx+ i 3)))) 1)
+                          ((and (fx< (fx+ i 2) n) (string-eq-at s i "or") (mq-sep? (lim/lim-b-at s (fx+ i 2)))) 2) (t 0))))
+             (cond ((fx= f 0) (c4-sup-split-op s (fx+ i 1) n d op pos)) ((and (fx> op 0) (not (fx= op f))) -2)
+                   (t (c4-sup-split-op s (fx+ i (if (fx= f 1) 3 2)) n d f (if (fx> op 0) pos i))))))
+          (t (c4-sup-split-op s (fx+ i 1) n d op pos))))))
+  ;; Trim leading/trailing ASCII whitespace and `0x1F` comment boundaries for `@supports`.
+  (def c4-sup-trim ((s str)) -> str
+    (let* ((a (mq-skip-sep s 0 (len s))) (b (w17/v17-trim-r s (len s) a))
+           (e (if (and (fx> b a) (fx= (lim/lim-b-at s (fx- b 1)) 31)) (w17/v17-trim-r s (fx- b 1) a) b)))
+      (if (fx>= a e) "" (sub s a e))))
+  ;; Shared CSS `<line-style>` code (`1=none|hidden`, `2=visible`, `0=invalid`) and `<line-width>` keyword px (`thin=1`, `medium=3`, `thick=5`, `0=other`).
+  (def c4-bstyle-code ((tok str)) -> i64 (c4-tab-k "|none=1|hidden=1|solid=2|dashed=2|dotted=2|double=2|groove=2|ridge=2|inset=2|outset=2|" tok 0))
+  (def c4-bwidth-kw ((tok str)) -> i64 (c4-tab-k "|thin=1|medium=3|thick=5|" tok 0))
+  ;; True when `tk` is a valid `<length-percentage>` (`pct?=t`) or `<length>` (`pct?=nil`); when `neg?=nil`, rejects any negative literal including fractional `-0.1px`.
+  (def- sup-len-ok? ((tk str) (pct? bool) (neg? bool)) -> bool
+    (if (and (not pct?) (fx>= (bytes-find-byte tk 0 37) 0)) nil
+      (let ((px (w17/v17-eval-css-len-px tk 800 600 800 16 16 nil -65536 65536)))
+        (and (not (fx= px (w17/CSS-MATH-NONE)))
+             (or neg? (fx>= (bytes-find-byte tk 0 40) 0)
+                 (and (fx>= px 0) (or (fx= (len tk) 0) (not (fx= (lim/lim-b-at tk 0) 45)) (fx>= (car (c4-parse-micro tk)) 0))))))))
+  ;; True when `tk` is a valid CSS color (`currentcolor` or Color 4/5).
+  (def- sup-col-ok? ((tk str)) -> bool (or (lim/lim-se? tk "currentcolor") (fx>= (c4-color-ext-rgba tk) 0)))
+  ;; Validate one comma-separated `box-shadow` arm's tokens (2..4 `<length>`s with non-negative blur, optional `inset`, optional color).
+  (def- sup-sh-toks-ok? ((ts (list str)) (nl i64) (nc i64) (ni i64)) -> bool
+    (if (null ts) (and (fx>= nl 2) (fx<= nl 4))
+      (let ((tk (lim/lim-hd ts)))
+        (cond ((lim/lim-se? tk "inset") (and (fx= ni 0) (sup-sh-toks-ok? (lim/lim-tl ts) nl nc 1)))
+              ((sup-len-ok? tk nil (not (fx= nl 2))) (and (fx< nl 4) (sup-sh-toks-ok? (lim/lim-tl ts) (fx+ nl 1) nc ni)))
+              ((sup-col-ok? tk) (and (fx= nc 0) (sup-sh-toks-ok? (lim/lim-tl ts) nl 1 ni)))
+              (t nil)))))
+  (def- sup-sh-arms-ok? ((ps (list str))) -> bool
+    (if (null ps) t (let* ((arm (lim/lim-hd ps)) (ts (sup-toks arm 0 (len arm) 8)))
+      (and (not (null ts)) (sup-sh-toks-ok? ts 0 0 0) (sup-sh-arms-ok? (lim/lim-tl ps))))))
+  ;; Parse `border-*` suffix `s` (`prop[7..]`) into `d | (kind<<2)` (`kind`: 0=side, 1=-width, 2=-style, 3=-color, 4=corner-radius), or `-1` (shared with `web_style`).
+  (def c4-bside-info ((s str)) -> i64
+    (let* ((sn (len s))
+           (d (cond ((string-eq-at s 0 "top") 0) ((string-eq-at s 0 "right") 1) ((string-eq-at s 0 "bottom") 2) ((string-eq-at s 0 "left") 3) (t -1))))
+      (if (fx< d 0) -1
+        (let ((sl (fx- (lim/lim-b-at "3564" d) 48)))
+          (if (fx= sn sl) d
+            (let* ((r (sub s sl sn)) (k (c4-tab-k "|-width=1|-style=2|-color=3|" r -1)))
+              (cond ((fx>= k 0) (fxor d (fxshl k 2)))
+                    ((and (or (fx= d 0) (fx= d 2)) (or (lim/lim-se? r "-left-radius") (lim/lim-se? r "-right-radius"))) (fxor d 16))
+                    (t -1))))))))
+  ;; True when `tk` is a valid CSS `<line-width>` (`thin|medium|thick` or non-negative `<length>`, no `%`).
+  (def- sup-bw-ok? ((tk str)) -> bool (or (fx> (c4-bwidth-kw tk) 0) (sup-len-ok? tk nil nil)))
+  ;; Validate `border` / `border-{side}` shorthand token list (1..3 tokens, at most one width, style, and color).
+  (def- sup-bsh-ok? ((ts (list str)) (nw i64) (ns i64) (nc i64)) -> bool
+    (if (null ts) t
+      (let ((tk (lim/lim-hd ts)))
+        (cond ((fx> (c4-bstyle-code tk) 0) (and (fx= ns 0) (sup-bsh-ok? (lim/lim-tl ts) nw 1 nc)))
+              ((sup-bw-ok? tk) (and (fx= nw 0) (sup-bsh-ok? (lim/lim-tl ts) 1 ns nc)))
+              ((sup-col-ok? tk) (and (fx= nc 0) (sup-bsh-ok? (lim/lim-tl ts) nw ns 1)))
+              (t nil)))))
+  ;; Validate uniform token list `ts` (at most `rem`) for kind `k` (`1`=bw, `2`=bs, `3`=color, `4`=non-neg len-pct, `5`=margin len-pct/auto).
+  (def- sup-toks-ok? ((ts (list str)) (k i64) (rem i64)) -> bool
+    (cond ((null ts) t) ((fx<= rem 0) nil)
+          (t (let ((tk (lim/lim-hd ts)))
+               (and (case k ((1) (sup-bw-ok? tk)) ((2) (fx> (c4-bstyle-code tk) 0)) ((3) (sup-col-ok? tk))
+                            ((4) (sup-len-ok? tk t nil)) (else (or (lim/lim-se? tk "auto") (sup-len-ok? tk t t))))
+                    (sup-toks-ok? (lim/lim-tl ts) k (fx- rem 1)))))))
+  ;; Max token count (1/2/4) for `margin*`/`padding*` property `prop` (prefix len `b0`), or 0 if invalid.
+  (def c4-sup-mp-max ((prop str) (pn i64) (b0 i64)) -> i64
+    (if (fx= pn b0) 4
+      (let* ((s (sub prop b0 pn)) (sn (len s)))
+        (cond ((lim/tbl-has? ";-top;-right;-bottom;-left;" s) 1)
+              ((or (string-eq-at s 0 "-inline") (string-eq-at s 0 "-block"))
+               (let ((k (if (fx= (lim/lim-b-at s 1) 105) 7 6)))
+                 (cond ((fx= sn k) 2) ((let ((r (sub s k sn))) (or (lim/lim-se? r "-start") (lim/lim-se? r "-end"))) 1) (t 0))))
+              (t 0)))))
+  ;; True when `s` is a non-empty valid CSS identifier.
+  (def- sup-id-all? ((s str)) -> bool (let ((n (len s))) (and (fx> n 0) (fx= (sup-id? s 0 n) n))))
+  ;; True when `s[0..e)` is a balanced CSS quoted string literal (`"..."` or `'...'`).
+  (def- sup-qstr? ((s str) (e i64)) -> bool (and (fx>= e 2) (let ((q (lim/lim-b-at s 0))) (and (or (fx= q 34) (fx= q 39)) (fx= (w17/v17-css-string-end s 1 e q) (fx- e 1))))))
+  ;; Validate `content` token list (`alt?=t`: alt-text after `/` accepts strings and `attr()`/`counter()`/`counters()`/`url()`).
+  (def- sup-cnt-toks-ok? ((ts (list str)) (alt? bool)) -> bool
+    (if (null ts) t
+      (let* ((tk (lim/lim-hd ts)) (tn (len tk))
+             (q (if (and (fx> tn 3) (string-eq-at tk 0 "no-")) (sub tk 3 tn) tk))
+             (lp (if (and (fx>= tn 6) (fx= (lim/lim-b-at tk (fx- tn 1)) 41)) (bytes-find-byte tk 0 40) -1))
+             (ok (cond
+                   ((sup-qstr? tk tn) t)
+                   ((and (not alt?) (or (lim/lim-se? q "open-quote") (lim/lim-se? q "close-quote"))) t)
+                   ((fx> lp 2)
+                    (let* ((fk (c4-tab-k "|url=1|attr=2|counter=3|counters=4|" (sub tk 0 lp) 0))
+                           (in (if (fx> fk 0) (w17/v17-trim (sub tk (fx+ lp 1) (fx- tn 1))) "")) (inn (len in)))
+                      (cond ((fx= inn 0) nil) ((fx= fk 1) t)
+                            ((fx= fk 2) (let ((a (if (fx= (lim/lim-b-at in 0) 124) 1 0))) (fx> (sup-id? in a inn) a)))
+                            (t (let* ((cm (c4-find-top-ch in 0 inn 0 44 t)) (nm (w17/v17-trim (sub in 0 (if (fx< cm 0) inn cm))))
+                                      (st (if (fx>= cm 0) (w17/v17-trim (sub in (fx+ cm 1) inn)) "")) (stn (len st)))
+                                 (and (sup-id-all? nm) (not (lim/tbl-has? ";none;inherit;initial;unset;" nm))
+                                      (if (fx= fk 3) (or (fx< cm 0) (sup-id-all? st))
+                                        (and (fx> cm 0) (fx>= stn 2)
+                                             (let* ((cm2 (c4-find-top-ch st 0 stn 0 44 t)) (qe (if (fx< cm2 0) stn (w17/v17-trim-r st cm2 0))))
+                                               (and (sup-qstr? st qe) (or (fx< cm2 0) (sup-id-all? (w17/v17-trim (sub st (fx+ cm2 1) stn))))))))))))))
+                   (t nil))))
+        (and ok (sup-cnt-toks-ok? (lim/lim-tl ts) alt?)))))
+  ;; Compact `transform-origin` keyword code: `0=left, 1=center, 2=right, 4=top, 6=bottom`, `-1` other (shared with `web_v14`).
+  (def c4-ori-kw ((lo str)) -> i64 (if (fx< (len lo) 0) (c4-ori-kw lo) (c4-tab-k "|left=0|center=1|right=2|top=4|bottom=6|" lo -1)))
+  ;; Classify one `transform-origin` token (`-1`=invalid, `0`=len/pct, `1`=horiz kw, `2`=vert kw, `3`=center).
+  (def- ori-cls ((tk str) (k i64)) -> i64 (cond ((fx< k 0) (if (sup-len-ok? tk t t) 0 -1)) ((fx= k 1) 3) ((fx< k 4) 1) (t 2)))
+  ;; Binary-search exact base-10^9 quotient digit `q` in `[lo, hi]` such that `q * ms <= r`.
+  (def- bn-qdig ((r (list i64)) (ms (list i64)) (lo i64) (hi i64)) -> i64
+    (if (fx>= lo hi) lo
+      (let ((mid (fxshr (fx+ (fx+ lo hi) 1) 1)))
+        (if (fx>= (bn-cmp r (bn-mul1 ms mid 0 nil) 0) 0) (bn-qdig r ms mid hi) (bn-qdig r ms lo (fx- mid 1))))))
+  ;; Leading value of bignum `xs` as `f64` after skipping its `k` lowest limbs.
+  (def- bn-lead ((xs (list i64)) (k i64)) -> f64
+    (cond ((null xs) 0.0) ((fx> k 0) (bn-lead (lim/lim-tl xs) (fx- k 1)))
+          (t (f64+ (i2f (lim/lim-hd xs)) (f64* 1.0e9 (bn-lead (lim/lim-tl xs) 0))))))
+  ;; Exact quotient `floor(r / m)` (`< 10^9`) from a top-3-limb estimate (error `<= 1`) corrected by exact comparison.
+  (def- bn-qest ((r (list i64)) (m (list i64))) -> i64
+    (let* ((k (fx- (len m) 3)) (q (f2i (f64/ (bn-lead r k) (bn-lead m k))))) (bn-qdig r m (fx- q 1) (fx+ q 1))))
+  ;; Exact base-10^9 bignum remainder `r mod m` by limb-shifted subtraction from shift `k = len(r) - len(m)` down.
+  (def- bn-mod-go ((r (list i64)) (m (list i64)) (k i64)) -> (list i64)
+    (if (or (null r) (fx< k 0)) r
+      (let ((ms (bn-pre0 m k)))
+        (bn-mod-go (if (fx< (bn-cmp r ms 0) 0) r (bn-as r (bn-mul1 ms (bn-qest r ms) 0 nil) t 0 nil)) m (fx- k 1)))))
+  ;; Reduce exact `MqRat` angle modulo 360 in exact BigInt arithmetic (exact `|angle| <= 10^20 deg` check, signed mod before half-up rounding to `[0, 359999999]` micro-degrees).
+  (def c4-rat-udeg ((r MqRat)) -> i64
+    (let ((err -200000000000))
+      (if (fx< (mqrat-hdr r) 0) err
+        (let* ((nn (mqrat-num r)) (dd (mqrat-den r)) (e10 (mqrat-e10 r)) (md (fx+ (fx* 9 (fx- (len nn) (len dd))) e10)))
+          (cond
+            ((or (null nn) (fx<= md -16)) 0)
+            ((fx> md 29) err)
+            (t
+             (let* ((d0 (bn-mul10 dd (fx- 0 e10))) (n0 (bn-mul10 nn e10)))
+               (if (fx> (bn-cmp n0 (bn-mul10 d0 20) 0) 0) err
+                 (let* ((m1 (bn-mul1 d0 360 0 nil)) (mag (bn-mod-go n0 m1 (fx- (len n0) (len m1))))
+                        (r0 (if (and (rneg r) (not (null mag))) (bn-as m1 mag t 0 nil) mag))
+                        (u0 (bn-qest (bn-as (bn-mul1 r0 2000000 0 nil) d0 nil 0 nil) (bn-dbl d0))))
+                   (if (fx>= u0 360000000) 0 u0))))))))))
+  ;; Parse CSS angle (plain angle, bare degrees, or math fn requiring `dim=3`) at depth 0 into exact `MqRat` and add to optional `prev`; returns `(rat-err)` (`hdr < 0`) only on invalid angle or BigInt limb overflow.
+  (def c4-angle-acc ((prev (? MqRat)) (tok str)) -> MqRat
+    (let* ((r (mq-eval-rat tok 0 nil))
+           (d (rdim r)))
+      (cond
+        ((not (or (fx= d 3) (and (fx= d 0) (fx< (bytes-find-byte tok 0 40) 0)))) (rat-err))
+        ((null prev) r)
+        (t (rat-op prev r 43 3 2048)))))
+  ;; True when every unit suffix in CSS math `<number-percentage>` expression `s[i..n)` is absent or `%`.
+  (def- tr-pct-only? ((s str) (i i64) (n i64)) -> bool
+    (if (fx>= i n) t
+      (let* ((b (lim/lim-b-at s i)) (e0 (fx+ i 1)))
+        (if (or (_cu/digit? b) (and (fx= b 46) (fx< e0 n) (_cu/digit? (lim/lim-b-at s e0))))
+          (let* ((j0 (_cu/digit-end s i n)) (j1 (if (and (fx< j0 n) (fx= (lim/lim-b-at s j0) 46)) (_cu/digit-end s (fx+ j0 1) n) j0))
+                 (j2 (if (and (fx< j1 n) (fx= (lim/lim-b-at s j1) 37)) (fx+ j1 1) j1)))
+            (and (or (fx>= j2 n) (let ((b2 (lim/lim-b-at s j2))) (and (not (_cu/ascii-alpha? b2)) (not (fx= b2 37))))) (tr-pct-only? s j2 n)))
+          (tr-pct-only? s e0 n)))))
+  ;; Validate one CSS transform argument against kind: `0` `<number>`, `1` `<number-percentage>`, `2` `<length-percentage>`, `3` `<length>`, `4` `<angle>` (shared with `web_v14`).
+  (def c4-tr-arg-ok? ((tok str) (k i64)) -> bool
+    (let ((n (len tok)))
+      (if (fx= n 0) nil
+        (let ((p (lim/lim-kd (c4-parse-micro tok))))
+          (cond ((fx<= p 0)
+                 (and (fx>= (bytes-find-byte tok 0 40) 0)
+                      (cond ((fx= k 4) (fx>= (mqrat-hdr (c4-angle-acc nil tok)) 0))
+                            ((or (and (fx= k 1) (not (tr-pct-only? tok 0 n))) (and (fx= k 3) (fx>= (bytes-find-byte tok 0 37) 0))) nil)
+                            (t (let ((mv (w17/v17-eval-css-math tok 100 100 100 16 16)))
+                                 (and (w17/cssmathval-ok mv) (or (fx= k 1) (fx= (w17/cssmathval-dim mv) (if (fx= k 0) 0 1)))))))))
+                ((fx<= k 1) (or (fx= p n) (and (fx= k 1) (fx= (fx+ p 1) n) (fx= (lim/lim-b-at tok p) 37))))
+                (t (let ((u (bytes-ascii-downcase (sub tok p n))))
+                     (cond ((fx= (len u) 0) (c4-exact-zero? (sub tok 0 p)))
+                           ((fx= k 4) (fx= (c4-unit-kind u) 2))
+                           ((lim/lim-se? u "%") (fx= k 2))
+                           (t (let ((uk (c4-unit-kind u))) (or (fx= uk 1) (fx= uk 5))))))))))))
+  ;; True when transform arguments `xs` satisfy uniform kind `k >= 0` or per-position kind digits `ks[i..]` (`k < 0`).
+  (def- tr-args-ok? ((xs (list str)) (ks str) (i i64) (k i64)) -> bool
+    (let ((e0 (fx>= i (len ks))))
+      (cond ((null xs) (or (fx>= k 0) e0)) ((and (fx< k 0) e0) nil)
+            ((not (c4-tr-arg-ok? (lim/lim-hd xs) (if (fx>= k 0) k (fx- (lim/lim-b-at ks i) 48)))) nil)
+            (t (tr-args-ok? (lim/lim-tl xs) ks (fx+ i 1) k)))))
+  ;; Table-driven CSS Transforms Level 1/2 validator (`fk = group*4 + axis`, or `-1` invalid; single source of truth for `web_v14` and `@supports`).
+  (def c4-tr-fn-fk ((raw-nm str) (args (list str)) (vw i64) (vh i64) (em-px i64)) -> i64
+    (let ((fnm (bytes-ascii-downcase raw-nm)))
+      (if (or (fx= (len raw-nm) 0) (not (lim/lim-se? (w17/v17-trim raw-nm) raw-nm)) (fx>= (bytes-find-byte fnm 0 124) 0) (fx>= (bytes-find-byte fnm 0 58) 0)) -1
+        (let* ((pat (cat (cat "|" fnm) ":"))
+               (tbl "|rotate:114?|rotatez:114?|rotatey:114>|rotatex:114=|translatex:1121|translatez:1133|scalez:1117|translate3d:3360|scale:1214|skew:1248|rotate3d:447<|translate:1220|scale3d:3314|skewx:1149|skewy:114:|scalex:1115|matrix:660@|scaley:1116|matrix3d:gg0A|translatey:1122|perspective:115B|")
+               (idx (string-find tbl pat 0)))
+          (if (fx< idx 0) -1
+            (let* ((p (fx+ (len pat) idx)) (b0 (lim/lim-b-at tbl p)) (b1 (lim/lim-b-at tbl (fx+ p 1)))
+                   (lo (if (fx= b0 103) 16 (fx- b0 48))) (kd (fx- (lim/lim-b-at tbl (fx+ p 2)) 48))
+                   (ok (and (fx>= (len args) lo) (fx<= (len args) (if (fx= b1 103) 16 (fx- b1 48)))
+                            (cond ((fx<= kd 4) (tr-args-ok? args "" 0 kd))
+                                  ((fx= kd 5) (let ((a0 (lim/lim-hd args)))
+                                                (or (lim/lim-se? (bytes-ascii-downcase a0) "none")
+                                                    (and (fx> (len a0) 0) (not (fx= (lim/lim-b-at a0 0) 45)) (c4-tr-arg-ok? a0 3)
+                                                         (or (fx< (bytes-find-byte a0 0 40) 0) (fx>= (w17/cssmathval-q16 (w17/v17-eval-css-math a0 vw vh 100 em-px 16)) 0))))))
+                                  (t (tr-args-ok? args (if (fx= kd 6) "223" "0004") 0 -1))))))
+              (if ok (fx- (lim/lim-b-at tbl (fx+ p 3)) 48) -1)))))))
+  ;; Validate CSS `<transform-list>` in `lo[i..n)` (allows chained `rotate(90deg)scale(2)` with zero space after `)`, capped at 16 functions).
+  (def- sup-tr-ok? ((lo str) (i i64) (n i64) (cnt i64)) -> bool
+    (let ((j (mq-skip-sep lo i n)))
+      (if (or (fx>= j n) (fx>= cnt 16)) (and (fx>= j n) (fx> cnt 0))
+        (let* ((op (bytes-find-byte lo j 40)) (cl (if (fx> op j) (mq-scan lo op op n 2 0) -1)))
+          (and (fx>= cl 0) (fx>= (c4-tr-fn-fk (sub lo j op) (c4-split-top-cm lo (fx+ op 1) cl 17 nil) 800 600 16) 0)
+               (sup-tr-ok? lo (fx+ cl 1) n (fx+ cnt 1)))))))
+  ;; Unified `@supports` value validator (`mode`: `0..4`=border kind with `mx`, `5`=margin/padding (`mx`: `max|(m?<<3)`), `6`=box-shadow, `7`=content, `8`=transform-origin, `9`=transform).
+  (def c4-sup-val-ok? ((mode i64) (mx i64) (lo str)) -> bool
+    (let ((n (len lo)))
+      (cond
+        ((fx<= mode 5)
+         (let* ((k (if (fx= mode 5) (if (fx> (fxand mx 8) 0) 5 4) mode)) (m (if (fx= mode 5) (fxand mx 7) mx))
+                (ts (sup-toks lo 0 n (fx+ m 1))))
+           (and (not (null ts)) (fx<= (len ts) m) (if (fx= k 0) (sup-bsh-ok? ts 0 0 0) (sup-toks-ok? ts k m)))))
+        ((fx= mode 6)
+         (or (lim/lim-se? lo "none") (let ((ps (c4-split-top-cm lo 0 n 8 nil))) (and (not (null ps)) (sup-sh-arms-ok? ps)))))
+        ((fx= mode 8)
+         (let* ((ts (sup-toks lo 0 n 4)) (nt (len ts)))
+           (and (fx>= nt 1) (fx<= nt 3)
+                (let* ((t0 (lim/lim-hd ts)) (k0 (c4-ori-kw t0)))
+                  (if (fx= nt 1) (or (fx>= k0 0) (sup-len-ok? t0 t t))
+                    (let* ((r1 (lim/lim-tl ts)) (t1 (lim/lim-hd r1)) (a (ori-cls t0 k0)) (b (ori-cls t1 (c4-ori-kw t1))))
+                      (and (fx>= a 0) (fx>= b 0) (or (fx= a 0) (fx= b 0) (not (fx= a b)) (fx= a 3))
+                           (or (not (fx= a 2)) (fx> b 0)) (or (not (fx= b 1)) (fx> a 0))
+                           (or (fx< nt 3) (sup-len-ok? (lim/lim-hd (lim/lim-tl r1)) nil t)))))))))
+        ((fx= mode 9) (or (lim/lim-se? lo "none") (sup-tr-ok? lo 0 n 0)))
+        (t (or (lim/lim-se? lo "none") (lim/lim-se? lo "normal")
+               (let ((sl (c4-find-top-ch lo 0 n 0 47 t)))
+                 (if (fx< sl 0)
+                   (let ((ts (sup-toks lo 0 n 8))) (and (not (null ts)) (sup-cnt-toks-ok? ts nil)))
+                   (and (fx< (c4-find-top-ch lo (fx+ sl 1) n 0 47 t) 0)
+                        (let ((l (sup-toks lo 0 sl 8)) (r (sup-toks lo (fx+ sl 1) n 8)))
+                          (and (not (null l)) (not (null r)) (sup-cnt-toks-ok? l nil) (sup-cnt-toks-ok? r t)))))))))))
+  ;; Validate attribute selector interior `s[i..n)` (`[attr]` or `[attr op val [i|s]]`).
+  (def- sup-attr-ok? ((s str) (i0 i64) (n0 i64)) -> bool
+    (let* ((a (w17/v17-skip-ws s i0 n0)) (e (w17/v17-trim-r s n0 a)))
+      (if (fx>= a e) nil
+        (let* ((b0 (lim/lim-b-at s a)) (a01 (fx+ a 1)) (ne0 (sup-id? s a e)) (ne1 (fx+ ne0 1))
+               (a1 (cond ((fx= b0 124) a01)
+                         ((and (fx= b0 42) (fx< a01 e) (fx= (lim/lim-b-at s a01) 124)) (fx+ a 2))
+                         ((and (fx> ne0 a) (fx< ne1 e) (fx= (lim/lim-b-at s ne0) 124) (not (fx= (lim/lim-b-at s ne1) 61))) ne1) (t a)))
+               (ne (if (fx= a1 a) ne0 (sup-id? s a1 e))) (j (if (fx> ne a1) (w17/v17-skip-ws s ne e) -1)))
+          (cond ((fx< j 0) nil) ((fx>= j e) t)
+                (t (let* ((b (lim/lim-b-at s j)) (j1 (if (or (fx= b 126) (fx= b 124) (fx= b 94) (fx= b 36) (fx= b 42)) (fx+ j 1) j))
+                          (v0 (if (and (fx< j1 e) (fx= (lim/lim-b-at s j1) 61)) (w17/v17-skip-ws s (fx+ j1 1) e) e)))
+                     (if (fx>= v0 e) nil
+                       (let* ((vb (lim/lim-b-at s v0))
+                              (ve (if (or (fx= vb 34) (fx= vb 39))
+                                    (let ((qe (w17/v17-css-string-end s (fx+ v0 1) e vb))) (if (and (fx< qe e) (fx= (lim/lim-b-at s qe) vb)) (fx+ qe 1) -1))
+                                    (sup-id? s v0 e)))
+                              (f0 (if (fx> ve 0) (w17/v17-skip-ws s ve e) -1)))
+                         (and (fx> ve 0) (or (fx>= f0 e) (and (fx= (fx+ f0 1) e) (let ((fb (fxor (lim/lim-b-at s f0) 32))) (or (fx= fb 105) (fx= fb 115)))))))))))))))
+  ;; Advance past ASCII digits in `s[i..n)`.
+  (def- sup-digs-end ((s str) (i i64) (n i64)) -> i64 (if (and (fx< i n) (_cu/digit? (lim/lim-b-at s i))) (sup-digs-end s (fx+ i 1) n) i))
+  ;; Validate CSS `<an+b>` syntax in trimmed lowercase `a` (`of?`: allow trailing `of <selector-list>`, preserving `hbit` = `4` inside `:has()`).
+  (def- sup-anb-ok? ((a str) (dep i64) (of? bool) (hbit i64)) -> bool
+    (let* ((n (len a)) (ofp (if of? (string-find a " of " 0) -1))
+           (s (if (fx> ofp 0) (w17/v17-trim (sub a 0 ofp)) a)) (sn (len s))
+           (rest-ok (if (fx> ofp 0) (let ((rs (w17/v17-trim (sub a (fx+ ofp 4) n)))) (and (fx> (len rs) 0) (sup-sel-ok? rs 0 (len rs) (fx+ dep 1) (fxor 17 hbit) 1))) t)))
+      (and rest-ok (fx> sn 0)
+           (or (lim/tbl-has? ";odd;even;" s)
+               (let* ((b0 (lim/lim-b-at s 0)) (i1 (if (or (fx= b0 43) (fx= b0 45)) 1 0)) (d1 (sup-digs-end s i1 sn)))
+                 (cond ((and (fx> d1 i1) (fx= d1 sn)) t)
+                       ((and (fx< d1 sn) (fx= (lim/lim-b-at s d1) 110))
+                        (let ((j (w17/v17-skip-ws s (fx+ d1 1) sn)))
+                          (if (fx>= j sn) t
+                            (let ((sb (lim/lim-b-at s j)))
+                              (and (or (fx= sb 43) (fx= sb 45))
+                                   (let* ((k (w17/v17-skip-ws s (fx+ j 1) sn)) (d2 (sup-digs-end s k sn)))
+                                     (and (fx> d2 k) (fx= d2 sn))))))))
+                       (t nil)))))))
+  ;; Validate comma-separated `:lang(...)` arguments in `s[i..n)` (each item is a CSS `<ident-token>` or `<string-token>`, including empty `""`/`''`; `st`: `0`=need item, `1`=after item).
+  (def- sup-lang-ok? ((s str) (i i64) (n i64) (st i64)) -> bool
+    (let ((j (w17/v17-skip-ws s i n)))
+      (if (fx>= j n) (fx= st 1)
+        (let ((b (lim/lim-b-at s j)))
+          (cond ((fx= st 1) (and (fx= b 44) (sup-lang-ok? s (fx+ j 1) n 0)))
+                ((or (fx= b 34) (fx= b 39)) (let ((qe (w17/v17-css-string-end s (fx+ j 1) n b))) (and (fx>= qe (fx+ j 1)) (fx< qe n) (fx= (lim/lim-b-at s qe) b) (sup-lang-ok? s (fx+ qe 1) n 1))))
+                (t (let ((e (sup-id? s j n))) (and (fx> e j) (sup-lang-ok? s e n 1)))))))))
+  ;; Advance past the RHS (`*` or `<ident>`) of a CSS namespace `|` at `s[p..n)` (`0` if invalid).
+  (def- sup-ns-rhs ((s str) (p i64) (n i64)) -> i64
+    (cond ((fx>= p n) 0) ((fx= (lim/lim-b-at s p) 42) (fx+ p 1)) (t (let ((e (sup-id? s p n))) (if (fx> e p) e 0)))))
+  ;; Validate one `<complex-selector>` in `s[i..n)` for `@supports selector(...)` (`mode & 3`: `0`=top, `1`=:is/:where/:not, `2`=:has relative; `mode & 4`: inside enclosing `:has()`; `mode & 8`: single compound only (`:host(...)`); `mode & 16`: forbid pseudo-elements; `mode & 32`: sticky after pseudo-element; `comb`: `0`=mid-compound, `1`=need compound, `2`=optional leading combinator in :has, `3`=after ws following compound).
+  (def- sup-sel-ok? ((s str) (i i64) (n i64) (dep i64) (mode i64) (comb i64)) -> bool
+    (let ((ec? (or (fx= comb 0) (fx= comb 3))))
+      (cond ((fx> dep 6) nil) ((fx>= i n) ec?)
+            (t (let* ((b (lim/lim-b-at s i)) (i1 (fx+ i 1)) (mb (fxand mode 3)) (hb (fxand mode 4)) (peb (fxand mode 20))
+                      (inh? (fx> hb 0)) (cmp? (fx> (fxand mode 8) 0)) (ape? (fx> (fxand mode 32) 0)) (no-pe? (or (fx> peb 0) cmp?)))
+                 (cond
+                   ((fx= b 58)
+                    (let* ((pe? (and (fx< i1 n) (fx= (lim/lim-b-at s i1) 58)))
+                           (ns (if pe? (fx+ i 2) i1)) (ne (sup-id? s ns n)) (ne1 (fx+ ne 1)) (nm (if (fx> ne ns) (sub s ns ne) ""))
+                           (fn? (and (fx> ne ns) (fx< ne n) (fx= (lim/lim-b-at s ne) 40))) (rp (if fn? (mq-scan s ne ne n 2 0) ne))
+                           (e (if fn? (fx+ rp 1) ne))
+                           (leg? (and (not fn?) (lim/tbl-has? ";before;after;first-letter;first-line;" nm)))
+                           (pe-ok (or leg? (lim/tbl-has? ";placeholder;selection;marker;backdrop;file-selector-button;details-content;picker-icon;-webkit-slider-thumb;" nm)))
+                           (ok (let ((d1 (fx+ dep 1)) (ne-ok (fx> rp ne1)))
+                                 (cond ((or (fx<= ne ns) (and fn? (fx< rp 0))) nil)
+                                       (pe? (and (not no-pe?) (if fn? (and (lim/lim-se? nm "picker") ne-ok) pe-ok)))
+                                       (fn? (case (c4-tab-k "|is=1|where=1|not=1|has=2|host=3|dir=4|lang=5|" nm 0)
+                                              ((1) (and ne-ok (sup-sel-ok? s ne1 rp d1 (fxor 17 peb) 1)))
+                                              ((2) (and (not inh?) ne-ok (sup-sel-ok? s ne1 rp d1 (fxor 6 peb) 2)))
+                                              ((3) (let* ((ha (w17/v17-skip-ws s ne1 rp)) (he (w17/v17-trim-r s rp ha))) (and (fx< ha he) (sup-sel-ok? s ha he d1 (fxor 24 hb) 1))))
+                                              ((4) (lim/tbl-has? ";ltr;rtl;" (w17/v17-trim (sub s ne1 rp))))
+                                              ((5) (and ne-ok (sup-lang-ok? s ne1 rp 0)))
+                                              (else (and (fx>= (len nm) 9) (string-eq-at nm 0 "nth-") (lim/tbl-has? ";child;last-child;of-type;last-of-type;" (sub nm 4 (len nm)))
+                                                         (sup-anb-ok? (w17/v17-trim (sub s ne1 rp)) dep (fx= (lim/lim-b-at nm (fx- (len nm) 1)) 100) peb)))))
+                                       (t (or (and (not no-pe?) leg?) (lim/tbl-has? ";link;visited;any-link;hover;active;focus;first-child;last-child;empty;root;scope;checked;disabled;enabled;valid;invalid;target;open;host;" nm)))))))
+                      (and ok (sup-sel-ok? s e n dep (if (or pe? leg?) (fxor mode 32) mode) 0))))
+                   (ape? nil)
+                   (t (let* ((ws? (_cu/ws?-2 b)) (cb? (or (fx= b 62) (fx= b 43) (fx= b 126)))
+                             (nxt (cond
+                                    (ws? (if cmp? -1 i1))
+                                    ((fx= b 44) (if (and (fx> mb 0) ec? (fx< i1 n)) i1 -1))
+                                    (cb? (if (and (not cmp?) (not (fx= comb 1)) (fx< i1 n)) i1 -1))
+                                    ((fx= b 91) (let ((rb (c4-find-top-ch s i1 n 0 93 t))) (if (and (fx> rb i1) (sup-attr-ok? s i1 rb)) (fx+ rb 1) -1)))
+                                    ((or (fx= b 46) (fx= b 35)) (let ((e (sup-id? s i1 n))) (if (fx> e i1) e -1)))
+                                    (t (if (fx= comb 0) -1
+                                         (let* ((ty? (or (fx= b 42) (fx= b 124))) (e (if ty? i1 (sup-id? s i n))))
+                                           (cond ((fx<= e i) -1)
+                                                 ((fx= b 124) (sup-ns-rhs s e n))
+                                                 ((and (fx< e n) (fx= (lim/lim-b-at s e) 124)) (sup-ns-rhs s (fx+ e 1) n))
+                                                 (t e))))))))
+                        (and (fx> nxt 0) (sup-sel-ok? s nxt n dep mode (cond (ws? (if (fx= comb 0) 3 comb)) ((fx= b 44) (if (fx= mb 2) 2 1)) (cb? 1) (t 0))))))))))))
+  ;; Evaluate `@supports` functional feature `fn(arg)` (`1`=supported, `0`=unsupported/`<general-enclosed>`, `-1`=unbalanced).
+  (def c4-sup-fn-eval ((fn str) (arg str)) -> i64
+    (if (not (w17/v17-delims-ok? arg 0 (len arg) nil)) -1
+      (let* ((lo (bytes-ascii-downcase (w17/v17-trim arg))) (an (len lo)) (fk (c4-tab-k "|at-rule=1|font-format=2|font-tech=3|selector=4|" fn 0)))
+        (if (case fk
+              ((1) (and (fx> an 1) (fx= (lim/lim-b-at lo 0) 64) (lim/tbl-has? ";media;supports;layer;keyframes;font-face;import;charset;namespace;page;container;property;" (sub lo 1 an))))
+              ((2) (lim/tbl-has? ";opentype;truetype;woff;woff2;collection;embedded-opentype;svg;" lo))
+              ((3) (lim/tbl-has? ";features-opentype;color-colrv0;color-colrv1;color-svg;color-sbix;color-cbdt;variations;palettes;" lo))
+              ((4) (and (fx> an 0) (sup-sel-ok? lo 0 an 0 0 1)))
+              (else nil)) 1 0)))))

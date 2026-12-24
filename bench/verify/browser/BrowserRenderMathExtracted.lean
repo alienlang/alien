@@ -11,60 +11,60 @@ variable [AValModel]
 
 /-- Alien type: (iv : Int) -> (fv : Int) -> (neg : Bool) -> (ovf : Bool) -> (pos : Int) -> Int -/
 def browser_render_math_pn17_pack (__xal_var_iv : AVal) (__xal_var_fv : AVal) (__xal_var_neg : AVal) (__xal_var_ovf : AVal) (__xal_var_pos : AVal) : AVal :=
-  (aGuard (aIn61 __xal_var_iv) (aGuard (aIn61 __xal_var_fv) (aGuard (aIn61 __xal_var_pos) (aRet61 (aFxOr __xal_var_pos (aFxOr (if aTruth __xal_var_ovf then (AVal.int 4096) else (AVal.int 0)) (aFxOr (if aTruth __xal_var_neg then (AVal.int 8192) else (AVal.int 0)) (aFxOr (aFxShl __xal_var_fv (AVal.int 14)) (aFxShl __xal_var_iv (AVal.int 28))))))))))
+  (aGuard (aIn61 __xal_var_iv) (aGuard (aIn61 __xal_var_fv) (aGuard (aIn61 __xal_var_pos) (aRet61 (aFxOr __xal_var_pos (aFxOr (if aTruth __xal_var_ovf then (AVal.int 1024) else (AVal.int 0)) (aFxOr (if aTruth __xal_var_neg then (AVal.int 2048) else (AVal.int 0)) (aFxOr (aFxShl __xal_var_fv (AVal.int 12)) (aFxShl __xal_var_iv (AVal.int 29))))))))))
 
 @[simp] def browser_render_math_pn17_pack_typed (__xal_var_iv : Int) (__xal_var_fv : Int) (__xal_var_neg : Bool) (__xal_var_ovf : Bool) (__xal_var_pos : Int) : Int :=
-  (aFxOrInt __xal_var_pos (aFxOrInt (if _h : __xal_var_ovf then 4096 else 0) (aFxOrInt (if _h : __xal_var_neg then 8192 else 0) (aFxOrInt (aFxShlInt __xal_var_fv 14) (aFxShlInt __xal_var_iv 28)))))
+  (aFxOrInt __xal_var_pos (aFxOrInt (if _h : __xal_var_ovf then 1024 else 0) (aFxOrInt (if _h : __xal_var_neg then 2048 else 0) (aFxOrInt (aFxShlInt __xal_var_fv 12) (aFxShlInt __xal_var_iv 29)))))
 
 /-- Alien type: (pn : Int) -> Int -/
 def browser_render_math_pn17_pos (__xal_var_pn : AVal) : AVal :=
-  (aGuard (aIn61 __xal_var_pn) (aRet61 (aFxAnd __xal_var_pn (AVal.int 4095))))
+  (aGuard (aIn61 __xal_var_pn) (aRet61 (aFxAnd __xal_var_pn (AVal.int 1023))))
 
 def browser_render_math_pn17_pos_int (__xal_var_pn : Int) : Int :=
-  (aFxAndInt __xal_var_pn 4095)
+  (aFxAndInt __xal_var_pn 1023)
 
 @[simp] def browser_render_math_pn17_pos_typed (__xal_var_pn : Int) : Int :=
-  (aFxAndInt __xal_var_pn 4095)
+  (aFxAndInt __xal_var_pn 1023)
 
 /-- Alien type: (pn : Int) -> Int -/
 def browser_render_math_pn17_ovf (__xal_var_pn : AVal) : AVal :=
-  (aGuard (aIn61 __xal_var_pn) (aRet61 (aFxAnd (aFxShr __xal_var_pn (AVal.int 12)) (AVal.int 1))))
+  (aGuard (aIn61 __xal_var_pn) (aRet61 (aFxAnd (aFxShr __xal_var_pn (AVal.int 10)) (AVal.int 1))))
 
 def browser_render_math_pn17_ovf_int (__xal_var_pn : Int) : Int :=
-  (aFxAndInt (aFxShrInt __xal_var_pn 12) 1)
+  (aFxAndInt (aFxShrInt __xal_var_pn 10) 1)
 
 @[simp] def browser_render_math_pn17_ovf_typed (__xal_var_pn : Int) : Int :=
-  (aFxAndInt (aFxShrInt __xal_var_pn 12) 1)
+  (aFxAndInt (aFxShrInt __xal_var_pn 10) 1)
 
 /-- Alien type: (pn : Int) -> Int -/
 def browser_render_math_pn17_neg (__xal_var_pn : AVal) : AVal :=
-  (aGuard (aIn61 __xal_var_pn) (aRet61 (aFxAnd (aFxShr __xal_var_pn (AVal.int 13)) (AVal.int 1))))
+  (aGuard (aIn61 __xal_var_pn) (aRet61 (aFxAnd (aFxShr __xal_var_pn (AVal.int 11)) (AVal.int 1))))
 
 def browser_render_math_pn17_neg_int (__xal_var_pn : Int) : Int :=
-  (aFxAndInt (aFxShrInt __xal_var_pn 13) 1)
+  (aFxAndInt (aFxShrInt __xal_var_pn 11) 1)
 
 @[simp] def browser_render_math_pn17_neg_typed (__xal_var_pn : Int) : Int :=
-  (aFxAndInt (aFxShrInt __xal_var_pn 13) 1)
+  (aFxAndInt (aFxShrInt __xal_var_pn 11) 1)
 
 /-- Alien type: (pn : Int) -> Int -/
 def browser_render_math_pn17_fv (__xal_var_pn : AVal) : AVal :=
-  (aGuard (aIn61 __xal_var_pn) (aRet61 (aFxAnd (aFxShr __xal_var_pn (AVal.int 14)) (AVal.int 16383))))
+  (aGuard (aIn61 __xal_var_pn) (aRet61 (aFxAnd (aFxShr __xal_var_pn (AVal.int 12)) (AVal.int 131071))))
 
 def browser_render_math_pn17_fv_int (__xal_var_pn : Int) : Int :=
-  (aFxAndInt (aFxShrInt __xal_var_pn 14) 16383)
+  (aFxAndInt (aFxShrInt __xal_var_pn 12) 131071)
 
 @[simp] def browser_render_math_pn17_fv_typed (__xal_var_pn : Int) : Int :=
-  (aFxAndInt (aFxShrInt __xal_var_pn 14) 16383)
+  (aFxAndInt (aFxShrInt __xal_var_pn 12) 131071)
 
 /-- Alien type: (pn : Int) -> Int -/
 def browser_render_math_pn17_iv (__xal_var_pn : AVal) : AVal :=
-  (aGuard (aIn61 __xal_var_pn) (aRet61 (aFxShr __xal_var_pn (AVal.int 28))))
+  (aGuard (aIn61 __xal_var_pn) (aRet61 (aFxShr __xal_var_pn (AVal.int 29))))
 
 def browser_render_math_pn17_iv_int (__xal_var_pn : Int) : Int :=
-  (aFxShrInt __xal_var_pn 28)
+  (aFxShrInt __xal_var_pn 29)
 
 @[simp] def browser_render_math_pn17_iv_typed (__xal_var_pn : Int) : Int :=
-  (aFxShrInt __xal_var_pn 28)
+  (aFxShrInt __xal_var_pn 29)
 
 /-- Alien type: (q16 : Int) -> (dim : Int) -> (ops : Int) -> (pos : Int) -> Int -/
 def browser_render_math_pe_pack (__xal_var_q16 : AVal) (__xal_var_dim : AVal) (__xal_var_ops : AVal) (__xal_var_pos : AVal) : AVal :=

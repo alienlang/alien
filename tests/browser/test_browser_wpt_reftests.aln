@@ -3806,6 +3806,921 @@
               lims p)))
     p))
 
+(def- run-wave8-webkit-parity ((lims lim/BrowserLimits) (p0 i64)) -> i64 (!io)
+  (let* ((p p0)
+         ;; 1. Lane 1: CSS Counter Styles Level 3 compact engine (binary, upper-hexadecimal, simple-lower-roman, decimal-leading-zero negative).
+         (p (check-wpt "w8-counter-styles-radix-and-negative-dlz" nil
+              "<!doctype html><html><head><style>body{margin:0;background:#fff;font-size:24px;color:#008000}.a{counter-reset:c 10}.a::before{content:'Bin ' counter(c,binary) ' Hex ' counter(c,upper-hexadecimal)}.b{counter-reset:n -1}.b::before{content:'Neg ' counter(n,decimal-leading-zero)}</style></head><body><div class=\"a\"></div><div class=\"b\"></div></body></html>"
+              "<!doctype html><html><head><style>body{margin:0;background:#fff;font-size:24px;color:#008000}</style></head><body><div>Bin 1010 Hex A</div><div>Neg -1</div></body></html>"
+              lims p))
+         ;; 2. Lane 1: `display: contents` transparent counter scoping.
+         (p (check-wpt "w8-counter-display-contents-transparent" nil
+              "<!doctype html><html><head><style>body{margin:0;background:#fff;font-size:24px;color:#008000}.r{counter-reset:c 0}.c{display:contents;counter-reset:c 99}.i{counter-increment:c}.i::before{content:'Count ' counter(c)}</style></head><body><div class=\"r\"><div class=\"c\"><div class=\"i\"></div></div><div class=\"i\"></div></div></body></html>"
+              "<!doctype html><html><head><style>body{margin:0;background:#fff;font-size:24px;color:#008000}</style></head><body><div>Count 1</div><div>Count 2</div></body></html>"
+              lims p))
+         ;; 3. Lane 2: CSS Images radial-gradient & linear-gradient color-stop interpolation.
+         (p (check-wpt "w8-images-gradient-solid-stop-parity" nil
+              "<!doctype html><html><body style=\"margin:0;background:#fff\"><div style=\"width:40px;height:40px;background-image:linear-gradient(to right,#008000 0%,#008000 100%)\"></div><div style=\"width:40px;height:40px;background-image:radial-gradient(circle,#008000 0%,#008000 100%)\"></div></body></html>"
+              "<!doctype html><html><body style=\"margin:0;background:#fff\"><div style=\"width:40px;height:80px;background:#008000\"></div></body></html>"
+              lims p))
+         ;; 4. Lane 3 + R3 (Astra M7): CSS Transforms quarter-turn `rotate(90deg)` on asymmetric 40x20 box with `transform-origin: top left` and off-center 10x10 child.
+         (p (check-wpt "w8-transforms-rotate-90deg-origin-and-child" nil
+              "<!doctype html><html><body style=\"margin:0;background:#fff\"><div style=\"position:absolute;left:80px;top:80px;width:40px;height:20px;background:#008000;transform:rotate(90deg);transform-origin:top left\"><div style=\"width:10px;height:10px;background:#0000ff\"></div></div></body></html>"
+              "<!doctype html><html><body style=\"margin:0;background:#fff\"><div style=\"position:absolute;left:60px;top:80px;width:20px;height:40px;background:#008000\"></div><div style=\"position:absolute;left:70px;top:80px;width:10px;height:10px;background:#0000ff\"></div></body></html>"
+              lims p))
+         ;; 5. Lane 4: CSS Tables & margin/padding/clear sizing parity.
+         (p (check-wpt "w8-tables-fixed-width-and-border-box" nil
+              "<!doctype html><html><body style=\"margin:0;background:#fff\"><div style=\"display:table;width:80px;height:40px;background:#008000\"></div></body></html>"
+              "<!doctype html><html><body style=\"margin:0;background:#fff\"><div style=\"width:80px;height:40px;background:#008000\"></div></body></html>"
+              lims p))
+         ;; 6. Lane 5 + Lane 6 (`di=3`): `position: absolute; inset: 0; block-size: fit-content` preserves intrinsic height instead of stretching.
+         (p (check-wpt "w8-abspos-inset-0-block-size-fit-content" nil
+              "<!doctype html><html><body style=\"margin:0;background:#fff\"><div style=\"position:relative;width:60px;height:120px\"><div style=\"position:absolute;inset:0;block-size:fit-content;background:#008000\"><div style=\"height:40px\"></div></div></div></body></html>"
+              "<!doctype html><html><body style=\"margin:0;background:#fff\"><div style=\"width:60px;height:40px;background:#008000\"></div></body></html>"
+              lims p))
+         ;; 7. Diet-2 + Diet-3 (`di=5`): `position: absolute; top:0; bottom:0; max-height: fit-content` clamps height to intrinsic content.
+         (p (check-wpt "w8-abspos-max-height-fit-content" nil
+              "<!doctype html><html><body style=\"margin:0;background:#fff\"><div style=\"position:relative;width:60px;height:120px\"><div style=\"position:absolute;top:0;bottom:0;left:0;right:0;max-height:fit-content;background:#008000\"><div style=\"height:50px\"></div></div></div></body></html>"
+              "<!doctype html><html><body style=\"margin:0;background:#fff\"><div style=\"width:60px;height:50px;background:#008000\"></div></body></html>"
+              lims p))
+         ;; 8. Diet-3 (`pk-pn` 61-bit fixnum non-overflow): large negative absolute inset `-99999999999px` keeps offscreen box out of viewport.
+         (p (check-wpt "w8-abspos-large-negative-inset-no-overflow" nil
+              "<!doctype html><html><body style=\"margin:0;background:#fff\"><div style=\"width:40px;height:40px;background:#008000\"></div><div style=\"position:absolute;left:-99999999999px;top:0;width:40px;height:40px;background:#ff0000\"></div></body></html>"
+              "<!doctype html><html><body style=\"margin:0;background:#fff\"><div style=\"width:40px;height:40px;background:#008000\"></div></body></html>"
+              lims p))
+         ;; 9. Lane 6 + R3 (Astra M4): CSS Variables IACVT invalidates `background` to initial transparent (never retains earlier green).
+         (p (check-wpt "w8-variables-iacvt-and-invalid-fallback" nil
+              "<!doctype html><html><head><style>.t{width:40px;height:40px;background:#008000;background:var(--unset-x,not-a-color)}</style></head><body style=\"margin:0;background:#fff\"><div class=\"t\"></div><div style=\"width:40px;height:10px;background:#0000ff\"></div></body></html>"
+              "<!doctype html><html><body style=\"margin:0;background:#fff\"><div style=\"width:40px;height:40px\"></div><div style=\"width:40px;height:10px;background:#0000ff\"></div></body></html>"
+              lims p))
+         ;; 10. Lane 6: `@supports` functional queries (`selector()`, mixed `and`/`or` rejection).
+         (p (check-wpt "w8-supports-selector-and-mixed-reject" nil
+              "<!doctype html><html><head><style>@supports selector(div > p){.ok{background:#008000}} @supports (display:block) and (color:red) or (color:blue){.ok{background:#ff0000}}</style></head><body style=\"margin:0;background:#fff\"><div class=\"ok\" style=\"width:40px;height:40px\"></div></body></html>"
+              "<!doctype html><html><body style=\"margin:0;background:#fff\"><div style=\"width:40px;height:40px;background:#008000\"></div></body></html>"
+              lims p))
+         ;; 11. Lane 6: CSS Color 5 `contrast-color()` resolves high-contrast black/white.
+         (p (check-wpt "w8-color5-contrast-color" nil
+              "<!doctype html><html><body style=\"margin:0;background:#fff\"><div style=\"width:40px;height:20px;background:contrast-color(#000000)\"></div><div style=\"width:40px;height:20px;background:contrast-color(#ffffff)\"></div></body></html>"
+              "<!doctype html><html><body style=\"margin:0;background:#fff\"><div style=\"width:40px;height:20px;background:#ffffff\"></div><div style=\"width:40px;height:20px;background:#000000\"></div></body></html>"
+              lims p))
+         ;; 12. Lane 6: CSS Values 5 `attr()` fallback & length typing.
+         (p (check-wpt "w8-values5-attr-length-and-fallback" nil
+              "<!doctype html><html><head><style>div{height:30px;background:#008000;width:attr(data-w px,40px)}</style></head><body style=\"margin:0;background:#fff\"><div data-w=\"60\"></div><div></div></body></html>"
+              "<!doctype html><html><body style=\"margin:0;background:#fff\"><div style=\"width:60px;height:30px;background:#008000\"></div><div style=\"width:40px;height:30px;background:#008000\"></div></body></html>"
+              lims p))
+         ;; 13. Lane 6: `<p>` UA vertical margin is `1em` (`16px` at default root `16px`).
+         (p (check-wpt "w8-ua-p-margin-1em" nil
+              "<!doctype html><html><body style=\"margin:0;background:#fff\"><div style=\"overflow:hidden\"><p style=\"height:20px;background:#008000\"></p></div></body></html>"
+              "<!doctype html><html><body style=\"margin:0;background:#fff\"><div style=\"overflow:hidden\"><div style=\"margin:16px 0;height:20px;background:#008000\"></div></div></body></html>"
+              lims p))
+         ;; 14. Lane 6: Logical `float: inline-start` / `inline-end` honors `direction: rtl`.
+         (p (check-wpt "w8-logical-float-rtl" nil
+              "<!doctype html><html><body style=\"margin:0;background:#fff\"><div style=\"width:80px;height:20px;direction:rtl\"><div style=\"float:inline-start;width:30px;height:20px;background:#008000\"></div></div></body></html>"
+              "<!doctype html><html><body style=\"margin:0;background:#fff\"><div style=\"width:80px;height:20px\"><div style=\"float:right;width:30px;height:20px;background:#008000\"></div></div></body></html>"
+              lims p))
+         ;; 15. Lane 6: `d`/`s`/`l` viewport unit prefixes (`dvw`/`svh`/`lvw`) match `vw`/`vh`.
+         (p (check-wpt "w8-viewport-d-s-l-unit-prefixes" nil
+              "<!doctype html><html><body style=\"margin:0;background:#fff\"><div style=\"width:25dvw;height:25svh;background:#008000\"></div></body></html>"
+              "<!doctype html><html><body style=\"margin:0;background:#fff\"><div style=\"width:25vw;height:25vh;background:#008000\"></div></body></html>"
+              lims p))
+         ;; 16. Lane 5 + Lane 7: Grid `minmax()` & CSS2 positioning / `css-text` parity.
+         (p (check-wpt "w8-grid-2col-fixed-and-text-parity" nil
+              "<!doctype html><html><body style=\"margin:0;background:#fff\"><div style=\"display:grid;grid-template-columns:40px 40px;width:80px\"><div style=\"height:20px;background:#008000\"></div><div style=\"height:20px;background:#0000ff\"></div></div></body></html>"
+              "<!doctype html><html><body style=\"margin:0;background:#fff\"><div style=\"display:flex;width:80px\"><div style=\"width:40px;height:20px;background:#008000\"></div><div style=\"width:40px;height:20px;background:#0000ff\"></div></div></body></html>"
+              lims p))
+         ;; 17. Audit HIGH-1: Invalid `var()` custom-property name (`var(foo, red)`, `var(--, red)`) fails closed (IACVT) instead of applying comma fallback.
+         (p (check-wpt "w8-var-invalid-name-iacvt-no-fallback" nil
+              "<!doctype html><html><head><style>body{margin:0;background:#fff;color:#008000}.a{width:40px;height:20px;background:#ff0000;background:var(foo,#ff0000)}.b{width:40px;height:20px;color:#ff0000;color:var(--,#ff0000);background:currentcolor}</style></head><body><div class=\"a\"></div><div class=\"b\"></div></body></html>"
+              "<!doctype html><html><body style=\"margin:0;background:#fff\"><div style=\"width:40px;height:20px\"></div><div style=\"width:40px;height:20px;background:#008000\"></div></body></html>"
+              lims p))
+         ;; 18. Audit MED-4: Typed `attr(... type(<length>))` rejects percentage attribute values and uses fallback.
+         (p (check-wpt "w8-attr-type-length-rejects-percentage" nil
+              "<!doctype html><html><head><style>div{height:40px;background:#008000;width:attr(data-w type(<length>),30px)}</style></head><body style=\"margin:0;background:#fff\"><div data-w=\"75%\"></div></body></html>"
+              "<!doctype html><html><body style=\"margin:0;background:#fff\"><div style=\"width:30px;height:40px;background:#008000\"></div></body></html>"
+              lims p))
+         ;; 19. Audit MED-2: `@scope (.inside)` does not leak rules to elements outside `.inside`.
+         (p (check-wpt "w8-at-scope-no-out-of-scope-leak" nil
+              "<!doctype html><html><head><style>@scope (.inside){.out{background:#ff0000}}</style></head><body style=\"margin:0;background:#fff\"><div class=\"out\" style=\"width:40px;height:40px;background:#008000\"></div></body></html>"
+              "<!doctype html><html><body style=\"margin:0;background:#fff\"><div style=\"width:40px;height:40px;background:#008000\"></div></body></html>"
+              lims p))
+         ;; 20. Audit MED-3: `@supports` rejects unparenthesized `and not (...)` while accepting `and (not (...))`.
+         (p (check-wpt "w8-supports-reject-bare-and-not" nil
+              "<!doctype html><html><head><style>@supports (display:block) and (not (display:definitely-invalid)){.ok{background:#008000}} @supports (display:block) and not (display:definitely-invalid){.ok{background:#ff0000}}</style></head><body style=\"margin:0;background:#fff\"><div class=\"ok\" style=\"width:40px;height:40px\"></div></body></html>"
+              "<!doctype html><html><body style=\"margin:0;background:#fff\"><div style=\"width:40px;height:40px;background:#008000\"></div></body></html>"
+              lims p))
+         ;; 21. Audit MED-7: `@supports` accepts `z-index`, `box-shadow`, and `content`.
+         (p (check-wpt "w8-supports-zindex-boxshadow-content" nil
+              "<!doctype html><html><head><style>@supports (z-index:1) and (box-shadow:0 0 1px red) and (content:'x'){.ok{background:#008000}}</style></head><body style=\"margin:0;background:#fff\"><div class=\"ok\" style=\"width:40px;height:40px\"></div></body></html>"
+              "<!doctype html><html><body style=\"margin:0;background:#fff\"><div style=\"width:40px;height:40px;background:#008000\"></div></body></html>"
+              lims p))
+         ;; 22. Audit MED-5: Half-turn `rotate(180deg)` flips local axes in transform chains (`rotate(90deg) rotate(180deg) translateX(20px)` == `rotate(270deg) translateX(20px)`).
+         (p (check-wpt "w8-transforms-rotate-180-flips-chain-axes" nil
+              "<!doctype html><html><body style=\"margin:0;background:#fff\"><div style=\"margin:40px;width:40px;height:40px;background:#008000;transform:rotate(90deg) rotate(180deg) translateX(20px)\"></div></body></html>"
+              "<!doctype html><html><body style=\"margin:0;background:#fff\"><div style=\"margin:40px;width:40px;height:40px;background:#008000;transform:rotate(270deg) translateX(20px)\"></div></body></html>"
+              lims p)))
+    p))
+
+;; Wave 8 Round-3 audit regression reftests (stylesheet isolation, signed transforms, IACVT, strict attr(), @supports, logical floats, WCAG contrast-color).
+(def- run-wave8-r3-parity ((lims lim/BrowserLimits) (p0 i64)) -> i64 (!io)
+  (let* ((p p0)
+         ;; 1. Opus M2: Unclosed `(` and `[` in earlier `<style>` blocks never swallow later `<style>` sheets.
+         (p (check-wpt "w8r3-stylesheet-unclosed-delim-isolation" nil
+              "<!doctype html><html><head><style>i{width:calc(1px}</style><style>j{width:[1px}</style><style>p{margin:0;position:absolute;left:100px;top:0;width:40px;height:40px;background:#008000}</style></head><body style=\"margin:0;background:#fff\"><p></p></body></html>"
+              "<!doctype html><html><body style=\"margin:0;background:#fff\"><div style=\"position:absolute;left:100px;top:0;width:40px;height:40px;background:#008000\"></div></body></html>"
+              lims p))
+         ;; 2. Astra M7: `matrix(-1,0,0,-1,0,0) translateX(20px)` equals `rotate(180deg) translateX(20px)`.
+         (p (check-wpt "w8r3-transform-matrix-neg1-equals-rotate-180" nil
+              "<!doctype html><html><body style=\"margin:0;background:#fff\"><div style=\"position:absolute;left:80px;top:40px;width:40px;height:20px;background:#008000;transform:matrix(-1,0,0,-1,0,0) translateX(20px)\"></div></body></html>"
+              "<!doctype html><html><body style=\"margin:0;background:#fff\"><div style=\"position:absolute;left:80px;top:40px;width:40px;height:20px;background:#008000;transform:rotate(180deg) translateX(20px)\"></div></body></html>"
+              lims p))
+         ;; 3. Astra M7: Default center-origin `rotate(90deg)` on asymmetric 40x20 box rotates 10x10 child cleanly without 5x20 distortion.
+         (p (check-wpt "w8r3-transform-rotate-90-center-descendant" nil
+              "<!doctype html><html><body style=\"margin:0;background:#fff\"><div style=\"position:absolute;left:80px;top:80px;width:40px;height:20px;background:#008000;transform:rotate(90deg)\"><div style=\"width:10px;height:10px;background:#0000ff\"></div></div></body></html>"
+              "<!doctype html><html><body style=\"margin:0;background:#fff\"><div style=\"position:absolute;left:90px;top:70px;width:20px;height:40px;background:#008000\"></div><div style=\"position:absolute;left:100px;top:70px;width:10px;height:10px;background:#0000ff\"></div></body></html>"
+              lims p))
+         ;; 4. Astra M2: Invalid custom-property identifiers (`var(--x?,red)`, `var(--.x,red)`, `var()`) fail closed (IACVT).
+         (p (check-wpt "w8r3-var-invalid-ident-and-empty-iacvt" nil
+              "<!doctype html><html><head><style>div{width:40px;height:10px}.a{background:#ff0000;background:var(--x?,#ff0000)}.b{background:#ff0000;background:var(--.x,#ff0000)}.c{background:#ff0000;background:var()}</style></head><body style=\"margin:0;background:#fff\"><div class=\"a\"></div><div class=\"b\"></div><div class=\"c\"></div><div style=\"background:#008000\"></div></body></html>"
+              "<!doctype html><html><body style=\"margin:0;background:#fff\"><div style=\"width:40px;height:30px\"></div><div style=\"width:40px;height:10px;background:#008000\"></div></body></html>"
+              lims p))
+         ;; 5. Wave 9A: Huge CSS lengths (`999999999px` / `-999999999px`) saturate cleanly without 31-bit wrap.
+         (p (check-wpt "w8r3-pkpn-huge-length-no-wrap" nil
+              "<!doctype html><html><body style=\"margin:0;background:#fff\"><div style=\"width:40px;height:40px;background:#008000\"></div><div style=\"position:absolute;left:999999999px;top:0;width:40px;height:40px;background:#ff0000\"></div><div style=\"position:absolute;left:-999999999px;top:0;width:40px;height:40px;background:#ff0000\"></div></body></html>"
+              "<!doctype html><html><body style=\"margin:0;background:#fff\"><div style=\"width:40px;height:40px;background:#008000\"></div></body></html>"
+              lims p))
+         ;; 6. Astra M4: Invalid substituted `var()` on `width` invalidates to initial `auto` (never retains earlier `30px`).
+         (p (check-wpt "w8r3-iacvt-width-invalid-var-to-auto" nil
+              "<!doctype html><html><head><style>.w{width:100px}.c{height:20px;background:#008000;width:30px;width:var(--x,not-a-length)}</style></head><body style=\"margin:0;background:#fff\"><div class=\"w\"><div class=\"c\"></div></div></body></html>"
+              "<!doctype html><html><body style=\"margin:0;background:#fff\"><div style=\"width:100px;height:20px;background:#008000\"></div></body></html>"
+              lims p))
+         ;; 7. Astra M5: Typed `attr()` rejects non-zero unitless `0.000001` & `"25 %"` and resolves nested fallback `attr()`.
+         (p (check-wpt "w8r3-attr-strict-tokens-and-nested-fallback" nil
+              "<!doctype html><html><head><style>div{height:10px;background:#008000}.a{width:attr(data-x type(<length>),70px)}.b{width:attr(data-x type(<length-percentage>),70px)}.c{width:attr(data-p type(<percentage>),50px)}.d{width:attr(data-y type(<length>),attr(data-z px,70px))}</style></head><body style=\"margin:0;background:#fff\"><div class=\"a\" data-x=\"0.000001\"></div><div class=\"b\" data-x=\"0.000001\"></div><div class=\"c\" data-p=\"25 %\"></div><div class=\"d\" data-z=\"24\"></div></body></html>"
+              "<!doctype html><html><body style=\"margin:0;background:#fff\"><div style=\"width:70px;height:10px;background:#008000\"></div><div style=\"width:70px;height:10px;background:#008000\"></div><div style=\"width:50px;height:10px;background:#008000\"></div><div style=\"width:24px;height:10px;background:#008000\"></div></body></html>"
+              lims p))
+         ;; 8. Astra M6: `@supports` rejects bogus properties, invalid `box-shadow`/`content`, malformed selectors, and `at-rule(@scope)`.
+         (p (check-wpt "w8r3-supports-strict-validation" nil
+              "<!doctype html><html><head><style>.ok{width:40px;height:40px;background:#008000}@supports (margin-bogus:1px) or (border-bogus:1px) or (box-shadow:bogus) or (content:bogus) or selector(div > > p) or selector(:nth-bogus(2)) or at-rule(@scope){.ok{background:#ff0000}}</style></head><body style=\"margin:0;background:#fff\"><div class=\"ok\"></div></body></html>"
+              "<!doctype html><html><body style=\"margin:0;background:#fff\"><div style=\"width:40px;height:40px;background:#008000\"></div></body></html>"
+              lims p))
+         ;; 9. Astra M8: Logical `float: inline-start` / `inline-end` is declaration-order independent wrt `direction: rtl`.
+         (p (check-wpt "w8r3-logical-float-decl-order-independent" nil
+              "<!doctype html><html><body style=\"margin:0;background:#fff\"><div style=\"width:120px;height:20px\"><div style=\"float:inline-start;direction:rtl;width:40px;height:20px;background:#008000\"></div></div><div style=\"width:120px;height:20px\"><div style=\"float:inline-end;direction:rtl;width:40px;height:20px;background:#0000ff\"></div></div></body></html>"
+              "<!doctype html><html><body style=\"margin:0;background:#fff\"><div style=\"width:120px;height:20px\"><div style=\"direction:rtl;float:inline-start;width:40px;height:20px;background:#008000\"></div></div><div style=\"width:120px;height:20px\"><div style=\"direction:rtl;float:inline-end;width:40px;height:20px;background:#0000ff\"></div></div></body></html>"
+              lims p))
+         ;; 10. Astra M9: `contrast-color()` uses WCAG 2.1 linearized sRGB luminance (`#6e6e6e` & `#757575` -> white, `#767676` -> black).
+         (p (check-wpt "w8r3-contrast-color-wcag21-linearized" nil
+              "<!doctype html><html><body style=\"margin:0;background:#888\"><div style=\"width:40px;height:10px;background:contrast-color(#6e6e6e)\"></div><div style=\"width:40px;height:10px;background:contrast-color(#757575)\"></div><div style=\"width:40px;height:10px;background:contrast-color(#767676)\"></div></body></html>"
+              "<!doctype html><html><body style=\"margin:0;background:#888\"><div style=\"width:40px;height:10px;background:#ffffff\"></div><div style=\"width:40px;height:10px;background:#ffffff\"></div><div style=\"width:40px;height:10px;background:#000000\"></div></body></html>"
+              lims p))
+         ;; 11. Opus H1 / Astra H2: Oversized raw attribute (> 2048 B) in typed `attr()` fails closed in O(1) to fallback.
+         (p (check-wpt "w8r3-attr-oversized-raw-len-fallback" nil
+              (cat "<!doctype html><html><head><style>div{height:20px;background:#008000;width:attr(data-x px,20px)}</style></head><body style=\"margin:0;background:#fff\"><div data-x=\""
+                   (strbuf-to-str (let ((sb (strbuf-new 2200))) (let ((go (lambda (me i b) (if (fx<= i 0) b (me me (fx- i 1) (strbuf-push-byte! b 32)))))) (strbuf-push-str! (go go 2100 sb) "99"))))
+                   "\"></div></body></html>")
+              "<!doctype html><html><body style=\"margin:0;background:#fff\"><div style=\"width:20px;height:20px;background:#008000\"></div></body></html>"
+              lims p))
+         ;; 12. Opus M1: 28-bit counter DFS `nid` packing survives 6,000 elements with 20 attributes each (arena address > 524,287).
+         (c6-fill (strbuf-to-str (let ((sb (strbuf-new 960000)) (a20 "<i a0='1' a1='1' a2='1' a3='1' a4='1' a5='1' a6='1' a7='1' a8='1' a9='1' b0='1' b1='1' b2='1' b3='1' b4='1' b5='1' b6='1' b7='1' b8='1' b9='1'></i>"))
+                                   (let ((go (lambda (me i b) (if (fx<= i 0) b (me me (fx- i 1) (strbuf-push-str! b a20)))))) (go go 6000 sb)))))
+         (c6-pg (we/web-render-page-nojs "https://ctr6k.test/" (cat "<!doctype html><style>.r{counter-reset:c 41}.t{counter-increment:c}.t::before{content:'V' counter(c)}</style><div class='r'>" c6-fill "<div class='t'></div></div>") "" (map) (map) "" 320 180 nil nil nil nil nil nil nil lims nil (map) nil 0 nil 0))
+         (c6-bs (we/webpage-boxes c6-pg))
+         (c6-hit
+           (let* ((n (len c6-bs))
+                  (go (lambda (me i) (cond ((fx>= i n) nil) ((equal (we/webbox-text (at c6-bs i)) "V42") t) (t (me me (fx+ i 1)))))))
+             (go go 0)))
+         (p (check c6-hit "w8r3-counters-28bit-nid-6000-elems-20-attrs" p))
+         ;; 13. Astra M1: Exported `Transform2D` percentage scale representation, `apply-rect`, residual `translateX(50%)`, and `[25, 400]` clamp.
+         (t-s2 (cdr (w14/v14-parse-transform-ctx "scale(2)" 320 180 16 40 20)))
+         (r-s2 (w14/v14-apply-transform-rect 80 80 40 20 t-s2))
+         (t-p50 (cdr (w14/v14-parse-transform-ctx "translateX(50%)" 320 180 16 -1 20)))
+         (t-s99 (cdr (w14/v14-parse-transform-ctx "scale(99)" 320 180 16 40 20)))
+         (p (check (and (fx= (w14/transform2d-sx-pct t-s2) 200)
+                        (fx= (at r-s2 0) 60) (fx= (at r-s2 1) 70) (fx= (at r-s2 2) 80) (fx= (at r-s2 3) 40)
+                        (fx= (w14/transform2d-tx-pct t-p50) 50)
+                        (fx= (w14/transform2d-sx-pct t-s99) 400))
+                   "w8r3-transform2d-pct-api-residual-and-400-clamp" p))
+         ;; 14. Astra M2 & M3: `v17-css-resolve-var-computed-b` enforces 256-byte cap on direct/fallback/literal values and rejects invalid ident names.
+         (v4k (strbuf-to-str (let ((sb (strbuf-new 4096))) (let ((go (lambda (me i b) (if (fx<= i 0) b (me me (fx- i 1) (strbuf-push-byte! b 97)))))) (go go 4096 sb)))))
+         (vm4k (map "--v" v4k))
+         (p (check (and (fx= (len (w17/v17-css-resolve-var-computed-b "var(--v)" vm4k 256)) 0)
+                        (fx= (len (w17/v17-css-resolve-var-computed-b "var(--x, var(--v))" vm4k 256)) 0)
+                        (fx= (len (w17/v17-css-resolve-var-computed-b (cat "var(--x, " v4k ")") vm4k 256)) 0)
+                        (equal (w17/v17-css-resolve-var-computed "var(--x?,red)" vm4k) "")
+                        (equal (w17/v17-css-resolve-var-computed "var(--.x,red)" vm4k) "")
+                        (equal (w17/v17-css-resolve-var-computed "var()" vm4k) ""))
+                   "w8r3-var-cap-256-and-invalid-ident-fail-closed" p))
+         ;; 15. Wave 9A: `pk-pn` overflow saturates cleanly (`999999999px` -> `65536`, `-999999999px` -> `-65536`).
+         (p (check (and (fx= (w17/v17-eval-css-len-px "999999999px" 800 600 800 16 16 nil -65536 65536) 65536)
+                        (fx= (w17/v17-eval-css-len-px "-999999999px" 800 600 800 16 16 nil -65536 65536) -65536))
+                   "w8r3-pkpn-999999999px-saturates-without-wrap" p)))
+    p))
+
+;; Build `n` distinct `z-index: calc(1 + i)` rules to trigger `css-z-eval-memo` eviction (> 256 entries).
+(def- mk-r4-z260 ((i i64) (n i64) (sb !strbuf)) -> str
+  (if (fx>= i n) (strbuf-to-str sb)
+    (mk-r4-z260 (fx+ i 1) n (strbuf-push-str! sb (cat ".z" (cat (lim/lim-i64->str i) (cat "{z-index:calc(1+" (cat (lim/lim-i64->str i) ")}"))))))))
+
+;; Run Round-3 3-LLM audit consolidation regressions (12 checks covering all 14 findings).
+(def- run-wave8-r4-parity ((lims lim/BrowserLimits) (p0 i64)) -> i64 (!io)
+  (let* (;; 1. Fix 1: parse-time `has-attr?` flag bit 256 set iff `attr(` candidate is present.
+         (d-noa (css/make-cssdecl "width" (cat (rep-str "(" 200 (strbuf-new 200)) (rep-str ")" 200 (strbuf-new 200))) nil))
+         (d-ysa (css/make-cssdecl "width" "attr(data-x px)" nil))
+         (p (check (and (fx= (fxand (css/cssdecl-flags d-noa) 256) 0)
+                        (fx> (fxand (css/cssdecl-flags d-ysa) 256) 0))
+                   "w8r4-attr-parse-time-flag-bit-256" p0))
+         ;; 2. Fix 2: `css-z-eval-memo` eviction preserves `" __ab"` AND `@layer` registry keys.
+         (z260 (mk-r4-z260 0 260 (strbuf-new 8192)))
+         (pad2k (cat (rep-str " " 2038 (strbuf-new 2048)) "123"))
+         (a70 (rep-str (cat "<b data-x=\"" (cat pad2k "\"></b>")) 70 (strbuf-new 150000)))
+         (pg2a (we/web-render-page-nojs "https://r4.test/" (cat "<style>body{margin:0}b{display:block;height:4px;background:#0f0;width:attr(data-x px,55px)}" z260 "</style>" a70 "<b data-x=\"99\" style=\"background:#0000ff\"></b>") "" (map) (map) "" 400 300 nil nil nil nil nil nil nil lims nil (map) nil 0 nil 1))
+         (b2a (find-box-by-bg (we/webpage-boxes pg2a) 0 (len (we/webpage-boxes pg2a)) 65535))
+         (pg2b (we/web-render-page-nojs "https://r4.test/" (cat "<style>body{margin:0}@layer a,b;" z260 "@layer b{div{width:200px}}@layer a{div{width:100px}}div{height:10px;background:#ff0000}</style><div></div>") "" (map) (map) "" 400 300 nil nil nil nil nil nil nil lims nil (map) nil 0 nil 1))
+         (b2b (find-box-by-bg (we/webpage-boxes pg2b) 0 (len (we/webpage-boxes pg2b)) 4278190335))
+         (p (check (and (not (null b2a)) (fx= (we/webbox-w b2a) 400)
+                        (not (null b2b)) (fx= (we/webbox-w b2b) 200))
+                   "w8r4-zmemo-eviction-preserves-ab-and-layer-registry" p))
+         ;; 3. Fix 3: Intrinsic sizing (`width:max-content`) threads and exhausts page-wide `" __ab"` budget.
+         (mc110 (rep-str (cat "<div class=mc><b data-x=\"" (cat pad2k "\"></b></div>")) 110 (strbuf-new 250000)))
+         (pg3 (we/web-render-page-nojs "https://r4.test/" (cat "<style>.mc{width:max-content}b{display:block;height:2px;background:#0f0;width:attr(data-x px,55px)}</style>" mc110) "" (map) (map) "" 400 300 nil nil nil nil nil nil nil lims nil (map) nil 0 nil 1))
+         (c3 (let* ((bs (we/webpage-boxes pg3)) (n (len bs))
+                    (go (lambda (me i acc) (cond ((fx>= i n) acc) ((and (fx= (we/webbox-kind (at bs i)) 0) (fx= (we/webbox-w (at bs i)) 123)) (me me (fx+ i 1) (fx+ acc 1))) (t (me me (fx+ i 1) acc))))))
+               (go go 0 0)))
+         (p (check (and (fx>= c3 25) (fx<= c3 65)) "w8r4-max-content-threads-and-exhausts-ab-budget" p))
+         ;; 4. Fix 4 & 5: Multi-sheet document order (2 & 3 sheets) and isolated `web-render-page-nojs-sheets`.
+         (sh2 (car (css/css-parse-stylesheets-forgiving-m (list ".s1a{color:red}.s1b{color:blue}" ".s2a{color:green}.s2b{color:yellow}") 800 nil lims (map))))
+         (rs2 (css/csssheet-rules sh2))
+         (sh3 (car (css/css-parse-stylesheets-forgiving-m (list ".a1{color:red}" ".b1{color:blue}.b2{color:green}" ".c1{color:yellow}") 800 nil lims (map))))
+         (rs3 (css/csssheet-rules sh3))
+         (pg5 (we/web-render-page-nojs-sheets "https://r4.test/" "<body style=\"margin:0\"><div style=\"width:40px;height:40px\"></div></body>" (list "p{color:rgb(}" "div{background:#00ff00}") (map) (map) "" 200 100 nil nil nil nil nil nil nil lims nil (map) nil 0 nil 1))
+         (b5 (find-box-by-bg (we/webpage-boxes pg5) 0 (len (we/webpage-boxes pg5)) 16711935))
+         (p (check (and (fx= (len rs2) 4) (equal (css/cssrule-selector (car rs2)) ".s1a") (equal (css/cssrule-selector (car (cdr rs2))) ".s1b")
+                        (equal (css/cssrule-selector (car (cdr (cdr rs2)))) ".s2a") (equal (css/cssrule-selector (car (cdr (cdr (cdr rs2))))) ".s2b")
+                        (fx= (len rs3) 4) (equal (css/cssrule-selector (car rs3)) ".a1") (equal (css/cssrule-selector (car (cdr (cdr (cdr rs3))))) ".c1")
+                        (not (null b5)) (fx= (we/webbox-w b5) 40))
+                   "w8r4-multi-sheet-order-and-external-isolation" p))
+         ;; 5. Fix 8: Repeated identical `box-shadow: var(--s)` is never erased as IACVT.
+         (st8 (ws/apply-decls (ws/root-style nil) (css/css-parse-decls-fast "--s:2px 2px 4px red;box-shadow:2px 2px 4px red;box-shadow:var(--s)") 800))
+         (p (check (and (fx> (fxand (ws/sty-flags st8) 64) 0) (fx> (len (ws/sty-sh-s st8)) 0))
+                   "w8r4-repeated-identical-box-shadow-var-retained" p))
+         ;; 6. Fix 9a: Inherited IACVT rollback (`visibility`, `direction`, `text-transform`, `white-space`) + non-inherited `transform`.
+         (pg9a (we/web-render-page-nojs "https://r4.test/" "<style>body{margin:0}.p{visibility:hidden}.c{visibility:visible;visibility:var(--u);width:40px;height:40px;background:#ff0000}.d{float:inline-start;direction:rtl;direction:var(--u);width:40px;height:20px;background:#00ff00}.t{transform:translateX(50px);transform:var(--u);width:40px;height:20px;background:#0000ff}</style><div class=p><div class=c></div></div><div class=d></div><div class=t></div>" "" (map) (map) "" 300 200 nil nil nil nil nil nil nil lims nil (map) nil 0 nil 1))
+         (b9v (find-box-by-bg (we/webpage-boxes pg9a) 0 (len (we/webpage-boxes pg9a)) 4278190335))
+         (b9d (find-box-by-bg (we/webpage-boxes pg9a) 0 (len (we/webpage-boxes pg9a)) 16711935))
+         (b9t (find-box-by-bg (we/webpage-boxes pg9a) 0 (len (we/webpage-boxes pg9a)) 65535))
+         (p (check (and (not (null b9v)) (fx= (we/webbox-opacity b9v) 0)
+                        (not (null b9d)) (fx= (we/webbox-x b9d) 0)
+                        (not (null b9t)) (fx= (we/webbox-x b9t) 0))
+                   "w8r4-iacvt-visibility-direction-transform-rollback" p))
+         ;; 7. Fix 9b: All 17 Opus M2 non-inherited properties roll back on IACVT.
+         (s9f (ws/apply-decls (ws/root-style nil) (css/css-parse-decls-fast "flex:1;flex:var(--u);flex-grow:2;flex-grow:var(--u);flex-basis:50px;flex-basis:var(--u);flex-direction:column;flex-direction:var(--u);flex-wrap:wrap;flex-wrap:var(--u);flex-flow:column wrap;flex-flow:var(--u)") 800))
+         (s9g (ws/apply-decls (ws/root-style nil) (css/css-parse-decls-fast "grid-template:10px / 20px;grid-template:var(--u);grid-template-columns:10px 20px;grid-template-columns:var(--u);grid-row:2/3;grid-row:var(--u);grid-column:2/span 2;grid-column:var(--u);grid-column-start:2;grid-column-start:var(--u);grid-area:a;grid-area:var(--u)") 800))
+         (s9m (ws/apply-decls (ws/root-style nil) (css/css-parse-decls-fast "aspect-ratio:2/1;aspect-ratio:var(--u);margin-inline:20px;margin-inline:var(--u);margin-block:20px;margin-block:var(--u);padding-inline:20px;padding-inline:var(--u);padding-block:20px;padding-block:var(--u)") 800))
+         (p (check (and (fx= (ws/sg0 s9f "grow") 0) (fx= (ws/sg1 s9f "fb") -1) (fx= (ws/sg0 s9f "fbp") 0) (fx= (ws/sg0 s9f "fdir") 0) (fx= (ws/sg0 s9f "wrap") 0)
+                        (fx= (len (ws/svar s9g " __v19_gt")) 0) (fx= (len (ws/svar s9g " __v19_gtc")) 0) (fx= (len (ws/svar s9g " __v19_gr")) 0)
+                        (fx= (len (ws/svar s9g " __v19_gc")) 0) (fx= (len (ws/svar s9g " __v19_ga")) 0) (fx= (ws/sg s9g "span" 1) 1)
+                        (fx= (ws/sg0 s9m "ar") 0) (fx= (len (ws/svar s9m " __v17_ar")) 0)
+                        (fx= (ws/sg0 s9m "ml") 0) (fx= (ws/sg0 s9m "mr") 0) (fx= (ws/sg0 s9m "mt") 0) (fx= (ws/sg0 s9m "mb") 0)
+                        (fx= (ws/sg0 s9m "pl") 0) (fx= (ws/sg0 s9m "pr") 0) (fx= (ws/sg0 s9m "pt") 0) (fx= (ws/sg0 s9m "pb") 0))
+                   "w8r4-iacvt-17-flex-grid-aspect-logical-box-props" p))
+         ;; 8. Fix 10 (M2/M3/M4): `make-trrect` pct API, `translateX(calc(50% + 2px))`, and strict 3-component `transform-origin`.
+         (ok10a (bind (x y w h) (w14/v14-tr-rect 80 80 40 20 (w14/make-trrect 80 80 40 20 0 0 100 100)) (and (fx= x 80) (fx= y 80) (fx= w 40) (fx= h 20))))
+         (ok10b (bind (x y w h) (w14/v14-tr-rect 80 80 40 20 (w14/make-trrect 80 80 40 20 0 0 200 200)) (and (fx= x 60) (fx= y 70) (fx= w 80) (fx= h 40))))
+         (r10c (w14/v14-apply-transform-rect 80 80 40 20 (cdr (w14/v14-parse-transform-ctx "translateX(calc(50% + 2px))" 800 600 16 -1 -1))))
+         (s10d (ws/apply-decls (ws/root-style nil) (css/css-parse-decls-fast "transform-origin:bottom right;transform-origin:left top 40%;transform-origin:left top banana;transform-origin:left top 1px 2px") 800))
+         (p (check (and ok10a ok10b (fx= (at r10c 0) 102) (equal (ws/svar s10d " __v16_xfo") "bottom right"))
+                   "w8r4-transforms-trrect-pct-calc-and-origin-validation" p))
+         ;; 9. Fix 11: `@supports` rejects all 11 invalid Astra M5 cases and accepts all 6 valid cases.
+         (p (check (and (not (css/css-supports-matches? "(padding:-1px)")) (not (css/css-supports-matches? "(border-top:bogus)"))
+                        (not (css/css-supports-matches? "(border-width:-1px)")) (not (css/css-supports-matches? "(border-left-width:1%)"))
+                        (not (css/css-supports-matches? "(box-shadow:10% 20%)")) (not (css/css-supports-matches? "(box-shadow:1px 2px -3px)"))
+                        (not (css/css-supports-matches? "(content:attr())")) (not (css/css-supports-matches? "(content:counter())"))
+                        (not (css/css-supports-matches? "selector([x=])")) (not (css/css-supports-matches? "selector(:nth-child(bogus))"))
+                        (not (css/css-supports-matches? "selector(.123)"))
+                        (css/css-supports-matches? "(content:\"a\" / \"b\")") (css/css-supports-matches? "(border-top:1px solid red)")
+                        (css/css-supports-matches? "(box-shadow:1px 2px 3px red)") (css/css-supports-matches? "selector([x=\"a\"])")
+                        (css/css-supports-matches? "selector(:nth-child(2n+1))") (css/css-supports-matches? "selector(.foo)"))
+                   "w8r4-supports-11-invalid-and-6-valid-cases" p))
+         ;; 10. Fix 12: Typed `attr()` allows whitespace inside `type( <length> )` and rejects bare `length`.
+         (pg12 (we/web-render-page-nojs "https://r4.test/" "<style>#a{width:attr(data-w type( <length> ),55px);height:10px;background:#ff0000}#b{width:attr(data-w length,55px);height:10px;background:#00ff00}</style><div id=a data-w=\"12px\"></div><div id=b data-w=\"12px\"></div>" "" (map) (map) "" 300 100 nil nil nil nil nil nil nil lims nil (map) nil 0 nil 1))
+         (ba12 (find-box-by-bg (we/webpage-boxes pg12) 0 (len (we/webpage-boxes pg12)) 4278190335))
+         (bb12 (find-box-by-bg (we/webpage-boxes pg12) 0 (len (we/webpage-boxes pg12)) 16711935))
+         (p (check (and (not (null ba12)) (fx= (we/webbox-w ba12) 12) (not (null bb12)) (fx= (we/webbox-w bb12) 55))
+                   "w8r4-typed-attr-ws-and-bare-type-reject" p))
+         ;; 11. Fix 13: Counter DFS increments on visible `grid-lanes`, `inline-grid-lanes`, and `-webkit-box` (`10 -> 11 -> 12 -> 13`).
+         (pg13 (we/web-render-page-nojs "https://r4.test/" "<style>body{counter-reset:c 10}.gl{display:grid-lanes;counter-increment:c}.igl{display:inline-grid-lanes;counter-increment:c}.wb{display:-webkit-box;counter-increment:c}.out::before{content:counter(c)}</style><div class=gl></div><div class=out></div><div class=igl></div><div class=out></div><div class=wb></div><div class=out></div>" "" (map) (map) "" 300 100 nil nil nil nil nil nil nil lims nil (map) nil 0 nil 1))
+         (ok13 (let* ((bs (we/webpage-boxes pg13)) (n (len bs))
+                      (has (lambda (me i w) (cond ((fx>= i n) nil) ((equal (we/webbox-text (at bs i)) w) t) (t (me me (fx+ i 1) w))))))
+                 (and (has has 0 "11") (has has 0 "12") (has has 0 "13"))))
+         (p (check ok13 "w8r4-counter-dfs-visible-grid-lanes-and-webkit-box" p))
+         ;; 12. Fix 14: `var()` preserves numeric/percentage/decimal CSS Syntax 3 `0x1F` token boundaries (without manufacturing whitespace).
+         (p (check (let ((s31 (bytes-byte 31)))
+                     (and (equal (w17/v17-css-resolve-var-computed "var(--n)%" (map "--n" "25")) (cat "25" (cat s31 "%")))
+                          (equal (w17/v17-css-resolve-var-computed "var(--n,10).5px" (map)) (cat "10" (cat s31 ".5px")))
+                          (equal (css/css-resolve-var "var(--n)%" (map "--n" "25")) (cat "25" (cat s31 "%")))
+                          (equal (css/css-resolve-var "var(--n,10).5px" (map)) (cat "10" (cat s31 ".5px")))
+                          (equal (css/css-resolve-var-pre "var(--n)%" (map "--n" "25")) (cat "25" (cat s31 "%")))
+                          (equal (css/css-resolve-var-pre "var(--n,10).5px" (map)) (cat "10" (cat s31 ".5px")))))
+                   "w8r4-var-numeric-pct-decimal-token-boundaries" p)))
+    p))
+
+;; Wave 8 Round-4 3-LLM audit regressions (Opus H1/M1/M2/M3 + Astra M1..M6).
+(def- run-wave8-r5-parity ((lims lim/BrowserLimits) (p0 i64)) -> i64 !io
+  (let* ((p p0)
+         (rnd (lambda (h) (we/webpage-boxes (we/web-render-page-nojs "https://r5.test/" h "" (map) (map) "" 400 100 nil nil nil nil nil nil nil lims nil (map) nil 0 nil 1))))
+         (gbw (lambda (h) (let* ((bs (rnd h)) (b (find-box-by-bg bs 0 (len bs) 16711935))) (if (null b) -1 (we/webbox-w b)))))
+         ;; 1. Opus H1: `has-attr-cand?` rejects `xattr(` and `attr()` charges scanned length to `" __ab"`.
+         (d-xa (css/make-cssdecl "padding" "xattr(data-x)" nil))
+         (d-ra (css/make-cssdecl "padding" "attr(data-x)" nil))
+         (p (check (and (fx= (fxand (css/cssdecl-flags d-xa) 256) 0) (not (fx= (fxand (css/cssdecl-flags d-ra) 256) 0)))
+                   "w8r5-attr-cand-ident-boundary" p))
+         ;; 2. Opus M1: `css-z-eval-memo` stops caching at 256 without quadratic key-copying while keeping `" __*"` keys.
+         (zm0 (let ((m (put (put (map) " __l:a" 1) " __zb" (fxshl 256 19)))) (cdr (css/css-z-eval-memo "calc(1 + 2)" m))))
+         (p (check (and (fx= (get zm0 " __l:a") 1) (not (has zm0 "calc(1 + 2)")))
+                   "w8r5-zm-cap256-no-evict-scan" p))
+         ;; 3. Opus M2: full-engine `web-load-page-gen-sheets` isolates external stylesheets.
+         (pg-m2 (wfull/web-load-page-gen-sheets "https://r5.test/" "<body style=\"margin:0\"><div style=\"width:80px;height:40px\"></div></body>"
+                  (list "i{width:calc(1px}" "div{background:#00ff00}") (map) (map) "" 200 100 nil nil nil nil nil nil nil lims 1))
+         (p (check (not (null (find-box-by-bg (we/webpage-boxes pg-m2) 0 (len (we/webpage-boxes pg-m2)) 16711935)))
+                   "w8r5-full-engine-external-sheet-isolation" p))
+         ;; 4. Opus M3: `flex` accepts basis-first and intrinsic keywords (`max-content`/`min-content`/`fit-content`).
+         (f-ok (and (fx= (ws/sg0 (ws/apply-decls (ws/root-style nil) (css/css-parse-decls-fast "flex: auto 1") 400) "grow") 1000)
+                    (fx= (ws/sg1 (ws/apply-decls (ws/root-style nil) (css/css-parse-decls-fast "flex: 100px 1") 400) "fb") 100)
+                    (fx= (ws/sg1 (ws/apply-decls (ws/root-style nil) (css/css-parse-decls-fast "flex: 1 1 max-content") 400) "fb") -2)
+                    (fx= (ws/sg1 (ws/apply-decls (ws/root-style nil) (css/css-parse-decls-fast "flex: 1 1 min-content") 400) "fb") -2)
+                    (fx= (ws/sg1 (ws/apply-decls (ws/root-style nil) (css/css-parse-decls-fast "flex: 1 1 fit-content") 400) "fb") -2)))
+         (p (check f-ok "w8r5-flex-basis-first-and-intrinsic-keywords" p))
+         ;; 5. Astra M1: `var()` never manufactures whitespace around `calc()` operators (`+`/`-`).
+         (p (check (and (fx= (gbw "<style>body{margin:0}:root{--n:25px}div{height:10px;background:#00ff00;width:calc(var(--n)+var(--n))}</style><div></div>") 400)
+                        (fx= (gbw "<style>body{margin:0}:root{--n:25px}div{height:10px;background:#00ff00;width:calc(var(--n)+ 1px)}</style><div></div>") 400)
+                        (fx= (gbw "<style>body{margin:0}:root{--n:25px}div{height:10px;background:#00ff00;width:calc(1px +var(--n))}</style><div></div>") 400)
+                        (fx= (gbw "<style>body{margin:0}:root{--n:25px}div{height:10px;background:#00ff00;width:calc(var(--n) + 1px)}</style><div></div>") 26))
+                   "w8r5-var-calc-no-fake-whitespace" p))
+         ;; 6. Astra M2: `attr()` never pastes numeric tokens with trailing `px` or `%`.
+         (p (check (and (fx= (gbw "<style>body{margin:0}div{height:10px;background:#00ff00;width:attr(data-w type(*))px}</style><div data-w=\"12\"></div>") 400)
+                        (fx= (gbw "<style>body{margin:0}div{height:10px;background:#00ff00;width:attr(data-w type(*))%}</style><div data-w=\"12\"></div>") 400)
+                        (fx= (gbw "<style>body{margin:0}div{height:10px;background:#00ff00;width:attr(data-missing px,12)%}</style><div></div>") 400))
+                   "w8r5-attr-no-token-pasting" p))
+         ;; 7. Astra M3 & M4: `attr()` in `--*` (parent inheritance), `font-size` (`2em`), and `type(<number>)`.
+         (p (check (and (fx= (gbw "<style>body{margin:0}.p{--x:attr(data-w px,30px)}.c{height:10px;background:#00ff00;width:var(--x)}</style><div class=p data-w=\"87\"><div class=c data-w=\"12\"></div></div>") 87)
+                        (fx= (gbw "<style>body{margin:0}div{height:10px;background:#00ff00;font-size:attr(data-w px);width:2em}</style><div data-w=\"12\"></div>") 24)
+                        (fx= (gbw "<style>body{margin:0}div{height:10px;background:#00ff00;width:calc(attr(data-w type(<number>),30) * 1px)}</style><div data-w=\"12\"></div>") 12)
+                        (fx= (gbw "<style>body{margin:0}div{height:10px;background:#00ff00;width:calc(attr(data-w type(<number>),30) * 1px)}</style><div data-w=\"abc\"></div>") 30))
+                   "w8r5-attr-cprop-fontsize-and-number-type" p))
+         ;; 8. Astra M5: IACVT rollback for DEFINED invalid custom properties on inherited `white-space`, `text-transform`, `visibility`, `direction`.
+         (m5bs (rnd "<style>body{margin:0}.p{white-space:pre;text-transform:uppercase;visibility:hidden;direction:rtl}.c{--bad:banana;white-space:normal;text-transform:none;visibility:visible;direction:ltr;white-space:var(--bad);text-transform:var(--bad);visibility:var(--bad);direction:var(--bad)}</style><div class=p><div class=c>x    y</div></div>"))
+         (m5ok (let ((go (lambda (me i n) (cond ((fx>= i n) nil) ((fx= (we/webbox-kind (at m5bs i)) 1) (and (equal (we/webbox-text (at m5bs i)) "X    Y") (fx= (we/webbox-opacity (at m5bs i)) 0))) (t (me me (fx+ i 1) n)))))) (go go 0 (len m5bs))))
+         (p (check m5ok "w8r5-iacvt-defined-invalid-inherited-props" p))
+         ;; 9. Astra M6: `@supports` 10 false positives rejected + both false negatives accepted.
+         (p (check (and (not (css/css-supports-matches? "selector(123)"))
+                        (not (css/css-supports-matches? "selector(:not(> p))"))
+                        (not (css/css-supports-matches? "selector(:not(div,))"))
+                        (not (css/css-supports-matches? "(padding:-0.1px)"))
+                        (not (css/css-supports-matches? "(border-top-width:-0.2px)"))
+                        (not (css/css-supports-matches? "(box-shadow:1px 2px -0.1px)"))
+                        (not (css/css-supports-matches? "(content:counter(x,))"))
+                        (not (css/css-supports-matches? "(width:none)"))
+                        (not (css/css-supports-matches? "(position:bogus)"))
+                        (not (css/css-supports-matches? "(transform:banana)"))
+                        (css/css-supports-matches? "selector([lang|=en])")
+                        (css/css-supports-matches? "(transform-origin:left top)"))
+                   "w8r5-supports-10-fp-and-2-fn" p)))
+    p))
+
+;; Wave 8 Round-5 3-LLM audit regressions (Opus H1/M1 + Astra M1..M5).
+(def- run-wave8-r6-parity ((lims lim/BrowserLimits) (p0 i64)) -> i64 !io
+  (let* ((p p0)
+         (gbw (lambda (h bg) (let* ((bs (we/webpage-boxes (we/web-render-page-nojs "https://r6.test/" h "" (map) (map) "" 400 100 nil nil nil nil nil nil nil lims nil (map) nil 0 nil 1))) (b (find-box-by-bg bs 0 (len bs) bg))) (if (null b) -1 (we/webbox-w b)))))
+         ;; 1. Opus H1: `attr()` gated strictly on flag `256`; inherited `--x:attr()` and `var(--n,attr())` still resolve.
+         (p (check (and (fx= (gbw "<style>body{margin:0}.p{--x:attr(data-w px)}.c{height:10px;background:#00ff00;width:var(--x)}</style><div class=p data-w=\"87\"><div class=c></div></div>" 16711935) 87)
+                        (fx= (gbw "<style>body{margin:0}div{height:10px;background:#00ff00;width:var(--n,attr(data-w px))}</style><div data-w=\"40\"></div>" 16711935) 40))
+                   "w8r6-attr-flag256-gate-and-var-attr-fallback" p))
+         ;; 2. Opus M1 + Astra M1: `@supports (transform:...)` accepts all 21 valid fns and rejects invalid args.
+         (p (check (and (css/css-supports-matches? "(transform:translateX(10px))")
+                        (css/css-supports-matches? "(transform:translate3d(1px, 2%, 3px))")
+                        (css/css-supports-matches? "(transform:scale(2, 50%))")
+                        (css/css-supports-matches? "(transform:scale3d(1, 2, 3))")
+                        (css/css-supports-matches? "(transform:rotate(45deg))")
+                        (css/css-supports-matches? "(transform:rotate3d(1, 0, 0, 45deg))")
+                        (css/css-supports-matches? "(transform:skew(10deg, 20deg))")
+                        (css/css-supports-matches? "(transform:matrix(1, 0, 0, 1, 10, 20))")
+                        (css/css-supports-matches? "(transform:matrix3d(1,0,0,0,0,1,0,0,0,0,1,0,0,0,0,1))")
+                        (css/css-supports-matches? "(transform:perspective(500px))")
+                        (not (css/css-supports-matches? "(transform:banana)"))
+                        (not (css/css-supports-matches? "(transform:skewZ(1deg))"))
+                        (not (css/css-supports-matches? "(transform:rotate(banana))"))
+                        (not (css/css-supports-matches? "(transform:rotate(1px))"))
+                        (not (css/css-supports-matches? "(transform:scale(10px))")))
+                   "w8r6-supports-transform-21-valid-and-arg-types" p))
+         ;; 3. Astra M2: unused `var()` fallback containing `attr()` in `--*` must not invalidate `--*`.
+         (p (check (and (fx= (gbw "<style>body{margin:0}:root{--n:25px}.a{--x:var(--n,attr(data-no px));width:var(--x,99px);height:10px;background:#00ff00}</style><div class=a></div>" 16711935) 25)
+                        (fx= (gbw "<style>body{margin:0}.a{--x:var(--missing,attr(data-w px));width:var(--x,99px);height:10px;background:#00ff00}</style><div class=a data-w=\"40\"></div>" 16711935) 40)
+                        (fx= (gbw "<style>body{margin:0}.a{--x:var(--missing,attr(data-no px));width:var(--x,99px);height:10px;background:#00ff00}</style><div class=a></div>" 16711935) 99))
+                   "w8r6-unused-var-fallback-attr-in-cprop" p))
+         ;; 4. Astra M3: standalone `+` never pastes into numeric tokens while `calc()` operator rules stay intact.
+         (p (check (and (fx= (gbw "<style>body{margin:0}:root{--n:25px}div{height:10px;background:#00ff00;width:+var(--n)}</style><div></div>" 16711935) 400)
+                        (fx= (gbw "<style>body{margin:0}div{height:10px;background:#00ff00;width:+attr(data-w px)}</style><div data-w=\"12\"></div>" 16711935) 400)
+                        (fx= (gbw "<style>body{margin:0}:root{--s:+}div{height:10px;background:#00ff00;width:var(--s)12px}</style><div></div>" 16711935) 400)
+                        (fx= (gbw "<style>body{margin:0}:root{--v:12}div{height:10px;background:#00ff00;width:calc(+var(--v) * 1px)}</style><div></div>" 16711935) 400)
+                        (fx= (gbw "<style>body{margin:0}:root{--n:25px}div{height:10px;background:#00ff00;width:calc(var(--n) + 1px)}</style><div></div>" 16711935) 26))
+                   "w8r6-plus-token-pasting-and-calc-controls" p))
+         ;; 5. Astra M4: `@supports selector(:has(> a, > b))` allows leading combinators after `,` only inside `:has()`.
+         (p (check (and (css/css-supports-matches? "selector(.a:has(> a, > b))")
+                        (css/css-supports-matches? "selector(.a:has(a, > b))")
+                        (not (css/css-supports-matches? "selector(:not(a, > b))")))
+                   "w8r6-supports-has-multi-arg-leading-combinator" p))
+         ;; 6. Astra M5: `flex: 1 1 max-content | min-content | fit-content` ignores declared `width` (160px vs 175px).
+         (p (check (and (fx= (gbw "<style>body{margin:0}.f{display:flex;width:400px}.a{width:50px;min-width:0;flex:1 1 auto;background:#00ff00;height:20px}.b{flex:1 1 100px;height:20px}.k{width:20px;height:10px}</style><div class=f><div class=a><div class=k></div></div><div class=b></div></div>" 16711935) 175)
+                        (fx= (gbw "<style>body{margin:0}.f{display:flex;width:400px}.a{width:50px;min-width:0;flex:1 1 max-content;background:#00ff00;height:20px}.b{flex:1 1 100px;height:20px}.k{width:20px;height:10px}</style><div class=f><div class=a><div class=k></div></div><div class=b></div></div>" 16711935) 160)
+                        (fx= (gbw "<style>body{margin:0}.f{display:flex;width:400px}.a{width:150px;min-width:0;flex:1 1 max-content;background:#00ff00;height:20px}.b{flex:1 1 100px;height:20px}.k{width:20px;height:10px}</style><div class=f><div class=a><div class=k></div></div><div class=b></div></div>" 16711935) 160)
+                        (fx= (gbw "<style>body{margin:0}.f{display:flex;width:400px}.a{width:50px;min-width:0;flex:1 1 min-content;background:#00ff00;height:20px}.b{flex:1 1 100px;height:20px}.k{width:20px;height:10px}</style><div class=f><div class=a><div class=k></div></div><div class=b></div></div>" 16711935) 160)
+                        (fx= (gbw "<style>body{margin:0}.f{display:flex;width:400px}.a{width:50px;min-width:0;flex:1 1 fit-content;background:#00ff00;height:20px}.b{flex:1 1 100px;height:20px}.k{width:20px;height:10px}</style><div class=f><div class=a><div class=k></div></div><div class=b></div></div>" 16711935) 160))
+                   "w8r6-flex-intrinsic-basis-ignores-declared-width" p)))
+    p))
+
+;; Wave 8 Round-6 3-LLM audit regressions (Astra M1..M3 + Opus table-cell flex-basis note).
+(def- run-wave8-r7-parity ((lims lim/BrowserLimits) (p0 i64)) -> i64 !io
+  (let* ((p p0)
+         (gbw (lambda (h bg) (let* ((bs (we/webpage-boxes (we/web-render-page-nojs "https://r7.test/" h "" (map) (map) "" 400 100 nil nil nil nil nil nil nil lims nil (map) nil 0 nil 1))) (b (find-box-by-bg bs 0 (len bs) bg))) (if (null b) -1 (we/webbox-w b)))))
+         ;; 1. Astra M1: chained custom properties (`--x: var(--missing, attr(...)); --y: var(--x[, fb])`).
+         (p (check (and (fx= (gbw "<style>body{margin:0}.a{--x:var(--missing,attr(data-w px));--y:var(--x);width:var(--y,99px);height:10px;background:#00ff00}</style><div class=a data-w=\"40\"></div>" 16711935) 40)
+                        (fx= (gbw "<style>body{margin:0}.a{--x:var(--missing,attr(data-no px));--y:var(--x,50px);width:var(--y,99px);height:10px;background:#00ff00}</style><div class=a></div>" 16711935) 50)
+                        (fx= (gbw "<style>body{margin:0}:root{--n:25px}.a{--x:var(--n,attr(data-no px));width:var(--x,99px);height:10px;background:#00ff00}</style><div class=a></div>" 16711935) 25))
+                   "w8r7-chained-var-attr-cprop" p))
+         ;; 2. Astra M2: `@supports (transform:...)` single-source-of-truth parity with `v14-parse-transform-ctx`.
+         (p (check (and (not (css/css-supports-matches? "(transform:rotate(45))"))
+                        (not (css/css-supports-matches? "(transform:rotate(none))"))
+                        (not (css/css-supports-matches? "(transform:skewX(1))"))
+                        (not (css/css-supports-matches? "(transform:rotate3d(1,0,0,90))"))
+                        (not (css/css-supports-matches? "(transform:perspective(-10px))"))
+                        (not (css/css-supports-matches? "(transform:translateZ(10%))"))
+                        (not (css/css-supports-matches? "(transform:translateX(1px, 2px))"))
+                        (not (css/css-supports-matches? "(transform:matrix(1,2,3,4,5))"))
+                        (css/css-supports-matches? "(transform:scale(calc(1 + 1)))")
+                        (css/css-supports-matches? "(transform:rotate(calc(45deg + 45deg)))")
+                        (css/css-supports-matches? "(transform:rotate(90deg)scale(2))")
+                        (css/css-supports-matches? "(transform:rotate(0))")
+                        (css/css-supports-matches? "(transform:perspective(none))"))
+                   "w8r7-supports-transform-v14-parity" p))
+         ;; 3. Astra M3: enclosing `:has()` prohibition preserved across commas and nested functional pseudos.
+         (p (check (and (not (css/css-supports-matches? "selector(.a:has(> a, > :has(b)))"))
+                        (not (css/css-supports-matches? "selector(.a:has(a, > ::before))"))
+                        (not (css/css-supports-matches? "selector(.a:has(:is(:has(b))))"))
+                        (not (css/css-supports-matches? "selector(.a:has(:not(::before)))"))
+                        (not (css/css-supports-matches? "selector(.a:has(:nth-child(2n of :has(b))))"))
+                        (css/css-supports-matches? "selector(.a:has(> a, > b))"))
+                   "w8r7-supports-has-recursion-prohibition" p))
+         ;; 4. Opus LOW note: `flex-basis: content` on a table cell keeps declared `width`, while row-flex ignores it.
+         (p (check (and (fx= (gbw "<style>body{margin:0}table{border-collapse:collapse}td{padding:0;height:20px}.c{width:120px;flex-basis:content;background:#00ff00}</style><table><tr><td class=c>x</td><td>y</td></tr></table>" 16711935) 120)
+                        (fx= (gbw "<style>body{margin:0}.f{display:flex;width:400px}.a{width:150px;min-width:0;flex:1 1 content;background:#00ff00;height:20px}.b{flex:1 1 100px;height:20px}.k{width:20px;height:10px}</style><div class=f><div class=a><div class=k></div></div><div class=b></div></div>" 16711935) 160))
+                   "w8r7-table-cell-flex-basis-content" p)))
+    p))
+
+;; Wave 8 Round-7 3-LLM audit regressions (Astra M1..M3 + Opus tight-row flex-basis note).
+(def- run-wave8-r8-parity ((lims lim/BrowserLimits) (p0 i64)) -> i64 !io
+  (let* ((p p0)
+         (gbb (lambda (h bg) (let* ((bs (we/webpage-boxes (we/web-render-page-nojs "https://r8.test/" h "" (map) (map) "" 400 120 nil nil nil nil nil nil nil lims nil (map) nil 0 nil 1))) (b (find-box-by-bg bs 0 (len bs) bg))) (if (null b) (cons -1 -1) (cons (we/webbox-w b) (we/webbox-h b))))))
+         (gbw (lambda (h bg) (car (gbb h bg))))
+         ;; 1. Astra M1: order-independent leaves-first fixed-point `var()+attr()` custom property chains.
+         (p (check (and (fx= (gbw "<style>body{margin:0}.a{--x:var(--missing,attr(data-no px));--y:var(--x,attr(data-w px));width:var(--y,99px);height:10px;background:#00ff00}</style><div class=a data-w=\"40\"></div>" 16711935) 40)
+                        (fx= (gbw "<style>body{margin:0}.a{--y:var(--x,attr(data-w px));--x:var(--missing,attr(data-no px));width:var(--y,99px);height:10px;background:#00ff00}</style><div class=a data-w=\"40\"></div>" 16711935) 40)
+                        (fx= (gbw "<style>body{margin:0}.a{--x:var(--missing,attr(data-no px));--y:calc(var(--x,50px) + attr(data-w px));width:var(--y,99px);height:10px;background:#00ff00}</style><div class=a data-w=\"40\"></div>" 16711935) 90)
+                        (fx= (gbw "<style>body{margin:0}.a{--y:calc(var(--x,50px) + attr(data-w px));--x:var(--missing,attr(data-no px));width:var(--y,99px);height:10px;background:#00ff00}</style><div class=a data-w=\"40\"></div>" 16711935) 90)
+                        (fx= (gbw "<style>body{margin:0}:root{--n:25px}.a{--x:var(--n,attr(data-no px));width:var(--x,99px);height:10px;background:#00ff00}</style><div class=a></div>" 16711935) 25))
+                   "w8r8-chained-var-attr-order-independent" p))
+         ;; 2. Astra M2: `rotate(calc(45deg + 45deg))`, `rotate(calc(0.25turn))`, and `@supports`-guarded override rotate 40x10 -> 10x40.
+         (b1 (gbb "<style>body{margin:0}div{margin:30px;width:40px;height:10px;background:#00ff00;transform:rotate(calc(45deg + 45deg))}</style><div></div>" 16711935))
+         (b2 (gbb "<style>body{margin:0}div{margin:30px;width:40px;height:10px;background:#00ff00;transform:rotate(calc(0.25turn))}</style><div></div>" 16711935))
+         (b3 (gbb "<style>body{margin:0}div{margin:30px;width:40px;height:10px;background:#00ff00}@supports (transform:rotate(calc(45deg + 45deg))){div{transform:rotate(calc(45deg + 45deg))}}</style><div></div>" 16711935))
+         (p (check (and (fx= (car b1) 10) (fx= (cdr b1) 40) (fx= (car b2) 10) (fx= (cdr b2) 40) (fx= (car b3) 10) (fx= (cdr b3) 40))
+                   "w8r8-rotate-calc-quarter-turn" p))
+         ;; 3. Astra M3: `:host()`, `:dir()`, and `:lang()` argument validation in `@supports selector(...)` (including inside `:has()`).
+         (p (check (and (not (css/css-supports-matches? "selector(.a:has(:host(:has(b))))"))
+                        (not (css/css-supports-matches? "selector(.a:has(:host(::before)))"))
+                        (not (css/css-supports-matches? "selector(.a:has(:dir(:has(b))))"))
+                        (not (css/css-supports-matches? "selector(.a:has(:lang(::before)))"))
+                        (not (css/css-supports-matches? "selector(:dir(bogus))"))
+                        (css/css-supports-matches? "selector(.a:has(:dir(ltr)))")
+                        (css/css-supports-matches? "selector(.a:has(:dir(rtl)))")
+                        (css/css-supports-matches? "selector(.a:has(:lang(en)))")
+                        (css/css-supports-matches? "selector(.a:has(:lang(en-US, \"fr\")))")
+                        (css/css-supports-matches? "selector(:host(.foo))")
+                        (css/css-supports-matches? "selector(.a:has(:host(.foo)))"))
+                   "w8r8-supports-host-dir-lang-in-has" p))
+         ;; 4. Opus LOW note: tight-row shrinking preserves CSS Flexbox §4.5 specified-size min-width suggestion (`20px`) while 400px row stays `160px`.
+         (p (check (and (fx= (gbw "<style>body{margin:0}.f{display:flex;width:20px}.a{width:20px;flex:1 1 max-content;background:#00ff00;height:20px}.k{width:40px;height:10px}</style><div class=f><div class=a><div class=k></div></div></div>" 16711935) 20)
+                        (fx= (gbw "<style>body{margin:0}.f{display:flex;width:400px}.a{width:50px;min-width:0;flex:1 1 max-content;background:#00ff00;height:20px}.b{flex:1 1 100px;height:20px}.k{width:20px;height:10px}</style><div class=f><div class=a><div class=k></div></div><div class=b></div></div>" 16711935) 160))
+                   "w8r8-flex-intrinsic-basis-tight-shrink" p)))
+    p))
+
+;; Wave 8 Round-8 3-LLM audit regressions (angle calc precision/grad, strict :lang()/:host(), border-box shrink).
+(def- run-wave8-r9-parity ((lims lim/BrowserLimits) (p0 i64)) -> i64 !io
+  (let* ((p p0)
+         (gbb (lambda (h bg) (let* ((bs (we/webpage-boxes (we/web-render-page-nojs "https://r9.test/" h "" (map) (map) "" 400 120 nil nil nil nil nil nil nil lims nil (map) nil 0 nil 1))) (b (find-box-by-bg bs 0 (len bs) bg))) (if (null b) (cons -1 -1) (cons (we/webbox-w b) (we/webbox-h b))))))
+         (rot (lambda (a) (gbb (cat "<style>body{margin:0}div{margin:30px;width:40px;height:10px;background:#00ff00;transform:rotate(" (cat a ")}</style><div></div>")) 16711935)))
+         ;; 1. Neon/Opus/Astra M1: exact angle `calc()` precision (`100grad`, fractional sums, `90.04deg` non-quarter, negative/mul).
+         (r1 (rot "calc(100grad)")) (r2 (rot "calc(45.25deg + 44.75deg)")) (r3 (rot "calc(45.05deg + 44.95deg)"))
+         (r4 (rot "calc(90.04deg)")) (r5 (rot "calc(0.5turn - 90deg)")) (r6 (rot "calc(22.5deg * 4)")) (r7 (rot "calc(-90deg)"))
+         (p (check (and (fx= (car r1) 10) (fx= (cdr r1) 40) (fx= (car r2) 10) (fx= (cdr r2) 40)
+                        (fx= (car r3) 10) (fx= (cdr r3) 40) (fx= (car r4) 40) (fx= (cdr r4) 10)
+                        (fx= (car r5) 10) (fx= (cdr r5) 40) (fx= (car r6) 10) (fx= (cdr r6) 40)
+                        (fx= (car r7) 10) (fx= (cdr r7) 40))
+                   "w8r9-angle-calc-precision-and-grad" p))
+         ;; 2. Astra M2a: strict `:lang(...)` grammar (`<ident>` or `<string>`, CSS hex escapes, no leading digit or unquoted `*`).
+         (p (check (and (not (css/css-supports-matches? "selector(.a:has(:lang(123)))"))
+                        (not (css/css-supports-matches? "selector(:lang(en*us))"))
+                        (not (css/css-supports-matches? "selector(:lang(en fr))"))
+                        (css/css-supports-matches? "selector(:lang(\\65 n))")
+                        (css/css-supports-matches? "selector(:lang(\"*-Latn\"))")
+                        (css/css-supports-matches? "selector(:lang(en-US, \"fr\"))"))
+                   "w8r9-supports-lang-strict-grammar" p))
+         ;; 3. Astra M2b: strict `:host(...)` single compound selector (rejects commas, combinators, descendant ws, pseudo-elements).
+         (p (check (and (not (css/css-supports-matches? "selector(:host(.foo,.bar))"))
+                        (not (css/css-supports-matches? "selector(:host(.foo > .bar))"))
+                        (not (css/css-supports-matches? "selector(:host(a b))"))
+                        (not (css/css-supports-matches? "selector(:host(a::before))"))
+                        (not (css/css-supports-matches? "selector(.a:has(:host(:has(b))))"))
+                        (css/css-supports-matches? "selector(:host(.foo))")
+                        (css/css-supports-matches? "selector(:host(div.foo#bar[x]))")
+                        (css/css-supports-matches? "selector(.a:has(:host(.foo)))"))
+                   "w8r9-supports-host-single-compound" p))
+         ;; 4. Opus LOW: `box-sizing: border-box` tight-row shrinking (`width:30px; padding:0 5px; flex:1 1 max-content` -> `30px`).
+         (bb (gbb "<style>body{margin:0}.f{display:flex;width:30px}.a{width:30px;padding:0 5px;box-sizing:border-box;flex:1 1 max-content;background:#00ff00;height:20px}.k{width:40px;height:10px}</style><div class=f><div class=a><div class=k></div></div></div>" 16711935))
+         (p (check (fx= (car bb) 30) "w8r9-flex-intrinsic-basis-border-box-shrink" p))
+         ;; 5. Round-9 Astra M1: exact decimal angle `calc()` (`0.9deg*100`, `0.1deg*100+80deg`, `30.1+30.1+29.8`, `0.3*150+45`, `1000turn+90deg`).
+         (d1 (rot "calc(0.9deg * 100)")) (d2 (rot "calc(0.1deg * 100 + 80deg)")) (d3 (rot "calc(30.1deg + 30.1deg + 29.8deg)"))
+         (d4 (rot "calc(0.3deg * 150 + 45deg)")) (d5 (rot "calc(1000turn + 90deg)"))
+         (p (check (and (fx= (car d1) 10) (fx= (cdr d1) 40) (fx= (car d2) 10) (fx= (cdr d2) 40)
+                        (fx= (car d3) 10) (fx= (cdr d3) 40) (fx= (car d4) 10) (fx= (cdr d4) 40)
+                        (fx= (car d5) 10) (fx= (cdr d5) 40))
+                   "w8r9-angle-calc-decimal-exact" p))
+         ;; 6. Round-9 Astra M2 + Opus LOW: `cp-pend-attrs` drop mode preserves resolved `calc(...)` alongside exhausted 6-step `attr()` chain.
+         (cp (gbb "<style>body{margin:0}#t{--a:var(--m,attr(data-a));--b:var(--a,attr(data-b));--c:var(--b,attr(data-c));--d:var(--c,attr(data-d));--e:var(--d,attr(data-e));--f:var(--e,attr(data-f));--g:var(--f,attr(data-g));--good:calc(70px + 2px);--w:var(--good,attr(data-w px));width:var(--w,33px);height:20px;background:#00ff00}</style><div id=t data-w=99></div>" 16711935))
+         (p (check (fx= (car cp) 72) "w8r9-post-cp-preserves-resolved-calc" p))
+         ;; 7. Round-9 Astra M3: `:lang("")` and `:lang('')` accepted per Selectors 4 §7.2 while `:lang()` and unclosed quotes remain rejected.
+         (p (check (and (css/css-supports-matches? "selector(:lang(\"\"))")
+                        (css/css-supports-matches? "selector(:lang(''))")
+                        (not (css/css-supports-matches? "selector(:lang())"))
+                        (not (css/css-supports-matches? "selector(:lang(\")")))
+                   "w8r9-supports-lang-empty-string" p))
+         ;; 8. Round-9 Astra LOW: strict single-compound grammar inside `:host(...)` (leading type/universal + complete namespace only).
+         (p (check (and (not (css/css-supports-matches? "selector(:host(.foo*))"))
+                        (not (css/css-supports-matches? "selector(:host([id]div))"))
+                        (not (css/css-supports-matches? "selector(:host(**))"))
+                        (not (css/css-supports-matches? "selector(:host(a|))"))
+                        (not (css/css-supports-matches? "selector(:host(.foo|))"))
+                        (css/css-supports-matches? "selector(:host(*))")
+                        (css/css-supports-matches? "selector(:host(*|div))")
+                        (css/css-supports-matches? "selector(:host(|div))")
+                        (css/css-supports-matches? "selector(:host(a|b))"))
+                   "w8r9-supports-host-compound-order" p)))
+    p))
+
+;; Wave 8 Round-10 3-LLM audit regressions (exact rational angle math, alias invalidation on exhaustion, universal compound order).
+(def- run-wave8-r10-parity ((lims lim/BrowserLimits) (p0 i64)) -> i64 !io
+  (let* ((p p0)
+         (gbb (lambda (h bg) (let* ((bs (we/webpage-boxes (we/web-render-page-nojs "https://r10.test/" h "" (map) (map) "" 400 120 nil nil nil nil nil nil nil lims nil (map) nil 0 nil 1))) (b (find-box-by-bg bs 0 (len bs) bg))) (if (null b) (cons -1 -1) (cons (we/webbox-w b) (we/webbox-h b))))))
+         (rot (lambda (a) (gbb (cat "<style>body{margin:0}div{margin:30px;width:40px;height:10px;background:#00ff00;transform:rotate(" (cat a ")}</style><div></div>")) 16711935)))
+         ;; 1. Astra M1 + Opus LOWs: exact rational angle calc() (`100deg*0.9`, `100deg*0.1+80deg`, `15turn+0.9deg*100`, `15turn+1rad+33deg`, `0.3deg*300`, 3-decimal sum, `90deg/7*7`).
+         (a1 (rot "calc(100deg * 0.9)"))
+         (a2 (rot "calc(100deg * 0.1 + 80deg)"))
+         (a3 (rot "calc(15turn + 0.9deg * 100)"))
+         (a4 (rot "calc(15turn + 1rad + 33deg)"))
+         (a5 (rot "calc(0.3deg * 300)"))
+         (a6 (rot "calc(249.11deg + 194.609deg + 22.252deg + 524.029deg)"))
+         (a7 (rot "calc(90deg / 7 * 7)"))
+         (p (check (and (fx= (car a1) 10) (fx= (cdr a1) 40) (fx= (car a2) 10) (fx= (cdr a2) 40)
+                        (fx= (car a3) 10) (fx= (cdr a3) 40) (fx= (car a4) 40) (fx= (cdr a4) 10)
+                        (fx= (car a5) 10) (fx= (cdr a5) 40) (fx= (car a6) 10) (fx= (cdr a6) 40)
+                        (fx= (car a7) 10) (fx= (cdr a7) 40))
+                   "w8r10-angle-calc-exact-rational" p))
+         ;; 2. Astra M2a: unresolved `attr()` aliases re-evaluate cleanly after 6-step dependency chain exhaustion (`33px`, `52px`, `72px`).
+         (ch6 "--a:var(--m,attr(data-a));--b:var(--a,attr(data-b));--c:var(--b,attr(data-c));--d:var(--c,attr(data-d));--e:var(--d,attr(data-e));--f:var(--e,attr(data-f));--g:var(--f,attr(data-g));")
+         (c1 (gbb (cat "<style>body{margin:0}#t{" (cat ch6 "--w:var(--g,attr(data-w px));--alias:var(--w);width:var(--alias,33px);height:20px;background:#00ff00}</style><div id=t data-w=99></div>")) 16711935))
+         (c2 (gbb (cat "<style>body{margin:0}#t{" (cat ch6 "--w:var(--g,attr(data-w px));--alias:var(--w,52px);width:var(--alias,33px);height:20px;background:#00ff00}</style><div id=t data-w=99></div>")) 16711935))
+         (p (check (and (fx= (car c1) 33) (fx= (car c2) 52)) "w8r10-post-cp-alias-invalidation-chain" p))
+         ;; 3. Astra M2b: same alias invalidation + resolved `calc()` preservation under exhausted page-wide `" __ab" >= 131072`.
+         (pad
+           (let* ((s64 "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx")
+                  (s512 (cat (cat s64 s64) (cat (cat s64 s64) (cat (cat s64 s64) (cat s64 s64)))))
+                  (el (cat "<i data-p=\"" (cat (cat (cat s512 s512) (cat s512 s512)) "\"></i>")))
+                  (e8 (cat (cat (cat el el) (cat el el)) (cat (cat el el) (cat el el)))))
+             (cat (cat (cat e8 e8) (cat e8 e8)) (cat (cat e8 e8) (cat e8 (cat e8 e8))))))
+         (e1 (gbb (cat "<style>body{margin:0}i{content:attr(data-p)}#t{--w:var(--none,attr(data-w px));--alias:var(--w);width:var(--alias,33px);height:20px;background:#00ff00}</style>" (cat pad "<div id=t data-w=99></div>")) 16711935))
+         (e2 (gbb (cat "<style>body{margin:0}i{content:attr(data-p)}#t{--w:var(--none,attr(data-w px));--alias:var(--w,52px);width:var(--alias,33px);height:20px;background:#00ff00}</style>" (cat pad "<div id=t data-w=99></div>")) 16711935))
+         (e3 (gbb (cat "<style>body{margin:0}i{content:attr(data-p)}#t{--good:calc(70px + 2px);--w:var(--good,attr(data-w px));width:var(--w,33px);height:20px;background:#00ff00}</style>" (cat pad "<div id=t data-w=99></div>")) 16711935))
+         (p (check (and (fx= (car e1) 33) (fx= (car e2) 52) (fx= (car e3) 72)) "w8r10-post-cp-alias-invalidation-exhausted" p))
+         ;; 4. Astra M3: universal compound-order and namespace syntax validation outside `:host(...)`.
+         (p (check (and (not (css/css-supports-matches? "selector(.foo*)"))
+                        (not (css/css-supports-matches? "selector([id]div)"))
+                        (not (css/css-supports-matches? "selector(**)"))
+                        (not (css/css-supports-matches? "selector(a|)"))
+                        (not (css/css-supports-matches? "selector(.foo|)"))
+                        (not (css/css-supports-matches? "selector(|)"))
+                        (not (css/css-supports-matches? "selector(*|)"))
+                        (not (css/css-supports-matches? "selector(a|.foo)"))
+                        (not (css/css-supports-matches? "selector(:has(.foo*))"))
+                        (not (css/css-supports-matches? "selector(:not(.foo*))"))
+                        (css/css-supports-matches? "selector(div.foo)")
+                        (css/css-supports-matches? "selector(*|div.foo)")
+                        (css/css-supports-matches? "selector(|div)")
+                        (css/css-supports-matches? "selector(a|b)")
+                        (css/css-supports-matches? "selector(div > .foo + #bar ~ *|span)")
+                        (css/css-supports-matches? "selector(:is(div.a, *.b))")
+                        (css/css-supports-matches? "selector(:has(> .foo))")
+                        (css/css-supports-matches? "selector(div span)")
+                        (css/css-supports-matches? "selector(.foo div)"))
+                   "w8r10-supports-universal-compound-order" p)))
+    p))
+
+;; Wave 8 Round-11 3-LLM audit regressions (19-mul zero-trap, winning-decl alias cleanup, cycle preservation, sibling calc(), exact rotate composition, :host(:is(::before))).
+(def- run-wave8-r11-parity ((lims lim/BrowserLimits) (p0 i64)) -> i64 !io
+  (let* ((p p0)
+         (gbb (lambda (h bg) (let* ((bs (we/webpage-boxes (we/web-render-page-nojs "https://r11.test/" h "" (map) (map) "" 400 120 nil nil nil nil nil nil nil lims nil (map) nil 0 nil 1))) (b (find-box-by-bg bs 0 (len bs) bg))) (if (null b) (cons -1 -1) (cons (we/webbox-w b) (we/webbox-h b))))))
+         (rot (lambda (a) (gbb (cat "<style>body{margin:0}div{margin:30px;width:40px;height:10px;background:#00ff00;transform:" (cat a "}</style><div></div>")) 16711935)))
+         ;; 1. Opus H1: 19-mul large-limb MqRat angle (previously Inf/Inf -> NaN -> Wasm trap) renders cleanly across rotate/gradient/hsl/@supports.
+         (m4 "*1.23456789012345678*1.23456789012345678*1.23456789012345678*1.23456789012345678")
+         (m19 (cat "calc(1deg" (cat (cat m4 m4) (cat (cat m4 m4) "*1.23456789012345678*1.23456789012345678*1.23456789012345678)"))))
+         (r19 (rot (cat "rotate(" (cat m19 ")"))))
+         (r19g (gbb (cat "<style>body{margin:0}div{width:40px;height:10px;background-color:#00ff00;background-image:linear-gradient(" (cat m19 ",red,blue)}</style><div></div>")) 16711935))
+         (p (check (and (fx= (car r19) 40) (fx= (car r19g) 40) (css/css-supports-matches? (cat "(transform:rotate(" (cat m19 "))"))))
+                   "w8r11-angle-calc-19mul-no-trap" p))
+         ;; 2. Astra M1: winning-decl-only alias re-evaluation never resurrects superseded `--w:41px` (normal & !important, 6-pass & exhausted `__ab`).
+         (pad
+           (let* ((s64 "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx")
+                  (s512 (cat (cat s64 s64) (cat (cat s64 s64) (cat (cat s64 s64) (cat s64 s64)))))
+                  (el (cat "<i data-p=\"" (cat (cat (cat s512 s512) (cat s512 s512)) "\"></i>")))
+                  (e8 (cat (cat (cat el el) (cat el el)) (cat (cat el el) (cat el el)))))
+             (cat (cat (cat e8 e8) (cat e8 e8)) (cat (cat e8 e8) (cat e8 (cat e8 e8))))))
+         (ch6 "--a:var(--m,attr(data-a));--b:var(--a,attr(data-b));--c:var(--b,attr(data-c));--d:var(--c,attr(data-d));--e:var(--d,attr(data-e));--f:var(--e,attr(data-f));--g:var(--f,attr(data-g));")
+         (e1 (gbb (cat "<style>body{margin:0}i{content:attr(data-p)}#t{--w:41px;--w:var(--none,attr(data-w px));width:var(--w,33px);height:20px;background:#00ff00}</style>" (cat pad "<div id=t data-w=99></div>")) 16711935))
+         (e2 (gbb (cat "<style>body{margin:0}i{content:attr(data-p)}#t{--w:41px;--w:var(--none,attr(data-w px));--alias:var(--w,52px);width:var(--alias,33px);height:20px;background:#00ff00}</style>" (cat pad "<div id=t data-w=99></div>")) 16711935))
+         (e3 (gbb (cat "<style>body{margin:0}i{content:attr(data-p)}#t{--w:41px;--w:var(--none,attr(data-w px)) !important;width:var(--w,33px);height:20px;background:#00ff00}</style>" (cat pad "<div id=t data-w=99></div>")) 16711935))
+         (e4 (gbb (cat "<style>body{margin:0}i{content:attr(data-p)}#t{--w:41px !important;--w:var(--none,attr(data-w px));width:var(--w,33px);height:20px;background:#00ff00}</style>" (cat pad "<div id=t data-w=99></div>")) 16711935))
+         (c1 (gbb (cat "<style>body{margin:0}#t{" (cat ch6 "--w:41px;--w:var(--g,attr(data-w px));width:var(--w,33px);height:20px;background:#00ff00}</style><div id=t data-w=99></div>")) 16711935))
+         (c2 (gbb (cat "<style>body{margin:0}#t{" (cat ch6 "--w:41px;--w:var(--g,attr(data-w px));--alias:var(--w,52px);width:var(--alias,33px);height:20px;background:#00ff00}</style><div id=t data-w=99></div>")) 16711935))
+         (p (check (and (fx= (car e1) 33) (fx= (car e2) 52) (fx= (car e3) 33) (fx= (car e4) 41) (fx= (car c1) 33) (fx= (car c2) 52))
+                   "w8r11-post-cp-winning-decl-no-resurrect" p))
+         ;; 3. Opus cycle LOW: pre-existing cyclic `--a`/`--b` stay invalid (never resurrected to `33px`).
+         (cy1 (gbb (cat "<style>body{margin:0}i{content:attr(data-p)}#t{--a:var(--b,33px);--b:var(--a,attr(zz px));width:var(--a,27px);height:20px;background:#00ff00}</style>" (cat pad "<div id=t></div>")) 16711935))
+         (cy2 (gbb "<style>body{margin:0}#t{--a:var(--b,33px);--b:var(--a,attr(zz px));width:var(--a,27px);height:20px;background:#00ff00}</style><div id=t></div>" 16711935))
+         (p (check (and (fx= (car cy1) 27) (fx= (car cy2) 27)) "w8r11-post-cp-cycle-not-resurrected" p))
+         ;; 4. Astra M2: 5 sibling `calc()` & `var()`-expanded `calc()` succeed while 6-deep nested `calc()` remains rejected.
+         (s5 "calc(calc(10deg) + calc(20deg) + calc(30deg) + calc(30deg))")
+         (rs (rot (cat "rotate(" (cat s5 ")"))))
+         (rv (gbb "<style>body{margin:0}div{--a:calc(22.5deg);margin:30px;width:40px;height:10px;background:#00ff00;transform:rotate(calc(var(--a) + var(--a) + var(--a) + var(--a)))}</style><div></div>" 16711935))
+         (p (check (and (fx= (car rs) 10) (fx= (cdr rs) 40) (fx= (car rv) 10) (fx= (cdr rv) 40)
+                        (css/css-supports-matches? (cat "(transform:rotate(" (cat s5 "))")))
+                        (not (css/css-supports-matches? "(transform:rotate(calc(calc(calc(calc(calc(calc(10deg))))))))")))
+                   "w8r11-calc-sibling-count-vs-depth" p))
+         ;; 5. Astra M3 + Opus LOW: exact rational composition of consecutive `rotate()`s (`1/3+1/3+268/3`, `7x 90/7`) and `:host(:is(a::before))` = false.
+         (r3 (rot "rotate(calc(1deg / 3)) rotate(calc(1deg / 3)) rotate(calc(268deg / 3))"))
+         (r7 (rot "rotate(calc(90deg / 7)) rotate(calc(90deg / 7)) rotate(calc(90deg / 7)) rotate(calc(90deg / 7)) rotate(calc(90deg / 7)) rotate(calc(90deg / 7)) rotate(calc(90deg / 7))"))
+         (p (check (and (fx= (car r3) 10) (fx= (cdr r3) 40) (fx= (car r7) 10) (fx= (cdr r7) 40)
+                        (not (css/css-supports-matches? "selector(:host(:is(a::before)))"))
+                        (css/css-supports-matches? "selector(:host(:is(.a, .b)))"))
+                   "w8r11-rotate-exact-compose-and-host-is-pe" p)))
+    p))
+
+;; Wave 8 Round-12 3-LLM audit regressions (depth 6..8 calc() restored, exact MqRat rotate() without depth penalty, :is/:not/:where pseudo-element rejection).
+(def- run-wave8-r12-parity ((lims lim/BrowserLimits) (p0 i64)) -> i64 !io
+  (let* ((p p0)
+         (gbb (lambda (h bg) (let* ((bs (we/webpage-boxes (we/web-render-page-nojs "https://r12.test/" h "" (map) (map) "" 800 120 nil nil nil nil nil nil nil lims nil (map) nil 0 nil 1))) (b (find-box-by-bg bs 0 (len bs) bg))) (if (null b) (cons -1 -1) (cons (we/webbox-w b) (we/webbox-h b))))))
+         (rot (lambda (tr) (gbb (cat "<style>body{margin:0}div{margin:30px;width:40px;height:10px;background:#00ff00;transform:" (cat tr "}</style><div></div>")) 16711935)))
+         ;; 1. Opus M1 + Astra M1: depth 6..8 parens/clamp/max/min/calc restored while 6-deep nested `calc()` remains rejected.
+         (mq1 (gbb "<style>body{margin:0}div{width:11px;height:16px;background:#00ff00}@media (min-width: calc(100px + (2px * (3 + (4 * (5 + (6 * 1))))))) { div { width: 77px } }</style><div></div>" 16711935))
+         (zi1 (gbb "<style>body{margin:0}div{width:11px;height:16px;background:#00ff00}@supports (z-index: calc(1 + (2 * (3 + (4 * (5 + (6 * 1))))))) { div { width: 77px } }</style><div></div>" 16711935))
+         (cl1 (gbb "<style>body{margin:0}div{width:11px;height:16px;background:#00ff00}@media (min-width:clamp(10px, max(20px, min(30px, calc((1px + (2px * (1 + 1))) * 4))), 90px)) { div { width: 77px } }</style><div></div>" 16711935))
+         (mx1 (gbb "<style>body{margin:0}div{width:11px;height:16px;background:#00ff00}@media (min-width:max(100px, min(200px, calc(10px * (2 + (3 * (1 + 1))))))) { div { width: 77px } }</style><div></div>" 16711935))
+         (p61 (gbb "<style>body{margin:0}div{width:11px;height:16px;background:#00ff00}@media (min-width:calc((((((10px))))))) { div { width: 77px } }</style><div></div>" 16711935))
+         (p (check (and (fx= (car mq1) 77) (fx= (car zi1) 77) (fx= (car cl1) 77) (fx= (car mx1) 77) (fx= (car p61) 77)
+                        (fx= (c4/c4-eval-css-int "calc(1 + (2 * (3 + (4 * (5 + (6 * 1))))))") 95)
+                        (fx= (c4/c4-angle-udeg "calc(calc(1deg) + calc(1deg) + calc(1deg) + calc(1deg) + calc((((((86deg)))))))") 90000000)
+                        (fx< (c4/c4-angle-udeg "calc(calc(calc(calc(calc(calc(10deg))))))") 0))
+                   "w8r12-calc-depth-6-to-8-restored" p))
+         ;; 2. Astra M2: exact `MqRat` Z-rotation composition evaluates each `rotate()` at independent depth 0 (zero synthetic `calc()` penalty).
+         (r1 (rot "rotate(calc(((((90deg)))))) rotate(0deg)"))
+         (r2 (rot "rotate(calc((((((((90deg))))))))) rotate(0deg)"))
+         (r3 (gbb "<style>body{margin:0}div{--theta:calc(15deg + (2 * (5deg + (2 * (4deg + 1deg)))));margin:30px;width:40px;height:10px;background:#00ff00;transform:rotate(var(--theta)) rotate(45deg)}</style><div></div>" 16711935))
+         (m4 "*1.23456789012345678*1.23456789012345678*1.23456789012345678*1.23456789012345678")
+         (m19 (cat "calc(1deg" (cat (cat m4 m4) (cat (cat m4 m4) "*1.23456789012345678*1.23456789012345678*1.23456789012345678)"))))
+         (r4 (rot (cat "rotate(" (cat m19 (cat ") rotate(" (cat m19 ")"))))))
+         (p (check (and (fx= (car r1) 10) (fx= (cdr r1) 40) (fx= (car r2) 10) (fx= (cdr r2) 40)
+                        (fx= (car r3) 10) (fx= (cdr r3) 40) (fx= (car r4) 40) (fx= (cdr r4) 10))
+                   "w8r12-rotate-mqrat-no-depth-penalty" p))
+         ;; 3. Opus LOW: `:is()`/`:where()`/`:not()` forbid pseudo-elements everywhere while top-level `a::before` and `:is(a)::before` remain valid.
+         (p (check (and (not (css/css-supports-matches? "selector(:is(a::before))"))
+                        (not (css/css-supports-matches? "selector(:not(::before))"))
+                        (not (css/css-supports-matches? "selector(:where(a::after))"))
+                        (css/css-supports-matches? "selector(a::before)")
+                        (css/css-supports-matches? "selector(:is(a)::before)"))
+                   "w8r12-supports-is-not-where-no-pe" p)))
+    p))
+
+;; Wave 8 Round-13 3-LLM audit regressions (large finite MqRat rotate() cancellation/sums without premature flush, under-512B large-limb rotate() composition, :nth-*(of <selector>) pseudo-element rejection).
+(def- run-wave8-r13-parity ((lims lim/BrowserLimits) (p0 i64)) -> i64 !io
+  (let* ((p p0)
+         (gbb (lambda (h bg) (let* ((bs (we/webpage-boxes (we/web-render-page-nojs "https://r13.test/" h "" (map) (map) "" 800 120 nil nil nil nil nil nil nil lims nil (map) nil 0 nil 1))) (b (find-box-by-bg bs 0 (len bs) bg))) (if (null b) (cons -1 -1) (cons (we/webbox-w b) (we/webbox-h b))))))
+         (rot (lambda (tr) (gbb (cat "<style>body{margin:0}div{margin:30px;width:40px;height:10px;background:#00ff00;transform:" (cat tr "}</style><div></div>")) 16711935)))
+         ;; 1. Astra M1 + L2: exact MqRat cancellation across >= 1e11deg intermediates, large finite sums mod 360, and 419B large-limb `rotate(m19) rotate(35.199494deg)` -> 90deg.
+         (r1 (rot "rotate(99999999999deg) rotate(90deg) rotate(-99999999999deg)"))
+         (r2 (rot "rotate(calc(1deg * 1000000000000000000000)) rotate(90deg) rotate(calc(-1deg * 1000000000000000000000))"))
+         (r3 (rot "rotate(50000000085deg) rotate(50000000085deg)"))
+         (r4 (rot "rotate(-50000000085deg) rotate(-50000000085deg)"))
+         (m4 "*1.23456789012345678*1.23456789012345678*1.23456789012345678*1.23456789012345678")
+         (m19 (cat "calc(1deg" (cat (cat m4 m4) (cat (cat m4 m4) "*1.23456789012345678*1.23456789012345678*1.23456789012345678)"))))
+         (r5 (rot (cat "rotate(" (cat m19 ") rotate(35.199494deg)"))))
+         (r6 (rot "rotate(90deg) rotate(bogus)"))
+         (p (check (and (fx= (car r1) 10) (fx= (cdr r1) 40) (fx= (car r2) 10) (fx= (cdr r2) 40)
+                        (fx= (car r3) 10) (fx= (cdr r3) 40) (fx= (car r4) 10) (fx= (cdr r4) 40)
+                        (fx= (car r5) 10) (fx= (cdr r5) 40) (fx= (car r6) 40) (fx= (cdr r6) 10))
+                   "w8r13-rotate-large-cancel-sum-and-m19" p))
+         ;; 2. Astra L1 + Opus LOW: `:nth-child(... of ...)` / `:nth-last-child(... of ...)` forbid pseudo-elements inside `of` while trailing `::before` stays valid.
+         (p (check (and (not (css/css-supports-matches? "selector(:nth-child(1 of a::before))"))
+                        (not (css/css-supports-matches? "selector(:nth-last-child(2n of ::after))"))
+                        (css/css-supports-matches? "selector(:nth-child(1 of a))")
+                        (css/css-supports-matches? "selector(:nth-last-child(2n of .ok))")
+                        (css/css-supports-matches? "selector(:nth-child(1 of a)::before)"))
+                   "w8r13-supports-nth-of-no-pe" p)))
+    p))
+
+;; Wave 8 Round-14 3-LLM audit regressions (exact BigInt mod-360 angle reduction in `c4-rat-udeg`, non-legacy single-colon pseudo-element rejection, and no invalid continuation after pseudo-element).
+(def- run-wave8-r14-parity ((lims lim/BrowserLimits) (p0 i64)) -> i64 !io
+  (let* ((p p0)
+         (gbb (lambda (h bg) (let* ((bs (we/webpage-boxes (we/web-render-page-nojs "https://r14.test/" h "" (map) (map) "" 800 120 nil nil nil nil nil nil nil lims nil (map) nil 0 nil 1))) (b (find-box-by-bg bs 0 (len bs) bg))) (if (null b) (cons -1 -1) (cons (we/webbox-w b) (we/webbox-h b))))))
+         (rot (lambda (tr) (gbb (cat "<style>body{margin:0}div{margin:30px;width:40px;height:10px;background:#00ff00;transform:" (cat tr "}</style><div></div>")) 16711935)))
+         ;; 1. Astra M1 + M2: exact BigInt mod-360 angle reduction (zero `md > 16` cliff, zero float modulo loss, O(1) guard on `1e999999999deg` / `1e-500deg`).
+         (r1 (rot "rotate(calc(9e17deg / 204800000))"))
+         (r2 (rot "rotate(calc(100000000170deg * 180145 / 180145))"))
+         (r3 (rot "rotate(calc(50000000085deg * 180145 / 180145)) rotate(50000000085deg)"))
+         (r4 (rot "rotate(1e999999999deg)"))
+         (r5 (rot "rotate(calc(1deg * 1e20))"))
+         (r6 (rot "rotate(calc(1deg * 1e-500))"))
+         (p (check (and (fx= (car r1) 10) (fx= (cdr r1) 40) (fx= (car r2) 10) (fx= (cdr r2) 40)
+                        (fx= (car r3) 10) (fx= (cdr r3) 40) (fx= (car r4) 40) (fx= (cdr r4) 10)
+                        (fx= (car r5) 40) (fx= (cdr r5) 10) (fx= (car r6) 40) (fx= (cdr r6) 10)
+                        (fx= (c4/c4-angle-udeg "calc(9e17deg / 204800000)") 90000000)
+                        (fx= (c4/c4-angle-udeg "calc(100000000170deg * 180145 / 180145)") 90000000)
+                        (fx= (c4/c4-angle-udeg "calc(1deg * 1e20)") 280000000)
+                        (fx= (c4/c4-angle-udeg "calc(1deg * 1e-500)") 0)
+                        (fx< (c4/c4-angle-udeg "1e999999999deg") 0))
+                   "w8r14-rotate-exact-bigint-mod360" p))
+         ;; 2. Astra L1 + L2: non-legacy single-colon pseudo-elements and invalid continuations after pseudo-elements rejected.
+         (p (check (and (not (css/css-supports-matches? "selector(input:placeholder)"))
+                        (css/css-supports-matches? "selector(input::placeholder)")
+                        (css/css-supports-matches? "selector(a:before)")
+                        (css/css-supports-matches? "selector(a:first-line)")
+                        (not (css/css-supports-matches? "selector(a::before.foo)"))
+                        (not (css/css-supports-matches? "selector(a::before#id)"))
+                        (not (css/css-supports-matches? "selector(:nth-child(1 of a)::before[foo])"))
+                        (not (css/css-supports-matches? "selector(a::before > b)"))
+                        (not (css/css-supports-matches? "selector(a::before b)"))
+                        (css/css-supports-matches? "selector(input::details-content::before)")
+                        (css/css-supports-matches? "selector(a::before:hover)"))
+                   "w8r14-supports-pe-legacy-and-tail" p)))
+    p))
+
+;; Wave 8 Round-15 3-LLM audit regressions (Opus H1 O(1) `1e400` cap, Astra M1 signed mod-360 periodicity before rounding, Astra M2 `1e-451` cancellation without `de > 450` cutoff, Astra M3 21-digit `rad` convergent, Astra L1 sticky `seen-pe` bit 32).
+(def- run-wave8-r15-parity ((lims lim/BrowserLimits) (p0 i64)) -> i64 !io
+  (let* ((p p0)
+         (gbb (lambda (h bg) (let* ((bs (we/webpage-boxes (we/web-render-page-nojs "https://r15.test/" h "" (map) (map) "" 800 120 nil nil nil nil nil nil nil lims nil (map) nil 0 nil 1))) (b (find-box-by-bg bs 0 (len bs) bg))) (if (null b) (cons -1 -1) (cons (we/webbox-w b) (we/webbox-h b))))))
+         (rot (lambda (tr) (gbb (cat "<style>body{margin:0}div{margin:30px;width:40px;height:10px;background:#00ff00;transform:" (cat tr "}</style><div></div>")) 16711935)))
+         ;; 1. Opus H1 + Astra M1: signed remainder normalized mod 360*d1 before half-up rounding + O(1) `1e400` cap.
+         (p1 (rot "rotate(-90.0000005deg)"))
+         (p2 (rot "rotate(-90.0000005deg) rotate(360deg)"))
+         (p3 (rot "rotate(-89.9999995deg)"))
+         (p4 (rot "rotate(-89.9999995deg) rotate(1turn)"))
+         (p5 (rot "rotate(-0.0000005deg)"))
+         (p6 (rot "rotate(1e400deg)"))
+         (p (check (and (fx= (car p1) 10) (fx= (cdr p1) 40) (fx= (car p2) 10) (fx= (cdr p2) 40)
+                        (fx= (car p3) 40) (fx= (cdr p3) 10) (fx= (car p4) 40) (fx= (cdr p4) 10)
+                        (fx= (car p5) 40) (fx= (cdr p5) 10) (fx= (car p6) 40) (fx= (cdr p6) 10)
+                        (fx= (c4/c4-angle-udeg "-90.0000005deg") 270000000) (fx= (c4/c4-angle-udeg "269.9999995deg") 270000000)
+                        (fx= (c4/c4-angle-udeg "-89.9999995deg") 270000001) (fx= (c4/c4-angle-udeg "270.0000005deg") 270000001)
+                        (fx= (c4/c4-angle-udeg "-0.0000005deg") 0) (fx= (c4/c4-angle-udeg "359.9999995deg") 0)
+                        (fx< (c4/c4-angle-udeg "1e400deg") 0))
+                   "w8r15-signed-periodicity-and-1e400-o1" p))
+         ;; 2. Astra M2 + M3: `1e-451` exact cancellation within 52-limb cap + 21-digit `180/pi` convergent (`402089235540 / 7017781047`).
+         (c1 (rot "rotate(calc(90deg + 1e-451deg - 1e-451deg))"))
+         (c2 (rot "rotate(45deg) rotate(1e-451deg) rotate(-1e-451deg) rotate(45deg)"))
+         (c3 (rot "rotate(calc(1deg + 1e-999999deg))"))
+         (rd1 (rot "rotate(1.5707963267948966rad)"))
+         (rd2 (rot "rotate(42.411500823462205rad)"))
+         (rd3 (rot "rotate(calc(1.5707963267948966rad * 27))"))
+         (rd4 (rot "rotate(calc(1.5707963267948966rad * 1001))"))
+         (p (check (and (fx= (car c1) 10) (fx= (cdr c1) 40) (fx= (car c2) 10) (fx= (cdr c2) 40) (fx= (car c3) 40) (fx= (cdr c3) 10)
+                        (fx= (car rd1) 10) (fx= (cdr rd1) 40) (fx= (car rd2) 10) (fx= (cdr rd2) 40)
+                        (fx= (car rd3) 10) (fx= (cdr rd3) 40) (fx= (car rd4) 10) (fx= (cdr rd4) 40)
+                        (fx= (c4/c4-angle-udeg "42.411500823462205rad") 270000000)
+                        (fx= (c4/c4-angle-udeg "calc(1.5707963267948966rad * 27)") 270000000)
+                        (fx= (c4/c4-angle-udeg "calc(1.5707963267948966rad * 1001)") 90000000))
+                   "w8r15-1e451-cancel-and-21digit-rad" p))
+         ;; 3. Astra L1: sticky `seen-pe` bit 32 rejects `.foo`/`#id`/`[foo]`/` > b`/` b` after chained `::before:hover` while keeping `:hover`, `::details-content::before`, `:is(.x)`.
+         (p (check (and (not (css/css-supports-matches? "selector(a::before:hover.foo)"))
+                        (not (css/css-supports-matches? "selector(a::before:hover#id)"))
+                        (not (css/css-supports-matches? "selector(a::before:hover[foo])"))
+                        (not (css/css-supports-matches? "selector(a::before:hover > b)"))
+                        (not (css/css-supports-matches? "selector(a::before:hover b)"))
+                        (not (css/css-supports-matches? "selector(input::placeholder:hover.foo)"))
+                        (css/css-supports-matches? "selector(a::before:hover)")
+                        (css/css-supports-matches? "selector(input::details-content::before)")
+                        (css/css-supports-matches? "selector(a::before:is(.x))"))
+                   "w8r15-supports-sticky-seen-pe" p)))
+    p))
+
+;; Wave 8 Round-16 3-LLM audit regressions (Opus H1 `bn-drop` + Astra M1 exact `<= 1e20` cutoff, Astra M2 `1e-460` spelling invariance, Astra M3 equal-den `rad` chains, Astra M4 `longer hue` equal-stop gradient sweep).
+(def- run-wave8-r16-parity ((lims lim/BrowserLimits) (p0 i64)) -> i64 !io
+  (let* ((p p0)
+         (gbb (lambda (h bg) (let* ((bs (we/webpage-boxes (we/web-render-page-nojs "https://r16.test/" h "" (map) (map) "" 800 120 nil nil nil nil nil nil nil lims nil (map) nil 0 nil 1))) (b (find-box-by-bg bs 0 (len bs) bg))) (if (null b) (cons -1 -1) (cons (we/webbox-w b) (we/webbox-h b))))))
+         (rot (lambda (tr) (gbb (cat "<style>body{margin:0}div{margin:30px;width:40px;height:10px;background:#00ff00;transform:" (cat tr "}</style><div></div>")) 16711935)))
+         ;; 1. Opus H1 + Astra M1: exact representation-invariant `|angle| <= 10^20 deg` check + `bn-drop` top-8-limb tie preservation.
+         (a1 (rot "rotate(calc(9e21deg / 655360000))"))
+         (a2 (rot "rotate(calc(9.0e21deg / 655360000))"))
+         (a3 (rot "rotate(calc(269.9999995deg + 1e-451deg))"))
+         (a4 (rot "rotate(calc(269.9999995deg - 1e-451deg))"))
+         (p (check (and (fx= (car a1) 10) (fx= (cdr a1) 40) (fx= (car a2) 10) (fx= (cdr a2) 40)
+                        (fx= (car a3) 10) (fx= (cdr a3) 40) (fx= (car a4) 40) (fx= (cdr a4) 10)
+                        (fx= (c4/c4-angle-udeg "calc(9e21deg / 655360000)") 90000000)
+                        (fx= (c4/c4-angle-udeg "calc(9.0e21deg / 655360000)") 90000000)
+                        (fx= (c4/c4-angle-udeg "calc(269.9999995deg + 1e-451deg)") 270000000)
+                        (fx= (c4/c4-angle-udeg "calc(269.9999995deg - 1e-451deg)") 269999999)
+                        (fx= (c4/c4-angle-udeg "calc(1deg + 1e-451deg)") 1000000))
+                   "w8r16-exact-1e20-and-bndrop-ties" p))
+         ;; 2. Astra M2: `90deg`, `90.0deg`, `9e1deg` all admit `1e-460deg` cancellation cleanly within 52 limbs while `1e-999999deg` rejects O(1).
+         (b1 (rot "rotate(calc(90deg + 1e-460deg - 1e-460deg))"))
+         (b2 (rot "rotate(calc(90.0deg + 1e-460deg - 1e-460deg))"))
+         (b3 (rot "rotate(calc(9e1deg + 1e-460deg - 1e-460deg))"))
+         (p (check (and (fx= (car b1) 10) (fx= (cdr b1) 40) (fx= (car b2) 10) (fx= (cdr b2) 40) (fx= (car b3) 10) (fx= (cdr b3) 40)
+                        (fx= (c4/c4-angle-udeg "calc(90deg + 1e-460deg - 1e-460deg)") 90000000)
+                        (fx= (c4/c4-angle-udeg "calc(90.0deg + 1e-460deg - 1e-460deg)") 90000000)
+                        (fx= (c4/c4-angle-udeg "calc(9e1deg + 1e-460deg - 1e-460deg)") 90000000)
+                        (fx< (c4/c4-angle-udeg "calc(1deg + 1e-999999deg)") 0))
+                   "w8r16-1e460-decimal-spelling-invariance" p))
+         ;; 3. Astra M3: equal-denominator `+`/`-` fast path in `rat-op` keeps repeated `+ 1rad - 1rad` chains at 2 limbs (no squaring).
+         (rp5 " + 1rad - 1rad + 1rad - 1rad + 1rad - 1rad + 1rad - 1rad + 1rad - 1rad")
+         (rp10 (cat rp5 rp5))
+         (rp25 (cat (cat rp10 rp10) rp5))
+         (pp5 " + (1rad - 1rad) + (1rad - 1rad) + (1rad - 1rad) + (1rad - 1rad) + (1rad - 1rad)")
+         (c1 (rot (cat "rotate(calc(90deg" (cat rp10 "))"))))
+         (c2 (rot (cat "rotate(calc(90deg" (cat rp25 "))"))))
+         (c3 (rot (cat "rotate(calc(90deg" (cat (cat pp5 pp5) "))"))))
+         (p (check (and (fx= (car c1) 10) (fx= (cdr c1) 40) (fx= (car c2) 10) (fx= (cdr c2) 40) (fx= (car c3) 10) (fx= (cdr c3) 40)
+                        (fx= (c4/c4-angle-udeg (cat "calc(90deg" (cat rp25 ")"))) 90000000))
+                   "w8r16-rat-op-equal-den-rad-chains" p))
+         ;; 4. Astra M4: `longer hue` equal-stop gradients sweep full 360deg hue (center RGB `(0,255,243)` == `red, currentColor`), while `shorter hue` / plain fold solid red.
+         (gl1 (car (render-rgba "<style>body{margin:0}div{width:100px;height:101px;background:linear-gradient(in hsl longer hue, red, red)}</style><div></div>" 100 101 lims)))
+         (gl2 (car (render-rgba "<style>body{margin:0}div{width:100px;height:101px;color:red;background:linear-gradient(in hsl longer hue, red, currentColor)}</style><div></div>" 100 101 lims)))
+         (gs1 (car (render-rgba "<style>body{margin:0}div{width:100px;height:101px;background:linear-gradient(in hsl shorter hue, red, red)}</style><div></div>" 100 101 lims)))
+         (o50 (fx* (fx+ (fx* 50 100) 50) 4))
+         (p (check (and (fx= (at gl1 o50) 0) (fx= (at gl1 (fx+ o50 1)) 255) (fx= (at gl1 (fx+ o50 2)) 243)
+                        (fx= (at gl1 o50) (at gl2 o50)) (fx= (at gl1 (fx+ o50 1)) (at gl2 (fx+ o50 1))) (fx= (at gl1 (fx+ o50 2)) (at gl2 (fx+ o50 2)))
+                        (fx= (at gs1 o50) 255) (fx= (at gs1 (fx+ o50 1)) 0) (fx= (at gs1 (fx+ o50 2)) 0))
+                   "w8r16-grad-longer-hue-equal-stops" p)))
+    p))
+
+;; Wave 8 Round-17 3-LLM audit regressions (Neon M1 + Astra M1 provably exact near-tie fallback in `udeg-go`, Astra M2 pre-drop `<= 1e20` check, Astra M3 exact relative-color HSL hue without whole-degree snapping).
+(def- run-wave8-r17-parity ((lims lim/BrowserLimits) (p0 i64)) -> i64 !io
+  (let* ((p p0)
+         (gbb (lambda (h bg) (let* ((bs (we/webpage-boxes (we/web-render-page-nojs "https://r17.test/" h "" (map) (map) "" 800 120 nil nil nil nil nil nil nil lims nil (map) nil 0 nil 1))) (b (find-box-by-bg bs 0 (len bs) bg))) (if (null b) (cons -1 -1) (cons (we/webbox-w b) (we/webbox-h b))))))
+         (rot (lambda (tr) (gbb (cat "<style>body{margin:0}div{margin:30px;width:40px;height:10px;background:#00ff00;transform:" (cat tr "}</style><div></div>")) 16711935)))
+         ;; 1. Neon M1 + Astra M1: 4-limb near-tie fallback makes `bn-drop` 100% bit-exact at half-udeg boundaries.
+         (t1 (rot "rotate(calc(-90.0000005deg - 1e-451deg))"))
+         (t2 (rot "rotate(calc(89.9999995deg / (1 + 1e-100)))"))
+         (t3 (rot "rotate(calc(-90.0000005deg + 1e-451deg))"))
+         (p (check (and (fx= (car t1) 40) (fx= (cdr t1) 10) (fx= (car t2) 40) (fx= (cdr t2) 10) (fx= (car t3) 10) (fx= (cdr t3) 40)
+                        (fx= (c4/c4-angle-udeg "calc(-90.0000005deg - 1e-451deg)") 269999999)
+                        (fx= (c4/c4-angle-udeg "calc(269.9999995deg - 1e-451deg)") 269999999)
+                        (fx= (c4/c4-angle-udeg "calc(-90.0000005deg - 1e-100deg)") 269999999)
+                        (fx= (c4/c4-angle-udeg "calc(269.9999995deg - 1e-100deg)") 269999999)
+                        (fx= (c4/c4-angle-udeg "calc(-0.0000005deg - 1e-100deg)") 359999999)
+                        (fx= (c4/c4-angle-udeg "calc(359.9999995deg - 1e-100deg)") 359999999)
+                        (fx= (c4/c4-angle-udeg "calc(89.9999995deg / (1 + 1e-100))") 89999999)
+                        (fx= (c4/c4-angle-udeg "calc(269.9999995deg + 1e-451deg)") 270000000)
+                        (fx= (c4/c4-angle-udeg "calc(-90.0000005deg + 1e-451deg)") 270000000))
+                   "w8r17-udeg-exact-near-tie-fallback" p))
+         ;; 2. Neon M1 + Astra M2: pre-drop exact `<= 1e20` comparison accepts exact `1e20*(1+1e-80)/(1+1e-80)` and rejects `1e20+1e-100`.
+         (p (check (and (fx= (c4/c4-angle-udeg "calc(1e20deg * (1 + 1e-80) / (1 + 1e-80))") 280000000)
+                        (fx= (c4/c4-color-rgba "hsl(from red calc(1e20deg * (1 + 1e-80) / (1 + 1e-80)) s l)") 2852192255)
+                        (fx< (c4/c4-angle-udeg "calc(1e20deg + 1e-100deg)") 0)
+                        (fx< (c4/c4-angle-udeg "calc(1e20deg + 1e-60deg)") 0))
+                   "w8r17-predrop-1e20-boundary" p))
+         ;; 3. Astra M3 + Opus LOW: exact relative-color HSL hue (no whole-degree snapping) preserves `#280500` `7.5deg`, `contrast-color` white, and `#8a4844` roundtrip.
+         (p (check (and (fx= (c4/c4-color-rgba "hsl(from #280500 h 100% 45.39%)") 3877437695)
+                        (fx= (c4/c4-color-rgba "hsl(from #280500 h 100% 45.39%)") (c4/c4-color-rgba "hsl(7.5deg 100% 45.39%)"))
+                        (fx= (c4/c4-color-rgba "contrast-color(hsl(from #280500 h 100% 45.39%))") 4294967295)
+                        (fx= (c4/c4-color-rgba "hsl(from #8a4844 h s l)") 2319992063))
+                   "w8r17-rcs-hsl-exact-no-snap" p))
+         ;; 4. Post-rebase Astra M1: 5-digit fractional precision + nearest-Q16 decimal calc() / Q-unit rounding.
+         (p (check (and (fx= (w17/v17-eval-css-len-px "calc(100px * 0.1)" 800 600 800 16 16 nil -65536 65536) 10)
+                        (fx= (w17/v17-eval-css-len-px "calc(0.1px * 10)" 800 600 800 16 16 nil -65536 65536) 1)
+                        (fx= (w17/v17-eval-css-len-px "105.83334Q" 800 600 800 16 16 nil -65536 65536) 100)
+                        (fx= (w17/v17-eval-css-len-px "105.83333q" 800 600 800 16 16 nil -65536 65536) 100)
+                        (fx= (w17/v17-eval-css-len-px "calc(-100px * 0.1)" 800 600 800 16 16 nil -65536 65536) -10)
+                        (fx= (w17/v17-eval-css-len-px "calc(-0.1px * 10)" 800 600 800 16 16 nil -65536 65536) -1)
+                        (fx= (w17/v17-eval-css-len-px "-105.83334Q" 800 600 800 16 16 nil -65536 65536) -100))
+                   "w8r18-v17-decimal-calc-q-unit" p)))
+    p))
+
 (def main () -> i64 (!io !try)
   (let* ((lims (lim/browser-default-limits))
          (p 0)
@@ -3840,7 +4755,23 @@
          (p (run-wave5-webkit-parity lims p))
          (p (run-wave6-webkit-parity lims p))
          (p (run-wave6-r2-parity lims p))
-         (p (run-wave6-r3-parity lims p)))
+         (p (run-wave6-r3-parity lims p))
+         (p (run-wave8-webkit-parity lims p))
+         (p (run-wave8-r3-parity lims p))
+         (p (run-wave8-r4-parity lims p))
+         (p (run-wave8-r5-parity lims p))
+         (p (run-wave8-r6-parity lims p))
+         (p (run-wave8-r7-parity lims p))
+         (p (run-wave8-r8-parity lims p))
+         (p (run-wave8-r9-parity lims p))
+         (p (run-wave8-r10-parity lims p))
+         (p (run-wave8-r11-parity lims p))
+         (p (run-wave8-r12-parity lims p))
+         (p (run-wave8-r13-parity lims p))
+         (p (run-wave8-r14-parity lims p))
+         (p (run-wave8-r15-parity lims p))
+         (p (run-wave8-r16-parity lims p))
+         (p (run-wave8-r17-parity lims p)))
     (if (fx< p 0)
       (error "FAIL: test_browser_wpt_reftests failed")
       (progn

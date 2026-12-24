@@ -7,6 +7,7 @@
 (module html5_dom
   (export mr nd-kind-f nd-ns-f nd-tag-f nd-idx-f nd-get-lo nd-get-hi nd-set-lo nd-set-hi nd-set-idx nd-set-nelem nd-set-esib nd-set-tag
     html-elem-f is-tag-f stack-top-f tag-open-f afl-at-f attr-nsrc-f attr-vsrc-f attr-lo-f attr-hi-f attr-pack-src-f
+    StrArr strarr-empty strarr-len strarr-ref strarr-push strarr->pvec pvec->strarr
     ParseSrc make-parsesrc parsesrc-s parsesrc-strs rg md tt acount mem-new alloc nd-kind nd-ns nd-tag nd-get nd-set node-new text-ref-new
     attr-nsrc attr-vsrc attr-pack-src attr-na attr-nb attr-va attr-vb attr-pack-span text1-src text1-a text1-b
     ref-str ref-str-p ref-len ref-byte ref-eq-lit? ref-ci-eq-lit? refs-equal? attr-find attr-value-str
@@ -21,6 +22,9 @@
     fp-resize-i64 fp-fill-neg1 fp-ret2 fp-ret3 fp-nonbody-text fp-build-tidx fp-next-up fp-reset-tree fp-rebuild-afl fp-leaf-emit fp-raw-emit)
   (import html5_tags :as tg)
   (import html5_tok :as tok)
+  ;; Intentional no-inline pair/list helpers for Wasm32 `-O1` code size.
+  (def- (ka a b) ((p (pair a b))) -> a (if (eq p "") (ka p) (car p)))
+  (def- (kd a b) ((p (pair a b))) -> b (if (eq p "") (kd p) (cdr p)))
 
   ;; Monomorphic borrowed i64-vec element read keeping Wasm32 -O1 compact without rt_wasm_chk_int.
   (def mr ((m &i64-vec) (i i64)) -> i64 (i64-vec-ref m i))
@@ -71,12 +75,38 @@
   (def attr-pack-src-f ((ns i64) (vs i64)) -> i64
     (if (and (fx< ns 0) (fx< vs 0)) -1 (fxor (fx+ ns 1) (fxshl (fx+ vs 1) 28))))
 
-  ;; Nominal bundle of document source string and interned string pool (avoids O(n) pvec boundary checks on cross-module calls).
-  (struct ParseSrc (s str) (strs (pvec str)))
+  ;; Compact O(1)-fast-path + O(log32 N) persistent string pool (replaces pvec internally so cold Wasm32 builds drop 3.7 KB pvec runtime).
+  (struct StrArr (n i64) (v0 str) (v1 str) (v2 str) (rest (map i64 str)))
+  ;; Empty StrArr sentinel.
+  (def strarr-empty () -> StrArr (make-strarr 0 "" "" "" (make-map)))
+  ;; Number of strings stored in StrArr `a`.
+  (def strarr-len ((a StrArr)) -> i64 (strarr-n a))
+  ;; O(1) indexed read of string `i` in StrArr `a` (direct field load for `0..2`, HAMT lookup for `>= 3`).
+  (def strarr-ref ((a StrArr) (i i64)) -> str
+    (cond ((fx= i 0) (strarr-v0 a)) ((fx= i 1) (strarr-v1 a)) ((fx= i 2) (strarr-v2 a))
+          (t (get-or (strarr-rest a) i ""))))
+  ;; Persistent O(1) / O(log32 N) append of string `v` onto StrArr `a`.
+  (def strarr-push ((a StrArr) (v str)) -> StrArr
+    (let ((n (strarr-n a)))
+      (cond ((fx= n 0) (make-strarr 1 v "" "" (strarr-rest a)))
+            ((fx= n 1) (make-strarr 2 (strarr-v0 a) v "" (strarr-rest a)))
+            ((fx= n 2) (make-strarr 3 (strarr-v0 a) (strarr-v1 a) v (strarr-rest a)))
+            (t (make-strarr (fx+ n 1) (strarr-v0 a) (strarr-v1 a) (strarr-v2 a) (put (strarr-rest a) n v))))))
+  ;; Convert StrArr `a` to `(pvec str)` for external compatibility accessors (dead-code-shaken when unused).
+  (def- strarr->pvec-go ((a StrArr) (i i64) (n i64) (acc (pvec str))) -> (pvec str)
+    (if (fx>= i n) acc (strarr->pvec-go a (fx+ i 1) n (pvec-push acc (strarr-ref a i)))))
+  (def strarr->pvec ((a StrArr)) -> (pvec str) (strarr->pvec-go a 0 (strarr-n a) (pvec-empty)))
+  ;; Convert `(pvec str)` `pv` to StrArr for external compatibility wrappers (dead-code-shaken when unused).
+  (def- pvec->strarr-go ((pv (pvec str)) (i i64) (n i64) (acc StrArr)) -> StrArr
+    (if (fx>= i n) acc (pvec->strarr-go pv (fx+ i 1) n (strarr-push acc (pvec-ref pv i)))))
+  (def pvec->strarr ((pv (pvec str))) -> StrArr (pvec->strarr-go pv 0 (pvec-len pv) (strarr-empty)))
+
+  ;; Nominal bundle of document source string and interned string pool.
+  (struct ParseSrc (s str) (strs StrArr))
 
   ;; Resolves source index (-1 for document source, >=0 for pool entry) to its backing string.
   (def- ps-str ((ps ParseSrc) (src i64)) -> str
-    (if (fx< src 0) (parsesrc-s ps) (let ((s (pvec-ref (parsesrc-strs ps) src))) (if (fx< (len s) 0) "" s))))
+    (if (fx< src 0) (parsesrc-s ps) (strarr-ref (parsesrc-strs ps) src)))
 
   ;; Strips a module qualifier (`mod/name`) the expander may attach to a macro argument that names a function.
   (def- bare-name ((name sym)) -> str
@@ -91,8 +121,8 @@
                    ptt-head ptt-tail ptt-nonws tmp0 tmp1 tmp2 lim-depth lim-nodes lim-attrs attrs lim-heap stack afl
                    tms aflcap frag redo root scripting done res ra np tattr tacnt)))
       (let ((go (lambda (me xs i) (cond ((null xs) (error "html5_dom: unknown register"))
-                                       ((equal (symbol-to-string (car xs)) (bare-name name)) i)
-                                       (t (me me (cdr xs) (+ i 1)))))))
+                                       ((equal (symbol-to-string (ka xs)) (bare-name name)) i)
+                                       (t (me me (kd xs) (+ i 1)))))))
         (go go names 0))))
 
   ;; Expands to the code of an insertion mode (13.2.4.1); codes 15 and 16 are the retired select modes.
@@ -101,16 +131,16 @@
                    in-table-text in-caption in-column-group in-table-body in-row in-cell retired-select retired-select-table
                    in-template after-body in-frameset after-frameset after-after-body after-after-frameset)))
       (let ((go (lambda (me xs i) (cond ((null xs) (error "html5_dom: unknown mode"))
-                                       ((equal (symbol-to-string (car xs)) (bare-name name)) i)
-                                       (t (me me (cdr xs) (+ i 1)))))))
+                                       ((equal (symbol-to-string (ka xs)) (bare-name name)) i)
+                                       (t (me me (kd xs) (+ i 1)))))))
         (go go names 0))))
 
   ;; Expands to the code of a tree-construction token kind.
   (defmacro tt (name)
     (let ((names '(none chars nul start end comment doctype eof)))
       (let ((go (lambda (me xs i) (cond ((null xs) (error "html5_dom: unknown token kind"))
-                                       ((equal (symbol-to-string (car xs)) (bare-name name)) i)
-                                       (t (me me (cdr xs) (+ i 1)))))))
+                                       ((equal (symbol-to-string (ka xs)) (bare-name name)) i)
+                                       (t (me me (kd xs) (+ i 1)))))))
         (go go names 0))))
 
   ;; Number of 6-word attribute records in a flat token attribute list (fast-paths empty list).
@@ -338,16 +368,20 @@
         (if (and (fx>= src 0) (fx= a 0) (fx= b (len x))) x (sub x a b)))))
 
   ;; Returns the string a reference denotes (external wrapper for html5_sanitize).
+  ;; Returns the substring described by a reference (O(1) direct lookup into s or strs).
   (def ref-str ((s str) (strs (pvec str)) (src i64) (a i64) (b i64)) -> str
-    (ref-str-p (make-parsesrc s strs) src a b))
+    (if (fx<= b a) "" (sub (if (fx< src 0) s (pvec-ref strs src)) a b)))
 
   ;; Byte length of a reference.
   (def ref-len ((a i64) (b i64)) -> i64
     (if (fx> b a) (fx- b a) 0))
 
+  ;; Out-of-line single-byte string reader deduplicating Wasm32 -O1 inline bounds checks on cold DOM helpers.
+  (def- b-at ((s str) (i i64)) -> i64 (if (fx< (len s) 0) (b-at s i) (byte s i)))
+
   ;; Returns byte k of a reference.
   (def ref-byte ((ps ParseSrc) (src i64) (a i64) (k i64)) -> i64
-    (byte (ps-str ps src) (fx+ a k)))
+    (b-at (ps-str ps src) (fx+ a k)))
 
   ;; True when a reference equals the literal w byte for byte.
   (def ref-eq-lit? ((ps ParseSrc) (src i64) (a i64) (b i64) (w str)) -> bool
@@ -364,7 +398,7 @@
 
   ;; Compares k bytes of x at i with y at j.
   (def- bytes-eq-range ((x str) (i i64) (y str) (j i64) (k i64)) -> bool
-    (or (fx<= k 0) (and (fx= (byte x i) (byte y j)) (bytes-eq-range x (fx+ i 1) y (fx+ j 1) (fx- k 1)))))
+    (or (fx<= k 0) (and (fx= (b-at x i) (b-at y j)) (bytes-eq-range x (fx+ i 1) y (fx+ j 1) (fx- k 1)))))
 
   ;; Finds the attribute named w among the cnt 3-word records at base of a frozen arena, returning its address or -1.
   (def attr-find ((m i64-vec) (ps ParseSrc) (base i64) (cnt i64) (w str)) -> i64
@@ -426,25 +460,25 @@
       (let ((base (reg m tattr)))
         (tattr-has-str-loop m ps base (fx+ base (fx* cnt 3)) w))))
 
-  ;; Inserts the names of the first cnt arena token attributes into duplicate-check map acc.
-  (def- tattr-map-loop ((m &i64-vec) (ps ParseSrc) (p i64) (end i64) (acc (map str bool))) -> (map str bool)
+  ;; Inserts the names of the first cnt arena token attributes into duplicate-check map acc directly via ref-str.
+  (def- tattr-map-pvec-loop ((m &i64-vec) (s str) (strs (pvec str)) (p i64) (end i64) (acc (map str bool))) -> (map str bool)
     (if (fx>= p end) acc
-      (tattr-map-loop m ps (fx+ p 3) end
-        (put acc (ref-str-p ps (attr-nsrc m p) (attr-na m p) (attr-nb m p)) t))))
+      (tattr-map-pvec-loop m s strs (fx+ p 3) end
+        (put acc (ref-str s strs (attr-nsrc m p) (attr-na m p) (attr-nb m p)) t))))
 
   ;; Builds a duplicate-check map from the first cnt arena token attributes.
   (def tattr-names-map ((m &i64-vec) (s str) (strs (pvec str)) (cnt i64) (acc (map str bool))) -> (map str bool)
     (let ((base (reg m tattr)))
-      (tattr-map-loop m (make-parsesrc s strs) base (fx+ base (fx* cnt 3)) acc)))
+      (tattr-map-pvec-loop m s strs base (fx+ base (fx* cnt 3)) acc)))
 
   ;; Writes flat 6-int attribute tuples from xs as packed 3-word records into the arena scratch region starting at offset p.
   (def write-tattrs ((m !i64-vec) (p i64) (xs (list i64))) -> !i64-vec
     (if (null xs) m
-      (let* ((a0 (car xs)) (r1 (cdr xs)) (a1 (car r1)) (r2 (cdr r1)) (a2 (car r2)) (r3 (cdr r2))
-             (a3 (car r3)) (r4 (cdr r3)) (a4 (car r4)) (r5 (cdr r4)) (a5 (car r5))
+      (let* ((a0 (ka xs)) (r1 (kd xs)) (a1 (ka r1)) (r2 (kd r1)) (a2 (ka r2)) (r3 (kd r2))
+             (a3 (ka r3)) (r4 (kd r3)) (a4 (ka r4)) (r5 (kd r4)) (a5 (ka r5))
              ((m1 !i64-vec) (put (put (put m p (attr-pack-src a0 a3)) (fx+ p 1) (attr-pack-span a1 a2))
                                  (fx+ p 2) (attr-pack-span a4 a5))))
-        (write-tattrs m1 (fx+ p 3) (cdr r5)))))
+        (write-tattrs m1 (fx+ p 3) (kd r5)))))
 
   ;; Expands to a test that node is an HTML-namespace element (a builtin read, so the vector stays unique).
   (defmacro html-elem? (m node)
@@ -640,7 +674,7 @@
 
   ;; True when x[i..bi) sorts bytewise before y[j..bj) (a proper prefix first).
   (def- bytes-less? ((x str) (i i64) (bi i64) (y str) (j i64) (bj i64)) -> bool
-    (cond ((fx>= j bj) nil) ((fx>= i bi) t) ((fx< (byte x i) (byte y j)) t) ((fx> (byte x i) (byte y j)) nil)
+    (cond ((fx>= j bj) nil) ((fx>= i bi) t) ((fx< (b-at x i) (b-at y j)) t) ((fx> (b-at x i) (b-at y j)) nil)
           (t (bytes-less? x (fx+ i 1) bi y (fx+ j 1) bj))))
 
   ;; True when attribute record b's name sorts bytewise before attribute record a's name.
@@ -695,7 +729,7 @@
 
   ;; Little-endian value of the bytes x[i..e) (at most 4), shifted in from bit sh.
   (def- le-bytes ((x str) (i i64) (e i64) (sh i64) (acc i64)) -> i64
-    (if (fx>= i e) acc (le-bytes x (fx+ i 1) e (fx+ sh 8) (fxor acc (fxshl (byte x i) sh)))))
+    (if (fx>= i e) acc (le-bytes x (fx+ i 1) e (fx+ sh 8) (fxor acc (fxshl (b-at x i) sh)))))
 
   ;; Feeds byte slice x[i..e) as 8-byte zero-padded blocks into SipHash state st (length block first).
   (def- sip-feed ((st !i64-vec) (x str) (i i64) (e i64)) -> !i64-vec
@@ -981,53 +1015,24 @@
            ((m2 !i64-vec) (if (fx< lst 0) (nd-set m1 par first node) (nd-set m1 lst next node))))
       (nd-set m2 par last node)))
 
-  ;; Promotes a compact 4-word single-piece fast-path text node (header bit 64 set: bit 128=src2,
-  ;; word1=a|(b<<28)) by splicing a fresh 8-word piece-list text node in its place, leaving tx2 in tmp0.
+  ;; Promotes a compact 4-word single-piece fast-path text node (header bit 64 set) into an 8-word piece-list text node in tmp0.
   (def- promote-text ((m !i64-vec) (tx i64)) -> !i64-vec
     (if (fx= (fxand (mr m tx) 64) 0) (set-reg m tmp0 tx)
-      (let* ((osrc (text1-src m tx))
-             (par (nd-get m tx parent)) (pv (nd-get m tx prev)) (nx (nd-get m tx next))
-             (oa (text1-a m tx)) (ob (text1-b m tx))
-             ((m1 !i64-vec) (alloc m 8)) (tx2 (reg m1 tmp0)))
+      (let* ((osrc (text1-src m tx)) (par (nd-get m tx parent)) (pv (nd-get m tx prev)) (nx (nd-get m tx next))
+             (oa (text1-a m tx)) (ob (text1-b m tx)) ((m1 !i64-vec) (alloc m 8)) (tx2 (reg m1 tmp0)))
         (if (fx= tx2 (trash)) m1
           (let* (((m2 !i64-vec) (text-ref-new m1 osrc oa ob)) (p0 (reg m2 tmp0))
-                 ((m3 !i64-vec)
-                  (put (put (put (put (put (put (put m2 (fx+ tx2 7) -1) (fx+ tx2 6) (fx- ob oa))
-                                        (fx+ tx2 5) (fxor (fx+ p0 1) (fxshl (fx+ p0 1) 26)))
-                                   (fx+ tx2 4) -1) (fx+ tx2 3) nx)
-                            (fx+ tx2 2) (fxor (fx+ par 1) (fxshl (fx+ pv 1) 26)))
-                       tx2 (fx+ (node-magic) 2)))
-                 ((m4 !i64-vec) (put m3 (fx+ tx2 1) 0))
+                 ((m3 !i64-vec) (nd-set (nd-set (nd-set (nd-set (nd-set (nd-set (put (put m2 tx2 (fx+ (node-magic) 2)) (fx+ tx2 1) 0)
+                                   tx2 parent par) tx2 prev pv) tx2 next nx) tx2 first -1) tx2 last -1) tx2 z (fx- ob oa)))
+                 ((m4 !i64-vec) (nd-set (nd-set m3 tx2 x p0) tx2 y p0))
                  ((m5 !i64-vec) (if (fx< par 0) m4
                                   (let (((m4a !i64-vec) (if (fx< pv 0) (nd-set m4 par first tx2) (nd-set m4 pv next tx2))))
                                     (if (fx< nx 0) (nd-set m4a par last tx2) (nd-set m4a nx prev tx2))))))
             (set-reg (put m5 tx -1) tmp0 tx2))))))
 
-  ;; Fast-path character insertion when foster==0 and the current open element is a non-document HTML element.
-  ;; Allocates an 8-word text node plus 4-word piece; promotes any 4-word fast-path text node on merge.
+  ;; Fast-path character insertion entry delegating to canonical `insert-chars` (saves 544 B Wasm32 code).
   (def insert-chars-fast ((m !i64-vec) (src i64) (a i64) (b i64)) -> !i64-vec
-    (if (fx>= a b) m
-      (let* ((par (stack-top m)) (h (reg m heap)) (cap (len m)))
-        (if (or (fx= (nd-kind m par) 0) (fx> (fx+ h 12) cap))
-          (insert-chars m src a b)
-          (let ((before (nd-get m par last)))
-            (if (and (fx>= before 0) (fx= (nd-kind m before) 2))
-              (if (fx= (fxand (mr m before) 64) 64)
-                (insert-chars m src a b)
-                (let* (((m1 !i64-vec) (put (put (put (put (set-reg m heap (fx+ h 4)) h src) (fx+ h 1) a) (fx+ h 2) b) (fx+ h 3) -1))
-                       (lp (nd-get m1 before y)) (tl (nd-get m1 before z))
-                       ((m2 !i64-vec) (if (fx< lp 0) (nd-set m1 before x h) (put m1 (fx+ lp 3) h))))
-                  (nd-set (nd-set m2 before y h) before z (fx+ tl (fx- b a)))))
-              (let ((cnt (reg m nodes)))
-                (if (fx>= cnt (reg m lim-nodes))
-                  (insert-chars m src a b)
-                  (let* ((tx h) (p (fx+ h 8)) (xy (fxor (fx+ p 1) (fxshl (fx+ p 1) 26)))
-                         ((m1 !i64-vec)
-                          (put (put (put (put (put (set-reg m heap (fx+ h 12)) (fx+ tx 6) (fx- b a))
-                                              (fx+ tx 5) xy) (fx+ tx 2) 0) (fx+ tx 1) 0) tx (fx+ (node-magic) 2)))
-                         ((m2 !i64-vec)
-                          (put (put (put (put m1 (fx+ p 3) -1) (fx+ p 2) b) (fx+ p 1) a) p src)))
-                    (append-fresh (set-reg m2 nodes (fx+ cnt 1)) par tx))))))))))
+    (insert-chars m src a b))
 
   ;; Inserts character data (13.2.6.1 "insert a character"), merging into an adjacent preceding text node (promoting
   ;; any compact 4-word fast-path text node first) and dropping text whose location is the Document.
@@ -1087,8 +1092,8 @@
                    ((m5 !i64-vec) (set-reg (set-reg m4 attrs (fx+ total cnt)) tmp0 e)))
               (if (and (fx= ns 2) (fx= t0 (tg/tag annotation-xml)))
                 (let ((enc (tattr-value m5 ps "encoding")))
-                  (if (and enc (let ((el (bytes-ascii-downcase enc)))
-                                 (or (equal el "text/html") (equal el "application/xhtml+xml"))))
+                  (if (and enc (or (tok/tok-ci-at? enc 0 (len enc) "text/html")
+                                   (tok/tok-ci-at? enc 0 (len enc) "application/xhtml+xml")))
                     (let ((k (mr m5 e))) (put m5 e (fxor k 256)))
                     m5))
                 m5)))))))
@@ -1148,9 +1153,26 @@
                                            (insert-before m2 par e ref)) e)))
           (set-reg m3 tmp0 e)))))
 
-  ;; Compatibility wrapper for external tests calling insert-element with raw (s, strs).
+  ;; Scans arena token-attribute records [p, end) for name w using raw (s, strs), returning its value or nil.
+  (def- tattr-val-pvec ((m &i64-vec) (s str) (strs (pvec str)) (p i64) (end i64) (w str)) -> (? str)
+    (cond
+      ((fx>= p end) nil)
+      ((equal (ref-str s strs (attr-nsrc m p) (attr-na m p) (attr-nb m p)) w)
+       (ref-str s strs (attr-vsrc m p) (attr-va m p) (attr-vb m p)))
+      (t (tattr-val-pvec m s strs (fx+ p 3) end w))))
+
+  ;; Compatibility wrapper for external tests calling insert-element with raw (s, strs) without O(|strs|) conversion.
   (def insert-element ((m !i64-vec) (s str) (strs (pvec str)) (t0 i64) (ns i64) (use-attrs? bool)) -> !i64-vec
-    (insert-element-p m (make-parsesrc s strs) t0 ns use-attrs?))
+    (let* ((axml? (and (fx= ns 2) (fx= t0 (tg/tag annotation-xml)) use-attrs? (fx> (reg m tacnt) 0)))
+           ((m1 !i64-vec) (insert-element-p m (make-parsesrc (if axml? "" s) (strarr-empty)) t0 ns use-attrs?))
+           (e (reg m1 tmp0)))
+      (if (and axml? (not (fx= e (trash))))
+        (let* ((base (reg m1 tattr)) (enc (tattr-val-pvec m1 s strs base (fx+ base (fx* (reg m1 tacnt) 3)) "encoding")))
+          (if (and enc (or (tok/tok-ci-at? enc 0 (len enc) "text/html")
+                           (tok/tok-ci-at? enc 0 (len enc) "application/xhtml+xml")))
+            (put m1 e (fxor (mr m1 e) 256))
+            m1))
+        m1)))
 
   ;; Selects the insertion mode for a stack node (13.2.4.1 reset), returning -1 to keep walking down.
   (defmacro reset-pick (m node i last?)
@@ -1160,22 +1182,20 @@
 
   ;; Scalar part of reset-pick: html? and t0 describe the node, head the head pointer, tmode the current template mode.
   (def- reset-pick-tag ((html? bool) (t0 i64) (last? bool) (head i64) (tmode i64)) -> i64
-    (let ()
-      (cond
-        ((not html?) (if last? (md in-body) -1))
-        ((and (or (fx= t0 (tg/tag td)) (fx= t0 (tg/tag th))) (not last?)) (md in-cell))
-        ((fx= t0 (tg/tag tr)) (md in-row))
-        ((or (fx= t0 (tg/tag tbody)) (fx= t0 (tg/tag thead)) (fx= t0 (tg/tag tfoot))) (md in-table-body))
-        ((fx= t0 (tg/tag caption)) (md in-caption))
-        ((fx= t0 (tg/tag colgroup)) (md in-column-group))
-        ((fx= t0 (tg/tag table)) (md in-table))
-        ((fx= t0 (tg/tag template)) tmode)
-        ((and (fx= t0 (tg/tag head)) (not last?)) (md in-head))
-        ((fx= t0 (tg/tag body)) (md in-body))
-        ((fx= t0 (tg/tag frameset)) (md in-frameset))
-        ((fx= t0 (tg/tag html)) (if (fx< head 0) (md before-head) (md after-head)))
-        (last? (md in-body))
-        (t -1))))
+    (if (not html?) (if last? (md in-body) -1)
+      (tg/tag-case t0
+        ((td th) (if last? (md in-body) (md in-cell)))
+        ((tr) (md in-row))
+        ((tbody thead tfoot) (md in-table-body))
+        ((caption) (md in-caption))
+        ((colgroup) (md in-column-group))
+        ((table) (md in-table))
+        ((template) tmode)
+        ((head) (if last? (md in-body) (md in-head)))
+        ((body) (md in-body))
+        ((frameset) (md in-frameset))
+        ((html) (if (fx< head 0) (md before-head) (md after-head)))
+        (else (if last? (md in-body) -1)))))
 
   ;; Resets the insertion mode appropriately (13.2.4.1), using the fragment context element for the bottom entry.
   (def reset-mode ((m !i64-vec)) -> !i64-vec

@@ -77,9 +77,11 @@
   (let ((st (ffi-state-get)))
     (if (not (null st)) st (sp2 (map) 16 -1 18 t))))
 
-;; Clear V9 subresource/form slots (`22..33`) on `st` with `url`, `raw`, and `dirty`.
+;; Clear V9 subresource/form slots (`22..33`) on `st` with `url`, `raw`, and `dirty` (slot `24` holds reversed `(list str)` of isolated external sheets).
 (def- clear-sub-slots ((st (map i64 any)) (url str) (raw str) (dirty bool)) -> (map i64 any)
-  (sp3 (sp3 (sp3 (sp3 st 22 url 23 raw 24 "") 25 0 26 0 27 (map)) 28 (map) 29 0 30 0) 31 (map) 32 "" 33 dirty))
+  (sp3 (sp3 (sp3 (sp3 st 22 url 23 raw 24 nil) 25 0 26 0 27 (map)) 28 (map) 29 0 30 0) 31 (map) 32 "" 33 dirty))
+;; Typed `(list str)` slot lookup on `st` (default `nil`).
+(def- gl ((st (map i64 any)) (k i64)) -> (list str) (let ((v (sg st k))) (if (null v) nil v)))
 
 ;; True when V9 cache holds any external CSS, decoded images, form values, or focus.
 (def- sub-has-content? ((st (map i64 any))) -> bool
@@ -565,12 +567,12 @@
 
 ;; Lay out an HTML page with current fonts, layout-metrics atlases, and V9 subresource cache.
 (def- load-page ((st (map i64 any)) (url str) (html str) (vw i64) (vh i64) (dark bool)) -> we/WebPage
-  (we/web-load-page-gen url html (gs st 24) (gm st 28) (gm st 31) (gs st 32) (clvp vw) (clvp vh) dark
+  (we/web-load-page-gen-sheets url html (reverse (gl st 24)) (gm st 28) (gm st 31) (gs st 32) (clvp vw) (clvp vh) dark
     (sg st 0) (sg st 2) (sg st 3) (sg st 5) (sg st 6) (sg st 8) (lim/browser-default-limits) (gi st 21)))
 
 ;; Re-lay out `pg` at CSS viewport `(vw, vh)` preserving live JS state and V9 subresource cache.
 (def- relayout-page ((st (map i64 any)) (pg we/WebPage) (vw i64) (vh i64)) -> we/WebPage
-  (we/web-relayout-page-v9 pg (clvp vw) (clvp vh) (gb st 18) (gs st 24) (gm st 28) (gm st 31) (gs st 32)
+  (we/web-relayout-page-v9-sheets pg (clvp vw) (clvp vh) (gb st 18) (reverse (gl st 24)) (gm st 28) (gm st 31) (gs st 32)
     (sg st 0) (sg st 2) (sg st 3) (sg st 5) (sg st 6) (sg st 8) (lim/browser-default-limits)))
 
 ;; Load an HTML page, cache the resulting WebPage in the state slot, and paint a native-DPR RGBA frame.
@@ -655,7 +657,7 @@
       (t
        (let* ((x (clx x-px)) (y (clx y-px)) (sy (clsy scroll-y))
               (fvs-click (click-fvs-prepare pg x y sy (gm st 31)))
-              (r (we/web-click-page-v9 pg x y sy (gs st 24) (gm st 28) fvs-click (gs st 32)
+              (r (we/web-click-page-v9-sheets pg x y sy (reverse (gl st 24)) (gm st 28) fvs-click (gs st 32)
                    (sg st 0) (sg st 2) (sg st 3) (sg st 5) (sg st 6) (sg st 8) (lim/browser-default-limits)))
               (pg1 (at r 0)) (changed (at r 3))
               (info0 (we/web-click-info-json-vp pg x y sy))
@@ -858,9 +860,8 @@
         ((has (gm st 27) url) 0)
         ((not (fx= (vs/sec-subresource-css-ok (ws/clampi (gi st 25) -1 1000000) (ws/clampi (gi st 26) -1 100000000) css-len) 1)) -1)
         (t
-         (let* ((css (read-opt css-ptr css-len)) (cur (gs st 24))
-                (ext (if (fx= (len cur) 0) css (cat (cat cur "\n") css))))
-           (ffi-state-set (sp2 (sp3 st 24 ext 25 (fx+ (gi st 25) 1) 26 (fx+ (gi st 26) css-len)) 27 (put (gm st 27) url t) 33 t))
+         (let ((css (read-opt css-ptr css-len)))
+           (ffi-state-set (sp2 (sp3 st 24 (cons css (gl st 24)) 25 (fx+ (gi st 25) 1) 26 (fx+ (gi st 26) css-len)) 27 (put (gm st 27) url t) 33 t))
            0))))))
 
 ;; BrowserLimits with `max-image-pixels` capped to remaining pixel budget `rem-px`.
@@ -1202,7 +1203,7 @@
                   (st-raw (get-or obj "state" nil))
                   (st-map0 (if (mapp st-raw) (norm-js-state-go st-raw (map-keys st-raw) (map)) (map)))
                   (dp? (json/get-bool obj "default_prevented" nil))
-                  (pg1 (we/web-render-page-nojs (we/webpage-url pg) (we/webpage-raw-html pg) (gs st 24)
+                  (pg1 (we/web-render-page-nojs-sheets (we/webpage-url pg) (we/webpage-raw-html pg) (reverse (gl st 24))
                          (gm st 28) (gm st 31) (gs st 32) (we/webpage-vw pg) (we/webpage-vh pg) (gb st 18)
                          (sg st 0) (sg st 2) (sg st 3) (sg st 5) (sg st 6) (sg st 8) (lim/browser-default-limits)
                          pg (if dp? (put st-map0 "t:prev" "1") st-map0) (json-field-strs obj "logs")
@@ -1219,8 +1220,8 @@
       ((or (fx< out-cap 0) (bad-buf? key-ptr key-len 0 64)) -1)
       ((null pg) (write-out "{\"ok\":false,\"focused_id\":\"\",\"value\":\"\",\"changed\":false}" out-buf out-cap))
       (t
-       (let* ((r (we/web-key-page-nojs pg (gs st 32) (read-opt key-ptr key-len) (not (fx= shift 0))
-                   (gs st 24) (gm st 28) (gm st 31) (sg st 0) (sg st 2) (sg st 3) (sg st 5) (sg st 6) (sg st 8) (lim/browser-default-limits)))
+       (let* ((r (we/web-key-page-nojs-sheets pg (gs st 32) (read-opt key-ptr key-len) (not (fx= shift 0))
+                   (reverse (gl st 24)) (gm st 28) (gm st 31) (sg st 0) (sg st 2) (sg st 3) (sg st 5) (sg st 6) (sg st 8) (lim/browser-default-limits)))
               (pg1 (at r 0)) (fv1 (at r 1)) (fid (at r 2)) (chg (at r 4))
               (cs1 (we/webpage-controls pg1))
               (val (if (ctl-is-password? cs1 0 (len cs1) fid) "" (at r 3)))

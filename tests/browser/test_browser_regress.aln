@@ -78,7 +78,6 @@
 (import browser.aml_vm :as avm)
 (import browser.net_tab :as ntab)
 (import browser.web_v15 :as w15)
-(import browser.touch_bridge :as tb)
 (import browser.web_media_cold :as wmcold)
 (import html5 :as h5)
 (import html5_dom :as hd)
@@ -3068,13 +3067,8 @@
                    "sec-url-61b-wrap-pct-skip-and-aml-sexp-u-len" p)))
     p))
 
-;; Build a d-deep nested NK-BOX AmlNode spine for O(1)-stack touch_bridge regression tests.
-(def- mk-deep-aml-box ((d i64) (acc ast/AmlNode)) -> ast/AmlNode
-  (if (fx<= d 0) acc
-    (mk-deep-aml-box (fx- d 1) (ast/make-amlnode (ast/NK-BOX) 0 0 (ast/SENTINEL-ACTION-NONE) "" 0 0 nil (list acc)))))
-
-;; Regressions for O(1)-stack HTML5 fast-path, Safe Reader, TouchBridge lowering/summary, TouchScroll 61-bit clamp,
-;; v16-div-ceil/floor I61-MIN sign preservation, and bitmap_types rrect-inset overflow-free scaling.
+;; Regressions for O(1)-stack HTML5 fast-path, Safe Reader, v16-div-ceil/floor I61-MIN sign preservation,
+;; and bitmap_types rrect-inset overflow-free scaling (`touch_bridge` checks live in `test_browser_touch_bridge.aln`).
 (def test-deep-wasm-stack-and-i61-seals ((p0 i64)) -> i64 !io
   (let* ((lims128 (lim/browser-clamp-limits
                     (lim/make-browserlimits 4194304 16777216 50 5 128 50000 2048 8 32768 4194304
@@ -3093,23 +3087,7 @@
          (p (check (and (res/ok-p (lh/legacy-safe-reader h-fast (u/url-default-policy) lims128))
                         (res/ok-p (lh/legacy-safe-reader h-ent (u/url-default-policy) lims128)))
                    "legacy-safe-reader-depth-120-o1-stack" p))
-         (aml-root (mk-deep-aml-box 120 (ast/make-amlnode (ast/NK-TEXT) 0 0 (ast/SENTINEL-ACTION-NONE) "hi" 0 0 nil nil)))
-         (aml-doc (ast/make-amldoc 1 (ast/make-amlmeta "t" "en" "") (ast/empty-cap-manifest)
-                    (vec (ast/default-computed-style)) aml-root nil 0))
-         (tb-sum (tb/aml-doc-touch-summary aml-doc lims128))
-         (p (check (and (res/ok-p (tb/aml-doc-to-touch-vnode aml-doc lims128))
-                        (fx= (tb/touchbridgesummary-vnodes tb-sum) 121)
-                        (fx= (tb/touchbridgesummary-max-depth tb-sum) 120))
-                   "touch-bridge-lower-and-summary-depth-120-o1-stack" p))
          (i61min (fx- -1152921504606846975 1))
-         (scroll-ok
-           (when-ok* (ts0 (tb/touch-bridge-new aml-doc lims128))
-             (when-ok* (r1 (tb/touch-bridge-dispatch ts0 (tb/TouchScroll 1000)))
-               (when-ok* (r2 (tb/touch-bridge-dispatch (tb/touchdispatchresult-session r1) (tb/TouchScroll 1152921504606846975)))
-                 (when-ok* (r3 (tb/touch-bridge-dispatch (tb/touchdispatchresult-session r2) (tb/TouchScroll i61min)))
-                   (and (fx= (tb/touchbridgesession-scroll-y-q4 (tb/touchdispatchresult-session r2)) 1073741824)
-                        (fx= (tb/touchbridgesession-scroll-y-q4 (tb/touchdispatchresult-session r3)) 0)))))))
-         (p (check scroll-ok "touch-bridge-scroll-61b-clamp-no-wrap" p))
          (p (check (and (fx= (w16fx/v16-div-ceil i61min 2) -576460752303423488)
                         (fx= (w16fx/v16-div-ceil i61min 3) -384307168202282325)
                         (fx= (w16fx/v16-div-ceil -5 2) -2)
@@ -5922,10 +5900,10 @@
            (fx= (sel-qcnt html lo) 0)
            (sel-check-svg-tags (cdr tags))))))
 
-;; Verify every CSS property name in `ps` is accepted by `@supports`.
+;; Verify every CSS property name in `ps` is accepted by `@supports` with CSS-wide `initial`.
 (def- sel-check-supports-props ((ps (list str))) -> bool
   (if (null ps) t
-    (and (wsel/v16-supports-matches? (cat "(" (car ps) ": 1)"))
+    (and (wsel/v16-supports-matches? (cat "(" (car ps) ": initial)"))
          (sel-check-supports-props (cdr ps)))))
 
 ;; Verify each CSS zero literal candidate in `xs` matches `want` in MQ4 min-width and width queries.
@@ -8122,6 +8100,14 @@
                         (sel-check-mq-zeros z-bad nil)
                         (wsel/v16-media-query-matches? "(width = calc(0px + 10px))" 10 0)
                         (sel-check-supports-props sup61)
+                        (not (wsel/v16-supports-matches? "(display: 1)"))
+                        (not (wsel/v16-supports-matches? "(margin-bogus: 1px)"))
+                        (not (wsel/v16-supports-matches? "(border-bogus: 1px)"))
+                        (not (wsel/v16-supports-matches? "(box-shadow: bogus)"))
+                        (not (wsel/v16-supports-matches? "(content: bogus)"))
+                        (not (wsel/v16-supports-matches? "selector(div > > p)"))
+                        (not (wsel/v16-supports-matches? "selector(:nth-bogus(2))"))
+                        (not (wsel/v16-supports-matches? "at-rule(@scope)"))
                         (not (wsel/v16-supports-matches? "(display;position: 1)"))
                         (not (wsel/v16-supports-matches? "(: 1)"))
                         (not (wsel/v16-supports-matches? "(unknown-prop: 1)"))

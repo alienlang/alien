@@ -263,6 +263,10 @@ xwedge:22C0 yacute=FD yacy:44F ycirc:177 ycy:44B yen=A5 yfr:1D536 yicy:457 yopf:
 yuml=FF zacute:17A zcaron:17E zcy:437 zdot:17C zeetrf:2128 zeta:3B6 zfr:1D537 zhcy:436 zigrarr:21DD zopf:1D56B
 zscr:1D4CF zwj:200D zwnj:200C")
 
+  ;; 1-level token dictionary (`1..31`) compressing `nm[1..]` of long (`len >= 9`) and 2-cp entity names (zero heap alloc).
+  (def- ent-tok-dict () -> str
+    "rrow|ight|riangle|eft|Equal|Vector|Greater|Double|Not|Down|Tilde|Square|set|harpoon|Less|tical|Succeeds|Space|ContourIntegra|Bar|down|ircle|Precedes|lant|ack|ong|approx|Equilibrium|ent|Tee|eqq")
+
   ;; Expands the packed text table (name, `=` for a legacy name that may omit `;`, else `:`, then one or two hex
   ;; code points joined by `.`) into a compact split-legacy + Upper/Lower-folded delta-varint blob (100% lossless):
   ;;   [0..2)         u16le leg-end    (byte offset after the 106 legacy names)
@@ -272,11 +276,21 @@ zscr:1D4CF zwj:200D zwnj:200C")
   ;;   [8..10)        u16le ul-d-end   (delta offset where remaining single-cp deltas begin)
   ;;   [10..12)       u16le sing-d-end (delta offset where 2-cp pair deltas begin)
   ;;   [12..20)       8 counts for the 8 distinct cp2 values (sum = 93)
-  ;;   [20..d-base)   space-bracketed ASCII names: " " + (106 legacy, 101 ul, 1591 single, 93 pairs), each ending with " "
+  ;;   [20..d-base)   names (`nm0`, `nmu`, fixed buckets `0..6`, token-compressed `b=7` & `nm2`)
   ;;   [d-base..end)  7-bit LEB128 cp1 deltas within each sorted run.
   (defmacro ent-records ()
     (let* ((src (cat (ent-src-1) "\n" (ent-src-2)))
            (n (len src))
+           (eds (ent-tok-dict)) (edn (len eds))
+           (rep1 (lambda (self s pat code i acc)
+                   (let ((p (string-find s pat i)))
+                     (if (< p 0) (bytes-concat (reverse (cons (sub s i (len s)) acc)))
+                       (self self s pat code (+ p (len pat)) (cons code (cons (sub s i p) acc)))))))
+           (enc-sub (lambda (self s di code)
+                      (if (>= di edn) s
+                        (let* ((sep (bytes-find-byte eds di 124)) (e (if (< sep 0) edn sep)))
+                          (self self (rep1 rep1 s (sub eds di e) (bytes-byte code) 0 nil) (+ e 1) (+ code 1))))))
+           (enc-tail (lambda (nm) (if (<= (len nm) 1) nm (cat (sub nm 0 1) (enc-sub enc-sub (sub nm 1 (len nm)) 0 1)))))
            (hexd (lambda (c) (if (<= c 57) (- c 48) (- c 55))))
            (hexn (lambda (self i b acc)
                    (if (or (>= i b) (= (byte src i) 46)) acc (self self (+ i 1) b (+ (* acc 16) (hexd (byte src i)))))))
@@ -368,12 +382,18 @@ zscr:1D4CF zwj:200D zwnj:200C")
                        (if (null xs) (cons nms dts)
                          (let* ((e (car xs)) (g (car e)) (cp (car (cdr e))) (nm (cdr (cdr e)))
                                 (p0 (if (= g lgrp) prev 0))
-                                (n1 (if (= g 7) (cons " " (cons nm nms)) (cons nm nms))))
+                                (n1 (if (= g 7) (cons " " (cons (enc-tail nm) nms)) (cons nm nms))))
                            (self self (cdr xs) cp g n1 (cons (enc-var enc-var (- cp p0) nil) dts))))))
+           (emit-prs (lambda (self xs prev prev-g nms ds)
+                       (if (null xs) (cons nms ds)
+                         (let* ((e (car xs)) (g (car e)) (cp1 (car (cdr e))) (nm (cdr (cdr e)))
+                                (p0 (if (= g prev-g) prev 0)))
+                           (self self (cdr xs) cp1 g (cons (cat (enc-tail nm) " ") nms)
+                                 (cons (enc-var enc-var (- cp1 p0) nil) ds))))))
            (g0 (emit-grp emit-grp (retag retag s-leg 0 nil) 0 0 nil nil))
            (gu (emit-grp emit-grp (retag retag s-ul  0 nil) 0 0 nil nil))
            (g1 (emit-sng emit-sng t-sng 0 -1 nil nil))
-           (g2 (emit-grp emit-grp t-prs 0 -1 nil nil))
+           (g2 (emit-prs emit-prs t-prs 0 -1 nil nil))
            (nm0 (bytes-concat (reverse (car g0)))) (nmu (bytes-concat (reverse (car gu))))
            (nm1 (bytes-concat (reverse (car g1)))) (nm2 (bytes-concat (reverse (car g2))))
            (d0 (bytes-concat (reverse (cdr g0)))) (du (bytes-concat (reverse (cdr gu))))
@@ -390,7 +410,7 @@ zscr:1D4CF zwj:200D zwnj:200C")
                         ((>= b 8) (bytes-concat (reverse acc)))
                         ((and (< b 8) (not (null xs)) (= (car (car xs)) b))
                          (let* ((e (car xs)) (cp (car (cdr e))) (nm (cdr (cdr e))) (d (- cp prev))
-                                (step (+ (len nm) (if (= b 7) 1 0))))
+                                (step (if (= b 7) (+ (len (enc-tail nm)) 1) (len nm))))
                            (self self (cdr xs) b (+ no step) (+ do (vlen d)) cp acc)))
                         (t (let ((a1 (cons (u16b do) (cons (u16b no) acc))))
                              (self self xs (+ b 1) no do 0 a1))))))
@@ -427,12 +447,28 @@ zscr:1D4CF zwj:200D zwnj:200C")
                    (cp2 (case g ((0) 106) ((1) 817) ((2) 819) ((3) 824) ((4) 8202) ((5) 8402) ((6) 8421) (else 65024))))
                (fxor cp1 (fxshl cp2 21))))))))
 
+  ;; Return `k`-th `|`-delimited span `(start << 16) | len` in `ent-tok-dict` (`0`-based).
+  (def- ent-dict-span ((dict str) (i i64) (k i64)) -> i64
+    (let* ((p (bytes-find-byte dict i 124)) (e (if (fx< p 0) (len dict) p)))
+      (if (fx<= k 0) (fxor (fxshl i 16) (fx- e i)) (ent-dict-span dict (fx+ e 1) (fx- k 1)))))
+
+  ;; True when 1-level token-encoded `tb[off..end)` equals `s[i..i+ln)` starting at offset `k`.
+  (def- ent-eq-tok? ((tb str) (off i64) (end i64) (s str) (i i64) (ln i64) (k i64)) -> bool
+    (if (fx>= off end) (fx= k ln)
+      (let ((b (b-at tb off)))
+        (if (fx>= b 32)
+          (and (fx< k ln) (fx= b (b-at s (fx+ i k))) (ent-eq-tok? tb (fx+ off 1) end s i ln (fx+ k 1)))
+          (let* ((d (ent-tok-dict)) (sp (ent-dict-span d 0 (fx- b 1))) (di (fxshr sp 16)) (dl (fxand sp 65535)))
+            (and (fx<= (fx+ k dl) ln) (ent-eq? d di s (fx+ i k) dl 0) (ent-eq-tok? tb (fx+ off 1) end s i ln (fx+ k dl))))))))
+
   ;; Zero-alloc name search in `tb[pos..hi)` (`fixed?=t`: stride `r`, else space-delimited) matching `(fc0, s[i+1..i+r))`, returning 0-based ordinal or `-1`.
   (def- find-ent-idx ((tb str) (pos i64) (hi i64) (idx i64) (s str) (i i64) (r i64) (fc0 i64) (fixed? bool)) -> i64
     (if (fx>= pos hi) -1
       (let* ((e1 (if fixed? (fx+ pos r) (let ((e (bytes-find-byte-in tb pos hi 32))) (if (fx< e 0) hi e))))
              (nx (if fixed? e1 (fx+ e1 1))))
-        (if (and (or fixed? (fx= (fx- e1 pos) r)) (fx= (b-at tb pos) fc0) (ent-eq? tb (fx+ pos 1) s (fx+ i 1) (fx- r 1) 0))
+        (if (and (fx= (b-at tb pos) fc0)
+                 (if fixed? (ent-eq? tb (fx+ pos 1) s (fx+ i 1) (fx- r 1) 0)
+                   (ent-eq-tok? tb (fx+ pos 1) e1 s (fx+ i 1) (fx- r 1) 0)))
           idx
           (find-ent-idx tb nx hi (fx+ idx 1) s i r fc0 fixed?)))))
 
@@ -456,11 +492,14 @@ zscr:1D4CF zwj:200D zwnj:200C")
     (not (fx= (fxand m (fxshl 1 (if (fx>= c0 97) (fx- c0 71) (fx- c0 65)))) 0)))
   (def- leg-c0? ((c0 i64)) -> bool (c0-in-mask? 1266525677513045 c0))
 
+  ;; Out-of-line u16 LE read helper deduplicating 10 inline bounds checks in `lookup-semi` & `legacy-scan`.
+  (def- u16-at ((s str) (i i64)) -> i64 (if (fx< (len s) 0) (u16-at s i) (bytes-u16-at s i)))
+
   ;; Scan ONLY the 106 legacy (semicolon-optional) names at `tb[56..leg-end)` for longest prefix `<= maxln`.
   ;; Returns packed `cp1 | (bln << 42)` (`0` when unmatched).
   (def- legacy-scan ((tb str) (off i64) (hi i64) (idx i64) (s str) (i i64) (maxln i64) (bidx i64) (bln i64)) -> i64
     (if (fx>= off hi)
-      (if (fx< bidx 0) 0 (fxor (sum-var tb (bytes-u16-at tb 4) bidx 0) (fxshl bln 42)))
+      (if (fx< bidx 0) 0 (fxor (sum-var tb (u16-at tb 4) bidx 0) (fxshl bln 42)))
       (let* ((e (bytes-find-byte-in tb off hi 32)) (rl (fx- e off)))
         (if (and (fx> rl bln) (fx<= rl maxln) (ent-eq? tb off s i rl 0))
           (legacy-scan tb (fx+ e 1) hi (fx+ idx 1) s i maxln idx rl)
@@ -487,32 +526,30 @@ zscr:1D4CF zwj:200D zwnj:200C")
   (def- astral-math-ref ((s str) (i i64) (r i64) (c0 i64)) -> i64
     (let* ((lo (fxor c0 32))
            (b (cond ((or (fx< lo 97) (fx> lo 122)) 0)
-                    ((and (fx= r 3) (fx= (bytes-u16-at s (fx+ i 1)) 29286)) 120003)
-                    ((fx= r 4) (let ((w (bytes-u16-at s (fx+ i 1))) (c3 (b-at s (fx+ i 3))))
+                    ((and (fx= r 3) (fx= (u16-at s (fx+ i 1)) 29286)) 120003)
+                    ((fx= r 4) (let ((w (u16-at s (fx+ i 1))) (c3 (b-at s (fx+ i 3))))
                                  (cond ((and (fx= w 25459) (fx= c3 114)) 119899)
                                        ((and (fx= w 28783) (fx= c3 102)) 120055) (t 0))))
                     (t 0))))
       (if (fx= b 0) 0 (fx+ (if (fx< c0 97) b (fx- b 6)) c0))))
 
   ;; Lookup exact semicolon-terminated named reference `s[i..i+r)` in fixed-stride length-bucketed `tb` (zero heap allocations).
-  ;; Uses 52-bit first-letter masks for legacy (`1266525677513045`) and pairs (`167819874934784`) plus `r=3..9` UL guard (`uc0 != 'Q'`).
   (def- lookup-semi ((tb str) (s str) (i i64) (r i64) (c0 i64)) -> i64
-    (let* ((bk (if (fx> r 8) 7 (fx- r 2)))
-           (bo (fx+ 20 (fxshl bk 2)))
-           (k1 (find-ent-idx tb (bytes-u16-at tb bo) (bytes-u16-at tb (fx+ bo 4)) 0 s i r c0 (fx< bk 7))))
-      (if (fx>= k1 0) (sum-var tb (bytes-u16-at tb (fx+ bo 2)) k1 0)
+    (let* ((bk (if (fx> r 8) 7 (fx- r 2))) (bo (fx+ 20 (fxshl bk 2)))
+           (k1 (find-ent-idx tb (u16-at tb bo) (u16-at tb (fx+ bo 4)) 0 s i r c0 (fx< bk 7))))
+      (if (fx>= k1 0) (sum-var tb (u16-at tb (fx+ bo 2)) k1 0)
         (let ((am (if (or (fx= r 3) (fx= r 4)) (astral-math-ref s i r c0) 0)))
           (if (fx> am 0) am
-            (let* ((le (bytes-u16-at tb 0)) (ue (bytes-u16-at tb 2))
+            (let* ((le (u16-at tb 0)) (ue (u16-at tb 2))
                    (kl (if (and (fx<= r 6) (leg-c0? c0)) (find-ent-idx tb 56 le 0 s i r c0 nil) -1)))
-              (if (fx>= kl 0) (sum-var tb (bytes-u16-at tb 4) kl 0)
+              (if (fx>= kl 0) (sum-var tb (u16-at tb 4) kl 0)
                 (let* ((uc0 (if (fx>= c0 97) (fx- c0 32) c0))
                        (ku (if (and (fx<= r 7) (not (fx= uc0 81))) (find-ent-idx tb le ue 0 s i r uc0 nil) -1)))
                   (if (fx>= ku 0)
-                    (let ((c (sum-var tb (bytes-u16-at tb 6) ku 0)))
+                    (let ((c (sum-var tb (u16-at tb 6) ku 0)))
                       (if (fx>= c0 97) (fx+ c (if (fx< c 512) 1 32)) c))
-                    (let ((kp (if (and (fx>= r 3) (c0-in-mask? 167819874934784 c0)) (find-ent-idx tb (bytes-u16-at tb 52) (bytes-u16-at tb 4) 0 s i r c0 nil) -1)))
-                      (if (fx>= kp 0) (pair-cps tb (bytes-u16-at tb 10) kp 0 0) 0)))))))))))
+                    (let ((kp (if (and (fx>= r 3) (c0-in-mask? 167819874934784 c0)) (find-ent-idx tb (u16-at tb 52) (u16-at tb 4) 0 s i r c0 nil) -1)))
+                      (if (fx>= kp 0) (pair-cps tb (u16-at tb 10) kp 0 0) 0)))))))))))
 
   ;; html-entity-match on an in-range s[i..n), packed as `cp1 | (cp2 << 21) | (consumed << 42)`.
   (def- entity-match ((s str) (i i64) (n i64)) -> i64
@@ -524,14 +561,11 @@ zscr:1D4CF zwj:200D zwnj:200C")
         ((fx< r 2) 0)
         (t
          (let ((c0 (b-at s i)))
-           (if (or (fx< c0 65) (fx> c0 122) (and (fx> c0 90) (fx< c0 97)))
-             0
-             (let* ((tb (ent-table))
-                    (cp (if semi (lookup-semi tb s i r c0) 0)))
+           (if (or (fx< c0 65) (fx> c0 122) (and (fx> c0 90) (fx< c0 97))) 0
+             (let* ((tb (ent-table)) (cp (if semi (lookup-semi tb s i r c0) 0)))
                (cond
                  ((fx> cp 0) (fxor cp (fxshl (fx+ r 1) 42)))
-                 ((leg-c0? c0)
-                  (legacy-scan tb 56 (bytes-u16-at tb 0) 0 s i (if (fx< r 6) r 6) -1 0))
+                 ((leg-c0? c0) (legacy-scan tb 56 (u16-at tb 0) 0 s i (if (fx< r 6) r 6) -1 0))
                  (t 0)))))))))
 
   ;; Expands to a compact integer switch for the 8 hottest HTML5 named entities (zero string-eq-at calls);
