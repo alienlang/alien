@@ -353,7 +353,7 @@ export class OpfsAdapter {
     await rmEdDir(this, nd, ed, '.destroying');
   }
   // Run a Wasm op 20 lifecycle plan (0=CREATE, 1=OPEN, 2=DESTROY, 3=STABILIZE; returns OPEN's selected index): one
-  // call per pass per chunk of 4096 summaries; the last arg opts into op 51 checks against the full edition count.
+  // call per pass per chunk of 4096 summaries; the last arg opts into op 84 checks against the full edition count.
   async _execPlan(op, nd, eds, encName) {
     const dc = this._durabilityClass & 0xff;
     for (let p = 0, c = 0, np = -1; p >= 0; p = np) {

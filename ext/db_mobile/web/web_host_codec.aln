@@ -280,30 +280,34 @@
                  (write-u32-le! buf 12 code) (write-u32-le! buf (fx- total 4) (ffi-crc32c buf (fx- total 4)))
                  total)))))))
 
-  ;; Verify all bytes of s[i..n) are ASCII [A-Za-z0-9_-].
-  (def- raw-name-loop ((s str) (i i64) (n i64)) -> bool
-    (if (fx>= i n)
-      t
-      (let ((c (char-code-at s i)))
-        (if (or (and (fx>= c 97) (fx<= c 122)) (and (fx>= c 65) (fx<= c 90))
-                (and (fx>= c 48) (fx<= c 57)) (fx= c 95) (fx= c 45))
-          (raw-name-loop s (fx+ i 1) n) nil))))
+  ;; Return the encoded length of an ASCII database name, or -1 for a non-name byte.
+  (def- raw-name-size ((ptr int) (i i64) (n i64) (size i64)) -> i64 !ffi
+    (if (fx>= i n) size
+      (let ((c (ffi-read-u8 ptr i)) (next (fx+ i 1)))
+        (cond
+          ((and (fx>= c 65) (fx<= c 90)) (raw-name-size ptr next n (fx+ size 2)))
+          ((or (and (fx>= c 97) (fx<= c 122)) (and (fx>= c 48) (fx<= c 57)) (fx= c 95) (fx= c 45))
+           (raw-name-size ptr next n (fx+ size 1)))
+          (t -1)))))
 
-  ;; Encode valid raw database name s[i..n) escaping uppercase A..Z as +a..+z.
-  (def- encode-name-loop ((s str) (i i64) (n i64) (sb !strbuf)) -> str
-    (if (fx>= i n)
-      (strbuf-to-str sb)
-      (let ((c (char-code-at s i)))
-        (if (and (fx>= c 65) (fx<= c 90))
-          (encode-name-loop s (fx+ i 1) n (strbuf-push-byte! (strbuf-push-byte! sb 43) (fx+ c 32)))
-          (encode-name-loop s (fx+ i 1) n (strbuf-push-byte! sb c))))))
+  ;; Copy a prevalidated name into its exact output span, escaping A..Z as +a..+z.
+  (def- encode-name-loop ((ptr int) (i i64) (n i64) (out int) (p i64)) -> i64 !ffi
+    (if (fx>= i n) p
+      (let* ((c (ffi-read-u8 ptr i)) (upper (and (fx>= c 65) (fx<= c 90))) (q (fx+ p (if upper 1 0))))
+        (if upper (ffi-write-u8 out p 43) 0)
+        (ffi-write-u8 out q (if upper (fx+ c 32) c))
+        (encode-name-loop ptr (fx+ i 1) n out (fx+ q 1)))))
+
+  ;; Return the escaped length only for an in-bounds, nonempty raw database name.
+  (def- raw-name-len ((ptr int) (n i64)) -> i64 !ffi
+    (if (or (fx< n 1) (fx> n 120) (ffi-ptr-null? ptr)) -1 (raw-name-size ptr 0 n 0)))
 
   ;; Dispatch string validators (0:rawName, 1:encName, 2:edId, 3:edDir, 4:bootId, 5:log, 6:seg, 7:eng, 8:postCreate).
   (def web-check-str ((kind i64) (ptr int) (n i64)) -> i64 !ffi
-    (let ((s (read-bytes-max ptr n 240)))
-      (if (and (not (null s))
+    (if (fx= kind 0) (if (fx>= (raw-name-len ptr n) 0) 1 0)
+      (let ((s (read-bytes-max ptr n 240)))
+        (if (and (not (null s))
                (cond
-                 ((fx= kind 0) (and (fx>= n 1) (fx<= n 120) (raw-name-loop s 0 n)))
                  ((fx= kind 1) (st/enc-name-valid-p s))
                  ((fx= kind 2) (st/edition-id-valid-p s))
                  ((fx= kind 3) (st/edition-dir-valid-p s))
@@ -315,13 +319,12 @@
                   (and (st/engine-file-name-p s) (not (equal s "manifest.0")) (not (equal s "manifest.1"))
                        (not (equal s "genesis.adms")) (not (equal s "log-1.adml"))))
                  (t nil)))
-        1 0)))
+          1 0))))
 
-  ;; Encode raw database name ptr[0..n) into out[0..cap); returns encoded length or -1.
+  ;; Encode a raw name directly after checking the whole input and output, leaving out untouched on failure.
   (def web-encode-name ((ptr int) (n i64) (out int) (cap i64)) -> i64 !ffi
-    (let ((s (read-bytes-max ptr n 120)))
-      (if (or (null s) (fx< n 1) (not (raw-name-loop s 0 n)))
-        -1 (write-bytes-fit out cap (encode-name-loop s 0 n (strbuf-new (fx* n 2)))))))
+    (let ((size (raw-name-len ptr n)))
+      (if (or (fx< size 0) (fx> size cap) (ffi-ptr-null? out)) -1 (encode-name-loop ptr 0 n out 0))))
 
   ;; Return 1 iff filename fn-ptr[0..fn-len) is a protected database file (dotfile, manifest, genesis, or activeLog).
   (def web-is-protected-file ((fn-ptr int) (fn-len i64) (act-ptr int) (act-len i64)) -> i64 !ffi

@@ -54,11 +54,12 @@ class AsyncEventQueue {
   }
 }
 class WorkerTransport {
-  constructor({ host = null, port = null, workerUrl = null, WorkerCtor = null } = {}) {
+  constructor({ host = null, port = null, workerUrl = null, WorkerCtor = null, transient = false } = {}) {
     const dispatch = host ? C.buildRpcDispatch(host, {
       destroy: (a) => host.destroy(a.name, a),
       maintainCheckpoint: (a) => host.maintainCheckpoint(a.dbId, { cancelToken: a.cancelToken }),
     }) : null;
+    Object.defineProperty(this, 'transient', { __proto__: null, value: transient });
     Object.assign(this, {
       _host: host, _dispatch: dispatch, _port: port, _worker: null, _nextRpcId: 1, _nextStreamId: 1,
       _pending: new Map(), _streams: new Map(), _capabilitiesChecked: false, _terminated: false,
@@ -140,17 +141,16 @@ let sharedWorkerState = null;
 export function disposeSharedWorker() { sharedWorkerState?.transport.terminate(); }
 function getTransport(options = {}) {
   const o = options ?? {}, host = o.host, port = host ? null : o.port;
-  const info = (transport, isShared = false, isTransientWorker = false) => ({ transport, isShared, isTransientWorker });
-  if (host || port) return info(new WorkerTransport({ host, port }));
+  if (host || port) return new WorkerTransport({ host, port, transient: false });
   const env = o.env ?? globalThis;
   const sup = checkPlatformSupport(env, { allowInsecureTestHost: Boolean(o.allowInsecureTestHost) });
   if (!sup.supported) throw dbErr('unsupported-platform', `missing: ${sup.missing.join(', ')}`, 0, sup);
   const wUrl = o.workerUrl ?? null, key = wUrl ? String(wUrl) : 'default', Ctor = env.Worker ?? globalThis.Worker;
   const share = !o.dedicatedWorker && (!sharedWorkerState || sharedWorkerState.workerUrlKey === key);
-  if (share && sharedWorkerState) return info(sharedWorkerState.transport, true);
-  const transport = new WorkerTransport({ workerUrl: wUrl, WorkerCtor: Ctor });
+  if (share && sharedWorkerState) return sharedWorkerState.transport;
+  const transport = new WorkerTransport({ workerUrl: wUrl, WorkerCtor: Ctor, transient: !share });
   if (share && !transport.terminated) sharedWorkerState = { transport, workerUrlKey: key };
-  return info(transport, share, !share);
+  return transport;
 }
 const OPT_CLS = Object.assign(Object.create(null), {
   host: 0, port: 0, env: 0, workerUrl: 0, dedicatedWorker: 0, allowInsecureTestHost: 0,
@@ -171,9 +171,9 @@ function sanitizeWorkerOptions(options = {}) {
   } catch (e) { C.wipeSealCfg(clean.seal); throw e; }
 }
 export class AlienDBMobile {
-  constructor(transport, meta, { isShared = false, isTransientWorker = false } = {}) {
+  constructor(t, meta, { isTransientWorker = t instanceof WorkerTransport && t.transient } = { __proto__: null }) {
     Object.assign(this, {
-      _transport: transport, _isShared: isShared, _isTransientWorker: isTransientWorker,
+      _transport: t, _isTransientWorker: isTransientWorker,
       _dbId: meta.dbId, name: meta.name, profile: meta.profile, readOnly: Boolean(meta.readOnly),
       durabilityDegraded: Boolean(meta.durabilityDegraded), persisted: Boolean(meta.persisted),
       manifestGeneration: meta.manifestGeneration ?? 0n, _closed: false,
@@ -182,26 +182,22 @@ export class AlienDBMobile {
   static checkPlatformSupport(env = globalThis, opts) { return checkPlatformSupport(env, opts); }
   static disposeSharedWorker() { disposeSharedWorker(); }
   static async _withClean(opts, persist, keepOpen, fn) {
-    let clean = null, info = null, ok = false;
+    let clean = null, transport = null, ok = false;
     try {
-      clean = sanitizeWorkerOptions(opts); info = getTransport(opts); await info.transport.ensureCapabilities();
-      if (persist) {
-        const persisted = await requestPersist(opts?.env ?? globalThis);
-        await info.transport.call('setPersisted', { persisted });
-      }
-      const res = await fn(info, clean); ok = true; return res;
+      clean = sanitizeWorkerOptions(opts); transport = getTransport(opts); await transport.ensureCapabilities();
+      if (persist) await transport.call('setPersisted', { persisted: await requestPersist(opts?.env ?? globalThis) });
+      const res = await fn(transport, clean); ok = true; return res;
     } finally {
-      if (info?.isTransientWorker && (!ok || !keepOpen)) info.transport.terminate();
+      if (transport?.transient && (!ok || !keepOpen)) transport.terminate();
       C.wipeSealCfg(clean?.seal);
     }
   }
-  static create(opts) { return AlienDBMobile._withClean(opts, true, false, (i, c) => i.transport.call('create', c)); }
+  static create(opts) { return AlienDBMobile._withClean(opts, true, false, (t, c) => t.call('create', c)); }
   static open(opts) {
-    return AlienDBMobile._withClean(opts, true, true, async (info, c) =>
-      new AlienDBMobile(info.transport, await info.transport.call('open', c), info));
+    return AlienDBMobile._withClean(opts, true, true, async (t, c) => new AlienDBMobile(t, await t.call('open', c)));
   }
   static destroy(name, opts = {}) {
-    return AlienDBMobile._withClean(opts, false, false, (i, c) => (c.name = name, i.transport.call('destroy', c)));
+    return AlienDBMobile._withClean(opts, false, false, (t, c) => (c.name = name, t.call('destroy', c)));
   }
   _c(cmd, ex) { return this._transport.call(cmd, { dbId: this._dbId, ...ex }); }
   write(ops, options = {}) { return this._c('write', { ops, options }); }
