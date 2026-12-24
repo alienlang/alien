@@ -598,14 +598,15 @@
       (let ((row (get rows (car pks))))
         (if (null row) (fetch-pks-loop rows (cdr pks) acc) (fetch-pks-loop rows (cdr pks) (cons row acc))))))
 
-  ;; Collect DbRow values for an unordered list of PKs without reversing.
-  (def- fetch-pks-unordered ((rows (map i64 dbt/DbRow)) (pks (list i64)) (acc (list dbt/DbRow))) -> (list dbt/DbRow)
+  ;; Collect DbRow values in reverse input PK order via head-prepend (skipping missing PKs; no reverse).
+  ;; db-index-eq pairs this with descending bt/ord-eq-pks-rev to produce ascending PK row order directly.
+  (def- fetch-pks-rev ((rows (map i64 dbt/DbRow)) (pks (list i64)) (acc (list dbt/DbRow))) -> (list dbt/DbRow)
     (if (null pks)
       acc
       (let ((row (get rows (car pks))))
         (if (null row)
-          (fetch-pks-unordered rows (cdr pks) acc)
-          (fetch-pks-unordered rows (cdr pks) (cons row acc))))))
+          (fetch-pks-rev rows (cdr pks) acc)
+          (fetch-pks-rev rows (cdr pks) (cons row acc))))))
 
   ;; Materialize all rows in ascending PK order directly from pk-ord without intermediate key list or reverse.
   (def- collect-ord-rows ((rows (map i64 dbt/DbRow)) (tr bt/OrdTree) (acc (list dbt/DbRow))) -> (list dbt/DbRow)
@@ -647,9 +648,10 @@
         (let ((idx (get (tabledata-hash-idxs td) idx-name)))
           (if (not (null idx))
             (let ((bucket (get idx (dbt/dbval-key-str val))))
-              (if (null bucket) nil (fetch-pks-unordered (tabledata-rows td) (map-keys bucket) nil)))
+              (if (null bucket) nil (fetch-pks-rev (tabledata-rows td) (map-keys bucket) nil)))
             (let ((tr (get (tabledata-ord-idxs td) idx-name)))
-              (if (null tr) nil (fetch-pks-loop (tabledata-rows td) (bt/ord-eq-pks tr val) nil))))))))
+              ;; ord-eq-pks-rev yields descending PKs; fetch-pks-rev prepends rows into ascending PK order with 0 reverse.
+              (if (null tr) nil (fetch-pks-rev (tabledata-rows td) (bt/ord-eq-pks-rev tr val) nil))))))))
 
   ;; Execute an ascending ordered range scan [lo, hi] on an ordered secondary index (limit < 0 = all).
   (def db-index-range ((snap DbSnap) (tid i64) (idx-name str) (lo dbt/DbVal) (hi dbt/DbVal) (limit i64))

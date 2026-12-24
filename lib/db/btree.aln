@@ -6,7 +6,7 @@
   (export
     OrdKey make-ordkey ordkey-p ordkey-val ordkey-pk OrdTree OrdEmpty OrdNode ord-empty ord-size ord-height
     ord-max-key ord-insert ord-insert-i64 ord-from-sorted-rows ord-from-permuted-rows ord-append-asc
-    ord-append-mono-rev ord-delete ord-contains ord-range ord-range-after ord-range-desc ord-eq-pks ord-to-list
+    ord-append-mono-rev ord-delete ord-contains ord-range ord-range-after ord-range-desc ord-eq-pks ord-eq-pks-rev ord-to-list
     IntOrdTree IntOrdEmpty IntOrdLeaf IntOrdNode iord-empty iord-size iord-insert iord-delete iord-top-desc
     iord-range-desc)
 
@@ -63,6 +63,9 @@
         ((fx> bf 1) (if (fx< (bal-factor l) 0) (rot-right (mk-node k (rot-left l) r)) (rot-right (mk-node k l r))))
         ((fx< bf -1) (if (fx> (bal-factor r) 0) (rot-left (mk-node k l (rot-right r))) (rot-left (mk-node k l r))))
         (t (mk-node k l r)))))
+
+  ;; Type tag for DbInt matching db.types/dbval-type-tag (DbNull=0, DbBool=1, DbInt=2, DbReal=3, DbText=4, DbBytes=5).
+  (def- DB-INT-TAG () -> i64 2)
 
   ;; Insert (val, pk) into tree tr persistently, ignoring exact duplicates.
   (def ord-insert ((tr OrdTree) (val dbt/DbVal) (pk i64)) -> OrdTree
@@ -376,8 +379,73 @@
   (def ord-range-desc ((tr OrdTree) (lo dbt/DbVal) (hi dbt/DbVal) (limit i64)) -> (list i64)
     (reverse (cdr (range-desc-loop tr lo hi limit nil))))
 
-  ;; Return all primary keys whose indexed value equals val in ascending PK order.
-  (def ord-eq-pks ((tr OrdTree) (val dbt/DbVal)) -> (list i64) (ord-range tr val val -1))
+  ;; Pruned single-compare walk collecting PKs matching DbInt q in ascending (val, pk) order.
+  (def- ord-eq-i64-asc ((tr OrdTree) (q i64) (acc (list i64))) -> (list i64)
+    (match tr
+      (OrdEmpty acc)
+      ((OrdNode _ _ k l r)
+       (let ((v (ordkey-val k)))
+         (match v
+           ((dbt/DbInt x)
+            (cond
+              ((fx< q x) (ord-eq-i64-asc l q acc))
+              ((fx> q x) (ord-eq-i64-asc r q acc))
+              (t (ord-eq-i64-asc l q (cons (ordkey-pk k) (ord-eq-i64-asc r q acc))))))
+           (_
+            (if (fx< (DB-INT-TAG) (dbt/dbval-type-tag v))
+              (ord-eq-i64-asc l q acc)
+              (ord-eq-i64-asc r q acc))))))))
+
+  ;; Pruned single-compare walk collecting PKs matching DbInt q in descending (val, pk) order.
+  (def- ord-eq-i64-rev ((tr OrdTree) (q i64) (acc (list i64))) -> (list i64)
+    (match tr
+      (OrdEmpty acc)
+      ((OrdNode _ _ k l r)
+       (let ((v (ordkey-val k)))
+         (match v
+           ((dbt/DbInt x)
+            (cond
+              ((fx< q x) (ord-eq-i64-rev l q acc))
+              ((fx> q x) (ord-eq-i64-rev r q acc))
+              (t (ord-eq-i64-rev r q (cons (ordkey-pk k) (ord-eq-i64-rev l q acc))))))
+           (_
+            (if (fx< (DB-INT-TAG) (dbt/dbval-type-tag v))
+              (ord-eq-i64-rev l q acc)
+              (ord-eq-i64-rev r q acc))))))))
+
+  ;; Pruned single-compare walk collecting PKs matching val in ascending (val, pk) order.
+  (def- ord-eq-val-asc ((tr OrdTree) (val dbt/DbVal) (acc (list i64))) -> (list i64)
+    (match tr
+      (OrdEmpty acc)
+      ((OrdNode _ _ k l r)
+       (let ((c (dbt/dbval-compare val (ordkey-val k))))
+         (cond
+           ((fx< c 0) (ord-eq-val-asc l val acc))
+           ((fx> c 0) (ord-eq-val-asc r val acc))
+           (t (ord-eq-val-asc l val (cons (ordkey-pk k) (ord-eq-val-asc r val acc)))))))))
+
+  ;; Pruned single-compare walk collecting PKs matching val in descending (val, pk) order.
+  (def- ord-eq-val-rev ((tr OrdTree) (val dbt/DbVal) (acc (list i64))) -> (list i64)
+    (match tr
+      (OrdEmpty acc)
+      ((OrdNode _ _ k l r)
+       (let ((c (dbt/dbval-compare val (ordkey-val k))))
+         (cond
+           ((fx< c 0) (ord-eq-val-rev l val acc))
+           ((fx> c 0) (ord-eq-val-rev r val acc))
+           (t (ord-eq-val-rev r val (cons (ordkey-pk k) (ord-eq-val-rev l val acc)))))))))
+
+  ;; Return all primary keys whose indexed value equals val in ascending PK order (no auxiliary range-state pairs or final reverse).
+  (def ord-eq-pks ((tr OrdTree) (val dbt/DbVal)) -> (list i64)
+    (match val
+      ((dbt/DbInt q) (ord-eq-i64-asc tr q nil))
+      (_ (ord-eq-val-asc tr val nil))))
+
+  ;; Return all primary keys whose indexed value equals val in descending PK order for zero-reverse row fetch.
+  (def ord-eq-pks-rev ((tr OrdTree) (val dbt/DbVal)) -> (list i64)
+    (match val
+      ((dbt/DbInt q) (ord-eq-i64-rev tr q nil))
+      (_ (ord-eq-val-rev tr val nil))))
 
   ;; Materialize all OrdKey entries in ascending order.
   (def- to-list-acc ((tr OrdTree) (acc (list OrdKey))) -> (list OrdKey)
