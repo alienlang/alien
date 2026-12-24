@@ -1154,8 +1154,9 @@
 ;; base above the queue regions (0xC00000 + queues * 8 MiB) and the feature bits. Returns 0, -1 on invalid input, -2
 ;; when the vCPUs' TSC rates differ, -3 when cross-vCPU TSC skew >= 100 us is proven, or -4 when the sample brackets
 ;; cannot prove every cross-vCPU skew is below 100 us.
-(def vmm_fill_pal_meta ((pm (slice u8 mut)) (ts (slice u8)) (cfg (slice u8)) (seeds (slice u8))) -> i64
-  (if (or (< (len pm) 512) (< (len ts) 32) (< (len cfg) 24) (< (len seeds) 256)) (return -1))
+(def- vmm_fill_pal_meta_vals ((pm (slice u8 mut)) (ts (slice u8)) (wall i64) (nq i64) (feat i64)
+                              (seeds (slice u8))) -> i64
+  (if (or (< (len pm) 512) (< (len ts) 32) (< (len seeds) 256)) (return -1))
   (let ((rc i64 (call-leaf vmm_tsc_check ts)))
     (if (!= rc 0) (return (- rc 1))))
   (put-u64! pm 0 83843404222273)
@@ -1165,17 +1166,21 @@
   (put-u64! pm 32 (load-u64 ts 0))
   (put-u64! pm 40 (udiv 1048576000000 (load-u64 ts 0)))
   (put-u64! pm 48 (load-u64 ts 8))
-  (put-u64! pm 56 (load-u64 cfg 0))
+  (put-u64! pm 56 wall)
   (put-u64! pm 64 0)
-  (put-u64! pm 72 (+ 12582912 (shl (load-u64 cfg 8) 23)))
+  (put-u64! pm 72 (+ 12582912 (shl nq 23)))
   (put-u64! pm 80 67108864)
   (put-u64! pm 88 1)
-  (put-u64! pm 96 (load-u64 cfg 16))
+  (put-u64! pm 96 feat)
   (let ((i i64 0))
     (while (< i 256)
       (put-u64! pm (+ 256 i) (load-u64 seeds i))
       (set! i (+ i 8))))
   (return 0))
+
+(def vmm_fill_pal_meta ((pm (slice u8 mut)) (ts (slice u8)) (cfg (slice u8)) (seeds (slice u8))) -> i64
+  (if (< (len cfg) 24) (return -1))
+  (return (call-leaf vmm_fill_pal_meta_vals pm ts (load-u64 cfg 0) (load-u64 cfg 8) (load-u64 cfg 16) seeds)))
 
 ;; Computes the contiguous balanced queue partition into the CLI block (vmm_cli_finish): dev_lo[8] at out[288..352),
 ;; dev_hi[8] at out[352..416) and dev_owner[8] at out[416..480), i64 each.
@@ -2300,12 +2305,8 @@ VHOST_NET_SET_BACKEND")
                       (features i64) (leaf1_ecx i64) (power_edx i64)) -> i64
   (if (or (< (len mem) 0x20000) (u> ctx (- (len mem) 8)) (< nq 1) (> nq 8)) (return -1))
   (if (and (= (bit-and features 4) 0) (= (bit-and power_edx 256) 0) (= (bit-and leaf1_ecx 0x80000000) 0)) (return -5))
-  (local-buf cfg 24)
-  (put-u64! cfg 0 wall)
-  (put-u64! cfg 8 nq)
-  (put-u64! cfg 16 (bit-and features 3))
   (slice-sub pm mem 0x10000 0x10000)
-  (let ((rc i64 (call-leaf vmm_fill_pal_meta pm ts cfg seeds)))
+  (let ((rc i64 (call-leaf vmm_fill_pal_meta_vals pm ts wall nq (bit-and features 3) seeds)))
     (if (= rc 0) (put-u64! mem ctx 0x10000))
     (return rc)))
 

@@ -209,8 +209,8 @@
                        "--entry" "uk_main" "--out" elf-out os-obj app-obj)
                  300))))
 
-;; Compile `uk_vmm_leaves.aln` + `uk_vmm_sys.aln` (`--allow-syscall`, strict unpriv MIR verified) and link
-;; `uk_vmm.c` + `uk_vmm_leaves.o` into `out/uk_vmm`.
+;; Compile `uk_vmm_leaves.aln` + `uk_vmm_sys.aln` (`--allow-syscall --allow-static-mut`, strict unpriv MIR + ELF
+;; object verified) and link `uk_vmm.c` + `uk_vmm_leaves.o` into `out/uk_vmm`.
 (def- build-vmm ((out str) (alien str) (irv str) (gcc str)) -> bool (!fs-ro !fs !exec !io)
   (let* ((leaves-src (cat out "/uk_vmm_leaves_all.aln"))
          (leaves-obj (cat out "/uk_vmm_leaves.o"))
@@ -218,11 +218,13 @@
          (leaves-hdr (cat out "/uk_vmm_leaves.h"))
          (_w (write-file leaves-src (cat (read-file "bench/alien_os/uk_web/uk_vmm_leaves.aln") "\n"
                                          (read-file "bench/alien_os/uk_web/uk_vmm_sys.aln")))))
-    (and (run-ok (list alien "--alien-s" "--target" "x86-64-linux" "--allow-syscall" "-O2" "--verify-ir"
-                       "--file" leaves-src "--out-obj" leaves-obj
+    (and (run-ok (list alien "--alien-s" "--target" "x86-64-linux" "--allow-syscall" "--allow-static-mut"
+                       "-O2" "--verify-ir" "--file" leaves-src "--out-obj" leaves-obj
                        "--emit-header" leaves-hdr "--emit-mir" leaves-mir)
                  300)
-         (run-ok (list irv "--strict-unpriv" "--allow-syscall" "--target" "x86-64-linux" "--air-file" leaves-mir) 300)
+         (run-ok (list irv "--strict-unpriv" "--allow-syscall" "--allow-static-mut" "--target" "x86-64-linux"
+                       "--air-file" leaves-mir "--obj-file" leaves-obj)
+                 300)
          (run-ok (list gcc "-std=gnu11" "-O2" "-Wall" "-Wextra" "-Werror" "-pthread" "-I" out
                        "bench/alien_os/uk_web/uk_vmm.c" leaves-obj "-o" (cat out "/uk_vmm"))
                  300))))
