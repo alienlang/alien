@@ -35,7 +35,7 @@
 (def- alien-obj ((source str) (caps str) (obj str)) -> (list str) !exec
   (list "./build/alien" "--target" (host-target) "--strict-types" "--caps" caps "-O2" "--file" source "--out-obj" obj))
 
-;; Build one hidden Typed Alien-S core leaf source for the host target into obj.
+;; Build one hidden Typed Alien-S core or VM leaf source for the host target into obj.
 (def- leaf-build ((src str) (obj str)) -> (list str) !exec
   (list "./build/alien" "--alien-s" "--hidden" "--target" (host-target) "-O2" "--verify-ir"
         "--file" src "--out-obj" obj))
@@ -79,7 +79,8 @@
          (lay-o (cat dir "/am_layout_leaf_s.o"))
          (rec-o (cat dir "/am_reconcile_leaf_s.o"))
          (delta-o (cat dir "/am_reload_leaf_s.o"))
-         (leaves (list core-o aot-o rl-o lay-o rec-o delta-o))
+         (vm-o (cat dir "/am_vm_leaf_s.o"))
+         (leaves (list core-o aot-o rl-o lay-o rec-o delta-o vm-o))
          (rc (run-stages
                (list (leaf-build "lib/touch/am_core_leaf_s.aln" core-o)
                      (leaf-build "lib/touch/am_core_aot_leaf_s.aln" aot-o)
@@ -87,6 +88,7 @@
                      (leaf-build "ext/touch/core/am_layout_leaf_s.aln" lay-o)
                      (leaf-build "ext/touch/core/am_reconcile_leaf_s.aln" rec-o)
                      (leaf-build "ext/touch/core/am_reload_leaf_s.aln" delta-o)
+                     (leaf-build "ext/touch/core/am_vm_leaf_s.aln" vm-o)
                      (alien-build "tests/touch/unit/test_wave1a_alien.aln" "io" wave1a)
                      (list wave1a "--call" "main")
                      (alien-obj "tests/touch/c11/test_wave1b_core.aln" "ffi,io" wave1b-o)

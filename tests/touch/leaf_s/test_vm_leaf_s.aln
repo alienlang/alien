@@ -1,0 +1,962 @@
+#!/usr/bin/env alien-run
+;;; tests/touch/leaf_s/test_vm_leaf_s.aln -- AMBC load-check leaves (ext/touch/core/am_vm_leaf_s.aln).
+;;; Builds 8 targets at -O2 and -Os, audits the exact hidden symbol set, emitted headers and Wasm32 stack policy, then
+;;; compares both leaves with a C11 oracle of the am_vm.c checks they replaced. The oracle, fixtures, sweeps and fuzz
+;;; run natively, under ASan/UBSan and Valgrind, on freestanding AArch64 (qemu) and in Node Wasm32. llvm-objdump and
+;;; llvm-readobj audit all 16 objects, and resealed AMBC fixtures drive the am_vm.c loader bounds under ASan and guard
+;;; pages. Each one-site source mutant (leaf or loader) must exit with the id of its own fixture.
+
+(import sh :as sh)
+(import str :as s)
+(import leaf_obj_audit :as oa)
+
+;; Walk upward from `dir` looking for the leaf source.
+(def- find-root-up ((dir (? str))) -> str (!fs-ro)
+  (cond
+    ((or (null dir) (equal dir "")) ".")
+    ((sh/file-p (sh/path-join dir "ext/touch/core/am_vm_leaf_s.aln")) dir)
+    (t (let ((p (sh/dirname dir))) (if (or (equal p dir) (equal p "")) "." (find-root-up p))))))
+
+;; Report one passed check.
+(def- ok ((msg str)) -> i64 !io
+  (progn (print (cat "[OK] test_vm_leaf_s " msg)) 0))
+
+;; Report one check whose tools are missing.
+(def- skip ((msg str)) -> i64 !io
+  (progn (print (cat "[SKIP] test_vm_leaf_s " msg)) 1))
+
+;; Report one failed check.
+(def- fail ((msg str)) -> i64 !io
+  (progn (print-err (cat "[FAIL] test_vm_leaf_s " msg)) -1))
+
+;; Per-tier output directory, so -O2 and -Os objects and headers never share a path.
+(def- tier-dir ((wd str) (o str)) -> str
+  (sh/path-join wd (if (equal o "-O2") "o2" "os")))
+
+;; Object or header path of target `tgt` at tier `o`.
+(def- leaf-path ((wd str) (tgt str) (o str) (ext str)) -> str
+  (sh/path-join (tier-dir wd o) (cat "am_vm_leaf_s_" tgt ext)))
+
+;; Shared-audit compile job for tier `o`: source, object stem, exact hidden leaf set and flags.
+(def- abi-job ((root str) (o str)) -> (tuple str str (tuple str (list str)) (list str))
+  (vec (sh/path-join root "ext/touch/core/am_vm_leaf_s.aln") "am_vm_leaf_s"
+       (vec "am_vm_s_" (list "am_vm_s_consts" "am_vm_s_verify")) (list o)))
+
+;; Compile and audit all 8 targets at tier `o` (fresh non-empty outputs, 0 UND, only the two strong hidden leaves),
+;; then require every header to declare exactly the two am_vm.c prototypes; returns the failure count.
+(def- check-tier ((root str) (wd str) (o str)) -> i64 (!io !fs !exec !fs-ro)
+  (let* ((dir (tier-dir wd o))
+         (_ (sh/mkdir-p dir))
+         (specs (oa/target-specs))
+         (bad (oa/run-targets (sh/path-join root "build/alien") (abi-job root o) dir specs 0))
+         (want (oa/c-protos "am_vm_s_" (sh/path-join root "ext/touch/core/am_vm.c"))))
+    (cond
+      ((> bad 0) bad)
+      ((oa/not= (len want) 2) (progn (fail "am_vm.c leaf prototype count drift") 1))
+      (t (let ((drift (oa/header-drift (abi-job root o) dir specs want)))
+           (if (null drift) 0 (progn (fail (cat o " header drift on " (at drift 0))) 1)))))))
+
+;; First command in `cmds` that exits non-zero, as (argv output); nil when all succeed.
+(def- first-failing ((cmds (list (list str)))) -> (? (tuple (list str) str)) !exec
+  (if (null cmds) nil
+    (let ((r (sh/exec-cmd (car cmds) "")))
+      (if (= (at r 0) 0) (first-failing (cdr cmds)) (vec (car cmds) (cat (at r 1) (at r 2)))))))
+
+;; Run `cmds` in order and report `msg` once all succeed.
+(def- check-all ((msg str) (cmds (list (list str)))) -> i64 (!io !exec)
+  (let ((bad (first-failing cmds)))
+    (if (null bad) (ok msg) (fail (cat msg ": " (s/join-nonempty (at bad 0) " ") "\n" (at bad 1))))))
+
+;; Strict capability-free audit of the Wasm32 object at tier `o` with a zero-byte shadow stack.
+(def- wasm-audit ((root str) (wd str) (o str)) -> (list str)
+  (list (sh/path-join root "build/alien-ir-verify") "--target" "wasm32-none" "--strict-unpriv" "--max-stack-bytes" "0"
+        "--verify-wasm-fs" (leaf-path wd "wasm32-none" o ".o")))
+
+;; Pedantic header compiles, then am_vm.c (its prototypes and wire pins) against the emitted header on three ABIs.
+(def- check-abi ((root str) (wd str) (cc str)) -> i64 (!io !exec)
+  (let* ((core (sh/path-join root "ext/touch/core")) (hdr (leaf-path wd "x86-64-linux" "-O2" ".h"))
+         (base (list cc "-Wall" "-Wextra" "-Wpedantic" "-Werror" "-fsyntax-only"))
+         (vm (list "-std=c11" (cat "-I" core) "-include" hdr (sh/path-join core "am_vm.c"))))
+    (check-all "C99/C11 header, am_vm.c ABI on host/wasm32/aarch64"
+               (list (append base (list "-std=c99" "-x" "c" hdr))
+                     (append base (list "-std=c11" "-x" "c" hdr))
+                     (append base vm)
+                     (append base (append (list "--target=wasm32" "-ffreestanding") vm))
+                     (append base (append (list "--target=aarch64-linux-gnu" "-ffreestanding") vm))))))
+
+;; The 10 AArch64 objects must not touch x18 or x28; returns the skip count or -1.
+(def- check-a64-regs ((wd str)) -> i64 (!io !exec !fs-ro)
+  (let* ((r2 (oa/check-a64-regs (tier-dir wd "-O2") "am_vm_leaf_s"))
+         (rs (if (< r2 0) -1 (oa/check-a64-regs (tier-dir wd "-Os") "am_vm_leaf_s"))))
+    (if (< rs 0) -1 r2)))
+
+;; C11 oracle: the bc_verify_tables / bc_verify_code checks that the leaves replaced, with its own decoders.
+(def- drv-ref () -> str
+  (cat
+    "#define RQ(c) do { if (!(c)) return -22; } while (0)\n"
+    "static uint32_t rd2(const uint8_t *p) { return (uint32_t)p[0] | ((uint32_t)p[1] << 8); }\n"
+    "static uint32_t rd4(const uint8_t *p) { return rd2(p) | (rd2(p + 2) << 16); }\n"
+    "static void wr(uint8_t *p, uint64_t v, int n) { for (int i = 0; i < n; ++i) p[i] = (uint8_t)(v >> (8 * i)); }\n"
+    "typedef struct { uint32_t start, end, arity, locals; } Fn;\n"
+    "static Fn ref_fn(const uint8_t *ft, uint32_t i) {\n"
+    "  const uint8_t *p = ft + 12U * i; Fn f = {rd4(p), rd4(p + 4), rd2(p + 8), rd2(p + 10)}; return f;\n"
+    "}\n"
+    "static uint32_t ref_str_arity(uint32_t id) {\n"
+    "  switch (id) {\n"
+    "    case 0: case 1: case 5: return 1U;\n"
+    "    case 2: case 3: return 2U;\n"
+    "    case 4: return 3U;\n"
+    "    default: return 0U;\n"
+    "  }\n"
+    "}\n"
+    "static uint32_t ref_prim_arity(uint32_t id) {\n"
+    "  switch (id) {\n"
+    "    case 1: case 2: case 3: case 10: case 11: case 12: case 13: case 14: case 15: case 16: return 1U;\n"
+    "    case 0: case 4: case 6: case 8: case 9: return 2U;\n"
+    "    case 5: case 7: return 3U;\n"
+    "    default: return 0U;\n"
+    "  }\n"
+    "}\n"
+    "/* One instruction of the replaced bc_verify_code switch: word w at pc inside f. */\n"
+    "static int64_t ref_word(const uint8_t *ft, uint32_t nf, uint32_t nc, Fn f, uint32_t pc, uint32_t w) {\n"
+    "  uint32_t op = w & 255U, a = (w >> 8) & 255U, b = (w >> 16) & 255U, c = w >> 24, L = f.locals, n;\n"
+    "  int64_t s = (w >> 16) <= 0x7FFFU ? (int64_t)(w >> 16) : (int64_t)(w >> 16) - 65536;\n"
+    "  switch (op) {\n"
+    "    case 0: break;\n"
+    "    case 1: case 20: case 30: case 33: RQ(a < L && b < L); break;\n"
+    "    case 2: RQ(a < L && (w >> 16) < nc); break;\n"
+    "    case 3: case 4: case 5: case 25: RQ(a < L); break;\n"
+    "    case 6: case 7: case 8: case 9: case 10: case 11: case 12: case 13: case 14: case 15: case 16: case 17:\n"
+    "    case 18: case 19: case 29: RQ(a < L && b < L && c < L); break;\n"
+    "    case 21: case 22: {\n"
+    "      int64_t t = (int64_t)pc + 1 + s;\n"
+    "      RQ((op == 21U || a < L) && t >= (int64_t)f.start && t < (int64_t)f.end); break;\n"
+    "    }\n"
+    "    case 23: case 24: {\n"
+    "      uint32_t dst = (w >> 8) & 63U, base = (w >> 14) & 63U, callee = w >> 20;\n"
+    "      RQ(callee < nf && dst < L && base + ref_fn(ft, callee).arity <= L); break;\n"
+    "    }\n"
+    "    case 26: RQ(s < 0); break;\n"
+    "    case 27: n = ref_str_arity(c); RQ(n != 0U && a < L && b + n <= L); break;\n"
+    "    case 28: RQ(a < L && b + c <= L); break;\n"
+    "    case 31: RQ(a < L && b < L && c + 1U < L); break;\n"
+    "    case 32: RQ(a < L && b + 1U + c <= L); break;\n"
+    "    case 34: RQ(a < L && c >= 2U && c <= 7U && b + c <= L); break;\n"
+    "    case 35: n = ref_prim_arity(c); RQ(n != 0U && a < L && b + n <= L); break;\n"
+    "    default: return -22;\n"
+    "  }\n"
+    "  return 0;\n"
+    "}\n"
+    "static int64_t ref_entry(const uint8_t *ft, uint32_t nf, uint32_t idx, uint32_t arity, int optional) {\n"
+    "  if (optional && idx == 65535U) return 0;\n"
+    "  return idx < nf && ref_fn(ft, idx).arity == arity ? 0 : -22;\n"
+    "}\n"
+    "/* The loader's count ceilings, then the replaced function-table, entry and code checks. */\n"
+    "static int64_t ref_verify(const uint8_t *h, int64_t hn, const uint8_t *ft, int64_t bn) {\n"
+    "  RQ(h != NULL && ft != NULL && hn == 48);\n"
+    "  uint32_t nc = rd4(h + 24), nf = rd2(h + 32), words = rd4(h + 44), expect = 0;\n"
+    "  RQ(nc <= 65536U && nf >= 1U && nf <= 4096U && words >= 1U && words <= 524288U);\n"
+    "  RQ(bn == (int64_t)nf * 12 + (int64_t)words * 4);\n"
+    "  for (uint32_t i = 0; i < nf; ++i) {\n"
+    "    Fn f = ref_fn(ft, i);\n"
+    "    RQ(f.start == expect && f.start < f.end && f.end <= words);\n"
+    "    RQ(f.arity <= 16U && f.arity <= f.locals && f.locals <= 64U);\n"
+    "    expect = f.end;\n"
+    "  }\n"
+    "  RQ(expect == words);\n"
+    "  RQ(ref_entry(ft, nf, rd2(h + 34), 0U, 0) == 0 && ref_entry(ft, nf, rd2(h + 36), 2U, 0) == 0);\n"
+    "  RQ(ref_entry(ft, nf, rd2(h + 38), 1U, 0) == 0 && ref_entry(ft, nf, rd2(h + 40), 2U, 1) == 0);\n"
+    "  RQ(ref_entry(ft, nf, rd2(h + 42), 3U, 1) == 0);\n"
+    "  const uint8_t *code = ft + 12U * nf;\n"
+    "  for (uint32_t i = 0; i < nf; ++i) {\n"
+    "    Fn f = ref_fn(ft, i);\n"
+    "    for (uint32_t pc = f.start; pc < f.end; ++pc)\n"
+    "      RQ(ref_word(ft, nf, nc, f, pc, rd4(code + 4U * pc)) == 0);\n"
+    "    uint32_t last = rd4(code + 4U * (f.end - 1U)) & 255U;\n"
+    "    RQ(last == 25U || last == 26U || last == 21U || last == 24U);\n"
+    "  }\n"
+    "  return 0;\n"
+    "}\n"
+    "static int64_t ref_consts(const uint8_t *p, int64_t n, int64_t strs) {\n"
+    "  RQ(p != NULL && n >= 0 && n <= 65536 * 12 && n % 12 == 0 && strs >= 0 && strs <= 65536);\n"
+    "  for (int64_t i = 0; i < n; i += 12) {\n"
+    "    const uint8_t *c = p + i; uint64_t u = (uint64_t)rd4(c + 4) | ((uint64_t)rd4(c + 8) << 32);\n"
+    "    int64_t v = u >> 63 ? -(int64_t)~u - 1 : (int64_t)u;\n"
+    "    RQ(c[1] == 0U && c[2] == 0U && c[3] == 0U && c[0] >= 1U && c[0] <= 3U);\n"
+    "    if (c[0] == 1U) RQ(v >= -((int64_t)1 << 58) && v < ((int64_t)1 << 58));\n"
+    "    if (c[0] == 2U) RQ(v >= 0 && v < strs);\n"
+    "    if (c[0] == 3U) RQ(v >= 0 && v <= 2);\n"
+    "  }\n"
+    "  return 0;\n"
+    "}\n"))
+
+;; Module image, leaf call wrappers, instruction encoders and the valid base module that every fixture edits.
+(def- drv-image () -> str
+  (cat
+    "/* One function and one word past the format ceilings. */\n"
+    "#define BODY_MAX (4097 * 12 + 524289 * 4)\n"
+    "#define FAIL(id) do { out_s(\"VM LEAF FAIL \"); out_i(id); out_s(\"\\n\"); return (id); } while (0)\n"
+    "#define CHK(c, id) do { if (!(c)) FAIL(id); } while (0)\n"
+    "/* Module image: 48 header bytes, then the function table and code (the production `body` span). */\n"
+    "static uint8_t img[48 + BODY_MAX];\n"
+    "static uint64_t rs = 0x9E3779B97F4A7C15ULL;\n"
+    "static uint32_t rnd(void) { rs ^= rs << 13; rs ^= rs >> 7; rs ^= rs << 17; return (uint32_t)(rs >> 16); }\n"
+    "/* Copies go flush against a guard page (or misaligned by one), so an out-of-span read faults. */\n"
+    "static int64_t leaf_verify(int64_t body_len) {\n"
+    "  uint32_t side = rnd() % 3U; uint8_t *h = PLACE(0, 48, side), *b = PLACE(1, body_len, side);\n"
+    "  memcpy(h, img, 48); memcpy(b, img + 48, (size_t)body_len);\n"
+    "  return am_vm_s_verify(h, 48, b, body_len);\n"
+    "}\n"
+    "static int64_t leaf_consts(int64_t n, int64_t strs) {\n"
+    "  uint8_t *p = PLACE(1, n, rnd() % 3U); memcpy(p, img, (size_t)n);\n"
+    "  return am_vm_s_consts(p, n, strs);\n"
+    "}\n"
+    "#define ABC(op, a, b, c) ((uint32_t)(op) | (uint32_t)(a) << 8 | (uint32_t)(b) << 16 | (uint32_t)(c) << 24)\n"
+    "#define AD(op, a, u) ABC(op, a, (u) & 255, ((u) >> 8) & 255)\n"
+    "#define CALL(op, d, b, fn) ((uint32_t)(op) | (uint32_t)(d) << 8 | (uint32_t)(b) << 14 | (uint32_t)(fn) << 20)\n"
+    "#define FN(i, off) (48 + 12 * (i) + (off))\n"
+    "#define PC(i) (48 + 60 + 4 * (i))\n"
+    "#define BASE_LEN 100\n"
+    "static void put_fn(uint32_t i, uint32_t start, uint32_t end, uint32_t arity, uint32_t locals) {\n"
+    "  uint8_t *p = img + FN(i, 0); wr(p, start, 4); wr(p + 4, end, 4); wr(p + 8, arity, 2); wr(p + 10, locals, 2);\n"
+    "}\n"
+    "/* Five functions: init, update (test slot at pc 3), view, render_row and a 16-argument, 64-local helper. */\n"
+    "static void base_module(void) {\n"
+    "  static const uint32_t code[10] = {25, 0, 0, 0, 0, 25, 25, 25, 0, ABC(25, 63, 0, 0)};\n"
+    "  static const uint16_t ent[5] = {0, 1, 2, 1, 3};\n"
+    "  memset(img, 0, 48); wr(img + 24, 3, 4); wr(img + 28, 2, 4); wr(img + 32, 5, 2); wr(img + 44, 10, 4);\n"
+    "  for (int i = 0; i < 5; ++i) wr(img + 34 + 2 * i, ent[i], 2);\n"
+    "  put_fn(0, 0, 1, 0, 1); put_fn(1, 1, 6, 2, 8); put_fn(2, 6, 7, 1, 1);\n"
+    "  put_fn(3, 7, 8, 3, 3); put_fn(4, 8, 10, 16, 64);\n"
+    "  for (int i = 0; i < 10; ++i) wr(img + PC(i), code[i], 4);\n"
+    "}\n"
+    "/* id, verdict (1 accepts), then up to two little-endian edits (offset, width, value) of the base module. */\n"
+    "typedef struct { uint8_t id, ok; uint16_t at, w; uint32_t v; uint16_t at2, w2; uint32_t v2; } Fix;\n"
+    "#define X(id, ok, word) {id, ok, PC(3), 4, word, 0, 0, 0}\n"
+    "#define LAST(id, ok, word) {id, ok, PC(5), 4, word, 0, 0, 0}\n"
+    "#define E2(id, ok, at, v) {id, ok, at, 2, v, 0, 0, 0}\n"))
+
+;; Boundary fixtures. Each has its own exit id (below 124) and differs from a valid module by one fault.
+(def- drv-fixtures () -> str
+  (cat
+    "static const Fix fixes[] = {\n"
+    "  /* Header entries: presence, index range and arity 0 / 2 / 1 / 2 / 3. */\n"
+    "  E2(10, 0, 34, 65535), E2(11, 0, 38, 65535), {12, 1, 40, 2, 65535, 42, 2, 65535}, E2(13, 0, 34, 5),\n"
+    "  E2(14, 0, 34, 2), E2(15, 0, 36, 2), E2(16, 0, 38, 1), E2(17, 0, 40, 2), E2(18, 0, 42, 2),\n"
+    "  E2(19, 0, 40, 65534), {20, 0, 24, 4, 65537, 0, 0, 0}, {26, 1, 24, 4, 65536, 0, 0, 0},\n"
+    "  /* Function spans, arities and locals; 23 is an empty span, 25 leaves the last word unowned. */\n"
+    "  {21, 0, FN(1, 0), 4, 2, 0, 0, 0}, {22, 0, FN(1, 0), 4, 0, 0, 0, 0}, {23, 0, FN(1, 4), 4, 1, FN(2, 0), 4, 1},\n"
+    "  {24, 0, FN(4, 4), 4, 11, 0, 0, 0}, {25, 0, FN(4, 4), 4, 9, PC(8), 4, 25}, E2(27, 0, FN(4, 8), 17),\n"
+    "  E2(28, 0, FN(4, 10), 65), E2(29, 0, FN(3, 10), 2), {32, 1, FN(0, 10), 2, 0, PC(0), 4, AD(21, 0, 65535)},\n"
+    "  /* Terminators. */\n"
+    "  LAST(33, 1, AD(21, 255, 65531)), LAST(34, 1, AD(26, 255, 65535)), LAST(35, 1, CALL(24, 0, 0, 0)),\n"
+    "  LAST(36, 0, 0), LAST(37, 0, AD(22, 0, 65535)), LAST(38, 0, CALL(23, 0, 0, 0)), LAST(39, 0, ABC(4, 0, 0, 0)),\n"
+    "  /* Instructions at pc 3 with 8 locals, 3 constants, 5 functions and jump offsets -3..1. */\n"
+    "  X(40, 1, ABC(0, 255, 255, 255)), X(41, 0, ABC(36, 0, 0, 0)), X(42, 0, ABC(255, 0, 0, 0)),\n"
+    "  X(43, 1, ABC(1, 7, 7, 255)), X(44, 0, ABC(1, 8, 0, 0)), X(45, 0, ABC(1, 0, 8, 0)), X(46, 1, AD(2, 7, 2)),\n"
+    "  X(47, 0, AD(2, 8, 0)), X(48, 0, AD(2, 0, 3)), X(49, 1, AD(3, 7, 65535)), X(50, 0, AD(3, 8, 0)),\n"
+    "  X(51, 1, ABC(4, 7, 255, 255)), X(52, 1, ABC(5, 7, 255, 255)), X(53, 1, ABC(6, 7, 7, 7)),\n"
+    "  X(54, 0, ABC(6, 0, 0, 8)), X(55, 0, ABC(6, 0, 8, 0)), X(56, 1, ABC(29, 7, 7, 7)),\n"
+    "  X(57, 0, ABC(29, 0, 0, 8)), X(58, 1, ABC(20, 7, 7, 255)), X(59, 1, ABC(30, 7, 7, 255)),\n"
+    "  X(60, 1, ABC(33, 7, 7, 255)), X(61, 1, AD(21, 255, 65533)), X(62, 1, AD(21, 255, 1)),\n"
+    "  X(63, 0, AD(21, 0, 65532)), X(64, 0, AD(21, 0, 2)), X(65, 1, AD(22, 7, 0)), X(66, 0, AD(22, 8, 0)),\n"
+    "  X(67, 1, CALL(23, 7, 6, 1)), X(68, 0, CALL(23, 0, 7, 1)), X(69, 0, CALL(23, 8, 0, 1)),\n"
+    "  X(70, 0, CALL(23, 0, 0, 5)), X(71, 1, CALL(24, 0, 8, 0)), X(72, 1, AD(26, 255, 65535)),\n"
+    "  X(73, 1, AD(26, 0, 32768)), X(74, 0, AD(26, 0, 32767)), X(75, 1, ABC(25, 7, 255, 255)),\n"
+    "  X(76, 1, ABC(27, 7, 5, 4)), X(77, 0, ABC(27, 0, 6, 4)), X(78, 0, ABC(27, 0, 0, 6)),\n"
+    "  X(79, 1, ABC(27, 0, 6, 2)), X(80, 0, ABC(27, 0, 7, 3)), X(81, 1, ABC(27, 0, 7, 5)),\n"
+    "  X(82, 0, ABC(27, 0, 8, 0)), X(83, 1, ABC(35, 7, 7, 16)), X(84, 0, ABC(35, 0, 0, 17)),\n"
+    "  X(85, 1, ABC(35, 0, 5, 5)), X(86, 0, ABC(35, 0, 6, 5)), X(87, 0, ABC(35, 0, 7, 0)),\n"
+    "  X(88, 1, ABC(35, 0, 5, 7)), X(89, 0, ABC(35, 0, 6, 7)), X(90, 1, ABC(28, 7, 8, 0)),\n"
+    "  X(91, 1, ABC(28, 7, 0, 8)), X(92, 0, ABC(28, 0, 8, 1)), X(93, 0, ABC(28, 8, 0, 0)),\n"
+    "  X(94, 1, ABC(31, 7, 7, 6)), X(95, 0, ABC(31, 0, 0, 7)), X(96, 0, ABC(31, 0, 8, 0)),\n"
+    "  X(97, 1, ABC(32, 7, 0, 7)), X(98, 0, ABC(32, 0, 0, 8)), X(99, 1, ABC(34, 7, 6, 2)),\n"
+    "  X(100, 1, ABC(34, 7, 1, 7)), X(101, 0, ABC(34, 0, 0, 1)), X(102, 0, ABC(34, 0, 0, 8)),\n"
+    "  X(103, 0, ABC(34, 0, 7, 2)), {104, 0, 24, 4, 0, PC(3), 4, AD(2, 0, 0)}};\n"
+    "/* Second constant record: id, verdict, kind word, payload (two strings in the pool). */\n"
+    "typedef struct { uint8_t id, ok; uint32_t kind; int64_t v; } ConstFix;\n"
+    "#define I58 ((int64_t)1 << 58)\n"
+    "static const ConstFix cfixes[] = {\n"
+    "  {106, 1, 1, I58 - 1}, {107, 1, 1, -I58}, {108, 0, 1, I58}, {109, 0, 1, -I58 - 1}, {110, 1, 2, 1},\n"
+    "  {111, 0, 2, 2}, {112, 0, 2, -1}, {113, 1, 3, 2}, {114, 0, 3, 3}, {115, 0, 3, -1}, {116, 0, 0, 0},\n"
+    "  {117, 0, 4, 0}, {118, 0, 0x101, 0},\n"
+    "  {119, 0, 0x1000001, 0}};\n"
+    "static int fixtures(void) {\n"
+    "  int64_t L = BASE_LEN; const int64_t lo = INT64_MIN;\n"
+    "  base_module(); uint8_t *b = img + 48;\n"
+    "  CHK(leaf_verify(L) == 0, 1);\n"
+    "  CHK(am_vm_s_verify(NULL, 48, b, L) == -22, 2); CHK(am_vm_s_verify(img, 48, NULL, L) == -22, 3);\n"
+    "  CHK(am_vm_s_verify(img, 47, b, L) == -22, 4); CHK(am_vm_s_verify(img, 49, b, L) == -22, 5);\n"
+    "  CHK(am_vm_s_verify(img, 48, b, L + 1) == -22, 6); CHK(am_vm_s_verify(img, 48, b, L - 4) == -22, 7);\n"
+    "  CHK(am_vm_s_verify(img, lo, b, L) == -22 && am_vm_s_verify(img, 48, b, lo) == -22, 8);\n"
+    "  for (size_t i = 0; i < sizeof(fixes) / sizeof(fixes[0]); ++i) {\n"
+    "    const Fix *f = &fixes[i]; int64_t want = f->ok ? 0 : -22;\n"
+    "    base_module(); wr(img + f->at, f->v, f->w); wr(img + f->at2, f->v2, f->w2);\n"
+    "    CHK(leaf_verify(L) == want, f->id); CHK(ref_verify(img, 48, b, L) == want, 250);\n"
+    "  }\n"
+    "  for (size_t i = 0; i < sizeof(cfixes) / sizeof(cfixes[0]); ++i) {\n"
+    "    const ConstFix *f = &cfixes[i]; int64_t want = f->ok ? 0 : -22;\n"
+    "    memset(img, 0, 24); img[0] = 1U; wr(img + 12, f->kind, 4); wr(img + 16, (uint64_t)f->v, 8);\n"
+    "    CHK(leaf_consts(24, 2) == want, f->id); CHK(ref_consts(img, 24, 2) == want, 250);\n"
+    "  }\n"
+    "  memset(img, 0, 24); img[0] = img[12] = 1U;\n"
+    "  CHK(leaf_consts(24, 65537) == -22, 9); CHK(leaf_consts(24, -1) == -22, 105);\n"
+    "  CHK(am_vm_s_consts(NULL, 0, 0) == -22, 120); CHK(leaf_consts(23, 0) == -22, 121);\n"
+    "  CHK(leaf_consts(0, 0) == 0, 122);\n"
+    "  CHK(am_vm_s_consts(img, lo, 0) == -22 && am_vm_s_consts(img, -12, 0) == -22, 123);\n"
+    "  return 0;\n"
+    "}\n"))
+
+;; Exhaustive operand sweeps and the random well-formed module generator.
+(def- drv-sweeps () -> str
+  (cat
+    "static int64_t n_ok, n_bad;\n"
+    "static uint8_t seen_ok[256], seen_bad[256];\n"
+    "/* Compare one body against the oracle; -1 on divergence, else 1 when accepted. */\n"
+    "static int agree(int64_t body_len) {\n"
+    "  int64_t want = ref_verify(img, 48, img + 48, body_len);\n"
+    "  if (leaf_verify(body_len) != want) return -1;\n"
+    "  if (want == 0) ++n_ok; else ++n_bad;\n"
+    "  return want == 0;\n"
+    "}\n"
+    "/* Opcodes over boundary operands, all 16-bit immediates and all call registers, in three frame sizes. */\n"
+    "static int sweeps(uint32_t step) {\n"
+    "  static const uint32_t frames[3] = {2, 8, 64};\n"
+    "  for (int k = 0; k < 3; ++k) {\n"
+    "    uint32_t L = frames[k];\n"
+    "    const uint32_t v[14] = {0, 1, 2, 3, 6, 7, L - 1, L, L + 1, 16, 17, 127, 128, 255};\n"
+    "    base_module(); wr(img + FN(1, 10), L, 2);\n"
+    "    for (uint32_t op = 0; op < 256U; op += op < 40U ? 1U : step)\n"
+    "      for (uint32_t i = 0; i < 14U * 14U * 14U; i += step) {\n"
+    "        wr(img + PC(3), ABC(op, v[i % 14U], v[i / 14U % 14U], v[i / 196U]), 4);\n"
+    "        int r = agree(BASE_LEN); CHK(r >= 0, 200);\n"
+    "        if (r) seen_ok[op] = 1U; else seen_bad[op] = 1U;\n"
+    "      }\n"
+    "    for (uint32_t i = 0; i < 4U * 65536U; i += step) {\n"
+    "      static const uint8_t ops[4] = {2, 21, 22, 26};\n"
+    "      wr(img + PC(3), AD(ops[i & 3U], L - 1, i >> 2), 4);\n"
+    "      CHK(agree(BASE_LEN) >= 0, 201);\n"
+    "    }\n"
+    "    for (uint32_t i = 0; i < 2U * 8U * 4096U; i += step) {\n"
+    "      wr(img + PC(3), CALL(23U + (i & 1U), (i >> 1) & 63U, (i >> 7) & 63U, i >> 13), 4);\n"
+    "      CHK(agree(BASE_LEN) >= 0, 202);\n"
+    "    }\n"
+    "  }\n"
+    "  for (uint32_t op = 0; op < 40U; ++op) CHK(seen_ok[op] == (op < 36U) && (op == 0U || seen_bad[op]), 203);\n"
+    "  return 0;\n"
+    "}\n"
+    "/* A random word that the oracle accepts at pc, or NOP (a terminator when last). */\n"
+    "static uint32_t gen_word(const uint8_t *ft, uint32_t nf, Fn f, uint32_t pc) {\n"
+    "  static const uint8_t term[4] = {21, 24, 25, 26};\n"
+    "  int last = pc + 1U == f.end; uint32_t m = f.locals + 1U;\n"
+    "  for (int t = 0; t < 24; ++t) {\n"
+    "    uint32_t op = last ? term[rnd() % 4U] : rnd() % 36U, w = ABC(op, rnd() % m, rnd() % m, rnd() % m);\n"
+    "    if (op == 21U || op == 22U) w = AD(op, rnd() % m, f.start + rnd() % (f.end - f.start) - pc - 1U);\n"
+    "    if (op == 23U || op == 24U) w = CALL(op, rnd() % m & 63U, rnd() % m & 63U, rnd() % nf);\n"
+    "    if (op == 26U) w = AD(op, rnd() & 255U, 32768U + rnd() % 32768U);\n"
+    "    if (op == 27U || op == 35U) w = ABC(op, rnd() % m, rnd() % m, rnd() % (op == 27U ? 6U : 17U));\n"
+    "    if (ref_word(ft, nf, 3U, f, pc, w) == 0) return w;\n"
+    "  }\n"
+    "  return last ? AD(26U, 0U, 65535U) : 0U;\n"
+    "}\n"
+    "/* Random well-formed module of 4..11 functions; returns its body length. */\n"
+    "static int64_t gen_module(void) {\n"
+    "  uint32_t nf = 4U + rnd() % 8U, pc = 0; uint8_t *ft = img + 48;\n"
+    "  static const uint8_t ar[4] = {0, 2, 1, 3};\n"
+    "  base_module(); wr(img + 32, nf, 2);\n"
+    "  wr(img + 40, rnd() & 1U ? 1U : 65535U, 2); wr(img + 42, rnd() & 1U ? 3U : 65535U, 2);\n"
+    "  for (uint32_t i = 0; i < nf; ++i) {\n"
+    "    uint32_t n = 1U + rnd() % 12U, a = i < 4U ? ar[i] : rnd() % 17U, room = 65U - a;\n"
+    "    put_fn(i, pc, pc + n, a, a + (rnd() & 1U ? rnd() % room : rnd() % 9U % room)); pc += n;\n"
+    "  }\n"
+    "  wr(img + 44, pc, 4);\n"
+    "  for (uint32_t i = 0; i < nf; ++i) {\n"
+    "    Fn f = ref_fn(ft, i);\n"
+    "    for (uint32_t p = f.start; p < f.end; ++p) wr(ft + 12U * nf + 4U * p, gen_word(ft, nf, f, p), 4);\n"
+    "  }\n"
+    "  return (int64_t)nf * 12 + (int64_t)pc * 4;\n"
+    "}\n"))
+
+;; Differential fuzz, format ceilings and the driver entry (step 0 runs only fixtures and ceilings).
+(def- drv-fuzz () -> str
+  (cat
+    "/* Valid modules, then up to three byte or bit edits of counts, entries, function records or code. */\n"
+    "static int fuzz(long iters) {\n"
+    "  int64_t ok0, bad0;\n"
+    "  n_ok = n_bad = 0;\n"
+    "  for (long it = 0; it < iters; ++it) {\n"
+    "    int64_t n = gen_module(); CHK(agree(n) == 1, 210);\n"
+    "    for (uint32_t e = rnd() % 4U; e > 0U; --e) {\n"
+    "      uint32_t at = rnd() % 8U == 0U ? 24U + rnd() % 24U : 48U + rnd() % (uint32_t)n;\n"
+    "      if (rnd() & 1U) img[at] ^= (uint8_t)(1U << (rnd() & 7U)); else img[at] = (uint8_t)(rnd() % 70U);\n"
+    "      CHK(agree(n) >= 0, 211);\n"
+    "    }\n"
+    "  }\n"
+    "  CHK(n_ok > iters && n_bad > iters / 2, 212);\n"
+    "  ok0 = n_ok; bad0 = n_bad; n_ok = n_bad = 0;\n"
+    "  for (long it = 0; it < iters; ++it) {\n"
+    "    static const int64_t edge[8] = {0, 1, 2, 3, -1, I58 - 1, I58, -I58};\n"
+    "    int64_t n = 12 * (int64_t)(rnd() % 6U), strs = (int64_t)(rnd() % 4U); if (strs == 3) strs = 65536;\n"
+    "    for (int64_t i = 0; i < n; i += 12) {\n"
+    "      uint32_t k = 1U + rnd() % 3U;\n"
+    "      int64_t v = k == 1U ? edge[rnd() % 8U] : (int64_t)(rnd() % (k == 2U ? 2U : 3U));\n"
+    "      if (rnd() % 16U == 0U) v = edge[rnd() % 8U] - (int64_t)(rnd() & 1U);\n"
+    "      if (rnd() % 32U == 0U) k = rnd() & 1U ? rnd() % 6U : k | 1U << (8U + rnd() % 24U);\n"
+    "      wr(img + i, k, 4); wr(img + i + 4, (uint64_t)v, 8);\n"
+    "    }\n"
+    "    if (rnd() % 16U == 0U) { memset(img + n, 0, 12); n += 1 + (int64_t)(rnd() % 11U); }\n"
+    "    int64_t want = ref_consts(img, n, strs); CHK(leaf_consts(n, strs) == want, 213);\n"
+    "    if (want == 0) ++n_ok; else ++n_bad;\n"
+    "  }\n"
+    "  CHK(n_ok > iters / 8 && n_bad > iters / 8, 214);\n"
+    "  n_ok += ok0; n_bad += bad0;\n"
+    "  return 0;\n"
+    "}\n"
+    "/* nf functions of per words, the last running to words, each loading constant 65535 and calling id 4095. */\n"
+    "static int64_t big_module(uint32_t nf, uint32_t per, uint32_t words) {\n"
+    "  static const uint8_t ar[4] = {0, 2, 1, 3};\n"
+    "  base_module(); wr(img + 24, 65536, 4); wr(img + 32, nf, 2); wr(img + 44, words, 4);\n"
+    "  uint8_t *code = img + 48 + 12U * nf; memset(code, 0, 4U * (size_t)words);\n"
+    "  for (uint32_t i = 0; i < nf; ++i) {\n"
+    "    uint32_t s = i * per, e = i + 1U == nf ? words : s + per;\n"
+    "    put_fn(i, s, e, i < 4U ? ar[i] : 16U, 64);\n"
+    "    wr(code + 4U * s, AD(2, 63, 65535), 4); wr(code + 4U * s + 4U, CALL(23, 63, 48, 4095), 4);\n"
+    "    wr(code + 4U * e - 4U, ABC(25, 63, 0, 0), 4);\n"
+    "  }\n"
+    "  return (int64_t)nf * 12 + (int64_t)words * 4;\n"
+    "}\n"
+    "/* Format ceilings: 4096 functions, 524288 words and 65536 constants pass, one more of each does not. */\n"
+    "static int ceilings(void) {\n"
+    "  int64_t n = big_module(4096, 128, 524288);\n"
+    "  CHK(ref_verify(img, 48, img + 48, n) == 0, 250); CHK(leaf_verify(n) == 0, 130);\n"
+    "  wr(img + 48 + n - 4, ABC(25, 64, 0, 0), 4); CHK(leaf_verify(n) == -22, 131);\n"
+    "  n = big_module(4097, 127, 524288); CHK(leaf_verify(n) == -22, 132);\n"
+    "  n = big_module(4096, 128, 524289); CHK(leaf_verify(n) == -22, 133);\n"
+    "  for (uint32_t i = 0; i < 65537U; ++i) { wr(img + 12U * i, 2, 4); wr(img + 12U * i + 4U, i % 65536U, 8); }\n"
+    "  n = 65536 * 12; CHK(ref_consts(img, n, 65536) == 0, 250); CHK(leaf_consts(n, 65536) == 0, 134);\n"
+    "  CHK(leaf_consts(n, 65535) == -22, 135); CHK(leaf_consts(n + 12, 65536) == -22, 136);\n"
+    "  return 0;\n"
+    "}\n"
+    "/* step 0 stops after the fixtures and ceilings (the mutation gate); otherwise step strides the sweeps. */\n"
+    "static int vm_leaf_main(long iters, uint32_t step) {\n"
+    "  int r = fixtures(); if (r == 0) r = ceilings();\n"
+    "  if (r == 0 && step != 0U) r = sweeps(step);\n"
+    "  if (r == 0 && step != 0U) r = fuzz(iters);\n"
+    "  if (r != 0) return r;\n"
+    "  out_s(\"[PASS] vm_leaf_s parity; fuzz verdicts \"); out_i(n_ok); out_s(\" accepted / \"); out_i(n_bad);\n"
+    "  out_s(\" rejected\\n\");\n"
+    "  return 0;\n"
+    "}\n"))
+
+;; Hosted prelude: stdio plus leaf input spans between PROT_NONE pages.
+(def- drv-pre-host ((hdr str)) -> str
+  (cat
+    "#define _GNU_SOURCE\n"
+    "#include <stdint.h>\n"
+    "#include <stdio.h>\n"
+    "#include <stdlib.h>\n"
+    "#include <string.h>\n"
+    "#include <sys/mman.h>\n"
+    "#include <unistd.h>\n"
+    "#include \"" hdr "\"\n"
+    "#define SPAN ((size_t)4 << 20)\n"
+    "static void out_s(const char *s) { fputs(s, stdout); }\n"
+    "static void out_i(long long v) { printf(\"%lld\", v); }\n"
+    "/* Two spans, each between PROT_NONE pages; side 0 ends flush, 1 starts flush, 2 ends one byte early. */\n"
+    "static uint8_t *place(int slot, size_t n, uint32_t side) {\n"
+    "  static uint8_t *span[2]; size_t pg = (size_t)sysconf(_SC_PAGESIZE);\n"
+    "  if (span[slot] == NULL) {\n"
+    "    uint8_t *m = mmap(NULL, SPAN + 2 * pg, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);\n"
+    "    if (m == MAP_FAILED || mprotect(m + pg, SPAN, PROT_READ | PROT_WRITE) != 0) exit(240);\n"
+    "    span[slot] = m + pg;\n"
+    "  }\n"
+    "  return side == 1U ? span[slot] : span[slot] + SPAN - n - (side == 2U ? 1U : 0U);\n"
+    "}\n"
+    "#define PLACE(slot, n, side) place(slot, (size_t)(n), side)\n"))
+
+;; Hosted `main ITERS STEP`.
+(def- drv-main-host () -> str
+  (cat
+    "int main(int argc, char **argv) {\n"
+    "  long iters = argc > 1 ? strtol(argv[1], NULL, 10) : 0;\n"
+    "  return vm_leaf_main(iters, argc > 2 ? (uint32_t)strtoul(argv[2], NULL, 10) : 0U);\n"
+    "}\n"))
+
+;; Freestanding memory functions and leaf input spans for AArch64 and Wasm32.
+(def- drv-pre-free () -> str
+  (cat
+    "void *memset(void *d, int c, size_t n) {\n"
+    "  volatile uint8_t *q = d; for (size_t i = 0; i < n; ++i) q[i] = (uint8_t)c;\n  return d;\n}\n"
+    "void *memcpy(void *d, const void *s, size_t n) {\n"
+    "  volatile uint8_t *q = d; const uint8_t *p = s; for (size_t i = 0; i < n; ++i) q[i] = p[i];\n  return d;\n}\n"
+    "static uint8_t spans[2][4 << 20];\n"
+    "#define PLACE(slot, n, side) (spans[slot] + (side))\n"))
+
+;; Freestanding AArch64 Linux prelude: raw write and exit syscalls.
+(def- drv-pre-a64 ((hdr str)) -> str
+  (cat
+    "#include <stddef.h>\n#include <stdint.h>\n#include \"" hdr "\"\n"
+    "static long sys3(long n, long a, long b, long c) {\n"
+    "  register long x8 __asm__(\"x8\") = n; register long x0 __asm__(\"x0\") = a;\n"
+    "  register long x1 __asm__(\"x1\") = b; register long x2 __asm__(\"x2\") = c;\n"
+    "  __asm__ volatile(\"svc #0\" : \"+r\"(x0) : \"r\"(x8), \"r\"(x1), \"r\"(x2) : \"memory\");\n  return x0;\n}\n"
+    "static void out_s(const char *s) { long n = 0; while (s[n] != 0) n++; (void)sys3(64, 1, (long)s, n); }\n"
+    "static void out_i(long long v) {\n"
+    "  char b[24]; int p = 23; b[p] = 0;\n"
+    "  do { b[--p] = (char)('0' + (int)(v % 10)); v /= 10; } while (v != 0);\n  out_s(b + p);\n}\n"
+    (drv-pre-free)))
+
+;; Freestanding Wasm32 prelude: output goes to the two host imports.
+(def- drv-pre-wasm ((hdr str)) -> str
+  (cat
+    "#include <stddef.h>\n#include <stdint.h>\n#include \"" hdr "\"\n"
+    "__attribute__((import_module(\"env\"), import_name(\"out_s\"))) void out_s(const char *s);\n"
+    "__attribute__((import_module(\"env\"), import_name(\"out_i\"))) void out_i(long long v);\n"
+    (drv-pre-free)))
+
+;; Full driver source for prelude `pre` and entry `tail`.
+(def- drv-src ((pre str) (tail str)) -> str
+  (cat pre (drv-ref) (drv-image) (drv-fixtures) (drv-sweeps) (drv-fuzz) tail))
+
+;; Build with `cmd`, run `run`, and require exit 0 and the parity banner.
+(def- build-run ((label str) (cmd (list str)) (run (list str))) -> i64 (!io !exec)
+  (let ((rc (sh/exec-cmd cmd "")))
+    (if (oa/not= (at rc 0) 0) (fail (cat label " build:\n" (at rc 1) (at rc 2)))
+      (let ((rr (sh/exec-cmd run "")))
+        (if (and (= (at rr 0) 0) (s/starts-with (at rr 1) "[PASS] vm_leaf_s parity"))
+          (ok (cat label ": " (s/trim (at rr 1))))
+          (fail (cat label " exit " (str (at rr 0)) ":\n" (at rr 1) (at rr 2))))))))
+
+;; Probe whether `cc` can build and run a trivial program with sanitizer `flags`.
+(def- probe-san ((cc str) (wd str) (flags (list str))) -> bool (!fs !exec)
+  (let* ((src (sh/path-join wd "san_probe.c")) (bin (sh/path-join wd "san_probe"))
+         (_ (write-file src "int main(void) { return 0; }\n"))
+         (r (sh/exec-cmd (cons cc (append flags (list src "-o" bin))) "")))
+    (and (= (at r 0) 0) (= (at (sh/exec-cmd (list bin) "") 0) 0))))
+
+;; Hosted parity at tier `o`: optimized, ASan+UBSan, then Valgrind with strided sweeps.
+(def- hosted-parity ((wd str) (cc str) (htgt str) (o str)) -> i64 (!io !fs !exec !fs-ro)
+  (let* ((obj (leaf-path wd htgt o ".o")) (src (sh/path-join wd "drv_host.c")) (vg (oa/find-tool "valgrind"))
+         (bin (sh/path-join wd (cat "drv_host" o))) (bsan (sh/path-join wd (cat "drv_san" o)))
+         (_ (write-file src (drv-src (drv-pre-host (leaf-path wd htgt "-O2" ".h")) (drv-main-host))))
+         (fl (list "-std=c11" "-g" "-Wall" "-Wextra" "-Werror" src obj "-o"))
+         (san (list "-fsanitize=address,undefined" "-fno-sanitize-recover=all" "-fno-omit-frame-pointer"))
+         (r1 (build-run (cat "native " o) (cons cc (cons o (append fl (list bin)))) (list bin "200000" "1")))
+         (r2 (cond
+               ((< r1 0) -1)
+               ((not (probe-san cc wd san)) (skip "ASan+UBSan: no runtime"))
+               (t (build-run (cat "ASan+UBSan " o) (cons cc (cons "-O1" (append san (append fl (list bsan)))))
+                             (list bsan "50000" "1"))))))
+    (cond
+      ((< r2 0) -1)
+      ((null vg) (+ r2 (skip "Valgrind: valgrind not found")))
+      ((< (build-run (cat "Valgrind " o) (list "true")
+                     (list vg "-q" "--error-exitcode=99" "--leak-check=full" bin "5000" "7"))
+          0)
+       -1)
+      (t r2))))
+
+;; Freestanding AArch64 parity at tier `o` (clang + ld.lld, no libc) under qemu-aarch64.
+(def- a64-parity ((wd str) (o str)) -> i64 (!io !fs !exec !fs-ro)
+  (let ((clang (oa/find-tool "clang")) (lld (oa/find-tool "ld.lld")) (qemu (sh/find-qemu-aarch64)))
+    (if (or (null clang) (null lld) (null qemu)) (skip "AArch64 parity: clang/ld.lld/qemu-aarch64 not found")
+      (let* ((drv (sh/path-join wd "drv_a64.c")) (exe (sh/path-join wd (cat "drv_a64" o)))
+             (_ (write-file drv (drv-src (drv-pre-a64 (leaf-path wd "aarch64-linux" "-O2" ".h"))
+                                         (cat "__attribute__((noreturn, used)) void _start(void) {\n"
+                                              "  (void)sys3(93, vm_leaf_main(20000L, 3U), 0, 0); for (;;) { }\n}\n")))))
+        (build-run (cat "AArch64 freestanding (qemu) " o)
+                   (list clang "--target=aarch64-linux-gnu" "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror"
+                         "-ffreestanding" "-fno-builtin" "-fno-stack-protector" "-nostdlib" "-static" "-fuse-ld=lld"
+                         "-Wl,-e,_start" drv (leaf-path wd "aarch64-linux" o ".o") "-o" exe)
+                   (list qemu exe))))))
+
+;; Node host for the Wasm32 driver: it prints the two output imports and exits with the driver status.
+(def- wasm-js () -> str
+  (cat
+    "const mod = new WebAssembly.Module(require('fs').readFileSync(process.argv[1]));\n"
+    "let out = '', mem;\n"
+    "const env = {\n"
+    "  out_s: (p) => { const u = new Uint8Array(mem.buffer); for (; u[p]; p++) out += String.fromCharCode(u[p]); },\n"
+    "  out_i: (v) => { out += v; }\n};\n"
+    "const x = new WebAssembly.Instance(mod, { env }).exports; mem = x.memory;\n"
+    "const rc = x.run(); console.log(out.trim()); process.exitCode = rc;\n"))
+
+;; Node Wasm32 parity at tier `o`: clang driver plus the wasm32-none leaf object, linked by wasm-ld.
+(def- wasm-parity ((wd str) (o str)) -> i64 (!io !fs !exec !fs-ro)
+  (let ((clang (oa/find-tool "clang")) (wld (oa/find-tool "wasm-ld")) (node (oa/find-tool "node")))
+    (if (or (null clang) (null wld) (null node)) (skip "Wasm32 parity: clang/wasm-ld/node not found")
+      (let* ((drv (sh/path-join wd "drv_wasm.c")) (dobj (sh/path-join wd "drv_wasm.o"))
+             (wasm (sh/path-join wd (cat "drv" o ".wasm")))
+             (_ (write-file drv (drv-src (drv-pre-wasm (leaf-path wd "wasm32-none" "-O2" ".h"))
+                                         (cat "__attribute__((export_name(\"run\")))\n"
+                                              "int run(void) { return vm_leaf_main(100000L, 1U); }\n"))))
+             (cc (sh/exec-cmd (list clang "--target=wasm32" "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror"
+                                    "-ffreestanding" "-fno-builtin" "-c" drv "-o" dobj) "")))
+        (if (oa/not= (at cc 0) 0) (fail (cat "Wasm32 driver compile:\n" (at cc 2)))
+          (build-run (cat "Node Wasm32 " o)
+                     (list wld "--no-entry" "--gc-sections" "-o" wasm dobj (leaf-path wd "wasm32-none" o ".o"))
+                     (list node "-e" (wasm-js) wasm)))))))
+
+;; Mutants of am_vm_s_consts and of the header, entry and function-table checks: (label exit-id old new).
+(def- table-mutants () -> (list (vec str))
+  (list
+    (vec "null pool" "120" "(or (slice-null? pool) " "(or ")
+    (vec "pool cap" "136" "(u> (len pool) 786432)" "(u> (len pool) 786444)")
+    (vec "string cap" "9" "(u> strings 65536)" "(u> strings 65537)")
+    (vec "string count sign" "105" "(u> strings 65536)" "(> strings 65536)")
+    (vec "reserved byte 1" "118" "(load-u32 pool i)" "(bit-and (load-u32 pool i) 255)")
+    (vec "reserved byte 3" "119" "(load-u32 pool i)" "(bit-and (load-u32 pool i) 16777215)")
+    (vec "i59 upper bound" "108" "0x800000000000000)" "0x800000000000001)")
+    (vec "i59 sign" "109" "(u>= (+ v" "(>= (+ v")
+    (vec "kind 0" "116" "(and (!= kind 2)" "(and (!= kind 0) (!= kind 2)")
+    (vec "kind 4" "117" "(and (!= kind 2)" "(and (!= kind 4) (!= kind 2)")
+    (vec "string index" "111" "(if (= kind 2) strings 3)" "(if (= kind 2) (+ strings 1) 3)")
+    (vec "immediate range" "114" "(if (= kind 2) strings 3)" "(if (= kind 2) strings 4)")
+    (vec "payload sign" "112" "(u>= v (if" "(>= v (if")
+    (vec "partial constant" "121" "(if (= i (len pool)) 0 -22)" "0")
+    (vec "header length" "5" "(!= (len hdr) 48)" "(< (len hdr) 48)")
+    (vec "function cap" "132" "(> nf 4096)" "(> nf 4097)")
+    (vec "constant cap" "20" "(> nc 65536)" "(> nc 65537)")
+    (vec "code cap" "133" "(> words 524288)" "(> words 524289)")
+    (vec "body length" "6" "(!= (len body) (+ code" "(< (len body) (+ code")
+    (vec "required view" "11" "(or (< i 6)" "(or (< i 4)")
+    (vec "absent sentinel" "12" "(!= idx 65535)" "(!= idx 65534)")
+    (vec "entry index" "13" "(>= idx nf)" "(> idx nf)")
+    (vec "entry arity" "14" "(!= (load-u16 body (+ (* idx 12) 8))" "(< (load-u16 body (+ (* idx 12) 8))")
+    (vec "span start" "21" "(!= (load-u32 body i) start)" "(< (load-u32 body i) start)")
+    (vec "arity cap" "27" "(> arity 16)" "(> arity 17)")
+    (vec "arity in locals" "29" "(> arity limit)" "(> arity (+ limit 1))")
+    (vec "locals cap" "28" "(> limit 64)" "(> limit 65)")
+    (vec "unowned code" "25" "(if (= pc words) 0 -22)" "0")))
+
+;; Mutants of the instruction checks: (label exit-id old new).
+(def- code-mutants () -> (list (vec str))
+  (list
+    (vec "NOP operands" "40" "(if (= op 0) (continue))" "(if (= op 99) (continue))")
+    (vec "TRAP sign" "74" "(< c 128)" "(< c 127)")
+    (vec "callee index" "70" "(>= fn nf)" "(> fn nf)")
+    (vec "call dst bound" "69" "(>= (bit-and a 63) limit)" "(> (bit-and a 63) limit)")
+    (vec "call dst mask" "67" "(>= (bit-and a 63) limit)" "(>= a limit)")
+    (vec "call window" "68" "(> (+ base (load-u16 body (+ (* fn 12) 8))) limit)" "(> base limit)")
+    (vec "dst bound" "44" "(and (!= op 21) (>= a limit))" "(and (!= op 21) (> a limit))")
+    (vec "JMP ignores a" "32" "(and (!= op 21) (>= a limit))" "(>= a limit)")
+    (vec "jump sign" "32" "(sar (shl w 32) 48)" "(shr (shl w 32) 48)")
+    (vec "jump start" "63" "(< target start)" "(< target (- start 1))")
+    (vec "jump end" "64" "(>= target end)" "(> target end)")
+    (vec "LOAD_BOOL operands" "52" "(<= op 5)" "(<= op 4)")
+    (vec "RET operands" "75" "(<= op 5)) (= op 25))" "(<= op 5)))")
+    (vec "constant index" "48" "(>= (shr w 16) nc)" "(> (shr w 16) nc)")
+    (vec "VNODE minimum" "101" "(< c 2)" "(< c 1)")
+    (vec "VNODE maximum" "102" "(> c 7)" "(> c 8)")
+    (vec "struct tag" "98" "(if (= op 32) 1 0)" "0")
+    (vec "source bound" "45" "(if (>= b limit)" "(if (> b limit)")
+    (vec "string op count" "78" "(if (= op 27) 6 17)" "(if (= op 27) 7 17)")
+    (vec "primitive count" "84" "(if (= op 27) 6 17)" "(if (= op 27) 6 18)")
+    (vec "STR_SLICE arity" "77" "0x7a5" "0x6a5")
+    (vec "VEC_SLICE arity" "86" "0x1555aee56" "0x1555aea56")
+    (vec "MOB_CLAMP arity" "89" "0x1555aee56" "0x1555aae56")
+    (vec "MOV c operand" "43" "(or (= op 1) (= op 20)" "(or (= op 20)")
+    (vec "STRUCT_GET c operand" "60" "(= op 30) (= op 33))" "(= op 30))")
+    (vec "opcode count" "41" "(> op 35)" "(> op 36)")
+    (vec "VEC_SET pair" "95" "(if (= op 31) 1 0)" "0")
+    (vec "JMP terminator" "32" "(and (!= op 21) (!= op 24)" "(and (!= op 24)")
+    (vec "TRAP terminator" "34" "(!= op 25) (!= op 26))" "(!= op 25))")
+    (vec "TAIL_CALL terminator" "35" "(!= op 24) (!= op 25)" "(!= op 25)")
+    (vec "JMP_IF_FALSE terminator" "37" "(!= op 25) (!= op 26))" "(!= op 25) (!= op 26) (!= op 22))")))
+
+;; Compile leaf source `src`, link it with the driver object and run the fixtures: (raw-status stdout log).
+(def- run-leaf-src ((root str) (wd str) (cc str) (htgt str) (src str)) -> (tuple i64 str str) (!fs !exec)
+  (let* ((ma (sh/path-join wd "mutant.aln")) (mo (sh/path-join wd "mutant.o")) (mx (sh/path-join wd "mutant"))
+         (_ (write-file ma src))
+         (bad (first-failing
+                (list (list (sh/path-join root "build/alien") "--alien-s" "--hidden" "--target" htgt "-O2"
+                            "--file" ma "--out-obj" mo)
+                      (list cc (sh/path-join wd "drv_mut.o") mo "-o" mx)))))
+    (if (null bad)
+      (let ((r (sys-exec (list "timeout" "20" mx) ""))) (vec (car r) (cadr r) (nth 2 r)))
+      (vec -1 "" (at bad 1)))))
+
+;; Run each mutant; it must match one source site and leave exactly its fixture's failure line and exit id.
+(def- mutant-loop ((root str) (wd str) (cc str) (htgt str) (src str) (ms (list (vec str))) (bad i64)) -> i64
+  (!io !fs !exec)
+  (if (null ms) bad
+    (let* ((m (car ms)) (old (at m 2)) (i (string-find src old 0)) (id (at m 1))
+           (once (and (>= i 0) (< (string-find src old (+ i 1)) 0)))
+           (r (if once
+                (run-leaf-src root wd cc htgt (cat (sub src 0 i) (at m 3) (sub src (+ i (len old)) (len src))))
+                (vec -1 "" (cat "needle must match exactly one source site: " old))))
+           (hit (and (equal (str (at r 0)) id) (equal (at r 1) (cat "VM LEAF FAIL " id "\n")))))
+      (if (not hit)
+        (fail (cat "mutant '" (at m 0) "' wants exit " id ", got " (str (at r 0)) ": " (at r 1) (at r 2)))
+        0)
+      (mutant-loop root wd cc htgt src (cdr ms) (if hit bad (+ bad 1))))))
+
+;; Mutation gate: the unmutated source must pass through the same build path before any mutant runs.
+(def- check-mutants ((root str) (wd str) (cc str) (htgt str)) -> i64 (!io !fs !fs-ro !exec)
+  (let* ((src (read-file (sh/path-join root "ext/touch/core/am_vm_leaf_s.aln")))
+         (ms (append (table-mutants) (code-mutants)))
+         (cr (sh/exec-cmd (list cc "-std=c11" "-O2" "-c" (sh/path-join wd "drv_host.c") "-o"
+                                (sh/path-join wd "drv_mut.o")) ""))
+         (r (if (= (at cr 0) 0) (run-leaf-src root wd cc htgt src) (vec -1 "" (at cr 2)))))
+    (cond
+      ((not (and (= (at r 0) 0) (s/starts-with (at r 1) "[PASS]"))) (fail (cat "mutant baseline:\n" (at r 1) (at r 2))))
+      ((> (mutant-loop root wd cc htgt src ms 0) 0) -1)
+      (t (ok (cat (str (len ms)) " leaf source mutants, each killed at its own fixture exit"))))))
+
+;; Host Alien target triple ("" when unsupported).
+(def- host-target () -> str !exec
+  (let ((u (s/trim (at (sh/exec-cmd (list "uname" "-sm") "") 1))))
+    (cond ((equal u "Linux x86_64") "x86-64-linux") ((equal u "Linux aarch64") "aarch64-linux") (t ""))))
+
+;; Loader-bounds driver: resealed AMBC edits of a real counter.aln module against am_vm.c am_bc_verify. Each load is
+;; an exact-size heap block (AMBC_HEAP, for ASan) or sits flush against PROT_NONE pages, so an over-read faults and
+;; the handler exits with the running fixture id.
+(def- drv-load () -> str
+  (cat
+    "#define _GNU_SOURCE\n"
+    "#include <signal.h>\n#include <stdio.h>\n#include <stdlib.h>\n#include <string.h>\n"
+    "#include <sys/mman.h>\n#include <unistd.h>\n"
+    "#include \"am_runtime.h\"\n#include \"am_mem.h\"\n"
+    "static uint8_t base[1 << 20], scratch[AM_BC_VERIFY_SCRATCH];\n"
+    "static size_t base_len;\n"
+    "static volatile sig_atomic_t cur;\n"
+    "static void on_fault(int sig) {\n"
+    "  char msg[] = \"VM LOAD FAIL 00\\n\"; int id = (int)cur; (void)sig;\n"
+    "  msg[13] = (char)('0' + id / 10); msg[14] = (char)('0' + id % 10);\n"
+    "  if (write(1, msg, sizeof(msg) - 1) < 0) _exit(3);\n  _exit(id);\n}\n"
+    "static uint8_t *buffer(size_t n) {\n"
+    "#ifdef AMBC_HEAP\n"
+    "  static uint8_t *p; free(p); p = malloc(n); if (p == NULL) exit(2); return p;\n"
+    "#else\n"
+    "  static uint8_t *end;\n"
+    "  if (end == NULL) {\n"
+    "    size_t rw = (size_t)1 << 20, na = (size_t)8 << 20;\n"
+    "    uint8_t *m = mmap(NULL, rw + na, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);\n"
+    "    if (m == MAP_FAILED || mprotect(m, rw, PROT_READ | PROT_WRITE) != 0) exit(2);\n"
+    "    end = m + rw;\n  }\n"
+    "  return end - n;\n"
+    "#endif\n}\n"
+    "/* The first n - 32 module bytes with `width` bytes of v at `at`, total_bytes = n and a fresh digest. */\n"
+    "static int load(size_t n, size_t at, uint32_t v, size_t width) {\n"
+    "  uint8_t *b = buffer(n); uint32_t total = (uint32_t)n; AmBcView view;\n"
+    "  memcpy(b, base, n - 32U); memcpy(b + at, &v, width); memcpy(b + 8, &total, 4);\n"
+    "  am_sha256(b, n - 32U, b + n - 32U);\n"
+    "  return am_bc_verify(b, n, UINT32_MAX, scratch, &view);\n}\n"
+    "/* Rewrite base as a module with no constants and no strings that keeps the descriptor at desc_at. A pool\n"
+    "   length of UINT32_MAX then pads to 0, so only the AM_BC_MAX_STR_POOL cap can reject it. */\n"
+    "static size_t no_strings(size_t desc_at) {\n"
+    "  static uint8_t desc[1 << 16]; AmBcHeader m; uint32_t dl, none = 0;\n"
+    "  uint32_t fns[9] = {0, 1, 0x10000U, 1, 2, 0x20002U, 2, 3, 0x10001U}, code[3] = {25, 25, 25};\n"
+    "  memcpy(&m, base, 48); memcpy(&dl, base + desc_at - 4U, 4);\n"
+    "  if (dl > sizeof(desc)) exit(2);\n"
+    "  memcpy(desc, base + desc_at, dl);\n"
+    "  m.const_count = 0; m.str_count = 0; m.fn_count = 3; m.code_words = 3;\n"
+    "  m.entry_init = 0; m.entry_update = 1; m.entry_view = 2; m.entry_migrate = m.entry_render_row = 0xFFFFU;\n"
+    "  memcpy(base, &m, 48); memcpy(base + 48, &none, 4); memcpy(base + 52, fns, 36);\n"
+    "  memcpy(base + 88, code, 12); memcpy(base + 100, &dl, 4); memcpy(base + 104, desc, dl);\n"
+    "  return 104U + dl + 32U;\n}\n"
+    "#define CHK(id, want, call) do { cur = (id); if ((call) != (want)) { \\\n"
+    "  printf(\"VM LOAD FAIL %d\\n\", (id)); return (id); } } while (0)\n"
+    "int main(int argc, char **argv) {\n"
+    "  signal(SIGSEGV, on_fault); signal(SIGBUS, on_fault);\n"
+    "  FILE *f = argc == 2 ? fopen(argv[1], \"rb\") : NULL;\n"
+    "  if (f == NULL) return 2;\n"
+    "  base_len = fread(base, 1, sizeof(base), f); fclose(f);\n"
+    "  if (base_len < 80U || base_len == sizeof(base)) return 2;\n"
+    "  AmBcHeader h; memcpy(&h, base, sizeof(h));\n"
+    "  size_t entries = 48U + h.const_count * 12U + 4U;\n"
+    "  size_t fixed = entries + h.str_count * 8U + h.fn_count * 12U + h.code_words * 4U + 4U;\n"
+    "  size_t end = base_len - 32U; uint32_t pool; memcpy(&pool, base + entries - 4U, 4);\n"
+    "  if (fixed + pool > end || pool == 0U) return 2;\n"
+    "  CHK(40, AM_OK, load(base_len, 0, 0, 0));\n"
+    "  /* fixed > end: oversized counts, then truncation below the fixed sections. */\n"
+    "  CHK(41, AM_ERR_VERIFY, load(base_len, 24, 65536U, 4));\n"
+    "  CHK(42, AM_ERR_VERIFY, load(base_len, 28, 65536U, 4));\n"
+    "  CHK(43, AM_ERR_VERIFY, load(base_len, 32, 4096U, 2));\n"
+    "  CHK(44, AM_ERR_VERIFY, load(base_len, 44, 524288U, 4));\n"
+    "  CHK(45, AM_ERR_VERIFY, load(80U, 0, 0, 0));\n"
+    "  CHK(46, AM_ERR_VERIFY, load(fixed + 31U, 0, 0, 0));\n"
+    "  CHK(47, AM_ERR_VERIFY, load(fixed + 32U, 0, 0, 0));\n"
+    "  /* padded > end - fixed: oversized string pool, then the largest u32. */\n"
+    "  CHK(50, AM_ERR_VERIFY, load(base_len, entries - 4U, AM_BC_MAX_STR_POOL, 4));\n"
+    "  CHK(51, AM_ERR_VERIFY, load(base_len, entries - 4U, (uint32_t)(end - fixed) + 4U, 4));\n"
+    "  CHK(52, AM_ERR_VERIFY, load(base_len, entries - 4U, UINT32_MAX, 4));\n"
+    "  /* bytes > AM_BC_MAX_STR_POOL: a string-free module loads, but not with a pool length of UINT32_MAX. */\n"
+    "  base_len = no_strings(fixed + (((size_t)pool + 3U) & ~(size_t)3));\n"
+    "  CHK(53, AM_OK, load(base_len, 0, 0, 0));\n"
+    "  CHK(54, AM_ERR_VERIFY, load(base_len, 48U, UINT32_MAX, 4));\n"
+    "  puts(\"[PASS] am_vm loader bounds\");\n  return 0;\n}\n"))
+
+;; Compile the core C sources other than am_vm.c with `flags` into objects under `wd`; returns (status objects).
+(def- core-objs ((root str) (wd str) (cc str) (tag str) (flags (list str)) (names (list str)) (acc (list str)))
+  -> (tuple i64 (list str)) (!exec !io)
+  (if (null names) (vec 0 (reverse acc))
+    (let* ((core (sh/path-join root "ext/touch/core"))
+           (obj (sh/path-join wd (cat tag "_" (car names) ".o")))
+           (r (sh/exec-cmd (append (list cc "-std=c11" (cat "-I" core) "-c" (sh/path-join core (car names))
+                                         "-o" obj) flags) "")))
+      (if (= (at r 0) 0)
+        (core-objs root wd cc tag flags (cdr names) (cons obj acc))
+        (progn (fail (cat tag " " (car names) " compile:\n" (at r 2))) (vec -1 nil))))))
+
+;; Host leaf objects the loader links (the AMBC leaf is the -O2 object audited above; layout and core are rebuilt).
+(def- loader-leaves ((root str) (wd str) (htgt str) (srcs (list str)) (acc (list str))) -> (tuple i64 (list str))
+  (!exec !io)
+  (if (null srcs) (vec 0 (cons (leaf-path wd htgt "-O2" ".o") acc))
+    (let* ((obj (sh/path-join wd (cat "leaf_" (str (len acc)) ".o")))
+           (r (sh/exec-cmd (list (sh/path-join root "build/alien") "--alien-s" "--hidden" "--target" htgt "-O2"
+                                 "--verify-ir" "--file" (sh/path-join root (car srcs)) "--out-obj" obj) "")))
+      (if (= (at r 0) 0)
+        (loader-leaves root wd htgt (cdr srcs) (cons obj acc))
+        (progn (fail (cat (car srcs) " compile:\n" (at r 2))) (vec -1 nil))))))
+
+;; Link the loader driver with am_vm source `vm` (flags `fl`) and the prebuilt `objs` into `bin`.
+(def- link-loader ((root str) (wd str) (cc str) (vm str) (fl (list str)) (objs (list str)) (bin str)) -> (list str)
+  (append (list cc "-std=c11" (cat "-I" (sh/path-join root "ext/touch/core")) (sh/path-join wd "drv_load.c") vm)
+          (append fl (append objs (list "-lpthread" "-lm" "-o" bin)))))
+
+;; Run one loader build of `vm` against the module: (status stdout log).
+(def- run-loader ((root str) (wd str) (cc str) (vm str) (fl (list str)) (objs (list str)) (bin str))
+  -> (tuple i64 str str) !exec
+  (let ((bad (first-failing (list (link-loader root wd cc vm fl objs bin)))))
+    (if (null bad)
+      (let ((r (sys-exec (list "timeout" "60" bin (sh/path-join wd "counter.ambc")) "")))
+        (vec (car r) (cadr r) (nth 2 r)))
+      (vec -1 "" (at bad 1)))))
+
+;; am_vm.c mutants that delete one loader bounds guard: (label exit-id old new).
+(def- loader-mutants () -> (list (vec str))
+  (list
+    (vec "fixed > end" "41" "    if (fixed > end) return AM_ERR_VERIFY;\n" "")
+    (vec "padded > end - fixed" "50" "    if (padded > end - fixed) return AM_ERR_VERIFY;\n" "")
+    (vec "string pool cap" "54" "    if (bytes > AM_BC_MAX_STR_POOL) return AM_ERR_VERIFY;\n" "")))
+
+;; Each loader mutant must match one site and exit at its own fixture id on the guard-page build.
+(def- loader-mutant-loop ((root str) (wd str) (cc str) (objs (list str)) (src str) (ms (list (vec str))) (bad i64))
+  -> i64 (!io !fs !exec)
+  (if (null ms) bad
+    (let* ((m (car ms)) (old (at m 2)) (i (string-find src old 0)) (id (at m 1))
+           (mv (sh/path-join wd "mutant_vm.c"))
+           (once (and (>= i 0) (< (string-find src old (+ i 1)) 0)))
+           (r (if once
+                (progn (write-file mv (cat (sub src 0 i) (at m 3) (sub src (+ i (len old)) (len src))))
+                       (run-loader root wd cc mv (list "-O2") objs (sh/path-join wd "mutant_load")))
+                (vec -1 "" (cat "needle must match exactly one source site: " old))))
+           (hit (and (equal (str (at r 0)) id) (equal (at r 1) (cat "VM LOAD FAIL " id "\n")))))
+      (if (not hit)
+        (fail (cat "loader mutant '" (at m 0) "' wants exit " id ", got " (str (at r 0)) ": " (at r 1) (at r 2)))
+        0)
+      (loader-mutant-loop root wd cc objs src (cdr ms) (if hit bad (+ bad 1))))))
+
+;; Loader guards: ASan+UBSan on exact heap blocks, -O2 guard pages, then all three guard-deleting mutants.
+(def- check-loader ((root str) (wd str) (cc str) (htgt str)) -> i64 (!io !fs !fs-ro !exec)
+  (let* ((ambc (sh/path-join wd "counter.ambc"))
+         (er (sh/exec-cmd (list (sh/path-join root "build/alien-run") "--lib-dir" (sh/path-join root "lib")
+                                (sh/path-join root "examples/touch/emit_bytecode.aln")
+                                (sh/path-join root "examples/touch/counter.aln") ambc) ""))
+         (_ (write-file (sh/path-join wd "drv_load.c") (drv-load)))
+         (names (list "am_ambp_stream.c" "am_codec.c" "am_layout.c" "am_layout_v2.c" "am_primitives.c"
+                      "am_reconcile.c" "am_reload.c" "am_runtime.c"))
+         (lv (loader-leaves root wd htgt (list "lib/touch/am_core_leaf_s.aln" "lib/touch/am_core_aot_leaf_s.aln"
+                                               "lib/touch/am_core_reload_leaf_s.aln"
+                                               "ext/touch/core/am_reload_leaf_s.aln"
+                                               "ext/touch/core/am_layout_leaf_s.aln"
+                                               "ext/touch/core/am_reconcile_leaf_s.aln") nil))
+         (san (list "-O1" "-g" "-fsanitize=address,undefined" "-fno-sanitize-recover=all"))
+         (vm (sh/path-join root "ext/touch/core/am_vm.c")))
+    (if (or (oa/not= (at er 0) 0) (oa/not= (at lv 0) 0)) (fail (cat "loader inputs:\n" (at er 1) (at er 2)))
+      (let* ((po (core-objs root wd cc "plain" (list "-O2") names nil))
+             (r1 (if (oa/not= (at po 0) 0) -1
+                   (let ((r (run-loader root wd cc vm (list "-O2") (append (at po 1) (at lv 1))
+                                        (sh/path-join wd "load_o2"))))
+                     (if (and (= (at r 0) 0) (s/starts-with (at r 1) "[PASS]"))
+                       (ok "am_vm.c loader bounds: resealed truncation/counts/pool fixtures (guard pages)")
+                       (fail (cat "loader -O2 exit " (str (at r 0)) ": " (at r 1) (at r 2)))))))
+             (r2 (cond
+                   ((< r1 0) -1)
+                   ((not (probe-san cc wd san)) (skip "loader ASan+UBSan: no runtime"))
+                   (t (let* ((so (core-objs root wd cc "san" san names nil))
+                             (r (if (oa/not= (at so 0) 0) (vec -1 "" "")
+                                  (run-loader root wd cc vm (cons "-DAMBC_HEAP" san) (append (at so 1) (at lv 1))
+                                              (sh/path-join wd "load_san")))))
+                        (if (and (= (at r 0) 0) (s/starts-with (at r 1) "[PASS]"))
+                          (ok "am_vm.c loader bounds under ASan+UBSan (exact heap blocks)")
+                          (fail (cat "loader ASan exit " (str (at r 0)) ": " (at r 1) (at r 2)))))))))
+        (cond
+          ((< r2 0) -1)
+          ((> (loader-mutant-loop root wd cc (append (at po 1) (at lv 1)) (read-file vm) (loader-mutants) 0) 0) -1)
+          (t (progn (ok (cat (str (len (loader-mutants))) " am_vm.c guard mutants, each killed at its own fixture"))
+                    r2)))))))
+
+;; Expected llvm-readobj architecture name for triple `tgt`.
+(def- target-arch ((tgt str)) -> str
+  (cond ((s/starts-with tgt "x86-64") "x86_64") ((s/starts-with tgt "aarch64") "aarch64") (t "wasm32")))
+
+;; Run llvm-readobj and llvm-objdump directly on one object; both must exit 0 and show the two leaves. Wasm uses the
+;; section and symbol tables because llvm-objdump builds without the WebAssembly disassembler.
+(def- audit-object ((od str) (ro str) (obj str) (arch str)) -> i64 (!io !exec)
+  (let ((h (sh/exec-cmd (list ro "--file-headers" "--symbols" obj) ""))
+        (d (sh/exec-cmd (cons od (append (if (equal arch "wasm32") (list "-h" "-t") (list "-d")) (list obj))) "")))
+    (cond
+      ((oa/not= (at h 0) 0) (fail (cat "llvm-readobj exit " (str (at h 0)) " on " obj ":\n" (at h 2))))
+      ((oa/not= (at d 0) 0) (fail (cat "llvm-objdump exit " (str (at d 0)) " on " obj ":\n" (at d 2))))
+      ((not (and (s/contains (at h 1) (cat "Arch: " arch "\n")) (s/contains (at h 1) "am_vm_s_consts")
+                 (s/contains (at h 1) "am_vm_s_verify") (s/contains (at d 1) "am_vm_s_consts")
+                 (s/contains (at d 1) "am_vm_s_verify")))
+       (fail (cat "llvm audit of " obj ": wrong arch or missing leaf:\n" (at h 1))))
+      (t 0))))
+
+;; Audit tier `o` of every target in `specs`; returns the failure count.
+(def- audit-objects ((od str) (ro str) (wd str) (o str) (specs (list (tuple str (list str) i64 i64))) (bad i64))
+  -> i64 (!io !exec)
+  (if (null specs) bad
+    (let ((tgt (at (car specs) 0)))
+      (audit-objects od ro wd o (cdr specs)
+                     (if (< (audit-object od ro (leaf-path wd tgt o ".o") (target-arch tgt)) 0) (+ bad 1) bad)))))
+
+;; Direct llvm-objdump/llvm-readobj pass over all 8 targets at both -O2 and -Os (16 objects, no shell pipes).
+(def- check-objects ((wd str)) -> i64 (!io !exec !fs-ro)
+  (let ((od (oa/find-tool "llvm-objdump"))
+        (ro (oa/find-tool "llvm-readobj")))
+    (cond
+      ((or (null od) (null ro))
+       (skip "object audit: llvm-objdump/llvm-readobj not found"))
+      ((> (+ (audit-objects od ro wd "-O2" (oa/target-specs) 0) (audit-objects od ro wd "-Os" (oa/target-specs) 0)) 0)
+       -1)
+      (t
+       (ok "llvm-readobj + llvm-objdump exit 0 on 16 objects (8 targets at -O2/-Os)")))))
+
+;; Run both tiers of every execution gate, stopping at the first failure; returns the skip count or -1.
+(def- host-gates ((root str) (wd str)) -> i64 (!io !fs !fs-ro !exec)
+  (let ((htgt (host-target)) (cc (oa/find-tool "clang")))
+    (if (or (equal htgt "") (null cc)) (skip "hosted gates: Linux host and clang required")
+      (let* ((r0 (check-abi root wd cc))
+             (ra (if (< r0 0) -1 (check-objects wd)))
+             (r1 (if (< ra 0) -1 (check-a64-regs wd)))
+             (r2 (if (< r1 0) -1 (hosted-parity wd cc htgt "-O2")))
+             (r3 (if (< r2 0) -1 (hosted-parity wd cc htgt "-Os")))
+             (r4 (if (< r3 0) -1 (a64-parity wd "-O2")))
+             (r5 (if (< r4 0) -1 (a64-parity wd "-Os")))
+             (r6 (if (< r5 0) -1 (wasm-parity wd "-O2")))
+             (r7 (if (< r6 0) -1 (wasm-parity wd "-Os")))
+             (r8 (if (< r7 0) -1 (check-mutants root wd cc htgt)))
+             (r9 (if (< r8 0) -1 (check-loader root wd cc htgt))))
+        (if (< r9 0) -1 (+ ra (+ r1 (+ r2 (+ r3 (+ r4 (+ r5 (+ r6 (+ r7 r9)))))))))))))
+
+;; Entry point: object, header and Wasm32 policy audits, then the execution gates.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
+  (let ((root (find-root-up (or (sh/realpath ".") "."))))
+    (if (not (sh/file-p (sh/path-join root "build/alien"))) (progn (fail "build/alien not found") 1)
+      (sh/with-temp-dir "am-vm-leaf-s"
+        (lambda ((wd str)) -> i64
+          (if (> (+ (check-tier root wd "-O2") (check-tier root wd "-Os")) 0) 1
+            (progn
+              (ok "8 targets at -O2/-Os: only 2 strong hidden leaves, headers equal the am_vm.c prototypes")
+              (let ((r (if (< (check-all "Wasm32 strict audit at -O2/-Os, 0-byte shadow stack"
+                                         (list (wasm-audit root wd "-O2") (wasm-audit root wd "-Os"))) 0)
+                         -1
+                         (host-gates root wd))))
+                (cond
+                  ((< r 0) 1)
+                  ((> r 0) (progn (print "[PASSED-WITH-SKIPS] test_vm_leaf_s") 0))
+                  (t (progn (print "[PASS] test_vm_leaf_s") 0)))))))))))

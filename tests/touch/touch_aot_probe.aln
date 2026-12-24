@@ -4,7 +4,7 @@
 (module touch_aot_probe
   (export core-srcs have? shell run-labeled compile-probe-and-leaves clang-resource-include)
 
-  ;; Core C11 sources linked into every VM/AOT parity probe.
+  ;; Core C11 sources linked into every VM/AOT parity probe (with the am_vm_leaf_s object built below).
   (def core-srcs () -> (list str)
     (list "ext/touch/core/am_codec.c" "ext/touch/core/am_layout.c"
           "ext/touch/core/am_reconcile.c" "ext/touch/core/am_reload.c"
@@ -54,10 +54,10 @@
   (def- run-step ((quiet bool) (lbl str) (cmd (list str))) -> i64 (!io !exec)
     (if quiet (shell cmd) (run-labeled lbl cmd)))
 
-  ;; Compile one Pure-Alien probe object plus the core and layout Alien-S leaf objects into target paths.
+  ;; Compile one Pure-Alien probe object plus the core, layout and VM Alien-S leaf objects into target paths.
   ;; Returns 0 when every object compiled cleanly, else non-zero.
   (def compile-probe-and-leaves ((probe-label str) (probe-src str) (obj str)
-                                  (core-o str) (aot-o str) (rl-o str) (lay-o str) (rec-o str) (delta-o str)
+                                  (core-o str) (aot-o str) (rl-o str) (lay-o str) (rec-o str) (delta-o str) (vm-o str)
                                  (with-reload bool) (quiet bool)) -> i64 (!io !exec)
     (let* ((tgt (host-alien-target))
            (f0 (run-step quiet probe-label
@@ -84,8 +84,11 @@
                  (run-step quiet "am_reload_leaf_s build"
                    (list "build/alien" "--alien-s" "--hidden" "--target" tgt "-Os" "--verify-ir"
                          "--file" "ext/touch/core/am_reload_leaf_s.aln" "--out-obj" delta-o))
-                 0)))
-      (+ f0 f1 f2 f3 f4 f5 f6)))
+                 0))
+           (f7 (run-step quiet "am_vm_leaf_s build"
+                 (list "build/alien" "--alien-s" "--hidden" "--target" tgt "-O2" "--verify-ir"
+                       "--file" "ext/touch/core/am_vm_leaf_s.aln" "--out-obj" vm-o))))
+      (+ f0 f1 f2 f3 f4 f5 f6 f7)))
 
   ;; Discover clang's freestanding builtin-header include directory.
   (def clang-resource-include () -> str (!exec !io)

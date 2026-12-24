@@ -474,6 +474,8 @@
           (touch-kernel-job wd t0 "am_reconcile_leaf_s")
           (alien-s-leaf-job (cat (tier-name t0) " touch am_reload_leaf_s.o") "ext/touch/core/am_reload_leaf_s.aln"
                             (art wd t0 "am_reload_leaf_s.o"))
+          (alien-s-leaf-job (cat (tier-name t0) " touch am_vm_leaf_s.o") "ext/touch/core/am_vm_leaf_s.aln"
+                            (art wd t0 "am_vm_leaf_s.o"))
           (vec (cat (tier-name t0) " ml_mobile ampk_tier_i8mm.o")
                (append (tier-base t0) (append (mlm-flags) (append (mlm-isa "i8mm") (list "-c"
                    "ext/ml_mobile/ampk_tier_i8mm.c"
@@ -528,6 +530,7 @@
                                        (art wd t0 "am_core_reload_leaf_s.o") (art wd t0 "am_layout_leaf_s.o")
                                        (art wd t0 "am_reconcile_leaf_s.o")
                                        (art wd t0 "am_reload_leaf_s.o")
+                                       (art wd t0 "am_vm_leaf_s.o")
                                        "-lm" "-o" (art wd t0 "test_r79_aot_str_pool_c")))))
          nil nil 300)))
 
@@ -548,7 +551,9 @@
                                                          (art wd t0 "am_core_reload_leaf_s.o")
                                                          (art wd t0 "am_layout_leaf_s.o")
                                                          (art wd t0 "am_reconcile_leaf_s.o")
-                                                         (art wd t0 "am_reload_leaf_s.o") "-lm" "-o" (art wd t0 h))))))
+                                                         (art wd t0 "am_reload_leaf_s.o")
+                                                         (art wd t0 "am_vm_leaf_s.o")
+                                                         "-lm" "-o" (art wd t0 h))))))
                    nil nil 300)
               acc)))))
 

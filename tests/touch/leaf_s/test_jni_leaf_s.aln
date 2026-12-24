@@ -206,6 +206,7 @@
 
 ;; Compile core leaves once into `wd` for host target (dev reload leaf for non-release links, Android host leaf
 ;; and its generated JNI wrapper C, which the link line compiles in place) plus the am_anim.c and am_layout.c leaves.
+;; Also builds `am_vm_leaf_s_host.o`, which only non-AOT-only links add (see `check-one-so`).
 (def- ensure-core-leaves ((root str) (wd str)) -> (list str) (!io !exec !fs-ro)
   (let ((co (sh/path-join wd "am_core_leaf_s_host.o"))
         (no (sh/path-join wd "am_anim_leaf_s_host.o"))
@@ -214,6 +215,7 @@
         (ao (sh/path-join wd "am_core_aot_leaf_s_host.o"))
         (ro (sh/path-join wd "am_core_reload_leaf_s_host.o"))
         (delta (sh/path-join wd "am_reload_leaf_s_host.o"))
+        (vo (sh/path-join wd "am_vm_leaf_s_host.o"))
         (ho (sh/path-join wd "am_android_leaf_s_host.o"))
         (jc (sh/path-join wd "am_android_leaf_jni.c"))
         (alien (sh/path-join root "build/alien"))
@@ -249,6 +251,10 @@
                                   "--file" (sh/path-join root "ext/touch/core/am_reload_leaf_s.aln")
                                   "--out-obj" delta) "")))
         (if (not (fx= (at r 0) 0)) (print-err (cat "[FAIL] AMDP leaf build:\n" (at r 2))) nil)))
+    (if (sh/file-p vo) nil
+      (let ((r (sh/exec-cmd (list alien "--alien-s" "--hidden" "--target" tgt "-O2" "--verify-ir"
+                                  "--file" (sh/path-join root "ext/touch/core/am_vm_leaf_s.aln") "--out-obj" vo) "")))
+        (if (not (fx= (at r 0) 0)) (print-err (cat "[FAIL] VM leaf build:\n" (at r 2))) nil)))
     (if (sh/file-p ho) nil
       (let ((r (sh/exec-cmd (list alien "--alien-s" "--hidden" "--target" tgt "-O2" "--verify-ir"
                                   "--file" (sh/path-join root "ext/touch/android/am_android_leaf_s.aln")
@@ -279,6 +285,7 @@
          (rel (or aot (has-flag extra "-DALIEN_TOUCH_RELEASE")))
          (leaves (ensure-core-leaves root wd))
          (core-os (if rel (drop-suffix leaves "_reload_leaf_s_host.o") leaves))
+         (vm-os (if aot nil (list (sh/path-join wd "am_vm_leaf_s_host.o"))))
          (core (list "ext/touch/core/am_ambp_stream.c" "ext/touch/core/am_anim.c"
                      "ext/touch/core/am_codec.c" "ext/touch/core/am_layout.c"
                      "ext/touch/core/am_layout_v2.c" "ext/touch/core/am_primitives.c"
@@ -289,7 +296,8 @@
                             "-DALIEN_TOUCH_ANDROID_SHIM" (cat "-I" root "/ext/touch/android")
                             (cat "-I" (sh/path-join root "ext/touch/core")))
                       (append extra (cons (sh/path-join root "ext/touch/android/am_jni_bridge.c")
-                                          (append cpaths (cons obj (append core-os (list "-o" so))))))))
+                                          (append cpaths (cons obj (append core-os
+                                                    (append vm-os (list "-o" so)))))))))
          (cr (sh/exec-cmd cmd ""))
          (rr (if (fx= (at cr 0) 0) (sh/exec-cmd (list re "-rW" so) "") (list 1 "" (at cr 2))))
          (sr (if (fx= (at rr 0) 0) (sh/exec-cmd (list re "--dyn-syms" "-W" so) "") (list 1 "" (at rr 2))))

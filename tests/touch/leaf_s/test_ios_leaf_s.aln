@@ -295,7 +295,8 @@
 (def- join-paths ((root str) (ps (list str))) -> (list str)
   (if (null ps) nil (cons (sh/path-join root (car ps)) (join-paths root (cdr ps)))))
 
-;; Compile the core, animation and layout leaves once into `wd`; `with-reload` also adds the reload leaf.
+;; Compile the core, animation and layout leaves once into `wd`. `with-reload` (every non-AOT-only link)
+;; also adds `am_core_reload_leaf_s` and `am_vm_leaf_s`.
 (def- ensure-core-leaves ((root str) (wd str) (with-reload bool)) -> (list str) (!io !exec !fs-ro)
   (let ((co (sh/path-join wd "am_core_leaf_s_host.o"))
         (no (sh/path-join wd "am_anim_leaf_s_host.o"))
@@ -304,6 +305,7 @@
         (ao (sh/path-join wd "am_core_aot_leaf_s_host.o"))
         (ro (sh/path-join wd "am_core_reload_leaf_s_host.o"))
         (delta (sh/path-join wd "am_reload_leaf_s_host.o"))
+        (vo (sh/path-join wd "am_vm_leaf_s_host.o"))
         (alien (sh/path-join root "build/alien"))
         (tgt (host-target)))
     (if (sh/file-p co) nil
@@ -338,7 +340,11 @@
                                   "--file" (sh/path-join root "ext/touch/core/am_reload_leaf_s.aln")
                                   "--out-obj" delta) "")))
         (if (not (fx= (at r 0) 0)) (print-err (cat "[FAIL] AMDP leaf build:\n" (at r 2))) nil)))
-    (if with-reload (list co ao no yo rec ro delta) (list co ao no yo rec))))
+    (if (or (not with-reload) (sh/file-p vo)) nil
+      (let ((r (sh/exec-cmd (list alien "--alien-s" "--hidden" "--target" tgt "-O2" "--verify-ir"
+                                  "--file" (sh/path-join root "ext/touch/core/am_vm_leaf_s.aln") "--out-obj" vo) "")))
+        (if (not (fx= (at r 0) 0)) (print-err (cat "[FAIL] VM leaf build:\n" (at r 2))) nil)))
+    (if with-reload (list co ao no yo rec ro delta vo) (list co ao no yo rec))))
 
 ;; Release links never carry the dev-only AMDP patch-validation leaf.
 (def- drop-reload-leaf ((ps (list str))) -> (list str)

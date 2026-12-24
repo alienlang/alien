@@ -1,7 +1,7 @@
 ;;; tests/touch/leaf_s/leaf_obj_audit.aln -- Shared 8-target object audit for Touch Typed Alien-S leaf tests
-;;; (test_anim_leaf_s.aln, test_layout_leaf_s.aln, test_reload_leaf_s.aln): ELF64 / Mach-O64 / Wasm32 symbol
-;;; tables (0 UND, exact hidden leaf set, no weak symbols, ELF STT_FUNC leaves, no memory64), --emit-header
-;;; prototype parity and the AArch64 reserved-register scan.
+;;; (test_anim_leaf_s.aln, test_layout_leaf_s.aln, test_reload_leaf_s.aln, test_vm_leaf_s.aln): ELF64 / Mach-O64 /
+;;; Wasm32 symbol tables (0 UND, exact strong hidden leaf set, no other external symbol, ELF STT_FUNC leaves, no
+;;; memory64), --emit-header prototype parity and the AArch64 reserved-register scan.
 ;;; A leaf set is `(prefix names)`; a compile job is `(src stem leaf-set flags)`.
 
 (module leaf_obj_audit
@@ -60,8 +60,8 @@
   (def- mark ((lf (tuple str (list str))) (nm str) (seen (list str))) -> (? (list str))
     (if (or (not (includes nm (at lf 1))) (includes nm seen)) nil (cons nm seen)))
 
-  ;; Walk ELF64 symbols: 0 SHN_UNDEF (beyond the null entry), 0 STB_WEAK and every prefixed GLOBAL STT_FUNC
-  ;; + STV_HIDDEN.
+  ;; Walk ELF64 symbols: 0 SHN_UNDEF (beyond the null entry), 0 STB_WEAK, every prefixed GLOBAL STT_FUNC
+  ;; + STV_HIDDEN, the rest LOCAL.
   (def- elf-syms ((lf (tuple str (list str))) (bs str) (so i64) (es i64) (n i64) (stro i64) (strl i64)
     (i i64) (seen (list str))) -> i64
     (if (>= i n) (if (= (len seen) (len (at lf 1))) 0 -1)
@@ -73,6 +73,7 @@
           ((s/starts-with nm (at lf 0))
            (let ((ns (if (and (= bind 1) (= kind 2) (= vis 2)) (mark lf nm seen) nil)))
              (if (null ns) -1 (elf-syms lf bs so es n stro strl (+ i 1) ns))))
+          ((not= bind 0) -1)
           (t (elf-syms lf bs so es n stro strl (+ i 1) seen))))))
 
   ;; Scan ELF64 section headers from index `i` for SHT_SYMTAB and audit the first one found (-1 if none).
@@ -93,8 +94,8 @@
       -1
       (elf-shdrs lf bs (rd-u64 bs 40) (rd-u16 bs 58) (rd-u16 bs 60) 0)))
 
-  ;; Walk Mach-O64 nlist_64 entries: 0 N_UNDF, 0 N_WEAK_REF (0x40) / N_WEAK_DEF (0x80) in n_desc and every
-  ;; prefixed N_PEXT|N_EXT|N_SECT. Other n_desc bits (N_ALT_ENTRY) are free.
+  ;; Walk Mach-O64 nlist_64 entries: 0 N_UNDF, 0 N_WEAK_REF (0x40) / N_WEAK_DEF (0x80) in n_desc, every
+  ;; prefixed N_PEXT|N_EXT|N_SECT, the rest local. Other n_desc bits (N_ALT_ENTRY) are free.
   (def- macho-syms ((lf (tuple str (list str))) (bs str) (so i64) (n i64) (stro i64) (strl i64)
     (i i64) (seen (list str))) -> i64
     (if (>= i n) (if (= (len seen) (len (at lf 1))) 0 -1)
@@ -105,6 +106,7 @@
           ((s/starts-with nm (cat "_" (at lf 0)))
            (let ((ns (if (= ty 31) (mark lf (sub nm 1 (len nm)) seen) nil)))
              (if (null ns) -1 (macho-syms lf bs so n stro strl (+ i 1) ns))))
+          ((not= (fxand ty 1) 0) -1)
           (t (macho-syms lf bs so n stro strl (+ i 1) seen))))))
 
   ;; Walk Mach-O load commands from `p` (`k` left) to LC_SYMTAB and audit its symbols (-1 if absent).
@@ -128,24 +130,33 @@
         (vec (fxor acc (fxshl b sft)) (+ p 1))
         (uleb bs (+ p 1) (+ sft 7) (fxor acc (fxshl (fxand b 127) sft))))))
 
-  ;; Walk WASM_SYMBOL_TABLE entries: every function symbol defined; prefixed ones global-binding + hidden.
+  ;; Walk WASM_SYMBOL_TABLE entries: every symbol defined; prefixed ones global-binding + hidden, the rest local.
   (def- wasm-syms ((lf (tuple str (list str))) (bs str) (p i64) (n i64) (seen (list str))) -> i64
-    (if (= n 0) (if (= (len seen) (len (at lf 1))) 0 -1)
-      (let* ((kind (byte bs p)) (fl (uleb bs (+ p 1) 0 0)) (flags (at fl 0)) (q (at fl 1)))
+    (if (= n 0)
+      (if (= (len seen) (len (at lf 1))) 0 -1)
+      (let* ((kind (byte bs p))
+             (fl (uleb bs (+ p 1) 0 0))
+             (flags (at fl 0))
+             (q (at fl 1)))
         (cond
           ((not= (fxand flags 16) 0) -1)
+          ((and (= kind 1) (not= (fxand flags 3) 2)) -1)
           ((= kind 1)
            (let* ((l (uleb bs q 0 0)) (q2 (+ (at l 1) (at l 0))) (a (uleb bs q2 0 0)) (b (uleb bs (at a 1) 0 0))
                   (c (uleb bs (at b 1) 0 0)))
              (wasm-syms lf bs (at c 1) (- n 1) seen)))
           ((= kind 3) (wasm-syms lf bs (at (uleb bs q 0 0) 1) (- n 1) seen))
           (t
-           (let* ((ix (uleb bs q 0 0)) (l (uleb bs (at ix 1) 0 0)) (nm (sub bs (at l 1) (+ (at l 1) (at l 0))))
+           (let* ((ix (uleb bs q 0 0))
+                  (l (uleb bs (at ix 1) 0 0))
+                  (nm (sub bs (at l 1) (+ (at l 1) (at l 0))))
                   (nx (+ (at l 1) (at l 0))))
-             (if (s/starts-with nm (at lf 0))
-               (let ((ns (if (and (= kind 0) (= (fxand flags 7) 4)) (mark lf nm seen) nil)))
-                 (if (null ns) -1 (wasm-syms lf bs nx (- n 1) ns)))
-               (wasm-syms lf bs nx (- n 1) seen))))))))
+             (cond
+               ((s/starts-with nm (at lf 0))
+                (let ((ns (if (and (= kind 0) (= (fxand flags 7) 4)) (mark lf nm seen) nil)))
+                  (if (null ns) -1 (wasm-syms lf bs nx (- n 1) ns))))
+               ((= (fxand flags 3) 2) (wasm-syms lf bs nx (- n 1) seen))
+               (t -1))))))))
 
   ;; Position after the memory limits at `p`, or -1 for a memory64 (flag 4) memory.
   (def- wasm-limits ((bs str) (p i64)) -> i64

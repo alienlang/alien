@@ -85,7 +85,7 @@
         "am_bc_spec.h" "am_layout_leaf_s.aln" "am_reconcile_leaf_s.aln"
         "am_layout_v2.h" "am_mem.h" "am_native_service_val.h"
         "am_primitives.h" "am_protocol.h" "am_rt_gc.h" "am_rt_slab.h"
-        "am_runtime.h" "am_val.h"))
+        "am_runtime.h" "am_val.h" "am_vm_leaf_s.aln"))
 
 ;; Exact 3 TrueType font assets loaded by load-paint-fonts and pinned in the freshness signature.
 (def- font-input-files () -> (list str)
@@ -193,7 +193,8 @@
            ((s4 !strbuf) (strbuf-push-byte! s3 0)))
       (join-dir-files dir (cdr names) s4))))
 
-;; Compute deterministic freshness signature pinned to app.aln, all 8 tk_*.aln fragments, renderer, all 3 fonts, all transitive lib/**/*.aln imports, and all 24 ext/touch/core/*.{c,h}.
+;; Compute the freshness signature over app.aln, the tk_*.aln fragments, renderer, fonts, transitive lib imports, and
+;; ext/touch/core C/H sources plus their hashed Typed Alien-S leaves.
 (def- expected-sig ((root str)) -> str (!fs-ro !try)
   (let* ((app-bytes (read-req-file root "examples/touch_kit_showcase/app.aln"))
          (frags (load-mob-frags root (mob-frag-names) nil))
@@ -860,6 +861,7 @@
              (layout-o (cat tmp "/am_layout_leaf_s.o"))
              (delta-o (cat tmp "/am_reload_leaf_s.o"))
              (rec-o (cat tmp "/am_reconcile_leaf_s.o"))
+             (vm-o (cat tmp "/am_vm_leaf_s.o"))
              (htgt (let ((os (s/trim (at (sh/exec-cmd (list "uname" "-s") "") 1)))
                          (m (s/trim (at (sh/exec-cmd (list "uname" "-m") "") 1))))
                      (cond
@@ -888,9 +890,13 @@
                                       "-Os" "--verify-ir" "--file" (cat core "/am_reload_leaf_s.aln")
                                       "--out-obj" delta-o) ""))
              (_dfok (need (= (at df-r 0) 0) (cat "am_reload_leaf_s compile failed:\n" (at df-r 2))))
+             (vf-r (sh/exec-cmd (list (cat root "/build/alien") "--alien-s" "--hidden" "--target" htgt
+                                      "-O2" "--verify-ir" "--file" (cat root "/ext/touch/core/am_vm_leaf_s.aln")
+                                      "--out-obj" vm-o) ""))
+             (_vfok (need (= (at vf-r 0) 0) (cat "am_vm_leaf_s compile failed:\n" (at vf-r 2))))
              (cc-argv (append (list cc-bin "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" (cat "-I" core) c-p)
                               (prefix-dir-paths core (core-c-sources) nil)
-                              (list core-o aot-o rl-o layout-o rec-o delta-o "-o" bin-p)))
+                              (list core-o aot-o rl-o layout-o rec-o delta-o vm-o "-o" bin-p)))
              (cc-r (sh/exec-cmd cc-argv ""))
              (_ccok (need (= (at cc-r 0) 0) (cat "C11 live runner compile failed:\n" (at cc-r 2))))
              (run-r (sh/exec-cmd (list bin-p bc-p dp-p dump-p) ""))

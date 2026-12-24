@@ -2410,6 +2410,7 @@
                          (prebuilt-arg pd "ALIEN_TOUCH_ANIM_LEAF_OBJ" "am_anim_leaf_s.o")
                          (prebuilt-arg pd "ALIEN_TOUCH_LAYOUT_LEAF_OBJ" "am_layout_leaf_s.o")
                          (prebuilt-arg pd "ALIEN_TOUCH_RECONCILE_LEAF_OBJ" "am_reconcile_leaf_s.o")
+                         (prebuilt-arg pd "ALIEN_TOUCH_VM_LEAF_OBJ" "am_vm_leaf_s.o")
                          (prebuilt-arg pd "ALIEN_TOUCH_CORE_RELOAD_LEAF_OBJ" "am_core_reload_leaf_s.o")
                          (prebuilt-arg pd "ALIEN_TOUCH_RELOAD_LEAF_OBJ" "am_reload_leaf_s.o")
                          (prebuilt-arg pd "ALIEN_TOUCH_HOST_LEAF_OBJ" "am_android_leaf_s.o")

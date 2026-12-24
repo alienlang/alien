@@ -292,13 +292,23 @@
                 "--file" "ext/touch/core/am_anim_leaf_s.aln" "--out-obj" o))
         o))))
 
-;; Core C11 sources plus all dev host Typed Alien-S core leaf objects (includes reload leaf).
-(def- core-link ((dir str)) -> (list str) (!io !exec !fs-ro)
-  (append (core-srcs) (core-reload-leaf-objs dir) (core-leaf-objs dir)))
+;; Compile ext/touch/core/am_vm_leaf_s.aln (am_vm.c AMBC verifier leaves) once per scratch dir for the host.
+(def- vm-leaf-obj ((dir str)) -> str (!io !exec !fs-ro)
+  (let ((o (cat dir "/am_vm_leaf_s.o")))
+    (if (sh/file-p o) o
+      (progn
+        (run "Compile VM verifier Typed Alien-S leaf"
+          (list "build/alien" "--alien-s" "--hidden" "--target" (dbm-host-alien-target) "-O2" "--verify-ir"
+                "--file" "ext/touch/core/am_vm_leaf_s.aln" "--out-obj" o))
+        o))))
 
-;; Release C11 core sources plus release-only Typed Alien-S core leaf objects (omits reload leaf).
+;; Core C11 sources plus all dev host Typed Alien-S core and VM leaf objects (includes reload leaf).
+(def- core-link ((dir str)) -> (list str) (!io !exec !fs-ro)
+  (append (core-srcs) (cons (vm-leaf-obj dir) (append (core-reload-leaf-objs dir) (core-leaf-objs dir)))))
+
+;; Release C11 core sources plus release-only Typed Alien-S core and VM leaf objects (omits reload leaf).
 (def- core-rel-link ((dir str)) -> (list str) (!io !exec !fs-ro)
-  (append (core-srcs) (core-leaf-objs dir)))
+  (append (core-srcs) (cons (vm-leaf-obj dir) (core-leaf-objs dir))))
 
 ;; Strip the dev-only reload leaf objects from a dev link list before a -DALIEN_TOUCH_RELEASE link.
 (def- release-srcs ((srcs (list str))) -> (list str)
@@ -306,19 +316,22 @@
         ((s/ends-with (car srcs) "_reload_leaf_s.o") (release-srcs (cdr srcs)))
         (t (cons (car srcs) (release-srcs (cdr srcs))))))
 
-;; AOT-only hosts omit am_reload.c and its dev leaves entirely, matching the Android SDK CMake project.
+;; AOT-only hosts omit am_reload.c, its dev leaves and the am_vm.c verifier leaf (the verifier is compiled out).
 (def- aot-only-srcs ((srcs (list str))) -> (list str)
   (cond ((null srcs) nil)
-        ((equal (car srcs) "ext/touch/core/am_reload.c") (aot-only-srcs (cdr srcs)))
+        ((or (equal (car srcs) "ext/touch/core/am_reload.c") (s/ends-with (car srcs) "/am_vm_leaf_s.o"))
+         (aot-only-srcs (cdr srcs)))
         (t (cons (car srcs) (aot-only-srcs (cdr srcs))))))
 
-;; Android JNI C11 core sources plus dev host Typed Alien-S core leaf objects.
-(def- jni-core-link ((dir str)) -> (list str) (!io !exec !fs-ro)
-  (append (jni-core-srcs) (list (anim-leaf-obj dir)) (core-reload-leaf-objs dir) (core-leaf-objs dir)))
 
-;; Android JNI C11 core sources plus release-only Typed Alien-S core leaf objects (omits reload leaf).
+;; Android JNI C11 core sources plus dev host Typed Alien-S core and VM leaf objects.
+(def- jni-core-link ((dir str)) -> (list str) (!io !exec !fs-ro)
+  (append (jni-core-srcs) (list (vm-leaf-obj dir) (anim-leaf-obj dir))
+          (core-reload-leaf-objs dir) (core-leaf-objs dir)))
+
+;; Android JNI C11 core sources plus release-only Typed Alien-S leaf objects (omits reload leaf).
 (def- jni-core-rel-link ((dir str)) -> (list str) (!io !exec !fs-ro)
-  (append (jni-core-srcs) (cons (anim-leaf-obj dir) (core-leaf-objs dir))))
+  (append (jni-core-srcs) (cons (vm-leaf-obj dir) (cons (anim-leaf-obj dir) (core-leaf-objs dir)))))
 
 ;; Compile lib/touch/am_ios_leaf_s.aln once per scratch dir for host target and return its .o path.
 (def- ios-leaf-obj ((dir str)) -> str (!io !exec !fs-ro)
@@ -832,6 +845,7 @@
       "ext/touch/core/am_anim_leaf_s.aln"
       "ext/touch/core/am_layout_leaf_s.aln"
       "ext/touch/core/am_reconcile_leaf_s.aln"
+      "ext/touch/core/am_vm_leaf_s.aln"
       "lib/touch/am_ios_leaf_s.aln"
       "lib/touch/am_jni_leaf_s.aln"
       "ext/touch/android/sdk/am_sdk_leaf_s.aln"
@@ -845,6 +859,7 @@
       "tests/touch/leaf_s/leaf_obj_audit.aln"
       "tests/touch/leaf_s/test_layout_leaf_s.aln"
       "tests/touch/leaf_s/test_reconcile_leaf_s.aln"
+      "tests/touch/leaf_s/test_vm_leaf_s.aln"
       "tests/touch/leaf_s/test_ios_leaf_s.aln"
       "tests/touch/leaf_s/ios_uikit_leaf_s_fixtures.aln"
       "tests/touch/leaf_s/ios_uikit_leaf_s_fixtures_b.aln"
@@ -1869,6 +1884,8 @@
          (f7g (run "am_reconcile Typed Alien-S leaf suite"
                 (list "build/alien-run" "--no-cache" "--lib-dir" "lib" "--lib-dir" "tests/touch/leaf_s"
                       "tests/touch/leaf_s/test_reconcile_leaf_s.aln")))
+         (f7h (run "am_vm AMBC verifier Typed Alien-S leaf suite"
+                (list "build/alien-run" "--no-cache" "--lib-dir" "lib" "tests/touch/leaf_s/test_vm_leaf_s.aln")))
          (f9 (hygiene pure))
          (f10 (c11-warning-gate r15))
          (f11 (r15-sanitizer-suite r15 assets))
@@ -1879,7 +1896,7 @@
          (f26 (diff-reload-suite r15))
          (f28 (run "R80 ARM64 AOT Milestone 4 adversarial fuzz"
                 (list "build/alien-run" "--no-cache" "tests/touch/aot/test_r80_arm64_m4_fuzz.aln" (cat root "/r80_arm64_m4")))))
-    (+ f4 f5 f7c f7d f7e f7f f7g f9 f10 f11 f14 f24 f26 f28)))
+    (+ f4 f5 f7c f7d f7e f7f f7g f7h f9 f10 f11 f14 f24 f26 f28)))
 
 ;; Shard 4 (disjoint scratch root/r15_s4, root/r48_s4, root/s4_sub): parity, UI v1, MVC, inc_compile, anim, layout_v2, DB.
 ;; Disjointness invariant: root/assets is written ONLY by emit-fixtures before any shard starts and read-only thereafter;

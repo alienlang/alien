@@ -5,8 +5,8 @@
  * Branch convention: JMP / JMP_IF_FALSE target = (pc of the instruction) + 1
  * + s16 and must lie inside the owning function span. TAIL_CALL, RET, TRAP
  * and JMP are terminators. Every frame activation (entrypoint, CALL,
- * TAIL_CALL) zeroes r[arity .. local_count - 1] to AM_NIL; TAIL_CALL stages
- * arguments through a 16-word scratch buffer before reinitializing the frame.
+ * TAIL_CALL) zeroes r[arity .. local_count - 1] to AM_NIL; TAIL_CALL slides
+ * its argument window forward to the beginning of the same frame.
  */
 #include "am_runtime.h"
 
@@ -950,104 +950,62 @@ typedef struct {
 
 static BcFn bc_fn(const uint8_t *fn_table, uint32_t i) {
     BcFn f;
-    const uint8_t *p = fn_table + 12U * i;
-    f.pc_start = am_rd_u32(p);
-    f.pc_end = am_rd_u32(p + 4);
-    f.arity = am_rd_u16(p + 8);
-    f.locals = am_rd_u16(p + 10);
+    am_memcpy(&f, fn_table + sizeof(f) * i, sizeof(f));
     return f;
 }
 
-static int bc_entry_ok(const uint8_t *fn_table, uint16_t fn_count, uint16_t idx,
-                       uint16_t arity, bool optional) {
-    if (optional && idx == AM_BC_ENTRY_ABSENT) return AM_OK;
-    if (idx >= fn_count) return AM_ERR_VERIFY;
-    return bc_fn(fn_table, idx).arity == arity ? AM_OK : AM_ERR_VERIFY;
-}
+_Static_assert(__BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__ && AM_OK == 0 && AM_ERR_VERIFY == -22, "AMBC ABI");
+#define BC_FIELD(t, f, n, ty) (offsetof(t, f) == (n) && _Generic(((const t *)0)->f, ty: 1, default: 0))
+#define BC_HDR(f, n, ty) BC_FIELD(AmBcHeader, f, n, ty)
+_Static_assert(sizeof(AmBcHeader) == 48 && BC_HDR(magic, 0, uint32_t) && BC_HDR(version, 4, uint16_t) &&
+    BC_HDR(flags, 6, uint16_t) && BC_HDR(total_bytes, 8, uint32_t) && BC_HDR(cap_mask, 12, uint32_t) &&
+    BC_HDR(schema_hash, 16, uint64_t) && BC_HDR(const_count, 24, uint32_t) && BC_HDR(str_count, 28, uint32_t) &&
+    BC_HDR(fn_count, 32, uint16_t) && BC_HDR(entry_init, 34, uint16_t) && BC_HDR(entry_update, 36, uint16_t) &&
+    BC_HDR(entry_view, 38, uint16_t) && BC_HDR(entry_migrate, 40, uint16_t) &&
+    BC_HDR(entry_render_row, 42, uint16_t) && BC_HDR(code_words, 44, uint32_t), "AMBC header wire layout");
+#undef BC_HDR
+_Static_assert(sizeof(BcFn) == 12 && AM_BC_FN_ENT_WIRE_SIZE == 12 && BC_FIELD(BcFn, pc_start, 0, uint32_t) &&
+    BC_FIELD(BcFn, pc_end, 4, uint32_t) && BC_FIELD(BcFn, arity, 8, uint16_t) &&
+    BC_FIELD(BcFn, locals, 10, uint16_t) && AM_BC_ENTRY_ABSENT == 65535 && AM_BC_MAX_ARITY == 16 &&
+    AM_BC_MAX_LOCALS == 64, "AMBC frames");
+#undef BC_FIELD
+_Static_assert(AM_BC_MAX_BYTES == 4194304 && AM_BC_MAX_CONSTS == 65536 && AM_BC_MAX_STRS == 65536 &&
+    AM_BC_MAX_STR_POOL == 2097152 && AM_BC_MAX_FNS == 4096 && AM_BC_MAX_CODE_WORDS == 524288 &&
+    AM_AMBC_HDR_SIZE == 48 && AM_BC_CONST_WIRE_SIZE == 12 && AM_BC_CONST_PAYLOAD_OFF == 4 &&
+    AM_BC_STR_ENT_WIRE_SIZE == 8 && AM_BC_SHA256_BYTES == 32, "AMBC section bounds");
+_Static_assert(AM_BC_A_SHIFT == 8 && AM_BC_B_SHIFT == 16 && AM_BC_C_SHIFT == 24 && AM_BC_BYTE_MASK == 255 &&
+    AM_BC_WORD_MASK == 65535 && AM_BC_SIGN_BIT == 32768 && AM_BC_CALL_REG_MASK == 63 &&
+    AM_BC_CALL_BASE_SHIFT == 14 && AM_BC_CALL_FN_SHIFT == 20 && AM_BC_CALL_FN_MASK == 4095, "AMBC operands");
+_Static_assert(AM_CONST_I59 == 1 && AM_CONST_STR == 2 && AM_CONST_IMM == 3 && AM_BC_IMM_NIL == 0 &&
+    AM_BC_IMM_FALSE == 1 && AM_BC_IMM_TRUE == 2 && AM_I_MOB_MIN == -(INT64_C(1) << 58) &&
+    AM_I_MOB_MAX == (INT64_C(1) << 58) - 1, "AMBC constants");
+_Static_assert(AM_OP_NOP == 0 && AM_OP_MOV == 1 && AM_OP_LOAD_CONST == 2 && AM_OP_LOAD_IMM == 3 &&
+    AM_OP_LOAD_NIL == 4 && AM_OP_LOAD_BOOL == 5 && AM_OP_ADD == 6 && AM_OP_SUB == 7 && AM_OP_MUL == 8 &&
+    AM_OP_DIV == 9 && AM_OP_MOD == 10 && AM_OP_SHL == 11 && AM_OP_SHR_A == 12 && AM_OP_SHR_L == 13 &&
+    AM_OP_BIT_AND == 14 && AM_OP_BIT_OR == 15 && AM_OP_BIT_XOR == 16 && AM_OP_CMP_EQ == 17 &&
+    AM_OP_CMP_LT == 18 && AM_OP_CMP_LE == 19 && AM_OP_NOT == 20 && AM_OP_JMP == 21 && AM_OP_JMP_IF_FALSE == 22 &&
+    AM_OP_CALL == 23 && AM_OP_TAIL_CALL == 24 && AM_OP_RET == 25 && AM_OP_TRAP == 26 && AM_OP_STR_OP == 27 &&
+    AM_OP_MAKE_VEC == 28 && AM_OP_VEC_GET == 29 && AM_OP_VEC_LEN == 30 && AM_OP_VEC_SET == 31 &&
+    AM_OP_MAKE_STRUCT == 32 && AM_OP_STRUCT_GET == 33 && AM_OP_MAKE_VNODE == 34 && AM_OP_PRIM == 35 &&
+    AM_OP_COUNT == 36 && AM_VN_ARGC_MIN == 2 && AM_VN_ARGC_MAX == 7, "AMBC opcodes");
+_Static_assert(AM_STR_BYTE_LEN == 0 && AM_STR_CODEPOINTS == 1 && AM_STR_EQ == 2 && AM_STR_CAT == 3 &&
+    AM_STR_SLICE == 4 && AM_STR_FROM_INT == 5 && AM_STR_OP_COUNT == 6, "AMBC string arities");
+_Static_assert(AM_PRIM_CONS == 0 && AM_PRIM_CAR == 1 && AM_PRIM_CDR == 2 && AM_PRIM_IS_NIL == 3 &&
+    AM_PRIM_VEC_PUSH == 4 && AM_PRIM_VEC_SLICE == 5 && AM_PRIM_MAKE_EFFECT == 6 && AM_PRIM_MOB_CLAMP == 7 &&
+    AM_PRIM_MOB_MIN == 8 && AM_PRIM_MOB_MAX == 9 && AM_PRIM_MOB_ABS == 10 && AM_PRIM_FREEZE == 11 &&
+    AM_PRIM_IS_PAIR == 12 && AM_PRIM_IS_VEC == 13 && AM_PRIM_IS_STR == 14 && AM_PRIM_IS_INT == 15 &&
+    AM_PRIM_IS_STRUCT == 16 && AM_PRIM_COUNT == 17, "AMBC primitive IDs");
+_Static_assert(AM_BC_STR_ARITIES == UINT64_C(0x7a5) && AM_BC_PRIM_ARITIES == UINT64_C(0x1555aee56),
+    "AMBC sub-opcode arities");
 
-static int bc_verify_code(const AmBcView *v) {
-    const AmBcHeader *h = &v->hdr;
-    for (uint32_t fi = 0; fi < h->fn_count; ++fi) {
-        BcFn f = bc_fn(v->fn_table, fi);
-        uint32_t L = f.locals;
-        for (uint32_t pc = f.pc_start; pc < f.pc_end; ++pc) {
-            uint32_t w = am_rd_u32(v->code + 4U * pc);
-            uint8_t op = am_bc_op(w), a = am_bc_a(w), b = am_bc_b(w), c = am_bc_c(w);
-            if (op >= AM_OP_COUNT) return AM_ERR_VERIFY;
-            switch (op) {
-                case AM_OP_NOP: break;
-                case AM_OP_MOV: case AM_OP_NOT: case AM_OP_VEC_LEN: case AM_OP_STRUCT_GET:
-                    if (a >= L || b >= L) return AM_ERR_VERIFY;
-                    break;
-                case AM_OP_LOAD_CONST:
-                    if (a >= L || am_bc_u16(w) >= h->const_count) return AM_ERR_VERIFY;
-                    break;
-                case AM_OP_LOAD_IMM: case AM_OP_LOAD_NIL: case AM_OP_LOAD_BOOL: case AM_OP_RET:
-                    if (a >= L) return AM_ERR_VERIFY;
-                    break;
-                case AM_OP_ADD: case AM_OP_SUB: case AM_OP_MUL: case AM_OP_DIV:
-                case AM_OP_MOD: case AM_OP_SHL: case AM_OP_SHR_A: case AM_OP_SHR_L:
-                case AM_OP_BIT_AND: case AM_OP_BIT_OR: case AM_OP_BIT_XOR:
-                case AM_OP_CMP_EQ: case AM_OP_CMP_LT: case AM_OP_CMP_LE: case AM_OP_VEC_GET:
-                    if (a >= L || b >= L || c >= L) return AM_ERR_VERIFY;
-                    break;
-                case AM_OP_JMP: case AM_OP_JMP_IF_FALSE: {
-                    int64_t t = (int64_t)pc + 1 + (int64_t)am_bc_s16(w);
-                    if ((op == AM_OP_JMP_IF_FALSE && a >= L) || t < (int64_t)f.pc_start || t >= (int64_t)f.pc_end)
-                        return AM_ERR_VERIFY;
-                    break;
-                }
-                case AM_OP_CALL: case AM_OP_TAIL_CALL: {
-                    uint32_t dst = am_bc_call_dst(w), base = am_bc_call_base(w), callee = am_bc_call_fn(w);
-                    if (callee >= h->fn_count || dst >= L || base + (uint32_t)bc_fn(v->fn_table, callee).arity > L)
-                        return AM_ERR_VERIFY;
-                    break;
-                }
-                case AM_OP_TRAP:        if (am_bc_s16(w) >= 0) return AM_ERR_VERIFY; break;
-                case AM_OP_MAKE_VEC:    if (a >= L || (uint32_t)b + c > L) return AM_ERR_VERIFY; break;
-                case AM_OP_VEC_SET:     if (a >= L || b >= L || (uint32_t)c + 1U >= L) return AM_ERR_VERIFY; break;
-                case AM_OP_MAKE_STRUCT: if (a >= L || (uint32_t)b + 1U + c > L) return AM_ERR_VERIFY; break;
-                case AM_OP_MAKE_VNODE:
-                    if (a >= L || c < AM_VN_ARGC_MIN || c > AM_VN_ARGC_MAX || (uint32_t)b + c > L) return AM_ERR_VERIFY;
-                    break;
-                case AM_OP_STR_OP: {
-                    uint8_t n = am_bc_str_arity(c);
-                    if (c >= AM_STR_OP_COUNT || n == 0U || a >= L || (uint32_t)b + n > L) return AM_ERR_VERIFY;
-                    break;
-                }
-                case AM_OP_PRIM: {
-                    uint8_t n = am_bc_prim_arity(c);
-                    if (c >= AM_PRIM_COUNT || n == 0U || a >= L || (uint32_t)b + n > L) return AM_ERR_VERIFY;
-                    break;
-                }
-                default: return AM_ERR_VERIFY;
-            }
-        }
-        uint8_t last = am_bc_op(am_rd_u32(v->code + 4U * (f.pc_end - 1U)));
-        if (last != AM_OP_RET && last != AM_OP_TRAP && last != AM_OP_JMP && last != AM_OP_TAIL_CALL)
-            return AM_ERR_VERIFY;
-    }
-    return AM_OK;
-}
-
-static bool bc_take(const uint8_t *buf, uint64_t *pos, uint64_t end, uint64_t n, const uint8_t **out) {
-    if (end - *pos < n) return false;
-    *out = buf + *pos;
-    *pos += n;
-    return true;
-}
+#pragma GCC visibility push(hidden)
+int64_t am_vm_s_consts(const uint8_t *pool_base, int64_t pool_len, int64_t strings);
+int64_t am_vm_s_verify(const uint8_t *hdr_base, int64_t hdr_len, const uint8_t *body_base, int64_t body_len);
+#pragma GCC visibility pop
 
 static int bc_verify_tables(const AmBcView *out, uint8_t *scratch, size_t scratch_bytes) {
     const AmBcHeader *h = &out->hdr;
-    for (uint32_t i = 0; i < h->const_count; ++i) {
-        const uint8_t *c = out->consts + 12U * i;
-        if (c[1] != 0U || c[2] != 0U || c[3] != 0U) return AM_ERR_VERIFY;
-        int64_t pl = am_rd_i64(c + 4);
-        bool ok = (c[0] == AM_CONST_I59) ? am_i_mob_in_range(pl) :
-                  (c[0] == AM_CONST_STR) ? (pl >= 0 && pl < (int64_t)h->str_count) :
-                  (c[0] == AM_CONST_IMM) ? (pl >= AM_BC_IMM_NIL && pl <= AM_BC_IMM_TRUE) : false;
-        if (!ok) return AM_ERR_VERIFY;
-    }
+    if (am_vm_s_consts(out->consts, h->const_count * AM_BC_CONST_WIRE_SIZE, h->str_count)) return AM_ERR_VERIFY;
     uint32_t bitmap_bytes = (out->str_pool_bytes + 7U) / 8U;
     if ((size_t)bitmap_bytes > scratch_bytes) return AM_ERR_VERIFY;
     am_memset(scratch, 0, bitmap_bytes);
@@ -1061,20 +1019,8 @@ static int bc_verify_tables(const AmBcView *out, uint8_t *scratch, size_t scratc
         }
         if (!am_utf8_valid(out->str_bytes + off, bl)) return AM_ERR_VERIFY;
     }
-    uint32_t expect = 0;
-    for (uint32_t i = 0; i < h->fn_count; ++i) {
-        BcFn f = bc_fn(out->fn_table, i);
-        if (f.pc_start != expect || f.pc_start >= f.pc_end || f.pc_end > h->code_words ||
-            f.arity > AM_BC_MAX_ARITY || f.arity > f.locals || f.locals > AM_BC_MAX_LOCALS) return AM_ERR_VERIFY;
-        expect = f.pc_end;
-    }
-    if (expect != h->code_words ||
-        bc_entry_ok(out->fn_table, h->fn_count, h->entry_init, 0, false) != AM_OK ||
-        bc_entry_ok(out->fn_table, h->fn_count, h->entry_update, 2, false) != AM_OK ||
-        bc_entry_ok(out->fn_table, h->fn_count, h->entry_view, 1, false) != AM_OK ||
-        bc_entry_ok(out->fn_table, h->fn_count, h->entry_migrate, 2, true) != AM_OK ||
-        bc_entry_ok(out->fn_table, h->fn_count, h->entry_render_row, 3, true) != AM_OK) return AM_ERR_VERIFY;
-    return bc_verify_code(out);
+    return (int)am_vm_s_verify((const uint8_t *)h, sizeof(*h), out->fn_table,
+                               h->fn_count * AM_BC_FN_ENT_WIRE_SIZE + h->code_words * 4U);
 }
 
 int am_bc_verify_sized_profile(uint32_t profile, const uint8_t *buf, size_t len,
@@ -1084,13 +1030,7 @@ int am_bc_verify_sized_profile(uint32_t profile, const uint8_t *buf, size_t len,
     if (buf == NULL || out == NULL || scratch == NULL ||
         len < (size_t)AM_AMBC_HDR_SIZE + AM_BC_SHA256_BYTES || len > AM_BC_MAX_BYTES) return AM_ERR_VERIFY;
     AmBcHeader *h = &out->hdr;
-    h->magic = am_rd_u32(buf); h->version = am_rd_u16(buf + 4); h->flags = am_rd_u16(buf + 6);
-    h->total_bytes = am_rd_u32(buf + 8); h->cap_mask = am_rd_u32(buf + 12);
-    h->schema_hash = am_rd_u64(buf + 16); h->const_count = am_rd_u32(buf + 24);
-    h->str_count = am_rd_u32(buf + 28); h->fn_count = am_rd_u16(buf + 32);
-    h->entry_init = am_rd_u16(buf + 34); h->entry_update = am_rd_u16(buf + 36);
-    h->entry_view = am_rd_u16(buf + 38); h->entry_migrate = am_rd_u16(buf + 40);
-    h->entry_render_row = am_rd_u16(buf + 42); h->code_words = am_rd_u32(buf + 44);
+    am_memcpy(h, buf, sizeof(*h));
     if (h->magic != AM_MAGIC_AMBC || h->version != AM_PROTO_VERSION || h->flags != 0U ||
         (size_t)h->total_bytes != len) return AM_ERR_VERIFY;
     uint8_t digest[32];
@@ -1102,23 +1042,28 @@ int am_bc_verify_sized_profile(uint32_t profile, const uint8_t *buf, size_t len,
         h->fn_count < 1U || h->fn_count > AM_BC_MAX_FNS ||
         h->code_words < 1U || h->code_words > AM_BC_MAX_CODE_WORDS) return AM_ERR_VERIFY;
 
-    uint64_t end = len - AM_BC_SHA256_BYTES, pos = AM_AMBC_HDR_SIZE;
-    const uint8_t *sp_hdr, *dl_hdr;
-    if (!bc_take(buf, &pos, end, (uint64_t)h->const_count * AM_BC_CONST_WIRE_SIZE, &out->consts) ||
-        !bc_take(buf, &pos, end, 4U, &sp_hdr)) return AM_ERR_VERIFY;
-    out->str_pool_bytes = am_rd_u32(sp_hdr);
-    uint64_t padded = ((uint64_t)out->str_pool_bytes + 3U) & ~(uint64_t)3U;
-    if (out->str_pool_bytes > AM_BC_MAX_STR_POOL ||
-        !bc_take(buf, &pos, end, (uint64_t)h->str_count * AM_BC_STR_ENT_WIRE_SIZE, &out->str_entries) ||
-        !bc_take(buf, &pos, end, padded, &out->str_bytes)) return AM_ERR_VERIFY;
-    for (uint64_t i = out->str_pool_bytes; i < padded; ++i)
+    /* Counts above bound the fixed sections, including both length prefixes, below 4 MiB. */
+    uint32_t end = (uint32_t)len - AM_BC_SHA256_BYTES;
+    uint32_t entries = AM_AMBC_HDR_SIZE + h->const_count * AM_BC_CONST_WIRE_SIZE + 4U;
+    uint32_t pool = entries + h->str_count * AM_BC_STR_ENT_WIRE_SIZE;
+    uint32_t functions = h->fn_count * AM_BC_FN_ENT_WIRE_SIZE;
+    uint32_t fixed = pool + functions + h->code_words * 4U + 4U;
+    if (fixed > end) return AM_ERR_VERIFY;
+    uint32_t bytes = am_rd_u32(buf + entries - 4U);
+    if (bytes > AM_BC_MAX_STR_POOL) return AM_ERR_VERIFY;
+    uint32_t padded = (bytes + 3U) & ~3U;
+    if (padded > end - fixed) return AM_ERR_VERIFY;
+    out->consts = buf + AM_AMBC_HDR_SIZE;
+    out->str_entries = buf + entries;
+    out->str_bytes = buf + pool;
+    out->str_pool_bytes = bytes;
+    for (uint32_t i = bytes; i < padded; ++i)
         if (out->str_bytes[i] != 0U) return AM_ERR_VERIFY;
-    if (!bc_take(buf, &pos, end, (uint64_t)h->fn_count * AM_BC_FN_ENT_WIRE_SIZE, &out->fn_table) ||
-        !bc_take(buf, &pos, end, (uint64_t)h->code_words * 4U, &out->code) ||
-        !bc_take(buf, &pos, end, 4U, &dl_hdr)) return AM_ERR_VERIFY;
-    out->desc_len = am_rd_u32(dl_hdr);
-    if (end - pos != out->desc_len) return AM_ERR_VERIFY;
-    out->desc = buf + pos;
+    out->fn_table = out->str_bytes + padded;
+    out->code = out->fn_table + functions;
+    out->desc = buf + fixed + padded;
+    out->desc_len = am_rd_u32(out->desc - 4U);
+    if (end - fixed - padded != out->desc_len) return AM_ERR_VERIFY;
     if (am_schema_check(out->desc, out->desc_len) != AM_OK ||
         am_schema_hash(out->desc, out->desc_len) != h->schema_hash) return AM_ERR_VERIFY;
     return bc_verify_tables(out, scratch, scratch_bytes);
@@ -1174,7 +1119,7 @@ int am_vm_load_slot(AmApp *app, AmCodeSlot *slot, const uint8_t *buf, size_t len
     }
     for (uint32_t i = 0; i < v.hdr.const_count; ++i) {
         const uint8_t *c = v.consts + 12U * i;
-        int64_t pl = am_rd_i64(c + 4);
+        int64_t pl = am_rd_i64(c + AM_BC_CONST_PAYLOAD_OFF);
         if (c[0] == AM_CONST_I59) slot->consts[i] = am_val_from_i59(pl);
         else if (c[0] == AM_CONST_STR) slot->consts[i] = slot->strs[pl];
         else slot->consts[i] = (pl == AM_BC_IMM_NIL) ? AM_NIL : (pl == AM_BC_IMM_FALSE ? AM_FALSE : AM_TRUE);
@@ -1228,39 +1173,22 @@ static int vm_arith(uint8_t op, AmVal x, AmVal y, AmVal *out) {
     return AM_OK;
 }
 
-static int vm_str_op(AmExecCtx *ctx, uint8_t sub, const AmVal *w, AmVal *out) {
-    int err = 0;
+static AmVal vm_str_op(AmExecCtx *ctx, uint8_t sub, const AmVal *w, int *err) {
     int64_t x, y;
     switch (sub) {
-        case AM_STR_BYTE_LEN: {
-            int64_t n = am_rt_str_byte_len(ctx, w[0], &err);
-            if (err == 0) *out = am_val_from_i59(n);
-            return err;
-        }
-        case AM_STR_CODEPOINTS: {
-            int64_t n = am_rt_str_codepoints(ctx, w[0], &err);
-            if (err == 0) *out = am_val_from_i59(n);
-            return err;
-        }
-        case AM_STR_EQ: {
-            bool e = am_rt_str_eq(ctx, w[0], w[1], &err);
-            if (err == 0) *out = am_val_from_bool(e);
-            return err;
-        }
-        case AM_STR_CAT:
-            *out = am_rt_str_cat(ctx, w[0], w[1], &err);
-            return err;
+        case AM_STR_BYTE_LEN: return am_val_from_i59(am_rt_str_byte_len(ctx, w[0], err));
+        case AM_STR_CODEPOINTS: return am_val_from_i59(am_rt_str_codepoints(ctx, w[0], err));
+        case AM_STR_EQ: return am_val_from_bool(am_rt_str_eq(ctx, w[0], w[1], err));
+        case AM_STR_CAT: return am_rt_str_cat(ctx, w[0], w[1], err);
         case AM_STR_SLICE:
-            if (vm_fix2(w[1], w[2], &x, &y) != AM_OK) return AM_ERR_INVALID;
-            *out = am_rt_str_slice(ctx, w[0], x, y, &err);
-            return err;
+            if (vm_fix2(w[1], w[2], &x, &y) == AM_OK) return am_rt_str_slice(ctx, w[0], x, y, err);
+            break;
         case AM_STR_FROM_INT:
-            if (!am_val_get_i64(w[0], &x)) return AM_ERR_INVALID;
-            *out = am_rt_str_from_int(ctx, x, &err);
-            return err;
-        default:
-            return AM_ERR_INVALID;
+            if (am_val_get_i64(w[0], &x)) return am_rt_str_from_int(ctx, x, err);
+            break;
     }
+    *err = AM_ERR_INVALID;
+    return AM_NIL;
 }
 
 static int vm_prim(AmExecCtx *ctx, uint8_t pid, const AmVal *w, AmVal *out) {
@@ -1315,7 +1243,9 @@ static int vm_exec_data(AmExecCtx *ctx, uint8_t op, uint8_t a, uint8_t b, uint8_
     int64_t idx = 0;
     AmVal res = AM_NIL;
     switch (op) {
-        case AM_OP_STR_OP:   err = vm_str_op(ctx, c, r + b, &res); break;
+        case AM_OP_STR_OP:
+            res = vm_str_op(ctx, c, r + b, &err);
+            break;
         case AM_OP_MAKE_VEC: res = am_rt_mk_vec(ctx, c != 0U ? r + b : NULL, c, &err); break;
         case AM_OP_VEC_GET:
             if (!am_val_get_i64(r[c], &idx)) return AM_ERR_INVALID;
@@ -1356,7 +1286,7 @@ int am_vm_invoke(AmApp *app, AmCodeSlot *slot, AmExecCtx *ctx, uint16_t fn_idx,
     int rc = am_rt_enter_fn(ctx);
     if (rc != AM_OK) return rc;
     uint32_t entry_depth = ctx->depth, d = 0, cur_locals = f0.locals;
-    AmVal *regs = app->vm_regs, scratch[AM_BC_MAX_ARITY];
+    AmVal *regs = app->vm_regs;
     AmVmFrame *frames = app->vm_frames;
     frames[0].fn = fn_idx; frames[0].pc = f0.pc_start; frames[0].base = 0; frames[0].ret_dst = 0;
     vm_init_frame(regs, args, f0.arity, f0.locals);
@@ -1392,33 +1322,30 @@ int am_vm_invoke(AmApp *app, AmCodeSlot *slot, AmExecCtx *ctx, uint16_t fn_idx,
             }
             case AM_OP_NOT: r[a] = am_val_from_bool(!am_val_truthy(r[b])); break;
             case AM_OP_JMP:
-                next = (uint32_t)((int64_t)fr->pc + 1 + (int64_t)am_bc_s16(w));
-                break;
             case AM_OP_JMP_IF_FALSE:
-                if (!am_val_truthy(r[a])) next = (uint32_t)((int64_t)fr->pc + 1 + (int64_t)am_bc_s16(w));
+                if (op == AM_OP_JMP || !am_val_truthy(r[a])) next += (uint32_t)am_bc_s16(w);
                 break;
-            case AM_OP_CALL: {
-                uint16_t callee = am_bc_call_fn(w);
-                BcFn cf = bc_fn(slot->fn_table, callee);
-                uint32_t base = am_bc_call_base(w);
-                if (d + 1U > AM_MAX_CALL_DEPTH) { err = AM_ERR_STACK; break; }
-                if ((err = am_rt_enter_fn(ctx)) != 0) break;
-                fr->pc = next;
-                uint32_t nb = fr->base + cur_locals;
-                frames[d + 1U].fn = callee; frames[d + 1U].pc = cf.pc_start;
-                frames[d + 1U].base = nb; frames[d + 1U].ret_dst = am_bc_call_dst(w);
-                for (uint32_t i = 0; i < cf.arity; ++i) scratch[i] = r[base + i];
-                vm_init_frame(regs + nb, scratch, cf.arity, cf.locals);
-                d += 1U; cur_locals = cf.locals;
-                continue;
-            }
+            case AM_OP_CALL:
             case AM_OP_TAIL_CALL: {
                 uint16_t callee = am_bc_call_fn(w);
                 BcFn cf = bc_fn(slot->fn_table, callee);
-                uint32_t base = am_bc_call_base(w);
-                for (uint32_t i = 0; i < cf.arity; ++i) scratch[i] = r[base + i];
-                fr->fn = callee; fr->pc = cf.pc_start;
-                vm_init_frame(r, scratch, cf.arity, cf.locals);
+                if (op == AM_OP_CALL) {
+                    if (d >= AM_MAX_CALL_DEPTH) {
+                        err = AM_ERR_STACK;
+                        break;
+                    }
+                    err = am_rt_enter_fn(ctx);
+                    if (err != AM_OK) break;
+                    fr->pc = next;
+                    frames[d + 1U].base = fr->base + cur_locals;
+                    ++d;
+                    fr = &frames[d];
+                    fr->ret_dst = am_bc_call_dst(w);
+                }
+                fr->fn = callee;
+                fr->pc = cf.pc_start;
+                /* CALL is disjoint. For TAIL_CALL dst <= src, so the forward copy is overlap-safe. */
+                vm_init_frame(regs + fr->base, r + am_bc_call_base(w), cf.arity, cf.locals);
                 cur_locals = cf.locals;
                 continue;
             }

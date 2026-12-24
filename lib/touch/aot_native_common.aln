@@ -59,15 +59,15 @@
   (def AM-USER-TYPE-ID-MAX () -> i64 28672)
   ;; Reserved runtime struct type ID for AmstVal (am_bc_spec.h:246).
   (def AM-AMST-TYPE-ID () -> i64 32512)
-  ;; Maximum AMBC constant table entries (am_bc_spec.h:20).
+  ;; Maximum AMBC constant table entries (am_bc_spec.h:19).
   (def AM-BC-MAX-CONSTS () -> i64 65536)
-  ;; Maximum AMBC string table entries (am_bc_spec.h:21).
+  ;; Maximum AMBC string table entries (am_bc_spec.h:20).
   (def AM-BC-MAX-STRS () -> i64 65536)
-  ;; Maximum AMBC string pool bytes (am_bc_spec.h:22).
+  ;; Maximum AMBC string pool bytes (am_bc_spec.h:21).
   (def AM-BC-MAX-STR-POOL () -> i64 2097152)
-  ;; Maximum AMBC function count (am_bc_spec.h:23).
+  ;; Maximum AMBC function count (am_bc_spec.h:22).
   (def AM-BC-MAX-FNS () -> i64 4096)
-  ;; Maximum AMBC code words (am_bc_spec.h:24).
+  ;; Maximum AMBC code words (am_bc_spec.h:23).
   (def AM-BC-MAX-CODE-WORDS () -> i64 524288)
   ;; Maximum AMBC register slots per function (am_bc_spec.h:24).
   (def AM-BC-MAX-LOCALS () -> i64 64)
