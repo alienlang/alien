@@ -1,0 +1,311 @@
+;;; CPU-only exact-output, validation and optimizer checks for batch 18. No device or daemon.
+(import sh :as sh)
+(import sjson :as j)
+(import ml.cuda_dlrm_train_kernels :as dk)
+(import ml.cuda_fuse_recsys :as fr)
+(import ml.graph :as gr)
+(import ml.cuda_gemm_sym :as gs)
+(import ml.cuda_graph_pool :as pw)
+(import ml.graph_bucket :as gb)
+(import ml.cuda_jagged_bmm :as jb)
+(import ml.cuda_listwise_rank_loss :as lw)
+(import ml.cuda_retrieval_infonce :as ri)
+(import ml.recsys_sharded_opts :as sc)
+(import ml.plan_jagged_wire :as jw)
+
+;; Identify the failed invariant even in a multi-mode package run.
+(def- check ((label str) (ok bool)) -> bool (if ok t (error (cat "M64: " label))))
+;; Capture a result or error exactly.
+(def- tryv ((f (fn () any !try))) -> any !try (let ((r (xa-try f))) (list (at r 0) (at r 1))))
+
+;; Match standalone targets exactly, so removed annotations and inactive loops both fail.
+(def- targets () -> (list (list str))
+  '(("cuda_dlrm_train_kernels" "emit-out-bwd-lanes" "emit-smallk-fmas" "emit-smallk-scalar-wb" "ptx-elem-align-checks" "ptx-zero-fregs")
+    ("cuda_fuse_recsys" "concat-widths" "index-nodes" "mark-uses" "rewrite-epis")
+    ("cuda_gemm_sym" "for-range" "quote-lines" "ref-fill!")
+    ("cuda_graph_pool" "f32v->list" "free-entries-loop!" "policies-error")
+    ("cuda_jagged_bmm" "check-csr-offsets")
+    ("cuda_listwise_rank_loss" "ln-pass1-cpu" "ln-pass2-cpu" "ln-pass3-cpu" "lr-item-j")
+    ("cuda_retrieval_infonce" "gemm-k" "ince-grad-loop" "ince-max-loop" "ince-sum-loop" "l2-dot-loop" "l2-scale-loop")
+    ("recsys_sharded_opts" "csr-check-idx-range" "csr-check-table-bags" "narrow-i64-loop" "validate-jagged-lens-loop")))
+
+;; Build one check-only job per source file, not per transitive import.
+(def- jobs ((specs (list (list str)))) -> (list any)
+  (if (null specs) nil
+    (let* ((m (car (car specs))) (path (cat "lib/ml/" m ".aln"))
+           (args (list "./build/alien" "--lib-dir" "lib" "--file" path "-O2" "--check-only"
+                       "--opt-notes" "--json" "--fail-on-opt-fallback")))
+      (cons (vec m args nil nil 300) (jobs (cdr specs))))))
+;; Require the sorted target names and status records to agree one for one.
+(def- active ((m str) (xs (list str)) (names any) (states any) (i i64)) -> bool
+  (if (null xs) (and (fx= i (len names)) (fx= i (len states)))
+    (let ((name (cat "ml." m "/" (car xs))))
+      (and (fx< i (len names)) (fx< i (len states)) (equal name (at names i))
+           (equal name (get (at states i) "function")) (equal "active" (get (at states i) "status"))
+           (active m (cdr xs) names states (fx+ i 1))))))
+;; A timeout, a compiler error and bad JSON need different, readable diagnostics.
+(def- job-error ((m str) (r any)) -> str
+  (cond ((fx= (at r 1) 124) (cat m ": optimizer check timed out after 300s"))
+        ((not (fx= (at r 1) 0)) (cat m ": optimizer check exited " (str (at r 1)) ": " (at r 3) (at r 2)))
+        (t (cat m ": optimizer check returned malformed JSON: " (at r 2)))))
+;; Fail closed on compiler errors, missing jobs, malformed JSON or fallback.
+(def- verify ((specs (list (list str))) (rs (list any))) -> bool
+  (if (null specs) (check "extra result" (null rs))
+    (let* ((spec (car specs)) (m (car spec)) (_ (check m (pairp rs))) (r (car rs))
+           (_ (check (job-error m r) (and (equal m (at r 0)) (fx= (at r 1) 0))))
+           (doc (j/decode (at r 2))) (_ (check (job-error m r) (eq (car doc) 'ok)))
+           (notes (get (cdr doc) "opt_notes")))
+      (check m (and (fx= (get notes "target_bailout_count") 0)
+                    (active m (cdr spec) (get notes "targets") (get notes "target_status") 0)))
+      (verify (cdr specs) (cdr rs)))))
+
+;; Deterministic small values with both signs and exact binary fractions.
+(def- val ((i i64)) -> f64 (f64/ (f64 (fx- (fxmod (fx* i 37) 101) 50)) 16.0))
+;; Fill a packed f64 vector.
+(def- fill64 ((v !f64-vec) (i i64)) -> !f64-vec (if (fx>= i (len v)) v (fill64 (put v i (val i)) (fx+ i 1))))
+;; A deterministic f64 vector.
+(def- mk64 ((n i64)) -> f64-vec (fill64 (f64-vec-make n 0.0) 0))
+;; Fill a packed f32 vector.
+(def- fill32 ((v !f32-vec) (i i64)) -> !f32-vec (if (fx>= i (len v)) v (fill32 (put v i (val (fx+ i 7))) (fx+ i 1))))
+;; A deterministic f32 vector.
+(def- mk32 ((n i64)) -> f32-vec (fill32 (f32-vec-make n 0.0) 0))
+;; An f64 vector as an exact list.
+(def- l64 ((v f64-vec) (i i64) (a (list f64))) -> (list f64) (if (fx< i 0) a (l64 v (fx- i 1) (cons (at v i) a))))
+;; An f32 vector as an exact list.
+(def- l32 ((v f32-vec) (i i64) (a (list f64))) -> (list f64) (if (fx< i 0) a (l32 v (fx- i 1) (cons (f64 (at v i)) a))))
+;; An i32 vector as an exact list.
+(def- li32 ((v i32-vec) (i i64) (a (list i64))) -> (list i64) (if (fx< i 0) a (li32 v (fx- i 1) (cons (at v i) a))))
+;; CSR offsets with four entries a bag.
+(def- csro ((v !i64-vec) (i i64)) -> !i64-vec (if (fx>= i (len v)) v (csro (put v i (fx* i 4)) (fx+ i 1))))
+;; CSR indices that stay in range.
+(def- csri ((v !i64-vec) (i i64)) -> !i64-vec (if (fx>= i (len v)) v (csri (put v i (fxmod (fx* i 7) 64)) (fx+ i 1))))
+
+;; PTX lengths pin every emitter the batch touched, and the small pieces stay exact.
+(def- ptx () -> bool !try
+  (check "lens" (equal (list (len (dk/dlrm-out-bwd-relu-colsum-ptx-for "sm_90" 'bf16)) (len (dk/dlrm-out-bwd-final-ptx 'f16))
+    (len (dk/dlrm-smallk-bias-relu-ptx-for "sm_90" 'f32)) (len (dk/dlrm-smallk-bias-relu-ptx 'bf16))
+    (len (dk/dlrm-copy-cols-ptx 'f16)) (len (gs/sym-gemm-ptx)) (len (gs/sym-gemm-c-block))
+    (len (lw/listnet-ce-ptx-for "sm_90" 'bf16)) (len (lw/lambdarank-ptx 'f32)) (len (ri/infonce-ptx-for "sm_90" 'f16))
+    (len (sc/sharded-guard-check-ptx t)) (len (sc/sharded-guard-zero-ptx nil)) (len (sc/sharded-guard-adam-ptx t)))
+    '(11128 4679 8402 8970 2874 125566 156987 9223 7880 8401 1130 940 3805)))
+  (check "dlrm" (equal (list (dk/ptx-ld-elem4 'f32 "%f0" "%f1" "%f2" "%f3" "%rd1" "%r2")
+    (dk/ptx-ld-elem4 'bf16 "%f0" "%f1" "%f2" "%f3" "%rd1" "%r2")
+    (dk/ptx-module-for "sm_70" (list (list "a" "b") nil (list "c"))) (dk/ptx-module-for "sm_90" nil)
+    (dk/ptx-elem-align-checks (list (cons "%rd1" 'f32) (cons "%rd2" 'bf16)))
+    (dk/dlrm-copy-cols-grid 100000 1000) (dk/dlrm-smallk-bias-relu-grid 65 129)
+    (tryv (lambda () (dk/dlrm-copy-cols-ptx 'f64)))) '(("  mul.wide.u32 %rd32, %r2, 4;" "  add.u64 %rd32, %rd32, %rd1;" "  ld.global.nc.v4.f32 {%f0, %f1, %f2, %f3}, [%rd32];") ("  mul.wide.u32 %rd32, %r2, 2;" "  add.u64 %rd32, %rd32, %rd1;" "  ld.global.nc.v2.u32 {%r90, %r91}, [%rd32];" "  mov.b32 {%h0, %h1}, %r90;" "  mov.b32 %f0, {%h7, %h0};" "  mov.b32 %f1, {%h7, %h1};" "  mov.b32 {%h0, %h1}, %r91;" "  mov.b32 %f2, {%h7, %h0};" "  mov.b32 %f3, {%h7, %h1};") ".version 7.1\n.target sm_80\n.address_size 64\n\na\nb\nc\n" ".version 8.0\n.target sm_90\n.address_size 64\n\n" (("and.b64 %rd28, %rd1, 3" "setp.ne.u64 %p29, %rd28, 0") ("and.b64 %rd28, %rd2, 1" "setp.ne.u64 %p29, %rd28, 0")) (65535 1 1) (3 3 1) (err "dlrm-copy-cols-entry: unsupported dtype f64")))))
+
+;; Symbolic GEMM references cover both transposes, epilogues and an empty inner dimension.
+(def- gemm () -> bool !try
+  (check "gemm" (equal (list
+    (l32 (gs/sym-gemm-ref (mk32 24) (mk32 30) (mk32 5) 4 5 6 nil nil "relu_bias") 19 nil)
+    (l32 (gs/sym-gemm-ref (mk32 24) (mk32 30) (mk32 5) 4 5 6 t t "silu_bias") 19 nil)
+    (l32 (gs/sym-gemm-ref (mk32 0) (mk32 0) (mk32 5) 2 5 0 nil nil "bias") 9 nil)
+    (let ((l (gs/sym-gemm-launch 'bf16 65 129 33 t nil "relu_bias"))) (list (gs/symlaunch-kernel l) (gs/symlaunch-gx l) (gs/symlaunch-gy l) (gs/symlaunch-block l) (gs/symlaunch-sam l) (gs/symlaunch-sak l) (gs/symlaunch-sbk l) (gs/symlaunch-sbn l) (gs/symlaunch-flags l))) (gs/sym-gemm-ep-flags "silu_bias"))
+    '((0.0 13.35546875 0.0 0.0 4.5546875 0.0 3.40625 4.796875 0.0 0.0 9.44140625 6.87109375 0.0 11.19921875 0.0 5.8203125 0.0 5.3828125 8.3203125 0.0) (-0.04558522254228592 19.375 -0.021022867411375046 2.456265926361084 -1.1390757208573632e-5 -0.0014907048316672444 2.0655124187469482 9.671265602111816 -0.23003023862838745 -0.030199818313121796 13.703109741210938 3.6348042488098145 -0.0005392184248194098 -0.27834877371788025 -0.2777106463909149 -0.00010027856478700414 5.138698101043701 18.44921875 13.976551055908203 -1.4365276001626626e-5) (0.4375 2.75 -1.25 1.0625 -2.9375 0.4375 2.75 -1.25 1.0625 -2.9375) ("alien_sym_gemm_tc_bf16" 3 2 128 1 65 129 1 3) 5)))
+  (check "gemm empty" (and (fx= (len (gs/sym-gemm-ref (mk32 4) (mk32 4) (mk32 2) 2 2 2 nil nil "bogus")) 0)
+                           (null (gs/sym-gemm-launch 'f32 0 4 4 nil nil "none")))))
+
+;; A graph node with the fields the fusion pass reads.
+(def- nd ((i i64) (kind sym) (op sym) (sh (list i64)) (ins (list i64)) (attrs any)) -> gr/MlNode
+  (gr/make-mlnode i (fx+ i 100) 0 kind op 'f32 sh (list 1) 0 ins attrs nil))
+;; A biased residual GEMM graph whose inner size and bias shape vary.
+(def- gnodes ((k i64) (bias-sh (list i64))) -> (list gr/MlNode)
+  (list (nd 0 'input 'input (list 4 k) nil nil) (nd 1 'input 'input (list k 6) nil nil)
+        (nd 2 'input 'input bias-sh nil nil) (nd 3 'op 'expand '(4 6) '(2) nil)
+        (nd 4 'op 'matmul '(4 6) '(0 1) nil) (nd 5 'op 'add '(4 6) '(4 3) nil)
+        (nd 6 'input 'input '(4 6) nil nil) (nd 7 'op 'add '(4 6) '(5 6) nil)
+        (nd 8 'op 'relu '(4 6) '(7) nil)))
+;; Graph nodes as plain data.
+(def- gsum ((ns (list gr/MlNode)) (a (list any))) -> (list any)
+  (if (null ns) (reverse a)
+    (let ((n (car ns)))
+      (gsum (cdr ns) (cons (list (gr/mlnode-idx n) (gr/mlnode-op n) (gr/mlnode-shape n)
+                                 (gr/mlnode-input-idxs n) (gr/mlnode-attrs n)) a)))))
+
+;; Fusion keeps bias, residual, K=1, shared-use and empty-graph behaviour exact.
+(def- fuse () -> bool
+  (check "graph" (equal (list
+    (gsum (gr/mlgraph-nodes (fr/fuse-cuda-gemm-epilogues (gr/make-mlgraph "g" 1 nil (gnodes 8 '(6)) '(8) nil ""))) nil)
+    (gsum (gr/mlgraph-nodes (fr/fuse-cuda-gemm-epilogues (gr/make-mlgraph "g" 1 nil (gnodes 8 '(1 6)) '(8) t ""))) nil)
+    (gsum (gr/mlgraph-nodes (fr/fuse-cuda-gemm-epilogues (gr/make-mlgraph "g" 1 nil (gnodes 1 '(6)) '(8) nil ""))) nil)
+    (gsum (gr/mlgraph-nodes (fr/fuse-cuda-gemm-epilogues (gr/make-mlgraph "g" 1 nil (gnodes 8 '(5)) '(8) nil ""))) nil)
+    (gsum (gr/mlgraph-nodes (fr/fuse-cuda-gemm-epilogues (gr/make-mlgraph "g" 1 nil (gnodes 8 '(6)) '(5 8) nil ""))) nil)
+    (gsum (gr/mlgraph-nodes (fr/fuse-cuda-gemm-epilogues (gr/make-mlgraph "g" 1 nil nil nil nil ""))) nil))
+    '(((0 input (4 8) nil nil) (1 input (8 6) nil nil) (2 input (6) nil nil) (3 input (4 6) nil nil) (4 cuda-gemm-epi (4 6) (0 1 2 3) (relu 4 6 8 t t "0" "0"))) ((0 input (4 8) nil nil) (1 input (8 6) nil nil) (2 input (1 6) nil nil) (3 input (4 6) nil nil) (4 cuda-gemm-epi (4 6) (0 1 2 3) (relu 4 6 8 t t "0" "0"))) ((0 input (4 1) nil nil) (1 input (1 6) nil nil) (2 input (6) nil nil) (3 expand (4 6) (2) nil) (4 cuda-gemm-epi (4 6) (0 1) (none 4 6 1 nil nil "0" "0")) (5 add (4 6) (4 3) nil) (6 input (4 6) nil nil) (7 add (4 6) (5 6) nil) (8 relu (4 6) (7) nil)) ((0 input (4 8) nil nil) (1 input (8 6) nil nil) (2 input (5) nil nil) (3 expand (4 6) (2) nil) (4 cuda-gemm-epi (4 6) (0 1 3) (none 4 6 8 nil t "0" "0")) (5 input (4 6) nil nil) (6 add (4 6) (4 5) nil) (7 relu (4 6) (6) nil)) ((0 input (4 8) nil nil) (1 input (8 6) nil nil) (2 input (6) nil nil) (3 cuda-gemm-epi (4 6) (0 1 2) (none 4 6 8 t nil "0" "0")) (4 input (4 6) nil nil) (5 add (4 6) (3 4) nil) (6 relu (4 6) (5) nil)) nil)))
+  (check "concat" (equal (list (fr/concat-ast 2)
+    (fr/concat-launch-spec (nd 9 'op 'concat '(4 10 3) '(0 1) '(1))
+      (vec (nd 0 'input 'input '(4 4 3) nil nil) (nd 1 'input 'input '(4 6 3) nil nil)))
+    (fr/concat-launch-spec (nd 9 'op 'concat '(4 10 3) '(0 1) '(-2))
+      (vec (nd 0 'input 'input '(4 4 3) nil nil) (nd 1 'input 'input '(4 6 3) nil nil)))) '((def-kernel concat_f32_arity_2 ((src0 (slice f32 global)) (src1 (slice f32 global)) (y (slice f32 global mut)) (n i32) (width i32) (w0 i32) (w1 i32)) (:block (128 1 1)) (let ((i i32 (+ (* (bid-x) 128) (tid-x)))) (if (< i n) (let* ((row i32 (/ i width)) (col i32 (- i (* row width)))) (put! y (cast i64 i) (if (< col (+ 0 w0)) (at src0 (cast i64 (+ (* row w0) (- col 0)))) (at src1 (cast i64 (+ (* row w1) (- col (+ 0 w0))))))))))) (12 18) (12 18))))
+  (check "epi lines" (equal (list
+      (fr/cuda-gemm-epi-line (list 'none 4 6 8 nil nil "0" "1") '("a" "b"))
+      (fr/cuda-gemm-epi-line (list 'relu 4 6 8 t t "1" "0") '("a" "b" "c" "d"))
+      (fr/cuda-gemm-epi-line (list 'silu 4 6 8 nil t "0" "0") '("a" "b" "d")))
+    '("GEMM a b 4 6 8 0 1" "GEMM_EPI relu a b c d 4 6 8 1 0" "GEMM_EPI silu a b none d 4 6 8 0 0"))))
+
+;; Jagged references pin empty sequences, bias-only rows and every CSR error.
+(def- jagged () -> bool !try
+  (check "jagged" (equal (list
+    (l32 (jb/jagged-dense-bmm-ref (mk32 35) (mk32 90) (mk32 18) t (i64-vec-from-list '(0 3 3 7)) 5 6) 41 nil)
+    (l32 (jb/jagged-dense-bmm-ref (mk32 35) (mk32 90) (mk32 0) nil (i64-vec-from-list '(0 3 3 7)) 5 6) 41 nil)
+    (l32 (jb/jagged-dense-bmm-ref (mk32 0) (mk32 0) (mk32 12) t (i64-vec-from-list '(0 2 2)) 0 6) 11 nil)
+    (l32 (jb/jagged-jagged-bmm-ref (mk32 35) (mk32 42) (i64-vec-from-list '(0 3 3 7)) 5 6) 89 nil)
+    (l32 (jb/jagged-jagged-bmm-ref (mk32 0) (mk32 0) (i64-vec-from-list '(0 0 0)) 5 6) 59 nil)
+    (jb/jagged-dense-bmm-grid 'f32 100 7 3) (jb/jagged-jagged-bmm-grid 'bf16 3 65 33)
+    (tryv (lambda () (jb/jagged-dense-bmm-ref (mk32 1) (mk32 1) (mk32 1) t (i64-vec-from-list '(0 3 2)) 5 6)))
+    (tryv (lambda () (jb/jagged-jagged-bmm-ref (mk32 1) (mk32 1) (i64-vec-from-list '(0)) -1 6)))
+    (tryv (lambda () (jb/jagged-dense-bmm-ref (mk32 1) (mk32 90) (mk32 18) t (i64-vec-from-list '(0 7)) 5 6))))
+    '((1.91015625 -5.1015625 6.82421875 10.46484375 -13.51171875 7.48828125 -5.8046875 2.91015625 -9.28515625 10.08203125 1.83203125 -7.99609375 10.546875 -4.859375 -1.328125 -6.08203125 1.39453125 0.5859375 11.26171875 -9.328125 1.64453125 -8.29296875 6.625 0.23828125 -2.49609375 7.23828125 8.6875 -10.7734375 -5.37890625 11.8515625 -4.0234375 6.83984375 9.41796875 -8.9140625 -2.390625 9.26171875 4.3125 -8.9453125 9.359375 6.75390625 -10.84375 9.828125) (1.47265625 -7.8515625 8.07421875 9.40234375 -10.57421875 8.11328125 -6.2421875 0.16015625 -8.03515625 9.01953125 4.76953125 -7.37109375 10.109375 -7.609375 -0.078125 -7.14453125 4.33203125 1.2109375 8.32421875 -8.265625 0.39453125 -5.54296875 7.0625 -1.63671875 -5.43359375 8.30078125 7.4375 -8.0234375 -4.94140625 9.9765625 -6.9609375 7.90234375 8.16796875 -6.1640625 -1.953125 7.38671875 1.375 -7.8828125 8.109375 9.50390625 -10.40625 7.953125) (0.4375 2.75 -1.25 1.0625 -2.9375 -0.625 0.4375 2.75 -1.25 1.0625 -2.9375 -0.625) (-5.8203125 4.44140625 -2.65625 3.66015625 0.5078125 -3.828125 5.88671875 2.99609375 -2.65625 5.10546875 -11.19921875 0.5078125 4.1796875 -1.2109375 5.234375 -14.75390625 6.2890625 4.84375 -2.65625 4.05078125 -2.65625 4.05078125 -2.65625 -2.65625 6.2890625 -14.75390625 5.234375 -1.2109375 4.1796875 5.625 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 4.8046875 6.05078125 -15.19140625 5.78125 -2.046875 -14.21484375 5.6484375 -15.5078125 5.9453125 4.515625 -0.46484375 4.8125 -6.921875 3.96484375 3.015625 -6.21875 6.24609375 3.71875 4.1796875 7.26171875 -16.08984375 6.71875 -3.21875 -13.55078125 -5.234375 0.6953125 5.44140625 -8.75 9.41015625 1.92578125) (0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0) (1 100 1) (13 1 1) (err "jagged-dense-bmm-ref: non-monotonic CSR offsets") (err "jagged-jagged-bmm-ref: invalid offsets or negative dims") (err "jagged-dense-bmm-ref: jagged length < total_L * K")))))
+
+;; ListNet and LambdaRank pin padding, empty slates and exact gradients.
+(def- listwise () -> bool !try
+  (let* ((scores (mk64 24))
+         (labels (f64-vec-from-list '(1.0 0.0 2.0 0.0 7.0 7.0 0.0 3.0 0.0 7.0 7.0 7.0 0.0 0.0 0.0 0.0 0.0 0.0 1.0 2.0 1.0 7.0 7.0 7.0)))
+         (sl (i64-vec-from-list '(4 3 0 3))) (a (lw/listnet-ce-cpu-fp64-ref scores labels sl 4 6 0.5))
+         (b (lw/lambdarank-cpu-fp64-ref scores labels sl 4 6 1.5 0.25)))
+    (check "listwise" (equal (list (l64 (car a) 3 nil) (l64 (cdr a) 23 nil) (l64 (car b) 3 nil) (l64 (cdr b) 23 nil)
+      (tryv (lambda () (lw/listnet-ce-cpu-fp64-ref scores labels (i64-vec-from-list '(7 0 0 0)) 4 6 0.5)))
+      (tryv (lambda () (lw/lambdarank-cpu-fp64-ref scores labels sl 4 6 0.0 0.25)))) '((4.984030929155874 7.247381215212114 0.0 6.756264231812898) (-0.4869531932452349 0.13176808040810428 0.330810468860141 0.024374643976989366 0.0 0.0 0.013262316245968957 -1.3660553508345419 1.352793034588573 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 -0.32276768225565455 0.7899830000104893 -0.4672153177548348 0.0 0.0 0.0) (4.8346711675764675 10.590332734434703 0.0 0.03315614087684745) (-0.6327787700758798 0.3863304701502728 -0.024879064655940038 0.2713273645815471 0.0 0.0 0.03399141045081823 -1.1250000000000002 1.091008589549182 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.011330470150272743 -0.012257703834010782 0.0009272336837380405 0.0 0.0 0.0) (err "listnet-ce-cpu-fp64-ref: invalid slate_lens[0]=7") (err "lambdarank-cpu-fp64-ref: sigma must be finite > 0"))))))
+
+;; InfoNCE, L2 and the two-tower step pin LogQ, empty rows and transposed GEMMs.
+(def- retrieval () -> bool
+  (let* ((a (ri/infonce-cpu-fp64-ref (mk64 20) (i64-vec-from-list '(0 4 2 1)) (mk64 5) 4 5 2.0 0.5 1))
+         (f (ri/l2norm-fwd-cpu-fp64-ref (mk64 18) 3 6 1.0e-6))
+         (tt (ri/two-tower-cpu-fp64-ref (mk64 18) (mk64 24) (i64-vec-from-list '(0 3 1)) (mk64 4) 3 4 6 2.0 0.5 1.0e-6 1)))
+    (check "retrieval" (equal (list (l64 (car a) 3 nil) (l64 (cdr a) 19 nil) (l64 (car f) 17 nil) (l64 (cdr f) 2 nil)
+      (l64 (ri/l2norm-bwd-cpu-fp64-ref (car f) (mk64 18) (cdr f) 3 6) 17 nil)
+      (l64 (car tt) 2 nil) (l64 (cadr tt) 17 nil) (l64 (car (cddr tt)) 23 nil)) '((4.896639654877345 10.741350839713197 9.053850839713197 1.1481240911246295) (-0.9925283517497324 0.07546097416233669 0.7621288410257949 0.013958876638917959 0.1409796599226829 0.3485927862100411 1.1578613332941159e-5 0.00011693985212987887 0.6512570636269441 -0.999978368302448 0.3485927862100411 1.1578613332941159e-5 -0.9998830601478701 0.6512570636269441 2.1631697551938147e-5 0.03141015310235451 -0.682768691418667 1.0536932502536079e-5 0.05868189155580099 0.592666109828009) (-0.6449599677384338 -0.16768959161199276 0.3095807845144482 -0.515967974190747 -0.038697598064306026 0.43857277806213496 -0.39449785753368366 0.09204950009119285 0.5785968577160694 -0.26299857168912244 0.22354878593575409 -0.6180466434694377 -0.1525695448785047 0.4119377711719626 -0.5645073160504673 0.0 0.5645073160504673 -0.4119377711719626) (0.2063871896762988 0.21039885735129796 0.2441112718056075) (-2.747250309186959e-8 -7.1428508332154775e-9 1.318680151709296e-8 -2.1978002528488268e-8 -1.64835018963662e-9 1.8681302172128607e-8 -1.746350464183499e-8 4.074817749761497e-9 2.5613140047922124e-8 -1.1642336427889993e-8 9.895985963706495e-9 -2.7359490605541483e-8 -9.091666926067354e-9 2.4547500719353112e-8 -3.363916761831867e-8 0.0 3.363916761831867e-8 -2.4547500719353112e-8) (0.05231285477695883 2.219340427850003 2.2934639202572344) (-0.0018804603219377547 0.004131975861444124 0.0015767564212577061 -0.0002554775696723817 -0.0026110195201764033 -0.0028294613143694243 -0.07583675393386886 -0.15469707956300596 0.033210168680885194 -0.09715035545525727 0.09230902734380163 0.13118575676633923 0.035226755134019884 0.06403683003057921 -0.15809990551044067 0.04301326186281971 -0.09228353855348138 0.14118268907738213) (-0.05715507799736269 0.045098052071197346 0.028158186757435456 -0.029519096897751868 0.07273403317080818 -0.11499522025680155 0.015012119055627585 -0.07616625793697894 0.12415145292943759 -0.009630685536968773 -0.1008090625295753 0.0629360873509339 -0.0005408657280113016 3.0533252210611974e-5 0.0007939794934336902 -0.00038643357119456804 0.00018496540902734578 -0.0006037229049173517 0.05034107801700862 -0.017948586077472038 -0.1597776541543021 0.03188441204552735 0.05416221928155773 0.09008538830241264))))))
+
+;; CSR validation keeps its first-error order across tables, bags and indices.
+(def- csr () -> bool
+  (check "csr" (equal (list
+    (sc/sharded-csr-validate-i64 (csro (i64-vec-make 13 0) 0) (csri (i64-vec-make 48 0) 0) 4 '(64 64 64))
+    (sc/sharded-csr-validate-i64 (i64-vec-from-list '(0 4 3 12)) (csri (i64-vec-make 12 0) 0) 3 '(64))
+    (sc/sharded-csr-validate-i64 (i64-vec-from-list '(0 4 99 12)) (csri (i64-vec-make 12 0) 0) 3 '(64))
+    (sc/sharded-csr-validate-i64 (i64-vec-from-list '(1 4 8 12)) (csri (i64-vec-make 12 0) 0) 3 '(64))
+    (sc/sharded-csr-validate-i64 (i64-vec-from-list '(0 4 8 11)) (csri (i64-vec-make 12 0) 0) 3 '(64))
+    (sc/sharded-csr-validate-i64 (csro (i64-vec-make 4 0) 0) (i64-vec-from-list '(0 1 64 3 4 5 6 7 8 9 10 11)) 3 '(64))
+    (sc/sharded-csr-validate-i64 (csro (i64-vec-make 4 0) 0) (csri (i64-vec-make 12 0) 0) 3 '(0))
+    (sc/sharded-csr-validate-i32 (i32-vec-from-list '(0 4 8 12)) (i32-vec-from-list '(0 1 2 3 4 5 6 7 8 9 10 11)) 3 '(64))
+    (sc/sharded-csr-i64->i32 (i64-vec-from-list '(0 -1 2))) (sc/sharded-csr-i64->i32 (i64-vec-from-list '(0 2147483648)))
+    (li32 (cdr (sc/sharded-csr-i64->i32 (i64-vec-from-list '(0 5 2147483647)))) 2 nil)
+    (sc/sharded-opts-validate (sc/make-shardedopts t nil '(4 0 5)) 3 t 8)
+    (sc/sharded-opts-validate (sc/make-shardedopts t nil '(4 0 5)) 2 t 8)
+    (sc/sharded-opts-validate (sc/make-shardedopts t nil '(4 0 5)) 3 nil 8)
+    (sc/sharded-opts-validate (sc/make-shardedopts t nil '(4 0 9)) 3 t 8)
+    (sc/sharded-opts-validate (sc/sharded-opts-default) 3 t 8)
+    (sc/sharded-jagged-total '(4 0 5)) (sc/sharded-jagged-max-len nil))
+    '("" "CSR offsets not monotonic at bag 1: 4 > 3" "CSR offset exceeds nnz at bag 2: 99 > 12"
+      "CSR offsets[0] must be 0, got 1" "CSR offsets[nb] (11) must equal nnz (12)"
+      "CSR index out of range at pos 2 (table 0, rows=64): 64" "CSR table 0 has non-positive row count: 0" ""
+      (err . "CSR i64->i32 range error at index 1: -1") (err . "CSR i64->i32 range error at index 1: 2147483648")
+      (0 5 2147483647) "" "jagged-lens length (3) must equal b-local (2)"
+      "jagged-lens is only supported by sharded HSTU" "jagged-lens max length (9) exceeds seq-len (8)" "" 9 0))))
+
+;; The graph pool pins hits, eviction, rollback and creation errors through callbacks.
+(def- pool () -> bool !try
+  (let* ((pol (cdr (gb/bucket-policy-pow2 16 1024))) (pol2 (cdr (gb/bucket-policy-linear 1 64 8)))
+         (p0 (cdr (pw/graph-pool-create "p" (list pol pol2) 2)))
+         (cf (lambda ((d (list i64)) (k str)) (cons 'ok (cons k d))))
+         (rf (lambda ((h any) (d (list i64))) (cons 'ok (list h d))))
+         (ff (lambda ((h any)) (cons 'ok h)))
+         (r1 (pw/graph-pool-run! p0 '(20 3) cf rf ff)) (p1 (car (cdr r1)))
+         (r2 (pw/graph-pool-run! p1 '(31 8) cf rf ff)) (p2 (car (cdr r2)))
+         (r3 (pw/graph-pool-run! p2 '(100 9) cf rf ff)) (p3 (car (cdr r3)))
+         (r4 (pw/graph-pool-run! p3 '(500 9) cf rf ff)) (p4 (car (cdr r4)))
+         (bad (pw/graph-pool-run! p4 '(20 3) cf (lambda ((h any) (d (list i64))) (cons 'err "run failed")) ff))
+         (ev (pw/graph-pool-evict-all! p4 ff)) (st (pw/graph-pool-stats p4)) (st2 (pw/graph-pool-stats (car (cdr ev)))))
+    (check "pool" (equal (list (cdr (cdr r1)) (cdr (cdr r2)) (cdr (cdr r3)) (cdr (cdr r4)) bad (cdr (cdr ev))
+      (list (gb/cachestats-hits st) (gb/cachestats-misses st) (gb/cachestats-evictions st)
+            (gb/cachestats-size st) (gb/cachestats-max-entries st))
+      (list (gb/cachestats-hits st2) (gb/cachestats-misses st2) (gb/cachestats-evictions st2)
+            (gb/cachestats-size st2) (gb/cachestats-max-entries st2))
+      (pw/graph-pool-create "" nil 2) (pw/graph-pool-create "p" nil 2)
+      (pw/graph-pool-create "p" (list pol) 0)
+      (pw/graph-pool-get-or-compile! p0 "" (lambda ((k str)) (cons 'ok k)) ff)
+      (pw/graph-pool-run! p0 '(20) cf rf ff) (pw/graph-pool-run! p0 '(9999 3) cf rf ff))
+    '((("p:32x9" 32 9) (32 9)) (("p:32x9" 32 9) (32 9)) (("p:128x9" 128 9) (128 9))
+      (("p:512x9" 512 9) (512 9)) (err . "run failed") 2 (1 3 1 2 2) (1 3 1 0 2)
+      (err . "graph-pool-create: name must be non-empty") (err . "graph-pool-create: policies must be non-empty")
+      (err . "cache-create: max-entries must be > 0, got 0")
+      (err . "graph-pool-get-or-compile!: key must be non-empty")
+      (err . "bucket-for-shape: policies and dims length mismatch")
+      (err . "bucket-for-size: size 9999 exceeds max-size 1024"))))))
+
+;; Whether text contains an exact instruction sequence, so same-length register mutants cannot pass.
+(def- ptx-has ((text str) (needle str)) -> bool (fx>= (string-find text needle 0) 0))
+
+;; Pins the cases that lengths and happy paths alone cannot distinguish: a later CSR table must
+;; start at its own nonzero offset, near-miss bias shapes must not fuse as a bias, eviction must
+;; actually call the free callback with the victim, weights must match the layer count, empty CSR
+;; bags and every concat bound must keep their exact verdict, the copy-cols module must stay on
+;; sm_80, and every small-K lane, alias check and sym-GEMM bias column must keep its exact text.
+(def- mutants () -> bool !try
+  (check "csr table base" (equal (list
+      (sc/sharded-csr-validate-i32 (i32-vec-from-list '(0 2 4 6 8)) (i32-vec-from-list '(63 62 61 60 0 1 2 3)) 2 '(64 4))
+      (sc/sharded-csr-validate-i32 (i32-vec-from-list '(0 2 4 6 8)) (i32-vec-from-list '(63 62 61 60 0 1 2 4)) 2 '(64 4))
+      (sc/sharded-csr-validate-i32 (i32-vec-from-list '(0 0 0 0)) (i32-vec-from-list nil) 3 '(64))
+      (sc/sharded-csr-validate-i32 (i32-vec-from-list '(0 2 2 4 4 4 6)) (i32-vec-from-list '(0 1 2 3 0 1)) 3 '(64 4))
+      (sc/sharded-csr-validate-i64 (i64-vec-from-list '(0 0 1 1)) (i64-vec-from-list '(7)) 3 '(64)))
+    '("" "CSR index out of range at pos 7 (table 1, rows=4): 4" "" "" "")))
+  (check "bias shapes" (equal (list
+      (gsum (gr/mlgraph-nodes (fr/fuse-cuda-gemm-epilogues (gr/make-mlgraph "g" 1 nil (gnodes 8 '(1 5)) '(8) nil ""))) nil)
+      (gsum (gr/mlgraph-nodes (fr/fuse-cuda-gemm-epilogues (gr/make-mlgraph "g" 1 nil (gnodes 8 '(6 1)) '(8) nil ""))) nil)
+      (gsum (gr/mlgraph-nodes (fr/fuse-cuda-gemm-epilogues (gr/make-mlgraph "g" 1 nil (gnodes 8 '(1 6 1)) '(8) nil ""))) nil))
+    '(((0 input (4 8) nil nil) (1 input (8 6) nil nil) (2 input (1 5) nil nil) (3 expand (4 6) (2) nil) (4 cuda-gemm-epi (4 6) (0 1 3) (none 4 6 8 nil t "0" "0")) (5 input (4 6) nil nil) (6 add (4 6) (4 5) nil) (7 relu (4 6) (6) nil))
+      ((0 input (4 8) nil nil) (1 input (8 6) nil nil) (2 input (6 1) nil nil) (3 expand (4 6) (2) nil) (4 cuda-gemm-epi (4 6) (0 1 3) (none 4 6 8 nil t "0" "0")) (5 input (4 6) nil nil) (6 add (4 6) (4 5) nil) (7 relu (4 6) (6) nil))
+      ((0 input (4 8) nil nil) (1 input (8 6) nil nil) (2 input (1 6 1) nil nil) (3 expand (4 6) (2) nil) (4 cuda-gemm-epi (4 6) (0 1 3) (none 4 6 8 nil t "0" "0")) (5 input (4 6) nil nil) (6 add (4 6) (4 5) nil) (7 relu (4 6) (6) nil)))))
+  (let* ((pol (cdr (gb/bucket-policy-pow2 16 1024)))
+         (cfg (jw/make-jaggedhstucfg 'f32 64 4 64 2 128 t 0 1.0e-5 t t))
+         (p0 (cdr (pw/graph-pool-create "p" (list pol) 1)))
+         (cf (lambda ((k str)) (cons 'ok k)))
+         (ff (lambda ((h any)) (error (cat "FREED-" (str h)))))
+         (r1 (pw/graph-pool-get-or-compile! p0 "a" cf ff))
+         (rcf (lambda ((d (list i64)) (k str)) (cons 'ok k)))
+         (rf (lambda ((h any) (d (list i64))) (cons 'ok h)))
+         (q1 (pw/graph-pool-run! p0 '(20) rcf rf ff)))
+    (check "evicted free and weights" (equal (list (cdr (cdr r1))
+        (let ((r (xa-try (lambda () (pw/graph-pool-get-or-compile! (car (cdr r1)) "b" cf ff))))) (list (at r 0) (at r 1)))
+        (let ((r (xa-try (lambda () (pw/graph-pool-run! (car (cdr q1)) '(500) rcf rf ff))))) (list (at r 0) (at r 1)))
+        (pw/jagged-hstu-pool-create "j" pol pol 2 cfg nil))
+      '("a" (err "FREED-a") (err "FREED-p:32") (err . "jagged-hstu-pool-create: weights length 0 != num-layers 2")))))
+  (let ((one (nd 0 'input 'input '(1) nil nil)))
+    (check "concat bounds" (equal (list
+        (fr/concat-launch-spec (nd 9 'op 'concat '(1) '(0) '(0)) (vec one))
+        (fr/concat-launch-spec (nd 9 'op 'concat '(2) '(0 1) '(0)) (vec one one))
+        (fr/concat-launch-spec (nd 9 'op 'concat '(8) '(0 1 2 3 4 5 6 7) '(0)) (vec one one one one one one one one))
+        (fr/concat-launch-spec (nd 9 'op 'concat '(9) '(0 1 2 3 4 5 6 7 8) '(0)) (vec one one one one one one one one one))
+        (fr/concat-launch-spec (nd 9 'op 'concat '(0) '(0 1) '(0)) (vec one one))
+        (fr/concat-launch-spec (nd 9 'op 'concat '(1) '(0 1) '(0)) (vec one one))
+        (fr/concat-launch-spec (nd 9 'op 'concat '(2147483647) '(0 1) '(0))
+          (vec (nd 0 'input 'input '(2147483646) nil nil) one))
+        (fr/concat-launch-spec (nd 9 'op 'concat '(2147483648) '(0 1) '(0)) (vec one one))
+        (fr/concat-launch-spec (nd 9 'op 'concat '(-1) '(0 1) '(0)) (vec one one)))
+      '(nil (1 1) (1 1 1 1 1 1 1 1) nil nil (1 1) (2147483646 1) nil nil))))
+  (check "copy-cols target"
+    (fx= (string-find (dk/dlrm-copy-cols-ptx 'f16)
+           ".version 7.1\n.target sm_80\n.address_size 64\n\n.visible .entry dlrm_copy_cols_f16(" 0) 0))
+  (let ((sk (dk/dlrm-smallk-bias-relu-ptx 'f32)) (ln (lw/listnet-ce-ptx 'f32)) (sg (gs/sym-gemm-ptx)))
+    (check "ptx instructions" (and
+      (ptx-has sk "  ld.shared.f32 %f40, [%r18];\n  ld.shared.v4.f32 {%f16, %f17, %f18, %f19}, [%r19];\n  ld.shared.v4.f32 {%f20, %f21, %f22, %f23}, [%r19+16];\n  fma.rn.f32 %f0, %f40, %f16, %f0;\n  fma.rn.f32 %f1, %f40, %f17, %f1;\n  fma.rn.f32 %f2, %f40, %f18, %f2;\n  fma.rn.f32 %f3, %f40, %f19, %f3;\n  fma.rn.f32 %f4, %f40, %f20, %f4;\n  fma.rn.f32 %f5, %f40, %f21, %f5;\n  fma.rn.f32 %f6, %f40, %f22, %f6;\n  fma.rn.f32 %f7, %f40, %f23, %f7;\n  add.u32 %r18, %r18, 4;\n  add.u32 %r19, %r19, 256;\n  add.u32 %r20, %r20, 1;\n  bra L_SK_KLOOP;")
+      (ptx-has sk "L_SK_ACT:\n  max.NaN.f32 %f0, %f0, 0f00000000;\n  max.NaN.f32 %f1, %f1, 0f00000000;\n  max.NaN.f32 %f2, %f2, 0f00000000;\n  max.NaN.f32 %f3, %f3, 0f00000000;\n  max.NaN.f32 %f4, %f4, 0f00000000;\n  max.NaN.f32 %f5, %f5, 0f00000000;\n  max.NaN.f32 %f6, %f6, 0f00000000;\n  max.NaN.f32 %f7, %f7, 0f00000000;")
+      (ptx-has ln "  add.u64 %rd34, %rd5, %rd26;\n  add.u64 %rd35, %rd1, %rd26;\n  setp.lt.u64 %p29, %rd5, %rd35;\n  setp.lt.u64 %p30, %rd1, %rd34;\n  and.pred %p29, %p29, %p30;\n  or.pred %p28, %p28, %p29;\n  add.u64 %rd34, %rd5, %rd26;\n  add.u64 %rd35, %rd2, %rd27;\n  setp.lt.u64 %p29, %rd5, %rd35;\n  setp.lt.u64 %p30, %rd2, %rd34;\n  and.pred %p29, %p29, %p30;\n  or.pred %p28, %p28, %p29;\n  add.u64 %rd34, %rd5, %rd26;\n  add.u64 %rd35, %rd3, %rd31;\n  setp.lt.u64 %p29, %rd5, %rd35;\n  setp.lt.u64 %p30, %rd3, %rd34;\n  and.pred %p29, %p29, %p30;\n  or.pred %p28, %p28, %p29;\n  add.u64 %rd34, %rd5, %rd26;\n  add.u64 %rd35, %rd4, %rd31;\n  setp.lt.u64 %p29, %rd5, %rd35;\n  setp.lt.u64 %p30, %rd4, %rd34;\n  and.pred %p29, %p29, %p30;\n  or.pred %p28, %p28, %p29;\n  add.u64 %rd34, %rd4, %rd31;\n  add.u64 %rd35, %rd1, %rd26;\n  setp.lt.u64 %p29, %rd4, %rd35;\n  setp.lt.u64 %p30, %rd1, %rd34;\n  and.pred %p29, %p29, %p30;\n  or.pred %p28, %p28, %p29;\n  add.u64 %rd34, %rd4, %rd31;\n  add.u64 %rd35, %rd2, %rd27;\n  setp.lt.u64 %p29, %rd4, %rd35;\n  setp.lt.u64 %p30, %rd2, %rd34;\n  and.pred %p29, %p29, %p30;\n  or.pred %p28, %p28, %p29;\n  add.u64 %rd34, %rd4, %rd31;\n  add.u64 %rd35, %rd3, %rd31;\n  setp.lt.u64 %p29, %rd4, %rd35;\n  setp.lt.u64 %p30, %rd3, %rd34;\n  and.pred %p29, %p29, %p30;\n  or.pred %p28, %p28, %p29;\n  @%p28 trap;")
+      (ptx-has sg "  add.u32 %r61, %r59, 0;\n  setp.lt.u32 %p9, %r61, %r2;\n  and.pred %p8, %p9, %p5;\n  mov.f32 %f33, 0f00000000;\n  @%p8 ld.global.nc.u16 %h33, [%rd11+0];\n  @%p8 cvt.u32.u16 %r63, %h33;\n  @%p8 shl.b32 %r63, %r63, 16;\n  @%p8 mov.b32 %f33, %r63;\n  add.u32 %r61, %r59, 1;\n  setp.lt.u32 %p10, %r61, %r2;\n  and.pred %p8, %p10, %p5;\n  mov.f32 %f34, 0f00000000;\n  @%p8 ld.global.nc.u16 %h33, [%rd11+2];\n  @%p8 cvt.u32.u16 %r63, %h33;\n  @%p8 shl.b32 %r63, %r63, 16;\n  @%p8 mov.b32 %f34, %r63;\n  add.u32 %r61, %r59, 8;\n  setp.lt.u32 %p11, %r61, %r2;\n  and.pred %p8, %p11, %p5;\n  mov.f32 %f35, 0f00000000;\n  @%p8 ld.global.nc.u16 %h33, [%rd11+16];\n  @%p8 cvt.u32.u16 %r63, %h33;\n  @%p8 shl.b32 %r63, %r63, 16;\n  @%p8 mov.b32 %f35, %r63;\n  add.u32 %r61, %r59, 9;\n  setp.lt.u32 %p12, %r61, %r2;\n  and.pred %p8, %p12, %p5;\n  mov.f32 %f36, 0f00000000;\n  @%p8 ld.global.nc.u16 %h33, [%rd11+18];\n  @%p8 cvt.u32.u16 %r63, %h33;\n  @%p8 shl.b32 %r63, %r63, 16;\n  @%p8 mov.b32 %f36, %r63;\n  add.u32 %r61, %r59, 16;\n  setp.lt.u32 %p13, %r61, %r2;\n  and.pred %p8, %p13, %p5;\n  mov.f32 %f37, 0f00000000;\n  @%p8 ld.global.nc.u16 %h33, [%rd11+32];\n  @%p8 cvt.u32.u16 %r63, %h33;\n  @%p8 shl.b32 %r63, %r63, 16;\n  @%p8 mov.b32 %f37, %r63;\n  add.u32 %r61, %r59, 17;\n  setp.lt.u32 %p14, %r61, %r2;\n  and.pred %p8, %p14, %p5;\n  mov.f32 %f38, 0f00000000;\n  @%p8 ld.global.nc.u16 %h33, [%rd11+34];\n  @%p8 cvt.u32.u16 %r63, %h33;\n  @%p8 shl.b32 %r63, %r63, 16;\n  @%p8 mov.b32 %f38, %r63;\n  add.u32 %r61, %r59, 24;\n  setp.lt.u32 %p15, %r61, %r2;\n  and.pred %p8, %p15, %p5;\n  mov.f32 %f39, 0f00000000;\n  @%p8 ld.global.nc.u16 %h33, [%rd11+48];\n  @%p8 cvt.u32.u16 %r63, %h33;\n  @%p8 shl.b32 %r63, %r63, 16;\n  @%p8 mov.b32 %f39, %r63;\n  add.u32 %r61, %r59, 25;\n  setp.lt.u32 %p16, %r61, %r2;\n  and.pred %p8, %p16, %p5;\n  mov.f32 %f40, 0f00000000;\n  @%p8 ld.global.nc.u16 %h33, [%rd11+50];\n  @%p8 cvt.u32.u16 %r63, %h33;\n  @%p8 shl.b32 %r63, %r63, 16;\n  @%p8 mov.b32 %f40, %r63;")
+      (ptx-has sg "  add.u32 %r61, %r59, 0;\n  setp.lt.u32 %p9, %r61, %r2;\n  and.pred %p8, %p9, %p5;\n  mov.f32 %f33, 0f00000000;\n  @%p8 ld.global.nc.u16 %h33, [%rd11+0];\n  @%p8 cvt.f32.f16 %f33, %h33;\n  add.u32 %r61, %r59, 1;\n  setp.lt.u32 %p10, %r61, %r2;\n  and.pred %p8, %p10, %p5;\n  mov.f32 %f34, 0f00000000;\n  @%p8 ld.global.nc.u16 %h33, [%rd11+2];\n  @%p8 cvt.f32.f16 %f34, %h33;\n  add.u32 %r61, %r59, 8;\n  setp.lt.u32 %p11, %r61, %r2;\n  and.pred %p8, %p11, %p5;\n  mov.f32 %f35, 0f00000000;\n  @%p8 ld.global.nc.u16 %h33, [%rd11+16];\n  @%p8 cvt.f32.f16 %f35, %h33;\n  add.u32 %r61, %r59, 9;\n  setp.lt.u32 %p12, %r61, %r2;\n  and.pred %p8, %p12, %p5;\n  mov.f32 %f36, 0f00000000;\n  @%p8 ld.global.nc.u16 %h33, [%rd11+18];\n  @%p8 cvt.f32.f16 %f36, %h33;\n  add.u32 %r61, %r59, 16;\n  setp.lt.u32 %p13, %r61, %r2;\n  and.pred %p8, %p13, %p5;\n  mov.f32 %f37, 0f00000000;\n  @%p8 ld.global.nc.u16 %h33, [%rd11+32];\n  @%p8 cvt.f32.f16 %f37, %h33;\n  add.u32 %r61, %r59, 17;\n  setp.lt.u32 %p14, %r61, %r2;\n  and.pred %p8, %p14, %p5;\n  mov.f32 %f38, 0f00000000;\n  @%p8 ld.global.nc.u16 %h33, [%rd11+34];\n  @%p8 cvt.f32.f16 %f38, %h33;\n  add.u32 %r61, %r59, 24;\n  setp.lt.u32 %p15, %r61, %r2;\n  and.pred %p8, %p15, %p5;\n  mov.f32 %f39, 0f00000000;\n  @%p8 ld.global.nc.u16 %h33, [%rd11+48];\n  @%p8 cvt.f32.f16 %f39, %h33;\n  add.u32 %r61, %r59, 25;\n  setp.lt.u32 %p16, %r61, %r2;\n  and.pred %p8, %p16, %p5;\n  mov.f32 %f40, 0f00000000;\n  @%p8 ld.global.nc.u16 %h33, [%rd11+50];\n  @%p8 cvt.f32.f16 %f40, %h33;")
+      (ptx-has sg "  add.u32 %r61, %r59, 0;\n  setp.lt.u32 %p9, %r61, %r2;\n  and.pred %p8, %p9, %p5;\n  mov.f32 %f33, 0f00000000;\n  @%p8 ld.global.nc.f32 %f33, [%rd11+0];\n  add.u32 %r61, %r59, 16;\n  setp.lt.u32 %p10, %r61, %r2;\n  and.pred %p8, %p10, %p5;\n  mov.f32 %f34, 0f00000000;\n  @%p8 ld.global.nc.f32 %f34, [%rd11+64];\n  add.u32 %r61, %r59, 32;\n  setp.lt.u32 %p11, %r61, %r2;\n  and.pred %p8, %p11, %p5;\n  mov.f32 %f35, 0f00000000;\n  @%p8 ld.global.nc.f32 %f35, [%rd11+128];\n  add.u32 %r61, %r59, 48;\n  setp.lt.u32 %p12, %r61, %r2;\n  and.pred %p8, %p12, %p5;\n  mov.f32 %f36, 0f00000000;\n  @%p8 ld.global.nc.f32 %f36, [%rd11+192];")))))
+
+;; Run all CPU checks and the standalone optimization gate.
+(def main () -> i64 (!io !fs-ro !exec !actors !try)
+  (ptx)
+  (gemm)
+  (fuse)
+  (jagged)
+  (listwise)
+  (retrieval)
+  (csr)
+  (pool)
+  (mutants)
+  (verify (targets) (sh/run-parallel 2 (jobs (targets))))
+  (print "M64_CPU_OPT_HOT_BATCH18_OK")
+  0)

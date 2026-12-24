@@ -64,23 +64,25 @@
     (let* ((name (sym-gemm-kernel-name dt)) (fl (sym-gemm-ep-flags ep))
            (gx (fx/ (fx+ n 63) 64)) (gy (fx/ (fx+ m 63) 64)) (lim 2147483647))
       (if (or (equal name "") (fx< fl 0) (fx<= m 0) (fx<= n 0) (fx<= k 0) (fx> m lim) (fx> n lim) (fx> k lim)
-              (fx> gy (sym-gemm-max-grid-y)))
-        nil
+              (fx> gy (sym-gemm-max-grid-y))) nil
         (make-symlaunch name gx gy (if (eq dt 'f32) 256 128) (if ta 1 k) (if ta m 1) (if tb 1 n) (if tb k 1) fl))))
 
   ;; ---------------------------------------------------------------------------
   ;; PTX text helpers
   ;; ---------------------------------------------------------------------------
 
+  ;; A numbered f32 register.
   (def- f ((i i64)) -> str (cat "%f" (str i)))
+  ;; A numbered 16-bit register.
   (def- h ((i i64)) -> str (cat "%h" (str i)))
+  ;; A numbered predicate register.
   (def- p ((i i64)) -> str (cat "%p" (str i)))
 
   ;; Concatenates a list of line lists.
-  (def- cat-lines ((xs (list (list str)))) -> (list str)
-    (if (null xs) nil (append (car xs) (cat-lines (cdr xs)))))
+  (def- cat-lines ((xs (list (list str)))) -> (list str) (if (null xs) nil (append (car xs) (cat-lines (cdr xs)))))
 
   ;; Collects (gen i) for i in [i, n).
+  ;; @opt-hot
   (def- for-range ((i i64) (n i64) (gen (fn (i64) (list str))) (acc (list (list str)))) -> (list str)
     (if (fx>= i n) (cat-lines (reverse acc)) (for-range (fx+ i 1) n gen (cons (funcall gen i) acc))))
 
@@ -523,6 +525,7 @@
     (cat "    \"" line "\\n\""))
 
   ;; Quotes every line (tail loop, order preserved).
+  ;; @opt-hot
   (def- quote-lines ((xs (list str)) (acc (list str))) -> (list str)
     (if (null xs) (reverse acc) (quote-lines (cdr xs) (cons (c-quote (car xs)) acc))))
 
@@ -559,6 +562,7 @@
         (ref-fill! (f32-vec-make (fx* m n) 0.0) a b bias m n k ta tb fl 0))))
 
   ;; Tail loop of sym-gemm-ref.
+  ;; @opt-hot
   (def- ref-fill! ((out !f32-vec) (a f32-vec) (b f32-vec) (bias f32-vec) (m i64) (n i64) (k i64) (ta bool)
                    (tb bool) (fl i64) (idx i64)) -> !f32-vec
     (if (fx>= idx (fx* m n)) out

@@ -140,6 +140,7 @@
       (if (eq (car p) 'err) p (gv/verify-kernel (cdr p)))))
 
   ;; Collects each input's contiguous row width across and inside the concatenation axis.
+  ;; @opt-hot
   (def- concat-widths ((ids (list i64)) (nodes vec) (axis i64) (inner i64) (acc (list i64))) -> (list i64)
     (if (null ids) (reverse acc)
       (let* ((n (at nodes (car ids))) (width (fx* inner (nth axis (gr/mlnode-shape n)))))
@@ -192,15 +193,15 @@
     (if (null widths) width (concat-width (cdr widths) (fx+ width (car widths)))))
 
   ;; Records each DAG edge (and each graph output) so shared producers are never duplicated.
+  ;; @opt-hot
   (def- mark-uses ((ids (list i64)) (uses any)) -> any
-    (if (null ids) uses
-      (let ((i (car ids)))
+    (if (null ids) uses (let ((i (car ids)))
         (mark-uses (cdr ids) (put uses i (fx+ 1 (map-get-or uses i 0)))))))
 
   ;; Builds the node and use maps in topological order, including repeated operands.
+  ;; @opt-hot
   (def- index-nodes ((nodes (list gr/MlNode)) (nd-map any) (uses any)) -> (pair any any)
-    (if (null nodes) (cons nd-map uses)
-      (let ((n (car nodes)))
+    (if (null nodes) (cons nd-map uses) (let ((n (car nodes)))
         (index-nodes (cdr nodes) (put nd-map (gr/mlnode-idx n) n)
                      (mark-uses (gr/mlnode-input-idxs n) uses)))))
 
@@ -278,17 +279,15 @@
                           'f32 (gr/mlnode-shape n) (gr/mlnode-strides n) (gr/mlnode-offset n) ins attrs nil)))))
 
   ;; Rewrites consumers against the original DAG so a later activation can absorb a prior add.
-  (def- rewrite-epis ((ns (list gr/MlNode)) (nodes any) (uses any) (fast-math bool)
-                      (acc (list gr/MlNode))) -> (list gr/MlNode)
+  ;; @opt-hot
+  (def- rewrite-epis ((ns (list gr/MlNode)) (nodes any) (uses any) (fast-math bool) (acc (list gr/MlNode))) -> (list gr/MlNode)
     (if (null ns) (reverse acc)
       (rewrite-epis (cdr ns) nodes uses fast-math (cons (rewrite-epi (car ns) nodes uses fast-math) acc))))
 
   ;; Folds dense epilogues independently of the sparse boundaries and prunes the absorbed nodes.
   (def fuse-cuda-gemm-epilogues ((g gr/MlGraph)) -> gr/MlGraph
-    (let* ((ns (gr/mlgraph-nodes g))
-           (idx (index-nodes ns (map) (mark-uses (gr/mlgraph-output-idxs g) (map))))
-           (fm (gr/mlgraph-fast-math g))
-           (rewritten (rewrite-epis ns (car idx) (cdr idx) fm nil)))
+    (let* ((ns (gr/mlgraph-nodes g)) (idx (index-nodes ns (map) (mark-uses (gr/mlgraph-output-idxs g) (map))))
+           (fm (gr/mlgraph-fast-math g)) (rewritten (rewrite-epis ns (car idx) (cdr idx) fm nil)))
       (gr/graph-optimize
         (gr/make-mlgraph (gr/mlgraph-name g) (gr/mlgraph-version g) (gr/mlgraph-input-specs g)
                          rewritten (gr/mlgraph-output-idxs g) fm (gr/mlgraph-cache-key g)))))

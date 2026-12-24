@@ -642,6 +642,7 @@
       (if (fx= flags 1) (f64- z (at lq j)) z)))
 
   ;; Tail-recursive row maximum over logits[i, 0..n-1].
+  ;; @opt-hot
   (def- ince-max-loop ((sim f64-vec) (lq f64-vec) (base i64) (j i64) (n i64)
                        (inv-tau f64) (flags i64) (mx f64)) -> f64
     (if (fx>= j n) mx
@@ -649,6 +650,7 @@
         (ince-max-loop sim lq base (fx+ j 1) n inv-tau flags (if (f64> z mx) z mx)))))
 
   ;; Tail-recursive shifted partition sum Z = sum_j exp(logit[i, j] - mx).
+  ;; @opt-hot
   (def- ince-sum-loop ((sim f64-vec) (lq f64-vec) (base i64) (j i64) (n i64)
                        (inv-tau f64) (flags i64) (mx f64) (acc f64)) -> f64
     (if (fx>= j n) acc
@@ -656,11 +658,11 @@
         (ince-sum-loop sim lq base (fx+ j 1) n inv-tau flags mx (f64+ acc (mp/exp (f64- z mx)))))))
 
   ;; Tail-recursive analytic gradient writer for row i into unique ds: d_sim[i, j] = scale * inv_tau * (p_j - 1[j == pos]).
+  ;; @opt-hot
   (def- ince-grad-loop ((sim f64-vec) (lq f64-vec) (ds !f64-vec) (base i64) (j i64) (n i64) (pos i64)
                         (inv-tau f64) (scale f64) (flags i64) (mx f64) (inv-z f64)) -> !f64-vec
     (if (fx>= j n) ds
-      (let* ((z (logit-at sim lq base j inv-tau flags))
-             (p (f64* (mp/exp (f64- z mx)) inv-z))
+      (let* ((z (logit-at sim lq base j inv-tau flags)) (p (f64* (mp/exp (f64- z mx)) inv-z))
              (g (f64* (f64* scale inv-tau) (f64- p (if (fx= j pos) 1.0 0.0)))))
         (ince-grad-loop sim lq (f64-vec-set ds (fx+ base j) g) base (fx+ j 1) n pos inv-tau scale flags mx inv-z))))
 
@@ -669,8 +671,7 @@
                        (b i64) (bb i64) (nn i64) (inv-tau f64) (scale f64) (flags i64)) -> (pair f64-vec f64-vec)
     (if (fx>= b bb) (cons lo ds)
       (let* ((base (fx* b nn)) (pos (at pos-v b))
-             (z0 (logit-at sim lq base 0 inv-tau flags))
-             (mx (ince-max-loop sim lq base 1 nn inv-tau flags z0))
+             (z0 (logit-at sim lq base 0 inv-tau flags)) (mx (ince-max-loop sim lq base 1 nn inv-tau flags z0))
              (zz (ince-sum-loop sim lq base 0 nn inv-tau flags mx 0.0))
              (zp (logit-at sim lq base pos inv-tau flags))
              (loss (f64- (mp/log zz) (f64- zp mx)))
@@ -726,6 +727,7 @@
       (let ((v (at x (fx+ base d)))) (l2-ss-loop x base (fx+ d 1) dd (f64+ acc (f64* v v))))))
 
   ;; Tail-recursive row scaling y[base+d] = x[base+d] * inv in place on unique y.
+  ;; @opt-hot
   (def- l2-scale-loop ((x f64-vec) (y !f64-vec) (base i64) (d i64) (dd i64) (inv f64)) -> !f64-vec
     (if (fx>= d dd) y
       (l2-scale-loop x (f64-vec-set y (fx+ base d) (f64* (at x (fx+ base d)) inv)) base (fx+ d 1) dd inv)))
@@ -734,8 +736,7 @@
   (def- l2-fwd-rows ((x f64-vec) (y !f64-vec) (invv !f64-vec) (b i64) (bb i64) (dd i64) (eps f64))
     -> (pair f64-vec f64-vec)
     (if (fx>= b bb) (cons y invv)
-      (let* ((base (fx* b dd))
-             (ss (l2-ss-loop x base 0 dd 0.0))
+      (let* ((base (fx* b dd)) (ss (l2-ss-loop x base 0 dd 0.0))
              (inv (f64/ 1.0 (f64sqrt (f64+ ss eps))))
              ((y1 !f64-vec) (l2-scale-loop x y base 0 dd inv))
              ((inv1 !f64-vec) (f64-vec-set invv b inv)))
@@ -746,6 +747,7 @@
     (l2-fwd-rows x (f64-vec-make (fx* bb dd) 0.0) (f64-vec-make bb 0.0) 0 bb dd eps))
 
   ;; Tail-recursive row dot product dot(y, dy) for L2-normalization backward.
+  ;; @opt-hot
   (def- l2-dot-loop ((y f64-vec) (dy f64-vec) (base i64) (d i64) (dd i64) (acc f64)) -> f64
     (if (fx>= d dd) acc
       (l2-dot-loop y dy base (fx+ d 1) dd (f64+ acc (f64* (at y (fx+ base d)) (at dy (fx+ base d)))))))
@@ -791,6 +793,7 @@
       (l2-fd-loop x dy dx bb dd eps h 0 (fx* bb dd) 0.0)))
 
   ;; Inner k-reduction loop for CPU FP64 GEMM C[i, j] = sum_k op(A)[i, k] * op(B)[k, j].
+  ;; @opt-hot
   (def- gemm-k ((a f64-vec) (b f64-vec) (m i64) (n i64) (kk i64) (ta bool) (tb bool)
                 (i i64) (j i64) (k i64) (acc f64)) -> f64
     (if (fx>= k kk) acc

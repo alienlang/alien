@@ -45,15 +45,14 @@
   ;; Declares slice (ptr + len) and u32 PTX kernel parameters.
   (def ptx-decl-params ((ps (list any))) -> (list str) (u/decl-params ps nil))
   ;; Emits .visible .entry header, register declarations, and optional aligned shared memory.
-  (def ptx-head ((name str) (params (list str)) (threads i64) (smem i64)) -> (list str)
-    (u/head-full name params threads 32 8 96 40 48 "dt_smem" smem "%r94" "%h7"))
+  (def ptx-head ((name str) (params (list str)) (threads i64) (smem i64)) -> (list str) (u/head-full name params threads 32 8 96 40 48 "dt_smem" smem "%r94" "%h7"))
   ;; Loads slice pointers into %rd1.. with element counts into %rd20.. and u32 scalars into %r80..
-  (def ptx-load-params ((ps (list any)) (rd i64) (ru i64)) -> (list str)
-    (u/load-params ps rd ru 40 19 nil))
+  (def ptx-load-params ((ps (list any)) (rd i64) (ru i64)) -> (list str) (u/load-params ps rd ru 40 19 nil))
   ;; Fail-closed CTA-uniform launch guard: blockDim == (256, 1, 1), gridDim.z == 1, bounds & extra.
   (def ptx-guard ((needs (list any)) (extra (list (list str)))) -> (list str)
     (u/guard-cta-std 256 t t nil t "%r92" "%r92" "%p28" "%p29" "%rd28" "%rd29" nil needs extra))
   ;; Extra guard checks trapping (719) when any slice pointer is not aligned to its element size.
+  ;; @opt-hot
   (def ptx-elem-align-checks ((ptrs (list any))) -> (list (list str))
     (if (null ptrs) nil
       (let ((p (car ptrs)))
@@ -63,11 +62,9 @@
   ;; Byte address out = base + idx32 * esz (64-bit mul.wide).
   (def ptx-addr ((out str) (base str) (idx str) (esz i64)) -> (list str) (u/addr out base idx esz))
   ;; Cached (.nc) scalar global load of element idx from base into f32 dst.
-  (def ptx-ld-elem ((dt sym) (dst str) (base str) (idx str)) -> (list str)
-    (u/ld-elem dt dst base idx "%rd32" "%h7"))
+  (def ptx-ld-elem ((dt sym) (dst str) (base str) (idx str)) -> (list str) (u/ld-elem dt dst base idx "%rd32" "%h7"))
   ;; Stores f32 register src into element idx of global slice base.
-  (def ptx-st-elem ((dt sym) (base str) (idx str) (src str)) -> (list str)
-    (u/st-elem dt base idx src "%rd33"))
+  (def ptx-st-elem ((dt sym) (base str) (idx str) (src str)) -> (list str) (u/st-elem dt base idx src "%rd33"))
   ;; Unpacks/packs one b32 pair of 16-bit elements (clobbers %h0..1).
   (def- unpack-h2 ((dt sym) (rsrc str) (fa str) (fb str)) -> (list str) (u/unpack2 dt fa fb rsrc "%h7"))
   ;; Packs two f32 registers into one b32 pair of 16-bit elements (clobbers %h0..1).
@@ -106,6 +103,7 @@
               (list (u/ins (cat "st.global.v4.u32 [" ptr "], {%r90, %r91, %r92, %r93}")))))))
 
   ;; Zeroes f[base..base+n-1].
+  ;; @opt-hot
   (def ptx-zero-fregs ((base i64) (n i64)) -> (list str)
     (if (fx<= n 0) nil
       (cons (u/ins (cat "mov.f32 " (u/rg "f" base) ", 0f00000000")) (ptx-zero-fregs (fx+ base 1) (fx- n 1)))))
@@ -167,6 +165,7 @@
               (list (ptx-ins "st.global.v4.u32 [%rd12], {%r90, %r91, %r92, %r93}"))))))
 
   ;; Emits V-element fused dW_out + ReLU backward + db_last lane updates for f32 (overwrites %f16.. with dZ).
+  ;; @opt-hot
   (def- emit-out-bwd-lanes ((k i64) (v i64)) -> (list str)
     (if (fx>= k v) nil
       (let ((fh (ptx-rg "f" (fx+ 16 k))) (fw (ptx-rg "f" (fx+ 24 k)))
@@ -266,6 +265,7 @@
       (list (if (fx< gx 1) 1 gx) (if (fx< gy 1) 1 gy) 1)))
 
   ;; Emits 8 FMAs f[j] += %f40 * f[16+j] for j in [0, 8).
+  ;; @opt-hot
   (def- emit-smallk-fmas ((j i64)) -> (list str)
     (if (fx>= j 8) nil
       (cons (ptx-ins (cat "fma.rn.f32 " (ptx-rg "f" j) ", %f40, " (ptx-rg "f" (fx+ 16 j)) ", " (ptx-rg "f" j)))
@@ -277,6 +277,7 @@
             (emit-smallk-relus (fx+ j 1)))))
 
   ;; Emits scalar predicated writeback for columns c_base + j (j in [0, 8)) when col < N.
+  ;; @opt-hot
   (def- emit-smallk-scalar-wb ((dt sym) (j i64)) -> (list str)
     (if (fx>= j 8) nil
       (let ((lbl (cat "L_SK_SWB_" (str j))))
