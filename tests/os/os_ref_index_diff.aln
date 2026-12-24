@@ -4,7 +4,7 @@
 ;;; baseline in git), compiles a single native -O2 lockstep binary against the candidate lib tree,
 ;;; and verifies 0 diffs across targeted edge-case scenarios plus 100,000 randomized operations, checking the
 ;;; candidate's held-frame index against a rebuild after every transition.
-;;; Default base 12edc5a6a is the pre-index kernel; candidate defaults to the current lib tree. The baseline trap
+;;; Default base 38fa6de60 is the pre-index kernel; candidate defaults to the current lib tree. The baseline trap
 ;;; runs inside `os_ref_w16_spec`, which adds the later frame rules (tombstoned hand-offs, foreign handle
 ;;; non-disclosure, per-domain frame quota, per-sender reservation cap) by plain scans of the authoritative
 ;;; tables, and a dedicated lockstep probe exercises each of those rules on indexed and unindexed candidates.
@@ -479,7 +479,7 @@
 
 ;; CLI entrypoint.
 (def xa-cli-main () -> i64 (!fs-ro !fs !exec !io !try)
-  (let* ((defaults (map "base_rev" "12edc5a6a" "base_lib" "" "cand_lib" "lib"
+  (let* ((defaults (map "base_rev" "38fa6de60" "base_lib" "" "cand_lib" "lib"
                         "ops" 100000 "seed" 20261206 "work" "" "keep" nil))
          (opts (parse-args (cdr (sys-argv)) defaults))
          (work (get opts "work")))
