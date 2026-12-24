@@ -16,7 +16,10 @@
 (import ml.runtime :as rt)
 (import ml.runtime_build :as rb)
 (import ml_cpu_test_helpers :only (assert-true))
-(import ml_cpu_pure_helpers :only (pos-vals trap-wrapper-src))
+(import ml_cpu_pure_helpers :only (pos-vals trap-wrapper-with-include))
+
+;; Include the runtime in the trapping daemon built by this harness.
+(def- trap-wrapper-src () -> str (trap-wrapper-with-include "#include \"alien_ml_rt.c\""))
 
 ;; Returns the payload of an (ok . val) result, raising otherwise.
 (def- assert-ok ((name str) (res any)) -> any
