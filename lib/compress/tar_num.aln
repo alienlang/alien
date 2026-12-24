@@ -1,0 +1,253 @@
+;;; lib/compress/tar_num.aln -- Pure TAR octal, GNU base-256, and PAX decimal numeric parsers.
+;;; Internal helper module for lib/compress/archive.aln (100% pure, --caps none --strict-types).
+
+(module compress.tar_num
+  (export octal-word7 tar-parse-octal-strict parse-tar-num tar-parse-dec parse-pax-mtime
+          dec-digits pax-rec-len pax-push-record!
+          sum-i8-loop tar-find-split tar-ustar-split ascii-fallback-loop
+          tar-keys-push tar-ht-place tar-keys->pmap tar-secret-seed)
+
+  (import result :as res)
+
+  ;; Decimal digit count of positive integer v (used for zero-alloc PAX record sizing).
+  (def dec-digits ((v i64)) -> i64
+    (cond ((fx< v 10) 1) ((fx< v 100) 2) ((fx< v 1000) 3) ((fx< v 10000) 4)
+          ((fx< v 100000) 5) (t (len (str v)))))
+
+  ;; Fixed-point length calculation for a PAX record "<len> <key>=<val>\n" without allocating strings.
+  (def- pax-len-fix ((blen i64) (d i64)) -> i64
+    (let* ((tot (fx+ blen d))
+           (d2 (dec-digits tot)))
+      (if (fx= d2 d) tot (pax-len-fix blen d2))))
+
+  ;; Exact byte length of one PAX record "<len> <key>=<val>\n" without allocating strings.
+  (def pax-rec-len ((klen i64) (vlen i64)) -> i64
+    (let ((blen (fx+ (fx+ klen vlen) 3)))
+      (pax-len-fix blen (dec-digits (fx+ blen 1)))))
+
+  ;; Appends one POSIX.1-2001 PAX extended header record "<len> <key>=<val>\n" directly onto sb (zero temp strings).
+  (def pax-push-record! ((sb !strbuf) (key str) (val str)) -> !strbuf
+    (let* ((blen (fx+ (fx+ (len key) (len val)) 3))
+           (tot (pax-len-fix blen (dec-digits (fx+ blen 1))))
+           ((s1 !strbuf) (strbuf-push-byte! (strbuf-push-i64! sb tot) 32))
+           ((s2 !strbuf) (strbuf-push-byte! (strbuf-push-str! s1 key) 61)))
+      (strbuf-push-byte! (strbuf-push-str! s2 val) 10)))
+
+  ;; Verifies that trailing bytes s[i .. end) after an octal number contain only NUL or space.
+  (def- tar-octal-tail-ok? ((s str) (i i64) (end i64)) -> bool
+    (if (fx>= i end)
+      t
+      (let ((b (byte s i)))
+        (if (or (fx= b 0) (fx= b 32)) (tar-octal-tail-ok? s (fx+ i 1) end) nil))))
+
+  ;; Parses octal digits starting at i inside s[start .. end) with overflow protection.
+  (def- tar-octal-digits ((s str) (i i64) (end i64) (acc i64) (digits i64)) -> (res/Result i64 str)
+    (if (fx>= i end)
+      (if (fx= digits 0) (res/Err "archive: tar empty octal field") (res/Ok acc))
+      (let ((b (byte s i)))
+        (cond
+          ((and (fx>= b 48) (fx<= b 55))
+           (if (fx> acc 144115188075855871)
+             (res/Err "archive: tar octal field overflow")
+             (tar-octal-digits s (fx+ i 1) end (fx+ (fxshl acc 3) (fx- b 48)) (fx+ digits 1))))
+          ((or (fx= b 0) (fx= b 32))
+           (if (tar-octal-tail-ok? s (fx+ i 1) end)
+             (res/Ok acc)
+             (res/Err "archive: tar trailing garbage in octal field")))
+          (t (res/Err "archive: tar invalid octal digit"))))))
+
+  ;; Collapse seven low three-bit digits, in wire order, into one 21-bit value.
+  (def octal-word7 ((w i64)) -> i64
+    (let* ((x (fxand w 1978051601041159))
+           (a (fxor (fxand x 7) (fxand (fxshr x 5) 56)))
+           (b (fxor (fxand (fxshr x 16) 7) (fxand (fxshr x 21) 56)))
+           (c (fxor (fxand (fxshr x 32) 7) (fxand (fxshr x 37) 56))))
+      (fxor (fxor (fxshl (fxor (fxshl (fxand a 7) 3) (fxshr a 3)) 15)
+                  (fxshl (fxor (fxshl (fxand b 7) 3) (fxshr b 3)) 9))
+            (fxor (fxshl (fxor (fxshl (fxand c 7) 3) (fxshr c 3)) 3) (fxshr x 48)))))
+
+  ;; Accept a 7-digit or 11-digit SWAR octal prefix directly when every lane is ASCII '0'..'7'.
+  (def- tar-octal-start ((s str) (i i64) (end i64)) -> (res/Result i64 str)
+    (let ((w (if (fx<= (fx+ i 7) end) (bytes-u56-at s i) 0)))
+      (if (fx= (fxand w 70079542436886776) 13563782407139376)
+        (let ((v7 (octal-word7 w)) (i7 (fx+ i 7)))
+          (cond
+            ((and (fx= (fx+ i7 1) end) (let ((b (byte s i7))) (or (fx= b 0) (fx= b 32)))) (res/Ok v7))
+            ((fx<= (fx+ i7 4) end)
+             (let ((w4 (bytes-u32-at s i7)))
+               (if (fx= (fxand w4 4177066232) 808464432)
+                 (let* ((d4 (fxor (fxshl (fxand w4 7) 9)
+                                  (fxor (fxshl (fxand (fxshr w4 8) 7) 6)
+                                        (fxor (fxshl (fxand (fxshr w4 16) 7) 3) (fxand (fxshr w4 24) 7)))))
+                        (v11 (fxor (fxshl v7 12) d4))
+                        (i11 (fx+ i7 4)))
+                   (if (and (fx= (fx+ i11 1) end) (let ((b (byte s i11))) (or (fx= b 0) (fx= b 32))))
+                     (res/Ok v11)
+                     (tar-octal-digits s i11 end v11 11)))
+                 (tar-octal-digits s i7 end v7 7))))
+            (t (tar-octal-digits s i7 end v7 7))))
+        (tar-octal-digits s i end 0 0))))
+
+  ;; Skips leading spaces in a TAR octal field before parsing digits.
+  (def- tar-octal-skip ((s str) (i i64) (end i64) (allow-empty bool)) -> (res/Result i64 str)
+    (if (fx>= i end)
+      (if allow-empty (res/Ok 0) (res/Err "archive: tar empty octal field"))
+      (let ((b (byte s i)))
+        (cond
+          ((fx= b 32) (tar-octal-skip s (fx+ i 1) end allow-empty))
+          ((fx= b 0)
+           (if (and allow-empty (tar-octal-tail-ok? s (fx+ i 1) end))
+             (res/Ok 0)
+             (res/Err "archive: tar invalid octal field")))
+          (t (tar-octal-start s i end))))))
+
+  ;; Parses a strict non-empty TAR octal field (used for fallback header checksum verification).
+  (def tar-parse-octal-strict ((s str) (i i64) (end i64)) -> (res/Result i64 str)
+    (tar-octal-skip s i end nil))
+
+  ;; Accumulates unsigned base-256 bytes s[i .. end) into acc (caller ensured high bytes fit in 56 bits).
+  (def- tar-b256-pos ((s str) (i i64) (end i64) (acc i64)) -> i64
+    (if (fx>= i end) acc (tar-b256-pos s (fx+ i 1) end (fxor (fxshl acc 8) (byte s i)))))
+
+  ;; Verifies high bytes s[i .. end) equal expected fill byte (0x00 for positive, 0xFF for negative base-256).
+  (def- tar-b256-fill? ((s str) (i i64) (end i64) (want i64)) -> bool
+    (cond
+      ((fx>= i end) t)
+      ((fx= (byte s i) want) (tar-b256-fill? s (fx+ i 1) end want))
+      (t nil)))
+
+  ;; Parses a TAR numeric field (standard octal or GNU/star base-256) in s[start .. end).
+  (def parse-tar-num ((s str) (start i64) (end i64) (allow-empty bool) (allow-neg bool)) -> (res/Result i64 str)
+    (let ((b0 (byte s start))
+          (w (fx- end start)))
+      (cond
+        ((fx= b0 128)
+         (let ((hi-end (if (fx> w 7) (fx- end 7) (fx+ start 1))))
+           (if (tar-b256-fill? s (fx+ start 1) hi-end 0)
+             (res/Ok (tar-b256-pos s hi-end end 0))
+             (res/Err "archive: tar base-256 overflow"))))
+        ((fx= b0 255)
+         (if (not allow-neg)
+           (res/Err "archive: tar negative numeric field")
+           (let ((hi-end (if (fx> w 7) (fx- end 7) (fx+ start 1))))
+             (if (and (tar-b256-fill? s (fx+ start 1) hi-end 255) (fx>= (byte s hi-end) 128))
+               (res/Ok (fx- (tar-b256-pos s hi-end end 0) (fxshl 1 (fx* 8 (fx- end hi-end)))))
+               (res/Err "archive: tar base-256 underflow")))))
+        ((fx>= b0 128) (res/Err "archive: tar invalid base-256 field"))
+        (t (tar-octal-skip s start end allow-empty)))))
+
+  ;; Parses a strict non-negative 61-bit decimal integer in s[i .. end) with exact overflow guard.
+  (def- parse-dec-nonneg ((s str) (i i64) (end i64) (acc i64) (digits i64)) -> (res/Result i64 str)
+    (if (fx>= i end)
+      (if (fx= digits 0) (res/Err "archive: invalid decimal integer") (res/Ok acc))
+      (let ((b (byte s i)))
+        (if (and (fx>= b 48) (fx<= b 57))
+          (let ((d (fx- b 48)))
+            (if (or (fx> acc 115292150460684697)
+                    (and (fx= acc 115292150460684697) (fx> d 5)))
+              (res/Err "archive: decimal integer overflow")
+              (parse-dec-nonneg s (fx+ i 1) end (fx+ (fx* acc 10) d) (fx+ digits 1))))
+          (res/Err "archive: invalid decimal digit")))))
+
+  ;; Non-recursive entry point for parsing a strict non-negative decimal integer in s[i .. end).
+  (def tar-parse-dec ((s str) (i i64) (end i64)) -> (res/Result i64 str)
+    (parse-dec-nonneg s i end 0 0))
+
+  ;; Parses a strict negative 61-bit decimal magnitude in s[i .. end) down to -2^60 (-1152921504606846976).
+  (def- parse-dec-neg ((s str) (i i64) (end i64) (acc i64) (digits i64)) -> (res/Result i64 str)
+    (if (fx>= i end)
+      (if (fx= digits 0) (res/Err "archive: invalid decimal integer") (res/Ok acc))
+      (let ((b (byte s i)))
+        (if (and (fx>= b 48) (fx<= b 57))
+          (let ((d (fx- b 48)))
+            (if (or (fx< acc -115292150460684697)
+                    (and (fx= acc -115292150460684697) (fx> d 6)))
+              (res/Err "archive: decimal integer overflow")
+              (parse-dec-neg s (fx+ i 1) end (fx- (fx* acc 10) d) (fx+ digits 1))))
+          (res/Err "archive: invalid decimal digit")))))
+
+  ;; Verifies fractional digits after '.' in a PAX mtime value are all ASCII digits '0'..'9'.
+  (def- all-dec-digits? ((s str) (i i64) (end i64)) -> bool
+    (if (fx>= i end)
+      t
+      (let ((b (byte s i)))
+        (if (and (fx>= b 48) (fx<= b 57)) (all-dec-digits? s (fx+ i 1) end) nil))))
+
+  ;; Parses a PAX mtime value (optional leading '-', integer seconds, optional '.fractional' digits).
+  (def parse-pax-mtime ((s str)) -> (res/Result i64 str)
+    (let ((n (len s)))
+      (if (fx= n 0)
+        (res/Err "archive: tar empty PAX mtime")
+        (let* ((neg (fx= (byte s 0) 45))
+               (start (if neg 1 0))
+               (dot (if (fx>= start n) -1 (bytes-find-byte-in s start n 46)))
+               (int-end (if (fx< dot 0) n dot)))
+          (cond
+            ((and (fx>= dot 0) (or (fx>= (fx+ dot 1) n) (not (all-dec-digits? s (fx+ dot 1) n))))
+             (res/Err "archive: tar invalid PAX mtime fraction"))
+            (neg (parse-dec-neg s start int-end 0 0))
+            (t (parse-dec-nonneg s start int-end 0 0)))))))
+
+  ;; Sums signed bytes s[i .. n) into acc (fallback for historical signed TAR header checksums).
+  (def sum-i8-loop ((s str) (i i64) (n i64) (acc i64)) -> i64
+    (if (fx>= i n)
+      acc
+      (let ((b (byte s i)))
+        (sum-i8-loop s (fx+ i 1) n (fx+ acc (if (fx>= b 128) (fx- b 256) b))))))
+
+  ;; Searches for a '/' split index k in wire-path so prefix = [0..k) (1..155 B) and name = [k+1..n) (1..100 B).
+  (def tar-find-split ((p str) (k i64) (lo i64)) -> i64
+    (cond
+      ((fx< k lo) -1)
+      ((fx= (byte p k) 47) k)
+      (t (tar-find-split p (fx- k 1) lo))))
+
+  ;; Splits an ASCII path of length 101..255 into (prefix . name) for USTAR headers, or returns nil when PAX is needed.
+  (def tar-ustar-split ((wire-path str)) -> (? (pair str str))
+    (let* ((n (len wire-path))
+           (hi (if (fx< 155 (fx- n 2)) 155 (fx- n 2)))
+           (lo (if (fx> 1 (fx- n 101)) 1 (fx- n 101)))
+           (k (tar-find-split wire-path hi lo)))
+      (if (fx< k 0)
+        nil
+        (cons (sub wire-path 0 k) (sub wire-path (fx+ k 1) n)))))
+
+  ;; Converts wire-path into a safe <= 100 B ASCII-only fallback string for the USTAR header under a PAX header.
+  (def ascii-fallback-loop ((s str) (i i64) (lim i64) (sb !strbuf)) -> str
+    (if (fx>= i lim)
+      (strbuf-to-str sb)
+      (let ((b (byte s i)))
+        (ascii-fallback-loop s (fx+ i 1) lim (strbuf-push-byte! sb (if (and (fx>= b 32) (fx< b 127)) b 95))))))
+
+  ;; Copies src[0..cnt) into dst[0..cnt) when growing the flat path-key table for open-addressing duplicate checks.
+  (def- tar-keys-copy ((src (&vec str)) (dst (!vec str)) (i i64) (cnt i64)) -> (!vec str)
+    (if (fx>= i cnt) dst (tar-keys-copy src (vec-set dst i (at src i)) (fx+ i 1) cnt)))
+
+  ;; Appends canon at keys[cnt], growing the flat path-key vector geometrically when full (keeps tar-decode-loop lean).
+  (def tar-keys-push ((keys (!vec str)) (cnt i64) (canon str)) -> (!vec str)
+    (let ((klen (len keys)))
+      (if (fx< cnt klen) (vec-set keys cnt canon)
+        (vec-set (tar-keys-copy keys (vec-make (if (fx< klen 16) 16 (fxshl klen 1)) "") 0 cnt) cnt canon))))
+
+  ;; Inserts a pre-tagged entry into an open-addressing i64 table during resize (O(1) Wasm32 stack).
+  (def tar-ht-place ((dst !i64-vec) (tag i64) (slot i64) (mask i64)) -> !i64-vec
+    (if (fx= (i64-vec-ref dst (fx+ 3 slot)) 0)
+      (i64-vec-set dst (fx+ 3 slot) tag)
+      (tar-ht-place dst tag (fxand (fx+ slot 1) mask) mask)))
+
+  ;; Copies keys[i..cnt) into a getrandom-salted persistent map when switching in-place from open addressing on fallback.
+  (def tar-keys->pmap ((keys (&vec str)) (i i64) (cnt i64) (m (map str bool))) -> (map str bool)
+    (if (fx>= i cnt) m (tar-keys->pmap keys (fx+ i 1) cnt (put m (at keys i) t))))
+
+  ;; Inserts keys 0..7 into a fresh salted map so its traversal order yields a target-dependent permutation seed on re-salt.
+  ;; Traversal order varies per native process (OS getrandom) and is deterministic on WASI.
+  (def- tar-seed-map ((i i64) (m (map i64 i64))) -> (map i64 i64)
+    (if (fx>= i 8) m (tar-seed-map (fx+ i 1) (put m i i))))
+
+  ;; Mixing callback folding 8-key HAMT traversal order into a 52-bit odd re-salt seed.
+  (def- tar-seed-step ((acc i64) (k i64) (_v i64)) -> i64
+    (fxand (fx* (fxxor acc (fx+ k 1)) 861740826845236827) 4503599627370495))
+
+  ;; Derives an odd target-dependent permutation seed from 8-key HAMT traversal order (varies per native process; fixed on WASI).
+  (def tar-secret-seed ((init i64)) -> i64
+    (fxor (map-fold tar-seed-step init (tar-seed-map 0 (make-map))) 1)))

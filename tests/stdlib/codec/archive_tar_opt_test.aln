@@ -1,0 +1,737 @@
+;;; tests/stdlib/codec/archive_tar_opt_test.aln -- Regression and mutant-kill suite for pure-stdlib TAR fast paths.
+(import codec_test_helpers :as th)
+(import compress.archive :as arc)
+(import compress.tar_num :as tn)
+(import internal_util :only (u64->fx))
+(import result :as res)
+
+;; Unwraps a Result str or raises on Err.
+(def- unwrap-str ((r (res/Result str str))) -> str
+  (match r ((res/Ok s) s) ((res/Err e) (error e))))
+
+;; Repeats string s k times.
+(def- rep ((s str) (k i64)) -> str
+  (if (fx<= k 0) ""
+    (let (((sb !strbuf) (strbuf-new (fx* (len s) k))))
+      (rep-loop s k sb))))
+
+;; Tail loop for rep.
+(def- rep-loop ((s str) (k i64) (sb !strbuf)) -> str
+  (if (fx<= k 0) (strbuf-to-str sb) (rep-loop s (fx- k 1) (strbuf-push-str! sb s))))
+
+;; Returns n zero bytes.
+(def- zeros ((n i64)) -> str (rep (bytes-byte 0) n))
+
+;; Formats non-negative v into w zero-padded octal ASCII digits.
+(def- oct-str ((v i64) (w i64) (acc (list str))) -> str
+  (if (fx<= w 0) (bytes-concat acc)
+    (oct-str (fxshr v 3) (fx- w 1) (cons (bytes-byte (fx+ 48 (fxand v 7))) acc))))
+
+;; Unsigned byte sum over s[i..end).
+(def- sum-u8 ((s str) (i i64) (end i64) (acc i64)) -> i64
+  (if (fx>= i end) acc (sum-u8 s (fx+ i 1) end (fx+ acc (byte s i)))))
+
+;; Sums bytes of s[i..end) whose offset satisfies (i & 7) >= 4 (high 32-bit lane of sum-u8-512).
+(def- sum-u8-hi-lane ((s str) (i i64) (end i64) (acc i64)) -> i64
+  (if (fx>= i end) acc
+    (sum-u8-hi-lane s (fx+ i 1) end (if (fx>= (fxand i 7) 4) (fx+ acc (byte s i)) acc))))
+
+;; Replaces slice [off .. off + (len sub-s)) of s with sub-s.
+(def- patch-str ((s str) (off i64) (sub-s str)) -> str
+  (cat (sub s 0 off) sub-s (sub s (fx+ off (len sub-s)) (len s))))
+
+;; Builds a 512-byte USTAR header with explicit name, size, typeflag, and valid 6-digit+NUL+space checksum.
+(def- raw-tar-hdr ((name str) (size i64) (tf i64)) -> str
+  (let* ((nul (bytes-byte 0))
+         (n-pad (cat (sub name 0 (if (fx< (len name) 100) (len name) 100))
+                     (zeros (fx- 100 (if (fx< (len name) 100) (len name) 100)))))
+         (h0 (cat n-pad "0000644" nul "0000000" nul "0000000" nul (oct-str size 11 nil) nul
+                  "00000000000" nul "        " (bytes-byte tf) (zeros 100)
+                  "ustar" nul "00" (zeros 64) "0000000" nul "0000000" nul (zeros 167)))
+         (cs (sum-u8 h0 0 512 0)))
+    (patch-str h0 148 (cat (oct-str cs 6 nil) nul " "))))
+
+;; Recomputes and writes a valid 6-digit+NUL+space checksum onto a 512-byte header.
+(def- recompute-cs ((h str)) -> str
+  (let* ((h0 (patch-str h 148 "        "))
+         (cs (sum-u8 h0 0 512 0)))
+    (patch-str h0 148 (cat (oct-str cs 6 nil) (bytes-byte 0) " "))))
+
+;; Asserts a tar-unpack Result is Err containing needle.
+(def- ck-err ((label str) (needle str) (r (res/Result (list arc/ArchiveEntry) str)) (tl th/Tally)) -> th/Tally
+  (match r
+    ((res/Ok _) (th/ck (cat label " (unexpected Ok)") nil tl))
+    ((res/Err m) (th/ck (cat label " (got: " m ")") (fx>= (string-find m needle 0) 0) tl))))
+
+;; Asserts a tar-unpack Result is Ok with a single file matching want-path and want-data.
+(def- ck-ok1 ((label str) (want-path str) (want-data str) (r (res/Result (list arc/ArchiveEntry) str)) (tl th/Tally)) -> th/Tally
+  (match r
+    ((res/Err m) (th/ck (cat label " (unexpected Err: " m ")") nil tl))
+    ((res/Ok xs)
+     (th/ck label (and (fx= (length xs) 1) (equal (arc/archiveentry-path (car xs)) want-path)
+                       (equal (arc/archiveentry-data (car xs)) want-data))
+       tl))))
+
+;; Verifies tar-pack + tar-unpack roundtrips a single regular file at every filename length from lo to hi inclusive.
+(def- check-name-len-sweep ((lo i64) (hi i64)) -> bool
+  (if (fx> lo hi) t
+    (let* ((nm (sub "a1b2c3d4e5f6g7h8i9j0k1l2m3n4o5p6q7r8s9t0u1v2w3x4y5z6A7B8C9D0E1F2G3H4I5J6K7L8M9N0O1P2Q3R4S5T6U7V8W9X0" 0 lo))
+           (es (list (arc/archive-file nm "ok"))))
+      (match (arc/tar-pack es)
+        ((res/Err _) nil)
+        ((res/Ok raw)
+         (match (arc/tar-unpack raw)
+           ((res/Ok out)
+            (if (and (fx= (length out) 1) (equal (arc/archiveentry-path (car out)) nm)
+                     (equal (arc/archiveentry-data (car out)) "ok"))
+              (check-name-len-sweep (fx+ lo 1) hi) nil))
+           ((res/Err _) nil)))))))
+
+;; Builds a PAX 'x' header + regular USTAR header carrying path p (forces slow-path tar-hash-str on unpack).
+(def- mk-pax-path-entry ((p str)) -> str
+  (let* ((rec-body (cat " path=" p "\n"))
+         (b (len rec-body))
+         (d (cond ((fx< (fx+ b 2) 10) 1) ((fx< (fx+ b 3) 100) 2) (t 3)))
+         (rec (cat (str (fx+ b d)) rec-body))
+         (rlen (len rec))
+         (rpad (let ((r (fxand rlen 511))) (if (fx= r 0) 0 (fx- 512 r)))))
+    (cat (raw-tar-hdr "PaxHeader/p" rlen 120) rec (zeros rpad) (raw-tar-hdr "fallback_p" 0 48))))
+
+;; Verifies duplicate detection across fast-path tar-scan-fast-name and slow-path tar-hash-str for every length in ls.
+(def- check-fast-slow-hash-eq ((ls (list i64))) -> bool
+  (if (null ls) t
+    (let* ((n (car ls))
+           (nm (sub "p0q1r2s3t4u5v6w7x8y9z0a1b2c3d4e5f6g7h8i9j0k1l2m3n4o5p6q7r8s9t0u1v2w3x4y5z6A7B8C9D0E1F2G3H4I5J6K7L8M9" 0 n))
+           (raw (cat (raw-tar-hdr nm 0 48) (mk-pax-path-entry nm) (zeros 1024))))
+      (match (arc/tar-unpack raw)
+        ((res/Err m) (if (fx>= (string-find m "duplicate path" 0) 0) (check-fast-slow-hash-eq (cdr ls)) nil))
+        ((res/Ok _) nil)))))
+
+;; Mirrors archive.aln 52-bit golden-ratio hash mix to build bucket-collision and post-rehash test archives.
+(def- test-hash-mix ((h i64) (w int)) -> i64
+  (let ((x (u64* (u64+ (u64 h) w) (u64 11400714819323198485))))
+    (u64->fx (u64-and (u64-xor x (u64-shr x 31)) 4503599627370495))))
+
+;; Mirrors archive.aln tar-hash-small for < 8-byte names.
+(def- test-hash-small ((s str) (i i64) (acc i64)) -> i64
+  (if (fx< i 0) acc (test-hash-small s (fx- i 1) (fxor (fxshl acc 8) (byte s i)))))
+
+;; Mirrors archive.aln tar-hash-str for short names (1..7 B).
+(def- test-hash-short ((s str) (seed i64)) -> i64
+  (let ((n (len s)))
+    (test-hash-mix (test-hash-mix seed (u64 (test-hash-small s (fx- n 1) 0))) (u64 n))))
+
+;; Finds need distinct short keys "<pfx><i>" colliding in bucket bkt mod (mask+1) under tar-hash-mix.
+(def- mk-bucket-hdrs ((pfx str) (i i64) (need i64) (seed i64) (mask i64) (bkt i64) (acc (list str))) -> (list str)
+  (if (fx<= need 0) (reverse acc)
+    (let ((nm (cat pfx (str i))))
+      (if (and (fx< (len nm) 8) (fx= (fxand (test-hash-short nm seed) mask) bkt))
+        (mk-bucket-hdrs pfx (fx+ i 1) (fx- need 1) seed mask bkt (cons (raw-tar-hdr nm 0 48) acc))
+        (mk-bucket-hdrs pfx (fx+ i 1) need seed mask bkt acc)))))
+
+;; Computes the exact initial archive seed used by tar-unpack-opts for anchor header h0 and total byte size n.
+(def- archive-init-seed ((h0 str) (n i64)) -> i64
+  (fxand (test-hash-mix (test-hash-mix (test-hash-mix (fxand n 2147483647) (bytes-u64-at h0 0))
+                                       (bytes-u64-at h0 124))
+                        (bytes-u64-at h0 148))
+         4503599627370494))
+
+;; Sums total byte length across a list of raw TAR block strings.
+(def- sum-str-lens ((xs (list str)) (acc i64)) -> i64
+  (if (null xs) acc (sum-str-lens (cdr xs) (fx+ acc (len (car xs))))))
+
+;; Builds a valid archive with optional pre/post blocks triggering 1st re-salt -> 2nd fallback (src[2] odd) -> "boom.txt".
+(def- mk-rehash-fallback-ex ((pre (list str)) (extra (list str))) -> str
+  (let* ((h0 (raw-tar-hdr "z0.txt" 0 48))
+         (first-hdr (if (null pre) h0 (car pre)))
+         (tot-n (fx+ (fx+ (sum-str-lens pre 0) (fx* 68 512)) (fx+ (sum-str-lens extra 0) 1024)))
+         (seed1 (archive-init-seed first-hdr tot-n))
+         (b1 (fxand (fx+ (test-hash-short "z0.txt" seed1) 64) 127))
+         (c1 (mk-bucket-hdrs "a" 0 33 seed1 127 b1 nil))
+         (sec (tn/tar-secret-seed (fxor seed1 33)))
+         (c2 (mk-bucket-hdrs "b" 0 33 sec 511 0 nil))
+         (h-boom (raw-tar-hdr "boom.txt" 0 48)))
+    (bytes-concat (append pre (cons h0 (append c1 (append c2 (cons h-boom (append extra (list (zeros 1024)))))))))))
+
+;; Builds a valid archive triggering 1st re-salt -> 2nd fallback (src[2] odd) -> plain USTAR tf=48 "boom.txt" (+ optional extra hdr).
+(def- mk-rehash-fallback-tar ((extra (list str))) -> str
+  (mk-rehash-fallback-ex nil extra))
+
+;; Records a passing check when a str Result fails with a message containing needle.
+(def- ck-err-str ((label str) (needle str) (r (res/Result str str)) (tl th/Tally)) -> th/Tally
+  (th/ck label (match r ((res/Err m) (fx>= (string-find m needle 0) 0)) ((res/Ok _) nil)) tl))
+
+;; Builds n distinct empty USTAR file headers "p<i>".
+(def- mk-empty-hdrs ((i i64) (n i64) (acc (list str))) -> (list str)
+  (if (fx>= i n) (reverse acc)
+    (mk-empty-hdrs (fx+ i 1) n (cons (raw-tar-hdr (cat "p" (str i)) 0 48) acc))))
+
+;; Builds n distinct 290-byte PAX ArchiveEntry files with prefix pfx for long-key rehash verification.
+(def- mk-long-pax-files ((i i64) (n i64) (pfx str) (acc (list arc/ArchiveEntry))) -> (list arc/ArchiveEntry)
+  (if (fx>= i n) (reverse acc)
+    (mk-long-pax-files (fx+ i 1) n pfx
+      (cons (arc/archive-file (cat pfx "f" (if (fx< i 10) "0" "") (str i) ".dat") "v") acc))))
+
+;; Builds n distinct clean ASCII directories with custom modes and mtimes for tar-measure/tar-decode-slow dir fast paths.
+(def- mk-dir-entries ((i i64) (n i64) (acc (list arc/ArchiveEntry))) -> (list arc/ArchiveEntry)
+  (if (fx>= i n) (reverse acc)
+    (mk-dir-entries (fx+ i 1) n
+      (cons (arc/archive-dir-meta (cat "d" (str i) "/sub") (fxor 448 (fxand i 63)) (fx+ 1700000000 i)) acc))))
+
+;; Verifies single-byte corruption at each 32-byte chunk offset (0, 32, ..., 480) is caught by 2-lane sum-u8-512.
+(def- check-sum512-chunks ((hdr str) (off i64)) -> bool
+  (cond
+    ((fx>= off 512) t)
+    ((and (fx>= off 128) (fx< off 160)) (check-sum512-chunks hdr (fx+ off 32)))
+    (t
+     (let ((bad (patch-str hdr off (bytes-byte (fxxor (byte hdr off) 1)))))
+       (match (arc/tar-unpack (cat bad (zeros 1024)))
+         ((res/Err m) (if (fx>= (string-find m "checksum" 0) 0) (check-sum512-chunks hdr (fx+ off 32)) nil))
+         ((res/Ok _) nil))))))
+
+;; Pins sum-u8-name32 (1..34, 94..100), tar-scan-fast-name == tar-hash-str parity, rehashes, long-key rehash, and fallback.
+(def- t-swar-hash-and-rehash ((tl th/Tally)) -> th/Tally
+  (let* ((fh0 (raw-tar-hdr "z0.txt" 0 48))
+         (fseed-ok (archive-init-seed fh0 (fx+ (fx* 131 512) 1024)))
+         (bkt-ok (bytes-concat (cons fh0 (append (mk-bucket-hdrs "k" 0 130 fseed-ok 511 0 nil) (list (zeros 1024))))))
+         (fseed-bad (archive-init-seed fh0 (fx+ (fx* 132 512) 1024)))
+         (bkt-dup (bytes-concat (cons fh0 (append (mk-bucket-hdrs "k" 0 130 fseed-bad 511 0 nil) (list fh0 (zeros 1024))))))
+         (fseed-33 (archive-init-seed fh0 (fx+ (fx* 33 512) 1024)))
+         (bkt-dup-31 (bytes-concat (cons fh0 (append (mk-bucket-hdrs "k" 0 31 fseed-33 127 0 nil) (list fh0 (zeros 1024))))))
+         (rh0 (raw-tar-hdr "r0.txt" 0 48))
+         (rh-seed (archive-init-seed rh0 (fx+ (fx* 515 512) 1024)))
+         (coll2 (mk-bucket-hdrs "k" 0 2 rh-seed 2047 0 nil))
+         (probe-step-raw (bytes-concat (cons rh0 (append coll2 (append (mk-empty-hdrs 0 511 nil) (list (car (cdr coll2)) (zeros 1024)))))))
+         (rh-es (list (arc/archive-file "a" "1") (arc/archive-file "abcdefg" "2") (arc/archive-file "abcdefgh" "3")
+                      (arc/archive-file "dir/file_12345678" "6") (arc/archive-file "x1" "") (arc/archive-file "x2" "")
+                      (arc/archive-file "x3" "") (arc/archive-file "x4" "") (arc/archive-file "x5" "") (arc/archive-file "x6" "")
+                      (arc/archive-file "x7" "") (arc/archive-file "x8" "") (arc/archive-file "x9" "") (arc/archive-file "x10" "")
+                      (arc/archive-file "x11" "") (arc/archive-file "x12" "") (arc/archive-file "x13" "") (arc/archive-file "x14" "")))
+         (rh-dup-s (unwrap-str (arc/tar-pack (append rh-es (list (arc/archive-file "abcdefg" "d"))))))
+         (rh-dup-8 (unwrap-str (arc/tar-pack (append rh-es (list (arc/archive-file "abcdefgh" "d"))))))
+         (rh-dup-l (unwrap-str (arc/tar-pack (append rh-es (list (arc/archive-file "dir/file_12345678" "d"))))))
+         (lp-pfx (rep "longseg/" 35))
+         (lp290 (cat lp-pfx "target.dat"))
+         (lp-es (mk-long-pax-files 0 24 lp-pfx nil))
+         (lp-ok (unwrap-str (arc/tar-pack lp-es)))
+         (lp-rehash-dup (unwrap-str (arc/tar-pack (append lp-es (list (arc/archive-file (cat lp-pfx "f00.dat") "d"))))))
+         (dirs-raw (unwrap-str (arc/tar-pack (mk-dir-entries 0 20 nil))))
+         ;; Deterministic 1st-rehash -> 2nd-fallback (src[2] odd) -> plain USTAR tf=48 "boom.txt" + dup checks.
+         (fb2-ok (mk-rehash-fallback-tar nil))
+         (fb2-dup-post (mk-rehash-fallback-tar (list (raw-tar-hdr "boom.txt" 0 48))))
+         (fb2-dup-pre (mk-rehash-fallback-tar (list (raw-tar-hdr "z0.txt" 0 48)))))
+    (->> tl
+      (th/ck "opt: sum-u8-name32 + tar-push-file-hdr! roundtrips lengths 1..34" (check-name-len-sweep 1 34))
+      (th/ck "opt: tar-push-file-hdr! roundtrips boundary lengths 94..100" (check-name-len-sweep 94 100))
+      (th/ck "opt: tar-scan-fast-name == tar-hash-str parity across lengths 1..100"
+          (check-fast-slow-hash-eq (list 1 2 7 8 9 15 16 17 23 24 25 31 32 87 88 94 95 96 97 100)))
+      (th/ck "opt: 290B PAX path has exact length 290 and 24-entry rehash roundtrips"
+          (and (fx= (len lp290) 290)
+               (match (arc/tar-unpack lp-ok) ((res/Ok xs) (fx= (length xs) 24)) ((res/Err _) nil))))
+      (ck-err "opt: tar-hash-long (>=96B, 290B PAX) detects duplicate path cleanly" "duplicate path"
+              (arc/tar-unpack (unwrap-str (arc/tar-pack (list (arc/archive-file lp290 "1") (arc/archive-file lp290 "2"))))))
+      (ck-err "opt: tar-hash-long (>=96B) post-rehash detects duplicate after table growth" "duplicate path"
+              (arc/tar-unpack lp-rehash-dup))
+      (ck-err "opt: rehash preserves <8B duplicate detection" "duplicate path" (arc/tar-unpack rh-dup-s))
+      (ck-err "opt: rehash preserves 8B duplicate detection" "duplicate path" (arc/tar-unpack rh-dup-8))
+      (ck-err "opt: rehash preserves >8B duplicate detection" "duplicate path" (arc/tar-unpack rh-dup-l))
+      (th/ck "opt-hash-bucket: 131 bucket collisions succeed via tar-resalt-put"
+          (match (arc/tar-unpack bkt-ok) ((res/Ok xs) (fx= (length xs) 131)) ((res/Err _) nil)))
+      (ck-err "opt-hash-bucket: duplicate at end rejected after re-salt"
+              "duplicate path" (arc/tar-unpack bkt-dup))
+      (ck-err "opt-hash-bucket: duplicate at probe-cap boundary (32nd) rejected"
+              "duplicate path" (arc/tar-unpack bkt-dup-31))
+      (th/ck "opt-rehash-fallback: 1st rehash -> 2nd fallback -> plain USTAR tf=48 boom.txt succeeds"
+          (match (arc/tar-unpack fb2-ok)
+            ((res/Ok xs) (and (fx= (length xs) 68) (equal (arc/archiveentry-path (nth 67 xs)) "boom.txt")))
+            ((res/Err _) nil)))
+      (ck-err "opt-rehash-fallback: duplicate boom.txt after 2nd fallback rejected"
+              "duplicate path" (arc/tar-unpack fb2-dup-post))
+      (ck-err "opt-rehash-fallback: duplicate pre-fallback z0.txt after 2nd fallback rejected"
+              "duplicate path" (arc/tar-unpack fb2-dup-pre))
+      (ck-err "opt: post-rehash tar-ht-probe catches slot+1 colliding duplicate"
+              "duplicate path" (arc/tar-unpack probe-step-raw))
+      (th/ck "opt: clean ASCII dirs roundtrip with exact mode, mtime, and trimmed path"
+          (match (arc/tar-unpack dirs-raw)
+            ((res/Ok xs)
+             (and (fx= (length xs) 20)
+                  (let ((e0 (car xs)))
+                    (and (eq (arc/archiveentry-kind e0) 'dir)
+                         (equal (arc/archiveentry-path e0) "d0/sub")
+                         (fx= (arc/archiveentry-mode e0) 448)
+                         (fx= (arc/archiveentry-mtime e0) 1700000000)))))
+            ((res/Err _) nil)))
+      (ck-err-str "opt: dir with non-empty payload rejected during tar-pack" "empty"
+                  (arc/tar-pack (list (arc/make-archiveentry "bad/dir" 'dir "x" 493 0))))
+      (ck-err-str "opt: dir with path traversal rejected during tar-pack" "unsafe path"
+                  (arc/tar-pack (list (arc/archive-dir "a/../b"))))
+      (ck-err "opt: raw TAR dir with double trailing slash rejected during tar-unpack" "unsafe path"
+              (arc/tar-unpack (cat (raw-tar-hdr "bad//" 0 53) (zeros 1024)))))))
+
+;; Pins raw-TAR SWAR path invariants across <8B, 8B, and >=9B words: Zip-Slip (../, //, /.), trailing slash,
+;; drive prefixes, backslashes, control bytes, DEL (0x7F), and valid/invalid non-ASCII UTF-8 bytes.
+(def- t-swar-raw-tar-security ((tl th/Tally)) -> th/Tally
+  (let* ((z2 (zeros 1024))
+         (u8-ok (cat "abcdefgh/caf" (bytes-byte 195) (bytes-byte 169) ".txt"))
+         (u8-s-ok (cat "caf" (bytes-byte 195) (bytes-byte 169)))
+         (u8-bad-0 (cat (bytes-byte 255) "abcdefgh"))
+         (u8-bad-s (cat "abc" (bytes-byte 255) "d"))
+         (u8-bad-7 (cat "abcdefg" (bytes-byte 128) "xyz"))
+         (u8-bad-w0-16 (cat "ab" (bytes-byte 255) "cdefghijklmno"))
+         (u8-bad-w0-17 (cat "ab" (bytes-byte 128) "cdefghijklmnop"))
+         (u8-bad-e1-16 (cat "ab" (bytes-byte 225) "cdefghijklmno"))
+         (u8-bad-e1-s (cat "ab" (bytes-byte 225) "d"))
+         (u8-bad-8 (cat "abcdefgh" (bytes-byte 255) "xyz"))
+         (u8-bad-t (cat "abcdefghijk" (bytes-byte 128)))
+         (bs-w0 "abc\\defghij")
+         (bs-w0-17 "ab\\cdefghijklmnop")
+         (bs-w0-16 "ab\\cdefghijklmno")
+         (bs-w1 "abcdefgh\\ij")
+         (bs-t "abcdefghijk\\")
+         (ctl-w0 (cat "abc" (bytes-byte 31) "defghij"))
+         (ctl-w0-17 (cat "ab" (bytes-byte 31) "cdefghijklmnop"))
+         (ctl-w0-16 (cat "ab" (bytes-byte 1) "cdefghijklmno"))
+         (ctl-w1 (cat "abcdefgh" (bytes-byte 1) "ij"))
+         (ctl-t (cat "abcdefghijk" (bytes-byte 31)))
+         (del-s (cat "ab" (bytes-byte 127) "c"))
+         (del-w0 (cat "abc" (bytes-byte 127) "defghij"))
+         (del-w0-17 (cat "ab" (bytes-byte 127) "cdefghijklmnop"))
+         (del-w0-16 (cat "ab" (bytes-byte 127) "cdefghijklmno"))
+         (del-w1 (cat "abcdefgh" (bytes-byte 127) "ij"))
+         (del-t (cat "abcdefghijk" (bytes-byte 127))))
+    (->> tl
+      ;; Valid non-ASCII UTF-8 and dotfiles through raw USTAR unpack
+      (ck-ok1 "opt-sec: valid >=9B UTF-8 raw USTAR name unpacks" u8-ok "" (arc/tar-unpack (cat (raw-tar-hdr u8-ok 0 48) z2)))
+      (ck-ok1 "opt-sec: valid <8B UTF-8 raw USTAR name unpacks" u8-s-ok "" (arc/tar-unpack (cat (raw-tar-hdr u8-s-ok 0 48) z2)))
+      (ck-ok1 "opt-sec: non-alpha colon 1:abcdef accepted" "1:abcdef" "" (arc/tar-unpack (cat (raw-tar-hdr "1:abcdef" 0 48) z2)))
+      (ck-ok1 "opt-sec: leading dot .hidden accepted" ".hidden" "" (arc/tar-unpack (cat (raw-tar-hdr ".hidden" 0 48) z2)))
+      (ck-ok1 "opt-sec: >=9B dotfile 12345678/.env accepted" "12345678/.env" "" (arc/tar-unpack (cat (raw-tar-hdr "12345678/.env" 0 48) z2)))
+      ;; Invalid non-ASCII UTF-8 bytes at byte 0, <8B, byte 7, word 1, and partial tail
+      (ck-err "opt-sec: invalid UTF-8 at byte 0 rejected" "invalid UTF-8" (arc/tar-unpack (cat (raw-tar-hdr u8-bad-0 0 48) z2)))
+      (ck-err "opt-sec: invalid UTF-8 in <8B rejected" "invalid UTF-8" (arc/tar-unpack (cat (raw-tar-hdr u8-bad-s 0 48) z2)))
+      (ck-err "opt-sec: invalid UTF-8 at byte 7 (full word 0) rejected" "invalid UTF-8" (arc/tar-unpack (cat (raw-tar-hdr u8-bad-7 0 48) z2)))
+      (ck-err "opt-sec: invalid UTF-8 0xFF in 16B word 0 (tz=0) rejected" "invalid UTF-8" (arc/tar-unpack (cat (raw-tar-hdr u8-bad-w0-16 0 48) z2)))
+      (ck-err "opt-sec: invalid UTF-8 0x80 in 17B word 0 (no tail overlap) rejected" "invalid UTF-8" (arc/tar-unpack (cat (raw-tar-hdr u8-bad-w0-17 0 48) z2)))
+      (ck-err "opt-sec: invalid UTF-8 0xE1 (low7='a') in 16B word 0 rejected" "invalid UTF-8" (arc/tar-unpack (cat (raw-tar-hdr u8-bad-e1-16 0 48) z2)))
+      (ck-err "opt-sec: invalid UTF-8 0xE1 (low7='a') in <8B tail rejected" "invalid UTF-8" (arc/tar-unpack (cat (raw-tar-hdr u8-bad-e1-s 0 48) z2)))
+      (ck-err "opt-sec: invalid UTF-8 at byte 8 (word 1) rejected" "invalid UTF-8" (arc/tar-unpack (cat (raw-tar-hdr u8-bad-8 0 48) z2)))
+      (ck-err "opt-sec: invalid UTF-8 in >=9B partial tail rejected" "invalid UTF-8" (arc/tar-unpack (cat (raw-tar-hdr u8-bad-t 0 48) z2)))
+      ;; >=9B Zip-Slip (../, //, /.) across byte 0, full word 0, 8B seam, full word 1, and partial tail
+      (ck-err "opt-sec: leading ../ traversal rejected" "traversal" (arc/tar-unpack (cat (raw-tar-hdr "../escape" 0 48) z2)))
+      (ck-err "opt-sec: leading ./ traversal rejected" "traversal" (arc/tar-unpack (cat (raw-tar-hdr "./file.txt" 0 48) z2)))
+      (ck-err "opt-sec: bare .. traversal rejected" "traversal" (arc/tar-unpack (cat (raw-tar-hdr ".." 0 48) z2)))
+      (ck-err "opt-sec: >=9B ../ in full word 0 rejected" "traversal" (arc/tar-unpack (cat (raw-tar-hdr "a/../bcdefgh" 0 48) z2)))
+      (ck-err "opt-sec: >=9B ../ across 8B seam rejected" "traversal" (arc/tar-unpack (cat (raw-tar-hdr "1234567/../abc" 0 48) z2)))
+      (ck-err "opt-sec: >=9B ../ in full word 1 rejected" "traversal" (arc/tar-unpack (cat (raw-tar-hdr "abcdefgh/../xyz" 0 48) z2)))
+      (ck-err "opt-sec: >=9B /.. at partial tail rejected" "traversal" (arc/tar-unpack (cat (raw-tar-hdr "abcdefghijk/.." 0 48) z2)))
+      (ck-err "opt-sec: <8B // rejected" "empty path segment" (arc/tar-unpack (cat (raw-tar-hdr "a//b" 0 48) z2)))
+      (ck-err "opt-sec: >=9B // across 8B seam rejected" "empty path segment" (arc/tar-unpack (cat (raw-tar-hdr "1234567//abc" 0 48) z2)))
+      ;; Trailing slash (<8B, 8B tz=0, >=9B) & drive prefixes (2B, >=9B)
+      (ck-err "opt-sec: <8B trailing slash rejected" "ends with /" (arc/tar-unpack (cat (raw-tar-hdr "abc/" 0 48) z2)))
+      (ck-err "opt-sec: 8B trailing slash (tz=0) rejected" "ends with /" (arc/tar-unpack (cat (raw-tar-hdr "1234567/" 0 48) z2)))
+      (ck-err "opt-sec: >=9B trailing slash rejected" "ends with /" (arc/tar-unpack (cat (raw-tar-hdr "12345678/" 0 48) z2)))
+      (ck-err "opt-sec: 2B drive prefix rejected" "drive prefix" (arc/tar-unpack (cat (raw-tar-hdr "C:" 0 48) z2)))
+      (ck-err "opt-sec: >=9B drive prefix rejected" "drive prefix" (arc/tar-unpack (cat (raw-tar-hdr "Z:abcdefgh" 0 48) z2)))
+      ;; Backslash, control bytes, and DEL (0x7F) across <8B, word 0, word 1, and partial tail
+      (ck-err "opt-sec: <8B backslash rejected" "backslash" (arc/tar-unpack (cat (raw-tar-hdr "a\\b" 0 48) z2)))
+      (ck-err "opt-sec: >=9B backslash in word 0 rejected" "backslash" (arc/tar-unpack (cat (raw-tar-hdr bs-w0 0 48) z2)))
+      (ck-err "opt-sec: 17B backslash in word 0 (no tail overlap) rejected" "backslash" (arc/tar-unpack (cat (raw-tar-hdr bs-w0-17 0 48) z2)))
+      (ck-err "opt-sec: 16B backslash in word 0 (tz=0) rejected" "backslash" (arc/tar-unpack (cat (raw-tar-hdr bs-w0-16 0 48) z2)))
+      (ck-err "opt-sec: >=9B backslash in word 1 rejected" "backslash" (arc/tar-unpack (cat (raw-tar-hdr bs-w1 0 48) z2)))
+      (ck-err "opt-sec: >=9B backslash in partial tail rejected" "backslash" (arc/tar-unpack (cat (raw-tar-hdr bs-t 0 48) z2)))
+      (ck-err "opt-sec: <8B control byte rejected" "control" (arc/tar-unpack (cat (raw-tar-hdr (cat "a" (bytes-byte 1) "b") 0 48) z2)))
+      (ck-err "opt-sec: >=9B control byte in word 0 rejected" "control" (arc/tar-unpack (cat (raw-tar-hdr ctl-w0 0 48) z2)))
+      (ck-err "opt-sec: 17B control byte in word 0 (no tail overlap) rejected" "control" (arc/tar-unpack (cat (raw-tar-hdr ctl-w0-17 0 48) z2)))
+      (ck-err "opt-sec: 16B control byte in word 0 (tz=0) rejected" "control" (arc/tar-unpack (cat (raw-tar-hdr ctl-w0-16 0 48) z2)))
+      (ck-err "opt-sec: >=9B control byte in word 1 rejected" "control" (arc/tar-unpack (cat (raw-tar-hdr ctl-w1 0 48) z2)))
+      (ck-err "opt-sec: >=9B control byte in partial tail rejected" "control" (arc/tar-unpack (cat (raw-tar-hdr ctl-t 0 48) z2)))
+      (ck-err "opt-sec: <8B DEL 0x7F rejected" "control" (arc/tar-unpack (cat (raw-tar-hdr del-s 0 48) z2)))
+      (ck-err "opt-sec: >=9B DEL 0x7F in word 0 rejected" "control" (arc/tar-unpack (cat (raw-tar-hdr del-w0 0 48) z2)))
+      (ck-err "opt-sec: 17B DEL 0x7F in word 0 (no tail overlap) rejected" "control" (arc/tar-unpack (cat (raw-tar-hdr del-w0-17 0 48) z2)))
+      (ck-err "opt-sec: 16B DEL 0x7F in word 0 (tz=0) rejected" "control" (arc/tar-unpack (cat (raw-tar-hdr del-w0-16 0 48) z2)))
+      (ck-err "opt-sec: >=9B DEL 0x7F in word 1 rejected" "control" (arc/tar-unpack (cat (raw-tar-hdr del-w1 0 48) z2)))
+      (ck-err "opt-sec: >=9B DEL 0x7F in partial tail rejected" "control" (arc/tar-unpack (cat (raw-tar-hdr del-t 0 48) z2))))))
+
+;; Pins 2-lane sum-u8-512 low-lane bit-15 overflow (329x 0xFF, lo16 >= 32768 & hi16 >= 32768 on fast & slow paths),
+;; forged lo+2*hi checksum rejection, chunk corruption, tar-oct12-fast w0-zero shortcut, and octal digits '8'/'9'.
+(def- t-chksum-and-octal-pins ((tl th/Tally)) -> th/Tally
+  (let* ((nul (bytes-byte 0))
+         (z2 (zeros 1024))
+         ;; 329x 0xFF header: linkname[1..99] (99B) + uname/gname (64B) + prefix[1..154] (154B, prefix[0]=0) + tail[500..511] (12B).
+         ;; Both lo16 (~41,820) and hi16 (~42,075) have bit 15 set (>= 32768), killing 65535 -> 32767 masks.
+         (h329-0 (patch-str (patch-str (raw-tar-hdr "ff329.txt" 0 48) 158 (rep (bytes-byte 255) 99))
+                            265 (rep (bytes-byte 255) 64)))
+         (h329-1 (patch-str (patch-str h329-0 346 (rep (bytes-byte 255) 154)) 500 (rep (bytes-byte 255) 12)))
+         (h329-fast (recompute-cs h329-1))
+         (cs329 (sum-u8 (patch-str h329-1 148 "        ") 0 512 0))
+         ;; Space-NUL checksum bypasses tar-chksum-fast? -> exercises tar-check-chksum slow path with bit-15 set.
+         (h329-slow (patch-str h329-1 148 (cat (oct-str cs329 6 nil) " " nul)))
+         ;; Forged 329x0xFF header with stored checksum = cs329 - 32768 (kills fxand u2 65535 -> 32767 in tar-chksum-fast?).
+         (h329-m25 (patch-str h329-1 148 (cat (oct-str (fx- cs329 32768) 6 nil) nul " ")))
+         ;; Forged checksum matching lo16 + 2*hi16 - 64 - dsum (kills fxshr 32 -> 31 in tar-chksum-fast?).
+         (hb1 (patch-str (raw-tar-hdr "m01b.txt" 0 48) 148 "        "))
+         (cs-b (sum-u8 hb1 0 512 0))
+         (hi-b (fx- (sum-u8-hi-lane hb1 0 512 0) 128))
+         (f0 (fx+ cs-b hi-b))
+         (f1 (fx+ f0 (sum-u8 (oct-str f0 6 nil) 0 4 0)))
+         (f2 (fx+ f0 (sum-u8 (oct-str f1 6 nil) 0 4 0)))
+         (f3 (fx+ f0 (sum-u8 (oct-str f2 6 nil) 0 4 0)))
+         (h-m01b (patch-str hb1 148 (cat (oct-str f3 6 nil) nul " ")))
+         ;; Crafted '8' checksum header ("8" + oct5(cs + 8)): under 0xF0 mask, '8'&7==0 and u2 adds +8 -> falsely accepted!
+         (h-cs8-forge (patch-str hb1 148 (cat "8" (oct-str (fx+ cs-b 8) 5 nil) nul " ")))
+         ;; Space-terminated octal size & 511/512 B boundary for tar-oct12-fast.
+         (h-sp0 (recompute-cs (patch-str (raw-tar-hdr "sp0.txt" 0 48) 124 "00000000000 ")))
+         (t-511 (unwrap-str (arc/tar-pack (list (arc/archive-file "s511.bin" (rep "a" 511))))))
+         (t-512 (unwrap-str (arc/tar-pack (list (arc/archive-file "s512.bin" (rep "b" 512))))))
+         ;; Octal digits '8' and '9' in size (w0 high digits & w1 low digits), mode, mtime, and chksum.
+         (h-sz8-w0 (recompute-cs (patch-str (raw-tar-hdr "sz8w0.txt" 0 48) 124 (cat "00000008000" nul))))
+         (h-sz9-w0 (recompute-cs (patch-str (raw-tar-hdr "sz9w0.txt" 0 48) 124 (cat "00000009000" nul))))
+         (h-sz8-d8 (recompute-cs (patch-str (raw-tar-hdr "sz8d8.txt" 0 48) 124 (cat "00000000800" nul))))
+         (h-sz8-d9 (recompute-cs (patch-str (raw-tar-hdr "sz8d9.txt" 0 48) 124 (cat "00000000080" nul))))
+         (h-sz8-d10 (recompute-cs (patch-str (raw-tar-hdr "sz8d10.txt" 0 48) 124 (cat "00000000008" nul))))
+         (h-sz9-d10 (recompute-cs (patch-str (raw-tar-hdr "sz9d10.txt" 0 48) 124 (cat "00000000009" nul))))
+         (h-md8 (recompute-cs (patch-str (raw-tar-hdr "md8.txt" 0 48) 100 (cat "0000648" nul))))
+         (h-md9 (recompute-cs (patch-str (raw-tar-hdr "md9.txt" 0 48) 100 (cat "0000649" nul))))
+         (h-mt8 (recompute-cs (patch-str (raw-tar-hdr "mt8.txt" 0 48) 136 (cat "00000000008" nul))))
+         (h-mt9 (recompute-cs (patch-str (raw-tar-hdr "mt9.txt" 0 48) 136 (cat "00000009000" nul))))
+         (h-cs8 (patch-str (raw-tar-hdr "cs8.txt" 0 48) 148 (cat "007338" nul " ")))
+         (h-cs9 (patch-str (raw-tar-hdr "cs9.txt" 0 48) 148 (cat "007339" nul " "))))
+    (->> tl
+      (ck-ok1 "opt-chk: 329x0xFF (lo16 & hi16 bit 15 set) verifies on fast path" "ff329.txt" "" (arc/tar-unpack (cat h329-fast z2)))
+      (ck-ok1 "opt-chk: 329x0xFF (lo16 & hi16 bit 15 set) verifies on slow path" "ff329.txt" "" (arc/tar-unpack (cat h329-slow z2)))
+      (ck-err "opt-chk: 329x0xFF rejects forged cs-32768 (kills fast 65535->32767)" "checksum" (arc/tar-unpack (cat h329-m25 z2)))
+      (th/ck "opt-chk: 329x0xFF catches 1-bit flip in every 32B chunk" (check-sum512-chunks h329-fast 0))
+      (ck-err "opt-chk: tar-chksum-fast? rejects forged lo+2*hi checksum" "checksum" (arc/tar-unpack (cat h-m01b z2)))
+      (ck-err "opt-chk: tar-chksum-fast? rejects crafted '8'+oct5(cs+8) forged checksum" "checksum" (arc/tar-unpack (cat h-cs8-forge z2)))
+      (ck-ok1 "opt-oct: tar-oct12-fast accepts space-terminated 0 size" "sp0.txt" "" (arc/tar-unpack (cat h-sp0 z2)))
+      (ck-ok1 "opt-oct: tar-oct12-fast roundtrips 511 B (w0-zero shortcut)" "s511.bin" (rep "a" 511) (arc/tar-unpack t-511))
+      (ck-ok1 "opt-oct: tar-oct12-fast roundtrips 512 B boundary" "s512.bin" (rep "b" 512) (arc/tar-unpack t-512))
+      (ck-err "opt-oct: size '8' in w0 rejected" "octal" (arc/tar-unpack (cat h-sz8-w0 z2)))
+      (ck-err "opt-oct: size '9' in w0 rejected" "octal" (arc/tar-unpack (cat h-sz9-w0 z2)))
+      (ck-err "opt-oct: size '8' at w1 digit 8 rejected" "octal" (arc/tar-unpack (cat h-sz8-d8 z2)))
+      (ck-err "opt-oct: size '8' at w1 digit 9 rejected" "octal" (arc/tar-unpack (cat h-sz8-d9 z2)))
+      (ck-err "opt-oct: size '8' at w1 digit 10 rejected" "octal" (arc/tar-unpack (cat h-sz8-d10 z2)))
+      (ck-err "opt-oct: size '9' at w1 digit 10 rejected" "octal" (arc/tar-unpack (cat h-sz9-d10 z2)))
+      (ck-err "opt-oct: mode '8' rejected" "octal" (arc/tar-unpack (cat h-md8 z2)))
+      (ck-err "opt-oct: mode '9' rejected" "octal" (arc/tar-unpack (cat h-md9 z2)))
+      (ck-err "opt-oct: mtime '8' in w1 rejected" "octal" (arc/tar-unpack (cat h-mt8 z2)))
+      (ck-err "opt-oct: mtime '9' in w0 rejected" "octal" (arc/tar-unpack (cat h-mt9 z2)))
+      (ck-err "opt-oct: checksum '8' rejected" "checksum" (arc/tar-unpack (cat h-cs8 z2)))
+      (ck-err "opt-oct: checksum '9' rejected" "checksum" (arc/tar-unpack (cat h-cs9 z2)))
+      (ck-err "opt-pax: non-digit PAX mtime fraction rejected" "PAX mtime"
+              (let* ((rec "24 mtime=1700000000.12x\n")
+                     (ph (raw-tar-hdr "PaxHeader/m" (len rec) 120))
+                     (pb (cat rec (zeros (fx- 512 (len rec)))))
+                     (fh (raw-tar-hdr "pm.txt" 0 48)))
+                (arc/tar-unpack (cat ph pb fh z2))))
+      (th/ck "opt-pax: negative fractional PAX mtime accepted cleanly"
+          (let* ((rec "16 mtime=-42.75\n")
+                 (ph (raw-tar-hdr "PaxHeader/n" (len rec) 120))
+                 (pb (cat rec (zeros (fx- 512 (len rec)))))
+                 (fh (raw-tar-hdr "pn.txt" 0 48)))
+            (match (arc/tar-unpack (cat ph pb fh z2))
+              ((res/Ok xs) (and (fx= (length xs) 1) (fx= (arc/archiveentry-mtime (car xs)) -42)))
+              ((res/Err _) nil)))))))
+
+;; Formats a single PAX "path=<p>\n" extended header + entry header with typeflag tf + 1024-byte EOF.
+(def- mk-pax-path-tar ((p str) (tf i64)) -> str
+  (let* ((body (cat " path=" p "\n"))
+         (d0 (len (str (fx+ (len body) 1))))
+         (tot0 (fx+ (len body) d0))
+         (tot (if (fx= (len (str tot0)) d0) tot0 (fx+ tot0 1)))
+         (rec (cat (str tot) body))
+         (rlen (len rec))
+         (pad (let ((r (fxand rlen 511))) (if (fx= r 0) 0 (fx- 512 r))))
+         (ph (raw-tar-hdr "PaxHeader/p" rlen 120))
+         (eh (raw-tar-hdr "fallback/" 0 tf)))
+    (cat ph rec (zeros pad) eh (zeros 1024))))
+
+;; Formats a GNU LongLink ('L') header + entry header with typeflag tf + 1024-byte EOF (exact len p, no extra NUL).
+(def- mk-gnu-long-tar ((p str) (tf i64)) -> str
+  (let* ((plen (len p))
+         (pad (let ((r (fxand plen 511))) (if (fx= r 0) 0 (fx- 512 r))))
+         (lh (raw-tar-hdr "././@LongLink" plen 76))
+         (eh (raw-tar-hdr "fallback/" 0 tf)))
+    (cat lh p (zeros pad) eh (zeros 1024))))
+
+;; Builds n 128-byte PAX entries varying bit 0 across lanes 0 and 2 to verify 32B seeded tar-hash-long mixing.
+(def- mk-long-128b-entries ((i i64) (n i64) (acc (list arc/ArchiveEntry))) -> (list arc/ArchiveEntry)
+  (if (fx>= i n) (reverse acc)
+    (let* ((w (cat (bytes-byte (fx+ 98 (fxand i 1)))
+                   (bytes-byte (fx+ 98 (fxand (fxshr i 1) 1)))
+                   (bytes-byte (fx+ 98 (fxand (fxshr i 2) 1)))
+                   (bytes-byte (fx+ 98 (fxand (fxshr i 3) 1)))
+                   (bytes-byte (fx+ 98 (fxand (fxshr i 4) 1)))
+                   (bytes-byte (fx+ 98 (fxand (fxshr i 5) 1)))
+                   (bytes-byte (fx+ 98 (fxand (fxshr i 6) 1)))
+                   (bytes-byte (fx+ 98 (fxand (fxshr i 7) 1)))))
+           (nm (cat w "00000000" w "00000000/" (rep "abcdefgh" 11) "xy.bin")))
+      (mk-long-128b-entries (fx+ i 1) n (cons (arc/archive-file nm "z") acc)))))
+
+;; Builds n 96-byte PAX entries with matching high bytes (s[i+7]==s[i+15] and s[i+23]==s[i+31]) across all 32B chunks.
+(def- mk-long-96b-entries ((i i64) (n i64) (acc (list arc/ArchiveEntry))) -> (list arc/ArchiveEntry)
+  (if (fx>= i n) (reverse acc)
+    (let* ((c0 (bytes-byte (fx+ 65 (fxmod i 26))))
+           (c1 (bytes-byte (fx+ 97 (fxmod (fx/ i 26) 26))))
+           (blk0 (cat "aaaaaaa" c0 "bbbbbbb" c0 "ccccccc" c1 "ddddddd" c1))
+           (blk1 (cat "eeeeeee" c1 "fffffff" c1 "ggggggg" c0 "hhhhhhh" c0))
+           (blk2 (cat "iiiiiii" c0 "jjjjjjj" c0 "kkkkkkk" c1 "lll.bin" c1)))
+      (mk-long-96b-entries (fx+ i 1) n (cons (arc/archive-file (cat blk0 blk1 blk2) "q") acc)))))
+
+;; Pins 4097B/4096B dir length boundaries, raw tf=53 unsafe paths, re-salt edge dups, long-path hashing, and tar_num.
+(def- t-dir-and-tarnum-pins ((tl th/Tally)) -> th/Tally
+  (let* ((z2 (zeros 1024))
+         (d4096-sl (cat (rep "a" 4096) "/"))
+         (d4095-sl (cat (rep "a" 4095) "/"))
+         ;; Raw tf=53 dir headers with unsafe paths.
+         (h-dir-dotdot (raw-tar-hdr "a/../b/" 0 53))
+         (h-dir-drive (raw-tar-hdr "C:/" 0 53))
+         (h-dir-bs (raw-tar-hdr "a\\b/" 0 53))
+         ;; Re-salt boundary dups: duplicate of 32nd entry (last key before re-salt) & duplicate of 33rd triggering entry.
+         (fh0 (raw-tar-hdr "z0.txt" 0 48))
+         (fs-b1 (archive-init-seed fh0 (fx+ (fx* 35 512) 1024)))
+         (c33 (mk-bucket-hdrs "k" 0 33 fs-b1 511 0 nil))
+         (last31 (nth 31 c33))
+         (trig32 (nth 32 c33))
+         (rs-dup31 (bytes-concat (cons fh0 (append c33 (list last31 z2)))))
+         (rs-dup32 (bytes-concat (cons fh0 (append c33 (list trig32 z2)))))
+         ;; 200 x 128B & 200 x 96B long-path PAX entries + duplicate checks.
+         (lp128-es (mk-long-128b-entries 0 200 nil))
+         (lp128-raw (unwrap-str (arc/tar-pack lp128-es)))
+         (lp128-dup (unwrap-str (arc/tar-pack (append lp128-es (list (car lp128-es))))))
+         (lp96-es (mk-long-96b-entries 0 200 nil))
+         (lp96-raw (unwrap-str (arc/tar-pack lp96-es)))
+         (lp96-dup (unwrap-str (arc/tar-pack (append lp96-es (list (car lp96-es))))))
+         ;; tar_num edge headers: empty frac "1.", octal tail garbage, base-256 overflow/underflow conjuncts & boundaries.
+         (h-tail-garb (recompute-cs (patch-str (raw-tar-hdr "tg.txt" 0 48) 124 "00000000 1\0 ")))
+         (b256-ovf (cat (bytes-byte 128) (bytes-byte 1) (zeros 10)))
+         (h-b256-ovf (recompute-cs (patch-str (raw-tar-hdr "ov.txt" 0 48) 124 b256-ovf)))
+         (ff (bytes-byte 255))
+         ;; Underflow conjunct 1: high fill bytes all 0xFF, but byte[hi-end] = 0x7F (< 128).
+         (b256-neg-msb (cat ff ff ff ff ff (bytes-byte 127) ff ff ff ff ff ff))
+         (h-b256-neg-msb (recompute-cs (patch-str (raw-tar-hdr "nm.txt" 0 48) 136 b256-neg-msb)))
+         ;; Underflow conjunct 2: byte[hi-end] = 0x80 (>= 128), but high fill byte[1] = 0x00 (!= 255).
+         (b256-neg-fill (cat ff (bytes-byte 0) ff ff ff (bytes-byte 128) (zeros 6)))
+         (h-b256-neg-fill (recompute-cs (patch-str (raw-tar-hdr "nf.txt" 0 48) 136 b256-neg-fill)))
+         ;; Exact minimum valid 56-bit negative base-256 value: high fill 0xFF, byte[hi-end] = 0x80 -> -2^55.
+         (b256-neg-min (cat ff ff ff ff ff (bytes-byte 128) (zeros 6)))
+         (h-b256-neg-min (recompute-cs (patch-str (raw-tar-hdr "mn.txt" 0 48) 136 b256-neg-min)))
+         (b256-m1 (cat ff ff ff ff ff ff ff ff ff ff ff ff))
+         (h-b256-m1 (recompute-cs (patch-str (raw-tar-hdr "m1.txt" 0 48) 136 b256-m1))))
+    (->> tl
+      (ck-err "opt-path-limit: 4097B dir via PAX tf=53 rejected (>4096B)" "path exceeds 4096 bytes"
+              (arc/tar-unpack (mk-pax-path-tar d4096-sl 53)))
+      (ck-err "opt-path-limit: 4097B dir via PAX tf=0 rejected (>4096B)" "path exceeds 4096 bytes"
+              (arc/tar-unpack (mk-pax-path-tar d4096-sl 0)))
+      (ck-err "opt-path-limit: 4097B dir via GNU-L tf=53 rejected (>4096B)" "path exceeds 4096 bytes"
+              (arc/tar-unpack (mk-gnu-long-tar d4096-sl 53)))
+      (th/ck "opt-path-limit: 4096B dir (4095c + '/') via PAX tf=53 unpacks and roundtrips tar-pack"
+          (match (arc/tar-unpack (mk-pax-path-tar d4095-sl 53))
+            ((res/Ok xs)
+             (and (fx= (length xs) 1)
+                  (eq (arc/archiveentry-kind (car xs)) 'dir)
+                  (fx= (len (arc/archiveentry-path (car xs))) 4095)
+                  (match (arc/tar-pack xs)
+                    ((res/Ok rt)
+                     (match (arc/tar-unpack rt)
+                       ((res/Ok ys) (and (fx= (length ys) 1) (equal (arc/archiveentry-path (car ys)) (arc/archiveentry-path (car xs)))))
+                       ((res/Err _) nil)))
+                    ((res/Err _) nil))))
+            ((res/Err _) nil)))
+      (ck-err-str "opt-path-limit: tar-pack rejects 4096B dir (>4095B)" "directory path exceeds 4095 bytes"
+                  (arc/tar-pack (list (arc/archive-dir (rep "a" 4096)))))
+      (ck-err "opt-dir: raw tf=53 'a/../b/' rejected" "unsafe path" (arc/tar-unpack (cat h-dir-dotdot z2)))
+      (ck-err "opt-dir: raw tf=53 'C:/' rejected" "unsafe path" (arc/tar-unpack (cat h-dir-drive z2)))
+      (ck-err "opt-dir: raw tf=53 'a\\\\b/' rejected" "unsafe path" (arc/tar-unpack (cat h-dir-bs z2)))
+      (ck-err "opt-rehash: preserves last pre-resalt key (32nd)" "duplicate path" (arc/tar-unpack rs-dup31))
+      (ck-err "opt-rehash: records triggering key canon (33rd)" "duplicate path" (arc/tar-unpack rs-dup32))
+      (th/ck "opt-hash-bucket: 200 x 128B PAX paths unpack cleanly via seeded tar-hash-long"
+          (match (arc/tar-unpack lp128-raw) ((res/Ok xs) (fx= (length xs) 200)) ((res/Err _) nil)))
+      (ck-err "opt-hash-bucket: 200 x 128B PAX duplicate rejected cleanly" "duplicate path" (arc/tar-unpack lp128-dup))
+      (th/ck "opt-hash-bucket: 200 x 96B matching high-byte PAX paths unpack cleanly via 4-lane tar-hash-long"
+          (match (arc/tar-unpack lp96-raw) ((res/Ok xs) (fx= (length xs) 200)) ((res/Err _) nil)))
+      (ck-err "opt-hash-bucket: 200 x 96B matching high-byte PAX duplicate rejected cleanly" "duplicate path" (arc/tar-unpack lp96-dup))
+      (ck-err "opt-tarnum: PAX mtime='1.' empty fraction rejected" "PAX mtime"
+              (let* ((rec "12 mtime=1.\n")
+                     (ph (raw-tar-hdr "PaxHeader/e" (len rec) 120))
+                     (pb (cat rec (zeros (fx- 512 (len rec)))))
+                     (fh (raw-tar-hdr "pe.txt" 0 48)))
+                (arc/tar-unpack (cat ph pb fh z2))))
+      (ck-err "opt-tarnum: octal trailing garbage rejected" "trailing garbage" (arc/tar-unpack (cat h-tail-garb z2)))
+      (ck-err "opt-tarnum: base-256 positive overflow rejected" "overflow" (arc/tar-unpack (cat h-b256-ovf z2)))
+      (ck-err "opt-tarnum: base-256 negative underflow (msb < 128) rejected" "underflow" (arc/tar-unpack (cat h-b256-neg-msb z2)))
+      (ck-err "opt-tarnum: base-256 negative underflow (fill != 255) rejected" "underflow" (arc/tar-unpack (cat h-b256-neg-fill z2)))
+      (th/ck "opt-tarnum: base-256 minimum valid negative mtime (-2^55) decodes cleanly"
+          (match (arc/tar-unpack (cat h-b256-neg-min z2))
+            ((res/Ok xs) (and (fx= (length xs) 1) (fx= (arc/archiveentry-mtime (car xs)) -36028797018963968)))
+            ((res/Err _) nil)))
+      (th/ck "opt-tarnum: base-256 negative mtime (-1) decodes cleanly"
+          (match (arc/tar-unpack (cat h-b256-m1 z2))
+            ((res/Ok xs) (and (fx= (length xs) 1) (fx= (arc/archiveentry-mtime (car xs)) -1)))
+            ((res/Err _) nil))))))
+
+;; Builds a single global PAX ('g') extended header setting mtime=<mt> (2 blocks = 1024 B).
+(def- mk-pax-global-mtime ((mt str)) -> str
+  (let* ((body (cat " mtime=" mt "\n"))
+         (d0 (len (str (fx+ (len body) 1))))
+         (tot0 (fx+ (len body) d0))
+         (tot (if (fx= (len (str tot0)) d0) tot0 (fx+ tot0 1)))
+         (rec (cat (str tot) body))
+         (rlen (len rec))
+         (pad (let ((r (fxand rlen 511))) (if (fx= r 0) 0 (fx- 512 r)))))
+    (cat (raw-tar-hdr "PaxHeader/g" rlen 103) rec (zeros pad))))
+
+;; Builds a GNU LongLink ('L') header + entry header with path p (2+ blocks, no EOF).
+(def- mk-gnu-long-entry ((p str)) -> str
+  (let* ((plen (len p))
+         (pad (let ((r (fxand plen 511))) (if (fx= r 0) 0 (fx- 512 r)))))
+    (cat (raw-tar-hdr "././@LongLink" plen 76) p (zeros pad) (raw-tar-hdr "fallback_g" 0 48))))
+
+;; Pins dup-before-truncation parity, extended-header fseen preservation across fallback, dotfile/96..100B/GNU-magic,
+;; allow-neg mode/size guards, USTAR 155/100 split boundaries, and mode/dir pack selection.
+(def- t-parity-and-fallback-ext-pins ((tl th/Tally)) -> th/Tally
+  (let* ((z2 (zeros 1024))
+         (ff (bytes-byte 255))
+         ;; Duplicate-before-truncation parity (both normal open-addressing & 2nd-fallback fseen paths; 2000B > 1024B EOF).
+         (dup-trunc-norm (cat (raw-tar-hdr "x" 0 48) (raw-tar-hdr "x" 100 48)))
+         (dup-trunc-fb2 (mk-rehash-fallback-tar (list (raw-tar-hdr "z0.txt" 2000 48))))
+         ;; Extended-header fseen preservation across 2nd fallback (PAX 'x', GNU 'L', PAX 'g' pre & post, dir tf=53).
+         (fb2-pax-x-dup (mk-rehash-fallback-tar (list (mk-pax-path-entry "pax_post.txt") (raw-tar-hdr "z0.txt" 0 48))))
+         (fb2-gnu-l-dup (mk-rehash-fallback-tar (list (mk-gnu-long-entry "gnu_post.txt") (raw-tar-hdr "z0.txt" 0 48))))
+         (fb2-dir-dup (mk-rehash-fallback-tar (list (raw-tar-hdr "post_dir/" 0 53) (raw-tar-hdr "z0.txt" 0 48))))
+         (g-pre (mk-pax-global-mtime "1700000123"))
+         (g-post (mk-pax-global-mtime "1700000456"))
+         (fb2-gpax-pre-ok (mk-rehash-fallback-ex (list g-pre) nil))
+         (fb2-gpax-pre-dup (mk-rehash-fallback-ex (list g-pre) (list (raw-tar-hdr "z0.txt" 0 48))))
+         (fb2-gpax-post-ok (mk-rehash-fallback-tar (list g-post (raw-tar-hdr "after_g.txt" 0 48))))
+         (fb2-gpax-post-dup (mk-rehash-fallback-tar (list g-post (raw-tar-hdr "after_g.txt" 0 48) (raw-tar-hdr "z0.txt" 0 48))))
+         ;; GNU-magic header ("ustar  " + NUL) with non-zero byte 345 and leading dot ".gnufile" (must NOT prepend prefix).
+         (h-gnu-dot (recompute-cs (patch-str (patch-str (raw-tar-hdr ".gnufile" 0 48) 257 (cat "ustar  " (bytes-byte 0))) 345 "X")))
+         ;; parse-tar-num allow-neg=nil guards on mode (8B) and size (12B).
+         (h-neg-mode (recompute-cs (patch-str (raw-tar-hdr "nm.txt" 0 48) 100 (cat ff ff ff ff ff ff ff ff))))
+         (h-neg-size (recompute-cs (patch-str (raw-tar-hdr "ns.txt" 0 48) 124 (cat ff ff ff ff ff ff ff ff ff ff ff ff))))
+         ;; USTAR split-prefix exact boundaries (154+1+100=255, 155+1+99=255 -> USTAR; 156+1+50, 10+1+101 -> PAX).
+         (sp-154-100 (cat (rep "p" 154) "/" (rep "n" 100)))
+         (sp-155-99 (cat (rep "p" 155) "/" (rep "n" 99)))
+         (sp-156-50 (cat (rep "p" 156) "/" (rep "n" 50)))
+         (sp-10-101 (cat (rep "p" 10) "/" (rep "n" 101)))
+         (raw-154-100 (unwrap-str (arc/tar-pack (list (arc/archive-file sp-154-100 "")))))
+         (raw-155-99 (unwrap-str (arc/tar-pack (list (arc/archive-file sp-155-99 "")))))
+         (raw-156-50 (unwrap-str (arc/tar-pack (list (arc/archive-file sp-156-50 "")))))
+         (raw-10-101 (unwrap-str (arc/tar-pack (list (arc/archive-file sp-10-101 "")))))
+         ;; Mode/mtime/dir/dotfile/96..100B roundtrip pins.
+         (nm98 (cat (rep "a" 94) "98.c"))
+         (nm100 (cat (rep "b" 96) "00.c"))
+         (mix-es (list (arc/archive-file ".github/workflows/ci.yml" "on: push")
+                       (arc/archive-file "pkg/.gitignore" "*.o")
+                       (arc/archive-file nm98 "x")
+                       (arc/archive-file nm100 "y")
+                       (arc/archive-file-meta "exec.sh" "#!" 493 12345)
+                       (arc/archive-dir "dir_trail/")
+                       (arc/archive-dir-meta "dir_meta" 448 999)))
+         (mix-raw (unwrap-str (arc/tar-pack mix-es)))
+         ;; L2: PAX long-path regular file (>255 B) with mode=0755 (493) and mtime=0 (pins tar-emit-entry! mode==420 guard).
+         (pax-exec-path (cat (rep "longexec/" 30) "run.sh"))
+         (pax-exec-raw (unwrap-str (arc/tar-pack (list (arc/archive-file-meta pax-exec-path "#!/bin/sh" 493 0)))))
+         ;; L3: global PAX 'g' mtime merged with per-file PAX 'x' path (pins pax-merge when gcnt > 0 and has-npax).
+         (gpax-merge-raw (cat (mk-pax-global-mtime "1700000777") (mk-pax-path-entry "merged_pax.txt") z2)))
+    (->> tl
+      (ck-err "opt-parity: duplicate path reported before payload truncation (open-addr)" "duplicate path: x"
+              (arc/tar-unpack dup-trunc-norm))
+      (ck-err "opt-parity: duplicate path reported before payload truncation (fallback)" "duplicate path: z0.txt"
+              (arc/tar-unpack dup-trunc-fb2))
+      (ck-err "opt-rehash-fallback: PAX 'x' preserves fseen and catches z0.txt dup" "duplicate path: z0.txt"
+              (arc/tar-unpack fb2-pax-x-dup))
+      (ck-err "opt-rehash-fallback: GNU 'L' preserves fseen and catches z0.txt dup" "duplicate path: z0.txt"
+              (arc/tar-unpack fb2-gnu-l-dup))
+      (ck-err "opt-rehash-fallback: dir tf=53 preserves fseen when gcnt==0" "duplicate path: z0.txt"
+              (arc/tar-unpack fb2-dir-dup))
+      (th/ck "opt-rehash-fallback: pre-fallback PAX 'g' mtime preserved on post-fallback boom.txt"
+          (match (arc/tar-unpack fb2-gpax-pre-ok)
+            ((res/Ok xs) (and (fx= (length xs) 68)
+                              (equal (arc/archiveentry-path (nth 67 xs)) "boom.txt")
+                              (fx= (arc/archiveentry-mtime (nth 67 xs)) 1700000123)))
+            ((res/Err _) nil)))
+      (ck-err "opt-rehash-fallback: pre-fallback PAX 'g' preserves fseen and catches z0.txt dup" "duplicate path: z0.txt"
+              (arc/tar-unpack fb2-gpax-pre-dup))
+      (th/ck "opt-rehash-fallback: post-fallback PAX 'g' mtime applied to subsequent entry"
+          (match (arc/tar-unpack fb2-gpax-post-ok)
+            ((res/Ok xs) (and (fx= (length xs) 69)
+                              (equal (arc/archiveentry-path (nth 68 xs)) "after_g.txt")
+                              (fx= (arc/archiveentry-mtime (nth 68 xs)) 1700000456)))
+            ((res/Err _) nil)))
+      (ck-err "opt-rehash-fallback: post-fallback PAX 'g' preserves fseen and catches z0.txt dup" "duplicate path: z0.txt"
+              (arc/tar-unpack fb2-gpax-post-dup))
+      (ck-ok1 "opt-ustar: GNU-magic leading dot ignores non-zero byte 345" ".gnufile" ""
+              (arc/tar-unpack (cat h-gnu-dot z2)))
+      (ck-err "opt-tarnum: base-256 negative mode rejected (allow-neg=nil)" "negative numeric field"
+              (arc/tar-unpack (cat h-neg-mode z2)))
+      (ck-err "opt-tarnum: base-256 negative size rejected (allow-neg=nil)" "negative numeric field"
+              (arc/tar-unpack (cat h-neg-size z2)))
+      (th/ck "opt-split: 154+1+100=255 fits USTAR without PAX (1536 B) and roundtrips"
+          (and (fx= (len raw-154-100) 1536)
+               (match (arc/tar-unpack raw-154-100) ((res/Ok xs) (equal (arc/archiveentry-path (car xs)) sp-154-100)) ((res/Err _) nil))))
+      (th/ck "opt-split: 155+1+99=255 fits USTAR without PAX (1536 B) and roundtrips"
+          (and (fx= (len raw-155-99) 1536)
+               (match (arc/tar-unpack raw-155-99) ((res/Ok xs) (equal (arc/archiveentry-path (car xs)) sp-155-99)) ((res/Err _) nil))))
+      (th/ck "opt-split: 156+1+50 exceeds 155B prefix and uses PAX (>1536 B)"
+          (and (fx> (len raw-156-50) 1536)
+               (match (arc/tar-unpack raw-156-50) ((res/Ok xs) (equal (arc/archiveentry-path (car xs)) sp-156-50)) ((res/Err _) nil))))
+      (th/ck "opt-split: 10+1+101 exceeds 100B name and uses PAX (>1536 B)"
+          (and (fx> (len raw-10-101) 1536)
+               (match (arc/tar-unpack raw-10-101) ((res/Ok xs) (equal (arc/archiveentry-path (car xs)) sp-10-101)) ((res/Err _) nil))))
+      (th/ck "opt-pack: dotfiles, 98B/100B USTAR, custom mode/mtime, and trailing-slash dir roundtrip"
+          (match (arc/tar-unpack mix-raw)
+            ((res/Ok xs)
+             (and (fx= (length xs) 7)
+                  (equal (arc/archiveentry-path (nth 0 xs)) ".github/workflows/ci.yml")
+                  (equal (arc/archiveentry-path (nth 1 xs)) "pkg/.gitignore")
+                  (equal (arc/archiveentry-path (nth 2 xs)) nm98)
+                  (equal (arc/archiveentry-path (nth 3 xs)) nm100)
+                  (fx= (arc/archiveentry-mode (nth 4 xs)) 493)
+                  (fx= (arc/archiveentry-mtime (nth 4 xs)) 12345)
+                  (equal (arc/archiveentry-path (nth 5 xs)) "dir_trail")
+                  (eq (arc/archiveentry-kind (nth 5 xs)) 'dir)
+                  (fx= (arc/archiveentry-mode (nth 6 xs)) 448)
+                  (fx= (arc/archiveentry-mtime (nth 6 xs)) 999)))
+            ((res/Err _) nil)))
+      (ck-err-str "opt-path-limit: tar-pack rejects double-slash trailing dir" "unsafe path"
+                  (arc/tar-pack (list (arc/archive-dir "dir_bad//"))))
+      (ck-err-str "opt-path-limit: tar-pack rejects 4097B trailing-slash dir" "path exceeds 4096 bytes"
+                  (arc/tar-pack (list (arc/archive-dir (cat (rep "a" 4096) "/")))))
+      (th/ck "opt-path-limit: tar-pack accepts 4096B trailing-slash dir (4095c + '/')"
+          (match (arc/tar-pack (list (arc/archive-dir (cat (rep "a" 4095) "/"))))
+            ((res/Ok raw)
+             (match (arc/tar-unpack raw)
+               ((res/Ok xs) (and (fx= (length xs) 1) (fx= (len (arc/archiveentry-path (car xs))) 4095)))
+               ((res/Err _) nil)))
+            ((res/Err _) nil)))
+      (th/ck "opt-pack: PAX long-path file preserves mode=0755 when mtime=0"
+          (match (arc/tar-unpack pax-exec-raw)
+            ((res/Ok xs)
+             (and (fx= (length xs) 1)
+                  (equal (arc/archiveentry-path (car xs)) pax-exec-path)
+                  (fx= (arc/archiveentry-mode (car xs)) 493)
+                  (fx= (arc/archiveentry-mtime (car xs)) 0)))
+            ((res/Err _) nil)))
+      (th/ck "opt-pax: global PAX 'g' mtime merges with per-file PAX 'x' path"
+          (match (arc/tar-unpack gpax-merge-raw)
+            ((res/Ok xs)
+             (and (fx= (length xs) 1)
+                  (equal (arc/archiveentry-path (car xs)) "merged_pax.txt")
+                  (fx= (arc/archiveentry-mtime (car xs)) 1700000777)))
+            ((res/Err _) nil))))))
+
+;; Runs all TAR fast-path regression and mutant-kill checks, returning "ALL_TESTS_PASSED <count>" or "FAIL: ...".
+(def main () -> str
+  (let* ((t0 (th/make-tally 0 nil))
+         (t1 (->> t0
+               (t-swar-hash-and-rehash)
+               (t-swar-raw-tar-security)
+               (t-chksum-and-octal-pins)
+               (t-dir-and-tarnum-pins)
+               (t-parity-and-fallback-ext-pins))))
+    (if (null (th/tally-fails t1))
+      (cat "ALL_TESTS_PASSED " (str (th/tally-n t1)))
+      (cat "FAIL (" (str (length (th/tally-fails t1))) "/" (str (th/tally-n t1)) "): "
+           (string-join (reverse (th/tally-fails t1)) "; ")))))
