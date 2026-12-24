@@ -3,6 +3,7 @@
   (import sh :as sh)
   (import str :as s)
   (import android_leaf_s_helpers :as alh)
+  (import android_leaf_s_tree_helpers :as tree)
   (export unit-c-track unit-c-main track-leaf-mutants track-probe-java check-track)
 
   ;; Preserve Java widening and wraparound in the independent oracle, including hostile signed inputs.
@@ -124,7 +125,7 @@
   ;; Direct leaf and scalar JNI dispatch must agree with the old publishCommit and consumeCoreReceipts predicates.
   (def unit-c-track () -> str
     (cat
-      (unit-c-scroll) (unit-c-stage)
+      (unit-c-scroll) (unit-c-stage) (tree/unit-c-tree)
       "#define TRACK(k,f,x,y) am_and_s_scalar(28,k,f,x,y,0,0,0)\n"
       "static int test_track(void) {\n"
       "  CHK(TRACK(0,0,0,0) == 1024 && am_and_s_scalar(32,9,1,2,3,0,0,0) == 0, 560);\n"
@@ -168,7 +169,7 @@
 
   ;; Run the mutant groups in the same order as their unit checks.
   (def track-leaf-mutants () -> (list (vec str))
-    (append (tracking-mutants) (append (scroll-leaf-mutants) (stage-leaf-mutants))))
+    (append (tracking-mutants) (append (scroll-leaf-mutants) (append (stage-leaf-mutants) (tree/leaf-mutants)))))
 
   ;; Run every differential in order, or only the verdict suites for the exact-exit mutation gate.
   (def unit-c-main () -> str
@@ -182,7 +183,10 @@
       "    if (!e) e = test_settle();\n"
       "    if (!e) e = test_track();\n"
       "    if (!e) e = test_scroll_ok();\n"
-      "    return e ? e : test_stage();\n"
+      "    if (!e) {\n"
+      "      e = test_stage();\n"
+      "    }\n"
+      "    return e ? e : test_tree();\n"
       "  }\n"
       "  int r = test_scalar();\n"
       "  if (r) return r;\n"
@@ -240,6 +244,10 @@
       "  if (r) return r;\n"
       "  r = test_scroll_ok();\n"
       "  if (r) return r;\n"
+      "  r = test_tree();\n"
+      "  if (r) {\n"
+      "    return r;\n"
+      "  }\n"
       "  r = test_stage();\n"
       "  if (r) return r;\n"
       "  printf(\"[OK] test_android_leaf_s (unit vectors + NULL/negative-length C-ABI rejects + 20,000-case wire "
@@ -249,7 +257,7 @@
       "100,000-case plan-vs-leaf extent / reject diff + direct C-ABI AMBP / AMMQ overlap + 20,000-packet AMMQ r <= q "
       "overlap diff + 1,000,000-case host turn / commit epoch diff + 1,000,000-case patch commit outcome diff + "
       "1,000,000-case event settle diff + 1,000,000-case commit tracking diff + 1,000,000-case scroll diff + "
-      "property matrix)\\n\");\n"
+      "property and tree matrices)\\n\");\n"
       "  return 0;\n}\n"))
 
   ;; Real patches, controlled bind callbacks and a differential of the op 28 JNI path.
@@ -565,7 +573,7 @@
 
   ;; Apply the patches and assert every transition, including stale dispatch and throwing callbacks.
   (def track-probe-java () -> str
-    (cat (track-probe-prefix) (scroll-probe) (stage-probe)
+    (cat (track-probe-prefix) (scroll-probe) (stage-probe) (tree/probe)
       "    void run() throws Throwable {\n"
       "        ByteBuffer b = packet(1, 8);\n"
       "        int[] kinds = {9, 8, 6, 10, 0};\n"
@@ -681,6 +689,7 @@
       "    public static void main(String[] args) throws Throwable {\n"
       "        AlienJniBridge.ensureLoaded();\n"
       "        parity();\n"
+      "        new TrackProbe().treeChecks();\n"
       "        new TrackProbe().run();\n"
       "        new TrackProbe().scrollChecks();\n"
       "        TrackProbe props = new TrackProbe();\n"
@@ -769,9 +778,10 @@
                                  "com.alien.touch.TrackProbe") ""))
            (out (cat (at r 1) (at r 2))))
       (if (and (= (at r 0) 0) (s/contains out "[OK] TrackProbe") (alh/jni-clean (s/split-lines out)))
-        (let ((pc (vec "TrackProbe" "jvm-commit"))
-              (ms (append (host-mutants) (append (scroll-host-mutants) (stage-host-mutants)))))
-          (print "[OK] TrackProbe (400,000 JNI comparisons, scrolls, receipts, property staging and stale ops 28-30)")
+        (let* ((pc (vec "TrackProbe" "jvm-commit"))
+               (extra (append (stage-host-mutants) (tree/host-mutants)))
+               (ms (append (host-mutants) (append (scroll-host-mutants) extra))))
+          (print "[OK] TrackProbe (tracking, scrolls, receipts, property staging, tree matrix and stale ops 28-31)")
           (if (= (alh/host-mutant-runs javac java srcs probe wd pc ms 0) 0)
             0
             -1))

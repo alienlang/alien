@@ -41,11 +41,14 @@ final class AlienReconcilerSupport {
         @Override public Long remove(int index) {
             checkIdx(index, size);
             long old = data[index];
-            int moved = size - index - 1;
-            if (moved > 0) System.arraycopy(data, index + 1, data, index, moved);
+            removeAt(index);
+            return old;
+        }
+
+        private void removeAt(int index) {
             size--;
+            System.arraycopy(data, index + 1, data, index, size - index);
             modCount++;
-            return Long.valueOf(old);
         }
 
         long getLong(int index) { checkIdx(index, size); return data[index]; }
@@ -61,13 +64,9 @@ final class AlienReconcilerSupport {
         }
 
         boolean removeLong(long value) {
-            long[] arr = data;
-            for (int i = 0, n = size; i < n; i++) {
-                if (arr[i] == value) {
-                    int moved = n - i - 1;
-                    if (moved > 0) System.arraycopy(arr, i + 1, arr, i, moved);
-                    size = n - 1;
-                    modCount++;
+            for (int i = 0; i < size; i++) {
+                if (data[i] == value) {
+                    removeAt(i);
                     return true;
                 }
             }
@@ -200,31 +199,6 @@ final class AlienReconcilerSupport {
         return (baseNodes != null) ? baseNodes.get(nodeId) : null;
     }
 
-    static AlienViewReconciler.ShadowNode requireOverlayNode(AmProtocol.LongObjMap<AlienViewReconciler.ShadowNode> baseNodes,
-                                                             AmProtocol.LongObjMap<AlienViewReconciler.ShadowNode> stagedNodes,
-                                                             long nodeId, String ctx) {
-        AlienViewReconciler.ShadowNode n = overlayGet(baseNodes, stagedNodes, nodeId);
-        if (n == null) throw new AlienViewReconciler.PatchValidationException(ctx + ": unknown node_id " + nodeId);
-        return n;
-    }
-
-    static AlienViewReconciler.ShadowNode requireOverlayNodeMut(AmProtocol.LongObjMap<AlienViewReconciler.ShadowNode> baseNodes,
-                                                                AmProtocol.LongObjMap<AlienViewReconciler.ShadowNode> stagedNodes,
-                                                                long nodeId, String ctx) {
-        AlienViewReconciler.ShadowNode s = stagedNodes.get(nodeId);
-        if (s != null) {
-            if (s == AlienViewReconciler.DELETED_SENTINEL) {
-                throw new AlienViewReconciler.PatchValidationException(ctx + ": unknown node_id " + nodeId);
-            }
-            return s;
-        }
-        AlienViewReconciler.ShadowNode orig = (baseNodes != null) ? baseNodes.get(nodeId) : null;
-        if (orig == null) throw new AlienViewReconciler.PatchValidationException(ctx + ": unknown node_id " + nodeId);
-        AlienViewReconciler.ShadowNode copy = orig.copy();
-        stagedNodes.put(nodeId, copy);
-        return copy;
-    }
-
     /** Package-private count of root subtreeDepth() exact-walk invocations (for O(1) scale-guard tests). */
     static long subtreeDepthCalls;
 
@@ -243,46 +217,5 @@ final class AlienReconcilerSupport {
             if (d > maxChild) maxChild = d;
         }
         return maxChild;
-    }
-
-    /** Validate cycle and depth <= AM_MAX_TREE_DEPTH via monotonic upper bound, then attach and propagate to root. */
-    static void insertChildCheckDepthAndPropagate(
-            AmProtocol.LongObjMap<AlienViewReconciler.ShadowNode> baseNodes,
-            AmProtocol.LongObjMap<AlienViewReconciler.ShadowNode> stagedNodes,
-            long parentId, long childId, int idx,
-            AlienViewReconciler.ShadowNode parent, AlienViewReconciler.ShadowNode child) {
-        int ancestorDepth = 1;
-        for (long cur = parentId; cur != 0L; ) {
-            if (cur == childId) throw new AlienViewReconciler.PatchValidationException("OP_INSERT_CHILD: cycle detected");
-            if (++ancestorDepth > AmProtocol.AM_MAX_TREE_DEPTH) {
-                throw new AlienViewReconciler.PatchValidationException("OP_INSERT_CHILD: tree depth exceeds 256");
-            }
-            AlienViewReconciler.ShadowNode anc = overlayGet(baseNodes, stagedNodes, cur);
-            cur = (anc != null) ? anc.parentId : 0L;
-        }
-        int subDepth = child.subtreeHeight;
-        if (ancestorDepth + subDepth > AmProtocol.AM_MAX_TREE_DEPTH) {
-            subDepth = subtreeDepth(baseNodes, stagedNodes, childId, 0);
-            child.subtreeHeight = subDepth;
-            if (ancestorDepth + subDepth > AmProtocol.AM_MAX_TREE_DEPTH) {
-                throw new AlienViewReconciler.PatchValidationException("OP_INSERT_CHILD: combined subtree depth exceeds 256");
-            }
-        }
-        parent.childrenRaw.addLongAt(idx, childId);
-        child.parentId = parentId;
-        int candH = subDepth + 1;
-        if (parent.subtreeHeight < candH) parent.subtreeHeight = candH;
-        for (long upId = parent.parentId; upId != 0L; ) {
-            candH++;
-            AlienViewReconciler.ShadowNode anc = overlayGet(baseNodes, stagedNodes, upId);
-            if (anc == null) break;
-            if (anc.subtreeHeight < candH) {
-                AlienViewReconciler.ShadowNode ancMut = requireOverlayNodeMut(baseNodes, stagedNodes, upId, "OP_INSERT_CHILD ancestor");
-                ancMut.subtreeHeight = candH;
-                upId = ancMut.parentId;
-            } else {
-                upId = anc.parentId;
-            }
-        }
     }
 }
