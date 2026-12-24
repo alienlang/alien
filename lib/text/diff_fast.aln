@@ -96,10 +96,18 @@
     (let ((h1 (fx* (fxxor h (fxshr h 29)) 2654435761)))
       (fxand (fxxor h1 (fxshr h1 29)) 2147483647)))
 
-  ;; Fast 31-bit hash of s[p..p+w): inline word loads for <= 42 B, hardware-speed bytes-xxh64-low for > 42 B.
+  ;; Pure read-only 7-byte stride hash loop for lines > 42 B (zero runtime calls -> preserves PWF in intern-a/b-fast).
+  (def- hash-long-loop ((s str) (p i64) (lim i64) (h i64)) -> i64
+    (if (fx>= p lim)
+      h
+      (hash-long-loop s (fx+ p 7) lim (mix-w h (bytes-u56-at s p)))))
+
+  ;; Fast 31-bit hash of s[p..p+w): pure inline word loads (<= 42 B) + pure 7B loop (> 42 B), zero runtime calls.
   (def- hash-range ((s str) (p i64) (w i64)) -> i64
     (cond
-      ((fx> w 42) (fxand (bytes-xxh64-low s p (fx+ p w) 0) 2147483647))
+      ((fx> w 42)
+       (let ((e (fx+ p w)))
+         (fin-hash (mix-w (hash-long-loop s p (fx- e 7) (fx+ w 1)) (bytes-u56-at s (fx- e 7))))))
       ((fx>= w 29)
        (let* ((e (fx+ p w))
               (h0 (mix-w (fx+ w 1) (bytes-u56-at s p)))
