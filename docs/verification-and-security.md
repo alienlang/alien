@@ -620,13 +620,13 @@ Every detail below defines what a Lean 4 theorem over extracted Alien code **doe
 ### Complete Lean 4 Verification Inventory
 
 Across `bench/verify/**/*.lean` (excluding negative refutation fixtures `*_neg_*.lean`),
-**408** Lean 4 proof files prove **15,250 public / 21,823 total deduplicated theorems** with
+**410** Lean 4 proof files prove **15,302 public / 21,953 total deduplicated theorems** with
 **`0 sorry`** and **`0 axiom`** (shared `alien-lean` prelude theorems live once in
 [`bench/verify/AlienPrelude.lean`](../bench/verify/AlienPrelude.lean); totals include private
 helpers).
 
 `make check-lean-extraction` runs the fast zero-Lean parallel extraction-drift gate
-([`bench/verify/check-lean-extraction.aln`](../bench/verify/check-lean-extraction.aln), `~5-10 s` across 139
+([`bench/verify/check-lean-extraction.aln`](../bench/verify/check-lean-extraction.aln), `~5-10 s` across 140
 deterministic checks covering 100% of `alien-lean`, `os_*_extract`, `os_whole_audit`, `audio_rt`,
 `mvc-privacy`, browser, and Web W7/W8 targets plus all `check*extraction.aln` scripts with fail-closed
 `--check-manifest` auditing, transitive `.aln` import closure, and `< 0.2 s` targeted `--trusted-mode`
@@ -639,7 +639,7 @@ promotion into `.github/workflows/multi-target.yml`).
 `make verify` runs the core suites and live compiler gates together with:
 - **Runtime, TV, ML, MoE, crypto, MVC, Zstd, Checked Codec Emitter, f32 Math, SwissTable, Checked
   Wire/DNS/WebSocket/ASN.1/QUIC/TLS
-  1.3/HTTP/2/CBOR/Protobuf/MessagePack/JWT/HTTP/1.1/URI/PEM/X.509/COSE/Multipart/SSHv2/ELF64/PE32+COFF/Mach-O/PCAP+PCAPNG/NetPkt/RTP+RTCP/PNG/Tar/Zip/Gzip+Zlib/XAOA/GIF/WAV/BMP/WebP/Zstd/LZ4/FLAC/JPEG/Bzip2/XZ/Brotli/TTF/Snappy/SQLite3/Ogg/MP4/TIFF
+  1.3/HTTP/2/CBOR/Protobuf/MessagePack/JWT/HTTP/1.1/URI/PEM/X.509/COSE/Multipart/SSHv2/ELF64/PE32+COFF/Mach-O/PCAP+PCAPNG/NetPkt/RTP+RTCP/PNG/Tar/Zip/Gzip+Zlib/XAOA/GIF/WAV/BMP/WebP/Zstd/LZ4/FLAC/JPEG/Bzip2/XZ/Brotli/TTF/Snappy/SQLite3/Ogg/MP4/TIFF/Parquet/EBML
   Codecs & TV x86-64 / Validators:** `make verify-acr`, `make verify-tv`, `make verify-ml`,
   `make verify-moe`, `make verify-crypto`, `make verify-mvc`, `make verify-zstd`, `make verify-codec`,
   `make verify-f32-math`, `make verify-swiss-map`, `make verify-wire-checked`, `make verify-dns-checked`,
@@ -657,7 +657,7 @@ promotion into `.github/workflows/multi-target.yml`).
   `make verify-pe-checked`, `make verify-snappy-checked`, `make verify-macho-checked`,
   `make verify-sqlite-checked`, `make verify-ogg-checked`, `make verify-mp4-checked`,
   `make verify-pcap-checked`, `make verify-net-pkt-checked`, `make verify-rtp-rtcp-checked`,
-  `make verify-brotli-checked`, `make verify-tiff-checked`, `make verify-parquet-checked`, `make verify-tv-x86`, `make verify-tv-validators`
+  `make verify-brotli-checked`, `make verify-tiff-checked`, `make verify-parquet-checked`, `make verify-ebml-checked`, `make verify-tv-x86`, `make verify-tv-validators`
 - **Parallel domain batch (`make verify-domains`):** `verify-web-core`, `verify-wave6`, `verify-wave7`, `verify-wave75`, `verify-wave8`, `verify-db`, `verify-db-mobile`, `verify-media`, `verify-dw`, `verify-playground`, `verify-browser`, `verify-touch`, `verify-contracts`
 - **OS, Typed Alien-S, interlock, audio, games, mobile ML, diffusion, OpenTelemetry, AlienTrain-GPU,
   AlienVLM, AlienDW-GPU & Typed Extraction Support/Pilots:** `make verify-os`, `make verify-os-extract`,
@@ -3609,6 +3609,109 @@ promotion into `.github/workflows/multi-target.yml`).
     source span counts. For closed `decide +kernel` witnesses, it also proves the negated claim on the
     mutant, so a stuck reduction on its own cannot count as a kill. The gate also runs 500,000 generated
     cases, 2,400 guard cases and 10,000 raw byte inputs.
+- **Checked RFC 8794 EBML v1 & Matroska/WebM Anti-CVE Framing Codec & Canonical Single-Track Encoder (`bench/verify/ebml_checked/`):**
+  - **Directory / Files:** [`bench/verify/ebml_checked/`](../bench/verify/ebml_checked/) (`EbmlCheckedExtracted`, `EbmlCheckedProof`)
+  - **Files:** 2
+  - **Public Theorems:** 52
+  - **Total Theorems:** 130
+  - **Make Target / Notes:** `make verify-ebml-checked` checks the 48th checked codec. It runs under
+    `make verify` and `make check`, pins Lean
+    4.36.0 and checks byte-identical `alien-lean --typed` extraction of all 76 typed production roots from
+    [`lib/ebml_checked.aln`](../lib/ebml_checked.aln) via
+    [`check-lean-extraction.aln --suite ebml-checked`](../bench/verify/check-lean-extraction.aln), Init-only Lean
+    4.36.0 proofs (`33` public / `111` total in `EbmlCheckedProof.lean` with `0` `AValModel`, `0 eval*_eq`,
+    `0 sorry`, and `0` custom axioms, plus `19` public / `19` total in `EbmlCheckedExtracted.lean`: `13`
+    extracted `*_spec` structural/fuel-preservation lemmas for recursive definitions whose termination is
+    checked by Lean directly, and `6` `*_aval_bridge` typed-to-`AVal` bridge theorems;
+    `EbmlCheckedExtracted.lean` carries `variable [AValModel]` for byte-vector builtins). **Policy flag
+    bitmask (`0..31`, checked by `ebml-flags-valid?`):** bit `1` = require WebM `DocType`, bit `2` = require
+    Matroska or WebM `DocType`, bit `4` = forbid unknown-size VINTs, bit `8` = require `Info` and at least
+    one `TrackEntry` in `Tracks` (does not require `Cluster`), bit `16` = forbid trailing bytes past Segment
+    end. **Canonical return codes:** validator `ebml-validate-into` returns `0` on valid framing or
+    deterministic error `-1..-11` (`-1` invalid policy flags outside `0..31`, caps `<= 0`, slice bounds, or
+    short `< 10`-slot `meta`; `-2` missing/truncated EBML header magic `1A 45 DF A3` or Element ID VINT; `-3`
+    malformed, zero, overlong, or all-ones Element ID; `-4` malformed, zero, truncated, or width-exceeding
+    VINT size; `-5` forbidden unknown-size VINT on non-Segment/non-Cluster elements or under flag `4`; `-6`
+    malformed EBML Header, invalid/duplicate header fields, or non-printable/empty `DocType`; `-7` missing
+    Segment, duplicate `Info`/`Tracks` (strict single-instance profile rejecting recurring duplicate
+    `Info`/`Tracks` copies), duplicate
+    `TimestampScale`/`TrackNumber`/`TrackType`/`CodecID`/`TrackUID`/`FlagLacing`/`DefaultDuration`, missing
+    `TrackUID`, zero `TimestampScale`/`DefaultDuration`, all-zero or empty `TrackUID`/`DefaultDuration`,
+    invalid `TrackTimestampScale` width outside `{0, 4, 8}`, late `Tracks`, short non-global Segment
+    child ID or invalid CRC framing in `Info`/`Tracks`/`TrackEntry`/`Segment`; `-8` DocType policy mismatch, malformed `Block`/`SimpleBlock`/`BlockGroup`,
+    oversized `Block`/`SimpleBlock` exceeding `max-block-bytes`, forbidden reserved flags, single-frame
+    lacing, Xiph/Fixed/EBML lacing bounds overflow, undeclared track reference or `FlagLacing=0` lacing
+    violation for tracks `1..150` when `Tracks` precedes `Cluster`; `-9` `max-elements`/`max-tracks`/
+    `max-depth` exceeded, `TrackNumber > 150` (explicit fail-closed in `TrackEntry` and `SimpleBlock`/
+    `Block`), or missing `Info`/`Tracks` under flag `8`; `-10` trailing bytes past Segment end under flag
+    `16` including chained documents after an unknown-sized Segment; `-11` truncated child element, child
+    overrunning parent boundary, missing/duplicate/oversized (`> 8 B`) `Cluster Timestamp` (`0xE7`),
+    oversized (`> 8 B`) `BlockDuration` (`0x9B`) or `ReferenceBlock` (`0xFB`), or invalid CRC framing
+    in `Cluster` or `BlockGroup`). Encoder preflight returns `>= 0` encoded size on success, `-1` on invalid arguments/
+    bounds, or `-12` on undersized destination buffer (`dst` untouched). **Universal theorems (30 in
+    `EbmlCheckedProof.lean` + 19 extracted):** full-width TrackNumber classification, independent
+    transport of six masks through Tracks, Segment, Void and SimpleBlock continuations, late Tracks
+    rejection, four-byte Segment child IDs with global exceptions, first-child CRC placement, unknown Cluster
+    resumption, exact Segment ID and size errors, bounds/span & division/modulo arithmetic
+    (`ebml_bounds_span_and_arith_universal`), policy flags `0..31` & 10-slot metadata dirty-reuse/short-meta
+    hygiene (`ebml_flags_and_meta_hygiene_universal`), all VINT table widths `1..8` including `vint-all1`,
+    `vint-data-mask`, `vint-marker`, `vint-id-min` (`0x80` allowed per RFC 9559 s4.2), and
+    `vint-signed-bias` widths `1..8` (`ebml_vint_tables_and_width_universal`), big-endian readers `read-be`
+    across all widths `0..8`, zero-length uint defaults, and exact 1..8-byte `bytes-any-nonzero?` iff
+    theorem accepting full 64-bit `TrackUID`/`TimestampScale`/`DefaultDuration` up to `2^64 - 1`
+    (`ebml_read_be_and_uint_universal`), EBML magic iff (`ebml_has_magic_iff_universal`), Element ID VINT
+    decoding accepting `0x80` and rejecting `0xFF`/overlong multi-byte IDs
+    (`ebml_read_vint_id_at_universal`), Element Data Size VINT decoding
+    (`ebml_read_vint_size_at_universal`), RFC 8794 s7.4 NUL-terminated printable ASCII `DocType`/`CodecID`
+    validation (`ebml_doctype_and_ascii_printable_universal`), EBML Header child predicates & header loop
+    populating slots `0..5, 9` (`ebml_header_child_predicates_universal`, `ebml_scan_header_loop_universal`),
+    Xiph and EBML lacing with raw VINT first frame size `0xFF = 127` (`ebml_xiph_lacing_universal`,
+    `ebml_ebml_lacing_universal`), Block/SimpleBlock framing, raw VINT `TrackNumber`, zero-alloc `O(1)`
+    three-50-bit-mask `block-track-ok?` track-reference & `FlagLacing` enforcement over tracks `1..150`, and
+    fail-closed `TrackNumber > 150 -> -9` (`ebml_validate_block_payload_universal`), `Info` (64-bit nonzero
+    `TimestampScale` + 0B default `1000000`), `TrackEntry` (required `TrackUID`, duplicate
+    `TrackType`/`CodecID`/`TrackUID`/`FlagLacing`/`DefaultDuration`, 64-bit `DefaultDuration`,
+    `TrackTimestampScale` width `{0, 4, 8}`), `Tracks` (3x50-bit mask bitwise-OR accumulation, duplicate
+    `TrackNumber -> -7`, `TrackNumber > 150 -> -9`), `BlockGroup` (exact 1 `Block`,
+    `BlockDuration`/`ReferenceBlock` `> 8 B -> -11`), `Cluster` (unknown-size termination on Segment-level/
+    top-level IDs, required single `Timestamp` `0xE7`, `CRC-32 != 4 -> -11`, `max-depth < 3`/`max-elements`
+    `-> -9`, recursive continuation after valid `BlockGroup`), and `Segment` (flag `8` requiring both `Info`
+    and `Tracks`, RFC 8794 s6.2 unknown-size boundary termination on top-level `EBML`/`Segment` IDs)
+    scanners (`ebml_info_scanner_universal`, `ebml_track_entry_scanner_universal`,
+    `ebml_tracks_scanner_universal`, `ebml_blockgroup_scanner_universal`, `ebml_cluster_scanner_universal`,
+    `ebml_segment_scanner_universal`), top-level entry guards & policy
+    (`ebml_validate_into_guards_and_policy_universal`), VINT size length widths `1..8` & preflight write
+    safety (`ebml_vint_size_len_and_write_vint_universal`), canonical single-track VP9 WebM (`Video` `0xE0`
+    32x24) & Opus Matroska (`Audio` `0xE1` 48 kHz stereo + `CodecDelay` 6500000 ns + `SeekPreRoll`
+    80000000 ns + 19 B `OpusHead`) encoder sizing/preflight/error-unchanged/payload-identity/canary safety
+    (`ebml_encode_webm_single_block_size_check_and_untouched_universal`,
+    `ebml_encode_webm_single_block_payload_and_canary_universal`), and complete error messages & wrappers
+    (`ebml_err_msg_and_wrappers_universal`). **Concrete witness theorems (3):** VP9 WebM & Opus Matroska
+    encoder -> `ebml-validate-into` round-trip (`witness_ebml_encode_roundtrip_webm_and_matroska`),
+    Xiph/Fixed/EBML lacing & `BlockGroup` with raw VINT `0xFF` (`witness_ebml_lacing_modes_and_blockgroup`),
+    and anti-CVE error codes (`witness_ebml_anti_cve_error_codes`). **Honest framing & metadata scope:**
+    `ebml_checked` validates a strict single-instance EBML v1 (RFC 8794) + Matroska/WebM (RFC 9559)
+    container framing profile (rejecting recurring duplicate `Info`/`Tracks` copies with `-7`), VINTs,
+    Header, Segment, Info, Tracks, TrackEntry (requiring `TrackUID`, with zero-alloc `O(1)` single-pass
+    track-reference and `FlagLacing` enforcement via two sets of three 50-bit masks, rejecting all
+    unsigned TrackNumbers above 150 with `-9`), Cluster (requiring exactly one `Timestamp`), BlockGroup,
+    and SimpleBlock/Block lacing. This profile requires `Tracks`, if present, before the first Cluster
+    even with a SeekHead. Without flag 8, trackless inputs are allowed and references cannot be checked
+    against declarations. Direct Segment children require four-byte IDs except `Void` and `CRC-32`.
+    In all seven traversed masters a CRC must be the first child, occur once at most and have four
+    payload bytes (invalid Header CRC: `-6`). Elementary VP9/Opus/AV1/H.264 decoding, CRC recomputation,
+    multi-track muxing, recurring `Info`/`Tracks` copies, and Chapters/Tags/Attachments semantic decoding
+    live outside this framing codec. 100% `#print axioms`-audited, plus the checked-in
+    [`test-ebml-mutants.aln`](../bench/verify/ebml_checked/test-ebml-mutants.aln) gate verifying `100/100`
+    target-pinned real-production semantic mutants KILLED across all `33/33` `EbmlCheckedProof.lean` public
+    theorems on Lean 4.36.0. Only exit 1 with a substantive target error counts, never placeholder
+    text or any resource or interruption failure in either stream. The gate also runs `500,000` structured +
+    `10,000` raw random-byte + `10,000` valid-prefix randomized fuzz iterations (`41/41` buckets, `0`
+    violations, stage reachability reported) + host `ffmpeg`/`ffprobe` interop (6 FFmpeg->Alien including
+    live, piped, DASH and AV1; 2 Alien->FFprobe/FFmpeg including VP9 32x24 and Opus 48 kHz stereo).
+    With complete demuxed Opus packets, `+noparse+nofillin` avoids a redundant parser flush; require
+    empty error-level stderr, 648 decoded samples per channel and 2592 PCM bytes. Clean-room checked-wire
+    pattern inspired by [`anthropics/rattle`](https://github.com/anthropics/rattle).
 - **AlienServe-Scale Multi-GPU Tensor Parallelism (Sharding, Staging Slab & Collective Protocol Models):**
   - **Directory / Files:** [`bench/verify/serve_scale/`](../bench/verify/serve_scale/) (`TpShardArenaProofs`, `TpCollectiveProtocolProofs`)
   - **Files:** 2
@@ -3672,9 +3775,9 @@ promotion into `.github/workflows/multi-target.yml`).
   - **Make Target / Notes:** `make verify-browser-render` (also run by `make verify` and `make check`; Tier-1 mechanically extracted Lean 4.36.0 proofs over zero-import pure [`lib/browser/render_math.aln`](../lib/browser/render_math.aln) with 42 mirrored production kernels = 21 direct 1-to-1 full-definition mirrors plus 21 structurally pinned compound/sub-AST kernels and 0 unpinned standalone exports, mechanically pinned with strict export uniqueness, per-file exact qualified helper checks, anti-shadowing checks, full ordered signatures, and O(N) structural AST checks across 35 production function pins in 10 `lib/browser/*.aln` modules plus 7 resolved-import pins and 5 transitive helper pins in `lib/common_util.aln` and `lib/browser/limits.aln` by [`bench/verify/browser/check-browser-render-extraction.aln`](../bench/verify/browser/check-browser-render-extraction.aln), verifying CSS number and math-expression bit packing, exact `10^8` scanner overflow threshold, box sizing and min/max clamping against exact mathematical percentages, Q4 floor/span clipping, 8-byte-headroom `fill-end`/`u64-lane?` guard equivalence and zero-trap `AVal` bounds, sc=2 text and card-band guards establishing all admission invariants (`min_p <= plen`, text-range, width/height, `w = tw`, exact `band-lo`/`band-hi`, and `body1` row-length invariants), and `div255`/gradient/alpha-blend ranges and monotonicity; `0 sorry`, `0` custom axioms, paired with differential production parity and exhaustive 16,777,216/16,777,216 byte-triple `v15-blend-channel`, 65,536/65,536 byte-pair `v15-eff-opacity`, and 65,026/65,026 `[0..65025]` `v15-div255-exact` oracle checks in [`tests/browser/test_browser_render_math.aln`](../tests/browser/test_browser_render_math.aln))
 - **Total:**
   - **Directory / Files:** `bench/verify/**/*.lean`
-  - **Files:** **408**
-  - **Public Theorems:** **15,250**
-  - **Total Theorems:** **21,823**
+  - **Files:** **410**
+  - **Public Theorems:** **15,302**
+  - **Total Theorems:** **21,953**
   - **Make Target / Notes:** **`0 sorry`, `0 axiom`**
 
 **Additional AlienWeb safety proofs:**

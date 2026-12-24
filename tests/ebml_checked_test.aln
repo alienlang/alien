@@ -1,0 +1,1046 @@
+;;; tests/ebml_checked_test.aln -- EBML v1 (RFC 8794) + Matroska / WebM
+;;; Anti-CVE Checked Validator, Canonical Single-Track Encoder, Zero-Alloc Reuse
+;;; & Multi-Target Test Suite (`--caps none --strict-types --fail-on-opt-fallback`).
+;;; Clean-room checked-wire pattern inspired by anthropics/rattle
+;;; (https://github.com/anthropics/rattle, Anthropic PBC, Apache-2.0).
+
+(import ebml_checked :as eb)
+
+;; Write byte values from `xs` into `out` starting at index `i`.
+(def- u8-list-loop ((out !u8-vec) (i i64) (xs (list i64))) -> !u8-vec
+  (if (null xs) out (u8-list-loop (u8-vec-set out i (car xs)) (fx+ i 1) (cdr xs))))
+
+;; Construct a `u8-vec` from a list of byte values.
+(def- u8-of ((xs (list i64))) -> u8-vec
+  (u8-list-loop (u8-vec-make (length xs) 0) 0 xs))
+
+;; Copy `src[so..so+n)` into `dst[dp..dp+n)`.
+(def- copy-u8 ((dst !u8-vec) (dp i64) (src &u8-vec) (so i64) (i i64) (n i64)) -> !u8-vec
+  (if (fx>= i n) dst
+    (copy-u8 (u8-vec-set dst (fx+ dp i) (u8-vec-ref src (fx+ so i))) dp src so (fx+ i 1) n)))
+
+;; Concatenate two `u8-vec`s.
+(def- concat-u8 ((a u8-vec) (b u8-vec)) -> u8-vec
+  (let* ((na (u8-vec-len a))
+         (nb (u8-vec-len b))
+         ((o0 !u8-vec) (u8-vec-make (fx+ na nb) 0))
+         ((o1 !u8-vec) (copy-u8 o0 0 a 0 0 na)))
+    (copy-u8 o1 na b 0 0 nb)))
+
+;; Concatenate three `u8-vec`s.
+(def- concat3 ((a u8-vec) (b u8-vec) (c u8-vec)) -> u8-vec
+  (concat-u8 (concat-u8 a b) c))
+
+;; Return true iff all bytes in `buf[i..end)` equal `val`.
+(def- all-u8-eq? ((buf &u8-vec) (i i64) (end i64) (val i64)) -> bool
+  (cond
+    ((fx>= i end) t)
+    ((not (fx= (u8-vec-ref buf i) val)) nil)
+    (t (all-u8-eq? buf (fx+ i 1) end val))))
+
+;; Return true iff `a[ao..ao+n)` equals `b[bo..bo+n)`.
+(def- u8-slice-eq? ((a &u8-vec) (ao i64) (b &u8-vec) (bo i64) (i i64) (n i64)) -> bool
+  (cond
+    ((fx>= i n) t)
+    ((not (fx= (u8-vec-ref a (fx+ ao i)) (u8-vec-ref b (fx+ bo i)))) nil)
+    (t (u8-slice-eq? a ao b bo (fx+ i 1) n))))
+
+;; Return true iff all slots `i..end` of `v` equal `val`.
+(def- all-i64-eq? ((v &i64-vec) (i i64) (end i64) (val i64)) -> bool
+  (cond
+    ((fx>= i end) t)
+    ((not (fx= (i64-vec-ref v i) val)) nil)
+    (t (all-i64-eq? v (fx+ i 1) end val))))
+
+;; Fill `v[i..n)` with deterministic pseudo-random bytes.
+(def- fill-pay-loop ((v !u8-vec) (i i64) (n i64)) -> !u8-vec
+  (if (fx>= i n) v
+    (fill-pay-loop (u8-vec-set v i (fxand (fx+ (fx* i 37) 19) 255)) (fx+ i 1) n)))
+
+;; Build a deterministic payload of length `n`.
+(def- make-pay ((n i64)) -> u8-vec
+  (fill-pay-loop (u8-vec-make n 0) 0 n))
+
+;; Wrap `body` with a 1-byte Element ID + VINT data size.
+(def- elem1 ((id1 i64) (body u8-vec)) -> u8-vec
+  (let* ((n (u8-vec-len body))
+         (sw (eb/ebml-vint-size-len n))
+         ((h0 !u8-vec) (u8-vec-make (fx+ 1 sw) 0))
+         ((h1 !u8-vec) (eb/ebml-write-vint-size (u8-vec-set h0 0 id1) 1 n)))
+    (concat-u8 h1 body)))
+
+;; Wrap `body` with a 4-byte Element ID + VINT data size (or unknown-size if `unk`).
+(def- elem4 ((b0 i64) (b1 i64) (b2 i64) (b3 i64) (body u8-vec) (unk bool)) -> u8-vec
+  (let* ((n (u8-vec-len body))
+         (sw (if unk 1 (eb/ebml-vint-size-len n)))
+         ((h0 !u8-vec) (u8-vec-make (fx+ 4 sw) 0))
+         ((h1 !u8-vec) (u8-vec-set (u8-vec-set (u8-vec-set (u8-vec-set h0 0 b0) 1 b1) 2 b2) 3 b3))
+         ((h2 !u8-vec) (if unk (u8-vec-set h1 4 255) (eb/ebml-write-vint-size h1 4 n))))
+    (concat-u8 h2 body)))
+
+;; Build canonical minimal EBML Header for DocType "webm" (`kind=1`), "matroska" (`kind=2`), or "demo" (`kind=3`).
+(def- mk-ebml-hdr ((kind i64)) -> u8-vec
+  (let ((body
+          (cond
+            ((fx= kind 1)
+             (u8-of (list 66 134 129 1 66 247 129 1 66 242 129 4 66 243 129 8
+                          66 130 132 119 101 98 109 66 135 129 4 66 133 129 2)))
+            ((fx= kind 2)
+             (u8-of (list 66 134 129 1 66 247 129 1 66 242 129 4 66 243 129 8
+                          66 130 136 109 97 116 114 111 115 107 97 66 135 129 4 66 133 129 2)))
+            (t
+             (u8-of (list 66 134 129 1 66 247 129 1 66 242 129 4 66 243 129 8
+                          66 130 132 100 101 109 111 66 135 129 4 66 133 129 2))))))
+    (elem4 26 69 223 163 body nil)))
+
+;; Build minimal canonical WebM file via encoder helper.
+(def- mk-valid-webm ((pay-len i64)) -> u8-vec
+  (let* ((pay (make-pay pay-len))
+         (sz (eb/ebml-encode-webm-single-block-size 1 1 pay-len)))
+    (eb/ebml-encode-webm-single-block-into (u8-vec-make sz 0) 0 1 1 pay 0 pay-len)))
+
+;; Verify all valid policy flags `0..31`.
+(def- check-flags-loop ((f i64)) -> bool
+  (if (fx> f 31) t (and (eb/ebml-flags-valid? f) (check-flags-loop (fx+ f 1)))))
+
+;; Verify undersized metadata vectors `0..9` are cleared to -1 on validation.
+(def- check-short-meta-loop ((mlen i64) (valid u8-vec)) -> bool
+  (if (fx>= mlen 10) t
+    (let* (((m0 !i64-vec) (i64-vec-make mlen 77))
+           ((m1 !i64-vec) (eb/ebml-validate-into valid 0 (u8-vec-len valid) 0 100 16 8 65536 m0)))
+      (and (fx= (eb/ebml-meta-rc m1) -1)
+           (all-i64-eq? m1 0 mlen -1)
+           (check-short-meta-loop (fx+ mlen 1) valid)))))
+
+;; Test flags 0..31, invalid flags, bounds, caps, MAX_FIXNUM caps, and short meta clearing 0..9.
+(def- test-args-flags-meta () -> bool
+  (let* ((v (mk-valid-webm 8))
+         (n (u8-vec-len v))
+         (mf 1152921504606846975)
+         ((m-ok !i64-vec) (eb/ebml-validate-into v 0 n 29 mf mf mf mf (eb/ebml-meta-new))))
+    (and (check-flags-loop 0)
+         (not (eb/ebml-flags-valid? -1))
+         (not (eb/ebml-flags-valid? 32))
+         (not (eb/ebml-flags-valid? 999))
+         (check-short-meta-loop 0 v)
+         (fx= (eb/ebml-validate v 0 n -1 100 16 8 65536) -1)
+         (fx= (eb/ebml-validate v 0 n 32 100 16 8 65536) -1)
+         (fx= (eb/ebml-validate v -1 n 0 100 16 8 65536) -1)
+         (fx= (eb/ebml-validate v 5 4 0 100 16 8 65536) -1)
+         (fx= (eb/ebml-validate v 0 (fx+ n 1) 0 100 16 8 65536) -1)
+         (fx= (eb/ebml-validate v 0 n 0 0 16 8 65536) -1)
+         (fx= (eb/ebml-validate v 0 n 0 100 0 8 65536) -1)
+         (fx= (eb/ebml-validate v 0 n 0 100 16 0 65536) -1)
+         (fx= (eb/ebml-validate v 0 n 0 100 16 8 0) -1)
+         (fx= (eb/ebml-meta-rc m-ok) 0)
+         (fx= (i64-vec-ref m-ok 1) 1)
+         (fx= (i64-vec-ref m-ok 6) 1)
+         (fx= (i64-vec-ref m-ok 7) 1)
+         (fx= (i64-vec-ref m-ok 8) 1)
+         (eb/ebml-valid? v 0 n 29 mf mf mf mf))))
+
+;; Verify VINT size write/read roundtrip and canary preservation for `val` of expected width `exp-w`.
+(def- check-vint-rt ((val i64) (exp-w i64)) -> bool
+  (let* (((d0 !u8-vec) (u8-vec-make 16 170))
+         ((d1 !u8-vec) (eb/ebml-write-vint-size d0 3 val))
+         (got (eb/ebml-read-vint-size-at d1 3 16 8)))
+    (and (fx= (eb/ebml-vint-size-len val) exp-w)
+         (fx= got val)
+         (all-u8-eq? d1 0 3 170)
+         (all-u8-eq? d1 (fx+ 3 exp-w) 16 170))))
+
+;; Test RFC 8794 / RFC 9559 s4.2 VINT width, Element ID (incl. 0x80 ChapterDisplay), Data Size, and write roundtrips.
+(def- test-vints () -> bool
+  (let* ((id-chdisp (u8-of (list 128)))
+         (id-81 (u8-of (list 129)))
+         (id1 (u8-of (list 163)))
+         (id2 (u8-of (list 66 134)))
+         (id2-min (u8-of (list 64 127)))
+         (id3 (u8-of (list 42 215 177)))
+         (id4 (u8-of (list 26 69 223 163)))
+         (id-bad-w5 (u8-of (list 8 1 2 3 4)))
+         (id-bad-all1 (u8-of (list 255)))
+         (id-bad-overlong0 (u8-of (list 64 0)))
+         (id-bad-overlong1 (u8-of (list 64 1)))
+         (id-trunc (u8-of (list 26 69 223)))
+         (unk1 (u8-of (list 255)))
+         (unk2 (u8-of (list 127 255)))
+         (unk4 (u8-of (list 31 255 255 255)))
+         (unk8 (u8-of (list 1 255 255 255 255 255 255 255)))
+         (sz-zero-b0 (u8-of (list 0 1 2 3))))
+    (and (fx= (eb/ebml-vint-width 0) 0)
+         (fx= (eb/ebml-vint-width -1) 0)
+         (fx= (eb/ebml-vint-width 256) 0)
+         (fx= (eb/ebml-vint-width 128) 1)
+         (fx= (eb/ebml-vint-width 64) 2)
+         (fx= (eb/ebml-vint-width 32) 3)
+         (fx= (eb/ebml-vint-width 16) 4)
+         (fx= (eb/ebml-vint-width 8) 5)
+         (fx= (eb/ebml-vint-width 4) 6)
+         (fx= (eb/ebml-vint-width 2) 7)
+         (fx= (eb/ebml-vint-width 1) 8)
+         ;; Valid ID widths 1..4 including RFC 9559 s4.2 0x80 ChapterDisplay (M1)
+         (fx= (eb/ebml-read-vint-id-at id-chdisp 0 1) 1025)
+         (fx= (eb/ebml-read-vint-id-at id-81 0 1) 1033)
+         (fx= (eb/ebml-read-vint-id-at id1 0 1) (fx+ (fx* 163 8) 1))
+         (fx= (eb/ebml-read-vint-id-at id2-min 0 2) (fx+ (fx* 16511 8) 2))
+         (fx= (eb/ebml-read-vint-id-at id2 0 2) (fx+ (fx* 17030 8) 2))
+         (fx= (eb/ebml-read-vint-id-at id3 0 3) (fx+ (fx* 2807729 8) 3))
+         (fx= (eb/ebml-read-vint-id-at id4 0 4) (fx+ (fx* 440786851 8) 4))
+         ;; Malformed & truncated IDs (-2 / -3)
+         (fx= (eb/ebml-read-vint-id-at id1 0 0) -2)
+         (fx= (eb/ebml-read-vint-id-at id-trunc 0 3) -2)
+         (fx= (eb/ebml-read-vint-id-at id-bad-w5 0 5) -3)
+         (fx= (eb/ebml-read-vint-id-at id-bad-all1 0 1) -3)
+         (fx= (eb/ebml-read-vint-id-at id-bad-overlong0 0 2) -3)
+         (fx= (eb/ebml-read-vint-id-at id-bad-overlong1 0 2) -3)
+         ;; Unknown-size VINTs (-100) across widths 1, 2, 4, 8
+         (fx= (eb/ebml-read-vint-size-at unk1 0 1 8) -100)
+         (fx= (eb/ebml-read-vint-size-at unk2 0 2 8) -100)
+         (fx= (eb/ebml-read-vint-size-at unk4 0 4 8) -100)
+         (fx= (eb/ebml-read-vint-size-at unk8 0 8 8) -100)
+         ;; Max-size-len enforcement and bad size VINT (-4)
+         (fx= (eb/ebml-read-vint-size-at unk2 0 2 1) -4)
+         (fx= (eb/ebml-read-vint-size-at unk8 0 8 7) -4)
+         (fx= (eb/ebml-read-vint-size-at sz-zero-b0 0 4 8) -4)
+         (fx= (eb/ebml-read-vint-size-at unk4 0 3 8) -4)
+         (fx= (eb/ebml-read-vint-size-at unk1 0 1 0) -4)
+         (fx= (eb/ebml-read-vint-size-at unk1 0 1 9) -4)
+         ;; Size VINT roundtrips across all 8 widths
+         (check-vint-rt 0 1)
+         (check-vint-rt 126 1)
+         (check-vint-rt 127 2)
+         (check-vint-rt 16382 2)
+         (check-vint-rt 16383 3)
+         (check-vint-rt 2097150 3)
+         (check-vint-rt 2097151 4)
+         (check-vint-rt 268435454 4)
+         (check-vint-rt 268435455 5)
+         (check-vint-rt 34359738366 5)
+         (check-vint-rt 34359738367 6)
+         (check-vint-rt 4398046511102 6)
+         (check-vint-rt 4398046511103 7)
+         (check-vint-rt 562949953421310 7)
+         (check-vint-rt 562949953421311 8)
+         (check-vint-rt 72057594037927934 8)
+         (fx= (eb/ebml-vint-size-len -1) -1)
+         (fx= (eb/ebml-vint-size-len 72057594037927935) -1)
+         ;; Atomic VINT writer OOB preflight leaves dst 100% untouched
+         (all-u8-eq? (eb/ebml-write-vint-size (u8-vec-make 4 170) 3 200) 0 4 170)
+         (all-u8-eq? (eb/ebml-write-vint-size (u8-vec-make 4 170) -1 5) 0 4 170)
+         (all-u8-eq? (eb/ebml-write-vint-size (u8-vec-make 4 170) 4 5) 0 4 170))))
+
+;; Test error codes -2..-11, EBML Header, Segment, unknown-size boundaries (H3), NUL strings & empty uint defaults (M5).
+(def- test-header-and-segment-errors () -> bool
+  (let* ((hdr-webm (mk-ebml-hdr 1))
+         (hdr-mkv (mk-ebml-hdr 2))
+         (hdr-other (mk-ebml-hdr 3))
+         (empty-seg (elem4 24 83 128 103 (u8-of nil) nil))
+         (unk-seg (elem4 24 83 128 103 (u8-of nil) t))
+         (bad-magic (u8-of (list 0 0 0 0 128)))
+         (short-magic (u8-of (list 26 69 223 163)))
+         (bad-id-hdr (concat-u8 (elem4 26 69 223 163 (u8-of (list 255 129 1)) nil) empty-seg))
+         (oob-hdr-sz (u8-of (list 26 69 223 163 140 66 134 129 1)))
+         (unk-hdr (elem4 26 69 223 163 (u8-of (list 66 130 132 119 101 98 109)) t))
+         (no-dt-hdr (concat-u8 (elem4 26 69 223 163 (u8-of (list 66 134 129 1)) nil) empty-seg))
+         (dup-dt-hdr (concat-u8 (elem4 26 69 223 163
+                                       (u8-of (list 66 130 132 119 101 98 109 66 130 132 119 101 98 109))
+                                       nil) empty-seg))
+         (bad-dtv-hdr (concat-u8 (elem4 26 69 223 163
+                                        (u8-of (list 66 130 132 119 101 98 109 66 135 129 4 66 133 129 5))
+                                        nil) empty-seg))
+         (non-ascii-dt (concat-u8 (elem4 26 69 223 163 (u8-of (list 66 130 132 119 1 98 109)) nil) empty-seg))
+         ;; M5: NUL-terminated ASCII strings (RFC 8794 s7.4) + zero-length uint defaults (RFC 8794 s7.2)
+         (nul-webm (concat-u8 (elem4 26 69 223 163
+                                     (u8-of (list 66 130 133 119 101 98 109 0 66 135 129 4 66 133 129 2)) nil)
+                              empty-seg))
+         (nul-webm-tail (concat-u8 (elem4 26 69 223 163
+                                          (u8-of (list 66 130 134 119 101 98 109 0 1 66 135 129 4 66 133 129 2)) nil)
+                                   empty-seg))
+         (nul-mkv (concat-u8 (elem4 26 69 223 163
+                                    (u8-of (list 66 130 138 109 97 116 114 111 115 107 97 0 0)) nil)
+                             empty-seg))
+         (nul-ctrl-bad (concat-u8 (elem4 26 69 223 163
+                                         (u8-of (list 66 130 133 119 1 98 109 0)) nil) empty-seg))
+         (nul-only-bad (concat-u8 (elem4 26 69 223 163 (u8-of (list 66 130 129 0)) nil) empty-seg))
+         (empty-uint-hdr (concat-u8 (elem4 26 69 223 163
+                                           (u8-of (list 66 134 128 66 247 128 66 242 128 66 243 128
+                                                        66 130 132 119 101 98 109 66 135 128 66 133 128)) nil)
+                                    (elem4 24 83 128 103
+                                           (elem4 21 73 169 102 (u8-of (list 42 215 177 128)) nil) nil)))
+         (no-seg hdr-webm)
+         (wrong-seg (concat-u8 hdr-webm (elem4 21 73 169 102 (u8-of nil) nil)))
+         (mkv-file (concat-u8 hdr-mkv empty-seg))
+         (other-file (concat-u8 hdr-other empty-seg))
+         (trailing-file (concat3 hdr-webm empty-seg (u8-of (list 1 2 3))))
+         ;; Unknown-size Segment + two unknown-size Clusters terminated by next Segment-level ID
+         (cl1 (elem4 31 67 182 117 (u8-of (list 231 129 0 163 132 129 0 0 128)) t))
+         (cl2 (elem4 31 67 182 117 (u8-of (list 231 129 10 163 133 129 0 1 128 99)) t))
+         (unk-stream (concat-u8 hdr-webm (elem4 24 83 128 103 (concat-u8 cl1 cl2) t)))
+         ((m-unk !i64-vec) (eb/ebml-validate-into unk-stream 0 (u8-vec-len unk-stream)
+                                                  1 100 16 8 65536 (eb/ebml-meta-new)))
+         ;; H3: Two concatenated documents where first has unknown-sized Segment + Info + Tracks + unknown-sized Cluster
+         (te1 (elem1 174 (u8-of (list 215 129 1 115 197 129 1 131 129 1 134 133 86 95 86 80 57))))
+         (info0 (elem4 21 73 169 102 (u8-of nil) nil))
+         (doc1-unk (concat-u8 hdr-webm
+                              (elem4 24 83 128 103 (concat3 info0 (elem4 22 84 174 107 te1 nil) cl1) t)))
+         (doc2 (mk-valid-webm 4))
+         (chained (concat-u8 doc1-unk doc2))
+         (chained-seg (concat-u8 doc1-unk empty-seg))
+         ((m-chain !i64-vec) (eb/ebml-validate-into chained 0 (u8-vec-len chained)
+                                                    10 100 16 8 65536 (eb/ebml-meta-new)))
+         ((m-nul-w !i64-vec) (eb/ebml-validate-into nul-webm 0 (u8-vec-len nul-webm)
+                                                    1 100 16 8 65536 (eb/ebml-meta-new)))
+         ((m-nul-m !i64-vec) (eb/ebml-validate-into nul-mkv 0 (u8-vec-len nul-mkv)
+                                                    2 100 16 8 65536 (eb/ebml-meta-new))))
+    (and (not (eb/ebml-has-magic? bad-magic 0 5))
+         (eb/ebml-has-magic? short-magic 0 4)
+         (fx= (eb/ebml-validate bad-magic 0 5 0 100 16 8 65536) -2)
+         (fx= (eb/ebml-validate short-magic 0 4 0 100 16 8 65536) -2)
+         (fx= (eb/ebml-validate bad-id-hdr 0 (u8-vec-len bad-id-hdr) 0 100 16 8 65536) -3)
+         (fx= (eb/ebml-validate oob-hdr-sz 0 (u8-vec-len oob-hdr-sz) 0 100 16 8 65536) -4)
+         (fx= (eb/ebml-validate unk-hdr 0 (u8-vec-len unk-hdr) 0 100 16 8 65536) -5)
+         (fx= (eb/ebml-validate (concat-u8 hdr-webm unk-seg) 0 (fx+ (u8-vec-len hdr-webm) (u8-vec-len unk-seg))
+                                0 100 16 8 65536) 0)
+         (fx= (eb/ebml-validate (concat-u8 hdr-webm unk-seg) 0 (fx+ (u8-vec-len hdr-webm) (u8-vec-len unk-seg))
+                                4 100 16 8 65536) -5)
+         (fx= (eb/ebml-validate no-dt-hdr 0 (u8-vec-len no-dt-hdr) 0 100 16 8 65536) -6)
+         (fx= (eb/ebml-validate dup-dt-hdr 0 (u8-vec-len dup-dt-hdr) 0 100 16 8 65536) -6)
+         (fx= (eb/ebml-validate bad-dtv-hdr 0 (u8-vec-len bad-dtv-hdr) 0 100 16 8 65536) -6)
+         (fx= (eb/ebml-validate non-ascii-dt 0 (u8-vec-len non-ascii-dt) 0 100 16 8 65536) -6)
+         ;; M5 NUL-terminated DocType & zero-length uint defaults
+         (fx= (eb/ebml-meta-rc m-nul-w) 0)
+         (fx= (i64-vec-ref m-nul-w 1) 1)
+         (fx= (eb/ebml-validate nul-webm-tail 0 (u8-vec-len nul-webm-tail) 1 100 16 8 65536) 0)
+         (fx= (eb/ebml-meta-rc m-nul-m) 0)
+         (fx= (i64-vec-ref m-nul-m 1) 2)
+         (fx= (eb/ebml-validate nul-ctrl-bad 0 (u8-vec-len nul-ctrl-bad) 0 100 16 8 65536) -6)
+         (fx= (eb/ebml-validate nul-only-bad 0 (u8-vec-len nul-only-bad) 0 100 16 8 65536) -6)
+         (fx= (eb/ebml-validate empty-uint-hdr 0 (u8-vec-len empty-uint-hdr) 1 100 16 8 65536) 0)
+         (fx= (eb/ebml-validate no-seg 0 (u8-vec-len no-seg) 0 100 16 8 65536) -7)
+         (fx= (eb/ebml-validate wrong-seg 0 (u8-vec-len wrong-seg) 0 100 16 8 65536) -7)
+         (fx= (eb/ebml-validate mkv-file 0 (u8-vec-len mkv-file) 1 100 16 8 65536) -8)
+         (fx= (eb/ebml-validate mkv-file 0 (u8-vec-len mkv-file) 2 100 16 8 65536) 0)
+         (fx= (eb/ebml-validate other-file 0 (u8-vec-len other-file) 0 100 16 8 65536) 0)
+         (fx= (eb/ebml-validate other-file 0 (u8-vec-len other-file) 1 100 16 8 65536) -8)
+         (fx= (eb/ebml-validate other-file 0 (u8-vec-len other-file) 2 100 16 8 65536) -8)
+         (fx= (eb/ebml-validate mkv-file 0 (u8-vec-len mkv-file) 8 100 16 8 65536) -9)
+         (fx= (eb/ebml-validate trailing-file 0 (u8-vec-len trailing-file) 0 100 16 8 65536) 0)
+         (fx= (eb/ebml-validate trailing-file 0 (u8-vec-len trailing-file) 16 100 16 8 65536) -10)
+         (fx= (eb/ebml-meta-rc m-unk) 0)
+         (fx= (i64-vec-ref m-unk 7) 2)
+         (fx= (i64-vec-ref m-unk 8) 2)
+         (fx= (eb/ebml-validate unk-stream 0 (u8-vec-len unk-stream) 4 100 16 8 65536) -5)
+         ;; H3: Unknown-sized Segment + Cluster terminated cleanly at second EBML Header / Segment
+         (fx= (eb/ebml-validate chained 0 (u8-vec-len chained) 26 100 16 8 65536) -10)
+         (fx= (eb/ebml-meta-rc m-chain) 0)
+         (fx= (i64-vec-ref m-chain 5) (u8-vec-len doc1-unk))
+         (fx= (eb/ebml-validate chained-seg 0 (u8-vec-len chained-seg) 26 100 16 8 65536) -10)
+         (fx= (eb/ebml-validate chained-seg 0 (u8-vec-len chained-seg) 10 100 16 8 65536) 0))))
+
+;; Build a minimal WebM document with one Cluster containing a single SimpleBlock `sb-body`.
+(def- mk-cluster-with-sb ((sb-body u8-vec)) -> u8-vec
+  (let* ((hdr (mk-ebml-hdr 1))
+         (sb (elem1 163 sb-body))
+         (cl (elem4 31 67 182 117 (concat-u8 (u8-of (list 231 129 0)) sb) nil))
+         (seg (elem4 24 83 128 103 cl nil)))
+    (concat-u8 hdr seg)))
+
+;; Build a minimal WebM document with a single TrackEntry `te-body` inside Tracks.
+(def- mk-doc-with-te ((te-body u8-vec)) -> u8-vec
+  (concat-u8 (mk-ebml-hdr 1)
+             (elem4 24 83 128 103 (elem4 22 84 174 107 (elem1 174 te-body) nil) nil)))
+
+;; Build a minimal WebM document with Tracks (`te-body`) preceding a Cluster with SimpleBlock `sb-body`.
+(def- mk-doc-te-sb ((te-body u8-vec) (sb-body u8-vec)) -> u8-vec
+  (let* ((tr (elem4 22 84 174 107 (elem1 174 te-body) nil))
+         (cl (elem4 31 67 182 117 (concat-u8 (u8-of (list 231 129 0)) (elem1 163 sb-body)) nil)))
+    (concat-u8 (mk-ebml-hdr 1) (elem4 24 83 128 103 (concat-u8 tr cl) nil))))
+
+;; Test Info, Tracks/TrackEntry, BlockGroup, Cluster framing, all 4 lacing modes, H2, M2, M3, M4, M5, M6.
+(def- test-lacing-and-containers () -> bool
+  (let* ((hdr (mk-ebml-hdr 1))
+         (sb-m0-ok (mk-cluster-with-sb (u8-of (list 129 0 0 128 10 20 30))))
+         (sb-m0-short (mk-cluster-with-sb (u8-of (list 129 0 0))))
+         (sb-m0-tn0 (mk-cluster-with-sb (u8-of (list 128 0 0 0 10))))
+         (sb-m1-ok (mk-cluster-with-sb (u8-of (list 129 0 0 2 2 3 2 1 2 3 4 5 6 7 8 9))))
+         (sb-m1-big (mk-cluster-with-sb (concat-u8 (u8-of (list 129 0 0 2 1 255 1)) (make-pay 257))))
+         (sb-m1-bad (mk-cluster-with-sb (u8-of (list 129 0 0 2 2 10 10 1 2 3 4 5))))
+         (sb-m2-ok (mk-cluster-with-sb (concat-u8 (u8-of (list 129 0 0 4 2)) (make-pay 12))))
+         (sb-m2-bad (mk-cluster-with-sb (concat-u8 (u8-of (list 129 0 0 4 2)) (make-pay 13))))
+         (sb-m2-trunc (mk-cluster-with-sb (u8-of (list 129 0 0 4))))
+         (sb-m3-ok (mk-cluster-with-sb (concat-u8 (u8-of (list 129 0 0 6 2 132 191)) (make-pay 12))))
+         (sb-m3-neg (mk-cluster-with-sb (concat-u8 (u8-of (list 129 0 0 6 2 130 188)) (make-pay 12))))
+         (sb-m3-oob (mk-cluster-with-sb (u8-of (list 129 0 0 6 2 140 191 1 2 3))))
+         ;; M2: Raw VINT TrackNumber=127 (0xFF) and first EBML lace size=127 (0xFF vs 0x40 0x7F)
+         (sb-tn127-ok (mk-cluster-with-sb (u8-of (list 255 0 0 128 10 20 30))))
+         (sb-m3-ff-first (mk-cluster-with-sb (concat-u8 (u8-of (list 129 0 0 6 1 255)) (make-pay 254))))
+         (sb-m3-407f-first (mk-cluster-with-sb (concat-u8 (u8-of (list 129 0 0 6 1 64 127)) (make-pay 254))))
+         ;; M6: 5-, 6-, and 7-byte signed EBML lacing deltas (delta=0 valid, delta=-1 on frame0=0 -> -8)
+         (sb-m3-d5-ok (mk-cluster-with-sb (concat-u8 (u8-of (list 129 0 0 6 2 130 11 255 255 255 255)) (make-pay 6))))
+         (sb-m3-d5-neg (mk-cluster-with-sb (concat-u8 (u8-of (list 129 0 0 6 2 128 11 255 255 255 254)) (make-pay 6))))
+         (sb-m3-d6-ok (mk-cluster-with-sb (concat-u8 (u8-of (list 129 0 0 6 2 130 5 255 255 255 255 255)) (make-pay 6))))
+         (sb-m3-d6-neg (mk-cluster-with-sb (concat-u8 (u8-of (list 129 0 0 6 2 128 5 255 255 255 255 254)) (make-pay 6))))
+         (sb-m3-d7-ok (mk-cluster-with-sb (concat-u8 (u8-of (list 129 0 0 6 2 130 2 255 255 255 255 255 255)) (make-pay 6))))
+         (sb-m3-d7-neg (mk-cluster-with-sb (concat-u8 (u8-of (list 129 0 0 6 2 128 2 255 255 255 255 255 254)) (make-pay 6))))
+         (bg-ok-cl (elem4 31 67 182 117
+                          (concat-u8 (u8-of (list 231 129 0))
+                                     (elem1 160 (u8-of (list 161 133 129 0 0 0 42 155 129 33 251 129 255)))) nil))
+         (bg-ok (concat-u8 hdr (elem4 24 83 128 103 bg-ok-cl nil)))
+         (bg-bad-dur (concat-u8 hdr
+                                (elem4 24 83 128 103
+                                       (elem4 31 67 182 117
+                                              (concat-u8 (u8-of (list 231 129 0))
+                                                         (elem1 160 (u8-of (list 155 137 0 0 0 0 0 0 0 0 1)))) nil)
+                                       nil)))
+         (cl-oob-child (concat-u8 hdr
+                                  (elem4 24 83 128 103
+                                         (elem4 31 67 182 117 (u8-of (list 231 133 1 2)) nil) nil)))
+         (info-bad-ts (concat-u8 hdr
+                                 (elem4 24 83 128 103
+                                        (elem4 21 73 169 102 (u8-of (list 42 215 177 129 0)) nil) nil)))
+         (te1 (elem1 174 (u8-of (list 215 129 1 115 197 129 1 131 129 1 134 133 86 95 86 80 57))))
+         (te2 (elem1 174 (u8-of (list 215 129 2 115 197 129 2 131 129 2 134 134 65 95 79 80 85 83))))
+         (info0 (elem4 21 73 169 102 (u8-of nil) nil))
+         (dup-tracks (concat-u8 hdr (elem4 24 83 128 103 (elem4 22 84 174 107 (concat-u8 te1 te1) nil) nil)))
+         (two-tracks (concat-u8 hdr (elem4 24 83 128 103
+                                           (concat-u8 info0 (elem4 22 84 174 107 (concat-u8 te1 te2) nil)) nil)))
+         (tracks-no-info (concat-u8 hdr (elem4 24 83 128 103 (elem4 22 84 174 107 te1 nil) nil)))
+         (info-no-tracks (concat-u8 hdr (elem4 24 83 128 103 info0 nil)))
+         (sb-m3-all1 (mk-cluster-with-sb (concat-u8 (u8-of (list 129 0 0 6 2 129 255)) (make-pay 66))))
+         (sb-l0-xiph (mk-cluster-with-sb (u8-of (list 129 0 0 2 0 1 2))))
+         (sb-l0-fix (mk-cluster-with-sb (u8-of (list 129 0 0 4 0 1 2))))
+         (sb-l0-ebml (mk-cluster-with-sb (u8-of (list 129 0 0 6 0 1 2))))
+         (sb-flg-disc (mk-cluster-with-sb (u8-of (list 129 0 0 1 10 20))))
+         (sb-flg-r16 (mk-cluster-with-sb (u8-of (list 129 0 0 16 10 20))))
+         (sb-flg-r32 (mk-cluster-with-sb (u8-of (list 129 0 0 32 10 20))))
+         (sb-flg-r64 (mk-cluster-with-sb (u8-of (list 129 0 0 64 10 20))))
+         (blk-inv-ok (concat-u8 hdr (elem4 24 83 128 103
+                                           (elem4 31 67 182 117
+                                                  (concat-u8 (u8-of (list 231 129 0))
+                                                             (elem1 160 (u8-of (list 161 133 129 0 0 8 42)))) nil) nil)))
+         (blk-r80 (concat-u8 hdr (elem4 24 83 128 103
+                                        (elem4 31 67 182 117
+                                               (concat-u8 (u8-of (list 231 129 0))
+                                                          (elem1 160 (u8-of (list 161 133 129 0 0 128 42)))) nil) nil)))
+         (blk-r01 (concat-u8 hdr (elem4 24 83 128 103
+                                        (elem4 31 67 182 117
+                                               (concat-u8 (u8-of (list 231 129 0))
+                                                          (elem1 160 (u8-of (list 161 133 129 0 0 1 42)))) nil) nil)))
+         (bg-lace-ok (concat-u8 hdr (elem4 24 83 128 103
+                                           (elem4 31 67 182 117
+                                                  (concat-u8 (u8-of (list 231 129 0))
+                                                             (elem1 160 (u8-of (list 161 137 129 0 0 4 1 10 11 12 13)))) nil) nil)))
+         (bg-lace-bad (concat-u8 hdr (elem4 24 83 128 103
+                                            (elem4 31 67 182 117
+                                                   (concat-u8 (u8-of (list 231 129 0))
+                                                              (elem1 160 (u8-of (list 161 136 129 0 0 4 1 10 11 12)))) nil) nil)))
+         (bg-empty (concat-u8 hdr (elem4 24 83 128 103
+                                         (elem4 31 67 182 117
+                                                (concat-u8 (u8-of (list 231 129 0)) (elem1 160 (u8-of nil))) nil) nil)))
+         (bg-dup-blk (concat-u8 hdr (elem4 24 83 128 103
+                                           (elem4 31 67 182 117
+                                                  (concat-u8 (u8-of (list 231 129 0))
+                                                             (elem1 160 (u8-of (list 161 132 129 0 0 0 161 132 129 0 0 0)))) nil) nil)))
+         (sb-m1-255-ovf (mk-cluster-with-sb (concat-u8 (u8-of (list 129 0 0 2 1 255 10)) (make-pay 257))))
+         (info-ovr (concat-u8 hdr (elem4 24 83 128 103
+                                         (elem4 21 73 169 102 (u8-of (list 42 215 177 132 1)) nil) nil)))
+         (seg-ovr (concat-u8 hdr (u8-of (list 24 83 128 103 135 21 73 169 102 133 42 215))))
+         (dup-info (concat-u8 hdr (elem4 24 83 128 103
+                                         (concat-u8 (elem4 21 73 169 102 (u8-of nil) nil)
+                                                    (elem4 21 73 169 102 (u8-of nil) nil)) nil)))
+         (dup-tracks-el (concat-u8 hdr (elem4 24 83 128 103
+                                              (concat-u8 (elem4 22 84 174 107 (u8-of nil) nil)
+                                                         (elem4 22 84 174 107 (u8-of nil) nil)) nil)))
+         (dup-ts (concat-u8 hdr (elem4 24 83 128 103
+                                       (elem4 21 73 169 102 (u8-of (list 42 215 177 129 1 42 215 177 129 1)) nil) nil)))
+         ;; H2: Full 64-bit TrackUID coverage (1..2^64-1 valid; all-zero / empty / missing -> -7)
+         (uid-0fff (mk-doc-with-te (u8-of (list 215 129 1 131 129 1 134 133 86 95 86 80 57
+                                                115 197 136 15 255 255 255 255 255 255 255))))
+         (uid-1000 (mk-doc-with-te (u8-of (list 215 129 1 131 129 1 134 133 86 95 86 80 57
+                                                115 197 136 16 0 0 0 0 0 0 0))))
+         (uid-ffmp (mk-doc-with-te (u8-of (list 215 129 1 131 129 1 134 133 86 95 86 80 57
+                                                115 197 136 175 166 212 249 190 9 239 246))))
+         (uid-max (mk-doc-with-te (u8-of (list 215 129 1 131 129 1 134 133 86 95 86 80 57
+                                               115 197 136 255 255 255 255 255 255 255 255))))
+         (uid-zero8 (mk-doc-with-te (u8-of (list 215 129 1 131 129 1 134 133 86 95 86 80 57
+                                                 115 197 136 0 0 0 0 0 0 0 0))))
+         (uid-empty (mk-doc-with-te (u8-of (list 215 129 1 131 129 1 134 133 86 95 86 80 57
+                                                 115 197 128))))
+         (uid-missing (mk-doc-with-te (u8-of (list 215 129 1 131 129 1 134 133 86 95 86 80 57))))
+         ;; M3: Duplicate TrackType, CodecID, TrackUID, FlagLacing, DefaultDuration -> -7
+         (dup-tt (mk-doc-with-te (u8-of (list 215 129 1 115 197 129 1 131 129 1 131 129 1 134 133 86 95 86 80 57))))
+         (dup-cid (mk-doc-with-te (u8-of (list 215 129 1 115 197 129 1 131 129 1 134 133 86 95 86 80 57
+                                               134 133 86 95 86 80 57))))
+         (dup-uid (mk-doc-with-te (u8-of (list 215 129 1 131 129 1 134 133 86 95 86 80 57
+                                               115 197 129 1 115 197 129 2))))
+         (dup-fl (mk-doc-with-te (u8-of (list 215 129 1 115 197 129 1 131 129 1 134 133 86 95 86 80 57
+                                              156 129 1 156 129 0))))
+         (dup-dd (mk-doc-with-te (u8-of (list 215 129 1 115 197 129 1 131 129 1 134 133 86 95 86 80 57
+                                              35 227 131 129 1 35 227 131 129 2))))
+         ;; M5: NUL-terminated CodecID "V_VP9\0" valid; NUL-only / control byte -> -7
+         (cid-nul-ok (mk-doc-with-te (u8-of (list 215 129 1 115 197 129 1 131 129 1 134 134 86 95 86 80 57 0))))
+         (cid-nul-bad (mk-doc-with-te (u8-of (list 215 129 1 115 197 129 1 131 129 1 134 129 0))))
+         (cid-ctrl-bad (mk-doc-with-te (u8-of (list 215 129 1 115 197 129 1 131 129 1 134 133 86 1 86 80 57))))
+         ;; M4: Track-reference, FlagLacing, and DefaultDuration != 0
+         (m4-undef-trk (mk-doc-te-sb (u8-of (list 215 129 1 115 197 129 1 131 129 1 134 133 86 95 86 80 57))
+                                     (u8-of (list 130 0 0 128 10 20))))
+         (m4-undef-hi (mk-doc-te-sb (u8-of (list 215 129 1 115 197 129 1 131 129 1 134 133 86 95 86 80 57))
+                                    (u8-of (list 255 0 0 128 10 20))))
+         (m4-def-hi (mk-doc-te-sb (u8-of (list 215 129 60 115 197 129 1 131 129 1 134 133 86 95 86 80 57))
+                                  (u8-of (list 188 0 0 128 10 20))))
+         (m4-fl0-laced (mk-doc-te-sb (u8-of (list 215 129 1 115 197 129 1 131 129 1 156 129 0 134 133 86 95 86 80 57))
+                                     (u8-of (list 129 0 0 4 1 10 11 12 13))))
+         (m4-fl0-unlace (mk-doc-te-sb (u8-of (list 215 129 1 115 197 129 1 131 129 1 156 129 0 134 133 86 95 86 80 57))
+                                      (u8-of (list 129 0 0 128 10 11))))
+         (m4-fl1-laced (mk-doc-te-sb (u8-of (list 215 129 1 115 197 129 1 131 129 1 156 129 1 134 133 86 95 86 80 57))
+                                     (u8-of (list 129 0 0 4 1 10 11 12 13))))
+         (m4-fl-def-laced (mk-doc-te-sb (u8-of (list 215 129 1 115 197 129 1 131 129 1 156 128 134 133 86 95 86 80 57))
+                                        (u8-of (list 129 0 0 4 1 10 11 12 13))))
+         (m4-dd0-bad (mk-doc-with-te (u8-of (list 215 129 1 115 197 129 1 131 129 1 134 133 86 95 86 80 57
+                                                  35 227 131 129 0))))
+         ((m-bg !i64-vec) (eb/ebml-validate-into bg-ok 0 (u8-vec-len bg-ok) 0 100 16 8 65536 (eb/ebml-meta-new))))
+    (and (fx= (eb/ebml-validate sb-m0-ok 0 (u8-vec-len sb-m0-ok) 0 100 16 8 65536) 0)
+         (fx= (eb/ebml-validate sb-m0-ok 0 (u8-vec-len sb-m0-ok) 0 100 16 8 4) -8)
+         (fx= (eb/ebml-validate sb-m0-short 0 (u8-vec-len sb-m0-short) 0 100 16 8 65536) -8)
+         (fx= (eb/ebml-validate sb-m0-tn0 0 (u8-vec-len sb-m0-tn0) 0 100 16 8 65536) -8)
+         (fx= (eb/ebml-validate sb-m1-ok 0 (u8-vec-len sb-m1-ok) 0 100 16 8 65536) 0)
+         (fx= (eb/ebml-validate sb-m1-big 0 (u8-vec-len sb-m1-big) 0 100 16 8 65536) 0)
+         (fx= (eb/ebml-validate sb-m1-bad 0 (u8-vec-len sb-m1-bad) 0 100 16 8 65536) -8)
+         (fx= (eb/ebml-validate sb-m1-255-ovf 0 (u8-vec-len sb-m1-255-ovf) 0 100 16 8 65536) -8)
+         (fx= (eb/ebml-validate sb-m2-ok 0 (u8-vec-len sb-m2-ok) 0 100 16 8 65536) 0)
+         (fx= (eb/ebml-validate sb-m2-bad 0 (u8-vec-len sb-m2-bad) 0 100 16 8 65536) -8)
+         (fx= (eb/ebml-validate sb-m2-trunc 0 (u8-vec-len sb-m2-trunc) 0 100 16 8 65536) -8)
+         (fx= (eb/ebml-validate sb-m3-ok 0 (u8-vec-len sb-m3-ok) 0 100 16 8 65536) 0)
+         (fx= (eb/ebml-validate sb-m3-neg 0 (u8-vec-len sb-m3-neg) 0 100 16 8 65536) -8)
+         (fx= (eb/ebml-validate sb-m3-oob 0 (u8-vec-len sb-m3-oob) 0 100 16 8 65536) -8)
+         (fx= (eb/ebml-validate sb-m3-all1 0 (u8-vec-len sb-m3-all1) 0 100 16 8 65536) 0)
+         ;; M2 raw VINT TrackNumber=127 & first EBML lace size=0xFF
+         (fx= (eb/ebml-validate sb-tn127-ok 0 (u8-vec-len sb-tn127-ok) 0 100 16 8 65536) 0)
+         (fx= (eb/ebml-validate sb-m3-ff-first 0 (u8-vec-len sb-m3-ff-first) 0 100 16 8 65536) 0)
+         (fx= (eb/ebml-validate sb-m3-407f-first 0 (u8-vec-len sb-m3-407f-first) 0 100 16 8 65536) 0)
+         ;; M6 5/6/7-byte signed EBML lacing deltas
+         (fx= (eb/ebml-validate sb-m3-d5-ok 0 (u8-vec-len sb-m3-d5-ok) 0 100 16 8 65536) 0)
+         (fx= (eb/ebml-validate sb-m3-d5-neg 0 (u8-vec-len sb-m3-d5-neg) 0 100 16 8 65536) -8)
+         (fx= (eb/ebml-validate sb-m3-d6-ok 0 (u8-vec-len sb-m3-d6-ok) 0 100 16 8 65536) 0)
+         (fx= (eb/ebml-validate sb-m3-d6-neg 0 (u8-vec-len sb-m3-d6-neg) 0 100 16 8 65536) -8)
+         (fx= (eb/ebml-validate sb-m3-d7-ok 0 (u8-vec-len sb-m3-d7-ok) 0 100 16 8 65536) 0)
+         (fx= (eb/ebml-validate sb-m3-d7-neg 0 (u8-vec-len sb-m3-d7-neg) 0 100 16 8 65536) -8)
+         (fx= (eb/ebml-validate sb-l0-xiph 0 (u8-vec-len sb-l0-xiph) 0 100 16 8 65536) -8)
+         (fx= (eb/ebml-validate sb-l0-fix 0 (u8-vec-len sb-l0-fix) 0 100 16 8 65536) -8)
+         (fx= (eb/ebml-validate sb-l0-ebml 0 (u8-vec-len sb-l0-ebml) 0 100 16 8 65536) -8)
+         (fx= (eb/ebml-validate sb-flg-disc 0 (u8-vec-len sb-flg-disc) 0 100 16 8 65536) 0)
+         (fx= (eb/ebml-validate sb-flg-r16 0 (u8-vec-len sb-flg-r16) 0 100 16 8 65536) -8)
+         (fx= (eb/ebml-validate sb-flg-r32 0 (u8-vec-len sb-flg-r32) 0 100 16 8 65536) -8)
+         (fx= (eb/ebml-validate sb-flg-r64 0 (u8-vec-len sb-flg-r64) 0 100 16 8 65536) -8)
+         (fx= (eb/ebml-validate blk-inv-ok 0 (u8-vec-len blk-inv-ok) 0 100 16 8 65536) 0)
+         (fx= (eb/ebml-validate blk-r80 0 (u8-vec-len blk-r80) 0 100 16 8 65536) -8)
+         (fx= (eb/ebml-validate blk-r01 0 (u8-vec-len blk-r01) 0 100 16 8 65536) -8)
+         (fx= (eb/ebml-validate bg-lace-ok 0 (u8-vec-len bg-lace-ok) 0 100 16 8 65536) 0)
+         (fx= (eb/ebml-validate bg-lace-bad 0 (u8-vec-len bg-lace-bad) 0 100 16 8 65536) -8)
+         (fx= (eb/ebml-validate bg-empty 0 (u8-vec-len bg-empty) 0 100 16 8 65536) -8)
+         (fx= (eb/ebml-validate bg-dup-blk 0 (u8-vec-len bg-dup-blk) 0 100 16 8 65536) -8)
+         (fx= (eb/ebml-validate info-ovr 0 (u8-vec-len info-ovr) 0 100 16 8 65536) -11)
+         (fx= (eb/ebml-validate seg-ovr 0 (u8-vec-len seg-ovr) 0 100 16 8 65536) -11)
+         (fx= (eb/ebml-validate dup-info 0 (u8-vec-len dup-info) 0 100 16 8 65536) -7)
+         (fx= (eb/ebml-validate dup-tracks-el 0 (u8-vec-len dup-tracks-el) 0 100 16 8 65536) -7)
+         (fx= (eb/ebml-validate dup-ts 0 (u8-vec-len dup-ts) 0 100 16 8 65536) -7)
+         ;; H2 64-bit TrackUID tests
+         (fx= (eb/ebml-validate uid-0fff 0 (u8-vec-len uid-0fff) 0 100 16 8 65536) 0)
+         (fx= (eb/ebml-validate uid-1000 0 (u8-vec-len uid-1000) 0 100 16 8 65536) 0)
+         (fx= (eb/ebml-validate uid-ffmp 0 (u8-vec-len uid-ffmp) 0 100 16 8 65536) 0)
+         (fx= (eb/ebml-validate uid-max 0 (u8-vec-len uid-max) 0 100 16 8 65536) 0)
+         (fx= (eb/ebml-validate uid-zero8 0 (u8-vec-len uid-zero8) 0 100 16 8 65536) -7)
+         (fx= (eb/ebml-validate uid-empty 0 (u8-vec-len uid-empty) 0 100 16 8 65536) -7)
+         (fx= (eb/ebml-validate uid-missing 0 (u8-vec-len uid-missing) 0 100 16 8 65536) -7)
+         ;; M3 duplicate TrackType/CodecID/TrackUID/FlagLacing/DefaultDuration
+         (fx= (eb/ebml-validate dup-tt 0 (u8-vec-len dup-tt) 0 100 16 8 65536) -7)
+         (fx= (eb/ebml-validate dup-cid 0 (u8-vec-len dup-cid) 0 100 16 8 65536) -7)
+         (fx= (eb/ebml-validate dup-uid 0 (u8-vec-len dup-uid) 0 100 16 8 65536) -7)
+         (fx= (eb/ebml-validate dup-fl 0 (u8-vec-len dup-fl) 0 100 16 8 65536) -7)
+         (fx= (eb/ebml-validate dup-dd 0 (u8-vec-len dup-dd) 0 100 16 8 65536) -7)
+         ;; Flag 8 requires BOTH Info and Tracks
+         (fx= (eb/ebml-validate tracks-no-info 0 (u8-vec-len tracks-no-info) 0 100 16 8 65536) 0)
+         (fx= (eb/ebml-validate tracks-no-info 0 (u8-vec-len tracks-no-info) 8 100 16 8 65536) -9)
+         (fx= (eb/ebml-validate info-no-tracks 0 (u8-vec-len info-no-tracks) 0 100 16 8 65536) 0)
+         (fx= (eb/ebml-validate info-no-tracks 0 (u8-vec-len info-no-tracks) 8 100 16 8 65536) -9)
+         ;; M5 CodecID NUL-termination
+         (fx= (eb/ebml-validate cid-nul-ok 0 (u8-vec-len cid-nul-ok) 0 100 16 8 65536) 0)
+         (fx= (eb/ebml-validate cid-nul-bad 0 (u8-vec-len cid-nul-bad) 0 100 16 8 65536) -7)
+         (fx= (eb/ebml-validate cid-ctrl-bad 0 (u8-vec-len cid-ctrl-bad) 0 100 16 8 65536) -7)
+         ;; M4 track-reference, FlagLacing, and DefaultDuration != 0
+         (fx= (eb/ebml-validate m4-undef-trk 0 (u8-vec-len m4-undef-trk) 0 100 16 8 65536) -8)
+         (fx= (eb/ebml-validate m4-undef-hi 0 (u8-vec-len m4-undef-hi) 0 100 16 8 65536) -8)
+         (fx= (eb/ebml-validate m4-def-hi 0 (u8-vec-len m4-def-hi) 0 100 16 8 65536) 0)
+         (fx= (eb/ebml-validate m4-fl0-laced 0 (u8-vec-len m4-fl0-laced) 0 100 16 8 65536) -8)
+         (fx= (eb/ebml-validate m4-fl0-unlace 0 (u8-vec-len m4-fl0-unlace) 0 100 16 8 65536) 0)
+         (fx= (eb/ebml-validate m4-fl1-laced 0 (u8-vec-len m4-fl1-laced) 0 100 16 8 65536) 0)
+         (fx= (eb/ebml-validate m4-fl-def-laced 0 (u8-vec-len m4-fl-def-laced) 0 100 16 8 65536) 0)
+         (fx= (eb/ebml-validate m4-dd0-bad 0 (u8-vec-len m4-dd0-bad) 0 100 16 8 65536) -7)
+         (fx= (eb/ebml-meta-rc m-bg) 0)
+         (fx= (i64-vec-ref m-bg 8) 1)
+         (fx= (eb/ebml-validate bg-ok 0 (u8-vec-len bg-ok) 0 100 16 3 65536) -9)
+         (fx= (eb/ebml-validate bg-bad-dur 0 (u8-vec-len bg-bad-dur) 0 100 16 8 65536) -11)
+         (fx= (eb/ebml-validate cl-oob-child 0 (u8-vec-len cl-oob-child) 0 100 16 8 65536) -11)
+         (fx= (eb/ebml-validate info-bad-ts 0 (u8-vec-len info-bad-ts) 0 100 16 8 65536) -7)
+         (fx= (eb/ebml-validate dup-tracks 0 (u8-vec-len dup-tracks) 0 100 16 8 65536) -7)
+         (fx= (eb/ebml-validate two-tracks 0 (u8-vec-len two-tracks) 8 100 2 8 65536) 0)
+         (fx= (eb/ebml-validate two-tracks 0 (u8-vec-len two-tracks) 8 100 1 8 65536) -9)
+         (fx= (eb/ebml-validate two-tracks 0 (u8-vec-len two-tracks) 8 5 16 8 65536) -9)
+         (fx= (eb/ebml-validate two-tracks 0 (u8-vec-len two-tracks) 8 100 16 3 65536) -9))))
+
+;; Build a TrackEntry with TrackNumber `tn`, TrackUID `tn`, TrackType 1, FlagLacing `fl`, and CodecID "V_VP9".
+(def- mk-r4-te ((tn i64) (fl i64)) -> u8-vec
+  (elem1 174 (u8-of (list 215 129 tn 115 197 129 tn 131 129 1 156 129 fl 134 133 86 95 86 80 57))))
+
+;; Build a WebM document with Info, Tracks (`tr-body`), and Cluster (`cl-body`).
+(def- mk-r4-doc ((hdr u8-vec) (tr-body u8-vec) (cl-body u8-vec)) -> u8-vec
+  (concat-u8 hdr
+             (elem4 24 83 128 103
+                    (concat3 (elem4 21 73 169 102 (u8-of nil) nil)
+                             (elem4 22 84 174 107 tr-body nil)
+                             (elem4 31 67 182 117 cl-body nil))
+                    nil)))
+
+;; Build a WebM document with an Info element containing TimestampScale payload bytes `ts-bytes`.
+(def- mk-r4-info-ts ((hdr u8-vec) (ts-bytes (list i64))) -> u8-vec
+  (concat-u8 hdr (elem4 24 83 128 103
+                        (elem4 21 73 169 102 (u8-of (append (list 42 215 177) ts-bytes)) nil) nil)))
+
+;; Build a WebM document with a TrackEntry containing DefaultDuration payload bytes `dd-bytes`.
+(def- mk-r4-te-dd ((dd-bytes (list i64))) -> u8-vec
+  (mk-doc-with-te
+    (u8-of (append (list 215 129 1 115 197 129 1 131 129 1 134 133 86 95 86 80 57 35 227 131)
+                   dd-bytes))))
+
+;; Test Round-4 fixes: tracks 1..150 + fail-closed >150, 64-bit TimestampScale/DefaultDuration, Cluster Timestamp,
+;; TrackTimestampScale width, ReferenceBlock > 8B, Cluster CRC-32/depth/elements/BlockGroup continuation, multi-track masks.
+(def- test-round4-strict-framing () -> bool
+  (let* ((hdr (mk-ebml-hdr 1))
+         ;; Finding 3: Track 57 declared + SimpleBlock track 58 -> -8; track 57 -> 0
+         (t57-sb58 (mk-r4-doc hdr (mk-r4-te 57 1) (u8-of (list 231 129 0 163 134 186 0 0 128 1 2))))
+         (t57-sb57 (mk-r4-doc hdr (mk-r4-te 57 1) (u8-of (list 231 129 0 163 134 185 0 0 128 1 2))))
+         ;; Track 57 & 127 & 150 with FlagLacing=0 + fixed lacing -> -8; unlaced -> 0
+         (t57-fl0-lace (mk-r4-doc hdr (mk-r4-te 57 0) (u8-of (list 231 129 0 163 137 185 0 0 4 1 10 11 12 13))))
+         (t57-fl0-ok (mk-r4-doc hdr (mk-r4-te 57 0) (u8-of (list 231 129 0 163 134 185 0 0 128 1 2))))
+         (t127-fl0-lace (mk-r4-doc hdr (mk-r4-te 127 0) (u8-of (list 231 129 0 163 137 255 0 0 4 1 10 11 12 13))))
+         (t127-fl0-ok (mk-r4-doc hdr (mk-r4-te 127 0) (u8-of (list 231 129 0 163 134 255 0 0 128 1 2))))
+         ;; Track 150 = 2B raw VINT 0x40 0x96 (64, 150)
+         (t150-ok (mk-r4-doc hdr (mk-r4-te 150 1) (u8-of (list 231 129 0 163 135 64 150 0 0 128 1 2))))
+         (t150-fl0-lace (mk-r4-doc hdr (mk-r4-te 150 0) (u8-of (list 231 129 0 163 138 64 150 0 0 4 1 10 11 12 13))))
+         ;; Boundary tracks 50, 51, 56, 100, 101
+         (t50-ok (mk-r4-doc hdr (mk-r4-te 50 1) (u8-of (list 231 129 0 163 134 178 0 0 128 1 2))))
+         (t51-ok (mk-r4-doc hdr (mk-r4-te 51 1) (u8-of (list 231 129 0 163 134 179 0 0 128 1 2))))
+         (t56-ok (mk-r4-doc hdr (mk-r4-te 56 1) (u8-of (list 231 129 0 163 134 184 0 0 128 1 2))))
+         (t100-ok (mk-r4-doc hdr (mk-r4-te 100 1) (u8-of (list 231 129 0 163 134 228 0 0 128 1 2))))
+         (t101-ok (mk-r4-doc hdr (mk-r4-te 101 1) (u8-of (list 231 129 0 163 134 229 0 0 128 1 2))))
+         ;; Duplicate Track 57, 127, 150 -> -7
+         (dup-t57 (concat-u8 hdr (elem4 24 83 128 103
+                                        (elem4 22 84 174 107 (concat-u8 (mk-r4-te 57 1) (mk-r4-te 57 1)) nil) nil)))
+         (dup-t127 (concat-u8 hdr (elem4 24 83 128 103
+                                         (elem4 22 84 174 107 (concat-u8 (mk-r4-te 127 1) (mk-r4-te 127 1)) nil) nil)))
+         (dup-t150 (concat-u8 hdr (elem4 24 83 128 103
+                                         (elem4 22 84 174 107 (concat-u8 (mk-r4-te 150 1) (mk-r4-te 150 1)) nil) nil)))
+         ;; Track 151 in TrackEntry -> -9; Track 151 in SimpleBlock (0x40 0x97) -> -9
+         (t151-te (concat-u8 hdr (elem4 24 83 128 103 (elem4 22 84 174 107 (mk-r4-te 151 1) nil) nil)))
+         (t151-sb (mk-cluster-with-sb (u8-of (list 64 151 0 0 128 1 2))))
+         (t151-sb-tr (mk-r4-doc hdr (mk-r4-te 1 1) (u8-of (list 231 129 0 163 135 64 151 0 0 128 1 2))))
+         ;; Multi-track bitwise-OR accumulation (tracks 1[fl=0] + 2[fl=1] + 57[fl=0] + 127[fl=1] + 150[fl=0])
+         (mt-tr (concat-u8 (concat3 (mk-r4-te 1 0) (mk-r4-te 2 1) (mk-r4-te 57 0))
+                           (concat-u8 (mk-r4-te 127 1) (mk-r4-te 150 0))))
+         (mt-ok (mk-r4-doc hdr mt-tr
+                           (u8-of (list 231 129 0
+                                        163 134 129 0 0 128 1 2
+                                        163 137 130 0 0 4 1 10 11 12 13
+                                        163 134 185 0 0 128 1 2
+                                        163 137 255 0 0 4 1 10 11 12 13
+                                        163 135 64 150 0 0 128 1 2))))
+         (mt-bad-l1 (mk-r4-doc hdr mt-tr (u8-of (list 231 129 0 163 137 129 0 0 4 1 10 11 12 13))))
+         (mt-bad-t3 (mk-r4-doc hdr mt-tr (u8-of (list 231 129 0 163 134 131 0 0 128 1 2))))
+         ;; Finding 4: Full 64-bit TimestampScale & DefaultDuration
+         (ts-0fff (mk-r4-info-ts hdr (list 136 15 255 255 255 255 255 255 255)))
+         (ts-1000 (mk-r4-info-ts hdr (list 136 16 0 0 0 0 0 0 0)))
+         (ts-ffff (mk-r4-info-ts hdr (list 136 255 255 255 255 255 255 255 255)))
+         (ts-zero (mk-r4-info-ts hdr (list 136 0 0 0 0 0 0 0 0)))
+         (dd-0fff (mk-r4-te-dd (list 136 15 255 255 255 255 255 255 255)))
+         (dd-1000 (mk-r4-te-dd (list 136 16 0 0 0 0 0 0 0)))
+         (dd-ffff (mk-r4-te-dd (list 136 255 255 255 255 255 255 255 255)))
+         (dd-zero (mk-r4-te-dd (list 136 0 0 0 0 0 0 0 0)))
+         (dd-empty (mk-r4-te-dd (list 128)))
+         ;; Finding 5: Missing & duplicate Cluster Timestamp -> -11
+         (cl-no-ts (concat-u8 hdr (elem4 24 83 128 103
+                                         (elem4 31 67 182 117 (u8-of (list 163 133 129 0 0 128 1)) nil) nil)))
+         (cl-unk-no-ts (concat-u8 hdr (elem4 24 83 128 103
+                                             (concat-u8 (elem4 31 67 182 117 (u8-of (list 163 133 129 0 0 128 1)) t)
+                                                        (elem4 31 67 182 117 (u8-of (list 231 129 0)) t)) t)))
+         (cl-dup-ts (concat-u8 hdr (elem4 24 83 128 103
+                                          (elem4 31 67 182 117 (u8-of (list 231 129 0 231 129 1)) nil) nil)))
+         ;; Finding 6: TrackTimestampScale (23 31 4F) width, ReferenceBlock (FB) > 8B, Cluster CRC-32, BG continuation, depth/elems
+         (tts-bad5 (mk-doc-with-te (u8-of (list 215 129 1 115 197 129 1 131 129 1 134 133 86 95 86 80 57
+                                                35 49 79 133 0 0 0 0 0))))
+         (tts-ok4 (mk-doc-with-te (u8-of (list 215 129 1 115 197 129 1 131 129 1 134 133 86 95 86 80 57
+                                               35 49 79 132 63 128 0 0))))
+         (tts-ok8 (mk-doc-with-te (u8-of (list 215 129 1 115 197 129 1 131 129 1 134 133 86 95 86 80 57
+                                               35 49 79 136 63 240 0 0 0 0 0 0))))
+         (bg-ref9 (concat-u8 hdr (elem4 24 83 128 103
+                                        (elem4 31 67 182 117
+                                               (concat-u8 (u8-of (list 231 129 0))
+                                                          (elem1 160 (u8-of (list 161 133 129 0 0 0 42
+                                                                                  251 137 0 0 0 0 0 0 0 0 0)))) nil) nil)))
+         (cl-crc3 (concat-u8 hdr (elem4 24 83 128 103
+                                        (elem4 31 67 182 117 (u8-of (list 231 129 0 191 131 1 2 3)) nil) nil)))
+         (cl-crc4 (concat-u8 hdr (elem4 24 83 128 103
+                                        (elem4 31 67 182 117 (u8-of (list 191 132 1 2 3 4 231 129 0)) nil) nil)))
+         (cl-bg-then-badsb
+           (concat-u8 hdr (elem4 24 83 128 103
+                                 (elem4 31 67 182 117
+                                        (concat3 (u8-of (list 231 129 0))
+                                                 (elem1 160 (u8-of (list 161 133 129 0 0 0 42)))
+                                                 (u8-of (list 163 132 128 0 0 0))) nil) nil))))
+    (and (fx= (eb/ebml-validate t57-sb58 0 (u8-vec-len t57-sb58) 8 100 16 8 65536) -8)
+         (fx= (eb/ebml-validate t57-sb57 0 (u8-vec-len t57-sb57) 8 100 16 8 65536) 0)
+         (fx= (eb/ebml-validate t57-fl0-lace 0 (u8-vec-len t57-fl0-lace) 8 100 16 8 65536) -8)
+         (fx= (eb/ebml-validate t57-fl0-ok 0 (u8-vec-len t57-fl0-ok) 8 100 16 8 65536) 0)
+         (fx= (eb/ebml-validate t127-fl0-lace 0 (u8-vec-len t127-fl0-lace) 8 100 16 8 65536) -8)
+         (fx= (eb/ebml-validate t127-fl0-ok 0 (u8-vec-len t127-fl0-ok) 8 100 16 8 65536) 0)
+         (fx= (eb/ebml-validate t150-ok 0 (u8-vec-len t150-ok) 8 100 16 8 65536) 0)
+         (fx= (eb/ebml-validate t150-fl0-lace 0 (u8-vec-len t150-fl0-lace) 8 100 16 8 65536) -8)
+         (fx= (eb/ebml-validate t50-ok 0 (u8-vec-len t50-ok) 8 100 16 8 65536) 0)
+         (fx= (eb/ebml-validate t51-ok 0 (u8-vec-len t51-ok) 8 100 16 8 65536) 0)
+         (fx= (eb/ebml-validate t56-ok 0 (u8-vec-len t56-ok) 8 100 16 8 65536) 0)
+         (fx= (eb/ebml-validate t100-ok 0 (u8-vec-len t100-ok) 8 100 16 8 65536) 0)
+         (fx= (eb/ebml-validate t101-ok 0 (u8-vec-len t101-ok) 8 100 16 8 65536) 0)
+         (fx= (eb/ebml-validate dup-t57 0 (u8-vec-len dup-t57) 0 100 16 8 65536) -7)
+         (fx= (eb/ebml-validate dup-t127 0 (u8-vec-len dup-t127) 0 100 16 8 65536) -7)
+         (fx= (eb/ebml-validate dup-t150 0 (u8-vec-len dup-t150) 0 100 16 8 65536) -7)
+         (fx= (eb/ebml-validate t151-te 0 (u8-vec-len t151-te) 0 100 16 8 65536) -9)
+         (fx= (eb/ebml-validate t151-sb 0 (u8-vec-len t151-sb) 0 100 16 8 65536) -9)
+         (fx= (eb/ebml-validate t151-sb-tr 0 (u8-vec-len t151-sb-tr) 8 100 16 8 65536) -9)
+         (fx= (eb/ebml-validate mt-ok 0 (u8-vec-len mt-ok) 8 100 16 8 65536) 0)
+         (fx= (eb/ebml-validate mt-bad-l1 0 (u8-vec-len mt-bad-l1) 8 100 16 8 65536) -8)
+         (fx= (eb/ebml-validate mt-bad-t3 0 (u8-vec-len mt-bad-t3) 8 100 16 8 65536) -8)
+         (fx= (eb/ebml-validate ts-0fff 0 (u8-vec-len ts-0fff) 0 100 16 8 65536) 0)
+         (fx= (eb/ebml-validate ts-1000 0 (u8-vec-len ts-1000) 0 100 16 8 65536) 0)
+         (fx= (eb/ebml-validate ts-ffff 0 (u8-vec-len ts-ffff) 0 100 16 8 65536) 0)
+         (fx= (eb/ebml-validate ts-zero 0 (u8-vec-len ts-zero) 0 100 16 8 65536) -7)
+         (fx= (eb/ebml-validate dd-0fff 0 (u8-vec-len dd-0fff) 0 100 16 8 65536) 0)
+         (fx= (eb/ebml-validate dd-1000 0 (u8-vec-len dd-1000) 0 100 16 8 65536) 0)
+         (fx= (eb/ebml-validate dd-ffff 0 (u8-vec-len dd-ffff) 0 100 16 8 65536) 0)
+         (fx= (eb/ebml-validate dd-zero 0 (u8-vec-len dd-zero) 0 100 16 8 65536) -7)
+         (fx= (eb/ebml-validate dd-empty 0 (u8-vec-len dd-empty) 0 100 16 8 65536) -7)
+         (fx= (eb/ebml-validate cl-no-ts 0 (u8-vec-len cl-no-ts) 0 100 16 8 65536) -11)
+         (fx= (eb/ebml-validate cl-unk-no-ts 0 (u8-vec-len cl-unk-no-ts) 0 100 16 8 65536) -11)
+         (fx= (eb/ebml-validate cl-dup-ts 0 (u8-vec-len cl-dup-ts) 0 100 16 8 65536) -11)
+         (fx= (eb/ebml-validate tts-bad5 0 (u8-vec-len tts-bad5) 0 100 16 8 65536) -7)
+         (fx= (eb/ebml-validate tts-ok4 0 (u8-vec-len tts-ok4) 0 100 16 8 65536) 0)
+         (fx= (eb/ebml-validate tts-ok8 0 (u8-vec-len tts-ok8) 0 100 16 8 65536) 0)
+         (fx= (eb/ebml-validate bg-ref9 0 (u8-vec-len bg-ref9) 0 100 16 8 65536) -11)
+         (fx= (eb/ebml-validate cl-crc3 0 (u8-vec-len cl-crc3) 0 100 16 8 65536) -11)
+         (fx= (eb/ebml-validate cl-crc4 0 (u8-vec-len cl-crc4) 0 100 16 8 65536) 0)
+         (fx= (eb/ebml-validate cl-crc4 0 (u8-vec-len cl-crc4) 0 100 16 2 65536) -9)
+         (fx= (eb/ebml-validate cl-crc4 0 (u8-vec-len cl-crc4) 0 10 16 8 65536) -9)
+         (fx= (eb/ebml-validate cl-bg-then-badsb 0 (u8-vec-len cl-bg-then-badsb) 0 100 16 8 65536) -8))))
+
+;; Verify single-block encoder roundtrip with non-zero `wp`, non-zero `poff`, and 0xAA canaries.
+(def- check-encode-rt ((dk i64) (ck i64) (pay-len i64) (wp i64) (poff i64)) -> bool
+  (let* ((pay-buf (make-pay (fx+ poff (fx+ pay-len 9))))
+         (need (eb/ebml-encode-webm-single-block-size dk ck pay-len))
+         (dst-len (fx+ wp (fx+ need 11)))
+         (chk (eb/ebml-encode-webm-single-block-check dst-len wp dk ck (u8-vec-len pay-buf) poff pay-len))
+         ((d0 !u8-vec) (u8-vec-make dst-len 170))
+         ((d1 !u8-vec) (eb/ebml-encode-webm-single-block-into d0 wp dk ck pay-buf poff pay-len))
+         (flags (if (fx= dk 1) 29 30))
+         ((m !i64-vec) (eb/ebml-validate-into d1 wp (fx+ wp need) flags 256 16 8 67108868 (eb/ebml-meta-new))))
+    (and (fx> need 0)
+         (fx= chk need)
+         (all-u8-eq? d1 0 wp 170)
+         (all-u8-eq? d1 (fx+ wp need) dst-len 170)
+         (u8-slice-eq? d1 (fx- (fx+ wp need) pay-len) pay-buf poff 0 pay-len)
+         (fx= (eb/ebml-meta-rc m) 0)
+         (fx= (i64-vec-ref m 1) dk)
+         (fx= (i64-vec-ref m 2) 1)
+         (fx= (i64-vec-ref m 3) 2)
+         (fx= (i64-vec-ref m 5) (fx+ wp need))
+         (fx= (i64-vec-ref m 6) 1)
+         (fx= (i64-vec-ref m 7) 1)
+         (fx= (i64-vec-ref m 8) 1))))
+
+;; Test golden VP9 WebM (with 32x24 Video) and Opus Matroska (with CodecDelay/SeekPreRoll/Audio/OpusHead) encoding.
+(def- test-encoder () -> bool
+  (let* (;; Independent hand-constructed golden bytes for WebM + V_VP9 (32x24 Video) + 5-byte "HELLO" (120 B)
+         (golden
+           (u8-of (list
+                    ;; EBML Header (36 B): ID 1A45DFA3, size 0x9F (31)
+                    26 69 223 163 159
+                    66 134 129 1 66 247 129 1 66 242 129 4 66 243 129 8
+                    66 130 132 119 101 98 109 66 135 129 4 66 133 129 2
+                    ;; Segment (4 + 1 + 79 = 84 B): ID 18538067, size 0xCF (79)
+                    24 83 128 103 207
+                    ;; Info (28 B): TimestampScale=1000000, MuxingApp="alien", WritingApp="alien"
+                    21 73 169 102 151 42 215 177 131 15 66 64
+                    77 128 133 97 108 105 101 110 87 65 133 97 108 105 101 110
+                    ;; Tracks (32 B): TrackEntry (25 B body) with V_VP9 + Video 32x24 (0xE0 0x86 0xB0 0x81 32 0xBA 0x81 24)
+                    22 84 174 107 155 174 153 215 129 1 115 197 129 1 131 129 1
+                    134 133 86 95 86 80 57 224 134 176 129 32 186 129 24
+                    ;; Cluster (4 + 1 + 14 = 19 B): ID 1F43B675, size 0x8E (14)
+                    31 67 182 117 142 231 129 0
+                    ;; SimpleBlock (1 + 1 + 9 = 11 B): ID 0xA3, size 0x89 (9), trk=1 ts=0 flg=0x80 + "HELLO"
+                    163 137 129 0 0 128 72 69 76 76 79)))
+         ;; Verify A_OPUS encoder emits CodecDelay(6500000) + SeekPreRoll(80000000) + Audio(2ch,48kHz) + OpusHead(pre-skip=312)
+         (opus-need (eb/ebml-encode-webm-single-block-size 2 2 5))
+         ((op0 !u8-vec) (u8-vec-make opus-need 0))
+         (pay-hello (u8-of (list 99 99 72 69 76 76 79 88)))
+         ((op1 !u8-vec) (eb/ebml-encode-webm-single-block-into op0 0 2 2 pay-hello 2 5))
+         (opus-tail (u8-of (list 86 170 131 99 46 160
+                                 86 187 132 4 196 180 0
+                                 225 141 159 129 2 181 136 64 231 112 0 0 0 0 0
+                                 99 162 147 79 112 117 115 72 101 97 100
+                                 1 2 56 1 128 187 0 0 0 0 0)))
+         (need (eb/ebml-encode-webm-single-block-size 1 1 5))
+         ((g0 !u8-vec) (u8-vec-make (fx+ 5 need) 170))
+         ((g1 !u8-vec) (eb/ebml-encode-webm-single-block-into g0 3 1 1 pay-hello 2 5))
+         ((small0 !u8-vec) (u8-vec-make (fx+ 3 (fx- need 1)) 170))
+         ((small1 !u8-vec) (eb/ebml-encode-webm-single-block-into small0 3 1 1 pay-hello 2 5))
+         ((bad0 !u8-vec) (u8-vec-make 128 170))
+         ((bad1 !u8-vec) (eb/ebml-encode-webm-single-block-into bad0 3 3 1 pay-hello 2 5)))
+    (and (fx= need (u8-vec-len golden))
+         (u8-slice-eq? g1 3 golden 0 0 need)
+         (fx= opus-need 167)
+         (u8-slice-eq? op1 98 opus-tail 0 0 50)
+         (all-u8-eq? g1 0 3 170)
+         (all-u8-eq? g1 (fx+ 3 need) (fx+ 5 need) 170)
+         (fx= (eb/ebml-encode-webm-single-block-check (fx+ 3 (fx- need 1)) 3 1 1 8 2 5) -12)
+         (all-u8-eq? small1 0 (u8-vec-len small1) 170)
+         (fx= (eb/ebml-encode-webm-single-block-size 0 1 5) -1)
+         (fx= (eb/ebml-encode-webm-single-block-size 1 3 5) -1)
+         (fx= (eb/ebml-encode-webm-single-block-size 1 1 -1) -1)
+         (fx= (eb/ebml-encode-webm-single-block-check 128 3 3 1 8 2 5) -1)
+         (fx= (eb/ebml-encode-webm-single-block-check 128 3 1 1 8 6 5) -1)
+         (all-u8-eq? bad1 0 128 170)
+         (check-encode-rt 1 1 0 7 5)
+         (check-encode-rt 1 1 11 7 5)
+         (check-encode-rt 1 2 11 7 5)
+         (check-encode-rt 2 1 11 7 5)
+         (check-encode-rt 2 2 11 7 5)
+         (check-encode-rt 1 1 300 9 4)
+         (check-encode-rt 2 2 300 9 4))))
+
+;; Verify real FFmpeg 8.0.3 VP9 WebM golden vector (548 B, 32x24 keyframe, 64-bit TrackUID 0xAC1DD3365A0CF8BC).
+(def- test-ffmpeg-golden () -> bool
+  (let* ((ff-vp9
+           (u8-of (list
+                    26 69 223 163 159 66 134 129 1 66 247 129 1 66 242 129 4 66
+                    243 129 8 66 130 132 119 101 98 109 66 135 129 2 66 133 129 2
+                    24 83 128 103 1 0 0 0 0 0 1 244 17 77 155 116 186 77
+                    187 139 83 171 132 21 73 169 102 83 172 129 161 77 187 139 83 171
+                    132 22 84 174 107 83 172 129 214 77 187 140 83 171 132 18 84 195
+                    103 83 172 130 1 35 77 187 140 83 171 132 28 83 187 107 83 172
+                    130 1 222 236 1 0 0 0 0 0 0 89 0 0 0 0 0 0
+                    0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0
+                    0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0
+                    0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0
+                    0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0
+                    0 0 0 0 0 0 0 0 0 0 0 21 73 169 102 176 42 215
+                    177 131 15 66 64 77 128 140 76 97 118 102 54 50 46 51 46 49
+                    48 51 87 65 140 76 97 118 102 54 50 46 51 46 49 48 51 68
+                    137 136 64 68 0 0 0 0 0 0 22 84 174 107 200 174 1 0
+                    0 0 0 0 0 63 215 129 1 115 197 136 172 29 211 54 90 12
+                    248 188 156 129 0 34 181 156 131 117 110 100 136 129 0 134 133 86
+                    95 86 80 57 131 129 1 35 227 131 132 2 98 90 0 224 144 176
+                    129 32 186 129 24 154 129 2 85 176 132 85 185 129 1 18 84 195
+                    103 64 127 115 115 159 99 192 128 103 200 153 69 163 135 69 78 67
+                    79 68 69 82 68 135 140 76 97 118 102 54 50 46 51 46 49 48
+                    51 115 115 218 99 192 139 99 197 136 172 29 211 54 90 12 248 188
+                    103 200 165 69 163 135 69 78 67 79 68 69 82 68 135 152 76 97
+                    118 99 54 50 46 49 49 46 49 48 51 32 108 105 98 118 112 120
+                    45 118 112 57 103 200 161 69 163 136 68 85 82 65 84 73 79 78
+                    68 135 147 48 48 58 48 48 58 48 48 46 48 52 48 48 48 48
+                    48 48 48 0 31 67 182 117 177 231 129 0 163 172 129 0 0 128
+                    130 73 131 66 0 1 240 1 118 0 56 36 28 24 66 0 0 48
+                    96 0 0 16 223 255 252 212 205 255 255 255 255 177 76 31 255 255
+                    255 142 128 0 28 83 187 107 145 187 143 179 129 0 183 138 247 129
+                    1 241 130 1 168 240 129 3)))
+         (vp9-kf
+           (u8-of (list 130 73 131 66 0 1 240 1 118 0 56 36 28 24 66 0 0 48
+                        96 0 0 16 223 255 252 212 205 255 255 255 255 177 76 31 255 255
+                        255 142 128 0)))
+         ((m-ff !i64-vec) (eb/ebml-validate-into ff-vp9 0 (u8-vec-len ff-vp9) 29 512 16 8 65536 (eb/ebml-meta-new)))
+         (enc-sz (eb/ebml-encode-webm-single-block-size 1 1 40))
+         ((enc !u8-vec) (eb/ebml-encode-webm-single-block-into (u8-vec-make enc-sz 0) 0 1 1 vp9-kf 0 40))
+         ((m-enc !i64-vec) (eb/ebml-validate-into enc 0 enc-sz 29 256 16 8 65536 (eb/ebml-meta-new))))
+    (and (fx= (u8-vec-len ff-vp9) 548)
+         (fx= (eb/ebml-meta-rc m-ff) 0)
+         (fx= (i64-vec-ref m-ff 1) 1)
+         (fx= (i64-vec-ref m-ff 6) 1)
+         (fx= (i64-vec-ref m-ff 7) 1)
+         (fx= (i64-vec-ref m-ff 8) 1)
+         (fx= (eb/ebml-meta-rc m-enc) 0)
+         (u8-slice-eq? enc (fx- enc-sz 40) vp9-kf 0 0 40))))
+
+;; Verify `ebml-err-msg` returns non-empty strings for all status codes `0..-12` plus fallback.
+(def- test-err-msgs ((code i64)) -> bool
+  (if (fx< code -13) t
+    (and (fx> (len (eb/ebml-err-msg code)) 1)
+         (test-err-msgs (fx- code 1)))))
+
+;; Run `i` steady-state zero-alloc encode + validate iterations reusing `dst` and `meta`.
+(def- reuse-loop ((pay u8-vec) (pay-len i64) (sz i64) (i i64)
+                  (meta !i64-vec) (dst !u8-vec) (acc i64)) -> i64
+  (if (fx<= i 0) acc
+    (let* (((d1 !u8-vec) (eb/ebml-encode-webm-single-block-into dst 0 1 1 pay 0 pay-len))
+           ((m1 !i64-vec) (eb/ebml-validate-into d1 0 sz 29 256 16 8 65536 meta))
+           (rc (i64-vec-ref m1 0))
+           (ec (i64-vec-ref m1 9)))
+      (reuse-loop pay pay-len sz (fx- i 1) m1 d1 (fx+ acc (fx+ rc ec))))))
+
+;; Verify 2,000 steady-state encode + validate reuse iterations succeed.
+(def- test-zero-alloc-reuse () -> bool
+  (let* ((pay (make-pay 256))
+         (sz (eb/ebml-encode-webm-single-block-size 1 1 256))
+         ((meta !i64-vec) (eb/ebml-meta-new))
+         ((dst !u8-vec) (u8-vec-make sz 0)))
+    (fx> (reuse-loop pay 256 sz 2000 meta dst 0) 0)))
+
+;; Zero-alloc GC-stats & throughput probe entrypoint (`n` steady-state encode+validate iterations).
+(def gc-probe ((n i64)) -> i64
+  (let* ((pay (make-pay 256))
+         (sz (eb/ebml-encode-webm-single-block-size 1 1 256))
+         ((meta !i64-vec) (eb/ebml-meta-new))
+         ((dst !u8-vec) (u8-vec-make sz 0)))
+    (reuse-loop pay 256 sz n meta dst 0)))
+
+;; Check exact public error propagation including the optional-tracks profile.
+(def- framing-rc? ((doc u8-vec) (flags i64) (want i64)) -> bool
+  (fx= (eb/ebml-validate doc 0 (u8-vec-len doc) flags 100 16 8 65536) want))
+
+;; Wrap direct Segment children with a minimal WebM header.
+(def- segment-doc ((body u8-vec) (unk bool)) -> u8-vec
+  (concat-u8 (mk-ebml-hdr 1) (elem4 24 83 128 103 body unk)))
+
+;; Supply a complete TrackEntry so only TrackNumber determines the result.
+(def- number-rc? ((bytes (list i64)) (want i64)) -> bool
+  (framing-rc? (mk-doc-with-te (concat-u8 (elem1 215 (u8-of bytes))
+                                         (u8-of (list 115 197 129 1 131 129 1 134 133 86 95 86 80 57)))) 0 want))
+
+;; Exercise the same global element sequence inside each traversed master.
+(def- crc-cases ((prefix u8-vec) (good bool)) -> bool
+  (let* ((empty (u8-of nil))
+         (ts (u8-of (list 231 129 0)))
+         (entry (u8-of (list 215 129 1 115 197 129 1 131 129 1 134 129 86)))
+         (hdr (elem4 26 69 223 163 (concat-u8 prefix (u8-of (list 66 130 132 119 101 98 109))) nil))
+         (bg (elem1 160 (concat-u8 prefix (u8-of (list 161 133 129 0 0 0 1)))))
+         (struct (if good 0 -7))
+         (media (if good 0 -11)))
+    (and (framing-rc? (concat-u8 hdr (elem4 24 83 128 103 empty nil)) 0 (if good 0 -6))
+         (framing-rc? (segment-doc prefix nil) 0 struct)
+         (framing-rc? (segment-doc (elem4 21 73 169 102 prefix nil) nil) 0 struct)
+         (framing-rc? (segment-doc (elem4 22 84 174 107 (concat-u8 prefix (elem1 174 entry)) nil) nil) 0 struct)
+         (framing-rc? (mk-doc-with-te (concat-u8 prefix entry)) 0 struct)
+         (framing-rc? (segment-doc (elem4 31 67 182 117 (concat-u8 prefix ts) nil) nil) 0 media)
+         (framing-rc? (segment-doc (elem4 31 67 182 117 (concat-u8 ts bg) nil) nil) 0 media))))
+
+;; After a Cluster, never accept a retroactive track table, even across an unknown-size boundary.
+(def- late-tracks? ((unk bool) (block u8-vec)) -> bool
+  (let* ((info (elem4 21 73 169 102 (u8-of nil) nil))
+         (cl (elem4 31 67 182 117 (concat-u8 (u8-of (list 231 129 0)) block) unk))
+         (tracks (elem4 22 84 174 107 (mk-r4-te 1 0) nil))
+         (doc (segment-doc (concat3 info cl tracks) unk)))
+    (and (framing-rc? doc 0 -7) (framing-rc? doc 8 -7))))
+
+;; A laced second block must see both masks after Void, Info and the first SimpleBlock.
+;; The unlaced control distinguishes a lost declaration from a lost lacing prohibition.
+(def- masks-survive? ((tn i64)) -> bool
+  (let* ((tracks (elem4 22 84 174 107 (mk-r4-te tn 0) nil))
+         (gap (concat-u8 (u8-of (list 236 128)) (elem4 21 73 169 102 (u8-of nil) nil)))
+         (vint (fx+ 128 tn))
+         (block (u8-of (list 163 133 vint 0 0 128 9)))
+         (lace (u8-of (list 163 137 vint 0 0 4 1 10 11 12 13)))
+         (prefix (concat-u8 (u8-of (list 231 129 0)) block))
+         (ok (elem4 31 67 182 117 (concat-u8 prefix block) nil))
+         (bad (elem4 31 67 182 117 (concat-u8 prefix lace) nil)))
+    (and (framing-rc? (segment-doc (concat3 tracks gap ok) nil) 8 0)
+         (framing-rc? (segment-doc (concat3 tracks gap bad) nil) 8 -8))))
+
+;; Pin strict top-level framing, mask transport and opaque-child continuations.
+(def- test-round5-framing () -> bool
+  (let* ((hdr (mk-ebml-hdr 1))
+         (ts (u8-of (list 231 129 0)))
+         (void (u8-of (list 236 128)))
+         (crc (u8-of (list 191 132 1 2 3 4)))
+         (tr (mk-r4-te 1 0))
+         (bad (u8-of (list 163 133 130 0 0 128 9)))
+         (lace (u8-of (list 163 137 129 0 0 4 1 10 11 12 13)))
+         (group (elem1 160 (concat-u8 void (u8-of (list 161 133 130 0 0 0 9)))))
+         (cl (elem4 31 67 182 117 ts t)))
+    (and (masks-survive? 1) (masks-survive? 57) (masks-survive? 111)
+         (number-rc? (list 0 0 0 0 0 0 0 1) 0)
+         ;; The same overflowing uint in TrackType (131), not TrackNumber (215), is malformed.
+         (framing-rc? (mk-doc-with-te (u8-of (list 215 129 1 115 197 129 1 131 136 16 0 0 0 0 0 0 0 134 129 86))) 0 -7)
+         (number-rc? (list 151) -9)
+         (number-rc? (list 15 255 255 255 255 255 255 255) -9)
+         (number-rc? (list 16 0 0 0 0 0 0 0) -9)
+         (number-rc? (list 255 255 255 255 255 255 255 255) -9)
+         (number-rc? (list 0 0 0 0 0 0 0 0) -7)
+         (number-rc? nil -7) (number-rc? (list 1 0 0 0 0 0 0 0 0) -7)
+         (crc-cases crc t) (crc-cases (u8-of (list 191 129 1)) nil)
+         (crc-cases (concat-u8 crc crc) nil) (crc-cases (concat-u8 void crc) nil)
+         (framing-rc? (segment-doc ts nil) 0 -7)
+         (framing-rc? (segment-doc (u8-of (list 66 134 128)) nil) 0 -7)
+         (framing-rc? (segment-doc (u8-of (list 42 215 177 128)) nil) 0 -7)
+         (framing-rc? (segment-doc (u8-of (list 28 83 187 107 128)) nil) 0 0)
+         (framing-rc? (concat-u8 hdr (u8-of (list 0))) 0 -3)
+         (framing-rc? (concat-u8 hdr (u8-of (list 24 83))) 0 -2)
+         (framing-rc? (concat-u8 hdr (u8-of (list 24 83 128 103 0))) 0 -4)
+         (late-tracks? nil bad) (late-tracks? t bad) (late-tracks? nil lace) (late-tracks? t lace)
+         (framing-rc? (mk-r4-doc hdr tr (concat-u8 ts group)) 8 -8)
+         (framing-rc? (mk-r4-doc hdr tr (concat3 ts void bad)) 8 -8)
+         (framing-rc? (mk-r4-doc hdr tr (concat-u8 ts void)) 8 0)
+         (framing-rc? (mk-r4-doc hdr tr void) 8 -11)
+         (framing-rc? (segment-doc (concat-u8 cl (elem4 31 67 182 117 (u8-of nil) nil)) nil) 0 -11)
+         (framing-rc? (mk-r4-doc hdr (concat-u8 (mk-r4-te 57 0) tr)
+                                 (u8-of (list 231 129 0 163 133 185 0 0 128 4))) 8 0))))
+
+;; Public discriminators for exact caps, error precedence, empty last laces and metadata hygiene.
+(def- test-framing-boundaries () -> bool
+  (let* ((hdr (mk-ebml-hdr 1))
+         (ts (u8-of (list 231 129 0)))
+         (empty-seg (elem4 24 83 128 103 (u8-of nil) nil))
+         (only-ts (segment-doc (elem4 31 67 182 117 ts nil) nil))
+         (doc-type (u8-of (list 66 130 129 126)))
+         (overrun (elem4 26 69 223 163 (concat-u8 doc-type (u8-of (list 236 129))) nil))
+         (unk (elem4 26 69 223 163 (u8-of (list 236 255)) nil))
+         (block (u8-of (list 161 133 129 0 0 0 1)))
+         (dup (elem1 160 (concat3 block block (u8-of (list 0)))))
+         (tr (concat-u8 (mk-r4-te 1 0) (mk-r4-te 2 0)))
+         (lace (u8-of (list 163 137 129 0 0 4 1 10 11 12 13)))
+         ((fresh !i64-vec) (eb/ebml-meta-new))
+         ((failed !i64-vec) (eb/ebml-validate-into hdr 0 0 0 100 16 8 65536 (eb/ebml-meta-new))))
+    (and (all-i64-eq? fresh 0 10 -1) (all-i64-eq? failed 1 10 -1)
+         (equal (eb/ebml-err-msg 0) "ok") (not (eb/ebml-valid? hdr 0 0 0 0 16 8 65536))
+         (fx= (eb/ebml-read-vint-size-at (u8-of (list 129)) 0 1 1) 1)
+         (framing-rc? (concat-u8 (elem4 26 69 223 163 doc-type nil) empty-seg) 0 0)
+         (framing-rc? (concat-u8 overrun empty-seg) 0 -6) (framing-rc? (concat-u8 unk empty-seg) 0 -5)
+         (framing-rc? (mk-cluster-with-sb (u8-of (list 129 0 0 2 1 1 10))) 0 0)
+         (framing-rc? (mk-cluster-with-sb (u8-of (list 129 0 0 6 1 129 10))) 0 0)
+         (framing-rc? (mk-cluster-with-sb (u8-of (list 129 0 0 6 2 129 190 10 20))) 0 0)
+         (fx= (eb/ebml-validate only-ts 0 (u8-vec-len only-ts) 0 10 16 8 65536) -9)
+         (framing-rc? (segment-doc (elem4 22 84 174 107 (u8-of (list 236 129)) nil) nil) 0 -11)
+         (framing-rc? (segment-doc (elem4 31 67 182 117 (concat-u8 ts dup) nil) nil) 0 -8)
+         (framing-rc? (segment-doc (elem4 21 73 169 102 (u8-of nil) t) nil) 0 -5)
+         (framing-rc? (mk-r4-doc hdr tr (concat-u8 ts lace)) 8 -8))))
+
+;; Execute all pure deterministic `ebml_checked` test groups and return the pass marker.
+(def main () -> str
+  (cond
+    ((not (test-args-flags-meta)) (error "ebml_checked_test: args/flags/meta failed"))
+    ((not (test-vints)) (error "ebml_checked_test: vints failed"))
+    ((not (test-header-and-segment-errors)) (error "ebml_checked_test: header/segment errors failed"))
+    ((not (test-lacing-and-containers)) (error "ebml_checked_test: lacing/containers failed"))
+    ((not (test-round4-strict-framing)) (error "ebml_checked_test: round4 strict framing failed"))
+    ((not (test-round5-framing)) (error "ebml_checked_test: round5 framing failed"))
+    ((not (test-framing-boundaries)) (error "ebml_checked_test: framing boundaries failed"))
+    ((not (test-encoder)) (error "ebml_checked_test: encoder failed"))
+    ((not (test-ffmpeg-golden)) (error "ebml_checked_test: ffmpeg golden failed"))
+    ((not (test-err-msgs 0)) (error "ebml_checked_test: err-msg failed"))
+    ((not (test-zero-alloc-reuse)) (error "ebml_checked_test: zero-alloc reuse failed"))
+    (t "EBML_CHECKED_OK ALL_TESTS_PASSED")))
