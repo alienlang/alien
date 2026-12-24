@@ -1234,8 +1234,8 @@
                   "(def n15 ((s (slice f32))) -> f32 (return (v128-f32x4-extract (load-v128 s 0) -1)))\n" t)
             (list "4p: reject MMIO even with --allow-fp-simd" "MMIO"
                   "(def n16 ((s (slice u8))) -> i64 (return (mmio-load-u32 s 0)))\n" t)
-            (list "4q: reject atomics even with --allow-fp-simd" "not supported on wasm32"
-                  "(def n17 ((s (slice u8))) -> i64 (return (atomic-load-acq-u64 s 0)))\n" t)
+            (list "4q: reject hardware I/O fence even with --allow-fp-simd" "fence"
+                  "(def n17 ((x i64)) -> i64 (fence-seq) (return x))\n" t)
             (list "4r: reject 9 FP parameters under --allow-fp-simd (8-FP ABI cap)" "8 FP"
                   "(def n18 ((a f32) (b f32) (c f32) (d f32) (e f32) (f f32) (g f32) (h f32) (k f32)) -> f32 (return a))\n" t)
             (list "4s: reject v128 parameter under --allow-fp-simd (locals-only SIMD)" "unsupported parameter type"

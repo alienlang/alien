@@ -681,7 +681,7 @@
     ((ldr-w ldur-w ldr-b ldur-b adds-i subs-i add-i12 sub-i12 adds-i12 subs-i12 and-bm0 orr-bm0 eor-bm0
       mvn-r mvn-w neg-r clz rbit rev rev32 ror-i32 ror-i64 fmov-dx fmov-sx scvtf-dx
       ldursw-x ldrsw-x ldur-h ldr-h ldursh-x ldrsh-x ldursb-x ldrsb-x
-      ldar-x ldar-w ldar-h ldar-b ldaxr-x ldaxr-w ldaxr-h ldaxr-b
+      ldar-x ldar-w ldar-h ldar-b ldaxr-x ldaxr-w ldaxr-h ldaxr-b ldxr-x ldxr-w ldxr-h ldxr-b
       ldur-d ldr-d ldur-s ldr-s ldur-q ldr-q stur-d str-d stur-s str-s stur-q str-q)
      (not (fx= (nth 2 ins) d)))
     ((str-w stur-w str-b stur-b str-h stur-h
@@ -707,7 +707,7 @@
       add-r-lsl add-r-lsr add-r-asr sub-r-lsl sub-r-lsr sub-r-asr
       and-r-lsl and-r-lsr and-r-asr orr-r-lsl orr-r-lsr orr-r-asr eor-r-lsl eor-r-lsr eor-r-asr
       csinc csinv csneg ldr-rw ldrsw-rx ldr-rh ldrsh-rx ldr-rb ldrsb-rx
-      ldr-rd ldr-rs ldr-rq str-rd str-rs str-rq stlxr-x stlxr-w stlxr-h stlxr-b)
+      ldr-rd ldr-rs ldr-rq str-rd str-rs str-rq stlxr-x stlxr-w stlxr-h stlxr-b stxr-x stxr-w stxr-h stxr-b)
      (and (not (fx= (nth 2 ins) d)) (not (fx= (nth 3 ins) d))))
     ((stp-pre str-rx str-rw str-rh str-rb)
      (and (not (fx= (nth 1 ins) d)) (not (fx= (nth 2 ins) d)) (not (fx= (nth 3 ins) d))))
@@ -2083,11 +2083,11 @@
          (or (xa-be-a64-peep-fpd-src-p (nth 2 ins) fpd) (xa-be-a64-peep-fpd-src-p (nth 3 ins) fpd)
              (xa-be-a64-peep-fpd-src-p (nth 4 ins) fpd))
          fpd))
-      ((movz movn adr-lbl adr-lbl-add cset mrs-cntvct mrs-tpidr mrs-ctr-el0 mrs-sysreg stlxr-x stlxr-w stlxr-h stlxr-b)
+      ((movz movn adr-lbl adr-lbl-add cset mrs-cntvct mrs-tpidr mrs-ctr-el0 mrs-sysreg stlxr-x stlxr-w stlxr-h stlxr-b stxr-x stxr-w stxr-h stxr-b)
        (xa-be-a64-peep-fpd-set (nth 1 ins) nil fpd))
       (adr-str-x (xa-be-a64-peep-fpd-set (nth 2 ins) nil fpd))
       ((ldr-x ldur-x ldr-w ldur-w ldrsw-x ldursw-x ldr-h ldur-h ldrsh-x ldursh-x ldr-b ldur-b ldrsb-x ldursb-x
-        ldar-x ldar-w ldar-h ldar-b ldaxr-x ldaxr-w ldaxr-h ldaxr-b
+        ldar-x ldar-w ldar-h ldar-b ldaxr-x ldaxr-w ldaxr-h ldaxr-b ldxr-x ldxr-w ldxr-h ldxr-b
         casal-x casal-w casal-h casal-b
         ldr-rx ldr-rw ldrsw-rx ldr-rh ldrsh-rx ldr-rb ldrsb-rx adr-ldr-x
         fmov-xd fmov-xs fcvtzs-xd v-umov-b v-umov-h v-umov-s v-umov-d v-smov-b v-smov-h v-smov-s)
@@ -2116,7 +2116,9 @@
         v-ushr v-usra v-sshr v-shl v-addv v-sminv v-smaxv v-addp-d v-faddp-d v-dup-gpr v-dup-elt v-dup-s v-dup-d v-movi0 v-movi-b16 v-fmov-s4 v-fmov-d2 fmov-di fmov-si
         align8 align16 align32 zeros bytes u64 u64-lbl addr)
        fpd)
-      (else 536870911))))
+      (else (cond ((xa-fs-a64-lse-cas-p op) (xa-be-a64-peep-fpd-set (nth 1 ins) esc fpd))
+                  ((xa-fs-a64-lse-rmw-p op) (xa-be-a64-peep-fpd-set (nth 2 ins) esc fpd))
+                  (t 536870911))))))
 
 ;; True when store `ins` addresses memory through a frame-derived register (or direct `x29`/`sp` on indexed stores).
 (def xa-be-a64-peep-fpd-store-hit-p (ins fpd)
@@ -2127,11 +2129,12 @@
     ((str-rx str-rw str-rh str-rb str-rd str-rs str-rq)
      (or (equal (nth 2 ins) 29) (equal (nth 2 ins) 31) (equal (nth 3 ins) 29)
          (not (fx= (fxand fpd (fxor (xa-be-a64-peep-gbit (nth 2 ins)) (xa-be-a64-peep-gbit (nth 3 ins)))) 0))))
-    ((stp-off stp-pre stp-d-off stp-q-off stlxr-x stlxr-w stlxr-h stlxr-b
+    ((stp-off stp-pre stp-d-off stp-q-off stlxr-x stlxr-w stlxr-h stlxr-b stxr-x stxr-w stxr-h stxr-b
       casal-x casal-w casal-h casal-b ldaddal-x ldaddal-w ldaddal-h ldaddal-b
       swpal-x swpal-w swpal-h swpal-b ldsetal-x ldsetal-w ldclral-x ldclral-w)
      (not (fx= (fxand fpd (xa-be-a64-peep-gbit (nth 3 ins))) 0)))
-    (else nil)))
+    (else (if (or (xa-fs-a64-lse-cas-p (car ins)) (xa-fs-a64-lse-rmw-p (car ins)))
+            (not (fx= (fxand fpd (xa-be-a64-peep-gbit (nth 3 ins))) 0)) nil))))
 
 ;; True when any frame-derived pointer may have escaped to memory or a callee per `fpd-env`.
 (def xa-be-a64-peep-fpd-call-esc-p (fpd-env) -> bool
@@ -2156,7 +2159,7 @@
     ((str-rx str-rw str-rh str-rb)
      (or (xa-be-a64-peep-fpd-esc-data-p (nth 1 ins) (nth 2 ins) fpd)
          (xa-be-a64-peep-fpd-esc-data-p (nth 1 ins) (nth 3 ins) fpd)))
-    ((stlxr-x stlxr-w stlxr-h stlxr-b casal-x casal-w casal-h casal-b)
+    ((stlxr-x stlxr-w stlxr-h stlxr-b stxr-x stxr-w stxr-h stxr-b casal-x casal-w casal-h casal-b)
      (xa-be-a64-peep-fpd-esc-data-p (nth 2 ins) (nth 3 ins) fpd))
     ((ldaddal-x ldaddal-w ldaddal-h ldaddal-b swpal-x swpal-w swpal-h swpal-b ldsetal-x ldsetal-w ldclral-x ldclral-w)
      (xa-be-a64-peep-fpd-esc-data-p (nth 1 ins) (nth 3 ins) fpd))
@@ -2169,7 +2172,9 @@
     (v-dup-gpr (xa-be-a64-peep-fpd-src-p (nth 3 ins) fpd))
     ((bl blr) (not (fx= (fxand fpd 536674303) 0)))
     (svc (not (fx= (fxand fpd (if (and (pairp (cdr (cdr ins))) (eq (nth 2 ins) 'a64-svc0)) 271 319)) 0)))
-    (else nil)))
+    (else (cond ((xa-fs-a64-lse-cas-p (car ins)) (xa-be-a64-peep-fpd-esc-data-p (nth 2 ins) (nth 3 ins) fpd))
+                ((xa-fs-a64-lse-rmw-p (car ins)) (xa-be-a64-peep-fpd-esc-data-p (nth 1 ins) (nth 3 ins) fpd))
+                (t nil)))))
 
 ;; Collects the labels whose address is taken (`adr-lbl`, `adr-lbl-add`, `u64-lbl`, `addr`): indirect-entry points.
 (def- xa-be-a64-peep-fpd-addr-lbls (xs acc)
@@ -2269,7 +2274,7 @@
          (if (and (fx= (cadr ins) 29) (or (fx= (nth 2 ins) 29) (fx= (nth 2 ins) 31) (fx= (nth 3 ins) 29)))
            t
            (xa-be-a64-peep-fpd-may-derive-p (cdr xs) ssm)))
-        ((stlxr-x stlxr-w stlxr-h stlxr-b casal-x casal-w casal-h casal-b)
+        ((stlxr-x stlxr-w stlxr-h stlxr-b stxr-x stxr-w stxr-h stxr-b casal-x casal-w casal-h casal-b)
          (if (and (fx= (nth 2 ins) 29) (or (fx= (nth 3 ins) 29) (fx= (nth 3 ins) 31)))
            t
            (xa-be-a64-peep-fpd-may-derive-p (cdr xs) ssm)))

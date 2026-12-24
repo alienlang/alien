@@ -109,8 +109,8 @@
         (59 (if (fx= ret-mask 131071) 131071 (fxor (fxand live 61496) (fxor 63486 (fxshl 1 (cadr ins))))))
         ((1 2 14 38 56 77 135 143) (fxor (fxand live (fxxor 131071 (fxshl 1 (cadr ins)))) (fxshl 1 (nth 2 ins))))
         (189 (fxor (fxand live (fxxor 65535 (fxshl 1 (cadr ins)))) (fxshl 1 (nth 2 ins))))
-        ((3 39 73 136 144) (fxor live (fxor (fxshl 1 (cadr ins)) (fxshl 1 (nth 3 ins)))))
-        ((72 146) (fxor (fxand live 65535) (fxor (fxshl 1 (cadr ins)) (fxshl 1 (nth 3 ins)))))
+        ((3 39 73 136 144 442 443 444) (fxor live (fxor (fxshl 1 (cadr ins)) (fxshl 1 (nth 3 ins)))))
+        ((72 146 440 441) (fxor (fxand live 65535) (fxor (fxshl 1 (cadr ins)) (fxshl 1 (nth 3 ins)))))
         ((4 15 16 70 80 84 93 132) (fxand live (fxxor 131071 (fxshl 1 (cadr ins)))))
         ((10 13) (fxor (fxand live 65535) (fxshl 1 (cadr ins))))
         ((11 12 31 32 33)
@@ -141,7 +141,7 @@
         ((65 66) (fxor live (fxor 5 (fxshl 1 (cadr ins)))))
         (68 (fxand live (fxxor 131071 5)))
         (69 (fxor (fxand live (fxxor 131071 (fxor 65536 (fxshl 1 (cadr ins))))) (fxshl 1 (nth 2 ins))))
-        ((74 147) (fxor (fxand live 65535) (fxor 1 (fxor (fxshl 1 (cadr ins)) (fxshl 1 (nth 3 ins))))))
+        ((74 147 445 446) (fxor (fxand live 65535) (fxor 1 (fxor (fxshl 1 (cadr ins)) (fxshl 1 (nth 3 ins))))))
         (76 (fxor live (fxor 65536 (fxor (fxshl 1 (nth 2 ins)) (fxshl 1 (nth 3 ins))))))
         (140 (fxor live (fxor 65536 (fxshl 1 (nth 2 ins)))))
         (145 (fxor (fxand live (fxxor 131071 (fxshl 1 (nth 2 ins)))) (fxshl 1 (nth 3 ins))))
@@ -263,8 +263,8 @@
            (let ((db (fxshl 1 (cadr ins)))) (xa-be-x64-lv-body-ud-ex rem (fxor (fxand u (fxxor 131071 db)) (fxshl 1 (nth 2 ins))) (fxor k db) call-arity-m lcall-p lslots)))
           (189
            (let ((db (fxshl 1 (cadr ins)))) (xa-be-x64-lv-body-ud-ex rem (fxor (fxand u (fxxor 65535 db)) (fxshl 1 (nth 2 ins))) (fxor k (fxor db 65536)) call-arity-m lcall-p lslots)))
-          ((3 39 73 136 144) (xa-be-x64-lv-body-ud-ex rem (fxor u (fxor (fxshl 1 (cadr ins)) (fxshl 1 (nth 3 ins)))) k call-arity-m lcall-p lslots))
-          ((72 146) (xa-be-x64-lv-body-ud-ex rem (fxor (fxand u 65535) (fxor (fxshl 1 (cadr ins)) (fxshl 1 (nth 3 ins)))) (fxor k 65536) call-arity-m lcall-p lslots))
+          ((3 39 73 136 144 442 443 444) (xa-be-x64-lv-body-ud-ex rem (fxor u (fxor (fxshl 1 (cadr ins)) (fxshl 1 (nth 3 ins)))) k call-arity-m lcall-p lslots))
+          ((72 146 440 441) (xa-be-x64-lv-body-ud-ex rem (fxor (fxand u 65535) (fxor (fxshl 1 (cadr ins)) (fxshl 1 (nth 3 ins)))) (fxor k 65536) call-arity-m lcall-p lslots))
           ((4 15 16 70 80 84 93 132)
            (let ((db (fxshl 1 (cadr ins)))) (xa-be-x64-lv-body-ud-ex rem (fxand u (fxxor 131071 db)) (fxor k db) call-arity-m lcall-p lslots)))
           ((10 13) (xa-be-x64-lv-body-ud-ex rem (fxor (fxand u 65535) (fxshl 1 (cadr ins))) (fxor k 65536) call-arity-m lcall-p lslots))
@@ -321,7 +321,7 @@
           (69
            (let ((db (fxor 65536 (fxshl 1 (cadr ins)))))
              (xa-be-x64-lv-body-ud-ex rem (fxor (fxand u (fxxor 131071 db)) (fxshl 1 (nth 2 ins))) (fxor k db) call-arity-m lcall-p lslots)))
-          ((74 147)
+          ((74 147 445 446)
            (xa-be-x64-lv-body-ud-ex rem
              (fxor (fxand u 65535) (fxor 1 (fxor (fxshl 1 (cadr ins)) (fxshl 1 (nth 3 ins)))))
              (fxor k 65536) call-arity-m lcall-p lslots))
@@ -1803,7 +1803,7 @@
     (144 (if (fx= (nth 1 ins) 5) (cons (nth 2 ins) 2) nil))
     (39 (if (fx= (nth 1 ins) 5) (cons (nth 2 ins) 1) nil))
     ((41 43 45 188 190 211 248 389) (if (or (fx= (nth 1 ins) 5) (fx= (nth 2 ins) 5)) 'all nil))
-    ((72 73 74 146 147) (if (fx= (nth 1 ins) 5) 'all nil))
+    ((72 73 74 146 147 440 441 442 443 444 445 446) (if (fx= (nth 1 ins) 5) 'all nil))
     ((54 55 243 244) 'all)
     (else (if (or (xa-be-x64-sh-rbp-escape-p ins) (not (fx= (fxand (xa-be-x64-rcs-def-mask ins nil) 32) 0)))
             'all

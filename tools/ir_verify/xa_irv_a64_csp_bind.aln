@@ -1497,7 +1497,7 @@
          (def (get-or fm 1000000 'unk))
          (k (xav-a64-csp-tc-key lo)))
     (cond
-      ((and (member op '(ldr-x ldur-x ldar-x ldaxr-x)) (fx>= k 0)) (xav-a64-csp-gset st (xav-i1 ins) (get-or fm k def)))
+      ((and (member op '(ldr-x ldur-x ldar-x ldaxr-x ldxr-x)) (fx>= k 0)) (xav-a64-csp-gset st (xav-i1 ins) (get-or fm k def)))
       ((and (member op '(ldr-d ldur-d)) (fx>= k 0)) (put st (fx+ 32 (xav-i1 ins)) (get-or fm k def)))
       ((and (eq op 'ldp-off) (fx>= k 0))
        (xav-a64-csp-gset (xav-a64-csp-gset st (xav-i1 ins) (get-or fm k def)) (xav-i2 ins) (get-or fm (fx+ k 8) def)))
@@ -2071,6 +2071,7 @@
                 (cs1 (fxand cs (fxor am 768))))
            (values nil (vec cg 0 0 0 0 (fxor cs1 (if (fx= (fxand cs1 256) 0) 0 70368744177664)) -281474976710657
                             (if (fx= (fxand cs1 512) 0) 0 8589934591) sh8 clo-cs) 0))))
+      ((xav-tsan-sym-p tgt) (let ((sv (xav-a64-tsan-sa-sv tgt))) (values (not (null sv)) sv 0)))
       ((xav-str-starts-with-p tgt "rt_") (values nil nil (xav-a64-rt-sa-pass-mask tgt)))
       (t (values t (get-or sums tgt nil) 0)))))
 

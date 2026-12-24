@@ -373,7 +373,7 @@
          (values (cat fn-name "@" (str idx) ": external call rt_prim_oob forbidden in hw-isr (inline traps required)") nil))
         (t (xav-hw-isr-strip-body (cdr xs) fn-name (fx+ idx 1) k (cons ins acc)))))))
 
-;; Strictly validate operand shapes of EVERY MIR opcode `0..439` BEFORE privileged CFG passes run so malformed
+;; Strictly validate operand shapes of EVERY MIR opcode `0..446` BEFORE privileged CFG passes run so malformed
 ;; operands (including unlisted ops like `(285 "bad")` or `(63 "bad")`) ALWAYS return structured `IR-VERIFY FAIL`.
 (def- xav-s3-chk-one-shape (ins (fn-name str) (idx i64) (strict-p bool) (allow-priv bool)) -> (? str)
   (if (not (pairp ins))
@@ -381,8 +381,8 @@
     (let ((op (car ins)) (alen (xav-list-len ins)))
       (cond
         ((fx< alen 1) (cat fn-name "@" (str idx) ": malformed dotted MIR instruction"))
-        ((or (not (fixnump op)) (fx< op 0) (fx> op 439) (fx= op 149) (fx= op 182))
-         (cat fn-name "@" (str idx) ": MIR opcode out of range 0..439: " (str op)))
+        ((or (not (fixnump op)) (fx< op 0) (fx> op 446) (fx= op 149) (fx= op 182))
+         (cat fn-name "@" (str idx) ": MIR opcode out of range 0..446: " (str op)))
         ((or (fx= op 0) (fx= op 7) (fx= op 8) (fx= op 9) (fx= op 47))
          (if (and (fx= alen 2) (xav-lbl-operand-ok-p (xav-i1 ins))) nil
            (cat fn-name "@" (str idx) ": invalid label/jump/call operand in op " (str op))))
@@ -426,8 +426,12 @@
              (values t (xav-i1 ins) (xav-i2 ins) 8 nil -1 -1) (values nil -1 0 0 nil -1 -1)))
       ((72 73 74) (if (and (fx= alen 4) (xav-reg-ok-p (xav-i1 ins)) (fixnump (xav-i2 ins)) (xav-reg-ok-p (xav-i3 ins)))
                     (values t (xav-i1 ins) (xav-i2 ins) 8 nil -1 (xav-i3 ins)) (values nil -1 0 0 nil -1 -1)))
-      ((146 147) (if (and (fx= alen 4) (xav-reg-ok-p (xav-i1 ins)) (fixnump (xav-i2 ins)) (xav-reg-ok-p (xav-i3 ins)))
-                   (values t (xav-i1 ins) (xav-i2 ins) 4 nil -1 (xav-i3 ins)) (values nil -1 0 0 nil -1 -1)))
+      ((146 147 444) (if (and (fx= alen 4) (xav-reg-ok-p (xav-i1 ins)) (fixnump (xav-i2 ins)) (xav-reg-ok-p (xav-i3 ins)))
+                       (values t (xav-i1 ins) (xav-i2 ins) 4 nil -1 (xav-i3 ins)) (values nil -1 0 0 nil -1 -1)))
+      ((441 443 446) (if (and (fx= alen 4) (xav-reg-ok-p (xav-i1 ins)) (fixnump (xav-i2 ins)) (xav-reg-ok-p (xav-i3 ins)))
+                       (values t (xav-i1 ins) (xav-i2 ins) 2 nil -1 (xav-i3 ins)) (values nil -1 0 0 nil -1 -1)))
+      ((440 442 445) (if (and (fx= alen 4) (xav-reg-ok-p (xav-i1 ins)) (fixnump (xav-i2 ins)) (xav-reg-ok-p (xav-i3 ins)))
+                       (values t (xav-i1 ins) (xav-i2 ins) 1 nil -1 (xav-i3 ins)) (values nil -1 0 0 nil -1 -1)))
       (96 (if (and (fx= alen 4) (xav-reg-ok-p (xav-i1 ins)) (fixnump (xav-i2 ins)))
             (values t (xav-i1 ins) (xav-i2 ins) 8 nil -1 -1) (values nil -1 0 0 nil -1 -1)))
       ((98 151) (if (and (fx>= alen 4) (xav-reg-ok-p (xav-i1 ins)) (fixnump (xav-i2 ins)))
@@ -464,8 +468,12 @@
              (values t (xav-i1 ins) (xav-i2 ins) 4 nil -1) (values nil -1 0 0 nil -1)))
       ((72 73 74) (if (and (fx= alen 4) (xav-reg-ok-p (xav-i1 ins)) (fixnump (xav-i2 ins)))
                     (values t (xav-i1 ins) (xav-i2 ins) 8 nil -1) (values nil -1 0 0 nil -1)))
-      ((146 147) (if (and (fx= alen 4) (xav-reg-ok-p (xav-i1 ins)) (fixnump (xav-i2 ins)))
-                   (values t (xav-i1 ins) (xav-i2 ins) 4 nil -1) (values nil -1 0 0 nil -1)))
+      ((146 147 444) (if (and (fx= alen 4) (xav-reg-ok-p (xav-i1 ins)) (fixnump (xav-i2 ins)))
+                       (values t (xav-i1 ins) (xav-i2 ins) 4 nil -1) (values nil -1 0 0 nil -1)))
+      ((441 443 446) (if (and (fx= alen 4) (xav-reg-ok-p (xav-i1 ins)) (fixnump (xav-i2 ins)))
+                       (values t (xav-i1 ins) (xav-i2 ins) 2 nil -1) (values nil -1 0 0 nil -1)))
+      ((440 442 445) (if (and (fx= alen 4) (xav-reg-ok-p (xav-i1 ins)) (fixnump (xav-i2 ins)))
+                       (values t (xav-i1 ins) (xav-i2 ins) 1 nil -1) (values nil -1 0 0 nil -1)))
       (38 (if (and (fx= alen 4) (xav-reg-ok-p (xav-i2 ins)) (fixnump (xav-i3 ins)))
             (values t (xav-i2 ins) (xav-i3 ins) 1 nil -1) (values nil -1 0 0 nil -1)))
       ((143 245) (if (and (fx= alen 4) (xav-reg-ok-p (xav-i2 ins)) (fixnump (xav-i3 ins)))

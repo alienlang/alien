@@ -1808,7 +1808,7 @@
 (def- xa-be-a64-crf-bad-fp-sp-p (ins op) -> bool
   (or (xa-be-a64-chk-neg-fp-p ins)
       (xa-be-a64-rcs-uses-fp-sp-lr-p ins)
-      (and (case op ((stlxr-x stlxr-w stlxr-h stlxr-b) t) (else nil)) (equal (nth 3 ins) 31))
+      (and (or (xa-fs-a64-stxr-p op) (case op ((stlxr-x stlxr-w stlxr-h stlxr-b) t) (else nil))) (equal (nth 3 ins) 31))
       (and (eq op 'add-i12) (equal (nth 2 ins) 28) (equal (nth 3 ins) 17))
       (xa-be-a64-crf-tc208-store-p ins op)))
 

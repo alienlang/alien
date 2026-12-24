@@ -766,7 +766,7 @@
                   (p-end (if (and (fx>= p-imm 0) has-imm) (fx+ p-imm 1) p-imm))
                   (fpx (cond
                          ((and (fx= map-sel 1)
-                               (or (and (fx>= op 144) (fx<= op 147)) (fx= op 152) (fx= op 153)
+                               (or (and (fx>= op 144) (fx<= op 147)) (and (fx>= op 440) (fx<= op 446)) (fx= op 152) (fx= op 153)
                                    (fx= op 65) (fx= op 66) (and (fx>= op 68) (fx<= op 71)) (fx= op 74) (fx= op 75)))
                           'avx512)
                          ((and (fx= map-sel 2) (xav-fp-fma3-op-p op)) 'fma)

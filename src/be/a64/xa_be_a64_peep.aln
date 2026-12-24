@@ -783,15 +783,15 @@
            ldr-d ldur-d str-d stur-d ldr-s ldur-s str-s stur-s ldr-q ldur-q str-q stur-q
            ldr-rx ldr-rw ldrsw-rx ldr-rh ldrsh-rx ldr-rb ldrsb-rx str-rx str-rw str-rh str-rb
            ldr-rd ldr-rs ldr-rq str-rd str-rs str-rq
-           ldar-x stlr-x ldar-w stlr-w ldar-h stlr-h ldar-b stlr-b ldaxr-x ldaxr-w ldaxr-h ldaxr-b)
+           ldar-x stlr-x ldar-w stlr-w ldar-h stlr-h ldar-b stlr-b ldaxr-x ldaxr-w ldaxr-h ldaxr-b ldxr-x ldxr-w ldxr-h ldxr-b)
           (equal (nth 2 ins) 31))
          ((stp-off ldp-off stp-pre ldp-post stp-d-off ldp-d-off stp-q-off ldp-q-off
-           stlxr-x stlxr-w stlxr-h stlxr-b casal-x casal-w casal-h casal-b
+           stlxr-x stlxr-w stlxr-h stlxr-b stxr-x stxr-w stxr-h stxr-b casal-x casal-w casal-h casal-b
            ldaddal-x ldaddal-w ldaddal-h ldaddal-b swpal-x swpal-w swpal-h swpal-b
            ldsetal-x ldsetal-w ldclral-x ldclral-w)
           (equal (nth 3 ins) 31))
          ((mov-rr) (or (equal (nth 1 ins) 31) (equal (nth 2 ins) 31)))
-         (else nil))
+         (else (if (or (xa-fs-a64-lse-cas-p op) (xa-fs-a64-lse-rmw-p op)) (equal (nth 3 ins) 31) nil)))
        t)
       (t
        (case op

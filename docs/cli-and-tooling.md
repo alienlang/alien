@@ -110,7 +110,7 @@ If you already have a native `build/alien-compiler` (or set `BOOTSTRAP_BIN=/path
   futures, pool chunk entries) is selected at link time from the live units' relocations, failing closed if
   the final live set needs a family the selection did not see.
 - **`make tools`:** Builds all 17 self-hosted native tools: `alien`, `alien-link`, `alien-eval`, `alien-air-eval`, `alien-opt`, `alien-test`, `alien-lean`, `alien-verify`, `alien-render`, `alien-fuzz`, `alien-ir-verify`, `alien-tv`, `alien-fmt`, `alien-run`, `alien-runner`, `alien-mvc`, `alien-pkg`.
-- **`make assemble`:** Re-assembles `build/xa_compiler_all.aln` from the 270 modules in `COMPILER_MODULES` (`250` core + `20` ACR; `~14 ms`). Run after editing any compiler module.
+- **`make assemble`:** Re-assembles `build/xa_compiler_all.aln` from the 271 modules in `COMPILER_MODULES` (`251` core + `20` ACR; `~14 ms`). Run after editing any compiler module.
 - **`make test`:** Builds `all`, then runs all 24 phases of `alien-test` (zero Python) plus `test-lib` ([`lib/`](../lib/)), tool self-tests (`alien-opt`, `alien-render`, `alien-ir-verify`, `alien-lean`, `alien-run`, `alien-runner`, `alien-fuzz`), and AIR/runtime/backend self-tests via `build/alien-runner`. Auto-generates `ALIEN_NODE_COOKIE` for TCP actor suites.
 - **`make test-quick`:** Runs the fast, offline-safe cross-pillar suite
   ([`tests/run_quick_tests.aln`](../tests/run_quick_tests.aln), `QUICK_TEST_JOBS=4` default) covering core
@@ -199,7 +199,7 @@ If you already have a native `build/alien-compiler` (or set `BOOTSTRAP_BIN=/path
   per-compile certificates, 58-vector exact per-vector cross-target fidelity, 51/51 Gate A + 4/4 Gate B
   negatives, live miscompile rejections, and stdlib pilots across x86-64, AArch64, and Wasm32.
 - **`make verify`:**
-  - Runs Workload 5 Lean 4.36.0 extraction, core suite proofs, and live compiler gates (AIR x86-64 `-O1`/`-O2` encoding proofs, optimizer certificates, `seccomp-bpf` bytecode parity, x86-64 encoder over opcodes `0..439`).
+  - Runs Workload 5 Lean 4.36.0 extraction, core suite proofs, and live compiler gates (AIR x86-64 `-O1`/`-O2` encoding proofs, optimizer certificates, `seccomp-bpf` bytecode parity, x86-64 encoder over opcodes `0..446`).
   - Runs all subsystem Make prerequisites before [`./bench/verify/run_verify.aln`](../bench/verify/run_verify.aln): `verify-acr`, `verify-tv`, `verify-ml`, `verify-moe`, `verify-crypto`, `verify-mvc`, `verify-domains` (`verify-web-core`, `verify-wave6`, `verify-wave7`, `verify-wave75`, `verify-wave8`, `verify-db`, `verify-db-mobile`, `verify-media`, `verify-dw`, `verify-browser`, `verify-touch`, `verify-contracts` in parallel), `verify-browser-render`, `verify-zstd`, `verify-codec`, `verify-f32-math`, `verify-swiss-map`, `verify-wire-checked`, `verify-dns-checked`, `verify-ws-checked`, `verify-asn1-checked`, `verify-quic-checked`, `verify-tls13-checked`, `verify-http2-checked`, `verify-cbor-checked`, `verify-proto-checked`, `verify-msgpack-checked`, `verify-jwt-checked`, `verify-http1-checked`, `verify-uri-checked`, `verify-pem-checked`, `verify-x509-checked`, `verify-cose-checked`, `verify-multipart-checked`, `verify-ssh-checked`, `verify-elf-checked`, `verify-png-checked`, `verify-tar-checked`, `verify-zip-checked`, `verify-gzip-checked`, `verify-xaoa-checked`, `verify-gif-checked`, `verify-wav-checked`, `verify-bmp-checked`, `verify-webp-checked`, `verify-zstd-checked`, `verify-lz4-checked`, `verify-flac-checked`, `verify-jpeg-checked`, `verify-bzip2-checked`, `verify-xz-checked`, `verify-ttf-checked`, `verify-pe-checked`, `verify-snappy-checked`, `verify-macho-checked`, `verify-sqlite-checked`, `verify-ogg-checked`, `verify-mp4-checked`, `verify-pcap-checked`, `verify-net-pkt-checked`, `verify-rtp-rtcp-checked`, `verify-brotli-checked`, `verify-tiff-checked`, `verify-parquet-checked`, `verify-ebml-checked`, `verify-pgwire-checked`, `verify-tv-x86`, `verify-tv-validators`, `verify-fsm`, `verify-os`, `verify-os-extract`, `verify-os-unified-extract`, `verify-alien-s-extract`, `verify-os-capstone`, `verify-alienfs`, `verify-aliennet`, `verify-alienboot`, `verify-alienhal`, `verify-interlock`, `verify-os-ui`, `verify-audio-rt`, `verify-game`, `verify-ml-mobile`, `verify-diffusion`, `verify-os-whole-access`, `verify-alienvault`, `verify-otel`, `verify-train`, `verify-vlm`, `verify-dw-gpu`, `verify-typed-support`, `verify-typed-pilot`, and `verify-provenance`.
   - Updates benchmark charts and docs (`update-bench-docs`, skipped when `UPDATE_BENCH_DOCS=0`). **Needs only `lean` (zero `python3`); fails closed (exit 1) if `lean` is missing.**
   - `verify-typed-support` kernel-checks and `#print axioms`-audits the macro-free shared lemma library [`bench/verify/AlienTypedPrelude.lean`](../bench/verify/AlienTypedPrelude.lean) (`287` public theorems) and the static proof-only exact-4-macro tactic pack [`bench/verify/AlienSimp.lean`](../bench/verify/AlienSimp.lean), then runs [`tests/lean_typed/prelude_simp_test.aln`](../tests/lean_typed/prelude_simp_test.aln) (including negative security gates verifying macro containment outside `AlienSimp.lean`).
@@ -1515,7 +1515,7 @@ Everything outside the core and the two exceptions above is optional and enables
   - **Behavior when missing:** AArch64 runs `[SKIP]`; cross-compilation still works
 - **`objdump`:**
   - **What it enables when present:** Zero-`(bad)`-opcode disassembly checks, encoder cross-check in `alien-ir-verify`
-  - **Behavior when missing:** `[SKIP]` (the `0..439` opcode size check still runs)
+  - **Behavior when missing:** `[SKIP]` (the `0..446` opcode size check still runs)
 - **`ldd`:**
   - **What it enables when present:** Static-binary (zero `libc`) assertions
   - **Behavior when missing:** `[SKIP]`
@@ -1923,7 +1923,9 @@ Freestanding compilation (`--target x86-64-none`, `--target aarch64-none`, `--ta
   - **`--allow-tls`:** With `--allow-static-mut`, permit `:tls` static words as ELF64 Local-Exec TLS (`.tbss`/`.tdata`, `R_X86_64_TPOFF32` via a flag-preserving `lea` / `R_AARCH64_TLSLE_ADD_TPREL_HI12`+`LO12_NC`) on hosted `--alien-s --target x86_64-linux|aarch64-linux|aarch64-linux-android` only (Android requires `--android-api 29` or newer); rejected on `*-none`, Apple Mach-O64, `wasm32-none`, `(attrs isr)` leaves, and `--out-elf`/`--out-bin`. Link the object into an executable (static, non-PIE, or PIE); `-shared` links fail by design.
   - **`--tls-model <local-exec>`:** With `--allow-tls`, select the TLS access model; `local-exec` is the only accepted value and is forwarded to `alien-ir-verify`.
   - **`--allow-wasm-grow`:** On `--target wasm32-none`, permit `(wasm-memory-grow pages)` (`memory.grow 0`, `0..65535` page trap, `-1` on failure); without it `wasm32-none` keeps its zero-`memory.grow` invariant.
-  - **`--ir-verify-bin <path>`:** Override path to `alien-ir-verify` invoked by `--verify-ir` (`--target <target> --strict-unpriv [--allow-priv-isa] [--allow-fp-simd] [--allow-syscall] [--allow-static-mut] [--allow-tls] [--tls-model local-exec] [--android-api N] [--obj-file <staged.o>]` over the staged MIR dump on native targets; on `wasm32-none`, `--target wasm32-none --strict-unpriv --verify-wasm-fs <staged.o> --wasm-kind obj [--allow-fp-simd] [--allow-static-mut] [--allow-wasm-grow] [--wasm-trap-import <sym>]` over the staged object, see [Freestanding Wasm32 verification](#freestanding-wasm32-verification)) prior to atomic output publication; with `--out-obj` on native targets the staged object is checked against the verified MIR before it is published.
+  - **`--allow-wasm-atomics`:** On `--target wasm32-none`, emit native WebAssembly Threads `0xFE` linear-memory atomic opcodes (`i32.atomic.load{8,16}_u`, `store{8,16}`, `rmw{8,16}.{add,xchg,cmpxchg}_u`, 32/64-bit forms, `atomic.fence`) plus `+bulk-memory` and `+atomics` target features (linking cleanly with `wasm-ld --shared-memory` without `--no-check-features`) and enable `:atomic` statics on Wasm32 (forwarded to `alien-ir-verify --verify-wasm-fs --allow-wasm-atomics`, which also permits shared linear memory with a declared maximum size). Without it, `wasm32-none` lowers slice/ptr atomics through a non-shared single-threaded fallback with zero `0xFE` opcodes.
+  - **`--tsan-atomics`:** On native ELF64 and Mach-O64 `--out-obj` builds (forbidden in `(attrs isr)` leaves, `--out-elf`/`--out-bin`, `wasm32-none`, and on non-escaping stack `(local-buf ...)` slices or subslices; pass a caller-owned slice/ptr or `static-buf` instead), instrument Typed Alien-S atomics and `atomic-fence` with standard C11 ThreadSanitizer ABI hooks (`__tsan_atomic{8,16,32,64}_*` and `__tsan_atomic_thread_fence`, forwarded to `alien-ir-verify --tsan-atomics`). Verification fails closed inside bounded recursion: the external hooks have no certified stack bound. Produces bit-identical output with zero overhead when omitted.
+  - **`--ir-verify-bin <path>`:** Override path to `alien-ir-verify` invoked by `--verify-ir` (`--target <target> --strict-unpriv [--allow-priv-isa] [--allow-fp-simd] [--allow-syscall] [--allow-static-mut] [--allow-tls] [--tls-model local-exec] [--android-api N] [--tsan-atomics] [--obj-file <staged.o>]` over the staged MIR dump on native targets; on `wasm32-none`, `--target wasm32-none --strict-unpriv --verify-wasm-fs <staged.o> --wasm-kind obj [--allow-fp-simd] [--allow-static-mut] [--allow-wasm-grow] [--allow-wasm-atomics] [--wasm-trap-import <sym>]` over the staged object, see [Freestanding Wasm32 verification](#freestanding-wasm32-verification)) prior to atomic output publication; with `--out-obj` on native targets the staged object is checked against the verified MIR before it is published.
 - **Direct Lean 4 extraction passthrough (`build/alien --lean --alien-s`):**
   - Accepts `--out <path>` only (rejecting `--lean-out`, `--render-out`, `--opt`, `--no-typecheck`, `--strict-types`, and hosted `--target` triples). Passing `--target x86-64-none` or `--target aarch64-none` automatically forwards `--isa-oracle x86-64` or `--isa-oracle aarch64` (rejecting conflicting pairs).
   - **`--source <file[:d1,d2,...]>`:** Repeatable multi-source input (mutually exclusive with `--file` and `--quoted-def`).
@@ -2680,7 +2682,15 @@ From the repository root, run [`tests/os/run_os_sip_test.aln`](../tests/os/run_o
   `--verify-elf-mir`, `--self-test`, and `--wasm-fs-self-test` conflict with `--verify-wasm-fs`.
   `--allow-priv-isa` and `--allow-crc32` are rejected with `--target wasm32-none`, `--verify-wasm-fs`, or
   `--wasm-fs-self-test` before any mode runs.
-- **Imports:** typed infrastructure imports (one `env.__linear_memory` with valid non-shared 32-bit limits,
+- **Memory and atomics:** Memory is non-shared by default. `--allow-wasm-atomics` permits the supported
+  `0xFE` atomic instructions, `+atomics`, and shared 32-bit memory (imported or defined) only with
+  `flags == 3` and an explicit `min <= max <= 65536` pages. `flags == 2` (shared without a maximum)
+  and shared tables are always rejected. The flag does not require shared memory.
+  `wasm-ld --shared-memory` can synthesize a `start` section for `__wasm_init_memory` even for
+  zero-initialized BSS. `--verify-wasm-fs --allow-wasm-atomics` still rejects every `start` section.
+  The verified alternative is a stateless module with caller-owned shared buffers and no static data or BSS segments.
+- **Imports:** typed infrastructure imports (one `env.__linear_memory`, or `env.memory` for linked modules,
+  subject to the memory limits above,
   a single mutable `i32` `env.__stack_pointer` in relocatable objects only, since a linked module must
   define its own global-0 stack pointer and importing it is rejected, and one
   `env.__indirect_function_table` `funcref` only under `--allow-extern-c`) are separate from foreign
@@ -2696,8 +2706,8 @@ From the repository root, run [`tests/os/run_os_sip_test.aln`](../tests/os/run_o
   trap handler is an opaque call edge (see the stack certificate below).
 - **Body and table rules:** `call_indirect`, `return_call_indirect`, `ref.*`, `table.get`, and `table.size`
   need `--allow-extern-c`; `table.set`, `table.grow`, `table.fill`, `table.copy`, `table.init`, and
-  `elem.drop` are always rejected, as are exported tables, `start` functions, `WASM_INIT_FUNCS`, shared or
-  64-bit memories, a second memory or table, atomics, exception handling, and element segments without
+  `elem.drop` are always rejected, as are exported tables, `start` functions, `WASM_INIT_FUNCS`,
+  64-bit memories, a second memory or table, and exception handling. Element segments require
   `--allow-extern-c`. A table section additionally needs a linked module and `--allow-extern-c` (objects
   import `env.__indirect_function_table`). `memory.init` and `data.drop` are rejected in relocatable
   objects, since `wasm-ld` cannot relocate their data segment indices, and allowed only in linked modules,

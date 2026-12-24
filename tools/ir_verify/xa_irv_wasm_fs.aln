@@ -262,7 +262,7 @@
 
 ;; True for the alien-ir-verify flags owned by the Wasm32 verifier (each requires `--verify-wasm-fs`).
 (def xwf-flag-p ((a str)) -> bool
-  (or (equal a "--verify-wasm-fs") (equal a "--allow-static-mut") (equal a "--allow-wasm-grow")
+  (or (equal a "--verify-wasm-fs") (equal a "--allow-static-mut") (equal a "--allow-wasm-grow") (equal a "--allow-wasm-atomics")
       (equal a "--allow-extern-c") (equal a "--wasm-feature") (equal a "--allow-bounded-recursion")
       (equal a "--max-stack-bytes") (equal a "--max-recursion-depth") (equal a "--wasm-trap-import")
       (equal a "--wasm-kind") (equal a "--wasm-fs-self-test")))
@@ -274,6 +274,7 @@
     (cond
       ((equal a "--allow-static-mut") (list t rem (put cfg "allow-static-mut" t)))
       ((equal a "--allow-wasm-grow") (list t rem (put cfg "allow-wasm-grow" t)))
+      ((equal a "--allow-wasm-atomics") (list t rem (put cfg "allow-wasm-atomics" t)))
       ((equal a "--allow-bounded-recursion") (list t rem (put cfg "allow-bounded-recursion" t)))
       ((equal a "--wasm-fs-self-test") (list t rem (put cfg "wasm-fs-self-test" t)))
       ((null v) (list nil nil (cat "missing value for " a)))
@@ -310,10 +311,10 @@
   (let ((wfs (get cfg "wasm-fs"))
         (tv (get cfg "target-val")))
     (cond
-      ((and (null wfs) (or (get cfg "allow-wasm-grow")
+      ((and (null wfs) (or (get cfg "allow-wasm-grow") (get cfg "allow-wasm-atomics")
                            (has cfg "allow-extern-c") (get cfg "wasm-relaxed-simd")
                            (has cfg "max-recursion-depth") (has cfg "wasm-trap-import") (has cfg "wasm-kind")))
-       "Wasm32 policy flags (--allow-wasm-grow, --allow-extern-c, --wasm-feature, --max-recursion-depth, --wasm-trap-import, --wasm-kind) require --verify-wasm-fs (--allow-static-mut, --allow-bounded-recursion, --max-stack-bytes are shared with MIR audits)")
+       "Wasm32 policy flags (--allow-wasm-grow, --allow-wasm-atomics, --allow-extern-c, --wasm-feature, --max-recursion-depth, --wasm-trap-import, --wasm-kind) require --verify-wasm-fs (--allow-static-mut, --allow-bounded-recursion, --max-stack-bytes are shared with MIR audits)")
       ((has cfg "max-recursion-depth") "--max-recursion-depth is unsupported and fails closed")
       ((and (or (get cfg "wasm-target") wfs (get cfg "wasm-fs-self-test"))
             (or (get cfg "allow-priv-isa") (get cfg "allow-crc32")))
@@ -350,6 +351,7 @@
       (xwf-mput "fp" (not (null (get cfg "allow-fp-simd"))))
       (xwf-mput "smut" (not (null (get cfg "allow-static-mut"))))
       (xwf-mput "grow" (not (null (get cfg "allow-wasm-grow"))))
+      (xwf-mput "atomics" (not (null (get cfg "allow-wasm-atomics"))))
       (xwf-mput "extc" (get cfg "allow-extern-c"))
       (xwf-mput "relaxed" (not (null (get cfg "wasm-relaxed-simd"))))
       (xwf-mput "br" br-p)
@@ -361,16 +363,22 @@
 ;;; Section 3: Limits, Constant Expressions, and Typed ABI Infrastructure Imports
 ;;; ============================================================================
 
-;; Decode table/memory limits at `p`: `(vec flags min max next)` (max -1 when absent); rejects shared and 64-bit forms.
-(def- xwf-limits ((b u8-vec) (p i64) (e i64) (mem-p bool) (what str)) -> vec
-  (let ((fl (xwf-byte b p e)))
+;; Decode table/memory limits at `p`: `(vec flags min max next)` (max -1 when absent); rejects 64-bit forms and
+;; permits shared memory (`flags == 3`, bit 1 set WITH valid `max` pages) strictly when `allow-shared` is true.
+(def- xwf-limits ((b u8-vec) (p i64) (e i64) (mem-p bool) (allow-shared bool) (what str)) -> vec
+  (let* ((fl (xwf-byte b p e))
+         (sh-p (not (fx= (fxand fl 2) 0)))
+         (has-max (not (fx= (fxand fl 1) 0))))
     (cond
-      ((not (fx= (fxand fl 2) 0)) (xwf-die (cat "shared/atomic " what " is forbidden (no Wasm threads profile)")))
+      ((and sh-p (or (not mem-p) (not allow-shared)))
+       (xwf-die (cat "shared/atomic " what " is forbidden (no Wasm threads profile)")))
+      ((and sh-p (not has-max))
+       (xwf-die (cat "shared/atomic " what " must declare a maximum size")))
       ((not (fx= (fxand fl 4) 0)) (xwf-die (cat "64-bit " what " is forbidden on wasm32")))
-      ((fx> fl 1) (xwf-die (cat "invalid limits flags 0x" (xwf-hex fl) " on " what)))
+      ((fx> fl (if (and mem-p allow-shared) 3 1)) (xwf-die (cat "invalid limits flags 0x" (xwf-hex fl) " on " what)))
       (t
        (let* ((r1 (xwf-u32 b (fx+ p 1) e))
-              (r2 (if (fx= fl 1) (xwf-u32 b (cdr r1) e) (cons -1 (cdr r1))))
+              (r2 (if has-max (xwf-u32 b (cdr r1) e) (cons -1 (cdr r1))))
               (mn (car r1)) (mx (car r2)))
          (cond
            ((and mem-p (or (fx> mn 65536) (fx> mx 65536))) (xwf-die (cat what " exceeds 65536 pages")))
@@ -499,8 +507,8 @@
     ((fx= kind 1)
      (let ((rt (xwf-byte b p e)))
        (if (not (or (fx= rt 112) (fx= rt 111))) (xwf-die "imported table has a non-reference element type")
-         (let ((l (xwf-limits b (fx+ p 1) e nil "imported table"))) (vec (at l 3) rt l)))))
-    ((fx= kind 2) (let ((l (xwf-limits b p e t "imported memory"))) (vec (at l 3) l nil)))
+         (let ((l (xwf-limits b (fx+ p 1) e nil nil "imported table"))) (vec (at l 3) rt l)))))
+    ((fx= kind 2) (let ((l (xwf-limits b p e t (not (null (get pol "atomics"))) "imported memory"))) (vec (at l 3) l nil)))
     ((fx= kind 3)
      (let* ((vt (xwf-vt-gate (xwf-byte b p e) pol "imported global")) (mu (xwf-byte b (fx+ p 1) e)))
        (if (fx> mu 1) (xwf-die "invalid global mutability byte") (vec (fx+ p 2) vt (fx= mu 1)))))
@@ -564,7 +572,7 @@
     ((not (fx= (xwf-byte b p e) 112))
      (xwf-die "defined tables must hold funcref"))
     (t
-     (xwf-tables-loop b (at (xwf-limits b (fx+ p 1) e nil "table") 3) e (fx- n 1)))))
+     (xwf-tables-loop b (at (xwf-limits b (fx+ p 1) e nil nil "table") 3) e (fx- n 1)))))
 
 ;; Table section: linked modules only, under `--allow-extern-c` (tables exist only for indirect calls), at most one
 ;; table across imported and defined tables.
@@ -577,7 +585,7 @@
       ((fx> tot 1) (xwf-die "at most one table is permitted"))
       (t (progn (xwf-end-at (xwf-tables-loop b (cdr c) e (car c)) e "table section") (put m "ntab" tot))))))
 
-;; Memory section: linked modules only (objects import `env.__linear_memory`), at most one non-shared 32-bit memory.
+;; Memory section: linked modules only (objects import `env.__linear_memory`), at most one 32-bit memory (shared permitted only under `--allow-wasm-atomics`).
 (def- xwf-sec-memory ((b u8-vec) (s str) (p i64) (e i64) (m any) (pol any)) -> any
   (let* ((c (xwf-count b p e "memory section"))
          (tot (fx+ (xwf-mget m "nmem") (car c))))
@@ -585,7 +593,7 @@
       ((equal (get pol "kind") "obj") (xwf-die "relocatable object must import env.__linear_memory, not define a memory"))
       ((fx> tot 1) (xwf-die "at most one linear memory is permitted"))
       ((fx= (car c) 0) (progn (xwf-end-at (cdr c) e "memory section") m))
-      (t (progn (xwf-end-at (at (xwf-limits b (cdr c) e t "memory") 3) e "memory section") (put m "nmem" tot))))))
+      (t (progn (xwf-end-at (at (xwf-limits b (cdr c) e t (not (null (get pol "atomics"))) "memory") 3) e "memory section") (put m "nmem" tot))))))
 
 ;; Decode `n` defined globals; mutable ones need `--allow-static-mut` (except a linked module's global-0 stack pointer,
 ;; which must start at a non-negative 16-byte-aligned `i32.const`). In a linked module every other mutable `i32`
@@ -795,12 +803,14 @@
 ;; True for memory opcodes that write linear memory (scalar and SIMD stores, `memory.init/copy/fill`).
 (def- xwf-mem-write-p ((op i64)) -> bool
   (or (and (fx>= op 54) (fx<= op 62)) (fx= op 131083) (and (fx>= op 131160) (fx<= op 131163))
-      (fx= op 65544) (fx= op 65546) (fx= op 65547)))
+      (fx= op 65544) (fx= op 65546) (fx= op 65547)
+      (and (fx>= op 196608) (xwf-fe-write-p (fx- op 196608)))))
 
 ;; Operand count of a memory opcode whose first operand is the address: 1 for loads, 2 for stores and SIMD lane
-;; accesses, 3 for `memory.init/copy/fill`, 0 for every other opcode.
+;; accesses, 3 for `memory.init/copy/fill` and `cmpxchg`, 0 for every other opcode.
 (def- xwf-mem-arity ((op i64)) -> i64
   (cond
+    ((fx>= op 196608) (xwf-fe-arity (fx- op 196608)))
     ((and (fx>= op 40) (fx<= op 53)) 1)
     ((and (fx>= op 54) (fx<= op 62)) 2)
     ((or (and (fx>= op 131072) (fx<= op 131082)) (fx= op 131164) (fx= op 131165)) 1)
@@ -972,10 +982,25 @@
     ((fx= op 208) (vec (fx+ q 1) (vec op (xwf-heaptype b q e) 0) sites))
     ((fx= op 252) (xwf-ins-fc b q e sites cx))
     ((fx= op 253) (xwf-ins-fd b q e sites cx))
-    ((fx= op 254) (xwf-die "atomic (0xFE) opcode is forbidden (no shared-memory threads profile)"))
+    ((fx= op 254) (xwf-ins-fe b q e sites cx))
     ((or (and (fx>= op 6) (fx<= op 10)) (fx= op 24) (fx= op 25) (fx= op 31))
      (xwf-die (cat "exception-handling opcode 0x" (xwf-hex op) " is forbidden")))
     (t (xwf-die (cat "unsupported opcode 0x" (xwf-hex op))))))
+
+;; Decode a Wasm32 `0xFE` atomic instruction (`atomic.fence` or naturally-aligned atomic load/store/RMW/cmpxchg).
+(def- xwf-ins-fe ((b u8-vec) (q i64) (e i64) (sites any) (cx vec)) -> vec
+  (let* ((sr (xwf-u32 b q e)) (sub (car sr)) (p (cdr sr)) (op (fx+ 196608 sub)))
+    (cond
+      ((fx= sub 3)
+       (if (fx= (xwf-byte b p e) 0) (vec (fx+ p 1) (vec op 0 0) sites)
+         (xwf-die "atomic.fence reserved byte must be 0x00")))
+      (t (let ((nat (xwf-fe-align sub)))
+           (if (fx< nat 0)
+             (xwf-die (cat "unsupported atomic (0xFE) sub-opcode 0x" (xwf-hex sub)))
+             (let* ((ar (xwf-u32 b p e))
+                    (_al (if (fx= (car ar) nat) 0 (xwf-die "Wasm atomic memarg alignment must equal exact natural alignment")))
+                    (ma (xwf-memarg b p e nat op sites cx)))
+               (vec (at ma 0) (at ma 4) (at ma 3)))))))))
 
 ;; Decode one body's instruction stream `b[p..e)` into reversed records, tracking the control stack `ctl`
 ;; (`block`/`loop`/`if`/`else` opcodes, depth `d`); the final `end` must land exactly on the body end. `bud` is the
@@ -1082,6 +1107,7 @@
   (cond
     ((equal nm "simd128") (get pol "fp"))
     ((equal nm "relaxed-simd") (get pol "relaxed"))
+    ((equal nm "atomics") (get pol "atomics"))
     (t (or (equal nm "mutable-globals") (equal nm "sign-ext") (equal nm "multivalue") (equal nm "bulk-memory")
            (equal nm "bulk-memory-opt") (equal nm "nontrapping-fptoint") (equal nm "call-indirect-overlong")
            (equal nm "reference-types") (equal nm "extended-const") (equal nm "tail-call")))))
@@ -1333,7 +1359,7 @@
   (or (fx= op 42) (fx= op 43) (fx= op 56) (fx= op 57) (fx= op 67) (fx= op 68) (fx= op 105) (fx= op 123)
       (and (fx>= op 91) (fx<= op 102)) (and (fx>= op 139) (fx<= op 166))
       (and (fx>= op 168) (fx<= op 171)) (and (fx>= op 174) (fx<= op 191))
-      (and (fx>= op 65536) (fx<= op 65543)) (fx>= op 131072)))
+      (and (fx>= op 65536) (fx<= op 65543)) (and (fx>= op 131072) (fx< op 196608))))
 
 ;; Spelling of a table-mutation opcode, or nil for any other opcode.
 (def- xwf-table-mut-name ((op i64)) -> any
@@ -1356,6 +1382,8 @@
                      "(wasm-ld cannot relocate its data segment index; allowed only in --wasm-kind linked modules)")))
       ((and (fx>= op 131328) (fx<= op 131347) (not (get pol "relaxed")))
        (xwf-die (cat "relaxed-SIMD opcode 0xfd " (str (fx- op 131072)) " in " fnm " requires --wasm-feature relaxed-simd")))
+      ((and (fx>= op 196608) (not (get pol "atomics")))
+       (xwf-die "atomic (0xFE) opcode is forbidden (no shared-memory threads profile)"))
       ((and (xwf-fp-op-p op) (not (get pol "fp")))
        (xwf-die (cat "FP/SIMD opcode 0x" (xwf-hex op) " in " fnm " requires --allow-fp-simd")))
       ((fx= op 28) (xwf-vt-gate (at r 1) pol fnm))
@@ -1732,6 +1760,7 @@
 (def- xwf-effect ((r vec) (m any)) -> (pair i64 i64)
   (let ((op (at r 0)))
     (cond
+      ((fx>= op 196608) (xwf-fe-effect (fx- op 196608)))
       ((fx>= op 131072) (xwf-simd-effect (fx- op 131072)))
       ((fx>= op 65536) (xwf-fc-effect (fx- op 65536)))
       ((fx= op 16) (let ((ty (at (get m "types") (at (get m "ftv") (at r 1))))) (cons (at ty 2) (at ty 3))))
@@ -1986,7 +2015,7 @@
 ;; when feeding a 5-byte padded memarg site), and known constant/relocatable memarg bases merge into `kb`. `wr-mode`
 ;; is -1 to infer from `r`, 0 to force a read, or 1 to force a write.
 (def- xwf-bind-addr ((r vec) (ar i64) (pv vec) (wr-mode i64) (m any) (ms vec) (bs vec)) -> (pair vec vec)
-  (let* ((bulk-p (fx= ar 3))
+  (let* ((bulk-p (or (fx= (at r 0) 65544) (fx= (at r 0) 65546) (fx= (at r 0) 65547)))
          (wr (cond ((fx= wr-mode 1) t) ((fx= wr-mode 0) nil) (bulk-p t) (t (xwf-mem-write-p (at r 0)))))
          (ac-dr (vec 0 0 wr))
          (ac-ex (if (or bulk-p (fx>= wr-mode 0)) ac-dr (vec (at r 1) (at r 2) wr)))
@@ -2780,6 +2809,7 @@
     (print "  --wasm-kind <obj|linked> Verify as relocatable object or linked module (default: obj for *.o, else linked)")
     (print "  --allow-static-mut  With --verify-wasm-fs: permit mutable globals and non-.rodata data segments")
     (print "  --allow-wasm-grow   With --verify-wasm-fs: permit memory.grow")
+    (print "  --allow-wasm-atomics With --verify-wasm-fs: permit native Wasm32 0xFE atomic opcodes, shared memory (with max), and +atomics")
     (print "  --allow-extern-c <[mod.]sym:params->results,...|none>  With --verify-wasm-fs: allowlist foreign function")
     (print "                      imports by exact Wasm signature (i32|i64|f32|f64, no spaces; `none` for an empty list)")
     (print "                      and permit indirect calls / one funcref table (env.__indirect_function_table)")

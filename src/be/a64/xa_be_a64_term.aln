@@ -2379,11 +2379,11 @@
         ((mov-rr mvn-r mvn-w neg-r clz rbit rev rev32 fsqrt-d fneg-d fabs-d frintm-d frintp-d frintz-d fmov-dd fmov-dx fmov-xd scvtf-dx fcvtzs-xd
                  fsqrt-s fneg-s fabs-s fmov-ss fmov-sx fmov-xs fcvt-ds fcvt-sd fcvt-sh fcvt-hs cnt-8b addv-8b
                  ldar-x stlr-x ldar-w stlr-w ldar-h stlr-h ldar-b stlr-b
-                 ldaxr-x ldaxr-w ldaxr-h ldaxr-b fcmp-d fcmp-s cmp-r cmp-sp cmp-r-asr63 tst-r)
+                 ldaxr-x ldaxr-w ldaxr-h ldaxr-b ldxr-x ldxr-w ldxr-h ldxr-b fcmp-d fcmp-s cmp-r cmp-sp cmp-r-asr63 tst-r)
          (if (and (xa-be-a64-chk-reg31-p (nth 1 ins)) (xa-be-a64-chk-reg31-p (nth 2 ins)))
            errs
            (cons (cat "invalid 2-reg operand at #" (str idx)) errs)))
-        ((stlxr-x stlxr-w stlxr-h stlxr-b)
+        ((stlxr-x stlxr-w stlxr-h stlxr-b stxr-x stxr-w stxr-h stxr-b)
          (if (and (xa-be-a64-chk-reg31-p (nth 1 ins)) (xa-be-a64-chk-reg31-p (nth 2 ins))
                   (xa-be-a64-chk-reg31-p (nth 3 ins)) (not (fx= (nth 1 ins) (nth 2 ins)))
                   (not (fx= (nth 1 ins) (nth 3 ins))))
@@ -2601,7 +2601,10 @@
               (fx>= (nth 2 ins) 0) (fx<= (nth 2 ins) 255))
        errs
        (cons (cat "invalid fmov immediate operand at #" (str idx)) errs)))
-    (else (cons (cat "unknown A64 mnemonic at #" (str idx) ": " (str op)) errs))))
+    (else (if (or (xa-fs-a64-lse-cas-p op) (xa-fs-a64-lse-rmw-p op))
+            (if (and (xa-be-a64-chk-reg31-p (nth 1 ins)) (xa-be-a64-chk-reg31-p (nth 2 ins)) (xa-be-a64-chk-reg31-p (nth 3 ins)))
+              errs (cons (cat "invalid LSE 3-reg operand at #" (str idx)) errs))
+            (cons (cat "unknown A64 mnemonic at #" (str idx) ": " (str op)) errs)))))
 
 ;; Whether `arr` is a NEON arrangement symbol the vector mnemonic `op` accepts (the encodable forms of
 ;; xa-be-a64-inst-word: FP ops s2/s4/d2, MUL/MLA no d2, across-lanes no s2/d2, ORR b8/b16).

@@ -2005,7 +2005,7 @@
     ((ldr-w ldur-w ldr-b ldur-b adds-i subs-i add-i12 sub-i12 adds-i12 subs-i12 and-bm0 orr-bm0 eor-bm0
       mvn-r mvn-w neg-r clz rbit rev rev32 ror-i32 ror-i64
       ldrsw-x ldursw-x ldr-h ldur-h ldrsh-x ldursh-x ldrsb-x ldursb-x
-      ldar-x ldar-w ldar-h ldar-b ldaxr-x ldaxr-w ldaxr-h ldaxr-b)
+      ldar-x ldar-w ldar-h ldar-b ldaxr-x ldaxr-w ldaxr-h ldaxr-b ldxr-x ldxr-w ldxr-h ldxr-b)
      (fxor (xa-be-a64-peep-gbit (nth 2 ins)) (fxshl (xa-be-a64-peep-gbit (cadr ins)) 29)))
     ((str-w stur-w str-b stur-b str-h stur-h
       cmp-r-asr63 cmp-r-lsl cmp-r-lsr cmp-r-asr tst-r-lsl tst-r-lsr tst-r-asr
@@ -2027,7 +2027,7 @@
       bic-r orn-r and-r-lsl and-r-lsr and-r-asr orr-r-lsl orr-r-lsr orr-r-asr eor-r-lsl eor-r-lsr eor-r-asr
       smulh umulh sdiv udiv udiv32 rorv rorv32 csinc csinv csneg
       ldr-rw ldrsw-rx ldr-rh ldrsh-rx ldr-rb ldrsb-rx
-      stlxr-x stlxr-w stlxr-h stlxr-b)
+      stlxr-x stlxr-w stlxr-h stlxr-b stxr-x stxr-w stxr-h stxr-b)
      (fxor (fxor (xa-be-a64-peep-gbit (nth 2 ins)) (xa-be-a64-peep-gbit (nth 3 ins)))
        (fxshl (xa-be-a64-peep-gbit (cadr ins)) 29)))
     ((str-rx str-rw str-rh str-rb)
@@ -2071,7 +2071,13 @@
       v-eor v-bsl v-rev32 v-sha1c v-sha1p v-sha1m v-sha1su0 v-sha1h v-sha1su1 v-sha256h v-sha256h2 v-sha256su0 v-sha256su1 v-smull-h8 v-smull2-h8 v-smull-s4 v-smull2-s4 v-addp-s4 v-saddlp-s4 v-uaddlp-h8 v-uaddlp-s4 v-uaddlp-d2 v-sdot-s4 v-zip1-d v-tbl1-16b
       v-ushr v-usra v-sshr v-shl v-addv v-sminv v-smaxv v-dup-elt)
      0)
-    (else 536870911)))
+    (else (cond ((xa-fs-a64-lse-cas-p op)
+                 (fxor (fxor (xa-be-a64-peep-gbit (cadr ins)) (fxor (xa-be-a64-peep-gbit (nth 2 ins)) (xa-be-a64-peep-gbit (nth 3 ins))))
+                   (fxshl (xa-be-a64-peep-gbit (cadr ins)) 29)))
+                ((xa-fs-a64-lse-rmw-p op)
+                 (fxor (fxor (xa-be-a64-peep-gbit (cadr ins)) (xa-be-a64-peep-gbit (nth 3 ins)))
+                   (fxshl (xa-be-a64-peep-gbit (nth 2 ins)) 29)))
+                (t 536870911)))))
 
 ;; Return packed 58-bit fixnum `(use-mask | (def-mask << 29))` for one AArch64 IR instruction (hot ops first, cold split).
 (def xa-be-a64-peep-live-ud (ins bl-use trap-live call-use-m)

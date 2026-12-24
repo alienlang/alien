@@ -2153,9 +2153,8 @@
 
 ;; Value register stored by a dynamic/atomic store (`xav-i2` for `stlxr-*`/`casal-*`, `xav-i1` for `ldaddal`/`swpal`/`ldsetal`/`ldclral`/`str-r*`/`stlr-*`).
 (def xav-a64-dyn-store-val-reg ((op sym) (ins list)) -> i64
-  (case op
-    ((stlxr-x stlxr-w stlxr-h stlxr-b casal-x casal-w casal-h casal-b) (xav-i2 ins))
-    (else (xav-i1 ins))))
+  (cond ((or (xav-a64-stxr-p op) (xav-a64-lse-cas-p op)) (xav-i2 ins))
+        (t (case op ((stlxr-x stlxr-w stlxr-h stlxr-b) (xav-i2 ins)) (else (xav-i1 ins))))))
 
 ;; Return the bitmask of FP/SIMD value registers stored by an FP/SIMD store instruction `ins` (`0` otherwise).
 (def- xav-a64-fp-store-src-mask ((ins list)) -> i64
@@ -2351,7 +2350,7 @@
       stlr-x stlr-w stlr-h stlr-b stlxr-x stlxr-w stlxr-h stlxr-b casal-x casal-w casal-h casal-b
       ldaddal-x ldaddal-w ldaddal-h ldaddal-b swpal-x swpal-w swpal-h swpal-b ldsetal-x ldsetal-w ldclral-x ldclral-w)
      t)
-    (else nil)))
+    (else (or (xav-a64-stxr-p op) (xav-a64-lse-cas-p op) (xav-a64-lse-rmw-p op)))))
 
 ;; Track `consts[903] = 1` (any `sa` in `tcf`) and `consts[901] = 1` (non-`vec-base` / corrupt `sa` in `tcf`) in O(1).
 (def xav-a64-consts-step-tc-nonvb ((op sym) (ins list) (st vec) (ctx vec) (csa i64)

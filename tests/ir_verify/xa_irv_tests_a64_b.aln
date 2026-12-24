@@ -2661,11 +2661,36 @@
           ((null ok-d2) (cat "vfmov CT positive failed (v-fmov-d2): " msg-d2))
           (t nil))))))
 
+;; Both exclusive-load orders must recover immutable-quote provenance from a spill through the SP alias.
+(def- xav-a64-exclusive-spills ((ops list)) -> list
+  (if (null ops) nil
+    (let* ((op (car ops)) (name (cat "a64-csp-neg-xq-spill-" (str op)))
+           (body (append '((lbl "xfn_xq_excl") (stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 32)
+                           (adr-ldr-x 16 "xq_s") (stur-x 16 29 -32) (movz 16 7 0))
+                         (cons (list op 10 31) '((clrex) (stur-x 0 10 11) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret))))))
+      (cons (list name nil (xav-a64-csp-t-dump "xfn_xq_excl" 0 body)
+                  "forbidden store through immutable static quote pointer x10")
+            (xav-a64-exclusive-spills (cdr ops))))))
+
+;; Only the address register is read; clear destination facts but retain the known SP delta even for XZR.
+(def- xav-a64-exclusive-track-err ((ops list)) -> (? str)
+  (if (null ops) nil
+    (let* ((op (car ops)) (ins (list op 10 9)) (zr (list op 31 31))
+           (css (vec nil nil (map 9 -32 10 -16) (map 10 8) -32))
+           (wm (xav-a64-gpr-write-mask ins)) (out (xav-p3-a64-css-step css ins wm)))
+      (if (and (fx= (xav-fs-p3-a64-all-read-mask ins) (xav-bit 9)) (fx= wm (xav-bit 10))
+               (fx= (at out 4) -32) (has (at out 2) 9) (not (has (at out 2) 10)) (not (has (at out 3) 10))
+               (fx= (xav-fs-p3-a64-all-read-mask zr) 0) (fx= (xav-a64-gpr-write-mask zr) 0)
+               (fx= (at (xav-p3-a64-css-step css zr 0) 4) -32))
+        (xav-a64-exclusive-track-err (cdr ops))
+        (cat "AArch64 exclusive-load register/SP tracking failed: " (str op))))))
+
 ;; Run the complete AArch64 MIR verifier self-test suite (positives + negatives + CT SIMD taint + real compiled dumps).
 ;; Returns a result vector `#(ok-p n-neg n-pos logs err-or-summary)` for the parallel self-test pool.
 (def xav-run-a64-selftest ((comp str) (td str) (rt-a list) verbose) -> vec (!fs !exec !try)
-  (let ((rt-b (xav-make-rt-tables-opts t))
-        (negs (xav-a64-acr-neg (xav-pol-acr-internal) (append (xav-a64-neg-priv-cases)
+  (let* ((rt-b (xav-make-rt-tables-opts t))
+         (excl '(ldxr-b ldaxr-b ldxr-h ldaxr-h ldxr-w ldaxr-w ldxr-x ldaxr-x))
+         (negs (xav-a64-acr-neg (xav-pol-acr-internal) (append (xav-a64-exclusive-spills excl) (xav-a64-neg-priv-cases)
                 (append (xav-a64-neg-frame-cases)
                   (append (xav-a64-neg-policy-cases)
                     (append (xav-a64-neg-hardening-cases)
@@ -2708,7 +2733,7 @@
         (bind (okn nn errn) (xav-a64-run-neg-loop negs (xav-a64-csp-legacy-tbls rt-a) (xav-a64-csp-legacy-tbls rt-b) 0)
           (if (null okn)
             (vec nil nn np nil errn)
-            (let ((fse (or (xav-a64-mir-fix-unit-err) (xav-a64-vfmov-unit-err rt-a rt-b) (xav-run-fs-irv-tests rt-a rt-b))))
+            (let ((fse (or (xav-a64-exclusive-track-err excl) (xav-a64-mir-fix-unit-err) (xav-a64-vfmov-unit-err rt-a rt-b) (xav-run-fs-irv-tests rt-a rt-b))))
               (if (not (null fse))
                 (vec nil nn np nil fse)
                 (let ((rc (xav-a64-csp-run-real comp td rt-a)))

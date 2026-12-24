@@ -1383,12 +1383,13 @@
 ;; Reject live frame/stack/rodata pointers in caller callee-saved `x19..x27` (`0x0ff80000` = 267911168) when `tgt` is
 ;; `cs-tainted` (`a64-alien-s`); excludes `x28` because `a64-alien-s` is `no-tc` and `xav-a64-raw-s-ins-ok-p` forbids `x28`.
 (def xav-a64-s-cs-call-err ((st vec) (tgt str) (sm vec) (fn-name str) (idx i64)) -> str
+  (if (xav-tsan-sym-p tgt) ""
   (let* ((esc (get-or (at sm 0) tgt 511))
          (pv (if (and (fx> (vec-len sm) 2) (has (at sm 2) tgt)) (get (at sm 2) tgt) nil))
          (rv (if (and (fx> (vec-len sm) 3) (has (at sm 3) tgt)) (get (at sm 3) tgt) nil))
          (cs-bad (or (not (fx= (fxand esc 256) 0)) (not (and (vecp pv) (fx> (vec-len pv) 8) (fx= (at pv 8) 0))) (not (and (vecp rv) (fx> (vec-len rv) 8) (fx= (at rv 8) 0)))))
          (bad-cs (if cs-bad (fxand (fxor (xav-a64-all-ptr-mask st) (fxor (fxand (at st 33) 2147483647) (at st 25))) 267911168) 0)))
-    (if (fx= bad-cs 0) "" (cat fn-name "@" (str idx) ": frame/stack/TC pointer in callee-saved x" (str (fx+ 19 (xav-first-bit-loop (fxshr bad-cs 19) 0))) " live across call to " tgt))))
+    (if (fx= bad-cs 0) "" (cat fn-name "@" (str idx) ": frame/stack/TC pointer in callee-saved x" (str (fx+ 19 (xav-first-bit-loop (fxshr bad-cs 19) 0))) " live across call to " tgt)))))
 ;; Clear bits in `bad` (`x0..x7`) holding a non-escaping, write/read-bounded `l.alloca` pointer on a direct `bl` call (never tail `b`).
 (def xav-a64-s-alloca-arg-filter ((bad i64) (r i64) (st vec) (tgt str) (sm vec) (ctx vec) (fn-name str) (acc i64)) -> i64
   (if (or (fx= bad 0) (fx>= r 8)) acc
@@ -1754,13 +1755,14 @@
                     (let ((tgt (if (or (fx= op 5) (fx= op 6)) (xav-i2 ins) (xav-i1 ins)))
                           (unc (or (fx= op 7) (fx= op 8))))
                       (cond
-                        ((and (not (fx= op 9)) (or (not (stringp tgt)) (equal tgt (car fn)) (not (or (has psm tgt) (string-eq-at tgt 0 "rt_")))))
+                        ((and (not (fx= op 9)) (or (not (stringp tgt)) (equal tgt (car fn)) (not (or (has psm tgt) (string-eq-at tgt 0 "rt_") (xav-tsan-sym-p tgt)))))
                          (let* ((k (xav-lbl-key tgt)) (lm1 (put lm k (xav-s-st-join (get-or lm k nil) cur 16)))) (xav-amir-s-sum-fn rest fn psm pem prm (if unc nil cur) lm1 ps pe pr)))
                         ((or (not (stringp tgt)) (equal tgt "rt_prim_oob") (equal tgt "rt_div_zero")) (xav-amir-s-sum-fn rest fn psm pem prm (if (or unc (and (fx= op 9) (stringp tgt) (or (equal tgt "rt_prim_oob") (equal tgt "rt_div_zero")))) nil cur) lm ps pe pr))
                         (t
-                         (let* ((cps (get-or psm tgt 127))
-                                (cpe (get-or pem tgt 127))
-                                (cpr (get-or prm tgt 127))
+                         (let* ((ts-p (xav-tsan-sym-p tgt))
+                                (cps (if ts-p (xav-tsan-sum-cps tgt) (get-or psm tgt 127)))
+                                (cpe (if ts-p (xav-tsan-sum-cpe tgt) (get-or pem tgt 127)))
+                                (cpr (if ts-p 0 (get-or prm tgt 127)))
                                 (a0 (at t0 7))
                                 (a1 (at t0 6))
                                 (a2 (at t0 2))
@@ -1773,7 +1775,7 @@
                                       (fxor (if (fx= (fxand m 8) 0) 0 a3) (fxor (if (fx= (fxand m 16) 0) 0 a4) (fxor (if (fx= (fxand m 32) 0) 0 a5) (if (fx= (fxand m 64) 0) 0 csm)))))))))
                                 (nps (fxor ps (funcall map7 cps)))
                                 (xarg (xav-amir-s-sum-or-mask xm 65535 0 0))
-                                (npe (fxor pe (fxor (funcall map7 cpe) (fxor xarg arg-cs))))
+                                (npe (fxor pe (fxor (funcall map7 cpe) (if ts-p 0 (fxor xarg arg-cs)))))
                                 (rt (funcall map7 cpr)))
                            (if (fx= op 9)
                              (let* ((rc2 (fx= (get-or (cdr fn) tgt 0) 2))
@@ -1859,12 +1861,14 @@
                ((case op ((bl b b-far bcond bcond-far cbz cbz-far cbnz cbnz-far tbz tbz-far tbnz tbnz-far) t) (else nil))
                 (let ((tgt (case op ((bl b b-far) (xav-i1 ins)) ((tbz tbz-far tbnz tbnz-far) (xav-i3 ins)) (else (xav-i2 ins)))) (unc (or (eq op 'b) (eq op 'b-far))))
                   (cond
-                    ((and (not (eq op 'bl)) (or (not (stringp tgt)) (equal tgt (car (car fn))) (not (or (has pem tgt) (string-eq-at tgt 0 "rt_")))))
+                    ((and (not (eq op 'bl)) (or (not (stringp tgt)) (equal tgt (car (car fn))) (not (or (has pem tgt) (string-eq-at tgt 0 "rt_") (xav-tsan-sym-p tgt)))))
                      (let* ((k (xav-lbl-key tgt)) (lm1 (put lm k (xav-s-st-join (get-or lm k nil) cur 31)))) (xav-a64-s-esc-fn rest fn pem prm (if unc nil cur) lm1 pe pr)))
                     ((or (not (stringp tgt)) (equal tgt "rt_prim_oob") (equal tgt "rt_div_zero")) (xav-a64-s-esc-fn rest fn pem prm (if unc nil cur) lm pe pr))
-                    (t (let* ((cpe (get-or pem tgt 511)) (cpr (get-or prm tgt 511)) (csm (xav-a64-s-or-mask t0 267911168 0 0 31))
+                    (t (let* ((ts-p (xav-tsan-sym-p tgt))
+                              (cpe (if ts-p (xav-tsan-sum-cpe tgt) (get-or pem tgt 511))) (cpr (if ts-p 0 (get-or prm tgt 511)))
+                              (csm (xav-a64-s-or-mask t0 267911168 0 0 31))
                               (arg-cs (fxand (xav-a64-s-or-mask t0 255 0 0 31) 256)) (farg (xav-a64-s-or-mask fp 4294967295 0 0 32))
-                              (npe (fxor pe (fxor (xav-a64-s-or-mask t0 (fxand cpe 255) 0 0 31) (fxor (if (fx= (fxand cpe 256) 0) 0 csm) (fxor farg arg-cs)))))
+                              (npe (fxor pe (fxor (xav-a64-s-or-mask t0 (fxand cpe 255) 0 0 31) (if ts-p 0 (fxor (if (fx= (fxand cpe 256) 0) 0 csm) (fxor farg arg-cs))))))
                               (rt (fxor (xav-a64-s-or-mask t0 (fxand cpr 255) 0 0 31) (if (fx= (fxand cpr 256) 0) 0 csm))))
                          (if (eq op 'bl)
                            (let* ((nt0 (put (xav-a64-s-put-mask t0 (fxor 524287 (xav-bit 30)) 0 0 31) 0 rt))
@@ -1887,7 +1891,7 @@
                       (let* ((fm-sr (fxor fm-r (xav-a64-fp-st-src-mask ins)))
                              (vt (fxor (if (fx= fm-sr 0) 0 (xav-a64-s-or-mask fp fm-sr 0 0 32))
                                    (fxor (xav-a64-s-or-mask t0 rm 0 0 31)
-                                     (fxor (if (and (or (eq op 'stp-off) (eq op 'stp-pre) (eq op 'stp-post) (eq op 'stlxr-x) (eq op 'stlxr-w) (eq op 'stlxr-h) (eq op 'stlxr-b) (eq op 'casal-x) (eq op 'casal-w) (eq op 'casal-h) (eq op 'casal-b))
+                                     (fxor (if (and (or (eq op 'stp-off) (eq op 'stp-pre) (eq op 'stp-post) (eq op 'stlxr-x) (eq op 'stlxr-w) (eq op 'stlxr-h) (eq op 'stlxr-b) (xav-a64-stxr-p op) (xav-a64-lse-cas-p op))
                                                     (fixnump (xav-i2 ins)) (fx< (xav-i2 ins) 31)) (at t0 (xav-i2 ins)) 0)
                                            (if (and (eq op 'stp-post) (fixnump (xav-i1 ins)) (fx< (xav-i1 ins) 31)) (at t0 (xav-i1 ins)) 0)))))
                              (lt (if is-fp (fxor stk (if (xav-p3-a64-css-load-p css ins direct-fp b ix (map)) 256 0)) 0))
@@ -2188,6 +2192,7 @@
 (def- xav-amir-sysv-preg ((k i64)) -> i64 (case k (0 7) (1 6) (2 2) (3 1) (4 8) (5 9) (else -1)))
 ;; Return non-empty error when caller holds a live frame/stack/rodata/TC pointer in callee-saved `rbx/r12..r15` across a `cs`-tainted `tgt`.
 (def- xav-amir-s-cs-call-err ((st xai-amir-st) (tgt str) (ss vec) (fn-name str) (idx i64)) -> str
+  (if (xav-tsan-sym-p tgt) ""
   (let* ((ps (get-or (at ss 0) tgt 127)) (pe (get-or (at ss 1) tgt 127))
          (pv (if (and (fx> (vec-len ss) 3) (mapp (at ss 3)) (has (at ss 3) tgt)) (get (at ss 3) tgt) nil))
          (rv (if (and (fx> (vec-len ss) 4) (mapp (at ss 4)) (has (at ss 4) tgt)) (get (at ss 4) tgt) nil))
@@ -2202,7 +2207,7 @@
              (br (cond ((funcall chk 3) 3) ((funcall chk 12) 12) ((funcall chk 13) 13)
                        ((funcall chk 14) 14) ((funcall chk 15) 15) (t -1))))
         (if (fx< br 0) ""
-          (cat fn-name "@" (str idx) ": frame/stack/TC pointer in callee-saved " (xav-reg-name br) " live across call to " tgt))))))
+          (cat fn-name "@" (str idx) ": frame/stack/TC pointer in callee-saved " (xav-reg-name br) " live across call to " tgt)))))))
 ;; Check x86-64 `l.alloca` write/read/init safety for SysV arg `r` (`[lo, hi]`) passed to `tgt`.
 (def- xav-amir-s-alloca-pw-err ((r i64) (lo i64) (hi i64) (st xai-amir-st) (tgt str) (ss vec) (rt-tbls any) (fn-name str) (idx i64)) -> str
   (let* ((k (xav-amir-sysv-pidx r)) (rsp (at st 0)) (framed (xav-flag-pm (at st 2) 1)) (fpm (at st 10))
@@ -2668,7 +2673,7 @@
                             (fxor (xav-a64-s-or-mask t0 rm 0 0 31)
                               (fxor (if (and (or (eq op 'stp-off) (eq op 'stp-pre) (eq op 'stp-post)
                                                  (eq op 'stlxr-x) (eq op 'stlxr-w) (eq op 'stlxr-h) (eq op 'stlxr-b)
-                                                 (eq op 'casal-x) (eq op 'casal-w) (eq op 'casal-h) (eq op 'casal-b))
+                                                 (xav-a64-stxr-p op) (xav-a64-lse-cas-p op))
                                              (fixnump (xav-i2 ins)) (fx< (xav-i2 ins) 31)) (at t0 (xav-i2 ins)) 0)
                                     (if (and (eq op 'stp-post) (fixnump (xav-i1 ins)) (fx< (xav-i1 ins) 31)) (at t0 (xav-i1 ins)) 0)))))
                       (nstk (cond ((not is-fp) stk) ((and direct-fp st-p) (fxor stk (fxand vt 255))) (t (fxor stk vt))))
@@ -2676,9 +2681,7 @@
                       (ws0 (put (put ws 1 nstk) 12 ncss))
                       (lt (if is-fp (fxor stk (if (xav-p3-a64-css-load-p css ins direct-fp b ix (at ws 8)) 256 0)) 0))
                       (ws1 (if (fx= wm 0) ws0 (xav-ws-kill-mask ws0 wm lt 0 31)))
-                      (rmw-w (case op ((casal-b ldaddal-b swpal-b) 1) ((casal-h ldaddal-h swpal-h) 2)
-                                      ((casal-w ldaddal-w swpal-w ldsetal-w ldclral-w) 4)
-                                      ((casal-x ldaddal-x swpal-x ldsetal-x ldclral-x) 8) (else 0)))
+                      (rmw-w (xav-a64-ord-atomic-width op))
                       (pw1 (cond ((and direct-fp (or (fx< ix 0) (fx>= ix 31) (fx= (at t0 ix) 0))) pw)
                                  (st-p (xav-ws-check-fixed-st ws pw b slo (fx- shi slo) 8))
                                  ((case op ((str-rb str-rh str-rw str-rx str-rs str-rd str-rq) t) (else nil))

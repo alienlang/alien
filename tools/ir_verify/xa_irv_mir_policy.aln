@@ -35,8 +35,10 @@
   (append rt-tbls (list 'allow-priv-isa)))
 
 ;; True only for the explicit raw syscall verifier policy installed by the CLI.
-(def xav-rt-allow-syscall-p ((rt-tbls list)) -> bool
-  (and (xav-rt-strict-unpriv-p rt-tbls) (not (null (member 'allow-syscall rt-tbls)))))
+(def xav-rt-allow-syscall-p ((rt-tbls list)) -> bool (and (xav-rt-strict-unpriv-p rt-tbls) (not (null (member 'allow-syscall rt-tbls)))))
+
+;; True only when `--strict-unpriv` and `--tsan-atomics` are both enabled in `rt-tbls`.
+(def xav-rt-tsan-atomics-p ((rt-tbls list)) -> bool (and (xav-rt-strict-unpriv-p rt-tbls) (not (null (member 'tsan-atomics rt-tbls)))))
 
 ;; Read the x86-64 per-function flag after CLI and raw MIR gating.
 (def xav-rt-syscall-dataflow-p (rt-tbls) -> bool
@@ -724,7 +726,7 @@
                       (pairp (xav-amir-al-span r (fx+ allow-frame-r 100) t fpm (get-or fpm 48 nil))))))
        (cat fn-name "@" (str idx) ": frame pointer passed in " (xav-reg-name r) " to "
             (if (null tgt) "<indirect>" (str tgt))))
-      ((and (not (fx= (fxand (get-or fpm 47 0) bit) 0)) (not (fx= allow-elbl-r -3)))
+      ((and (not (fx= (fxand (get-or fpm 47 0) bit) 0)) (not (fx= allow-elbl-r -3)) (not (and (fx= allow-elbl-r -4) (fx= r 7))))
        (cat fn-name "@" (str idx) ": read-only .rodata address passed in " (xav-reg-name r) " to "
             (if (null tgt) "<indirect>" (str tgt))))
       ((and (not (fx= (fxand dm bit) 0)) (xav-amir-clob-arg-checked-p tgt r))
@@ -1444,6 +1446,10 @@
           (let ((te (xav-amir-check-ind-tgt tgt fpm dm fn-name idx)))
             (if (not (equal te "")) te (xav-amir-check-sysv-n 6 fpm dm nil -1 tgt -1 fn-name idx))))))
       ((not (stringp tgt)) "")
+      ((xav-tsan-sym-p tgt)
+       (if clean ""
+         (let ((info (xav-tsan-hook-info tgt)))
+           (xav-amir-check-sysv-n (xav-tsan-hook-arity tgt) fpm dm tgt -1 (if (and (fx> (car info) 0) (not (cdr info))) -4 -1) -1 fn-name idx))))
       ((not (string-eq-at tgt 0 "rt_"))
        (let ((raw-s (xav-rt-raw-s-p rt-tbls)))
          (if (and clean (not raw-s))
@@ -1943,7 +1949,7 @@
 ;; (`mkind 1/2/5` or non-atomic partial store `39`/`136`/`144`) that neither reads `rsp`, writes `rsp`/`rbp`, nor stores `rsp`/`rbp`.
 (def xav-amir-cs-rbp-disjoint-p ((ins list) (off i64)) -> bool
   (let ((op (car ins)))
-    (and (not (or (fx= op 3) (fx= op 72) (fx= op 73) (fx= op 74) (fx= op 146) (fx= op 147)))
+    (and (not (or (fx= op 3) (xav-x64-rmw-p op)))
          (or (not (or (fx= op 39) (fx= op 136) (fx= op 144)))
              (and (fixnump (xav-i3 ins)) (not (fx= (xav-i3 ins) 4)) (not (fx= (xav-i3 ins) 5))))
          (bind (mk b d w) (xav-amir-mem-info ins)
@@ -2235,8 +2241,8 @@
            m
            (xav-cfm-store m (fx+ 1099511627776 off) 8
              (if (fx= op 71) (xav-cfi-src-bits a (xav-i2 ins)) (xav-cfi-imm-bits (xav-i2 ins)))))))
-      ((39 136 144 72 74 146 147 96 98 107 115 122 128 151 292 307 327 340)
-       (let ((w (case op (39 1) (144 2) ((136 115 146 147) 4) ((72 74 96) 8) ((98 151) 16) ((292 307 327 340) 64) (else 32))))
+      ((39 136 144 72 74 146 147 440 441 442 443 444 445 446 96 98 107 115 122 128 151 292 307 327 340)
+       (let ((w (case op ((39 440 442 445) 1) ((144 441 443 446) 2) ((136 115 146 147 444) 4) ((72 74 96) 8) ((98 151) 16) ((292 307 327 340) 64) (else 32))))
          (xav-cfm-store m (xav-amir-cfi-mem-key st (xav-i1 ins) (xav-i2 ins)) w -1)))
       (else m))))
 
@@ -2287,8 +2293,8 @@
                       (and (xav-cfi-has-p b 48 d) (xav-cfi-has-p b 48 s))))))
       (2 (xav-amir-cfi-load-dst st a0 b0 d (xav-i2 ins) (xav-i3 ins) dfx -1 (xav-vk-get nvk d)))
       ((44 187) (values (xav-cfa-put a0 d (and (not dfx) (xav-amir-cfi-sib-forged-p st (xav-i2 ins) (xav-i3 ins))) nil nil) b0))
-      ((72 73 146) (xav-amir-cfi-load-dst st a0 b0 (xav-i3 ins) (xav-i1 ins) (xav-i2 ins) nil 0 0))
-      ((74 147) (xav-amir-cfi-load-dst st a0 b0 0 (xav-i1 ins) (xav-i2 ins) nil (xav-cfi-src-bits a 0) 0))
+      ((72 73 146 440 441 442 443 444) (xav-amir-cfi-load-dst st a0 b0 (xav-i3 ins) (xav-i1 ins) (xav-i2 ins) nil 0 0))
+      ((74 147 445 446) (xav-amir-cfi-load-dst st a0 b0 0 (xav-i1 ins) (xav-i2 ins) nil (xav-cfi-src-bits a 0) 0))
       (19 (let ((bits (xav-cfm-get (at st 16) (at st 0))))
             (values (xav-cfa-put a0 d (and (not dfx) (not (fx= (fxand bits 1) 0))) (not (fx= (fxand bits 2) 0)) nil) b0)))
       (70 (let* ((off (xav-i2 ins))
@@ -2401,7 +2407,7 @@
 ;; the `cfa` and `cfb` words unchanged, so xav-amir-cfi-words skips the call for it.
 (def- xav-amir-cfi-regs-op-p ((op i64)) -> bool
   (case op
-    ((1 76 2 44 187 72 73 74 146 147 19 70 4 148 16 15 11 14 12 24 27 163 71) t)
+    ((1 76 2 44 187 72 73 74 146 147 440 441 442 443 444 445 446 19 70 4 148 16 15 11 14 12 24 27 163 71) t)
     (else nil)))
 
 ;; True when GPR `s` holds the value of r10 in environment word `e` (r10 itself or a Q copy).

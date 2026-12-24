@@ -63,7 +63,7 @@
     ((let ((x (car fl))) (and (pairp x) (equal (str (car x)) "sym") (pairp (cdr x)) (stringp (nth 1 x)) (null (cdr (cdr x)))))
      (if (not (null sym)) nil (xav-sd-flags (cdr fl) m off (nth 1 (car fl)))))
     ((let ((x (car fl))) (and (symbolp x) (not (null x))
-                              (xav-sd-any-eq (str x) '("rw" "zero" "tls" "atomic" "export" "buf" "data" "i64" "u32" "f32" "f64"))))
+                              (xav-sd-any-eq (str x) '("rw" "zero" "tls" "atomic" "export" "buf" "data" "i64" "u32" "u16" "u8" "f32" "f64"))))
      (if (has m (str (car fl))) nil (xav-sd-flags (cdr fl) (put m (str (car fl)) t) off sym)))
     (t nil)))
 
@@ -100,9 +100,11 @@
         (t
          (let* ((fs (at fp 0)) (off (at fp 1)) (sym (at fp 2))
                 (tls (has fs "tls")) (zero (has fs "zero"))
-                (word (or (has fs "i64") (has fs "u32")))
-                (nkind (fx+ (fx+ (if (has fs "buf") 1 0) (if (has fs "data") 1 0)) (fx+ (if (has fs "i64") 1 0) (if (has fs "u32") 1 0))))
-                (wsz (if (has fs "i64") 8 4))
+                (word (or (has fs "i64") (has fs "u32") (has fs "u16") (has fs "u8")))
+                (nkind (fx+ (fx+ (if (has fs "buf") 1 0) (if (has fs "data") 1 0))
+                            (fx+ (fx+ (if (has fs "i64") 1 0) (if (has fs "u32") 1 0))
+                                 (fx+ (if (has fs "u16") 1 0) (if (has fs "u8") 1 0)))))
+                (wsz (cond ((has fs "i64") 8) ((has fs "u32") 4) ((has fs "u16") 2) (t 1)))
                 (ew (cond ((has fs "f64") 8) ((has fs "f32") 4) (t 1))))
            (cond
              ((not (fx= nkind 1)) (cat "sdata-table row " lbl " must carry exactly one of buf/data/i64/u32"))
@@ -918,7 +920,7 @@
               (hi1 (if (fx= sc 1) (car (xav-sd-sum-ub pv ov hi0)) hi0))
               (olo (+ (+ (at pv 2) disp) (if (< a b) a b))) (ohi (+ hi1 disp))
               (al (xav-sd-almin (xav-sd-almin (at pv 4) (xav-sd-almul (xav-sd-al ov) sc)) (xav-sd-lowbit disp)))
-              (word (or (has fs "i64") (has fs "u32"))))
+              (word (or (has fs "i64") (has fs "u32") (has fs "u16") (has fs "u8"))))
          (cond
            ((or (< olo 0) (> (+ ohi w) size))
             (cat where "static " (at row 0) " access [" (str olo) ", " (str (+ ohi w)) ") is not provably inside [0, " (str size) ")"))
@@ -1057,9 +1059,9 @@
     ((135 42 247) (xav-sd-iv 0 4294967295 nil))
     (else nil)))
 
-;; True when x86-64 opcode `op` may touch an `:atomic` static word: full-width plain `mov` (i64 2/3, u32 135/136) or a
-;; `lock` read-modify-write (72/73/74 and the 32-bit 146/147); width and offset 0 are checked by xav-sd-saccess.
-(def- xav-sd-x64-aok-p ((op i64)) -> bool (case op ((2 3 135 136 72 73 74 146 147) t) (else nil)))
+;; True when x86-64 opcode `op` may touch an `:atomic` static word: full-width plain `mov`/`movzx` (u8 38/39, u16 245/144,
+;; u32 135/136, i64 2/3) or `lock` RMW (72/73/74, 146/147, 440..446); width and offset 0 are checked by xav-sd-saccess.
+(def- xav-sd-x64-aok-p ((op i64)) -> bool (case op ((2 3 38 39 135 136 144 245 72 73 74 146 147 440 441 442 443 444 445 446) t) (else nil)))
 
 ;; Memory form of a base+displacement x86-64 opcode as `(kind vals dsts xmm-p)`, or nil.
 (def- xav-sd-x64-bd ((ins list) (k i64)) -> any
@@ -1071,8 +1073,8 @@
                                ((and (fx= op 142) (integerp (nth 3 ins))) (list (xav-sd-k (nth 3 ins))))
                                (t nil)) nil nil))
       ((fx= k 4) (case op
-                   ((72 73 146) (list 2 (list (nth 3 ins)) (list (nth 3 ins)) nil))
-                   ((74 147) (list 2 (list (nth 3 ins)) (list 0) nil))
+                   ((72 73 146 440 441 442 443 444) (list 2 (list (nth 3 ins)) (list (nth 3 ins)) nil))
+                   ((74 147 445 446) (list 2 (list (nth 3 ins)) (list 0) nil))
                    (else (list 1 (list (nth 3 ins)) nil nil))))
       ((fx= k 5) (list 1 nil nil t))
       (t nil))))
@@ -1273,23 +1275,30 @@
       (stp-w-off (list (vec 1 a3 -1 1 (fx* 4 a4) 8) (list a1 a2) nil nil))
       (stp-d-off (list (vec 1 a3 -1 1 (fx* 8 a4) 16) nil nil nil))
       (stp-q-off (list (vec 1 a3 -1 1 (fx* 16 a4) 32) nil nil nil))
-      ((ldar-x ldaxr-x) (list (vec 2 a2 -1 1 0 8) nil (list a1) nil))
-      ((ldar-w ldaxr-w) (list (vec 2 a2 -1 1 0 4) nil (list a1) (xav-sd-iv 0 4294967295 nil)))
-      ((ldar-h ldaxr-h) (list (vec 2 a2 -1 1 0 2) nil (list a1) (xav-sd-iv 0 65535 nil)))
-      ((ldar-b ldaxr-b) (list (vec 2 a2 -1 1 0 1) nil (list a1) (xav-sd-iv 0 255 nil)))
+      ((ldar-x ldaxr-x ldxr-x) (list (vec 2 a2 -1 1 0 8) nil (list a1) nil))
+      ((ldar-w ldaxr-w ldxr-w) (list (vec 2 a2 -1 1 0 4) nil (list a1) (xav-sd-iv 0 4294967295 nil)))
+      ((ldar-h ldaxr-h ldxr-h) (list (vec 2 a2 -1 1 0 2) nil (list a1) (xav-sd-iv 0 65535 nil)))
+      ((ldar-b ldaxr-b ldxr-b) (list (vec 2 a2 -1 1 0 1) nil (list a1) (xav-sd-iv 0 255 nil)))
       (stlr-x (list (vec 2 a2 -1 1 0 8) (list a1) nil nil))
       (stlr-w (list (vec 2 a2 -1 1 0 4) (list a1) nil nil))
       (stlr-h (list (vec 2 a2 -1 1 0 2) (list a1) nil nil))
       (stlr-b (list (vec 2 a2 -1 1 0 1) (list a1) nil nil))
-      (stlxr-x (list (vec 2 a3 -1 1 0 8) (list a2) (list a1) nil))
-      (stlxr-w (list (vec 2 a3 -1 1 0 4) (list a2) (list a1) nil))
-      (stlxr-h (list (vec 2 a3 -1 1 0 2) (list a2) (list a1) nil))
-      (stlxr-b (list (vec 2 a3 -1 1 0 1) (list a2) (list a1) nil))
-      ((casal-x ldaddal-x swpal-x ldsetal-x ldclral-x) (list (vec 2 a3 -1 1 0 8) (list a1 a2) (list a1 a2) nil))
-      ((casal-w ldaddal-w swpal-w ldsetal-w ldclral-w) (list (vec 2 a3 -1 1 0 4) (list a1 a2) (list a1 a2) nil))
-      ((casal-h ldaddal-h swpal-h) (list (vec 2 a3 -1 1 0 2) (list a1 a2) (list a1 a2) nil))
-      ((casal-b ldaddal-b swpal-b) (list (vec 2 a3 -1 1 0 1) (list a1 a2) (list a1 a2) nil))
-      (else nil))))
+      ((stlxr-x stxr-x) (list (vec 2 a3 -1 1 0 8) (list a2) (list a1) nil))
+      ((stlxr-w stxr-w) (list (vec 2 a3 -1 1 0 4) (list a2) (list a1) nil))
+      ((stlxr-h stxr-h) (list (vec 2 a3 -1 1 0 2) (list a2) (list a1) nil))
+      ((stlxr-b stxr-b) (list (vec 2 a3 -1 1 0 1) (list a2) (list a1) nil))
+      ((casal-x) (list (vec 2 a3 -1 1 0 8) (list a2) (list a1) nil))
+      ((casal-w) (list (vec 2 a3 -1 1 0 4) (list a2) (list a1) nil))
+      ((casal-h) (list (vec 2 a3 -1 1 0 2) (list a2) (list a1) nil))
+      ((casal-b) (list (vec 2 a3 -1 1 0 1) (list a2) (list a1) nil))
+      ((ldaddal-x swpal-x ldsetal-x ldclral-x) (list (vec 2 a3 -1 1 0 8) (list a1) (list a2) nil))
+      ((ldaddal-w swpal-w ldsetal-w ldclral-w) (list (vec 2 a3 -1 1 0 4) (list a1) (list a2) nil))
+      ((ldaddal-h swpal-h) (list (vec 2 a3 -1 1 0 2) (list a1) (list a2) nil))
+      ((ldaddal-b swpal-b) (list (vec 2 a3 -1 1 0 1) (list a1) (list a2) nil))
+      (else (let ((lw (xav-a64-ord-atomic-width op)))
+              (cond ((and (fx> lw 0) (xav-a64-lse-cas-p op)) (list (vec 2 a3 -1 1 0 lw) (list a2) (list a1) nil))
+                    ((fx> lw 0) (list (vec 2 a3 -1 1 0 lw) (list a1) (list a2) nil))
+                    (t nil)))))))
 
 ;; True when AArch64 opcode `op` may set NZCV (or is a call), invalidating the compare record.
 (def- xav-sd-a64-flags-p (op) -> bool
@@ -1932,7 +1941,32 @@
       ((and (fixnump ireg) (xav-sd-tp-p (xav-sd-get st ireg)))
        (vec st w (cat (xav-sd-where ctx) "indirect call through a static- or frame-derived value")))
       ((and (stringp tgt) (has (at g 8) tgt)) (xav-sd-call-in st tgt j g w ctx tail))
+      ((and (stringp tgt) (xav-tsan-sym-p tgt)) (xav-sd-call-tsan st tgt g w ctx tail))
       (t (xav-sd-call-unknown st g w ctx tail)))))
+
+;; Call to an allowlisted C11 `--tsan-atomics` hook: only the first ABI argument (`rdi`/`x0`) may carry a static-derived
+;; pointer, and its static row, bounds, natural alignment, and `:atomic`/mutability rules are checked identically to a
+;; hardware atomic access of the hook's exact byte width.
+(def- xav-sd-call-tsan ((st vec) (tgt str) (g vec) (w vec) (ctx vec) (tail bool)) -> vec
+  (let* ((x64 (at g 3)) (spr (xav-sd-spr x64)) (a0 (if x64 7 0)) (cs (if x64 (xav-sd-x64-csave) (xav-sd-a64-csave)))
+         (info (xav-tsan-hook-info tgt)) (hw (car info)) (ar (xav-tsan-hook-arity tgt))
+         (spv (xav-sd-get st spr)) (rf (if (xav-sd-fr-p spv) (at spv 1) nil))
+         (arg-m (if x64
+                  (cond ((fx<= ar 1) 128) ((fx= ar 2) 192) ((fx= ar 3) 196) (t 454))
+                  (fx- (fxshl 1 ar) 1)))
+         (other-chk (fxand (if tail 2147483647 arg-m) (fxxor 2147483647 (xav-bit a0))))
+         (a0v (xav-sd-get st a0))
+         (ae (cond ((not (xav-sd-st-p a0v)) "")
+                   ((fx<= hw 0) (cat (xav-sd-where ctx) "static-derived pointer passed to " tgt))
+                   (t (xav-sd-saccess a0v (xav-sd-k 0) 1 0 hw 2 t ctx)))))
+    (cond
+      ((not (equal ae "")) (vec st w ae))
+      ((xav-sd-live-st-p st other-chk)
+       (vec st w (cat (xav-sd-where ctx) "static-derived pointer passed in non-address register to " tgt)))
+      (t (let ((r (if (or (xav-sd-fr-p a0v) (xav-sd-live-tp-p st other-chk spr)) (xav-sd-escape-frame st ctx) (cons st ""))))
+           (if (null (car r)) (vec st w (cdr r))
+             (let ((s2 (xav-sd-fclobber-below (xav-sd-call-clob (car r) cs cs nil 0) rf)))
+               (vec (xav-sd-cc (if (xav-sd-flag-p s2 1) (xav-sd-fclobber s2 nil) s2) nil) w ""))))))))
 
 ;; Call to an unknown or indirect callee: no caller-saved register (or any register on a tail call) or visible stack
 ;; slot `>= rf` may carry a static-derived value, a frame address escapes the frame, and the callee may clobber every

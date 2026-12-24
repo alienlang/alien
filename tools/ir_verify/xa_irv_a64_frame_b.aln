@@ -1760,10 +1760,11 @@
 (def- xav-a64-gc-store-p ((ins list)) -> bool
   (bind (is-st _b _lo _hi) (xav-a64-store-span ins) is-st))
 
-;; True when `tgt` is a local user function proven non-allocating or a strict-noalloc/trap runtime label.
+;; True when `tgt` is a local user function proven non-allocating or a strict-noalloc/trap/TSan runtime label.
 (def- xav-a64-gc-nogc-call-p (tgt (strict-noalloc xai-str-set) (local-nogc xai-str-set)) -> bool
   (and (stringp tgt)
        (or (xav-a64-trap-lbl-p tgt)
+           (and (has strict-noalloc "__xa_tsan_on") (xav-tsan-sym-p tgt))
            (has strict-noalloc tgt)
            (has local-nogc tgt))))
 
@@ -1779,7 +1780,7 @@
          (let ((tgt (xav-i1 ins)))
            (cond
              ((not (stringp tgt)) (values t cs))
-             ((or (xav-a64-trap-lbl-p tgt) (has sn tgt))
+             ((or (xav-a64-trap-lbl-p tgt) (has sn tgt) (and (has sn "__xa_tsan_on") (xav-tsan-sym-p tgt)))
               (xav-a64-gc-scan-nogc imap (fx+ i 1) n known sn gc cs))
              ((has known tgt) (xav-a64-gc-scan-nogc imap (fx+ i 1) n known sn gc (cons tgt cs)))
              (t (values t cs)))))

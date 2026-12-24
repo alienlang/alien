@@ -206,35 +206,38 @@
            (sec (if xs-p (xa-fs-s3-check-section (get om ":section") '(".data." ".alien.") nm) ".data")))
       (xa-fs-s3-mk 'data nm sec (* n w) al ety (cdr ser) (xa-fs-s3-vis om) nil nil n xs-p idx))))
 
-;; Parse `(static-i64|static-u32 name init [:align N] [:atomic] [:tls] [:export])` (`.bss`/`.tbss` when zero).
+;; Parse `(static-i64|static-u32|static-u16|static-u8 name init [:align N] [:atomic] [:tls] [:export])`.
 (def- xa-fs-s3-parse-word (f idx)
   (if (or (not (xa-air-proper-list-p f)) (fx< (xa-list-len f) 3))
-    (error "Alien-S: expected (static-i64|static-u32 name init [:align N] [:atomic] [:tls] [:export])")
-    (let* ((u32-p (eq (car f) 'static-u32))
-           (w (if u32-p 4 8))
+    (error "Alien-S: expected (static-i64|static-u32|static-u16|static-u8 name init [:align N] [:atomic] [:tls] [:export])")
+    (let* ((hd (car f))
+           (kind (cond ((eq hd 'static-u8) 'u8) ((eq hd 'static-u16) 'u16) ((eq hd 'static-u32) 'u32) (t 'i64)))
+           (w (cond ((eq kind 'u8) 1) ((eq kind 'u16) 2) ((eq kind 'u32) 4) (t 8)))
+           (vmax (xa-fs-at-vmax w))
            (nm (xa-fs-s3-check-name (nth 1 f)))
            (lv (xa-air-rt-s-lit-val (nth 2 f)))
            (raw (cond
-                  ((and (null lv) u32-p (symbolp (nth 2 f)) (not (null (nth 2 f)))
+                  ((and (null lv) (not (eq kind 'i64)) (symbolp (nth 2 f)) (not (null (nth 2 f)))
                         (xa-air-rt-s-hex-str-p (symbol-to-string (nth 2 f))))
                    (xa-air-rt-s-parse-hex-sym (nth 2 f) t))
                   ((null lv) (error (cat "Alien-S: static " nm " initializer must be an integer literal")))
                   (t (cdr lv))))
-           (init (cond
-                   (u32-p (if (and (>= raw 0) (<= raw 4294967295)) raw
-                            (error (cat "Alien-S: static-u32 " nm " initializer must be in 0..0xFFFFFFFF"))))
-                   (t (xa-air-opt-u64-wrap raw))))
+           (init (if (fx>= vmax 0)
+                   (if (and (>= raw 0) (<= raw vmax)) raw
+                     (error (cat "Alien-S: " (symbol-to-string hd) " " nm " initializer must be in "
+                                 (cond ((eq kind 'u8) "0..0xFF") ((eq kind 'u16) "0..0xFFFF") (t "0..0xFFFFFFFF")))))
+                   (xa-air-opt-u64-wrap raw)))
            (om (xa-fs-s3-parse-opts (cdr (cdr (cdr f))) " :align :atomic :tls :export " (map)))
            (tls-p (has om ":tls"))
            (al (xa-fs-s3-align om w w nm))
            (zero-p (= init 0))
            (sec (cond ((and tls-p zero-p) ".tbss") (tls-p ".tdata") (zero-p ".bss") (t ".data"))))
-      (xa-fs-s3-mk (if u32-p 'u32 'i64) nm sec w al (if u32-p 'u32 'i64) (if zero-p nil (xa-fs-s3-le init w nil))
+      (xa-fs-s3-mk kind nm sec w al kind (if zero-p nil (xa-fs-s3-le init w nil))
         (xa-fs-s3-vis om) (has om ":atomic") tls-p 1 nil idx))))
 
 ;; True when module form `f` is a static storage declaration.
 (def xa-fs-s3-decl-p (f)
-  (and (pairp f) (xa-air-rt-in-list-p (car f) '(static-buf static-data static-i64 static-u32))))
+  (and (pairp f) (xa-air-rt-in-list-p (car f) '(static-buf static-data static-i64 static-u32 static-u16 static-u8))))
 
 ;; True when `forms` declares any static storage.
 (def xa-fs-s3-has-statics-p (forms)
@@ -303,7 +306,7 @@
        (error (cat "freestanding: :tls static " nm " on Android requires --android-api 29 or newer (native ELF TLS)")))
       ((and (or (eq (at r 6) 'f32) (eq (at r 6) 'f64)) (not allow-fp))
        (error (cat "freestanding: f32/f64 static-data " nm " requires --allow-fp-simd")))
-      ((and (eq okind 'wasm) (at r 10))
+      ((and (eq okind 'wasm) (at r 10) (not (and (fx> (xa-list-len flags) 4) (nth 4 flags))))
        (error (cat "freestanding: :atomic static " nm " is not supported on wasm32-none (no Wasm threads/atomics)")))
       ((and (not (eq okind 'elf)) (at r 14))
        (error (cat "freestanding: :section on static " nm " is only supported on ELF64 targets")))
@@ -397,7 +400,9 @@
   (let* ((td (vec-ref cfg 0)) (isa (vec-ref cfg 1)) (is-wasm (equal isa "wasm32"))
          (okind (cond (is-wasm 'wasm) ((xa-tgt-apple-p td) 'macho) (t 'elf)))
          (aapi (vec-ref cfg 32))
-         (flags (list (vec-ref cfg 29) (vec-ref cfg 30) (vec-ref cfg 17) (if (numberp aapi) aapi 0)))
+         (tsan-p (and (fx> (vec-len cfg) 42) (not (null (vec-ref cfg 42)))))
+         (wasm-at-p (and (fx> (vec-len cfg) 43) (not (null (vec-ref cfg 43)))))
+         (flags (list (vec-ref cfg 29) (vec-ref cfg 30) (vec-ref cfg 17) (if (numberp aapi) aapi 0) wasm-at-p))
          (col (xa-fs-s3-collect forms 0 nil (map)))
          (has-st (pairp (car col)))
          (_out (if (and has-st (or (stringp (vec-ref cfg 5)) (stringp (vec-ref cfg 6))))
@@ -414,7 +419,7 @@
          (iso (if has-st (xa-fs-s3-isr-scan forms rm (map) (map)) nil))
          (_isr (if has-st (xa-fs-s3-isr-check rs (car iso) (cdr iso)) t)))
     (vec rs rm is-wasm (not (null (vec-ref cfg 31))) has-st okind (vec-ref cfg 24) isa (vec-ref cfg 30)
-         (and is-wasm (xa-fs-s3-mentions-p forms 'wasm-heap-base)))))
+         (and is-wasm (xa-fs-s3-mentions-p forms 'wasm-heap-base)) nil tsan-p wasm-at-p)))
 
 ;; True when symbol `sym` occurs anywhere in `stk` (worklist over the source forms).
 (def- xa-fs-s3-mentions-p (stk sym)
@@ -475,34 +480,36 @@
            (tbl-p (and (eq kind 'data) (xa-air-rt-in-list-p ety '(u16 u32 u64 i64))))
            (n (cond (fp-p (at r 12)) (t (at r 4))))
            (root (cat "sd:" nm))
+           (word-p (xa-air-rt-in-list-p kind '(i64 u32 u16 u8)))
            (bnd (cond
                   (tbl-p (list 'const-table psym lsym bsym ety (xa-air-rt-s-elem-width ety) (at r 12)))
-                  ((or (eq kind 'i64) (eq kind 'u32)) (list psym lsym t bsym 'u8 root))
+                  (word-p (list psym lsym t bsym 'u8 root))
                   (t (list psym lsym t bsym (if fp-p ety 'u8) root))))
-           (env1 (if (or (eq kind 'i64) (eq kind 'u32))
-                   (xa-sb-put (symbol-to-string (xa-fs-s3-word-hname nm)) bnd env)
-                   (xa-sb-put nm bnd env)))
-           (sw1 (if (or (eq kind 'i64) (eq kind 'u32)) (put sw nm r) sw))
+           (env1 (if word-p (xa-sb-put (symbol-to-string (xa-fs-s3-word-hname nm)) bnd env) (xa-sb-put nm bnd env)))
+           (sw1 (if word-p (put sw nm r) sw))
            (b1 (xa-cl3 lsym 'i64 n (xa-cl3 psym 'ptr (list 'i64->ptr bsym) (xa-cl3 bsym 'i64 (list 'sym-addr (at r 2)) binds)))))
       (xa-fs-s3-hoist-loop (cdr rs) env1 (xa-fs-s3-facts lnm n (if fp-p 1 (at r 5)) fs) b1 sw1))))
 
-;; Leaf-entry hook: record `sctx` in the env and hoist referenced statics after the `.rodata` prologue `hro`.
+;; Leaf-entry hook: record `sctx` (and optional `--tsan-atomics`) in the env and hoist referenced statics after `hro`.
 (def xa-fs-s3-hoist (src sctx hro)
   (if (null sctx)
     hro
-    (let* ((env0 (xa-sb-put "xa-s-sctx" sctx (nth 0 hro)))
+    (let* ((e0 (xa-sb-put "xa-s-sctx" sctx (nth 0 hro)))
+           (env0 (if (and (fx> (vec-len sctx) 11) (vec-ref sctx 11)) (xa-sb-put "xa-s-tsan" t e0) e0))
            (rs (if (xa-fs-s3-has-p sctx) (xa-fs-s3-scan-refs src (vec-ref sctx 1) (nth 0 hro) (map) nil) nil))
            (r (xa-fs-s3-hoist-loop rs env0 (nth 1 hro) (reverse (nth 2 hro)) (map))))
       (list (nth 0 r) (nth 1 r) (reverse (nth 2 r))))))
 
 ;; True when `op` is a static or `wasm-*` expression form handled by `xa-fs-s3-expand-expr`.
 (def xa-fs-s3-expr-op-p (op)
-  (xa-air-rt-in-list-p op '(static-get static-atomic-load-acq static-atomic-cas! static-atomic-xadd! static-atomic-fetch-or!
-                            static-atomic-fetch-and! wasm-heap-base wasm-memory-size wasm-memory-grow)))
+  (xa-air-rt-in-list-p op '(static-get static-atomic-load static-atomic-load-acq static-atomic-cas! static-atomic-xchg!
+                            static-atomic-xadd! static-atomic-fetch-or! static-atomic-fetch-and!
+                            wasm-heap-base wasm-memory-size wasm-memory-grow)))
 
 ;; True when `op` is a static statement form handled by `xa-fs-s3-expand-stmt`.
 (def xa-fs-s3-stmt-op-p (op)
-  (xa-air-rt-in-list-p op '(static-set! static-atomic-store-rel! static-atomic-cas! static-atomic-xadd! static-atomic-fetch-or!
+  (xa-air-rt-in-list-p op '(static-set! static-atomic-store! static-atomic-store-rel! static-atomic-cas!
+                            static-atomic-xchg! static-atomic-xadd! static-atomic-fetch-or!
                             static-atomic-fetch-and! table-set!)))
 
 ;; Resolve the static word named by `x` in the current leaf, returning `(cons hidden-name record)`.
@@ -513,40 +520,74 @@
          (sw (xa-sb-get-val "xa-s-swords" env))
          (r (if (mapp sw) (get sw nm) nil)))
     (cond
-      ((null r) (error (cat "Alien-S: " (symbol-to-string op) " expects a static-i64 or static-u32 name, got " nm)))
+      ((null r) (error (cat "Alien-S: " (symbol-to-string op) " expects a static-i64 or static-u32/u16/u8 name, got " nm)))
       ((and (at r 11) (xa-sb-get-val "xa-s-isr" env))
        (error (cat "Alien-S: (attrs isr) leaf cannot access :tls static " nm)))
       (t (cons (xa-fs-s3-word-hname nm) r)))))
 
 ;; Map a static-word accessor to the equivalent offset-0 slice form over its hidden slice view (or nil for i64 or/and),
-;; enforcing `:atomic` exclusivity: plain `static-get`/`static-set!` never touch an `:atomic` word, and the
-;; `static-atomic-*` family only operates on `:atomic` words.
-(def- xa-fs-s3-word-form (op hn r args)
-  (let ((u32-p (eq (at r 0) 'u32)) (atomic-p (at r 10)) (plain-p (or (eq op 'static-get) (eq op 'static-set!))))
+;; enforcing `:atomic` exclusivity and forwarding optional trailing C11 memory-order keywords.
+(def- xa-fs-s3-word-form (op hn r args sctx)
+  (let ((k (at r 0)) (atomic-p (at r 10)) (plain-p (or (eq op 'static-get) (eq op 'static-set!))))
     (cond
       ((and atomic-p plain-p)
        (error (cat "Alien-S: " (symbol-to-string op) " cannot access :atomic static " (at r 1)
-                   "; use static-atomic-load-acq / static-atomic-store-rel!")))
+                   "; use static-atomic-load / static-atomic-store!")))
       ((and (not atomic-p) (not plain-p))
        (error (cat "Alien-S: " (symbol-to-string op) " requires an :atomic static word, got " (at r 1))))
-      ((eq op 'static-get) (list (if u32-p 'load-u32 'load-i64) hn 0))
-      ((eq op 'static-set!) (cons (if u32-p 'put-u32! 'put-i64!) (cons hn (cons 0 args))))
-      ((eq op 'static-atomic-load-acq) (list (if u32-p 'atomic-load-acq-u32 'atomic-load-acq-u64) hn 0))
-      ((eq op 'static-atomic-store-rel!) (cons (if u32-p 'atomic-store-rel-u32! 'atomic-store-rel-u64!) (cons hn (cons 0 args))))
-      ((eq op 'static-atomic-cas!) (cons (if u32-p 'atomic-cas-u32! 'atomic-cas-u64!) (cons hn (cons 0 args))))
-      ((eq op 'static-atomic-xadd!) (cons (if u32-p 'atomic-xadd-u32! 'atomic-xadd-u64!) (cons hn (cons 0 args))))
-      ((eq op 'static-atomic-fetch-or!) (if u32-p (cons 'atomic-fetch-or-u32! (cons hn (cons 0 args))) nil))
-      ((eq op 'static-atomic-fetch-and!) (if u32-p (cons 'atomic-fetch-and-u32! (cons hn (cons 0 args))) nil))
+      ((eq op 'static-get)
+       (list (cond ((eq k 'u8) 'load-u8) ((eq k 'u16) 'load-u16) ((eq k 'u32) 'load-u32) (t 'load-i64)) hn 0))
+      ((eq op 'static-set!)
+       (cons (cond ((eq k 'u8) 'put-u8!) ((eq k 'u16) 'put-u16!) ((eq k 'u32) 'put-u32!) (t 'put-i64!)) (cons hn (cons 0 args))))
+      ((eq op 'static-atomic-load)
+       (let ((a2 (if (and (pairp args) (eq (car args) (string-to-symbol ":relaxed")) (not (equal (vec-ref sctx 7) "x86-64")) (not (vec-ref sctx 11)))
+                   (list (string-to-symbol ":acquire")) args)))
+         (cons (cond ((eq k 'u8) 'atomic-load-u8) ((eq k 'u16) 'atomic-load-u16) ((eq k 'u32) 'atomic-load-u32) (t 'atomic-load-u64)) (cons hn (cons 0 a2)))))
+      ((eq op 'static-atomic-load-acq)
+       (let ((op2 (cond ((eq k 'u8) 'atomic-load-u8) ((eq k 'u16) 'atomic-load-u16) ((eq k 'u32) 'atomic-load-acq-u32) (t 'atomic-load-acq-u64)))
+             (a2 (cond ((and (pairp args) (eq (car args) (string-to-symbol ":relaxed")) (not (equal (vec-ref sctx 7) "x86-64")) (not (vec-ref sctx 11)))
+                        (list (string-to-symbol ":acquire")))
+                       ((and (null args) (or (eq k 'u8) (eq k 'u16))) (list (string-to-symbol ":acquire")))
+                       (t args))))
+         (cons op2 (cons hn (cons 0 a2)))))
+      ((eq op 'static-atomic-store!)
+       (let ((a2 (if (and (fx= (xa-list-len args) 2) (eq (nth 1 args) (string-to-symbol ":relaxed")) (not (equal (vec-ref sctx 7) "x86-64")) (not (vec-ref sctx 11)))
+                   (list (nth 0 args) (string-to-symbol ":release")) args)))
+         (cons (cond ((eq k 'u8) 'atomic-store-u8!) ((eq k 'u16) 'atomic-store-u16!) ((eq k 'u32) 'atomic-store-u32!) (t 'atomic-store-u64!)) (cons hn (cons 0 a2)))))
+      ((eq op 'static-atomic-store-rel!)
+       (let ((op2 (cond ((eq k 'u8) 'atomic-store-u8!) ((eq k 'u16) 'atomic-store-u16!) ((eq k 'u32) 'atomic-store-rel-u32!) (t 'atomic-store-rel-u64!)))
+             (a2 (cond ((and (fx= (xa-list-len args) 2) (eq (nth 1 args) (string-to-symbol ":relaxed")) (not (equal (vec-ref sctx 7) "x86-64")) (not (vec-ref sctx 11)))
+                        (list (nth 0 args) (string-to-symbol ":release")))
+                       ((and (fx= (xa-list-len args) 1) (or (eq k 'u8) (eq k 'u16))) (append args (list (string-to-symbol ":release"))))
+                       (t args))))
+         (cons op2 (cons hn (cons 0 a2)))))
+      ((eq op 'static-atomic-cas!)
+       (cons (cond ((eq k 'u8) 'atomic-cas-u8!) ((eq k 'u16) 'atomic-cas-u16!) ((eq k 'u32) 'atomic-cas-u32!) (t 'atomic-cas-u64!)) (cons hn (cons 0 args))))
+      ((eq op 'static-atomic-xchg!)
+       (cons (cond ((eq k 'u8) 'atomic-xchg-u8!) ((eq k 'u16) 'atomic-xchg-u16!) ((eq k 'u32) 'atomic-xchg-u32!) (t 'atomic-xchg-u64!)) (cons hn (cons 0 args))))
+      ((eq op 'static-atomic-xadd!)
+       (cons (cond ((eq k 'u8) 'atomic-xadd-u8!) ((eq k 'u16) 'atomic-xadd-u16!) ((eq k 'u32) 'atomic-xadd-u32!) (t 'atomic-xadd-u64!)) (cons hn (cons 0 args))))
+      ((or (eq op 'static-atomic-fetch-or!) (eq op 'static-atomic-fetch-and!))
+       (cond ((eq k 'u32) (cons (if (eq op 'static-atomic-fetch-or!) 'atomic-fetch-or-u32! 'atomic-fetch-and-u32!) (cons hn (cons 0 args))))
+             ((eq k 'i64) nil)
+             (t (error (cat "Alien-S: " (symbol-to-string op) " requires static-u32 or static-i64, got " (at r 1))))))
       (t nil))))
 
-;; Required operand count (excluding the head) of each static-word accessor.
-(def- xa-fs-s3-word-arity (op)
-  (cond ((or (eq op 'static-get) (eq op 'static-atomic-load-acq)) 1) ((eq op 'static-atomic-cas!) 3) (t 2)))
+;; True when operand count `n` (excluding head) is valid for static-word accessor `op` (optional trailing order on atomics).
+(def- xa-fs-s3-word-arity-ok-p (op n)
+  (let ((ba (cond ((or (eq op 'static-get) (eq op 'static-atomic-load) (eq op 'static-atomic-load-acq)) 1)
+                  ((eq op 'static-atomic-cas!) 3) (t 2))))
+    (if (or (eq op 'static-get) (eq op 'static-set!)) (fx= n ba) (or (fx= n ba) (fx= n (fx+ ba 1))))))
 
-;; Direct 64-bit `xbor`/`xband` on a static-i64 word (always 8-byte aligned and in bounds).
+;; Direct 64-bit `xbor`/`xband` on a static-i64 word (always 8-byte aligned and in bounds, honoring order & TSan).
 (def- xa-fs-s3-i64-bitop (op hn x env fs)
-  (let ((b (xa-sb-get-val (symbol-to-string hn) env)))
-    (list (if (eq op 'static-atomic-fetch-or!) 'xbor 'xband) 'i64 (car b) 0 (xa-air-rt-s-expr (nth 2 x) 'i64 env fs))))
+  (let* ((b (xa-sb-get-val (symbol-to-string hn) env))
+         (ord (if (fx= (xa-list-len x) 4) (xa-fs-at-parse-ord (nth 3 x) 'rmw op) "sc"))
+         (tsan-p (not (null (xa-sb-get-val "xa-s-tsan" env))))
+         (_tisr (if (and tsan-p (xa-sb-get-val "xa-s-isr" env))
+                  (error "Alien-S: --tsan-atomics cannot instrument (attrs isr) leaves") t)))
+    (list (if (eq op 'static-atomic-fetch-or!) 'xa-s-atomic-xbor 'xa-s-atomic-xband)
+          (list 8 t 'none ord tsan-p) (car b) (nth 1 b) (nth 3 b) 0 (xa-air-rt-s-expr (nth 2 x) 'i64 env fs))))
 
 ;; Expand a static or `wasm-*` expression form, returning `(cons type v2-expr)`.
 (def xa-fs-s3-expand-expr (x env fs)
@@ -562,11 +603,11 @@
          ((eq op 'wasm-memory-size) (if (fx= n 0) (cons 'i64 (list 'isa "wasm-memory-size")) (error "Alien-S: expected (wasm-memory-size)")))
          ((fx= n 1) (cons 'i64 (list 'isa "wasm-memory-grow" (xa-air-rt-s-expr (nth 1 x) 'i64 env fs))))
          (t (error "Alien-S: expected (wasm-memory-grow pages)"))))
-      ((not (fx= n (xa-fs-s3-word-arity op)))
+      ((not (xa-fs-s3-word-arity-ok-p op n))
        (error (cat "Alien-S: wrong operand count for " (symbol-to-string op))))
       (t
        (let* ((w (xa-fs-s3-word (nth 1 x) env op))
-              (fm (xa-fs-s3-word-form op (car w) (cdr w) (cdr (cdr x)))))
+              (fm (xa-fs-s3-word-form op (car w) (cdr w) (cdr (cdr x)) sctx)))
          (cons 'i64 (if (null fm) (xa-fs-s3-i64-bitop op (car w) x env fs) (xa-air-rt-s-expr fm 'i64 env fs))))))))
 
 ;; Expand `(table-set! T idx val)` on a mutable u16/u32/u64/i64 `static-data` table: unsigned index check against the
@@ -596,10 +637,10 @@
     (cond
       ((eq op 'table-set!)
        (if (fx= n 3) (xa-fs-s3-table-set x env fs brk) (error "Alien-S: expected (table-set! table idx val)")))
-      ((not (fx= n (xa-fs-s3-word-arity op))) (error (cat "Alien-S: wrong operand count for " (symbol-to-string op))))
+      ((not (xa-fs-s3-word-arity-ok-p op n)) (error (cat "Alien-S: wrong operand count for " (symbol-to-string op))))
       (t
        (let* ((w (xa-fs-s3-word (nth 1 x) env op))
-              (fm (xa-fs-s3-word-form op (car w) (cdr w) (cdr (cdr x)))))
+              (fm (xa-fs-s3-word-form op (car w) (cdr w) (cdr (cdr x)) (xa-sb-get-val "xa-s-sctx" env))))
          (if (null fm)
            (list (xa-fs-s3-i64-bitop op (car w) x env fs) fs nil brk)
            (let ((r (xa-air-rt-s-stmts (list fm) env fs brk nil nil)))
@@ -607,7 +648,8 @@
 
 ;; True when `op` synchronizes or touches linear-memory state, so `call-leaf` callers keep the `sync` effect bit.
 (def xa-fs-s3-io-op-p (op)
-  (xa-air-rt-in-list-p op '(static-atomic-load-acq static-atomic-store-rel! static-atomic-cas! static-atomic-xadd!
+  (xa-air-rt-in-list-p op '(static-atomic-load static-atomic-load-acq static-atomic-store! static-atomic-store-rel!
+                            static-atomic-cas! static-atomic-xchg! static-atomic-xadd!
                             static-atomic-fetch-or! static-atomic-fetch-and! wasm-memory-size wasm-memory-grow)))
 
 ;; True when slice binding `sl` is rooted in module static storage (including `slice-sub` views and narrowings).
@@ -826,7 +868,8 @@
     (let* ((sc (xa-fs-s3-pd-scan defs ftbl (map) (map) (map) nil))
            (psums (xa-fs-s3-pd-kahn (at sc 3) (at sc 0) (at sc 1) (at sc 2) (map))))
       (vec (vec-ref sctx 0) (vec-ref sctx 1) (vec-ref sctx 2) (vec-ref sctx 3) (vec-ref sctx 4)
-           (vec-ref sctx 5) (vec-ref sctx 6) (vec-ref sctx 7) (vec-ref sctx 8) (vec-ref sctx 9) psums))))
+           (vec-ref sctx 5) (vec-ref sctx 6) (vec-ref sctx 7) (vec-ref sctx 8) (vec-ref sctx 9) psums
+           (vec-ref sctx 11) (vec-ref sctx 12)))))
 
 ;;; ============================================================================
 ;;; 4. Section planning, MIR `(sdata-table ...)`, TLS encode-time expansion, and object dispatch
@@ -1019,13 +1062,22 @@
 (def xa-fs-s3-static-obj (cfg enc has-oob lay ro-pack)
   (if (fx<= (xa-list-len ro-pack) 4)
     nil
-    (let* ((td (vec-ref cfg 0)) (is-x64 (vec-ref cfg 2)) (trap-mode (vec-ref cfg 13)) (trap-sym (vec-ref cfg 14))
+    (let* ((td (vec-ref cfg 0))
+           (is-x64 (vec-ref cfg 2))
+           (trap-mode (vec-ref cfg 13))
+           (trap-sym (vec-ref cfg 14))
            (ext-p (and has-oob (not (eq trap-mode 'inline))))
+           (tsan-exts (if (fx> (xa-list-len enc) 5) (nth 5 enc) nil))
+           (ext-spec
+             (cond
+               ((null tsan-exts) ext-p)
+               (ext-p (cons trap-sym tsan-exts))
+               (t tsan-exts)))
            (secs (vec-ref (nth 4 ro-pack) 1)))
       (if (xa-tgt-apple-p td)
-        (xa-fs-s3-build-macho td (nth 0 enc) (nth 2 enc) (nth 3 enc) trap-sym ext-p lay (vec-ref cfg 12) (vec-ref cfg 24)
+        (xa-fs-s3-build-macho td (nth 0 enc) (nth 2 enc) (nth 3 enc) trap-sym ext-spec lay (vec-ref cfg 12) (vec-ref cfg 24)
           (nth 0 ro-pack) (nth 1 ro-pack) secs (vec-ref cfg 22) (vec-ref cfg 23))
-        (xa-fs-s3-build-elf is-x64 (nth 0 enc) (nth 2 enc) (nth 3 enc) trap-sym ext-p lay (vec-ref cfg 10) (vec-ref cfg 12)
+        (xa-fs-s3-build-elf is-x64 (nth 0 enc) (nth 2 enc) (nth 3 enc) trap-sym ext-spec lay (vec-ref cfg 10) (vec-ref cfg 12)
           (vec-ref cfg 24) (nth 0 ro-pack) (nth 1 ro-pack) secs)))))
 
 ;;; ============================================================================

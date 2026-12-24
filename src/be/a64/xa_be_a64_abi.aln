@@ -2022,10 +2022,7 @@
         ((eq op 'ldp-off) (or (equal (nth 1 ins) r) (equal (nth 2 ins) r)))
         ((or (eq op 'bl) (eq op 'blr)) (or (fx<= r 17) (fx= r 30)))
         ((or (eq op 'hvc) (eq op 'smc)) (fx<= r 17))
-        ((case op ((adr-str-x adr-str-w adr-str-h adr-str-b adrp-str-lbl
-                    ldaddal-x ldaddal-w ldaddal-h ldaddal-b
-                    swpal-x swpal-w swpal-h swpal-b ldsetal-x ldsetal-w
-                    ldclral-x ldclral-w) t) (else nil))
+        ((or (xa-fs-a64-lse-rmw-p op) (case op ((adr-str-x adr-str-w adr-str-h adr-str-b adrp-str-lbl) t) (else nil)))
          (equal (nth 2 ins) r))
         ((xa-be-a64-csp-ev-nogpr-op-p op) nil)
         (t (equal (nth 1 ins) r))))))

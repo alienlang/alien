@@ -328,8 +328,8 @@ tables keep using `const-table` / `const-bytes` in `.rodata`.
   (Mach-O64 `__DATA,__data`, Wasm32 `.data.<name>`). `u8` data binds as a byte slice, `f32`/`f64` data as a typed
   float slice, and `u16`/`u32`/`u64`/`i64` data as a typed table read with `(table-ref t i)` and written with
   `(table-set! t i v)` (unsigned index check against `N`, unsigned value range check for `u16`/`u32`).
-- **`(static-i64 name init [:align N] [:atomic] [:tls] [:export])` / `(static-u32 ...)`:** one naturally aligned word
-  (`:align` may only raise the natural `8`/`4`). `init == 0` goes to `.bss` (`.tbss` with `:tls`), other values to
+- **`(static-i64 name init [:align N] [:atomic] [:tls] [:export])` / `(static-u32 ...)` / `(static-u16 ...)` / `(static-u8 ...)`:** one naturally aligned word or sub-word
+  (`:align` may only raise the natural `8`/`4`/`2`/`1`). `init == 0` goes to `.bss` (`.tbss` with `:tls`), other values to
   `.data` (`.tdata`).
 - **`:section "name"` (ELF64 only, strict allowlist):** `static-buf` may use `.bss.<name>` or `.alien.<name>`
   (zero-fill `SHT_NOBITS`), `static-data` may use `.data.<name>` or `.alien.<name>` (`SHT_PROGBITS`), with
@@ -350,14 +350,17 @@ tables keep using `const-table` / `const-bytes` in `.rodata`.
 
 ### Accessors, Atomics, and ISR Exclusivity
 
-- `(static-get w)` / `(static-set! w v)` read and write a non-`:atomic` static word; on `static-u32` the store traps
-  unless `0 <= v <= 0xFFFFFFFF`.
+- `(static-get w)` / `(static-set! w v)` read and write a non-`:atomic` static word; `static-u8`/`static-u16`/`static-u32` stores trap on values outside `[0, 2^W - 1]`.
 - `:atomic` words are exclusive: plain `static-get` / `static-set!` are rejected on them, and
-  `(static-atomic-load-acq w)`, `(static-atomic-store-rel! w v)`, `(static-atomic-cas! w expected desired)`,
-  `(static-atomic-xadd! w delta)`, `(static-atomic-fetch-or! w mask)`, and `(static-atomic-fetch-and! w mask)` accept
-  only `:atomic` words. `static-u32` range-checks `store-rel` and both `cas` operands exactly like the slice atomics;
-  `xadd`/`or`/`and` wrap modulo 2^32. Static atomics carry the `sync` effect bit through `call-leaf`, and are rejected
-  on `wasm32-none` (no Wasm threads).
+  `(static-atomic-load w [:order])`, `(static-atomic-load-acq w [:order])`, `(static-atomic-store! w v [:order])`,
+  `(static-atomic-store-rel! w v [:order])`, `(static-atomic-cas! w expected desired [:order])`,
+  `(static-atomic-xchg! w val [:order])`, `(static-atomic-xadd! w delta [:order])`,
+  `(static-atomic-fetch-or! w mask [:order])`, and `(static-atomic-fetch-and! w mask [:order])` accept
+  only `:atomic` words. Sub-64-bit stores, `xchg`, and both `cas` operands trap on values outside `[0, 2^W - 1]`;
+  `xadd`/`or`/`and` wrap modulo `2^W`. On AArch64, `static-atomic-load` and `static-atomic-store!` conservatively emit
+  `ldar*`/`stlr*` even for `:relaxed` (so static `:atomic` word accesses are always distinguishable from plain loads
+  and stores during static-data verification). Static atomics carry the `sync` effect bit through `call-leaf`; on
+  `wasm32-none`, `:atomic` static words require `--allow-wasm-atomics`.
 - Static buffers and `u8` data are ordinary slices: `at`, `put!`, `load-u16..64`, `put-u16..64!`, `field-get`,
   `mmio-*`, slice atomics, `slice-sub`, and `call-leaf` arguments all work, with the constant length and base
   alignment fed into difference-constraint BCE and the MMIO/atomic alignment proofs (a constant in-bounds aligned
@@ -542,6 +545,19 @@ Pointer targets, range rules, and codegen flags:
 - **Unsigned u32 range-trap vs modulo-`2^32` rules:** `atomic-store-rel-u32!` (`val`) and `atomic-cas-u32!` (both `expected` and `desired`) trap fail-closed on values outside `[0, 0xFFFFFFFF]`, matching `put-u32!` and `ptr-put-u32!` so out-of-range inputs cannot silently truncate into a spurious CAS match. Arithmetic and bitmask RMW ops (`atomic-xadd-u32!`, `atomic-fetch-or-u32!`, `atomic-fetch-and-u32!`) use standard wrapping modulo-`2^32` low-32-bit semantics.
 - **AArch64 LSE selection & freestanding `-Os`:** Pass `--a64-lse` or `--no-a64-lse` on AArch64 Typed Alien-S targets to force ARMv8.1-A LSE (`casal`/`ldaddal`/`ldsetal`/`mvn w` + `ldclral`) vs ARMv8.0 LL/SC (`ldaxr`/`stlxr`). Pass `-Os` to optimize freestanding codegen for size (attaching `opt-size`, eliding internal 16-byte loop alignment padding on x86-64, and setting default `--leaf-align` to `1` on x86-64 and `4` on AArch64 instead of `32`); a later `-O1` or `-O2` clears `-Os`.
 - **Verification boundary:** Native codegen and post-RA MIR are verified end-to-end via `--verify-ir` (`alien-ir-verify --strict-unpriv`) and [`tests/multi_target/alien_s_u32_atomics_test.aln`](../tests/multi_target/alien_s_u32_atomics_test.aln). Direct Lean 4 extraction (`alien-lean --alien-s`) currently supports 64-bit slice atomics and fails closed on 32-bit atomics and `(ptr u32|u64)` atomic forms.
+
+### Sub-Word (`u8`/`u16`) Atomics, Explicit C11 Memory Orders, and `--tsan-atomics`
+
+Typed Alien-S provides naturally aligned `u8` (1 B), `u16` (2 B), `u32` (4 B), and `u64` (8 B) lock-free atomics across x86-64, AArch64 (ARMv8.1-A LSE and ARMv8.0 LL/SC), and Wasm32, with optional trailing C11 memory-order keywords (`:relaxed`, `:acquire`, `:release`, `:acq-rel`, `:seq-cst`):
+
+- **Sub-word and word forms:** `atomic-load-{u8,u16,u32,u64}`, `atomic-store-{u8,u16,u32,u64}!`, `atomic-cas-{u8,u16,u32,u64}!`, `atomic-xchg-{u8,u16,u32,u64}!`, `atomic-xadd-{u8,u16,u32,u64}!`, `atomic-fetch-or-u32!`, `atomic-fetch-and-u32!`, plus backward-compatible `atomic-load-acq-{u32,u64}` (default `:acquire`) and `atomic-store-rel-{u32,u64}!` (default `:release`). All other forms default to `:seq-cst`.
+- **Memory-order validation:** Loads accept `:relaxed`, `:acquire`, or `:seq-cst` (`:release` and `:acq-rel` are compile-time errors). Stores accept `:relaxed`, `:release`, or `:seq-cst` (`:acquire` and `:acq-rel` are compile-time errors). RMW ops accept all five orders. `(atomic-fence)` (default `:seq-cst`) and `(atomic-fence :acquire | :release | :acq-rel | :seq-cst)` emit C11 thread fences (`:relaxed` is rejected).
+- **Order-appropriate native lowering:**
+  - **x86-64:** Loads emit `movzx`/`mov`; `:relaxed` and `:release` stores emit plain `mov` (no `xchg`/`mfence`); `:seq-cst` stores emit `lock xchg`; `u8`/`u16`/`u32`/`u64` RMWs emit native `lock xadd`, `lock xchg`, and `lock cmpxchg` at the exact 8/16/32/64-bit operand width; `(atomic-fence :seq-cst)` emits `mfence` while weaker fences are zero-byte compiler barriers under TSO.
+  - **AArch64:** Slice and pointer `:relaxed` loads/stores emit `ldr{b,h,w,x}`/`str{b,h,w,x}`, `:acquire`/`:seq-cst` loads emit `ldar{b,h,w,x}`, `:release`/`:seq-cst` stores emit `stlr{b,h,w,x}` (`static-atomic-load` and `static-atomic-store!` conservatively emit `ldar*`/`stlr*` even for `:relaxed`); ARMv8.1-A LSE emits `cas`/`ldadd`/`swp`/`ldset`/`ldclr` with exact `""`/`a`/`l`/`al` suffixes (trailing `dmb ish` for `:acq-rel`/`:seq-cst` only); ARMv8.0 LL/SC emits `ldxr`/`ldaxr` + `stxr`/`stlxr` (trailing `dmb ish` for `:acq-rel`/`:seq-cst` only); `(atomic-fence :acquire)` emits `dmb ishld` and stronger fences emit `dmb ish`.
+  - **Wasm32:** Default `wasm32-none` uses a clean non-shared single-threaded linear-memory fallback (zero `0xFE` opcodes, passing `--verify-ir` without shared memory). Passing `--allow-wasm-atomics` emits native WebAssembly Threads `0xFE` linear-memory atomic opcodes (`i32.atomic.load8_u`/`load16_u`, `i32.atomic.store8`/`store16`, `i32.atomic.rmw8.{add,xchg,cmpxchg}_u`, `i32.atomic.rmw16.{add,xchg,cmpxchg}_u`, 32/64-bit equivalents, and `atomic.fence`) with `+bulk-memory` and `+atomics` target features (linking cleanly with `wasm-ld --shared-memory` without `--no-check-features`) and enables shared linear memory with an explicit maximum of at most 65536 pages. `--verify-wasm-fs --allow-wasm-atomics` still rejects every `start` section, including the `__wasm_init_memory` start function that `wasm-ld --shared-memory` can synthesize even for zero-initialized BSS. The verified alternative is a stateless module with caller-owned shared buffers and no static data or BSS segments.
+- **Range, alignment, and pointer rules:** Sub-64-bit stores, `xchg`, and both `cas` operands trap fail-closed outside `[0, 2^W - 1]`; `xadd`/`fetch-or`/`fetch-and` wrap modulo `2^W`. `u8` has 1-byte alignment (always aligned); `u16`/`u32` reject misaligned literal slice offsets at compile time and check dynamic alignment at runtime (`u64` traps at runtime). Pointer forms accept `(ptr u8|u16|u32|u64 [mut])` with matching element width.
+- **Optional `--tsan-atomics` instrumentation:** On `--out-obj` native ELF64 and Mach-O64 builds (rejected in `(attrs isr)` leaves, `--out-elf`/`--out-bin`, `wasm32-none`, and on non-escaping stack `(local-buf ...)` slices or subslices, which cannot pass stack pointers to external runtime hooks; pass a caller-owned slice/ptr or `static-buf` instead), `--tsan-atomics` lowers every checked atomic and fence to standard C11 ThreadSanitizer ABI hooks (`__tsan_atomic{8,16,32,64}_{load,store,fetch_add,fetch_or,fetch_and,exchange,compare_exchange_val}`, `__tsan_atomic_thread_fence`) with exact C11 `memory_order` integer codes (`0=relaxed`, `2=acquire`, `3=release`, `4=acq_rel`, `5=seq_cst`), C11 CAS failure-order mapping, and unsigned sub-word result masking. `--tsan-atomics` fails closed inside bounded recursion because the verifier cannot certify the external hooks' stack usage. Without `--tsan-atomics`, emitted objects are bit-identical with zero overhead. Verified end-to-end by [`tests/multi_target/alien_s_s3_atomics_c11_test.aln`](../tests/multi_target/alien_s_s3_atomics_c11_test.aln).
 
 ### Interrupt-Safe Leaves (`(attrs isr)`)
 

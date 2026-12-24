@@ -399,7 +399,7 @@
         (14 (if (and (fx= (nth 2 ins) 5) (fx< (nth 3 ins) gc-floor) (fx>= (nth 3 ins) safe-slot-min)) 'bail (xa-be-x64-dss-scan-ex-u (cdr xs) gc-floor safe-slot-min used-m)))
         (148 (if (or (fx= (nth 2 ins) 5) (fx= (nth 3 ins) 5)) 'bail (xa-be-x64-dss-scan-ex-u (cdr xs) gc-floor safe-slot-min used-m)))
         ((40 42 44 187 196 197 120 246 247) (if (fx= (nth 2 ins) 5) 'bail (xa-be-x64-dss-scan-ex-u (cdr xs) gc-floor safe-slot-min used-m)))
-        ((41 43 45 188 190 248 389 72 73 74 146 147) (if (fx= (nth 1 ins) 5) 'bail (xa-be-x64-dss-scan-ex-u (cdr xs) gc-floor safe-slot-min used-m)))
+        ((41 43 45 188 190 248 389 72 73 74 146 147 440 441 442 443 444 445 446) (if (fx= (nth 1 ins) 5) 'bail (xa-be-x64-dss-scan-ex-u (cdr xs) gc-floor safe-slot-min used-m)))
         (210 (if (or (fx= (nth 2 ins) 5) (fx= (nth 3 ins) 5)) 'bail (xa-be-x64-dss-scan-ex-u (cdr xs) gc-floor safe-slot-min used-m)))
         (419 (if (xa-op419-uses-gpr-p ins 5) 'bail (xa-be-x64-dss-scan-ex-u (cdr xs) gc-floor safe-slot-min used-m)))
         (211 (if (or (fx= (nth 1 ins) 5) (fx= (nth 2 ins) 5)) 'bail (xa-be-x64-dss-scan-ex-u (cdr xs) gc-floor safe-slot-min used-m)))
@@ -469,7 +469,7 @@
         ((39 136 144 96 115)
          (xa-be-x64-dss-intra-rev rest gc-floor safe-slot-min pin-m
            (if (and (fx= (nth 1 ins) 5) (has dead-m (nth 2 ins))) (del dead-m (nth 2 ins)) dead-m) (cons ins acc) chg))
-        ((0 5 6 7 8 9 15 20 21 51 53 54 55 59 60 63 64 65 66 67 68 71 72 73 74 75 146 147 186 191 267 227 228 229 230 231 232 233 234 235 236 237 238 243 244 421 422 423 424 425 426 427 428 429 430 431 432 433 434 435 436 437 438 439)
+        ((0 5 6 7 8 9 15 20 21 51 53 54 55 59 60 63 64 65 66 67 68 71 72 73 74 75 146 147 186 191 267 227 228 229 230 231 232 233 234 235 236 237 238 243 244 421 422 423 424 425 426 427 428 429 430 431 432 433 434 435 436 437 438 439 440 441 442 443 444 445 446)
          (xa-be-x64-dss-intra-rev rest gc-floor safe-slot-min pin-m (if (fx= (map-len dead-m) 0) dead-m (map)) (cons ins acc) chg))
         (else (xa-be-x64-dss-intra-rev rest gc-floor safe-slot-min pin-m dead-m (cons ins acc) chg))))))
 
@@ -624,7 +624,7 @@
           43 44 45 50 51 52 53 54 55 56 57 58 59 60 61 62 63 64 65 66 67 68 69 70 75 76 77 78 79 80 81 82 83 84 85 86
           87 88 89 90 91 92 93 94 95 96 97 98 99 100 101 102 105 106 107 108 109 110 111 112 113 114 115 116 117 118
           119 120 121 122 123 124 125 126 127 128 129 130 131 132 133 134 135 136 137 138 139 140 141 142 143 144 145
-          146 147 148 150 151 152 153 154 161 162 163 164 165 166 167 168 169 170 171 183 184 185 186 187 188 189 190
+          146 147 440 441 442 443 444 445 446 148 150 151 152 153 154 161 162 163 164 165 166 167 168 169 170 171 183 184 185 186 187 188 189 190
           191 207 245 246 247 248 261 263 266 267 279 280 281 282 283 284 285 286 287 288 388 389 390 391 392 405)
          (xa-be-x64-dss-has-addr-lbl-p (cdr xs) lbl-m))
         (71 (if (fx= (nth 1 ins) 208) t (xa-be-x64-dss-has-addr-lbl-p (cdr xs) lbl-m)))
@@ -758,7 +758,7 @@
         ((40 42 44 120 187 196 197 210 246 247)
          (if (or (fx= (nth 2 ins) 5) (fx= (nth 3 ins) 5)) (map) (xa-be-x64-nts-scan r1 gc-floor safe-m wr-m)))
         (419 (if (xa-op419-uses-gpr-p ins 5) (map) (xa-be-x64-nts-scan r1 gc-floor safe-m wr-m)))
-        ((41 43 45 72 73 74 146 147 188 190 211 248 389)
+        ((41 43 45 72 73 74 146 147 440 441 442 443 444 445 446 188 190 211 248 389)
          (if (or (fx= (nth 1 ins) 5) (fx= (nth 2 ins) 5)) (map) (xa-be-x64-nts-scan r1 gc-floor safe-m wr-m)))
         (else (xa-be-x64-nts-scan r1 gc-floor safe-m wr-m))))))
 
@@ -1207,7 +1207,7 @@
         ((76 140 145)
          (let ((r (nth 2 ins)))
            (if (or (fx= r 3) (fx= r 12) (fx= r 13) (fx= r 14) (fx= r 15)) (fxshl 1 r) 0)))
-        ((72 73 74 146 147)
+        ((72 73 74 146 147 440 441 442 443 444 445 446)
          (let ((r (nth 3 ins)))
            (if (or (fx= r 3) (fx= r 12) (fx= r 13) (fx= r 14) (fx= r 15)) (fxshl 1 r) 0)))
         (else 61448)))))
@@ -1319,7 +1319,7 @@
                (or (fx= (nth 1 ins) 5) (fx= (nth 2 ins) 5)))
           (map))
          (t
-          (let* ((st-bp (and (case op ((3 39 136 144 142 72 73 74 146 147 96 98 115 151 107 122 128 292 307 327 340) t) (else nil))
+          (let* ((st-bp (and (case op ((3 39 136 144 142 72 73 74 146 147 440 441 442 443 444 445 446 96 98 115 151 107 122 128 292 307 327 340) t) (else nil))
                              (fx= (nth 1 ins) 5)))
                  (d (if st-bp (nth 2 ins) nil))
                  (sz (cond ((not st-bp) 0) ((or (fx= op 292) (fx= op 307) (fx= op 327) (fx= op 340)) 64) ((or (fx= op 107) (fx= op 122) (fx= op 128)) 32)
@@ -1369,7 +1369,7 @@
        (cons t (list op (xa-be-x64-fcs-subst-reg (nth 1 ins) dup-m) (xa-be-x64-fcs-subst-reg (nth 2 ins) dup-m))))
       ((2 14 38 135 143 245 261 288 405)
        (cons t (list op (xa-be-x64-fcs-subst-reg (nth 1 ins) dup-m) (xa-be-x64-fcs-subst-reg (nth 2 ins) dup-m) (nth 3 ins))))
-      ((3 39 136 144 72 73 74 146 147)
+      ((3 39 136 144 72 73 74 146 147 440 441 442 443 444 445 446)
        (cons t (list op (xa-be-x64-fcs-subst-reg (nth 1 ins) dup-m) (nth 2 ins) (xa-be-x64-fcs-subst-reg (nth 3 ins) dup-m))))
       ((4 10 11 12 13 31 32 33 34 35 36 137 183 266)
        (cons t (list op (xa-be-x64-fcs-subst-reg (nth 1 ins) dup-m) (nth 2 ins))))
@@ -1523,12 +1523,12 @@
           (fxor (xa-be-x64-crf-wk (nth 1 ins) cs) (xa-be-x64-crf-rd (nth 1 ins) cs)))
          ((10 13 63 64 65 66 238 142) (xa-be-x64-crf-rd (nth 1 ins) cs))
          ((22 28 263) (fxor (xa-be-x64-crf-rd (nth 1 ins) cs) (xa-be-x64-crf-rd (nth 2 ins) cs)))
-         ((3 39 136 144 74 147) (fxor (xa-be-x64-crf-rd (nth 1 ins) cs) (xa-be-x64-crf-rd (nth 3 ins) cs)))
+         ((3 39 136 144 74 147 445 446) (fxor (xa-be-x64-crf-rd (nth 1 ins) cs) (xa-be-x64-crf-rd (nth 3 ins) cs)))
          ((41 43 45 188 190 248 389)
           (fxor (xa-be-x64-crf-rd (nth 1 ins) cs)
                 (fxor (xa-be-x64-crf-rd (nth 2 ins) cs) (xa-be-x64-crf-rd (nth 3 ins) cs))))
          (17 (if (fx= (nth 2 ins) cs) -1 (xa-be-x64-crf-rd (nth 2 ins) cs)))
-         ((72 73 146)
+         ((72 73 146 440 441 442 443 444)
           (fxor (xa-be-x64-crf-rd (nth 1 ins) cs)
                 (fxor (xa-be-x64-crf-rd (nth 3 ins) cs) (xa-be-x64-crf-wk (nth 3 ins) cs))))
          (76

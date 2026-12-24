@@ -618,7 +618,7 @@ section plumbing), `--allow-fp-simd`.
    ARM64 `x29`/`x30` frame chains). Emits valid DWARF CFI/unwind info and extends `xav-raw-s-t2-verify-mod`.
 3. **Multi-Word Scalar Returns `(values T0 T1)` With Extended `let-mv` Expansion:**
    Because live `let-mv`
-   ([`src/air/rt/xa_air_rt_expand.aln`](../../../src/air/rt/xa_air_rt_expand.aln#L2836-L2855) (lines 2836-2855),
+   ([`src/air/rt/xa_air_rt_expand.aln`](../../../src/air/rt/xa_air_rt_expand.aln#L2790-L2808) (lines 2790-2808),
    [`docs/alien-s.md`](../../alien-s.md) (line 94)) currently accepts only `i64|u64` bindings on recognized
    multi-result ISA intrinsics, Wave `S3-5` adds **net-new typed `let-mv` expansion and verifier
    support** for `(let-mv ((a T0) (b T1)) (call-leaf ...) body...)` with per-result ABI classes (`i64`,
