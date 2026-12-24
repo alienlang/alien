@@ -1446,7 +1446,8 @@
     "  static const int64_t pv[10] = {513, 537, 585, 551, 643, 907, 1154, 1410, 1, 1024};\n"
     "  for (int i = 0; i < 130; i++) {\n"
     "    int64_t n = nv[i % 13], plan = pv[i / 13];\n"
-    "    int64_t op = adm_jni_s_pin_plan(n, plan);\n"
+    "    uint64_t guard[] = {11, 22, 33, 44};\n"
+    "    int64_t op = adm_jni_s_pin_plan(n, plan, guard + 1);\n"
     "    int64_t got = op < 0 ? op : 0, want = ref_req_len(n, plan);\n"
     "    if (got != want) {\n"
     "      fprintf(stderr, \"REQ LEN n=%lld plan=%lld got=%lld want=%lld\\n\", (long long)n, (long long)plan,\n"
@@ -1454,8 +1455,19 @@
     "    }\n"
     "    CHK(got == want, 57);\n"
     "    CHK(want || op == ((plan & 128) ? ADM_JNI_PIN_SHELL : ADM_JNI_PIN_DB), 248);\n"
+    "    CHK(guard[0] == 11 && guard[3] == 44, 78);\n"
+    "    CHK(guard[1] == (want ? 22 : (uint64_t)n), 79);\n"
+    "    CHK(guard[2] == (want ? 33 : (plan & 512) ? ADM_ADMR_MAX_BYTES : 0), 80);\n"
     "  }\n"
-    "  CHK(adm_jni_s_pin_plan(0, 0) == ADM_JNI_PIN_DB && adm_jni_s_pin_plan(0, 128) == ADM_JNI_PIN_SHELL, 249);\n"
+    "  uint64_t sizes[] = {11, 22};\n"
+    "  CHK(adm_jni_s_pin_plan(1, 513, NULL) == -1, 81);\n"
+    "  for (int plan = 0; plan <= 512; plan += 128) {\n"
+    "    CHK(adm_jni_s_pin_plan(1, plan, sizes) == -1 && sizes[0] == 11 && sizes[1] == 22, 82);\n"
+    "  }\n"
+    "  CHK(adm_jni_s_pin_plan(0, 0, sizes) == ADM_JNI_PIN_DB && !sizes[0] && !sizes[1], 249);\n"
+    "  CHK(adm_jni_s_pin_plan(0, 128, sizes) == ADM_JNI_PIN_SHELL && !sizes[0] && !sizes[1], 249);\n"
+    "  CHK(adm_jni_s_pin_plan(0, 512, sizes) == ADM_JNI_PIN_DB && !sizes[0] && sizes[1] == ADM_ADMR_MAX_BYTES, 83);\n"
+    "  CHK(adm_jni_s_pin_plan(-2, 1154, sizes) == -1 && !sizes[0] && sizes[1] == ADM_ADMR_MAX_BYTES, 84);\n"
     "  return 0;\n"
     "}\n"
     "static int test_args(void) {\n"
@@ -1479,16 +1491,16 @@
     "  CHK(adm_jni_s_check_args(9, INT32_MAX, 1, 128) == -1, 210);\n"
     "  CHK(legacy_chk(10, 1, 0, 0, 0) == 0 && legacy_chk(10, 2, 0, 0, 0) == 0, 67);\n"
     "  CHK(legacy_chk(10, 3, 0, 0, 0) == -1, 67);\n"
-    "  /* Retired modes, including the old response check, fail closed. */\n"
+    "  /* Valid string and random lengths isolate the retired-mode guard from every size check. */\n"
     "  static const int64_t retired[] = {0, 1, 2, 3, 4, 6, 7, 8, 10};\n"
     "  for (size_t i = 0; i < sizeof(retired) / sizeof(retired[0]); i++) {\n"
-    "    int64_t got = adm_jni_s_check_args(retired[i], 1, 1, 1);\n"
+    "    int64_t got = adm_jni_s_check_args(retired[i], 1, 1, 2);\n"
     "    if (got != -1) fprintf(stderr, \"RETIRED mode=%lld got=%lld\\n\", (long long)retired[i], (long long)got);\n"
     "    CHK(got == -1, 67);\n"
     "  }\n"
     "  CHK(adm_jni_s_check_args(11, 4096, 4096, 0) == 0 && adm_jni_s_check_args(11, 0, 4096, 0) == -1, 68);\n"
     "  CHK(adm_jni_s_check_args(11, 4097, 4096, 0) == -1 && adm_jni_s_check_args(11, 1, 0, 0) == -1, 69);\n"
-    "  CHK(adm_jni_s_check_args(11, 64, 64, 0) == 0 && adm_jni_s_check_args(99, 0, 0, 0) == -1, 70);\n"
+    "  CHK(adm_jni_s_check_args(11, 64, 64, 0) == 0 && adm_jni_s_check_args(99, 1, 1, 2) == -1, 70);\n"
     "  return 0;\n}\n\n"
     "int main(void) {\n"
     "  int r = test_utf8_compact();\n"
@@ -1978,7 +1990,9 @@
              "PLAN kind=9 got=651,-11,-2")
         (vec "(513 513 512 513 537 585 518 551 643 907)" "(1 513 512 513 537 585 518 551 643 907)" "85"
              "PLAN kind=0 got=1,-11,-2")
-        (vec "(if (and (>= kind 4) (<= kind 7)) -11 -2)" "(if (>= kind 4) -11 -2)" "85"
+        (vec "(= (bit-or kind 2) 3)" "(= kind 1)" "85" "PLAN kind=3 got=513,-11,-2")
+        (vec "(= (bit-or kind 2) 3)" "(= kind 3)" "85" "PLAN kind=1 got=513,-11,-2")
+        (vec "(if (u< (- kind 4) 4) -11 -2)" "(if (>= kind 4) -11 -2)" "85"
              "PLAN kind=8 got=643,-11,-11")
         (vec "(and (!= (bit-and fl 128) 0) (< x 0))" "(and (!= (bit-and fl 128) 0) (< x -1))" "120"
              "BYTES PRE k=8 ol=0 ro=-9223372036854775808 x=-1 y=-9223372036854775808 got=0,0 want=-1,0")
@@ -2048,8 +2062,8 @@
              "OPEN PRE m=1 ol=0 mm=0 ve=3 fm=0 got=0,0 want=-1,0 same=0")
         (vec "(u> verify 2) (u> fmt 2)" "(u> verify 2) (u> fmt 3)" "121"
              "OPEN PRE m=1 ol=0 mm=0 ve=0 fm=3 got=0,0 want=-1,0 same=0")
-        (vec "(and (!= mode 1) (< out_len 3))" "(< out_len 3)" "92" "")
-        (vec "(and (!= mode 1) (< out_len 3))" "(and (!= mode 1) (< out_len 2))" "217" "")
+        (vec "(if (!= mode 1)" "(if (!= mode 0)" "92" "")
+        (vec "(if (!= mode 1)" "(if (and (!= mode 1) (< out_len 2))" "217" "")
         (vec "(and (= mode 3) (> out_len 0))" "(> out_len 0)" "217" "")
         (vec "(< mode 1) (> mode 3)" "(< mode 1) (> mode 4)" "121"
              (cat "OPEN PRE m=4 ol=3 mm=-9223372036854775808 ve=-9223372036854775808 "
@@ -2082,6 +2096,7 @@
         (vec "(return (if (= need 0) 1 0))" "(return 1)" "160" "UTF8 n=1 b=c2,00,00,00 got=1 want=0" "lib")
         (vec "((> need 0)" "((> need 1)" "160" "UTF8 n=2 b=c2,01,00,00 got=1 want=0" "lib")
         (vec "(if (= mode 11) (return" "(if (or (= mode 10) (= mode 11)) (return" "67" "RETIRED mode=10 got=0" "lib")
+        (vec "(or (!= mode 9) (>= b c))" "(>= b c)" "67" "RETIRED mode=0 got=0" "lib")
         (vec "(or (slice-null? s) (< n 0))" "(< n 0)" "180" "NULL UTF8 n=0 got=1" "lib")
         (vec "(or (slice-null? s) (<= n 0) (> n 64))" "(or (<= n 0) (> n 64))" "185" "NULL SLICE TRAP case=3" "lib")
         (vec "(or (slice-null? s) (< mode -1) (> mode 1))" "(or (< mode -1) (> mode 1))" "187"
@@ -2118,11 +2133,21 @@
 (def- pin-mutants () -> (list (vec str))
   (list (vec "(req i64 (bit-and plan 1))" "(req i64 0)" "57" "REQ LEN n=0 plan=513 got=0 want=-1")
         (vec "(req i64 (bit-and plan 1))" "(req i64 1)" "57" "REQ LEN n=0 plan=1154 got=-1 want=0")
-        (vec "(or (< n req)" "(or (<= n req)" "57" "REQ LEN n=1 plan=513 got=-1 want=0")
-        (vec "16777216 16777196" "16777217 16777196" "57" "REQ LEN n=16777217 plan=513 got=0 want=-1")
-        (vec "16777216 16777196" "16777215 16777196" "57" "REQ LEN n=16777216 plan=513 got=-1 want=0")
-        (vec "16777216 16777196" "16777216 16777216" "57" "REQ LEN n=16777197 plan=1154 got=0 want=-1")
-        (vec "16777216 16777196" "16777216 16777195" "57" "REQ LEN n=16777196 plan=1154 got=-1 want=0")
+        (vec "(< n req)" "(<= n req)" "57" "REQ LEN n=1 plan=513 got=-1 want=0")
+        (vec "16777216 defs_max" "16777217 defs_max" "57" "REQ LEN n=16777217 plan=513 got=0 want=-1")
+        (vec "16777216 defs_max" "16777215 defs_max" "57" "REQ LEN n=16777216 plan=513 got=-1 want=0")
+        (vec "16777196 0" "16777216 0" "57" "REQ LEN n=16777197 plan=1154 got=0 want=-1")
+        (vec "16777196 0" "16777195 0" "57" "REQ LEN n=16777196 plan=1154 got=-1 want=0")
+        (vec "16777196 0" "16777196 1" "82" "")
+        (vec "(bit-and plan 1024)" "(bit-and plan 512)" "57" "REQ LEN n=1 plan=1154 got=-1 want=0")
+        (vec "(if (or (ptr-null? sizes)" "(if (ptr-null? sizes) (return 0))\n    (if (or (ptr-null? sizes)" "81" "")
+        (vec "(if (or (ptr-null? sizes)" "(if (= n -2) (return 6))\n    (if (or (ptr-null? sizes)" "84" "")
+        (vec "(ptr-put-u64! sizes 0 n)" "(ptr-put-u64! sizes 0 0)" "79" "")
+        (vec "(ptr-put-u64! sizes 0 n)" "(ptr-put-u64! sizes 2 n)" "78" "")
+        (vec "(bit-and plan 512)" "(bit-and plan 128)" "80" "")
+        (vec "4194304 0))" "4194303 0))" "80" "")
+        (vec "4194304 0))" "4194304 4194304))" "80" "")
+        (vec "(if (!= (bit-and plan 512) 0)" "(if (and (!= n 0) (!= (bit-and plan 512) 0))" "83" "")
         (vec "(shr plan 7)" "(shr plan 8)" "248" "")
         (vec "(- 6 (bit-and (shr plan 7) 1))" "5" "248" "")
         (vec "(bit-and (shr plan 7) 1)" "(shr plan 7)" "248" "")
@@ -2138,14 +2163,14 @@
 ;; Drop each length guard independently. A zero-length optional output is not a failed JNI read.
 (def- region-mutants () -> (list (vec str))
   (list (vec "(<= a 0) (< b a)" "(< a 0) (< b a)" "66" "" "lib")
-        (vec "(< b a) (>= b c)" "(< b 0) (>= b c)" "210" "" "lib")
-        (vec "(< b a) (>= b c)" "(< b a) (> b c)" "66" "" "lib")
+        (vec "(< b a)" "(< b 0)" "210" "" "lib")
+        (vec "(>= b c)" "(> b c)" "66" "" "lib")
         (vec "(< out_len 0) (return -1))\n    (if (> out_len 0)" "(< out_len -2) (return -1))\n    (if (> out_len 0)"
              "211" "")
         (vec "(> out_len 0) (ptr-put-i64! io 3 1)" "(>= out_len 0) (ptr-put-i64! io 3 1)" "212" "")
-        (vec "(< out_len 0) (return -1))\n  (if (and (!= mode" "(< out_len -2) (return -1))\n  (if (and (!= mode"
+        (vec "(< out_len 0) (return -1))\n  (if (>= out_len" "(< out_len -2) (return -1))\n  (if (>= out_len"
              "214" "")
-        (vec "(>= out_len 3) (ptr-put-i64! io 0 3)" "(>= out_len 2) (ptr-put-i64! io 0 3)" "215" "")
+        (vec "(>= out_len 3)" "(>= out_len 2)" "215" "")
         (vec "(and (= mode 3) (> out_len 0))" "(= mode 3)" "216" "")))
 
 ;; Pin distinct error, width, buffer, and wipe decisions to their first failing whitebox case.
