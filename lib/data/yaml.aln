@@ -59,32 +59,20 @@
     (lim-expanded-nodes i64)
     (lim-anchors i64)
     (lim-reject-dup bool))
-
   ;; Emitter indentation, byte cap, and explicit document marker settings. Raw constructor stays private.
-  (struct YamlEmitOpts
-    (e-indent i64)
-    (e-max-bytes i64)
-    (e-doc-markers bool))
-
+  (struct YamlEmitOpts (e-indent i64) (e-max-bytes i64) (e-doc-markers bool))
   ;; Hard input and output byte ceiling matching the runtime 64 MiB string limit.
   (def yaml-max-bytes-ceiling () -> i64 67108864)
-
   ;; Hard container nesting ceiling preventing deep recursion and alias depth amplification.
   (def yaml-max-depth-ceiling () -> i64 128)
-
   ;; Hard ceiling on distinct parsed AST nodes in a single stream.
   (def yaml-max-nodes-ceiling () -> i64 200000)
-
   ;; Hard ceiling on logically expanded nodes after alias dereferencing (Billion Laughs defense).
   (def yaml-max-expanded-nodes-ceiling () -> i64 200000)
-
   ;; Hard ceiling on anchor definitions per stream.
   (def yaml-max-anchors-ceiling () -> i64 4096)
-
   ;; Erases a polymorphic value via a non-constant index read without runtime checks for JSON bridge values.
-  (def- (erase-val a b) ((v a)) -> b
-    (let ((k 1)) (vec-ref (vec 0 v) k)))
-
+  (def- (erase-val a b) ((v a)) -> b (let ((k 1)) (vec-ref (vec 0 v) k)))
   ;; Returns default parser limits: 16 MiB bytes, depth 64, 100k nodes, 100k expanded nodes, 1024 anchors, unique keys.
   (def yaml-default-opts () -> YamlOpts (make-yamlopts 16777216 64 100000 100000 1024 t))
   ;; Builds validated parser options from arbitrary numeric/boolean values, clamping all limits without raising.
@@ -132,16 +120,13 @@
   (def (yamlemitopts-with-max-bytes a) ((o YamlEmitOpts) (n a)) -> YamlEmitOpts (yamlemitopts-with-e-max-bytes o (codec/clamp-limit n 67108864)))
   ;; Returns a copy of emitter options with explicit document markers toggled.
   (def (yamlemitopts-with-doc-markers a) ((o YamlEmitOpts) (flag a)) -> YamlEmitOpts (yamlemitopts-with-e-doc-markers o (not (null flag))))
-
   ;; ---------------------------------------------------------------------------
   ;; YAML 1.2 Core Schema (section 10.3.2) scalar resolver
   ;; ---------------------------------------------------------------------------
-
   ;; Parses a string already classified by core-int-kind into a checked 61-bit YInt.
   (def- parse-core-int ((s str) (kind i64)) -> (values (? YVal) str)
     (bind (ok iv) (codec/parse-int-slice s 0 (len s) kind)
       (if (fx= ok 1) (values (YInt iv) "") (values nil "yaml: integer exceeds 61-bit i64 range"))))
-
   ;; Resolves an unquoted plain scalar string via zero-alloc classify-core-slice.
   (def- resolve-core-scalar ((s str)) -> (values (? YVal) str)
     (bind (k iv fv) (codec/classify-core-slice s 0 (len s))
@@ -152,7 +137,6 @@
         (3 (values (YInt iv) ""))
         (4 (values (YFloat fv) ""))
         (else (values nil "yaml: integer exceeds 61-bit i64 range")))))
-
   ;; Resolves a scalar string with its quoting flag and optional explicit Core Schema tag.
   (def- resolve-scalar ((raw str) (plain? bool) (tag str)) -> (values (? YVal) str)
     (if (fx= (len tag) 0)
@@ -182,43 +166,32 @@
                   (values nil "yaml: !!float scalar overflows finite f64 range"))))
              (t (values nil "yaml: invalid !!float scalar"))))
           (t (values nil (cat "yaml: incompatible tag for scalar: " (lex/err-snippet tag))))))))
-
   ;; ---------------------------------------------------------------------------
   ;; Parser state helpers, budgets, anchor table, and mapping helpers
   ;; ---------------------------------------------------------------------------
-
   ;; Anchored node together with its exact expanded node count, nesting height, and string byte size.
   (struct AnchorEntry (val YVal) (size i64) (height i64) (bytes i64))
-
   (type Ctx (lex/PCtx YamlOpts))
   (type Anc (lex/PAnc AnchorEntry))
   (type YSt (lex/YState AnchorEntry))
-
   ;; Updates cursor position and line-start of st in one small allocation.
   (def- st-move ((st YSt) (p i64) (ls i64)) -> YSt
     (lex/make-ystate p ls (lex/ystate-rn st) (lex/ystate-en st) (lex/ystate-eb st) (lex/ystate-anc st)))
-
   ;; Charges one newly parsed node against raw-nodes and exp-nodes caps, returning (values st-or-nil err).
   (def- charge-node ((ctx Ctx) (st YSt) (p i64) (ls i64)) -> (values (? YSt) str)
-    (let* ((opts (lex/pctx-opts ctx))
-           (rn (lex/ystate-rn st))
-           (en (lex/ystate-en st)))
+    (let* ((opts (lex/pctx-opts ctx)) (rn (lex/ystate-rn st)) (en (lex/ystate-en st)))
       (cond
         ((fx>= rn (yamlopts-max-nodes opts)) (values nil "yaml: maximum node count exceeded"))
         ((fx>= en (yamlopts-max-expanded-nodes opts)) (values nil "yaml: maximum expanded node count exceeded"))
         (t (values (lex/make-ystate p ls (fx+ rn 1) (fx+ en 1) (lex/ystate-eb st) (lex/ystate-anc st)) "")))))
-
   ;; Charges one anchor definition against max-anchors and marks anchor active.
   (def- begin-anchor ((ctx Ctx) (st YSt) (anchor str)) -> (values (? YSt) str (map str bool))
-    (let* ((anc (lex/ystate-anc st))
-           (ac (lex/panc-count anc))
-           (prev (lex/panc-active anc)))
+    (let* ((anc (lex/ystate-anc st)) (ac (lex/panc-count anc)) (prev (lex/panc-active anc)))
       (if (fx>= ac (yamlopts-max-anchors (lex/pctx-opts ctx)))
         (values nil "yaml: anchor limit exceeded" prev)
         (let ((anc1 (lex/make-panc (fx+ ac 1) (lex/panc-anchors anc) (put prev anchor t))))
           (values (lex/make-ystate (lex/ystate-pos st) (lex/ystate-ls st) (lex/ystate-rn st)
                                    (lex/ystate-en st) (lex/ystate-eb st) anc1) "" prev)))))
-
   ;; Records a completed anchored node in anchors and restores the enclosing active-anchor set.
   (def- finish-anchor ((v (? YVal)) (err str) (sz i64) (h i64) (nb i64) (st YSt)
                        (anchor str) (prev-active (map str bool))) -> (values (? YVal) str i64 i64 i64 YSt)
@@ -231,17 +204,14 @@
              (st1 (lex/make-ystate (lex/ystate-pos st) (lex/ystate-ls st) (lex/ystate-rn st)
                                    (lex/ystate-en st) (lex/ystate-eb st) anc1)))
         (values v "" sz h nb st1))))
-
   ;; Charges scalar string bytes against max-bytes and returns a completed scalar node tuple.
   (def- scalar-node-ok ((ctx Ctx) (v YVal) (p i64) (ls i64) (st YSt)) -> (values (? YVal) str i64 i64 i64 YSt)
     (let* ((nb (match v ((YStr s) (len s)) (_ 0)))
-           (max-b (yamlopts-max-bytes (lex/pctx-opts ctx)))
-           (cur-b (lex/ystate-eb st)))
+           (max-b (yamlopts-max-bytes (lex/pctx-opts ctx))) (cur-b (lex/ystate-eb st)))
       (if (fx> nb (fx- max-b cur-b))
         (values nil "yaml: expanded scalar bytes exceed max-bytes" 0 0 0 st)
         (values v "" 1 0 nb
                 (lex/make-ystate p ls (lex/ystate-rn st) (lex/ystate-en st) (fx+ cur-b nb) (lex/ystate-anc st))))))
-
   ;; Charges both one node and scalar string bytes in one state allocation for leaf scalars.
   (def- resolved-scalar-ok ((ctx Ctx) (txt str) (plain? bool) (tag str) (p i64) (ls i64) (st YSt))
     -> (values (? YVal) str i64 i64 i64 YSt)
@@ -761,17 +731,18 @@
   ;; Updates key cache kc in ch without copying if unchanged.
   (def- ch-with-kc ((ch KCache) (kc (vec str))) -> KCache
     (if (eq kc (kcache-kc ch)) ch (make-kcache kc (kcache-sv ch) (kcache-tv ch) (kcache-aent ch) (kcache-sh ch))))
-  ;; Fast 4-param / 1-return read-only YStr lookup (inlined 7-bit hash + u32/u64 cmp, zero %gs spills).
+  ;; Fast 4-param / 1-return read-only YStr lookup (inlined 7-bit hash + u32/u64 cmp, direct vec-ref, zero redundant vecp).
   (def- fast-str-ro ((s str) (lo i64) (hi i64) (ch KCache)) -> YVal
-    (let ((slen (fx- hi lo)) (sv (kcache-sv ch)) (tv (kcache-tv ch)))
-      (if (and (fx> slen 0) (fx<= slen 24) (vecp sv) (vecp tv))
-        (let* ((h (fxand (fxxor (fx+ (fxshl (byte s lo) 5) (byte s (fx- hi 1))) (fx+ (fxshl (byte s (fxshr (fx+ lo hi) 1)) 2) slen)) 127))
-               (c (at sv h)))
+    (let ((slen (fx- hi lo)))
+      (if (and (fx> slen 0) (fx<= slen 24))
+        (let* ((sv (kcache-sv ch)) (tv (kcache-tv ch))
+               (h (fxand (fxxor (fx+ (fxshl (byte s lo) 5) (byte s (fx- hi 1))) (fx+ (fxshl (byte s (fxshr (fx+ lo hi) 1)) 2) slen)) 127))
+               (c (vec-ref sv h)))
           (if (and (stringp c) (fx= (string-length c) slen)
                    (cond ((and (fx>= slen 8) (fx<= slen 16)) (and (u64= (bytes-u64-at s lo) (bytes-u64-at c 0)) (u64= (bytes-u64-at s (fx- hi 8)) (bytes-u64-at c (fx- slen 8)))))
                          ((and (fx>= slen 4) (fx< slen 8)) (and (fx= (bytes-u32-at s lo) (bytes-u32-at c 0)) (fx= (bytes-u32-at s (fx- hi 4)) (bytes-u32-at c (fx- slen 4)))))
                          (t (codec/slice-eq-fast? s lo hi c slen))))
-            (at tv h) (YStr (sub s lo hi))))
+            (vec-ref tv h) (YStr (sub s lo hi))))
         (YStr (sub s lo hi)))))
 
   ;; Pre-populates YInt singletons 0..15 in existing tv[128..143] once per document (384 B, zero vector growth).
@@ -822,7 +793,7 @@
            (if (fx< p1 0) (values nil 0 -1) (values (YStr txt) (len txt) (skip-sp1 s p1 eol)))))
         (t (fast-flow-plain-ro cfg p0 eol ch)))))
 
-  ;; Fast single-line flow sequence `[a, b, ...]` parser (read-only ch, compact 8-param self-tail-recursive loop).
+  ;; Fast single-line flow sequence `[a, b, ...]` parser (read-only ch, inline decimal uint fast path, compact 8-param loop).
   (def- fast-flow-seq ((cfg YFastCfg) (p i64) (eol i64) (rn i64) (en i64) (eb i64) (ch KCache) (acc (list YVal)))
     -> (values (? YVal) i64 i64 i64 i64)
     (let* ((s (yfastcfg-src cfg)) (p0 (if (and (fx< p eol) (fx= (byte s p) 32)) (fx+ p 1) p))
@@ -830,6 +801,26 @@
       (cond
         ((fx= b0 93) (values (YSeq (codec/rev-small acc)) (fx+ p0 1) rn en eb))
         ((or (fx< b0 0) (fx= b0 44) (fx>= rn (yfastcfg-max-n cfg)) (fx>= en (yfastcfg-max-e cfg))) (values nil -1 rn en eb))
+        ((and (fx>= b0 49) (fx<= b0 57))
+         (bind (iv p2)
+           (if (and (fx< (fx+ p0 4) eol)
+                    (let ((rb (byte s (fx+ p0 4)))) (or (fx= rb 44) (fx= rb 93)))
+                    (let ((d1 (fx- (byte s (fx+ p0 1)) 48)) (d2 (fx- (byte s (fx+ p0 2)) 48)) (d3 (fx- (byte s (fx+ p0 3)) 48)))
+                      (and (fx>= d1 0) (fx<= d1 9) (fx>= d2 0) (fx<= d2 9) (fx>= d3 0) (fx<= d3 9))))
+             (values (fx+ (fx* (fx- b0 48) 1000) (fx+ (fx* (fx- (byte s (fx+ p0 1)) 48) 100)
+                       (fx+ (fx* (fx- (byte s (fx+ p0 2)) 48) 10) (fx- (byte s (fx+ p0 3)) 48)))) (fx+ p0 4))
+             (codec/scan-flow-uint s (fx+ p0 1) eol (fx- b0 48) 1))
+           (if (and (fx>= p2 0) (fx< p2 eol))
+             (let ((rb (byte s p2)) (acc1 (cons (if (fx< iv 16) (vec-ref (kcache-tv ch) (fx+ 128 iv)) (YInt iv)) acc)))
+               (cond ((fx= rb 93) (values (YSeq (codec/rev-small acc1)) (fx+ p2 1) (fx+ rn 1) (fx+ en 1) eb))
+                     ((fx= rb 44) (fast-flow-seq cfg (fx+ p2 1) eol (fx+ rn 1) (fx+ en 1) eb ch acc1))
+                     (t (values nil -1 rn en eb))))
+             (bind (v vb p3) (fast-flow-plain-ro cfg p0 eol ch)
+               (if (or (null v) (fx< p3 0) (fx>= p3 eol) (fx> vb (fx- (yfastcfg-max-b cfg) eb))) (values nil -1 rn en eb)
+                 (let ((rb (byte s p3)) (acc1 (cons v acc)))
+                   (cond ((fx= rb 93) (values (YSeq (codec/rev-small acc1)) (fx+ p3 1) (fx+ rn 1) (fx+ en 1) (fx+ eb vb)))
+                         ((fx= rb 44) (fast-flow-seq cfg (fx+ p3 1) eol (fx+ rn 1) (fx+ en 1) (fx+ eb vb) ch acc1))
+                         (t (values nil -1 rn en eb)))))))))
         (t
          (bind (v vb p2) (fast-flow-val cfg p0 eol b0 ch)
            (if (or (null v) (fx< p2 0) (fx>= p2 eol) (fx> vb (fx- (yfastcfg-max-b cfg) eb)))
@@ -862,119 +853,127 @@
                                  ((fx= rb 44) (fast-flow-map cfg (fx+ p2 1) eol (fx+ rn 2) (fx+ en 2) (fx+ eb (fx+ kb vb)) ch2 kvs1 (fx+ cnt 1)))
                                  (t (values nil -1 rn en eb ch2)))))))))))))))
 
-  ;; Self-tail-recursive 8-param / 3-return READ-ONLY on-shape block-map parser (inline bool/null/1-digit/flow/MRU-alias).
-  (def- fast-shape-map ((cfg YFastCfg) (sh codec/YShape) (ls i64) (id i64) (anc (lex/PAnc AnchorEntry)) (ch KCache)
-                        (acc (list (pair str YVal))) (dp i64)) -> (values (list (pair str YVal)) i64 i64)
-    (let ((s (yfastcfg-src cfg)) (n (yfastcfg-n cfg)) (mi (codec/yshape-mi sh)) (idx (fxand id 63)) (slen (codec/yshape-slen sh)))
+  ;; Self-tail-recursive inner on-shape block-map loop with unpacked pv/kv/s/n (zero sh/vecp/colon-byte checks per key).
+  ;; id packs idx(0..5)|depth(6..11)|mi(12..19)|slen(20..25)|cmask(26..49).
+  (def- fast-shape-map-loop ((cfg YFastCfg) (pv (vec str)) (kv (vec str)) (ls i64) (id i64) (anc (lex/PAnc AnchorEntry)) (ch KCache)
+                             (acc (list (pair str YVal))) (dp i64)) -> (values (list (pair str YVal)) i64 i64)
+    (let ((s (yfastcfg-src cfg)) (n (yfastcfg-n cfg)) (idx (fxand id 63)) (mi (fxand (fxshr id 12) 255)) (slen (fxand (fxshr id 20) 63)))
       (if (fx>= idx slen)
         (if (or (fx>= ls n) (codec/indent-lt-mi? s ls n mi 0))
           (values (codec/rev-small acc) ls dp)
           (bind (np nls) (codec/fast-skip-lines s ls n)
             (if (and (fx>= np 0) (or (fx>= np n) (fx< (fx- np nls) mi))) (values (codec/rev-small acc) nls dp) (values nil -1 0))))
-        (let ((pv (codec/yshape-pfx sh)) (kv (codec/yshape-ks sh)))
-          (if (and (vecp pv) (vecp kv))
-            (let ((pp (at pv idx)))
-              (if (stringp pp)
-                (let ((pl (len pp)))
-                  (if (and (fx> pl 0) (fx< (fx+ ls pl) n)
-                           (cond
-                             ((and (fx>= pl 8) (fx<= pl 16))
-                              (and (u64= (bytes-u64-at s ls) (bytes-u64-at pp 0))
-                                   (u64= (bytes-u64-at s (fx- (fx+ ls pl) 8)) (bytes-u64-at pp (fx- pl 8)))))
-                             ((and (fx> pl 16) (fx<= pl 24))
-                              (and (u64= (bytes-u64-at s ls) (bytes-u64-at pp 0))
-                                   (u64= (bytes-u64-at s (fx+ ls 8)) (bytes-u64-at pp 8))
-                                   (u64= (bytes-u64-at s (fx- (fx+ ls pl) 8)) (bytes-u64-at pp (fx- pl 8)))))
-                             (t (codec/slice-eq-fast? s ls (fx+ ls pl) pp pl))))
-                    (let* ((p1 (fx+ ls pl)) (b1 (byte s p1)) (kstr (at kv idx)) (kb (if (stringp kstr) (len kstr) 0)))
-                      (cond
-                        ((and (not (fx= b1 10)) (fx= (byte pp (fx- pl 1)) 58)) (values nil -1 0))
-                        ((or (and (not (fx= b1 10)) (fx<= b1 32)) (fx= b1 38)) (values nil -1 0))
-                        ((lex/fast-plain-str-byte? b1)
-                         (let ((q (codec/scan-pnl-swar s (fx+ p1 1) n)))
-                           (if (and (fx< q n) (fx= (byte s q) 10) (fx<= (fx+ kb (fx- q p1)) 1024))
-                             (fast-shape-map cfg sh (fx+ q 1) (fx+ id 1) anc ch (cons (cons kstr (fast-str-ro s p1 q ch)) acc)
-                               (fx+ dp (fxor 4097 (fxshl (fx+ kb (fx- q p1)) 24))))
-                             (bind (k te nx0 iv fv) (codec/scan-and-classify-plain s p1 n)
-                               (let ((v (cond ((fx< k 0) nil) ((fx= k 0) (fast-str-ro s p1 te ch)) (t (fast-num-ro cfg k iv fv ch))))
-                                     (vb (if (fx= k 0) (fx- te p1) 0)))
-                                 (if (or (null v) (fx< nx0 0) (fx> (fx+ kb vb) 1024))
-                                   (values nil -1 0)
-                                   (fast-shape-map cfg sh nx0 (fx+ id 1) anc ch (cons (cons kstr v) acc)
-                                     (fx+ dp (fxor 4097 (fxshl (fx+ kb vb) 24))))))))))
-                        ((or (and (fx>= b1 97) (fx<= b1 122))
-                             (and (not (fx= b1 10)) (not (fx= b1 91)) (not (fx= b1 123)) (not (fx= b1 42)) (not (fx= b1 35))))
-                         (cond
-                           ((and (fx>= b1 48) (fx<= b1 57) (fx< (fx+ p1 1) n) (fx= (byte s (fx+ p1 1)) 10) (fx<= kb 1024))
-                            (fast-shape-map cfg sh (fx+ p1 2) (fx+ id 1) anc ch (cons (cons kstr (at (kcache-tv ch) (fx+ 128 (fx- b1 48)))) acc)
-                              (fx+ dp (fxor 4097 (fxshl kb 24)))))
-                           ((and (fx= b1 116) (fx<= (fx+ p1 5) n) (fx= (bytes-u32-at s p1) 1702195828) (fx= (byte s (fx+ p1 4)) 10) (fx<= kb 1024))
-                            (fast-shape-map cfg sh (fx+ p1 5) (fx+ id 1) anc ch (cons (cons kstr (yfastcfg-ytrue cfg)) acc)
-                              (fx+ dp (fxor 4097 (fxshl kb 24)))))
-                           ((and (fx= b1 102) (fx<= (fx+ p1 6) n) (fx= (bytes-u32-at s p1) 1936482662) (fx= (bytes-u16-at s (fx+ p1 4)) 2661) (fx<= kb 1024))
-                            (fast-shape-map cfg sh (fx+ p1 6) (fx+ id 1) anc ch (cons (cons kstr (yfastcfg-yfalse cfg)) acc)
-                              (fx+ dp (fxor 4097 (fxshl kb 24)))))
-                           ((and (fx= b1 110) (fx<= (fx+ p1 5) n) (fx= (bytes-u32-at s p1) 1819047278) (fx= (byte s (fx+ p1 4)) 10) (fx<= kb 1024))
-                            (fast-shape-map cfg sh (fx+ p1 5) (fx+ id 1) anc ch (cons (cons kstr (yfastcfg-ynull cfg)) acc)
-                              (fx+ dp (fxor 4097 (fxshl kb 24)))))
-                           (t
-                            (bind (v vb nxt)
-                              (if (or (and (fx>= b1 97) (fx<= b1 122))
-                                      (and (not (fx= b1 34)) (not (fx= b1 39)) (not (fx= b1 124)) (not (fx= b1 62))))
-                                (bind (k te nx0 iv fv) (codec/scan-and-classify-plain s p1 n)
-                                  (cond ((fx< k 0) (values nil 0 -1))
-                                        ((fx= k 0) (values (fast-str-ro s p1 te ch) (fx- te p1) nx0))
-                                        (t (values (fast-num-ro cfg k iv fv ch) 0 nx0))))
-                                (bind (txt nx0) (codec/scan-fast-quoted-nl s p1 n b1 mi)
-                                  (if (fx< nx0 0) (values nil 0 -1) (values (YStr txt) (len txt) nx0))))
-                              (if (or (null v) (fx< nxt 0) (fx> (fx+ kb vb) 1024))
-                                (values nil -1 0)
-                                (fast-shape-map cfg sh nxt (fx+ id 1) anc ch (cons (cons kstr v) acc)
-                                  (fx+ dp (fxor 4097 (fxshl (fx+ kb vb) 24)))))))))
-                        ((and (fx= b1 91) (fx< (fxshr id 6) (yfastcfg-max-d cfg)))
-                         (bind (cv p2 rn1 en1 eb1) (fast-flow-seq cfg (fx+ p1 1) n 1 1 kb ch nil)
-                           (if (and (not (null cv)) (fx< p2 n) (fx= (byte s p2) 10) (fx<= rn1 20) (fx<= en1 40) (fx<= eb1 1024))
-                             (fast-shape-map cfg sh (fx+ p2 1) (fx+ id 1) anc ch (cons (cons kstr cv) acc)
-                               (fx+ dp (fxor rn1 (fxor (fxshl en1 12) (fxshl eb1 24)))))
-                             (values nil -1 0))))
-                        ((and (fx= b1 123) (fx< (fxshr id 6) (yfastcfg-max-d cfg)))
-                         (bind (cv p2 rn1 en1 eb1 _ch1) (fast-flow-map cfg (fx+ p1 1) n 1 1 kb ch nil 0)
-                           (if (and (not (null cv)) (fx< p2 n) (fx= (byte s p2) 10) (fx<= rn1 20) (fx<= en1 40) (fx<= eb1 1024))
-                             (fast-shape-map cfg sh (fx+ p2 1) (fx+ id 1) anc ch (cons (cons kstr cv) acc)
-                               (fx+ dp (fxor rn1 (fxor (fxshl en1 12) (fxshl eb1 24)))))
-                             (values nil -1 0))))
-                        ((fx= b1 42)
-                         (let ((ent (kcache-aent ch)) (man (at (kcache-sv ch) 128)) (st (fx+ p1 1)))
-                           (if (and (not (null ent)) (fx= (len (lex/panc-active anc)) 0) (stringp man)
-                                    (let ((ml (len man)))
-                                      (and (fx> ml 0) (fx< (fx+ st ml) n) (fx= (byte s (fx+ st ml)) 10)
-                                           (codec/slice-eq-fast? s st (fx+ st ml) man ml))))
-                             (let ((asz (anchorentry-size ent)) (ah (anchorentry-height ent)) (anb (fx+ kb (anchorentry-bytes ent))))
-                               (if (or (fx> asz 40) (fx> anb 1024) (fx> (fx+ (fxshr id 6) ah) (yfastcfg-max-d cfg)))
-                                 (values nil -1 0)
-                                 (fast-shape-map cfg sh (fx+ (fx+ st (len man)) 1) (fx+ id 1) anc ch (cons (cons kstr (anchorentry-val ent)) acc)
-                                   (fx+ dp (fxor 1 (fxor (fxshl asz 12) (fxshl anb 24)))))))
-                             (bind (cv cls rn1 en1 eb1 anc1 _ch1) (fast-bmap-value cfg mi (fxshr id 6) p1 kb 0 0 anc ch)
-                               (if (or (null cv) (not (eq anc1 anc)) (fx> rn1 20) (fx> en1 40) (fx> eb1 1024))
-                                 (values nil -1 0)
-                                 (fast-shape-map cfg sh cls (fx+ id 1) anc ch (cons (cons kstr cv) acc)
-                                   (fx+ dp (fxor rn1 (fxor (fxshl en1 12) (fxshl eb1 24))))))))))
-                        (t
-                         (bind (cv cls rn1 en1 eb1 anc1 _ch1) (fast-bmap-value cfg mi (fxshr id 6) p1 kb 0 0 anc ch)
-                           (if (or (null cv) (not (eq anc1 anc)) (fx> rn1 20) (fx> en1 40) (fx> eb1 1024))
-                             (values nil -1 0)
-                             (fast-shape-map cfg sh cls (fx+ id 1) anc ch (cons (cons kstr cv) acc)
+        (let ((pp (vec-ref pv idx)))
+          (if (stringp pp)
+            (let ((pl (string-length pp)))
+              (if (and (fx> pl 0) (fx< (fx+ ls pl) n)
+                       (cond
+                         ((and (fx>= pl 8) (fx<= pl 16))
+                          (and (u64= (bytes-u64-at s ls) (bytes-u64-at pp 0))
+                               (u64= (bytes-u64-at s (fx- (fx+ ls pl) 8)) (bytes-u64-at pp (fx- pl 8)))))
+                         ((and (fx> pl 16) (fx<= pl 24))
+                          (and (u64= (bytes-u64-at s ls) (bytes-u64-at pp 0))
+                               (u64= (bytes-u64-at s (fx+ ls 8)) (bytes-u64-at pp 8))
+                               (u64= (bytes-u64-at s (fx- (fx+ ls pl) 8)) (bytes-u64-at pp (fx- pl 8)))))
+                         (t (codec/slice-eq-fast? s ls (fx+ ls pl) pp pl))))
+                (let* ((p1 (fx+ ls pl)) (b1 (byte s p1)) (kstr (vec-ref kv idx)) (kb (if (stringp kstr) (string-length kstr) 0)))
+                  (cond
+                    ((and (not (fx= b1 10)) (not (fx= (fxand (fxshr id (fx+ 26 idx)) 1) 0))) (values nil -1 0))
+                    ((or (and (not (fx= b1 10)) (fx<= b1 32)) (fx= b1 38)) (values nil -1 0))
+                    ((lex/fast-plain-str-byte? b1)
+                     (let ((q (codec/scan-pnl-swar s (fx+ p1 1) n)))
+                       (if (and (fx< q n) (fx= (byte s q) 10) (fx<= (fx+ kb (fx- q p1)) 1024))
+                         (fast-shape-map-loop cfg pv kv (fx+ q 1) (fx+ id 1) anc ch (cons (cons kstr (fast-str-ro s p1 q ch)) acc)
+                           (fx+ dp (fxor 4097 (fxshl (fx+ kb (fx- q p1)) 24))))
+                         (bind (k te nx0 iv fv) (codec/scan-and-classify-plain s p1 n)
+                           (let ((v (cond ((fx< k 0) nil) ((fx= k 0) (fast-str-ro s p1 te ch)) (t (fast-num-ro cfg k iv fv ch))))
+                                 (vb (if (fx= k 0) (fx- te p1) 0)))
+                             (if (or (null v) (fx< nx0 0) (fx> (fx+ kb vb) 1024)) (values nil -1 0)
+                               (fast-shape-map-loop cfg pv kv nx0 (fx+ id 1) anc ch (cons (cons kstr v) acc)
+                                 (fx+ dp (fxor 4097 (fxshl (fx+ kb vb) 24))))))))))
+                    ((or (fx= b1 34) (fx= b1 39) (fx= b1 124) (fx= b1 62))
+                     (bind (txt nx0) (codec/scan-fast-quoted-nl s p1 n b1 mi)
+                       (let ((vb (string-length txt)))
+                         (if (or (fx< nx0 0) (fx> (fx+ kb vb) 1024)) (values nil -1 0)
+                           (fast-shape-map-loop cfg pv kv nx0 (fx+ id 1) anc ch (cons (cons kstr (YStr txt)) acc)
+                             (fx+ dp (fxor 4097 (fxshl (fx+ kb vb) 24))))))))
+                    ((and (fx>= b1 48) (fx<= b1 57))
+                     (cond
+                       ((and (fx< (fx+ p1 1) n) (fx= (byte s (fx+ p1 1)) 10))
+                        (fast-shape-map-loop cfg pv kv (fx+ p1 2) (fx+ id 1) anc ch (cons (cons kstr (vec-ref (kcache-tv ch) (fx+ 128 (fx- b1 48)))) acc)
+                          (fx+ dp (fxor 4097 (fxshl kb 24)))))
+                       ((and (fx< (fx+ p1 3) n) (fx= (byte s (fx+ p1 1)) 46)
+                             (let ((d1 (fx- (byte s (fx+ p1 2)) 48))) (and (fx>= d1 0) (fx<= d1 9))) (fx= (byte s (fx+ p1 3)) 10))
+                        (let ((fv (f64/ (f64 (fx+ (fx* (fx- b1 48) 10) (fx- (byte s (fx+ p1 2)) 48))) 10.0)))
+                          (fast-shape-map-loop cfg pv kv (fx+ p1 4) (fx+ id 1) anc ch (cons (cons kstr (YFloat fv)) acc) (fx+ dp (fxor 4097 (fxshl kb 24))))))
+                       ((and (fx< (fx+ p1 4) n) (fx= (byte s (fx+ p1 1)) 46)
+                             (let ((d1 (fx- (byte s (fx+ p1 2)) 48)) (d2 (fx- (byte s (fx+ p1 3)) 48)))
+                               (and (fx>= d1 0) (fx<= d1 9) (fx>= d2 0) (fx<= d2 9))) (fx= (byte s (fx+ p1 4)) 10))
+                        (let ((fv (f64/ (f64 (fx+ (fx* (fx+ (fx* (fx- b1 48) 10) (fx- (byte s (fx+ p1 2)) 48)) 10) (fx- (byte s (fx+ p1 3)) 48))) 100.0)))
+                          (fast-shape-map-loop cfg pv kv (fx+ p1 5) (fx+ id 1) anc ch (cons (cons kstr (YFloat fv)) acc) (fx+ dp (fxor 4097 (fxshl kb 24))))))
+                       (t (bind (k te nx0 iv fv) (codec/scan-and-classify-plain s p1 n)
+                            (let ((v (cond ((fx< k 0) nil) ((fx= k 0) (fast-str-ro s p1 te ch)) (t (fast-num-ro cfg k iv fv ch))))
+                                  (vb (if (fx= k 0) (fx- te p1) 0)))
+                              (if (or (null v) (fx< nx0 0) (fx> (fx+ kb vb) 1024)) (values nil -1 0)
+                                (fast-shape-map-loop cfg pv kv nx0 (fx+ id 1) anc ch (cons (cons kstr v) acc)
+                                  (fx+ dp (fxor 4097 (fxshl (fx+ kb vb) 24))))))))))
+                    ((and (fx= b1 116) (fx<= (fx+ p1 5) n) (fx= (bytes-u32-at s p1) 1702195828) (fx= (byte s (fx+ p1 4)) 10))
+                     (fast-shape-map-loop cfg pv kv (fx+ p1 5) (fx+ id 1) anc ch (cons (cons kstr (yfastcfg-ytrue cfg)) acc) (fx+ dp (fxor 4097 (fxshl kb 24)))))
+                    ((and (fx= b1 102) (fx<= (fx+ p1 6) n) (fx= (bytes-u32-at s p1) 1936482662) (fx= (bytes-u16-at s (fx+ p1 4)) 2661))
+                     (fast-shape-map-loop cfg pv kv (fx+ p1 6) (fx+ id 1) anc ch (cons (cons kstr (yfastcfg-yfalse cfg)) acc) (fx+ dp (fxor 4097 (fxshl kb 24)))))
+                    ((and (fx= b1 110) (fx<= (fx+ p1 5) n) (fx= (bytes-u32-at s p1) 1819047278) (fx= (byte s (fx+ p1 4)) 10))
+                     (fast-shape-map-loop cfg pv kv (fx+ p1 5) (fx+ id 1) anc ch (cons (cons kstr (yfastcfg-ynull cfg)) acc) (fx+ dp (fxor 4097 (fxshl kb 24)))))
+                    ((and (fx= b1 91) (fx< (fxand (fxshr id 6) 63) (yfastcfg-max-d cfg)))
+                     (bind (cv p2 rn1 en1 eb1) (fast-flow-seq cfg (fx+ p1 1) n 1 1 kb ch nil)
+                       (if (and (not (null cv)) (fx< p2 n) (fx= (byte s p2) 10) (fx<= rn1 20) (fx<= en1 40) (fx<= eb1 1024))
+                         (fast-shape-map-loop cfg pv kv (fx+ p2 1) (fx+ id 1) anc ch (cons (cons kstr cv) acc) (fx+ dp (fxor rn1 (fxor (fxshl en1 12) (fxshl eb1 24)))))
+                         (values nil -1 0))))
+                    ((and (fx= b1 123) (fx< (fxand (fxshr id 6) 63) (yfastcfg-max-d cfg)))
+                     (bind (cv p2 rn1 en1 eb1 _ch1) (fast-flow-map cfg (fx+ p1 1) n 1 1 kb ch nil 0)
+                       (if (and (not (null cv)) (fx< p2 n) (fx= (byte s p2) 10) (fx<= rn1 20) (fx<= en1 40) (fx<= eb1 1024))
+                         (fast-shape-map-loop cfg pv kv (fx+ p2 1) (fx+ id 1) anc ch (cons (cons kstr cv) acc) (fx+ dp (fxor rn1 (fxor (fxshl en1 12) (fxshl eb1 24)))))
+                         (values nil -1 0))))
+                    ((fx= b1 42)
+                     (let* ((ent (kcache-aent ch)) (man (vec-ref (kcache-sv ch) 128)) (st (fx+ p1 1)))
+                       (if (and (not (null ent)) (stringp man) (fx= (len (lex/panc-active anc)) 0)
+                                (let ((ml (string-length man)))
+                                  (and (fx> ml 0) (fx< (fx+ st ml) n) (fx= (byte s (fx+ st ml)) 10) (codec/slice-eq-fast? s st (fx+ st ml) man ml))))
+                         (let ((asz (anchorentry-size ent)) (ah (anchorentry-height ent)) (anb (fx+ kb (anchorentry-bytes ent))))
+                           (if (or (fx> asz 40) (fx> anb 1024) (fx> (fx+ (fxand (fxshr id 6) 63) ah) (yfastcfg-max-d cfg))) (values nil -1 0)
+                             (fast-shape-map-loop cfg pv kv (fx+ (fx+ st (string-length man)) 1) (fx+ id 1) anc ch (cons (cons kstr (anchorentry-val ent)) acc)
+                               (fx+ dp (fxor 1 (fxor (fxshl asz 12) (fxshl anb 24)))))))
+                         (bind (cv cls rn1 en1 eb1 anc1 _ch1) (fast-bmap-value cfg mi (fxand (fxshr id 6) 63) p1 kb 0 0 anc ch)
+                           (if (or (null cv) (not (eq anc1 anc)) (fx> rn1 20) (fx> en1 40) (fx> eb1 1024)) (values nil -1 0)
+                             (fast-shape-map-loop cfg pv kv cls (fx+ id 1) anc ch (cons (cons kstr cv) acc)
                                (fx+ dp (fxor rn1 (fxor (fxshl en1 12) (fxshl eb1 24))))))))))
-                    (values nil -1 0)))
+                    ((and (not (fx= b1 10)) (not (fx= b1 35)))
+                     (bind (k te nx0 iv fv) (codec/scan-and-classify-plain s p1 n)
+                       (let ((v (cond ((fx< k 0) nil) ((fx= k 0) (fast-str-ro s p1 te ch)) (t (fast-num-ro cfg k iv fv ch))))
+                             (vb (if (fx= k 0) (fx- te p1) 0)))
+                         (if (or (null v) (fx< nx0 0) (fx> (fx+ kb vb) 1024)) (values nil -1 0)
+                           (fast-shape-map-loop cfg pv kv nx0 (fx+ id 1) anc ch (cons (cons kstr v) acc)
+                             (fx+ dp (fxor 4097 (fxshl (fx+ kb vb) 24))))))))
+                    (t (bind (cv cls rn1 en1 eb1 anc1 _ch1) (fast-bmap-value cfg mi (fxand (fxshr id 6) 63) p1 kb 0 0 anc ch)
+                         (if (or (null cv) (not (eq anc1 anc)) (fx> rn1 20) (fx> en1 40) (fx> eb1 1024)) (values nil -1 0)
+                           (fast-shape-map-loop cfg pv kv cls (fx+ id 1) anc ch (cons (cons kstr cv) acc)
+                             (fx+ dp (fxor rn1 (fxor (fxshl en1 12) (fxshl eb1 24))))))))))
                 (values nil -1 0)))
             (values nil -1 0))))))
-
+  ;; Entry wrapper unpacking YShape fields once before calling fast-shape-map-loop (preserves fast-shape-map symbol).
+  (def- fast-shape-map ((cfg YFastCfg) (sh codec/YShape) (ls i64) (id i64) (anc (lex/PAnc AnchorEntry)) (ch KCache)
+                        (acc (list (pair str YVal))) (dp i64)) -> (values (list (pair str YVal)) i64 i64)
+    (let ((mi (codec/yshape-mi sh)) (slen (codec/yshape-slen sh)) (pv (codec/yshape-pfx sh)) (kv (codec/yshape-ks sh)))
+      (if (and (fx>= mi 0) (fx<= mi 255) (fx<= slen 24))
+        (fast-shape-map-loop cfg pv kv ls
+          (fxor id (fxor (fxshl mi 12) (fxor (fxshl slen 20) (fxshl (codec/yshape-cmask sh) 26))))
+          anc ch acc dp)
+        (values nil -1 0))))
   ;; Leaf cache-hit probe for 16-slot sequence-item replay: returns slot 0..15 iff exact bytes, promoted entry, and post-item boundary match, else -1.
   (def- seq-cache-hit ((cfg YFastCfg) (sh codec/YShape) (ls i64) (ch KCache)) -> i64
-    (let ((s (yfastcfg-src cfg)) (n (yfastcfg-n cfg)) (sv (kcache-sv ch)) (tv (kcache-tv ch)) (pp0 (at (codec/yshape-pfx sh) 0)))
-      (if (and (vecp sv) (vecp tv) (stringp pp0) (let ((pl (string-length pp0))) (and (fx<= (fx+ ls pl) n) (if (and (fx>= pl 8) (fx<= pl 16)) (and (u64= (bytes-u64-at s ls) (bytes-u64-at pp0 0)) (u64= (bytes-u64-at s (fx- (fx+ ls pl) 8)) (bytes-u64-at pp0 (fx- pl 8)))) (string-eq-at s ls pp0)))))
-        (let* ((b0 (codec/yblk-hash16 s ls n)) (cs (at sv (fx+ 129 b0))) (cl (if (stringp cs) (string-length cs) 0)) (nx0 (fx+ ls cl)))
-          (if (and (fx> cl 0) (fx<= nx0 n) (not (eq (at tv (fx+ 160 b0)) (yfastcfg-ynull cfg))) (string-eq-at s ls cs) (or (fx>= nx0 n) (codec/indent-lt-mi? s nx0 n (fx- (codec/yshape-mi sh) 1) 0))) b0 -1))
+    (let ((s (yfastcfg-src cfg)) (n (yfastcfg-n cfg)) (sv (kcache-sv ch)) (tv (kcache-tv ch)) (pp0 (vec-ref (codec/yshape-pfx sh) 0)))
+      (if (and (stringp pp0) (let ((pl (string-length pp0))) (and (fx<= (fx+ ls pl) n) (if (and (fx>= pl 8) (fx<= pl 16)) (and (u64= (bytes-u64-at s ls) (bytes-u64-at pp0 0)) (u64= (bytes-u64-at s (fx- (fx+ ls pl) 8)) (bytes-u64-at pp0 (fx- pl 8)))) (string-eq-at s ls pp0)))))
+        (let* ((b0 (codec/yblk-hash16 s ls n)) (cs (vec-ref sv (fx+ 129 b0))) (cl (if (stringp cs) (string-length cs) 0)) (nx0 (fx+ ls cl)))
+          (if (and (fx> cl 0) (fx<= nx0 n) (not (eq (vec-ref tv (fx+ 160 b0)) (yfastcfg-ynull cfg))) (string-eq-at s ls cs) (or (fx>= nx0 n) (codec/indent-lt-mi? s nx0 n (fx- (codec/yshape-mi sh) 1) 0))) b0 -1))
         -1)))
 
   ;; Warmup-only 2-hit sequence-item cache updater (sv[129..144] slices, sv[145] state: ""=warming, len 1=no-repeat, len>1=proven; tv[144..175] vals/dp).
@@ -1081,10 +1080,10 @@
                                     (if (or (null mv) (fx< depth 2)) ch1
                                       (match mv
                                         ((YMap kvs2)
-                                         (bind (pv kv sl) (codec/extract-shape-pfx s nls mls nc -1 (codec/map-keys-fwd kvs2 nil))
+                                         (bind (pv kv sl cm) (codec/extract-shape-pfx s nls mls nc -1 (codec/map-keys-fwd kvs2 nil))
                                            (if (fx> sl 0)
                                              (make-kcache (kcache-kc ch1) (kcache-sv ch1) (kcache-tv ch1) (kcache-aent ch1)
-                                                          (put (kcache-sh ch1) 2 (codec/make-yshape nc sl pv kv)))
+                                                          (put (kcache-sh ch1) 2 (codec/make-yshape nc sl pv kv cm)))
                                              ch1)))
                                         (_ ch1)))))))))))))))
         ((or (fx= b1 34) (fx= b1 39) (fx= b1 124) (fx= b1 62))
@@ -1225,8 +1224,8 @@
                                               (sh4 (if (and (fx>= cnt 0) (fx= mi (fx+ seq-indent 2)) (null (at sh3 slot)))
                                                      (match mv
                                                        ((YMap kvs)
-                                                        (bind (pv kv sl) (codec/extract-shape-pfx s ls0 mls mi seq-indent (codec/map-keys-fwd kvs nil))
-                                                          (if (fx> sl 0) (put sh3 slot (codec/make-yshape mi sl pv kv)) sh3)))
+                                                        (bind (pv kv sl cm) (codec/extract-shape-pfx s ls0 mls mi seq-indent (codec/map-keys-fwd kvs nil))
+                                                          (if (fx> sl 0) (put sh3 slot (codec/make-yshape mi sl pv kv cm)) sh3)))
                                                        (_ sh3))
                                                      sh3))
                                               (ch3b (if (eq sh4 sh3) ch3 (make-kcache (kcache-kc ch3) (kcache-sv ch3) (kcache-tv ch3) (kcache-aent ch3) sh4)))
