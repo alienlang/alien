@@ -54,8 +54,7 @@
     (lw/alndb-wasm-commit snap buf))
 
   ;; Consume the staged writes without changing the committed snapshot.
-  (def alndb-wasm-rollback ((snap st/DbSnap) (buf !i64-vec)) -> st/DbSnap
-    (lw/alndb-wasm-rollback snap buf))
+  (def alndb-wasm-rollback ((snap st/DbSnap) (buf !i64-vec)) -> st/DbSnap (lw/alndb-wasm-rollback snap buf))
 
   ;; Autocommit a single upsert, replacing an existing PK unlike an insert-only transaction.
   (def alndb-wasm-put ((snap st/DbSnap) (pk i64) (bal i64) (code i64)) -> (res/Result st/DbSnap dbt/DbErr)
@@ -84,8 +83,7 @@
   (def alndb-wasm-idx-batch ((n-rows i64) (n-lookups i64)) -> i64 (lw/alndb-wasm-idx-batch n-rows n-lookups))
 
   ;; Last of reps filtered ColSegment SUM(balance >= thresh) scans (-1 on invalid args).
-  (def alndb-wasm-sum-ge ((n-rows i64) (thresh i64) (reps i64)) -> i64
-    (lw/alndb-wasm-sum-ge n-rows thresh reps))
+  (def alndb-wasm-sum-ge ((n-rows i64) (thresh i64) (reps i64)) -> i64 (lw/alndb-wasm-sum-ge n-rows thresh reps))
 
   ;; Verified incremental reactive sum after n_ticks balance updates (-1 on invalid args or mismatch).
   (def alndb-wasm-reactive-bench ((n-rows i64) (n-ticks i64) (thresh i64)) -> i64
@@ -96,8 +94,7 @@
   ;; ---------------------------------------------------------------------------
 
   ;; Deterministic 30-bit LCG step for reproducible synthetic vector corpora.
-  (def- lcg-next ((st i64)) -> i64
-    (fxand (fx+ (fx* st 1103515245) 12345) 1073741823))
+  (def- lcg-next ((st i64)) -> i64 (fxand (fx+ (fx* st 1103515245) 12345) 1073741823))
 
   ;; Fill one dim-dimensional f32-vec with LCG values in [-1.0, 1.0].
   (def- gen-f32-lanes ((v !f32-vec) (i i64) (dim i64) (st i64)) -> (pair f32-vec i64)
@@ -116,9 +113,7 @@
 
   ;; Build an identity i64-vec [0, 1, ..., n-1] for flat-vec-build exact ground truth.
   (def- iota-i64-loop ((v !i64-vec) (i i64) (n i64)) -> i64-vec
-    (if (fx>= i n)
-      v
-      (iota-i64-loop (i64-vec-set v i i) (fx+ i 1) n)))
+    (if (fx>= i n) v (iota-i64-loop (i64-vec-set v i i) (fx+ i 1) n)))
 
   ;; Run nq HNSW queries and sum the top-1 neighbor IDs as a deterministic checksum.
   (def- hnsw-query-loop ((idx vec/HnswIndex) (qs (vec f32-vec)) (i i64) (nq i64) (k i64) (acc i64)) -> i64
@@ -143,10 +138,7 @@
 
   ;; True when target ID appears in a (id . dist) result list.
   (def- id-in-hits-p ((id i64) (hits (list (pair i64 f64)))) -> bool
-    (cond
-      ((null hits) nil)
-      ((fx= (car (car hits)) id) t)
-      (t (id-in-hits-p id (cdr hits)))))
+    (cond ((null hits) nil) ((fx= (car (car hits)) id) t) (t (id-in-hits-p id (cdr hits)))))
 
   ;; Count how many IDs in approx appear in exact ground-truth results.
   (def- count-overlap ((approx (list (pair i64 f64))) (exact (list (pair i64 f64))) (acc i64)) -> i64
@@ -208,9 +200,7 @@
 
   ;; Populate a vector of n deterministic documents for fts-build.
   (def- gen-fts-docs-loop ((out (!vec str)) (vocab (vec str)) (i i64) (n i64)) -> (vec str)
-    (if (fx>= i n)
-      out
-      (gen-fts-docs-loop (vec-set out i (make-fts-doc i vocab)) vocab (fx+ i 1) n)))
+    (if (fx>= i n) out (gen-fts-docs-loop (vec-set out i (make-fts-doc i vocab)) vocab (fx+ i 1) n)))
 
   ;; Sum doc IDs returned across nq BM25 queries over an FtsIndex.
   (def- fts-query-loop ((idx fts/FtsIndex) (vocab (vec str)) (i i64) (nq i64) (k i64) (acc i64)) -> i64

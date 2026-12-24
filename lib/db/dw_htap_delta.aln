@@ -10,28 +10,13 @@
 
 (module db.dw_htap_delta
   (export
-    HtapDeltaSession make-htapdeltasession htapdeltasession-p
-    htapdeltasession-snap htapdeltasession-table-id htapdeltasession-source-schema
-    htapdeltasession-dw-schema htapdeltasession-pk-col-idx htapdeltasession-delta-table
-    htapdeltasession-str-dict
-    HtapWalResult make-htapwalresult htapwalresult-p
-    htapwalresult-session htapwalresult-last-valid-off htapwalresult-truncated-bytes
-    htapwalresult-needs-rollover
-    htap-delta-open
-    htap-delta-open-opts
-    htap-delta-watermark
-    htap-delta-tx-id
-    htap-delta-snap
-    htap-delta-table
-    htap-delta-stripe-count
-    htap-delta-total-rows
-    htap-delta-apply-batch
-    htap-delta-apply-wal
-    htap-delta-compact
-    htap-delta-query-snapshot
-    htap-delta-query-aql
-    htap-delta-query-plan
-    htap-delta-query-exact
+    HtapDeltaSession make-htapdeltasession htapdeltasession-p htapdeltasession-snap htapdeltasession-table-id
+    htapdeltasession-source-schema htapdeltasession-dw-schema htapdeltasession-pk-col-idx
+    htapdeltasession-delta-table htapdeltasession-str-dict HtapWalResult make-htapwalresult htapwalresult-p
+    htapwalresult-session htapwalresult-last-valid-off htapwalresult-truncated-bytes htapwalresult-needs-rollover
+    htap-delta-open htap-delta-open-opts htap-delta-watermark htap-delta-tx-id htap-delta-snap htap-delta-table
+    htap-delta-stripe-count htap-delta-total-rows htap-delta-apply-batch htap-delta-apply-wal htap-delta-compact
+    htap-delta-query-snapshot htap-delta-query-aql htap-delta-query-plan htap-delta-query-exact
     htap-delta-rebuild-baseline)
 
   (import result :as r)
@@ -48,24 +33,14 @@
 
   ;; Live HTAP session binding an AlienDB OLTP snapshot to an AlienDW DwDeltaTable at exact LSN parity.
   (struct HtapDeltaSession
-    (snap st/DbSnap)
-    (table-id i64)
-    (source-schema dt/TableSchema)
-    (dw-schema s/DwSchema)
-    (pk-col-idx i64)
-    (delta-table hd/DwDeltaTable)
-    (str-dict bool))
+    (snap st/DbSnap) (table-id i64) (source-schema dt/TableSchema) (dw-schema s/DwSchema) (pk-col-idx i64)
+    (delta-table hd/DwDeltaTable) (str-dict bool))
 
   ;; Result of replaying raw ADBW WAL bytes into an HtapDeltaSession with torn-tail metadata.
   (struct HtapWalResult
-    (session HtapDeltaSession)
-    (last-valid-off i64)
-    (truncated-bytes i64)
-    (needs-rollover bool))
+    (session HtapDeltaSession) (last-valid-off i64) (truncated-bytes i64) (needs-rollover bool))
 
-  ;; ---------------------------------------------------------------------------
-  ;; 1. Schema Mapping & Row Validation
-  ;; ---------------------------------------------------------------------------
+  ;; == 1. Schema Mapping & Row Validation ==
 
   ;; Map an AlienDB column type symbol to an AlienDW DwType, optionally dictionary-encoding strings.
   (def- map-col-type ((sym-ty sym) (use-str-dict bool)) -> (r/Result s/DwType s/DwErr)
@@ -132,28 +107,22 @@
         (cond
           ((not (dbval-matches-col-p (pvec-ref cols i) v)) nil)
           ((fx= i pk-idx)
-           (match v
-             ((dt/DbInt x) (if (fx= x pk) (validate-row-cols cols vs pk pk-idx (fx+ i 1) nc) nil))
-             (_ nil)))
+           (match v ((dt/DbInt x) (if (fx= x pk) (validate-row-cols cols vs pk pk-idx (fx+ i 1) nc) nil)) (_ nil)))
           (t (validate-row-cols cols vs pk pk-idx (fx+ i 1) nc))))))
 
   ;; Validate a list of DbRows against DwSchema before columnar packing.
   (def- validate-rows ((sc s/DwSchema) (pk-idx i64) (rows (list dt/DbRow))) -> (r/Result bool s/DwErr)
     (if (null rows)
       (r/Ok t)
-      (let* ((row (car rows)) (vs (dt/dbrow-vals row))
-             (cols (s/dwschema-cols sc)) (nc (pvec-len cols)))
+      (let* ((row (car rows)) (vs (dt/dbrow-vals row)) (cols (s/dwschema-cols sc)) (nc (pvec-len cols)))
         (if (and (fx= (len vs) nc) (validate-row-cols cols vs (dt/dbrow-pk row) pk-idx 0 nc))
           (validate-rows sc pk-idx (cdr rows))
           (r/Err (s/DwErrTypeError "htap_delta: row does not match schema or integer PK"))))))
 
-  ;; ---------------------------------------------------------------------------
-  ;; 2. Direct Columnar Packing (DbRow -> DwStripe with DwStrDict Support)
-  ;; ---------------------------------------------------------------------------
+  ;; == 2. Direct Columnar Packing (DbRow -> DwStripe with DwStrDict Support) ==
 
   ;; True when a DbVal is DbNull.
-  (def- dbval-null-p ((v dt/DbVal)) -> bool
-    (match v (dt/DbNull t) (_ nil)))
+  (def- dbval-null-p ((v dt/DbVal)) -> bool (match v (dt/DbNull t) (_ nil)))
 
   ;; True when any row in rows[0..n) has DbNull at column c.
   (def- rows-col-has-null-p ((rows (list dt/DbRow)) (c i64) (rem i64)) -> bool
@@ -180,8 +149,7 @@
   (def- pack-col-f64-loop ((rows (list dt/DbRow)) (c i64) (rem i64) (acc (list f64))) -> (list f64)
     (if (or (null rows) (fx<= rem 0))
       (reverse acc)
-      (let ((v (match (at (dt/dbrow-vals (car rows)) c)
-                 ((dt/DbReal r) r) ((dt/DbInt x) (f64 x)) (_ 0.0))))
+      (let ((v (match (at (dt/dbrow-vals (car rows)) c) ((dt/DbReal r) r) ((dt/DbInt x) (f64 x)) (_ 0.0))))
         (pack-col-f64-loop (cdr rows) c (fx- rem 1) (cons v acc)))))
 
   ;; @opt-hot Pack column c of n DbRows into a u8-vec boolean column.
@@ -195,8 +163,7 @@
   (def- pack-col-strs-loop ((rows (list dt/DbRow)) (c i64) (rem i64) (acc (pvec str))) -> (pvec str)
     (if (or (null rows) (fx<= rem 0))
       acc
-      (let ((v (match (at (dt/dbrow-vals (car rows)) c)
-                 ((dt/DbText st) st) ((dt/DbBytes bs) bs) (_ ""))))
+      (let ((v (match (at (dt/dbrow-vals (car rows)) c) ((dt/DbText st) st) ((dt/DbBytes bs) bs) (_ ""))))
         (pack-col-strs-loop (cdr rows) c (fx- rem 1) (pvec-push acc v)))))
 
   ;; Build a bijective stripe-level string dictionary across all rows in a stripe for column c.
@@ -234,16 +201,14 @@
       ((not (c/dw-valid-get bm i))
        (pack-col-str-dict-loop (cdr rows) c (fx+ i 1) n bm dict seen (i32-vec-set codes i 0)))
       (t
-       (let* ((st (match (at (dt/dbrow-vals (car rows)) c)
-                    ((dt/DbText s0) s0) ((dt/DbBytes s0) s0) (_ "")))
+       (let* ((st (match (at (dt/dbrow-vals (car rows)) c) ((dt/DbText s0) s0) ((dt/DbBytes s0) s0) (_ "")))
               (cid (get-or seen st 0)))
          (pack-col-str-dict-loop (cdr rows) c (fx+ i 1) n bm dict seen (i32-vec-set codes i cid))))))
 
   ;; Pack one DwColChunk of n rows for column c directly from DbRow list.
   (def- pack-one-col ((cd s/DwColDef) (sdict (? (pair (pvec str) (map str i64))))
                       (rows (list dt/DbRow)) (c i64) (n i64)) -> c/DwColChunk
-    (let* ((ty (s/dwcoldef-type cd))
-           (has-null (and (s/dwcoldef-nullable cd) (rows-col-has-null-p rows c n)))
+    (let* ((ty (s/dwcoldef-type cd)) (has-null (and (s/dwcoldef-nullable cd) (rows-col-has-null-p rows c n)))
            (bm (if has-null (rows-col-bitmap-loop rows c 0 n (i64-vec-make (c/dw-valid-words n) 0)) nil)))
       (match ty
         (s/DwI64 (c/ChunkI64 (pack-col-i64-loop rows c 0 n (i64-vec-make n 0)) bm))
@@ -292,9 +257,7 @@
              (st (c/dw-stripe-from-chunks (i64-vec-make 0 0) sc chs 0)))
         (pack-stripes-loop sc (list-drop rows sn) (fx- rem sn) stripe-cap (pvec-push acc st)))))
 
-  ;; ---------------------------------------------------------------------------
-  ;; 3. Session Open & Accessors
-  ;; ---------------------------------------------------------------------------
+  ;; == 3. Session Open & Accessors ==
 
   ;; Open a live HtapDeltaSession over DbSnap and TableSchema with configurable DwStrDict encoding.
   (def htap-delta-open-opts ((snap st/DbSnap) (schema dt/TableSchema) (compact-thresh i64)
@@ -308,9 +271,7 @@
            (match (map-table-schema schema use-str-dict)
              ((r/Err e) (r/Err e))
              ((r/Ok pr)
-              (let* ((dwsc (car pr)) (pk-idx (cdr pr))
-                     (rows (st/db-snap-all-rows snap tid))
-                     (nrows (len rows)))
+              (let* ((dwsc (car pr)) (pk-idx (cdr pr)) (rows (st/db-snap-all-rows snap tid)) (nrows (len rows)))
                 (match (validate-rows dwsc pk-idx rows)
                   ((r/Err e) (r/Err e))
                   ((r/Ok _)
@@ -329,16 +290,13 @@
     (hd/dwdeltatable-watermark-lsn (htapdeltasession-delta-table s)))
 
   ;; Return the last committed OLTP transaction ID tracked by the session.
-  (def htap-delta-tx-id ((s HtapDeltaSession)) -> i64
-    (st/dbsnap-tx-id (htapdeltasession-snap s)))
+  (def htap-delta-tx-id ((s HtapDeltaSession)) -> i64 (st/dbsnap-tx-id (htapdeltasession-snap s)))
 
   ;; Return the live immutable OLTP DbSnap pinned at the session's watermark.
-  (def htap-delta-snap ((s HtapDeltaSession)) -> st/DbSnap
-    (htapdeltasession-snap s))
+  (def htap-delta-snap ((s HtapDeltaSession)) -> st/DbSnap (htapdeltasession-snap s))
 
   ;; Return the underlying dw.htap_delta/DwDeltaTable.
-  (def htap-delta-table ((s HtapDeltaSession)) -> hd/DwDeltaTable
-    (htapdeltasession-delta-table s))
+  (def htap-delta-table ((s HtapDeltaSession)) -> hd/DwDeltaTable (htapdeltasession-delta-table s))
 
   ;; Return the number of currently uncompacted delta stripes in DwDeltaTable.
   (def htap-delta-stripe-count ((s HtapDeltaSession)) -> i64
@@ -348,9 +306,7 @@
   (def htap-delta-total-rows ((s HtapDeltaSession)) -> i64
     (hd/dwdeltatable-total-rows (htapdeltasession-delta-table s)))
 
-  ;; ---------------------------------------------------------------------------
-  ;; 4. Zone-Map-Pruned PK Suppression & DwDeltaTable Ingestion
-  ;; ---------------------------------------------------------------------------
+  ;; == 4. Zone-Map-Pruned PK Suppression & DwDeltaTable Ingestion ==
 
   ;; Build identity projection [0..nc) for dw-materialize-chunk.
   (def- identity-proj ((i i64) (nc i64) (acc (pvec i64))) -> (pvec i64)
@@ -372,12 +328,10 @@
       -> (pair (pvec c/DwChunk) i64)
     (if (fx>= ci nc)
       (cons acc dropped)
-      (let* ((ch (pvec-ref chs ci)) (nrows (c/dwchunk-rows ch))
-             (pk-col (pvec-ref (c/dwchunk-cols ch) pk-idx)))
+      (let* ((ch (pvec-ref chs ci)) (nrows (c/dwchunk-rows ch)) (pk-col (pvec-ref (c/dwchunk-cols ch) pk-idx)))
         (match pk-col
           ((c/ChunkI64 pkv _)
-           (let* ((sel (filter-pk-sel pkv sup 0 nrows (i32-vec-make nrows 0) 0))
-                  (slen (c/dwselvec-len sel))
+           (let* ((sel (filter-pk-sel pkv sup 0 nrows (i32-vec-make nrows 0) 0)) (slen (c/dwselvec-len sel))
                   (d1 (fx+ dropped (fx- nrows slen))))
              (cond
                ((fx= slen 0) (filter-stripe-chunks chs pk-idx proj sup (fx+ ci 1) nc acc d1))
@@ -389,10 +343,7 @@
 
   ;; True when an IntZone overlaps [mn, mx] without boxing DwValI64 boundaries.
   (def- int-zone-overlaps-p ((zm c/DwZoneMap) (mn i64) (mx i64)) -> bool
-    (match zm
-      ((c/IntZone zmin zmax nn _ _)
-       (and (fx> nn 0) (fx<= zmin mx) (fx>= zmax mn)))
-      (_ t)))
+    (match zm ((c/IntZone zmin zmax nn _ _) (and (fx> nn 0) (fx<= zmin mx) (fx>= zmax mn))) (_ t)))
 
   ;; Sum total row count across chunks [ci..nc).
   (def- sum-filtered-rows ((chs (pvec c/DwChunk)) (ci i64) (nc i64) (acc i64)) -> i64
@@ -468,8 +419,7 @@
                           (ci i64) (ncols i64) (acc (pvec c/DwColChunk))) -> (pvec c/DwColChunk)
     (if (fx>= ci ncols)
       acc
-      (let* ((col (pvec-ref cols ci))
-             (rmp (pvec-ref remaps ci))
+      (let* ((col (pvec-ref cols ci)) (rmp (pvec-ref remaps ci))
              (col2 (if (null rmp)
                      col
                      (match col
@@ -497,16 +447,13 @@
     (if (fx<= skip 0)
       (cons ci off)
       (let ((rem-ch (fx- (c/dwchunk-rows (pvec-ref fchs ci)) off)))
-        (if (fx< skip rem-ch)
-          (cons ci (fx+ off skip))
-          (advance-cursor fchs (fx+ ci 1) 0 (fx- skip rem-ch))))))
+        (if (fx< skip rem-ch) (cons ci (fx+ off skip)) (advance-cursor fchs (fx+ ci 1) 0 (fx- skip rem-ch))))))
 
   ;; True when any chunk slice covering [ci:off .. +rem) has a non-nil validity bitmap on column col-idx.
   (def- range-has-valid-p ((fchs (pvec c/DwChunk)) (col-idx i64) (ci i64) (off i64) (rem i64)) -> bool
     (if (fx<= rem 0)
       nil
-      (let* ((ch (pvec-ref fchs ci))
-             (col (pvec-ref (c/dwchunk-cols ch) col-idx)))
+      (let* ((ch (pvec-ref fchs ci)) (col (pvec-ref (c/dwchunk-cols ch) col-idx)))
         (if (not (null (c/dw-col-valid col)))
           t
           (range-has-valid-p fchs col-idx (fx+ ci 1) 0 (fx- rem (fx- (c/dwchunk-rows ch) off)))))))
@@ -517,18 +464,14 @@
 
   ;; @opt-hot Copy validity bits from bm[s..s+(end-d)) into affine bitmap out[d..end).
   (def- copy-valid-slice ((bm i64-vec) (s i64) (d i64) (end i64) (out !i64-vec)) -> !i64-vec
-    (if (fx>= d end)
-      out
-      (copy-valid-slice bm (fx+ s 1) (fx+ d 1) end (c/dw-valid-set out d (c/dw-valid-get bm s)))))
+    (if (fx>= d end) out (copy-valid-slice bm (fx+ s 1) (fx+ d 1) end (c/dw-valid-set out d (c/dw-valid-get bm s)))))
 
   ;; Re-chunk validity bits for column col-idx covering rem rows starting at (ci, off).
   (def- rechunk-valid-loop ((fchs (pvec c/DwChunk)) (col-idx i64) (ci i64) (off i64)
                             (d i64) (rem i64) (out !i64-vec)) -> i64-vec
     (if (fx<= rem 0)
       out
-      (let* ((ch (pvec-ref fchs ci))
-             (avail (fx- (c/dwchunk-rows ch) off))
-             (take (if (fx< rem avail) rem avail))
+      (let* ((ch (pvec-ref fchs ci)) (avail (fx- (c/dwchunk-rows ch) off)) (take (if (fx< rem avail) rem avail))
              (bm (c/dw-col-valid (pvec-ref (c/dwchunk-cols ch) col-idx)))
              ((out1 !i64-vec) (if (null bm)
                                 (fill-valid-true out d (fx+ d take))
@@ -537,18 +480,14 @@
 
   ;; Copy i64 lanes from src[s..s+(end-d)) into affine out[d..end).
   (def- copy-i64-slice ((src i64-vec) (s i64) (d i64) (end i64) (out !i64-vec)) -> !i64-vec
-    (if (fx>= d end)
-      out
-      (copy-i64-slice src (fx+ s 1) (fx+ d 1) end (i64-vec-set out d (i64-vec-ref src s)))))
+    (if (fx>= d end) out (copy-i64-slice src (fx+ s 1) (fx+ d 1) end (i64-vec-set out d (i64-vec-ref src s)))))
 
   ;; Re-chunk ChunkI64 data lanes covering rem rows starting at (ci, off).
   (def- rechunk-i64 ((fchs (pvec c/DwChunk)) (col-idx i64) (ci i64) (off i64)
                      (d i64) (rem i64) (out !i64-vec)) -> i64-vec
     (if (fx<= rem 0)
       out
-      (let* ((ch (pvec-ref fchs ci))
-             (avail (fx- (c/dwchunk-rows ch) off))
-             (take (if (fx< rem avail) rem avail))
+      (let* ((ch (pvec-ref fchs ci)) (avail (fx- (c/dwchunk-rows ch) off)) (take (if (fx< rem avail) rem avail))
              ((out1 !i64-vec) (match (pvec-ref (c/dwchunk-cols ch) col-idx)
                                 ((c/ChunkI64 src _) (copy-i64-slice src off d (fx+ d take) out))
                                 (_ out))))
@@ -556,18 +495,14 @@
 
   ;; @opt-hot Copy i32 lanes from src[s..s+(end-d)) into affine out[d..end).
   (def- copy-i32-slice ((src i32-vec) (s i64) (d i64) (end i64) (out !i32-vec)) -> !i32-vec
-    (if (fx>= d end)
-      out
-      (copy-i32-slice src (fx+ s 1) (fx+ d 1) end (i32-vec-set out d (i32-vec-ref src s)))))
+    (if (fx>= d end) out (copy-i32-slice src (fx+ s 1) (fx+ d 1) end (i32-vec-set out d (i32-vec-ref src s)))))
 
   ;; Re-chunk ChunkI32 data lanes covering rem rows starting at (ci, off).
   (def- rechunk-i32 ((fchs (pvec c/DwChunk)) (col-idx i64) (ci i64) (off i64)
                      (d i64) (rem i64) (out !i32-vec)) -> i32-vec
     (if (fx<= rem 0)
       out
-      (let* ((ch (pvec-ref fchs ci))
-             (avail (fx- (c/dwchunk-rows ch) off))
-             (take (if (fx< rem avail) rem avail))
+      (let* ((ch (pvec-ref fchs ci)) (avail (fx- (c/dwchunk-rows ch) off)) (take (if (fx< rem avail) rem avail))
              ((out1 !i32-vec) (match (pvec-ref (c/dwchunk-cols ch) col-idx)
                                 ((c/ChunkI32 src _) (copy-i32-slice src off d (fx+ d take) out))
                                 (_ out))))
@@ -575,18 +510,14 @@
 
   ;; @opt-hot Copy f64 lanes from src[s..s+(end-d)) into affine out[d..end).
   (def- copy-f64-slice ((src f64-vec) (s i64) (d i64) (end i64) (out !f64-vec)) -> !f64-vec
-    (if (fx>= d end)
-      out
-      (copy-f64-slice src (fx+ s 1) (fx+ d 1) end (f64-vec-set out d (f64-vec-ref src s)))))
+    (if (fx>= d end) out (copy-f64-slice src (fx+ s 1) (fx+ d 1) end (f64-vec-set out d (f64-vec-ref src s)))))
 
   ;; Re-chunk ChunkF64 data lanes covering rem rows starting at (ci, off).
   (def- rechunk-f64 ((fchs (pvec c/DwChunk)) (col-idx i64) (ci i64) (off i64)
                      (d i64) (rem i64) (out !f64-vec)) -> f64-vec
     (if (fx<= rem 0)
       out
-      (let* ((ch (pvec-ref fchs ci))
-             (avail (fx- (c/dwchunk-rows ch) off))
-             (take (if (fx< rem avail) rem avail))
+      (let* ((ch (pvec-ref fchs ci)) (avail (fx- (c/dwchunk-rows ch) off)) (take (if (fx< rem avail) rem avail))
              ((out1 !f64-vec) (match (pvec-ref (c/dwchunk-cols ch) col-idx)
                                 ((c/ChunkF64 src _) (copy-f64-slice src off d (fx+ d take) out))
                                 (_ out))))
@@ -594,18 +525,14 @@
 
   ;; @opt-hot Copy f32 lanes from src[s..s+(end-d)) into affine out[d..end).
   (def- copy-f32-slice ((src f32-vec) (s i64) (d i64) (end i64) (out !f32-vec)) -> !f32-vec
-    (if (fx>= d end)
-      out
-      (copy-f32-slice src (fx+ s 1) (fx+ d 1) end (f32-vec-set out d (f32-vec-ref src s)))))
+    (if (fx>= d end) out (copy-f32-slice src (fx+ s 1) (fx+ d 1) end (f32-vec-set out d (f32-vec-ref src s)))))
 
   ;; Re-chunk ChunkF32 data lanes covering rem rows starting at (ci, off).
   (def- rechunk-f32 ((fchs (pvec c/DwChunk)) (col-idx i64) (ci i64) (off i64)
                      (d i64) (rem i64) (out !f32-vec)) -> f32-vec
     (if (fx<= rem 0)
       out
-      (let* ((ch (pvec-ref fchs ci))
-             (avail (fx- (c/dwchunk-rows ch) off))
-             (take (if (fx< rem avail) rem avail))
+      (let* ((ch (pvec-ref fchs ci)) (avail (fx- (c/dwchunk-rows ch) off)) (take (if (fx< rem avail) rem avail))
              ((out1 !f32-vec) (match (pvec-ref (c/dwchunk-cols ch) col-idx)
                                 ((c/ChunkF32 src _) (copy-f32-slice src off d (fx+ d take) out))
                                 (_ out))))
@@ -613,18 +540,14 @@
 
   ;; @opt-hot Copy u8 lanes from src[s..s+(end-d)) into affine out[d..end).
   (def- copy-u8-slice ((src u8-vec) (s i64) (d i64) (end i64) (out !u8-vec)) -> !u8-vec
-    (if (fx>= d end)
-      out
-      (copy-u8-slice src (fx+ s 1) (fx+ d 1) end (u8-vec-set out d (u8-vec-ref src s)))))
+    (if (fx>= d end) out (copy-u8-slice src (fx+ s 1) (fx+ d 1) end (u8-vec-set out d (u8-vec-ref src s)))))
 
   ;; Re-chunk ChunkBool data lanes covering rem rows starting at (ci, off).
   (def- rechunk-bool ((fchs (pvec c/DwChunk)) (col-idx i64) (ci i64) (off i64)
                       (d i64) (rem i64) (out !u8-vec)) -> u8-vec
     (if (fx<= rem 0)
       out
-      (let* ((ch (pvec-ref fchs ci))
-             (avail (fx- (c/dwchunk-rows ch) off))
-             (take (if (fx< rem avail) rem avail))
+      (let* ((ch (pvec-ref fchs ci)) (avail (fx- (c/dwchunk-rows ch) off)) (take (if (fx< rem avail) rem avail))
              ((out1 !u8-vec) (match (pvec-ref (c/dwchunk-cols ch) col-idx)
                                ((c/ChunkBool src _) (copy-u8-slice src off d (fx+ d take) out))
                                (_ out))))
@@ -635,9 +558,7 @@
                             (ci i64) (off i64) (d i64) (rem i64) (out !i32-vec)) -> i32-vec
     (if (fx<= rem 0)
       out
-      (let* ((ch (pvec-ref fchs ci))
-             (avail (fx- (c/dwchunk-rows ch) off))
-             (take (if (fx< rem avail) rem avail))
+      (let* ((ch (pvec-ref fchs ci)) (avail (fx- (c/dwchunk-rows ch) off)) (take (if (fx< rem avail) rem avail))
              ((out1 !i32-vec) (match (pvec-ref (c/dwchunk-cols ch) col-idx)
                                 ((c/ChunkStrDict src _ bm)
                                  (if (null remap)
@@ -658,14 +579,10 @@
                           (parts (list str)) (bm (? i64-vec))) -> c/DwColChunk
     (if (fx<= rem 0)
       (c/ChunkStrView (i64-vec-set offs d bbase) (bytes-concat (reverse parts)) pfx bm)
-      (let* ((ch (pvec-ref fchs ci))
-             (avail (fx- (c/dwchunk-rows ch) off))
-             (take (if (fx< rem avail) rem avail)))
+      (let* ((ch (pvec-ref fchs ci)) (avail (fx- (c/dwchunk-rows ch) off)) (take (if (fx< rem avail) rem avail)))
         (match (pvec-ref (c/dwchunk-cols ch) col-idx)
           ((c/ChunkStrView s-offs s-bs s-pfx _)
-           (let* ((b0 (i64-vec-ref s-offs off))
-                  (b1 (i64-vec-ref s-offs (fx+ off take)))
-                  (blen (fx- b1 b0))
+           (let* ((b0 (i64-vec-ref s-offs off)) (b1 (i64-vec-ref s-offs (fx+ off take))) (blen (fx- b1 b0))
                   ((offs1 !i64-vec) (copy-offs-slice s-offs (fx- bbase b0) off d (fx+ d take) offs))
                   ((pfx1 !i64-vec) (copy-i64-slice s-pfx off d (fx+ d take) pfx))
                   (parts1 (if (fx> blen 0) (cons (sub s-bs b0 b1) parts) parts)))
@@ -679,14 +596,10 @@
                        (parts (list str)) (bm (? i64-vec))) -> c/DwColChunk
     (if (fx<= rem 0)
       (c/ChunkBytes (i64-vec-set offs d bbase) (bytes-concat (reverse parts)) bm)
-      (let* ((ch (pvec-ref fchs ci))
-             (avail (fx- (c/dwchunk-rows ch) off))
-             (take (if (fx< rem avail) rem avail)))
+      (let* ((ch (pvec-ref fchs ci)) (avail (fx- (c/dwchunk-rows ch) off)) (take (if (fx< rem avail) rem avail)))
         (match (pvec-ref (c/dwchunk-cols ch) col-idx)
           ((c/ChunkBytes s-offs s-bs _)
-           (let* ((b0 (i64-vec-ref s-offs off))
-                  (b1 (i64-vec-ref s-offs (fx+ off take)))
-                  (blen (fx- b1 b0))
+           (let* ((b0 (i64-vec-ref s-offs off)) (b1 (i64-vec-ref s-offs (fx+ off take))) (blen (fx- b1 b0))
                   ((offs1 !i64-vec) (copy-offs-slice s-offs (fx- bbase b0) off d (fx+ d take) offs))
                   (parts1 (if (fx> blen 0) (cons (sub s-bs b0 b1) parts) parts)))
              (rechunk-bytes fchs col-idx (fx+ ci 1) 0 (fx+ d take) (fx- rem take)
@@ -733,16 +646,14 @@
                            (ncols i64) (ci i64) (off i64) (rem i64) (acc (pvec c/DwChunk))) -> (pvec c/DwChunk)
     (if (fx<= rem 0)
       acc
-      (let* ((vlen (s/DW-VEC-LEN))
-             (out-n (if (fx> rem vlen) vlen rem))
+      (let* ((vlen (s/DW-VEC-LEN)) (out-n (if (fx> rem vlen) vlen rem))
              (ch (rechunk-cols-loop fchs remaps ci off out-n 0 ncols (pvec-empty)))
              (nxt (advance-cursor fchs ci off out-n)))
         (rechunk-tail-loop fchs remaps ncols (car nxt) (cdr nxt) (fx- rem out-n) (pvec-push acc ch)))))
 
   ;; Re-chunk suppressed chunks directly at the column level only when the 2,048-row grid or StrDict cap broke.
   (def- emit-suppressed-stripe ((sc s/DwSchema) (fchs (pvec c/DwChunk)) (acc (pvec c/DwStripe))) -> (pvec c/DwStripe)
-    (let* ((nc (pvec-len fchs))
-           (srows (sum-filtered-rows fchs 0 nc 0))
+    (let* ((nc (pvec-len fchs)) (srows (sum-filtered-rows fchs 0 nc 0))
            (first-short (find-first-short-chunk fchs 0 (fx- nc 1)))
            (c0-cols (c/dwchunk-cols (pvec-ref fchs 0)))
            (ncols (pvec-len c0-cols))
@@ -764,8 +675,7 @@
       -> (pair (pvec c/DwStripe) i64)
     (if (fx>= si ns)
       (cons acc dropped)
-      (let* ((st (pvec-ref stripes si))
-             (zm (pvec-ref (c/dwstripe-zones st) pk-idx))
+      (let* ((st (pvec-ref stripes si)) (zm (pvec-ref (c/dwstripe-zones st) pk-idx))
              (may-hit (int-zone-overlaps-p zm mn mx)))
         (if (not may-hit)
           (suppress-stripes sc stripes pk-idx proj sup mn mx (fx+ si 1) ns (pvec-push acc st) dropped)
@@ -784,8 +694,7 @@
   ;; Remove superseded/deleted PKs from both base-stripes and delta-stripes of a DwDeltaTable.
   (def- suppress-in-delta-table ((dt hd/DwDeltaTable) (pk-idx i64) (sup (map i64 bool))
                                  (mn i64) (mx i64)) -> hd/DwDeltaTable
-    (let* ((sc (hd/dwdeltatable-schema dt))
-           (proj (identity-proj 0 (s/dw-schema-col-count sc) (pvec-empty)))
+    (let* ((sc (hd/dwdeltatable-schema dt)) (proj (identity-proj 0 (s/dw-schema-col-count sc) (pvec-empty)))
            (bs (hd/dwdeltatable-base-stripes dt))
            (ds (hd/dwdeltatable-delta-stripes dt))
            (bres (suppress-stripes sc bs pk-idx proj sup mn mx 0 (pvec-len bs) (pvec-empty) 0))
@@ -828,15 +737,12 @@
   (def- apply-delta-changes ((s HtapDeltaSession) (next-snap st/DbSnap) (new-lsn i64)
                              (sup (map i64 bool)) (sup-cnt i64) (sup-mn i64) (sup-mx i64)
                              (new-rows (list dt/DbRow))) -> (r/Result HtapDeltaSession s/DwErr)
-    (let ((dwsc (htapdeltasession-dw-schema s))
-          (pk-idx (htapdeltasession-pk-col-idx s)))
+    (let ((dwsc (htapdeltasession-dw-schema s)) (pk-idx (htapdeltasession-pk-col-idx s)))
       (match (validate-rows dwsc pk-idx new-rows)
         ((r/Err e) (r/Err e))
         ((r/Ok _)
          (let* ((dt0 (htapdeltasession-delta-table s))
-                (dt1 (if (fx= sup-cnt 0)
-                       dt0
-                       (suppress-in-delta-table dt0 pk-idx sup sup-mn sup-mx)))
+                (dt1 (if (fx= sup-cnt 0) dt0 (suppress-in-delta-table dt0 pk-idx sup sup-mn sup-mx)))
                 (stripes (pack-stripes-loop dwsc new-rows (len new-rows) 65536 (pvec-empty))))
            (match (ingest-stripes-into-delta dt1 new-lsn stripes)
              ((r/Err e) (r/Err e))
@@ -848,9 +754,7 @@
                                                (htapdeltasession-source-schema s) dwsc pk-idx dt2
                                                (htapdeltasession-str-dict s))))))))))))
 
-  ;; ---------------------------------------------------------------------------
-  ;; 5. Ordered OLTP Batch Application (htap-delta-apply-batch)
-  ;; ---------------------------------------------------------------------------
+  ;; == 5. Ordered OLTP Batch Application (htap-delta-apply-batch) ==
 
   ;; Stamp a DbSnap with the committed (tx-id, lsn) pair.
   (def- stamp-snap ((snap st/DbSnap) (tx-id i64) (lsn i64)) -> st/DbSnap
@@ -896,8 +800,7 @@
       (let ((pk (car pks)))
         (if (r/err-p (st/db-snap-get old-snap tid pk))
           (classify-dels old-snap tid (cdr pks) sup cnt mn mx rows)
-          (let ((mn2 (if (or (fx= cnt 0) (fx< pk mn)) pk mn))
-                (mx2 (if (or (fx= cnt 0) (fx> pk mx)) pk mx)))
+          (let ((mn2 (if (or (fx= cnt 0) (fx< pk mn)) pk mn)) (mx2 (if (or (fx= cnt 0) (fx> pk mx)) pk mx)))
             (classify-dels old-snap tid (cdr pks) (put sup pk t) (fx+ cnt 1) mn2 mx2 rows))))))
 
   ;; Classify collapsed PUTs against old-snap, then chain into classify-dels using the same affine !map.
@@ -907,11 +810,9 @@
       -> (tuple (map i64 bool) i64 i64 i64 (list dt/DbRow))
     (if (null pks)
       (classify-dels old-snap tid del-pks sup cnt mn mx rows)
-      (let* ((pk (car pks)) (row (get fput pk))
-             (existed (r/ok-p (st/db-snap-get old-snap tid pk))))
+      (let* ((pk (car pks)) (row (get fput pk)) (existed (r/ok-p (st/db-snap-get old-snap tid pk))))
         (if existed
-          (let ((mn2 (if (or (fx= cnt 0) (fx< pk mn)) pk mn))
-                (mx2 (if (or (fx= cnt 0) (fx> pk mx)) pk mx)))
+          (let ((mn2 (if (or (fx= cnt 0) (fx< pk mn)) pk mn)) (mx2 (if (or (fx= cnt 0) (fx> pk mx)) pk mx)))
             (classify-puts old-snap tid (cdr pks) fput del-pks (put sup pk t)
                            (fx+ cnt 1) mn2 mx2 (cons row rows)))
           (classify-puts old-snap tid (cdr pks) fput del-pks sup cnt mn mx (cons row rows))))))
@@ -919,8 +820,7 @@
   ;; Apply an ordered OLTP mutation batch with strict monotonic (tx-id, lsn) fencing into DbSnap and DwDeltaTable.
   (def htap-delta-apply-batch ((s HtapDeltaSession) (tx-id i64) (lsn i64) (ops (list st/TxnOp)))
       -> (r/Result HtapDeltaSession s/DwErr)
-    (let* ((old-snap (htapdeltasession-snap s))
-           (wm (htap-delta-watermark s))
+    (let* ((old-snap (htapdeltasession-snap s)) (wm (htap-delta-watermark s))
            (last-tx (st/dbsnap-tx-id old-snap)))
       (cond
         ((or (not (dt/db-u60-valid-p lsn)) (not (dt/db-u60-valid-p tx-id)))
@@ -934,17 +834,14 @@
            (match (apply-ops-loop tid old-snap ops (map) (map))
              ((r/Err e) (r/Err e))
              ((r/Ok res)
-              (let* ((next-snap (stamp-snap (at res 0) tx-id lsn))
-                     (fput (at res 1)) (fdel (at res 2))
+              (let* ((next-snap (stamp-snap (at res 0) tx-id lsn)) (fput (at res 1)) (fdel (at res 2))
                      (info (classify-puts old-snap tid (map-keys fput) fput (map-keys fdel)
                                           (map) 0 0 0 nil)))
                 (apply-delta-changes s next-snap lsn
                                      (at info 0) (at info 1) (at info 2) (at info 3)
                                      (at info 4))))))))))
 
-  ;; ---------------------------------------------------------------------------
-  ;; 6. ADBW WAL Replay Integration (htap-delta-apply-wal)
-  ;; ---------------------------------------------------------------------------
+  ;; == 6. ADBW WAL Replay Integration (htap-delta-apply-wal) ==
 
   ;; Project a DbSnap to only the watched table so branch-diff ignores unrelated tables.
   (def- watched-snap ((snap st/DbSnap) (tid i64) (name str)) -> st/DbSnap
@@ -965,15 +862,13 @@
         ((br/Updated t0 _ row)
          (if (not (fx= t0 tid))
            (diff->delta-changes tid (cdr xs) sup cnt mn mx rows)
-           (let* ((pk (dt/dbrow-pk row))
-                  (mn2 (if (or (fx= cnt 0) (fx< pk mn)) pk mn))
+           (let* ((pk (dt/dbrow-pk row)) (mn2 (if (or (fx= cnt 0) (fx< pk mn)) pk mn))
                   (mx2 (if (or (fx= cnt 0) (fx> pk mx)) pk mx)))
              (diff->delta-changes tid (cdr xs) (put sup pk t) (fx+ cnt 1) mn2 mx2 (cons row rows)))))
         ((br/Deleted t0 row)
          (if (not (fx= t0 tid))
            (diff->delta-changes tid (cdr xs) sup cnt mn mx rows)
-           (let* ((pk (dt/dbrow-pk row))
-                  (mn2 (if (or (fx= cnt 0) (fx< pk mn)) pk mn))
+           (let* ((pk (dt/dbrow-pk row)) (mn2 (if (or (fx= cnt 0) (fx< pk mn)) pk mn))
                   (mx2 (if (or (fx= cnt 0) (fx> pk mx)) pk mx)))
              (diff->delta-changes tid (cdr xs) (put sup pk t) (fx+ cnt 1) mn2 mx2 rows)))))))
 
@@ -986,10 +881,7 @@
       (match (replay old-snap epoch wal-bytes)
         ((r/Err e) (r/Err (s/DwErrInvalidArg (dt/db-err-msg e))))
         ((r/Ok rec)
-         (let* ((next-snap (at rec 0))
-                (lvo (at rec 1))
-                (trunc (at rec 2))
-                (roll (at rec 3))
+         (let* ((next-snap (at rec 0)) (lvo (at rec 1)) (trunc (at rec 2)) (roll (at rec 3))
                 (new-lsn (st/dbsnap-lsn next-snap))
                 (wm (htap-delta-watermark s)))
            (cond
@@ -1016,9 +908,7 @@
                          ((r/Err e) (r/Err e))
                          ((r/Ok s2) (r/Ok (make-htapwalresult s2 lvo trunc roll))))))))))))))))
 
-  ;; ---------------------------------------------------------------------------
-  ;; 7. Compaction & Live Analytical Queries
-  ;; ---------------------------------------------------------------------------
+  ;; == 7. Compaction & Live Analytical Queries ==
 
   ;; Compact all pending delta stripes via dw.htap_delta/dw-delta-compact, preserving watermark and parity.
   (def htap-delta-compact ((s HtapDeltaSession)) -> HtapDeltaSession
@@ -1036,21 +926,18 @@
 
   ;; Execute an AlienDW AQL analytical query string directly on the live DwDeltaTable snapshot.
   (def htap-delta-query-aql ((s HtapDeltaSession) (aql-query str)) -> (r/Result da/DwAqlResult s/DwErr)
-    (let* ((tbl (htap-delta-query-snapshot s))
-           (tabs (put (map) (s/dwschema-name (c/dwtable-schema tbl)) tbl)))
+    (let* ((tbl (htap-delta-query-snapshot s)) (tabs (put (map) (s/dwschema-name (c/dwtable-schema tbl)) tbl)))
       (da/dw-aql-query (s/dw-default-config) tabs aql-query)))
 
   ;; Execute a typed AlienDW DwPlan directly on the live DwDeltaTable snapshot.
   (def htap-delta-query-plan ((s HtapDeltaSession) (plan p/DwPlan))
       -> (r/Result (list (pvec s/DwVal)) s/DwErr)
-    (let* ((tbl (htap-delta-query-snapshot s))
-           (tabs (put (map) (s/dwschema-name (c/dwtable-schema tbl)) tbl)))
+    (let* ((tbl (htap-delta-query-snapshot s)) (tabs (put (map) (s/dwschema-name (c/dwtable-schema tbl)) tbl)))
       (da/dw-aql-eval-plan (s/dw-default-config) tabs plan)))
 
   ;; Execute canonical row-order reference evaluation on the live snapshot for exact float parity.
   (def htap-delta-query-exact ((s HtapDeltaSession) (aql-query str)) -> (r/Result da/DwAqlResult s/DwErr)
-    (let* ((tbl (htap-delta-query-snapshot s))
-           (tabs (put (map) (s/dwschema-name (c/dwtable-schema tbl)) tbl)))
+    (let* ((tbl (htap-delta-query-snapshot s)) (tabs (put (map) (s/dwschema-name (c/dwtable-schema tbl)) tbl)))
       (match (da/dw-aql-parse-plan tabs aql-query)
         ((r/Err e) (r/Err e))
         ((r/Ok bound)

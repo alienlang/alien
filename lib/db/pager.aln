@@ -254,9 +254,7 @@
       (if (fx< f 0)
         -1
         (let ((b (fx+ (rd-fx st (hx pdb)) (fxshl f 9))))
-          (if (and (fx>= (rd-fx st (fx+ b (px left))) 65536) (fx= (fxshr (rd-fx st b) 32) 2))
-            (fx- -2 b)
-            b)))))
+          (if (and (fx>= (rd-fx st (fx+ b (px left))) 65536) (fx= (fxshr (rd-fx st b) 32) 2)) (fx- -2 b) b)))))
 
   ;; Single-latch 4-word unrolled copier for pre-validated fixnum words s[so + 8*i ..) into st[b + i ..) (BCE/PWF hoisted).
   (def- words-copy-4 ((st !i64-vec) (b i64) (s str) (so i64) (i i64) (lim i64)) -> !i64-vec
@@ -303,10 +301,10 @@
   ;; Page type of the page at b.
   (defmacro ptype (st b) `(fxshr (rd ,st ,b) 32))
 
-  ;; Write frame f's page to pager.db and mark it clean; a short write sets PG-ERR-IO.
+  ;; Write frame f's page to pager.db directly via zero-copy sealed u8-vec and mark it clean; a short write sets PG-ERR-IO.
   (def- page-write ((st0 !i64-vec) (f i64)) -> !i64-vec (!fs !try)
     (let* ((b0 (fb st0 f)) ((st !i64-vec) (gp/gap-close st0 b0)) (off (fx* (rd st (fmx f 0)) 4096))
-           (rc (fd-pwrite (rd st (hx dbfd)) (wb/page-image st (fb st f)) off)) (w (fx+ (rd st (hx writes)) 1)))
+           (rc (fd-pwrite-u8 (rd st (hx dbfd)) (wb/page-image-u8 st (fb st f)) 0 4096 off)) (w (fx+ (rd st (hx writes)) 1)))
       (if (fx= rc 4096) (wr (wr st (fmx f 2) 0) (hx writes) w) (set-err st (PG-ERR-IO)))))
 
   ;; Read page pid from pager.db into frame f. A page past EOF is created empty only while replaying the WAL (a page
@@ -540,9 +538,7 @@
     (if (fx< track 0)
       (if (fx= (rd st (fmx f 3)) 1) st (wr st (fmx f 3) 1))
       (let* ((pc (fx+ (rd st (fmx f 1)) 1)) ((s1 !i64-vec) (wr (wr st (fmx f 1) pc) (fmx f 3) 1)))
-        (if (fx= track 1)
-          (let ((n (rd s1 (hx pinlen)))) (wr (wr s1 (fx+ (rx pins) n) f) (hx pinlen) (fx+ n 1)))
-          s1))))
+        (if (fx= track 1) (let ((n (rd s1 (hx pinlen)))) (wr (wr s1 (fx+ (rx pins) n) f) (hx pinlen) (fx+ n 1))) s1))))
 
   ;; Release one pin on frame f.
   (def- unpin ((st !i64-vec) (f i64)) -> !i64-vec (let ((pc (fx- (rd st (fmx f 1)) 1))) (wr st (fmx f 1) pc)))
@@ -1087,8 +1083,7 @@
   ;; Fetch the child of the parent in frame pf (bounds plo / phi) covering k: resident-fast inline dir-find-ix without
   ;; child-pick r2/clo/chi roundtrip; tail-calls upd-child-miss on disk miss.
   (def- upd-child ((st !i64-vec) (pf i64) (k i64)) -> !i64-vec (!fs !fs-ro !try)
-    (let* ((pb (fx+ (rd-fx st (hx pdb)) (fxshl pf 9)))
-           (plo (rd-fx st (hx plo))) (phi (rd-fx st (hx phi)))
+    (let* ((pb (fx+ (rd-fx st (hx pdb)) (fxshl pf 9))) (plo (rd-fx st (hx plo))) (phi (rd-fx st (hx phi)))
            (n (rd-fx st (fx+ pb (px n))))
            (eb (fx+ pb (fx+ 8 (fxshl (fxand (fxshr (rd-fx st (fx+ pb (px free))) 32) 65535) 1))))
            (i (if (fx< k (PG-FIXMAX)) (gp/lb-bounded-ix st eb n (fx+ k 1) plo phi) n))
@@ -1231,8 +1226,7 @@
              (q (fx+ (rx mscr) (fx* (fx- t 1) 3))))
         (if (and (fx> t 0) (fx= (rd st q) k))
           (run-collect (wr st (fx+ q 1) v) f keys vals ord (fx+ i 1) e t lo hi)
-          (let* ((b (fb st f))
-                 (n (rd-fx st (fx+ b (px n)))) (eb (ebase st b))
+          (let* ((b (fb st f)) (n (rd-fx st (fx+ b (px n)))) (eb (ebase st b))
                  (p (gp/lb-bounded-ix st eb n k lo hi))
                  (q2 (fx+ (rx mscr) (fx* t 3))))
             (if (and (fx< p n) (fx= (rd-fx st (fx+ eb (fxshl p 1))) k))
@@ -1304,18 +1298,15 @@
   ;; Search the leaf at b (gap-aware) for key with the parent separator bounds lo <= key < hi as the lb-bounded hint.
   ;; r1 = 1 and r0 = the value on a hit, else r1 = 0. Fast-paths contiguous (gap-free) leaves inline with rd-fx.
   (def- leaf-get ((st !i64-vec) (b i64) (key i64) (lo i64) (hi i64)) -> !i64-vec
-    (let* ((n (rd-fx st (fx+ b (px n))))
-           (start (fxand (fxshr (rd-fx st (fx+ b (px free))) 32) 65535))
+    (let* ((n (rd-fx st (fx+ b (px n)))) (start (fxand (fxshr (rd-fx st (fx+ b (px free))) 32) 65535))
            (eb (fx+ b (fx+ 8 (fxshl start 1))))
            (gw (rd-fx st (fx+ b (px left)))))
       (if (fx< gw 65536)
-        (let* ((pos (gp/lb-bounded-ix st eb n key lo hi))
-               (pe (fx+ eb (fxshl pos 1)))
+        (let* ((pos (gp/lb-bounded-ix st eb n key lo hi)) (pe (fx+ eb (fxshl pos 1)))
                (hit (and (fx< pos n) (fx= (rd-fx st pe) key)))
                (v (if hit (rd st (fx+ pe 1)) 0)))
           (wr (wr st (hx r1) (if hit 1 0)) (hx r0) v))
-        (let* ((pos (lb-leaf-ix st b n key lo hi))
-               (pe (fx+ eb (fxshl (gpos st b pos) 1)))
+        (let* ((pos (lb-leaf-ix st b n key lo hi)) (pe (fx+ eb (fxshl (gpos st b pos) 1)))
                (hit (and (fx< pos n) (fx= (rd-fx st pe) key)))
                (v (if hit (rd st (fx+ pe 1)) 0)))
           (wr (wr st (hx r1) (if hit 1 0)) (hx r0) v)))))
@@ -1323,12 +1314,10 @@
   ;; Cold miss helper for descend-get0: fetches non-resident page pid via disk I/O and resumes descend-get0.
   ;; Keeping fetch out of descend-get0 unlocks __pwf on st and eliminates rt_x64_wr_slow on all resident gets!
   (def- descend-get0-miss ((st !i64-vec) (pid i64) (key i64) (depth i64) (lo i64) (hi i64)) -> !i64-vec (!fs !fs-ro !try)
-    (let* (((s0 !i64-vec) (fetch st pid -1))
-           (f (rd-fx s0 (hx r2))))
+    (let* (((s0 !i64-vec) (fetch st pid -1)) (f (rd-fx s0 (hx r2))))
       (if (fx< f 0)
         s0
-        (let* ((pe (fx+ (rx path) (fxshl depth 1)))
-               (b (fx+ (rd-fx s0 (hx pdb)) (fxshl f 9)))
+        (let* ((pe (fx+ (rx path) (fxshl depth 1))) (b (fx+ (rd-fx s0 (hx pdb)) (fxshl f 9)))
                ((s1 !i64-vec) (wr (wr s0 pe pid) (fx+ pe 1) f))
                (ty (fxshr (rd-fx s1 b) 32)))
           (cond
@@ -1351,8 +1340,7 @@
            (valid-pid (and (fx>= pid 2) (or (fx< pid np) (fx= (rd-fx st (hx recov)) 1)))))
       (if (or (not valid-pid) (fx> depth 30))
         (wr (set-err st (PG-ERR-CORRUPT)) (hx r2) -1)
-        (let* ((int-p (fx< depth (fx- (rd-fx st (hx height)) 1)))
-               (pe (fx+ (rx path) (fxshl depth 1)))
+        (let* ((int-p (fx< depth (fx- (rd-fx st (hx height)) 1))) (pe (fx+ (rx path) (fxshl depth 1)))
                (hf (if int-p (rd-fx st (fx+ pe 1)) -1))
                (phit (and int-p (fx= (rd-fx st pe) pid) (fx>= hf 0) (fx< hf (rd-fx st (hx cap)))
                           (fx= (rd-fx st (fmx hf 0)) pid)))
@@ -1391,8 +1379,7 @@
            ((s0 !i64-vec) (fetch st pid -1)) (f (rd-fx s0 (hx r2))))
       (if (fx< f 0)
         s0
-        (let* ((pe (fx+ (rx path) (fxshl depth 1)))
-               (b (fx+ (rd-fx s0 (hx pdb)) (fxshl f 9)))
+        (let* ((pe (fx+ (rx path) (fxshl depth 1))) (b (fx+ (rd-fx s0 (hx pdb)) (fxshl f 9)))
                ((s1 !i64-vec) (wr (wr s0 pe pid) (fx+ pe 1) f))
                (ty (fxshr (rd-fx s1 b) 32)))
           (cond
@@ -1415,13 +1402,11 @@
   ;; 6-arg __pwf resident-fast descent (dm = (depth << 2) | mode: mode 1 leaves leaf frame in r2 + blo/bhi & parent hint,
   ;; mode 2 leaves leaf frame in r2): zero TLS spills and tail-called miss handler for zero resident rt_x64_wr_slow.
   (def- descend-get ((st !i64-vec) (pid i64) (key i64) (dm i64) (lo i64) (hi i64)) -> !i64-vec (!fs !fs-ro !try)
-    (let* ((depth (fxshr dm 2)) (mode (fxand dm 3))
-           (np (rd-fx st (hx npages)))
+    (let* ((depth (fxshr dm 2)) (mode (fxand dm 3)) (np (rd-fx st (hx npages)))
            (valid-pid (and (fx>= pid 2) (or (fx< pid np) (fx= (rd-fx st (hx recov)) 1)))))
       (if (or (not valid-pid) (fx> depth 30))
         (wr (set-err st (PG-ERR-CORRUPT)) (hx r2) -1)
-        (let* ((pe (fx+ (rx path) (fxshl depth 1)))
-               (hf (rd-fx st (fx+ pe 1)))
+        (let* ((pe (fx+ (rx path) (fxshl depth 1))) (hf (rd-fx st (fx+ pe 1)))
                (phit (and (fx= (rd-fx st pe) pid) (fx>= hf 0) (fx< hf (rd-fx st (hx cap)))
                           (fx= (rd-fx st (fmx hf 0)) pid)))
                (f (if phit hf (gp/dir-find-ix st pid))))

@@ -4,14 +4,11 @@
 
 (module db.btree
   (export
-    OrdKey make-ordkey ordkey-p ordkey-val ordkey-pk
-    OrdTree OrdEmpty OrdNode
-    ord-empty ord-size ord-height ord-max-key ord-insert ord-insert-i64
-    ord-from-sorted-rows ord-from-permuted-rows
-    ord-append-asc ord-append-mono-rev ord-delete ord-contains
-    ord-range ord-range-after ord-range-desc ord-eq-pks ord-to-list
-    IntOrdTree IntOrdEmpty IntOrdLeaf IntOrdNode
-    iord-empty iord-size iord-insert iord-delete iord-top-desc iord-range-desc)
+    OrdKey make-ordkey ordkey-p ordkey-val ordkey-pk OrdTree OrdEmpty OrdNode ord-empty ord-size ord-height
+    ord-max-key ord-insert ord-insert-i64 ord-from-sorted-rows ord-from-permuted-rows ord-append-asc
+    ord-append-mono-rev ord-delete ord-contains ord-range ord-range-after ord-range-desc ord-eq-pks ord-to-list
+    IntOrdTree IntOrdEmpty IntOrdLeaf IntOrdNode iord-empty iord-size iord-insert iord-delete iord-top-desc
+    iord-range-desc)
 
   (import db.types :as dbt)
 
@@ -399,8 +396,7 @@
 
   ;; Unboxed persistent packed B+Tree keyed by (key:i64, pk:i64) for integer indexes & AlienGraph timestamps.
   (data IntOrdTree
-    (IntOrdEmpty)
-    (IntOrdLeaf (sz i64) (kv i64-vec))
+    (IntOrdEmpty) (IntOrdLeaf (sz i64) (kv i64-vec))
     (IntOrdNode (sz i64) (n i64) (sep i64-vec) (kids (vec IntOrdTree))))
 
   ;; Internal insertion result signaling either direct replacement or a node split.

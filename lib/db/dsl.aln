@@ -7,12 +7,10 @@
   (export deftable deftxn defquery-pk defquery-sum-ge defquery-sum-ge-native)
 
   ;; Helper building a symbol from concatenated string parts at macro-expansion time.
-  (def- mksym (&rest parts)
-    (sym (apply cat parts)))
+  (def- mksym (&rest parts) (sym (apply cat parts)))
 
   ;; Build a struct field spec (col-name col-type) from a (:col name type [pred]) clause.
-  (def- col-to-struct-field (c)
-    (list (nth 1 c) (nth 2 c)))
+  (def- col-to-struct-field (c) (list (nth 1 c) (nth 2 c)))
 
   ;; Extract the column name symbol from a (:col name type ...) or (:pk name type) clause.
   (def- col-name-sym (c) (nth 1 c))
@@ -21,8 +19,7 @@
   (def- col-type-sym (c) (nth 2 c))
 
   ;; Extract optional refinement predicate from (:col name type pred), or nil if absent.
-  (def- col-pred-opt (c)
-    (if (and (pairp (cdr (cdr (cdr c)))) (not (null (nth 3 c)))) (nth 3 c) nil))
+  (def- col-pred-opt (c) (if (and (pairp (cdr (cdr (cdr c)))) (not (null (nth 3 c)))) (nth 3 c) nil))
 
   ;; Partition deftable clauses into (pk cols idxs id ver sync).
   (def- parse-table-clauses (clauses pk cols idxs tid ver sync)
@@ -63,8 +60,7 @@
     (if (null cols) nil (cons (col-to-coldef-ast (car cols)) (map-cols-coldefs (cdr cols)))))
 
   ;; Build list of IndexDef ASTs for TableSchema metadata.
-  (def- map-idxs-defs (idxs)
-    (if (null idxs) nil (cons (idx-to-idxdef-ast (car idxs)) (map-idxs-defs (cdr idxs)))))
+  (def- map-idxs-defs (idxs) (if (null idxs) nil (cons (idx-to-idxdef-ast (car idxs)) (map-idxs-defs (cdr idxs)))))
 
   ;; Convert one struct field value into a DbVal expression for row serialization.
   (def- field-to-dbval-ast (tname-low col rsym)
@@ -128,20 +124,15 @@
            (del-fn (mksym tlow "-del")))
       `(progn
          (struct ,tname ,@sfields)
-         (def ,valid-fn ((,rvar ,tname)) -> bool
-           (let ,(valid-bindings tlow cols rvar)
-             ,valid-body))
+         (def ,valid-fn ((,rvar ,tname)) -> bool (let ,(valid-bindings tlow cols rvar) ,valid-body))
          (def ,schema-fn () -> db.types/TableSchema
            (db.types/make-tableschema ,tid ,tlow ,ver ,pk-str
                                           (list ,@cdefs) (list ,@idefs) ',sync))
          (def ,to-row-fn ((,rvar ,tname)) -> db.types/DbRow
            (db.types/make-dbrow (,pk-acc ,rvar) (vec ,@(map-to-dbvals tlow cols rvar))))
-         (def ,put-fn ((tbl (map i64 ,tname)) (r ,tname)) -> (map i64 ,tname)
-           (put tbl (,pk-acc r) r))
-         (def ,get-fn ((tbl (map i64 ,tname)) (k i64)) -> (? ,tname)
-           (get tbl k))
-         (def ,del-fn ((tbl (map i64 ,tname)) (k i64)) -> (map i64 ,tname)
-           (del tbl k)))))
+         (def ,put-fn ((tbl (map i64 ,tname)) (r ,tname)) -> (map i64 ,tname) (put tbl (,pk-acc r) r))
+         (def ,get-fn ((tbl (map i64 ,tname)) (k i64)) -> (? ,tname) (get tbl k))
+         (def ,del-fn ((tbl (map i64 ,tname)) (k i64)) -> (map i64 ,tname) (del tbl k)))))
 
   ;; Pure --caps none transaction definition macro preserving inline refinement contracts for --verify / --verify-native.
   (defmacro deftxn (name params arrow ret &rest body)
@@ -153,8 +144,7 @@
            (ast-fn (mksym (string-downcase (str qname)) "-ast"))
            (qstr (string-downcase (str qname))))
       `(progn
-         (def ,qname ((tbl (map i64 ,tname)) (pk i64)) -> (? ,tname)
-           (get tbl pk))
+         (def ,qname ((tbl (map i64 ,tname)) (pk i64)) -> (? ,tname) (get tbl pk))
          (def ,ast-fn ((pk i64)) -> db.sql_render/QueryAst
            (db.sql_render/make-queryast
              ,qstr ,tlow nil
@@ -181,8 +171,7 @@
              (t
               (let ((x (fx+ (i64-vec-ref v i) 0)))
                 (,loop-fn v (fx+ i 1) n thresh (if (fx>= x thresh) (fx+ acc x) acc))))))
-        `(def ,qname ((col-v i64-vec) (thresh i64)) -> i64
-           (,loop-fn col-v 0 (i64-vec-len col-v) thresh 0)))))
+        `(def ,qname ((col-v i64-vec) (thresh i64)) -> i64 (,loop-fn col-v 0 (i64-vec-len col-v) thresh 0)))))
 
   ;; Compile-time SIMD columnar filtered-SUM query macro over packed i64-vec without SQL QueryAst / db.sql_render deps.
   (defmacro defquery-sum-ge-native (qname)

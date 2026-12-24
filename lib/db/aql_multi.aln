@@ -5,10 +5,9 @@
 
 (module db.aql_multi
   (export
-    aql-vec-knn aql-vec-knn-where aql-vec-exact aql-fts aql-hybrid
-    aql-jsonb-contains aql-jsonb-path-eq
-    aql-graph-1hop aql-graph-2hop aql-graph-bfs
-    aql-opt-render-sql aql-opt-vector-explain aql-opt-vector aql-opt-fts)
+    aql-vec-knn aql-vec-knn-where aql-vec-exact aql-fts aql-hybrid aql-jsonb-contains aql-jsonb-path-eq
+    aql-graph-1hop aql-graph-2hop aql-graph-bfs aql-opt-render-sql aql-opt-vector-explain aql-opt-vector
+    aql-opt-fts)
 
   (import result :as res)
   (import common_util :as _cu)
@@ -22,9 +21,7 @@
   (import db.graph :as gr)
   (import db.sql_render :as sql)
 
-  ;; ---------------------------------------------------------------------------
-  ;; 1. Vector, Full-Text & Hybrid Search Helpers
-  ;; ---------------------------------------------------------------------------
+  ;; == 1. Vector, Full-Text & Hybrid Search Helpers ==
 
   ;; Map index slot ids to primary keys through ids (slots outside ids are dropped).
   (def- slots->pks ((xs (list (pair i64 f64))) (ids i64-vec) (acc (list (pair i64 f64)))) -> (list (pair i64 f64))
@@ -71,15 +68,11 @@
       (let ((cand (if (fx> k 268435456) 1073741824 (fx* k 4))))
         (aq/aql-rrf (list (aql-vec-knn ix vids q-vec cand ef) (aql-fts fidx fids q-text cand)) k 60.0))))
 
-  ;; ---------------------------------------------------------------------------
-  ;; 2. JSONB Containment & Path Filters
-  ;; ---------------------------------------------------------------------------
+  ;; == 2. JSONB Containment & Path Filters ==
 
   ;; Parsed JSONB document held as text in column col of row, or nil.
   (def- jsonb-at ((row (vec dbt/DbVal)) (col i64)) -> (? jb/Jsonb)
-    (match (col-at row col)
-      ((dbt/DbText s) (match (jb/jsonb-parse s) ((res/Ok j) j) ((res/Err _) nil)))
-      (_ nil)))
+    (match (col-at row col) ((dbt/DbText s) (match (jb/jsonb-parse s) ((res/Ok j) j) ((res/Err _) nil))) (_ nil)))
 
   ;; Rows whose JSON column col contains pattern (PostgreSQL `@>` semantics).
   (def aql-jsonb-contains ((rows (list (vec dbt/DbVal))) (col i64) (pattern jb/Jsonb)) -> (list (vec dbt/DbVal))
@@ -101,9 +94,7 @@
                         (jb/jsonb-contains? j pattern)))))
         (jsonb-loop (cdr rows) col pattern path text (if ok (cons (car rows) acc) acc)))))
 
-  ;; ---------------------------------------------------------------------------
-  ;; 3. AlienGraph Traversal Helpers
-  ;; ---------------------------------------------------------------------------
+  ;; == 3. AlienGraph Traversal Helpers ==
 
   ;; Neighbour ids of id over edge type atype (newest first, at most limit).
   (def aql-graph-1hop ((g gr/GraphStore) (id i64) (atype sym) (limit i64)) -> (list i64)
@@ -115,17 +106,14 @@
 
   ;; Distinct ids exactly two hops from root (excluding root and its direct neighbours), ascending.
   (def aql-graph-2hop ((g gr/GraphStore) (root i64) (atype sym) (l1 i64) (l2 i64)) -> (list i64)
-    (let* ((h1 (aql-graph-1hop g root atype l1))
-           (near (_cu/bm-owned-map-go h1 (put (map) root t)))
+    (let* ((h1 (aql-graph-1hop g root atype l1)) (near (_cu/bm-owned-map-go h1 (put (map) root t)))
            (far (hop2-loop g h1 atype l2 near (map))))
       (map-keys far)))
 
   ;; Collect second-hop ids not in near.
   (def- hop2-loop ((g gr/GraphStore) (h1 (list i64)) (atype sym) (l2 i64) (near (map i64 bool)) (far (map i64 bool)))
       -> (map i64 bool)
-    (if (null h1)
-      far
-      (hop2-loop g (cdr h1) atype l2 near (add-new (aql-graph-1hop g (car h1) atype l2) near far))))
+    (if (null h1) far (hop2-loop g (cdr h1) atype l2 near (add-new (aql-graph-1hop g (car h1) atype l2) near far))))
 
   ;; Add ids of xs that are not in near to far.
   (def- add-new ((xs (list i64)) (near (map i64 bool)) (far (map i64 bool))) -> (map i64 bool)
@@ -162,9 +150,7 @@
       (t (let ((e (cons (car xs) d)))
            (bfs-visit (cdr xs) d limit (put seen (car xs) t) (cons e back) (cons e out) (fx+ n 1))))))
 
-  ;; ---------------------------------------------------------------------------
-  ;; 4. Costed Multimodal Planning & Parameterized SQL Rendering
-  ;; ---------------------------------------------------------------------------
+  ;; == 4. Costed Multimodal Planning & Parameterized SQL Rendering ==
 
   ;; Delegate parameterized SQL generation only, with no SQL execution path.
   (def aql-opt-render-sql ((d sql/SqlDialect) (q sql/QueryAst)) -> (res/Result sql/RenderedSql dbt/DbErr)

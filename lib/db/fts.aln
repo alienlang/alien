@@ -6,15 +6,11 @@
 
 (module db.fts
   (export
-    FtsConfig make-ftsconfig ftsconfig-p ftsconfig-stem? ftsconfig-stopwords?
-    fts-config-default fts-config-english
-    FtsIndex make-ftsindex ftsindex-p
-    fts-doc-count fts-live-count fts-term-count fts-avgdl
-    fts-stem fts-stopword? fts-tokenize
-    fts-new fts-build fts-add-doc fts-delete-doc fts-compact
-    fts-bm25-idf fts-search-bm25 fts-search-and fts-search-or fts-search-phrase fts-search-prefix
-    fts-encode fts-decode
-    fts-hybrid-rrf fts-hybrid-rrf-flat fts-hybrid-rrf-snap)
+    FtsConfig make-ftsconfig ftsconfig-p ftsconfig-stem? ftsconfig-stopwords? fts-config-default fts-config-english
+    FtsIndex make-ftsindex ftsindex-p fts-doc-count fts-live-count fts-term-count fts-avgdl fts-stem fts-stopword?
+    fts-tokenize fts-new fts-build fts-add-doc fts-delete-doc fts-compact fts-bm25-idf fts-search-bm25
+    fts-search-and fts-search-or fts-search-phrase fts-search-prefix fts-encode fts-decode fts-hybrid-rrf
+    fts-hybrid-rrf-flat fts-hybrid-rrf-snap)
 
   (import result :as res)
   (import common_util :as _cu)
@@ -816,8 +812,7 @@
 
   ;; Bottom-up Floyd O(m) 4-ary heapify on sh[0..sz) from index i down to 0.
   (def- sh-heapify ((sh !i64-vec) (i i64) (sz i64)) -> !i64-vec
-    (if (fx< i 0) sh
-      (let ((kv (i64-vec-ref sh i))) (sh-heapify (sh-sift-down sh i sz kv) (fx- i 1) sz))))
+    (if (fx< i 0) sh (let ((kv (i64-vec-ref sh i))) (sh-heapify (sh-sift-down sh i sz kv) (fx- i 1) sz))))
 
   ;; Fill unsorted window-keyed slice-heap entries ((doc_id >> 10) << 24) | j from [j..m) with lane cap storing final sz.
   (def- sh-fill ((ps (vec i64-vec)) (pos &i32-vec) (ends i32-vec) (j i64) (m i64) (nd i64) (sh !i64-vec) (sz i64) (cap i64)) -> !i64-vec
@@ -973,9 +968,7 @@
       ((fx= mode 1)
        (if (fx>= j r)
          (bm25-and-win-loop p0 i0 e0 w0 ps pos ends ws r sh shsz dnorm del has-del? nd win h sz k (if (fx> shsz 0) 2 3) 0 base)
-         (let* ((pj (vec-ref ps j))
-                (ej (i32-vec-ref ends j))
-                (c0 (i32-vec-ref pos j))
+         (let* ((pj (vec-ref ps j)) (ej (i32-vec-ref ends j)) (c0 (i32-vec-ref pos j))
                 (cur (gallop-seek pj c0 ej base)))
            (cond
              ((fx>= cur ej) (heap-drain h sz nil))
@@ -1049,8 +1042,7 @@
     (if (fx>= i ej) rs
       (let* ((ev (i64-vec-ref pj i)) (d (post-doc ev)))
         (if (fx> d max-d) rs
-          (let* ((h (fxand (fxshr (fx* (fxxor d (fxshr d 16)) 2654435761) 16) mask))
-                 (idx0 (i32-vec-ref ht h)))
+          (let* ((h (fxand (fxshr (fx* (fxxor d (fxshr d 16)) 2654435761) 16) mask)) (idx0 (i32-vec-ref ht h)))
             (if (fx< idx0 0)
               (opt-ht-slice pj (fx+ i 1) ej w dnorm ht rd mask max-d rs)
               (let ((idx (if (fx= (i32-vec-ref rd idx0) d) idx0 (ht-find-idx ht rd mask d (fxand (fx+ h 1) mask) 63))))
@@ -1225,8 +1217,7 @@
              (ftsindex-has-deleted? idx) nd (i32-vec-make cap -1) (i32-vec-make r0-len 0)
              (f64-vec-make r0-len 0.0) mask 0 -1 t h k -1 0 0.0 0.0 0.0)))
         ((and (fx= r 0) (fx> opt-n 16)
-              (let* ((span0 (fx+ (slices-max-doc (list s0) nd -1) 1))
-                     (ac (fxshr (fx+ span0 16383) 14)))
+              (let* ((span0 (fx+ (slices-max-doc (list s0) nd -1) 1)) (ac (fxshr (fx+ span0 16383) 14)))
                 (and (fx> span0 0) (fx<= (fx* opt-n ac) (fxshl (sum-slice-len opt-sl 0) 2)))))
          (let* ((ometa (fill-slice-meta opt-sl 0 (vec-make opt-n (termslice-posts s0)) (i32-vec-make opt-n 0) (f64-vec-make opt-n 0.0)))
                 ((opos !i32-vec) (fill-slice-pos opt-sl 0 (i32-vec-make opt-n 0)))
@@ -1237,8 +1228,7 @@
         (t
          (let* ((all-rest (append rest-req opt-sl)) (tot (fx+ r opt-n))
                 (use-gallop? (and (fx<= opt-n 16)
-                                  (or (fx< (fx* r0-len 8) (max-slice-len all-rest 0))
-                                      (fx< (fxshl r0-len 4) nd))))
+                                  (or (fx< (fx* r0-len 8) (max-slice-len all-rest 0)) (fx< (fxshl r0-len 4) nd))))
                 (meta (fill-slice-meta all-rest 0 (vec-make tot (termslice-posts s0)) (i32-vec-make tot 0) (f64-vec-make tot 0.0)))
                 ((pos !i32-vec) (fill-slice-pos all-rest 0 (i32-vec-make tot 0))))
            (if use-gallop?
@@ -1307,10 +1297,7 @@
       (let ((wid (fxshr base 10)))
         (if (or (fx<= shsz 0) (fx> (fxshr (i64-vec-ref sh 0) 24) wid))
           (let* ((add-sz
-                   (cond
-                     ((fx>= sz k) 0)
-                     (has-del? (or-count-live win 0 tc base del 0))
-                     (t tc)))
+                   (cond ((fx>= sz k) 0) (has-del? (or-count-live win 0 tc base del 0)) (t tc)))
                  (nsz (imin k (fx+ sz add-sz)))
                  ((h1 !f64-vec) (or-drain-win win 0 tc base del has-del? h sz k))
                  ((w1 !f64-vec) (or-reset-win win 0 tc)))
