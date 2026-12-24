@@ -1967,3 +1967,27 @@
             (ptr-put-i64! rv 1 a))
           (if (or (!= a 1) (!= b 0)) (return fail)))
         (return (bit-or retire 8))))))
+
+;; Section 13: Synchronous host dispatch.
+
+;; Phase 0 owner, 1 R1 worker, 2 serve loop, 3 queued reply. Seal state: absent -1, ready 0, trapped 1.
+;; Down means dead/stopped at admission, dead/missing reply at completion. Only shutdown may lack a reply.
+(def adm_s_rpc_plan ((op i64) (phase i64) (seal i64) (down i64) (trap i64) (owner i64)) -> i64
+  (if (or (u> phase 3) (u> op 26) (and (> op 7) (< op 20))) (return -1))
+  (if (= op 20)
+    (progn
+      (if (< seal 0) (return -17))
+      (if (!= seal 0) (return -13))))
+  (if (= phase 3)
+    (return (if (or (!= trap 0) (and (!= op 0) (!= down 0))) -14 0)))
+  ;; Extended callbacks require R1, whereas vector wire commands require the serve loop.
+  (if (= phase 2)
+    (if (or (= op 21) (and (>= op 5) (<= op 7))) (return -12))
+    (if (>= op 22) (return -12)))
+  (if (= phase 0)
+    (progn
+      (if (= owner 0) (return -5))
+      (if (= op 20) (return 0))))
+  (if (or (!= down 0) (!= trap 0)) (return -14))
+  ;; Only seal and point/range reads interrupt the R1 wait on an engine trap.
+  (return (if (and (= phase 1) (or (= op 6) (= op 7) (= op 20))) 1 0)))
