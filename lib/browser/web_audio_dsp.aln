@@ -178,10 +178,10 @@
   (def- scale-list ((xs (list f64)) (inv f64) (acc (list f64))) -> (list f64)
     (if (null xs) (reverse acc) (scale-list (cdr xs) inv (cons (f64* (car xs) inv) acc))))
 
-  ;; Scale monic polynomial coefficients `c[k]` by `inv_r^k` for radial pole-margin test `|z| < r`.
-  (def- radial-scale-poly ((xs (list f64)) (inv-r f64) (pow f64) (acc (list f64))) -> (list f64)
+  ;; Normalize and apply the radial margin in one pass, retaining the two rounding steps.
+  (def- radial-scale-poly ((xs (list f64)) (inv-a0 f64) (inv-r f64) (pow f64) (acc (list f64))) -> (list f64)
     (if (null xs) (reverse acc)
-      (radial-scale-poly (cdr xs) inv-r (f64* pow inv-r) (cons (f64* (car xs) pow) acc))))
+      (radial-scale-poly (cdr xs) inv-a0 inv-r (f64* pow inv-r) (cons (f64* (f64* (car xs) inv-a0) pow) acc))))
 
   ;; One Schur-Cohn step lowering monic polynomial `p` of degree `m` (`len = m + 1`) to degree `m - 1`.
   (def- schur-cohn-step ((pv f64-vec) (m i64) (km f64) (denom f64) (j i64) (acc (list f64))) -> (list f64)
@@ -212,9 +212,7 @@
       ((not (f64> (fabs (car fb)) 1.0e-15)) nil)
       (t
        (let* ((trimmed (trim-poly fb))
-              (norm (scale-list trimmed (f64/ 1.0 (car trimmed)) nil))
-              (r-max (f64- 1.0 margin))
-              (scaled (radial-scale-poly norm (f64/ 1.0 r-max) 1.0 nil)))
+              (scaled (radial-scale-poly trimmed (f64/ 1.0 (car trimmed)) (f64/ 1.0 (f64- 1.0 margin)) 1.0 nil)))
          (and (all-finite-p scaled) (schur-cohn-loop scaled))))))
 
   ;; Complex number `(re . im)` helper: multiply `(ar, ai)` by `(br, bi)`.

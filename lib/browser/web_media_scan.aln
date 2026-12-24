@@ -3,7 +3,7 @@
 ;;; 100% pure (--caps none --strict-types), zero image/SVG codec imports, zero JS VM imports, Wasm32-clean.
 
 (module browser.web_media_scan
-  (export web-extract-all-subresources web-collect-inline-media-json web-json-escape)
+  (export web-extract-all-subresources web-collect-inline-media-json web-json-escape web-json-append!)
 
   (import result :as res)
   (import browser.limits :as lim)
@@ -30,15 +30,13 @@
         ((and (fx= a 0) (fx= b n)) s)
         (t (sub s a b)))))
 
-  ;; Find first byte index in s[i, n) requiring JSON string escaping (< 32, '"', or '\'), or n if clean.
+  ;; Bulk-scan ASCII spans. Preserve non-ASCII bytes verbatim, even for non-UTF-8 inputs.
   (def- json-esc-scan ((s str) (i i64) (n i64)) -> i64
-    (if (fx>= i n)
-      n
-      (let ((b (lim/lim-b-at s i)))
-        (if (or (fx< b 32) (fx= b 34) (fx= b 92)) i (json-esc-scan s (fx+ i 1) n)))))
+    (let ((p (bytes-find-json-special s i n)))
+      (if (and (fx< p n) (fx>= (lim/lim-b-at s p) 128)) (json-esc-scan s (fx+ p 1) n) p)))
 
   ;; Push JSON-escaped bytes for s[i, n) into sb using bulk-slice copies across clean spans.
-  (def- json-esc-into! ((s str) (i i64) (n i64) (sb !strbuf)) -> !strbuf
+  (def- json-esc-into! ((s str) (i i64) (n i64) (sb !strbuf) (short-bf bool) (lower bool)) -> !strbuf
     (if (fx>= i n)
       sb
       (let* ((p (json-esc-scan s i n))
@@ -46,14 +44,19 @@
         (if (fx>= p n)
           s0
           (let* ((b (lim/lim-b-at s p))
-                 (ec (cond ((fx= b 34) 34) ((fx= b 92) 92) ((fx= b 8) 98) ((fx= b 12) 102)
+                 (ec (cond ((or (fx= b 34) (fx= b 92)) b) ((and short-bf (fx= b 8)) 98) ((and short-bf (fx= b 12)) 102)
                            ((fx= b 10) 110) ((fx= b 13) 114) ((fx= b 9) 116) (t 0))))
             (if (fx> ec 0)
-              (json-esc-into! s (fx+ p 1) n (strbuf-push-byte! (strbuf-push-byte! s0 92) ec))
-              (let* (((s1 !strbuf) (strbuf-push-str! s0 "\\u00"))
-                     ((s2 !strbuf) (strbuf-push-byte! s1 (_cu/hex-hi (fxand (fxshr b 4) 15))))
-                     ((s3 !strbuf) (strbuf-push-byte! s2 (_cu/hex-hi (fxand b 15)))))
-                (json-esc-into! s (fx+ p 1) n s3))))))))
+              (json-esc-into! s (fx+ p 1) n (strbuf-push-byte! (strbuf-push-byte! s0 92) ec) short-bf lower)
+              (let* ((lo (fxand b 15))
+                     ((s1 !strbuf) (strbuf-push-str! s0 "\\u00"))
+                     ((s2 !strbuf) (strbuf-push-byte! s1 (fx+ 48 (fxshr b 4))))
+                     ((s3 !strbuf) (strbuf-push-byte! s2 (if lower (_cu/hex-nib lo) (_cu/hex-hi lo)))))
+                (json-esc-into! s (fx+ p 1) n s3 short-bf lower))))))))
+
+  ;; Preserve the wire dialect: short backspace/form-feed escapes and lowercase hex are independent.
+  (def web-json-append! ((sb !strbuf) (s str) (short-bf bool) (lower bool)) -> !strbuf
+    (json-esc-into! s 0 (len s) sb short-bf lower))
 
   ;; Escape a string for safe embedding inside JSON double quotes (zero-alloc fast path when clean).
   (def web-json-escape ((s str)) -> str
@@ -62,7 +65,7 @@
         s
         (let* (((s0 !strbuf) (strbuf-new (fx+ n 16)))
                ((s1 !strbuf) (if (fx> p 0) (strbuf-push-slice! s0 s 0 p) s0)))
-          (strbuf-to-str (json-esc-into! s p n s1))))))
+          (strbuf-to-str (json-esc-into! s p n s1 t nil))))))
 
   ;; --- URL auditing & resolution (http/https only, SSRF/private IPs blocked) ---
 
@@ -358,17 +361,12 @@
                      (scan-tag-2attrs s nx n k1 k1n k2 k2n
                        (if m1 val v1) (or h1 m1) (if m2 val v2) (or h2 m2))))))))))))
 
-  ;; End of a whitespace-delimited token in s[i, n) (always advances past any non-whitespace byte).
-  (def- scan-ws-end ((s str) (i i64) (n i64)) -> i64
-    (if (or (fx>= i n) (_cu/ws?-2 (lim/lim-b-at s i))) i (scan-ws-end s (fx+ i 1) n)))
-
   ;; Scan rel tokens zero-alloc: true iff "stylesheet" is present and "alternate" is absent (case-insensitive).
   (def- rel-scan ((rel str) (i i64) (n i64) (has-ss bool) (has-alt bool)) -> bool
     (let ((a (skip-ws rel i n)))
       (if (fx>= a n)
         (and has-ss (not has-alt))
-        (let* ((e (scan-ws-end rel a n))
-               (nxt (if (fx> e a) e (fx+ a 1))))
+        (let ((nxt (skip-unq-to rel a n)))
           (rel-scan rel nxt n
             (or has-ss (tag-ci-eq? rel a nxt "stylesheet" 10))
             (or has-alt (tag-ci-eq? rel a nxt "alternate" 9)))))))
@@ -930,11 +928,11 @@
   (def- push-inline-item! ((sb !strbuf) (first bool) (k str) (kd str) (pay str)) -> !strbuf
     (let* (((s1 !strbuf) (if first sb (strbuf-push-byte! sb 44)))
            ((s2 !strbuf) (strbuf-push-str! s1 "{\"key\":\""))
-           ((s3 !strbuf) (json-esc-into! k 0 (len k) s2))
+           ((s3 !strbuf) (web-json-append! s2 k t nil))
            ((s4 !strbuf) (strbuf-push-str! s3 "\",\"kind\":\""))
            ((s5 !strbuf) (strbuf-push-str! s4 kd))
            ((s6 !strbuf) (strbuf-push-str! s5 "\",\"payload\":\""))
-           ((s7 !strbuf) (json-esc-into! pay 0 (len pay) s6)))
+           ((s7 !strbuf) (web-json-append! s6 pay t nil)))
       (strbuf-push-str! s7 "\"}")))
 
   ;; Classify one candidate special start tag s[t0, te) for inline-media collection via O(1) html5_tags id.

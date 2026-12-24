@@ -712,6 +712,7 @@
                     "tests/browser/test_browser_w9c_raster.aln --bin "
                     tmp "/tw9c_c && "
                     (run-bin-zero (cat tmp "/tw9c_c") "--call main") " && "
+                    "./build/alien --lib-dir lib -O2 --strict-types --file tests/browser/test_browser_w10f_media.aln --bin " tmp "/tw10f && " (run-bin-zero (cat tmp "/tw10f") "--call main") " && "
                     "./build/alien --lib-dir lib -O2 --file tests/browser/test_browser_regress.aln --bin " tmp "/treg && "
                     (run-bin-zero (cat tmp "/treg") "--call main") " && "
                     "./build/alien --lib-dir lib -O1 --check-contracts --file tests/browser/test_browser_regress.aln --bin " tmp "/treg_c && "

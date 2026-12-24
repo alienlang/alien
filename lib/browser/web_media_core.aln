@@ -21,9 +21,11 @@
   (import browser.bitmap_types :as pt)
   (import browser.legacy_parse :as lh)
   (import browser.web_media_cold :as wmc)
+  (import browser.web_media_scan :as scan)
   (def- se? ((a str) (b str)) -> bool (if (fx< (len a) 0) (se? a b) (equal a b)))
 
-  (def web-json-escape ((s str)) -> str (wmc/web-json-escape s))
+  (def web-json-escape ((s str)) -> str
+    (strbuf-to-str (scan/web-json-append! (strbuf-new (fx+ (len s) 16)) s nil t)))
 
   (def web-h5-subresources-json ((base-url str) (raw-html str) (max-css i64) (max-imgs i64) (max-aud i64)) -> str
     (wmc/web-h5-subresources-json base-url raw-html max-css max-imgs max-aud))
@@ -203,30 +205,7 @@
                (n (strbuf-len sb)))
           (if (or (fx= n 0) (fx>= n cap)) "" (strbuf-to-str sb))))))
 
-  ;; Run-scanning JSON string escaper writing directly into sb (eliminates 64 KiB-512 KiB temp string copy).
-  (def- json-esc-scan ((s str) (i i64) (n i64)) -> i64
-    (if (fx>= i n)
-      n
-      (let ((b (byte s i)))
-        (if (or (fx< b 32) (fx= b 34) (fx= b 92)) i (json-esc-scan s (fx+ i 1) n)))))
-
-  (def- json-esc-into! ((s str) (i i64) (n i64) (sb !strbuf)) -> !strbuf
-    (if (fx>= i n)
-      sb
-      (let* ((p (json-esc-scan s i n))
-             ((s0 !strbuf) (if (fx> p i) (strbuf-push-slice! sb s i p) sb)))
-        (if (fx>= p n)
-          s0
-          (let* ((b (byte s p))
-                 (ec (cond ((fx= b 34) 34) ((fx= b 92) 92) ((fx= b 8) 98) ((fx= b 12) 102)
-                           ((fx= b 10) 110) ((fx= b 13) 114) ((fx= b 9) 116) (t 0))))
-            (if (fx> ec 0)
-              (json-esc-into! s (fx+ p 1) n (strbuf-push-byte! (strbuf-push-byte! s0 92) ec))
-              (let* (((s1 !strbuf) (strbuf-push-str! s0 "\\u00"))
-                     ((s2 !strbuf) (strbuf-push-byte! s1 (_cu/hex-hi (fxand (fxshr b 4) 15))))
-                     ((s3 !strbuf) (strbuf-push-byte! s2 (_cu/hex-hi (fxand b 15)))))
-                (json-esc-into! s (fx+ p 1) n s3))))))))
-
+  ;; Stream each inline payload into the response without an intermediate escaped copy.
   (def- inl-items-go ((doc h5/HtmlDoc) (ds (list wmc/InlineMediaDesc)) (first bool) (sb !strbuf)) -> str
     (if (null ds)
       (strbuf-to-str (strbuf-push-byte! sb 93))
@@ -242,9 +221,9 @@
                  ((b4 !strbuf) (strbuf-push-str! b3 "\",\"kind\":\""))
                  ((b5 !strbuf) (strbuf-push-str! b4 k))
                  ((b6 !strbuf) (strbuf-push-str! b5 "\",\"nid\":"))
-                 ((b7 !strbuf) (strbuf-push-str! b6 (str (wmc/inlinemediadesc-nid d))))
+                 ((b7 !strbuf) (strbuf-push-i64! b6 (wmc/inlinemediadesc-nid d)))
                  ((b8 !strbuf) (strbuf-push-str! b7 ",\"payload\":\""))
-                 ((b9 !strbuf) (json-esc-into! pl 0 (len pl) b8))
+                 ((b9 !strbuf) (scan/web-json-append! b8 pl t nil))
                  ((b10 !strbuf) (strbuf-push-str! b9 "\"}")))
             (inl-items-go doc (cdr ds) nil b10))))))
 

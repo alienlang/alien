@@ -33,37 +33,26 @@
 
   (def- trim ((s str)) -> str
     (let* ((n (len s)) (a (skip-ws s 0 n)) (b (trim-r s n a)))
-      (if (fx>= a b) "" (sub s a b))))
+      (if (and (fx= a 0) (fx= b n)) s (sub s a b))))
 
   (def- strip-pat-go ((s str) (lo str) (i i64) (n i64) (pat str) (pl i64) (sb !strbuf)) -> str
     (if (fx>= i n)
       (strbuf-to-str sb)
       (let ((p (string-find lo pat i)))
         (if (fx< p 0)
-          (strbuf-to-str (strbuf-push-str! sb (sub s i n)))
-          (strip-pat-go s lo (fx+ p pl) n pat pl (strbuf-push-str! sb (sub s i p)))))))
+          (strbuf-to-str (strbuf-push-slice! sb s i n))
+          (strip-pat-go s lo (fx+ p pl) n pat pl (strbuf-push-slice! sb s i p))))))
 
   (def- strip-ci ((s str) (pat str)) -> str
     (let ((lo (bytes-ascii-downcase s)) (pl (len pat)))
       (if (fx< (string-find lo pat 0) 0) s (strip-pat-go s lo 0 (len s) pat pl (strbuf-new (len s))))))
 
-  ;; Sniff supported image format strictly from magic bytes (fail-closed: returns "" on unknown).
-  (def- sniff-img-fmt ((raw str)) -> str
-    (let ((n (len raw)))
-      (cond
-        ((and (fx>= n 8) (fx= (lim/lim-b-at raw 0) 137) (fx= (lim/lim-b-at raw 1) 80) (fx= (lim/lim-b-at raw 2) 78) (fx= (lim/lim-b-at raw 3) 71)
-              (fx= (lim/lim-b-at raw 4) 13) (fx= (lim/lim-b-at raw 5) 10) (fx= (lim/lim-b-at raw 6) 26) (fx= (lim/lim-b-at raw 7) 10))
-         "png")
-        ((and (fx>= n 3) (fx= (lim/lim-b-at raw 0) 255) (fx= (lim/lim-b-at raw 1) 216) (fx= (lim/lim-b-at raw 2) 255)) "jpeg")
-        ((and (fx>= n 6) (or (se? (sub raw 0 6) "GIF87a") (se? (sub raw 0 6) "GIF89a"))) "gif")
-        ((and (fx>= n 12) (se? (sub raw 0 4) "RIFF") (se? (sub raw 8 12) "WEBP")) "webp")
-        ((and (fx>= n 2) (fx= (lim/lim-b-at raw 0) 66) (fx= (lim/lim-b-at raw 1) 77)) "bmp")
-        (t
-         (let ((i (skip-ws raw 0 n)))
-           (cond
-             ((and (fx<= (fx+ i 4) n) (se? (bytes-ascii-downcase (sub raw i (fx+ i 4))) "<svg")) "svg")
-             ((and (fx<= (fx+ i 5) n) (se? (bytes-ascii-downcase (sub raw i (fx+ i 5))) "<?xml")) "svg")
-             (t "")))))))
+  ;; Only consider XML after the fixed binary signatures have failed.
+  (def- svg-prefix? ((raw str) (n i64)) -> bool
+    (let ((i (skip-ws raw 0 n)))
+      (and (fx<= (fx+ i 4) n) (fx= (byte raw i) 60)
+           (or (se? (bytes-ascii-downcase (sub raw i (fx+ i 4))) "<svg")
+               (and (fx<= (fx+ i 5) n) (se? (bytes-ascii-downcase (sub raw i (fx+ i 5))) "<?xml"))))))
 
   ;; Strip benign W3C SVG/XLink xmlns declarations so sec_validate's literal `http://` check passes on standard SVGs.
   (def- sanitize-svg-xmlns ((raw str)) -> str
@@ -105,31 +94,33 @@
                      (if (fx< mi mr) mi mr))))
       (if (fx> (len raw-bytes) max-in)
         (res/Err "ERR_LIMIT: image payload exceeds max_image_bytes")
-        (let* ((fmt (sniff-img-fmt raw-bytes))
+        (let* ((n (len raw-bytes))
                (ilim (img/image-limits md md max-px max-b))
                (clim (ic/codec-limits md md max-px max-b max-in 1 1048576)))
           (cond
-            ((se? fmt "jpeg")
+            ;; JPEG SOI followed by a marker prefix (FF D8 FF).
+            ((and (fx>= n 3) (fx= (bytes-u16be-at raw-bytes 0) 65496) (fx= (byte raw-bytes 2) 255))
              (match (jpg/jpeg-decode-image-opts raw-bytes (jpg/jpeg-opts ilim t))
                ((res/Err e) (res/Err (cat "ERR_DECODE_JPEG: " e)))
                ((res/Ok im) (register-img im md l))))
-            ((se? fmt "png")
+            ;; Both halves of the PNG signature (89504E47 0D0A1A0A).
+            ((and (fx>= n 8) (fx= (bytes-u32be-at raw-bytes 0) 2303741511) (fx= (bytes-u32be-at raw-bytes 4) 218765834))
              (match (png/png-decode-image-opts raw-bytes ilim)
                ((res/Err e) (res/Err (cat "ERR_DECODE_PNG: " e)))
                ((res/Ok im) (register-img im md l))))
-            ((se? fmt "gif")
+            ((and (fx>= n 6) (or (string-eq-at raw-bytes 0 "GIF87a") (string-eq-at raw-bytes 0 "GIF89a")))
              (match (gif/gif-decode-opts raw-bytes clim)
                ((res/Err e) (res/Err (cat "ERR_DECODE_GIF: " e)))
                ((res/Ok im) (register-img im md l))))
-            ((se? fmt "webp")
+            ((and (fx>= n 12) (string-eq-at raw-bytes 0 "RIFF") (string-eq-at raw-bytes 8 "WEBP"))
              (match (webp/webp-decode-opts raw-bytes clim)
                ((res/Err e) (res/Err (cat "ERR_DECODE_WEBP: " e)))
                ((res/Ok im) (register-img im md l))))
-            ((se? fmt "bmp")
+            ((and (fx>= n 2) (fx= (bytes-u16be-at raw-bytes 0) 16973)) ;; BM
              (match (bmp/bmp-decode-opts raw-bytes clim)
                ((res/Err e) (res/Err (cat "ERR_DECODE_BMP: " e)))
                ((res/Ok im) (register-img im md l))))
-            ((se? fmt "svg")
+            ((svg-prefix? raw-bytes n)
              (let ((clean (sanitize-svg-xmlns raw-bytes)))
                (if (sv/svg-has-external-ref? clean)
                  (res/Err "ERR_SVG_SEC: SVG contains script, active event handler, or external URL reference")
@@ -150,17 +141,7 @@
       (if (or (fx<= bw 0) (fx<= bh 0) (fx> bw 4096) (fx> bh 4096)
               (fx< (u8-vec-len rgba) (fxshl (fx* bw bh) 2)))
         ""
-        (let* ((need (fxshl (fx* bw bh) 2))
-               ((s0 !strbuf) (strbuf-new 8))
-               ((s1 !strbuf) (strbuf-push-byte! s0 (fxand bw 255)))
-               ((s2 !strbuf) (strbuf-push-byte! s1 (fxand (fxshr bw 8) 255)))
-               ((s3 !strbuf) (strbuf-push-byte! s2 (fxand (fxshr bw 16) 255)))
-               ((s4 !strbuf) (strbuf-push-byte! s3 (fxand (fxshr bw 24) 255)))
-               ((s5 !strbuf) (strbuf-push-byte! s4 (fxand bh 255)))
-               ((s6 !strbuf) (strbuf-push-byte! s5 (fxand (fxshr bh 8) 255)))
-               ((s7 !strbuf) (strbuf-push-byte! s6 (fxand (fxshr bh 16) 255)))
-               ((s8 !strbuf) (strbuf-push-byte! s7 (fxand (fxshr bh 24) 255))))
-          (cat (strbuf-to-str s8) (bytes-from-tvec rgba 0 need))))))
+        (cat (bytes-u32 bw) (bytes-u32 bh) (bytes-from-tvec rgba 0 (fxshl (fx* bw bh) 2))))))
 
   (def web-decode-image-packed ((raw str) (max-dim i64) (lims lim/BrowserLimits)) -> (res/Result str str)
     (match (web-decode-image-entry raw max-dim lims)
@@ -172,7 +153,7 @@
       ((and (fx>= b 65) (fx<= b 90)) (fx- b 65))
       ((and (fx>= b 97) (fx<= b 122)) (fx- b 71))
       ((and (fx>= b 48) (fx<= b 57)) (fx+ b 4))
-      ((fx= b 43) 62) ((fx= b 47) 63) ((fx= b 61) -2) ((_cu/ws?-2 b) -3) (t -1)))
+      ((fx= b 43) 62) ((fx= b 47) 63) ((fx= b 61) -2) (t -1)))
 
   (def- strip-ws-go ((s str) (i i64) (n i64) (sb !strbuf)) -> str
     (if (fx>= i n) (strbuf-to-str sb)
@@ -189,20 +170,13 @@
          (cond
            ((or (fx< v0 0) (fx< v1 0) (fx= v2 -1) (fx= v3 -1))
             (res/Err "ERR_BASE64: invalid base64 character"))
-           ((and (fx= v2 -2) (fx= v3 -2))
-            (if (fx< (fx+ i 4) n) (res/Err "ERR_BASE64: trailing bytes after padding")
-              (res/Ok (strbuf-to-str (strbuf-push-byte! sb (fxor (fxshl v0 2) (fxshr v1 4)))))))
-           ((fx= v2 -2) (res/Err "ERR_BASE64: malformed padding"))
-           ((fx= v3 -2)
-            (if (fx< (fx+ i 4) n) (res/Err "ERR_BASE64: trailing bytes after padding")
-              (let* (((s1 !strbuf) (strbuf-push-byte! sb (fxor (fxshl v0 2) (fxshr v1 4))))
-                     ((s2 !strbuf) (strbuf-push-byte! s1 (fxand (fxor (fxshl v1 4) (fxshr v2 2)) 255))))
-                (res/Ok (strbuf-to-str s2)))))
+           ((and (fx= v2 -2) (not (fx= v3 -2))) (res/Err "ERR_BASE64: malformed padding"))
+           ((and (fx= v3 -2) (fx< (fx+ i 4) n)) (res/Err "ERR_BASE64: trailing bytes after padding"))
            (t
             (let* (((s1 !strbuf) (strbuf-push-byte! sb (fxor (fxshl v0 2) (fxshr v1 4))))
-                   ((s2 !strbuf) (strbuf-push-byte! s1 (fxand (fxor (fxshl v1 4) (fxshr v2 2)) 255)))
-                   ((s3 !strbuf) (strbuf-push-byte! s2 (fxand (fxor (fxshl v2 6) v3) 255))))
-              (b64-decode-go s (fx+ i 4) n s3))))))))
+                   ((s2 !strbuf) (if (fx= v2 -2) s1 (strbuf-push-byte! s1 (fxand (fxor (fxshl v1 4) (fxshr v2 2)) 255)))))
+              (if (fx= v3 -2) (res/Ok (strbuf-to-str s2))
+                (b64-decode-go s (fx+ i 4) n (strbuf-push-byte! s2 (fxand (fxor (fxshl v2 6) v3) 255)))))))))))
 
   (def- b64-decode ((raw str)) -> (res/Result str str)
     (let* ((clean (strip-ws-go raw 0 (len raw) (strbuf-new (len raw)))) (n (len clean)))
