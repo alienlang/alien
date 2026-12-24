@@ -165,16 +165,20 @@
       (let ((v (i32-vec-ref a p)) (x (f64-vec-ref w p)))
         (and (fx>= v 0) (fx< v n) (f64< 1e-100 x) (f64< x 1e100) (arcs-dir-w-ok? a w n (fx+ p 1) m)))))
 
-  ;; 6-GP-param ZERO-MISPREDICT loop-free BCE row validator for undirected unweighted CSR:
-  ;; When v != u, [off[u], off[u+1]) and [off[v], off[v+1]) are disjoint so off[v] <= q < off[v+1] implies q != p automatically!
-  ;; Fuses (a[q] == u) and (mates[q] == p) via XOR-OR into one branch; falls back to check-row-unit only if a self-loop is seen.
-  (def- check-row-unit-nf ((off i32-vec) (a i32-vec) (mates i32-vec) (p i64) (end i64) (u i64)) -> bool
-    (if (fx>= p end) t
+  ;; Single-loop 6-GP-param ZERO-MISPREDICT loop-free validator across all rows u=0..n-1 (eliminates 16,384 calls + BCE preheaders!).
+  ;; Returns 1 if all arcs [p..m) are valid and loop-free, else -(u+1) so caller falls back to check-row-unit starting at row u.
+  (def- arcs-undir-unit-flat ((off i32-vec) (a i32-vec) (mates i32-vec) (p i64) (end i64) (u i64)) -> i64
+    (if (fx< p end)
       (let ((q (i32-vec-ref mates p)) (v (i32-vec-ref a p)))
-        (and (fx>= v 0) (fx< v (fx- (len off) 1)) (not (fx= v u))
-             (fx>= q (i32-vec-ref off v)) (fx< q (i32-vec-ref off (fx+ v 1)))
-             (fx= (fxor (fxxor (i32-vec-ref a q) u) (fxxor (i32-vec-ref mates q) p)) 0)
-             (check-row-unit-nf off a mates (fx+ p 1) end u)))))
+        (if (and (fx>= v 0) (fx< v (fx- (len off) 1)) (not (fx= v u))
+                 (fx>= q (i32-vec-ref off v)) (fx< q (i32-vec-ref off (fx+ v 1)))
+                 (fx= (fxor (fxxor (i32-vec-ref a q) u) (fxxor (i32-vec-ref mates q) p)) 0))
+          (arcs-undir-unit-flat off a mates (fx+ p 1) end u)
+          (fx- -1 u)))
+      (let ((u1 (fx+ u 1)))
+        (if (fx>= u1 (fx- (len off) 1))
+          1
+          (arcs-undir-unit-flat off a mates end (i32-vec-ref off (fx+ u1 1)) u1)))))
 
   ;; General fallback row validator allowing self-loops (v == u, q != p); returns updated uloop (>= 0) or -1 on malformed CSR.
   (def- check-row-unit ((off i32-vec) (a i32-vec) (mates i32-vec) (p i64) (end i64) (uloop i64)) -> i64
@@ -186,22 +190,33 @@
           (check-row-unit off a mates (fx+ p 1) end (if (fx= v u) (fxor uloop 1) uloop))
           -1))))
 
-  ;; Outer row loop for bijection-certified validator on undirected unweighted CSR: 0 (bad), 1 (ok, loop-free), 2 (ok, has loop).
-  (def- arcs-undir-unit-check ((off i32-vec) (a i32-vec) (mates i32-vec) (u i64) (lo i64) (lp i64)) -> i64
+  ;; Slow fallback row loop starting from row u when a self-loop or error is encountered.
+  (def- arcs-undir-unit-slow ((off i32-vec) (a i32-vec) (mates i32-vec) (u i64) (lo i64) (lp i64)) -> i64
     (let ((n (fx- (len off) 1)))
       (if (fx>= u n)
         (fx+ 1 lp)
-        (let ((hi (i32-vec-ref off (fx+ u 1))))
-          (if (and (fx= lp 0) (check-row-unit-nf off a mates lo hi u))
-            (arcs-undir-unit-check off a mates (fx+ u 1) hi 0)
-            (let ((res (check-row-unit off a mates lo hi (fxor (fxshl u 1) lp))))
-              (if (fx< res 0) 0
-                (arcs-undir-unit-check off a mates (fx+ u 1) hi (fxand res 1)))))))))
+        (let* ((hi (i32-vec-ref off (fx+ u 1)))
+               (res (check-row-unit off a mates lo hi (fxor (fxshl u 1) lp))))
+          (if (fx< res 0) 0
+            (arcs-undir-unit-slow off a mates (fx+ u 1) hi (fxand res 1)))))))
+
+  ;; Outer entrypoint for bijection-certified validator on undirected unweighted CSR: 0 (bad), 1 (ok, loop-free), 2 (ok, has loop).
+  (def- arcs-undir-unit-check ((off i32-vec) (a i32-vec) (mates i32-vec) (u i64) (lo i64) (lp i64)) -> i64
+    (let ((n (fx- (len off) 1)))
+      (cond
+        ((not (fx= (fxand (len a) 1) 0)) 0)
+        ((fx>= u n) (fx+ 1 lp))
+        ((fx= lp 0)
+         (let ((r (arcs-undir-unit-flat off a mates lo (i32-vec-ref off (fx+ u 1)) u)))
+           (if (fx> r 0) r
+             (let ((fu (fx- -1 r)))
+               (arcs-undir-unit-slow off a mates fu (i32-vec-ref off fu) 0)))))
+        (t (arcs-undir-unit-slow off a mates u lo lp)))))
 
   ;; Entrypoint for bijection-certified validator on undirected unweighted CSR.
   (def- arcs-undir-unit-ok? ((off i32-vec) (a i32-vec) (mates i32-vec) (n i64) (u i64) (lo i64)) -> bool
     (if (fx>= u n) t
-      (and (fx= (fxand (len a) 1) 0) (fx> (arcs-undir-unit-check off a mates u lo 0) 0))))
+      (fx> (arcs-undir-unit-check off a mates u lo 0) 0)))
 
   ;; Bijection-certified validator for undirected weighted CSR, certifying reciprocal weights on forward mates q > p.
   (def- arcs-undir-w-ok? ((off i32-vec) (a i32-vec) (w f64-vec) (mates i32-vec) (n i64) (u i64) (p i64) (end i64) (bal i64)) -> bool
@@ -365,21 +380,21 @@
       (let ((c (i32-vec-ref src i)))
         (widen-tri-sum src (i64-vec-set out i c) (fx+ i 1) n (fx+ acc c)))))
 
-  ;; 6-GP-param BRANCHLESS 0-BCE simple-check + degree-oriented DAG row builder for n <= 16384 & len(sda) == 262144.
-  ;; Precondition: off/a already bijection-validated (0 <= v < n <= 16384, loop-free). uduq = (u << 34) | (du << 18) | qo.
-  (def- orient-row-16k ((sda !i32-vec) (off i32-vec) (a i32-vec) (p i64) (end i64) (uduq i64)) -> !i32-vec
+  ;; 6-GP-param 1-COMPARE 0-BCE simple-check + degree-oriented DAG row builder for n <= 16384 & len(sda) == 262144.
+  ;; duuq packs (du << 32) | (u << 18) | qo so (du, u) < (dv, v) is ONE single integer compare duu < ((dv << 14) | v)!
+  (def- orient-row-16k ((sda !i32-vec) (off i32-vec) (a i32-vec) (p i64) (end i64) (duuq i64)) -> !i32-vec
     (if (or (fx>= p end) (fx< (i32-vec-len sda) 262144))
-      (i32-vec-set sda 262143 (fxand uduq 262143))
+      (i32-vec-set sda 262143 (fxand duuq 262143))
       (let* ((v (fxand (i32-vec-ref a p) 16383))
-             (u (fxshr uduq 34)) (st (fx+ u 1)))
+             (duu (fxshr duuq 18))
+             (st (fx+ (fxand duu 16383) 1)))
         (if (fx= (i32-vec-ref sda v) st)
           (i32-vec-set sda 262143 -1)
           (let* (((s1 !i32-vec) (i32-vec-set sda v st))
-                 (du (fxand (fxshr uduq 18) 65535))
                  (dv (fx- (i32-vec-ref off (fx+ v 1)) (i32-vec-ref off v)))
-                 (keep (if (or (fx< du dv) (and (fx= du dv) (fx< u v))) 1 0))
-                 (qo (fxand uduq 262143)))
-            (orient-row-16k (i32-vec-set s1 qo v) off a (fx+ p 1) end (fx+ uduq keep)))))))
+                 (keep (if (fx< duu (fxor (fxshl dv 14) v)) 1 0))
+                 (qo (fxand duuq 262143)))
+            (orient-row-16k (i32-vec-set s1 qo v) off a (fx+ p 1) end (fx+ duuq keep)))))))
 
   ;; Outer row loop for 0-BCE simple-check + degree-oriented DAG build into 262144-slot sda.
   (def- orient-rows-16k ((sda !i32-vec) (off i32-vec) (a i32-vec) (u i64) (n i64) (lo i64) (qo i64)) -> !i32-vec
@@ -388,7 +403,7 @@
       (let* ((hi (i32-vec-ref off (fx+ u 1))) (du (fx- hi lo))
              ((s1 !i32-vec) (i32-vec-set sda (fx+ n u) qo))
              ((s2 !i32-vec) (if (fx= du 0) s1
-                              (orient-row-16k s1 off a lo hi (fxor (fxshl u 34) (fxor (fxshl du 18) qo)))))
+                              (orient-row-16k s1 off a lo hi (fxor (fxshl du 32) (fxor (fxshl u 18) qo)))))
              (qo1 (if (fx= du 0) qo (i32-vec-ref s2 262143))))
         (if (fx< qo1 0) s2
           (orient-rows-16k s2 off a (fx+ u 1) n hi qo1)))))
