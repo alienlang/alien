@@ -402,11 +402,10 @@
          (c1 (req-cell! cells "c-1" "w1"))
          (n4 (req-cell! cells "node-4" "w1"))
          (vmm-loc (len (s/split-lines (read-file "bench/alien_os/uk_web/uk_vmm.c"))))
-         (go-loc (len (s/split-lines (read-file "bench/alien_os/uk_web/uk_wire_probe.go"))))
          (leaves-loc (len (s/split-lines (read-file "bench/alien_os/uk_web/uk_vmm_leaves.aln"))))
          (sys-loc (len (s/split-lines (read-file "bench/alien_os/uk_web/uk_vmm_sys.aln"))))
-         (tot-loc (+ vmm-loc go-loc))
-         (delta-loc (- tot-loc 2100)))
+         (main-loc (len (s/split-lines (read-file "bench/alien_os/uk_web/uk_vmm_main.aln"))))
+         (delta-loc (- vmm-loc 2100)))
     (string-join
       (list
         "## Footprint, GC heap telemetry, and non-.aln LOC"
@@ -444,11 +443,12 @@
              (f2 (/ (req-pos! c1 "srv_hwm_kib" "c-1/w1") 1024.0)) " MiB, `node-4` "
              (f2 (/ (req-pos! n4 "srv_hwm_kib" "node-4/w1") 1024.0)) " MiB.")
         "- **Measurement scope:** The recorded sizes and timings predate the move of Linux system calls into `uk_vmm_sys.aln`. The source counts below describe the current tree."
-        (cat "- **Host C and Go source:** " (f0 (f64 tot-loc)) " lines vs 2,100 in Wave 3 (" (str delta-loc) " lines). The guest contains no C or hand-written assembly.")
-        (cat "  - `uk_vmm.c`: " (f0 (f64 vmm-loc)) " lines, down from 864 before the system-call split.")
-        (cat "  - `uk_wire_probe.go`: " (f0 (f64 go-loc)) " lines. `uk_http_probe.aln` checks HTTP/1.1 conformance and exact W4 bytes.")
+        (cat "- **Host C source:** " (f0 (f64 vmm-loc)) " lines vs 2,100 lines of C and Go in Wave 3 (" (str delta-loc) " lines). The guest contains no C or hand-written assembly.")
+        (cat "  - `uk_vmm.c`: " (f0 (f64 vmm-loc)) " lines, down from 864 before the system-call split. It starts threads, installs the signal handler, reads CPUID, and turns mapped addresses into slices.")
+        "  - The test probes are Alien: `uk_wire_probe.aln` checks raw frames, and `uk_http_probe.aln` checks HTTP/1.1 conformance and exact W4 bytes."
         (cat "- **Host Typed Alien-S source:** `uk_vmm_leaves.aln` handles pure operations (" (f0 (f64 leaves-loc))
-             " lines). `uk_vmm_sys.aln` handles Linux system calls and VMM setup (" (f0 (f64 sys-loc)) " lines)."))
+             " lines). `uk_vmm_sys.aln` handles Linux system calls and VMM setup (" (f0 (f64 sys-loc))
+             " lines). `uk_vmm_main.aln` handles control flow (" (f0 (f64 main-loc)) " lines)."))
       "\n")))
 
 ;; Number of arms recorded in a results document (`arm_cores` entries, O(1) map size).
@@ -520,7 +520,7 @@
         "- **Shared pure HTTP/1.1 engine and benchmark handlers:** `lib/web/h1.aln` provides the transport-agnostic RFC 9112 parser, serializer, `H1Conn` state machine, and unified 2 MiB heap-footprint credit account (`--caps try`, zero `acr_net`/`!actors`/`!fs-ro`), re-exported by `lib/web/server.aln`. Both Linux `bench/web/bench_web_alien.aln` and AlienOS `bench/alien_os/uk_web/uk_alienweb.aln` import the exact same pure handlers from `bench/web/bench_web_handlers.aln`."
         "- **Overload never truncates a response:** the engine writes the first byte of a response only when the admission credit covers its largest unsent remainder or the TX ring has room for all of it. Otherwise a GET, HEAD or OPTIONS request stays unconsumed and parked until the peer acknowledges data or credit is freed. Other methods park before their handler runs, until the largest response they may produce is sure to fit. The 2 MiB budget keeps separate shares for that response (262,272 B by default), for new connection slots (192 KiB) and for one full upload; slots, header caches and buffered request heads always leave the first and the last free, only a POST response may use the first, and when request buffers reach their limit one connection at a time may go on, so uploads always finish and a stalled one does not hold up other requests. Queued GET responses stop lower still, so peers that never read do not lock out uploads or new connections. One response may take at most half the budget (about 1 MB with 2 MiB), however high `max-resp-bytes` is; a larger one is a 500, and a body whose buffers can never fit is an immediate 413. Header caches stop at 821 KB, about 280 small-header connections per I/O vCPU; connections beyond that parse every request in full, so a vCPU that polls several queues with more connections needs a larger budget to keep its peak throughput. SPSC completions draw on credit reserved before submission. A response that is still cut (for example by a stalled peer timeout) ends in an immediate TCP RST, even behind a zero window, never in a clean FIN."
         "- **Freestanding Ring-0 kernel and static W^X ELF64 linking:** `uk_os.o` (`uk_guest_{layout,pal,virtio,l3,tcp,os}.aln`, strict-unpriv MIR verified) provides the 13 `alienos_pal_*` leaves (RFC 8439 ChaCha20 fast-key-erasure DRBG, per-vCPU 64 MiB lossless O(log P) segment-tree bitmap heap shard, atomic monotonic/realtime TSC clocks) and decoupled circular-ring multi-queue `aos_*` TCP/VirtIO leaves. `uk_elf_link.aln` statically links `uk_os.o` + `uk_alienweb.o` into 3 disjoint 4 KiB-aligned W^X `PT_LOAD` segments (`R E` `.text` at `0x400000`, `R` `.rodata` at `0x700000`, `RW` `.data/.bss` at `0x800000`, unmapped Page 0 and per-vCPU 4 KiB stack guard pages)."
-        "- **VMM boundary:** `uk_vmm_leaves.aln` handles CLI/IP parsing, ELF64 validation, W^X page tables, prefault planning and `NETLINK_ROUTE` messages. `uk_vmm.c` coordinates threads and checks ABI layouts. The `vmm_sys_tap_claim` helper in `uk_vmm_sys.aln` locks the TAP interface by index, so alternate names cannot bypass the lock. Both active and disabled queue counts must be zero."
+        "- **VMM boundary:** `uk_vmm_leaves.aln` handles CLI/IP parsing, ELF64 validation, W^X page tables, prefault planning and `NETLINK_ROUTE` messages. `uk_vmm_main.aln` holds the control flow: arguments, boot order, thread roles, shutdown and errors. `uk_vmm.c` only makes the calls that Typed Alien-S cannot express yet. The `vmm_sys_tap_claim` helper in `uk_vmm_sys.aln` locks the TAP interface by index, so alternate names cannot bypass the lock. Both active and disabled queue counts must be zero."
         ""
         "## Results (median of rounds, req/s, `[p25..p75]`, p50 / p99 us, server CPU us/req)"
         ""

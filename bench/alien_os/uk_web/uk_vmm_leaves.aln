@@ -1,4 +1,4 @@
-;;; Pure freestanding Typed Alien-S host VMM leaves for bench/alien_os/uk_web/uk_vmm.c.
+;;; Pure freestanding Typed Alien-S host VMM leaves of the AlienOS KVM VMM.
 ;;; Compiled directly with:
 ;;;   build/alien --target x86-64-none -O2 --verify-ir --file bench/alien_os/uk_web/uk_vmm_leaves.aln \
 ;;;               --out-obj uk_vmm_leaves.o --emit-mir uk_vmm_leaves.mir
@@ -1530,7 +1530,7 @@
 ;; bytes, 8 MiB per queue from q_gpa), rdx / rcx = the shared region (0xA00000 ELF, 0x200000 flat; 2 MiB), r8 / r9 =
 ;; v's VirtIO-MMIO window (4 KiB per queue from 0xd0000000); rip = the ELF entry (meta@0) or the flat image entry
 ;; (0x100000 + CLI entry_off); rsp = 8 below the top of v's stack (ELF: 256 KiB slices from 0x200000, whose top word
-;; uk_vmm.c sets to the fatal-return address; flat: 64 KiB slices below 0x90000). cli is the CLI block (dev_lo,
+;; the VMM sets to the fatal-return address; flat: 64 KiB slices below 0x90000). cli is the CLI block (dev_lo,
 ;; dev_hi) and lay the guest layout record (is_elf@0, q_gpa@24, see vmm_build_prefault_list). Returns 0 or -1.
 (def vmm_fill_regs ((r (slice u8 mut)) (cli (slice u8)) (lay (slice u8)) (meta (slice u8)) (v i64)) -> i64
   (if (or (< (len r) 144) (< (len cli) 608) (< (len lay) 56) (< (len meta) 8) (< v 0) (>= v 8)) (return -1))
@@ -2019,11 +2019,11 @@
 ;; ceil((m1 - m0) / 2) @24, so the read lies in [c - h, c + h]). A bracket with 0 < m0 <= m1 and m1 - m0 < 199999 ns
 ;; (so h < 100 us, the vmm_tsc_check limit) replaces the record when none is kept yet (c = 0), when it is at most 20 us
 ;; or when it is narrower than the kept one; wrapped, reversed or wider brackets are never kept, so a stall on every try
-;; leaves c = 0 and both uk_vmm.c and vmm_tsc_check fail closed. For vCPU 0 (first != 0) a replacement also stores its
+;; leaves c = 0 and both the VMM and vmm_tsc_check fail closed. For vCPU 0 (first != 0) a replacement also stores its
 ;; realtime midpoint as the boot wall clock in wall when 0 < r0 <= r1 and r1 - r0 < 200 us; otherwise a wall clock kept
 ;; from an earlier bracket is carried forward by the change of c when that is in [0, 1 s], else cleared to 0, so a new
 ;; TSC sample is never paired with a stale wall clock. Returns 1 once the kept bracket is at most 20 us and, for vCPU 0,
-;; wall is set; else 0 to sample again (uk_vmm.c stops after 64 tries, keeping the narrowest bracket for vmm_tsc_check
+;; wall is set; else 0 to sample again (the VMM stops after 64 tries, keeping the narrowest bracket for vmm_tsc_check
 ;; to judge; vCPU 0 may then boot with wall = 0, which the guest PAL reports as no synchronized wall clock).
 (def vmm_tsc_bracket ((ts (slice u8 mut)) (wall (slice u8 mut)) (s (slice u8)) (first i64)) -> i64
   (if (or (< (len ts) 32) (< (len wall) 8) (< (len s) 40)) (return 1))
@@ -2060,7 +2060,7 @@
   (if (< (len cli) 608) (return 0x100000020))
   (return (bit-or 0x100000020 (if (!= (load-u64 cli 96) 0) 2051 0))))
 
-;; ioctl names of the vmm_plan_* ops (one per line, indexed by vmm_plan_op), used in uk_vmm.c error messages.
+;; ioctl names of the vmm_plan_* ops (one per line, indexed by vmm_plan_op), used in VMM error messages.
 (const-bytes VMM_IOCTL_NAMES "VHOST_SET_FEATURES
 VHOST_SET_MEM_TABLE
 KVM_IOEVENTFD
@@ -2091,7 +2091,7 @@ VHOST_NET_SET_BACKEND")
       (set! i (+ i 1)))
     (return (+ n 1))))
 
-;; Builds queue k's vhost-net bring-up ioctl plan for uk_vmm.c run_plan over fds (int[8]: vm, vhost, tap, kick0, kick1,
+;; Builds queue k's vhost-net bring-up ioctl plan for vmm_sys_run_plan over fds (int[8]: vm, vhost, tap, kick0, kick1,
 ;; call0, call1, cal): VHOST_SET_FEATURES (VIRTIO_F_VERSION_1) and VHOST_SET_MEM_TABLE (one region: the queue's 8 MiB
 ;; window at q_gpa + k * 8 MiB, mapped at host address mem + that GPA), then per virtqueue i a datamatch-i KVM_IOEVENTFD
 ;; on its QueueNotify register (0xd0000050 + k * 4 KiB, no exit to userspace), VHOST_SET_VRING_KICK,
@@ -2337,7 +2337,7 @@ VHOST_NET_SET_BACKEND")
   (let ((key i64 (cond ((> idx 0) idx) ((or (!= retry 0) (>= (len name) 16)) -1) (t 0))))
     (return (call-leaf vmm_build_rtnl_getlink req seq key name))))
 
-;; Return 0 for live single queue, 1 for initially down, 2 for hold-down with atexit restore. Both 1 and 2
+;; Return 0 for live single queue, 1 for initially down, 2 for hold-down with restore in vmm_x_exit. Both 1 and 2
 ;; need link-up once every device is live. A failed post-attach check must not change the link.
 (def vmm_link_plan ((li (slice u8)) (nq i64)) -> i64
   (if (or (< nq 1) (> nq 8) (!= (call-leaf vmm_tap_queues li nq) 0)) (return -1))

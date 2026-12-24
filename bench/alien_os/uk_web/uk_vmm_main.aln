@@ -1,0 +1,704 @@
+;;; Typed Alien-S control flow of the AlienOS KVM VMM: command line, boot sequence, thread roles, shutdown, error exit.
+;;; Concatenated after uk_vmm_leaves.aln and uk_vmm_sys.aln by uk_web_build.aln (same flags and verification).
+;;;
+;;; The control flow is a set of steps, one exported leaf each, all with the same signature. uk_vmm.c only runs them:
+;;; every thread has a role id and calls step after step, giving each one the scratch arenas, the role's two memory
+;;; windows (vmm_x_win) and the result r of the last request. A step returns
+;;;   request << 8 | next step   request 0: none; 1: CPUID, r = leaf 1 ECX << 32 | leaf 0x80000007 EDX; 2: install
+;;;                              vmm_x_signal for SIGINT, SIGTERM and SIGUSR1; 3 + id: pthread_create of role id
+;;;   0                          the role is finished and its thread returns
+;;;   a negative error           C continues with step 2 (vmm_x_exit) and r = the error
+;;; A new step starts wherever a role needs fresh windows, a request, or a large callee tree: alien-ir-verify re-checks
+;;; a tree in every calling context, so each one hangs directly under one step.
+;;;
+;;; Roles: 0..7 vCPU, 8..15 vhost preparation of queue id - 8, 16 TAP setup, 17 kernel image load, 18 main. Nobody
+;;; calls pthread_join: a role publishes a completion word (vmm_x_done) that vmm_x_join waits for.
+;;;   vCPU threads  10 vcreate -> 19 vwait -> 11 vsetup -> 12 vrun <-> 13 vhost
+;;;   main          3 boot -> 4 spawn (once per thread) -> 5 memory -> 6 meet -> 7 ready -> 8 kick -> 9 finish
+;;;   main, 1 vCPU  3 boot -> 4 spawn -> 10 vcreate -> 5 memory -> 11 vsetup -> 7 ready -> 12 vrun <-> 13 vhost
+;;;                 -> 9 finish
+;;;   others        14 tap_open -> 15 tap_finish; 16 image_open -> 17 image_load [-> 18 image_whole]; 20 prepare
+;;;
+;;; C lays the four arenas out back to back (io0 454656 B, io1 450560 B, io2 16384 B, io3 4096 B), so io0_addr locates
+;;; all of them. They are separate parameters because a leaf may not receive two mutable slices of one buffer. Uses on
+;;; top of the map in uk_vmm_sys.aln:
+;;;   io0[348160..364544)  main: /proc/self/cmdline text (--kernel keeps pointing into it)
+;;;   io0[364544..369408)  19 x 256 B per-role error line
+;;;   io0[453632..453708)  19 x u32 completion futex words
+;;;   io2[0..4096)         image role: kernel header       io2[4096..4144)   TAP role: link record
+;;;   io2[8192..11264)     image role: page permissions    io2[0..16384)     main: finish text, after every join
+;;;   io2[11264..13312)    8 x 256 B per-vCPU report input io3[1152..2176)   8 x 128 B per-vCPU report values
+;;;   io3[0..40)           TAP role: descriptors, plan     io3[64..704)      image role: segment table
+;;;   io3[0..1152)         main: finish state copy, after every join
+
+;; Linux errno texts, one line per errno (an empty line has no text), as printed by glibc strerror in the C locale.
+(const-bytes VMM_ERRNO "Success
+Operation not permitted
+No such file or directory
+No such process
+Interrupted system call
+Input/output error
+No such device or address
+Argument list too long
+Exec format error
+Bad file descriptor
+No child processes
+Resource temporarily unavailable
+Cannot allocate memory
+Permission denied
+Bad address
+Block device required
+Device or resource busy
+File exists
+Invalid cross-device link
+No such device
+Not a directory
+Is a directory
+Invalid argument
+Too many open files in system
+Too many open files
+Inappropriate ioctl for device
+Text file busy
+File too large
+No space left on device
+Illegal seek
+Read-only file system
+Too many links
+Broken pipe
+Numerical argument out of domain
+Numerical result out of range
+Resource deadlock avoided
+File name too long
+No locks available
+Function not implemented
+Directory not empty
+Too many levels of symbolic links
+
+No message of desired type
+Identifier removed
+Channel number out of range
+Level 2 not synchronized
+Level 3 halted
+Level 3 reset
+Link number out of range
+Protocol driver not attached
+No CSI structure available
+Level 2 halted
+Invalid exchange
+Invalid request descriptor
+Exchange full
+No anode
+Invalid request code
+Invalid slot
+
+Bad font file format
+Device not a stream
+No data available
+Timer expired
+Out of streams resources
+Machine is not on the network
+Package not installed
+Object is remote
+Link has been severed
+Advertise error
+Srmount error
+Communication error on send
+Protocol error
+Multihop attempted
+RFS specific error
+Bad message
+Value too large for defined data type
+Name not unique on network
+File descriptor in bad state
+Remote address changed
+Can not access a needed shared library
+Accessing a corrupted shared library
+.lib section in a.out corrupted
+Attempting to link in too many shared libraries
+Cannot exec a shared library directly
+Invalid or incomplete multibyte or wide character
+Interrupted system call should be restarted
+Streams pipe error
+Too many users
+Socket operation on non-socket
+Destination address required
+Message too long
+Protocol wrong type for socket
+Protocol not available
+Protocol not supported
+Socket type not supported
+Operation not supported
+Protocol family not supported
+Address family not supported by protocol
+Address already in use
+Cannot assign requested address
+Network is down
+Network is unreachable
+Network dropped connection on reset
+Software caused connection abort
+Connection reset by peer
+No buffer space available
+Transport endpoint is already connected
+Transport endpoint is not connected
+Cannot send after transport endpoint shutdown
+Too many references: cannot splice
+Connection timed out
+Connection refused
+Host is down
+No route to host
+Operation already in progress
+Operation now in progress
+Stale file handle
+Structure needs cleaning
+Not a XENIX named type file
+No XENIX semaphores available
+Is a named type file
+Remote I/O error
+Disk quota exceeded
+No medium found
+Wrong medium type
+Operation canceled
+Required key not available
+Key has expired
+Key has been revoked
+Key was rejected by service
+Owner died
+State not recoverable
+Operation not possible due to RF-kill
+Memory page has hardware error")
+
+;; g_x: id of the last spawned role @0, vCPU whose kvm_run page main maps @8, {address, length} of the image role's
+;; window @16, and @32.. per vCPU the device it must start (vmm_x_vhost). g_tid: Linux thread id of each vCPU.
+(static-buf g_x 96 :align 64)
+(static-buf g_tid 64 :align 64)
+;; TAP role while it attaches the queues: netlink sequence counter, and socket / ifindex / claim results.
+(static-buf g_tap_seq 4 :align 4)
+(static-buf g_tap_out 32 :align 8)
+;; Line values of the final report (main only).
+(static-buf g_report 392 :align 8)
+
+;; One (bytes ...) literal per leaf keeps its .rodata address in a register, as strict-unpriv MIR requires.
+(def- vmm_x_put_unknown ((out (slice u8 mut)) (pos i64)) -> i64
+  (return (call-leaf vmm_put_raw out pos (bytes "Unknown error "))))
+(def- vmm_x_put_name ((out (slice u8 mut))) -> i64 (return (call-leaf vmm_put_raw out 0 (bytes "uk_vmm: "))))
+(def- vmm_x_put_kvm ((out (slice u8 mut))) -> i64
+  (return (call-leaf vmm_put_raw out 0 (bytes "uk_vmm: open /dev/kvm: "))))
+
+;; Appends the text of errno e to out at pos; returns the new offset.
+(def vmm_put_strerror ((out (slice u8 mut)) (pos i64) (e i64)) -> i64
+  (if (or (< pos 0) (> pos (len out))) (return pos))
+  (slice-sub dst out pos (- (len out) pos))
+  (let ((n i64 (call-leaf vmm_copy_line dst VMM_ERRNO e)))
+    (if (> n 0) (return (+ pos n)))
+    (return (call-leaf vmm_put_dec out (call-leaf vmm_x_put_unknown out pos) e))))
+
+;; Formats the "uk_vmm: ..." line of error r (queue k's plan when k >= 0, vmm_g_err_decode) into b.
+;; Returns its length, or 0 when the error was already reported.
+(def vmm_x_fmt_err ((b (slice u8 mut)) (r i64) (k i64)) -> i64
+  (if (< (len b) 256) (return 0))
+  (call-leaf vmm_x_put_name b)
+  (slice-sub m b 8 96)
+  (let ((e i64 (call-leaf vmm_g_err_decode r k m)) (n i64 8))
+    (if (< e 0) (return 0))
+    (while (and (< n 104) (!= (at b n) 0)) (set! n (+ n 1)))
+    (if (> e 0)
+      (progn
+        (put-u16! b n 0x203a)
+        (set! n (call-leaf vmm_put_strerror b (+ n 2) e))))
+    (put! b n 10)
+    (return (+ n 1))))
+
+;; Request `req` (see the file header), to be followed by step `next`.
+(def- vmm_x_request ((req i64) (next i64)) -> i64 (return (bit-or (shl req 8) next)))
+
+;; Continues with step 7, which needs the CPUID words for an ELF guest.
+(def- vmm_x_to_ready () -> i64
+  (return (call-leaf vmm_x_request (if (!= (load-u64 g_scalars 16) 0) 1 0) 7)))
+
+;; The error value that makes step 2 exit with `code` without a message.
+(def- vmm_x_quit ((code i64)) -> i64 (return (- -281474976710656 code)))
+
+;; Tags error rc of queue k's vhost ioctl plan with k, which vmm_x_exit needs to name the failing ioctl.
+(def- vmm_x_plan_err ((rc i64) (k i64)) -> i64 (return (- rc (shl (+ k 1) 32))))
+
+;; Publishes that role id finished and wakes its waiters.
+(def vmm_x_done ((io0 (slice u8 mut)) (io0_addr i64) (id i64)) -> i64
+  (if (or (= io0_addr 0) (< (len io0) 454656) (< id 0) (> id 18)) (return -22))
+  (let ((off i64 (+ 453632 (shl id 2))))
+    (atomic-store-rel-u32! io0 off 1)
+    (let ((_w i64 (linux-syscall 202 (+ io0_addr off) 129 2147483647 0 0 0))) (set! _w 0))
+    (return 0)))
+
+;; Waits until role id published its completion. Any number of threads may wait, before or after it.
+(def vmm_x_join ((io0 (slice u8 mut)) (io0_addr i64) (id i64)) -> i64
+  (if (or (= io0_addr 0) (< (len io0) 454656) (< id 0) (> id 18)) (return -22))
+  (let ((off i64 (+ 453632 (shl id 2))))
+    (while (= (atomic-load-acq-u32 io0 off) 0)
+      (let ((_w i64 (linux-syscall 202 (+ io0_addr off) 128 0 0 0 0))) (set! _w 0)))
+    (return 0)))
+
+;; Waits for roles lo..lo+n-1.
+(def- vmm_x_join_range ((io0 (slice u8 mut)) (io0_addr i64) (lo i64) (n i64)) -> i64
+  (let ((i i64 0))
+    (while (< i n)
+      (call-leaf vmm_x_join io0 io0_addr (+ lo i))
+      (set! i (+ i 1)))
+    (return 0)))
+
+;; Memory windows C passes to a step of role id: which = 0 / 1 guest RAM address / length, 2 / 3 the role's own memory
+;; (kvm_run page of a vCPU, of vCPU g_x[8] for main; the g_x[16] buffer for the image role). A length is 0 until its
+;; address is known. A role uses a window only in a step entered after the owner's barrier or join.
+(def vmm_x_win ((id i64) (which i64)) -> i64
+  (let ((a i64 0)
+        (n i64 0)
+        (v i64 (if (= id 18) (load-u64 g_x 8) id)))
+    (cond
+      ((< which 2) (set! a (load-u64 g_fl 16)) (set! n (load-u64 g_scalars 32)))
+      ((= id 17) (set! a (load-u64 g_x 16)) (set! n (load-u64 g_x 24)))
+      ((and (>= v 0) (< v 8))
+       (set! a (load-u64 g_vcpu_meta (+ (shl v 6) 8)))
+       (set! n (load-u64 g_scalars 24))))
+    (return
+      (cond
+        ((= (bit-and which 1) 0) a)
+        ((= a 0) 0)
+        (t n)))))
+
+;; Makes [addr, addr + n) the image role's window.
+(def- vmm_x_set_win ((addr i64) (n i64)) -> i64 (put-u64! g_x 16 addr) (put-u64! g_x 24 n) (return 0))
+
+;; 1 when main runs the only vCPU itself (one vCPU, one queue), else 0.
+(def- vmm_x_single () -> i64
+  (return (if (and (= (load-u64 g_cli 24) 1) (= (load-u64 g_cli 32) 1)) 1 0)))
+
+;; Signal handler body. SIGUSR1 only interrupts KVM_RUN. SIGINT and SIGTERM reach it only in single-vCPU mode, on the
+;; main thread that runs vCPU 0: request the stop and make the next KVM_RUN return at once.
+(def vmm_x_signal ((sig i64) (run (slice u8 mut))) -> i64
+  (if (= sig 10) (return 0))
+  (call-leaf vmm_g_request_stop)
+  (if (>= (len run) 2) (put! run 1 1))
+  (return 0))
+
+;; Applies the "key value" argument pairs of cmdline text c (NUL-terminated words, the first is the program name)
+;; located at c_addr. Returns 0, or -1 for an unterminated word, bad option or missing value.
+(def vmm_x_cli ((c (slice u8)) (c_addr i64)) -> i64
+  (let ((p i64 0) (n i64 (len c)) (k i64 0) (kn i64 0) (word i64 0))
+    (if (and (> n 0) (!= (at c (- n 1)) 0)) (return -1))
+    (while (< p n)
+      (let ((b i64 p))
+        (while (and (< p n) (!= (at c p) 0)) (set! p (+ p 1)))
+        (if (and (> word 0) (= (bit-and word 1) 0))
+          (progn
+            (slice-sub ks c k kn)
+            (slice-sub vs c b (- p b))
+            (if (< (call-leaf vmm_g_cli_opt ks vs (+ c_addr b)) 0) (return -1))))
+        (set! k b)
+        (set! kn (- p b)))
+      (set! word (+ word 1))
+      (set! p (+ p 1)))
+    ;; After the program name and whole pairs the word count is odd.
+    (return (if (and (> word 0) (= (bit-and word 1) 0)) -1 0))))
+
+;; Reads /proc/self/cmdline (the unmodified argv strings) into io0 and applies it. Returns 0, -1 for a usage error (also
+;; for a command line of 16 KiB or more), or vmm_err.
+(def- vmm_x_args ((io0 (slice u8 mut)) (io0_addr i64)) -> i64
+  (call-leaf vmm_put_cstr io0 168044 (bytes "/proc/self/cmdline"))
+  (let ((fd i64 (linux-syscall 257 -100 (+ io0_addr 168044) 0x80000 0)) (n i64 0) (r i64 1))
+    (if (< fd 0) (return (call-leaf vmm_err 73 (- 0 fd))))
+    (while (and (> r 0) (< n 16384))
+      (set! r (linux-syscall 0 fd (+ io0_addr (+ 348160 n)) (- 16384 n)))
+      (if (> r 0) (set! n (+ n r))))
+    (let ((_c i64 (linux-syscall 3 fd))) (set! _c 0))
+    (if (< r 0) (return (call-leaf vmm_err 73 (- 0 r))))
+    (if (>= n 16384) (return -1))
+    (slice-sub c io0 348160 n)
+    (return (call-leaf vmm_x_cli c (+ io0_addr 348160)))))
+
+;; Role to spawn after role `last` (-1 at the start): TAP, image, one preparation role per queue, then the vCPUs.
+;; Returns -1 after the last preparation role and -2 after the last vCPU.
+(def vmm_x_next_role ((last i64) (nq i64) (ncpu i64)) -> i64
+  (cond
+    ((< last 0) (return 16))
+    ((= last 16) (return 17))
+    ((= last 17) (return 8))
+    ((>= last 8) (return (if (< (- last 7) nq) (+ last 1) -1)))
+    (t (return (if (< (+ last 1) ncpu) (+ last 1) -2)))))
+
+;; Step 1: first step of role id.
+(def vmm_x_enter ((io0 (slice u8 mut)) (io1 (slice u8 mut)) (io2 (slice u8 mut)) (io3 (slice u8 mut))
+                  (io0_addr i64) (mem (slice u8 mut)) (run (slice u8 mut)) (id i64) (r i64)) -> i64
+  (return (cond ((< id 8) 10) ((< id 16) 20) ((= id 16) 14) ((= id 17) 16) (t 3))))
+
+;; Step 2: prints error r unless vmm_x_quit made it, restores a TAP link this VMM took down and ends the process. The
+;; first caller wins; any other thread stops here.
+(def vmm_x_exit ((io0 (slice u8 mut)) (io1 (slice u8 mut)) (io2 (slice u8 mut)) (io3 (slice u8 mut))
+                 (io0_addr i64) (mem (slice u8 mut)) (run (slice u8 mut)) (id i64) (r i64)) -> i64
+  (let ((v i64 (- 0 r)) (code i64 1) (off i64 (+ 364544 (shl (bit-and id 31) 8))))
+    (if (>= v 281474976710656)
+      (set! code (- v 281474976710656))
+      (progn
+        (slice-sub b io0 off 256)
+        (let ((n i64 (call-leaf vmm_x_fmt_err b (- 0 (bit-and v 0xffffffff)) (- (shr v 32) 1))))
+          (if (> n 0) (call-leaf vmm_sys_write_all 2 b (+ io0_addr off) n)))))
+    (call-leaf vmm_g_claim_exit)
+    (call-leaf vmm_g_restore_link io0 io0_addr)
+    (while (= 1 1)
+      (let ((_e i64 (linux-syscall 231 code))) (set! _e 0)))
+    (return 0)))
+
+;; Step 3 (main): command line, signal mask, /dev/kvm. Exits with 2 on a usage error and 77 without KVM.
+(def vmm_x_boot ((io0 (slice u8 mut)) (io1 (slice u8 mut)) (io2 (slice u8 mut)) (io3 (slice u8 mut))
+                 (io0_addr i64) (mem (slice u8 mut)) (run (slice u8 mut)) (id i64) (r i64)) -> i64
+  (let ((e i64 (call-leaf vmm_g_init io0 io0_addr)))
+    (if (< e 0) (return e)))
+  (let ((a i64 (call-leaf vmm_x_args io0 io0_addr)))
+    (if (= a -1)
+      (progn (call-leaf vmm_g_usage io0 io0_addr) (return (call-leaf vmm_x_quit 2))))
+    (if (< a 0) (return a)))
+  (let ((f i64 (call-leaf vmm_g_cli_finish io0 io0_addr)))
+    (if (= f -1) (return (call-leaf vmm_x_quit 2)))
+    (if (< f 0) (return f)))
+  (let ((s i64 (call-leaf vmm_g_sigctl io0 io0_addr 0)))
+    (if (< s 0) (return s)))
+  (let ((k i64 (call-leaf vmm_g_kvm_open io0 io0_addr)))
+    (if (= k -77)
+      (progn
+        (slice-sub b io0 369152 256)
+        (let ((n i64 (call-leaf vmm_put_strerror b (call-leaf vmm_x_put_kvm b) (call-leaf vmm_g_info 6))))
+          (put! b n 10)
+          (call-leaf vmm_sys_write_all 2 b (+ io0_addr 369152) (+ n 1)))
+        (return (call-leaf vmm_x_quit 77))))
+    (if (< k 0) (return k)))
+  (put-u64! g_x 0 -1)
+  (return (call-leaf vmm_x_request 2 4)))
+
+;; Step 4 (main): check signal installation before the first role, then each pthread_create before the next role.
+;; Unlike pthread_create, sigaction returns -1, not an errno. Build CPUID templates while preparation roles work.
+(def vmm_x_spawn ((io0 (slice u8 mut)) (io1 (slice u8 mut)) (io2 (slice u8 mut)) (io3 (slice u8 mut))
+                  (io0_addr i64) (mem (slice u8 mut)) (run (slice u8 mut)) (id i64) (r i64)) -> i64
+  (let* ((last i64 (load-u64 g_x 0))
+         (next i64 (call-leaf vmm_x_next_role last (load-u64 g_cli 32) (load-u64 g_cli 24))))
+    (if (!= r 0)
+      (progn
+        (if (= last -1) (return (call-leaf vmm_err 79 0)))
+        (return (call-leaf vmm_err (cond ((= last 16) 75) ((= last 17) 76) ((>= last 8) 77) (t 78)) r))))
+    (if (= next -1)
+      (let ((c i64 (call-leaf vmm_g_init_cpuid io0 io0_addr io1)))
+        (if (< c 0) (return c))
+        (if (!= (call-leaf vmm_x_single) 0) (return 10))
+        (set! next 0)))
+    (if (< next 0) (return 5))
+    (put-u64! g_x 0 next)
+    (return (call-leaf vmm_x_request (+ next 3) 4))))
+
+;; Step 5 (main): waits for the image role, which mapped guest RAM, and registers it with KVM.
+(def vmm_x_memory ((io0 (slice u8 mut)) (io1 (slice u8 mut)) (io2 (slice u8 mut)) (io3 (slice u8 mut))
+                   (io0_addr i64) (mem (slice u8 mut)) (run (slice u8 mut)) (id i64) (r i64)) -> i64
+  (call-leaf vmm_x_join io0 io0_addr 17)
+  (let ((m i64 (call-leaf vmm_g_set_mem_region io0 io0_addr)))
+    (if (< m 0) (return m)))
+  (return (if (!= (call-leaf vmm_x_single) 0) 11 6)))
+
+;; Step 6 (main, vCPU threads): releases the vCPUs into their setup and waits until all have finished it.
+(def vmm_x_meet ((io0 (slice u8 mut)) (io1 (slice u8 mut)) (io2 (slice u8 mut)) (io3 (slice u8 mut))
+                 (io0_addr i64) (mem (slice u8 mut)) (run (slice u8 mut)) (id i64) (r i64)) -> i64
+  (let ((n i64 (+ (load-u64 g_cli 24) 1)))
+    (call-leaf vmm_g_barrier io0 io0_addr 0 n)
+    (call-leaf vmm_g_barrier io0 io0_addr 2 n)
+    (return (call-leaf vmm_x_to_ready))))
+
+;; Step 7 (main): finalizes an ELF guest's PAL page (r = the CPUID words). Then it runs vCPU 0 itself, or releases the
+;; vCPU threads into the guest and sleeps until SIGINT or SIGTERM.
+(def vmm_x_ready ((io0 (slice u8 mut)) (io1 (slice u8 mut)) (io2 (slice u8 mut)) (io3 (slice u8 mut))
+                  (io0_addr i64) (mem (slice u8 mut)) (run (slice u8 mut)) (id i64) (r i64)) -> i64
+  (if (!= (load-u64 g_scalars 16) 0)
+    (let ((f i64 (call-leaf vmm_g_finalize_pal io0 io0_addr io1 mem (shr r 32) (bit-and r 0xffffffff))))
+      (if (< f 0) (return f))))
+  (if (!= (call-leaf vmm_x_single) 0)
+    (let ((s i64 (call-leaf vmm_g_sigctl io0 io0_addr 1)))
+      (if (< s 0) (return s))
+      (let ((e i64 (call-leaf vmm_g_vcpu_enter io0 io0_addr 0)))
+        (return (if (< e 0) e 12)))))
+  (call-leaf vmm_g_barrier io0 io0_addr 3 (+ (load-u64 g_cli 24) 1))
+  (let ((s i64 (call-leaf vmm_g_sigctl io0 io0_addr 2)))
+    (if (< s 0) (return s)))
+  (call-leaf vmm_g_request_stop)
+  (return 8))
+
+;; Step 8 (main, vCPU threads): gets vCPU g_x[8] out of KVM_RUN, one per call. immediate_exit covers a vCPU between its
+;; stop check and KVM_RUN, the signal one inside it.
+(def vmm_x_kick ((io0 (slice u8 mut)) (io1 (slice u8 mut)) (io2 (slice u8 mut)) (io3 (slice u8 mut))
+                 (io0_addr i64) (mem (slice u8 mut)) (run (slice u8 mut)) (id i64) (r i64)) -> i64
+  (let ((v i64 (bit-and (load-u64 g_x 8) 7)) (ncpu i64 (load-u64 g_cli 24)))
+    (put! run 1 1)
+    (let ((_k i64 (linux-syscall 234 (linux-syscall 39) (load-u64 g_tid (shl v 3)) 10))) (set! _k 0))
+    (if (< (+ v 1) ncpu)
+      (progn (put-u64! g_x 8 (+ v 1)) (return 8)))
+    (call-leaf vmm_x_join_range io0 io0_addr 0 ncpu)
+    (return 9)))
+
+;; Step 9 (main): prints UK_STATS / UK_MEM / UK_HEAP / UK_SPSC_STATS, tears vhost down and exits with 0.
+(def vmm_x_finish ((io0 (slice u8 mut)) (io1 (slice u8 mut)) (io2 (slice u8 mut)) (io3 (slice u8 mut))
+                   (io0_addr i64) (mem (slice u8 mut)) (run (slice u8 mut)) (id i64) (r i64)) -> i64
+  (slice-sub fb io3 0 1152)
+  (call-leaf vmm_x_join_range io0 io0_addr 8 (call-leaf vmm_g_info 1))
+  (let ((ncpu i64 (call-leaf vmm_g_info 0))
+        (nq i64 (call-leaf vmm_g_info 1))
+        (mem_addr i64 (call-leaf vmm_g_info 3)))
+    (if (or (< ncpu 1) (> ncpu 8) (< nq 1) (> nq 8)) (return (call-leaf vmm_err 63 22)))
+    (call-leaf vmm_zero_buf g_report)
+    (call-leaf vmm_zero_buf fb)
+    (call-leaf vmm_g_copy_finish_state fb ncpu)
+    (put-u64! g_report 0 (+ io0_addr 313344))
+    (put-u64! g_report 8 (+ io0_addr 905216))
+    (put-u64! g_report 16 (+ io0_addr 167984))
+    (put-u64! g_report 24 (+ io0_addr 168016))
+    (put-u64! g_report 32 mem_addr)
+    (put-u64! g_report 40 (+ (+ io0_addr 454656) 187264))
+    (let ((pr i64 (call-leaf vmm_g_finish_stats io0 io1 io2 g_report fb mem)))
+      (call-leaf vmm_g_finish_teardown io0 io0_addr nq)
+      (return (if (< pr 0) pr (call-leaf vmm_x_quit 0))))))
+
+;; Step 10: creates the role's vCPU (vCPU 0 for main).
+(def vmm_x_vcreate ((io0 (slice u8 mut)) (io1 (slice u8 mut)) (io2 (slice u8 mut)) (io3 (slice u8 mut))
+                    (io0_addr i64) (mem (slice u8 mut)) (run (slice u8 mut)) (id i64) (r i64)) -> i64
+  (let ((v i64 (if (< id 8) id 0)))
+    (if (< id 8) (put-u64! g_tid (shl (bit-and v 7) 3) (linux-syscall 186)))
+    (let ((c i64 (call-leaf vmm_g_vcpu_create io0 io0_addr io1 (+ io0_addr 454656) v)))
+      (if (< c 0) (return c))
+      (return (if (< id 8) 19 5)))))
+
+;; Step 19 (vCPU threads): waits until main registered guest RAM.
+(def vmm_x_vwait ((io0 (slice u8 mut)) (io1 (slice u8 mut)) (io2 (slice u8 mut)) (io3 (slice u8 mut))
+                  (io0_addr i64) (mem (slice u8 mut)) (run (slice u8 mut)) (id i64) (r i64)) -> i64
+  (call-leaf vmm_g_barrier io0 io0_addr 0 (+ (load-u64 g_cli 24) 1))
+  (return 11))
+
+;; Step 11: vCPU registers -> bar_pf -> prefault -> bar_pf -> TSC sample -> [bar_setup -> bar_run]. The barriers
+;; (1, 2, 3) apply to vCPU threads only.
+(def vmm_x_vsetup ((io0 (slice u8 mut)) (io1 (slice u8 mut)) (io2 (slice u8 mut)) (io3 (slice u8 mut))
+                   (io0_addr i64) (mem (slice u8 mut)) (run (slice u8 mut)) (id i64) (r i64)) -> i64
+  (let* ((multi i64 (if (< id 8) 1 0))
+         (vi i64 (if (< id 8) (bit-and id 7) 0))
+         (b0 i64 (+ 280576 (shl vi 12)))
+         (b1 i64 (+ 186240 (shl vi 7)))
+         (mo i64 (shl vi 6))
+         (vfd i64 (load-u64 g_vcpu_meta mo))
+         (ncpu i64 (load-u64 g_cli 24))
+         (t0 i64 (call-leaf vmm_g_now_ns io0 io0_addr (+ b0 2384))))
+    (if (< t0 0) (return t0))
+    (slice-sub reg io0 (+ b0 2176) 144)
+    (slice-sub seed io1 b1 64)
+    (slice-sub lazy g_vstate (+ (shl vi 8) 56) 24)
+    (put-u64! reg 0 (+ io0_addr (+ b0 2176)))
+    (put-u64! reg 8 (+ (+ io0_addr 454656) b1))
+    (let* ((vkhz i64 (bit-or vi (shl (load-u64 g_tsc (shl vi 5)) 8)))
+           (r i64 (call-leaf vmm_sys_vcpu_boot_regs vfd vkhz mem g_cli g_lay g_elf_meta lazy reg seed)))
+      (if (< r 0) (return r)))
+    (let ((t1 i64 (call-leaf vmm_g_now_ns io0 io0_addr (+ b0 2384))))
+      (if (< t1 0) (return t1))
+      (put-u64! g_vcpu_meta (+ mo 24) (+ (load-u64 g_vcpu_meta (+ mo 24)) (- t1 t0)))
+      (put-u64! g_vcpu_meta (+ mo 16) t1))
+    (if (!= multi 0) (call-leaf vmm_g_barrier io0 io0_addr 1 ncpu))
+    (if (!= (load-u64 g_cli 136) 0)
+      (progn
+        (if (= vi 0)
+          (let ((pt0 i64 (call-leaf vmm_g_now_ns io0 io0_addr (+ b0 2384))))
+            (if (< pt0 0) (return pt0))
+            (put-u64! g_scalars 168 pt0)))
+        (slice-sub pscr io0 b0 2176)
+        (slice-sub can_pf g_fl 4 4)
+        (let ((pr i64 (call-leaf vmm_sys_prefault_boot vfd vi mem (load-u64 g_fl 16) g_elf_meta g_lay
+                                 g_pf_boot can_pf pscr (+ io0_addr b0))))
+          (if (< pr 0) (return pr)))))
+    (if (!= multi 0) (call-leaf vmm_g_barrier io0 io0_addr 1 ncpu))
+    (if (and (= vi 0) (!= (load-u64 g_cli 136) 0))
+      (let ((pt1 i64 (call-leaf vmm_g_now_ns io0 io0_addr (+ b0 2384))))
+        (if (< pt1 0) (return pt1))
+        (put-u64! g_scalars 80 (- pt1 (load-u64 g_scalars 168)))))
+    (if (!= (load-u64 g_scalars 16) 0)
+      (progn
+        (slice-sub ts g_tsc (shl vi 5) 32)
+        (slice-sub scr io0 b0 88)
+        (let ((sr i64 (call-leaf vmm_sys_sample_vcpu_tsc vfd vi ts g_wall_boot scr (+ io0_addr b0))))
+          (if (< sr 0) (return sr)))))
+    (if (!= multi 0)
+      (progn
+        (call-leaf vmm_g_barrier io0 io0_addr 2 (+ ncpu 1))
+        (call-leaf vmm_g_barrier io0 io0_addr 3 (+ ncpu 1))))
+    (if (= multi 0) (return (call-leaf vmm_x_to_ready)))
+    (let ((s i64 (call-leaf vmm_g_sigctl io0 io0_addr (+ 10 vi))))
+      (if (< s 0) (return s)))
+    (let ((e i64 (call-leaf vmm_g_vcpu_enter io0 io0_addr vi)))
+      (return (if (< e 0) e 12)))))
+
+;; Step 12: runs the role's vCPU until the stop request, a fatal exit, or a device start (step 13, entered with
+;; dev_lock[k] HELD). Handles UK_READY/UK_BOOT and every other MMIO exit itself.
+(def vmm_x_vrun ((io0 (slice u8 mut)) (io1 (slice u8 mut)) (io2 (slice u8 mut)) (io3 (slice u8 mut))
+                 (io0_addr i64) (mem (slice u8 mut)) (run (slice u8 mut)) (id i64) (r i64)) -> i64
+  (slice-sub sb io2 (+ 11264 (shl (bit-and id 7) 8)) 224)
+  (slice-sub vals io3 (+ 1152 (shl (bit-and id 7) 7)) 88)
+  (let* ((vi i64 (if (< id 8) (bit-and id 7) 0))
+         (b0 i64 (+ 280576 (shl vi 12)))
+         (mo i64 (shl vi 6))
+         (vo i64 (shl vi 8))
+         (vfd i64 (load-u64 g_vcpu_meta mo))
+         (vinfo i64 (bit-or (bit-and vfd 0xffffffff)
+                            (bit-or (shl vi 32) (shl (bit-and (load-u64 g_scalars 16) 1) 40)))))
+    (slice-sub vs g_vstate vo 184)
+    (slice-sub rscr io0 (+ b0 2400) 384)
+    (slice-sub line io0 (+ b0 2784) 1024)
+    (while (= 1 1)
+      (let ((rc i64 (call-leaf vmm_sys_vcpu_run_until vinfo run mem g_cli g_dev_meta vs g_fl rscr)))
+        (cond
+          ((or (= rc 2) (= rc 3))
+           (let ((now i64 (call-leaf vmm_g_now_ns io0 io0_addr (+ b0 2384))))
+             (if (< now 0) (return now))
+             (put-u64! sb 0 vi)
+             (put-u64! sb 8 now)
+             (put-u64! sb 16 (load-u64 g_scalars 56))
+             (put-u64! sb 24 (load-u64 g_vcpu_meta (+ mo 16)))
+             (put-u64! sb 32 (load-u64 g_scalars 64))
+             (put-u64! sb 40 (load-u64 g_scalars 72))
+             (put-u64! sb 48 (load-u64 g_vcpu_meta (+ mo 24)))
+             (put-u64! sb 56 (load-u64 g_vcpu_meta (+ mo 32)))
+             (put-u64! sb 64 (load-u64 g_pf_boot 0))
+             (put-u64! sb 72 (load-u64 g_pf_boot 8))
+             (put-u64! sb 80 (load-u64 g_scalars 80))
+             (put-u64! sb 88 (load-u64 g_tsc (shl vi 5)))
+             (let ((j i64 0))
+               (while (< j 64)
+                 (put-u64! sb (+ 96 j) (load-u64 g_t_vhost j))
+                 (put-u64! sb (+ 160 j) (load-u64 g_t_vjoin j))
+                 (set! j (+ j 8))))
+             (slice-sub ssub sb 0 96)
+             (slice-sub vhsub sb 96 64)
+             (slice-sub vjsub sb 160 64)
+             (let ((er i64 (call-leaf vmm_sys_emit_boot_report line (+ io0_addr (+ b0 2784)) g_cli mem
+                                      (bit-or (load-u64 g_fl 8) (if (= rc 3) 1 0))
+                                      ssub vhsub vjsub vals)))
+               (if (< er 0) (return er)))))
+          ((and (>= rc 100) (< rc 108))
+           (let* ((kk i64 (bit-and (- rc 100) 7))
+                  (dlock i64 (+ 452864 (shl kk 6)))
+                  (bp_off i64 (+ (load-u64 g_fl 8) (shl kk 23))))
+             (if (u> (+ bp_off 4096) (len mem)) (return (call-leaf vmm_err 63 22)))
+             (call-leaf vmm_fx_lock io0 io0_addr dlock)
+             (slice-sub vr g_dev_regs (shl kk 7) 96)
+             (slice-sub bp mem bp_off 4096)
+             (slice-sub mdata run 40 8)
+             (let ((act i64 (call-leaf vmm_mmio_exit vr bp mdata (load-u64 run 32) (at run 52) g_cli -1)))
+               (if (= act 1)
+                 (progn (put-u64! g_x (+ 32 (shl vi 3)) kk) (return 13)))
+               (call-leaf vmm_fx_unlock io0 io0_addr dlock)
+               (if (< act 0) (return (call-leaf vmm_err 71 0))))))
+          ;; Stopped: a vCPU thread is done, main reports and exits.
+          ((= rc 0)
+           (if (= id 18) (return 9))
+           (return (call-leaf vmm_x_done io0 io0_addr id)))
+          ((>= rc 200) (return (call-leaf vmm_x_quit (- rc 200))))
+          ((< rc 0) (return rc)))))))
+
+;; Step 13: starts the device the guest set DRIVER_OK on, once every queue is prepared, and acknowledges it (also when
+;; the guest's rings were rejected).
+(def vmm_x_vhost ((io0 (slice u8 mut)) (io1 (slice u8 mut)) (io2 (slice u8 mut)) (io3 (slice u8 mut))
+                  (io0_addr i64) (mem (slice u8 mut)) (run (slice u8 mut)) (id i64) (r i64)) -> i64
+  (let* ((v i64 (if (< id 8) (bit-and id 7) 0))
+         (k i64 (bit-and (load-u64 g_x (+ 32 (shl v 3))) 7))
+         (p i64 (call-leaf vmm_g_vhost_start_plan io0 io0_addr k 0)))
+    (if (< p 0) (return p))
+    (call-leaf vmm_g_lock io0 io0_addr 1)
+    (call-leaf vmm_x_join_range io0 io0_addr 8 (load-u64 g_cli 32))
+    (let ((n i64 (call-leaf vmm_g_vhost_start_plan io0 io0_addr k 1)))
+      (call-leaf vmm_g_unlock io0 io0_addr 1)
+      (if (and (< n 0) (!= n -2)) (return n))
+      (if (>= n 0)
+        (let ((s i64 (call-leaf vmm_g_vhost_start_run io0 io0_addr k)))
+          (if (< s 0) (return (call-leaf vmm_x_plan_err s k)))))
+      (let ((d i64 (call-leaf vmm_g_mmio_done io0 io0_addr k mem run (if (>= n 0) 1 0))))
+        (return (if (< d 0) d 12))))))
+
+;; Step 14 (TAP role): opens netlink, claims the TAP and attaches its queues.
+(def vmm_x_tap_open ((io0 (slice u8 mut)) (io1 (slice u8 mut)) (io2 (slice u8 mut)) (io3 (slice u8 mut))
+                     (io0_addr i64) (mem (slice u8 mut)) (run (slice u8 mut)) (id i64) (r i64)) -> i64
+  (let ((tlen i64 (load-u64 g_scalars 144))
+        (nq i64 (load-u64 g_cli 32)))
+    (if (or (<= tlen 0) (>= tlen 128) (< nq 1) (> nq 8)) (return (call-leaf vmm_err 63 22)))
+    (let ((j i64 0))
+      (while (< j 128) (put-u64! io1 (+ 185088 j) (load-u64 g_tap_name j)) (set! j (+ j 8))))
+    (slice-sub tap io1 185088 tlen)
+    (slice-sub rscr io0 168192 16800)
+    (slice-sub li io2 4096 48)
+    (slice-sub tfds io3 0 32)
+    (put-u32! g_tap_seq 0 (load-u32 g_rtnl_seq 0))
+    (let ((i i64 0))
+      (while (< i 8) (put-u32! tfds (shl i 2) 0xffffffff) (set! i (+ i 1))))
+    (put-u64! g_tap_out 0 0)
+    (put-u64! g_tap_out 8 0)
+    (put-u64! g_tap_out 16 0)
+    (put-u64! g_tap_out 24 (+ io0_addr 167952))
+    (let ((link i64 (call-leaf vmm_sys_tap_open_and_attach tap nq g_tap_seq tfds li
+                               rscr (+ io0_addr 168192) g_tap_out)))
+      (put-u32! g_rtnl_seq 0 (load-u32 g_tap_seq 0))
+      (if (< link 0) (return link))
+      (put-u64! g_scalars 88 (load-u64 g_tap_out 0))
+      (put-u64! g_scalars 96 (load-u64 g_tap_out 8))
+      (put-u64! g_scalars 104 (load-u64 g_tap_out 16))
+      (put-u64! io3 32 link)
+      (return 15))))
+
+;; Step 15 (TAP role): takes the link down while the guest boots, publishes the TAP queues, drains them and installs
+;; steering.
+(def vmm_x_tap_finish ((io0 (slice u8 mut)) (io1 (slice u8 mut)) (io2 (slice u8 mut)) (io3 (slice u8 mut))
+                       (io0_addr i64) (mem (slice u8 mut)) (run (slice u8 mut)) (id i64) (r i64)) -> i64
+  (slice-sub tfds io3 0 32)
+  (let ((f i64 (call-leaf vmm_g_tap_finish io0 io0_addr io1 (+ io0_addr 454656) tfds (load-u64 io3 32))))
+    (if (< f 0) (return f)))
+  (return (call-leaf vmm_x_done io0 io0_addr 16)))
+
+;; Step 16 (image role): opens the kernel and maps guest RAM. The next window is the page permission table.
+(def vmm_x_image_open ((io0 (slice u8 mut)) (io1 (slice u8 mut)) (io2 (slice u8 mut)) (io3 (slice u8 mut))
+                       (io0_addr i64) (mem (slice u8 mut)) (run (slice u8 mut)) (id i64) (r i64)) -> i64
+  (slice-sub hdr io2 0 4096)
+  (let ((o i64 (call-leaf vmm_g_elf_open io0 io0_addr io1 (+ io0_addr 454656) hdr (+ io0_addr 905216))))
+    (if (< o 0) (return o)))
+  (call-leaf vmm_x_set_win (+ io0_addr 913408) 3072)
+  (return 17))
+
+;; Step 17 (image role): loads the kernel. An ELF tail over 16 KiB needs the whole file: maps a buffer for it as the
+;; next window.
+(def vmm_x_image_load ((io0 (slice u8 mut)) (io1 (slice u8 mut)) (io2 (slice u8 mut)) (io3 (slice u8 mut))
+                       (io0_addr i64) (mem (slice u8 mut)) (run (slice u8 mut)) (id i64) (r i64)) -> i64
+  (slice-sub hdr io2 0 4096)
+  (slice-sub meta io3 64 640)
+  (let ((sz i64 (call-leaf vmm_g_elf_body io0 io0_addr io1 hdr run meta mem)))
+    (if (< sz 0) (return sz))
+    (if (= sz 0) (return (call-leaf vmm_x_done io0 io0_addr 17)))
+    (let ((ka i64 (linux-syscall 9 0 sz 3 34 -1 0)))
+      (if (and (< ka 0) (>= ka -4095)) (return (call-leaf vmm_err 74 (- 0 ka))))
+      (call-leaf vmm_x_set_win ka sz)
+      (return 18))))
+
+;; Step 18 (image role): loads the kernel through its whole-file copy, validating it from scratch. The header moves to
+;; the idle ELF tail buffer, so that the permission table can be the only slice of io2.
+(def vmm_x_image_whole ((io0 (slice u8 mut)) (io1 (slice u8 mut)) (io2 (slice u8 mut)) (io3 (slice u8 mut))
+                        (io0_addr i64) (mem (slice u8 mut)) (run (slice u8 mut)) (id i64) (r i64)) -> i64
+  (slice-sub hdr io1 168080 4096)
+  (call-leaf vmm_copy_words hdr 0 io2 0 512)
+  (slice-sub perms io2 8192 3072)
+  (slice-sub meta io3 64 640)
+  (let* ((ka i64 (call-leaf vmm_x_win 17 2))
+         (f i64 (call-leaf vmm_g_elf_fallback io0 io0_addr hdr perms meta mem run ka)))
+    (if (< f 0) (return f))
+    (let ((_u i64 (linux-syscall 11 ka (len run)))) (set! _u 0)))
+  (return (call-leaf vmm_x_done io0 io0_addr 17)))
+
+;; Step 20 (roles 8..15): opens and configures vhost-net for queue id - 8 once guest RAM is registered. Queue 0 also
+;; waits for the TAP role, so that joining the preparation roles covers it.
+(def vmm_x_prepare ((io0 (slice u8 mut)) (io1 (slice u8 mut)) (io2 (slice u8 mut)) (io3 (slice u8 mut))
+                    (io0_addr i64) (mem (slice u8 mut)) (run (slice u8 mut)) (id i64) (r i64)) -> i64
+  (let* ((k i64 (- id 8))
+         (p i64 (call-leaf vmm_g_vhost_prepare io0 io0_addr io1 (+ io0_addr 454656) k)))
+    (if (< p 0) (return (call-leaf vmm_x_plan_err p k))))
+  (if (= id 8) (call-leaf vmm_x_join io0 io0_addr 16))
+  (return (call-leaf vmm_x_done io0 io0_addr id)))
