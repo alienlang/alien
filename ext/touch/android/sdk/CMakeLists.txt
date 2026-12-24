@@ -23,6 +23,7 @@ set(ALIEN_TOUCH_CORE_LEAF_OBJ "" CACHE FILEPATH "Optional prebuilt am_core_leaf_
 set(ALIEN_TOUCH_CORE_AOT_LEAF_OBJ "" CACHE FILEPATH "Optional prebuilt am_core_aot_leaf_s.o")
 set(ALIEN_TOUCH_ANIM_LEAF_OBJ "" CACHE FILEPATH "Optional prebuilt am_anim_leaf_s.o (am_anim.c slot pool)")
 set(ALIEN_TOUCH_LAYOUT_LEAF_OBJ "" CACHE FILEPATH "Optional prebuilt am_layout_leaf_s.o")
+set(ALIEN_TOUCH_RECONCILE_LEAF_OBJ "" CACHE FILEPATH "Optional prebuilt am_reconcile_leaf_s.o")
 set(ALIEN_TOUCH_CORE_RELOAD_LEAF_OBJ "" CACHE FILEPATH "Optional prebuilt am_core_reload_leaf_s.o (dev only)")
 set(ALIEN_TOUCH_RELOAD_LEAF_OBJ "" CACHE FILEPATH "Optional prebuilt am_reload_leaf_s.o (dev only)")
 set(ALIEN_TOUCH_HOST_LEAF_OBJ "" CACHE FILEPATH "Optional prebuilt am_android_leaf_s.o (Java host leaves)")
@@ -44,6 +45,7 @@ set(AM_NEED_BUILD OFF)
 if("${ALIEN_TOUCH_JNI_LEAF_OBJ}" STREQUAL "" OR "${ALIEN_TOUCH_SDK_LEAF_OBJ}" STREQUAL "" OR
    "${ALIEN_TOUCH_CORE_LEAF_OBJ}" STREQUAL "" OR "${ALIEN_TOUCH_HOST_LEAF_OBJ}" STREQUAL "" OR
    "${ALIEN_TOUCH_ANIM_LEAF_OBJ}" STREQUAL "" OR "${ALIEN_TOUCH_LAYOUT_LEAF_OBJ}" STREQUAL "" OR
+   "${ALIEN_TOUCH_RECONCILE_LEAF_OBJ}" STREQUAL "" OR
    "${ALIEN_TOUCH_CORE_AOT_LEAF_OBJ}" STREQUAL "" OR (AM_NEED_RELOAD AND
    ("${ALIEN_TOUCH_CORE_RELOAD_LEAF_OBJ}" STREQUAL "" OR "${ALIEN_TOUCH_RELOAD_LEAF_OBJ}" STREQUAL "")))
     set(AM_NEED_BUILD ON)
@@ -187,6 +189,7 @@ am_configure_leaf("${ALIEN_TOUCH_CORE_LEAF_OBJ}" am_core_leaf_s)
 am_configure_leaf("${ALIEN_TOUCH_CORE_AOT_LEAF_OBJ}" am_core_aot_leaf_s)
 am_configure_leaf("${ALIEN_TOUCH_ANIM_LEAF_OBJ}" am_anim_leaf_s "${AM_ROOT}/core")
 am_configure_leaf("${ALIEN_TOUCH_LAYOUT_LEAF_OBJ}" am_layout_leaf_s "${AM_ROOT}/core")
+am_configure_leaf("${ALIEN_TOUCH_RECONCILE_LEAF_OBJ}" am_reconcile_leaf_s "${AM_ROOT}/core")
 am_configure_leaf("${ALIEN_TOUCH_HOST_LEAF_OBJ}" am_android_leaf_s "${AM_ROOT}/android")
 if(AM_NEED_RELOAD)
     am_configure_leaf("${ALIEN_TOUCH_CORE_RELOAD_LEAF_OBJ}" am_core_reload_leaf_s)

@@ -103,12 +103,14 @@
          (aot-o (cat dir "/am_core_aot_leaf_s.o"))
          (rl-o (cat dir "/am_core_reload_leaf_s.o"))
          (lay-o (cat dir "/am_layout_leaf_s.o"))
+         (rec-o (cat dir "/am_reconcile_leaf_s.o"))
          (delta-o (cat dir "/am_reload_leaf_s.o"))
          (rc0 (tp/compile-probe-and-leaves (cat label " Alien .o") "tests/touch/c11/test_r79_aot_branch_work_c.aln"
-                obj core-o aot-o rl-o lay-o delta-o t nil))
+                obj core-o aot-o rl-o lay-o rec-o delta-o t nil))
          (argv (append (list cc "-std=c11" "-Wall" "-Wextra" "-Werror" "-Iext/touch/core"
                              "-DAM_TEST_VTABLES_R79_BRANCH")
-                       (append flags (append (list obj "tests/touch/touch_test_abi.c" core-o aot-o rl-o lay-o delta-o)
+                       (append flags (append (list obj "tests/touch/touch_test_abi.c" core-o aot-o rl-o lay-o rec-o
+                                                   delta-o)
                                              (append (aot-paths dir (fixtures))
                                                      (append (tp/core-srcs) (list "-o" bin)))))))
          (rc (if (= rc0 0) (tp/run-labeled (cat label " build") argv) 1)))

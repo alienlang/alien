@@ -210,6 +210,7 @@
   (let ((co (sh/path-join wd "am_core_leaf_s_host.o"))
         (no (sh/path-join wd "am_anim_leaf_s_host.o"))
         (yo (sh/path-join wd "am_layout_leaf_s_host.o"))
+        (rec (sh/path-join wd "am_reconcile_leaf_s_host.o"))
         (ao (sh/path-join wd "am_core_aot_leaf_s_host.o"))
         (ro (sh/path-join wd "am_core_reload_leaf_s_host.o"))
         (delta (sh/path-join wd "am_reload_leaf_s_host.o"))
@@ -229,6 +230,11 @@
       (let ((r (sh/exec-cmd (list alien "--alien-s" "--hidden" "--target" tgt "-O2" "--verify-ir"
                                   "--file" (sh/path-join root "ext/touch/core/am_anim_leaf_s.aln") "--out-obj" no) "")))
         (if (not (fx= (at r 0) 0)) (print-err (cat "[FAIL] anim leaf build:\n" (at r 2))) nil)))
+    (if (sh/file-p rec) nil
+      (let ((r (sh/exec-cmd (list alien "--alien-s" "--hidden" "--target" tgt "-O2" "--verify-ir"
+                                  "--file" (sh/path-join root "ext/touch/core/am_reconcile_leaf_s.aln")
+                                  "--out-obj" rec) "")))
+        (if (not (fx= (at r 0) 0)) (error (cat "reconcile leaf build: " (at r 2))))))
     (if (sh/file-p yo) nil
       (let ((r (sh/exec-cmd (list alien "--alien-s" "--hidden" "--target" tgt "-O2" "--verify-ir"
                                   "--file" (sh/path-join root "ext/touch/core/am_layout_leaf_s.aln") "--out-obj" yo)
@@ -252,7 +258,7 @@
       (let ((r (sh/exec-cmd (list (sh/path-join root "build/alien-run") "--lib-dir" (sh/path-join root "lib")
                                   (sh/path-join root "ext/touch/android/gen_android_leaf_jni.aln") jc) "")))
         (if (not (fx= (at r 0) 0)) (print-err (cat "[FAIL] Android host leaf JNI wrapper emit:\n" (at r 2))) nil)))
-    (list co ao no yo ro delta ho jc)))
+    (list co ao no yo rec ro delta ho jc)))
 
 ;; Mirror the Android SDK CMake project: release links drop the dev-only reload leaves, AOT-only also am_reload.c.
 (def- drop-suffix ((ps (list str)) (suffix str)) -> (list str)

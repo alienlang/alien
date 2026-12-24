@@ -5,7 +5,7 @@
  * Matches the staged flat tree (tree_snapshot[1 - tree_active]) against the
  * committed one by (kind, key[, field_id | list_id]) under matched parents,
  * plans moves with a deterministic LIS + right-to-left neighbor-anchor
- * simulation (O(m log m) through a Fenwick tree over static slots), and emits
+ * simulation (O(m log m) through a deletion-only Fenwick tree), and emits
  * the 7-step canonical order. Always-resettable pre-check: reset_ops /
  * reset_bytes are counted before staging (AM_ERR_FRAME_LIMIT); oversized
  * incremental diffs promote automatically to FULL_RESET. Recovery clones the
@@ -18,86 +18,38 @@
 /* LIS move planner                                                          */
 /* ========================================================================= */
 
-#define LIS_NONE 0xFFFFFFFFU
+#if !defined(__BYTE_ORDER__) || __BYTE_ORDER__ != __ORDER_LITTLE_ENDIAN__
+#error "am_reconcile_leaf_s requires little endian snapshot words"
+#endif
+#pragma GCC visibility push(hidden)
+int64_t am_rec_s_moves(const uint32_t *pos, int64_t m, uint32_t *keys, uint32_t *targets, uint32_t *buf);
+int64_t am_rec_s_metrics(const uint32_t *tb, uint64_t *out);
+#pragma GCC visibility pop
 
-static void fen_add(uint32_t *fen, uint32_t size, uint32_t pos, int32_t delta) {
-    for (uint32_t i = pos + 1U; i <= size; i += i & (0U - i))
-        fen[i] = (uint32_t)((int64_t)fen[i] + delta);
-}
-
-/* Number of present slots in [0, pos] (pos may be -1 => 0). */
-static uint32_t fen_prefix(const uint32_t *fen, int64_t pos) {
-    uint32_t s = 0;
-    for (int64_t i = pos + 1; i > 0; i -= i & (-i)) s += fen[i];
-    return s;
-}
+_Static_assert(AM_LIS_SCRATCH(0) == 8 && AM_LIS_SCRATCH(1) == 18 && (UINT32_MAX - 8U) / 10U == 429496728U &&
+               AM_LIS_SCRATCH(429496728U) >= 3U * 429496728U + 1U, "LIS scratch bound");
+_Static_assert(AM_AMBP_HDR_SIZE == 20 && AM_VIEW_SCROLL_VIEW == 8 && AM_VIEW_LAZY_LIST == 9, "reset wire ABI");
+_Static_assert(sizeof(AmTreeHdr) == 64 && sizeof(AmTNode) == 144 && sizeof(AmTProp) == 16 &&
+               sizeof(AmTPresent) == 16 && sizeof(uint32_t) == 4 && sizeof(uint64_t) == 8, "snapshot strides");
+#define REC_FIELD(S, F, T, O) \
+    _Static_assert(offsetof(S, F) == (O) && _Generic(&((S *)0)->F, T *: 1, default: 0), #S "." #F " ABI")
+REC_FIELD(AmTreeHdr, node_count, uint32_t, 4);
+REC_FIELD(AmTreeHdr, main_root, uint32_t, 12);
+REC_FIELD(AmTreeHdr, present_count, uint32_t, 16);
+REC_FIELD(AmTreeHdr, present_off, uint32_t, 20);
+REC_FIELD(AmTNode, child_count, uint32_t, 20);
+REC_FIELD(AmTNode, extra_off, uint32_t, 24);
+REC_FIELD(AmTNode, prop_count, uint16_t, 28);
+REC_FIELD(AmTNode, bind_count, uint16_t, 30);
+REC_FIELD(AmTNode, kind, uint8_t, 32);
+REC_FIELD(AmTProp, is_str, uint8_t, 2);
+REC_FIELD(AmTProp, str_len, uint32_t, 12);
+REC_FIELD(AmTPresent, title_len, uint16_t, 10);
+#undef REC_FIELD
 
 uint32_t am_lis_moves(const uint32_t *old_pos, uint32_t m, uint32_t *out_k,
                       uint32_t *out_ti, uint32_t *scratch) {
-    if (m <= 1U || old_pos == NULL || out_k == NULL || out_ti == NULL || scratch == NULL ||
-        m > (UINT32_MAX - 8U) / 10U) {
-        return 0;
-    }
-    bool strictly_inc = true;
-    for (uint32_t k = 1U; k < m; ++k) {
-        if (old_pos[k] <= old_pos[k - 1U]) { strictly_inc = false; break; }
-    }
-    if (strictly_inc) return 0;
-    uint32_t *tails = scratch, *prev = tails + m, *in_lis = prev + m, *lval = in_lis + m;
-    uint32_t *cnt = lval + m, *base = cnt + m + 1U, *slot_a = base + m + 1U;
-    uint32_t *slot_b = slot_a + m, *fen = slot_b + m;
-    /* Validate old_pos[0..m-1] is a permutation of [0..m-1] before indexing cnt[]/slot_a[]. */
-    am_memset(in_lis, 0, 4U * (size_t)m);
-    for (uint32_t k = 0; k < m; ++k) {
-        uint32_t x = old_pos[k];
-        if (x >= m || in_lis[x] != 0U) return 0;
-        in_lis[x] = 1U;
-    }
-    uint32_t len = 0;
-    for (uint32_t k = 0; k < m; ++k) {
-        uint32_t x = old_pos[k], lo = 0, hi = len;
-        while (lo < hi) {
-            uint32_t mid = lo + (hi - lo) / 2U;
-            if (old_pos[tails[mid]] < x) lo = mid + 1U;
-            else hi = mid;
-        }
-        prev[k] = lo > 0U ? tails[lo - 1U] : LIS_NONE;
-        tails[lo] = k;
-        if (lo == len) len += 1U;
-    }
-    am_memset(in_lis, 0, 4U * (size_t)m);
-    for (uint32_t k = tails[len - 1U]; k != LIS_NONE; k = prev[k]) in_lis[k] = 1;
-    am_memset(cnt, 0, 4U * ((size_t)m + 1U));
-    uint32_t cur = m;
-    for (uint32_t k = m; k > 0; --k) {
-        uint32_t i = k - 1U;
-        if (in_lis[i]) cur = old_pos[i];
-        else { lval[i] = cur; cnt[cur] += 1U; }
-    }
-    uint32_t acc = 0;
-    for (uint32_t p = 0; p <= m; ++p) {
-        base[p] = acc;
-        acc += cnt[p];
-        if (p < m) { slot_a[p] = acc; acc += 1U; }
-    }
-    uint32_t size = acc;
-    am_memset(cnt, 0, 4U * ((size_t)m + 1U));
-    for (uint32_t k = 0; k < m; ++k) {
-        if (!in_lis[k]) { uint32_t p = lval[k]; slot_b[k] = base[p] + cnt[p]++; }
-    }
-    am_memset(fen, 0, 4U * ((size_t)size + 1U));
-    for (uint32_t p = 0; p < m; ++p) fen_add(fen, size, slot_a[p], 1);
-    uint32_t anchor = size, moves = 0;
-    for (uint32_t k = m; k > 0; --k) {
-        uint32_t i = k - 1U;
-        if (in_lis[i]) { anchor = slot_a[old_pos[i]]; continue; }
-        fen_add(fen, size, slot_a[old_pos[i]], -1);
-        out_k[moves] = i;
-        out_ti[moves++] = fen_prefix(fen, (int64_t)anchor - 1);
-        fen_add(fen, size, slot_b[i], 1);
-        anchor = slot_b[i];
-    }
-    return moves;
+    return (uint32_t)am_rec_s_moves(old_pos, m, out_k, out_ti, scratch);
 }
 
 /* ========================================================================= */
@@ -212,20 +164,11 @@ static int rec_check_dups(Rec *R) {
     return AM_OK;
 }
 
-static int rec_match_children(Rec *R, uint32_t oi, uint32_t ni, uint32_t depth);
-
-static int rec_match_pair(Rec *R, uint32_t oi, uint32_t ni, uint32_t depth) {
-    R->nn[ni].match = oi + 1U;
-    R->old_to_new[oi] = ni + 1U;
-    return rec_match_children(R, oi, ni, depth + 1U);
-}
-
-static inline void rec_record_match(Rec *R, uint32_t oc, uint32_t c, uint32_t *pairs, uint32_t *np) {
+static bool rec_try_match(Rec *R, uint32_t oc, uint32_t c) {
+    if (R->old_to_new[oc] || !match_ident_eq(R->ob, &R->on[oc], R->nb, &R->nn[c])) return false;
     R->old_to_new[oc] = c + 1U;
     R->nn[c].match = oc + 1U;
-    pairs[2U * (*np)] = oc;
-    pairs[2U * (*np) + 1U] = c;
-    *np += 1U;
+    return true;
 }
 
 static int rec_match_children(Rec *R, uint32_t oi, uint32_t ni, uint32_t depth) {
@@ -236,77 +179,64 @@ static int rec_match_children(Rec *R, uint32_t oi, uint32_t ni, uint32_t depth) 
     if (depth > AM_MAX_TREE_DEPTH + 2U) return AM_ERR_INVALID;
     if (am_ctx_charge_work(R->ctx, (int64_t)ocount + ncount) != AM_OK) return AM_ERR_FUEL;
 
+    /* Sibling identities are unique. Commit the common prefix before indexing the rest. */
+    uint32_t i = 0;
+    if (ocount == ncount) {
+        while (i < ncount && rec_try_match(R, ofirst + i, nfirst + i)) ++i;
+        if (i == ncount) return AM_OK;
+    }
     if (ocount <= 6U && ncount <= 6U) {
-        uint32_t pairs[12], np = 0;
-        for (uint32_t i = 0; i < ncount; ++i) {
-            uint32_t c = nfirst + i;
-            if (i < ocount && R->old_to_new[ofirst + i] == 0U &&
-                match_ident_eq(R->ob, &R->on[ofirst + i], R->nb, &R->nn[c])) {
-                rec_record_match(R, ofirst + i, c, pairs, &np);
-                continue;
-            }
-            for (uint32_t j = 0; j < ocount; ++j) {
-                uint32_t oc = ofirst + j;
-                if (R->old_to_new[oc] == 0U && match_ident_eq(R->ob, &R->on[oc], R->nb, &R->nn[c])) {
-                    rec_record_match(R, oc, c, pairs, &np);
-                    break;
-                }
-            }
-        }
-        for (uint32_t k = 0; k < np; ++k) {
-            int rc = rec_match_children(R, pairs[2U * k], pairs[2U * k + 1U], depth + 1U);
-            if (rc != AM_OK) return rc;
-        }
+        for (; i < ncount; ++i)
+            for (uint32_t j = 0; j < ocount; ++j)
+                if (rec_try_match(R, ofirst + j, nfirst + i)) break;
         return AM_OK;
     }
-    if (ocount == ncount) {
-        bool all_pos = true;
-        for (uint32_t i = 0; i < ncount; ++i) {
-            if (!match_ident_eq(R->ob, &R->on[ofirst + i], R->nb, &R->nn[nfirst + i])) {
-                all_pos = false;
-                break;
-            }
-        }
-        if (all_pos) {
-            for (uint32_t i = 0; i < ncount; ++i) {
-                R->old_to_new[ofirst + i] = nfirst + i + 1U;
-                R->nn[nfirst + i].match = ofirst + i + 1U;
-            }
-            for (uint32_t i = 0; i < ncount; ++i) {
-                int rc = rec_match_children(R, ofirst + i, nfirst + i, depth + 1U);
-                if (rc != AM_OK) return rc;
-            }
-            return AM_OK;
-        }
-    }
     AmArena *s = &R->app->scratch;
-    size_t mark = s->used;
     uint32_t cap = 0, *ht = am_alloc_ht32(s, ocount, &cap);
-    uint32_t *pairs = (uint32_t *)am_arena_alloc_raw(s, 8U * (size_t)ncount);
-    if (ht == NULL || pairs == NULL) return AM_ERR_OOM;
-    uint32_t mask = cap - 1U, np = 0;
-    for (uint32_t i = 0; i < ocount; ++i) {
-        uint32_t c = ofirst + i, slot = (uint32_t)(ident_hash(&R->on[c]) & mask);
-        while (ht[slot] != 0U) slot = (slot + 1U) & mask;
+    /* Preserve the pair reservation and its OOM boundary until this subtree completes. */
+    if (!am_arena_alloc_raw(s, 8U * (size_t)ncount) || !ht) return AM_ERR_OOM;
+    uint32_t mask = cap - 1U;
+    for (uint32_t j = i; j < ocount; ++j) {
+        uint32_t c = ofirst + j, slot = (uint32_t)ident_hash(&R->on[c]) & mask;
+        while (ht[slot]) slot = (slot + 1U) & mask;
         ht[slot] = c + 1U;
     }
-    for (uint32_t i = 0; i < ncount; ++i) {
-        uint32_t c = nfirst + i, slot = (uint32_t)(ident_hash(&R->nn[c]) & mask);
-        while (ht[slot] != 0U) {
-            uint32_t oc = ht[slot] - 1U;
-            if (R->old_to_new[oc] == 0U && match_ident_eq(R->ob, &R->on[oc], R->nb, &R->nn[c])) {
-                rec_record_match(R, oc, c, pairs, &np);
+    for (; i < ncount; ++i) {
+        uint32_t c = nfirst + i, slot = (uint32_t)ident_hash(&R->nn[c]) & mask;
+        while (ht[slot] && !rec_try_match(R, ht[slot] - 1U, c)) slot = (slot + 1U) & mask;
+    }
+    return AM_OK;
+}
+
+/* Visit matched children in new sibling order. Parent links replace recursive pair frames;
+ * only the arena watermark is live across a descent. Depth 2 is the root's child check. */
+static int rec_match_pair(Rec *R, uint32_t oi, uint32_t root) {
+    if (!rec_try_match(R, oi, root)) return AM_OK;
+    size_t marks[AM_MAX_TREE_DEPTH + 3U];
+    AmArena *s = &R->app->scratch;
+    uint32_t idx = root, depth = 2;
+    for (;;) {
+        const AmTNode *n = &R->nn[idx];
+        size_t mark = s->used;
+        int rc = rec_match_children(R, n->match - 1U, idx, depth);
+        if (rc != AM_OK) return rc;
+        uint32_t next = n->first_child;
+        for (;;) {
+            while (next < n->first_child + n->child_count && !R->nn[next].match) ++next;
+            if (next < n->first_child + n->child_count) {
+                if (depth > AM_MAX_TREE_DEPTH + 2U) return AM_ERR_INVALID;
+                marks[depth++] = mark;
+                idx = next;
                 break;
             }
-            slot = (slot + 1U) & mask;
+            s->used = mark;
+            if (idx == root) return AM_OK;
+            next = idx + 1U;
+            idx = n->parent - 1U;
+            n = &R->nn[idx];
+            mark = marks[--depth];
         }
     }
-    for (uint32_t k = 0; k < np; ++k) {
-        int rc = rec_match_children(R, pairs[2U * k], pairs[2U * k + 1U], depth + 1U);
-        if (rc != AM_OK) return rc;
-    }
-    s->used = mark;
-    return AM_OK;
 }
 
 static int rec_match(Rec *R) {
@@ -317,8 +247,7 @@ static int rec_match(Rec *R) {
     int rc;
     if (R->nh->main_root != 0U && R->oh->main_root != 0U) {
         uint32_t oi = R->oh->main_root - 1U, ni = R->nh->main_root - 1U;
-        if (match_ident_eq(R->ob, &R->on[oi], R->nb, &R->nn[ni]) &&
-            (rc = rec_match_pair(R, oi, ni, 1)) != AM_OK) return rc;
+        if ((rc = rec_match_pair(R, oi, ni)) != AM_OK) return rc;
     }
     const AmTPresent *op = (const AmTPresent *)(const void *)(R->ob + R->oh->present_off);
     const AmTPresent *np = (const AmTPresent *)(const void *)(R->nb + R->nh->present_off);
@@ -326,8 +255,7 @@ static int rec_match(Rec *R) {
         for (uint32_t j = 0; j < R->oh->present_count; ++j) {
             if (op[j].screen_id != np[i].screen_id) continue;
             uint32_t oi = op[j].root - 1U, ni = np[i].root - 1U;
-            if (R->old_to_new[oi] == 0U && match_ident_eq(R->ob, &R->on[oi], R->nb, &R->nn[ni]) &&
-                (rc = rec_match_pair(R, oi, ni, 1)) != AM_OK) return rc;
+            if ((rc = rec_match_pair(R, oi, ni)) != AM_OK) return rc;
             break;
         }
     }
@@ -626,7 +554,7 @@ static int v_children(Rec *R, uint32_t idx, void *arg) {
             uint32_t *rank = buf, *opos = rank + oc1, *tk = opos + cn, *out_k = tk + cn, *out_ti = out_k + cn, *scr = out_ti + cn;
             uint32_t r = 0, m = 0;
             for (uint32_t i = 0; i < O->child_count; ++i)
-                rank[i] = (R->old_to_new[O->first_child + i] != 0U) ? r++ : LIS_NONE;
+                rank[i] = (R->old_to_new[O->first_child + i] != 0U) ? r++ : UINT32_MAX;
             for (uint32_t i = 0; i < cn; ++i) {
                 const AmTNode *c = &R->nn[P->first_child + i];
                 if (c->match != 0U) { opos[m] = rank[c->match - 1U - O->first_child]; tk[m++] = P->first_child + i; }
@@ -667,66 +595,33 @@ static void emit_props(Rec *R, AmPw *w, const AmTNode *n, const AmTNode *o) {
     uint32_t i = 0, j = 0;
     bool tf = n->kind == AM_VIEW_TEXT_FIELD;
     bool emit_text = (n->flags & AM_TN_EMIT_TEXT) != 0U;
-    if (o != NULL && nc == oc && !tf) {
-        _Static_assert(offsetof(AmTProp, prop_id) == 0U &&
-                       offsetof(AmTProp, is_str) == 2U &&
-                       offsetof(AmTProp, _pad) == 3U &&
-                       offsetof(AmTProp, i32) == 4U &&
-                       sizeof(int32_t) == 4U,
-                       "AmTProp first-8B layout must match fast compare");
-        for (; i < nc; ++i) {
-            const AmTProp *a = &np[i];
-            const AmTProp *b = &op[i];
-            if (!a->is_str && am_memcmp(a, b, 8U) == 0) continue;
-            if (a->prop_id != b->prop_id) { j = i; goto prop_merge; }
-            if (!tprop_eq(R->nb, a, R->ob, b)) emit_set(w, R->nb, n->node_id, a);
-        }
-        j = oc;
-    }
-prop_merge:
+    /* One sorted merge, including the equal-length case. Compare string contents, not offsets. */
     while (i < nc || j < oc) {
-        uint16_t ni = i < nc ? np[i].prop_id : 0xFFFFU;
-        uint16_t oj = j < oc ? op[j].prop_id : 0xFFFFU;
-        uint16_t id = ni < oj ? ni : oj;
+        uint32_t ni = i < nc ? np[i].prop_id : 0x10000U;
+        uint32_t oj = j < oc ? op[j].prop_id : 0x10000U;
+        uint32_t id = ni < oj ? ni : oj;
         bool special = tf && (id == AM_PROP_TEXT || id == AM_PROP_TEXT_REV);
-        if (ni == oj) {
-            if (special) {
-                if (emit_text) emit_set(w, R->nb, n->node_id, &np[i]);
-            } else if (!tprop_eq(R->nb, &np[i], R->ob, &op[j])) {
-                emit_set(w, R->nb, n->node_id, &np[i]);
-            }
-            i += 1U;
-            j += 1U;
-        } else if (ni < oj) {
-            if (!special || emit_text) emit_set(w, R->nb, n->node_id, &np[i]);
-            i += 1U;
+        if (ni > oj) {
+            if (!special) am_pw_unset(w, n->node_id, (uint16_t)oj);
         } else {
-            if (!special) am_pw_unset(w, n->node_id, oj);
-            j += 1U;
+            if (special ? emit_text : (ni < oj || !tprop_eq(R->nb, &np[i], R->ob, &op[j])))
+                emit_set(w, R->nb, n->node_id, &np[i]);
+            ++i;
         }
+        if (oj <= ni) ++j;
     }
     const AmTBind *nb = am_tree_binds(R->nb, n);
     const AmTBind *ob = o != NULL ? am_tree_binds(R->ob, o) : NULL;
     uint32_t nbc = n->bind_count, obc = o != NULL ? o->bind_count : 0U;
-    if (o != NULL && nbc == obc && (nbc == 0U || am_memcmp(nb, ob, (size_t)nbc * sizeof(AmTBind)) == 0)) {
-        return;
-    }
     i = 0;
     j = 0;
     while (i < nbc || j < obc) {
         uint32_t nk = i < nbc ? nb[i].ev_kind : 0x100U;
         uint32_t ok = j < obc ? ob[j].ev_kind : 0x100U;
-        if (nk == ok) {
-            if (nb[i].handler_id != ob[j].handler_id) am_pw_bind(w, n->node_id, (uint8_t)nk, nb[i].handler_id);
-            i += 1U;
-            j += 1U;
-        } else if (nk < ok) {
-            am_pw_bind(w, n->node_id, (uint8_t)nk, nb[i].handler_id);
-            i += 1U;
-        } else {
-            am_pw_bind(w, n->node_id, (uint8_t)ok, 0);
-            j += 1U;
-        }
+        if (nk != ok || nb[i].handler_id != ob[j].handler_id)
+            am_pw_bind(w, n->node_id, (uint8_t)(nk < ok ? nk : ok), nk <= ok ? nb[i].handler_id : 0);
+        if (nk <= ok) ++i;
+        if (ok <= nk) ++j;
     }
 }
 
@@ -934,61 +829,6 @@ static void rec_setup(Rec *R, AmApp *app, uint8_t *ob, uint8_t *nb) {
 /* Turn entry points                                                         */
 /* ========================================================================= */
 
-/* Single-pass O(N) exact FULL_RESET metrics + conservative sec. 3.1 wire bound.
- * Computes the exact op count, exact AMBP wire byte count, and exact work charge
- * that rec_emit(&R, &w, true) would produce, avoiding redundant rec_finalize(true)
- * + 8-pass count-only rec_emit(true) on every incremental frame. */
-static void rec_reset_metrics(const Rec *R, size_t *out_ops, size_t *out_bytes,
-                              size_t *out_bound, int64_t *out_work) {
-    size_t N = R->nh->node_count;
-    size_t total_children = 0, total_i32 = 0, total_str = 0, total_str_bytes = 0;
-    size_t total_binds = 0, total_lazy = 0, total_scroll = 0;
-    for (uint32_t i = 0; i < R->nh->node_count; ++i) {
-        const AmTNode *n = &R->nn[i];
-        total_children += n->child_count;
-        if (n->kind == AM_VIEW_LAZY_LIST) total_lazy += 1U;
-        if (n->kind == AM_VIEW_SCROLL_VIEW) total_scroll += 1U;
-        total_binds += n->bind_count;
-        const AmTProp *pr = am_tree_props(R->nb, n);
-        for (uint32_t p = 0; p < n->prop_count; ++p) {
-            if (pr[p].is_str) {
-                total_str += 1U;
-                total_str_bytes += pr[p].str_len;
-            } else {
-                total_i32 += 1U;
-            }
-        }
-    }
-    size_t present_count = R->nh->present_count;
-    size_t total_present_title_bytes = 0;
-    if (present_count != 0U) {
-        const AmTPresent *pr = (const AmTPresent *)(const void *)(R->nb + R->nh->present_off);
-        for (uint32_t i = 0; i < present_count; ++i) total_present_title_bytes += pr[i].title_len;
-    }
-    size_t has_root = (R->nh->main_root != 0U) ? 1U : 0U;
-    *out_ops = N + has_root + 1U + total_children + total_i32 + total_str +
-               total_binds + N + total_lazy + total_scroll;
-    *out_bytes = (size_t)AM_AMBP_HDR_SIZE
-               + N * (6U + 21U)
-               + has_root * 5U
-               + 2U + present_count * 11U + total_present_title_bytes
-               + total_children * 13U
-               + total_i32 * 11U
-               + total_str * 9U + total_str_bytes
-               + total_binds * 10U
-               + total_lazy * 57U
-               + total_scroll * 17U;
-    *out_bound = (size_t)AM_AMBP_HDR_SIZE + 8U
-               + N * (6U + 13U + 21U)
-               + total_i32 * 11U
-               + total_str * 9U + total_str_bytes
-               + total_binds * 10U
-               + total_lazy * 57U
-               + total_scroll * 17U
-               + present_count * 12U + total_present_title_bytes;
-    *out_work = (int64_t)total_children + 3 * (int64_t)N;
-}
-
 int am_reconcile_emit(AmApp *app) {
     AmTurn *t = &app->turn;
     am_arena_reset(&app->scratch);
@@ -1008,9 +848,9 @@ int am_reconcile_emit(AmApp *app) {
                      app->committed_frame_seq + 1U >= AM_ROLLOVER_LIMIT;
     bool need_reset = false;
     /* Always-resettable pre-check in O(N) (+ sec. 3.1 writer-derived FULL_RESET size guard on UI_V1). */
-    size_t reset_ops = 0, reset_bytes = 0, reset_bound = 0;
-    int64_t reset_work = 0;
-    rec_reset_metrics(&R, &reset_ops, &reset_bytes, &reset_bound, &reset_work);
+    uint64_t metrics[3];
+    int64_t reset_work = am_rec_s_metrics((const uint32_t *)(const void *)R.nb, metrics);
+    size_t reset_ops = (size_t)metrics[0], reset_bytes = (size_t)metrics[1], reset_bound = (size_t)metrics[2];
     if (am_ctx_charge_work(R.ctx, reset_work) != AM_OK) return AM_ERR_FUEL;
     if (reset_ops > AM_MAX_PATCH_OPS || reset_bytes > app->cfg.patch_buf_bytes) {
         if (app->profile == AM_PROFILE_UI_V1 && reset_ops <= AM_MAX_PATCH_OPS &&
@@ -1023,28 +863,19 @@ int am_reconcile_emit(AmApp *app) {
     size_t finalize_mark = app->scratch.used;
     AmPw w;
     bool full = want_full;
-    if (!full) {
-        rc = rec_finalize(&R, false, &need_reset);
-        if (rc != AM_OK && rc != AM_ERR_EPOCH_EXHAUSTED) return rc;
-        /* Discard partial ID assignment and re-finalize the whole tree. */
-        if (need_reset || rc == AM_ERR_EPOCH_EXHAUSTED) {
-            full = true;
-        } else {
-            am_pw_begin(&w, app->patch_buf, app->cfg.patch_buf_bytes, false);
-            if ((rc = rec_emit(&R, &w, false)) != AM_OK) return rc;
-            if (w.overflow) full = true;
-        }
+    for (;; full = true) {
+        /* At most one retry. Drop any partially assigned preorder before re-finalizing. */
+        app->scratch.used = finalize_mark;
+        if (full && app->next_view_epoch >= AM_ROLLOVER_LIMIT) return AM_ERR_EPOCH_EXHAUSTED;
+        rc = rec_finalize(&R, full, &need_reset);
+        if (!full && (rc == AM_ERR_EPOCH_EXHAUSTED || (rc == AM_OK && need_reset))) continue;
+        if (rc != AM_OK) return rc;
+        am_pw_begin(&w, app->patch_buf, app->cfg.patch_buf_bytes, false);
+        if ((rc = rec_emit(&R, &w, full)) != AM_OK) return rc;
+        if (!w.overflow) break;
+        if (full) return AM_ERR_FRAME_LIMIT;
     }
     if (full) {
-        /* Release any pre_order cached by the incremental attempt so retry-to-full
-         * never leaks scratch bytes ahead of rec_finalize(true) / rec_sort_ids. */
-        app->scratch.used = finalize_mark;
-        R.pre_order = NULL;
-        if (app->next_view_epoch >= AM_ROLLOVER_LIMIT) return AM_ERR_EPOCH_EXHAUSTED;
-        if ((rc = rec_finalize(&R, true, &need_reset)) != AM_OK) return rc;
-        am_pw_begin(&w, app->patch_buf, app->cfg.patch_buf_bytes, false);
-        if ((rc = rec_emit(&R, &w, true)) != AM_OK) return rc;
-        if (w.overflow) return AM_ERR_FRAME_LIMIT;
         t->staged_view_epoch = app->next_view_epoch;
         app->next_view_epoch += 1U;
         t->staged_frame_seq = 1U;

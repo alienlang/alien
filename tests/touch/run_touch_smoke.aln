@@ -40,10 +40,6 @@
   (list "./build/alien" "--alien-s" "--hidden" "--target" (host-target) "-O2" "--verify-ir"
         "--file" src "--out-obj" obj))
 
-;; Build ext/touch/core/am_layout_leaf_s.aln (called by am_layout.c) for the host target into obj.
-(def- layout-leaf-build ((obj str)) -> (list str) !exec
-  (list "./build/alien" "--alien-s" "--hidden" "--target" (host-target) "-O2" "--verify-ir"
-        "--file" "ext/touch/core/am_layout_leaf_s.aln" "--out-obj" obj))
 
 ;; Link a Pure-Alien FFI object + ABI bridge against the freestanding core.
 (def- aln-link ((cc str) (obj str) (leaves (list str)) (defs (list str)) (bin str)) -> (list str)
@@ -81,13 +77,15 @@
          (aot-o (cat dir "/am_core_aot_leaf_s.o"))
          (rl-o (cat dir "/am_core_reload_leaf_s.o"))
          (lay-o (cat dir "/am_layout_leaf_s.o"))
+         (rec-o (cat dir "/am_reconcile_leaf_s.o"))
          (delta-o (cat dir "/am_reload_leaf_s.o"))
-         (leaves (list core-o aot-o rl-o lay-o delta-o))
+         (leaves (list core-o aot-o rl-o lay-o rec-o delta-o))
          (rc (run-stages
                (list (leaf-build "lib/touch/am_core_leaf_s.aln" core-o)
                      (leaf-build "lib/touch/am_core_aot_leaf_s.aln" aot-o)
                      (leaf-build "lib/touch/am_core_reload_leaf_s.aln" rl-o)
-                     (layout-leaf-build lay-o)
+                     (leaf-build "ext/touch/core/am_layout_leaf_s.aln" lay-o)
+                     (leaf-build "ext/touch/core/am_reconcile_leaf_s.aln" rec-o)
                      (leaf-build "ext/touch/core/am_reload_leaf_s.aln" delta-o)
                      (alien-build "tests/touch/unit/test_wave1a_alien.aln" "io" wave1a)
                      (list wave1a "--call" "main")

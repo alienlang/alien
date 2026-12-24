@@ -843,19 +843,20 @@
   (list "build/alien" "--alien-s" "--hidden" "--target" tgt "-O2" "--verify-ir"
         "--file" src "--out-obj" out))
 
-;; Use the same layout object flags for prebuilt archives and timed full rebuilds.
-(def- layout-leaf-cmd ((tgt str) (out str)) -> (list str)
+;; Use the same integer leaf flags for prebuilt archives and timed full rebuilds.
+(def- kernel-cmd ((tgt str) (stem str) (out str)) -> (list str)
   (append (list "build/alien" "--alien-s" "--hidden" "--target" tgt)
           (if (equal tgt "aarch64-apple-ios") (list "--minos" "17.0") nil)
-          (list "-O2" "--verify-ir" "--file" "ext/touch/core/am_layout_leaf_s.aln" "--out-obj" out)))
+          (list "-O2" "--verify-ir" "--file" (cat "ext/touch/core/am_" stem "_leaf_s.aln") "--out-obj" out)))
 
 ;; Share the exact clean outputs and compile/link sequence across wall-time and instruction trials.
 (def- linux-full-plan ((tgt str) (d str) (emit str) (src str) (c-file str) (clang str) (bin str) (release bool))
   -> (tuple (list str) (list (list str)))
   (let* ((core (cat d "/fs_am_core_leaf_s.o")) (aot (cat d "/fs_am_core_aot_leaf_s.o"))
          (layout (cat d "/fs_am_layout_leaf_s.o")) (reload (cat d "/fs_am_core_reload_leaf_s.o"))
+         (rec (cat d "/fs_am_reconcile_leaf_s.o"))
          (delta (cat d "/fs_am_reload_leaf_s.o"))
-         (objs (append (list core aot layout) (if release nil (list reload delta))))
+         (objs (append (list core aot layout rec) (if release nil (list reload delta))))
          (flags (if release (list "-O2" "-ffunction-sections" "-fdata-sections" "-Wl,--gc-sections"
                                   "-DALIEN_TOUCH_RELEASE" "-DALIEN_TOUCH_AOT_ONLY") (list "-O0")))
          (link (append (list clang "-std=c11") flags
@@ -866,7 +867,7 @@
          (append (list (list emit src c-file "app")
                        (linux-leaf-cmd tgt "lib/touch/am_core_leaf_s.aln" core)
                        (linux-leaf-cmd tgt "lib/touch/am_core_aot_leaf_s.aln" aot)
-                       (layout-leaf-cmd tgt layout))
+                       (kernel-cmd tgt "layout" layout) (kernel-cmd tgt "reconcile" rec))
                  (if release nil (list (linux-leaf-cmd tgt "lib/touch/am_core_reload_leaf_s.aln" reload)
                                        (linux-leaf-cmd tgt "ext/touch/core/am_reload_leaf_s.aln" delta)))
                  (list link)))))
@@ -881,7 +882,9 @@
          (o2 (cat work-dir "/am_core_aot_leaf_s.o"))
          (o3 (cat work-dir "/am_core_reload_leaf_s.o"))
          (layout-o (cat work-dir "/am_layout_leaf_s.o"))
-         (_ (must-exec (layout-leaf-cmd tgt layout-o) "alien-s am_layout_leaf_s linux"))
+         (rec-o (cat work-dir "/am_reconcile_leaf_s.o"))
+         (_ (must-exec (kernel-cmd tgt "layout" layout-o) "alien-s am_layout_leaf_s linux"))
+         (_ (must-exec (kernel-cmd tgt "reconcile" rec-o) "alien-s am_reconcile_leaf_s linux"))
          (o4 (cat work-dir "/am_reload_leaf_s.o"))
          (_ (must-exec (linux-leaf-cmd tgt "lib/touch/am_core_leaf_s.aln" o1) "alien-s am_core_leaf_s linux"))
          (_ (must-exec (linux-leaf-cmd tgt "lib/touch/am_core_aot_leaf_s.aln" o2) "alien-s am_core_aot_leaf_s linux"))
@@ -891,8 +894,9 @@
          (rel-srcs (append (core-oracle-aot-srcs) (list "tests/touch/test_native_codegen_oracle.c"))))
     (build-linux-c11-dbg-objs dbg-srcs d0 clang 0)
     (build-linux-c11-rel-objs rel-srcs d2 clang 0)
-    (archive-objects (list "ar") (cat work-dir "/libtouch_o0.a") d0 "obj_" (len dbg-srcs) (list o1 o2 layout-o o3 o4))
-    (archive-objects (list "ar") (cat work-dir "/libtouch_o2.a") d2 "obj_" (len rel-srcs) (list o1 o2 layout-o))
+    (archive-objects (list "ar") (cat work-dir "/libtouch_o0.a") d0 "obj_" (len dbg-srcs)
+                     (list o1 o2 layout-o rec-o o3 o4))
+    (archive-objects (list "ar") (cat work-dir "/libtouch_o2.a") d2 "obj_" (len rel-srcs) (list o1 o2 layout-o rec-o))
     0))
 
 ;; Benchmark wall-time + stripped binary sizes for one AlienTouch workload on Linux x86-64.
@@ -1608,6 +1612,7 @@
           (delta-o (cat work-dir "/am_reload_leaf_s_ios_arm64.o"))
           (an-o (cat work-dir "/am_anim_leaf_s_ios_arm64.o"))
           (layout-o (cat work-dir "/am_layout_leaf_s_ios_arm64.o"))
+          (rec-o (cat work-dir "/am_reconcile_leaf_s_ios_arm64.o"))
           (uk-o (cat work-dir "/am_uikit_leaf_s_ios_arm64.o")))
       (must-exec (list "build/alien" "--alien-s" "--hidden" "--target" "aarch64-apple-ios" "--minos" "17.0"
                        "-O2" "--verify-ir" "--file" "lib/touch/am_ios_leaf_s.aln" "--out-obj" leaf-o)
@@ -1630,13 +1635,15 @@
       (must-exec (list "build/alien" "--alien-s" "--hidden" "--target" "aarch64-apple-ios" "--minos" "17.0"
                        "-O2" "--verify-ir" "--file" "ext/touch/core/am_anim_leaf_s.aln" "--out-obj" an-o)
                  "alien-s am_anim_leaf_s ios arm64")
-      (must-exec (layout-leaf-cmd "aarch64-apple-ios" layout-o) "alien-s am_layout_leaf_s ios arm64")
+      (must-exec (kernel-cmd "aarch64-apple-ios" "layout" layout-o) "alien-s am_layout_leaf_s ios arm64")
+      (must-exec (kernel-cmd "aarch64-apple-ios" "reconcile" rec-o) "alien-s am_reconcile_leaf_s ios arm64")
       (archive-objects (list "xcrun" "--sdk" "iphoneos" "ar") (cat work-dir "/libalien_uikit_dbg.a")
         d-dbg "c_" (len (core-ios-uikit-dbg-srcs))
-        (list (cat d-dbg "/AMUIKitHost.o") (cat d-dbg "/main.o") leaf-o uk-o core-o aot-o an-o layout-o rl-o delta-o))
+        (list (cat d-dbg "/AMUIKitHost.o") (cat d-dbg "/main.o") leaf-o uk-o core-o aot-o an-o layout-o rec-o
+          rl-o delta-o))
       (archive-objects (list "xcrun" "--sdk" "iphoneos" "ar") (cat work-dir "/libalien_uikit_rel.a")
         d-rel "c_" (len (core-ios-uikit-aot-srcs))
-        (list (cat d-rel "/AMUIKitHost.o") (cat d-rel "/main.o") leaf-o uk-o core-o aot-o an-o layout-o)))
+        (list (cat d-rel "/AMUIKitHost.o") (cat d-rel "/main.o") leaf-o uk-o core-o aot-o an-o layout-o rec-o)))
     0))
 
 ;; Common iOS UIKit link frameworks.
@@ -1671,7 +1678,8 @@
          (uk-o (cat d "/am_uikit_leaf_s.o"))
          (an-o (cat d "/am_anim_leaf_s.o"))
          (layout-o (cat d "/am_layout_leaf_s.o"))
-         (rel-leaf-objs (list leaf-o uk-o core-o aot-o an-o layout-o))
+         (rec-o (cat d "/am_reconcile_leaf_s.o"))
+         (rel-leaf-objs (list leaf-o uk-o core-o aot-o an-o layout-o rec-o))
          (dbg-leaf-objs (append rel-leaf-objs (list rl-o delta-o)))
          (leaf-cmd (list "build/alien" "--alien-s" "--hidden" "--target" "aarch64-apple-ios" "--minos" "17.0"
                          "-O2" "--verify-ir" "--file" "lib/touch/am_ios_leaf_s.aln" "--out-obj" leaf-o))
@@ -1687,8 +1695,9 @@
                           "-Os" "--verify-ir" "--file" "ext/touch/core/am_reload_leaf_s.aln" "--out-obj" delta-o))
          (an-cmd (list "build/alien" "--alien-s" "--hidden" "--target" "aarch64-apple-ios" "--minos" "17.0"
                        "-O2" "--verify-ir" "--file" "ext/touch/core/am_anim_leaf_s.aln" "--out-obj" an-o))
-         (layout-cmd (layout-leaf-cmd "aarch64-apple-ios" layout-o))
-         (rel-cmds (list leaf-cmd uk-cmd core-cmd aot-cmd an-cmd layout-cmd))
+         (layout-cmd (kernel-cmd "aarch64-apple-ios" "layout" layout-o))
+         (rec-cmd (kernel-cmd "aarch64-apple-ios" "reconcile" rec-o))
+         (rel-cmds (list leaf-cmd uk-cmd core-cmd aot-cmd an-cmd layout-cmd rec-cmd))
          (dbg-cmds (append rel-cmds (list rl-cmd delta-cmd)))
          (c-file (cat d "/fs_app.c"))
          (b-arm-o1 (cat d "/fs_arm_o1"))

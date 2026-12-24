@@ -300,6 +300,7 @@
   (let ((co (sh/path-join wd "am_core_leaf_s_host.o"))
         (no (sh/path-join wd "am_anim_leaf_s_host.o"))
         (yo (sh/path-join wd "am_layout_leaf_s_host.o"))
+        (rec (sh/path-join wd "am_reconcile_leaf_s_host.o"))
         (ao (sh/path-join wd "am_core_aot_leaf_s_host.o"))
         (ro (sh/path-join wd "am_core_reload_leaf_s_host.o"))
         (delta (sh/path-join wd "am_reload_leaf_s_host.o"))
@@ -317,6 +318,11 @@
       (let ((r (sh/exec-cmd (list alien "--alien-s" "--hidden" "--target" tgt "-O2" "--verify-ir"
                                   "--file" (sh/path-join root "ext/touch/core/am_anim_leaf_s.aln") "--out-obj" no) "")))
         (if (not (fx= (at r 0) 0)) (print-err (cat "[FAIL] anim leaf build:\n" (at r 2))) nil)))
+    (if (sh/file-p rec) nil
+      (let ((r (sh/exec-cmd (list alien "--alien-s" "--hidden" "--target" tgt "-O2" "--verify-ir"
+                                  "--file" (sh/path-join root "ext/touch/core/am_reconcile_leaf_s.aln")
+                                  "--out-obj" rec) "")))
+        (if (not (fx= (at r 0) 0)) (error (cat "reconcile leaf build: " (at r 2))))))
     (if (sh/file-p yo) nil
       (let ((r (sh/exec-cmd (list alien "--alien-s" "--hidden" "--target" tgt "-O2" "--verify-ir"
                                   "--file" (sh/path-join root "ext/touch/core/am_layout_leaf_s.aln") "--out-obj" yo)
@@ -332,7 +338,7 @@
                                   "--file" (sh/path-join root "ext/touch/core/am_reload_leaf_s.aln")
                                   "--out-obj" delta) "")))
         (if (not (fx= (at r 0) 0)) (print-err (cat "[FAIL] AMDP leaf build:\n" (at r 2))) nil)))
-    (if with-reload (list co ao no yo ro delta) (list co ao no yo))))
+    (if with-reload (list co ao no yo rec ro delta) (list co ao no yo rec))))
 
 ;; Release links never carry the dev-only AMDP patch-validation leaf.
 (def- drop-reload-leaf ((ps (list str))) -> (list str)

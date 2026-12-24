@@ -209,12 +209,17 @@
                     (sh/exec-cmd (list alien "--alien-s" "--hidden" "--target" tgt "-O2" "--verify-ir"
                                        "--file" "ext/touch/core/am_layout_leaf_s.aln" "--out-obj" lo) "")
                     rc4))
+             (rec (cat out-dir "/am_reconcile_leaf_s.o"))
              (rc6 (if (= (at rc5 0) 0)
+                    (sh/exec-cmd (list alien "--alien-s" "--hidden" "--target" tgt "-O2" "--verify-ir"
+                                       "--file" "ext/touch/core/am_reconcile_leaf_s.aln" "--out-obj" rec) "")
+                    rc5))
+             (rc7 (if (= (at rc6 0) 0)
                     (sh/exec-cmd (list alien "--alien-s" "--hidden" "--target" tgt "-Os" "--verify-ir"
                                        "--file" "ext/touch/core/am_reload_leaf_s.aln" "--out-obj" delta) "")
-                    rc5)))
-        (if (= (at rc6 0) 0) o
-          (progn (print-err (cat "[ios-leaf] FAILED (rc=" (str (at rc6 0)) "): " (at rc6 2))) nil))))))
+                    rc6)))
+        (if (= (at rc7 0) 0) o
+          (progn (print-err (cat "[ios-leaf] FAILED (rc=" (str (at rc7 0)) "): " (at rc7 2))) nil))))))
 
 ;; Helper `core-c-srcs`.
 (def- core-c-srcs ((leaf-o str)) -> (list str)
@@ -230,6 +235,7 @@
         "ext/touch/ios/AMUIKitMockRuntime.c"
         leaf-o
         (cat (sh/dirname leaf-o) "/am_layout_leaf_s.o")
+        (cat (sh/dirname leaf-o) "/am_reconcile_leaf_s.o")
         (cat (sh/dirname leaf-o) "/am_core_leaf_s.o")
         (cat (sh/dirname leaf-o) "/am_core_aot_leaf_s.o")))
 

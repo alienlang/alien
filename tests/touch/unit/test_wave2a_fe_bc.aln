@@ -675,13 +675,16 @@
                                  "--file" "lib/touch/am_core_aot_leaf_s.aln" "--out-obj" aot-o) ""))
          (rf-res (sys-exec (list "build/alien" "--alien-s" "--hidden" "--target" tgt "-O2" "--verify-ir"
                                  "--file" "lib/touch/am_core_reload_leaf_s.aln" "--out-obj" rl-o) ""))
+         (rec-o (cat dir "/am_reconcile_leaf_s.o"))
+         (rec (sys-exec (list "build/alien" "--alien-s" "--hidden" "--target" tgt "-O2" "--verify-ir"
+                              "--file" "ext/touch/core/am_reconcile_leaf_s.aln" "--out-obj" rec-o) ""))
          (yf-res (sys-exec (list "build/alien" "--alien-s" "--hidden" "--target" tgt "-O2"
                                  "--verify-ir" "--file" "ext/touch/core/am_layout_leaf_s.aln" "--out-obj" lay-o) ""))
          (df-res (sys-exec (list "build/alien" "--alien-s" "--hidden" "--target" tgt "-Os" "--verify-ir"
                                  "--file" "ext/touch/core/am_reload_leaf_s.aln" "--out-obj" delta-o) ""))
          (fails (+ fails (check "c-driver-core-leaf-compile"
                                 (and (= (car lf-res) 0) (= (car af-res) 0) (= (car rf-res) 0)
-                                     (= (car yf-res) 0) (= (car df-res) 0)))))
+                                     (= (car yf-res) 0) (= (car df-res) 0) (= (car rec) 0)))))
          (_ (write-file c-path (c-driver-src)))
          (cc-res (sys-exec (list "cc" "-std=c11" "-Wall" "-Wextra" "-Werror"
                                  "-Iext/touch/core"
@@ -695,7 +698,7 @@
                                  core-o
                                  aot-o
                                  rl-o
-                                 lay-o delta-o
+                                 lay-o rec-o delta-o
                                  "-o" bin-path)
                            ""))
          (fails (+ fails (check "c-driver-compile" (= (car cc-res) 0))))

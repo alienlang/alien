@@ -372,8 +372,6 @@
                                     "e4163e15c96445db05835ef2c9f3d94a8a6ebd490d2bbc2735836e5a708e3545")
          "mig_val" (tuple "f47d957ad6d17ccda87a292383bbb139075743414c3a428f78d95efdd02d7f26"
                           "03c51cc61c36442af1c38ac3bd40051eb569176cc9f9626d34ba1511910e903d")
-         "rec_match_children" (tuple "8d16c32f56a78f65640502e660503451efa5fa075c6d4eda06618cadaaeb6bc8"
-                                     "e21dda68bdc76aa6a821e3d3ac70b2fba9790524fc92e12c19a61d2cee68c5f5")
          "rec_postorder_from" (tuple "51ae65a48e1868a9461c0f214e6cd5792aa0031db95bcd6f456cf017c27edb6e"
                                      "51ae65a48e1868a9461c0f214e6cd5792aa0031db95bcd6f456cf017c27edb6e")
          "rec_preorder_from" (tuple "3350aa10c360ab02a49245695713d4b9c94307156200e0e42d1f719fdf3a82df"
@@ -392,8 +390,6 @@
                            "533a12087b5b558359154a68933a1629b34f3281ef54383ff4e7654a9c8d06f1")
          "lay_intrinsic" (tuple "b388c85e8134e033890b6b23c120690de7d7b54f7888dd0a1f1ae2787466ca13"
                                 "90493643d46bb2b43dd709bf21234d524eb5d19cb99664b7af2050e982242171")
-         "rec_match_children" (tuple "8d16c32f56a78f65640502e660503451efa5fa075c6d4eda06618cadaaeb6bc8"
-                                     "e21dda68bdc76aa6a821e3d3ac70b2fba9790524fc92e12c19a61d2cee68c5f5")
          "rec_postorder_from" (tuple "51ae65a48e1868a9461c0f214e6cd5792aa0031db95bcd6f456cf017c27edb6e"
                                      "51ae65a48e1868a9461c0f214e6cd5792aa0031db95bcd6f456cf017c27edb6e")
          "rec_preorder_from" (tuple "3350aa10c360ab02a49245695713d4b9c94307156200e0e42d1f719fdf3a82df"
@@ -444,7 +440,8 @@
     ((equal name "val_eq_rec") 258)
     ;; Both measurement rounds descend only to validated children, never into one another.
     ((includes name '("lay_fill" "lay_intrinsic" "lay_assign_w" "lay_assign_h")) 258)
-    ((includes name '("rec_match_children" "rec_preorder_from" "rec_postorder_from")) 260)
+    ;; Keyed matching is iterative; only the two guarded visit orders recurse.
+    ((includes name '("rec_preorder_from" "rec_postorder_from")) 260)
     (t (error (cat "wasm audit: unaudited recursive edge: " name)))))
 
 ;; Pin the traversal proofs, not compiler-dependent disassembly. Re-review the
@@ -454,7 +451,7 @@
 ;; linked into the Dev engine.
 (def- bound-sources () -> (list (tuple str str))
   (list (tuple "am_layout.c" "dd1352dfdd883eccd3b54dd0e6695627d9a298fd7ec20f41c1cee2153bea06a5")
-        (tuple "am_reconcile.c" "0597caf179d10731dc33ab18987b1c7a08701d54ff1fd09da0f3ebd96a7ddc04")
+        (tuple "am_reconcile.c" "96d0e74ee775075c5114467a252bc2d2f170d9509239d09eea131dae17aa1fd1")
         (tuple "am_vm.c" "f3b3d0c01b758139f01c26876a0ae30dbf98ba13f36406e5fa759cbf6af9a4b2")
         (tuple "am_codec.c" "212b1116693c816c1a37202ff7c8ae73ab5fad7ef1686edcd68e28af8add12ca")
         (tuple "am_reload.c" "54345c1ca672f543ede63373148aa1258fcbc2644c348521b2b94b82056d05f0")))
@@ -648,12 +645,16 @@
                    "--file" (cat core "/am_anim_leaf_s.aln") "--out-obj" obj))
     (list obj)))
 
-;; Both VM variants and the AOT-only core require the hidden layout kernels.
-(def- layout-leaf ((alien str) (core str) (tmp str)) -> str !exec
-  (let ((obj (cat tmp "/am_layout_leaf_s.o")))
+;; Both VM variants and the AOT-only core require these hidden integer kernels.
+(def- core-leaf ((alien str) (core str) (tmp str) (stem str)) -> str !exec
+  (let ((obj (cat tmp "/" stem ".o")))
     (command (list alien "--alien-s" "--hidden" "--target" "wasm32-none" "-Os" "--verify-ir"
-                   "--file" (cat core "/am_layout_leaf_s.aln") "--out-obj" obj))
+                   "--file" (cat core "/" stem ".aln") "--out-obj" obj))
     obj))
+
+;; Keep the VM and AOT core lists identical.
+(def- core-leaves ((alien str) (core str) (tmp str)) -> (list str) !exec
+  (list (core-leaf alien core tmp "am_layout_leaf_s") (core-leaf alien core tmp "am_reconcile_leaf_s")))
 
 ;; Dev-only patch validation must not enter the release or AOT-core links.
 (def- reload-leaf ((alien str) (core str) (tmp str)) -> (list str) !exec
@@ -682,7 +683,7 @@
          (wasm (cat tmp "/" file)))
     (check-bound-sources core (bound-sources))
     (let ((objects (append (compile-files aux-src aux-flags tmp nil)
-                           (anim-leaf alien core tmp) (list (layout-leaf alien core tmp))
+                           (anim-leaf alien core tmp) (core-leaves alien core tmp)
                            (compile-files core-src core-flags tmp nil)
                            (if dev (reload-leaf alien core tmp) nil))))
       (command (append (list ld "--no-entry" "--gc-sections" "--stack-first" "-z" "stack-size=262144"
@@ -717,7 +718,7 @@
          (file "alien_touch_core.wasm")
          (wasm (cat tmp "/" file)))
     (check-bound-sources core (bound-sources))
-    (let ((objects (cons (layout-leaf alien core tmp) (compile-files src flags tmp nil))))
+    (let ((objects (append (core-leaves alien core tmp) (compile-files src flags tmp nil))))
       ;; Remove padded LEB slots from the mixed C/Alien-S AOT module.
       (command (append (list ld "--no-entry" "--gc-sections" "--stack-first" "-z" "stack-size=262144"
                              "--strip-debug" "--compress-relocations" "--merge-data-segments" "--lto-O3"
