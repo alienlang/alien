@@ -1,11 +1,11 @@
 {
   "meta": {
     "timestamp_utc": "2026-12-19T00:22:13Z",
-    "alien_commit": "8247cacde1",
+    "alien_commit": "91b2476e24",
     "workers": 4,
     "runs_per_cell": 7,
     "host_cpus": "16",
-    "versions": {"alien":"Alien ACR (8247cacde1, --acr -O2)","go":"go1.27.3","erlang":"OTP-26","node":"v24.19.0","c":"gcc (GCC) 15.2.1 20260123 (Red Hat 15.2.1-7)","rust":"rustc 1.99.1 (58cf8f9c3 2026-10-13) (Red Hat 1.99.1-1.el9)"},
+    "versions": {"alien":"Alien ACR (91b2476e24, --acr -O2)","go":"go1.27.3","erlang":"OTP-26","node":"v24.19.0","c":"gcc (GCC) 15.2.1 20260123 (Red Hat 15.2.1-7)","rust":"rustc 1.99.1 (58cf8f9c3 2026-10-13) (Red Hat 1.99.1-1.el9)"},
     "checksum_parity_verified": true
   },
   "workloads": {
