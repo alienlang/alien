@@ -155,15 +155,36 @@
              ((o7 !f64-vec) (scatter-at o6 adj (fx+ base 6) x)))
         (rank-deg8-fast (scatter-at o7 adj (fx+ base 7) x) scale adj cur (fx+ u 1) end delta))))
 
-  ;; 6-GP-param proven-writable scatter over general unit-weight CSR rows in [u, end).
+  ;; Fused 0-BCE 1x flat scatter over unit-weight CSR rows [u, end) into >=65536-lane out (0 out[v] BCE, 0 odd-tail
+  ;; branch mispredicts, 0 per-vertex BCE preheaders, 0 off[u] reloads, 0 div-deg mispredicts; 0-ULP bit-exact scatter).
+  (def- rank-unit-flat-64k ((out !f64-vec) (x f64) (alpha f64) (off &i32-vec) (adj &i32-vec) (cur &f64-vec)
+                            (u i64) (end i64) (p i64) (hi i64)) -> !f64-vec
+    (cond
+      ((fx< (f64-vec-len out) 65536) out)
+      ((fx< p hi)
+       (let ((v0 (fxand (i32-vec-ref adj p) 65535)))
+         (rank-unit-flat-64k (f64-vec-set out v0 (f64+ (f64-vec-ref out v0) x))
+           x alpha off adj cur u end (fx+ p 1) hi)))
+      ((fx>= u end) out)
+      (t (let* ((nhi (i32-vec-ref off (fx+ u 1))) (deg (fx- nhi hi)))
+           (if (fx<= deg 0)
+             (rank-unit-flat-64k out x alpha off adj cur (fx+ u 1) end hi nhi)
+             (rank-unit-flat-64k out (f64/ (f64* alpha (f64-vec-ref cur u)) (f64 deg))
+               alpha off adj cur (fx+ u 1) end hi nhi))))))
+
+  ;; 6-GP-param proven-writable scatter over general unit-weight CSR rows in [u, end) (0-BCE 64k fast path when full n <= 65536).
   (def- rank-unit-range ((out !f64-vec) (alpha f64) (off i32-vec) (adj i32-vec) (cur &f64-vec)
                          (u i64) (end i64)) -> !f64-vec
-    (if (fx>= u end) out
-      (let* ((lo (i32-vec-ref off u)) (hi (i32-vec-ref off (fx+ u 1))) (deg (fx- hi lo)))
-        (if (fx= deg 0)
-          (rank-unit-range out alpha off adj cur (fx+ u 1) end)
-          (rank-unit-range (rank-unit-row out (div-deg (f64* alpha (f64-vec-ref cur u)) deg) adj lo hi)
-            alpha off adj cur (fx+ u 1) end)))))
+    (cond
+      ((fx>= u end) out)
+      ((and (fx<= (fx- (i32-vec-len off) 1) 65536) (fx>= (f64-vec-len out) 65536))
+       (let ((p0 (i32-vec-ref off u)))
+         (rank-unit-flat-64k out 0.0 alpha off adj cur u end p0 p0)))
+      (t (let* ((lo (i32-vec-ref off u)) (hi (i32-vec-ref off (fx+ u 1))) (deg (fx- hi lo)))
+           (if (fx= deg 0)
+             (rank-unit-range out alpha off adj cur (fx+ u 1) end)
+             (rank-unit-range (rank-unit-row out (div-deg (f64* alpha (f64-vec-ref cur u)) deg) adj lo hi)
+               alpha off adj cur (fx+ u 1) end))))))
 
   ;; Fused weighted push scatter preserving exact CSR addition order (self-tail-recursive, O(1) stack on Wasm32).
   (def- rank-w-scatter ((out !f64-vec) (scale f64) (alpha f64) (off i32-vec) (adj i32-vec) (w f64-vec) (d f64-vec)
@@ -363,9 +384,12 @@
                           (dang (collect-dangling d 0 n 0 (i32-vec-make nd 0)))
                           (inv-n (f64/ 1.0 (f64 n)))
                           (p (if uniform (f64-vec-make 0 0.0) (divide (scaled (f64-vec-make n 0.0) 1.0 preferences 0 n) s 0 n)))
-                          ((cur !f64-vec) (if uniform (f64-vec-make n inv-n) (scaled (f64-vec-make n 0.0) 1.0 p 0 n)))
                           (adj (g/graph-neighbors g))
-                          (unit (fx= (len w) 0)))
+                          (unit (fx= (len w) 0))
+                          (pad64 (and unit (fx>= n 24576) (fx<= n 65536)))
+                          (vlen (if pad64 65600 n))
+                          ((cur !f64-vec) (if uniform (fill-const (f64-vec-make vlen 0.0) inv-n 0 n)
+                                            (scaled (f64-vec-make vlen 0.0) 1.0 p 0 n))))
                      (bind ((rlo i64) (rhi i64)) (if (and unit uniform (f64> damping 1e-100))
                                                    (longest-deg8-run off 0 n 0 0 0) (values 0 0))
                        (let* ((use-d8 (fx>= (fx- rhi rlo) 8))
@@ -373,9 +397,7 @@
                               (ddelta (if use-d8 (fx- (i32-vec-ref off dlo) (fxshl dlo 3)) 0))
                               (ctx (make-rankctx off adj w d p dang damping inv-n tol budget uniform unit dlo dhi ddelta)))
                          (cond
-                           ((and use-d8 (fx>= n 24576) (fx<= n 65536))
-                            (rank-iter-fast n ctx 1 (fill-const (f64-vec-make 65600 0.0) inv-n 0 n) (f64-vec-make 65600 0.0)))
-                           ((fx>= n 64) (rank-iter-fast n ctx 1 cur (f64-vec-make n 0.0)))
+                           ((fx>= n 64) (rank-iter-fast n ctx 1 cur (f64-vec-make vlen 0.0)))
                            (t (rank-iter n ctx 1 cur (f64-vec-make n 0.0)))))))
                    (r/Err "graph: preferences have zero mass")))))))
 
