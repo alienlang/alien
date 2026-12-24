@@ -63,11 +63,12 @@
       (let ((cd (fxshl (fx+ code (if (fx= l 1) 0 (i32-vec-ref c (fx- l 1)))) 1)))
         (hc-next! c (i32-vec-set tab (fx+ 7136 l) cd) (fx+ l 1) cd))))
 
-  ;; Fills i32-vec slots k, k+step, ... < lim with e (8-wide unrolled, 0-BCE on 7168-entry tab).
+  ;; Fill a strided Huffman code with one signed entry, stopping before the scratch area.
   (def- fill-i32! ((tab !i32-vec) (k i64) (step i64) (lim i64) (e i64)) -> !i32-vec
     (let* ((s2 (fxshl step 1)) (s3 (fx+ step s2)) (s4 (fxshl step 2)) (s7 (fx+ s4 s3)))
       (cond
         ((or (fx< (i32-vec-len tab) 7168) (fx< k 0) (fx>= k lim) (fx> lim 7136)) tab)
+        ((or (fx< e -2147483648) (fx> e 2147483647)) (error "deflate_inf: invalid table entry"))
         ((and (fx> step 0) (fx< (fx+ k s7) lim))
          (let* (((t1 !i32-vec) (i32-vec-set (i32-vec-set (i32-vec-set (i32-vec-set tab k e) (fx+ k step) e) (fx+ k s2) e) (fx+ k s3) e))
                 (k4 (fx+ k s4))
@@ -78,26 +79,18 @@
            (fill-i32! t1 (fx+ k s4) step lim e)))
         (t (fill-i32! (i32-vec-set tab k e) (fx+ k step) step lim e)))))
 
-  ;; Copies cnt entries within affine !i32-vec tab from src to dst in 8-wide unrolled 0-BCE bursts.
+  ;; Extend a periodic prefix forward in eight-entry groups. Both table sizes and periods are multiples of 64.
   (def- copy-i32! ((tab !i32-vec) (dst i64) (src i64) (cnt i64)) -> !i32-vec
     (cond
-      ((or (fx< (i32-vec-len tab) 7168) (fx<= cnt 0) (fx< dst 0) (fx< src 0)
-           (fx> (fx+ dst cnt) 7136) (fx> (fx+ src cnt) 7136)) tab)
-      ((fx>= cnt 8)
+      ((fx<= cnt 0) tab)
+      (t
        (let* ((v0 (i32-vec-ref tab src)) (v1 (i32-vec-ref tab (fx+ src 1)))
               (v2 (i32-vec-ref tab (fx+ src 2))) (v3 (i32-vec-ref tab (fx+ src 3)))
-              (v4 (i32-vec-ref tab (fx+ src 4))) (v5 (i32-vec-ref tab (fx+ src 5)))
-              (v6 (i32-vec-ref tab (fx+ src 6))) (v7 (i32-vec-ref tab (fx+ src 7)))
               ((t1 !i32-vec) (i32-vec-set (i32-vec-set (i32-vec-set (i32-vec-set tab dst v0) (fx+ dst 1) v1) (fx+ dst 2) v2) (fx+ dst 3) v3))
+              (v4 (i32-vec-ref t1 (fx+ src 4))) (v5 (i32-vec-ref t1 (fx+ src 5)))
+              (v6 (i32-vec-ref t1 (fx+ src 6))) (v7 (i32-vec-ref t1 (fx+ src 7)))
               ((t2 !i32-vec) (i32-vec-set (i32-vec-set (i32-vec-set (i32-vec-set t1 (fx+ dst 4) v4) (fx+ dst 5) v5) (fx+ dst 6) v6) (fx+ dst 7) v7)))
-         (copy-i32! t2 (fx+ dst 8) (fx+ src 8) (fx- cnt 8))))
-      (t
-       (let ((v (i32-vec-ref tab src)))
-         (copy-i32! (i32-vec-set tab dst v) (fx+ dst 1) (fx+ src 1) (fx- cnt 1))))))
-
-  ;; Doubles periodic prefix tab[base..base+cur) until cur >= full.
-  (def- dup-i32! ((tab !i32-vec) (base i64) (cur i64) (full i64)) -> !i32-vec
-    (if (fx>= cur full) tab (dup-i32! (copy-i32! tab (fx+ base cur) base cur) base (fxshl cur 1) full)))
+         (copy-i32! t2 (fx+ dst 8) (fx+ src 8) (fx- cnt 8))))))
 
   ;; Packs raw 32-bit entry before match+dist fusion (kind 0=mode1/2 0-and, 1=dist, 2=mode0 0-and unified).
   ;; Mode 1/2 Lit (< 0): -2^31|(sym<<8)|nb (bits 4..7 == 0 -> 0-and w>>e, sym<<8 = e & 65280 in 1 insn!).
@@ -375,7 +368,7 @@
            (all-d (and (fx= cd-left 0) (fx<= ndist 30) (fx= (i32-vec-ref u0a 7134) 0)))
            ((u0b !i32-vec) (hc-next! cd u0a 1 0))
            ((u1 !i32-vec) (fill-lo-raw! 1 lens nlen 0 ndist 5120 (fx+ 5120 dsz) u0b))
-           ((u2 !i32-vec) (dup-i32! u1 5120 dsz 1024))
+           ((u2 !i32-vec) (copy-i32! u1 (fx+ 5120 dsz) 5120 (fx- 1024 dsz)))
            ((u3 !i32-vec)
             (if has-hi-d
               (let (((u2b !i32-vec) (if has-long-d (sec-links! cd 10 5120 6144 u2) u2)))
@@ -391,7 +384,7 @@
               (let* (((u4 !i32-vec) (if (not (fx= cl-left 0)) (fill-i32! u3 0 1 256 2080374784) u3))
                      ((u4b !i32-vec) (hc-next! cl u4 1 0))
                      ((u5 !i32-vec) (fill-lo-raw! lkind lens 0 0 257 0 256 u4b))
-                     ((u6 !i32-vec) (dup-i32! u5 0 256 psz)))
+                     ((u6 !i32-vec) (copy-i32! u5 256 0 (fx- psz 256))))
                 (if has-hi-l
                   (let (((u6b !i32-vec) (if has-long-l (sec-links! cl pbits 0 psz u6) u6)))
                     (fill-hi-raw! lkind lens 0 0 257 0 psz pbits u6b))
@@ -731,14 +724,13 @@
                   (tot (fxand e0 31))
                   (dex (fxand (fxshr e0 6) 15))
                   (nb (fx- tot dex))
-                  (ln (fxand (fxshr e0 10) 31))
                   (dbase (fxshr e0 16))
                   (dist (fx+ dbase (u64-fx (u64-bzhi (u64-shr w0 (u64 nb)) (u64 dex)) 8191)))
                   (so (fx- olen dist)))
              (if (or (fx< so 0) (fx> so ocap))
                (fast-exit! out (fx- (fxshl pos1 3) bc1) olen 0)
                (let* ((b1 (fx- bc1 tot))
-                      (ol1 (fx+ olen ln))
+                      (ol1 (fx+ olen (fxand (fxshr e0 10) 31)))
                       (off0 (fxand (fxshr e0 10) 32))
                       ((o1 !u8-vec) (u8-vec-copy out olen out so 32))
                       ((o2 !u8-vec) (u8-vec-set o1 (fx+ olen off0) (fxand dbase 255))))
@@ -747,7 +739,6 @@
                    (let* ((tot1 (fxand e1 31))
                           (dex1 (fxand (fxshr e1 6) 15))
                           (nb1 (fx- tot1 dex1))
-                          (ln1 (fxand (fxshr e1 10) 31))
                           (db1 (fxshr e1 16))
                           (dist1 (fx+ db1 (u64-fx (u64-bzhi (u64-shr w1 (u64 nb1)) (u64 dex1)) 8191)))
                           (so1 (fx- ol1 dist1)))
@@ -758,7 +749,7 @@
                               ((o4 !u8-vec) (u8-vec-set o3 (fx+ ol1 off1) (fxand db1 255))))
                          (fused-loop! src pos1 end8
                                       (u64-fx (u64-shr w1 (u64 e1)) 1152921504606846975)
-                                      (fx- b1 tot1) o4 (fx+ ol1 ln1) ocap tab)))))))))
+                                      (fx- b1 tot1) o4 (fx+ ol1 (fxand (fxshr e1 10) 31)) ocap tab)))))))))
           ((fx< e0 2013265920)
            (let* ((ll (fxand e0 15))
                   (eb (fxand (fxshr e0 4) 15))
