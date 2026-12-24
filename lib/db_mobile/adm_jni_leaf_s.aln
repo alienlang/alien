@@ -250,8 +250,7 @@
 ;; Pure validators: 5=sh_create, 9=jstr, 11=rand. Retired modes (now decided by shell plans) fail closed.
 (def adm_jni_s_check_args ((mode i64) (a i64) (b i64) (c i64)) -> i64
   (if (= mode 5) (return (if (or (< a 0) (<= b 0)) -1 0)))
-  ;; Each UTF-16 code unit takes at least one modified UTF-8 byte. Reject empty strings and wrapped UTF lengths
-  ;; before GetStringUTFRegion, reserving one byte in c for the terminator.
-  (if (= mode 9) (return (if (or (<= a 0) (< b a) (>= b c)) -1 0)))
-  (if (= mode 11) (return (if (or (<= a 0) (> a b)) -1 0)))
-  (return -1))
+  ;; Random bytes and UTF-16 units both need 1..b. A string also needs space after its b UTF bytes for NUL.
+  (if (or (<= a 0) (< b a)) (return -1))
+  (if (= mode 11) (return 0))
+  (return (if (or (!= mode 9) (>= b c)) -1 0)))
