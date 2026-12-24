@@ -620,7 +620,7 @@
                                (list bin fix) want)))))
 
   ;; Freestanding AArch64 build run under qemu-aarch64.
-  (def run-aarch64 ((suite str) (nolibc (list str)) (fix str) (want (list str)) (dir str)) -> i64 (!io !fs-ro !exec)
+  (def run-aarch64 ((suite str) (nolibc (list str)) (mem str) (io str) (fix str) (want (list str)) (dir str)) -> i64 (!io !fs-ro !exec)
     (let ((cl (sh/sys-which "clang")) (lld (tc/find-lld)) (qemu (sh/find-qemu-aarch64)))
       (cond
         ((or (null cl) (null lld) (null qemu)) (tc/skip (cat suite " checkers AArch64: clang, ld.lld or qemu-aarch64 not found")))
@@ -632,7 +632,7 @@
                   (afl (list "--target=aarch64-linux-gnu" "-march=armv8-a" "-ffreestanding"
                              "-fno-stack-protector" "-O2" "-nostdlib" "-static" (cat "--ld-path=" lld)))
                   (tail (cons (tc/view-obj "aarch64-linux" dir) (if has-aln (list (car ao) "-o" bin) (list "-o" bin))))
-                  (asrcs (append (validator-srcs) (append (car sp) tail)))
+                  (asrcs (append (validator-srcs) (car sp) (tc/nolibc-objs mem io dir) tail))
                   (c (if (null aerr)
                        (sh/exec-cmd (cons cl (append (tc/base-flags) (append afl asrcs))) "")
                        aerr)))
@@ -796,7 +796,7 @@
               (fx+ fn fb)))))))
 
   ;; Freestanding wasm32 build run under node and bun (full verdicts + same-instance 15-replay check).
-  (def run-wasm ((suite str) (wasm-srcs (list str)) (wasm-driver str) (fix str) (want (list str)) (dir str)) -> i64 (!io !fs !fs-ro !exec)
+  (def run-wasm ((suite str) (wasm-srcs (list str)) (mem str) (wasm-driver str) (fix str) (want (list str)) (dir str)) -> i64 (!io !fs !fs-ro !exec)
     (let ((cl (tc/find-wasm-clang dir)) (ld (tc/find-wasm-ld)) (nd (sh/which "node")) (bn (sh/which "bun")))
       (cond
         ((or (null cl) (null ld))
@@ -806,7 +806,7 @@
                      (tc/skip (cat suite (cat " checkers wasm32 under bun: " why)))))))
         (t (let* ((sp (split-c-aln wasm-srcs nil ""))
                   (objs (fmt-wasm-objs cl (append (validator-srcs) (car sp)) dir (cat "w" suite "-")
-                                       (list (tc/view-obj "wasm32-none" dir))))
+                                       (list (tc/view-obj "wasm32-none" dir) (tc/wasm-mem-obj mem dir))))
                   (wasm (cat dir (cat "/" (cat suite ".wasm"))))
                   (aw (cat dir (cat "/rt-" (cat suite "-wasm.wasm"))))
                   (err (cdr objs))

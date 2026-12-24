@@ -15,7 +15,7 @@
           e10-prof-objs e10-shipping-objs e10-member-names fs-member-names fp-link-a64 fp-link-wasm
           build-metal-native-obj build-metal-e3-obj build-metal-apple-e3-obj open-native-objs
           audit-freestanding-targets obj-symtab-hidden-ok-p disasm-audit-ok-p find-llvm-bin view-obj layout-obj
-          wt-obj runtime-leaves text-native-objs
+          wt-obj runtime-leaves text-native-objs nolibc-objs wasm-mem-obj
           strip-index first-diff at-list compare-verdicts
           canary-run mutate-source mutant-outcome memory-cap
           check-header-constants wasm-mem-grow-count)
@@ -483,6 +483,21 @@
                                          "--file" "ext/ml_mobile/ampk_view_s.aln" "--quoted-def" "xa-mlm-view-src"
                                          "--out-obj" obj) flags) "")))
       (if (fx= (at r 0) 0) obj (error (cat "PLAN geometry " tgt ": " (at r 1) (at r 2))))))
+
+  ;; Compile only for a harness link, never the production archive or footprint probes.
+  (def- harness-obj ((src str) (target str) (dir str) (flags (list str))) -> str !exec
+    (let* ((out (cat dir "/" (sh/basename src) "-" target ".o"))
+           (r (sh/exec-cmd (append (list "build/alien" "--alien-s" "--hidden" "-O2" "--verify-ir"
+                                         "--target" target "--file" src "--out-obj" out) flags) "")))
+      (if (fx= (at r 0) 0) out (error (cat src " " target ": " (at r 1) (at r 2))))))
+
+  ;; The AArch64 startup shim needs byte operations and Linux I/O, in that order.
+  (def nolibc-objs ((mem str) (io str) (dir str)) -> (list str) !exec
+    (list (harness-obj mem "aarch64-linux" dir nil)
+          (harness-obj io "aarch64-linux" dir (list "--allow-syscall" "--allow-static-mut"))))
+
+  ;; Wasm32 shares the byte operations but needs neither syscall nor static authority.
+  (def wasm-mem-obj ((src str) (dir str)) -> str !exec (harness-obj src "wasm32-none" dir nil))
 
   ;; Standalone runtime links without open_native_fits.o need its portable layout leaf.
   (def layout-obj ((src str) (tgt str) (dir str)) -> str !exec

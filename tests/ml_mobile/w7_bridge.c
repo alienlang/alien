@@ -1,6 +1,5 @@
 /* Minimal C11 FENV/clock/Alien--lib bridge for Pure-Alien tests/ml_mobile/rt_w7_harness.aln
- * (docs/ALIEN-ML-MOBILE-DESIGN.md, Section 12 Wave 7). Keeps all hostile FPCR/MXCSR transitions
- * and tight C->--lib benchmark loops in C while all W7P1 parsing, inventory, and assertions run in Alien. */
+ * (Section 12 Wave 7). Benchmark loops measure C->--lib calls, not Alien FFI overhead. */
 #if !defined(AMPK_NOLIBC)
 #define _POSIX_C_SOURCE 200809L
 #include <stddef.h>
@@ -12,6 +11,7 @@
 #include <stdint.h>
 #endif
 
+#define HX_BRACKET_IMPL
 #include "fenv_hostile.h"
 #include "harness_io.h"
 #include "ampk_fenv.h"
@@ -32,26 +32,13 @@ extern int64_t alien_q8_0_bench_gemv_resident(const uint8_t *w, const uint8_t *a
                                               int64_t iters, float *out);
 
 #if defined(AMPK_NOLIBC)
-static void *g_tls_slots[16];
-static unsigned g_tls_next = 0;
-int pthread_key_create(unsigned *k, void (*dtor)(void *));
-int pthread_key_delete(unsigned k);
-void *pthread_getspecific(unsigned k);
-int pthread_setspecific(unsigned k, const void *v);
-int pthread_join(unsigned long t, void **ret);
-int pthread_key_create(unsigned *k, void (*dtor)(void *)) {
-    (void)dtor;
-    if (g_tls_next >= 16u) return 11;
-    *k = g_tls_next++;
-    return 0;
-}
-int pthread_key_delete(unsigned k) { if (k < 16u) g_tls_slots[k] = 0; return 0; }
-void *pthread_getspecific(unsigned k) { return k < 16u ? g_tls_slots[k] : 0; }
-int pthread_setspecific(unsigned k, const void *v) {
-    if (k >= 16u) return 22;
-    g_tls_slots[k] = (void *)(uintptr_t)v;
-    return 0;
-}
+extern int64_t hx_key_create(uint32_t *);
+extern int64_t hx_key_set(int64_t, void *);
+extern void *hx_key_get(int64_t);
+int pthread_key_create(unsigned *k, void (*dtor)(void *)) { (void)dtor; return (int)hx_key_create(k); }
+int pthread_key_delete(unsigned k) { hx_key_set(k, 0); return 0; }
+void *pthread_getspecific(unsigned k) { return hx_key_get(k); }
+int pthread_setspecific(unsigned k, const void *v) { return (int)hx_key_set(k, (void *)(uintptr_t)v); }
 int pthread_join(unsigned long t, void **ret) { (void)t; if (ret) *ret = 0; return 0; }
 typedef struct { long tv_sec, tv_nsec; } w7_timespec;
 static uint64_t now_ns(void) {
@@ -71,16 +58,6 @@ static uint64_t now_ns(void) {
 #endif
 
 static uint64_t d2u(double d) { uint64_t u = 0; AMPK_MEMCPY(&u, &d, 8); return u; }
-
-int32_t w7b_lib_ctrl(int32_t op);
-int32_t w7b_arch_flags(void);
-uint32_t w7b_dot_one(int32_t kind, const void *t, const void *w, const void *a, int64_t nb);
-void w7b_bracket_enter(int32_t hostile, void *out_regs32);
-void w7b_bracket_leave(void *out_regs32);
-void w7b_fenv_set(uint64_t mode);
-void w7b_fenv_reset(void);
-uint64_t w7b_bench_loop(int32_t kind, const void *t, const void *w, const void *a, uint64_t m, uint64_t nb,
-                        uint64_t iters, void *out_f, void *out_sum8);
 
 int32_t w7b_lib_ctrl(int32_t op) { return op ? alien_lib_shutdown() : alien_lib_init(); }
 /* Bits 0..1 = arch (0=x64, 1=a64, 2=other), bit 2 = AMPK_NOLIBC. */
@@ -105,38 +82,6 @@ uint32_t w7b_dot_one(int32_t kind, const void *t, const void *w, const void *a, 
     if (kind == 1) return ampk_f32_bits(alien_q8_0_dot_row(wb, ab, nb));
     if (kind == 2) return ampk_f32_bits(alien_q8_0_dot_row_nocopy(wb, ab, nb));
     return ampk_f32_bits(alien_q8_0_dot_row_i32(wb, ab, nb));
-}
-/* Saved caller environment for the w7b_bracket_enter/leave halves. The full W7P1 parity suite (pack, GEMV
- * and ABI guards) runs between them; every kernel call is an out-of-line call into another translation unit. */
-static ampk_fenv_saved g_brk_env;
-void w7b_bracket_enter(int32_t hostile, void *out_regs32) {
-    uint64_t *r = (uint64_t *)out_regs32;
-#if !defined(HX_NO_FENV)
-    if (hostile) hx_fenv_set(HX_HOSTILE_CONTROL, HX_HOSTILE_STATUS);
-#else
-    (void)hostile;
-#endif
-    ampk_fenv_read(&r[0], &r[1]);
-    ampk_fenv_enter(&g_brk_env);
-}
-void w7b_bracket_leave(void *out_regs32) {
-    uint64_t *r = (uint64_t *)out_regs32;
-    ampk_fenv_leave(&g_brk_env);
-    ampk_fenv_read(&r[2], &r[3]);
-    w7b_fenv_reset();
-}
-/* Unbracketed hostile mode for one full hostile-subset pack pass (rows + ABI guards), then contract reset. */
-void w7b_fenv_set(uint64_t mode) {
-#if !defined(HX_NO_FENV)
-    hx_fenv_set(mode, 0);
-#else
-    (void)mode;
-#endif
-}
-void w7b_fenv_reset(void) {
-#if !defined(HX_NO_FENV)
-    hx_fenv_set(HX_CONTRACT_CONTROL, 0);
-#endif
 }
 uint64_t w7b_bench_loop(int32_t kind, const void *t, const void *w, const void *a, uint64_t m, uint64_t nb,
                         uint64_t iters, void *out_f, void *out_sum8) {

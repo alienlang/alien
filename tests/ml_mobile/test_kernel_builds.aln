@@ -57,6 +57,8 @@
         (cons "dispatch-wasm-aln" (list "tests/ml_mobile/rt_dispatch_wasm.aln"))
         (cons "guard-hosted" (list "tests/ml_mobile/harness_hosted.c"))
         (cons "guard-aln" (list "tests/ml_mobile/rt_guard_test.aln"))
+        (cons "mem" (list "tests/ml_mobile/rt_freestanding_mem.aln"))
+        (cons "io" (list "tests/ml_mobile/rt_nolibc.aln"))
         (cons "nolibc" (list "tests/ml_mobile/nolibc_start.c"))
         (cons "wasm-harness" (list "tests/ml_mobile/harness_wasm.c"))
         (cons "wasm-driver" (list "tests/ml_mobile/wasm_harness.js"))
@@ -1167,6 +1169,7 @@
                  ""))))
              (r-us (append (map-pairs cmn) (list (cons "ext/ml_mobile/ampk_tier_wasm_relaxed.c" "")
                                   (cons "ext/ml_mobile/ampk_tiers.c" "") (cons "ext/ml_mobile/ampk_cpu.c" ""))))
+             (mem (tc/wasm-mem-obj (input-of "mem") dir))
              (s-ob (wasm-objs-tag s-us dir "ts")) (r-ob (wasm-objs-tag r-us dir "tr"))
              (c1 (wasm-compile-var cl base (list "-msimd128") nil s-us s-ob))
              (c2 (if (fx= (at c1 0) 0) (wasm-compile-var cl base (list "-msimd128") t r-us r-ob) c1))
@@ -1187,14 +1190,15 @@
                          (list "hx_puts hx_wasm_buffer hx_wasm_capacity hx_wasm_arg_buffer hx_scratch_base"
                                " hx_scratch_cap hx_stack_low dt_target_kind"
                                " dt_scalar_tier dt_detect_feats dt_select_detected dt_select_forced"
-                               " ampk_find_tier dt_tier_supported dt_sym_count dt_sym_name dt_sym_addr dt_quant"
-                               " dt_dot1 dt_dot_l3 dt_dot_l1 dt_dot_mt dt_dot_q8_4r dt_dot_q8_l2_rg"
+                               " ampk_find_tier dt_tier_supported dt_sym_count dt_sym_name dt_sym_addr"
+                               " hx_ptr_width hx_quant hx_dot_f32 hx_dot_qa hx_dot_l3 hx_dot_l1 hx_dot_mt"
+                               " dt_dot_q8_4r dt_dot_q8_l2_rg"
                                " dt_dot_qk_mt dt_dot_qk_4r hx_buf_alloc hx_buf_free")))))))
              (dw-s (cat dir "/dispatch-simd.wasm")) (dw-r (cat dir "/dispatch-rel.wasm"))
              (l1 (if (fx= (at ca 0) 0)
-                   (sh/exec-cmd (cons ld (append lexp (append (list "-o" dw-s do-s sc-w32) s-ob))) "") ca))
+                   (sh/exec-cmd (cons ld (append lexp (append (list "-o" dw-s do-s sc-w32 mem) s-ob))) "") ca))
              (l2 (if (fx= (at l1 0) 0)
-                   (sh/exec-cmd (cons ld (append lexp (append (list "-o" dw-r do-r sc-w32) r-ob))) "") l1))
+                   (sh/exec-cmd (cons ld (append lexp (append (list "-o" dw-r do-r sc-w32 mem) r-ob))) "") l1))
              (drv (input-of "wasm-driver")))
         (fx+ (if (null nd) 0 (run-wasm-disp-eng nd drv aw l1 dw-s l2 dw-r))
              (if (null bn) 0 (run-wasm-disp-eng bn drv aw l1 dw-s l2 dw-r)))))))
@@ -1464,7 +1468,7 @@
              "ext/ml_mobile/ampk_tier_i8mm.c" "-o" i8))))) "") c2))
          (nf (if (equal main-src "") (list "-DAMPK_GUARD_BRIDGE") nil))
          (e10a (cdr (tc/build-e10-leaves "aarch64-none" "scalar" (sh/dirname bin))))
-         (tail (append e10a (if (equal aln-o "") (list (input-of "nolibc") dp i8 fenv "-o" bin)
+         (tail (append e10a (tc/nolibc-objs (input-of "mem") (input-of "io") (sh/dirname bin)) (if (equal aln-o "") (list (input-of "nolibc") dp i8 fenv "-o" bin)
                               (append nf (list (input-of "nolibc") aln-o dp i8 fenv "-o" bin)))))
          (srcs (append (cons "-nostdlib" (cons "-static" (cons (cat "--ld-path=" lld) (native-units))))
                        (if (equal main-src "") tail (cons main-src tail)))))

@@ -1,0 +1,38 @@
+;;; Shared KHV1 and dispatch vtable selection. C only adapts size_t and raw binary32 returns,
+;;; and calls through the C module's own function table on dual-module Wasm32.
+(module rt_tier_calls
+  (export x-quant x-dot1 x-dot-l3 x-dot-l1 x-dot-mt)
+  (extern-c ptr-width "hx_ptr_width" () -> i32)
+  (extern-c invoke-quant "hx_quant" ((fn c-ptr) (x c-ptr) (k u32) (out c-ptr)) -> i32)
+  (extern-c invoke-f32 "hx_dot_f32" ((fn c-ptr) (a c-ptr) (b c-ptr) (n u32)) -> u32)
+  (extern-c invoke-qa "hx_dot_qa" ((fn c-ptr) (a c-ptr) (b c-ptr) (n u32)) -> u32)
+  (extern-c invoke-l3 "hx_dot_l3" ((fn c-ptr) (q c-ptr) (h c-ptr) (a c-ptr) (nb u32)) -> u32)
+  (extern-c invoke-l1 "hx_dot_l1" ((fn c-ptr) (q c-ptr) (s c-ptr) (a c-ptr) (nb u32) (out c-ptr)) -> void)
+  (extern-c invoke-mt "hx_dot_mt" ((fn c-ptr) (q c-ptr) (s c-ptr) (ap c-ptr) (m u32) (nb u32) (out c-ptr)) -> void)
+
+  ;; Absolute slot including name at 0. harness_io.h pins every offset on both ABIs.
+  (def- slot ((tr int) (idx i64)) -> int !ffi
+    (if (fx= (ptr-width) 4) (ffi-read-u32 tr (fx* idx 4)) (ffi-read-ptr tr (fx* idx 8))))
+
+  ;; Select the 32- or 256-element activation quantizer.
+  (def x-quant ((tr int) (is256 i64) (x int) (k i64) (out int)) -> i64 !ffi
+    (invoke-quant (slot tr (if (fx= is256 0) 1 2)) x k out))
+
+  ;; Dispatch order: f32, Q8_0, Q4_0, Q4_K, Q6_K. Preserve NaN payloads as words.
+  (def x-dot1 ((tr int) (op i64) (a int) (b int) (n i64)) -> i64 !ffi
+    (if (fx= op 0) (invoke-f32 (slot tr 21) a b n)
+      (invoke-qa (slot tr (cond ((fx= op 1) 3) ((fx= op 2) 5) ((fx= op 3) 13) ((fx= op 4) 16)
+                                (t (error "invalid dot op")))) a b n)))
+
+  ;; K-quant split header/layout-3 dots.
+  (def x-dot-l3 ((tr int) (q6 i64) (q int) (h int) (a int) (nb i64)) -> i64 !ffi
+    (invoke-l3 (slot tr (if (fx= q6 0) 14 17)) q h a nb))
+
+  ;; Single-token layout-1 dots.
+  (def x-dot-l1 ((tr int) (q4 i64) (q int) (s int) (a int) (nb i64) (out int)) -> i64 !ffi
+    (invoke-l1 (slot tr (if (fx= q4 0) 6 8)) q s a nb out) 0)
+
+  ;; Multi-token ops: layout 1 then 2, Q8 then Q4 in each layout.
+  (def x-dot-mt ((tr int) (op i64) (q int) (s int) (ap int) (m i64) (nb i64) (out int)) -> i64 !ffi
+    (invoke-mt (slot tr (cond ((fx= op 0) 7) ((fx= op 1) 9) ((fx= op 2) 10) ((fx= op 3) 12)
+                              (t (error "invalid mt op")))) q s ap m nb out) 0))

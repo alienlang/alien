@@ -25,6 +25,8 @@
 (def- suite-inputs () -> (list (pair str (list str)))
   (list (cons "format-hosted" (list "tests/ml_mobile/format_bridge.c" "tests/ml_mobile/harness_hosted.c"
                                     "tests/ml_mobile/rt_format_harness.aln"))
+        (cons "mem" (list "tests/ml_mobile/rt_freestanding_mem.aln"))
+        (cons "io" (list "tests/ml_mobile/rt_nolibc.aln"))
         (cons "format-nolibc" (list "tests/ml_mobile/format_bridge.c" "tests/ml_mobile/nolibc_start.c"
                                     "tests/ml_mobile/rt_format_harness.aln"))
         (cons "format-wasm" (list "tests/ml_mobile/format_bridge.c" "tests/ml_mobile/harness_wasm.c"
@@ -616,8 +618,8 @@
                               (fx+ (check-encoder-refusals) (check-plan-refusals (plan-refusals) 0)))
                          (fx+ (fx+ (fx/run-native "plan" "clang" opts hosted fix want bin-dir) (fx/run-native "plan" "gcc" opts hosted fix want bin-dir))
                               (fx+ (fx+ (fx/run-ubsan "plan" hosted fix want bin-dir) (fx/run-asan "plan" hosted fix want bin-dir))
-                                   (fx+ (fx+ (fx/run-aarch64 "plan" (inputs-of "format-nolibc") fix want dir)
-                                             (fx/run-wasm "plan" (inputs-of "format-wasm") (input-of "wasm-driver") fix want dir))
+                                   (fx+ (fx+ (fx/run-aarch64 "plan" (inputs-of "format-nolibc") (input-of "mem") (input-of "io") fix want dir)
+                                             (fx/run-wasm "plan" (inputs-of "format-wasm") (input-of "mem") (input-of "wasm-driver") fix want dir))
                                         (fx+ (fx+ (run-mutations fix expected dir) (fx+ archive vg))
                                              (if full (run-plan-shards dir bin-dir) (tc/skip "plan mutants: the 50,000 random plan mutants run in the full tier (--full)"))))))))
              (fails (tc/fails-of (+ total views probes)))

@@ -757,7 +757,7 @@
     "size.symbolic_lisp_o2_x64.rodata": 0,
     "size.symbolic_lisp_o2_x64.text": 233284,
     "size.tests.loc": 1618374,
-    "size.tests_non_aln.loc": 25267,
+    "size.tests_non_aln.loc": 24900,
     "size.tools.loc": 532880,
     "size.tools_non_aln.loc": 18761
   },

@@ -29,6 +29,8 @@
 (def- suite-inputs () -> (list (pair str (list str)))
   (list (cons "hosted" (list "tests/ml_mobile/tok_bridge.c" "tests/ml_mobile/harness_hosted.c"))
         (cons "interpose" (list "tests/ml_mobile/alloc_interpose.c"))
+        (cons "mem" (list "tests/ml_mobile/rt_freestanding_mem.aln"))
+        (cons "io" (list "tests/ml_mobile/rt_nolibc.aln"))
         (cons "nolibc" (list "tests/ml_mobile/tok_bridge.c" "tests/ml_mobile/nolibc_start.c"))
         (cons "wasm" (list "tests/ml_mobile/tok_bridge.c" "tests/ml_mobile/harness_wasm.c"))
         (cons "tok-aln" (list "tests/ml_mobile/rt_tok_harness.aln"))
@@ -577,7 +579,7 @@
                                                    (append (list "--target=aarch64-linux-gnu" "-march=armv8-a" "-ffreestanding"
                                                                  "-nostdlibinc" "-fno-stack-protector"
                                                                  "-Os" "-nostdlib" "-static" (cat "--ld-path=" lld))
-                                                           (append srcs (list al-o view tok "-o" bin))))) "")
+                                                           (append srcs (tc/nolibc-objs (input-of "mem") (input-of "io") dir) (list al-o view tok "-o" bin))))) "")
                      ca)))
            (run-harness "aarch64" c (list qemu "-cpu" "max" bin fix)))))))
 
@@ -608,7 +610,7 @@
       ((null cl) (tc/skip "tokenizer wasm32: no clang targeting wasm32"))
       ((null ld) (tc/skip "tokenizer wasm32: wasm-ld not found (set WASM_LD)"))
       (t (let* ((srcs (cons "ext/ml_mobile/ampk_tok.c" (inputs-of "wasm")))
-                (res (tok-wasm-objs cl srcs dir nil))
+                (res (tok-wasm-objs cl srcs dir (list (tc/wasm-mem-obj (input-of "mem") dir))))
                 (err (cdr res))
                 (wasm (cat dir "/tok.wasm"))
                 (aw (cat dir "/rt-tok-wasm.wasm"))

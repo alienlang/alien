@@ -1,0 +1,30 @@
+;;; The two raw observations and the executor's private saved environment must not alias.
+(module rt_fenv_bracket
+  (export bytes enter leave reset set-mode)
+  (extern-c raw-set "hx_set_mode" ((mode u64)) -> void)
+  (extern-c raw-hostile "hx_set_hostile" () -> void)
+  (extern-c raw-reset "hx_reset" () -> void)
+  (extern-c raw-read "ampk_fenv_read" ((control c-ptr) (status c-ptr)) -> void)
+  (extern-c raw-enter "ampk_fenv_enter" ((saved c-ptr)) -> void)
+  (extern-c raw-leave "ampk_fenv_leave" ((saved c-ptr)) -> void)
+
+  ;; Two register pairs, followed by ampk_fenv_saved (pinned in fenv_hostile.h).
+  (def bytes () -> i64 48)
+
+  ;; Unbracketed hostile probes start with clear status.
+  (def set-mode ((mode int)) -> i64 !ffi (raw-set mode) 0)
+
+  ;; MXCSR defaults to 0x1f80, FPCR/FPSR to zero. Wasm has no caller registers.
+  (def reset () -> i64 !ffi (raw-reset) 0)
+
+  ;; Set the same sticky flags and rounding modes used by the independent fenv test.
+  (def enter ((hostile bool) (buf int)) -> i64 !ffi
+    (if hostile (raw-hostile) nil)
+    (raw-read buf (ffi-ptr-add buf 8))
+    (raw-enter (ffi-ptr-add buf 32)) 0)
+
+  ;; Observe the restored environment before resetting to the kernel contract.
+  (def leave ((buf int)) -> i64 !ffi
+    (raw-leave (ffi-ptr-add buf 32))
+    (raw-read (ffi-ptr-add buf 16) (ffi-ptr-add buf 24))
+    (reset)))

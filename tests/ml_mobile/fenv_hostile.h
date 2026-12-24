@@ -31,6 +31,18 @@ static inline void hx_fenv_set(uint64_t control, uint64_t status) {
 }
 #else
 #define HX_NO_FENV 1
+#define HX_CONTRACT_CONTROL 0u
+#define HX_HOSTILE_CONTROL 0u
+#define HX_HOSTILE_STATUS 0u
+static inline void hx_fenv_set(uint64_t c, uint64_t s) { (void)c; (void)s; }
+#endif
+
+#ifdef HX_BRACKET_IMPL
+#include "ampk_fenv.h"
+_Static_assert(sizeof(ampk_fenv_saved) == 16 && _Alignof(ampk_fenv_saved) <= 8, "rt_fenv_bracket saved state");
+void hx_set_hostile(void) { hx_fenv_set(HX_HOSTILE_CONTROL, HX_HOSTILE_STATUS); }
+void hx_reset(void) { hx_fenv_set(HX_CONTRACT_CONTROL, 0); }
+void hx_set_mode(uint64_t mode) { hx_fenv_set(mode, 0); }
 #endif
 
 #endif /* FENV_HOSTILE_H */

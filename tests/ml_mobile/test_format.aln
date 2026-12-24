@@ -30,6 +30,8 @@
 (def- suite-inputs () -> (list (pair str (list str)))
   (list (cons "format-hosted" (list "tests/ml_mobile/format_bridge.c" "tests/ml_mobile/harness_hosted.c"
                                     "tests/ml_mobile/rt_format_harness.aln"))
+        (cons "mem" (list "tests/ml_mobile/rt_freestanding_mem.aln"))
+        (cons "io" (list "tests/ml_mobile/rt_nolibc.aln"))
         (cons "format-nolibc" (list "tests/ml_mobile/format_bridge.c" "tests/ml_mobile/nolibc_start.c"
                                     "tests/ml_mobile/rt_format_harness.aln"))
         (cons "format-wasm" (list "tests/ml_mobile/format_bridge.c" "tests/ml_mobile/harness_wasm.c"
@@ -732,8 +734,8 @@
              (total (fx+ (fx+ (fx+ expect-fails (fx+ (xh/native dir) (check-constants))) (fx+ (fx+ (check-golden) (check-layout-rules)) (check-refusals (refusals) 0)))
                          (fx+ (fx+ (fx/run-native "format" "clang" opts hosted fix want dir) (fx/run-native "format" "gcc" opts hosted fix want dir))
                               (fx+ (fx+ (fx/run-ubsan "format" hosted fix want dir) (fx/run-asan "format" hosted fix want dir))
-                                   (fx+ (fx+ (fx/run-aarch64 "format" (inputs-of "format-nolibc") fix want dir)
-                                             (fx+ (run-canaries dir) (fx/run-wasm "format" (inputs-of "format-wasm") (input-of "wasm-driver") fix want dir)))
+                                   (fx+ (fx+ (fx/run-aarch64 "format" (inputs-of "format-nolibc") (input-of "mem") (input-of "io") fix want dir)
+                                             (fx+ (run-canaries dir) (fx/run-wasm "format" (inputs-of "format-wasm") (input-of "mem") (input-of "wasm-driver") fix want dir)))
                                         (fx+ (run-mutations fix expected dir) (fx/run-archive "format" hosted fix want dir)))))))
              (fails (tc/fails-of total))
              (skips (tc/skips-of total)))
