@@ -111,10 +111,17 @@
                  (t (raw-bytes s 0 p o)))
            (fxshr (fx+ end 11) 3) 236 n)))
 
-  ;; Strided zero-multiply byte scatter from w[j .. end) into out[slot + k*step] (out param 0 for PWF, 6 GPRs).
+  ;; Strided 4x-unrolled u32-read byte scatter from w[j .. end) into out[slot + k*step] (out param 0 for PWF, 6 GPRs).
   (def- scatter-stride ((out !u8-vec) (w str) (slot i64) (step i64) (j i64) (end i64)) -> !u8-vec
-    (if (fx>= j end) out
-      (scatter-stride (u8-vec-set out slot (byte w j)) w (fx+ slot step) step (fx+ j 1) end)))
+    (cond
+      ((fx<= (fx+ j 4) end)
+       (let* ((u (bytes-u32-at w j)) (s1 (fx+ slot step)) (s2 (fx+ s1 step)) (s3 (fx+ s2 step))
+              ((o1 !u8-vec) (u8-vec-set out slot (fxand u 255)))
+              ((o2 !u8-vec) (u8-vec-set o1 s1 (fxand (fxshr u 8) 255)))
+              ((o3 !u8-vec) (u8-vec-set o2 s2 (fxand (fxshr u 16) 255))))
+         (scatter-stride (u8-vec-set o3 s3 (fxshr u 24)) w (fx+ s3 step) step (fx+ j 4) end)))
+      ((fx>= j end) out)
+      (t (scatter-stride (u8-vec-set out slot (byte w j)) w (fx+ slot step) step (fx+ j 1) end))))
 
   ;; Scatters a systematic word through zero-multiply strided loops (out param 0 for PWF).
   (def- scatter ((out !u8-vec) (layout q/QrLayout) (w str) (b i64) (d i64)) -> !u8-vec

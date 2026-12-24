@@ -25,7 +25,8 @@
           make-strip-ranges copy-u8-span concat-u8-strips copy-f64-span concat-f64-strips trans-cols
           pack-u8-4cols-span quant-row-u8-c clamp-quant-row! store-quant-row!
           fill-f64-span unpack-u8-row pad-u8-row-f64 pad-f64-row-f64 vconv-pairs3 vconv-acc3 row-max-f64
-          pad-stride make-u8-f64-lut vconv-sym-seed3)
+          pad-stride make-u8-f64-lut vconv-sym-seed3
+          shift-f64-fwd! vbatch-sym6-s264 vconv-acc3-k)
 
   (import result :as res)
   (import image :as img)
@@ -802,7 +803,7 @@
   (def make-u8-f64-lut () -> f64-vec
     (fill-u8-f64-lut (f64-vec-make 256 0.0) 0))
 
-  ;; Zero-spill 8-pixel/store packer extracting low 8 bits of pre-quantized (k + 2^52) f64 lanes via parallel 2-way tree.
+  ;; Stores 8 pre-quantized (k + 2^52) f64 lanes from row[x..x+8) into dst[roff+x..] via one u64 write.
   (def- store-quant-u64 ((dst !u8-vec) (row &f64-vec) (roff i64) (x i64) (w8 i64)) -> !u8-vec
     (if (fx>= x w8) dst
       (let* ((a0 (u64-or (u64-and (f64->bits (f64-vec-ref row x)) 255)
@@ -828,22 +829,11 @@
            ((d1 !u8-vec) (store-quant-u64 dst row roff 0 w8)))
       (store-quant-tail d1 row roff w8 w)))
 
-  ;; Private 8-wide ZMM 3-pair symmetric vertical seed with dst at param 0 for PWF (zero duplicate Wasm32 loop).
-  (def- vconv-pairs3-go ((dst !f64-vec) (hbuf &f64-vec) (doff i64) (x i64) (cw i64)
-                         (m0 i64) (p0 i64) (w0 f64) (m1 i64) (p1 i64) (w1 f64)
-                         (m2 i64) (p2 i64) (w2 f64)) -> !f64-vec
-    (if (fx>= x cw) dst
-      (let* ((a0 (f64* w0 (f64+ (f64-vec-ref hbuf (fx+ m0 x)) (f64-vec-ref hbuf (fx+ p0 x)))))
-             (b0 (f64* w1 (f64+ (f64-vec-ref hbuf (fx+ m1 x)) (f64-vec-ref hbuf (fx+ p1 x)))))
-             (a1 (f64+ a0 (f64* w2 (f64+ (f64-vec-ref hbuf (fx+ m2 x)) (f64-vec-ref hbuf (fx+ p2 x)))))))
-        (vconv-pairs3-go (f64-vec-set dst (fx+ doff x) (f64+ a1 b0)) hbuf doff (fx+ x 1) cw
-                         m0 p0 w0 m1 p1 w1 m2 p2 w2))))
-
   ;; Shared 8-wide ZMM 3-pair symmetric vertical seed with 2-accumulator ILP (Lanczos even-tap and public callers).
   (def vconv-pairs3 ((hbuf &f64-vec) (dst !f64-vec) (doff i64) (x i64) (cw i64)
                      (m0 i64) (p0 i64) (w0 f64) (m1 i64) (p1 i64) (w1 f64)
                      (m2 i64) (p2 i64) (w2 f64)) -> !f64-vec
-    (vconv-pairs3-go dst hbuf doff x cw m0 p0 w0 m1 p1 w1 m2 p2 w2))
+    (vconv-acc3-go (fill-f64-span dst (fx+ doff x) (fx+ doff cw) 0.0) hbuf doff x cw m0 p0 w0 m1 p1 w1 m2 p2 w2))
 
   ;; Direct center-tap 8-wide ZMM symmetric vertical seed (dst param 0 PWF, skips redundant o0 load+add, 1 fewer GPR).
   (def vconv-sym-seed3 ((dst !f64-vec) (hbuf &f64-vec) (doff i64) (x i64) (cw i64)
@@ -873,6 +863,47 @@
                    (m0 i64) (p0 i64) (w0 f64) (m1 i64) (p1 i64) (w1 f64)
                    (m2 i64) (p2 i64) (w2 f64)) -> !f64-vec
     (vconv-acc3-go dst hbuf doff x cw m0 p0 w0 m1 p1 w1 m2 p2 w2))
+
+  ;; Overlap-safe in-place forward shift v[0..n) <- v[src..src+n) for sliding contiguous row windows (dst param 0 PWF).
+  (def shift-f64-fwd! ((v !f64-vec) (src i64) (i i64) (n i64)) -> !f64-vec
+    (if (fx>= i n) v (shift-f64-fwd! (f64-vec-set v i (f64-vec-ref v (fx+ src i))) src (fx+ i 1) n)))
+
+  ;; Private single-pass zero-spill 8-wide ZMM 11-tap (r=5) vertical blur at fixed stride 264.
+  ;; Uses the exact IEEE-754 addition tree of vconv-sym-seed3 + vconv-acc3-go for bit-for-bit parity.
+  (def- vconv-sym6-s264-go ((dst !f64-vec) (hbuf &f64-vec) (doff i64) (o0 i64) (x i64) (cw i64)
+                            (k0 f64) (k1 f64) (k2 f64) (k3 f64) (k4 f64) (k5 f64)) -> !f64-vec
+    (if (fx>= x cw) dst
+      (let* ((c1 (fx+ o0 x))
+             (a0 (f64* k0 (f64-vec-ref hbuf c1)))
+             (b0 (f64* k1 (f64+ (f64-vec-ref hbuf (fx- c1 264)) (f64-vec-ref hbuf (fx+ c1 264)))))
+             (d0 (f64+ (f64+ a0 (f64* k2 (f64+ (f64-vec-ref hbuf (fx- c1 528)) (f64-vec-ref hbuf (fx+ c1 528))))) b0))
+             (c0 (f64+ d0 (f64* k4 (f64+ (f64-vec-ref hbuf (fx- c1 1056)) (f64-vec-ref hbuf (fx+ c1 1056))))))
+             (c2 (f64+ (f64* k3 (f64+ (f64-vec-ref hbuf (fx- c1 792)) (f64-vec-ref hbuf (fx+ c1 792))))
+                       (f64* k5 (f64+ (f64-vec-ref hbuf (fx- c1 1320)) (f64-vec-ref hbuf (fx+ c1 1320)))))))
+        (vconv-sym6-s264-go (f64-vec-set dst (fx+ doff x) (f64+ c0 c2)) hbuf doff o0 (fx+ x 1) cw k0 k1 k2 k3 k4 k5))))
+
+  ;; Private L1d-hot batch loop executing cnt rows of r=5 fixed-stride 264 vertical blur with zero f64 boxing.
+  (def- vbatch-sym6-s264-go ((dst !f64-vec) (hbuf &f64-vec) (d0 i64) (dstr i64) (o0 i64) (i i64) (cnt i64) (cw i64)
+                             (k0 f64) (k1 f64) (k2 f64) (k3 f64) (k4 f64) (k5 f64)) -> !f64-vec
+    (if (fx>= i cnt) dst
+      (vbatch-sym6-s264-go
+        (vconv-sym6-s264-go dst hbuf (fx+ d0 (fx* i dstr)) (fx+ o0 (fx* i 264)) 0 cw k0 k1 k2 k3 k4 k5)
+        hbuf d0 dstr o0 (fx+ i 1) cnt cw k0 k1 k2 k3 k4 k5)))
+
+  ;; Zero-boxing batched 8-wide ZMM 11-tap (r=5) fixed-stride 264 vertical convolution (Harris).
+  (def vbatch-sym6-s264 ((dst !f64-vec) (hbuf &f64-vec) (kh f64-vec) (d0 i64) (dstr i64) (o0 i64)
+                         (cnt i64) (cw i64)) -> !f64-vec
+    (vbatch-sym6-s264-go dst hbuf d0 dstr o0 0 cnt cw
+      (f64-vec-ref kh 0) (f64-vec-ref kh 1) (f64-vec-ref kh 2)
+      (f64-vec-ref kh 3) (f64-vec-ref kh 4) (f64-vec-ref kh 5)))
+
+  ;; Zero-boxing 3-pair symmetric vertical accumulator reading wt[j..j+2] inside vision_core (zero f64 box allocs).
+  (def vconv-acc3-k ((dst !f64-vec) (hbuf &f64-vec) (wt f64-vec) (j i64) (doff i64) (cw i64)
+                     (m0 i64) (p0 i64) (m1 i64) (p1 i64) (m2 i64) (p2 i64)) -> !f64-vec
+    (vconv-acc3-go dst hbuf doff 0 cw
+                   m0 p0 (f64-vec-ref wt j)
+                   m1 p1 (f64-vec-ref wt (fx+ j 1))
+                   m2 p2 (f64-vec-ref wt (fx+ j 2))))
 
   ;; Shared 8-wide ZMM maximum reduction over v[i..end) seeded with mx (zero spills; block-skip for Canny & Harris NMS).
   (def row-max-f64 ((v &f64-vec) (i i64) (end i64) (mx f64)) -> f64
