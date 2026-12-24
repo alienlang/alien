@@ -568,6 +568,7 @@
                (fx> ap slim64) (fx> cp slim64) (fx> dp slim64) (fx> ep slim64))
            (quad4-exit out ap cp dp ep (fxor oa (fxshl oc 27)) (fxor od (fxshl oe 27))))
           (has-x2 (quad4-x2-cnt-lp s tab n ap cp dp ep oa oc od oe out))
+          ((fx= sh 55) (quad4-x1-d9 s tab n ap cp dp ep oa oc od oe out))
           (t (quad4-x1-cnt s tab sh n ap cp dp ep oa oc od oe out))))))
 
   ;; Safe 4-stream X1 Q16 batch multiplier for `sh = 64 - depth` (`sh<=53 -> 1191`, `sh=54 -> 1310`, else `1456`).
@@ -594,6 +595,40 @@
   (def- quad4-x2-no0-fn ((mo i64)) -> i64
     (quad4-x2-no0 mo))
 
+  ;; 4-stream interleaved 2-symbol round for depth == 9 (constant shift 55 -> 0 `and 2047`, 0 accumulator spills, 4x ILP).
+  (defmacro decode-quad-x1-2-d9 (table out bA bC bD bE oa oc od oe off bA2 bC2 bD2 bE2 nout body)
+    `(let* ((eA0# (i32-vec-ref ,table (u64-to-fx (u64-shr ,bA 55)))) (bA1# (u64-shl ,bA (u64-or eA0# 0)))
+            (eC0# (i32-vec-ref ,table (u64-to-fx (u64-shr ,bC 55)))) (bC1# (u64-shl ,bC (u64-or eC0# 0)))
+            (eD0# (i32-vec-ref ,table (u64-to-fx (u64-shr ,bD 55)))) (bD1# (u64-shl ,bD (u64-or eD0# 0)))
+            (eE0# (i32-vec-ref ,table (u64-to-fx (u64-shr ,bE 55)))) (bE1# (u64-shl ,bE (u64-or eE0# 0)))
+            (eA1# (i32-vec-ref ,table (u64-to-fx (u64-shr bA1# 55)))) (,bA2 (u64-shl bA1# (u64-or eA1# 0)))
+            ((o1# !u8-vec) (u8-vec-set-u16 ,out ,(if (= off 0) oa `(fx+ ,oa ,off)) (fxor (fxshr eA0# 8) (fxand eA1# 65280))))
+            (eC1# (i32-vec-ref ,table (u64-to-fx (u64-shr bC1# 55)))) (,bC2 (u64-shl bC1# (u64-or eC1# 0)))
+            ((o2# !u8-vec) (u8-vec-set-u16 o1# ,(if (= off 0) oc `(fx+ ,oc ,off)) (fxor (fxshr eC0# 8) (fxand eC1# 65280))))
+            (eD1# (i32-vec-ref ,table (u64-to-fx (u64-shr bD1# 55)))) (,bD2 (u64-shl bD1# (u64-or eD1# 0)))
+            ((o3# !u8-vec) (u8-vec-set-u16 o2# ,(if (= off 0) od `(fx+ ,od ,off)) (fxor (fxshr eD0# 8) (fxand eD1# 65280))))
+            (eE1# (i32-vec-ref ,table (u64-to-fx (u64-shr bE1# 55)))) (,bE2 (u64-shl bE1# (u64-or eE1# 0)))
+            ((,nout !u8-vec) (u8-vec-set-u16 o3# ,(if (= off 0) oe `(fx+ ,oe ,off)) (fxor (fxshr eE0# 8) (fxand eE1# 65280)))))
+       ,body))
+
+  ;; Single-branch counted do-while 4-stream X1 inner loop for depth == 9 (24 B/iter, constant sh=55, 0 `and 2047`, 0 BCE).
+  (def- quad4-x1-d9 ((s str) (tab (&i32-vec 2048)) (n i64)
+                     (ap i64) (cp i64) (dp i64) (ep i64)
+                     (oa i64) (oc i64) (od i64) (oe i64) (out !u8-vec)) -> !u8-vec
+    (let* ((bA0 (u64-shl (u64-or (bytes-u64-at s (fxshr ap 3)) 1) (u64-and (u64-xor (u64-or ap 0) 7) 7)))
+           (bC0 (u64-shl (u64-or (bytes-u64-at s (fxshr cp 3)) 1) (u64-and (u64-xor (u64-or cp 0) 7) 7)))
+           (bD0 (u64-shl (u64-or (bytes-u64-at s (fxshr dp 3)) 1) (u64-and (u64-xor (u64-or dp 0) 7) 7)))
+           (bE0 (u64-shl (u64-or (bytes-u64-at s (fxshr ep 3)) 1) (u64-and (u64-xor (u64-or ep 0) 7) 7))))
+      (decode-quad-x1-2-d9 tab out bA0 bC0 bD0 bE0 oa oc od oe 0 bA2 bC2 bD2 bE2 o2
+        (decode-quad-x1-2-d9 tab o2 bA2 bC2 bD2 bE2 oa oc od oe 2 bA4 bC4 bD4 bE4 o4
+          (decode-quad-x1-2-d9 tab o4 bA4 bC4 bD4 bE4 oa oc od oe 4 bA6 bC6 bD6 bE6 o6
+            (let ((ap1 (fx- (fxor ap 7) (i64-ctz bA6))) (cp1 (fx- (fxor cp 7) (i64-ctz bC6)))
+                  (dp1 (fx- (fxor dp 7) (i64-ctz bD6))) (ep1 (fx- (fxor ep 7) (i64-ctz bE6)))
+                  (n1 (fx- n 1)))
+              (if (fx> n1 0)
+                (quad4-x1-d9 s tab n1 ap1 cp1 dp1 ep1 (fx+ oa 6) (fx+ oc 6) (fx+ od 6) (fx+ oe 6) o6)
+                (quad4-exit o6 ap1 cp1 dp1 ep1 (fxor (fx+ oa 6) (fxshl (fx+ oc 6) 27)) (fxor (fx+ od 6) (fxshl (fx+ oe 6) 27))))))))))
+
   ;; Unified outer batch driver (~4 iters per 128 KiB block) feeding single-branch quad4-batch (X2 or X1).
   (def- quad4-driver ((s str) (has-x2 bool) (tab (&i32-vec 2048)) (sh i64)
                       (left i64) (total i64) (lb i64) (ac64 i64) (de64 i64)
@@ -608,8 +643,11 @@
            (rd (fx- (fx+ lb (fx* left 3)) od))
            (re (fx- (fx+ lb total) oe))
            (mo (b/min-size (b/min-size ra rc) (b/min-size rd re)))
+           (d9? (and (not has-x2) (fx= sh 55)))
            (lim (fx- (u8-vec-len out) 16))
-           (no0 (if has-x2 (quad4-x2-no0 mo) (fxshr (fx* mo 13107) 16)))
+           (no0 (cond (has-x2 (quad4-x2-no0 mo))
+                      (d9? (fxshr (fx* mo 10922) 16))
+                      (t (fxshr (fx* mo 13107) 16))))
            (no (b/min-size no0 (fxshr (fx- lim oe) 4)))
            (md (b/min-size (b/min-size (fx- ap af) (fx- cp cf)) (b/min-size (fx- dp df) (fx- ep ef))))
            (ma (b/min-size (b/min-size ap cp) (b/min-size dp ep)))
@@ -617,6 +655,7 @@
              (cond
                ((fx< md 0) 0)
                (has-x2 (fxshr md 6))
+               (d9? (b/min-size (fxshr ma 6) (fx+ 1 (fxshr (fx* md 1213) 16))))
                (t (quad4-x1-nb md ma sh))))
            (n (b/min-size no nb)))
       (if (fx>= n 1)
@@ -1035,7 +1074,7 @@
                        (has-x2 (fx> (fxand hs-clean 16) 0)))
                    (if (fx<= depth 0)
                      (stamp-hdr-wksp fscr 21 0 0 0 0 0 hs-clean)
-                     (let* ((want-x2 (and (not has-x2) (fx>= n 2048) (or (fx= fmt 0) (fx< r 134217720))))
+                     (let* ((want-x2 (and (not has-x2) (fx>= n 2048) (or (fx= fmt 0) (and (not (fx= depth 9)) (fx< r 134217720)))))
                             (nhs (if want-x2 (fxor depth 80) hs-clean)))
                        (stamp-hdr-wksp fscr 0 kind fmt hs (fx+ hs k) n nhs))))))))))))
 
