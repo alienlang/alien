@@ -73,10 +73,16 @@
       (let ((cc (byte s i)))
         (if (or (fx> cc 90) (fx< cc 65)) (find-upper-byte s (fx+ i 1) n) i))))
 
-  ;; Finds the first uppercase ASCII byte (A-Z) in s[i..n) using 4-byte SWAR + inline byte tail, or returns n when folded.
+  ;; Finds the first uppercase ASCII byte (A-Z) in s[i..n) using 8B u64 + 4B u32 SWAR with i64-ctz direct hit.
   (def- find-upper ((s str) (i i64) (n i64)) -> i64
     (cond
-      ((fx>= i n) n)
+      ((fx<= (fx+ i 8) n)
+       (let* ((w (bytes-u64-at s i))
+              (lo (u64-and w 9187201950435737471))
+              (ge65 (u64-and (u64+ lo 4557430888798830399) 9259542123273814144))
+              (ge91 (u64-and (u64+ lo 2676586395008836901) 9259542123273814144))
+              (hit (u64-and (u64-and (u64-not w) 9259542123273814144) (u64-and ge65 (u64-not ge91)))))
+         (if (u64= hit 0) (find-upper s (fx+ i 8) n) (fx+ i (fxshr (i64-ctz hit) 3)))))
       ((fx<= (fx+ i 4) n)
        (let* ((w (bytes-u32-at s i))
               (lo (fxand w 2139062143))
@@ -84,12 +90,8 @@
               (ge91 (fxand (fx+ lo 623191333) 2155905152))
               (hit (fxand (fxand (fxxor w 2155905152) 2155905152)
                           (fxand ge65 (fxxor ge91 2155905152)))))
-         (if (fx= hit 0)
-           (find-upper s (fx+ i 4) n)
-           (let ((cc (byte s i)))
-             (if (or (fx> cc 90) (fx< cc 65)) (find-upper-byte s (fx+ i 1) n) i)))))
-      (t (let ((cc (byte s i)))
-           (if (or (fx> cc 90) (fx< cc 65)) (find-upper s (fx+ i 1) n) i)))))
+         (if (fx= hit 0) (find-upper-byte s (fx+ i 4) n) (fx+ i (fxshr (i64-ctz hit) 3)))))
+      (t (find-upper-byte s i n))))
 
   ;; Tail-recursively folds ASCII A-Z bytes into a strbuf.
   (def- fold-loop ((s str) (i i64) (n i64) (sb !strbuf)) -> str
@@ -99,14 +101,34 @@
              (lo (if (and (fx>= cc 65) (fx<= cc 90)) (fx+ cc 32) cc)))
         (fold-loop s (fx+ i 1) n (strbuf-push-byte! sb lo)))))
 
-  ;; Folds ASCII uppercase A-Z to lowercase a-z with a zero-alloc fast path.
+  ;; Folds ASCII uppercase A-Z to lowercase a-z with zero-alloc inline 0..3B and 8B/4B SWAR fast paths.
   (def sym-ascii-fold ((s str)) -> str
-    (let* ((n (len s))
-           (hit (find-upper s 0 n)))
-      (if (fx= hit n)
-        s
-        (let (((sb !strbuf) (strbuf-push-slice! (strbuf-new n) s 0 hit)))
-          (fold-loop s hit n sb)))))
+    (let ((n (len s)))
+      (cond
+        ((fx= n 0) s)
+        ((fx<= n 3)
+         (let ((b0 (byte s 0)))
+           (cond
+             ((and (fx>= b0 65) (fx<= b0 90))
+              (fold-loop s 0 n (strbuf-new n)))
+             ((fx= n 1) s)
+             (t
+              (let ((b1 (byte s 1)))
+                (cond
+                  ((and (fx>= b1 65) (fx<= b1 90))
+                   (fold-loop s 1 n (strbuf-push-byte! (strbuf-new n) b0)))
+                  ((fx= n 2) s)
+                  (t
+                   (let ((b2 (byte s 2)))
+                     (if (and (fx>= b2 65) (fx<= b2 90))
+                       (fold-loop s 2 n (strbuf-push-byte! (strbuf-push-byte! (strbuf-new n) b0) b1))
+                       s)))))))))
+        (t
+         (let ((hit (find-upper s 0 n)))
+           (if (fx= hit n)
+             s
+             (let (((sb !strbuf) (strbuf-push-slice! (strbuf-new n) s 0 hit)))
+               (fold-loop s hit n sb))))))))
 
   ;; Maps a 4-bit nibble (0..15) to its lowercase ASCII hex byte code.
   (def- hex-nibble ((v i64)) -> i64

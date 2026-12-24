@@ -277,16 +277,38 @@
   (def- rd-u32 ((s str) (off i64)) -> i64
     (bytes-u32be-at s off))
 
-  ;; Accumulate big-endian 16-bit one's-complement sum over s[i..end) in 4-byte strides (zero alloc).
-  (def- csum-sum-range ((s str) (i i64) (end i64) (acc i64)) -> i64
+  ;; Accumulate little-endian 32-bit words over s[i..end) in 16-byte strides (high-offset-first BCE, zero bswap).
+  (def- csum-sum-le-chunk ((s str) (i i64) (end i64) (acc i64)) -> i64
     (cond
+      ((fx<= (fx+ i 16) end)
+       (let* ((w3 (bytes-u32-at s (fx+ i 12)))
+              (w2 (bytes-u32-at s (fx+ i 8)))
+              (w1 (bytes-u32-at s (fx+ i 4)))
+              (w0 (bytes-u32-at s i)))
+         (csum-sum-le-chunk s (fx+ i 16) end (fx+ acc (fx+ (fx+ w0 w1) (fx+ w2 w3))))))
       ((fx<= (fx+ i 4) end)
-       (let ((w (bytes-u32be-at s i)))
-         (csum-sum-range s (fx+ i 4) end (fx+ acc (fx+ (fxshr w 16) (fxand w 65535))))))
+       (csum-sum-le-chunk s (fx+ i 4) end (fx+ acc (bytes-u32-at s i))))
       ((fx<= (fx+ i 2) end)
-       (csum-sum-range s (fx+ i 2) end (fx+ acc (bytes-u16be-at s i))))
-      ((fx< i end) (fx+ acc (fxshl (byte s i) 8)))
+       (csum-sum-le-chunk s (fx+ i 2) end (fx+ acc (bytes-u16-at s i))))
+      ((fx< i end) (fx+ acc (byte s i)))
       (t acc)))
+
+  ;; Fold a < 2^58 little-endian one's-complement sum into a big-endian 16-bit sum (0..65535).
+  (def- csum-le-to-be16 ((le i64)) -> i64
+    (let* ((s1 (fx+ (fxand le 4294967295) (fxshr le 32)))
+           (s2 (fx+ (fxand s1 65535) (fxshr s1 16)))
+           (s3 (fx+ (fxand s2 65535) (fxshr s2 16)))
+           (s4 (fx+ (fxand s3 65535) (fxshr s3 16))))
+      (fxor (fxshl (fxand s4 255) 8) (fxshr s4 8))))
+
+  ;; Accumulate big-endian 16-bit one's-complement sum over s[i..end) using 16B zero-bswap LE strides (chunked at 16 MiB).
+  (def- csum-sum-range ((s str) (i i64) (end i64) (acc i64)) -> i64
+    (if (fx>= i end)
+      acc
+      (let* ((rem (fx- end i))
+             (e1 (if (fx> rem 16777216) (fx+ i 16777216) end))
+             (be16 (csum-le-to-be16 (csum-sum-le-chunk s i e1 0))))
+        (csum-sum-range s e1 end (fx+ acc be16)))))
 
   ;; Fold one's-complement accumulator to 16-bit complement (exact for sums < 2^48, i.e., buffers up to ~8.5 GiB).
   (def- csum-fold16 ((acc i64)) -> i64
@@ -369,13 +391,13 @@
                           (os-net-tcp-checksum-v6 src-ip dst-ip raw)) 0))
               (res/Err "ERR_NET_PROTO"))
              (t
-              (match (parse-tcp-opts raw 20 hdr-len -1)
+              (match (if (fx= hdr-len 20) (res/Ok -1) (parse-tcp-opts raw 20 hdr-len -1))
                 ((res/Err e) (res/Err e))
                 ((res/Ok mss-opt)
                  (res/Ok (make-tcpsegment
                            (rd-u16 raw 0) (rd-u16 raw 2) (rd-u32 raw 4) (rd-u32 raw 8)
                            doff flags (rd-u16 raw 14) (rd-u16 raw 16) urg mss-opt
-                           (sub raw hdr-len rlen))))))))))))
+                           (if (fx= hdr-len rlen) "" (sub raw hdr-len rlen)))))))))))))
 
   ;; Push a big-endian u16 into !strbuf.
   (def- push-be16! ((sb !strbuf) (v i64)) -> !strbuf
@@ -414,15 +436,12 @@
       (if (and canon-ip (fx<= tlen pseudo-lim))
         (let* ((csum (csum-fold16 (csum-sum-range payload 0 plen (fx+ (tcp-pseudo-sum family src-ip dst-ip tlen) hsum))))
                ((sb !strbuf) (strbuf-new tlen))
-               ((sb !strbuf) (push-be16! sb sp))
-               ((sb !strbuf) (push-be16! sb dp))
+               ((sb !strbuf) (push-be32! sb (fxor (fxshl sp 16) dp)))
                ((sb !strbuf) (push-be32! sb seq32))
                ((sb !strbuf) (push-be32! sb ack32))
-               ((sb !strbuf) (push-be16! sb doff-flags))
-               ((sb !strbuf) (push-be16! sb w16))
-               ((sb !strbuf) (push-be16! sb csum))
-               ((sb !strbuf) (push-be16! sb 0))
-               ((sb !strbuf) (if has-mss (push-be16! (push-be16! sb 516) m16) sb)))
+               ((sb !strbuf) (push-be32! sb (fxor (fxshl doff-flags 16) w16)))
+               ((sb !strbuf) (push-be32! sb (fxshl csum 16)))
+               ((sb !strbuf) (if has-mss (push-be32! sb (fxor 33816576 m16)) sb)))
           (strbuf-to-str (if (fx> plen 0) (strbuf-push-str! sb payload) sb)))
         (let* (((hb !strbuf) (strbuf-new hdr-len))
                ((hb !strbuf) (push-be16! hb sp))
