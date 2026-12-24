@@ -24,7 +24,8 @@
           f64-exp f64-log f64-pow f64-cbrt f64-sin f64-cos f64-atan f64-atan2
           make-strip-ranges copy-u8-span concat-u8-strips copy-f64-span concat-f64-strips trans-cols
           pack-u8-4cols-span quant-row-u8-c clamp-quant-row! store-quant-row!
-          fill-f64-span unpack-u8-row pad-u8-row-f64 pad-f64-row-f64 vconv-pairs3 vconv-acc3 row-max-f64)
+          fill-f64-span unpack-u8-row pad-u8-row-f64 pad-f64-row-f64 vconv-pairs3 vconv-acc3 row-max-f64
+          pad-stride make-u8-f64-lut vconv-sym-seed3)
 
   (import result :as res)
   (import image :as img)
@@ -789,17 +790,30 @@
   (def clamp-quant-row! ((row !f64-vec) (w i64)) -> !f64-vec
     (clamp-quant-go row 0 w 0.0 255.0 0.5 4503599627370496.0 1.0))
 
-  ;; Zero-spill 8-pixel/store packer extracting low 8 bits of pre-quantized (k + 2^52) f64 lanes via u8-vec-set-u64.
+  ;; Pads f64 row stride by +8 lanes (+64B = 1 cache line) when cw is a 256-lane (2 KiB) multiple to eliminate 4K/L1d set aliasing.
+  (def pad-stride ((cw i64)) -> i64
+    (if (and (fx> cw 0) (fx= (fxand cw 255) 0)) (fx+ cw 8) cw))
+
+  ;; Populates 256-entry L1d-resident u8->f64 lookup table [0.0 .. 255.0].
+  (def- fill-u8-f64-lut ((v !f64-vec) (i i64)) -> f64-vec
+    (if (fx>= i 256) v (fill-u8-f64-lut (f64-vec-set v i (f64 i)) (fx+ i 1))))
+
+  ;; Builds a 256-entry L1d-resident u8->f64 lookup table (2 KiB) replacing scalar cvtsi2sd conversions.
+  (def make-u8-f64-lut () -> f64-vec
+    (fill-u8-f64-lut (f64-vec-make 256 0.0) 0))
+
+  ;; Zero-spill 8-pixel/store packer extracting low 8 bits of pre-quantized (k + 2^52) f64 lanes via parallel 2-way tree.
   (def- store-quant-u64 ((dst !u8-vec) (row &f64-vec) (roff i64) (x i64) (w8 i64)) -> !u8-vec
     (if (fx>= x w8) dst
-      (let* ((w0 (u64-and (f64->bits (f64-vec-ref row x)) 255))
-             (w1 (u64-or w0 (u64-shl (u64-and (f64->bits (f64-vec-ref row (fx+ x 1))) 255) 8)))
-             (w2 (u64-or w1 (u64-shl (u64-and (f64->bits (f64-vec-ref row (fx+ x 2))) 255) 16)))
-             (w3 (u64-or w2 (u64-shl (u64-and (f64->bits (f64-vec-ref row (fx+ x 3))) 255) 24)))
-             (w4 (u64-or w3 (u64-shl (u64-and (f64->bits (f64-vec-ref row (fx+ x 4))) 255) 32)))
-             (w5 (u64-or w4 (u64-shl (u64-and (f64->bits (f64-vec-ref row (fx+ x 5))) 255) 40)))
-             (w6 (u64-or w5 (u64-shl (u64-and (f64->bits (f64-vec-ref row (fx+ x 6))) 255) 48)))
-             (w7 (u64->i64 (u64-or w6 (u64-shl (u64-and (f64->bits (f64-vec-ref row (fx+ x 7))) 255) 56)))))
+      (let* ((a0 (u64-or (u64-and (f64->bits (f64-vec-ref row x)) 255)
+                         (u64-shl (u64-and (f64->bits (f64-vec-ref row (fx+ x 1))) 255) 8)))
+             (a1 (u64-or (u64-shl (u64-and (f64->bits (f64-vec-ref row (fx+ x 2))) 255) 16)
+                         (u64-shl (u64-and (f64->bits (f64-vec-ref row (fx+ x 3))) 255) 24)))
+             (b0 (u64-or (u64-shl (u64-and (f64->bits (f64-vec-ref row (fx+ x 4))) 255) 32)
+                         (u64-shl (u64-and (f64->bits (f64-vec-ref row (fx+ x 5))) 255) 40)))
+             (b1 (u64-or (u64-shl (u64-and (f64->bits (f64-vec-ref row (fx+ x 6))) 255) 48)
+                         (u64-shl (u64-and (f64->bits (f64-vec-ref row (fx+ x 7))) 255) 56)))
+             (w7 (u64->i64 (u64-or (u64-or a0 a1) (u64-or b0 b1)))))
         (store-quant-u64 (u8-vec-set-u64 dst (fx+ roff x) w7) row roff (fx+ x 8) w8))))
 
   ;; Scalar tail storing remaining 0..7 pre-quantized (k + 2^52) f64 lanes into dst.
@@ -814,30 +828,51 @@
            ((d1 !u8-vec) (store-quant-u64 dst row roff 0 w8)))
       (store-quant-tail d1 row roff w8 w)))
 
-  ;; Shared zero-spill 8-wide ZMM 3-pair symmetric vertical seed with 2-accumulator ILP (Gaussian, Canny, Harris, Lanczos).
-  ;; For odd-tap Gaussian center k0*o0, callers pass m0=o0, p0=o0, w0=0.5*k0 (bit-exact IEEE-754 identity).
-  (def vconv-pairs3 ((hbuf &f64-vec) (dst !f64-vec) (doff i64) (x i64) (cw i64)
-                     (m0 i64) (p0 i64) (w0 f64) (m1 i64) (p1 i64) (w1 f64)
-                     (m2 i64) (p2 i64) (w2 f64)) -> !f64-vec
+  ;; Private 8-wide ZMM 3-pair symmetric vertical seed with dst at param 0 for PWF (zero duplicate Wasm32 loop).
+  (def- vconv-pairs3-go ((dst !f64-vec) (hbuf &f64-vec) (doff i64) (x i64) (cw i64)
+                         (m0 i64) (p0 i64) (w0 f64) (m1 i64) (p1 i64) (w1 f64)
+                         (m2 i64) (p2 i64) (w2 f64)) -> !f64-vec
     (if (fx>= x cw) dst
       (let* ((a0 (f64* w0 (f64+ (f64-vec-ref hbuf (fx+ m0 x)) (f64-vec-ref hbuf (fx+ p0 x)))))
              (b0 (f64* w1 (f64+ (f64-vec-ref hbuf (fx+ m1 x)) (f64-vec-ref hbuf (fx+ p1 x)))))
              (a1 (f64+ a0 (f64* w2 (f64+ (f64-vec-ref hbuf (fx+ m2 x)) (f64-vec-ref hbuf (fx+ p2 x)))))))
-        (vconv-pairs3 hbuf (f64-vec-set dst (fx+ doff x) (f64+ a1 b0)) doff (fx+ x 1) cw
-                      m0 p0 w0 m1 p1 w1 m2 p2 w2))))
+        (vconv-pairs3-go (f64-vec-set dst (fx+ doff x) (f64+ a1 b0)) hbuf doff (fx+ x 1) cw
+                         m0 p0 w0 m1 p1 w1 m2 p2 w2))))
 
-  ;; Shared zero-spill 8-wide ZMM 3-pair symmetric vertical accumulator (Canny, Harris, Gauss, Lanczos).
-  (def vconv-acc3 ((hbuf &f64-vec) (dst !f64-vec) (doff i64) (x i64) (cw i64)
-                   (m0 i64) (p0 i64) (w0 f64) (m1 i64) (p1 i64) (w1 f64)
-                   (m2 i64) (p2 i64) (w2 f64)) -> !f64-vec
+  ;; Shared 8-wide ZMM 3-pair symmetric vertical seed with 2-accumulator ILP (Lanczos even-tap and public callers).
+  (def vconv-pairs3 ((hbuf &f64-vec) (dst !f64-vec) (doff i64) (x i64) (cw i64)
+                     (m0 i64) (p0 i64) (w0 f64) (m1 i64) (p1 i64) (w1 f64)
+                     (m2 i64) (p2 i64) (w2 f64)) -> !f64-vec
+    (vconv-pairs3-go dst hbuf doff x cw m0 p0 w0 m1 p1 w1 m2 p2 w2))
+
+  ;; Direct center-tap 8-wide ZMM symmetric vertical seed (dst param 0 PWF, skips redundant o0 load+add, 1 fewer GPR).
+  (def vconv-sym-seed3 ((dst !f64-vec) (hbuf &f64-vec) (doff i64) (x i64) (cw i64)
+                        (o0 i64) (k0 f64) (m1 i64) (p1 i64) (w1 f64) (m2 i64) (p2 i64) (w2 f64)) -> !f64-vec
+    (if (fx>= x cw) dst
+      (let* ((a0 (f64* k0 (f64-vec-ref hbuf (fx+ o0 x))))
+             (b0 (f64* w1 (f64+ (f64-vec-ref hbuf (fx+ m1 x)) (f64-vec-ref hbuf (fx+ p1 x)))))
+             (a1 (f64+ a0 (f64* w2 (f64+ (f64-vec-ref hbuf (fx+ m2 x)) (f64-vec-ref hbuf (fx+ p2 x)))))))
+        (vconv-sym-seed3 (f64-vec-set dst (fx+ doff x) (f64+ a1 b0)) hbuf doff (fx+ x 1) cw
+                         o0 k0 m1 p1 w1 m2 p2 w2))))
+
+  ;; Private 8-wide ZMM 3-pair symmetric vertical accumulator with dst at param 0 for PWF.
+  (def- vconv-acc3-go ((dst !f64-vec) (hbuf &f64-vec) (doff i64) (x i64) (cw i64)
+                       (m0 i64) (p0 i64) (w0 f64) (m1 i64) (p1 i64) (w1 f64)
+                       (m2 i64) (p2 i64) (w2 f64)) -> !f64-vec
     (if (fx>= x cw) dst
       (let* ((d (fx+ doff x))
              (a0 (f64-vec-ref dst d))
              (b0 (f64* w0 (f64+ (f64-vec-ref hbuf (fx+ m0 x)) (f64-vec-ref hbuf (fx+ p0 x)))))
              (a1 (f64+ a0 (f64* w1 (f64+ (f64-vec-ref hbuf (fx+ m1 x)) (f64-vec-ref hbuf (fx+ p1 x))))))
              (b1 (f64+ b0 (f64* w2 (f64+ (f64-vec-ref hbuf (fx+ m2 x)) (f64-vec-ref hbuf (fx+ p2 x)))))))
-        (vconv-acc3 hbuf (f64-vec-set dst d (f64+ a1 b1)) doff (fx+ x 1) cw
-                    m0 p0 w0 m1 p1 w1 m2 p2 w2))))
+        (vconv-acc3-go (f64-vec-set dst d (f64+ a1 b1)) hbuf doff (fx+ x 1) cw
+                       m0 p0 w0 m1 p1 w1 m2 p2 w2))))
+
+  ;; Shared 8-wide ZMM 3-pair symmetric vertical accumulator (Canny, Harris, Gauss, Lanczos).
+  (def vconv-acc3 ((hbuf &f64-vec) (dst !f64-vec) (doff i64) (x i64) (cw i64)
+                   (m0 i64) (p0 i64) (w0 f64) (m1 i64) (p1 i64) (w1 f64)
+                   (m2 i64) (p2 i64) (w2 f64)) -> !f64-vec
+    (vconv-acc3-go dst hbuf doff x cw m0 p0 w0 m1 p1 w1 m2 p2 w2))
 
   ;; Shared 8-wide ZMM maximum reduction over v[i..end) seeded with mx (zero spills; block-skip for Canny & Harris NMS).
   (def row-max-f64 ((v &f64-vec) (i i64) (end i64) (mx f64)) -> f64
@@ -854,7 +889,7 @@
     (if (fx>= x w) dst
       (unpack-u8-tail (f64-vec-set dst (fx+ doff x) (f64 (u8-vec-ref src (fx+ soff x)))) src soff doff (fx+ x 1) w)))
 
-  ;; Unpacks 8 u8 pixels per iter via BCE-hoisted byte loads (zero shift/mask ALU ops, dst at param 0 for PWF).
+  ;; Unpacks 8 u8 pixels per iter via BCE-hoisted byte loads (zero shift/mask ALU ops, compact Wasm32, dst param 0 PWF).
   (def- unpack-u8-8 ((dst !f64-vec) (src u8-vec) (soff i64) (doff i64) (x i64) (w8 i64)) -> !f64-vec
     (if (fx>= x w8)
       dst
