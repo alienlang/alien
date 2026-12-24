@@ -33,6 +33,9 @@ import com.alien.touch.sdk.AndroidViewTypes.TextFieldState;
 
 import java.util.IdentityHashMap;
 
+import static com.alien.touch.sdk.TextMeasureCache.B_LONG_PRESS;
+import static com.alien.touch.sdk.TextMeasureCache.B_REFRESH;
+import static com.alien.touch.sdk.TextMeasureCache.B_SWIPE;
 import static java.lang.Float.floatToRawIntBits;
 import static java.lang.Float.intBitsToFloat;
 
@@ -49,19 +52,6 @@ import static java.lang.Float.intBitsToFloat;
 final class AndroidViewChromeStyle {
 
     private AndroidViewChromeStyle() {}
-
-    interface ThemeSyncCallback {
-        void onRootTheme(boolean dark);
-    }
-
-    interface GestureHost {
-        int pxToQ4(int px);
-        Handler uiHandler();
-        AmProtocol.LongObjMap<NodeRecord> nodes();
-        AlienViewBackend.LongPressListener longPressListener();
-        AlienViewBackend.SwipeListener swipeListener();
-        AlienViewBackend.RefreshListener refreshListener();
-    }
 
     /**
      * Tint (mode 0: M3 color + tintList), restore (1: the record's fg, else black, and a null tint) or apply the app fg
@@ -148,13 +138,13 @@ final class AndroidViewChromeStyle {
      * from density in float32/float64 math inside the leaf); returns true when background/clip needs flushing.
      */
     static boolean applyChromeRole(NodeRecord rec, int roleId, boolean isDarkSurface,
-                                   float density, ThemeSyncCallback themeSync,
+                                   float density, AndroidViewBackend host,
                                    IdentityHashMap<View, NodeRecord> viewIndex,
                                    IdentityHashMap<View, Boolean> visited) {
         long[] out = new long[3];
         int act = TextMeasureCache.chromeApply(rec.state, roleId, isDarkSurface ? 1 : 0, density, out);
         if ((act & 2) != 0) {
-            themeSync.onRootTheme(out[2] != 0L);
+            host.syncSystemBarsForTheme(out[2] != 0L);
         }
         if ((act & 4) != 0) {
             walkChrome(rec.view, (int) out[1], out[2] != 0L ? AndroidViewTypes.M3_TINT_DARK
@@ -463,9 +453,37 @@ final class AndroidViewChromeStyle {
         }
     }
 
+    /** Is act legal for action (-1: timer) from g to scratch w? act = FSM bits | kind << 3. */
+    private static boolean legalMotion(
+        int action, int act, long facts, long sy, int pid, long time, long[] g, long[] w, long[] out) {
+        if (action == MotionEvent.ACTION_DOWN) {
+            return act == ((facts & 2) != 0 && g[B_LONG_PRESS] != 0 ? 3 : 1) && w[0] == pid && w[1] == time
+                && w[2] == (int) w[2] && w[3] == (int) w[3] && w[4] == 0;
+        }
+        if (w[1] != g[1] || w[2] != g[2] || w[3] != g[3]) return false;
+        if (action < 0) {
+            boolean armed = g[B_LONG_PRESS] != 0 && (g[4] & 7) == 0 && g[0] != -1;
+            return act == (armed ? 1 : 0) && w[0] == g[0] && w[4] == (armed ? 2 : g[4]);
+        }
+        if (action == MotionEvent.ACTION_CANCEL || action == MotionEvent.ACTION_POINTER_DOWN) {
+            return act == 1 && w[0] == -1 && w[4] == (g[4] | 4);
+        }
+        if ((facts & 1) == 0) return act == 0 && w[0] == g[0] && w[4] == g[4];
+        if (action != MotionEvent.ACTION_UP) return (act & ~1) == 0 && w[0] == g[0] && w[4] == (g[4] | act);
+        if (w[0] != -1 || w[4] != g[4] && w[4] != (g[4] | 1)) return false;
+        if ((g[4] & 2) != 0) return act == 5;
+        if (act == 1 || (g[4] & 4) != 0 || (facts & 19) != 19) return act == 1;
+        if (act == 9) return w[4] == 0 && g[B_LONG_PRESS] != 0;
+        if (act == 25) return w[4] == 1 && g[B_REFRESH] != 0 && (facts & 8) == 0 && sy == 0
+            && out[1] >= 1024 && out[1] <= 536870911;
+        // A vertical scroll owner admits only LEFT / RIGHT swipes.
+        return act == 17 && w[4] == 1 && g[B_SWIPE] != 0 && out[0] >= 1 && out[0] <= ((facts & 4) != 0 ? 2 : 4)
+            && out[3] >= 1 && out[3] <= 500 && (out[1] + 536870912L | out[2] + 536870912L) >>> 30 == 0;
+    }
+
     /** needTouch = a LONG_PRESS / SWIPE / REFRESH handler is bound; the FSM and classifier run in Typed Alien-S. */
     static void updateWave3GestureTouchListener(final long id, final NodeRecord rec, boolean needTouch,
-                                                final GestureHost host) {
+                                                final AndroidViewBackend host) {
         final Handler uiHandler = host.uiHandler();
         cancelLongPress(uiHandler, rec);
         View touchTarget = AndroidViewTypes.semanticView(rec);
@@ -477,71 +495,60 @@ final class AndroidViewChromeStyle {
             return;
         }
         final long[] g = rec.binds;
-        final long[] fsmOut = new long[4];
-
+        final long[] work = new long[g.length];
+        final long[] out = new long[4];
         rec.gestureListener = new View.OnTouchListener() {
-            @Override
-            public boolean onTouch(View v, MotionEvent ev) {
+            @Override public boolean onTouch(View v, MotionEvent ev) {
                 // A listener retained across unbind/destroy must not observe a reused record.
                 if (rec.gestureListener != this) return false;
-                int action = ev.getActionMasked();
-                if (action == MotionEvent.ACTION_DOWN) {
-                    int act = TextMeasureCache.gestureOp(g, 2, ev.getPointerId(0), ev.getEventTime(),
-                        host.pxToQ4(Math.round(ev.getRawX())), host.pxToQ4(Math.round(ev.getRawY())),
-                        rec.hasFlag(TextMeasureCache.NF_ENABLED) ? 1 : 0, fsmOut);
-                    if ((act & 1) != 0) cancelLongPress(uiHandler, rec);
-                    if ((act & 2) != 0) {
-                        final Runnable lpTask = new Runnable() {
-                            @Override
-                            public void run() {
-                                if (rec.pendingLongPressRunnable != this) return;
-                                rec.pendingLongPressRunnable = null;
-                                AlienViewBackend.LongPressListener lp = host.longPressListener();
-                                if (host.nodes().get(id) == rec && lp != null
-                                        && TextMeasureCache.gestureOp(g, 5, 0L, 0L, 0L, 0L, 0L, fsmOut) != 0) {
-                                    lp.onLongPress(id, g[TextMeasureCache.B_LONG_PRESS],
-                                        g[TextMeasureCache.B_LONG_PRESS + 1]);
-                                }
-                            }
-                        };
-                        rec.pendingLongPressRunnable = lpTask;
-                        uiHandler.postDelayed(lpTask, AlienGestureClassifier.LONG_PRESS_MIN_MS);
-                    }
-                    return false;
-                }
-                if (action == MotionEvent.ACTION_POINTER_DOWN || action == MotionEvent.ACTION_CANCEL) {
-                    TextMeasureCache.gestureOp(g, 3, 0L, 0L, 0L, 0L, 0L, fsmOut);
-                    cancelLongPress(uiHandler, rec);
-                    return false;
-                }
-                if (ev.findPointerIndex((int) g[0]) < 0) return false;
-                /* b0 = UP, b1 = enabled node, b2 = vertical scroll owner, b3 = refresh outstanding. */
                 AndroidViewTypes.AlienScrollView sv = rec.scrollView;
-                int flags = (action == MotionEvent.ACTION_UP ? 1 : 0) | (sv != null ? 4 : 0)
-                    | (id != 0L && rec.hasFlag(TextMeasureCache.NF_ENABLED) ? 2 : 0)
-                    | (rec.hasFlag(TextMeasureCache.NF_REFRESHING) ? 8 : 0);
-                int act = TextMeasureCache.gestureOp(g, 4, ev.getEventTime(), host.pxToQ4(Math.round(ev.getRawX())),
-                    host.pxToQ4(Math.round(ev.getRawY())), flags,
-                    sv != null ? sv.ss[TextMeasureCache.SS_COMMITTED_Y] : 0L, fsmOut);
-                if ((act & 1) != 0) cancelLongPress(uiHandler, rec);
-                /* Classified kind (act >>> 3): 1 = LONG_PRESS, 2 = SWIPE, 3 = REFRESH; fsmOut = dir, arg0, arg2, ms. */
-                int kind = act >>> 3;
-                if (kind == 1 && host.longPressListener() != null) {
-                    host.longPressListener().onLongPress(id, g[TextMeasureCache.B_LONG_PRESS],
-                        g[TextMeasureCache.B_LONG_PRESS + 1]);
+                int action = ev.getActionMasked();
+                long facts = (long) floatToRawIntBits(host.getDensity()) << 32 | (long) ev.getPointerId(0) << 16
+                    | action << 8 | 128 | (g[0] >= 0 && ev.findPointerIndex((int) g[0]) >= 0 ? 1 : 0)
+                    | (rec.hasFlag(TextMeasureCache.NF_ENABLED) ? 2 : 0) | (sv != null ? 4 : 0)
+                    | (rec.hasFlag(TextMeasureCache.NF_REFRESHING) ? 8 : 0) | (id != 0 ? 16 : 0);
+                System.arraycopy(g, 0, work, 0, g.length);
+                long sy = sv == null ? 0 : sv.ss[TextMeasureCache.SS_COMMITTED_Y];
+                int act = TextMeasureCache.gestureOp(work, 4, ev.getEventTime(), floatToRawIntBits(ev.getRawX()),
+                    floatToRawIntBits(ev.getRawY()), facts, sy, out) - 256;
+                if (!legalMotion(action, act, facts, sy, ev.getPointerId(0), ev.getEventTime(), g, work, out)) {
+                    throw new UnsatisfiedLinkError("Invalid SDK motion plan");
+                }
+                System.arraycopy(work, 0, g, 0, 5); // not handler/epochs
+                if (act != 0) cancelLongPress(uiHandler, rec);
+                if (act == 3) {
+                    rec.pendingLongPressRunnable = new Runnable() {
+                        @Override public void run() {
+                            if (rec.pendingLongPressRunnable != this) return;
+                            AlienViewBackend.LongPressListener lp = host.longPressListener();
+                            if (lp == null || host.node(id) != rec) {
+                                rec.pendingLongPressRunnable = null;
+                                return;
+                            }
+                            System.arraycopy(g, 0, work, 0, g.length);
+                            int fire = TextMeasureCache.gestureOp(work, 5, 0, 0, 0, 0, 0, null);
+                            if (!legalMotion(-1, fire, 0, 0, 0, 0, g, work, null)) {
+                                throw new UnsatisfiedLinkError("Invalid SDK timer plan");
+                            }
+                            rec.pendingLongPressRunnable = null; // only after validation
+                            if (fire == 0) return;
+                            g[4] = work[4];
+                            lp.onLongPress(id, g[B_LONG_PRESS], g[B_LONG_PRESS + 1]);
+                        }
+                    };
+                    uiHandler.postDelayed(rec.pendingLongPressRunnable, AlienGestureClassifier.LONG_PRESS_MIN_MS);
+                } else if (act == 9 && host.longPressListener() != null) {
+                    host.longPressListener().onLongPress(id, g[B_LONG_PRESS], g[B_LONG_PRESS + 1]);
+                    return true;
+                } else if (act == 17 && host.swipeListener() != null) {
+                    host.swipeListener().onSwipe(id, g[B_SWIPE], (int) out[0], (int) out[1], (int) out[2],
+                        (int) out[3], g[B_SWIPE + 1]);
+                    return true;
+                } else if (act == 25 && host.refreshListener() != null) {
+                    host.refreshListener().onRefresh(id, g[B_REFRESH], (int) out[1], g[B_REFRESH + 1]);
                     return true;
                 }
-                if (kind == 3 && host.refreshListener() != null) {
-                    host.refreshListener().onRefresh(id, g[TextMeasureCache.B_REFRESH], (int) fsmOut[1],
-                        g[TextMeasureCache.B_REFRESH + 1]);
-                    return true;
-                }
-                if (kind == 2 && host.swipeListener() != null) {
-                    host.swipeListener().onSwipe(id, g[TextMeasureCache.B_SWIPE], (int) fsmOut[0],
-                        (int) fsmOut[1], (int) fsmOut[2], (int) fsmOut[3], g[TextMeasureCache.B_SWIPE + 1]);
-                    return true;
-                }
-                return (act & 4) != 0;
+                return act == 5;
             }
         };
         touchTarget.setOnTouchListener(rec.gestureListener);

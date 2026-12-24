@@ -2045,6 +2045,9 @@
 ;; with a nonzero node id, b2=vertical scroll owner, b3=refresh outstanding, a4 logical scroll y q4); op 5=long-press
 ;; timer (0 when unbound). Returns the FSM bits b0..b2 (op 4 adds the am_sdk_s_gesture_classify kind << 3 and its
 ;; out[0..3]); op 6=bind plan (kind, handler, epoch, flags, version 1); -1 on bad arguments.
+;; Tagged op 4 (a3 b7) accepts raw MotionEvent float bits instead of q4. Low bits: pointer present, enabled,
+;; scroll, refreshing, nonzero node. Bits 8..15 action, 16..20 first pointer ID, 32..63 density. Reply adds b8.
+;; Density may be +Inf, as op 7 allows: finite pixels then map to 0, matching Java px / density.
 (def am_sdk_s_gesture_op ((g (ptr i64 mut)) (g_len i64) (op i64) (a0 i64) (a1 i64) (a2 i64) (a3 i64) (a4 i64)
                           (out (ptr i64 mut))) -> i64
   (if (or (ptr-null? g) (< g_len 13) (ptr-null? out) (< op 0) (> op 6)) (return -1))
@@ -2066,6 +2069,37 @@
   (if (= op 3) (return (call-leaf am_sdk_s_touch_fsm_op g g_len 1 0 0 0 0 0 out)))
   (if (= op 5)
     (return (if (= (ptr-load-i64 g 5) 0) 0 (call-leaf am_sdk_s_touch_fsm_op g g_len 3 0 0 0 0 0 out))))
+  (if (and (>= a3 0) (<= a3 15))
+    (return (call-leaf am_sdk_s_gesture_sample g g_len a0 a1 a2 a3 a4 out)))
+  (let ((db i64 (shr a3 32))
+        (action i64 (bit-and (shr a3 8) 255))
+        (pid i64 (bit-and (shr a3 16) 31)))
+    (if (or (!= (bit-and a3 4292870368) 128) (= db 0) (> db 2139095040)
+            (!= a1 (sar (shl a1 32) 32)) (!= a2 (sar (shl a2 32) 32))
+            (< (ptr-load-i64 g 0) -1) (> (ptr-load-i64 g 0) 31) (!= (bit-and (ptr-load-i64 g 4) -8) 0)
+            (and (= (ptr-load-i64 g 0) -1) (!= (bit-and a3 1) 0)))
+      (return -1))
+    (ptr-put-i64! out 0 0)
+    (ptr-put-i64! out 1 0)
+    (ptr-put-i64! out 2 0)
+    (ptr-put-i64! out 3 0)
+    ;; CANCEL and POINTER_DOWN must disarm even if the tracked pointer has disappeared.
+    (if (or (= action 3) (= action 5))
+      (return (+ 256 (call-leaf am_sdk_s_touch_fsm_op g g_len 1 0 0 0 0 0 out))))
+    (if (and (!= action 0) (= (bit-and a3 1) 0)) (return 256))
+    ;; Round to pixels first, then convert to q4. Combining the two rounds changes the slop boundary.
+    (let ((x i64 (call-leaf am_sdk_s_scalar_plan 1 (call-leaf am_sdk_s_f32_round a1) 0 db))
+          (y i64 (call-leaf am_sdk_s_scalar_plan 1 (call-leaf am_sdk_s_f32_round a2) 0 db)))
+      (if (= action 0)
+        (let ((arm i64 (if (and (!= (bit-and a3 2) 0) (!= (ptr-load-i64 g 5) 0)) 1 0)))
+          (return (+ 256 (call-leaf am_sdk_s_touch_fsm_op g g_len 0 pid a0 x y arm out)))))
+      (let ((flags i64 (bit-or (bit-and a3 12) (bit-or (if (= action 1) 1 0) (if (= (bit-and a3 18) 18) 2 0)))))
+        (return (+ 256 (call-leaf am_sdk_s_gesture_sample g g_len a0 x y flags a4 out)))))))
+
+;; Shared MOVE/UP transition for q4 callers and the physical MotionEvent adapter. Only UP can dispatch.
+(def am_sdk_s_gesture_sample ((g (ptr i64 mut)) (g_len i64) (a0 i64) (a1 i64) (a2 i64) (a3 i64) (a4 i64)
+                              (out (ptr i64 mut))) -> i64
+  (if (or (ptr-null? g) (< g_len 13) (ptr-null? out) (< a3 0) (> a3 15)) (return -1))
   (let ((r i64 (call-leaf am_sdk_s_touch_fsm_op g g_len 2 0 a0 a1 a2 (bit-and a3 1) out)))
     (if (= (bit-and r 8) 0)
       (progn
