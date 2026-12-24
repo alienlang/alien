@@ -598,12 +598,11 @@
          "  if (rc == 0) rc = wb_w12s_scan(st, efd);\n"
          "  adm_store_reset_faults(st);\n"
          "  bool cr = true;\n"
-         "  int fd = -1;\n"
          "  if (rc == 0 && touch_at(efd, \"f\") != 0) rc = 186;\n"
          "  /* fstatat fails with ENOTDIR (not ENOENT): the created flag must stay set, never be cleared */\n"
-         "  AdmStatus s = (rc == 0) ? open_reg_in_ed(efd, \"f/x\", O_RDWR | O_CREAT, 10, &fd, NULL, &cr) : ADM_OK;\n"
+         "  int fd = rc ? -1 : open_reg_in_ed(efd, \"f/x\", O_RDWR | O_CREAT, 10, NULL, &cr);\n"
          "  if (fd >= 0) close(fd);\n"
-         "  if (rc == 0 && (s == ADM_OK || fd != -1 || !cr)) rc = 187;\n"
+         "  if (rc == 0 && (fd != ADM_ERR_PERSIST_FAILED || !cr)) rc = 187;\n"
          "  close(efd);\n"
          "  return rc;\n}\n"
          "/* h->dir_dirty is set only once an O_CREAT openat succeeds: a miss whose openat fails leaves it clean,\n"
@@ -615,19 +614,18 @@
          "  handle_init(&h, st);\n"
          "  h.ed_fd = (mk(d) == 0) ? open(d, O_RDONLY | O_DIRECTORY | O_CLOEXEC) : -1;\n"
          "  if (h.ed_fd < 0) return 203;\n"
-         "  int fd = -1;\n"
          "  /* \"g/\" misses fstatat (ENOENT) but the O_CREAT openat fails (EISDIR) and creates nothing */\n"
-         "  AdmStatus s = cache_get_fd(&h, \"g/\", true, true, &fd, NULL);\n"
-         "  int rc = (s != ADM_OK && fd == -1 && !h.dir_dirty && count_entries(h.ed_fd) == 0) ? 0 : 204;\n"
+         "  int fd = cache_get_fd(&h, \"g/\", true, true, NULL);\n"
+         "  int rc = (fd < 0 && !h.dir_dirty && count_entries(h.ed_fd) == 0) ? 0 : 204;\n"
          "  for (uint64_t q = 1u; rc == 0 && q <= ADM_MAX_LOGS; q++) { /* every ledger unflushed: none evictable */\n"
          "    int64_t i = log_ledger_idx(&h, q, h.ed_fd, UINT64_MAX);\n"
          "    if (i < 0) rc = 205; else h.logs[i].appended_lsn = 1u;\n"
          "  }\n"
-         "  int64_t idx = 0;\n"
-         "  char fname[64];\n"
-         "  s = (rc == 0) ? activate_log_fd(&h, 99u, &idx, fname) : ADM_OK;\n"
-         "  if (rc == 0 && (s != ADM_ERR_CAPACITY_EXCEEDED || idx != -1 || !h.dir_dirty)) rc = 206;\n"
-         "  if (rc == 0 && (h.active_log_fd != -1 || faccessat(h.ed_fd, fname, F_OK, 0) != 0)) rc = 206;\n"
+         "  h.writable = true;\n"
+         "  AdmStatus s = rc ? ADM_OK : adm_store_handle_append_log(&h, 99u, 1u, (const uint8_t *)\"x\", 1);\n"
+         "  if (!rc && (s != ADM_ERR_CAPACITY_EXCEEDED || !h.dir_dirty)) rc = 206;\n"
+         "  if (!rc && (h.active_log_fd != -1 || faccessat(h.ed_fd, \"log-99.adml\", F_OK, 0))) rc = 206;\n"
+         "  if (!rc && adm_s_log_ledger_op((uint8_t *)h.logs, sizeof(h.logs), 99, 0, 0, 0) != -1) rc = 206;\n"
          "  adm_store_handle_close(&h);\n"
          "  return rc;\n}\n"))
 
@@ -1216,7 +1214,7 @@
          "  if (rc == 0) rc = wb_w12z_log(st, tree);\n"
          "  return rc;\n}\n"))
 
-  ;; Slim W12Z to W14F whitebox main (after the whitebox prelude, z-wb, q-wb, h-wb, and n-wb) that the C adapter mutant
+  ;; Slim W12Z to W14S whitebox main (after the whitebox prelude, z-wb, q-wb, h-wb, and n-wb) that the C adapter mutant
   ;; gate rebuilds against each mutated adm_store_posix.c: a store rooted under argv[1], then wb_w12z, wb_w13c, wb_w13h,
   ;; and wb_w13s; prints one [PASS] or [FAIL] line.
   (def z-main () -> str
@@ -1232,10 +1230,10 @@
          "  if (rc == 0) rc = wb_w13s(&st, argv[1]);\n"
          "  adm_store_destroy(&st);\n"
          "  if (rc != 0) {\n"
-         "    printf(\"[FAIL] posix_leaf_s w12z+w13c+w13h+w13s+w14f check %d\\n\", rc);\n"
+         "    printf(\"[FAIL] posix_leaf_s w12z+w13c+w13h+w13s+w14f+w14s check %d\\n\", rc);\n"
          "    return 1;\n"
          "  }\n"
-         "  printf(\"[PASS] posix_leaf_s w12z+w13c+w13h+w13s+w14f whitebox\\n\");\n"
+         "  printf(\"[PASS] posix_leaf_s w12z+w13c+w13h+w13s+w14f+w14s whitebox\\n\");\n"
          "  return 0;\n}\n"))
 
   ;; Wave 12Z leaf mutants (label, fragment occurring exactly once in the leaf source, replacement, and the exact
@@ -1290,11 +1288,11 @@
                "int fd = open_dir_nf(dirfd, name);" "341")
           (vec "vec_staging unlinked as a file" "batch[i], sfd >= 0, &was_present)" "batch[i], false, &was_present)"
                "382")
-          (vec "failed eviction leaves the handle unpoisoned" "return bad ? handle_persist_fail(h) : ADM_OK;"
-               "return bad ? ADM_ERR_PERSIST_FAILED : ADM_OK;" "357")
+          (vec "eviction misses poison" "slot_reset(sl);\n        if (bad) return handle_persist_fail(h);"
+               "slot_reset(sl);\n        if (bad) return ADM_ERR_PERSIST_FAILED;" "357")
           (vec "reset slot fd leaked" "if (s->used) close(s->fd);" "if (!s->used) close(s->fd);" "355")
-          (vec "clean eviction not early-flushed" "if (fl && !bad) (void)early_flush(h, s->name, true);"
-               "if (fl && bad) (void)early_flush(h, s->name, true);" "353")
+          (vec "clean eviction not early-flushed" "if (fl && !bad) (void)early_flush(h, sl->name, true);"
+               "if (fl && bad) (void)early_flush(h, sl->name, true);" "353")
           (vec "mode NONE flush keeps the early entry" "bool early = early_flush(h, fname, false);"
                "bool early = h->dur_mode != ADM_DUR_MODE_NONE && early_flush(h, fname, false);" "360")
           (vec "a missing ledger is never started" "if (idx >= 0) return idx;" "return idx;" "372")))
@@ -1813,12 +1811,10 @@
   ;; Wave 13C C adapter mutants of adm_store_posix.c (label, fragment occurring exactly once, replacement, and the
   ;; exact first failure code the slim whitebox driver must print for it).
   (def q-c-mutants () -> (list (vec any))
-    (list (vec "write on a read-only hit keeps its fd" "reopen = miss || (for_write && !sl->writable);" "reopen = miss;"
-               "413")
-          (vec "a reopened hit leaks its read-only fd" "if (!miss && reopen) close(sl->fd);"
-               "if (!miss && reopen) (void)sl;" "414")
-          (vec "a created cache entry leaves the dir clean" "miss ? &h->dir_dirty : NULL" "NULL" "417")
-          (vec "a reopened hit stays read-only" "sl->writable = for_write;" "sl->writable = false;" "415")
+    (list (vec "write on a read-only hit keeps its fd" "if (!hit || (wr && !sl->writable))" "if (!hit)" "413")
+          (vec "a reopened hit leaks its read-only fd" "if (hit) close(sl->fd);" "if (hit) (void)sl;" "414")
+          (vec "a created cache entry leaves the dir clean" "acc, 10, NULL, &h->dir_dirty" "acc, 10, NULL, NULL" "417")
+          (vec "a reopened hit stays read-only" "sl->writable = wr;" "sl->writable = false;" "415")
           (vec "the LRU clock never advances" "sl->lru_tick = ++h->lru_clock;" "sl->lru_tick = h->lru_clock;" "355")
           (vec "create keeps its name-dir scope" "fail_unlock:\n    name_dir_scope_close(&nd);"
                "fail_unlock:\n    (void)nd;" "422")
@@ -1836,11 +1832,12 @@
           (vec "a cached listing reports no rows" "(cr > 0) ? (int32_t)cr : 0," "0," "441")
           (vec "a short destination keeps the cache copy" "(cr >= 0) ? 0 : walk_dir_entries"
                "(cr >= -3) ? 0 : walk_dir_entries" "442")
-          (vec "manifest.1 prefetched from manifest.0" "k ? \"manifest.1\" : \"manifest.0\";" "\"manifest.0\";" "452")
+          (vec "manifest.1 prefetched from manifest.0" "k ? \"manifest.1\" : \"manifest.0\";\n    int fd = want_rw"
+               "\"manifest.0\";\n    int fd = want_rw" "452")
           (vec "prefetch ignores the manifest.1 scan bit" "(sm & (32u << k))" "(sm & 32u)" "451")
           (vec "a bare vec leaf opens /" "(pv[0] == 0) ? \".\" : \"/\"" "\"/\"" "461")
           (vec "a nested vec parent opens the whole path" "strndup(path, (size_t)pv[1])" "strdup(path)" "462")
-          (vec "a missing ledger starts at 0" "(int64_t)h->active_log_seq, (int64_t)size, 1)"
-               "(int64_t)h->active_log_seq, 0, 1)" "372")
-          (vec "a CORRUPT read reports the file size" "(gst != ADM_ERR_CORRUPT) ? (uint64_t)st.st_size : 0u"
-               "(uint64_t)st.st_size" "481"))))
+          (vec "a missing ledger starts at 0" "log_seq, h->active_log_seq, size, 1)"
+               "log_seq, h->active_log_seq, 0, 1)" "372")
+          (vec "a CORRUPT read reports the file size" "if (rc != ADM_ERR_CORRUPT) *size = st.st_size;"
+               "*size = st.st_size;" "481"))))
