@@ -622,7 +622,7 @@
 ;; Single implementation of `xa-air-opt-l-fn` (`pre` followed by `post`) with optional opt-notes (`on-p`).
 (def xa-air-opt-l-fn-on (fn0 on-p) (let* ((r1 (xa-air-opt-l-fn-pre-ex-on fn0 t on-p)) (r2 (xa-air-opt-l-fn-post-ro-on (xa-on-v r1 on-p) nil on-p)))
     (xa-on-ret (xa-on-v r2 on-p) (xa-on-cat (xa-on-e r1 on-p) (xa-on-e r2 on-p)) on-p)))
-;; Single implementation of `xa-air-opt-bw-rounds` with exact Design §4.6 codes & window-exact recovery keys.
+;; Single implementation of `xa-air-opt-bw-rounds` with exact Design section 4.6 codes & window-exact recovery keys.
 (def- xa-air-opt-bw-rounds-on (fn (n i64) (cap i64) failed fresh cx0 on-p ev) (if (or (fx>= n 24) (fx> (vec-len (xa-air-fn-blocks fn)) cap))
     (xa-on-ret fn (if on-p (cons (xa-on-ev-n (xa-air-fn-name fn) "bw" "info" "round_or_growth_cap" (if (fx>= n 24) "rounds24" "growth_cap") "" nil) ev) ev) on-p)
     (let* ((cx (if (null cx0) (xa-air-opt-bw-cx fn) cx0)) (fr (xa-air-opt-bw-find (vec-ref cx 4) cx failed 256)) (fpl (car fr))
@@ -632,7 +632,7 @@
          (xa-on-ret fn (if (and on-p (fx= n 0) (null ev)) (cons (xa-on-ev-n (xa-air-fn-name fn) "bw" "info" "no_coalesceable_window" "entry" "" nil) ev) ev) on-p))
         (t (let* ((pl fpl) (ar (xa-air-opt-bw-apply fn cx pl n fr0)) (zc (vec-ref pl 8))
                 (cx2 (if (null zc) nil (xa-air-opt-bw-cx (car ar)))) (bname (xa-air-blk-name (xa-air-opt-bw-blk (vec-ref pl 0) cx)))
-                (hs (vec-ref pl 1)) (wkey (list 'bw (xa-air-fn-name fn) bname (str (nth 4 hs)) (str (nth 7 hs)) (xa-air-blk-name (xa-air-opt-bw-blk (vec-ref pl 3) cx)))))
+                (wkey (if on-p (let ((hs (vec-ref pl 1))) (list 'bw (xa-air-fn-name fn) bname (str (nth 4 hs)) (str (nth 7 hs)) (xa-air-blk-name (xa-air-opt-bw-blk (vec-ref pl 3) cx)))) nil)))
            (if (or (null zc) (xa-air-opt-bw-zcheck-blks (car zc) (cdr zc) cx2))
              (xa-air-opt-bw-rounds-on (car ar) (fx+ n 1) cap (xa-obj-x64-str-set (cdr ar) (cdr fr)) fr0 cx2 on-p (if on-p (cons (xa-on-ev-r wkey) ev) ev))
              (xa-air-opt-bw-rounds-on fn (fx+ n 1) cap (put (cdr fr) bname t) fr0 cx on-p
@@ -2408,6 +2408,7 @@
                         (fx>= (xa-air-v-op-arg1 (nth 3 rem)) 11) (fx<= (xa-air-v-op-arg1 (nth 3 rem)) 1000000))
                  (xa-air-r8hl-iv-ok iv (fx+ i 1) n vt mk-ok t cs) (list nil nil nil))))
             (t (list nil nil nil))))))))
+;; Verify all blocks `blks[b..nb)` are handler-free and meet R8 hot-loop structural requirements.
 (def xa-air-r8hl-blks-ok ((blks vec) (b i64) (nb i64) vt mk-ok has-sx cs)
   (if (fx>= b nb) (list t has-sx cs)
     (let ((blk (vec-ref blks b)))
@@ -2418,7 +2419,8 @@
               (cond ((or (equal top "tailcall") (equal top "tailcall.u"))
                      (if (and (pairp tas) (eq (xa-air-v-op-tag (car tas)) 'imm-sym))
                        (xa-air-r8hl-blks-ok blks (fx+ b 1) nb vt mk-ok (nth 1 r) (cons (str (xa-air-v-op-arg1 (car tas))) (nth 2 r))) (list nil nil nil)))
-                    ((xa-set-has top " jump br switch ret trap unreachable ") (xa-air-r8hl-blks-ok blks (fx+ b 1) nb vt mk-ok (nth 1 r) (nth 2 r)))
+                    ((or (equal top "jump") (equal top "br") (equal top "switch") (equal top "ret") (equal top "trap") (equal top "unreachable"))
+                     (xa-air-r8hl-blks-ok blks (fx+ b 1) nb vt mk-ok (nth 1 r) (nth 2 r)))
                     (t (list nil nil nil))))))))))
 ;; Add `(base . k)` into per-block edge-fact table `edge-bl` (`tid -> map(base -> max_k)`): strictly O(1), zero cap.
 (def- xa-air-r8hl-ebl-add (ebl (tid i64) base (k i64))

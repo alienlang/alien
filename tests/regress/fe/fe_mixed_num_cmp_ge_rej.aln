@@ -1,0 +1,9 @@
+;; regress: modes=o1,o2,gc64k
+;; Wave 8 regression (H1): generic-pass `>=` must reject mixed f64 / exact-integer operands.
+
+;; Compares an f64 vector element against an exact i64 literal using `>=`.
+(def demo ((x (vec f64))) -> bool
+  (>= (vec-ref x 0) 1))
+
+;; Entry point invoking `demo`.
+(def main () -> bool (demo (vec 1.0)))

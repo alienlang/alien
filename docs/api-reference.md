@@ -644,7 +644,7 @@ Operands are evaluated once, left to right. After evaluation, the operations che
 
 Backed by a 32-way Hash Array Mapped Trie with hardware `popcnt` (startup CPUID-guarded), per-process `getrandom` HashDoS seed, and zero-allocation no-op `put`. Use `get`, `put`, `del`, `has`, and `len` from [Section 1](#1-1-token-type-directed-polymorphic-operations) or the explicit `map-*` builtins below.
 
-- **[`map`](../src/air/xa_air_lower_plan.aln#L1294) *(form)*:**
+- **[`map`](../src/air/xa_air_lower_plan.aln#L1298) *(form)*:**
   - **Signature:** `(map k1 v1 ...)`
   - **Cap:** `pure`
   - **Description:** Special-form constructor for a HAMT map (`(map)` for empty). Non-empty literals whose keys are all distinct quoted keywords (`':k`) infer a closed literal-mode [`record`](language-guide.md#typed-structural-records-record) type (checked bidirectionally against an expected record type); `(map)` / `make-map` never infer a record. As a first-class value (`(apply map kvs)`, `(funcall map k v)`) it is the variadic constructor, raising `map expects even number of key/value arguments` on an odd argument count.
@@ -788,7 +788,7 @@ Zero-copy views into immutable strings (escape-eliminated in `-O2` when non-esca
   - **Signature:** `(slice-eq a b)`
   - **Cap:** `pure`
   - **Description:** Bytewise equality between slice/string `a` and `b` (strictly checks input types and raises `Expected string` on invalid arguments).
-- **`slice-null?` (Typed Alien-S; [`xa-air-rt-s-expr-type-want`](../src/air/rt/xa_air_rt_expand.aln#L961)):**
+- **`slice-null?` (Typed Alien-S; [`xa-air-rt-s-expr-type-want`](../src/air/rt/xa_air_rt_expand.aln#L962)):**
   - **Signature:** `(slice-null? s) -> bool`
   - **Cap:** `pure` (Typed Alien-S freestanding / leaf dialect)
   - **Description:** Memory-safe null-pointer predicate on a borrowed `(slice u8)` or `(slice u8 mut)` parameter in Typed Alien-S (`base == 0` in 1 compare instruction, zero raw pointer escape), letting C-ABI leaves fail closed on `(NULL, non_zero_len)` inputs natively (see [`docs/alien-s.md`](alien-s.md)).

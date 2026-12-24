@@ -1387,44 +1387,43 @@
                             (cons t (xa-air-h2l-ftrim-emit d1 l0 c0 nl nc (nth 3 fm) (nth 4 fm) copies
                                       (xa-air-inst-src ins) valtbl blocks st1))))))))))))))))
 
-;; Lower all AIR-H instructions in a block's instruction vector sequentially into AIR-L.
-;; Gates `xa-air-h2l-ftrim-try` on `-O2` non-size mode before entry so `-O0`/`-O1`/`-Os` pay zero call overhead.
-(def- xa-air-h2l-insts-loop (insts i n valtbl blocks st)
+;; Lower all AIR-H instructions in a block's instruction vector sequentially into AIR-L (`ftrim-p` hoisted per block).
+(def- xa-air-h2l-insts-loop ((insts vec) (i i64) (n i64) valtbl blocks ftrim-p st)
   (if (fx>= i n)
     st
     (let* ((ins0 (vec-ref insts i))
-           (op0 (if (vecp ins0) (vec-ref ins0 2) (xa-air-inst-op ins0)))
-           (crt (or (equal op0 "call.rt") (eq op0 'call.rt)))
-           (ft (if (and crt (xa-air-h2l-st-o2-p st) (not (xa-air-h2l-st-sz-p st)))
-                 (xa-air-h2l-ftrim-try ins0 insts i n valtbl blocks st) nil)))
+           (op0 (vec-ref ins0 2))
+           (crt (if (stringp op0) (and (fx= (len op0) 7) (fx= (byte op0 0) 99) (equal op0 "call.rt")) (eq op0 'call.rt)))
+           (ft (if (and crt ftrim-p) (xa-air-h2l-ftrim-try ins0 insts i n valtbl blocks st) nil)))
       (if (and (not (null ft)) (car ft))
-        (xa-air-h2l-insts-loop insts (fx+ i 1) n valtbl blocks (cdr ft))
+        (xa-air-h2l-insts-loop insts (fx+ i 1) n valtbl blocks ftrim-p (cdr ft))
         (let* ((st1 (if (null ft) st (cdr ft)))
                (ins (if crt (xa-air-h2l-maybe-fxuse-inst ins0 insts i n valtbl blocks st1) ins0)))
-          (xa-air-h2l-insts-loop insts (fx+ i 1) n valtbl blocks (xa-air-h2l-inst ins valtbl blocks st1)))))))
+          (xa-air-h2l-insts-loop insts (fx+ i 1) n valtbl blocks ftrim-p (xa-air-h2l-inst ins valtbl blocks st1)))))))
 ;; Lower every basic block of a function from AIR-H to AIR-L, resetting `f64-unbox-map` per block (to the raw
 ;; registers of unboxed f64 parameters, `fp` = `(conv seed bpm mat)` or nil) and substituting terminator operands. An
 ;; exit block first re-boxes the unboxed parameters it uses boxed (`mat`, see `xa-air-h2l-fp-mat-one`).
-(def- xa-air-h2l-blks-loop (blocks b nb valtbl fp up seed st)
+(def- xa-air-h2l-blks-loop ((blocks vec) (b i64) (nb i64) valtbl fp up seed st)
   (if (fx>= b nb)
     st
     (let* ((blk (vec-ref blocks b))
-           (bname (xa-air-blk-name blk))
-           (insts (xa-air-blk-insts blk))
-           (term (xa-air-blk-term blk))
-           (bs (xa-word-u64-blk-setup bname (xa-air-blk-params blk) (xa-air-blk-attrs blk) b fp up seed valtbl st))
+           (bname (vec-ref blk 2))
+           (insts (vec-ref blk 4))
+           (term (vec-ref blk 5))
+           (bs (xa-word-u64-blk-setup bname (vec-ref blk 3) (vec-ref blk 6) b fp up seed valtbl st))
            (st1 (nth 0 bs))
            (bvt (nth 1 bs))
            (vs1 (xa-air-h2l-st-vs st1))
-           (fz (if (null vs1) nil (xa-sb-get-val b (vec-ref vs1 7)))))
+           (fz (if (null vs1) nil (xa-sb-get-val b (vec-ref vs1 7))))
+           (ftrim-p (and (xa-air-h2l-st-o2-p st1) (not (xa-air-h2l-st-sz-p st1)))))
       (if (not (null fz))
         ;; Fused vector test + `br`: every instruction but the final `h.is`, then the test branching to the targets.
         (xa-air-h2l-blks-loop blocks (fx+ b 1) nb valtbl fp up seed
           (xa-air-h2l-st-set-subst
             (xa-air-h2l-emit-is-br fz
-              (xa-air-h2l-vs-leave b (xa-air-h2l-insts-loop insts 0 (fx- (vec-len insts) 1) bvt blocks st1)))
+              (xa-air-h2l-vs-leave b (xa-air-h2l-insts-loop insts 0 (fx- (vec-len insts) 1) bvt blocks ftrim-p st1)))
             (xa-air-h2l-st-subst st)))
-        (xa-air-h2l-blks-loop-term blocks b nb valtbl bvt fp up seed insts term st1 st)))))
+        (xa-air-h2l-blks-loop-term blocks b nb valtbl bvt fp up seed insts term ftrim-p st1 st)))))
 ;; Value table for one exit block's instructions: each re-boxed parameter's box (its substitute) borrows the
 ;; parameter's own entry (a boxed `val` with its `f64` facts), so type and fact queries on the box still answer.
 (def xa-air-h2l-fp-mat-vt (ps subst valtbl)
@@ -1435,17 +1434,17 @@
     (t (xa-air-h2l-fp-mat-vt (cdr ps) subst valtbl))))
 ;; Lower block `b`'s instructions and its own terminator (the unfused path of `xa-air-h2l-blks-loop`), then continue;
 ;; `bvt` is the value table for this block's instructions (`valtbl` plus any re-boxed parameter).
-(def- xa-air-h2l-blks-loop-term (blocks b nb valtbl bvt fp up seed insts term st1 st)
-  (let* ((st2 (xa-air-h2l-vs-leave b (xa-air-h2l-insts-loop insts 0 (vec-len insts) bvt blocks st1)))
+(def- xa-air-h2l-blks-loop-term ((blocks vec) (b i64) (nb i64) valtbl bvt fp up seed (insts vec) term ftrim-p st1 st)
+  (let* ((st2 (xa-air-h2l-vs-leave b (xa-air-h2l-insts-loop insts 0 (vec-len insts) bvt blocks ftrim-p st1)))
          (sub2 (xa-air-h2l-st-subst st2))
          (nterm0 (cond
                    ((null term) nil)
                    ((fx= (map-len sub2) 0) term)
                    (t
-                    (let* ((targs (xa-air-term-args term)) (ntargs (xa-air-h2l-subst-ops targs sub2)))
+                    (let* ((targs (vec-ref term 2)) (ntargs (xa-air-h2l-subst-ops targs sub2)))
                       (if (eq ntargs targs)
                         term
-                        (xa-air-mk-term (xa-air-term-op term) ntargs (xa-air-term-src term) (xa-air-term-attrs term)))))))
+                        (xa-air-mk-term (vec-ref term 1) ntargs (vec-ref term 3) (vec-ref term 4)))))))
          (err-pr (xa-air-h2l-maybe-error-str-term term nterm0 bvt blocks st2)))
     (xa-air-h2l-blks-loop blocks (fx+ b 1) nb valtbl fp up seed
       (xa-air-h2l-st-set-subst (xa-word-u64-close-both (car err-pr) fp up valtbl blocks (cdr err-pr)) (xa-air-h2l-st-subst st)))))
@@ -1864,52 +1863,50 @@
   (if (fx>= i n)
     (cons (list avail ml plain) acc)
     (let* ((ins (vec-ref insts i))
-           (isv (vecp ins))
-           (op0 (if isv (vec-ref ins 2) (xa-air-inst-op ins)))
+           (op0 (vec-ref ins 2))
            (op (if (stringp op0) op0 (str op0)))
-           (c0 (if (fx> (len op) 0) (char-code-at op 0) 0))
-           (d (if (or (and (fx= c0 99) (equal op "call.rt"))
-                      (and (fx= c0 104) (fx>= (len op) 6)
+           (ol (len op))
+           (c0 (if (fx> ol 0) (byte op 0) 0))
+           (d (if (or (and (fx= c0 99) (fx= ol 7) (equal op "call.rt"))
+                      (and (fx= c0 104) (fx>= ol 6)
                            (or (string-eq-at op 0 "h.vec.") (equal op "h.str.len"))))
                 (xa-air-h2l-vs-desc op ins subst valtbl blocks)
                 nil)))
       (if (null d)
-        (let* ((vl (if (and cse-ok (fx> (map-len vne) 0)) (xa-air-h2l-vs-vload-slot ins subst) nil))
+        (let* ((has-vne (fx> (map-len vne) 0))
+               (vl (if (and cse-ok has-vne) (xa-air-h2l-vs-vload-slot ins subst) nil))
                (fwd (if (null vl) nil (xa-air-h2l-vs-vne-get (car vl) (cdr vl) vne))))
           (if (not (null fwd))
-            (let ((dsts (if isv (vec-ref ins 1) (xa-air-inst-dsts ins))))
-              (xa-air-h2l-vs-insts insts (fx+ i 1) n subst valtbl blocks data-map cse-ok avail ml plain vne
-                (vec (xa-sb-put (car (car dsts)) fwd (vec-ref acc 0))
-                  (vec-ref acc 1) (vec-ref acc 2) (vec-ref acc 3) (vec-ref acc 4) (vec-ref acc 5) (vec-ref acc 6))))
+            (xa-air-h2l-vs-insts insts (fx+ i 1) n subst valtbl blocks data-map cse-ok avail ml plain vne
+              (vec (xa-sb-put (car (car (vec-ref ins 1))) fwd (vec-ref acc 0))
+                (vec-ref acc 1) (vec-ref acc 2) (vec-ref acc 3) (vec-ref acc 4) (vec-ref acc 5) (vec-ref acc 6)))
             (let* ((lenof (vec-ref acc 2))
                    (ct (if (fx= (map-len lenof) 0) nil (xa-air-h2l-vs-cmp-truth op ins valtbl blocks lenof ml)))
-                   (is-hc (and (fx= c0 104) (equal op "h.const")))
-                   (is-const-vec (and is-hc
-                                      (let ((dsts (if isv (vec-ref ins 1) (xa-air-inst-dsts ins)))
-                                            (args (if isv (vec-ref ins 3) (xa-air-inst-args ins))))
+                   (is-const-vec (and (fx= c0 104) (fx= ol 7) (equal op "h.const")
+                                      (let ((dsts (vec-ref ins 1)) (args (vec-ref ins 3)))
                                         (and (pairp dsts) (null (cdr dsts)) (pairp args)
                                              (eq (xa-air-v-op-tag (car args)) 'imm-data)
                                              (equal (xa-sb-get-val (str (xa-air-v-op-arg1 (car args))) data-map) "vec")))))
-                   (nplain (if is-const-vec (xa-sb-put (car (car (if isv (vec-ref ins 1) (xa-air-inst-dsts ins)))) t plain) plain))
-                   (nvne (if (and (fx> (map-len vne) 0) (xa-air-h2l-vs-call-clobbers-p ins)) (map) vne))
+                   (nplain (if is-const-vec (xa-sb-put (car (car (vec-ref ins 1))) t plain) plain))
+                   (nvne (if (and has-vne (xa-air-h2l-vs-call-clobbers-p ins)) (map) vne))
                    (dr (if (fx= (map-len nplain) 0) nil (xa-air-h2l-vs-dyn-vec-root ins subst)))
                    (pi (if (and (not (null dr)) (xa-sb-has-p dr nplain))
-                         (xa-sb-put (car (car (if isv (vec-ref ins 1) (xa-air-inst-dsts ins)))) t (vec-ref acc 4))
+                         (xa-sb-put (car (car (vec-ref ins 1))) t (vec-ref acc 4))
                          (vec-ref acc 4)))
                    (nacc (if (and (null ct) (eq pi (vec-ref acc 4)))
                            acc
                            (vec (vec-ref acc 0) (vec-ref acc 1) (vec-ref acc 2)
-                             (if (null ct) (vec-ref acc 3) (xa-sb-put (car (car (if isv (vec-ref ins 1) (xa-air-inst-dsts ins)))) ct (vec-ref acc 3)))
+                             (if (null ct) (vec-ref acc 3) (xa-sb-put (car (car (vec-ref ins 1))) ct (vec-ref acc 3)))
                              pi (vec-ref acc 5) (vec-ref acc 6)))))
               (cond
-                ((and (fx= c0 104) (or (equal op "h.fx.add") (equal op "h.add")))
+                ((and (fx= c0 104) (or (and (fx= ol 8) (equal op "h.fx.add")) (and (fx= ol 5) (equal op "h.add"))))
                  (let ((ml1 (xa-air-wproof-lin-add-off op ins subst valtbl blocks (xa-air-h2l-bce-add-fact op ins subst valtbl blocks ml))))
                    (xa-air-h2l-vs-insts insts (fx+ i 1) n subst valtbl blocks data-map cse-ok avail ml1 nplain nvne nacc)))
-                ((or (and (fx= c0 104) (or (equal op "h.vec.ref") (equal op "h.str.byte")))
-                     (and (fx= c0 99) (equal op "call.rt")))
+                ((or (and (fx= c0 104) (or (and (fx= ol 9) (equal op "h.vec.ref")) (and (fx= ol 10) (equal op "h.str.byte"))))
+                     (and (fx= c0 99) (fx= ol 7) (equal op "call.rt")))
                  (let* ((vr (xa-air-h2l-bce-var-read op ins subst valtbl blocks))
                         (nacc2 (if (and (not (null vr)) (xa-air-h2l-bce-inb-p (car vr) (cdr vr) ml))
-                                 (vec-set nacc 1 (xa-sb-put (car (car (if isv (vec-ref ins 1) (xa-air-inst-dsts ins)))) t (vec-ref nacc 1)))
+                                 (vec-set nacc 1 (xa-sb-put (car (car (vec-ref ins 1))) t (vec-ref nacc 1)))
                                  nacc)))
                    (xa-air-h2l-vs-insts insts (fx+ i 1) n subst valtbl blocks data-map cse-ok avail ml nplain nvne nacc2)))
                 (t
@@ -2162,10 +2159,10 @@
 ;; Loop-header induction for block `b`: proves `ge0` obligations `(pred param arg)` and exact-unchanged-SSA linear
 ;; relation obligations `('lin pred param src fwd arg)` checked by `xa-air-h2l-bce-obl-fail`; `deny` blocks retries.
 (def- xa-air-h2l-bce-induct (b blocks preds-m subst valtbl ends deny ml obl)
-  (let* ((blk (vec-ref blocks b)) (ps (xa-air-blk-params blk)) (preds (xa-sb-get-val b preds-m)))
+  (let* ((blk (vec-ref blocks b)) (ps (vec-ref blk 3)) (preds (xa-air-opt-dp-preds-at preds-m b)))
     (if (or (null ps) (null preds) (eq deny t))
       (cons ml obl)
-      (xa-air-h2l-bce-induct-params ps 0 (xa-air-blk-name blk) preds blocks subst valtbl ends deny ml obl))))
+      (xa-air-h2l-bce-induct-params ps 0 (vec-ref blk 2) preds blocks subst valtbl ends deny ml obl))))
 ;; Induction over block parameters `ps` (parameter index `j` onward) of the block named `bname`.
 (def- xa-air-h2l-bce-induct-params (ps j bname preds blocks subst valtbl ends deny ml obl)
   (if (null ps)
@@ -2503,7 +2500,7 @@
   (cond
     ((fx= x b) t)
     ((or (fx= x d) (fx<= n 0)) nil)
-    (t (let ((i (xa-sb-get-val x idom))) (if (null i) nil (xa-air-h2l-vs-dom-below-p i b d idom (fx- n 1)))))))
+    (t (let ((i (xa-air-opt-dp-idom-at idom x))) (if (null i) nil (xa-air-h2l-vs-dom-below-p i b d idom (fx- n 1)))))))
 ;; True when the predecessor list `ps` of block `b` is one edge from its immediate dominator `d` plus back edges from
 ;; blocks `b` dominates. Every path into `b` then crosses that edge first, and back edges change no value defined
 ;; before `b`, so the edge's facts (about such values) hold throughout `b`, as for a single-predecessor block. `d`
@@ -2537,18 +2534,18 @@
   (if (null rpo)
     (list acc obl ends)
     (let* ((b (car rpo))
-           (d (if (fx= b 0) nil (xa-sb-get-val b idom)))
+           (d (if (fx= b 0) nil (xa-air-opt-dp-idom-at idom b)))
            (base (if (null d) nil (xa-sb-get-val d ends)))
            (avail0 (if (null base) (map) (nth 0 base)))
            (ml0 (cond ((not (null base)) (nth 1 base)) ((and (fx= b 0) (not (null tw-seed))) (car tw-seed)) (t (map))))
            (plain0 (cond ((not (null base)) (nth 2 base)) ((and (fx= b 0) (not (null tw-seed))) (cdr tw-seed)) (t (map))))
-           (ps (if (null base) nil (xa-sb-get-val b preds-m)))
+           (ps (if (null base) nil (xa-air-opt-dp-preds-at preds-m b)))
            (single-p (and (pairp ps) (xa-air-h2l-vs-fwd-edge-p ps d b idom nil)))
            (ml1 (if single-p (xa-air-h2l-vs-edge-fact d b blocks subst valtbl (vec-ref acc 2) ml0) ml0))
-           (mlp (xa-air-h2l-bce-param-facts (xa-air-blk-params (vec-ref blocks b)) nil ml1))
+           (mlp (xa-air-h2l-bce-param-facts (vec-ref (vec-ref blocks b) 3) nil ml1))
            (ir (if (fx= b 0) (cons mlp obl) (xa-air-h2l-bce-induct b blocks preds-m subst valtbl ends deny mlp obl)))
            (plain1 (if single-p (xa-air-h2l-vs-edge-plain d b blocks subst valtbl plain0) plain0))
-           (insts (xa-air-blk-insts (vec-ref blocks b)))
+           (insts (vec-ref (vec-ref blocks b) 4))
            (r (xa-air-h2l-vs-insts insts 0 (vec-len insts) subst valtbl blocks data-map cse-ok avail0 (car ir) plain1 (map)
                 acc)))
       (xa-air-h2l-vs-walk (cdr rpo) blocks idom preds-m subst valtbl data-map cse-ok (xa-sb-put b (car r) ends) (cdr r)
@@ -2571,7 +2568,7 @@
   (if (eq cls 'none)
     nil
     (let* ((blocks (xa-air-fn-blocks fn))
-           (cr (xa-air-opt-blks-pri blocks (xa-air-fn-blkidx fn)))
+           (cr (xa-air-opt-blks-pri-v blocks (xa-air-fn-blkidx fn)))
            (preds-m (nth 0 cr))
            (idom (nth 2 cr))
            (tw-efs (xa-air-wproof-twin-facts fn))
@@ -2629,7 +2626,7 @@
   (let ((vs (xa-air-h2l-st-vs st)))
     (if (null vs)
       st
-      (let* ((d (if (fx= b 0) nil (xa-sb-get-val b (vec-ref vs 4))))
+      (let* ((d (if (fx= b 0) nil (xa-air-opt-dp-idom-at (vec-ref vs 4) b)))
              (cur0 (if (null d) nil (xa-sb-get-val d (vec-ref vs 3))))
              (cur1 (if (null cur0) (map) cur0))
              (eh (xa-sb-get-val b (vec-ref vs 6))))
@@ -2693,36 +2690,38 @@
     acc
     (xa-air-h2l-fuse-cvars (cdr ks) cands (xa-sb-put (car (xa-sb-get-val (car ks) cands)) t acc))))
 ;; Count the operand uses of the names in `cset` across every instruction and terminator of blocks `b..nb-1`.
-(def- xa-air-h2l-fuse-uses (blocks b nb cset acc)
+(def- xa-air-h2l-fuse-uses ((blocks vec) (b i64) (nb i64) cset (acc !map)) -> !map
   (if (fx>= b nb)
     acc
     (let* ((blk (vec-ref blocks b))
-           (insts (xa-air-blk-insts blk))
-           (term (xa-air-blk-term blk))
-           (a1 (xa-air-h2l-fuse-uses-insts insts 0 (vec-len insts) cset acc)))
+           (insts (vec-ref blk 4))
+           (term (vec-ref blk 5))
+           ((a1 !map) (xa-air-h2l-fuse-uses-insts insts 0 (vec-len insts) cset acc)))
       (xa-air-h2l-fuse-uses blocks (fx+ b 1) nb cset
-        (if (null term) a1 (xa-air-h2l-fuse-count-ops (xa-air-term-args term) cset a1))))))
+        (if (null term) a1 (xa-air-h2l-fuse-count-ops (vec-ref term 2) cset a1))))))
 ;; Count candidate uses in the operands of instructions `i..n-1`.
-(def- xa-air-h2l-fuse-uses-insts (insts i n cset acc)
+(def- xa-air-h2l-fuse-uses-insts ((insts vec) (i i64) (n i64) cset (acc !map)) -> !map
   (if (fx>= i n)
     acc
-    (xa-air-h2l-fuse-uses-insts insts (fx+ i 1) n cset
-      (xa-air-h2l-fuse-count-ops (xa-air-inst-args (vec-ref insts i)) cset acc))))
+    (let ((as (vec-ref (vec-ref insts i) 3)))
+      (xa-air-h2l-fuse-uses-insts insts (fx+ i 1) n cset
+        (if (null as) acc (xa-air-h2l-fuse-count-ops as cset acc))))))
 ;; Count candidate `var` operands, including those inside `blk-ref` argument lists and `sw-arm` groups.
-(def- xa-air-h2l-fuse-count-ops (ops cset acc)
+(def- xa-air-h2l-fuse-count-ops (ops cset (acc !map)) -> !map
   (if (null ops)
     acc
-    (let ((o (car ops)))
+    (let* ((o (car ops)) (tag (if (pairp o) (car o) nil)))
       (cond
-        ((not (pairp o)) (xa-air-h2l-fuse-count-ops (cdr ops) cset acc))
-        ((eq (car o) 'var)
-         (let ((nm (nth 1 o)))
+        ((eq tag 'var)
+         (let ((nm (cadr o)))
            (xa-air-h2l-fuse-count-ops (cdr ops) cset
-             (if (xa-sb-has-p nm cset)
-               (xa-sb-put nm (fx+ 1 (if (xa-sb-has-p nm acc) (xa-sb-get-val nm acc) 0)) acc)
+             (if (has cset nm)
+               (let ((c0 (get acc nm))) (put acc nm (if (null c0) 1 (fx+ c0 1))))
                acc))))
-        ((eq (car o) 'blk-ref) (xa-air-h2l-fuse-count-ops (xa-append-fast (nth 2 o) (cdr ops)) cset acc))
-        ((eq (car o) 'sw-arm) (xa-air-h2l-fuse-count-ops (cons (nth 2 o) (cdr ops)) cset acc))
+        ((eq tag 'blk-ref)
+         (let ((as (car (cddr o))))
+           (xa-air-h2l-fuse-count-ops (if (null as) (cdr ops) (xa-rev-prepend as (cdr ops))) cset acc)))
+        ((eq tag 'sw-arm) (xa-air-h2l-fuse-count-ops (cons (car (cddr o)) (cdr ops)) cset acc))
         (t (xa-air-h2l-fuse-count-ops (cdr ops) cset acc))))))
 ;; Keep the candidates whose test result is used exactly once (by their own `br`).
 (def- xa-air-h2l-fuse-keep (ks cands uses acc)

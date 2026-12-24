@@ -328,17 +328,17 @@
 ;;; 2. Pillar C1c: Straight-Line Tagged-Offset Slab BCE & Intermediate `sar 3` Fold
 ;;; ============================================================================
 
-;; Build single-def instruction map `vname -> ins` over `blocks[b..nb)`.
-(def- xa-air-sbce-def-map ((blocks vec) (b i64) (nb i64) m)
+;; Build single-def instruction `!map` `vname -> ins` over `blocks[b..nb)`.
+(def- xa-air-sbce-def-map ((blocks vec) (b i64) (nb i64) (m !map)) -> !map
   (if (fx>= b nb) m
-    (let ((iv (xa-air-blk-insts (vec-ref blocks b))))
+    (let ((iv (vec-ref (vec-ref blocks b) 4)))
       (xa-air-sbce-def-map blocks (fx+ b 1) nb (xa-air-sbce-def-iv iv 0 (vec-len iv) m)))))
 
-;; Helper for `xa-air-sbce-def-map` scanning one block's instruction vector.
-(def- xa-air-sbce-def-iv ((iv vec) (i i64) (n i64) m)
+;; Helper for `xa-air-sbce-def-map` scanning one block's instruction vector into in-place `!map`.
+(def- xa-air-sbce-def-iv ((iv vec) (i i64) (n i64) (m !map)) -> !map
   (if (fx>= i n) m
-    (let* ((ins (vec-ref iv i)) (ds (xa-air-inst-dsts ins))
-           (m1 (if (and (pairp ds) (null (cdr ds))) (put m (xa-air-v-dst-name (car ds)) ins) m)))
+    (let* ((ins (vec-ref iv i)) (ds (vec-ref ins 1))
+           ((m1 !map) (if (and (pairp ds) (null (cdr ds))) (put m (car (car ds)) ins) m)))
       (xa-air-sbce-def-iv iv (fx+ i 1) n m1))))
 
 ;; Match `v` as `(l.sar x 3)` in `def-m`, returning `x` var name or nil.
@@ -388,8 +388,8 @@
 ;; True when operand list `ops` references any variable name in set `dset`.
 (def- xa-air-sbce-ops-use-set-p (ops dset) -> bool (xa-air-sbce-ops-use-set-wl ops nil dset))
 
-;; Record use of SSA var `vn` in block `b` into compact use-block map `um` (`nil | b | (b1 . b2) | 'many`).
-(def- xa-air-sbce-ub-add (um vn (b i64))
+;; Record use of SSA var `vn` in block `b` into compact use-block `!map` `um` (`nil | b | (b1 . b2) | 'many`).
+(def- xa-air-sbce-ub-add ((um !map) vn (b i64)) -> !map
   (let ((cur (get um vn)))
     (cond
       ((null cur) (put um vn b))
@@ -398,28 +398,30 @@
       ((or (fx= (car cur) b) (fx= (cdr cur) b)) um)
       (t (put um vn 'many)))))
 
-;; Scan operand list `ops` (descending into `blk-ref`/`sw-arm`) recording every var use at block `b` into `um`.
-(def- xa-air-sbce-ub-ops (ops wl (b i64) um)
+;; Scan operand list `ops` (descending into `blk-ref`/`sw-arm`) recording every var use at block `b` into `!map` `um`.
+(def- xa-air-sbce-ub-ops (ops wl (b i64) (um !map)) -> !map
   (if (null ops)
     (if (null wl) um (xa-air-sbce-ub-ops (car wl) (cdr wl) b um))
-    (let* ((o (car ops)) (tg (xa-air-v-op-tag o)))
-      (cond
-        ((eq tg 'var) (xa-air-sbce-ub-ops (cdr ops) wl b (xa-air-sbce-ub-add um (xa-air-v-op-arg1 o) b)))
-        ((eq tg 'blk-ref) (xa-air-sbce-ub-ops (nth 2 o) (if (null (cdr ops)) wl (cons (cdr ops) wl)) b um))
-        ((eq tg 'sw-arm) (xa-air-sbce-ub-ops (list (nth 2 o)) (if (null (cdr ops)) wl (cons (cdr ops) wl)) b um))
-        (t (xa-air-sbce-ub-ops (cdr ops) wl b um))))))
+    (let ((o (car ops)) (rem (cdr ops)))
+      (if (not (pairp o)) (xa-air-sbce-ub-ops rem wl b um)
+        (let ((tg (car o)))
+          (cond
+            ((eq tg 'var) (xa-air-sbce-ub-ops rem wl b (xa-air-sbce-ub-add um (cadr o) b)))
+            ((eq tg 'blk-ref) (xa-air-sbce-ub-ops (car (cddr o)) (if (null rem) wl (cons rem wl)) b um))
+            ((eq tg 'sw-arm) (xa-air-sbce-ub-ops (list (car (cddr o))) (if (null rem) wl (cons rem wl)) b um))
+            (t (xa-air-sbce-ub-ops rem wl b um))))))))
 
-;; Scan instruction vector `iv[i..n)` of block `b` into `um`.
-(def- xa-air-sbce-ub-iv ((iv vec) (i i64) (n i64) (b i64) um)
+;; Scan instruction vector `iv[i..n)` of block `b` into `!map` `um`.
+(def- xa-air-sbce-ub-iv ((iv vec) (i i64) (n i64) (b i64) (um !map)) -> !map
   (if (fx>= i n) um
-    (xa-air-sbce-ub-iv iv (fx+ i 1) n b (xa-air-sbce-ub-ops (xa-air-inst-args (vec-ref iv i)) nil b um))))
+    (xa-air-sbce-ub-iv iv (fx+ i 1) n b (xa-air-sbce-ub-ops (vec-ref (vec-ref iv i) 3) nil b um))))
 
-;; Build O(N) def -> use-block summary map over `blocks[b..nb)` (instructions + terminators).
-(def- xa-air-sbce-use-blks ((blocks vec) (b i64) (nb i64) um)
+;; Build O(N) def -> use-block summary `!map` over `blocks[b..nb)` (instructions + terminators).
+(def- xa-air-sbce-use-blks ((blocks vec) (b i64) (nb i64) (um !map)) -> !map
   (if (fx>= b nb) um
-    (let* ((blk (vec-ref blocks b)) (iv (xa-air-blk-insts blk)) (tm (xa-air-blk-term blk))
-           (u1 (xa-air-sbce-ub-iv iv 0 (vec-len iv) b um))
-           (u2 (if (null tm) u1 (xa-air-sbce-ub-ops (xa-air-term-args tm) nil b u1))))
+    (let* ((blk (vec-ref blocks b)) (iv (vec-ref blk 4)) (tm (vec-ref blk 5))
+           ((u1 !map) (xa-air-sbce-ub-iv iv 0 (vec-len iv) b um))
+           ((u2 !map) (if (null tm) u1 (xa-air-sbce-ub-ops (vec-ref tm 2) nil b u1))))
       (xa-air-sbce-use-blks blocks (fx+ b 1) nb u2))))
 
 ;; O(1) check whether use-block summary `u` stays within `{b2}` (when `allow-hot` nil) or `{b2, hot}`.
@@ -602,27 +604,29 @@
 ;;; 3. Pillar C1d: Outer-Loop Read-Only `vec-len` & `eff_lim` Hoisting + Dominated Slab Guard Folding
 ;;; ============================================================================
 
-;; Build O(V + I + P) map `vn -> (cons bid ins-or-nil)` for O(1) defining-site lookup (eliminating linear `xa-air-opt-licm-site` scans).
-(def- xa-air-sbce-site-params (ps (b i64) m)
-  (if (null ps) m (xa-air-sbce-site-params (cdr ps) b (put m (nth 0 (car ps)) (cons b nil)))))
+;; Build O(V + I + P) `!map` `vn -> (cons bid ins-or-nil)` for O(1) defining-site lookup.
+(def- xa-air-sbce-site-params (ps (b i64) (m !map)) -> !map
+  (if (null ps) m (xa-air-sbce-site-params (cdr ps) b (put m (car (car ps)) (cons b nil)))))
 
-;; Record defining `(bid . ins)` for every instruction dst in `iv[i..n)` into `site-m`.
-(def- xa-air-sbce-site-iv ((iv vec) (i i64) (n i64) (b i64) m)
+;; Record defining `(bid . ins)` for every instruction dst in `iv[i..n)` into `!map` `site-m`.
+(def- xa-air-sbce-site-iv ((iv vec) (i i64) (n i64) (b i64) (m !map)) -> !map
   (if (fx>= i n) m
-    (let* ((ins (vec-ref iv i)) (ds (xa-air-inst-dsts ins)))
+    (let* ((ins (vec-ref iv i)) (ds (vec-ref ins 1)))
       (xa-air-sbce-site-iv iv (fx+ i 1) n b
-        (if (pairp ds) (xa-air-sbce-site-dsts ds b ins m) m)))))
+        (cond ((null ds) m)
+              ((null (cdr ds)) (put m (car (car ds)) (cons b ins)))
+              (t (xa-air-sbce-site-dsts ds b ins m)))))))
 
-;; Helper recording every dst name in `ds` to `(cons b ins)` in `site-m`.
-(def- xa-air-sbce-site-dsts (ds (b i64) ins m)
-  (if (null ds) m (xa-air-sbce-site-dsts (cdr ds) b ins (put m (xa-air-v-dst-name (car ds)) (cons b ins)))))
+;; Helper recording every dst name in `ds` to `(cons b ins)` in `!map` `site-m`.
+(def- xa-air-sbce-site-dsts (ds (b i64) ins (m !map)) -> !map
+  (if (null ds) m (xa-air-sbce-site-dsts (cdr ds) b ins (put m (car (car ds)) (cons b ins)))))
 
-;; Build full function `site-m`: `vn -> (cons bid ins-or-nil)` in O(V + I + P).
-(def xa-air-sbce-site-map ((blocks vec) (b i64) (nb i64) m)
+;; Build full function `site-m`: `vn -> (cons bid ins-or-nil)` in O(V + I + P) using in-place `!map`.
+(def xa-air-sbce-site-map ((blocks vec) (b i64) (nb i64) (m !map)) -> !map
   (if (fx>= b nb) m
     (let* ((blk (vec-ref blocks b))
-           (m1 (xa-air-sbce-site-params (xa-air-blk-params blk) b m))
-           (iv (xa-air-blk-insts blk)))
+           ((m1 !map) (xa-air-sbce-site-params (vec-ref blk 3) b m))
+           (iv (vec-ref blk 4)))
       (xa-air-sbce-site-map blocks (fx+ b 1) nb (xa-air-sbce-site-iv iv 0 (vec-len iv) b m1)))))
 
 ;; Map operand `a` through `merged` duplicates and invariant header params `ps`, returning `'no` if loop-variant (O(1) via `site-m`).

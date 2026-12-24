@@ -297,132 +297,105 @@
      (let ((pr (xa-air-l-plan-call-opts hn argc args env fn-sigs in-tail want-mv (xa-air-l-pure-clo-ok-p st))))
     (if (xa-air-err-p pr)
       (xa-air-l-cont2 'err (cdr pr) kstk st)
-      (let* ((plan (cdr pr)) (tag (nth 0 plan)) (data (nth 1 plan)))
+      (let* ((plan (cdr pr)) (tag (car plan)) (data (cadr plan)))
         (cond
-          ((and (eq tag 'prim-error) (fx= argc 1) (stringp (car args))
-                (or (not (null (xa-air-l-const-trap-kind (car args))))
-                    (and (equal hn "__xa_b_error") (equal (car args) "Runtime type error\n"))))
-           (let ((tk (xa-air-l-const-trap-kind (car args))))
-             (xa-air-l-cont (list 'term) kstk
-               (xa-air-l-close-blk
-                 (xa-air-mkt1 "trap" (list 'imm-sym (if (null tk) "type" tk)) nil nil)
-                 st))))
+          ((eq tag 'call-fn) (xa-air-l-eval-args args env tag data kstk st))
           ((eq tag 'call-clo-sym) (xa-air-l-eval-args (cons hd args) env 'call-clo data kstk st))
-          ((and (eq tag 'prim-call-rt)
-                (equal (nth 0 data) "rt_b_funcall")
-                (pairp args) (symbolp (car args))
-                (not (null (car args))) (not (eq (car args) t))
-                (let* ((fnm (symbol-to-string (car args)))
-                       (sig (if (or (xa-bi-alias-p fnm) (xa-sb-has-p fnm env)) nil (xa-sb-get-val fnm fn-sigs))))
-                  (and (not (null sig)) (fx= (xa-list-len (cdr args)) (nth 0 sig)))))
-           (let* ((fnm (symbol-to-string (car args))) (sig (xa-sb-get-val fnm fn-sigs)))
-             (xa-air-l-eval-args (cdr args) env 'call-fn
-               (list fnm (nth 1 sig) (nth 2 sig) in-tail want-mv (nth 3 sig) (nth 4 sig)) kstk st)))
-          ((and (eq tag 'prim-call-rt)
-                (equal (nth 0 data) "rt_b_apply")
-                in-tail
-                (xa-air-l-apply-spread-p args env fn-sigs))
-           ;; (apply f a (list x y)) in tail position == (funcall f a x y): a guaranteed tail call
-           (xa-air-l-eval (cons (string-to-symbol "__xa_b_funcall") (xa-air-l-apply-spread-args args nil))
-             env in-tail want-mv kstk st))
-          ;; Unshadowed `(apply vec xs)` -> direct single-pass `rt_b_list_to_vec(xs)` (no closure alloc or double copy).
-          ((and (eq tag 'prim-call-rt)
-                (equal (nth 0 data) "rt_b_apply")
-                (fx= argc 2)
-                (xa-air-l-apply-vec-p "apply" args env st))
-           (xa-air-l-eval-args (cdr args) env 'prim-call-rt
-             (list "rt_b_list_to_vec" nil in-tail want-mv) kstk st))
-          ((and (eq tag 'prim-call-rt)
-                (equal hn "apply")
-                in-tail
-                (pairp args) (pairp (cdr args)) (xa-air-proper-list-p args)
-                (fx<= (xa-list-len args) 7)
-                (fx= (xa-air-l-st-adepth st) 0) (null (xa-air-l-st-cstack st))
-                (or (xa-air-l-pure-clo-ok-p st)
-                    (not (null (nth 1 data)))
-                    (xa-air-l-direct-callee-sym-p (car args) env fn-sigs))
-                (let ((tg (xa-air-l-tail-retguard-kind st))) (or (null tg) (stringp tg))))
-           ;; tail (apply f p... L) with a runtime list: dispatch on the list shape (0..6 total args ->
-           ;; tail call with spread args); anything else takes the ordinary apply (identical errors)
-           (xa-air-l-eval (xa-air-l-apply-dispatch args env fn-sigs) env in-tail want-mv kstk st))
-          ((and (eq tag 'prim-call-rt)
-                (equal (nth 0 data) "rt_b_f64")
-                (fx= argc 1))
-           (let ((a0 (car args)))
+          ((eq tag 'prim-error)
+           (if (and (fx= argc 1) (stringp (car args))
+                    (or (not (null (xa-air-l-const-trap-kind (car args))))
+                        (and (equal hn "__xa_b_error") (equal (car args) "Runtime type error\n"))))
+             (let ((tk (xa-air-l-const-trap-kind (car args))))
+               (xa-air-l-cont (list 'term) kstk
+                 (xa-air-l-close-blk (xa-air-mkt1 "trap" (list 'imm-sym (if (null tk) "type" tk)) nil nil) st)))
+             (xa-air-l-eval-args args env tag data kstk st)))
+          ((eq tag 'prim-h)
+           (let ((op0 (car data)))
              (cond
-               ((or (f64p a0) (and (numberp a0) (xa-air-l-fixnum-fits a0)))
-                (let ((r (xa-air-l-emit-f64 (if (f64p a0) a0 (f64 a0)) st)))
+               ((and (fx= argc 2) (or (equal op0 "h.fx.shl") (equal op0 "h.fx.shr"))
+                     (numberp (cadr args)) (not (f64p (cadr args))) (not (equal (cadr args) (mod (cadr args) 64))))
+                (xa-air-l-eval-args (list (car args) (mod (cadr args) 64)) env tag data kstk st))
+               ((and (fx= argc 3) (equal op0 "h.map.put") (xa-air-l-fbip-var-p 1 (car args) env st))
+                (xa-air-l-eval-args args env 'prim-call-rt (list "rt_fbip_map_put" nil in-tail want-mv) kstk st))
+               ((and (fx= argc 1) (equal op0 "h.vec.len") (numberp (xa-air-l-known-raw-struct-nf 104 (car args) env st)))
+                (let ((r (xa-air-l-emit-int (xa-air-l-known-raw-struct-nf 104 (car args) env st) st)))
                   (xa-air-l-ret2 'ok (car r) in-tail want-mv kstk (cdr r))))
-               ((and (symbolp a0)
-                     (let* ((vh (xa-sb-get-val (symbol-to-string a0) env))
-                            (km (xa-air-l-nth-or-nil (xa-air-l-st-fbip st) 2))
-                            (hit (if (and (stringp vh) (not (null km))) (xa-sb-get-val vh km) nil)))
-                       (and (pairp hit) (eq (car hit) 'num))))
-                (xa-air-l-eval-args args env 'prim-call-rt (list "rt_b_f64_i64" nil in-tail want-mv) kstk st))
-               (t (xa-air-l-eval-args args env tag data kstk st)))))
-          ;; Legacy contract: a literal shift count is reduced mod 64 at compile time (bignum literals included).
-          ((and (eq tag 'prim-h)
-                (or (equal (nth 0 data) "h.fx.shl") (equal (nth 0 data) "h.fx.shr"))
-                (fx= argc 2)
-                (numberp (nth 1 args))
-                (not (f64p (nth 1 args)))
-                (not (equal (nth 1 args) (mod (nth 1 args) 64))))
-           (xa-air-l-eval-args (list (car args) (mod (nth 1 args) 64)) env tag data kstk st))
-          ((and (eq tag 'prim-call-rt)
-                (equal (nth 0 data) "rt_b_reverse")
-                (fx= argc 1)
-                (xa-air-l-fbip-var-p 0 (car args) env st))
-           (xa-air-l-eval-args args env 'prim-call-rt (list "rt_fbip_reverse" nil in-tail want-mv) kstk st))
-          ((and (eq tag 'prim-h)
-                (equal (nth 0 data) "h.map.put")
-                (fx= argc 3)
-                (xa-air-l-fbip-var-p 1 (car args) env st))
-           (xa-air-l-eval-args args env 'prim-call-rt (list "rt_fbip_map_put" nil in-tail want-mv) kstk st))
-          ;; Closed-world proven plain subtag-104 vector/tuple parameter: constant len and unchecked const-index load.
-          ((and (fx= argc 1)
-                (or (and (eq tag 'prim-h) (equal (nth 0 data) "h.vec.len"))
-                    (and (eq tag 'prim-call-rt) (equal (nth 0 data) "rt_b_len")))
-                (numberp (xa-air-l-known-raw-struct-nf 104 (car args) env st)))
-           (let ((r (xa-air-l-emit-int (xa-air-l-known-raw-struct-nf 104 (car args) env st) st)))
-             (xa-air-l-ret2 'ok (car r) in-tail want-mv kstk (cdr r))))
-          ((and (fx= argc 2)
-                (or (and (eq tag 'prim-h) (equal (nth 0 data) "h.vec.ref"))
-                    (and (eq tag 'prim-call-rt) (equal (nth 0 data) "rt_b_at")))
-                (numberp (nth 1 args)) (not (f64p (nth 1 args)))
-                (let ((kn (xa-air-l-known-raw-struct-nf 104 (car args) env st))
-                      (idx (nth 1 args))
-                      (is-at (eq tag 'prim-call-rt)))
-                  (and (numberp kn)
-                       (or (and (>= idx 0) (< idx kn)) (and is-at (< idx 0) (>= (+ kn idx) 0))))))
-           (let* ((kn (xa-air-l-known-raw-struct-nf 104 (car args) env st))
-                  (idx (nth 1 args))
-                  (slot (if (< idx 0) (fx+ kn idx) idx))
-                  (vn (xa-sb-get-val (symbol-to-string (car args)) env))
-                  (r (xa-air-l-e3 "tv" "val" "l.load" (list 'imm-type "val") (list 'var vn) (list 'imm-i (fx+ 11 (fx* 8 slot))) st)))
-             (xa-air-l-ret2 'ok (car r) in-tail want-mv kstk (cdr r))))
-          ;; `!T` linear send: a uniquely owned packed i64/f64 vector message marks the call as an ownership move
-          ((and (eq tag 'prim-call-rt)
-                (equal (nth 0 data) "rt_b_send")
-                (fx= argc 2)
-                (not (null (xa-air-l-send-move-kind (nth 1 args) env st))))
-           (xa-air-l-eval-args args env 'prim-call-rt
-             (list "rt_b_send" (nth 1 data) in-tail want-mv
-               (list (list "send-move" (xa-air-l-send-move-kind (nth 1 args) env st))))
-             kstk st))
-          ;; `!T` uniqueness: compute `xa-air-l-fbip-upd-lbl` once; an update of a uniquely owned container writes in place
-          (t
-           (let ((flbl (if (and (or (eq tag 'prim-h) (eq tag 'prim-call-rt))
-                                (or (fx= argc 3) (string-eq-at (xa-bi-name hn) 0 "strbuf-")
-                                    (>= (xa-air-l-ro-upd-idx (xa-bi-name hn) argc) 0)
-                                    (and (fx= argc 4) (equal (xa-bi-name hn) "u8-vec-fill"))
-                                    (and (fx= argc 5) (equal (xa-bi-name hn) "u8-vec-copy-str-2d"))))
-                         (xa-air-l-fbip-upd-lbl hn args env st)
-                         nil)))
-             (if (not (null flbl))
-               (xa-air-l-eval-args args env 'prim-call-rt
-                 (list flbl (if (eq tag 'prim-call-rt) (nth 1 data) nil) in-tail want-mv)
-                 kstk st)
-               (xa-air-l-eval-args args env tag data kstk st)))))))))))
+               ((and (fx= argc 2) (equal op0 "h.vec.ref") (numberp (cadr args)) (not (f64p (cadr args)))
+                     (let ((kn (xa-air-l-known-raw-struct-nf 104 (car args) env st)) (idx (cadr args)))
+                       (and (numberp kn) (>= idx 0) (< idx kn))))
+                (let* ((vn (xa-sb-get-val (symbol-to-string (car args)) env))
+                       (r (xa-air-l-e3 "tv" "val" "l.load" (list 'imm-type "val") (list 'var vn) (list 'imm-i (fx+ 11 (fx* 8 (cadr args)))) st)))
+                  (xa-air-l-ret2 'ok (car r) in-tail want-mv kstk (cdr r))))
+               (t
+                (let* ((bn (xa-bi-name hn))
+                       (flbl (if (or (fx= argc 3) (string-eq-at bn 0 "strbuf-") (>= (xa-air-l-ro-upd-idx bn argc) 0)
+                                     (and (fx= argc 4) (equal bn "u8-vec-fill"))
+                                     (and (fx= argc 5) (equal bn "u8-vec-copy-str-2d")))
+                               (xa-air-l-fbip-upd-lbl hn args env st) nil)))
+                  (if (not (null flbl))
+                    (xa-air-l-eval-args args env 'prim-call-rt (list flbl nil in-tail want-mv) kstk st)
+                    (xa-air-l-eval-args args env tag data kstk st)))))))
+          ((eq tag 'prim-call-rt)
+           (let ((rt0 (car data)))
+             (cond
+               ((and (equal rt0 "rt_b_funcall") (pairp args) (symbolp (car args))
+                     (not (null (car args))) (not (eq (car args) t))
+                     (let* ((fnm (symbol-to-string (car args)))
+                            (sig (if (or (xa-bi-alias-p fnm) (xa-sb-has-p fnm env)) nil (xa-sb-get-val fnm fn-sigs))))
+                       (and (not (null sig)) (fx= (xa-list-len (cdr args)) (nth 0 sig)))))
+                (let* ((fnm (symbol-to-string (car args))) (sig (xa-sb-get-val fnm fn-sigs)))
+                  (xa-air-l-eval-args (cdr args) env 'call-fn
+                    (list fnm (nth 1 sig) (nth 2 sig) in-tail want-mv (nth 3 sig) (nth 4 sig)) kstk st)))
+               ((and (equal rt0 "rt_b_apply") in-tail (xa-air-l-apply-spread-p args env fn-sigs))
+                (xa-air-l-eval (cons (string-to-symbol "__xa_b_funcall") (xa-air-l-apply-spread-args args nil))
+                  env in-tail want-mv kstk st))
+               ((and (equal rt0 "rt_b_apply") (fx= argc 2) (xa-air-l-apply-vec-p "apply" args env st))
+                (xa-air-l-eval-args (cdr args) env 'prim-call-rt (list "rt_b_list_to_vec" nil in-tail want-mv) kstk st))
+               ((and (equal hn "apply") in-tail (pairp args) (pairp (cdr args)) (xa-air-proper-list-p args)
+                     (fx<= (xa-list-len args) 7) (fx= (xa-air-l-st-adepth st) 0) (null (xa-air-l-st-cstack st))
+                     (or (xa-air-l-pure-clo-ok-p st) (not (null (cadr data))) (xa-air-l-direct-callee-sym-p (car args) env fn-sigs))
+                     (let ((tg (xa-air-l-tail-retguard-kind st))) (or (null tg) (stringp tg))))
+                (xa-air-l-eval (xa-air-l-apply-dispatch args env fn-sigs) env in-tail want-mv kstk st))
+               ((and (equal rt0 "rt_b_f64") (fx= argc 1))
+                (let ((a0 (car args)))
+                  (cond
+                    ((or (f64p a0) (and (numberp a0) (xa-air-l-fixnum-fits a0)))
+                     (let ((r (xa-air-l-emit-f64 (if (f64p a0) a0 (f64 a0)) st)))
+                       (xa-air-l-ret2 'ok (car r) in-tail want-mv kstk (cdr r))))
+                    ((and (symbolp a0)
+                          (let* ((vh (xa-sb-get-val (symbol-to-string a0) env))
+                                 (km (xa-air-l-nth-or-nil (xa-air-l-st-fbip st) 2))
+                                 (hit (if (and (stringp vh) (not (null km))) (xa-sb-get-val vh km) nil)))
+                            (and (pairp hit) (eq (car hit) 'num))))
+                     (xa-air-l-eval-args args env 'prim-call-rt (list "rt_b_f64_i64" nil in-tail want-mv) kstk st))
+                    (t (xa-air-l-eval-args args env tag data kstk st)))))
+               ((and (equal rt0 "rt_b_reverse") (fx= argc 1) (xa-air-l-fbip-var-p 0 (car args) env st))
+                (xa-air-l-eval-args args env 'prim-call-rt (list "rt_fbip_reverse" nil in-tail want-mv) kstk st))
+               ((and (fx= argc 1) (equal rt0 "rt_b_len") (numberp (xa-air-l-known-raw-struct-nf 104 (car args) env st)))
+                (let ((r (xa-air-l-emit-int (xa-air-l-known-raw-struct-nf 104 (car args) env st) st)))
+                  (xa-air-l-ret2 'ok (car r) in-tail want-mv kstk (cdr r))))
+               ((and (fx= argc 2) (equal rt0 "rt_b_at") (numberp (cadr args)) (not (f64p (cadr args)))
+                     (let ((kn (xa-air-l-known-raw-struct-nf 104 (car args) env st)) (idx (cadr args)))
+                       (and (numberp kn) (or (and (>= idx 0) (< idx kn)) (and (< idx 0) (>= (+ kn idx) 0))))))
+                (let* ((kn (xa-air-l-known-raw-struct-nf 104 (car args) env st)) (idx (cadr args))
+                       (slot (if (< idx 0) (fx+ kn idx) idx))
+                       (vn (xa-sb-get-val (symbol-to-string (car args)) env))
+                       (r (xa-air-l-e3 "tv" "val" "l.load" (list 'imm-type "val") (list 'var vn) (list 'imm-i (fx+ 11 (fx* 8 slot))) st)))
+                  (xa-air-l-ret2 'ok (car r) in-tail want-mv kstk (cdr r))))
+               ((and (equal rt0 "rt_b_send") (fx= argc 2) (not (null (xa-air-l-send-move-kind (cadr args) env st))))
+                (xa-air-l-eval-args args env 'prim-call-rt
+                  (list "rt_b_send" (cadr data) in-tail want-mv (list (list "send-move" (xa-air-l-send-move-kind (cadr args) env st))))
+                  kstk st))
+               (t
+                (let* ((bn (xa-bi-name hn))
+                       (flbl (if (or (fx= argc 3) (string-eq-at bn 0 "strbuf-") (>= (xa-air-l-ro-upd-idx bn argc) 0)
+                                     (and (fx= argc 4) (equal bn "u8-vec-fill"))
+                                     (and (fx= argc 5) (equal bn "u8-vec-copy-str-2d")))
+                               (xa-air-l-fbip-upd-lbl hn args env st) nil)))
+                  (if (not (null flbl))
+                    (xa-air-l-eval-args args env 'prim-call-rt (list flbl (cadr data) in-tail want-mv) kstk st)
+                    (xa-air-l-eval-args args env tag data kstk st)))))))
+          (t (xa-air-l-eval-args args env tag data kstk st)))))))))
 
 ;; Packed vector kind ("i64-vec" or "f64-vec") of a uniquely owned `send` message, else nil. Only stock-inert
 ;; metadata: the `send-move` attr it yields is read solely by the opt-in ACR pass (`rt_acr_send_move`).
@@ -442,9 +415,15 @@
           (let ((vh (xa-sb-get-val (symbol-to-string arg-expr) env)))
             (and (stringp vh) (xa-sb-has-p vh fm))))))))
 
-;; Element `i` of a list, or nil past its end.
-(def xa-air-l-nth-or-nil (xs i)
-  (cond ((not (pairp xs)) nil) ((fx<= i 0) (car xs)) (t (xa-air-l-nth-or-nil (cdr xs) (fx- i 1)))))
+;; Element `i` of a list, or nil past its end (inline fast paths for `i <= 3`).
+(def xa-air-l-nth-or-nil (xs (i i64))
+  (cond
+    ((not (pairp xs)) nil)
+    ((fx<= i 0) (car xs))
+    ((fx= i 1) (let ((t1 (cdr xs))) (if (pairp t1) (car t1) nil)))
+    ((fx= i 2) (let ((t1 (cdr xs))) (if (pairp t1) (let ((t2 (cdr t1))) (if (pairp t2) (car t2) nil)) nil)))
+    ((fx= i 3) (let ((t1 (cdr xs))) (if (pairp t1) (let ((t2 (cdr t1))) (if (pairp t2) (let ((t3 (cdr t2))) (if (pairp t3) (car t3) nil)) nil)) nil)))
+    (t (xa-air-l-nth-or-nil (cdr xs) (fx- i 1)))))
 
 ;; The function's FBIP slot `(rlin-map mlin-map known-struct-map uniq-map uniq-pending uret-tbl [vlin-map])` with
 ;; element `i` replaced (keeps the 6-element list when `vlin-map` is absent).
@@ -1744,7 +1723,7 @@
 ;;; ============================================================================
 
 ;; Drain multi-destination instruction `dsts` into `!map` `valtbl` and `valord-rev`, then resume `xa-air-l-build-blks-u`.
-(def- xa-air-l-build-blks-md (raw-blks (blk-id i64) lh-tgt blk-acc (cur-b i64) insts (i i64) (ni i64) dsts iop ifacts (valtbl !map) valord-rev (vid i64) (blkidx !map))
+(def- xa-air-l-build-blks-md (raw-blks (blk-id i64) lh-tgt blk-acc (cur-b i64) (insts vec) (i i64) (ni i64) dsts iop ifacts (valtbl !map) valord-rev (vid i64) (blkidx !map))
   (if (pairp dsts)
     (let ((d (car dsts)))
       (xa-air-l-build-blks-md raw-blks blk-id lh-tgt blk-acc cur-b insts i ni (cdr dsts) iop ifacts
@@ -1753,7 +1732,7 @@
     (xa-air-l-build-blks-u raw-blks blk-id lh-tgt blk-acc cur-b insts i ni valtbl valord-rev vid blkidx)))
 
 ;; Drain block parameters `bparams` into `!map` `valtbl` and `valord-rev`, then resume `xa-air-l-build-blks-u`.
-(def- xa-air-l-build-blks-bp (raw-blks (blk-id i64) lh-tgt blk-acc bparams (cur-b i64) insts (ni i64) (valtbl !map) valord-rev (vid i64) (blkidx !map))
+(def- xa-air-l-build-blks-bp (raw-blks (blk-id i64) lh-tgt blk-acc bparams (cur-b i64) (insts vec) (ni i64) (valtbl !map) valord-rev (vid i64) (blkidx !map))
   (if (pairp bparams)
     (let ((p (car bparams)))
       (xa-air-l-build-blks-bp raw-blks blk-id lh-tgt blk-acc (cdr bparams) cur-b insts ni
@@ -1763,7 +1742,7 @@
 
 ;; Unified in-place `!map` builder for `xa-air-l-build-blks-loop`: 12-arg hot per-instruction loop (`(fx< i ni)` first)
 ;; with `bparams` and rare multi-dst split to sibling tail-recursive helpers to cut stack spills and branches.
-(def- xa-air-l-build-blks-u (raw-blks (blk-id i64) lh-tgt blk-acc (cur-b i64) insts (i i64) (ni i64) (valtbl !map) valord-rev (vid i64) (blkidx !map))
+(def- xa-air-l-build-blks-u (raw-blks (blk-id i64) lh-tgt blk-acc (cur-b i64) (insts vec) (i i64) (ni i64) (valtbl !map) valord-rev (vid i64) (blkidx !map))
   (cond
     ((fx< i ni)
      (let* ((ins (vec-ref insts i)) (ds (vec-ref ins 1)))
@@ -1793,7 +1772,7 @@
 ;; Finalize raw lowered blocks into indexed AIR block records, attaching `loop-header` where needed and
 ;; building `valtbl`, `valord`, and `blkidx`.
 (def xa-air-l-build-blks-loop (raw-blks blk-id loophdr self-tgt blk-acc valtbl valord-rev vid blkidx)
-  (xa-air-l-build-blks-u raw-blks blk-id (if loophdr self-tgt nil) blk-acc blk-id nil 0 0
+  (xa-air-l-build-blks-u raw-blks blk-id (if loophdr self-tgt nil) blk-acc blk-id (vec) 0 0
     (if (fx= (map-len valtbl) 0) (map) (xa-air-copy-to-umap (map-keys valtbl) valtbl (map))) valord-rev vid
     (if (fx= (map-len blkidx) 0) (map) (xa-air-copy-to-umap (map-keys blkidx) blkidx (map)))))
 
@@ -1993,7 +1972,7 @@
          (if (eq (car vres) 'err)
            (cons (xa-air-err (nth 1 vres)) st2)
            (let* ((raw-blks (xa-air-l-s1-mark-hdr (reverse (xa-air-l-st-fblks st2)) (xa-air-l-st-self1 st2)))
-                  (bi (xa-air-l-build-blks-u raw-blks 0 (if (xa-air-l-st-loophdr st2) self-tgt nil) nil 0 nil 0 0 (map) nil 0 (map)))
+                  (bi (xa-air-l-build-blks-u raw-blks 0 (if (xa-air-l-st-loophdr st2) self-tgt nil) nil 0 (vec) 0 0 (map) nil 0 (map)))
                   (rets (if (and (not (null rcc)) (equal (cdr rcc) "f64"))
                           (list "f64")
                           (xa-air-l-n-vals (xa-air-l-retcnt-capacity retcnt) nil)))
@@ -2281,27 +2260,32 @@
               (rtrap (if (not (fx= (fxand tot 32) 0)) 512 0)))
          (cons (fxor (fxor acc-eff tot) rtrap) callees))))))
 
-;; Scan a block's instruction vector to aggregate local effects and intra-module call targets.
-(def- xa-air-l-scan-insts-eff (insts i n fn-name fn-map priv-p eff callees)
+;; Scan a block's instruction vector to aggregate local effects and intra-module call targets (fast path for pure/non-call ops).
+(def- xa-air-l-scan-insts-eff ((insts vec) (i i64) (n i64) fn-name fn-map priv-p (eff i64) callees)
   (if (fx>= i n)
     (cons eff callees)
-    (let* ((ins (vec-ref insts i))
-           (r (xa-air-l-op-local-eff (xa-air-inst-op ins) (xa-air-inst-args ins)
-                (xa-air-inst-attrs ins) fn-name fn-map priv-p eff callees)))
-      (xa-air-l-scan-insts-eff insts (fx+ i 1) n fn-name fn-map priv-p (car r) (cdr r)))))
+    (let* ((ins (vec-ref insts i)) (op (vec-ref ins 2)) (attrs (vec-ref ins 6)))
+      (if (and (null attrs) (stringp op) (fx> (len op) 0)
+               (let ((c0 (byte op 0))) (and (not (fx= c0 99)) (not (equal op "h.mv.call")))))
+        (let* ((op-eff (xa-air-v-op-eff (xa-air-op-info op)))
+               (e1 (fxor eff op-eff))
+               (e2 (if (fx= (fxand op-eff 32) 0) e1 (fxor e1 512))))
+          (xa-air-l-scan-insts-eff insts (fx+ i 1) n fn-name fn-map priv-p e2 callees))
+        (let ((r (xa-air-l-op-local-eff op (vec-ref ins 3) attrs fn-name fn-map priv-p eff callees)))
+          (xa-air-l-scan-insts-eff insts (fx+ i 1) n fn-name fn-map priv-p (car r) (cdr r)))))))
 
 ;; Scan all blocks and terminators of a function to collect its local effect bitmask and intra-module callee list.
-(def- xa-air-l-scan-blks-eff (blocks b nb fn-name fn-map priv-p eff callees)
+(def- xa-air-l-scan-blks-eff ((blocks vec) (b i64) (nb i64) fn-name fn-map priv-p (eff i64) callees)
   (if (fx>= b nb)
     (cons eff callees)
     (let* ((blk (vec-ref blocks b))
-           (insts (xa-air-blk-insts blk))
+           (insts (vec-ref blk 4))
            (r1 (xa-air-l-scan-insts-eff insts 0 (vec-len insts) fn-name fn-map priv-p eff callees))
-           (term (xa-air-blk-term blk))
+           (term (vec-ref blk 5))
            (r2 (if (null term)
                  r1
-                 (xa-air-l-op-local-eff (xa-air-term-op term) (xa-air-term-args term)
-                   (xa-air-term-attrs term) fn-name fn-map priv-p (car r1) (cdr r1)))))
+                 (xa-air-l-op-local-eff (vec-ref term 1) (vec-ref term 2) (vec-ref term 4)
+                   fn-name fn-map priv-p (car r1) (cdr r1)))))
       (xa-air-l-scan-blks-eff blocks (fx+ b 1) nb fn-name fn-map priv-p (car r2) (cdr r2)))))
 
 ;; Extract successor block indices referenced by `blk-ref` and `sw-arm` operands of a block terminator.
@@ -2311,39 +2295,51 @@
     (let* ((a (car args)) (tag (xa-air-v-op-tag a)))
       (cond
         ((eq tag 'blk-ref)
-         (let ((b (xa-sb-get-val (xa-air-v-op-arg1 a) blkidx)))
+         (let ((b (get blkidx (cadr a))))
            (xa-air-l-term-succs (cdr args) blkidx (if (null b) acc (cons b acc)))))
         ((eq tag 'sw-arm)
-         (let ((bref (xa-air-v-op-arg2 a)))
-           (if (eq (xa-air-v-op-tag bref) 'blk-ref)
-             (let ((b (xa-sb-get-val (xa-air-v-op-arg1 bref) blkidx)))
+         (let ((bref (car (cddr a))))
+           (if (and (pairp bref) (eq (car bref) 'blk-ref))
+             (let ((b (get blkidx (cadr bref))))
                (xa-air-l-term-succs (cdr args) blkidx (if (null b) acc (cons b acc))))
              (xa-air-l-term-succs (cdr args) blkidx acc))))
         (t (xa-air-l-term-succs (cdr args) blkidx acc))))))
 
 ;; Extract exceptional CFG successors from `h.catch.enter` instructions in a block.
-;; It is the only instruction that carries the catch-entry flag used by the opcode table.
-(def- xa-air-l-catch-succs (insts i n blkidx acc)
+(def- xa-air-l-catch-succs ((insts vec) (i i64) (n i64) blkidx acc)
   (if (fx>= i n)
     acc
-    (let* ((inst (vec-ref insts i)) (op (xa-air-inst-op inst)))
-      (if (equal (if (stringp op) op (str op)) "h.catch.enter")
-        (let* ((args (xa-air-inst-args inst))
+    (let* ((inst (vec-ref insts i)) (op (vec-ref inst 2)))
+      (if (if (stringp op) (and (fx= (len op) 13) (fx= (byte op 0) 104) (equal op "h.catch.enter")) (equal (str op) "h.catch.enter"))
+        (let* ((args (vec-ref inst 3))
                (a0 (if (pairp args) (car args) nil))
-               (b (if (and (not (null a0)) (eq (xa-air-v-op-tag a0) 'blk-ref))
-                    (xa-sb-get-val (xa-air-v-op-arg1 a0) blkidx)
-                    nil)))
+               (b (if (and (pairp a0) (eq (car a0) 'blk-ref)) (get blkidx (cadr a0)) nil)))
           (xa-air-l-catch-succs insts (fx+ i 1) n blkidx (if (null b) acc (cons b acc))))
         (xa-air-l-catch-succs insts (fx+ i 1) n blkidx acc)))))
 
 ;; Collect all CFG successor block indices of a block from both `h.catch.enter` handlers and its terminator.
 (def- xa-air-l-blk-succs (blk blkidx)
-  (let* ((insts (xa-air-blk-insts blk))
-         (term (xa-air-blk-term blk))
+  (let* ((insts (vec-ref blk 4))
+         (term (vec-ref blk 5))
          (acc0 (xa-air-l-catch-succs insts 0 (vec-len insts) blkidx nil)))
-    (if (null term) acc0 (xa-air-l-term-succs (xa-air-term-args term) blkidx acc0))))
+    (if (null term) acc0 (xa-air-l-term-succs (vec-ref term 2) blkidx acc0))))
 
-;; Iterative DFS over a function's CFG detecting any cycle/back-edge (which implies potential divergence).
+;; Dense `!i64-vec` 3-color (`0=new, 1=on-stk, 2=done`) iterative DFS detecting any reachable back-edge.
+(def- xa-air-l-has-back-edge-dfs-v (stk (col !i64-vec) (blocks vec) blkidx) -> bool
+  (if (null stk)
+    nil
+    (let* ((top (car stk)) (b (car top)) (rem (cdr top)))
+      (if (null rem)
+        (xa-air-l-has-back-edge-dfs-v (cdr stk) (i64-vec-set col b 2) blocks blkidx)
+        (let* ((s (car rem)) (c (i64-vec-ref col s)) (nstk (cons (cons b (cdr rem)) (cdr stk))))
+          (cond
+            ((fx= c 1) t)
+            ((fx= c 0)
+             (xa-air-l-has-back-edge-dfs-v (cons (cons s (xa-air-l-blk-succs (vec-ref blocks s) blkidx)) nstk)
+               (i64-vec-set col s 1) blocks blkidx))
+            (t (xa-air-l-has-back-edge-dfs-v nstk col blocks blkidx))))))))
+
+;; Sparse HAMT fallback DFS detecting any reachable back-edge above the dense allocation cap.
 (def- xa-air-l-has-back-edge-dfs (stk vis on-stk blocks blkidx)
   (if (null stk)
     nil
@@ -2352,28 +2348,22 @@
         (xa-air-l-has-back-edge-dfs (cdr stk) vis (del on-stk b) blocks blkidx)
         (let* ((s (car rem)) (nstk (cons (cons b (cdr rem)) (cdr stk))))
           (cond
-            ((xa-sb-has-p s on-stk) t)
-            ((null (xa-sb-has-p s vis))
-             (xa-air-l-has-back-edge-dfs
-               (cons (cons s (xa-air-l-blk-succs (vec-ref blocks s) blkidx)) nstk)
-               (xa-sb-put s t vis)
-               (xa-sb-put s t on-stk)
-               blocks blkidx))
+            ((has on-stk s) t)
+            ((not (has vis s))
+             (xa-air-l-has-back-edge-dfs (cons (cons s (xa-air-l-blk-succs (vec-ref blocks s) blkidx)) nstk)
+               (put vis s t) (put on-stk s t) blocks blkidx))
             (t (xa-air-l-has-back-edge-dfs nstk vis on-stk blocks blkidx))))))))
 
 ;; Test whether a function's CFG reachable from block 0 contains a loop back-edge.
-(def- xa-air-l-has-back-edge-fast-p (blocks blkidx)
+(def- xa-air-l-has-back-edge-fast-p ((blocks vec) blkidx) -> bool
   (let ((s0 (xa-air-l-blk-succs (vec-ref blocks 0) blkidx)))
-    (if (null s0)
-      nil
-      (xa-air-l-has-back-edge-dfs
-        (list (cons 0 s0))
-        (xa-sb-put 0 t (map))
-        (xa-sb-put 0 t (map))
-        blocks blkidx))))
+    (cond
+      ((null s0) nil)
+      ((and (not (xa-stage0-p)) (xa-dense-alloc-ok-p (vec-len blocks)))
+       (xa-air-l-has-back-edge-dfs-v (list (cons 0 s0)) (i64-vec-set (i64-vec-make (vec-len blocks) 0) 0 1) blocks blkidx))
+      (t (xa-air-l-has-back-edge-dfs (list (cons 0 s0)) (put (map) 0 t) (put (map) 0 t) blocks blkidx)))))
 
-;; Compute `(fn-name local-eff callees)` for one AIR function, adding divergence bit 64 when its CFG has
-;; a back-edge.
+;; Compute `(fn-name local-eff callees)` for one AIR function, adding divergence bit 64 when its CFG has a back-edge.
 (def- xa-air-l-fn-local-info (fn fn-map priv-p)
   (let* ((fname (xa-air-fn-name fn))
          (blocks (xa-air-fn-blocks fn))
@@ -2388,11 +2378,17 @@
              (t 0))))
     (list fname (fxor leff0 loop-div) (cdr r))))
 
+;; Linear `!map` worker for `xa-air-l-build-fn-map`.
+(def- xa-air-l-build-fn-map-u (fns (m !map)) -> !map
+  (if (null fns) m (let ((fn (car fns))) (xa-air-l-build-fn-map-u (cdr fns) (put m (xa-air-fn-name fn) fn)))))
+
 ;; Index all AIR functions in a module by name for intra-module call lookup during effect analysis.
 (def xa-air-l-build-fn-map (fns m)
-  (if (null fns)
-    m
-    (let ((fn (car fns))) (xa-air-l-build-fn-map (cdr fns) (xa-sb-put (xa-air-fn-name fn) fn m)))))
+  (cond
+    ((and (mapp m) (fx= (map-len m) 0)) (xa-air-l-build-fn-map-u fns (map)))
+    ((null fns) m)
+    (t
+     (let ((fn (car fns))) (xa-air-l-build-fn-map (cdr fns) (xa-sb-put (xa-air-fn-name fn) fn m))))))
 
 ;; Compute local effect masks and callee lists for every function in the module.
 (def- xa-air-l-collect-local-infos (fns fn-map priv-p info-acc)
@@ -2401,119 +2397,84 @@
     (xa-air-l-collect-local-infos (cdr fns) fn-map priv-p
       (cons (xa-air-l-fn-local-info (car fns) fn-map priv-p) info-acc))))
 
-;; Split per-function local info records into separate `name -> local-eff` and call-graph adjacency maps.
-(def- xa-air-l-build-leff-adj (infos leff-m adj-m)
+;; Split per-function local info records into linear `!map` `leff-m` and `adj-m`.
+(def- xa-air-l-build-leff-adj (infos (leff-m !map) (adj-m !map))
   (if (null infos)
     (cons leff-m adj-m)
     (let ((info (car infos)))
-      (xa-air-l-build-leff-adj (cdr infos)
-        (xa-sb-put (nth 0 info) (nth 1 info) leff-m)
-        (xa-sb-put (nth 0 info) (nth 2 info) adj-m)))))
+      (xa-air-l-build-leff-adj (cdr infos) (put leff-m (nth 0 info) (nth 1 info)) (put adj-m (nth 0 info) (nth 2 info))))))
 
 ;; Linear membership test for a string in a callee list (used to detect direct self-recursion cycles).
 (def- xa-air-l-has-str-p ((xs xa-air-l-str-list) (target str)) -> bool
   (cond ((null xs) nil) ((equal (car xs) target) t) (t (xa-air-l-has-str-p (cdr xs) target))))
 
-;; Pop nodes off Tarjan's SCC stack down to the component root and remove them from the on-stack set.
-(def- xa-air-l-tarjan-pop-scc ((scc-stk xa-air-l-str-list) (on-scc xa-air-l-str-set) (root str) (scc-acc xa-air-l-str-list)) -> list
-  (if (null scc-stk)
-    (list scc-acc nil on-scc)
-    (let* ((x (car scc-stk)) (rem-stk (cdr scc-stk)) (on1 (del on-scc x)) (acc1 (cons x scc-acc)))
-      (if (equal x root) (list acc1 rem-stk on1) (xa-air-l-tarjan-pop-scc rem-stk on1 root acc1)))))
-
-;; Bitwise-OR the already-solved effect summaries of all outgoing callees from a node in an SCC.
-(def- xa-air-l-scc-callees-eff ((callees xa-air-l-str-list) (eff-m xa-air-l-eff-map) (acc i64)) -> i64
-  (if (null callees)
-    acc
-    (let ((e (xa-sb-get-val (car callees) eff-m)))
-      (xa-air-l-scc-callees-eff (cdr callees) eff-m (if (null e) acc (fxor acc e))))))
-
-;; Compute the combined effect bitmask for an entire strongly connected component from its local effects
-;; and outgoing callee summaries.
-(def- xa-air-l-scc-compute-eff (nodes leff-m adj-m eff-m acc)
-  (if (null nodes)
-    acc
-    (let* ((u (car nodes))
-           (le (xa-sb-get-val u leff-m))
-           (ah (xa-sb-get u adj-m))
-           (acc1 (if (null le) acc (fxor acc le)))
-           (acc2 (if (null ah) acc1 (xa-air-l-scc-callees-eff (cdr ah) eff-m acc1))))
-      (xa-air-l-scc-compute-eff (cdr nodes) leff-m adj-m eff-m acc2))))
-
-;; Record the solved SCC effect summary for every function belonging to the component.
+;; Record the solved SCC effect summary for every function belonging to the component (public persistent twin).
 (def xa-air-l-scc-store-eff (nodes scc-eff eff-m)
-  (if (null nodes)
-    eff-m
-    (xa-air-l-scc-store-eff (cdr nodes) scc-eff (xa-sb-put (car nodes) scc-eff eff-m))))
+  (if (null nodes) eff-m (xa-air-l-scc-store-eff (cdr nodes) scc-eff (xa-sb-put (car nodes) scc-eff eff-m))))
 
-;; Iterative Tarjan's SCC traversal over the call graph, solving effect summaries bottom-up and marking
-;; cyclic SCCs with divergence bit 64.
-(def- xa-air-l-tarjan-dfs (dfs-stk leff-m adj-m idx-m low-m next-idx scc-stk on-scc eff-m)
+;; Linear `!map` twin of `xa-air-l-scc-store-eff`.
+(def- xa-air-l-scc-store-eff-u (nodes (scc-eff i64) (eff-m !map)) -> !map
+  (if (null nodes) eff-m (xa-air-l-scc-store-eff-u (cdr nodes) scc-eff (put eff-m (car nodes) scc-eff))))
+
+;; Compute SCC effect bitmask reading linear `!map` `eff-m` without aliasing, store it, and resume Tarjan DFS.
+(def- xa-air-l-tarjan-scc-eff (nodes callees (acc i64) scc-all infos rem-dfs leff-m adj-m (idx-m !map) (low-m !map) (next-idx i64) scc-stk (on-scc !map) (eff-m !map)) -> !map
+  (cond
+    ((pairp callees)
+     (let ((e (get eff-m (car callees))))
+       (xa-air-l-tarjan-scc-eff nodes (cdr callees) (if (null e) acc (fxor acc e)) scc-all infos rem-dfs leff-m adj-m idx-m low-m next-idx scc-stk on-scc eff-m)))
+    ((pairp nodes)
+     (let* ((u (car nodes)) (le (get leff-m u)) (acc1 (if (null le) acc (fxor acc le))))
+       (xa-air-l-tarjan-scc-eff (cdr nodes) (get adj-m u) acc1 scc-all infos rem-dfs leff-m adj-m idx-m low-m next-idx scc-stk on-scc eff-m)))
+    (t
+     (xa-air-l-tarjan-dfs infos rem-dfs leff-m adj-m idx-m low-m next-idx scc-stk on-scc
+       (xa-air-l-scc-store-eff-u scc-all acc eff-m)))))
+
+;; Pop SCC nodes down to `root` mutating `!map` `on-scc`, solve SCC effects into `!map` `eff-m`, and resume Tarjan DFS.
+(def- xa-air-l-tarjan-pop-go (infos rem-dfs leff-m adj-m (idx-m !map) (low-m !map) (next-idx i64) scc-stk (on-scc !map) (eff-m !map) root scc-acc) -> !map
+  (if (null scc-stk)
+    (let ((cyc-p (or (pairp (cdr scc-acc)) (let ((ah (get adj-m root))) (and (not (null ah)) (xa-air-l-has-str-p ah root))))))
+      (xa-air-l-tarjan-scc-eff scc-acc nil (if cyc-p 64 0) scc-acc infos rem-dfs leff-m adj-m idx-m low-m next-idx nil on-scc eff-m))
+    (let* ((x (car scc-stk)) (rem-stk (cdr scc-stk)) ((on1 !map) (del on-scc x)) (acc1 (cons x scc-acc)))
+      (if (equal x root)
+        (let ((cyc-p (or (pairp (cdr acc1)) (let ((ah (get adj-m root))) (and (not (null ah)) (xa-air-l-has-str-p ah root))))))
+          (xa-air-l-tarjan-scc-eff acc1 nil (if cyc-p 64 0) acc1 infos rem-dfs leff-m adj-m idx-m low-m next-idx rem-stk on1 eff-m))
+        (xa-air-l-tarjan-pop-go infos rem-dfs leff-m adj-m idx-m low-m next-idx rem-stk on1 eff-m root acc1)))))
+
+;; Fused linear-`!map` iterative Tarjan's SCC traversal over the call graph, solving effect summaries bottom-up.
+(def- xa-air-l-tarjan-dfs (infos dfs-stk leff-m adj-m (idx-m !map) (low-m !map) (next-idx i64) scc-stk (on-scc !map) (eff-m !map)) -> !map
   (if (null dfs-stk)
-    (list idx-m low-m next-idx scc-stk on-scc eff-m)
-    (let* ((top (car dfs-stk)) (u (nth 0 top)) (rem (nth 1 top)))
+    (if (null infos)
+      eff-m
+      (let ((u (car (car infos))))
+        (if (has idx-m u)
+          (xa-air-l-tarjan-dfs (cdr infos) nil leff-m adj-m idx-m low-m next-idx scc-stk on-scc eff-m)
+          (xa-air-l-tarjan-dfs (cdr infos) (list (cons u (get adj-m u))) leff-m adj-m
+            (put idx-m u next-idx) (put low-m u next-idx) (fx+ next-idx 1) (cons u scc-stk) (put on-scc u t) eff-m))))
+    (let* ((top (car dfs-stk)) (u (car top)) (rem (cdr top)))
       (if (pairp rem)
         (let* ((v (car rem))
-               (dfs1 (cons (list u (cdr rem)) (cdr dfs-stk)))
-               (v-idx (xa-sb-get-val v idx-m)))
+               (dfs1 (cons (cons u (cdr rem)) (cdr dfs-stk)))
+               (v-idx (get idx-m v)))
           (cond
             ((null v-idx)
-             (let* ((ah (xa-sb-get v adj-m)) (vc (if (null ah) nil (cdr ah))))
-               (xa-air-l-tarjan-dfs
-                 (cons (list v vc) dfs1)
-                 leff-m adj-m
-                 (xa-sb-put v next-idx idx-m)
-                 (xa-sb-put v next-idx low-m)
-                 (fx+ next-idx 1)
-                 (cons v scc-stk)
-                 (xa-sb-put v t on-scc)
-                 eff-m)))
-            ((xa-sb-has-p v on-scc)
-             (let* ((u-low (xa-sb-get-val u low-m))
-                    (low1 (if (fx< v-idx u-low) (xa-sb-put u v-idx low-m) low-m)))
-               (xa-air-l-tarjan-dfs dfs1 leff-m adj-m idx-m low1 next-idx scc-stk on-scc eff-m)))
-            (t (xa-air-l-tarjan-dfs dfs1 leff-m adj-m idx-m low-m next-idx scc-stk on-scc eff-m))))
+             (xa-air-l-tarjan-dfs infos (cons (cons v (get adj-m v)) dfs1) leff-m adj-m
+               (put idx-m v next-idx) (put low-m v next-idx) (fx+ next-idx 1) (cons v scc-stk) (put on-scc v t) eff-m))
+            ((has on-scc v)
+             (let ((u-low (get low-m u)))
+               (xa-air-l-tarjan-dfs infos dfs1 leff-m adj-m idx-m
+                 (if (fx< v-idx u-low) (put low-m u v-idx) low-m) next-idx scc-stk on-scc eff-m)))
+            (t (xa-air-l-tarjan-dfs infos dfs1 leff-m adj-m idx-m low-m next-idx scc-stk on-scc eff-m))))
         (let* ((rem-dfs (cdr dfs-stk))
-               (u-idx (xa-sb-get-val u idx-m))
-               (u-low (xa-sb-get-val u low-m))
-               (low1 (if (pairp rem-dfs)
-                       (let* ((p (nth 0 (car rem-dfs))) (p-low (xa-sb-get-val p low-m)))
-                         (if (fx< u-low p-low) (xa-sb-put p u-low low-m) low-m))
-                       low-m)))
+               (u-idx (get idx-m u))
+               (u-low (get low-m u))
+               ((low1 !map)
+                (if (pairp rem-dfs)
+                  (let* ((p (car (car rem-dfs))) (p-low (get low-m p)))
+                    (if (fx< u-low p-low) (put low-m p u-low) low-m))
+                  low-m)))
           (if (not (fx= u-low u-idx))
-            (xa-air-l-tarjan-dfs rem-dfs leff-m adj-m idx-m low1 next-idx scc-stk on-scc eff-m)
-            (let* ((pr (xa-air-l-tarjan-pop-scc scc-stk on-scc u nil))
-                   (nodes (nth 0 pr))
-                   (scc-stk1 (nth 1 pr))
-                   (on-scc1 (nth 2 pr))
-                   (cyc-p (or (pairp (cdr nodes))
-                              (let ((ah (xa-sb-get u adj-m)))
-                                (and (not (null ah)) (xa-air-l-has-str-p (cdr ah) u)))))
-                   (base-eff (if cyc-p 64 0))
-                   (scc-eff (xa-air-l-scc-compute-eff nodes leff-m adj-m eff-m base-eff))
-                   (eff-m1 (xa-air-l-scc-store-eff nodes scc-eff eff-m)))
-              (xa-air-l-tarjan-dfs rem-dfs leff-m adj-m idx-m low1 next-idx scc-stk1 on-scc1 eff-m1))))))))
-
-;; Drive Tarjan's SCC effect propagation across all unvisited functions in the module.
-(def- xa-air-l-tarjan-outer (infos leff-m adj-m idx-m low-m next-idx scc-stk on-scc eff-m)
-  (if (null infos)
-    eff-m
-    (let ((u (nth 0 (car infos))))
-      (if (xa-sb-has-p u idx-m)
-        (xa-air-l-tarjan-outer (cdr infos) leff-m adj-m idx-m low-m next-idx scc-stk on-scc eff-m)
-        (let* ((ah (xa-sb-get u adj-m))
-               (uc (if (null ah) nil (cdr ah)))
-               (st (xa-air-l-tarjan-dfs
-                     (list (list u uc))
-                     leff-m adj-m
-                     (xa-sb-put u next-idx idx-m)
-                     (xa-sb-put u next-idx low-m)
-                     (fx+ next-idx 1)
-                     (cons u scc-stk)
-                     (xa-sb-put u t on-scc)
-                     eff-m)))
-          (xa-air-l-tarjan-outer (cdr infos) leff-m adj-m
-            (nth 0 st) (nth 1 st) (nth 2 st) (nth 3 st) (nth 4 st) (nth 5 st)))))))
+            (xa-air-l-tarjan-dfs infos rem-dfs leff-m adj-m idx-m low1 next-idx scc-stk on-scc eff-m)
+            (xa-air-l-tarjan-pop-go infos rem-dfs leff-m adj-m idx-m low1 next-idx scc-stk on-scc eff-m u nil)))))))
 
 ;; True when attribute entry `a` represents `"crf-notrap"` in any shape recognized by `xa-air-v-has-attr-p`.
 (def- xa-air-l-crf-notrap-attr-p (a) -> bool
@@ -2535,7 +2496,7 @@
     (reverse acc)
     (let* ((fn (car fns))
            (fname (xa-air-fn-name fn))
-           (raw (xa-sb-get-val fname eff-m))
+           (raw (get eff-m fname))
            (eff (fxand raw 511))
            (attrs0 (xa-air-fn-attrs fn))
            (has-nt (xa-air-v-has-attr-p attrs0 "crf-notrap"))
@@ -2551,10 +2512,10 @@
 
 ;; Run the call-graph SCC effect summary fixpoint pass without splitting runtime helpers.
 (def xa-air-l-fix-effects-nosplit (fns priv-p)
-  (let* ((fn-map (xa-air-l-build-fn-map fns (map)))
+  (let* ((fn-map (xa-air-l-build-fn-map-u fns (map)))
          (infos (xa-air-l-collect-local-infos fns fn-map priv-p nil))
          (maps (xa-air-l-build-leff-adj infos (map) (map)))
-         (eff-m (xa-air-l-tarjan-outer infos (car maps) (cdr maps) (map) (map) 0 nil (map) (map))))
+         (eff-m (xa-air-l-tarjan-dfs infos nil (car maps) (cdr maps) (map) (map) 0 nil (map) (map))))
     (xa-air-l-apply-effs fns eff-m nil)))
 
 ;; Run the call-graph SCC effect summary fixpoint pass with explicit privilege flag (`priv-p`).
