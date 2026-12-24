@@ -568,30 +568,29 @@
                (parse-colon-val-slow s k-next n du))
              (if (not vok)
                (values nil val v-next)
-               (let (((m1 (!map str v)) (put m key val)))
-                 (if (and (fx<= (fx+ v-next 2) n) (fx= (bytes-u16-at s v-next) 8748))
-                   (parse-object-loop s (fx+ v-next 1) n m1 du)
-                   (let ((b0 (if (fx< v-next n) (byte s v-next) -1)))
-                     (cond
-                       ((fx= b0 125) (let (((done (JsonObj v)) m1)) (values t (json-node done) (fx+ v-next 1))))
-                       ((fx= b0 44)
-                        (let ((nx (skip-ws-slow s (fx+ v-next 1) n)))
+               (let* (((m1 (!map str v)) (put m key val))
+                      (b0 (if (fx< v-next n) (byte s v-next) -1)))
+                 (cond
+                   ((fx= b0 125) (let (((done (JsonObj v)) m1)) (values t (json-node done) (fx+ v-next 1))))
+                   ((fx= b0 44)
+                    (let* ((nx0 (fx+ v-next 1)) (nb (if (fx< nx0 n) (byte s nx0) -1)))
+                      (if (fx= nb 34) (parse-object-loop s nx0 n m1 du)
+                        (let ((nx (skip-ws-slow s nx0 n)))
                           (if (and (fx< nx n) (fx= (byte s nx) 34))
                             (parse-object-loop s nx n m1 du)
-                            (values nil (json-node "expected string key in JSON object") nx))))
-                       (t
-                        (let* ((j (if (fx> b0 32) v-next (skip-ws-slow s v-next n)))
-                               (b (if (fx< j n) (byte s j) -1)))
-                          (cond
-                            ((fx= b 125)
-                             (let (((done (JsonObj v)) m1)) (values t (json-node done) (fx+ j 1))))
-                            ((fx= b 44)
-                             (let ((nx (skip-ws-slow s (fx+ j 1) n)))
-                               (if (and (fx< nx n) (fx= (byte s nx) 34))
-                                 (parse-object-loop s nx n m1 du)
-                                 (values nil (json-node "expected string key in JSON object") nx))))
-                            ((fx< b 0) (values nil (json-node "unterminated JSON object") j))
-                            (t (values nil (json-node "expected ',' or '}' in JSON object") j))))))))))))))))
+                            (values nil (json-node "expected string key in JSON object") nx))))))
+                   (t
+                    (let* ((j (if (fx> b0 32) v-next (skip-ws-slow s v-next n)))
+                           (b (if (fx< j n) (byte s j) -1)))
+                      (cond
+                        ((fx= b 125) (let (((done (JsonObj v)) m1)) (values t (json-node done) (fx+ j 1))))
+                        ((fx= b 44)
+                         (let ((nx (skip-ws-slow s (fx+ j 1) n)))
+                           (if (and (fx< nx n) (fx= (byte s nx) 34))
+                             (parse-object-loop s nx n m1 du)
+                             (values nil (json-node "expected string key in JSON object") nx))))
+                        ((fx< b 0) (values nil (json-node "unterminated JSON object") j))
+                        (t (values nil (json-node "expected ',' or '}' in JSON object") j))))))))))))))
 
   ;; ---------------------------------------------------------------------------
   ;; Value dispatcher
@@ -1643,17 +1642,32 @@
         ((f64p val) (scan/strbuf-push-json-f64! val out))
         (t (write-quoted (if (symbolp val) (str val) (format-sexp val)) out)))))
 
-  ;; O(1) bounded byte estimate for an array >= 8 elements using min(first, mid, last) nested shape-of sizes (+37.5% pad).
+  ;; Zero-allocation saturated (<= 65537) serialized byte estimate for small top-level strbuf pre-sizing.
+  (def- (est-bytes a) ((raw a) (depth i64)) -> i64
+    (let ((val (json-node raw)))
+      (cond
+        ((stringp val) (let ((sl (fx+ (len val) 2))) (if (fx> sl 65537) 65537 sl)))
+        ((or (numberp val) (fx>= depth 8)) 8)
+        ((mapp val) (let ((k (len val))) (cond ((fx= k 0) 2) ((fx> k 2048) 65537) (t (fx* k 32)))))
+        ((vecp val) (let ((vn (len val))) (if (fx= vn 0) 2 (let ((eb (est-bytes (at val 0) (fx+ depth 1)))) (if (or (fx> eb 65536) (fx> vn 65536)) 65537 (let ((x (fx+ 2 (fx* vn (fx+ eb 1))))) (if (fx> x 65537) 65537 x)))))))
+        (t 5))))
+
+  ;; O(1) bounded byte estimate for arrays >= 8 elems: zero-alloc est-bytes for n < 64, shape-of (+37.5%) for n >= 64.
   (def- (est-vec-cap a) ((v (JsonArr a)) (d1 i64)) -> i64
-    (let ((n (len v)))
-      (bind (_s0 (b0 i64) (_r0 i64)) (shape-of (at v 0) d1 8 64)
-        (bind (_s1 (b1 i64) (_r1 i64)) (shape-of (at v (fxshr n 1)) d1 8 64)
-          (bind (_s2 (b2 i64) (_r2 i64)) (shape-of (at v (fx- n 1)) d1 8 64)
-            (let* ((m1 (if (fx< b1 b0) b1 b0)) (eb (if (fx< b2 m1) b2 m1)))
-              (if (and (fx> eb 0) (fx<= eb 65536))
-                (let* ((raw-est (fx* n (fx+ eb 1))) (pad (fx+ raw-est (fx+ (fxshr raw-est 2) (fx+ (fxshr raw-est 3) 256)))))
-                  (cond ((fx< pad 512) 512) ((fx> pad 33554432) 33554432) (t pad)))
-                4096)))))))
+    (let* ((n (len v)) (large (fx>= n 64))
+           (eb (if large
+                 (bind (_s0 (b0 i64) (_r0 i64)) (shape-of (at v 0) d1 8 64)
+                   (bind (_s1 (b1 i64) (_r1 i64)) (shape-of (at v (fxshr n 1)) d1 8 64)
+                     (bind (_s2 (b2 i64) (_r2 i64)) (shape-of (at v (fx- n 1)) d1 8 64)
+                       (let ((m1 (if (fx< b1 b0) b1 b0))) (if (fx< b2 m1) b2 m1)))))
+                 (let* ((b0 (est-bytes (at v 0) d1)) (b1 (est-bytes (at v (fxshr n 1)) d1)) (b2 (est-bytes (at v (fx- n 1)) d1))
+                        (m1 (if (fx< b1 b0) b1 b0)))
+                   (if (fx< b2 m1) b2 m1)))))
+      (if (and (fx> eb 0) (fx<= eb 65536))
+        (let* ((re (fx* n (fx+ eb 1)))
+               (pad (fx+ re (fx+ (if large (fx+ (fxshr re 2) (fxshr re 3)) (fxshr re 3)) 256))))
+          (cond ((fx< pad 512) 512) ((fx> pad 33554432) 33554432) (t pad)))
+        4096)))
 
   ;; Estimates serialized capacity for a small root envelope map (e.g. {"data":[...]}) wrapping large child arrays.
   (def- (est-root-map-cap k v) ((m (map k v)) (ks (list k)) (d1 i64) (acc i64)) -> i64
