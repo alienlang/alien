@@ -547,8 +547,8 @@
                     cc-cmd alien "lib" shim-c (sh/path-join tmp "vitg_bridge.o")
                     "tests/ml/ffi/m14_vit_bf16_splitk_guard_cabi_test.aln" (sh/path-join tmp "vitg_cabi.o") bin
                     nil (list "-O2") nil nil
-                    (append (rb/cpu-leaf-defs) (list "-Iext/ml" (cat "-I" tmp)))
-                    (cons mock-o (rb/cpu-leaf-objs "."))
+                    (append (rb/leaf-define-flags w2f) (list "-Iext/ml" (cat "-I" tmp)))
+                    (cons mock-o (rb/leaf-obj-paths w2f))
                     (list "-pthread" "-ldl" "-lm")))))
     (check "rt_vit_bf16_bad_splitk C-ABI guard build failed" ok)
     (let* ((r (sh/exec-cmd (list bin) nil))

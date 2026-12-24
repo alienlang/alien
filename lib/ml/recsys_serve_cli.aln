@@ -584,7 +584,8 @@
         (rts-download-bytes-rpc! sess h))))
 
   ;; Wraps a live session as the shared ml.serve_quant link (loader + executor run unchanged on it).
-  (def sess-link ((sess RtSess)) -> (sq/RtLink (!io !fs !fs-ro !net !actors !try)) (!io !fs !fs-ro !net !actors !try !dyn)
+  (def sess-link ((sess RtSess)) -> (sq/RtLink (!io !fs !fs-ro !net !actors !try))
+                 (!io !fs !fs-ro !net !actors !try)
     (sq/make-rtlink (lambda ((cmd str) (tmo i64)) -> (pair sym any)
                       (rts-rpc-tmo! sess cmd (if (fx> tmo 0) tmo (rtsess-rpc-timeout-ms sess))))
                     (lambda ((dtype str) (numel i64) (raw str)) -> (pair sym any)
@@ -732,7 +733,7 @@
   ;; Kills and reaps the old daemon, then starts a fresh one and reloads bundle-dir onto it.
   ;; Returns (ok . (sess . mdl)) or (err . msg); a failed start never leaves a live or half-reaped daemon.
   (def- restart-worker-daemon! ((wcfg WorkerCfg) (old-sess RtSess) (bundle-dir str) (coord pid) (wid i64))
-    -> (pair sym any) (!io !fs !fs-ro !net !actors !exec !try !dyn)
+    -> (pair sym any) (!io !fs !fs-ro !net !actors !exec !try)
     (rts-abort! old-sess)
     (publish-daemon! coord wid (dead-sess))
     (let ((rs0 (rts-start! (workercfg-rt-bin wcfg) (workercfg-backend wcfg) (workercfg-threads-per-worker wcfg)
@@ -751,7 +752,8 @@
             (cons 'ok (cons (rts-attach! new-sess coord wid) (cdr rm))))))))
 
   ;; Frees an optional model on a live session (no-op for nil).
-  (def- free-opt-model! ((sess RtSess) (m (? sq/ServeModel))) -> bool (!io !fs !fs-ro !net !actors !try !dyn)
+  (def- free-opt-model! ((sess RtSess) (m (? sq/ServeModel))) -> bool
+                         (!io !fs !fs-ro !net !actors !try)
     (if (null m) t (sq/free-model-with! (sess-link sess) m)))
 
   ;; Reports a recovered worker (new transport, version, dir, daemon PID, digest, generation) to the coordinator.
@@ -763,7 +765,7 @@
   ;; Handles a terminal daemon fault. Restart mode kills, respawns and reloads active-dir (publishing the new
   ;; identity); fail-closed mode keeps the dead link closed (the coordinator already saw 'dead) and never restarts.
   (def- worker-fault! ((wid i64) (coord pid) (wcfg WorkerCfg) (st WState) (emsg str))
-    -> WState (!io !fs !fs-ro !net !actors !exec !try !dyn)
+    -> WState (!io !fs !fs-ro !net !actors !exec !try)
     (let ((sess (wstate-sess st)))
       (if (workercfg-restart-p wcfg)
         (progn
@@ -785,7 +787,7 @@
   ;; terminal link fault, where qs are the requests not yet answered (the failing one included).
   (def- isolate-non-finite-loop! ((sess RtSess) (mdl sq/ServeModel) (qs (list QueuedReq)) (max-batch i64)
                                   (n-ok i64) (n-items i64) (lats (list i64)))
-    -> (pair sym any) (!io !fs !fs-ro !net !actors !try !dyn)
+    -> (pair sym any) (!io !fs !fs-ro !net !actors !try)
     (if (null qs)
       (cons 'ok (list mdl n-ok n-items (reverse lats)))
       (let* ((q (car qs))
@@ -830,7 +832,7 @@
 
   ;; Executes one dispatched micro-batch and replies directly (or via the coordinator relay) to every handler.
   (def- worker-exec! ((wid i64) (coord pid) (wcfg WorkerCfg) (st WState) (msg (list any)))
-    -> WState (!io !fs !fs-ro !net !actors !exec !try !dyn)
+    -> WState (!io !fs !fs-ro !net !actors !exec !try)
     (let* ((sess (wstate-sess st))
            (mdl (wstate-mdl st))
            (id (nth 2 msg))
@@ -889,7 +891,7 @@
 
   ;; Stages a reload beside the live model; a terminal fault restarts (restart mode) or retires the link.
   (def- worker-stage! ((wid i64) (coord pid) (wcfg WorkerCfg) (st WState) (txn-id i64) (new-dir str))
-    -> WState (!io !fs !fs-ro !net !actors !exec !try !dyn)
+    -> WState (!io !fs !fs-ro !net !actors !exec !try)
     (let ((sess (wstate-sess st))
           (broot (workercfg-bundle-root wcfg)))
       (cond
@@ -922,7 +924,7 @@
 
   ;; Commits a staged reload: frees the old model, proves the session still owns the staged one, and reports.
   (def- worker-commit! ((wid i64) (coord pid) (wcfg WorkerCfg) (st WState) (txn-id i64) (new-dir str))
-    -> WState (!io !fs !fs-ro !net !actors !exec !try !dyn)
+    -> WState (!io !fs !fs-ro !net !actors !exec !try)
     (let ((sess (wstate-sess st))
           (staged (wstate-staged st)))
       (if (and (live-sess-p sess) (not (null staged)))
@@ -942,7 +944,7 @@
   ;; Re-synchronizes a worker to the coordinator's active bundle identity (after a reload it missed, or a
   ;; restart-mode recovery retry). Fail-closed workers without a live session stay down.
   (def- worker-sync! ((wid i64) (coord pid) (wcfg WorkerCfg) (st WState) (target-dir str) (target-ver i64)
-                      (target-digest str)) -> WState (!io !fs !fs-ro !net !actors !exec !try !dyn)
+                      (target-digest str)) -> WState (!io !fs !fs-ro !net !actors !exec !try)
     (let ((sess (wstate-sess st))
           (mdl (wstate-mdl st)))
       (cond
@@ -981,7 +983,7 @@
 
   ;; Answers a /readyz probe with live INFO counts; in restart mode a probe fault first replaces the daemon.
   (def- worker-probe! ((wid i64) (coord pid) (wcfg WorkerCfg) (st WState) (ref i64) (gen i64))
-    -> WState (!io !fs !fs-ro !net !actors !exec !try !dyn)
+    -> WState (!io !fs !fs-ro !net !actors !exec !try)
     (let* ((sess (wstate-sess st))
            (mdl (wstate-mdl st))
            (ok-sess (and (live-sess-p sess) (fx= (rtsess-generation sess) gen)))
@@ -1013,7 +1015,7 @@
   ;; Handles one /v1/bench-rpc request on a reserved idle worker; short-circuits if warmup fails and triggers
   ;; worker-fault! BEFORE releasing the control reservation (bench-done), so a dead/closed link is never left live.
   (def- worker-bench-rpc! ((wid i64) (coord pid) (wcfg WorkerCfg) (st WState) (reply HttpReply) (n-iters i64)
-                           (dl-ns i64)) -> WState (!io !fs !fs-ro !net !actors !exec !try !dyn)
+                           (dl-ns i64)) -> WState (!io !fs !fs-ro !net !actors !exec !try)
     (let* ((sess (wstate-sess st))
            (res
              (cond
@@ -1039,7 +1041,7 @@
   ;; Stops the worker: a bounded INFO first (so a stopped daemon cannot delay shutdown), then frees models,
   ;; reads the final leak counts and stops (or kills and reaps) the daemon.
   (def- worker-shutdown! ((wid i64) (coord pid) (st WState) (reply-pid pid)) -> bool
-                         (!io !fs !fs-ro !net !actors !exec !try !dyn)
+                         (!io !fs !fs-ro !net !actors !exec !try)
     (let ((sess (wstate-sess st)))
       (if (not (live-sess-p sess))
         (progn
@@ -1068,7 +1070,7 @@
 
   ;; Processes one worker message and returns the next state (wstate-stopped ends the actor).
   (def- worker-step ((wid i64) (coord pid) (wcfg WorkerCfg) (st WState) (msg any))
-    -> WState (!io !fs !fs-ro !net !actors !exec !try !dyn)
+    -> WState (!io !fs !fs-ro !net !actors !exec !try)
     (let ((tag (if (pairp msg) (car msg) nil))
           (sess (wstate-sess st)))
       (cond
@@ -1106,7 +1108,7 @@
   ;; Tail-recursive daemon worker actor loop; each message runs under xa-try so an unexpected error can never
   ;; kill the actor (a failed exec still answers its handlers and frees its pool slot).
   (def worker-actor-loop ((wid i64) (coord pid) (wcfg WorkerCfg) (st WState)) -> sym
-                          (!io !fs !fs-ro !net !actors !exec !try !dyn)
+                          (!io !fs !fs-ro !net !actors !exec !try)
     (let* ((msg (recv))
            (tr (xa-try (lambda () (worker-step wid coord wcfg st msg)))))
       (if (eq (at tr 0) 'ok)
@@ -1286,7 +1288,8 @@
       (t "auto")))
 
   ;; Stops and cleans up partially initialized (sess . mdl) workers on startup failure.
-  (def cleanup-init-workers! ((pairs (list (pair RtSess sq/ServeModel)))) -> bool (!io !fs !fs-ro !net !actors !exec !try !dyn)
+  (def cleanup-init-workers! ((pairs (list (pair RtSess sq/ServeModel)))) -> bool
+                             (!io !fs !fs-ro !net !actors !exec !try)
     (if (null pairs)
       t
       (let* ((p (car pairs))
@@ -1297,7 +1300,8 @@
 
   ;; Starts N daemons and loads the initial bundle onto each before accepting traffic.
   (def init-daemons-loop! ((i i64) (n i64) (wcfg WorkerCfg) (bundle-dir str)
-                            (acc (list (pair RtSess sq/ServeModel)))) -> (pair sym any) (!io !fs !fs-ro !net !actors !exec !try !dyn)
+                            (acc (list (pair RtSess sq/ServeModel)))) -> (pair sym any)
+                            (!io !fs !fs-ro !net !actors !exec !try)
     (if (fx>= i n)
       (cons 'ok (reverse acc))
       (let ((rs0 (rts-start! (workercfg-rt-bin wcfg) (workercfg-backend wcfg) (workercfg-threads-per-worker wcfg)
@@ -1319,7 +1323,8 @@
   ;; Spawns worker actors for all initialized (sess . mdl) pairs, collecting pids, transports, PIDs and generations.
   (def spawn-worker-actors-loop ((i i64) (pairs (list (pair RtSess sq/ServeModel))) (coord pid) (wcfg WorkerCfg)
                                   (bundle-dir str) (pids-acc (pvec pid)) (tr-acc (list str)) (dp-acc (pvec i64))
-                                  (gen-acc (pvec i64))) -> (list any) (!io !fs !fs-ro !net !actors !exec !try !dyn)
+                                  (gen-acc (pvec i64))) -> (list any)
+                                  (!io !fs !fs-ro !net !actors !exec !try)
     (if (null pairs)
       (list pids-acc (reverse tr-acc) dp-acc gen-acc)
       (let* ((p (car pairs))
