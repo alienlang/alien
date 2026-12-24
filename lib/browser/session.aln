@@ -53,43 +53,48 @@
     (make-browsersession "" (u/make-origin 0 "" "" 0 t) nil nil nil (map) 0 nil 0
       w-px h-px bg-rgba nil nil nil nil (vec) (vec) nil "" apol 1 nil))
 
+  ;; Replace view state without changing document identity, asset ownership, policy or history.
+  (def- with-view ((s BrowserSession) (font (? ttf/TtfFont)) (reader bool) (st (? vm/VmState))
+                   (scroll i64) (effects (list vm/AmlEffect)) (nav str) (frame (? pt/ValidatedFrame))
+                   (tiles (vec i64)) (prev (vec i64)) (root (? lay/LayoutBox))) -> BrowserSession
+    (make-browsersession (browsersession-url s) (browsersession-origin s) (browsersession-doc s)
+      (browsersession-report s) st (browsersession-bitmaps s) (browsersession-bitmap-bytes s) font
+      scroll (browsersession-w-px s) (browsersession-h-px s) (browsersession-bg-rgba s) reader
+      (browsersession-hist-back s) (browsersession-hist-fwd s) frame tiles prev effects nav
+      (browsersession-policy s) (browsersession-gen s) root))
+
+  ;; Keep the existing frame and dirty-tile baseline until layout succeeds.
+  (def- keep-frame ((s BrowserSession) (font (? ttf/TtfFont)) (reader bool) (scroll i64) (nav str)) -> BrowserSession
+    (with-view s font reader (browsersession-vm-state s) scroll (browsersession-last-effects s) nav
+      (browsersession-frame s) (browsersession-tile-hashes s) (browsersession-prev-tile-hashes s) (browsersession-root-box s)))
+
   ;; Attach a decoded TrueType font to the session and re-layout if a document is active.
   (def session-set-font ((sess BrowserSession) (font (? ttf/TtfFont))) -> BrowserSession
-    (let ((s1 (make-browsersession (browsersession-url sess) (browsersession-origin sess)
-                (browsersession-doc sess) (browsersession-report sess) (browsersession-vm-state sess)
-                (browsersession-bitmaps sess) (browsersession-bitmap-bytes sess) font
-                (browsersession-scroll-y-q4 sess) (browsersession-w-px sess) (browsersession-h-px sess)
-                (browsersession-bg-rgba sess) (browsersession-safe-reader sess)
-                (browsersession-hist-back sess) (browsersession-hist-fwd sess)
-                (browsersession-frame sess) (browsersession-tile-hashes sess)
-                (browsersession-prev-tile-hashes sess) (browsersession-last-effects sess)
-                (browsersession-last-nav-url sess) (browsersession-policy sess) (browsersession-gen sess)
-                (browsersession-root-box sess))))
+    (let ((s1 (keep-frame sess font (browsersession-safe-reader sess) (browsersession-scroll-y-q4 sess) (browsersession-last-nav-url sess))))
       (match (relayout-session s1) ((res/Ok s2) s2) ((res/Err _) s1))))
 
   ;; Toggle Safe Reader Mode (upgrades legacy HTML loads to verified Tier 0 PURE_STATIC).
   (def session-set-safe-reader ((sess BrowserSession) (on? bool)) -> BrowserSession
-    (make-browsersession (browsersession-url sess) (browsersession-origin sess)
-      (browsersession-doc sess) (browsersession-report sess) (browsersession-vm-state sess)
-      (browsersession-bitmaps sess) (browsersession-bitmap-bytes sess) (browsersession-font sess)
-      (browsersession-scroll-y-q4 sess) (browsersession-w-px sess) (browsersession-h-px sess)
-      (browsersession-bg-rgba sess) on? (browsersession-hist-back sess) (browsersession-hist-fwd sess)
-      (browsersession-frame sess) (browsersession-tile-hashes sess) (browsersession-prev-tile-hashes sess)
-      (browsersession-last-effects sess) (browsersession-last-nav-url sess) (browsersession-policy sess)
-      (browsersession-gen sess) (browsersession-root-box sess)))
+    (keep-frame sess (browsersession-font sess) on? (browsersession-scroll-y-q4 sess) (browsersession-last-nav-url sess)))
 
-  ;; Re-run Q4 layout, DisplayList build, compositor validation, and 256x256 tile hashing on current doc & state.
+  ;; Re-run layout after installing a document, bitmap or font.
   (def- relayout-session ((sess BrowserSession)) -> (res/Result BrowserSession str)
+    (relayout-view sess (browsersession-vm-state sess) (browsersession-scroll-y-q4 sess)
+      (browsersession-last-effects sess) (browsersession-last-nav-url sess)))
+
+  ;; Validate the proposed view before constructing the new session; no intermediate copy on scroll or input.
+  (def- relayout-view ((sess BrowserSession) (st (? vm/VmState)) (scroll i64) (effects (list vm/AmlEffect)) (nav str))
+      -> (res/Result BrowserSession str)
     (let ((doc (browsersession-doc sess)))
       (if (null doc)
-        (res/Ok sess)
+        (res/Ok (with-view sess (browsersession-font sess) (browsersession-safe-reader sess) st scroll effects nav
+                  (browsersession-frame sess) (browsersession-tile-hashes sess) (browsersession-prev-tile-hashes sess) (browsersession-root-box sess)))
         (let* ((lims (lim/browser-clamp-limits (sv/auditpolicy-limits (browsersession-policy sess))))
                (actn (ast/amldoc-actn doc))
                (max-aid (if (null actn) -1 (fx- (len (ast/amlactn-handlers actn)) 1)))
                (w (browsersession-w-px sess))
                (h (browsersession-h-px sess))
-               (env (lay/make-layoutenv (* w 16) (* h 16) t (browsersession-scroll-y-q4 sess)
-                      (browsersession-font sess) (browsersession-vm-state sess) lims))
+               (env (lay/make-layoutenv (* w 16) (* h 16) t scroll (browsersession-font sess) st lims))
                (root-box (lay/layout-aml-doc doc env))
                (owned (_cu/bm-owned-map-go (map-keys (browsersession-bitmaps sess)) (map)))
                (cmds (pt/build-display-list-with-bitmaps root-box owned))
@@ -99,15 +104,8 @@
             ((res/Err e) (res/Err e))
             ((res/Ok frame)
              (let ((th (pt/compositor-tile-hashes frame w h)))
-               (res/Ok (make-browsersession (browsersession-url sess) (browsersession-origin sess)
-                         doc (browsersession-report sess) (browsersession-vm-state sess)
-                         (browsersession-bitmaps sess) (browsersession-bitmap-bytes sess)
-                         (browsersession-font sess) (browsersession-scroll-y-q4 sess) w h
-                         (browsersession-bg-rgba sess) (browsersession-safe-reader sess)
-                         (browsersession-hist-back sess) (browsersession-hist-fwd sess)
-                         frame th (browsersession-tile-hashes sess)
-                         (browsersession-last-effects sess) (browsersession-last-nav-url sess)
-                         (browsersession-policy sess) (browsersession-gen sess) root-box)))))))))
+               (res/Ok (with-view sess (browsersession-font sess) (browsersession-safe-reader sess) st scroll
+                         effects nav frame th (browsersession-tile-hashes sess) root-box)))))))))
 
   ;; Register a verified decoded BitmapAsset (produced by browser.decode) into the session and re-layout.
   ;; Verifies owner-gen == session gen and accounts cleanly for overwritten asset-id bytes (M7 fix).
@@ -147,15 +145,14 @@
   ;; navigation that pushes the page it was clicked on. Loading the current `url` again (a back/forward target, a
   ;; reload or a self-link) replaces the entry like an HTML same-URL navigation and keeps Forward either way.
   (def- commit-loaded-doc ((sess BrowserSession) (raw-url str) (orig u/Origin) (doc ast/AmlDoc)
-                          (rep sv/SecReport) (push-hist bool)) -> (res/Result BrowserSession str)
-    (let* ((is-hist-replay? (and (fx> (len (browsersession-url sess)) 0)
-                                 (equal (browsersession-url sess) raw-url)))
-           (do-push? (and push-hist (not is-hist-replay?)))
-           (prev-url (browsersession-url sess))
-           (hb (if (and do-push? (fx> (len prev-url) 0) (not (equal prev-url raw-url)))
+                          (rep sv/SecReport)) -> (res/Result BrowserSession str)
+    (let* ((prev-url (browsersession-url sess))
+           (has-prev (fx> (len prev-url) 0))
+           (replay (and has-prev (equal prev-url raw-url)))
+           (hb (if (and has-prev (not replay))
                  (cons prev-url (browsersession-hist-back sess))
                  (browsersession-hist-back sess)))
-           (hf (if do-push? nil (browsersession-hist-fwd sess)))
+           (hf (if replay (browsersession-hist-fwd sess) nil))
            (actn (ast/amldoc-actn doc))
            (st0 (if (null actn) nil (vm/aml-vm-init-state actn)))
            (s1 (make-browsersession raw-url orig doc rep st0 (map) 0 (browsersession-font sess) 0
@@ -177,7 +174,7 @@
             (let ((rep (sv/aml-sec-audit doc (u/safeurl-origin su) apol)))
               (if (not (sv/secreport-ok rep))
                 (res/Err (cat (cat "ERR_SEC_AUDIT: blocked document (tier=" (str (sv/secreport-risk-tier rep))) ")"))
-                (commit-loaded-doc sess (u/safeurl-canonical su) (u/safeurl-origin su) doc rep t)))))))))
+                (commit-loaded-doc sess (u/safeurl-canonical su) (u/safeurl-origin su) doc rep)))))))))
 
   ;; Load, decode, audit, layout, and commit a canonical .amlb v1 binary slab.
   (def session-load-amlb ((sess BrowserSession) (raw-url str) (bin str)) -> (res/Result BrowserSession str)
@@ -192,7 +189,7 @@
             (let ((rep (sv/aml-sec-audit doc (u/safeurl-origin su) apol)))
               (if (not (sv/secreport-ok rep))
                 (res/Err (cat (cat "ERR_SEC_AUDIT: blocked .amlb (tier=" (str (sv/secreport-risk-tier rep))) ")"))
-                (commit-loaded-doc sess (u/safeurl-canonical su) (u/safeurl-origin su) doc rep t)))))))))
+                (commit-loaded-doc sess (u/safeurl-canonical su) (u/safeurl-origin su) doc rep)))))))))
 
   ;; Load a legacy HTML page (uses Safe Reader Mode -> Tier 0 when enabled, else full Tier-2 HTML5+CSS4).
   (def session-load-html ((sess BrowserSession) (raw-url str) (html str)) -> (res/Result BrowserSession str)
@@ -202,24 +199,18 @@
       (match (u/sec-url-parse raw-url upol)
         ((res/Err e) (res/Err e))
         ((res/Ok su)
-         (if (browsersession-safe-reader sess)
-           (match (lh/legacy-safe-reader html upol lims)
+         (let ((reader (browsersession-safe-reader sess)))
+           (match (if reader (lh/legacy-safe-reader html upol lims)
+                    (match (lh/legacy-parse-html html lims)
+                      ((res/Err e) (res/Err e))
+                      ((res/Ok ldoc) (lh/legacy-lower-to-aml-doc ldoc (browsersession-w-px sess) nil lims))))
              ((res/Err e) (res/Err e))
              ((res/Ok doc)
               (let ((rep (sv/aml-sec-audit doc (u/safeurl-origin su) apol)))
                 (if (not (sv/secreport-ok rep))
-                  (res/Err "ERR_SEC_AUDIT: Safe Reader output failed audit")
-                  (commit-loaded-doc sess (u/safeurl-canonical su) (u/safeurl-origin su) doc rep t)))))
-           (match (lh/legacy-parse-html html lims)
-             ((res/Err e) (res/Err e))
-             ((res/Ok ldoc)
-              (match (lh/legacy-lower-to-aml-doc ldoc (browsersession-w-px sess) nil lims)
-                ((res/Err e) (res/Err e))
-                ((res/Ok doc)
-                 (let ((rep (sv/aml-sec-audit doc (u/safeurl-origin su) apol)))
-                   (if (not (sv/secreport-ok rep))
-                     (res/Err "ERR_SEC_AUDIT: Legacy HTML lowered doc failed audit")
-                     (commit-loaded-doc sess (u/safeurl-canonical su) (u/safeurl-origin su) doc rep t))))))))))))
+                  (res/Err (if reader "ERR_SEC_AUDIT: Safe Reader output failed audit"
+                             "ERR_SEC_AUDIT: Legacy HTML lowered doc failed audit"))
+                  (commit-loaded-doc sess (u/safeurl-canonical su) (u/safeurl-origin su) doc rep))))))))))
 
   ;; O(1)-stack iterative pre-order search for link URL matching target-nid inside LayoutBox worklist.
   (def- find-link-work ((work (list lay/LayoutBox)) (target-nid i64)) -> str
@@ -274,16 +265,8 @@
                       (match (u/sec-url-resolve base-su raw-href upol)
                         ((res/Err e) (res/Err e))
                         ((res/Ok next-su)
-                         (res/Ok (make-browsersession (browsersession-url sess) (browsersession-origin sess)
-                                   doc (browsersession-report sess) (browsersession-vm-state sess)
-                                   (browsersession-bitmaps sess) (browsersession-bitmap-bytes sess)
-                                   (browsersession-font sess) (browsersession-scroll-y-q4 sess)
-                                   (browsersession-w-px sess) (browsersession-h-px sess)
-                                   (browsersession-bg-rgba sess) (browsersession-safe-reader sess)
-                                   (browsersession-hist-back sess) (browsersession-hist-fwd sess)
-                                   fr (browsersession-tile-hashes sess) (browsersession-prev-tile-hashes sess)
-                                   (browsersession-last-effects sess) (u/safeurl-canonical next-su)
-                                   (browsersession-policy sess) (browsersession-gen sess) rb))))))))
+                         (res/Ok (keep-frame sess (browsersession-font sess) (browsersession-safe-reader sess)
+                                   (browsersession-scroll-y-q4 sess) (u/safeurl-canonical next-su)))))))))
                 ((fx= hk (pt/HIT-ACTION))
                  (let ((actn (ast/amldoc-actn doc)) (st (browsersession-vm-state sess)))
                    (if (or (null actn) (null st))
@@ -294,38 +277,14 @@
                        (match (vm/aml-vm-run-handler actn st tgt (vm/VI64 0) allow-eff lims)
                          ((res/Err e) (res/Err e))
                          ((res/Ok run-ok)
-                          (let ((s1 (make-browsersession (browsersession-url sess) (browsersession-origin sess)
-                                      doc rep (vm/vmrunok-state run-ok)
-                                      (browsersession-bitmaps sess) (browsersession-bitmap-bytes sess)
-                                      (browsersession-font sess) (browsersession-scroll-y-q4 sess)
-                                      (browsersession-w-px sess) (browsersession-h-px sess)
-                                      (browsersession-bg-rgba sess) (browsersession-safe-reader sess)
-                                      (browsersession-hist-back sess) (browsersession-hist-fwd sess)
-                                      fr (browsersession-tile-hashes sess) (browsersession-prev-tile-hashes sess)
-                                      (vm/vmrunok-effects run-ok) ""
-                                      (browsersession-policy sess) (browsersession-gen sess) rb)))
-                            (relayout-session s1))))))))
+                          (relayout-view sess (vm/vmrunok-state run-ok) (browsersession-scroll-y-q4 sess)
+                            (vm/vmrunok-effects run-ok) "")))))))
                 (t (res/Ok sess)))))))))
 
   ;; Scroll the viewport vertically by dy-px (clamped >= 0, saturating without 61-bit overflow) and re-layout.
   (def session-scroll ((sess BrowserSession) (dy-px i64)) -> (res/Result BrowserSession str)
-    (let* ((ny (clamp-scroll-q4 (browsersession-scroll-y-q4 sess) dy-px))
-           (s1 (make-browsersession (browsersession-url sess) (browsersession-origin sess)
-                 (browsersession-doc sess) (browsersession-report sess) (browsersession-vm-state sess)
-                 (browsersession-bitmaps sess) (browsersession-bitmap-bytes sess) (browsersession-font sess)
-                 ny (browsersession-w-px sess) (browsersession-h-px sess) (browsersession-bg-rgba sess)
-                 (browsersession-safe-reader sess) (browsersession-hist-back sess)
-                 (browsersession-hist-fwd sess) (browsersession-frame sess)
-                 (browsersession-tile-hashes sess) (browsersession-prev-tile-hashes sess)
-                 (browsersession-last-effects sess) (browsersession-last-nav-url sess)
-                 (browsersession-policy sess) (browsersession-gen sess) (browsersession-root-box sess))))
-      (relayout-session s1)))
-
-  ;; Update a reactive AMLV1 string or i64 state field cleanly (e.g. from text input) and re-layout.
-  (def- set-vec-idx ((v (vec vm/VmVal)) (idx i64) (val vm/VmVal) (i i64) (n i64) (acc (list vm/VmVal))) -> (vec vm/VmVal)
-    (if (fx>= i n)
-      (apply vec (reverse acc))
-      (set-vec-idx v idx val (fx+ i 1) n (cons (if (fx= i idx) val (at v i)) acc))))
+    (relayout-view sess (browsersession-vm-state sess) (clamp-scroll-q4 (browsersession-scroll-y-q4 sess) dy-px)
+      (browsersession-last-effects sess) (browsersession-last-nav-url sess)))
 
   ;; Lookup declared type_tag for state field `idx`, or -1 if out of bounds.
   (def- field-tag-at ((fs (list ast/AmlStateField)) (idx i64)) -> i64
@@ -359,22 +318,11 @@
             ((match val ((vm/VStr s) (fx> (len s) 65536)) (_ nil))
              (res/Err "ERR_LIMIT: input string exceeds 64 KiB per-field cap"))
             (t
-             (let ((fs2 (set-vec-idx fs idx val 0 (len fs) nil)))
+             (let ((fs2 (vec-set fs idx val)))
                (if (fx> (total-state-str-bytes fs2 0 (len fs2) 0) 524288)
                  (res/Err "ERR_LIMIT: total reactive state string bytes exceed 512 KiB")
-                 (let* ((st2 (vm/make-vmstate fs2 (vm/vmstate-cum-fuel st)))
-                        (s1 (make-browsersession (browsersession-url sess) (browsersession-origin sess)
-                              doc (browsersession-report sess) st2
-                              (browsersession-bitmaps sess) (browsersession-bitmap-bytes sess)
-                              (browsersession-font sess) (browsersession-scroll-y-q4 sess)
-                              (browsersession-w-px sess) (browsersession-h-px sess)
-                              (browsersession-bg-rgba sess) (browsersession-safe-reader sess)
-                              (browsersession-hist-back sess) (browsersession-hist-fwd sess)
-                              (browsersession-frame sess) (browsersession-tile-hashes sess)
-                              (browsersession-prev-tile-hashes sess) (browsersession-last-effects sess)
-                              (browsersession-last-nav-url sess) (browsersession-policy sess)
-                              (browsersession-gen sess) (browsersession-root-box sess))))
-                   (relayout-session s1))))))))))
+                 (relayout-view sess (vm/make-vmstate fs2 (vm/vmstate-cum-fuel st)) (browsersession-scroll-y-q4 sess)
+                   (browsersession-last-effects sess) (browsersession-last-nav-url sess))))))))))
 
   (def session-set-input-str ((sess BrowserSession) (field-idx i64) (val str)) -> (res/Result BrowserSession str)
     (update-vm-field sess field-idx (vm/VStr val)))

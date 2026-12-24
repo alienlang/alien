@@ -173,7 +173,7 @@
   (def- status-line-is? ((st str) (prefix str)) -> bool
     (let ((n (len st)))
       (and (fx>= n 12)
-           (equal (sub st 0 12) prefix)
+           (string-eq-at st 0 prefix)
            (or (fx= n 12) (fx= (byte st 12) 32))
            (http-val-ok-p st 0 n))))
 
@@ -221,13 +221,6 @@
          "ERR_PROTO: invalid UTF-8 in WS Text frame")
         (t nil))))
 
-  (def- mask-bytes-go ((s str) (i i64) (n i64) (m0 i64) (m1 i64) (m2 i64) (m3 i64) (sb !strbuf)) -> str
-    (if (fx>= i n)
-      (strbuf-to-str sb)
-      (let* ((r (fxand i 3))
-             (mk (cond ((fx= r 0) m0) ((fx= r 1) m1) ((fx= r 2) m2) (t m3))))
-        (mask-bytes-go s (fx+ i 1) n m0 m1 m2 m3 (strbuf-push-byte! sb (fxxor (byte s i) mk))))))
-
   ;; Encode an RFC 6455 masked client frame (valid opcodes, non-zero mask, Close/UTF-8 checks, control <= 125 B,
   ;; data <= 65536 B; uses exact 64-bit extended length when `n == 65536` so 16-bit field never wraps to 0).
   (def v18-ws-encode-client-frame ((opcode i64) (payload str) (m0 i64) (m1 i64) (m2 i64) (m3 i64)) -> (res/Result str str)
@@ -244,36 +237,21 @@
         ((not (ws-gate-ok? t t t t t t n 0 0))
          (res/Err "ERR_QUOTA: WS frame exceeds 64 KiB cap"))
         (t
-         (let* (((sb0 !strbuf) (strbuf-push-byte! (strbuf-new (fx+ n 14)) (fxor 128 (fxand opcode 15))))
-                ((sb1 !strbuf)
-                 (cond
-                   ((fx<= n 125) (strbuf-push-byte! sb0 (fxor 128 n)))
-                   ((fx<= n 65535)
-                    (let* (((a !strbuf) (strbuf-push-byte! sb0 (fxor 128 126)))
-                           ((b !strbuf) (strbuf-push-byte! a (fxand (fxshr n 8) 255))))
-                      (strbuf-push-byte! b (fxand n 255))))
-                   (t
-                    (let* (((a !strbuf) (strbuf-push-byte! sb0 (fxor 128 127)))
-                           ((b !strbuf) (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! a 0) 0) 0) 0))
-                           ((c !strbuf) (strbuf-push-byte! b (fxand (fxshr n 24) 255)))
-                           ((d !strbuf) (strbuf-push-byte! c (fxand (fxshr n 16) 255)))
-                           ((e !strbuf) (strbuf-push-byte! d (fxand (fxshr n 8) 255))))
-                      (strbuf-push-byte! e (fxand n 255))))))
-                ((sb2 !strbuf) (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! sb1
-                                 b0) b1) b2) b3)))
-           (res/Ok (mask-bytes-go payload 0 n b0 b1 b2 b3 sb2)))))))
+         ;; Pack in wire order for the shared word-at-a-time XOR encoder, after all browser checks.
+         (let ((mask (fxor (fxor b0 (fxshl b1 8)) (fxor (fxshl b2 16) (fxshl b3 24)))))
+           (res/Ok (wsw/encode-ws-frame opcode t t (bytes-u32 mask) payload)))))))
 
   ;; Finalize one decoded server WS frame after validating Close/UTF-8 payload rules.
-  (def- ws-finish-frame ((wire str) (fin bool) (op i64) (start i64) (plen i64) (n i64)) -> (res/Result (pair WsFrameV18 str) str)
+  (def- ws-finish-frame ((wire str) (fin bool) (op i64) (start i64) (plen i64) (keep-tail bool)) -> (res/Result (pair WsFrameV18 str) str)
     (let* ((end (fx+ start plen))
            (pay (sub wire start end))
            (perr (ws-payload-err fin op pay)))
       (if (not (null perr))
         (res/Err perr)
-        (res/Ok (cons (make-wsframev18 fin op pay) (sub wire end n))))))
+        (res/Ok (cons (make-wsframev18 fin op pay) (if keep-tail (sub wire end (len wire)) ""))))))
 
   ;; Raw RFC 6455 frame decoder preserving FIN/opcode for stateful stream reassembly.
-  (def- ws-decode-raw-frame-ex ((wire str)) -> (res/Result (pair WsFrameV18 str) str)
+  (def- ws-decode-raw-frame-ex ((wire str) (keep-tail bool)) -> (res/Result (pair WsFrameV18 str) str)
     (let ((n (len wire)))
       (if (fx< n 2)
         (res/Err "ERR_INVAL: truncated WS frame")
@@ -293,7 +271,7 @@
             ((fx<= len7 125)
              (if (fx< n (fx+ 2 len7))
                (res/Err "ERR_INVAL: truncated WS short payload")
-               (ws-finish-frame wire fin op 2 len7 n)))
+               (ws-finish-frame wire fin op 2 len7 keep-tail)))
             ((and ctrl? (fx> len7 125))
              (res/Err "ERR_PROTO: WS control frame payload exceeds 125 B"))
             ((fx= len7 126)
@@ -305,7 +283,7 @@
                    ((not (ws-gate-ok? t t t t t t plen 0 0))
                     (res/Err "ERR_QUOTA: WS frame exceeds 64 KiB cap"))
                    ((fx< n (fx+ 4 plen)) (res/Err "ERR_INVAL: truncated WS 16-bit payload"))
-                   (t (ws-finish-frame wire fin op 4 plen n))))))
+                   (t (ws-finish-frame wire fin op 4 plen keep-tail))))))
             (t
              (cond
                ((fx< n 10) (res/Err "ERR_INVAL: truncated WS 64-bit length"))
@@ -323,7 +301,7 @@
                     ((not (ws-gate-ok? t t t t t t plen 0 0))
                      (res/Err "ERR_QUOTA: WS frame exceeds 64 KiB cap"))
                     ((fx< n (fx+ 10 plen)) (res/Err "ERR_INVAL: truncated WS payload"))
-                    (t (ws-finish-frame wire fin op 10 plen n))))))))))))
+                    (t (ws-finish-frame wire fin op 10 plen keep-tail))))))))))))
 
   ;; Stateful RFC 6455 fragment reassembler: rejects orphan continuations (op=0 without active fragment)
   ;; and nested data openers (op=1/2 while fragmented), allows interleaved control frames, enforces 64 KiB
@@ -332,7 +310,7 @@
   (def v18-ws-reassemble-frame ((frag-op i64) (frag-buf str) (wire str)) -> (res/Result (tuple (? WsFrameV18) i64 str str) str)
     (if (not (or (fx= frag-op 0) (fx= frag-op 1) (fx= frag-op 2)))
       (res/Err "ERR_PROTO: invalid WS fragment state opcode")
-      (match (ws-decode-raw-frame-ex wire)
+      (match (ws-decode-raw-frame-ex wire t)
         ((res/Err e) (res/Err e))
         ((res/Ok pr)
           (let* ((fr (car pr))
@@ -364,8 +342,8 @@
               (t (res/Ok (vec nil op pay tail)))))))))
 
   ;; Stream-safe RFC 6455 standalone server frame decoder (rejects orphan continuations and unreassembled non-FIN text).
-  (def v18-ws-decode-server-frame-ex ((wire str)) -> (res/Result (pair WsFrameV18 str) str)
-    (match (ws-decode-raw-frame-ex wire)
+  (def- decode-standalone ((wire str) (keep-tail bool)) -> (res/Result (pair WsFrameV18 str) str)
+    (match (ws-decode-raw-frame-ex wire keep-tail)
       ((res/Err e) (res/Err e))
       ((res/Ok pr)
        (let ((fr (car pr)))
@@ -377,8 +355,13 @@
             (res/Err "ERR_PROTO: invalid UTF-8 in non-final WS Text frame"))
            (t (res/Ok pr)))))))
 
+  ;; Streaming callers need the exact remainder, standalone callers only need the first frame.
+  (def v18-ws-decode-server-frame-ex ((wire str)) -> (res/Result (pair WsFrameV18 str) str)
+    (decode-standalone wire t))
+
+  ;; Avoid copying trailing wire that the caller cannot observe.
   (def v18-ws-decode-server-frame ((wire str)) -> (res/Result WsFrameV18 str)
-    (match (v18-ws-decode-server-frame-ex wire)
+    (match (decode-standalone wire nil)
       ((res/Err e) (res/Err e))
       ((res/Ok pr) (res/Ok (car pr)))))
 
@@ -483,7 +466,7 @@
                ((not (and (fx= (byte s (fx+ dat-st csz)) 13) (fx= (byte s (fx+ dat-st (fx+ csz 1))) 10)))
                 (res/Err "ERR_PROTO: missing CRLF after chunk payload"))
                (t (dechunk-go s (fx+ dat-st (fx+ csz 2)) n allow-partial
-                    (strbuf-push-str! sb (sub s dat-st (fx+ dat-st csz))))))))))))
+                    (strbuf-push-slice! sb s dat-st (fx+ dat-st csz)))))))))))
 
   ;; Decode an RFC 9112 chunked HTTP/1.1 body (accepts complete streams and clean chunk-bounded SSE prefixes).
   (def v18-http-dechunk ((raw-body str)) -> (res/Result str str)
@@ -493,7 +476,7 @@
   (def- ct-is-sse? ((ct str)) -> bool
     (let ((n (len ct)))
       (and (fx>= n 17)
-           (se? (sub ct 0 17) "text/event-stream")
+           (string-eq-at ct 0 "text/event-stream")
            (or (fx= n 17) (fx= (byte ct 17) 59) (fx= (byte ct 17) 32) (fx= (byte ct 17) 9)))))
 
   ;; Strictly parse an ASCII decimal Content-Length capped at max-v (returns -1 on empty, non-digit, or overflow).
@@ -556,17 +539,12 @@
                        (has-te (v18-http-dechunk raw-body))
                        (t (res/Ok raw-body))))))))))))))
 
-  ;; Find the next WHATWG SSE line break (CRLF, LF, or bare CR) starting at i, returning `(pair line-end next-idx)`.
-  (def- sse-next-line ((s str) (i i64) (n i64)) -> (pair i64 i64)
-    (let ((lf (bytes-find-byte s i 10))
-          (cr (bytes-find-byte s i 13)))
-      (cond
-        ((and (fx< lf 0) (fx< cr 0)) (cons n n))
-        ((and (fx>= cr 0) (or (fx< lf 0) (fx< cr lf)))
-         (if (and (fx< (fx+ cr 1) n) (fx= (byte s (fx+ cr 1)) 10))
-           (cons cr (fx+ cr 2))
-           (cons cr (fx+ cr 1))))
-        (t (cons lf (fx+ lf 1))))))
+  ;; Bound both searches to one window: LF-only or CR-only streams must not rescan the entire suffix per line.
+  (def- sse-line-end ((s str) (i i64) (n i64)) -> i64
+    (let* ((end (if (fx> (fx- n i) 128) (fx+ i 128) n))
+           (lf (bytes-find-byte-in s i end 10))
+           (cr (bytes-find-byte-in s i (if (fx< lf 0) end lf) 13)))
+      (cond ((fx>= cr 0) cr) ((fx>= lf 0) lf) ((fx= end n) n) (t (sse-line-end s end n)))))
 
   (def- parse-uint ((s str) (i i64) (n i64) (acc i64)) -> i64
     (cond
@@ -582,56 +560,53 @@
   ;; events per WHATWG SSE §9.2.6, tracking `has-data` (`data\ndata: x` -> `"\nx"`), stripping leading UTF-8 BOM,
   ;; and ignoring `id:` values containing NUL.
   (def- sse-lines-go ((s str) (i i64) (n i64) (eid str) (ev str) (dsb !strbuf) (has-data bool)
-                      (ret i64) (ovf bool) (acc (list SseEventV18))) -> (list SseEventV18)
-    (if (or (fx>= i n) (fx>= (len acc) (V18-SSE-MAX-EVENTS)))
+                      (ret i64) (ovf bool) (left i64) (acc (list SseEventV18))) -> (list SseEventV18)
+    (if (or (fx>= i n) (fx= left 0))
       (reverse acc)
-      (let* ((br (sse-next-line s i n))
-             (e (car br))
-             (ni (cdr br))
-             (ln (sub s i e)))
+      (let* ((e (sse-line-end s i n))
+             (ni (cond ((fx= e n) n)
+                       ((and (fx= (byte s e) 13) (fx< (fx+ e 1) n) (fx= (byte s (fx+ e 1)) 10)) (fx+ e 2))
+                       (t (fx+ e 1)))))
         (cond
-          ((fx= (len ln) 0)
+          ((fx= i e)
            (let ((dlen (strbuf-len dsb)))
              (if (and (not ovf) has-data
                       (fx<= (fx+ (len eid) (fx+ (len ev) dlen)) (V18-SSE-MAX-EVENT-BYTES)))
-               (sse-lines-go s ni n eid "" (strbuf-new 64) nil -1 nil
+               (sse-lines-go s ni n eid "" (strbuf-new 64) nil -1 nil (fx- left 1)
                  (cons (make-sseeventv18 eid (if (fx= (len ev) 0) "message" ev) (strbuf-to-str dsb) ret) acc))
-               (sse-lines-go s ni n eid "" (strbuf-new 64) nil -1 nil acc))))
-          ((fx= (byte ln 0) 58) (sse-lines-go s ni n eid ev dsb has-data ret ovf acc))
+               (sse-lines-go s ni n eid "" (strbuf-new 64) nil -1 nil left acc))))
+          ((or ovf (fx= (byte s i) 58)) (sse-lines-go s ni n eid ev dsb has-data ret ovf left acc))
           (t
-           (let* ((col (bytes-find-byte ln 0 58))
-                  (fld (if (fx< col 0) ln (sub ln 0 col)))
-                  (val0 (if (fx< col 0) "" (sub ln (fx+ col 1) (len ln))))
-                  (val (if (and (fx> (len val0) 0) (fx= (byte val0 0) 32)) (sub val0 1 (len val0)) val0)))
+           (let* ((col (bytes-find-byte-in s i e 58))
+                  (flen (fx- (if (fx< col 0) e col) i))
+                  (v0 (if (fx< col 0) e (fx+ col 1)))
+                  (v (if (and (fx< v0 e) (fx= (byte s v0) 32)) (fx+ v0 1) v0))
+                  (size (fx- e v)))
              (cond
-               ((se? fld "data")
-                (let* ((add-n (fx+ (len val) (if has-data 1 0)))
+               ((and (fx= flen 4) (string-eq-at s i "data"))
+                (let* ((add-n (fx+ size (if has-data 1 0)))
                        (new-len (fx+ (strbuf-len dsb) add-n)))
-                  (if (or ovf (fx> (fx+ (len eid) (fx+ (len ev) new-len)) (V18-SSE-MAX-EVENT-BYTES)))
-                    (sse-lines-go s ni n eid ev (strbuf-new 16) nil ret t acc)
-                    (let* (((b1 !strbuf) (if has-data (strbuf-push-byte! dsb 10) dsb))
-                           ((b2 !strbuf) (strbuf-push-str! b1 val)))
-                      (sse-lines-go s ni n eid ev b2 t ret nil acc)))))
-               ((se? fld "event")
-                (if (or ovf (fx> (len val) 256))
-                  (sse-lines-go s ni n eid ev dsb has-data ret t acc)
-                  (sse-lines-go s ni n eid val dsb has-data ret nil acc)))
-               ((se? fld "id")
-                (cond
-                  ((fx>= (bytes-find-byte val 0 0) 0)
-                   (sse-lines-go s ni n eid ev dsb has-data ret ovf acc))
-                  ((or ovf (fx> (len val) 256))
-                   (sse-lines-go s ni n eid ev dsb has-data ret t acc))
-                  (t (sse-lines-go s ni n val ev dsb has-data ret nil acc))))
-               ((se? fld "retry")
-                (let ((rv (parse-uint val 0 (len val) 0)))
-                  (sse-lines-go s ni n eid ev dsb has-data (if (fx>= rv 0) rv ret) ovf acc)))
-               (t (sse-lines-go s ni n eid ev dsb has-data ret ovf acc)))))))))
+                  (if (fx> (fx+ (len eid) (fx+ (len ev) new-len)) (V18-SSE-MAX-EVENT-BYTES))
+                    (sse-lines-go s ni n eid ev (strbuf-new 16) nil ret t left acc)
+                    (let (((b1 !strbuf) (if has-data (strbuf-push-byte! dsb 10) dsb)))
+                      (sse-lines-go s ni n eid ev (strbuf-push-slice! b1 s v e) t ret nil left acc)))))
+               ((and (fx= flen 5) (string-eq-at s i "event"))
+                (if (fx> size 256)
+                  (sse-lines-go s ni n eid ev dsb has-data ret t left acc)
+                  (sse-lines-go s ni n eid (sub s v e) dsb has-data ret nil left acc)))
+               ((and (fx= flen 2) (string-eq-at s i "id") (fx< (bytes-find-byte-in s v e 0) 0))
+                (if (fx> size 256)
+                  (sse-lines-go s ni n eid ev dsb has-data ret t left acc)
+                  (sse-lines-go s ni n (sub s v e) ev dsb has-data ret nil left acc)))
+               ((and (fx= flen 5) (string-eq-at s i "retry") (fx<= size 8))
+                (let ((rv (parse-uint (sub s v e) 0 size 0)))
+                  (sse-lines-go s ni n eid ev dsb has-data (if (fx>= rv 0) rv ret) nil left acc)))
+               (t (sse-lines-go s ni n eid ev dsb has-data ret nil left acc)))))))))
 
   (def v18-sse-parse-chunk ((body str)) -> (list SseEventV18)
     (let* ((n (len body))
            (st (if (and (fx>= n 3) (fx= (byte body 0) 239) (fx= (byte body 1) 187) (fx= (byte body 2) 191)) 3 0)))
-      (sse-lines-go body st n "" "" (strbuf-new 64) nil -1 nil nil)))
+      (sse-lines-go body st n "" "" (strbuf-new 64) nil -1 nil (V18-SSE-MAX-EVENTS) nil)))
 
   ;; --- DNS-Rebind IP Pinning & Absolute-Deadline `'eof`-Safe `acr_tls` Transport ---
 
@@ -796,7 +771,7 @@
                        (wsconnv18-frag-op c) (wsconnv18-frag-buf c)))))))))
 
   (def- is-truncated-err? ((e str)) -> bool
-    (and (fx>= (len e) 20) (se? (sub e 0 20) "ERR_INVAL: truncated")))
+    (and (fx>= (len e) 20) (string-eq-at e 0 "ERR_INVAL: truncated")))
 
   ;; Multi-record & multi-fragment WS frame assembly under an absolute monotonic deadline (<= 16 TLS reads, <= 64 fragments, <= 131 KiB).
   (def- ws-recv-loop! ((tc tls/TLSConnection) (orig str) (host str) (rx-b i64) (buf str)
