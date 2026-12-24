@@ -711,9 +711,9 @@
                       (values ls (if (fx< eol n) (fx+ eol 1) n))
                       (find-close-fence-fast s code-lo (if (fx< eol n) (fx+ eol 1) n) n fch flen)))))))))))
 
-  ;; Broadcasts byte c (0..255) across all 8 lanes of an untagged u64 (folds to one movabs).
+  ;; Broadcasts byte c (0..255) across all 8 lanes of an untagged u64 (compile-time constant fold on literal c).
   (defmacro lines-swar8 (c)
-    `(u64* (u64 72340172838076673) (u64 ,c)))
+    (if (numberp c) (* 72340172838076673 c) `(u64* 72340172838076673 (u64-or ,c 0))))
 
   ;; Converts an 8-byte u64 high-bit mask (bits 7,15,..,63) to first byte offset 0..7.
   (defmacro lines-swar8-hit (m)
@@ -726,7 +726,7 @@
       ((fx<= (fx+ i 8) end)
        (let* ((z (u64-xor (u64-or (bytes-u64-at s i) (lines-swar8 32)) (lines-swar8 124)))
               (m (u64-and (u64-and (u64- z (lines-swar8 1)) (u64-not z)) (lines-swar8 128))))
-         (if (u64= m (u64 0))
+         (if (u64= m 0)
            (scan-pipe-bs-u64 s (fx+ i 8) end)
            (let ((hit (fx+ i (lines-swar8-hit m))))
              (if (fx= (byte s hit) 124) hit -1)))))

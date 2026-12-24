@@ -787,28 +787,27 @@
        (and (u64= (u64-or (u64-or (u64-xor (bytes-u64-at s a) (bytes-u64-at s b))
                                   (u64-xor (bytes-u64-at s (fx+ a 8)) (bytes-u64-at s (fx+ b 8))))
                           (u64-or (u64-xor (bytes-u64-at s (fx+ a 16)) (bytes-u64-at s (fx+ b 16)))
-                                  (u64-xor (bytes-u64-at s (fx+ a 24)) (bytes-u64-at s (fx+ b 24))))) (u64 0))
+                                  (u64-xor (bytes-u64-at s (fx+ a 24)) (bytes-u64-at s (fx+ b 24))))) 0)
             (span-eq? s (fx+ a 32) (fx+ b 32) (fx- m 32))))
       ((fx>= m 16)
        (and (u64= (u64-or (u64-xor (bytes-u64-at s a) (bytes-u64-at s b))
-                          (u64-xor (bytes-u64-at s (fx+ a 8)) (bytes-u64-at s (fx+ b 8)))) (u64 0))
+                          (u64-xor (bytes-u64-at s (fx+ a 8)) (bytes-u64-at s (fx+ b 8)))) 0)
             (span-eq? s (fx+ a 16) (fx+ b 16) (fx- m 16))))
       ((fx>= m 8)
        (u64= (u64-or (u64-xor (bytes-u64-at s a) (bytes-u64-at s b))
-                     (u64-xor (bytes-u64-at s (fx- (fx+ a m) 8)) (bytes-u64-at s (fx- (fx+ b m) 8)))) (u64 0)))
+                     (u64-xor (bytes-u64-at s (fx- (fx+ a m) 8)) (bytes-u64-at s (fx- (fx+ b m) 8)))) 0))
       ((fx>= m 4)
        (and (fx= (bytes-u32-at s a) (bytes-u32-at s b))
             (fx= (bytes-u32-at s (fx- (fx+ a m) 4)) (bytes-u32-at s (fx- (fx+ b m) 4)))))
       ((fx> m 0) (and (fx= (byte s a) (byte s b)) (span-eq? s (fx+ a 1) (fx+ b 1) (fx- m 1))))
       (t t)))
 
-  ;; 6-bit prefix hash over first 16 bytes at s[pos..n) combined with mode-tag (ZERO d-eol call before probing bcache!).
+  ;; 6-bit prefix hash over all 16 bytes s[pos..pos+16) via 2 high-offset-first bytes-u64-at loads + Fibonacci mix.
   (def- bcache-hash16 ((s str) (pos i64) (n i64) (mtag i64)) -> i64
     (if (fx<= (fx+ pos 16) n)
-      (let* ((w0 (bytes-u32-at s pos)) (w1 (bytes-u32-at s (fx+ pos 4)))
-             (w2 (bytes-u32-at s (fx+ pos 8))) (w3 (bytes-u32-at s (fx+ pos 12)))
-             (x (fxxor (fxxor w0 (fxshr w1 3)) (fxxor (fxshl w2 1) (fxshr w3 5)))))
-        (fxand (fxxor (fxxor x (fxshr x 11)) (fxxor (fxshr x 22) mtag)) 63))
+      (let* ((w1 (bytes-u64-at s (fx+ pos 8))) (w0 (bytes-u64-at s pos))
+             (h (u64-shr (u64* (u64-xor (u64-xor w0 (u64-rotl w1 17)) (u64-or mtag 0)) 11400714819323198485) 58)))
+        (if (fixnump h) h 0))
       (fxand (fxxor (if (fx< pos n) (byte s pos) 0) mtag) 63)))
 
   ;; Records one rendered block/tail span into 64-slot !i64-vec cache and decrements adaptive probe budget bc[391].
@@ -853,16 +852,16 @@
                      (push-esc-code-simd! s n2 hi (strbuf-push-byte! s2 c1) n2)
                      (push-esc-code-simd! s n1 hi s2 (bytes-find-html-special s n1)))))))))))
 
-  ;; Exact 8-byte SWAR equality mask (bit 8*k+7 set iff byte k of w equals b); carry-free on full 0..255 UTF-8.
-  (defmacro md-swar8-eq (w b)
-    (let ((cb (* b 72340172838076673)) (c7f (* 127 72340172838076673)) (c80 (* 128 72340172838076673)))
-      `(let ((__me (u64-xor ,w ,cb)))
-         (u64-and (u64-not (u64-or (u64+ (u64-and __me ,c7f) ,c7f) __me)) ,c80))))
-
-  ;; Exact 8-byte SWAR mask for all 5 HTML-special bytes {34 '"', 38 '&', 39 '\'', 60 '<', 62 '>'} via 3 checks (0..255 safe).
+  ;; Carry-free 14-op 8-byte SWAR mask for all 5 HTML-special bytes {34 '"', 38 '&', 39 '\'', 60 '<', 62 '>'} (0..255 UTF-8 exact).
   (defmacro md-swar8-html (w)
-    (let ((c01 72340172838076673) (c02 (* 2 72340172838076673)))
-      `(u64-or (md-swar8-eq ,w 34) (u64-or (md-swar8-eq (u64-or ,w ,c01) 39) (md-swar8-eq (u64-or ,w ,c02) 62)))))
+    (let ((c01 72340172838076673) (c02 (* 2 72340172838076673))
+          (c22 (* 34 72340172838076673)) (c27 (* 39 72340172838076673))
+          (c3e (* 62 72340172838076673)) (c7f (* 127 72340172838076673)) (c80 (* 128 72340172838076673)))
+      `(let* ((__hw ,w) (__lo (u64-and __hw ,c7f))
+              (__t0 (u64+ (u64-xor __lo ,c22) ,c7f))
+              (__t1 (u64+ (u64-xor (u64-or __lo ,c01) ,c27) ,c7f))
+              (__t2 (u64+ (u64-xor (u64-or __lo ,c02) ,c3e) ,c7f)))
+         (u64-and (u64-and (u64-not (u64-and __t0 (u64-and __t1 __t2))) (u64-not __hw)) ,c80))))
 
   ;; Compact push of low k (0..7) bytes of u64 word w into !strbuf (param 0 preserves PWF writable-proof hoisting).
   (defmacro md-push-u64-k! (sb w k)
@@ -927,15 +926,22 @@
         (t
          (bcache-put! bc (bcache-hash16 s lo hi mtag) lo (fx- hi lo) mtag off olen extra)))))
 
-  ;; Probes 64-slot bcache at s[pos..n) under mtag with O(1) tail/mid precheck and O(n) miss-byte budget; stores hit slot (or -1) in bc[394].
-  (def- bc-probe-open! ((bc !i64-vec) (s str) (pos i64) (n i64) (mtag i64) (need-lt bool)) -> !i64-vec
-    (if (or (fx<= (at bc 391) 0) (and need-lt (fx<= (at bc 393) 0)))
-      (put bc 394 -1)
-      (let* ((h (bcache-hash16 s pos n mtag)) (b (fx* h 6)) (clen (at bc (fx+ b 1))))
-        (if (and (fx> clen 0) (fx<= (fx+ pos clen) n) (fx= (at bc (fx+ b 2)) mtag))
-          (let ((r (span-eq-budget s pos (at bc b) clen)))
-            (if (fx> r 0) (put (put bc 391 64) 394 b) (put (bc-account! bc r clen) 394 -1)))
-          (put bc 394 -1)))))
+  ;; Read-only probe of 64-slot bcache at s[pos..n) under mtag: returns hit slot >= 0, -1 (no-op miss), -2 (O(1) reject), or <= -3 (-3 - clen full miss).
+  (def- bc-probe-ro ((bc &i64-vec) (s str) (pos i64) (n i64) (mtag i64) (need-lt bool)) -> i64
+    (let ((b391 (at bc 391)))
+      (if (or (fx<= b391 0) (and need-lt (fx<= (at bc 393) 0))) -1
+        (let* ((h (bcache-hash16 s pos n mtag)) (b (fx* h 6)) (bm (at bc (fx+ b 2))) (clen (at bc (fx+ b 1))))
+          (if (and (fx= bm mtag) (fx> clen 0) (fx<= (fx+ pos clen) n))
+            (let ((r (span-eq-budget s pos (at bc b) clen)))
+              (cond ((fx> r 0) b) ((fx= r 0) -2) (t (fx- -3 clen))))
+            -1)))))
+
+  ;; Applies adaptive budget update after bc-probe-ro (zero writes on empty miss or hit when bc[391] is already 64).
+  (def- bc-apply-probe! ((bc !i64-vec) (res i64)) -> !i64-vec
+    (cond ((fx>= res 0) (if (fx= (at bc 391) 64) bc (put bc 391 64)))
+          ((fx= res -1) bc)
+          ((fx= res -2) (put bc 391 (fx- (at bc 391) 1)))
+          (t (bc-account! bc -1 (fx- -3 res)))))
 
   ;; Probes 64-slot bcache for exact span s[lo..hi) under mtag when bc[391] > 0; returns (slot|-1) and updates budgets.
   (def- bc-find-exact ((bc &i64-vec) (s str) (lo i64) (hi i64) (mtag i64)) -> i64
@@ -1484,7 +1490,7 @@
             (_s2l (strbuf-len _s2)))
        (if (fx<= _s2l 3) _s2
          (let (((_bc1 !i64-vec)
-                (cond ((fx>= _hit 0) (put ,bc 391 64))
+                (cond ((fx>= _hit 0) (if (fx= (at ,bc 391) 64) ,bc (put ,bc 391 64)))
                       (_use (bc-put-if! ,bc ,s _sp ,hi ,mtag _o0 (fx- (fx- _s2l (if (fx= ,tag 1) 6 19)) _o0) 0))
                       (t (bc-put-if! ,bc ,s _sp ,hi ,mtag _o0 0 0)))))
            (stream-blocks-loop ,s ,nxt ,tcells ,seen-refs _s2 (fx- ,cap _s2l) 0 _bc1 ,cfg)))))
@@ -1496,8 +1502,8 @@
             (_cln (and (fx>= _lpk 0) (fx= (fxand (fxshr _lpk 27) 1) 1)))
             (_j (if (fx>= _lpk 0) (fx+ ,p (fxshr _lpk 28)) -1))
             (_cap (directcfg-cap ,cfg))
-            ((_bc0 !i64-vec) (if (fx>= _lpk 0) (bc-probe-open! ,bc ,s _p2 _phi 8 nil) ,bc))
-            (_hb (if (fx>= _lpk 0) (at _bc0 394) -1))
+            (_hb (if (fx>= _lpk 0) (bc-probe-ro ,bc ,s _p2 _phi 8 nil) -1))
+            ((_bc0 !i64-vec) (if (fx= _hb -1) ,bc (bc-apply-probe! ,bc _hb)))
             (_hbrk (if (fx>= _hb 0) (fx+ _p2 (at _bc0 (fx+ _hb 1))) -1))
             (_hit (and (fx>= _hb 0) (fx< _hbrk _phi) (fx= (byte ,s _hbrk) 91)))
             (_brk (cond (_hit _hbrk) ((fx>= _lpk 0) (find-para-clause-end ,s _p2 _phi)) (t -1))))
@@ -1598,8 +1604,8 @@
                     (_fmtag (fxor 5 (fxor (fxshl ,ch 4) (fxshl _fl 12))))
                     (_l1ok (and (fx< _tlo ,n) (fx> (at ,bc 391) 0)
                                 (let ((_fb (byte ,s ,nxt))) (and (not (fx= _fb ,ch)) (not (fx= _fb 32))))))
-                    ((_bc0 !i64-vec) (if _l1ok (bc-probe-open! ,bc ,s _tlo ,n _fmtag nil) (put ,bc 394 -1)))
-                    (_hb (at _bc0 394)))
+                    (_hb (if _l1ok (bc-probe-ro ,bc ,s _tlo ,n _fmtag nil) -1))
+                    ((_bc0 !i64-vec) (if (fx= _hb -1) ,bc (bc-apply-probe! ,bc _hb))))
                (if (fx>= _hb 0)
                  (let* (((_s1 !strbuf) (emit-fence-l1! ,s _il _ih ,nxt _tlo _tlo -1 _f3 ,sb ,rem ,cap))
                         (_o0 (strbuf-len _s1)))
@@ -1699,7 +1705,8 @@
         ((fx> mode 0)
          (let* ((ch (fxand mode 255)) (sub-ch (fxshr mode 8)))
            (if (and (fx= sub-ch 0) (fx= (byte s pos) ch))
-             (let* (((bc0 !i64-vec) (bc-probe-open! bc s pos n (fx+ ch 256) t)) (b (at bc0 394)))
+             (let* ((b (bc-probe-ro bc s pos n (fx+ ch 256) t))
+                    ((bc0 !i64-vec) (if (fx= b -1) bc (bc-apply-probe! bc b))))
                (if (fx>= b 0)
                  (let* ((end (fx+ pos (at bc0 (fx+ b 1))))
                         (nb (if (and (fx< end n) (fx<= (byte s end) 32)) (d-skip-blanks s end n) end))
@@ -1745,8 +1752,8 @@
          (let* ((b0 (byte s pos))
                 (try-bc (and (not (fx= b0 35)) (not (fx= b0 96)) (not (fx= b0 126))
                              (not (fx= b0 62)) (not (fx= b0 45)) (not (fx= b0 91))))
-                ((bc !i64-vec) (if try-bc (bc-probe-open! bc s pos n 1 nil) (put bc 394 -1)))
-                (b (at bc 394)))
+                (b (if try-bc (bc-probe-ro bc s pos n 1 nil) -1))
+                ((bc !i64-vec) (if (fx= b -1) bc (bc-apply-probe! bc b))))
            (cond
              ((fx>= b 0)
               (let* ((tc1 (fx+ tcells (at bc (fx+ b 5)))) (cur (strbuf-len sb)) (olen (at bc (fx+ b 4))))

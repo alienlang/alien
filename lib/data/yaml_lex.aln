@@ -110,9 +110,9 @@
       (let ((v (byte (hex-lut) b)))
         (if (fx< v 16) v -1))))
 
-  ;; Broadcasts byte c (0..255) across all 8 lanes of an untagged u64 (folds to one movabs; zero BigInt literals).
+  ;; Broadcasts byte c (0..255) across all 8 lanes of an untagged u64 (compile-time constant fold when c is a literal).
   (defmacro swar8-u64 (c)
-    `(u64* (u64 72340172838076673) (u64 ,c)))
+    (if (numberp c) (* 72340172838076673 c) `(u64* 72340172838076673 (u64-or ,c 0))))
 
   ;; Converts an 8-byte u64 high-bit mask (bits 7,15,..,63) directly to exact first byte offset 0..7 via unboxed l.ctz.
   (defmacro swar8-hit (m)
@@ -933,7 +933,7 @@
              (m0 (u64-or w (u64- w (swar8-u64 33))))
              (m1 (u64-or m0 (u64- (u64-xor w (swar8-u64 35)) (swar8-u64 1))))
              (m (u64-and (u64-or m1 (u64- (u64-xor w (swar8-u64 58)) (swar8-u64 1))) (swar8-u64 128))))
-        (if (u64= m (u64 0))
+        (if (u64= m 0)
           (scan-plain-block-swar7 s (fx+ i 8) n lut)
           (let ((hit (fx+ i (swar8-hit m))))
             (if (fx>= (byte s hit) 128)
@@ -952,7 +952,7 @@
              (m3 (u64-or m2 (u64- (u64-xor w (swar8-u64 58)) (swar8-u64 1))))
              (m4 (u64-or m3 (u64- (u64-xor hi (swar8-u64 123)) (swar8-u64 1))))
              (m (u64-and (u64-or m4 (u64- (u64-xor hi (swar8-u64 125)) (swar8-u64 1))) (swar8-u64 128))))
-        (if (u64= m (u64 0))
+        (if (u64= m 0)
           (scan-plain-flow-swar7 s (fx+ i 8) n lut)
           (let ((hit (fx+ i (swar8-hit m))))
             (if (fx>= (byte s hit) 128)
