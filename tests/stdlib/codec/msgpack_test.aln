@@ -544,6 +544,7 @@
                       ((res/Err _) nil)
                       ((res/Ok dv) (equal (mp/mp-body dv) (res/Some body))))))))))))
 
+;; Verifies that msgpack_checked/msgpack-ext-hdr-size matches wire encoding across every boundary.
 (def- ext-hdr-size-checked-regression? () -> bool
   (and (ext-hdr-one? 0 3)
        (ext-hdr-one? 1 2)
@@ -557,6 +558,108 @@
        (ext-hdr-one? 17 3)
        (ext-hdr-one? 255 3)
        (ext-hdr-one? 256 4)))
+
+;; Builds an array of n fixmaps >=256B covering 2-byte-key canonical pairs and trailing 3-element scalar arrays.
+(def- mk-mp-fixmaps ((i i64) (n i64) (sb !strbuf)) -> !strbuf
+  (if (fx>= i n) sb
+    (let* ((f8 (wire (list 136 162 97 116 97 162 99 116 2 162 105 100 1 162 111 107 195
+                           162 112 108 196 3 1 2 3 162 115 116 163 97 98 99
+                           162 116 114 205 1 2 162 120 121 147 245 203 63 240 0 0 0 0 0 0 192))))
+      (mk-mp-fixmaps (fx+ i 1) n (strbuf-push-str! sb f8)))))
+
+;; Fills an i64-vec from a list of tape words for forged-MTape tests.
+(def- fill-mp-tv ((xs (list i64)) (i i64) (v !i64-vec)) -> i64-vec
+  (if (null xs) v (fill-mp-tv (cdr xs) (fx+ i 1) (i64-vec-set v i (car xs)))))
+
+;; Verifies that mp-tape-emit-top returns 0 bytes on a forged tape word list.
+(def- mp-emit0? ((src str) (ws (list i64)) (tlen i64) (sz i64) (kc i64)) -> bool
+  (fx= (strbuf-len (mt/mp-tape-emit-top src (fill-mp-tv ws 0 (i64-vec-make (len ws) 0)) tlen 0 sz 7 64 kc (strbuf-new 32))) 0))
+
+;; Wire tape regressions: fixmap arrays, multi-array item counts, depth >16 unroll, UTF-8/dup 2B keys, logical limit n<len(s), trailing bytes, and forged MTape.
+(def- wire-tape-regressions? () -> bool
+  (let* ((arr-w (strbuf-to-str (mk-mp-fixmaps 0 10 (strbuf-push-byte! (strbuf-new 600) 154))))
+         (arr-trail (cat arr-w (wire (list 1))))
+         (pad250 (strbuf-to-str (strbuf-push-backref! (strbuf-push-byte! (strbuf-new 250) 120) 1 249)))
+         (mp-2arr (cat (wire (list 145 132 162 97 97 146 1 2 162 98 98 146 3 4 162 99 99 5 162 100 100 217 250)) pad250))
+         (mp-str8-nm (cat (wire (list 145 132 162 97 97 217 3 97 98 99 162 98 98 2 162 99 99 3 162 100 100 217 250)) pad250))
+         (mp-str8-can (cat (wire (list 145 132 162 97 97 163 97 98 99 162 98 98 2 162 99 99 3 162 100 100 217 250)) pad250))
+         (mp-u8-nm (cat (wire (list 145 132 162 97 97 204 1 162 98 98 2 162 99 99 3 162 100 100 217 250)) pad250))
+         (mp-u8-can (cat (wire (list 145 132 162 97 97 1 162 98 98 2 162 99 99 3 162 100 100 217 250)) pad250))
+         (mp-d2-arr (cat (wire (list 145 132 162 97 97 146 1 2 162 98 98 2 162 99 99 3 162 100 100 217 250)) pad250))
+         (mp-xm1-ic (cat (wire (list 159 132 162 97 97 1 162 98 98 2 162 99 99 3 162 100 100 217 250)) pad250 (wire (list 162 195 40))))
+         (mp-xm1-len (cat (wire (list 220 1 44 132 162 97 97 1 162 98 98 2 162 99 99 3 162 100 100 217 250)) pad250 (wire (list 162 195 40))))
+         (mp-m1-arr (cat (wire (list 145 132 162 97 97 1 162 98 98 2 162 99 99 217 250)) pad250 (wire (list 162 100 100 148 193))))
+         (mp-m1-map (cat (wire (list 146 132 162 97 97 1 162 98 98 2 162 99 99 3 162 100 100 217 250)) pad250 (wire (list 143 162 195 40 3))))
+         (d17-hdr (strbuf-to-str (strbuf-push-backref! (strbuf-push-byte! (strbuf-new 16) 145) 1 15)))
+         (d17-kv (cat d17-hdr (wire (list 146 131 162 97 98 1 162 99 100 2 162 101 102 3 217 250)) pad250))
+         (d18-kv (cat d17-hdr (wire (list 146 131 162 97 98 1 162 99 100 2 162 101 102 147 1 2 3 217 250)) pad250))
+         (bad-utf-2b (cat (wire (list 145 132 162 97 97 1 162 98 98 2 162 99 99 217 250)) pad250 (wire (list 162 195 40 3))))
+         (dup-2b (cat (wire (list 145 132 162 97 97 1 162 97 97 2 162 98 98 3 162 99 99 217 250)) pad250))
+         (bad-utf (wire (list 255 254)))
+         (m18 (wire (list 145 132 162 97 97 1 162 98 98 2 162 99 99 3 162 100 100 4))))
+    (and (match (mp/mp-decode arr-w)
+           ((res/Ok v)
+            (and (enc? v arr-w)
+                 (match (mp/mp-items v)
+                   ((res/Some xs)
+                    (and (fx= (length xs) 10)
+                         (match (mp/mp-entries (car xs)) ((res/Some es) (fx= (length es) 8)) (_ nil))))
+                   (_ nil))))
+           (_ nil))
+         (match (mp/mp-decode arr-trail)
+           ((res/Err msg) (equal msg "msgpack: trailing bytes"))
+           (_ nil))
+         (match (mp/mp-decode mp-2arr)
+           ((res/Ok v)
+            (and (enc? v mp-2arr)
+                 (match (mp/mp-items v) ((res/Some xs) (fx= (length xs) 1)) (_ nil))
+                 (res/ok-p (mp/mp-to-json v))))
+           (_ nil))
+         (match (mp/mp-decode mp-str8-nm)
+           ((res/Ok v) (enc? v mp-str8-can))
+           (_ nil))
+         (match (mp/mp-decode mp-u8-nm)
+           ((res/Ok v) (enc? v mp-u8-can))
+           (_ nil))
+         (match (mp/mp-decode-opts mp-d2-arr (mp/mp-opts 2 200000 67108864))
+           ((res/Err msg) (equal msg "msgpack: max-depth exceeded"))
+           (_ nil))
+         (match (mp/mp-decode-opts mp-xm1-ic (mp/mp-opts 64 15 67108864))
+           ((res/Err msg) (equal msg "msgpack: max-items exceeded"))
+           (_ nil))
+         (match (mp/mp-decode mp-xm1-len)
+           ((res/Err msg) (equal msg "msgpack: truncated input"))
+           (_ nil))
+         (match (mp/mp-decode mp-m1-arr)
+           ((res/Err msg) (equal msg "msgpack: truncated input"))
+           (_ nil))
+         (match (mp/mp-decode mp-m1-map)
+           ((res/Err msg) (equal msg "msgpack: truncated input"))
+           (_ nil))
+         (match (mp/mp-decode d17-kv)
+           ((res/Ok v)
+            (and (enc? v d17-kv)
+                 (match (mp/mp-items v) ((res/Some xs) (fx= (length xs) 1)) (_ nil))
+                 (res/ok-p (mp/mp-to-json v))))
+           (_ nil))
+         (match (mp/mp-decode d18-kv)
+           ((res/Ok v) (and (enc? v d18-kv) (res/ok-p (mp/mp-to-json v))))
+           (_ nil))
+         (match (mp/mp-decode bad-utf-2b)
+           ((res/Err msg) (equal msg "msgpack: invalid UTF-8"))
+           (_ nil))
+         (match (mp/mp-decode dup-2b)
+           ((res/Err msg) (equal msg "msgpack: duplicate map key"))
+           (_ nil))
+         (match (mt/mp-tape-decode-raw m18 17 (mt/make-mptapecfg 67108864 64 200000 t t))
+           ((res/Err msg) (equal msg "msgpack: truncated input"))
+           (_ nil))
+         (mp-emit0? bad-utf (list (fxor 8 (fxor (fxshl 2 4) (fxshl 0 32)))) 1 3 1)
+         (mp-emit0? "aa" (list (fxor 11 (fxshl 2 4)) (fxor 40 (fxshl 0 32)) (fxor 3 (fxshl 1 4))
+                               (fxor 40 (fxshl 0 32)) (fxor 3 (fxshl 2 4))) 5 9 5)
+         (mp-emit0? "aabb" (list (fxor 11 (fxshl 2 4)) (fxor 40 (fxshl 2 32)) (fxor 3 (fxshl 1 4))
+                                 (fxor 40 (fxshl 0 32)) (fxor 3 (fxshl 2 4))) 5 9 5)
+         (mp-emit0? "aa" (list (fxor 11 (fxshl 2 4)) (fxor 40 (fxshl 0 32)) (fxor 3 (fxshl 1 4))) 9 9 5))))
 
 ;; Returns the success marker only after every pure conformance section passes.
 (def main () -> str
@@ -580,4 +683,5 @@
     ((not (deep-wide-to-json-regression?)) "FAIL deep-wide mp-to-json O(N) regression")
     ((not (forged-tape-bounds-regression?)) "FAIL forged tape bounds regression")
     ((not (ext-hdr-size-checked-regression?)) "FAIL ext-hdr-size checked regression")
+    ((not (wire-tape-regressions?)) "FAIL wire tape regressions")
     (t "ALL_TESTS_PASSED")))
