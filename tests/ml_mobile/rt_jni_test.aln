@@ -247,6 +247,95 @@
   (print-err (cat "[FAIL] " msg))
   1)
 
+;; Direct tests use private slot storage, never a backdoor into the bridge's live table.
+(extern-c slot "ampk_jni_slot" ((p c-ptr) (size i64) (arg i64) (op i64)) -> i64)
+(extern-c buffers "ampk_jni_buffers" ((op i64) (p i64) (cap i64) (src i64) (scap i64) (n i64) (flags i64)) -> i64)
+(extern-c copy-size "ampk_jni_bytes" ((p i64) (n i64) (cap i64) (width i64)) -> i64)
+(extern-c sampling "ampk_jni_sampling" ((p c-ptr) (size i64)) -> i64)
+(extern-c result-code "ampk_jni_result" ((rc i64) (value i64) (status i64)) -> i64)
+
+(extern-c path-copy "ampk_jni_path" ((src c-ptr) (cap i64) (dst c-ptr) (size i64) (n i64)
+                                     (threads i64) (weights i64) (ceiling i64)) -> i64)
+(extern-c error-copy "ampk_jni_error" ((dst c-ptr) (size i64) (src c-ptr) (n i64)) -> i64)
+
+;; Exact-fit path and diagnostic truncation, with a canary beyond the terminator.
+(def- check-strings ((p int)) -> bool !ffi
+  (let ((dst (ffi-ptr-add p 4096)))
+    (ffi-memset p 97 8192)
+    (and (fx= (path-copy p 4095 dst 4096 4095 0 0 0) 0) (fx= (ffi-read-u8 dst 4095) 0)
+         (fx= (path-copy p 4096 dst 4096 4096 0 0 0) -1) (fx= (path-copy p 1 dst 4096 2 0 0 0) -2)
+         (fx= (path-copy 0 1 dst 4096 1 0 0 0) -2) (fx= (path-copy p 1 dst 4096 1 0 0 -1) -1)
+         (fx= (error-copy dst 160 p 4096) 159) (fx= (ffi-read-u8 dst 159) 0) (fx= (ffi-read-u8 dst 160) 97)
+         (fx= (error-copy dst 160 0 0) 0) (fx= (ffi-read-u8 dst 0) 0))))
+
+;; Fill all slots and exercise both exclusive transitions at every index, including encoded slot 64.
+(def- fill-slots ((p int) (i i64)) -> bool !ffi
+  (if (fx= i 64) (fx= (slot p 1024 4096 0) -3)
+    (let ((model (fx+ 4096 i)) (h (fx+ 129 i)))
+      (and (fx= (slot p 1024 model 0) h)
+           (fx= (slot p 1024 h 1) model) (fx= (slot p 1024 h 1) 1) (fx= (slot p 1024 h 2) 1)
+           (fx= (slot p 1024 h 3) model) (fx= (slot p 1024 h 3) 1)
+           (fill-slots p (fx+ i 1))))))
+
+;; Reuse one slot, reject an old release during the new lease, then jump to the final generation.
+(def- check-slots ((p int)) -> bool !ffi
+  (and (fx= (slot 0 1024 4096 0) 0) (fx= (slot p 1023 4096 0) 0) (fill-slots p 0)
+       (fx= (slot p 1024 -1 1) 0) (fx= (slot p 1024 1 1) 0) (fx= (slot p 1024 128 1) 0)
+       (fx= (slot p 1024 193 1) 0) (fx= (slot p 1024 2147483777 1) 0)
+       (fx= (slot p 1024 129 2) 4096) (fx= (slot p 1024 8192 0) 257)
+       (fx= (slot p 1024 257 1) 8192) (fx= (slot p 1024 129 3) 1)
+       (fx= (slot p 1024 257 2) 1) (fx= (slot p 1024 257 3) 8192)
+       (fx= (slot p 1024 129 2) 1) (fx= (slot p 1024 257 2) 8192)
+       (progn
+         (ffi-write-i32 p 8 16777214)
+         (and (fx= (slot p 1024 4096 0) 2147483521) (fx= (slot p 1024 2147483521 2) 4096)
+              (fx= (slot p 1024 4096 0) -3) (fx= (slot p 1024 129 1) 1)
+              (fx= (slot p 1024 192 2) 4159) (fx= (slot p 1024 4096 0) 320)))))
+
+;; Differential checks around random 4*n boundaries. High-bit handles must never alias live slots.
+(def- fuzz-jni ((p int) (left i64) (seed i64)) -> bool !ffi
+  (if (fx= left 0) t
+    (let* ((n (fxmod (fx* seed 48271) 2147483647)) (size (fx* n 4))
+           (cap (fx+ size (fx- (fxmod n 7) 3))) (addr (fx+ 16 (fxmod left 4)))
+           (h (fx+ (fxshl n 31) (fx+ 129 (fxmod left 64)))))
+      (and (fx= (slot p 1024 h 2) 0)
+           (fx= (buffers 1 addr cap 0 0 n 0) (if (and (fx= addr 16) (fx>= cap size)) 0 -2))
+           (fx= (copy-size 8 n cap 4) (if (fx>= cap size) size -2))
+           (fuzz-jni p (fx- left 1) n)))))
+
+;; Pin empty versus null, int32 saturation, size_t wrap, byte versus word alignment and signed returns.
+(def- check-buffers () -> bool !ffi
+  (and (fx= (buffers 0 4 8589934592 0 -2 0 0) 2147483647)
+       (fx= (buffers 0 4 7 3 1 1 0) 1) (fx= (buffers 0 4 7 3 0 1 0) -2)
+       (fx= (buffers 0 4 4 0 0 0 -1) -1) (fx= (buffers 1 4 8589934587 0 0 2147483647 0) -2)
+       (fx= (buffers 2 5 8 0 0 0 0) -2) (fx= (buffers 3 5 8 0 0 0 0) 0)
+       (fx= (buffers 4 4 8 7 -1 0 0) -2) (fx= (buffers 5 4 4 8 2047 0 0) -2)
+       (fx= (buffers 5 4 4 8 2048 0 0) 0) (fx= (copy-size 0 0 0 1) 0)
+       (fx= (copy-size 8 -1 4096 1) -2) (fx= (copy-size 8 2147483648 8589934592 4) -2)
+       (fx= (copy-size 8 2147483647 8589934588 4) 8589934588)
+       (fx= (result-code 0 17 0) 17) (fx= (result-code 4 17 0) -4) (fx= (result-code 4 17 1) 4)))
+
+;; Probe binary64 endpoints without depending on the model's vocabulary or logits.
+(def- check-sampling ((p int)) -> bool !ffi
+  (fc/write-sampling p 0.001 0 1.0 0.0 10.0 0)
+  (and (fx= (sampling p 47) 1) (fx= (sampling p 48) 0)
+       (progn (ffi-write-f64 p 0 0.00099) (fx= (sampling p 48) 1))
+       (progn (fc/write-sampling p 100.0 -1 1.0 1.0 1.0 0) (fx= (sampling p 48) 1))
+       (progn (ffi-write-i32 p 8 0) (fx= (sampling p 48) 0))
+       (progn (ffi-write-f64 p 16 0.0) (fx= (sampling p 48) 1))
+       (progn (fc/write-sampling p 0.0 1 1.0 1.0001 1.0 0) (fx= (sampling p 48) 1))
+       (progn (fc/write-sampling p 0.0 1 1.0 0.0 10.001 0) (fx= (sampling p 48) 1))))
+
+;; The driver runs the production object under each compiler, sanitizer and Memcheck.
+(def- check-native () -> bool (!ffi !io)
+  (let* ((p (fc/xalloc 8192))
+         (ok (and (not (= p 0)) (check-slots p) (fuzz-jni p 10000 72871)
+                  (check-buffers) (check-sampling p) (check-strings p))))
+    (fc/xfree p)
+    (if ok (print "[PASS] jni_native: 64 slots, busy/ABA/retirement, sampling and 10000 boundary cases")
+      (fail "jni_native slot, fuzz, buffer or sampling contract"))
+    ok))
+
 ;; ---- Whisper JNI checks ----
 
 ;; Test Whisper JNI negative paths (null/short/misaligned/non-direct/over-window/VAD handle + VAD-on-Whisper)
@@ -682,7 +771,7 @@
        (let ((env (make-mock-env)))
          (if (= env 0)
            (progn (fail "mock JNIEnv alloc failed") 1)
-           (let* ((ok1 (check-jni-text env (nth 1 argv)))
+           (let* ((ok1 (and (check-native) (check-jni-text env (nth 1 argv))))
                   (ok2 (cond
                          ((not ok1) nil)
                          ((fx>= argc 4) (check-speech-and-vision env (nth 2 argv) (nth 3 argv)

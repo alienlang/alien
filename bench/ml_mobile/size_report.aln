@@ -932,9 +932,13 @@
                 (f-objs (compile-android-units acc-cc (shipping-full-c-units) dir 80 nil))
                 (v-objs (compile-android-units acc-cc (shipping-vision-c-units) dir 120 nil))
                 (fsb (build-fs-native-objs "elf64" "macos" "14.0" dir "android" t))
-                (cop (car fsb))
+                ;; All Android shared profiles need the JNI leaves, but no runtime archive does.
+                (jni-native (cat dir "/jni_native.o"))
+                (cop (if (fx= (at (car fsb) 0) 0)
+                       (build-fs-leaf-obj "lib/ml_mobile/jni_native.aln" "xa-mlm-jni-src" "aarch64-none"
+                                          "elf64" "macos" "14.0" jni-native) (car fsb)))
                 (wt (build-wt dir "android" "aarch64-none" ""))
-                (op-objs (append (cdr fsb) (list (car wt))))
+                (op-objs (append (cdr fsb) (list (car wt) jni-native)))
                 (sp-objs (append op-objs (cdr wt)))
                 (e10b (if (fx= (at cop 0) 0)
                         (build-e10-set-loop (e10-shipping-specs) "aarch64-none" dir "and" nil)
