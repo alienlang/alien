@@ -310,8 +310,10 @@ for Apple Silicon ARM64 Mach-O 64), so object code generation is untouched as we
 
 - **ELF64 relocatable objects (`x86-64-linux`, `aarch64-linux`, `x86-64-linux-android`, `aarch64-linux-android`)**:
   - **Function model from the object itself**: function symbols of `.text` give the boundaries; `xfn_<fid>` labels are
-    named through the `xen_<fid>` name strings in `.data`, lifted lambdas through their `xclo_lam_*` closure labels,
-    and the source scanner supplies the lines exactly as for static ELF.
+    named through the `xen_<fid>` name strings in `.data` (augmented by `cmod` function names in `xa-dwo-cmod-extra`),
+    lifted lambdas through the pre-shake lambda-owner map carried in `xa-dwo-cmod-extra` (seeded from `xcmdata` so
+    `<owner>.lambda<idx>` names survive shaking of unreferenced `xclo_lam_*` closure records, merged with any remaining
+    object `xclo_lam_*` symbols), and the source scanner supplies the lines exactly as for static ELF.
   - **Relocations & `.eh_frame`**: the same DWARF sections are emitted with `.text` offsets, plus
     `.rela.debug_info`, `.rela.debug_line`, `.rela.debug_aranges`, `.rela.debug_frame`, and an `SHF_ALLOC` `.eh_frame`
     (`SHT_X86_64_UNWIND` on x86-64, `SHT_PROGBITS` on AArch64, CIE augmentation `"zR"` with `DW_EH_PE_pcrel |
