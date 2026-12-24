@@ -1,4 +1,4 @@
-;;; xa_lean_selftest_t18a.aln -- the Wave-T18 Pillar A self-test suite for alien-lean: record patterns, type
+;;; xa_lean_selftest_record_patterns.aln -- the Wave-T18 Pillar A self-test suite for alien-lean: record patterns, type
 ;;; patterns, typed `match` and the optional binding forms, extracted to the untyped AVal model and proved by the live
 ;;; Lean 4 kernel with 0 sorry; every kernel negative (a false claim such as "(: n i64) accepts 2^60") must be
 ;;; refuted, and every unmodelled or malformed form must be rejected at extraction for its own reason.

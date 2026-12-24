@@ -180,12 +180,12 @@
       (and (not (null st)) (not (nth 3 st)) (fx= (fxand (nth 2 st) 61440) 32768) (not (fx= (fxand (nth 2 st) 292) 0))))))
 
 ;; Filter sys-readdir entries (excluding hidden dotfiles) by prefix, suffix, exclusion, and regular-file status.
-(def xrt-filter-dir-files (abs-dir rel-dir entries pfx sfx excl acc) !fs-ro
+(def xrt-filter-dir-files (abs-dir rel-dir entries pfx sfx excl acc) (!fs-ro !try)
   (if (null entries) (s/sort-strings acc)
     (let* ((nm (car entries))
            (ok (and (fx> (len nm) 0) (not (fx= (at nm 0) 46)) (or (fx= (len pfx) 0) (s/starts-with nm pfx))
                     (or (fx= (len sfx) 0) (s/ends-with nm sfx)) (or (null excl) (not (equal nm excl)))
-                    (sh/file-p (sh/path-join abs-dir nm)))))
+                    (fx= (exp-manifest/xrt-entry-kind (sh/path-join abs-dir nm)) 32768))))
       (xrt-filter-dir-files abs-dir rel-dir (cdr entries) pfx sfx excl (if ok (cons (sh/path-join rel-dir nm) acc) acc)))))
 
 ;; Tail-recursively process directory entries for `xrt-src-files`, failing closed on `lstat` errors or symlinks.
@@ -216,11 +216,12 @@
       (xrt-src-files-work (list (cons abs-dir "src")) "xa_compiler_all.aln" nil))))
 
 ;; List sorted repo-relative regular files under rel-dir matching optional prefix, suffix, and exclusion.
-(def xrt-list-matching-files (repo-root rel-dir pfx sfx excl) !fs-ro
+(def xrt-list-matching-files (repo-root rel-dir pfx sfx excl) (!fs-ro !try)
   (let ((abs-dir (sh/path-join repo-root rel-dir)))
-    (if (not (sh/dir-p abs-dir))
-      nil
-      (xrt-filter-dir-files abs-dir rel-dir (sys-readdir abs-dir) pfx sfx excl nil))))
+    (if (not (fx= (exp-manifest/xrt-entry-kind abs-dir) 16384)) nil
+      (let ((entries (sys-readdir-result abs-dir)))
+        (if (numberp entries) (error (cat "cannot read " abs-dir " (errno " (str entries) ")"))
+          (xrt-filter-dir-files abs-dir rel-dir entries pfx sfx excl nil))))))
 
 ;; Parse NUL-delimited /proc/self/environ into a map keeping only keys in want-set (zero forks).
 (def- xrt-parse-proc-env-loop ((buf str) (pos i64) (n i64) (want xrt-str-set) (acc (map str str))) -> (map str str)
@@ -1727,38 +1728,11 @@
 ;;; Section 8: Suite Construction & Command Runners (test, examples, verify, all, fuzz)
 ;;; ============================================================================
 
-;; Collect xa_*.aln files from tool shard subdirectories under tools/ (excluding cli, scripts, bootstrap, ci).
-(def- xrt-tool-shard-files-loop (repo-root tools-abs entries acc) !fs-ro
-  (if (null entries)
-    acc
-    (let ((e (car entries)))
-      (if (or (equal e ".")
-              (equal e "..")
-              (s/starts-with e ".")
-              (equal e "cli")
-              (equal e "scripts")
-              (equal e "bootstrap")
-              (equal e "ci"))
-        (xrt-tool-shard-files-loop repo-root tools-abs (cdr entries) acc)
-        (let ((sub-abs (sh/path-join tools-abs e)))
-          (if (sh/dir-p sub-abs)
-            (let ((rel-dir (cat "tools/" e)))
-              (xrt-tool-shard-files-loop repo-root tools-abs (cdr entries)
-                (append acc (xrt-list-matching-files repo-root rel-dir "xa_" ".aln" nil))))
-            (xrt-tool-shard-files-loop repo-root tools-abs (cdr entries) acc)))))))
-
-;; Discover all xa_*.aln tool shard files across tools/<subdir>/ (excluding tools/cli/).
-(def- xrt-tool-shard-files (repo-root) !fs-ro
-  (let ((tools-abs (sh/path-join repo-root "tools")))
-    (if (not (sh/dir-p tools-abs))
-      nil
-      (xrt-tool-shard-files-loop repo-root tools-abs (s/sort-strings (sys-readdir tools-abs)) nil))))
-
 ;; Tail-recursively prepend elements of `xs` onto `acc` in reverse order.
 (def- xrt-rev-onto (xs acc) (if (null xs) acc (xrt-rev-onto (cdr xs) (cons (car xs) acc))))
 
 ;; Tail-recursively collect regular `.aln` files across an ordered list of pillar `lib/<sub/>` dirs preserving order.
-(def- xrt-list-pillar-files (repo-root dirs acc) !fs-ro
+(def- xrt-list-pillar-files (repo-root dirs acc) (!fs-ro !try)
   (if (null dirs) (reverse acc)
     (xrt-list-pillar-files repo-root (cdr dirs)
       (xrt-rev-onto (xrt-list-matching-files repo-root (car dirs) "" ".aln" nil) acc))))
@@ -1767,8 +1741,7 @@
 ;; stack pillar lib dirs and tool entrypoints listed here are already formatter-clean; lib/dw is not yet.
 (def xrt-fmt-check-files (repo-root) (!fs-ro !try)
   (let* ((src-fs (xrt-src-files repo-root))
-         (tool-fs (xrt-list-matching-files repo-root "tools" "xa_" ".aln" nil))
-         (tool-shard-fs (xrt-tool-shard-files repo-root))
+         (tool-fs (exp-manifest/xrt-fmt-check-tool-files repo-root))
          (tool-main-fs (list "tools/cli/xa_compiler_main.aln" "tools/mvc/alien_mvc.aln" "tools/ml/alien_serve.aln"
                              "tools/os_lean_extract.aln"))
          (lib-fs (xrt-list-matching-files repo-root "lib" "" ".aln" nil))
@@ -1781,7 +1754,7 @@
          (bench-fs (exp-manifest/xrt-fmt-check-bench-files))
          (script-fs (xrt-list-matching-files repo-root "tools/scripts" "" ".aln" nil))
          (test-fs (cons "tests/pgo/run_pgo_tests.aln" (exp-manifest/xrt-fmt-check-test-files))))
-    (append src-fs tool-fs tool-shard-fs tool-main-fs lib-fs ml-fs pillar-fs ex-fs bench-fs script-fs test-fs)))
+    (append src-fs tool-fs tool-main-fs lib-fs ml-fs pillar-fs ex-fs bench-fs script-fs test-fs)))
 
 ;; Turn pure library rows into ordinary runner command jobs, keeping submission order.
 (def- xrt-lib-cmd-jobs ((repo str) env-pairs cwd (specs (list exp-manifest/XrtLibJobSpec)) (acc (list xrt-job))) -> (list xrt-job)
@@ -2787,6 +2760,33 @@
          (_w7g (write-file (sh/path-join dd-src "xa_c.aln") dd-embed)))
     f14e))
 
+;; Check root-only exclusions, nested shards, and no-follow boundaries in a disposable formatter tree.
+(def- xrt-st-tool-files (root tools f) (!io !fs !exec !try)
+  (let* ((alias (sh/path-join root "alias"))
+         (_dirs (and (sh/mkdir-p (sh/path-join tools "lean/cli/scripts")) (sh/mkdir-p (sh/path-join tools "ci")) (sh/mkdir-p alias)))
+         (_top (write-file (sh/path-join tools "xa_top.aln") ""))
+         (_skip (write-file (sh/path-join tools "ci/xa_skip.aln") ""))
+         (_shard (write-file (sh/path-join tools "lean/cli/scripts/xa_nested.aln") ""))
+         (leaf (sh/exec-cmd (list "ln" "-s" "../xa_top.aln" (sh/path-join tools "lean/xa_link.aln")) ""))
+         (link (sh/exec-cmd (list "ln" "-s" "../tools" (sh/path-join alias "tools")) ""))
+         (alias-dir (sh/exec-cmd (list "ln" "-s" "cli" (sh/path-join tools "lean/alias")) ""))
+         (files (exp-manifest/xrt-fmt-check-tool-files root))
+         (bad (xa-try (lambda () (exp-manifest/xrt-fmt-check-tool-files alias))))
+         (f1 (xrt-st-check (and (fx= (at leaf 0) 0) (fx= (at link 0) 0) (fx= (at alias-dir 0) 0) (not (eq (at bad 0) 'ok))
+                                (equal files (list "tools/xa_top.aln" "tools/lean/cli/scripts/xa_nested.aln")))
+               "tool formatter followed a link or skipped a nested shard" f))
+         (dir (sh/path-join tools "lean/cli/scripts"))
+         (lock (sh/exec-cmd (list "chmod" "0444" dir) ""))
+         (privileged (sys-eaccess-x dir))
+         (fmt (xa-try (lambda () (exp-manifest/xrt-fmt-check-tool-files root))))
+         (flat (xa-try (lambda () (xrt-list-matching-files root "tools/lean/cli/scripts" "" ".aln" nil))))
+         (restore (sh/exec-cmd (list "chmod" "700" dir) ""))
+         (msg (cat "cannot lstat entry: " dir "/xa_nested.aln")))
+    (xrt-st-check (and (fx= (at lock 0) 0) (fx= (at restore 0) 0)
+                       (if privileged (progn (print "[SKIP] chmod 0444: directory remains searchable") t)
+                         (and (eq (at fmt 0) 'err) (equal (at fmt 1) msg) (eq (at flat 0) 'err) (equal (at flat 1) msg))))
+      "formatter or flat matcher missed chmod 0444 lstat failure" f1)))
+
 ;; Run summary-selftest Cases 4-6b covering parallel wave throttling, ordering, LOG_SAVE_PATH, failures, SIGKILL, and mixed actors.
 (def- xrt-st-wave-cases (tdir dd-root dd-src f) (!io !fs !exec !actors !try)
   (let* (;; Case 4: parallel wave (max 2 concurrent, 4 jobs -> throttling + sleep skew + order + LOG_SAVE_PATH)
@@ -2907,7 +2907,8 @@
              (dd-src (sh/path-join dd-root "src"))
              (f1 (xrt-st-serial-cases 0))
              (f2 (xrt-st-dup-defs-cases dd-root dd-tools dd-src f1))
-             (f3 (xrt-st-wave-cases tdir dd-root dd-src f2))
+             (f2a (xrt-st-tool-files dd-root dd-tools f2))
+             (f3 (xrt-st-wave-cases tdir dd-root dd-src f2a))
              (f4 (xrt-st-cli-and-accounting-cases self-exe f3)))
         (progn
           (sh/rm-rf tdir)
