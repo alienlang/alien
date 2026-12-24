@@ -7,7 +7,7 @@
 ;;; open-scan oracles are Pure Alien in their drivers), then its mutant check. Section 11 adds the durable reply
 ;;; transition matrix (c_core_durable_suite.aln) and rotation retry injections in the real-engine driver.
 ;;; Section 12 checks vector heap admission, export reservations and receipt commits (c_core_vec_reserve_suite.aln).
-;;; Section 13 checks RPC admission, wait selection and trap precedence (c_core_rpc_suite.aln).
+;;; Section 13 checks RPC admission, wait selection and trap precedence (c_core_rpc_driver.aln).
 
 (module c_core_test_core_s_helpers
   (import sh :as sh)
@@ -1153,7 +1153,7 @@
   (def- reply-mut ((before str) (after str) (id i64)) -> (vec str)
     (vec before after (cat "[FAIL] core_s reply edge " (str id))))
 
-  ;; Worker exits, admission precedence, retry limits and public length publication.
+  ;; Worker exits, admission precedence, retry limits, public lengths and recovery slot selection.
   (def- reply-mutants () -> (list (vec str))
     (list (reply-mut "(= shut 0) (return 1)" "(= shut 0) (return 0)" 1)
           (reply-mut "(return (if (!= err 0) 1 0))" "(return 0)" 2)
@@ -1206,7 +1206,32 @@
           (reply-mut "(call-leaf adm_s_map_status 2 got)" "-16" 48)
           (reply-mut "(>= need 1) (<= need 4194304)" "(>= need -1) (<= need 4194304)" 49)
           (reply-mut "(return (if (!= err 0) 1 0))" "(return err)" 50)
-          (reply-mut "(return (if (!= err 0) 1 0))" "(return (if (> err 0) 1 0))" 51)))
+          (reply-mut "(return (if (!= err 0) 1 0))" "(return (if (> err 0) 1 0))" 51)
+          (reply-mut "(!= hint 0) (return 2)" "(= hint 0) (return 2)" 52)
+          (reply-mut "(= a 65536) (= b -1)" "(= a 65535) (= b -1)" 53)
+          (reply-mut "(= b 65536) (= a -1)" "(= b 65535) (= a -1)" 54)
+          (reply-mut "(= a 65536) (= b -1)" "(= a 65536) (<= b 0)" 55)
+          (reply-mut "(= b 65536) (= a -1)" "(= b 65536) (<= a 0)" 56)
+          (reply-mut "(= a 65536) (= b -1)" "(>= a 65535) (= b -1)" 57)
+          (reply-mut "(= b 65536) (= a -1)" "(>= b 65535) (= a -1)" 58)
+          (reply-mut "(or (< a 0) (< b 0)) (return -17)" "(< b 0) (return -17)" 59)
+          (reply-mut "(or (< a 0) (< b 0)) (return -17)" "(< a 0) (return -17)" 60)
+          (reply-mut "(u< hint 2)" "(u< hint 1)" 61)
+          (reply-mut "(u< hint 2) (return hint)" "(u< hint 2) (return 1)" 62)
+          (reply-mut "(= a b) (return 2)" "(= a b) (return 0)" 63)
+          (reply-mut "(> a b) 0 1" "(< a b) 0 1" 64)
+          (reply-mut "(> a b) 0 1" "(> a b) 0 0" 65)
+          (reply-mut "(or (= hint 0) (= hint -13))" "(= hint -13)" 67)
+          (reply-mut "(or (= hint 0) (= hint -13))" "(= hint 0)" 68)
+          (reply-mut "(or (= a 65536) (= b 65536))" "(= b 65536)" 69)
+          (reply-mut "(or (= a 65536) (= b 65536))" "(= a 65536)" 70)
+          (reply-mut "(= b 65536)) 2 hint" "(>= b 65535)) 2 hint" 71)
+          (reply-mut "(!= phase 2) (return -1)" "(= phase 4) (return -1)" 72)
+          (reply-mut "(= mode 4) gen 0" "(= mode 4) 0 0" 73)
+          (reply-mut "(= mode 4) -17 1" "(= mode 4) 0 1" 74)
+          (reply-mut "(!= mode 3)" "(= mode 1)" 73)
+          (reply-mut "(!= (call-leaf adm_s_pu32 buf 65532)" "(< (call-leaf adm_s_pu32 buf 65532)" 75)
+          (reply-mut "(u> gen 1152921504606846975)" "(u>= gen 1152921504606846975)" 77)))
 
   ;; The standalone RPC gate and the full core runner share both linked drivers and their mutants.
   (def run-rpc-checks ((root str) (wd str) (cc str) (tgt str)) -> i64 (!io !fs !fs-ro !exec)

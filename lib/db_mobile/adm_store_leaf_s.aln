@@ -531,15 +531,27 @@
         (set! i (+ i 1)))
       (return (if (> acc 0) acc 0)))))
 
-;; Plan open-phase decisions: mode 0=unsealed_slot_select, 1=suspect_batch, 2=inspect_round, 3=open_end_validate.
+;; OPEN_SELECT returns 0/1 for one slot, 2 for both. Cache lengths use -1 for missing, not a short read.
+;; Hints: key present, cached pick, single-send status. Verified ranks: -17 sealed, 0 invalid, else generation.
+(def adm_s_slot_plan ((phase i64) (a i64) (b i64) (hint i64)) -> i64
+  (if (= phase 0)
+    (progn
+      (if (!= hint 0) (return 2))
+      (if (and (= a 65536) (= b -1)) (return 0))
+      (return (if (and (= b 65536) (= a -1)) 1 2))))
+  (if (= phase 1)
+    (progn
+      (if (or (< a 0) (< b 0)) (return -17))
+      (if (u< hint 2) (return hint))
+      (if (= a b) (return 2))
+      (return (if (> a b) 0 1))))
+  (if (!= phase 2) (return -1))
+  (if (or (= hint 0) (= hint -13)) (return hint))
+  (return (if (or (= a 65536) (= b 65536)) 2 hint)))
+
+;; Plan open-phase decisions: 1=suspect_batch, 2=inspect_round, 3=open_end_validate.
 (def adm_s_open_flow_plan ((mode i64) (buf (slice u8)) (vals (ptr i64)) (out (ptr i64 mut))) -> i64
   (if (ptr-null? vals) (return -1))
-  (if (= mode 0)
-    (let ((ok0 i64 (ptr-load-i64 vals 0)) (ok1 i64 (ptr-load-i64 vals 1))
-          (g0 i64 (ptr-load-i64 vals 2)) (g1 i64 (ptr-load-i64 vals 3)))
-      (if (or (and (!= ok0 0) (= ok1 0)) (and (!= ok0 0) (!= ok1 0) (u> g0 g1))) (return 0))
-      (if (or (and (!= ok1 0) (= ok0 0)) (and (!= ok0 0) (!= ok1 0) (u> g1 g0))) (return 1))
-      (return 2)))
   (if (= mode 1)
     (let* ((fsz i64 (ptr-load-i64 vals 0)) (sl i64 (ptr-load-i64 vals 1))
            (fit i64 (ptr-load-i64 vals 2)) (bb i64 (ptr-load-i64 vals 3))
@@ -734,7 +746,8 @@
         (return 1))))
   (return 0))
 
-;; ADMN/ADMS inspection: mode 0=find_manifest_seg_meta(out={len,crc}), 1=is_sealed_manifest(out[0]=crc), 2=adms_kind.
+;; ADMN/ADMS inspection: 0=segment metadata, 1=CRC-checked seal verdict, 2=ADMS kind, 3=seal candidate.
+;; Mode 4 ranks a slot for plaintext recovery, sharing the same header checks and CRC as mode 1.
 (def adm_s_admn_seg_meta_and_seal ((mode i64) (buf (ptr u8)) (blen i64) (name (ptr u8)) (nlen i64) (out (ptr i64 mut))) -> i64
   (if (ptr-null? buf) (return 0))
   (if (= mode 0)
@@ -756,28 +769,24 @@
                     (return 1)))))
             (set! off (+ off 72)) (set! i (+ i 1)))
           (return 0)))))
-  (if (= mode 1)
-    (progn
-      (if (or (ptr-null? out) (!= blen 65536) (!= (call-leaf adm_s_pu32 buf 0) 1313686593)
-              (!= (call-leaf adm_s_pu32 buf 4) 1)
-              (!= (call-leaf adm_s_pu32 buf 65532) (bit-and (ptr-load-i64 out 0) 4294967295))) (return 0))
-      (let ((gen i64 (call-leaf adm_s_pu64 buf 8)) (dm i64 (at buf 16))
-            (dc i64 (at buf 17)) (fl i64 (call-leaf adm_s_pu16 buf 18)))
-        (if (or (< gen 1) (u> gen 1152921504606846975)) (return 0))
-        (if (not (or (and (= dm 0) (= dc 0)) (and (or (= dm 1) (= dm 2)) (or (= dc 1) (= dc 2))))) (return 0))
-        (return (if (and (!= (bit-and fl 1) 0) (!= (bit-and fl 14) 0)) 1 0)))))
   (if (= mode 2)
     (progn
       (if (or (< blen 9) (!= (call-leaf adm_s_pu32 buf 0) 1397572673)) (return 0))
       (let ((k i64 (at buf 8))) (return (if (and (>= k 1) (<= k 6)) k 0)))))
-  (if (= mode 3)
+  (if (or (= mode 1) (= mode 3) (= mode 4))
     (progn
-      (if (or (!= blen 65536) (!= (call-leaf adm_s_pu32 buf 0) 1313686593) (!= (call-leaf adm_s_pu32 buf 4) 1)) (return 0))
+      (if (or (!= blen 65536) (!= (call-leaf adm_s_pu32 buf 0) 1313686593)
+              (!= (call-leaf adm_s_pu32 buf 4) 1)) (return 0))
+      (if (!= mode 3)
+        (progn
+          (if (ptr-null? out) (return 0))
+          (if (!= (call-leaf adm_s_pu32 buf 65532) (bit-and (ptr-load-i64 out 0) 4294967295)) (return 0))))
       (let ((gen i64 (call-leaf adm_s_pu64 buf 8)) (dm i64 (at buf 16))
             (dc i64 (at buf 17)) (fl i64 (call-leaf adm_s_pu16 buf 18)))
         (if (or (< gen 1) (u> gen 1152921504606846975)) (return 0))
         (if (not (or (and (= dm 0) (= dc 0)) (and (or (= dm 1) (= dm 2)) (or (= dc 1) (= dc 2))))) (return 0))
-        (return (if (and (!= (bit-and fl 1) 0) (!= (bit-and fl 14) 0)) 1 0)))))
+        (if (and (!= (bit-and fl 1) 0) (!= (bit-and fl 14) 0)) (return (if (= mode 4) -17 1)))
+        (return (if (= mode 4) gen 0)))))
   (return 0))
 
 ;; Zero-GC fused ADMQ v1 framing & policy bitmask (caller passes HW CRC32C); bit0=disallowed,1=vec_lc,2=mat,3=valid (-1 on NULL buf).
@@ -843,7 +852,7 @@
     (if (or (!= hc 0) (!= hs 0) (!= ev 0)) (return 5))
     (return 6)))
 
-;; Core/store guards: 0=errno, 1=open_select_pre, 3=open_load_mmap, 4=req_span, 5=vec_mmap_post, 6=ckpt_seg_bounds.
+;; Core/store guards: 0=errno, 3=open_load_mmap, 4=req_span, 5=vec_mmap_post, 6=ckpt_seg_bounds.
 (def adm_s_core_op_guard ((mode i64) (vals (ptr i64)) (out (ptr i64 mut))) -> i64
   (if (ptr-null? vals) (return -1))
   (if (= mode 0)
@@ -858,13 +867,6 @@
       (if (= op 7) (progn (if (= ec 0) (return -3)) (return (if (or (= ec 2) (= ec 5)) -6 -16))))
       (if (= op 8) (progn (if (= ec 0) (return -3)) (return (if (or (= ec 2) (= ec 4) (= ec 5)) -1 -16))))
       (return -16)))
-  (if (= mode 1)
-    (let ((s0 i64 (ptr-load-i64 vals 0)) (n0 i64 (ptr-load-i64 vals 1))
-          (s1 i64 (ptr-load-i64 vals 2)) (n1 i64 (ptr-load-i64 vals 3))
-          (scfg i64 (ptr-load-i64 vals 4)) (sr0 i64 (ptr-load-i64 vals 5)) (sr1 i64 (ptr-load-i64 vals 6)))
-      (if (and (= scfg 0) (or (> sr0 0) (> sr1 0))) (return -17))
-      (if (and (= scfg 0) (or (and (!= s0 0) (= n0 65536) (= s1 0)) (and (!= s1 0) (= n1 65536) (= s0 0)))) (return 1))
-      (return 0)))
   (if (= mode 3)
     (let ((fk i64 (ptr-load-i64 vals 0)) (ma i64 (ptr-load-i64 vals 1)) (sl i64 (ptr-load-i64 vals 2))
           (mc i64 (ptr-load-i64 vals 3)) (sk i64 (ptr-load-i64 vals 4)))
