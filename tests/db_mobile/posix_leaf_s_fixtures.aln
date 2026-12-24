@@ -1355,9 +1355,8 @@
          "  if (rc == 0) rc = wb_w12z_log(st, tree);\n"
          "  return rc;\n}\n"))
 
-  ;; Slim W12Z to W16E whitebox main (after the whitebox prelude, z-wb, q-wb, h-wb, and n-wb) that the C adapter mutant
-  ;; gate rebuilds against each mutated adm_store_posix.c: a store rooted under argv[1], then wb_w12z, wb_w13c, wb_w13h,
-  ;; and wb_w13s; prints one [PASS] or [FAIL] line.
+  ;; Slim whitebox for W12Z, W13C/H/S, W14F/S/W, W15D, W16E/K/R. Each C mutant gets a fresh store under argv[1];
+  ;; run the real destroy probe last and print exactly one verdict.
   (def z-main () -> str
     (cat "int main(int argc, char **argv) {\n"
          "  if (argc < 2) return 2;\n"
@@ -1371,14 +1370,15 @@
          "  if (rc == 0) rc = wb_w13s(&st, argv[1]);\n"
          "  if (rc == 0) rc = wb_w16e(argv[1]);\n"
          "  if (rc == 0) rc = wb_w16k(&st, argv[1]);\n"
+         "  if (rc == 0) rc = wb_w16r(argv[1]);\n"
          "  if (rc == 0) rc = wb_w15d_destroy(&st);\n"
          "  if (rc == 0 && q_trapped) rc = 490; /* an Alien runtime trap anywhere fails the run */\n"
          "  adm_store_destroy(&st);\n"
          "  if (rc != 0) {\n"
-         "    printf(\"[FAIL] posix_leaf_s w12z+w13c+w13h+w13s+w14f+w14s+w14w+w15d+w16e+w16k check %d\\n\", rc);\n"
+         "    printf(\"[FAIL] posix_leaf_s w12z+w13c+w13h+w13s+w14f+w14s+w14w+w15d+w16e+w16k+w16r check %d\\n\", rc);\n"
          "    return 1;\n"
          "  }\n"
-         "  printf(\"[PASS] posix_leaf_s w12z+w13c+w13h+w13s+w14f+w14s+w14w+w15d+w16e+w16k whitebox\\n\");\n"
+         "  printf(\"[PASS] posix_leaf_s w12z+w13c+w13h+w13s+w14f+w14s+w14w+w15d+w16e+w16k+w16r whitebox\\n\");\n"
          "  return 0;\n}\n"))
 
   ;; Wave 12Z leaf mutants (label, fragment occurring exactly once in the leaf source, replacement, and the exact
@@ -1419,17 +1419,17 @@
                "rec.boot_known = adm_store_boot_id(store, rec.boot_id, sizeof(rec.boot_id));" "rec.boot_known = false;"
                "310")
           (vec "hard-linked manifest.1 pinned" "i < 2 ? PIN_MANIFEST : PIN_LOG" "i < 1 ? PIN_MANIFEST : PIN_LOG" "322")
-          (vec "hard-linked log-1.adml rejected" "site == PIN_MANIFEST && st.st_nlink" "site < 0 && st.st_nlink" "323")
+          (vec "hard-linked log-1.adml rejected" "i < 2 ? PIN_MANIFEST : PIN_LOG" "PIN_MANIFEST" "323")
           (vec "log ledger starts at 0" ".end_offset = size };" ".end_offset = 0u };" "323")
           (vec "manifest.1 pinned without its scan bit" "(need & (32u << i))" "(need & (32u << (i & 2)))" "324")
           (vec "manifest-free pin accepted" "if (i == 2 && out->m0_fd < 0 && out->m1_fd < 0)"
                "if (i == 3 && out->m0_fd < 0 && out->m1_fd < 0)" "325")
           (vec "vec probe pair misplaced" "stage, d, st.st_dev, st.st_ino" "stage, d, st.st_ino, st.st_dev" "331")
           (vec "vec edition identity misplaced" "cached ? h->ed_ino : st.st_ino" "cached ? h->ed_ino : 0" "331")
-          (vec "flush_named skips the regular-file check" "(is_dir || (fstat(fd, &st) == 0 && S_ISREG(st.st_mode)))"
-               "(is_dir || fstat(fd, &st) == 0)" "343")
-          (vec "flush_named opens files as dirs" "int fd = is_dir ? open_dir_nf(dirfd, name) : open_ro_nf(dirfd, name);"
-               "int fd = open_dir_nf(dirfd, name);" "341")
+          (vec "flush_named skips the regular-file check" "open_reg_in_ed(dirfd, name, O_RDONLY, 7, NULL, NULL)"
+               "open_ro_nf(dirfd, name)" "343")
+          (vec "flush_named opens files as dirs" "open_reg_in_ed(dirfd, name, O_RDONLY, 7, NULL, NULL)"
+               "open_dir_nf(dirfd, name)" "341")
           (vec "vec_staging unlinked as a file" "batch[i], sfd >= 0, &was_present)" "batch[i], false, &was_present)"
                "382")
           (vec "eviction misses poison" "slot_reset(sl);\n        if (bad) return handle_persist_fail(h);"
@@ -1788,6 +1788,7 @@
          "  volatile char gap[pad + 1u];\n"
          "  gap[0] = here;\n"
          "  gap[pad] = 0;\n"
+         "  (void)gap[pad]; /* Keep the stack probe observable under GCC -Wunused-but-set-variable. */\n"
          "  if (q->budget) q_stk_budget(q);\n"
          "  else q_stk_codec(q);\n"
          "  return NULL;\n}\n"
