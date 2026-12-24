@@ -640,7 +640,7 @@
           (let* ((sb-any (and halt-p has-spsc (bmap-any sbusy 0 nw)))
                  (cur (h1/h1credit-used-bytes credit))
                  (pk (if (fx> cur peak-cred) cur peak-cred))
-                 (do-halt (should-halt-p halt-p kick1-p work has-spsc sb-any s-ptr s-len vcpu nqueues ncpu))
+                 (do-halt (and halt-p (should-halt-p halt-p kick1-p work has-spsc sb-any s-ptr s-len vcpu nqueues ncpu)))
                  (dirty (and (fx= work 0) (or (not (fx= cur rep-cur)) (not (fx= pk rep-pk)) (not (fx= cred-waits rep-cw)))))
                  (_r (if dirty (aos-credit-report 65536 vcpu pk cur cred-waits (aos-tx-wraps q-base q-len ndev)) 0))
                  (rc1 (if dirty cur rep-cur))

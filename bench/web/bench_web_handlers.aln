@@ -315,10 +315,6 @@
            (doc (wh/html-render-id-table-plan-safe plan pg (fx* pg 100) 100)))
       (wt/make-webresp 200 hh nil (wt/RespHtml doc) nil)))
 
-  ;; Append KV value bytes kv[off..off+vlen) when hit, else "missing" (zero intermediate strings).
-  (def- push-kv-val ((sb !strbuf) (kv str) (hit bool) (off i64) (vlen i64)) -> !strbuf
-    (if hit (strbuf-push-slice! sb kv off (fx+ off vlen)) (strbuf-push-str! sb "missing")))
-
   ;; W8a: JSON lookup of the :id capture in the flat KV table (canonical decimal integer key), rendered into one
   ;; exact-capacity builder straight from the table slot (zero intermediate key, value, or boxed (? i64) allocations).
   (def w8-kv-resp ((kv str) (jh (list (pair str str))) (ps (vec (pair str str)))) -> wt/WebResp
@@ -329,24 +325,10 @@
            (hit (fx< id (fxshr (len kv) 5)))
            (off (fx+ (fxshl id 5) 1))
            (vlen (if hit (byte kv (fx- off 1)) 7))
-           ((sb0 !strbuf) (strbuf-new (fx+ 13 (fx+ (len k) vlen)))))
-      (wt/make-webresp 200 jh nil
-        (wt/RespBytes
-          (strbuf-to-str
-            (strbuf-push-byte!
-              (strbuf-push-byte!
-                (push-kv-val
-                  (strbuf-push-byte!
-                    (strbuf-push-byte!
-                      (strbuf-push-u32!
-                        (strbuf-push-str! (strbuf-push-byte! (strbuf-push-u32! sb0 577446523) 58) k)
-                        578167340)
-                      58)
-                    34)
-                  kv hit off vlen)
-                34)
-              125)))
-        nil)))
+           ((sb0 !strbuf) (strbuf-new (fx+ 13 (fx+ (len k) vlen))))
+           ((sb1 !strbuf) (strbuf-push-str! (strbuf-push-str! (strbuf-push-str! sb0 "{\"k\":") k) ",\"v\":\""))
+           ((sb2 !strbuf) (if hit (strbuf-push-slice! sb1 kv off (fx+ off vlen)) (strbuf-push-str! sb1 "missing"))))
+      (wt/make-webresp 200 jh nil (wt/RespBytes (strbuf-to-str (strbuf-push-str! sb2 "\"}"))) nil)))
 
   ;; Unified routed handler serving W1 (JSON API), W4 (pre-compiled IdTablePlan SSR HTML), and W8a (in-mem KV).
   (def bench-http-handler-plan ((r wr/Router) (kv str) (w1h (list (pair str str))) (jh (list (pair str str)))
