@@ -1078,9 +1078,10 @@
            (list (if (xa-air-l-fixnum-fits mv) (put fit61-m d0 t) fit61-m) alloc-m fstore1) tmp-id
            (xa-air-opt-l-sr-acc insts i nins acc chg t) t)))
       ((eq mk 'copy)
-       (let ((cr (xa-air-opt-l-copy-to-op d0 mx "i64" valtbl tag0-m ci64-m def-m fit61-m subst)))
+       (let* ((cr (xa-air-opt-l-copy-to-op d0 mx "i64" valtbl tag0-m ci64-m def-m fit61-m subst))
+              (cc (or chg (xa-air-opt-l-sr-cp-chg-p insts i ins cr subst))))
          (xa-air-opt-l-sr-insts insts (fx+ i 1) n valtbl blocks (nth 1 cr) (nth 2 cr) cb1-m not-b1-m (nth 3 cr)
-           (nth 0 cr) (list (nth 4 cr) alloc-m fstore1) tmp-id (xa-air-opt-l-sr-acc insts i ins acc chg t) t)))
+           (nth 0 cr) (list (nth 4 cr) alloc-m fstore1) tmp-id (xa-air-opt-l-sr-acc insts i ins acc chg cc) cc)))
       ((eq mk 'neg)
        (let* ((nins (xa-air-mk-inst dsts "l.sub" (list (xa-air-iop 0) mx) facts isrc attrs))
               (ndef (if (and (eq (xa-air-v-op-tag mx) 'var) (equal (str (xa-air-v-op-type mx valtbl)) "i64"))

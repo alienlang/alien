@@ -128,7 +128,33 @@
           (let ((tgt (car targs)))
             (if (and (pairp tgt) (eq (car tgt) 'blk-ref) (not (equal (cadr tgt) (if vp (vec-ref blk 2) (xa-air-blk-name blk))))) tgt nil))
           nil)))))
-;; Shares a whole-function use count lazily across the structurally eligible branch joins and identity forwarders.
+;; Prepend synthetic `(var P)` operands for relational fact peers (`len-of`/`len-lin`) in `fs` onto `wl`.
+(def xa-air-opt-l-cbr-facts-wl (fs wl)
+  (if (null fs) wl (xa-air-opt-l-cbr-facts-wl (cdr fs) (xa-air-opt-fact-peers-wl (car fs) wl))))
+;; Prepend synthetic `(var P)` operands for relational fact peers across block parameters `ps` onto `wl`.
+(def- xa-air-opt-l-cbr-pfacts-wl (ps wl)
+  (if (null ps) wl
+    (let ((t2 (cddr (car ps))))
+      (xa-air-opt-l-cbr-pfacts-wl (cdr ps)
+        (if (and (pairp t2) (pairp (car t2)))
+          (let ((fs (car t2)))
+            (if (and (null (cdr fs)) (not (pairp (car fs)))) wl (xa-air-opt-l-cbr-facts-wl fs wl)))
+          wl)))))
+;; Adds relational fact-peer uses (`len-of`/`len-lin` on block params and instructions) into `!map` `uses-m`.
+(def- xa-air-opt-l-cbr-add-fact-uses ((blocks vec) (b i64) (nb i64) (insts vec) (i i64) (ni i64) (uses-m !map)) -> !map
+  (cond
+    ((fx< i ni)
+     (let ((fs (vec-ref (vec-ref insts i) 4)))
+       (xa-air-opt-l-cbr-add-fact-uses blocks b nb insts (fx+ i 1) ni
+         (if (or (null fs) (and (null (cdr fs)) (not (pairp (car fs))))) uses-m
+           (let ((fwl (xa-air-opt-l-cbr-facts-wl fs nil)))
+             (if (null fwl) uses-m (xa-air-opt-count-uses-ops-u fwl uses-m)))))))
+    ((fx>= b nb) uses-m)
+    (t (let* ((blk (vec-ref blocks b)) (bps (vec-ref blk 3)) (is (vec-ref blk 4))
+              (fwl (if (null bps) nil (xa-air-opt-l-cbr-pfacts-wl bps nil)))
+              ((u0 !map) (if (null fwl) uses-m (xa-air-opt-count-uses-ops-u fwl uses-m))))
+         (xa-air-opt-l-cbr-add-fact-uses blocks (fx+ b 1) nb is 0 (vec-len is) u0)))))
+;; Shares a whole-function fact-aware use count lazily across structurally eligible branch joins and identity forwarders.
 (def- xa-air-opt-l-build-pt-cbr-maps (blocks b nb uses-m pt-m cbr-m allow-eq)
   (if (fx>= b nb)
     (cons pt-m cbr-m)
@@ -138,7 +164,7 @@
            (fwd (if (null pt) (xa-air-opt-l-fwd-id-cand blk) nil))
            (cand (if (and (null pt) (null fwd)) (xa-air-opt-l-cbr-candidate-ex blk allow-eq) nil))
            (nu (if (and (or (not (null fwd)) (not (null cand))) (null uses-m))
-                 (xa-air-opt-count-uses-blks blocks 0 nb (map))
+                 (xa-air-opt-l-cbr-add-fact-uses blocks 0 nb (vec) 0 0 (xa-air-opt-count-uses-blks-u blocks 0 nb (vec) 0 0 (map)))
                  uses-m))
            (npt (cond
                   ((not (null pt)) (put pt-m bname pt))
@@ -194,32 +220,40 @@
             ((or (eq tag 'blk-ref) (and (eq tag 'sw-arm) (pairp (car (cddr op))) (eq (car (car (cddr op))) 'blk-ref)))
              (let ((args (car (cddr (if (eq tag 'blk-ref) op (car (cddr op)))))))
                (xa-air-opt-l-cbr-cnt1-ops (cond ((null rem) args) ((null args) rem) (t (xa-rev-prepend args rem))) w0 w0l w0b cnt)))
+            ((eq tag 'imm-fact)
+             (xa-air-opt-l-cbr-cnt1-ops (xa-air-opt-fact-peers-wl (cadr op) rem) w0 w0l w0b cnt))
             (t (xa-air-opt-l-cbr-cnt1-ops rem w0 w0l w0b cnt))))))))
-;; Counts uses of single wanted variable `w0` across `insts[i..n)`, inlining 1/2-arg `'var` checks and early-exiting once `cnt >= 2`.
+;; Counts uses of single wanted variable `w0` across `insts[i..n)` (including facts), early-exiting once `cnt >= 2`.
 (def- xa-air-opt-l-cbr-cnt1-insts ((insts vec) (i i64) (n i64) (w0 str) (w0l i64) (w0b i64) (cnt i64)) -> i64
   (if (or (fx>= i n) (fx>= cnt 2)) cnt
-    (let ((args (vec-ref (vec-ref insts i) 3)))
-      (if (not (pairp args))
-        (xa-air-opt-l-cbr-cnt1-insts insts (fx+ i 1) n w0 w0l w0b cnt)
+    (let* ((ins (vec-ref insts i)) (fs (vec-ref ins 4))
+           (c0 (if (or (null fs) (and (null (cdr fs)) (not (pairp (car fs))))) cnt
+                 (let ((fwl (xa-air-opt-l-cbr-facts-wl fs nil)))
+                   (if (null fwl) cnt (xa-air-opt-l-cbr-cnt1-ops fwl w0 w0l w0b cnt)))))
+           (args (vec-ref ins 3)))
+      (if (or (fx>= c0 2) (not (pairp args)))
+        (xa-air-opt-l-cbr-cnt1-insts insts (fx+ i 1) n w0 w0l w0b c0)
         (let* ((a0 (car args)) (t1 (cdr args)) (tg0 (if (pairp a0) (car a0) nil)))
-          (if (or (eq tg0 'blk-ref) (eq tg0 'sw-arm))
-            (xa-air-opt-l-cbr-cnt1-insts insts (fx+ i 1) n w0 w0l w0b (xa-air-opt-l-cbr-cnt1-ops args w0 w0l w0b cnt))
+          (if (or (eq tg0 'blk-ref) (eq tg0 'sw-arm) (eq tg0 'imm-fact))
+            (xa-air-opt-l-cbr-cnt1-insts insts (fx+ i 1) n w0 w0l w0b (xa-air-opt-l-cbr-cnt1-ops args w0 w0l w0b c0))
             (let ((c1 (if (and (eq tg0 'var) (let ((nm (cadr a0))) (and (stringp nm) (fx= (len nm) w0l) (or (fx= w0l 0) (fx= (byte nm (fx- w0l 1)) w0b)) (equal nm w0))))
-                        (fx+ cnt 1) cnt)))
+                        (fx+ c0 1) c0)))
               (if (or (null t1) (fx>= c1 2))
                 (xa-air-opt-l-cbr-cnt1-insts insts (fx+ i 1) n w0 w0l w0b c1)
                 (let* ((a1 (car t1)) (t2 (cdr t1)) (tg1 (if (pairp a1) (car a1) nil)))
-                  (if (or (eq tg1 'blk-ref) (eq tg1 'sw-arm))
+                  (if (or (eq tg1 'blk-ref) (eq tg1 'sw-arm) (eq tg1 'imm-fact))
                     (xa-air-opt-l-cbr-cnt1-insts insts (fx+ i 1) n w0 w0l w0b (xa-air-opt-l-cbr-cnt1-ops t1 w0 w0l w0b c1))
                     (let ((c2 (if (and (eq tg1 'var) (let ((nm (cadr a1))) (and (stringp nm) (fx= (len nm) w0l) (or (fx= w0l 0) (fx= (byte nm (fx- w0l 1)) w0b)) (equal nm w0))))
                                 (fx+ c1 1) c1)))
                       (xa-air-opt-l-cbr-cnt1-insts insts (fx+ i 1) n w0 w0l w0b
                         (if (or (null t2) (fx>= c2 2)) c2 (xa-air-opt-l-cbr-cnt1-ops t2 w0 w0l w0b c2))))))))))))))
-;; Counts uses of single wanted variable `w0` across all blocks `b..nb-1`, early-exiting once `cnt >= 2`.
+;; Counts uses of single wanted variable `w0` across all blocks `b..nb-1` (including param/inst facts), early-exiting at `cnt >= 2`.
 (def- xa-air-opt-l-cbr-cnt1-blks ((blocks vec) (b i64) (nb i64) (w0 str) (w0l i64) (w0b i64) (cnt i64)) -> i64
   (if (or (fx>= b nb) (fx>= cnt 2)) cnt
-    (let* ((blk (vec-ref blocks b)) (insts (vec-ref blk 4)) (term (vec-ref blk 5))
-           (c1 (xa-air-opt-l-cbr-cnt1-insts insts 0 (vec-len insts) w0 w0l w0b cnt)))
+    (let* ((blk (vec-ref blocks b)) (bps (vec-ref blk 3)) (insts (vec-ref blk 4)) (term (vec-ref blk 5))
+           (fwl (if (null bps) nil (xa-air-opt-l-cbr-pfacts-wl bps nil)))
+           (c0 (if (null fwl) cnt (xa-air-opt-l-cbr-cnt1-ops fwl w0 w0l w0b cnt)))
+           (c1 (if (fx>= c0 2) c0 (xa-air-opt-l-cbr-cnt1-insts insts 0 (vec-len insts) w0 w0l w0b c0))))
       (xa-air-opt-l-cbr-cnt1-blks blocks (fx+ b 1) nb w0 w0l w0b (if (or (null term) (fx>= c1 2)) c1 (xa-air-opt-l-cbr-cnt1-ops (vec-ref term 2) w0 w0l w0b c1))))))
 ;; Counts the uses of wanted names into their slots of `cnt` in place, gating `want` HAMT probes with 32-bit Bloom mask `wbm`.
 (def xa-air-opt-l-cbr-count-ops (wl want (wbm i64) (cnt !i64-vec)) -> !i64-vec
@@ -239,12 +273,16 @@
             ((or (eq tag 'blk-ref) (and (eq tag 'sw-arm) (pairp (car (cddr op))) (eq (car (car (cddr op))) 'blk-ref)))
              (let ((args (car (cddr (if (eq tag 'blk-ref) op (car (cddr op)))))))
                (xa-air-opt-l-cbr-count-ops (cond ((null rem) args) ((null args) rem) (t (xa-rev-prepend args rem))) want wbm cnt)))
+            ((eq tag 'imm-fact)
+             (xa-air-opt-l-cbr-count-ops (xa-air-opt-fact-peers-wl (cadr op) rem) want wbm cnt))
             (t (xa-air-opt-l-cbr-count-ops rem want wbm cnt))))))))
-;; Counts wanted-name uses over every block's instructions and terminator, early-exiting when `cnt[nw] == 0`.
+;; Counts wanted-name uses over every block's param/inst facts, operands, and terminator, early-exiting when `cnt[nw] == 0`.
 (def- xa-air-opt-l-cbr-count-blks (blocks (b i64) (nb i64) want (wbm i64) (bf i64-vec) (nw i64) (cnt !i64-vec)) -> !i64-vec
   (if (or (fx>= b nb) (fx<= (i64-vec-ref cnt nw) 0)) cnt
-    (let* ((blk (vec-ref blocks b)) (insts (vec-ref blk 4)) (term (vec-ref blk 5)) (ni (vec-len insts))
-           ((c1 !i64-vec) (xa-air-opt-cbr-count-insts-bf insts 0 ni want wbm bf nw cnt)))
+    (let* ((blk (vec-ref blocks b)) (bps (vec-ref blk 3)) (insts (vec-ref blk 4)) (term (vec-ref blk 5)) (ni (vec-len insts))
+           (fwl (if (null bps) nil (xa-air-opt-l-cbr-pfacts-wl bps nil)))
+           ((c0 !i64-vec) (if (null fwl) cnt (xa-air-opt-cbr-count-ops-bf fwl want wbm bf nw cnt)))
+           ((c1 !i64-vec) (if (fx<= (i64-vec-ref c0 nw) 0) c0 (xa-air-opt-cbr-count-insts-bf insts 0 ni want wbm bf nw c0))))
       (xa-air-opt-l-cbr-count-blks blocks (fx+ b 1) nb want wbm bf nw
         (if (or (null term) (fx<= (i64-vec-ref c1 nw) 0)) c1 (xa-air-opt-cbr-count-ops-bf (vec-ref term 2) want wbm bf nw c1))))))
 ;; True when every name of a candidate has exactly one use in the counter slots.
@@ -2807,4 +2845,6 @@
             ((or (eq tag 'blk-ref) (and (eq tag 'sw-arm) (pairp (car (cddr op))) (eq (car (car (cddr op))) 'blk-ref)))
              (let ((args (car (cddr (if (eq tag 'blk-ref) op (car (cddr op)))))))
                (xa-air-opt-cbr-count-ops-bf (cond ((null rem) args) ((null args) rem) (t (xa-rev-prepend args rem))) want wbm bf nw cnt)))
+            ((eq tag 'imm-fact)
+             (xa-air-opt-cbr-count-ops-bf (xa-air-opt-fact-peers-wl (cadr op) rem) want wbm bf nw cnt))
             (t (xa-air-opt-cbr-count-ops-bf rem want wbm bf nw cnt))))))))

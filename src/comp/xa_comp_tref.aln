@@ -1300,12 +1300,12 @@
     ((fx<= steps 0) nil)
     (t (let* ((it (car wl)) (w (car it)) (fuel (cdr it)) (rest (cdr wl)))
          (if (fx<= fuel 0) nil
-           (let* ((ins (xa-air-opt-licm-def-inst w valtbl blocks))
+           (let* ((ins (xa-air-opt-def-inst0 w blocks valtbl))
                   (op (if (null ins) "" (xa-air-opt-licm-opstr (xa-air-inst-op ins))))
                   (as (if (null ins) nil (xa-air-inst-args ins))))
              (cond
                ((and (equal op "l.val.bits") (pairp as) (eq (xa-air-v-op-tag (car as)) 'var))
-                (let ((rg (xa-air-opt-kb-param-rng (xa-air-v-val-facts (xa-air-v-op-arg1 (car as)) valtbl))))
+                (let ((rg (xa-air-uiv2-range (xa-air-v-op-arg1 (car as)) blocks valtbl)))
                   (if (and (pairp rg) (>= (car rg) 0) (<= (cdr rg) 72057594037927935))
                     (xa-air-opt-sf-w59-wl rest blocks valtbl (fx- steps 1)) nil)))
                ((and (equal op "l.and") (pairp as) (pairp (cdr as)) (eq (xa-air-v-op-tag (nth 1 as)) 'imm-i))
@@ -1315,8 +1315,7 @@
                ((and (equal op "l.shl") (pairp as) (pairp (cdr as)) (eq (xa-air-v-op-tag (nth 0 as)) 'var) (eq (xa-air-v-op-tag (nth 1 as)) 'imm-i))
                 (let* ((k (xa-air-v-op-arg1 (nth 1 as)))
                        (i0 (if (and (xa-air-s3-fixnum-p k) (fx>= k 1) (fx<= k 32))
-                             (xa-air-opt-licm-def-inst (xa-air-v-op-arg1 (car as))
-                               valtbl blocks) nil))
+                             (xa-air-opt-def-inst0 (xa-air-v-op-arg1 (car as)) blocks valtbl) nil))
                        (a0 (if (null i0) nil (xa-air-inst-args i0)))
                        (op0 (if (null i0) "" (xa-air-opt-licm-opstr (xa-air-inst-op i0)))))
                   (cond
@@ -1341,7 +1340,7 @@
   (cond
     ((fx<= fuel 0) nil)
     ((and (equal op "l.val.bits") (pairp as) (eq (xa-air-v-op-tag (car as)) 'var))
-     (let ((rg (xa-air-opt-kb-param-rng (xa-air-v-val-facts (xa-air-v-op-arg1 (car as)) valtbl))))
+     (let ((rg (xa-air-uiv2-range (xa-air-v-op-arg1 (car as)) blocks valtbl)))
        (and (pairp rg) (>= (car rg) -288230376151711743) (<= (cdr rg) 288230376151711743))))
     ((and (equal op "l.sar") (pairp as) (pairp (cdr as)) (eq (xa-air-v-op-tag (nth 1 as)) 'imm-i))
      (let ((k (xa-air-v-op-arg1 (nth 1 as)))) (and (xa-air-l-fixnum-fits k) (fx>= (fxand k 63) 7))))
@@ -1366,10 +1365,10 @@
 (def xa-air-uiv2-join-var-fix-p (an (pb i64) (blocks vec) valtbl idom inc-m (d i64)) -> bool
   (cond
     ((not (null (xa-air-uiv2-fixword-src an pb valtbl blocks idom))) t)
-    ((xa-air-v-has-fact-p (xa-air-v-val-facts an valtbl) "fix") t)
+    ((xa-air-v-has-fact-p (xa-air-opt-val-owned-facts an blocks valtbl) "fix") t)
     ((fx<= d 0) nil)
-    (t (let* ((st (xa-air-opt-licm-site an valtbl blocks))
-              (jb (if (and (pairp st) (null (nth 1 st)) (numberp (nth 0 st)) (fx> (nth 0 st) 0)) (nth 0 st) -1)))
+    (t (let* ((e (xa-air-v-val-entry an valtbl)) (bi (if (pairp e) (nth 3 e) nil)) (ii (if (pairp e) (nth 4 e) nil))
+              (jb (if (and (numberp bi) (numberp ii) (fx< ii 0) (fx> bi 0) (fx< bi (vec-len blocks))) bi -1)))
          (if (fx< jb 0) nil
            (let* ((blk (vec-ref blocks jb)) (ba (xa-air-blk-attrs blk))
                   (bad (or (xa-air-v-has-attr-p ba "loop-header") (xa-air-v-has-attr-p ba "handler")))
@@ -1425,10 +1424,10 @@
         (and (not (null ua)) (equal ua (xa-air-uiv2-shl3-base b blocks valtbl))))))
 
 ;; Extra non-negative `ge0` rules for `xa-air-opt-sf-ge0-v`: `(l.add k>=0 0)`, `(l.and ge0 _)`, `(l.val.bits fix_nonneg)`, `(l.sar ge0 k)`.
-(def xa-air-opt-sf-ge0-extra-p (op args valtbl ge0-m) -> bool
+(def xa-air-opt-sf-ge0-extra-p (op args blocks valtbl ge0-m) -> bool
   (cond
     ((and (equal op "l.val.bits") (pairp args) (null (cdr args)) (eq (xa-air-v-op-tag (car args)) 'var))
-     (let* ((fs (xa-air-v-val-facts (xa-air-v-op-arg1 (car args)) valtbl))
+     (let* ((fs (xa-air-opt-val-owned-facts (xa-air-v-op-arg1 (car args)) blocks valtbl))
             (rg (xa-air-opt-kb-param-rng fs)))
        (and (xa-air-v-has-fact-p fs "fix") (pairp rg) (>= (car rg) 0) (<= (cdr rg) 1152921504606846975))))
     ((not (and (pairp args) (pairp (cdr args)))) nil)

@@ -2829,7 +2829,7 @@
              (and (pairp bl) (let ((ub (xa-air-opt-dp-eff-ub (xa-air-v-op-arg1 a0) nil 0 ptr-m 6)))
                                (and (pairp ub) (equal (car ub) (xa-air-r2rb-rv-of (car bl) ptr-m)) (fx>= (cdr ub) (fx+ (cdr bl) 1)))))))))
 ;; Walk `iv[i..n)` updating `(ptr-m, srng, cmp-m)` and folding proven `l.ult`, `l.le`/`l.ule`, and `l.ge` span masks.
-(def- xa-air-r2rb-rw-iv ((iv vec) (i i64) (n i64) vt def-m len-m ptr-m srng cmp-m ft-m acc chg)
+(def- xa-air-r2rb-rw-iv ((iv vec) (i i64) (n i64) blks vt def-m len-m ptr-m srng cmp-m ft-m acc chg)
   (if (fx>= i n) (list (if chg (xa-air-list-to-vec (reverse acc)) iv) chg ptr-m srng cmp-m ft-m)
     (let* ((ins (vec-ref iv i)) (ds (xa-air-inst-dsts ins)) (one (and (pairp ds) (null (cdr ds))))
            (dn (if one (xa-air-v-dst-name (car ds)) nil)) (dty (if one (str (xa-air-v-param-type (car ds))) ""))
@@ -2844,7 +2844,7 @@
            (pm0 (if (null rsrc) ptr-m (xa-air-opt-dp-bind-ref-inst dn op as rsrc ptr-m vt)))
            (i64-p (and one (equal dty "i64")))
            (sr1 (if i64-p (xa-air-opt-l-dp-srng-inst dn op as vt srng) srng))
-           (dpx (if i64-p (xa-air-opt-dp-track-i64 dn op as vt pm0 nil sr1) nil))
+           (dpx (if i64-p (xa-air-opt-dp-track-i64 dn op as blks vt pm0 nil sr1) nil))
            (pm10 (if (null dpx) pm0 (car dpx))) (sr2 (if (null dpx) sr1 (car (cddr dpx))))
            (pm1a (let ((r (if i64-p (get sr2 dn) nil)))
                    (if (and (pairp r) (numberp (car r)) (>= (car r) 0))
@@ -2861,22 +2861,22 @@
            (rcmp (if (and clean (null rcmp0) (fx> (map-len sr2) 0))
                    (xa-air-opt-l-dp-eval-srng-cmp op (car as) (cadr as) sr2) rcmp0)))
       (cond
-        ((not clean) (xa-air-r2rb-rw-iv iv (fx+ i 1) n vt def-m len-m pm1 sr2 cm1 ft-m (cons ins acc) chg))
+        ((not clean) (xa-air-r2rb-rw-iv iv (fx+ i 1) n blks vt def-m len-m pm1 sr2 cm1 ft-m (cons ins acc) chg))
         ((eq rcmp 'false)
-         (xa-air-r2rb-rw-iv iv (fx+ i 1) n vt def-m len-m pm1 sr2 cm1 (put ft-m dn 'f)
+         (xa-air-r2rb-rw-iv iv (fx+ i 1) n blks vt def-m len-m pm1 sr2 cm1 (put ft-m dn 'f)
            (cons (xa-air-mk-inst ds "l.eq" '((imm-i 0) (imm-i 1)) nil (xa-air-inst-src ins) nil) acc) t))
         ((or (eq rcmp 'true)
              (and (equal op "l.ult") (xa-air-r2rb-bpl-ok-p (car as) (cadr as) pm1 def-m len-m))
              (and (or (equal op "l.le") (equal op "l.ule")) (eq (xa-air-v-op-tag (car as)) 'var)
                   (eq (xa-air-v-op-tag (cadr as)) 'var)
                   (xa-air-r2rb-span-ok-p (xa-air-v-op-arg1 (car as)) (xa-air-v-op-arg1 (cadr as)) pm1 def-m len-m)))
-         (xa-air-r2rb-rw-iv iv (fx+ i 1) n vt def-m len-m pm1 sr2 cm1 (put ft-m dn t)
+         (xa-air-r2rb-rw-iv iv (fx+ i 1) n blks vt def-m len-m pm1 sr2 cm1 (put ft-m dn t)
            (cons (xa-air-mk-inst ds "l.eq" '((imm-i 0) (imm-i 0)) nil (xa-air-inst-src ins) nil) acc) t))
         ((and (equal op "l.ge") (eq (xa-air-v-op-tag (car as)) 'var) (equal (cadr as) '(imm-i 0)))
          (let* ((mv (xa-air-v-op-arg1 (car as))) (sp (xa-air-dsb-match-span mv def-m)) (md (if (null sp) (get def-m mv) nil)))
            (cond
              ((or (has pm1 (cat "ge0:" mv)) (and (pairp sp) (xa-air-r2rb-span-ok-p (car sp) (cdr sp) pm1 def-m len-m)))
-              (xa-air-r2rb-rw-iv iv (fx+ i 1) n vt def-m len-m pm1 sr2 cm1 (put ft-m dn t)
+              (xa-air-r2rb-rw-iv iv (fx+ i 1) n blks vt def-m len-m pm1 sr2 cm1 (put ft-m dn t)
                 (cons (xa-air-mk-inst ds "l.eq" '((imm-i 0) (imm-i 0)) nil (xa-air-inst-src ins) nil) acc) t))
              ((and (null sp) (pairp md) (equal (car md) "l.or") (fx= (xa-list-len (cdr md)) 2)
                    (eq (xa-air-v-op-tag (nth 1 md)) 'var) (eq (xa-air-v-op-tag (nth 2 md)) 'var))
@@ -2886,15 +2886,15 @@
                      (p2 (and (pairp s2) (xa-air-r2rb-span-ok-p (car s2) (cdr s2) pm1 def-m len-m))))
                 (cond
                   ((and p1 p2)
-                   (xa-air-r2rb-rw-iv iv (fx+ i 1) n vt def-m len-m pm1 sr2 cm1 (put ft-m dn t)
+                   (xa-air-r2rb-rw-iv iv (fx+ i 1) n blks vt def-m len-m pm1 sr2 cm1 (put ft-m dn t)
                      (cons (xa-air-mk-inst ds "l.eq" '((imm-i 0) (imm-i 0)) nil (xa-air-inst-src ins) nil) acc) t))
-                  (p1 (xa-air-r2rb-rw-iv iv (fx+ i 1) n vt def-m len-m pm1 sr2 cm1 ft-m
+                  (p1 (xa-air-r2rb-rw-iv iv (fx+ i 1) n blks vt def-m len-m pm1 sr2 cm1 ft-m
                         (cons (xa-air-mk-inst ds "l.ge" (list (xa-air-vop m2) '(imm-i 0)) nil (xa-air-inst-src ins) nil) acc) t))
-                  (p2 (xa-air-r2rb-rw-iv iv (fx+ i 1) n vt def-m len-m pm1 sr2 cm1 ft-m
+                  (p2 (xa-air-r2rb-rw-iv iv (fx+ i 1) n blks vt def-m len-m pm1 sr2 cm1 ft-m
                         (cons (xa-air-mk-inst ds "l.ge" (list (xa-air-vop m1) '(imm-i 0)) nil (xa-air-inst-src ins) nil) acc) t))
-                  (t (xa-air-r2rb-rw-iv iv (fx+ i 1) n vt def-m len-m pm1 sr2 cm1 ft-m (cons ins acc) chg)))))
-             (t (xa-air-r2rb-rw-iv iv (fx+ i 1) n vt def-m len-m pm1 sr2 cm1 ft-m (cons ins acc) chg)))))
-        (t (xa-air-r2rb-rw-iv iv (fx+ i 1) n vt def-m len-m pm1 sr2 cm1 ft-m (cons ins acc) chg))))))
+                  (t (xa-air-r2rb-rw-iv iv (fx+ i 1) n blks vt def-m len-m pm1 sr2 cm1 ft-m (cons ins acc) chg)))))
+             (t (xa-air-r2rb-rw-iv iv (fx+ i 1) n blks vt def-m len-m pm1 sr2 cm1 ft-m (cons ins acc) chg)))))
+        (t (xa-air-r2rb-rw-iv iv (fx+ i 1) n blks vt def-m len-m pm1 sr2 cm1 ft-m (cons ins acc) chg))))))
 ;; Dominator-tree RPO walk for `xa-air-opt-r2-rel-bce-fn`.
 (def- xa-air-r2rb-rpo (rpo (blks vec) bi preds-m idom pc it vt def-m len-m lbb dsb0 vb-m st-m em ed)
   (if (null rpo) ed
@@ -2916,7 +2916,7 @@
                   (let* ((sp-in (xa-air-r2rb-export-ubv (get (car inh1) "ubvs") (car inh1) lbb dsb0))
                          (sp-lh (xa-air-dsb-lh-seed b d blks preds-m idom pc def-m len-m vb-m sp-in)))
                     (xa-air-r2rb-import-bps bps sp-lh vb-m vt inh1)) inh1))
-           (rw (xa-air-r2rb-rw-iv (xa-air-blk-insts blk) 0 (vec-len (xa-air-blk-insts blk)) vt def-m len-m
+           (rw (xa-air-r2rb-rw-iv (xa-air-blk-insts blk) 0 (vec-len (xa-air-blk-insts blk)) blks vt def-m len-m
                  (car inh) (cdr inh) (map) (map) nil nil))
            (pm1 (nth 2 rw)) (sr1 (nth 3 rw)) (cm1 (nth 4 rw)) (ft-m (nth 5 rw)) (tm (xa-air-blk-term blk))
            (br-p (and (not (null tm)) (equal (xa-air-opt-licm-opstr (xa-air-term-op tm)) "br")

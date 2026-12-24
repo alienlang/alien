@@ -2079,8 +2079,7 @@
     (if (fx= lbm 0) t1 (xa-air-opt-subst-term-bm t1 lsubst lbm))))
 
 ;; Run `xa-air-opt-l-dom-prop-fn` on `nfn` and, when CFG edges fold, coalesce single-pred joins + re-run `l-sr`/`cfg-dce`.
-;; A non-nil peak pair `pk` returns `(cons out pk')` folding every intermediate (dom-prop's pre-`cfg-dce` blocks and pre-norm-idx
-;; output, `dfn`, `d1`, `f2`, post-`l-sr` blocks, `out`).
+;; A non-nil peak pair `pk` returns `(cons out pk')` folding the size of every intermediate block vector.
 (def xa-air-opt-l-dp-post-clean (nfn has-hnd has-hcase pk0)
   (let* ((dpt (xa-air-opt-l-dom-prop-fn-rr nfn pk0)) (dpr (if pk0 (cons (car dpt) (nth 1 dpt)) dpt)) (dfn (car dpr))
          (pk (if pk0 (xa-air-twin-pk-fold (list (nth 2 dpt) (nth 3 dpt)) pk0) nil)))
@@ -2094,7 +2093,7 @@
                        (if (fx<= nb 1) nil (xa-air-opt-has-handler-p fb 0 nb)) (xa-air-opt-wasm-div-p f2)))
                  (cd (xa-air-opt-l-cfg-dce-blks (nth 0 sr) (xa-air-fn-blkidx f2)
                        (if (xa-air-opt-no-eq-p f2) (if has-hcase 'hcase-no-eq 'no-eq) has-hcase)))
-                 (out (if (or (nth 1 sr) (nth 2 cd)) (xa-air-opt-rebuild-fn-bi f2 (nth 0 cd) (nth 1 cd)) f2)))
+                 (out (if (or (nth 1 sr) (nth 2 cd)) (xa-air-opt-sync-sig-params (xa-air-opt-rebuild-fn-bi f2 (nth 0 cd) (nth 1 cd))) f2)))
             (if pk (cons out (xa-air-twin-pk-fold (list dfn d1 f2 (nth 0 sr) out) pk)) out)))))))
 
 ;; Insert `(key -> ent)` into GVN state `av` (`#(map log depth safe has-pred [valel-pm nonmem-pm])`), sharing one

@@ -980,9 +980,8 @@
 ;; Full AIR-L optimization pipeline for one function (`pre` followed by `post`, which includes string/int specialization).
 (def xa-air-opt-l-fn (fn0) (xa-air-opt-l-fn-post (xa-air-opt-l-fn-pre fn0)))
 
-;; The AIR-L cleanup pipeline of xa-air-opt-l-fn without loop-invariant code motion; a single conservative 1-pass
-;; op-feature prescan gates optional passes (`unbox-locals`, `strbuf-len`, `kind-guard-fold`, `kb-f64`, `cse-addc`,
-;; `sb-pos`) so absent features cost zero extra walks; non-nil `tk` (`-pk`) returns `(list out pk-blks pk-insts)`.
+;; AIR-L cleanup pipeline of `xa-air-opt-l-fn` without LICM; one op-feature prescan gates every optional pass, so
+;; absent features cost no extra walk. Non-nil `tk` (`-pk`) returns `(list out pk-blks pk-insts)`.
 (def xa-air-opt-l-fn-core-tk (fn0 tk)
   (let* ((attrs0 (xa-air-fn-attrs fn0)) (blks0 (xa-air-fn-blocks fn0)) (nb0 (vec-len blks0))
          (o2-p0 (xa-air-v-has-attr-p attrs0 "loop-opt"))
@@ -1072,7 +1071,7 @@
                                                 sp-blks2 (car tr0) (nth 0 sc0) sc-blks0 sc-blks (nth 4 gv) (car gv) (car tr1) (car fd) (nth 0 pr) (nth 4 brs) (car dr0) (car tr2) (nth 0 pr2) (nth 3 pc) (nth 0 pc) (car cr)) (if (eq sc sc0) nil (nth 5 sc))) nil))
          (res (cond
                 ((or sr-chg (cdr tr) (cdr sp) (cdr tr0) brs-chg sc-chg (nth 1 gv) (cdr tr1) (cdr fd) (nth 2 pr) (cdr dr) (nth 2 pc))
-                 (let ((nfn (xa-air-opt-rebuild-fn-bi fn (car cr) (nth 1 pc))))
+                 (let ((nfn (xa-air-opt-sync-sig-params (xa-air-opt-rebuild-fn-bi fn (car cr) (nth 1 pc)))))
                    (if (and o2-p (or sr-chg (nth 2 gv) (nth 2 pc)))
                      (xa-air-opt-l-dp-post-clean nfn has-hnd has-hcase pk0)
                      nfn)))

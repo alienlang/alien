@@ -2110,8 +2110,8 @@
         (xa-air-v-dst-name (car ds)) (xa-air-uiv2-find-sar3 iv (fx+ i 1) n bn)))))
 
 ;; Extend `xa-air-opt-sf-track-fit61` with `l.shr >= 7` (`'f57`), `l.xor` with `[0, 2^57-1]`, and `l.add`/`l.sub` of `fit60` with `|k| <= 2^58-1`.
-(def xa-air-opt-sf-track-f61-ex (d0 op args valtbl f61 f60 lt-m ge0)
-  (let* ((fp (xa-air-opt-sf-track-fit61 d0 op args valtbl f61 f60 lt-m ge0))
+(def xa-air-opt-sf-track-f61-ex (d0 op args blocks valtbl f61 f60 lt-m ge0)
+  (let* ((fp (xa-air-opt-sf-track-fit61 d0 op args blocks valtbl f61 f60 lt-m ge0))
          (r61 (car fp))
          (r60 (cdr fp)))
     (if (not (and (pairp args) (pairp (cdr args)) (stringp op) (fx= (len op) 5) (fx= (byte op 0) 108) (fx= (byte op 1) 46)))

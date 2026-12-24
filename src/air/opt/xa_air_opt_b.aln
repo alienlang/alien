@@ -430,11 +430,11 @@
               (list (list (xa-air-mk-inst (list d0) (nth 0 fm) (list (nth 1 fm) (nth 2 fm))
                             (xa-air-inst-facts ins) (xa-air-inst-src ins) (xa-air-inst-attrs ins)))
                     k used))))))))
-;; Unboxed integer constant `C` when operand `a` is a `val (fix)` var with proven singleton `(range C C)` fitting in 61-bit fixnum, else nil.
-(def xa-air-uiv2-const-fix (a valtbl)
+;; Unboxed constant `C` when `a` is a `val (fix)` var owning a singleton `(range C C)` in 61-bit fixnum range, else nil.
+(def xa-air-uiv2-const-fix (a blocks valtbl)
   (if (not (and (pairp a) (eq (xa-air-v-op-tag a) 'var))) nil
     (let* ((av (xa-air-v-op-arg1 a)) (ve (get valtbl av))
-           (fs (if (and (pairp ve) (xa-air-v-type-is-p (nth 1 ve) "val")) (nth 2 ve) nil))
+           (fs (if (and (pairp ve) (xa-air-v-type-is-p (nth 1 ve) "val")) (xa-air-opt-val-owned-facts av blocks valtbl) nil))
            (rg (if (and (pairp fs) (xa-air-v-has-fact-p fs "fix")) (xa-air-opt-kb-param-rng fs) nil)))
       (if (and (pairp rg) (= (car rg) (cdr rg)) (xa-air-l-fixnum-fits (car rg))) (car rg) nil))))
 ;; Copy of operand list `xs` with position `k` replaced by `op`.
@@ -1163,7 +1163,7 @@
                    (srng1 (if (and is-l-i64 (fx>= olen 5) (fx<= olen 10)
                                    (or (fx= c2 97) (fx= c2 115) (fx= c2 122) (fx= c2 99) (fx= c2 112) (fx= c2 110) (fx= c2 118) (fx= c2 109)))
                             (xa-air-opt-l-dp-srng-inst d0 op args valtbl srng) srng))
-                   (dp-ex (if (and is-l-i64 (or (fx= c2 108) (fx= c2 97) (fx= c2 115))) (xa-air-opt-dp-track-i64 d0 op args valtbl ptr-m0 vptr-m0 srng1) nil))
+                   (dp-ex (if (and is-l-i64 (or (fx= c2 108) (fx= c2 97) (fx= c2 115))) (xa-air-opt-dp-track-i64 d0 op args blocks valtbl ptr-m0 vptr-m0 srng1) nil))
                    (shl3-add (and (fx= c2 115) (not (null dp-ex)) (not (eq (car dp-ex) ptr-m0))))
                    (ptr-m1a (cond ((null dp-ex) ptr-m0) ((and shl3-add (not (has (car dp-ex) "!has-shl3!"))) (put (car dp-ex) "!has-shl3!" t)) (t (car dp-ex))))
                    (shl3-bad0 (if (and shl3-add (eq shl3-bad 'none)) 'unset shl3-bad))

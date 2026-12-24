@@ -2969,13 +2969,13 @@
         ub1 (cons i2 (cons i1 adds))))))
 ;; True when `vs` is defined by `(l.and _ [0,60])`, proving `0 <= vs <= 60` so `(x << 3) << vs == (x << vs) << 3`.
 (def xa-air-opt-sf-sh60-p (vs blocks valtbl) -> bool
-  (let* ((st (xa-air-opt-licm-site vs valtbl blocks)) (ins (if (pairp st) (nth 1 st) nil)) (as (if (null ins) nil (xa-air-inst-args ins))))
+  (let* ((ins (xa-air-opt-def-inst0 vs blocks valtbl)) (as (if (null ins) nil (xa-air-inst-args ins))))
     (and (not (null ins)) (equal (xa-air-opt-licm-opstr (xa-air-inst-op ins)) "l.and") (pairp as) (pairp (cdr as))
          (eq (xa-air-v-op-tag (nth 1 as)) 'imm-i)
          (let ((m (xa-air-v-op-arg1 (nth 1 as)))) (and (xa-air-opt-kb-word-p m) (>= m 0) (<= m 60))))))
 ;; Extend `fit61`/`fit60` tracking through LICM-hoisted `(l.add k 0)` constants and `(l.and var var)` with a proven `ge0` mask.
-(def xa-air-opt-sf-track-f61-v (d0 op args valtbl f61 f60 lt-m ge0)
-  (let* ((fp (xa-air-opt-sf-track-f61-ex d0 op args valtbl f61 f60 lt-m ge0)) (r61 (car fp)) (r60 (cdr fp)))
+(def xa-air-opt-sf-track-f61-v (d0 op args blocks valtbl f61 f60 lt-m ge0)
+  (let* ((fp (xa-air-opt-sf-track-f61-ex d0 op args blocks valtbl f61 f60 lt-m ge0)) (r61 (car fp)) (r60 (cdr fp)))
     (if (not (and (pairp args) (pairp (cdr args)))) fp
       (let* ((a0 (nth 0 args)) (a1 (nth 1 args)) (t0 (xa-air-v-op-tag a0)) (t1 (xa-air-v-op-tag a1)))
         (cond
@@ -2995,6 +2995,6 @@
                    (t fp))))
           (t fp))))))
 ;; Extend `ge0` tracking through LICM-hoisted non-negative `(l.add k 0)` constants, `(l.and var var)`, `(l.val.bits nonneg)`, and `(l.sar ge0 k)`.
-(def xa-air-opt-sf-ge0-v (op args valtbl ge0-m fit60-m) -> bool
-  (or (xa-air-opt-sf-inst-ge0-p op args valtbl ge0-m fit60-m)
-      (xa-air-opt-sf-ge0-extra-p op args valtbl ge0-m)))
+(def xa-air-opt-sf-ge0-v (op args blocks valtbl ge0-m fit60-m) -> bool
+  (or (xa-air-opt-sf-inst-ge0-p op args blocks valtbl ge0-m fit60-m)
+      (xa-air-opt-sf-ge0-extra-p op args blocks valtbl ge0-m)))
