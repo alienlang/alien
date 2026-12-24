@@ -10,6 +10,7 @@
 (import compress.codec_limits :as lim)
 (import compress.xz :as xz_prod)
 (import xz_checked :as xz)
+(import compress.lzma_chunks :as lzc)
 
 ;; Copy byte string s into !u8-vec starting at index i.
 (def- str-to-u8-loop ((out !u8-vec) (s str) (i i64) (n i64)) -> !u8-vec
@@ -433,26 +434,28 @@
          (p4 (patch-crc32 p3 56 52 4)))
     (patch-crc32 p4 60 64 6)))
 
-;; Build Opus poly_a: 1-block XZ stream whose LZMA2 chunk claims 2 MiB uncompressed (ctrl=0xFF, u_len=2097152, c_len=1)
-;; while its forged Index claims unc=0 (with valid CRCs everywhere).
+;; Build Opus poly_a: 1-block XZ stream whose LZMA2 chunk claims 2 MiB uncompressed
+;; (ctrl=0xFF, u_len=2097152, c_len=5) while its forged Index claims unc=0 (valid CRCs).
 (def- mk-poly-a () -> u8-vec
-  (let* (((b0 !u8-vec) (u8-vec-make 56 0))
+  (let* (((b0 !u8-vec) (u8-vec-make 60 0))
          ((b1 !u8-vec) (u8-vec-set (u8-vec-set (u8-vec-set (u8-vec-set (u8-vec-set b0 0 253) 1 55) 2 122) 3 88) 4 90))
          ((b2 !u8-vec) (u8-vec-set b1 7 1))
          ;; Block Header [12..24): size=2 (12B), bf=0, LZMA2(33,1,0)
          ((b3 !u8-vec) (u8-vec-set (u8-vec-set (u8-vec-set b2 12 2) 14 33) 15 1))
-         ;; LZMA2 chunk [24..32): ctrl=0xFF (has props, u_len = (31<<16|0xFFFF)+1 = 2097152), c_len=1, props=93, 1B payload, 0x00 end = 8B
-         ((b4 !u8-vec) (u8-vec-set (u8-vec-set (u8-vec-set (u8-vec-set (u8-vec-set b3 24 255) 25 255) 26 255) 27 0) 28 0))
+         ;; LZMA2 chunk [24..36): ctrl=0xFF, u_len=2 MiB, c_len=5, props=93, 5B payload, 0x00
+         ((b4 !u8-vec) (u8-vec-set (u8-vec-set (u8-vec-set (u8-vec-set b3 24 255) 25 255)
+                                               26 255)
+                                   28 4))
          ((b5 !u8-vec) (u8-vec-set b4 29 93))
-         ;; Check [32..36), Forged Index [36..48): 00 01 unp=24 (12+8+4) unc=0 + pad + CRC32@44
-         ((b6 !u8-vec) (u8-vec-set (u8-vec-set (u8-vec-set b5 37 1) 38 24) 39 0))
-         ;; Footer [48..60): CRC32@48 + backward_size=2 (12B? Wait Index is 8B at 36..44, Footer at 44..56 -> let's use 56B!)
-         ((b7 !u8-vec) (u8-vec-set (set-le32 b6 48 1) 53 1))
-         (raw (u8-vec-set (u8-vec-set b7 54 89) 55 90))
+         ;; Check [36..40), Forged Index [40..48): 00 01 unp=28 (12+12+4) unc=0 + CRC32@44
+         ((b6 !u8-vec) (u8-vec-set (u8-vec-set (u8-vec-set b5 41 1) 42 28) 43 0))
+         ;; Footer [48..60): CRC32@48 + backward_size=1 + flags(0,1) + "YZ"
+         ((b7 !u8-vec) (u8-vec-set (set-le32 b6 52 1) 57 1))
+         (raw (u8-vec-set (u8-vec-set b7 58 89) 59 90))
          (p1 (patch-crc32 raw 8 6 2))
          (p2 (patch-crc32 p1 20 12 8))
-         (p3 (patch-crc32 p2 40 36 4)))
-    (patch-crc32 p3 44 48 6)))
+         (p3 (patch-crc32 p2 44 40 4)))
+    (patch-crc32 p3 48 52 6)))
 
 ;; Test Round-2 security seals: FLAG-ALLOW-TRAILING (trailing XX / YZ / concatenated streams),
 ;; Opus poly_a / poly_c / poly_d, Sol M2 BCJ alignment, ARM64/RISC-V rejection, and LZMA2 chunk errors.
@@ -506,8 +509,11 @@
       (fx= (xz/xz-validate cat-pad 0 68 1 16 1024 65536) 36)
       (fx= (xz/xz-validate cat-pad 36 68 1 16 1024 65536) 68)
       ;; Opus poly_a: rejected -6 under 1 MiB cap, rejected -9 (forged Index) even under 4 MiB cap!
-      (fx= (xz/xz-validate poly-a 0 56 0 16 1048576 65536) -6)
-      (fx= (xz/xz-validate poly-a 0 56 0 16 4194304 65536) -9)
+      (fx= (xz/xz-validate poly-a 0 60 0 16 1048576 65536) -6)
+      ;; Exact payload end (24 + 6 + 5 = 35): one byte less truncates the chunk (-9, not -6)
+      (fx= (xz/xz-validate poly-a 0 34 0 16 1048576 65536) -9)
+      (fx= (xz/xz-validate poly-a 0 35 0 16 1048576 65536) -6)
+      (fx= (xz/xz-validate poly-a 0 60 0 16 4194304 65536) -9)
       ;; Opus poly_c: rejected -11 without ALLOW-TRAILING; with ALLOW-TRAILING stops at 32 and stream2 rejected -8!
       (fx= (xz/xz-validate poly-c 0 (u8-vec-len poly-c) 0 16 1024 65536) -11)
       (fx= (xz/xz-validate poly-c 0 (u8-vec-len poly-c) 1 16 1024 65536) 32)
@@ -532,7 +538,278 @@
       (fx= (xz/xz-validate bcj-riscv 0 56 0 16 1024 65536) -8)
       ;; LZMA2 chunk errors
       (fx= (xz/xz-validate bad-ctrl 0 52 0 16 1024 65536) -9)
-      (fx= (xz/xz-validate bad-props 0 56 0 16 4194304 65536) -9))))
+      (fx= (xz/xz-validate bad-props 0 60 0 16 4194304 65536) -9))))
+
+;; Build a 1-block CRC-32 XZ stream around raw LZMA2 bytes lz (n < 112) whose Index declares
+;; unc (< 128) uncompressed bytes, with valid CRC-32s on every header.
+(def- mk-lzma2-stream ((lz &u8-vec) (unc i64)) -> u8-vec
+  (let* ((n (u8-vec-len lz))
+         (ioff (fx+ (fx+ 28 n) (fxand (fx- 4 (fxand n 3)) 3)))
+         (foff (fx+ ioff 8))
+         ((b0 !u8-vec) (copy-bytes (u8-vec-make (fx+ foff 12) 0) 24 lz 0 0 n))
+         ((b1 !u8-vec) (u8-vec-set (u8-vec-set (u8-vec-set b0 0 253) 1 55) 2 122))
+         ((b2 !u8-vec) (u8-vec-set (u8-vec-set (u8-vec-set b1 3 88) 4 90) 7 1))
+         ((b3 !u8-vec) (u8-vec-set (u8-vec-set (u8-vec-set b2 12 2) 14 33) 15 1))
+         ((b4 !u8-vec) (u8-vec-set (u8-vec-set b3 (fx+ ioff 1) 1) (fx+ ioff 2) (fx+ 16 n)))
+         ((b5 !u8-vec) (u8-vec-set (set-le32 (u8-vec-set b4 (fx+ ioff 3) unc) (fx+ foff 4) 1)
+                                   (fx+ foff 9) 1))
+         (raw (u8-vec-set (u8-vec-set b5 (fx+ foff 10) 89) (fx+ foff 11) 90))
+         (p1 (patch-crc32 (patch-crc32 raw 8 6 2) 20 12 8)))
+    (patch-crc32 (patch-crc32 p1 (fx+ ioff 4) ioff 4) foff (fx+ foff 4) 6)))
+
+;; Append k zero bytes to sb.
+(def- push-zeros ((sb !strbuf) (k i64)) -> !strbuf
+  (if (fx<= k 0) sb (push-zeros (strbuf-push-byte! sb 0) (fx- k 1))))
+
+;; Append one 1-byte-output LZMA2 chunk with control c (props p, c_len cl when c >= 0x80).
+(def- push-chunk ((sb !strbuf) (c i64) (p i64) (cl i64)) -> !strbuf
+  (if (fx< c 128)
+    (strbuf-push-byte! (push-zeros (strbuf-push-byte! sb c) 2) 97)
+    (let* (((h !strbuf) (push-zeros (strbuf-push-byte! sb c) 3))
+           ((h2 !strbuf) (strbuf-push-byte! h (fx- cl 1)))
+           ((h3 !strbuf) (if (fx>= c 192) (strbuf-push-byte! h2 p) h2)))
+      (push-zeros h3 cl))))
+
+;; Append chunks for controls cs (shared props p and c_len cl) plus the 0x00 end marker.
+(def- push-chunks ((sb !strbuf) (cs (list i64)) (p i64) (cl i64)) -> !strbuf
+  (if (null cs)
+    (strbuf-push-byte! sb 0)
+    (push-chunks (push-chunk sb (car cs) p cl) (cdr cs) p cl)))
+
+;; LZMA2 bytes for chunk controls cs (shared props p and c_len cl) plus the 0x00 end marker.
+(def- lz2 ((cs (list i64)) (p i64) (cl i64)) -> str
+  (strbuf-to-str (push-chunks (strbuf-new 64) cs p cl)))
+
+;; xz-validate of the 1-block stream wrapping LZMA2 bytes lz whose Index declares k bytes.
+(def- lz2-rc ((lz str) (k i64)) -> i64
+  (let* ((xs (mk-lzma2-stream (u8-str lz) k))
+         (rc (xz/xz-validate xs 0 (u8-vec-len xs) 0 16 1024 65536)))
+    (if (fx= rc (u8-vec-len xs)) 0 rc)))
+
+;; True iff xz_checked and the production lib/compress/lzma_chunks scanner agree on chunk
+;; string lz (each non-zero chunk decodes 1 byte, so the Index declares k = chunk count).
+(def- lzma2-agree? ((lz str) (k i64)) -> bool
+  (let* ((xs (mk-lzma2-stream (u8-str lz) k))
+         (rc (xz/xz-validate xs 0 (u8-vec-len xs) 0 16 1048576 4294967295))
+         (oracle (match (lzc/scan lz 0 (len lz) 1048576) ((res/Ok _) t) ((res/Err _) nil))))
+    (if oracle (fx= rc (u8-vec-len xs)) (fx= rc -9))))
+
+;; Control bytes covering both resets, state-only reset, plain LZMA, and a reserved value.
+(def- reset-ctrls () -> (vec i64) (vec 1 2 3 128 160 192 224))
+
+;; Exhaustive 2-chunk reset-protocol differential over controls, props and c_len 4/5.
+(def- reset-pairs-ok? ((i i64)) -> bool
+  (if (fx>= i 490)
+    t
+    (let* ((cs (reset-ctrls)) (c1 (vec-ref cs (fxmod i 7)))
+           (c2 (vec-ref cs (fxmod (fx/ i 7) 7)))
+           (p (vec-ref (vec 93 13 216 217 225) (fxmod (fx/ i 49) 5))) (cl (fx+ 4 (fx/ i 245))))
+      (and (lzma2-agree? (lz2 (list c1 c2) p cl) 2) (reset-pairs-ok? (fx+ i 1))))))
+
+;; Exhaustive 3-chunk reset-protocol differential (props 93, c_len 5).
+(def- reset-triples-ok? ((i i64)) -> bool
+  (if (fx>= i 343)
+    t
+    (let* ((cs (reset-ctrls)) (c1 (vec-ref cs (fxmod i 7)))
+           (c2 (vec-ref cs (fxmod (fx/ i 7) 7)))
+           (c3 (vec-ref cs (fx/ i 49))))
+      (and (lzma2-agree? (lz2 (list c1 c2 c3) 93 5) 3) (reset-triples-ok? (fx+ i 1))))))
+
+;; Every LZMA properties byte 0..255 against pb <= 4 and lc + lp <= 4 (as liblzma checks).
+(def- props-byte-ok? ((p i64)) -> bool
+  (if (fx> p 255)
+    t
+    (let ((ok (and (fx< p 225) (fx<= (fx+ (fxmod p 9) (fxmod (fx/ p 9) 5)) 4))))
+      (and (fx= (lz2-rc (lz2 (list 224) p 5) 1) (if ok 0 -9)) (props-byte-ok? (fx+ p 1))))))
+
+;; xz-validate under a 1-byte cap of the 2-chunk 0x01, 0x02 stream (2 decoded bytes) whose
+;; Index declares k bytes.
+(def- forged-cap1-rc ((k i64)) -> i64
+  (let ((xs (mk-lzma2-stream (u8-str (lz2 (list 1 2) 93 5)) k)))
+    (xz/xz-validate xs 0 (u8-vec-len xs) 0 16 1 65536)))
+
+;; LZMA2 reset protocol, lc/lp/pb and LZMA payload framing: each rejected stream below is
+;; reported corrupt by liblzma and by lib/compress/xz.aln but was accepted by xz-validate.
+(def- test-lzma2-reset-protocol () -> bool
+  (and
+    (fx= (lz2-rc (lz2 (list 1) 93 5) 1) 0)
+    (fx= (lz2-rc (lz2 (list 1 2) 93 5) 2) 0)
+    (fx= (lz2-rc (lz2 (list 224) 93 5) 1) 0)
+    (fx= (lz2-rc (lz2 (list 1 192) 93 5) 2) 0)
+    (fx= (lz2-rc (lz2 (list 224 128) 93 5) 2) 0)
+    (fx= (lz2-rc (lz2 (list 224 2 160 1 192) 93 5) 5) 0)
+    ;; First chunk without a dictionary reset (uncompressed 0x02, LZMA 0x80/0xa0/0xc0)
+    (fx= (lz2-rc (lz2 (list 2) 93 5) 1) -9)
+    (fx= (lz2-rc (lz2 (list 128) 93 5) 1) -9)
+    (fx= (lz2-rc (lz2 (list 160) 93 5) 1) -9)
+    (fx= (lz2-rc (lz2 (list 192) 93 5) 1) -9)
+    ;; LZMA chunk without new properties after a dictionary reset by 0x01
+    (fx= (lz2-rc (lz2 (list 1 128) 93 5) 2) -9)
+    (fx= (lz2-rc (lz2 (list 1 160) 93 5) 2) -9)
+    (fx= (lz2-rc (lz2 (list 224 1 160) 93 5) 3) -9)
+    ;; lc + lp > 4 (lc=4, lp=1) and an LZMA payload shorter than the 5-byte range coder init
+    (fx= (lz2-rc (lz2 (list 224) 13 5) 1) -9)
+    (fx= (lz2-rc (lz2 (list 224) 93 4) 1) -9)
+    ;; The uncompressed budget spans chunks: 2 decoded bytes exceed a 1-byte cap
+    (let ((xs (mk-lzma2-stream (u8-str (lz2 (list 1 2) 93 5)) 2)))
+      (and (fx= (xz/xz-validate xs 0 (u8-vec-len xs) 0 16 1 65536) -6)
+           (fx= (xz/xz-validate xs 0 (u8-vec-len xs) 0 16 2 65536) (u8-vec-len xs))))
+    ;; A forged Index declaring 0 or 1 bytes cannot mask that budget: the second chunk alone
+    ;; exceeds the 0 bytes left after the first (-6, not the later Block-vs-Index -9)
+    (fx= (forged-cap1-rc 0) -6) (fx= (forged-cap1-rc 1) -6)
+    (reset-pairs-ok? 0) (reset-triples-ok? 0) (props-byte-ok? 0)))
+
+;; Value of lowercase hex digit byte b.
+(def- hex-nib ((b i64)) -> i64 (if (fx< b 97) (fx- b 48) (fx- b 87)))
+
+;; 104-byte stream: LZMA 0xe0, uncompressed 0x02, then a no-reset 0x80 chunk whose payload
+;; continues chunk 1's probabilities (the shape 7-Zip's LZMA2 encoder emits after copy
+;; chunks). liblzma 5.2.5 and xz -t accept it and decode all 42 bytes exactly.
+(def- xz-cont80 () -> u8-vec
+  (u8-vec-from-list
+    (list 253 55 122 88 90 0 0 1 105 34 222 54 2 0 33 1 0 0 0 0 55 39 151 214 224 0 19 0 20
+          0 0 48 153 171 194 122 69 82 157 238 58 167 149 184 186 47 180 237 26 19 47 2 0 6
+          90 90 90 90 90 90 90 128 0 14 0 12 0 87 95 159 137 113 63 45 155 185 161 88 64 0
+          45 117 156 152 0 1 72 42 240 185 157 195 144 66 153 13 1 0 0 0 0 1 89 90)))
+
+;; 112-byte stream with the same first two chunks and a state-reset 0xa0 third chunk whose
+;; payload starts from fresh probabilities; liblzma 5.2.5 and xz -t accept it.
+(def- xz-reset-a0 () -> u8-vec
+  (u8-vec-from-list
+    (list 253 55 122 88 90 0 0 1 105 34 222 54 2 0 33 1 0 0 0 0 55 39 151 214 224 0 19 0 20
+          0 0 48 153 171 194 122 69 82 157 238 58 167 149 184 186 47 180 237 26 19 47 2 0 6
+          90 90 90 90 90 90 90 160 0 14 0 17 0 49 153 84 180 221 89 168 28 237 49 72 120 37
+          26 187 3 210 0 0 0 0 45 117 156 152 0 1 77 42 181 77 234 190 144 66 153 13 1 0 0
+          0 0 1 89 90)))
+
+;; xz-validate of a whole stream xs: 0 when accepted, else the error code.
+(def- whole-rc ((xs &u8-vec)) -> i64
+  (let ((rc (xz/xz-validate xs 0 (u8-vec-len xs) 0 16 1024 65536)))
+    (if (fx= rc (u8-vec-len xs)) 0 rc)))
+
+;; Live liblzma 5.2.5 header verdicts for 256 controls after each of 7 prefixes (none, 01,
+;; e0, e0 02, 01 02, e0 80, 01 c0). Bit 256 * s + c (MSB first) is set iff python lzma
+;; FORMAT_RAW raised no error after payload-consistent prefix s plus chunk c's header.
+(def- liblzma-hdr-bits () -> str
+  (cat "c0000000000000000000000000000000000000000000000000000000ffffffffe00000000000"
+       "000000000000000000000000000000000000ffffffffffffffffe00000000000000000000000"
+       "00000000ffffffffffffffffffffffffffffffffe0000000000000000000000000000000ffff"
+       "ffffffffffffffffffffffffffffe00000000000000000000000000000000000000000000000"
+       "ffffffffffffffffe0000000000000000000000000000000ffffffffffffffffffffffffffff"
+       "ffffe0000000000000000000000000000000ffffffffffffffffffffffffffffffff"))
+
+;; Literal-only LZMA payloads (lc = lp = pb = 0) of "abc" from fresh and continued state.
+(def- lit-p0 () -> (list i64) (list 0 48 153 171 182 104 16 129))
+(def- lit-p1 () -> (list i64) (list 0 54 145 100 166 191 93))
+
+;; Append bytes bs to sb.
+(def- push-list ((sb !strbuf) (bs (list i64))) -> !strbuf
+  (if (null bs) sb (push-list (strbuf-push-byte! sb (car bs)) (cdr bs))))
+
+;; Append the 4-byte uncompressed chunk (control c) that decodes to "a".
+(def- push-raw-a ((sb !strbuf) (c i64)) -> !strbuf (push-list sb (list c 0 0 97)))
+
+;; Append an LZMA chunk (control 0xe0 or 0xc0, props 0) that decodes to "abc".
+(def- push-lit-abc ((sb !strbuf) (c i64)) -> !strbuf
+  (push-list (push-list sb (list c 0 2 0 7 0)) (lit-p0)))
+
+;; Append liblzma-table prefix s (0 none, 1: 01, 2: e0, 3: e0 02, 4: 01 02, 5: e0 80,
+;; 6: 01 c0).
+(def- push-prefix ((sb !strbuf) (s i64)) -> !strbuf
+  (cond
+    ((fx= s 0) sb)
+    ((fx= s 1) (push-raw-a sb 1))
+    ((fx= s 2) (push-lit-abc sb 224))
+    ((fx= s 3) (push-raw-a (push-lit-abc sb 224) 2))
+    ((fx= s 4) (push-raw-a (push-raw-a sb 1) 2))
+    ((fx= s 5) (push-list (push-list (push-lit-abc sb 224) (list 128 0 2 0 6)) (lit-p1)))
+    (t (push-lit-abc (push-raw-a sb 1) 192))))
+
+;; Append probe chunk c and the end marker: 1-byte uncompressed for 0x01/0x02, else an
+;; LZMA-shaped header with a 5-byte payload (so reserved controls cannot pass as LZMA).
+(def- push-probe ((sb !strbuf) (c i64)) -> !strbuf
+  (cond
+    ((fx= c 0) (strbuf-push-byte! sb 0))
+    ((fx< c 3) (strbuf-push-byte! (push-list sb (list c 0 0 97)) 0))
+    (t (let (((h !strbuf) (push-list sb (list c 0 0 0 4))))
+         (push-zeros (if (fx>= c 192) (strbuf-push-byte! h 0) h) 6)))))
+
+;; True iff bit k of the liblzma header table bits is set.
+(def- hdr-bit? ((bits str) (k i64)) -> bool
+  (let ((nib (hex-nib (byte bits (fx/ k 4)))))
+    (not (fx= (fxand (fxshr nib (fx- 3 (fxmod k 4))) 1) 0))))
+
+;; Table cell k = 256 * s + c matches liblzma: an accepted header gives 0 (-6 when the
+;; control's size bits exceed the 1024-byte cap) and a rejected one gives -9.
+(def- table-cell-ok? ((bits str) (k i64)) -> bool
+  (let* ((s (fx/ k 256)) (c (fxmod k 256))
+         (lz (strbuf-to-str (push-probe (push-prefix (strbuf-new 64) s) c)))
+         (unc (fx+ (vec-ref (vec 0 1 3 4 2 6 4) s) (if (fx= c 0) 0 1)))
+         (want (cond ((not (hdr-bit? bits k)) -9)
+                     ((and (fx>= c 128) (not (fx= (fxand c 31) 0))) -6)
+                     (t 0))))
+    (fx= (lz2-rc lz unc) want)))
+
+;; Every (prefix, control) cell k..1791 matches the liblzma header table.
+(def- liblzma-table-ok? ((bits str) (k i64)) -> bool
+  (or (fx>= k 1792) (and (table-cell-ok? bits k) (liblzma-table-ok? bits (fx+ k 1)))))
+
+;; liblzma parity of the LZMA2 header state machine. liblzma, xz-embedded, XZ for Java and
+;; 7-Zip track only pending dictionary and properties resets, so a no-reset chunk after
+;; 0x02 is valid; liblzma rejects one only when its payload fails to range-decode.
+(def- test-lzma2-liblzma-parity () -> bool
+  (let ((c80 (xz-cont80)) (ra0 (xz-reset-a0)))
+    (and
+      (fx= (whole-rc c80) 0) (fx= (whole-rc ra0) 0)
+      ;; Swapping 0x80 <-> 0xa0 keeps every header rule: liblzma then fails mid-payload
+      ;; (bytes 56 / 49), which no header-only walk can see, so both stay accepted
+      (fx= (whole-rc (with-byte c80 61 160)) 0) (fx= (whole-rc (with-byte ra0 61 128)) 0)
+      ;; liblzma rejects a non-zero range coder init byte as soon as it reads it
+      (fx= (whole-rc (with-byte c80 30 1)) -9) (fx= (whole-rc (with-byte c80 66 255)) -9)
+      (fx= (whole-rc (with-byte ra0 66 128)) -9)
+      (liblzma-table-ok? (liblzma-hdr-bits) 0))))
+
+;; Exact 52-byte `xz --check=none --lzma2=dict=64KiB` output (XZ Utils 5.2.5) for "aaaa".
+(def- xz-none-aaaa () -> u8-vec
+  (u8-vec-from-list
+    (list 253 55 122 88 90 0 0 0 255 18 217 65 2 0 33 1 8 0 0 0 216 15 35 19 1 0 3 97 97 97 97
+          0 0 1 20 4 103 166 69 9 6 114 158 122 1 0 0 0 0 0 89 90)))
+
+;; 112-byte check-none stream of 16 one-byte chunks "a".."p" (liblzma 5.2.5 decodes it). The
+;; Index pass walks exactly 68 = 4 * 17 bytes for 16 chunks plus the end marker, the
+;; tightest fuel per chunk that any accepted stream allows.
+(def- xz-none-16 () -> u8-vec
+  (u8-vec-from-list
+    (list 253 55 122 88 90 0 0 0 255 18 217 65 2 0 33 1 0 0 0 0 55 39 151 214 1 0 0 97 2 0 0 98
+          2 0 0 99 2 0 0 100 2 0 0 101 2 0 0 102 2 0 0 103 2 0 0 104 2 0 0 105 2 0 0 106 2 0 0
+          107 2 0 0 108 2 0 0 109 2 0 0 110 2 0 0 111 2 0 0 112 0 0 0 0 0 1 77 16 7 148 230 120
+          6 114 158 122 1 0 0 0 0 0 89 90)))
+
+;; Exact LZMA2 chunk ends, budgets and walk fuel. Caps are chosen so that a chunk one byte
+;; past end gives -9 while an accepted chunk reaches the -6 budget check.
+(def- test-lzma2-chunk-boundaries () -> bool
+  (let* ((lz (mk-lzma2-stream (u8-str (lz2 (list 224) 93 9)) 1))
+         (raw (mk-lzma2-stream
+                (u8-vec-from-list (list 1 0 2 97 98 99 2 0 2 100 101 102 0)) 6))
+         (shifted (concat-u8 (u8-vec-make 4 0) (with-byte (mk-poly-a) 29 225))))
+    (and
+      ;; LZMA chunk at 24: 6-byte header + 9-byte payload ends exactly at 39
+      (fx= (xz/xz-validate lz 0 32 0 16 0 65536) -9)
+      (fx= (xz/xz-validate lz 0 38 0 16 0 65536) -9)
+      (fx= (xz/xz-validate lz 0 39 0 16 0 65536) -6)
+      ;; Two 3-byte uncompressed chunks at 24 and 30 end exactly at 36
+      (fx= (xz/xz-validate raw 0 35 0 16 5 65536) -9)
+      (fx= (xz/xz-validate raw 0 36 0 16 5 65536) -6)
+      (fx= (whole-rc raw) 0)
+      ;; Bad props at a non-zero pos: the walk must stop, not resume at buffer offset 0
+      (fx= (xz/xz-validate shifted 4 64 0 16 4194304 65536) -9)
+      ;; 8, 16 and 24 minimal 4-byte chunks need fuel for each chunk plus the end marker (24
+      ;; chunks need more fuel than the Block data offset 24), then check-none streams
+      (fx= (lz2-rc (lz2 (list 1 2 2 2 2 2 2 2) 93 5) 8) 0)
+      (fx= (lz2-rc (lz2 (list 1 2 2 2 2 2 2 2 2 2 2 2 2 2 2 2) 93 5) 16) 0)
+      (fx= (lz2-rc (lz2 (list 1 2 2 2 2 2 2 2 2 2 2 2 2 2 2 2 2 2 2 2 2 2 2 2) 93 5) 24) 0)
+      (fx= (whole-rc (xz-none-aaaa)) 0)
+      (fx= (whole-rc (xz-none-16)) 0))))
 
 ;; Main test suite entry point.
 (def main () -> str
@@ -541,5 +818,9 @@
     ((not (test-index-block-and-filter-errors)) (error "xz_checked_test: index / block / filter errors failed"))
     ((not (test-encoder-and-xz-interop)) (error "xz_checked_test: encoder / lib/compress/xz interop failed"))
     ((not (test-r2-security-seal)) (error "xz_checked_test: R2 security seal tests failed"))
+    ((not (test-lzma2-reset-protocol)) (error "xz_checked_test: LZMA2 reset protocol failed"))
+    ((not (test-lzma2-liblzma-parity)) (error "xz_checked_test: LZMA2 liblzma parity failed"))
+    ((not (test-lzma2-chunk-boundaries))
+     (error "xz_checked_test: LZMA2 chunk boundaries failed"))
     ((not (fx= (gc-probe 500) (xz/xz-encode-raw-size 64))) (error "xz_checked_test: zero-alloc spin failed"))
     (t "XZ_CHECKED_OK ALL_TESTS_PASSED")))

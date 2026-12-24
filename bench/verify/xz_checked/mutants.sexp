@@ -104,7 +104,7 @@
       "(if (and (< next-pos end) (= (fxand flags 1) 0))\n               (meta-fail meta -11)"
       "(if (and (< next-pos end) (= (fxand flags 1) 0))\n               (meta-fail meta -2)")
     ("X43_lzma2_ctrl_allow_bad_props" "xz_footer_flags_crc_and_backward_size_bounds_universal"
-      "((and has-props (>= (get-u8 buf (+ cur 5)) 225)) -9)" "((and has-props (>= (get-u8 buf (+ cur 5)) 226)) -9)")
+      "(cond ((< r 9) (<= r 4)) ((< r 18) (<= r 12))" "(cond ((< r 9) (<= r 5)) ((< r 18) (<= r 12))")
     ("X44_lzma2_allow_ctrl_5" "xz_footer_flags_crc_and_backward_size_bounds_universal"
       "((or (= ctrl 1) (= ctrl 2))" "((or (= ctrl 1) (= ctrl 2) (= ctrl 5))")
     ("X45_lzma2_skip_uncomp_cap" "xz_footer_flags_crc_and_backward_size_bounds_universal"
@@ -227,4 +227,23 @@
     ("X99_enc_check_ret_sz_plus1" "witness_encode_raw_roundtrip"
       "((< (- dst-len wp) sz) -12)\n        (t sz))))" "((< (- dst-len wp) sz) -12)\n        (t (+ sz 1)))))")
     ("X100_lzma2_final_max_dict_plus1" "witness_encode_raw_roundtrip"
-      "(let ((nd (if (> dsz max-d) dsz max-d)))" "(let ((nd (if (> dsz max-d) (+ dsz 1) max-d)))"))))
+      "(let ((nd (if (> dsz max-d) dsz max-d)))" "(let ((nd (if (> dsz max-d) (+ dsz 1) max-d)))")
+    ("X101_lzma2_skip_rc_init_byte" "xz_footer_flags_crc_and_backward_size_bounds_universal"
+      "(not (= (get-u8 buf (+ cur hdr)) 0))" "nil")
+    ("X102_lzma2_rc_init_byte_off5" "xz_footer_flags_crc_and_backward_size_bounds_universal"
+      "(not (= (get-u8 buf (+ cur hdr)) 0))" "(not (= (get-u8 buf (+ cur 5)) 0))")
+    ("X103_lzma2_state_reset_after_ctrl2" "xz_footer_flags_crc_and_backward_size_bounds_universal"
+      "(if (= ctrl 1) 2 (fxand st 2)))\n        ((>= ctrl 192) 0)\n        ((not (= (fxand st 2) 0)) -1)"
+      "(if (= ctrl 1) 2 (fxor (fxand st 2) 4)))\n        ((>= ctrl 192) 0)\n        ((and (>= ctrl 160) (= (fxand st 2) 0)) 0)\n        ((not (= (fxand st 6) 0)) -1)")
+    ("X104_lzma2_ctrl2_sets_props_pending" "xz_footer_flags_crc_and_backward_size_bounds_universal"
+      "(if (= ctrl 1) 2 (fxand st 2))" "(if (= ctrl 1) 2 2)")
+    ("X105_lzma2_block_start_st0" "xz_footer_flags_crc_and_backward_size_bounds_universal"
+      "(scan-lzma2-chunks buf dstart end 3 0 rem-u" "(scan-lzma2-chunks buf dstart end 0 0 rem-u")
+    ("X106_lzma2_block_start_st2" "xz_footer_flags_crc_and_backward_size_bounds_universal"
+      "(scan-lzma2-chunks buf dstart end 3 0 rem-u" "(scan-lzma2-chunks buf dstart end 2 0 rem-u")
+    ("X107_lzma2_block_start_acc1" "xz_footer_flags_crc_and_backward_size_bounds_universal"
+      "(scan-lzma2-chunks buf dstart end 3 0 rem-u" "(scan-lzma2-chunks buf dstart end 3 1 rem-u")
+    ("X108_lzma2_block_end_minus1" "xz_footer_flags_crc_and_backward_size_bounds_universal"
+      "(scan-lzma2-chunks buf dstart end 3 0 rem-u" "(scan-lzma2-chunks buf dstart (- end 1) 3 0 rem-u")
+    ("X109_lzma2_block_fuel_cap16" "xz_footer_flags_crc_and_backward_size_bounds_universal"
+      "(if (< (- end dstart) 0) 0 (- end dstart))" "(if (< (- end dstart) 0) 0 (if (> (- end dstart) 16) 16 (- end dstart)))"))))

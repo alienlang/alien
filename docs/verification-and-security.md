@@ -2857,7 +2857,7 @@ promotion into `.github/workflows/multi-target.yml`).
   - **Public Theorems:** 38
   - **Total Theorems:** 108
   - **Make Target / Notes:** `make verify-xz-checked` (also run by `make verify` and `make check`;
-    pins Lean 4.36.0 and checks byte-identical `alien-lean` extraction of all 61/61 production roots from
+    pins Lean 4.36.0 and checks byte-identical `alien-lean` extraction of all 63/63 production roots from
     [`lib/xz_checked.aln`](../lib/xz_checked.aln) via
     [`check-lean-extraction.aln --suite xz-checked`](../bench/verify/check-lean-extraction.aln), Init-only Lean 4.36.0
     proofs (`23` public = `19` universal + `4` concrete `witness_*` / `93` total in `XzCheckedProof.lean`
@@ -2876,7 +2876,8 @@ promotion into `.github/workflows/multi-target.yml`).
     (`xz_validate_header_into_exact_universal`), exact forward-derived Stream Footer magic `-2`,
     flags/CRC-32 `-3`, `Backward_Size` `-4`, 4-byte-aligned Stream Padding corruption, and member-1 trailing
     policy without `FLAG-ALLOW-TRAILING` `-11` (`xz_footer_magic_padding_and_trailing_policy_universal`),
-    forward LZMA2 chunk-header walk (`ctrl`, `lc/lp/pb < 225`, uncompressed cap `-6`, framing `-9`) and
+    forward LZMA2 chunk-header walk (`ctrl`, dictionary/properties reset protocol, `lc + lp <= 4`, `>= 5`-byte
+    LZMA payloads with a `0x00` range-coder init byte, uncompressed cap `-6`, framing `-9`) and
     Pass-2 lockstep Block-vs-Index record verification `-9`
     (`xz_footer_flags_crc_and_backward_size_bounds_universal`), VLI non-minimal encoding, 9-byte overflow,
     and truncation rejection `-5` (`xz_vli_bounds_overflow_and_nonminimal_universal`), Index indicator `-4`,
@@ -2910,7 +2911,7 @@ promotion into `.github/workflows/multi-target.yml`).
     checked by [`tests/xz_checked_test.aln`](../tests/xz_checked_test.aln) and
     [`xz mutants`](../bench/verify/xz_checked/mutants.sexp). 100% `#print axioms`-audited;
     [`xz mutants`](../bench/verify/xz_checked/mutants.sexp) verifies catalog IDs, public
-    theorem targets, pinned Lean 4 kills (`100/100`), and 500,000-iteration decorrelated fuzzing (`0`
+    theorem targets, pinned Lean 4 kills (`109/109`), and 500,000-iteration decorrelated fuzzing (`0`
     violations); clean-room checked-wire pattern inspired by `anthropics/rattle`)
 - **Checked OpenType / TrueType SFNT Font Codec (`bench/verify/ttf_checked/`):**
   - **Directory / Files:** [`bench/verify/ttf_checked/`](../bench/verify/ttf_checked/) (`TtfCheckedExtracted`, `TtfCheckedProof`)

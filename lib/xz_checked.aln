@@ -199,11 +199,34 @@
     (scan-stream-pad buf k end (if (< (- end k) 0) 0 (- end k))))
 
   ;; 4. Forward LZMA2 Chunk-Header Scanner & Block Filter Chain Validation
-  ;; Parse one non-zero LZMA2 chunk header at buf[cur..end) without range decoding.
-  ;; Returns next_cur (> cur) on valid chunk, or -9 on invalid control byte / lc/lp/pb >= 225 / truncation.
-  (def- lzma2-chunk-next ((buf &u8-vec) (cur i64) (end i64)) -> i64
+  ;; True iff LZMA properties byte p = (pb * 5 + lp) * 9 + lc has pb <= 4 and lc + lp <= 4.
+  ;; Division-free: r = p mod 45 = lp * 9 + lc, and lc + lp <= 4 iff r is in a 5-step band.
+  (def- lzma-props-ok? ((p i64)) -> bool
+    (let ((r (cond ((>= p 180) (- p 180)) ((>= p 135) (- p 135)) ((>= p 90) (- p 90))
+                   ((>= p 45) (- p 45)) (t p))))
+      (and (>= p 0) (< p 225)
+           (cond ((< r 9) (<= r 4)) ((< r 18) (<= r 12)) ((< r 27) (<= r 20))
+                 ((< r 36) (<= r 28)) (t (= r 36))))))
+  ;; LZMA2 reset protocol state after non-zero control ctrl (st bit 0 = dictionary reset
+  ;; pending, bit 1 = new properties pending), or -1 when ctrl skips a pending reset.
+  ;; 0x02 keeps st & 2: as in liblzma, a no-reset LZMA chunk may follow an uncompressed
+  ;; chunk (7-Zip emits one), so an LZMA state reset is never a header obligation.
+  (def- lzma2-reset-next ((ctrl i64) (st i64)) -> i64
+    (let ((dreset (or (= ctrl 1) (>= ctrl 224))))
+      (cond
+        ((and (not dreset) (not (= (fxand st 1) 0))) -1)
+        ((< ctrl 128) (if (= ctrl 1) 2 (fxand st 2)))
+        ((>= ctrl 192) 0)
+        ((not (= (fxand st 2) 0)) -1)
+        (t 0))))
+  ;; Parse one non-zero LZMA2 chunk header at buf[cur..end) in reset state st.
+  ;; Returns next_cur (> cur) on valid chunk, or -9 on a skipped dictionary/properties reset,
+  ;; invalid control byte, invalid lc/lp/pb, LZMA payload < 5 bytes or whose range coder
+  ;; init byte is not 0x00, or truncation.
+  (def- lzma2-chunk-next ((buf &u8-vec) (cur i64) (end i64) (st i64)) -> i64
     (let ((ctrl (get-u8 buf cur)))
       (cond
+        ((< (lzma2-reset-next ctrl st) 0) -9)
         ((or (= ctrl 1) (= ctrl 2))
          (if (< (- end cur) 3)
            -9
@@ -214,10 +237,13 @@
                 (hdr (if has-props 6 5)))
            (cond
              ((< (- end cur) hdr) -9)
-             ((and has-props (>= (get-u8 buf (+ cur 5)) 225)) -9)
+             ((and has-props (not (lzma-props-ok? (get-u8 buf (+ cur 5))))) -9)
              (t
               (let ((c-len (+ (get-be16 buf (+ cur 3)) 1)))
-                (if (> c-len (- (- end cur) hdr)) -9 (+ (+ cur hdr) c-len)))))))
+                (if (or (< c-len 5) (> c-len (- (- end cur) hdr))
+                        (not (= (get-u8 buf (+ cur hdr)) 0)))
+                  -9
+                  (+ (+ cur hdr) c-len)))))))
         (t -9))))
   ;; Uncompressed byte count (1..2097152) of a validated non-zero LZMA2 chunk at buf[cur].
   (def- lzma2-chunk-ulen ((buf &u8-vec) (cur i64)) -> i64
@@ -225,10 +251,10 @@
       (if (< ctrl 128)
         (+ (get-be16 buf (+ cur 1)) 1)
         (+ (+ (* (fxand ctrl 31) 65536) (get-be16 buf (+ cur 1))) 1))))
-  ;; Walk LZMA2 chunk headers forward from cur (bounded by end) without range decoding.
-  ;; Enforces uncompressed budget rem-u (-6) and chunk header framing (-9).
+  ;; Walk LZMA2 chunk headers forward from cur (bounded by end, reset state st).
+  ;; Enforces uncompressed budget rem-u (-6) and chunk header framing / reset protocol (-9).
   ;; On 0x00 end-of-stream writes meta[0] = next_cur (cur+1) and meta[3] = acc_uncomp.
-  (def- scan-lzma2-chunks ((buf &u8-vec) (cur i64) (end i64) (acc-u i64) (rem-u i64)
+  (def- scan-lzma2-chunks ((buf &u8-vec) (cur i64) (end i64) (st i64) (acc-u i64) (rem-u i64)
                            (rem i64) (meta !i64-vec)) -> !i64-vec
     (requires (>= rem 0))
     (decreases rem)
@@ -237,16 +263,19 @@
       ((>= cur end) (meta-fail meta -9))
       ((= (get-u8 buf cur) 0) (put-i64 (put-i64 meta 0 (+ cur 1)) 3 acc-u))
       (t
-       (let ((nxt (lzma2-chunk-next buf cur end)))
+       (let ((nxt (lzma2-chunk-next buf cur end st)))
          (if (< nxt 0)
            (meta-fail meta -9)
            (let ((u-len (lzma2-chunk-ulen buf cur)))
              (if (> u-len rem-u)
                (meta-fail meta -6)
-               (scan-lzma2-chunks buf nxt end (+ acc-u u-len) (- rem-u u-len) (- rem 1) meta))))))))
-  ;; Walk LZMA2 chunk headers forward from dstart to end with clamped fuel.
+               (scan-lzma2-chunks buf nxt end (lzma2-reset-next (get-u8 buf cur) st)
+                                  (+ acc-u u-len) (- rem-u u-len) (- rem 1) meta))))))))
+  ;; Walk one Block's LZMA2 chunk headers from dstart to end with clamped fuel; each Block
+  ;; starts a fresh LZMA2 decoder (dictionary reset and new properties pending, st = 3).
   (def- scan-lzma2-from ((buf &u8-vec) (dstart i64) (end i64) (rem-u i64) (meta !i64-vec)) -> !i64-vec
-    (scan-lzma2-chunks buf dstart end 0 rem-u (if (< (- end dstart) 0) 0 (- end dstart)) meta))
+    (scan-lzma2-chunks buf dstart end 3 0 rem-u (if (< (- end dstart) 0) 0 (- end dstart))
+                       meta))
   ;; True iff BCJ filter fid (0x04..0x09) has valid 32-bit LE start_offset alignment per XZ v1.0.4 s5.3.2.
   ;; x86 (4): any; PPC (5)/ARM (7)/SPARC (9): 4B; ARMThumb (8): 2B; IA64 (6): 16B.
   (def- bcj-offset-aligned? ((fid i64) (off i64)) -> bool

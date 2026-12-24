@@ -450,17 +450,18 @@ If you already have a native `build/alien-compiler` (or set `BOOTSTRAP_BIN=/path
     encoder error-unchanged destination safety from 4 concrete witness theorems; uncompressed indexed
     `BI_RGB` pixel bytes are not scanned here and remain validated by `lib/bmp.aln`, and bytes after RLE EOB
     inside `bfSize` are permitted).
-  - `verify-xz-checked` pins Lean 4.36.0 and verifies zero-drift mechanical `alien-lean` extraction (61/61
+  - `verify-xz-checked` pins Lean 4.36.0 and verifies zero-drift mechanical `alien-lean` extraction (63/63
     production roots, `0` `AValModel` in the proof module, `0` `eval*_eq`, `0 sorry`, `0` custom axioms),
-    Init-only proofs, 500,000-iteration decorrelated fuzzing (`0` violations), and 100/100 target-pinned
-    Lean 4 mutant kills for [`lib/xz_checked.aln`](../lib/xz_checked.aln) (61 roots, 38 public / 108 total
+    Init-only proofs, 500,000-iteration decorrelated fuzzing (`0` violations), and 109/109 target-pinned
+    Lean 4 mutant kills for [`lib/xz_checked.aln`](../lib/xz_checked.aln) (63 roots, 38 public / 108 total
     theorems separating 19 universal proof theorems + 15 extracted recursive-loop `*_spec` theorems whose
     termination is checked by Lean's `termination_by`/`decreasing_by` for XZ File Format v1.0.4
     `xz-flags-valid?` exact `0..7` bitmask (`1 = FLAG-ALLOW-TRAILING`, `2 = FLAG-REQUIRE-CHECK`,
     `4 = FLAG-FORBID-BCJ` forbidding BCJ `0x04..0x09` only while allowing Delta `0x03`), `0..9`-slot
     `clear-short-meta` clearing to `-1` & `>= 10`-slot reuse clearing, signed 61-bit Alien `i64` cap domain,
     exact IEEE CRC-32 on Stream Header/Block Header/Index/Stream Footer, 2-pass linear `O(n)` forward LZMA2
-    chunk-header walk without range decoding (`ctrl`, `lc/lp/pb < 225`, uncompressed cap) + Pass-2 lockstep
+    chunk-header walk without range decoding (`ctrl`, dictionary/properties reset protocol, `lc + lp <= 4`,
+    `>= 5`-byte LZMA payloads with a `0x00` range-coder init byte, uncompressed cap) + Pass-2 lockstep
     Block-vs-Index record verification, VLI non-minimal & 9-byte overflow rejection, Index/Block
     uncompressed-size & record-count bomb caps, LZMA2 dictionary-size bomb guards up to 4 GiB, BCJ
     `start_offset` alignment per XZ v1.0.4 s5.3.2, Stream Padding corruption & member-1 trailing policy,

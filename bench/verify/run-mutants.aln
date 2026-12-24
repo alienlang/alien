@@ -51,7 +51,7 @@
     (make-Entry "wire" "wire_checked" 47 6 "" 'plain)
     (make-Entry "ws" "ws_checked" 35 8 "" 'plain)
     (make-Entry "x509" "x509_checked" 102 16 "X509_MUTANT_JOBS" 'plain)
-    (make-Entry "xz" "xz_checked" 100 8 "XZ_MUTANT_JOBS" 'fuzz)
+    (make-Entry "xz" "xz_checked" 109 8 "XZ_MUTANT_JOBS" 'fuzz)
     (make-Entry "zip" "zip_checked" 104 12 "ZIP_MUTANT_JOBS" 'fuzz)
     (make-Entry "zstd" "zstd_checked" 100 8 "ZSTD_MUTANT_JOBS" 'fuzz)))
 
