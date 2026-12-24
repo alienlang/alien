@@ -24,47 +24,25 @@
   (import web.aln_rpc :as alnr)
 
   ;; RPC streaming cardinality kind.
-  (data RpcKind
-    (RpcUnary)
-    (RpcServerStream)
-    (RpcClientStream)
-    (RpcBidiStream))
+  (data RpcKind (RpcUnary) (RpcServerStream) (RpcClientStream) (RpcBidiStream))
 
   ;; Declared data authority level (read-only snapshot vs write transaction).
-  (data RpcAuthority
-    (AuthRead)
-    (AuthWrite))
+  (data RpcAuthority (AuthRead) (AuthWrite))
 
   ;; Typed RPC error returned by service handlers.
-  (struct RpcErr
-    (code i64)
-    (msg str)
-    (detail str))
+  (struct RpcErr (code i64) (msg str) (detail str))
 
   ;; Wire status for a handler error: codes outside 1..17 (including OK=0) become INTERNAL so an Err never reads as success.
   (def rpcerr-wire-code ((e RpcErr)) -> i64
-    (let ((c (rpcerr-code e)))
-      (if (and (fx>= c 1) (fx<= c 17)) c (wt/RPC-INTERNAL))))
+    (let ((c (rpcerr-code e))) (if (and (fx>= c 1) (fx<= c 17)) c (wt/RPC-INTERNAL))))
 
   ;; One registered unary RPC method carrying explicit ID, authority, server-declared idempotency, and handler.
-  (struct (RpcMethod !e)
-    (id i64)
-    (name str)
-    (kind RpcKind)
-    (authority RpcAuthority)
-    (timeout-ms i64)
-    (idempotent bool)
-    (handler (fn (str wt/ReqEnv) (res/Result str RpcErr) !e)))
+  (struct (RpcMethod !e) (id i64) (name str) (kind RpcKind) (authority RpcAuthority) (timeout-ms i64)
+    (idempotent bool) (handler (fn (str wt/ReqEnv) (res/Result str RpcErr) !e)))
 
   ;; Compiled immutable service dispatch table with O(1) method-id & method-name lookup + OpenAPI metadata.
-  (struct (RpcService !e)
-    (pkg str)
-    (name str)
-    (id i64)
-    (schema-hash i64)
-    (by-id (map i64 (RpcMethod !e)))
-    (by-name (map str (RpcMethod !e)))
-    (meta alnr/ServiceMeta))
+  (struct (RpcService !e) (pkg str) (name str) (id i64) (schema-hash i64)
+    (by-id (map i64 (RpcMethod !e))) (by-name (map str (RpcMethod !e))) (meta alnr/ServiceMeta))
 
   ;; Map RpcKind to symbol for schema digest and OpenAPI metadata.
   (def- kind-sym ((k RpcKind)) -> sym

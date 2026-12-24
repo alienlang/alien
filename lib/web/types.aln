@@ -17,6 +17,7 @@
     webreq-headers webreq-params webreq-body webreq-peer-addr webreq-tls-peer-cert webreq-deadline-ns webreq-req-id
     webreq-with-path
     WebResp make-webresp webresp-p webresp-status webresp-headers webresp-trailers webresp-body webresp-raw-html-unsafe
+    webresp-with-headers
     WebErr WebErrBadRequest WebErrRouteConflict WebErrUnauthorized WebErrForbidden WebErrNotFound
     WebErrMethodNotAllowed WebErrPayloadTooLarge WebErrRateLimited WebErrInternal WebErrProtocol
     web-err-msg web-err-status
@@ -44,80 +45,36 @@
   ;; ---------------------------------------------------------------------------
 
   ;; Transport protocol over which a WebReq arrived.
-  (data WebProto
-    (ProtoH1)
-    (ProtoH2)
-    (ProtoH3)
-    (ProtoAlnr)
-    (ProtoLocal))
+  (data WebProto (ProtoH1) (ProtoH2) (ProtoH3) (ProtoAlnr) (ProtoLocal))
 
   ;; Operator-vetted immutable static asset manifest record (handlers cannot forge arbitrary paths).
-  (struct VerifiedAsset
-    (url-path str)
-    (file-path str)
-    (content-type str)
-    (size i64)
-    (etag str)
-    (allow-html bool))
+  (struct VerifiedAsset (url-path str) (file-path str) (content-type str) (size i64) (etag str) (allow-html bool))
 
   ;; Readable request body variant for the pure core (streaming bodies attach in the ACR shell).
-  (data ReqBody
-    (ReqEmpty)
-    (ReqBytes (data str)))
+  (data ReqBody (ReqEmpty) (ReqBytes (data str)))
 
   ;; Writable response body variant enforcing unforgeable html/SafeHtml and startup-manifest-only RespAssetId.
   ;; RespHeadLen is a bodyless HEAD reply (RFC 9110 8.6): byte-len >= 0 is the exact Content-Length the matching
   ;; GET would carry, a negative byte-len omits Content-Length; transports send zero body bytes either way.
-  (data RespBody
-    (RespEmpty)
-    (RespBytes (data str))
-    (RespHtml (doc html/SafeHtml))
-    (RespAssetId (asset-id str))
-    (RespHeadLen (byte-len i64)))
+  (data RespBody (RespEmpty) (RespBytes (data str)) (RespHtml (doc html/SafeHtml))
+    (RespAssetId (asset-id str)) (RespHeadLen (byte-len i64)))
 
   ;; Injected wall-clock time, CSPRNG nonce, and verified authentication state supplied by the shell.
-  (struct ReqEnv
-    (now-unix i64)
-    (now-ms i64)
-    (nonce str)
-    (authenticated bool)
-    (principal str)
-    (tenant str))
+  (struct ReqEnv (now-unix i64) (now-ms i64) (nonce str) (authenticated bool) (principal str) (tenant str))
 
   ;; Normalized immutable HTTP/RPC request using small-vector route params (zero per-request HAMT).
-  (struct WebReq
-    (proto WebProto)
-    (method str)
-    (path str)
-    (raw-query str)
-    (authority str)
-    (headers (list (pair str str)))
-    (params (vec (pair str str)))
-    (body ReqBody)
-    (peer-addr str)
-    (tls-peer-cert str)
-    (deadline-ns i64)
-    (req-id str))
+  (struct WebReq (proto WebProto) (method str) (path str) (raw-query str) (authority str)
+    (headers (list (pair str str))) (params (vec (pair str str))) (body ReqBody)
+    (peer-addr str) (tls-peer-cert str) (deadline-ns i64) (req-id str))
 
   ;; Normalized immutable HTTP/RPC response with explicit opt-in flag for raw-HTML unsafe bypass.
-  (struct WebResp
-    (status i64)
-    (headers (list (pair str str)))
-    (trailers (list (pair str str)))
-    (body RespBody)
-    (raw-html-unsafe bool))
+  (struct WebResp (status i64) (headers (list (pair str str))) (trailers (list (pair str str)))
+    (body RespBody) (raw-html-unsafe bool))
 
   ;; Typed web-layer error domain.
-  (data WebErr
-    (WebErrBadRequest (msg str))
-    (WebErrRouteConflict (msg str))
-    (WebErrUnauthorized (msg str))
-    (WebErrForbidden (msg str))
-    (WebErrNotFound (msg str))
-    (WebErrMethodNotAllowed (allow str))
-    (WebErrPayloadTooLarge (msg str))
-    (WebErrRateLimited (retry-after i64))
-    (WebErrInternal (msg str))
+  (data WebErr (WebErrBadRequest (msg str)) (WebErrRouteConflict (msg str)) (WebErrUnauthorized (msg str))
+    (WebErrForbidden (msg str)) (WebErrNotFound (msg str)) (WebErrMethodNotAllowed (allow str))
+    (WebErrPayloadTooLarge (msg str)) (WebErrRateLimited (retry-after i64)) (WebErrInternal (msg str))
     (WebErrProtocol (msg str)))
 
   ;; Extract a concise diagnostic string from any WebErr variant.
@@ -930,10 +887,6 @@
   ;; Opt a response into RFC 8297 103 Early Hints: H1 (HTTP/1.1 only) and H2 send the hints before the final
   ;; response; HTTP/1.0, 304, 4xx and 5xx never get them, and H3 drops them.
   (def resp-with-early-hints ((resp WebResp) (hints (list EarlyHint))) -> WebResp
-    (if (null hints)
-      resp
-      (make-webresp (webresp-status resp)
-        (append (hint-pairs-loop hints nil) (webresp-headers resp))
-        (webresp-trailers resp)
-        (webresp-body resp)
-        (webresp-raw-html-unsafe resp)))))
+    (if (null hints) resp
+      (make-webresp (webresp-status resp) (append (hint-pairs-loop hints nil) (webresp-headers resp))
+        (webresp-trailers resp) (webresp-body resp) (webresp-raw-html-unsafe resp)))))

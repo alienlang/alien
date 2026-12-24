@@ -69,10 +69,7 @@
   ;; ---------------------------------------------------------------------------
 
   ;; Structured cache key scoping entries by tenant, namespace, and opaque key bytes.
-  (struct CacheKey
-    (tenant str)
-    (ns str)
-    (key str))
+  (struct CacheKey (tenant str) (ns str) (key str))
 
   ;; Encode the canonical length-prefixed (tenant, ns) prefix shared by keys and namespace records.
   (def cache-ns-prefix ((tenant str) (ns str)) -> str
@@ -80,122 +77,73 @@
 
   ;; Encode a CacheKey injectively as "<len tenant>:<tenant><len ns>:<ns><len key>:<key>".
   (def cache-key-encode ((k CacheKey)) -> str
-    (let ((t-s (cachekey-tenant k))
-          (ns-s (cachekey-ns k))
-          (k-s (cachekey-key k)))
+    (let ((t-s (cachekey-tenant k)) (ns-s (cachekey-ns k)) (k-s (cachekey-key k)))
       (cat (str (len t-s)) ":" t-s (str (len ns-s)) ":" ns-s (str (len k-s)) ":" k-s)))
 
   ;; Scan canonical non-zero decimal digits starting at i until ':' without overflowing remaining bytes.
   (def- scan-pos-len ((s str) (i i64) (n i64) (acc i64)) -> (? (pair i64 i64))
-    (if (fx>= i n)
-      nil
+    (if (fx>= i n) nil
       (let ((b (byte s i)))
         (cond
-          ((fx= b 58)
-           (let ((rem (fx- n (fx+ i 1))))
-             (if (fx> acc rem) nil (cons acc (fx+ i 1)))))
+          ((fx= b 58) (let ((rem (fx- n (fx+ i 1)))) (if (fx> acc rem) nil (cons acc (fx+ i 1)))))
           ((and (fx>= b 48) (fx<= b 57))
-           (let* ((d (fx- b 48))
-                  (max-rem (fx- n i)))
-             (if (fx> acc max-rem)
-               nil
-               (let ((next (fx+ (fx* acc 10) d)))
-                 (if (fx> next max-rem)
-                   nil
-                   (scan-pos-len s (fx+ i 1) n next))))))
+           (let ((max-rem (fx- n i)))
+             (if (fx> acc max-rem) nil
+               (let ((next (fx+ (fx* acc 10) (fx- b 48))))
+                 (if (fx> next max-rem) nil (scan-pos-len s (fx+ i 1) n next))))))
           (t nil)))))
 
   ;; Decode one canonical length-prefixed component from s[pos..n), rejecting leading zeros.
   (def- decode-part ((s str) (pos i64) (n i64)) -> (? (pair str i64))
-    (if (fx>= pos n)
-      nil
+    (if (fx>= pos n) nil
       (let ((b0 (byte s pos)))
         (cond
-          ((fx= b0 48)
-           (if (and (fx< (fx+ pos 1) n) (fx= (byte s (fx+ pos 1)) 58))
-             (cons "" (fx+ pos 2))
-             nil))
+          ((fx= b0 48) (if (and (fx< (fx+ pos 1) n) (fx= (byte s (fx+ pos 1)) 58)) (cons "" (fx+ pos 2)) nil))
           ((and (fx>= b0 49) (fx<= b0 57))
            (let ((lp (scan-pos-len s (fx+ pos 1) n (fx- b0 48))))
-             (if (null lp)
-               nil
-               (let* ((clen (car lp))
-                      (start (cdr lp))
-                      (end (fx+ start clen)))
-                 (cons (sub s start end) end)))))
+             (if (null lp) nil (let* ((start (cdr lp)) (end (fx+ start (car lp)))) (cons (sub s start end) end)))))
           (t nil)))))
 
   ;; Exact inverse of cache-key-encode: returns CacheKey iff s has canonical lengths and no trailing bytes.
   (def cache-key-decode ((s str)) -> (? CacheKey)
-    (let* ((n (len s))
-           (p1 (decode-part s 0 n)))
-      (if (null p1)
-        nil
+    (let* ((n (len s)) (p1 (decode-part s 0 n)))
+      (if (null p1) nil
         (let ((p2 (decode-part s (cdr p1) n)))
-          (if (null p2)
-            nil
+          (if (null p2) nil
             (let ((p3 (decode-part s (cdr p2) n)))
-              (if (or (null p3) (not (fx= (cdr p3) n)))
-                nil
-                (make-cachekey (car p1) (car p2) (car p3)))))))))
+              (if (or (null p3) (not (fx= (cdr p3) n))) nil (make-cachekey (car p1) (car p2) (car p3)))))))))
 
   ;; ---------------------------------------------------------------------------
   ;; 3. Configuration & Validation
   ;; ---------------------------------------------------------------------------
 
   ;; Capacity, TTL, S3-FIFO small-queue share, ghost limit, and eviction budget configuration.
-  (struct CacheCfg
-    (max-entries i64)
-    (max-bytes i64)
-    (max-value-bytes i64)
-    (max-key-bytes i64)
-    (small-pct i64)
-    (ghost-entries i64)
-    (default-ttl-ms i64)
-    (max-ttl-ms i64)
-    (evict-budget i64))
+  (struct CacheCfg (max-entries i64) (max-bytes i64) (max-value-bytes i64) (max-key-bytes i64)
+    (small-pct i64) (ghost-entries i64) (default-ttl-ms i64) (max-ttl-ms i64) (evict-budget i64))
 
   ;; Construct a reasonable default CacheCfg (10k entries, 16 MiB, 256 KiB max value, 512 B max key).
-  (def cache-cfg-default () -> CacheCfg
-    (make-cachecfg 10000 16777216 262144 512 10 5000 60000 2592000000 4096))
+  (def cache-cfg-default () -> CacheCfg (make-cachecfg 10000 16777216 262144 512 10 5000 60000 2592000000 4096))
 
   ;; Compute the ghost queue byte reserve (one-eighth of max-bytes).
-  (def cache-ghost-reserve ((max-bytes i64)) -> i64
-    (fx/ max-bytes 8))
+  (def cache-ghost-reserve ((max-bytes i64)) -> i64 (fx/ max-bytes 8))
 
   ;; Validate every bound of CacheCfg and confirm a maximal entry plus namespace record fits without ghosts.
   (def cache-cfg-validate ((c CacheCfg)) -> (res/Result CacheCfg str)
-    (let* ((me (cachecfg-max-entries c))
-           (mb (cachecfg-max-bytes c))
-           (mv (cachecfg-max-value-bytes c))
-           (mk (cachecfg-max-key-bytes c))
-           (sp (cachecfg-small-pct c))
-           (ge (cachecfg-ghost-entries c))
-           (dt (cachecfg-default-ttl-ms c))
-           (mt (cachecfg-max-ttl-ms c))
-           (eb (cachecfg-evict-budget c))
-           (gres (cache-ghost-reserve mb))
+    (let* ((me (cachecfg-max-entries c)) (mb (cachecfg-max-bytes c)) (mv (cachecfg-max-value-bytes c))
+           (mk (cachecfg-max-key-bytes c)) (sp (cachecfg-small-pct c)) (ge (cachecfg-ghost-entries c))
+           (dt (cachecfg-default-ttl-ms c)) (mt (cachecfg-max-ttl-ms c)) (eb (cachecfg-evict-budget c))
            (max-need (fx+ (fx+ (fx* 2 mk) mv) (fx+ (CACHE-ENTRY-OVERHEAD) (CACHE-NS-OVERHEAD)))))
       (cond
-        ((or (fx< me 1) (fx> me (CACHE-MAX-ENTRIES-LIMIT)))
-         (res/Err "cache_core: max-entries out of range 1..1048576"))
-        ((or (fx< mb (CACHE-MIN-BYTES)) (fx> mb (CACHE-MAX-BYTES-LIMIT)))
-         (res/Err "cache_core: max-bytes out of range 4096..1073741824"))
-        ((or (fx< mv 1) (fx> mv (CACHE-MAX-VALUE-BYTES-LIMIT)))
-         (res/Err "cache_core: max-value-bytes out of range 1..16777216"))
-        ((or (fx< mk 1) (fx> mk (CACHE-MAX-KEY-BYTES-LIMIT)))
-         (res/Err "cache_core: max-key-bytes out of range 1..4096"))
-        ((or (fx< sp 1) (fx> sp 50))
-         (res/Err "cache_core: small-pct out of range 1..50"))
-        ((or (fx< ge 0) (fx> ge me))
-         (res/Err "cache_core: ghost-entries out of range 0..max-entries"))
-        ((or (fx< mt 1) (fx> mt (CACHE-MAX-TTL-MS)))
-         (res/Err "cache_core: max-ttl-ms out of range 1..2592000000"))
-        ((or (fx< dt 1) (fx> dt mt))
-         (res/Err "cache_core: default-ttl-ms out of range 1..max-ttl-ms"))
-        ((or (fx< eb 1) (fx> eb (CACHE-MAX-EVICT-BUDGET)))
-         (res/Err "cache_core: evict-budget out of range 1..65536"))
-        ((fx> max-need (fx- mb gres))
+        ((or (fx< me 1) (fx> me (CACHE-MAX-ENTRIES-LIMIT))) (res/Err "cache_core: max-entries out of range 1..1048576"))
+        ((or (fx< mb (CACHE-MIN-BYTES)) (fx> mb (CACHE-MAX-BYTES-LIMIT))) (res/Err "cache_core: max-bytes out of range 4096..1073741824"))
+        ((or (fx< mv 1) (fx> mv (CACHE-MAX-VALUE-BYTES-LIMIT))) (res/Err "cache_core: max-value-bytes out of range 1..16777216"))
+        ((or (fx< mk 1) (fx> mk (CACHE-MAX-KEY-BYTES-LIMIT))) (res/Err "cache_core: max-key-bytes out of range 1..4096"))
+        ((or (fx< sp 1) (fx> sp 50)) (res/Err "cache_core: small-pct out of range 1..50"))
+        ((or (fx< ge 0) (fx> ge me)) (res/Err "cache_core: ghost-entries out of range 0..max-entries"))
+        ((or (fx< mt 1) (fx> mt (CACHE-MAX-TTL-MS))) (res/Err "cache_core: max-ttl-ms out of range 1..2592000000"))
+        ((or (fx< dt 1) (fx> dt mt)) (res/Err "cache_core: default-ttl-ms out of range 1..max-ttl-ms"))
+        ((or (fx< eb 1) (fx> eb (CACHE-MAX-EVICT-BUDGET))) (res/Err "cache_core: evict-budget out of range 1..65536"))
+        ((fx> max-need (fx- mb (cache-ghost-reserve mb)))
          (res/Err "cache_core: maximal entry + namespace record exceeds max-bytes - ghost-reserve"))
         (t (res/Ok c)))))
 
@@ -204,87 +152,33 @@
   ;; ---------------------------------------------------------------------------
 
   ;; S3-FIFO resident queue identifier (Small probationary vs Main protected).
-  (data CacheQueue
-    (QueueSmall)
-    (QueueMain))
+  (data CacheQueue (QueueSmall) (QueueMain))
 
   ;; Outcome of cache-get.
-  (data CacheGetRes
-    (CacheHit (value str))
-    (CacheMiss)
-    (CacheBadClock))
+  (data CacheGetRes (CacheHit (value str)) (CacheMiss) (CacheBadClock))
 
   ;; Outcome of cache-put.
-  (data CachePutRes
-    (CachePutOk)
-    (CachePutBadKey)
-    (CachePutTooLarge)
-    (CachePutBadTtl)
-    (CachePutBusy)
-    (CachePutBadClock))
+  (data CachePutRes (CachePutOk) (CachePutBadKey) (CachePutTooLarge) (CachePutBadTtl) (CachePutBusy) (CachePutBadClock))
 
   ;; Resident entry metadata tracking logical charge, access frequency, expiry, generation, and namespace epoch.
-  (struct CacheEntry
-    (value str)
-    (charge i64)
-    (freq i64)
-    (expires-ns i64)
-    (gen i64)
-    (queue CacheQueue)
-    (tns str)
-    (epoch i64))
+  (struct CacheEntry (value str) (charge i64) (freq i64) (expires-ns i64) (gen i64) (queue CacheQueue) (tns str) (epoch i64))
 
   ;; Per-namespace epoch and resident entry count record charged inside retained-bytes.
-  (struct NsRec
-    (epoch i64)
-    (count i64)
-    (charge i64))
+  (struct NsRec (epoch i64) (count i64) (charge i64))
 
   ;; Amortized O(1) two-list banker's FIFO queue of (encoded-key . generation) slots.
-  (struct SlotQueue
-    (front (list (pair str i64)))
-    (back (list (pair str i64)))
-    (size i64))
+  (struct SlotQueue (front (list (pair str i64))) (back (list (pair str i64))) (size i64))
 
   ;; Snapshot of cache occupancy, byte charges, and operational counters.
-  (struct CacheStats
-    (entries i64)
-    (live-bytes i64)
-    (small-bytes i64)
-    (ghost-entries i64)
-    (ghost-bytes i64)
-    (stale-slots i64)
-    (stale-bytes i64)
-    (ns-records i64)
-    (ns-bytes i64)
-    (retained-bytes i64)
-    (hits i64)
-    (misses i64)
-    (evictions i64)
-    (purges i64))
+  (struct CacheStats (entries i64) (live-bytes i64) (small-bytes i64) (ghost-entries i64) (ghost-bytes i64)
+    (stale-slots i64) (stale-bytes i64) (ns-records i64) (ns-bytes i64) (retained-bytes i64)
+    (hits i64) (misses i64) (evictions i64) (purges i64))
 
   ;; Immutable S3-FIFO + TTL cache core holding all live, ghost, stale, and namespace accounting.
-  (struct CacheCore
-    (cfg CacheCfg)
-    (entries (map str CacheEntry))
-    (small-q SlotQueue)
-    (main-q SlotQueue)
-    (ghost-q SlotQueue)
-    (ghost-map (map str i64))
-    (ns-map (map str NsRec))
-    (next-gen i64)
-    (entry-count i64)
-    (live-bytes i64)
-    (small-bytes i64)
-    (ghost-bytes i64)
-    (stale-count i64)
-    (stale-bytes i64)
-    (ns-count i64)
-    (ns-bytes i64)
-    (hits i64)
-    (misses i64)
-    (evictions i64)
-    (purges i64))
+  (struct CacheCore (cfg CacheCfg) (entries (map str CacheEntry)) (small-q SlotQueue) (main-q SlotQueue)
+    (ghost-q SlotQueue) (ghost-map (map str i64)) (ns-map (map str NsRec)) (next-gen i64) (entry-count i64)
+    (live-bytes i64) (small-bytes i64) (ghost-bytes i64) (stale-count i64) (stale-bytes i64)
+    (ns-count i64) (ns-bytes i64) (hits i64) (misses i64) (evictions i64) (purges i64))
 
   ;; Single-allocation CacheCore updater macro validating keys at macro-expansion time and evaluating c once.
   (defmacro upd-cc (c &rest kvs)
@@ -674,21 +568,10 @@
 
   ;; Return a CacheStats snapshot of occupancy, logical byte charges, and operational counters.
   (def cache-stats ((c CacheCore)) -> CacheStats
-    (make-cachestats
-      (cachecore-entry-count c)
-      (cachecore-live-bytes c)
-      (cachecore-small-bytes c)
-      (slotqueue-size (cachecore-ghost-q c))
-      (cachecore-ghost-bytes c)
-      (cachecore-stale-count c)
-      (cachecore-stale-bytes c)
-      (cachecore-ns-count c)
-      (cachecore-ns-bytes c)
-      (retained-bytes c)
-      (cachecore-hits c)
-      (cachecore-misses c)
-      (cachecore-evictions c)
-      (cachecore-purges c)))
+    (make-cachestats (cachecore-entry-count c) (cachecore-live-bytes c) (cachecore-small-bytes c)
+      (slotqueue-size (cachecore-ghost-q c)) (cachecore-ghost-bytes c) (cachecore-stale-count c)
+      (cachecore-stale-bytes c) (cachecore-ns-count c) (cachecore-ns-bytes c) (retained-bytes c)
+      (cachecore-hits c) (cachecore-misses c) (cachecore-evictions c) (cachecore-purges c)))
 
   ;; Sum the S3-FIFO termination potential Phi across all live entries in entries-map.
   (def- potential-loop ((es (map str CacheEntry)) (ks (list str)) (acc i64)) -> i64

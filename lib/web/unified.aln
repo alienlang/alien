@@ -211,12 +211,12 @@
         (t (cons "" "")))))
 
   ;; Build H3ServerCfg bound to exact-port on the exact same validated host literal as TCP.
-  (def- build-h3-cfg ((cfg UnifiedServerCfg) (exact-port i64)) -> h3s/H3ServerCfg !fs-ro
+  (def- build-h3-cfg ((cfg UnifiedServerCfg) (exact-port i64) (allow-0rtt bool)) -> h3s/H3ServerCfg !fs-ro
     (let ((id (resolve-h3-identity cfg)))
       (h3s/make-h3servercfg (unifiedservercfg-host cfg) exact-port (car id) (cdr id)
         (unifiedservercfg-h3-max-conns cfg) (unifiedservercfg-h3-max-streams-per-conn cfg)
         (unifiedservercfg-h3-idle-timeout-ms cfg) (unifiedservercfg-max-body-bytes cfg)
-        t -1 (unifiedservercfg-h3-sec-headers cfg) (mw/default-csp-cfg) nil)))
+        allow-0rtt -1 (unifiedservercfg-h3-sec-headers cfg) (mw/default-csp-cfg) nil)))
 
   ;; Build WebServerOpts for cleartext HTTP/1.1 mode from UnifiedServerCfg.
   (def- build-clear-opts ((cfg UnifiedServerCfg)) -> srv/WebServerOpts
@@ -246,27 +246,32 @@
   (def- stop-tcp-and-wait ((ts (? tsplit/TlsWebServer)) (cs (? srv/WebServer)) (timeout-ms i64)) -> bool (!io !actors)
     (let ((dl-ns (fx+ (net/acr-monotonic-ns) (fx* timeout-ms 1000000))))
       (stop-tcp-handles ts cs)
-      (let ((t-ok (if (null ts) t (await-pids-dead (tsplit/tlswebserver-stop-pids ts) dl-ns)))
-            (c-ok (if (null cs) t (await-pids-dead (srv/webserver-stop-pids cs) dl-ns))))
-        (and t-ok c-ok))))
+      (and (if (null ts) t (await-pids-dead (tsplit/tlswebserver-stop-pids ts) dl-ns))
+           (if (null cs) t (await-pids-dead (srv/webserver-stop-pids cs) dl-ns)))))
 
   ;; Encode validated TCP bind port for acr_net (negative port binds 0.0.0.0 wildcard when host is "0.0.0.0").
-  (def- tcp-bind-port ((host str) (port i64)) -> i64
-    (if (equal host "0.0.0.0") (fx- 0 port) port))
+  (def- tcp-bind-port ((host str) (port i64)) -> i64 (if (equal host "0.0.0.0") (fx- 0 port) port))
 
   ;; Start TCP listener (TLS or cleartext) if enabled, returning (bound-port . (tls-opt . clear-opt)).
   (def- (start-tcp-layer !e) ((cfg UnifiedServerCfg) (dc proxy/DrainCoord) (fixed-alt str)
-                              (handler (mw/WebHandler !e)))
+                              (use-body-cap bool) (handler (mw/WebHandler !e)))
     -> (res/Result (pair i64 (pair (? tsplit/TlsWebServer) (? srv/WebServer))) str) (!io !fs-ro !actors !try !e)
     (let ((bport (tcp-bind-port (unifiedservercfg-host cfg) (unifiedservercfg-port cfg))))
       (cond
         ((unifiedservercfg-enable-tls cfg)
-         (match (tsplit/tls-web-server-start bport (unifiedservercfg-acceptors cfg)
-                  (unifiedservercfg-cert-der cfg) (unifiedservercfg-priv-key cfg)
-                  (lambda ((req wt/WebReq) (env wt/ReqEnv)) -> wt/WebResp
-                    (unified-dispatch-req dc fixed-alt handler req env)))
-           ((res/Err e) (res/Err e))
-           ((res/Ok ts) (res/Ok (cons (tsplit/tls-web-server-port ts) (cons ts nil))))))
+         (let ((r (if use-body-cap
+                    (tsplit/tls-web-server-start-opts bport (unifiedservercfg-acceptors cfg)
+                      (unifiedservercfg-cert-der cfg) (unifiedservercfg-priv-key cfg)
+                      (unifiedservercfg-max-body-bytes cfg)
+                      (lambda ((req wt/WebReq) (env wt/ReqEnv)) -> wt/WebResp
+                        (unified-dispatch-req dc fixed-alt handler req env)))
+                    (tsplit/tls-web-server-start bport (unifiedservercfg-acceptors cfg)
+                      (unifiedservercfg-cert-der cfg) (unifiedservercfg-priv-key cfg)
+                      (lambda ((req wt/WebReq) (env wt/ReqEnv)) -> wt/WebResp
+                        (unified-dispatch-req dc fixed-alt handler req env))))))
+           (match r
+             ((res/Err e) (res/Err e))
+             ((res/Ok ts) (res/Ok (cons (tsplit/tls-web-server-port ts) (cons ts nil)))))))
         ((unifiedservercfg-enable-cleartext cfg)
          (match (srv/web-server-start-opts bport
                   (lambda ((req wt/WebReq) (env wt/ReqEnv)) -> wt/WebResp
@@ -278,26 +283,25 @@
 
   ;; Bind TCP and UDP on the exact same validated address and port, retrying ephemeral port 0 on rare UDP collision.
   (def- (bind-unified-loop !e) ((cfg UnifiedServerCfg) (dc proxy/DrainCoord) (fixed-alt str)
+                                (use-body-cap bool) (allow-0rtt bool) (err-pfx str)
                                 (handler (mw/WebHandler !e)) (rem i64))
     -> (res/Result (tuple i64 (? tsplit/TlsWebServer) (? srv/WebServer) (? h3s/H3WebServer)) str)
     (!io !fs-ro !actors !try !e)
-    (match (start-tcp-layer cfg dc fixed-alt handler)
+    (match (start-tcp-layer cfg dc fixed-alt use-body-cap handler)
       ((res/Err e) (res/Err e))
       ((res/Ok tp)
-       (let ((tcp-port (car tp))
-             (ts (car (cdr tp)))
-             (cs (cdr (cdr tp))))
+       (let ((tcp-port (car tp)) (ts (car (cdr tp))) (cs (cdr (cdr tp))))
          (if (not (unifiedservercfg-enable-h3 cfg))
            (res/Ok (vec tcp-port ts cs nil))
-           (match (h3s/h3-server-start (build-h3-cfg cfg tcp-port)
+           (match (h3s/h3-server-start (build-h3-cfg cfg tcp-port allow-0rtt)
                     (lambda ((req wt/WebReq) (env wt/ReqEnv)) -> wt/WebResp
                       (unified-dispatch-req dc fixed-alt handler req env)))
              ((res/Ok h3) (res/Ok (vec (h3s/h3-server-port h3) ts cs h3)))
              ((res/Err e)
               (stop-tcp-and-wait ts cs 2000)
               (if (and (fx= (unifiedservercfg-port cfg) 0) (fx> rem 1))
-                (bind-unified-loop cfg dc fixed-alt handler (fx- rem 1))
-                (res/Err (cat "unified: failed to bind HTTP/3 on same port: " e))))))))))
+                (bind-unified-loop cfg dc fixed-alt use-body-cap allow-0rtt err-pfx handler (fx- rem 1))
+                (res/Err (cat err-pfx ": failed to bind HTTP/3 on same port: " e))))))))))
 
   ;; Start a unified single-port server wrapping an existing WebHandler with DrainCoord and cached Alt-Svc.
   (def (unified-server-start-handler !e) ((cfg UnifiedServerCfg) (handler (mw/WebHandler !e)))
@@ -309,25 +313,18 @@
               (known-port (fx> (unifiedservercfg-port cfg) 0))
               (fixed-alt (if (and want-alt known-port)
                            (match (unified-alt-svc-header (unifiedservercfg-port cfg) (unifiedservercfg-alt-svc-max-age cfg))
-                             ((res/Ok s) s)
-                             ((res/Err _) ""))
+                             ((res/Ok s) s) ((res/Err _) ""))
                            ""))
               (dc (proxy/drain-coord-start 1)))
-         (match (bind-unified-loop cfg dc fixed-alt handler 5)
-           ((res/Err e)
-            (proxy/drain-coord-stop dc)
-            (res/Err e))
+         (match (bind-unified-loop cfg dc fixed-alt nil t "unified" handler 5)
+           ((res/Err e) (proxy/drain-coord-stop dc) (res/Err e))
            ((res/Ok bound)
-            (let ((bp (at bound 0))
-                  (ts (at bound 1))
-                  (cs (at bound 2))
-                  (h3 (at bound 3)))
+            (let ((bp (at bound 0)))
               (if (and want-alt (not known-port))
                 (match (unified-alt-svc-header bp (unifiedservercfg-alt-svc-max-age cfg))
-                  ((res/Ok s) (proxy/drain-set-meta dc s))
-                  ((res/Err _) nil))
+                  ((res/Ok s) (proxy/drain-set-meta dc s)) ((res/Err _) nil))
                 nil)
-              (res/Ok (make-unifiedserverhandle bp ts cs h3 dc)))))))))
+              (res/Ok (make-unifiedserverhandle bp (at bound 1) (at bound 2) (at bound 3) dc)))))))))
 
   ;; Start a unified single-port HTTP/1.1 + HTTP/2 + HTTP/3 server sharing ONE compiled Router and dispatch fn.
   (def (unified-server-start !e) ((cfg UnifiedServerCfg) (router wr/Router) (dispatch (UnifiedDispatch !e)))
@@ -416,60 +413,6 @@
             (res/Err "unified-mvc: pinned H3 requires a 32-byte h3-key-seed"))
            (t (res/Ok t)))))))
 
-  ;; Build H3ServerCfg for MVC unified mode honoring UnifiedMvcOpts.h3-allow-0rtt (default nil).
-  (def- build-h3-cfg-mvc ((cfg UnifiedServerCfg) (opts UnifiedMvcOpts) (exact-port i64)) -> h3s/H3ServerCfg !fs-ro
-    (let ((id (resolve-h3-identity cfg)))
-      (h3s/make-h3servercfg (unifiedservercfg-host cfg) exact-port (car id) (cdr id)
-        (unifiedservercfg-h3-max-conns cfg) (unifiedservercfg-h3-max-streams-per-conn cfg)
-        (unifiedservercfg-h3-idle-timeout-ms cfg) (unifiedservercfg-max-body-bytes cfg)
-        (unifiedmvcopts-h3-allow-0rtt opts) -1 (unifiedservercfg-h3-sec-headers cfg) (mw/default-csp-cfg) nil)))
-
-  ;; Start TCP listener with explicit max-body-bytes enforcement on BOTH TLS H1 (413) and H2 (RST_STREAM).
-  (def- (start-tcp-layer-opts !e) ((cfg UnifiedServerCfg) (dc proxy/DrainCoord) (fixed-alt str)
-                                   (handler (mw/WebHandler !e)))
-    -> (res/Result (pair i64 (pair (? tsplit/TlsWebServer) (? srv/WebServer))) str) (!io !fs-ro !actors !try !e)
-    (let ((bport (tcp-bind-port (unifiedservercfg-host cfg) (unifiedservercfg-port cfg))))
-      (cond
-        ((unifiedservercfg-enable-tls cfg)
-         (match (tsplit/tls-web-server-start-opts bport (unifiedservercfg-acceptors cfg)
-                  (unifiedservercfg-cert-der cfg) (unifiedservercfg-priv-key cfg)
-                  (unifiedservercfg-max-body-bytes cfg)
-                  (lambda ((req wt/WebReq) (env wt/ReqEnv)) -> wt/WebResp
-                    (unified-dispatch-req dc fixed-alt handler req env)))
-           ((res/Err e) (res/Err e))
-           ((res/Ok ts) (res/Ok (cons (tsplit/tls-web-server-port ts) (cons ts nil))))))
-        ((unifiedservercfg-enable-cleartext cfg)
-         (match (srv/web-server-start-opts bport
-                  (lambda ((req wt/WebReq) (env wt/ReqEnv)) -> wt/WebResp
-                    (unified-dispatch-req dc fixed-alt handler req env))
-                  (build-clear-opts cfg))
-           ((res/Err e) (res/Err e))
-           ((res/Ok cs) (res/Ok (cons (srv/web-server-port cs) (cons nil cs))))))
-        (t (res/Ok (cons (unifiedservercfg-port cfg) (cons nil nil)))))))
-
-  ;; Bind TCP and optional pinned H3 for MVC unified mode, rolling back TCP on partial bind failure.
-  (def- (bind-unified-mvc-loop !e) ((cfg UnifiedServerCfg) (opts UnifiedMvcOpts) (dc proxy/DrainCoord)
-                                    (handler (mw/WebHandler !e)) (rem i64))
-    -> (res/Result (tuple i64 (? tsplit/TlsWebServer) (? srv/WebServer) (? h3s/H3WebServer)) str)
-    (!io !fs-ro !actors !try !e)
-    (match (start-tcp-layer-opts cfg dc "" handler)
-      ((res/Err e) (res/Err e))
-      ((res/Ok tp)
-       (let ((tcp-port (car tp))
-             (ts (car (cdr tp)))
-             (cs (cdr (cdr tp))))
-         (if (not (unifiedservercfg-enable-h3 cfg))
-           (res/Ok (vec tcp-port ts cs nil))
-           (match (h3s/h3-server-start (build-h3-cfg-mvc cfg opts tcp-port)
-                    (lambda ((req wt/WebReq) (env wt/ReqEnv)) -> wt/WebResp
-                      (unified-dispatch-req dc "" handler req env)))
-             ((res/Ok h3) (res/Ok (vec (h3s/h3-server-port h3) ts cs h3)))
-             ((res/Err e)
-              (stop-tcp-and-wait ts cs 2000)
-              (if (and (fx= (unifiedservercfg-port cfg) 0) (fx> rem 1))
-                (bind-unified-mvc-loop cfg opts dc handler (fx- rem 1))
-                (res/Err (cat "unified-mvc: failed to bind HTTP/3 on same port: " e))))))))))
-
   ;; Start unified listeners wired to ONE external authoritative DrainCoord (caller owns dc lifecycle).
   (def (unified-server-start-handler-dc !e) ((cfg UnifiedServerCfg) (opts UnifiedMvcOpts)
                                              (dc proxy/DrainCoord) (handler (mw/WebHandler !e)))
@@ -477,7 +420,7 @@
     (match (unified-validate-mvc-cfg cfg opts)
       ((res/Err e) (res/Err e))
       ((res/Ok _)
-       (match (bind-unified-mvc-loop cfg opts dc handler 5)
+       (match (bind-unified-loop cfg dc "" t (unifiedmvcopts-h3-allow-0rtt opts) "unified-mvc" handler 5)
          ((res/Err e) (res/Err e))
          ((res/Ok bound)
           (res/Ok (make-unifiedserverhandle (at bound 0) (at bound 1) (at bound 2) (at bound 3) dc)))))))

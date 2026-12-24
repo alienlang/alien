@@ -6,6 +6,7 @@
 
 (module web.cache
   (import result :as res)
+  (import macros :only (let-result))
   (import web.cache_core :as cc)
   (import web.cache_attach :as ca)
   (import acr_net :as net)
@@ -58,13 +59,8 @@
   (def CACHE-WRITER-PROBE-NS () -> i64 (ca/CACHE-WRITER-PROBE-NS))
 
   ;; Shell configuration for fixed-K slots, deadlines, in-flight budget, and persistence bounds.
-  (struct CacheShellCfg
-    (slots i64)
-    (call-timeout-ms i64)
-    (max-inflight-bytes i64)
-    (persist bool)
-    (max-persist-timeout-ms i64)
-    (persist-max-value-bytes i64))
+  (struct CacheShellCfg (slots i64) (call-timeout-ms i64) (max-inflight-bytes i64) (persist bool)
+    (max-persist-timeout-ms i64) (persist-max-value-bytes i64))
 
   ;; Construct a default CacheShellCfg suitable for a default CacheCfg.
   (def cache-shell-cfg-default () -> CacheShellCfg (make-cacheshellcfg 16 50 8388608 nil 5000 262144))
@@ -76,24 +72,11 @@
   (data CachePutOutcome (CachePutDone (res cc/CachePutRes)) (CachePutUnavailable))
 
   ;; Outcome of cache-del! and cache-purge!.
-  (data CacheWriteOutcome
-    (CacheWriteDone)
-    (CacheWriteMemoryOnly)
-    (CacheWriteBusy)
-    (CacheWriteUnavailable)
-    (CacheWriteBadKey))
+  (data CacheWriteOutcome (CacheWriteDone) (CacheWriteMemoryOnly) (CacheWriteBusy) (CacheWriteUnavailable) (CacheWriteBadKey))
 
   ;; Outcome of one attach-control wrapper attempt (internal to mvc.cache_repo).
-  (data CacheAttachAttempt
-    (AttachOkTok (tok i64))
-    (AttachOkState (state sym))
-    (AttachOkWriter)
-    (AttachOkStarted)
-    (AttachErr (reason sym))
-    (AttachRaised)
-    (AttachTimeout)
-    (AttachGateDead)
-    (AttachWriterDead))
+  (data CacheAttachAttempt (AttachOkTok (tok i64)) (AttachOkState (state sym)) (AttachOkWriter) (AttachOkStarted)
+    (AttachErr (reason sym)) (AttachRaised) (AttachTimeout) (AttachGateDead) (AttachWriterDead))
 
   ;; Pure fail-closed check of raw /proc/self/environ bytes against fixed actor count and shard mailbox bound.
   (def cache-runtime-env-check ((env (? str)) (fixed-actors i64) (shard-mbox i64)) -> (res/Result bool str)
@@ -111,11 +94,8 @@
   (def- (safe-send a) ((p (pid a)) (msg a)) -> bool (!actors !try) (ca/safe-send p msg))
 
   ;; Internal cache operation payload sent from caller -> slot-call -> slot-ctl -> shard.
-  (data CacheOp
-    (OpGet (k cc/CacheKey))
-    (OpPut (k cc/CacheKey) (v str) (ttl-ms i64) (persist bool))
-    (OpDel (k cc/CacheKey))
-    (OpPurge (tenant str) (ns str)))
+  (data CacheOp (OpGet (k cc/CacheKey)) (OpPut (k cc/CacheKey) (v str) (ttl-ms i64) (persist bool))
+    (OpDel (k cc/CacheKey)) (OpPurge (tenant str) (ns str)))
 
   ;; Internal shard result payload returned to slot-ctl.
   (data ShardResVal (SResGet (r cc/CacheGetRes)) (SResPut (o CachePutOutcome)) (SResWrite))
@@ -130,16 +110,13 @@
   (struct CacheWriterStartReplyTo (reply (pid AttachReply)))
 
   ;; Data-only persistence protocol between cache shards/attach-control and mvc.cache_repo writers.
-  (data CachePersistMsg
-    (PersistWriterStart (tok i64) (reply-to CacheWriterStartReplyTo))
+  (data CachePersistMsg (PersistWriterStart (tok i64) (reply-to CacheWriterStartReplyTo))
     (PersistPut (seq i64) (ekey str) (tns str) (val str) (deadline-ns i64) (shard CachePersistShard))
     (PersistDel (seq i64) (ekey str) (shard CachePersistShard))
-    (PersistPurge (seq i64) (tns str) (shard CachePersistShard))
-    (PersistStop))
+    (PersistPurge (seq i64) (tns str) (shard CachePersistShard)) (PersistStop))
 
   ;; Private attach-control reply messages matched strictly by gate pid and correlation key.
-  (data AttachReply
-    (AttRepBeginOk (gate (pid GateMsg)) (bid i64) (tok i64))
+  (data AttachReply (AttRepBeginOk (gate (pid GateMsg)) (bid i64) (tok i64))
     (AttRepBeginErr (gate (pid GateMsg)) (bid i64) (reason sym))
     (AttRepStateOk (gate (pid GateMsg)) (tok i64) (kind sym) (state sym))
     (AttRepStateErr (gate (pid GateMsg)) (tok i64) (kind sym) (reason sym))
@@ -152,47 +129,31 @@
   (data CacheSupReadyMsg (CacheSupReady (sp (pid SupMsg))))
 
   ;; Private caller reply messages (never exported).
-  (data CallerReply
-    (CallerBound (ref i64) (b i64) (call-p (pid SlotCallMsg)) (ctl-p (pid SlotCtlMsg)) (d-clamped i64))
-    (CallerDenied (ref i64) (reason sym))
-    (CallerGetAns (b i64) (out CacheGetOutcome))
-    (CallerPutAns (b i64) (out CachePutOutcome))
-    (CallerWriteAns (b i64) (out CacheWriteOutcome))
-    (CallerStale (b i64)))
+  (data CallerReply (CallerBound (ref i64) (b i64) (call-p (pid SlotCallMsg)) (ctl-p (pid SlotCtlMsg)) (d-clamped i64))
+    (CallerDenied (ref i64) (reason sym)) (CallerGetAns (b i64) (out CacheGetOutcome))
+    (CallerPutAns (b i64) (out CachePutOutcome)) (CallerWriteAns (b i64) (out CacheWriteOutcome)) (CallerStale (b i64)))
 
   ;; Private caller-facing slot-call filter messages.
-  (data SlotCallMsg
-    (ScArm (b i64) (caller (pid CallerReply)) (bd i64))
-    (ScCall (b i64) (caller (pid CallerReply)) (op CacheOp))
-    (ScStop))
+  (data SlotCallMsg (ScArm (b i64) (caller (pid CallerReply)) (bd i64))
+    (ScCall (b i64) (caller (pid CallerReply)) (op CacheOp)) (ScStop))
 
   ;; Private control-only slot-ctl messages (hard mailbox bound <= 2 * shards + 5).
-  (data SlotCtlMsg
-    (CtlInitGate (gate (pid GateMsg)))
-    (CtlBind (b i64) (caller (pid CallerReply)) (d-clamped i64) (bd i64) (live-mask i64))
-    (CtlUnbind (b i64))
+  (data SlotCtlMsg (CtlInitGate (gate (pid GateMsg)))
+    (CtlBind (b i64) (caller (pid CallerReply)) (d-clamped i64) (bd i64) (live-mask i64)) (CtlUnbind (b i64))
     (CtlForwardedCall (b i64) (caller (pid CallerReply)) (op CacheOp))
     (CtlShardRes (b i64) (sid i64) (val ShardResVal) (pstatus sym) (ptmo-ms i64))
-    (CtlShardExpired (b i64) (sid i64))
-    (CtlPersistAck (b i64) (sid i64))
-    (CtlPersistFailed (b i64) (sid i64))
-    (CtlAbandonDone (b i64) (sid i64))
-    (CtlStop))
+    (CtlShardExpired (b i64) (sid i64)) (CtlPersistAck (b i64) (sid i64))
+    (CtlPersistFailed (b i64) (sid i64)) (CtlAbandonDone (b i64) (sid i64)) (CtlStop))
 
   ;; Private shard messages (hard mailbox bound <= K + persist-window + 64).
-  (data ShardMsg
-    (ShardInitGate (gate (pid GateMsg)))
+  (data ShardMsg (ShardInitGate (gate (pid GateMsg)))
     (ShardReq (b i64) (slot (pid SlotCtlMsg)) (d-clamped i64) (op CacheOp))
-    (ShardPersistAbandon (b i64) (slot (pid SlotCtlMsg)))
-    (ShardPersistDone (seq i64))
-    (ShardPersistFailed (seq i64))
+    (ShardPersistAbandon (b i64) (slot (pid SlotCtlMsg))) (ShardPersistDone (seq i64)) (ShardPersistFailed (seq i64))
     (ShardAttachPersist (writer (pid CachePersistMsg)) (ptmo-ms i64) (pwin i64) (nonce i64) (reply (pid AttachReply)))
     (ShardDetach (nonce i64) (reply (pid AttachReply)))
     (ShardWarmLoad (k cc/CacheKey) (v str) (deadline-ns i64) (nonce i64) (reply (pid AttachReply)))
-    (ShardQueryStats (reply (pid ShardStatsReply)))
-    (ShardTestStall (ms i64))
-    (ShardQueryFloodStats (reply (pid ShardFloodReply)))
-    (ShardStop))
+    (ShardQueryStats (reply (pid ShardStatsReply))) (ShardTestStall (ms i64))
+    (ShardQueryFloodStats (reply (pid ShardFloodReply))) (ShardStop))
 
   ;; Private test-stats reply from shard.
   (data ShardStatsReply (ShardStatsAns (st cc/CacheStats) (wstate sym) (pocc i64)))
@@ -204,34 +165,22 @@
   (data GateStatsReply (GateStatsAns (kvs (list (pair sym i64)))))
 
   ;; Private gate messages (fixed-size tickets, frees, downs, attach-control, stop).
-  (data GateMsg
-    (GateInitSup (sup (pid SupMsg)))
+  (data GateMsg (GateInitSup (sup (pid SupMsg)))
     (GateAsk (ref i64) (caller (pid CallerReply)) (deadline-ns i64) (target i64))
-    (GateFree (slot i64) (b i64))
-    (GateDown (role sym) (idx i64))
+    (GateFree (slot i64) (b i64)) (GateDown (role sym) (idx i64))
     (GateAttachBegin (caller (pid AttachReply)) (bid i64) (dl i64))
     (GateAttachDirty (caller (pid AttachReply)) (tok i64))
     (GateAttachWriter (caller (pid AttachReply)) (tok i64) (s i64) (writer (pid CachePersistMsg)))
     (GateSupWriterMonitored (tok i64) (s i64) (writer (pid CachePersistMsg)))
-    (GateAttachOpen (caller (pid AttachReply)) (tok i64))
-    (GateAttachAbort (caller (pid AttachReply)) (tok i64))
-    (GateAttachFailed (caller (pid AttachReply)) (tok i64))
-    (GateQueryStats (reply (pid GateStatsReply)))
-    (GateStop))
+    (GateAttachOpen (caller (pid AttachReply)) (tok i64)) (GateAttachAbort (caller (pid AttachReply)) (tok i64))
+    (GateAttachFailed (caller (pid AttachReply)) (tok i64)) (GateQueryStats (reply (pid GateStatsReply))) (GateStop))
 
   ;; Private supervisor messages (handoff for writer monitors + stop).
   (data SupMsg (SupWriterMonitor (tok i64) (s i64) (writer (pid CachePersistMsg))) (SupStop))
 
   ;; Opaque cache handle returned by cache-start (constructor not exported).
-  (struct CacheHandle
-    (cfg cc/CacheCfg)
-    (shell CacheShellCfg)
-    (shards i64)
-    (salt str)
-    (gate (pid GateMsg))
-    (sup (pid SupMsg))
-    (shard-pids (vec (pid ShardMsg)))
-    (slot-calls (vec (pid SlotCallMsg)))
+  (struct CacheHandle (cfg cc/CacheCfg) (shell CacheShellCfg) (shards i64) (salt str) (gate (pid GateMsg))
+    (sup (pid SupMsg)) (shard-pids (vec (pid ShardMsg))) (slot-calls (vec (pid SlotCallMsg)))
     (slot-ctls (vec (pid SlotCtlMsg))))
 
   ;; == 3. Shard Actor (Monotonic 50 ms Writer Probe, Persist Window, Abandon, Detach) ==
@@ -240,46 +189,25 @@
   (struct PersistSlot (b i64) (slot (? (pid SlotCtlMsg))))
 
   ;; Persist-window state tracked inside a shard actor.
-  (struct ShardPersist
-    (wstate sym)
-    (writer (? (pid CachePersistMsg)))
-    (ptmo-ms i64)
-    (pwin i64)
-    (next-seq i64)
-    (pocc i64)
-    (pending-seqs (map i64 PersistSlot))
-    (pending-binds (map i64 i64))
-    (next-probe-ns i64))
+  (struct ShardPersist (wstate sym) (writer (? (pid CachePersistMsg))) (ptmo-ms i64) (pwin i64) (next-seq i64)
+    (pocc i64) (pending-seqs (map i64 PersistSlot)) (pending-binds (map i64 i64)) (next-probe-ns i64))
 
   ;; Mutable-by-recursion shard state pairing core cache with persist-window and flood telemetry state.
-  (struct ShardState
-    (sid i64)
-    (gate (pid GateMsg))
-    (persist-enabled bool)
-    (max-ptmo-ms i64)
-    (core cc/CacheCore)
-    (ps ShardPersist)
-    (peak-mbox i64)
-    (peak-bytes i64))
+  (struct ShardState (sid i64) (gate (pid GateMsg)) (persist-enabled bool) (max-ptmo-ms i64)
+    (core cc/CacheCore) (ps ShardPersist) (peak-mbox i64) (peak-bytes i64))
 
   ;; Replace only the core field of st.
-  (def- shard-with-core ((st ShardState) (core cc/CacheCore)) -> ShardState
-    (make-shardstate (shardstate-sid st) (shardstate-gate st) (shardstate-persist-enabled st)
-                     (shardstate-max-ptmo-ms st) core (shardstate-ps st)
-                     (shardstate-peak-mbox st) (shardstate-peak-bytes st)))
+  (def- shard-with-core ((st ShardState) (core cc/CacheCore)) -> ShardState (shardstate-with-core st core))
 
   ;; Replace only the persist sub-state of st.
-  (def- shard-with-ps ((st ShardState) (ps ShardPersist)) -> ShardState
-    (make-shardstate (shardstate-sid st) (shardstate-gate st) (shardstate-persist-enabled st)
-                     (shardstate-max-ptmo-ms st) (shardstate-core st) ps
-                     (shardstate-peak-mbox st) (shardstate-peak-bytes st)))
+  (def- shard-with-ps ((st ShardState) (ps ShardPersist)) -> ShardState (shardstate-with-ps st ps))
 
-  ;; Update peak measured mailbox depth and queued bytes on st.
+  ;; Update peak measured mailbox depth and queued bytes on st in a single allocation.
   (def- shard-with-peaks ((st ShardState) (mb i64) (qb i64)) -> ShardState
     (let ((pm (if (fx> mb (shardstate-peak-mbox st)) mb (shardstate-peak-mbox st)))
           (pb (if (fx> qb (shardstate-peak-bytes st)) qb (shardstate-peak-bytes st))))
       (make-shardstate (shardstate-sid st) (shardstate-gate st) (shardstate-persist-enabled st)
-                       (shardstate-max-ptmo-ms st) (shardstate-core st) (shardstate-ps st) pm pb)))
+        (shardstate-max-ptmo-ms st) (shardstate-core st) (shardstate-ps st) pm pb)))
 
   ;; Notify every pending delete/purge slot-ctl of failure when writer dies, fails, or detaches.
   (def- fail-pending-slots ((ps (map i64 PersistSlot)) (ks (list i64)) (sid i64)) -> bool (!actors !try)
@@ -813,26 +741,23 @@
     (att GateAttach))
 
   ;; Update only the attach sub-state of GateState.
-  (def- gate-with-att ((st GateState) (att GateAttach)) -> GateState
-    (make-gatestate (gatestate-actors st) (gatestate-pool st) (gatestate-active-binds st)
-                    (gatestate-retired st) (gatestate-live-shards st) (gatestate-next-bind st)
-                    (gatestate-binds-issued st) (gatestate-frees-ok st) att))
+  (def- gate-with-att ((st GateState) (att GateAttach)) -> GateState (gatestate-with-att st att))
 
-  ;; Update pool, active-binds, and frees-ok on GateState.
+  ;; Update pool, active-binds, and frees-ok on GateState in a single allocation.
   (def- gs-upd-pool ((st GateState) (pool ca/IntQueue) (ab (map i64 i64)) (frees i64)) -> GateState
     (make-gatestate (gatestate-actors st) pool ab (gatestate-retired st) (gatestate-live-shards st)
-                    (gatestate-next-bind st) (gatestate-binds-issued st) frees (gatestate-att st)))
+      (gatestate-next-bind st) (gatestate-binds-issued st) frees (gatestate-att st)))
 
-  ;; Update attach state and open-sup-dead flag while preserving caller, bid, dl, and writer maps.
+  ;; Update attach state and open-sup-dead flag in a single allocation.
   (def- att-set-state ((att GateAttach) (s sym) (sd bool)) -> GateAttach
-    (make-gateattach s (gateattach-tok att) (gateattach-caller att) (gateattach-bid att)
-                     (gateattach-dl att) sd (gateattach-pending-writers att) (gateattach-recorded-writers att)))
+    (make-gateattach s (gateattach-tok att) (gateattach-caller att) (gateattach-bid att) (gateattach-dl att)
+      sd (gateattach-pending-writers att) (gateattach-recorded-writers att)))
 
-  ;; Update pending and recorded writer maps on GateAttach.
+  ;; Update pending and recorded writer maps on GateAttach in a single allocation.
   (def- att-set-writers ((att GateAttach) (pw (map i64 PendingWriter))
                          (rw (map i64 (pid CachePersistMsg)))) -> GateAttach
     (make-gateattach (gateattach-state att) (gateattach-tok att) (gateattach-caller att) (gateattach-bid att)
-                     (gateattach-dl att) (gateattach-open-sup-dead att) pw rw))
+      (gateattach-dl att) (gateattach-open-sup-dead att) pw rw))
 
   ;; Reset attach state to s with cleared caller, bid, dl, and writer maps.
   (def- att-reset ((att GateAttach) (s sym)) -> GateAttach
@@ -845,15 +770,13 @@
 
   ;; Permanently retire slot i, clear its active bind, and send best-effort stop to any surviving half.
   (def- gate-retire-slot ((st GateState) (i i64)) -> GateState (!actors !try)
-    (if (has (gatestate-retired st) i)
-      st
+    (if (has (gatestate-retired st) i) st
       (let* ((a (gatestate-actors st)) (cp (at (gateactors-calls a) i)) (lp (at (gateactors-ctls a) i)))
         (if (__acr_rt_pid_alive cp) (safe-send cp (ScStop)) nil)
         (if (__acr_rt_pid_alive lp) (safe-send lp (CtlStop)) nil)
         (make-gatestate a (gatestate-pool st) (del (gatestate-active-binds st) i)
-                        (put (gatestate-retired st) i t)
-                        (gatestate-live-shards st) (gatestate-next-bind st)
-                        (gatestate-binds-issued st) (gatestate-frees-ok st) (gatestate-att st)))))
+          (put (gatestate-retired st) i t) (gatestate-live-shards st) (gatestate-next-bind st)
+          (gatestate-binds-issued st) (gatestate-frees-ok st) (gatestate-att st)))))
 
   ;; Pop the first non-retired slot whose BOTH halves are alive, retiring dead slots along the way.
   (def- gate-pop-live-slot ((st GateState)) -> (pair (? i64) GateState) (!actors !try)
@@ -1091,11 +1014,7 @@
         ((GateFree idx b) (gate-loop (gate-handle-free st idx b)))
         ((GateDown role idx)
          (if (eq role 'shard)
-           (let ((live1 (fxand (gatestate-live-shards st) (fxxor -1 (fxshl 1 idx)))))
-             (gate-loop (make-gatestate a (gatestate-pool st) (gatestate-active-binds st)
-                                        (gatestate-retired st) live1
-                                        (gatestate-next-bind st) (gatestate-binds-issued st)
-                                        (gatestate-frees-ok st) (gatestate-att st))))
+           (gate-loop (gatestate-with-live-shards st (fxand (gatestate-live-shards st) (fxxor -1 (fxshl 1 idx)))))
            (gate-loop (gate-retire-slot st idx))))
         ((GateAttachBegin caller bid dl) (gate-loop (gate-handle-attach-begin st me caller bid dl)))
         ((GateAttachDirty caller tok) (gate-loop (gate-handle-attach-state st me caller tok 'dirty)))
@@ -1162,17 +1081,10 @@
           ((list 'down from _reason)
            (if (equal from gate)
              t
-             (let ((si (ca/find-pid-in-vec shards from 0 (len shards))))
-               (if (fx>= si 0)
-                 (sup-loop gate shards calls ctls active-tok writers (cons (cons 'shard si) pd1))
-                 (let ((ci (ca/find-pid-in-vec calls from 0 (len calls))))
-                   (if (fx>= ci 0)
-                     (sup-loop gate shards calls ctls active-tok writers (cons (cons 'slot ci) pd1))
-                     (let ((li (ca/find-pid-in-vec ctls from 0 (len ctls))))
-                       (if (fx>= li 0)
-                         (sup-loop gate shards calls ctls active-tok writers (cons (cons 'slot li) pd1))
-                         (sup-loop gate shards calls ctls active-tok
-                                   (prune-writer-map writers (map-keys writers) from) pd1)))))))))
+             (let ((hit (ca/classify-down-pid shards calls ctls from)))
+               (if (not (null hit))
+                 (sup-loop gate shards calls ctls active-tok writers (cons hit pd1))
+                 (sup-loop gate shards calls ctls active-tok (prune-writer-map writers (map-keys writers) from) pd1)))))
           ((:after (if (null pd1) 100 10)) (sup-loop gate shards calls ctls active-tok writers pd1))))))
 
   ;; == 7. Cache Start, Stop & Public Caller Operations ==
@@ -1232,47 +1144,36 @@
   ;; Start a bounded sharded cache handle after validating config, shard shares, and /proc/self/environ.
   (def cache-start ((cfg cc/CacheCfg) (shell CacheShellCfg) (shards i64) (salt str))
     -> (res/Result CacheHandle str) (!io !actors !fs-ro !try)
-    (match (cc/cache-cfg-validate cfg)
-      ((res/Err e) (res/Err e))
-      ((res/Ok vcfg)
-       (match (validate-shell-cfg vcfg shell shards)
-         ((res/Err e) (res/Err e))
-         ((res/Ok _)
-          (match (ca/shard-cfg-for vcfg shards)
-            ((res/Err e) (res/Err (cat "cache: per-shard config invalid: " e)))
-            ((res/Ok scfg)
-             (let* ((k (cacheshellcfg-slots shell)) (persist (cacheshellcfg-persist shell))
-                    (max-ptmo (cacheshellcfg-max-persist-timeout-ms shell))
-                    (fixed-actors (fx+ (fx+ shards (fx+ (fx* 2 k) 2)) (if persist shards 0)))
-                    (shard-mbox (fx+ (fx+ k (ca/CACHE-MAX-PERSIST-WINDOW)) 64)))
-               (match (cache-runtime-env-check (ca/read-proc-environ) fixed-actors shard-mbox)
-                 ((res/Err e) (res/Err e))
-                 ((res/Ok _)
-                  (let* ((sh-pids (spawn-shards-loop scfg persist max-ptmo 0 shards nil))
-                         (sl-pair (spawn-slots-loop 0 k sh-pids salt nil nil)) (calls (car sl-pair))
-                         (ctls (cdr sl-pair))
-                         ((gate (pid GateMsg)) (spawn (lambda () (gate-boot shell sh-pids calls ctls k shards)) nil))
-                         ((starter (pid CacheSupReadyMsg)) (self))
-                         ((sp (pid SupMsg))
-                          (spawn (lambda ()
-                                   (let (((me-sp (pid SupMsg)) (self)))
-                                     (monitor gate)
-                                     (ca/monitor-vec sh-pids 0 shards)
-                                     (ca/monitor-vec calls 0 k)
-                                     (ca/monitor-vec ctls 0 k)
-                                     (safe-send starter (CacheSupReady me-sp))
-                                     (sup-loop gate sh-pids calls ctls 0 (map) nil)))
-                                 nil)))
-                    (ca/safe-send-vec sh-pids (ShardInitGate gate) 0 shards)
-                    (ca/safe-send-vec ctls (CtlInitGate gate) 0 k)
-                    (safe-send gate (GateInitSup sp))
-                    (let ((h (make-cachehandle vcfg shell shards salt gate sp sh-pids calls ctls))
-                          (ready (recv-match ((CacheSupReady sp0) :when (equal sp0 sp) t) ((:after 2000) nil))))
-                      (if ready
-                        (res/Ok h)
-                        (progn
-                          (cache-stop h (fx+ (net/acr-monotonic-ns) 1000000000))
-                          (res/Err "cache: supervisor failed to become ready")))))))))))))))
+    (let-result ((vcfg (cc/cache-cfg-validate cfg))
+                 (_sh (validate-shell-cfg vcfg shell shards))
+                 (scfg (match (ca/shard-cfg-for vcfg shards)
+                         ((res/Err e) (res/Err (cat "cache: per-shard config invalid: " e)))
+                         ((res/Ok s) (res/Ok s)))))
+      (let* ((k (cacheshellcfg-slots shell)) (persist (cacheshellcfg-persist shell))
+             (max-ptmo (cacheshellcfg-max-persist-timeout-ms shell))
+             (fixed-actors (fx+ (fx+ shards (fx+ (fx* 2 k) 2)) (if persist shards 0)))
+             (shard-mbox (fx+ (fx+ k (ca/CACHE-MAX-PERSIST-WINDOW)) 64)))
+        (let-result ((_env (cache-runtime-env-check (ca/read-proc-environ) fixed-actors shard-mbox)))
+          (let* ((sh-pids (spawn-shards-loop scfg persist max-ptmo 0 shards nil))
+                 (sl-pair (spawn-slots-loop 0 k sh-pids salt nil nil)) (calls (car sl-pair)) (ctls (cdr sl-pair))
+                 ((gate (pid GateMsg)) (spawn (lambda () (gate-boot shell sh-pids calls ctls k shards)) nil))
+                 ((starter (pid CacheSupReadyMsg)) (self))
+                 ((sp (pid SupMsg))
+                  (spawn (lambda ()
+                           (let (((me-sp (pid SupMsg)) (self)))
+                             (monitor gate) (ca/monitor-vec sh-pids 0 shards)
+                             (ca/monitor-vec calls 0 k) (ca/monitor-vec ctls 0 k)
+                             (safe-send starter (CacheSupReady me-sp))
+                             (sup-loop gate sh-pids calls ctls 0 (map) nil)))
+                         nil)))
+            (ca/safe-send-vec sh-pids (ShardInitGate gate) 0 shards)
+            (ca/safe-send-vec ctls (CtlInitGate gate) 0 k)
+            (safe-send gate (GateInitSup sp))
+            (let ((h (make-cachehandle vcfg shell shards salt gate sp sh-pids calls ctls))
+                  (ready (recv-match ((CacheSupReady sp0) :when (equal sp0 sp) t) ((:after 2000) nil))))
+              (if ready (res/Ok h)
+                (progn (cache-stop h (fx+ (net/acr-monotonic-ns) 1000000000))
+                       (res/Err "cache: supervisor failed to become ready")))))))))
 
   ;; Return the core's max-value-bytes limit for h.
   (def cache-handle-max-value-bytes ((h CacheHandle)) -> i64 (cc/cachecfg-max-value-bytes (cachehandle-cfg h)))
@@ -1416,43 +1317,11 @@
       (CacheWriteBadKey)
       (run-write-call h -1 (OpPurge tenant ns))))
 
-  ;; True iff gate, supervisor, shards, slot-calls, and slot-ctls of h have all exited.
-  (def- handle-all-dead-p ((h CacheHandle)) -> bool !actors
-    (and (not (pid-alive-p (cachehandle-gate h)))
-         (not (pid-alive-p (cachehandle-sup h)))
-         (ca/vec-all-dead-p (cachehandle-shard-pids h) 0 (len (cachehandle-shard-pids h)))
-         (ca/vec-all-dead-p (cachehandle-slot-calls h) 0 (len (cachehandle-slot-calls h)))
-         (ca/vec-all-dead-p (cachehandle-slot-ctls h) 0 (len (cachehandle-slot-ctls h)))))
-
-  ;; Wait in 10 ms slices until all actors of h have exited or deadline-ns passes, retrying GateStop/SupStop if flooded.
-  (def- wait-handle-stop ((h CacheHandle) (dl-ns i64)) -> bool (!io !actors)
-    (cond
-      ((handle-all-dead-p h) t)
-      ((fx>= (net/acr-monotonic-ns) dl-ns) nil)
-      (t
-       (let ((gate (cachehandle-gate h)) (sp (cachehandle-sup h)))
-         (if (pid-alive-p gate) (spawn (lambda () (if (pid-alive-p gate) (send gate (GateStop)) nil) t) nil) nil)
-         (if (pid-alive-p sp) (spawn (lambda () (if (pid-alive-p sp) (send sp (SupStop)) nil) t) nil) nil)
-         (recv-match ((:after 10) (wait-handle-stop h dl-ns)))))))
-
   ;; Stop all cache actors, transition gate to 'detached, and stop all recorded writers; force-kills stragglers at deadline-ns.
   (def cache-stop ((h CacheHandle) (deadline-ns i64)) -> bool (!io !actors)
-    (let* ((gate (cachehandle-gate h)) (sp (cachehandle-sup h)) (sh (cachehandle-shard-pids h))
-           (sc (cachehandle-slot-calls h)) (sl (cachehandle-slot-ctls h)))
-      (ca/direct-send-vec sl (CtlStop) 0 (len sl))
-      (ca/direct-send-vec sh (ShardStop) 0 (len sh))
-      (spawn (lambda () (ca/direct-send-vec sc (ScStop) 0 (len sc)) t) nil)
-      (if (pid-alive-p gate) (spawn (lambda () (if (pid-alive-p gate) (send gate (GateStop)) nil) t) nil) nil)
-      (if (pid-alive-p sp) (spawn (lambda () (if (pid-alive-p sp) (send sp (SupStop)) nil) t) nil) nil)
-      (if (wait-handle-stop h deadline-ns)
-        t
-        (progn
-          (if (pid-alive-p gate) (sup/exit-actor gate 'kill) nil)
-          (if (pid-alive-p sp) (sup/exit-actor sp 'kill) nil)
-          (ca/kill-vec-alive sc 0 (len sc))
-          (ca/kill-vec-alive sl 0 (len sl))
-          (ca/kill-vec-alive sh 0 (len sh))
-          (wait-handle-stop h (fx+ (net/acr-monotonic-ns) 100000000))))))
+    (ca/stop-actor-pool (cachehandle-gate h) (cachehandle-sup h) (cachehandle-shard-pids h)
+      (cachehandle-slot-calls h) (cachehandle-slot-ctls h)
+      (GateStop) (SupStop) (ShardStop) (ScStop) (CtlStop) deadline-ns))
 
   ;; == 8. Internal mvc.cache_repo Persistence & Attach-Control Wrappers ==
 
@@ -1649,18 +1518,14 @@
 
   ;; == 9. Controlled Test Inspection & Fault-Injection Helpers (No Raw Slot-Ctl Export) ==
 
-  ;; Force-kill element idx of pid vector v when idx is in bounds.
-  (def- (kill-vec-idx! m) ((v (vec (pid m))) (idx i64)) -> bool !actors
-    (if (or (fx< idx 0) (fx>= idx (len v))) nil (sup/exit-actor (at v idx) 'kill)))
-
   ;; Force-kill shard idx for fault-injection testing.
-  (def cache-test-kill-shard! ((h CacheHandle) (idx i64)) -> bool !actors (kill-vec-idx! (cachehandle-shard-pids h) idx))
+  (def cache-test-kill-shard! ((h CacheHandle) (idx i64)) -> bool !actors (ca/kill-vec-idx! (cachehandle-shard-pids h) idx))
 
   ;; Force-kill slot-call idx for fault-injection testing.
-  (def cache-test-kill-slot-call! ((h CacheHandle) (idx i64)) -> bool !actors (kill-vec-idx! (cachehandle-slot-calls h) idx))
+  (def cache-test-kill-slot-call! ((h CacheHandle) (idx i64)) -> bool !actors (ca/kill-vec-idx! (cachehandle-slot-calls h) idx))
 
   ;; Force-kill slot-ctl idx for fault-injection testing.
-  (def cache-test-kill-slot-ctl! ((h CacheHandle) (idx i64)) -> bool !actors (kill-vec-idx! (cachehandle-slot-ctls h) idx))
+  (def cache-test-kill-slot-ctl! ((h CacheHandle) (idx i64)) -> bool !actors (ca/kill-vec-idx! (cachehandle-slot-ctls h) idx))
 
   ;; Force-kill gate actor for fault-injection testing.
   (def cache-test-kill-gate! ((h CacheHandle)) -> bool !actors (sup/exit-actor (cachehandle-gate h) 'kill))
@@ -1670,16 +1535,8 @@
 
   ;; Query liveness of a named actor role ('gate, 'sup, 'shard, 'slot-call, 'slot-ctl) without exposing pids.
   (def cache-test-actor-alive-p ((h CacheHandle) (role sym) (idx i64)) -> bool !actors
-    (cond
-      ((eq role 'gate) (__acr_rt_pid_alive (cachehandle-gate h)))
-      ((eq role 'sup) (__acr_rt_pid_alive (cachehandle-sup h)))
-      ((and (eq role 'shard) (fx>= idx 0) (fx< idx (cachehandle-shards h)))
-       (__acr_rt_pid_alive (at (cachehandle-shard-pids h) idx)))
-      ((and (eq role 'slot-call) (fx>= idx 0) (fx< idx (len (cachehandle-slot-calls h))))
-       (__acr_rt_pid_alive (at (cachehandle-slot-calls h) idx)))
-      ((and (eq role 'slot-ctl) (fx>= idx 0) (fx< idx (len (cachehandle-slot-ctls h))))
-       (__acr_rt_pid_alive (at (cachehandle-slot-ctls h) idx)))
-      (t nil)))
+    (ca/pool-actor-alive-p (cachehandle-gate h) (cachehandle-sup h) (cachehandle-shard-pids h)
+      (cachehandle-slot-calls h) (cachehandle-slot-ctls h) role idx))
 
   ;; Query lightweight diagnostic counters from the gate actor.
   (def cache-test-gate-stats ((h CacheHandle)) -> (res/Result (list (pair sym i64)) str) (!io !actors !try)

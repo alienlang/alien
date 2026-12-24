@@ -21,33 +21,19 @@
   (import web.html :as html)
 
   ;; Constrained DOM patch operations applied by the static client applier.
-  (data LivePatchOp
-    (PatchSetText (target-id str) (text str))
+  (data LivePatchOp (PatchSetText (target-id str) (text str))
     (PatchSetAttr (target-id str) (target-tag sym) (attr str) (val str))
-    (PatchReplaceHtml (target-id str) (node html/HtmlNode))
-    (PatchRemoveNode (target-id str))
+    (PatchReplaceHtml (target-id str) (node html/HtmlNode)) (PatchRemoveNode (target-id str))
     (PatchLiveReload (reason str)))
 
   ;; Revision-checked patch batch sent from a live-view actor to a connected client.
-  (struct LivePatch
-    (expected-rev i64)
-    (next-rev i64)
-    (ops (list LivePatchOp)))
+  (struct LivePatch (expected-rev i64) (next-rev i64) (ops (list LivePatchOp)))
 
   ;; Single-use, audience-bound attach grant held by LiveAdmissionController (short 30s TTL).
-  (struct AttachGrant
-    (id str)
-    (principal str)
-    (session-id str)
-    (view-id str)
-    (origin str)
-    (exp-unix i64))
+  (struct AttachGrant (id str) (principal str) (session-id str) (view-id str) (origin str) (exp-unix i64))
 
   ;; Inbound client live-view event carrying monotonic ev_seq for write deduplication.
-  (struct LiveEvent
-    (seq i64)
-    (name str)
-    (params (list (pair str str))))
+  (struct LiveEvent (seq i64) (name str) (params (list (pair str str))))
 
   ;; Verify an attach grant matches the live session cookie, principal, view, origin, and TTL (fail-closed on bad clock/empty fields).
   (def live-grant-valid-p ((g AttachGrant) (principal str) (session-id str) (view-id str)
@@ -104,15 +90,17 @@
           (target-id-loop s (fx+ i 1) n)
           nil))))
 
+  ;; True iff tid is a valid 1..64 byte [A-Za-z0-9_-] target element ID.
+  (def- target-id-ok-p ((tid str)) -> bool
+    (and (fx> (len tid) 0) (fx<= (len tid) 64) (target-id-loop tid 0 (len tid))))
+
   ;; Validate a single LivePatchOp against tag allowlist, URL rules, and id/name clobbering guards.
   (def live-patch-op-safe-p ((op LivePatchOp)) -> bool
     (match op
-      ((PatchSetText tid _) (and (fx> (len tid) 0) (fx<= (len tid) 64) (target-id-loop tid 0 (len tid))))
-      ((PatchSetAttr tid tag attr val)
-       (and (fx> (len tid) 0) (fx<= (len tid) 64) (target-id-loop tid 0 (len tid))
-            (html/html-patch-attr-ok-p tag attr val)))
-      ((PatchReplaceHtml tid _) (and (fx> (len tid) 0) (fx<= (len tid) 64) (target-id-loop tid 0 (len tid))))
-      ((PatchRemoveNode tid) (and (fx> (len tid) 0) (fx<= (len tid) 64) (target-id-loop tid 0 (len tid))))
+      ((PatchSetText tid _) (target-id-ok-p tid))
+      ((PatchSetAttr tid tag attr val) (and (target-id-ok-p tid) (html/html-patch-attr-ok-p tag attr val)))
+      ((PatchReplaceHtml tid _) (target-id-ok-p tid))
+      ((PatchRemoveNode tid) (target-id-ok-p tid))
       ((PatchLiveReload _) t)))
 
   ;; Verify every operation in a LivePatch and monotonic revision progression.

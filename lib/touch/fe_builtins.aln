@@ -66,11 +66,6 @@
           (ascii-eq-ci-loop? a b (fx+ i 1) n)
           nil))))
 
-  ;; Zero-allocation ASCII case-insensitive string equality with O(1) length reject.
-  (def- ascii-eq-ci? ((a str) (b str)) -> bool
-    (let ((n (len a)))
-      (and (fx= n (len b)) (ascii-eq-ci-loop? a b 0 n))))
-
   ;; Lowercase one ASCII byte (A-Z -> a-z).
   (def- ci-lo ((b i64)) -> i64
     (if (and (fx>= b 65) (fx<= b 90)) (fx+ b 32) b))

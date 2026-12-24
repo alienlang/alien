@@ -47,77 +47,35 @@
       (t nil)))
 
   ;; True iff tg is the iOS device Mach-O target (PLATFORM_IOS = 2).
-  (def target-is-ios? ((tg AotArm64Target)) -> bool
-    (match tg
-      ((TgtIosArm64) t)
-      ((TgtIosSimArm64) nil)
-      ((TgtAndroidArm64) nil)))
-
+  (def target-is-ios? ((tg AotArm64Target)) -> bool (match tg ((TgtIosArm64) t) (_ nil)))
   ;; True iff tg is the iOS Simulator arm64 Mach-O target (PLATFORM_IOSSIMULATOR = 7).
-  (def target-is-ios-sim? ((tg AotArm64Target)) -> bool
-    (match tg
-      ((TgtIosSimArm64) t)
-      ((TgtIosArm64) nil)
-      ((TgtAndroidArm64) nil)))
-
+  (def target-is-ios-sim? ((tg AotArm64Target)) -> bool (match tg ((TgtIosSimArm64) t) (_ nil)))
   ;; True iff tg emits a Mach-O arm64 object (iOS device or iOS Simulator).
-  (def target-is-macho? ((tg AotArm64Target)) -> bool
-    (or (target-is-ios? tg) (target-is-ios-sim? tg)))
-
+  (def target-is-macho? ((tg AotArm64Target)) -> bool (or (target-is-ios? tg) (target-is-ios-sim? tg)))
   ;; True iff tg is the Android ELF64 target.
-  (def target-is-android? ((tg AotArm64Target)) -> bool
-    (match tg
-      ((TgtAndroidArm64) t)
-      ((TgtIosArm64) nil)
-      ((TgtIosSimArm64) nil)))
-
-  ;; Canonical §B.5 target triple string for descriptor emission.
+  (def target-is-android? ((tg AotArm64Target)) -> bool (match tg ((TgtAndroidArm64) t) (_ nil)))
+  ;; Canonical Section B.5 target triple string for descriptor emission.
   (def target-triple ((t AotArm64Target)) -> str
     (match t
       ((TgtIosArm64) "arm64-apple-ios17.0")
       ((TgtIosSimArm64) "arm64-apple-ios17.0-simulator")
       ((TgtAndroidArm64) "aarch64-linux-android29")))
-
-  ;; Immutable per-module surface profile companion (§A.2 / §B.2.1 / AM_PROFILE_UI_V1).
+  ;; Immutable per-module surface profile companion (Section A.2 / B.2.1 / AM_PROFILE_UI_V1).
   (def AM-ARM64-PROFILE-LEGACY-V1 () -> i64 0)
   (def AM-ARM64-PROFILE-WAVE3-V1 () -> i64 1)
   (def AM-ARM64-PROFILE-UI-V1 () -> i64 2)
-
-  ;; Outcome of a direct ARM64 lowering attempt. Bytes are the exact
-  ;; relocatable object image ready for atomic rename onto the destination.
-  (data AotArm64Result
-    (AotArm64Ok (bytes str))
-    (AotArm64Err (code i64) (msg str)))
-
+  ;; Outcome of a direct ARM64 lowering attempt (exact relocatable object image or error).
+  (data AotArm64Result (AotArm64Ok (bytes str)) (AotArm64Err (code i64) (msg str)))
   ;; True iff r is a successful AotArm64Ok result.
-  (def aot-arm64-ok? ((r AotArm64Result)) -> bool
-    (match r
-      ((AotArm64Ok _) t)
-      ((AotArm64Err _ _) nil)))
-
+  (def aot-arm64-ok? ((r AotArm64Result)) -> bool (match r ((AotArm64Ok _) t) ((AotArm64Err _ _) nil)))
   ;; True iff r is an AotArm64Err failure result.
-  (def aot-arm64-err? ((r AotArm64Result)) -> bool
-    (match r
-      ((AotArm64Ok _) nil)
-      ((AotArm64Err _ _) t)))
-
+  (def aot-arm64-err? ((r AotArm64Result)) -> bool (match r ((AotArm64Ok _) nil) ((AotArm64Err _ _) t)))
   ;; Extract emitted bytes from AotArm64Ok (empty string on failure).
-  (def aot-arm64-ok-bytes ((r AotArm64Result)) -> str
-    (match r
-      ((AotArm64Ok b) b)
-      ((AotArm64Err _ _) "")))
-
+  (def aot-arm64-ok-bytes ((r AotArm64Result)) -> str (match r ((AotArm64Ok b) b) ((AotArm64Err _ _) "")))
   ;; Extract error code from AotArm64Err (returns 0 on success).
-  (def aot-arm64-err-code ((r AotArm64Result)) -> i64
-    (match r
-      ((AotArm64Ok _) 0)
-      ((AotArm64Err c _) c)))
-
+  (def aot-arm64-err-code ((r AotArm64Result)) -> i64 (match r ((AotArm64Ok _) 0) ((AotArm64Err c _) c)))
   ;; Extract diagnostic message from AotArm64Err (empty on success).
-  (def aot-arm64-err-msg ((r AotArm64Result)) -> str
-    (match r
-      ((AotArm64Ok _) "")
-      ((AotArm64Err _ m) m)))
+  (def aot-arm64-err-msg ((r AotArm64Result)) -> str (match r ((AotArm64Ok _) "") ((AotArm64Err _ m) m)))
 
   ;; ---------------------------------------------------------------------------
   ;; Low-level byte builders (little-endian; AMBP/AMEV/Mach-O/ELF all LE)
@@ -1138,14 +1096,8 @@
   (def- sb-push-zeros! ((n i64) (sb !strbuf)) -> !strbuf
     (if (<= n 0) sb (sb-push-zeros! (- n 1) (strbuf-push-byte! sb 0))))
 
-  (def- sb-push-u32-le! ((sb !strbuf) (v i64)) -> !strbuf
-    (strbuf-push-byte!
-      (strbuf-push-byte!
-        (strbuf-push-byte!
-          (strbuf-push-byte! sb (fxand v 255))
-          (fxand (fxshr v 8) 255))
-        (fxand (fxshr v 16) 255))
-      (fxand (fxshr v 24) 255)))
+  ;; Append one 32-bit little-endian word into sb.
+  (def- sb-push-u32-le! ((sb !strbuf) (v i64)) -> !strbuf (strbuf-push-u32! sb (fxand v 4294967295)))
 
   ;; Append u32 table entries (cumulative offsets with trailing end sentinel) into !strbuf.
   (def- sb-push-u32s! ((vs (list i64)) (sb !strbuf)) -> !strbuf
