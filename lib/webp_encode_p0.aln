@@ -532,9 +532,14 @@
              (g7 (fxand (fx- pg (fxshr (fx+ lg tg) 1)) 255))
              (d7 (fx+ (bcost (fxand (fx- (fx- pr (fxshr (fx+ lr tr) 1)) g7) 255))
                       (fx+ (bcost g7) (bcost (fxand (fx- (fx- pb (fxshr (fx+ lb tb) 1)) g7) 255)))))
-             (g12 (fxand (fx- pg (clamp255 (fx- (fx+ lg tg) cg))) 255))
-             (d12 (fx+ (bcost (fxand (fx- (fx- pr (clamp255 (fx- (fx+ lr tr) cr))) g12) 255))
-                       (fx+ (bcost g12) (bcost (fxand (fx- (fx- pb (clamp255 (fx- (fx+ lb tb) cb))) g12) 255))))))
+             (eg (fx- (fx+ lg tg) cg)) (er (fx- (fx+ lr tr) cr)) (eb (fx- (fx+ lb tb) cb))
+             (d12 (if (fx= (fxand (fxor eg (fxor er eb)) -256) 0)
+                    (let ((g12 (fxand (fx- pg eg) 255)))
+                      (fx+ (bcost (fxand (fx- (fx- pr er) g12) 255))
+                           (fx+ (bcost g12) (bcost (fxand (fx- (fx- pb eb) g12) 255)))))
+                    (let ((g12 (fxand (fx- pg (clamp255 eg)) 255)))
+                      (fx+ (bcost (fxand (fx- (fx- pr (clamp255 er)) g12) 255))
+                           (fx+ (bcost g12) (bcost (fxand (fx- (fx- pb (clamp255 eb)) g12) 255))))))))
         (pred-sad5-raw-loop raw w4 (fx+ o 16) (fx- st 1)
                             (fx+ s127 (fxor d1 (fxor (fxshl d2 16) (fxshl d7 32))))
                             (fx+ s1112 (fxor d11 (fxshl d12 16)))))))
@@ -640,92 +645,140 @@
            ((o1 !i32-vec) (pred-row0-raw-a! raw 1 w u0 o0)))
       (pred-col0-raw-a! raw w 1 h u0 o1)))
 
-  ;; Direct-raw constant-alpha mode 1 (L) carrying unpacked (lr, lg, lb) in registers (1D loop-versioned BCE).
-  (def- pa-m1-raw! ((raw u8-vec) (i i64) (end i64) (lr i64) (lg i64) (lb i64) (out !i32-vec)) -> !i32-vec
-    (if (fx>= i end) out
-      (let* ((u (u8-vec-u32-at raw (fxshl i 2)))
-             (pg (fxand (fxshr u 8) 255)) (dg (fxand (fx- pg lg) 255))
-             (pr (fxand u 255)) (dr (fxand (fx- (fx- pr lr) dg) 255))
-             (pb (fxand (fxshr u 16) 255)) (db (fxand (fx- (fx- pb lb) dg) 255)))
-        (pa-m1-raw! raw (fx+ i 1) end pr pg pb
-                    (i32-vec-set out i (fxor (fxshl dr 16) (fxor (fxshl dg 8) db)))))))
+  ;; Packs constant-alpha RGBA8 residual (u - pr) with fused Subtract-Green into signed ARGB i32 word (da == 0).
+  (defmacro sub-rgba-sg-op (u pr)
+    `(let* ((u# ,u) (p# ,pr)
+            (dg# (fxand (fx- (fxshr u# 8) (fxshr p# 8)) 255))
+            (dr# (fxand (fx- (fx- (fxand u# 255) (fxand p# 255)) dg#) 255))
+            (db# (fxand (fx- (fx- (fxshr u# 16) (fxshr p# 16)) dg#) 255)))
+       (fxor (fxshl dr# 16) (fxor (fxshl dg# 8) db#))))
 
-  ;; Direct-raw constant-alpha mode 2 (T) (5 params, 1D loop-versioned BCE).
-  (def- pa-m2-raw! ((raw u8-vec) (w4 i64) (i i64) (end i64) (out !i32-vec)) -> !i32-vec
-    (if (fx>= i end) out
-      (let* ((o (fxshl i 2))
-             (u (u8-vec-u32-at raw o)) (tu (u8-vec-u32-at raw (fx- o w4)))
-             (dg (fxand (fx- (fxshr u 8) (fxshr tu 8)) 255))
-             (dr (fxand (fx- (fx- (fxand u 255) (fxand tu 255)) dg) 255))
-             (db (fxand (fx- (fx- (fxshr u 16) (fxshr tu 16)) dg) 255)))
-        (pa-m2-raw! raw w4 (fx+ i 1) end
-                    (i32-vec-set out i (fxor (fxshl dr 16) (fxor (fxshl dg 8) db)))))))
+  ;; Whole-tile constant-alpha mode 1 (L): 6 GPR params, 2x unrolled, zero per-row dispatch or BCE prolog.
+  ;; geom packs rows[0..4] | cols[5..9] | (w - cols)[10..24] | w4[25..41].
+  (def- tile-m1-raw! ((raw u8-vec) (i i64) (end i64) (geom i64) (l i64) (out !i32-vec)) -> !i32-vec
+    (cond
+      ((fx<= (fx+ i 2) end)
+       (let* ((o (fxshl i 2))
+              (u0 (u8-vec-u32-at raw o))
+              (u1 (u8-vec-u32-at raw (fx+ o 4)))
+              ((o1 !i32-vec) (i32-vec-set out i (sub-rgba-sg-op u0 l))))
+         (tile-m1-raw! raw (fx+ i 2) end geom u1 (i32-vec-set o1 (fx+ i 1) (sub-rgba-sg-op u1 u0)))))
+      ((fx< i end)
+       (let ((u (u8-vec-u32-at raw (fxshl i 2))))
+         (tile-m1-raw! raw (fx+ i 1) end geom u (i32-vec-set out i (sub-rgba-sg-op u l)))))
+      (t
+       (let ((yr (fx- (fxand geom 31) 1)))
+         (if (fx<= yr 0)
+           out
+           (let ((ni (fx+ i (fxand (fxshr geom 10) 32767)))
+                 (cols (fxand (fxshr geom 5) 31)))
+             (tile-m1-raw! raw ni (fx+ ni cols) (fx- geom 1) (u8-vec-u32-at raw (fx- (fxshl ni 2) 4)) out)))))))
 
-  ;; Direct-raw constant-alpha mode 7 (avg(L, T)) carrying unpacked (lr, lg, lb) in registers (1D loop-versioned BCE).
-  (def- pa-m7-raw! ((raw u8-vec) (w4 i64) (i i64) (end i64) (lr i64) (lg i64) (lb i64) (out !i32-vec)) -> !i32-vec
-    (if (fx>= i end) out
-      (let* ((o (fxshl i 2))
-             (u (u8-vec-u32-at raw o)) (tu (u8-vec-u32-at raw (fx- o w4)))
-             (pg (fxand (fxshr u 8) 255)) (dg (fxand (fx- pg (fxshr (fx+ lg (fxand (fxshr tu 8) 255)) 1)) 255))
-             (pr (fxand u 255)) (dr (fxand (fx- (fx- pr (fxshr (fx+ lr (fxand tu 255)) 1)) dg) 255))
-             (pb (fxand (fxshr u 16) 255)) (db (fxand (fx- (fx- pb (fxshr (fx+ lb (fxand (fxshr tu 16) 255)) 1)) dg) 255)))
-        (pa-m7-raw! raw w4 (fx+ i 1) end pr pg pb
-                    (i32-vec-set out i (fxor (fxshl dr 16) (fxor (fxshl dg 8) db)))))))
+  ;; Whole-tile constant-alpha mode 2 (T): 6 GPR params, 2x unrolled, zero per-row dispatch or BCE prolog.
+  (def- tile-m2-raw! ((raw u8-vec) (w4 i64) (i i64) (end i64) (geom i64) (out !i32-vec)) -> !i32-vec
+    (cond
+      ((fx<= (fx+ i 2) end)
+       (let* ((o (fxshl i 2))
+              (to (fx- o w4))
+              (u0 (u8-vec-u32-at raw o)) (tu0 (u8-vec-u32-at raw to))
+              (u1 (u8-vec-u32-at raw (fx+ o 4))) (tu1 (u8-vec-u32-at raw (fx+ to 4)))
+              ((o1 !i32-vec) (i32-vec-set out i (sub-rgba-sg-op u0 tu0))))
+         (tile-m2-raw! raw w4 (fx+ i 2) end geom (i32-vec-set o1 (fx+ i 1) (sub-rgba-sg-op u1 tu1)))))
+      ((fx< i end)
+       (let* ((o (fxshl i 2))
+              (u (u8-vec-u32-at raw o)) (tu (u8-vec-u32-at raw (fx- o w4))))
+         (tile-m2-raw! raw w4 (fx+ i 1) end geom (i32-vec-set out i (sub-rgba-sg-op u tu)))))
+      (t
+       (let ((yr (fx- (fxand geom 31) 1)))
+         (if (fx<= yr 0)
+           out
+           (let ((ni (fx+ i (fxand (fxshr geom 10) 32767)))
+                 (cols (fxand (fxshr geom 5) 31)))
+             (tile-m2-raw! raw w4 ni (fx+ ni cols) (fx- geom 1) out)))))))
 
-  ;; Direct-raw constant-alpha mode 11 (Select) with sequential st/sl (7 params, 1D loop-versioned BCE).
-  (def- pa-m11-raw! ((raw u8-vec) (w4 i64) (i i64) (end i64) (l i64) (tl i64) (out !i32-vec)) -> !i32-vec
-    (if (fx>= i end) out
-      (let* ((o (fxshl i 2))
-             (u (u8-vec-u32-at raw o)) (tu (u8-vec-u32-at raw (fx- o w4)))
-             (st (fx+ (fx+ (adiff (fxand tu 255) (fxand tl 255))
-                           (adiff (fxand (fxshr tu 8) 255) (fxand (fxshr tl 8) 255)))
-                      (adiff (fxand (fxshr tu 16) 255) (fxand (fxshr tl 16) 255))))
-             (sl (fx+ (fx+ (adiff (fxand l 255) (fxand tl 255))
-                           (adiff (fxand (fxshr l 8) 255) (fxand (fxshr tl 8) 255)))
-                      (adiff (fxand (fxshr l 16) 255) (fxand (fxshr tl 16) 255))))
-             (p (if (fx< st sl) l tu))
-             (dg (fxand (fx- (fxshr u 8) (fxshr p 8)) 255))
-             (dr (fxand (fx- (fx- (fxand u 255) (fxand p 255)) dg) 255))
-             (db (fxand (fx- (fx- (fxshr u 16) (fxshr p 16)) dg) 255)))
-        (pa-m11-raw! raw w4 (fx+ i 1) end u tu
-                     (i32-vec-set out i (fxor (fxshl dr 16) (fxor (fxshl dg 8) db)))))))
+  ;; Whole-tile constant-alpha mode 7 (avg(L, T)): 6 GPR params, SWAR 3-channel average, 2x unrolled.
+  (def- tile-m7-raw! ((raw u8-vec) (i i64) (end i64) (geom i64) (l i64) (out !i32-vec)) -> !i32-vec
+    (let ((w4 (fxshr geom 25)))
+      (cond
+        ((fx<= (fx+ i 2) end)
+         (let* ((o (fxshl i 2))
+                (to (fx- o w4))
+                (u0 (u8-vec-u32-at raw o)) (tu0 (u8-vec-u32-at raw to))
+                (p0 (fx+ (fxand l tu0) (fxshr (fxand (fxxor l tu0) 16711422) 1)))
+                (u1 (u8-vec-u32-at raw (fx+ o 4))) (tu1 (u8-vec-u32-at raw (fx+ to 4)))
+                (p1 (fx+ (fxand u0 tu1) (fxshr (fxand (fxxor u0 tu1) 16711422) 1)))
+                ((o1 !i32-vec) (i32-vec-set out i (sub-rgba-sg-op u0 p0))))
+           (tile-m7-raw! raw (fx+ i 2) end geom u1 (i32-vec-set o1 (fx+ i 1) (sub-rgba-sg-op u1 p1)))))
+        ((fx< i end)
+         (let* ((o (fxshl i 2))
+                (u (u8-vec-u32-at raw o)) (tu (u8-vec-u32-at raw (fx- o w4)))
+                (pr (fx+ (fxand l tu) (fxshr (fxand (fxxor l tu) 16711422) 1))))
+           (tile-m7-raw! raw (fx+ i 1) end geom u (i32-vec-set out i (sub-rgba-sg-op u pr)))))
+        (t
+         (let ((yr (fx- (fxand geom 31) 1)))
+           (if (fx<= yr 0)
+             out
+             (let ((ni (fx+ i (fxand (fxshr geom 10) 32767)))
+                   (cols (fxand (fxshr geom 5) 31)))
+               (tile-m7-raw! raw ni (fx+ ni cols) (fx- geom 1) (u8-vec-u32-at raw (fx- (fxshl ni 2) 4)) out))))))))
 
-  ;; Direct-raw constant-alpha mode 12 (ClampAddSubtractFull) carrying (drl, dgl, dbl) (8 params, 1D loop-versioned BCE).
-  (def- pa-m12-raw! ((raw u8-vec) (w4 i64) (i i64) (end i64) (drl i64) (dgl i64) (dbl i64) (out !i32-vec)) -> !i32-vec
-    (if (fx>= i end) out
-      (let* ((o (fxshl i 2))
-             (u (u8-vec-u32-at raw o)) (tu (u8-vec-u32-at raw (fx- o w4)))
-             (pg (fxand (fxshr u 8) 255)) (tg (fxand (fxshr tu 8) 255))
-             (dg (fxand (fx- pg (clamp255 (fx+ tg dgl))) 255)) (ndg (fx- pg tg))
-             (pr (fxand u 255)) (tr (fxand tu 255))
-             (dr (fxand (fx- (fx- pr (clamp255 (fx+ tr drl))) dg) 255)) (ndr (fx- pr tr))
-             (pb (fxand (fxshr u 16) 255)) (tb (fxand (fxshr tu 16) 255))
-             (db (fxand (fx- (fx- pb (clamp255 (fx+ tb dbl))) dg) 255)))
-        (pa-m12-raw! raw w4 (fx+ i 1) end ndr ndg (fx- pb tb)
-                     (i32-vec-set out i (fxor (fxshl dr 16) (fxor (fxshl dg 8) db)))))))
+  ;; Whole-tile constant-alpha mode 11 (Select): dedicated loop, zero per-row dispatch or 152B stack spills.
+  (def- tile-m11-raw! ((raw u8-vec) (i i64) (end i64) (geom i64) (l i64) (tl i64) (out !i32-vec)) -> !i32-vec
+    (let ((w4 (fxshr geom 25)))
+      (if (fx< i end)
+        (let* ((o (fxshl i 2))
+               (u (u8-vec-u32-at raw o)) (tu (u8-vec-u32-at raw (fx- o w4)))
+               (st (fx+ (fx+ (adiff (fxand tu 255) (fxand tl 255))
+                             (adiff (fxand (fxshr tu 8) 255) (fxand (fxshr tl 8) 255)))
+                        (adiff (fxand (fxshr tu 16) 255) (fxand (fxshr tl 16) 255))))
+               (sl (fx+ (fx+ (adiff (fxand l 255) (fxand tl 255))
+                             (adiff (fxand (fxshr l 8) 255) (fxand (fxshr tl 8) 255)))
+                        (adiff (fxand (fxshr l 16) 255) (fxand (fxshr tl 16) 255))))
+               (pr (if (fx< st sl) l tu)))
+          (tile-m11-raw! raw (fx+ i 1) end geom u tu (i32-vec-set out i (sub-rgba-sg-op u pr))))
+        (let ((yr (fx- (fxand geom 31) 1)))
+          (if (fx<= yr 0)
+            out
+            (let* ((ni (fx+ i (fxand (fxshr geom 10) 32767)))
+                   (cols (fxand (fxshr geom 5) 31))
+                   (no (fxshl ni 2)))
+              (tile-m11-raw! raw ni (fx+ ni cols) (fx- geom 1)
+                             (u8-vec-u32-at raw (fx- no 4)) (u8-vec-u32-at raw (fx- (fx- no w4) 4)) out)))))))
 
-  ;; Applies preset-0 direct-raw constant-alpha predictor + Subtract-Green residuals for tile [x0..x1) x [y0..y1).
-  (def- pred-apply-p0-raw! ((raw u8-vec) (w i64) (w4 i64) (x0 i64) (x1 i64) (y i64) (y1 i64) (m i64) (out !i32-vec)) -> !i32-vec
-    (if (fx>= y y1)
-      out
-      (let* ((i0 (fx+ (fx* y w) x0))
-             (i1 (fx+ (fx* y w) x1))
-             (o0 (fxshl i0 2))
-             ((o1 !i32-vec)
-              (case m
-                (1 (let ((l (u8-vec-u32-at raw (fx- o0 4))))
-                     (pa-m1-raw! raw i0 i1 (fxand l 255) (fxand (fxshr l 8) 255) (fxand (fxshr l 16) 255) out)))
-                (2 (pa-m2-raw! raw w4 i0 i1 out))
-                (7 (let ((l (u8-vec-u32-at raw (fx- o0 4))))
-                     (pa-m7-raw! raw w4 i0 i1 (fxand l 255) (fxand (fxshr l 8) 255) (fxand (fxshr l 16) 255) out)))
-                (11 (pa-m11-raw! raw w4 i0 i1 (u8-vec-u32-at raw (fx- o0 4)) (u8-vec-u32-at raw (fx- (fx- o0 w4) 4)) out))
-                (else (let ((l (u8-vec-u32-at raw (fx- o0 4))) (tl (u8-vec-u32-at raw (fx- (fx- o0 w4) 4))))
-                        (pa-m12-raw! raw w4 i0 i1
-                                     (fx- (fxand l 255) (fxand tl 255))
-                                     (fx- (fxand (fxshr l 8) 255) (fxand (fxshr tl 8) 255))
-                                     (fx- (fxand (fxshr l 16) 255) (fxand (fxshr tl 16) 255))
-                                     out))))))
-        (pred-apply-p0-raw! raw w w4 x0 x1 (fx+ y 1) y1 m o1))))
+  ;; Whole-tile constant-alpha mode 12 (ClampAddSubtractFull): combined 3-ch no-clamp fast path & diff reuse (zero bind/values).
+  (def- tile-m12-raw! ((raw u8-vec) (i i64) (end i64) (geom i64) (drl i64) (dgl i64) (dbl i64) (out !i32-vec)) -> !i32-vec
+    (let ((w4 (fxshr geom 25)))
+      (if (fx< i end)
+        (let* ((o (fxshl i 2))
+               (u (u8-vec-u32-at raw o)) (tu (u8-vec-u32-at raw (fx- o w4)))
+               (pg (fxand (fxshr u 8) 255)) (tg (fxand (fxshr tu 8) 255))
+               (pr (fxand u 255)) (tr (fxand tu 255))
+               (pb (fxand (fxshr u 16) 255)) (tb (fxand (fxshr tu 16) 255))
+               (ndg (fx- pg tg)) (ndr (fx- pr tr)) (ndb (fx- pb tb))
+               (eg (fx+ tg dgl)) (er (fx+ tr drl)) (eb (fx+ tb dbl))
+               (px (if (fx= (fxand (fxor eg (fxor er eb)) -256) 0)
+                     (let* ((dg (fxand (fx- ndg dgl) 255))
+                            (dr (fxand (fx- (fx- ndr drl) dg) 255))
+                            (db (fxand (fx- (fx- ndb dbl) dg) 255)))
+                       (fxor (fxshl dr 16) (fxor (fxshl dg 8) db)))
+                     (let* ((dg (fxand (fx- pg (clamp255 eg)) 255))
+                            (dr (fxand (fx- (fx- pr (clamp255 er)) dg) 255))
+                            (db (fxand (fx- (fx- pb (clamp255 eb)) dg) 255)))
+                       (fxor (fxshl dr 16) (fxor (fxshl dg 8) db))))))
+          (tile-m12-raw! raw (fx+ i 1) end geom ndr ndg ndb (i32-vec-set out i px)))
+        (let ((yr (fx- (fxand geom 31) 1)))
+          (if (fx<= yr 0)
+            out
+            (let* ((ni (fx+ i (fxand (fxshr geom 10) 32767)))
+                   (cols (fxand (fxshr geom 5) 31))
+                   (no (fxshl ni 2))
+                   (l (u8-vec-u32-at raw (fx- no 4)))
+                   (tl (u8-vec-u32-at raw (fx- (fx- no w4) 4))))
+              (tile-m12-raw! raw ni (fx+ ni cols) (fx- geom 1)
+                             (fx- (fxand l 255) (fxand tl 255))
+                             (fx- (fxand (fxshr l 8) 255) (fxand (fxshr tl 8) 255))
+                             (fx- (fxand (fxshr l 16) 255) (fxand (fxshr tl 16) 255))
+                             out)))))))
 
   ;; Compact whole-tile raw varying-alpha predictor + Subtract-Green applier for modes {1,2,7,11,12}.
   (def- pred-apply-p0-raw-a-tile! ((raw u8-vec) (w4 i64) (m i64) (i i64) (end i64) (geom i64) (out !i32-vec)) -> !i32-vec
@@ -790,11 +843,24 @@
              (if (fx<= rem1 0)
                (make-predp0res out psub rem1)
                (let* ((w4 (fxshl w 2))
-                      (nc (fxshr (fx+ (fx- x1 x0) 3) 2))
-                      (nr (fxshr (fx+ (fx- y1 y0) 3) 2))
-                      (bm (pred-sad5-raw-loop raw w4 (fx+ (fx* y0 w4) (fxshl x0 2))
-                                              (fxor (fxshl nr 8) (fxor (fxshl nc 4) nc)) 0 0))
-                      ((out1 !i32-vec) (pred-apply-p0-raw! raw w w4 x0 x1 y0 y1 bm out))
+                      (cols (fx- x1 x0)) (rows (fx- y1 y0))
+                      (nc (fxshr (fx+ cols 3) 2)) (nr (fxshr (fx+ rows 3) 2))
+                      (i0 (fx+ (fx* y0 w) x0)) (i1 (fx+ i0 cols)) (o0 (fxshl i0 2))
+                      (bm (pred-sad5-raw-loop raw w4 o0 (fxor (fxshl nr 8) (fxor (fxshl nc 4) nc)) 0 0))
+                      (geom (fxor (fxshl w4 25) (fxor (fxshl (fx- w cols) 10) (fxor (fxshl cols 5) rows))))
+                      ((out1 !i32-vec)
+                       (case bm
+                         (1 (tile-m1-raw! raw i0 i1 geom (u8-vec-u32-at raw (fx- o0 4)) out))
+                         (2 (tile-m2-raw! raw w4 i0 i1 geom out))
+                         (7 (tile-m7-raw! raw i0 i1 geom (u8-vec-u32-at raw (fx- o0 4)) out))
+                         (11 (tile-m11-raw! raw i0 i1 geom (u8-vec-u32-at raw (fx- o0 4))
+                                            (u8-vec-u32-at raw (fx- (fx- o0 w4) 4)) out))
+                         (else (let ((l (u8-vec-u32-at raw (fx- o0 4))) (tl (u8-vec-u32-at raw (fx- (fx- o0 w4) 4))))
+                                 (tile-m12-raw! raw i0 i1 geom
+                                                (fx- (fxand l 255) (fxand tl 255))
+                                                (fx- (fxand (fxshr l 8) 255) (fxand (fxshr tl 8) 255))
+                                                (fx- (fxand (fxshr l 16) 255) (fxand (fxshr tl 16) 255))
+                                                out)))))
                       ((psub1 !i32-vec) (i32-vec-set psub (fx+ (fx* ty tw) tx) (fxor -16777216 (fxshl bm 8)))))
                  (pred-tiles-p0-raw! raw w h tw th (fx+ tx 1) ty out1 psub1 rem1)))))))))
 
@@ -817,23 +883,34 @@
              (if (fx<= rem1 0)
                (make-predp0res out psub rem1)
                (let* ((w4 (fxshl w 2))
-                      (nc (fxshr (fx+ (fx- x1 x0) 3) 2))
-                      (nr (fxshr (fx+ (fx- y1 y0) 3) 2))
+                      (cols (fx- x1 x0)) (rows (fx- y1 y0))
+                      (nc (fxshr (fx+ cols 3) 2)) (nr (fxshr (fx+ rows 3) 2))
                       (st (fxor (fxshl nr 8) (fxor (fxshl nc 4) nc)))
+                      (i0 (fx+ (fx* y0 w) x0)) (i1 (fx+ i0 cols)) (o0 (fxshl i0 2))
                       (bo (fx+ (fx* (fx- y0 1) w4) (fxshl (fx- x0 1) 2)))
-                      (bc4 (fxshl (fx+ (fx- x1 x0) 1) 2))
-                      (const-a (tile-const-alpha? raw bo (fx+ bo bc4) (fx- w4 bc4) bc4 (fx+ (fx- y1 y0) 1)
+                      (bc4 (fxshl (fx+ cols 1) 2))
+                      (const-a (tile-const-alpha? raw bo (fx+ bo bc4) (fx- w4 bc4) bc4 (fx+ rows 1)
                                                   (fxand (u8-vec-u32-at raw bo) 4278190080)))
                       (bm (if const-a
-                            (pred-sad5-raw-loop raw w4 (fx+ (fx* y0 w4) (fxshl x0 2)) st 0 0)
-                            (pred-sad5-raw-a-loop raw w4 (fx+ (fx* y0 w4) (fxshl x0 2)) st 0 0)))
+                            (pred-sad5-raw-loop raw w4 o0 st 0 0)
+                            (pred-sad5-raw-a-loop raw w4 o0 st 0 0)))
                       ((out1 !i32-vec)
                        (if const-a
-                         (pred-apply-p0-raw! raw w w4 x0 x1 y0 y1 bm out)
-                         (let* ((cols (fx- x1 x0))
-                                (i0 (fx+ (fx* y0 w) x0))
-                                (geom (fxor (fxshl (fx- w cols) 16) (fxor (fxshl cols 5) (fx- y1 y0)))))
-                           (pred-apply-p0-raw-a-tile! raw w4 bm i0 (fx+ i0 cols) geom out))))
+                         (let ((geom (fxor (fxshl w4 25) (fxor (fxshl (fx- w cols) 10) (fxor (fxshl cols 5) rows)))))
+                           (case bm
+                             (1 (tile-m1-raw! raw i0 i1 geom (u8-vec-u32-at raw (fx- o0 4)) out))
+                             (2 (tile-m2-raw! raw w4 i0 i1 geom out))
+                             (7 (tile-m7-raw! raw i0 i1 geom (u8-vec-u32-at raw (fx- o0 4)) out))
+                             (11 (tile-m11-raw! raw i0 i1 geom (u8-vec-u32-at raw (fx- o0 4))
+                                                (u8-vec-u32-at raw (fx- (fx- o0 w4) 4)) out))
+                             (else (let ((l (u8-vec-u32-at raw (fx- o0 4))) (tl (u8-vec-u32-at raw (fx- (fx- o0 w4) 4))))
+                                     (tile-m12-raw! raw i0 i1 geom
+                                                    (fx- (fxand l 255) (fxand tl 255))
+                                                    (fx- (fxand (fxshr l 8) 255) (fxand (fxshr tl 8) 255))
+                                                    (fx- (fxand (fxshr l 16) 255) (fxand (fxshr tl 16) 255))
+                                                    out)))))
+                         (let ((geom (fxor (fxshl (fx- w cols) 16) (fxor (fxshl cols 5) rows))))
+                           (pred-apply-p0-raw-a-tile! raw w4 bm i0 i1 geom out))))
                       ((psub1 !i32-vec) (i32-vec-set psub (fx+ (fx* ty tw) tx) (fxor -16777216 (fxshl bm 8)))))
                  (pred-tiles-p0-raw-a! raw w h tw th (fx+ tx 1) ty out1 psub1 rem1)))))))))
 
