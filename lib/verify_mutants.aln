@@ -1603,9 +1603,9 @@
             (if (or (not (fx= (at r3 0) 0)) (ctrl-has-sorry-or-warn? out3))
               (values nil csigs rdirs (cat "positive control extraction/olean failed: " out3))
               (let ((sigs (extract-lean-def-sigs (sh/read-file-or cext ""))))
-                (if (fx= (len (map-keys sigs)) 0) (values nil csigs rdirs "positive control extraction produced zero defs")
+                (if (fx= (map-len sigs) 0)
+                  (values nil csigs rdirs "positive control extraction produced zero defs")
                   (build-control-extractions ctx clib entry (cdr rlist) (fx+ idx 1) (put csigs r sigs) (put rdirs r rdir))))))))))
-
   ;; Verify proof-file compiles cleanly with strict-lean-args, bounded timeout, and zero sorry/warnings (Sol H2/M6).
   (def- check-ctrl-proofs ((ctx RunCtx) (rlist (list str)) (rdirs (map str str))) -> (values bool str) (!fs-ro !exec !try)
     (if (null rlist) (values t "")

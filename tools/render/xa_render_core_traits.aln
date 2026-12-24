@@ -121,22 +121,31 @@
     (t (xar-str-in-list-p s (cdr xs)))))
 
 ;; Index one parameter's constraints by canonical trait key, preserving every parameter that carries
-;; the same trait in declaration order so multi-parameter Rust call sites can pick the matching bound.
-(def xar-bounds-add-traits (cs (tvname str) env stbl acc)
+;; the same trait so multi-parameter Rust call sites can pick the matching bound. Each entry of
+;; `acc` is `(seen-set . params)` with `params` in reverse declaration order (O(1) per
+;; constraint).
+(def- xar-bounds-add-traits (cs (tvname str) env stbl acc)
   (if (null cs)
     acc
     (xar-bounds-add-traits (cdr cs) tvname env stbl
       (let* ((k (xar-resolve-trait-key-env (car cs) env stbl))
-             (prev (map-get-or acc k nil)))
-        (if (xar-str-in-list-p tvname prev)
+             (e (map-get-or acc k nil))
+             (seen (if (null e) (map) (car e))))
+        (if (has seen tvname)
           acc
-          (put acc k (xar-append-fast prev (list tvname))))))))
+          (put acc k (cons (put seen tvname t) (cons tvname (cdr e)))))))))
+
+;; Replace each `(seen-set . reversed-params)` entry of `m` by its params in declaration order.
+(def- xar-bounds-finish (ks m)
+  (if (null ks)
+    m
+    (xar-bounds-finish (cdr ks) (put m (car ks) (reverse (cdr (get m (car ks))))))))
 
 ;; Walk a declaration's parameters and constraint lists in lockstep, building `trait-key -> rendered
 ;; parameter list`.
-(def xar-stbl-bounds-map (tps bounds tpset env stbl acc)
+(def- xar-stbl-bounds-map (tps bounds tpset env stbl acc)
   (if (null tps)
-    acc
+    (xar-bounds-finish (map-keys acc) acc)
     (let ((tv (map-get-or tpset (car tps) (car tps)))
           (cs (if (null bounds) nil (car bounds))))
       (xar-stbl-bounds-map (cdr tps) (if (null bounds) nil (cdr bounds)) tpset env stbl
@@ -146,7 +155,7 @@
 ;; name in `env` so Rust call sites qualify module-scoped trait methods as `A::m(..)` too.
 (def xar-stbl-with-bounds-in (stbl env tps bounds tpset)
   (let ((m (xar-stbl-bounds-map tps bounds tpset env stbl (map))))
-    (if (fx= (len (map-keys m)) 0)
+    (if (fx= (map-len m) 0)
       stbl
       (put (if (null stbl) (map) stbl) "__cur_bounds" m))))
 
@@ -1436,7 +1445,7 @@
   (let* ((taken (xar-user-norms forms))
          (homes (xar-t11-home-scopes forms "" (xar-t11-dflt-keys forms "" (map)) (map))))
     (bind (marked tbl _claims) (xar-t11-mark-traits forms taken "" homes (map) (map) nil)
-      (if (fx= (len (map-keys tbl)) 0)
+      (if (fx= (map-len tbl) 0)
         forms
         (xar-t11-fill-scope marked tbl lang "" homes)))))
 

@@ -120,7 +120,7 @@
       (if (or (null vl) (has acc nm) (not (null (at d 6))) (not (null (at d 12))))
         (xal-collect-defun-ret-vlens-pass (cdr defuns) smap dmap acc changed)
         (let* ((vt0a (xal-bind-i64-params-only (at d 1) (at d 3) (map) smap dmap nil))
-               (vt0 (if (null (map-keys acc)) vt0a (put vt0a 14 acc))))
+               (vt0 (if (fx= (map-len acc) 0) vt0a (put vt0a 14 acc))))
           (if (equal (xal-progn-exact-vec-len (at d 2) vt0 nil) vl)
             (xal-collect-defun-ret-vlens-pass (cdr defuns) smap dmap
               (put acc nm (cons vl (xal-param-vlens-list (at d 3) nil))) t)
@@ -155,7 +155,7 @@
                (ret-k (xal-type-kind ret-ty smap1 dmap1))
                (allow-big (and (pairp ret-k) (xaln-tag-p ret-k 'struct)))
                (vt0a (xal-bind-i64-params-only params ptypes (map) smap1 dmap1 allow-big))
-               (vt0 (if (null (map-keys fn-vlens)) vt0a (put vt0a 14 fn-vlens))))
+               (vt0 (if (fx= (map-len fn-vlens) 0) vt0a (put vt0a 14 fn-vlens))))
           (xal-let-ok ((vt (xal-check-i64vec-reqs reqs vt0 nm vmap))
                        (rb (xal-check-i64vec-list body (if partial-vecs (put vt 20 t) vt) nm vmap))
                        (re (xal-check-i64vec-list ens vt nm vmap))

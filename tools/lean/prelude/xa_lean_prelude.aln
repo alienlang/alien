@@ -2697,11 +2697,18 @@
     (xal-emit-expr-list (cdr xs) nf int-vars tenv bvars
       (cons (xal-emit-expr (car xs) nf int-vars tenv bvars) acc))))
 
+;; Passes `sb` through while its text fits Alien's 64 MiB string cap, else raises the same
+;; error `cat` does (`strbuf-to-str` alone would accept a longer string). O(1).
+(def- xal-sb-lim ((sb !strbuf)) -> !strbuf
+  (if (fx> (strbuf-len sb) 67108864)
+    (error "String length limit exceeded (limit 67108864 bytes)\n")
+    sb))
+
 ;; Appends `n` copies of string `s` onto `sb`.
 (def- xal-sb-push-repeat ((sb !strbuf) (s str) (n i64)) -> !strbuf
   (if (fx<= n 0)
     sb
-    (xal-sb-push-repeat (strbuf-push-str! sb s) s (fx- n 1))))
+    (xal-sb-push-repeat (xal-sb-lim (strbuf-push-str! sb s)) s (fx- n 1))))
 
 ;; Appends `n` copies of byte `b` onto `sb`.
 (def- xal-sb-push-byte-rep ((sb !strbuf) (b i64) (n i64)) -> !strbuf
@@ -2716,7 +2723,7 @@
     (let* (((sb1 !strbuf) (strbuf-push-byte! sb 32))
            ((sb2 !strbuf) (strbuf-push-str! sb1 (car items)))
            ((sb3 !strbuf) (strbuf-push-byte! sb2 41)))
-      (xal-fold-left-tail (cdr items) sb3))))
+      (xal-fold-left-tail (cdr items) (xal-sb-lim sb3)))))
 
 ;; Left-folds a binary Lean function name over emitted argument strings for variadic operators.
 (def xal-fold-left (op items acc)

@@ -847,13 +847,6 @@
      t)
     (t (xac-prune-any-tname-p (cdr syms) tn))))
 
-;; Is any string of `xs` in the set `s`?
-(def xac-prune-any-in-p ((xs (list str)) (s xac-StrSet)) -> bool
-  (cond
-    ((null xs) nil)
-    ((has s (car xs)) t)
-    (t (xac-prune-any-in-p (cdr xs) s))))
-
 ;; Is a `let`-family binding list free of non-plain `((name type) value)` annotations?
 (def xac-prune-binds-plain-p ((bs any) (pa xac-StrSet)) -> bool
   (cond
@@ -923,27 +916,45 @@
            (self (or (xac-prune-walk-obl-p (list f) pa tn) (xac-prune-any-tname-p syms tn))))
       (xac-prune-def-infos (cdr defs) pa tn (cons (vec (xac-prune-def-name f) syms self) acc)))))
 
-;; One propagation pass: add each def that is self-obligated or mentions an obligated name. Returns (changed . set).
-(def xac-prune-obl-pass ((infos (list any)) (obl xac-StrSet) (changed bool)) -> (pair bool xac-StrSet)
+;; Reverse mention index over def infos: mentioned symbol -> names of the defs mentioning it.
+(def xac-prune-mentions ((infos (list any)) (acc (map str (list str)))) -> (map str (list str))
   (if (null infos)
-    (cons changed obl)
-    (let* ((inf (car infos))
-           (nm (at inf 0)))
-      (if (and (not (has obl nm)) (or (at inf 2) (xac-prune-any-in-p (at inf 1) obl)))
-        (xac-prune-obl-pass (cdr infos) (put obl nm t) t)
-        (xac-prune-obl-pass (cdr infos) obl changed)))))
+    acc
+    (xac-prune-mentions (cdr infos)
+      (xac-prune-mention-all (at (car infos) 1) (at (car infos) 0) acc))))
 
-;; Iterate xac-prune-obl-pass to its fixpoint.
-(def xac-prune-obl-fix ((infos (list any)) (obl xac-StrSet)) -> xac-StrSet
-  (let ((r (xac-prune-obl-pass infos obl nil)))
-    (if (car r) (xac-prune-obl-fix infos (cdr r)) (cdr r))))
+;; Record `nm` under each of its mentioned symbols `syms`.
+(def xac-prune-mention-all ((syms (list str)) (nm str) (acc (map str (list str))))
+  -> (map str (list str))
+  (if (null syms)
+    acc
+    (xac-prune-mention-all (cdr syms) nm
+      (put acc (car syms) (cons nm (get-or acc (car syms) nil))))))
+
+;; Names of the self-obligated defs.
+(def xac-prune-self-obl ((infos (list any)) (acc (list str))) -> (list str)
+  (if (null infos)
+    acc
+    (xac-prune-self-obl (cdr infos)
+      (if (at (car infos) 2) (cons (at (car infos) 0) acc) acc))))
+
+;; Every name on `stk` plus every def that reaches one by mention (`rev`), each expanded once.
+(def xac-prune-obl-reach ((stk (list str)) (rev (map str (list str))) (obl xac-StrSet))
+  -> xac-StrSet
+  (cond
+    ((null stk) obl)
+    ((has obl (car stk)) (xac-prune-obl-reach (cdr stk) rev obl))
+    (t (xac-prune-obl-reach (append (get-or rev (car stk) nil) (cdr stk)) rev
+         (put obl (car stk) t)))))
 
 ;; Base names of every def that carries, or reaches by mention, a contract or a derived Wave-T12 obligation.
 (def xac-prune-obligated-names ((forms (list any))) -> xac-StrSet
   (let* ((td (xac-prune-tdecls forms (cons (map) (map))))
          (pa (xac-prune-pa-fix (car td) (cdr td) (map)))
-         (tn (xac-prune-obl-tnames (map-keys (car td)) pa (cdr td))))
-    (xac-prune-obl-fix (xac-prune-def-infos (xac-prune-all-defs forms nil) pa tn nil) (map))))
+         (tn (xac-prune-obl-tnames (map-keys (car td)) pa (cdr td)))
+         (infos (xac-prune-def-infos (xac-prune-all-defs forms nil) pa tn nil)))
+    (xac-prune-obl-reach (xac-prune-self-obl infos nil) (xac-prune-mentions infos (map))
+      (map))))
 
 ;; ---- Refined-alias awareness for the anti-skip contract counters ----
 
@@ -1028,30 +1039,31 @@
      (xac-prune-split-body (cdr body) lib obl ra cands roots))
     (t (xac-prune-split-body (cdr body) lib obl ra cands (cons (car body) roots)))))
 
-;; One pass of the reachability fixpoint over indexed candidates: keep (and scan) every candidate whose base
-;; name is referenced. Returns (changed kept-ids names).
-(def xac-prune-pass ((cands (list any)) (idx i64) (kept-ids (map i64 bool)) (names xac-StrSet) (changed bool)) -> (vec any)
-  (if (null cands)
-    (vec changed kept-ids names)
-    (let* ((f (car cands))
-           (nm (xac-prune-def-name f)))
-      (if (or (has kept-ids idx) (not (has names nm)))
-        (xac-prune-pass (cdr cands) (fx+ idx 1) kept-ids names changed)
-        (xac-prune-pass (cdr cands) (fx+ idx 1) (put kept-ids idx t) (xac-prune-scan-syms (list f) names) t)))))
-
-;; Iterate xac-prune-pass to a fixpoint; returns the final referenced-name set (kept candidates are exactly
-;; those whose base name it contains).
-(def xac-prune-fix ((cands (list any)) (kept-ids (map i64 bool)) (names xac-StrSet)) -> xac-StrSet
-  (let ((r (xac-prune-pass cands 0 kept-ids names nil)))
-    (if (at r 0)
-      (xac-prune-fix cands (at r 1) (at r 2))
-      (at r 2))))
-
-;; Base names of all candidates (kept or not) for export-list filtering.
-(def xac-prune-cand-names ((cands (list any)) (acc xac-StrSet)) -> xac-StrSet
+;; Candidate defs indexed by base name.
+(def xac-prune-index ((cands (list any)) (acc (map str (list any)))) -> (map str (list any))
   (if (null cands)
     acc
-    (xac-prune-cand-names (cdr cands) (put acc (xac-prune-def-name (car cands)) t))))
+    (let ((nm (xac-prune-def-name (car cands))))
+      (xac-prune-index (cdr cands) (put acc nm (cons (car cands) (get-or acc nm nil)))))))
+
+;; Referenced-name set reachable from the forms on `stk`: the first mention of a name also
+;; scans every candidate def of that base name (`idx`), so each def is walked once (kept
+;; candidates are exactly those whose base name the result contains).
+(def xac-prune-reach ((stk (list any)) (idx (map str (list any))) (names xac-StrSet))
+  -> xac-StrSet
+  (if (null stk)
+    names
+    (let ((e (car stk))
+          (rem (cdr stk)))
+      (cond
+        ((symbolp e)
+         (let ((nm (xac-sym-base-name e)))
+           (if (has names nm)
+             (xac-prune-reach rem idx names)
+             (xac-prune-reach (append (get-or idx nm nil) rem) idx (put names nm t)))))
+        ((pairp e) (xac-prune-reach (cons (car e) (cons (cdr e) rem)) idx names))
+        ((vecp e) (xac-prune-reach (xac-push-vec-elems e (fx- (len e) 1) rem) idx names))
+        (t (xac-prune-reach rem idx names))))))
 
 ;; Drop exported names that only refer to pruned defs.
 (def xac-prune-export-syms ((xs any) (dropped xac-StrSet) (acc (list any))) -> (list any)
@@ -1083,12 +1095,12 @@
                 f)
               acc)))))
 
-;; Names of pruned (unreachable) candidates that no kept candidate shares a base name with.
-(def xac-prune-dropped ((names (list str)) (kept xac-StrSet) (acc xac-StrSet)) -> xac-StrSet
-  (cond
-    ((null names) acc)
-    ((has kept (car names)) (xac-prune-dropped (cdr names) kept acc))
-    (t (xac-prune-dropped (cdr names) kept (put acc (car names) t)))))
+;; Base names of the candidates no kept name covers (pruned defs).
+(def xac-prune-dropped ((cands (list any)) (kept xac-StrSet) (acc xac-StrSet)) -> xac-StrSet
+  (if (null cands)
+    acc
+    (let ((nm (xac-prune-def-name (car cands))))
+      (xac-prune-dropped (cdr cands) kept (if (has kept nm) acc (put acc nm t))))))
 
 ;; Prune a parsed program whose library modules are `libs`: returns (cons pruned-forms dropped-count).
 (def xac-prune-verify-forms ((forms (list any)) (libs xac-StrSet)) -> (pair (list any) i64)
@@ -1096,12 +1108,11 @@
          (ra (xac-refined-alias-names forms))
          (sp (xac-prune-split-loop forms libs obl ra nil nil))
          (cands (car sp))
-         (names0 (xac-prune-scan-syms (cdr sp) (map)))
-         (kept (xac-prune-fix cands (map) names0))
-         (dropped (xac-prune-dropped (map-keys (xac-prune-cand-names cands (map))) kept (map))))
-    (if (null (map-keys dropped))
+         (kept (xac-prune-reach (cdr sp) (xac-prune-index cands (map)) (map)))
+         (dropped (xac-prune-dropped cands kept (map))))
+    (if (fx= (map-len dropped) 0)
       (cons forms 0)
-      (cons (xac-prune-forms-loop forms libs obl ra kept dropped nil) (len (map-keys dropped))))))
+      (cons (xac-prune-forms-loop forms libs obl ra kept dropped nil) (map-len dropped)))))
 
 ;; Library module names: declared in the bundle, imported by some bundled form, and not declared in the entry.
 (def xac-prune-lib-filter ((mods (list str)) (entry-mods xac-StrSet) (imported xac-StrSet) (acc xac-StrSet)) -> xac-StrSet

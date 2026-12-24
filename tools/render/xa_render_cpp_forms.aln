@@ -1581,7 +1581,7 @@
                            (ens (if has-rpred (cons rpred ens0) ens0))
                            (want-ps (if (null params) nil (xar-cpp-param-raw-set params is-mac (map)))))
                       (bind (muts0 used0) (xar-cpp-collect-muts-and-used body want-ps (map) (map))
-                        (let* ((muts (if (fx= (len (map-keys muts0)) 0) nil muts0))
+                        (let* ((muts (if (fx= (map-len muts0) 0) nil muts0))
                                (stbl-in (put (put (xar-cpp-stbl-in-fn stbl-tp) "__cpp_muts" muts) "__cpp_cur_ret_ty" nil))
                                (stbl-fn0 (xar-cpp-record-param-types pnames ptypes stbl-in))
                                (stbl-fn (xar-cpp-record-param-lists pnames params is-mac env1 stbl-fn0))
@@ -1948,7 +1948,7 @@
 
 ;; Check whether an inline `(module ...)` body references any enclosing-scope `def`/`defmacro`/`defvar`.
 (def xar-cpp-mod-refs-outer-p (mod-body raw-vals)
-  (if (fx= (len (map-keys raw-vals)) 0)
+  (if (fx= (map-len raw-vals) 0)
     nil
     (let ((lvals (xar-cpp-mod-local-vals mod-body (map))))
       (xar-cpp-expr-refs-outer-p mod-body raw-vals lvals))))
@@ -2298,7 +2298,7 @@
          (msplit-st (at mstate 6))
          (cpfx (at mstate 7)))
     (bind (mfn-fwds mfwd-set) (xar-cpp-collect-fwd-decls-loop body 0 mlast-val nil (map) menv1 stbl nil (map))
-      (let* ((msplit-fwds (if (fx= (len (map-keys msplit)) 0)
+      (let* ((msplit-fwds (if (fx= (map-len msplit) 0)
                             ""
                             (xar-cpp-emit-split-mod-fwds body 0 msplit msplit-st (map) stbl nil)))
              (mp2-str (xar-cpp-render-pass2 mp2 mlast-val msplit-st (put stbl "__cpp_fwd_fns" mfwd-set) annotate menv1 docmap cpfx nil))
@@ -2362,7 +2362,7 @@
                  (cons code (cons doc (cons ann acc))))))))
         (t
          (let* ((muts0 (xar-cpp-collect-muts f (map)))
-                (muts (if (fx= (len (map-keys muts0)) 0) nil muts0))
+                (muts (if (fx= (map-len muts0) 0) nil muts0))
                 (stbl-in (put (xar-cpp-stbl-in-fn stbl) "__cpp_muts" muts))
                 (code (cat "[[maybe_unused]] static const int xar_init_" (str idx) " = []() -> int {\n"
                            (xar-cpp-render-stmts (list f) "void" 1 env stbl-in nil nil)
@@ -2383,7 +2383,7 @@
               (let* ((fn-fwds (if (fx= (len fn-fwds0) 0)
                                 ""
                                 (cat (xar-cpp-collect-struct-fwds-loop forms 0 last-ty env1 stbl nil) fn-fwds0)))
-                     (split-fwds (if (fx= (len (map-keys split-mods)) 0)
+                     (split-fwds (if (fx= (map-len split-mods) 0)
                                    ""
                                    (xar-cpp-emit-split-mod-fwds forms 0 split-mods split-states (map) stbl nil)))
                      (p2-str (xar-cpp-render-pass2 p2 last-val split-states (put stbl "__cpp_fwd_fns" fwd-set) annotate env1 docmap doc-pfx nil)))

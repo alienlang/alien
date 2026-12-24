@@ -1,0 +1,1279 @@
+#!/usr/bin/env alien-run
+;;; tests/tooling/tools_bigo_scaling_test.aln -- Big-O pins for the linear tool rewrites.
+;;;
+;;; Sections (run all by default, or name some as arguments):
+;;;   harness  the measuring code: failing or wrong children are never timed, one unit per run,
+;;;            a directory or `--tmp <dir>` argument is no filter, a run without checks fails
+;;;   render   alien-render folds, inline modules and shared trait bounds
+;;;   eval     alien-eval refinement hygiene over wide records and nested containers
+;;;   lean     alien-lean map literals, infix folds, vector returns and product boxing
+;;;   verify   `alien --verify-native` library pruning over dependency chains
+;;;   extract  tools/scripts/os_lean_extract_core.aln code generation
+;;;   runner   tool shard discovery in tools/xa_run_tests_lib.aln
+;;;   counts   exact map-size tests of the serving CLIs, whole-system audit and mutant harness
+;;;
+;;; Every measured workload states its exit code and a piece of its output. A sample whose
+;;; child does anything else fails the check before its cost is looked at. Costs are `perf
+;;; stat` instructions:u at N and 4N (linear stays near 4x, the replaced quadratic code
+;;; measured 7x to 20x); without perf every sample of the run is wall-clock instead, with a
+;;; doubled bound. String folds are measured in `--gc-stats` ALLOC_BYTES: bulk copies retire
+;;; almost no instructions, so only the bytes show a quadratic re-copy (16x).
+;;;
+;;; Usage: build/alien-run --lib-dir lib tests/tooling/tools_bigo_scaling_test.aln [<section>]
+
+(import sh :as sh)
+(import str :as s)
+
+;;; ---- Reporting ----
+
+;; Print one result line and return 0 on pass, 1 on failure.
+(def- report ((ok bool) (label str) (detail str)) -> i64 !io
+  (if ok
+    (progn (print (cat "[PASS] " label)) 0)
+    (progn (print (cat "[FAIL] " label ": " detail)) 1)))
+
+;; Number of failures in the 0/1 results `rs`.
+(def- fail-count (rs (n i64)) -> i64
+  (if (null rs) n (fail-count (cdr rs) (fx+ n (car rs)))))
+
+;; Exit status of a run with 0/1 results `rs`: a run that executed no check fails.
+(def- run-status (rs) -> i64
+  (if (or (null rs) (fx> (fail-count rs 0) 0)) 1 0))
+
+;;; ---- Small helpers ----
+
+;; Join directory `a` and file name `b`.
+(def- jpath ((a str) (b str)) -> str
+  (cat a "/" b))
+
+;; True when `hay` contains `needle`.
+(def- has-sub ((hay str) (needle str)) -> bool
+  (fx>= (string-find hay needle 0) 0))
+
+;; `f` of each i in [i, n), in order.
+(def- tab (f (i i64) (n i64) acc)
+  (if (fx>= i n) (reverse acc) (tab f (fx+ i 1) n (cons (funcall f i) acc))))
+
+;; `f` of each i in [0, n), joined with `sep`.
+(def- tab-str (f (n i64) (sep str)) -> str
+  (string-join (tab f 0 n nil) sep))
+
+;; Write `txt` to `name` under `dir` and return its path.
+(def- put-file ((dir str) (name str) (txt str)) -> str !fs
+  (let* ((p (jpath dir name)) (_ (write-file p txt))) p))
+
+;; Private 0700 scratch directory under $TMPDIR.
+(def- make-work-dir () -> str (!fs !exec)
+  (let ((res (sh/resolve-scratch-dir nil "alien_tools_bigo")))
+    (if (null res) (error "resolve-scratch-dir failed") (car res))))
+
+;; Run `args` under a `timeout` of `sec` seconds when available.
+(def- exec-tmo ((sec str) (args (list str))) -> (tuple i64 str str) (!fs-ro !exec)
+  (let ((cmd (if (sh/exec-p "/usr/bin/timeout")
+               (append (list "/usr/bin/timeout" sec) args)
+               args)))
+    (sh/exec-cmd cmd "")))
+
+;; First line of `ls` containing `key`, or "".
+(def- line-with ((ls (list str)) (key str)) -> str
+  (cond
+    ((null ls) "")
+    ((has-sub (car ls) key) (car ls))
+    (t (line-with (cdr ls) key))))
+
+;; First needle of `ns` absent from `out`, or "".
+(def- missing-needles ((out str) ns) -> str
+  (cond
+    ((null ns) "")
+    ((has-sub out (car ns)) (missing-needles out (cdr ns)))
+    (t (car ns))))
+
+;; `build-with` at one optimization flag.
+(def- build-bin ((dir str) (name str) (opt str) (src str)) -> str (!io !fs !exec)
+  (build-with dir name (list opt) src))
+
+;; Write program `src` to `dir`/`name`, build it with `flags` and return the binary or "".
+(def- build-with ((dir str) (name str) (flags (list str)) (src str)) -> str (!io !fs !exec)
+  (let* ((p (put-file dir name src))
+         (bin (cat p ".bin"))
+         (r (exec-tmo "600"
+              (cons "./build/alien"
+                    (append flags (list "--lib-dir" "lib" "--file" p "--bin" bin))))))
+    (if (fx= (at r 0) 0) bin (progn (print (s/trunc (at r 2) 400 "...")) ""))))
+
+;;; ---- Validated measurement ----
+
+;; A workload: argv `args` that must exit `rc` with every string of `needles` in its output.
+(def- work ((args (list str)) (rc i64) needles) -> (vec any)
+  (vec args rc needles))
+
+;; Why result `r` is not what workload `w` promises, or "".
+(def- run-bad ((r (tuple i64 str str)) (w (vec any))) -> str
+  (let ((miss (missing-needles (cat (at r 1) (at r 2)) (at w 2))))
+    (cond
+      ((not (equal (at r 0) (at w 1)))
+       (cat "exit " (str (at r 0)) ", want " (str (at w 1)) ": "
+            (s/trunc (cat (at r 1) (at r 2)) 200 "...")))
+      ((not (equal miss ""))
+       (cat "output lacks `" miss "`: " (s/trunc (cat (at r 1) (at r 2)) 200 "...")))
+      (t ""))))
+
+;; Result of running workload `w` once: 0/1 with a report line.
+(def- check-work ((lbl str) (w (vec any))) -> i64 (!io !fs-ro !exec)
+  (let ((bad (run-bad (exec-tmo "300" (at w 0)) w)))
+    (report (equal bad "") lbl bad)))
+
+;; Digits `txt` as an integer, or -1.
+(def- count-of ((txt str)) -> i64
+  (if (s/digits-p txt) (int txt) -1))
+
+;; `(error . cost)` of one validated run of `w` in retired user instructions.
+(def- insns-of ((perf str) (dir str) (w (vec any))) -> (pair str i64) (!fs !exec)
+  (let* ((out (jpath dir "perf.txt"))
+         (_w (write-file out ""))
+         (pa (list perf "stat" "-x," "-e" "instructions:u" "-o" out))
+         (bad (run-bad (exec-tmo "300" (append pa (at w 0))) w))
+         (ln (line-with (s/split-lines (read-file out)) "instructions"))
+         (n (if (equal ln "") -1 (count-of (car (s/split-char ln ","))))))
+    (cond
+      ((not (equal bad "")) (cons bad -1))
+      ((fx<= n 0) (cons "perf reported no instruction count" -1))
+      (t (cons "" n)))))
+
+;; `(error . cost)` of one validated run of `w` (a compiled binary run with `--gc-stats`) in
+;; allocated bytes.
+(def- alloc-of ((w (vec any))) -> (pair str i64) (!fs-ro !exec)
+  (let* ((r (exec-tmo "300" (at w 0)))
+         (bad (run-bad r w))
+         (key "ALLOC_BYTES=")
+         (i (string-find (at r 2) key 0))
+         (tl (if (fx< i 0) "" (sub (at r 2) (fx+ i (len key)) (len (at r 2)))))
+         (n (count-of (car (s/split-char tl " ")))))
+    (cond
+      ((not (equal bad "")) (cons bad -1))
+      ((fx<= n 0) (cons "no ALLOC_BYTES statistic" -1))
+      (t (cons "" n)))))
+
+;; `(error . cost)` of `k` validated runs of `w` in wall-clock milliseconds (the fastest).
+(def- ms-of ((w (vec any)) (k i64) (best i64)) -> (pair str i64) (!io !fs-ro !exec)
+  (if (fx<= k 0)
+    (cons "" best)
+    (let* ((t0 (sys-time-ns))
+           (r (exec-tmo "300" (at w 0)))
+           (ms (fx+ 1 (fx/ (fx- (sys-time-ns) t0) 1000000)))
+           (bad (run-bad r w)))
+      (if (equal bad "")
+        (ms-of w (fx- k 1) (if (or (fx< best 0) (fx< ms best)) ms best))
+        (cons bad -1)))))
+
+;; `(error . cost)` of `w` in `unit`.
+(def- cost-of ((env (vec any)) (unit str) (w (vec any))) -> (pair str i64) (!io !fs !exec)
+  (cond
+    ((equal unit "insns") (insns-of (at env 1) (at env 0) w))
+    ((equal unit "bytes") (alloc-of w))
+    (t (ms-of w 3 -1))))
+
+;; `(error . costs)` of the workloads `ws`, all in `unit`; the first bad sample stops the run.
+(def- costs-of ((env (vec any)) (unit str) ws acc) -> (pair str any) (!io !fs !exec)
+  (if (null ws)
+    (cons "" (reverse acc))
+    (let ((c (cost-of env unit (car ws))))
+      (if (equal (car c) "")
+        (costs-of env unit (cdr ws) (cons (cdr c) acc))
+        (cons (car c) nil)))))
+
+;; Linear verdict on costs of a zero-size run `z`, size N `a` and size 4N `b`: both exceed `z`
+;; and the net growth is at most `lim`/10.
+(def- linear-p ((z i64) (a i64) (b i64) (lim i64)) -> bool
+  (let ((da (fx- a z)) (db (fx- b z)))
+    (and (fx> da 0) (fx> db 0) (fx<= (fx* db 10) (fx* da lim)))))
+
+;; Check that workload `bg` (4x the size of `sm`) costs at most `lim`/10 times as much, net of
+;; the zero-size workload `b0` (or nil). Units never mix: `bytes` checks count bytes, all
+;; others use the run's unit. Wall-clock doubles the bound and reads a small run as at least 20
+;; ms.
+(def- scale-check ((env (vec any)) (lbl str) (bytes bool) b0 sm bg (lim i64)) -> i64
+  (!io !fs !exec)
+  (let* ((unit (if bytes "bytes" (str (at env 2))))
+         (r (costs-of env unit (if (null b0) (list sm bg) (list b0 sm bg)) nil))
+         (cs (cond
+               ((not (equal (car r) "")) (list 0 0 0))
+               ((null b0) (cons 0 (cdr r)))
+               (t (cdr r))))
+         (z (nth 0 cs))
+         (b (nth 2 cs))
+         (ms (equal unit "ms"))
+         (a (if (and ms (fx< (fx- (nth 1 cs) z) 20)) (fx+ z 20) (nth 1 cs)))
+         (bound (if ms (fx* 2 lim) lim))
+         (note (cat "base=" (str z) " N=" (str a) " 4N=" (str b) " " unit ", bound "
+                    (str bound) "/10")))
+    (if (equal (car r) "")
+      (report (linear-p z a b bound) (cat lbl " scales linearly (" note ")") "superlinear")
+      (report nil (cat lbl " scales linearly") (cat "bad sample: " (car r))))))
+
+;; Cost unit of the run: `insns` when `perf` counts a trivial child, else `ms`.
+(def- pick-unit ((perf str) (dir str)) -> str (!fs !exec)
+  (if (equal perf "")
+    "ms"
+    (let ((c (insns-of perf dir (work (list "/bin/echo" "probe") 0 (list "probe")))))
+      (if (equal (car c) "") "insns" "ms"))))
+
+;;; ---- Arguments ----
+
+;; Every section name, in run order.
+(def- section-names () -> (list str)
+  (list "harness" "render" "eval" "lean" "verify" "extract" "runner"
+        "counts"))
+
+;; `(error . sections)` selected by `args` (none selected runs all). The runner appends a
+;; scratch directory to every job, so a directory and `--tmp <dir>` select nothing.
+(def- parse-args ((args (list str)) acc) -> (pair str any) !fs-ro
+  (cond
+    ((null args) (cons "" (reverse acc)))
+    ((not (null (member (car args) (section-names))))
+     (parse-args (cdr args) (cons (car args) acc)))
+    ((equal (car args) "--tmp")
+     (if (and (pairp (cdr args)) (sh/dir-p (cadr args)))
+       (parse-args (cddr args) acc)
+       (cons "--tmp needs a directory" nil)))
+    ((sh/dir-p (car args)) (parse-args (cdr args) acc))
+    (t (cons (cat "unknown section: " (car args)) nil))))
+
+;;; ---- Section: harness ----
+
+;; The measuring code rejects what it must: failing children, missing output, superlinear or
+;; empty costs, unknown sections and runs without checks.
+(def- check-harness ((env (vec any))) (!io !fs !exec)
+  (let* ((unit (str (at env 2)))
+         (echo (list "/bin/echo" "hi"))
+         (sh-exit (lambda (c) (list "/bin/sh" "-c" (cat "echo out; exit " c))))
+         (good (work (funcall sh-exit "3") 3 (list "out")))
+         (c1 (costs-of env unit (list good good) nil))
+         (c2 (costs-of env unit (list good (work (funcall sh-exit "1") 0 (list "out"))) nil))
+         (c3 (costs-of env unit (list (work echo 0 (list "bye"))) nil))
+         (c4 (costs-of env "bytes" (list (work echo 0 (list "hi"))) nil))
+         (c5 (costs-of env "ms" (list (work echo 1 (list "hi"))) nil))
+         (dir (str (at env 0)))
+         (self (list "./build/alien-run" "--lib-dir" "lib"
+                     "tests/tooling/tools_bigo_scaling_test.aln")))
+    (list
+      (report (and (equal (car c1) "") (fx= (length (cdr c1)) 2) (fx> (car (cdr c1)) 0))
+        "harness measures a child with its expected exit code" (car c1))
+      (report (has-sub (car c2) "exit 1, want 0") "harness rejects a failing child" (car c2))
+      (report (has-sub (car c3) "output lacks `bye`") "harness rejects wrong output" (car c3))
+      (report (equal (car c4) "no ALLOC_BYTES statistic") "harness needs a real statistic"
+        (car c4))
+      (report (has-sub (car c5) "exit 0, want 1") "harness validates wall-clock runs" (car c5))
+      (report (and (linear-p 10 110 510 50) (not (linear-p 10 110 511 50))
+                   (not (linear-p 10 10 20 50)) (not (linear-p 10 20 10 50))
+                   (not (linear-p 0 0 0 50)))
+        "harness linear verdict bounds" "wrong verdict")
+      (report (and (fx= (run-status nil) 1) (fx= (run-status (list 0 0)) 0)
+                   (fx= (run-status (list 0 1 0)) 1))
+        "harness fails a run without checks" "wrong status")
+      (report (and (equal (parse-args nil nil) (cons "" nil))
+                   (equal (parse-args (list dir) nil) (cons "" nil))
+                   (equal (parse-args (list "--tmp" dir "lean") nil) (cons "" (list "lean")))
+                   (equal (parse-args (list "eval" dir "render") nil)
+                          (cons "" (list "eval" "render")))
+                   (equal (parse-args (list "lean" "bogus") nil)
+                          (cons "unknown section: bogus" nil))
+                   (equal (parse-args (list "--tmp") nil) (cons "--tmp needs a directory" nil))
+                   (equal (parse-args (list (jpath dir "none")) nil)
+                          (cons (cat "unknown section: " (jpath dir "none")) nil)))
+        "harness argument handling" "wrong selection")
+      (check-work "harness exits 2 on an unknown section"
+        (work (append self (list "bogus")) 2 (list "[FAIL] unknown section: bogus"))))))
+
+;;; ---- Section: render ----
+
+;; Render argv for `lang` on `file`.
+(def- render-argv ((lang str) (file str)) -> (list str)
+  (list "./build/alien-render" "--lang" lang file))
+
+;; A quasiquoted dotted list of `n` integers, a splice and a fixnum tail.
+(def- qq-src ((n i64)) -> str
+  (cat "(def q ((x i64)) `(" (tab-str (lambda (i) (str i)) n " ") " ,x . 5))\n"
+       "(def main () -> i64 0)\n"))
+
+;; Exact render output pins for every per-language fold rewrite.
+(def- check-render-pins ((dir str)) (!io !fs !exec)
+  (let* ((p (jpath dir "pins.aln"))
+         (_ (write-file p (cat "(def q ((x i64)) `(1 2 ,x . 5))\n"
+                               "(def d ((a i64) (b i64) (c i64)) (/ a b c))\n"
+                               "(def e ((a i64) (b i64) (c i64)) (+ a b c))\n"
+                               "(def main () -> i64 0)\n")))
+         (want (list (list "py" "return cons(1, cons(2, cons(x, 5)))"
+                           "return al_div(al_div(a, b), c)")
+                     (list "kotlin" "return Pair(1L, Pair(2L, Pair(x, 5L)))")
+                     (list "go" "alQuasiquote(alCons(1, alCons(2, alCons(alUnquote(x), 5))))"
+                           "return alDiv(alDiv(a, b), c)")
+                     (list "cpp" (cat "al_quasiquote(al_cons(int64_t{1}, al_cons(int64_t{2}, "
+                                      "al_cons(al_unquote(x), int64_t{5}))))")
+                           "return al_div(al_div(a, b), c);")
+                     (list "swift" "return (1, (2, (x, 5)))")
+                     (list "erl" "[1, 2, X | 5]." "al_div(al_div(A, B), C)."
+                           "((A + B) + C)."))))
+    (render-pins-loop p want nil)))
+
+;; Check each `(lang needle ...)` row of `rows` against the rendering of `p`.
+(def- render-pins-loop ((p str) rows acc) (!io !fs !exec)
+  (if (null rows)
+    (reverse acc)
+    (let ((row (car rows)))
+      (render-pins-loop p (cdr rows)
+        (cons (check-work (cat "render " (car row) " fold shapes")
+                (work (render-argv (car row) p) 0 (cdr row)))
+              acc)))))
+
+;; Innermost `cons` of the dotted quasiquote of `n` elements in each fold-cons language.
+(def- qq-tails ((n i64))
+  (let ((k (str (fx- n 1))))
+    (list (cons "py" (cat "cons(" k ", cons(x, 5))"))
+          (cons "kotlin" (cat "Pair(" k "L, Pair(x, 5L))"))
+          (cons "go" (cat "alCons(" k ", alCons(alUnquote(x), 5))"))
+          (cons "cpp" (cat "al_cons(int64_t{" k "}, al_cons(al_unquote(x), int64_t{5}))"))
+          (cons "swift" (cat "(" k ", (x, 5))")))))
+
+;; Dotted quasiquote folds of 8,000 vs 32,000 elements in every fold-cons language.
+(def- check-render-folds ((env (vec any)) (p1 str) (p4 str) ts1 ts4 acc) (!io !fs !exec)
+  (if (null ts1)
+    (reverse acc)
+    (let ((lang (str (car (car ts1)))))
+      (check-render-folds env p1 p4 (cdr ts1) (cdr ts4)
+        (cons (scale-check env (cat "render " lang " dotted quasiquote fold") nil nil
+                (work (render-argv lang p1) 0 (list (cdr (car ts1))))
+                (work (render-argv lang p4) 0 (list (cdr (car ts4)))) 60)
+              acc)))))
+
+;; `n` definitions followed by `n` inline modules that call none of them.
+(def- mods-src ((n i64)) -> str
+  (cat (tab-str (lambda (i) (cat "(def o" (str i) " () -> i64 " (str i) ")")) n "\n") "\n"
+       (tab-str (lambda (i) (cat "(module m" (str i) " (def b () -> i64 " (str i) "))")) n
+         "\n")
+       "\n"))
+
+;; One function with `n` type parameters that share one trait bound.
+(def- traits-src ((n i64)) -> str
+  (cat "(trait (Show A) (def show ((x A)) -> str))\n"
+       "(impl (Show i64) (def show ((x i64)) -> str (str x)))\n"
+       "(def (f " (tab-str (lambda (i) (cat "(A" (str i) " Show)")) n " ") ") ("
+       (tab-str (lambda (i) (cat "(x" (str i) " A" (str i) ")")) n " ")
+       ") -> str (show x0))\n"))
+
+;; Workload rendering `src` of size `n` to `lang` with `needle` in its output.
+(def- render-work ((dir str) (tag str) (lang str) (src str) (needle str)) -> (vec any) !fs
+  (work (render-argv lang (put-file dir (cat tag ".aln") src)) 0 (list needle)))
+
+;; Whole-program renders: the C++ module scan reads the outer definition count per inline
+;; module, and Rust indexes every type parameter under its trait.
+(def- check-render-programs ((env (vec any))) (!io !fs !exec)
+  (let ((d (str (at env 0))))
+    (list
+      (scale-check env "render cpp inline module scan" nil nil
+        (render-work d "mods1" "cpp" (mods-src 1000) "int64_t o999() {")
+        (render-work d "mods4" "cpp" (mods-src 4000) "int64_t o3999() {") 60)
+      (scale-check env "render rust shared trait bounds" nil nil
+        (render-work d "tr1" "rust" (traits-src 500) "A499: Show + Clone>(x0: A0,")
+        (render-work d "tr4" "rust" (traits-src 2000) "A1999: Show + Clone>(x0: A0,") 55))))
+
+;; Copy the assembled tool source `all` with its CLI entry renamed, append `extra` definitions,
+;; build it at -O0 (no --gc-stats in the tools' own CLIs) and return the binary path or "".
+(def- tool-harness ((dir str) (all str) (tag str) (extra str)) -> str (!io !fs !exec)
+  (let* ((txt (read-file all))
+         (key "\n(def xa-cli-main (")
+         (i (string-find txt key 0)))
+    (if (fx< i 0)
+      ""
+      (build-bin dir (cat tag ".aln") "-O0"
+        (cat (sub txt 0 i) "\n(def bigo-tool-cli-main (" (sub txt (fx+ i (len key)) (len txt))
+             "\n" extra "\n(def main () -> i64 0)\n")))))
+
+;; Workload calling `fn` of harness `bin` on `n`, printing `want`.
+(def- fold-work ((bin str) (fn str) (n i64) (want i64)) -> (vec any)
+  (work (list bin "--gc-stats" "--call" fn "--args" (cat "(" (str n) ")")) 0
+        (list (cat (str want) "\n"))))
+
+;; Allocation checks of fold functions: each row is `(fn . bytes added per item)`, folding
+;; one-byte items onto a one-byte start at 5,000 vs 20,000 items.
+(def- check-folds ((env (vec any)) (tool str) (bin str) rows acc) (!io !fs !exec)
+  (cond
+    ((equal bin "") (list (report nil (cat tool " fold harness builds") "compile failed")))
+    ((null rows) (reverse acc))
+    (t
+     (let* ((fn (str (car (car rows))))
+            (k (cdr (car rows))))
+       (check-folds env tool bin (cdr rows)
+         (cons (scale-check env (cat tool " " fn) t nil
+                 (fold-work bin fn 5000 (fx+ 1 (fx* k 5000)))
+                 (fold-work bin fn 20000 (fx+ 1 (fx* k 20000))) 100)
+               acc))))))
+
+;; List builder shared by the generated fold harnesses.
+(def- rep-src () -> str
+  (cat "(def- bigo-rep (s (n i64) acc) (if (fx<= n 0) acc\n"
+       "  (bigo-rep s (fx- n 1) (cons s acc))))\n"))
+
+;; N-ary helper and Erlang infix folds, called directly.
+(def- check-render-fold-bytes ((env (vec any))) (!io !fs !exec)
+  (check-folds env "render"
+    (tool-harness (str (at env 0)) "build/xa_render_all.aln" "render_h"
+      (cat (rep-src)
+           "(def helper-fold ((n i64)) -> i64\n"
+           "  (len (xar-render-helper-fold \"al_div\" (bigo-rep \"b\" n nil) \"a\")))\n"
+           "(def erl-fold-bin ((n i64)) -> i64\n"
+           "  (len (xar-erl-fold-bin \"+\" (bigo-rep \"b\" n nil) \"a\")))\n"))
+    (list (cons "helper-fold" 11) (cons "erl-fold-bin" 6)) nil))
+
+;; Every render check.
+(def- check-render ((env (vec any))) (!io !fs !exec)
+  (let* ((d (str (at env 0)))
+         (p1 (put-file d "qq_small.aln" (qq-src 8000)))
+         (p4 (put-file d "qq_big.aln" (qq-src 32000))))
+    (append (check-render-pins d)
+      (append (check-render-folds env p1 p4 (qq-tails 8000) (qq-tails 32000) nil)
+        (append (check-render-programs env) (check-render-fold-bytes env))))))
+
+;;; ---- Section: eval ----
+
+;; Predicates and refined aliases of the eval workloads.
+(def- eval-prelude () -> str
+  (cat "(def pos-p ((n i64)) -> bool (> n 0)) (type Pos (i64 q (pos-p q)))\n"
+       "(def even-p ((n i64)) -> bool (fx= (fxmod n 2) 0)) (type Even (i64 p (even-p p)))\n"))
+
+;; Wide inline record annotation of `n` refined fields (plus a shadowing param if `shadow`).
+(def- wide-rec-src ((n i64) (shadow bool)) -> str
+  (cat (eval-prelude)
+       "(def f ((r (record " (tab-str (lambda (i) (cat "(:k" (str i) " Even)")) n " ") "))"
+       (if shadow " (even-p i64)" "") ") -> i64 1)\n1\n"))
+
+;; `n` nested pairs of refined aliases, nested on the right or on the left.
+(def- pair-type ((n i64) (right bool)) -> str
+  (let ((alt (lambda (i) (if (fx= (fxmod i 2) 0) "Even" "Pos"))))
+    (if right
+      (cat (tab-str (lambda (i) (cat "(pair " (funcall alt i) " ")) n "") "Pos"
+           (tab-str (lambda (i) ")") n ""))
+      (cat (tab-str (lambda (i) "(pair ") n "") "Pos"
+           (tab-str (lambda (i) (cat " " (funcall alt i) ")")) n "")))))
+
+;; A parameter of that nested pair type next to a param named `other`.
+(def- pair-src ((n i64) (right bool) (other str)) -> str
+  (cat (eval-prelude) "(def f ((r " (pair-type n right) ") (" other " i64)) -> i64 1)\n1\n"))
+
+;; Workload evaluating `src`: the shadowing error, or the value 1.
+(def- eval-work ((dir str) (tag str) (src str) (bad bool)) -> (vec any) !fs
+  (work (list "./build/alien-eval" "--eval-file" (put-file dir (cat tag ".aln") src))
+        (if bad 1 0) (list (if bad "calls even-p, which a local binding" "1\n"))))
+
+;; alien-eval hygiene scan: exact verdicts, then wide records and nested pairs at N vs 4N.
+(def- check-eval ((env (vec any))) (!io !fs !exec)
+  (let ((d (str (at env 0))))
+    (list
+      (check-work "eval record without shadowing evaluates"
+        (eval-work d "rec_ok" (wide-rec-src 3 nil) nil))
+      (check-work "eval nested pairs without shadowing evaluate"
+        (eval-work d "pair_ok" (pair-src 9 t "zz") nil))
+      (scale-check env "eval refined-record hygiene scan" nil nil
+        (eval-work d "rec1" (wide-rec-src 16000 t) t)
+        (eval-work d "rec4" (wide-rec-src 64000 t) t) 60)
+      (scale-check env "eval right-nested pair hygiene scan" nil nil
+        (eval-work d "right1" (pair-src 2000 t "even-p") t)
+        (eval-work d "right4" (pair-src 8000 t "even-p") t) 45)
+      (scale-check env "eval left-nested pair hygiene scan" nil nil
+        (eval-work d "left1" (pair-src 2000 nil "even-p") t)
+        (eval-work d "left4" (pair-src 8000 nil "even-p") t) 45))))
+
+;;; ---- Section: lean ----
+
+;; Workload extracting `src` with exit code `rc` and `needle` in the output.
+(def- lean-work ((dir str) (tag str) (src str) (rc i64) (needle str)) -> (vec any) !fs
+  (work (list "./build/alien-lean" "--file" (put-file dir (cat tag ".aln") src)) rc
+        (list needle)))
+
+;; A `(map 0 0 1 1 ...)` literal of `n` pairs.
+(def- map-src ((n i64)) -> str
+  (cat "(def m ((x i64)) (map " (tab-str (lambda (i) (cat (str i) " " (str i))) n " ") "))\n"))
+
+;; Final pair of the extracted `map-src`.
+(def- map-want ((n i64)) -> str
+  (let ((k (str (fx- n 1)))) (cat " (AVal.int " k ") (AVal.int " k "))")))
+
+;; `n` pure functions with a statically known vector return length.
+(def- vecs-src ((n i64)) -> str
+  (tab-str
+    (lambda (i) (cat "(def v" (str i) " ((x i64)) -> (i64-vec 4) (i64-vec-make 4 0))"))
+    n "\n"))
+
+;; Workload extracting a read at `i` of the 4-element vector `f` returns; `mid` holds extra
+;; defs.
+(def- vec-use-work ((dir str) (mid str) (f str) (i i64) (rc i64)) -> (vec any) !fs
+  (lean-work dir "vuse"
+    (cat "(def mk ((x i64)) -> (i64-vec 4) (i64-vec-make 4 0))\n" mid
+         "(def use ((x i64)) -> i64 (i64-vec-ref (" f " x) " (str i) "))\n")
+    rc (if (fx= rc 0) (cat "aI64VecRefTyped (" f "_typed ") "unsafe i64-vec-ref in use")))
+
+;; A chain of `n` two-value producers, each tail-calling the one before. The last use is a
+;; `bind` (all get boxed) or, if `bad`, a scalar use that unboxes the chain one by one.
+(def- mv-src ((n i64) (bad bool)) -> str
+  (let ((hd (lambda (i) (cat "(def- p" (str i) " ((x i64)) -> (values i64 i64) ")))
+        (top (cat "(p" (str (fx- n 1)) " x)")))
+    (cat (funcall hd 0) "(values x (fx+ x 1)))\n"
+         (tab-str (lambda (i) (cat (funcall hd (fx+ i 1)) "(p" (str i) " x))")) (fx- n 1) "\n")
+         "\n(def s ((x i64)) -> i64 "
+         (if bad top (cat "(bind ((a i64) (b i64)) " top " (fx+ a b))")) ")\n")))
+
+;; alien-lean extraction at N vs 4N, plus the bytes of its fold builders.
+(def- check-lean ((env (vec any))) (!io !fs !exec)
+  (let* ((d (str (at env 0)))
+         (mv-err "in defun p0: (values ...) with 2 value(s)")
+         (bin (tool-harness d "build/xa_lean_all.aln" "lean_h"
+                (cat (rep-src)
+                     "(def fold-infix ((n i64)) -> i64\n"
+                     "  (len (xal-fold-infix \"+\" (bigo-rep \"b\" n nil) \"a\")))\n"
+                     "(def emit-map-lit ((n i64)) -> i64\n"
+                     "  (len (xal-emit-map-lit (bigo-rep \"k\" (fx* 2 n) nil) \"a\")))\n"
+                     "(def utd-arith-fold ((n i64)) -> i64\n"
+                     "  (len (xal-utd-arith-fold \"+\" (bigo-rep \"b\" n nil) \"a\")))\n"
+                     "(def wrap-binds ((n i64)) -> i64\n"
+                     "  (len (xal-aval-wrap-binds-rev\n"
+                     "    (bigo-rep (cons \"v\" \"1\") n nil) \"b\")))\n"
+                     "(def- syms ((i i64) acc) (if (fx<= i 0) acc\n"
+                     "  (syms (fx- i 1) (cons (sym (cat \"s\" (str i))) acc))))\n"
+                     "(def- fill (ks m) (if (null ks) m\n"
+                     "  (fill (cdr ks) (put m (car ks) 'n))))\n"
+                     "(def clear-syms ((n i64)) -> i64 (let ((ks (syms n nil)))\n"
+                     "  (fx+ 1 (map-len (get (xal-vt-clear-syms\n"
+                     "    (put (put (map) 13 (fill ks (map))) 5 (bigo-rep '(q . r) n nil))\n"
+                     "    ks) 13)))))\n"))))
+    (append
+      (list
+        (check-work "lean propagates a callee's vector length" (vec-use-work d "" "mk" 3 0))
+        (check-work "lean propagates a vector length twice"
+          (vec-use-work d "(def mk2 ((x i64)) -> (i64-vec 4) (mk x))\n" "mk2" 3 0))
+        (check-work "lean rejects an index past the vector length"
+          (vec-use-work d "" "mk" 4 1))
+        (scale-check env "lean map literal" nil nil
+          (lean-work d "map1" (map-src 2000) 0 (map-want 2000))
+          (lean-work d "map4" (map-src 8000) 0 (map-want 8000)) 50)
+        (scale-check env "lean verified vector returns" nil nil
+          (lean-work d "vec1" (vecs-src 250) 0 "def v249 ")
+          (lean-work d "vec4" (vecs-src 1000) 0 "def v999 ") 50)
+        (scale-check env "lean product boxing chain" nil nil
+          (lean-work d "mv1" (mv-src 100 nil) 0 "def p99 ")
+          (lean-work d "mv4" (mv-src 400 nil) 0 "def p399 ") 50)
+        (scale-check env "lean product unboxing chain" nil nil
+          (lean-work d "mvb1" (mv-src 100 t) 1 mv-err)
+          (lean-work d "mvb4" (mv-src 400 t) 1 mv-err) 50))
+      (append
+        (check-folds env "lean" bin
+          (list (cons "fold-infix" 6) (cons "emit-map-lit" 14) (cons "utd-arith-fold" 16)
+                (cons "wrap-binds" 14))
+          nil)
+        (if (equal bin "")
+          nil
+          (list (scale-check env "lean clear-syms" nil nil (fold-work bin "clear-syms" 200 1)
+                  (fold-work bin "clear-syms" 800 1) 55)))))))
+
+;;; ---- Section: verify ----
+
+;; Workload verifying an entry that calls the head of an imported module's chain of `n` calls;
+;; the last function carries a contract if `obl`.
+(def- chain-work ((dir str) (n i64) (obl bool)) -> (vec any) !fs
+  (let* ((lib (jpath dir (cat (if obl "obl" "plain") (str n))))
+         (_d (sh/mkdir-p lib))
+         (_m (put-file lib "chainlib.aln"
+               (cat "(module chainlib (export g0)\n"
+                    (tab-str (lambda (i) (cat "(def g" (str i) " ((x i64)) -> i64 (g"
+                                              (str (fx+ i 1)) " x))")) n "\n")
+                    "\n(def g" (str n) " ((x i64)) -> i64"
+                    (if obl " (ensures (= result x))" "") " x))\n")))
+         (e (put-file lib "entry.aln"
+              (cat "(import chainlib)\n"
+                   "(def main ((x i64)) -> i64 (requires (> x 0)) (chainlib/g0 x))\n"))))
+    (work (list "./build/alien" "--verify-native" "--lib-dir" lib "--file" e) 0
+          (list "[VERIFIED-NATIVE]"))))
+
+;; Rows `(label entry-body extra-entry-forms exit-code needle)`. The bodies that add to `x`
+;; cannot be proven to fit, so an error names a function that was kept, and `vcs=` counts what
+;; was.
+(def- prune-rows ()
+  (let ((app (lambda (c b) (cat "(module app (export c) (def c ((x i64)) -> i64 " c "x)\n"
+                                " (def a ((x i64)) -> i64 (c x))\n"
+                                " (def b ((x i64)) -> i64 (+ " b " 1)))"))))
+    (list
+      (list "drops unreferenced defs" "x" "" 0 "vcs=2,")
+      (list "keeps a referenced export" "(libb/h x)" "" 0 "vcs=6,")
+      (list "keeps every def of a mentioned name" "(liba/g0 x)" "" 1 "in libb__twin ")
+      (list "keeps an export the entry calls" "(liba/dead x)" "" 1 "in liba__dead ")
+      (list "scans quoted vectors" "(if (null '#(deep)) 1 2)" "" 1 "in liba__deep ")
+      (list "keeps transitive users of a contract" "x"
+        (funcall app "(ensures (= result x)) " "(a x)") 1 "in app__b ")
+      (list "drops users of a contract-free def" "x" (funcall app "" "(a x)") 0 "vcs=2,")
+      (list "drops non-users of a contract" "x" (funcall app "(ensures (= result x)) " "x") 0
+        "vcs=9,"))))
+
+;; What the pruner keeps on a two-library program, for each of `rows`.
+(def- check-prune ((lib str) rows acc) (!io !fs !exec)
+  (if (null rows)
+    (reverse acc)
+    (let* ((r (car rows))
+           (e (put-file lib "entry.aln"
+                (cat "(import liba)\n(import libb)\n"
+                     "(def main ((x i64)) -> i64 (requires (> x 0)) "
+                     (str (nth 1 r)) ")\n" (str (nth 2 r)) "\n"))))
+      (check-prune lib (cdr rows)
+        (cons (check-work (cat "verify prune " (nth 0 r))
+                (work (list "./build/alien" "--verify-native" "--lib-dir" lib "--file" e)
+                  (int (str (nth 3 r))) (list (nth 4 r))))
+              acc)))))
+
+;; Directory with the two library modules of `prune-rows`.
+(def- prune-lib ((dir str)) -> str !fs
+  (let* ((lib (jpath dir "prune"))
+         (_d (sh/mkdir-p lib))
+         (_a (put-file lib "liba.aln"
+               (cat "(module liba (export g0 dead)\n(def g0 ((x i64)) -> i64 (twin x))\n"
+                    "(def twin ((x i64)) -> i64 x)\n(def dead ((x i64)) -> i64 (deep x))\n"
+                    "(def deep ((x i64)) -> i64 (+ x 3)))\n")))
+         (_b (put-file lib "libb.aln"
+               (cat "(module libb (export h)\n(def h ((x i64)) -> i64 x)\n"
+                    "(def twin ((x i64)) -> i64 (onlyb x))\n"
+                    "(def onlyb ((x i64)) -> i64 (+ x 5)))\n"))))
+    lib))
+
+;; Library pruning before verification: reachability along a call chain and obligations flowing
+;; back up the same chain.
+(def- check-verify ((env (vec any))) (!io !fs !exec)
+  (let ((d (str (at env 0))))
+    (append (check-prune (prune-lib d) (prune-rows) nil)
+      (list
+        (check-work "verify prune drops a lone helper"
+          (work (list "./build/alien" "--verify-native" "--lib-dir" "lib" "--file"
+                      (put-file d "lone.aln"
+                        (cat "(module app (export c)\n"
+                             " (def c ((x i64)) -> i64 (ensures (= result x)) x)\n"
+                             " (def b ((x i64)) -> i64 (+ x 1)))\n"
+                             "(def main ((x i64)) -> i64 (requires (> x 0)) x)\n")))
+            0 (list "[VERIFIED-NATIVE]")))
+        (scale-check env "verify prune reachability chain" nil nil
+          (chain-work d 300 nil) (chain-work d 1200 nil) 50)
+        (scale-check env "verify prune obligation chain" nil nil
+          (chain-work d 300 t) (chain-work d 1200 t) 50)))))
+
+;;; ---- Section: extract ----
+
+;; Harness driving `ole-walk-module` of the copied extractor core on a generated leaf module.
+(def- ole-harness () -> str
+  (cat
+    "(import scripts.os_lean_extract_core :as ec)\n"
+    "(def- tab (f (i i64) (n i64) acc) (if (fx>= i n) (reverse acc)\n"
+    "  (tab f (fx+ i 1) n (cons (funcall f i) acc))))\n"
+    "(def- js (f (n i64) (sep str)) -> str (string-join (tab f 0 n nil) sep))\n"
+    "(def- leaf ((sig str) (body str)) -> str\n"
+    "  (cat \"(def id ((a i64)) -> i64 (return a))\"\n"
+    "       \"(def two ((a i64) (b i64)) -> i64 (return a))\"\n"
+    "       \"(def \" sig \" -> i64 \" body \")\"))\n"
+    "(def- src ((kind str) (n i64)) -> str\n"
+    "  (let ((bs (js (lambda (i) (cat \"(x\" (str i) \" i64 1)\")) n \" \"))\n"
+    "        (rp (lambda (x) (js (lambda (i) x) n \"\")))\n"
+    "        (ns (js (lambda (i) (cat \"(p\" (str i) \" i64)\")) n \" \"))\n"
+    "        (ss (js (lambda (i) (cat \"(s\" (str i) \" (slice u8 mut))\")) n \" \")))\n"
+    "    (cond\n"
+    "      ((equal kind \"let\")\n"
+    "       (cat \"(def lets ((a i64)) -> i64 (let* (\" bs \") (return x0)))\"))\n"
+    "      ((equal kind \"dup\")\n"
+    "       (cat \"(def lets ((a i64)) -> i64 (let* (\" bs \" (x0 i64 7)) (return x0)))\"))\n"
+    "      ((equal kind \"loop\")\n"
+    "       (cat \"(def loop ((a i64)) -> i64 (let* (\" bs \") (while (< x0 a) \"\n"
+    "            (js (lambda (i) (cat \"(set! x\" (str i) \" (+ x\" (str i) \" 1))\"))\n"
+    "              n \" \")\n"
+    "            \") (return x0)))\"))\n"
+    "      ((equal kind \"shadow\")\n"
+    "       (cat \"(def sh ((a i64)) -> i64 (let* ((x i64 1))\"\n"
+    "            \" (let* ((x i64 2)) (set! a x)) (return x)))\"))\n"
+    "      ((equal kind \"muts\")\n"
+    "       (cat \"(def g ((m (slice u8 mut))) -> i64 (return 1))\"\n"
+    "            \"(def f ((b (slice u8 mut))) -> i64 \" (funcall rp \"(call-leaf g b)\")\n"
+    "            \"(let (\" bs \") (return x0)))\"))\n"
+    "      ((equal kind \"par\")\n"
+    "       (cat \"(def par ((b (slice u8 mut)) (a i64)) -> i64 (let ((b i64 1)\"\n"
+    "            \" (y i64 (at b 0))) (put! b y a) (return y)))\"))\n"
+    "      ((equal kind \"chain\")\n"
+    "       (leaf \"caller ((a i64))\" (cat \"(return \"\n"
+    "         (funcall rp \"(call-leaf id \") \"a\" (funcall rp \")\") \")\")))\n"
+    "      ((equal kind \"pairs\")\n"
+    "       (leaf \"caller ((a i64))\" (cat \"(return \"\n"
+    "         (funcall rp \"(call-leaf two (call-leaf id a) \") \"a\"\n"
+    "         (funcall rp \")\") \")\")))\n"
+    "      ((equal kind \"wide\")\n"
+    "       (cat \"(def w (\" ns \") -> i64 (return p0))\"\n"
+    "         (leaf \"caller ((a i64))\" (cat \"(return (call-leaf w \"\n"
+    "           (funcall rp \"(call-leaf id a) \") \"))\"))))\n"
+    "      ((equal kind \"slices\")\n"
+    "       (cat \"(def w (\" ss \") -> i64 (return 1))\"\n"
+    "         (leaf (cat \"caller (\" ss \")\") (cat \"(return (call-leaf w \"\n"
+    "           (js (lambda (i) (cat \"s\" (str i))) n \" \") \"))\"))))\n"
+    "      ((equal kind \"alias\")\n"
+    "       (cat \"(def w (\" ss \" (y (slice u8))) -> i64 (return 1))\"\n"
+    "            \"(def c ((x (slice u8 mut)) (y (slice u8 mut)))\"\n"
+    "            \" -> i64 (return (call-leaf w y \" (funcall rp \"x \") \")))\"))\n"
+    "      ((equal kind \"dparam\")\n"
+    "       (cat \"(def w (\" ns \" (p1 i64)) -> i64 (return p0))\"))\n"
+    "      ((equal kind \"dfield\")\n"
+    "       (cat \"(struct-layout S \"\n"
+    "            (js (lambda (i) (cat \"(f\" (str i) \" u8)\")) n \" \")\n"
+    "            \" (f0 u8))\"))\n"
+    "      ((equal kind \"words\")\n"
+    "       (cat \"(struct-layout :packed S \"\n"
+    "            (js (lambda (i) (cat \"(f\" (str i) \" u64)\")) 8192 \" \")\n"
+    "            (if (fx> n 8192) \"(g u8))\" \")\")))\n"
+    "      ((equal kind \"struct\")\n"
+    "       (cat \"(struct-layout S \"\n"
+    "            (js (lambda (i) (cat \"(f\" (str i) \" u16)\")) n \" \")\n"
+    "            \")(def g ((b (slice u8))) -> i64 (return (field-get S f\"\n"
+    "            (str (fx- n 1)) \" b 0)))\"))\n"
+    "      ((equal kind \"nest\")\n"
+    "       (leaf \"caller ((a i64))\"\n"
+    "         \"(return (call-leaf two (call-leaf id (call-leaf id a)) a))\"))\n"
+    "      (t (leaf \"caller ((a i64))\"\n"
+    "           \"(return (call-leaf two (call-leaf id a) (call-leaf id (+ a 1))))\")))))\n"
+    "(def run ((kind str) (n i64)) -> i64 (!io !try) (text (src kind n)))\n"
+    "(def text ((m str)) -> i64 (!io !try)\n"
+    "  (let* ((forms (car (parse-lisp (cat \"(\" m \")\"))))\n"
+    "         (cfg (ec/ole-make-cfg \"probe\" t t nil))\n"
+    "         (r (xa-try (lambda ()\n"
+    "              (ec/ole-walk-module cfg forms (map) nil (map) nil nil)))))\n"
+    "    (if (eq (at r 0) 'ok)\n"
+    "      (progn (print (string-join (at (at r 1) 2) \"\\n\")) 0)\n"
+    "      (progn (print (cat \"ERR \" (format-sexp (at r 1)))) 1))))\n"
+    "(def main () -> i64 0)\n"))
+
+;; Workload running the compiled harness `bin` on module `kind` of size `n`.
+(def- ole-work ((bin str) (kind str) (n i64) (needle str)) -> (vec any)
+  (work (list bin "--call" "run" "--args" (cat "(\"" kind "\" " (str n) ")")) 0 (list needle)))
+
+;; Expected extractor text of the `(kind n)` pins.
+(def- ole-want ((kind str)) -> str
+  (cond
+    ((equal kind "shadow")
+     (cat "def sh (a : W) : Option (W) :=\n  let x_1 : W := (1 : W)\n"
+          "  let x_2 : W := (2 : W)\n  let _a_3 : W := x_2\n  some (x_1)\n"))
+    ((equal kind "par")
+     (cat "def par (b : Slice) (a : W) : Option (Prod W Slice) :=\n  let _b_1 : W := (1 : W)\n"
+          "  Option.bind (b.load (0 : W) 0 1) (fun ld_2 =>\n  let y_3 : W := ld_2\n"
+          "  Option.bind (b.store y_3 0 1 a) (fun b_4 =>\n  some (y_3, b_4)))\n"))
+    ((equal kind "nest")
+     (cat "  Option.bind (id a) (fun cl_1 =>\n  Option.bind (id cl_1) (fun cl_2 =>\n"
+          "  Option.bind (two cl_2 a) (fun cl_3 =>\n  some (cl_3))))\n"))
+    ((equal kind "let")
+     (cat "/-- Extracted from Typed Alien-S `(def lets ...)`. -/\n"
+          "def lets (a : W) : Option (W) :=\n"
+          "  let x0_1 : W := (1 : W)\n  let _x1_2 : W := (1 : W)\n  some (x0_1)\n"))
+    ((equal kind "loop")
+     (cat "def loop.loop_3 : Nat -> W -> W -> W -> Option (Flow (W) (Prod W W))\n"
+          "  | 0, _, _, _ => none\n"
+          "  | xfuel + 1, a, x0_1, x1_2 =>\n"
+          "  if (BitVec.slt x0_1 a) then\n"
+          "  let x0_4 : W := (x0_1 + (1 : W))\n"
+          "  let x1_5 : W := (x1_2 + (1 : W))\n"
+          "  loop.loop_3 xfuel a x0_4 x1_5\n"
+          "  else\n"
+          "  some (Flow.next (x0_1, x1_2))\n\n"
+          "/-- Extracted from Typed Alien-S `(def loop ...)`. -/\n"
+          "def loop (a : W) : Option (W) :=\n"
+          "  let x0_1 : W := (1 : W)\n  let x1_2 : W := (1 : W)\n"
+          "  Flow.done (loop.loop_3 loopFuel a x0_1 x1_2) (fun (x0_6, _x1_7) =>\n"
+          "  some (x0_6))\n"))
+    (t
+     (cat "/-- Extracted from Typed Alien-S `(def caller ...)`. -/\n"
+          "def caller (a : W) : Option (W) :=\n"
+          "  Option.bind (id a) (fun cl_1 =>\n"
+          "  Option.bind (id (a + (1 : W))) (fun cl_2 =>\n"
+          "  Option.bind (two cl_1 cl_2) (fun cl_3 =>\n"
+          "  some (cl_3))))\n"))))
+
+;; Copy the extractor core beside a generated harness, build it once and return its path or "".
+(def- ole-build ((dir0 str)) -> str (!io !fs !exec)
+  (let* ((dir (jpath dir0 "ole"))
+         (_d (sh/mkdir-p (jpath dir "scripts")))
+         (_c (write-file (jpath dir "scripts/os_lean_extract_core.aln")
+               (read-file "tools/scripts/os_lean_extract_core.aln"))))
+    (build-bin dir "h.aln" "-O2" (ole-harness))))
+
+;; Exact extractor text of each small module of `kinds`.
+(def- ole-pins ((bin str) kinds acc) (!io !fs !exec)
+  (if (null kinds)
+    (reverse acc)
+    (let ((k (str (car kinds))))
+      (ole-pins bin (cdr kinds)
+        (cons (check-work (cat "extract text of `" k "`") (ole-work bin k 2 (ole-want k)))
+              acc)))))
+
+;; Modules with their extracted text: `(label source text)`, straight-line code.
+(def- ole-ok-a ()
+  (list
+    (list "byte struct"
+      (cat "(struct-layout S (a u8) (b u8) (c u8)) (def f ((b (slice u8))) -> i64 (return "
+           "(field-get S c b 0)))")
+      (cat "def sizeof_s : Nat := 3\n\n/-- Field table of `s` as (name, offset, width). -/\n"
+           "def layout_s : List (Prod String (Prod Nat Nat)) :=\n  [(\"a\", 0, 1), (\"b\", "
+           "1, 1), (\"c\", 2, 1)]\n\n/-- Extracted from Typed Alien-S `(def f ...)`. -/\n"
+           "def f (b : Slice) : Option (W) :=\n  Option.bind (b.load (0 : W) 2 1) (fun ld_1 "
+           "=>\n  some (ld_1))\n"))
+    (list "dashed names"
+      "(def f ((a-b i64)) -> i64 (let ((c-d i64 a-b)) (return (+ a-b c-d))))"
+      (cat "def f (a_b : W) : Option (W) :=\n  let c_d_1 : W := a_b\n"
+           "  some ((a_b + c_d_1))\n"))
+    (list "parallel let rebinding a name"
+      "(def f ((a i64)) -> i64 (let ((a i64 7) (y i64 a)) (return (+ a y))))"
+      (cat "def f (a : W) : Option (W) :=\n  let a_1 : W := (7 : W)\n"
+           "  let y_2 : W := a\n  some ((a_1 + y_2))\n"))
+    (list "nested loads"
+      (cat "(def f ((b (slice u8 mut)) (a i64)) -> i64 (put! b (at b 0) (at b (at b 1))) "
+           "(return (+ (at b 2) (popcnt (at b a)))))")
+      (cat "def f (b : Slice) (a : W) : Option (Prod W Slice) :=\n  Option.bind (b.load (0 "
+           ": W) 0 1) (fun ld_1 =>\n  Option.bind (b.load (1 : W) 0 1) (fun ld_2 =>\n  "
+           "Option.bind (b.load ld_2 0 1) (fun ld_3 =>\n  Option.bind (b.store ld_1 0 1 "
+           "ld_3) (fun b_4 =>\n  Option.bind (b_4.load (2 : W) 0 1) (fun ld_5 =>\n  "
+           "Option.bind (b_4.load a 0 1) (fun ld_6 =>\n  some ((ld_5 + (popcnt64 ld_6)), "
+           "b_4)))))))\n"))
+    (list "lazy if arms"
+      (cat "(def f ((b (slice u8)) (a i64)) -> i64 (return (if (= (at b 0) 1) (at b 1) (at "
+           "b 2))))")
+      (cat "def f (b : Slice) (a : W) : Option (W) :=\n  Option.bind (b.load (0 : W) 0 1) "
+           "(fun ld_1 =>\n  Option.bind (if (ld_1 == (1 : W)) then (Option.bind (b.load (1 "
+           ": W) 0 1) (fun ld_2 => some ld_2)) else (Option.bind (b.load (2 : W) 0 1) (fun "
+           "ld_3 => some ld_3))) (fun ifv_4 =>\n  some (ifv_4)))\n"))
+    (list "lazy and/or"
+      (cat "(def f ((b (slice u8)) (a i64)) -> i64 (return (if (and (= a 1) (= (at b 0) 1)) "
+           "(if (or (= a 2) (= (at b 1) 1)) 3 4) 5)))")
+      (cat "def f (b : Slice) (a : W) : Option (W) :=\n  Option.bind (if (a == (1 : W)) "
+           "then (Option.bind (b.load (0 : W) 0 1) (fun ld_1 => some (ld_1 == (1 : W)))) "
+           "else some false) (fun sc_2 =>\n  Option.bind (if sc_2 then (Option.bind (if (a "
+           "== (2 : W)) then some true else (Option.bind (b.load (1 : W) 0 1) (fun ld_3 => "
+           "some (ld_3 == (1 : W))))) (fun sc_4 => some (if sc_4 then (3 : W) else (4 : "
+           "W)))) else some (5 : W)) (fun ifv_5 =>\n  some (ifv_5)))\n"))
+    (list "mutable slices"
+      (cat "(def g ((m (slice u8 mut)) (n (slice u8))) -> i64 (return 1)) (def f ((a (slice "
+           "u8 mut)) (b (slice u8 mut))) -> i64 (call-leaf g a b) (return (call-leaf g b "
+           "a)))")
+      (cat "def f (a : Slice) (b : Slice) : Option (Prod W (Prod Slice Slice)) :=\n  "
+           "Option.bind (g a b) (fun (_cl_1, a_2) =>\n  Option.bind (g b a_2) (fun (cl_3, "
+           "b_4) =>\n  some (cl_3, a_2, b_4)))\n"))
+    (list "shared read-only slice"
+      (cat "(def g ((m (slice u8)) (n (slice u8))) -> i64 (return 1)) (def f ((a (slice u8 "
+           "mut))) -> i64 (return (call-leaf g a a)))")
+      (cat "def f (a : Slice) : Option (Prod W Slice) :=\n  Option.bind (g a a) (fun cl_1 "
+           "=>\n  some (cl_1, a))\n"))
+    (list "parallel let slices"
+      (cat "(def g ((m (slice u8 mut)) (i i64)) -> i64 (return i)) (def f ((a (slice u8 "
+           "mut)) (b (slice u8 mut))) -> i64 (let ((x i64 (call-leaf g a (at b 0))) (y i64 "
+           "(at a 0)) (z i64 (call-leaf g b 7))) (return (+ (at a x) (at b z)))))")
+      (cat "def f (a : Slice) (b : Slice) : Option (Prod W (Prod Slice Slice)) :=\n  "
+           "Option.bind (b.load (0 : W) 0 1) (fun ld_1 =>\n  Option.bind (g a ld_1) (fun "
+           "(cl_2, a_3) =>\n  let x_4 : W := cl_2\n  Option.bind (a_3.load (0 : W) 0 1) "
+           "(fun ld_5 =>\n  let _y_6 : W := ld_5\n  Option.bind (g b (7 : W)) (fun (cl_7, "
+           "b_8) =>\n  let z_9 : W := cl_7\n  Option.bind (a_3.load x_4 0 1) (fun ld_10 "
+           "=>\n  Option.bind (b_8.load z_9 0 1) (fun ld_11 =>\n  some ((ld_10 + ld_11), "
+           "a_3, b_8)))))))\n"))
+    (list "let hiding a slice"
+      (cat "(def g ((m (slice u8 mut)) (i i64)) -> i64 (return i)) (def f ((a (slice u8 "
+           "mut)) (b (slice u8 mut))) -> i64 (let ((b i64 (call-leaf g a 1)) (y i64 "
+           "(call-leaf g b 2))) (return (+ y (at b 0)))))")
+      (cat "def f (a : Slice) (b : Slice) : Option (Prod W (Prod Slice Slice)) :=\n  "
+           "Option.bind (g a (1 : W)) (fun (cl_1, a_2) =>\n  let _b_3 : W := cl_1\n  "
+           "Option.bind (g b (2 : W)) (fun (cl_4, b_5) =>\n  let y_6 : W := cl_4\n  "
+           "Option.bind (b_5.load (0 : W) 0 1) (fun ld_7 =>\n  some ((y_6 + ld_7), a_2, "
+           "b_5))))\n"))
+    (list "variable shift"
+      "(def f ((b (slice u8 mut)) (a i64)) -> i64 (return (shl (at b 0) (at b 1))))"
+      (cat "def f (b : Slice) (a : W) : Option (Prod W Slice) :=\n  Option.bind (b.load (0 "
+           ": W) 0 1) (fun ld_1 =>\n  Option.bind (b.load (1 : W) 0 1) (fun ld_2 =>\n  some "
+           "((ld_1 <<< (ld_2.toNat % 64)), b)))\n"))
+    (list "statement if and mmio"
+      (cat "(def f ((b (slice u8 mut)) (a i64)) -> i64 (if (= (at b 0) 1) (return 1)) "
+           "(return (mmio-load-u16 b a)))")
+      (cat "def f (b : Slice) (a : W) : Option (Prod W Slice) :=\n  Option.bind (b.load (0 "
+           ": W) 0 1) (fun ld_1 =>\n  if (ld_1 == (1 : W)) then\n  some ((1 : W), b)\n  "
+           "else\n  Option.bind (b.mmioLoad a 2) (fun mld_2 =>\n  some (mld_2, b)))\n"))))
+
+;; Modules with their extracted text: `(label source text)`, loops.
+(def- ole-ok-b ()
+  (list
+    (list "loop without exits"
+      "(def f () -> i64 (while (= 1 2) (break)) (return 1))"
+      (cat "def f.loop_1 : Nat -> Option (Flow (W) Unit)\n  | 0 => none\n  | _xfuel + 1 "
+           "=>\n  if ((1 : W) == (2 : W)) then\n  some (Flow.next ())\n  else\n  some "
+           "(Flow.next ())\n\n/-- Extracted from Typed Alien-S `(def f ...)`. -/\n"
+           "def f : Option (W) :=\n  Flow.done (f.loop_1 loopFuel ) (fun _ =>\n  some ((1 : "
+           "W)))\n"))
+    (list "name reused after its scope"
+      (cat "(def f ((a i64)) -> i64 (let* ((t i64 1)) (set! a t)) "
+           "(let* ((t i64 2)) (while (< t a) (set! t 3))) (return a))")
+      (cat "  | xfuel + 1, a_2, t_3 =>\n  if (BitVec.slt t_3 a_2) then\n"
+           "  let t_5 : W := (3 : W)\n  f.loop_4 xfuel a_2 t_5\n  else\n"
+           "  some (Flow.next t_3)\n"))
+    (list "scoped names"
+      (cat "(def f ((a i64)) -> i64 (let* ((x i64 a)) (set! a x)) (let* ((y i64 2) (a i64 "
+           "y)) (while (< y a) (set! y (+ y 1)))) (while (< a 9) (set! a (+ a 1))) (return "
+           "a))")
+      (cat "def f.loop_5 : Nat -> W -> W -> Option (Flow (W) W)\n  | 0, _, _ => none\n  | "
+           "xfuel + 1, a_4, y_3 =>\n  if (BitVec.slt y_3 a_4) then\n  let y_6 : W := (y_3 + "
+           "(1 : W))\n  f.loop_5 xfuel a_4 y_6\n  else\n  some (Flow.next y_3)\n\n"
+           "def f.loop_8 : Nat -> W -> Option (Flow (W) W)\n  | 0, _ => none\n  | xfuel + "
+           "1, a_2 =>\n  if (BitVec.slt a_2 (9 : W)) then\n  let a_9 : W := (a_2 + (1 : "
+           "W))\n  f.loop_8 xfuel a_9\n  else\n  some (Flow.next a_2)\n\n"
+           "/-- Extracted from Typed Alien-S `(def f ...)`. -/\n"
+           "def f (a : W) : Option (W) :=\n  let x_1 : W := a\n  let a_2 : W := x_1\n  let "
+           "y_3 : W := (2 : W)\n  let a_4 : W := y_3\n  Flow.done (f.loop_5 loopFuel a_4 "
+           "y_3) (fun _y_7 =>\n  Flow.done (f.loop_8 loopFuel a_2) (fun a_10 =>\n  some "
+           "(a_10)))\n"))
+    (list "dotted len"
+      (cat "(def f ((len i64) (b (slice u8)) (a i64)) -> i64 (while (< a (len b)) (return "
+           "a)) (return a))")
+      (cat "def f.loop_1 : Nat -> W -> Slice -> W -> Option (Flow (W) Unit)\n  | 0, _, _, _ "
+           "=> none\n  | _xfuel + 1, _len, b, a =>\n  if (BitVec.slt a b.len) then\n  some "
+           "(Flow.ret (a))\n  else\n  some (Flow.next ())\n\n"
+           "/-- Extracted from Typed Alien-S `(def f ...)`. -/\n"
+           "def f (len : W) (b : Slice) (a : W) : Option (W) :=\n  Flow.done (f.loop_1 "
+           "loopFuel len b a) (fun _ =>\n  some (a))\n"))
+    (list "nested loops"
+      (cat "(def f ((b (slice u8 mut)) (a i64)) -> i64 (while (< a 3) (while (< (at b a) 7) "
+           "(put! b a 9) (if (= a 4) (break)) (set! a (+ a 2))) (if (= a 5) (return 8))) "
+           "(return a))")
+      (cat "def f.loop_2 : Nat -> Slice -> W -> Option (Flow (Prod W Slice) (Prod Slice "
+           "W))\n  | 0, _, _ => none\n  | xfuel + 1, b, a =>\n  Option.bind (b.load a 0 1) "
+           "(fun ld_3 =>\n  if (BitVec.slt ld_3 (7 : W)) then\n  Option.bind (b.store a 0 1 "
+           "(9 : W)) (fun b_4 =>\n  if (a == (4 : W)) then\n  some (Flow.next (b_4, a))\n  "
+           "else\n  let a_5 : W := (a + (2 : W))\n  f.loop_2 xfuel b_4 a_5)\n  else\n  some "
+           "(Flow.next (b, a)))\n\ndef f.loop_1 : Nat -> Slice -> W -> Option (Flow (Prod W "
+           "Slice) (Prod Slice W))\n  | 0, _, _ => none\n  | xfuel + 1, b, a =>\n  if "
+           "(BitVec.slt a (3 : W)) then\n  Flow.nest (f.loop_2 loopFuel b a) (fun (b_6, "
+           "a_7) =>\n  if (a_7 == (5 : W)) then\n  some (Flow.ret ((8 : W), b_6))\n  "
+           "else\n  f.loop_1 xfuel b_6 a_7)\n  else\n  some (Flow.next (b, a))\n\n"
+           "/-- Extracted from Typed Alien-S `(def f ...)`. -/\n"
+           "def f (b : Slice) (a : W) : Option (Prod W Slice) :=\n  Flow.done (f.loop_1 "
+           "loopFuel b a) (fun (b_8, a_9) =>\n  some (a_9, b_8))\n"))))
+
+;; Rejected modules: `(label source error)`.
+(def- ole-bad ()
+  (list
+    (list "first of two aliased slices"
+      (cat "(def g ((m (slice u8 mut)) (n (slice u8 mut)) (o (slice u8 mut)) "
+           "(p (slice u8 mut))) -> i64 (return 1)) (def f ((a (slice u8 mut)) "
+           "(b (slice u8 mut))) -> i64 "
+           "(return (call-leaf g a a b b)))")
+      "ERR \"probe: slice a passed twice to one call-leaf with a mutable use\"")
+    (list "name out of scope"
+      "(def f ((a i64)) -> i64 (let* ((t i64 1)) (set! a t)) (return t))"
+      "ERR \"probe: unbound name t\"")
+    (list "unknown field"
+      (cat "(struct-layout S (a u8) (b u8) (c u8)) (def f ((b (slice u8))) -> i64 (return "
+           "(field-get S nope b 0)))")
+      "ERR \"probe: unknown field nope in s\"")
+    (list "conditional mutation"
+      (cat "(def g ((m (slice u8 mut))) -> i64 (return 1)) (def f ((m (slice u8 mut)) (a "
+           "i64)) -> i64 (return (if (= a 1) (call-leaf g m) 2)))")
+      (cat "ERR \"probe: a mutating call-leaf may not appear under a short-circuit or "
+           "conditional operand\""))
+    (list "index of an i64"
+      "(def f ((a i64)) -> i64 (return (at a 0)))"
+      "ERR \"probe: expected a slice, got i64 a\"")
+    (list "read-only store"
+      "(def f ((b (slice u8))) -> i64 (put! b 0 1) (return 0))"
+      "ERR \"probe: store to read-only slice b\"")
+    (list "slice as value"
+      "(def f ((b (slice u8))) -> i64 (return b))"
+      "ERR \"probe: slice used as a value: b\"")
+    (list "aliased write (second)"
+      (cat "(def g ((m (slice u8)) (n (slice u8 mut))) -> i64 (return 1)) (def f ((a (slice "
+           "u8 mut))) -> i64 (return (call-leaf g a a)))")
+      "ERR \"probe: slice a passed twice to one call-leaf with a mutable use\"")
+    (list "aliased write (first)"
+      (cat "(def g ((m (slice u8 mut)) (n (slice u8))) -> i64 (return 1)) (def f ((a (slice "
+           "u8 mut))) -> i64 (return (call-leaf g a a)))")
+      "ERR \"probe: slice a passed twice to one call-leaf with a mutable use\"")
+    (list "set! of a slice"
+      "(def f ((b (slice u8 mut))) -> i64 (set! b 1) (return 0))"
+      "ERR \"probe: set! of a slice b\"")
+    (list "bool initializer"
+      "(def f ((a i64)) -> i64 (let ((x i64 (= a 1))) (return x)))"
+      "ERR \"probe: initializer of x must be an i64 expression\"")))
+
+;; Extractor output of each `(label source text)` row.
+(def- ole-texts ((bin str) rows acc) (!io !fs !exec)
+  (if (null rows)
+    (reverse acc)
+    (let ((r (car rows)))
+      (ole-texts bin (cdr rows)
+        (cons (check-work (cat "extract " (nth 0 r))
+                (work (list bin "--call" "text" "--args" (cat "(\"" (nth 1 r) "\")")) 0
+                  (list (nth 2 r))))
+              acc)))))
+
+;; Error text of each rejected module: rows are `(kind . message)`.
+(def- ole-errs ((bin str) rows acc) (!io !fs !exec)
+  (if (null rows)
+    (reverse acc)
+    (let ((k (str (car (car rows)))))
+      (ole-errs bin (cdr rows)
+        (cons (check-work (cat "extract rejects `" k "`")
+                (ole-work bin k 3 (cat "ERR \"probe: " (cdr (car rows)) "\"")))
+              acc)))))
+
+;; Code generation at N vs 4N: rows are `(label kind small needle-of-n)`.
+(def- ole-scales ((env (vec any)) (bin str) rows acc) (!io !fs !exec)
+  (if (null rows)
+    (reverse acc)
+    (let* ((r (car rows))
+           (k (str (nth 1 r)))
+           (n (int (str (nth 2 r))))
+           (w (lambda (m) (ole-work bin k m (str (funcall (nth 3 r) m))))))
+      (ole-scales env bin (cdr rows)
+        (cons (scale-check env (cat "extract " (nth 0 r)) nil nil (funcall w n)
+                (funcall w (fx* 4 n)) 50)
+              acc)))))
+
+;; os_lean_extract_core: exact text of every small module, the duplicate error, then scaling of
+;; the successful paths and the duplicate-let scan.
+(def- check-extract ((env (vec any))) (!io !fs !exec)
+  (let ((bin (ole-build (str (at env 0))))
+        (cl (lambda (m) (cat "some (cl_" (str m) ")"))))
+    (if (equal bin "")
+      (list (report nil "os_lean_extract_core harness builds" "compile failed"))
+      (append
+        (append (ole-pins bin (list "let" "loop" "args" "shadow" "par" "nest") nil)
+          (append (ole-texts bin (append (ole-ok-a) (append (ole-ok-b) (ole-bad))) nil)
+            (list
+              (check-work "extract largest struct layout"
+                (ole-work bin "words" 8192 "def sizeof_s : Nat := 65536\n"))
+              (check-work "extract rejects a larger struct layout"
+                (ole-work bin "words" 8193
+                  "ERR \"probe: struct-layout exceeds 65536 bytes\"")))))
+        (append
+          (ole-errs bin
+            (list (cons "dup" "duplicate let binding x0")
+                  (cons "dparam" "duplicate parameter p1")
+                  (cons "dfield" "duplicate struct field f0")
+                  (cons "alias" "slice x passed twice to one call-leaf with a mutable use"))
+            nil)
+          (ole-scales env bin
+            (list
+              (list "wide struct layout" "struct" 1000
+                (lambda (m) (cat "(b.load (0 : W) " (str (fx* 2 (fx- m 1))) " 2)")))
+              (list "nested call-leaf chain" "chain" 400 cl)
+              (list "nested argument pairs" "pairs" 400 (lambda (m) (funcall cl (fx* 2 m))))
+              (list "wide call arguments" "wide" 400 (lambda (m) (funcall cl (fx+ m 1))))
+              (list "wide mutable slices" "slices" 400
+                (lambda (m)
+                  (cat ", s" (str (fx- m 1)) "_" (str (fx+ m 1)) ") =>\n  some (cl_1, s0_2")))
+              (list "slice updates before a let" "muts" 400
+                (lambda (m)
+                  (cat "let _x" (str (fx- m 1)) "_" (str (fx* 3 m)) " : W := (1 : W)")))
+              (list "successful let*" "let" 400
+                (lambda (m)
+                  (cat "let _x" (str (fx- m 1)) "_" (str m) " : W := (1 : W)\n  some (x0_1)")))
+              (list "assigned-name loop" "loop" 400
+                (lambda (m)
+                  (cat ", _x" (str (fx- m 1)) "_" (str (fx+ (fx* 3 m) 1))
+                       ") =>\n  some (x0_")))
+              (list "duplicate-let scan" "dup" 2000
+                (lambda (m) "ERR \"probe: duplicate let binding x0\"")))
+            nil))))))
+
+;;; ---- Section: runner ----
+
+;; Create `nd` tool shard dirs `tools/d<i>` with `nf` empty `xa_f<j>.aln` files under `root`.
+(def- make-shard-tree ((root str) (nd i64) (nf i64)) -> bool !fs
+  (progn (sh/mkdir-p (jpath root "tools")) (shard-dirs root 0 nd nf)))
+
+;; Create shard dirs i..nd-1.
+(def- shard-dirs ((root str) (i i64) (nd i64) (nf i64)) -> bool !fs
+  (if (fx>= i nd)
+    t
+    (let ((d (jpath root (cat "tools/d" (s/pad-left (str i) 5 "0")))))
+      (progn (sh/mkdir-p d) (shard-files d 0 nf) (shard-dirs root (fx+ i 1) nd nf)))))
+
+;; Create empty shard files j..nf-1 in `d`.
+(def- shard-files ((d str) (j i64) (nf i64)) -> bool !fs
+  (if (fx>= j nf)
+    t
+    (progn (write-file (jpath d (cat "xa_f" (s/pad-left (str j) 2 "0") ".aln")) "")
+           (shard-files d (fx+ j 1) nf))))
+
+;; Build a CLI around the runner's `xrt-fmt-check-tool-files`; returns its path or "".
+(def- shard-build ((dir0 str)) -> str (!io !fs !exec)
+  (let* ((dir (jpath dir0 "shard_h"))
+         (_d (sh/mkdir-p dir))
+         (_c (put-file dir "xa_run_tests_lib.aln" (read-file "tools/xa_run_tests_lib.aln"))))
+    (build-bin dir "h.aln" "-O2"
+      (cat "(import xa_run_tests_lib :as m)\n"
+           "(def files ((root str)) -> i64 (!io !fs-ro !try)\n"
+           "  (progn (print (string-join (m/xrt-fmt-check-tool-files root) \"\\n\")) 0))\n"
+           "(def main () -> i64 0)\n"))))
+
+;; Workload listing the tool shards under `root`, with `want` in the listing.
+(def- shard-work ((bin str) (root str) (want str)) -> (vec any)
+  (work (list bin "--call" "files" "--args" (cat "(\"" root "\")")) 0 (list want)))
+
+;; Shard discovery: exact order and exclusions on a small tree, then 300 vs 1,200 shard dirs.
+(def- check-runner ((env (vec any))) (!io !fs !exec)
+  (let* ((d (str (at env 0)))
+         (bin (shard-build d))
+         (small (jpath d "shards"))
+         (_t (make-shard-tree small 0 0))
+         (_f (map-files small (list "tools/b/xa_y.aln" "tools/b/xa_x.aln" "tools/a/xa_x.aln"
+                                    "tools/b/nope.aln" "tools/cli/xa_c.aln"
+                                    "tools/scripts/xa_s.aln" "tools/ci/xa_ci.aln"
+                                    "tools/bootstrap/xa_b.aln" "tools/.hid/xa_h.aln"
+                                    "tools/b/c/xa_z.aln" "tools/xa_top.aln" "tools/zfile")))
+         (want (cat "tools/xa_top.aln\ntools/a/xa_x.aln\ntools/b/xa_x.aln\n"
+                    "tools/b/xa_y.aln\ntools/b/c/xa_z.aln\n0\n"))
+         (tree (lambda (nd) (jpath d (cat "z" (str nd)))))
+         (last-of (lambda (nd)
+                    (cat "tools/d" (s/pad-left (str (fx- nd 1)) 5 "0") "/xa_f19.aln\n0\n")))
+         (_a (make-shard-tree (funcall tree 300) 300 20))
+         (_b (make-shard-tree (funcall tree 1200) 1200 20)))
+    (if (equal bin "")
+      (list (report nil "runner shard harness builds" "compile failed"))
+      (list
+        (check-work "runner tool shard order and exclusions" (shard-work bin small want))
+        (scale-check env "runner tool shard discovery" nil nil
+          (shard-work bin (funcall tree 300) (funcall last-of 300))
+          (shard-work bin (funcall tree 1200) (funcall last-of 1200)) 50)))))
+
+;; Create each listed repo-relative file (empty) under `root`, making parent dirs.
+(def- map-files ((root str) rels) -> bool !fs
+  (if (null rels)
+    t
+    (let ((p (jpath root (car rels))))
+      (progn (sh/mkdir-p (sh/dirname p)) (write-file p "") (map-files root (cdr rels))))))
+
+;;; ---- Section: counts ----
+
+;; Result of the mutant harness's positive control when the stub extractor writes `def`: the
+;; harness is copied with a probe that runs `build-control-extractions` on stub binaries.
+(def- check-control ((dir0 str)) (!io !fs !exec)
+  (let* ((dir (jpath dir0 "control"))
+         (_d (sh/mkdir-p dir))
+         (txt (s/trim (read-file "lib/verify_mutants.aln")))
+         (key "(export ")
+         (i (fx+ (string-find txt key 0) (len key)))
+         (_m (put-file dir "verify_mutants.aln"
+               (cat (sub txt 0 i) "probe " (sub txt i (fx- (len txt) 1)) "\n"
+                    "  (def probe ((dir str) (alen str)) -> str (!fs !exec !try)\n"
+                    "    (bind (ok sigs _d msg) (build-control-extractions\n"
+                    "        (make-RunCtx\n"
+                    "          (make-MutantSuite \"p\" \"v\" \"\" \"\" nil \"\" \"\" \"\"\n"
+                    "            \"Ext\" \"\" \"\" nil nil nil nil)\n"
+                    "          (make-RunOpts \"\" 1 nil nil nil \"\" \"\")\n"
+                    "          \"/bin/true\" alen \"/bin/true\" \"v\" \"r\" dir nil (map))\n"
+                    "        dir \"e.aln\" (list \"r\") 0 (map) (map))\n"
+                    "      (cat (if ok \"ok \" \"fail \")\n"
+                    "           (str (map-len (get-or sigs \"r\" (map)))) \" \" msg))))\n")))
+         (bin (build-bin dir "h.aln" "-O1"
+                (cat "(import verify_mutants :as vm)\n"
+                     "(def run ((d str) (a str)) -> i64 (!io !fs !exec !try)\n"
+                     "  (progn (print (vm/probe d a)) 0))\n(def main () -> i64 0)\n")))
+         (stub (lambda (def)
+                 (cat "#!/bin/sh\nwhile [ \"$1\" != --out ]; do shift; done\n"
+                      "echo '" def "' > \"$2\"\n")))
+         (one (put-file dir "one.sh" (funcall stub "def one : Nat := 1")))
+         (none (put-file dir "none.sh" (funcall stub "-- nothing")))
+         (_x (exec-tmo "60" (list "/bin/chmod" "700" one none)))
+         (w (lambda (a want)
+              (work (list bin "--call" "run" "--args" (cat "(\"" dir "\" \"" a "\")")) 0
+                (list want)))))
+    (if (equal bin "")
+      (list (report nil "mutant harness probe builds" "compile failed"))
+      (list
+        (check-work "mutant control accepts one extracted def" (funcall w one "ok 1 \n"))
+        (check-work "mutant control rejects an extraction without defs"
+          (funcall w none "fail 0 positive control extraction produced zero defs"))))))
+
+;; `alien-serve --help` stands alone, a predict body holds the one key "inputs", `--hal-trust`
+;; takes no other option and a mutant control needs a def.
+(def- check-counts ((env (vec any))) (!io !fs !exec)
+  (let* ((d (str (at env 0)))
+         (acr (list "--acr" "-O1"))
+         (srv (build-with d "serve.aln" acr (read-file "tools/ml/alien_serve.aln")))
+         (txt (read-file "tools/aln/aln_serve_daemon.aln"))
+         (cut (string-find txt "\n(def xa-cli-main (" 0))
+         (dmn (if (fx< cut 0) ""
+                (build-with d "daemon.aln" acr
+                  (cat (sub txt 0 cut)
+                       "\n(def body ((b str)) -> i64 !io\n"
+                       "  (progn (print (format-sexp (parse-predict-body b 1 9))) 0))\n"
+                       "(def main () -> i64 0)\n"))))
+         (only-key "(err . \"body must contain only the \\\"inputs\\\" key\")")
+         (srv-w (lambda (opts want)
+                  (work (append (list srv "--call" "main" "--" "--help") opts) 0 (list want))))
+         (body-w (lambda (b want)
+                   (work (list dmn "--call" "body" "--args" (cat "(\"" b "\")")) 0
+                     (list want)))))
+    (if (or (equal srv "") (equal dmn ""))
+      (list (report nil "serving CLIs build" "compile failed"))
+      (append (check-control d) (list
+        (check-work "alien-serve --help alone prints usage"
+          (funcall srv-w nil "Usage: alien-serve"))
+        (report (not (has-sub (at (exec-tmo "60" (at (funcall srv-w nil "") 0)) 2) "ERROR"))
+          "alien-serve --help alone is no error" "printed an error")
+        (check-work "alien-serve --help rejects another option"
+          (funcall srv-w (list "--port" "80") "--help cannot be combined with other options"))
+        (check-work "predict body with one key parses"
+          (funcall body-w "{\\\"inputs\\\":[1.5]}" "(ok 1 . \"1.5\")"))
+        (check-work "predict body with a second key is rejected"
+          (funcall body-w "{\\\"inputs\\\":[1.5],\\\"x\\\":1}" only-key))
+        (check-work "empty predict body is rejected"
+          (funcall body-w "{}" only-key))
+        (check-work "whole-system audit rejects a combined --hal-trust"
+          (work (list "./build/alien-run" "--lib-dir" "lib" "tools/os_whole_audit.aln"
+                      "--hal-trust" "t3-hw" "--canonical")
+            2 (list "(--canonical-bind-check and --hal-trust take no other option"))))))))
+
+;;; ---- Driver ----
+
+;; Results of section `sec`.
+(def- run-section ((env (vec any)) (sec str)) (!io !fs !exec)
+  (cond
+    ((equal sec "harness") (check-harness env))
+    ((equal sec "render") (check-render env))
+    ((equal sec "eval") (check-eval env))
+    ((equal sec "lean") (check-lean env))
+    ((equal sec "verify") (check-verify env))
+    ((equal sec "extract") (check-extract env))
+    ((equal sec "counts") (check-counts env))
+    (t (check-runner env))))
+
+;; Results of the sections `secs` in turn. A section that executes no check is a failure.
+(def- run-sections ((env (vec any)) secs acc) (!io !fs !exec)
+  (if (null secs)
+    acc
+    (let* ((rs (run-section env (car secs)))
+           (rs1 (if (null rs)
+                  (list (report nil (cat "section " (car secs)) "ran no checks"))
+                  rs)))
+      (run-sections env (cdr secs) (append rs1 acc)))))
+
+;; Run the sections named by `args` (all by default); exits 2 on a bad argument.
+(def main ((args (list str))) -> i64 (!io !fs !exec)
+  (let ((sel (parse-args args nil)))
+    (if (not (equal (car sel) ""))
+      (progn (print (cat "[FAIL] " (car sel))) 2)
+      (let* ((dir (make-work-dir))
+             (perf (if (sh/exec-p "/usr/bin/perf") "/usr/bin/perf" ""))
+             (env (vec dir perf (pick-unit perf dir)))
+             (rs (run-sections env (if (null (cdr sel)) (section-names) (cdr sel)) nil))
+             (_ (sh/rm-rf dir))
+             (n (str (length rs)))
+             (st (run-status rs)))
+        (progn
+          (print (if (fx= st 0)
+                   (cat "ALL TOOLS BIG-O CHECKS PASSED (" n " checks)")
+                   (cat "TOOLS BIG-O CHECKS FAILED: " (str (fail-count rs 0)) " of " n
+                        " checks")))
+          st)))))
+
+;; Standalone alien-run CLI entrypoint.
+(def xa-cli-main () -> i64 (!io !fs !exec)
+  (main (cdr (sys-argv))))

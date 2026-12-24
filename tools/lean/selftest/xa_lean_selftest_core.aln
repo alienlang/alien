@@ -2705,3 +2705,221 @@
           (write-file path (cat "import AlienPrelude\n\n" (at chunk 2)))
           (xal-st-prep-neg-batches (at chunk 0) tmp-dir prefix (at chunk 1)
             (cons (list key path) jobs) (cons (vec key path (at chunk 3)) keys)))))))
+
+;; ---- Linear emit folds (Big-O regression): exact parity with the replaced quadratic folds
+
+;; Reference `(map k v ...)` fold re-copying the accumulated term per pair (replaced shape).
+(def- xal-st-ref-map-lit (es acc)
+  (cond
+    ((null es) acc)
+    ((null (cdr es)) acc)
+    (t (xal-st-ref-map-lit (cddr es) (cat "(aMapPut " acc " " (car es) " " (cadr es) ")")))))
+
+;; Reference infix left fold (the replaced `xal-fold-infix` shape).
+(def- xal-st-ref-infix (op items acc)
+  (if (null items)
+    acc
+    (xal-st-ref-infix op (cdr items) (cat "(" acc " " op " " (car items) ")"))))
+
+;; Reference prefix left fold `(op acc item)` (`xal-fold-left`, the replaced `aUtdInt` fold).
+(def- xal-st-ref-prefix (op items acc)
+  (if (null items)
+    acc
+    (xal-st-ref-prefix op (cdr items) (cat "(" op " " acc " " (car items) ")"))))
+
+;; Reference nested `let` wrapper over innermost-first bindings (the replaced shape).
+(def- xal-st-ref-wrap (rbnds bstr)
+  (if (null rbnds)
+    bstr
+    (let ((b (car rbnds)))
+      (xal-st-ref-wrap (cdr rbnds) (cat "(let " (car b) " := " (cdr b) "; " bstr ")")))))
+
+;; First `n` of a fixed list of varied fold items (empty, multi-byte, paren-like, UTF-8 glyph).
+(def- xal-st-fold-items ((n i64)) -> (list str)
+  (let ((all (list "" "a" "bc" "d e" ")" "("
+                   (cat (bytes-byte 226) (bytes-byte 136) (bytes-byte 167))
+                   "1" "22" "333" ";" ":=")))
+    (xal-st-take all n nil)))
+
+;; First `n` elements of `xs` in order.
+(def- xal-st-take (xs (n i64) acc)
+  (if (or (fx<= n 0) (null xs))
+    (reverse acc)
+    (xal-st-take (cdr xs) (fx- n 1) (cons (car xs) acc))))
+
+;; Pairs `(name . val)` from consecutive items.
+(def- xal-st-pairs (xs acc)
+  (if (or (null xs) (null (cdr xs)))
+    (reverse acc)
+    (xal-st-pairs (cddr xs) (cons (cons (car xs) (cadr xs)) acc))))
+
+;; Count of item counts 0..12 where any linear builder differs from its reference.
+(def- xal-st-fold-diffs ((n i64) (bad i64)) -> i64
+  (if (fx> n 12)
+    bad
+    (let* ((xs (xal-st-fold-items n))
+           (g (nth 6 (xal-st-fold-items 7)))
+           (ps (xal-st-pairs (xal-st-fold-items (fx* 2 (fx/ n 2))) nil))
+           (ok (and (equal (xal-emit-map-lit xs "E") (xal-st-ref-map-lit xs "E"))
+                    (equal (xal-fold-infix "+" xs "a") (xal-st-ref-infix "+" xs "a"))
+                    (equal (xal-fold-infix g xs "a") (xal-st-ref-infix g xs "a"))
+                    (equal (xal-utd-arith-fold "*" xs "a")
+                           (xal-st-ref-prefix "aUtdInt \"*\"" xs "a"))
+                    (equal (xal-fold-left "aAdd" xs "a") (xal-st-ref-prefix "aAdd" xs "a"))
+                    (equal (xal-aval-wrap-binds-rev ps "body") (xal-st-ref-wrap ps "body")))))
+      (xal-st-fold-diffs (fx+ n 1) (if ok bad (fx+ bad 1))))))
+
+;; `n` copies of item `s`.
+(def- xal-st-rep (s (n i64) acc)
+  (if (fx<= n 0) acc (xal-st-rep s (fx- n 1) (cons s acc))))
+
+;; Exact shapes of every rewritten linear emitter on small inputs.
+(def- xal-st-fold-exact () -> bool
+  (and (equal (xal-emit-map-lit (list "k1" "v1" "k2" "v2") "aMapEmpty")
+              "(aMapPut (aMapPut aMapEmpty k1 v1) k2 v2)")
+       (equal (xal-emit-map-lit (list "k1" "v1" "k2") "E") "(aMapPut E k1 v1)")
+       (equal (xal-fold-infix "+" (list "b" "c") "a") "((a + b) + c)")
+       (equal (xal-utd-arith-fold "-" (list "b") "a") "(aUtdInt \"-\" a b)")
+       (equal (xal-utd-arith-fold "-" nil "a") "a")
+       (equal (xal-aval-wrap-binds-rev (list (cons "y" "2") (cons "x" "1")) "b")
+              "(let x := 1; (let y := 2; b))")))
+
+;; One timed build of the four emitters over `n` items: `(shapes-ok . ms)`.
+(def- xal-st-fold-big (ks xs ps (n i64)) -> (pair bool i64) !io
+  (let* ((t0 (sys-time-ns))
+         (m (xal-emit-map-lit ks "E"))
+         (i (xal-fold-infix "+" xs "a"))
+         (u (xal-utd-arith-fold "+" xs "a"))
+         (w (xal-aval-wrap-binds-rev ps "b"))
+         (ms (fx/ (fx- (sys-time-ns) t0) 1000000)))
+    (cons (and (fx= (len m) (fx+ 1 (fx* 14 n))) (fx= (len i) (fx+ 1 (fx* 6 n)))
+               (fx= (len u) (fx+ 1 (fx* 16 n))) (fx= (len w) (fx+ 1 (fx* 14 n)))
+               (string-eq-at m (fx* 9 n) "E k k)") (string-eq-at i n "a + x)")
+               (string-eq-at u (fx* 13 n) "a x)") (string-eq-at w (fx* 13 n) "b)"))
+          ms)))
+
+;; Linear emit folds: reference parity for 0..12 items, exact caller shapes, and 200,000-item
+;; builds within 10 s (best of up to 3 runs; the replaced O(N^2) folds need minutes).
+(def xal-st-bigo-folds () -> bool (!io !try)
+  (let* ((bad (xal-st-fold-diffs 0 0))
+         (exact (xal-st-fold-exact))
+         (n 200000)
+         (ks (xal-st-rep "k" (fx* 2 n) nil))
+         (xs (xal-st-rep "x" n nil))
+         (ps (xal-st-rep (cons "v" "1") n nil))
+         (r1 (xal-st-fold-big ks xs ps n))
+         (r2 (if (fx< (cdr r1) 10000) r1 (xal-st-fold-big ks xs ps n)))
+         (r (if (fx< (cdr r2) 10000) r2 (xal-st-fold-big ks xs ps n)))
+         (big (and (car r) (fx< (cdr r) 10000)))
+         (lim (xal-st-fold-limit))
+         (clr (xal-st-clear-syms))
+         (mv (xal-st-mv-spread))
+         (rec (xal-st-rec-forms))
+         (ok (and (fx= bad 0) exact big lim clr mv rec)))
+    (progn
+      (print (cat (if lim "[PASS]" "[FAIL]") " linear emit folds: 64 MiB string limit"))
+      (print (cat (if clr "[PASS]" "[FAIL]") " bulk fact clearing on shadowed symbols"))
+      (print (cat (if mv "[PASS]" "[FAIL]")
+                  " product boxing: tail-call links in both directions"))
+      (print (cat (if rec "[PASS]" "[FAIL]")
+                  " record type forms: head test before the list walk"))
+      (print (cat (if ok "[PASS] " "[FAIL] ") "linear emit folds: reference parity ("
+                  (str bad) " diffs), exact shapes " (if exact "ok" "BAD") ", 200k items in "
+                  (str (cdr r)) " ms" (if big "" " (BAD)")))
+      ok)))
+
+;; `s` doubled `k` times.
+(def- xal-st-double ((s str) (k i64)) -> str
+  (if (fx<= k 0) s (xal-st-double (cat s s) (fx- k 1))))
+
+;; Error text raised by thunk `f`, or its result's byte length.
+(def- xal-st-err-or-len (f) !try
+  (let ((r (xa-try f)))
+    (if (eq (at r 0) 'ok) (len (at r 1)) (at r 1))))
+
+;; Whether emitter `f`, whose fixed text is `k` bytes beside its operands `h` and `o`, builds a
+;; term of exactly 64 MiB and raises `want` one byte later.
+(def- xal-st-fit-p (h want f (k i64)) -> bool !try
+  (let ((o (sub h k 33554432)))
+    (and (equal (xal-st-err-or-len (lambda () (funcall f o))) 67108864)
+         (equal (xal-st-err-or-len (lambda () (funcall f (cat o "!")))) want))))
+
+;; Every linear emitter stops at Alien's 64 MiB string cap exactly where the replaced `cat`
+;; folds did, with their error: a term of exactly the cap builds, one more byte raises.
+(def- xal-st-fold-limit () -> bool !try
+  (let* ((h (xal-st-double "x" 25))
+         (want (xal-st-err-or-len (lambda () (cat h h "!")))))
+    (and (stringp want)
+         (xal-st-fit-p h want (lambda (o) (xal-emit-map-lit (list h o) "E")) 13)
+         (xal-st-fit-p h want (lambda (o) (xal-fold-infix "+" (list o) h)) 5)
+         (xal-st-fit-p h want (lambda (o) (xal-utd-arith-fold "+" (list o) h)) 15)
+         (xal-st-fit-p h want (lambda (o) (xal-aval-wrap-binds-rev (list (cons "v" h)) o)) 13)
+         (xal-st-fit-p h want (lambda (o) (xal-fold-left "f" (list o) h)) 5))))
+
+;; Clearing a symbol set drops exactly the facts mentioning one of its symbols, from every
+;; table of `vt` and in table order; unrelated facts and other keys stay.
+(def- xal-st-clear-syms () -> bool
+  (let* ((m (lambda (v) (put (put (put (map) 'a v) 'b v) 'c v)))
+         (ls (list (cons 'c 'd) (cons 'a 'c) (cons 'd 'b) (cons 'd 'e) (cons 'e '(at a 0))))
+         (vt0 (xal-st-put-all (map) '(0 1 2 3 4 6 9 11 17) (funcall m t)))
+         (vt1 (xal-st-put-all vt0 '(5 7 10 12 18) ls))
+         (vt2 (put (put (put vt1 13 (put (put (funcall m 'n) 'd 'b) 'e 'n)) 'a 'int) 'd 'int))
+         (r (xal-vt-clear-syms vt2 '(a b)))
+         (r1 (xal-vt-clear-nz vt2 'n))
+         (one (put (map) 'c t))
+         (kept (list (cons 'c 'd) (cons 'd 'e) (cons 'e '(at a 0)))))
+    (and (xal-st-all-eq r '(0 1 2 3 4 6 9 11 17) one)
+         (xal-st-all-eq r '(5 7 10 12 18) kept)
+         (equal (get r 13) (put (put (map) 'c 'n) 'e 'n))
+         (equal (get r1 13) (put (map) 'd 'b))
+         (not (has r 'a)) (has r 'd) (has r1 'a)
+         (equal (xal-vt-clear-syms vt2 nil) vt2)
+         (fx= (map-len (xal-vt-clear-syms (map) '(a))) 0))))
+
+;; Record type forms: exactly the proper lists headed by `record` or `!record`.
+(def- xal-st-rec-forms () -> bool
+  (and (xal-t15-rec-form-p '(record (:a i64))) (xal-t15-rec-form-p '(!record (:a i64)))
+       (xal-t15-rec-form-p '(record)) (not (xal-t15-rec-form-p '(rec (:a i64))))
+       (not (xal-t15-rec-form-p '(record (:a i64) . tail))) (not (xal-t15-rec-form-p 'record))
+       (not (xal-t15-rec-form-p nil)) (not (xal-t15-rec-form-p '((record) (:a i64))))))
+
+;; Puts `v` under every key of `ks`.
+(def- xal-st-put-all (m ks v)
+  (if (null ks) m (xal-st-put-all (put m (car ks) v) (cdr ks) v)))
+
+;; Whether every key of `ks` maps to `v` in `m`.
+(def- xal-st-all-eq (m ks v) -> bool
+  (or (null ks) (and (equal (get m (car ks)) v) (xal-st-all-eq m (cdr ks) v))))
+
+;; Whether boxing `forms` leaves the definition named `nm` with a boxed (symbol) return type.
+(def- xal-st-boxed-p (forms nm) -> bool
+  (let ((d (xal-st-find-def (xal-mv-box-forms forms) nm)))
+    (symbolp (nth 4 d))))
+
+;; First definition of `nm` in `forms`.
+(def- xal-st-find-def (forms nm)
+  (if (eq (nth 1 (car forms)) nm) (car forms) (xal-st-find-def (cdr forms) nm)))
+
+;; A tail call from a name defined twice (never boxed) is no use of its callee. Otherwise a
+;; dropped product definition also drops its boxed tail callers and tail callees, however far
+;; away, while members it does not reach by tail calls stay boxed.
+(def- xal-st-mv-spread () -> bool
+  (let* ((base '(def- p0 ((x i64)) -> (values i64 i64) (values x x)))
+         (p1 '(def- p1 ((x i64)) -> (values i64 i64) (if (fx< x 0) (p0 x) (values x 1))))
+         (p2 '(def- p2 ((x i64)) -> (values i64 i64) (p1 (fx+ x 1))))
+         (lone '(def- q ((x i64)) -> (values i64 i64)
+                  (bind ((a i64) (b i64)) (p0 x) (values b a))))
+         (use '(def u ((x i64)) (bind ((a i64) (b i64)) (q x) (fx+ a b))))
+         (bad-top '(def s ((x i64)) -> i64 (p2 x)))
+         (bad-low '(def s ((x i64)) -> i64 (fx+ 1 (p0 x))))
+         (all (list base p1 p2 lone use))
+         (dup (append all (list use '(def- d ((x i64)) -> (values i64 i64) (q x))
+                                '(def- d ((x i64)) -> (values i64 i64) (q x)))))
+         (top (append all (list bad-top)))
+         (low (append all (list bad-low))))
+    (and (xal-st-boxed-p all 'p0) (xal-st-boxed-p all 'p1) (xal-st-boxed-p all 'p2)
+         (xal-st-boxed-p all 'q) (not (xal-st-boxed-p dup 'q)) (xal-st-boxed-p dup 'p0)
+         (not (xal-st-boxed-p top 'p0)) (not (xal-st-boxed-p top 'p1))
+         (not (xal-st-boxed-p top 'p2)) (xal-st-boxed-p top 'q)
+         (not (xal-st-boxed-p low 'p0)) (not (xal-st-boxed-p low 'p1))
+         (not (xal-st-boxed-p low 'p2)) (xal-st-boxed-p low 'q))))

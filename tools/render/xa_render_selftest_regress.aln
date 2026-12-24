@@ -2375,3 +2375,238 @@
     "(def t9b-demo () -> i64\n"
     "  (+ (+ (t9b-tag-count (vec \"a\" \"b\" \"c\")) (t9b-cells-len (vec 1.0 2.0 3.0 4.0)))\n"
     "     (t9b-mask-len (vec 1 2 3 4 5 6 7 8))))\n"))
+
+;; ---- Linear fold builders (Big-O regression): parity with the replaced quadratic folds
+
+;; Reference left fold re-wrapping the whole accumulator per item (replaced quadratic shape).
+(def- xar-st-ref-fold-left (open mid close acc items)
+  (if (null items)
+    acc
+    (xar-st-ref-fold-left open mid close (cat open acc mid (car items) close) (cdr items))))
+
+;; Reference right fold over reversed items (the replaced quadratic `cons(head, tail)` shape).
+(def- xar-st-ref-fold-right (open sep close ritems tail)
+  (if (null ritems)
+    tail
+    (let ((x (car ritems)))
+      (xar-st-ref-fold-right open sep close (cdr ritems) (cat open x sep tail close)))))
+
+;; First `n` of a fixed list of varied fold items (empty, single-byte, multi-byte, paren-like).
+(def- xar-st-fold-items ((n i64)) -> (list str)
+  (xar-st-take-n (list "" "a" "bc" "d e" ")" "(" "xyz" "1" "22" "333" "," "{}") n nil))
+
+;; First `n` elements of `xs` in order.
+(def- xar-st-take-n (xs (n i64) acc)
+  (if (or (fx<= n 0) (null xs))
+    (reverse acc)
+    (xar-st-take-n (cdr xs) (fx- n 1) (cons (car xs) acc))))
+
+;; Count of (config, item count 0..12) pairs where either builder differs from its reference.
+(def- xar-st-fold-diffs ((cfgs (list (list str))) (n i64) (bad i64)) -> i64
+  (cond
+    ((null cfgs) bad)
+    ((fx> n 12) (xar-st-fold-diffs (cdr cfgs) 0 bad))
+    (t
+     (let* ((c (car cfgs)) (o (nth 0 c)) (m (nth 1 c)) (z (nth 2 c))
+            (xs (xar-st-fold-items n))
+            (lw (xar-fold-left-wrap o m z "acc" xs))
+            (rw (xar-fold-right-wrap o m z xs "tl"))
+            (l-ok (equal lw (xar-st-ref-fold-left o m z "acc" xs)))
+            (r-ok (equal rw (xar-st-ref-fold-right o m z xs "tl"))))
+       (xar-st-fold-diffs cfgs (fx+ n 1) (fx+ bad (fx+ (if l-ok 0 1) (if r-ok 0 1))))))))
+
+;; `n` copies of item `s`.
+(def- xar-st-rep-items ((s str) (n i64) acc)
+  (if (fx<= n 0) acc (xar-st-rep-items s (fx- n 1) (cons s acc))))
+
+;; Exact shapes of every per-language caller of the linear fold builders.
+(def- xar-st-fold-callers-ok () -> bool
+  (let ((r1 (list "c" "b" "a"))
+        (r2 (list "2" "1")))
+    (and (equal (xar-fold-cons-pair r1 "t") "cons(a, cons(b, cons(c, t)))")
+         (equal (xar-fold-cons-pair nil "t") "t")
+         (equal (xar-kt-fold-cons r2 "3") "Pair(1, Pair(2, 3))")
+         (equal (xar-go-fold-cons r2 "3") "alCons(1, alCons(2, 3))")
+         (equal (xar-cpp-fold-cons r2 "3") "al_cons(1, al_cons(2, 3))")
+         (equal (xar-sw-fold-cons r2 "3") "(1, (2, 3))")
+         (equal (xar-render-helper-fold "al_div" (list "b" "c") "a") "al_div(al_div(a, b), c)")
+         (equal (xar-render-helper-fold "al_div" nil "a") "a")
+         (equal (xar-erl-fold-bin "+" (list "B" "C") "A") "((A + B) + C)")
+         (equal (xar-erl-fold-bin "-" (list "B") "A") "(A - B)")
+         (equal (xar-erl-fold-bin "+" nil "A") "A"))))
+
+;; One timed build of both folds over the `n` items `xs`: `(shapes-ok . ms)`.
+(def- xar-st-fold-big (xs (n i64)) -> (pair bool i64) !io
+  (let* ((t0 (sys-time-ns))
+         (lw (xar-fold-left-wrap "f(" ", " ")" "a" xs))
+         (rw (xar-fold-right-wrap "c(" ", " ")" xs "t"))
+         (ms (fx/ (fx- (sys-time-ns) t0) 1000000)))
+    (cons (and (fx= (len lw) (fx+ 1 (fx* 6 n))) (fx= (len rw) (fx+ 1 (fx* 6 n)))
+               (string-eq-at lw 0 "f(f(") (string-eq-at lw (fx- (len lw) 2) "x)")
+               (string-eq-at rw 0 "c(x, c(") (string-eq-at rw (fx* 5 n) "t)))"))
+          ms)))
+
+;; Linear folds: reference parity for 0..12 items, every per-language caller, and a 300,000
+;; item build within 5 s (best of up to 3 runs; the replaced O(N^2) folds need about 28 s).
+(def xar-st-bigo-folds () (!io !try)
+  (let* ((cfgs (list (list "f(" ", " ")") (list "(" " + " ")") (list "" "" "")
+                     (list "<" "" ">")))
+         (bad (xar-st-fold-diffs cfgs 0 0))
+         (n 300000)
+         (xs (xar-st-rep-items "x" n nil))
+         (r1 (xar-st-fold-big xs n))
+         (r2 (if (fx< (cdr r1) 5000) r1 (xar-st-fold-big xs n)))
+         (r (if (fx< (cdr r2) 5000) r2 (xar-st-fold-big xs n))))
+    (and (xar-st-report "bigo-fold-reference-parity" (fx= bad 0) (cat (str bad) " mismatches"))
+         (xar-st-report "bigo-fold-callers" (xar-st-fold-callers-ok) "")
+         (xar-st-report "bigo-fold-linear-300k" (and (car r) (fx< (cdr r) 5000))
+           (cat (str (cdr r)) " ms")))))
+
+;; `s` doubled `k` times.
+(def- xar-st-double ((s str) (k i64)) -> str
+  (if (fx<= k 0) s (xar-st-double (cat s s) (fx- k 1))))
+
+;; Error text raised by thunk `f`, or its result's byte length.
+(def- xar-st-err-or-len (f) !try
+  (let ((r (xa-try f)))
+    (if (eq (at r 0) 'ok) (len (at r 1)) (at r 1))))
+
+;; Both fold builders stop at Alien's 64 MiB string cap exactly where `cat` does, with its
+;; error: two 32 MiB operands fit, one more byte raises.
+(def xar-st-fold-limit () (!io !try)
+  (let* ((h (xar-st-double "x" 25))
+         (want (xar-st-err-or-len (lambda () (cat h h "!"))))
+         (l0 (xar-st-err-or-len (lambda () (xar-fold-left-wrap "" "" "" h (list h)))))
+         (r0 (xar-st-err-or-len (lambda () (xar-fold-right-wrap "" "" "" (list h) h))))
+         (l1 (xar-st-err-or-len (lambda () (xar-fold-left-wrap "" "" "!" h (list h)))))
+         (r1 (xar-st-err-or-len (lambda () (xar-fold-right-wrap "" "" "!" (list h) h))))
+         (ok (and (fx= (len h) 33554432) (stringp want) (equal l0 67108864) (equal r0 67108864)
+                  (equal l1 want) (equal r1 want))))
+    (xar-st-report "bigo-fold-64mib-limit" ok "")))
+
+;; `(name lang source expected-tail)` pins, one per map-size test in the C++, Go and Erlang
+;; views, plus a Rust bound named twice (its parameter still counts once, so the call
+;; resolves). Each source puts exactly one entry in the tested map, so reading "one entry" as
+;; "none" (or the reverse) changes the pinned text: helpers vanish, captures go by value,
+;; mutated locals turn const and forward declarations disappear.
+(def- xar-st-map-size-cases ()
+  (let ((mut (cat "  auto n = int64_t{0};\n  n = x;\n  return n;\n"))
+        (body "(let ((n 0)) (progn (setq n x) n))"))
+    (list
+      (list "erl-helper" "erl" "(def d ((a i64) (b i64)) -> i64 (/ a b))"
+        (cat "    al_div(A, B).\n\n%% Alien semantics helpers\n\n"
+             "al_div(A, B) when is_integer(A), is_integer(B), B =/= 0 ->\n    Q = A div B,\n"
+             "    case (A rem B =/= 0) andalso ((A < 0) =/= (B < 0)) of\n"
+             "        true -> Q - 1;\n        false -> Q\n    end;\n"
+             "al_div(A, B) when is_float(A), is_float(B) ->\n    A / B.\n\n"))
+      (list "cpp-no-helpers" "cpp"
+        "(def f ((x i64)) -> i64 x)"
+        (cat "// [Alien pure view (cpp) | 1 fns, 0 structs | 0 effectful]\n\n#include "
+             "<cstdint>\n#include <functional>\n#include <memory>\n#include <optional>\n"
+             "#include <string>\n#include <unordered_map>\n#include <utility>\n#include "
+             "<variant>\n#include <vector>\n\n[[nodiscard]] int64_t f(int64_t x) {\n  "
+             "return x;\n}\n\n"))
+      (list "go-no-helpers" "go"
+        "(def f ((x i64)) -> i64 x)"
+        (cat "// [Alien pure view (go) | 1 fns, 0 structs | 0 effectful]\npackage "
+             "alien\n\nfunc f(x int64) int64 {\n\treturn x\n}\n\n"))
+      (list "cpp-vector-helpers-only" "cpp"
+        "(def (g N) ((v (i64-vec (+ N 1)))) -> (i64-vec N) (vec-tail v))"
+        (cat "#include <vector>\n\n// Alien C++20 lightweight runtime declarations\n"
+             "template <typename E> inline std::vector<E> al_vec_sub(const "
+             "std::vector<E>& v, int64_t lo, int64_t hi) {\n  if (lo < 0 || hi < lo || "
+             "static_cast<std::size_t>(hi) > v.size()) throw std::out_of_range(\"Index "
+             "out of bounds\");\n  return std::vector<E>(v.begin() + lo, v.begin() + "
+             "hi);\n}\ntemplate <typename E> inline std::vector<E> al_vec_tail(const "
+             "std::vector<E>& v) { return al_vec_sub(v, 1, "
+             "static_cast<int64_t>(v.size())); }\n\n[[nodiscard]] std::vector<int64_t> /* "
+             "len=N */ g(std::vector<int64_t> /* len=(+ N 1) */ v) {\n  return "
+             "al_vec_tail(v);\n}\n\n"))
+      (list "go-vector-helpers-only" "go"
+        "(def (g N) ((v (i64-vec (+ N 1)))) -> (i64-vec N) (vec-tail v))"
+        (cat "package alien\n\n// Alien semantics helpers used below\nfunc alVecSub[T "
+             "any](v []T, lo, hi int64) []T {\n\tif lo < 0 || hi < lo || hi > "
+             "int64(len(v)) {\n\t\tpanic(\"Index out of bounds\")\n\t}\n\tout := "
+             "make([]T, hi-lo)\n\tcopy(out, v[lo:hi])\n\treturn out\n}\nfunc alVecTail[T "
+             "any](v []T) []T { return alVecSub(v, 1, int64(len(v))) }\n\nfunc g(v "
+             "[]int64 /* len=(+ N 1) */) []int64 /* len=N */ {\n\treturn alVecTail(v)\n"
+             "}\n\n"))
+      (list "go-one-helper" "go" "(def f ((x i64)) -> i64 (mod x 3))"
+        (cat "package alien\n\n// Alien semantics helpers used below\n"
+             "func alMod(a, b int64) int64 { m := a % b; if m != 0 && (m < 0) != (b < 0) "
+             "{ return m + b }; return m } // floored\n\n"
+             "func f(x int64) int64 {\n\treturn alMod(x, 3)\n}\n\n"))
+      (list "erl-no-helpers" "erl" "(def f ((x i64)) -> i64 x)"
+        (cat "-export([f/1]).\n\n% -spec f(integer()) -> integer().\n"
+             "f(X) ->\n    X.\n\n"))
+      (list "rust-repeated-bound" "rust"
+        (cat "(trait (Zero A) (def zero ((x A)) -> A) (def nought () -> A))\n"
+             "(def (f (A Zero Zero)) ((x A)) -> A (nought))")
+        "pub fn f<A: Zero + Zero + Clone>(x: A) -> A {\n    A::nought()\n}\n\n")
+      (list "cpp-lambda-ref-capture" "cpp"
+        "(def f ((x i64)) -> i64 (let ((n 0)) (progn ((lambda (y) (setq n y)) x) n)))"
+        (cat "[[nodiscard]] int64_t f(int64_t x) {\n  auto n = int64_t{0};\n"
+             "  (void)(([&](auto y) -> AlVal {\n    n = y;\n    return n;\n  })(x));\n"
+             "  return n;\n}\n\n"))
+      (list "cpp-defvar-lambda-mut" "cpp" (cat "(defvar g (lambda (x) " body "))")
+        (cat "inline auto g = [](auto x) -> AlVal {\n" mut "};\n\n"))
+      (list "cpp-def-mut" "cpp" (cat "(def f ((x i64)) -> i64 " body ")")
+        (cat "[[nodiscard]] int64_t f(int64_t x) {\n" mut "}\n\n"))
+      (list "cpp-module-refs-outer" "cpp"
+        "(module m (def b () -> i64 (h)))\n(def h () -> i64 7)"
+        (cat "[[nodiscard]] int64_t h();\n\nnamespace m {\n\n[[nodiscard]] int64_t b() {\n"
+             "  return h();\n}\n\n}  // namespace m\n\n"
+             "[[nodiscard]] int64_t h() {\n  return int64_t{7};\n}\n\n"))
+      (list "cpp-nested-split-fwd" "cpp"
+        "(module o (def a () -> i64 (inner/k)) (module inner (def k () -> i64 (a))))"
+        (cat "namespace o {\n\nnamespace inner {\n[[nodiscard]] int64_t k();\n"
+             "}  // namespace inner\n\n[[nodiscard]] int64_t a() {\n  return inner::k();\n"
+             "}\n\n"
+             "namespace inner {\n\n[[nodiscard]] int64_t k() {\n  return a();\n}\n\n"
+             "}  // namespace inner\n\n}  // namespace o\n\n"))
+      (list "cpp-split-outer-nested-fwd" "cpp"
+        (cat "(def z () -> i64 1)\n(module o (def a () -> i64 (inner/k))\n"
+             " (module inner (def k () -> i64 (a))) (def w () -> i64 (z)))")
+        (cat "namespace o {\n\nnamespace inner {\n[[nodiscard]] int64_t k();\n"
+             "}  // namespace inner\n\n[[nodiscard]] int64_t a() {\n  return inner::k();\n"
+             "}\n\nnamespace inner {\n\n[[nodiscard]] int64_t k() {\n  return a();\n}\n\n"
+             "}  // namespace inner\n\n[[nodiscard]] int64_t w() {\n  return z();\n}\n\n"
+             "}  // namespace o\n\n"))
+      (list "cpp-toplevel-let-mut" "cpp" "(let ((n 0)) (progn (setq n 5) (print n)))"
+        (cat "xar_init_0 = []() -> int {\n  auto n = int64_t{0};\n  n = int64_t{5};\n"
+             "  (void)(al_print(n));\n  return 0;\n}();\n\n"))
+      (list "cpp-split-fwd" "cpp" "(def a () -> i64 (m/b))\n(module m (def b () -> i64 (a)))"
+        (cat "namespace m {\n[[nodiscard]] int64_t b();\n}  // namespace m\n\n"
+             "[[nodiscard]] int64_t a() {\n  return m::b();\n}\n\nnamespace m {\n\n"
+             "[[nodiscard]] int64_t b() {\n  return a();\n}\n\n}  // namespace m\n\n"))
+      (list "cpp-impl-method-mut" "cpp"
+        (cat "(trait (Seq A) (:type Elem) (def fst ((x A)) -> Elem))\n"
+             "(impl (Seq i64) (:type Elem i64) (def fst ((x i64)) -> i64 " body "))")
+        (cat "[[nodiscard]] inline int64_t Seq<int64_t>::fst(int64_t x) {\n" mut "}\n\n")))))
+
+;; Renders each case of `cs` in memory and checks that the output ends with its pinned text.
+(def- xar-st-map-size-loop (cs (ok bool)) !io
+  (if (null cs)
+    ok
+    (let* ((c (car cs))
+           (out (xar-st-m-r (cdr (xar-parse-lisp (nth 2 c))) (nth 1 c) nil))
+           (w (nth 3 c))
+           (i (fx- (len out) (len w)))
+           (hit (and (fx>= i 0) (string-eq-at out i w))))
+      (progn
+        (xar-st-report (cat "map-size-" (nth 0 c)) hit (if hit "" out))
+        (xar-st-map-size-loop (cdr cs) (and ok hit))))))
+
+;; Exact generated code behind every single-entry map-size test of the C++ and Erlang views,
+;; then the bounds index itself: parameters in declaration order, none added without a bound.
+(def xar-st-map-size-pins () !io
+  (let* ((a (xar-st-map-size-loop (xar-st-map-size-cases) t))
+         (tps (list "a" "b" "c"))
+         (tpset (put (put (put (map) "a" "A") "b" "B") "c" "C"))
+         (cs (list (list "Show") (list "Show" "Show" "Eq") (list "Eq")))
+         (bnd (xar-stbl-with-bounds-in (map) nil tps cs tpset))
+         (m (get bnd "__cur_bounds"))
+         (bare (xar-stbl-with-bounds-in (map) nil tps '(nil nil nil) tpset))
+         (b (and (equal (map-keys m) (list "eq" "show")) (equal (get m "show") (list "A" "B"))
+                 (equal (get m "eq") (list "B" "C")) (fx= (map-len bare) 0))))
+    (and (xar-st-report "bounds-index-order" b (format-sexp (get m "show"))) a)))

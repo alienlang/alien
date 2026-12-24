@@ -60,9 +60,11 @@
 ;;; Feature B: structural records -> canonical shapes
 ;;; ============================================================================
 
-;; Recognize a `(record ...)` / `(!record ...)` type form.
+;; Recognize a `(record ...)` / `(!record ...)` type form. The O(1) head test runs first: the
+;; proper-list walk is linear and this runs on every tail of every scanned form.
 (def xal-t15-rec-form-p (x) -> bool
-  (and (pairp x) (xal-proper-list-p x) (or (xal-t15-is (car x) "record") (xal-t15-is (car x) "!record"))))
+  (and (pairp x) (or (xal-t15-is (car x) "record") (xal-t15-is (car x) "!record"))
+       (xal-proper-list-p x)))
 
 ;; Most record types one annotation may nest (design 4.1).
 (def- xal-t15-rec-depth-cap () 16)

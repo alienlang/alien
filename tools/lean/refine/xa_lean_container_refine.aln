@@ -1072,21 +1072,6 @@
     ((and (eq (car (car xs)) msym) (equal (cdr (car xs)) kexpr)) t)
     (t (xal-t18-has-list-p (cdr xs) msym kexpr))))
 
-;; Clears Wave-T18 non-null and key-presence facts referencing `sym` when `sym` is rebound.
-(def xal-t18-vt-clear (vt sym)
-  (let* ((m17 (get-or vt 17 (map)))
-         (l18 (get-or vt 18 nil))
-         (vt1 (if (has m17 sym) (put vt 17 (del m17 sym)) vt)))
-    (if (null l18) vt1 (put vt1 18 (xal-t18-drop-has l18 sym nil)))))
-
-;; Drops any key-presence pair whose map or key mentions `sym`.
-(def- xal-t18-drop-has (xs sym acc)
-  (if (null xs)
-    (reverse acc)
-    (let ((p (car xs)))
-      (xal-t18-drop-has (cdr xs) sym
-        (if (or (eq (car p) sym) (eq (cdr p) sym)) acc (cons p acc))))))
-
 ;;; ============================================================================
 ;;; Section 5: Record Boundary Hypothesis Helpers & Return-Invariant Lemmas
 ;;; ============================================================================
