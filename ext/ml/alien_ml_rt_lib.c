@@ -710,8 +710,8 @@ typedef enum { FFI_NOT_SHM = 0, FFI_SHM_VERB, FFI_SHM_BAD_ID } FfiShmKind;
  * with no meaning in-process). During a call st->shm_base holds the caller's response buffer, so SHM_ENTER
  * would serve a ring out of it. Tokens split exactly as rt_parse_header3 splits them and the verb is
  * matched before the req_id, so no req_id spelling (for example one zero-padded past 31 digits) gets one
- * through; FFI_SHM_BAD_ID is a req_id handle_line would reject as well. handle_line also refuses every
- * SHM_* verb of an in-process session (RtState.is_inproc), so this early answer is defense in depth. */
+ * through; FFI_SHM_BAD_ID is a req_id handle_line would reject as well, and a malformed SHM_* token
+ * falls through for its ERR_PARSE. It also refuses valid SHM_* in-process, so this is defense in depth. */
 static FfiShmKind ffi_shm_verb_kind(const char *line, uint64_t *req_id) {
     const char *p = line;
     const char *tok[3];
@@ -724,7 +724,7 @@ static FfiShmKind ffi_shm_verb_kind(const char *line, uint64_t *req_id) {
         tlen[i] = (size_t)(p - tok[i]);
     }
     if (tlen[0] != 2 || tok[0][0] != 'V' || tok[0][1] != '1') return FFI_NOT_SHM;
-    if (tlen[2] < 4 || memcmp(tok[2], "SHM_", 4) != 0) return FFI_NOT_SHM;
+    if (tlen[2] < 4 || memcmp(tok[2], "SHM_", 4) != 0 || !rt_verb_bytes_ok(tok[2], tlen[2])) return FFI_NOT_SHM;
     return ffi_parse_u64_n(tok[1], tlen[1], req_id) ? FFI_SHM_VERB : FFI_SHM_BAD_ID;
 }
 

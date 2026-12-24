@@ -902,7 +902,8 @@
           (list "m12_opt4_ann_hstu_tbe_test" "main" "M12_OPT4_ALL_PASSED" (list (list "gcc" "cc")) (list 'rt))
           (list "m12_opt6_dist_optim_ckpt_test" "main" "M12_OPT6_ALL_TESTS_PASSED" any-cc (list 'rt))
           (list "m12_opt7_gemm_bwd_fused_test" "main" "M12_OPT7_GEMM_BWD_FUSED_PASSED" any-cc nil)
-          (list "m12_opt8_fused_autograd_test" "main" "M12_OPT8_ALL_TESTS_PASSED" any-cc nil))))
+          (list "m12_opt8_fused_autograd_test" "main" "M12_OPT8_ALL_TESTS_PASSED" any-cc nil)
+          (list "m12_rt_verb_bounds_test" "main" "M12_RT_VERB_BOUNDS_PASSED" any-cc (list 'rt)))))
 
 ;; True when some tool of the alternatives alts is found on this host.
 (def- any-tool-p ((alts (list str))) -> bool (!fs-ro !exec)
