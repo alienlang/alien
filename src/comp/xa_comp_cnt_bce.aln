@@ -1307,61 +1307,660 @@
          (list (car p) (cdr p) nil cmod0d))))))
 
 ;; ============================================================================
-;; Part 3: Freestanding `wasm32-none` Dominated Wraparound Guards (`xa-fs-wasm-wplan`)
+;; Part 3: Freestanding `wasm32-none` Range/Affine Analysis & Dominated Guards
 ;; ============================================================================
 
-;;; ---- Dominated 32-bit wraparound guards for literal, dynamic, and indexed accesses ----
-;;; An access `[ea, ea + nb)` needs `ea + nb <= 2^32`. Once an actually-executed guard of extent `E` has passed,
-;;; every later access of the same address key with `ext <= E` is safe on all paths dominated by that guard
-;;; (forward must-dataflow, intersection at joins, O(1) invalidation via per-variable versions on genuine defs
-;;; while copy-aliases of stable roots in `wkey` never invalidate their root). Guards are never hoisted ahead of
-;;; earlier instructions (so engine memory/division faults always fire in exact program order). Single-use keys
-;;; skip `pv`; cross-block propagation is capped at 64 keys for guaranteed O(N) time.
+;;; ---- Provably sound unsigned range (`ub`), signed lower-bound (`slb`), and affine (`aff`) analysis ----
+;;; Every `ub[v] = M` satisfies `0 <= M <= 2^63 - 1` (INT64_MAX), proving `0 <= u64(v) <= M` (both unsigned
+;;; bounded and signed non-negative) for ALL 64-bit inputs. Every `slb[v] = L` (`0 <= L <= 2^63 - 1`) proves
+;;; `L <=s v <=s 2^63 - 1`. Strictly O(N): single def pass + bounded (<= 4 passes, <= 32 keys) must-dataflow.
 
 ;; Canonical guard-fact root of var `v` (the stable root of a copy alias, else `v`).
 (def- xa-fs-wasm-wroot (v fx) (let ((k (get (get fx "wkey") v))) (if (null k) v k)))
 
-;; Length-prefixed injective composite guard key for dynamic/indexed `base + idx * scale + disp`
-;; (dynamic `l.load`/`l.store` uses `sc = 1, dk = 0`, matching `l.loadx` 1 0; `"L:"` is literal-offset base).
+;; Canonical root using raw `wkey` map directly.
+(def- xa-fs-wasm-wroot-m (v wkey) (let ((k (get wkey v))) (if (null k) v k)))
+
+;; Tighter (minimum) of two optional unsigned upper bounds (`nil` = unbounded).
+(def- xa-fs-wasm-min-ub (a b)
+  (cond ((null a) b) ((null b) a) ((< a b) a) (t b)))
+
+;; Preserve non-negative upper bound `m` only if narrow sign-extension of AIR type `dt` cannot flip its sign bit.
+(def- xa-fs-wasm-ub-fit (dt m)
+  (cond
+    ((or (null m) (< m 0)) nil)
+    ((or (equal dt "i64") (equal dt "ptr")) m)
+    ((equal dt "i32") (if (<= m 2147483647) m nil))
+    ((equal dt "i16") (if (<= m 32767) m nil))
+    ((equal dt "i8") (if (<= m 127) m nil))
+    ((equal dt "b1") (if (<= m 1) m 1))
+    (t nil)))
+
+;; Unsigned upper bound of zero-extending narrow type `sty`, or nil.
+(def- xa-fs-wasm-zmask-ub (sty)
+  (cond ((equal sty "b1") 1) ((equal sty "i8") 255) ((equal sty "i16") 65535) ((equal sty "i32") 4294967295) (t nil)))
+
+;; Look up sound unsigned upper bound `0 <= u64(op) <= M <= INT64_MAX` under `(gub, bub, bslb, sub-def, wkey)`.
+(def xa-fs-wasm-op-ub (op gub bub bslb sub-def wkey)
+  (let ((tg (xa-air-v-op-tag op)) (a1 (xa-air-v-op-arg1 op)))
+    (cond
+      ((eq tg 'imm-i) (if (>= a1 0) a1 nil))
+      ((eq tg 'var)
+       (let* ((rv (xa-fs-wasm-wroot-m a1 wkey))
+              (m0 (xa-fs-wasm-min-ub (get gub a1) (if (null bub) nil (get bub rv))))
+              (m1 (if (and (not (null bslb)) (has bslb rv)) (xa-fs-wasm-min-ub m0 9223372036854775807) m0))
+              (se (if (null sub-def) nil (get sub-def a1))))
+         (if (or (null se) (null bslb))
+           m1
+           (let ((lb (get bslb (car se))) (w (cdr se)))
+             (if (and (not (null lb)) (>= lb w))
+               (xa-fs-wasm-min-ub m1 (- 9223372036854775807 w))
+               m1)))))
+      (t nil))))
+
+;; Look up sound unsigned upper bound of `op` at the current block in `fx`.
+(def xa-fs-wasm-cur-ub (op fx)
+  (let ((cub (get fx "cub")))
+    (xa-fs-wasm-op-ub op (get fx "gub") (if (null cub) nil (car cub)) (if (null cub) nil (cdr cub))
+      (get fx "sub-def") (get fx "wkey"))))
+
+;; Exact `2^s` for `0 <= s <= 63` (works seamlessly with Alien bigints > 61-bit fixnums).
+(def- xa-fs-wasm-pow2 (s acc) (if (fx<= s 0) acc (xa-fs-wasm-pow2 (fx- s 1) (+ acc acc))))
+
+;; Exact `sh mod 64` in `[0, 63]` for any signed 64-bit immediate (fixnum or bigint).
+(def- xa-fs-wasm-sh64 (sh) (let ((m (mod sh 64))) (if (< m 0) (+ m 64) m)))
+
+;; Push `idx * scale` as `i64` (strength-reducing power-of-two scales `1..64` to shifts).
+(def xa-fs-wasm-push-scaled64 (idx scale fx acc)
+  (let* ((a1 (xa-fs-wasm-push-op idx 126 fx acc))
+         (sc (if (eq (xa-air-v-op-tag scale) 'imm-i) (xa-air-v-op-arg1 scale) nil)))
+    (cond ((equal sc 1) a1)
+          ((equal sc 2) (cons 134 (xa-obj-wasm-i64-const 1 a1)))
+          ((equal sc 4) (cons 134 (xa-obj-wasm-i64-const 2 a1)))
+          ((equal sc 8) (cons 134 (xa-obj-wasm-i64-const 3 a1)))
+          ((equal sc 16) (cons 134 (xa-obj-wasm-i64-const 4 a1)))
+          ((equal sc 32) (cons 134 (xa-obj-wasm-i64-const 5 a1)))
+          ((equal sc 64) (cons 134 (xa-obj-wasm-i64-const 6 a1)))
+          (t (cons 126 (xa-fs-wasm-push-op scale 126 fx a1))))))
+
+;; Push proven-u32 `idx * sc` directly as `i32`.
+(def xa-fs-wasm-push-scaled32 (idx sc fx acc)
+  (let ((a1 (xa-fs-wasm-push-i32-op idx fx acc)))
+    (cond ((equal sc 1) a1)
+          ((equal sc 2) (cons 116 (xa-obj-wasm-i32-const 1 a1)))
+          ((equal sc 4) (cons 116 (xa-obj-wasm-i32-const 2 a1)))
+          ((equal sc 8) (cons 116 (xa-obj-wasm-i32-const 3 a1)))
+          ((equal sc 16) (cons 116 (xa-obj-wasm-i32-const 4 a1)))
+          ((equal sc 32) (cons 116 (xa-obj-wasm-i32-const 5 a1)))
+          ((equal sc 64) (cons 116 (xa-obj-wasm-i32-const 6 a1)))
+          (t (cons 108 (xa-obj-wasm-i32-const sc a1))))))
+
+;; Pick a private symbol name for the `-Os` outlined u32 guard helper not colliding with any user leaf.
+(def xa-fs-wasm-chk-sym (leaves cand)
+  (if (xa-fs-wasm-leaf-emit-has-p leaves cand) (xa-fs-wasm-chk-sym leaves (cat cand "_")) cand))
+
+(def- xa-fs-wasm-leaf-emit-has-p (leaves nm)
+  (cond ((null leaves) nil)
+        ((equal (nth 1 (car leaves)) nm) t)
+        (t (xa-fs-wasm-leaf-emit-has-p (cdr leaves) nm))))
+
+;; Exact `floor((2^64 - 1) / k)` for `k >= 2`, computed without signed-i64 overflow.
+(def- xa-fs-wasm-u64max-div (k)
+  (let ((q (/ 9223372036854775807 k)) (r (mod 9223372036854775807 k)))
+    (+ (+ q q) (/ (+ (+ r r) 1) k))))
+
+;; Sound unsigned upper bound of instruction `ins`'s destination `d0` (type `dt`), or nil.
+(def- xa-fs-wasm-inst-ub (ins gub bub bslb sub-def wkey amap zx)
+  (let* ((op (str (xa-air-inst-op ins))) (args (xa-air-inst-args ins)) (dsts (xa-air-inst-dsts ins))
+         (d0 (if (pairp dsts) (xa-air-v-dst-name (car dsts)) nil))
+         (rty (if (pairp dsts) (xa-air-v-param-type (car dsts)) "i64"))
+         (dt (if (pairp rty) "" (str rty)))
+         (i64p (or (equal dt "i64") (equal dt "ptr"))))
+    (cond
+      ((or (null d0) (equal dt "")) nil)
+      ((equal dt "b1") 1)
+      ((or (equal op "l.alloca") (equal op "l.sym.addr")) 4294967295)
+      ((xa-set-has op " l.copy l.i64.to.ptr l.ptr.to.i64 ")
+       (xa-fs-wasm-ub-fit dt (xa-fs-wasm-op-ub (car args) gub bub bslb sub-def wkey)))
+      ((xa-set-has op " l.load l.load.imm l.load.vol l.loadx ")
+       (let ((zw (get zx d0)))
+         (cond ((equal zw 8) 255) ((equal zw 16) 65535) ((equal zw 32) 4294967295) (t nil))))
+      ((equal op "l.zext")
+       (let* ((src (if (and (pairp args) (eq (xa-air-v-op-tag (car args)) 'imm-type)) (nth 1 args) (car args)))
+              (sty (if (eq (xa-air-v-op-tag src) 'var) (let ((t0 (get amap (xa-air-v-op-arg1 src)))) (if (null t0) "i64" t0)) "i64"))
+              (zm (xa-fs-wasm-zmask-ub sty))
+              (ms (xa-fs-wasm-op-ub src gub bub bslb sub-def wkey)))
+         (xa-fs-wasm-ub-fit dt (xa-fs-wasm-min-ub ms zm))))
+      ((equal op "l.and")
+       (let ((ma (xa-fs-wasm-op-ub (nth 0 args) gub bub bslb sub-def wkey))
+             (mb (xa-fs-wasm-op-ub (nth 1 args) gub bub bslb sub-def wkey)))
+         (xa-fs-wasm-ub-fit dt (xa-fs-wasm-min-ub ma mb))))
+      ((or (equal op "l.or") (equal op "l.xor"))
+       (let ((ma (xa-fs-wasm-op-ub (nth 0 args) gub bub bslb sub-def wkey))
+             (mb (xa-fs-wasm-op-ub (nth 1 args) gub bub bslb sub-def wkey)))
+         (cond ((or (null ma) (null mb)) nil)
+               ((and (<= ma 4294967295) (<= mb 4294967295))
+                (let ((s (+ ma mb))) (xa-fs-wasm-ub-fit dt (if (< s 4294967295) s 4294967295))))
+               ((<= ma (- 9223372036854775807 mb)) (xa-fs-wasm-ub-fit dt (+ ma mb)))
+               (t nil))))
+      ((and (equal op "l.shr") i64p)
+       (let ((ma (xa-fs-wasm-op-ub (nth 0 args) gub bub bslb sub-def wkey))
+             (a1 (nth 1 args)))
+         (if (eq (xa-air-v-op-tag a1) 'imm-i)
+           (let ((s (xa-fs-wasm-sh64 (xa-air-v-op-arg1 a1))))
+             (cond ((not (null ma)) (/ ma (xa-fs-wasm-pow2 s 1)))
+                   ((fx>= s 1) (/ 9223372036854775807 (xa-fs-wasm-pow2 (fx- s 1) 1)))
+                   (t nil)))
+           ma)))
+      ((and (equal op "l.urem") i64p)
+       (let ((ma (xa-fs-wasm-op-ub (nth 0 args) gub bub bslb sub-def wkey))
+             (mb (xa-fs-wasm-op-ub (nth 1 args) gub bub bslb sub-def wkey)))
+         (if (and (not (null mb)) (>= mb 1)) (xa-fs-wasm-min-ub ma (- mb 1)) nil)))
+      ((and (equal op "l.udiv") i64p)
+       (let ((ma (xa-fs-wasm-op-ub (nth 0 args) gub bub bslb sub-def wkey))
+             (a1 (nth 1 args)))
+         (cond ((and (eq (xa-air-v-op-tag a1) 'imm-i) (>= (xa-air-v-op-arg1 a1) 2))
+                (let ((k (xa-air-v-op-arg1 a1))) (if (null ma) (xa-fs-wasm-u64max-div k) (/ ma k))))
+               ((and (eq (xa-air-v-op-tag a1) 'imm-i) (= (xa-air-v-op-arg1 a1) 1)) ma)
+               (t ma))))
+      ((or (equal op "l.add") (equal op "l.ptr.add"))
+       (let ((ma (xa-fs-wasm-op-ub (nth 0 args) gub bub bslb sub-def wkey))
+             (mb (xa-fs-wasm-op-ub (nth 1 args) gub bub bslb sub-def wkey)))
+         (if (and (not (null ma)) (not (null mb)) (<= ma (- 9223372036854775807 mb)))
+           (xa-fs-wasm-ub-fit dt (+ ma mb)) nil)))
+      ((equal op "l.mul")
+       (let ((ma (xa-fs-wasm-op-ub (nth 0 args) gub bub bslb sub-def wkey))
+             (mb (xa-fs-wasm-op-ub (nth 1 args) gub bub bslb sub-def wkey)))
+         (cond ((or (null ma) (null mb)) nil)
+               ((or (= ma 0) (= mb 0)) 0)
+               ((<= ma (/ 9223372036854775807 mb)) (xa-fs-wasm-ub-fit dt (* ma mb)))
+               (t nil))))
+      ((and (equal op "l.shl") i64p (eq (xa-air-v-op-tag (nth 1 args)) 'imm-i))
+       (let ((ma (xa-fs-wasm-op-ub (nth 0 args) gub bub bslb sub-def wkey))
+             (s (xa-fs-wasm-sh64 (xa-air-v-op-arg1 (nth 1 args)))))
+         (cond ((null ma) nil)
+               ((fx= s 0) ma)
+               (t (let ((p2 (xa-fs-wasm-pow2 s 1)))
+                    (if (<= ma (/ 9223372036854775807 p2)) (* ma p2) nil))))))
+      ((equal op "l.select")
+       (let ((mt (xa-fs-wasm-op-ub (nth 1 args) gub bub bslb sub-def wkey))
+             (mf (xa-fs-wasm-op-ub (nth 2 args) gub bub bslb sub-def wkey)))
+         (if (and (not (null mt)) (not (null mf))) (xa-fs-wasm-ub-fit dt (if (> mt mf) mt mf)) nil)))
+      ((xa-set-has op " l.clz l.ctz l.popcnt ") (xa-fs-wasm-ub-fit dt 64))
+      ((and (equal op "l.rotr32") (equal dt "i64")) 4294967295)
+      (t nil))))
+
+;; Record affine decomposition `d0 == root * scale + disp (mod 2^64)` (`1 <= scale <= 64`,
+;; `-2147483648 <= disp <= 4294967295`) for `i64`/`ptr` defs in `aff-def`.
+(def- xa-fs-wasm-aff-step (ins aff-def wkey)
+  (let* ((op (str (xa-air-inst-op ins)))
+         (args (xa-air-inst-args ins))
+         (dsts (xa-air-inst-dsts ins))
+         (d0 (if (pairp dsts) (xa-air-v-dst-name (car dsts)) nil))
+         (rty (if (pairp dsts) (xa-air-v-param-type (car dsts)) ""))
+         (dt (if (pairp rty) "" (str rty))))
+    (cond
+      ((or (null d0) (not (or (equal dt "i64") (equal dt "ptr")))) aff-def)
+      ((and (xa-set-has op " l.copy l.i64.to.ptr l.ptr.to.i64 ") (pairp args) (eq (xa-air-v-op-tag (car args)) 'var))
+       (let ((af (get aff-def (xa-air-v-op-arg1 (car args))))) (if (null af) aff-def (put aff-def d0 af))))
+      ((or (equal op "l.add") (equal op "l.ptr.add"))
+       (let* ((a0 (nth 0 args)) (a1 (nth 1 args))
+              (vop (cond ((and (eq (xa-air-v-op-tag a0) 'var) (eq (xa-air-v-op-tag a1) 'imm-i)) a0)
+                         ((and (eq (xa-air-v-op-tag a1) 'var) (eq (xa-air-v-op-tag a0) 'imm-i)) a1) (t nil)))
+              (k (if (null vop) 0 (xa-air-v-op-arg1 (if (eq vop a0) a1 a0)))))
+         (if (or (null vop) (< k -2147483648) (> k 4294967295))
+           aff-def
+           (let* ((vn (xa-air-v-op-arg1 vop)) (af (get aff-def vn)))
+             (if (null af)
+               (put aff-def d0 (list (xa-fs-wasm-wroot-m vn wkey) 1 k))
+               (let ((nd (+ (nth 2 af) k)))
+                 (if (and (>= nd -2147483648) (<= nd 4294967295))
+                   (put aff-def d0 (list (nth 0 af) (nth 1 af) nd))
+                   aff-def)))))))
+      ((or (equal op "l.shl") (equal op "l.mul"))
+       (let* ((a0 (nth 0 args)) (a1 (nth 1 args))
+              (vop (cond ((and (eq (xa-air-v-op-tag a0) 'var) (eq (xa-air-v-op-tag a1) 'imm-i)) a0)
+                         ((and (equal op "l.mul") (eq (xa-air-v-op-tag a1) 'var) (eq (xa-air-v-op-tag a0) 'imm-i)) a1)
+                         (t nil)))
+              (rawk (if (null vop) -1 (xa-air-v-op-arg1 (if (eq vop a0) a1 a0))))
+              (sc (cond ((null vop) -1)
+                        ((equal op "l.shl") (if (and (>= rawk 0) (<= rawk 6)) (fxshl 1 rawk) -1))
+                        ((and (>= rawk 1) (<= rawk 64)) rawk)
+                        (t -1))))
+         (if (fx< sc 1)
+           aff-def
+           (let* ((vn (xa-air-v-op-arg1 vop)) (af (get aff-def vn)))
+             (if (null af)
+               (put aff-def d0 (list (xa-fs-wasm-wroot-m vn wkey) sc 0))
+               (let ((nsc (* (nth 1 af) sc)) (nd (* (nth 2 af) sc)))
+                 (if (and (<= nsc 64) (>= nd -2147483648) (<= nd 4294967295))
+                   (put aff-def d0 (list (nth 0 af) nsc nd))
+                   aff-def)))))))
+      (t aff-def))))
+
+;; Record `sub-def[d0] = (root . W)` and `cmp-def[d0] = (list op a0 a1)` for `i64`/`ptr` ops.
+(def- xa-fs-wasm-meta-step (ins sub-def cmp-def wkey amap)
+  (let* ((op (str (xa-air-inst-op ins))) (args (xa-air-inst-args ins)) (dsts (xa-air-inst-dsts ins))
+         (d0 (if (pairp dsts) (xa-air-v-dst-name (car dsts)) nil))
+         (rty (if (pairp dsts) (xa-air-v-param-type (car dsts)) ""))
+         (dt (if (pairp rty) "" (str rty))))
+    (cond
+      ((null d0) (cons sub-def cmp-def))
+      ((and (equal op "l.sub") (or (equal dt "i64") (equal dt "ptr"))
+            (eq (xa-air-v-op-tag (nth 0 args)) 'var) (eq (xa-air-v-op-tag (nth 1 args)) 'imm-i)
+            (>= (xa-air-v-op-arg1 (nth 1 args)) 0))
+       (cons (put sub-def d0 (cons (xa-fs-wasm-wroot-m (xa-air-v-op-arg1 (nth 0 args)) wkey) (xa-air-v-op-arg1 (nth 1 args))))
+         cmp-def))
+      ((xa-set-has op " l.ult l.ule l.ugt l.uge l.eq l.lt l.le l.gt l.ge ")
+       (let* ((a0 (nth 0 args)) (a1 (nth 1 args))
+              (oty (cond ((eq (xa-air-v-op-tag a0) 'var) (let ((t0 (get amap (xa-air-v-op-arg1 a0)))) (if (null t0) "i64" t0)))
+                         ((eq (xa-air-v-op-tag a1) 'var) (let ((t0 (get amap (xa-air-v-op-arg1 a1)))) (if (null t0) "i64" t0)))
+                         (t "i64"))))
+         (if (or (equal oty "i64") (equal oty "ptr"))
+           (cons sub-def (put cmp-def d0 (list op a0 a1)))
+           (cons sub-def cmp-def))))
+      (t (cons sub-def cmp-def)))))
+
+;; One-pass instruction scan building `(list gub sub-def cmp-def aff-def)`.
+(def- xa-fs-wasm-rng-scan-insts (insts i n wkey amap zx st)
+  (if (fx>= i n)
+    st
+    (let* ((ins (xa-air-v-inst-at insts i))
+           (gub (nth 0 st)) (sdef (nth 1 st)) (cdef (nth 2 st)) (adef (nth 3 st))
+           (ds (xa-air-inst-dsts ins))
+           (d0 (if (pairp ds) (xa-air-v-dst-name (car ds)) nil))
+           (m (xa-fs-wasm-inst-ub ins gub nil nil sdef wkey amap zx))
+           (gub1 (if (or (null d0) (null m)) gub (put gub d0 (xa-fs-wasm-min-ub (get gub d0) m))))
+           (sc (xa-fs-wasm-meta-step ins sdef cdef wkey amap))
+           (adef1 (xa-fs-wasm-aff-step ins adef wkey)))
+      (xa-fs-wasm-rng-scan-insts insts (fx+ i 1) n wkey amap zx (list gub1 (car sc) (cdr sc) adef1)))))
+
+;; Scan all blocks `bi..nb-1` for SSA-global `gub`, `sub-def`, `cmp-def`, `aff-def`.
+(def- xa-fs-wasm-rng-scan-blks (blks bi nb wkey amap zx st)
+  (if (fx>= bi nb)
+    st
+    (let ((insts (xa-air-blk-insts (xa-air-v-blk-at blks bi))))
+      (xa-fs-wasm-rng-scan-blks blks (fx+ bi 1) nb wkey amap zx
+        (xa-fs-wasm-rng-scan-insts insts 0 (xa-air-v-ninsts insts) wkey amap zx st)))))
+
+;; Refresh `gub` over all blocks `bi..nb-1` after IV bounds are discovered.
+(def- xa-fs-wasm-gub-refresh-insts (insts i n sdef wkey amap zx gub)
+  (if (fx>= i n)
+    gub
+    (let* ((ins (xa-air-v-inst-at insts i)) (ds (xa-air-inst-dsts ins))
+           (d0 (if (pairp ds) (xa-air-v-dst-name (car ds)) nil))
+           (m (if (null d0) nil (xa-fs-wasm-inst-ub ins gub nil nil sdef wkey amap zx))))
+      (xa-fs-wasm-gub-refresh-insts insts (fx+ i 1) n sdef wkey amap zx
+        (if (null m) gub (put gub d0 (xa-fs-wasm-min-ub (get gub d0) m)))))))
+
+(def- xa-fs-wasm-gub-refresh (blks bi nb sdef wkey amap zx gub)
+  (if (fx>= bi nb)
+    gub
+    (let ((insts (xa-air-blk-insts (xa-air-v-blk-at blks bi))))
+      (xa-fs-wasm-gub-refresh blks (fx+ bi 1) nb sdef wkey amap zx
+        (xa-fs-wasm-gub-refresh-insts insts 0 (xa-air-v-ninsts insts) sdef wkey amap zx gub)))))
+
+;; Edge argument list passed from predecessor block `pbi` to target block `tbi`, or nil.
+(def- xa-fs-wasm-edge-args-to (pblk tbi bidx)
+  (let* ((tm (xa-air-blk-term pblk)) (op (if (null tm) "" (str (xa-air-term-op tm)))) (ta (if (null tm) nil (xa-air-term-args tm))))
+    (cond
+      ((and (equal op "jump") (equal (get bidx (str (xa-air-v-op-arg1 (car ta)))) tbi)) (nth 2 (car ta)))
+      ((equal op "br")
+       (let ((bt (nth 1 ta)) (bf (nth 2 ta)))
+         (cond ((equal (get bidx (str (xa-air-v-op-arg1 bt))) tbi) (nth 2 bt))
+               ((equal (get bidx (str (xa-air-v-op-arg1 bf))) tbi) (nth 2 bf))
+               (t nil))))
+      (t nil))))
+
+;; Check whether structured loop header `h` enforces `p <s bound` (returning `(cons t bound)`) on its body edge
+;; while exiting strictly outside `[h, lend-h]`, else nil.
+(def- xa-fs-wasm-iv-guard-bound (hblk h lend-h pnm bidx cdef)
+  (let* ((tm (xa-air-blk-term hblk))
+         (op (if (null tm) "" (str (xa-air-term-op tm))))
+         (ta (if (null tm) nil (xa-air-term-args tm)))
+         (cv (if (and (equal op "br") (eq (xa-air-v-op-tag (nth 0 ta)) 'var)) (xa-air-v-op-arg1 (nth 0 ta)) nil))
+         (ci (if (null cv) nil (get cdef cv))))
+    (if (null ci)
+      nil
+      (let* ((ti (get bidx (str (xa-air-v-op-arg1 (nth 1 ta)))))
+             (fi (get bidx (str (xa-air-v-op-arg1 (nth 2 ta)))))
+             (t-in (and (fx> ti h) (fx<= ti lend-h) (or (fx< fi h) (fx> fi lend-h))))
+             (f-in (and (fx> fi h) (fx<= fi lend-h) (or (fx< ti h) (fx> ti lend-h))))
+             (cop (nth 0 ci)) (a0 (nth 1 ci)) (a1 (nth 2 ci))
+             (p0 (and (eq (xa-air-v-op-tag a0) 'var) (equal (xa-air-v-op-arg1 a0) pnm)))
+             (p1 (and (eq (xa-air-v-op-tag a1) 'var) (equal (xa-air-v-op-arg1 a1) pnm))))
+        (cond
+          ((and t-in p0 (equal cop "l.lt")) (cons t a1))
+          ((and t-in p1 (equal cop "l.gt")) (cons t a0))
+          ((and f-in p0 (equal cop "l.ge")) (cons t a1))
+          ((and f-in p1 (equal cop "l.le")) (cons t a0))
+          (t nil))))))
+
+;; Check whether bottom-tested loop backedge `back -> h` enforces `p_next <s bound` (returning `(cons t bound)`), else nil.
+(def- xa-fs-wasm-iv-back-bound (bblk h pnext bidx cdef)
+  (let* ((tm (xa-air-blk-term bblk))
+         (op (if (null tm) "" (str (xa-air-term-op tm))))
+         (ta (if (null tm) nil (xa-air-term-args tm)))
+         (cv (if (and (equal op "br") (eq (xa-air-v-op-tag (nth 0 ta)) 'var)) (xa-air-v-op-arg1 (nth 0 ta)) nil))
+         (ci (if (null cv) nil (get cdef cv))))
+    (if (null ci)
+      nil
+      (let* ((ti (get bidx (str (xa-air-v-op-arg1 (nth 1 ta)))))
+             (fi (get bidx (str (xa-air-v-op-arg1 (nth 2 ta)))))
+             (t-bk (and (equal ti h) (not (equal fi h))))
+             (f-bk (and (equal fi h) (not (equal ti h))))
+             (cop (nth 0 ci)) (a0 (nth 1 ci)) (a1 (nth 2 ci))
+             (p0 (and (eq (xa-air-v-op-tag a0) 'var) (equal (xa-air-v-op-arg1 a0) pnext)))
+             (p1 (and (eq (xa-air-v-op-tag a1) 'var) (equal (xa-air-v-op-arg1 a1) pnext))))
+        (cond
+          ((and t-bk p0 (equal cop "l.lt")) (cons t a1))
+          ((and t-bk p1 (equal cop "l.gt")) (cons t a0))
+          ((and f-bk p0 (equal cop "l.ge")) (cons t a1))
+          ((and f-bk p1 (equal cop "l.le")) (cons t a0))
+          (t nil))))))
+
+;; Prove non-negative `gub` for monotone signed-guarded IV block params of structured loop header `h`
+;; (both top-tested `h` guards `p <s bound` and rotated bottom-tested `back -> h` guards `p_next <s bound`).
+(def- xa-fs-wasm-iv-params (ps e0s e1s hblk bblk h lend-h bidx gub cdef adef wkey)
+  (if (or (null ps) (null e0s) (null e1s))
+    gub
+    (let* ((p (car ps)) (pnm (xa-air-v-param-name p))
+           (pty (let ((rt (xa-air-v-param-type p))) (if (pairp rt) "" (str rt))))
+           (i64p (or (equal pty "i64") (equal pty "ptr")))
+           (u0 (if i64p (xa-fs-wasm-op-ub (car e0s) gub nil nil nil wkey) nil))
+           (e1 (car e1s))
+           (pnext (if (eq (xa-air-v-op-tag e1) 'var) (xa-air-v-op-arg1 e1) nil))
+           (af (if (and (not (null u0)) (not (null pnext))) (get adef pnext) nil))
+           (step (if (and (not (null af)) (equal (nth 0 af) (xa-fs-wasm-wroot-m pnm wkey))
+                          (fx= (nth 1 af) 1) (> (nth 2 af) 0))
+                   (nth 2 af) 0))
+           (gbh (if (> step 0) (xa-fs-wasm-iv-guard-bound hblk h lend-h pnm bidx cdef) nil))
+           (gbb (if (and (> step 0) (null gbh) (<= u0 (- 9223372036854775807 step)))
+                  (xa-fs-wasm-iv-back-bound bblk h pnext bidx cdef) nil))
+           (gb (if (not (null gbh)) gbh gbb))
+           (bot-p (and (null gbh) (not (null gbb))))
+           (mb (if (null gb) nil (xa-fs-wasm-op-ub (cdr gb) gub nil nil nil wkey)))
+           (ok (and (not (null gb))
+                    (or (= step 1) (and (not (null mb)) (<= mb (- 9223372036854775807 step))))))
+           (ubv (cond ((not ok) nil)
+                      ((and (not (null mb)) (<= mb (- 9223372036854775807 step)))
+                       (let ((hi (if bot-p (if (>= mb 1) (- mb 1) 0) (+ mb (- step 1)))))
+                         (if (> u0 hi) u0 hi)))
+                      (t 9223372036854775807))))
+      (xa-fs-wasm-iv-params (cdr ps) (cdr e0s) (cdr e1s) hblk bblk h lend-h bidx
+        (if (null ubv) gub (put gub pnm (xa-fs-wasm-min-ub (get gub pnm) ubv))) cdef adef wkey))))
+
+;; Discover sound non-negative monotone loop IVs across structured loop headers `bi..nb-1`.
+(def- xa-fs-wasm-iv-bounds (blks bi nb lend preds bidx bparams gub cdef adef wkey)
+  (if (fx>= bi nb)
+    gub
+    (let* ((le (get lend bi)) (ps (get preds bi))
+           (ok (and (not (null le)) (pairp ps) (pairp (cdr ps)) (null (cdr (cdr ps))))))
+      (if (not ok)
+        (xa-fs-wasm-iv-bounds blks (fx+ bi 1) nb lend preds bidx bparams gub cdef adef wkey)
+        (let* ((p0 (nth 0 ps)) (p1 (nth 1 ps))
+               (pre (if (fx< p0 p1) p0 p1)) (back (if (fx< p0 p1) p1 p0)))
+          (if (and (fx< pre bi) (fx>= back bi) (fx<= back le))
+            (let ((bblk (xa-air-v-blk-at blks back))
+                  (e0s (xa-fs-wasm-edge-args-to (xa-air-v-blk-at blks pre) bi bidx))
+                  (e1s (xa-fs-wasm-edge-args-to (xa-air-v-blk-at blks back) bi bidx)))
+              (xa-fs-wasm-iv-bounds blks (fx+ bi 1) nb lend preds bidx bparams
+                (xa-fs-wasm-iv-params (get bparams bi) e0s e1s (xa-air-v-blk-at blks bi) bblk bi le bidx gub cdef adef wkey)
+                cdef adef wkey))
+            (xa-fs-wasm-iv-bounds blks (fx+ bi 1) nb lend preds bidx bparams gub cdef adef wkey)))))))
+
+;; Put tighter `ub` into `m` (capped at 32 keys for O(1) map operations).
+(def- xa-fs-wasm-put-ub (m k v)
+  (if (or (null v) (< v 0))
+    m
+    (let ((o (get m k)))
+      (cond ((not (null o)) (if (< v o) (put m k v) m))
+            ((fx< (map-len m) 32) (put m k v))
+            (t m)))))
+
+;; Put tighter (larger) `slb` into `m` (capped at 32 keys).
+(def- xa-fs-wasm-put-slb (m k v)
+  (if (or (null v) (< v 0))
+    m
+    (let ((o (get m k)))
+      (cond ((not (null o)) (if (> v o) (put m k v) m))
+            ((fx< (map-len m) 32) (put m k v))
+            (t m)))))
+
+;; Apply one unsigned bound `x <=u M` (if `x` is var) and signed lower bound `x >=s L` onto `(cons bub bslb)`.
+(def- xa-fs-wasm-add-ub-op (op m st wkey)
+  (if (and (not (null m)) (>= m 0) (eq (xa-air-v-op-tag op) 'var))
+    (cons (xa-fs-wasm-put-ub (car st) (xa-fs-wasm-wroot-m (xa-air-v-op-arg1 op) wkey) m) (cdr st))
+    st))
+
+(def- xa-fs-wasm-add-slb-op (op l st wkey)
+  (if (and (not (null l)) (>= l 0) (eq (xa-air-v-op-tag op) 'var))
+    (let ((rk (xa-fs-wasm-wroot-m (xa-air-v-op-arg1 op) wkey)))
+      (cons (xa-fs-wasm-put-ub (car st) rk 9223372036854775807) (xa-fs-wasm-put-slb (cdr st) rk l)))
+    st))
+
+;; Apply branch-dominated range facts for comparison `(cop a0 a1)` taken on `true-p` side onto `st = (cons bub bslb)`.
+(def- xa-fs-wasm-apply-cmp (cop a0 a1 true-p gub st sdef wkey)
+  (let* ((bub (car st)) (bslb (cdr st))
+         (m0 (xa-fs-wasm-op-ub a0 gub bub bslb sdef wkey))
+         (m1 (xa-fs-wasm-op-ub a1 gub bub bslb sdef wkey))
+         (k0 (if (eq (xa-air-v-op-tag a0) 'imm-i) (xa-air-v-op-arg1 a0) nil))
+         (k1 (if (eq (xa-air-v-op-tag a1) 'imm-i) (xa-air-v-op-arg1 a1) nil)))
+    (cond
+      ((and (equal cop "l.eq") true-p)
+       (xa-fs-wasm-add-ub-op a1 m0 (xa-fs-wasm-add-ub-op a0 m1 st wkey) wkey))
+      ((or (and (equal cop "l.ule") true-p) (and (equal cop "l.ugt") (not true-p)))
+       (xa-fs-wasm-add-ub-op a0 m1 st wkey))
+      ((or (and (equal cop "l.ult") true-p) (and (equal cop "l.uge") (not true-p)))
+       (if (and (not (null m1)) (>= m1 1)) (xa-fs-wasm-add-ub-op a0 (- m1 1) st wkey) st))
+      ((or (and (equal cop "l.uge") true-p) (and (equal cop "l.ult") (not true-p)))
+       (xa-fs-wasm-add-ub-op a1 m0 st wkey))
+      ((or (and (equal cop "l.ugt") true-p) (and (equal cop "l.ule") (not true-p)))
+       (if (and (not (null m0)) (>= m0 1)) (xa-fs-wasm-add-ub-op a1 (- m0 1) st wkey) st))
+      ((or (and (equal cop "l.ge") true-p) (and (equal cop "l.lt") (not true-p)))
+       (let ((s1 (if (and (not (null k1)) (>= k1 0)) (xa-fs-wasm-add-slb-op a0 k1 st wkey) st)))
+         (if (and (not (null m1)) (not (null m0))) (xa-fs-wasm-add-ub-op a1 m0 s1 wkey) s1)))
+      ((or (and (equal cop "l.gt") true-p) (and (equal cop "l.le") (not true-p)))
+       (let ((s1 (if (and (not (null k1)) (>= k1 -1) (< k1 9223372036854775807))
+                   (xa-fs-wasm-add-slb-op a0 (+ k1 1) st wkey) st)))
+         (if (and (not (null m1)) (not (null m0)) (>= m0 1)) (xa-fs-wasm-add-ub-op a1 (- m0 1) s1 wkey) s1)))
+      ((or (and (equal cop "l.le") true-p) (and (equal cop "l.gt") (not true-p)))
+       (let ((s1 (if (and (not (null k0)) (>= k0 0)) (xa-fs-wasm-add-slb-op a1 k0 st wkey) st)))
+         (if (and (not (null m0)) (not (null m1))) (xa-fs-wasm-add-ub-op a0 m1 s1 wkey) s1)))
+      ((or (and (equal cop "l.lt") true-p) (and (equal cop "l.ge") (not true-p)))
+       (let ((s1 (if (and (not (null k0)) (>= k0 -1) (< k0 9223372036854775807))
+                   (xa-fs-wasm-add-slb-op a1 (+ k0 1) st wkey) st)))
+         (if (and (not (null m0)) (not (null m1)) (>= m1 1)) (xa-fs-wasm-add-ub-op a0 (- m1 1) s1 wkey) s1)))
+      (t st))))
+
+;; Derive range state flowing along CFG edge `pbi -> tbi` from predecessor out-state `pst`.
+(def- xa-fs-wasm-edge-rng (pbi tbi blks bidx gub pst sdef cdef wkey)
+  (let* ((tm (xa-air-blk-term (xa-air-v-blk-at blks pbi)))
+         (op (if (null tm) "" (str (xa-air-term-op tm))))
+         (ta (if (null tm) nil (xa-air-term-args tm))))
+    (if (not (equal op "br"))
+      pst
+      (let* ((ti (get bidx (str (xa-air-v-op-arg1 (nth 1 ta)))))
+             (fi (get bidx (str (xa-air-v-op-arg1 (nth 2 ta)))))
+             (c (nth 0 ta))
+             (ci (if (and (not (equal ti fi)) (eq (xa-air-v-op-tag c) 'var)) (get cdef (xa-air-v-op-arg1 c)) nil)))
+        (cond ((null ci) pst)
+              ((equal ti tbi) (xa-fs-wasm-apply-cmp (nth 0 ci) (nth 1 ci) (nth 2 ci) t gub pst sdef wkey))
+              ((equal fi tbi) (xa-fs-wasm-apply-cmp (nth 0 ci) (nth 1 ci) (nth 2 ci) nil gub pst sdef wkey))
+              (t pst))))))
+
+;; Meet (join across paths) of two `(cons bub bslb)` states: `ub` takes max, `slb` takes min.
+(def- xa-fs-wasm-rng-meet (a b)
+  (cons
+    (if (or (fx= (map-len (car a)) 0) (fx= (map-len (car b)) 0))
+      (map)
+      (map-fold (lambda (acc k v) (let ((w (get (car b) k))) (if (null w) acc (put acc k (if (> w v) w v))))) (map) (car a)))
+    (if (or (fx= (map-len (cdr a)) 0) (fx= (map-len (cdr b)) 0))
+      (map)
+      (map-fold (lambda (acc k v) (let ((w (get (cdr b) k))) (if (null w) acc (put acc k (if (< w v) w v))))) (map) (cdr a)))))
+
+;; Equality of two `(cons bub bslb)` states.
+(def- xa-fs-wasm-rng-eq (a b)
+  (and (xa-fs-wasm-weq (car a) (car b)) (xa-fs-wasm-weq (cdr a) (cdr b))))
+
+;; Kill block parameter names `ps` from `(cons bub bslb)`.
+(def- xa-fs-wasm-rng-kill-ps (ps st wkey)
+  (if (null ps)
+    st
+    (let ((rk (xa-fs-wasm-wroot-m (xa-air-v-param-name (car ps)) wkey)))
+      (xa-fs-wasm-rng-kill-ps (cdr ps) (cons (del (car st) rk) (del (cdr st) rk)) wkey))))
+
+;; Refine `bub` across instructions `i..n-1` of a block using local `bub`/`bslb`.
+(def- xa-fs-wasm-rng-insts (insts i n gub st sdef wkey amap zx)
+  (if (fx>= i n)
+    st
+    (let* ((ins (xa-air-v-inst-at insts i)) (ds (xa-air-inst-dsts ins))
+           (d0 (if (pairp ds) (xa-air-v-dst-name (car ds)) nil))
+           (m (if (null d0) nil (xa-fs-wasm-inst-ub ins gub (car st) (cdr st) sdef wkey amap zx)))
+           (gm (if (null d0) nil (get gub d0)))
+           (st1 (if (and (not (null m)) (or (null gm) (< m gm)))
+                  (cons (xa-fs-wasm-put-ub (car st) (xa-fs-wasm-wroot-m d0 wkey) m) (cdr st))
+                  st)))
+      (xa-fs-wasm-rng-insts insts (fx+ i 1) n gub st1 sdef wkey amap zx))))
+
+;; Incoming range state for block `bi`.
+(def- xa-fs-wasm-rng-in-ps (ps bi blks bidx outs gub sdef cdef wkey acc)
+  (if (null ps)
+    acc
+    (let ((o (get outs (car ps))))
+      (if (or (null o) (eq o 'top))
+        (xa-fs-wasm-rng-in-ps (cdr ps) bi blks bidx outs gub sdef cdef wkey acc)
+        (let ((eo (xa-fs-wasm-edge-rng (car ps) bi blks bidx gub o sdef cdef wkey)))
+          (xa-fs-wasm-rng-in-ps (cdr ps) bi blks bidx outs gub sdef cdef wkey
+            (if (eq acc 'top) eo (xa-fs-wasm-rng-meet acc eo))))))))
+
+;; One forward range dataflow pass over blocks `bi..nb-1`.
+(def- xa-fs-wasm-rng-pass (blks bi nb preds bidx outs gub sdef cdef wkey amap zx chg)
+  (if (fx>= bi nb)
+    (cons outs chg)
+    (let* ((fin0 (if (fx= bi 0) (cons (map) (map))
+                   (xa-fs-wasm-rng-in-ps (get preds bi) bi blks bidx outs gub sdef cdef wkey 'top)))
+           (blk (xa-air-v-blk-at blks bi))
+           (o (if (eq fin0 'top) 'top
+                (let ((st0 (xa-fs-wasm-rng-kill-ps (xa-air-blk-params blk) fin0 wkey))
+                      (insts (xa-air-blk-insts blk)))
+                  (xa-fs-wasm-rng-insts insts 0 (xa-air-v-ninsts insts) gub st0 sdef wkey amap zx))))
+           (old (get outs bi))
+           (same (or (and (eq o 'top) (eq old 'top)) (and (not (eq o 'top)) (not (eq old 'top)) (xa-fs-wasm-rng-eq o old)))))
+      (xa-fs-wasm-rng-pass blks (fx+ bi 1) nb preds bidx (if same outs (put outs bi o))
+        gub sdef cdef wkey amap zx (or chg (not same))))))
+
+;; Iterate range dataflow up to `fuel` passes; returns converged map or nil (soundly falls back to `gub` only).
+(def- xa-fs-wasm-rng-fix (blks nb preds bidx outs gub sdef cdef wkey amap zx fuel)
+  (if (fx<= fuel 0)
+    nil
+    (let ((r (xa-fs-wasm-rng-pass blks 0 nb preds bidx outs gub sdef cdef wkey amap zx nil)))
+      (if (cdr r) (xa-fs-wasm-rng-fix blks nb preds bidx (car r) gub sdef cdef wkey amap zx (fx- fuel 1)) (car r)))))
+
+;; Seed initial `gub` from `u32` map (`4294967295`) and `b1` vars (`1`).
+(def- xa-fs-wasm-seed-gub (u32m amap)
+  (let ((g0 (map-fold (lambda (acc k _v) (put acc k 4294967295)) (map) u32m)))
+    (map-fold (lambda (acc k ty) (if (equal ty "b1") (put acc k 1) acc)) g0 amap)))
+
+;; Compute sound range & affine plan `(list gub sub-def aff-def blk-rng)` for all blocks of a function. Strictly O(N).
+(def xa-fs-wasm-range-plan (blks nb preds cfg fx)
+  (let* ((wkey (get fx "wkey")) (amap (get fx "aty")) (zx (get fx "zx"))
+         (bidx (get fx "bidx")) (bparams (get fx "bparams"))
+         (g0 (xa-fs-wasm-seed-gub (get fx "u32") amap))
+         (sc (xa-fs-wasm-rng-scan-blks blks 0 nb wkey amap zx (list g0 (map) (map) (map))))
+         (g1 (nth 0 sc)) (sdef (nth 1 sc)) (cdef (nth 2 sc)) (adef (nth 3 sc))
+         (g2 (if (null cfg) g1 (xa-fs-wasm-iv-bounds blks 0 nb (nth 0 cfg) preds bidx bparams g1 cdef adef wkey)))
+         (g3 (if (fx= (map-len g2) (map-len g1)) g2 (xa-fs-wasm-gub-refresh blks 0 nb sdef wkey amap zx g2)))
+         (br (if (fx= (map-len cdef) 0) (map)
+               (let ((r (xa-fs-wasm-rng-fix blks nb preds bidx (xa-fs-wasm-wtop 0 nb (map)) g3 sdef cdef wkey amap zx 4)))
+                 (if (null r) (map) r)))))
+    (list g3 sdef adef br)))
+
+;;; ---- Dominated 32-bit wraparound guards, affine folding, and checked-i32 address reuse (`xa-fs-wasm-wplan`) ----
+;;; Supports scalar (`l.load*`/`l.store*`), indexed (`l.loadx`/`l.storex`), and 16B SIMD128 (`v.load`/`v.store`).
+;;; Under `xa-fs-wasm-engine-oob-p`:
+;;;   1. Direct affine folding: folds `disp > 0` into non-wrapping Wasm `memarg.offset` iff `base + root * sc`
+;;;      is statically proven `< 2^64 - disp` (impossible for negative component to wrap back into `[0, 2^32)`).
+;;;   2. Dominated relative affine folding: once dominating Site 1 proved `S1 = (base + root * sc + K1) mod 2^64`
+;;;      in `[0, 2^32 - 1]` and cached `ea32 = (i32)S1`, any dominated Site 2 with `K2 >= K1` (`0 <= K2 - K1 <= u32_max`)
+;;;      has exact `S2 = S1 + (K2 - K1)` (zero 64-bit wrap!) and reuses `ea32` with `memarg.offset = K2 - K1`.
+
+;; Length-prefixed injective composite guard key for dynamic/indexed `base + idx * scale + disp`.
 (def- xa-fs-wasm-ckey (rb ro sc dk)
   (let ((bs (str rb)) (os (str ro)))
     (cat "D:" (cat (str (len bs)) (cat ":" (cat bs (cat ":" (cat (str (len os))
       (cat ":" (cat os (cat ":" (cat (str sc) (cat ":" (str dk))))))))))))))
 
-;; Guard info `(list key ext comp-a comp-b)` for `ins` (`comp-b` nil for `"L:"` keys), or nil when `ins`
-;; has no trackable address guard. Under `xa-fs-wasm-engine-oob-p`, `u32` literal bases already emit zero guards
-;; and non-`u32` guards only check `(ea >> 32) == 0` (extent-independent, recorded as `1`).
-(def- xa-fs-wasm-acc-info (ins fx)
+;; Length-prefixed injective affine-family key `F:base:root:scale` for dominated relative-offset reuse.
+(def- xa-fs-wasm-fkey (rb ro sc)
+  (let ((bs (str rb)) (os (str ro)))
+    (cat "F:" (cat (str (len bs)) (cat ":" (cat bs (cat ":" (cat (str (len os))
+      (cat ":" (cat os (cat ":" (str sc))))))))))))
+
+;; True when `base + r * sc` is statically proven `< 2^64 - K` for `0 < K <= 2^32 - 1` (zero wraparound cancellation).
+(def- xa-fs-wasm-direct-fold-ok-p (mb mr sc k)
+  (and (> k 0) (<= k 4294967295) (>= sc 1) (not (null mb)) (not (null mr))
+       (<= mr (/ 9223372036854775807 sc))
+       (or (<= mb 4294967295) (<= mb (- 9223372036854775807 (* mr sc))))))
+
+;; True when `base + term` is statically proven `<= max-ea` (native wrap-free `i32.add`, zero guard).
+(def xa-fs-wasm-u32-sum-ok-p (mb mt max-ea)
+  (and (not (null mb)) (not (null mt)) (<= mb max-ea) (<= mt (- max-ea mb))))
+
+;; Look up `op` upper bound at block `bi` using `fx`'s range plan.
+(def- xa-fs-wasm-blk-ub (op bi fx)
+  (let* ((br (get (get fx "blk-rng") bi))
+         (st (if (or (null br) (eq br 'top)) nil br)))
+    (xa-fs-wasm-op-ub op (get fx "gub") (if (null st) nil (car st)) (if (null st) nil (cdr st))
+      (get fx "sub-def") (get fx "wkey"))))
+
+;; Guard/address info `(list kind key ext ca cb fam-key disp fold-spec)` for `ins` at block `bi`, or nil.
+(def- xa-fs-wasm-acc-info (ins bi fx)
   (let* ((op (str (xa-air-inst-op ins))) (args (xa-air-inst-args ins))
          (has-ty (and (pairp args) (eq (xa-air-v-op-tag (car args)) 'imm-type)))
          (rest (if has-ty (cdr args) args))
          (eng-p (xa-fs-wasm-engine-oob-p fx))
          (ld-p (xa-set-has op " l.load l.load.imm l.load.vol "))
-         (st-p (xa-set-has op " l.store l.store.vol ")))
+         (st-p (xa-set-has op " l.store l.store.vol "))
+         (vld-p (equal op "v.load"))
+         (vst-p (equal op "v.store")))
     (cond
-      ((xa-set-has op " l.loadx l.storex ") (xa-fs-wasm-accx-info ins op rest has-ty args eng-p fx))
-      ((and (or ld-p st-p) (eq (xa-air-v-op-tag (nth 0 rest)) 'var))
-       (let* ((mty (cond (has-ty (str (xa-air-v-op-arg1 (car args))))
-                         (st-p (xa-fs-wasm-op-aty (nth 2 rest) fx))
-                         (t (str (xa-air-v-param-type (car (xa-air-inst-dsts ins)))))))
-              (nb (xa-fs-wasm-mty-bytes mty))
-              (kind (xa-fs-wasm-addr-kind (nth 0 rest) (nth 1 rest) nb (xa-set-has op " l.load l.load.imm ") fx)))
+      ((xa-set-has op " l.loadx l.storex ") (xa-fs-wasm-accx-info ins bi op rest has-ty args eng-p fx))
+      ((and (or ld-p st-p vld-p vst-p) (eq (xa-air-v-op-tag (nth 0 rest)) 'var))
+       (let* ((nb (cond ((or vld-p vst-p) 16)
+                        (t (xa-fs-wasm-mty-bytes
+                             (cond (has-ty (str (xa-air-v-op-arg1 (car args))))
+                                   (st-p (xa-fs-wasm-op-aty (nth 2 rest) fx))
+                                   (t (str (xa-air-v-param-type (car (xa-air-inst-dsts ins))))))))))
+              (allow-ro (or (xa-set-has op " l.load l.load.imm ") vld-p))
+              (base (nth 0 rest)) (off (nth 1 rest))
+              (kind (xa-fs-wasm-addr-kind base off nb allow-ro fx)))
          (cond
            ((eq kind 'imm)
-            (if (and eng-p (xa-fs-wasm-u32-op-p (nth 0 rest) fx))
-              nil
-              (let ((rb (xa-fs-wasm-wroot (xa-air-v-op-arg1 (nth 0 rest)) fx)))
-                (list (cat "L:" (str rb)) (if eng-p 1 (+ (xa-air-v-op-arg1 (nth 1 rest)) nb)) rb nil))))
-           ((and (eq kind 'dyn) (eq (xa-air-v-op-tag (nth 1 rest)) 'var))
-            (let ((rb (xa-fs-wasm-wroot (xa-air-v-op-arg1 (nth 0 rest)) fx))
-                  (ro (xa-fs-wasm-wroot (xa-air-v-op-arg1 (nth 1 rest)) fx)))
-              (list (xa-fs-wasm-ckey rb ro 1 0) (if eng-p 1 nb) rb ro)))
+            (let ((mb (xa-fs-wasm-blk-ub base bi fx)) (ext (+ (xa-air-v-op-arg1 off) nb)))
+              (if (and (not (null mb)) (<= mb (if eng-p 4294967295 (- 4294967296 ext))))
+                nil
+                (let ((rb (xa-fs-wasm-wroot (xa-air-v-op-arg1 base) fx)))
+                  (list 'lit (cat "L:" (str rb)) (if eng-p 1 ext) rb nil nil 0 nil)))))
+           ((and (eq kind 'dyn) (eq (xa-air-v-op-tag off) 'var))
+            (let* ((rb (xa-fs-wasm-wroot (xa-air-v-op-arg1 base) fx))
+                   (onm (xa-air-v-op-arg1 off))
+                   (af (get (get fx "aff-def") onm))
+                   (ro (if (null af) (xa-fs-wasm-wroot onm fx) (nth 0 af)))
+                   (sc (if (null af) 1 (nth 1 af)))
+                   (dk (if (null af) 0 (nth 2 af)))
+                   (mb (xa-fs-wasm-blk-ub base bi fx))
+                   (mr (if (null af) nil (xa-fs-wasm-blk-ub (list 'var ro) bi fx)))
+                   (dfold (and eng-p (not (null af)) (xa-fs-wasm-direct-fold-ok-p mb mr sc dk)))
+                   (kdk (if dfold 0 dk))
+                   (fk (if (and eng-p (>= dk -2147483648) (<= dk 4294967295)) (xa-fs-wasm-fkey rb ro sc) nil)))
+              (list 'dyn (xa-fs-wasm-ckey rb ro sc kdk) (if eng-p 1 nb) rb ro fk dk
+                (if dfold (list ro sc dk) nil))))
            (t nil))))
       (t nil))))
 
-;; Guard info of indexed `l.loadx`/`l.storex` (`rest` = base idx scale [disp] [val]): exact `base + idx * scale +
-;; disp` key and width extent `nb` (matching the 64-bit effective address checked by `xa-fs-wasm-emit-addrx`).
-(def- xa-fs-wasm-accx-info (ins op rest has-ty args eng-p fx)
+;; Guard/address info of indexed `l.loadx`/`l.storex` (`rest` = base idx scale [disp] [val]).
+(def- xa-fs-wasm-accx-info (ins bi op rest has-ty args eng-p fx)
   (let* ((n (xa-list-len rest))
          (st-p (equal op "l.storex"))
          (disp (if (fx>= n (if st-p 5 4)) (nth 3 rest) '(imm-i 0)))
@@ -1370,32 +1969,46 @@
                     (t (str (xa-air-v-param-type (car (xa-air-inst-dsts ins))))))))
     (if (and (eq (xa-air-v-op-tag (nth 0 rest)) 'var) (eq (xa-air-v-op-tag (nth 1 rest)) 'var)
              (eq (xa-air-v-op-tag (nth 2 rest)) 'imm-i) (eq (xa-air-v-op-tag disp) 'imm-i))
-      (let ((rb (xa-fs-wasm-wroot (xa-air-v-op-arg1 (nth 0 rest)) fx))
-            (ro (xa-fs-wasm-wroot (xa-air-v-op-arg1 (nth 1 rest)) fx)))
-        (list (xa-fs-wasm-ckey rb ro (xa-air-v-op-arg1 (nth 2 rest)) (xa-air-v-op-arg1 disp))
-              (if eng-p 1 (xa-fs-wasm-mty-bytes mty)) rb ro))
+      (let* ((base (nth 0 rest)) (idx (nth 1 rest))
+             (rb (xa-fs-wasm-wroot (xa-air-v-op-arg1 base) fx))
+             (ro (xa-fs-wasm-wroot (xa-air-v-op-arg1 idx) fx))
+             (sc (xa-air-v-op-arg1 (nth 2 rest)))
+             (dk (xa-air-v-op-arg1 disp))
+             (mb (xa-fs-wasm-blk-ub base bi fx))
+             (mi (xa-fs-wasm-blk-ub idx bi fx))
+             (dfold (and eng-p (xa-fs-wasm-direct-fold-ok-p mb mi sc dk)))
+             (kdk (if dfold 0 dk))
+             (fk (if (and eng-p (>= sc 1) (>= dk -2147483648) (<= dk 4294967295)) (xa-fs-wasm-fkey rb ro sc) nil)))
+        (list 'dyn (xa-fs-wasm-ckey rb ro sc kdk) (if eng-p 1 (xa-fs-wasm-mty-bytes mty)) rb ro fk dk
+          (if dfold (list ro sc dk) nil)))
       nil)))
 
-;; Pre-pass over instructions `i..n-1` of block `bi`: record multi-use keys (`kcnt` = 1 or 2), first block (`kblk`),
-;; up to 64 cross-block keys (`xblk` mapping `key -> (cons ca cb)`), and whether any key repeats.
+;; Update count/first-block/cross-block tracking for key `k` (cap `128` cross-block keys).
+(def- xa-fs-wasm-wpre-key (k ca cb bi cnt blk xb)
+  (let ((c0 (get cnt k)))
+    (if (null c0)
+      (list (put cnt k 1) (put blk k bi) xb nil)
+      (let* ((c1 (if (fx= c0 1) (put cnt k 2) cnt))
+             (xb1 (if (and (not (equal (get blk k) bi)) (not (has xb k)) (fx< (map-len xb) 128))
+                    (put xb k (cons ca cb)) xb)))
+        (list c1 blk xb1 t)))))
+
+;; Pre-pass over instructions `i..n-1` of block `bi`: `(list kcnt kblk xblk fcnt fblk xfam any-act)`.
 (def- xa-fs-wasm-wpre-insts (insts i n bi fx st)
   (if (fx>= i n)
     st
-    (let ((inf (xa-fs-wasm-acc-info (xa-air-v-inst-at insts i) fx)))
+    (let ((inf (xa-fs-wasm-acc-info (xa-air-v-inst-at insts i) bi fx)))
       (if (null inf)
         (xa-fs-wasm-wpre-insts insts (fx+ i 1) n bi fx st)
-        (let* ((k (nth 0 inf)) (ca (nth 2 inf)) (cb (nth 3 inf))
-               (kcnt (nth 0 st)) (kblk (nth 1 st)) (xblk (nth 2 st)) (any2 (nth 3 st))
-               (c0 (get kcnt k)))
-          (if (null c0)
-            (xa-fs-wasm-wpre-insts insts (fx+ i 1) n bi fx
-              (list (put kcnt k 1) (put kblk k bi) xblk any2))
-            (let* ((kc1 (if (fx= c0 1) (put kcnt k 2) kcnt))
-                   (xb1 (if (and (not (equal (get kblk k) bi)) (not (has xblk k)) (fx< (map-len xblk) 64))
-                          (put xblk k (cons ca cb)) xblk)))
-              (xa-fs-wasm-wpre-insts insts (fx+ i 1) n bi fx (list kc1 kblk xb1 t)))))))))
+        (let* ((k (nth 1 inf)) (ca (nth 3 inf)) (cb (nth 4 inf)) (fk (nth 5 inf)) (fs (nth 7 inf))
+               (rk (xa-fs-wasm-wpre-key k ca cb bi (nth 0 st) (nth 1 st) (nth 2 st)))
+               (rf (if (null fk) (list (nth 3 st) (nth 4 st) (nth 5 st) nil)
+                     (xa-fs-wasm-wpre-key fk ca cb bi (nth 3 st) (nth 4 st) (nth 5 st))))
+               (act (or (nth 6 st) (nth 3 rk) (nth 3 rf) (not (null fs)))))
+          (xa-fs-wasm-wpre-insts insts (fx+ i 1) n bi fx
+            (list (nth 0 rk) (nth 1 rk) (nth 2 rk) (nth 0 rf) (nth 1 rf) (nth 2 rf) act)))))))
 
-;; Pre-pass across blocks `bi..nb-1`; returns `(list kcnt kblk xblk any2)`.
+;; Pre-pass across blocks `bi..nb-1`.
 (def- xa-fs-wasm-wpre (blks bi nb fx st)
   (if (fx>= bi nb)
     st
@@ -1405,8 +2018,7 @@
 ;; Current block-local version of variable `nm` in `ver` (0 before any genuine definition in this block).
 (def- xa-fs-wasm-wver (ver nm) (let ((v (get ver nm))) (if (null v) 0 v)))
 
-;; Bump per-variable versions in `ver` for every non-alias name defined in `ds` in O(|ds|): copy-aliases in `wkey`
-;; copy a loop-invariant stable root and never modify that root's value or appear as canonical fact keys.
+;; Bump per-variable versions in `ver` for every non-alias name defined in `ds` in O(|ds|).
 (def- xa-fs-wasm-wkill (ds ver wkey)
   (if (null ds)
     ver
@@ -1415,116 +2027,188 @@
         (if (has wkey nm) ver (put ver nm (fx+ (xa-fs-wasm-wver ver nm) 1)))
         wkey))))
 
-;; Seed versioned fact map `key -> (list ext 0 0)` from incoming cross-block facts `fin` (at most 64 keys).
+;; Seed versioned fact map `key -> (list val 0 0)` from incoming cross-block facts `fin`.
 (def- xa-fs-wasm-wseed (fin)
   (if (fx= (map-len fin) 0)
     (map)
-    (map-fold (lambda (acc k e) (put acc k (list e 0 0))) (map) fin)))
+    (map-fold (lambda (acc k v) (put acc k (list v 0 0))) (map) fin)))
 
-;; Export still-valid cross-block facts `key -> ext` from `xraw` (at most 64 keys) against final versions `ver`.
-(def- xa-fs-wasm-wflush (xraw xblk ver)
+;; Export still-valid cross-block facts from `xraw` against final versions `ver`.
+(def- xa-fs-wasm-wflush (xraw xset ver)
   (if (fx= (map-len xraw) 0)
     (map)
     (map-fold
       (lambda (acc k ent)
-        (let* ((cs (get xblk k)) (ca (car cs)) (cb (cdr cs))
+        (let* ((cs (get xset k)) (ca (car cs)) (cb (cdr cs))
                (va (xa-fs-wasm-wver ver ca))
                (vb (if (null cb) 0 (xa-fs-wasm-wver ver cb))))
           (if (and (fx= (nth 1 ent) va) (fx= (nth 2 ent) vb)) (put acc k (nth 0 ent)) acc)))
       (map) xraw)))
 
-;; Walk instructions `i..n-1` with versioned facts `pv`, cross-block facts `xraw`, and variable versions `ver`.
-;; When `plan` is non-nil, records `plan[i]=0` for dominated guards; when `plan` is nil, returns `(cons xout nil)`.
-(def- xa-fs-wasm-wwalk (insts i n fx kcnt xblk wkey pv xraw ver plan)
+;; Walk instructions `i..n-1` of block `bi` tracking exact keys (`pv`) and affine families (`fv`).
+;; `meta` = `(list kcnt xblk fcnt xfam wkey)`.
+;; When `plst` is non-nil (`(cons plan used-ea)`), records per-inst plan entries and used `ea` saver keys;
+;; when `plst` is nil, returns `(cons (cons xout-k xout-f) nil)`.
+(def- xa-fs-wasm-wwalk (insts i n bi fx meta pv xrk fv xrf ver plst)
   (if (fx>= i n)
-    (cons (if (null plan) (xa-fs-wasm-wflush xraw xblk ver) nil) plan)
+    (if (null plst)
+      (cons (cons (xa-fs-wasm-wflush xrk (nth 1 meta) ver) (xa-fs-wasm-wflush xrf (nth 3 meta) ver)) nil)
+      plst)
     (let* ((ins (xa-air-v-inst-at insts i))
-           (inf (xa-fs-wasm-acc-info ins fx))
-           (k (if (null inf) nil (nth 0 inf)))
-           (e (if (null inf) 0 (nth 1 inf)))
-           (ca (if (null inf) nil (nth 2 inf)))
-           (cb (if (null inf) nil (nth 3 inf)))
-           (use2 (and (not (null k)) (equal (get kcnt k) 2)))
-           (va (if use2 (xa-fs-wasm-wver ver ca) 0))
-           (vb (if (and use2 (not (null cb))) (xa-fs-wasm-wver ver cb) 0))
-           (ent (if use2 (get pv k) nil))
-           (cov (and use2 (not (null ent)) (fx= (nth 1 ent) va) (fx= (nth 2 ent) vb) (>= (nth 0 ent) e)))
-           (nv (if (and use2 (not cov)) (list e va vb) nil))
-           (pv1 (if (null nv) pv (put pv k nv)))
-           (xr1 (if (and (null plan) (not (null nv)) (has xblk k)) (put xraw k nv) xraw))
-           (pl1 (if (and cov (not (null plan))) (put plan i 0) plan))
-           (ver1 (if (and (fx= (map-len pv1) 0) (fx= (map-len xr1) 0))
+           (inf (xa-fs-wasm-acc-info ins bi fx))
+           (kcnt (nth 0 meta)) (xblk (nth 1 meta)) (fcnt (nth 2 meta)) (xfam (nth 3 meta)) (wkey (nth 4 meta))
+           (st1
+             (if (null inf)
+               (list pv xrk fv xrf plst)
+               (let* ((kind (nth 0 inf)) (k (nth 1 inf)) (e (nth 2 inf))
+                      (ca (nth 3 inf)) (cb (nth 4 inf)) (fk (nth 5 inf)) (dk (nth 6 inf)) (fs (nth 7 inf))
+                      (use2k (equal (get kcnt k) 2))
+                      (use2f (and (not (null fk)) (equal (get fcnt fk) 2)))
+                      (va (if (or use2k use2f) (xa-fs-wasm-wver ver ca) 0))
+                      (vb (if (and (or use2k use2f) (not (null cb))) (xa-fs-wasm-wver ver cb) 0))
+                      (ek (if use2k (get pv k) nil))
+                      (covk (and use2k (not (null ek)) (fx= (nth 1 ek) va) (fx= (nth 2 ek) vb) (>= (nth 0 ek) e)))
+                      (ef (if (and (not covk) use2f) (get fv fk) nil))
+                      (fval (if (and (not (null ef)) (fx= (nth 1 ef) va) (fx= (nth 2 ef) vb)) (nth 0 ef) nil))
+                      (fdiff (if (null fval) -1 (- dk (car fval))))
+                      (covf (and (not (null fval)) (>= fdiff 0) (<= fdiff 4294967295)))
+                      (sdisp (if (null fs) dk 0))
+                      (nvk (if (and use2k (not covk) (not covf)) (list e va vb) nil))
+                      (nvf (if (and use2f (not covk) (not covf) (null fval)) (list (cons sdisp k) va vb) nil))
+                      (pv1 (if (null nvk) pv (put pv k nvk)))
+                      (xrk1 (if (and (null plst) (not (null nvk)) (has xblk k)) (put xrk k nvk) xrk))
+                      (fv1 (if (null nvf) fv (put fv fk nvf)))
+                      (xrf1 (if (and (null plst) (not (null nvf)) (has xfam fk)) (put xrf fk nvf) xrf))
+                      (pl1
+                        (if (null plst)
+                          nil
+                          (let ((pl (car plst)) (ue (cdr plst)))
+                            (cond
+                              ((and covk (eq kind 'lit)) (cons (put pl i 0) ue))
+                              (covk (cons (put pl i (list 'reuse k (if (null fs) 0 dk))) (put ue k t)))
+                              (covf (let ((sk (cdr fval)))
+                                      (cons (put pl i (list 'reuse sk fdiff)) (put ue sk t))))
+                              ((and (eq kind 'dyn) (or use2k use2f))
+                               (cons (put pl i (list 'save k fs)) ue))
+                              ((not (null fs)) (cons (put pl i (cons 'fold fs)) ue))
+                              (t plst))))))
+                 (list pv1 xrk1 fv1 xrf1 pl1))))
+           (pv1 (nth 0 st1)) (xrk1 (nth 1 st1)) (fv1 (nth 2 st1)) (xrf1 (nth 3 st1)) (pl1 (nth 4 st1))
+           (ver1 (if (and (fx= (map-len pv1) 0) (fx= (map-len xrk1) 0) (fx= (map-len fv1) 0) (fx= (map-len xrf1) 0))
                    ver
                    (xa-fs-wasm-wkill (xa-air-inst-dsts ins) ver wkey))))
-      (xa-fs-wasm-wwalk insts (fx+ i 1) n fx kcnt xblk wkey pv1 xr1 ver1 pl1))))
+      (xa-fs-wasm-wwalk insts (fx+ i 1) n bi fx meta pv1 xrk1 fv1 xrf1 ver1 pl1))))
 
-;; Run `xa-fs-wasm-wwalk` on block `blk` with incoming facts `fin` (at most 64 keys), killing all block params first.
-(def- xa-fs-wasm-wblk (blk fin fx kcnt xblk wkey plan)
+;; Run `xa-fs-wasm-wwalk` on block `bi` with incoming facts `fin = (cons fink finf)`, killing block params first.
+(def- xa-fs-wasm-wblk (blk bi fin fx meta plst)
   (let* ((insts (xa-air-blk-insts blk))
-         (seed (xa-fs-wasm-wseed fin))
-         (ver0 (if (fx= (map-len fin) 0) (map) (xa-fs-wasm-wkill (xa-air-blk-params blk) (map) (map)))))
-    (xa-fs-wasm-wwalk insts 0 (xa-air-v-ninsts insts) fx kcnt xblk wkey seed (if (null plan) seed (map)) ver0 plan)))
+         (sk (xa-fs-wasm-wseed (car fin)))
+         (sf (xa-fs-wasm-wseed (cdr fin)))
+         (ver0 (if (and (fx= (map-len (car fin)) 0) (fx= (map-len (cdr fin)) 0))
+                 (map) (xa-fs-wasm-wkill (xa-air-blk-params blk) (map) (map)))))
+    (xa-fs-wasm-wwalk insts 0 (xa-air-v-ninsts insts) bi fx meta sk (if (null plst) sk (map))
+      sf (if (null plst) sf (map)) ver0 plst)))
 
-;; Intersection of fact maps `a` and `b` (keys in both, minimum extent; each map has at most 64 keys).
+;; Intersection of extent fact maps `a` and `b` (keys in both, minimum extent).
 (def- xa-fs-wasm-winter (a b)
   (if (or (fx= (map-len a) 0) (fx= (map-len b) 0))
     (map)
     (map-fold (lambda (acc k v) (let ((w (get b k))) (if (null w) acc (put acc k (if (< w v) w v))))) (map) a)))
 
+;; Intersection of affine-family fact maps `a` and `b` (exact same `(saved-disp . saver-key)` on both paths).
+(def- xa-fs-wasm-finter (a b)
+  (if (or (fx= (map-len a) 0) (fx= (map-len b) 0))
+    (map)
+    (map-fold (lambda (acc k v) (if (equal (get b k) v) (put acc k v) acc)) (map) a)))
+
+;; Intersection of `(cons kmap fmap)` states.
+(def- xa-fs-wasm-wfinter (a b) (cons (xa-fs-wasm-winter (car a) (car b)) (xa-fs-wasm-finter (cdr a) (cdr b))))
+
 ;; True when fact maps `a` and `b` are equal.
 (def- xa-fs-wasm-weq (a b)
   (and (fx= (map-len a) (map-len b)) (map-fold (lambda (ok k v) (and ok (equal (get b k) v))) t a)))
 
-;; In-facts of block `bi`: entry starts empty; others intersect predecessor out-facts (`'top` = not yet reached).
+;; In-facts `(cons kmap fmap)` of block `bi`.
 (def- xa-fs-wasm-win (bi preds outs)
-  (if (fx= bi 0) (map) (xa-fs-wasm-win-ps (get preds bi) outs 'top)))
+  (if (fx= bi 0) (cons (map) (map)) (xa-fs-wasm-win-ps (get preds bi) outs 'top)))
 
 ;; Intersect out-facts of predecessor list `ps` into `acc` (`'top` is the identity).
 (def- xa-fs-wasm-win-ps (ps outs acc)
   (if (null ps)
     acc
     (let ((o (get outs (car ps))))
-      (xa-fs-wasm-win-ps (cdr ps) outs (cond ((or (null o) (eq o 'top)) acc) ((eq acc 'top) o) (t (xa-fs-wasm-winter acc o)))))))
+      (xa-fs-wasm-win-ps (cdr ps) outs
+        (cond ((or (null o) (eq o 'top)) acc) ((eq acc 'top) o) (t (xa-fs-wasm-wfinter acc o)))))))
 
 ;; One forward dataflow pass over blocks `bi..nb-1`, returning `(cons outs changed)`.
-(def- xa-fs-wasm-wpass (blks bi nb preds outs fx kcnt xblk wkey chg)
+(def- xa-fs-wasm-wpass (blks bi nb preds outs fx meta chg)
   (if (fx>= bi nb)
     (cons outs chg)
     (let* ((fin (xa-fs-wasm-win bi preds outs))
-           (o (if (eq fin 'top) 'top (car (xa-fs-wasm-wblk (xa-air-v-blk-at blks bi) fin fx kcnt xblk wkey nil))))
+           (o (if (eq fin 'top) 'top (car (xa-fs-wasm-wblk (xa-air-v-blk-at blks bi) bi fin fx meta nil))))
            (old (get outs bi))
-           (same (or (and (eq o 'top) (eq old 'top)) (and (not (eq o 'top)) (not (eq old 'top)) (xa-fs-wasm-weq o old)))))
-      (xa-fs-wasm-wpass blks (fx+ bi 1) nb preds (if same outs (put outs bi o)) fx kcnt xblk wkey (or chg (not same))))))
+           (same (or (and (eq o 'top) (eq old 'top))
+                     (and (not (eq o 'top)) (not (eq old 'top))
+                          (xa-fs-wasm-weq (car o) (car old)) (xa-fs-wasm-weq (cdr o) (cdr old))))))
+      (xa-fs-wasm-wpass blks (fx+ bi 1) nb preds (if same outs (put outs bi o)) fx meta (or chg (not same))))))
 
 ;; Iterate dataflow passes to the greatest fixed point (at most `fuel` passes; nil if it did not converge).
-(def- xa-fs-wasm-wfix (blks nb preds outs fx kcnt xblk wkey fuel)
+(def- xa-fs-wasm-wfix (blks nb preds outs fx meta fuel)
   (if (fx<= fuel 0)
     nil
-    (let ((r (xa-fs-wasm-wpass blks 0 nb preds outs fx kcnt xblk wkey nil)))
-      (if (cdr r) (xa-fs-wasm-wfix blks nb preds (car r) fx kcnt xblk wkey (fx- fuel 1)) (car r)))))
+    (let ((r (xa-fs-wasm-wpass blks 0 nb preds outs fx meta nil)))
+      (if (cdr r) (xa-fs-wasm-wfix blks nb preds (car r) fx meta (fx- fuel 1)) (car r)))))
 
 ;; Initial dataflow state: every block `'top` (unreached).
 (def- xa-fs-wasm-wtop (bi nb m) (if (fx>= bi nb) m (xa-fs-wasm-wtop (fx+ bi 1) nb (put m bi 'top))))
 
-;; Final per-block guard plans `bi -> (inst-index -> 0)` from converged out-facts (block-local when `outs` is nil).
-(def- xa-fs-wasm-wplans (blks bi nb preds outs fx kcnt xblk wkey acc)
+;; Raw per-block plans + used-ea set across blocks `bi..nb-1`, returning `(cons raw-plans used-ea)`.
+(def- xa-fs-wasm-wplans (blks bi nb preds outs fx meta acc ue)
   (if (fx>= bi nb)
-    acc
-    (let* ((fin0 (if (null outs) (map) (xa-fs-wasm-win bi preds outs)))
-           (fin (if (eq fin0 'top) (map) fin0))
-           (pl (cdr (xa-fs-wasm-wblk (xa-air-v-blk-at blks bi) fin fx kcnt xblk wkey (map)))))
-      (xa-fs-wasm-wplans blks (fx+ bi 1) nb preds outs fx kcnt xblk wkey (if (fx= (map-len pl) 0) acc (put acc bi pl))))))
+    (cons acc ue)
+    (let* ((fin0 (if (null outs) (cons (map) (map)) (xa-fs-wasm-win bi preds outs)))
+           (fin (if (eq fin0 'top) (cons (map) (map)) fin0))
+           (r (xa-fs-wasm-wblk (xa-air-v-blk-at blks bi) bi fin fx meta (cons (map) ue)))
+           (pl (car r)) (ue1 (cdr r)))
+      (xa-fs-wasm-wplans blks (fx+ bi 1) nb preds outs fx meta (if (fx= (map-len pl) 0) acc (put acc bi pl)) ue1))))
 
-;; Dominated wraparound-guard plans for all blocks of a function (`preds` from `xa-fs-wasm-preds`). Strictly O(N).
-(def xa-fs-wasm-wplan (blks nb preds fx)
-  (let* ((pre (xa-fs-wasm-wpre blks 0 nb fx (list (map) (map) (map) nil)))
-         (kcnt (nth 0 pre)) (xblk (nth 2 pre)) (any2 (nth 3 pre)))
-    (if (not any2)
-      (map)
-      (let* ((wkey (get fx "wkey"))
-             (outs (if (fx= (map-len xblk) 0) nil
-                     (xa-fs-wasm-wfix blks nb preds (xa-fs-wasm-wtop 0 nb (map)) fx kcnt xblk wkey 8))))
-        (xa-fs-wasm-wplans blks 0 nb preds outs fx kcnt xblk wkey (map))))))
+;; Finalize raw block plan `bp` replacing saver key strings with dense virtual `i32` local indices in `eam`,
+;; downgrading unused `'save` entries cleanly.
+(def- xa-fs-wasm-wfin-bp (bp eam)
+  (map-fold
+    (lambda (acc ii ent)
+      (cond
+        ((not (pairp ent)) (put acc ii ent))
+        ((eq (car ent) 'reuse) (put acc ii (list 'reuse (get eam (nth 1 ent)) (nth 2 ent))))
+        ((eq (car ent) 'save)
+         (let ((el (get eam (nth 1 ent))) (fs (nth 2 ent)))
+           (cond ((not (null el)) (put acc ii (list 'save el fs)))
+                 ((not (null fs)) (put acc ii (cons 'fold fs)))
+                 (t acc))))
+        (t (put acc ii ent))))
+    (map) bp))
+
+;; Dominated wraparound-guard, affine-fold, and checked-i32 reuse plans for all blocks.
+;; `ea-base` is the first virtual local index available for `i32` cached addresses.
+;; Returns `(cons wplan n-ea)`. Strictly O(N).
+(def xa-fs-wasm-wplan (blks nb preds ea-base fx)
+  (let* ((pre (xa-fs-wasm-wpre blks 0 nb fx (list (map) (map) (map) (map) (map) (map) nil)))
+         (kcnt (nth 0 pre)) (xblk (nth 2 pre)) (fcnt (nth 3 pre)) (xfam (nth 5 pre)) (act (nth 6 pre)))
+    (if (not act)
+      (cons (map) 0)
+      (let* ((meta (list kcnt xblk fcnt xfam (get fx "wkey")))
+             (outs (if (and (fx= (map-len xblk) 0) (fx= (map-len xfam) 0))
+                     nil
+                     (xa-fs-wasm-wfix blks nb preds (xa-fs-wasm-wtop 0 nb (map)) fx meta 8)))
+             (rp (xa-fs-wasm-wplans blks 0 nb preds outs fx meta (map) (map)))
+             (raw (car rp)) (ue (cdr rp))
+             (ear (map-fold (lambda (st k _v) (cons (put (car st) k (cdr st)) (fx+ (cdr st) 1))) (cons (map) ea-base) ue))
+             (eam (car ear)) (n-ea (fx- (cdr ear) ea-base))
+             (fin (map-fold (lambda (acc bi bp)
+                              (let ((fb (xa-fs-wasm-wfin-bp bp eam)))
+                                (if (fx= (map-len fb) 0) acc (put acc bi fb))))
+                    (map) raw)))
+        (cons fin n-ea)))))
 
 ;; ============================================================================
 ;; Part 4: Freestanding `wasm32-none` Stackification, Folding & Local Compaction
@@ -1582,20 +2266,65 @@
          (xa-fs-wasm-stk-safe (list a1 (nth 2 args) a0) (list dvt dvt 127) vmap nil)))
       ((xa-set-has op " l.zext l.trunc l.not l.clz l.ctz l.popcnt l.bswap ") (list src))
       ((equal op "l.sext") (if (equal (xa-fs-wasm-op-aty src fx) "b1") nil (list src)))
-      ((xa-set-has op " l.load l.load.imm l.load.vol l.store l.store.vol ")
-       (let* ((st-p (xa-set-has op " l.store l.store.vol "))
+      ((xa-set-has op " l.load l.load.imm l.load.vol l.store l.store.vol v.load v.store ")
+       (let* ((wk (get fx "wk"))
+              (v-p (or (equal op "v.load") (equal op "v.store")))
+              (st-p (or (xa-set-has op " l.store l.store.vol ") (equal op "v.store")))
+              (nb (if v-p 16
+                    (xa-fs-wasm-mty-bytes
+                      (cond (has-ty (str (xa-air-v-op-arg1 (car args))))
+                            (st-p (xa-fs-wasm-op-aty (nth 2 rest) fx))
+                            (t dt)))))
+              (base (nth 0 rest)) (off (nth 1 rest))
+              (kind (xa-fs-wasm-addr-kind base off nb (or (xa-set-has op " l.load l.load.imm ") (equal op "v.load")) fx))
+              (fspec (cond ((and (pairp wk) (eq (car wk) 'fold)) (cdr wk))
+                           ((and (pairp wk) (eq (car wk) 'save)) (nth 2 wk))
+                           (t nil))))
+         (cond ((and (pairp wk) (eq (car wk) 'reuse)) nil)
+               ((eq kind 'imm) (list base))
+               ((not (eq kind 'dyn)) nil)
+               ((not (null fspec))
+                (let* ((r-op (list 'var (nth 0 fspec))) (sc (nth 1 fspec))
+                       (mb (xa-fs-wasm-cur-ub base fx)) (mr (xa-fs-wasm-cur-ub r-op fx))
+                       (mt (if (and (not (null mr)) (<= mr (/ 9223372036854775807 sc))) (* mr sc) nil))
+                       (max-ea (if (xa-fs-wasm-engine-oob-p fx) 4294967295 (- 4294967296 nb))))
+                  (if (xa-fs-wasm-u32-sum-ok-p mb mt max-ea) nil
+                    (xa-fs-wasm-stk-safe (list base r-op) '(126 126) vmap nil))))
+               (t
+                (let ((max-ea (if (xa-fs-wasm-engine-oob-p fx) 4294967295 (- 4294967296 nb))))
+                  (if (xa-fs-wasm-u32-sum-ok-p (xa-fs-wasm-cur-ub base fx) (xa-fs-wasm-cur-ub off fx) max-ea)
+                    nil
+                    (xa-fs-wasm-stk-safe (list base off) '(126 126) vmap nil)))))))
+      ((xa-set-has op " l.loadx l.storex ")
+       (let* ((wk (get fx "wk"))
+              (st-p (equal op "l.storex")) (n (xa-list-len rest))
+              (disp (if (fx>= n (if st-p 5 4)) (nth 3 rest) '(imm-i 0)))
               (mty (cond (has-ty (str (xa-air-v-op-arg1 (car args))))
-                         (st-p (xa-fs-wasm-op-aty (nth 2 rest) fx))
+                         (st-p (xa-fs-wasm-op-aty (nth (fx- n 1) rest) fx))
                          (t dt)))
-              (kind (xa-fs-wasm-addr-kind (nth 0 rest) (nth 1 rest) (xa-fs-wasm-mty-bytes mty)
-                      (xa-set-has op " l.load l.load.imm ") fx)))
-         (cond ((eq kind 'imm) (list (nth 0 rest)))
-               ((eq kind 'dyn) (xa-fs-wasm-stk-safe (list (nth 0 rest) (nth 1 rest)) '(126 126) vmap nil))
-               (t nil))))
-      ((xa-set-has op " l.loadx l.storex ") (xa-fs-wasm-stk-safe (list (nth 0 rest) (nth 1 rest)) '(126 126) vmap nil))
+              (nb (xa-fs-wasm-mty-bytes mty))
+              (fspec (cond ((and (pairp wk) (eq (car wk) 'fold)) (cdr wk))
+                           ((and (pairp wk) (eq (car wk) 'save)) (nth 2 wk))
+                           (t nil)))
+              (max-ea (if (xa-fs-wasm-engine-oob-p fx) 4294967295 (- 4294967296 nb))))
+         (cond ((and (pairp wk) (eq (car wk) 'reuse)) nil)
+               ((xa-fs-wasm-addrx-u32-p (nth 0 rest) (nth 1 rest) (nth 2 rest) (if (null fspec) disp '(imm-i 0)) max-ea fx) nil)
+               (t (xa-fs-wasm-stk-safe (list (nth 0 rest) (nth 1 rest)) '(126 126) vmap nil)))))
       ((equal op "l.crc32c") (xa-fs-wasm-stk-safe (list a1 (nth 2 args)) '(126 126) vmap nil))
       ((and (equal op "call.rt") (pairp (cdr args))) (list a1))
       (t nil))))
+
+;; True when `base + idx * scale + disp` is statically proven `<= max-ea` (wrap-free native `i32` path).
+(def xa-fs-wasm-addrx-u32-p (base idx scale disp max-ea fx)
+  (let ((mb (xa-fs-wasm-cur-ub base fx))
+        (mi (xa-fs-wasm-cur-ub idx fx))
+        (sc (if (eq (xa-air-v-op-tag scale) 'imm-i) (xa-air-v-op-arg1 scale) nil))
+        (dk (if (eq (xa-air-v-op-tag disp) 'imm-i) (xa-air-v-op-arg1 disp) nil)))
+    (and (not (null mb)) (not (null mi)) (not (null sc)) (>= sc 1) (not (null dk)) (>= dk 0)
+         (<= mi (/ 9223372036854775807 sc))
+         (let ((ms (* mi sc)))
+           (and (<= ms (- 9223372036854775807 dk))
+                (xa-fs-wasm-u32-sum-ok-p mb (+ ms dk) max-ea))))))
 
 ;; Operands the emitter of terminator `tm` pushes first (`ret` value, `br` condition, `jump` block arguments).
 (def- xa-fs-wasm-term-stk-ops (tm fx)
@@ -1617,6 +2346,26 @@
             ((eq (xa-air-v-op-tag o) 'blk-ref) (xa-fs-wasm-op-vars (append (nth 2 o) (cdr ops)) acc))
             (t (xa-fs-wasm-op-vars (cdr ops) acc))))))
 
+;; Actual `var` operands read by instruction `ins` after `wplan` (`'reuse` skips address operands; `'fold`/`'save`
+;; with direct affine fold reads `(base, root)` instead of `off`).
+(def- xa-fs-wasm-inst-used-vars (ins wk)
+  (let* ((op (str (xa-air-inst-op ins))) (args (xa-air-inst-args ins))
+         (has-ty (and (pairp args) (eq (xa-air-v-op-tag (car args)) 'imm-type)))
+         (rest (if has-ty (cdr args) args))
+         (fspec (cond ((and (pairp wk) (eq (car wk) 'fold)) (cdr wk))
+                      ((and (pairp wk) (eq (car wk) 'save)) (nth 2 wk))
+                      (t nil))))
+    (cond
+      ((and (pairp wk) (eq (car wk) 'reuse))
+       (cond ((xa-set-has op " l.store l.store.vol v.store ") (xa-fs-wasm-op-vars (list (nth 2 rest)) nil))
+             ((equal op "l.storex") (xa-fs-wasm-op-vars (list (nth (fx- (xa-list-len rest) 1) rest)) nil))
+             (t nil)))
+      ((and (not (null fspec)) (xa-set-has op " l.load l.load.imm l.load.vol v.load "))
+       (xa-fs-wasm-op-vars (list (nth 0 rest) (list 'var (nth 0 fspec))) nil))
+      ((and (not (null fspec)) (xa-set-has op " l.store l.store.vol v.store "))
+       (xa-fs-wasm-op-vars (list (nth 0 rest) (list 'var (nth 0 fspec)) (nth 2 rest)) nil))
+      (t (xa-fs-wasm-op-vars args nil)))))
+
 ;; Count `var` uses in `ops` from block `bi` into `uc` (name -> count) and `ub` (name -> using block), `(cons uc ub)`.
 (def- xa-fs-wasm-count-ops (vs bi uc ub)
   (if (null vs)
@@ -1624,20 +2373,22 @@
     (let ((c (get uc (car vs))))
       (xa-fs-wasm-count-ops (cdr vs) bi (put uc (car vs) (if (null c) 1 (fx+ c 1))) (put ub (car vs) bi)))))
 
-;; Count uses across instructions `i..n-1` of block `bi`.
-(def- xa-fs-wasm-count-insts (insts i n bi r)
+;; Count uses across instructions `i..n-1` of block `bi` (respecting `bp` = `wplan[bi]`).
+(def- xa-fs-wasm-count-insts (insts i n bi bp r)
   (if (fx>= i n)
     r
-    (xa-fs-wasm-count-insts insts (fx+ i 1) n bi
-      (xa-fs-wasm-count-ops (xa-fs-wasm-op-vars (xa-air-inst-args (xa-air-v-inst-at insts i)) nil) bi (car r) (cdr r)))))
+    (let* ((ins (xa-air-v-inst-at insts i))
+           (wk (if (null bp) nil (get bp i))))
+      (xa-fs-wasm-count-insts insts (fx+ i 1) n bi bp
+        (xa-fs-wasm-count-ops (xa-fs-wasm-inst-used-vars ins wk) bi (car r) (cdr r))))))
 
 ;; Count uses across all blocks `bi..nb-1` (instructions and terminators), returning `(cons uc ub)`.
-(def xa-fs-wasm-count-blks (blks bi nb r)
+(def xa-fs-wasm-count-blks (blks bi nb wplan r)
   (if (fx>= bi nb)
     r
     (let* ((blk (xa-air-v-blk-at blks bi)) (insts (xa-air-blk-insts blk)) (tm (xa-air-blk-term blk))
-           (r1 (xa-fs-wasm-count-insts insts 0 (xa-air-v-ninsts insts) bi r)))
-      (xa-fs-wasm-count-blks blks (fx+ bi 1) nb
+           (r1 (xa-fs-wasm-count-insts insts 0 (xa-air-v-ninsts insts) bi (if (null wplan) nil (get wplan bi)) r)))
+      (xa-fs-wasm-count-blks blks (fx+ bi 1) nb wplan
         (if (null tm) r1 (xa-fs-wasm-count-ops (xa-fs-wasm-op-vars (xa-air-term-args tm) nil) bi (car r1) (cdr r1)))))))
 
 ;; True when deepest-first segment `seg` equals var operands `ops` pairwise.
@@ -1719,17 +2470,20 @@
 ;; Simulate operand stack across instructions `i..n-1` of block `bi` (`st` = `(list stk swp)`). For commutative
 ;; binary ops whose reversed order consumes more pending values, consume in reversed order; only `l.eq`/`l.ne`
 ;; record `d0` in `swp` (so `emit-cmp` can fold `(imm-i 0)` into `i64.eqz`). Returns `(list S pend st)`.
-(def- xa-fs-wasm-stk-insts (insts i n bi uc ub fx S pend st)
+(def- xa-fs-wasm-stk-insts (insts i n bi bp uc ub fx S pend st)
   (if (fx>= i n)
     (list S pend st)
     (let* ((ins (xa-air-v-inst-at insts i))
            (dsts (xa-air-inst-dsts ins))
-           (d0 (if (and (pairp dsts) (null (cdr dsts))) (xa-air-v-dst-name (car dsts)) nil)))
-      (if (and (not (null d0)) (has (get fx "dfr") d0))
-        (xa-fs-wasm-stk-insts insts (fx+ i 1) n bi uc ub fx S pend st)
-        (let* ((op (str (xa-air-inst-op ins)))
+           (d0 (if (and (pairp dsts) (null (cdr dsts))) (xa-air-v-dst-name (car dsts)) nil))
+           (op (str (xa-air-inst-op ins))))
+      (if (and (not (null d0))
+               (or (has (get fx "dfr") d0) (and (null (get uc d0)) (xa-fs-wasm-dfr-op-p op))))
+        (xa-fs-wasm-stk-insts insts (fx+ i 1) n bi bp uc ub fx S pend st)
+        (let* ((wk (if (null bp) nil (get bp i)))
+               (fx-i (if (null wk) fx (put fx "wk" wk)))
                (cap (and (not (null d0)) (equal (get uc d0) 1) (equal (get ub d0) bi)))
-               (ops0 (xa-fs-wasm-stk-ops ins fx))
+               (ops0 (xa-fs-wasm-stk-ops ins fx-i))
                (comm (and (not (null d0)) (fx= (xa-list-len ops0) 2)
                           (xa-set-has op " l.add l.ptr.add l.mul l.and l.or l.xor l.eq l.ne ")
                           (or (not (eq (xa-air-v-op-tag (nth 0 ops0)) 'var))
@@ -1741,27 +2495,30 @@
                (L0 (if (and comm (pairp (car p2))) (if (pairp (cdr (car p2))) (nth 1 (car p2)) (car (car p2))) nil))
                (L1 (if (and comm (pairp (car p2)) (pairp (cdr (car p2)))) (car (car p2)) nil))
                (sw (and comm (fx> (xa-fs-wasm-stk-m2 L0 L1 (reverse ops0)) (xa-fs-wasm-stk-m2 L0 L1 ops0))))
-               (r (xa-fs-wasm-stk-step (if sw (reverse ops0) ops0) (xa-fs-wasm-op-vars (xa-air-inst-args ins) nil)
+               (r (xa-fs-wasm-stk-step (if sw (reverse ops0) ops0) (xa-fs-wasm-inst-used-vars ins wk)
                     d0 cap S0 pend (nth 0 st)))
                (swp1 (if (and sw (or (equal op "l.eq") (equal op "l.ne"))) (put (nth 1 st) d0 t) (nth 1 st))))
-          (xa-fs-wasm-stk-insts insts (fx+ i 1) n bi uc ub fx (nth 0 r) (nth 1 r) (list (nth 2 r) swp1)))))))
+          (xa-fs-wasm-stk-insts insts (fx+ i 1) n bi bp uc ub fx (nth 0 r) (nth 1 r) (list (nth 2 r) swp1)))))))
 
 ;; Decide stackified single-use values for blocks `bi..nb-1`; returns `(list stk swp)`.
 (def xa-fs-wasm-stk-blks (blks bi nb uc ub fx st)
   (if (fx>= bi nb)
     st
     (let* ((blk (xa-air-v-blk-at blks bi)) (insts (xa-air-blk-insts blk)) (tm (xa-air-blk-term blk))
-           (r (xa-fs-wasm-stk-insts insts 0 (xa-air-v-ninsts insts) bi uc ub fx nil (map) st))
+           (br (get (get fx "blk-rng") bi))
+           (fx-b (put fx "cub" (if (or (null br) (eq br 'top)) nil br)))
+           (bp (get (get fx "wplan") bi))
+           (r (xa-fs-wasm-stk-insts insts 0 (xa-air-v-ninsts insts) bi bp uc ub fx-b nil (map) st))
            (r2 (if (null tm) (list (nth 0 r) (nth 1 r) (nth 0 (nth 2 r)))
-                 (xa-fs-wasm-stk-step (xa-fs-wasm-term-stk-ops tm fx) (xa-fs-wasm-op-vars (xa-air-term-args tm) nil)
+                 (xa-fs-wasm-stk-step (xa-fs-wasm-term-stk-ops tm fx-b) (xa-fs-wasm-op-vars (xa-air-term-args tm) nil)
                    nil nil (nth 0 r) (nth 1 r) (nth 0 (nth 2 r)))))
            (stk1 (cdr (xa-fs-wasm-stk-revoke-used (nth 0 r2) (nth 1 r2) (nth 2 r2)))))
       (xa-fs-wasm-stk-blks blks (fx+ bi 1) nb uc ub fx (list stk1 (nth 1 (nth 2 r)))))))
 
 ;;; ---- Pure single-use expression folding & comparison inversion ----
 
-;; True when AIR-L op `op` is pure, non-trapping, and scratch-local-free (safe to recompute at its single use).
-(def- xa-fs-wasm-dfr-op-p (op)
+;; True when AIR-L op `op` is pure, non-trapping, and scratch-local-free (safe to recompute or drop when dead).
+(def xa-fs-wasm-dfr-op-p (op)
   (xa-set-has op " l.add l.ptr.add l.sub l.mul l.and l.or l.xor l.shl l.shr l.sar l.rotr32 l.eq l.ne l.lt l.le l.gt l.ge l.ult l.ule l.ugt l.uge l.select l.copy l.i64.to.ptr l.ptr.to.i64 l.zext l.sext l.trunc l.not l.neg l.clz l.ctz l.popcnt "))
 
 ;; Tree depth of a foldable def over operand names `vs` (-1 when an operand is a pending single-use value).
