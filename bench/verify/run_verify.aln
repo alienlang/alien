@@ -3784,6 +3784,9 @@
     (vec "NetPktCheckedExtracted" 'extracted-typed "bench/verify/net_pkt_checked/NetPktCheckedExtracted.lean"
          "lib/net_pkt_checked.aln"
          "@manifest:bench/verify/net_pkt_checked/net_pkt_roots.txt")
+    (vec "RtpRtcpCheckedExtracted" 'extracted-typed "bench/verify/rtp_rtcp_checked/RtpRtcpCheckedExtracted.lean"
+         "lib/rtp_rtcp_checked.aln"
+         "@manifest:bench/verify/rtp_rtcp_checked/rtp_rtcp_roots.txt")
     (vec "MlDsaNttExtracted" 'extracted "bench/verify/crypto/MlDsaNttExtracted.lean" "lib/crypto_mldsa_ntt.aln"
          (cat "mldsa-q,sign-mask,eq-mask,select-mask,montgomery-reduce,reduce32,caddq,freeze,power2-round,decompose,"
               "make-hint,use-hint,norm-step,reject-combine")
@@ -11954,6 +11957,15 @@
           (cons 'err (cat label ": forbidden import '" bad "' outside strict net_pkt_checked Init-only allowlist")))
          ((null (member "NetPktCheckedExtracted" imps))
           (cons 'err (cat label ": missing mandatory 'import NetPktCheckedExtracted'")))
+         (t (cons 'ok nil)))))
+    ((equal label "RtpRtcpCheckedProof.lean")
+     (let* ((imps (rv-lean-file-imports raw))
+            (bad (rv-first-disallowed-import imps (list "Init" "AlienPrelude" "AlienTypedPrelude" "RtpRtcpCheckedExtracted"))))
+       (cond
+         ((not (null bad))
+          (cons 'err (cat label ": forbidden import '" bad "' outside strict rtp_rtcp_checked Init-only allowlist")))
+         ((null (member "RtpRtcpCheckedExtracted" imps))
+          (cons 'err (cat label ": missing mandatory 'import RtpRtcpCheckedExtracted'")))
          (t (cons 'ok nil)))))
     ((equal label "AlienDbSafety.lean")
      (let ((bad (rv-first-disallowed-import (rv-lean-file-imports raw) (list "Init"))))

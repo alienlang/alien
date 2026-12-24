@@ -302,7 +302,10 @@
       (list "bench/verify/pcap_checked/PcapCheckedProof.lean"))
     (suite-entry "net-pkt-checked" "roots" "typed" (list "bench/verify/net_pkt_checked/NetPktCheckedExtracted.lean")
       (list "lib/net_pkt_checked.aln" "bench/verify/net_pkt_checked/net_pkt_roots.txt")
-      (list "bench/verify/net_pkt_checked/NetPktCheckedProof.lean"))))
+      (list "bench/verify/net_pkt_checked/NetPktCheckedProof.lean"))
+    (suite-entry "rtp-rtcp-checked" "roots" "typed" (list "bench/verify/rtp_rtcp_checked/RtpRtcpCheckedExtracted.lean")
+      (list "lib/rtp_rtcp_checked.aln" "bench/verify/rtp_rtcp_checked/rtp_rtcp_roots.txt")
+      (list "bench/verify/rtp_rtcp_checked/RtpRtcpCheckedProof.lean"))))
 
 ;; Watched source and caller paths for MediaExtracted + structural caller drift checks.
 (def- media-watched-paths () -> (list str)

@@ -125,7 +125,7 @@
          (r-su (gate-run root no-lean-env runner lib-dir script (list "--suite" "wire-checked")))
          (r-un (gate-run root no-lean-env runner lib-dir script (list "--suite" "no-such-suite")))
          (f1 (chk (fx= (at r-st 0) 0) "check-lean-extraction --self-test passes (zero lean in PATH)" fails))
-         (f2 (chk (fx= (at r-cm 0) 0) "check-lean-extraction --check-manifest passes (132 checks)" f1))
+         (f2 (chk (fx= (at r-cm 0) 0) "check-lean-extraction --check-manifest passes (134 checks)" f1))
          (f3 (chk (and (fx= (at r-js 0) 0) (s/starts-with (s/trim (at r-js 1)) "[{"))
                "check-lean-extraction --list --json emits JSON array" f2))
          (f4 (chk (and (fx= (at r-j0 0) 2) (fx= (at r-mx 0) 2) (fx= (at r-inj 0) 2)

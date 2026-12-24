@@ -64,9 +64,9 @@ Before writing custom hot parsers, hash tables, or math loops, reuse Alien's ver
 
 - **SIMD16 SwissTable Probing:** [`lib/swiss_map.aln`](../../lib/swiss_map.aln) and inline `u8-vec-eq16-mask` / `u8-vec-msb16-mask` across x86-64, AArch64 NEON, and Wasm32 SIMD128.
 - **Correctly Rounded Pure `f32` Math:** [`lib/f32_math.aln`](../../lib/f32_math.aln) and inline `f64->f32-bits` / `f32-bits->f64` bit casts.
-- **43 Lean-Verified Checked Wire, Network Packet, Web, Auth, PKI, SSHv2, ELF64, PE32/PE32+, Mach-O,
-  PCAP/PCAPNG, Media, Archive, Compression, Audio, Font & Database Codecs:**
-  `lib/{wasm,hpack,dns,ws,asn1,quic,tls13,http2,cbor,proto,msgpack,jwt,http1,uri,pem,x509,cose,multipart,ssh,elf,pe,macho,pcap,png,tar,zip,gzip,gif,wav,bmp,webp,zstd,lz4,flac,jpeg,bzip2,xz,ttf,snappy,sqlite,ogg,mp4,net_pkt}_checked.aln`
+- **44 Lean-Verified Checked Wire, Network Packet, Web, Auth, PKI, SSHv2, ELF64, PE32/PE32+, Mach-O,
+  PCAP/PCAPNG, RTP/RTCP, Media, Archive, Compression, Audio, Font & Database Codecs:**
+  `lib/{wasm,hpack,dns,ws,asn1,quic,tls13,http2,cbor,proto,msgpack,jwt,http1,uri,pem,x509,cose,multipart,ssh,elf,pe,macho,pcap,net_pkt,rtp_rtcp,png,tar,zip,gzip,gif,wav,bmp,webp,zstd,lz4,flac,jpeg,bzip2,xz,ttf,snappy,sqlite,ogg,mp4}_checked.aln`
   plus any newly landed `lib/*_checked.aln` (preferring allocation-free APIs such as `-into` where provided
   at untrusted boundaries), plus [`lib/codec_emit.aln`](../../lib/codec_emit.aln) (`make verify-codec`) for
   checked span helpers and heuristic-vs-checked-emitter splits.
