@@ -1100,6 +1100,7 @@
 
   ;; Encodes class table ctab[off..off+256) at byte index idx as packed range (idx<<16)|(lo<<8)|(hi-lo) if contiguous,
   ;; else -1 - ((idx<<24)|off).
+  ;; @opt-hot
   (def- ftmpl-cls-enc ((ctab str) (off i64) (idx i64) (b i64) (lo i64) (hi i64) (cnt i64)) -> i64
     (cond
       ((fx>= b 256)
@@ -1110,47 +1111,60 @@
        (ftmpl-cls-enc ctab off idx (fx+ b 1) (if (fx< lo 0) b lo) b (fx+ cnt 1)))
       (t (ftmpl-cls-enc ctab off idx (fx+ b 1) lo hi cnt))))
 
-  ;; Returns true when ctab[off..off+256) is exactly lowercase hex [0-9a-f] (16 bits).
+  ;; Returns true when ctab[off..off+256) is exactly lowercase hex [0-9a-f] (64 x 4B word scan).
+  ;; @opt-hot
   (def- ftmpl-lhex? ((ctab str) (off i64) (b i64)) -> bool
     (if (fx>= b 256) t
-      (let ((want (if (or (and (fx>= b 48) (fx<= b 57)) (and (fx>= b 97) (fx<= b 102))) 1 0)))
-        (if (fx= (byte ctab (fx+ off b)) want) (ftmpl-lhex? ctab off (fx+ b 1)) nil))))
+      (let ((want (case b
+                    ((48 52) 16843009)
+                    ((56) 257)
+                    ((96) 16843008)
+                    ((100) 65793)
+                    (else 0))))
+        (if (fx= (bytes-u32-at ctab (fx+ off b)) want) (ftmpl-lhex? ctab off (fx+ b 4)) nil))))
 
-  ;; Returns true when raw[i..i+m) are all identical ctab class offset c0 (compact helper for Wasm32 size!).
+  ;; Returns true when raw[i..i+m) are all identical ctab class offset c0 (read-only typed i64-vec-ref preserves PWF!).
   (def- ftmpl-run-cls? ((raw &i64-vec) (i i64) (end i64) (c0 i64)) -> bool
     (if (fx>= i end) t
-      (let ((e (at raw i)))
+      (let ((e (i64-vec-ref raw i)))
         (if (and (fx< e 0) (fx= (fxand (fx- -1 e) 16777215) c0))
           (ftmpl-run-cls? raw (fx+ i 1) end c0) nil))))
 
   ;; Coalesces raw per-position encodings raw[0..flen) into SWAR-packed ft (literals first, then 8B/4B hex & 4B/2B digit runs!).
+  ;; @opt-hot
   (def- ftmpl-coalesce ((raw &i64-vec) (ctab str) (i i64) (n i64) (k i64) (out !i64-vec)) -> i64-vec
     (if (fx>= i n)
       (vec-sub out 0 k)
-      (let ((e (at raw i)))
-        (cond
-          ((and (fx>= e 0) (fx= (fxand e 255) 0))
-           (ftmpl-coalesce raw ctab (fx+ i 1) n k out))
-          ((and (fx>= e 0) (fx= (fxand e 65535) 12297))
-           (cond
-             ((and (fx<= (fx+ i 4) n) (fx= (fxand (at raw (fx+ i 1)) 65535) 12297)
-                   (fx= (fxand (at raw (fx+ i 2)) 65535) 12297) (fx= (fxand (at raw (fx+ i 3)) 65535) 12297))
-              (ftmpl-coalesce raw ctab (fx+ i 4) n (fx+ k 1) (put out k (fxor 50331648 (fxshl i 16)))))
-             ((and (fx<= (fx+ i 2) n) (fx= (fxand (at raw (fx+ i 1)) 65535) 12297))
-              (ftmpl-coalesce raw ctab (fx+ i 2) n (fx+ k 1) (put out k (fxor 67108864 (fxshl i 16)))))
-             (t (ftmpl-coalesce raw ctab (fx+ i 1) n (fx+ k 1) (put out k e)))))
-          ((and (fx< e 0) (ftmpl-lhex? ctab (fxand (fx- -1 e) 16777215) 0))
-           (let ((c0 (fxand (fx- -1 e) 16777215)))
-             (cond
-               ((and (fx<= (fx+ i 8) n) (ftmpl-run-cls? raw (fx+ i 1) (fx+ i 8) c0))
-                (ftmpl-coalesce raw ctab (fx+ i 8) n (fx+ k 1) (put out k (fxor 16777216 (fxshl i 16)))))
-               ((and (fx<= (fx+ i 4) n) (ftmpl-run-cls? raw (fx+ i 1) (fx+ i 4) c0))
-                (ftmpl-coalesce raw ctab (fx+ i 4) n (fx+ k 1) (put out k (fxor 33554432 (fxshl i 16)))))
-               (t (ftmpl-coalesce raw ctab (fx+ i 1) n (fx+ k 1) (put out k e))))))
-          (t (ftmpl-coalesce raw ctab (fx+ i 1) n (fx+ k 1) (put out k e)))))))
+      (let ((e (at raw i)) (i1 (fx+ i 1)))
+        (if (and (fx>= e 0) (fx= (fxand e 255) 0))
+          (ftmpl-coalesce raw ctab i1 n k out)
+          (let* ((step
+                   (cond
+                     ((and (fx>= e 0) (fx= (fxand e 65535) 12297))
+                      (cond
+                        ((and (fx<= (fx+ i 4) n) (fx= (fxand (at raw i1) 65535) 12297)
+                              (fx= (fxand (at raw (fx+ i 2)) 65535) 12297) (fx= (fxand (at raw (fx+ i 3)) 65535) 12297)) 4)
+                        ((and (fx<= (fx+ i 2) n) (fx= (fxand (at raw i1) 65535) 12297)) 2)
+                        (t 1)))
+                     ((and (fx< e 0) (fx<= (fx+ i 4) n) (ftmpl-lhex? ctab (fxand (fx- -1 e) 16777215) 0))
+                      (let ((c0 (fxand (fx- -1 e) 16777215)))
+                        (cond
+                          ((and (fx<= (fx+ i 8) n) (ftmpl-run-cls? raw i1 (fx+ i 8) c0)) 8)
+                          ((ftmpl-run-cls? raw i1 (fx+ i 4) c0) 4)
+                          (t 1))))
+                     (t 1)))
+                 (val
+                   (cond
+                     ((fx= step 1) e)
+                     ((fx= step 8) (fxor 16777216 (fxshl i 16)))
+                     ((fx= step 2) (fxor 67108864 (fxshl i 16)))
+                     ((fx< e 0) (fxor 33554432 (fxshl i 16)))
+                     (t (fxor 50331648 (fxshl i 16))))))
+            (ftmpl-coalesce raw ctab (fx+ i step) n (fx+ k 1) (put out k val)))))))
 
   ;; Copies non-anchor literal checks from raw[0..n) into out[0..k) first, then coalesces class runs via ftmpl-coalesce.
   ;; Skips bytes already proven by ftmpl-find-st's SIMD anchor (string-find lit, pf-find-b1-b2, or bytes-find-byte b1).
+  ;; @opt-hot
   (def- ftmpl-lits-first ((raw &i64-vec) (ctab str) (i i64) (n i64) (k i64) (skip-lo i64) (skip-hi i64)
                           (skip2 i64) (out !i64-vec)) -> i64-vec
     (if (fx>= i n) (ftmpl-coalesce raw ctab 0 n k out)
@@ -1161,6 +1175,7 @@
           (ftmpl-lits-first raw ctab (fx+ i 1) n k skip-lo skip-hi skip2 out)))))
 
   ;; Walks a straight-line BYTE/CLASS/JMP/SAVE -> MATCH program into ordered raw[0..flen), then SWAR-coalesces!
+  ;; @opt-hot
   (def- ftmpl-walk ((code i64-vec) (ctab str) (m i64) (pc i64) (off i64) (steps i64)
                     (skip-lo i64) (skip-hi i64) (skip2 i64) (dst !i64-vec)) -> i64-vec
     (if (or (fx>= steps 256) (fx< pc 0) (fx>= pc m) (fx> off (len dst)))
@@ -1524,6 +1539,7 @@
     (error "String length limit exceeded (limit 67108864 bytes)\n"))
 
   ;; Measures exact expanded length of FlatTmpl from borrowed mem[best..best+k) only when upper bound nears 64 MiB.
+  ;; @opt-hot
   (def- flat-size ((mem &i32-vec) (best i64) (lits (vec str)) (refs i64-vec) (i i64) (np i64) (acc i64)) -> i64
     (if (fx>= i np)
       acc
@@ -1536,21 +1552,21 @@
                        (fx+ acc (if (or (fx< gs 0) (fx< ge 0)) 0 (fx- ge gs)))))))))
 
   ;; Writes FlatTmpl parts into out directly from borrowed mem[best..best+k), inlining 1-byte literals via push-byte!.
+  ;; @opt-hot
   (def- flat-write ((mem &i32-vec) (s str) (best i64) (lits (vec str)) (refs i64-vec) (i i64) (np i64)
                     (out !strbuf)) -> !strbuf
     (if (fx>= i np)
       out
-      (let ((o (at refs i)))
-        (if (fx< o 0)
-          (let* ((lit (at lits i))
-                 ((o1 !strbuf) (if (fx= (len lit) 1)
-                                 (strbuf-push-byte! out (byte lit 0))
-                                 (strbuf-push-str! out lit))))
-            (flat-write mem s best lits refs (fx+ i 1) np o1))
-          (let ((gs (at mem (fx+ best o)))
-                (ge (at mem (fx+ best (fx+ o 1)))))
-            (flat-write mem s best lits refs (fx+ i 1) np
-              (if (or (fx< gs 0) (fx< ge 0)) out (strbuf-push-slice! out s gs ge))))))))
+      (let* ((o (at refs i))
+             ((o1 !strbuf)
+              (if (fx< o 0)
+                (let ((lit (at lits i)))
+                  (if (fx= (string-length lit) 1)
+                    (strbuf-push-byte! out (byte lit 0))
+                    (strbuf-push-str! out lit)))
+                (let* ((p (fx+ best o)) (gs (at mem p)) (ge (at mem (fx+ p 1))))
+                  (if (or (fx< gs 0) (fx< ge 0)) out (strbuf-push-slice! out s gs ge))))))
+        (flat-write mem s best lits refs (fx+ i 1) np o1))))
 
   ;; Emits one match [st, e) using FlatTmpl arrays directly, tracking conservative output upper bound uba in a register
   ;; Emits the first pre-found match and enters the self-tail-recursive replace-flat-loop.

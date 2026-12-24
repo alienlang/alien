@@ -45,14 +45,16 @@
   ;; ---------------------------------------------------------------------------
 
   ;; Doubles exactly from the smallest subnormal upward.
+  ;; @opt-hot
   (def- pow2-fill ((tb !f64-vec) (i i64) (x f64)) -> !f64-vec
     (if (fx= i 2047)
-      (f64-vec-set (f64-vec-set (f64-vec-set tb 0 (f64 "4.9406564584124654e-324")) 2047 (f64 "inf")) 2048 (f64 "nan"))
+      (f64-vec-set (f64-vec-set (f64-vec-set tb 0 (bits->f64 1)) 2047 (bits->f64 9218868437227405312))
+                   2048 (bits->f64 9221120237041090560))
       (pow2-fill (f64-vec-set tb i x) (fx+ i 1) (f64* x 2.0))))
 
   ;; Exact powers of two: index 0 is 2^-1074, index i (1..2046) is 2^(i - 1075), 2047 is +inf and 2048 is NaN.
   (def f64-pow2-table () -> f64-vec
-    (pow2-fill (f64-vec-make 2049 0.0) 1 (f64 "4.9406564584124654e-324")))
+    (pow2-fill (f64-vec-make 2049 0.0) 1 (bits->f64 1)))
 
   ;; Exact value of an IEEE double from its low and high 32-bit words.
   (def- f64-of ((lo i64) (hi i64) (tab f64-vec)) -> f64
@@ -61,31 +63,6 @@
                       ((fx= e 0) (f64* (f64 m) (f64-vec-ref tab 0)))
                       (t (f64* (f64 (fxor m 4503599627370496)) (f64-vec-ref tab e))))))
       (if (fx< hi 2147483648) mag (f64* mag -1.0))))
-
-  ;; Largest biased exponent e in [lo, hi] with 2^(e - 1023) <= a, by binary search over the exact table.
-  (def- exp-search ((a f64) (tab f64-vec) (lo i64) (hi i64)) -> i64
-    (if (fx>= lo hi)
-      lo
-      (let ((mid (fx+ lo (fxshr (fx+ (fx- hi lo) 1) 1))))
-        (if (f64< a (f64* (f64-vec-ref tab mid) 4503599627370496.0))
-          (exp-search a tab lo (fx- mid 1))
-          (exp-search a tab mid hi)))))
-
-  ;; Exact non-negative integer quotient a / b of two exactly divisible positive doubles below 2^53.
-  (def- exact-int ((q f64)) -> i64
-    (let ((v (f64->int q))) (if (fixnump v) v 0)))
-
-  ;; IEEE double fields of x: sign bit, biased exponent and 52-bit fraction (canonical quiet NaN for any NaN).
-  (def- f64-fields ((x f64) (tab f64-vec)) -> (values i64 i64 i64)
-    (cond
-      ((not (f64= x x)) (values 0 2047 2251799813685248))
-      ((f64= x 0.0) (values (if (f64< (f64/ 1.0 x) 0.0) 1 0) 0 0))
-      (t (let* ((neg (f64< x 0.0)) (a (if neg (f64* x -1.0) x)) (sg (if neg 1 0)))
-           (cond
-             ((f64= a (f64-vec-ref tab 2047)) (values sg 2047 0))
-             ((f64< a (f64* (f64-vec-ref tab 1) 4503599627370496.0)) (values sg 0 (exact-int (f64/ a (f64-vec-ref tab 0)))))
-             (t (let ((e (exp-search a tab 1 2046)))
-                  (values sg e (fx- (exact-int (f64/ a (f64-vec-ref tab e))) 4503599627370496)))))))))
 
   ;; The IEEE single pattern nearest to x (round to nearest even, overflow to infinity, quiet NaN for NaN).
   (def f32-bits-of ((x f64) (tab f64-vec)) -> i64
@@ -246,6 +223,7 @@
   ;; ---------------------------------------------------------------------------
 
   ;; Decodes n samples of width wb bytes from s at p into out[i ..), signed, then shifted right by sh bits.
+  ;; @opt-hot
   (def- dec-int ((s str) (p i64) (out !i64-vec) (i i64) (n i64) (wb i64) (sh i64)) -> !i64-vec
     (if (fx>= i n)
       out
@@ -256,12 +234,14 @@
         (dec-int s (fx+ p wb) (i64-vec-set out i (fxshr v sh)) (fx+ i 1) n wb sh))))
 
   ;; Decodes IEEE single samples into lanes [i, n) via inline hardware f32-bits->f64 (NaN payloads collapse to canonical +qNaN).
+  ;; @opt-hot
   (def- dec-f32 ((s str) (p i64) (out !f64-vec) (i i64) (n i64)) -> !f64-vec
     (if (fx>= i n) out
       (let ((v (f32-bits->f64 (bytes-u32-at s p))))
         (dec-f32 s (fx+ p 4) (f64-vec-set out i (if (f64= v v) v (bits->f64 9221120237041090560))) (fx+ i 1) n))))
 
   ;; Decodes IEEE double samples into lanes [i, n).
+  ;; @opt-hot
   (def- dec-f64 ((s str) (p i64) (out !f64-vec) (i i64) (n i64) (tab f64-vec)) -> !f64-vec
     (if (fx>= i n) out
       (let ((v (f64-of (bytes-u32-at s p) (bytes-u32-at s (fx+ p 4)) tab))) (dec-f64 s (fx+ p 8) (f64-vec-set out i v) (fx+ i 1) n tab))))
@@ -274,6 +254,7 @@
           (t (bytes-u32-at s p))))
 
   ;; OR of the low padding bits (mask m) of the n container words of width wb at s[p ..).
+  ;; @opt-hot
   (def- pad-or ((s str) (p i64) (n i64) (wb i64) (m i64) (acc i64)) -> i64
     (if (fx<= n 0) acc (pad-or s (fx+ p wb) (fx- n 1) wb m (fxor acc (fxand (word-at s p wb) m)))))
 
@@ -312,6 +293,7 @@
     (pcm/default-channel-mask ch))
 
   ;; Appends n integer samples as wb-byte little-endian container words, left-justified by pad bits.
+  ;; @opt-hot
   (def- enc-int ((v i64-vec) (i i64) (n i64) (wb i64) (pad i64) (sb !strbuf)) -> !strbuf
     (if (fx>= i n)
       sb
@@ -323,21 +305,20 @@
                        (t (strbuf-push-byte! sb (fxand (fx+ x 128) 255))))))))
 
   ;; Appends n float32 samples as IEEE single little-endian words via inline f64->f32-bits.
+  ;; @opt-hot
   (def- enc-f32 ((v f64-vec) (i i64) (n i64) (sb !strbuf)) -> !strbuf
     (if (fx>= i n)
       sb
       (let ((x (f64-vec-ref v i)))
         (enc-f32 v (fx+ i 1) n (strbuf-push-u32! sb (if (f64= x x) (f64->f32-bits x) 2143289344))))))
 
-  ;; Appends n float64 samples as IEEE double little-endian words.
-  (def- enc-f64 ((v f64-vec) (i i64) (n i64) (tab f64-vec) (sb !strbuf)) -> !strbuf
+  ;; Appends n float64 samples as IEEE double little-endian words via inline f64->bits.
+  ;; @opt-hot
+  (def- enc-f64 ((v f64-vec) (i i64) (n i64) (sb !strbuf)) -> !strbuf
     (if (fx>= i n)
       sb
       (let ((x (f64-vec-ref v i)))
-        (enc-f64 v (fx+ i 1) n tab
-                 (bind ((sg i64) (e i64) (m i64)) (f64-fields x tab)
-                   (strbuf-push-u32! (strbuf-push-u32! sb (fxand m 4294967295))
-                                     (fxor (fxshl sg 31) (fxor (fxshl e 20) (fxshr m 32)))))))))
+        (enc-f64 v (fx+ i 1) n (strbuf-push-u64! sb (if (f64= x x) (f64->bits x) 9221120237041090560))))))
 
   ;; Appends the fmt chunk: 16 bytes for plain PCM, 18 for plain float, 40 for EXTENSIBLE.
   (def- push-fmt ((sb !strbuf) (ext bool) (sub i64) (ch i64) (rate i64) (cb i64) (vb i64) (mask i64)) -> !strbuf
@@ -354,6 +335,24 @@
                (strbuf-push-u32! e3 1905997824)))
         ((fx= sub 3) (strbuf-push-u16! s4 0))
         (t s4))))
+
+  ;; Validates WAVE encode parameters, returning "" on success or the exact error message string (non-acyclic to prevent duplicating validation into wav-encode-opts at -Os).
+  (def- wav-enc-check ((p pcm/Pcm) (ch i64) (fl bool) (cb i64) (vb i64) (wb i64) (n i64) (riff i64)) -> str
+    (cond
+      ((fx< (i64-vec-len (pcm/pcm-samples p)) 0) (wav-enc-check p ch fl cb vb wb n riff))
+      ((or (fx< ch 1) (fx> ch 65535)) "wav: invalid channel count")
+      ((and fl (not (or (fx= cb 32) (fx= cb 64)))) "wav: float samples must be 32 or 64 bits")
+      ((not (pcm/pcm-valid-p p)) "wav: inconsistent Pcm (depth, frame count or sample vector)")
+      ((and (not fl) (not (or (fx= cb 8) (fx= cb 16) (fx= cb 24) (fx= cb 32)))) "wav: integer container must be 8, 16, 24 or 32 bits")
+      ((or (fx< vb 1) (fx> vb cb)) "wav: valid bits must be 1..container bits")
+      ((or (fx< (pcm/pcm-rate p) 1) (fx> (pcm/pcm-rate p) 4294967295)) "wav: sample rate must be 1..4294967295")
+      ((fx> (fx* ch wb) 65535) "wav: block alignment exceeds 65535 bytes")
+      ((fx> (fx* (pcm/pcm-rate p) (fx* ch wb)) 4294967295) "wav: byte rate exceeds the 32-bit field")
+      ((fx> (fx+ riff 8) 268435456) "wav: output exceeds the 256 MiB string-builder limit")
+      ((fx> riff 4294967295) "wav: output exceeds the 4 GiB RIFF size field")
+      ((not (fx= n (if fl (len (pcm/pcm-fsamples p)) (len (pcm/pcm-samples p))))) "wav: sample count mismatch")
+      ((not (pcm/samples-in-range p)) "wav: sample outside the declared bit depth")
+      (t "")))
 
   ;; Encodes PCM as a WAVE file. ext is 0 for automatic (EXTENSIBLE when there are more than 2 channels, more
   ;; than 16 container bits, padding bits or a channel mask), 1 to force EXTENSIBLE and 2 to never use it.
@@ -375,32 +374,21 @@
            (fmt-size (cond (use-ext 48) (fl 26) (t 24)))
            (fact-size (if fl 12 0))
            (data (fx* n wb))
-           (riff (fx+ (fx+ 4 fmt-size) (fx+ fact-size (fx+ (fx+ 8 data) (fxand data 1))))))
-      (cond
-        ((or (fx< ch 1) (fx> ch 65535)) (res/Err "wav: invalid channel count"))
-        ((and fl (not (or (fx= cb 32) (fx= cb 64)))) (res/Err "wav: float samples must be 32 or 64 bits"))
-        ((not (pcm/pcm-valid-p p)) (res/Err "wav: inconsistent Pcm (depth, frame count or sample vector)"))
-        ((and (not fl) (not (or (fx= cb 8) (fx= cb 16) (fx= cb 24) (fx= cb 32)))) (res/Err "wav: integer container must be 8, 16, 24 or 32 bits"))
-        ((or (fx< vb 1) (fx> vb cb)) (res/Err "wav: valid bits must be 1..container bits"))
-        ((or (fx< (pcm/pcm-rate p) 1) (fx> (pcm/pcm-rate p) 4294967295)) (res/Err "wav: sample rate must be 1..4294967295"))
-        ((fx> (fx* ch wb) 65535) (res/Err "wav: block alignment exceeds 65535 bytes"))
-        ((fx> (fx* (pcm/pcm-rate p) (fx* ch wb)) 4294967295) (res/Err "wav: byte rate exceeds the 32-bit field"))
-        ((fx> (fx+ riff 8) 268435456) (res/Err "wav: output exceeds the 256 MiB string-builder limit"))
-        ((fx> riff 4294967295) (res/Err "wav: output exceeds the 4 GiB RIFF size field"))
-        ((not (fx= n (if fl (len (pcm/pcm-fsamples p)) (len (pcm/pcm-samples p))))) (res/Err "wav: sample count mismatch"))
-        ((not (pcm/samples-in-range p)) (res/Err "wav: sample outside the declared bit depth"))
-        (t
-         (let* (((s0 !strbuf) (strbuf-new (fx+ riff 8)))
-                ((s1 !strbuf) (strbuf-push-str! (strbuf-push-u32! (strbuf-push-str! s0 "RIFF") riff) "WAVE"))
-                ((s2 !strbuf) (push-fmt s1 use-ext sub ch (pcm/pcm-rate p) cb vb (pcm/pcm-mask p)))
-                ((s3 !strbuf) (if fl (strbuf-push-u32! (strbuf-push-u32! (strbuf-push-str! s2 "fact") 4) (pcm/pcm-frames p)) s2))
-                ((s4 !strbuf) (strbuf-push-u32! (strbuf-push-str! s3 "data") data))
-                ((s5 !strbuf) (if fl
-                                (if (fx= wb 4)
-                                  (enc-f32 (pcm/pcm-fsamples p) 0 n s4)
-                                  (enc-f64 (pcm/pcm-fsamples p) 0 n (f64-pow2-table) s4))
-                                (enc-int (pcm/pcm-samples p) 0 n wb (fx- cb vb) s4))))
-           (res/Ok (strbuf-to-str (if (fx= (fxand data 1) 1) (strbuf-push-byte! s5 0) s5))))))))
+           (riff (fx+ (fx+ 4 fmt-size) (fx+ fact-size (fx+ (fx+ 8 data) (fxand data 1)))))
+           (err (wav-enc-check p ch fl cb vb wb n riff)))
+      (if (fx> (string-length err) 0)
+        (res/Err err)
+        (let* (((s0 !strbuf) (strbuf-new (fx+ riff 8)))
+               ((s1 !strbuf) (strbuf-push-str! (strbuf-push-u32! (strbuf-push-str! s0 "RIFF") riff) "WAVE"))
+               ((s2 !strbuf) (push-fmt s1 use-ext sub ch (pcm/pcm-rate p) cb vb (pcm/pcm-mask p)))
+               ((s3 !strbuf) (if fl (strbuf-push-u32! (strbuf-push-u32! (strbuf-push-str! s2 "fact") 4) (pcm/pcm-frames p)) s2))
+               ((s4 !strbuf) (strbuf-push-u32! (strbuf-push-str! s3 "data") data))
+               ((s5 !strbuf) (if fl
+                               (if (fx= wb 4)
+                                 (enc-f32 (pcm/pcm-fsamples p) 0 n s4)
+                                 (enc-f64 (pcm/pcm-fsamples p) 0 n s4))
+                               (enc-int (pcm/pcm-samples p) 0 n wb (fx- cb vb) s4))))
+          (res/Ok (strbuf-to-str (if (fx= (fxand data 1) 1) (strbuf-push-byte! s5 0) s5)))))))
 
   ;; Encodes PCM as a WAVE file, choosing EXTENSIBLE automatically.
   (def wav-encode ((p pcm/Pcm)) -> (res/Result str str)

@@ -177,9 +177,11 @@
     ((res/Ok p) (and (fx= (pcm/pcm-frames p) 3) (fx= (pcm/pcm-sample p 0 0) 1) (fx= (pcm/pcm-sample p 1 0) -1)
                      (fx= (pcm/pcm-sample p 2 0) 300)))))
 
-;; Malformed WAV files are clean errors.
+;; Malformed WAV files and invalid encode parameters are clean errors.
 (def- test-wav-errors () -> bool
-  (let ((good (riff (cat (chunk "fmt " (fmt-body 1 8000 16)) (chunk "data" (bytes-of (list 1 0)))))))
+  (let* ((good (riff (cat (chunk "fmt " (fmt-body 1 8000 16)) (chunk "data" (bytes-of (list 1 0))))))
+         (bad-ch0 (wav/wav-encode (pcm/make-pcm 44100 -1000000 16 16 0 nil (pcm/empty-i64) (pcm/empty-f64) 0)))
+         (bad-ch2 (wav/wav-encode (pcm/make-pcm 44100 -1000000 16 16 2 nil (i64-vec-make 2 0) (pcm/empty-f64) 0))))
     (and (res/err-p (wav/wav-decode ""))
          (res/err-p (wav/wav-decode (cat "RIFF" (le32 0) "WAVX")))
          (res/err-p (wav/wav-decode (riff (chunk "data" (bytes-of (list 1 0))))))
@@ -192,6 +194,10 @@
          (res/err-p (wav/wav-decode (cat (sub good 0 (fx- (len good) 1)) "")))
          (res/err-p (wav/wav-decode-limits (riff (cat (chunk "fmt " (fmt-body 2 8000 16)) (chunk "data" (bytes-of (list 0 0 0 0)))))
                                            (pcm/make-audiolimits 1 100 100 65535)))
+         (res/err-p bad-ch0)
+         (equal (res/err-err bad-ch0) "wav: invalid channel count")
+         (res/err-p bad-ch2)
+         (equal (res/err-err bad-ch2) "wav: invalid channel count")
          (res/ok-p (wav/wav-decode good)))))
 
 ;; ---------------------------------------------------------------------------
