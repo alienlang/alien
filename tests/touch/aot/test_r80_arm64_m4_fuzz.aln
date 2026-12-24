@@ -892,6 +892,23 @@ static int allocations(void) {
     }
     return 0;
 }
+static int arena_padding(void) {
+    for (uint32_t n = 0; n <= 17; ++n) for (unsigned full = 0; full < 2; ++full) {
+        size_t total = sizeof(AmObjHdr) + am_align8(n);
+        am_arena_init(&alloc, memory, total - 1, 240);
+        am_memset(memory, 0xa5, total + 1);
+        AmObjHdr *(*reserve)(AmArena *, uint8_t, uint32_t) = full ? am_arena_alloc_obj : am_arena_alloc_obj_uninit;
+        if (reserve(&alloc, AM_TAG_STR, n) || alloc.used || memory[0] != 0xa5) return 56;
+        alloc.cap = total;
+        AmObjHdr *h = reserve(&alloc, AM_TAG_STR, n);
+        if ((void *)h != memory || alloc.used != total || h->kind_tag != AM_TAG_STR || h->arena_id != 240 ||
+            h->flags || h->payload_len != n) return 57;
+        for (size_t i = sizeof(AmObjHdr); i < total; ++i)
+            if (memory[i] != (full || i >= sizeof(AmObjHdr) + n ? 0 : 0xa5)) return 58;
+        if (memory[total] != 0xa5) return 59;
+    }
+    return 0;
+}
 static int accessors(void) {
     const uint8_t tags[] = {AM_TAG_PAIR, AM_TAG_PAIR, AM_TAG_VEC, AM_TAG_VEC, AM_TAG_VEC,
                             AM_TAG_VEC, AM_TAG_STRUCT, AM_TAG_VEC};
@@ -939,6 +956,8 @@ static int accessors(void) {
 }
 " (m7-native-tests) "static int test(void) {
     int rc = allocations();
+    if (rc != 0) return rc;
+    rc = arena_padding();
     if (rc != 0) return rc;
     rc = accessors();
     if (rc != 0) return rc;
