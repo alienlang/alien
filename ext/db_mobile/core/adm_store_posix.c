@@ -38,13 +38,11 @@
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <sys/statvfs.h>
-#if defined(__linux__)
-#include <sys/syscall.h>
-#endif
 #include <sys/types.h>
 #include <unistd.h>
 
 #if defined(__linux__)
+#include <sys/syscall.h>
 #include <sys/random.h>
 #include <sys/sysmacros.h>
 #endif
@@ -74,6 +72,9 @@ AdmStatus adm_apple_exclude_backup(const char *path) { (void)path; return ADM_OK
 AdmStatus adm_apple_set_protection(const char *path) { (void)path; return ADM_OK; }
 uint64_t adm_apple_proc_available_memory(void) { return UINT64_MAX; }
 bool adm_apple_read_boot_id(char *out, size_t cap) { (void)out; (void)cap; return false; }
+uint8_t adm_store_strongest_root_class(void) { return ADM_DUR_CLASS_POWER; }
+#else
+uint8_t adm_store_strongest_root_class(void) { return ADM_DUR_CLASS_TERM; }
 #endif
 
 /* --------------------------------------------------------------------------
@@ -92,11 +93,11 @@ static bool fault_should_fail(AdmStore *store, AdmFaultOp op, const char *name, 
     return fire != 0;
 }
 
-static inline int open_dir_nf(int dirfd, const char *name) {
+static __attribute__((noinline)) int open_dir_nf(int dirfd, const char *name) {
     return openat(dirfd, name, O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
 }
 
-static inline int open_ro_nf(int dirfd, const char *name) {
+static __attribute__((noinline)) int open_ro_nf(int dirfd, const char *name) {
     return openat(dirfd, name, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
 }
 
@@ -316,14 +317,6 @@ AdmStatus adm_store_random_bytes(uint8_t *out, size_t len) {
     return read_path("/dev/urandom", out, len, NULL) == 0 ? ADM_OK : ADM_ERR_IO;
 }
 
-uint8_t adm_store_strongest_root_class(void) {
-#if defined(__APPLE__)
-    return ADM_DUR_CLASS_TERM;
-#else
-    return ADM_DUR_CLASS_POWER;
-#endif
-}
-
 /* Parse /proc/self/mountinfo content for (dev_major, dev_minor) via pure-Alien adm_hc_parse_mountinfo_class. */
 uint8_t adm_store_parse_mountinfo_class(const char *mountinfo_text, unsigned long dev_major, unsigned long dev_minor) {
     return (mountinfo_text == NULL) ? ADM_DUR_CLASS_TERM
@@ -362,29 +355,24 @@ uint8_t adm_store_detect_class(AdmStore *store) {
 #endif
 }
 
-static bool statvfs_fd_bytes(int fd, uint64_t *out) {
-    struct statvfs vfs;
-    if (fstatvfs(fd, &vfs) != 0 || vfs.f_frsize == 0u) return false;
-    *out = (uint64_t)adm_s_statvfs_avail_bytes((int64_t)(uint64_t)vfs.f_bavail, (int64_t)(uint64_t)vfs.f_frsize);
-    return true;
+/* Try the borrowed fd first, then probe the nearest ancestor with a temporary fd. */
+static uint64_t free_space(AdmStore *s, int fd) {
+    if (!s) return 0;
+    if (s->faults.override_free_space >= 0) return s->faults.override_free_space;
+    struct statvfs v;
+    if (fd < 0 || fstatvfs(fd, &v) || !v.f_frsize) {
+        char dir[1024];
+        if (!find_nearest_existing_dir(s, dir) || (fd = open(dir, O_RDONLY | O_DIRECTORY | O_CLOEXEC)) < 0) return 0;
+        bool ok = fstatvfs(fd, &v) == 0 && v.f_frsize;
+        close(fd);
+        if (!ok) return 0;
+    }
+    return adm_s_statvfs_avail_bytes(v.f_bavail, v.f_frsize);
 }
 
-uint64_t adm_store_free_space(AdmStore *store) {
-    if (store == NULL) return 0u;
-    if (store->faults.override_free_space >= 0) return (uint64_t)store->faults.override_free_space;
-    char probe_dir[1024];
-    int fd = find_nearest_existing_dir(store, probe_dir) ? open(probe_dir, O_RDONLY | O_DIRECTORY | O_CLOEXEC) : -1;
-    uint64_t out = 0u;
-    if (fd >= 0) { (void)statvfs_fd_bytes(fd, &out); close(fd); }
-    return out;
-}
-
+uint64_t adm_store_free_space(AdmStore *s) { return free_space(s, -1); }
 uint64_t adm_store_handle_free_space(const AdmStoreHandle *h) {
-    if (h == NULL || h->store == NULL) return 0u;
-    if (h->store->faults.override_free_space >= 0) return (uint64_t)h->store->faults.override_free_space;
-    int pfd = (h->ed_fd >= 0) ? h->ed_fd : h->root_fd;
-    uint64_t out = 0u;
-    return (pfd >= 0 && statvfs_fd_bytes(pfd, &out)) ? out : adm_store_free_space(h->store);
+    return h ? free_space(h->store, h->ed_fd >= 0 ? h->ed_fd : h->root_fd) : 0;
 }
 
 /* --------------------------------------------------------------------------
@@ -466,28 +454,39 @@ static AdmStatus flock_dir_nb(int dirfd) {
 
 typedef enum ReadState { READ_ABSENT = 0, READ_OK = 1, READ_UNREADABLE = 2 } ReadState;
 
-static ReadState read_file_bounded(AdmStore *store, int dirfd, const char *name, uint8_t *buf, size_t max_len,
-                                   size_t *out_len) {
-    if (out_len != NULL) *out_len = 0u;
-    if (fault_should_fail(store, ADM_FAULT_REC_READ, name, NULL)) return READ_UNREADABLE;
-    int fd = open_ro_nf(dirfd, name);
-    if (fd < 0) return (errno == ENOENT) ? READ_ABSENT : READ_UNREADABLE;
-    /* Only a nonempty short marker read wins without stat. A byte past a full read reports cap + 1. */
-    bool fast = max_len >= 64 && max_len <= 512 && (!store || store->faults.fail_op == ADM_FAULT_NONE);
-    size_t got = 0, eg = 0;
-    int rc = fast ? pread_all(fd, buf, max_len, 0, &got, NULL) : 0;
-    if (rc == 0 || (rc > 0 && got == 0)) {
+/* Only a nonempty short probe wins without stat. Markers (size NULL) also probe one byte past a full read. */
+static AdmStatus read_bounded(int fd, uint8_t *buf, size_t cap, uint64_t max, uint64_t *size, size_t *got) {
+    int err = 0;
+    size_t n = 0, more = 0;
+    int rc = cap >= 64 && max >= cap ? pread_all(fd, buf, cap, 0, &n, &err) : 0;
+    if (rc < 0) return errno_status(18, err);
+    if (rc && n && size) *size = n;
+    if (!rc || !n) {
         struct stat st;
         uint8_t extra;
-        if (fstat(fd, &st) < 0 || !S_ISREG(st.st_mode)) rc = -1;
-        else if ((uint64_t)st.st_size > max_len) got = max_len + 1;
-        else if ((rc = pread_all(fd, buf, max_len, 0, &got, NULL)) == 0)
-            rc = pread_all(fd, &extra, 1, max_len, &eg, NULL);
+        if (fstat(fd, &st)) return ADM_ERR_IO;
+        rc = (int)adm_sp_s_read_stat(!size, S_ISREG(st.st_mode), st.st_size, max, cap);
+        if (size && rc != ADM_ERR_CORRUPT) *size = st.st_size;
+        if (rc < 0) return (AdmStatus)rc;
+        if (size) return *size && pread_all(fd, buf, *size, 0, got, NULL) < 0 ? ADM_ERR_IO : ADM_OK;
+        if (rc == 1) n = cap + 1;
+        else if ((rc = pread_all(fd, buf, cap, 0, &n, NULL)) == 0)
+            rc = pread_all(fd, &extra, 1, cap, &more, NULL);
+        if (rc < 0) return ADM_ERR_IO;
     }
+    if (got) *got = n + more;
+    return ADM_OK;
+}
+
+static ReadState read_file_bounded(AdmStore *store, int dir, const char *name, uint8_t *buf, size_t cap, size_t *got) {
+    if (got) *got = 0;
+    if (fault_should_fail(store, ADM_FAULT_REC_READ, name, NULL)) return READ_UNREADABLE;
+    int fd = open_ro_nf(dir, name);
+    if (fd < 0) return errno == ENOENT ? READ_ABSENT : READ_UNREADABLE;
+    uint64_t max = store && store->faults.fail_op != ADM_FAULT_NONE ? 0 : 512;
+    AdmStatus rc = read_bounded(fd, buf, cap, max, NULL, got);
     close(fd);
-    if (rc < 0) return READ_UNREADABLE;
-    if (out_len != NULL) *out_len = got + eg;
-    return READ_OK;
+    return rc == ADM_OK ? READ_OK : READ_UNREADABLE;
 }
 
 /* flush: 0 none, 1 file flush after a full write, 2 best-effort marker (O_WRONLY; the file flush runs even after a
@@ -1001,13 +1000,10 @@ static AdmStatus list_edition_dirs_opt(AdmStore *store, int name_fd, bool fresh_
 }
 
 /* Walk a relative/absolute path component-by-component with O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC. */
-static AdmStatus walk_components_nofollow(int start_fd, const char *rel, bool create_missing, int *out_fd) {
-    int cur_fd = start_fd;
-    int64_t rlen = (int64_t)strlen(rel), pos = 0;
-    for (;;) {
-        char comp[256];
-        pos = adm_sp_s_comp_next((uint8_t *)comp, (int64_t)sizeof(comp), (const uint8_t *)rel, rlen, pos);
-        if (pos <= 0) break;
+static AdmStatus walk_components_nofollow(int cur_fd, const char *rel, bool create_missing, int *out_fd) {
+    char comp[256];
+    int64_t n = strlen(rel), pos = 0;
+    while ((pos = adm_sp_s_comp_next((uint8_t *)comp, sizeof(comp), (const uint8_t *)rel, n, pos)) > 0) {
         int next_fd = open_dir_nf(cur_fd, comp);
         if (next_fd < 0 && errno == ENOENT && create_missing) /* -2: mkdirat failed (write status of its errno) */
             next_fd = (mkdirat(cur_fd, comp, 0700) == 0 || errno == EEXIST) ? open_dir_nf(cur_fd, comp) : -2;
@@ -1032,17 +1028,15 @@ static AdmStatus open_root_dir_nofollow(const AdmStore *store, bool create_missi
     *out_fd = -1;
     const char *root = store->root_path, *cont = store->container_path;
     int64_t rp[3] = {0};
-    int64_t pk = adm_s_root_dir_plan((const uint8_t *)root, (int64_t)strlen(root),
-                                     (const uint8_t *)cont, (int64_t)strlen(cont), rp);
+    int64_t pk = adm_s_root_dir_plan((const uint8_t *)root, strlen(root), (const uint8_t *)cont, strlen(cont), rp);
     if (pk < 0) return ADM_ERR_BAD_ARG;
     if (pk == 0 && rp[1] != 0 && !create_missing) {
         int rfd = open(root, O_RDONLY | O_DIRECTORY | (rp[2] != 0 ? O_NOFOLLOW : 0) | O_CLOEXEC);
         if (rfd >= 0) { *out_fd = rfd; return ADM_OK; }
-        if (errno == ELOOP || errno == ENOTDIR) return ADM_ERR_CORRUPT;
-        if (errno == ENOENT) return ADM_ERR_NOT_FOUND;
+        AdmStatus st = errno_status(0, errno);
+        if (st != ADM_ERR_PERSIST_FAILED) return st;
     }
-    const char *sdir = (pk == 0) ? cont : ((pk == 1) ? "/" : ".");
-    int cur_fd = open(sdir, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    int cur_fd = open(pk == 0 ? cont : pk == 1 ? "/" : ".", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
     if (cur_fd < 0) return (pk == 0 && !create_missing) ? errno_status(16, errno) : ADM_ERR_PERSIST_FAILED;
     struct stat st;
     if (fstat(cur_fd, &st) < 0 || !S_ISDIR(st.st_mode)) { close(cur_fd); return ADM_ERR_CORRUPT; }
@@ -1463,22 +1457,7 @@ AdmStatus adm_store_handle_read_small_ro(AdmStoreHandle *h, const char *name, ui
     if (h->store && h->store->faults.fail_op != ADM_FAULT_NONE) return ADM_ERR_BUSY;
     int fd = open_ro_nf(h->ed_fd, name);
     if (fd < 0) return errno_status(2, errno);
-    int err = 0;
-    size_t n = 0;
-    int probe = cap >= 64 && max >= cap ? pread_all(fd, buf, cap, 0, &n, &err) : 0;
-    AdmStatus rc = ADM_ERR_IO;
-    struct stat st;
-    if (probe < 0) rc = errno_status(18, err);
-    else if (probe && n) {
-        *size = n;
-        *got = n;
-        rc = ADM_OK;
-    } else if (fstat(fd, &st) == 0) {
-        int64_t sv[] = { 5, S_ISREG(st.st_mode), 0, 0, st.st_size, max, cap };
-        rc = (AdmStatus)adm_s_store_handle_guard(3, NULL, 0, NULL, 0, sv);
-        if (rc != ADM_ERR_CORRUPT) *size = st.st_size;
-        if (rc == ADM_OK && *size && pread_all(fd, buf, *size, 0, got, NULL) < 0) rc = ADM_ERR_IO;
-    }
+    AdmStatus rc = read_bounded(fd, buf, cap, max, size, got);
     close(fd);
     return rc;
 }
@@ -1852,16 +1831,6 @@ __attribute__((noinline)) AdmStatus adm_store_destroy_name(AdmStore *store, cons
 
 static uint64_t g_vec_exp_seq = 0u;
 
-#if !defined(__APPLE__)
-/* Store st's (st_dev, st_ino) at p[0..1] and return 1: one present pair of the store_handle_guard mode 2 vector
- * { has_ed, ed_dev, ed_ino, has_vs, vs_dev, vs_ino, dev, ino }. */
-static int64_t vec_ident(int64_t *p, const struct stat *st) {
-    p[0] = (int64_t)(uint64_t)st->st_dev;
-    p[1] = (int64_t)(uint64_t)st->st_ino;
-    return 1;
-}
-#endif
-
 static AdmStatus vec_check_parent_outside_managed(const AdmStoreHandle *h, int pfd) {
     if (h == NULL || pfd < 0) return ADM_ERR_BAD_ARG;
 #if defined(__APPLE__)
@@ -1869,47 +1838,30 @@ static AdmStatus vec_check_parent_outside_managed(const AdmStoreHandle *h, int p
     char p_canon[PATH_MAX], e_canon[PATH_MAX];
     if (fcntl(pfd, F_GETPATH, p_canon) < 0 || fcntl(h->ed_fd, F_GETPATH, e_canon) < 0) return ADM_ERR_BAD_ARG;
     size_t plen = strlen(p_canon), elen = strlen(e_canon);
-    if (plen == 0u || elen == 0u || (elen == 1u && e_canon[0] == '/') ||
-        adm_s_path_norm_and_contain((uint8_t *)p_canon, (int64_t)sizeof(p_canon), (int64_t)plen,
-                                    (uint8_t *)e_canon, (int64_t)sizeof(e_canon), (int64_t)elen) != 0) {
-        return ADM_ERR_BAD_ARG;
-    }
-    return ADM_OK;
+    if (!plen || !elen || (elen == 1 && *e_canon == '/')) return ADM_ERR_BAD_ARG;
+    return adm_s_path_norm_and_contain((uint8_t *)p_canon, PATH_MAX, plen, (uint8_t *)e_canon, PATH_MAX, elen)
+           ? ADM_ERR_BAD_ARG : ADM_OK;
 #else
-    int64_t mv[8] = { h->ed_stat_valid, (int64_t)h->ed_dev, (int64_t)h->ed_ino, 0, 0, 0, 0, 0 };
-    struct stat st;
-    if (h->ed_fd >= 0 && !h->ed_stat_valid && fstat(h->ed_fd, &st) == 0) mv[0] = vec_ident(mv + 1, &st);
-    if (h->ed_fd >= 0 && fstatat(h->ed_fd, "vec_staging", &st, AT_SYMLINK_NOFOLLOW) == 0)
-        mv[3] = vec_ident(mv + 4, &st);
-    /* Walk pfd and up to 4096 ancestors to the root: none may be the edition dir or its vec_staging. */
-    int cur_fd = pfd;
-    bool ok = mv[0] != 0 && fstat(pfd, &st) == 0, at_root = false;
-    for (int depth = 0; ok; depth++) {
-        (void)vec_ident(mv + 6, &st);
-        bool managed = adm_s_store_handle_guard(2, NULL, 0, NULL, 0, mv) != 0;
-        if (managed || at_root || depth == 4096) {
-            ok = !managed && at_root;
-            break;
-        }
-        int next_fd = openat(cur_fd, "..", O_PATH | O_DIRECTORY | O_CLOEXEC);
-        ok = next_fd >= 0 && fstat(next_fd, &st) == 0;
-        at_root = ok && (int64_t)(uint64_t)st.st_dev == mv[6] && (int64_t)(uint64_t)st.st_ino == mv[7];
-        if (cur_fd != pfd) close(cur_fd);
-        cur_fd = next_fd;
+    struct stat st, vs;
+    int fd = h->ed_fd;
+    bool cached = h->ed_stat_valid, known = cached || (fd >= 0 && fstat(fd, &st) == 0);
+    bool stage = fd >= 0 && fstatat(fd, "vec_staging", &vs, AT_SYMLINK_NOFOLLOW) == 0;
+    if (!known) return ADM_ERR_BAD_ARG;
+    uint64_t ids[6] = { cached ? h->ed_dev : st.st_dev, cached ? h->ed_ino : st.st_ino,
+                        stage ? vs.st_dev : 0, stage ? vs.st_ino : 0 };
+    if (fstat(pfd, &st)) return ADM_ERR_BAD_ARG;
+    int cur = pfd, step;
+    for (int d = 0; (step = (int)adm_sp_s_ascend((uint8_t *)ids, sizeof(ids), stage, d, st.st_dev, st.st_ino)) > 0;
+         d++) { /* The caller retains pfd. */
+        int next = openat(cur, "..", O_PATH | O_DIRECTORY | O_CLOEXEC);
+        bool ok = next >= 0 && fstat(next, &st) == 0;
+        if (cur != pfd) close(cur);
+        cur = next;
+        if (!ok) break;
     }
-    if (cur_fd >= 0 && cur_fd != pfd) close(cur_fd);
-    return ok ? ADM_OK : ADM_ERR_BAD_ARG;
+    if (cur >= 0 && cur != pfd) close(cur);
+    return step == 0 ? ADM_OK : ADM_ERR_BAD_ARG;
 #endif
-}
-
-static int open_dir_with_opath(const char *dir_path, bool allow_opath, int *out_err) {
-    int fd = openat(AT_FDCWD, dir_path, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
-#if defined(__linux__) && defined(O_PATH)
-    if (fd < 0 && allow_opath && errno == EACCES) fd = openat(AT_FDCWD, dir_path, O_PATH | O_DIRECTORY | O_CLOEXEC);
-#else
-    (void)allow_opath;
-#endif
-    *out_err = errno; return fd;
 }
 
 AdmStatus adm_store_vec_split_and_check_parent(const AdmStoreHandle *h, const char *path,
@@ -1919,13 +1871,19 @@ AdmStatus adm_store_vec_split_and_check_parent(const AdmStoreHandle *h, const ch
     *out_parent_fd = -1; out_leaf[0] = '\0';
     int64_t pv[4] = {0};
     if (adm_s_path_split_parent((const uint8_t *)path, (int64_t)strlen(path), (int64_t)leaf_cap, pv) == 0) return ADM_ERR_BAD_ARG;
-    uint32_t open_fds = adm_store_handle_open_fd_count(h);
-    if (open_fds > 23u || reserve_fds > 23u - open_fds) return ADM_ERR_CAPACITY_EXCEEDED;
+    if ((uint64_t)reserve_fds + adm_store_handle_open_fd_count(h) > 23) return ADM_ERR_CAPACITY_EXCEEDED;
     bool sub = (pv[0] != 0 && pv[0] != 1); /* the parent is path[0..pv[1]), else "." (pv[0] 0) or "/" (pv[0] 1) */
     char *pdir = sub ? strndup(path, (size_t)pv[1]) : NULL;
     if (sub && pdir == NULL) return ADM_ERR_CAPACITY_EXCEEDED;
-    int open_err = 0, pfd = open_dir_with_opath(sub ? pdir : (pv[0] == 0) ? "." : "/",
-                                                pv[0] != 1 && allow_opath_fallback, &open_err);
+    const char *dir = sub ? pdir : (pv[0] == 0) ? "." : "/";
+    int pfd = openat(AT_FDCWD, dir, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+#if defined(__linux__) && defined(O_PATH)
+    if (pfd < 0 && allow_opath_fallback && pv[0] != 1 && errno == EACCES)
+        pfd = openat(AT_FDCWD, dir, O_PATH | O_DIRECTORY | O_CLOEXEC);
+#else
+    (void)allow_opath_fallback;
+#endif
+    int open_err = errno;
     free(pdir);
     if (pfd < 0) return errno_status(5, open_err);
     AdmStatus ast = vec_check_parent_outside_managed(h, pfd);
