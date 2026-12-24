@@ -104,11 +104,13 @@
            (equal x '(fx= token (ejreplay-token r))))
       (and (equal p "lib/os/ui_hw_sm.aln") (equal fnm "os-ui-sm-p3-recovery-allowed")
            (equal x '(fx= recovery-token expected-token)))
-      ;; UI pagination i64 sequence counters, not cryptographic auth tokens.
+      ;; UI pagination/tape-turn i64 sequence counters, not cryptographic auth tokens.
       (and (equal p "lib/touch_kit/kernel.aln") (equal fnm "page-can-consume?")
            (equal x '(fx= req-tok cur-tok)))
       (and (equal p "lib/touch_kit/mob/tk_list.aln") (equal fnm "tk-page-can-consume?")
-           (equal x '(= req-tok (TkFeedState-req-tok st))))))
+           (equal x '(= req-tok (TkFeedState-req-tok st))))
+      (and (equal p "lib/touch/am_jni_leaf_s.aln") (equal fnm "am_jni_s_tape_turn")
+           (equal x '(= pseq token)))))
 
 ;; Clock reads are suspicious inside generators or bindings that name secret material, not deadlines.
 (def- entropy-name-p ((n str)) -> bool
@@ -686,6 +688,11 @@
          (equal (scan auth "(equal (cat \"Bearer \" token) hdr)") "<top>: non-ct-compare (equal)")
          (null (scan auth "; (equal x hmac-tag) /proc/sys/kernel/random/uuid\n(def verify (tag) (ct-eq tag (hmac-sha256 k m)))"))
          (null (scan auth "(def new-token () (hex (sys-random-bytes 32)))\n(equal alg \"HS256\")\n(= (len token) 32)"))
+         (null (scan "lib/touch/am_jni_leaf_s.aln" "(def am_jni_s_tape_turn (pseq token) (= pseq token))"))
+         (equal (scan "lib/touch/am_jni_leaf_s.aln" "(def am_jni_s_tape_turn (pseq token) (= token pseq))")
+                "am_jni_s_tape_turn: non-ct-compare (=)")
+         (equal (scan "lib/touch/am_jni_leaf_s.aln" "(def other-fn (pseq token) (= pseq token))")
+                "other-fn: non-ct-compare (=)")
          (null (scan tls "(def acr-tls-connect-opts (opts) (get-or opts 'insecure-skip-verify \"false\"))")))))
 
 ;; Source-level decisions are independent of filesystem discovery and reporting.
