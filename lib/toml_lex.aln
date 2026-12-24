@@ -187,15 +187,17 @@
         ((fx< cr-err n) (values "toml: bare carriage return is not allowed" nil))
         (t (values "" (fx< (bytes-find-byte-in s 0 n 127) 0))))))
 
-  ;; 32-byte (4x u64) SWAR ASCII+LF validator checking printable ASCII [32..126] U {9, 10} (0 spills, compact Wasm32).
+  ;; 64-byte (8x u64) SWAR ASCII+LF validator checking printable ASCII [32..126] U {9, 10} (halves loop/spill overhead).
   (def- scan-clean-lf-swar ((s str) (i i64) (n i64)) -> bool
     (cond
-      ((fx<= (fx+ i 32) n)
-       (let ((a0 (u64-or (toml-bad-raw (bytes-u64-at s i)) (toml-bad-raw (bytes-u64-at s (fx+ i 8)))))
-             (a1 (u64-or (toml-bad-raw (bytes-u64-at s (fx+ i 16))) (toml-bad-raw (bytes-u64-at s (fx+ i 24))))))
-         (if (u64= (u64-and (u64-or a0 a1) 9259542123273814144) 0)
-           (scan-clean-lf-swar s (fx+ i 32) n)
-           (scan-clean-lf-tail s i (fx+ i 32) n))))
+      ((fx<= (fx+ i 64) n)
+       (let* ((a0 (u64-or (toml-bad-raw (bytes-u64-at s i)) (toml-bad-raw (bytes-u64-at s (fx+ i 8)))))
+              (a1 (u64-or (toml-bad-raw (bytes-u64-at s (fx+ i 16))) (toml-bad-raw (bytes-u64-at s (fx+ i 24)))))
+              (a2 (u64-or (toml-bad-raw (bytes-u64-at s (fx+ i 32))) (toml-bad-raw (bytes-u64-at s (fx+ i 40)))))
+              (a3 (u64-or (toml-bad-raw (bytes-u64-at s (fx+ i 48))) (toml-bad-raw (bytes-u64-at s (fx+ i 56))))))
+         (if (u64= (u64-and (u64-or (u64-or a0 a1) (u64-or a2 a3)) 9259542123273814144) 0)
+           (scan-clean-lf-swar s (fx+ i 64) n)
+           (scan-clean-lf-tail s i (fx+ i 64) n))))
       ((fx>= i n) t)
       ((fx<= (fx+ i 16) n)
        (let ((acc (u64-or (toml-bad-raw (bytes-u64-at s i))
@@ -205,7 +207,7 @@
            (scan-clean-lf-tail s i (fx+ i 16) n))))
       (t (scan-clean-lf-tail s i n n))))
 
-  ;; Scalar tail/tab step for scan-clean-lf-swar (checks <= 16 bytes on rare tab/EOF hit).
+  ;; Scalar tail/tab step for scan-clean-lf-swar (checks <= 64 bytes on rare tab/EOF hit).
   (def- scan-clean-lf-tail ((s str) (i i64) (lim i64) (n i64)) -> bool
     (if (fx>= i lim)
       (scan-clean-lf-swar s lim n)
@@ -214,7 +216,7 @@
           (scan-clean-lf-tail s (fx+ i 1) lim n)
           nil))))
 
-  ;; Fast document validation: 1-pass 32B u64 SWAR proves clean ASCII+LF+TAB (no CR/DEL/ctrl/non-ASCII); falls back on other bytes.
+  ;; Fast document validation: 1-pass 64B u64 SWAR proves clean ASCII+LF+TAB (no CR/DEL/ctrl/non-ASCII); falls back on other bytes.
   ;; Returns (values err-or-empty no-del? clean-lf?).
   (def- validate-doc-fast ((s str) (n i64)) -> (values str bool bool)
     (if (scan-clean-lf-swar s 0 n)
@@ -1255,24 +1257,51 @@
       (8 100000000.0) (9 1000000000.0) (10 10000000000.0) (11 100000000000.0)
       (12 1000000000000.0) (13 10000000000000.0) (14 100000000000000.0) (else 1000000000000000.0)))
 
-  ;; Clinger exact fast decimal float tail after '.' for clean digits without underscores or exponent; returns (values ok fv end).
-  (def- scan-f64-frac-fast ((s str) (i i64) (n i64) (mant i64) (ndig i64) (fdig i64) (neg? bool)) -> (values i64 f64 i64)
+  ;; 6-param zero-spill Clinger exact fractional digit loop after '.' (sign applied once in parse-simple-f64-fast).
+  (def- scan-f64-frac-fast ((s str) (i i64) (n i64) (mant i64) (ndig i64) (fdig i64)) -> (values i64 f64 i64)
     (if (fx>= i n)
       (if (or (fx= fdig 0) (fx> ndig 15)) (values 0 0.0 i)
-        (let ((v (f64/ (f64 mant) (lx-pow10 fdig)))) (values 1 (if neg? (f64* -1.0 v) v) i)))
+        (values 1 (f64/ (f64 mant) (lx-pow10 fdig)) i))
       (let ((b (byte s i)))
         (cond
-          ((and (fx>= b 48) (fx<= b 57))
+          ((fx<= (fxand (fx- b 48) 255) 9)
            (if (fx>= ndig 15) (values 0 0.0 i)
-             (scan-f64-frac-fast s (fx+ i 1) n (fx+ (fx* mant 10) (fx- b 48)) (fx+ ndig 1) (fx+ fdig 1) neg?)))
+             (scan-f64-frac-fast s (fx+ i 1) n (fx+ (fx* mant 10) (fx- b 48)) (fx+ ndig 1) (fx+ fdig 1))))
           ((lx-term? b)
            (if (fx= fdig 0) (values 0 0.0 i)
-             (let ((v (f64/ (f64 mant) (lx-pow10 fdig)))) (values 1 (if neg? (f64* -1.0 v) v) i))))
+             (values 1 (f64/ (f64 mant) (lx-pow10 fdig)) i)))
           (t (values 0 0.0 i))))))
 
   ;; Public Clinger exact float helper after '.' when integer part acc has ndig <= 15 digits; ok=1 exact, ok=0 fallback.
+  ;; Inlines 1..3 fractional digits via one bytes-u32-at load before falling back to 6-param scan-f64-frac-fast.
   (def- parse-simple-f64-fast ((s str) (dot-after i64) (n i64) (acc i64) (ndig i64) (neg? bool)) -> (values i64 f64 i64)
-    (if (fx> ndig 15) (values 0 0.0 dot-after) (scan-f64-frac-fast s dot-after n acc ndig 0 neg?)))
+    (cond
+      ((fx> ndig 15) (values 0 0.0 dot-after))
+      ((and (fx<= (fx+ dot-after 4) n) (fx<= ndig 12))
+       (let* ((w (bytes-u32-at s dot-after))
+              (d0 (fx- (fxand w 255) 48)) (b1 (fxand (fxshr w 8) 255))
+              (d1 (fx- b1 48)) (b2 (fxand (fxshr w 16) 255))
+              (d2 (fx- b2 48)) (b3 (fxshr w 24)))
+         (cond
+           ((or (fx< d0 0) (fx> d0 9)) (values 0 0.0 dot-after))
+           ((lx-term? b1)
+            (let ((v (f64/ (f64 (fx+ (fx* acc 10) d0)) 10.0)))
+              (values 1 (if neg? (f64* -1.0 v) v) (fx+ dot-after 1))))
+           ((or (fx< d1 0) (fx> d1 9)) (values 0 0.0 dot-after))
+           ((lx-term? b2)
+            (let ((v (f64/ (f64 (fx+ (fx* acc 100) (fx+ (fx* d0 10) d1))) 100.0)))
+              (values 1 (if neg? (f64* -1.0 v) v) (fx+ dot-after 2))))
+           ((or (fx< d2 0) (fx> d2 9)) (values 0 0.0 dot-after))
+           ((lx-term? b3)
+            (let ((v (f64/ (f64 (fx+ (fx* acc 1000) (fx+ (fx* d0 100) (fx+ (fx* d1 10) d2)))) 1000.0)))
+              (values 1 (if neg? (f64* -1.0 v) v) (fx+ dot-after 3))))
+           (t
+            (bind (ok v ep) (scan-f64-frac-fast s (fx+ dot-after 3) n
+                              (fx+ (fx* acc 1000) (fx+ (fx* d0 100) (fx+ (fx* d1 10) d2))) (fx+ ndig 3) 3)
+              (values ok (if (and (fx= ok 1) neg?) (f64* -1.0 v) v) ep))))))
+      (t
+       (bind (ok v ep) (scan-f64-frac-fast s dot-after n acc ndig 0)
+         (values ok (if (and (fx= ok 1) neg?) (f64* -1.0 v) v) ep)))))
 
   ;; Ultra-fast single-pass single-line literal string parser when clean-lf? holds (16B SWAR, zero AVX vzeroupper).
   (def- parse-lit-clean ((s str) (i i64) (n i64)) -> (values bool str i64)
