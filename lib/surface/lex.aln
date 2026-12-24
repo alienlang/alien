@@ -3,7 +3,7 @@
 ;;; comments, docblock/trivia capture, backtick raw-ident decoding, and 4096-digit BigInt hex/bin.
 
 (module surface.lex
-  (export tokenize is-keyword-p
+  (export tokenize tokenize-vec is-keyword-p
           Tok make-tok tok-p
           tok-kind tok-text tok-start tok-end tok-line tok-col tok-lead tok-trail
           parse-hex-bin-int)
@@ -492,18 +492,24 @@
           ((or (fx= cc 92) (fx= cc 10) (fx= cc 13)) -1)
           (t (scan-plain-quoted s (fx+ idx 1) n term))))))
 
-  ;; Attaches trailing comments to one finished token with 1-byte/1-space zero-call fast path before scan-horiz-ws.
-  (def- emit-tok-and-loop ((s str) (n i64) (kind sym) (text str) (start i64) (end i64)
-                           (line i64) (col i64) (eline i64) (ecol i64)
-                           (lead list) (acc list) (shebang any)) -> (tuple sym any)
+  ;; Attaches trailing comments to one finished token (8 args instead of 13; direct fast paths for non-ws, 1-space, and LF).
+  (def- emit-tok-and-loop ((s str) (n i64) (tok Tok) (end i64) (eline i64) (ecol i64)
+                           (acc list) (shebang any)) -> (tuple sym any)
     (if (fx< end n)
       (let ((c0 (byte s end)))
         (cond
           ((and (fx> c0 32) (not (fx= c0 47)))
-           (lex-tok s end n eline ecol nil (cons (make-tok kind text start end line col lead nil) acc) shebang))
+           (lex-tok s end n eline ecol nil (cons tok acc) shebang))
           ((and (fx= c0 32) (fx< (fx+ end 1) n)
                 (let ((c1 (byte s (fx+ end 1)))) (and (fx> c1 32) (not (fx= c1 47)))))
-           (lex-tok s (fx+ end 1) n eline (fx+ ecol 1) nil (cons (make-tok kind text start end line col lead nil) acc) shebang))
+           (lex-tok s (fx+ end 1) n eline (fx+ ecol 1) nil (cons tok acc) shebang))
+          ((fx= c0 10)
+           (let* ((j1 (fx+ end 1))
+                  (k (scan-horiz-ws s j1 n)))
+             (if (and (fx< k n)
+                      (let ((ck (byte s k))) (and (fx> ck 32) (not (fx= ck 47)))))
+               (lex-tok s k n (fx+ eline 1) (fx+ 1 (fx- k j1)) nil (cons tok acc) shebang)
+               (lex-loop s j1 n (fx+ eline 1) 1 t (cons tok acc) shebang nil))))
           (t
            (let* ((j (scan-horiz-ws s end n))
                   (jcol (fx+ ecol (fx- j end))))
@@ -512,8 +518,7 @@
                         (or (not (fx= cj 47))
                             (fx>= (fx+ j 1) n)
                             (let ((c2 (byte s (fx+ j 1)))) (and (not (fx= c2 47)) (not (fx= c2 42)))))))
-               (let ((tok (make-tok kind text start end line col lead nil))
-                     (cj (byte s j)))
+               (let ((cj (byte s j)))
                  (cond
                    ((and (fx> cj 32) (not (fx= cj 47)))
                     (lex-tok s j n eline jcol nil (cons tok acc) shebang))
@@ -525,14 +530,28 @@
                         (lex-tok s k n (fx+ eline 1) (fx+ 1 (fx- k j1)) nil (cons tok acc) shebang)
                         (lex-loop s j1 n (fx+ eline 1) 1 t (cons tok acc) shebang nil))))
                    (t (lex-loop s j n eline jcol nil (cons tok acc) shebang nil))))
-               (bind ((err (? str)) (nidx i64) (ncol i64) (trail list)) (read-trail-comments s end n eline ecol)
-                 (if (not (null err))
-                   (vec 'err err)
-                   (let* ((fwd (and (not (null trail)) (forward-trail-p kind)))
-                          (tok (make-tok kind text start end line col lead (if fwd nil trail))))
-                     (lex-loop s nidx n eline ncol nil (cons tok acc) shebang
-                               (if fwd (mark-cmts-inline trail nil) nil))))))))))
-      (lex-loop s end n eline ecol nil (cons (make-tok kind text start end line col lead nil) acc) shebang nil)))
+               (bind ((err (? str)) (nidx i64) (ncol i64) (trail list))
+                 (read-trail-comments s end n eline ecol)
+                 (cond
+                   ((not (null err)) (vec 'err err))
+                   ((null trail)
+                    (lex-loop s nidx n eline ncol nil (cons tok acc) shebang nil))
+                   (t
+                    (let* ((fwd (forward-trail-p (tok-kind tok)))
+                           (tok1 (if fwd
+                                   tok
+                                   (make-tok (tok-kind tok) (tok-text tok) (tok-start tok) (tok-end tok)
+                                             (tok-line tok) (tok-col tok) (tok-lead tok) trail))))
+                      (lex-loop s nidx n eline ncol nil (cons tok1 acc) shebang
+                                (if fwd (mark-cmts-inline trail nil) nil)))))))))))
+      (lex-loop s end n eline ecol nil (cons tok acc) shebang nil)))
+
+  ;; Emits a 1-byte punctuation token and continues lexing (keeps lex-tok compact for Wasm32).
+  (def- emit-punct1 ((s str) (n i64) (kind sym) (text str) (idx1 i64) (line1 i64) (col1 i64)
+                     (lead list) (acc list) (shebang any)) -> (tuple sym any)
+    (let ((nxt (fx+ idx1 1)))
+      (emit-tok-and-loop s n (make-tok kind text idx1 nxt line1 col1 lead nil)
+                         nxt line1 (fx+ col1 1) acc shebang)))
 
   ;; Lexes a ':' token: 'colon2 (::), 'kw (:ident or :`raw`), or 'colon (:).
   (def- lex-colon ((s str) (idx i64) (n i64) (line i64) (col i64)
@@ -540,19 +559,22 @@
     (let ((nxt (fx+ idx 1)))
       (cond
         ((and (fx< nxt n) (fx= (byte s nxt) 58))
-         (emit-tok-and-loop s n 'colon2 "::" idx (fx+ idx 2) line col line (fx+ col 2) lead acc shebang))
+         (emit-tok-and-loop s n (make-tok 'colon2 "::" idx (fx+ idx 2) line col lead nil)
+                            (fx+ idx 2) line (fx+ col 2) acc shebang))
         ((and (fx< nxt n) (is-ident-start (byte s nxt)))
          (let ((end (scan-ident s (fx+ nxt 1) n)))
-           (emit-tok-and-loop s n 'kw (sub s nxt end) idx end line col line (fx+ col (fx- end idx))
-                              lead acc shebang)))
+           (emit-tok-and-loop s n (make-tok 'kw (sub s nxt end) idx end line col lead nil)
+                              end line (fx+ col (fx- end idx)) acc shebang)))
         ((and (fx< nxt n) (fx= (byte s nxt) 96))
          (bind ((err (? str)) (end i64) (eline i64) (ecol i64) (txt str))
                (read-raw-ident s (fx+ nxt 1) n line (fx+ col 2))
            (if (not (null err))
              (vec 'err err)
-             (emit-tok-and-loop s n 'kw txt idx end line col eline ecol lead acc shebang))))
+             (emit-tok-and-loop s n (make-tok 'kw txt idx end line col lead nil)
+                                end eline ecol acc shebang))))
         (t
-         (emit-tok-and-loop s n 'colon ":" idx nxt line col line (fx+ col 1) lead acc shebang)))))
+         (emit-tok-and-loop s n (make-tok 'colon ":" idx nxt line col lead nil)
+                            nxt line (fx+ col 1) acc shebang)))))
 
   ;; Dispatches one token starting at non-trivia position idx1 (zero intermediate tuple/closure allocs on hot tokens).
   (def- lex-tok ((s str) (idx1 i64) (n i64) (line1 i64) (col1 i64)
@@ -562,53 +584,55 @@
       (cond
         ((is-ident-start cc)
          (let ((end (scan-ident s nxt n)))
-           (emit-tok-and-loop s n 'ident (sub s idx1 end) idx1 end line1 col1
-                              line1 (fx+ col1 (fx- end idx1)) lead acc shebang)))
-        ((fx= cc 40) (emit-tok-and-loop s n 'lparen "(" idx1 nxt line1 col1 line1 (fx+ col1 1) lead acc shebang))
-        ((fx= cc 41) (emit-tok-and-loop s n 'rparen ")" idx1 nxt line1 col1 line1 (fx+ col1 1) lead acc shebang))
-        ((fx= cc 44) (emit-tok-and-loop s n 'comma "," idx1 nxt line1 col1 line1 (fx+ col1 1) lead acc shebang))
-        ((fx= cc 123) (emit-tok-and-loop s n 'lbrace "{" idx1 nxt line1 col1 line1 (fx+ col1 1) lead acc shebang))
-        ((fx= cc 125) (emit-tok-and-loop s n 'rbrace "}" idx1 nxt line1 col1 line1 (fx+ col1 1) lead acc shebang))
-        ((fx= cc 59) (emit-tok-and-loop s n 'semi ";" idx1 nxt line1 col1 line1 (fx+ col1 1) lead acc shebang))
-        ((fx= cc 91) (emit-tok-and-loop s n 'lbrack "[" idx1 nxt line1 col1 line1 (fx+ col1 1) lead acc shebang))
-        ((fx= cc 93) (emit-tok-and-loop s n 'rbrack "]" idx1 nxt line1 col1 line1 (fx+ col1 1) lead acc shebang))
+           (emit-tok-and-loop s n (make-tok 'ident (sub s idx1 end) idx1 end line1 col1 lead nil)
+                              end line1 (fx+ col1 (fx- end idx1)) acc shebang)))
+        ((fx= cc 40) (emit-punct1 s n 'lparen "(" idx1 line1 col1 lead acc shebang))
+        ((fx= cc 41) (emit-punct1 s n 'rparen ")" idx1 line1 col1 lead acc shebang))
+        ((fx= cc 44) (emit-punct1 s n 'comma "," idx1 line1 col1 lead acc shebang))
+        ((fx= cc 123) (emit-punct1 s n 'lbrace "{" idx1 line1 col1 lead acc shebang))
+        ((fx= cc 125) (emit-punct1 s n 'rbrace "}" idx1 line1 col1 lead acc shebang))
+        ((fx= cc 59) (emit-punct1 s n 'semi ";" idx1 line1 col1 lead acc shebang))
+        ((fx= cc 91) (emit-punct1 s n 'lbrack "[" idx1 line1 col1 lead acc shebang))
+        ((fx= cc 93) (emit-punct1 s n 'rbrack "]" idx1 line1 col1 lead acc shebang))
         ((fx= cc 58) (lex-colon s idx1 n line1 col1 lead acc shebang))
         ((is-digit cc)
          (bind ((err (? str)) (nk sym) (ntxt str) (end i64)) (read-number s idx1 n line1 col1)
            (if (not (null err))
              (vec 'err err)
-             (emit-tok-and-loop s n nk ntxt idx1 end line1 col1
-                                line1 (fx+ col1 (fx- end idx1)) lead acc shebang))))
+             (emit-tok-and-loop s n (make-tok nk ntxt idx1 end line1 col1 lead nil)
+                                end line1 (fx+ col1 (fx- end idx1)) acc shebang))))
         ((fx= cc 34)
          (let ((qend (scan-plain-quoted s nxt n 34)))
            (if (fx>= qend 0)
              (let ((end (fx+ qend 1)))
-               (emit-tok-and-loop s n 'str (sub s nxt qend) idx1 end line1 col1
-                                  line1 (fx+ col1 (fx- end idx1)) lead acc shebang))
+               (emit-tok-and-loop s n (make-tok 'str (sub s nxt qend) idx1 end line1 col1 lead nil)
+                                  end line1 (fx+ col1 (fx- end idx1)) acc shebang))
              (bind ((err (? str)) (end i64) (eline i64) (ecol i64) (txt str))
                    (scan-quoted-fast s nxt nxt n line1 (fx+ col1 1) line1 col1 34 t)
                (if (not (null err))
                  (vec 'err err)
-                 (emit-tok-and-loop s n 'str txt idx1 end line1 col1 eline ecol lead acc shebang))))))
+                 (emit-tok-and-loop s n (make-tok 'str txt idx1 end line1 col1 lead nil)
+                                    end eline ecol acc shebang))))))
         ((fx= cc 96)
          (let ((qend (scan-plain-quoted s nxt n 96)))
            (if (fx> qend nxt)
              (let ((end (fx+ qend 1)))
-               (emit-tok-and-loop s n 'raw-ident (sub s nxt qend) idx1 end line1 col1
-                                  line1 (fx+ col1 (fx- end idx1)) lead acc shebang))
+               (emit-tok-and-loop s n (make-tok 'raw-ident (sub s nxt qend) idx1 end line1 col1 lead nil)
+                                  end line1 (fx+ col1 (fx- end idx1)) acc shebang))
              (bind ((err (? str)) (end i64) (eline i64) (ecol i64) (txt str))
                    (read-raw-ident s nxt n line1 (fx+ col1 1))
                (if (not (null err))
                  (vec 'err err)
-                 (emit-tok-and-loop s n 'raw-ident txt idx1 end line1 col1 eline ecol lead acc shebang))))))
+                 (emit-tok-and-loop s n (make-tok 'raw-ident txt idx1 end line1 col1 lead nil)
+                                    end eline ecol acc shebang))))))
         (t
          (bind ((err (? str)) (pk sym) (ptxt str) (end i64)) (read-punct s idx1 n cc line1 col1)
            (if (not (null err))
              (vec 'err err)
-             (emit-tok-and-loop s n pk ptxt idx1 end line1 col1
-                                line1 (fx+ col1 (fx- end idx1)) lead acc shebang)))))))
+             (emit-tok-and-loop s n (make-tok pk ptxt idx1 end line1 col1 lead nil)
+                                end line1 (fx+ col1 (fx- end idx1)) acc shebang)))))))
 
-  ;; Tail-recursive main lexer loop producing #(ok #(shebang tokens eof-comments)) or #(err msg).
+  ;; Tail-recursive main lexer loop producing #(ok #(shebang rev-tokens eof-comments)) or #(err msg).
   (def- lex-loop ((s str) (idx i64) (n i64) (line i64) (col i64) (saw-nl bool)
                   (acc list) (shebang any) (pending-lead list)) -> (tuple sym any)
     (bind ((err (? str)) (idx1 i64) (line1 i64) (col1 i64) (tv3 list))
@@ -618,14 +642,14 @@
         (let ((lead (if (null pending-lead) tv3 (append-cmts pending-lead tv3))))
           (if (fx>= idx1 n)
             (let ((eof-tok (make-tok 'eof "" n n line1 col1 nil nil)))
-              (vec 'ok (vec shebang (reverse (cons eof-tok acc)) lead)))
+              (vec 'ok (vec shebang (cons eof-tok acc) lead)))
             (lex-tok s idx1 n line1 col1 lead acc shebang))))))
 
-  ;; Tokenizes a complete .al source string into #(ok #(shebang tokens eof-comments)) or #(err msg).
-  (def tokenize ((src str)) -> (tuple sym any)
+  ;; Shared entry returning #(ok #(shebang rev-tokens eof-comments)) or #(err msg).
+  (def- tokenize-raw ((src str)) -> (tuple sym any)
     (let ((n (len src)))
       (if (and (fx>= n 2) (string-eq-at src 0 "#!"))
-        (let* ((nl (string-find src "\n" 2))
+        (let* ((nl (bytes-find-byte src 2 10))
                (eol (if (fx< nl 0) n nl))
                (sheb-end (if (and (fx> eol 2) (fx= (byte src (fx- eol 1)) 13)) (fx- eol 1) eol))
                (sheb (sub src 0 sheb-end)))
@@ -633,4 +657,33 @@
             (lex-loop src (fx+ eol 1) n 2 1 t nil sheb nil)
             (let ((eof-tok (make-tok 'eof "" n n 1 (fx+ n 1) nil nil)))
               (vec 'ok (vec sheb (list eof-tok) nil)))))
-        (lex-loop src 0 n 1 1 t nil nil nil)))))
+        (lex-loop src 0 n 1 1 t nil nil nil))))
+
+  ;; Fills a statically typed (!vec Tok) backwards from reversed token list rxs in O(N) with zero reverse cons cells.
+  (def- fill-tok-vec! ((rxs list) (i i64) (dst (!vec Tok))) -> (vec Tok)
+    (if (null rxs)
+      (let ((done dst)) done)
+      (fill-tok-vec! (cdr rxs) (fx- i 1) (put dst i (car rxs)))))
+
+  ;; Converts non-empty reversed token list (eof-tok . prev) directly into a typed (vec Tok).
+  (def- rev-list->tok-vec ((rtoks list)) -> (vec Tok)
+    (let* ((n (length rtoks))
+           (eof-tok (car rtoks))
+           ((dst (!vec Tok)) (vec-make n eof-tok)))
+      (fill-tok-vec! (cdr rtoks) (fx- n 2) dst)))
+
+  ;; Tokenizes a complete .al source string into #(ok #(shebang tokens-list eof-comments)) or #(err msg).
+  (def tokenize ((src str)) -> (tuple sym any)
+    (let ((r (tokenize-raw src)))
+      (if (not (eq (at r 0) 'ok))
+        r
+        (let ((v (at r 1)))
+          (vec 'ok (vec (at v 0) (reverse (at v 1)) (at v 2)))))))
+
+  ;; Tokenizes a complete .al source string directly into #(ok #(shebang typed-tok-vec eof-comments)) or #(err msg).
+  (def tokenize-vec ((src str)) -> (tuple sym any)
+    (let ((r (tokenize-raw src)))
+      (if (not (eq (at r 0) 'ok))
+        r
+        (let ((v (at r 1)))
+          (vec 'ok (vec (at v 0) (rev-list->tok-vec (at v 1)) (at v 2))))))))
