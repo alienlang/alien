@@ -363,19 +363,39 @@ jobs:
     needs: packages
     runs-on: ubuntu-24.04
     steps:
-      - id: enabled
+      - id: auth_mode
         env:
-          TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
-        run: if [[ -n $TOKEN ]]; then echo 'yes=true' >> "$GITHUB_OUTPUT"; else echo 'No tap token; skipping'; fi
+          APP_ID: ${{ vars.BOT_APP_ID }}
+          APP_KEY: ${{ secrets.BOT_APP_PRIVATE_KEY }}
+          PAT: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+        run: |
+          if [[ -n $APP_ID && -n $APP_KEY ]]; then
+            echo 'mode=app' >> "$GITHUB_OUTPUT"
+          elif [[ -n $PAT ]]; then
+            echo 'mode=pat' >> "$GITHUB_OUTPUT"
+          else
+            echo 'No tap credentials; skipping'
+            echo 'mode=none' >> "$GITHUB_OUTPUT"
+          fi
+      - id: app_token
+        if: steps.auth_mode.outputs.mode == 'app'
+        uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3.5.0
+        with:
+          app-id: ${{ vars.BOT_APP_ID }}
+          private-key: ${{ secrets.BOT_APP_PRIVATE_KEY }}
+          owner: alienlang
+          repositories: homebrew-tap
+          permission-contents: write
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
-        if: steps.enabled.outputs.yes == 'true'
+        if: steps.auth_mode.outputs.mode != 'none'
         with:
           name: channels
-      - if: steps.enabled.outputs.yes == 'true'
+      - if: steps.auth_mode.outputs.mode != 'none'
         env:
-          GH_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+          GH_TOKEN: ${{ steps.auth_mode.outputs.mode == 'app' && steps.app_token.outputs.token || (steps.auth_mode.outputs.mode == 'pat' && secrets.HOMEBREW_TAP_TOKEN || '') }}
         run: |
           set -euo pipefail
+          test -n "$GH_TOKEN"
           tar -xzf packages.tar.gz staged/Formula/alien.rb
           gh auth setup-git --hostname github.com
           git clone https://github.com/alienlang/homebrew-tap.git tap
@@ -389,7 +409,7 @@ jobs:
           mkdir -p Formula
           cp ../staged/Formula/alien.rb Formula/
           git add Formula/alien.rb
-          git -c user.name='Yariv Sadan' -c user.email='12111+yariv@users.noreply.github.com' commit -m "Alien $TAG"
+          git -c user.name='alienlang-bot[bot]' -c user.email='373006809+alienlang-bot[bot]@users.noreply.github.com' commit -m "Alien $TAG"
           git push origin HEAD:refs/heads/main
 
   publish-npm:
