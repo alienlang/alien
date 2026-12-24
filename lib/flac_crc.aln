@@ -82,23 +82,22 @@
   (defmacro u64-fx (x mask)
     `(let ((m# (u64-and ,x ,mask))) (if (fixnump m#) m# 0)))
 
-  ;; Slicing-by-8 CRC-16 over little-endian u64 loads (zero bswap, zero imul $8, zero rt_w1d_u64_to_val): bytes 2..7
-  ;; fold off the critical path of running state c so the loop-carried latency is 1 L1D load + 2 xors (~6 cycles / 8 B).
+  ;; Slicing-by-8 CRC-16 over little-endian u64 loads (balanced depth-3 fxxor tree, zero bare u64, ~5 cycles / 8 B).
   (def- crc16-loop8 ((tb i64-vec) (s str) (i i64) (n i64) (c i64)) -> i64
-    (if (fx> (fx+ i 8) n)
+    (if (or (fx> (fx+ i 8) n) (fx< (len tb) 2048))
       (crc16-loop1 tb s i n c)
       (let* ((w (bytes-u64-at s i))
-             (r1 (u64-xor (u64 (i64-vec-ref tb (fx+ 1280 (u64-fx (u64-shr w 16) 255))))
-                          (u64 (i64-vec-ref tb (fx+ 1024 (u64-fx (u64-shr w 24) 255))))))
-             (r2 (u64-xor (u64 (i64-vec-ref tb (fx+ 768 (u64-fx (u64-shr w 32) 255))))
-                          (u64 (i64-vec-ref tb (fx+ 512 (u64-fx (u64-shr w 40) 255))))))
-             (r3 (u64-xor (u64 (i64-vec-ref tb (fx+ 256 (u64-fx (u64-shr w 48) 255))))
-                          (u64 (i64-vec-ref tb (u64-fx (u64-shr w 56) 255)))))
-             (tail (u64-xor r1 (u64-xor r2 r3)))
+             (r1 (fxxor (i64-vec-ref tb (fx+ 1280 (u64-fx (u64-shr w 16) 255)))
+                        (i64-vec-ref tb (fx+ 1024 (u64-fx (u64-shr w 24) 255)))))
+             (r2 (fxxor (i64-vec-ref tb (fx+ 768 (u64-fx (u64-shr w 32) 255)))
+                        (i64-vec-ref tb (fx+ 512 (u64-fx (u64-shr w 40) 255)))))
+             (r3 (fxxor (i64-vec-ref tb (fx+ 256 (u64-fx (u64-shr w 48) 255)))
+                        (i64-vec-ref tb (u64-fx (u64-shr w 56) 255))))
+             (tail (fxxor r1 (fxxor r2 r3)))
              (b0 (fxxor (fxand (fxshr c 8) 255) (u64-fx w 255)))
              (b1 (fxxor (fxand c 255) (u64-fx (u64-shr w 8) 255)))
-             (r0 (u64-xor (u64 (i64-vec-ref tb (fx+ 1792 b0))) (u64 (i64-vec-ref tb (fx+ 1536 b1))))))
-        (crc16-loop8 tb s (fx+ i 8) n (u64-fx (u64-xor r0 tail) 65535)))))
+             (r0 (fxxor (i64-vec-ref tb (fx+ 1792 b0)) (i64-vec-ref tb (fx+ 1536 b1)))))
+        (crc16-loop8 tb s (fx+ i 8) n (fxand (fxxor r0 tail) 65535)))))
 
   ;; Continues a running CRC-16 over s[from .. to) (the range is clamped to the string).
   (def crc16-update ((tb i64-vec) (c i64) (s str) (from i64) (to i64)) -> i64
@@ -129,31 +128,33 @@
       (crc16-loop1-i32 tb s (fx+ i 1) n
                        (fxxor (fxand (fxshl c 8) 65535) (i32-vec-ref tb (fxxor (fxshr c 8) (byte s i)))))))
 
-  ;; Slicing-by-16 CRC-16 over two little-endian u64 loads per step: accumulates bytes 2..15 incrementally (zero stack
-  ;; spills!) off the critical path of c so loop-carried latency is 1 L1D load + 2 xors (~0.375 cycles/byte).
+  ;; Slicing-by-16 CRC-16 over two little-endian u64 loads per step: balanced depth-4 fxxor tree off c's critical path
+  ;; (zero bare u64, hoisted table bound check, zero u64->val conversion).
   (def- crc16-loop16 ((tb i32-vec) (s str) (i i64) (n i64) (c i64)) -> i64
-    (if (fx> (fx+ i 16) n)
+    (if (or (fx> (fx+ i 16) n) (fx< (len tb) 4096))
       (crc16-loop1-i32 tb s i n c)
       (let* ((w0 (bytes-u64-at s i))
              (w1 (bytes-u64-at s (fx+ i 8)))
-             (t0 (u64-xor (u64 (i32-vec-ref tb (fx+ 3328 (u64-fx (u64-shr w0 16) 255))))
-                          (u64 (i32-vec-ref tb (fx+ 3072 (u64-fx (u64-shr w0 24) 255))))))
-             (t1 (u64-xor t0 (u64 (i32-vec-ref tb (fx+ 2816 (u64-fx (u64-shr w0 32) 255))))))
-             (t2 (u64-xor t1 (u64 (i32-vec-ref tb (fx+ 2560 (u64-fx (u64-shr w0 40) 255))))))
-             (t3 (u64-xor t2 (u64 (i32-vec-ref tb (fx+ 2304 (u64-fx (u64-shr w0 48) 255))))))
-             (t4 (u64-xor t3 (u64 (i32-vec-ref tb (fx+ 2048 (u64-fx (u64-shr w0 56) 255))))))
-             (t5 (u64-xor t4 (u64 (i32-vec-ref tb (fx+ 1792 (u64-fx w1 255))))))
-             (t6 (u64-xor t5 (u64 (i32-vec-ref tb (fx+ 1536 (u64-fx (u64-shr w1 8) 255))))))
-             (t7 (u64-xor t6 (u64 (i32-vec-ref tb (fx+ 1280 (u64-fx (u64-shr w1 16) 255))))))
-             (t8 (u64-xor t7 (u64 (i32-vec-ref tb (fx+ 1024 (u64-fx (u64-shr w1 24) 255))))))
-             (t9 (u64-xor t8 (u64 (i32-vec-ref tb (fx+ 768 (u64-fx (u64-shr w1 32) 255))))))
-             (ta (u64-xor t9 (u64 (i32-vec-ref tb (fx+ 512 (u64-fx (u64-shr w1 40) 255))))))
-             (tb0 (u64-xor ta (u64 (i32-vec-ref tb (fx+ 256 (u64-fx (u64-shr w1 48) 255))))))
-             (tail (u64-xor tb0 (u64 (i32-vec-ref tb (u64-fx (u64-shr w1 56) 255)))))
+             (p0 (fxxor (i32-vec-ref tb (fx+ 3328 (u64-fx (u64-shr w0 16) 255)))
+                        (i32-vec-ref tb (fx+ 3072 (u64-fx (u64-shr w0 24) 255)))))
+             (p1 (fxxor (i32-vec-ref tb (fx+ 2816 (u64-fx (u64-shr w0 32) 255)))
+                        (i32-vec-ref tb (fx+ 2560 (u64-fx (u64-shr w0 40) 255)))))
+             (p2 (fxxor (i32-vec-ref tb (fx+ 2304 (u64-fx (u64-shr w0 48) 255)))
+                        (i32-vec-ref tb (fx+ 2048 (u64-fx (u64-shr w0 56) 255)))))
+             (q0 (fxxor p0 (fxxor p1 p2)))
+             (p3 (fxxor (i32-vec-ref tb (fx+ 1792 (u64-fx w1 255)))
+                        (i32-vec-ref tb (fx+ 1536 (u64-fx (u64-shr w1 8) 255)))))
+             (p4 (fxxor (i32-vec-ref tb (fx+ 1280 (u64-fx (u64-shr w1 16) 255)))
+                        (i32-vec-ref tb (fx+ 1024 (u64-fx (u64-shr w1 24) 255)))))
+             (p5 (fxxor (i32-vec-ref tb (fx+ 768 (u64-fx (u64-shr w1 32) 255)))
+                        (i32-vec-ref tb (fx+ 512 (u64-fx (u64-shr w1 40) 255)))))
+             (p6 (fxxor (i32-vec-ref tb (fx+ 256 (u64-fx (u64-shr w1 48) 255)))
+                        (i32-vec-ref tb (u64-fx (u64-shr w1 56) 255))))
+             (tail (fxxor q0 (fxxor (fxxor p3 p4) (fxxor p5 p6))))
              (x0 (fxxor (fxand (fxshr c 8) 255) (u64-fx w0 255)))
              (x1 (fxxor (fxand c 255) (u64-fx (u64-shr w0 8) 255)))
-             (r0 (u64-xor (u64 (i32-vec-ref tb (fx+ 3840 x0))) (u64 (i32-vec-ref tb (fx+ 3584 x1))))))
-        (crc16-loop16 tb s (fx+ i 16) n (u64-fx (u64-xor r0 tail) 65535)))))
+             (r0 (fxxor (i32-vec-ref tb (fx+ 3840 x0)) (i32-vec-ref tb (fx+ 3584 x1)))))
+        (crc16-loop16 tb s (fx+ i 16) n (fxand (fxxor r0 tail) 65535)))))
 
   ;; Continues a running CRC-16 over s[from .. to) using a 4096-entry slicing-by-16 i32-vec table.
   (def crc16-update16 ((tb i32-vec) (c i64) (s str) (from i64) (to i64)) -> i64

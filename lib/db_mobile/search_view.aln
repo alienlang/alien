@@ -633,18 +633,33 @@
   ;; Pass 3: Bitset Streaming `pref12-postings` & Single-Pass `pref12-top200`
   ;; ---------------------------------------------------------------------------
 
-  ;; Mark posting ordinals `pords[i..hi)` into single `!i64-vec` `bt` (`bt` at param #0 -> zero PWF, skips already-set bits).
+  ;; Mark posting ordinals `pords[i..hi)` into single `!i64-vec` `bt` (single-backedge -> #505 BCE on pords).
   (def- mark-post-ords1! ((bt !i64-vec) (pords i32-vec) (i i64) (hi i64) (nw i64)) -> !i64-vec
     (if (fx>= i hi) bt
       (let* ((ord (i32-vec-ref pords i)) (wi (fxshr ord 5))
-             (old (i64-vec-ref bt wi)) (nv (fxor old (fxshl 1 (fxand ord 31)))))
-        (cond
-          ((fx= nv old) (mark-post-ords1! bt pords (fx+ i 1) hi nw))
-          ((fx= old 0)
-           (let ((tn (i64-vec-ref bt (fxshl nw 1))))
-             (mark-post-ords1! (i64-vec-set (i64-vec-set (i64-vec-set bt wi nv) (fx+ nw tn) wi) (fxshl nw 1) (fx+ tn 1))
-                               pords (fx+ i 1) hi nw)))
-          (t (mark-post-ords1! (i64-vec-set bt wi nv) pords (fx+ i 1) hi nw))))))
+             (old (i64-vec-ref bt wi)) (nv (fxor old (fxshl 1 (fxand ord 31))))
+             ((bt1 !i64-vec)
+              (cond
+                ((fx= nv old) bt)
+                ((fx= old 0)
+                 (let ((tn (i64-vec-ref bt (fxshl nw 1))))
+                   (i64-vec-set (i64-vec-set (i64-vec-set bt wi nv) (fx+ nw tn) wi) (fxshl nw 1) (fx+ tn 1))))
+                (t (i64-vec-set bt wi nv)))))
+        (mark-post-ords1! bt1 pords (fx+ i 1) hi nw))))
+
+  ;; Merge `tn` touched words of `src` into `dst` in O(tn), eliminating duplicate 1-char prefix marking (100% FBIP).
+  (def- bs-or-tw! ((dst !i64-vec) (src &i64-vec) (nw i64) (j i64) (tn i64)) -> !i64-vec
+    (if (fx>= j tn) dst
+      (let* ((wi (i64-vec-ref src (fx+ nw j))) (sw (i64-vec-ref src wi))
+             (old (i64-vec-ref dst wi)) (nv (fxor old sw))
+             ((d1 !i64-vec)
+              (cond
+                ((fx= nv old) dst)
+                ((fx= old 0)
+                 (let ((dt (i64-vec-ref dst (fxshl nw 1))))
+                   (i64-vec-set (i64-vec-set (i64-vec-set dst wi nv) (fx+ nw dt) wi) (fxshl nw 1) (fx+ dt 1))))
+                (t (i64-vec-set dst wi nv)))))
+        (bs-or-tw! d1 src nw (fx+ j 1) tn))))
 
   ;; Count set bits across only the `tn` touched words `bt[nw..nw+tn)` (O(tn) instead of O(nw), borrows `&i64-vec`).
   (def- bs-count-tw ((bt &i64-vec) (nw i64) (j i64) (tn i64) (acc i64)) -> i64
@@ -656,24 +671,29 @@
     (if (fx>= j tn) (i64-vec-set bt (fxshl nw 1) 0)
       (bs-zero-tw! (i64-vec-set bt (i64-vec-ref bt (fx+ nw j)) 0) nw (fx+ j 1) tn)))
 
-  ;; Pass A: stream sorted terms `0..nt-1` collecting `(pref . count)` pairs in O(|postings|) via single-array touched bitsets.
+  ;; Pass A: stream sorted terms `0..nt-1` collecting `(pref . count)` pairs; merges bt2 -> bt1 once per 2-cp prefix (-50% marks).
   (def- count-p12-loop ((terms (vec str)) (poff i32-vec) (pords i32-vec) (ti i64) (nt i64) (nw i64)
                         (cp1 (? str)) (bt1 !i64-vec) (cp2 (? str)) (bt2 !i64-vec)
                         (acc (list (pair str i64)))) -> (list (pair str i64))
     (if (fx>= ti nt)
-      (let ((acc1 (if (null cp1) acc (cons (cons cp1 (bs-count-tw bt1 nw 0 (i64-vec-ref bt1 (fxshl nw 1)) 0)) acc))))
-        (if (null cp2) acc1 (cons (cons cp2 (bs-count-tw bt2 nw 0 (i64-vec-ref bt2 (fxshl nw 1)) 0)) acc1)))
+      (let* ((tn2 (i64-vec-ref bt2 (fxshl nw 1)))
+             ((bt1f !i64-vec) (if (null cp2) bt1 (bs-or-tw! bt1 bt2 nw 0 tn2)))
+             (acc1 (if (null cp1) acc (cons (cons cp1 (bs-count-tw bt1f nw 0 (i64-vec-ref bt1f (fxshl nw 1)) 0)) acc))))
+        (if (null cp2) acc1 (cons (cons cp2 (bs-count-tw bt2 nw 0 tn2 0)) acc1)))
       (let* ((tm (vec-ref terms ti)) (p1 (su/prefix-cps tm 1)) (p2 (su/prefix-cps tm 2))
              (do1 (and (not (null cp1)) (not (and (not (null p1)) (equal cp1 p1)))))
              (do2 (and (not (null cp2)) (not (and (not (null p2)) (equal cp2 p2)))))
              (lo (i32-vec-ref poff ti)) (hi (i32-vec-ref poff (fx+ ti 1)))
-             (tn1 (i64-vec-ref bt1 (fxshl nw 1))) (tn2 (i64-vec-ref bt2 (fxshl nw 1)))
-             (acc1 (if (and do1 (not (null cp1))) (cons (cons cp1 (bs-count-tw bt1 nw 0 tn1 0)) acc) acc))
-             ((bt1b !i64-vec) (mark-post-ords1! (if do1 (bs-zero-tw! bt1 nw 0 tn1) bt1) pords lo hi nw))
-             (acc2 (if (and do2 (not (null cp2))) (cons (cons cp2 (bs-count-tw bt2 nw 0 tn2 0)) acc1) acc1))
+             (tn2 (i64-vec-ref bt2 (fxshl nw 1)))
+             ((bt1m !i64-vec) (if do2 (bs-or-tw! bt1 bt2 nw 0 tn2) bt1))
+             (acc2 (if (and do2 (not (null cp2))) (cons (cons cp2 (bs-count-tw bt2 nw 0 tn2 0)) acc) acc))
              ((bt2z !i64-vec) (if do2 (bs-zero-tw! bt2 nw 0 tn2) bt2))
+             (tn1 (i64-vec-ref bt1m (fxshl nw 1)))
+             (acc1 (if (and do1 (not (null cp1))) (cons (cons cp1 (bs-count-tw bt1m nw 0 tn1 0)) acc2) acc2))
+             ((bt1z !i64-vec) (if do1 (bs-zero-tw! bt1m nw 0 tn1) bt1m))
+             ((bt1b !i64-vec) (if (null p2) (mark-post-ords1! bt1z pords lo hi nw) bt1z))
              ((bt2b !i64-vec) (if (null p2) bt2z (mark-post-ords1! bt2z pords lo hi nw))))
-        (count-p12-loop terms poff pords (fx+ ti 1) nt nw p1 bt1b p2 bt2b acc2))))
+        (count-p12-loop terms poff pords (fx+ ti 1) nt nw p1 bt1b p2 bt2b acc1))))
 
   ;; Build `p12-ks`, `p12-poff`, and `(map str i64)` write-offset lookup from sorted `(pref . count)` list.
   (def- build-p12-meta ((xs (list (pair str i64))) (i i64) (off i64)
@@ -730,28 +750,33 @@
           ((fx<= (fxshl tn 4) nw) (drain-tw-ro! bt nw 0 tn out (get omap cp)))
           (t (drain-bs-ro! bt 0 nw out (get omap cp)))))
 
-  ;; Pass B: stream sorted terms `0..nt-1` draining single-array touched bitsets into flat `out` `!i32-vec` (100% static `!`).
+  ;; Pass B: stream sorted terms `0..nt-1` draining bitsets into flat `out`; merges bt2 -> bt1 once per 2-cp prefix (-50% marks).
   (def- fill-p12-loop ((terms (vec str)) (poff i32-vec) (pords i32-vec) (ti i64) (nt i64) (nw i64)
                        (cp1 (? str)) (bt1 !i64-vec) (cp2 (? str)) (bt2 !i64-vec)
                        (omap (map str i64)) (out !i32-vec)) -> i32-vec
     (if (fx>= ti nt)
-      (let* ((tn1 (i64-vec-ref bt1 (fxshl nw 1))) (tn2 (i64-vec-ref bt2 (fxshl nw 1)))
-             ((bt1s !i64-vec) (if (null cp1) bt1 (tw-prep! bt1 nw tn1)))
+      (let* ((tn2 (i64-vec-ref bt2 (fxshl nw 1)))
+             ((bt1m !i64-vec) (if (null cp2) bt1 (bs-or-tw! bt1 bt2 nw 0 tn2)))
+             (tn1 (i64-vec-ref bt1m (fxshl nw 1)))
+             ((bt1s !i64-vec) (if (null cp1) bt1m (tw-prep! bt1m nw tn1)))
              ((bt2s !i64-vec) (if (null cp2) bt2 (tw-prep! bt2 nw tn2))))
         (drain-if-p! cp2 bt2s nw tn2 omap (drain-if-p! cp1 bt1s nw tn1 omap out)))
       (let* ((tm (vec-ref terms ti)) (p1 (su/prefix-cps tm 1)) (p2 (su/prefix-cps tm 2))
              (do1 (and (not (null cp1)) (not (and (not (null p1)) (equal cp1 p1)))))
              (do2 (and (not (null cp2)) (not (and (not (null p2)) (equal cp2 p2)))))
              (lo (i32-vec-ref poff ti)) (hi (i32-vec-ref poff (fx+ ti 1)))
-             (tn1 (i64-vec-ref bt1 (fxshl nw 1))) (tn2 (i64-vec-ref bt2 (fxshl nw 1)))
-             ((bt1p !i64-vec) (if do1 (tw-prep! bt1 nw tn1) bt1))
-             ((out1 !i32-vec) (if do1 (drain-if-p! cp1 bt1p nw tn1 omap out) out))
-             ((bt1b !i64-vec) (mark-post-ords1! (if do1 (bs-zero-tw! bt1p nw 0 tn1) bt1p) pords lo hi nw))
+             (tn2 (i64-vec-ref bt2 (fxshl nw 1)))
+             ((bt1m !i64-vec) (if do2 (bs-or-tw! bt1 bt2 nw 0 tn2) bt1))
              ((bt2p !i64-vec) (if do2 (tw-prep! bt2 nw tn2) bt2))
-             ((out2 !i32-vec) (if do2 (drain-if-p! cp2 bt2p nw tn2 omap out1) out1))
+             ((out2 !i32-vec) (if do2 (drain-if-p! cp2 bt2p nw tn2 omap out) out))
              ((bt2z !i64-vec) (if do2 (bs-zero-tw! bt2p nw 0 tn2) bt2p))
+             (tn1 (i64-vec-ref bt1m (fxshl nw 1)))
+             ((bt1p !i64-vec) (if do1 (tw-prep! bt1m nw tn1) bt1m))
+             ((out1 !i32-vec) (if do1 (drain-if-p! cp1 bt1p nw tn1 omap out2) out2))
+             ((bt1z !i64-vec) (if do1 (bs-zero-tw! bt1p nw 0 tn1) bt1p))
+             ((bt1b !i64-vec) (if (null p2) (mark-post-ords1! bt1z pords lo hi nw) bt1z))
              ((bt2b !i64-vec) (if (null p2) bt2z (mark-post-ords1! bt2z pords lo hi nw))))
-        (fill-p12-loop terms poff pords (fx+ ti 1) nt nw p1 bt1b p2 bt2b omap out2))))
+        (fill-p12-loop terms poff pords (fx+ ti 1) nt nw p1 bt1b p2 bt2b omap out1))))
 
   ;; Copy `src[0..n)` into `dst[off..off+n)` (100% tail-recursive).
   (def- copy-i32-at ((src i32-vec) (i i64) (n i64) (dst !i32-vec) (off i64)) -> !i32-vec
@@ -856,7 +881,7 @@
   (def- cseg-scatter-from-pass1 ((nf i64) (nd i64) (db DocBufs) (p1r Pass1Res)) -> ScatterRes
     (let* ((dto (docbufs-dto db)) (nt (pass1res-nt p1r)) (tot (pass1res-total-p p1r)) (fast2 (pass1res-fast2 p1r))
            (mdl (finalize-mdl (docbufs-mdl db) 0 nf (i32-vec-make nf 1)))
-           (sorted-tps (su/merge-sort-by (pair-terms-rev (pass1res-terms-rev p1r) (fx- nt 1) nil) cmp-tp)))
+           (sorted-tps (su/sort-term-pairs (pair-terms-rev (pass1res-terms-rev p1r) (fx- nt 1) nil))))
       (bind (sterms o2n poff)
             (fill-sorted-terms sorted-tps 0 0 (pass1res-tdf p1r) (vec-make nt "") (i32-vec-make nt 0) (i32-vec-make (fx+ nt 1) 0))
         (let (((wcur0 !i32-vec) (copy-i32-prefix poff 0 nt (i32-vec-make nt 0))))
@@ -877,7 +902,7 @@
   ;; Build flattened `p12` CSR arrays in 2 zero-copy passes (Pass A counts, Pass B drains directly into `p12-pords`).
   (def- cseg-build-p12 ((sterms (vec str)) (poff i32-vec) (pords i32-vec) (nt i64) (nd i64)) -> P12Flat
     (let* ((nw (fx/ (fx+ nd 31) 32)) (btl (fx+ (fxshl nw 1) 1))
-           (cnts-sorted (su/merge-sort-by (count-p12-loop sterms poff pords 0 nt nw nil (i64-vec-make btl 0) nil (i64-vec-make btl 0) nil) cmp-tp))
+           (cnts-sorted (su/sort-term-pairs (count-p12-loop sterms poff pords 0 nt nw nil (i64-vec-make btl 0) nil (i64-vec-make btl 0) nil)))
            (np12 (len cnts-sorted)))
       (bind (p12-ks p12-poff omap p12-tot) (build-p12-meta cnts-sorted 0 0 (vec-make np12 "") (i32-vec-make (fx+ np12 1) 0) (map))
         (make-p12flat np12 p12-ks p12-poff
@@ -950,18 +975,30 @@
       (fxxor h (fxshr h 15))
       (hash-str-range s (fx+ i 1) end (fxand (fx* (fxxor h (char-code-at s i)) 16777619) 1073741823))))
 
-  ;; Probe open-addressing `!i32-vec` `ht` for `s[pos..pos+tlen)` via zero-alloc `string-eq-at`; returns `tid >= 0` on hit,
-  ;; `-(slot + 1)` on empty slot, or `-2147483648` when probe budget `rem` expires (DoS fallback to salted HAMT).
-  (def- ht-probe ((ht &i32-vec) (tvec (&vec str)) (s str) (pos i64) (tlen i64) (slot i64) (mask i64) (rem i64)) -> i64
-    (if (fx<= rem 0)
+  ;; Fused single-pass ASCII token-end scan + 30-bit FNV-1a hash; returns `(end << 30) | hash30` (zero second pass!).
+  (def- scan-hash-tok ((s str) (i i64) (n i64) (h i64)) -> i64
+    (if (fx>= i n)
+      (fxor (fxshl i 30) (fxxor h (fxshr h 15)))
+      (let ((c (char-code-at s i)))
+        (if (fx= c 32)
+          (fxor (fxshl i 30) (fxxor h (fxshr h 15)))
+          (scan-hash-tok s (fx+ i 1) n (fxand (fx* (fxxor h c) 16777619) 1073741823))))))
+
+  ;; 6-param zero-TLS-spill tagged open-addressing probe (`ht[slot] = (tid << 8) | tag8`); skips 99.6% of collisions without
+  ;; touching `tvec` or `str`. `pl = (pos << 16) | tlen`, `mm = (mask << 16) | (tag8 << 8) | rem`.
+  (def- ht-probe ((ht &i32-vec) (tvec (&vec str)) (s str) (pl i64) (slot i64) (mm i64)) -> i64
+    (if (fx= (fxand mm 255) 0)
       -2147483648
-      (let ((tid (i32-vec-ref ht slot)))
-        (if (fx< tid 0)
-          (fx- -1 slot)
-          (let ((tm (vec-ref tvec tid)))
-            (if (and (fx= (len tm) tlen) (string-eq-at s pos tm))
-              tid
-              (ht-probe ht tvec s pos tlen (fxand (fx+ slot 1) mask) mask (fx- rem 1))))))))
+      (let ((e (i32-vec-ref ht slot)))
+        (cond
+          ((fx< e 0) (fx- -1 slot))
+          ((not (fx= (fxand e 255) (fxand (fxshr mm 8) 255)))
+           (ht-probe ht tvec s pl (fxand (fx+ slot 1) (fxshr mm 16)) (fx- mm 1)))
+          (t
+           (let* ((tid (fxshr e 8)) (tm (vec-ref tvec tid)))
+             (if (and (fx= (string-length tm) (fxand pl 65535)) (string-eq-at s (fxshr pl 16) tm))
+               tid
+               (ht-probe ht tvec s pl (fxand (fx+ slot 1) (fxshr mm 16)) (fx- mm 1)))))))))
 
   ;; Copy `src[i..n)` into freshly grown `dst (!vec str)` (100% tail-recursive).
   (def- copy-str-prefix! ((dst (!vec str)) (src (&vec str)) (i i64) (n i64)) -> (!vec str)
@@ -972,19 +1009,20 @@
     (let ((n (vec-len v)))
       (if (fx< idx n) v (copy-str-prefix! (vec-make (fxshl n 1) "") v 0 n))))
 
-  ;; Insert `tid` into empty linear-probe slot of `ht !i32-vec` during rehash.
-  (def- ht-rehash-put! ((ht !i32-vec) (slot i64) (mask i64) (tid i64)) -> !i32-vec
+  ;; Insert packed `(tid << 8) | tag8` entry into empty linear-probe slot of `ht !i32-vec` during rehash.
+  (def- ht-rehash-put! ((ht !i32-vec) (slot i64) (mask i64) (ent i64)) -> !i32-vec
     (if (fx< (i32-vec-ref ht slot) 0)
-      (i32-vec-set ht slot tid)
-      (ht-rehash-put! ht (fxand (fx+ slot 1) mask) mask tid)))
+      (i32-vec-set ht slot ent)
+      (ht-rehash-put! ht (fxand (fx+ slot 1) mask) mask ent)))
 
-  ;; Rehash `tvec[i..nt)` into freshly allocated `ht !i32-vec` of size `mask + 1`.
+  ;; Rehash `tvec[i..nt)` into freshly allocated `ht !i32-vec` of size `mask + 1` preserving 8-bit fingerprint tags.
   (def- ht-rehash-all! ((ht !i32-vec) (tvec (&vec str)) (i i64) (nt i64) (mask i64)) -> !i32-vec
     (if (fx>= i nt)
       ht
-      (let* ((w (vec-ref tvec i))
-             (h (hash-str-range w 0 (len w) 811166261)))
-        (ht-rehash-all! (ht-rehash-put! ht (fxand h mask) mask i) tvec (fx+ i 1) nt mask))))
+      (let* ((w (vec-ref tvec i)) (wl (string-length w))
+             (h (hash-str-range w 0 wl 811166261))
+             (tag8 (fxand (fxxor (fxshr h 22) wl) 255)))
+        (ht-rehash-all! (ht-rehash-put! ht (fxand h mask) mask (fxor (fxshl i 8) tag8)) tvec (fx+ i 1) nt mask))))
 
   ;; Convert `tvec[0..nt)` into reversed `(list str)` matching `Pass1Res.terms-rev`.
   (def- tvec-to-rev ((tvec (&vec str)) (i i64) (nt i64) (acc (list str))) -> (list str)
@@ -1008,11 +1046,15 @@
            (build-pass1-stream nd st next-doc has-prev prev-pk a-row a-f a-s (fx+ a-pos 1) a-slen a-tcnt a-dsum
                                cur-ks cur-tm2 ord col-idxs nf rk-has rk-col pks hr rv norms dsums dto sums mdl
                                ht tvec nt tdf dstamp dpos tids-v tfp-v tot)
-           (let* ((end (su/scan-ascii-tok-end a-s (fx+ a-pos 1) a-slen))
+           (let* ((sh (scan-hash-tok a-s a-pos a-slen 811166261))
+                  (end (fxshr sh 30)) (h (fxand sh 1073741823)) (tlen (fx- end a-pos))
+                  (nxt-pos (if (fx< end a-slen) (fx+ end 1) end))
                   (hcap (i32-vec-len ht)) (hmask (fx- hcap 1))
-                  (h (hash-str-range a-s a-pos end 811166261))
-                  (pr (ht-probe ht tvec a-s a-pos (fx- end a-pos) (fxand h hmask) hmask 64)))
-             (if (fx= pr -2147483648)
+                  (tag8 (fxand (fxxor (fxshr h 22) tlen) 255))
+                  (pr (if (fx>= tlen 65536) -2147483648
+                        (ht-probe ht tvec a-s (fxor (fxshl a-pos 16) tlen) (fxand h hmask)
+                                  (fxor (fxshl hmask 16) (fxor (fxshl tag8 8) 64))))))
+             (if (or (fx= pr -2147483648) (and (fx< pr 0) (fx>= nt 8388608)))
                (stream-err 3)
                (let* ((has-w (fx>= pr 0)) (tid (if has-w pr nt)) (nt1 (if has-w nt (fx+ nt 1)))
                       ((tv0 (!vec str)) (if has-w tvec (ensure-tvec-cap! tvec tid)))
@@ -1020,7 +1062,7 @@
                       ((ht1 !i32-vec)
                        (if has-w
                          ht
-                         (let (((hta !i32-vec) (i32-vec-set ht (fx- -1 pr) tid)))
+                         (let (((hta !i32-vec) (i32-vec-set ht (fx- -1 pr) (fxor (fxshl tid 8) tag8))))
                            (if (fx>= (fxshl nt1 1) hcap)
                              (ht-rehash-all! (i32-vec-make (fxshl hcap 1) -1) tv1 0 nt1 (fx- (fxshl hcap 1) 1))
                              hta))))
@@ -1035,7 +1077,7 @@
                      (if (or (fx>= ntf0 16384) (fx>= ntf1 16384))
                        (stream-err 3)
                        (let ((nv (fxor (fxshl (fxor (fxshr v 28) (if (fx= a-f 0) 1 2)) 28) (fxor (fxshl ntf1 14) ntf0))))
-                         (build-pass1-stream nd st next-doc has-prev prev-pk a-row a-f a-s end a-slen (fx+ a-tcnt 1) a-dsum
+                         (build-pass1-stream nd st next-doc has-prev prev-pk a-row a-f a-s nxt-pos a-slen (fx+ a-tcnt 1) a-dsum
                                              cur-ks cur-tm2 ord col-idxs nf rk-has rk-col pks hr rv norms dsums dto sums mdl
                                              ht1 tv1 nt1 tdf0 ds0 dp0 tids-v (i32-vec-set tfp-v p nv) tot))))
                    (let* ((iv (if (fx= a-f 0) (fxor (fxshl 1 28) 1) (fxor (fxshl 2 28) (fxshl 1 14))))
@@ -1044,7 +1086,7 @@
                           ((tids1 !i32-vec) (i32-vec-set tids0 tot tid))
                           ((tfp0 !i32-vec) (if (fx< tot (i32-vec-len tfp-v)) tfp-v (ensure-i32-cap! tfp-v tot)))
                           ((tfp1 !i32-vec) (i32-vec-set tfp0 tot iv)))
-                     (build-pass1-stream nd st next-doc has-prev prev-pk a-row a-f a-s end a-slen (fx+ a-tcnt 1) a-dsum
+                     (build-pass1-stream nd st next-doc has-prev prev-pk a-row a-f a-s nxt-pos a-slen (fx+ a-tcnt 1) a-dsum
                                          cur-ks cur-tm2 ord col-idxs nf rk-has rk-col pks hr rv norms dsums dto sums mdl
                                          ht1 tv1 nt1 tdf1 (i32-vec-set ds0 tid st-val) (i32-vec-set dp0 tid tot)
                                          tids1 tfp1 (fx+ tot 1))))))))
@@ -1059,17 +1101,18 @@
                                    pks hr rv norms1 (i32-vec-set dsums ord dsum1) (i32-vec-set dto ord1 tot) sums1 mdl1
                                    ht tvec nt tdf dstamp dpos tids-v tfp-v tot))
              (let ((ns (row-field-str a-row col-idxs f1)))
-               (build-pass1-stream nd st next-doc has-prev prev-pk a-row f1 ns 0 (len ns) 0 dsum1 cur-ks cur-tm2 ord
+               (build-pass1-stream nd st next-doc has-prev prev-pk a-row f1 ns 0 (string-length ns) 0 dsum1 cur-ks cur-tm2 ord
                                    col-idxs nf rk-has rk-col pks hr rv norms1 dsums dto sums1 mdl1 ht tvec nt tdf
                                    dstamp dpos tids-v tfp-v tot))))))
       ((not (null cur-ks))
        (let* ((w (car cur-ks)) (v2 (get cur-tm2 w)) (tf0 (fxand v2 16777215)) (tf1 (fxshr v2 24)))
          (if (or (fx>= tf0 16384) (fx>= tf1 16384))
            (stream-err 3)
-           (let* ((wl (len w)) (hcap (i32-vec-len ht)) (hmask (fx- hcap 1))
-                  (h (hash-str-range w 0 wl 811166261))
-                  (pr (ht-probe ht tvec w 0 wl (fxand h hmask) hmask 64)))
-             (if (fx= pr -2147483648)
+           (let* ((wl (string-length w)) (hcap (i32-vec-len ht)) (hmask (fx- hcap 1))
+                  (h (hash-str-range w 0 wl 811166261)) (tag8 (fxand (fxxor (fxshr h 22) wl) 255))
+                  (pr (if (fx>= wl 65536) -2147483648
+                        (ht-probe ht tvec w wl (fxand h hmask) (fxor (fxshl hmask 16) (fxor (fxshl tag8 8) 64))))))
+             (if (or (fx= pr -2147483648) (and (fx< pr 0) (fx>= nt 8388608)))
                (stream-err 3)
                (let* ((has-w (fx>= pr 0)) (tid (if has-w pr nt)) (nt1 (if has-w nt (fx+ nt 1)))
                       ((tv0 (!vec str)) (if has-w tvec (ensure-tvec-cap! tvec tid)))
@@ -1077,7 +1120,7 @@
                       ((ht1 !i32-vec)
                        (if has-w
                          ht
-                         (let (((hta !i32-vec) (i32-vec-set ht (fx- -1 pr) tid)))
+                         (let (((hta !i32-vec) (i32-vec-set ht (fx- -1 pr) (fxor (fxshl tid 8) tag8))))
                            (if (fx>= (fxshl nt1 1) hcap)
                              (ht-rehash-all! (i32-vec-make (fxshl hcap 1) -1) tv1 0 nt1 (fx- (fxshl hcap 1) 1))
                              hta))))
@@ -1213,19 +1256,27 @@
                                             (car rng) (cdr rng) del k nil 0)))
            (desc-ords-to-pks desc pks nil))))))
 
-  ;; Intersect two ascending `i32-vec` slices `a[i..hi-a)` and `b[lo-b..hi-b)` via advancing binary search (O(k) exit!).
+  ;; Intersect two ascending `i32-vec` slices `a[i..hi-a)` and `b[lo-b..hi-b)` via galloping search + fast empty-del skip.
   (def- isect-slices-take-k ((a i32-vec) (i i64) (hi-a i64) (b i32-vec) (lo-b i64) (hi-b i64)
                              (pks i64-vec) (del (map i64 bool)) (k i64) (acc (list i64))) -> (list i64)
     (if (or (fx>= i hi-a) (fx>= lo-b hi-b) (fx<= k 0))
       (reverse acc)
       (let ((ord (i32-vec-ref a i)))
-        (if (has del ord)
+        (if (and (fx> (len del) 0) (has del ord))
           (isect-slices-take-k a (fx+ i 1) hi-a b lo-b hi-b pks del k acc)
-          (let ((pos (binsearch-i32-lb b ord lo-b hi-b)))
-            (if (and (fx< pos hi-b) (fx= (i32-vec-ref b pos) ord))
-              (isect-slices-take-k a (fx+ i 1) hi-a b (fx+ pos 1) hi-b pks del (fx- k 1)
-                                   (cons (i64-vec-ref pks ord) acc))
-              (isect-slices-take-k a (fx+ i 1) hi-a b pos hi-b pks del k acc)))))))
+          (let ((vb (i32-vec-ref b lo-b)))
+            (cond
+              ((fx= vb ord)
+               (isect-slices-take-k a (fx+ i 1) hi-a b (fx+ lo-b 1) hi-b pks del (fx- k 1)
+                                    (cons (i64-vec-ref pks ord) acc)))
+              ((fx> vb ord)
+               (isect-slices-take-k a (su/gallop-i32-lb a vb (fx+ i 1) hi-a) hi-a b lo-b hi-b pks del k acc))
+              (t
+               (let ((pos (su/gallop-i32-lb b ord (fx+ lo-b 1) hi-b)))
+                 (if (and (fx< pos hi-b) (fx= (i32-vec-ref b pos) ord))
+                   (isect-slices-take-k a (fx+ i 1) hi-a b (fx+ pos 1) hi-b pks del (fx- k 1)
+                                        (cons (i64-vec-ref pks ord) acc))
+                   (isect-slices-take-k a (fx+ i 1) hi-a b pos hi-b pks del k acc))))))))))
 
   ;; Bounded-ceiling intersection of `pords[i..hi)` against exact slice `pords[lo1..hi1)` (tail-rec).
   (def- take-k-slice-isect ((pords i32-vec) (i i64) (hi i64) (lo1 i64) (hi1 i64) (del (map i64 bool))
