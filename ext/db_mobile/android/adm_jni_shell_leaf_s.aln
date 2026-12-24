@@ -1,8 +1,8 @@
-;;; ext/db_mobile/android/adm_jni_shell_leaf_s.aln -- Typed Alien-S JNI shell planning leaves (Waves 10A-13V).
+;;; ext/db_mobile/android/adm_jni_shell_leaf_s.aln -- Typed Alien-S JNI shell planning leaves (Waves 10A-14E).
 ;;; The byte-op, open, and scalar prechecks that pick each pinned entrypoint's call plan, the AdmOpenOptsV2 layout,
 ;;; sealed-key copy planning with the AdmSealKeyConfig layout, and the scalar result maps for
 ;;; `ext/db_mobile/android/adm_jni.c`.
-;;; A call plan is the step word that adm_jni.c's call_begin and call_end run: 1=required request bytes, 2=name (peer id
+;;; A call plan is the step word that adm_jni.c runs: 1=required request bytes, 2=name (peer id
 ;;; or DB name), 16=wipe the request, 64=wipe the (decrypted plaintext) response buffer, 128=shell pin with a private
 ;;; response buffer (else a DB pin with the slot's), 256=copy, then wipe, the seal keys, 512=4 MiB response buffer,
 ;;; 1024=optional open search defs. Bits 4, 8, and 32 are byte-op prechecks and never steps.
@@ -76,7 +76,7 @@
 ;; Plan sealed-key copies into AdmJniSealKeys `k` from Java lengths lens[0..2] (did, ar, sy; 0 or -1 = NULL array):
 ;; checks u60 group_id/min_gen, then did/ar (32B required) and sy (32B, or absent/empty to skip) in order, and
 ;; points AdmSealKeyConfig (words 12..19 of `k`: did@0, ar@32, sy@64, cfg@96; 160B) at the key buffers, with
-;; dek_sync only for a 32B sy; returns the copy mask (1=did, 2=ar, 4=sy) or rc < 0 (-1 bad arg, -19 wrong key).
+;; dek_sync only for a 32B sy; returns the contiguous copy count (2 or 3) or rc < 0 (-1 bad arg, -19 wrong key).
 (def adm_jni_s_seal_plan ((k (ptr u64 mut)) (k_len i64) (lens (ptr i64 mut)) (group_id i64) (min_gen i64)) -> i64
   (if (or (ptr-null? k) (ptr-null? lens) (< k_len 160)) (return -1))
   (if (or (< group_id 0) (> group_id 1152921504606846975) (< min_gen 0) (> min_gen 1152921504606846975))
@@ -94,7 +94,7 @@
       (ptr-put-u64! k 17 (if (!= sy_ok 0) (+ base 64) 0))
       (ptr-put-u64! k 18 (if (!= sy_ok 0) 32 0))
       (ptr-put-u64! k 19 min_gen)
-      (return (if (!= sy_ok 0) 7 3)))))
+      (return (+ 2 sy_ok)))))
 
 ;; Scalar entrypoint flags indexed by kind 0..10 (destroy-db, profile, dur-class, free-space, set-mmap, mmap, flush,
 ;; dur-cb, manifest-gen, mapped, seg-fmt); bits: 1=arg must be 1..2, 2=NULL env fails, 4=pending exception fails,
