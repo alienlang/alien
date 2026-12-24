@@ -1,5 +1,4 @@
 ;;; lib/ml/cuda_dcn_tc_dw.aln -- CR20-W1 Split-K Deterministic 64x128x64 TC Backward dW Engine.
-;;;
 ;;; 100% pure (--caps none, zero dynamic effects, zero bra-dot-uni). Emits sm_80/sm_90 mma.sync.aligned.m16n8k16
 ;;; TensorCore kernels (bf16 & f16, FP32 accumulation) with 3-stage 72 KiB dynamic XOR-swizzled
 ;;; SMEM, 128 threads (2x2 warps, 32x64 warp tile), ping-pong ldmatrix.x4.trans B fragments,
@@ -50,6 +49,7 @@
     (list (cat "  ld.param.u64 " tmp-rd ", [" pname "];\n  and.b64 " tmp-rd ", " tmp-rd ", " (str mask) ";\n  setp.ne.u64 %p0, " tmp-rd ", 0;\n  @ %p0 trap;")))
 
   ;; Traps if p1 or p2 is NULL, or byte intervals [p1, p1+n1) and [p2, p2+n2) overlap or wrap.
+  ;; @opt-hot
   (def- dw-guard-disjoint ((p1 str) (n1 str) (p2 str) (n2 str)) -> (list str)
     (au/cat-lines
       (list
@@ -142,6 +142,7 @@
         (dw-guard-disjoint "p_ws" "%rd26" "p_c" "%rd19") (list "L_dw_gdone:"))))
 
   ;; Accumulates NULL-ptr, wrap, or overlap of [r1, r1+n1) against 4 params into pacc.
+  ;; @opt-hot
   (def- dw-disjoint-vs4-or ((r1 str) (n1 str) (ps (list str)) (n2 str) (pacc str) (self-reg str)) -> (list str)
     (au/for-range 0 4
       (lambda ((j i64))
@@ -230,6 +231,7 @@
                               (_cu/ins (cat "add.u64 " gr ", " gr ", " st))))))))))))
 
   ;; Emits one k16 sub-step ki (0..3) of stage stg with ping-pong B ldmatrix + 16 mma.m16n8k16.
+  ;; @opt-hot
   (def- dw-compute-ki ((dt sym) (stg i64) (ki i64)) -> (list str)
     (let ((aoff (fx+ (fx* stg 8192) (fx* ki 2048))) (boff (fx+ (fx* stg 16384) (fx* ki 4096))))
       (append
@@ -337,6 +339,7 @@
             (dw-setup (not batched)) (dw-mainloop dt) (dw-epilogue dt) (dw-scalar-fallback dt) (list "}"))))
 
   ;; Emits shared reduction body (ld.global.ca from %rd1=ws, writes %rd2=c).
+  ;; @opt-hot
   (def- dw-red-body ((dt sym)) -> (list str)
     (au/cat-lines
       (list

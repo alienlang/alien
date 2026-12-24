@@ -1,10 +1,8 @@
 ;;; lib/ml/awq_gptq_serve.aln -- Native AWQ & GPTQ W4A16 LLM serving engine (Wave 5 Stream 11)
-;;;
 ;;; Streams industry-standard pre-quantized AWQ GEMM (qweight [K, N/8], qzeros [K/g, N/8],
 ;;; scales [K/g, N], 4-bit interleave [0,2,4,6,1,3,5,7]) and GPTQ (qweight [K/8, N],
 ;;; qzeros [K/g, N/8] + zero_bias, scales [K/g, N], optional g_idx permutation) checkpoints
 ;;; directly from .safetensors onto GPU with zero CPU dequantization.
-;;;
 ;;; Serves dense Qwen3 (with per-head QK-Norm) and Llama-style models with:
 ;;;   - Asymmetric zero-point W4A16 decode GEMV (M=1) and Tensor-Core MMA GEMM (M=2..64+)
 ;;;   - Both BF16 and OCP FP8-E4M3FN paged KV caches (2x context capacity via FP8)
@@ -58,6 +56,7 @@
     (make-awqconfig 64 5120 64 8 128 25600 151936 1000000.0 0.000001 nil t 'awq 128 0))
 
   ;; Parses HuggingFace config.json (including quantization_config for AWQ or GPTQ): (ok . AwqConfig) | (err . msg).
+  ;; @opt-hot
   (def awq-parse-config-json ((src str)) -> (pair sym any)
     (let ((dec (sj/decode src)))
       (if (not (eq (car dec) 'ok)) dec
@@ -204,12 +203,14 @@
                      (nth 0 gu) (nth 1 gu) (nth 2 gu) (nth 0 dn) (nth 1 dn) (nth 2 dn))))
 
   ;; Loads layers l..n-layers-1 into a list.
+  ;; @opt-hot
   (def- load-layers ((sess rt/RtSession) (fid i64) (c AwqConfig) (l i64) (acc (list AwqLayer)))
     -> (list AwqLayer) (!io !net !try)
     (if (fx>= l (awqconfig-n-layers c)) (reverse acc)
       (load-layers sess fid c (fx+ l 1) (cons (load-one-layer! sess fid c l) acc))))
 
   ;; Collects all non-zero device handles owned by layers.
+  ;; @opt-hot
   (def- layer-handles ((ls (list AwqLayer)) (acc (list i64))) -> (list i64)
     (if (null ls) acc
       (let* ((x (car ls))
@@ -354,6 +355,7 @@
       t))
 
   ;; Emits all decoder layers for one decode step.
+  ;; @opt-hot
   (def- decode-layers! ((sess rt/RtSession) (e AwqEngine) (ls (list AwqLayer)) (kcs (list i64)) (vcs (list i64))
                         (kss (list i64)) (vss (list i64))) -> bool (!io !net !try)
     (if (null ls) t
@@ -539,6 +541,7 @@
       t))
 
   ;; Emits all prefill layers.
+  ;; @opt-hot
   (def- prefill-layers! ((sess rt/RtSession) (e AwqEngine) (ls (list AwqLayer)) (kcs (list i64)) (vcs (list i64))
                          (kss (list i64)) (vss (list i64)) (bufs (list i64)) (bp i64) (sl i64))
     -> bool (!io !net !try)

@@ -1,9 +1,7 @@
 ;;; lib/ml/cuda_dotcompress_bwd.aln -- Streaming, phase-split DotCompress / Pairwise Dot-Interaction Backward PTX.
-;;;
 ;;; 100% pure (--caps none, 0 !dyn). Computes (dX, dW_compress, d_bias) from (dOut, X, U, W_compress)
 ;;; where X is [B, F, D], U is [B, K] upper-triangular pairwise dot products (K = F*(F-1)/2),
 ;;; W_compress is [K, C], and dOut is [B, C], for FP32, BF16, and FP16.
-;;;
 ;;; Splits the dependent backward phases into 3 coalesced, deterministic, zero-spill streaming kernels:
 ;;;   1. dc-bwd-du-ast:       dU [B, K] = dOut [B, C] @ W_compress^T [C, K] (16x16 tiled smem GEMM)
 ;;;   2. dc-bwd-dw-dbias-ast: dW [K, C] = U^T [K, B] @ dOut [B, C] + dBias [C] = sum_b dOut[b, c]
@@ -56,11 +54,10 @@
       ((fx= (fxand d 1) 0) (list bsz (ceil-div (fx/ d 2) 128) 1))
       (t (list (ceil-div (fx* bsz f) 2) 1 1))))
 
-  ;; ---------------------------------------------------------------------------
   ;; 16-bit & indexing AST helpers
-  ;; ---------------------------------------------------------------------------
 
   ;; Widens low (hi nil) or high (hi t) 16-bit half of u32 word w to f32.
+  ;; @opt-hot
   (def- half-widen ((dt sym) (w any) (hi bool)) -> any
     (let ((bits (if hi (list 'shr w '(cast u32 16)) w)))
       (if (eq dt 'bf16) (list 'bf16-u32-to-f32 bits) (list 'f16-u32-to-f32 bits))))
@@ -74,6 +71,7 @@
     (list 'bit-or (half-narrow dt lo) (list 'shl (half-narrow dt hi) '(cast u32 16))))
 
   ;; Loads element idx from buf (direct f32 or 16-bit via u32 slice) widened to f32.
+  ;; @opt-hot
   (def- load-f32 ((dt sym) (buf sym) (idx any)) -> any
     (if (eq dt 'f32)
       (list 'at buf idx)
@@ -87,9 +85,7 @@
             (pb i64 (if (< ,i-sym ,j-sym) ,j-sym ,i-sym)))
        (+ (- (* pa ,nf-sym) (shr (* pa (+ pa 1)) 1)) (- (- pb pa) 1))))
 
-  ;; ---------------------------------------------------------------------------
   ;; Phase 1: dU [B, K] = dOut [B, C] @ W_compress^T [C, K]
-  ;; ---------------------------------------------------------------------------
 
   ;; Synthesizes the 16x16 tiled streaming dU kernel AST for dt in {f32, bf16, f16}.
   ;; Uses 17-stride padded sb (272 floats) to eliminate 8-way shared-memory bank conflicts.
@@ -141,9 +137,7 @@
                (if (and (< b nb) (< k nk))
                  (put! du (+ (* b nk) k) acc))))))))
 
-  ;; ---------------------------------------------------------------------------
   ;; Phase 2: Fused dW [K, C] = U^T @ dOut + dBias [C] = sum_b dOut[b, c]
-  ;; ---------------------------------------------------------------------------
 
   ;; Synthesizes the fused 32x8x1 in-CTA split-B streaming dW + dBias kernel AST (deterministic, 0 atomics).
   ;; tx (0..31) gives 100% coalesced 128-byte warp loads along C; each thread accumulates 2 K-rows in registers;
@@ -233,11 +227,10 @@
                  (sync-threads)
                  (set! k0 (+ k0 kstride))))))))
 
-  ;; ---------------------------------------------------------------------------
   ;; Phase 3: dX [B, F, D] = sum_{j!=i} dU[b, pair(i,j)] * X[b, j, d]
-  ;; ---------------------------------------------------------------------------
 
   ;; Emits a 4-way FMA-unrolled inner loop accumulating sdu[roff+j] * sx[j*128+tid32] into acc for j < lim.
+  ;; @opt-hot
   (def- dc-dx-f32-unroll4 ((lim sym)) -> (list any)
     (list `(while (<= (+ j 4) ,lim)
              (let ((a0 f32 (shared-at sdu (+ roff j)))
@@ -353,6 +346,7 @@
                (set! i (+ i 1))))))))
 
   ;; Computes one scalar dX[b, i, col] into out-var for odd-D 16-bit row-pair path.
+  ;; @opt-hot
   (def- dc-dx-odd-elem ((dt sym) (b-sym sym) (i-sym sym) (col-expr any) (out-var sym)) -> any
     `(let ((dc i64 ,col-expr) (acc f32 0.0) (j i64 0)
            (xb i64 (* ,b-sym (* nf nd)))
