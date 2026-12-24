@@ -1081,34 +1081,34 @@
           (res/Err "git: missing resolved pack object")
           (collect-pack-objs-vec resolved (fx- i 1) (cons o acc))))))
 
-  ;; Materialize one delta payload against base-o (single-pass varint header decode + direct delta-exec, exact error order).
+  ;; Materialize one delta payload against base-o returning unboxed (values obj rem-after err-str) (zero cons/Result boxing!).
   (def- materialize-delta-item ((base-o obj/GitObject) (payload str) (max-obj i64) (rem i64))
-    -> (res/Result (pair obj/GitObject i64) str)
+    -> (values (? obj/GitObject) i64 str)
     (let* ((base (obj/gitobject-data base-o))
            (dlen (len payload))
            (cap (cond ((fx< max-obj 0) 0) ((fx> max-obj (obj/max-string-bytes)) (obj/max-string-bytes)) (t max-obj))))
       (mv-let (src-sz p1) (delta-varint-v payload 0 dlen 0 0)
         (if (fx< p1 0)
-          (res/Err (if (fx= src-sz -1) "git: truncated delta size header" "git: delta size varint overflow"))
+          (values nil rem (if (fx= src-sz -1) "git: truncated delta size header" "git: delta size varint overflow"))
           (mv-let (dst-sz p2) (delta-varint-v payload p1 dlen 0 0)
             (cond
               ((fx< p2 0)
-               (res/Err (if (fx= dst-sz -1) "git: truncated delta size header" "git: delta size varint overflow")))
-              ((fx> dst-sz max-obj) (res/Err "git: delta target exceeds max-object-bytes"))
-              ((fx> dst-sz rem) (res/Err "git: pack total decompressed bytes exceeds limit"))
-              ((not (fx= src-sz (len base))) (res/Err "git: delta base size mismatch"))
-              ((fx> dst-sz cap) (res/Err "git: delta target exceeds max-object-bytes"))
+               (values nil rem (if (fx= dst-sz -1) "git: truncated delta size header" "git: delta size varint overflow")))
+              ((fx> dst-sz max-obj) (values nil rem "git: delta target exceeds max-object-bytes"))
+              ((fx> dst-sz rem) (values nil rem "git: pack total decompressed bytes exceeds limit"))
+              ((not (fx= src-sz (len base))) (values nil rem "git: delta base size mismatch"))
+              ((fx> dst-sz cap) (values nil rem "git: delta target exceeds max-object-bytes"))
               (t
                (let* ((h0 (fxshl dlen 3))
                       (h1 (cond ((fx< h0 4096) 4096) ((fx> h0 65536) 65536) (t h0)))
                       (init-cap (if (fx< dst-sz h1) dst-sz h1)))
                  (match (delta-exec (strbuf-new init-cap) base payload p2 dlen dst-sz)
-                   ((res/Err m) (res/Err m))
+                   ((res/Err m) (values nil rem m))
                    ((res/Ok built)
                     (let* ((k (obj/gitobject-kind base-o))
                            (oid (obj/git-hash-object k built))
                            (o (obj/make-gitobject k oid (len built) built)))
-                      (res/Ok (cons o (fx- rem (len built)))))))))))))))
+                      (values o (fx- rem (len built)) ""))))))))))))
 
   ;; Single-FSM O(n) BFS delta resolver (phase 0=pop base, 1=OFS_DELTA chain, 2=REF_DELTA kids) with 100% in-place affine FBIP buffers!
   (def- resolve-pack-fsm ((phase i64) (items (vec RawPackItem)) (ofs-head &i32-vec) (ofs-next &i32-vec)
@@ -1147,20 +1147,19 @@
          ((fx> nd max-d) (res/Err "git: delta chain exceeds max-delta-depth"))
          ((null cur-base) (res/Err "git: missing resolved pack object"))
          (t
-          (match (materialize-delta-item cur-base (rawpackitem-payload (at items kid)) max-obj rem)
-            ((res/Err m) (res/Err m))
-            ((res/Ok mp)
-             (let* ((o (car mp))
-                    (rem2 (cdr mp))
-                    (nxt (i32-vec-ref ofs-next kid))
-                    (need-q (and (fx< q-tail cnt)
-                                 (or (fx>= (i32-vec-ref ofs-head kid) 0)
-                                     (and (fx> (len ref-ch) 0) (has ref-ch (obj/gitobject-oid o)))))))
-               (resolve-pack-fsm 1 items ofs-head ofs-next ref-ch (put resolved kid o)
-                                 (if need-q (i32-vec-set q-idx q-tail kid) q-idx)
-                                 (if need-q (i32-vec-set q-dep q-tail nd) q-dep)
-                                 q-head (if need-q (fx+ q-tail 1) q-tail) cur-base nd nxt rkids
-                                 rem2 (fx+ done-cnt 1) cnt max-d max-obj)))))))
+          (bind ((o (? obj/GitObject)) (rem2 i64) (err str))
+                (materialize-delta-item cur-base (rawpackitem-payload (at items kid)) max-obj rem)
+            (if (null o)
+              (res/Err err)
+              (let* ((nxt (i32-vec-ref ofs-next kid))
+                     (need-q (and (fx< q-tail cnt)
+                                  (or (fx>= (i32-vec-ref ofs-head kid) 0)
+                                      (and (fx> (len ref-ch) 0) (has ref-ch (obj/gitobject-oid o)))))))
+                (resolve-pack-fsm 1 items ofs-head ofs-next ref-ch (put resolved kid o)
+                                  (if need-q (i32-vec-set q-idx q-tail kid) q-idx)
+                                  (if need-q (i32-vec-set q-dep q-tail nd) q-dep)
+                                  q-head (if need-q (fx+ q-tail 1) q-tail) cur-base nd nxt rkids
+                                  rem2 (fx+ done-cnt 1) cnt max-d max-obj)))))))
       (t
        (cond
          ((null rkids)
@@ -1170,23 +1169,29 @@
          ((null cur-base) (res/Err "git: missing resolved pack object"))
          (t
           (let ((rk (car rkids)))
-            (match (materialize-delta-item cur-base (rawpackitem-payload (at items rk)) max-obj rem)
-              ((res/Err m) (res/Err m))
-              ((res/Ok mp)
-               (let* ((o (car mp))
-                      (rem2 (cdr mp))
-                      (need-q (and (fx< q-tail cnt)
+            (bind ((o (? obj/GitObject)) (rem2 i64) (err str))
+                  (materialize-delta-item cur-base (rawpackitem-payload (at items rk)) max-obj rem)
+              (if (null o)
+                (res/Err err)
+                (let ((need-q (and (fx< q-tail cnt)
                                    (or (fx>= (i32-vec-ref ofs-head rk) 0)
                                        (and (fx> (len ref-ch) 0) (has ref-ch (obj/gitobject-oid o)))))))
-                 (resolve-pack-fsm 2 items ofs-head ofs-next ref-ch (put resolved rk o)
-                                   (if need-q (i32-vec-set q-idx q-tail rk) q-idx)
-                                   (if need-q (i32-vec-set q-dep q-tail nd) q-dep)
-                                   q-head (if need-q (fx+ q-tail 1) q-tail) cur-base nd -1 (cdr rkids)
-                                   rem2 (fx+ done-cnt 1) cnt max-d max-obj))))))))))
+                  (resolve-pack-fsm 2 items ofs-head ofs-next ref-ch (put resolved rk o)
+                                    (if need-q (i32-vec-set q-idx q-tail rk) q-idx)
+                                    (if need-q (i32-vec-set q-dep q-tail nd) q-dep)
+                                    q-head (if need-q (fx+ q-tail 1) q-tail) cur-base nd -1 (cdr rkids)
+                                    rem2 (fx+ done-cnt 1) cnt max-d max-obj))))))))))
+
+  ;; Lookup pack base offset with O(1) fast checks for previous base (fanout) and idx-1 (linear chain), else binary search.
+  (def- find-off-idx-hint ((offs &i64-vec) (target i64) (idx i64) (last-bidx i64)) -> i64
+    (cond
+      ((and (fx>= last-bidx 0) (fx< last-bidx idx) (fx= (i64-vec-ref offs last-bidx) target)) last-bidx)
+      ((and (fx> idx 0) (fx= (i64-vec-ref offs (fx- idx 1)) target)) (fx- idx 1))
+      (t (find-off-idx offs target 0 idx))))
 
   ;; Index all cnt items into flat resolved vec, flat BFS queue, intrusive OFS_DELTA lists, and affine ref-ch map, then resolve.
   (def- index-pack-items-vec ((items (vec RawPackItem)) (offs &i64-vec) (idx i64) (cnt i64)
-                              (rem i64) (max-d i64) (max-obj i64)
+                              (rem i64) (max-d i64) (max-obj i64) (last-bidx i64)
                               (resolved (!vec (? obj/GitObject))) (q-idx !i32-vec) (q-dep !i32-vec) (q-tail i64)
                               (ofs-head !i32-vec) (ofs-next !i32-vec) (ref-ch (!map str (list i64))))
     -> (res/Result (list obj/GitObject) str)
@@ -1203,19 +1208,19 @@
               (let* ((data (rawpackitem-payload it))
                      (oid (obj/git-hash-object kind data))
                      (o (obj/make-gitobject kind oid (len data) data)))
-                (index-pack-items-vec items offs (fx+ idx 1) cnt rem max-d max-obj (put resolved idx o)
+                (index-pack-items-vec items offs (fx+ idx 1) cnt rem max-d max-obj last-bidx (put resolved idx o)
                                       (i32-vec-set q-idx q-tail idx) (i32-vec-set q-dep q-tail 0) (fx+ q-tail 1)
                                       ofs-head ofs-next ref-ch)))))
           ((fx= tc 6)
-           (let ((bidx (find-off-idx offs (rawpackitem-ofs-base it) 0 idx)))
+           (let ((bidx (find-off-idx-hint offs (rawpackitem-ofs-base it) idx last-bidx)))
              (if (fx< bidx 0)
                (res/Err "git: missing delta base offset")
                (let ((prev (i32-vec-ref ofs-head bidx)))
-                 (index-pack-items-vec items offs (fx+ idx 1) cnt rem max-d max-obj resolved q-idx q-dep q-tail
+                 (index-pack-items-vec items offs (fx+ idx 1) cnt rem max-d max-obj bidx resolved q-idx q-dep q-tail
                                        (i32-vec-set ofs-head bidx idx) (i32-vec-set ofs-next idx prev) ref-ch)))))
           ((fx= tc 7)
            (let ((roid (rawpackitem-ref-oid it)))
-             (index-pack-items-vec items offs (fx+ idx 1) cnt rem max-d max-obj resolved q-idx q-dep q-tail
+             (index-pack-items-vec items offs (fx+ idx 1) cnt rem max-d max-obj last-bidx resolved q-idx q-dep q-tail
                                    ofs-head ofs-next (put ref-ch roid (cons idx (get-or ref-ch roid nil))))))
           (t (res/Err "git: invalid pack item state"))))))
 
@@ -1247,7 +1252,7 @@
                      (match (check-pack-delta-budget-vec items 0 cnt max-obj rem1)
                        ((res/Err m) (res/Err m))
                        ((res/Ok _)
-                        (index-pack-items-vec items offs 0 cnt rem1 max-d max-obj (vec-make cnt nil)
+                        (index-pack-items-vec items offs 0 cnt rem1 max-d max-obj -1 (vec-make cnt nil)
                                               (i32-vec-make cnt 0) (i32-vec-make cnt 0) 0
                                               (i32-vec-make cnt -1) (i32-vec-make cnt -1) (map)))))))))))))))
 

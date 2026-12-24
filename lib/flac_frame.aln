@@ -31,7 +31,7 @@
   ;; Decoder outcome: the filled lane vector or an error.
   (data Dres (DOk (out i64-vec)) (DErr (msg str)))
 
-  ;; Run context: input, channel count, first sample number and 13-bit 2-sample Rice LUTs for k = 0..5.
+  ;; Run context: input, channel count, first sample number and 12-bit 2-sample Rice LUTs for k = 0..5.
   (struct Dctx (src str) (channels i64) (first i64) (luts (vec i32-vec)))
 
   ;; ---------------------------------------------------------------------------
@@ -957,85 +957,85 @@
                           (let (((b3 !i64-vec) (i64-vec-set b2 (fx+ i 3) (rice-unfold-u64 w3 q3 c3 uk))))
                             (rice-fast4 s b3 (fx+ i 4) stop4 (fx+ bit (u64-fx t3 63)) k))))))))))))))
 
-  ;; Fills 8192-entry 13-bit 2-sample Rice lookup table for parameter k (0..5): bits 0..5 = bits consumed (0 = miss,
-  ;; 1..13 = hit, bits 4..5 zero so u64-shl uses e directly without masking!), bit 6 = hit flag (64), bits 8..9 = sample
+  ;; Fills 4096-entry 12-bit 2-sample Rice lookup table for parameter k (0..5): bits 0..5 = bits consumed (0 = miss,
+  ;; 1..12 = hit, bits 4..5 zero so u64-shl uses e directly without masking!), bit 6 = hit flag (64), bits 8..9 = sample
   ;; count cnt in {1, 2} (zero add on index advance), bits 16..23 = signed 8-bit v0, bits 24..31 = signed 8-bit v1.
   (def- rice-lut-fill ((tb !i32-vec) (k i64) (win i64)) -> i32-vec
-    (if (fx>= win 8192) tb
-      (let* ((q0 (fx- (i64-clz win) 51))
+    (if (fx>= win 4096) tb
+      (let* ((q0 (fx- (i64-clz win) 52))
              (c0 (fx+ q0 (fx+ k 1))))
-        (if (fx> c0 13)
+        (if (fx> c0 12)
           (rice-lut-fill tb k (fx+ win 1))
-          (let* ((sh0 (fx- 13 c0))
+          (let* ((sh0 (fx- 12 c0))
                  (mk (fx- (fxshl 1 k) 1))
                  (u0 (fxor (fxshl q0 k) (fxand (fxshr win sh0) mk)))
                  (v0 (fxxor (fxshr u0 1) (fx- (fxand u0 1))))
-                 (win1 (fxand (fxshl win c0) 8191))
-                 (q1 (fx- (i64-clz win1) 51))
+                 (win1 (fxand (fxshl win c0) 4095))
+                 (q1 (fx- (i64-clz win1) 52))
                  (c1 (fx+ q1 (fx+ k 1)))
-                 (e (if (fx<= (fx+ c0 c1) 13)
-                      (let* ((u1 (fxor (fxshl q1 k) (fxand (fxshr win1 (fx- 13 c1)) mk)))
+                 (e (if (fx<= (fx+ c0 c1) 12)
+                      (let* ((u1 (fxor (fxshl q1 k) (fxand (fxshr win1 (fx- 12 c1)) mk)))
                              (v1 (fxxor (fxshr u1 1) (fx- (fxand u1 1)))))
                         (fxor (fx+ c0 c1) (fxor 576 (fxor (fxshl (fxand v0 255) 16) (fxshl v1 24)))))
                       (fxor c0 (fxor 320 (fxshl (fxand v0 255) 16))))))
             (rice-lut-fill (i32-vec-set tb win e) k (fx+ win 1)))))))
 
-  ;; Builds the 6-entry vector of 13-bit 2-sample Rice lookup tables for k = 0..5 (~0.15 ms once per decode-run).
+  ;; Builds the 6-entry vector of 12-bit 2-sample Rice lookup tables for k = 0..5 (~0.08 ms once per decode-run).
   (def- build-rice-luts () -> (vec i32-vec)
-    (vec (rice-lut-fill (i32-vec-make 8192 0) 0 0)
-         (rice-lut-fill (i32-vec-make 8192 0) 1 0)
-         (rice-lut-fill (i32-vec-make 8192 0) 2 0)
-         (rice-lut-fill (i32-vec-make 8192 0) 3 0)
-         (rice-lut-fill (i32-vec-make 8192 0) 4 0)
-         (rice-lut-fill (i32-vec-make 8192 0) 5 0)))
+    (vec (rice-lut-fill (i32-vec-make 4096 0) 0 0)
+         (rice-lut-fill (i32-vec-make 4096 0) 1 0)
+         (rice-lut-fill (i32-vec-make 4096 0) 2 0)
+         (rice-lut-fill (i32-vec-make 4096 0) 3 0)
+         (rice-lut-fill (i32-vec-make 4096 0) 4 0)
+         (rice-lut-fill (i32-vec-make 4096 0) 5 0)))
 
-  ;; Zero-mask 13-bit unsigned top index from left-aligned u64 bit window (1-insn shr $51 instead of sar + and).
-  (defmacro u64-top13 (w)
-    `(let ((idx# (u64-shr ,w 51))) (if (fixnump idx#) idx# 0)))
+  ;; Zero-mask 12-bit unsigned top index from left-aligned u64 bit window (1-insn shr $52 instead of sar + and).
+  (defmacro u64-top12 (w)
+    `(let ((idx# (u64-shr ,w 52))) (if (fixnump idx#) idx# 0)))
 
-  ;; Hot 6-param 2x2 grouped 4-lookup (up to 8 samples per 64-bit load) 13-bit Rice LUT loop for k = 0..5 with buf at
-  ;; param #0: keeps only 2 entries live at a time (zero stack spills!), only 2 combined hit checks (halving branch count
-  ;; vs 4-way streamed while preserving partial hits on miss), and pre-encoded cnt in bits 8..9.
+  ;; Hot 6-param 0-BCE 2x2 grouped 4-lookup (up to 8 samples per 64-bit load) 12-bit Rice LUT loop for k = 0..5.
+  ;; Masked 16383 indexing eliminates all 8 per-sample i64-vec-set bounds checks when len(buf) >= 16384 and stop <= 16375.
   (def- rice-lut4 ((buf !i64-vec) (s str) (tbl i32-vec) (i i64) (stop9 i64) (bit i64)) -> !i64-vec
-    (if (or (fx> i stop9) (fx< (len tbl) 8192) (fx< i 0) (fx> (fx+ i 8) (len buf)))
+    (if (or (fx> i stop9) (fx< (i32-vec-len tbl) 4096) (fx< (i64-vec-len buf) 16384))
       (rice-exit buf bit i)
       (let ((pos (fxshr bit 3)))
         (if (or (fx< pos 0) (fx> (fx+ pos 8) (len s)))
           (rice-exit buf bit i)
           (let* ((w0 (u64-shl (u64-bswap (bytes-u64-at s pos)) (fxand bit 7)))
-                 (e0 (i32-vec-ref tbl (u64-top13 w0)))
+                 (e0 (i32-vec-ref tbl (u64-top12 w0)))
                  (w1 (u64-shl w0 e0))
-                 (e1 (i32-vec-ref tbl (u64-top13 w1))))
+                 (e1 (i32-vec-ref tbl (u64-top12 w1))))
             (if (fx= (fxand (fxand e0 e1) 64) 0)
               (rice-exit buf bit i)
               (let* ((w2 (u64-shl w1 e1))
-                     ((b0 !i64-vec) (i64-vec-set buf i (u64->i64 (u64-sar (u64-shl e0 40) 56))))
-                     ((b1 !i64-vec) (i64-vec-set b0 (fx+ i 1) (u64->i64 (u64-sar e0 24))))
+                     ((b0 !i64-vec) (i64-vec-set buf (fxand i 16383) (u64->i64 (u64-sar (u64-shl e0 40) 56))))
+                     ((b1 !i64-vec) (i64-vec-set b0 (fxand (fx+ i 1) 16383) (u64->i64 (u64-sar e0 24))))
                      (i1 (fx+ i (fxand (fxshr e0 8) 3)))
-                     ((b2 !i64-vec) (i64-vec-set b1 i1 (u64->i64 (u64-sar (u64-shl e1 40) 56))))
-                     ((b3 !i64-vec) (i64-vec-set b2 (fx+ i1 1) (u64->i64 (u64-sar e1 24))))
+                     ((b2 !i64-vec) (i64-vec-set b1 (fxand i1 16383) (u64->i64 (u64-sar (u64-shl e1 40) 56))))
+                     ((b3 !i64-vec) (i64-vec-set b2 (fxand (fx+ i1 1) 16383) (u64->i64 (u64-sar e1 24))))
                      (i2 (fx+ i1 (fxand (fxshr e1 8) 3)))
                      (bit2 (fx+ bit (fxand (fx+ e0 e1) 31)))
-                     (e2 (i32-vec-ref tbl (u64-top13 w2)))
+                     (e2 (i32-vec-ref tbl (u64-top12 w2)))
                      (w3 (u64-shl w2 e2))
-                     (e3 (i32-vec-ref tbl (u64-top13 w3))))
+                     (e3 (i32-vec-ref tbl (u64-top12 w3))))
                 (if (fx= (fxand (fxand e2 e3) 64) 0)
                   (rice-exit b3 bit2 i2)
-                  (let* (((b4 !i64-vec) (i64-vec-set b3 i2 (u64->i64 (u64-sar (u64-shl e2 40) 56))))
-                         ((b5 !i64-vec) (i64-vec-set b4 (fx+ i2 1) (u64->i64 (u64-sar e2 24))))
+                  (let* (((b4 !i64-vec) (i64-vec-set b3 (fxand i2 16383) (u64->i64 (u64-sar (u64-shl e2 40) 56))))
+                         ((b5 !i64-vec) (i64-vec-set b4 (fxand (fx+ i2 1) 16383) (u64->i64 (u64-sar e2 24))))
                          (i3 (fx+ i2 (fxand (fxshr e2 8) 3)))
-                         ((b6 !i64-vec) (i64-vec-set b5 i3 (u64->i64 (u64-sar (u64-shl e3 40) 56))))
-                         ((b7 !i64-vec) (i64-vec-set b6 (fx+ i3 1) (u64->i64 (u64-sar e3 24))))
+                         ((b6 !i64-vec) (i64-vec-set b5 (fxand i3 16383) (u64->i64 (u64-sar (u64-shl e3 40) 56))))
+                         ((b7 !i64-vec) (i64-vec-set b6 (fxand (fx+ i3 1) 16383) (u64->i64 (u64-sar e3 24))))
                          (i4 (fx+ i3 (fxand (fxshr e3 8) 3))))
                     (rice-lut4 b7 s tbl i4 stop9 (fx+ bit2 (fxand (fx+ e2 e3) 31))))))))))))
 
-  ;; @opt-hot Decodes one Rice partition buf[i .. stop) with parameter k, using 13-bit 2-sample LUT for k <= 5, rice-fast4 for
+  ;; @opt-hot Decodes one Rice partition buf[i .. stop) with parameter k, using 12-bit 2-sample LUT for k <= 5, rice-fast4 for
   ;; k <= 26, and rice-one-slow for partition tails and misses. Writes next_bit to buf[bs] and err_code to buf[bs + 1].
   (def- rice-part ((s str) (buf !i64-vec) (i i64) (stop i64) (k i64) (bit i64) (fend8 i64) (bs i64) (luts (vec i32-vec))) -> !i64-vec
     (cond
       ((fx>= i stop) (i64-vec-set (i64-vec-set buf bs bit) (fx+ bs 1) 0))
       ((fx> bit (fx- fend8 16)) (i64-vec-set (i64-vec-set buf bs bit) (fx+ bs 1) 10))
-      ((and (fx<= k 5) (fx> (len luts) k) (fx<= (fx+ i 9) stop) (fx<= (fx+ (fxshr bit 3) 8) (len s)))
+      ((and (fx<= k 5) (fx> (len luts) k) (fx<= (fx+ i 9) stop) (fx<= stop 16375)
+            (fx>= (i64-vec-len buf) 16384) (fx<= (fx+ (fxshr bit 3) 8) (len s)))
        (let* ((slot (fx- (len buf) 2))
               ((b1 !i64-vec) (rice-lut4 buf s (at luts k) i (fx- stop 9) bit))
               (bit1 (i64-vec-ref b1 slot))
@@ -1485,6 +1485,11 @@
           nil
           (recs-nonoverlap? (cdr recs) first (fx+ off (framerec-bs fr)))))))
 
+  ;; Returns scratch buffer length (>= 16384 whenever 12-bit 0-BCE Rice LUTs are built and cap <= 16375 so every channel hits rice-lut4).
+  (def- rice-buf-len ((cap i64) (has-luts bool) (dual bool)) -> i64
+    (let ((base (if dual (fx+ (fxshl cap 1) 2) cap)))
+      (if (and has-luts (fx<= cap 16375) (fx< base 16384)) 16384 base)))
+
   ;; Decodes frames recs of s into out while folding L2-hot stereo frames (nb = 2) into MD5 immediately;
   ;; returns (cons Dres (cons md5-ctx lanes-absorbed)) so the caller finishes any unabsorbed tail lanes.
   (def decode-run-md5 ((s str) (recs (list FrameRec)) (channels i64) (first i64) (out !i64-vec) (nb i64))
@@ -1493,27 +1498,30 @@
       (if (or (fx< channels 1) (fx> channels 8) (not (recs-valid? s recs channels first n)))
         (cons (DErr "flac: invalid frame record bounds") (cons (fc/md5-new) 0))
         (let* ((cap (let ((m (max-bs recs 0))) (if (fx<= m 4608) 4620 (fx+ m 12))))
-               (luts (if (fx>= (len recs) 4) (build-rice-luts) (vec))))
+               (has-luts (fx>= (len recs) 4))
+               (luts (if has-luts (build-rice-luts) (vec))))
           (if (and (fx= channels 2) (fx= nb 2) (recs-nonoverlap? recs first 0))
-            (run-frames-stereo (make-dctx s channels first luts) recs out n (i64-vec-make (fx+ (fx* 2 cap) 2) 0)
-                               (i64-vec-make cap 0) cap t nb (fc/md5-new) 0)
+            (run-frames-stereo (make-dctx s channels first luts) recs out n
+                               (i64-vec-make (rice-buf-len cap has-luts t) 0)
+                               (i64-vec-make (rice-buf-len cap has-luts nil) 0) cap t nb (fc/md5-new) 0)
             (cons (run-frames (make-dctx s channels first luts) recs out n
-                              (i64-vec-make (if (fx= channels 2) (fx+ (fx* 2 cap) 2) cap) 0)
-                              (i64-vec-make (if (fx= channels 2) cap 0) 0) cap)
+                              (i64-vec-make (rice-buf-len cap has-luts (fx= channels 2)) 0)
+                              (i64-vec-make (if (fx= channels 2) (rice-buf-len cap has-luts nil) 0) 0) cap)
                   (cons (fc/md5-new) 0)))))))
 
   ;; Decodes the frames recs of s into out (zero-initialized, channels lanes per sample, the first frame's
-  ;; first sample at lane 0 when first is its sample number). Builds 13-bit 2-sample Rice LUTs for k = 0..5 once
+  ;; first sample at lane 0 when first is its sample number). Builds 12-bit 2-sample Rice LUTs for k = 0..5 once
   ;; when decoding multi-frame runs (>= 4 frames).
   (def decode-run ((s str) (recs (list FrameRec)) (channels i64) (first i64) (out !i64-vec)) -> Dres
     (let ((n (len out)))
       (if (or (fx< channels 1) (fx> channels 8) (not (recs-valid? s recs channels first n)))
         (DErr "flac: invalid frame record bounds")
-        (let ((cap (let ((m (max-bs recs 0))) (if (fx<= m 4608) 4620 (fx+ m 12))))
-              (luts (if (fx>= (len recs) 4) (build-rice-luts) (vec))))
+        (let* ((cap (let ((m (max-bs recs 0))) (if (fx<= m 4608) 4620 (fx+ m 12))))
+               (has-luts (fx>= (len recs) 4))
+               (luts (if has-luts (build-rice-luts) (vec))))
           (run-frames (make-dctx s channels first luts) recs out n
-                      (i64-vec-make (if (fx= channels 2) (fx+ (fx* 2 cap) 2) cap) 0)
-                      (i64-vec-make (if (fx= channels 2) cap 0) 0) cap)))))
+                      (i64-vec-make (rice-buf-len cap has-luts (fx= channels 2)) 0)
+                      (i64-vec-make (if (fx= channels 2) (rice-buf-len cap has-luts nil) 0) 0) cap)))))
 
   ;; Decodes one open frame fr (end -1) with leading-zero table lz: its bs * channels lanes plus one extra lane
   ;; holding the offset just past its CRC-16, which the caller verifies. Rejects truncated or structurally invalid
