@@ -12,13 +12,18 @@
           agdl-quad agdl-quad-z
           agdl-text agdl-starfield agdl-ring-glow agdl-sprite-quad
           agdl-sfx-trigger agdl-haptic-pulse agdl-world-theme agdl-finish
-          agdl-can-push? agdl-mark-ovf agdl-append-chunk
-          agdl-sb-line! agdl-sb-tri! agdl-sb-quad! agdl-sb-circle! agdl-sb-4f2u!)
+          agdl-can-push? agdl-mark-ovf agdl-append-chunk agdl-f32c-bits
+          agdl-sb-line! agdl-sb-tri! agdl-sb-quad! agdl-sb-circle! agdl-sb-4f2u!
+          agdl-sb-line-b! agdl-sb-tri-b! agdl-sb-quad-b! agdl-sb-circle-b!)
 
   ;; Persistent AGDL v1 draw-list builder: (meta . reversed-chunks).
   ;; meta = cmd_count | (byte_len << 16); cmd_count = 4097 marks overflow or invalid header.
   ;; The initial 24-byte header tail (vw..mutator_gen) sits at the tail of reversed-chunks.
   (type AgDrawBuf (pair i64 (list str)))
+
+  ;; Pack two u32 values into one 64-bit u64 store on `sb` (halves strbuf pushes, zero 1-arg u64 coercion).
+  (defmacro push-2u32! (sb lo hi)
+    `(strbuf-push-u64! ,sb (u64-or (u64-and ,lo 4294967295) (u64-shl ,hi 32))))
 
   ;; Cold fallback for f32c-bits: handles |x| <= 1e-30 (incl. -0.0), |x| >= 1e6, NaN, and +/-Inf.
   (def- f32c-bits-cold ((x f64)) -> i64
@@ -33,11 +38,15 @@
       (t 0)))
 
   ;; Convert f64 coordinate x to cleaned IEEE-754 f32 bit pattern (inline fast path, cold fallback).
-  (def- f32c-bits ((x f64)) -> i64
+  (def agdl-f32c-bits ((x f64)) -> i64
     (let ((ax (if (f64< x 0.0) (f64- 0.0 x) x)))
       (if (and (f64> ax 1.0e-30) (f64< ax 1.0e6))
         (f64->f32-bits x)
         (f32c-bits-cold x))))
+
+  ;; Internal alias keeping local call sites terse.
+  (def- f32c-bits ((x f64)) -> i64
+    (agdl-f32c-bits x))
 
   ;; Push a masked u32 onto `sb`; semantic-preserving barrier keeps one copy in cold 2D opcodes.
   (def- push-u32! ((sb !strbuf) (v i64)) -> !strbuf
@@ -70,57 +79,61 @@
   (def- add-chunk ((db AgDrawBuf) (nbytes i64) (chunk str)) -> AgDrawBuf
     (cons (fx+ (car db) (fx+ 1 (fxshl nbytes 16))) (cons chunk (cdr db))))
 
-  ;; Append one 28-byte AGDL v1 LINE command directly to `sb` (unbroken strbuf PWF: 1 writability check for all 7 words).
+  ;; Append one 28-byte AGDL v1 LINE from pre-cleaned u32 bits (3 u64 + 1 u32 pushes, zero f32 cleaning!).
+  (def agdl-sb-line-b! ((sb !strbuf) (h i64) (bx0 i64) (by0 i64) (bx1 i64) (by1 i64)
+                        (bw i64) (rgba i64)) -> !strbuf
+    (let* (((s1 !strbuf) (push-2u32! (push-2u32! sb h bx0) by0 bx1))
+           ((s2 !strbuf) (push-2u32! s1 by1 bw)))
+      (strbuf-push-u32! s2 (fxand rgba 4294967295))))
+
+  ;; Append one 32-byte AGDL v1 TRI from pre-cleaned u32 bits (4 u64 pushes, zero f32 cleaning!).
+  (def agdl-sb-tri-b! ((sb !strbuf) (h i64) (bx0 i64) (by0 i64) (bx1 i64) (by1 i64)
+                       (bx2 i64) (by2 i64) (rgba i64)) -> !strbuf
+    (let* (((s1 !strbuf) (push-2u32! (push-2u32! sb h bx0) by0 bx1))
+           ((s2 !strbuf) (push-2u32! s1 by1 bx2)))
+      (push-2u32! s2 by2 rgba)))
+
+  ;; Append one 64-byte AGDL v1 2-triangle quad from pre-cleaned u32 bits (8 u64 pushes, zero f32 cleaning!).
+  (def agdl-sb-quad-b! ((sb !strbuf) (h i64) (bx0 i64) (by0 i64) (bx1 i64) (by1 i64)
+                        (bx2 i64) (by2 i64) (bx3 i64) (by3 i64) (rgba i64)) -> !strbuf
+    (let* (((s1 !strbuf) (push-2u32! (push-2u32! sb h bx0) by0 bx1))
+           ((s2 !strbuf) (push-2u32! (push-2u32! s1 by1 bx2) by2 rgba))
+           ((s3 !strbuf) (push-2u32! (push-2u32! s2 h bx0) by0 bx2)))
+      (push-2u32! (push-2u32! s3 by2 bx3) by3 rgba)))
+
+  ;; Append one 24-byte AGDL v1 CIRCLE from pre-cleaned u32 bits (3 u64 pushes, zero f32 cleaning!).
+  (def agdl-sb-circle-b! ((sb !strbuf) (h i64) (bx i64) (by i64) (br i64)
+                          (rgba i64) (stroke-rgba i64)) -> !strbuf
+    (push-2u32! (push-2u32! (push-2u32! sb h bx) by br) rgba stroke-rgba))
+
+  ;; Append one 28-byte AGDL v1 LINE command directly to `sb` (u64-packed PWF).
   (def agdl-sb-line! ((sb !strbuf) (h i64) (x0 f64) (y0 f64) (x1 f64) (y1 f64)
                       (w f64) (rgba i64)) -> !strbuf
-    (let* ((bx0 (f32c-bits x0)) (by0 (f32c-bits y0))
-           (bx1 (f32c-bits x1)) (by1 (f32c-bits y1)) (bw (f32c-bits w))
-           ((s1 !strbuf) (strbuf-push-u32! sb (fxand h 4294967295)))
-           ((s2 !strbuf) (strbuf-push-u32! (strbuf-push-u32! s1 bx0) by0))
-           ((s3 !strbuf) (strbuf-push-u32! (strbuf-push-u32! s2 bx1) by1)))
-      (strbuf-push-u32! (strbuf-push-u32! s3 bw) (fxand rgba 4294967295))))
+    (agdl-sb-line-b! sb h (f32c-bits x0) (f32c-bits y0) (f32c-bits x1) (f32c-bits y1) (f32c-bits w) rgba))
 
-  ;; Append one 32-byte AGDL v1 TRI command directly to `sb` (unbroken strbuf PWF).
+  ;; Append one 32-byte AGDL v1 TRI command directly to `sb` (u64-packed PWF).
   (def agdl-sb-tri! ((sb !strbuf) (h i64) (x0 f64) (y0 f64) (x1 f64) (y1 f64)
                      (x2 f64) (y2 f64) (rgba i64)) -> !strbuf
-    (let* ((bx0 (f32c-bits x0)) (by0 (f32c-bits y0))
-           (bx1 (f32c-bits x1)) (by1 (f32c-bits y1))
-           (bx2 (f32c-bits x2)) (by2 (f32c-bits y2))
-           ((s1 !strbuf) (strbuf-push-u32! sb (fxand h 4294967295)))
-           ((s2 !strbuf) (strbuf-push-u32! (strbuf-push-u32! s1 bx0) by0))
-           ((s3 !strbuf) (strbuf-push-u32! (strbuf-push-u32! s2 bx1) by1))
-           ((s4 !strbuf) (strbuf-push-u32! (strbuf-push-u32! s3 bx2) by2)))
-      (strbuf-push-u32! s4 (fxand rgba 4294967295))))
+    (agdl-sb-tri-b! sb h (f32c-bits x0) (f32c-bits y0) (f32c-bits x1) (f32c-bits y1)
+                    (f32c-bits x2) (f32c-bits y2) rgba))
 
-  ;; Append one 64-byte AGDL v1 2-triangle quad directly to `sb` (cleans v0/v2 once, unbroken strbuf PWF).
+  ;; Append one 64-byte AGDL v1 2-triangle quad directly to `sb` (cleans v0/v2 once, u64-packed PWF).
   (def agdl-sb-quad! ((sb !strbuf) (h i64) (x0 f64) (y0 f64) (x1 f64) (y1 f64)
                       (x2 f64) (y2 f64) (x3 f64) (y3 f64) (rgba i64)) -> !strbuf
-    (let* ((hm (fxand h 4294967295)) (cm (fxand rgba 4294967295))
-           (bx0 (f32c-bits x0)) (by0 (f32c-bits y0))
-           (bx1 (f32c-bits x1)) (by1 (f32c-bits y1))
-           (bx2 (f32c-bits x2)) (by2 (f32c-bits y2))
-           (bx3 (f32c-bits x3)) (by3 (f32c-bits y3))
-           ((s1 !strbuf) (strbuf-push-u32! (strbuf-push-u32! (strbuf-push-u32! sb hm) bx0) by0))
-           ((s2 !strbuf) (strbuf-push-u32! (strbuf-push-u32! (strbuf-push-u32! s1 bx1) by1) bx2))
-           ((s3 !strbuf) (strbuf-push-u32! (strbuf-push-u32! (strbuf-push-u32! s2 by2) cm) hm))
-           ((s4 !strbuf) (strbuf-push-u32! (strbuf-push-u32! (strbuf-push-u32! s3 bx0) by0) bx2))
-           ((s5 !strbuf) (strbuf-push-u32! (strbuf-push-u32! (strbuf-push-u32! s4 by2) bx3) by3)))
-      (strbuf-push-u32! s5 cm)))
+    (agdl-sb-quad-b! sb h (f32c-bits x0) (f32c-bits y0) (f32c-bits x1) (f32c-bits y1)
+                     (f32c-bits x2) (f32c-bits y2) (f32c-bits x3) (f32c-bits y3) rgba))
 
-  ;; Append one 24-byte AGDL v1 CIRCLE command directly to `sb` (unbroken strbuf PWF).
+  ;; Append one 24-byte AGDL v1 CIRCLE command directly to `sb` (u64-packed PWF).
   (def agdl-sb-circle! ((sb !strbuf) (h i64) (cx f64) (cy f64) (r f64)
                         (rgba i64) (stroke-rgba i64)) -> !strbuf
-    (let* ((bx (f32c-bits cx)) (by (f32c-bits cy)) (br (f32c-bits r))
-           ((s1 !strbuf) (strbuf-push-u32! (strbuf-push-u32! (strbuf-push-u32! sb (fxand h 4294967295)) bx) by))
-           ((s2 !strbuf) (strbuf-push-u32! (strbuf-push-u32! s1 br) (fxand rgba 4294967295))))
-      (strbuf-push-u32! s2 (fxand stroke-rgba 4294967295))))
+    (agdl-sb-circle-b! sb h (f32c-bits cx) (f32c-bits cy) (f32c-bits r) rgba stroke-rgba))
 
   ;; Append one 28-byte AGDL v1 4-f32 2-u32 command (RECT or RING_GLOW) directly to `sb`.
   (def agdl-sb-4f2u! ((sb !strbuf) (h i64) (a f64) (b f64) (c f64) (d f64)
                       (u0 i64) (u1 i64)) -> !strbuf
     (let* ((ba (f32c-bits a)) (bb (f32c-bits b)) (bc (f32c-bits c)) (bd (f32c-bits d))
-           ((s1 !strbuf) (strbuf-push-u32! (strbuf-push-u32! (strbuf-push-u32! sb (fxand h 4294967295)) ba) bb))
-           ((s2 !strbuf) (strbuf-push-u32! (strbuf-push-u32! (strbuf-push-u32! s1 bc) bd) (fxand u0 4294967295))))
+           ((s1 !strbuf) (push-2u32! (push-2u32! sb h ba) bb bc))
+           ((s2 !strbuf) (push-2u32! s1 bd u0)))
       (strbuf-push-u32! s2 (fxand u1 4294967295))))
 
   ;; Start a new AGDL v1 draw-list builder with validated viewport and frame metadata.

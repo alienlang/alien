@@ -117,57 +117,37 @@
           (coords-need-safe-chase? ex ey (fx+ i 1) n)
           t))))
 
-  ;; 4-wide AVX2 (`loop_vec_f32` v.movemask) dual-32-lane hit-bitmask over [base, base+64) (2x ILP, constant trip 32).
-  (def- hit-mask-64 ((xs &f64-vec) (ys &f64-vec) (px f64) (py f64) (r2 f64)
-                     (base i64) (i i64) (m0 i64) (m1 i64)) -> (values i64 i64)
-    (if (fx>= i 32)
-      (values m0 m1)
-      (let* ((k0 (fx+ base i))
-             (k1 (fx+ k0 32))
-             (bit (fxshl 1 i))
-             (dx0 (f64- (f64-vec-ref xs k0) px))
-             (dy0 (f64- (f64-vec-ref ys k0) py))
-             (dx1 (f64- (f64-vec-ref xs k1) px))
-             (dy1 (f64- (f64-vec-ref ys k1) py))
-             (n0 (if (f64< (f64+ (f64* dx0 dx0) (f64* dy0 dy0)) r2) (fxor m0 bit) m0))
-             (n1 (if (f64< (f64+ (f64* dx1 dx1) (f64* dy1 dy1)) r2) (fxor m1 bit) m1)))
-        (hit-mask-64 xs ys px py r2 base (fx+ i 1) n0 n1))))
+  ;; 4-wide AVX2 (`loop_vec` v.movemask) variable-length hit-bitmask over [base, base+lim) for 1 <= lim <= 56 (1 i64 mask!).
+  (def- hit-mask-n ((xs &f64-vec) (ys &f64-vec) (px f64) (py f64) (r2 f64)
+                    (base i64) (i i64) (lim i64) (m i64)) -> i64
+    (if (fx>= i lim)
+      m
+      (let* ((k (fx+ base i))
+             (dx (f64- (f64-vec-ref xs k) px))
+             (dy (f64- (f64-vec-ref ys k) py))
+             (nm (if (f64< (f64+ (f64* dx dx) (f64* dy dy)) r2) (fxor m (fxshl 1 i)) m)))
+        (hit-mask-n xs ys px py r2 base (fx+ i 1) lim nm))))
 
-  ;; Scalar tail hit locator over [i, n) (used only for the final < 64 elements so Wasm32 keeps a single SIMD loop).
-  (def- find-hit-tail ((xs &f64-vec) (ys &f64-vec) (px f64) (py f64) (r2 f64) (i i64) (n i64)) -> i64
-    (if (fx>= i n)
-      -1
-      (let* ((dx (f64- (f64-vec-ref xs i) px))
-             (dy (f64- (f64-vec-ref ys i) py)))
-        (if (f64< (f64+ (f64* dx dx) (f64* dy dy)) r2)
-          i
-          (find-hit-tail xs ys px py r2 (fx+ i 1) n)))))
-
-  ;; Respawn every set bit in 32-bit hit masks `m` (at `base`) and `m1` (at `base + 32`), then continue at `next-i`.
+  ;; Respawn every set bit in 56-bit hit mask `m` (at `base`), then continue at `next-i`.
   (def- respawn-mask-bits! ((ex !f64-vec) (ey !f64-vec) (px f64) (py f64) (hr2 f64)
-                            (base i64) (m i64) (m1 i64) (next-i i64) (n i64) (hits i64)) -> (tuple f64-vec f64-vec i64)
-    (cond
-      ((not (fx= m 0))
-       (let* ((hi (fx+ base (i64-ctz m)))
-              (nx (if (f64< (f64-vec-ref ex hi) px) 20.0 1260.0)))
-         (respawn-mask-bits! (f64-vec-set ex hi nx) ey px py hr2 base (fxand m (fx- m 1)) m1 next-i n (fx+ hits 1))))
-      ((not (fx= m1 0))
-       (respawn-mask-bits! ex ey px py hr2 (fx+ base 32) m1 0 next-i n hits))
-      (t (respawn-fast-loop ex ey px py hr2 next-i n hits))))
+                            (base i64) (m i64) (next-i i64) (n i64) (hits i64)) -> (tuple f64-vec f64-vec i64)
+    (if (fx= m 0)
+      (respawn-fast-loop ex ey px py hr2 next-i n hits)
+      (let* ((hi (fx+ base (i64-ctz m)))
+             (nx (if (f64< (f64-vec-ref ex hi) px) 20.0 1260.0)))
+        (respawn-mask-bits! (f64-vec-set ex hi nx) ey px py hr2 base (fxand m (fx- m 1)) next-i n (fx+ hits 1)))))
 
-  ;; Pass 2 (G1): 64-lane 4-wide AVX2 dual-bitmask hit-and-respawn loop with compact scalar tail (< 64 elems).
+  ;; Pass 2 (G1): 56-lane single-mask 4-wide AVX2 hit-and-respawn loop (0 mv-let, 0 scalar tail function!).
   (def- respawn-fast-loop ((ex !f64-vec) (ey !f64-vec) (px f64) (py f64) (hr2 f64)
                            (i i64) (n i64) (hits i64)) -> (tuple f64-vec f64-vec i64)
-    (if (fx<= (fx+ i 64) n)
-      (mv-let (m0 m1) (hit-mask-64 ex ey px py hr2 i 0 0 0)
-        (if (fx= (fxor m0 m1) 0)
-          (respawn-fast-loop ex ey px py hr2 (fx+ i 64) n hits)
-          (respawn-mask-bits! ex ey px py hr2 i m0 m1 (fx+ i 64) n hits)))
-      (let ((hi (find-hit-tail ex ey px py hr2 i n)))
-        (if (fx< hi 0)
-          (vec ex ey hits)
-          (let ((nx (if (f64< (f64-vec-ref ex hi) px) 20.0 1260.0)))
-            (respawn-fast-loop (f64-vec-set ex hi nx) ey px py hr2 (fx+ hi 1) n (fx+ hits 1)))))))
+    (if (fx>= i n)
+      (vec ex ey hits)
+      (let* ((rem (fx- n i))
+             (lim (if (fx> rem 56) 56 rem))
+             (m (hit-mask-n ex ey px py hr2 i 0 lim 0)))
+        (if (fx= m 0)
+          (respawn-fast-loop ex ey px py hr2 (fx+ i lim) n hits)
+          (respawn-mask-bits! ex ey px py hr2 i m (fx+ i lim) n hits)))))
 
   ;; Overflow- and underflow-safe read-only hit scan used when hit-r^2 overflows or underflows f64.
   (def- find-next-hit-scaled ((ex &f64-vec) (ey &f64-vec) (px f64) (py f64) (hit-r f64) (i i64) (n i64)) -> i64
@@ -265,25 +245,17 @@
                     (f64-vec-set vx i fvx) (f64-vec-set vy i fvy)
                     dt gdt rad maxx (fx+ i 1) n))))
 
-  ;; Step 2a: 64-lane 4-wide AVX2 hit-mask scan + hardware i64-ctz + scalar tail after short dense-contact prefix.
-  (def- find-next-pair-simd ((cx &f64-vec) (cy &f64-vec) (xi f64) (yi f64) (r2 f64) (j i64) (n i64)) -> i64
-    (if (fx<= (fx+ j 64) n)
-      (mv-let (m0 m1) (hit-mask-64 cx cy xi yi r2 j 0 0 0)
-        (cond
-          ((not (fx= m0 0)) (fx+ j (i64-ctz m0)))
-          ((not (fx= m1 0)) (fx+ (fx+ j 32) (i64-ctz m1)))
-          (t (find-next-pair-simd cx cy xi yi r2 (fx+ j 64) n))))
-      (find-hit-tail cx cy xi yi r2 j n)))
-
-  ;; Step 2: Pure READ-ONLY leaf inner scan with 8-element scalar prefix (fast on dense contact) + 64-lane AVX2 mask.
-  ;; The rare `d2 > 1e-8` coincidence guard runs in `resolve-i-pairs` only on hits (<1%).
+  ;; Step 2: Unified 56-lane 4-wide AVX2 hit-mask scan + hardware i64-ctz (zero scalar tail function, zero mv-let!).
+  ;; The rare `d2 > 1e-8` coincidence guard runs in `resolve-i-pairs` only on hits (<2%).
   (def- find-next-pair ((cx &f64-vec) (cy &f64-vec) (xi f64) (yi f64) (r2 f64) (j i64) (n i64)) -> i64
-    (let* ((pre (fx+ j 8))
-           (lim (if (fx< pre n) pre n))
-           (h (find-hit-tail cx cy xi yi r2 j lim)))
-      (if (or (fx>= h 0) (fx>= lim n))
-        h
-        (find-next-pair-simd cx cy xi yi r2 lim n))))
+    (if (fx>= j n)
+      -1
+      (let* ((rem (fx- n j))
+             (lim (if (fx> rem 56) 56 rem))
+             (m (hit-mask-n cx cy xi yi r2 j 0 lim 0)))
+        (if (not (fx= m 0))
+          (fx+ j (i64-ctz m))
+          (find-next-pair cx cy xi yi r2 (fx+ j lim) n)))))
 
   ;; Self-tail-recursive pairwise separation loop over all i < j < n (10 params -> zero vx/vy spill, O(1) Wasm stack).
   (def- resolve-i-pairs ((cx !f64-vec) (cy !f64-vec)
@@ -311,7 +283,7 @@
                    (oy (f64* dy inv))
                    (nxj (f64+ xj ox)) (nyj (f64+ yj oy))
                    (nxi (f64- xi ox)) (nyi (f64- yi oy)))
-              (if (f64= (f64+ (f64+ (f64- nxj nxj) (f64- nyj nyj)) (f64+ (f64- nxi nxi) (f64- nyi nyi))) 0.0)
+              (if (let ((s (f64+ (f64+ nxj nyj) (f64+ nxi nyi)))) (f64= (f64- s s) 0.0))
                 (resolve-i-pairs (f64-vec-set cx hit nxj) (f64-vec-set cy hit nyj)
                                  i (fx+ hit 1) n nxi nyi r2 dmin (fx+ ct 1))
                 (let* ((ok (and (finite-f64? ox) (finite-f64? oy)))

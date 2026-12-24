@@ -551,31 +551,42 @@
       (let ((res0 (next-doc i st)))
         (collect-stream-rows nd (car res0) next-doc (fx+ i 1) (cons (cdr res0) acc)))))
 
-  ;; Sift-down index `i` in max-heap `hp[0..hsz)` ordered by `o2r[ord]` DESC (100% static `!` FBIP).
-  (def heap-sift-down! ((hp !i32-vec) (i i64) (hsz i64) (o2r i32-vec)) -> !i32-vec
+  ;; Hole sift-down placing `(v0, r0)` into max-heap `hp[i..hsz)` ordered by `o2r[ord]` DESC (1 write/level, 0-alloc).
+  (def- heap-sift-hole! ((hp !i32-vec) (i i64) (hsz i64) (o2r &i32-vec) (v0 i64) (r0 i64)) -> !i32-vec
     (let ((l (fx+ (fxshl i 1) 1)))
       (if (fx>= l hsz)
-        hp
+        (i32-vec-set hp i v0)
         (let* ((r (fx+ l 1))
                (vl (i32-vec-ref hp l)) (rl (i32-vec-ref o2r vl))
-               (best-c (if (and (fx< r hsz) (fx> (i32-vec-ref o2r (i32-vec-ref hp r)) rl)) r l))
-               (vi (i32-vec-ref hp i)) (vb (i32-vec-ref hp best-c)))
-          (if (fx>= (i32-vec-ref o2r vi) (i32-vec-ref o2r vb))
-            hp
-            (heap-sift-down! (i32-vec-set (i32-vec-set hp i vb) best-c vi) best-c hsz o2r))))))
+               (vr (if (fx< r hsz) (i32-vec-ref hp r) vl))
+               (rr (if (fx< r hsz) (i32-vec-ref o2r vr) rl))
+               (bc (if (fx> rr rl) r l))
+               (bv (if (fx> rr rl) vr vl))
+               (br (if (fx> rr rl) rr rl)))
+          (if (fx>= r0 br)
+            (i32-vec-set hp i v0)
+            (heap-sift-hole! (i32-vec-set hp i bv) bc hsz o2r v0 r0))))))
+
+  ;; Sift-down index `i` in max-heap `hp[0..hsz)` ordered by `o2r[ord]` DESC (100% static `!` FBIP).
+  (def heap-sift-down! ((hp !i32-vec) (i i64) (hsz i64) (o2r i32-vec)) -> !i32-vec
+    (if (fx>= (fx+ (fxshl i 1) 1) hsz)
+      hp
+      (let ((v0 (i32-vec-ref hp i)))
+        (heap-sift-hole! hp i hsz o2r v0 (i32-vec-ref o2r v0)))))
 
   ;; Heapify `hp[0..hsz)` bottom-up from `i` down to `0` (100% tail-recursive).
   (def heap-build! ((hp !i32-vec) (i i64) (hsz i64) (o2r i32-vec)) -> !i32-vec
     (if (fx< i 0) hp (heap-build! (heap-sift-down! hp i hsz o2r) (fx- i 1) hsz o2r)))
 
-  ;; Inner top-k heap scanner keeping `hp` at param #0 and `top-r` hoisted in a register across all rejected postings.
-  (def- heap-scan-top-go! ((hp !i32-vec) (pords i32-vec) (i i64) (hi i64) (hsz i64) (o2r i32-vec) (top-r i64)) -> !i32-vec
+  ;; Inner top-k heap scanner keeping `hp` at param #0, borrowed `&i32-vec`, and direct hole sift-down on rare accepts.
+  (def- heap-scan-top-go! ((hp !i32-vec) (pords &i32-vec) (i i64) (hi i64) (hsz i64) (o2r &i32-vec) (top-r i64)) -> !i32-vec
     (if (fx>= i hi)
       hp
-      (let ((ord (i32-vec-ref pords i)))
-        (if (fx>= (i32-vec-ref o2r ord) top-r)
+      (let* ((ord (i32-vec-ref pords i))
+             (ro (i32-vec-ref o2r ord)))
+        (if (fx>= ro top-r)
           (heap-scan-top-go! hp pords (fx+ i 1) hi hsz o2r top-r)
-          (let* (((hp1 !i32-vec) (heap-sift-down! (i32-vec-set hp 0 ord) 0 hsz o2r))
+          (let* (((hp1 !i32-vec) (heap-sift-hole! hp 0 hsz o2r ord ro))
                  (ntop (i32-vec-ref o2r (i32-vec-ref hp1 0))))
             (heap-scan-top-go! hp1 pords (fx+ i 1) hi hsz o2r ntop))))))
 
@@ -627,7 +638,98 @@
   (def (merge-sort-by a) ((xs (list a)) (cmp (fn (a a) i64))) -> (list a)
     (sort-runs-gen (to-runs-gen xs nil) cmp))
 
-  ;; Direct monomorphic merge sort for `(pair str i64)` by key via `str-cmp` (zero indirect `funcall` or `cmp-tp` wrapper).
+  ;; Pack 40-bit big-endian byte prefix of string s (zero-padded if len < 5) + 20-bit original index into 60-bit i64 key.
+  (def- tp-pack-key ((s str) (idx i64)) -> i64
+    (let* ((ns (string-length s))
+           (p40 (cond
+                  ((fx>= ns 5)
+                   (let ((w (bytes-u32-at s 0)))
+                     (fxor (fxshl (fxand w 255) 32)
+                           (fxor (fxshl (fxand w 65280) 16)
+                                 (fxor (fxand w 16711680)
+                                       (fxor (fxand (fxshr w 16) 65280) (char-code-at s 4)))))))
+                  ((fx= ns 4)
+                   (let ((w (bytes-u32-at s 0)))
+                     (fxor (fxshl (fxand w 255) 32)
+                           (fxor (fxshl (fxand w 65280) 16)
+                                 (fxor (fxand w 16711680) (fxand (fxshr w 16) 65280))))))
+                  ((fx= ns 3)
+                   (fxor (fxshl (char-code-at s 0) 32)
+                         (fxor (fxshl (char-code-at s 1) 24) (fxshl (char-code-at s 2) 16))))
+                  ((fx= ns 2)
+                   (fxor (fxshl (char-code-at s 0) 32) (fxshl (char-code-at s 1) 24)))
+                  ((fx= ns 1) (fxshl (char-code-at s 0) 32))
+                  (t 0))))
+      (fxor (fxshl p40 20) idx)))
+
+  ;; Stable exact lexicographic `<=` on packed 40-bit-prefix+20-bit-index keys (98% resolved in 1 integer compare!).
+  (def- tp-key-le? ((ka i64) (kb i64) (arr (vec (pair str i64)))) -> bool
+    (let ((pa (fxshr ka 20)) (pb (fxshr kb 20)))
+      (cond
+        ((fx< pa pb) t)
+        ((fx> pa pb) nil)
+        (t
+         (let* ((ia (fxand ka 1048575)) (ib (fxand kb 1048575))
+                (c (str-cmp (car (vec-ref arr ia)) (car (vec-ref arr ib)))))
+           (or (fx< c 0) (and (fx= c 0) (fx<= ia ib))))))))
+
+  ;; Copy tail slice `src[i..hi)` into `dst[k..)` (6-param PWF leaf).
+  (def- tp-copy-tail! ((dst !i64-vec) (src &i64-vec) (i i64) (hi i64) (k i64)) -> !i64-vec
+    (if (fx>= i hi) dst (tp-copy-tail! (i64-vec-set dst k (i64-vec-ref src i)) src (fx+ i 1) hi (fx+ k 1))))
+
+  ;; Merge two sorted flat key runs `src[i..mid)` and `src[j..hi)` into `dst[k..)` (6-param zero-spill PWF leaf!).
+  ;; Packs lims = mid | (hi << 20) | (k << 40) so all 6 params stay in GPRs with zero cons allocations.
+  (def- tp-merge-run! ((dst !i64-vec) (src &i64-vec) (arr (vec (pair str i64))) (i i64) (j i64) (lims i64)) -> !i64-vec
+    (let ((mid (fxand lims 1048575))
+          (hi (fxand (fxshr lims 20) 1048575))
+          (k (fxshr lims 40)))
+      (cond
+        ((fx>= i mid) (tp-copy-tail! dst src j hi k))
+        ((fx>= j hi) (tp-copy-tail! dst src i mid k))
+        (t
+         (let ((ka (i64-vec-ref src i)) (kb (i64-vec-ref src j)))
+           (if (tp-key-le? ka kb arr)
+             (tp-merge-run! (i64-vec-set dst k ka) src arr (fx+ i 1) j (fx+ lims 1099511627776))
+             (tp-merge-run! (i64-vec-set dst k kb) src arr i (fx+ j 1) (fx+ lims 1099511627776))))))))
+
+  ;; One bottom-up merge pass of run width `w` from `src[0..n)` into `dst[0..n)`.
+  (def- tp-merge-pass! ((dst !i64-vec) (src &i64-vec) (arr (vec (pair str i64))) (lo i64) (w i64) (n i64)) -> !i64-vec
+    (if (fx>= lo n)
+      dst
+      (let ((mid (fx+ lo w)))
+        (if (fx>= mid n)
+          (tp-copy-tail! dst src lo n lo)
+          (let* ((hi0 (fx+ mid w))
+                 (hi (if (fx< hi0 n) hi0 n))
+                 ((d1 !i64-vec) (tp-merge-run! dst src arr lo mid (fxor mid (fxor (fxshl hi 20) (fxshl lo 40))))))
+            (tp-merge-pass! d1 src arr hi w n))))))
+
+  ;; Ping-pong bottom-up merge sort over flat key buffers `a` and `b`, returning sorted key vector.
+  (def- tp-sort-pingpong! ((a !i64-vec) (b !i64-vec) (arr (vec (pair str i64))) (w i64) (n i64)) -> i64-vec
+    (if (fx>= w n)
+      a
+      (let (((b1 !i64-vec) (tp-merge-pass! b a arr 0 w n)))
+        (tp-sort-pingpong! b1 a arr (fxshl w 1) n))))
+
+  ;; Freeze `arr` once filled and run ping-pong sort + reverse list materialization.
+  (def- tp-finish-sort ((arr (vec (pair str i64))) (keys !i64-vec) (n i64)) -> (list (pair str i64))
+    (let ((ks (tp-sort-pingpong! keys (i64-vec-make n 0) arr 1 n)))
+      (tp-keys-to-list ks arr (fx- n 1) nil)))
+
+  ;; Populate flat `(arr, keys)` from list `xs` in one pass and hand `!i64-vec keys` directly into ping-pong sort.
+  (def- tp-fill-and-sort! ((xs (list (pair str i64))) (i i64) (n i64) (arr (!vec (pair str i64))) (keys !i64-vec))
+      -> (list (pair str i64))
+    (if (null xs)
+      (tp-finish-sort arr keys n)
+      (let ((p (car xs)))
+        (tp-fill-and-sort! (cdr xs) (fx+ i 1) n (vec-set arr i p) (i64-vec-set keys i (tp-pack-key (car p) i))))))
+
+  ;; Materialize sorted list directly in reverse index order `[i..0]` (zero `reverse` pass!).
+  (def- tp-keys-to-list ((keys &i64-vec) (arr (vec (pair str i64))) (i i64) (acc (list (pair str i64))))
+      -> (list (pair str i64))
+    (if (fx< i 0) acc (tp-keys-to-list keys arr (fx- i 1) (cons (vec-ref arr (fxand (i64-vec-ref keys i) 1048575)) acc))))
+
+  ;; Fallback linked-list merge sort for `n >= 2^20` (where 20-bit index packing does not apply).
   (def- merge-tp ((xs (list (pair str i64))) (ys (list (pair str i64))) (acc (list (pair str i64)))) -> (list (pair str i64))
     (cond
       ((null xs) (rev-app-gen acc ys))
@@ -641,8 +743,16 @@
       (t (merge-pairs-tp (cdr (cdr runs)) (cons (merge-tp (car runs) (car (cdr runs)) nil) acc)))))
   (def- sort-runs-tp ((runs (list (list (pair str i64))))) -> (list (pair str i64))
     (cond ((null runs) nil) ((null (cdr runs)) (car runs)) (t (sort-runs-tp (merge-pairs-tp runs nil)))))
+
+  ;; Stable exact lexicographic sort for `(pair str i64)` by term string (flat 40-bit-prefix ping-pong sort for n < 2^20).
   (def sort-term-pairs ((xs (list (pair str i64)))) -> (list (pair str i64))
-    (sort-runs-tp (to-runs-gen xs nil)))
+    (cond
+      ((or (null xs) (null (cdr xs))) xs)
+      (t
+       (let ((n (len xs)))
+         (if (fx>= n 1048576)
+           (sort-runs-tp (to-runs-gen xs nil))
+           (tp-fill-and-sort! xs 0 n (vec-make n (car xs)) (i64-vec-make n 0)))))))
 
   ;; Bounded binary search lower bound on ascending `i32-vec` slice `v[lo..hi)` for `key`.
   (def- bsearch-i32-lb ((v i32-vec) (key i64) (lo i64) (hi i64)) -> i64

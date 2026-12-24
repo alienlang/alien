@@ -211,51 +211,60 @@
   (def ag-f32-finite-clean ((x f64)) -> f64
     (ag-clamp-domain x))
 
+  ;; Unchecked finite polynomial trig core for |x| <= 1000002.0 (pinned deterministic < 6e-8 error).
+  (def- sin-core-fin ((x f64)) -> f64
+    (let* ((two-pi 6.283185307179586)
+           (inv-two-pi 0.15915494309189535)
+           (pi 3.141592653589793)
+           (half-pi 1.5707963267948966)
+           (k (f64 (f64->int (f64* x inv-two-pi))))
+           (r0 (f64- x (f64* k two-pi)))
+           (r1 (cond
+                 ((f64> r0 pi) (f64- r0 two-pi))
+                 ((f64< r0 (f64- 0.0 pi)) (f64+ r0 two-pi))
+                 (t r0)))
+           (r (cond
+                ((f64> r1 half-pi) (f64- pi r1))
+                ((f64< r1 (f64- 0.0 half-pi)) (f64- (f64- 0.0 pi) r1))
+                (t r1)))
+           (r2 (f64* r r))
+           (r3 (f64* r2 r))
+           (p (f64+ -0.16666666666666666
+                (f64* r2 (f64+ 0.008333333333333333
+                  (f64* r2 (f64+ -0.0001984126984126984
+                    (f64* r2 (f64+ 0.0000027557319223985893
+                      (f64* r2 -0.00000002505210838544172))))))))))
+      (norm0-fin (f64+ r (f64* r3 p)))))
+
   ;; Pinned deterministic inline polynomial trig (Section 5.2, < 6e-8 error, cutoff-free _sin_core).
   (def ag-sin-core ((x f64)) -> f64
-    (if (or (not (f64= x x)) (f64< x -1000002.0) (f64> x 1000002.0))
-      0.0
-      (let* ((two-pi 6.283185307179586)
-             (inv-two-pi 0.15915494309189535)
-             (pi 3.141592653589793)
-             (half-pi 1.5707963267948966)
-             (k (f64 (f64->int (f64* x inv-two-pi))))
-             (r0 (f64- x (f64* k two-pi)))
-             (r1 (cond
-                   ((f64> r0 pi) (f64- r0 two-pi))
-                   ((f64< r0 (f64- 0.0 pi)) (f64+ r0 two-pi))
-                   (t r0)))
-             (r (cond
-                  ((f64> r1 half-pi) (f64- pi r1))
-                  ((f64< r1 (f64- 0.0 half-pi)) (f64- (f64- 0.0 pi) r1))
-                  (t r1)))
-             (r2 (f64* r r))
-             (r3 (f64* r2 r))
-             (p (f64+ -0.16666666666666666
-                  (f64* r2 (f64+ 0.008333333333333333
-                    (f64* r2 (f64+ -0.0001984126984126984
-                      (f64* r2 (f64+ 0.0000027557319223985893
-                        (f64* r2 -0.00000002505210838544172))))))))))
-        (norm0-fin (f64+ r (f64* r3 p))))))
+    (let ((ax (if (f64< x 0.0) (f64- 0.0 x) x)))
+      (cond
+        ((f64< ax 1000002.0) (sin-core-fin x))
+        ((f64= ax 1000002.0) (sin-core-fin x))
+        (t 0.0))))
 
   (def ag-sin ((x f64)) -> f64
-    (if (or (not (f64= x x)) (f64< x -1.0e6) (f64> x 1.0e6))
-      0.0
-      (ag-sin-core x)))
+    (let ((ax (if (f64< x 0.0) (f64- 0.0 x) x)))
+      (cond
+        ((f64< ax 1.0e6) (sin-core-fin x))
+        ((f64= ax 1.0e6) (sin-core-fin x))
+        (t 0.0))))
 
   (def ag-cos ((x f64)) -> f64
-    (if (or (not (f64= x x)) (f64< x -1.0e6) (f64> x 1.0e6))
-      0.0
-      (ag-sin-core (f64+ x 1.5707963267948966))))
+    (let ((ax (if (f64< x 0.0) (f64- 0.0 x) x)))
+      (cond
+        ((f64< ax 1.0e6) (sin-core-fin (f64+ x 1.5707963267948966)))
+        ((f64= ax 1.0e6) (sin-core-fin (f64+ x 1.5707963267948966)))
+        (t 0.0))))
 
-  ;; Deterministic non-zero xorshift32 PRNG (exact u32 in [1, 2^32 - 1]).
+  ;; Deterministic non-zero xorshift32 PRNG (bijection on [1, 2^32 - 1]: x3 is already u32 and x4 != 0 whenever x1 != 0).
   (def ag-rng-next ((s i64)) -> i64
     (let* ((x0 (fxand s 4294967295))
            (x1 (if (fx= x0 0) 2463534242 x0))
            (x2 (fxand (fxxor x1 (fxshl x1 13)) 4294967295))
-           (x3 (fxand (fxxor x2 (fxshr x2 17)) 4294967295))
-           (x4 (fxand (fxxor x3 (fxshl x3 5)) 4294967295)))
-      (if (fx= x4 0) 2463534242 x4)))
+           (x3 (fxxor x2 (fxshr x2 17))))
+      (fxand (fxxor x3 (fxshl x3 5)) 4294967295)))
 
   ;; Exact multiply by 2^-24 (0-ULP identical to `/ 16777216.0`, avoiding f64 division and inline-barrier call).
   (def ag-rng-f64 ((s i64)) -> f64
