@@ -8,6 +8,7 @@
 (module ml.serve_pool
   (import str :as strx)
   (import ml.math_pure :as mp)
+  (import ml.recsys_serving_contracts :as rsk)
   (export WorkerSlot make-workerslot workerslot-p
           workerslot-id workerslot-status workerslot-inflight
           workerslot-max-inflight workerslot-total-batches
@@ -358,9 +359,8 @@
   ;; Transitions a drained ReloadTxn into the 'committing phase (atomic swap on all workers).
   (def reload-enter-committing ((tx ReloadTxn)) -> ReloadTxn
     (let ((exp (reloadtxn-expected-ids tx)))
-      (if (or (not (eq (reloadtxn-phase tx) 'draining))
-              (fx> (len (reloadtxn-failed-msg tx)) 0)
-              (null exp))
+      (if (not (rsk/rsk-reload-commit-ok-p (eq (reloadtxn-phase tx) 'draining)
+                                            (len (reloadtxn-failed-msg tx)) (if (null exp) 0 1)))
         tx
         (reloadtxn-with-committed-ok (reloadtxn-with-phase tx 'committing) nil))))
 

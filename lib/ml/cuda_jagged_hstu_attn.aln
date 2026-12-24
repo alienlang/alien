@@ -7,6 +7,7 @@
 (module ml.cuda_jagged_hstu_attn
   (import ml.cuda_jagged_hstu_gate :as hg)
   (import ml.cuda_attn_util :as au)
+  (import ml.recsys_serving_contracts :as rsk)
   (export hstu-attn-dt-ok-p hstu-attn-fast-p hstu-attn-kernel-name
           hstu-attn-grid hstu-attn-ptx-module hstu-attn-args)
 
@@ -19,7 +20,7 @@
 
   ;; Launch grid (ceil_div(max_seq_len, BM), H, B): BM=64 for bf16/f16, BM=32 for f32.
   (def hstu-attn-grid ((dt sym) (b i64) (h i64) (max-seq-len i64)) -> (list i64)
-    (let ((gx (au/ceil-div max-seq-len (if (eq dt 'f32) 32 64)))) (list (if (fx< gx 1) 1 gx) h b)))
+    (let ((gx (rsk/rsk-tile-count max-seq-len (if (eq dt 'f32) 32 64)))) (list (if (fx< gx 1) 1 gx) h b)))
 
   ;; Format numbered PTX register name.
   (def- lr ((pfx str) (i i64)) -> str (hg/ptx-lr pfx i))
