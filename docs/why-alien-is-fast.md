@@ -597,19 +597,20 @@ Low-level compiler and kernel tuning normally stalls when subtle miscompilations
 
 ### Core benchmark gaps
 
-Alien leads on 34 of 34 suite averages in the [standard library summary](../bench/stdlib_summary.json), but not on every workload. These three of 161 comparisons trail the fastest native rival and remain **Active WIP (optimization in progress)**. Ratios are rival time divided by Alien time; below `1.00x` means the rival is faster.
+Alien leads on 34 of 34 suite averages in the [standard library summary](../bench/stdlib_summary.json), but not on every workload. These three of 161 comparisons trail the fastest eligible native rival and remain **Active WIP (optimization in progress)**. Ratios are rival time divided by Alien time; below `1.00x` means the rival is faster.
 
 - [Archives](../bench/netarch/README.md), TAR: `0.891x` vs `libarchive`. Alien leads on both ZIP workloads.
 - [Sparse matrix-vector multiplication](../bench/scicomp/README.md), eight cores: `0.820x` vs C with OpenMP.
-- [Zstd](../bench/zstd/README.md), `pages_64k_l3_nocheck`: `0.976x` vs the allocating C decoder.
+- [Zstd](../bench/zstd/README.md), `pages_64k_l3_nocheck`: `0.9965x` vs the C decoder with a reused output buffer. The sample ranges overlap.
 
 The aggregate uses each suite's selected metric. It does not always compare the same number of cores:
 
 - [TSDB](../bench/tsdb/README.md): the summary compares the eight-core Alien query kernel with single-core rivals. On one core, Alien takes `7.445 ms` vs `4.965 ms` for C (Active WIP). Alien leads on the compression and decompression kernels, but trails C on wall time for both decompression and query, even with eight Alien cores for the query.
-- [Parquet](../bench/parquet/README.md): the Python baseline uses eight cores and PyArrow 27.0.0. Each projection has equal weight across five-repetition medians.
-  - Eight cores (CPUs 72-79): `2.287x` geometric mean, `11/11` wins in the recorded run. The [run notes](../bench/parquet/README.md) report three wins in four runs for `zstd:i`, which trails on minimum time (`0.974x`). Both `zstd:i` variability and `dict:all` scaling remain Active WIP.
+- [Parquet](../bench/parquet/README.md): the Python baseline uses eight logical CPUs and PyArrow 27.0.0. Each projection has equal weight across five-repetition medians.
+  - Eight logical CPUs (72-79): `2.287x` geometric mean, `11/11` wins in the recorded run. The [run notes](../bench/parquet/README.md) report three wins in four runs for `zstd:i`, which trails on minimum time (`0.974x`). Both `zstd:i` variability and `dict:all` scaling remain Active WIP.
   - One core (CPU 72): `1.491x` geometric mean, `9/11` wins. Both Zstd projections remain Active WIP.
 - [FFT and linear algebra](../bench/linalg_fft/README.md): Alien leads on all 11 matched workloads against native rivals. Against NumPy it leads on five. Real FFT, four matrix multiplies and LU solve remain Active WIP.
+- [Wasm](../bench/wasm/README.md): the Node baseline uses wall time including startup. In process, `float` trails V8 (`0.907x`, Active WIP).
 
 ### Further comparisons and tradeoffs
 
@@ -650,19 +651,30 @@ The aggregate uses each suite's selected metric. It does not always compare the 
     `11.724 ms` Clang.
   - **Core stdlib & SciComp domain suites (`bench/*/results.json`, 44 checked-in non-pillar core suites; 112 scientific and engineering suites live in [`alienlang/alien-sci`](https://github.com/alienlang/alien-sci); *Active WIP*):**
     - **Aggregated core coverage:** The [generator](../bench/gen_stdlib_summary.aln) includes 38 of the 44 non-pillar suites. See the [language breakdown](benchmarks.md) and [workload exceptions](#core-benchmark-gaps).
-    - **Other suite geometric means against the fastest native rival per workload:**
+    - **Other suite geometric means against the fastest eligible native rival per workload:**
       - [JSON Schema](../bench/jsonschema/results.json): `1.329x`.
       - [Datalog](../bench/datalog/results.json): `4.114x`.
       - [Ropes and CRDTs](../bench/rope_crdt/results.json): `1.395x`.
       - [Vector search](../bench/ann/README.md): `1.632x`.
+        - Alien leads by median on `exact_8c`, but C and Rust both have lower single-run minimums.
       - [Graph analytics](../bench/graph_analytics/README.md): `1.715x`.
       - [JSON and web formats](../bench/json_web/README.md): `2.998x`.
       - [PEG parsing](../bench/peg/README.md): `1.663x`.
       - [Queries and diffs](../bench/query/README.md): `2.105x`.
+        - Including the faster GNU diff patch on `diff-20pct` gives `2.058x`. The patch reconstructs the target, but its bytes differ from Alien's output.
+        - JSONPath slowed from `21.67 ms` to `46.85 ms` between captures, despite retaining the lowest median.
       - [Regex, CSV and templates](../bench/regcsv/README.md): `2.310x`.
       - [Wire formats](../bench/wire/README.md): `1.463x`.
+      - [HTTP/2 and WebSocket](../bench/h2_ws/README.md): `1.160x` by wall time, compared with `2.082x` for the codecs alone.
+      - [HTML5](../bench/html5/README.md): `2.012x`. The Alien and C timing ranges overlap on `query`.
+      - [Raft](../bench/raft/README.md): `1.469x` vs Go for the `commit100k` kernel. Alien took `55.96 ms` in the kernel and `174.18 ms` end to end.
+      - [Bzip2 and XZ](../bench/bzip2_xz/README.md): `1.950x` vs the system tools, including shell redirection. The prior run used a different host and huge-page policy.
+      - [Text formatting](../bench/textfmt/README.md): `1.577x` by wall time. The host and huge-page policy changed between captures.
+        - The in-process speedup fell from `1.949x` to `1.766x`.
+        - Alien peak resident memory rose by `16%` to `60%` across workloads.
+    - **Sanitizer coverage:** The recorded vector search, query, HTTP/2, HTML5, Raft and text formatting runs skipped C sanitizer checks because the runtimes were unavailable. The Bzip2 and XZ suite uses system binaries instead of compiling a C baseline.
     - **[Hashes and sketches](../bench/hash_sketch/README.md):** Alien has the lowest median on all six workloads in the recorded run. XXH32 and SHA-256 are near-ties.
-    - **Verified GCC 15.2 + C ASan/UBSan/LSan sweeps (core +
+    - **Additional suite results and per-suite sanitizer checks (core +
       [`alienlang/alien-sci`](https://github.com/alienlang/alien-sci) domain suites):** `bpe` (`3/3 #1`,
       CPUs `48` / `48,56,88,116,126,26,2,4`, 9r, GCC 15.2.1 + Clang 21.1.0 C ASan+UBSan+LSan PASS
       [`c_sanitizers: pass`], `2.88x` [`2.877x`] suite geomean, Alien `max/med <= 1.056`, non-Alien 8c
@@ -768,10 +780,7 @@ The aggregate uses each suite's selected metric. It does not always compare the 
       `med/min <= 1.018`), `geo` (`5/5 #1`, CPU 54, 7r, `2.15x` suite geomean: `hull` `2.63` [`8.16x` C /
       `9.18x` Rust], `pip` `52.25` [`2.73x` C / `3.12x` Rust], `wkb` `6.92` [`1.56x` C / `1.93x` Rust],
       `delaunay` `18.88` [`1.16x` Rust / `1.22x` C], `rtree` `27.17 ms` [`1.14x` C / `1.47x` Rust], all 29
-      arms `med/min <= 1.084`), `bzip2_xz` (`4/4 #1`, CPU 132, 7r, `1.95x` [`1.950x`] suite geomean vs system CLIs:
-      `bzip2_enc` `87.85` [`2.18x` CLI `191.47`], `bzip2_dec` `21.43` [`2.20x` CLI `47.23` / `2.54x` Go
-      `54.50`], `xz_enc` `10.50` [`2.20x` CLI `23.12`, smaller `29,548` vs `29,988 B`], `xz_dec` `8.32 ms`
-      [`1.37x` CLI `11.38`], all 13 arms `med/min <= 1.135`), `interp_rbf` (`3/3 #1`, CPU 54, 7r, `1.53x`
+      arms `med/min <= 1.084`), `interp_rbf` (`3/3 #1`, CPU 54, 7r, `1.53x`
       suite geomean: `spline` `2.12` [`1.06x` C / `1.14x` Rust], `bicubic` `7.03` [`2.04x` C / `2.21x`
       Rust], `rbf` `49.75 ms` [`1.65x` C / `1.93x` Rust], all 18 arms `med/min <= 1.092`), `combust_cea`
       (`2/2 #1`, CPU 38, 7r, `6.03x` suite geomean: `w0` `6.07` [`1.32x` Rust / `1.91x` C], `w1` `3.06 ms`
@@ -844,10 +853,7 @@ The aggregate uses each suite's selected metric. It does not always compare the 
       geomean: CNLS `1.05` [`3.77x` Rust / `3.87x` C], SPM `1.91` [`4.55x` C / `6.09x` Rust], CV `0.89 ms`
       [`4.56x` C / `6.14x` Rust], all 18 arms `med/min <= 1.050`), `plasma_mhd` (`3/3 #1`, CPU 22, `3.22x`
       suite geomean: `brio` `2.46` [`4.54x` Rust / `5.52x` C], `vay` `8.57` [`4.03x` C / `4.17x` Rust],
-      `disp` `1.72 ms` [`1.82x` C / `2.15x` Rust], all 18 arms `med/min <= 1.031`), `textfmt` (`4/4 #1`, CPU
-      130, 9 reps, C sanitizer runtime unavailable on host [skipped], `1.58x` wall / `1.77x` op suite geomean:
-      `yaml` `5.70` [`1.25x` C wall / `1.56x` op], `toml` `4.44` [`1.95x` C wall / `2.12x` op], `xml` `5.07`
-      [`1.69x` C wall / `1.69x` op], `markdown` `4.15 ms` [`1.51x` C wall / `1.74x` op]), `pelec_motor`
+      `disp` `1.72 ms` [`1.82x` C / `2.15x` Rust], all 18 arms `med/min <= 1.031`), `pelec_motor`
       (`3/3 #1`, CPU 66, `3.43x` suite geomean: converter `25.06` [`4.73x` Rust / `5.90x` C], inverter
       `2.63` [`1.24x` C / `1.39x` Rust], IPMSM `8.93` [`6.89x` C / `6.97x` Rust], all 18 arms
       `med/min <= 1.065`), `nurbs` (`3/3 #1`, CPU 66, `2.41x` suite geomean: `surface_grid` `5.49` [`1.69x`
@@ -928,9 +934,7 @@ The aggregate uses each suite's selected metric. It does not always compare the 
       `gcd_resultant_100` `5.698` [`14.24x` C / `23.11x` Rust], `reduced_bases` `0.105 ms` [`2.01x` Rust /
       `10.10x` C]), `sysid` (`3/3 #1`, CPU 52, 7r, `7.18x` suite geomean, all 18 arms `med/min <= 1.106`:
       `dmd` `2.52` [`4.32x` C / `4.82x` Rust], `sindy` `1.38` [`28.28x` Rust / `29.02x` C], `subspace`
-      `1.43 ms` [`3.03x` C / `3.52x` Rust]), `raft` (`1/1 #1`, CPU 150, `commit100k` `61.84 ms` kernel
-      [`1.34x` Go `82.80` / `1.42x` C `87.79` / `1.94x` Rust `119.99`], `189.81 ms` wall, all 6 arms
-      `med/min <= 1.032`), and `ot` (`3/3 #1` vs C/Rust/Go/Node, CPU 96, 7r, `8.90x` suite geomean vs best
+      `1.43 ms` [`3.03x` C / `3.52x` Rust]), and `ot` (`3/3 #1` vs C/Rust/Go/Node, CPU 96, 7r, `8.90x` suite geomean vs best
       native: `sinkhorn` `5.90` [`14.98x` Rust / `16.60x` C], `emd` `0.610` [`10.24x` Rust / `10.93x` C],
       `barycenter` `30.27 ms` [`4.60x` C / `4.75x` Rust; trails NumPy OpenBLAS `27.84 ms` by `+8.7%`,
       disclosed]).

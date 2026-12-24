@@ -5,7 +5,7 @@
       "suite_median": 1.714,
       "suites": 34,
       "suites_faster": 34,
-      "workload_geomean": 2.046,
+      "workload_geomean": 2.045,
       "workload_median": 1.623,
       "workload_p25": 1.25,
       "workload_p75": 2.849,
@@ -13,11 +13,11 @@
       "workloads_faster": 158
     },
     "c": {
-      "suite_geomean": 2.096,
+      "suite_geomean": 2.095,
       "suite_median": 1.849,
       "suites": 34,
       "suites_faster": 34,
-      "workload_geomean": 2.09,
+      "workload_geomean": 2.089,
       "workload_median": 1.692,
       "workload_p25": 1.263,
       "workload_p75": 2.885,
@@ -37,14 +37,14 @@
       "workloads_faster": 140
     },
     "node": {
-      "suite_geomean": 11.891,
+      "suite_geomean": 11.839,
       "suite_median": 10.67,
       "suites": 30,
       "suites_faster": 30,
-      "workload_geomean": 12.287,
+      "workload_geomean": 12.197,
       "workload_median": 11.188,
       "workload_p25": 5.726,
-      "workload_p75": 21.91,
+      "workload_p75": 21.64,
       "workloads": 126,
       "workloads_faster": 126
     },
@@ -370,7 +370,7 @@
       "workloads": 4
     },
     "wasm": {
-      "node": 35.48,
+      "node": 31.078,
       "workloads": 7
     },
     "wire": {
@@ -396,8 +396,8 @@
       "workloads": 2
     },
     "zstd": {
-      "best_native": 1.114,
-      "c": 1.114,
+      "best_native": 1.104,
+      "c": 1.104,
       "workloads": 9
     }
   },
