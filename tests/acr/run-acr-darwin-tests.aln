@@ -1,5 +1,8 @@
 #!/usr/bin/env alien-run
 ;;; Native Apple Silicon ACR fixture matrix: -O1/-O2, W=1/W=4, t01..t59 plus t61.
+;;; It runs the numbered fixtures registered in tests/acr/acr_fixture_registry.aln, each resolved to its one regular
+;;; source in tests/acr/ or tests/acr/net/; a missing, duplicated, invalid or unregistered fixture fails the run
+;;; (exit 2). Fixture builds add --lib-dir tests/acr so the fixtures in tests/acr/net/ can import the shared helpers.
 ;;; Run from the repo root with a native `build/alien` and GNU gtimeout (brew install coreutils):
 ;;;   build/alien-run --lib-dir lib tests/acr/run-acr-darwin-tests.aln -- [--only t61] [--strict]
 ;;; `--objects-only` cross-compiles the matrix without linking or running Mach-O (also on Linux).
@@ -9,6 +12,7 @@
 (import cli :as cli)
 (import sh :as sh)
 (import str :as s)
+(import acr_fixture_registry :as reg)
 
 (type StrList (list str))
 (type Tally (vec i64))
@@ -22,19 +26,28 @@
          (fx+ (at counts 1) (if (fx= slot 1) 1 0))
          (fx+ (at counts 2) (if (fx= slot 2) 1 0)))))
 
-;; Numbered fixtures are found in lexical order; auxiliary hunt/benchmark scripts are not part of this matrix.
+;; Numbered fixtures run in lexical order; auxiliary hunt/benchmark scripts are not part of this matrix.
 (def- numbered-p ((file str)) -> bool
   (and (fx> (len file) 8) (eq (at file 0) 116) (eq (at file 3) 95) (s/ends-with file ".aln")
        (let ((n (s/parse-int-strict (sub file 1 3))))
          (and (numberp n) (or (and (fx>= n 1) (fx<= n 59)) (fx= n 61))))))
 
-;; Return fixture names (without .aln), using --only as a literal substring filter.
-(def- collect-fixtures ((files StrList) (needle str) (acc StrList)) -> StrList
+;; Sort only the numbered stems selected for Darwin. Match --only against the file name including .aln.
+(def- collect-fixtures ((stems StrList) (needle str) (acc StrList)) -> StrList
   (cond
-    ((null files) (s/sort-strings acc))
-    ((and (numbered-p (car files)) (or (equal needle "") (s/contains (car files) needle)))
-     (collect-fixtures (cdr files) needle (cons (sub (car files) 0 (fx- (len (car files)) 4)) acc)))
-    (t (collect-fixtures (cdr files) needle acc))))
+    ((null stems) (s/sort-strings acc))
+    ((let ((file (cat (car stems) ".aln"))) (and (numbered-p file) (or (equal needle "") (s/contains file needle))))
+     (collect-fixtures (cdr stems) needle (cons (car stems) acc)))
+    (t (collect-fixtures (cdr stems) needle acc))))
+
+;; Report numbered fixture files in a validated listing that the index does not hold (they would silently never run).
+(def- unregistered-numbered ((files StrList) (idx reg/FixtureIndex) (acc StrList)) -> StrList
+  (cond
+    ((null files) (if (null acc) nil (s/sort-strings acc)))
+    ((and (numbered-p (car files)) (not (has idx (sub (car files) 0 (fx- (len (car files)) 4)))))
+     (unregistered-numbered (cdr files) idx
+       (cons (cat (car files) ": numbered fixture not registered in tests/acr/acr_fixture_registry.aln") acc)))
+    (t (unregistered-numbered (cdr files) idx acc))))
 
 ;; Match the compiler rejection to its actual invariant, not simply a nonzero exit.
 (def- reject-reason ((name str)) -> str
@@ -128,9 +141,11 @@
 ;; Compile one matrix tier to a native Mach-O executable or standalone relocatable object.
 (def- compile-tier ((cfg Config) (name str) (tier str) (path str)) (!fs-ro !exec)
   (timed cfg (get cfg "compile-timeout") nil
-    (append (list (get cfg "cli") "--compiler" (get cfg "compiler") "--target" "aarch64-apple-darwin" "--acr" "--lib-dir" "lib" tier)
+    (append (list (get cfg "cli") "--compiler" (get cfg "compiler") "--target" "aarch64-apple-darwin" "--acr" "--lib-dir" "lib"
+                  "--lib-dir" "tests/acr" tier)
       (append (if (gc64-p name) (list "--gc-size" "65536") nil)
-        (list "--file" (cat "tests/acr/" name ".aln") (if (get cfg "objects-only") "--out-obj" "--bin") path)))))
+        (list "--file" (reg/fixture-src-in (get cfg "fixture-index") name)
+              (if (get cfg "objects-only") "--out-obj" "--bin") path)))))
 
 ;; Require both nonzero compiler status and the diagnostic in t08, and a real output for positives.
 (def- judge-compile ((counts Tally) (cfg Config) (name str) (tag str) (path str) (r any)) -> Tally (!io !fs-ro !exec)
@@ -226,24 +241,30 @@
         (list "run-timeout" 'pos-int nil 240 "Seconds per fixture execution")
         (list "only" 'str nil "" "Restrict to names containing this substring")
         (list "objects-only" 'flag nil nil "Cross-compile Mach-O objects without native execution")
-        (list "list" 'flag nil nil "Print selected fixture source names and exit")
+        (list "list" 'flag nil nil "Print selected fixture source paths and exit")
         (list "strict" 'flag nil nil "Fail when any subcheck was skipped")
         (list "verbose" 'flag "-v" nil "Print fixture output on pass")))
 
 ;; Show selected fixture sources without touching the compiler or host probes.
-(def- show-plan ((names StrList)) -> i64 !io
+(def- show-plan ((idx reg/FixtureIndex) (names StrList)) -> i64 (!io !fs-ro)
   (if (null names) 0
-    (progn (print (car names)) (show-plan (cdr names)))))
+    (progn (print (reg/fixture-src-in idx (car names))) (show-plan idx (cdr names)))))
 
 ;; Resolve the matrix selection and dependencies before creating scratch artifacts.
 (def- drive ((opts Config)) -> i64 (!io !fs !exec !try)
-  (let ((names (collect-fixtures (sys-readdir "tests/acr") (get opts "only") nil)))
+  (let* ((pf (reg/preflight))
+         (idx (at pf 1))
+         (problems (if (null (at pf 0)) (unregistered-numbered (append (at pf 3) (at pf 4)) idx nil) (at pf 0)))
+         (names (if (null problems) (collect-fixtures (at pf 2) (get opts "only") nil) nil)))
     (cond
+      ((not (null problems))
+       (progn (print-err (cat "ERROR: fixture preflight failed:\n  " (string-join problems "\n  "))) 2))
       ((null names) (progn (print-err "ERROR: no fixture sources matched; run from the repository root") 2))
-      ((get opts "list") (show-plan names))
+      ((get opts "list") (show-plan idx names))
       (t
        (let* ((compiler (or (get opts "compiler") (sh/path-join (sh/dirname (get opts "cli")) "alien-compiler")))
-              (cfg (put (put opts "compiler" compiler) "timeout-bin" (find-timeout (get opts "timeout-bin"))))
+              (cfg (put (put (put opts "compiler" compiler) "timeout-bin" (find-timeout (get opts "timeout-bin")))
+                        "fixture-index" idx))
               (problem (preflight cfg)))
          (if (equal problem "") (execute cfg names)
            (progn (print-err (cat "[SKIP] Darwin matrix: " problem)) 2)))))))

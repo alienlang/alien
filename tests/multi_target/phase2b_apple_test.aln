@@ -2333,7 +2333,7 @@
          (obj (cat tmp "/w65.o"))
          (_w (write-file src "(def f (x) x)\n"))
          (bad (exec-argv (append base (list "--file" src "--out-obj" (cat tmp "/acr_untyped.o")))))
-         (good (p2b-build (append base (list "--file" "tests/acr/t_w65_peer_signal.aln" "--out-obj" obj)) obj))
+         (good (p2b-build (append base (list "--file" "tests/acr/net/t_w65_peer_signal.aln" "--out-obj" obj)) obj))
          (s1 (tally3-check st "strict ACR Mach-O rejects missing annotations"
                (and (not (fx= (nth 0 bad) 0)) (has-substr-p (nth 2 bad) "missing type annotation"))))
          (s2 (tally3-check s1 "strict ACR Mach-O builds the Wave 6.5 fixture" good)))

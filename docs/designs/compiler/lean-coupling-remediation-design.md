@@ -539,7 +539,7 @@ outcomes instead of pinning unrelated constants. For these records, ACR means `t
 **DELETE** (2,923 lines). Anchor: `hpack_reachable_witness` at line 2831.
 
 - Target: `lib/acr_quic_cc.aln`.
-- Existing check: `tests/acr/t38_acr_quic_h3.aln`.
+- Existing check: `tests/acr/net/t38_acr_quic_h3.aln`.
 - H3 exchanges plus `t36_acr_h2.aln` cover protocols, not model transitions. Replay duplicate ACK/loss
   against a sent-packet ledger; drive `lib/acr_h2_hpack.aln` through evict/reinsert and compare decoded
   fields, beyond wire parsing.
@@ -552,7 +552,7 @@ outcomes instead of pinning unrelated constants. For these records, ACR means `t
 **DELETE** (915 lines). Anchor: `twiceMajorities` at line 55.
 
 - Target: `lib/acr_raft.aln`.
-- Existing check: `tests/acr/t35_acr_raft_kv.aln`.
+- Existing check: `tests/acr/net/t35_acr_raft_kv.aln`.
 - The one-line `raft-majority` guard is not voter identity. Extend tie and large-tally tests across odd/even
   membership sizes, repeated votes, outsiders and configuration changes. Compare decisions to a distinct-voter
   set and reject a tie-accepting implementation. Reopen only for extraction of full distinct-voter quorum
@@ -564,7 +564,7 @@ outcomes instead of pinning unrelated constants. For these records, ACR means `t
 **DELETE** (3,477 lines). Anchor: `recoverWal_chain` at line 573.
 
 - Target: `lib/acr_raft_store.aln`.
-- Existing check: `tests/acr/t_w11e_raft_wal_membership.aln`.
+- Existing check: `tests/acr/net/t_w11e_raft_wal_membership.aln`.
 - Snapshot, torn tail and membership tests exist. Cut each byte of a joint-configuration record and restart
   with and without a snapshot; compare committed prefix and active voters to a serial replay log.
 - References: `verify-acr`; `docs/acr.md:474`; `docs/designs/compiler/lean-provenance-audit.md:151`;
@@ -805,7 +805,7 @@ known-answer and interoperability gates. Restrict claims to implementation corre
 - Target: `lib/acr_quic_tx.aln`.
 - Production caller: `build-packet` at `lib/acr_quic.aln:1192` calls `qtx/sku-can-initiate`.
 - Production caller: `api-key-update` at `lib/acr_quic.aln:1526` calls `qtx/sku-can-initiate`.
-- Existing check: `tests/acr/t_w11d_quic_gso_qpack_ku.aln`.
+- Existing check: `tests/acr/net/t_w11d_quic_gso_qpack_ku.aln`.
 - The extracted schedule covers initialization and clearing, not reinitiation. Split the phase, first-packet
   and ACK predicate from `sku-can-initiate` (float parse blocker). Keep the live secret and slot checks.
   Prove no advance before acknowledgement. Kill a removed phase comparison. Exclude `ku-can-initiate`:

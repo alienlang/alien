@@ -1,7 +1,9 @@
 #!/usr/bin/env alien-run
 ;;; tools/scripts/check-test-hygiene.aln -- Fast (<1s) repo-wide test & formal-verification wiring audit (v2)
-;;; Enforces: zero orphaned compiler/web/browser/touch (recursive, exact paths)/ml_mobile/mvc/audio_rt/multi_target tests, zero unwired Lean proofs
-;;; recursively across all of bench/verify/** and lib/**, and complete non-duplicate Makefile verify: prerequisites.
+;;; Enforces: zero orphaned compiler/web/browser/touch (recursive, exact paths)/ml_mobile/mvc/audio_rt/multi_target tests,
+;;; ACR registry wiring (every tests/acr/net/ entry a regular .aln in a stage list, every registered stem
+;;; resolvable), zero unwired Lean proofs recursively across all of bench/verify/** and lib/**, and complete
+;;; non-duplicate Makefile verify: prerequisites.
 ;;; Also: tests/multicore suites and their make target, and identical multi-target CI copies.
 
 (import sh :as sh)
@@ -1085,6 +1087,458 @@
           (print-err (cat "[FAIL] tests/multi_target: non-executable & unwired '" f "'"))
           (check-mt-list root (cdr files) runners-txt (fx+ fails 1)))))))
 
+;; S_IFMT bits of root-relative path p without following a final symlink: -1 when absent, -2 on an lstat error.
+(def- acr-fmt ((root str) (p str)) -> i64 (!fs-ro !try)
+  (let ((r (xa-try (lambda () -> (? (list i64)) (sys-lstat (sh/path-join root p))))))
+    (cond
+      ((not (eq (at r 0) 'ok)) -2)
+      ((null (at r 1)) -1)
+      (t (fxand (nth 2 (at r 1)) 61440)))))
+
+;; Symbol name of x in lowercase, or "" when x is not a symbol.
+(def- acr-sym ((x any)) -> str
+  (if (and (symbolp x) (not (null x))) (string-downcase (str x)) ""))
+
+;; The x86-64 suite reads these stage lists; the direct list is only used by preflight.
+(def- acr-stages () -> (list str)
+  (list "x64-core-fixtures" "x64-parity-fixtures" "x64-neg-fixtures" "x64-lib-fixtures" "x64-strict-fixtures"))
+
+;; The registry list groups, each of which must be defined exactly once.
+(def- acr-groups () -> (list str)
+  (append (acr-stages) (list "x64-direct-fixtures")))
+
+;; Items of a literal list body: #(t stems) when every item is a distinct string, else #(nil problem).
+(def- acr-list-items ((xs any) (seen (map str i64)) (acc (list str))) -> (vec any)
+  (cond
+    ((null xs) (vec t (reverse acc)))
+    ((or (not (pairp xs)) (not (stringp (car xs)))) (vec nil "an item is not a string literal"))
+    ;; Mirror the registry's safe-stem-p without executing the registry being audited.
+    ((let ((nm (car xs)))
+       (or (equal nm "") (equal nm ".") (s/contains nm "..") (s/contains nm "/")
+           (s/contains nm "\\") (fx>= (bytes-find-byte nm 0 0) 0)))
+     (vec nil (cat "unsafe ACR fixture stem: " (car xs))))
+    ((has seen (car xs)) (vec nil (cat "duplicate stem " (car xs))))
+    (t (acr-list-items (cdr xs) (put seen (car xs) 1) (cons (car xs) acc)))))
+
+;; Validate one group definition `(def[-] NAME () -> T (list "stem" ...))`: #(t stems) or #(nil problem).
+(def- acr-group-def ((f any)) -> (vec any)
+  (let ((body (if (fx= (length f) 6) (nth 5 f) nil)))
+    (cond
+      ((not (and (fx= (length f) 6) (null (nth 2 f)) (equal (acr-sym (nth 3 f)) "->")))
+       (vec nil "not of the form (def NAME () -> T (list ...))"))
+      ((not (and (pairp body) (equal (acr-sym (car body)) "list"))) (vec nil "body is not a literal (list ...)"))
+      (t (acr-list-items (cdr body) (make-map) nil)))))
+
+;; Walk the module body once, collecting #(group-map problems) where group-map maps each group name to its stems.
+;; Only import, export, type, def and def- forms may appear. A def or def- names its symbol or, for a generic header
+;; (def (NAME a) ...), the header's first symbol; each group name may be defined once, with a bare symbol header.
+(def- acr-scan-module ((forms any) (groups (map str any)) (errs (list str))) -> (vec any)
+  (if (not (pairp forms))
+    (vec groups errs)
+    (let* ((f (car forms))
+           (hd (if (pairp f) (acr-sym (car f)) ""))
+           (defp (and (or (equal hd "def") (equal hd "def-")) (pairp (cdr f))))
+           (hdr (if defp (nth 1 f) nil))
+           (nm (cond ((not defp) "") ((pairp hdr) (acr-sym (car hdr))) (t (acr-sym hdr)))))
+      (cond
+        ((not (member hd (list "import" "export" "type" "def" "def-")))
+         (acr-scan-module (cdr forms) groups
+           (cons (cat "unexpected module form " (if (equal hd "") "(not a symbol-headed list)" hd)) errs)))
+        ((not (member nm (acr-groups))) (acr-scan-module (cdr forms) groups errs))
+        ((has groups nm) (acr-scan-module (cdr forms) groups (cons (cat nm ": defined more than once") errs)))
+        ((pairp hdr)
+         (acr-scan-module (cdr forms) (put groups nm nil) (cons (cat nm ": generic header not allowed") errs)))
+        (t
+         (let ((g (acr-group-def f)))
+           (if (at g 0)
+             (acr-scan-module (cdr forms) (put groups nm (at g 1)) errs)
+             (acr-scan-module (cdr forms) (put groups nm nil) (cons (cat nm ": " (at g 1)) errs)))))))))
+
+;; Index the stems of the groups named in names into m, extending the ordered unique stems acc: #(m acc).
+(def- acr-index ((groups (map str any)) (names (list str)) (m (map str i64)) (acc (list str))) -> (vec any)
+  (if (null names)
+    (vec m acc)
+    (let ((r (acr-index-strs (get-or groups (car names) nil) m acc)))
+      (acr-index groups (cdr names) (at r 0) (at r 1)))))
+
+;; Add the stems of xs that m does not hold yet to m and to acc: #(m acc).
+(def- acr-index-strs ((xs (list str)) (m (map str i64)) (acc (list str))) -> (vec any)
+  (cond
+    ((null xs) (vec m acc))
+    ((has m (car xs)) (acr-index-strs (cdr xs) m acc))
+    (t (acr-index-strs (cdr xs) (put m (car xs) 1) (cons (car xs) acc)))))
+
+;; "<group>: not defined" for each group name that groups does not hold.
+(def- acr-missing ((names (list str)) (groups (map str any)) (acc (list str))) -> (list str)
+  (cond
+    ((null names) acc)
+    ((has groups (car names)) (acr-missing (cdr names) groups acc))
+    (t (acr-missing (cdr names) groups (cons (cat (car names) ": not defined") acc)))))
+
+;; Push onto acc the items of xs that are pairs.
+(def- acr-keep ((xs any) (acc (list any))) -> (list any)
+  (cond
+    ((not (pairp xs)) acc)
+    ((pairp (car xs)) (acr-keep (cdr xs) (cons (car xs) acc)))
+    (t (acr-keep (cdr xs) acc))))
+
+;; Push onto acc the operands of the unquote / unquote-splicing forms that are active in quasiquoted template x,
+;; mirroring xa-qq-eval in src/comp/xa_comp_mac_expand.aln: d counts the quasiquotes nested inside the outermost one (a
+;; nested quasiquote raises it, an unquote at d > 0 lowers it), only depth-0 operands run, a pair's car and cdr are
+;; both templates (so a dotted tail `(a . ,e)` is active), and vector templates (raw vectors from the reader, or
+;; `__xa_vec_lit` forms) walk their elements at the same depth.
+(def- acr-qq-active ((x any) (d i64) (acc (list any))) -> (list any)
+  (cond
+    ((vecp x) (acr-qq-vec x 0 d acc))
+    ((not (pairp x)) acc)
+    (t
+     (let ((hd (acr-sym (car x))))
+       (cond
+         ((and (or (equal hd "unquote") (equal hd "unquote-splicing")) (pairp (cdr x)))
+          (if (fx= d 0) (cons (nth 1 x) acc) (acr-qq-active (nth 1 x) (fx- d 1) acc)))
+         ((and (equal hd "quasiquote") (pairp (cdr x))) (acr-qq-active (nth 1 x) (fx+ d 1) acc))
+         ((equal hd "__xa_vec_lit") (acr-qq-elems (cdr x) d acc))
+         (t (acr-qq-active (cdr x) d (acr-qq-active (car x) d acc))))))))
+
+;; Apply acr-qq-active to each element of an explicit `__xa_vec_lit` element list at depth d (never to the list
+;; itself, so a leading `quasiquote` or `unquote` element is just an element, as in xa-qq-vec-eval).
+(def- acr-qq-elems ((xs any) (d i64) (acc (list any))) -> (list any)
+  (if (not (pairp xs)) acc (acr-qq-elems (cdr xs) d (acr-qq-active (car xs) d acc))))
+
+;; Apply acr-qq-active to elements i.. of vector template v.
+(def- acr-qq-vec ((v any) (i i64) (d i64) (acc (list any))) -> (list any)
+  (if (fx>= i (len v)) acc (acr-qq-vec v (fx+ i 1) d (acr-qq-active (at v i) d acc))))
+
+;; Problems for parity stems that the core list does not hold.
+(def- acr-parity-problems ((parity (list str)) (core (map str i64)) (acc (list str))) -> (list str)
+  (cond
+    ((null parity) acc)
+    ((has core (car parity)) (acr-parity-problems (cdr parity) core acc))
+    (t (acr-parity-problems (cdr parity) core
+         (cons (cat "x64-parity-fixtures: " (car parity) " is not in x64-core-fixtures") acc)))))
+
+;; Parse and strictly validate the registry once: #(problems scheduled-map all-map all-stems). The file must hold
+;; exactly one top-level form, (module acr_fixture_registry ...), defining each group exactly once as a literal list
+;; of distinct strings, with every parity stem in the core list. Scheduled stems are the lists run-acr-tests.aln
+;; iterates; all stems add the parity and directly named sources.
+(def- acr-registry ((root str)) -> (vec any) (!fs-ro !try)
+  (let* ((txt (sh/read-file-or (sh/path-join root "tests/acr/acr_fixture_registry.aln") ""))
+         (pr (try-parse-lisp (mlm-strip-shebang txt)))
+         (forms (if (eq (at pr 0) 'ok) (at pr 1) nil))
+         (mod (if (and (pairp forms) (null (cdr forms)) (pairp (car forms))) (car forms) nil))
+         (ok-mod (and (pairp mod) (equal (acr-sym (car mod)) "module") (pairp (cdr mod))
+                      (equal (acr-sym (nth 1 mod)) "acr_fixture_registry")))
+         (scan (if ok-mod (acr-scan-module (cdr (cdr mod)) (make-map) nil) (vec (make-map) nil)))
+         (groups (at scan 0))
+         (missing (acr-missing (acr-groups) groups nil))
+         (core (acr-index groups (list "x64-core-fixtures") (make-map) nil))
+         (sched (acr-index groups (list "x64-core-fixtures" "x64-neg-fixtures" "x64-lib-fixtures" "x64-strict-fixtures")
+                  (make-map) nil))
+         (all (acr-index groups (acr-groups) (make-map) nil))
+         (probs (cond
+                  ((not ok-mod) (list "not exactly one top-level form (module acr_fixture_registry ...)"))
+                  ((not (null missing)) missing)
+                  (t (acr-parity-problems (get-or groups "x64-parity-fixtures" nil) (at core 0) (at scan 1))))))
+    (vec probs (at sched 0) (at all 0) (at all 1))))
+
+;; Collect the stems of the (cons "stem" "needle") cases inside the hook-negative case defs, skipping quoted data and
+;; quasiquoted data apart from its active unquote operands (direct and wrapper resolver calls belong to the lexical
+;; call index). One walk over the forms.
+(def- acr-hook-stems ((stk (list any)) (in-hook bool) (acc (list str))) -> (list str)
+  (if (null stk)
+    acc
+    (let ((x (car stk)))
+      (if (not (pairp x))
+        (acr-hook-stems (cdr stk) in-hook acc)
+        (let* ((hd (acr-sym (car x)))
+               (hook-def (and (or (equal hd "def") (equal hd "def-")) (pairp (cdr x))
+                              (s/ends-with (acr-sym (nth 1 x)) "hook-negative-cases")))
+               (case-stem (and in-hook (equal hd "cons") (pairp (cdr x)) (stringp (nth 1 x)))))
+          (cond
+            ((equal hd "quote") (acr-hook-stems (cdr stk) in-hook acc))
+            ((equal hd "quasiquote")
+             (acr-hook-stems (if (pairp (cdr x)) (acr-qq-active (nth 1 x) 0 (cdr stk)) (cdr stk)) in-hook acc))
+            (hook-def (acr-hook-stems (cdr stk) in-hook (acr-hook-stems (cdr x) t acc)))
+            (t (acr-hook-stems (acr-keep x (cdr stk)) in-hook (if case-stem (cons (nth 1 x) acc) acc)))))))))
+
+;; Binder name of a let entry or lambda parameter: `sym`, `(sym rhs)`, or typed `((sym type) rhs)` / `(sym type)`.
+(def- acr-binder ((b any)) -> str
+  (cond
+    ((not (pairp b)) (acr-sym b))
+    ((pairp (car b)) (acr-sym (car (car b))))
+    (t (acr-sym (car b)))))
+
+;; Map each parameter name of a def or lambda parameter list to its position (built once per definition).
+(def- acr-param-map ((ps any) (i i64) (m (map str i64))) -> (map str i64)
+  (if (not (pairp ps))
+    m
+    (let ((nm (acr-binder (car ps))))
+      (acr-param-map (cdr ps) (fx+ i 1) (if (equal nm "") m (put m nm i))))))
+
+;; Top-level definitions of a parsed runner as #(name param-map body) (a generic header names its first symbol).
+(def- acr-defs ((forms any) (acc (list any))) -> (list any)
+  (if (not (pairp forms))
+    acc
+    (let* ((f (car forms))
+           (ok (and (pairp f) (member (acr-sym (car f)) (list "def" "def-")) (pairp (cdr f)) (pairp (cdr (cdr f)))))
+           (hdr (if ok (nth 1 f) nil)))
+      (acr-defs (cdr forms)
+        (if ok
+          (cons (vec (acr-sym (if (pairp hdr) (car hdr) hdr)) (acr-param-map (nth 2 f) 0 (make-map)) (cdr (cdr (cdr f))))
+                acc)
+          acc)))))
+
+;; Lexical environment #(const-map param-map): symbol -> constant string, symbol -> enclosing def parameter position.
+;; Bind name in env to the value of rhs as seen in renv: a string literal or a symbol bound to a constant becomes a
+;; constant, a symbol bound to a parameter becomes that parameter, and anything else shadows name out of both maps.
+(def- acr-bind ((env (vec any)) (name str) (rhs any) (renv (vec any))) -> (vec any)
+  (let* ((s (acr-sym rhs))
+         (c (cond ((stringp rhs) rhs) ((has (at renv 0) s) (get (at renv 0) s)) (t nil)))
+         (p (if (and (null c) (has (at renv 1) s)) (get (at renv 1) s) -1))
+         (cs (del (at env 0) name))
+         (ps (del (at env 1) name)))
+    (cond
+      ((equal name "") env)
+      ((not (null c)) (vec (put cs name c) ps))
+      ((fx>= p 0) (vec cs (put ps name p)))
+      (t (vec cs ps)))))
+
+;; Shadow every parameter name of a lambda parameter list out of env.
+(def- acr-shadow ((ps any) (env (vec any))) -> (vec any)
+  (if (not (pairp ps))
+    env
+    (acr-shadow (cdr ps) (let ((nm (acr-binder (car ps)))) (vec (del (at env 0) nm) (del (at env 1) nm))))))
+
+;; Include simple let-bound strings as well as literals in (list ...) arguments.
+(def- acr-str-items ((xs any) (cs (map str str)) (acc (list str))) -> (list str)
+  (if (not (pairp xs)) acc
+    (let ((c (if (stringp (car xs)) (car xs) (get-or cs (acr-sym (car xs)) nil))))
+      (acr-str-items (cdr xs) cs (if (stringp c) (cons c acc) acc)))))
+
+;; Record argument a at key "callee<TAB>i" of def dname: its lexically resolved strings (a literal, a symbol bound to a
+;; constant, or the string items of a literal (list ...)) and, when a resolves to a parameter of the def, the reverse
+;; edge "dname<TAB>position".
+(def- acr-index-arg ((idx (map str any)) (key str) (a any) (dname str) (env (vec any))) -> (map str any)
+  (let* ((s (acr-sym a))
+         (c (cond ((stringp a) a) ((has (at env 0) s) (get (at env 0) s)) (t nil)))
+         (p (if (has (at env 1) s) (get (at env 1) s) -1))
+         (items (if (and (pairp a) (equal (acr-sym (car a)) "list")) (acr-str-items (cdr a) (at env 0) nil) nil)))
+    (if (and (null c) (fx< p 0) (null items))
+      idx
+      (let ((e (get-or idx key (vec nil nil))))
+        (put idx key (vec (append items (if (null c) (at e 0) (cons c (at e 0))))
+                          (if (fx>= p 0) (cons (cat dname "\t" (str p)) (at e 1)) (at e 1))))))))
+
+;; Record every argument of one call to hd, then walk each argument expression.
+(def- acr-index-args ((args any) (hd str) (i i64) (idx (map str any)) (dname str) (env (vec any))) -> (map str any)
+  (if (not (pairp args))
+    idx
+    (acr-index-args (cdr args) hd (fx+ i 1)
+      (acr-index-expr (car args) (acr-index-arg idx (cat hd "\t" (str i)) (car args) dname env) dname env)
+      dname env)))
+
+;; Walk let bindings: each right-hand side in renv (the outer env for let, the running env for let*), returning
+;; #(idx inner-env).
+(def- acr-index-binds ((bs any) (idx (map str any)) (dname str) (env (vec any)) (outer (vec any)) (seq bool))
+  -> (vec any)
+  (if (not (pairp bs))
+    (vec idx env)
+    (let* ((b (car bs))
+           (rhs (if (and (pairp b) (pairp (cdr b))) (nth 1 b) nil))
+           (renv (if seq env outer))
+           (idx2 (acr-index-expr rhs idx dname renv)))
+      (acr-index-binds (cdr bs) idx2 dname (acr-bind env (acr-binder b) rhs renv) outer seq))))
+
+;; Walk a sequence of body expressions in env.
+(def- acr-index-body ((xs any) (idx (map str any)) (dname str) (env (vec any))) -> (map str any)
+  (if (not (pairp xs)) idx (acr-index-body (cdr xs) (acr-index-expr (car xs) idx dname env) dname env)))
+
+;; Walk one expression once with lexical scoping (let, let*, lambda/fn shadowing; quoted data skipped, and of
+;; quasiquoted data only the active unquote operands walked), recording the arguments of every symbol-headed call.
+;; O(size of the expression).
+(def- acr-index-expr ((x any) (idx (map str any)) (dname str) (env (vec any))) -> (map str any)
+  (if (not (pairp x))
+    idx
+    (let ((hd (acr-sym (car x))))
+      (cond
+        ((equal hd "quote") idx)
+        ((equal hd "quasiquote")
+         (if (pairp (cdr x)) (acr-index-body (acr-qq-active (nth 1 x) 0 nil) idx dname env) idx))
+        ((and (or (equal hd "let") (equal hd "let*")) (pairp (cdr x)))
+         (let ((r (acr-index-binds (nth 1 x) idx dname env env (equal hd "let*"))))
+           (acr-index-body (cdr (cdr x)) (at r 0) dname (at r 1))))
+        ((and (or (equal hd "lambda") (equal hd "fn")) (pairp (cdr x)))
+         (acr-index-body (cdr (cdr x)) idx dname (acr-shadow (nth 1 x) env)))
+        ;; Bare stage keys are disjoint from the tab-separated argument keys. This checks calls, not reachability.
+        ((and (equal dname "run-suite") (null (cdr x)) (s/starts-with hd "reg/x64-"))
+         (put idx (sub hd 4 (len hd)) t))
+        ((equal hd "") (acr-index-body x idx dname env))
+        (t (acr-index-args (cdr x) hd 0 idx dname env))))))
+
+;; Build the call-argument index of every def once: "callee<TAB>i" -> #(literal-stems reverse-edges).
+(def- acr-call-index ((defs (list any)) (idx (map str any))) -> (map str any)
+  (if (null defs)
+    idx
+    (let ((d (car defs)))
+      (acr-call-index (cdr defs) (acr-index-body (at d 2) idx (at d 0) (vec (make-map) (at d 1)))))))
+
+;; Put each of xs that all does not register into bad.
+(def- acr-mark-bad ((xs (list str)) (all (map str i64)) (bad (map str i64))) -> (map str i64)
+  (cond
+    ((null xs) bad)
+    ((has all (car xs)) (acr-mark-bad (cdr xs) all bad))
+    (t (acr-mark-bad (cdr xs) all (put bad (car xs) 1)))))
+
+;; Push each reverse edge onto the worklist.
+(def- acr-push ((xs (list str)) (work (list str))) -> (list str)
+  (if (null xs) work (acr-push (cdr xs) (cons (car xs) work))))
+
+;; Propagate sink positions backwards along the reverse call edges with a worklist that visits each key once, and
+;; mark the literal stems reaching a sink that the registry does not hold. O(keys + edges + literal occurrences).
+;; Returns #(bad reached), reached counting the literal occurrences that reach a sink.
+(def- acr-sink-flow ((work (list str)) (seen (map str i64)) (idx (map str any)) (all (map str i64))
+                     (bad (map str i64)) (n i64)) -> (vec any)
+  (cond
+    ((null work) (vec bad n))
+    ((has seen (car work)) (acr-sink-flow (cdr work) seen idx all bad n))
+    (t
+     (let ((e (get-or idx (car work) (vec nil nil))))
+       (acr-sink-flow (acr-push (at e 1) (cdr work)) (put seen (car work) 1) idx all
+         (acr-mark-bad (at e 0) all bad) (fx+ n (length (at e 0))))))))
+
+;; Push form elements separately so a symbol in argument position is not mistaken for a quote head.
+(def- acr-push-form ((xs any) (stk (list any))) -> (list any)
+  (cond
+    ((pairp xs) (acr-push-form (cdr xs) (cons (car xs) stk)))
+    ((null xs) stk)
+    (t (cons xs stk))))
+
+;; Also flag strings naming unregistered t*.aln files on disk outside quote and inert quasiquote data.
+(def- acr-bad-strs ((stk (list any)) (disk (map str i64)) (all (map str i64)) (bad (map str i64))) -> (map str i64)
+  (cond
+    ((null stk) bad)
+    ((stringp (car stk))
+     (acr-bad-strs (cdr stk) disk all
+       (if (and (has disk (car stk)) (not (has all (car stk)))) (put bad (car stk) 1) bad)))
+    ((pairp (car stk))
+     (let* ((x (car stk)) (hd (acr-sym (car x)))
+            (next (cond ((equal hd "quote") (cdr stk))
+                        ((and (equal hd "quasiquote") (pairp (cdr x))) (acr-qq-active (nth 1 x) 0 (cdr stk)))
+                        (t (acr-push-form x (cdr stk))))))
+       (acr-bad-strs next disk all bad)))
+    (t (acr-bad-strs (cdr stk) disk all bad))))
+
+;; Fixture stems (t*.aln files) of the validated tests/acr/ and tests/acr/net/ listings, indexed.
+(def- acr-disk-stems ((names (list str)) (m (map str i64))) -> (map str i64)
+  (cond
+    ((null names) m)
+    ((and (s/starts-with (car names) "t") (s/ends-with (car names) ".aln"))
+     (acr-disk-stems (cdr names) (put m (sub (car names) 0 (fx- (len (car names)) 4)) 1)))
+    (t (acr-disk-stems (cdr names) m))))
+
+;; Argument positions that receive a fixture stem: the resolvers, and the AArch64 runner's step-table constructors
+;; (lib-steps takes a literal list of stems).
+(def- acr-sinks () -> (list str)
+  (list "fixture-src\t1" "reg/fixture-src-in\t1" "bin-step\t0" "lib-step\t0" "lib-steps\t3" "nobinfmt-step\t0"))
+
+;; Audit literal and simple let-bound strings, (list ...) items and forwarded parameters at known argument positions,
+;; hook cases and disk-named strings. This does not evaluate computed stems, arbitrary tuples or control flow.
+(def- check-acr-runner ((root str) (rel str) (runner-p bool) (all (map str i64)) (disk (map str i64)) (fails i64))
+  -> i64 (!io !fs-ro !try)
+  (let* ((pr (try-parse-lisp (mlm-strip-shebang (sh/read-file-or (sh/path-join root rel) ""))))
+         (forms (if (eq (at pr 0) 'ok) (at pr 1) nil))
+         (idx (acr-call-index (acr-defs forms nil) (make-map)))
+         (missing (if (equal rel "tests/acr/run-acr-tests.aln") (acr-missing (acr-stages) idx nil) nil))
+         (flow (acr-sink-flow (acr-sinks) (make-map) idx all (make-map) 0))
+         (hooks (acr-hook-stems forms nil nil))
+         (bad (acr-bad-strs forms disk all (acr-mark-bad hooks all (at flow 0)))))
+    (cond
+      ((not (eq (at pr 0) 'ok)) (print-err (cat "[FAIL] " rel ": cannot parse")) (fx+ fails 1))
+      ((and (not runner-p) (null hooks))
+       (print-err (cat "[FAIL] " rel ": missing or empty hook-negative cases")) (fx+ fails 1))
+      ((not (null missing))
+       (print-err (cat "[FAIL] " rel ": missing registry calls in run-suite: " (string-join missing "; "))) (fx+ fails 1))
+      ((and runner-p (fx= (at flow 1) 0))
+       (print-err (cat "[FAIL] " rel ": names no fixture through fixture-src")) (fx+ fails 1))
+      ((fx> (map-len bad) 0)
+       (print-err (cat "[FAIL] " rel ": names unregistered fixture(s): " (string-join (map-keys bad) " ")))
+       (fx+ fails 1))
+      (t fails))))
+
+;; Fail each .aln entry of tests/acr/ that is not a regular, non-symlink file (the runners' preflight policy).
+(def- check-acr-top-entries ((root str) (names (list str)) (fails i64)) -> i64 (!io !fs-ro !try)
+  (cond
+    ((null names) fails)
+    ((and (s/ends-with (car names) ".aln") (not (fx= (acr-fmt root (cat "tests/acr/" (car names))) 32768)))
+     (print-err (cat "[FAIL] tests/acr: '" (car names) "' not a regular non-symlink file"))
+     (check-acr-top-entries root (cdr names) (fx+ fails 1)))
+    (t (check-acr-top-entries root (cdr names) fails))))
+
+;; Check each tests/acr/net/ entry: a regular, non-symlink .aln file, absent from tests/acr/, in a scheduled list.
+(def- check-acr-net-entries ((root str) (names (list str)) (sched (map str i64)) (fails i64)) -> i64 (!io !fs-ro !try)
+  (if (null names)
+    fails
+    (let* ((nm (car names))
+           (stem (if (s/ends-with nm ".aln") (sub nm 0 (fx- (len nm) 4)) nm))
+           (why (cond
+                  ((or (equal nm ".") (equal nm "..")) "")
+                  ((not (s/ends-with nm ".aln")) "not an .aln fixture")
+                  ((not (fx= (acr-fmt root (cat "tests/acr/" nm)) -1)) "also present directly in tests/acr/")
+                  ((not (fx= (acr-fmt root (cat "tests/acr/net/" nm)) 32768)) "not a regular non-symlink file")
+                  ((not (has sched stem)) "unwired (in no scheduled list of tests/acr/acr_fixture_registry.aln)")
+                  (t ""))))
+      (if (equal why "")
+        (check-acr-net-entries root (cdr names) sched fails)
+        (progn
+          (print-err (cat "[FAIL] tests/acr/net: '" nm "' " why))
+          (check-acr-net-entries root (cdr names) sched (fx+ fails 1)))))))
+
+;; Check each registered stem resolves to exactly one regular, non-symlink file in tests/acr/ or tests/acr/net/.
+(def- check-acr-registered ((root str) (stems (list str)) (fails i64)) -> i64 (!io !fs-ro !try)
+  (if (null stems)
+    fails
+    (let* ((kt (acr-fmt root (cat "tests/acr/" (car stems) ".aln")))
+           (kn (acr-fmt root (cat "tests/acr/net/" (car stems) ".aln")))
+           (ok (or (and (fx= kt 32768) (fx= kn -1)) (and (fx= kt -1) (fx= kn 32768)))))
+      (if ok
+        (check-acr-registered root (cdr stems) fails)
+        (progn
+          (print-err (cat "[FAIL] tests/acr registry: '" (car stems) "' does not resolve to exactly one regular file"
+                          " in tests/acr/ or tests/acr/net/"))
+          (check-acr-registered root (cdr stems) (fx+ fails 1)))))))
+
+;; Audit ACR fixture wiring both ways in O(R + F + A) on a clean run (plus O(B log B) to sort B reported violations
+;; on failure): real fixture root directories with readable listings, every tests/acr/net/ entry valid and scheduled
+;; (F entries), every tests/acr/ .aln entry regular, a strictly valid registry (R items, one parse and walk), every
+;; registered stem resolvable, and the static Linux runner and shared hook checks above. A is
+;; their parsed AST size: per file one parse, three linear walks and one worklist whose keys, reverse edges and literal
+;; occurrences are each bounded by A. Returns fails plus violations.
+(def- check-acr-fixtures ((root str) (fails i64)) -> i64 (!io !fs-ro !try)
+  (let ((top (sys-readdir-result (sh/path-join root "tests/acr")))
+        (net (sys-readdir-result (sh/path-join root "tests/acr/net")))
+        (reg (acr-registry root)))
+    (cond
+      ((not (fx= (acr-fmt root "tests/acr") 16384))
+       (print-err "[FAIL] tests/acr: missing or not a real (non-symlink) directory")
+       (fx+ fails 1))
+      ((not (fx= (acr-fmt root "tests/acr/net") 16384))
+       (print-err "[FAIL] tests/acr/net: missing or not a real (non-symlink) directory")
+       (fx+ fails 1))
+      ((or (numberp top) (numberp net))
+       (print-err (cat "[FAIL] tests/acr: cannot list " (if (numberp top) "tests/acr" "tests/acr/net") " (errno "
+                       (str (- 0 (if (numberp top) top net))) ")"))
+       (fx+ fails 1))
+      ((not (null (at reg 0)))
+       (print-err (cat "[FAIL] tests/acr/acr_fixture_registry.aln: " (string-join (at reg 0) "; ")))
+       (fx+ fails 1))
+      (t
+       (let ((disk (acr-disk-stems net (acr-disk-stems top (make-map)))))
+         (check-acr-runner root "tests/acr/acr_runner_helpers.aln" nil (at reg 2) disk
+           (check-acr-runner root "tests/acr/run-acr-a64-tests.aln" t (at reg 2) disk
+             (check-acr-runner root "tests/acr/run-acr-tests.aln" t (at reg 2) disk
+               (check-acr-registered root (at reg 3)
+                 (check-acr-top-entries root top (check-acr-net-entries root net (at reg 1) fails)))))))))))
+
 ;; Join backslash-continued Makefile prerequisite lines starting at `ln`, stripping comments and normalizing tabs.
 (def- join-mk-cont ((ln str) (rest (list str))) -> str
   (let ((tln (s/trim (clean-mk-line ln))))
@@ -1587,7 +2041,8 @@
              (f5b (check-wired-list "tests/media" (dir-either (sh/path-join root "tests/media") "test_" ".aln" "_test.aln") media-r f5a))
              (f5m (fx+ f5b (check-mlm-manifest root)))
              (f6 (check-mt-list root (dir-matching (sh/path-join root "tests/multi_target") "_test.aln") mt-r f5m))
-             (f7 (check-all-lean-wiring root mk-code f6))
+             (f6a (check-acr-fixtures root f6))
+             (f7 (check-all-lean-wiring root mk-code f6a))
              (f8 (fx+ f7 (fx+ (check-verify-prereqs (s/split-lines mk))
                               (fx+ (check-audio-rt-recipe (s/split-lines mk))
                                    (check-ml-mobile-recipe (s/split-lines mk))))))

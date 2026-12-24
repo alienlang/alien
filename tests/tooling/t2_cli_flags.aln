@@ -4,6 +4,7 @@
 
 (import str :as s)
 (import sh :as sh)
+(import fs_safe :as fs)
 
 ;; Return a non-empty environment variable value or fallback when unset or empty.
 (def env-nonempty (name fallback) !exec
@@ -2480,17 +2481,166 @@
               (fx= (at r5 0) 0))
          "sync-doc-links validates embedded ![alt](src) images inside link labels, percent-encoded targets, and O(N) unclosed-paren scaling" fail)))
 
+;; Scratch paths come from mktemp and fixed relative names. Refuse traversal and links at any depth.
+(def- hyg-safe-p ((p str)) -> bool (!fs-ro !try)
+  (and (s/starts-with p "/") (not (s/contains (cat p "/") "/../")) (not (fs/symlink-ancestor-p p nil))))
+
+;; Never substitute empty text for an unreadable or nonregular probe input.
+(def- hyg-read ((p str)) -> str (!fs-ro !try)
+  (let ((text (if (hyg-safe-p p) (sh/read-file-or p nil) nil)))
+    (if (and (stringp text) (fx> (len text) 0)) text (error (cat "unsafe or empty hygiene input: " p)))))
+
+;; Replace rather than truncate, including on restore. Reject a changed or redirected destination.
+(def- hyg-replace ((p str) (expected str) (body str)) -> bool (!fs !try)
+  (if (and (equal (hyg-read p) expected) (sh/write-atomic p body 384)) t (error (cat "cannot edit " p))))
+
+;; Check all edit targets together before the first probe, not just the next file to be edited.
+(def- hyg-inputs-ok ((root str)) -> bool (!fs-ro !try)
+  (let* ((_a (hyg-read (sh/path-join root "tests/acr/run-acr-a64-tests.aln")))
+         (_h (hyg-read (sh/path-join root "tests/acr/acr_runner_helpers.aln")))
+         (_m (hyg-read (sh/path-join root "Makefile")))
+         (_t (hyg-read (sh/path-join root "tools/xa_run_tests.aln"))))
+    (and (hyg-safe-p (sh/path-join root "tests/acr/net")) (sh/dir-p (sh/path-join root "tests/acr/net")))))
+
+;; Copy only real files and directories into a fresh private tree. Never reproduce links (even hard links).
+(def- hyg-copy ((root str) (repo str) (names (list str)) (mode sym)) -> bool (!fs !try)
+  (if (null names) t
+    (let* ((src (sh/path-join root (car names))) (dst (sh/path-join repo (car names)))
+           (st (if (hyg-safe-p src) (sys-lstat src) nil))
+           (kind (if st (fxand (nth 2 st) 61440) 0)))
+      (and (hyg-safe-p dst) (null (sys-lstat dst)) (sh/mkdir-p (sh/dirname dst))
+           (cond
+             ((and (not (eq mode 'files)) (fx= kind 16384))
+              (let ((children (sys-readdir-result src)))
+                (and (not (numberp children)) (sys-mkdir dst) (hyg-copy src dst children 'entries))))
+             ((and (not (eq mode 'dirs)) (fx= kind 32768))
+              (let ((body (sh/read-file-or src nil)))
+                (and (stringp body) (= (len body) (car st)) (bytes-write-file body dst (fxand (nth 2 st) 448)))))
+             (t nil))
+           (hyg-copy root repo (cdr names) mode)))))
+
+;; Only the listed files and five input trees are needed by the wiring audit. Never reuse a partial seed.
+(def- hyg-seed-tree ((root str) (repo str)) -> bool (!fs !try)
+  (let ((files (list "Makefile" "tools/xa_run_tests.aln" "bench/verify/run_verify.aln" "tests/crypto/run_verify_crypto.aln"
+                     ".github/workflows/multi-target.yml" "tools/ci/multi-target.yml"
+                     "tests/web/run_web_tests.aln" "tests/browser/run_browser_tests.aln" "tests/mvc/run_mvc_tests.aln"
+                     "tests/audio_rt/run_audio_rt_tests.aln" "tests/media/run_media_tests.aln"
+                     "tests/multi_target/compiler_concat_test.aln" "tests/multi_target/phase2b_apple_test.aln"
+                     "tests/multi_target/embedded_perf_lib_test.aln" "tests/run_os_formal_test.aln"
+                     "tests/os/run_os_capstone_verify_test.aln" "tests/os/net/run_os_net_freestanding_test.aln"
+                     "tests/os/net/run_os_net_wl_access_test.aln" "tests/os/net/run_os_net_wl_v4_access_test.aln"
+                     "tests/os/net/run_os_net_wl_v4_composition_test.aln" "tests/os/boot/run_os_boot_sm_test.aln"
+                     "tests/os/boot/run_os_boot_m5_sm_test.aln" "tests/run_os_extract_lean_test.aln"
+                     "tests/os/run_os_unified_extract_test.aln" "tests/surface/run_surface_tests.aln")))
+    (and (hyg-safe-p repo) (null (sys-lstat repo)) (hyg-inputs-ok root) (sys-mkdir repo)
+         (hyg-copy root repo files 'files)
+         (hyg-copy root repo (list "tests/touch" "tests/ml_mobile" "lib/ml_mobile" "tests/acr" "tests/multicore") 'dirs)
+         (sh/mkdir-p (sh/path-join repo "tests/compiler")) (sh/mkdir-p (sh/path-join repo "bench/verify/db"))
+         (hyg-inputs-ok repo))))
+
+;; One fault boundary for seeding and running each group. A failed seed never invokes the probe.
+(def- hyg-group ((alien-run str) (tdir str) (name str) (env-base (list (pair str str))) (fail i64)) -> i64 (!io !fs !exec !try)
+  (let* ((repo (sh/path-join tdir name)) (root (sh/cwd))
+         (cmd (list alien-run "--lib-dir" (sh/path-join root "lib") (sh/path-join root "tools/scripts/check-test-hygiene.aln")))
+         (r (xa-try (lambda ()
+                      (cond
+                        ((not (and (stringp root) (hyg-seed-tree root repo))) (error "unsafe or incomplete seed"))
+                        ((equal name "hyg_cmt") (run-hygiene-comment-strip-checks repo cmd env-base fail))
+                        ((equal name "hyg_acr") (run-hygiene-acr-vec-checks repo cmd env-base fail))
+                        ((equal name "hyg_acr_tbl") (run-hygiene-acr-table-checks repo cmd env-base fail))
+                        (t (error "unknown hygiene probe")))))))
+    (if (eq (at r 0) 'ok) (at r 1) (chk nil (cat name ": " (str (at r 1))) fail))))
+
+;; Check one mutation and restore the independent scratch copy only if it still holds our edit.
+(def- hyg-acr-edit (repo cmd env-base rel old new) -> (vec any) (!io !fs !exec !try)
+  (let* ((path (sh/path-join repo rel)) (orig (hyg-read path))
+         (edited (if (s/contains orig old) (s/replace-all orig old new) (error (cat "missing anchor: " old))))
+         (_w (hyg-replace path orig edited)) (r (sh/exec-in-dir repo env-base cmd ""))
+         (_restore (hyg-replace path edited orig)))
+    r))
+
+;; Bind a template in the AArch64 runner's cfg-regression let*.
+(def- hyg-acr-probe (repo cmd env-base tmpl) -> (vec any) (!io !fs !exec !try)
+  (let ((anchor "(let* ((sh-pair (or (parse-shard-spec (get opts \"shard\")) (cons 0 1))))"))
+    (hyg-acr-edit repo cmd env-base "tests/acr/run-acr-a64-tests.aln" anchor
+      (cat "(let* ((probe (len `" tmpl ")) (sh-pair (or (parse-shard-spec (get opts \"shard\")) (cons 0 1))))"))))
+
+;; Verify check-test-hygiene follows the compiler's explicit vector quasiquote templates (`__xa_vec_lit` elements are
+;; walked one by one): an unquoted fixture lookup after a leading quasiquote or unquote element is active and its
+;; unregistered stem fails the gate, while an unquote element followed by a plain lookup form is inert data.
+(def- run-hygiene-acr-vec-checks (repo cmd env-base fail) -> i64 (!io !fs !exec !try)
+  (let* ((lookup "(fixture-src (mk-tally 0 1 idx) \"t_w11a_cfg_http_tls_r4_missing\")")
+         (r-qq (hyg-acr-probe repo cmd env-base (cat "(__xa_vec_lit quasiquote ," lookup ")")))
+         (r-uq (hyg-acr-probe repo cmd env-base (cat "(__xa_vec_lit unquote a ," lookup ")")))
+         (r-inert (hyg-acr-probe repo cmd env-base (cat "(__xa_vec_lit unquote " lookup ")")))
+         (r-clean (sh/exec-in-dir repo env-base cmd "")))
+    (chk (and
+              (fx= (at r-qq 0) 1) (s/contains (at r-qq 2) "t_w11a_cfg_http_tls_r4_missing")
+              (fx= (at r-uq 0) 1) (s/contains (at r-uq 2) "t_w11a_cfg_http_tls_r4_missing")
+              (fx= (at r-inert 0) 0)
+              (fx= (at r-clean 0) 0))
+         "check-test-hygiene walks explicit __xa_vec_lit quasiquote elements (2 active lookups fail, inert data passes)"
+         fail)))
+
+;; Check literal AArch64 step rows and shared hook cases: each unregistered stem fails and is named.
+(def- run-hygiene-acr-table-checks (repo cmd env-base fail) -> i64 (!io !fs !exec !try)
+  (let* ((a64 "tests/acr/run-acr-a64-tests.aln")
+         (list-r (hyg-acr-edit repo cmd env-base a64 "\"t12_links_supervisor\" \"t13_tcp_epoll_reactor\""
+                   "\"t12_links_supervisor\" \"t13_tcp_epoll_reactor\" \"t_zz_list_missing\""))
+         (row-r (hyg-acr-edit repo cmd env-base a64 "(lib-step \"t42_acr_sessions\"" "(lib-step \"t_zz_row_missing\""))
+         (nb-r (hyg-acr-edit repo cmd env-base a64 "(nobinfmt-step \"t_r28_acr_idle_reclaim\"" "(nobinfmt-step \"t_zz_nb_missing\""))
+         (hook-r (hyg-acr-edit repo cmd env-base "tests/acr/acr_runner_helpers.aln"
+                   "(cons \"t08_reject_hook_nocap\"" "(cons \"t_zz_hook_missing\""))
+         ;; The seed contains tests/run_os_formal_test.aln. This escape would resolve to a real file.
+         (reg "tests/acr/acr_fixture_registry.aln") (anchor "\"t08_reject_jit\"")
+         (escape (cat anchor " \"../run_os_formal_test\""))
+         (diag "unsafe ACR fixture stem: ../run_os_formal_test")
+         (plan (list (car cmd) "--lib-dir" (nth 2 cmd) "tests/acr/run-acr-darwin-tests.aln" "--list"))
+         (bad-list (hyg-acr-edit repo cmd env-base reg anchor escape))
+         (bad-plan (hyg-acr-edit repo plan env-base reg anchor escape))
+         (good-plan (sh/exec-in-dir repo env-base plan ""))
+         (checked (chk (and (fx= (at bad-list 0) 1) (s/contains (at bad-list 2) diag)
+                            (fx= (at bad-plan 0) 2) (s/contains (at bad-plan 2) diag) (fx= (at good-plan 0) 0))
+                       "ACR hygiene and runner preflight reject traversal to an existing fixture outside both roots" fail))
+         (r-clean (sh/exec-in-dir repo env-base cmd "")))
+    (chk (and (fx= (at list-r 0) 1) (s/contains (at list-r 2) "t_zz_list_missing")
+              (fx= (at row-r 0) 1) (s/contains (at row-r 2) "t_zz_row_missing")
+              (fx= (at nb-r 0) 1) (s/contains (at nb-r 2) "t_zz_nb_missing")
+              (fx= (at hook-r 0) 1) (s/contains (at hook-r 2) "t_zz_hook_missing")
+              (fx= (at r-clean 0) 0))
+         "check-test-hygiene rejects unregistered ACR stems in AArch64 step tables and shared hook cases"
+         checked)))
+
+;; Backdate the disposable victim: even a transient rewrite followed by restoring identical bytes changes its mtime.
+(def- hyg-refuses-link ((root str) (link str) (victim str) (leaf str)) -> bool (!fs !exec !try !io)
+  (let* ((src (sh/path-join link leaf)) (dst (sh/path-join victim leaf)) (orig (hyg-read src))
+         (out (cat victim ".seed")))
+    (and (hyg-safe-p victim) (null (sys-lstat victim)) (sys-rename link victim)
+         (fx= (at (sh/exec-cmd (list "touch" "-t" "200001010000" dst) "") 0) 0)
+         (fx= (at (sh/exec-cmd (list "ln" "-s" victim link) "") 0) 0)
+         (let* ((before (sys-lstat dst))
+                (seed (xa-try (lambda () (hyg-seed-tree root out))))
+                (edit (xa-try (lambda () (hyg-replace src orig "probe")))))
+           (and (or (not (eq (at seed 0) 'ok)) (not (at seed 1))) (null (sys-lstat out))
+                (not (eq (at edit 0) 'ok)) (sh/symlink-p link) (equal before (sys-lstat dst)) (equal orig (hyg-read dst))
+                (sys-unlink link) (sys-rename victim link))))))
+
+;; Both ends of every link are inside this disposable test directory, never in the developer checkout.
+(def- run-hygiene-safety-checks ((tdir str) (fail i64)) -> i64 (!io !fs !exec !try)
+  (let* ((root (sh/path-join tdir "hyg_source")) (acr (sh/path-join root "tests/acr"))
+         (r (xa-try (lambda ()
+                      (and (hyg-seed-tree (or (sh/cwd) (error "missing cwd")) root)
+                           (hyg-refuses-link root (sh/path-join acr "run-acr-a64-tests.aln") (cat root ".file") "")
+                           (hyg-refuses-link root acr (cat root ".dir") "acr_runner_helpers.aln"))))))
+    (chk (and (eq (at r 0) 'ok) (at r 1)) "hygiene seed and edits reject symlink files and parents without writes" fail)))
+
+;; Ghosts must be new files in the private seed, not redirected or pre-existing entries.
+(def- hyg-create ((path str) (body str)) -> bool (!fs !try)
+  (if (and (hyg-safe-p path) (null (sys-lstat path)) (sh/write-atomic path body 384)) t (error (cat "cannot create " path))))
+
 ;; Verify check-test-hygiene ignores commented-out test files and commented-out Lean proofs.
-(def- run-hygiene-comment-strip-checks ((alien-run str) (tdir str) (env-base (list (pair str str))) (fail i64)) -> i64 (!io !fs !exec !try)
-  (let* ((repo (sh/path-join tdir "hyg_cmt"))
-         (root (sh/cwd))
-         (script (sh/path-join root "tools/scripts/check-test-hygiene.aln"))
-         (lib-dir (sh/path-join root "lib"))
-         (_cp (sh/exec-cmd
-                (list "/bin/sh" "-c"
-                      "set -e; r=\"$1\"; d=\"$2\"; mkdir -p \"$d/tools\" \"$d/tests/compiler\" \"$d/tests/web\" \"$d/tests/browser\" \"$d/tests/touch\" \"$d/tests/mvc\" \"$d/tests/audio_rt\" \"$d/tests/media\" \"$d/tests/multi_target\" \"$d/tests/crypto\" \"$d/bench/verify/db\" \"$d/lib\"; cp \"$r/Makefile\" \"$d/Makefile\"; cp \"$r/tools/xa_run_tests.aln\" \"$d/tools/\"; cp \"$r/bench/verify/run_verify.aln\" \"$d/bench/verify/\"; cp \"$r/tests/crypto/run_verify_crypto.aln\" \"$d/tests/crypto/\"; cp \"$r/tests/web/run_web_tests.aln\" \"$d/tests/web/\"; cp \"$r/tests/browser/run_browser_tests.aln\" \"$d/tests/browser/\"; cp -R \"$r/tests/touch/.\" \"$d/tests/touch/\"; cp \"$r/tests/mvc/run_mvc_tests.aln\" \"$d/tests/mvc/\"; cp \"$r/tests/audio_rt/run_audio_rt_tests.aln\" \"$d/tests/audio_rt/\"; cp \"$r/tests/media/run_media_tests.aln\" \"$d/tests/media/\"; cp \"$r/tests/multi_target/compiler_concat_test.aln\" \"$r/tests/multi_target/phase2b_apple_test.aln\" \"$r/tests/multi_target/embedded_perf_lib_test.aln\" \"$d/tests/multi_target/\"; for f in tests/run_os_formal_test.aln tests/os/run_os_capstone_verify_test.aln tests/os/net/run_os_net_freestanding_test.aln tests/os/net/run_os_net_wl_access_test.aln tests/os/net/run_os_net_wl_v4_access_test.aln tests/os/net/run_os_net_wl_v4_composition_test.aln tests/os/boot/run_os_boot_sm_test.aln tests/os/boot/run_os_boot_m5_sm_test.aln tests/run_os_extract_lean_test.aln tests/os/run_os_unified_extract_test.aln tests/surface/run_surface_tests.aln; do mkdir -p \"$d/${f%/*}\"; cp \"$r/$f\" \"$d/$f\"; done; cp -a \"$r/tests/ml_mobile\" \"$d/tests/\"; cp -a \"$r/lib/ml_mobile\" \"$d/lib/\""
-                      "_" root repo) ""))
-         (ghost-t (sh/path-join repo "tests/compiler/ghost_commented_test.aln"))
+(def- run-hygiene-comment-strip-checks (repo cmd env-base fail) -> i64 (!io !fs !exec !try)
+  (let* ((ghost-t (sh/path-join repo "tests/compiler/ghost_commented_test.aln"))
          (ghost-l (sh/path-join repo "bench/verify/db/GhostCommented.lean"))
          (ghost-c (sh/path-join repo "bench/verify/db/GhostCont.lean"))
          (ghost-c3 (sh/path-join repo "bench/verify/db/GhostCont3.lean"))
@@ -2502,21 +2652,23 @@
          (pos-evn (sh/path-join repo "bench/verify/db/PosEvenSlash.lean"))
          (pos-vc (sh/path-join repo "bench/verify/db/PosVarCont.lean"))
          (pos-rc (sh/path-join repo "bench/verify/db/PosRcpCont.lean"))
-         (_wt (write-file ghost-t "(def main () 0)\n"))
-         (_wl (write-file ghost-l "theorem ghost : True := trivial\n"))
-         (_wc (write-file ghost-c "theorem ghost_c : True := trivial\n"))
-         (_wc3 (write-file ghost-c3 "theorem ghost_c3 : True := trivial\n"))
-         (_wa (write-file ghost-a "theorem ghost_a : True := trivial\n"))
-         (_wq (write-file ghost-q "theorem ghost_q : True := trivial\n"))
-         (_wtc (write-file ghost-tc "theorem ghost_tc : True := trivial\n"))
-         (_pe (write-file pos-esc "theorem pos_e : True := trivial\n"))
-         (_pr (write-file pos-rcp "theorem pos_r : True := trivial\n"))
-         (_pv (write-file pos-evn "theorem pos_v : True := trivial\n"))
-         (_pvc (write-file pos-vc "theorem pos_vc : True := trivial\n"))
-         (_prc (write-file pos-rc "theorem pos_rc : True := trivial\n"))
-         (_at (append-file (sh/path-join repo "tools/xa_run_tests.aln") "\n;; ghost_commented_test.aln commented out\n"))
-         (_am (append-file (sh/path-join repo "Makefile")
-                (cat "\n# bench/verify/db/GhostCommented.lean commented out\n"
+         (tool (sh/path-join repo "tools/xa_run_tests.aln")) (mk (sh/path-join repo "Makefile"))
+         (orig (hyg-read tool)) (makefile (hyg-read mk))
+         (_wt (hyg-create ghost-t "(def main () 0)\n"))
+         (_wl (hyg-create ghost-l "theorem ghost : True := trivial\n"))
+         (_wc (hyg-create ghost-c "theorem ghost_c : True := trivial\n"))
+         (_wc3 (hyg-create ghost-c3 "theorem ghost_c3 : True := trivial\n"))
+         (_wa (hyg-create ghost-a "theorem ghost_a : True := trivial\n"))
+         (_wq (hyg-create ghost-q "theorem ghost_q : True := trivial\n"))
+         (_wtc (hyg-create ghost-tc "theorem ghost_tc : True := trivial\n"))
+         (_pe (hyg-create pos-esc "theorem pos_e : True := trivial\n"))
+         (_pr (hyg-create pos-rcp "theorem pos_r : True := trivial\n"))
+         (_pv (hyg-create pos-evn "theorem pos_v : True := trivial\n"))
+         (_pvc (hyg-create pos-vc "theorem pos_vc : True := trivial\n"))
+         (_prc (hyg-create pos-rc "theorem pos_rc : True := trivial\n"))
+         (_at (hyg-replace tool orig (cat orig "\n;; ghost_commented_test.aln commented out\n")))
+         (_am (hyg-replace mk makefile
+                (cat makefile "\n# bench/verify/db/GhostCommented.lean commented out\n"
                      "# LEANS := a.lean \\\nbench/verify/db/GhostCont.lean\n"
                      "# a \\\nb \\\nbench/verify/db/GhostCont3.lean\n"
                      "V = a.lean \\\nbench/verify/db/PosVarCont.lean\n"
@@ -2528,7 +2680,7 @@
                      "\t# bench/verify/db/GhostTabCmt.lean\n"
                      "# trailing even slashes \\\\\n"
                      "EVN := bench/verify/db/PosEvenSlash.lean\n")))
-         (r-bad (sh/exec-in-dir repo env-base (list alien-run "--lib-dir" lib-dir script) ""))
+         (r-bad (sh/exec-in-dir repo env-base cmd ""))
          (ebad (at r-bad 2))
          (_u1 (sys-unlink ghost-t))
          (_u2 (sys-unlink ghost-l))
@@ -2537,9 +2689,8 @@
          (_u4 (sys-unlink ghost-a))
          (_u5 (sys-unlink ghost-q))
          (_u6 (sys-unlink ghost-tc))
-         (r-ok (sh/exec-in-dir repo env-base (list alien-run "--lib-dir" lib-dir script) "")))
-    (chk (and (fx= (at _cp 0) 0)
-              (fx= (at r-bad 0) 1)
+         (r-ok (sh/exec-in-dir repo env-base cmd "")))
+    (chk (and (fx= (at r-bad 0) 1)
               (s/contains ebad "ghost_commented_test.aln")
               (s/contains ebad "GhostCommented.lean")
               (s/contains ebad "GhostCont.lean")
@@ -2796,7 +2947,10 @@
              (f47 (run-tools-depth-and-conflicts-group alien-fmt alien-render alien-opt alien-lean alien-verify air-eval alien-run io-aln tdir env-base f46))
              (f48 (run-tools-symlink-and-mode-hardening-group alien-mvc alien-run tdir env-base f47))
              (f49 (run-sync-doc-nested-badge-checks alien-run tdir env-base f48))
-             (f50 (run-hygiene-comment-strip-checks alien-run tdir env-base f49))
+             (f50s (run-hygiene-safety-checks tdir f49))
+             (f50a (hyg-group alien-run tdir "hyg_cmt" env-base f50s))
+             (f50b (hyg-group alien-run tdir "hyg_acr" env-base f50a))
+             (f50 (hyg-group alien-run tdir "hyg_acr_tbl" env-base f50b))
              (f51 (run-lean-emit-prelude-conflict-checks alien-lean tdir env-base f50))
              (f52 (run-stdlib-verif-chart-checks alien-run tdir env-base f51))
              (_uw (sh/exec-cmd (list "chmod" "-R" "u+w" "--" tdir) ""))
