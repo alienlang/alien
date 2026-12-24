@@ -1,0 +1,254 @@
+#!/usr/bin/env alien-run
+;;; jpeg_checked runtime checks for bench/verify/run-mutants.aln.
+;;; Exercise baseline, progressive SOF2 (EOBRUN and DC/AC refinement) and 12-bit seeds.
+(import jpeg_checked :as jc)
+(import result :as res)
+
+;; Decorrelated 32-bit xorshift32 PRNG + splitmix avalanche mixer for 500,000-iteration fuzzing.
+(def- xorshift32 ((s i64)) -> i64
+  (let* ((x0 (fxand (if (fx= s 0) 2463534242 s) 4294967295))
+         (x1 (fxand (fxxor x0 (fxshl x0 13)) 4294967295))
+         (x2 (fxand (fxxor x1 (fxshr x1 17)) 4294967295)))
+    (fxand (fxxor x2 (fxshl x2 5)) 4294967295)))
+
+(def- rng-mix ((x i64)) -> i64
+  (let* ((z0 (fxand (fx* (fxxor x (fxshr x 16)) 2246822519) 4294967295))
+         (z1 (fxand (fx* (fxxor z0 (fxshr z0 13)) 3266489917) 4294967295)))
+    (fxand (fxxor z1 (fxshr z1 16)) 4294967295)))
+
+;; Fill meta[0..11] with sentinel 999 to verify stale-slot clearing on every error path.
+(def- dirty-meta ((m !i64-vec) (i i64)) -> !i64-vec
+  (if (fx>= i 12) m (dirty-meta (i64-vec-set m i 999) (fx+ i 1))))
+
+;; Verify all slots meta[1..11] are strictly -1 on error.
+(def- meta-cleared? ((m &i64-vec) (i i64)) -> bool
+  (cond
+    ((fx>= i 12) t)
+    ((not (fx= (i64-vec-ref m i) -1)) nil)
+    (t (meta-cleared? m (fx+ i 1)))))
+
+;; Verify all postconditions of `jpeg-validate-into` on `rc == 0` or `rc < 0` (`bps` = 2 for 12-bit, 1 for 8-bit).
+(def- check-meta-post ((m &i64-vec) (pos i64) (end i64) (flags i64) (bps i64)
+                       (max-dim i64) (max-pix i64) (max-dec i64) (max-scans i64) (max-meta i64)) -> bool
+  (let ((rc (jc/jpeg-meta-rc m)))
+    (if (fx< rc 0)
+      (and (fx>= rc -13) (fx<= rc -1) (meta-cleared? m 1))
+      (let ((w (i64-vec-ref m 1))
+            (h (i64-vec-ref m 2))
+            (c (i64-vec-ref m 3))
+            (sof (i64-vec-ref m 4))
+            (sc (i64-vec-ref m 5))
+            (mb (i64-vec-ref m 10))
+            (ep (i64-vec-ref m 11)))
+        (and (fx= rc 0)
+             (fx>= w 1) (fx<= w max-dim) (fx>= h 1) (fx<= h max-dim)
+             (fx<= (fx* w h) max-pix) (fx<= (fx* (fx* (fx* w h) c) bps) max-dec)
+             (or (fx= c 1) (fx= c 3) (and (fx= c 4) (fx= (fxmod (fx/ flags 4) 2) 1)))
+             (or (fx= sof 192) (and (fx= sof 194) (fx= (fxmod flags 2) 1)))
+             (fx>= sc 1) (fx<= sc max-scans)
+             (fx>= mb 0) (fx<= mb max-meta)
+             (fx> ep pos) (fx<= ep end)
+             (or (fx= ep end) (fx= (fxmod (fx/ flags 2) 2) 1)))))))
+
+;; Check u8-vec range [lo..hi) equals byte val (for 0xAA buffer hygiene checks).
+(def- u8-all-eq? ((b &u8-vec) (lo i64) (hi i64) (val i64)) -> bool
+  (cond
+    ((fx>= lo hi) t)
+    ((not (fx= (u8-vec-ref b lo) val)) nil)
+    (t (u8-all-eq? b (fx+ lo 1) hi val))))
+
+;; Fill u8-vec [lo..hi) with byte val.
+(def- u8-fill ((b !u8-vec) (lo i64) (hi i64) (val i64)) -> !u8-vec
+  (if (fx>= lo hi) b (u8-fill (u8-vec-set b lo val) (fx+ lo 1) hi val)))
+
+;; Copy a list of byte integers into `!u8-vec` starting at offset `i`.
+(def- write-u8-list ((v !u8-vec) (i i64) (xs (list i64))) -> !u8-vec
+  (if (null xs) v (write-u8-list (u8-vec-set v i (car xs)) (fx+ i 1) (cdr xs))))
+
+;; Build structured 179-byte valid progressive SOF2 seed (0x10 EOBRUN + DC/AC refinement, EOI ends at byte 178).
+(def- make-prog-seed () -> !u8-vec
+  (let* (((v !u8-vec) (u8-vec-make 179 0))
+         ((v1 !u8-vec) (write-u8-list v 0 (list 255 216 255 219 0 67 0)))
+         ((v2 !u8-vec) (u8-fill v1 7 71 8))
+         ;; SOF2 8-bit 1x1 1-comp at [71..84)
+         ((v3 !u8-vec) (write-u8-list v2 71 (list 255 194 0 11 8 0 1 0 1 1 1 17 0)))
+         ;; DHT DC Th=0 (1 sym = 0) at [84..106)
+         ((v4 !u8-vec) (write-u8-list v3 84 (list 255 196 0 20 0 1 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0)))
+         ;; DHT AC Th=0 (2 syms: 0x00, 0x10 EOBRUN) at [106..129)
+         ((v5 !u8-vec) (write-u8-list v4 106 (list 255 196 0 21 16 0 2 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 16)))
+         ;; 4 scans: DC init (Al=1), raw DC ref (Td=2, Ah=1, Al=0), AC init (Al=1), AC ref (Ah=1, Al=0) + EOI
+         ((v6 !u8-vec) (write-u8-list v5 129
+                         (list 255 218 0 8 1 1 0 0 0 1 1 2
+                               255 218 0 8 1 1 32 0 0 16 3 4
+                               255 218 0 8 1 1 0 1 63 1 5 6
+                               255 218 0 8 1 1 0 1 63 16 7 8
+                               255 217))))
+    v6))
+
+;; Build structured 184-byte valid 12-bit progressive SOF2 seed (16-bit DQT + 12-bit DC sym 15).
+;; SOF2 precision byte (`12`) is at offset 139.
+(def- make-12bit-seed () -> !u8-vec
+  (let* (((v !u8-vec) (u8-vec-make 184 0))
+         ((v1 !u8-vec) (write-u8-list v 0 (list 255 216 255 219 0 131 16)))
+         ((v2 !u8-vec) (u8-fill v1 7 135 1))
+         ;; SOF2 12-bit 1x1 1-comp at [135..148), precision=12 at offset 139
+         ((v3 !u8-vec) (write-u8-list v2 135 (list 255 194 0 11 12 0 1 0 1 1 1 17 0)))
+         ;; DHT DC Th=0 (1 sym = 15) at [148..170)
+         ((v4 !u8-vec) (write-u8-list v3 148 (list 255 196 0 20 0 1 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 15)))
+         ;; SOS DC init + 2B ECS + EOI at [170..184)
+         ((v5 !u8-vec) (write-u8-list v4 170 (list 255 218 0 8 1 1 0 0 0 0 1 2 255 217))))
+    v5))
+
+;; Helper for fuzz case 3: `jpeg-validate-checked` & `jpeg-err-msg` differential agreement.
+(def- fuzz-check-wrapper ((buf &u8-vec) (n i64) (flags i64) (bps i64) (m &i64-vec)) -> bool
+  (let* ((rc (jc/jpeg-meta-rc m))
+         (chk (jc/jpeg-validate-checked buf 0 n flags 1024 1048576 4194304 8 1024))
+         (ok-chk (if (fx= rc 0)
+                   (match chk ((res/Ok ep) (fx= ep (i64-vec-ref m 11))) ((res/Err _) nil))
+                   (match chk ((res/Ok _) nil) ((res/Err msg) (equal msg (jc/jpeg-err-msg rc)))))))
+    (and ok-chk (check-meta-post m 0 n flags bps 1024 1048576 4194304 8 1024))))
+
+;; Run `n` zero-alloc property/differential fuzz iterations with strictly independent RNG draws
+;; across baseline, progressive SOF2 (0x10 EOBRUN + DC/AC refinement), and 12-bit SOF2 seeds.
+;; Returns `(values viols cov-base cov-prog cov-12b)`.
+(def- run-fuzz-loop ((i i64) (n i64) (rng i64) (base &u8-vec) (work !u8-vec)
+                     (prog &u8-vec) (work-p !u8-vec) (j12 &u8-vec) (work-12 !u8-vec)
+                     (enc !u8-vec) (meta !i64-vec)
+                     (viols i64) (cov-base i64) (cov-prog i64) (cov-12b i64)) -> (values i64 i64 i64 i64)
+  (if (fx>= i n)
+    (values viols cov-base cov-prog cov-12b)
+    (let ((kind (fxmod i 6)))
+      (cond
+        ((fx= kind 0)
+         (let* ((s1 (xorshift32 rng)) (s2 (xorshift32 s1)) (s3 (xorshift32 s2)) (s4 (xorshift32 s3))
+                (idx (fxmod (rng-mix s1) 146))
+                (mut-b (fxmod (rng-mix s2) 256))
+                (flags (fx- (fxmod (rng-mix s3) 72) 4))
+                (end (fx+ 1 (fxmod (rng-mix s4) 146)))
+                (orig (u8-vec-ref base idx))
+                ((w1 !u8-vec) (u8-vec-set work idx mut-b))
+                ((m1 !i64-vec) (jc/jpeg-validate-into w1 0 end flags 4096 16777216 67108864 16 65536
+                                                      (dirty-meta meta 0)))
+                (ok (check-meta-post m1 0 end flags 1 4096 16777216 67108864 16 65536))
+                ((w2 !u8-vec) (u8-vec-set w1 idx orig)))
+           (run-fuzz-loop (fx+ i 1) n s4 base w2 prog work-p j12 work-12 enc m1
+                          (if ok viols (fx+ viols 1)) cov-base cov-prog cov-12b)))
+        ((fx= kind 1)
+         (let* ((s1 (xorshift32 rng)) (s2 (xorshift32 s1)) (s3 (xorshift32 s2))
+                (s4 (xorshift32 s3)) (s5 (xorshift32 s4)) (s6 (xorshift32 s5))
+                (s7 (xorshift32 s6))
+                (pos (if (fx= (fxmod (rng-mix s1) 4) 0) 0 (fxmod (rng-mix s2) 16)))
+                (end0 (if (fx= pos 0) 146 (fx+ pos (fxmod (rng-mix s3) 135))))
+                (end2 (if (fx> end0 146) 146 end0))
+                (flags (fxmod (rng-mix s4) 64))
+                (max-dim (fxmod (rng-mix s5) 8))
+                (max-scans (fxmod (rng-mix s6) 4))
+                (max-meta (fx- (fxmod (rng-mix s7) 8) 1))
+                ((m1 !i64-vec) (jc/jpeg-validate-into base pos end2 flags max-dim 16 64 max-scans max-meta
+                                                      (dirty-meta meta 0)))
+                (ok (check-meta-post m1 pos end2 flags 1 max-dim 16 64 max-scans max-meta))
+                (cb1 (if (and ok (fx= (jc/jpeg-meta-rc m1) 0)) (fx+ cov-base 1) cov-base)))
+           (run-fuzz-loop (fx+ i 1) n s7 base work prog work-p j12 work-12 enc m1
+                          (if ok viols (fx+ viols 1)) cb1 cov-prog cov-12b)))
+        ((fx= kind 2)
+         (let* ((s1 (xorshift32 rng)) (s2 (xorshift32 s1))
+                (g (fx- (fxmod (rng-mix s1) 320) 32))
+                (wp (fx- (fxmod (rng-mix s2) 16) 2))
+                (exp (jc/jpeg-encode-1x1-gray-check g 154 wp))
+                ((e0 !u8-vec) (u8-fill enc 0 154 170))
+                ((e1 !u8-vec) (jc/jpeg-encode-1x1-gray-into g e0 wp)))
+           (if (fx< exp 0)
+             (let ((ok (and (fx= exp -14) (u8-all-eq? e1 0 154 170))))
+               (run-fuzz-loop (fx+ i 1) n s2 base work prog work-p j12 work-12 e1 meta
+                              (if ok viols (fx+ viols 1)) cov-base cov-prog cov-12b))
+             (let* (((m1 !i64-vec) (jc/jpeg-validate-into e1 wp (fx+ wp 146) 0 16 16 16 1 0
+                                                          (dirty-meta meta 0)))
+                    (ok (and (fx= exp 146) (fx= (jc/jpeg-meta-rc m1) 0)
+                             (fx= (i64-vec-ref m1 11) (fx+ wp 146))
+                             (u8-all-eq? e1 0 wp 170) (u8-all-eq? e1 (fx+ wp 146) 154 170))))
+               (run-fuzz-loop (fx+ i 1) n s2 base work prog work-p j12 work-12 e1 m1
+                              (if ok viols (fx+ viols 1)) cov-base cov-prog cov-12b)))))
+        ((fx= kind 3)
+         (let* ((s1 (xorshift32 rng)) (s2 (xorshift32 s1)) (s3 (xorshift32 s2)) (s4 (xorshift32 s3))
+                (idx (fxmod (rng-mix s1) 146))
+                (orig (u8-vec-ref base idx))
+                (mut-b (if (fx= (fxmod (rng-mix s2) 3) 0) 255 (fxmod (rng-mix s3) 256)))
+                (flags (fxmod (rng-mix s4) 64))
+                ((w1 !u8-vec) (u8-vec-set work idx mut-b))
+                ((m1 !i64-vec) (jc/jpeg-validate-into w1 0 146 flags 1024 1048576 4194304 8 1024
+                                                      (dirty-meta meta 0)))
+                (ok (fuzz-check-wrapper w1 146 flags 1 m1))
+                ((w2 !u8-vec) (u8-vec-set w1 idx orig)))
+           (run-fuzz-loop (fx+ i 1) n s4 base w2 prog work-p j12 work-12 enc m1
+                          (if ok viols (fx+ viols 1)) cov-base cov-prog cov-12b)))
+        ((fx= kind 4)
+         ;; Structured 179-byte progressive SOF2 seed (0x10 EOBRUN + DC/AC refinement) with occasional unmutated pass
+         (let* ((s1 (xorshift32 rng)) (s2 (xorshift32 s1)) (s3 (xorshift32 s2)) (s4 (xorshift32 s3))
+                (do-mut (not (fx= (fxmod (rng-mix s1) 8) 0)))
+                (idx (fxmod (rng-mix s2) 179))
+                (orig (u8-vec-ref prog idx))
+                (mut-b (if do-mut (fxmod (rng-mix s3) 256) orig))
+                (flags (if do-mut (fxmod (rng-mix s4) 64) 1))
+                ((wp1 !u8-vec) (u8-vec-set work-p idx mut-b))
+                ((m1 !i64-vec) (jc/jpeg-validate-into wp1 0 179 flags 1024 1048576 4194304 8 1024
+                                                      (dirty-meta meta 0)))
+                (ok (fuzz-check-wrapper wp1 179 flags 1 m1))
+                (cp1 (if (and ok (fx= (jc/jpeg-meta-rc m1) 0)) (fx+ cov-prog 1) cov-prog))
+                ((wp2 !u8-vec) (u8-vec-set wp1 idx orig)))
+           (run-fuzz-loop (fx+ i 1) n s4 base work prog wp2 j12 work-12 enc m1
+                          (if ok viols (fx+ viols 1)) cov-base cp1 cov-12b)))
+        (t
+         ;; Structured 12-bit SOF2 seed with 2-byte/sample decoded-byte oracle
+         (let* ((s1 (xorshift32 rng)) (s2 (xorshift32 s1)) (s3 (xorshift32 s2))
+                (s4 (xorshift32 s3)) (s5 (xorshift32 s4))
+                (do-mut (not (fx= (fxmod (rng-mix s1) 8) 0)))
+                (idx (fxmod (rng-mix s2) 184))
+                (orig (u8-vec-ref j12 idx))
+                (mut-b (if do-mut (fxmod (rng-mix s3) 256) orig))
+                (flags (if do-mut (fxmod (rng-mix s4) 64) 33))
+                (max-dec (fx+ 1 (fxmod (rng-mix s5) 4)))
+                ((w12 !u8-vec) (u8-vec-set work-12 idx mut-b))
+                (bps (if (fx= (u8-vec-ref w12 139) 12) 2 1))
+                ((m1 !i64-vec) (jc/jpeg-validate-into w12 0 184 flags 1024 1048576 max-dec 8 1024
+                                                      (dirty-meta meta 0)))
+                (ok (check-meta-post m1 0 184 flags bps 1024 1048576 max-dec 8 1024))
+                (c12 (if (and ok (fx= (jc/jpeg-meta-rc m1) 0) (fx= bps 2)) (fx+ cov-12b 1) cov-12b))
+                ((w12r !u8-vec) (u8-vec-set w12 idx orig)))
+           (run-fuzz-loop (fx+ i 1) n s5 base work prog work-p j12 w12r enc m1
+                          (if ok viols (fx+ viols 1)) cov-base cov-prog c12)))))))
+
+;; Execute fuzz suite and report iterations, violations, coverage counts, and elapsed ms.
+(def- run-fuzz-suite ((iters i64) (json-p bool)) -> i64 !io
+  (let* ((t0 (sys-time-ns))
+         (base (jc/jpeg-encode-1x1-gray-into 128 (u8-vec-make 146 170) 0))
+         ((work !u8-vec) (jc/jpeg-encode-1x1-gray-into 128 (u8-vec-make 146 170) 0))
+         (prog (make-prog-seed))
+         ((work-p !u8-vec) (make-prog-seed))
+         (j12 (make-12bit-seed))
+         ((work-12 !u8-vec) (make-12bit-seed))
+         ((enc !u8-vec) (u8-vec-make 154 170))
+         ((meta !i64-vec) (jc/jpeg-meta-new)))
+    (bind ((viols i64) (cov-base i64) (cov-prog i64) (cov-12b i64))
+          (run-fuzz-loop 0 iters 305419896 base work prog work-p j12 work-12 enc meta 0 0 0 0)
+      (let* ((dt (fx/ (fx- (sys-time-ns) t0) 1000000))
+             (cov-ok (or (fx< iters 100)
+                         (and (fx> cov-base 0) (fx> cov-prog 0) (fx> cov-12b 0)))))
+        (cond
+          ((not (fx= viols 0))
+           (progn (print-err (cat "[FAIL] property fuzz: " (str viols) " violations across " (str iters) " iterations")) 1))
+          ((not cov-ok)
+           (progn (print-err (cat "[FAIL] property fuzz: insufficient seed coverage (base=" (str cov-base)
+                                  ", prog=" (str cov-prog) ", 12bit=" (str cov-12b) ")")) 1))
+          (t
+           (progn
+             (if (not json-p)
+               (print (cat "[PASS] property fuzz: " (str iters) " iterations, 0 violations (base="
+                           (str cov-base) ", prog=" (str cov-prog) ", 12bit=" (str cov-12b) ") in "
+                           (str dt) " ms"))
+               0)
+             0)))))))
+
+;; The runner supplies a validated iteration count and optional output suppression.
+(def xa-cli-main () -> i64 (!io !exec)
+  (let ((args (cdr (sys-argv))))
+    (if (null args) 2 (run-fuzz-suite (int (car args)) (member "--quiet" (cdr args))))))

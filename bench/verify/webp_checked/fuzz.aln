@@ -1,0 +1,452 @@
+#!/usr/bin/env alien-run
+;;; webp_checked runtime checks for bench/verify/run-mutants.aln.
+(import webp_checked :as webp)
+
+;; xorshift32 state advance (strictly unsigned 32-bit inside 61-bit fixnums, period 2^32 - 1).
+(def- rng-step ((st i64)) -> i64
+  (let* ((x (if (fx= st 0) 2463534242 st))
+         (x1 (fxxor x (fxand (fxshl x 13) 4294967295)))
+         (x2 (fxxor x1 (fxshr x1 17)))
+         (x3 (fxxor x2 (fxand (fxshl x2 5) 4294967295))))
+    (if (fx= x3 0) 2463534242 x3)))
+
+;; Full-avalanche 32-bit splitmix bijection (multiplier 0x45d9f3b = 73244475 < 2^27, 61-bit safe).
+(def- rng-mix ((x i64)) -> i64
+  (let* ((a (fxand (fx* (fxxor x (fxshr x 16)) 73244475) 4294967295))
+         (b (fxand (fx* (fxxor a (fxshr a 16)) 73244475) 4294967295)))
+    (fxxor b (fxshr b 16))))
+
+(def- fill-u8 ((b !u8-vec) (o i64) (k i64) (v i64)) -> !u8-vec
+  (if (fx<= k 0) b (fill-u8 (u8-vec-set b o v) (fx+ o 1) (fx- k 1) v)))
+
+(def- copy-u8 ((dst !u8-vec) (dp i64) (src &u8-vec) (sp i64) (k i64)) -> !u8-vec
+  (if (fx<= k 0)
+    dst
+    (copy-u8 (u8-vec-set dst dp (u8-vec-ref src sp)) (fx+ dp 1) src (fx+ sp 1) (fx- k 1))))
+
+(def- w-le16 ((b !u8-vec) (o i64) (v i64)) -> !u8-vec
+  (u8-vec-set (u8-vec-set b o (fxand v 255)) (fx+ o 1) (fxand (fxshr v 8) 255)))
+
+(def- w-le24 ((b !u8-vec) (o i64) (v i64)) -> !u8-vec
+  (u8-vec-set (u8-vec-set (u8-vec-set b o (fxand v 255)) (fx+ o 1) (fxand (fxshr v 8) 255))
+              (fx+ o 2) (fxand (fxshr v 16) 255)))
+
+(def- w-le32 ((b !u8-vec) (o i64) (v i64)) -> !u8-vec
+  (u8-vec-set (w-le24 b o v) (fx+ o 3) (fxand (fxshr v 24) 255)))
+
+(def- all-u8-eq? ((b &u8-vec) (i i64) (n i64) (v i64)) -> bool
+  (cond
+    ((fx>= i n) t)
+    ((not (fx= (u8-vec-ref b i) v)) nil)
+    (t (all-u8-eq? b (fx+ i 1) n v))))
+
+(def- dirty-i64 ((v !i64-vec) (i i64) (n i64) (val i64)) -> !i64-vec
+  (if (fx>= i n) v (dirty-i64 (i64-vec-set v i val) (fx+ i 1) n val)))
+
+(def- all-i64-eq? ((v &i64-vec) (i i64) (n i64) (val i64)) -> bool
+  (cond
+    ((fx>= i n) t)
+    ((not (fx= (i64-vec-ref v i) val)) nil)
+    (t (all-i64-eq? v (fx+ i 1) n val))))
+
+(def- meta-eq? ((a &i64-vec) (b &i64-vec) (i i64)) -> bool
+  (cond
+    ((fx>= i 10) t)
+    ((not (fx= (i64-vec-ref a i) (i64-vec-ref b i))) nil)
+    (t (meta-eq? a b (fx+ i 1)))))
+
+;; Write RIFF/WEBP 12-byte header into buf[0..12) with payload size `rsz`.
+(def- w-riff-hdr ((b !u8-vec) (rsz i64)) -> !u8-vec
+  (w-le32 (w-le32 (w-le32 b 0 1179011410) 4 rsz) 8 1346520407))
+
+;; Write a 30-byte simple VP8 WebP into buf[0..30) with dimensions `(w, h)` and keyframe tag.
+(def- w-simple-vp8 ((b !u8-vec) (w i64) (h i64) (tag i64)) -> !u8-vec
+  (let* (((b0 !u8-vec) (w-le32 (w-le32 (w-riff-hdr b 22) 12 540561494) 16 10))
+         ((b1 !u8-vec) (u8-vec-set (u8-vec-set (u8-vec-set (w-le24 b0 20 tag) 23 157) 24 1) 25 42)))
+    (w-le16 (w-le16 b1 26 w) 28 h)))
+
+;; Write a 26-byte simple VP8L WebP (odd 5-byte payload + 1 pad byte) into buf[0..26).
+(def- w-simple-vp8l-odd ((b !u8-vec) (w i64) (h i64) (alpha i64) (pad i64)) -> !u8-vec
+  (let* ((hd (fxor (fxor (fx- w 1) (fxshl (fx- h 1) 14)) (fxshl alpha 28)))
+         ((b0 !u8-vec) (w-le32 (w-le32 (w-riff-hdr b 18) 12 1278758998) 16 5)))
+    (u8-vec-set (w-le32 (u8-vec-set b0 20 47) 21 hd) 25 pad)))
+
+;; Build 110-byte extended still VP8X (ICCP + ALPH + VP8 + EXIF + XMP + JUNK) base buffer.
+;; Offsets: 0..12 RIFF(102), 12..30 VP8X(10, fl=60, 2x2), 30..42 ICCP(4),
+;; 42..56 ALPH(5 raw + 1 pad), 56..74 VP8 (10, 2x2), 74..86 EXIF(4), 86..98 XMP (4), 98..110 JUNK(4).
+(def- make-vp8x-still-base () -> !u8-vec
+  (let* (((b0 !u8-vec) (w-riff-hdr (u8-vec-make 110 0) 102))
+         ((b1 !u8-vec) (w-le24 (w-le24 (u8-vec-set (w-le32 (w-le32 b0 12 1480085590) 16 10) 20 60) 24 1) 27 1))
+         ((b2 !u8-vec) (w-le32 (w-le32 b1 30 1346585417) 34 4))
+         ((b3 !u8-vec) (u8-vec-set (w-le32 (w-le32 b2 42 1213221953) 46 5) 50 0))
+         ((b4 !u8-vec) (u8-vec-set (u8-vec-set (u8-vec-set (w-le32 (w-le32 b3 56 540561494) 60 10) 64 16) 67 157) 68 1))
+         ((b5 !u8-vec) (w-le16 (w-le16 (u8-vec-set b4 69 42) 70 2) 72 2))
+         ((b6 !u8-vec) (w-le32 (w-le32 b5 74 1179211845) 78 4))
+         ((b7 !u8-vec) (w-le32 (w-le32 b6 86 542133592) 90 4)))
+    (w-le32 (w-le32 b7 98 1263424842) 102 4)))
+
+;; Write an 88-byte animated VP8X + ANIM + ANMF (nested VP8 or VP8L) into buf[0..88).
+;; Offsets: 0..12 RIFF, 12..30 VP8X(10, fl=2, cw x ch), 30..44 ANIM(6),
+;; 44..52 ANMF hdr (sz=34 for VP8, 30 for VP8L), 52..68 ANMF fields (x2,y2,fw,fh,dur,af),
+;; 68..86 nested VP8(10) or 68..82 nested VP8L(6).
+(def- w-vp8x-anim ((b !u8-vec) (cw i64) (ch i64) (x2 i64) (y2 i64) (fw i64) (fh i64)
+                   (af i64) (use-vp8l bool)) -> !u8-vec
+  (let* ((anmf-sz (if use-vp8l 30 34))
+         (tot (if use-vp8l 82 86))
+         ((b0 !u8-vec) (w-riff-hdr b (fx- tot 8)))
+         ((b1 !u8-vec) (w-le24 (w-le24 (u8-vec-set (w-le32 (w-le32 b0 12 1480085590) 16 10) 20 2) 24 (fx- cw 1)) 27 (fx- ch 1)))
+         ((b2 !u8-vec) (w-le32 (w-le32 b1 30 1296649793) 34 6))
+         ((b3 !u8-vec) (w-le32 (w-le32 b2 44 1179471425) 48 anmf-sz))
+         ((b4 !u8-vec) (w-le24 (w-le24 (w-le24 (w-le24 b3 52 x2) 55 y2) 58 (fx- fw 1)) 61 (fx- fh 1)))
+         ((b5 !u8-vec) (u8-vec-set (w-le24 b4 64 50) 67 af)))
+    (if use-vp8l
+      (let ((hd (fxor (fx- fw 1) (fxshl (fx- fh 1) 14))))
+        (u8-vec-set (w-le32 (u8-vec-set (w-le32 (w-le32 b5 68 1278758998) 72 6) 76 47) 77 hd) 81 0))
+      (let* (((b6 !u8-vec) (u8-vec-set (u8-vec-set (w-le24 (w-le32 (w-le32 b5 68 540561494) 72 10) 76 16) 79 157) 80 1)))
+        (w-le16 (w-le16 (u8-vec-set b6 81 42) 82 fw) 84 fh)))))
+
+;; Fuzz Suite 1: flags, magic, simple VP8 / VP8L, odd-size chunk pad alignment, 0..9-slot short meta.
+(def- fuzz-simple-and-short-loop ((rem i64) (st i64) (buf !u8-vec) (meta !i64-vec)) -> (values i64 i64)
+  (if (fx<= rem 0)
+    (values 0 st)
+    (let* ((s1 (rng-step st))
+           (s2 (rng-step s1))
+           (s3 (rng-step s2))
+           (s4 (rng-step s3))
+           (s5 (rng-step s4))
+           (s6 (rng-step s5))
+           (fl (fx- (fxmod (rng-mix s1) 40) 4))
+           (mode (fxmod (rng-mix s2) 5))
+           (w (fx+ 1 (fxmod (rng-mix s3) 256)))
+           (h (fx+ 1 (fxmod (rng-mix s4) 256)))
+           (pad (fxand (rng-mix s5) 255))
+           (sk (fxmod (rng-mix s6) 10)))
+      (cond
+        ((not (equal (webp/webp-flags-valid? fl) (and (fx>= fl 0) (fx<= fl 31))))
+         (values 1 s6))
+        ((fx= mode 0)
+         ;; Valid simple VP8 + meta checks
+         (let* (((b0 !u8-vec) (w-simple-vp8 buf w h 16))
+                ((m0 !i64-vec) (dirty-i64 meta 0 10 999))
+                ((m1 !i64-vec) (webp/webp-validate-into b0 0 30 0 256 65536 4 65536 16 m0))
+                (ok (and (webp/webp-has-magic? b0 0 30)
+                         (fx= (webp/webp-meta-rc m1) 30) (fx= (i64-vec-ref m1 1) 1)
+                         (fx= (i64-vec-ref m1 2) w) (fx= (i64-vec-ref m1 3) h)
+                         (fx= (i64-vec-ref m1 4) 1) (fx= (i64-vec-ref m1 5) 1)
+                         (fx= (i64-vec-ref m1 6) (fx* w h)) (fx= (i64-vec-ref m1 7) 0))))
+           (if ok (fuzz-simple-and-short-loop (fx- rem 1) s6 b0 m1) (values 2 s6))))
+        ((fx= mode 1)
+         ;; Simple VP8L odd-size chunk pad alignment: flags=0 ok, flags=2 rejects nonzero pad (-3)
+         (let* ((s7 (rng-step s6))
+                (alpha (fxand (rng-mix s7) 1))
+                ((b0 !u8-vec) (w-simple-vp8l-odd buf w h alpha pad))
+                ((m0 !i64-vec) (dirty-i64 meta 0 10 888))
+                ((m1 !i64-vec) (webp/webp-validate-into b0 0 26 2 256 65536 4 65536 16 m0))
+                (exp (if (fx= pad 0) 26 -3))
+                (ok (and (fx= (webp/webp-meta-rc m1) exp)
+                         (if (fx< exp 0)
+                           (all-i64-eq? m1 1 10 -1)
+                           (and (fx= (i64-vec-ref m1 1) 2) (fx= (i64-vec-ref m1 2) w)
+                                (fx= (i64-vec-ref m1 3) h) (fx= (i64-vec-ref m1 7) alpha)
+                                (fx= (i64-vec-ref m1 9) 64))))))
+           (if ok (fuzz-simple-and-short-loop (fx- rem 1) s7 b0 m1) (values 3 s7))))
+        ((fx= mode 2)
+         ;; Invalid VP8 header (interframe / bad ver / show=0 / bad p0) -> -4 + clean meta
+         (let* ((bad-tag (case (fxmod (rng-mix s5) 4) (0 17) (1 24) (2 0) (else 48)))
+                ((b0 !u8-vec) (w-simple-vp8 buf w h bad-tag))
+                ((m0 !i64-vec) (dirty-i64 meta 0 10 777))
+                ((m1 !i64-vec) (webp/webp-validate-into b0 0 30 0 256 65536 4 65536 16 m0)))
+           (if (and (fx= (webp/webp-meta-rc m1) -4) (all-i64-eq? m1 1 10 -1))
+             (fuzz-simple-and-short-loop (fx- rem 1) s6 b0 m1)
+             (values 4 s6))))
+        ((fx= mode 3)
+         ;; Invalid VP8L header (bad sig != 0x2F or reserved version != 0) -> -5 + clean meta
+         (let* (((b0 !u8-vec) (w-simple-vp8l-odd buf w h 0 0))
+                ((b1 !u8-vec) (if (fx= (fxand (rng-mix s5) 1) 0)
+                                (u8-vec-set b0 20 46)
+                                (u8-vec-set b0 24 32)))
+                ((m0 !i64-vec) (dirty-i64 meta 0 10 666))
+                ((m1 !i64-vec) (webp/webp-validate-into b1 0 26 0 256 65536 4 65536 16 m0)))
+           (if (and (fx= (webp/webp-meta-rc m1) -5) (all-i64-eq? m1 1 10 -1))
+             (fuzz-simple-and-short-loop (fx- rem 1) s6 b1 m1)
+             (values 5 s6))))
+        (t
+         ;; 0..9-slot short meta clearing: every slot 0..sk cleared to -1, rc = -1
+         (let* (((b0 !u8-vec) (w-simple-vp8 buf w h 16))
+                ((sm !i64-vec) (webp/webp-validate-into b0 0 30 0 256 65536 4 65536 16 (i64-vec-make sk 555))))
+           (if (and (fx= (webp/webp-meta-rc sm) -1) (all-i64-eq? sm 0 sk -1))
+             (fuzz-simple-and-short-loop (fx- rem 1) s6 b0 meta)
+             (values 6 s6))))))))
+
+;; Fuzz Suite 2: 0xAA-filled 1x1 VP8L encoder -> validator round-trips at non-zero wp + -1/-11/-12.
+(def- fuzz-enc1x1-loop ((rem i64) (st i64) (dst !u8-vec) (small !u8-vec) (meta !i64-vec)) -> (values i64 i64)
+  (if (fx<= rem 0)
+    (values 0 st)
+    (let* ((s1 (rng-step st))
+           (s2 (rng-step s1))
+           (s3 (rng-step s2))
+           (s4 (rng-step s3))
+           (s5 (rng-step s4))
+           (s6 (rng-step s5))
+           (mode (fxmod (rng-mix s1) 8))
+           (r (fxand (rng-mix s2) 255))
+           (g (fxand (rng-mix s3) 255))
+           (b (fxand (rng-mix s4) 255))
+           (a (fxand (rng-mix s5) 255))
+           (wp (fxmod (rng-mix s6) 29)))
+      (cond
+        ((fx= mode 0)
+         ;; Undersized 31-byte dst -> -12 & dst untouched (all 0xAA)
+         (let* (((sm1 !u8-vec) (fill-u8 small 0 31 170))
+                ((sm2 !u8-vec) (webp/webp-encode-vp8l-1x1-into r g b a sm1 0))
+                (chk (webp/webp-encode-vp8l-1x1-check r g b a 31 0)))
+           (if (and (fx= chk -12) (all-u8-eq? sm2 0 31 170))
+             (fuzz-enc1x1-loop (fx- rem 1) s6 dst sm2 meta)
+             (values 7 s6))))
+        ((fx= mode 1)
+         ;; Invalid RGBA channel -> -1 & dst untouched (all 0xAA)
+         (let* ((s7 (rng-step s6))
+                (bad-c (if (fx= (fxand (rng-mix s7) 1) 0) -1 256))
+                ((sm1 !u8-vec) (fill-u8 small 0 31 170))
+                ((sm2 !u8-vec) (webp/webp-encode-vp8l-1x1-into bad-c g b a sm1 0))
+                (chk (webp/webp-encode-vp8l-1x1-check bad-c g b a 32 0)))
+           (if (and (fx= chk -1) (all-u8-eq? sm2 0 31 170))
+             (fuzz-enc1x1-loop (fx- rem 1) s7 dst sm2 meta)
+             (values 8 s7))))
+        ((fx= mode 2)
+         ;; Trailing bytes after encoded 32B: flags=0 -> -11, flags=1 -> wp+32
+         (let* (((d0 !u8-vec) (fill-u8 dst 0 64 170))
+                ((d1 !u8-vec) (webp/webp-encode-vp8l-1x1-into r g b a d0 wp))
+                ((m0 !i64-vec) (dirty-i64 meta 0 10 777))
+                ((m1 !i64-vec) (webp/webp-validate-into d1 wp (fx+ wp 35) 0 64 4096 16 4096 16 m0))
+                (rc1 (webp/webp-meta-rc m1))
+                (cl1 (all-i64-eq? m1 1 10 -1))
+                ((m2 !i64-vec) (webp/webp-validate-into d1 wp (fx+ wp 35) 1 64 4096 16 4096 16 m1)))
+           (if (and (fx= rc1 -11) cl1 (fx= (webp/webp-meta-rc m2) (fx+ wp 32)))
+             (fuzz-enc1x1-loop (fx- rem 1) s6 d1 small m2)
+             (values 9 s6))))
+        (t
+         ;; Full encode -> validate round-trip at non-zero wp with 0xAA guard prefix & suffix
+         (let* (((d0 !u8-vec) (fill-u8 dst 0 64 170))
+                ((d1 !u8-vec) (webp/webp-encode-vp8l-1x1-into r g b a d0 wp))
+                ((m0 !i64-vec) (dirty-i64 meta 0 10 777))
+                ((m1 !i64-vec) (webp/webp-validate-into d1 wp (fx+ wp 32) 0 64 4096 16 4096 16 m0))
+                (exp-a (if (fx= a 255) 0 1))
+                (ok (and (fx= (webp/webp-encode-vp8l-1x1-size) 32)
+                         (fx= (webp/webp-encode-vp8l-1x1-check r g b a 64 wp) 32)
+                         (fx= (webp/webp-meta-rc m1) (fx+ wp 32))
+                         (fx= (i64-vec-ref m1 1) 2) (fx= (i64-vec-ref m1 2) 1)
+                         (fx= (i64-vec-ref m1 3) 1) (fx= (i64-vec-ref m1 4) 1)
+                         (fx= (i64-vec-ref m1 5) 1) (fx= (i64-vec-ref m1 6) 1)
+                         (fx= (i64-vec-ref m1 7) exp-a) (fx= (i64-vec-ref m1 8) (fx+ wp 32))
+                         (all-u8-eq? d1 0 wp 170)
+                         (all-u8-eq? d1 (fx+ wp 32) 64 170))))
+           (if ok (fuzz-enc1x1-loop (fx- rem 1) s6 d1 small m1) (values 10 s6))))))))
+
+;; Fuzz Suite 3: extended still VP8X + ICCP + ALPH + VP8 + EXIF + XMP + unknown chunk policies.
+(def- fuzz-vp8x-still-loop ((rem i64) (st i64) (base &u8-vec) (work !u8-vec) (meta !i64-vec)) -> (values i64 i64)
+  (if (fx<= rem 0)
+    (values 0 st)
+    (let* ((s1 (rng-step st))
+           (s2 (rng-step s1))
+           (s3 (rng-step s2))
+           (mode (fxmod (rng-mix s1) 7))
+           ((w0 !u8-vec) (copy-u8 work 0 base 0 110))
+           ((m0 !i64-vec) (dirty-i64 meta 0 10 555)))
+      (cond
+        ((fx= mode 0)
+         ;; Valid VP8X still (flags=0 or flags=2) -> rc=110, kind=3, chunks=7, has_alpha=1
+         (let* ((fl (if (fx= (fxand (rng-mix s2) 1) 0) 0 2))
+                ((m1 !i64-vec) (webp/webp-validate-into w0 0 110 fl 64 4096 16 4096 64 m0))
+                (ok (and (fx= (webp/webp-meta-rc m1) 110) (fx= (i64-vec-ref m1 1) 3)
+                         (fx= (i64-vec-ref m1 2) 2) (fx= (i64-vec-ref m1 3) 2)
+                         (fx= (i64-vec-ref m1 4) 1) (fx= (i64-vec-ref m1 5) 7)
+                         (fx= (i64-vec-ref m1 7) 1) (fx= (i64-vec-ref m1 9) 111))))
+           (if ok (fuzz-vp8x-still-loop (fx- rem 1) s3 base w0 m1) (values 11 s3))))
+        ((fx= mode 1)
+         ;; FLAG-FORBID-UNKNOWN (4) rejects JUNK -> -3
+         (let* (((m1 !i64-vec) (webp/webp-validate-into w0 0 110 4 64 4096 16 4096 64 m0)))
+           (if (and (fx= (webp/webp-meta-rc m1) -3) (all-i64-eq? m1 1 10 -1))
+             (fuzz-vp8x-still-loop (fx- rem 1) s3 base w0 m1)
+             (values 12 s3))))
+        ((fx= mode 2)
+         ;; FLAG-FORBID-METADATA (16) rejects ICCP/EXIF/XMP -> -7
+         (let* (((m1 !i64-vec) (webp/webp-validate-into w0 0 110 16 64 4096 16 4096 64 m0)))
+           (if (and (fx= (webp/webp-meta-rc m1) -7) (all-i64-eq? m1 1 10 -1))
+             (fuzz-vp8x-still-loop (fx- rem 1) s3 base w0 m1)
+             (values 13 s3))))
+        ((fx= mode 3)
+         ;; VP8X reserved bits non-zero -> -6
+         (let* ((rbit (case (fxmod (rng-mix s2) 3) (0 1) (1 64) (else 128)))
+                ((w1 !u8-vec) (u8-vec-set w0 20 (fxor 60 rbit)))
+                ((m1 !i64-vec) (webp/webp-validate-into w1 0 110 0 64 4096 16 4096 64 m0)))
+           (if (and (fx= (webp/webp-meta-rc m1) -6) (all-i64-eq? m1 1 10 -1))
+             (fuzz-vp8x-still-loop (fx- rem 1) s3 base w1 m1)
+             (values 14 s3))))
+        ((fx= mode 4)
+         ;; ALPH invalid header (rsv!=0, pre>1, comp>1) -> -8
+         (let* ((bad-hdr (case (fxmod (rng-mix s2) 3) (0 64) (1 32) (else 2)))
+                ((w1 !u8-vec) (u8-vec-set w0 50 bad-hdr))
+                ((m1 !i64-vec) (webp/webp-validate-into w1 0 110 0 64 4096 16 4096 64 m0)))
+           (if (and (fx= (webp/webp-meta-rc m1) -8) (all-i64-eq? m1 1 10 -1))
+             (fuzz-vp8x-still-loop (fx- rem 1) s3 base w1 m1)
+             (values 15 s3))))
+        ((fx= mode 5)
+         ;; VP8X flag-chunk mismatch (clear ICCP/EXIF/XMP/ALPH flag while chunk present) -> -7
+         (let* ((clr (case (fxmod (rng-mix s2) 4) (0 32) (1 16) (2 8) (else 4)))
+                ((w1 !u8-vec) (u8-vec-set w0 20 (fx- 60 clr)))
+                ((m1 !i64-vec) (webp/webp-validate-into w1 0 110 0 64 4096 16 4096 64 m0)))
+           (if (and (fx= (webp/webp-meta-rc m1) -7) (all-i64-eq? m1 1 10 -1))
+             (fuzz-vp8x-still-loop (fx- rem 1) s3 base w1 m1)
+             (values 16 s3))))
+        (t
+         ;; Odd ALPH chunk non-zero pad byte under FLAG-STRICT-PAD (2) -> -3
+         (let* ((nz (fx+ 1 (fxmod (rng-mix s3) 255)))
+                ((w1 !u8-vec) (u8-vec-set w0 55 nz))
+                ((m1 !i64-vec) (webp/webp-validate-into w1 0 110 2 64 4096 16 4096 64 m0)))
+           (if (and (fx= (webp/webp-meta-rc m1) -3) (all-i64-eq? m1 1 10 -1))
+             (fuzz-vp8x-still-loop (fx- rem 1) s3 base w1 m1)
+             (values 17 s3))))))))
+
+;; Fuzz Suite 4: animated VP8X + ANIM + ANMF containment, nested VP8/VP8L, policy & chunk storm.
+(def- fuzz-vp8x-anim-loop ((rem i64) (st i64) (buf !u8-vec) (meta !i64-vec)) -> (values i64 i64)
+  (if (fx<= rem 0)
+    (values 0 st)
+    (let* ((s1 (rng-step st))
+           (s2 (rng-step s1))
+           (s3 (rng-step s2))
+           (s4 (rng-step s3))
+           (s5 (rng-step s4))
+           (s6 (rng-step s5))
+           (s7 (rng-step s6))
+           (s8 (rng-step s7))
+           (cw (fx+ 2 (fxmod (rng-mix s1) 16)))
+           (ch (fx+ 2 (fxmod (rng-mix s2) 16)))
+           (x2 (fxmod (rng-mix s3) 10))
+           (y2 (fxmod (rng-mix s4) 10))
+           (fw (fx+ 1 (fxmod (rng-mix s5) 12)))
+           (fh (fx+ 1 (fxmod (rng-mix s6) 12)))
+           (use-vp8l (fx= (fxand (rng-mix s7) 1) 0))
+           (mode (fxmod (rng-mix s8) 5))
+           (tot (if use-vp8l 82 86))
+           ((m0 !i64-vec) (dirty-i64 meta 0 10 444)))
+      (cond
+        ((fx= mode 0)
+         ;; Sub-frame containment oracle: x2*2+fw <= cw && y2*2+fh <= ch => tot else -8
+         (let* (((b0 !u8-vec) (w-vp8x-anim buf cw ch x2 y2 fw fh 0 use-vp8l))
+                ((m1 !i64-vec) (webp/webp-validate-into b0 0 tot 0 64 4096 16 4096 64 m0))
+                (contained (and (fx<= (fx+ (fx* x2 2) fw) cw) (fx<= (fx+ (fx* y2 2) fh) ch)))
+                (exp (if contained tot -8))
+                (ok (and (fx= (webp/webp-meta-rc m1) exp)
+                         (if contained
+                           (and (fx= (i64-vec-ref m1 1) 4) (fx= (i64-vec-ref m1 2) cw)
+                                (fx= (i64-vec-ref m1 3) ch) (fx= (i64-vec-ref m1 4) 1)
+                                (fx= (i64-vec-ref m1 5) 4) (fx= (i64-vec-ref m1 6) (fx* fw fh)))
+                           (all-i64-eq? m1 1 10 -1)))))
+           (if ok (fuzz-vp8x-anim-loop (fx- rem 1) s8 b0 m1) (values 18 s8))))
+        ((fx= mode 1)
+         ;; FLAG-FORBID-ANIMATION (8) -> -7
+         (let* (((b0 !u8-vec) (w-vp8x-anim buf cw ch 0 0 cw ch 0 use-vp8l))
+                ((m1 !i64-vec) (webp/webp-validate-into b0 0 tot 8 64 4096 16 4096 64 m0)))
+           (if (and (fx= (webp/webp-meta-rc m1) -7) (all-i64-eq? m1 1 10 -1))
+             (fuzz-vp8x-anim-loop (fx- rem 1) s8 b0 m1)
+             (values 19 s8))))
+        ((fx= mode 2)
+         ;; ANMF reserved bits non-zero -> -8
+         (let* ((s9 (rng-step s8))
+                (bad-af (fxshl (fx+ 1 (fxmod (rng-mix s9) 63)) 2))
+                ((b0 !u8-vec) (w-vp8x-anim buf cw ch 0 0 cw ch bad-af use-vp8l))
+                ((m1 !i64-vec) (webp/webp-validate-into b0 0 tot 0 64 4096 16 4096 64 m0)))
+           (if (and (fx= (webp/webp-meta-rc m1) -8) (all-i64-eq? m1 1 10 -1))
+             (fuzz-vp8x-anim-loop (fx- rem 1) s9 b0 m1)
+             (values 20 s9))))
+        ((fx= mode 3)
+         ;; Chunk-count storm cap (container has 4 chunks: VP8X+ANIM+ANMF+nested; mc in 0..3 -> -10)
+         (let* ((s9 (rng-step s8))
+                (mc (fxmod (rng-mix s9) 4))
+                ((b0 !u8-vec) (w-vp8x-anim buf cw ch 0 0 cw ch 0 use-vp8l))
+                ((m1 !i64-vec) (webp/webp-validate-into b0 0 tot 0 64 4096 16 4096 mc m0)))
+           (if (and (fx= (webp/webp-meta-rc m1) -10) (all-i64-eq? m1 1 10 -1))
+             (fuzz-vp8x-anim-loop (fx- rem 1) s9 b0 m1)
+             (values 21 s9))))
+        (t
+         ;; Nested bitstream dimension mismatch inside ANMF -> -8
+         (let* (((b0 !u8-vec) (w-vp8x-anim buf cw ch 0 0 cw ch 0 use-vp8l))
+                ((b1 !u8-vec) (w-le24 b0 58 (fx- cw 2)))
+                ((m1 !i64-vec) (webp/webp-validate-into b1 0 tot 0 64 4096 16 4096 64 m0)))
+           (if (and (fx= (webp/webp-meta-rc m1) -8) (all-i64-eq? m1 1 10 -1))
+             (fuzz-vp8x-anim-loop (fx- rem 1) s8 b1 m1)
+             (values 22 s8))))))))
+
+;; Fuzz Suite 5: DoS cap monotonicity across all 5 caps (independent PRNG draw per cap).
+(def- fuzz-cap-mono-loop ((rem i64) (st i64) (anim-base &u8-vec) (still-base &u8-vec)
+                          (m1 !i64-vec) (m2 !i64-vec)) -> (values i64 i64)
+  (if (fx<= rem 0)
+    (values 0 st)
+    (let* ((s1 (rng-step st))
+           (s2 (rng-step s1))
+           (s3 (rng-step s2))
+           (s4 (rng-step s3))
+           (s5 (rng-step s4))
+           (s6 (rng-step s5))
+           (s7 (rng-step s6))
+           (s8 (rng-step s7))
+           (s9 (rng-step s8))
+           (s10 (rng-step s9))
+           (s11 (rng-step s10))
+           (use-anim (fx= (fxand (rng-mix s1) 1) 0))
+           (md1 (fxmod (rng-mix s2) 6))
+           (md2 (fx+ md1 (fxmod (rng-mix s3) 6)))
+           (mp1 (fxmod (rng-mix s4) 24))
+           (mp2 (fx+ mp1 (fxmod (rng-mix s5) 24)))
+           (mf1 (fxmod (rng-mix s6) 3))
+           (mf2 (fx+ mf1 (fxmod (rng-mix s7) 3)))
+           (mtp1 (fxmod (rng-mix s8) 24))
+           (mtp2 (fx+ mtp1 (fxmod (rng-mix s9) 24)))
+           (mc1 (fxmod (rng-mix s10) 9))
+           (mc2 (fx+ mc1 (fxmod (rng-mix s11) 9)))
+           (len0 (if use-anim 82 110))
+           ((r1 !i64-vec) (if use-anim
+                            (webp/webp-validate-into anim-base 0 len0 0 md1 mp1 mf1 mtp1 mc1 m1)
+                            (webp/webp-validate-into still-base 0 len0 0 md1 mp1 mf1 mtp1 mc1 m1)))
+           ((r2 !i64-vec) (if use-anim
+                            (webp/webp-validate-into anim-base 0 len0 0 md2 mp2 mf2 mtp2 mc2 m2)
+                            (webp/webp-validate-into still-base 0 len0 0 md2 mp2 mf2 mtp2 mc2 m2)))
+           (ok (if (fx>= (webp/webp-meta-rc r1) 0) (meta-eq? r1 r2 0) t)))
+      (if ok
+        (fuzz-cap-mono-loop (fx- rem 1) s11 anim-base still-base r1 r2)
+        (values 23 s11)))))
+
+;; Run all 5 decorrelated fuzz suites totaling `total-iters` iterations and report 0 violations.
+(def- run-fuzz-suite ((total-iters i64) (json-p bool)) -> i64 !io
+  (let* ((per (let ((q (fx/ total-iters 5))) (if (fx< q 1) 1 q)))
+         (rem-last (fx- total-iters (fx* per 4)))
+         ((still-base !u8-vec) (make-vp8x-still-base))
+         ((anim-base !u8-vec) (w-vp8x-anim (u8-vec-make 88 0) 4 4 0 0 4 4 0 t)))
+    (bind ((e1 i64) (s1 i64)) (fuzz-simple-and-short-loop per 314159265 (u8-vec-make 32 0) (webp/webp-meta-new))
+      (if (not (fx= e1 0))
+        (progn (print-err (cat "[FAIL] webp fuzz suite 1 (simple/short) violation code=" (str e1))) 1)
+        (bind ((e2 i64) (s2 i64)) (fuzz-enc1x1-loop per s1 (u8-vec-make 64 170) (u8-vec-make 31 170) (webp/webp-meta-new))
+          (if (not (fx= e2 0))
+            (progn (print-err (cat "[FAIL] webp fuzz suite 2 (enc-1x1) violation code=" (str e2))) 1)
+            (bind ((e3 i64) (s3 i64)) (fuzz-vp8x-still-loop per s2 still-base (u8-vec-make 110 0) (webp/webp-meta-new))
+              (if (not (fx= e3 0))
+                (progn (print-err (cat "[FAIL] webp fuzz suite 3 (vp8x-still) violation code=" (str e3))) 1)
+                (bind ((e4 i64) (s4 i64)) (fuzz-vp8x-anim-loop per s3 (u8-vec-make 88 0) (webp/webp-meta-new))
+                  (if (not (fx= e4 0))
+                    (progn (print-err (cat "[FAIL] webp fuzz suite 4 (vp8x-anim) violation code=" (str e4))) 1)
+                    (bind ((e5 i64) (s5 i64)) (fuzz-cap-mono-loop rem-last s4 anim-base still-base
+                                                                 (webp/webp-meta-new) (webp/webp-meta-new))
+                      (if (not (fx= e5 0))
+                        (progn (print-err (cat "[FAIL] webp fuzz suite 5 (cap-mono) violation code=" (str e5))) 1)
+                        (progn
+                          (if (not json-p)
+                            (print (cat "[PASS] webp decorrelated differential/property fuzzer: " (str total-iters)
+                                        " iterations, 0 violations (seed_out=" (str s5) ")"))
+                            0)
+                          0)))))))))))))
+
+;; The runner supplies a validated iteration count and optional output suppression.
+(def xa-cli-main () -> i64 (!io !exec)
+  (let ((args (cdr (sys-argv))))
+    (if (null args) 2 (run-fuzz-suite (int (car args)) (member "--quiet" (cdr args))))))

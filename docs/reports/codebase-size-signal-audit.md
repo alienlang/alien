@@ -209,7 +209,7 @@ Three massive, concrete bloat and compression centers sit inside bench/:
      define custom tactic macros. Shared domain preludes and tactic macros targeting a modest 25 to 35
      percent compression save an additional -85,000 to -120,000 LOC (total remaining Lean upside: -105,000
      to -150,000 LOC).
-   - Non-Lean bench/verify/ scripts (78,443 LOC): bench/verify/run_verify.aln alone is 14,398 LOC (monolithic runner ripe for modularization/table-driving), and 2 mutant test scripts (bench/verify/bzip2_checked/test-bzip2-mutants.aln 1,150 LOC and bench/verify/jpeg_checked/test-jpeg-mutants.aln 1,007 LOC) have not yet migrated onto lib/verify_mutants.aln (34 others already have).
+   - Non-Lean bench/verify/ scripts (78,443 LOC): bench/verify/run_verify.aln alone is 14,398 LOC (monolithic runner ripe for modularization/table-driving), and at audit time the Bzip2 and JPEG mutant scripts (1,150 and 1,007 LOC) had not yet migrated onto lib/verify_mutants.aln (34 others already had). Both now use the [shared runner](../../bench/verify/run-mutants.aln).
 3. bench/ml/ (293,411 LOC, 445 files) and rival baselines:
    - bench/ml/ consists of 116,241 LOC of JSON (107 files, including 40 flat JSONs and 49 in bench/ml/results/), 91,153 LOC of Python (140 files), 79,395 LOC of .aln (178 files), and 4,920 LOC of .cu.
    - Python benchmark harnesses inside bench/ml/ exhibit 7.0 percent exact 8-line cross-file duplication

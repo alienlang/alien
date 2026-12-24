@@ -93,7 +93,8 @@ claim. Debt includes uncoupled models and dead lemmas; allow no additions and dr
   modules (`dns_checked`, `tls13_checked`, `ws_checked`) reuse its checked span helper
   (`codec_emit/check-lit-span`). Pair every new security-critical wire validator with mechanical
   `alien-lean` extraction (`@alien-proof: extracted`), exact error-code / round-trip theorems, and a
-  real-production planted-fault mutant suite (`test-*-mutants.aln`).
+  real-production planted-fault mutant suite. Prefer a per-suite `mutants.sexp` registered in
+  [`run-mutants.aln`](../../bench/verify/run-mutants.aln); check it with `--check-manifest`.
 
 ## 4. Hardware Leaves, Translation Validation, Crypto CT & Trust Oracles
 
