@@ -818,13 +818,19 @@
              (harris-scan-span rmap rw rx0 nslots nr y ru rc rd (fx+ x 1) xe thresh floor-r (fx+ nf 1) c2))
            (harris-scan-span rmap rw rx0 nslots nr y ru rc rd (fx+ x 1) xe thresh floor-r nf cand))))))
 
+  ;; Module-private zero-boxing 8-wide ZMM maximum reduction over v[i..end) (avoids 65K cross-module f64 boxings in Harris NMS).
+  (def- harris-row-max ((v &f64-vec) (i i64) (end i64) (mx f64)) -> f64
+    (if (fx>= i end) mx
+      (let ((x (f64-vec-ref v i)))
+        (harris-row-max v (fx+ i 1) end (if (f64> x mx) x mx)))))
+
   ;; Outer 64-pixel 8-wide ZMM block-max skipper for Harris NMS row y (tests each 64-px chunk ONCE!).
   (def- harris-scan-row-off ((rmap &f64-vec) (rw i64) (rx0 i64) (nslots i64) (nr i64) (y i64)
                              (ru i64) (rc i64) (rd i64) (x i64) (xe i64)
                              (thresh f64) (floor-r f64) (nf i64) (cand !f64-vec)) -> !f64-vec
     (if (fx>= x xe) (f64-vec-set cand 0 (f64 nf))
       (let* ((bx (let ((e (fx+ x 64))) (if (fx< e xe) e xe)))
-             (bmax (c/row-max-f64 rmap (fx+ rc x) (fx+ rc bx) thresh)))
+             (bmax (harris-row-max rmap (fx+ rc x) (fx+ rc bx) thresh)))
         (if (or (not (f64> bmax thresh)) (f64< bmax floor-r))
           (harris-scan-row-off rmap rw rx0 nslots nr y ru rc rd bx xe thresh floor-r nf cand)
           (let* (((c1 !f64-vec) (harris-scan-span rmap rw rx0 nslots nr y ru rc rd x bx thresh floor-r nf cand))
