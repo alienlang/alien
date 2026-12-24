@@ -11,6 +11,12 @@ ALIEN_LIB_DIR ?= ../../../lib
 EXTRA_LDFLAGS ?=
 CFLAGS_C11 := -std=c11 -O2 -Wall -Wextra -Werror -pedantic -ffp-contract=off
 
+# Freestanding Typed Alien-S leaf object that every includer of dw_guards.h / dw_arena_manifest.h links.
+LEAF_SRC := ../kernels/rt_c9d_dw_arena_guards_leaves.aln
+LEAF_DEFS := -DALIEN_ML_HAVE_C9D_DW_ARENA_LEAVES
+LEAF_TARGET ?= $(if $(filter Darwin,$(shell uname -s)),aarch64-apple-darwin,$(if $(filter aarch64 arm64,$(shell uname -m)),aarch64-linux,x86-64-linux))
+LEAF_BUILD = "$(ALIEN)" --alien-s --hidden --allow-fp-simd -O2 --verify-ir --target "$(LEAF_TARGET)" --file $(LEAF_SRC) --out-obj
+
 ENGINE_ALN := dw_cuda_ffi.aln dw_state.aln dw_ops_rel.aln dw_ops_vec.aln dw_ffi_reg.aln dw_engine.aln
 PTX_ALN := $(ALIEN_LIB_DIR)/dw_gpu_engine_ptx_core.aln \
            $(ALIEN_LIB_DIR)/dw_gpu_engine_ptx_filter.aln \
@@ -47,22 +53,23 @@ line-gate:
 	echo "[PASS] line-gate: 0 .cu/.cuh and all C/H files <= 350 lines"
 
 c11-check:
-	@printf '#include "dw_arena_manifest.h"\nint dw_c11_abi_ok(const DwConfig *c, DwArenaPlan *p){return dw_compute_plan_inline(c,p);}\n' | $(CC) $(CFLAGS_C11) -I. -fsyntax-only -x c -
+	@printf '#include "dw_arena_manifest.h"\nint dw_c11_abi_ok(const DwConfig *c, DwArenaPlan *p){return dw_compute_plan_inline(c,p);}\n' | $(CC) $(CFLAGS_C11) $(LEAF_DEFS) -I. -fsyntax-only -x c -
 	@echo "[PASS] c11-check: headers clean under -std=c11 -Wall -Wextra -Werror -pedantic"
 
 host-test:
 	@set -e; TD=$$(mktemp -d); trap 'rm -rf "$$TD"' EXIT; \
-	$(CC) $(CFLAGS_C11) -I. test_dw_host_whitebox.c -lm -lpthread -o "$$TD/test_dw_host_c11"; \
+	$(LEAF_BUILD) "$$TD/leaves.o"; \
+	$(CC) $(CFLAGS_C11) $(LEAF_DEFS) -I. test_dw_host_whitebox.c "$$TD/leaves.o" -lm -lpthread -o "$$TD/test_dw_host_c11"; \
 	"$$TD/test_dw_host_c11"; \
 	if printf 'int main(void){return 0;}\n' | $(CC) -fsanitize=address,undefined -x c - -o "$$TD/probe_asan" 2>/dev/null; then \
-	  $(CC) $(CFLAGS_C11) -fsanitize=address,undefined -fno-omit-frame-pointer -I. test_dw_host_whitebox.c -lm -lpthread -o "$$TD/test_dw_host_asan"; \
+	  $(CC) $(CFLAGS_C11) -fsanitize=address,undefined -fno-omit-frame-pointer $(LEAF_DEFS) -I. test_dw_host_whitebox.c "$$TD/leaves.o" -lm -lpthread -o "$$TD/test_dw_host_asan"; \
 	  "$$TD/test_dw_host_asan"; \
 	  echo "[PASS] host-test ASan+UBSan clean"; \
 	else \
 	  echo "[INFO] local libasan not installed; run on a host with libasan for ASan+UBSan+LSan"; \
 	fi; \
 	if printf 'int main(void){return 0;}\n' | $(CC) -fsanitize=thread -x c - -o "$$TD/probe_tsan" 2>/dev/null; then \
-	  $(CC) $(CFLAGS_C11) -fsanitize=thread -I. test_dw_host_whitebox.c -lm -lpthread -o "$$TD/test_dw_host_tsan"; \
+	  $(CC) $(CFLAGS_C11) -fsanitize=thread $(LEAF_DEFS) -I. test_dw_host_whitebox.c "$$TD/leaves.o" -lm -lpthread -o "$$TD/test_dw_host_tsan"; \
 	  "$$TD/test_dw_host_tsan"; \
 	  echo "[PASS] host-test TSan clean"; \
 	else \
