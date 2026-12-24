@@ -525,6 +525,13 @@
             t
             (line-has-ws-token-p ln marker end n)))))))
 
+;; True when any stdout line equals marker exactly as a complete line (rejects substrings and tokens inside longer lines).
+(def- exact-stdout-line-p ((lines (list str)) (marker str)) -> bool
+  (cond
+    ((null lines) nil)
+    ((equal (car lines) marker) t)
+    (t (exact-stdout-line-p (cdr lines) marker))))
+
 ;; True when any stdout line equals marker whole or contains marker as an exact whitespace-delimited token.
 (def- strict-stdout-lines-p ((lines (list str)) (marker str)) -> bool
   (if (null lines)
@@ -535,15 +542,18 @@
         (strict-stdout-lines-p (cdr lines) marker)))))
 
 ;; Runs one test command requiring exit 0, clean stdout/stderr (no [SKIP-SUITE], alien_last_error, or fail lines),
-;; and marker matched strictly as a whole line or exact space/tab-delimited token on stdout only.
-(def- run-strict-marker-check (repo-dir desc argv env-pairs marker tally) (!io !exec)
+;; and marker matched on stdout only (whole line when whole-line is true, else whole line or whitespace-delimited token).
+(def- run-strict-check-impl (repo-dir desc argv env-pairs marker whole-line tally) (!io !exec)
   (let* ((res (sh/exec-in-dir repo-dir env-pairs argv ""))
          (rc (at res 0))
          (stdout (at res 1))
          (stderr (at res 2))
          (out (cat stdout stderr))
          (p-cnt (car tally))
-         (f-cnt (cdr tally)))
+         (f-cnt (cdr tally))
+         (ok-mk (or (not (stringp marker))
+                    (let ((ls (s/split-str stdout "\n")))
+                      (if whole-line (exact-stdout-line-p ls marker) (strict-stdout-lines-p ls marker))))))
     (cond
       ((not (fx= rc 0))
        (print (cat "[FAIL] " desc ": execution exited non-zero (" (str rc) ")"))
@@ -561,13 +571,18 @@
        (print (cat "[FAIL] " desc ": failure line reported"))
        (if (fx> (len out) 0) (print (s/rstrip-nl out)) nil)
        (cons p-cnt (fx+ f-cnt 1)))
-      ((and (stringp marker) (not (strict-stdout-lines-p (s/split-str stdout "\n") marker)))
+      ((not ok-mk)
        (print (cat "[FAIL] " desc ": missing exact stdout marker " marker))
        (if (fx> (len out) 0) (print (s/rstrip-nl out)) nil)
        (cons p-cnt (fx+ f-cnt 1)))
       (t
        (print (cat "[PASS] " desc))
        (cons (fx+ p-cnt 1) f-cnt)))))
+
+;; Runs one test command requiring exit 0, clean stdout/stderr (no [SKIP-SUITE], alien_last_error, or fail lines),
+;; and marker matched strictly as a whole line or exact space/tab-delimited token on stdout only.
+(def- run-strict-marker-check (repo-dir desc argv env-pairs marker tally) (!io !exec)
+  (run-strict-check-impl repo-dir desc argv env-pairs marker nil tally))
 
 ;; Runs one test command requiring exit 0 and marker as a substring of the combined output (see run-check-with).
 (def run-marker-check (repo-dir desc argv env-pairs marker tally) (!io !exec)
@@ -644,7 +659,7 @@
     (list 'o1 'o2 'o1gc 'o2gc)))
 
 ;; Builds file for wasm32-wasip1 -O2 with --wasm-compact --wasm-no-tail-call and verifies marker under Node WASI.
-(def run-wasm32-compact-marker (repo-dir alien tmp-dir name file extra-flags marker tally) (!io !fs-ro !exec)
+(def- run-wasm32-compact-impl (repo-dir alien tmp-dir name file extra-flags marker whole-line tally) (!io !fs-ro !exec)
   (if (pkg-fast-p)
     tally
     (let ((node (sh/sys-which "node")))
@@ -662,16 +677,24 @@
                         "console.error(new TextDecoder().decode(m.subarray(lp,m.indexOf(0,lp))));process.exit(2);}"
                         "process.exitCode=rc;})"
                         ".catch(e=>{console.error(e&&e.message?e.message:e);process.exit(3);});"))
-               (t1 (run-marker-check repo-dir (cat name " build wasm32 compact/no-tail-call -O2")
+               (t1 (run-strict-marker-check repo-dir (cat name " build wasm32 compact/no-tail-call -O2")
                      (append (list alien "-O2" "--target" "wasm32-wasip1" "--wasm-compact" "--wasm-no-tail-call")
                              (append extra-flags (list "--lib-dir" "lib" "--file" file "--out-obj" wout)))
                      nil nil tally)))
           (if (sh/file-p wout)
-            (run-strict-marker-check repo-dir (cat name " wasm32 compact/no-tail-call -O2 (node wasi)")
-              (list node "-e" js wout) nil marker t1)
+            (run-strict-check-impl repo-dir (cat name " wasm32 compact/no-tail-call -O2 (node wasi)")
+              (list node "-e" js wout) nil marker whole-line t1)
             (progn
               (print (cat "[FAIL] " name " wasm32 compact/no-tail-call -O2 (node wasi): missing output " wout))
               (cons (car t1) (fx+ (cdr t1) 1)))))))))
+
+;; Builds file for wasm32-wasip1 -O2 with --wasm-compact --wasm-no-tail-call and verifies marker under Node WASI.
+(def run-wasm32-compact-marker (repo-dir alien tmp-dir name file extra-flags marker tally) (!io !fs-ro !exec)
+  (run-wasm32-compact-impl repo-dir alien tmp-dir name file extra-flags marker nil tally))
+
+;; Builds file for wasm32-wasip1 -O2 with --wasm-compact --wasm-no-tail-call and requires marker as an exact standalone stdout line.
+(def- run-wasm32-compact-exact-line (repo-dir alien tmp-dir name file extra-flags marker tally) (!io !fs-ro !exec)
+  (run-wasm32-compact-impl repo-dir alien tmp-dir name file extra-flags marker t tally))
 
 ;; Compiles snippet src into a temp file under tmp-dir and verifies that build/alien exits non-zero with err-needle.
 (def run-reject-check (repo-dir alien tmp-dir name desc src err-needle tally) (!io !fs !exec)
@@ -2865,6 +2888,27 @@
     (run-wasm32-compact-marker repo-dir alien tmp-dir "rope_crdt_regress" wsrc
       (list "--strict-types" "--caps" "io" "--verify-ir") "ROPECRDT_REGRESS_OK" tally)))
 
+;; Runs h2_ws_test (pinned 392-check digest) and h2_ws_regress_test under Node WASI with --wasm-compact --wasm-no-tail-call --verify-ir.
+(def- run-h2ws-wasm ((repo-dir str) (alien str) (tmp-dir str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs !exec)
+  (let* ((f1 "tests/stdlib/net/h2_ws_test.aln")
+         (f2 "tests/stdlib/net/h2_ws_regress_test.aln")
+         (_h (write-file (sh/path-join tmp-dir "net_test_helpers.aln")
+               (read-file (sh/path-join repo-dir "tests/stdlib/net/net_test_helpers.aln"))))
+         (w1 (sh/path-join tmp-dir "h2_ws_wasi.aln"))
+         (w2 (sh/path-join tmp-dir "h2_ws_regress_wasi.aln"))
+         (_w1 (write-file w1 (cat (s/replace-all (read-file (sh/path-join repo-dir f1)) "(def main () -> str"
+                                    "(def wasm-test-main () -> str")
+                               "\n(def main () -> i64 !io (progn (print (wasm-test-main)) 0))\n")))
+         (_w2 (write-file w2 (cat (s/replace-all (read-file (sh/path-join repo-dir f2)) "(def main () -> str"
+                                    "(def wasm-test-main () -> str")
+                               "\n(def main () -> i64 !io (progn (print (hpack-wasm-main)) 0))\n"))))
+    (->> tally
+      (run-wasm32-compact-exact-line repo-dir alien tmp-dir "h2_ws" w1
+        (list "--strict-types" "--caps" "io" "--verify-ir")
+        "ALL_TESTS_PASSED (392 checks) digest=fe7d929528addcb8c2ca5a98ce2ccb99187e57ce2e93fb57c93ba74f2c7e5dcf")
+      (run-wasm32-compact-exact-line repo-dir alien tmp-dir "h2_ws_regress" w2
+        (list "--strict-types" "--caps" "io" "--verify-ir") "HPACK_REGRESS_WASM_OK"))))
+
 ;; Checks all 14 hot text.rope and store.crdt_rga kernels for 0 opt fallbacks on both x86-64 and AArch64.
 (def- run-ropecrdt-hot-kernels ((repo-dir str) (alien str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !exec)
   (let ((fns "text.rope/c2b,text.rope/c2b-leaf,text.rope/ins-leaf,text.rope/del-leaf,text.rope/char-off,text.rope/char-off-back,text.rope/line-in-leaf,store.crdt_rga/batch-loop-2rep,store.crdt_rga/scatter-2rep,store.crdt_rga/merge-plan-loop,store.crdt_rga/vis-pos,store.crdt_rga/integrate-ins-local,store.crdt_rga/del-direct-12,store.crdt_rga/scan-id-c8-fast"))
@@ -4480,10 +4524,14 @@
     ;; the hostile + mutation-fuzz suite with live Go/Node oracles in every mode and on AArch64, and http2_checked
     ;; conformance on x86-64, AArch64, and Wasm32 compact.
     (sec "http2" '((rat run-pdf-compiles ("http.hpack_huff" "http.hpack" "http.http2_frame" "http.http2_fields" "http.http2" "websocket"))
+      (ra run-opt-fallback-dual "http.hpack_huff" "lib/http/hpack_huff.aln")
+      (ra run-opt-fallback-dual "http.hpack" "lib/http/hpack.aln")
+      (ra run-opt-fallback-dual "h2_ws_test" "tests/stdlib/net/h2_ws_test.aln")
       (ra run-modes "h2_ws RFC 7541/9113/6455 vectors (pinned digest)" "tests/stdlib/net/h2_ws_test.aln" strict
         "ALL_TESTS_PASSED (392 checks) digest=fe7d929528addcb8c2ca5a98ce2ccb99187e57ce2e93fb57c93ba74f2c7e5dcf" all)
       (rat run-pure-a64-marker "h2_ws" "tests/stdlib/net/h2_ws_test.aln"
         "ALL_TESTS_PASSED (392 checks) digest=fe7d929528addcb8c2ca5a98ce2ccb99187e57ce2e93fb57c93ba74f2c7e5dcf")
+      (rat run-h2ws-wasm)
       (ra run-modes "h2_ws_regress review-finding reproducers" "tests/stdlib/net/h2_ws_regress_test.aln" strict "ALL_TESTS_PASSED" all)
       (rat run-pure-a64 "h2_ws_regress" "tests/stdlib/net/h2_ws_regress_test.aln")
       (ra run-modes "h2_ws_r68 GOAWAY race, reset-stream push, pruned tombstone and reserved-stream reproducers"
