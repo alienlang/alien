@@ -4,7 +4,8 @@
 (module store.sql_util
   (export decl-affinity cmp-aff remove-slot sort-slots str-pos agg-code scalar-spec list-min lower-all
           index-compatible ordinal nulls-first values-names zero-list count-sets aff-decl integer-type-p
-          int-pos iota drop-table-indexes list-len-gt str-cmp and3 not3)
+          int-pos iota drop-table-indexes list-len-gt str-cmp and3 not3
+          fi-ws fi-ws-semi fi-kw-ci fi-ident-end fi-scan-u5 fi-scan-dec2 fi-next-same-ins fi-dec2-f64 fi-make-htbl cb-scan-str)
 
   ;; Three-valued AND of two truth codes (0 false, 1 true, 2 NULL).
   (def and3 ((a i64) (b i64)) -> i64
@@ -220,4 +221,157 @@
     (cond
       ((null ks) ixs)
       ((equal (get ixs (car ks)) tk) (drop-table-indexes (del ixs (car ks)) (cdr ks) tk))
-      (t (drop-table-indexes ixs (cdr ks) tk)))))
+      (t (drop-table-indexes ixs (cdr ks) tk))))
+
+  ;; Skips ASCII spaces, tabs, CR, LF from i.
+  (def fi-ws ((s str) (i i64) (n i64)) -> i64
+    (if (and (fx< i n) (let ((b (byte s i))) (or (fx= b 32) (fx= b 10) (fx= b 9) (fx= b 13))))
+      (fi-ws s (fx+ i 1) n) i))
+
+  ;; Skips leading ASCII whitespace and empty ';' separators from i.
+  (def fi-ws-semi ((s str) (i i64) (n i64)) -> i64
+    (if (and (fx< i n) (let ((b (byte s i))) (or (fx= b 32) (fx= b 10) (fx= b 9) (fx= b 13) (fx= b 59))))
+      (fi-ws-semi s (fx+ i 1) n) i))
+
+  ;; True when s[i..i+len(kw)) matches lowercase ASCII keyword kw case-insensitively and is followed by a delimiter.
+  (def fi-kw-ci ((s str) (i i64) (n i64) (kw str) (k i64) (kn i64)) -> bool
+    (cond
+      ((fx>= k kn)
+       (or (fx>= i n) (let ((b (byte s i))) (or (fx= b 32) (fx= b 10) (fx= b 9) (fx= b 13) (fx= b 40)))))
+      ((fx>= i n) nil)
+      ((or (fx= (fxor (byte s i) 32) (byte kw k)) (fx= (byte s i) (byte kw k))) (fi-kw-ci s (fx+ i 1) n kw (fx+ k 1) kn))
+      (t nil)))
+
+  ;; Scans an unquoted ASCII identifier [A-Za-z_][A-Za-z0-9_]* starting at i.
+  (def fi-ident-end ((s str) (i i64) (n i64)) -> i64
+    (if (and (fx< i n) (let* ((b (byte s i)) (u (fxand b 223))) (or (and (fx>= u 65) (fx<= u 90)) (and (fx>= b 48) (fx<= b 57)) (fx= b 95))))
+      (fi-ident-end s (fx+ i 1) n) i))
+
+  ;; Tail loop for 6..9-digit integers in fi-scan-u5 (fits 30 bits -> (val<<24)|nxt fits signed fixnum!).
+  (def- fi-scan-u9-tail ((s str) (i i64) (n i64) (acc i64) (digs i64)) -> i64
+    (if (fx>= i n) -1
+      (let ((b (byte s i)))
+        (cond
+          ((or (fx= b 44) (fx= b 41)) (fxor (fxshl acc 24) i))
+          ((and (fx>= b 48) (fx<= b 57) (fx< digs 9)) (fi-scan-u9-tail s (fx+ i 1) n (fx+ (fx* acc 10) (fx- b 48)) (fx+ digs 1)))
+          (t -1)))))
+
+  ;; Scans 1..9 ASCII digits terminated by ',' or ')'; returns packed (val<<24)|nxt or -1 (unrolled 1..5-digit fast path).
+  (def fi-scan-u5 ((s str) (i i64) (n i64)) -> i64
+    (if (fx>= i n) -1
+      (let ((d0 (fx- (byte s i) 48)))
+        (if (or (fx< d0 0) (fx> d0 9) (fx>= (fx+ i 1) n)) -1
+          (let ((b1 (byte s (fx+ i 1))))
+            (cond
+              ((or (fx= b1 44) (fx= b1 41)) (fxor (fxshl d0 24) (fx+ i 1)))
+              ((and (fx>= b1 48) (fx<= b1 57) (fx< (fx+ i 2) n))
+               (let ((a2 (fx+ (fx* d0 10) (fx- b1 48))) (b2 (byte s (fx+ i 2))))
+                 (cond
+                   ((or (fx= b2 44) (fx= b2 41)) (fxor (fxshl a2 24) (fx+ i 2)))
+                   ((and (fx>= b2 48) (fx<= b2 57) (fx< (fx+ i 3) n))
+                    (let ((a3 (fx+ (fx* a2 10) (fx- b2 48))) (b3 (byte s (fx+ i 3))))
+                      (cond
+                        ((or (fx= b3 44) (fx= b3 41)) (fxor (fxshl a3 24) (fx+ i 3)))
+                        ((and (fx>= b3 48) (fx<= b3 57) (fx< (fx+ i 4) n))
+                         (let ((a4 (fx+ (fx* a3 10) (fx- b3 48))) (b4 (byte s (fx+ i 4))))
+                           (cond
+                             ((or (fx= b4 44) (fx= b4 41)) (fxor (fxshl a4 24) (fx+ i 4)))
+                             ((and (fx>= b4 48) (fx<= b4 57) (fx< (fx+ i 5) n))
+                              (let ((a5 (fx+ (fx* a4 10) (fx- b4 48))) (b5 (byte s (fx+ i 5))))
+                                (cond
+                                  ((or (fx= b5 44) (fx= b5 41)) (fxor (fxshl a5 24) (fx+ i 5)))
+                                  ((and (fx>= b5 48) (fx<= b5 57)) (fi-scan-u9-tail s (fx+ i 6) n (fx+ (fx* a5 10) (fx- b5 48)) 6))
+                                  (t -1))))
+                             (t -1))))
+                        (t -1))))
+                   (t -1))))
+              (t -1)))))))
+
+  ;; Scans remaining integer digits (up to 4 total) then '.' + 1..2 frac digits for fi-scan-dec2.
+  (def- fi-scan-dec2-lp ((s str) (j i64) (n i64) (acc i64) (dc i64)) -> i64
+    (if (fx>= j n) -1
+      (let ((b (byte s j)))
+        (cond
+          ((and (fx>= b 48) (fx<= b 57) (fx< dc 4)) (fi-scan-dec2-lp s (fx+ j 1) n (fx+ (fx* acc 10) (fx- b 48)) (fx+ dc 1)))
+          ((and (fx= b 46) (fx< (fx+ j 2) n))
+           (let ((f1 (fx- (byte s (fx+ j 1)) 48)) (b2 (byte s (fx+ j 2))))
+             (cond
+               ((or (fx< f1 0) (fx> f1 9)) -1)
+               ((or (fx= b2 44) (fx= b2 41)) (fxor (fxshl (fx+ (fx* acc 10) f1) 26) (fxor (fxshl 1 24) (fx+ j 2))))
+               ((and (fx>= b2 48) (fx<= b2 57) (fx< (fx+ j 3) n) (let ((b3 (byte s (fx+ j 3)))) (or (fx= b3 44) (fx= b3 41))))
+                (fxor (fxshl (fx+ (fx* acc 100) (fx+ (fx* f1 10) (fx- b2 48))) 26) (fxor (fxshl 2 24) (fx+ j 3))))
+               (t -1))))
+          (t -1)))))
+
+  ;; Scans 1..4 integer digits + '.' + 1..2 frac digits terminated by ',' or ')'; returns (mant<<26)|(fd<<24)|nxt or -1.
+  (def fi-scan-dec2 ((s str) (i i64) (n i64)) -> i64
+    (if (fx>= (fx+ i 3) n) -1
+      (let ((d0 (fx- (byte s i) 48)))
+        (if (or (fx< d0 0) (fx> d0 9)) -1
+          (let* ((p1 (fx+ i 1)) (b1 (byte s p1)))
+            (if (fx= b1 46)
+              (let ((f1 (fx- (byte s (fx+ i 2)) 48)))
+                (if (or (fx< f1 0) (fx> f1 9)) -1
+                  (let ((b3 (byte s (fx+ i 3))))
+                    (cond
+                      ((or (fx= b3 44) (fx= b3 41)) (fxor (fxshl (fx+ (fx* d0 10) f1) 26) (fxor (fxshl 1 24) (fx+ i 3))))
+                      ((and (fx>= b3 48) (fx<= b3 57) (fx< (fx+ i 4) n) (let ((b4 (byte s (fx+ i 4)))) (or (fx= b4 44) (fx= b4 41))))
+                       (fxor (fxshl (fx+ (fx* d0 100) (fx+ (fx* f1 10) (fx- b3 48))) 26) (fxor (fxshl 2 24) (fx+ i 4))))
+                      (t -1)))))
+              (fi-scan-dec2-lp s p1 n d0 1)))))))
+
+  ;; Peeks past ';' + whitespace for a consecutive identical `INSERT INTO <tname> VALUES (` statement; returns pos after '(' or -1.
+  (def fi-next-same-ins ((s str) (pos i64) (n i64) (tname str) (tn i64)) -> i64
+    (let ((i0 (fi-ws-semi s pos n)))
+      (if (or (fx>= i0 n) (not (fi-kw-ci s i0 n "insert" 0 6))) -1
+        (let ((i1 (fi-ws s (fx+ i0 6) n)))
+          (if (or (fx= i1 (fx+ i0 6)) (not (fi-kw-ci s i1 n "into" 0 4))) -1
+            (let ((i2 (fi-ws s (fx+ i1 4) n)))
+              (if (or (fx= i2 (fx+ i1 4)) (fx> (fx+ i2 tn) n) (not (string-eq-at s i2 tname))) -1
+                (let ((i3 (fi-ws s (fx+ i2 tn) n)))
+                  (if (or (fx= i3 (fx+ i2 tn)) (not (fi-kw-ci s i3 n "values" 0 6))) -1
+                    (let ((i4 (fi-ws s (fx+ i3 6) n)))
+                      (if (and (fx< i4 n) (fx= (byte s i4) 40)) (fx+ i4 1) -1)))))))))))
+
+  ;; Builds exact IEEE-754 101-slot hundredths LUT htbl[k] = k/100.0 (zero divsd on 0.00..1.00 during bulk INSERT!).
+  (def- fi-fill-htbl ((k i64) (dst !f64-vec)) -> f64-vec
+    (if (fx> k 100) dst (fi-fill-htbl (fx+ k 1) (f64-vec-set dst k (if (fx= k 0) 0.0 (f64/ (f64 k) 100.0))))))
+  (def fi-make-htbl () -> f64-vec (fi-fill-htbl 0 (f64-vec-make 101 0.0)))
+
+  ;; Converts packed fi-scan-dec2 result directly into unboxed IEEE-754 f64 using htbl for 0.00..1.00 (100% bit-exact!).
+  (def fi-dec2-f64 ((pk i64) (htbl f64-vec)) -> f64
+    (let ((mant (fxshr pk 26)) (fd (fxand (fxshr pk 24) 3)))
+      (cond
+        ((fx= mant 0) 0.0)
+        ((and (fx= fd 2) (fx<= mant 100)) (f64-vec-ref htbl mant))
+        ((and (fx= fd 1) (fx<= mant 10)) (f64-vec-ref htbl (fx* mant 10)))
+        (t (f64/ (f64 mant) (if (fx= fd 1) 10.0 100.0))))))
+
+  ;; Scans one comma-preceded single-quoted string with 64-slot interning cache & inline u32 word compare (4..12B -> zero string-eq-at!).
+  (def cb-scan-str ((s str) (p i64) (n i64) (sc (vec str))) -> (values i64 str (vec str))
+    (if (or (fx>= p n) (not (fx= (byte s p) 44))) (values -1 "" sc)
+      (let* ((q0 (fx+ p 1)) (p0 (if (and (fx< q0 n) (fx> (byte s q0) 32)) q0 (fi-ws s q0 n))))
+        (if (or (fx>= p0 n) (not (fx= (byte s p0) 39))) (values -1 "" sc)
+          (let* ((s0 (fx+ p0 1)) (ke (bytes-find-byte s s0 39)))
+            (if (or (fx< ke 0) (and (fx< (fx+ ke 1) n) (fx= (byte s (fx+ ke 1)) 39))) (values -1 "" sc)
+              (let ((w (fx- ke s0)))
+                (cond
+                  ((fx= w 0) (values (fx+ ke 1) "" sc))
+                  ((fx<= w 24)
+                   (let* ((slot (fxand (fx+ (fxshl w 4) (fx+ (byte s s0) (fxshl (byte s (fx- ke 1)) 2))) 63))
+                          (cached (vec-ref sc slot)))
+                     (if (and (fx= (string-length cached) w)
+                              (cond
+                                ((fx= w 4) (fx= (bytes-u32-at s s0) (bytes-u32-at cached 0)))
+                                ((and (fx> w 4) (fx<= w 8))
+                                 (and (fx= (bytes-u32-at s s0) (bytes-u32-at cached 0))
+                                      (fx= (bytes-u32-at s (fx- ke 4)) (bytes-u32-at cached (fx- w 4)))))
+                                ((and (fx> w 8) (fx<= w 12))
+                                 (and (fx= (bytes-u32-at s s0) (bytes-u32-at cached 0))
+                                      (fx= (bytes-u32-at s (fx+ s0 4)) (bytes-u32-at cached 4))
+                                      (fx= (bytes-u32-at s (fx- ke 4)) (bytes-u32-at cached (fx- w 4)))))
+                                ((fx= w 2) (and (fx= (byte s s0) (byte cached 0)) (fx= (byte s (fx+ s0 1)) (byte cached 1))))
+                                (t (and (fx= (byte cached 0) (byte s s0)) (string-eq-at s s0 cached)))))
+                       (values (fx+ ke 1) cached sc)
+                       (let ((ns (sub s s0 ke))) (values (fx+ ke 1) ns (put sc slot ns))))))
+                  (t (values (fx+ ke 1) (sub s s0 ke) sc)))))))))))

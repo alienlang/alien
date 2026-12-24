@@ -74,8 +74,7 @@
 
   ;; Binary lower bound of key over the 16-entry window wv (5 comparisons, returning 0..16).
   (def- win-lb ((wv i64-vec) (key i64)) -> i64
-    (let* ((b0 (if (fx< (fxw (i64-vec-ref wv 16)) key) 8 0))
-           (b1 (if (fx< (fxw (i64-vec-ref wv (fxshl (fx+ b0 4) 1))) key) (fx+ b0 4) b0))
+    (let* ((b0 (if (fx< (fxw (i64-vec-ref wv 16)) key) 8 0)) (b1 (if (fx< (fxw (i64-vec-ref wv (fxshl (fx+ b0 4) 1))) key) (fx+ b0 4) b0))
            (b2 (if (fx< (fxw (i64-vec-ref wv (fxshl (fx+ b1 2) 1))) key) (fx+ b1 2) b1))
            (b3 (if (fx< (fxw (i64-vec-ref wv (fxshl (fx+ b2 1) 1))) key) (fx+ b2 1) b2)))
       (if (fx< (fxw (i64-vec-ref wv (fxshl b3 1))) key) (fx+ b3 1) b3)))
@@ -130,72 +129,47 @@
            (v (if hit (rd st (fx+ w 1)) 0)))
       (wr (wr (wr st (mx serv) 1) (pg/pager-ix-found) (if hit 1 0)) (pg/pager-ix-val) v)))
 
-  ;; Mapped leaf point lookup fallback through per-word reads when the 16-entry window misses.
-  (def- mleaf-get-words ((st !i64-vec) (h i64) (poff i64) (eb i64) (n i64) (key i64) (lo i64) (hi i64)) -> !i64-vec
-    (!fs-ro)
-    (let* ((pos (mlb-ix h poff eb n key lo hi))
-           (rk (if (fx< pos n) (fd-mmap-read-i64 h (fx+ poff (fxshl (fx+ eb (fxshl pos 1)) 3))) 0))
-           (rv (if (fx< pos n) (fd-mmap-read-i64 h (fx+ poff (fxshl (fx+ eb (fx+ 1 (fxshl pos 1))) 3))) 0)))
-      (if (not (and (fixnump rk) (fixnump rv)))
-        (wr st (mx serv) 0)
-        (let ((hit (and (fx< pos n) (fx= rk key))))
-          (wr (wr (wr st (mx serv) 1) (pg/pager-ix-found) (if hit 1 0)) (pg/pager-ix-val) (if hit rv 0))))))
+  ;; Mapped leaf point lookup: zero-alloc interpolation + +/-1 check + gallop via fd-mmap-read-i64 (0 heap alloc, 0 rk re-read on hit!).
+  (def- mleaf-get-near ((st !i64-vec) (h i64) (poff i64) (eb i64) (n i64) (key i64) (lo i64) (hi i64)) -> !i64-vec (!fs-ro)
+    (let* ((base (fx+ poff (fxshl eb 3)))
+           (hint (and (fx>= n 8) (fx<= lo key) (fx< key hi) (fx>= lo -288230376151711744)
+                      (fx<= hi 288230376151711744) (fx<= (fx- hi lo) 1125899906842624)))
+           (g0 (if hint (fx/ (fx* (fx- key lo) n) (fx- hi lo)) 0))
+           (g (if (fx>= g0 n) (fx- n 1) g0))
+           (goff (fx+ base (fxshl g 4)))
+           (kg (if hint (fd-mmap-read-i64 h goff) 0)))
+      (cond
+        ((and hint (not (fixnump kg))) (wr st (mx serv) 0))
+        ((and hint (fx= kg key))
+         (let ((rv (fd-mmap-read-i64 h (fx+ goff 8))))
+           (if (not (fixnump rv)) (wr st (mx serv) 0)
+             (wr (wr (wr st (mx serv) 1) (pg/pager-ix-found) 1) (pg/pager-ix-val) rv))))
+        (t
+         (let* ((pos
+                  (cond
+                    ((not hint) (mlb-ix h poff eb n key lo hi))
+                    ((fx< kg key)
+                     (let ((g1 (fx+ g 1))) (cond ((fx>= g1 n) n) ((fx>= (mrd h (fx+ goff 16)) key) g1) (t (mup-ix h poff eb n key g1 2)))))
+                    ((fx<= g 0) 0)
+                    (t
+                     (let ((gm (fx- g 1))) (if (fx< (mrd h (fx- goff 16)) key) g (mdown-ix h poff eb key gm 2))))))
+                (po (fx+ base (fxshl pos 4)))
+                (rk (if (fx< pos n) (fd-mmap-read-i64 h po) 0))
+                (rv (if (fx< pos n) (fd-mmap-read-i64 h (fx+ po 8)) 0)))
+           (if (not (and (fixnump rk) (fixnump rv))) (wr st (mx serv) 0)
+             (let ((hit (and (fx< pos n) (fx= rk key))))
+               (wr (wr (wr st (mx serv) 1) (pg/pager-ix-found) (if hit 1 0)) (pg/pager-ix-val) (if hit rv 0)))))))))
 
-  ;; Mapped leaf point lookup: one 16-entry window read (32 words = 4 cache lines) with 5-compare binary search.
-  (def- mleaf-get-win ((st !i64-vec) (h i64) (poff i64) (eb i64) (n i64) (key i64) (lo i64) (hi i64)) -> !i64-vec
-    (!fs-ro)
-    (if (and (fx>= n 16) (fx<= lo key) (fx< key hi) (fx>= lo -288230376151711744)
-             (fx<= hi 288230376151711744) (fx<= (fx- hi lo) 1125899906842624))
-      (let* ((g (fx/ (fx* (fx- key lo) n) (fx- hi lo)))
-             (a (cond ((fx> g (fx- n 9)) (fx- n 16)) ((fx> g 7) (fx- g 7)) (t 0)))
-             (wv (fd-mmap-read-i64-vec h (fx+ poff (fxshl (fx+ eb (fxshl a 1)) 3)) 32))
-             (j (win-lb wv key))
-             (ok (and (or (fx= a 0) (fx< (fxw (i64-vec-ref wv 0)) key)) (or (fx< j 16) (fx= (fx+ a 16) n)))))
-        (if ok
-          (let* ((rk (if (fx< j 16) (i64-vec-ref wv (fxshl j 1)) 0))
-                 (rv (if (fx< j 16) (i64-vec-ref wv (fx+ (fxshl j 1) 1)) 0)))
-            (if (not (and (fixnump rk) (fixnump rv)))
-              (wr st (mx serv) 0)
-              (let ((hit (and (fx< j 16) (fx= rk key))))
-                (wr (wr (wr st (mx serv) 1) (pg/pager-ix-found) (if hit 1 0)) (pg/pager-ix-val) (if hit rv 0)))))
-          (mleaf-get-words st h poff eb n key lo hi)))
-      (mleaf-get-words st h poff eb n key lo hi)))
-
-  ;; Mapped internal child selection for mode (0 = get, 1 = scan, 2 = run) using a 16-entry window or per-word fallback.
+  ;; Zero-alloc mapped internal child selection for mode (0 = get, 1 = scan, 2 = run).
   (def- mchild-map-step ((st !i64-vec) (h i64) (poff i64) (eb i64) (n i64) (key i64) (depth i64) (lo i64) (hi i64)
                          (left i64) (mode i64)) -> !i64-vec (!fs-ro)
-    (let* ((k1 (fx+ key 1))
-           (use-win (and (fx>= n 16) (fx< key (FIXMAX)) (fx<= lo k1) (fx< k1 hi) (fx>= lo -288230376151711744)
-                         (fx<= hi 288230376151711744) (fx<= (fx- hi lo) 1125899906842624))))
-      (if use-win
-        (let* ((g (fx/ (fx* (fx- k1 lo) n) (fx- hi lo)))
-               (a (cond ((fx> g (fx- n 9)) (fx- n 16)) ((fx> g 7) (fx- g 7)) (t 0)))
-               (wv (fd-mmap-read-i64-vec h (fx+ poff (fxshl (fx+ eb (fxshl a 1)) 3)) 32))
-               (j (win-lb wv k1))
-               (i (fx+ a j))
-               (ok (and (or (fx= a 0) (and (fx> j 0) (fx< (fxw (i64-vec-ref wv 0)) k1))) (or (fx< j 16) (fx= i n)))))
-          (if ok
-            (let ((c (if (fx= i 0) left (fxw (i64-vec-ref wv (fx- (fxshl j 1) 1)))))
-                  (clo (if (fx= i 0) lo (fxw (i64-vec-ref wv (fxshl (fx- j 1) 1)))))
-                  (chi (if (fx< j 16) (fxw (i64-vec-ref wv (fxshl j 1))) hi)))
-              (cond
-                ((fx= mode 0) (mdesc-get st c key (fx+ depth 1) clo (if (fx< i n) chi hi)))
-                ((fx= mode 1) (mdesc-scan st c key (fx+ depth 1) clo (if (fx< i n) chi hi)))
-                (t (mdesc-run st c key (fx+ depth 1) clo (if (fx< i n) chi hi)))))
-            (mchild-map-words st h poff eb n key depth lo hi left mode)))
-        (mchild-map-words st h poff eb n key depth lo hi left mode))))
-
-  ;; Per-word fallback for mapped internal child selection.
-  (def- mchild-map-words ((st !i64-vec) (h i64) (poff i64) (eb i64) (n i64) (key i64) (depth i64) (lo i64) (hi i64)
-                          (left i64) (mode i64)) -> !i64-vec (!fs-ro)
     (let* ((i (if (fx< key (FIXMAX)) (mlb-ix h poff eb n (fx+ key 1) lo hi) n))
            (c (if (fx= i 0) left (mrd h (fx+ poff (fxshl (fx+ eb (fx- (fxshl i 1) 1)) 3)))))
            (clo (if (fx= i 0) lo (mrd h (fx+ poff (fxshl (fx+ eb (fxshl (fx- i 1) 1)) 3)))))
            (chi (if (fx< i n) (mrd h (fx+ poff (fxshl (fx+ eb (fxshl i 1)) 3))) hi)))
-      (cond
-        ((fx= mode 0) (mdesc-get st c key (fx+ depth 1) clo chi))
-        ((fx= mode 1) (mdesc-scan st c key (fx+ depth 1) clo chi))
-        (t (mdesc-run st c key (fx+ depth 1) clo chi)))))
+      (cond ((fx= mode 0) (mdesc-get st c key (fx+ depth 1) clo chi))
+            ((fx= mode 1) (mdesc-scan st c key (fx+ depth 1) clo chi))
+            (t (mdesc-run st c key (fx+ depth 1) clo chi)))))
 
   ;; Sync mapped-leaf header cache epoch against (writes, h); clears st[35648..68415] (32K slots) only on WAL clobber or epoch wrap.
   (def- mcache-sync ((st !i64-vec) (h i64)) -> !i64-vec
@@ -231,7 +205,7 @@
         ((fx= ty 2)
          (let* ((rr0 (if (and (fixnump rr) (fx= rr 0)) 1 0))
                 ((st !i64-vec) (mcache-put st0 h pid start n rr0)))
-           (mleaf-get-win st h poff eb n key lo hi)))
+           (mleaf-get-near st h poff eb n key lo hi)))
         ((and (fx= ty 1) (fx< (rd-fx st0 (mx wc)) (WARM)))
          (let ((w (fx+ (rd-fx st0 (mx wc)) 1))) (wr (wr st0 (mx wc) w) (mx serv) 0)))
         ((and (fx= ty 1) (fixnump w5r)) (mchild-map-step st0 h poff eb n key depth lo hi w5r 0))
@@ -247,7 +221,7 @@
         (let ((ent (rd-fx st (fx+ 35648 (fxand pid 32767)))))
           (if (fx= (fxshr ent 17) (fxor (fxshl ep 20) pid))
             (let ((eb (fx+ 8 (fxshl (fxand (fxshr ent 9) 255) 1))) (n (fxand (fxshr ent 1) 255)))
-              (mleaf-get-win st h (fxshl pid 12) eb n key lo hi))
+              (mleaf-get-near st h (fxshl pid 12) eb n key lo hi))
             (mdesc-get-map-miss st h pid key depth lo hi)))
         (mdesc-get-map-miss st h pid key depth lo hi))))
 

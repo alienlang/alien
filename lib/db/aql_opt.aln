@@ -456,11 +456,13 @@
   (def- cells ((r (vec dbt/DbVal)) (i i64) (acc (list dbt/DbVal))) -> (list dbt/DbVal)
     (if (fx= i (len r)) acc (cells r (fx+ i 1) (cons (at r i) acc))))
 
-  ;; Fast-path row concatenation for 2+2 rows; falls back to cells/reverse/apply vec.
+  ;; Fast-path row concatenation for 2+2 and 4+2 rows; falls back to cells/reverse/apply vec.
   (def- join-concat ((l (vec dbt/DbVal)) (r (vec dbt/DbVal))) -> (vec dbt/DbVal)
-    (if (and (fx= (len l) 2) (fx= (len r) 2))
-      (vec (at l 0) (at l 1) (at r 0) (at r 1))
-      (apply vec (reverse (cells r 0 (cells l 0 nil))))))
+    (let ((nl (len l)) (nr (len r)))
+      (cond
+        ((and (fx= nl 2) (fx= nr 2)) (vec (at l 0) (at l 1) (at r 0) (at r 1)))
+        ((and (fx= nl 4) (fx= nr 2)) (vec (at l 0) (at l 1) (at l 2) (at l 3) (at r 0) (at r 1)))
+        (t (apply vec (reverse (cells r 0 (cells l 0 nil))))))))
 
   ;; Emit one row against a whole equal-key group, retaining duplicates.
   (def- emit ((l (vec dbt/DbVal)) (rs (list (vec dbt/DbVal))) (acc (list (vec dbt/DbVal)))) -> (list (vec dbt/DbVal))
@@ -520,6 +522,32 @@
   (def- any-pk-scan-leaf-rel ((b Node)) -> (? Relation)
     (if (fx< (node-sorted b) 0) nil (match (node-physical b) ((Leaf rb (Scan)) rb) (_ nil))))
 
+  ;; True when all join key pairs (lk, rk) match with joinable non-NULL/non-NaN equality between l and r.
+  (def- pk-keys-eq ((l (vec dbt/DbVal)) (r (vec dbt/DbVal)) (lk (list i64)) (rk (list i64))) -> bool
+    (if (null lk) t
+      (let ((a (at l (car lk))) (b (at r (car rk))))
+        (if (and (joinable a) (joinable b) (fx= (aq/aql-val-cmp a b) 0))
+          (pk-keys-eq l r (cdr lk) (cdr rk)) nil))))
+
+  ;; Direct O(|ls|) PK-HAMT probe join (zero range-scan, zero hash-map build, zero intermediate lists!).
+  (def- pk-probe-join ((ls (list (vec dbt/DbVal))) (rrows (map i64 dbt/DbRow)) (pred aq/AqlPred)
+                       (bcol i64) (lk (list i64)) (rk (list i64)) (multi bool) (acc (list (vec dbt/DbVal))))
+      -> (list (vec dbt/DbVal))
+    (if (null ls) (reverse acc)
+      (let ((lr (car ls)))
+        (if (and (fx>= bcol 0) (fx< bcol (len lr)))
+          (match (at lr bcol)
+            ((dbt/DbInt x)
+             (let ((rr (get rrows x)))
+               (if (null rr)
+                 (pk-probe-join (cdr ls) rrows pred bcol lk rk multi acc)
+                 (let ((rv (dbt/dbrow-vals rr)))
+                   (pk-probe-join (cdr ls) rrows pred bcol lk rk multi
+                     (if (and (pred-ok-1 pred rv) (or (not multi) (pk-keys-eq lr rv lk rk)))
+                       (cons (join-concat lr rv) acc) acc))))))
+            (_ (pk-probe-join (cdr ls) rrows pred bcol lk rk multi acc)))
+          (pk-probe-join (cdr ls) rrows pred bcol lk rk multi acc)))))
+
   ;; Strictly self-tail-recursive physical tree executor (O(1) stack on Wasm32 --wasm-no-tail-call).
   (def- execute-loop ((snap st/DbSnap) (work (list ExecWork)) (vals (list (list (vec dbt/DbVal)))))
       -> (list (vec dbt/DbVal))
@@ -538,12 +566,16 @@
                 (execute-loop snap (cons (EwEval a) (cons (EwJoinPk a b rb-p lk rk bcol merge swap) (cdr work))) vals)
                 (execute-loop snap (cons (EwEval a) (cons (EwEval b) (cons (EwJoin a b lk rk merge swap) (cdr work)))) vals))))))
         ((EwJoinPk a b rb lk rk bcol merge swap)
-         (let* ((ls (car vals)) (bnds (if (null ls) nil (int-key-bounds-any ls bcol 0 0 nil)))
-                (joined (if (null bnds)
-                          nil
-                          (let* ((rs0 (access-rows snap (relation-table rb) (UsePk (car bnds) (cdr bnds))))
-                                 (rs (aq/aql-filter rs0 (relation-where rb))))
-                            (if (null rs) nil (join-rows a b ls rs lk rk merge swap))))))
+         (let* ((ls (car vals))
+                (rtd (if (and (not (null ls)) (or merge (not swap) (null (cdr ls)))) (get (st/dbsnap-tables snap) (relation-table rb)) nil))
+                (joined (cond
+                          ((null ls) nil)
+                          ((not (null rtd))
+                           (pk-probe-join ls (st/tabledata-rows rtd) (relation-where rb) bcol lk rk (pairp (cdr lk)) nil))
+                          (t (let ((bnds (int-key-bounds-any ls bcol 0 0 nil)))
+                               (if (null bnds) nil
+                                 (let ((rs (aq/aql-filter (access-rows snap (relation-table rb) (UsePk (car bnds) (cdr bnds))) (relation-where rb))))
+                                   (if (null rs) nil (join-rows a b ls rs lk rk merge swap)))))))))
            (execute-loop snap (cdr work) (cons joined (cdr vals)))))
         ((EwJoin a b lk rk merge swap)
          (let ((rs (car vals)) (ls (car (cdr vals))))

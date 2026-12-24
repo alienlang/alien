@@ -236,7 +236,7 @@
                          (nr i64) (cap i64)) -> (res/Result (tuple i64-vec f64-vec) s/DwErr)
     (if (fx< (len (vec-ref ctx 9)) 0)
       (qdg-handoff-chk acc ctx kv k-bm av a-bm nr cap)
-      (qdg-chunk ctx kv k-bm av a-bm 0 nr cap
+      (qdg-chunk ctx kv k-bm av a-bm 0 (fx+ nr 0) (fx+ cap 0)
                  (qdg-unpack-cnts acc 0 cap (i64-vec-make cap 0))
                  (qdg-unpack-sums acc 0 cap (s/dw-make-f64-vec-mut cap 0.0)))))
 
@@ -278,7 +278,7 @@
          (if (null nx)
            (res/Ok (vec cnts sums))
            (qdg-chunk (vec-ref nx 0) (vec-ref nx 1) (vec-ref nx 2) (vec-ref nx 3) (vec-ref nx 4)
-                      0 (vec-ref nx 5) cap cnts sums))))
+                     0 (fx+ (vec-ref nx 5) 0) (fx+ cap 0) cnts sums))))
       ((c/dw-valid-get k-bm i)
        (let ((g (i32-vec-ref kv i)))
          (if (or (fx< g 0) (fx>= g cap))
@@ -308,7 +308,7 @@
                 (if (null nx)
                   (res/Ok (vec cnts sums))
                   (qdg-chunk (vec-ref nx 0) (vec-ref nx 1) (vec-ref nx 2) (vec-ref nx 3) (vec-ref nx 4)
-                             0 (vec-ref nx 5) max-cap cnts sums)))))))))
+                             0 (fx+ (vec-ref nx 5) 0) (fx+ max-cap 0) cnts sums)))))))))
 
   ;; Execute a schema-checked staged low-card DirectArray GROUP BY COUNT/SUM query.
   (def dw-qdg-run ((expected s/DwSchema) (tbl c/DwTable) (key-col i64) (amt-col i64) (max-cap i64))
