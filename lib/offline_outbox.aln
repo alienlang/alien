@@ -1,0 +1,557 @@
+;;; Pure local-first registers and an idempotent FIFO over the ADML v1 log.
+;;; Persist deltas in order. Publish a compacted replacement atomically with its
+;;; fresh salt, required LSN and client sequence floor; never append it to the old log.
+(module offline_outbox
+  (import result :as res)
+  (import macros :only (let-result))
+  (import json :as json)
+  (import db_mobile.log :as adml)
+  (import db_mobile.registers :as reg)
+  (import db_mobile.scalar :as sl)
+  (export
+    MO-MAX-PENDING MO-MAX-DEDUP MO-MAX-WAL-FRAMES
+    MoErr MoBadArg MoClockErr MoWalErr MoOutboxFull MoCorruptFrame mo-err-msg
+    LwwEntry make-lwwentry lwwentry-p lwwentry-ver lwwentry-val lww-entry-join
+    MaxCrdt max-crdt-empty max-crdt-get max-crdt-bump max-crdt-merge
+    QueuedOp make-queuedop queuedop-p queuedop-seq queuedop-op-id queuedop-kind
+    queuedop-target queuedop-value queuedop-payload
+    MobileOutbox mobileoutbox-p mobileoutbox-device-id mobileoutbox-replica-id
+    mobileoutbox-next-lsn mobileoutbox-hlc mobileoutbox-quarantined mobileoutbox-lost-bytes
+    mobileoutbox-server-seq mobileoutbox-next-client-seq mobileoutbox-hlc-merges
+    mobileoutbox-lww mobileoutbox-max-crdt
+    mo-init mo-wal-byte-len mo-wal-bytes mo-take-unflushed mo-compact
+    mo-pending-count mo-acked-count mo-has-pending? mo-is-acked?
+    mo-get-lww mo-get-max mo-pending-ops
+    mo-put-lww mo-bump-max mo-enqueue-op mo-enqueue-auto
+    mo-apply-push-ack mo-merge-remote-lww mo-merge-remote-max
+    mo-recover-from-wal mo-recover-from-wal-at mo-status-json)
+
+  ;; Maximum number of unacknowledged operations.
+  (def MO-MAX-PENDING () -> i64 256)
+  ;; FIFO horizon for retry suppression.
+  (def MO-MAX-DEDUP () -> i64 1024)
+  ;; Match the scanner budget so every successful append remains recoverable.
+  (def MO-MAX-WAL-FRAMES () -> i64 65536)
+
+  ;; Callers can distinguish backpressure from malformed data and clock failures.
+  (data MoErr
+    (MoBadArg (msg str))
+    (MoClockErr (err reg/RegErr))
+    (MoWalErr (msg str))
+    (MoOutboxFull)
+    (MoCorruptFrame (msg str)))
+
+  ;; Short diagnostics for host logs.
+  (def mo-err-msg ((e MoErr)) -> str
+    (match e
+      ((MoBadArg m) (cat "offline-outbox: bad arg: " m))
+      ((MoClockErr ce) (reg/reg-err-msg ce))
+      ((MoWalErr m) (cat "offline-outbox: wal error: " m))
+      ((MoOutboxFull) "offline-outbox: pending outbox full")
+      ((MoCorruptFrame m) (cat "offline-outbox: corrupt frame: " m))))
+
+  ;; A register is ordered by version, then by unsigned UTF-8 bytes.
+  (struct LwwEntry (ver reg/RegVer) (val str))
+
+  ;; Resolve even equal-version conflicts independently of delivery order.
+  (def- bytes-ge? ((a str) (b str) (i i64)) -> bool
+    (cond
+      ((fx>= i (len b)) t)
+      ((fx>= i (len a)) nil)
+      ((fx= (byte a i) (byte b i)) (bytes-ge? a b (fx+ i 1)))
+      (t (fx> (byte a i) (byte b i)))))
+
+  ;; Commutative, associative, idempotent LWW join.
+  (def lww-entry-join ((a LwwEntry) (b LwwEntry)) -> LwwEntry
+    (let ((vc (reg/regver-cmp (lwwentry-ver a) (lwwentry-ver b))))
+      (if (or (fx> vc 0) (and (fx= vc 0) (bytes-ge? (lwwentry-val a) (lwwentry-val b) 0))) a b)))
+
+  ;; Absence is below every counter value, including negative values.
+  (type MaxCrdt (map str i64))
+  ;; Start without any observations.
+  (def max-crdt-empty () -> MaxCrdt (map))
+  ;; Read a counter with an explicit fallback for absence.
+  (def max-crdt-get ((m MaxCrdt) (k str) (default-val i64)) -> i64 (get-or m k default-val))
+  ;; Report whether this observation advanced the register.
+  (def max-crdt-bump ((m MaxCrdt) (k str) (v i64)) -> (pair MaxCrdt bool)
+    (if (and (has m k) (fx<= v (get-or m k 0))) (cons m nil) (cons (put m k v) t)))
+
+  ;; Fold just the smaller HAMT into the larger one, without sorting or enumerating its keys first.
+  (def max-crdt-merge ((a MaxCrdt) (b MaxCrdt)) -> MaxCrdt
+    (let ((large-a (fx>= (len a) (len b))))
+      (map-fold (lambda ((dst MaxCrdt) (k str) (v i64)) -> MaxCrdt (car (max-crdt-bump dst k v)))
+                (if large-a a b) (if large-a b a))))
+
+  ;; Immutable mutation awaiting a server acknowledgement.
+  (struct QueuedOp (seq i64) (op-id str) (kind str) (target str) (value i64) (payload str))
+  ;; Intrusive links allow out-of-order acknowledgements without scanning the FIFO.
+  (struct QNode (op QueuedOp) (prev i64) (next i64))
+  ;; The next slot is the oldest when full. Slot numbers never grow across checkpoints.
+  (struct Ring (ids (map str i64)) (slots (map i64 str)) (next i64))
+
+  ;; A recovered prefix is one chunk. New chunks share the complete immutable tail.
+  (struct MobileOutbox
+    (device-id str) (replica-id i64) (wal-salt str)
+    (wal-chunks (list str)) (wal-byte-len i64) (dirty-bytes i64) (next-lsn i64) (lost-bytes i64)
+    (hlc reg/Hlc) (server-seq i64) (next-client-seq i64) (hlc-merges i64) (quarantined bool)
+    (pending-by-id (map str i64)) (pend-nodes (map i64 QNode)) (pend-head i64) (pend-tail i64)
+    (acked Ring) (lww (map str LwwEntry)) (max-crdt MaxCrdt))
+
+  ;; User writes leave 96 KiB, enough to acknowledge a full queue of maximally escaped IDs in one call.
+  ;; Acknowledgements, watermarks and checkpoints may use the full log.
+  (def- user-log-bytes () -> i64 (fx- (adml/ADML-MAX-LOG-BYTES) 98304))
+
+  ;; Identifiers and operation kinds share the printable ASCII wire contract.
+  (def- clean-id-loop ((s str) (i i64)) -> bool
+    (if (fx>= i (len s)) t
+      (let ((b (byte s i))) (and (fx>= b 32) (fx<= b 126) (clean-id-loop s (fx+ i 1))))))
+  ;; Check length before inspecting bytes.
+  (def- token? ((s str) (limit i64)) -> bool
+    (and (fx> (len s) 0) (fx<= (len s) limit) (clean-id-loop s 0)))
+  ;; Short names let generated IDs fit. Excluding ':' makes device:seq:kind:target parse only one way,
+  ;; so different device IDs cannot generate the same operation ID.
+  (def- name? ((s str)) -> bool (and (token? s 40) (fx< (string-find s ":" 0) 0)))
+  ;; A generated ID needs at most 40 + 1 + 19 + 1 + 40 + 1 + 20 = 122 bytes.
+  (def- valid-op-id? ((s str)) -> bool (token? s 128))
+  ;; Bound raw input before UTF-8 validation or JSON escaping (at most 6x expansion).
+  (def- text? ((s str)) -> bool
+    (and (fx<= (len s) (adml/ADML-MAX-FRAME-BYTES)) (sl/dbm-utf8-valid-p s)))
+  ;; Reject over-escaped input without building an oversized string. append-wal checks envelope bytes too.
+  (def- fits? ((a str) (b str) (c str)) -> bool
+    (let* ((limit (fx- (adml/ADML-MAX-FRAME-BYTES) (adml/ADML-FRAME-OVERHEAD)))
+           (r1 (json/json-escaped-slice-rem a 0 (len a) limit))
+           (r2 (json/json-escaped-slice-rem b 0 (len b) r1)))
+      (fx>= (json/json-escaped-slice-rem c 0 (len c) r2) 0)))
+  ;; Register keys are never empty.
+  (def- key? ((s str)) -> bool (and (fx> (len s) 0) (text? s)))
+
+  ;; A fresh header is itself unflushed until the host persists it.
+  (def mo-init ((device-id str) (replica-id i64) (wal-salt str)) -> (res/Result MobileOutbox MoErr)
+    (cond
+      ((not (name? device-id)) (res/Err (MoBadArg "device-id: 1..40 printable ASCII bytes, no ':'")))
+      ((fx< replica-id 1) (res/Err (MoBadArg "replica-id must be positive")))
+      ((not (fx= (len wal-salt) 8)) (res/Err (MoBadArg "expected an 8-byte salt")))
+      (t (match (adml/adml-header-encode 1 wal-salt 1)
+           ((res/Err e) (res/Err (MoWalErr e)))
+           ((res/Ok hdr)
+            (res/Ok (make-mobileoutbox device-id replica-id wal-salt (list hdr) (len hdr) (len hdr) 1 0
+                                       (reg/hlc-zero) 0 1 0 nil (map) (map) 0 0
+                                       (make-ring (map) (map) 0) (map) (max-crdt-empty))))))))
+
+  ;; O(1) length, including header and frame overhead.
+  (def mo-wal-byte-len ((st MobileOutbox)) -> i64 (mobileoutbox-wal-byte-len st))
+  ;; Reverse only references to the requested suffix, stopping at a chunk boundary.
+  (def- chronological ((xs (list str)) (n i64) (acc (list str))) -> (list str)
+    (if (fx= n 0) acc (chronological (cdr xs) (fx- n (len (car xs))) (cons (car xs) acc))))
+  ;; Copy each byte exactly once into the pre-sized output.
+  (def- flatten ((xs (list str)) (out !strbuf)) -> str
+    (if (null xs) (strbuf-to-str out) (flatten (cdr xs) (strbuf-push-str! out (car xs)))))
+  ;; Produce a complete image only on request, in O(W).
+  (def mo-wal-bytes ((st MobileOutbox)) -> str
+    (flatten (reverse (mobileoutbox-wal-chunks st)) (strbuf-new (mo-wal-byte-len st))))
+  ;; Return (clean state . new bytes) in O(delta). Adopt the state only after the host flush succeeds.
+  (def mo-take-unflushed ((st MobileOutbox)) -> (pair MobileOutbox str)
+    (let ((n (mobileoutbox-dirty-bytes st)))
+      (if (fx= n 0) (cons st "")
+        (cons (mobileoutbox-with-dirty-bytes st 0)
+              (flatten (chronological (mobileoutbox-wal-chunks st) n nil) (strbuf-new n))))))
+
+  ;; Refuse frame and byte limits before linking a frame; cost is independent of prior log length.
+  (def- append-wal ((st MobileOutbox) (opcode i64) (payload str) (byte-cap i64)) -> (res/Result MobileOutbox MoErr)
+    (let ((lsn (mobileoutbox-next-lsn st)))
+      (cond
+        ((fx> lsn (MO-MAX-WAL-FRAMES)) (res/Err (MoWalErr "frame ceiling exceeded")))
+        ((fx> (fx+ (len payload) (adml/ADML-FRAME-OVERHEAD)) (adml/ADML-MAX-FRAME-BYTES))
+         (res/Err (MoWalErr "escaped payload too large")))
+        (t (match (adml/adml-frame-encode (mobileoutbox-wal-salt st) opcode lsn payload)
+             ((res/Err e) (res/Err (MoWalErr e)))
+             ((res/Ok frame)
+              (let ((size (fx+ (mo-wal-byte-len st) (len frame))))
+                (if (fx> size byte-cap) (res/Err (MoWalErr "log byte ceiling exceeded"))
+                  (let* ((s1 (mobileoutbox-with-wal-chunks st (cons frame (mobileoutbox-wal-chunks st))))
+                         (s2 (mobileoutbox-with-wal-byte-len s1 size))
+                         (s3 (mobileoutbox-with-dirty-bytes s2 (fx+ (mobileoutbox-dirty-bytes st) (len frame)))))
+                    (res/Ok (mobileoutbox-with-next-lsn s3 (fx+ lsn 1))))))))))))
+
+  ;; Number of unacknowledged operations.
+  (def mo-pending-count ((st MobileOutbox)) -> i64 (len (mobileoutbox-pending-by-id st)))
+  ;; Number of retained retry IDs.
+  (def mo-acked-count ((st MobileOutbox)) -> i64 (len (ring-ids (mobileoutbox-acked st))))
+  ;; Membership in the live FIFO.
+  (def mo-has-pending? ((st MobileOutbox) (id str)) -> bool (has (mobileoutbox-pending-by-id st) id))
+  ;; Membership in the bounded retry history.
+  (def mo-is-acked? ((st MobileOutbox) (id str)) -> bool (has (ring-ids (mobileoutbox-acked st)) id))
+  ;; The two ID sets must remain disjoint.
+  (def- known? ((st MobileOutbox) (id str)) -> bool (or (mo-has-pending? st id) (mo-is-acked? st id)))
+  ;; Lookup without inventing an empty register.
+  (def mo-get-lww ((st MobileOutbox) (key str)) -> (res/Option LwwEntry)
+    (let ((v (get (mobileoutbox-lww st) key))) (if (null v) (res/None) (res/Some v))))
+  ;; Read a monotone counter.
+  (def mo-get-max ((st MobileOutbox) (key str) (default-val i64)) -> i64
+    (max-crdt-get (mobileoutbox-max-crdt st) key default-val))
+  ;; Follow predecessor links from tail to head to build a FIFO list directly.
+  (def- drain-loop ((nodes (map i64 QNode)) (cur i64) (acc (list QueuedOp))) -> (list QueuedOp)
+    (if (fx= cur 0) acc
+      (let ((nd (get nodes cur))) (drain-loop nodes (qnode-prev nd) (cons (qnode-op nd) acc)))))
+  ;; Ordered pending operations in O(k).
+  (def mo-pending-ops ((st MobileOutbox)) -> (list QueuedOp)
+    (drain-loop (mobileoutbox-pend-nodes st) (mobileoutbox-pend-tail st) nil))
+
+  ;; Link only validated, strictly increasing sequences. Gaps from automatic ID probing are intentional.
+  (def- queue-push-mem ((st MobileOutbox) (op QueuedOp)) -> MobileOutbox
+    (let* ((seq (queuedop-seq op)) (tail (mobileoutbox-pend-tail st))
+           (nodes (mobileoutbox-pend-nodes st))
+           (ns (if (fx= tail 0) nodes (put nodes tail (qnode-with-next (get nodes tail) seq))))
+           (s1 (mobileoutbox-with-pend-nodes st (put ns seq (make-qnode op tail 0))))
+           (s2 (mobileoutbox-with-pending-by-id s1 (put (mobileoutbox-pending-by-id st) (queuedop-op-id op) seq)))
+           (s3 (if (fx= tail 0) (mobileoutbox-with-pend-head s2 seq) s2)))
+      (mobileoutbox-with-next-client-seq (mobileoutbox-with-pend-tail s3 seq) (fx+ seq 1))))
+
+  ;; Advance the ring once per newly acknowledged ID.
+  (def- remember ((st MobileOutbox) (id str)) -> MobileOutbox
+    (let* ((r (mobileoutbox-acked st)) (i (ring-next r)) (old (get (ring-slots r) i))
+           (ids (if (null old) (ring-ids r) (del (ring-ids r) old)))
+           (next (if (fx= (fx+ i 1) (MO-MAX-DEDUP)) 0 (fx+ i 1))))
+      (mobileoutbox-with-acked st (make-ring (put ids id i) (put (ring-slots r) i id) next))))
+
+  ;; Watermarks are monotonic even for reordered responses.
+  (def- advance ((st MobileOutbox) (q i64)) -> MobileOutbox
+    (if (fx> q (mobileoutbox-server-seq st)) (mobileoutbox-with-server-seq st q) st))
+  ;; Unknown or duplicate acknowledgements never consume retry slots.
+  (def- ack-one-mem ((st MobileOutbox) (id str) (q i64)) -> MobileOutbox
+    (let ((seq (get (mobileoutbox-pending-by-id st) id)) (base (advance st q)))
+      (if (null seq) base
+        (let* ((nodes (mobileoutbox-pend-nodes st)) (nd (get nodes seq))
+               (p (qnode-prev nd)) (n (qnode-next nd)) (ns (del nodes seq))
+               (a (if (fx= p 0) ns (put ns p (qnode-with-next (get ns p) n))))
+               (b (if (fx= n 0) a (put a n (qnode-with-prev (get a n) p))))
+               (s1 (mobileoutbox-with-pend-nodes base b))
+               (s2 (mobileoutbox-with-pending-by-id s1 (del (mobileoutbox-pending-by-id st) id)))
+               (s3 (if (fx= p 0) (mobileoutbox-with-pend-head s2 n) s2)))
+          (remember (if (fx= n 0) (mobileoutbox-with-pend-tail s3 p) s3) id)))))
+
+  ;; The local clock can lag a quarantined version; keep them separate on disk.
+  (def- packed ((h reg/Hlc)) -> i64 (fxor (fxshl (reg/hlc-ms h) 16) (reg/hlc-counter h)))
+  ;; Serialize a register and the post-event local clock.
+  (def- enc-lww ((tag str) (k str) (e LwwEntry) (clock reg/Hlc)) -> str
+    (let ((v (lwwentry-ver e)))
+      (cat "{\"t\":\"" tag "\",\"k\":" (json/quote-str k) ",\"v\":" (json/quote-str (lwwentry-val e))
+           ",\"h\":" (str (reg/regver-hlc v)) ",\"r\":" (str (reg/regver-replica v))
+           ",\"lh\":" (str (packed clock)) "}")))
+  ;; Share the same winning transition between live writes and replay.
+  (def- set-lww ((st MobileOutbox) (key str) (e LwwEntry) (clock reg/Hlc) (remote bool)) -> MobileOutbox
+    (let* ((s1 (mobileoutbox-with-lww st (put (mobileoutbox-lww st) key e)))
+           (s2 (mobileoutbox-with-hlc s1 clock)))
+      (if remote (mobileoutbox-with-hlc-merges s2 (fx+ 1 (mobileoutbox-hlc-merges st))) s2)))
+
+  ;; A local write must also supersede a previously quarantined value.
+  (def mo-put-lww ((st MobileOutbox) (key str) (val str) (now-ms i64)) -> (res/Result MobileOutbox MoErr)
+    (if (not (and (key? key) (text? val) (fits? key val ""))) (res/Err (MoBadArg "invalid LWW key or value"))
+      (let* ((prev (get (mobileoutbox-lww st) key))
+             (old (if (null prev) (reg/hlc-zero)
+                    (match (reg/hlc-unpack (reg/regver-hlc (lwwentry-ver prev)))
+                      ((res/Ok h) h) ((res/Err _) (reg/hlc-zero))))))
+        (match (reg/hlc-write-version (mobileoutbox-hlc st) now-ms old (not (null prev)) (mobileoutbox-replica-id st))
+          ((res/Err e) (res/Err (MoClockErr e)))
+          ((res/Ok w)
+           (let ((clock (reg/writeverresult-local-clock w)) (entry (make-lwwentry (reg/writeverresult-version w) val)))
+             (append-wal (set-lww st key entry clock nil) (adml/ADML-OP-WRITE) (enc-lww "lww" key entry clock)
+                         (user-log-bytes))))))))
+
+  ;; Never accept a remote stamp in the last millisecond: it may have no successor.
+  (def- near-ceiling? ((h reg/Hlc)) -> bool (fx>= (reg/hlc-ms h) (fx- (reg/HLC-CEILING-MS) 1)))
+  ;; Return (state . remote won?). The quarantine flag describes the latest receive, even on a stale observation.
+  (def mo-merge-remote-lww ((st MobileOutbox) (key str) (ver reg/RegVer) (val str) (now i64) (skew i64))
+      -> (res/Result (pair MobileOutbox bool) MoErr)
+    (if (not (and (key? key) (text? val) (fits? key val "") (fx> (reg/regver-replica ver) 0)
+                  (fx< (mobileoutbox-hlc-merges st) (sl/DBM-U60-MAX))))
+      (res/Err (MoBadArg "invalid remote register"))
+      (match (reg/hlc-unpack (reg/regver-hlc ver))
+        ((res/Err e) (res/Err (MoClockErr e)))
+        ((res/Ok h)
+         (if (near-ceiling? h) (res/Err (MoBadArg "remote HLC near ceiling"))
+           (match (reg/hlc-receive (mobileoutbox-hlc st) h now skew)
+             ((res/Err e) (res/Err (MoClockErr e)))
+             ((res/Ok rr)
+              (let* ((s (mobileoutbox-with-quarantined st (reg/hlcreceiveresult-quarantined rr)))
+                     (clock (reg/hlcreceiveresult-clock rr)) (entry (make-lwwentry ver val))
+                     (prev (get (mobileoutbox-lww st) key)))
+                (if (and (not (null prev)) (equal prev (lww-entry-join prev entry))) (res/Ok (cons s nil))
+                  (let-result ((out (append-wal (set-lww s key entry clock t) (adml/ADML-OP-SYNC-MERGE)
+                                               (enc-lww "mlww" key entry clock) (user-log-bytes))))
+                    (res/Ok (cons out t))))))))))))
+
+  ;; Encode a signed level without converting to floating point.
+  (def- enc-max ((tag str) (key str) (v i64)) -> str
+    (cat "{\"t\":\"" tag "\",\"k\":" (json/quote-str key) ",\"v\":" (str v) "}"))
+  ;; Only a changed counter needs a frame.
+  (def- bump ((st MobileOutbox) (key str) (v i64) (remote bool)) -> (res/Result (pair MobileOutbox bool) MoErr)
+    (if (not (and (key? key) (fits? key "" ""))) (res/Err (MoBadArg "invalid counter key"))
+      (let ((pr (max-crdt-bump (mobileoutbox-max-crdt st) key v)))
+        (if (not (cdr pr)) (res/Ok (cons st nil))
+          (let-result ((out (append-wal (mobileoutbox-with-max-crdt st (car pr))
+                                       (if remote (adml/ADML-OP-SYNC-MERGE) (adml/ADML-OP-WRITE))
+                                       (enc-max (if remote "mmax" "max") key v) (user-log-bytes))))
+            (res/Ok (cons out t)))))))
+  ;; Advance a local counter.
+  (def mo-bump-max ((st MobileOutbox) (key str) (v i64)) -> (res/Result (pair MobileOutbox bool) MoErr)
+    (bump st key v nil))
+  ;; Observe a remote level without logging a downgrade.
+  (def mo-merge-remote-max ((st MobileOutbox) (key str) (v i64)) -> (res/Result (pair MobileOutbox bool) MoErr)
+    (bump st key v t))
+
+  ;; The same wire representation preserves sequence gaps during compaction.
+  (def- enc-op ((tag str) (op QueuedOp)) -> str
+    (cat "{\"t\":\"" tag "\",\"s\":" (str (queuedop-seq op)) ",\"id\":" (json/quote-str (queuedop-op-id op))
+         ",\"k\":" (json/quote-str (queuedop-kind op)) ",\"g\":" (json/quote-str (queuedop-target op))
+         ",\"v\":" (str (queuedop-value op)) ",\"p\":" (json/quote-str (queuedop-payload op)) "}"))
+  ;; Check the aggregate raw bound before quoting. Escaped bytes are checked in append-wal.
+  (def- enqueue ((st MobileOutbox) (op QueuedOp)) -> (res/Result (pair MobileOutbox bool) MoErr)
+    (let ((id (queuedop-op-id op)) (k (queuedop-kind op)) (g (queuedop-target op)) (p (queuedop-payload op)))
+      (cond
+        ((or (not (valid-op-id? id)) (fx>= (queuedop-seq op) (sl/DBM-U60-MAX))
+             (fx> (fx+ (len k) (fx+ (len g) (len p))) (adml/ADML-MAX-FRAME-BYTES))
+             (not (and (name? k) (text? g) (text? p) (fits? k g p)))) (res/Err (MoBadArg "invalid operation")))
+        ((known? st id) (res/Ok (cons st nil)))
+        ((fx>= (mo-pending-count st) (MO-MAX-PENDING)) (res/Err (MoOutboxFull)))
+        (t (let-result ((s (append-wal st (adml/ADML-OP-WRITE) (enc-op "enq" op) (user-log-bytes))))
+             (res/Ok (cons (queue-push-mem s op) t)))))))
+  ;; Explicit IDs support idempotent retry; the boolean distinguishes a new enqueue.
+  (def mo-enqueue-op ((st MobileOutbox) (id str) (kind str) (target str) (value i64) (payload str))
+      -> (res/Result (pair MobileOutbox bool) MoErr)
+    (enqueue st (make-queuedop (mobileoutbox-next-client-seq st) id kind target value payload)))
+  ;; At most pending + retained IDs can collide. Do not wrap the sequence at the fixnum ceiling.
+  (def- probe ((st MobileOutbox) (k str) (target-id i64) (seq i64) (left i64)) -> (res/Result (pair i64 str) MoErr)
+    (if (or (fx= left 0) (fx>= seq (sl/DBM-U60-MAX))) (res/Err (MoBadArg "automatic ID exhausted"))
+      (let ((id (cat (mobileoutbox-device-id st) ":" (str seq) ":" k ":" (str target-id))))
+        (if (known? st id) (probe st k target-id (fx+ seq 1) (fx- left 1)) (res/Ok (cons seq id))))))
+  ;; Automatic success always denotes a newly queued operation, never an explicit-ID collision.
+  (def mo-enqueue-auto ((st MobileOutbox) (kind str) (target-id i64) (target str) (value i64) (payload str))
+      -> (res/Result (pair MobileOutbox str) MoErr)
+    (if (not (name? kind)) (res/Err (MoBadArg "kind: 1..40 printable ASCII bytes, no ':'"))
+      (let-result ((p (probe st kind target-id (mobileoutbox-next-client-seq st)
+                             (fx+ 1 (fx+ (MO-MAX-PENDING) (MO-MAX-DEDUP)))))
+                   (pr (enqueue st (make-queuedop (car p) (cdr p) kind target value payload))))
+        (if (cdr pr) (res/Ok (cons (car pr) (cdr p))) (res/Err (MoBadArg "automatic ID collision"))))))
+
+  ;; Log only real removals. Carry a higher watermark once even when no IDs matched.
+  (def- ack-list-loop ((st MobileOutbox) (ids (list str)) (q i64)) -> (res/Result MobileOutbox MoErr)
+    (cond
+      ((null ids) (res/Ok st))
+      ((not (valid-op-id? (car ids))) (res/Err (MoBadArg "invalid ack ID")))
+      ((not (mo-has-pending? st (car ids))) (ack-list-loop st (cdr ids) q))
+      (t (let ((body (cat "{\"t\":\"ack\",\"id\":" (json/quote-str (car ids)) ",\"q\":" (str q) "}")))
+           (match (append-wal (ack-one-mem st (car ids) q) (adml/ADML-OP-SYNC-MERGE) body (adml/ADML-MAX-LOG-BYTES))
+             ((res/Err e) (res/Err e)) ((res/Ok s) (ack-list-loop s (cdr ids) q)))))))
+  ;; Apply either all acknowledged/replayed IDs and watermark, or none on error.
+  (def mo-apply-push-ack ((st MobileOutbox) (acked (list str)) (replayed (list str)) (q i64))
+      -> (res/Result MobileOutbox MoErr)
+    (if (fx< q 0) (res/Err (MoBadArg "negative server watermark"))
+      (let-result ((s1 (ack-list-loop st acked q)) (s2 (ack-list-loop s1 replayed q)))
+        (if (fx> q (mobileoutbox-server-seq s2))
+          (append-wal (advance s2 q) (adml/ADML-OP-SYNC-MERGE) (cat "{\"t\":\"seq\",\"q\":" (str q) "}")
+                      (adml/ADML-MAX-LOG-BYTES))
+          (res/Ok s2)))))
+
+  ;; Checkpoint records are newline-delimited JSON. Pack whole records greedily, so even
+  ;; 65,536 distinct live keys need only a handful of frames. No escaping a second time.
+  (struct Batch (out MobileOutbox) (lines (list str)) (size i64))
+  ;; Seal one group with the independent checkpoint opcode.
+  (def- flush-batch ((b Batch)) -> (res/Result MobileOutbox MoErr)
+    (append-wal (batch-out b) (adml/ADML-OP-CHECKPOINT-MARKER)
+                (flatten (reverse (batch-lines b)) (strbuf-new (batch-size b))) (adml/ADML-MAX-LOG-BYTES)))
+  ;; Never grow a checkpoint frame past ADML's limit, even for one maximum-sized live value.
+  (def- collect ((acc (res/Result Batch MoErr)) (line str)) -> (res/Result Batch MoErr)
+    (let-result ((b acc))
+      (let ((size (fx+ (batch-size b) (fx+ (len line) 1))))
+        (cond
+          ((null (batch-lines b)) (res/Ok (make-batch (batch-out b) (list line) (len line))))
+          ((fx> (fx+ size (adml/ADML-FRAME-OVERHEAD)) (adml/ADML-MAX-FRAME-BYTES))
+           (let-result ((out (flush-batch b))) (res/Ok (make-batch out (list line) (len line)))))
+          (t (res/Ok (make-batch (batch-out b) (cons line (cons "\n" (batch-lines b))) size)))))))
+  ;; Rebuild the FIFO in sequence order, retaining holes left by out-of-order acks.
+  (def- collect-ops ((acc (res/Result Batch MoErr)) (ops (list QueuedOp))) -> (res/Result Batch MoErr)
+    (if (null ops) acc (collect-ops (collect acc (enc-op "op" (car ops))) (cdr ops))))
+  ;; Oldest first, including after the ring has wrapped.
+  (def- collect-ring ((acc (res/Result Batch MoErr)) (r Ring) (i i64) (n i64)) -> (res/Result Batch MoErr)
+    (if (fx= n 0) acc
+      (let ((line (cat "{\"t\":\"seen\",\"id\":" (json/quote-str (get (ring-slots r) i)) "}"))
+            (next (if (fx= (fx+ i 1) (MO-MAX-DEDUP)) 0 (fx+ i 1))))
+        (collect-ring (collect acc line) r next (fx- n 1)))))
+  ;; map-keys is bytewise ordered, so frame packing ignores insertion history and the per-process hash seed.
+  (def- collect-levels ((acc (res/Result Batch MoErr)) (m MaxCrdt) (ks (list str))) -> (res/Result Batch MoErr)
+    (if (null ks) acc
+      (collect-levels (collect acc (enc-max "ctr" (car ks) (max-crdt-get m (car ks) 0))) m (cdr ks))))
+  ;; Registers follow the same canonical key order.
+  (def- collect-regs ((acc (res/Result Batch MoErr)) (m (map str LwwEntry)) (ks (list str)))
+      -> (res/Result Batch MoErr)
+    (if (null ks) acc
+      (collect-regs (collect acc (enc-lww "reg" (car ks) (get m (car ks)) (reg/hlc-zero))) m (cdr ks))))
+  ;; This final record is mandatory; an incomplete checkpoint is not a usable log prefix.
+  (def- seal ((st MobileOutbox)) -> str
+    (cat "{\"t\":\"seal\",\"lh\":" (str (packed (mobileoutbox-hlc st)))
+         ",\"s\":" (str (mobileoutbox-next-client-seq st)) ",\"q\":" (str (mobileoutbox-server-seq st))
+         ",\"m\":" (str (mobileoutbox-hlc-merges st)) ",\"a\":" (str (mo-acked-count st))
+         ",\"p\":" (str (mo-pending-count st)) ",\"l\":" (str (len (mobileoutbox-lww st)))
+         ",\"c\":" (str (len (mobileoutbox-max-crdt st))) "}"))
+  ;; Replace only the persistence fields; the new generation is entirely dirty.
+  (def- replace-log ((st MobileOutbox) (image MobileOutbox)) -> MobileOutbox
+    (let* ((s1 (mobileoutbox-with-wal-salt st (mobileoutbox-wal-salt image)))
+           (s2 (mobileoutbox-with-wal-chunks s1 (mobileoutbox-wal-chunks image)))
+           (s3 (mobileoutbox-with-wal-byte-len s2 (mo-wal-byte-len image)))
+           (s4 (mobileoutbox-with-dirty-bytes s3 (mo-wal-byte-len image))))
+      (mobileoutbox-with-next-lsn (mobileoutbox-with-lost-bytes s4 0) (mobileoutbox-next-lsn image))))
+  ;; Pure O(live bytes) replacement; an error leaves the old generation intact.
+  (def mo-compact ((st MobileOutbox) (salt str)) -> (res/Result MobileOutbox MoErr)
+    (if (equal salt (mobileoutbox-wal-salt st)) (res/Err (MoBadArg "fresh salt required"))
+      (let-result ((base (mo-init (mobileoutbox-device-id st) (mobileoutbox-replica-id st) salt)))
+        (let* ((r (mobileoutbox-acked st)) (n (mo-acked-count st))
+               (start (if (fx= n (MO-MAX-DEDUP)) (ring-next r) 0))
+               (a (collect-ring (res/Ok (make-batch base nil 0)) r start n))
+               (b (collect-ops a (mo-pending-ops st)))
+               (levels (mobileoutbox-max-crdt st)) (c (collect-levels b levels (map-keys levels)))
+               (regs (mobileoutbox-lww st)) (d (collect-regs c regs (map-keys regs))))
+          (let-result ((last (collect d (seal st))) (out (flush-batch last)))
+            (res/Ok (replace-log st out)))))))
+
+  ;; Required signed values cannot use a default sentinel (zero and both extremes are legitimate).
+  (def- (int-field? a) ((obj (map str a)) (k str)) -> bool (fixnump (get obj k)))
+  ;; Text fields must be present even when an empty value is allowed.
+  (def- (str-field? a) ((obj (map str a)) (k str)) -> bool
+    (let ((v (get obj k))) (and (stringp v) (text? v))))
+  ;; Reject duplicates before touching either index. A gap is legal but a reused sequence is not.
+  (def- (replay-op a) ((st MobileOutbox) (obj (map str a))) -> (res/Result MobileOutbox MoErr)
+    (let ((seq (json/get-int obj "s" 0)) (id (json/get-str obj "id" "")) (kind (json/get-str obj "k" "")))
+      (if (or (fx< seq (mobileoutbox-next-client-seq st)) (fx>= seq (sl/DBM-U60-MAX))
+              (not (valid-op-id? id)) (known? st id) (fx>= (mo-pending-count st) (MO-MAX-PENDING))
+              (not (name? kind)) (not (str-field? obj "g")) (not (str-field? obj "p")) (not (int-field? obj "v")))
+        (res/Err (MoCorruptFrame "invalid or duplicate enqueue"))
+        (res/Ok (queue-push-mem st (make-queuedop seq id kind (json/get-str obj "g" "")
+                                                 (json/get-int obj "v" 0) (json/get-str obj "p" "")))))))
+  ;; Snapshot entries have no event clock. Normal writes strictly advance it; quarantined receives may tie.
+  (def- (replay-lww a) ((st MobileOutbox) (obj (map str a)) (tag str)) -> (res/Result MobileOutbox MoErr)
+    (let* ((k (json/get-str obj "k" "")) (h (json/get-int obj "h" -1)) (r (json/get-int obj "r" 0))
+           (lh (json/get-int obj "lh" -1)) (prev (get (mobileoutbox-lww st) k))
+           (snap (equal tag "reg")) (local (equal tag "lww")) (old (packed (mobileoutbox-hlc st))))
+      (cond
+        ((or (not (key? k)) (not (str-field? obj "v")) (fx< r 1) (fx< lh old)
+             (and snap (or (not (null prev)) (not (fx= lh 0))))
+             (and local (or (fx<= lh old) (fx< h lh) (not (fx= r (mobileoutbox-replica-id st))))))
+         (res/Err (MoCorruptFrame "invalid LWW fields or clock regression")))
+        (t (match (reg/hlc-unpack lh)
+             ((res/Err _) (res/Err (MoCorruptFrame "invalid local HLC")))
+             ((res/Ok clk)
+              (match (reg/hlc-unpack h)
+                ((res/Err _) (res/Err (MoCorruptFrame "invalid register HLC")))
+                ((res/Ok stamp)
+                 (let ((entry (make-lwwentry (reg/make-regver h r) (json/get-str obj "v" ""))))
+                   (if (or (and (near-ceiling? stamp)
+                                (or (equal tag "mlww") (not (fx= r (mobileoutbox-replica-id st)))))
+                           (and (not (null prev)) (equal prev (lww-entry-join prev entry)))
+                           (and (equal tag "mlww") (fx= (mobileoutbox-hlc-merges st) (sl/DBM-U60-MAX))))
+                     (res/Err (MoCorruptFrame "invalid LWW transition"))
+                     (res/Ok (set-lww st k entry clk (equal tag "mlww")))))))))))))
+  ;; Verify checkpoint cardinalities before restoring frontiers that may exceed all remaining operations.
+  (def- (replay-seal a) ((st MobileOutbox) (obj (map str a))) -> (res/Result MobileOutbox MoErr)
+    (let ((s (json/get-int obj "s" 0)) (q (json/get-int obj "q" -1)) (m (json/get-int obj "m" -1)))
+      (if (or (fx< s (mobileoutbox-next-client-seq st)) (fx< q 0) (fx< m 0)
+              (not (fx= (json/get-int obj "a" -1) (mo-acked-count st)))
+              (not (fx= (json/get-int obj "p" -1) (mo-pending-count st)))
+              (not (fx= (json/get-int obj "l" -1) (len (mobileoutbox-lww st))))
+              (not (fx= (json/get-int obj "c" -1) (len (mobileoutbox-max-crdt st)))))
+        (res/Err (MoCorruptFrame "inconsistent checkpoint"))
+        (match (reg/hlc-unpack (json/get-int obj "lh" -1))
+          ((res/Err _) (res/Err (MoCorruptFrame "invalid checkpoint clock")))
+          ((res/Ok clk)
+           (let ((out (mobileoutbox-with-hlc (advance st q) clk)))
+             (res/Ok (mobileoutbox-with-next-client-seq (mobileoutbox-with-hlc-merges out m) s))))))))
+  ;; Match the envelope before any mutation, including checkpoint-only record types.
+  (def- opcode-for ((tag str)) -> i64
+    (cond
+      ((or (equal tag "enq") (equal tag "max") (equal tag "lww")) (adml/ADML-OP-WRITE))
+      ((or (equal tag "mlww") (equal tag "mmax") (equal tag "ack") (equal tag "seq")) (adml/ADML-OP-SYNC-MERGE))
+      ((or (equal tag "reg") (equal tag "ctr") (equal tag "op") (equal tag "seen") (equal tag "seal"))
+       (adml/ADML-OP-CHECKPOINT-MARKER))
+      (t -1)))
+  ;; Validate each record independently, including optional-tail records with valid CRCs.
+  (def- (apply-record a) ((st MobileOutbox) (obj (map str a)) (tag str)) -> (res/Result MobileOutbox MoErr)
+    (cond
+      ((or (equal tag "enq") (equal tag "op")) (replay-op st obj))
+      ((or (equal tag "lww") (equal tag "mlww") (equal tag "reg")) (replay-lww st obj tag))
+      ((equal tag "seal") (replay-seal st obj))
+      ((or (equal tag "max") (equal tag "mmax") (equal tag "ctr"))
+       (let ((k (json/get-str obj "k" "")) (m (mobileoutbox-max-crdt st)))
+         (if (or (not (key? k)) (not (int-field? obj "v")) (and (equal tag "ctr") (has m k)))
+           (res/Err (MoCorruptFrame "invalid level"))
+           (res/Ok (mobileoutbox-with-max-crdt st (car (max-crdt-bump m k (json/get-int obj "v" 0))))))))
+      ((equal tag "seen")
+       (let ((id (json/get-str obj "id" "")))
+         (if (or (not (valid-op-id? id)) (known? st id) (fx>= (mo-acked-count st) (MO-MAX-DEDUP)))
+           (res/Err (MoCorruptFrame "invalid retry history")) (res/Ok (remember st id)))))
+      (t (let ((id (json/get-str obj "id" "")) (q (json/get-int obj "q" -1)))
+           (cond
+             ((fx< q 0) (res/Err (MoCorruptFrame "invalid watermark")))
+             ((equal tag "seq") (res/Ok (advance st q)))
+             ((not (mo-has-pending? st id)) (res/Err (MoCorruptFrame "invalid or unknown ack")))
+             (t (res/Ok (ack-one-mem st id q))))))))
+  ;; Writers emit exactly these fields; unique parsing already rejects repeated names.
+  (def- field-count ((tag str)) -> i64
+    (cond
+      ((or (equal tag "enq") (equal tag "op")) 7)
+      ((or (equal tag "lww") (equal tag "mlww") (equal tag "reg")) 6)
+      ((equal tag "seal") 9)
+      ((or (equal tag "max") (equal tag "mmax") (equal tag "ctr") (equal tag "ack")) 3)
+      (t 2)))
+  ;; Only checkpoint frames may contain multiple records. A seal must end its frame.
+  (def- replay-lines ((st MobileOutbox) (op i64) (body str) (i i64)) -> (res/Result (pair MobileOutbox bool) MoErr)
+    (let* ((end (if (fx= op (adml/ADML-OP-CHECKPOINT-MARKER)) (string-find body "\n" i) -1))
+           (line (if (and (fx= i 0) (fx< end 0)) body (sub body i (if (fx< end 0) (len body) end))))
+           (pr (json/parse-unique line)) (obj (cdr pr)))
+      (if (not (and (car pr) (mapp obj))) (res/Err (MoCorruptFrame "invalid JSON"))
+        (let* ((tag (json/get-str obj "t" "")) (done (equal tag "seal")))
+          (if (or (not (fx= op (opcode-for tag))) (not (fx= (len obj) (field-count tag))) (and done (fx>= end 0)))
+            (res/Err (MoCorruptFrame "opcode/tag mismatch, extra field or misplaced seal"))
+            (match (apply-record st obj tag)
+              ((res/Err e) (res/Err e))
+              ((res/Ok s) (if (fx< end 0) (res/Ok (cons s done)) (replay-lines s op body (fx+ end 1))))))))))
+  ;; Phase 0: first frame, 1: incomplete checkpoint, 2: ordinary events only.
+  (def- replay ((raw str) (fs (list adml/Frame)) (st MobileOutbox) (phase i64)) -> (res/Result MobileOutbox MoErr)
+    (if (null fs)
+      (if (fx= phase 1) (res/Err (MoCorruptFrame "incomplete checkpoint")) (res/Ok st))
+      (let* ((fr (car fs)) (op (adml/frame-opcode fr)) (snap (fx= op (adml/ADML-OP-CHECKPOINT-MARKER)))
+             (body (adml/adml-frame-payload raw fr)))
+        (if (or (and snap (fx= phase 2)) (and (not snap) (fx= phase 1)) (not (text? body)))
+          (res/Err (MoCorruptFrame "invalid checkpoint order or UTF-8"))
+          (match (replay-lines st op body 0)
+            ((res/Err e) (res/Err e))
+            ((res/Ok p) (replay raw (cdr fs) (car p) (if (and snap (not (cdr p))) 1 2))))))))
+
+  ;; Require the durable prefix. Report optional lost bytes so the host can truncate before appending.
+  ;; Supply the persisted sequence floor on every restart until a new enqueue or checkpoint records it.
+  (def mo-recover-from-wal-at ((device str) (replica i64) (salt str) (raw str) (required-lsn i64) (min-client-seq i64))
+      -> (res/Result MobileOutbox MoErr)
+    (if (or (fx< required-lsn 0) (fx> required-lsn (MO-MAX-WAL-FRAMES)) (fx< min-client-seq 1))
+      (res/Err (MoBadArg "invalid recovery frontier"))
+      (let-result ((base (mo-init device replica salt)))
+        (match (adml/adml-scan raw 1 salt 1 0 required-lsn -1 nil (MO-MAX-WAL-FRAMES))
+          ((res/Err e) (res/Err (MoWalErr (adml/log-err-msg e))))
+          ((res/Ok sc)
+           (let* ((n (adml/scan-end-offset sc)) (prefix (if (fx= n (len raw)) raw (sub raw 0 n)))
+                  (s1 (mobileoutbox-with-wal-chunks base (list prefix)))
+                  (s2 (mobileoutbox-with-dirty-bytes (mobileoutbox-with-wal-byte-len s1 n) 0))
+                  (s3 (mobileoutbox-with-lost-bytes s2 (fx- (len raw) n)))
+                  (s4 (mobileoutbox-with-next-lsn s3 (fx+ (adml/scan-last-lsn sc) 1))))
+             (let-result ((st (replay prefix (adml/scan-frames sc) s4 0)))
+               (res/Ok (if (fx< (mobileoutbox-next-client-seq st) min-client-seq)
+                         (mobileoutbox-with-next-client-seq st min-client-seq) st)))))))))
+  ;; Convenience recovery for a host with no separate durability manifest.
+  (def mo-recover-from-wal ((device str) (replica i64) (salt str) (raw str)) -> (res/Result MobileOutbox MoErr)
+    (mo-recover-from-wal-at device replica salt raw 0 1))
+  ;; Compact diagnostics never flatten the WAL.
+  (def mo-status-json ((st MobileOutbox)) -> str
+    (cat "{\"device_id\":" (json/quote-str (mobileoutbox-device-id st))
+         ",\"wal_bytes\":" (str (mo-wal-byte-len st)) ",\"lost_bytes\":" (str (mobileoutbox-lost-bytes st))
+         ",\"next_lsn\":" (str (mobileoutbox-next-lsn st)) ",\"pending_ops\":" (str (mo-pending-count st))
+         ",\"acked_ops\":" (str (mo-acked-count st)) ",\"server_seq\":" (str (mobileoutbox-server-seq st))
+         ",\"quarantined\":" (if (mobileoutbox-quarantined st) "true" "false")
+         ",\"hlc_merges\":" (str (mobileoutbox-hlc-merges st)) "}")))

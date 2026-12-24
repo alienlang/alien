@@ -1,0 +1,80 @@
+;;; Full-log drain, restart and checkpoint regressions for the offline outbox. Discovered by
+;;; run_db_mobile_tests.aln on native and Wasm. Separate from the other outbox suites so that its 16 MiB
+;;; generations get their own wasm32 heap.
+(import result :as res)
+(import db_mobile.registers :as reg)
+(import db_mobile.log :as adml)
+(import offline_outbox :as mo)
+
+;; Produce large control-character fixtures without allocating a list of individual bytes.
+(def- copies ((b i64) (n i64)) -> str
+  (strbuf-to-str (strbuf-push-backref! (strbuf-push-byte! (strbuf-new n) b) 1 (fx- n 1))))
+
+;; Unexpected errors are test failures; negative fixtures check their exact error class separately.
+(def- (ok a b) ((r (res/Result a b))) -> a
+  (match r ((res/Ok x) x) ((res/Err _) (error "unexpected Err in outbox test"))))
+;; Shared fixture identity.
+(def- fresh () -> mo/MobileOutbox (ok (mo/mo-init "d" 1 "ADML0001")))
+;; Replay a complete generation.
+(def- restart ((st mo/MobileOutbox) (salt str)) -> mo/MobileOutbox
+  (ok (mo/mo-recover-from-wal "d" 1 salt (mo/mo-wal-bytes st))))
+;; Valid packed version of another replica.
+(def- stamp ((ms i64)) -> reg/RegVer (reg/make-regver (ok (reg/hlc-pack (reg/make-hlc ms 0))) 2))
+;; The public log limit minus the 96 KiB acknowledgement reserve.
+(def- user-ceiling () -> i64 16678912)
+;; Byte and frame backpressure use the WAL error class.
+(def- (wal-full? a) ((r (res/Result a mo/MoErr))) -> bool
+  (match r ((res/Ok _) nil) ((res/Err e) (match e ((mo/MoWalErr _) t) (_ nil)))))
+
+;; A live operation with a fixed-width ID derived from its index.
+(def- enq ((st mo/MobileOutbox) (i i64) (p str)) -> mo/MobileOutbox
+  (car (ok (mo/mo-enqueue-op st (str (fx+ 1000 i)) "k" "g" 1 p))))
+;; Few large operations get one checkpoint frame each, leaving FIFO slots free for byte rejection.
+(def- fill-live ((st mo/MobileOutbox) (i i64) (p str)) -> mo/MobileOutbox
+  (if (fx= i 4) st (fill-live (enq st i p) (fx+ i 1) p)))
+;; IDs of the live operations up to index i.
+(def- live-ids ((i i64) (acc (list str))) -> (list str)
+  (if (fx< i 0) acc (live-ids (fx- i 1) (cons (str (fx+ 1000 i)) acc))))
+;; Watermark-only frames consume the reserve until the hard limit refuses one.
+(def- exhaust ((st mo/MobileOutbox) (q i64)) -> mo/MobileOutbox
+  (let ((r (mo/mo-apply-push-ack st nil nil q)))
+    (if (res/err-p r) (if (wal-full? r) st (error "unexpected watermark error")) (exhaust (ok r) (fx+ q 1)))))
+;; Exactly five live operations, ending on the user-write ceiling. Control bytes keep the decoded
+;; payloads six times smaller than the log, which the default wasm32 heap needs.
+(def- live-full () -> mo/MobileOutbox
+  (let* ((st (fill-live (fresh) 0 (copies 1 557000)))
+         (room (fx- (user-ceiling) (mo/mo-wal-byte-len (enq st 4 "")))))
+    (enq st 4 (cat (copies 1 (fx- (fx/ room 6) 1)) (copies 65 (fx+ 6 (fxmod room 6)))))))
+;; Every user-write path leaves the reserve untouched.
+(def- reserve-refuses ((full mo/MobileOutbox)) -> bool
+  (and (fx= (mo/mo-wal-byte-len full) (user-ceiling)) (fx= (mo/mo-pending-count full) 5)
+       (wal-full? (mo/mo-put-lww full "k" "v" 1)) (wal-full? (mo/mo-bump-max full "k" 1))
+       (wal-full? (mo/mo-enqueue-op full "new" "k" "g" 1 "")) (wal-full? (mo/mo-enqueue-auto full "k" 1 "g" 1 ""))
+       (wal-full? (mo/mo-merge-remote-lww full "k" (stamp 1) "v" 1 1))
+       (wal-full? (mo/mo-merge-remote-max full "k" 1))))
+;; Acknowledge the full log, restart from a log that now occupies the reserve, then drain it.
+(def- reserve-acks ((full mo/MobileOutbox)) -> bool
+  (let* ((acked (ok (mo/mo-apply-push-ack full (live-ids 4 nil) nil 7)))
+         (r (restart acked "ADML0001"))
+         (drained (ok (mo/mo-compact r "ADML0002"))))
+    (and (fx> (mo/mo-wal-byte-len r) (user-ceiling)) (fx= (mo/mo-pending-count r) 0)
+         (fx< (mo/mo-wal-byte-len drained) 65536) (fx= (mo/mo-acked-count (restart drained "ADML0002")) 5))))
+;; Fill the rest of the reserve with watermarks, then checkpoint at the hard limit. The checkpoint itself
+;; lands above the user ceiling; acknowledge it and drain it.
+(def- reserve-compacts ((full mo/MobileOutbox)) -> bool
+  (let* ((hard (exhaust full 1))
+         (slim (ok (mo/mo-compact hard "ADML0003")))
+         (later (ok (mo/mo-apply-push-ack slim (live-ids 4 nil) nil 7)))
+         (drained (ok (mo/mo-compact later "ADML0004"))))
+    (and (fx<= (mo/mo-wal-byte-len hard) (adml/ADML-MAX-LOG-BYTES))
+         (fx> (mo/mo-wal-byte-len hard) (fx- (adml/ADML-MAX-LOG-BYTES) 100))
+         (fx> (mo/mo-wal-byte-len slim) (user-ceiling)) (fx= (mo/mo-pending-count slim) 5)
+         (fx= (mo/mo-pending-count later) 0)
+         (fx< (mo/mo-wal-byte-len drained) 65536) (fx= (mo/mo-acked-count (restart drained "ADML0004")) 5))))
+;; User writes stop at the reserve; acknowledgements, watermarks and checkpoints still drain a full log.
+(def- reserve () -> bool
+  (let ((full (live-full)))
+    (and (reserve-refuses full) (reserve-acks full) (reserve-compacts full))))
+
+;; The runner checks the printed result, not just the process exit code.
+(def main () -> i64 (if (reserve) 0 1))
