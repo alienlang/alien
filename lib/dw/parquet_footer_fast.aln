@@ -655,9 +655,11 @@
       ((fx= cod 0) (if (fx= (fx- e q) raw) (cons s q) nil))
       ((fx= cod 1) (snappy-inflate-fast s q e raw))
       ((fx= cod 6)
-       (match (zstd/decompress-limits (sub s q e) raw 8388608)
-         ((r/Ok out) (if (fx= (len out) raw) (cons out 0) nil))
-         ((r/Err _) nil)))
+       (if (or (fx< q 0) (fx< e q) (fx> e (len s)) (fx< raw 0) (fx> raw 67108864))
+         nil
+         (match (zstd/decompress-range s q e raw 8388608)
+           ((r/Ok out) (if (fx= (len out) raw) (cons out 0) nil))
+           ((r/Err _) nil))))
       (t nil)))
 
   ;; True when `ng` bit-width-1 bit-packed bytes at `buf[p..p+ng)` have all `rem` remaining bits set to 1.
