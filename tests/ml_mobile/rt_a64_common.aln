@@ -5,7 +5,7 @@
   (export
     c-guarded c-guarded-free c-free-guarded c-buf-alloc c-buf-free c-free-bufs c-find-tier c-tier-valid
     c-tier-self-check c-fpcr-get c-fpcr-set
-    c-scale-f32 c-open-pkg c-meta32
+    c-scale-f32 c-slab-new c-slab-free c-open-pkg c-meta32
     c-xxh-init c-xxh-update c-xxh-final c-prefill c-decode c-reset c-append
     c-logits-hash c-kv-hash hash-buf-hex
     lcg32 hex8 hex64-buf eq-u64-buf eq-u32-span nth-str)
@@ -28,13 +28,26 @@
   (extern-c x-append "ampk_append" ((m c-ptr) (tok i32) (err c-ptr)) -> i32)
   (extern-c x-logits "ampk_logits" ((m c-ptr) (out-v c-ptr)) -> c-ptr)
 
-  ;; Minimal freestanding slab / ABI helpers in tests/ml_mobile/mlm_a64_bridge.c.
+  ;; Package reading and the untyped model mapping from tests/ml_mobile/nolibc_start.c.
+  (extern-c x-read-file "hx_read_file" ((path c-str) (out c-ptr)) -> i64)
+  (extern-c x-alloc-untyped "hx_alloc_untyped" ((bytes u64)) -> c-ptr)
+
+  ;; Loader steps shared with ampk_open.c. The two a64_* entries forward to static functions in ampk_meta_tail.h.
+  (extern-c x-validate-prefix "ampk_validate_prefix"
+            ((pkg c-ptr) (n u64) (wasm32 i32) (pi c-ptr) (diag c-ptr)) -> i32)
+  (extern-c x-compute-layout "ampk_compute_layout"
+            ((pi c-ptr) (opts c-ptr) (r0 u64) (stack u64) (lay c-ptr) (binfo c-ptr) (err c-ptr)) -> i32)
+  (extern-c x-meta-tail "a64_validate_meta_tail"
+            ((tail c-ptr) (n u64) (vocab u32) (kind u32) (err c-ptr)) -> i32)
+  (extern-c x-loaded-sections "a64_validate_loaded_sections"
+            ((m c-ptr) (r1 c-ptr) (meta-end u64) (err c-ptr)) -> i32)
+  (extern-c x-init-roles "ampk_init_roles" ((m c-ptr) (err c-ptr)) -> i32)
+
+  ;; Tier symbols, FPCR access and the fenv-bracketed scale in tests/ml_mobile/mlm_a64_bridge.c.
   (extern-c x-tier-canon "a64_tier_canon" ((kind i32)) -> c-ptr)
   (extern-c x-fpcr-get "a64_fpcr_get" () -> u32)
   (extern-c x-fpcr-set "a64_fpcr_set" ((v u32)) -> void)
   (extern-c x-scale-f32 "a64_scale_f32" ((v i32) (scale-bits u32)) -> u32)
-  (extern-c x-open-pkg "a64_open_pkg" ((path c-str) (tr c-ptr)) -> c-ptr)
-  (extern-c x-meta32 "a64_meta32" ((m c-ptr) (key u32)) -> u32)
 
   ;; Allocate bytes ending flush against a trailing PROT_NONE guard page.
   (def c-guarded ((n int)) -> int !ffi (x-guarded n))
@@ -174,20 +187,119 @@
           (c-buf-free tmp 176)
           ok))))
 
-  ;; Read raw AArch64 FPCR bits (0 on non-AArch64).
+  ;; Read raw AArch64 FPCR bits.
   (def c-fpcr-get () -> i64 !ffi (x-fpcr-get))
   ;; Write raw AArch64 FPCR bits.
   (def c-fpcr-set ((v i64)) -> void !ffi (x-fpcr-set v))
   ;; Compute exact binary32 (float)v * f32(scale-bits) inside ampk_fenv_call, returning IEEE u32 bits.
   (def c-scale-f32 ((v i64) (scale-bits i64)) -> i64 !ffi (x-scale-f32 v scale-bits))
-  ;; Open and validate an AMPK package into fresh untyped mapped storage, replacing any earlier model.
-  (def c-open-pkg ((path str) (tr int)) -> int !ffi (x-open-pkg path tr))
-  ;; Read a bounds-checked 32-bit META field at byte offset key.
-  (def c-meta32 ((m int) (key i64)) -> i64 !ffi (x-meta32 m key))
+
+  ;; Create the 16-byte owner {mapping, slab capacity} of the one live model mapping; 0 when out of memory.
+  (def c-slab-new ((cap i64)) -> int !ffi
+    (let ((own (x-buf-alloc 16)))
+      (if (= own 0) nil (ffi-write-u64 own 8 cap))
+      own))
+  ;; Release the mapping held by own, if any. Its size is the slab capacity plus 64 KiB of alignment slack.
+  (def- slab-unmap ((own int)) -> i64 !ffi
+    (c-guarded-free (ffi-read-ptr own 0) (+ (ffi-read-u64 own 8) 65536)))
+  ;; Release own and its mapping (no-op for NULL). Every model opened through own becomes invalid.
+  (def c-slab-free ((own int)) -> i64 !ffi
+    (if (= own 0) 0 (progn (slab-unmap own) (c-buf-free own 16))))
+
+  ;; Give own a fresh mapping and return its first 64 KiB boundary, or 0 with the old mapping still live. New
+  ;; anonymous storage has no declared type (C11 6.5p6), so the validators may store any C object in it.
+  (def- slab-remap ((own int)) -> int !ffi
+    (let ((map (x-alloc-untyped (+ (ffi-read-u64 own 8) 65536))))
+      (if (= map 0)
+        0
+        (progn
+          (slab-unmap own)
+          (ffi-write-ptr own 0 map)
+          (let ((end (+ map 65535))) (- end (mod end 65536)))))))
+
+  ;; Read a bounds-checked 32-bit META field at byte offset key through m->pi.meta.
+  (def c-meta32 ((m int) (key i64)) -> i64 !ffi
+    (let ((meta (if (= m 0) 0 (ffi-read-ptr m 672))))
+      (if (or (= meta 0) (fx< key 0) (fx> key 508)) 0 (ffi-read-u32 meta key))))
+
+  ;; Return base plus the uint64_t region offset stored at byte offset fld of ampk_layout lay.
+  (def- region ((base int) (lay int) (fld i64)) -> int !ffi (ffi-ptr-add base (ffi-read-u64 lay fld)))
+
+  ;; Return the ampk_section of kind k in ampk_prefix_info pi, or 0 when the package omits it.
+  (def- sec-of ((pi int) (k i64)) -> int !ffi
+    (let ((i (ffi-read-i32 pi (fx+ 528 (fx* k 4)))))
+      (if (fx< i 0) 0 (ffi-ptr-add pi (fx+ 16 (fx* i 32))))))
+
+  ;; Copy section kind k of package pkg to dst and return dst, or 0 when the package omits it.
+  (def- load-sec ((pkg int) (pi int) (k i64) (dst int)) -> int !ffi
+    (let ((s (sec-of pi k)))
+      (if (= s 0)
+        0
+        (progn (ffi-memcpy dst (ffi-ptr-add pkg (ffi-read-u64 s 8)) (ffi-read-u64 s 16)) dst))))
+
+  ;; Bind the zeroed ampk_model m, which is also its slab base, and load its sections; returns region R1.
+  ;; Every ampk_model, ampk_prefix_info, ampk_section and ampk_layout offset is pinned in mlm_a64_bridge.c.
+  (def- bind-model ((m int) (pkg int) (pi int) (lay int) (tr int)) -> int !ffi
+    (let ((r1 (region m lay 24)))
+      (ffi-write-i32 m 8 (ffi-read-u32 lay 288))
+      (ffi-write-i32 m 12 1)
+      (ffi-write-ptr m 32 m)
+      (ffi-write-u64 m 40 (ffi-read-u64 lay 104))
+      (ffi-memcpy (ffi-ptr-add m 104) pi 576)
+      (ffi-memcpy (ffi-ptr-add m 680) lay 296)
+      (ffi-write-ptr m 2144 (region m lay 40))
+      (ffi-write-ptr m 2152 (if (> (ffi-read-u64 lay 64) 0) (region m lay 56) 0))
+      (ffi-write-ptr m 2160 (region m lay 72))
+      (ffi-write-ptr m 2400 tr)
+      (ffi-write-ptr m 672 (load-sec pkg pi 1 (region r1 lay 216)))
+      (ffi-write-ptr m 2112 (ffi-read-ptr m 672))
+      (ffi-write-ptr m 2120 (load-sec pkg pi 2 (region r1 lay 224)))
+      (ffi-write-ptr m 2128 (load-sec pkg pi 4 (region r1 lay 232)))
+      (ffi-write-ptr m 2136 (load-sec pkg pi 5 (region r1 lay 240)))
+      (ffi-write-ptr m 48 (load-sec pkg pi 3 (region m lay 88)))
+      (ffi-write-u64 m 56 (ffi-read-u64 (sec-of pi 3) 16))
+      (load-sec pkg pi 6 (region r1 lay 248))
+      r1))
+
+  ;; Run the hosted loader's META tail, section and role validators on m; META is section 0 at m + 120.
+  (def- model-valid-p ((m int) (r1 int) (err int)) -> bool !ffi
+    (let ((end (+ (ffi-read-u64 m 128) (ffi-read-u64 m 136))))
+      (and (or (<= end 1152)
+               (fx= (x-meta-tail (ffi-ptr-add (ffi-read-ptr m 2112) 512) (- end 1152)
+                                 (c-meta32 m 64) (c-meta32 m 0) err) 0))
+           (fx= (x-loaded-sections m r1 end err) 0)
+           (fx= (x-init-roles m err) 0))))
+
+  ;; Open path using the zeroed 976-byte scratch sc: ampk_prefix_info @0, ampk_layout @576, ampk_open_opts @872,
+  ;; ampk_diag @936, ampk_err @952 and the package pointer @968. R0 is sizeof(ampk_model) rounded up to 64.
+  (def- open-with ((path str) (tr int) (own int) (sc int)) -> int !ffi
+    (let* ((lay (ffi-ptr-add sc 576)) (opts (ffi-ptr-add sc 872)) (err (ffi-ptr-add sc 952))
+           (n (x-read-file path (ffi-ptr-add sc 968)))
+           (pkg (ffi-read-ptr sc 968)))
+      (ffi-write-i32 opts 8 1)
+      (if (or (fx< n 1152) (= pkg 0)
+              (not (fx= (x-validate-prefix pkg n 0 sc (ffi-ptr-add sc 936)) 0))
+              (not (fx= (x-compute-layout sc opts 3840 65536 lay 0 err) 0))
+              (> (ffi-read-u64 lay 104) (ffi-read-u64 own 8)))
+        0
+        (let ((m (slab-remap own)))
+          (if (= m 0)
+            0
+            (progn
+              (ffi-memset m 0 (ffi-read-u64 lay 104))
+              (if (model-valid-p m (bind-model m pkg sc lay tr) err) m 0)))))))
+
+  ;; Open and validate an AMPK package into a fresh mapping of own, replacing any earlier model; 0 on failure.
+  (def c-open-pkg ((path str) (tr int) (own int)) -> int !ffi
+    (let* ((sc (x-buf-alloc 976))
+           (m (if (or (= sc 0) (= tr 0) (= own 0)) 0 (open-with path tr own sc))))
+      (c-buf-free sc 976)
+      m))
+
   ;; Initialize an ampk_xxh64_state buffer (128 bytes).
   (def c-xxh-init ((st int)) -> void !ffi (x-xxh-init st))
   ;; Feed n raw bytes at pointer p into ampk_xxh64_state st.
-  (def c-xxh-update ((st int) (p int) (n i64)) -> void !ffi (x-xxh-update st p n))
+  (def c-xxh-update ((st int) (p int) (n int)) -> void !ffi (x-xxh-update st p n))
   ;; Finalize ampk_xxh64_state st into 8-byte little-endian buffer out8.
   (def c-xxh-final ((st int) (out8 int)) -> void !ffi
     (ffi-write-u64 out8 0 (x-xxh-final st)))

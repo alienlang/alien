@@ -333,18 +333,23 @@
        (tok-eq m "abc" (list 257) out out-n)
        (progn (ffi-write-i32 out 0 257) (fx= (a/c-prefill m out 1) 0))))
 
+;; Model slab capacity in bytes (3 MiB) for every text package.
+(def- slab-cap () -> i64 3145728)
+
 ;; Open the merge fixture twice in one process, so the second open must release the first mapping and build the
 ;; vocabulary index again in fresh untyped storage. Neither model pointer is used after the next open.
 (def- run-check-merges ((pkg str)) -> i64 (!io !ffi)
   (let* ((tr (a/c-find-tier "scalar")) (out (a/c-guarded 16)) (out-n (a/c-buf-alloc 4))
+         (own (a/c-slab-new (slab-cap)))
          (rc (cond
-               ((or (= out 0) (= out-n 0) (not (a/c-tier-valid tr "scalar")))
+               ((or (= out 0) (= out-n 0) (= own 0) (not (a/c-tier-valid tr "scalar")))
                 (progn (print-err "[FAIL] a64 merges setup") 1))
-               ((not (merge-model-ok (a/c-open-pkg pkg tr) out out-n))
+               ((not (merge-model-ok (a/c-open-pkg pkg tr own) out out-n))
                 (progn (print-err "[FAIL] a64 merges first open") 1))
-               ((not (merge-model-ok (a/c-open-pkg pkg tr) out out-n))
+               ((not (merge-model-ok (a/c-open-pkg pkg tr own) out out-n))
                 (progn (print-err "[FAIL] a64 merges reopen") 1))
                (t (progn (print "[PASS] a64-merges vocab=258 merges=1 reopen=1 index=257") 0)))))
+    (a/c-slab-free own)
     (a/c-buf-free out-n 4)
     (a/c-guarded-free out 16)
     rc))
@@ -364,5 +369,8 @@
            ((not (a/c-tier-valid tr tname)) (progn (print-err "[FAIL] unknown tier") 1))
            ((not (check-tier-layout1 tr)) (progn (print-err "[FAIL] layout1/f16_4x3 tier mismatch") 1))
            (t
-            (let ((m (a/c-open-pkg pkg tr)))
-              (if (= m 0) (progn (print-err "[FAIL] a64 open") 1) (run-e2e m tname))))))))))
+            (let* ((own (a/c-slab-new (slab-cap)))
+                   (m (a/c-open-pkg pkg tr own))
+                   (rc (if (= m 0) (progn (print-err "[FAIL] a64 open") 1) (run-e2e m tname))))
+              (a/c-slab-free own)
+              rc))))))))

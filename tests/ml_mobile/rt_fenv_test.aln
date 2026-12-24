@@ -5,8 +5,7 @@
 ;;; uses the standard mmap-backed Alien GC heap for argv/string formatting; the C bracket and
 ;;; kernel probe path inside ampk_fenv_call remain allocation-free and hostile-FP-isolated.
 
-(extern-c c-find-tier "ft_find_tier" ((name c-str)) -> c-ptr)
-(extern-c c-tier-name "ft_tier_name" ((tr c-ptr)) -> c-ptr)
+(extern-c c-find-tier "ampk_find_tier" ((name c-str)) -> c-ptr)
 (extern-c c-arch-kind "ft_arch_kind" () -> i32)
 (extern-c c-run-case "ft_run_case" ((tr c-ptr) (control u64) (status u64)) -> c-ptr)
 
@@ -132,7 +131,7 @@
                         (t (progn (print-err "[FAIL] fenv: unknown architecture") 1)))))
             (if (not (fx= bad 0))
               1
-              (let* ((tn-raw (ffi-read-cstr (c-tier-name tr) 64))
+              (let* ((tn-raw (ffi-read-cstr (ffi-read-ptr tr 0) 64)) ; ampk_tier.name
                      (tn (if (null tn-raw) "" tn-raw)))
                 (print (cat "[PASS] fenv: every caller environment restored exactly, contract results inside (tier "
                             (cat tn ")")))

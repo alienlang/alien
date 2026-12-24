@@ -165,13 +165,36 @@
       (report (at timed 13) (at cmd 13) "alien_resident_gemv_64x2048")
       (report (at timed 14) (at cmd 14) "alien_e2e_copy_gemv_64x2048")))
 
-  ;; Each negative shape fits the source payload. Demand the allocation diagnostic, not a trap or engine error.
-  (def- reject-timing ((argv (list str)) (m i64) (nb i64) (weights i64)) -> bool !exec
-    (let* ((call (vec "time" (vec "gemv" 1 m nb)))
-           (req (map "cases" (vec) "timing" (vec call) "tail" (vec) "capacity" (vec weights 17280 256)))
-           (r (sh/exec-cmd argv (cat (j/encode req) "\n"))))
-      (chk (and (not (fx= (at r 0) 0)) (s/contains (at r 2) "timing shape exceeds Wasm allocation"))
-           (cat "expected timing capacity rejection: m=" (str m) " nb=" (str nb)))))
+  ;; Run one single-iteration timing call with the given allocation capacities and no pack payload.
+  (def- time-once ((argv (list str)) (op str) (m i64) (nb i64) (caps (vec i64))) -> (vec any) !exec
+    (let ((req (map "cases" (vec) "timing" (vec (vec "time" (vec op 1 m nb))) "tail" (vec) "capacity" caps)))
+      (sh/exec-cmd argv (cat (j/encode req) "\n"))))
+
+  ;; Each negative shape fits the source payload. Demand diagnostic want, not a trap or engine error.
+  (def- reject-timing ((argv (list str)) (op str) (m i64) (nb i64) (caps (vec i64)) (want str)) -> bool !exec
+    (let ((r (time-once argv op m nb caps)))
+      (chk (and (not (fx= (at r 0) 0)) (s/contains (at r 2) want))
+           (cat "expected '" want "': op=" op " m=" (str m) " nb=" (str nb)))))
+
+  ;; Reject oversized shapes, capacities outside i32 (2^32 + 1 would wrap to 1) and row timing without a row.
+  (def- check-rejections ((argv (list str))) -> bool (!io !exec)
+    (let ((caps (vec 139264 17280 256)) (big "timing shape exceeds Wasm allocation")
+          (bad "invalid Wasm capacity") (none "row timing needs at least one row"))
+      (reject-timing argv "gemv" 1 481 caps big)
+      (reject-timing argv "gemv" 64 64 (vec 139263 17280 256) big)
+      (reject-timing argv "gemv" 65 1 caps big)
+      (print "[PASS] w7 wasm timing rejected oversized activation, weight and output spans")
+      (reject-timing argv "gemv" 1 1 (vec 4294967297 17280 256) bad)
+      (reject-timing argv "gemv" 1 1 (vec 139264 4294967297 256) bad)
+      (reject-timing argv "gemv" 1 1 (vec 139264 17280 4294967297) bad)
+      (reject-timing argv "gemv" 1 1 (vec 139264 17280 2147483648) bad)
+      (reject-timing argv "gemv" 1 1 (vec 139264 17280 -1) bad)
+      (reject-timing argv "gemv" 1 1 (vec 139264 17280) bad)
+      (reject-timing argv "dot_row_nocopy" 0 480 caps none)
+      (reject-timing argv "dot_row" 0 480 caps none)
+      (reject-timing argv "copy_only" 0 480 caps none)
+      (chk (fx= (at (time-once argv "gemv" 0 480 caps) 0) 0) "gemv timing must accept m=0")
+      (print "[PASS] w7 wasm timing rejected invalid capacities and zero-row dots, accepted zero-row gemv")))
 
   ;; Transfer the binary operands once, with a JSON call plan separate from the measured intervals.
   (def- run ((argv (list str)) (b str) (c bool)) -> i64 (!io !exec)
@@ -181,10 +204,7 @@
            (_ (chk (fx= (at r 0) 0) (cat "engine failed: " (at r 2))))
            (dec (j/decode (at r 1))) (doc (cdr dec)))
       (chk (eq (car dec) 'ok) "invalid engine JSON")
-      (reject-timing argv 1 481 139264)
-      (reject-timing argv 64 64 139263)
-      (reject-timing argv 65 1 139264)
-      (print "[PASS] w7 wasm timing rejected oversized activation, weight and output spans")
+      (check-rejections argv)
       (chk (and (equal (get doc "imports") 0) (equal (get doc "init") 0) (equal (get doc "maxNb") 480))
            "alien_w7.wasm imports/init/max_nb")
       (chk (or (not c) (and (equal (get doc "cImports") 0) (j/jget-bool doc "hasDot" nil))) "C11 imports/export")

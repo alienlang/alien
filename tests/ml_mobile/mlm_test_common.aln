@@ -971,7 +971,7 @@
          (fx= (cdr (audit-disasm-line "  34: 6dbc27e8\tstp\td8, d9, [sp, #-64]!" nil)) -1)
          (fx= (cdr (audit-disasm-line "     ..." t)) -1)
          (fx= (cdr (audit-disasm-line "   2: d9 ee                           .." t)) -1)
-         (fx= (cdr (audit-disasm-line "  38: 4ea04820\tclz\tv0.4s, v1.4s" nil)) -1)
+         (fx= (cdr (audit-disasm-line "  38: 6ea04820\tclz\tv0.4s, v1.4s" nil)) -1)
          (fx= (cdr (audit-disasm-line "  3c: f2 0f 5e c1\tdivsd\t%xmm1, %xmm0" t)) -1)
          (fx= (cdr (audit-disasm-line "  38: dac01020\tclz\tx0, x1" nil)) 4)
          (fx= (cdr (audit-disasm-line "  3c: 49 f7 f3\tdivq\t%r11" t)) 3)

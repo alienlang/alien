@@ -59,12 +59,13 @@
              (out-emb (a/c-buf-alloc 8))
              (out-dim (a/c-buf-alloc 4))
              (sig (a/c-buf-alloc 8))
+             (own (a/c-slab-new 4194304))
              (rc
                (cond
                  ((not (a/c-tier-valid tr tname)) (progn (print-err "[FAIL] unknown tier") 1))
                  ((or (= img 0) (= st 0) (= out-emb 0) (= out-dim 0) (= sig 0)) (progn (print-err "[FAIL] alloc") 1))
                  (t
-                  (let ((m (a/c-open-pkg pkg tr)))
+                  (let ((m (a/c-open-pkg pkg tr own)))
                     (cond
                       ((= m 0) (progn (print-err "[FAIL] a64 open") 1))
                       ((progn (a/c-xxh-init st) (not (embed-set m img st out-emb out-dim (a/c-meta32 m 96) 0)))
@@ -72,6 +73,7 @@
                       (t (a/c-xxh-final st sig)
                          (print (cat "[PASS] a64-vision sig=" (a/hex64-buf sig)))
                          0)))))))
+        (a/c-slab-free own)
         (a/c-free-bufs (list (cons sig 8) (cons out-dim 4) (cons out-emb 8) (cons st 128)))
         (a/c-guarded-free img 65536)
         rc))))

@@ -63,11 +63,7 @@
   (extern-c c-set-avail-hook "ampk_test_set_avail_hook" ((cb c-ptr) (ctx c-ptr)) -> void)
   (extern-c c-set-cgroup-hook "ampk_test_set_cgroup_hook" ((cb c-ptr) (ctx c-ptr)) -> void)
   (extern-c c-ledger-totals "ampk_test_ledger_totals" ((out-b c-ptr) (out-cg c-ptr)) -> void)
-  (extern-c c-wb-model-size "mh_wb_model_size" () -> i64)
   (extern-c c-wb-platform-flags "mh_wb_platform_flags" () -> i32)
-  (extern-c c-wb-sec-info "mh_wb_sec_info" ((m c-ptr) (sid u32) (op c-ptr) (os c-ptr)) -> i32)
-  (extern-c c-wb-model-set "mh_wb_model_set" ((m c-ptr) (fld u32) (uv u64) (pv c-ptr)) -> void)
-  (extern-c c-wb-model-get "mh_wb_model_get" ((m c-ptr) (fld u32)) -> u64)
   (extern-c c-leaf-str-op "ampk_mtl_str_op" ((a c-ptr) (al i64) (b c-ptr) (bl i64) (mode i64)) -> i64)
   (extern-c c-leaf-str-copy "ampk_mtl_str_copy" ((d c-ptr) (cap i64) (s c-ptr) (sl i64)) -> i64)
   (extern-c c-leaf-entry-valid "ampk_mtl_entry_valid" ((d c-ptr) (dl i64) (e c-ptr) (el i64) (m i64)) -> i64)
@@ -246,18 +242,48 @@
   (def metal-init ((m int) (qe int) (obj-c int) (e int)) -> i64 (!ffi) (c-mtl-init m qe obj-c e))
   ;; Release only the Metal context on a shallow ampk_model copy without freeing model-owned buffers.
   (def metal-close ((m int)) -> i64 (!ffi) (c-mtl-close m) 0)
-  ;; Query sizeof(ampk_model) from white-box C bridge.
-  (def wb-model-size () -> i64 (!ffi) (c-wb-model-size))
+  ;; LP64 sizeof(ampk_model). metal_host_test.c pins it and every ampk_model offset used by the wb-* accessors.
+  (def wb-model-size () -> i64 3792)
   ;; Query whether MSL source is available for direct ampk_metal_init white-box checks.
   (def wb-has-msl () -> i64 (!ffi) (fxand (c-wb-platform-flags) 1))
   ;; Query compile-time Darwin host flag without heap allocation.
   (def wb-is-darwin () -> bool (!ffi) (not (fx= (fxand (c-wb-platform-flags) 2) 0)))
+  ;; Store section pointer p and byte size n through op and os; returns 1 iff p is non-null.
+  (def- put-sec ((op int) (os int) (p int) (n int)) -> i64 (!ffi)
+    (ffi-write-ptr op 0 p)
+    (ffi-write-u64 os 0 n)
+    (if (= p 0) 0 1))
+  ;; Store the section whose slot index is the i32 at m + idx-off and whose pointer is at m + ptr-off; 0 if absent.
+  (def- put-indexed-sec ((m int) (op int) (os int) (idx-off i64) (ptr-off i64)) -> i64 (!ffi)
+    (let ((i (ffi-read-i32 m idx-off)))
+      (if (fx< i 0) 0 (put-sec op os (ffi-read-ptr m ptr-off) (ffi-read-u64 m (fx+ 136 (fx* i 32)))))))
   ;; Query internal section pointer and byte size (0=META, 1=TENSORS, 2=PLAN).
-  (def wb-sec-info ((m int) (sid i64) (op int) (os int)) -> i64 (!ffi) (c-wb-sec-info m sid op os))
+  (def wb-sec-info ((m int) (sid i64) (op int) (os int)) -> i64 (!ffi)
+    (cond
+      ((or (= m 0) (= op 0) (= os 0)) 0)
+      ((fx= sid 0) (put-sec op os (ffi-read-ptr m 672) 512))
+      ((fx= sid 1) (put-indexed-sec m op os 640 2120))
+      ((fx= sid 2) (put-indexed-sec m op os 648 2128))
+      (t 0)))
   ;; Mutate one white-box field on a scratch ampk_model copy (0=eff_ctx, 1=tensors, 2=plan, 3=meta, 4=r5_off, 5=fallback_reason).
-  (def wb-model-set ((m int) (fld i64) (uv int) (pv int)) -> i64 (!ffi) (c-wb-model-set m fld uv pv) 0)
+  (def wb-model-set ((m int) (fld i64) (uv int) (pv int)) -> i64 (!ffi)
+    (cond
+      ((= m 0) 0)
+      ((fx= fld 0) (ffi-write-i32 m 8 uv) 0)
+      ((fx= fld 1) (ffi-write-ptr m 2120 pv) 0)
+      ((fx= fld 2) (ffi-write-ptr m 2128 pv) 0)
+      ((fx= fld 3) (ffi-write-ptr m 672 pv) 0)
+      ((fx= fld 4) (ffi-write-u64 m 768 uv) 0)
+      ((fx= fld 5) (ffi-write-i32 m 3680 uv) 0)
+      (t 0)))
   ;; Read one white-box field on an ampk_model (0=eff_ctx, 1=r5_off, 2=fallback_reason).
-  (def wb-model-get ((m int) (fld i64)) -> int (!ffi) (c-wb-model-get m fld))
+  (def wb-model-get ((m int) (fld i64)) -> int (!ffi)
+    (cond
+      ((= m 0) 0)
+      ((fx= fld 0) (ffi-read-u32 m 8))
+      ((fx= fld 1) (ffi-read-u64 m 768))
+      ((fx= fld 2) (ffi-read-u32 m 3680))
+      (t 0)))
   ;; Direct freestanding Typed Alien-S metal_native.aln leaf wrappers (Suite 12 boundary checks).
   (def leaf-str-op ((a int) (al i64) (b int) (bl i64) (mode i64)) -> i64 (!ffi) (c-leaf-str-op a al b bl mode))
   (def leaf-str-copy ((d int) (cap i64) (s int) (sl i64)) -> i64 (!ffi) (c-leaf-str-copy d cap s sl))

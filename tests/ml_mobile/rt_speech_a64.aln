@@ -10,10 +10,10 @@
 (extern-c x-vad-step "ampk_vad_step" ((m c-ptr) (pcm c-ptr) (out-p c-ptr) (err c-ptr)) -> i32)
 (extern-c x-vad-reset "ampk_vad_reset" ((m c-ptr) (err c-ptr)) -> i32)
 
-;; White-box Whisper struct/role getters from tests/ml_mobile/mlm_a64_bridge.c (-DAMPK_A64_BRIDGE_SPEECH).
-(extern-c x-whisper-wm "a64_whisper_wm" ((m c-ptr)) -> c-ptr)
-(extern-c x-role-ptr "a64_role_ptr" ((m c-ptr) (role u32)) -> c-ptr)
-(extern-c x-role-size "a64_role_size" ((m c-ptr) (role u32)) -> u64)
+;; Read entry role of the 14-entry, 8-byte ampk_model table at byte offset tab: role_ptr @2176 or role_size @2288.
+;; Returns 0 for a null model or a role outside 0..AMPK_ROLE_MAX, compared before any narrowing.
+(def- role-entry ((m int) (tab i64) (role i64)) -> int !ffi
+  (if (or (= m 0) (fx< role 0) (fx> role 13)) 0 (ffi-read-u64 m (fx+ tab (fx* role 8)))))
 
 ;; Build Whisper prompt header tokens from ampk_whisper_meta pointer wm (offsets pinned in mlm_a64_bridge.c).
 (def- whisper-hdr-wm ((wm int) (use-prev bool) (use-nots bool) (out int) (cap i64)) -> i64 !ffi
@@ -43,9 +43,9 @@
          (fx+ k2 1))
         (t k2)))))
 
-;; Build Whisper prompt header tokens from model m->wm; returns count or -1.
+;; Build Whisper prompt header tokens from m->wm (ampk_model offset 2476); returns count or -1.
 (def- whisper-hdr ((m int) (use-prev bool) (use-nots bool) (out int) (cap i64)) -> i64 !ffi
-  (if (= m 0) -1 (whisper-hdr-wm (x-whisper-wm m) use-prev use-nots out cap)))
+  (if (= m 0) -1 (whisper-hdr-wm (ffi-ptr-add m 2476) use-prev use-nots out cap)))
 
 ;; Hash AMPK_ROLE_LOGIT_MASK (role 13) into 8-byte little-endian buffer out8 using caller 128B xxh scratch st.
 (def- whisper-mask-hash ((m int) (st int) (out8 int)) -> i64 !ffi
@@ -53,8 +53,8 @@
     (progn
       (ffi-write-u64 out8 0 0)
       (if (and (not (= m 0)) (not (= st 0)))
-        (let ((mask (x-role-ptr m 13))
-              (sz (x-role-size m 13)))
+        (let ((mask (role-entry m 2176 13))
+              (sz (role-entry m 2288 13)))
           (if (and (not (= mask 0)) (> sz 0))
             (progn
               (a/c-xxh-init st)
@@ -220,6 +220,19 @@
     (a/c-buf-free wm 80)
     ok))
 
+;; Verify role bounds on a fake 3792-byte model whose bytes are all 1: roles 0 and 13 read, while -1, 14 and
+;; 2^32 + 13, which a 32-bit index would alias to 13, return 0.
+(def- check-role-bounds () -> bool !ffi
+  (let* ((m (a/c-buf-alloc 3792))
+         (ones 72340172838076673)
+         (ok (and (not (= m 0))
+                  (progn (ffi-memset m 1 3792) t)
+                  (= (role-entry m 2176 0) ones) (= (role-entry m 2288 13) ones)
+                  (= (role-entry m 2176 -1) 0) (= (role-entry m 2176 14) 0)
+                  (= (role-entry m 2288 4294967309) 0) (= (role-entry 0 2176 13) 0))))
+    (a/c-buf-free m 3792)
+    ok))
+
 ;; Verify Whisper & VAD PCM golden XXH64 digests under default and hostile FPCR (RZ|FZ) + FPCR restoration.
 (def- run-check-fpcr () -> i64 (!io !ffi)
   (let* ((pcm (a/c-guarded 2048))
@@ -232,6 +245,7 @@
            (cond
              ((or (= pcm 0) (= st 0) (= out8 0)) (progn (print-err "[FAIL] speech fpcr alloc") 1))
              ((not (check-whisper-hdr-branches st out8)) (progn (print-err "[FAIL] a64 whisper hdr self-check") 1))
+             ((not (check-role-bounds)) (progn (print-err "[FAIL] a64 role bounds self-check") 1))
              (t
               (let* ((orig (a/c-fpcr-get))
                      (_ (fill-det-pcm pcm 0 512 324508639))
@@ -273,6 +287,7 @@
               (tname (a/nth-str av 3))
               (tr (a/c-find-tier tname))
               (pcm (a/c-guarded 16384))
+              (own (a/c-slab-new 4194304))
               (rc
                 (cond
                   ((not (or (equal mode "whisper") (equal mode "vad")))
@@ -280,10 +295,11 @@
                   ((not (a/c-tier-valid tr tname)) (progn (print-err "[FAIL] unknown tier") 1))
                   ((= pcm 0) (progn (print-err "[FAIL] pcm alloc") 1))
                   (t
-                   (let ((m (a/c-open-pkg pkg tr)))
+                   (let ((m (a/c-open-pkg pkg tr own)))
                      (cond
                        ((= m 0) (progn (print-err "[FAIL] a64 open") 1))
                        ((equal mode "whisper") (run-whisper m pcm))
                        (t (run-vad m pcm))))))))
+         (a/c-slab-free own)
          (a/c-guarded-free pcm 16384)
          rc)))))
