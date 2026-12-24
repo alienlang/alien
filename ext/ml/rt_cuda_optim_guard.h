@@ -1,6 +1,10 @@
 #ifndef ALIEN_ML_RT_CUDA_OPTIM_GUARD_H
 #define ALIEN_ML_RT_CUDA_OPTIM_GUARD_H
 
+#ifndef ALIEN_ML_HAVE_W10C_CUDA_ATTN_OPT_LEAVES
+#error "ext/ml/rt_cuda_optim_guard.h requires -DALIEN_ML_HAVE_W10C_CUDA_ATTN_OPT_LEAVES and rt_w10c_cuda_attn_opt_leaves_{a,b,c}.o"
+#endif
+
 #include "rt_common.h"
 #include <pthread.h>
 
@@ -25,8 +29,9 @@
  * a literal or a resident f32[1] (set without a host join by GRAD_GUARD_SCALE_SET).
  *
  * Arithmetic is one IEEE-754 round per operation (mul.rn / add.rn / div.rn / sqrt.rn, no FMA)
- * on both backends, so the CPU reference and the CUDA kernels agree bit for bit. Every op
- * returns an i32[1] verdict register in a plan (the flag value the op observed).
+ * on both backends, so the CPU reference (in rt_w10c_cuda_attn_opt_leaves_a.aln) and the CUDA
+ * kernels agree bit for bit. Every op returns an i32[1] verdict register in a plan (the flag
+ * value the op observed).
  *
  * GRAD_FINITE_POLL_ASYNC <flag> queues a 4-byte D2H copy into a pinned ring slot plus an event
  * and returns a ticket; GRAD_FINITE_POLL_READ <ticket> answers 0 / 1 / pending from an event
@@ -40,16 +45,84 @@
 #define RT_OG_MAX_BLOCKS 4096u
 #define RT_OG_MAX_STATIC_STEP INT64_C(10000000)
 
-/* Literal hyperparameters of one guarded optimizer op (parsed once per plan op or verb). */
+/* Literal hyperparameters of one guarded optimizer op (parsed once per plan op or verb).
+ * Layout pinned to W10cOgCfg in ext/ml/kernels/rt_w10c_cuda_attn_opt_leaves_a.aln. */
 typedef struct {
     double lr, beta1, beta2, eps, wd;
     int64_t step;      /* static step when the op names no state tensor */
-    bool has_inv_lit;  /* a literal inv_scale was given */
-    float inv_lit;
     int64_t V, D;      /* rowwise Adagrad shape */
-    bool bias_ready;   /* ss / bc2s below hold the static-step bias terms (precomputed at plan parse) */
-    float ss, bc2s;
+    float inv_lit;
+    float ss, bc2s;    /* precomputed static-step bias terms */
+    bool has_inv_lit;  /* a literal inv_scale was given */
+    bool bias_ready;   /* ss / bc2s hold the static-step bias terms */
+    uint8_t pad0, pad1;
 } RtOgCfg;
+
+typedef struct {
+    uint64_t ptr, nbytes;
+    int64_t numel;
+    uint64_t meta;
+} W10cOgSlot;
+
+typedef struct {
+    int64_t err_kind, grid_x, grad_kind, nw, nw4, odd, mlo, mhi, use_inv, has_wd;
+} W10cOgPlan;
+
+typedef struct {
+    int64_t verb_id;
+    uint64_t h[7];
+    int64_t ref_mask, i0, i1;
+} W10cOgCmd;
+
+typedef struct {
+    float ss, bc2s, b1, omb1, b2, omb2, eps, decay, inv;
+    uint32_t flags;
+} W10cOgAdamScalars;
+
+#define OG_OFF(T, f, o) (offsetof(T, f) == (o))
+_Static_assert(sizeof(bool) == 1 && sizeof(RtOgCfg) == 80 &&
+               OG_OFF(RtOgCfg, lr, 0) && OG_OFF(RtOgCfg, beta1, 8) && OG_OFF(RtOgCfg, beta2, 16) &&
+               OG_OFF(RtOgCfg, eps, 24) && OG_OFF(RtOgCfg, wd, 32) && OG_OFF(RtOgCfg, step, 40) &&
+               OG_OFF(RtOgCfg, V, 48) && OG_OFF(RtOgCfg, D, 56) && OG_OFF(RtOgCfg, inv_lit, 64) &&
+               OG_OFF(RtOgCfg, ss, 68) && OG_OFF(RtOgCfg, bc2s, 72) &&
+               OG_OFF(RtOgCfg, has_inv_lit, 76) && OG_OFF(RtOgCfg, bias_ready, 77) &&
+               sizeof(W10cOgSlot) == 32 && OG_OFF(W10cOgSlot, ptr, 0) && OG_OFF(W10cOgSlot, nbytes, 8) &&
+               OG_OFF(W10cOgSlot, numel, 16) && OG_OFF(W10cOgSlot, meta, 24) &&
+               sizeof(W10cOgPlan) == 80 && OG_OFF(W10cOgPlan, err_kind, 0) && OG_OFF(W10cOgPlan, grid_x, 8) &&
+               OG_OFF(W10cOgPlan, grad_kind, 16) && OG_OFF(W10cOgPlan, nw, 24) &&
+               OG_OFF(W10cOgPlan, nw4, 32) && OG_OFF(W10cOgPlan, odd, 40) && OG_OFF(W10cOgPlan, mlo, 48) &&
+               OG_OFF(W10cOgPlan, mhi, 56) && OG_OFF(W10cOgPlan, use_inv, 64) && OG_OFF(W10cOgPlan, has_wd, 72) &&
+               sizeof(W10cOgCmd) == 88 && OG_OFF(W10cOgCmd, verb_id, 0) && OG_OFF(W10cOgCmd, h, 8) &&
+               OG_OFF(W10cOgCmd, ref_mask, 64) && OG_OFF(W10cOgCmd, i0, 72) && OG_OFF(W10cOgCmd, i1, 80) &&
+               sizeof(W10cOgAdamScalars) == 40 && OG_OFF(W10cOgAdamScalars, ss, 0) &&
+               OG_OFF(W10cOgAdamScalars, bc2s, 4) && OG_OFF(W10cOgAdamScalars, b1, 8) &&
+               OG_OFF(W10cOgAdamScalars, omb1, 12) && OG_OFF(W10cOgAdamScalars, b2, 16) &&
+               OG_OFF(W10cOgAdamScalars, omb2, 20) && OG_OFF(W10cOgAdamScalars, eps, 24) &&
+               OG_OFF(W10cOgAdamScalars, decay, 28) && OG_OFF(W10cOgAdamScalars, inv, 32) &&
+               OG_OFF(W10cOgAdamScalars, flags, 36) &&
+               RT_OG_THREADS == 256u && RT_OG_RING == 16 && RT_OG_MAX_BLOCKS == 4096u &&
+               RT_OG_MAX_STATIC_STEP == 10000000 &&
+               DT_F32 == 0 && DT_F64 == 1 && DT_I32 == 2 && DT_U32 == 3 && DT_I64 == 4 &&
+               DT_U64 == 5 && DT_BOOL == 6 && DT_F16 == 7 && DT_BF16 == 8 && DT_U8 == 9,
+               "W10C optim_guard ABI layouts and constants must match rt_w10c_cuda_attn_opt_leaves_a.aln");
+#undef OG_OFF
+
+extern int64_t w10c_og_classify_verb(const uint8_t *v, int64_t vn, int64_t ntoks);
+extern int64_t w10c_og_parse_cmd(int64_t vid, const uint8_t *b, int64_t bn, const uint8_t *sp, int64_t spn,
+                                 int64_t n, uint8_t *out, int64_t on);
+extern int64_t w10c_og_validate_cfg(uint8_t *cfg, int64_t cn, int64_t mode, int64_t has_state);
+extern int64_t w10c_og_plan_op(int64_t op_kind, int64_t is_cuda, const uint8_t *slots, int64_t sn,
+                               int64_t n_slots, const uint8_t *cfg, int64_t cn, uint8_t *out, int64_t on);
+extern int64_t w10c_og_cpu_nonfinite(const uint8_t *grad, int64_t gn, int64_t grad_kind, int64_t numel);
+extern int64_t w10c_og_adamw_scalars(const uint8_t *aux, int64_t an, const uint8_t *cfg, int64_t cn,
+                                     int64_t flags_in, uint8_t *out, int64_t on);
+extern int64_t w10c_og_cpu_adagrad(uint8_t *w, int64_t wn, const uint8_t *g, int64_t gn, uint8_t *s, int64_t sn,
+                                   const uint8_t *cfg, int64_t cn, uint8_t *lanes, int64_t ln,
+                                   int64_t inv_bits, int64_t gk_flags);
+extern int64_t w10c_og_cpu_step_advance(uint8_t *state, int64_t sn, int64_t b1_bits, int64_t b2_bits);
+extern int64_t w10c_og_poll_query(int64_t ticket, int64_t next_ticket, int64_t has_ring,
+                                  const uint8_t *ticket_of, int64_t tn, uint8_t *out_slot, int64_t on);
+extern int64_t w10c_og_poll_next(int64_t next_ticket, uint8_t *out_triple, int64_t on);
 
 /* Tensor operands of a guarded AdamW step (state and inv may be NULL). */
 typedef struct {
@@ -92,18 +165,8 @@ static pthread_mutex_t g_og_mu = PTHREAD_MUTEX_INITIALIZER;
 static const char RT_OG_PTX[] = "";
 #endif
 
-/* The CPU reference must round every mul / add separately like the PTX (mul.rn / add.rn never fuse):
- * an earlier push / pop of GCC optimize options can leave -ffp-contract=fast in effect for this
- * translation unit, so contraction is switched off explicitly for the whole header. */
-#if defined(__clang__)
-#pragma STDC FP_CONTRACT OFF
-#elif defined(__GNUC__)
-#pragma GCC push_options
-#pragma GCC optimize("fp-contract=off")
-#endif
-
 /* ------------------------------------------------------------------------- */
-/* Context registry                                                           */
+/* Context registry & helpers                                                 */
 /* ------------------------------------------------------------------------- */
 
 /* Sets errcode / errbuf and returns false. */
@@ -113,6 +176,48 @@ static bool rt_og_err(char *errcode, char *errbuf, size_t errsz, const char *cod
     return false;
 }
 #define OG_E(c, m) rt_og_err(errcode, errbuf, errsz, (c), (m))
+
+/* Packs an RtSlot* (possibly NULL) into a flat 32-byte W10cOgSlot descriptor.
+ * meta bits 16..63 carry slot identity so 0-element CPU slot aliasing is detected even when ptr == 0. */
+static W10cOgSlot rt_og_pack_slot(const RtSlot *s) {
+    W10cOgSlot o;
+    memset(&o, 0, sizeof(o));
+    if (!s) return o;
+    o.ptr = s->is_cuda ? (uint64_t)s->dev_ptr : (uint64_t)(uintptr_t)s->host_ptr;
+    o.nbytes = (uint64_t)s->nbytes;
+    o.numel = s->numel;
+    o.meta = ((uint64_t)s->dtype & 0xffu) | ((uint64_t)(s->is_cuda ? 1u : 0u) << 8) |
+             ((uint64_t)(s->is_mmap ? 1u : 0u) << 9) | ((uint64_t)(s->is_kv_pool ? 1u : 0u) << 10) |
+             ((uint64_t)(rt_slot_is_readonly(s) ? 1u : 0u) << 11) | (UINT64_C(1) << 12) |
+             (((uint64_t)(uintptr_t)s & UINT64_C(0xFFFFFFFFFFFF)) << 16);
+    return o;
+}
+
+/* Packs token array t[0..n) into a contiguous buffer + u32 (off,len) spans (heap fallback for large tokens). */
+static bool rt_og_pack_toks(char **t, int n, char *sbuf, size_t scap, char **pbuf, size_t *out_len,
+                            uint32_t *spans, int max_n) {
+    *pbuf = sbuf;
+    *out_len = 0;
+    if (n < 0 || n > max_n) return false;
+    size_t tot = 0, off = 0;
+    for (int i = 0; i < n; ++i) {
+        size_t l = t[i] ? strlen(t[i]) : 0;
+        if (l > 65536u || tot > 65536u - l) return false;
+        spans[2 * i] = (uint32_t)tot;
+        spans[2 * i + 1] = (uint32_t)l;
+        tot += l;
+    }
+    char *dst = tot > scap ? (char *)malloc(tot ? tot : 1u) : sbuf;
+    if (!dst) return false;
+    *pbuf = dst;
+    for (int i = 0; i < n; ++i) {
+        size_t l = spans[2 * i + 1];
+        if (l) memcpy(dst + off, t[i], l);
+        off += l;
+    }
+    *out_len = tot;
+    return true;
+}
 
 /* Finds (or, with create, claims) the session's guard context; NULL when the table is full. */
 static RtOgCtx *rt_og_ctx(RtState *st, bool create) {
@@ -181,7 +286,7 @@ static bool rt_og_ensure_mod(RtState *st, RtOgCtx *cx, char *errcode, char *errb
     if (cx->mod) return true;
     if (st->cu.is_capturing)
         return OG_E("ERR_INVALID_ARG",
-                         "optim guard PTX not loaded yet: run a guard op once before CGRAPH_BEGIN");
+                    "optim guard PTX not loaded yet: run a guard op once before CGRAPH_BEGIN");
     CUmodule mod = NULL;
     CUresult r = st->cu.cuModuleLoadDataEx(&mod, RT_OG_PTX, 0, NULL, NULL);
     if (r != CUDA_SUCCESS || !mod) {
@@ -226,65 +331,32 @@ static bool rt_og_prepare_capture(RtState *st) {
     return rt_og_ready(st, ec, eb, sizeof(eb)) != NULL;
 }
 
-/* ------------------------------------------------------------------------- */
-/* Validation helpers                                                         */
-/* ------------------------------------------------------------------------- */
-
-/* True when a and b share bytes (both on the session backend). */
-static bool rt_og_overlap(const RtSlot *a, const RtSlot *b) {
-    if (!a || !b) return false;
-    if (a == b) return true;
-    uintptr_t pa = a->is_cuda ? (uintptr_t)a->dev_ptr : (uintptr_t)a->host_ptr;
-    uintptr_t pb = b->is_cuda ? (uintptr_t)b->dev_ptr : (uintptr_t)b->host_ptr;
-    size_t na = a->nbytes ? a->nbytes : 1, nb = b->nbytes ? b->nbytes : 1;
-    if (!pa || !pb) return false;
-    return pa < pb + nb && pb < pa + na;
-}
-
-/* True when the slot is a plain resident tensor (never a file-backed mmap or KV-pool block) on the session
- * backend with a buffer aligned for its element loads (the CUDA kernels read 16-bit grads as 32-bit words
- * and the step state as f64). */
-static bool rt_og_on_backend(const RtState *st, const RtSlot *s) {
-    if (!s || s->is_mmap || s->is_kv_pool || s->is_cuda != st->is_cuda) return false;
-    uintptr_t a = s->is_cuda ? (uintptr_t)s->dev_ptr : (uintptr_t)s->host_ptr;
-    uintptr_t align = s->dtype == DT_F64 ? 8u : 4u;
-    if (!a) return !s->is_cuda && s->nbytes == 0;
-    return (a & (align - 1u)) == 0;
-}
-
-/* A finiteness flag: i32 / u32 with at least one element. */
-static bool rt_og_flag_ok(const RtState *st, const RtSlot *f) {
-    return rt_og_on_backend(st, f) && (f->dtype == DT_I32 || f->dtype == DT_U32) && f->numel >= 1;
-}
-
-/* Gradient dtype code: 0 f32, 1 bf16, 2 f16, -1 unsupported. */
-static int rt_og_grad_kind(RtDtype dt) {
-    return dt == DT_F32 ? 0 : dt == DT_BF16 ? 1 : dt == DT_F16 ? 2 : -1;
-}
-
-/* True when v is finite after the f32 narrowing the kernels apply (and > 0 when positive is set). */
-static bool rt_og_f32_ok(double v, bool positive) {
-    float f = (float)v;
-    return isfinite(v) && isfinite(f) && (!positive || f > 0.0f);
-}
-
 /* Literal AdamW hyperparameters are finite with betas in [0, 1), eps > 0 and lr, wd >= 0, all checked after
  * the f32 narrowing too (eps must not underflow to 0, lr / wd / the decay factor must not overflow). */
 static bool rt_og_adam_cfg_ok(const RtOgCfg *c) {
-    return rt_og_f32_ok(c->lr, false) && c->lr >= 0.0 && c->beta1 >= 0.0 && c->beta1 < 1.0 && c->beta2 >= 0.0 &&
-           c->beta2 < 1.0 && rt_og_f32_ok(c->beta1, false) && rt_og_f32_ok(c->beta2, false) &&
-           rt_og_f32_ok(c->eps, true) && rt_og_f32_ok(c->wd, false) && c->wd >= 0.0 &&
-           rt_og_f32_ok(1.0 - c->lr * c->wd, false) &&
-           (!c->has_inv_lit || (isfinite(c->inv_lit) && c->inv_lit > 0.0f));
+    RtOgCfg tmp = *c;
+    return w10c_og_validate_cfg((uint8_t *)&tmp, (int64_t)sizeof(tmp), 0, 0) != 0;
 }
 
-/* Literal step-state / inv-scale operands: an f64[3] state and an f32[1] inverse scale. */
-static bool rt_og_aux_ok(const RtState *st, const RtSlot *state, const RtSlot *inv) {
-    return (!state || (rt_og_on_backend(st, state) && state->dtype == DT_F64 && state->numel >= 3)) &&
-           (!inv || (rt_og_on_backend(st, inv) && inv->dtype == DT_F32 && inv->numel >= 1));
+/* Fills the static-step bias terms of a validated config once (a plan op keeps them across runs). */
+static void rt_og_prepare_bias(RtOgCfg *c, bool has_state) {
+    (void)w10c_og_validate_cfg((uint8_t *)c, (int64_t)sizeof(*c), 1, has_state ? 1 : 0);
 }
 
-/* Allocates the i32[1] verdict register (none when out_h is NULL). */
+/* True when the prepared bias terms are usable in f32: a finite step size and a finite bc2s > 0. */
+static bool rt_og_bias_ok(const RtOgCfg *c) {
+    RtOgCfg tmp = *c;
+    tmp.bias_ready = true;
+    return w10c_og_validate_cfg((uint8_t *)&tmp, (int64_t)sizeof(tmp), 1, 1) != 0;
+}
+
+/* Literal Adagrad hyperparameters: lr, wd >= 0 and eps > 0, finite after the f32 narrowing too. */
+static bool rt_og_adagrad_cfg_ok(const RtOgCfg *c) {
+    RtOgCfg tmp = *c;
+    return w10c_og_validate_cfg((uint8_t *)&tmp, (int64_t)sizeof(tmp), 3, 0) != 0;
+}
+
+/* Allocates / frees / writes the i32[1] verdict register (none when out_h is NULL). */
 static bool rt_og_alloc_out(RtState *st, uint64_t *out_h, RtSlot **out, char *errcode, char *errbuf, size_t errsz) {
     *out = NULL;
     if (!out_h) return true;
@@ -301,11 +373,6 @@ static void rt_og_drop_out(RtState *st, uint64_t *out_h) {
         rt_free_slot_idx(st, rt_handle_slot(*out_h));
         *out_h = 0;
     }
-}
-
-/* Element 0 of a host flag. */
-static uint32_t rt_og_host_flag(const RtSlot *f) {
-    return ((const uint32_t *)f->host_ptr)[0];
 }
 
 /* Writes v into a verdict register on either backend (async memset on CUDA). */
@@ -331,22 +398,31 @@ static bool rt_og_launch(RtState *st, CUfunction fn, unsigned gx, unsigned bx, v
     return true;
 }
 
-/* Grid of a grid-stride kernel covering `work` items with RT_OG_THREADS threads per block. */
-static unsigned rt_og_grid(uint64_t work, uint64_t per_block) {
-    uint64_t b = (work + per_block - 1) / per_block;
-    if (b < 1) b = 1;
-    return b > RT_OG_MAX_BLOCKS ? RT_OG_MAX_BLOCKS : (unsigned)b;
+/* Shared epilogue for guarded ops: drops out_h and sets default error on failure, else increments telemetry. */
+static bool rt_og_finish(RtState *st, RtOgCtx *cx, bool ok, bool dry, uint64_t *out_h, uint64_t *counter,
+                         const char *fallback_msg, char *errcode, char *errbuf, size_t errsz) {
+    if (!ok) {
+        rt_og_drop_out(st, out_h);
+        if (!errcode || !errcode[0]) OG_E("ERR_CUDA", fallback_msg);
+        return false;
+    }
+    if (dry) cx->n_dry++;
+    else (*counter)++;
+    return true;
 }
 
 /* ------------------------------------------------------------------------- */
-/* GRAD_FINITE_INIT / GRAD_FINITE_CHECK                                      */
+/* Guarded ops (validation + CPU reference in w10c_og_* leaves)               */
 /* ------------------------------------------------------------------------- */
 
 /* Resets the flag to 0 (verdict register 0). */
 static bool rt_og_finite_init(RtState *st, RtSlot *flag, uint64_t *out_h, char *errcode, char *errbuf, size_t errsz) {
     RtOgCtx *cx = rt_og_ready(st, errcode, errbuf, errsz);
     if (!cx) return false;
-    if (!rt_og_flag_ok(st, flag) || rt_slot_is_readonly(flag))
+    W10cOgSlot sl = rt_og_pack_slot(flag);
+    W10cOgPlan pl;
+    if (w10c_og_plan_op(0, st->is_cuda ? 1 : 0, (const uint8_t *)&sl, (int64_t)sizeof(sl), 1, NULL, 0,
+                        (uint8_t *)&pl, (int64_t)sizeof(pl)) != 0)
         return OG_E("BAD_DTYPE", "GRAD_FINITE_INIT flag must be a writable resident i32/u32 tensor");
     RtSlot *out = NULL;
     if (!rt_og_alloc_out(st, out_h, &out, errcode, errbuf, errsz)) return false;
@@ -356,43 +432,8 @@ static bool rt_og_finite_init(RtState *st, RtSlot *flag, uint64_t *out_h, char *
         if (st->is_cuda) ok = st->cu.cuMemsetD32Async(flag->dev_ptr, 0u, 1, st->cu.stream) == CUDA_SUCCESS;
         else ((uint32_t *)flag->host_ptr)[0] = 0u;
     }
-    if (!ok) {
-        rt_og_drop_out(st, out_h);
-        return OG_E("ERR_CUDA", "GRAD_FINITE_INIT memset failed");
-    }
-    if (dry) cx->n_dry++;
-    else cx->n_init++;
-    return true;
-}
-
-/* CPU finiteness scan on the raw bits (exponent all ones = NaN or +-Inf). */
-static bool rt_og_cpu_nonfinite(const RtSlot *g) {
-    if (g->dtype == DT_F32) {
-        const uint32_t *w = (const uint32_t *)g->host_ptr;
-        for (int64_t i = 0; i < g->numel; ++i)
-            if ((w[i] & 0x7f800000u) == 0x7f800000u) return true;
-        return false;
-    }
-    uint16_t mask = g->dtype == DT_BF16 ? 0x7f80u : 0x7c00u;
-    const uint16_t *h = (const uint16_t *)g->host_ptr;
-    for (int64_t i = 0; i < g->numel; ++i)
-        if ((h[i] & mask) == mask) return true;
-    return false;
-}
-
-/* Launches the CUDA finiteness kernel over grad's 32-bit words (16-bit dtypes: an odd tail half). */
-static bool rt_og_cuda_check(RtState *st, RtOgCtx *cx, const RtSlot *g, int kind, RtSlot *flag,
-                             char *errcode, char *errbuf, size_t errsz) {
-    uint64_t n = (uint64_t)g->numel;
-    uint64_t nw = kind == 0 ? n : n / 2;
-    uint32_t odd = kind != 0 && (n & 1u) ? 1u : 0u;
-    uint64_t nw4 = (g->dev_ptr & 15u) == 0 ? nw / 4 : 0;
-    uint32_t mlo = kind == 0 ? 0x7f800000u : kind == 1 ? 0x7f80u : 0x7c00u;
-    uint32_t mhi = kind == 0 ? 0x7f800000u : kind == 1 ? 0x7f800000u : 0x7c000000u;
-    CUdeviceptr src = g->dev_ptr, fp = flag->dev_ptr;
-    void *params[7] = {&src, &nw, &nw4, &mlo, &mhi, &odd, &fp};
-    unsigned gx = rt_og_grid(nw4 ? nw4 : nw, RT_OG_THREADS);
-    return rt_og_launch(st, cx->fn_check, gx, RT_OG_THREADS, params, "GRAD_FINITE_CHECK", errcode, errbuf, errsz);
+    return rt_og_finish(st, cx, ok, dry, out_h, &cx->n_init, "GRAD_FINITE_INIT memset failed",
+                        errcode, errbuf, errsz);
 }
 
 /* flag |= any non-finite element of grad; the verdict register is the flag after the check. */
@@ -400,143 +441,146 @@ static bool rt_og_finite_check(RtState *st, RtSlot *grad, RtSlot *flag, uint64_t
                                char *errcode, char *errbuf, size_t errsz) {
     RtOgCtx *cx = rt_og_ready(st, errcode, errbuf, errsz);
     if (!cx) return false;
-    int kind = grad ? rt_og_grad_kind(grad->dtype) : -1;
-    if (!rt_og_flag_ok(st, flag) || rt_slot_is_readonly(flag) || kind < 0 || !rt_og_on_backend(st, grad))
-        return OG_E("BAD_DTYPE",
-                         "GRAD_FINITE_CHECK needs an f32/bf16/f16 grad and a writable i32/u32 flag on the session backend");
-    if (rt_og_overlap(grad, flag)) return OG_E("BAD_ARG", "GRAD_FINITE_CHECK grad aliases its flag");
+    W10cOgSlot sl[2] = {rt_og_pack_slot(grad), rt_og_pack_slot(flag)};
+    W10cOgPlan pl;
+    int64_t pr = w10c_og_plan_op(1, st->is_cuda ? 1 : 0, (const uint8_t *)sl, (int64_t)sizeof(sl), 2, NULL, 0,
+                                 (uint8_t *)&pl, (int64_t)sizeof(pl));
+    if (pr == -1) return OG_E("BAD_DTYPE", "GRAD_FINITE_CHECK needs f32/bf16/f16 grad and writable i32/u32 flag");
+    if (pr != 0) return OG_E("BAD_ARG", "GRAD_FINITE_CHECK grad aliases its flag");
     RtSlot *out = NULL;
     if (!rt_og_alloc_out(st, out_h, &out, errcode, errbuf, errsz)) return false;
     bool dry = st->is_cuda && st->plan_warmup_dry, ok = true;
     if (!st->is_cuda) {
-        if (rt_og_cpu_nonfinite(grad)) ((uint32_t *)flag->host_ptr)[0] = 1u;
-        ok = rt_og_set_out(st, out, rt_og_host_flag(flag));
+        int64_t nf = w10c_og_cpu_nonfinite((const uint8_t *)grad->host_ptr, (int64_t)grad->nbytes,
+                                           pl.grad_kind, grad->numel);
+        if (nf < 0) {
+            OG_E("ERR_INVALID_ARG", "GRAD_FINITE_CHECK CPU finiteness scan rejected buffer");
+            ok = false;
+        } else {
+            if (nf > 0) ((uint32_t *)flag->host_ptr)[0] = 1u;
+            ok = rt_og_set_out(st, out, ((const uint32_t *)flag->host_ptr)[0]);
+        }
     } else if (dry) {
         ok = rt_og_set_out(st, out, 0u);
     } else {
-        ok = (grad->numel == 0 || rt_og_cuda_check(st, cx, grad, kind, flag, errcode, errbuf, errsz)) &&
-             (!out || st->cu.cuMemcpyDtoDAsync_v2(out->dev_ptr, flag->dev_ptr, 4, st->cu.stream) == CUDA_SUCCESS);
+        if (grad->numel > 0) {
+            uint64_t nw = (uint64_t)pl.nw, nw4 = (uint64_t)pl.nw4;
+            uint32_t mlo = (uint32_t)pl.mlo, mhi = (uint32_t)pl.mhi, odd = (uint32_t)pl.odd;
+            CUdeviceptr src = grad->dev_ptr, fp = flag->dev_ptr;
+            void *params[7] = {&src, &nw, &nw4, &mlo, &mhi, &odd, &fp};
+            ok = rt_og_launch(st, cx->fn_check, (unsigned)pl.grid_x, RT_OG_THREADS, params, "GRAD_FINITE_CHECK",
+                              errcode, errbuf, errsz);
+        }
+        if (ok && out)
+            ok = st->cu.cuMemcpyDtoDAsync_v2(out->dev_ptr, flag->dev_ptr, 4, st->cu.stream) == CUDA_SUCCESS;
     }
-    if (!ok) {
-        rt_og_drop_out(st, out_h);
-        if (!errcode || !errcode[0]) OG_E("ERR_CUDA", "GRAD_FINITE_CHECK enqueue failed");
-        return false;
-    }
-    if (dry) cx->n_dry++;
-    else cx->n_check++;
-    return true;
+    return rt_og_finish(st, cx, ok, dry, out_h, &cx->n_check, "GRAD_FINITE_CHECK enqueue failed",
+                        errcode, errbuf, errsz);
 }
 
-/* ------------------------------------------------------------------------- */
-/* Guarded AdamW                                                              */
-/* ------------------------------------------------------------------------- */
+/* The CPU reference must round every mul / add separately like the PTX (mul.rn / add.rn never fuse):
+ * an earlier push / pop of GCC optimize options can leave -ffp-contract=fast in effect for this
+ * translation unit, so contraction is switched off explicitly from the CPU optimizer kernels to the end of the header. */
+#if defined(__clang__)
+#pragma STDC FP_CONTRACT OFF
+#elif defined(__GNUC__)
+#pragma GCC push_options
+#pragma GCC optimize("fp-contract=off")
+#endif
 
-/* Step size and sqrt(bias correction 2) from running products b1p / b2p already including this step. */
-static void rt_og_bias_terms(const RtOgCfg *c, double b1p, double b2p, float *ss, float *bc2s) {
-    *ss = (float)(c->lr / (1.0 - b1p));
-    *bc2s = (float)sqrt(1.0 - b2p);
+/* Widens one IEEE-754 f16 bit pattern to f32 (inline fast path for normals/zero, exact fallback otherwise). */
+static inline float rt_og_f16_fast(uint16_t h) {
+    uint32_t a = (uint32_t)(h & 0x7fffu);
+    if ((uint32_t)(a - 0x0400u) >= 0x7800u && a != 0u) return rt_f16_to_f32(h);
+    uint32_t u = (((uint32_t)(h & 0x8000u)) << 16) | (a ? ((a << 13) + 0x38000000u) : 0u);
+    float f;
+    memcpy(&f, &u, 4);
+    return f;
 }
 
-/* Static-step bias terms: b^t as t sequential products from 1.0, the exact sequence a state
- * tensor started at {0, 1, 1} accumulates over t applied steps. */
-static void rt_og_bias_static(const RtOgCfg *c, float *ss, float *bc2s) {
-    double b1p = 1.0, b2p = 1.0;
-    for (int64_t t = 0; t < c->step; ++t) {
-        b1p = b1p * c->beta1;
-        b2p = b2p * c->beta2;
-    }
-    rt_og_bias_terms(c, b1p, b2p, ss, bc2s);
-}
-
-/* Widens gradient element i of an f32 / bf16 / f16 host buffer. */
-static inline float rt_og_widen(const RtSlot *g, int64_t i) {
-    if (g->dtype == DT_BF16) return rt_bf16_to_f32(((const uint16_t *)g->host_ptr)[i]);
-    if (g->dtype == DT_F16) return rt_f16_to_f32(((const uint16_t *)g->host_ptr)[i]);
-    return ((const float *)g->host_ptr)[i];
-}
-
-/* CPU AdamW element loop: one rounding per operation in the CUDA kernel's order. */
-static void rt_og_cpu_adamw(const RtOgAdamArgs *a, const RtOgCfg *c, float ss, float bc2s, bool use_inv, float inv) {
-    float *P = (float *)a->p->host_ptr, *M = (float *)a->m->host_ptr, *V = (float *)a->v->host_ptr;
-    const float b1 = (float)c->beta1, omb1 = (float)(1.0 - c->beta1);
-    const float b2 = (float)c->beta2, omb2 = (float)(1.0 - c->beta2);
-    const float eps = (float)c->eps, decay = (float)(1.0 - c->lr * c->wd);
-    const bool has_wd = c->wd != 0.0;
-    for (int64_t i = 0; i < a->p->numel; ++i) {
-        float g = rt_og_widen(a->g, i);
+/* CPU AdamW specialized kernel body: one rounding per operation in the CUDA kernel's order. */
+static inline void rt_og_cpu_adamw_kind(const RtOgAdamArgs *a, const W10cOgAdamScalars *sc, RtDtype gdt) {
+    float *restrict P = (float *)a->p->host_ptr;
+    float *restrict M = (float *)a->m->host_ptr;
+    float *restrict V = (float *)a->v->host_ptr;
+    const void *restrict G = a->g->host_ptr;
+    const int64_t n = a->p->numel;
+    const float b1 = sc->b1, omb1 = sc->omb1, b2 = sc->b2, omb2 = sc->omb2;
+    const float eps = sc->eps, decay = sc->decay, ss = sc->ss, bc2s = sc->bc2s, inv = sc->inv;
+    const bool use_inv = (sc->flags & 1u) != 0u, has_wd = (sc->flags & 2u) != 0u;
+    for (int64_t i = 0; i < n; ++i) {
+        float g;
+        if (gdt == DT_BF16) g = rt_bf16_to_f32(((const uint16_t *)G)[i]);
+        else if (gdt == DT_F16) g = rt_og_f16_fast(((const uint16_t *)G)[i]);
+        else g = ((const float *)G)[i];
         if (use_inv) g = g * inv;
         float p = P[i];
         if (has_wd) p = p * decay;
-        float t1 = b1 * M[i], t2 = omb1 * g;
-        float m = t1 + t2;
-        float gg = g * g, t3 = b2 * V[i], t4 = omb2 * gg;
-        float v = t3 + t4;
-        float d = sqrtf(v) / bc2s;
-        d = d + eps;
-        float u = m / d;
-        float su = ss * u;
-        P[i] = p - su;
+        float m = (b1 * M[i]) + (omb1 * g);
+        float v = (b2 * V[i]) + (omb2 * (g * g));
+        float d = (sqrtf(v) / bc2s) + eps;
+        P[i] = p - (ss * (m / d));
         M[i] = m;
         V[i] = v;
     }
 }
 
-/* Validates the AdamW operands: f32 param / moments of one size, a matching grad, no aliasing. */
-static bool rt_og_adamw_args_ok(const RtState *st, const RtOgAdamArgs *a, char *errcode, char *errbuf, size_t errsz) {
-    if (!a->p || !a->g || !a->m || !a->v || !rt_og_flag_ok(st, a->flag) || !rt_og_on_backend(st, a->p) ||
-        !rt_og_on_backend(st, a->g) || !rt_og_on_backend(st, a->m) || !rt_og_on_backend(st, a->v) ||
-        rt_slot_is_readonly(a->p) || rt_slot_is_readonly(a->m) || rt_slot_is_readonly(a->v) ||
-        a->p->dtype != DT_F32 || a->m->dtype != DT_F32 || a->v->dtype != DT_F32 || rt_og_grad_kind(a->g->dtype) < 0 ||
-        !rt_og_aux_ok(st, a->state, a->inv))
-        return OG_E("BAD_DTYPE",
-                         "ADAMW_STEP_GUARDED needs f32 param/m/v, an f32/bf16/f16 grad, an i32/u32 flag, "
-                         "an f64[3] step state and an f32[1] inv_scale on the session backend");
-    int64_t n = a->p->numel;
-    if (a->g->numel != n || a->m->numel != n || a->v->numel != n)
-        return OG_E("SHAPE_MISMATCH", "ADAMW_STEP_GUARDED param/grad/m/v sizes differ");
-    const RtSlot *upd[3] = {a->p, a->m, a->v}, *rd[4] = {a->g, a->flag, a->state, a->inv};
-    for (int i = 0; i < 3; ++i) {
-        for (int j = i + 1; j < 3; ++j)
-            if (rt_og_overlap(upd[i], upd[j]))
-                return OG_E("BAD_ARG", "ADAMW_STEP_GUARDED updated tensors alias");
-        for (int j = 0; j < 4; ++j)
-            if (rt_og_overlap(upd[i], rd[j]))
-                return OG_E("BAD_ARG", "ADAMW_STEP_GUARDED updated tensor aliases an input");
+#if defined(__GNUC__) || defined(__clang__)
+#define RT_OG_NOINLINE __attribute__((noinline))
+#else
+#define RT_OG_NOINLINE
+#endif
+
+static RT_OG_NOINLINE void rt_og_adamw_f32(const RtOgAdamArgs *a, const W10cOgAdamScalars *sc) {
+    rt_og_cpu_adamw_kind(a, sc, DT_F32);
+}
+
+static RT_OG_NOINLINE void rt_og_adamw_bf16(const RtOgAdamArgs *a, const W10cOgAdamScalars *sc) {
+    rt_og_cpu_adamw_kind(a, sc, DT_BF16);
+}
+
+static RT_OG_NOINLINE void rt_og_adamw_f16(const RtOgAdamArgs *a, const W10cOgAdamScalars *sc) {
+    rt_og_cpu_adamw_kind(a, sc, DT_F16);
+}
+#undef RT_OG_NOINLINE
+
+/* CPU AdamW element loop: dispatches per grad dtype into compact unswitchable kernels. */
+static void rt_og_cpu_adamw(const RtOgAdamArgs *a, const W10cOgAdamScalars *sc) {
+    if (a->g->dtype == DT_F32) rt_og_adamw_f32(a, sc);
+    else if (a->g->dtype == DT_BF16) rt_og_adamw_bf16(a, sc);
+    else rt_og_adamw_f16(a, sc);
+}
+
+/* CPU rowwise Adagrad BF16 fast path: lets the host C compiler emit 256-bit AVX2 widening. */
+static void rt_og_cpu_adagrad_bf16(const RtOgAdagradArgs *a, const RtOgCfg *c, bool use_inv, float inv) {
+    float *W = (float *)a->w->host_ptr, *S = (float *)a->s->host_ptr;
+    const uint16_t *G = (const uint16_t *)a->g->host_ptr;
+    const float lr = (float)c->lr, wd = (float)c->wd, eps = (float)c->eps, df = (float)c->D;
+    const bool has_wd = c->wd != 0.0;
+    for (int64_t r = 0; r < c->V; ++r) {
+        float lanes[32] = {0}, tmp[32];
+        int64_t base = r * c->D;
+        for (int64_t d = 0; d < c->D; ++d) {
+            float g = rt_bf16_to_f32(G[base + d]);
+            if (use_inv) g = g * inv;
+            if (has_wd) g = g + (wd * W[base + d]);
+            lanes[d & 31] = lanes[d & 31] + (g * g);
+        }
+        for (int k = 16; k >= 1; k >>= 1) {
+            for (int i = 0; i < 32; ++i) tmp[i] = lanes[i] + lanes[i ^ k];
+            memcpy(lanes, tmp, sizeof(lanes));
+        }
+        float s2 = S[r] + (lanes[0] / df);
+        float scale = lr / (sqrtf(s2) + eps);
+        for (int64_t d = 0; d < c->D; ++d) {
+            float g = rt_bf16_to_f32(G[base + d]);
+            if (use_inv) g = g * inv;
+            float w = W[base + d];
+            if (has_wd) g = g + (wd * w);
+            W[base + d] = w - (g * scale);
+        }
+        S[r] = s2;
     }
-    return true;
-}
-
-/* CUDA AdamW launch with literal or state-derived bias terms. */
-static bool rt_og_cuda_adamw(RtState *st, RtOgCtx *cx, const RtOgAdamArgs *a, const RtOgCfg *c, RtSlot *out,
-                             char *errcode, char *errbuf, size_t errsz) {
-    CUdeviceptr pp = a->p->dev_ptr, pg = a->g->dev_ptr, pm = a->m->dev_ptr, pv = a->v->dev_ptr;
-    CUdeviceptr pf = a->flag->dev_ptr, po = out ? out->dev_ptr : 0;
-    CUdeviceptr ps = a->state ? a->state->dev_ptr : 0, pi = a->inv ? a->inv->dev_ptr : 0;
-    uint64_t n = (uint64_t)a->p->numel;
-    uint32_t kind = (uint32_t)rt_og_grad_kind(a->g->dtype), use_inv = (a->inv || c->has_inv_lit) ? 1u : 0u;
-    uint32_t has_wd = c->wd != 0.0 ? 1u : 0u;
-    float inv_lit = c->has_inv_lit ? c->inv_lit : 1.0f, ss = c->ss, bc2s = c->bc2s;
-    double lr = c->lr, b1d = c->beta1, b2d = c->beta2;
-    float b1 = (float)c->beta1, omb1 = (float)(1.0 - c->beta1), b2 = (float)c->beta2, omb2 = (float)(1.0 - c->beta2);
-    float eps = (float)c->eps, decay = (float)(1.0 - c->lr * c->wd);
-    void *params[24] = {&pp, &pg, &pm, &pv, &n, &kind, &pf, &po, &ps, &pi, &inv_lit, &use_inv, &has_wd,
-                        &lr, &b1d, &b2d, &b1, &omb1, &b2, &omb2, &eps, &decay, &ss, &bc2s};
-    return rt_og_launch(st, cx->fn_adamw, rt_og_grid(n, RT_OG_THREADS), RT_OG_THREADS, params, "ADAMW_STEP_GUARDED",
-                        errcode, errbuf, errsz);
-}
-
-/* Fills the static-step bias terms of a validated config once (a plan op keeps them across runs). */
-static void rt_og_prepare_bias(RtOgCfg *c, bool has_state) {
-    if (c->bias_ready) return;
-    c->ss = 0.0f;
-    c->bc2s = 1.0f;
-    if (!has_state) rt_og_bias_static(c, &c->ss, &c->bc2s);
-    c->bias_ready = true;
-}
-
-/* True when the prepared bias terms are usable in f32: a finite step size and a finite bc2s > 0. */
-static bool rt_og_bias_ok(const RtOgCfg *c) {
-    return isfinite(c->ss) && isfinite(c->bc2s) && c->bc2s > 0.0f;
 }
 
 /* Guarded AdamW step: a strict no-op (every operand bit for bit unchanged) when flag != 0. */
@@ -544,126 +588,63 @@ static bool rt_og_adamw(RtState *st, const RtOgAdamArgs *a, const RtOgCfg *cfg, 
                         char *errcode, char *errbuf, size_t errsz) {
     RtOgCtx *cx = rt_og_ready(st, errcode, errbuf, errsz);
     if (!cx) return false;
-    if (!rt_og_adam_cfg_ok(cfg) || (!a->state && (cfg->step < 1 || cfg->step > RT_OG_MAX_STATIC_STEP)))
-        return OG_E("BAD_ARG", "ADAMW_STEP_GUARDED bad hyperparameters or step");
-    RtOgCfg local = *cfg;
-    const RtOgCfg *c = &local;
-    rt_og_prepare_bias(&local, a->state != NULL);
-    if (!rt_og_bias_ok(c))
-        return OG_E("BAD_ARG", "ADAMW_STEP_GUARDED bias-corrected step size overflows f32");
-    if (!rt_og_adamw_args_ok(st, a, errcode, errbuf, errsz)) return false;
+    RtOgCfg c = *cfg;
+    int64_t cr = w10c_og_validate_cfg((uint8_t *)&c, (int64_t)sizeof(c), 2, a->state ? 1 : 0);
+    if (cr == -1) return OG_E("BAD_ARG", "ADAMW_STEP_GUARDED bad hyperparameters or step");
+    if (cr == -2) return OG_E("BAD_ARG", "ADAMW_STEP_GUARDED bias-corrected step size overflows f32");
+    W10cOgSlot sl[7] = {rt_og_pack_slot(a->p), rt_og_pack_slot(a->g), rt_og_pack_slot(a->m), rt_og_pack_slot(a->v),
+                        rt_og_pack_slot(a->flag), rt_og_pack_slot(a->state), rt_og_pack_slot(a->inv)};
+    W10cOgPlan pl;
+    int64_t pr = w10c_og_plan_op(2, st->is_cuda ? 1 : 0, (const uint8_t *)sl, (int64_t)sizeof(sl), 7,
+                                 (const uint8_t *)&c, (int64_t)sizeof(c), (uint8_t *)&pl, (int64_t)sizeof(pl));
+    if (pr == -1) return OG_E("BAD_DTYPE", "ADAMW_STEP_GUARDED invalid operand dtype/backend/alignment");
+    if (pr == -2) return OG_E("SHAPE_MISMATCH", "ADAMW_STEP_GUARDED param/grad/m/v sizes differ");
+    if (pr != 0) return OG_E("BAD_ARG", "ADAMW_STEP_GUARDED updated tensors alias");
     RtSlot *out = NULL;
     if (!rt_og_alloc_out(st, out_h, &out, errcode, errbuf, errsz)) return false;
     bool dry = st->is_cuda && st->plan_warmup_dry, ok = true;
     if (!st->is_cuda) {
-        uint32_t f = rt_og_host_flag(a->flag);
+        uint32_t f = ((const uint32_t *)a->flag->host_ptr)[0];
         (void)rt_og_set_out(st, out, f);
         if (f == 0u) {
-            float ss = c->ss, bc2s = c->bc2s;
-            if (a->state) {
-                const double *sv = (const double *)a->state->host_ptr;
-                rt_og_bias_terms(c, sv[1] * c->beta1, sv[2] * c->beta2, &ss, &bc2s);
+            uint8_t aux[24] = {0};
+            if (a->state) memcpy(aux, (const uint8_t *)a->state->host_ptr + 8, 16);
+            if (a->inv) memcpy(aux + 16, a->inv->host_ptr, 4);
+            int64_t fl = (a->state ? 1 : 0) | (a->inv ? 2 : 0);
+            W10cOgAdamScalars sc;
+            if (w10c_og_adamw_scalars(aux, 24, (const uint8_t *)&c, (int64_t)sizeof(c), fl,
+                                      (uint8_t *)&sc, (int64_t)sizeof(sc)) <= 0) {
+                OG_E("ERR_INVALID_ARG", "ADAMW_STEP_GUARDED scalar preparation failed");
+                ok = false;
+            } else {
+                rt_og_cpu_adamw(a, &sc);
             }
-            bool use_inv = a->inv || c->has_inv_lit;
-            float inv = a->inv ? ((const float *)a->inv->host_ptr)[0] : c->has_inv_lit ? c->inv_lit : 1.0f;
-            rt_og_cpu_adamw(a, c, ss, bc2s, use_inv, inv);
         }
     } else if (dry) {
         ok = rt_og_set_out(st, out, 0u);
     } else {
-        ok = rt_og_cuda_adamw(st, cx, a, c, out, errcode, errbuf, errsz);
-    }
-    if (!ok) {
-        rt_og_drop_out(st, out_h);
-        if (!errcode || !errcode[0]) OG_E("ERR_CUDA", "ADAMW_STEP_GUARDED enqueue failed");
-        return false;
-    }
-    if (dry) cx->n_dry++;
-    else cx->n_adamw++;
-    return true;
-}
-
-/* ------------------------------------------------------------------------- */
-/* Guarded rowwise Adagrad                                                    */
-/* ------------------------------------------------------------------------- */
-
-/* CPU rowwise Adagrad: lane-strided partial sums over 32 lanes, then the CUDA butterfly tree. */
-static void rt_og_cpu_adagrad(const RtOgAdagradArgs *a, const RtOgCfg *c, bool use_inv, float inv) {
-    float *W = (float *)a->w->host_ptr, *S = (float *)a->s->host_ptr;
-    const float lr = (float)c->lr, wd = (float)c->wd, eps = (float)c->eps, df = (float)c->D;
-    const bool has_wd = c->wd != 0.0;
-    for (int64_t r = 0; r < c->V; ++r) {
-        float lanes[32] = {0}, tmp[32];
-        int64_t base = r * c->D;
-        for (int64_t d = 0; d < c->D; ++d) {
-            float g = rt_og_widen(a->g, base + d);
-            if (use_inv) g = g * inv;
-            if (has_wd) { float t = wd * W[base + d]; g = g + t; }
-            float sq = g * g;
-            lanes[d & 31] = lanes[d & 31] + sq;
+        W10cOgAdamScalars sc;
+        if (w10c_og_adamw_scalars(NULL, 0, (const uint8_t *)&c, (int64_t)sizeof(c), 0,
+                                  (uint8_t *)&sc, (int64_t)sizeof(sc)) <= 0) {
+            OG_E("ERR_INVALID_ARG", "ADAMW_STEP_GUARDED CUDA scalar preparation failed");
+            ok = false;
+        } else {
+            CUdeviceptr pp = a->p->dev_ptr, pg = a->g->dev_ptr, pm = a->m->dev_ptr, pv = a->v->dev_ptr;
+            CUdeviceptr pf = a->flag->dev_ptr, po = out ? out->dev_ptr : 0;
+            CUdeviceptr ps = a->state ? a->state->dev_ptr : 0, pi = a->inv ? a->inv->dev_ptr : 0;
+            uint64_t n = (uint64_t)a->p->numel;
+            uint32_t kind = (uint32_t)pl.grad_kind, use_inv = (uint32_t)pl.use_inv, has_wd = (uint32_t)pl.has_wd;
+            float inv_lit = sc.inv, ss = sc.ss, bc2s = sc.bc2s;
+            double lr = c.lr, b1d = c.beta1, b2d = c.beta2;
+            float b1 = sc.b1, omb1 = sc.omb1, b2 = sc.b2, omb2 = sc.omb2, eps = sc.eps, decay = sc.decay;
+            void *params[24] = {&pp, &pg, &pm, &pv, &n, &kind, &pf, &po, &ps, &pi, &inv_lit, &use_inv, &has_wd,
+                                &lr, &b1d, &b2d, &b1, &omb1, &b2, &omb2, &eps, &decay, &ss, &bc2s};
+            ok = rt_og_launch(st, cx->fn_adamw, (unsigned)pl.grid_x, RT_OG_THREADS, params, "ADAMW_STEP_GUARDED",
+                              errcode, errbuf, errsz);
         }
-        for (int k = 16; k >= 1; k >>= 1) {
-            for (int i = 0; i < 32; ++i) tmp[i] = lanes[i] + lanes[i ^ k];
-            memcpy(lanes, tmp, sizeof(lanes));
-        }
-        float mean = lanes[0] / df;
-        float s2 = S[r] + mean;
-        float denom = sqrtf(s2) + eps;
-        float scale = lr / denom;
-        for (int64_t d = 0; d < c->D; ++d) {
-            float g = rt_og_widen(a->g, base + d);
-            if (use_inv) g = g * inv;
-            float w = W[base + d];
-            if (has_wd) { float t = wd * w; g = g + t; }
-            float u = g * scale;
-            W[base + d] = w - u;
-        }
-        S[r] = s2;
     }
-}
-
-/* Validates the Adagrad operands: f32 weight [V, D] and accumulator [V], a matching grad, no aliasing. */
-static bool rt_og_adagrad_args_ok(const RtState *st, const RtOgAdagradArgs *a, const RtOgCfg *c,
-                                  char *errcode, char *errbuf, size_t errsz) {
-    if (!a->w || !a->g || !a->s || !rt_og_flag_ok(st, a->flag) || !rt_og_on_backend(st, a->w) ||
-        !rt_og_on_backend(st, a->g) || !rt_og_on_backend(st, a->s) || rt_slot_is_readonly(a->w) ||
-        rt_slot_is_readonly(a->s) || a->w->dtype != DT_F32 ||
-        a->s->dtype != DT_F32 || rt_og_grad_kind(a->g->dtype) < 0 || !rt_og_aux_ok(st, NULL, a->inv))
-        return OG_E("BAD_DTYPE",
-                         "ROWWISE_ADAGRAD_GUARDED needs f32 weight/sum, an f32/bf16/f16 grad, an i32/u32 flag "
-                         "and an f32[1] inv_scale on the session backend");
-    int64_t vd = 0;
-    if (c->V < 0 || c->D <= 0 || c->D > INT32_MAX || __builtin_mul_overflow(c->V, c->D, &vd) || a->w->numel != vd ||
-        a->g->numel != vd || a->s->numel != c->V)
-        return OG_E("SHAPE_MISMATCH", "ROWWISE_ADAGRAD_GUARDED weight/grad [V, D] / sum [V] mismatch");
-    const RtSlot *rd[3] = {a->g, a->flag, a->inv};
-    if (rt_og_overlap(a->w, a->s)) return OG_E("BAD_ARG", "ROWWISE_ADAGRAD_GUARDED weight aliases sum");
-    for (int j = 0; j < 3; ++j)
-        if (rt_og_overlap(a->w, rd[j]) || rt_og_overlap(a->s, rd[j]))
-            return OG_E("BAD_ARG", "ROWWISE_ADAGRAD_GUARDED updated tensor aliases an input");
-    return true;
-}
-
-/* Literal Adagrad hyperparameters: lr, wd >= 0 and eps > 0, finite after the f32 narrowing too. */
-static bool rt_og_adagrad_cfg_ok(const RtOgCfg *c) {
-    return rt_og_f32_ok(c->lr, false) && c->lr >= 0.0 && rt_og_f32_ok(c->wd, false) && c->wd >= 0.0 &&
-           rt_og_f32_ok(c->eps, true) &&
-           (!c->has_inv_lit || (isfinite(c->inv_lit) && c->inv_lit > 0.0f));
-}
-
-/* CUDA Adagrad launch: one warp per row, 8 rows per 256-thread block. */
-static bool rt_og_cuda_adagrad(RtState *st, RtOgCtx *cx, const RtOgAdagradArgs *a, const RtOgCfg *c, RtSlot *out,
-                               char *errcode, char *errbuf, size_t errsz) {
-    CUdeviceptr pw = a->w->dev_ptr, pg = a->g->dev_ptr, ps = a->s->dev_ptr, pf = a->flag->dev_ptr;
-    CUdeviceptr po = out ? out->dev_ptr : 0, pi = a->inv ? a->inv->dev_ptr : 0;
-    uint64_t V = (uint64_t)c->V, D = (uint64_t)c->D;
-    uint32_t kind = (uint32_t)rt_og_grad_kind(a->g->dtype), use_inv = (a->inv || c->has_inv_lit) ? 1u : 0u;
-    uint32_t has_wd = c->wd != 0.0 ? 1u : 0u;
-    float inv_lit = c->has_inv_lit ? c->inv_lit : 1.0f, lr = (float)c->lr, wd = (float)c->wd, eps = (float)c->eps;
-    float df = (float)c->D;
-    void *params[16] = {&pw, &pg, &ps, &V, &D, &kind, &pf, &po, &pi, &inv_lit, &use_inv, &has_wd, &lr, &wd, &eps, &df};
-    return rt_og_launch(st, cx->fn_adagrad, rt_og_grid(V, RT_OG_THREADS / 32u), RT_OG_THREADS, params,
-                        "ROWWISE_ADAGRAD_GUARDED", errcode, errbuf, errsz);
+    return rt_og_finish(st, cx, ok, dry, out_h, &cx->n_adamw, "ADAMW_STEP_GUARDED enqueue failed",
+                        errcode, errbuf, errsz);
 }
 
 /* Guarded rowwise Adagrad: sum[v] += mean_d(g_eff^2), w -= lr * g_eff / (sqrt(sum) + eps); no-op on flag != 0. */
@@ -672,55 +653,86 @@ static bool rt_og_adagrad(RtState *st, const RtOgAdagradArgs *a, const RtOgCfg *
     RtOgCtx *cx = rt_og_ready(st, errcode, errbuf, errsz);
     if (!cx) return false;
     if (!rt_og_adagrad_cfg_ok(c)) return OG_E("BAD_ARG", "ROWWISE_ADAGRAD_GUARDED bad hyperparameters");
-    if (!rt_og_adagrad_args_ok(st, a, c, errcode, errbuf, errsz)) return false;
+    W10cOgSlot sl[5] = {rt_og_pack_slot(a->w), rt_og_pack_slot(a->g), rt_og_pack_slot(a->s),
+                        rt_og_pack_slot(a->flag), rt_og_pack_slot(a->inv)};
+    W10cOgPlan pl;
+    int64_t pr = w10c_og_plan_op(3, st->is_cuda ? 1 : 0, (const uint8_t *)sl, (int64_t)sizeof(sl), 5,
+                                 (const uint8_t *)c, (int64_t)sizeof(*c), (uint8_t *)&pl, (int64_t)sizeof(pl));
+    if (pr == -1) return OG_E("BAD_DTYPE", "ROWWISE_ADAGRAD_GUARDED invalid operand dtype/backend/alignment");
+    if (pr == -2) return OG_E("SHAPE_MISMATCH", "ROWWISE_ADAGRAD_GUARDED weight/grad [V, D] / sum [V] mismatch");
+    if (pr != 0) return OG_E("BAD_ARG", "ROWWISE_ADAGRAD_GUARDED updated tensors alias");
     RtSlot *out = NULL;
     if (!rt_og_alloc_out(st, out_h, &out, errcode, errbuf, errsz)) return false;
     bool dry = st->is_cuda && st->plan_warmup_dry, ok = true;
     if (!st->is_cuda) {
-        uint32_t f = rt_og_host_flag(a->flag);
+        uint32_t f = ((const uint32_t *)a->flag->host_ptr)[0];
         (void)rt_og_set_out(st, out, f);
-        bool use_inv = a->inv || c->has_inv_lit;
-        float inv = a->inv ? ((const float *)a->inv->host_ptr)[0] : c->has_inv_lit ? c->inv_lit : 1.0f;
-        if (f == 0u) rt_og_cpu_adagrad(a, c, use_inv, inv);
+        if (f == 0u) {
+            if (pl.grad_kind == 1) {
+                bool use_inv = a->inv || c->has_inv_lit;
+                float inv = a->inv ? ((const float *)a->inv->host_ptr)[0] : c->has_inv_lit ? c->inv_lit : 1.0f;
+                rt_og_cpu_adagrad_bf16(a, c, use_inv, inv);
+            } else {
+                uint8_t lanes[128];
+                uint32_t ib = 0;
+                if (a->inv) memcpy(&ib, a->inv->host_ptr, 4);
+                if (w10c_og_cpu_adagrad((uint8_t *)a->w->host_ptr, (int64_t)a->w->nbytes,
+                                        (const uint8_t *)a->g->host_ptr, (int64_t)a->g->nbytes,
+                                        (uint8_t *)a->s->host_ptr, (int64_t)a->s->nbytes,
+                                        (const uint8_t *)c, (int64_t)sizeof(*c), lanes, 128,
+                                        (int64_t)ib, pl.grad_kind | (a->inv ? 16 : 0)) <= 0) {
+                    OG_E("ERR_INVALID_ARG", "ROWWISE_ADAGRAD_GUARDED CPU update rejected buffer");
+                    ok = false;
+                }
+            }
+        }
     } else if (dry) {
         ok = rt_og_set_out(st, out, 0u);
     } else {
-        ok = rt_og_cuda_adagrad(st, cx, a, c, out, errcode, errbuf, errsz);
+        CUdeviceptr pw = a->w->dev_ptr, pg = a->g->dev_ptr, ps = a->s->dev_ptr, pf = a->flag->dev_ptr;
+        CUdeviceptr po = out ? out->dev_ptr : 0, pi = a->inv ? a->inv->dev_ptr : 0;
+        uint64_t V = (uint64_t)c->V, D = (uint64_t)c->D;
+        uint32_t kind = (uint32_t)pl.grad_kind, use_inv = (uint32_t)pl.use_inv, has_wd = (uint32_t)pl.has_wd;
+        float inv_lit = c->has_inv_lit ? c->inv_lit : 1.0f, lr = (float)c->lr, wd = (float)c->wd, eps = (float)c->eps;
+        float df = (float)c->D;
+        void *params[16] = {&pw, &pg, &ps, &V, &D, &kind, &pf, &po, &pi, &inv_lit, &use_inv, &has_wd, &lr, &wd, &eps, &df};
+        ok = rt_og_launch(st, cx->fn_adagrad, (unsigned)pl.grid_x, RT_OG_THREADS, params, "ROWWISE_ADAGRAD_GUARDED",
+                          errcode, errbuf, errsz);
     }
-    if (!ok) {
-        rt_og_drop_out(st, out_h);
-        if (!errcode || !errcode[0]) OG_E("ERR_CUDA", "ROWWISE_ADAGRAD_GUARDED enqueue failed");
-        return false;
-    }
-    if (dry) cx->n_dry++;
-    else cx->n_adagrad++;
-    return true;
+    return rt_og_finish(st, cx, ok, dry, out_h, &cx->n_adagrad, "ROWWISE_ADAGRAD_GUARDED enqueue failed",
+                        errcode, errbuf, errsz);
 }
-
-/* ------------------------------------------------------------------------- */
-/* Step-state advance and inverse-scale set                                   */
-/* ------------------------------------------------------------------------- */
 
 /* state = {t + 1, b1^t * b1, b2^t * b2} when flag == 0 (applied step); unchanged otherwise. */
 static bool rt_og_step_advance(RtState *st, RtSlot *flag, RtSlot *state, double b1, double b2, uint64_t *out_h,
                                char *errcode, char *errbuf, size_t errsz) {
     RtOgCtx *cx = rt_og_ready(st, errcode, errbuf, errsz);
     if (!cx) return false;
-    if (!rt_og_flag_ok(st, flag) || !state || rt_slot_is_readonly(state) || !rt_og_aux_ok(st, state, NULL))
-        return OG_E("BAD_DTYPE", "GRAD_GUARD_STEP_ADVANCE needs an i32/u32 flag and a writable f64[3] state");
-    if (!(b1 >= 0.0 && b1 < 1.0 && b2 >= 0.0 && b2 < 1.0) || rt_og_overlap(flag, state))
+    W10cOgSlot sl[2] = {rt_og_pack_slot(flag), rt_og_pack_slot(state)};
+    W10cOgPlan pl;
+    int64_t pr = w10c_og_plan_op(4, st->is_cuda ? 1 : 0, (const uint8_t *)sl, (int64_t)sizeof(sl), 2, NULL, 0,
+                                 (uint8_t *)&pl, (int64_t)sizeof(pl));
+    if (pr == -1) return OG_E("BAD_DTYPE", "GRAD_GUARD_STEP_ADVANCE needs i32/u32 flag and writable f64[3] state");
+    RtOgCfg bc;
+    memset(&bc, 0, sizeof(bc));
+    bc.beta1 = b1;
+    bc.beta2 = b2;
+    if (pr != 0 || w10c_og_validate_cfg((uint8_t *)&bc, (int64_t)sizeof(bc), 4, 0) == 0)
         return OG_E("BAD_ARG", "GRAD_GUARD_STEP_ADVANCE bad betas or aliasing flag/state");
     RtSlot *out = NULL;
     if (!rt_og_alloc_out(st, out_h, &out, errcode, errbuf, errsz)) return false;
     bool dry = st->is_cuda && st->plan_warmup_dry, ok = true;
     if (!st->is_cuda) {
-        uint32_t f = rt_og_host_flag(flag);
+        uint32_t f = ((const uint32_t *)flag->host_ptr)[0];
         (void)rt_og_set_out(st, out, f);
         if (f == 0u) {
-            double *sv = (double *)state->host_ptr;
-            sv[0] = sv[0] + 1.0;
-            sv[1] = sv[1] * b1;
-            sv[2] = sv[2] * b2;
+            int64_t b1b = 0, b2b = 0;
+            memcpy(&b1b, &b1, 8);
+            memcpy(&b2b, &b2, 8);
+            if (w10c_og_cpu_step_advance((uint8_t *)state->host_ptr, (int64_t)state->nbytes, b1b, b2b) <= 0) {
+                OG_E("ERR_INVALID_ARG", "GRAD_GUARD_STEP_ADVANCE CPU advance rejected buffer");
+                ok = false;
+            }
         }
     } else if (dry) {
         ok = rt_og_set_out(st, out, 0u);
@@ -729,28 +741,28 @@ static bool rt_og_step_advance(RtState *st, RtSlot *flag, RtSlot *state, double 
         void *params[5] = {&pf, &ps, &po, &b1, &b2};
         ok = rt_og_launch(st, cx->fn_advance, 1u, 1u, params, "GRAD_GUARD_STEP_ADVANCE", errcode, errbuf, errsz);
     }
-    if (!ok) {
-        rt_og_drop_out(st, out_h);
-        if (!errcode || !errcode[0]) OG_E("ERR_CUDA", "GRAD_GUARD_STEP_ADVANCE enqueue failed");
-        return false;
-    }
-    if (dry) cx->n_dry++;
-    else cx->n_advance++;
-    return true;
+    return rt_og_finish(st, cx, ok, dry, out_h, &cx->n_advance, "GRAD_GUARD_STEP_ADVANCE enqueue failed",
+                        errcode, errbuf, errsz);
 }
 
 /* Sets a resident f32[1] inverse scale without a host join (stream-ordered memset on CUDA). */
 static bool rt_og_scale_set(RtState *st, RtSlot *inv, double value, char *errcode, char *errbuf, size_t errsz) {
     RtOgCtx *cx = rt_og_ready(st, errcode, errbuf, errsz);
     if (!cx) return false;
-    float f = (float)value;
-    if (!inv || rt_slot_is_readonly(inv) || !rt_og_aux_ok(st, NULL, inv) || !isfinite(f) || !(f > 0.0f))
+    W10cOgSlot sl = rt_og_pack_slot(inv);
+    W10cOgPlan pl;
+    RtOgCfg sc;
+    memset(&sc, 0, sizeof(sc));
+    sc.lr = value;
+    if (w10c_og_plan_op(5, st->is_cuda ? 1 : 0, (const uint8_t *)&sl, (int64_t)sizeof(sl), 1, NULL, 0,
+                        (uint8_t *)&pl, (int64_t)sizeof(pl)) != 0 ||
+        w10c_og_validate_cfg((uint8_t *)&sc, (int64_t)sizeof(sc), 5, 0) == 0)
         return OG_E("BAD_ARG", "GRAD_GUARD_SCALE_SET needs a writable f32 tensor and a finite value > 0");
     if (!st->is_cuda) {
-        ((float *)inv->host_ptr)[0] = f;
+        ((float *)inv->host_ptr)[0] = sc.inv_lit;
     } else {
-        uint32_t bits;
-        memcpy(&bits, &f, sizeof(bits));
+        uint32_t bits = 0;
+        memcpy(&bits, &sc.inv_lit, sizeof(bits));
         if (st->cu.cuMemsetD32Async(inv->dev_ptr, bits, 1, st->cu.stream) != CUDA_SUCCESS)
             return OG_E("ERR_CUDA", "GRAD_GUARD_SCALE_SET memset failed");
     }
@@ -776,18 +788,16 @@ static bool rt_og_ring_ready(RtState *st, RtOgCtx *cx, char *errcode, char *errb
     }
     if (!cx->host_alloc || !cx->host_free || !cx->ev_query || !st->cu.cuMemcpyDtoHAsync_v2)
         return OG_E("ERR_UNSUPPORTED", "driver lacks cuMemHostAlloc / cuEventQuery");
-    for (int i = 0; i < RT_OG_RING; ++i) {
-        if (st->cu.cuEventCreate(&cx->ev[i], 0x2u /* CU_EVENT_DISABLE_TIMING */) != CUDA_SUCCESS) {
-            for (int j = 0; j < i; ++j) (void)st->cu.cuEventDestroy_v2(cx->ev[j]);
-            memset(cx->ev, 0, sizeof(cx->ev));
-            return OG_E("ERR_CUDA", "poll event creation failed");
-        }
+    int created = 0;
+    for (; created < RT_OG_RING; ++created) {
+        if (st->cu.cuEventCreate(&cx->ev[created], 0x2u /* CU_EVENT_DISABLE_TIMING */) != CUDA_SUCCESS) break;
     }
     void *p = NULL;
-    if (cx->host_alloc(&p, RT_OG_RING * sizeof(uint32_t), 0u) != CUDA_SUCCESS || !p) {
-        for (int j = 0; j < RT_OG_RING; ++j) (void)st->cu.cuEventDestroy_v2(cx->ev[j]);
+    if (created < RT_OG_RING || cx->host_alloc(&p, RT_OG_RING * sizeof(uint32_t), 0u) != CUDA_SUCCESS || !p) {
+        for (int j = 0; j < created; ++j) (void)st->cu.cuEventDestroy_v2(cx->ev[j]);
         memset(cx->ev, 0, sizeof(cx->ev));
-        return OG_E("ERR_OOM", "pinned poll ring allocation failed");
+        return OG_E(created < RT_OG_RING ? "ERR_CUDA" : "ERR_OOM",
+                    created < RT_OG_RING ? "poll event creation failed" : "pinned poll ring allocation failed");
     }
     memset(p, 0, RT_OG_RING * sizeof(uint32_t));
     cx->ring = (uint32_t *)p;
@@ -797,9 +807,12 @@ static bool rt_og_ring_ready(RtState *st, RtOgCtx *cx, char *errcode, char *errb
 
 /* Verdict of a ticket without blocking: 0 / 1 ready, 2 pending, 3 expired or unknown, -1 driver error. */
 static int rt_og_poll_state(RtState *st, RtOgCtx *cx, uint64_t ticket, bool wait) {
-    if (ticket == 0 || ticket > cx->next_ticket || !cx->ring) return 3;
-    unsigned e = (unsigned)(ticket % RT_OG_RING);
-    if (cx->ticket_of[e] != ticket) return 3;
+    int64_t slot_idx = 0;
+    if (w10c_og_poll_query((int64_t)ticket, (int64_t)cx->next_ticket, cx->ring ? 1 : 0,
+                           (const uint8_t *)cx->ticket_of, (int64_t)sizeof(cx->ticket_of),
+                           (uint8_t *)&slot_idx, 8) != 0)
+        return 3;
+    unsigned e = (unsigned)slot_idx;
     if (st->is_cuda) {
         CUresult r;
         if (wait) {
@@ -824,19 +837,28 @@ static int rt_og_poll_state(RtState *st, RtOgCtx *cx, uint64_t ticket, bool wait
 
 /* Formats a poll state for the wire. */
 static const char *rt_og_state_name(int s) {
-    return s == 0 ? "0" : s == 1 ? "1" : s == 2 ? "pending" : s == 3 ? "expired" : "error";
+    static const char *const nm[5] = {"0", "1", "pending", "expired", "error"};
+    return (s >= 0 && s <= 3) ? nm[s] : nm[4];
 }
 
 /* Queues the D2H copy of flag[0] into the next ring slot plus its event; returns the new ticket. */
-static bool rt_og_poll_async(RtState *st, RtSlot *flag, uint64_t *ticket, char *errcode, char *errbuf, size_t errsz) {
+static bool rt_og_poll_async(RtState *st, RtSlot *flag, uint64_t *ticket, uint64_t *prev_ticket,
+                             char *errcode, char *errbuf, size_t errsz) {
     RtOgCtx *cx = rt_og_ready(st, errcode, errbuf, errsz);
     if (!cx) return false;
-    if (!rt_og_flag_ok(st, flag)) return OG_E("BAD_DTYPE", "GRAD_FINITE_POLL_ASYNC flag must be i32/u32");
+    W10cOgSlot sl = rt_og_pack_slot(flag);
+    W10cOgPlan pl;
+    if (w10c_og_plan_op(6, st->is_cuda ? 1 : 0, (const uint8_t *)&sl, (int64_t)sizeof(sl), 1, NULL, 0,
+                        (uint8_t *)&pl, (int64_t)sizeof(pl)) != 0)
+        return OG_E("BAD_DTYPE", "GRAD_FINITE_POLL_ASYNC flag must be i32/u32");
     if (st->is_cuda && st->cu.is_capturing)
         return OG_E("ERR_INVALID_ARG", "GRAD_FINITE_POLL_ASYNC is not allowed during capture");
     if (!rt_og_ring_ready(st, cx, errcode, errbuf, errsz)) return false;
-    uint64_t t = cx->next_ticket + 1;
-    unsigned e = (unsigned)(t % RT_OG_RING);
+    int64_t tr[3] = {0, 0, 0};
+    if (w10c_og_poll_next((int64_t)cx->next_ticket, (uint8_t *)tr, 24) <= 0)
+        return OG_E("ERR_INVALID_ARG", "GRAD_FINITE_POLL_ASYNC next ticket allocation failed");
+    uint64_t t = (uint64_t)tr[0];
+    unsigned e = (unsigned)tr[1];
     if (st->is_cuda) {
         if (st->cu.cuMemcpyDtoHAsync_v2(&cx->ring[e], flag->dev_ptr, 4, st->cu.stream) != CUDA_SUCCESS ||
             st->cu.cuEventRecord(cx->ev[e], st->cu.stream) != CUDA_SUCCESS) {
@@ -844,23 +866,19 @@ static bool rt_og_poll_async(RtState *st, RtSlot *flag, uint64_t *ticket, char *
             return OG_E("ERR_CUDA", "GRAD_FINITE_POLL_ASYNC enqueue failed");
         }
     } else {
-        cx->ring[e] = rt_og_host_flag(flag);
+        cx->ring[e] = ((const uint32_t *)flag->host_ptr)[0];
     }
     cx->ticket_of[e] = t;
     cx->next_ticket = t;
     cx->n_polls++;
     *ticket = t;
+    *prev_ticket = (uint64_t)tr[2];
     return true;
 }
 
 /* ------------------------------------------------------------------------- */
-/* Token parsing shared by the top-level verbs and the plan parser            */
+/* Token parsing shared by top-level verbs and the plan parser                */
 /* ------------------------------------------------------------------------- */
-
-/* True for an r: / p: / h: operand reference token. */
-static bool rt_og_is_ref_tok(const char *t) {
-    return t && (t[0] == 'r' || t[0] == 'p' || t[0] == 'h') && t[1] == ':';
-}
 
 /* Parses an f64 literal (decimal or 0x hex bits). */
 static bool rt_og_f64(const char *tok, double *out) {
@@ -868,18 +886,6 @@ static bool rt_og_f64(const char *tok, double *out) {
     if (!rt_parse_scalar_val(DT_F64, tok, &a)) return false;
     *out = a.val.f64;
     return true;
-}
-
-/* Parses "lr b1 b2 eps wd" into c. */
-static bool rt_og_parse_adam_scalars(char **t, RtOgCfg *c) {
-    return rt_og_f64(t[0], &c->lr) && rt_og_f64(t[1], &c->beta1) && rt_og_f64(t[2], &c->beta2) &&
-           rt_og_f64(t[3], &c->eps) && rt_og_f64(t[4], &c->wd);
-}
-
-/* Parses "V D lr wd eps" into c. */
-static bool rt_og_parse_adagrad_scalars(char **t, RtOgCfg *c) {
-    return rt_parse_i64(t[0], &c->V) && rt_parse_i64(t[1], &c->D) && rt_og_f64(t[2], &c->lr) &&
-           rt_og_f64(t[3], &c->wd) && rt_og_f64(t[4], &c->eps);
 }
 
 /* Parses a literal inverse scale (a ref token is the caller's job). */
@@ -891,200 +897,119 @@ static bool rt_og_parse_inv_lit(const char *t, RtOgCfg *c) {
     return true;
 }
 
-/* ------------------------------------------------------------------------- */
-/* Top-level verbs (rt_try_ext_dispatch)                                      */
-/* ------------------------------------------------------------------------- */
-
-/* Resolves a bare handle token (or an "h:<handle>" one when allow_h) to a live slot. */
-static RtSlot *rt_og_tok_slot(RtState *st, const char *tok, bool allow_h) {
-    uint64_t h = 0;
-    if (allow_h && tok[0] == 'h' && tok[1] == ':') tok += 2;
-    return rt_parse_u64(tok, &h) ? rt_lookup_handle(st, h) : NULL;
+/* Records an error and returns -1 for the verb dispatcher. */
+static int rt_og_fail(char *errcode, char *errbuf, size_t errsz, const char *code, const char *msg) {
+    rt_og_err(errcode, errbuf, errsz, code, msg);
+    return -1;
 }
-
-/* ADAMW_STEP_GUARDED <p> <g> <m> <v> <flag> <lr> <b1> <b2> <eps> <wd> <step|h:state> [inv|h:inv]. */
-static int rt_og_verb_adamw(RtState *st, char **t, int n, char *errcode, char *errbuf, size_t errsz) {
-    RtOgCfg c;
-    memset(&c, 0, sizeof(c));
-    RtOgAdamArgs a;
-    memset(&a, 0, sizeof(a));
-    if ((n != 11 && n != 12) || !rt_og_parse_adam_scalars(t + 5, &c)) {
-        OG_E("ERR_PARSE",
-                  "ADAMW_STEP_GUARDED expects p g m v flag lr b1 b2 eps wd step|h:state [inv_scale|h:inv]");
-        return -1;
-    }
-    a.p = rt_og_tok_slot(st, t[0], false);
-    a.g = rt_og_tok_slot(st, t[1], false);
-    a.m = rt_og_tok_slot(st, t[2], false);
-    a.v = rt_og_tok_slot(st, t[3], false);
-    a.flag = rt_og_tok_slot(st, t[4], false);
-    bool st_ref = rt_og_is_ref_tok(t[10]), inv_ref = n == 12 && rt_og_is_ref_tok(t[11]);
-    if (st_ref) a.state = rt_og_tok_slot(st, t[10], true);
-    if (inv_ref) a.inv = rt_og_tok_slot(st, t[11], true);
-    if (!a.p || !a.g || !a.m || !a.v || !a.flag || (st_ref && !a.state) || (inv_ref && !a.inv)) {
-        OG_E("ERR_STALE_HANDLE", "ADAMW_STEP_GUARDED stale handle");
-        return -1;
-    }
-    if ((!st_ref && !rt_parse_i64(t[10], &c.step)) || (n == 12 && !inv_ref && !rt_og_parse_inv_lit(t[11], &c))) {
-        OG_E("ERR_PARSE", "ADAMW_STEP_GUARDED bad step or inv_scale");
-        return -1;
-    }
-    return rt_og_adamw(st, &a, &c, NULL, errcode, errbuf, errsz) ? 1 : -1;
-}
-
-/* ROWWISE_ADAGRAD_GUARDED <w> <g> <sum> <flag> <V> <D> <lr> <wd> <eps> [inv|h:inv]. */
-static int rt_og_verb_adagrad(RtState *st, char **t, int n, char *errcode, char *errbuf, size_t errsz) {
-    RtOgCfg c;
-    memset(&c, 0, sizeof(c));
-    RtOgAdagradArgs a;
-    memset(&a, 0, sizeof(a));
-    if ((n != 9 && n != 10) || !rt_og_parse_adagrad_scalars(t + 4, &c)) {
-        OG_E("ERR_PARSE", "ROWWISE_ADAGRAD_GUARDED expects w g sum flag V D lr wd eps [inv_scale|h:inv]");
-        return -1;
-    }
-    a.w = rt_og_tok_slot(st, t[0], false);
-    a.g = rt_og_tok_slot(st, t[1], false);
-    a.s = rt_og_tok_slot(st, t[2], false);
-    a.flag = rt_og_tok_slot(st, t[3], false);
-    bool inv_ref = n == 10 && rt_og_is_ref_tok(t[9]);
-    if (inv_ref) a.inv = rt_og_tok_slot(st, t[9], true);
-    if (!a.w || !a.g || !a.s || !a.flag || (inv_ref && !a.inv)) {
-        OG_E("ERR_STALE_HANDLE", "ROWWISE_ADAGRAD_GUARDED stale handle");
-        return -1;
-    }
-    if (n == 10 && !inv_ref && !rt_og_parse_inv_lit(t[9], &c)) {
-        OG_E("ERR_PARSE", "ROWWISE_ADAGRAD_GUARDED bad inv_scale");
-        return -1;
-    }
-    return rt_og_adagrad(st, &a, &c, NULL, errcode, errbuf, errsz) ? 1 : -1;
-}
-
-/* GRAD_FINITE_POLL_READ / _WAIT <ticket>. */
-static int rt_og_verb_poll_read(RtState *st, char **t, int n, bool wait, char *payload, size_t psz,
-                                char *errcode, char *errbuf, size_t errsz) {
-    uint64_t ticket = 0;
-    if (n != 1 || !rt_parse_u64(t[0], &ticket)) {
-        OG_E("ERR_PARSE", "GRAD_FINITE_POLL_READ/WAIT expects <ticket>");
-        return -1;
-    }
-    RtOgCtx *cx = rt_og_ready(st, errcode, errbuf, errsz);
-    if (!cx) return -1;
-    if (wait && st->is_cuda && st->cu.is_capturing) {
-        OG_E("ERR_INVALID_ARG", "GRAD_FINITE_POLL_WAIT is not allowed during capture");
-        return -1;
-    }
-    int s = rt_og_poll_state(st, cx, ticket, wait);
-    if (s < 0) {
-        OG_E("ERR_CUDA", "poll event query failed");
-        return -1;
-    }
-    snprintf(payload, psz, "%s", rt_og_state_name(s));
-    return 1;
-}
-
-/* GRAD_FINITE_POLL_ASYNC <flag>: replies "<ticket> <state of ticket-1>". */
-static int rt_og_verb_poll_async(RtState *st, char **t, int n, char *payload, size_t psz,
-                                 char *errcode, char *errbuf, size_t errsz) {
-    RtSlot *f = n == 1 ? rt_og_tok_slot(st, t[0], false) : NULL;
-    if (!f) {
-        OG_E(n == 1 ? "ERR_STALE_HANDLE" : "ERR_PARSE", "GRAD_FINITE_POLL_ASYNC expects <flag>");
-        return -1;
-    }
-    uint64_t ticket = 0;
-    if (!rt_og_poll_async(st, f, &ticket, errcode, errbuf, errsz)) return -1;
-    RtOgCtx *cx = rt_og_ctx(st, false);
-    int prev = ticket > 1 && cx ? rt_og_poll_state(st, cx, ticket - 1, false) : 3;
-    if (prev < 0) {
-        OG_E("ERR_CUDA", "GRAD_FINITE_POLL_ASYNC previous ticket event query failed");
-        return -1;
-    }
-    snprintf(payload, psz, "%" PRIu64 " %s", ticket, ticket > 1 ? rt_og_state_name(prev) : "none");
-    return 1;
-}
-
-/* GRAD_FINITE_INFO: guard telemetry (ops recorded or executed, dry warm-up ops, polls). */
-static int rt_og_verb_info(RtState *st, char *payload, size_t psz) {
-    RtOgCtx *cx = rt_og_ctx(st, false);
-    RtOgCtx z;
-    memset(&z, 0, sizeof(z));
-    if (!cx) cx = &z;
-    snprintf(payload, psz,
-             "inits=%" PRIu64 " checks=%" PRIu64 " adamw=%" PRIu64 " adagrad=%" PRIu64 " advances=%" PRIu64
-             " scale_sets=%" PRIu64 " dry=%" PRIu64 " polls=%" PRIu64 " poll_ready=%" PRIu64 " poll_pending=%" PRIu64
-             " poll_waits=%" PRIu64 " module=%d pinned=%d",
-             cx->n_init, cx->n_check, cx->n_adamw, cx->n_adagrad, cx->n_advance, cx->n_scale_set, cx->n_dry,
-             cx->n_polls, cx->n_poll_ready, cx->n_poll_pending, cx->n_waits, cx->mod ? 1 : 0, cx->ring_pinned ? 1 : 0);
-    return 1;
-}
-
-/* Small verbs: INIT, CHECK, STEP_ADVANCE, SCALE_SET. 0 when verb is not one of them. */
-static int rt_og_verb_small(RtState *st, const char *verb, char **t, int n, char *errcode, char *errbuf, size_t errsz) {
-    if (strcmp(verb, "GRAD_FINITE_INIT") == 0) {
-        RtSlot *f = n == 1 ? rt_og_tok_slot(st, t[0], false) : NULL;
-        if (!f) {
-            OG_E(n == 1 ? "ERR_STALE_HANDLE" : "ERR_PARSE", "GRAD_FINITE_INIT expects <flag>");
-            return -1;
-        }
-        return rt_og_finite_init(st, f, NULL, errcode, errbuf, errsz) ? 1 : -1;
-    }
-    if (strcmp(verb, "GRAD_FINITE_CHECK") == 0) {
-        RtSlot *g = n == 2 ? rt_og_tok_slot(st, t[0], false) : NULL, *f = n == 2 ? rt_og_tok_slot(st, t[1], false) : NULL;
-        if (!g || !f) {
-            OG_E(n == 2 ? "ERR_STALE_HANDLE" : "ERR_PARSE", "GRAD_FINITE_CHECK expects <grad> <flag>");
-            return -1;
-        }
-        return rt_og_finite_check(st, g, f, NULL, errcode, errbuf, errsz) ? 1 : -1;
-    }
-    if (strcmp(verb, "GRAD_GUARD_STEP_ADVANCE") == 0) {
-        double b1 = 0.0, b2 = 0.0;
-        if (n != 4 || !rt_og_f64(t[2], &b1) || !rt_og_f64(t[3], &b2)) {
-            OG_E("ERR_PARSE", "GRAD_GUARD_STEP_ADVANCE expects <flag> <state> <b1> <b2>");
-            return -1;
-        }
-        RtSlot *f = rt_og_tok_slot(st, t[0], false), *s = rt_og_tok_slot(st, t[1], false);
-        if (!f || !s) {
-            OG_E("ERR_STALE_HANDLE", "GRAD_GUARD_STEP_ADVANCE stale handle");
-            return -1;
-        }
-        return rt_og_step_advance(st, f, s, b1, b2, NULL, errcode, errbuf, errsz) ? 1 : -1;
-    }
-    if (strcmp(verb, "GRAD_GUARD_SCALE_SET") == 0) {
-        double v = 0.0;
-        if (n != 2 || !rt_og_f64(t[1], &v)) {
-            OG_E("ERR_PARSE", "GRAD_GUARD_SCALE_SET expects <inv_scale> <value>");
-            return -1;
-        }
-        RtSlot *s = rt_og_tok_slot(st, t[0], false);
-        if (!s) {
-            OG_E("ERR_STALE_HANDLE", "GRAD_GUARD_SCALE_SET stale handle");
-            return -1;
-        }
-        return rt_og_scale_set(st, s, v, errcode, errbuf, errsz) ? 1 : -1;
-    }
-    return 0;
-}
+#define OG_F(c, m) rt_og_fail(errcode, errbuf, errsz, (c), (m))
 
 /* Extension dispatcher: 0 = not a guard verb, 1 = OK (payload set), -1 = error. */
 static int rt_og_try_dispatch(RtState *st, const char *verb, char **toks, int ntoks, char *payload, size_t psz,
                               char *errcode, char *errbuf, size_t errsz) {
-    if (strncmp(verb, "GRAD_FINITE_", 12) != 0 && strncmp(verb, "GRAD_GUARD_", 11) != 0 &&
-        strcmp(verb, "ADAMW_STEP_GUARDED") != 0 && strcmp(verb, "ROWWISE_ADAGRAD_GUARDED") != 0)
-        return 0;
+    int64_t vid = w10c_og_classify_verb((const uint8_t *)verb, (int64_t)strlen(verb), (int64_t)ntoks);
+    if (vid == 0) return 0;
     payload[0] = '\0';
+    if (vid < 0) return OG_F("ERR_PARSE", vid == -1 ? "unknown optim guard verb" : "optim guard wrong argument count");
+    if (vid == 10) {
+        RtOgCtx z, *cx = rt_og_ctx(st, false);
+        memset(&z, 0, sizeof(z));
+        if (!cx) cx = &z;
+        snprintf(payload, psz,
+                 "inits=%" PRIu64 " checks=%" PRIu64 " adamw=%" PRIu64 " adagrad=%" PRIu64 " advances=%" PRIu64
+                 " scale_sets=%" PRIu64 " dry=%" PRIu64 " polls=%" PRIu64 " poll_ready=%" PRIu64 " poll_pending=%" PRIu64
+                 " poll_waits=%" PRIu64 " module=%d pinned=%d",
+                 cx->n_init, cx->n_check, cx->n_adamw, cx->n_adagrad, cx->n_advance, cx->n_scale_set, cx->n_dry,
+                 cx->n_polls, cx->n_poll_ready, cx->n_poll_pending, cx->n_waits, cx->mod ? 1 : 0, cx->ring_pinned ? 1 : 0);
+        return 1;
+    }
     char **t = toks + 3;
     int n = ntoks - 3;
-    if (n < 0) n = 0;
-    if (strcmp(verb, "ADAMW_STEP_GUARDED") == 0) return rt_og_verb_adamw(st, t, n, errcode, errbuf, errsz);
-    if (strcmp(verb, "ROWWISE_ADAGRAD_GUARDED") == 0) return rt_og_verb_adagrad(st, t, n, errcode, errbuf, errsz);
-    if (strcmp(verb, "GRAD_FINITE_POLL_ASYNC") == 0) return rt_og_verb_poll_async(st, t, n, payload, psz, errcode, errbuf, errsz);
-    if (strcmp(verb, "GRAD_FINITE_POLL_READ") == 0) return rt_og_verb_poll_read(st, t, n, false, payload, psz, errcode, errbuf, errsz);
-    if (strcmp(verb, "GRAD_FINITE_POLL_WAIT") == 0) return rt_og_verb_poll_read(st, t, n, true, payload, psz, errcode, errbuf, errsz);
-    if (strcmp(verb, "GRAD_FINITE_INFO") == 0) return rt_og_verb_info(st, payload, psz);
-    int r = rt_og_verb_small(st, verb, t, n, errcode, errbuf, errsz);
-    if (r != 0) return r;
-    OG_E("ERR_PARSE", "unknown optim guard verb");
-    return -1;
+    RtOgCfg c;
+    memset(&c, 0, sizeof(c));
+    /* Parse f64 scalars first on AdamW / Adagrad / Advance / ScaleSet to preserve ERR_PARSE precedence. */
+    if (vid == 3 && (!rt_og_f64(t[5], &c.lr) || !rt_og_f64(t[6], &c.beta1) || !rt_og_f64(t[7], &c.beta2) ||
+                     !rt_og_f64(t[8], &c.eps) || !rt_og_f64(t[9], &c.wd)))
+        return OG_F("ERR_PARSE", "ADAMW_STEP_GUARDED bad hyperparameters");
+    if (vid == 4 && (!rt_og_f64(t[6], &c.lr) || !rt_og_f64(t[7], &c.wd) || !rt_og_f64(t[8], &c.eps)))
+        return OG_F("ERR_PARSE", "ROWWISE_ADAGRAD_GUARDED bad hyperparameters");
+    if ((vid == 5 && (!rt_og_f64(t[2], &c.beta1) || !rt_og_f64(t[3], &c.beta2))) ||
+        (vid == 6 && !rt_og_f64(t[1], &c.lr)))
+        return OG_F("ERR_PARSE", "optim guard bad scalar argument");
+    char tbuf[512], *pbuf = tbuf;
+    size_t tlen = 0;
+    uint32_t spans[24] = {0};
+    W10cOgCmd cmd = {0};
+    if (!rt_og_pack_toks(t, n, tbuf, sizeof(tbuf), &pbuf, &tlen, spans, 12)) {
+        if (pbuf != tbuf) free(pbuf);
+        return OG_F("ERR_PARSE", "optim guard token length exceeds limit");
+    }
+    int64_t pr = w10c_og_parse_cmd(vid, (const uint8_t *)pbuf, (int64_t)tlen, (const uint8_t *)spans,
+                                   (int64_t)sizeof(spans), n, (uint8_t *)&cmd, (int64_t)sizeof(cmd));
+    if (pbuf != tbuf) free(pbuf);
+    if (pr == -2) return OG_F("ERR_STALE_HANDLE", "optim guard invalid handle");
+    if (pr < 0 && vid != 3) return OG_F("ERR_PARSE", "optim guard parse error");
+    RtSlot *hs[7] = {0};
+    for (int i = 0; i < 7; ++i)
+        if (cmd.h[i]) hs[i] = rt_lookup_handle(st, cmd.h[i]);
+    if (vid == 1) {
+        if (!hs[0]) return OG_F("ERR_STALE_HANDLE", "GRAD_FINITE_INIT stale handle");
+        return rt_og_finite_init(st, hs[0], NULL, errcode, errbuf, errsz) ? 1 : -1;
+    }
+    if (vid == 2) {
+        if (!hs[0] || !hs[1]) return OG_F("ERR_STALE_HANDLE", "GRAD_FINITE_CHECK stale handle");
+        return rt_og_finite_check(st, hs[0], hs[1], NULL, errcode, errbuf, errsz) ? 1 : -1;
+    }
+    if (vid == 3) {
+        bool sr = (cmd.ref_mask & 1) != 0, ir = (cmd.ref_mask & 2) != 0;
+        RtOgAdamArgs a = {hs[0], hs[1], hs[2], hs[3], hs[4], sr ? hs[5] : NULL, ir ? hs[6] : NULL};
+        if (!a.p || !a.g || !a.m || !a.v || !a.flag || (sr && !a.state) || (ir && !a.inv))
+            return OG_F("ERR_STALE_HANDLE", "ADAMW_STEP_GUARDED stale handle");
+        c.step = cmd.i0;
+        if (pr < 0 || (n == 12 && !ir && !rt_og_parse_inv_lit(t[11], &c)))
+            return OG_F("ERR_PARSE", "ADAMW_STEP_GUARDED bad step or inv_scale");
+        return rt_og_adamw(st, &a, &c, NULL, errcode, errbuf, errsz) ? 1 : -1;
+    }
+    if (vid == 4) {
+        bool ir = (cmd.ref_mask & 2) != 0;
+        c.V = cmd.i0;
+        c.D = cmd.i1;
+        RtOgAdagradArgs a = {hs[0], hs[1], hs[2], hs[3], ir ? hs[6] : NULL};
+        if (!a.w || !a.g || !a.s || !a.flag || (ir && !a.inv))
+            return OG_F("ERR_STALE_HANDLE", "ROWWISE_ADAGRAD_GUARDED stale handle");
+        if (n == 10 && !ir && !rt_og_parse_inv_lit(t[9], &c))
+            return OG_F("ERR_PARSE", "ROWWISE_ADAGRAD_GUARDED bad inv_scale");
+        return rt_og_adagrad(st, &a, &c, NULL, errcode, errbuf, errsz) ? 1 : -1;
+    }
+    if (vid == 5) {
+        if (!hs[0] || !hs[1]) return OG_F("ERR_STALE_HANDLE", "GRAD_GUARD_STEP_ADVANCE stale handle");
+        return rt_og_step_advance(st, hs[0], hs[1], c.beta1, c.beta2, NULL, errcode, errbuf, errsz) ? 1 : -1;
+    }
+    if (vid == 6) {
+        if (!hs[0]) return OG_F("ERR_STALE_HANDLE", "GRAD_GUARD_SCALE_SET stale handle");
+        return rt_og_scale_set(st, hs[0], c.lr, errcode, errbuf, errsz) ? 1 : -1;
+    }
+    if (vid == 7) {
+        if (!hs[0]) return OG_F("ERR_STALE_HANDLE", "GRAD_FINITE_POLL_ASYNC stale handle");
+        uint64_t ticket = 0, prev_t = 0;
+        if (!rt_og_poll_async(st, hs[0], &ticket, &prev_t, errcode, errbuf, errsz)) return -1;
+        RtOgCtx *cx = rt_og_ctx(st, false);
+        int prev = prev_t && cx ? rt_og_poll_state(st, cx, prev_t, false) : 3;
+        if (prev < 0) return OG_F("ERR_CUDA", "GRAD_FINITE_POLL_ASYNC previous ticket event query failed");
+        snprintf(payload, psz, "%" PRIu64 " %s", ticket, prev_t ? rt_og_state_name(prev) : "none");
+        return 1;
+    }
+    RtOgCtx *cx = rt_og_ready(st, errcode, errbuf, errsz);
+    if (!cx) return -1;
+    bool wait = (vid == 9);
+    if (wait && st->is_cuda && st->cu.is_capturing)
+        return OG_F("ERR_INVALID_ARG", "GRAD_FINITE_POLL_WAIT is not allowed during capture");
+    int ps = rt_og_poll_state(st, cx, (uint64_t)cmd.i0, wait);
+    if (ps < 0) return OG_F("ERR_CUDA", "poll event query failed");
+    snprintf(payload, psz, "%s", rt_og_state_name(ps));
+    return 1;
 }
+#undef OG_F
 
 #if defined(__clang__)
 #pragma STDC FP_CONTRACT DEFAULT

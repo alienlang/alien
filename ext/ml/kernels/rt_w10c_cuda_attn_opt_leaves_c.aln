@@ -1,0 +1,541 @@
+;;; ext/ml/kernels/rt_w10c_cuda_attn_opt_leaves_c.aln -- Wave 10C freestanding Typed Alien-S leaves
+;;; for ext/ml/rt_cuda_kimi_fp8.h (prefix w10c_km_*).
+;;;
+;;; Ports Kimi FP8 & wide-MoE (E <= 512) verb classification/arity validation, FP8 scale-tensor
+;;; name construction & shape validation, blockwise FP8 staging & dequant/W4T quant launch
+;;; planning, window & MoE expert safetensors loading planners, expert tensor name formatting,
+;;; group-router validation, and wide MoE / vocab-parallel embedding planners.
+;;; Compiled via ext/ml/kernels/build_fs_leaf_obj.aln (--strict-unpriv --verify-ir
+;;; --visibility hidden; pure integer, 0 UND, 0 relocs).
+
+;; Flat struct layouts pinned with _Static_assert in ext/ml/rt_cuda_kimi_fp8.h.
+(def xa-w10c-km-layout-src ()
+  '(
+    ;; Packed CUDA slot metadata (32 bytes, 4 x u64).
+    ;; meta: bits 0..7 = dtype, bit 8 = is_cuda, bit 9 = present.
+    (struct-layout W10cKmSlot
+      (ptr u64) (nbytes u64) (numel i64) (meta u64))
+
+    ;; FP8 dequant / W4T quant / window-load plan (80 bytes, 10 x i64).
+    (struct-layout W10cKmFp8Plan
+      (sp i64) (out_f32 i64) (grid_x i64) (w4_blocks i64) (codes_bytes i64)
+      (pack_words i64) (sc_bytes i64) (dst_byte_off i64) (r0_mod i64) (c0_mod i64))
+
+    ;; Scale-block window staging plan (64 bytes, 8 x i64).
+    (struct-layout W10cKmStagePlan
+      (rb0 i64) (rb_cnt i64) (cb0 i64) (cb_cnt i64)
+      (sp i64) (r0_mod i64) (c0_mod i64) (launch_grid i64))
+
+    ;; KIMI_LOAD_MOE_FP8_W4 geometry & buffer plan (80 bytes, 10 x i64).
+    (struct-layout W10cKmMoeLoadPlan
+      (guw i64) (dnw i64) (gus i64) (dns i64) (raw_bytes i64)
+      (sc_bytes i64) (codes_bytes i64) (err_kind i64) (pad0 i64) (pad1 i64))
+
+    ;; Wide MoE (E <= 512) & vocab-parallel embedding launch plan (80 bytes, 10 x i64).
+    (struct-layout W10cKmMoeExecPlan
+      (grouped i64) (gx1 i64) (gy1 i64) (bx1 i64)
+      (gx2 i64) (gy2 i64) (bx2 i64) (d8 i64) (err_kind i64) (pad0 i64))))
+
+;; Private string, math, slot-fit, overlap, and ASCII formatting helpers.
+(def xa-w10c-km-priv-src ()
+  '(
+    ;; Matches ASCII slice s (len <= 24) against 3 little-endian u64 words.
+    (def- w10c_km_eq24 ((s (slice u8)) (n i64) (w0 i64) (w1 i64) (w2 i64)) -> i64
+      (if (!= (len s) n) (return 0))
+      (let ((i i64 0))
+        (while (< i n)
+          (let* ((w i64 (if (< i 8) w0 (if (< i 16) w1 w2)))
+                 (want i64 (bit-and (shr w (shl (bit-and i 7) 3)) 255)))
+            (if (!= (at s i) want) (return 0)))
+          (set! i (+ i 1)))
+        (return 1)))
+
+    ;; Writes up to 24 literal ASCII bytes encoded in (w0, w1, w2) into out[off..off+n).
+    (def- w10c_km_put24 ((out (slice u8 mut)) (off i64) (n i64) (w0 i64) (w1 i64) (w2 i64)) -> i64
+      (let ((i i64 0))
+        (while (< i n)
+          (let* ((w i64 (if (< i 8) w0 (if (< i 16) w1 w2)))
+                 (ch i64 (bit-and (shr w (shl (bit-and i 7) 3)) 255)))
+            (put! out (+ off i) ch))
+          (set! i (+ i 1)))
+        (return (+ off n))))
+
+    ;; Overflow-safe unsigned 64-bit integer division a / d (returns 0 if d == 0).
+    (def- w10c_km_udiv64 ((a i64) (d i64)) -> i64
+      (if (or (= d 0) (u< a d)) (return 0))
+      (let ((q i64 0) (r i64 a) (s i64 (- (clz d) (clz a))))
+        (while (>= s 0)
+          (let ((dv i64 (shl d s)))
+            (if (u>= r dv) (progn (set! r (- r dv)) (set! q (bit-or q (shl 1 s))))))
+          (set! s (- s 1)))
+        (return q)))
+
+    ;; Formats non-negative decimal integer v (<= 10 digits) into out[off..); returns new offset.
+    (def- w10c_km_put_dec ((out (slice u8 mut)) (off i64) (v i64)) -> i64
+      (if (= v 0) (progn (put! out off 48) (return (+ off 1))))
+      (let ((tmp i64 v) (nd i64 0))
+        (while (> tmp 0) (set! tmp (call-leaf w10c_km_udiv64 tmp 10)) (set! nd (+ nd 1)))
+        (let ((pos i64 (+ off (- nd 1))) (cur i64 v))
+          (while (> cur 0)
+            (let ((q i64 (call-leaf w10c_km_udiv64 cur 10)))
+              (put! out pos (+ 48 (- cur (* q 10))))
+              (set! cur q) (set! pos (- pos 1))))
+          (return (+ off nd)))))
+
+    ;; ceil(n / 128) for non-negative n.
+    (def- w10c_km_blk128 ((n i64)) -> i64
+      (return (shr (+ n 127) 7)))
+
+    ;; Grid-stride block count for n 256-thread work items, clamped to [1, 65535].
+    (def- w10c_km_grid256 ((n i64)) -> i64
+      (if (<= n 0) (return 1))
+      (let ((n1 i64 (+ n 255)))
+        (if (u< n1 n) (return 65535))
+        (let ((g i64 (shr n1 8)))
+          (if (= g 0) (return 1))
+          (return (if (u> g 65535) 65535 g)))))
+
+    ;; W4T packed u32 word count: ceil(n / 16) * 16 * (k / 8).
+    (def- w10c_km_w4t_words ((n i64) (k i64)) -> i64
+      (return (* (shl (shr (+ n 15) 4) 4) (shr k 3))))
+
+    ;; True iff packed slot slots[idx] is present, CUDA-resident, non-null, matches dtype dt,
+    ;; has numel >= need, nbytes >= numel * elem_size (no overflow or u64 address wrap), and 16-byte aligned dev_ptr.
+    (def- w10c_km_fits ((slots (slice u8)) (idx i64) (dt i64) (need i64)) -> i64
+      (let* ((base i64 (shl idx 5))
+             (ptr i64 (field-get W10cKmSlot ptr slots base))
+             (nb i64 (field-get W10cKmSlot nbytes slots base))
+             (nel i64 (field-get W10cKmSlot numel slots base))
+             (meta i64 (field-get W10cKmSlot meta slots base))
+             (es i64 (if (or (= dt 0) (= dt 2) (= dt 3)) 4
+                       (if (or (= dt 7) (= dt 8)) 2
+                         (if (or (= dt 6) (= dt 9)) 1
+                           (if (or (= dt 1) (= dt 4) (= dt 5)) 8 0)))))
+             (req i64 (* nel es)))
+        (if (or (= (bit-and (shr meta 9) 1) 0) (= (bit-and (shr meta 8) 1) 0) (= ptr 0)
+                (!= (bit-and meta 255) dt) (= es 0) (< need 0) (< nel 0) (u< nel need)
+                (!= (umulh nel es) 0) (u< nb req) (u< (+ ptr nb) ptr) (!= (bit-and ptr 15) 0))
+          (return 0))
+        (return 1)))
+
+    ;; True iff two packed slots are both present and their [ptr, ptr+nbytes) intervals overlap.
+    (def- w10c_km_overlap ((slots (slice u8)) (ia i64) (ib i64)) -> i64
+      (let* ((ba i64 (shl ia 5)) (bb i64 (shl ib 5))
+             (ma i64 (field-get W10cKmSlot meta slots ba))
+             (mb i64 (field-get W10cKmSlot meta slots bb)))
+        (if (or (= (bit-and (shr ma 9) 1) 0) (= (bit-and (shr mb 9) 1) 0)) (return 0))
+        (let* ((a0 i64 (field-get W10cKmSlot ptr slots ba))
+               (na i64 (field-get W10cKmSlot nbytes slots ba))
+               (b0 i64 (field-get W10cKmSlot ptr slots bb))
+               (nb i64 (field-get W10cKmSlot nbytes slots bb))
+               (a1 i64 (+ a0 na)) (b1 i64 (+ b0 nb)))
+          (if (or (u< a1 a0) (u< b1 b0)) (return 1))
+          (return (if (and (u< a0 b1) (u< b0 a1)) 1 0)))))
+
+    ;; Validates optional grouping buffers offs (idx_o) and pairs (idx_p) against out (idx_out), E, and total.
+    (def- w10c_km_gbufs_ok ((slots (slice u8)) (io i64) (ip i64) (iout i64) (ee i64) (tot i64)) -> i64
+      (let* ((po i64 (bit-and (shr (field-get W10cKmSlot meta slots (shl io 5)) 9) 1))
+             (pp i64 (bit-and (shr (field-get W10cKmSlot meta slots (shl ip 5)) 9) 1)))
+        (if (and (= po 0) (= pp 0)) (return 1))
+        (if (or (= po 0) (= pp 0)) (return 0))
+        (if (or (= (call-leaf w10c_km_fits slots io 3 (+ ee 1)) 0)
+                (= (call-leaf w10c_km_fits slots ip 3 tot) 0)
+                (!= (call-leaf w10c_km_overlap slots io ip) 0)
+                (!= (call-leaf w10c_km_overlap slots io iout) 0)
+                (!= (call-leaf w10c_km_overlap slots ip iout) 0))
+          (return 0))
+        (return 1)))))
+
+;; Verb classifier, scale-tensor name/shape validators, and staging/dequant/W4T planners.
+(def xa-w10c-km-ops-a-src ()
+  '(
+    ;; Classifies Kimi RPC verb (0..10) and validates ntoks == 3 + nargs.
+    ;; Writes expected nargs to out_nargs[0..8). Returns 0..10 ok, -1 unknown KIMI_*, -2 bad arity, -3 pass through.
+    (def w10c_km_classify_verb ((verb (slice u8)) (ntoks i64) (out_nargs (slice u8 mut))) -> i64
+      (if (or (slice-null? verb) (slice-null? out_nargs) (< (len out_nargs) 8)) (return -3))
+      (let ((n i64 (len verb)) (vi i64 -1) (na i64 0))
+        (if (and (= n 12) (!= (call-leaf w10c_km_eq24 verb 12 4995143306889218379 1163018576 0) 0))
+          (progn (set! vi 0) (set! na 0)))
+        (if (and (< vi 0) (= n 14))
+          (if (!= (call-leaf w10c_km_eq24 verb 14 6079639939402650436 59585260052303 0) 0)
+            (progn (set! vi 1) (set! na 5))
+            (if (!= (call-leaf w10c_km_eq24 verb 14 4994295583424203083 57549866223455 0) 0)
+              (progn (set! vi 7) (set! na 10)))))
+        (if (and (< vi 0) (= n 13))
+          (if (!= (call-leaf w10c_km_eq24 verb 13 6079639939402650436 361655394127 0) 0)
+            (progn (set! vi 2) (set! na 6))
+            (if (!= (call-leaf w10c_km_eq24 verb 13 4777551055263975755 345046467653 0) 0)
+              (progn (set! vi 10) (set! na 7)))))
+        (if (and (< vi 0) (= n 16))
+          (if (!= (call-leaf w10c_km_eq24 verb 16 4706064107760863563 6291322307488472900 0) 0)
+            (progn (set! vi 3) (set! na 4))
+            (if (!= (call-leaf w10c_km_eq24 verb 16 6147222585589188939 6218702833312744788 0) 0)
+              (progn (set! vi 6) (set! na 6)))))
+        (if (and (< vi 0) (= n 20))
+          (if (!= (call-leaf w10c_km_eq24 verb 20 4706064107760863563 5784415522691833668 878141240) 0)
+            (progn (set! vi 4) (set! na 12))
+            (if (!= (call-leaf w10c_km_eq24 verb 20 4994295583424203083 5645067813005842271 1128481119) 0)
+              (progn (set! vi 9) (set! na 14)))))
+        (if (and (< vi 0) (= n 10) (!= (call-leaf w10c_km_eq24 verb 10 6147222585589188939 17748 0) 0))
+          (progn (set! vi 5) (set! na 11)))
+        (if (and (< vi 0) (= n 24)
+                 (!= (call-leaf w10c_km_eq24 verb 24 4994295583424203083 4995689661456471903 6146368213884097887) 0))
+          (progn (set! vi 8) (set! na 12)))
+        (if (< vi 0)
+          (if (and (>= n 5) (= (at verb 0) 75) (= (at verb 1) 73) (= (at verb 2) 77)
+                   (= (at verb 3) 73) (= (at verb 4) 95))
+            (return -1)
+            (return -3)))
+        (put-u64! out_nargs 0 na)
+        (return (if (= ntoks (+ 3 na)) vi -2))))
+
+    ;; Validates 2-D tensor name ending in ".weight" and formats NUL-terminated "NAME.weight_scale_inv".
+    ;; Returns output length (> 0) or -1 on error.
+    (def w10c_km_scale_name ((name (slice u8)) (rank i64) (out (slice u8 mut))) -> i64
+      (if (or (slice-null? name) (slice-null? out) (!= rank 2)) (return -1))
+      (let ((nl i64 (len name)))
+        (if (or (< nl 7) (> nl 65536) (< (len out) (+ nl 11))) (return -1))
+        (let ((sfx i64 32765890657613614) (j i64 0))
+          (while (< j 7)
+            (if (!= (at name (+ (- nl 7) j)) (bit-and (shr sfx (shl j 3)) 255)) (return -1))
+            (set! j (+ j 1))))
+        (let ((i i64 0))
+          (while (< i nl) (put! out i (at name i)) (set! i (+ i 1))))
+        (let ((p i64 (call-leaf w10c_km_put24 out nl 10 7592899012934726495 30318 0)))
+          (put! out p 0)
+          (return p))))
+
+    ;; Validates weight_scale_inv tensor is F32 (rt_dt=0) 2-D [ceil(w_r/128), ceil(w_c/128)]. Returns 1 ok / 0 bad.
+    (def w10c_km_scale_shape_ok ((w_r i64) (w_c i64) (s_rt_dt i64) (s_rank i64) (s_r i64) (s_c i64)) -> i64
+      (if (or (< w_r 0) (> w_r 4611686018427387903) (< w_c 0) (> w_c 4611686018427387903)
+              (!= s_rt_dt 0) (!= s_rank 2)) (return 0))
+      (return (if (and (= s_r (call-leaf w10c_km_blk128 w_r)) (= s_c (call-leaf w10c_km_blk128 w_c))) 1 0)))
+
+    ;; Computes scale-block range & launch grid for staging window [r0, r0+nr) x [c0, c0+nc).
+    ;; want_w4: 0=deq grid256(nr*(nc/4)), 1=w4 blocks ceil(nr*(nc/128)/8) (rejects > 0x7fffffff). Returns 1 ok / 0 bad.
+    (def w10c_km_stage_plan ((r0 i64) (nr i64) (c0 i64) (nc i64) (want_w4 i64)
+                             (out (slice u8 mut))) -> i64
+      (if (or (slice-null? out) (< (len out) 64) (< r0 0) (> r0 4611686018427387903)
+              (<= nr 0) (> nr 4611686018427387903) (< c0 0) (> c0 4611686018427387903)
+              (<= nc 0) (> nc 4611686018427387903)) (return 0))
+      (let* ((re i64 (+ r0 (- nr 1))) (ce i64 (+ c0 (- nc 1))))
+        (if (or (< re r0) (< ce c0)) (return 0))
+        (let* ((rb0 i64 (shr r0 7)) (rb1 i64 (shr re 7))
+               (cb0 i64 (shr c0 7)) (cb1 i64 (shr ce 7))
+               (sp i64 (+ (- cb1 cb0) 1)) (lg i64 0))
+          (if (!= want_w4 0)
+            (let* ((g i64 (shr nc 7)) (warps i64 (* nr g)) (w7 i64 (+ warps 7)) (blks i64 (shr w7 3)))
+              (if (or (!= (umulh nr g) 0) (< warps 0) (u< w7 warps) (<= blks 0) (> blks 2147483647)) (return 0))
+              (set! lg blks))
+            (let* ((q i64 (shr nc 2)) (work i64 (* nr q)))
+              (if (or (!= (umulh nr q) 0) (< work 0)) (return 0))
+              (set! lg (call-leaf w10c_km_grid256 work))))
+          (field-put! W10cKmStagePlan rb0 out 0 rb0)
+          (field-put! W10cKmStagePlan rb_cnt out 0 (+ (- rb1 rb0) 1))
+          (field-put! W10cKmStagePlan cb0 out 0 cb0)
+          (field-put! W10cKmStagePlan cb_cnt out 0 sp)
+          (field-put! W10cKmStagePlan sp out 0 sp)
+          (field-put! W10cKmStagePlan r0_mod out 0 (bit-and r0 127))
+          (field-put! W10cKmStagePlan c0_mod out 0 (bit-and c0 127))
+          (field-put! W10cKmStagePlan launch_grid out 0 lg)
+          (return 1))))))
+
+;; FP8 op planners (DS_FP8_TO_BF16, DS_FP8_TO_W4T, KIMI_LOAD_WINDOW, KIMI_LOAD_MOE_FP8_W4, expert name).
+(def xa-w10c-km-ops-b-src ()
+  '(
+    ;; Unified validator/planner for DS_FP8_TO_BF16 (is_w4t=0, 3 slots) and DS_FP8_TO_W4T (is_w4t=1, 4 slots).
+    ;; Returns 0 ok, -1 bad dims, -2 bad slots/shape, -3 output aliases input.
+    (def w10c_km_fp8_op_plan ((is_w4t i64) (nn i64) (kk i64) (slots (slice u8)) (out (slice u8 mut))) -> i64
+      (if (or (slice-null? slots) (slice-null? out) (< (len out) 80)
+              (< (len slots) (if (= is_w4t 0) 96 128))) (return -1))
+      (let ((z i64 0)) (while (< z 80) (put-u64! out z 0) (set! z (+ z 8))))
+      (if (= is_w4t 0)
+        (progn
+          (if (or (< nn 1) (> nn 1073741824) (< kk 4) (> kk 1073741824) (!= (bit-and kk 3) 0)) (return -1))
+          (let* ((n i64 (* nn kk)) (bn i64 (call-leaf w10c_km_blk128 nn)) (bk i64 (call-leaf w10c_km_blk128 kk))
+                 (nsc i64 (* bn bk))
+                 (of32 i64 (call-leaf w10c_km_fits slots 2 0 n))
+                 (obf16 i64 (call-leaf w10c_km_fits slots 2 8 n)))
+            (if (or (!= (umulh nn kk) 0) (u>= n 4294967296) (!= (umulh bn bk) 0)
+                    (= (call-leaf w10c_km_fits slots 0 9 n) 0) (= (call-leaf w10c_km_fits slots 1 0 nsc) 0)
+                    (and (= of32 0) (= obf16 0))
+                    (!= (call-leaf w10c_km_overlap slots 2 0) 0) (!= (call-leaf w10c_km_overlap slots 2 1) 0))
+              (return -2))
+            (field-put! W10cKmFp8Plan sp out 0 bk)
+            (field-put! W10cKmFp8Plan out_f32 out 0 (if (!= of32 0) 1 0))
+            (field-put! W10cKmFp8Plan grid_x out 0 (call-leaf w10c_km_grid256 (* nn (shr kk 2))))
+            (return 0))))
+      (if (or (< nn 16) (> nn 16777216) (< kk 128) (> kk 1048576)
+              (!= (bit-and nn 15) 0) (!= (bit-and kk 127) 0)) (return -1))
+      (let* ((n i64 (* nn kk)) (bn i64 (call-leaf w10c_km_blk128 nn)) (bk i64 (call-leaf w10c_km_blk128 kk))
+             (nsc i64 (* bn bk)) (words i64 (call-leaf w10c_km_w4t_words nn kk)) (ng i64 (* nn (shr kk 7)))
+             (w4b i64 (shr (+ ng 7) 3)))
+        (if (or (!= (umulh nn kk) 0) (u>= n 4294967296) (!= (umulh bn bk) 0)
+                (= (call-leaf w10c_km_fits slots 0 9 n) 0) (= (call-leaf w10c_km_fits slots 1 0 nsc) 0)
+                (= (call-leaf w10c_km_fits slots 2 3 words) 0) (= (call-leaf w10c_km_fits slots 3 0 ng) 0)
+                (!= (call-leaf w10c_km_overlap slots 2 3) 0) (<= w4b 0) (> w4b 2147483647))
+          (return -2))
+        (if (or (!= (call-leaf w10c_km_overlap slots 2 0) 0) (!= (call-leaf w10c_km_overlap slots 2 1) 0)
+                (!= (call-leaf w10c_km_overlap slots 3 0) 0) (!= (call-leaf w10c_km_overlap slots 3 1) 0))
+          (return -3))
+        (field-put! W10cKmFp8Plan sp out 0 bk)
+        (field-put! W10cKmFp8Plan w4_blocks out 0 w4b)
+        (field-put! W10cKmFp8Plan codes_bytes out 0 (shr n 1))
+        (field-put! W10cKmFp8Plan pack_words out 0 words)
+        (return 0)))
+
+    ;; Validates KIMI_LOAD_WINDOW FP8 geometry & dst slot, filling W10cKmFp8Plan. Returns 1 ok / 0 bad.
+    (def w10c_km_load_window_plan ((r0 i64) (nr i64) (c0 i64) (nc i64) (off i64)
+                                   (dst_slot (slice u8)) (out (slice u8 mut))) -> i64
+      (if (or (slice-null? dst_slot) (< (len dst_slot) 32) (slice-null? out) (< (len out) 80)
+              (< r0 0) (<= nr 0) (< c0 0) (<= nc 0) (< off 0)) (return 0))
+      (let ((z i64 0)) (while (< z 80) (put-u64! out z 0) (set! z (+ z 8))))
+      (let* ((n i64 (* nr nc)) (end i64 (+ off n))
+             (ptr i64 (field-get W10cKmSlot ptr dst_slot 0))
+             (nb i64 (field-get W10cKmSlot nbytes dst_slot 0))
+             (nel i64 (field-get W10cKmSlot numel dst_slot 0))
+             (meta i64 (field-get W10cKmSlot meta dst_slot 0))
+             (dt i64 (bit-and meta 255))
+             (es i64 (if (= dt 0) 4 2))
+             (dbo i64 (* off es))
+             (wb i64 (* n es))
+             (endb i64 (+ dbo wb))
+             (dptr i64 (+ ptr dbo))
+             (dend i64 (+ dptr wb)))
+        (if (or (= (bit-and (shr meta 9) 1) 0) (= (bit-and (shr meta 8) 1) 0) (= ptr 0)
+                (!= (umulh nr nc) 0) (u>= n 4294967296)
+                (!= (bit-and nc 3) 0) (!= (bit-and c0 3) 0) (!= (bit-and off 3) 0)
+                (u< end off) (< nel 0) (u> end nel) (and (!= dt 8) (!= dt 0)) (!= (bit-and ptr 15) 0)
+                (!= (umulh off es) 0) (< dbo 0) (u< endb dbo) (u> endb nb)
+                (!= (umulh nel es) 0) (u< nb (* nel es))
+                (u< (+ ptr nb) ptr) (u< dptr ptr) (= dptr 0) (u< dend dptr))
+          (return 0))
+        (let ((scb i64 (shl (* (+ (call-leaf w10c_km_blk128 nr) 1) (+ (call-leaf w10c_km_blk128 nc) 1)) 2)))
+          (field-put! W10cKmFp8Plan out_f32 out 0 (if (= dt 0) 1 0))
+          (field-put! W10cKmFp8Plan grid_x out 0 (call-leaf w10c_km_grid256 (* nr (shr nc 2))))
+          (field-put! W10cKmFp8Plan sc_bytes out 0 scb)
+          (field-put! W10cKmFp8Plan dst_byte_off out 0 dbo)
+          (field-put! W10cKmFp8Plan r0_mod out 0 (bit-and r0 127))
+          (field-put! W10cKmFp8Plan c0_mod out 0 (bit-and c0 127))
+          (field-put! W10cKmFp8Plan codes_bytes out 0 n)
+          (return 1))))
+
+    ;; Validates KIMI_LOAD_MOE_FP8_W4 dims[7] = {layer,E,e0,I,i0,If,D} and 4 dst slots; fills W10cKmMoeLoadPlan.
+    ;; Returns 0 ok, -1 bad dims, -2 slot mismatch, -3 overlapping dst slots.
+    (def w10c_km_load_moe_plan ((dims (slice u8)) (slots (slice u8)) (out (slice u8 mut))) -> i64
+      (if (or (slice-null? dims) (< (len dims) 56) (slice-null? slots) (< (len slots) 128)
+              (slice-null? out) (< (len out) 80)) (return -1))
+      (let ((z i64 0)) (while (< z 80) (put-u64! out z 0) (set! z (+ z 8))))
+      (let* ((lay i64 (load-u64 dims 0)) (ee i64 (load-u64 dims 8)) (e0 i64 (load-u64 dims 16))
+             (ii i64 (load-u64 dims 24)) (i0 i64 (load-u64 dims 32))
+             (ifull i64 (load-u64 dims 40)) (dd i64 (load-u64 dims 48)))
+        (if (or (< lay 0) (> lay 4096) (< ee 1) (> ee 512) (< e0 0) (> e0 4096)
+                (< ii 128) (> ii 65536) (< i0 0) (> i0 65536) (< ifull 128) (> ifull 65536)
+                (< dd 128) (> dd 65536) (!= (bit-and ii 127) 0) (!= (bit-and i0 127) 0)
+                (!= (bit-and ifull 127) 0) (!= (bit-and dd 127) 0)
+                (> (+ i0 ii) ifull) (> (+ e0 ee) 4096))
+          (return -1))
+        (let* ((guw i64 (call-leaf w10c_km_w4t_words (shl ii 1) dd))
+               (dnw i64 (call-leaf w10c_km_w4t_words dd ii))
+               (gus i64 (* (shl ii 1) (shr dd 7))) (dns i64 (* dd (shr ii 7)))
+               (raw i64 (* ii dd)) (mxw i64 (if (> guw dnw) guw dnw))
+               (scb i64 (shl (* (+ (call-leaf w10c_km_blk128 dd) 1) (+ (call-leaf w10c_km_blk128 ii) 1)) 2)))
+          (if (or (= (call-leaf w10c_km_fits slots 0 3 (* ee guw)) 0)
+                  (= (call-leaf w10c_km_fits slots 1 0 (* ee gus)) 0)
+                  (= (call-leaf w10c_km_fits slots 2 3 (* ee dnw)) 0)
+                  (= (call-leaf w10c_km_fits slots 3 0 (* ee dns)) 0))
+            (return -2))
+          (let ((i i64 0))
+            (while (< i 4)
+              (let ((j i64 (+ i 1)))
+                (while (< j 4)
+                  (if (!= (call-leaf w10c_km_overlap slots i j) 0) (return -3))
+                  (set! j (+ j 1))))
+              (set! i (+ i 1))))
+          (field-put! W10cKmMoeLoadPlan guw out 0 guw)
+          (field-put! W10cKmMoeLoadPlan dnw out 0 dnw)
+          (field-put! W10cKmMoeLoadPlan gus out 0 gus)
+          (field-put! W10cKmMoeLoadPlan dns out 0 dns)
+          (field-put! W10cKmMoeLoadPlan raw_bytes out 0 raw)
+          (field-put! W10cKmMoeLoadPlan sc_bytes out 0 scb)
+          (field-put! W10cKmMoeLoadPlan codes_bytes out 0 (shl mxw 2))
+          (return 0))))
+
+    ;; Formats "model.layers.<layer>.mlp.experts.<ge>.<gate|up|down>_proj.weight" (proj 0..2). Returns len or -1.
+    (def w10c_km_expert_name ((layer i64) (ge i64) (proj i64) (out (slice u8 mut))) -> i64
+      (if (or (slice-null? out) (< (len out) 80) (< layer 0) (> layer 999999)
+              (< ge 0) (> ge 999999) (< proj 0) (> proj 2)) (return -1))
+      (let* ((p0 i64 (call-leaf w10c_km_put24 out 0 13 7020036962256187245 199505372537 0))
+             (p1 i64 (call-leaf w10c_km_put_dec out p0 layer))
+             (p2 i64 (call-leaf w10c_km_put24 out p1 13 8104338779582262574 199505506917 0))
+             (p3 i64 (call-leaf w10c_km_put_dec out p2 ge))
+             (p4 i64 (if (= proj 0)
+                       (call-leaf w10c_km_put24 out p3 17 8246195807064254254 7523097587057846895 116)
+                       (if (= proj 1)
+                         (call-leaf w10c_km_put24 out p3 15 7669474517398353198 32765890657613614 0)
+                         (call-leaf w10c_km_put24 out p3 17 8246195845770208302 7523097587057846895 116)))))
+        (put! out p4 0)
+        (return p4)))))
+
+;; Wide MoE (E <= 512) routing, gate/up/down, and vocab-parallel embedding planners.
+(def xa-w10c-km-moe-src ()
+  '(
+    ;; Validates KIMI_ROUTE dims[6] = {T,E,ngroup,topk_group,K,norm}, f64 rscale bits, and 4 slots.
+    ;; Returns 0 ok, -1 bad dims/rscale, -2 bad slots/overlap.
+    (def w10c_km_route_plan ((dims (slice u8)) (rscale_bits i64) (slots (slice u8))) -> i64
+      (if (or (slice-null? dims) (< (len dims) 48) (slice-null? slots) (< (len slots) 128)) (return -1))
+      (let* ((tt i64 (load-u64 dims 0)) (ee i64 (load-u64 dims 8)) (ng i64 (load-u64 dims 16))
+             (tkg i64 (load-u64 dims 24)) (kk i64 (load-u64 dims 32)) (nm i64 (load-u64 dims 40)))
+        (if (or (< tt 1) (> tt 16777216) (< ee 2) (> ee 512) (< ng 1) (> ng 64)
+                (< tkg 1) (> tkg 64) (< kk 1) (> kk 16) (< nm 0) (> nm 1)
+                (<= rscale_bits 0) (> rscale_bits 4696837146684686336))
+          (return -1))
+        (let ((epg i64 (call-leaf w10c_km_udiv64 ee ng)))
+          (if (or (!= (* epg ng) ee) (< epg 2) (> tkg ng) (> kk (* tkg epg))) (return -1)))
+        (let ((te i64 (* tt ee)) (tk i64 (* tt kk)))
+          (if (or (!= (umulh tt ee) 0) (!= (umulh tt kk) 0)
+                  (= (call-leaf w10c_km_fits slots 0 0 te) 0) (= (call-leaf w10c_km_fits slots 1 0 ee) 0)
+                  (= (call-leaf w10c_km_fits slots 2 2 tk) 0) (= (call-leaf w10c_km_fits slots 3 0 tk) 0)
+                  (!= (call-leaf w10c_km_overlap slots 2 3) 0)
+                  (!= (call-leaf w10c_km_overlap slots 2 0) 0) (!= (call-leaf w10c_km_overlap slots 2 1) 0)
+                  (!= (call-leaf w10c_km_overlap slots 3 0) 0) (!= (call-leaf w10c_km_overlap slots 3 1) 0))
+            (return -2))
+          (return 0))))
+
+    ;; Helper: validates KIMI_MOE_W4_GATE_UP_SILU (kind=2) and KIMI_MOE_W4_DOWN_ACC (kind=3).
+    (def- w10c_km_moe_w4_plan ((is_dn i64) (dims (slice u8)) (slots (slice u8)) (out (slice u8 mut))) -> i64
+      (let* ((tt i64 (load-u64 dims 0)) (d1 i64 (load-u64 dims 8)) (d2 i64 (load-u64 dims 16))
+             (ee i64 (load-u64 dims 24)) (kk i64 (load-u64 dims 32)))
+        (if (= is_dn 0)
+          (progn
+            (if (or (< tt 1) (> tt 65536) (< d1 8) (> d1 65536) (< d2 128) (> d2 65536)
+                    (< ee 1) (> ee 512) (< kk 1) (> kk 16) (!= (bit-and d1 7) 0) (!= (bit-and d2 127) 0))
+              (return -1))
+            (let* ((tot i64 (* tt kk)) (words i64 (* ee (call-leaf w10c_km_w4t_words (shl d1 1) d2)))
+                   (sc i64 (* ee (* (shl d1 1) (shr d2 7))))
+                   (has_o i64 (bit-and (shr (field-get W10cKmSlot meta slots 128) 9) 1))
+                   (grp i64 (if (and (> tt 2) (!= has_o 0)) 1 0)))
+              (if (or (= (call-leaf w10c_km_fits slots 0 8 (* tt d2)) 0)
+                      (= (call-leaf w10c_km_fits slots 1 3 words) 0)
+                      (= (call-leaf w10c_km_fits slots 2 0 sc) 0)
+                      (= (call-leaf w10c_km_fits slots 3 2 tot) 0)
+                      (= (call-leaf w10c_km_fits slots 6 8 (* tot d1)) 0)
+                      (= (call-leaf w10c_km_gbufs_ok slots 4 5 6 ee tot) 0))
+                (return -2))
+              (let ((i i64 0))
+                (while (< i 6)
+                  (if (or (!= (call-leaf w10c_km_overlap slots 6 i) 0)
+                          (and (< i 4) (!= has_o 0)
+                               (or (!= (call-leaf w10c_km_overlap slots 4 i) 0)
+                                   (!= (call-leaf w10c_km_overlap slots 5 i) 0))))
+                    (return -3))
+                  (set! i (+ i 1))))
+              (if (and (= grp 0) (> tot 65535)) (return -4))
+              (field-put! W10cKmMoeExecPlan grouped out 0 grp)
+              (field-put! W10cKmMoeExecPlan gx1 out 0 (if (= grp 0) (shr d1 3) (shr (+ (shr d1 3) 3) 2)))
+              (field-put! W10cKmMoeExecPlan gy1 out 0 (if (= grp 0) tot ee))
+              (field-put! W10cKmMoeExecPlan bx1 out 0 128)
+              (return 0))))
+        (if (or (< tt 1) (> tt 65535) (< d1 16) (> d1 65536) (< d2 128) (> d2 65536)
+                (< ee 1) (> ee 512) (< kk 1) (> kk 16) (!= (bit-and d1 15) 0) (!= (bit-and d2 127) 0))
+          (return -1))
+        (let* ((tot i64 (* tt kk)) (words i64 (* ee (call-leaf w10c_km_w4t_words d1 d2)))
+               (sc i64 (* ee (* d1 (shr d2 7))))
+               (has_o i64 (bit-and (shr (field-get W10cKmSlot meta slots 160) 9) 1))
+               (has_dt i64 (bit-and (shr (field-get W10cKmSlot meta slots 224) 9) 1))
+               (grp i64 (if (and (> tt 2) (!= has_o 0) (!= has_dt 0)) 1 0)))
+          (if (or (= (call-leaf w10c_km_fits slots 0 8 (* tot d2)) 0)
+                  (= (call-leaf w10c_km_fits slots 1 3 words) 0)
+                  (= (call-leaf w10c_km_fits slots 2 0 sc) 0)
+                  (= (call-leaf w10c_km_fits slots 3 2 tot) 0)
+                  (= (call-leaf w10c_km_fits slots 4 0 tot) 0)
+                  (= (call-leaf w10c_km_fits slots 8 8 (* tt d1)) 0)
+                  (= (call-leaf w10c_km_gbufs_ok slots 5 6 8 ee tot) 0)
+                  (and (!= has_dt 0) (= (call-leaf w10c_km_fits slots 7 0 (* tot d1)) 0)))
+            (return -2))
+          (let ((i i64 0))
+            (while (< i 8)
+              (if (or (!= (call-leaf w10c_km_overlap slots 8 i) 0)
+                      (and (!= has_dt 0) (!= i 7) (!= (call-leaf w10c_km_overlap slots 7 i) 0)))
+                (return -3))
+              (set! i (+ i 1))))
+          (field-put! W10cKmMoeExecPlan grouped out 0 grp)
+          (field-put! W10cKmMoeExecPlan gx1 out 0 (if (= grp 0) (shr d1 3) (shr (+ (shr d1 3) 3) 2)))
+          (field-put! W10cKmMoeExecPlan gy1 out 0 (if (= grp 0) tt ee))
+          (field-put! W10cKmMoeExecPlan bx1 out 0 128)
+          (field-put! W10cKmMoeExecPlan gx2 out 0 (shr (+ d1 255) 8))
+          (field-put! W10cKmMoeExecPlan gy2 out 0 tt)
+          (field-put! W10cKmMoeExecPlan bx2 out 0 256)
+          (return 0))))))
+
+;; Unified wide MoE & vocab-parallel embedding planner entrypoint.
+(def xa-w10c-km-moe-b-src ()
+  '(
+    ;; Unified validator/planner for kind 0=ROUTER_GEMV, 1=MOE_GU_W4, 2=MOE_GATE_UP, 3=MOE_DOWN, 4=EMBED_VP.
+    ;; Returns 0 ok, -1 bad dims, -2 bad slot/shape, -3 overlap, -4 direct path T*K > 65535.
+    (def w10c_km_moe_embed_plan ((kind i64) (dims (slice u8)) (slots (slice u8))
+                                 (out (slice u8 mut))) -> i64
+      (if (or (slice-null? dims) (slice-null? slots) (slice-null? out) (< (len out) 80)) (return -1))
+      (let ((z i64 0)) (while (< z 80) (put-u64! out z 0) (set! z (+ z 8))))
+      (if (= kind 0)
+        (progn
+          (if (or (< (len dims) 24) (< (len slots) 96)) (return -1))
+          (let ((tt i64 (load-u64 dims 0)) (ee i64 (load-u64 dims 8)) (dd i64 (load-u64 dims 16)))
+            (if (or (< tt 1) (> tt 65535) (< ee 1) (> ee 512) (< dd 8) (> dd 65536) (!= (bit-and dd 7) 0))
+              (return -1))
+            (if (or (= (call-leaf w10c_km_fits slots 0 8 (* tt dd)) 0)
+                    (= (call-leaf w10c_km_fits slots 1 8 (* ee dd)) 0)
+                    (= (call-leaf w10c_km_fits slots 2 0 (* tt ee)) 0)
+                    (!= (call-leaf w10c_km_overlap slots 2 0) 0) (!= (call-leaf w10c_km_overlap slots 2 1) 0))
+              (return -2))
+            (field-put! W10cKmMoeExecPlan gx1 out 0 ee)
+            (field-put! W10cKmMoeExecPlan gy1 out 0 tt)
+            (field-put! W10cKmMoeExecPlan bx1 out 0 64)
+            (return 0))))
+      (if (= kind 1)
+        (progn
+          (if (or (< (len dims) 40) (< (len slots) 160)) (return -1))
+          (let ((tt i64 (load-u64 dims 0)) (ii i64 (load-u64 dims 8)) (dd i64 (load-u64 dims 16))
+                (ee i64 (load-u64 dims 24)) (kk i64 (load-u64 dims 32)))
+            (if (or (< tt 1) (> tt 65535) (< ii 8) (> ii 65536) (< dd 128) (> dd 16384)
+                    (< ee 1) (> ee 512) (< kk 1) (> kk 16) (!= (bit-and ii 7) 0) (!= (bit-and dd 127) 0)
+                    (> (* tt kk) 65535)) (return -1))
+            (let* ((tk i64 (* tt kk)) (words i64 (* ee (call-leaf w10c_km_w4t_words (shl ii 1) dd)))
+                   (sc i64 (* ee (* (shl ii 1) (shr dd 7)))))
+              (if (or (= (call-leaf w10c_km_fits slots 0 8 (* tt dd)) 0)
+                      (= (call-leaf w10c_km_fits slots 1 3 words) 0)
+                      (= (call-leaf w10c_km_fits slots 2 0 sc) 0)
+                      (= (call-leaf w10c_km_fits slots 3 2 tk) 0)
+                      (= (call-leaf w10c_km_fits slots 4 8 (* tk ii)) 0))
+                (return -2))
+              (if (or (!= (call-leaf w10c_km_overlap slots 4 0) 0) (!= (call-leaf w10c_km_overlap slots 4 1) 0)
+                      (!= (call-leaf w10c_km_overlap slots 4 2) 0) (!= (call-leaf w10c_km_overlap slots 4 3) 0))
+                (return -3))
+              (field-put! W10cKmMoeExecPlan gx1 out 0 (shr ii 3))
+              (field-put! W10cKmMoeExecPlan gy1 out 0 tk)
+              (field-put! W10cKmMoeExecPlan bx1 out 0 128)
+              (return 0)))))
+      (if (or (= kind 2) (= kind 3))
+        (progn
+          (if (or (< (len dims) 40) (< (len slots) (if (= kind 2) 224 288))) (return -1))
+          (return (call-leaf w10c_km_moe_w4_plan (if (= kind 3) 1 0) dims slots out))))
+      (if (= kind 4)
+        (progn
+          (if (or (< (len dims) 32) (< (len slots) 96)) (return -1))
+          (let ((nn i64 (load-u64 dims 0)) (dd i64 (load-u64 dims 8))
+                (v0 i64 (load-u64 dims 16)) (vl i64 (load-u64 dims 24)))
+            (if (or (< nn 1) (> nn 16777216) (< dd 8) (> dd 65536) (< v0 0) (> v0 1073741824)
+                    (< vl 1) (> vl 1073741824) (!= (bit-and dd 7) 0)) (return -1))
+            (let ((tv i64 (* vl dd)) (nd i64 (* nn dd)))
+              (if (or (!= (umulh vl dd) 0) (!= (umulh nn dd) 0)
+                      (= (call-leaf w10c_km_fits slots 0 8 tv) 0)
+                      (= (call-leaf w10c_km_fits slots 1 2 nn) 0)
+                      (= (call-leaf w10c_km_fits slots 2 8 nd) 0)
+                      (!= (call-leaf w10c_km_overlap slots 2 0) 0)
+                      (!= (call-leaf w10c_km_overlap slots 2 1) 0)) (return -2))
+              (field-put! W10cKmMoeExecPlan gx1 out 0 nn)
+              (field-put! W10cKmMoeExecPlan gy1 out 0 1)
+              (field-put! W10cKmMoeExecPlan bx1 out 0 128)
+              (field-put! W10cKmMoeExecPlan d8 out 0 (shr dd 3))
+              (return 0)))))
+      (return -1))))

@@ -1169,7 +1169,7 @@
         "\"cpu-bf16\"" "\"w9b\"" "\"cuda-kv\"" "\"w9c\"" "\"cuda-recsys-fast\"" "\"w8b-cuda-core\"" "\"w8a-cublas\""
         "\"w8c-dist\"" "\"dist-llm\"" "\"w8f\"" "\"w8e-io-ckpt\"" "\"w7-dlpack-feat\"" "\"w10\"" "\"w10-hopper-flash\""
         "\"c7b\"" "\"c7b-interact\"" "\"c7b-recsys\"" "\"w11\"" "\"w11-cuda-dist-graph\"" "\"w8d-nccl-tp-ep\""
-        "\"w10b-path-cluster\"" "\"w10d-shampoo-cg\""))
+        "\"w10b-path-cluster\"" "\"w10c-cuda-attn-opt\"" "\"w10d-shampoo-cg\""))
 
 ;; True when needle occurs in text.
 (def- has-sub-p ((text str) (needle str)) -> bool
@@ -1457,6 +1457,7 @@
          (_14 (write-fixture! root "subset8d.aln" (cat "(def main () (let ((w (rb/emit-ptx-overlays-into " q "." q " tmp " q "w8d-nccl-tp-ep" q "))) (list " q "cc" q " " rtc ")))\n")))
          (_15 (write-fixture! root "subset10b.aln" (cat "(def main () (let ((w (rb/emit-ptx-overlays-into " q "." q " tmp " q "w10b-path-cluster" q "))) (list " q "cc" q " " rtc ")))\n")))
          (_16 (write-fixture! root "subset10d.aln" (cat "(def main () (let ((w (rb/emit-ptx-overlays-into " q "." q " tmp " q "w10d-shampoo-cg" q "))) (list " q "cc" q " " rtc ")))\n")))
+         (_17 (write-fixture! root "subset10c.aln" (cat "(def main () (let ((w (rb/emit-ptx-overlays-into " q "." q " tmp " q "w10c-cuda-attn-opt" q "))) (list " q "cc" q " " rtc ")))\n")))
          (paths (collect-sources root nil))
          (fixtures (runtime-including-c-files paths nil))
          (res (scan-wiring paths fixtures nil nil nil nil))
@@ -1465,13 +1466,14 @@
                      "fxuse.aln: fixture:fx.c (no leaf link input)" "multiline.aln: direct (no leaf link input)"
                      "shim.aln: shim (no leaf link input)" "strlit.aln: direct (no leaf link input)"
                      "subset.aln: direct (no leaf link input)"
-                     "subset10b.aln: direct (no leaf link input)" "subset10d.aln: direct (no leaf link input)"
+                     "subset10b.aln: direct (no leaf link input)" "subset10c.aln: direct (no leaf link input)"
+                     "subset10d.aln: direct (no leaf link input)"
                      "subset8d.aln: direct (no leaf link input)"
                      "trailing.aln: direct (no leaf link input)")))
     (expect-true "negative control: C fixture fx.c detected" (equal fixtures (list "fx.c")) (string-join fixtures ","))
-    (expect-true "negative control: 14 runtime-compiling callers (note.aln comment-only mention ignored)"
-                 (fx= (length (nth 0 res)) 14) (string-join (nth 0 res) ", "))
-    (expect-true "negative control flags exactly the 11 unwired callers, incl. trailing-comment, string-literal, unused cpu-leaf-defs, multi-line w2g, w8d, w10b and w10d bypasses"
+    (expect-true "negative control: 15 runtime-compiling callers (note.aln comment-only mention ignored)"
+                 (fx= (length (nth 0 res)) 15) (string-join (nth 0 res) ", "))
+    (expect-true "negative control flags exactly the 12 unwired callers, incl. trailing-comment, string-literal, unused cpu-leaf-defs, multi-line w2g, w8d, w10b, w10c and w10d bypasses"
                  (and (fx= (length bad) (length want)) (suffixes-match-p bad want)) (string-join bad "\n"))))
 
 ;; True when every string of xs ends with the string at the same position of ys.
@@ -1512,8 +1514,8 @@
     (expect-true "leaf-only subset selector w2d carries no W1C object (so naming it never wires a harness)"
                  (and (eq (car sub) 'ok) (fx= (count-w1c-objs (cdr sub)) 0) (not (has-str-p "-DALIEN_ML_HAVE_RT_OPS_LEAVES" (cdr sub))))
                  (str (cdr sub)))
-    (expect-true "cpu-leaf-defs = the W1C guard + 43 Wave guards (exact 1:1 parity with Makefile ML_RT_FLAGS)"
-                 (and (fx= (length guards) 44) (has-str-p "-DALIEN_ML_HAVE_RT_OPS_LEAVES" guards) (has-str-p "-DALIEN_ML_HAVE_W7B_LEAVES" guards) (has-str-p "-DALIEN_ML_HAVE_W7C_LEAVES" guards)
+    (expect-true "cpu-leaf-defs = the W1C guard + 44 Wave guards (exact 1:1 parity with Makefile ML_RT_FLAGS)"
+                 (and (fx= (length guards) 45) (has-str-p "-DALIEN_ML_HAVE_RT_OPS_LEAVES" guards) (has-str-p "-DALIEN_ML_HAVE_W7B_LEAVES" guards) (has-str-p "-DALIEN_ML_HAVE_W7C_LEAVES" guards)
                       (has-str-p "-DALIEN_ML_HAVE_VULKAN_OPS_LEAVES" guards)
                       (has-str-p "-DALIEN_ML_HAVE_W6_PLAN_LEAVES" guards) (has-str-p "-DALIEN_ML_HAVE_W7_CPUFUSED_LEAVES" guards)
                       (has-str-p "-DALIEN_ML_HAVE_W7_CUDA_OPS_LEAVES" guards) (has-str-p "-DALIEN_ML_HAVE_W7_RT_LEAVES" guards)
@@ -1527,6 +1529,7 @@
                       (has-str-p "-DALIEN_ML_HAVE_W8D_NCCL_TP_EP_LEAVES" guards)
                       (has-str-p "-DALIEN_ML_HAVE_W11_CUDA_DIST_GRAPH_LEAVES" guards)
                       (has-str-p "-DALIEN_ML_HAVE_W10B_PATH_CLUSTER_LEAVES" guards)
+                      (has-str-p "-DALIEN_ML_HAVE_W10C_CUDA_ATTN_OPT_LEAVES" guards)
                       (has-str-p "-DALIEN_ML_HAVE_W10D_CUDA_SHAMPOO_CG_LEAVES" guards))
                  (string-join guards " "))
     (let ((cc-only (rb/with-cpu-leaves (list "cc" "-c" "x.c" "-o" "x.o")))
