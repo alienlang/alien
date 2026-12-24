@@ -425,8 +425,8 @@
 
 ;; Run provenance CLI tests: .lean diff-harness, header-only commit, .gitattributes export-ignore, & --head snapshot.
 (def- test-provenance-cli ((root str)) -> i64 (!io !fs !exec)
-  (let* ((f0 (check-cmd "run_verify --provenance-selftest passes (213/213)"
-               (run-aln root root "bench/verify/run_verify.aln" (list "--provenance-selftest")) 0 "213/213"))
+  (let* ((f0 (check-cmd "run_verify --provenance-selftest passes (220/220)"
+               (run-aln root root "bench/verify/run_verify.aln" (list "--provenance-selftest")) 0 "220/220"))
          (r-au (run-aln root root "bench/verify/run_verify.aln" (list "--provenance-audit")))
          (f1 (fx+ f0 (check-cmd "run_verify --provenance-audit exits 0 on live repo" r-au 0 "PROVENANCE_AUDIT_JSON=")))
          (f2 (fx+ f1 (verify-live-audit-invariants (at r-au 1))))
