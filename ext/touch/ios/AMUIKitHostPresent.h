@@ -1,14 +1,11 @@
 /* AMUIKitHostPresent.h -- Presentation stack, LazyList windowing, scroll & text measurement ops.
  * Internal implementation fragment included only by AMUIKitHost.m. */
 
-/* Dismiss / Back / backdrop control of entry `depth`: dismissPresentation: checks the live slot (screen id, overlay
- * ancestry) and sends the committed view epoch. */
-static AMUIKitDismissControl *dismissControl(AMUIKitViewController *vc, const AmIosPresentation *entry, uint32_t depth,
-                                             NSString *title) {
-  AMUIKitDismissControl *button = [AMUIKitDismissControl new];
+/* Dismiss / Back / backdrop: check the screen id and overlay ancestry before sending the committed epoch. */
+static UIButton *dismissControl(AMUIKitViewController *vc, NSInteger tag, NSString *title) {
+  UIButton *button = [UIButton new];
   [button setTitleColor:vc.view.tintColor forState:UIControlStateNormal];
-  button.screenId = entry->screen_id;
-  button.resultingDepth = depth;
+  button.tag = tag;
   [button setTitle:title forState:UIControlStateNormal];
   [button addTarget:vc action:@selector(dismissPresentation:) forControlEvents:UIControlEventTouchUpInside];
   return button;
@@ -93,9 +90,10 @@ static UIView *addPresChrome(AMUIKitViewController *vc, UIView *overlay, AMUIKit
   L[0] = overlay.bounds.size.width;
   L[1] = overlay.bounds.size.height;
   int64_t masks = am_uikit_s_pres_layout(kind, L);
+  NSInteger tag = ((int64_t)e->screen_id << 4) | (i + 1U);
   if (n) {
     overlay.backgroundColor = [UIColor colorWithWhite:0 alpha:L[4]];
-    AMUIKitDismissControl *backdrop = dismissControl(vc, e, i, @"");
+    UIButton *backdrop = dismissControl(vc, tag, @"");
     backdrop.frame = overlay.bounds;
     backdrop.autoresizingMask = AMFlexible;
     [overlay addSubview:backdrop];
@@ -110,7 +108,7 @@ static UIView *addPresChrome(AMUIKitViewController *vc, UIView *overlay, AMUIKit
   label.autoresizingMask = (UIViewAutoresizing)((masks >> 8) & 255);
   if (masks >> 24) label.textAlignment = NSTextAlignmentCenter;
   label.text = S(e->title_utf8, e->title_len);
-  AMUIKitDismissControl *dismiss = dismissControl(vc, e, i, n ? @"Dismiss" : @"Back");
+  UIButton *dismiss = dismissControl(vc, tag, n ? @"Dismiss" : @"Back");
   dismiss.frame = CGRectMake(K[4], K[5], K[6], K[7]);
   dismiss.autoresizingMask = (UIViewAutoresizing)((masks >> 16) & 255);
   if (n) attachPresentedBody(vc, n, card, CGRectMake(K[8], K[9], K[10], K[11]));
@@ -156,20 +154,42 @@ static void pushOverlay(AMUIKitViewController *vc, AMUIKitNode *n, const AmIosPr
   }] startAnimation];
 }
 
+/* Native sheet dismissal has its own delegate: a host subclass overriding
+ * presentationControllerDidAttemptToDismiss: never intercepts it. It sends the epoch and depth of its presentation. */
+@interface AMUIKitSheetDelegate : NSObject <UISheetPresentationControllerDelegate> {
+@package
+  __weak AMUIKitViewController *_host;
+  uint64_t _token; /* view epoch << 32 | stack depth */
+}
+@end
+@implementation AMUIKitSheetDelegate
+- (void)presentationControllerDidAttemptToDismiss:(UIPresentationController *)pc {
+  (void)pc;
+  AMUIKitViewController *vc = _host;
+  (void)am_ios_host_send_dismiss_modal(vc.alienHost, (uint32_t)(_token >> 32), (uint32_t)_token, 0); /* NULL: error */
+  [vc dispatchCommittedEffects];
+}
+@end
+static void bindSheetDismissal(UIPresentationController *sp, AMUIKitViewController *vc, uint32_t ep, uint32_t i) {
+  static char key;
+  AMUIKitSheetDelegate *d = [AMUIKitSheetDelegate new];
+  d->_host = vc;
+  d->_token = ((uint64_t)ep << 32) | i;
+  if (sp) objc_setAssociatedObject(sp, &key, d, OBJC_ASSOCIATION_RETAIN_NONATOMIC); /* sp.delegate is weak */
+  sp.delegate = d;
+}
+
 /* iOS 16+ native UISheetPresentationController (custom large detent + dismiss guard) for an AM_PRES_SHEET entry; NO
  * before iOS 16, where the caller falls back to the overlay card. */
 static BOOL presentNativeSheet(AMUIKitViewController *vc, AMUIKitNode *n, uint32_t i, uint32_t ep) {
   if (@available(iOS 16.0, *)) {
-    AMUIKitSheetController *sc = [AMUIKitSheetController new];
-    sc.hostVC = vc;
-    sc.viewEpoch = ep;
-    sc.resultingDepth = i;
+    UIViewController *sc = [UIViewController new];
     sc.modalPresentationStyle = UIModalPresentationPageSheet;
     sc.modalInPresentation = YES;
     sc.view.backgroundColor = UIColor.systemBackgroundColor;
     attachPresentedBody(vc, n, sc.view, sc.view.bounds).scrollsToTop = YES; /* unlike overlay cards' bodies */
     UISheetPresentationController *sp = sc.sheetPresentationController;
-    sp.delegate = sc;
+    bindSheetDismissal(sp, vc, ep, i);
     CGFloat largeH = MAX(120.0, n.layoutFrame.size.height);
     UISheetPresentationControllerDetent *largeDetent = [UISheetPresentationControllerDetent
         customDetentWithIdentifier:@"alien.sheet.large"

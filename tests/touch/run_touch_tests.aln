@@ -1776,7 +1776,7 @@
          (f40 (run "Binary-size ceilings, Wasm IP hygiene & zero-core-bloat gate"
                 (list "build/alien-run" "--no-cache" "--lib-dir" "lib" "tests/touch/tooling/test_touch_size_budgets.aln")))
          (f7 (ios-suite ios assets))
-         (f7b (run "iOS Typed Alien-S reconciler leaf 5-target/ABI/sanitizer suite"
+         (f7b (run "iOS Typed Alien-S reconciler leaf 7-target/ABI/sanitizer suite"
                 (list "build/alien-run" "--no-cache" "--lib-dir" "lib" "tests/touch/leaf_s/test_ios_leaf_s.aln")))
          (f8 (android-suite android assets))
          (f8b (run "Android Typed Alien-S JNI leaf 4-target/ABI/sanitizer suite"

@@ -155,6 +155,13 @@
       (set! i (+ i 1)))
     (return (bit-or keep (cond ((= np 1) 256) ((= np 2) 512) (t 1024))))))
 
+;; Back / backdrop / dismiss button tag = screen id << 4 | one-based slot (zero is untagged). Return the live
+;; zero-based depth or -1. UIKit must still verify ancestry, since a rebuilt stack can reuse the exact same id.
+(def am_uikit_s_dismiss ((ids (ptr u32)) (count i64) (tag i64)) -> i64
+  (let ((slot i64 (- (bit-and tag 15) 1)))
+    (if (or (ptr-null? ids) (< slot 0) (>= slot count) (> count 8)) (return -1))
+    (return (if (= (ptr-load-u32 ids slot) (shr tag 4)) slot -1))))
+
 ;; `chrome:*` role -> id (bits 0..7: 1 root .. 11 heart_burst, 0 unknown) | traits: 0x100 owns background,
 ;; 0x200 owns border, 0x400 tinted (tab/chip active), 0x800 never clips, 0x1000 tap pop.
 (def am_uikit_s_chrome_bits ((r (slice u8))) -> i64
