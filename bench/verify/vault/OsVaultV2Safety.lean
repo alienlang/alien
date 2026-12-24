@@ -244,13 +244,15 @@ theorem V2_6_passkey_uv1_admit_safety
   have hrcpt := rcpt_imp h1 h2 h3 h4 h5 (by unfold inFix61; omega) h6 h7 h8 h9 h10 h11 h12 h13 r_rcpt
   exact ⟨r_cd, r_isa, r_ck, r_cdj, r_rpm, r_uvv, r_uvu, r_lep, r_rp, r_age, r_st, r_mu, hrcpt.2.2.2.2.1, hrcpt.2.1⟩
 
-/-- V2_7: Post-CAS Passkey UV=1 sign cut requires unlocked, live lock_ep, <= 300s UV freshness, durable CAS & exact sc+1. -/
+/-- V2_7: Post-CAS Passkey UV=1 sign cut requires unlocked, live lock_ep, <= 300s UV freshness on positive 52-bit
+    clocks, durable CAS & exact sc+1. -/
 theorem V2_7_passkey_uv1_sign_safety
     (unl uvl ll uvts nm0 cok cce osc nsc : Int)
     (hunl : inFix61 unl) (huvl : inFix61 uvl) (hll : inFix61 ll) (huvts : inFix61 uvts)
     (hnm0 : inFix61 nm0) (hcok : inFix61 cok) (hcce : inFix61 cce) (hosc : inFix61 osc) (hnsc : inFix61 nsc)
     (hok : os_vault_v2_access_os_vlt_v2_passkey_uv1_sign_ok_typed unl uvl ll uvts nm0 cok cce osc nsc = true) :
-    unl = 1 /\ uvl = ll /\ nm0 - uvts <= 300000 /\ cok = 1 /\ cce = 1 /\ nsc = osc + 1 := by
+    unl = 1 /\ uvl = ll /\ nm0 - uvts <= 300000 /\ cok = 1 /\ cce = 1 /\ nsc = osc + 1 /\
+    1 <= uvts /\ uvts <= nm0 /\ nm0 <= 4503599627370495 := by
   unfold os_vault_v2_access_os_vlt_v2_passkey_uv1_sign_ok_typed at hok
   simp only [dite_true_iff, decide_eq_true_eq, W hunl, W huvl, W hll, W huvts, W hnm0, W hcok, W hcce, W hosc, W hnsc] at hok
   simp +decide only [wl] at hok
@@ -262,7 +264,7 @@ theorem V2_7_passkey_uv1_sign_safety
   have hadd := W_add hosc h1k (by unfold inFix61; omega)
   rw [hsub] at r_age
   rw [hadd] at r_nsc
-  exact ⟨r_u, r_l, r_age, r_c, r_ce, r_nsc⟩
+  omega
 
 /-- V2_8: AOSVLTSYNC1 wire admit enforces Ed25519 sig, group membership, non-self, AEAD, epoch floor, contiguous seq, skew, delegable=0 & quota. -/
 theorem V2_8_sync_wire_admit_safety
@@ -276,7 +278,7 @@ theorem V2_8_sync_wire_admit_safety
     (hok : os_vault_v2_access_os_vlt_v2_sync_wire_admit_ok_typed unl sig ig iself ae ueq ekeq pheq
              db sep mep sf pls dseq sop hms wms hcnt hgt adel cq = true) :
     sig = 1 /\ ig = 1 /\ iself = 0 /\ ae = 1 /\ sep = mep /\ dseq = pls + 1 /\
-    hms <= wms + 600000 /\ adel = 0 /\ cq = 1 := by
+    hms <= wms + 600000 /\ adel = 0 /\ cq = 1 /\ 0 <= sep := by
   unfold os_vault_v2_access_os_vlt_v2_sync_wire_admit_ok_typed at hok
   simp only [dite_true_iff, Bool.or_eq_true, decide_eq_true_eq,
              W hunl, W hsig, W hig, W hiself, W hae, W hueq, W hekeq, W hpheq, W hdb, W hsep,
@@ -287,6 +289,7 @@ theorem V2_8_sync_wire_admit_safety
   have wsubm : aFxWrap (aFxSubInt 4503599627370495 600000) = 4503599627370495 - 600000 :=
     W_sub hmaxk h600k (by unfold inFix61; omega)
   simp +decide only [wsubm, wl] at hok
+  have r_sv := hok.2.2.2.2.2.2.2.2.2.2.2.1
   rcases hok with ⟨_, r_sig, r_ig, r_is, r_ae, _, _, _, _, _, _, _, r_ep, _, _, r_p0, r_p1, r_dq, _,
                    _, r_wv, r_wcap, r_sk, _, _, _, r_ad, r_cq⟩
   have hadd1 := W_add hpls h1k (by unfold inFix61; omega)
@@ -294,7 +297,8 @@ theorem V2_8_sync_wire_admit_safety
   have hadd2 := W_add hwms h600k (by unfold inFix61; omega)
   rw [hadd1] at r_dq
   rw [hadd2] at r_sk
-  exact ⟨r_sig, r_ig, r_is, r_ae, r_ep, r_dq, r_sk, r_ad, r_cq⟩
+  simp +decide only [os_vault_v2_access_valid_ts_p_typed, Bool.and_eq_true, decide_eq_true_eq, W hsep, wl] at r_sv
+  omega
 
 /-- V2_9: Initiator sync group op enforces finalized parent, OOB fp, exact prev_ep+1, quota sum <= 192 & op=4096 receipt. -/
 theorem V2_9_group_op_initiator_safety
@@ -321,7 +325,8 @@ theorem V2_9_group_op_initiator_safety
   refine ⟨r_cd, r_pf, r_oob, r_nep, r_sq, r_x, ?_, hrcpt.2.2.2.2.1, hrcpt.2.1⟩
   intro hle; rcases r_pr with hgt | hip1 <;> omega
 
-/-- V2_10: Receiver epoch control requires valid sig, active non-revoked sender, parent-digest match, non-zero X25519 & snapshot. -/
+/-- V2_10: Receiver epoch control requires valid sig, active non-revoked sender, parent-digest match, non-zero X25519,
+    snapshot & a canonical binding-ACK flag. -/
 theorem V2_10_group_ctrl_recv_auth
     (unl sig sap srw pcd mc xnz sn cep pep nep pm spr cf ack sb wc : Int)
     (hunl : inFix61 unl) (hsig : inFix61 sig) (hsap : inFix61 sap) (hsrw : inFix61 srw)
@@ -330,15 +335,19 @@ theorem V2_10_group_ctrl_recv_auth
     (hcf : inFix61 cf) (hack : inFix61 ack) (hsb : inFix61 sb) (hwc : inFix61 wc)
     (hok : os_vault_v2_access_os_vlt_v2_group_ctrl_recv_ok_typed unl sig sap srw pcd mc xnz sn
              cep pep nep pm spr cf ack sb wc = true) :
-    sig = 1 /\ sap = 1 /\ srw = 0 /\ pcd = 1 /\ xnz = 1 /\ sn = 1 /\ (pm <= 2 -> spr = 1) := by
+    sig = 1 /\ sap = 1 /\ srw = 0 /\ pcd = 1 /\ xnz = 1 /\ sn = 1 /\ (pm <= 2 -> spr = 1) /\
+    (ack = 0 \/ ack = 1) := by
   unfold os_vault_v2_access_os_vlt_v2_group_ctrl_recv_ok_typed at hok
   simp only [dite_true_iff, Bool.or_eq_true, decide_eq_true_eq,
              W hunl, W hsig, W hsap, W hsrw, W hpcd, W hmc, W hxnz, W hsn,
              W hcep, W hpep, W hnep, W hpm, W hspr, W hcf, W hack, W hsb, W hwc] at hok
   simp +decide only [wl] at hok
+  have r_ack := hok.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1
   rcases hok with ⟨_, r_sig, r_sap, r_srw, r_pcd, _, _, r_x, r_sn, _, _, _, _, _, _, _, r_pr, _⟩
   refine ⟨r_sig, r_sap, r_srw, r_pcd, r_x, r_sn, ?_⟩
-  intro hle; rcases r_pr with hgt | hs1 <;> omega
+  refine And.intro ?_ ?_
+  . intro hle; rcases r_pr with hgt | hs1 <;> omega
+  . simpa +decide only [os_vault_v2_access_flag_p_typed, Bool.or_eq_true, decide_eq_true_eq, W hack, wl] using r_ack
 
 /-- V2_11: Receiver rejects uncertified sibling replacement after binding ACK (ack=1, win_cert=0) AND rejects advancing from unfinalized parent. -/
 theorem V2_11_group_ctrl_binding_ack_and_finality_barrier

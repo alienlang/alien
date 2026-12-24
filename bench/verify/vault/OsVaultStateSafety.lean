@@ -266,7 +266,8 @@ theorem S5_store_uncertain_recovery_and_corrupt_absorbing (ev : Int) (hev : inFi
 -- S6: Burn-Before-Decrypt Lease Quota Bound & Monotonic Passkey sign_count
 -- ===========================================================================
 
-/-- S6.1: Every lease debit preserves 0 <= used <= max_uses <= 8, deactivates on final use, and revoked forces active=0! -/
+/-- S6.1: Every lease debit preserves 0 <= used <= max_uses <= 8, burns exactly one use of a live lease, deactivates
+    on final use, and revoked forces active=0! -/
 theorem S6_lease_debit_quota_invariant (act rev used maxu : Int)
     (hact : inFix61 act) (hrev : inFix61 rev)
     (hu : 0 <= used /\ used <= maxu) (hm : 1 <= maxu /\ maxu <= 8) :
@@ -274,7 +275,8 @@ theorem S6_lease_debit_quota_invariant (act rev used maxu : Int)
     let act' := os_vault_sm_os_vlt_sm_lease_debit_active_typed act rev used maxu
     0 <= used' /\ used' <= maxu /\
     (rev ≠ 0 -> act' = 0 /\ used' = used) /\
-    (used' = maxu -> act' = 0) := by
+    (used' = maxu -> act' = 0) /\
+    (act = 1 -> rev = 0 -> used < maxu -> used' = used + 1 /\ (act' = 1 <-> used + 1 < maxu)) := by
   dsimp only
   have hu61 : inFix61 used := by unfold inFix61; omega
   have hm61 : inFix61 maxu := by unfold inFix61; omega
@@ -290,7 +292,8 @@ theorem S6_lease_debit_quota_invariant (act rev used maxu : Int)
   · have hfa : (decide (act = 1) && decide (rev = 0) && decide (used >= 0) && decide (maxu >= 1) && decide (maxu <= 8) && decide (used < maxu)) = false := by
       simp [hu.1, hm.1, hm.2]; omega
     simp only [hfa, Bool.false_eq_true, ↓reduceDIte]
-    refine ⟨hu.1, hu.2, ?_, ?_⟩
+    refine And.intro hu.1 (And.intro hu.2 (And.intro ?_ (And.intro ?_ ?_)))
+    case refine_3 => exact fun ha hr hlt => absurd (And.intro ha (And.intro hr hlt)) hcond
     · intro hr; simp [hr]
     · intro heq
       by_cases hr : rev = 0
