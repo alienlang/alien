@@ -314,7 +314,7 @@
     nil
     (s/sort-strings (pick (sys-readdir dir) suffix needle ""))))
 
-;; Step 1: Lean 4 proof gate over AlienPrelude.lean + all bench/verify/crypto/*.lean plus extraction provenance checks.
+;; Step 1: Lean 4 proof gate over AlienPrelude.lean, AlienTypedPrelude.lean + all bench/verify/crypto/*.lean.
 (def- step-proofs ((g Gate) (runner str)) -> Gate (!io !fs !exec !actors !try)
   (let* ((files (pick (dir-files "bench/verify/crypto" ".lean" "") ".lean" "" "bench/verify/crypto/"))
          (miss (missing-from (required-lean-files) files)))
@@ -322,9 +322,12 @@
       ((null (sh/find-lean)) (verdict g nil "Lean 4 crypto proofs: lean not found (this gate requires lean)"))
       ((not (sh/file-p "bench/verify/AlienPrelude.lean"))
        (verdict g nil "Lean 4 crypto proofs: required file missing: bench/verify/AlienPrelude.lean"))
+      ((not (sh/file-p "bench/verify/AlienTypedPrelude.lean"))
+       (verdict g nil "Lean 4 crypto proofs: required file missing: bench/verify/AlienTypedPrelude.lean"))
       ((not (null miss)) (verdict g nil (cat "Lean 4 crypto proofs: required file missing: " miss)))
       (t
-       (let* ((g1 (prove-files g runner (cons "bench/verify/AlienPrelude.lean" files)))
+       (let* ((preludes (list "bench/verify/AlienPrelude.lean" "bench/verify/AlienTypedPrelude.lean"))
+              (g1 (prove-files g runner (append preludes files)))
               (g2 (step-provenance-neg g1 runner "Field25519Extracted.lean" "2251799813685247" "2251799813685246"))
               (g3 (step-provenance-neg g2 runner "MlDsaNttExtracted.lean" "8380417" "8380416"))
               (g4 (step-provenance-neg g3 runner "P256Extracted.lean" "2756213597218129" "2756213597218128"))
