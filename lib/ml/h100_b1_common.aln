@@ -47,14 +47,8 @@
     (pu/cat-lines
       (list (list (pu/ins (cat "setp.le.f32 %p_e0, " src ", 0fC2CFF1B5"))
                   (pu/ins (cat "selp.f32 %f_ex, 0fC2D00000, " src ", %p_e0")))
-            (pu/il (cat "mul.f32 %f_ek, %f_ex, 0f3FB8AA3B|cvt.rni.f32.f32 %f_ek, %f_ek|cvt.rni.s32.f32 %r_ek, %f_ek"
-                        "|fma.rn.f32 %f_er, %f_ek, 0fBF317200, %f_ex|fma.rn.f32 %f_er, %f_ek, 0fB5BFBE8E, %f_er"
-                        "|mov.f32 %f_ep, 0f39500D01|fma.rn.f32 %f_ep, %f_ep, %f_er, 0f3AB60B61|fma.rn.f32 %f_ep, %f_ep, %f_er, 0f3C088889"
-                        "|fma.rn.f32 %f_ep, %f_ep, %f_er, 0f3D2AAAAB|fma.rn.f32 %f_ep, %f_ep, %f_er, 0f3E2AAAAB"
-                        "|fma.rn.f32 %f_ep, %f_ep, %f_er, 0f3F000000|fma.rn.f32 %f_ep, %f_ep, %f_er, 0f3F800000"
-                        "|fma.rn.f32 %f_ep, %f_ep, %f_er, 0f3F800000|setp.lt.s32 %p_e1, %r_ek, -126"
-                        "|selp.s32 %r_ee, 191, 127, %p_e1|add.s32 %r_ee, %r_ek, %r_ee|shl.b32 %r_ee, %r_ee, 23"
-                        "|mov.b32 %f_esc, %r_ee|mul.f32 %f_ep, %f_ep, %f_esc|@%p_e1 mul.f32 %f_ep, %f_ep, 0f1F800000"))
+            (pu/il (cat "mul.f32 %f_ek, %f_ex, 0f3FB8AA3B|cvt.rni.f32.f32 %f_ek, %f_ek|cvt.rni.s32.f32 %r_ek, %f_ek|fma.rn.f32 %f_er, %f_ek, 0fBF317200, %f_ex|fma.rn.f32 %f_er, %f_ek, 0fB5BFBE8E, %f_er|mov.f32 %f_ep, 0f39500D01|fma.rn.f32 %f_ep, %f_ep, %f_er, 0f3AB60B61|fma.rn.f32 %f_ep, %f_ep, %f_er, 0f3C088889|fma.rn.f32 %f_ep, %f_ep, %f_er, 0f3D2AAAAB|fma.rn.f32 %f_ep, %f_ep, %f_er, 0f3E2AAAAB|fma.rn.f32 %f_ep, %f_ep, %f_er, 0f3F000000|fma.rn.f32 %f_ep, %f_ep, %f_er, 0f3F800000"
+                        "|fma.rn.f32 %f_ep, %f_ep, %f_er, 0f3F800000|setp.lt.s32 %p_e1, %r_ek, -126|selp.s32 %r_ee, 191, 127, %p_e1|add.s32 %r_ee, %r_ek, %r_ee|shl.b32 %r_ee, %r_ee, 23|mov.b32 %f_esc, %r_ee|mul.f32 %f_ep, %f_ep, %f_esc|@%p_e1 mul.f32 %f_ep, %f_ep, 0f1F800000"))
             (list (pu/ins (cat "selp.f32 " dst ", 0f00000000, %f_ep, %p_e0"))))))
 
   ;; Native Hopper sm_90 MUFU tanh.approx.f32 instruction.
@@ -134,15 +128,8 @@
                     (pu/ins "cvt.rni.f64.f64 %fd_e_k, %fd_e_k")
                     (pu/ins "cvt.rni.s32.f64 %r_e_k, %fd_e_k")
                     (pu/ins (cat "fma.rn.f64 %fd_e_r, %fd_e_k, 0dBFE62E42FEFA39EF, " src-f64)))
-              (pu/il (cat "fma.rn.f64 %fd_e_r, %fd_e_k, 0dBC7ABC9E3B39803F, %fd_e_r"
-                          "|mov.f64 %fd_e_p, 0d3DE6124613A86D09|fma.rn.f64 %fd_e_p, %fd_e_p, %fd_e_r, 0d3E21EED8EFF8D898"
-                          "|fma.rn.f64 %fd_e_p, %fd_e_p, %fd_e_r, 0d3E5AE64567F544E4|fma.rn.f64 %fd_e_p, %fd_e_p, %fd_e_r, 0d3E927E4FB7789F5C"
-                          "|fma.rn.f64 %fd_e_p, %fd_e_p, %fd_e_r, 0d3EC71DE3A556C734|fma.rn.f64 %fd_e_p, %fd_e_p, %fd_e_r, 0d3EFA01A01A01A01A"
-                          "|fma.rn.f64 %fd_e_p, %fd_e_p, %fd_e_r, 0d3F2A01A01A01A01A|fma.rn.f64 %fd_e_p, %fd_e_p, %fd_e_r, 0d3F56C16C16C16C17"
-                          "|fma.rn.f64 %fd_e_p, %fd_e_p, %fd_e_r, 0d3F81111111111111|fma.rn.f64 %fd_e_p, %fd_e_p, %fd_e_r, 0d3FA5555555555555"
-                          "|fma.rn.f64 %fd_e_p, %fd_e_p, %fd_e_r, 0d3FC5555555555555|fma.rn.f64 %fd_e_p, %fd_e_p, %fd_e_r, 0d3FE0000000000000"
-                          "|fma.rn.f64 %fd_e_p, %fd_e_p, %fd_e_r, 0d3FF0000000000000|fma.rn.f64 %fd_e_p, %fd_e_p, %fd_e_r, 0d3FF0000000000000"
-                          "|setp.lt.s32 %p_e1, %r_e_k, -1022"))
+              (pu/il (cat "fma.rn.f64 %fd_e_r, %fd_e_k, 0dBC7ABC9E3B39803F, %fd_e_r|mov.f64 %fd_e_p, 0d3DE6124613A86D09|fma.rn.f64 %fd_e_p, %fd_e_p, %fd_e_r, 0d3E21EED8EFF8D898|fma.rn.f64 %fd_e_p, %fd_e_p, %fd_e_r, 0d3E5AE64567F544E4|fma.rn.f64 %fd_e_p, %fd_e_p, %fd_e_r, 0d3E927E4FB7789F5C|fma.rn.f64 %fd_e_p, %fd_e_p, %fd_e_r, 0d3EC71DE3A556C734|fma.rn.f64 %fd_e_p, %fd_e_p, %fd_e_r, 0d3EFA01A01A01A01A|fma.rn.f64 %fd_e_p, %fd_e_p, %fd_e_r, 0d3F2A01A01A01A01A|fma.rn.f64 %fd_e_p, %fd_e_p, %fd_e_r, 0d3F56C16C16C16C17"
+                          "|fma.rn.f64 %fd_e_p, %fd_e_p, %fd_e_r, 0d3F81111111111111|fma.rn.f64 %fd_e_p, %fd_e_p, %fd_e_r, 0d3FA5555555555555|fma.rn.f64 %fd_e_p, %fd_e_p, %fd_e_r, 0d3FC5555555555555|fma.rn.f64 %fd_e_p, %fd_e_p, %fd_e_r, 0d3FE0000000000000|fma.rn.f64 %fd_e_p, %fd_e_p, %fd_e_r, 0d3FF0000000000000|fma.rn.f64 %fd_e_p, %fd_e_p, %fd_e_r, 0d3FF0000000000000|setp.lt.s32 %p_e1, %r_e_k, -1022"))
               (list (pu/ins (cat "@%p_e1 bra " l-sub)))
               (pu/il "add.s32 %r_e_e, %r_e_k, 1023|cvt.u64.s32 %rd_e_b, %r_e_e|shl.b64 %rd_e_b, %rd_e_b, 52|mov.b64 %fd_e_sc, %rd_e_b")
               (list (pu/ins (cat "mul.f64 " dst-f64 ", %fd_e_p, %fd_e_sc"))

@@ -14,67 +14,34 @@
 
   ;; Emits PTX 7.0 / sm_80 module header.
   (def- ptx70-hdr () -> (list str)
-    (list ".version 7.0"
-          ".target sm_80"
-          ".address_size 64"
-          ""))
+    (list ".version 7.0\n.target sm_80\n.address_size 64\n"))
 
   ;; Emits common 2D batch-row setup prologue shared by all 3 logit-mask kernels.
   ;; Outputs: %rd_row (row base byte ptr), %rd_msk (row bitmask ptr), %r_v (vocab), %r_base (base_idx).
   (def- mask-prologue ((name str) (elem-shift i64) (vec-shift i64) (done-lbl str)) -> (list str)
     (list (cat ".visible .entry " name "(")
-          "  .param .u64 p_logits,"
-          "  .param .u64 p_bitmasks,"
-          "  .param .s32 p_batch,"
-          "  .param .s32 p_vocab,"
-          "  .param .s32 p_mw"
-          ") .reqntid 256, 1, 1 {"
-          (pu/ins ".reg .pred %p0, %p1")
-          (pu/ins ".reg .s32 %r_b, %r_bs, %r_v, %r_mw, %r_tx, %r_bx, %r_nx, %r_tid, %r_base, %r_end, %r_j, %r_idx")
-          (pu/ins ".reg .u32 %u_bit0, %u_bits, %u_t, %u_lo, %u_hi, %r0, %r1, %r2, %r3")
-          (pu/ins ".reg .u64 %rd_l, %rd_m, %rd_off, %rd_row, %rd_msk, %rd_p, %rd_w, %rd_mw, %rd_a")
-          (pu/ins "ld.param.u64 %rd_l, [p_logits]")
-          (pu/ins "ld.param.u64 %rd_m, [p_bitmasks]")
-          (pu/ins "ld.param.s32 %r_bs, [p_batch]")
-          (pu/ins "ld.param.s32 %r_v, [p_vocab]")
-          (pu/ins "ld.param.s32 %r_mw, [p_mw]")
-          (pu/ins "mov.u32 %r_b, %ctaid.y")
-          (pu/ins "setp.ge.s32 %p0, %r_b, %r_bs")
+          "  .param .u64 p_logits,\n  .param .u64 p_bitmasks,\n  .param .s32 p_batch,\n  .param .s32 p_vocab,\n  .param .s32 p_mw\n) .reqntid 256, 1, 1 {\n  .reg .pred %p0, %p1;\n  .reg .s32 %r_b, %r_bs, %r_v, %r_mw, %r_tx, %r_bx, %r_nx, %r_tid, %r_base, %r_end, %r_j, %r_idx;\n  .reg .u32 %u_bit0, %u_bits, %u_t, %u_lo, %u_hi, %r0, %r1, %r2, %r3;\n  .reg .u64 %rd_l, %rd_m, %rd_off, %rd_row, %rd_msk, %rd_p, %rd_w, %rd_mw, %rd_a;\n  ld.param.u64 %rd_l, [p_logits];\n  ld.param.u64 %rd_m, [p_bitmasks];"
+          "  ld.param.s32 %r_bs, [p_batch];\n  ld.param.s32 %r_v, [p_vocab];\n  ld.param.s32 %r_mw, [p_mw];\n  mov.u32 %r_b, %ctaid.y;\n  setp.ge.s32 %p0, %r_b, %r_bs;"
           (pu/ins (cat "@%p0 bra " done-lbl))
-          (pu/ins "mov.u32 %r_bx, %ctaid.x")
-          (pu/ins "mov.u32 %r_nx, %ntid.x")
-          (pu/ins "mov.u32 %r_tx, %tid.x")
-          (pu/ins "mad.lo.s32 %r_tid, %r_bx, %r_nx, %r_tx")
+          "  mov.u32 %r_bx, %ctaid.x;\n  mov.u32 %r_nx, %ntid.x;\n  mov.u32 %r_tx, %tid.x;\n  mad.lo.s32 %r_tid, %r_bx, %r_nx, %r_tx;"
           (pu/ins (cat "shl.b32 %r_base, %r_tid, " (str vec-shift)))
           (pu/ins "setp.ge.s32 %p0, %r_base, %r_v")
           (pu/ins (cat "@%p0 bra " done-lbl))
           ;; 64-bit row and mask row byte offsets (overflow-safe for any B * V)
           (pu/ins "mul.wide.s32 %rd_off, %r_b, %r_v")
           (pu/ins (cat "shl.b64 %rd_off, %rd_off, " (str elem-shift)))
-          (pu/ins "add.u64 %rd_row, %rd_l, %rd_off")
-          (pu/ins "mul.wide.s32 %rd_off, %r_b, %r_mw")
-          (pu/ins "shl.b64 %rd_off, %rd_off, 3")
-          (pu/ins "add.u64 %rd_msk, %rd_m, %rd_off")))
+          "  add.u64 %rd_row, %rd_l, %rd_off;\n  mul.wide.s32 %rd_off, %r_b, %r_mw;\n  shl.b64 %rd_off, %rd_off, 3;\n  add.u64 %rd_msk, %rd_m, %rd_off;"))
 
   ;; Emits 16B row-alignment + vectorized bounds check, branching to tail-lbl if scalar fallback needed.
   (def- emit-vec-guard ((vec-w i64) (tail-lbl str)) -> (list str)
-    (list (pu/ins "and.b64 %rd_a, %rd_row, 15")
-          (pu/ins "setp.ne.u64 %p0, %rd_a, 0")
+    (list "  and.b64 %rd_a, %rd_row, 15;\n  setp.ne.u64 %p0, %rd_a, 0;"
           (pu/ins (cat "add.s32 %r_end, %r_base, " (str vec-w)))
-          (pu/ins "setp.gt.s32 %p1, %r_end, %r_v")
-          (pu/ins "or.pred %p0, %p0, %p1")
+          "  setp.gt.s32 %p1, %r_end, %r_v;\n  or.pred %p0, %p0, %p1;"
           (pu/ins (cat "@%p0 bra " tail-lbl))))
 
   ;; Emits read-only bitmask word load at (base_idx >> 6) and extracts bits [bit0 .. bit0+width-1].
   (def- emit-load-mask-bits ((mask-hex str) (done-lbl str)) -> (list str)
-    (list (pu/ins "shr.u32 %u_t, %r_base, 6")
-          (pu/ins "cvt.u64.u32 %rd_w, %u_t")
-          (pu/ins "shl.b64 %rd_w, %rd_w, 3")
-          (pu/ins "add.u64 %rd_p, %rd_msk, %rd_w")
-          (pu/ins "ld.global.nc.u64 %rd_mw, [%rd_p]")
-          (pu/ins "and.b32 %u_bit0, %r_base, 63")
-          (pu/ins "shr.b64 %rd_mw, %rd_mw, %u_bit0")
-          (pu/ins "cvt.u32.u64 %u_bits, %rd_mw")
+    (list "  shr.u32 %u_t, %r_base, 6;\n  cvt.u64.u32 %rd_w, %u_t;\n  shl.b64 %rd_w, %rd_w, 3;\n  add.u64 %rd_p, %rd_msk, %rd_w;\n  ld.global.nc.u64 %rd_mw, [%rd_p];\n  and.b32 %u_bit0, %r_base, 63;\n  shr.b64 %rd_mw, %rd_mw, %u_bit0;\n  cvt.u32.u64 %u_bits, %rd_mw;"
           (pu/ins (cat "and.b32 %u_bits, %u_bits, " mask-hex))
           (pu/ins (cat "setp.eq.u32 %p0, %u_bits, " mask-hex))
           (pu/ins (cat "@%p0 bra " done-lbl))))
@@ -102,18 +69,9 @@
             (cat l-lp ":")
             (pu/ins (cat "setp.ge.s32 %p0, %r_j, " (str vec-w)))
             (pu/ins (cat "@%p0 bra " done-lbl))
-            (pu/ins "add.s32 %r_idx, %r_base, %r_j")
-            (pu/ins "setp.ge.s32 %p0, %r_idx, %r_v")
+            "  add.s32 %r_idx, %r_base, %r_j;\n  setp.ge.s32 %p0, %r_idx, %r_v;"
             (pu/ins (cat "@%p0 bra " done-lbl))
-            (pu/ins "shr.u32 %u_t, %r_idx, 6")
-            (pu/ins "cvt.u64.u32 %rd_w, %u_t")
-            (pu/ins "shl.b64 %rd_w, %rd_w, 3")
-            (pu/ins "add.u64 %rd_p, %rd_msk, %rd_w")
-            (pu/ins "ld.global.nc.u64 %rd_mw, [%rd_p]")
-            (pu/ins "and.b32 %u_bit0, %r_idx, 63")
-            (pu/ins "shr.b64 %rd_mw, %rd_mw, %u_bit0")
-            (pu/ins "and.b64 %rd_mw, %rd_mw, 1")
-            (pu/ins "setp.ne.u64 %p0, %rd_mw, 0")
+            "  shr.u32 %u_t, %r_idx, 6;\n  cvt.u64.u32 %rd_w, %u_t;\n  shl.b64 %rd_w, %rd_w, 3;\n  add.u64 %rd_p, %rd_msk, %rd_w;\n  ld.global.nc.u64 %rd_mw, [%rd_p];\n  and.b32 %u_bit0, %r_idx, 63;\n  shr.b64 %rd_mw, %rd_mw, %u_bit0;\n  and.b64 %rd_mw, %rd_mw, 1;\n  setp.ne.u64 %p0, %rd_mw, 0;"
             (pu/ins (cat "@%p0 bra " l-nx))
             (pu/ins "cvt.u64.s32 %rd_off, %r_idx")
             (pu/ins (cat "shl.b64 %rd_off, %rd_off, " (str elem-shift)))
@@ -123,8 +81,7 @@
             (pu/ins "add.s32 %r_j, %r_j, 1")
             (pu/ins (cat "bra " l-lp))
             (cat done-lbl ":")
-            (pu/ins "ret")
-            "}")))
+            "  ret;\n}")))
 
   ;; Emits alien_fsm_apply_mask_fp32_kernel (4 FP32 logits/thread, 128-bit v4.u32, -Inf 0xFF800000).
   (def- emit-fp32-kernel () -> (list str)
@@ -132,24 +89,8 @@
       (list (mask-prologue "alien_fsm_apply_mask_fp32_kernel" 2 2 "F32_DN")
             (emit-vec-guard 4 "F32_TAIL")
             (emit-load-mask-bits "0xF" "F32_DN")
-            (list (pu/ins "cvt.u64.s32 %rd_off, %r_base")
-                  (pu/ins "shl.b64 %rd_off, %rd_off, 2")
-                  (pu/ins "add.u64 %rd_p, %rd_row, %rd_off")
-                  (pu/ins "ld.global.v4.u32 {%r0, %r1, %r2, %r3}, [%rd_p]")
-                  (pu/ins "and.b32 %u_t, %u_bits, 1")
-                  (pu/ins "setp.eq.u32 %p0, %u_t, 0")
-                  (pu/ins "selp.b32 %r0, 0xFF800000, %r0, %p0")
-                  (pu/ins "and.b32 %u_t, %u_bits, 2")
-                  (pu/ins "setp.eq.u32 %p0, %u_t, 0")
-                  (pu/ins "selp.b32 %r1, 0xFF800000, %r1, %p0")
-                  (pu/ins "and.b32 %u_t, %u_bits, 4")
-                  (pu/ins "setp.eq.u32 %p0, %u_t, 0")
-                  (pu/ins "selp.b32 %r2, 0xFF800000, %r2, %p0")
-                  (pu/ins "and.b32 %u_t, %u_bits, 8")
-                  (pu/ins "setp.eq.u32 %p0, %u_t, 0")
-                  (pu/ins "selp.b32 %r3, 0xFF800000, %r3, %p0")
-                  (pu/ins "st.global.v4.u32 [%rd_p], {%r0, %r1, %r2, %r3}")
-                  (pu/ins "bra F32_DN"))
+            (list "  cvt.u64.s32 %rd_off, %r_base;\n  shl.b64 %rd_off, %rd_off, 2;\n  add.u64 %rd_p, %rd_row, %rd_off;\n  ld.global.v4.u32 {%r0, %r1, %r2, %r3}, [%rd_p];\n  and.b32 %u_t, %u_bits, 1;\n  setp.eq.u32 %p0, %u_t, 0;\n  selp.b32 %r0, 0xFF800000, %r0, %p0;\n  and.b32 %u_t, %u_bits, 2;\n  setp.eq.u32 %p0, %u_t, 0;\n  selp.b32 %r1, 0xFF800000, %r1, %p0;\n  and.b32 %u_t, %u_bits, 4;\n  setp.eq.u32 %p0, %u_t, 0;\n  selp.b32 %r2, 0xFF800000, %r2, %p0;\n  and.b32 %u_t, %u_bits, 8;\n  setp.eq.u32 %p0, %u_t, 0;"
+                  "  selp.b32 %r3, 0xFF800000, %r3, %p0;\n  st.global.v4.u32 [%rd_p], {%r0, %r1, %r2, %r3};\n  bra F32_DN;")
             (emit-scalar-tail 4 2 "st.global.u32" "0xFF800000" "F32" "F32_DN"))))
 
   ;; Emits alien_fsm_apply_mask_{fp16,bf16}_kernel (8 16-bit logits/thread, 128-bit v4.u32).
@@ -163,10 +104,7 @@
         (list (mask-prologue name 1 3 dn)
               (emit-vec-guard 8 (cat pfx "_TAIL"))
               (emit-load-mask-bits "0xFF" dn)
-              (list (pu/ins "cvt.u64.s32 %rd_off, %r_base")
-                    (pu/ins "shl.b64 %rd_off, %rd_off, 1")
-                    (pu/ins "add.u64 %rd_p, %rd_row, %rd_off")
-                    (pu/ins "ld.global.v4.u32 {%r0, %r1, %r2, %r3}, [%rd_p]"))
+              (list "  cvt.u64.s32 %rd_off, %r_base;\n  shl.b64 %rd_off, %rd_off, 1;\n  add.u64 %rd_p, %rd_row, %rd_off;\n  ld.global.v4.u32 {%r0, %r1, %r2, %r3}, [%rd_p];")
               (emit-mask-u16-pair "%r0" 0 nlo nhi)
               (emit-mask-u16-pair "%r1" 2 nlo nhi)
               (emit-mask-u16-pair "%r2" 4 nlo nhi)
@@ -182,71 +120,18 @@
       (list (pu/ins (cat "setp.ge.s32 %p0, %r_tid, " (str stride)))
             (pu/ins (cat "@%p0 bra " sk))
             (pu/ins (cat "add.s32 %r_o, %r_tid, " (str stride)))
-            (pu/ins "shl.b32 %u_so, %r_o, 2")
-            (pu/ins "add.u32 %u_pv, %u_sv, %u_so")
-            (pu/ins "ld.shared.f32 %f_ov, [%u_pv]")
-            (pu/ins "add.u32 %u_pi, %u_si, %u_so")
-            (pu/ins "ld.shared.s32 %r_oi, [%u_pi]")
-            (pu/ins "add.u32 %u_pv, %u_sv, %u_st")
-            (pu/ins "ld.shared.f32 %f_cv, [%u_pv]")
-            (pu/ins "add.u32 %u_pi, %u_si, %u_st")
-            (pu/ins "ld.shared.s32 %r_ci, [%u_pi]")
-            (pu/ins "setp.gt.f32 %p_gt, %f_ov, %f_cv")
-            (pu/ins "setp.eq.f32 %p_eq, %f_ov, %f_cv")
-            (pu/ins "setp.lt.s32 %p_lt, %r_oi, %r_ci")
-            (pu/ins "and.pred %p_tie, %p_eq, %p_lt")
-            (pu/ins "or.pred %p0, %p_gt, %p_tie")
+            "  shl.b32 %u_so, %r_o, 2;\n  add.u32 %u_pv, %u_sv, %u_so;\n  ld.shared.f32 %f_ov, [%u_pv];\n  add.u32 %u_pi, %u_si, %u_so;\n  ld.shared.s32 %r_oi, [%u_pi];\n  add.u32 %u_pv, %u_sv, %u_st;\n  ld.shared.f32 %f_cv, [%u_pv];\n  add.u32 %u_pi, %u_si, %u_st;\n  ld.shared.s32 %r_ci, [%u_pi];\n  setp.gt.f32 %p_gt, %f_ov, %f_cv;\n  setp.eq.f32 %p_eq, %f_ov, %f_cv;\n  setp.lt.s32 %p_lt, %r_oi, %r_ci;\n  and.pred %p_tie, %p_eq, %p_lt;\n  or.pred %p0, %p_gt, %p_tie;"
             (pu/ins (cat "@!%p0 bra " sk))
-            (pu/ins "st.shared.f32 [%u_pv], %f_ov")
-            (pu/ins "st.shared.s32 [%u_pi], %r_oi")
+            "  st.shared.f32 [%u_pv], %f_ov;\n  st.shared.s32 [%u_pi], %r_oi;"
             (cat sk ":")
             (pu/ins "bar.sync 0"))))
 
   ;; Emits alien_fsm_argmax_fp16_kernel (256-thread block argmax over FP16 logits, lowest-index tie).
   (def- emit-argmax-fp16-kernel () -> (list str)
     (pu/cat-lines
-      (list (list ".visible .entry alien_fsm_argmax_fp16_kernel("
-                  "  .param .u64 p_logits,"
-                  "  .param .s32 p_v,"
-                  "  .param .u64 p_out"
-                  ") .reqntid 256, 1, 1 {"
-                  (pu/ins ".shared .align 4 .f32 s_val[256]")
-                  (pu/ins ".shared .align 4 .s32 s_idx[256]")
-                  (pu/ins ".reg .pred %p0, %p_gt, %p_eq, %p_lt, %p_tie")
-                  (pu/ins ".reg .b16 %h_v")
-                  (pu/ins ".reg .s32 %r_tid, %r_v, %r_i, %r_bi, %r_o, %r_oi, %r_ci")
-                  (pu/ins ".reg .u32 %u_sv, %u_si, %u_st, %u_so, %u_pv, %u_pi")
-                  (pu/ins ".reg .f32 %f_bv, %f_v, %f_ov, %f_cv")
-                  (pu/ins ".reg .u64 %rd_l, %rd_out, %rd_off, %rd_p")
-                  (pu/ins "ld.param.u64 %rd_l, [p_logits]")
-                  (pu/ins "ld.param.s32 %r_v, [p_v]")
-                  (pu/ins "ld.param.u64 %rd_out, [p_out]")
-                  (pu/ins "mov.u32 %r_tid, %tid.x")
-                  (pu/ins "mov.f32 %f_bv, 0fFF800000")
-                  (pu/ins "mov.s32 %r_bi, 0")
-                  (pu/ins "mov.s32 %r_i, %r_tid")
-                  "AM_LP:"
-                  (pu/ins "setp.ge.s32 %p0, %r_i, %r_v")
-                  (pu/ins "@%p0 bra AM_RED")
-                  (pu/ins "cvt.u64.s32 %rd_off, %r_i")
-                  (pu/ins "shl.b64 %rd_off, %rd_off, 1")
-                  (pu/ins "add.u64 %rd_p, %rd_l, %rd_off")
-                  (pu/ins "ld.global.u16 %h_v, [%rd_p]")
-                  (pu/ins "cvt.f32.f16 %f_v, %h_v")
-                  (pu/ins "setp.gt.f32 %p0, %f_v, %f_bv")
-                  (pu/ins "selp.f32 %f_bv, %f_v, %f_bv, %p0")
-                  (pu/ins "selp.s32 %r_bi, %r_i, %r_bi, %p0")
-                  (pu/ins "add.s32 %r_i, %r_i, 256")
-                  (pu/ins "bra AM_LP")
-                  "AM_RED:"
-                  (pu/ins "mov.u32 %u_sv, s_val")
-                  (pu/ins "mov.u32 %u_si, s_idx")
-                  (pu/ins "shl.b32 %u_st, %r_tid, 2")
-                  (pu/ins "add.u32 %u_pv, %u_sv, %u_st")
-                  (pu/ins "st.shared.f32 [%u_pv], %f_bv")
-                  (pu/ins "add.u32 %u_pi, %u_si, %u_st")
-                  (pu/ins "st.shared.s32 [%u_pi], %r_bi")
-                  (pu/ins "bar.sync 0"))
+      (list (list ".visible .entry alien_fsm_argmax_fp16_kernel(\n  .param .u64 p_logits,\n  .param .s32 p_v,\n  .param .u64 p_out\n) .reqntid 256, 1, 1 {\n  .shared .align 4 .f32 s_val[256];\n  .shared .align 4 .s32 s_idx[256];\n  .reg .pred %p0, %p_gt, %p_eq, %p_lt, %p_tie;\n  .reg .b16 %h_v;\n  .reg .s32 %r_tid, %r_v, %r_i, %r_bi, %r_o, %r_oi, %r_ci;\n  .reg .u32 %u_sv, %u_si, %u_st, %u_so, %u_pv, %u_pi;\n  .reg .f32 %f_bv, %f_v, %f_ov, %f_cv;\n  .reg .u64 %rd_l, %rd_out, %rd_off, %rd_p;"
+                  "  ld.param.u64 %rd_l, [p_logits];\n  ld.param.s32 %r_v, [p_v];\n  ld.param.u64 %rd_out, [p_out];\n  mov.u32 %r_tid, %tid.x;\n  mov.f32 %f_bv, 0fFF800000;\n  mov.s32 %r_bi, 0;\n  mov.s32 %r_i, %r_tid;\nAM_LP:\n  setp.ge.s32 %p0, %r_i, %r_v;\n  @%p0 bra AM_RED;\n  cvt.u64.s32 %rd_off, %r_i;\n  shl.b64 %rd_off, %rd_off, 1;\n  add.u64 %rd_p, %rd_l, %rd_off;\n  ld.global.u16 %h_v, [%rd_p];\n  cvt.f32.f16 %f_v, %h_v;\n  setp.gt.f32 %p0, %f_v, %f_bv;\n  selp.f32 %f_bv, %f_v, %f_bv, %p0;"
+                  "  selp.s32 %r_bi, %r_i, %r_bi, %p0;\n  add.s32 %r_i, %r_i, 256;\n  bra AM_LP;\nAM_RED:\n  mov.u32 %u_sv, s_val;\n  mov.u32 %u_si, s_idx;\n  shl.b32 %u_st, %r_tid, 2;\n  add.u32 %u_pv, %u_sv, %u_st;\n  st.shared.f32 [%u_pv], %f_bv;\n  add.u32 %u_pi, %u_si, %u_st;\n  st.shared.s32 [%u_pi], %r_bi;\n  bar.sync 0;")
             (emit-argmax-stage 128)
             (emit-argmax-stage 64)
             (emit-argmax-stage 32)
@@ -255,13 +140,7 @@
             (emit-argmax-stage 4)
             (emit-argmax-stage 2)
             (emit-argmax-stage 1)
-            (list (pu/ins "setp.ne.s32 %p0, %r_tid, 0")
-                  (pu/ins "@%p0 bra AM_DN")
-                  (pu/ins "ld.shared.s32 %r_bi, [%u_si]")
-                  (pu/ins "st.global.s32 [%rd_out], %r_bi")
-                  "AM_DN:"
-                  (pu/ins "ret")
-                  "}"))))
+            (list "  setp.ne.s32 %p0, %r_tid, 0;\n  @%p0 bra AM_DN;\n  ld.shared.s32 %r_bi, [%u_si];\n  st.global.s32 [%rd_out], %r_bi;\nAM_DN:\n  ret;\n}"))))
 
   ;; Emits PTX 7.0 sm_80 module containing the 3 production AlienFSM logit-mask kernels.
   (def fsm-mask-ptx () -> str

@@ -233,14 +233,8 @@
                                                     (cat "st.shared.v4.u32 [%r55+" bo "], {%w0, %w1, %w2, %w3}")))))))
                       (list (ins (cat "bra " dn-p rtag)) (cat sc-p rtag ":"))
                       (map-ins (list "mov.u32 %r56, 0" (cat "mov.u32 %r57, " (str (fx* dw 8)))))
-                      (list (cat lp-p rtag ":") "  .pragma \"nounroll\";"
-                            (ins "setp.ge.u32 %p3, %r56, %r57") (ins (cat "@%p3 bra " dn-p rtag))
-                            (ins "shr.u32 %r58, %r56, 3") (ins "shl.b32 %r58, %r58, 6")
-                            (ins "and.b32 %r59, %r56, 7") (ins "shl.b32 %r59, %r59, 1")
-                            (ins "add.u32 %r58, %r58, %r59") (ins "cvt.u64.u32 %rd44, %r58")
-                            (ins "add.u64 %rd44, %rd43, %rd44") (ins "add.u32 %r59, %r55, %r58")
-                            (ins "mov.b16 %h0, 0") (ins "@%p1 ld.global.nc.b16 %h0, [%rd44]")
-                            (ins "st.shared.b16 [%r59], %h0") (ins "add.u32 %r56, %r56, 1")
+                      (list (cat lp-p rtag ":") "  .pragma \"nounroll\";\n  setp.ge.u32 %p3, %r56, %r57;" (ins (cat "@%p3 bra " dn-p rtag))
+                            "  shr.u32 %r58, %r56, 3;\n  shl.b32 %r58, %r58, 6;\n  and.b32 %r59, %r56, 7;\n  shl.b32 %r59, %r59, 1;\n  add.u32 %r58, %r58, %r59;\n  cvt.u64.u32 %rd44, %r58;\n  add.u64 %rd44, %rd43, %rd44;\n  add.u32 %r59, %r55, %r58;\n  mov.b16 %h0, 0;\n  @%p1 ld.global.nc.b16 %h0, [%rd44];\n  st.shared.b16 [%r59], %h0;\n  add.u32 %r56, %r56, 1;"
                             (ins (cat "bra " lp-p rtag)) (cat dn-p rtag ":"))))))
         (if async-p (list (ins "cp.async.commit_group")) nil))))
 
@@ -449,8 +443,7 @@
                   ((and (equal arch "sm_80") (fx= d 32)) ".maxnreg 72\n.maxntid 64, 1, 1")
                   ((fx= d 64) ".maxnreg 96\n.maxntid 64, 1, 1")
                   (t ".maxntid 64, 1, 1"))
-                "{"
-                "  .reg .pred %p<32>;" "  .reg .b16 %h<8>;"
+                "{\n  .reg .pred %p<32>;\n  .reg .b16 %h<8>;"
                 (cat "  .reg .b32 %r<64>, %w<8>, %qa<" (str nqa) ">, %pw<8>;")
                 (cat "  .reg .f32 %f<32>, %s<16>, %o<" (str no) ">;")
                 "  .reg .b64 %rd<48>;"
@@ -461,8 +454,7 @@
           (tc-setup-ldm rs)
           ;; Base pointers for this (b, h) + alignment predicates (%p20=Q, %p21=K, %p22=V, %p24=O_4B).
           (map-ins (append
-            (u/ls (cat "add.u64 %rd20, %rd0, %rd31|add.u64 %rd21, %rd1, %rd32|add.u64 %rd22, %rd2, %rd32|"
-                       "add.u64 %rd24, " rd-o ", %rd31|add.u64 %rd25, " rd-lse ", %rd33"))
+            (u/ls (cat "add.u64 %rd20, %rd0, %rd31|add.u64 %rd21, %rd1, %rd32|add.u64 %rd22, %rd2, %rd32|add.u64 %rd24, " rd-o ", %rd31|add.u64 %rd25, " rd-lse ", %rd33"))
             (if hm (list "add.u64 %rd28, %rd3, %rd34") nil)
             (list "and.b64 %rd42, %rd20, 15" "setp.eq.u64 %p20, %rd42, 0"
                   "and.b64 %rd42, %rd21, 15" "setp.eq.u64 %p21, %rd42, 0"
@@ -607,9 +599,7 @@
                   ((and (equal arch "sm_90") (fx= d 64)) ".maxnreg 104\n.maxntid 64, 1, 1")
                   ((and (equal arch "sm_80") (fx= d 64) (eq mm 'none)) ".maxnreg 112\n.maxntid 64, 1, 1")
                   (t ".maxntid 64, 1, 1"))
-                "{"
-                "  .reg .pred %p<32>;" "  .reg .b16 %h<8>;"
-                "  .reg .b32 %r<64>, %w<8>, %pw<8>;"
+                "{\n  .reg .pred %p<32>;\n  .reg .b16 %h<8>;\n  .reg .b32 %r<64>, %w<8>, %pw<8>;"
                 (cat "  .reg .f32 %f<32>, %s<16>, %o<" (str no) ">;")
                 "  .reg .b64 %rd<48>;"
                 (cat "  .shared .align 16 .b8 lw_smem[" (str smem-sz) "];"))
@@ -619,16 +609,9 @@
           (tc-setup-coords d)
           (tc-setup-ldm rs)
           (map-ins (append
-            (u/ls (cat "add.u64 %rd20, %rd0, %rd31|add.u64 %rd21, %rd1, %rd32|add.u64 %rd22, %rd2, %rd32|"
-                       "add.u64 %rd23, %rd3, %rd31|add.u64 %rd24, %rd4, %rd31|add.u64 %rd25, %rd5, %rd33|"
-                       "add.u64 %rd26, " rd-dq ", %rd31|add.u64 %rd27, " rd-dr ", %rd33"))
+            (u/ls (cat "add.u64 %rd20, %rd0, %rd31|add.u64 %rd21, %rd1, %rd32|add.u64 %rd22, %rd2, %rd32|add.u64 %rd23, %rd3, %rd31|add.u64 %rd24, %rd4, %rd31|add.u64 %rd25, %rd5, %rd33|add.u64 %rd26, " rd-dq ", %rd31|add.u64 %rd27, " rd-dr ", %rd33"))
             (if hm (list "add.u64 %rd28, %rd6, %rd34") nil)
-            (u/ls (cat "and.b64 %rd42, %rd20, 15|setp.eq.u64 %p20, %rd42, 0|and.b64 %rd42, %rd21, 15|"
-                       "setp.eq.u64 %p21, %rd42, 0|and.b64 %rd42, %rd22, 15|setp.eq.u64 %p22, %rd42, 0|"
-                       "and.b64 %rd42, %rd23, 15|setp.eq.u64 %p23, %rd42, 0|and.b64 %rd42, %rd24, 15|"
-                       "setp.eq.u64 %p25, %rd42, 0|and.b64 %rd42, %rd26, 3|setp.eq.u64 %p24, %rd42, 0|"
-                       "add.u32 %r31, %r7, %r26|add.u32 %r31, %r31, %r4|add.u32 %r32, %r31, 8|"
-                       "setp.lt.u32 %p10, %r31, %r12|setp.lt.u32 %p11, %r32, %r12"))))
+            (u/ls (cat "and.b64 %rd42, %rd20, 15|setp.eq.u64 %p20, %rd42, 0|and.b64 %rd42, %rd21, 15|setp.eq.u64 %p21, %rd42, 0|and.b64 %rd42, %rd22, 15|setp.eq.u64 %p22, %rd42, 0|and.b64 %rd42, %rd23, 15|setp.eq.u64 %p23, %rd42, 0|and.b64 %rd42, %rd24, 15|setp.eq.u64 %p25, %rd42, 0|and.b64 %rd42, %rd26, 3|setp.eq.u64 %p24, %rd42, 0|add.u32 %r31, %r7, %r26|add.u32 %r31, %r31, %r4|add.u32 %r32, %r31, 8|setp.lt.u32 %p10, %r31, %r12|setp.lt.u32 %p11, %r32, %r12"))))
           ;; Stage sdO -> tsz, sO -> 0, compute D_row -> drow-off & global, then stage sQ -> 0!
           (tc-stage-tile "bdo" d "%rd24" "%r7" "%r12" 'none tsz -1 "%p25")
           (tc-stage-tile "bo"  d "%rd23" "%r7" "%r12" 'none 0   -1 "%p23")
@@ -735,10 +718,7 @@
       (ptx-mod arch
         (append
           (list (cat ".visible .entry " (lw-tc-bwd-dkv-name dt mm d) "(" (string-join (decl-params ps) ", ") ")")
-                ".maxntid 64, 1, 1"
-                "{"
-                "  .reg .pred %p<32>;" "  .reg .b16 %h<8>;"
-                "  .reg .b32 %r<64>, %w<8>, %pw<8>;"
+                ".maxntid 64, 1, 1\n{\n  .reg .pred %p<32>;\n  .reg .b16 %h<8>;\n  .reg .b32 %r<64>, %w<8>, %pw<8>;"
                 (cat "  .reg .f32 %f<32>, %s<16>, %dk<" (str no) ">, %dv<" (str no) ">;")
                 "  .reg .b64 %rd<48>;"
                 (cat "  .shared .align 16 .b8 lw_smem[" (str smem-sz) "];"))
@@ -748,8 +728,7 @@
           (tc-setup-coords d)
           (tc-setup-ldm rs)
           (map-ins (append
-            (u/ls (cat "add.u64 %rd20, %rd0, %rd31|add.u64 %rd21, %rd1, %rd32|add.u64 %rd22, %rd2, %rd32|"
-                       "add.u64 %rd23, %rd3, %rd31|add.u64 %rd24, %rd4, %rd33|add.u64 %rd25, %rd5, %rd33"))
+            (u/ls (cat "add.u64 %rd20, %rd0, %rd31|add.u64 %rd21, %rd1, %rd32|add.u64 %rd22, %rd2, %rd32|add.u64 %rd23, %rd3, %rd31|add.u64 %rd24, %rd4, %rd33|add.u64 %rd25, %rd5, %rd33"))
             (if hm (list "add.u64 %rd28, %rd6, %rd34") nil)
             (u/ls "and.b64 %rd42, %rd20, 15|setp.eq.u64 %p20, %rd42, 0|and.b64 %rd42, %rd21, 15|setp.eq.u64 %p21, %rd42, 0|and.b64 %rd42, %rd22, 15|setp.eq.u64 %p22, %rd42, 0|and.b64 %rd42, %rd23, 15|setp.eq.u64 %p23, %rd42, 0")
             (if (or (fx= d 64) (fx= d 128)) nil

@@ -278,8 +278,7 @@
       (append
         (list (cat "  @!%p20 bra " lb-s ";"))
         (if (eq dt 'f32)
-          (list (cat "  st.global.v4.f32 [" addr "], {"
-                     "%f" (str fbase) ", %f" (str (fx+ fbase 1)) ", %f" (str (fx+ fbase 2)) ", %f" (str (fx+ fbase 3)) "};"))
+          (list (cat "  st.global.v4.f32 [" addr "], {%f" (str fbase) ", %f" (str (fx+ fbase 1)) ", %f" (str (fx+ fbase 2)) ", %f" (str (fx+ fbase 3)) "};"))
           (append
             (_cu/lfor 0 4 (lambda ((i i64))
               (pack-h2 dt (cat "%v" (str i))
@@ -308,9 +307,7 @@
           (let ((wpr (fx/ tpr 32)))
             (append
               ;; Each warp's lane 0 writes (s0, s1) into sm_r[warp_id] (8 bytes per warp)
-              (list "  and.b32 %r40, %r0, 31; shr.u32 %r41, %r0, 5;"
-                    "  setp.eq.u32 %p2, %r40, 0;"
-                    "  mov.u32 %r42, sm_r; shl.b32 %r43, %r41, 3; add.u32 %r43, %r42, %r43;"
+              (list "  and.b32 %r40, %r0, 31; shr.u32 %r41, %r0, 5;\n  setp.eq.u32 %p2, %r40, 0;\n  mov.u32 %r42, sm_r; shl.b32 %r43, %r41, 3; add.u32 %r43, %r42, %r43;"
                     (cat "  @%p2 st.shared.v2.f32 [%r43], {" s0 ", " s1 "};")
                     "  bar.sync 0;"
                     ;; Every thread sums the `wpr` warp partials of its own row (row_id = warp_id / wpr)
@@ -414,21 +411,14 @@
         (scalar-params (list (cons "u32" "M") (cons "f32" "eps") (cons "u32" "flags")))
         (list ")" "{")
         (if (fx> tpr 32) (list "  .shared .align 16 .b8 sm_r[64];") nil)
-        (list "  .reg .pred %p<24>;" "  .reg .b16 %h<4>;" "  .reg .b32 %v<4>;"
-              "  .reg .u32 %r<56>;" "  .reg .u64 %rd<40>;" "  .reg .f32 %f<72>;")
+        (list "  .reg .pred %p<24>;\n  .reg .b16 %h<4>;\n  .reg .b32 %v<4>;\n  .reg .u32 %r<56>;\n  .reg .u64 %rd<40>;\n  .reg .f32 %f<72>;")
         (ld-ptrs pnames 0)
         (list "  ld.param.u32 %r6, [p_M]; ld.param.f32 %f54, [p_eps]; ld.param.u32 %r7, [p_flags];")
         (chk-block bx)
-        (list "  setp.eq.u32 %p1, %r6, 0; or.pred %p0, %p0, %p1;"
-              "  setp.gt.u32 %p1, %r7, 31; or.pred %p0, %p0, %p1;")
+        (list "  setp.eq.u32 %p1, %r6, 0; or.pred %p0, %p0, %p1;\n  setp.gt.u32 %p1, %r7, 31; or.pred %p0, %p0, %p1;")
         (chk-pos-finite-f32 "%f54")
         (chk-grid-pos-cap "x") (chk-grid-exact "y" "1") (chk-grid-exact "z" "1")
-        (list "  and.b32 %r30, %r7, 1; setp.ne.u32 %p10, %r30, 0;"
-              "  and.b32 %r30, %r7, 2; setp.ne.u32 %p11, %r30, 0;"
-              "  and.b32 %r30, %r7, 4; setp.ne.u32 %p12, %r30, 0;"
-              "  and.b32 %r30, %r7, 8; setp.ne.u32 %p13, %r30, 0;"
-              "  and.b32 %r30, %r7, 16; setp.ne.u32 %p14, %r30, 0;"
-              "  not.pred %p15, %p10;" (cat "  mov.u32 %r8, " (str d) ";"))
+        (list "  and.b32 %r30, %r7, 1; setp.ne.u32 %p10, %r30, 0;\n  and.b32 %r30, %r7, 2; setp.ne.u32 %p11, %r30, 0;\n  and.b32 %r30, %r7, 4; setp.ne.u32 %p12, %r30, 0;\n  and.b32 %r30, %r7, 8; setp.ne.u32 %p13, %r30, 0;\n  and.b32 %r30, %r7, 16; setp.ne.u32 %p14, %r30, 0;\n  not.pred %p15, %p10;" (cat "  mov.u32 %r8, " (str d) ";"))
         (chk-prod-u32 "%r6" "%r8")
         (_cu/chk-len "%rd12" "%rd36") (chk-len-if "%p12" "%rd13" "%rd36")
         (_cu/chk-len "%rd17" "%rd36") (chk-len-if "%p14" "%rd18" "%rd36")
@@ -450,15 +440,12 @@
               (list (cat "L_FNB_" (str iv) ":"))))))
         (list (cat "  mov.u32 %r9, %ctaid.x; mul.lo.u32 %r9, %r9, " (str rpc) "; add.u32 %r9, %r9, %r1;")
               (cat "  mov.u32 %r10, %nctaid.x; mul.lo.u32 %r10, %r10, " (str rpc) ";")
-              "  cvt.u64.u32 %rd26, %r9; cvt.u64.u32 %rd27, %r10; cvt.u64.u32 %rd28, %r6;"
-              "L_FWD_ROW:"
-              "  setp.ge.u64 %p3, %rd26, %rd28;"
+              "  cvt.u64.u32 %rd26, %r9; cvt.u64.u32 %rd27, %r10; cvt.u64.u32 %rd28, %r6;\nL_FWD_ROW:\n  setp.ge.u64 %p3, %rd26, %rd28;"
               ;; CTA-uniform exit when tpr > 32 (bar.sync) OR tpr == 16 (2 rows share 1 warp's shfl.sync!)
               (if (or (fx> tpr 32) (fx= tpr 16))
                 "  cvt.u64.u32 %rd30, %r1; sub.u64 %rd29, %rd26, %rd30; setp.ge.u64 %p4, %rd29, %rd28; @%p4 bra L_FWD_DONE;"
                 "  @%p3 bra L_FWD_DONE;")
-              "  mov.f32 %f50, 0f00000000; mov.f32 %f51, 0f00000000;"
-              "  selp.u64 %rd30, 0, %rd26, %p3;"
+              "  mov.f32 %f50, 0f00000000; mov.f32 %f51, 0f00000000;\n  selp.u64 %rd30, 0, %rd26, %p3;"
               (cat "  mul.lo.u64 %rd31, %rd30, " (str (fx* d (if (eq dt 'f32) 4 2))) ";"))
         (fwd-load-accum dt tpr vw nvec esh)
         ;; Pass 1: exact mean = sum(h)/D (0 when RMSNorm, skip reduction via uniform @%p10!)
@@ -581,21 +568,13 @@
         (list ")" "{")
         (if (fx> tpr 32) (list "  .shared .align 16 .b8 sm_r[64];") nil)
         (if (fx> rpc 1) (list (cat "  .shared .align 16 .b8 sm_p[" (str (fx* rpc (fx* d 4))) "];")) nil)
-        (list "  .reg .pred %p<24>;" "  .reg .b16 %h<4>;" "  .reg .b32 %v<4>;"
-              "  .reg .u32 %r<56>;" "  .reg .u64 %rd<42>;" "  .reg .f32 %f<126>;")
+        (list "  .reg .pred %p<24>;\n  .reg .b16 %h<4>;\n  .reg .b32 %v<4>;\n  .reg .u32 %r<56>;\n  .reg .u64 %rd<42>;\n  .reg .f32 %f<126>;")
         (ld-ptrs pnames 0)
         (list "  ld.param.u32 %r6, [p_M]; ld.param.u32 %r7, [p_S]; ld.param.u32 %r8, [p_flags];")
         (chk-block bx)
-        (list "  setp.eq.u32 %p1, %r6, 0; or.pred %p0, %p0, %p1;"
-              "  setp.eq.u32 %p1, %r7, 0; or.pred %p0, %p0, %p1;"
-              "  setp.gt.u32 %p1, %r7, 256; or.pred %p0, %p0, %p1;"
-              "  setp.gt.u32 %p1, %r8, 15; or.pred %p0, %p0, %p1;")
+        (list "  setp.eq.u32 %p1, %r6, 0; or.pred %p0, %p0, %p1;\n  setp.eq.u32 %p1, %r7, 0; or.pred %p0, %p0, %p1;\n  setp.gt.u32 %p1, %r7, 256; or.pred %p0, %p0, %p1;\n  setp.gt.u32 %p1, %r8, 15; or.pred %p0, %p0, %p1;")
         (chk-grid-exact "x" "%r7") (chk-grid-exact "y" "1") (chk-grid-exact "z" "1")
-        (list "  and.b32 %r30, %r8, 1; setp.ne.u32 %p10, %r30, 0;"
-              "  and.b32 %r30, %r8, 2; setp.ne.u32 %p11, %r30, 0;"
-              "  and.b32 %r30, %r8, 4; setp.ne.u32 %p12, %r30, 0;"
-              "  and.b32 %r30, %r8, 8; setp.ne.u32 %p13, %r30, 0;"
-              "  not.pred %p15, %p10;" (cat "  mov.u32 %r9, " (str d) ";"))
+        (list "  and.b32 %r30, %r8, 1; setp.ne.u32 %p10, %r30, 0;\n  and.b32 %r30, %r8, 2; setp.ne.u32 %p11, %r30, 0;\n  and.b32 %r30, %r8, 4; setp.ne.u32 %p12, %r30, 0;\n  and.b32 %r30, %r8, 8; setp.ne.u32 %p13, %r30, 0;\n  not.pred %p15, %p10;" (cat "  mov.u32 %r9, " (str d) ";"))
         (chk-prod-u32 "%r6" "%r9")
         (_cu/chk-len "%rd12" "%rd36") (_cu/chk-len "%rd13" "%rd36")
         (chk-len-if "%p13" "%rd18" "%rd36") (_cu/chk-len "%rd19" "%rd36")
@@ -624,23 +603,17 @@
         (list "  mov.u32 %r11, %ctaid.x;"
               (cat "  mul.lo.u32 %r12, %r11, " (str rpc) "; add.u32 %r12, %r12, %r1;")
               (cat "  mul.lo.u32 %r13, %r7, " (str rpc) ";")
-              "  cvt.u64.u32 %rd26, %r12; cvt.u64.u32 %rd27, %r13; cvt.u64.u32 %rd28, %r6;"
-              "L_BWD_ROW:"
-              "  setp.ge.u64 %p3, %rd26, %rd28;"
+              "  cvt.u64.u32 %rd26, %r12; cvt.u64.u32 %rd27, %r13; cvt.u64.u32 %rd28, %r6;\nL_BWD_ROW:\n  setp.ge.u64 %p3, %rd26, %rd28;"
               (if (or (fx> tpr 32) (fx> rpc 1))
                 "  cvt.u64.u32 %rd30, %r1; sub.u64 %rd29, %rd26, %rd30; setp.ge.u64 %p4, %rd29, %rd28; @%p4 bra L_BWD_STORE;"
                 "  @%p3 bra L_BWD_STORE;")
-              "  selp.u64 %rd30, 0, %rd26, %p3; shl.b64 %rd29, %rd30, 2;"
-              "  add.u64 %rd31, %rd4, %rd29; ld.global.nc.f32 %f112, [%rd31];"
-              "  mov.f32 %f113, 0f00000000;"
-              "  add.u64 %rd31, %rd5, %rd29; @%p15 ld.global.nc.f32 %f113, [%rd31];"
+              "  selp.u64 %rd30, 0, %rd26, %p3; shl.b64 %rd29, %rd30, 2;\n  add.u64 %rd31, %rd4, %rd29; ld.global.nc.f32 %f112, [%rd31];\n  mov.f32 %f113, 0f00000000;\n  add.u64 %rd31, %rd5, %rd29; @%p15 ld.global.nc.f32 %f113, [%rd31];"
               (cat "  mul.lo.u64 %rd31, %rd30, " (str (fx* d (if (eq dt 'f32) 4 2))) ";")
               "  mov.f32 %f114, 0f00000000; mov.f32 %f115, 0f00000000; not.pred %p19, %p3;")
         (bwd-pass1-vecs dt tpr vw nvec esh)
         (reduce-sum2 "bwd" tpr "%f114" "%f115" "%f124" "%f125")
         (list (cat "  mov.b32 %f116, " (str inv-d-hex) ";")
-              "  mul.rn.f32 %f114, %f114, %f116; @%p10 mov.f32 %f114, 0f00000000;"
-              "  mul.rn.f32 %f115, %f115, %f116;")
+              "  mul.rn.f32 %f114, %f114, %f116; @%p10 mov.f32 %f114, 0f00000000;\n  mul.rn.f32 %f115, %f115, %f116;")
         (bwd-pass2-dx dt tpr vw nvec esh)
         (list (cat "  add.u64 %rd26, %rd26, %rd27; bra L_BWD_ROW;\nL_BWD_STORE:\n  mul.wide.u32 %rd34, %r11, " (str d) "; shl.b64 %rd34, %rd34, 2;"))
         (bwd-store-param "dg" rpc d tpr vw nvec 0  "%rd8"  "")
@@ -678,17 +651,11 @@
         (list (cat ".visible .entry " (fln-param-s2-name dt) "("))
         (_cu/ptr-params pnames)
         (scalar-params (list (cons "u32" "D") (cons "u32" "S") (cons "u32" "flags")))
-        (u/ls (cat ")|{|  .reg .pred %p<18>;|  .reg .b16 %h<2>;|  .reg .u32 %r<40>;|"
-                   "  .reg .u64 %rd<40>;|  .reg .f32 %f<10>;"))
+        (u/ls (cat ")|{|  .reg .pred %p<18>;|  .reg .b16 %h<2>;|  .reg .u32 %r<40>;|  .reg .u64 %rd<40>;|  .reg .f32 %f<10>;"))
         (ld-ptrs pnames 0)
         (list "  ld.param.u32 %r6, [p_D]; ld.param.u32 %r7, [p_S]; ld.param.u32 %r8, [p_flags];")
         (chk-block 256)
-        (list "  setp.eq.u32 %p1, %r6, 0; or.pred %p0, %p0, %p1;"
-              "  setp.eq.u32 %p1, %r7, 0; or.pred %p0, %p0, %p1;"
-              "  setp.gt.u32 %p1, %r7, 256; or.pred %p0, %p0, %p1;"
-              "  setp.gt.u32 %p1, %r8, 15; or.pred %p0, %p0, %p1;"
-              "  add.u32 %r31, %r6, 255; shr.u32 %r31, %r31, 8; mov.u32 %r30, %nctaid.x;"
-              "  setp.ne.u32 %p1, %r30, %r31; or.pred %p0, %p0, %p1;")
+        (list "  setp.eq.u32 %p1, %r6, 0; or.pred %p0, %p0, %p1;\n  setp.eq.u32 %p1, %r7, 0; or.pred %p0, %p0, %p1;\n  setp.gt.u32 %p1, %r7, 256; or.pred %p0, %p0, %p1;\n  setp.gt.u32 %p1, %r8, 15; or.pred %p0, %p0, %p1;\n  add.u32 %r31, %r6, 255; shr.u32 %r31, %r31, 8; mov.u32 %r30, %nctaid.x;\n  setp.ne.u32 %p1, %r30, %r31; or.pred %p0, %p0, %p1;")
         (chk-grid-exact "y" "1") (chk-grid-exact "z" "1")
         (list "  and.b32 %r30, %r8, 1; setp.eq.u32 %p15, %r30, 0;" ;; %p15 = is_ln
               "  and.b32 %r30, %r8, 4; setp.ne.u32 %p12, %r30, 0;") ;; %p12 = has_bias

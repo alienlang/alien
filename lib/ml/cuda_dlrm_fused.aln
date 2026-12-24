@@ -307,31 +307,22 @@
           (guard (list (list "%rd20" "%r80" "%r81") (list "%rd21" "%r81"))
                  (append (list (list "setp.gt.u32 %p29, %r80, 2147483647") (list "setp.gt.u32 %p29, %r81, 2147483647"))
                          (elem-align-checks (list (cons "%rd1" dt) (cons "%rd2" dt)))))
-          (u/il (cat "mov.u32 %r0, %ctaid.x|mov.u32 %r1, %tid.x|mov.u32 %r3, %ctaid.y|mov.u32 %r4, %nctaid.y|and.b32 %r5, %r81, 3|"
-                     "setp.ne.u32 %p0, %r5, 0|@%p0 bra L_SCALAR|mov.u32 %r9, 1|mad.lo.u32 %r2, %r0, 256, %r1|mov.u32 %r10, 0|"
-                     "setp.eq.u32 %p3, %r81, 512|@!%p3 bra L_CHK256|mov.u32 %r9, 2|and.b32 %r2, %r1, 127|shr.u32 %r10, %r1, 7|bra L_V4_GO|L_CHK256:|"
-                     "setp.eq.u32 %p4, %r81, 256|@!%p4 bra L_CHK128|mov.u32 %r9, 4|and.b32 %r2, %r1, 63|shr.u32 %r10, %r1, 6|bra L_V4_GO|L_CHK128:|"
-                     "setp.eq.u32 %p5, %r81, 128|@!%p5 bra L_V4_GO|mov.u32 %r9, 8|and.b32 %r2, %r1, 31|shr.u32 %r10, %r1, 5|L_V4_GO:|"
-                     "mad.lo.u32 %r3, %r3, %r9, %r10|mul.lo.u32 %r4, %r4, %r9|setp.ne.u32 %p6, %r9, 1|setp.ne.u32 %p7, %r0, 0|and.pred %p6, %p6, %p7|"
-                     "@%p6 bra L_DONE|setp.gt.u32 %p9, %r0, 4194303|@%p9 bra L_DONE|shl.b32 %r6, %r2, 2|setp.ge.u32 %p1, %r6, %r81|@%p1 bra L_DONE|"
-                     "setp.ne.u32 %p8, 0, 0"))
+          (u/il (cat "mov.u32 %r0, %ctaid.x|mov.u32 %r1, %tid.x|mov.u32 %r3, %ctaid.y|mov.u32 %r4, %nctaid.y|and.b32 %r5, %r81, 3|setp.ne.u32 %p0, %r5, 0|@%p0 bra L_SCALAR|mov.u32 %r9, 1|mad.lo.u32 %r2, %r0, 256, %r1|mov.u32 %r10, 0|setp.eq.u32 %p3, %r81, 512|@!%p3 bra L_CHK256|mov.u32 %r9, 2|and.b32 %r2, %r1, 127|shr.u32 %r10, %r1, 7|bra L_V4_GO|L_CHK256:|setp.eq.u32 %p4, %r81, 256|@!%p4 bra L_CHK128|mov.u32 %r9, 4|and.b32 %r2, %r1, 63|shr.u32 %r10, %r1, 6|bra L_V4_GO|L_CHK128:|"
+                     "setp.eq.u32 %p5, %r81, 128|@!%p5 bra L_V4_GO|mov.u32 %r9, 8|and.b32 %r2, %r1, 31|shr.u32 %r10, %r1, 5|L_V4_GO:|mad.lo.u32 %r3, %r3, %r9, %r10|mul.lo.u32 %r4, %r4, %r9|setp.ne.u32 %p6, %r9, 1|setp.ne.u32 %p7, %r0, 0|and.pred %p6, %p6, %p7|@%p6 bra L_DONE|setp.gt.u32 %p9, %r0, 4194303|@%p9 bra L_DONE|shl.b32 %r6, %r2, 2|setp.ge.u32 %p1, %r6, %r81|@%p1 bra L_DONE|setp.ne.u32 %p8, 0, 0"))
           (misaligned-or "%p8" (list (cons "%rd1" (vmask dt)) (cons "%rd2" (vmask dt))))
           (list (ins "@%p8 bra L_V4S"))
           (ld-elem4 dt "%f4" "%f5" "%f6" "%f7" "%rd2" "%r6")
           (u/il "mov.f32 %f8, 0.0|L_V4_ROW:|setp.ge.u32 %p2, %r3, %r80|@%p2 bra L_DONE|mad.lo.u32 %r7, %r3, %r81, %r6")
           (ld-elem4-rw dt "%f0" "%f1" "%f2" "%f3" "%rd1" "%r7")
-          (u/il (cat "add.rn.f32 %f0, %f0, %f4|max.NaN.f32 %f0, %f0, %f8|add.rn.f32 %f1, %f1, %f5|max.NaN.f32 %f1, %f1, %f8|"
-                     "add.rn.f32 %f2, %f2, %f6|max.NaN.f32 %f2, %f2, %f8|add.rn.f32 %f3, %f3, %f7|max.NaN.f32 %f3, %f3, %f8"))
+          (u/il (cat "add.rn.f32 %f0, %f0, %f4|max.NaN.f32 %f0, %f0, %f8|add.rn.f32 %f1, %f1, %f5|max.NaN.f32 %f1, %f1, %f8|add.rn.f32 %f2, %f2, %f6|max.NaN.f32 %f2, %f2, %f8|add.rn.f32 %f3, %f3, %f7|max.NaN.f32 %f3, %f3, %f8"))
           (st-elem4 dt "%rd1" "%r7" "%f0" "%f1" "%f2" "%f3")
           (u/il "add.u32 %r3, %r3, %r4|bra L_V4_ROW|L_V4S:")
           (ld4s dt "%f4" "%f5" "%f6" "%f7" "%rd2" "%r6" t)
           (u/il "mov.f32 %f8, 0.0|L_V4S_ROW:|setp.ge.u32 %p2, %r3, %r80|@%p2 bra L_DONE|mad.lo.u32 %r7, %r3, %r81, %r6")
           (ld4s dt "%f0" "%f1" "%f2" "%f3" "%rd1" "%r7" nil)
-          (u/il (cat "add.rn.f32 %f0, %f0, %f4|max.NaN.f32 %f0, %f0, %f8|add.rn.f32 %f1, %f1, %f5|max.NaN.f32 %f1, %f1, %f8|"
-                     "add.rn.f32 %f2, %f2, %f6|max.NaN.f32 %f2, %f2, %f8|add.rn.f32 %f3, %f3, %f7|max.NaN.f32 %f3, %f3, %f8"))
+          (u/il (cat "add.rn.f32 %f0, %f0, %f4|max.NaN.f32 %f0, %f0, %f8|add.rn.f32 %f1, %f1, %f5|max.NaN.f32 %f1, %f1, %f8|add.rn.f32 %f2, %f2, %f6|max.NaN.f32 %f2, %f2, %f8|add.rn.f32 %f3, %f3, %f7|max.NaN.f32 %f3, %f3, %f8"))
           (st4s dt "%rd1" "%r7" "%f0" "%f1" "%f2" "%f3")
-          (u/il (cat "add.u32 %r3, %r3, %r4|bra L_V4S_ROW|L_SCALAR:|setp.gt.u32 %p9, %r0, 16777215|@%p9 bra L_DONE|"
-                     "mad.lo.u32 %r2, %r0, 256, %r1|setp.ge.u32 %p1, %r2, %r81|@%p1 bra L_DONE"))
+          (u/il (cat "add.u32 %r3, %r3, %r4|bra L_V4S_ROW|L_SCALAR:|setp.gt.u32 %p9, %r0, 16777215|@%p9 bra L_DONE|mad.lo.u32 %r2, %r0, 256, %r1|setp.ge.u32 %p1, %r2, %r81|@%p1 bra L_DONE"))
           (ld-elem dt "%f4" "%rd2" "%r2")
           (u/il "mov.f32 %f8, 0.0|L_SC_ROW:|setp.ge.u32 %p2, %r3, %r80|@%p2 bra L_DONE|mad.lo.u32 %r7, %r3, %r81, %r2")
           (ld-elem-rw dt "%f0" "%rd1" "%r7")
@@ -374,17 +365,13 @@
                                (list "mov.u32 %r93, %nctaid.y" "setp.ne.u32 %p29, %r93, 1"))
                          (elem-align-checks (list (cons "%rd1" in-dt) (cons "%rd2" in-dt)
                                                   (cons "%rd3" out-dt) (cons "%rd4" out-dt)))))
-          (u/il (cat "mov.u32 %r0, %ctaid.x|mov.u32 %r1, %tid.x|shr.u32 %r2, %r1, 5|and.b32 %r3, %r1, 31|"
-                     "mad.lo.u32 %r4, %r0, 8, %r2|setp.ge.u32 %p0, %r4, %r80|@%p0 bra L_EXIT|"
-                     "mul.lo.u32 %r5, %r4, %r81|mov.f32 %f0, 0.0|and.b32 %r6, %r81, 3|setp.ne.u32 %p1, %r6, 0"))
+          (u/il (cat "mov.u32 %r0, %ctaid.x|mov.u32 %r1, %tid.x|shr.u32 %r2, %r1, 5|and.b32 %r3, %r1, 31|mad.lo.u32 %r4, %r0, 8, %r2|setp.ge.u32 %p0, %r4, %r80|@%p0 bra L_EXIT|mul.lo.u32 %r5, %r4, %r81|mov.f32 %f0, 0.0|and.b32 %r6, %r81, 3|setp.ne.u32 %p1, %r6, 0"))
           ;; Element-aligned x or w reads through the coalesced scalar loop (its coverage does not depend on K % 4).
           (misaligned-or "%p1" (list (cons "%rd1" (vmask in-dt)) (cons "%rd2" (vmask in-dt))))
           (u/il "@%p1 bra L_SCALAR_LOOP|shl.b32 %r7, %r3, 2|L_VEC_LOOP:|setp.ge.u32 %p2, %r7, %r81|@%p2 bra L_REDUCE|add.u32 %r8, %r5, %r7")
           (ld-elem4 in-dt "%f1" "%f2" "%f3" "%f4" "%rd1" "%r8")
           (ld-elem4 in-dt "%f5" "%f6" "%f7" "%f8" "%rd2" "%r7")
-          (u/il (cat "fma.rn.f32 %f0, %f1, %f5, %f0|fma.rn.f32 %f0, %f2, %f6, %f0|fma.rn.f32 %f0, %f3, %f7, %f0|"
-                     "fma.rn.f32 %f0, %f4, %f8, %f0|add.u32 %r7, %r7, 128|bra L_VEC_LOOP|L_SCALAR_LOOP:|mov.u32 %r7, %r3|"
-                     "L_SC_NEXT:|setp.ge.u32 %p3, %r7, %r81|@%p3 bra L_REDUCE|add.u32 %r8, %r5, %r7"))
+          (u/il (cat "fma.rn.f32 %f0, %f1, %f5, %f0|fma.rn.f32 %f0, %f2, %f6, %f0|fma.rn.f32 %f0, %f3, %f7, %f0|fma.rn.f32 %f0, %f4, %f8, %f0|add.u32 %r7, %r7, 128|bra L_VEC_LOOP|L_SCALAR_LOOP:|mov.u32 %r7, %r3|L_SC_NEXT:|setp.ge.u32 %p3, %r7, %r81|@%p3 bra L_REDUCE|add.u32 %r8, %r5, %r7"))
           (ld-elem in-dt "%f1" "%rd1" "%r8")
           (ld-elem in-dt "%f5" "%rd2" "%r7")
           (u/il "fma.rn.f32 %f0, %f1, %f5, %f0|add.u32 %r7, %r7, 32|bra L_SC_NEXT|L_REDUCE:")
@@ -414,9 +401,7 @@
     (list (if (fx< b 1) 1 b) 1 1))
   ;; Emits one 2x2 outer-product FMA step for 2- or 8-thread sub-warp (advances smem pointers by %r36 bytes).
   (def- emit-2x2-fma-step () -> (list str)
-    (u/il (cat "ld.shared.f32 %f8, [%r30]|ld.shared.f32 %f9, [%r31]|ld.shared.f32 %f10, [%r34]|ld.shared.f32 %f11, [%r35]|"
-               "fma.rn.f32 %f0, %f8, %f10, %f0|fma.rn.f32 %f1, %f8, %f11, %f1|fma.rn.f32 %f2, %f9, %f10, %f2|fma.rn.f32 %f3, %f9, %f11, %f3|"
-               "add.u32 %r30, %r30, %r36|add.u32 %r31, %r31, %r36|add.u32 %r34, %r34, %r36|add.u32 %r35, %r35, %r36")))
+    (u/il (cat "ld.shared.f32 %f8, [%r30]|ld.shared.f32 %f9, [%r31]|ld.shared.f32 %f10, [%r34]|ld.shared.f32 %f11, [%r35]|fma.rn.f32 %f0, %f8, %f10, %f0|fma.rn.f32 %f1, %f8, %f11, %f1|fma.rn.f32 %f2, %f9, %f10, %f2|fma.rn.f32 %f3, %f9, %f11, %f3|add.u32 %r30, %r30, %r36|add.u32 %r31, %r31, %r36|add.u32 %r34, %r34, %r36|add.u32 %r35, %r35, %r36")))
   ;; Emits 1-step butterfly reduction at distance dist for %f0..%f3 using sub-warp mask %r29.
   (def- emit-reduce4-step ((dist i64)) -> (list str)
     (let ((ds (str dist)))
@@ -440,12 +425,9 @@
             (u/il "and.b32 %r10, %r82, 3|setp.ne.u32 %p2, %r10, 0")
             ;; Element-aligned dense or sparse stages through the scalar loop (same coverage, any D).
             (misaligned-or "%p2" (list (cons "%rd1" (vmask d-dt)) (cons "%rd2" (vmask s-dt))))
-            (u/il (cat "@%p2 bra L_STAGE_SCALAR|mov.u32 %r14, %r11|L_V4_ROW:|setp.ge.u32 %p3, %r14, %r2|@%p3 bra L_STAGE_DONE|shl.b32 %r15, %r12, 2|"
-                       "L_V4_COL:|setp.ge.u32 %p4, %r15, %r82|@%p4 bra L_V4_ROW_NEXT|mul.lo.u32 %r16, %r14, %r5|add.u32 %r16, %r16, %r15|"
-                       "mad.lo.u32 %r16, %r16, 4, %r39|setp.ne.u32 %p5, %r14, 0|@%p5 bra L_STAGE_V4_SP|add.u32 %r17, %r6, %r15"))
+            (u/il (cat "@%p2 bra L_STAGE_SCALAR|mov.u32 %r14, %r11|L_V4_ROW:|setp.ge.u32 %p3, %r14, %r2|@%p3 bra L_STAGE_DONE|shl.b32 %r15, %r12, 2|L_V4_COL:|setp.ge.u32 %p4, %r15, %r82|@%p4 bra L_V4_ROW_NEXT|mul.lo.u32 %r16, %r14, %r5|add.u32 %r16, %r16, %r15|mad.lo.u32 %r16, %r16, 4, %r39|setp.ne.u32 %p5, %r14, 0|@%p5 bra L_STAGE_V4_SP|add.u32 %r17, %r6, %r15"))
             (ld-elem4 d-dt "%f0" "%f1" "%f2" "%f3" "%rd1" "%r17")
-            (u/il (cat "st.shared.f32 [%r16], %f0|st.shared.f32 [%r16+4], %f1|st.shared.f32 [%r16+8], %f2|"
-                       "st.shared.f32 [%r16+12], %f3|add.u32 %r18, %r8, %r15"))
+            (u/il (cat "st.shared.f32 [%r16], %f0|st.shared.f32 [%r16+4], %f1|st.shared.f32 [%r16+8], %f2|st.shared.f32 [%r16+12], %f3|add.u32 %r18, %r8, %r15"))
             (st-elem o-dt "%rd3" "%r18" "%f0")
             (list (ins "add.u32 %r18, %r18, 1"))
             (st-elem o-dt "%rd3" "%r18" "%f1")
@@ -455,36 +437,23 @@
             (st-elem o-dt "%rd3" "%r18" "%f3")
             (u/il "bra L_V4_COL_NEXT|L_STAGE_V4_SP:|sub.u32 %r19, %r14, 1|mad.lo.u32 %r17, %r19, %r82, %r7|add.u32 %r17, %r17, %r15")
             (ld-elem4 s-dt "%f0" "%f1" "%f2" "%f3" "%rd2" "%r17")
-            (u/il (cat "st.shared.f32 [%r16], %f0|st.shared.f32 [%r16+4], %f1|st.shared.f32 [%r16+8], %f2|st.shared.f32 [%r16+12], %f3|L_V4_COL_NEXT:|"
-                       "add.u32 %r15, %r15, 128|bra L_V4_COL|L_V4_ROW_NEXT:|add.u32 %r14, %r14, 8|bra L_V4_ROW"))))
+            (u/il (cat "st.shared.f32 [%r16], %f0|st.shared.f32 [%r16+4], %f1|st.shared.f32 [%r16+8], %f2|st.shared.f32 [%r16+12], %f3|L_V4_COL_NEXT:|add.u32 %r15, %r15, 128|bra L_V4_COL|L_V4_ROW_NEXT:|add.u32 %r14, %r14, 8|bra L_V4_ROW"))))
         ;; Warp-per-row scalar staging (zero div/rem, handles any D and any input dtypes)
-          (u/il (cat "L_STAGE_SCALAR:|mov.u32 %r14, %r11|L_SC_ROW:|setp.ge.u32 %p3, %r14, %r2|@%p3 bra L_STAGE_DONE|mov.u32 %r15, %r12|L_SC_COL:|"
-                     "setp.ge.u32 %p4, %r15, %r82|@%p4 bra L_SC_ROW_NEXT|mul.lo.u32 %r16, %r14, %r5|add.u32 %r16, %r16, %r15|"
-                     "mad.lo.u32 %r16, %r16, 4, %r39|setp.ne.u32 %p5, %r14, 0|@%p5 bra L_STAGE_SC_SP|add.u32 %r17, %r6, %r15"))
+          (u/il (cat "L_STAGE_SCALAR:|mov.u32 %r14, %r11|L_SC_ROW:|setp.ge.u32 %p3, %r14, %r2|@%p3 bra L_STAGE_DONE|mov.u32 %r15, %r12|L_SC_COL:|setp.ge.u32 %p4, %r15, %r82|@%p4 bra L_SC_ROW_NEXT|mul.lo.u32 %r16, %r14, %r5|add.u32 %r16, %r16, %r15|mad.lo.u32 %r16, %r16, 4, %r39|setp.ne.u32 %p5, %r14, 0|@%p5 bra L_STAGE_SC_SP|add.u32 %r17, %r6, %r15"))
           (ld-elem d-dt "%f0" "%rd1" "%r17")
           (u/il "st.shared.f32 [%r16], %f0|add.u32 %r18, %r8, %r15")
           (st-elem o-dt "%rd3" "%r18" "%f0")
           (u/il "bra L_SC_COL_NEXT|L_STAGE_SC_SP:|sub.u32 %r19, %r14, 1|mad.lo.u32 %r17, %r19, %r82, %r7|add.u32 %r17, %r17, %r15")
           (ld-elem s-dt "%f0" "%rd2" "%r17")
-          (u/il (cat "st.shared.f32 [%r16], %f0|L_SC_COL_NEXT:|add.u32 %r15, %r15, 32|bra L_SC_COL|"
-                     "L_SC_ROW_NEXT:|add.u32 %r14, %r14, 8|bra L_SC_ROW|L_STAGE_DONE:|bar.sync 0")))))
+          (u/il (cat "st.shared.f32 [%r16], %f0|L_SC_COL_NEXT:|add.u32 %r15, %r15, 32|bra L_SC_COL|L_SC_ROW_NEXT:|add.u32 %r14, %r14, 8|bra L_SC_ROW|L_STAGE_DONE:|bar.sync 0")))))
 
   ;; Emits the 2x2 register-tiled upper-triangular outer product loop (8-thread sub-warps when ntiles<=32, else 2-thread).
   (def- emit-smem-tiles ((o-dt sym)) -> (list str)
     (cat-lines
       (list
-        (u/il (cat "add.u32 %r23, %r2, 1|shr.u32 %r23, %r23, 1|add.u32 %r24, %r23, 1|mul.lo.u32 %r24, %r23, %r24|shr.u32 %r24, %r24, 1|"
-                   "sub.u32 %r38, %r2, 1|setp.le.u32 %p14, %r24, 32|@%p14 bra L_SW8|shr.u32 %r20, %r1, 1|and.b32 %r21, %r1, 1|and.b32 %r22, %r1, 30|"
-                   "mov.u32 %r29, 3|shl.b32 %r29, %r29, %r22|mov.u32 %r36, 8|mov.u32 %r37, 2|mov.u32 %r40, 128|bra L_SW_DONE|L_SW8:|"
-                   "shr.u32 %r20, %r1, 3|and.b32 %r21, %r1, 7|and.b32 %r22, %r1, 24|mov.u32 %r29, 255|shl.b32 %r29, %r29, %r22|mov.u32 %r36, 32|"
-                   "mov.u32 %r37, 8|mov.u32 %r40, 32|L_SW_DONE:|mov.u32 %r25, %r20|L_TILE_LOOP:|setp.ge.u32 %p5, %r25, %r24|@%p5 bra L_DONE|"
-                   "mov.u32 %r26, 0|mov.u32 %r41, %r25|mov.u32 %r42, %r23|L_MAP_TR:|setp.lt.u32 %p6, %r41, %r42|@%p6 bra L_MAP_DONE|"
-                   "sub.u32 %r41, %r41, %r42|add.u32 %r26, %r26, 1|sub.u32 %r42, %r42, 1|bra L_MAP_TR|L_MAP_DONE:|add.u32 %r27, %r26, %r41|"
-                   "shl.b32 %r26, %r26, 1|shl.b32 %r27, %r27, 1|min.u32 %r30, %r26, %r38|mad.lo.u32 %r30, %r30, %r5, %r21|"
-                   "mad.lo.u32 %r30, %r30, 4, %r39|add.u32 %r31, %r26, 1|min.u32 %r31, %r31, %r38|mad.lo.u32 %r31, %r31, %r5, %r21|"
-                   "mad.lo.u32 %r31, %r31, 4, %r39|min.u32 %r34, %r27, %r38|mad.lo.u32 %r34, %r34, %r5, %r21|mad.lo.u32 %r34, %r34, 4, %r39|"
-                   "add.u32 %r35, %r27, 1|min.u32 %r35, %r35, %r38|mad.lo.u32 %r35, %r35, %r5, %r21|mad.lo.u32 %r35, %r35, 4, %r39|mov.f32 %f0, 0.0|"
-                   "mov.f32 %f1, 0.0|mov.f32 %f2, 0.0|mov.f32 %f3, 0.0|mov.u32 %r28, %r21|shl.b32 %r46, %r37, 1|setp.lt.u32 %p7, %r82, %r37|"
+        (u/il (cat "add.u32 %r23, %r2, 1|shr.u32 %r23, %r23, 1|add.u32 %r24, %r23, 1|mul.lo.u32 %r24, %r23, %r24|shr.u32 %r24, %r24, 1|sub.u32 %r38, %r2, 1|setp.le.u32 %p14, %r24, 32|@%p14 bra L_SW8|shr.u32 %r20, %r1, 1|and.b32 %r21, %r1, 1|and.b32 %r22, %r1, 30|mov.u32 %r29, 3|shl.b32 %r29, %r29, %r22|mov.u32 %r36, 8|mov.u32 %r37, 2|mov.u32 %r40, 128|bra L_SW_DONE|L_SW8:|shr.u32 %r20, %r1, 3|and.b32 %r21, %r1, 7|and.b32 %r22, %r1, 24|mov.u32 %r29, 255|shl.b32 %r29, %r29, %r22|mov.u32 %r36, 32|"
+                   "mov.u32 %r37, 8|mov.u32 %r40, 32|L_SW_DONE:|mov.u32 %r25, %r20|L_TILE_LOOP:|setp.ge.u32 %p5, %r25, %r24|@%p5 bra L_DONE|mov.u32 %r26, 0|mov.u32 %r41, %r25|mov.u32 %r42, %r23|L_MAP_TR:|setp.lt.u32 %p6, %r41, %r42|@%p6 bra L_MAP_DONE|sub.u32 %r41, %r41, %r42|add.u32 %r26, %r26, 1|sub.u32 %r42, %r42, 1|bra L_MAP_TR|L_MAP_DONE:|add.u32 %r27, %r26, %r41|shl.b32 %r26, %r26, 1|shl.b32 %r27, %r27, 1|min.u32 %r30, %r26, %r38|mad.lo.u32 %r30, %r30, %r5, %r21|"
+                   "mad.lo.u32 %r30, %r30, 4, %r39|add.u32 %r31, %r26, 1|min.u32 %r31, %r31, %r38|mad.lo.u32 %r31, %r31, %r5, %r21|mad.lo.u32 %r31, %r31, 4, %r39|min.u32 %r34, %r27, %r38|mad.lo.u32 %r34, %r34, %r5, %r21|mad.lo.u32 %r34, %r34, 4, %r39|add.u32 %r35, %r27, 1|min.u32 %r35, %r35, %r38|mad.lo.u32 %r35, %r35, %r5, %r21|mad.lo.u32 %r35, %r35, 4, %r39|mov.f32 %f0, 0.0|mov.f32 %f1, 0.0|mov.f32 %f2, 0.0|mov.f32 %f3, 0.0|mov.u32 %r28, %r21|shl.b32 %r46, %r37, 1|setp.lt.u32 %p7, %r82, %r37|"
                    "@%p7 bra L_K_LOOP|sub.u32 %r47, %r82, %r37|L_K_LOOP2:|setp.ge.u32 %p7, %r28, %r47|@%p7 bra L_K_LOOP"))
         (emit-2x2-fma-step)
         (emit-2x2-fma-step)
@@ -496,10 +465,7 @@
         (list "L_RED1:")
         (emit-reduce4-step 1)
         ;; Lane sl = 0 writes row r0 (f0, f1); lane sl = 1 writes row r0 + 1 (f2, f3)
-        (u/il (cat "setp.ge.u32 %p9, %r21, 2|@%p9 bra L_TILE_NEXT|add.u32 %r42, %r26, %r21|setp.ge.u32 %p9, %r42, %r2|@%p9 bra L_TILE_NEXT|"
-                   "setp.eq.u32 %p13, %r21, 1|selp.f32 %f4, %f2, %f0, %p13|selp.f32 %f5, %f3, %f1, %p13|mul.lo.u32 %r43, %r42, %r2|"
-                   "add.u32 %r44, %r42, 1|mul.lo.u32 %r44, %r42, %r44|shr.u32 %r44, %r44, 1|sub.u32 %r43, %r43, %r44|sub.u32 %r43, %r43, %r42|"
-                   "sub.u32 %r43, %r43, 1|add.u32 %r43, %r43, %r8|add.u32 %r43, %r43, %r82"))
+        (u/il (cat "setp.ge.u32 %p9, %r21, 2|@%p9 bra L_TILE_NEXT|add.u32 %r42, %r26, %r21|setp.ge.u32 %p9, %r42, %r2|@%p9 bra L_TILE_NEXT|setp.eq.u32 %p13, %r21, 1|selp.f32 %f4, %f2, %f0, %p13|selp.f32 %f5, %f3, %f1, %p13|mul.lo.u32 %r43, %r42, %r2|add.u32 %r44, %r42, 1|mul.lo.u32 %r44, %r42, %r44|shr.u32 %r44, %r44, 1|sub.u32 %r43, %r43, %r44|sub.u32 %r43, %r43, %r42|sub.u32 %r43, %r43, 1|add.u32 %r43, %r43, %r8|add.u32 %r43, %r43, %r82"))
         (emit-tile-store-col o-dt 0 "%f4" "L_ST0")
         (emit-tile-store-col o-dt 1 "%f5" "L_ST1")
         (u/il "L_TILE_NEXT:|add.u32 %r25, %r25, %r40|bra L_TILE_LOOP"))))
@@ -512,10 +478,7 @@
         (ld-elem d-dt "%f0" "%rd1" "%r17")
         (list (ins "add.u32 %r18, %r8, %r13"))
         (st-elem o-dt "%rd3" "%r18" "%f0")
-        (u/il (cat "add.u32 %r13, %r13, 256|bra L_FB_CP|L_FB_PAIRS:|mov.u32 %r25, %r1|L_FB_PLOOP:|setp.ge.u32 %p3, %r25, %r3|@%p3 bra L_DONE|"
-                   "mov.u32 %r26, 0|mov.u32 %r41, %r25|mov.u32 %r42, %r81|L_FB_MAP:|setp.lt.u32 %p4, %r41, %r42|@%p4 bra L_FB_MAP_DONE|"
-                   "sub.u32 %r41, %r41, %r42|add.u32 %r26, %r26, 1|sub.u32 %r42, %r42, 1|bra L_FB_MAP|L_FB_MAP_DONE:|add.u32 %r27, %r26, %r41|"
-                   "add.u32 %r27, %r27, 1|mov.f32 %f0, 0.0|mov.u32 %r28, 0|L_FB_DOT:|setp.ge.u32 %p5, %r28, %r82|@%p5 bra L_FB_STORE|"
+        (u/il (cat "add.u32 %r13, %r13, 256|bra L_FB_CP|L_FB_PAIRS:|mov.u32 %r25, %r1|L_FB_PLOOP:|setp.ge.u32 %p3, %r25, %r3|@%p3 bra L_DONE|mov.u32 %r26, 0|mov.u32 %r41, %r25|mov.u32 %r42, %r81|L_FB_MAP:|setp.lt.u32 %p4, %r41, %r42|@%p4 bra L_FB_MAP_DONE|sub.u32 %r41, %r41, %r42|add.u32 %r26, %r26, 1|sub.u32 %r42, %r42, 1|bra L_FB_MAP|L_FB_MAP_DONE:|add.u32 %r27, %r26, %r41|add.u32 %r27, %r27, 1|mov.f32 %f0, 0.0|mov.u32 %r28, 0|L_FB_DOT:|setp.ge.u32 %p5, %r28, %r82|@%p5 bra L_FB_STORE|"
                    "setp.ne.u32 %p6, %r26, 0|@%p6 bra L_FB_R_SP|add.u32 %r17, %r6, %r28"))
         (ld-elem d-dt "%f1" "%rd1" "%r17")
         (u/il "bra L_FB_C_LD|L_FB_R_SP:|sub.u32 %r19, %r26, 1|mad.lo.u32 %r17, %r19, %r82, %r7|add.u32 %r17, %r17, %r28")
@@ -537,16 +500,11 @@
   (def- emit-tc-di-stage ((d-dt sym) (s-dt sym) (o-dt sym)) -> (list str)
     (cat-lines
       (list
-        (u/il (cat "add.u32 %r50, %r82, 8|shl.b32 %r50, %r50, 1|add.u32 %r51, %r39, 12288|shr.u32 %r11, %r1, 5|"
-                   "and.b32 %r12, %r1, 31|shr.u32 %r14, %r12, 3|mad.lo.u32 %r14, %r11, 4, %r14|and.b32 %r15, %r12, 7|"
-                   "shl.b32 %r15, %r15, 3|L_TC_STG_COL:|setp.ge.u32 %p4, %r15, %r82|@%p4 bra L_TC_STG_DONE|"
-                   "mad.lo.u32 %r16, %r14, %r50, %r39|shl.b32 %r17, %r15, 1|add.u32 %r16, %r16, %r17|setp.ge.u32 %p5, %r14, %r2|"
-                   "@%p5 bra L_TC_STG_ZERO|setp.ne.u32 %p5, %r14, 0|@%p5 bra L_TC_STG_SP|add.u32 %r17, %r6, %r15"))
+        (u/il (cat "add.u32 %r50, %r82, 8|shl.b32 %r50, %r50, 1|add.u32 %r51, %r39, 12288|shr.u32 %r11, %r1, 5|and.b32 %r12, %r1, 31|shr.u32 %r14, %r12, 3|mad.lo.u32 %r14, %r11, 4, %r14|and.b32 %r15, %r12, 7|shl.b32 %r15, %r15, 3|L_TC_STG_COL:|setp.ge.u32 %p4, %r15, %r82|@%p4 bra L_TC_STG_DONE|mad.lo.u32 %r16, %r14, %r50, %r39|shl.b32 %r17, %r15, 1|add.u32 %r16, %r16, %r17|setp.ge.u32 %p5, %r14, %r2|@%p5 bra L_TC_STG_ZERO|setp.ne.u32 %p5, %r14, 0|@%p5 bra L_TC_STG_SP|add.u32 %r17, %r6, %r15"))
         (tc-ld-vec8-packed d-dt o-dt "%rd1" "%r17")
         (u/il "bra L_TC_STG_WR|L_TC_STG_SP:|sub.u32 %r19, %r14, 1|mad.lo.u32 %r17, %r19, %r82, %r7|add.u32 %r17, %r17, %r15")
         (tc-ld-vec8-packed s-dt o-dt "%rd2" "%r17")
-        (u/il (cat "bra L_TC_STG_WR|L_TC_STG_ZERO:|mov.u32 %r20, 0|mov.u32 %r21, 0|mov.u32 %r22, 0|mov.u32 %r23, 0|L_TC_STG_WR:|"
-                   "st.shared.v4.u32 [%r16], {%r20, %r21, %r22, %r23}|add.u32 %r15, %r15, 64|bra L_TC_STG_COL|L_TC_STG_DONE:|bar.sync 0")))))
+        (u/il (cat "bra L_TC_STG_WR|L_TC_STG_ZERO:|mov.u32 %r20, 0|mov.u32 %r21, 0|mov.u32 %r22, 0|mov.u32 %r23, 0|L_TC_STG_WR:|st.shared.v4.u32 [%r16], {%r20, %r21, %r22, %r23}|add.u32 %r15, %r15, 64|bra L_TC_STG_COL|L_TC_STG_DONE:|bar.sync 0")))))
 
   ;; Emits TensorCore mma.sync.m16n8k16 upper-triangular gram + coalesced v4 output path for 16-bit DLRM.
   (def- emit-tc-di-fast ((d-dt sym) (s-dt sym) (o-dt sym)) -> (list str)
@@ -556,33 +514,15 @@
           (pk (if (eq o-dt 'bf16) "cvt.rn.bf16x2.f32 " "cvt.rn.f16x2.f32 ")))
       (cat-lines
         (list
-          (u/il (cat "setp.gt.u32 %p1, %r2, 32|setp.lt.u32 %p2, %r82, 16|or.pred %p1, %p1, %p2|setp.gt.u32 %p2, %r82, 128|or.pred %p1, %p1, %p2|"
-                     "and.b32 %r9, %r82, 15|setp.ne.u32 %p2, %r9, 0|or.pred %p1, %p1, %p2|and.b32 %r9, %r83, 7|setp.ne.u32 %p2, %r9, 0|"
-                     "or.pred %p1, %p1, %p2|setp.gt.u32 %p2, %r83, 6144|or.pred %p1, %p1, %p2"))
+          (u/il (cat "setp.gt.u32 %p1, %r2, 32|setp.lt.u32 %p2, %r82, 16|or.pred %p1, %p1, %p2|setp.gt.u32 %p2, %r82, 128|or.pred %p1, %p1, %p2|and.b32 %r9, %r82, 15|setp.ne.u32 %p2, %r9, 0|or.pred %p1, %p1, %p2|and.b32 %r9, %r83, 7|setp.ne.u32 %p2, %r9, 0|or.pred %p1, %p1, %p2|setp.gt.u32 %p2, %r83, 6144|or.pred %p1, %p1, %p2"))
           (misaligned-or "%p1" (list (cons "%rd1" "15") (cons "%rd2" "15") (cons "%rd3" "15")))
           (list (ins "@%p1 bra L_SIMT_PATH"))
           (emit-tc-di-stage d-dt s-dt o-dt)
-          (u/il (cat "setp.ge.u32 %p5, %r11, 6|@%p5 bra L_TC_MMA_DONE|setp.ge.u32 %p5, %r11, 4|selp.u32 %r26, 16, 0, %p5|sub.u32 %r27, %r11, 2|"
-                     "selp.u32 %r27, %r27, %r11, %p5|shl.b32 %r27, %r27, 3|and.b32 %r14, %r12, 15|add.u32 %r14, %r26, %r14|shr.u32 %r15, %r12, 4|"
-                     "shl.b32 %r15, %r15, 4|mad.lo.u32 %r30, %r14, %r50, %r39|add.u32 %r30, %r30, %r15|and.b32 %r14, %r12, 7|add.u32 %r14, %r27, %r14|"
-                     "shr.u32 %r15, %r12, 3|and.b32 %r15, %r15, 1|shl.b32 %r15, %r15, 4|mad.lo.u32 %r31, %r14, %r50, %r39|add.u32 %r31, %r31, %r15|"
-                     "mov.f32 %f0, 0.0|mov.f32 %f1, 0.0|mov.f32 %f2, 0.0|mov.f32 %f3, 0.0|mov.u32 %r28, 0|L_TC_KLOOP:|setp.ge.u32 %p5, %r28, %r82|"
-                     "@%p5 bra L_TC_ST_C|ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%r52, %r53, %r54, %r55}, [%r30]|"
-                     "ldmatrix.sync.aligned.m8n8.x2.shared.b16 {%r56, %r57}, [%r31]|" mma-op
-                     "{%f0, %f1, %f2, %f3}, {%r52, %r53, %r54, %r55}, {%r56, %r57}, {%f0, %f1, %f2, %f3}|add.u32 %r30, %r30, 32|add.u32 %r31, %r31, 32|"
-                     "add.u32 %r28, %r28, 16|bra L_TC_KLOOP|L_TC_ST_C:|" pk "%r58, %f1, %f0|" pk "%r59, %f3, %f2|shr.u32 %r14, %r12, 2|"
-                     "add.u32 %r14, %r26, %r14|and.b32 %r15, %r12, 3|shl.b32 %r15, %r15, 1|add.u32 %r15, %r27, %r15|shl.b32 %r14, %r14, 6|"
-                     "shl.b32 %r15, %r15, 1|add.u32 %r16, %r51, %r14|add.u32 %r16, %r16, %r15|st.shared.u32 [%r16], %r58|"
-                     "st.shared.u32 [%r16+512], %r59|L_TC_MMA_DONE:|bar.sync 0|add.u32 %r9, %r4, %r1|mov.u16 %h0, 0|L_TC_ZPAD:|"
-                     "setp.ge.u32 %p5, %r9, %r83|@%p5 bra L_TC_PACK|shl.b32 %r16, %r9, 1|add.u32 %r16, %r39, %r16|st.shared.u16 [%r16], %h0|"
-                     "add.u32 %r9, %r9, 256|bra L_TC_ZPAD|L_TC_PACK:|shl.b32 %r52, %r2, 1|sub.u32 %r52, %r52, 1|mov.u32 %r9, %r1|L_TC_PKLOOP:|"
-                     "setp.ge.u32 %p5, %r9, 1024|@%p5 bra L_TC_PKDONE|shr.u32 %r14, %r9, 5|and.b32 %r15, %r9, 31|setp.lt.u32 %p6, %r14, %r15|"
-                     "setp.lt.u32 %p7, %r15, %r2|and.pred %p6, %p6, %p7|@!%p6 bra L_TC_PKNEXT|shl.b32 %r16, %r9, 1|add.u32 %r16, %r51, %r16|"
-                     "ld.shared.u16 %h1, [%r16]|sub.u32 %r17, %r52, %r14|mul.lo.u32 %r17, %r14, %r17|shr.u32 %r17, %r17, 1|add.u32 %r17, %r17, %r15|"
-                     "sub.u32 %r17, %r17, %r14|sub.u32 %r17, %r17, 1|add.u32 %r17, %r17, %r82|shl.b32 %r17, %r17, 1|add.u32 %r17, %r39, %r17|"
-                     "st.shared.u16 [%r17], %h1|L_TC_PKNEXT:|add.u32 %r9, %r9, 256|bra L_TC_PKLOOP|L_TC_PKDONE:|bar.sync 0|shl.b32 %r9, %r1, 3|"
-                     "L_TC_STOUT:|setp.ge.u32 %p5, %r9, %r83|@%p5 bra L_DONE|shl.b32 %r16, %r9, 1|add.u32 %r16, %r39, %r16|"
-                     "ld.shared.v4.u32 {%r20, %r21, %r22, %r23}, [%r16]|add.u32 %r17, %r8, %r9|mul.wide.u32 %rd28, %r17, 2|add.u64 %rd28, %rd28, %rd3|"
+          (u/il (cat "setp.ge.u32 %p5, %r11, 6|@%p5 bra L_TC_MMA_DONE|setp.ge.u32 %p5, %r11, 4|selp.u32 %r26, 16, 0, %p5|sub.u32 %r27, %r11, 2|selp.u32 %r27, %r27, %r11, %p5|shl.b32 %r27, %r27, 3|and.b32 %r14, %r12, 15|add.u32 %r14, %r26, %r14|shr.u32 %r15, %r12, 4|shl.b32 %r15, %r15, 4|mad.lo.u32 %r30, %r14, %r50, %r39|add.u32 %r30, %r30, %r15|and.b32 %r14, %r12, 7|add.u32 %r14, %r27, %r14|shr.u32 %r15, %r12, 3|and.b32 %r15, %r15, 1|shl.b32 %r15, %r15, 4|mad.lo.u32 %r31, %r14, %r50, %r39|add.u32 %r31, %r31, %r15|"
+                     "mov.f32 %f0, 0.0|mov.f32 %f1, 0.0|mov.f32 %f2, 0.0|mov.f32 %f3, 0.0|mov.u32 %r28, 0|L_TC_KLOOP:|setp.ge.u32 %p5, %r28, %r82|@%p5 bra L_TC_ST_C|ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%r52, %r53, %r54, %r55}, [%r30]|ldmatrix.sync.aligned.m8n8.x2.shared.b16 {%r56, %r57}, [%r31]|" mma-op
+                     "{%f0, %f1, %f2, %f3}, {%r52, %r53, %r54, %r55}, {%r56, %r57}, {%f0, %f1, %f2, %f3}|add.u32 %r30, %r30, 32|add.u32 %r31, %r31, 32|add.u32 %r28, %r28, 16|bra L_TC_KLOOP|L_TC_ST_C:|" pk "%r58, %f1, %f0|" pk "%r59, %f3, %f2|shr.u32 %r14, %r12, 2|add.u32 %r14, %r26, %r14|and.b32 %r15, %r12, 3|shl.b32 %r15, %r15, 1|add.u32 %r15, %r27, %r15|shl.b32 %r14, %r14, 6|shl.b32 %r15, %r15, 1|add.u32 %r16, %r51, %r14|add.u32 %r16, %r16, %r15|st.shared.u32 [%r16], %r58|st.shared.u32 [%r16+512], %r59|L_TC_MMA_DONE:|bar.sync 0|add.u32 %r9, %r4, %r1|mov.u16 %h0, 0|L_TC_ZPAD:|setp.ge.u32 %p5, %r9, %r83|@%p5 bra L_TC_PACK|shl.b32 %r16, %r9, 1|add.u32 %r16, %r39, %r16|st.shared.u16 [%r16], %h0|"
+                     "add.u32 %r9, %r9, 256|bra L_TC_ZPAD|L_TC_PACK:|shl.b32 %r52, %r2, 1|sub.u32 %r52, %r52, 1|mov.u32 %r9, %r1|L_TC_PKLOOP:|setp.ge.u32 %p5, %r9, 1024|@%p5 bra L_TC_PKDONE|shr.u32 %r14, %r9, 5|and.b32 %r15, %r9, 31|setp.lt.u32 %p6, %r14, %r15|setp.lt.u32 %p7, %r15, %r2|and.pred %p6, %p6, %p7|@!%p6 bra L_TC_PKNEXT|shl.b32 %r16, %r9, 1|add.u32 %r16, %r51, %r16|ld.shared.u16 %h1, [%r16]|sub.u32 %r17, %r52, %r14|mul.lo.u32 %r17, %r14, %r17|shr.u32 %r17, %r17, 1|add.u32 %r17, %r17, %r15|"
+                     "sub.u32 %r17, %r17, %r14|sub.u32 %r17, %r17, 1|add.u32 %r17, %r17, %r82|shl.b32 %r17, %r17, 1|add.u32 %r17, %r39, %r17|st.shared.u16 [%r17], %h1|L_TC_PKNEXT:|add.u32 %r9, %r9, 256|bra L_TC_PKLOOP|L_TC_PKDONE:|bar.sync 0|shl.b32 %r9, %r1, 3|L_TC_STOUT:|setp.ge.u32 %p5, %r9, %r83|@%p5 bra L_DONE|shl.b32 %r16, %r9, 1|add.u32 %r16, %r39, %r16|ld.shared.v4.u32 {%r20, %r21, %r22, %r23}, [%r16]|add.u32 %r17, %r8, %r9|mul.wide.u32 %rd28, %r17, 2|add.u64 %rd28, %rd28, %rd3|"
                      "st.global.v4.u32 [%rd28], {%r20, %r21, %r22, %r23}|add.u32 %r9, %r9, 2048|bra L_TC_STOUT|L_SIMT_PATH:"))))))
 
   ;; PTX entry lines for dlrm-dot-interact-concat (dense-dt, sparse-dt, out-dt in {f32, bf16, f16}).
@@ -604,14 +544,9 @@
           ;; The guard also enforces T, D <= 4096 and out_stride in [D + T * (T + 1) / 2, 2^31): pairs never cross a
           ;; row and the padding loop cannot wrap.
           (guard (list (list "%rd20" "%r80" "%r82") (list "%rd21" "%r80" "%r81" "%r82") (list "%rd22" "%r80" "%r83"))
-                 (append (u/xchk (cat "setp.gt.u32 %p29, %r80, 2147483647|setp.gt.u32 %p29, %r81, 4096|"
-                                      "setp.gt.u32 %p29, %r82, 4096|setp.gt.u32 %p29, %r83, 2147483647|"
-                                      "mov.u32 %r93, %nctaid.y;setp.ne.u32 %p29, %r93, 1|mov.u32 %r93, %nctaid.x;setp.lt.u32 %p29, %r93, %r80|"
-                                      "add.u32 %r93, %r81, 1;mul.wide.u32 %rd27, %r81, %r93;shr.u64 %rd27, %rd27, 1;cvt.u64.u32 %rd25, %r82;add.u64 %rd27, %rd27, %rd25;cvt.u64.u32 %rd25, %r83;setp.lt.u64 %p29, %rd25, %rd27"))
+                 (append (u/xchk (cat "setp.gt.u32 %p29, %r80, 2147483647|setp.gt.u32 %p29, %r81, 4096|setp.gt.u32 %p29, %r82, 4096|setp.gt.u32 %p29, %r83, 2147483647|mov.u32 %r93, %nctaid.y;setp.ne.u32 %p29, %r93, 1|mov.u32 %r93, %nctaid.x;setp.lt.u32 %p29, %r93, %r80|add.u32 %r93, %r81, 1;mul.wide.u32 %rd27, %r81, %r93;shr.u64 %rd27, %rd27, 1;cvt.u64.u32 %rd25, %r82;add.u64 %rd27, %rd27, %rd25;cvt.u64.u32 %rd25, %r83;setp.lt.u64 %p29, %rd25, %rd27"))
                          (elem-align-checks (list (cons "%rd1" d-dt) (cons "%rd2" s-dt) (cons "%rd3" o-dt)))))
-          (u/il (cat "mov.u32 %r39, dlrm_smem|mov.u32 %r0, %ctaid.x|mov.u32 %r1, %tid.x|setp.ge.u32 %p0, %r0, %r80|"
-                     "@%p0 bra L_DONE|add.u32 %r2, %r81, 1|mul.lo.u32 %r3, %r81, %r2|shr.u32 %r3, %r3, 1|add.u32 %r4, %r82, %r3|"
-                     "add.u32 %r5, %r82, 1|mul.lo.u32 %r6, %r0, %r82|mul.lo.u32 %r7, %r6, %r81|mul.lo.u32 %r8, %r0, %r83"))
+          (u/il (cat "mov.u32 %r39, dlrm_smem|mov.u32 %r0, %ctaid.x|mov.u32 %r1, %tid.x|setp.ge.u32 %p0, %r0, %r80|@%p0 bra L_DONE|add.u32 %r2, %r81, 1|mul.lo.u32 %r3, %r81, %r2|shr.u32 %r3, %r3, 1|add.u32 %r4, %r82, %r3|add.u32 %r5, %r82, 1|mul.lo.u32 %r6, %r0, %r82|mul.lo.u32 %r7, %r6, %r81|mul.lo.u32 %r8, %r0, %r83"))
           (if tc-ok (emit-tc-di-fast d-dt s-dt o-dt) nil)
           (u/il "add.u32 %r9, %r4, %r1|mov.f32 %f31, 0.0|L_PAD_LOOP:|setp.ge.u32 %p1, %r9, %r83|@%p1 bra L_PAD_DONE|add.u32 %r10, %r8, %r9")
           (st-elem o-dt "%rd3" "%r10" "%f31")
