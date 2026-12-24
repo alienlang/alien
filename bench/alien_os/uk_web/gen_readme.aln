@@ -1,7 +1,7 @@
 #!/usr/bin/env alien-run
 ;;; bench/alien_os/uk_web/gen_readme.aln -- Mechanically regenerate bench/alien_os/uk_web/README.md
-;;; from Wave 4 results.json and pinned Wave 3 results.json (git show 106c6a076f:bench/alien_os/uk_web/results.json).
-;;; Usage: build/alien-run --lib-dir lib bench/alien_os/uk_web/gen_readme.aln W4_JSON W3_JSON OUT_README
+;;; from Wave 5B+6 results.json and pinned Wave 3 results.json (git show 106c6a076f:bench/alien_os/uk_web/results.json).
+;;; Usage: build/alien-run --lib-dir lib bench/alien_os/uk_web/gen_readme.aln W5B6_JSON W3_JSON OUT_README
 
 (import str :as s)
 (import sjson :as json)
@@ -89,8 +89,8 @@
   (cond
     ((= cores 1) (list "aw-1v-halt-1c" "aw-1v-halt-1c-nopf" "uk-1v-halt-1c" "alienweb-1" "alienweb-veth-1" "c-1" "c-veth-1"))
     ((= cores 2) (list "aw-2v-halt-2c" "aw-1v-poll-2c" "uk-2v-halt-2c" "alienweb-2" "alienweb-veth-2" "c-2" "c-veth-2"))
-    ((= cores 4) (list "aw-2v-poll-4c" "aw-4v-halt-4c" "aw-1v3q-poll-4c" "aw-3v1h-poll-4c" "uk-2v-poll" "uk-4v-halt" "alienweb-4" "alienweb-veth-4" "c-4" "c-veth-4" "go-4" "node-4"))
-    (t (list "aw-4v-poll-8c" "aw-8v-halt-8c" "aw-2v6q-poll-8c" "aw-6v2h-poll-8c" "aw-7v1h-poll-8c" "uk-4v-poll" "uk-8v-halt-8c" "alienweb-8" "alienweb-veth-8" "c-8" "c-veth-8"))))
+    ((= cores 4) (list "aw-2v-poll-4c" "aw-4v-halt-4c" "aw-1v3q-poll-4c" "aw-3v1h-poll-4c" "aw-3v1q-spsc-4c" "uk-2v-poll" "uk-4v-halt" "alienweb-4" "alienweb-veth-4" "c-4" "c-veth-4" "go-4" "node-4"))
+    (t (list "aw-4v-poll-8c" "aw-8v-halt-8c" "aw-2v6q-poll-8c" "aw-6v2h-poll-8c" "aw-7v1h-poll-8c" "aw-5v3q-spsc-8c" "aw-6v2q-spsc-8c" "uk-4v-poll" "uk-8v-halt-8c" "alienweb-8" "alienweb-veth-8" "c-8" "c-veth-8"))))
 
 ;; Arms of `arms` that compete in rankings: every arm except prefault ablations (`-nopf` suffix), which are listed
 ;; for reference only (never bolded, never the IQR runner-up, never a headline row).
@@ -105,8 +105,8 @@
   (cond
     ((= cores 1) (list "aw-1v-halt-1c"))
     ((= cores 2) (list "aw-2v-halt-2c" "aw-1v-poll-2c"))
-    ((= cores 4) (list "aw-2v-poll-4c" "aw-4v-halt-4c" "aw-1v3q-poll-4c" "aw-3v1h-poll-4c"))
-    (t (list "aw-4v-poll-8c" "aw-8v-halt-8c" "aw-2v6q-poll-8c" "aw-6v2h-poll-8c" "aw-7v1h-poll-8c"))))
+    ((= cores 4) (list "aw-2v-poll-4c" "aw-4v-halt-4c" "aw-1v3q-poll-4c" "aw-3v1h-poll-4c" "aw-3v1q-spsc-4c"))
+    (t (list "aw-4v-poll-8c" "aw-8v-halt-8c" "aw-2v6q-poll-8c" "aw-6v2h-poll-8c" "aw-7v1h-poll-8c" "aw-5v3q-spsc-8c" "aw-6v2q-spsc-8c"))))
 
 ;; All arms of the 4 budgets in budget order.
 (def- all-arms () -> (list str)
@@ -405,7 +405,11 @@
              (f0 (req-pos! sz "alienweb" "sizes_bytes")) " B; Linux `bench_web_c` "
              (f0 (req-pos! sz "c" "sizes_bytes")) " B; Linux `bench_web_go` "
              (f0 (req-pos! sz "go" "sizes_bytes")) " B.")
-        "- **Wave 5B+6 baseline note:** Artifact sizes, peak RSS, and cold-start figures above come from the Wave 4 `results.json` baseline; quiet-host Wave 5B+6 re-measurement is pending (current build: `uk_alienweb.elf` 700,512 B, `uk_vmm` 90,808 B)."
+        (cat "- **Wave 5B+6 measured baseline:** Artifact sizes, throughput, cold-start, warm-wake, and peak RSS figures above are live 5-round Wave 5B+6 measurements (`uk_alienweb.elf` "
+             (f0 (req-pos! sz "uk_alienweb_elf" "sizes_bytes")) " B, `uk_vmm` "
+             (f0 (req-pos! sz "uk_vmm" "sizes_bytes")) " B; host loadavg `"
+             (mstr doc "loadavg_before") "` -> `" (mstr doc "loadavg_after")
+             "`, THP `" (mstr doc "thp_enabled") "`, pinned to CPUs 0-47).")
         (cat "- **Peak RSS (`VmHWM`) and per-vCPU PAL heap:** "
              "`aw-1v-halt-1c` W1 **" (f2 (/ (req-pos! aw1w1 "srv_hwm_kib" "aw-1v-halt-1c/w1") 1024.0)) " MiB** (PAL heap HWM "
              (f0 (req-pos! aw1w1 "uk_heap_hwm_kib" "aw-1v-halt-1c/w1")) " KiB, "
@@ -414,7 +418,13 @@
              (f2 (/ (req-pos! aw1w4 "srv_hwm_kib" "aw-1v-halt-1c/w4") 1024.0)) " MiB** (2-slot old-gen ring: "
              (f0 (req-nonneg! aw1w4 "uk_heap_zeroed_kib" "aw-1v-halt-1c/w4")) " KiB zeroed); `aw-4v-poll-8c` W1 **"
              (f2 (/ (req-pos! aw4w1 "srv_hwm_kib" "aw-4v-poll-8c/w1") 1024.0)) " MiB**, W4 **"
-             (f2 (/ (req-pos! aw4w4 "srv_hwm_kib" "aw-4v-poll-8c/w4") 1024.0)) " MiB**; Wave 2 `uk-1v-halt-1c` "
+             (f2 (/ (req-pos! aw4w4 "srv_hwm_kib" "aw-4v-poll-8c/w4") 1024.0)) " MiB**; SPSC `aw-3v1q-spsc-4c` W4 **"
+             (f2 (/ (req-pos! (req-cell! cells "aw-3v1q-spsc-4c" "w4") "srv_hwm_kib" "aw-3v1q-spsc-4c/w4") 1024.0))
+             " MiB**, `aw-5v3q-spsc-8c` W4 **"
+             (f2 (/ (req-pos! (req-cell! cells "aw-5v3q-spsc-8c" "w4") "srv_hwm_kib" "aw-5v3q-spsc-8c/w4") 1024.0))
+             " MiB**, `aw-6v2q-spsc-8c` W4 **"
+             (f2 (/ (req-pos! (req-cell! cells "aw-6v2q-spsc-8c" "w4") "srv_hwm_kib" "aw-6v2q-spsc-8c/w4") 1024.0))
+             " MiB**; Wave 2 `uk-1v-halt-1c` "
              (f2 (/ (req-pos! uk1 "srv_hwm_kib" "uk-1v-halt-1c/w1") 1024.0)) " MiB; Linux `alienweb-1` "
              (f2 (/ (req-pos! al1 "srv_hwm_kib" "alienweb-1/w1") 1024.0)) " MiB, `alienweb-8` "
              (f2 (/ (req-pos! al8 "srv_hwm_kib" "alienweb-8/w1") 1024.0)) " MiB, `c-1` "
@@ -433,27 +443,27 @@
   (let ((m (if (mapp doc) (get-or doc "arm_cores" nil) nil)))
     (if (mapp m) (len m) 0)))
 
-;; Wave 4 knock-out summary (numbers derived from the Wave 4 results document).
+;; Wave 4-6 knock-out summary (numbers derived from the Wave 5B+6 results document).
 (def- wave4-section ((cells any)) -> str
   (let* ((w1 (req-cell! cells "aw-1v-halt-1c" "w1"))
          (w4 (req-cell! cells "aw-1v-halt-1c" "w4")))
     (string-join
       (list
-        "## Wave 4 knock-outs"
+        "## Wave 4-6 knock-outs"
         ""
-        "- **Batched VirtIO bring-up and fused `aos_*` hooks:** one BCFG vendor-register commit replaces 47 boot MMIO exits, and a keep-alive request takes 4 `aos_*` crossings (`aos_tcp_rx_view` + `aos_tcp_tx_claim` + step-done + flush) instead of 7."
+        "- **Batched VirtIO bring-up, 2-crossing fused `aos_*` hot loop, and 3-span zero-concat TX:** one BCFG vendor-register commit replaces 47 boot MMIO exits; async TAP bring-up and parallel per-vCPU boot prefault overlap VM/vCPU setup; and Wave 5B+6 cuts keep-alive request handling from 4 to 2 fused `aos_*` crossings (`aos_tcp_tx_claim_cur` + `aos_tcp_step_done_any`) with 3-span zero-concat TX (`tx-write3-cur` + `web-h1-conn-step-mv3`)."
         (cat "- **PAL fresh-page zero elision and check-free bulk zeroing:** each per-vCPU heap shard keeps a monotonic fresh high-water page (the end of the highest run ever allocated); every page above it is still virgin, and leftmost-fit always starts a run at or below it (it may skip too-short free holes below it, which hold recycled pages), so only the recycled part of each run is zeroed (virgin guest RAM is host `MAP_ANONYMOUS` memory, prefaulted only with zero-preserving `MADV_POPULATE_WRITE` / `KVM_PRE_FAULT_MEMORY`). `pal_zero_pages` checks the word range once and masks each 64-byte group base, so its 8 `u64` stores carry zero per-store range checks (previously 8 checks per 64 B). A host-linked unit test dirties, frees and re-allocates whole, partial-middle, multi-page and fragmented-hole ranges (a run that skips a too-short hole and straddles the high-water page) and proves recycled pages come back zeroed while virgin pages are left untouched. `aw-1v-halt-1c` zeroes "
              (f0 (req-nonneg! w1 "uk_heap_zeroed_kib" "aw-1v-halt-1c/w1")) " KiB (W1) and "
              (f0 (req-nonneg! w4 "uk_heap_zeroed_kib" "aw-1v-halt-1c/w4")) " KiB (W4) of recycled pages over a full run.")
         (cat "- **512 KiB guest GC nursery (sweep of 256 KiB..8 MiB):** the nursery stays L2-resident inside the guest, cutting W4 server CPU per page and peak RSS (`aw-1v-halt-1c` W1 "
              (f2 (/ (req-pos! w1 "srv_hwm_kib" "aw-1v-halt-1c/w1") 1024.0)) " MiB, W4 "
              (f2 (/ (req-pos! w4 "srv_hwm_kib" "aw-1v-halt-1c/w4") 1024.0)) " MiB). Linux `bench_web_alien` keeps its default nursery.")
-        "- **Short-text HTML escaping fast path (shared `lib/web/html_escape.aln`):** `strbuf-push-html-text!` sends texts under 32 B (table cells) straight to the inline clean-run scanner instead of paying a SIMD special-byte search first (byte-identical output, so every checksum is unchanged)."
+        "- **8-byte `u64` SWAR HTML escaping (`html-special-mask64`) and packed integer formatting (shared `lib/web/html_escape.aln`):** Wave 5B+6 upgrades shared HTML escaping with an exact 8-byte `u64` SWAR special-byte mask and multiply-shift packed `i64` digit formatting (`strbuf-push-i64-fast!`) with byte-identical output, so every W4 checksum is unchanged while speeding up both AlienOS and Linux `alienweb`."
         "- **Zero-copy TX lifetime and RX-repost kicks:** each connection counts its in-flight zero-copy TX frames (O(1) per completion, no descriptor scans); every TX-ring writer is back-pressured while such a frame is in flight, even after an early ACK, and a closed connection slot stays quarantined until its last frame completes. Every RX repost kicks the device unless it muted notifications, so a burst that drains the RX ring (for example a UDP flood) can no longer starve it; live KVM regression tests cover both."
-        "- **Asymmetric vCPU:vhost poll layouts:** `aw-3v1h-poll-4c` (3 polling vCPUs + 1 vhost core driving 3 TAP queues), `aw-6v2h-poll-8c` (6 + 2, 3 queues per vhost core) and `aw-7v1h-poll-8c` (7 + 1) run with zero HLT exits; vhost workers sharing a core run without busy-polling, which would only starve each other.")
+        "- **Asymmetric poll and Wave 6 guest-RAM SPSC render-worker topologies:** `aw-3v1h-poll-4c`, `aw-6v2h-poll-8c`, and `aw-7v1h-poll-8c` share vhost cores, while Wave 6 adds lock-free guest-RAM SPSC render-worker pools (`aw-3v1q-spsc-4c`, `aw-5v3q-spsc-8c`, `aw-6v2q-spsc-8c`) where dedicated helper vCPUs own zero TAP queues and render W4 HTML pages into 32 KiB guest-RAM slabs for the I/O vCPUs.")
       "\n")))
 
-;; Generate the full README.md content from the Wave 4 and pinned Wave 3 JSON documents.
+;; Generate the full README.md content from the Wave 5B+6 and pinned Wave 3 JSON documents.
 (def- render-readme ((w3-doc any) (w2-doc any)) -> str !fs-ro
   (let* ((w3 (if (mapp w3-doc) (get-or w3-doc "cells" nil) nil))
          (w2 (if (mapp w2-doc) (get-or w2-doc "cells" nil) nil))
@@ -463,13 +473,13 @@
          (u-ex (req-pos! cal "user_mmio_exit_ns" "calibration"))
          (h-sy (req-pos! cal "host_syscall_ns" "calibration"))
          (tsc-k (req-pos! cal "tsc_khz" "calibration")))
-    (if (not (mapp w3)) (error "gen_readme: missing required top-level Wave 4 cells map"))
+    (if (not (mapp w3)) (error "gen_readme: missing required top-level Wave 5B+6 cells map"))
     (validate-w3-doc! w3-doc w3)
     (string-join
       (list
         "# AlienWeb on AlienOS vs Linux (`/dev/kvm` + vhost-net)"
         ""
-        "Since Wave 3 the KVM web unikernel runs **AlienOS below AlienWeb** (`aw-*`) instead of Wave 2's hand-written Typed Alien-S HTTP server (`uk-*`, kept as a ceiling reference): real, ordinary GC-managed Alien code (`lib/web/h1.aln` + shared `bench/web/bench_web_handlers.aln`) compiled with the general-purpose hosted `x86-64-alienos` target (`--lib --strict-types -O2 --verify-ir`), statically linked by the pure-Alien ELF64 linker (`uk_elf_link.aln`) onto the freestanding Typed Alien-S Ring-0 AlienOS kernel (`uk_os.o`: 13-function AlienOS PAL, VirtIO-Net, and AlienNet TCP/IP). Zero C and zero hand-written assembly run in the guest. Wave 4 (below) cuts AlienOS boot exits, `aos_*` crossings, page zeroing, GC nursery footprint and short-text escaping cost, and adds asymmetric vCPU:vhost layouts; every headline row is compared with the best pinned Wave 3 (`106c6a076f`) arm of the same budget. Raw per-round data: [`results.json`](results.json). Design specification: [`docs/designs/os/alien-os-target.md`](../../../docs/designs/os/alien-os-target.md)."
+        "Since Wave 3 the KVM web unikernel runs **AlienOS below AlienWeb** (`aw-*`) instead of Wave 2's hand-written Typed Alien-S HTTP server (`uk-*`, kept as a ceiling reference): real, ordinary GC-managed Alien code (`lib/web/h1.aln` + shared `bench/web/bench_web_handlers.aln`) compiled with the general-purpose hosted `x86-64-alienos` target (`--lib --strict-types -O2 --verify-ir`), statically linked by the pure-Alien ELF64 linker (`uk_elf_link.aln`) onto the freestanding Typed Alien-S Ring-0 AlienOS kernel (`uk_os.o`: 13-function AlienOS PAL, VirtIO-Net, and AlienNet TCP/IP). Zero C and zero hand-written assembly run in the guest. Wave 5B+6 (below) builds on Wave 4 with 2-crossing fused `aos_*` keep-alive dispatch, 3-span zero-concat TX, 8-byte `u64` SWAR HTML escaping, parallel per-vCPU prefault + async TAP bring-up, fail-closed multi-vCPU TSC interval-skew checks, and pure-Alien guest-RAM SPSC render workers (`aw-3v1q-spsc-4c`, `aw-5v3q-spsc-8c`, `aw-6v2q-spsc-8c`); every headline row is compared with the best pinned Wave 3 (`106c6a076f`) arm of the same budget. Raw per-round data: [`results.json`](results.json). Design specification: [`docs/designs/os/alien-os-target.md`](../../../docs/designs/os/alien-os-target.md)."
         ""
         "## Headline comparison (equal reserved host cores)"
         ""
@@ -536,12 +546,18 @@
                (c-aw1-w8 (req-cell! w3 "aw-1v-halt-1c" "w8"))
                (c-al1-w8 (req-cell! w3 "alienweb-1" "w8"))
                (c-c1-w8 (req-cell! w3 "c-1" "w8"))
-               (c-aw4-w1 (req-cell! w3 "aw-1v3q-poll-4c" "w1"))
+               (ba4-w1 (best-of w3 (aw-arms 4) "w1" t "" -1.0))
+               (ba4-w8 (best-of w3 (aw-arms 4) "w8" t "" -1.0))
+               (ba8-w1 (best-of w3 (aw-arms 8) "w1" t "" -1.0))
+               (ba8-w8 (best-of w3 (aw-arms 8) "w8" t "" -1.0))
+               (c-aw4-w1 (req-cell! w3 ba4-w1 "w1"))
                (c-uk4-w1 (req-cell! w3 "uk-2v-poll" "w1"))
-               (c-aw4-w8 (req-cell! w3 "aw-1v3q-poll-4c" "w8"))
+               (c-aw4-w8 (req-cell! w3 ba4-w8 "w8"))
                (c-uk4-w8 (req-cell! w3 "uk-2v-poll" "w8"))
-               (c-aw8-w1 (req-cell! w3 "aw-2v6q-poll-8c" "w1"))
+               (c-aw8-w1 (req-cell! w3 ba8-w1 "w1"))
                (c-uk8-w1 (req-cell! w3 "uk-4v-poll" "w1"))
+               (c-aw8-w8 (req-cell! w3 ba8-w8 "w8"))
+               (c-uk8-w8 (req-cell! w3 "uk-4v-poll" "w8"))
                (c-al8-w1 (req-cell! w3 "alienweb-8" "w1"))
                (c-npf-w1 (req-cell! w3 "aw-1v-halt-1c-nopf" "w1"))
                (aw1-w1 (req-pos! c-aw1-w1 "rps" "aw-1v-halt-1c/w1"))
@@ -551,13 +567,15 @@
                (aw1-w8 (req-pos! c-aw1-w8 "rps" "aw-1v-halt-1c/w8"))
                (al1-w8 (req-pos! c-al1-w8 "rps" "alienweb-1/w8"))
                (c1-w8 (req-pos! c-c1-w8 "rps" "c-1/w8"))
-               (aw4-w1 (req-pos! c-aw4-w1 "rps" "aw-1v3q-poll-4c/w1"))
+               (aw4-w1 (req-pos! c-aw4-w1 "rps" (cat ba4-w1 "/w1")))
                (uk4-w1 (req-pos! c-uk4-w1 "rps" "uk-2v-poll/w1"))
-               (aw4-w8 (req-pos! c-aw4-w8 "rps" "aw-1v3q-poll-4c/w8"))
+               (aw4-w8 (req-pos! c-aw4-w8 "rps" (cat ba4-w8 "/w8")))
                (uk4-w8 (req-pos! c-uk4-w8 "rps" "uk-2v-poll/w8"))
-               (aw8-w1 (req-pos! c-aw8-w1 "rps" "aw-2v6q-poll-8c/w1"))
+               (aw8-w1 (req-pos! c-aw8-w1 "rps" (cat ba8-w1 "/w1")))
                (uk8-w1 (req-pos! c-uk8-w1 "rps" "uk-4v-poll/w1"))
-               (aw8-cpu (req-pos! c-aw8-w1 "srv_cpu_us_per_req" "aw-2v6q-poll-8c/w1"))
+               (aw8-w8 (req-pos! c-aw8-w8 "rps" (cat ba8-w8 "/w8")))
+               (uk8-w8 (req-pos! c-uk8-w8 "rps" "uk-4v-poll/w8"))
+               (aw8-cpu (req-pos! c-aw8-w1 "srv_cpu_us_per_req" (cat ba8-w1 "/w1")))
                (al8-cpu (req-pos! c-al8-w1 "srv_cpu_us_per_req" "alienweb-8/w1"))
                (aw1-f2 (req-pos! c-aw1-w1 "first200_ms" "aw-1v-halt-1c/w1"))
                (npf-f2 (req-pos! c-npf-w1 "first200_ms" "aw-1v-halt-1c-nopf/w1"))
@@ -571,13 +589,14 @@
                (f2 (/ aw1-w1 av1-w1)) "x vs `alienweb-veth-1`, "
                (f2 (/ aw1-w1 c1-w1)) "x vs `c-1`) on W1 and "
                (f2 (/ aw1-w8 al1-w8)) "x vs `alienweb-1` ("
-               (f2 (/ aw1-w8 c1-w8)) "x vs `c-1`) on W8a. At 4 cores, multi-queue-per-vCPU `aw-1v3q-poll-4c` achieves "
-               (f2 (/ aw4-w1 uk4-w1)) "x (W1) and "
+               (f2 (/ aw1-w8 c1-w8)) "x vs `c-1`) on W8a. At 4 cores, `" ba4-w1 "` achieves "
+               (f2 (/ aw4-w1 uk4-w1)) "x (W1) and `" ba4-w8 "` achieves "
                (f2 (/ aw4-w8 uk4-w8))
-               "x (W8a) of same-run Wave 2 hand-written Typed Alien-S `uk-2v-poll`. At 8 cores, `aw-2v6q-poll-8c` reaches "
-               (f2 (/ aw8-w1 uk8-w1)) "x of Wave 2 `uk-4v-poll` with measured server CPU of "
+               "x (W8a) of same-run Wave 2 hand-written Typed Alien-S `uk-2v-poll`. At 8 cores, `" ba8-w1 "` reaches "
+               (f2 (/ aw8-w1 uk8-w1)) "x of Wave 2 `uk-4v-poll` on W1 (server CPU "
                (f1 aw8-cpu) " us/req vs " (f1 al8-cpu)
-               " us/req on Linux `alienweb-8` (standalone nested-KVM in-kernel MMIO exit latency measures " (f1 ex-ratio)
+               " us/req on Linux `alienweb-8`), and `" ba8-w8 "` reaches "
+               (f2 (/ aw8-w8 uk8-w8)) "x of `uk-4v-poll` on W8a (standalone nested-KVM in-kernel MMIO exit latency measures " (f1 ex-ratio)
                "x host `getppid` latency; see `results.json` for per-round counters and vhost/loadgen overhead). On cold start, `--prefault 1` "
                pf-dir " strict 1-core W1 `first200_ms` by "
                (f2 (/ npf-f2 aw1-f2)) "x (" (f2 npf-f2) " ms -> " (f2 aw1-f2) " ms, "
@@ -598,11 +617,11 @@
   (let ((r (json/decode (read-file path))))
     (if (eq (car r) 'ok) (cdr r) (error (cat "bad json " path ": " (str (cdr r)))))))
 
-;; Entry: gen_readme.aln W4_JSON W3_JSON OUT_README
+;; Entry: gen_readme.aln W5B6_JSON W3_JSON OUT_README
 (def xa-cli-main () -> i64 (!fs-ro !fs !io)
   (let ((args (cdr (sys-argv))))
     (if (not (= (length args) 3))
-      (progn (print-err "usage: gen_readme.aln W4_JSON W3_JSON OUT_README") 2)
+      (progn (print-err "usage: gen_readme.aln W5B6_JSON W3_JSON OUT_README") 2)
       (let* ((w3 (load-json! (nth 0 args)))
              (w2 (load-json! (nth 1 args)))
              (md (render-readme w3 w2)))
