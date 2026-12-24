@@ -11,6 +11,7 @@
   (import base64 :as b64)
   (import acr_net :as net)
   (import acr_http :as http)
+  (import acr_http_parse :as hp)
   (import embed_ffi :as ffi)
 
   (extern-c c-kill "kill" ((pid i32) (sig i32)) -> i32)
@@ -54,15 +55,24 @@
            (rc (fxand (fxshr st 8) 255)))
       (cons rc (read-file out-path))))
 
+  ;; kill(pid, 0) also succeeds for zombies under a non-reaping PID 1. The comm field can
+  ;; contain spaces and parentheses, so find its last closing delimiter before the state.
+  (def- server-exited? ((spid i64)) -> bool (!ffi !fs-ro !try)
+    (or (not (fx= (c-kill spid 0) 0))
+        (let ((r (xa-try (lambda () (read-file (cat "/proc/" (str spid) "/stat"))))))
+          (and (eq (at r 0) 'ok)
+               (let* ((stat (at r 1)) (end (s/last-index-of stat ") ")))
+                 (and (fx>= end 0) (fx< (fx+ end 2) (len stat)) (fx= (byte stat (fx+ end 2)) 90)))))))
+
   ;; Wait up to `tries * 25ms` until process `spid` is no longer alive.
-  (def- wait-pid-gone ((spid i64) (tries i64)) -> bool (!ffi !actors)
+  (def- wait-pid-gone ((spid i64) (tries i64)) -> bool (!ffi !actors !fs-ro !try)
     (cond
-      ((not (fx= (c-kill spid 0) 0)) t)
+      ((server-exited? spid) t)
       ((fx<= tries 0) nil)
       (t (progn (sleep-ms 25) (wait-pid-gone spid (fx- tries 1))))))
 
   ;; Stop background server process cleanly (SIGTERM, then SIGKILL fallback if still alive).
-  (def- stop-server ((spid i64)) -> i64 (!ffi !actors)
+  (def- stop-server ((spid i64)) -> i64 (!ffi !actors !fs-ro !try)
     (if (fx> spid 0)
       (progn
         (c-kill spid 15)
@@ -71,33 +81,68 @@
           (progn (c-kill spid 9) (wait-pid-gone spid 20) 0)))
       0))
 
-  ;; Poll GET /health and GET /metrics until HTTP 200 matches our server's unique tag, aborting early if `spid` died.
-  (def- wait-health ((spid i64) (port i64) (tag-sub str) (tries i64)) -> bool (!io !actors !ffi)
+  ;; Use the same monotonic clock for readiness and actor deadlines.
+  (def- monotonic-ms () -> i64 !io (fx/ (sys-time-ns) 1000000))
+
+  ;; These two endpoints send fixed-length JSON. Never match an identity tag in the headers.
+  (def- probe-body ((wire str)) -> (? str)
+    (let ((line (s/index-of wire "\r\n")) (end (s/index-of wire "\r\n\r\n")))
+      (if (or (fx<= line 0) (fx<= end line) (not (fx= (at (hp/parse-status-line (sub wire 0 line)) 2) 200))) nil
+        (when-some (hdrs (hp/http-parse-headers wire (fx+ line 2) end))
+          (let ((size (get hdrs "content-length")) (start (fx+ end 4)))
+            (if (and (stringp size) (not (has hdrs "transfer-encoding"))
+                     (fx= (hp/http-parse-nonneg-int size) (fx- (len wire) start)))
+              (sub wire start (len wire)) nil))))))
+
+  ;; Read a bounded Connection: close response. A 50 ms slice may expire between drip bytes;
+  ;; neither a slice timeout nor a successful read starts a new deadline.
+  (def- read-probe ((sock i64) (deadline i64) (left i64) (sb !strbuf)) -> (? str) !io
+    (let* ((now (monotonic-ms)) (rem (fx- deadline now)) (wait (if (fx< rem 50) rem 50)))
+      (if (or (fx<= rem 0) (fx<= left 0)) nil
+        (let ((chunk (net/acr-tcp-read-opt sock (if (fx< left 4096) left 4096) wait)))
+          (cond
+            ((null chunk) (if (fx= (monotonic-ms) now) nil (read-probe sock deadline left sb)))
+            ((fx= (len chunk) 0) (probe-body (strbuf-to-str sb)))
+            (t (read-probe sock deadline (fx- left (len chunk)) (strbuf-push-str! sb chunk))))))))
+
+  ;; The requesting actor owns the socket. The write-all primitive and every read share one budget.
+  (def- probe ((port i64) (path str) (deadline i64)) -> (? str) (!io !try)
+    (let ((left (fx- deadline (monotonic-ms))))
+      (if (fx<= left 0) nil
+        (when-some (sock (net/acr-tcp-connect-opt "127.0.0.1" port left))
+          (let ((r (xa-try (lambda ()
+                             (let ((req (cat "GET " path " HTTP/1.1\r\nHost: 127.0.0.1:" (str port) "\r\nConnection: close\r\n\r\n"))
+                                   (rem (fx- deadline (monotonic-ms))))
+                               (if (or (fx<= rem 0) (null (net/acr-tcp-write-opt sock req rem))) nil
+                                 (read-probe sock deadline 16384 (strbuf-new 512))))))))
+            (net/acr-tcp-close sock)
+            (if (eq (at r 0) 'ok) (at r 1) nil))))))
+
+  ;; Both endpoints must be ready and the metrics tag must identify this child, not a port squatter.
+  (def- wait-health ((spid i64) (port i64) (tag-sub str) (deadline i64)) -> sym (!io !actors !ffi !fs-ro !try)
     (cond
-      ((fx<= tries 0) nil)
-      ((not (fx= (c-kill spid 0) 0)) nil)
+      ((fx>= (monotonic-ms) deadline) 'health-timeout)
+      ((server-exited? spid) 'server-exited)
       (t
-       (let ((hresp (http/acr-http-get "127.0.0.1" port "/health")))
-         (if (and (not (null hresp)) (fx= (get hresp ':status) 200))
-           (let ((mresp (http/acr-http-get "127.0.0.1" port "/metrics")))
-             (if (and (not (null mresp))
-                      (fx= (get mresp ':status) 200)
-                      (str-has? (get mresp ':body) tag-sub))
-               t
-               (progn (sleep-ms 40) (wait-health spid port tag-sub (fx- tries 1)))))
-           (progn (sleep-ms 40) (wait-health spid port tag-sub (fx- tries 1))))))))
+       (let* ((h (probe port "/health" deadline))
+              (m (if h (probe port "/metrics" deadline) nil))
+              (left (fx- deadline (monotonic-ms))))
+         (cond
+           ((fx<= left 0) 'health-timeout)
+           ((and m (str-has? m tag-sub)) 'ready)
+           (t (sleep-ms (if (fx< left 40) left 40)) (wait-health spid port tag-sub deadline)))))))
 
   ;; Send one POST /v1/embeddings request and return (status . body).
   (def- post-emb ((port i64) (body str)) -> (pair i64 str) !io
     (let* ((hdrs (map "content-type" "application/json"))
            (resp (http/acr-http-post "127.0.0.1" port "/v1/embeddings" hdrs body)))
       (if (null resp)
-        (cons -1 "")
+        (error (cat "POST /v1/embeddings failed or timed out on port " (str port)))
         (cons (get resp ':status) (get resp ':body)))))
 
   ;; Start alien-embed-serve-host in background on a freshly probed free port, returning (pid . port).
   ;; Stops the spawned process before raising if readiness or identity verification fails.
-  (def- start-server ((tdir str) (extra-env str)) -> (pair i64 i64) (!io !fs-ro !actors !ffi)
+  (def- start-server ((tdir str) (extra-env str)) -> (pair i64 i64) (!io !fs-ro !actors !ffi !try)
     (let* ((port (pick-free-port))
            (tag (fx+ 1000000 (fxand (sys-time-ns) 1073741823)))
            (tag-sub (cat "\"hbm_bytes\":" (str tag) ","))
@@ -114,12 +159,13 @@
            (pid-s (s/trim (read-file pidfile)))
            (pid (s/parse-int-strict pid-s)))
       (check (and (not (null pid)) (fx> pid 0)) (cat "invalid server pid: " pid-s))
-      (if (wait-health pid port tag-sub 100)
-        (cons pid port)
-        (let ((log-txt (read-file logfile)))
-          (stop-server pid)
-          (error (cat "E2E FAIL: server did not become ready with tag " (str tag)
-                      " on port " (str port) ": " log-txt))))))
+      (let ((r (xa-try (lambda () (wait-health pid port tag-sub (fx+ (monotonic-ms) 5000))))))
+        (if (and (eq (at r 0) 'ok) (eq (at r 1) 'ready))
+          (cons pid port)
+          (progn
+            (stop-server pid)
+            (error (cat "E2E FAIL: " (str (at r 1)) " pid=" pid-s " port=" (str port)
+                        " tag=" (str tag) " log=" (read-file logfile))))))))
 
   ;; Run sequential request assertions on a single server instance.
   (def- run-seq-reqs ((port i64) (n i64) (body str) (want-st i64) (want-sub1 str)
@@ -151,12 +197,163 @@
         (progn (print (cat "[PASS] embed_serve " label)) 0)
         (error (str (at res 1))))))
 
-  ;; Collect 3 tagged actor replies (tag -> (status . body)) into a map.
-  (def- collect-3 ((rem i64) (acc (map str (pair i64 str)))) -> (map str (pair i64 str)) !actors
-    (if (fx<= rem 0)
-      acc
+  ;; Send exactly one tagged result, including on transport failure or an exception in the poster.
+  (def- spawn-post ((port i64) (tag str) (body str)) -> pid (!io !actors !try)
+    (let ((me (self)))
+      (spawn (lambda ()
+               (let* ((r (xa-try (lambda () (post-emb port body))))
+                      (p (if (eq (at r 0) 'ok) (at r 1) (cons -1 (str (at r 1))))))
+                 (send me (list tag (car p) (cdr p))))) nil)))
+
+  ;; One deadline covers all posters, even if a worker dies without sending anything.
+  (def- collect-posts ((label str) (n i64) (deadline i64) (acc (map str (pair i64 str))))
+    -> (map str (pair i64 str)) (!io !actors)
+    (let ((left (fx- deadline (monotonic-ms))))
+      (if (fx= (map-len acc) n) acc
+        (recv-match
+          ((list tag st body) :when (stringp tag)
+           (check (fx> st 0) (cat label " poster " tag ": " body))
+           (collect-posts label n deadline (put acc tag (cons st body))))
+          ((:after (if (fx> left 0) left 0))
+           (error (cat "E2E FAIL: " label " poster timeout: received " (str (map-keys acc)) " of " (str n))))))))
+
+  ;; Force four distinct batches. The stub rejects batch four unless acquire actually hit -6 first.
+  (def- check-backpressure ((port i64) (body str)) -> i64 (!io !actors !try)
+    (let ((deadline (fx+ (monotonic-ms) 5000)))
+      (spawn-post port "a" body)
+      (spawn-post port "b" body)
+      (spawn-post port "c" body)
+      (spawn-post port "d" body)
+      (let ((m (collect-posts "NOT_READY" 4 deadline (map))))
+        (check (and (fx= (car (get m "a")) 200) (fx= (car (get m "b")) 200)
+                    (fx= (car (get m "c")) 200) (fx= (car (get m "d")) 200))
+               "expected four successful batches after NOT_READY and slot-freed"))))
+
+  ;; With no possible completion left, acquire must fail immediately rather than await a false free.
+  (def- check-stranded ((port i64) (body str) (code i64)) -> i64 (!io !actors !try)
+    (run-seq-reqs port 3 body 500 (cat "\"code\":" (str code) "}") "" "stranded lease")
+    (let ((deadline (fx+ (monotonic-ms) 1000)))
+      (spawn-post port "fourth" body)
+      (let ((p (get (collect-posts "stranded" 1 deadline (map)) "fourth")))
+        (check (and (fx= (car p) 500) (str-has? (cdr p) "\"code\":-6}"))
+               (cat "expected immediate NO_FREE_SLOT, got " (str p))))))
+
+  ;; Three separate submissions time out. Optionally keep them stalled through a fourth caller's
+  ;; entire acquire budget: the fifth request cannot clear the stall if the submitter is wedged.
+  (def- check-timeout-recovery ((port i64) (body str) (waiter bool)) -> i64 (!io !actors !try)
+    (let ((deadline (fx+ (monotonic-ms) 3000)))
+      (spawn-post port "a" body)
+      (spawn-post port "b" body)
+      (spawn-post port "c" body)
+      (let ((m (collect-posts "stalled" 3 deadline (map))))
+        (check (and (fx= (car (get m "a")) 504) (fx= (car (get m "b")) 504) (fx= (car (get m "c")) 504))
+               (cat "expected three inference timeouts: " (str m))))
+      (if waiter (run-seq-reqs port 1 body 504 "inference timeout" "" "waiting for capacity") 0)
+      (run-seq-reqs port 5 body 200 "\"embedding\":[1" "" "after stall")))
+
+  ;; A query fault returns immediately; its long NOT_READY tail must not block another slot.
+  (def- check-independent-replies ((port i64) (body str)) -> i64 !io
+    (run-seq-reqs port 1 body 500 "\"code\":-4}" "" "pre-completion fault")
+    (run-seq-reqs port 5 body 200 "\"embedding\":[1" "" "healthy during retirement"))
+
+  ;; Force one sequence per lease, and tear down the child even if an assertion throws.
+  (def- test-slot-pressure ((tdir str) (scenario sym) (faults str) (label str)) -> i64 (!io !fs-ro !actors !ffi !try)
+    (let* ((stranded (or (eq scenario 'stranded) (eq scenario 'invalid)))
+           (timeout (if (or (eq scenario 'pressure) stranded) "" "AE_REQ_TIMEOUT_MS=80 "))
+           (sp (start-server tdir (cat "AE_BATCH_SEQS=1 " timeout "AE_STUB_QUERY_ERR=" faults)))
+           (port (cdr sp))
+           (body "{\"input\":[\"hi\"]}")
+           (r (xa-try (lambda ()
+                        (cond
+                          ((eq scenario 'pressure) (check-backpressure port body))
+                          (stranded (check-stranded port body (if (eq scenario 'invalid) -7 -8)))
+                          ((eq scenario 'independent) (check-independent-replies port body))
+                          (t (check-timeout-recovery port body (eq scenario 'waiter))))))))
+      (stop-server (car sp))
+      (if (eq (at r 0) 'err) (error (cat label ": " (str (at r 1))))
+        (progn (print (cat "[PASS] " label)) 0))))
+
+  ;; Keep one incomplete HTTP header advancing every 100 ms for up to 1.5 seconds.
+  (def- drip-header ((fd i64) (i i64)) -> i64 (!io !actors)
+    (let ((header "HTTP/1.1 200 OK"))
+      (if (or (fx>= i (len header)) (null (net/acr-tcp-write-opt fd (sub header i (fx+ i 1)) 100)))
+        ;; Keep the accepted FD alive for the snapshot even if the client already closed.
+        (recv-match (k :when (eq k 'stop-drip) i) ((:after 1000) i))
+        (recv-match
+          (k :when (eq k 'stop-drip) (fx+ i 1))
+          ((:after 100) (drip-header fd (fx+ i 1)))))))
+
+  ;; Confirm real byte progress as well as the wall-clock bound; an unaccepted connection is not a drip.
+  (def- test-slow-health () -> i64 (!io !actors !ffi !fs-ro !try)
+    (let* ((fp (net/acr-tcp-listen 0))
+           ;; The accepted peer replaces the listener, so only a leaked client can raise this count.
+           (baseline (len (sys-readdir "/proc/self/fd")))
+           (me (self))
+           (server (spawn (lambda ()
+                            (let ((fd (net/acr-tcp-accept-opt (car fp) 1000)))
+                              (net/acr-tcp-close (car fp))
+                              (if (null fd) (send me (list 'dripped 0))
+                                (let ((n (drip-header fd 0)))
+                                  (net/acr-tcp-close fd)
+                                  (send me (list 'dripped n)))))) nil))
+           (start (monotonic-ms))
+           (rc (wait-health (c-getpid) (cdr fp) "missing" (fx+ start 300)))
+           (elapsed (fx- (monotonic-ms) start))
+           (during (len (sys-readdir "/proc/self/fd"))))
+      (send server 'stop-drip)
       (recv-match
-        ((list tag st body) (collect-3 (fx- rem 1) (put acc tag (cons st body)))))))
+        ((list k n) :when (eq k 'dripped) (check (fx>= n 3) "slow responder did not send three bytes"))
+        ((:after 1500) (error "E2E FAIL: slow responder did not stop")))
+      (check (and (fx> baseline 0) (fx= during baseline))
+             (cat "slow health FD count before peer stop: " (str baseline) " -> " (str during)))
+      (check (and (eq rc 'health-timeout) (fx>= elapsed 250) (fx< elapsed 800))
+             (cat "slow health deadline: " (str rc) " after " (str elapsed) " ms"))
+      (print (cat "[PASS] slow health: " (str elapsed) " ms, FDs before peer stop: " (str baseline) " -> " (str during)))
+      0))
+
+  ;; Start the actor scheduler before opening sockets so reactor ownership follows CPU affinity.
+  (def- test-deadlines ((tdir str)) -> i64 (!io !fs-ro !actors !ffi !try)
+    (spawn-post 0 "bad" "{}")
+    (let* ((failed (xa-try (lambda () (collect-posts "negative" 3 (fx+ (monotonic-ms) 2000) (map)))))
+           (lost (xa-try (lambda () (collect-posts "negative" 3 (fx+ (monotonic-ms) 10) (map))))))
+      (check (and (eq (at failed 0) 'err) (str-has? (str (at failed 1)) "poster bad")) "missing poster error")
+      (check (and (eq (at lost 0) 'err) (str-has? (str (at lost 1)) "poster timeout")) "missing reply deadline"))
+    ;; A listening socket with no responder stalls a GET.
+    (let* ((fp (net/acr-tcp-listen 0))
+           (start (monotonic-ms))
+           (rc (wait-health (c-getpid) (cdr fp) "missing" (fx+ start 100)))
+           (elapsed (fx- (monotonic-ms) start)))
+      (net/acr-tcp-close (car fp))
+      (check (and (eq rc 'health-timeout) (fx< elapsed 500)) (cat "stalled health deadline: " (str elapsed) " ms"))
+      (test-slow-health)
+      (let ((exit (xa-try (lambda () (start-server tdir "AE_STUB_CREATE_ERR=-7")))))
+        (if (eq (at exit 0) 'ok)
+          (progn (stop-server (car (at exit 1))) (error "E2E FAIL: unexpected startup despite create error")) 0)
+        (check (and (eq (at exit 0) 'err) (str-has? (str (at exit 1)) "server-exited")
+                    (str-has? (str (at exit 1)) "CREATE_ERR: -7"))
+               (cat "missing server exit diagnostic: " (str exit))))
+      (print "[PASS] stalled health, early server exit, failing poster and missing reply deadlines")
+      0))
+
+  ;; The first caller expires during NOT_READY. Row two proves the survivor was neither split nor renumbered.
+  (def- test-staggered-deadlines ((tdir str)) -> i64 (!io !fs-ro !actors !ffi !try)
+    (let* ((sp (start-server tdir (cat "AE_BATCH_SEQS=2 AE_COALESCE_MS=450 AE_REQ_TIMEOUT_MS=500 "
+                                      "AE_STUB_QUERY_ERR=0,0,0,0,200,5")))
+           (port (cdr sp))
+           (r (xa-try (lambda ()
+                        (spawn-post port "r1" "{\"input\":[\"a\"]}")
+                        (sleep-ms 350)
+                        (spawn-post port "r2" "{\"input\":[\"b\"]}")
+                        (let* ((m (collect-posts "staggered" 2 (fx+ (monotonic-ms) 3000) (map)))
+                               (p1 (get m "r1")) (p2 (get m "r2")))
+                          (check (and (fx= (car p1) 504) (str-has? (cdr p1) "inference timeout"))
+                                 (cat "r1 expected HTTP 504, got " (str p1)))
+                          (check (and (fx= (car p2) 200) (str-has? (cdr p2) "\"index\":0,\"embedding\":[2"))
+                                 (cat "r2 expected HTTP 200 with row two, got " (str p2))))
+                        (run-seq-reqs port 5 "{\"input\":[\"a\",\"b\"]}" 200 "\"embedding\":[1" "\"embedding\":[2" "after stagger")))))
+      (stop-server (car sp))
+      (if (eq (at r 0) 'err) (error (str (at r 1)))
+        (progn (print "[PASS] staggered coalesced deadlines: r1=504, r2=200 (row two), then HTTP 200 x5") 0))))
 
   ;; Poll until sentinel file `path` exists (deterministic barrier proving batch 0 entered submit_slot).
   (def- wait-marker ((path str) (tries i64)) -> bool (!actors !ffi)
@@ -171,14 +368,14 @@
       (repeat-ch ch (fx- n 1) (strbuf-push-byte! sb ch))))
 
   ;; Run coalesced 2-request mixed-status batch scenario on embed_serve with guaranteed server teardown.
-  ;; Batch 0 writes a marker and holds submit_slot for 250ms while req1 (2 toks -> bin 0 -> packed idx 0) and
-  ;; req2 (141 toks -> bin 1 -> packed idx 1, 281 toks -> bin 2 -> packed idx 2) coalesce into batch 1 (>= 3 seqs).
+  ;; Warmup fills batch 0. After its marker, r1 (bin 0) and r2 (bins 1,2) must fill batch 1 together.
+  ;; The stub rejects a split batch; the submit delay only enables the marker, not synchronization.
   (def- test-serve-coalesced ((tdir str) (pat str)
                               (r1-st i64) (r1-sub str)
                               (r2-st i64) (r2-sub1 str) (r2-sub2 str)
                               (label str)) -> i64 (!io !fs-ro !actors !ffi !try)
     (let* ((marker (cat tdir "/b0_" (str (sys-time-ns)) ".mark"))
-           (extra (cat "AE_STUB_SUBMIT_DELAY_MS=250 AE_STUB_BATCH0_MARKER=\"" marker
+           (extra (cat "AE_BATCH_SEQS=3 AE_COALESCE_MS=5000 AE_STUB_SUBMIT_DELAY_MS=1 AE_STUB_BATCH0_MARKER=\"" marker
                        "\" AE_STUB_EXPECT_BATCH1_MIN_SEQS=3 AE_STUB_ITEM_STATUS_PAT=" pat))
            (sp (start-server tdir extra))
            (spid (car sp))
@@ -188,18 +385,12 @@
                     (let* ((s-b1 (repeat-ch 98 140 (strbuf-new 140)))
                            (s-b2 (repeat-ch 99 280 (strbuf-new 280)))
                            (r2-body (cat "{\"input\":[\"" s-b1 "\",\"" s-b2 "\"]}"))
-                           (me (self)))
-                      (spawn (lambda ()
-                               (let ((r (post-emb port "{\"input\":[\"warmup\"]}")))
-                                 (send me (list "r0" (car r) (cdr r))))) nil)
-                      (check (wait-marker marker 200) (cat label " batch 0 marker never appeared"))
-                      (spawn (lambda ()
-                               (let ((r (post-emb port "{\"input\":[\"a\"]}")))
-                                 (send me (list "r1" (car r) (cdr r))))) nil)
-                      (spawn (lambda ()
-                               (let ((r (post-emb port r2-body)))
-                                 (send me (list "r2" (car r) (cdr r))))) nil)
-                      (let* ((m (collect-3 3 (map)))
+                           (deadline (fx+ (monotonic-ms) 15000)))
+                      (spawn-post port "r0" "{\"input\":[\"warmup\",\"b\",\"c\"]}")
+                      (check (wait-marker marker 500) (cat label " batch 0 marker never appeared"))
+                      (spawn-post port "r1" "{\"input\":[\"a\"]}")
+                      (spawn-post port "r2" r2-body)
+                      (let* ((m (collect-posts label 3 deadline (map)))
                              (p0 (get m "r0"))
                              (p1 (get m "r1"))
                              (p2 (get m "r2")))
@@ -300,6 +491,7 @@
       (write-file (cat tdir "/manifest_2.txt") (cat tdir "/img1.jpg\n" tdir "/img2.jpg\n"))
       (write-file (cat tdir "/manifest_1.txt") (cat tdir "/img1.jpg\n"))
       (write-file (cat tdir "/text_1.txt") "hello\n")
+      (test-deadlines tdir)
       (test-vision-host tdir)
       (test-serve-seq tdir "AE_STUB_ITEM_STATUS=0" 2
                       "{\"input\":[\"hi\",\"there\"]}" 200 "\"embedding\":[1" "" "normal HTTP 200")
@@ -309,8 +501,24 @@
       (test-serve-seq tdir "AE_STUB_ITEM_STATUS_PAT=02" 1
                       "{\"input\":[\"hi\",\"a much longer text\"]}" 200 "\"embedding\":[1" "\"embedding\":[2"
                       "single-req mixed 02 (ok + zero-norm warning) -> HTTP 200")
-      (test-serve-seq tdir "AE_STUB_ITEM_STATUS=1" 2
+      (test-serve-seq tdir "AE_STUB_ITEM_STATUS=1" 5
                       "{\"input\":[\"hi\",\"there\"]}" 500 "\"code\":-24" "" "all-nonfinite -> -24")
+      ;; Exceed all three leases without changing the expected fault, including before DONE.
+      (test-serve-seq tdir "AE_STUB_QUERY_ERR=0,0,0,-4" 5
+                      "{\"input\":[\"hi\"]}" 500 "\"code\":-4}" "" "SUBMITTED query fault x5 -> recovered")
+      (test-serve-seq tdir "AE_STUB_QUERY_ERR=0,0,0,-4,3" 5
+                      "{\"input\":[\"hi\"]}" 500 "\"code\":-4}" "" "SUBMITTED query fault then NOT_READY x3 -> recovered")
+      (test-staggered-deadlines tdir)
+      (test-slot-pressure tdir 'pressure "0,0,0,0,64,2" "NOT_READY: four concurrent batches across three slots")
+      (test-slot-pressure tdir 'stranded "0,0,-8,0,0,1" "permanent release: -8 x3 then immediate -6")
+      (test-slot-pressure tdir 'invalid "0,0,0,-7" "invalid query: -7 x3 then immediate -6")
+      (test-slot-pressure tdir 'stall "0,0,0,0,3,3" "NOT_READY: HTTP 504 x3 then HTTP 200 x5, all slots recovered")
+      (test-slot-pressure tdir 'waiter "0,0,0,0,3,6" "saturated acquire: fourth caller times out then HTTP 200 x5")
+      (test-slot-pressure tdir 'independent "0,0,0,-4,1000,5" "SUBMITTED fault: HTTP 200 x5 during pending retirement")
+      (test-serve-seq tdir "AE_STUB_QUERY_ERR=0,-4" 5
+                      "{\"input\":[\"hi\"]}" 500 "\"code\":-4" "" "submit error -> slot aborted")
+      (test-serve-seq tdir "AE_STUB_QUERY_ERR=0,0,-8" 5
+                      "{\"input\":[\"hi\"]}" 500 "\"code\":-8" "" "release error -> slot recovered")
       (test-serve-seq tdir "AE_STUB_QUERY_ERR=-9" 5
                       "{\"input\":[\"hi\",\"there\"]}" 500 "\"code\":-9" "" "query error -> slot-freed")
       (test-serve-seq tdir "AE_STUB_ITEM_STATUS_PAT=01" 1
