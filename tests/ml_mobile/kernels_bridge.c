@@ -8,8 +8,6 @@
 
 static ampk_fenv_saved g_saved;
 
-void *kh_guarded(uint32_t bytes);
-void kh_guarded_free(void *ptr, uint32_t bytes);
 uint32_t kh_ap_bytes(void);
 void kh_ap_set(void *ap, uint32_t i, const uint8_t *p);
 void kh_fenv_begin(int32_t hostile, void *regs32);
@@ -29,8 +27,6 @@ int32_t kh_silu_row(const void *x, const void *y, void *out, uint32_t n);
 int32_t kh_simd4_quad(const void *x, void *ev4, void *sv4);
 int32_t kh_store_f16(const void *x, void *dst, uint32_t n);
 
-void *kh_guarded(uint32_t bytes) { return hx_guarded(bytes); }
-void kh_guarded_free(void *ptr, uint32_t bytes) { hx_guarded_free(ptr, bytes, 0); }
 uint32_t kh_ap_bytes(void) { return (uint32_t)(16u * sizeof(const uint8_t *)); }
 void kh_ap_set(void *ap, uint32_t i, const uint8_t *p) { ((const uint8_t **)ap)[i] = p; }
 void kh_fenv_begin(int32_t hostile, void *regs32) {
@@ -53,7 +49,7 @@ void kh_fenv_end(void *regs32) {
 }
 int32_t kh_quant(const void *t, int32_t is256, const void *x, uint32_t k, void *out) {
     const ampk_tier *p = (const ampk_tier *)t;
-    return is256 ? p->quant_a8_256((const float *)x, k, (uint8_t *)out) : p->quant_a8_32((const float *)x, k, (uint8_t *)out);
+    return (is256 ? p->quant_a8_256 : p->quant_a8_32)(x, k, out);
 }
 uint32_t kh_dot_qa(const void *t, int32_t tag, const void *w, const void *a, uint32_t nb) {
     const ampk_tier *p = (const ampk_tier *)t;
@@ -64,22 +60,13 @@ uint32_t kh_dot_qa(const void *t, int32_t tag, const void *w, const void *a, uin
 }
 uint32_t kh_dot_l3(const void *t, int32_t is_q6, const void *q, const void *h, const void *a, uint32_t nb) {
     const ampk_tier *p = (const ampk_tier *)t;
-    return ampk_f32_bits(is_q6 ? p->dot_q6_k_l3((const uint8_t *)q, (const uint8_t *)h, (const uint8_t *)a, nb)
-                               : p->dot_q4_k_l3((const uint8_t *)q, (const uint8_t *)h, (const uint8_t *)a, nb));
+    return ampk_f32_bits((is_q6 ? p->dot_q6_k_l3 : p->dot_q4_k_l3)(q, h, a, nb));
 }
 void kh_dot_l12(const void *t, int32_t q4, int32_t is_l2, const void *w, const void *ws, const void *a,
                 const void *ap, uint32_t m, uint32_t nb, void *out) {
     const ampk_tier *p = (const ampk_tier *)t;
-    if (is_l2) {
-        if (q4) {
-            p->dot_q4_0_l2((const uint8_t *)w, (const uint8_t *)ws, (const uint8_t *const *)ap, m, nb, (float *)out);
-        } else {
-            p->dot_q8_0_l2((const uint8_t *)w, (const uint8_t *)ws, (const uint8_t *const *)ap, m, nb, (float *)out);
-        }
-    } else {
-        if (q4) p->dot_q4_0_l1((const uint8_t *)w, (const uint8_t *)ws, (const uint8_t *)a, nb, (float *)out);
-        else p->dot_q8_0_l1((const uint8_t *)w, (const uint8_t *)ws, (const uint8_t *)a, nb, (float *)out);
-    }
+    if (is_l2) (q4 ? p->dot_q4_0_l2 : p->dot_q8_0_l2)(w, ws, ap, m, nb, out);
+    else (q4 ? p->dot_q4_0_l1 : p->dot_q8_0_l1)(w, ws, a, nb, out);
 }
 uint32_t kh_scalar_op(int32_t op, uint32_t a, uint32_t b) {
     if (op == 0) return ampk_f32_bits(ampk_f16_to_f32((uint16_t)a));

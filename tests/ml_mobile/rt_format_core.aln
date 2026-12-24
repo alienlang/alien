@@ -8,16 +8,21 @@
   (extern-c x-puts "hx_puts" ((fd i32) (s c-str)) -> void)
   (extern-c x-pi-size "fh_prefix_info_size" () -> u32)
   (extern-c x-diag-size "fh_diag_size" () -> u32)
-  (extern-c x-guarded "fh_guarded" ((bytes u32) (lead i32)) -> c-ptr)
-  (extern-c x-guarded-free "fh_guarded_free" ((ptr c-ptr) (bytes u32) (lead i32)) -> void)
+  ;; Fixed-width guard ABI on every target. Wasm returns no mapping and uses static slots instead.
+  (extern-c x-trailing "hx_guarded" ((bytes u64)) -> c-ptr)
+  (extern-c x-leading "hx_guarded_lead" ((bytes u64)) -> c-ptr)
+  (extern-c x-guarded-free "hx_guarded_free" ((ptr c-ptr) (bytes u64) (lead i32)) -> void)
   (extern-c x-buf-alloc "hx_buf_alloc" ((bytes u32)) -> c-ptr)
   (extern-c x-buf-free "hx_buf_free" ((ptr c-ptr) (bytes u32)) -> void)
   (extern-c x-alloc-untyped "fh_alloc_untyped" ((slot i32) (bytes u32)) -> c-ptr)
-  (extern-c x-read-file "fh_read_file" ((path c-str) (out8 c-ptr)) -> i64)
+  (extern-c x-read-file "hx_read_file" ((path c-str) (out8 c-ptr)) -> i64)
   (extern-c x-val-prefix "ampk_validate_prefix" ((pre c-ptr) (obs u64) (w32 i32) (pi c-ptr) (diag c-ptr)) -> i32)
   (extern-c x-val-tensors "ampk_validate_tensors" ((ten c-ptr) (tlen u64) (pi c-ptr) (diag c-ptr)) -> i32)
   (extern-c x-val-plan "fh_plan_call" ((plan c-ptr) (pllen u64) (mem c-ptr) (mlen u64) (ten c-ptr) (tlen u64)
                                        (pi c-ptr) (work c-ptr) (r1-ws u32) (diag c-ptr)) -> i32)
+
+  ;; Place the inaccessible page before or after the native buffer as requested by the canary.
+  (def- x-guarded ((n i64) (lead i64)) -> int !ffi (if (fx= lead 0) (x-trailing n) (x-leading n)))
 
   ;; Pinned prefix capacity (verified by _Static_assert in tests/ml_mobile/format_bridge.c).
   (def- k-prefix-cap () -> i64 1152)
