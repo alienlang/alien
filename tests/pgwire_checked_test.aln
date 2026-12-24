@@ -1,0 +1,464 @@
+;;; PostgreSQL 3.0 golden wire bytes, negative vectors and reusable metadata.
+(import pgwire_checked :as pg)
+
+;; Materialize independent fixtures without any production encoder.
+(def- fill ((b !u8-vec) (p i64) (xs (list i64))) -> !u8-vec
+  (if (null xs) b (fill (u8-vec-set b p (car xs)) (+ p 1) (cdr xs))))
+
+;; Allocate exactly the wire length.
+(def- bytes ((xs (list i64))) -> u8-vec (fill (u8-vec-make (length xs) 0) 0 xs))
+
+;; Compare canonical bytes, including every reserved zero and length octet.
+(def- same ((b &u8-vec) (i i64) (xs (list i64))) -> bool
+  (if (null xs) (= i (u8-vec-len b))
+    (and (< i (u8-vec-len b)) (= (u8-vec-ref b i) (car xs)) (same b (+ i 1) (cdr xs)))))
+
+;; Check both framing and byte equality (an empty rejection cannot pass).
+(def- golden ((b &u8-vec) (f i64) (xs (list i64))) -> bool
+  (and (same b 0 xs) (= (pg/pgwire-validate b 0 (length xs) f (length xs) 1 3) 0)))
+
+;; Exact result on a complete byte stream.
+(def- raw ((f i64) (rc i64) (xs (list i64))) -> bool
+  (= (pg/pgwire-validate (bytes xs) 0 (length xs) f 1024 16 32) rc))
+
+;; Tagged fixtures below 252 payload bytes.
+(def- msg ((f i64) (tag i64) (rc i64) (xs (list i64))) -> bool
+  (raw f rc (append (list tag 0 0 0 (+ 4 (length xs))) xs)))
+
+;; All canonical frontend encoders, named and unnamed, binary and NULL.
+(def- client-goldens () -> bool
+  (let ((a (bytes (list 97))) (b (bytes (list 98))) (z (u8-vec-make 0 0)) (bad (bytes (list 97 0))))
+    (and
+      (golden (pg/pgwire-encode-startup a b) 2
+        (list 0 0 0 27 0 3 0 0 117 115 101 114 0 97 0 100 97 116 97 98 97 115 101 0 98 0 0))
+      (golden (pg/pgwire-encode-ssl-request) 2 (list 0 0 0 8 4 210 22 47))
+      (golden (pg/pgwire-encode-cancel-request 16909060 4294967295) 2
+        (list 0 0 0 16 4 210 22 46 1 2 3 4 255 255 255 255))
+      (golden (pg/pgwire-encode-cancel-request 2147483648 4294967295) 2
+        (list 0 0 0 16 4 210 22 46 128 0 0 0 255 255 255 255))
+      (golden (pg/pgwire-encode-cancel-request 4294967295 0) 2
+        (list 0 0 0 16 4 210 22 46 255 255 255 255 0 0 0 0))
+      (= (u8-vec-len (pg/pgwire-encode-cancel-request 4294967296 0)) 0)
+      (= (u8-vec-len (pg/pgwire-encode-startup z a)) 0)
+      (golden (pg/pgwire-encode-query a) 0 (list 81 0 0 0 6 97 0))
+      (golden (pg/pgwire-encode-parse a b) 0 (list 80 0 0 0 10 97 0 98 0 0 0))
+      (golden (pg/pgwire-encode-bind a b bad nil) 0
+        (list 66 0 0 0 22 97 0 98 0 0 1 0 1 0 1 0 0 0 2 97 0 0 0))
+      (golden (pg/pgwire-encode-bind z z a t) 0
+        (list 66 0 0 0 18 0 0 0 1 0 1 0 1 255 255 255 255 0 0))
+      (golden (pg/pgwire-encode-bind z z z nil) 0
+        (list 66 0 0 0 18 0 0 0 1 0 1 0 1 0 0 0 0 0 0))
+      (golden (pg/pgwire-encode-execute z 0) 0 (list 69 0 0 0 9 0 0 0 0 0))
+      (golden (pg/pgwire-encode-execute a 2147483647) 0 (list 69 0 0 0 10 97 0 127 255 255 255))
+      (golden (pg/pgwire-encode-sync) 0 (list 83 0 0 0 4))
+      (golden (pg/pgwire-encode-terminate) 0 (list 88 0 0 0 4))
+      (= (u8-vec-len (pg/pgwire-encode-query bad)) 0)
+      (= (u8-vec-len (pg/pgwire-encode-parse bad b)) 0)
+      (= (u8-vec-len (pg/pgwire-encode-startup bad a)) 0)
+      (= (u8-vec-len (pg/pgwire-encode-bind a bad b nil)) 0)
+      (= (u8-vec-len (pg/pgwire-encode-execute a -1)) 0)
+      (= (u8-vec-len (pg/pgwire-encode-cancel-request -1 0)) 0))))
+
+;; Server encoders with independent length, type, SQLSTATE and salt expectations.
+(def- server-goldens () -> bool
+  (let ((a (bytes (list 97))))
+    (and
+      (golden (pg/pgwire-encode-auth-ok) 1 (list 82 0 0 0 8 0 0 0 0))
+      (golden (pg/pgwire-encode-auth-md5 16909060) 1 (list 82 0 0 0 12 0 0 0 5 1 2 3 4))
+      (golden (pg/pgwire-encode-auth-md5 2147483648) 1 (list 82 0 0 0 12 0 0 0 5 128 0 0 0))
+      (golden (pg/pgwire-encode-row-description a) 1
+        (list 84 0 0 0 26 0 1 97 0 0 0 0 0 0 0 0 0 0 25 255 255 255 255 255 255 0 0))
+      (golden (pg/pgwire-encode-data-row (bytes nil) nil) 1 (list 68 0 0 0 10 0 1 0 0 0 0))
+      (golden (pg/pgwire-encode-data-row a nil) 1 (list 68 0 0 0 11 0 1 0 0 0 1 97))
+      (golden (pg/pgwire-encode-data-row (bytes (list 255 0 42)) nil)
+        1 (list 68 0 0 0 13 0 1 0 0 0 3 255 0 42))
+      (golden (pg/pgwire-encode-data-row a t) 1 (list 68 0 0 0 10 0 1 255 255 255 255))
+      (golden (pg/pgwire-encode-command-complete a) 1 (list 67 0 0 0 6 97 0))
+      (golden (pg/pgwire-encode-ready-for-query 73) 1 (list 90 0 0 0 5 73))
+      (golden (pg/pgwire-encode-ready-for-query 84) 1 (list 90 0 0 0 5 84))
+      (golden (pg/pgwire-encode-ready-for-query 69) 1 (list 90 0 0 0 5 69))
+      (golden (pg/pgwire-encode-error-response a) 1
+        (list 69 0 0 0 22 83 69 82 82 79 82 0 67 88 88 48 48 48 0 77 97 0 0))
+      (= (u8-vec-len (pg/pgwire-encode-auth-md5 4294967296)) 0)
+      (= (u8-vec-len (pg/pgwire-encode-error-response (bytes (list 0)))) 0)
+      (= (u8-vec-len (pg/pgwire-encode-ready-for-query 0)) 0))))
+
+;; Negative spans, exact caps, short metadata, truncated and oversized words.
+(def- limits () -> bool
+  (let* ((b (bytes (list 83 0 0 0 4)))
+         (m (pg/pgwire-validate-into b 0 5 0 5 1 0 (i64-vec-make 7 42))))
+    (and (= (pg/FLAG-BACKEND) 1) (= (pg/FLAG-EXPECT-STARTUP) 2)
+         (= (pg/FLAG-FORBID-CLEARTEXT-AUTH) 4) (= (pg/FLAG-FORBID-SIMPLE-QUERY) 8)
+         (= (pg/FLAG-FORBID-COPY) 16) (= (pg/pgwire-meta-rc m) -1) (= (i64-vec-ref m 0) -1)
+         (= (pg/pgwire-validate b -1 5 0 5 1 0) -1) (= (pg/pgwire-validate b 0 -1 0 5 1 0) -1)
+         (= (pg/pgwire-validate b 0 5 -1 5 1 0) -1) (= (pg/pgwire-validate b 0 5 32 5 1 0) -1)
+         (= (pg/pgwire-validate b 0 5 0 -1 1 0) -1) (= (pg/pgwire-validate b 0 5 0 5 -1 0) -1)
+         (= (pg/pgwire-validate b 0 5 0 5 1 -1) -1) (= (pg/pgwire-validate b 0 5 0 5 1 0) 0)
+         (= (pg/pgwire-validate b 0 5 0 4 1 0) -2) (= (pg/pgwire-validate b 0 5 0 5 0 0) -10)
+         (= (pg/pgwire-validate b 0 3 0 5 0 0) -2) (= (pg/pgwire-validate b 1 5 0 5 0 0) -2)
+         (= (pg/pgwire-validate b 6 4 0 5 1 0) -2) (= (pg/pgwire-validate b 1 5 0 5 1 0) -2)
+         (= (pg/pgwire-validate b 0 1152921504606846975 0 5 1 0) -2)
+         (raw 0 -2 (list 83 0 0)) (raw 0 -2 (list 83 0 0 0)) (raw 0 -5 (list 83 0 0 0 3))
+         (raw 0 -5 (list 63 0 0 0 3)) (raw 0 -2 (list 83 0 0 0 5)) (raw 0 -2 (list 83 255 255 255 255))
+         (msg 31 49 0 nil) (msg 0 63 -3 nil) (msg 1 63 -3 nil))))
+
+;; Startup, negotiation, duplicate sensitive keys and incomplete pairs.
+(def- initial () -> bool
+  (and (raw 2 0 (list 0 0 0 8 4 210 22 48)) (raw 2 -4 (list 0 0 0 9 0 3 0 0 0))
+       (raw 10 0 (list 0 0 0 16 0 3 0 0 117 115 101 114 0 97 0 0))
+       (= (pg/pgwire-validate (bytes (list 0 0 0 16 0 3 0 0 117 115 101 114 0 97 0 0)) 0 16 2 16 1 0) -4)
+       (raw 2 0 (list 0 0 0 19 0 3 0 0 117 115 101 114 0 97 0 98 0 0 0))
+       (raw 2 0 (list 0 0 0 25 0 3 0 0 117 115 101 114 0 97 0 111 112 116 105 111 110 115 0 0 0))
+       (raw 2 0 (list 0 0 0 23 0 3 0 0 117 115 101 114 0 97 0 117 115 101 88 0 98 0 0))
+       (raw 2 -4 (list 0 0 0 12 0 3 0 0 0 97 0 0))
+       (raw 2 -4 (list 0 0 0 19 0 3 0 0 117 115 101 114 0 97 0 0 97 0 0))
+       (raw 2 -4 (list 0 0 0 15 0 3 0 0 117 115 101 114 0 0 0))
+       (raw 2 -4 (list 0 0 0 16 0 3 0 0 117 115 88 114 0 97 0 0))
+       (raw 2 -4 (list 0 0 0 20 0 3 0 0 100 97 116 97 98 97 115 101 0 97 0 0))
+       (raw 2 -4 (list 0 0 0 23 0 3 0 0 117 115 101 114 0 97 0 117 115 101 114 0 98 0 0))
+       (raw 2 -4 (list 0 0 0 38 0 3 0 0 117 115 101 114 0 97 0
+                        100 97 116 97 98 97 115 101 0 97 0 100 97 116 97 98 97 115 101 0 98 0 0))
+       (raw 2 -3 (list 0 0 0 7 0 3 0)) (raw 2 -3 (list 0 0 0 8 0 3 0 1))
+       (raw 2 -3 (list 0 0 0 9 4 210 22 47 0)) (raw 2 -3 (list 0 0 0 9 4 210 22 48 0))
+       (raw 2 -3 (list 0 0 0 8 4 210 22 46)) (raw 2 -3 (list 0 0 0 9 0 3 0 0 97))
+       (raw 2 -4 (list 0 0 0 8 0 3 0 0)) (raw 2 -4 (list 0 0 0 11 0 3 0 0 97 0 0))
+       (raw 2 -4 (list 0 0 0 10 0 3 0 0 0 0)) (raw 2 -4 (list 0 0 0 12 0 3 0 0 192 0 0 0))
+       (raw 2 -4 (list 0 0 0 21 0 3 0 0 117 115 101 114 0 0 117 115 101 114 0 0 0))
+       (raw 2 -4 (list 0 0 0 29 0 3 0 0 100 97 116 97 98 97 115 101 0 0 100 97 116 97 98 97 115 101 0 0 0))
+       (= (pg/pgwire-validate (bytes (list 0 0 0 12 0 3 0 0 97 0 0 0)) 0 12 2 12 1 0) -4)
+       (raw 2 -11 (list 0 0 0 16 0 3 0 0 117 115 101 114 0 97 0 0 0 0 0 9 0 3 0 0 0))))
+
+;; A transport negotiation, cancel or terminate must end the supplied span.
+(def- terminal () -> bool
+  (and (= (pg/pgwire-validate (bytes (list 0 0 0 8 4 210 22 47 83 0 0 0 4)) 0 13 2 13 1 0) -11)
+       (= (pg/pgwire-validate (bytes (list 0 0 0 8 4 210 22 48 83 0 0 0 4)) 0 13 2 13 1 0) -11)
+       (= (pg/pgwire-validate (bytes (list 88 0 0 0 4 83 0 0 0 4)) 0 10 0 10 1 0) -11)
+       (raw 2 -11 (list 0 0 0 8 4 210 22 47 81 0 0 0 6 97 0))
+       (raw 2 -11 (list 0 0 0 8 4 210 22 48 81 0 0 0 6 97 0))
+       (raw 2 -11 (list 0 0 0 8 4 210 22 47 83 0 0 0 4))
+       (raw 2 -11 (list 0 0 0 8 4 210 22 48 112 0 0 0 6 97 0))
+       (raw 2 -11 (list 0 0 0 16 4 210 22 46 0 0 0 1 0 0 0 2 83 0 0 0 4))
+       (raw 0 -11 (list 88 0 0 0 4 83 0 0 0 4))))
+
+;; Every ASCII byte, including the raw NUL and the three whitespace exceptions.
+(def- ascii ((c i64)) -> bool
+  (if (< c 0)
+    t
+    (let ((ok (or (= c 9) (= c 10) (= c 13) (and (>= c 32) (< c 127)))))
+      (and
+        (= (u8-vec-len (pg/pgwire-encode-query (bytes (list c)))) (if ok 7 0))
+        (msg 0
+          81
+          (cond
+            (ok 0)
+            ((= c 0) -5)
+            (t -6))
+          (list c 0))
+        (ascii (- c 1))))))
+
+;; Preserve whitespace byte-for-byte across SQL, diagnostics, names and payloads.
+(def- whitespace () -> bool
+  (let ((w (bytes (list 9 10 13))))
+    (and (ascii 127) (golden (pg/pgwire-encode-query w) 0 (list 81 0 0 0 8 9 10 13 0))
+         (golden (pg/pgwire-encode-parse w w) 0 (list 80 0 0 0 14 9 10 13 0 9 10 13 0 0 0))
+         (golden (pg/pgwire-encode-error-response w) 1
+           (list 69 0 0 0 24 83 69 82 82 79 82 0 67 88 88 48 48 48 0 77 9 10 13 0 0))
+         (msg 1 78 0 (list 77 9 10 13 0 0)) (msg 1 65 0 (list 0 0 0 1 9 10 13 0 9 10 13 0))
+         (msg 1 84 0 (list 0 1 9 10 13 0 0 0 0 0 0 0 0 0 0 25 255 255 255 255 255 255 0 1)))))
+
+;; Legal UTF-8 boundaries, overlong, control, surrogate and truncated forms.
+(def- strings () -> bool
+  (and (msg 0 81 0 (list 32 126 194 160 223 191 224 160 128 237 159 191 239 191 191
+                          240 144 128 128 244 143 191 191 0))
+       (msg 0 81 -6 (list 31 0)) (msg 0 81 -6 (list 127 0)) (msg 0 81 -6 (list 194 159 0))
+       (msg 0 81 -6 (list 97)) (msg 0 81 -5 (list 97 0 0)) (msg 0 81 -6 (list 193 160 0))
+       (msg 0 81 -6 (list 224 159 191 0)) (msg 0 81 -6 (list 237 160 128 0))
+       (msg 0 81 -6 (list 240 143 191 191 0)) (msg 0 81 -6 (list 244 144 128 128 0))
+       (msg 0 81 -6 (list 245 128 128 128 0)) (msg 0 81 -6 (list 195 192 0))
+       (msg 0 81 -6 (list 226 128 127 0)) (msg 0 81 -6 (list 241 128 128 0))
+       (msg 0 81 -6 (list 241 128 128 127 0)) (msg 0 81 -6 (list 240 144 128)) (msg 0 80 -6 (list 0 255 0 0 0))
+       (msg 0 66 -6 (list 193 0)) (msg 0 69 -6 (list 128 0 0 0 0 0))))
+
+;; Both an argument and a response consume one field, even for NULL or empty values.
+(def- one-field ((f i64) (xs (list i64))) -> bool
+  (let* ((b (bytes xs)) (n (length xs))
+         (m (pg/pgwire-validate-into b 0 n f n 1 1 (pg/pgwire-meta-new))))
+    (and (= (pg/pgwire-validate b 0 n f n 1 0) -10) (= (i64-vec-ref m 0) 0) (= (i64-vec-ref m 4) 1))))
+
+;; Check a real binary argument, its count cap, and all three result shapes.
+(def- fastpath () -> bool
+  (and (one-field 0 (list 70 0 0 0 21 0 0 0 1 0 1 0 1 0 1 0 0 0 1 90 0 1))
+       (msg 0 70 -10 (list 0 0 0 1 0 0 0 33))
+       (one-field 1 (list 86 0 0 0 8 0 0 0 0))
+       (one-field 1 (list 86 0 0 0 8 255 255 255 255))
+       (one-field 1 (list 86 0 0 0 9 0 0 0 1 90))))
+
+;; Extended protocol, password family and direction-sensitive COPY policies.
+(def- client () -> bool
+  (and (msg 0 80 0 (list 0 0 0 1 0 0 0 23)) (msg 0 80 -7 (list 0 0 0 1))
+       (msg 0 80 -7 (list 0 0 0)) (msg 0 80 -7 (list 0 0 255 255)) (msg 0 80 -10 (list 0 0 0 33))
+       (msg 0 66 0 (list 0 0 0 0 0 0 0 0)) (msg 0 66 -7 (list 0 0 0 1 0 2 0 0 0 0))
+       (msg 0 66 -7 (list 0 0 0 2 0 0 0 1 0 0 0 0)) (msg 0 66 -7 (list 0 0 0 0 0 0 0 1 0 2))
+       (msg 0 66 -7 (list 0 0 0 0 0 1 255 255 255 254 0 0)) (msg 0 66 -7 (list 0 0 0 0 0 1))
+       (msg 0 66 -10 (list 0 0 0 0 0 33)) (msg 0 66 -10 (list 0 0 0 0 0 0 0 33))
+       (msg 0 69 -7 (list 0 128 0 0 0)) (msg 0 69 -7 (list 0 0))
+       (msg 0 68 0 (list 83 0)) (msg 0 67 0 (list 80 0)) (msg 0 68 -7 (list 65 0))
+       (= (pg/pgwire-validate (bytes (list 112 0 0 0 7 110 61 194 160)) 0 8 0 9 1 0) -7)
+       (msg 0 112 0 (list 97 0)) (msg 0 112 0 (list 65 0 255 255 255 255))
+       (msg 0 112 0 (list 65 0 0 0 0 1 90)) (msg 0 112 0 (list 99 61 97))
+       (msg 0 112 -7 (list 97)) (msg 0 112 -7 (list 65 0 0 0 0 1))
+       (msg 0 112 -7 (list 97 98 99)) (msg 0 112 -7 (list 65 0 0 0 0 1 90 88))
+       (msg 0 112 -7 (list 65 0 0 0 0 0 90)) (msg 0 112 -7 (list 0 0 0 0 0))
+       (msg 0 70 -7 (list 0 0 0 1 0 2 0 0 0 1 0 1 0 0 0 0 0 0))
+       (msg 0 70 -7 (list 0 0 0 1 0 0 0 0 0 2)) (msg 0 70 0 (list 0 0 0 1 0 0 0 0 0 1))
+       (msg 0 70 0 (list 0 0 0 1 0 0 0 0 0 0)) (msg 0 70 -7 nil)
+       (msg 0 83 -5 (list 0)) (msg 0 88 -5 (list 0)) (msg 16 72 0 nil) (msg 0 72 -5 (list 0))
+       (msg 8 81 -9 (list 0)) (msg 8 80 0 (list 0 0 0 0)) (msg 16 102 -9 (list 0))
+       (msg 0 102 0 (list 0)) (msg 0 100 0 (list 255 0)) (msg 16 100 -9 nil) (msg 16 99 -9 nil)
+       (msg 0 99 -5 (list 0)) (msg 0 99 0 nil)))
+
+;; Challenge sizes and policy precedence, SASL terminator and nonempty list.
+(def- auth () -> bool
+  (and (msg 1 82 0 (list 0 0 0 2)) (msg 1 82 0 (list 0 0 0 3))
+       (msg 1 82 0 (list 0 0 0 6)) (msg 1 82 0 (list 0 0 0 7)) (msg 1 82 0 (list 0 0 0 9))
+       (msg 1 82 0 (list 0 0 0 8 1)) (msg 1 82 0 (list 0 0 0 11 1)) (msg 1 82 0 (list 0 0 0 12 1))
+       (= (pg/pgwire-validate (bytes (list 82 0 0 0 13 0 0 0 10 65 0 66 0 0)) 0 14 1 14 1 1) -10)
+       (msg 1 82 0 (list 0 0 0 10 65 0 66 0 0)) (msg 1 82 -8 (list 0 0 0 10 0))
+       (msg 1 82 -8 (list 0 0 0 10 65 0)) (msg 1 82 -8 (list 0 0 0 8))
+       (msg 1 82 -8 (list 0 0 0 5)) (msg 1 82 -8 (list 0 0 0 0 0))
+       (msg 1 82 -8 (list 0 0 0 4)) (msg 1 82 -8 nil)
+       (msg 21 82 -9 (list 0 0 0 3)) (msg 5 82 -9 (list 0 0 0 3)) (msg 5 82 -9 (list 0 0 0 5 0 0 0 0))))
+
+;; All supported error tags in a single field list, plus malformed boundaries.
+(def- diagnostics () -> bool
+  (and (msg 1 69 0 (list 83 0 86 0 67 0 77 0 68 0 72 0 80 0 112 0 113 0
+                          87 0 115 0 116 0 99 0 100 0 110 0 70 0 76 0 82 0 0))
+       (msg 1 78 0 (list 77 97 0 0)) (msg 1 69 -8 (list 63 0 0)) (msg 1 69 -8 (list 77 97 0))
+       (msg 1 69 -6 (list 77 97)) (msg 1 83 0 (list 97 0 98 0)) (msg 1 83 -6 (list 97 0))
+       (msg 1 69 -8 (list 0)) (msg 1 78 -8 (list 0))
+       (= (pg/pgwire-validate (bytes (list 69 0 0 0 9 77 0 68 0 0)) 0 10 1 10 1 1) -10)
+       (msg 1 65 -8 (list 0 0 0)) (msg 1 65 -6 (list 0 0 0 1))
+       (msg 1 67 -5 (list 0 1)) (msg 1 65 0 (list 0 0 0 1 97 0 98 0))))
+
+;; All three COPY responses use the overall mode as a per-column upper bound.
+(def- copy-modes ((tag i64)) -> bool
+  (and (msg 1 tag -8 (list 0 0 2 0 0 0 1)) (msg 1 tag 0 (list 1 0 2 0 0 0 1))
+       (msg 1 tag -8 (list 1 0 1 0 2)) (msg 1 tag 0 (list 0 0 2 0 0 0 0))))
+
+;; Signed Int16 counts with complete zero-filled bodies and a permissive cap.
+(def- wide ((tag i64) (p i64) (stride i64) (tail i64) (n i64) (rc i64)) -> bool
+  (let* ((size (+ (+ p tail) (* n stride))) (word (- size 1))
+         ((a !u8-vec) (u8-vec-set (u8-vec-make size 0) 0 tag))
+         ((b !u8-vec) (u8-vec-set (u8-vec-set a 2 (fxshr word 16)) 3 (fxand (fxshr word 8) 255)))
+         ((c !u8-vec) (u8-vec-set (u8-vec-set b 4 (fxand word 255)) (- p 2) (fxshr n 8)))
+         (d (u8-vec-set c (- p 1) (fxand n 255))))
+    (= (pg/pgwire-validate d 0 size (if (or (= tag 66) (= tag 70) (= tag 80)) 0 1) size 1 65535) rc)))
+
+;; A missing sign check cannot be masked by truncation or a smaller caller cap.
+(def- counts () -> bool
+  (and (wide 68 7 4 0 32767 0) (wide 68 7 4 0 32768 -8) (wide 84 7 19 0 32768 -8)
+       (wide 66 11 4 2 32768 -7) (wide 70 13 4 2 32768 -7) (wide 66 13 2 0 65535 -7)
+       (wide 71 8 2 0 32768 -8) (wide 72 8 2 0 32768 -8) (wide 87 8 2 0 65535 -8)
+       (wide 80 9 4 0 32768 -7) (wide 116 7 4 0 32768 -8)))
+
+;; NegotiateProtocolVersion is backend only; there is no list terminator.
+(def- negotiate () -> bool
+  (and (msg 1 118 0 (list 0 0 0 0 0 0 0 0)) (msg 0 118 -3 (list 0 0 0 0 0 0 0 0))
+       (msg 1 118 0 (list 0 0 0 2 0 0 0 2 97 0 194 160 0)) (msg 1 118 -8 (list 0 0 0 1 0 0 0))
+       (msg 1 118 -8 (list 128 0 0 0 0 0 0 0)) (msg 1 118 -8 (list 0 0 0 1 255 255 255 255))
+       (msg 1 118 -10 (list 0 0 0 1 0 0 0 33)) (msg 1 118 -6 (list 0 0 0 1 0 0 0 1 97))
+       (msg 1 118 -6 (list 0 0 0 1 0 0 0 1 255 0)) (msg 1 118 -6 (list 0 0 0 1 0 0 0 2 97 0))
+       (msg 1 118 -5 (list 0 0 0 1 0 0 0 1 97 0 0))))
+
+;; Row lengths, negative sentinels, COPY formats and zero-sized responses.
+(def- server () -> bool
+  (and (msg 1 68 0 (list 0 2 255 255 255 255 0 0 0 0)) (msg 1 68 -8 (list 0 1 255 255 255 254))
+       (msg 1 68 -8 (list 0 1 127 255 255 255)) (msg 1 68 -8 (list 0 1 0 0 0 1))
+       (msg 1 68 -8 (list 0 1 0 0)) (msg 1 68 -5 (list 0 0 0)) (msg 1 68 -10 (list 0 33))
+       (msg 1 84 -10 (list 0 33)) (msg 1 84 -8 (list 0 1 0))
+       (msg 1 84 -8 (list 0 1 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 2))
+       (msg 1 84 -8 (list 0 1 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0))
+       (copy-modes 71) (copy-modes 72) (copy-modes 87)
+       (msg 1 100 0 (list 255 0)) (msg 1 99 0 nil) (msg 1 99 -5 (list 0))
+       (msg 1 116 0 (list 0 0)) (msg 1 116 -10 (list 0 33)) (msg 1 86 0 (list 255 255 255 255))
+       (msg 1 71 0 (list 1 0 1 0 1)) (msg 1 72 0 (list 0 0 0)) (msg 1 87 0 (list 0 0 1 0 0))
+       (msg 1 71 -8 (list 2 0 0)) (msg 1 72 -8 (list 0 0 1 0 2)) (msg 1 87 -8 (list 1 0 1))
+       (msg 17 71 -9 nil) (msg 17 72 -9 nil) (msg 17 87 -9 nil) (msg 17 100 -9 nil) (msg 17 99 -9 nil)
+       (msg 1 90 0 (list 84)) (msg 1 90 0 (list 69)) (msg 1 90 -5 (list 0)) (msg 1 90 -5 nil)
+       (msg 1 75 0 (list 0 0 0 0 0 0 0 0)) (msg 1 75 -5 nil) (msg 1 49 -5 (list 0))
+       (msg 1 49 0 nil) (msg 1 50 0 nil) (msg 1 51 0 nil) (msg 1 73 0 nil) (msg 1 110 0 nil) (msg 1 115 0 nil)))
+
+;; Mixed streams at nonzero offsets with dirty state, canaries and partial failure.
+(def- streams () -> bool
+  (let* ((a (bytes (list 255 82 0 0 0 8 0 0 0 3 90 0 0 0 5 73 255)))
+         (b (bytes (list 0 0 0 16 0 3 0 0 117 115 101 114 0 97 0 0 88 0 0 0 4 83 0 0 0 4)))
+         ((m !i64-vec) (pg/pgwire-validate-into a 1 15 1 15 2 0 (i64-vec-make 9 77)))
+         (ok (and (= (pg/pgwire-meta-rc m) 0) (= (i64-vec-ref m 1) 2) (= (i64-vec-ref m 2) 15)
+                  (= (i64-vec-ref m 3) 90) (= (i64-vec-ref m 4) 0) (= (i64-vec-ref m 5) 3)
+                  (= (i64-vec-ref m 6) 73) (= (i64-vec-ref m 7) -1) (= (i64-vec-ref m 8) 77)))
+         (r (pg/pgwire-validate-into b 0 26 2 26 3 1 m)))
+    (and ok (= (pg/pgwire-meta-rc r) -11) (= (i64-vec-ref r 1) 2) (= (i64-vec-ref r 2) 21)
+         (= (i64-vec-ref r 3) 88) (= (i64-vec-ref r 4) 1) (= (i64-vec-ref r 5) -1)
+         (= (i64-vec-ref r 6) -1) (= (i64-vec-ref r 7) 196608) (= (i64-vec-ref r 8) 77)
+         (= (pg/pgwire-validate a 1 15 1 15 1 0) -10) (raw 0 -11 (list 83 0 0 0 4 81))
+         (raw 0 0 (list 80 0 0 0 8 0 0 0 0 66 0 0 0 12 0 0 0 0 0 0 0 0 69 0 0 0 9 0 0 0 0 0 83 0 0 0 4)))))
+
+;; Compare the entire result, including reset slots and any caller-owned tail.
+(def- registers ((m &i64-vec) (i i64) (xs (list i64))) -> bool
+  (if (null xs) (= i (i64-vec-len m))
+    (and (< i (i64-vec-len m)) (= (i64-vec-ref m i) (car xs)) (registers m (+ i 1) (cdr xs)))))
+
+;; Use exact byte and message caps with dirty metadata, not just the scalar wrapper.
+(def- snapshot ((f i64) (msgs i64) (cap i64) (xs (list i64)) (want (list i64))) -> bool
+  (let ((n (length xs)))
+    (registers (pg/pgwire-validate-into (bytes xs) 0 n f n msgs cap (i64-vec-make 8 42)) 0 want)))
+
+;; The second field must fit even across frame types. Startup is frontend-only,
+;; so its next field here is a Parse parameter OID, not a backend DataRow.
+(def- cumulative () -> bool
+  (let ((v (list 86 0 0 0 8 0 0 0 0 86 0 0 0 8 0 0 0 0))
+        (d (list 68 0 0 0 10 0 1 0 0 0 0 68 0 0 0 10 0 1 255 255 255 255))
+        (p (list 0 0 0 16 0 3 0 0 117 115 101 114 0 97 0 0 80 0 0 0 12 0 0 0 1 0 0 0 23)))
+    (and (snapshot 1 2 1 v (list -10 1 9 86 1 -1 -1 -1)) (snapshot 1 2 2 v (list 0 2 18 86 2 -1 -1 -1))
+         (snapshot 1 3 3 (append v (list 86 0 0 0 8 0 0 0 0)) (list 0 3 27 86 3 -1 -1 -1))
+         (snapshot 1 2 1 d (list -10 1 11 68 1 -1 -1 -1)) (snapshot 1 2 2 d (list 0 2 22 68 2 -1 -1 -1))
+         (snapshot 2 2 1 p (list -10 1 16 0 1 -1 -1 196608)) (snapshot 2 2 2 p (list 0 2 29 80 2 -1 -1 196608))
+         (snapshot 1 3 2 (append v (list 99 0 0 0 4)) (list 0 3 23 99 2 -1 -1 -1)))))
+
+;; Backing bytes cannot complete an argument count or a NULL length outside the span.
+(def- short-headers () -> bool
+  (and (= (pg/pgwire-validate (bytes (list 66 0 0 0 8 0 0 0 0 0 1)) 0 9 0 9 1 1) -7)
+       (= (pg/pgwire-validate (bytes (list 70 0 0 0 10 0 0 0 1 0 0 0 1)) 0 11 0 11 1 1) -7)
+       (= (pg/pgwire-validate (bytes (list 68 0 0 0 9 0 1 255 255 255 255)) 0 10 1 10 1 1) -8)))
+
+;; The second pair must fit the cap. Read the protocol relative to the packet start.
+(def- startup-span () -> bool
+  (let ((xs (list 0 0 0 27 0 3 0 0 117 115 101 114 0 97 0 100 97 116 97 98 97 115 101 0 98 0 0)))
+    (and (= (pg/pgwire-validate (bytes xs) 0 27 2 27 1 1) -4)
+         (registers (pg/pgwire-validate-into (bytes (append (list 9 8 7) xs)) 3 27 2 27 1 2 (i64-vec-make 8 42))
+                    0 (list 0 1 27 0 2 -1 -1 196608)))))
+
+;; Walk both column descriptors. A truncated first column must stop recursion
+;; immediately; a truncated second column must not commit a partial count.
+(def- row-shapes () -> bool
+  (let ((a (list 97 0 0 0 0 0 0 0 0 0 0 25 255 255 255 255 255 255 0 0))
+        (b (list 98 0 0 0 0 0 0 0 0 0 0 23 0 4 255 255 255 255 0)))
+    (and (snapshot 1 1 2 (append (list 84 0 0 0 46 0 2) (append a (append b (list 1))))
+                   (list 0 1 47 84 2 -1 -1 -1))
+         (msg 1 84 -8 (append (list 0 2) (append a b))) (msg 1 84 -8 (list 0 2 0))
+         (snapshot 1 1 0 (list 84 0 0 0 6 0 0) (list 0 1 7 84 0 -1 -1 -1))
+         (snapshot 1 1 0 (list 68 0 0 0 6 0 0) (list 0 1 7 68 0 -1 -1 -1))
+         (msg 1 84 -8 nil) (msg 1 68 -8 nil) (msg 1 84 -8 (list 0)) (msg 1 68 -8 (list 0))
+         (raw 1 -8 (list 68 0 0 0 10 0 2 0 0 0 0))
+         (raw 1 -8 (list 68 0 0 0 14 0 2 0 0 0 0 255 255 255 254))
+         (msg 1 84 -5 (list 0 0 0)) (msg 1 68 -5 (list 0 0 0)))))
+
+;; Distinguish a missing list, missing field terminator and missing final sentinel.
+(def- field-ends () -> bool
+  (and (msg 1 69 -8 nil) (msg 1 78 -8 nil) (msg 1 69 -6 (list 77)) (msg 1 69 -6 (list 77 97))
+       (msg 1 69 -8 (list 77 0)) (msg 1 69 -8 (list 77 97 0)) (msg 1 69 0 (list 77 0 0))
+       (msg 1 82 -8 (list 0 0 0 10)) (msg 1 82 -8 (list 0 0 0 10 65 0))))
+
+;; Two arguments, one empty and one NULL. Neither format count is a field count.
+(def- argument-formats () -> bool
+  (let ((args (list 0 2 0 0 0 0 255 255 255 255)))
+    (and (snapshot 0 1 2 (append (list 66 0 0 0 26 0 0 0 2 0 0 0 1) (append args (list 0 1 0 1)))
+                   (list 0 1 27 66 2 -1 -1 -1))
+         (msg 0 66 0 (list 0 0 0 0 0 0 0 1 0 1))
+         (msg 0 66 0 (append (list 0 0 0 1 0 1) (append args (list 0 0))))
+         (snapshot 0 1 2 (append (list 70 0 0 0 26 0 0 0 1 0 2 0 0 0 1) (append args (list 0 1)))
+                   (list 0 1 27 70 2 -1 -1 -1))
+         (msg 0 70 0 (append (list 0 0 0 1 0 1 0 1) (append args (list 0 0))))
+         (raw 0 -7 (list 70 0 0 0 15 0 0 0 1 0 0 0 0 0 1 9))
+         (msg 0 70 -7 (list 0 0 0 1 0 0 0 0 0)))))
+
+;; Only P and S name objects. A backing byte beyond the span is not a kind.
+(def- object-kind ((tag i64)) -> bool
+  (and (msg 0 tag -7 nil) (msg 0 tag -7 (list 84 0)) (msg 0 tag -7 (list 90 0))
+       (msg 0 tag -7 (list 81 0)) (msg 0 tag 0 (list 80 0)) (msg 0 tag 0 (list 83 0))
+       (= (pg/pgwire-validate (bytes (list tag 0 0 0 4 83 0)) 0 5 0 5 1 0) -7)))
+
+;; Raw SCRAM needs a value after the equals sign and valid text throughout.
+(def- attributes () -> bool
+  (and (msg 0 112 -7 (list 99 61)) (msg 0 112 0 (list 99 61 97)) (msg 0 112 0 (list 99 61 97 98))
+       (msg 0 112 -7 (list 99 60 97)) (msg 0 112 -7 (list 99 62 97)) (msg 0 112 -7 (list 99 61 255))))
+
+;; Adjacent tags cannot alias v, t, Authentication or ReadyForQuery. Only the
+;; frontend treats an embedded zero tag as an out-of-sequence startup.
+(def- dispatch () -> bool
+  (and (msg 1 117 -3 nil) (msg 1 119 -3 nil) (msg 0 49 -3 nil) (msg 1 49 0 nil)
+       (msg 1 118 -8 nil) (msg 1 116 -8 nil)
+       (snapshot 1 1 1 (list 118 0 0 0 14 0 0 0 1 0 0 0 1 97 0) (list 0 1 15 118 1 -1 -1 -1))
+       (snapshot 1 1 1 (list 116 0 0 0 10 0 1 0 0 0 23) (list 0 1 11 116 1 -1 -1 -1))
+       (snapshot 1 1 0 (list 67 0 0 0 7 79 75 0) (list 0 1 8 67 0 -1 -1 -1))
+       (snapshot 1 1 0 (list 99 0 0 0 4) (list 0 1 5 99 0 -1 -1 -1))
+       (snapshot 0 1 0 (list 99 0 0 0 4) (list 0 1 5 99 0 -1 -1 -1))
+       (snapshot 1 4 0 (list 82 0 0 0 8 0 0 0 3 90 0 0 0 5 84 67 0 0 0 7 79 75 0 99 0 0 0 4)
+                 (list 0 4 28 99 0 3 84 -1))
+       (snapshot 1 2 0 (list 99 0 0 0 4 0 0 0 0 4) (list -3 1 5 99 0 -1 -1 -1))
+       (snapshot 0 2 0 (list 99 0 0 0 4 0 0 0 0 4) (list -11 1 5 99 0 -1 -1 -1))
+       (snapshot 0 1 0 (list 0 0 0 0 4) (list -3 0 0 -1 0 -1 -1 -1))))
+
+;; Reset only the available prefix, including a one-word dirty output.
+(def- scratch ((k i64) (want (list i64))) -> bool
+  (let ((m (pg/pgwire-validate-into (bytes (list 83 0 0 0 4)) 0 5 0 5 1 0 (i64-vec-make k 42))))
+    (and (= (pg/pgwire-meta-rc m) (if (< k 8) -1 0)) (registers m 0 want))))
+
+;; High and low word truncation must not turn invalid rows into fetch-all.
+;; A non-ASCII leading scalar must be scanned from its first octet.
+(def- execute-bounds () -> bool
+  (let ((z (bytes nil)) (u (bytes (list 194 160 9 10 13))))
+    (and (= (u8-vec-len (pg/pgwire-encode-execute z 4294967296)) 0)
+         (= (u8-vec-len (pg/pgwire-encode-execute z -4294967296)) 0)
+         (= (u8-vec-len (pg/pgwire-encode-execute z 2147483648)) 0)
+         (= (u8-vec-len (pg/pgwire-encode-execute (bytes (list 0)) 0)) 0)
+         (golden (pg/pgwire-encode-execute u 0) 0 (list 69 0 0 0 14 194 160 9 10 13 0 0 0 0 0)))))
+
+;; Exercise both a valid binary row and malformed sentinel on every iteration.
+(def- probe ((a &u8-vec) (b &u8-vec) (m !i64-vec) (n i64) (acc i64)) -> i64
+  (if (<= n 0) acc
+    (let* (((x !i64-vec) (pg/pgwire-validate-into a 0 11 1 11 1 1 m)) (rc (pg/pgwire-meta-rc x))
+           ((y !i64-vec) (pg/pgwire-validate-into b 0 11 1 11 1 1 x)) (bad (pg/pgwire-meta-rc y)))
+      (probe a b y (- n 1) (+ acc (if (and (= rc 0) (= bad -8)) 1 0))))))
+
+;; Compare ALLOC_BYTES at n=100000 and n=200000 (same CLI argument width).
+(def gc-probe ((n i64)) -> i64
+  (probe (bytes (list 68 0 0 0 10 0 1 255 255 255 255))
+         (bytes (list 68 0 0 0 10 0 1 255 255 255 254)) (pg/pgwire-meta-new) n 0))
+
+;; Large tail-recursion stress: every five bytes advance exactly one message.
+(def- many ((d !u8-vec) (i i64)) -> !u8-vec
+  (if (<= i 0) d (many (u8-vec-set (u8-vec-set d (- i 5) 83) (- i 1) 4) (- i 5))))
+
+;; Check the linear walk and constant-stack behavior on a 100 KiB stream.
+(def- linear () -> bool
+  (let* ((b (many (u8-vec-make 100000 0) 100000))
+         (m (pg/pgwire-validate-into b 0 100000 0 100000 20000 0 (pg/pgwire-meta-new))))
+    (and (= (pg/pgwire-meta-rc m) 0) (= (i64-vec-ref m 1) 20000) (= (i64-vec-ref m 2) 100000))))
+
+;; A named failure is required by the runtime non-equivalence gate.
+(def main () -> str
+  (cond ((not (cumulative)) (error "pgwire_test: cumulative fields"))
+        ((not (short-headers)) (error "pgwire_test: short headers"))
+        ((not (startup-span)) (error "pgwire_test: startup span"))
+        ((not (row-shapes)) (error "pgwire_test: row shapes"))
+        ((not (field-ends)) (error "pgwire_test: diagnostic ends"))
+        ((not (argument-formats)) (error "pgwire_test: argument formats"))
+        ((not (and (object-kind 68) (object-kind 67))) (error "pgwire_test: object kind"))
+        ((not (attributes)) (error "pgwire_test: password attributes"))
+        ((not (dispatch)) (error "pgwire_test: tag dispatch"))
+        ((not (and (scratch 0 nil) (scratch 1 (list -1)) (scratch 7 (list -1 0 0 -1 0 -1 -1))
+                   (scratch 8 (list 0 1 5 83 0 -1 -1 -1)) (scratch 9 (list 0 1 5 83 0 -1 -1 -1 42))))
+         (error "pgwire_test: scratch reset"))
+        ((not (execute-bounds)) (error "pgwire_test: execute bounds"))
+        ((not (client-goldens)) (error "pgwire_test: client encoders"))
+        ((not (server-goldens)) (error "pgwire_test: server encoders"))
+        ((not (limits)) (error "pgwire_test: limits")) ((not (initial)) (error "pgwire_test: startup"))
+        ((not (terminal)) (error "pgwire_test: terminal")) ((not (whitespace)) (error "pgwire_test: whitespace"))
+        ((not (counts)) (error "pgwire_test: counts")) ((not (negotiate)) (error "pgwire_test: negotiate"))
+        ((not (strings)) (error "pgwire_test: UTF-8")) ((not (client)) (error "pgwire_test: frontend"))
+        ((not (fastpath)) (error "pgwire_test: fastpath"))
+        ((not (auth)) (error "pgwire_test: auth")) ((not (diagnostics)) (error "pgwire_test: fields"))
+        ((not (server)) (error "pgwire_test: backend")) ((not (streams)) (error "pgwire_test: streams"))
+        ((not (= (gc-probe 2000) 2000)) (error "pgwire_test: reuse"))
+        ((not (linear)) (error "pgwire_test: linear")) (t "PGWIRE_CHECKED_OK ALL_TESTS_PASSED")))

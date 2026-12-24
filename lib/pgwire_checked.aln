@@ -1,0 +1,556 @@
+;;; PostgreSQL protocol 3.0, bounded unidirectional message streams.
+;;; No transport, authentication, SQL interpretation or session negotiation.
+;;; Inspired by the checked-codec methodology of https://github.com/anthropics/rattle.
+;;; Metadata: rc, committed messages, consumed bytes, last tag (0 for startup),
+;;; total fields, last auth code, last ready byte, startup protocol. Absent = -1.
+;;; Fields count parameter pairs, OIDs, values, columns, mechanisms and diagnostics;
+;;; format arrays must fit the remaining allowance but do not debit it.
+;;; Errors preserve only the valid prefix.
+;;; Validate one frame with max-msgs=1. Caps are inclusive; zero is a real cap.
+;;; Encoders take unquoted byte vectors (without terminators), returning an empty
+;;; vector for invalid inputs. The reusable validator never materializes strings.
+(module pgwire_checked
+  (export FLAG-BACKEND FLAG-EXPECT-STARTUP FLAG-FORBID-CLEARTEXT-AUTH
+          FLAG-FORBID-SIMPLE-QUERY FLAG-FORBID-COPY pgwire-meta-new pgwire-meta-rc
+          pgwire-validate-into pgwire-validate pgwire-encode-startup pgwire-encode-ssl-request
+          pgwire-encode-cancel-request pgwire-encode-query pgwire-encode-parse pgwire-encode-bind
+          pgwire-encode-execute pgwire-encode-sync pgwire-encode-terminate pgwire-encode-auth-ok
+          pgwire-encode-auth-md5 pgwire-encode-row-description pgwire-encode-data-row
+          pgwire-encode-command-complete pgwire-encode-ready-for-query pgwire-encode-error-response)
+
+  ;; Select server messages instead of client messages.
+  (def FLAG-BACKEND () -> i64 1)
+
+  ;; Require one untagged initial frame on the frontend.
+  (def FLAG-EXPECT-STARTUP () -> i64 2)
+
+  ;; Block cleartext and legacy MD5 password challenges.
+  (def FLAG-FORBID-CLEARTEXT-AUTH () -> i64 4)
+
+  ;; Block the simple query path (not a substitute for parameter binding).
+  (def FLAG-FORBID-SIMPLE-QUERY () -> i64 8)
+
+  ;; Block COPY traffic, respecting overloaded direction-specific tags.
+  (def FLAG-FORBID-COPY () -> i64 16)
+
+  ;; Test a policy bit.
+  (def- enabled ((f i64) (bit i64)) -> bool (not (= (fxand f bit) 0)))
+
+  ;; Total byte reader; frame checks are separate from backing-store bounds.
+  (def- octet ((b &u8-vec) (p i64)) -> i64
+    (if (and (>= p 0) (< p (u8-vec-len b))) (u8-vec-ref b p) 0))
+
+  ;; Total register access, including undersized output buffers.
+  (def- slot ((m &i64-vec) (i i64)) -> i64
+    (if (and (>= i 0) (< i (i64-vec-len m))) (i64-vec-ref m i) -1))
+
+  ;; Mutate only in-bounds registers.
+  (def- record-at ((m !i64-vec) (i i64) (v i64)) -> !i64-vec
+    (if (and (>= i 0) (< i (i64-vec-len m))) (i64-vec-set m i v) m))
+
+  ;; Network-order unsigned short, after checking room in the local frame.
+  (def- short-at ((b &u8-vec) (p i64)) -> i64
+    (+ (* 256 (octet b p)) (octet b (+ p 1))))
+
+  ;; Read unsigned, so 0xffffffff is the only NULL and never a negative offset.
+  (def- word-at ((b &u8-vec) (p i64)) -> i64
+    (+ (* 65536 (short-at b p)) (short-at b (+ p 2))))
+
+  ;; UTF-8 continuation octet.
+  (def- cont ((x i64)) -> bool (and (>= x 128) (<= x 191)))
+
+  ;; Non-ASCII scalar width or zero. Reject C1 controls too.
+  (def- width ((x i64) (y i64) (z i64) (w i64)) -> i64
+    (cond
+      ((or (< x 194) (> x 244) (not (cont y))) 0)
+      ((< x 224) (if (and (= x 194) (< y 160)) 0 2))
+      ((not (cont z)) 0)
+      ((< x 240) (if (or (and (= x 224) (< y 160)) (and (= x 237) (> y 159))) 0 3))
+      ((or (not (cont w)) (and (= x 240) (< y 144)) (and (= x 244) (> y 143))) 0)
+      (t 4)))
+
+  ;; Missing continuation bytes cannot match the continuation range.
+  (def- look ((b &u8-vec) (p i64) (end i64)) -> i64
+    (if (< p end) (octet b p) 0))
+
+  ;; Avoid speculative multi-byte loads on ASCII, including the terminator.
+  (def- text-step ((b &u8-vec) (p i64) (end i64) (raw bool)) -> i64
+    (let ((x (octet b p)))
+      (cond ((= x 0) (if raw -6 0))
+            ((< x 128) (if (or (and (>= x 32) (<= x 126)) (= x 9) (= x 10) (= x 13)) 1 -6))
+            (t (let ((k (width x (look b (+ p 1) end) (look b (+ p 2) end) (look b (+ p 3) end))))
+                 (if (= k 0) -6 k))))))
+
+  ;; Return the exclusive C-string end, or validate a bare text span when raw.
+  (def- text-loop ((b &u8-vec) (p i64) (end i64) (raw bool) (rem i64)) -> i64
+    (requires (>= rem 0))
+    (decreases rem)
+    (cond
+      ((>= p end) (if raw end -6))
+      ((<= rem 0) -6)
+      (t (let ((k (text-step b p end raw)))
+           (cond ((< k 0) -6) ((= k 0) (+ p 1)) (t (text-loop b (+ p k) end raw (- rem 1))))))))
+
+  ;; Propagate a failed preceding string without reading at a negative offset.
+  (def- cstr ((b &u8-vec) (p i64) (end i64)) -> i64
+    (cond ((< p 0) -6) ((>= p end) -6) (t (text-loop b p end nil (- end p)))))
+
+  ;; Exactly one remaining string: distinguish missing NUL from trailing junk.
+  (def- last-string ((b &u8-vec) (p i64) (end i64)) -> i64
+    (let ((q (cstr b p end))) (cond ((< q 0) -6) ((= q end) 0) (t -5))))
+
+  ;; Recognize user and database byte-for-byte, without hashing or allocation.
+  (def- key-bit ((b &u8-vec) (p i64) (q i64)) -> i64
+    (cond
+      ((and (= (- q p) 5) (= (octet b p) 117) (= (octet b (+ p 1)) 115)
+            (= (octet b (+ p 2)) 101) (= (octet b (+ p 3)) 114)) 1)
+      ((and (= (- q p) 9) (= (word-at b p) 1684108385) (= (word-at b (+ p 4)) 1650553701)) 2)
+      (t 0)))
+
+  ;; Reserve the trailing zero for the empty-list terminator, never a value.
+  (def- pairs ((b &u8-vec) (p i64) (stop i64) (cap i64) (seen i64) (n i64) (rem i64)) -> i64
+    (requires (>= rem 0))
+    (decreases rem)
+    (cond
+      ((= p stop) (if (enabled seen 1) n -4))
+      ((<= rem 0) -4)
+      ((or (> p stop) (>= n cap) (= (octet b p) 0)) -4)
+      (t (let* ((q (cstr b p stop)) (r (cstr b q stop)) (bit (key-bit b p q)))
+           (if (or (< r 0) (enabled seen bit) (and (= bit 1) (<= r (+ q 1)))) -4
+             (pairs b r stop cap (fxor seen bit) (+ n 1) (- rem 1)))))))
+
+  ;; Initial protocol discriminator and exact special request lengths.
+  (def- startup-size ((code i64) (size i64)) -> i64
+    (cond
+      ((= code 196608) (if (>= size 8) 0 -3))
+      ((or (= code 80877103) (= code 80877104)) (if (= size 8) 0 -3))
+      ((= code 80877102) (if (= size 16) 0 -3))
+      (t -3)))
+
+  ;; A nonzero final byte violates framing; malformed pairs are a separate error.
+  (def- startup ((b &u8-vec) (p i64) (end i64) (code i64) (cap i64)) -> i64
+    (cond
+      ((< (startup-size code (- end p)) 0) -3)
+      ((not (= code 196608)) 0)
+      ((<= (- end p) 8) -4)
+      ((not (= (octet b (- end 1)) 0)) -3)
+      (t (pairs b (+ p 8) (- end 1) cap 0 0 (- end p)))))
+
+  ;; Convert a wire length to a safe advance, or the direction's error.
+  (def- value-size ((size i64) (room i64) (err i64)) -> i64
+    (cond ((= size 4294967295) 0)
+          ((or (> size 2147483647) (> size room)) err)
+          (t size)))
+
+  ;; Read the four octets only when the complete signed length fits.
+  (def- value-end ((b &u8-vec) (p i64) (end i64) (err i64)) -> i64
+    (if (or (< p 0) (< (- end p) 4)) err
+      (let* ((data-start (+ p 4)) (remaining (- end data-start))
+             (wire-length (word-at b p)) (size (value-size wire-length remaining err)))
+        (if (< size 0) err (+ data-start size)))))
+
+  ;; Walk Bind or DataRow binary values and return the next offset.
+  (def- values-end ((b &u8-vec) (p i64) (end i64) (err i64) (rem i64)) -> i64
+    (requires (>= rem 0))
+    (decreases rem)
+    (if (<= rem 0) p
+      (let ((q (value-end b p end err)))
+        (if (< q 0) err (values-end b q end err (- rem 1))))))
+
+  ;; Text COPY permits only zero; binary COPY, Bind and FunctionCall allow 0 or 1.
+  (def- formats ((b &u8-vec) (p i64) (limit i64) (rem i64)) -> bool
+    (requires (>= rem 0))
+    (decreases rem)
+    (cond ((<= rem 0) t) ((> (short-at b p) limit) nil)
+          (t (formats b (+ p 2) limit (- rem 1)))))
+
+  ;; Check a count-prefixed format array before entering the loop.
+  (def- formats-end ((b &u8-vec) (p i64) (end i64) (cap i64) (err i64) (limit i64)) -> i64
+    (if (< (- end p) 2) err
+      (let* ((n (short-at b p)) (q (+ p 2)) (k (* n 2)))
+        (cond ((> n 32767) err) ((> n cap) -10) ((> k (- end q)) err)
+              ((> n 0) (if (formats b q limit n) (+ q k) err)) (t q)))))
+
+  ;; Require exact consumption, retaining any nested error code.
+  (def- finish ((p i64) (end i64) (n i64)) -> i64
+    (cond ((< p 0) p) ((= p end) n) (t -5)))
+
+  ;; Parse or ParameterDescription: count followed by exactly that many OIDs.
+  (def- oids ((b &u8-vec) (p i64) (end i64) (cap i64) (err i64)) -> i64
+    (cond ((< p 0) -6) ((< (- end p) 2) err)
+          (t (let ((n (short-at b p)))
+               (cond ((> n 32767) err) ((> n cap) -10) ((not (= (- end p) (+ 2 (* n 4)))) err) (t n))))))
+
+  ;; Bind parameter format count must be zero, one, or the parameter count.
+  (def- bind-body ((b &u8-vec) (p i64) (end i64) (cap i64)) -> i64
+    (if (< p 0) -6
+      (let ((q (formats-end b p end cap -7 1)))
+        (cond ((< q 0) q) ((< (- end q) 2) -7)
+              (t (let ((nf (short-at b p)) (n (short-at b q)))
+                   (cond ((> n 32767) -7) ((> n cap) -10) ((and (> nf 1) (not (= nf n))) -7)
+                         (t (let ((r (if (> n 0) (values-end b (+ q 2) end -7 n) (+ q 2))))
+                              (if (< r 0) r (finish (formats-end b r end cap -7 1) end n)))))))))))
+
+  ;; 'p' is overloaded. Accept passwords, mechanism + signed initial length,
+  ;; and unterminated SCRAM attribute responses. No opaque GSS token guessing.
+  (def- password ((b &u8-vec) (p i64) (end i64)) -> i64
+    (let ((q (cstr b p end)))
+      (cond
+        ((= q end) 0)
+        ((< q 0) (if (and (>= (- end p) 3) (= (octet b (+ p 1)) 61)
+                           (= (text-loop b p end t (- end p)) end)) 0 -7))
+        ((or (= q (+ p 1)) (< (- end q) 4)) -7)
+        (t (let ((room (- (- end q) 4)))
+             (if (= (value-size (word-at b q) room -7) room) 0 -7))))))
+
+  ;; Check Execute's nonnegative signed row limit after the portal name.
+  (def- execute-body ((b &u8-vec) (p i64) (end i64)) -> i64
+    (cond ((< p 0) -6) ((not (= (- end p) 4)) -7)
+          ((> (word-at b p) 2147483647) -7) (t 0)))
+
+  ;; FunctionCall uses an OID, argument formats and values, then one result format.
+  (def- function-call ((b &u8-vec) (p i64) (end i64) (cap i64)) -> i64
+    (let ((q (formats-end b (+ p 4) end cap -7 1)))
+      (cond ((< q 0) q) ((< (- end q) 2) -7)
+            (t (let ((n (short-at b q)) (nf (short-at b (+ p 4))))
+                 (cond ((> n 32767) -7) ((> n cap) -10) ((and (> nf 1) (not (= nf n))) -7)
+                       (t (let ((r (if (> n 0) (values-end b (+ q 2) end -7 n) (+ q 2))))
+                            (if (or (< r 0) (not (= (- end r) 2)) (> (short-at b r) 1)) -7 n)))))))))
+
+  ;; Frontend-only tag dispatch. Return a field count, not a byte cursor.
+  (def- frontend ((b &u8-vec) (p i64) (end i64) (tag i64) (cap i64)) -> i64
+    (cond
+      ((or (= tag 83) (= tag 72) (= tag 88)) (finish p end 0))
+      ((or (= tag 81) (= tag 102)) (last-string b p end))
+      ((= tag 80) (oids b (cstr b (cstr b p end) end) end cap -7))
+      ((= tag 66) (bind-body b (cstr b (cstr b p end) end) end cap))
+      ((= tag 69) (execute-body b (cstr b p end) end))
+      ((or (= tag 68) (= tag 67))
+       (if (and (< p end) (or (= (octet b p) 83) (= (octet b p) 80)))
+         (last-string b (+ p 1) end) -7))
+      ((= tag 112) (password b p end))
+      ((= tag 70) (function-call b p end cap))
+      (t -3)))
+
+  ;; ErrorResponse/NoticeResponse field identifiers from protocol 3.0.
+  (def- diagnostic-tag ((b &u8-vec) (p i64)) -> bool
+    (let ((x (octet b p)))
+      (or (= x 83) (= x 86) (= x 67) (= x 77) (= x 68) (= x 72) (= x 80) (= x 112)
+          (= x 113) (= x 87) (= x 115) (= x 116) (= x 99) (= x 100) (= x 110)
+          (= x 70) (= x 76) (= x 82))))
+
+  ;; Both tagged diagnostics and untagged SASL mechanism lists end with zero.
+  (def- fields ((b &u8-vec) (p i64) (end i64) (cap i64) (tagged bool) (n i64) (rem i64)) -> i64
+    (requires (>= rem 0))
+    (decreases rem)
+    (cond
+      ((<= rem 0) -8)
+      ((>= p end) -8)
+      ((= (octet b p) 0) (if (= n 0) -8 (finish (+ p 1) end n)))
+      ((>= n cap) -10)
+      ((and tagged (not (diagnostic-tag b p))) -8)
+      (t (let ((q (cstr b (if tagged (+ p 1) p) end)))
+           (if (< q 0) -6 (fields b q end cap tagged (+ n 1) (- rem 1)))))))
+
+  ;; Fixed and opaque authentication payloads. Code 10 is walked separately.
+  (def- auth-size ((code i64) (size i64) (deny bool)) -> i64
+    (cond
+      ((and deny (or (= code 3) (= code 5))) -9)
+      ((or (= code 0) (= code 2) (= code 3) (= code 6) (= code 7) (= code 9))
+       (if (= size 4) 0 -8))
+      ((= code 5) (if (= size 8) 0 -8))
+      ((or (= code 8) (= code 11) (= code 12)) (if (> size 4) 0 -8))
+      (t -8)))
+
+  ;; A field's format comes after table, attribute, type, length and typmod.
+  (def- column-end ((b &u8-vec) (p i64) (end i64)) -> i64
+    (let ((metadata (cstr b p end)))
+      (cond ((< metadata 0) -6) ((< (- end metadata) 18) -8)
+            (t (let* ((format-pos (+ metadata 16)) (format-code (short-at b format-pos)))
+                 (if (or (= format-code 0) (= format-code 1)) (+ format-pos 2) -8))))))
+
+  ;; Each RowDescription name is followed by 18 bytes, format last.
+  (def- rows-end ((b &u8-vec) (p i64) (end i64) (rem i64)) -> i64
+    (requires (>= rem 0))
+    (decreases rem)
+    (if (<= rem 0) p
+      (let ((q (column-end b p end)))
+        (if (< q 0) q (rows-end b q end (- rem 1))))))
+
+  ;; Fixed backend responses and transaction status byte.
+  (def- fixed-back ((tag i64) (size i64) (status i64)) -> i64
+    (cond
+      ((= tag 90) (if (and (= size 1) (or (= status 73) (= status 84) (= status 69))) 0 -5))
+      ((= tag 75) (if (= size 8) 0 -5))
+      ((or (= tag 49) (= tag 50) (= tag 51) (= tag 73) (= tag 110) (= tag 115))
+       (if (= size 0) 0 -5))
+      (t -3)))
+
+  ;; Direction-specific COPY response tags; H means Flush on the frontend.
+  (def- copy-response ((tag i64)) -> bool (or (= tag 71) (= tag 72) (= tag 87)))
+
+  ;; NegotiateProtocolVersion has a counted list, not a sentinel-terminated list.
+  (def- options-end ((b &u8-vec) (p i64) (end i64) (rem i64)) -> i64
+    (requires (>= rem 0))
+    (decreases rem)
+    (if (<= rem 0) p
+      (let ((q (cstr b p end)))
+        (if (< q 0) -6 (options-end b q end (- rem 1))))))
+
+  ;; Decode both Int32 words before walking any unrecognized option names.
+  (def- negotiate ((b &u8-vec) (p i64) (end i64) (cap i64)) -> i64
+    (if (< (- end p) 8) -8
+      (let ((n (word-at b (+ p 4))))
+        (cond ((or (> (word-at b p) 2147483647) (> n 2147483647)) -8)
+              ((> n cap) -10)
+              (t (finish (if (> n 0) (options-end b (+ p 8) end n) (+ p 8)) end n))))))
+
+  ;; Backend-only dispatch, including NotificationResponse and FunctionCallResponse.
+  (def- backend ((b &u8-vec) (p i64) (end i64) (tag i64) (cap i64) (f i64)) -> i64
+    (let ((size (- end p)))
+      (cond
+        ((< size 0) -8)
+        ((= tag 82)
+         (if (< size 4) -8
+           (let ((code (word-at b p)))
+             (if (= code 10) (fields b (+ p 4) end cap nil 0 size)
+               (auth-size code size (enabled f (FLAG-FORBID-CLEARTEXT-AUTH)))))))
+        ((or (= tag 84) (= tag 68))
+         (if (< size 2) -8
+           (let ((n (short-at b p)))
+             (cond ((> n 32767) -8) ((> n cap) -10)
+               ((> n 0) (finish (if (= tag 84) (rows-end b (+ p 2) end n)
+                                  (values-end b (+ p 2) end -8 n)) end n))
+               (t (finish (+ p 2) end 0))))))
+        ((or (= tag 69) (= tag 78)) (fields b p end cap t 0 size))
+        ((= tag 83) (last-string b (cstr b p end) end))
+        ((= tag 65) (if (< size 4) -8 (last-string b (cstr b (+ p 4) end) end)))
+        ((= tag 67) (last-string b p end))
+        ((= tag 118) (negotiate b p end cap))
+        ((= tag 116) (oids b p end cap -8))
+        ((= tag 86) (if (< cap 1) -10 (finish (values-end b p end -8 1) end 1)))
+        ((copy-response tag)
+         (if (or (< size 3) (> (octet b p) 1)) -8
+           (finish (formats-end b (+ p 1) end cap -8 (octet b p)) end (short-at b (+ p 1)))))
+        (t (fixed-back tag size (look b p end))))))
+
+  ;; Policy runs after framing, before interpreting or scanning payload bytes.
+  (def- blocked ((tag i64) (back bool) (f i64)) -> bool
+    (or (and (not back) (= tag 81) (enabled f (FLAG-FORBID-SIMPLE-QUERY)))
+        (and (enabled f (FLAG-FORBID-COPY))
+             (or (= tag 100) (= tag 99) (if back (copy-response tag) (= tag 102))))))
+
+  ;; Shared payload handling for CopyData (opaque) and CopyDone (empty).
+  (def- payload ((b &u8-vec) (p i64) (end i64) (tag i64) (cap i64) (f i64)) -> i64
+    (let ((back (enabled f (FLAG-BACKEND))))
+      (cond ((blocked tag back f) -9) ((= tag 100) 0) ((= tag 99) (finish p end 0))
+            (back (backend b p end tag cap f)) (t (frontend b p end tag cap)))))
+
+  ;; Allocate one reusable eight-word register file.
+  (def pgwire-meta-new () -> !i64-vec (i64-vec-make 8 -1))
+
+  ;; Undersized metadata is always invalid, including an empty vector.
+  (def pgwire-meta-rc ((m &i64-vec)) -> i64
+    (if (< (i64-vec-len m) 8) -1 (slot m 0)))
+
+  ;; Clear stale registers before any argument checks; preserve caller tail.
+  (def- reset ((m !i64-vec) (rem i64)) -> !i64-vec
+    (requires (>= rem 0))
+    (decreases rem)
+    (if (<= rem 0) m
+      (let ((i (- rem 1)))
+        (reset (record-at m i (if (or (= i 1) (= i 2) (= i 4)) 0 -1)) (- rem 1)))))
+
+  ;; Zero means proceed. Only form an absolute end after subtraction checks.
+  (def- preflight ((n i64) (off i64) (size i64) (f i64) (bytes i64) (msgs i64) (cap i64)) -> i64
+    (cond
+      ((or (< off 0) (< size 0) (< f 0) (> f 31) (< bytes 0) (< msgs 0) (< cap 0)) -1)
+      ((or (> off n) (> size (- n off)) (< size 4) (> size bytes)) -2)
+      (t 0)))
+
+  ;; Classify lengths before advancing. Oversized signed words cannot wrap.
+  (def- frame-size ((size i64) (room i64) (initial bool)) -> i64
+    (cond ((or (> size room) (> size 2147483647)) -2)
+          (initial (if (< size 8) -3 0)) ((< size 4) -5) (t 0)))
+
+  ;; Update only after the entire message checked successfully.
+  (def- commit-frame ((m !i64-vec) (b &u8-vec) (p i64) (used i64) (tag i64)
+                      (n i64) (back bool) (initial bool)) -> !i64-vec
+    (let* ((count (+ 1 (slot m 1))) (total (+ n (slot m 4)))
+           ((a !i64-vec) (record-at (record-at m 1 count) 2 used))
+           ((d !i64-vec) (record-at (record-at a 3 tag) 4 total)))
+      (cond (initial (record-at d 7 (word-at b (+ p 4))))
+            ((and back (= tag 82)) (record-at d 5 (word-at b (+ p 5))))
+            ((and back (= tag 90)) (record-at d 6 (octet b (+ p 5))))
+            (t d))))
+
+  ;; Terminate, cancel and transport negotiation end a frontend plaintext span.
+  (def- terminal ((m &i64-vec)) -> bool
+    (or (= (slot m 3) 88) (>= (slot m 7) 80877102)))
+
+  ;; Consume exactly one frame. Register zero holds the next cursor or an error.
+  (def- step ((b &u8-vec) (off i64) (p i64) (end i64) (f i64) (cap i64) (m !i64-vec)) -> !i64-vec
+    (let* ((back (enabled f 1)) (initial (and (not back) (= p off) (enabled f (FLAG-EXPECT-STARTUP))))
+           (h (if initial p (+ p 1))) (tag (if initial 0 (octet b p))))
+      (cond
+        ((and (not back) (> p off) (or (terminal m) (= tag 0))) (record-at m 0 -11))
+        ((< (- end h) 4) (record-at m 0 (if (= p off) -2 -11)))
+        (t (let* ((size (word-at b h)) (rc (frame-size size (- end h) initial)))
+             (if (< rc 0) (record-at m 0 rc)
+               (let* ((q (+ h size))
+                      (n (if initial (startup b p q (word-at b (+ p 4)) cap)
+                           (payload b (+ h 4) q tag cap f))))
+                 (if (< n 0) (record-at m 0 n)
+                   (record-at (commit-frame m b p (- q off) tag n back initial) 0 q)))))))))
+
+  ;; The field cap is stream-wide. Reset starts at zero, and each committed
+  ;; count fits the remaining allowance, so the subtraction stays nonnegative.
+  (def- stream ((b &u8-vec) (off i64) (p i64) (end i64) (f i64) (msgs i64) (cap i64)
+                (m !i64-vec) (rem i64)) -> !i64-vec
+    (requires (>= rem 0))
+    (decreases rem)
+    (cond ((= p end) (record-at m 0 0))
+          ((<= rem 0) (record-at m 0 -10))
+          ((>= (slot m 1) msgs)
+           (if (and (not (enabled f 1)) (terminal m)) (record-at m 0 -11) (record-at m 0 -10)))
+          (t (let* ((remaining (- cap (slot m 4)))
+                    ((a !i64-vec) (step b off p end f remaining m)) (q (slot a 0)))
+               (if (< q 0) a (stream b off q end f msgs cap a (- rem 1)))))))
+
+  ;; Reusable, allocation-free entry point. Inspect the returned vector, not an alias.
+  (def pgwire-validate-into ((b &u8-vec) (off i64) (size i64) (flags i64) (max-bytes i64)
+                             (max-msgs i64) (max-fields i64) (meta !i64-vec)) -> !i64-vec
+    (let* ((k (i64-vec-len meta)) ((m !i64-vec) (if (< k 8) (if (> k 0) (reset meta k) meta) (reset meta 8)))
+           (rc (preflight (u8-vec-len b) off size flags max-bytes max-msgs max-fields)))
+      (cond ((< k 8) m) ((< size 0) m) ((< rc 0) (record-at m 0 rc))
+            (t (stream b off off (+ off size) flags max-msgs max-fields m size)))))
+
+  ;; Convenience result code for a bounded slice of a receive buffer.
+  (def pgwire-validate ((b &u8-vec) (off i64) (size i64) (flags i64) (max-bytes i64)
+                        (max-msgs i64) (max-fields i64)) -> i64
+    (pgwire-meta-rc (pgwire-validate-into b off size flags max-bytes max-msgs max-fields (pgwire-meta-new))))
+
+  ;; Emit one octet without silently truncating a caller's value.
+  (def- put-byte ((d !u8-vec) (i i64) (v i64)) -> !u8-vec
+    (if (and (>= i 0) (< i (u8-vec-len d)) (>= v 0) (<= v 255)) (u8-vec-set d i v) d))
+
+  ;; Emit one network-order word.
+  (def- word ((d !u8-vec) (i i64) (v i64)) -> !u8-vec
+    (put-byte (put-byte (put-byte (put-byte d i (fxand (fxshr v 24) 255))
+                                  (+ i 1) (fxand (fxshr v 16) 255))
+                        (+ i 2) (fxand (fxshr v 8) 255)) (+ i 3) (fxand v 255)))
+
+  ;; Copy an entire vector backwards, leaving zero-filled terminators intact.
+  (def- copy-loop ((d !u8-vec) (p i64) (b &u8-vec) (rem i64)) -> !u8-vec
+    (requires (>= rem 0))
+    (decreases rem)
+    (if (<= rem 0) d
+      (let ((i (- rem 1))) (copy-loop (put-byte d (+ p i) (octet b i)) p b (- rem 1)))))
+
+  ;; Copy a bounded byte vector into a new frame.
+  (def- emit ((d !u8-vec) (p i64) (b &u8-vec)) -> !u8-vec
+    (let ((n (u8-vec-len b))) (if (> n 0) (copy-loop d p b n) d)))
+
+  ;; Reject internal NULs before composing adjacent variable-length fields.
+  (def- text-ok ((b &u8-vec)) -> bool
+    (let ((n (u8-vec-len b))) (if (< n 0) nil (and (<= n 134217700) (= (text-loop b 0 n t n) n)))))
+
+  ;; Allocate one tagged frame; the length excludes the tag itself.
+  (def- frame ((tag i64) (size i64)) -> !u8-vec
+    (if (and (>= size 5) (<= size 268435456))
+      (word (put-byte (u8-vec-make size 0) 0 tag) 1 (- size 1)) (u8-vec-make 0 0)))
+
+  ;; Fail closed at the encoder boundary, against exactly one frame and the
+  ;; selected direction. This also checks input text in single-string frames.
+  (def- publish ((d !u8-vec) (mode i64)) -> !u8-vec
+    (if (= (pgwire-validate d 0 (u8-vec-len d) mode 268435456 1 65535) 0) d (u8-vec-make 0 0)))
+
+  ;; Emit user then database, followed by the empty key terminator.
+  (def pgwire-encode-startup ((user &u8-vec) (db &u8-vec)) -> !u8-vec
+    (if (and (> (u8-vec-len user) 0) (text-ok user) (text-ok db))
+      (let* ((p (+ 14 (u8-vec-len user))) (n (+ (+ p 11) (u8-vec-len db)))
+             ((a !u8-vec) (word (word (if (and (>= n 25) (<= n 268435456)) (u8-vec-make n 0) (u8-vec-make 0 0)) 0 n) 4 196608))
+             ((b !u8-vec) (emit (word a 8 1970496882) 13 user))
+             ((c !u8-vec) (word (word b p 1684108385) (+ p 4) 1650553701)))
+        (publish (emit c (+ p 9) db) 2)) (u8-vec-make 0 0)))
+
+  ;; SSL negotiation request, not a TLS ClientHello.
+  (def pgwire-encode-ssl-request () -> !u8-vec
+    (publish (word (word (u8-vec-make 8 0) 0 8) 4 80877103) 2))
+
+  ;; Validate both unsigned words of a cancellation key.
+  (def pgwire-encode-cancel-request ((pid i64) (key i64)) -> !u8-vec
+    (if (and (>= pid 0) (<= pid 4294967295) (>= key 0) (<= key 4294967295))
+      (publish (word (word (word (word (u8-vec-make 16 0) 0 16) 4 80877102) 8 pid) 12 key) 2)
+      (u8-vec-make 0 0)))
+
+  ;; Simple query. Do not interpolate user data into SQL.
+  (def pgwire-encode-query ((sql &u8-vec)) -> !u8-vec
+    (publish (emit (frame 81 (+ 6 (u8-vec-len sql))) 5 sql) 0))
+
+  ;; Parse into a named or unnamed statement with inferred parameter types.
+  (def pgwire-encode-parse ((name &u8-vec) (sql &u8-vec)) -> !u8-vec
+    (if (and (text-ok name) (text-ok sql))
+      (let* ((p (+ 6 (u8-vec-len name))) (n (+ (+ p 3) (u8-vec-len sql))))
+        (publish (emit (emit (frame 80 n) 5 name) p sql) 0)) (u8-vec-make 0 0)))
+
+  ;; Bind one binary parameter or NULL to a statement and request text results.
+  (def pgwire-encode-bind ((portal &u8-vec) (name &u8-vec) (value &u8-vec) (is-null bool)) -> !u8-vec
+    (if (and (text-ok portal) (text-ok name) (<= (u8-vec-len value) 268435436))
+      (let* ((q (+ 6 (u8-vec-len portal))) (p (+ (+ q 1) (u8-vec-len name)))
+             (n (if is-null 0 (u8-vec-len value))) (size (+ (+ p 12) n)))
+        (if (> size 268435456) (u8-vec-make 0 0)
+          (let* (((a !u8-vec) (emit (emit (frame 66 size) 5 portal) q name))
+                 ((b !u8-vec) (put-byte (word a p 65537) (+ p 5) 1))
+                 ((c !u8-vec) (word b (+ p 6) (if is-null 4294967295 n))))
+            (publish (if is-null c (emit c (+ p 10) value)) 0)))) (u8-vec-make 0 0)))
+
+  ;; Execute a portal; zero means fetch all rows.
+  (def pgwire-encode-execute ((portal &u8-vec) (rows i64)) -> !u8-vec
+    (if (and (>= rows 0) (<= rows 2147483647) (text-ok portal))
+      (let ((p (+ 6 (u8-vec-len portal))))
+        (publish (word (emit (frame 69 (+ p 4)) 5 portal) p rows) 0)) (u8-vec-make 0 0)))
+
+  ;; Synchronize an extended query cycle.
+  (def pgwire-encode-sync () -> !u8-vec (publish (frame 83 5) 0))
+
+  ;; Terminate the frontend stream.
+  (def pgwire-encode-terminate () -> !u8-vec (publish (frame 88 5) 0))
+
+  ;; AuthenticationOk has an all-zero code.
+  (def pgwire-encode-auth-ok () -> !u8-vec (publish (frame 82 9) 1))
+
+  ;; Frame a legacy challenge with a caller-supplied four-byte salt word.
+  (def pgwire-encode-auth-md5 ((salt i64)) -> !u8-vec
+    (if (and (>= salt 0) (<= salt 4294967295))
+      (publish (word (word (frame 82 13) 5 5) 9 salt) 1) (u8-vec-make 0 0)))
+
+  ;; Describe a single text column, no source table, unspecified typmod.
+  (def pgwire-encode-row-description ((name &u8-vec)) -> !u8-vec
+    (let* ((p (+ 8 (u8-vec-len name)))
+           ((a !u8-vec) (emit (put-byte (frame 84 (+ p 18)) 6 1) 7 name))
+           ((d !u8-vec) (word (word a (+ p 6) 25) (+ p 10) 4294967295)))
+      (publish (put-byte (put-byte d (+ p 14) 255) (+ p 15) 255) 1)))
+
+  ;; One binary-safe value, including the distinction between empty and NULL.
+  (def pgwire-encode-data-row ((value &u8-vec) (is-null bool)) -> !u8-vec
+    (let* ((n (if is-null 0 (u8-vec-len value)))
+           ((d !u8-vec) (word (put-byte (frame 68 (+ 11 n)) 6 1) 7 (if is-null 4294967295 n))))
+      (publish (if is-null d (emit d 11 value)) 1)))
+
+  ;; One command tag and its terminating zero.
+  (def pgwire-encode-command-complete ((command &u8-vec)) -> !u8-vec
+    (publish (emit (frame 67 (+ 6 (u8-vec-len command))) 5 command) 1))
+
+  ;; Transaction status: I, T or E.
+  (def pgwire-encode-ready-for-query ((status i64)) -> !u8-vec
+    (publish (put-byte (frame 90 6) 5 status) 1))
+
+  ;; ERROR, SQLSTATE XX000, and a single caller-supplied message.
+  (def pgwire-encode-error-response ((message &u8-vec)) -> !u8-vec
+    (if (text-ok message)
+      (let* (((a !u8-vec) (word (frame 69 (+ 22 (u8-vec-len message))) 5 1397051986))
+             ((b !u8-vec) (put-byte (put-byte a 9 79) 10 82))
+             ((c !u8-vec) (word b 12 1129863216))
+             ((d !u8-vec) (put-byte (put-byte (put-byte c 16 48) 17 48) 19 77)))
+        (publish (emit d 20 message) 1)) (u8-vec-make 0 0))))

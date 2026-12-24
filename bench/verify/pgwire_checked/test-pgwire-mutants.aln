@@ -1,0 +1,743 @@
+#!/usr/bin/env alien-run
+;;; PostgreSQL v3.0 production mutation gate. Uses the RTP/RTCP runner conventions
+;;; and Parquet-style isolated proof controls, with independent runtime assertions.
+;;; Checked-codec methodology inspired by https://github.com/anthropics/rattle.
+(import sh :as sh)
+(import str :as s)
+
+;; ============================================================================
+;; 1. Shared Utilities, O(N) Public-Theorem Indexer & Diagnostic Matcher
+;; ============================================================================
+
+;; Replace the unique occurrence of needle in haystack; returns (nil . haystack) if 0 or >= 2 hits.
+(def- replace-unique ((haystack str) (needle str) (repl str)) -> (values bool str)
+  (let ((idx (string-find haystack needle 0)))
+    (if (or (fx< idx 0) (fx>= (string-find haystack needle (fx+ idx 1)) 0))
+      (values nil haystack)
+      (values t (cat (sub haystack 0 idx) (cat repl (sub haystack (fx+ idx (len needle)) (len haystack))))))))
+
+;; Lookup roots column for mod-name in bench/verify/pgwire_checked/pgwire_roots.txt.
+(def- find-manifest-roots ((lines (list str)) (mod-name str)) -> str
+  (if (null lines)
+    ""
+    (let* ((ln (s/trim (car lines)))
+           (cols (if (fx> (len ln) 0) (s/split-str ln "|") nil)))
+      (if (and (fx= (length cols) 4) (equal (car cols) mod-name))
+        (nth 3 cols)
+        (find-manifest-roots (cdr lines) mod-name)))))
+
+;; True when line starts a new top-level Lean declaration / boundary ending the previous theorem.
+(def- thm-boundary-line? ((t0 str)) -> bool
+  (or (s/starts-with t0 "theorem ") (s/starts-with t0 "private theorem ")
+      (s/starts-with t0 "set_option maxRecDepth ") (s/starts-with t0 "#print axioms ")
+      (s/starts-with t0 "inductive ") (s/starts-with t0 "def ")
+      (s/starts-with t0 "private def ") (s/starts-with t0 "private noncomputable def ")
+      (s/starts-with t0 "end ")))
+
+;; Scan exact Lean identifier boundary starting at index i (stops at whitespace/delimiter/CR).
+(def- scan-ident-end ((s str) (i i64)) -> i64
+  (if (fx>= i (len s))
+    i
+    (let ((c (byte s i)))
+      (if (or (fx= c 32) (fx= c 9) (fx= c 13) (fx= c 58) (fx= c 40) (fx= c 123) (fx= c 91))
+        i
+        (scan-ident-end s (fx+ i 1))))))
+
+;; Single-pass O(lines) indexer for top-level public `theorem <name>` 1-indexed [start . end] spans,
+;; stopping cleanly at `#print axioms `.
+(def- index-thm-spans-loop ((lines (list str)) (ln i64) (cur-name str) (cur-start i64)
+                            (acc (map str (pair i64 i64)))) -> (map str (pair i64 i64))
+  (if (null lines)
+    (if (fx> (len cur-name) 0) (put acc cur-name (cons cur-start (fx- ln 1))) acc)
+    (let* ((t0 (car lines))
+           (acc1 (if (and (fx> (len cur-name) 0) (thm-boundary-line? t0))
+                   (put acc cur-name (cons cur-start (fx- ln 1)))
+                   acc)))
+      (cond
+        ((s/starts-with t0 "#print axioms ") acc1)
+        ((s/starts-with t0 "theorem ")
+         (let ((nm (sub t0 8 (scan-ident-end t0 8))))
+           (index-thm-spans-loop (cdr lines) (fx+ ln 1) nm ln acc1)))
+        ((thm-boundary-line? t0)
+         (index-thm-spans-loop (cdr lines) (fx+ ln 1) "" -1 acc1))
+        (t
+         (index-thm-spans-loop (cdr lines) (fx+ ln 1) cur-name cur-start acc1))))))
+
+;; Build O(lines) map from top-level public theorem name to 1-indexed [start . end] span.
+(def- index-thm-spans ((lines (list str))) -> (map str (pair i64 i64))
+  (index-thm-spans-loop lines 1 "" -1 (make-map)))
+
+;; O(1) lookup of 1-indexed [start . end] line span for an exact public theorem name.
+(def- find-thm-span ((idx (map str (pair i64 i64))) (target-thm str)) -> (pair i64 i64)
+  (let ((sp (get idx target-thm)))
+    (if (null sp) (cons -1 -1) sp)))
+
+;; Parse decimal integer prefix starting at position i of s; returns -1 if none.
+(def- parse-uint ((s str) (i i64) (acc i64) (seen bool)) -> i64
+  (if (fx>= i (len s))
+    (if seen acc -1)
+    (let ((c (byte s i)))
+      (cond
+        ((and (fx>= c 48) (fx<= c 57)) (parse-uint s (fx+ i 1) (fx+ (fx* acc 10) (fx- c 48)) t))
+        (seen acc)
+        (t -1)))))
+
+;; Vetoes apply to both streams in full, not just the matched diagnostic.
+(def- vetoes () -> (list str)
+  (list "`sorry`" "'sorry'" "sorryAx" "unknown module" "no such file" "maxHeartbeats" "heartbeat"
+        "deterministic timeout" "timeout" "timed out" "deep recursion" "maxRecDepth" "maximum recursion"
+        "excessive memory" "not enough memory" "memory exhausted" "cannot allocate memory"
+        "memory limit exceeded" "out of memory" "std::bad_alloc" "stack overflow" "interrupted"
+        "No space left on device" "Bus error" "SIGKILL" "INTERNAL PANIC"
+        "Illegal instruction" "Permission denied" "Too many open files" "Disk quota exceeded" "Terminated"
+        "aborting" "aborted" "segmentation fault" "segfault" "killed" "maximum number of steps"))
+
+;; Match against already normalized output.
+(def- vetoed ((text str) (xs (list str))) -> bool
+  (and (pairp xs) (or (s/contains text (string-downcase (car xs))) (vetoed text (cdr xs)))))
+
+;; Require a decimal coordinate and colon, bounding digit count before conversion.
+(def- coord ((line str) (start i64) (i i64)) -> i64
+  (cond ((or (>= i (len line)) (> (- i start) 9)) -1)
+        ((and (> i start) (= (byte line i) 58)) (+ i 1))
+        ((and (>= (byte line i) 48) (<= (byte line i) 57)) (coord line start (+ i 1)))
+        (t -1)))
+
+;; Accept only actual proof failures. A stuck decision also needs a kernel
+;; proof of the negated wire witness, independently of the runtime assertion.
+(def- rejection ((line str) (refuted bool)) -> bool
+  (or (equal line "unsolved goals") (s/starts-with line "Type mismatch")
+      (s/starts-with line "Application type mismatch:") (s/starts-with line "Tactic `rfl` failed")
+      (s/starts-with line "Tactic `decide` proved") (s/starts-with line "Tactic `rewrite` failed")
+      (and refuted (s/starts-with line "Tactic `decide` failed to reduce"))))
+
+;; A driver or system error cannot be a continuation of a proof diagnostic.
+(def- foreign-error ((line str)) -> bool
+  (let ((lower (string-downcase line)))
+    (or (s/contains lower "error:") (s/contains lower "error("))))
+
+;; Match only the diagnostic lead, never an identifier or a later line of context.
+;; A bare error header permits the message on the immediately following line.
+(def- headers ((lines (list str)) (prefix str) (lo i64) (hi i64) (refuted bool) (active bool) (hit bool)) -> bool
+  (if (null lines) hit
+    (let* ((ln (car lines)) (file (string-find ln ".lean:" 0))
+           (p (len prefix)) (col (if (s/starts-with ln prefix) (coord ln p p) -1))
+           (end (if (< col 0) -1 (coord ln col col)))
+           (row (if (< end 0) -1 (parse-uint ln p 0 nil))))
+      (cond
+        ((or (>= file 0) (s/starts-with ln prefix))
+         (and (>= end 0) (>= row lo) (<= row hi)
+              (cond
+                ((= (string-find ln " error:" end) end)
+                 (let ((msg (s/trim (sub ln (+ end 7) (len ln)))))
+                   (headers (cdr lines) prefix lo hi refuted (= (len msg) 0) (or hit (rejection msg refuted)))))
+                ((= (string-find ln " error(lean.typeMismatch): Type mismatch" end) end)
+                 (headers (cdr lines) prefix lo hi refuted nil t))
+                (t nil))))
+        ((foreign-error ln) nil)
+        (t (headers (cdr lines) prefix lo hi refuted nil (or hit (and active (rejection (s/trim ln) refuted)))))))))
+
+;; Never let a continuation cross from stdout into stderr. Both channels
+;; must be clean: an off-target error in either one invalidates the job.
+(def- direct-kill? ((rc i64) (out str) (err str) (prefix str) (lo i64) (hi i64)) -> bool
+  (let* ((diag (cat out "\n" err)) (refuted (s/contains diag "'PgwireCheckedProof.refutation' depends on axioms:")))
+    (and (= rc 1) (not (vetoed (string-downcase diag) (vetoes)))
+         (or (and (not (s/contains err ".lean:")) (not (foreign-error err))
+                  (headers (s/split-lines out) prefix lo hi refuted nil nil))
+             (and (not (s/contains out ".lean:")) (not (foreign-error out))
+                  (headers (s/split-lines err) prefix lo hi refuted nil nil))))))
+
+;; Exercise every veto independently, mixed case and in both output channels.
+(def- resource-controls ((xs (list str)) (good str)) -> bool
+  (if (null xs) t
+    (let ((m (car xs)))
+      (and (not (direct-kill? 1 good m "P.lean:" 5 6))
+           (not (direct-kill? 1 m good "P.lean:" 5 6))
+           (not (direct-kill? 1 (cat good "\n" m) "" "P.lean:" 5 6))
+           (resource-controls (cdr xs) good)))))
+
+;; Negative controls run in the compiled runner before opening scratch.
+(def- diagnostic-controls? () -> bool
+  (let ((good "P.lean:5:0: error: unsolved goals") (p "P.lean:")
+        (quoted (cat (bytes-byte 194) (bytes-byte 171) "unsolved goals" (bytes-byte 194) (bytes-byte 187))))
+    (and (direct-kill? 1 good "" p 5 6)
+         (direct-kill? 1 "" "P.lean:6:91: error(lean.typeMismatch): Type mismatch" p 5 6)
+         (direct-kill? 1 "P.lean:5:2: error:\nunsolved goals" "" p 5 6)
+         (direct-kill? 1 "P.lean:5:2: error: Application type mismatch: The argument" "" p 5 6)
+         (not (direct-kill? 1 (cat "Pin.lean:6:8: error(lean.unknownIdentifier): Unknown identifier " quoted)
+                            "" "Pin.lean:" 5 6))
+         (not (direct-kill? 1 (cat "P.lean:5:1: error: Unknown identifier " quoted) "" p 5 6))
+         (not (direct-kill? 1 "P.lean:5:1: error: Unknown identifier `unsolved goals`" "" p 5 6))
+         (not (direct-kill? 1 (cat good "\nP.lean:5:1: error(lean.unknownIdentifier): unsolved goals") "" p 5 6))
+         (not (direct-kill? 1 "P.lean:5:1: error(foo: unsolved goals" "" p 5 6))
+         (not (direct-kill? 1 "P.lean:5:1: error(foo) Type mismatch" "" p 5 6))
+         (not (direct-kill? 1 "P.lean:5:1: error(): unsolved goals" "" p 5 6))
+         (resource-controls (list "error: unknown option" "driver: error(bad): Type mismatch"
+                                  "No space left on device" "Bus error" "SIGKILL" "INTERNAL PANIC") good)
+         (not (direct-kill? 1 "P.lean:5:1: warning: text: error: unsolved goals" "" p 5 6))
+         (not (direct-kill? 1 "P.lean:5:1: warning: text: error(lean.test): Type mismatch" "" p 5 6))
+         (not (direct-kill? 1 "P.lean:4:1: error(lean.test): Type mismatch" "" p 5 6))
+         (not (direct-kill? 1 "P.lean:5:1: error:\nP.lean:7:1: error(named): unsolved goals" "" p 5 6))
+         (not (direct-kill? 1 "P.lean:5:1: error:\ndir/X.lean:5:1: error(named): unsolved goals" "" p 5 6))
+         (not (direct-kill? 1 "P.lean:5:1: error:\nX.lean:5:1: warning:\nunsolved goals" "" p 5 6))
+         (not (direct-kill? 1 "P.lean:5:1: error:" "unsolved goals" p 5 6))
+         (not (direct-kill? 1 "P.lean:5:bad: error: unsolved goals" "" p 5 6))
+         (not (direct-kill? 1 "P.lean:5:1: error: Tactic `decide` failed to reduce" "" p 5 6))
+         (not (direct-kill? 0 good "" p 5 6)) (not (direct-kill? 2 good "" p 5 6))
+         (not (direct-kill? 124 good "" p 5 6)) (not (direct-kill? 137 good "" p 5 6))
+         (not (direct-kill? 139 good "" p 5 6)) (resource-controls (cons "TiMeD OUT" (cons "SoRrYaX" (vetoes))) good))))
+
+;; Copy required production lib/*.aln modules into a scratch directory.
+(def- copy-lib-files ((files (list str)) (dst-dir str)) -> bool (!fs !try)
+  (if (null files)
+    t
+    (let* ((f (car files))
+           (body (sh/read-file-or (sh/path-join "lib" f) "")))
+      (if (or (fx= (len body) 0) (not (sh/write-atomic (sh/path-join dst-dir f) body 420)))
+        nil
+        (copy-lib-files (cdr files) dst-dir)))))
+
+;; A catalog row changes exactly one production expression, never a proof.
+(def- fault ((id str) (pin str) (old str) (new str)) -> (list str)
+  (list id "pgwire_checked.aln" pin old new))
+
+;; Input ranges, wire lengths and signed NULL semantics.
+(def- lengths () -> (list (list str))
+  (list
+    (fault "P01_offset" "bounds" "(< off 0)" "(< off -1)")
+    (fault "P02_flags_low" "bounds" "(< f 0)" "(< f -1)")
+    (fault "P03_flags_high" "bounds" "(> f 31)" "(> f 32)")
+    (fault "P04_bytes_low" "bounds" "(< bytes 0)" "(< bytes -1)")
+    (fault "P05_msgs_low" "bounds" "(< msgs 0)" "(< msgs -1)")
+    (fault "P06_fields_low" "bounds" "(< cap 0)" "(< cap -1)")
+    (fault "P07_span" "bounds" "(> size (- n off))" "(> size n)")
+    (fault "P08_bytes_cap" "bounds" "(> size bytes)" "(>= size bytes)")
+    (fault "P09_short" "bounds" "(< size 4) (> size bytes)" "(< size 3) (> size bytes)")
+    (fault "P10_propagate" "reject_early" "((< rc 0) (record-at m 0 rc))" "((< rc 0) (record-at m 0 -1))")
+    (fault "P11_room" "framing" "(> size room) (> size 2147483647)" "(>= size room) (> size 2147483647)")
+    (fault "P12_initial_min" "framing" "(< size 8) -3" "(< size 9) -3")
+    (fault "P13_tag_min" "framing" "((< size 4) -5)" "((< size 3) -5)")
+    (fault "P14_version" "startup_lengths" "(= code 196608) (if" "(= code 196609) (if")
+    (fault "P15_ssl" "startup_lengths" "(= code 80877103)" "(= code 80877105)")
+    (fault "P16_gss" "startup_lengths" "(= code 80877104)" "(= code 80877106)")
+    (fault "P17_ssl_length" "startup_lengths" "(= size 8) 0 -3" "(>= size 8) 0 -3")
+    (fault "P18_cancel" "startup_lengths" "(= code 80877102)" "(= code 80877101)")
+    (fault "P19_cancel_size" "startup_lengths" "(= size 16)" "(= size 8)")
+    (fault "P20_null" "signed_lengths" "(= size 4294967295)" "(= size 4294967294)")
+    (fault "P21_value_cap" "signed_lengths" "(> size room)) err" "(>= size room)) err")
+    (fault "P22_error" "exact_end" "((< p 0) p)" "((< p 0) -5)")
+    (fault "P23_trailing" "exact_end" "((= p end) n) (t -5)" "((<= p end) n) (t -5)")
+    (fault "P24_oids" "oid_array" "(+ 2 (* n 4))" "(+ 2 (* n 2))")
+    (fault "P25_oid_cap" "oid_array" "((> n cap) -10) ((not (= (- end p)" "((> n cap) -7) ((not (= (- end p)")
+    (fault "P26_negative_rows" "row_limit" "(> (word-at b p) 2147483647) -7" "(> (word-at b p) 2147483648) -7")
+    (fault "P27_execute_size" "row_limit" "(not (= (- end p) 4)) -7" "(not (= (- end p) 3)) -7")))
+
+;; UTF-8 and downgrade controls. Test both interpretations of overloaded tags.
+(def- policy () -> (list (list str))
+  (list
+    (fault "P28_lead_low" "scalar_width" "(< x 194)" "(< x 193)")
+    (fault "P29_lead_high" "scalar_width" "(> x 244)" "(> x 245)")
+    (fault "P30_c1" "scalar_width" "(= x 194) (< y 160)" "(= x 194) (< y 159)")
+    (fault "P31_overlong3" "scalar_width" "(= x 224) (< y 160)" "(= x 224) (< y 159)")
+    (fault "P32_surrogate" "scalar_width" "(> y 159)" "(> y 160)")
+    (fault "P33_overlong4" "scalar_width" "(< y 144)" "(< y 143)")
+    (fault "P34_max_scalar" "scalar_width" "(> y 143)" "(> y 144)")
+    (fault "P35_cont2" "scalar_width" "(not (cont y))" "(not (cont x))")
+    (fault "P36_cont3" "scalar_width" "(not (cont z))" "(not (cont y))")
+    (fault "P37_cont4" "scalar_width" "(not (cont w))" "(not (cont z))")
+    (fault "P38_direction" "policies" "FLAG-BACKEND () -> i64 1" "FLAG-BACKEND () -> i64 2")
+    (fault "P39_start" "policies" "FLAG-EXPECT-STARTUP () -> i64 2" "FLAG-EXPECT-STARTUP () -> i64 4")
+    (fault "P40_clear" "policies" "FLAG-FORBID-CLEARTEXT-AUTH () -> i64 4" "FLAG-FORBID-CLEARTEXT-AUTH () -> i64 8")
+    (fault "P41_simple" "policies" "FLAG-FORBID-SIMPLE-QUERY () -> i64 8" "FLAG-FORBID-SIMPLE-QUERY () -> i64 16")
+    (fault "P42_copy" "policies" "FLAG-FORBID-COPY () -> i64 16" "FLAG-FORBID-COPY () -> i64 8")
+    (fault "P43_query" "policies" "(not back) (= tag 81)" "(not back) (= tag 80)")
+    (fault "P44_copy_data" "policies" "(or (= tag 100) (= tag 99)" "(or (= tag 101) (= tag 99)")
+    (fault "P45_copy_done" "policies" "(= tag 99) (if back" "(= tag 98) (if back")
+    (fault "P46_copy_fail" "policies" "(copy-response tag) (= tag 102)" "(copy-response tag) (= tag 72)")
+    (fault "P47_copy_in" "policies" "(= tag 71)" "(= tag 70)")
+    (fault "P48_copy_out" "policies" "(= tag 72) (= tag 87)" "(= tag 73) (= tag 87)")
+    (fault "P49_copy_both" "policies" "(= tag 87)" "(= tag 86)")))
+
+;; Server challenges, transaction state, typed fields and stream registers.
+(def- responses () -> (list (list str))
+  (list
+    (fault "P50_clear_policy" "challenges" "(and deny (or (= code 3)" "(and deny (or (= code 2)")
+    (fault "P51_md5_policy" "challenges" "(= code 5))) -9" "(= code 6))) -9")
+    (fault "P52_ok" "challenges" "(= code 0)" "(= code 1)")
+    (fault "P53_kerberos" "challenges" "(= code 2)" "(= code 4)")
+    (fault "P54_clear_size" "challenges" "(= size 4) 0 -8" "(>= size 4) 0 -8")
+    (fault "P55_scm" "challenges" "(= code 6)" "(= code 15)")
+    (fault "P56_gss" "challenges" "(= code 7)" "(= code 16)")
+    (fault "P57_sspi" "challenges" "(= code 9)" "(= code 17)")
+    (fault "P58_md5_size" "challenges" "(= size 8) 0 -8" "(= size 4) 0 -8")
+    (fault "P59_gss_continue" "challenges" "(= code 8)" "(= code 18)")
+    (fault "P60_sasl_continue" "challenges" "(= code 11)" "(= code 19)")
+    (fault "P61_sasl_final" "challenges" "(= code 12)" "(= code 20)")
+    (fault "P62_empty_token" "challenges" "(> size 4) 0 -8" "(>= size 4) 0 -8")
+    (fault "P63_idle" "fixed_responses" "(= status 73)" "(= status 74)")
+    (fault "P64_tx" "fixed_responses" "(= status 84)" "(= status 85)")
+    (fault "P65_failed_tx" "fixed_responses" "(= status 69)" "(= status 70)")
+    (fault "P66_key_len" "fixed_responses" "(= size 8) 0 -5" "(= size 9) 0 -5")
+    (fault "P67_parse_complete" "fixed_responses" "(= tag 49)" "(= tag 48)")
+    (fault "P68_bind_complete" "fixed_responses" "(= tag 50)" "(= tag 52)")
+    (fault "P69_close_complete" "fixed_responses" "(= tag 51)" "(= tag 53)")
+    (fault "P70_empty_query" "fixed_responses" "(= tag 73)" "(= tag 74)")
+    (fault "P71_no_data" "fixed_responses" "(= tag 110)" "(= tag 109)")
+    (fault "P72_suspended" "fixed_responses" "(= tag 115)" "(= tag 114)")
+    (fault "P73_severity" "diagnostic_fields" "(= x 83)" "(= x 65)")
+    (fault "P74_sqlstate" "diagnostic_fields" "(= x 67)" "(= x 66)")
+    (fault "P75_message" "diagnostic_fields" "(= x 77)" "(= x 78)")
+    (fault "P76_count" "committed_prefix" "(+ 1 (slot m 1))" "(+ 2 (slot m 1))")
+    (fault "P77_used" "committed_prefix" "(commit-frame m b p (- q off)" "(commit-frame m b p q")
+    (fault "P78_fields" "committed_prefix" "(+ n (slot m 4))" "(+ 0 (slot m 4))")
+    (fault "P79_auth" "committed_prefix" "(record-at d 5 (word-at b (+ p 5)))" "(record-at d 5 (word-at b (+ p 4)))")
+    (fault "P80_ready" "committed_prefix" "(record-at d 6 (octet b (+ p 5)))" "(record-at d 6 (octet b (+ p 4)))")
+    (fault "P81_terminal" "committed_prefix" "(= (slot m 3) 88)" "(= (slot m 3) 89)")
+    (fault "P82_user" "wire_errors" "(= (octet b p) 117)" "(= (octet b p) 118)")
+    (fault "P83_control" "wire_errors" "(>= x 32)" "(>= x 31)")
+    (fault "P84_msg_cap" "wire_errors" "(>= (slot m 1) msgs)" "(> (slot m 1) msgs)")))
+
+;; Every encoder has an independent nonempty byte witness in its pin.
+(def- constructors () -> (list (list str))
+  (list
+    (fault "P85_user_key" "startup_roundtrip" "(word a 8 1970496882)" "(word a 8 1970496883)")
+    (fault "P86_ssl_code" "startup_roundtrip" "4 80877103) 2" "4 80877104) 2")
+    (fault "P87_cancel_pid" "startup_roundtrip" "8 pid) 12 key" "8 key) 12 key")
+    (fault "P88_query_tag" "frontend_roundtrip" "(frame 81 (+ 6" "(frame 102 (+ 6")
+    (fault "P89_parse_name" "frontend_roundtrip" "(frame 80 n) 5 name" "(frame 80 n) 5 sql")
+    (fault "P90_bind_format" "frontend_roundtrip" "(word a p 65537)" "(word a p 65536)")
+    (fault "P91_execute_rows" "frontend_roundtrip" "5 portal) p rows" "5 portal) p 0")
+    (fault "P92_sync" "frontend_roundtrip" "(frame 83 5)" "(frame 72 5)")
+    (fault "P93_terminate" "frontend_roundtrip" "(frame 88 5)" "(frame 83 5)")
+    (fault "P94_auth_ok" "backend_roundtrip" "(frame 82 9)" "(frame 100 9)")
+    (fault "P95_salt" "backend_roundtrip" "5 5) 9 salt" "5 5) 9 0")
+    (fault "P96_text_oid" "backend_roundtrip" "(+ p 6) 25" "(+ p 6) 23")
+    (fault "P97_data_null" "backend_roundtrip" "7 (if is-null 4294967295 n)" "7 (if is-null 0 n)")
+    (fault "P98_command" "backend_roundtrip" "(frame 67 (+ 6" "(frame 100 (+ 6")
+    (fault "P99_ready" "backend_roundtrip" "(frame 90 6) 5 status" "(frame 90 6) 5 84")
+    (fault "P100_error" "backend_roundtrip" "(word b 12 1129863216)" "(word b 12 1129863217)")))
+
+;; Keep the original hundred intact. Each additional public contract also
+;; gets a unique edit against the shipped implementation, never the proof.
+(def- regressions () -> (list (list str))
+  (list
+    (fault "R01_combined" "combined_policy" "(enabled f (FLAG-FORBID-CLEARTEXT-AUTH))" "(= f 5)")
+    (fault "R02_startup" "startup_policy" "(enabled f (FLAG-EXPECT-STARTUP))" "(= f 2)")
+    (fault "R03_cancel" "terminal_step" "(>= (slot m 7) 80877102)" "(> (slot m 7) 80877102)")
+    (fault "R04_terminal_cap" "transport_boundaries" "(and (not (enabled f 1)) (terminal m))" "nil")
+    (fault "R05_whitespace" "ascii_text" "(= x 13)" "(= x 12)")
+    (fault "R06_exact_user" "startup_keys" "(= (octet b (+ p 2)) 101)" "t")
+    (fault "R07_required_user" "startup_pairs" "(enabled seen 1)" "t")
+    (fault "R08_fields" "field_limits" "(>= n cap) -10" "(> n cap) -10")
+    (fault "R09_mechanism" "password_shape" "(= q (+ p 1))" "nil")
+    (fault "R10_count" "argument_counts" "(nf (short-at b (+ p 4)))" "(nf 1)")
+    (fault "R11_result" "result_format" "(> (short-at b r) 1)" "(> (short-at b r) 2)")
+    (fault "R12_format" "format_codes" "(> (short-at b p) limit)" "(> (short-at b p) 2)")
+    (fault "R13_array" "format_array" "(formats b q limit n)" "t")
+    (fault "R14_stride" "column_stride" "(< (- end metadata) 18)" "(< (- end metadata) 16)")
+    (fault "R15_notify" "notification_size" "(< size 4) -8 (last-string" "(< size 3) -8 (last-string")
+    (fault "R16_sign" "row_sign" "(> n 32767) -8" "(> n 65535) -8")
+    (fault "R17_copy" "copy_modes" "cap -8 (octet b p)" "cap -8 1")
+    (fault "R18_version" "negotiate_version" "(= tag 118)" "(= tag 119)")
+    (fault "R19_database" "profile_frames" "1650553701)) 2" "1650553701)) 0")
+    (fault "R20_transaction" "ready_byte" "5 status) 1))" "5 (if (= status 84) 73 status)) 1))")
+    (fault "R21_bind_null" "bind_empty" "(+ p 6) (if is-null 4294967295 n)" "(+ p 6) (if is-null 0 n)")
+    (fault "R22_row_bytes" "data_payload" "(emit d 11 value)" "d")
+    (fault "R23_pid" "cancel_words" "(<= pid 4294967295)" "(<= pid 2147483647)")
+    (fault "R24_response_cap" "response_count" "(< cap 1) -10" "nil -10")
+    (fault "R25_copy_data" "copy_payload" "((= tag 100) 0)" "((= tag 100) (if back -3 0))")
+    (fault "R26_copy_done" "copy_payload" "((= tag 99) (finish" "((and (not back) (= tag 99)) (finish")
+    (fault "R27_copy_tail" "copy_payload" "(= tag 99) (finish p end 0)" "(= tag 99) (if back 0 (finish p end 0))")
+    (fault "R28_pair_cap" "startup_budget" "(> p stop) (>= n cap)" "(> p stop)")
+    (fault "R29_empty_option" "optional_pair" "(and (= bit 1) (<= r (+ q 1)))" "(<= r (+ q 1))")
+    (fault "R30_call_walk" "call_value" "(values-end b (+ q 2) end -7 n) (+ q 2))))\n                            (if (or"
+      "(+ q 2) (+ q 2))))\n                            (if (or")
+    (fault "R31_call_count" "call_value" "(> (short-at b r) 1)) -7 n" "(> (short-at b r) 1)) -7 0")
+    (fault "R32_call_cap" "call_budget" "(function-call b p end cap)" "(function-call b p end 65535)")
+    (fault "R33_description_cap" "description_budget" "(oids b p end cap -8)" "(oids b p end 65535 -8)")
+    (fault "R34_sasl_cap" "sasl_budget" "(fields b (+ p 4) end cap nil" "(fields b (+ p 4) end 65535 nil")
+    (fault "R35_slice_end" "slice_end" "(if (< p end) (octet b p) 0)" "(octet b p)")
+    (fault "R36_gss_cap" "terminal_budget" "(terminal m)) (record-at m 0 -11)"
+      "(terminal m) (not (= (slot m 7) 80877104))) (record-at m 0 -11)")
+    (fault "R37_terminate_cap" "terminal_budget" "(not (enabled f 1)) (terminal m)" "(not (enabled f 1)) (>= (slot m 7) 80877102)")
+    (fault "R38_fetch_all" "fetch_all" "portal) p rows) 0" "portal) p (if (= rows 0) 1 rows)) 0")
+    (fault "R39_unsigned_salt" "salt_word" "(<= salt 4294967295)" "(<= salt 2147483647)")
+    (fault "R40_empty_row" "empty_row" "6 1) 7 (if is-null" "6 1) 7 (if (or is-null (= n 0))")
+    (fault "R41_user_suffix" "startup_keys" "(= (octet b (+ p 3)) 114)" "t")))
+
+;; The same arity predicate occurs in Bind and FunctionCall. Anchor the edit
+;; to the preceding binding rather than changing both sites together.
+(def- arity-fault ((id str) (context str) (replacement str)) -> (list str)
+  (let ((prefix (cat context "(cond ((> n 32767) -7) ((> n cap) -10) (")))
+    (fault id "argument_formats" (cat prefix "(and (> nf 1) (not (= nf n)))") (cat prefix replacement))))
+
+;; One production edit per escaped behavior, including distinct errors for
+;; malformed rows and diagnostics. Exercise the exact cursor and field count.
+(def- boundaries () -> (list (list str))
+  (list
+    (fault "S00_stream_fields" "cumulative_fields" "(- cap (slot m 4))" "cap")
+    (fault "S01_binary_results" "argument_formats" "cap -7 1) end" "cap -7 0) end")
+    (arity-fault "S02_bind_per_value" "(n (short-at b q)))\n                   " "(and (> nf 1) t)")
+    (arity-fault "S03_call_per_value" "(nf (short-at b (+ p 4))))\n                 " "(and (> nf 1) t)")
+    (fault "S04_first_column" "row_shapes" "(< q 0) q (rows-end" "t q (rows-end")
+    (fault "S05_empty_front" "diagnostic_ends" "((<= rem 0) -8)" "((<= rem 0) -7)")
+    (fault "S06_empty_policy" "diagnostic_ends" "(<= rem 0) -8" "(<= rem 0) -9")
+    (fault "S07_empty_list" "diagnostic_ends" "((<= rem 0) -8" "((<= rem 0) 0")
+    (fault "S08_missing_count" "row_shapes" "(< size 2)" "(< size 0)")
+    (fault "S09_short_policy" "row_shapes" "(< size 2) -8" "(< size 2) -9")
+    (fault "S10_short_front" "row_shapes" "if (< size 2) -8" "if (< size 2) -7")
+    (fault "S11_half_count" "row_shapes" "(finish (+ p 2) end 0)" "(finish (+ p 1) end 0)")
+    (fault "S12_accept_short" "row_shapes" "(if (< size 2) -8" "(if (< size 2) 0")
+    (fault "S13_skip_count" "row_shapes" "(+ p 2) end 0" "(+ p 0) end 0")
+    (fault "S14_phantom_column" "row_shapes" "(finish (+ p 2) end 0" "(finish (+ p 2) end 1")
+    (fault "S15_negative_count" "row_shapes" "(t (finish (+ p 2) end 0)" "(t (finish (+ p 2) end -1)")
+    (fault "S16_text_origin" "portal_text" "(text-loop b 0 n t n)" "(text-loop b 1 n t n)")
+    (fault "S17_positive_cursor" "row_shapes" "(if (< q 0) q (rows-end" "(if (> q 0) q (rows-end")
+    (fault "S18_nonnegative_cursor" "row_shapes" "if (< q 0) q (rows-end" "if (>= q 0) q (rows-end")
+    (fault "S19_version_range" "dispatch_edges" "(= tag 118) (negotiate" "(>= tag 118) (negotiate")
+    (fault "S20_oid_range" "dispatch_edges" "(= tag 116)" "(>= tag 116)")
+    (fault "S21_auth_range" "tag_registers" "(and back (= tag 82))" "(and back (<= tag 82))")
+    (fault "S22_ready_range" "tag_registers" "(and back (= tag 90))" "(and back (>= tag 90))")
+    (fault "S23_reverse_count" "row_shapes" "(finish (+ p 2) end 0))" "(finish (- p 2) end 0))")
+    (fault "S24_bind_broadcast" "argument_formats"
+      "(and (> nf 1) (not (= nf n))) -7)\n                         (t"
+      "(and t (not (= nf n))) -7)\n                         (t")
+    (fault "S25_call_tail" "argument_formats" "(not (= (- end r) 2))" "nil")
+    (fault "S26_backend_zero" "sequence_zero" "(not back) (> p off)" "t (> p off)")
+    (fault "S27_rows_low" "execute_bounds" "(>= rows 0)" "t")
+    (fault "S28_rows_high" "execute_bounds" "(<= rows 2147483647)" "t")
+    (fault "S29_ignore_column_error" "row_shapes" "(< q 0) q (rows-end b" "nil q (rows-end b")
+    (fault "S30_unchecked_count" "row_shapes" "(if (< size 2)" "(if nil")
+    (fault "S31_string_field" "tag_registers" "((= q end) 0) (t -5)" "((= q end) 1) (t -5)")
+    (fault "S32_one_slot" "scratch_reset" "(> k 0) (reset meta k)" "(> k 1) (reset meta k)")
+    (fault "S33_kind_at_end" "object_kinds" "(< p end) (or (= (octet" "(<= p end) (or (= (octet")
+    (fault "S34_statement_range" "object_kinds" "(= (octet b p) 83)" "(>= (octet b p) 83)")
+    (fault "S35_portal_range" "object_kinds" "(= (octet b p) 80)" "(>= (octet b p) 80)")
+    (fault "S36_kind_outside" "object_kinds" "(and (< p end) (or" "(and t (or")
+    (fault "S37_attribute_length" "password_attributes" "(>= (- end p) 3)" "(>= (- end p) 2)")
+    (fault "S38_attribute_equal" "password_attributes" "(= (octet b (+ p 1)) 61)" "(<= (octet b (+ p 1)) 61)")
+    (fault "S39_missing_sentinel" "diagnostic_ends" "((>= p end) -8)" "((>= p end) 0)")))
+
+;; Anchor the two identical count guards by their distinct following bindings.
+(def- span-faults () -> (list (list str))
+  (list
+    (fault "S40_bind_count" "bind_count_span"
+      "(< (- end q) 2) -7)\n              (t (let ((nf" "(< (- end q) 2) 0)\n              (t (let ((nf")
+    (fault "S41_call_count" "call_count_span"
+      "(< (- end q) 2) -7)\n            (t (let ((n " "(< (- end q) 2) 0)\n            (t (let ((n ")
+    (fault "S42_double_debit" "three_results" "stream b off q end f msgs cap" "stream b off q end f msgs remaining")
+    (fault "S43_pair_cap" "startup_pair_cap" "pairs b r stop cap" "pairs b r stop stop")
+    (fault "S44_value_error" "second_value_error" "values-end b q end err" "values-end b q end end")
+    (fault "S45_short_length" "row_length_span" "(< (- end p) 4)) err" "(< (- end p) 3)) err")
+    (fault "S46_startup_origin" "startup_offset" "record-at d 7 (word-at b (+ p 4)" "record-at d 7 (word-at b (+ tag 4)")))
+
+;; Every row must fail both the runtime conformance suite and its named proof.
+(def- pgwire-mutants () -> (list (list str))
+  (append (lengths) (append (policy) (append (responses) (constructors)))))
+
+;; Required total number of mutants in the catalog.
+(def- expected-mutant-count () -> i64 188)
+
+;; Required number of distinct public theorems targeted in PgwireCheckedProof.lean.
+(def- expected-public-theorem-count () -> i64 73)
+
+;; Return the first duplicate mutant ID in ms, or "" if all IDs are unique.
+(def- find-dup-id ((ms (list (list str))) (seen (map str bool))) -> str
+  (if (null ms)
+    ""
+    (let ((id (car (car ms))))
+      (if (not (null (get seen id))) id (find-dup-id (cdr ms) (put seen id t))))))
+
+;; Return the ID of the first mutant with a duplicate needle pattern, or "" if unique.
+(def- find-dup-needle ((ms (list (list str))) (seen (map str bool))) -> str
+  (if (null ms)
+    ""
+    (let* ((m (car ms))
+           (id (car m))
+           (needle (nth 3 m)))
+      (if (not (null (get seen needle))) id (find-dup-needle (cdr ms) (put seen needle t))))))
+
+;; Count distinct target public theorem names referenced across ms.
+(def- count-unique-targets ((ms (list (list str))) (seen (map str bool)) (n i64)) -> i64
+  (if (null ms)
+    n
+    (let ((thm (nth 2 (car ms))))
+      (if (not (null (get seen thm)))
+        (count-unique-targets (cdr ms) seen n)
+        (count-unique-targets (cdr ms) (put seen thm t) (fx+ n 1))))))
+
+;; Return the first target theorem name missing from the public theorem index, or "".
+(def- find-missing-target ((ms (list (list str))) (thm-idx (map str (pair i64 i64)))) -> str
+  (if (null ms)
+    ""
+    (let ((thm (nth 2 (car ms))))
+      (if (fx< (car (find-thm-span thm-idx thm)) 0)
+        thm
+        (find-missing-target (cdr ms) thm-idx)))))
+
+;; Validate catalog size, target coverage, ID/needle uniqueness, and public theorem existence.
+(def- validate-mutant-catalog ((ms (list (list str))) (thm-idx (map str (pair i64 i64)))) -> bool !io
+  (let ((cnt (length ms))
+        (exp (expected-mutant-count))
+        (tcnt (count-unique-targets ms (make-map) 0))
+        (texp (expected-public-theorem-count))
+        (dup-id (find-dup-id ms (make-map)))
+        (dup-ndl (find-dup-needle ms (make-map)))
+        (miss (find-missing-target ms thm-idx)))
+    (cond
+      ((not (fx= cnt exp))
+       (progn (print-err (cat "[FAIL] pgwire mutants: expected " (str exp) " mutants, found " (str cnt))) nil))
+      ((not (fx= tcnt texp))
+       (progn (print-err (cat "[FAIL] pgwire mutants: expected " (str texp) " unique public theorems, found " (str tcnt))) nil))
+      ((fx> (len dup-id) 0)
+       (progn (print-err (cat "[FAIL] pgwire mutants: duplicate mutant id " dup-id)) nil))
+      ((fx> (len dup-ndl) 0)
+       (progn (print-err (cat "[FAIL] pgwire mutants: duplicate needle in mutant " dup-ndl)) nil))
+      ((fx> (len miss) 0)
+       (progn (print-err (cat "[FAIL] pgwire mutants: target theorem not public in proof file: " miss)) nil))
+      (t t))))
+
+;; ============================================================================
+;; 5. Parallel Lean 4.36.0 Mutation Runner & CLI
+;; ============================================================================
+
+;; Parse `--lean <path>` CLI argument, falling back to `sh/find-lean`.
+(def- parse-lean-arg ((args (list str))) -> str (!fs-ro !exec !try)
+  (cond
+    ((null args) (let ((l (sh/find-lean))) (if (stringp l) l "")))
+    ((and (equal (car args) "--lean") (pairp (cdr args))) (cadr args))
+    (else (parse-lean-arg (cdr args)))))
+
+;; Clamp parallel worker count to [1, 2].
+(def- clamp-jobs ((j i64)) -> i64
+  (cond ((fx< j 1) 1) ((fx> j 2) 2) (t j)))
+
+;; Parse `--jobs <N>` CLI argument or `PGWIRE_MUTANT_JOBS` env var (default 2).
+(def- parse-jobs-arg ((args (list str))) -> i64 (!io !exec)
+  (cond
+    ((null args)
+     (let ((ev (sh/getenv "PGWIRE_MUTANT_JOBS")))
+       (if (and (stringp ev) (fx> (len ev) 0)) (clamp-jobs (int ev)) 2)))
+    ((and (equal (car args) "--jobs") (pairp (cdr args))) (clamp-jobs (int (cadr args))))
+    (else (parse-jobs-arg (cdr args)))))
+
+;; Build AlienPrelude.olean + AlienTypedPrelude.olean + unmutated PgwireCheckedExtracted.olean
+;; and verify PgwireCheckedProof.lean compiles cleanly.
+(def- build-positive-control ((lean-bin str) (base-dir str) (proof-file str)) -> bool (!io !fs !exec !try)
+  (let* ((r0 (sh/exec-cmd (list "/usr/bin/env" (cat "LEAN_PATH=" base-dir) lean-bin "-DwarningAsError=true"
+                                "-o" (sh/path-join base-dir "AlienPrelude.olean") "bench/verify/AlienPrelude.lean") ""))
+         (r1 (if (fx= (at r0 0) 0)
+               (sh/exec-cmd (list "/usr/bin/env" (cat "LEAN_PATH=" base-dir) lean-bin "-DwarningAsError=true"
+                                  "-o" (sh/path-join base-dir "AlienTypedPrelude.olean")
+                                  "bench/verify/AlienTypedPrelude.lean") "")
+               r0))
+         (r2 (if (fx= (at r1 0) 0)
+               (sh/exec-cmd (list "/usr/bin/env" (cat "LEAN_PATH=" base-dir) lean-bin "-DwarningAsError=true"
+                                  "-o" (sh/path-join base-dir "PgwireCheckedExtracted.olean")
+                                  "bench/verify/pgwire_checked/PgwireCheckedExtracted.lean") "")
+               r1))
+         (r3 (if (fx= (at r2 0) 0)
+               (sh/exec-cmd (list "/usr/bin/env" (cat "LEAN_PATH=" base-dir) lean-bin "-DwarningAsError=true"
+                                  proof-file) "")
+               r2)))
+    (if (fx= (at r3 0) 0)
+      (progn (print "[PASS] positive control: unmutated PgwireCheckedProof.lean compiles cleanly") t)
+      (progn (print-err (cat "[FAIL] positive control failed: " (at r3 1) (at r3 2))) nil))))
+
+;; Prepare one mutant scratch workspace (copy lib/pgwire_checked.aln, inject unique fault).
+(def- prep-mutant-dir ((dir str) (m (list str))) -> bool (!io !fs !try)
+  (let* ((label (car m))
+         (lib-file (nth 1 m))
+         (needle (nth 3 m))
+         (repl (nth 4 m))
+         (mdir (sh/path-join dir label))
+         (mlib (sh/path-join mdir "lib"))
+         (moln (sh/path-join mdir "olean")))
+    (if (not (and (sh/mkdir-p mlib) (sh/mkdir-p moln) (copy-lib-files (list "pgwire_checked.aln") mlib)))
+      (progn (print-err (cat "[FAIL] mutant " label ": workspace setup failed")) nil)
+      (let* ((target (sh/path-join mlib lib-file))
+             (orig (sh/read-file-or target "")))
+        (bind ((matched bool) (mutated str)) (replace-unique orig needle repl)
+          (if (and matched (sh/write-atomic target mutated 420))
+            t
+            (progn (print-err (cat "[FAIL] mutant " label ": unique pattern not found in " lib-file)) nil)))))))
+
+;; Prepare scratch workspaces for every mutant in ms, returning failure count.
+(def- prep-all-mutants ((dir str) (ms (list (list str)))) -> i64 (!io !fs !try)
+  (if (null ms)
+    0
+    (fx+ (if (prep-mutant-dir dir (car ms)) 0 1) (prep-all-mutants dir (cdr ms)))))
+
+;; Take up to n leading elements from xs in original order.
+(def- take-n ((xs (list (list str))) (n i64) (acc (list (list str)))) -> (list (list str))
+  (if (or (fx<= n 0) (null xs))
+    (reverse acc)
+    (take-n (cdr xs) (fx- n 1) (cons (car xs) acc))))
+
+;; Drop up to n leading elements from xs.
+(def- drop-n ((xs (list (list str))) (n i64)) -> (list (list str))
+  (if (or (fx<= n 0) (null xs)) xs (drop-n (cdr xs) (fx- n 1))))
+
+;; Delete per-mutant scratch directories for a completed batch to keep peak temp disk usage low.
+(def- clean-batch-dirs ((dir str) (ms (list (list str)))) -> i64 (!fs !exec !try)
+  (if (null ms)
+    0
+    (progn
+      (sh/rm-rf (sh/path-join dir (car (car ms))))
+      (clean-batch-dirs dir (cdr ms)))))
+
+;; Collect complete typed definitions (including termination proofs) in dependency order.
+;; The full extraction and all public proofs are checked first, outside the mutation loop.
+(def- typed-blocks ((xs (list str)) (acc (list str))) -> (list str)
+  (if (null xs) (reverse acc)
+    (let* ((block (car xs)) (start (cond ((s/starts-with block "@[simp] def ") 12)
+                                        ((s/starts-with block "def ") 4) (t -1))))
+      (if (< start 0) (typed-blocks (cdr xs) acc)
+        (let ((nm (sub block start (scan-ident-end block start))))
+          (typed-blocks (cdr xs) (if (s/ends-with nm "_typed") (cons block acc) acc)))))))
+
+;; Preserve the byte-for-byte theorem and its exact original 1-based line numbers.
+(def- pin-lines ((xs (list str)) (i i64) (lo i64) (hi i64) (acc (list str))) -> str
+  (cond ((or (null xs) (> i hi)) (string-join (reverse acc) "\n"))
+        (t (pin-lines (cdr xs) (+ i 1) lo hi (if (< i lo) acc (cons (car xs) acc))))))
+
+;; Keep every extracted typed declaration, including termination obligations.
+;; Like the Parquet gate, cache the full positive-control audit. Re-elaborate
+;; ALL typed roots for each mutant, not the boxed interpreter or its bridges.
+(def- typed-module ((raw str) (roots str)) -> str
+  (let ((blocks (typed-blocks (s/split-str raw "\n\n") nil)))
+    (if (not (= (length blocks) (length (s/split-str roots ",")))) ""
+      (cat "import AlienPrelude\nimport AlienTypedPrelude\nnamespace PgwireCheckedExtracted\nopen AlienPrelude\n"
+           "set_option linter.unusedVariables false\nset_option linter.unusedSimpArgs false\n"
+           (string-join blocks "\n\n")
+           "\nend PgwireCheckedExtracted\n"))))
+
+;; Blank unrelated public declarations while preserving the original proof,
+;; private support and 1-based coordinates. Axiom audits run on the positive
+;; control only: failing declarations produce placeholder reports by design.
+(def- isolate ((xs (list str)) (i i64) (lo i64) (hi i64) (skip bool) (acc (list str))) -> str
+  (if (null xs) (string-join (reverse acc) "\n")
+    (let* ((ln (car xs)) (public (s/starts-with ln "theorem "))
+           (drop (cond (public (not (= i lo))) ((thm-boundary-line? ln) nil) (t skip)))
+           (keep (or (and (>= i lo) (<= i hi)) (and (not drop) (not (s/starts-with ln "#print axioms "))))))
+      (isolate (cdr xs) (+ i 1) lo hi drop (cons (if keep ln "") acc)))))
+
+;; For closed wire witnesses and the concrete conjuncts of constructor
+;; theorems, independently prove the counterexample with the Lean kernel.
+(def- refutation ((pin str)) -> str
+  (let* ((start (string-find pin " :\n    pgwire_checked_pgwire_validate" 0))
+         (encoder (string-find pin "\n    pgwire_checked_pgwire_encode_" 0))
+         (pos (cond ((and (>= start 0) (not (s/contains (sub pin 0 start) "("))) (+ start 2))
+                    ((>= encoder 0) encoder)
+                    ((>= start 0) -1)
+                    (t (string-find pin "\n    pgwire_checked_pgwire_validate" 0))))
+         (end (string-find pin " := by" 0)))
+    (if (and (>= pos 0) (> end pos) (s/contains pin "decide +kernel"))
+      (cat "\nnamespace PgwireCheckedProof\nopen AlienPrelude PgwireCheckedExtracted\n"
+           "theorem refutation : Not (" (sub pin pos end) ") := by decide +kernel\n"
+           "#print axioms refutation\nend PgwireCheckedProof\n") "")))
+
+;; Write per-mutant extracted modules, isolated positive and negative controls.
+(def- prepare-pins ((dir str) (ms (list (list str))) (idx (map str (pair i64 i64)))
+                    (lines (list str)) (roots str)) -> bool (!io !fs !try)
+  (if (null ms) t
+    (let* ((m (car ms)) (d (sh/path-join dir (car m))) (span (find-thm-span idx (nth 2 m)))
+           (lo (car span)) (hi (cdr span)) (body (isolate lines 1 lo hi nil nil))
+           (pin (pin-lines lines 1 lo hi nil)) (neg (cat body (refutation pin)))
+           (typed (typed-module (sh/read-file-or (sh/path-join d "Raw.lean") "") roots)))
+      (if (and (> (len typed) 0) (s/starts-with pin (cat "theorem " (nth 2 m)))
+               (equal pin (pin-lines (s/split-lines neg) 1 lo hi nil))
+               (sh/write-atomic (sh/path-join d "PgwireCheckedExtracted.lean") typed 420)
+               (sh/write-atomic (sh/path-join d "Control.lean") body 420)
+               (sh/write-atomic (sh/path-join d "Pin.lean") neg 420))
+        (prepare-pins dir (cdr ms) idx lines roots)
+        (progn (print-err (cat "[FAIL] missing typed roots or altered pin: " (car m))) nil)))))
+
+;; No shell commands. Isolate the module search path, compiler output and
+;; proof filename by row. An unchanged Control sees the pristine extraction.
+(def- specs ((phase i64) (dir str) (base str) (lean str) (roots str) (ms (list (list str))))
+    -> (list (tuple str (list (? str)) (? (list (pair str (? str)))) (? str) i64)) (!fs-ro !exec !try)
+  (if (null ms) nil
+    (let* ((id (car (car ms))) (d (sh/path-join dir id)) (lib (sh/path-join d "lib"))
+           (entry (sh/path-join lib "pgwire_checked.aln")) (exp (sh/path-join d "expanded.aln"))
+           (bin (sh/path-join d "test")) (oln (sh/path-join d "olean"))
+           (lp (list (cons "LEAN_PATH" (if (= phase 4) base (cat oln ":" base)))))
+           (alien (sh/abs-path "build/alien"))
+           (spec (case phase
+                   (0 (vec id (list alien "--lib-dir" lib "--file" "tests/pgwire_checked_test.aln"
+                                    "--strict-types" "--caps" "none" "-O1" "--bin" bin) nil nil 120))
+                   (1 (vec id (list bin "--call" "main") nil nil 30))
+                   (2 (vec id (list alien "--expand-macros" "--file" entry "--lib-dir" lib "--out" exp) nil nil 120))
+                   (3 (vec id (list (sh/abs-path "build/alien-lean") "--file" exp "--roots" roots "--module"
+                                    "PgwireCheckedExtracted" "--typed" "--import-prelude" "--out" (sh/path-join d "Raw.lean")) nil nil 120))
+                   (4 (vec id (list lean "-j1" "-DwarningAsError=true" "Control.lean") lp d 120))
+                   (5 (vec id (list lean "-j1" "-DwarningAsError=true" "-o" "olean/PgwireCheckedExtracted.olean"
+                                    "PgwireCheckedExtracted.lean") lp d 120))
+                   (else (vec id (list lean "-j1" "-DwarningAsError=true" "Pin.lean") lp d 120)))))
+      (cons spec (specs phase dir base lean roots (cdr ms))))))
+
+;; Require exactly one result per ID in the submitted order. Runtime failure
+;; must name an actual conformance assertion, never a crash or compiler error.
+(def- results ((phase i64) (idx (map str (pair i64 i64))) (ms (list (list str)))
+               (rs (list (tuple str i64 str str i64)))) -> i64 !io
+  (cond ((null ms) (if (null rs) 0 1)) ((null rs) (length ms))
+        (t (let* ((r (car rs)) (m (car ms)) (span (find-thm-span idx (nth 2 m)))
+                  (rc (at r 1)) (out (at r 2)) (err (at r 3)) (diag (cat out "\n" err))
+                  (ok (and (equal (at r 0) (car m))
+                           (case phase
+                             (1 (and (= rc 1) (s/contains diag "LispError: pgwire_test:")
+                                     (not (vetoed (string-downcase diag) (vetoes)))))
+                             (6 (direct-kill? rc out err "Pin.lean:" (car span) (cdr span)))
+                             (else (and (= rc 0) (not (vetoed (string-downcase diag) (vetoes)))))))))
+             (cond ((not ok) (print-err (cat "[FAIL] " (car m) " pin=" (nth 2 m) " phase=" (str phase)
+                                              " rc=" (str rc) "\n" diag)))
+                   ((= phase 6) (print (cat "[PASS] " (car m) " KILLED directly in " (nth 2 m) " rc=1: "
+                                            (car (s/split-lines (s/trim diag))))))
+                   (t nil))
+             (+ (if ok 0 1) (results phase idx (cdr ms) (cdr rs)))))))
+
+;; Run the stages in order, failing closed before using any incomplete output.
+(def- phases ((phase i64) (dir str) (base str) (lean str) (roots str) (ms (list (list str)))
+              (idx (map str (pair i64 i64))) (lines (list str)) (jobs i64)) -> i64 (!io !fs !exec !actors !try)
+  (cond ((> phase 6) 0)
+        ((and (= phase 4) (not (prepare-pins dir ms idx lines roots))) 1)
+        (t (let* ((tasks (specs phase dir base lean roots ms)) (rs (sh/run-parallel jobs tasks))
+                  (fails (results phase idx ms rs)))
+             (if (> fails 0) fails (phases (+ phase 1) dir base lean roots ms idx lines jobs))))))
+
+;; Bound peak storage and print progress even when the gate runs unattended.
+(def- batches ((dir str) (base str) (lean str) (roots str) (ms (list (list str)))
+               (idx (map str (pair i64 i64))) (lines (list str)) (jobs i64)) -> i64 (!io !fs !exec !actors !try)
+  (if (null ms) 0
+    (let* ((chunk (take-n ms 4 nil)) (rest (drop-n ms 4))
+           (fails (if (= (prep-all-mutants dir chunk) 0) (phases 0 dir base lean roots chunk idx lines jobs) (length chunk)))
+           (_cl (clean-batch-dirs dir chunk)))
+      (print (cat "[BATCH] " (str (length rest)) " remaining, failures=" (str fails)))
+      (+ fails (batches dir base lean roots rest idx lines jobs)))))
+
+;; Only trust a clean baseline. Every row must compile, fail the live runtime
+;; suite, re-extract, pass its positive control and fail the exact Lean pin.
+(def xa-cli-main () -> i64 (!io !fs !exec !actors !try)
+  (let* ((args (cdr (sys-argv))) (jobs (parse-jobs-arg args)) (lean (parse-lean-arg args))
+         (ms (pgwire-mutants)) (extra (append (span-faults) (append (boundaries) (regressions))))
+         (proof "bench/verify/pgwire_checked/PgwireCheckedProof.lean")
+         (lines (s/split-lines (sh/read-file-or proof ""))) (idx (index-thm-spans lines))
+         (manifest (sh/read-file-or "bench/verify/pgwire_checked/pgwire_roots.txt" ""))
+         (roots (find-manifest-roots (s/split-lines manifest) "PgwireCheckedExtracted")))
+    (cond
+      ((not (diagnostic-controls?)) (progn (print-err "[FAIL] diagnostic controls") 1))
+      ((or (not (= (length ms) 100)) (not (validate-mutant-catalog (append ms extra) idx))) 1)
+      ((or (not (= (map-len idx) (expected-public-theorem-count))) (= (len roots) 0) (= (len lean) 0))
+       (progn (print-err "[FAIL] invalid proof inventory or missing tools") 1))
+      (t (sh/with-temp-dir "pgwire-mutants"
+           (lambda ((dir str))
+             (let* ((base (sh/path-join dir "base"))
+                    (live (sh/exec-cmd (list "build/alien" "--lib-dir" "lib" "--file" "tests/pgwire_checked_test.aln"
+                                             "--strict-types" "--caps" "none" "-O1" "--run" "main") "")))
+               (cond
+                 ((not (and (= (at live 0) 0) (s/contains (at live 1) "PGWIRE_CHECKED_OK ALL_TESTS_PASSED")
+                            (sh/mkdir-p base) (build-positive-control lean base proof)))
+                  (progn (print-err "[FAIL] positive baseline") 1))
+                 ((> (batches dir base lean roots extra idx lines jobs) 0) 1)
+                 ((> (batches dir base lean roots ms idx lines jobs) 0) 1)
+                 (t (progn (print "[PASS] pgwire: 188/188 runtime failures and direct rc=1 kills; 73/73 public pins") 0))))))))))

@@ -53,6 +53,7 @@ mp4-checked|roots|bench/verify/mp4_checked/mp4_roots.txt|typed
 pcap-checked|roots|bench/verify/pcap_checked/pcap_roots.txt|typed
 net-pkt-checked|roots|bench/verify/net_pkt_checked/net_pkt_roots.txt|typed
 rtp-rtcp-checked|roots|bench/verify/rtp_rtcp_checked/rtp_rtcp_roots.txt|typed
+pgwire-checked|roots|bench/verify/pgwire_checked/pgwire_roots.txt|typed
 brotli-checked|roots|bench/verify/brotli_checked/brotli_roots.txt|typed
 tiff-checked|roots|bench/verify/tiff_checked/tiff_roots.txt|typed
 parquet-checked|roots|bench/verify/parquet_checked/parquet_roots.txt|typed

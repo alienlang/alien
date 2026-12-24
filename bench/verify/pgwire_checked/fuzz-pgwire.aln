@@ -1,0 +1,107 @@
+#!/usr/bin/env alien-run
+;;; Deterministic PostgreSQL protocol properties; no sockets or live server.
+(import pgwire_checked :as pg)
+
+;; Park-Miller state. All products fit the signed fixnum domain.
+(def- next ((s i64)) -> i64 (mod (* s 48271) 2147483647))
+
+;; Include all three permitted ASCII controls in generated text.
+(def- ascii ((s i64)) -> i64
+  (let ((c (mod s 98))) (case c (0 9) (1 10) (2 13) (else (+ c 29)))))
+
+;; Fill independent valid text or unrestricted binary bytes.
+(def- randomize ((b !u8-vec) (n i64) (s i64) (text bool)) -> !u8-vec
+  (if (<= n 0) b
+    (randomize (u8-vec-set b (- n 1) (if text (ascii s) (mod s 256)))
+               (- n 1) (next s) text)))
+
+;; Oracle for one encoded frame, including its exact length, direction and tag.
+(def- check ((b &u8-vec) (size i64) (f i64) (tag i64) (fields i64)) -> bool
+  (let ((m (pg/pgwire-validate-into b 0 size f size 1 fields (pg/pgwire-meta-new))))
+    (and (= (u8-vec-len b) size) (= (pg/pgwire-meta-rc m) 0) (= (i64-vec-ref m 1) 1)
+         (= (i64-vec-ref m 2) size) (= (i64-vec-ref m 3) tag) (= (i64-vec-ref m 4) fields)
+         (= (pg/pgwire-validate b 0 (- size 1) f size 1 fields) -2))))
+
+;; Round trips and truncation for all sixteen constructors.
+(def- encoders ((k i64) (s i64) (a &u8-vec) (b &u8-vec)) -> bool
+  (let ((n (u8-vec-len a)) (m (u8-vec-len b)) (null-value (= (mod s 2) 0)))
+    (case k
+      (0 (check (pg/pgwire-encode-startup a a) (+ 25 (* 2 n)) 2 0 2))
+      (1 (check (pg/pgwire-encode-ssl-request) 8 2 0 0))
+      (2 (check (pg/pgwire-encode-cancel-request s (next s)) 16 2 0 0))
+      (3 (check (pg/pgwire-encode-query a) (+ n 6) 0 81 0))
+      (4 (check (pg/pgwire-encode-parse a a) (+ 9 (* n 2)) 0 80 0))
+      (5 (check (pg/pgwire-encode-bind a a b null-value) (+ (+ 19 (* n 2)) (if null-value 0 m)) 0 66 1))
+      (6 (check (pg/pgwire-encode-execute a s) (+ n 10) 0 69 0))
+      (7 (check (pg/pgwire-encode-sync) 5 0 83 0))
+      (8 (check (pg/pgwire-encode-terminate) 5 0 88 0))
+      (9 (check (pg/pgwire-encode-auth-ok) 9 1 82 0))
+      (10 (check (pg/pgwire-encode-auth-md5 s) 13 1 82 0))
+      (11 (check (pg/pgwire-encode-row-description a) (+ n 26) 1 84 1))
+      (12 (check (pg/pgwire-encode-data-row b null-value) (+ 11 (if null-value 0 m)) 1 68 1))
+      (13 (check (pg/pgwire-encode-command-complete a) (+ 6 n) 1 67 0))
+      (14 (check (pg/pgwire-encode-ready-for-query (case (mod s 3) (0 73) (1 84) (else 69))) 6 1 90 0))
+      (else (check (pg/pgwire-encode-error-response a) (+ 22 n) 1 69 3)))))
+
+;; Whole-frame shorthand for policy and mutation properties.
+(def- rc ((b &u8-vec) (f i64) (want i64)) -> bool
+  (= (pg/pgwire-validate b 0 (u8-vec-len b) f 512 1 8) want))
+
+;; Break just one invariant in an otherwise valid, variable-size input.
+(def- negative ((k i64) (s i64) (a &u8-vec) (b &u8-vec)) -> bool
+  (let ((n (u8-vec-len a)) (m (u8-vec-len b)))
+    (case k
+      (16 (rc (pg/pgwire-encode-query a) 8 -9))
+      (17 (rc (pg/pgwire-encode-auth-md5 s) 5 -9))
+      (18 (rc (u8-vec-set (pg/pgwire-encode-data-row b nil) 0 100) (+ 16 (mod s 2)) -9))
+      (19 (rc (u8-vec-set (pg/pgwire-encode-query a) 1 (+ 128 (mod s 128))) 0 -2))
+      (20 (rc (u8-vec-set (pg/pgwire-encode-query a) (+ n 5) 97) 0 -6))
+      (21 (rc (u8-vec-set (pg/pgwire-encode-query a) 5 (+ 245 (mod s 11))) 0 -6))
+      (22 (rc (u8-vec-set (pg/pgwire-encode-data-row b t) 10 (mod s 255)) 1 -8))
+      (23 (rc (u8-vec-set (pg/pgwire-encode-execute a s) (+ 6 n) 128) 0 -7))
+      (24 (rc (u8-vec-set (pg/pgwire-encode-startup a a) 5 4) 2 -3))
+      (25 (rc (u8-vec-set (pg/pgwire-encode-startup a a) 8 0) 2 -4))
+      (26 (rc (u8-vec-set (pg/pgwire-encode-row-description a) (+ n 25) 2) 1 -8))
+      (27 (rc (u8-vec-set (pg/pgwire-encode-query a) 0 63) 0 -3))
+      (28 (rc (pg/pgwire-encode-query a) (+ 32 s) -1))
+      (29 (= (pg/pgwire-validate (pg/pgwire-encode-data-row b nil) 0 (+ m 11) 1 512 1 0) -10))
+      (30 (= (pg/pgwire-validate (pg/pgwire-encode-query a) 0 (+ n 6) 0 (+ n 5) 1 0) -2))
+      (else (rc (u8-vec-set (pg/pgwire-encode-bind a a b nil) (+ 10 (* n 2)) 2) 0 -7)))))
+
+;; Generate one option independently of the encoders, then break its count.
+(def- version ((s i64) (n i64)) -> bool
+  (let* ((size (+ n 14)) ((a !u8-vec) (randomize (u8-vec-make size 0) (- size 1) s t))
+         ((b !u8-vec) (u8-vec-set (u8-vec-set (u8-vec-set (u8-vec-set a 0 118) 1 0) 2 0) 3 0))
+         ((c !u8-vec) (u8-vec-set (u8-vec-set (u8-vec-set b 4 (- size 1)) 5 0) 6 0))
+         ((d !u8-vec) (u8-vec-set (u8-vec-set (u8-vec-set (u8-vec-set c 9 0) 10 0) 11 0) 12 1))
+         (ok (check d size 1 118 1)))
+    (and ok (rc (u8-vec-set d 12 2) 1 -6))))
+
+;; Cycle the bucket separately from the PRNG. Every bucket must execute.
+(def- properties ((i i64) (s i64) (mask i64)) -> bool !io
+  (if (= i 500000) (= mask 8589934591)
+    (let* ((k (mod i 33)) (n (+ (mod s 53) (if (or (= k 0) (= k 24) (= k 25)) 1 0))) (m (mod (next s) 61))
+           (a (randomize (u8-vec-make n 0) n (next (next s)) t))
+           (b (randomize (u8-vec-make m 0) m (next (next (next s))) nil)))
+      (if (cond ((< k 16) (encoders k s a b)) ((= k 32) (version s n)) (t (negative k s a b)))
+        (properties (+ i 1) (next (next (next (next s)))) (fxor mask (fxshl 1 k)))
+        (progn (print-err (cat "property failure bucket=" (str k) " seed=" (str s))) nil)))))
+
+;; Sweep arbitrary bytes, offsets, flags and caps; compare wrapper and dirty
+;; scratch. Every accepted nonempty stream consumes its full bounded span.
+(def- sweep ((rem i64) (s i64) (m !i64-vec)) -> bool
+  (if (<= rem 0) t
+    (let* ((n (mod s 257)) (off (mod (next s) 7)) (f (mod (next (next s)) 32))
+           (cap (mod (next (next (next s))) 13)) (size (+ off n))
+           (b (randomize (u8-vec-make size 0) size (next (next (next (next s)))) nil))
+           ((r !i64-vec) (pg/pgwire-validate-into b off n f 256 16 cap m))
+           (got (pg/pgwire-meta-rc r)) (used (i64-vec-ref r 2)))
+      (and (>= got -11) (<= got 0) (= got (pg/pgwire-validate b off n f 256 16 cap))
+           (>= (i64-vec-ref r 4) 0) (<= (i64-vec-ref r 4) cap)
+           (>= used 0) (<= used n) (or (< got 0) (and (= used n) (> (i64-vec-ref r 1) 0)))
+           (sweep (- rem 1) (next s) r)))))
+
+;; Exit nonzero for any failed property or missing coverage bit.
+(def xa-cli-main () -> i64 !io
+  (if (and (properties 0 8629 0) (sweep 10000 2971 (i64-vec-make 8 88)))
+    (progn (print "[PASS] pgwire 500000 properties, 33/33 buckets, 10000 raw sweeps, 0 violations") 0) 1))
