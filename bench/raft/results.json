@@ -1,15 +1,15 @@
 {
   "arms": [
-    {"arm":"alien","cpu_us_median":155978,"entries_per_sec":1952033,"kernel_ns_best":50703757,"kernel_ns_median":51228639,"max_rss_kib_median":36864,"output_sha256":"e22dbfd7a616f341188b42e6ac2d58701a9936110ba2a9bddf4cca12a3f82e54","runs":7,"version":"-O2","wall_ns_median":157061874},
-    {"arm":"c","cpu_us_median":236600,"entries_per_sec":1269116,"kernel_ns_best":78360020,"kernel_ns_median":78794946,"max_rss_kib_median":11264,"output_sha256":"e22dbfd7a616f341188b42e6ac2d58701a9936110ba2a9bddf4cca12a3f82e54","runs":7,"version":"gcc (GCC) 15.2.1 20260123 (Red Hat 15.2.1-7)","wall_ns_median":237843683},
-    {"arm":"rust","cpu_us_median":309461,"entries_per_sec":1000378,"kernel_ns_best":99647000,"kernel_ns_median":99962165,"max_rss_kib_median":24896,"output_sha256":"e22dbfd7a616f341188b42e6ac2d58701a9936110ba2a9bddf4cca12a3f82e54","runs":7,"version":"rustc 1.99.1 (58cf8f9c3 2026-10-13) (Red Hat 1.99.1-1.el9)","wall_ns_median":311120730},
-    {"arm":"go","cpu_us_median":225658,"entries_per_sec":1381979,"kernel_ns_best":71666709,"kernel_ns_median":72359954,"max_rss_kib_median":44396,"output_sha256":"e22dbfd7a616f341188b42e6ac2d58701a9936110ba2a9bddf4cca12a3f82e54","runs":7,"version":"go version go1.27.3 (Red Hat 1.27.3-1.el9) linux/amd64","wall_ns_median":227600431},
-    {"arm":"node","cpu_us_median":1571931,"entries_per_sec":216068,"kernel_ns_best":441341810,"kernel_ns_median":462815272,"max_rss_kib_median":293564,"output_sha256":"e22dbfd7a616f341188b42e6ac2d58701a9936110ba2a9bddf4cca12a3f82e54","runs":7,"version":"v24.19.0","wall_ns_median":1582277018},
-    {"arm":"python","cpu_us_median":1202018,"entries_per_sec":83849,"kernel_ns_best":1183353755,"kernel_ns_median":1192612603,"max_rss_kib_median":66220,"output_sha256":"e22dbfd7a616f341188b42e6ac2d58701a9936110ba2a9bddf4cca12a3f82e54","runs":7,"version":"Python 3.12.15","wall_ns_median":1208472221}
+    {"arm":"alien","cpu_us_median":172125,"entries_per_sec":1787120,"kernel_ns_best":55480429,"kernel_ns_median":55955939,"max_rss_kib_median":37184,"output_sha256":"e22dbfd7a616f341188b42e6ac2d58701a9936110ba2a9bddf4cca12a3f82e54","runs":7,"version":"-O2","wall_ns_median":174184027},
+    {"arm":"c","cpu_us_median":265277,"entries_per_sec":1128235,"kernel_ns_best":87616323,"kernel_ns_median":88633963,"max_rss_kib_median":12508,"output_sha256":"e22dbfd7a616f341188b42e6ac2d58701a9936110ba2a9bddf4cca12a3f82e54","runs":7,"version":"gcc (GCC) 15.2.1 20260123 (Red Hat 15.2.1-7)","wall_ns_median":267615636},
+    {"arm":"rust","cpu_us_median":368235,"entries_per_sec":846553,"kernel_ns_best":117156136,"kernel_ns_median":118125975,"max_rss_kib_median":24140,"output_sha256":"e22dbfd7a616f341188b42e6ac2d58701a9936110ba2a9bddf4cca12a3f82e54","runs":7,"version":"rustc 1.100.0 (0ef1bc386 2026-11-09) (Red Hat 1.100.0-1.el9)","wall_ns_median":371143880},
+    {"arm":"go","cpu_us_median":256157,"entries_per_sec":1216775,"kernel_ns_best":81517089,"kernel_ns_median":82184449,"max_rss_kib_median":42556,"output_sha256":"e22dbfd7a616f341188b42e6ac2d58701a9936110ba2a9bddf4cca12a3f82e54","runs":7,"version":"go version go1.27.4 (Red Hat 1.27.4-1.el9) linux/amd64","wall_ns_median":259123548},
+    {"arm":"node","cpu_us_median":1915671,"entries_per_sec":180102,"kernel_ns_best":528722987,"kernel_ns_median":555240655,"max_rss_kib_median":298860,"output_sha256":"e22dbfd7a616f341188b42e6ac2d58701a9936110ba2a9bddf4cca12a3f82e54","runs":7,"version":"v24.19.0","wall_ns_median":1933081514},
+    {"arm":"python","cpu_us_median":1388009,"entries_per_sec":72470,"kernel_ns_best":1369998795,"kernel_ns_median":1379868930,"max_rss_kib_median":65344,"output_sha256":"e22dbfd7a616f341188b42e6ac2d58701a9936110ba2a9bddf4cca12a3f82e54","runs":7,"version":"Python 3.12.15","wall_ns_median":1398744377}
   ],
-  "c_asan_ubsan_lsan": "clean (clang version 23.1.3 (CentOS 23.1.3-1.el9))",
+  "c_asan_ubsan_lsan": "[SKIP] sanitizer runtimes unavailable",
   "cpu": "AMD EPYC-Genoa Processor",
-  "cpu_pin": "4",
+  "cpu_pin": "14",
   "entries": 100000,
   "output_sha256": "e22dbfd7a616f341188b42e6ac2d58701a9936110ba2a9bddf4cca12a3f82e54",
   "reps": 3,
@@ -17,7 +17,7 @@
   "schema": 1,
   "skips": [],
   "timing_method": "wait4 + in-process best kernel",
-  "uptime_end": "12:09:00 up 6 days,  4:40,  1 user,  load average: 40.42, 41.89, 41.14",
-  "uptime_start": "12:08:31 up 6 days,  4:40,  1 user,  load average: 40.64, 42.09, 41.18",
+  "uptime_end": "23:15:57 up 19 days,  5:20,  6 users,  load average: 25.28, 26.07, 30.52",
+  "uptime_start": "23:15:23 up 19 days,  5:19,  6 users,  load average: 26.34, 26.31, 30.74",
   "workload": "3-node-raft-commit-100k"
 }
