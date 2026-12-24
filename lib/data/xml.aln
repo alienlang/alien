@@ -419,7 +419,7 @@
            (read-text-rewritten (strbuf-push-u64! out w0) s (fx+ i 8) n)
            (let* ((tz (i64-ctz m0)) (k (fxshr tz 3)) (h (fx+ i k)) (bh (u64-and (u64-shr w0 (fxand tz -8)) 255)))
              (cond
-               ((u64= bh 60) (values t (strbuf-to-str (strbuf-push-slice! out s i h)) h))
+               ((u64= bh 60) (values t (strbuf-to-str (if (fx= k 0) out (push-u64-k-xml! out w0 k))) h))
                ((u64= bh 38)
                 (let ((p (fx+ h 1)))
                   (if (fx>= p n) (values nil "xml: unknown or unterminated entity reference" 0)
@@ -431,12 +431,19 @@
                                  ((108) (if (and (fx<= (fx+ p 3) n) (fx= (bytes-u16-at s (fx+ p 1)) 15220)) (fxor 60 (fxshl (fx+ p 3) 8)) -1))
                                  ((103) (if (and (fx<= (fx+ p 3) n) (fx= (bytes-u16-at s (fx+ p 1)) 15220)) (fxor 62 (fxshl (fx+ p 3) 8)) -1))
                                  ((113) (if (and (fx<= (fx+ p 5) n) (fx= (bytes-u32-at s p) 1953461617) (fx= (byte s (fx+ p 4)) 59)) (fxor 34 (fxshl (fx+ p 5) 8)) -1))
+                                 ((35) (if (and (fx<= (fx+ p 4) n) (fx= (byte s (fx+ p 3)) 59)
+                                                (let ((d0 (fx- (byte s (fx+ p 1)) 48)) (d1 (fx- (byte s (fx+ p 2)) 48)))
+                                                  (and (fx>= d0 3) (fx<= d0 9) (fx>= d1 0) (fx<= d1 9) (or (fx>= d0 4) (fx>= d1 2)))))
+                                         (fxor (fx+ (fx* (fx- (byte s (fx+ p 1)) 48) 10) (fx- (byte s (fx+ p 2)) 48)) (fxshl (fx+ p 4) 8)) -1))
                                  (else -1))))
-                      (if (fx>= en 0)
-                        (read-text-rewritten (strbuf-push-byte! (push-u64-k-xml! out w0 k) (fxand en 255)) s (fxshr en 8) n)
-                        (bind (cp msg nx) (reference s p n)
-                          (if (fx< cp 0) (values nil msg 0)
-                            (read-text-rewritten (push-utf8-m! (strbuf-push-slice! out s i h) cp) s nx n))))))))
+                      (cond
+                        ((fx>= en 0) (read-text-rewritten (strbuf-push-byte! (if (fx= k 0) out (push-u64-k-xml! out w0 k)) (fxand en 255)) s (fxshr en 8) n))
+                        ((and (fx= b0 35) (fx< (fx+ p 2) n) (fx= (byte s (fx+ p 1)) 120))
+                         (bind (cp nx) (char-ref-hex s (fx+ p 2) (fx+ p 2) n 0)
+                           (if (fx< cp 0) (values nil "xml: invalid character reference" 0)
+                             (read-text-rewritten (push-utf8-m! (if (fx= k 0) out (push-u64-k-xml! out w0 k)) cp) s nx n))))
+                        (t (bind (cp msg nx) (reference s p n)
+                             (if (fx< cp 0) (values nil msg 0) (read-text-rewritten (push-utf8-m! (strbuf-push-slice! out s i h) cp) s nx n)))))))))
                ((u64= bh 13)
                 (let ((nx (if (and (fx< (fx+ h 1) n) (fx= (byte s (fx+ h 1)) 10)) (fx+ h 2) (fx+ h 1))))
                   (read-text-rewritten (strbuf-push-byte! (strbuf-push-slice! out s i h) 10) s nx n)))
@@ -1364,14 +1371,14 @@
   (struct NsFast (ev (vec (? ECVal))) (av (vec (? ALVal))) (eqv (vec (? QNVal))) (a1v (vec (? A1Val))) (seen (map i64 i64)) (rcnt i64) (ins i64))
   ;; Packs (end, col) into a single i64: end | ((col + 1) << 28) (zero 2-tuple return across XML names).
   (defmacro pack-ec (end col) `(fxor ,end (fxshl (fx+ ,col 1) 28)))
-  ;; 2x-unrolled frameless ASCII NCName scanner (0 stack spills; stops at ':', invalid ASCII, or non-ASCII).
+  ;; 4x-unrolled frameless ASCII NCName scanner (0 stack spills; stops at ':', invalid ASCII, or non-ASCII).
   (def- name-tail-ascii ((s str) (i i64) (n i64) (lut str)) -> i64
     (cond
-      ((fx<= (fx+ i 2) n)
-       (cond ((fx> (byte lut (byte s i)) 1) i)
-             ((fx> (byte lut (byte s (fx+ i 1))) 1) (fx+ i 1))
-             (t (name-tail-ascii s (fx+ i 2) n lut))))
-      ((and (fx< i n) (fx<= (byte lut (byte s i)) 1)) (fx+ i 1))
+      ((fx<= (fx+ i 4) n)
+       (cond ((fx> (byte lut (byte s i)) 1) i) ((fx> (byte lut (byte s (fx+ i 1))) 1) (fx+ i 1))
+             ((fx> (byte lut (byte s (fx+ i 2))) 1) (fx+ i 2)) ((fx> (byte lut (byte s (fx+ i 3))) 1) (fx+ i 3))
+             (t (name-tail-ascii s (fx+ i 4) n lut))))
+      ((and (fx< i n) (fx<= (byte lut (byte s i)) 1)) (name-tail-ascii s (fx+ i 1) n lut))
       (t i)))
   ;; Cold fallback XML Name continuation for non-ASCII or multiple-colon names, returning packed end | ((col + 1) << 28).
   (def- name-tail-col ((s str) (i i64) (n i64) (lut str) (col i64)) -> i64
@@ -1445,10 +1452,11 @@
       ((fx= slen 1) (fx= (byte s lo) (byte cached 0)))
       ((fx= slen 0) t)
       (t (string-eq-at s lo cached))))
-  ;; Matches closing tag `</cn>` directly via inline 4..16B u32/u64 compare (zero slice-eq-fast? calls on hot tags).
+  ;; Matches closing tag `</cn>` directly via inline 4..16B u32/u64 compare (1-load len==4, zero slice-eq-fast? calls).
   (def- close-end-str ((s str) (i i64) (n i64) (cn str) (tlen i64)) -> i64
     (if (or (fx> (fx+ i tlen) n)
-            (not (cond ((and (fx>= tlen 4) (fx< tlen 8)) (and (fx= (bytes-u32-at s i) (bytes-u32-at cn 0)) (fx= (bytes-u32-at s (fx- (fx+ i tlen) 4)) (bytes-u32-at cn (fx- tlen 4)))))
+            (not (cond ((fx= tlen 4) (fx= (bytes-u32-at s i) (bytes-u32-at cn 0)))
+                       ((and (fx> tlen 4) (fx< tlen 8)) (and (fx= (bytes-u32-at s i) (bytes-u32-at cn 0)) (fx= (bytes-u32-at s (fx- (fx+ i tlen) 4)) (bytes-u32-at cn (fx- tlen 4)))))
                        ((and (fx>= tlen 8) (fx<= tlen 16)) (and (u64= (bytes-u64-at s i) (bytes-u64-at cn 0)) (u64= (bytes-u64-at s (fx- (fx+ i tlen) 8)) (bytes-u64-at cn (fx- tlen 8)))))
                        (t (slice-eq-fast? s i cn tlen))))) -1
       (let ((k (fx+ i tlen)))
@@ -1484,7 +1492,8 @@
           (if (and (not (null qv0)) (eq (qnval-scope qv0) scope)
                    (let ((raw (qnval-raw qv0)))
                      (and (fx= (string-length raw) slen)
-                          (cond ((and (fx>= slen 4) (fx< slen 8))
+                          (cond ((fx= slen 4) (fx= (bytes-u32-at s lo) (bytes-u32-at raw 0)))
+                                ((and (fx> slen 4) (fx< slen 8))
                                  (and (fx= (bytes-u32-at s lo) (bytes-u32-at raw 0)) (fx= (bytes-u32-at s (fx- hi 4)) (bytes-u32-at raw (fx- slen 4)))))
                                 ((and (fx>= slen 8) (fx<= slen 16))
                                  (and (u64= (bytes-u64-at s lo) (bytes-u64-at raw 0)) (u64= (bytes-u64-at s (fx- hi 8)) (bytes-u64-at raw (fx- slen 8)))))
@@ -1576,11 +1585,11 @@
                              av1)))
                  (make-nsfast (nsfast-ev ca) av2 eqv1 a1v1 sn1 rc (if (eq av2 av1) ins2 (fx+ ins2 1)))))))))))
 
-  ;; True when an unprefixed raw attr name appears in xs (prefixed attrs contain ':' so never match unprefixed key; 1 hop).
+  ;; 2x-unrolled duplicate check for unprefixed raw attr names in xs (prefixed attrs contain ':' so never match unprefixed key).
   (def- raw-attr-dup? ((xs (list XmlAttr)) (key str) (klen i64)) -> bool
     (cond ((null xs) nil)
           ((let ((nm (xmlattr-name (car xs)))) (or (eq nm key) (and (fx= (string-length nm) klen) (equal nm key)))) t)
-          (t (raw-attr-dup? (cdr xs) key klen))))
+          (t (let ((tl (cdr xs))) (cond ((null tl) nil) ((let ((nm (xmlattr-name (car tl)))) (or (eq nm key) (and (fx= (string-length nm) klen) (equal nm key)))) t) (t (raw-attr-dup? (cdr tl) key klen)))))))
 
   ;; Probes 512-slot ca.av (primary + 1-step linear probe) for a cached >=3-attr post-attr-0 tail at s[nx1..n).
   (def- avt-hit ((ca NsFast) (s str) (n i64) (nx1 i64) (scope NsScope) (left1 i64) (rem1 i64)) -> (? ALVal)
