@@ -116,8 +116,8 @@
 
 ;; Scalar entrypoint result map for kind 0..10, core rc, raw scalar `v` (u64 bits), and io[0] = out width from
 ;; adm_jni_s_call_pre: io[0] = value to write (free-space clamps u64 to i64 max), io[1] = Java result (mmap 1/0,
-;; mapped clamped u32 count or -1, else rc), io[2] = Java result when the write fails; returns the width to write
-;; (0 unless rc is 0 and the width is 0..2), or 0 with io[1] = io[2] = -1 on a bad kind.
+;; mapped clamped u32 count or -1, else rc), io[2] = Java result when the write fails. Return a signed region count
+;; (+1 int, -1 long, 0 on error or no output), or 0 with io[1] = io[2] = -1 on a bad kind.
 (def adm_jni_s_call_post ((kind i64) (rc i64) (v i64) (io (ptr i64 mut))) -> i64
   (if (ptr-null? io) (return 0))
   (if (or (< kind 0) (> kind 10))
@@ -140,4 +140,5 @@
     (ptr-put-i64! io 1 res)
     (let ((wfail i64 (if (!= (bit-and fl 64) 0) -16 res)))
       (ptr-put-i64! io 2 (if (!= (bit-and fl 128) 0) -1 wfail))
-      (return (if (or (!= rc 0) (u> w 2)) 0 w)))))
+      (if (or (!= rc 0) (u> w 2)) (return 0))
+      (return (if (= w 2) -1 w)))))

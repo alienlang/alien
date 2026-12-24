@@ -174,15 +174,17 @@
         (if (!= inf 0) (field-put! AdmJniShell in_flight st so (- inf 1)))))
     (return 0)))
 
-;; Poll and clear the durability loss of the DB slot at `off`: 1 with io[0..1] = the unsigned [from, to] range, or 0
-;; (io untouched) when nothing was lost.
-(def- adm_jni_s_take_loss ((st (slice u8 mut)) (off i64) (io (ptr i64 mut))) -> i64
-  (if (or (u> off 4416) (< (len st) 4496)) (return 0))
-  (if (= (field-get AdmJniDb lost st off) 0) (return 0))
-  (field-put! AdmJniDb lost st off 0)
-  (ptr-put-i64! io 0 (field-get AdmJniDb from st off))
-  (ptr-put-i64! io 1 (field-get AdmJniDb to st off))
-  (return 1))
+;; Consume a loss once. Close replaces the entire three-word frame (including the old DB and response pointers)
+;; with {lost, from, to}; poll leaves the frame untouched on a miss and forwards only the range on a hit.
+(def- adm_jni_s_take_loss ((st (slice u8 mut)) (off i64) (op i64) (io (ptr i64 mut))) -> i64
+  (if (or (u> off 4416) (< (len st) 4496)) (return -1))
+  (let ((lost i64 (field-get AdmJniDb lost st off)))
+    (if (and (= lost 0) (= op 10)) (return 0))
+    (field-put! AdmJniDb lost st off 0)
+    (ptr-put-i64! io 0 lost)
+    (ptr-put-i64! io 1 (if (= lost 0) 0 (field-get AdmJniDb from st off)))
+    (ptr-put-i64! io 2 (if (= lost 0) 0 (field-get AdmJniDb to st off)))
+    (return lost)))
 
 ;; DB slot ops on handle `h`: 1 = DB pointer for any thread (0 once closing), 2 = record the unsigned loss range
 ;; io[0..1] (returns 1), 6 = pin (busy, io[0..3] = AdmJniPin), 8 = close begin (io[0..1] = { dbh, resp }; the slot stays
@@ -211,11 +213,11 @@
           (let ((so i64 (call-leaf adm_jni_s_shell_at st (field-get AdmJniDb shell st off))))
             (if (u<= so 360)
               (field-put! AdmJniShell open_dbs st so (- (field-get AdmJniShell open_dbs st so) 1))))
-          (return (call-leaf adm_jni_s_take_loss st off io))))
+          (return (call-leaf adm_jni_s_take_loss st off op io))))
       (if (= dbh 0) (return -1))
       (if (and (!= op 10) (!= (field-get AdmJniDb busy st off) 0)) (return -5))
       (if (!= (field-get AdmJniDb owner st off) a1) (return -1))
-      (if (= op 10) (return (call-leaf adm_jni_s_take_loss st off io)))
+      (if (= op 10) (return (call-leaf adm_jni_s_take_loss st off op io)))
       (let ((resp i64 (field-get AdmJniDb resp st off)))
         (if (= op 8)
           (progn
@@ -233,8 +235,8 @@
 ;; adm_jni.c slot-table entry over AdmJniTables `st`, called under g_adm_jni_mu: op 0 = install shell a0, 1 = DB
 ;; pointer of a0, 2 = record a loss for DB a0, 3 = publish for owner a0 under shell a1, 4 = destroy shell a0,
 ;; 5 = pin shell a0, 6 = pin DB a0 for owner a1, 7 = unpin io, 8 = begin and 9 = end closing DB a0 (8 for owner a1),
-;; 10 = poll the loss of DB a0 for owner a1. A NULL or short `st`, an op outside 0..10, or a NULL `io` for ops 2..10
-;; fails closed: 0 for the handle and pointer ops 0, 1, and 3, else -1.
+;; 10 = poll the loss of DB a0 for owner a1. Ops 9 and 10 require io[0..2] for {lost, from, to}. A NULL or short
+;; `st`, an op outside 0..10, or a NULL `io` for ops 2..10 fails closed: 0 for ops 0, 1, and 3, else -1.
 (def adm_jni_s_slot_op ((st (slice u8 mut)) (op i64) (a0 i64) (a1 i64) (io (ptr i64 mut))) -> i64
   (if (or (slice-null? st) (< (len st) 4496) (u> op 10) (and (> op 1) (ptr-null? io)))
     (return (if (or (= op 0) (= op 1) (= op 3)) 0 -1)))
