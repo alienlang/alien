@@ -19,7 +19,7 @@
                 nil))
 
   ;; Emit local on_kick (@ .text+0, 1 B) and ku_thr_entry (@ .text+1), plus global shims.
-  ;; .bss layout (1008 B, zero-initialized; matches _Static_asserts in kvm_unified.c):
+  ;; .bss layout (1008 B, zero-initialized; sizes locked by kvm_uapi_locks.aln):
   ;;   +0:   g_att (160 B)        +160: g_mem (8 B)           +168: g_vth[4] (32 B)
   ;;   +200: g_wth[3] (24 B)      +224: g_start (32 B)        +256: g_mtx[8] (320 B)
   ;;   +576: g_blk_cond (48 B)    +624: g_drain_cond[4] (192) +816: g_atms[15] (60 B)

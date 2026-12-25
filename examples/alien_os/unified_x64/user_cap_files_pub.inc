@@ -2,40 +2,6 @@
  * publication and compaction. Included only by user_cap_files.c. Driven by Typed Alien-S FSM
  * ufs_pub_step in capstone_ufiles_rpc_s.aln over one compact C effect loop. */
 
-extern i64 ufs_pub_step(u8 *, i64, i64, u8 *, i64, u8 *, i64);
-
-struct pubop {
-  u8 kind; /* 0 = none, 1 = BLOB + COMMIT, 2 = COMMIT, 3 = SNAP_OP */
-  u8 rtype;
-  u64 sid;
-  const u8 *blob;
-  u32 blob_len;
-  const u8 *blob_cid;
-  const u8 *meta_pl;
-  u32 meta_len;
-};
-
-struct pub_ctx {
-  u64 m[42];
-  u8 blk[4096];
-  u8 sizes[256];
-  u8 sb_raw[100];
-  u8 uuid[16];
-  u32 pad0;
-  const u8 *cids[AFS_MAX_BLOBS];
-  u32 lens[AFS_MAX_BLOBS];
-  u64 locs[AFS_MAX_BLOBS];
-};
-
-_Static_assert(sizeof(struct pub_ctx) == 15048 && offsetof(struct pub_ctx, blk) == 336 &&
-                   offsetof(struct pub_ctx, sizes) == 4432 &&
-                   offsetof(struct pub_ctx, sb_raw) == 4688 &&
-                   offsetof(struct pub_ctx, uuid) == 4788 &&
-                   offsetof(struct pub_ctx, cids) == 4808 &&
-                   offsetof(struct pub_ctx, lens) == 8904 &&
-                   offsetof(struct pub_ctx, locs) == 10952,
-               "pub_ctx layout mismatch with capstone_ufiles_rpc_s.aln");
-
 static struct pub_ctx g_pub;
 #define g_cmp_cids g_pub.cids
 #define g_cmp_lens g_pub.lens

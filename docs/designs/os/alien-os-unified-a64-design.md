@@ -10,7 +10,7 @@
   - [`examples/alien_os/unified_x64/capstone_leaves.aln`](../../../examples/alien_os/unified_x64/capstone_leaves.aln) (owns the shared Capstone leaf list),
     [`examples/alien_os/unified_x64/capstone_net_leaves.aln`](../../../examples/alien_os/unified_x64/capstone_net_leaves.aln),
     [`examples/alien_os/unified_x64/test_capstone_leaves.aln`](../../../examples/alien_os/unified_x64/test_capstone_leaves.aln) (owns the leaf test vector count),
-    and [`examples/alien_os/unified_x64/unified_abi.h`](../../../examples/alien_os/unified_x64/unified_abi.h) (all consumed unmodified; zero edits to `examples/alien_os/unified_x64/*`).
+    and [`examples/alien_os/unified_x64/kabi_spec.aln`](../../../examples/alien_os/unified_x64/kabi_spec.aln) (all consumed unmodified; zero edits to `examples/alien_os/unified_x64/*`).
   - Coordinated owned tool edits: `tools/ir_verify/xa_irv_a64_frame.aln` (extended with fixed D4a opcodes in `A64-W2`) and `tools/os_capstone_pack.aln` (extended with `--arch aarch64` in `A64-W3`); zero edits to peer `lib/os/*` or `lib/crypto*`.
   - Alien AArch64 compiler backend (`--target aarch64-linux`), MIR verifier (`build/alien-ir-verify`), and CI matrix (`.github/workflows/multi-target.yml` with `qemu-aarch64` on x86-64 and native `ubuntu-24.04-arm`).
 - **Hard Boundaries**:
@@ -37,7 +37,7 @@ To guarantee real AArch64 machine-code execution on x86-64 developer/CI hosts AN
    - Links the `.o` objects with a Linux-ABI AArch64 C test harness (`unified_a64_leaf_harness`) and executes an independently reviewed, SHA-256-pinned vector manifest (`examples/alien_os/unified_a64/leaf_vectors.bin`) as real `EM_AARCH64` machine code (`make test-os-unified-a64`) on both mandatory CI lanes (`qemu-aarch64` and `ubuntu-24.04-arm`).
    - Legacy `elf_hdr_check` (Class (b)) is linked ONLY in the Tier-1 differential harness, NOT in the production Tier-2 `unified_a64.elf` kernel (Section 3 gives per-class linkage).
 2. **Tier 2 (Freestanding EL1/EL0 AArch64 Microkernel: `CAPSTONE-A64-V1` Reduced Profile)**:
-   - Implements a freestanding EL1/EL0 AArch64 microkernel (`entry_a64.S`, `mmu_a64.c`, `gicv3_a64.c`, `virtio_mmio_a64.c`, `kernel_a64.c`, `user_a64_start.S`) sharing the full `unified_abi.h` syscall surface (`0..26`) and wire formats.
+   - Implements a freestanding EL1/EL0 AArch64 microkernel (`entry_a64.S`, `mmu_a64.c`, `gicv3_a64.c`, `virtio_mmio_a64.c`, `kernel_a64.c`, `user_a64_start.S`) sharing calls `0..26` of the `kabi_spec.aln` syscall surface and wire formats.
    - Pins a reduced, self-consistent vertical-slice profile (`CAPSTONE-A64-V1`: Verified Boot + FloorPort + `blk_drv` + `files` CoW + `nic_drv`/`NetBroker`, deferring VirtIO-GPU/Input/Desktop to `CAPSTONE-A64-V1.1`) with its own signed `AOSI1-A64` IPC/requires graph (preserving `lib/os/boot_policy.aln` bijection), `AOSH1-A64` `0x200`-stride VirtIO-MMIO selectors, and `AOSN1-A64` direct-export UDP policy (explicit non-consent export rule since desktop consent is deferred to V1.1).
    - Targets ARMv8.1+ with mandatory `FEAT_PAN` and PSCI secondary-CPU startup under pinned QEMU TCG and local KVM-arm64 launcher commands.
 
@@ -120,11 +120,11 @@ To guarantee real AArch64 machine-code execution on x86-64 developer/CI hosts AN
       - Finally, atomically invalidate the slot under `SchedLock` (`doms[slot].dom_gen = 0; doms[slot].used = 0; doms[slot].D_STATE = DS_FREE`) so no delayed retirement request can ever match a freed slot before respawn.
       - On respawn (`SYS_DOMAIN_SPAWN_CERT (25)`), published `dom_gen` values are allocated strictly monotonically from a separate boot-wide 52-bit counter `g_next_dom_gen` (`1 .. (1ull << 52) - 1`, independent of cleared slot fields, never zero and never reused for any slot during a boot, failing closed with `AOS_ENOMEM` on exhaustion).
       - Gated in `A64-T6`.
-- **Complete `0..26` Syscall Register Contract (Exact Parity With `unified_abi.h`), Synthetic Timeout vs Error Distinction & Split Return Paths**:
-  - **Authoritative Numbering (`examples/alien_os/unified_x64/unified_abi.h`, `0..26`, `SYS_COUNT = 27`)**: `SVC #0` with `X8 = nr`, `X0..X5 = args` matching `unified_abi.h` (`rdi, rsi, rdx, r10, r8, r9`), `X0 = primary return`, `X1..X4 = secondary outputs` (unused outputs zeroed), and **`X8` explicitly zeroed on `SVC #0` return**. `X8 >= SYS_COUNT (27)` or `SVC #imm` with `imm != 0` is rejected (`AOS_ENOSYS` / fault, `X1..X4 = 0`).
+- **Complete `0..26` Syscall Register Contract (Exact Parity With `kabi_spec.aln` Calls `0..26`; x86-64 Adds `SYS_KEYSTORE_OP = 27`), Synthetic Timeout vs Error Distinction & Split Return Paths**:
+  - **Authoritative Numbering (calls `0..26` of `examples/alien_os/unified_x64/kabi_spec.aln`, AArch64 `SYS_COUNT = 27`)**: `SVC #0` with `X8 = nr`, `X0..X5 = args` matching `kabi_spec.aln` (`rdi, rsi, rdx, r10, r8, r9`), `X0 = primary return`, `X1..X4 = secondary outputs` (unused outputs zeroed), and **`X8` explicitly zeroed on `SVC #0` return**. `X8 >= SYS_COUNT (27)` or `SVC #imm` with `imm != 0` is rejected (`AOS_ENOSYS` / fault, `X1..X4 = 0`).
   - **Reduced-Profile Syscall Policy**:
     - **`SYS_DOMAIN_SPAWN (9)` & `SYS_DOMAIN_SPAWN_ELF (18)`**: explicitly disabled (`AOS_ENOSYS`, `X1..X4 = 0`) in Capstone release mode (`G_A64_BOOT_INFO_FLAG_CAPSTONE`) so ALL domain creation MUST go through `SYS_DOMAIN_SPAWN_CERT (25)` backed by kernel-held authenticated snapshots and the signed `AOSI1-A64` graph (gated in `A64-T4b`/`A64-T7`).
-    - **`SYS_BLK_IO (19)`**: carries BOTH block ops (`BLK_OP_READ/WRITE/STATUS/FLUSH/INIT`) AND NetBroker index ops (`NET_OP_TX_IDX = 7`, `NET_OP_RX_IDX = 8`), matching `unified_abi.h` exactly (no separate unnumbered `SYS_NET_IDX` syscall).
+    - **`SYS_BLK_IO (19)`**: carries BOTH block ops (`BLK_OP_READ/WRITE/STATUS/FLUSH/INIT`) AND NetBroker index ops (`NET_OP_TX_IDX = 7`, `NET_OP_RX_IDX = 8`), matching `kabi_spec.aln` exactly (no separate unnumbered `SYS_NET_IDX` syscall).
     - **`SYS_CAP32_OP (20)`**: enables ONLY the Space-Epoch subops (`CAP32_OP_SPACE_MUT_BEGIN`, `CAP32_OP_SPACE_MUT_END`, `CAP32_OP_SPACE_MUT_RECOVER`, strictly restricted to `files (3)`) while returning `AOS_ENOSYS` for desktop consent subops (`TICKET_CREATE`, `MINT`, `CONSUME`, `REVOKE`, `SNAPSHOT_EGRESS`).
     - **`SYS_GPU_COMMIT (21)` & `SYS_INP_RECV (22)`**: return `X0 = AOS_ENOSYS` with `X1..X4 = 0`.
   - **Explicit Per-Op Contracts**:

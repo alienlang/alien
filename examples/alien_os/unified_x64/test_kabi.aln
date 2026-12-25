@@ -1,0 +1,280 @@
+#!/usr/bin/env alien-run
+;; Tests the kabi_*.aln ABI tables, their C views, the hardware entry-stub emitter and the two policy lookups that
+;; left C: every lock must hold and must fail when its table drifts.
+;;   1. x64_entry_emit.aln objects are pinned by SHA-256. Their sections and resolved relocations were compared with
+;;      the GNU as output of the assembler sources they replaced, so any change to a trap, SYSCALL, boot or FPU stub shows up here.
+;;   2. x64_asm_lib.aln branch relaxation at the rel8/rel32 boundary and over a long widening chain.
+;;   3. The rendered headers compile (with the generated policy tables); a single changed offset, size, constant or UAPI
+;;      value does not, and every constant in the ABI tables has a rendered pin.
+;;   4. A drifted leaf struct offset or size and an unknown leaf struct are reported by the layout cross-check.
+;;   5. The spawn driver x64_kcap3.o passes the C5 table, the caller's mask, the domain and both mode words to
+;;      kafs_s_policy_capmask in argument order.
+;;   6. kafs_s_policy_capmask and nb_grant_cap_zones against C reference code over synthetic signed tables.
+;; Usage: build/alien-run --lib-dir lib examples/alien_os/unified_x64/test_kabi.aln
+
+(import sh :as sh)
+(import str :as s)
+(import kabi_pins :as pins)
+(import kabi_render :as rnd)
+(import kabi_spec :as abi)
+(import kvm_uapi_locks :as uapi)
+(import x64_asm_lib :as a)
+(import x64_entry_emit :as entry)
+(import x64_kcap3_emit :as kcap3)
+(import x64_kcap_emit :as kcap)
+
+;; Prints one check result.
+(def- check ((name str) (ok bool) (why str)) -> bool !io
+  (progn (if ok (print (cat "[PASS] " name)) (print-err (cat "[FAIL] " name ": " why))) ok))
+
+;; Runs a bounded command; returns #(rc stdout stderr).
+(def- run ((argv (list str))) -> (vec any) (!fs-ro !exec)
+  (sh/exec-timeout 60 nil argv ""))
+
+;; Lowercase SHA-256 of a file.
+(def- file-sha ((p str)) -> str !fs-ro (s/bytes-to-hex (sha256 (read-file p))))
+
+;; Every pinned object must match its SHA-256.
+(def- pins-ok ((work str) (pins (list (pair str str))) (ok bool)) -> bool (!fs-ro !io)
+  (if (null pins) ok
+    (let* ((nm (car (car pins))) (got (file-sha (cat work "/" nm))))
+      (pins-ok work (cdr pins)
+        (and (check (cat "entry stub pin: " nm) (equal got (cdr (car pins))) (cat "sha256 " got)) ok)))))
+
+;; Emits the hardware-stub objects (user_images.o around a fixed 19-byte image) and checks their pins.
+(def- check-entry-pins ((work str)) -> bool (!fs-ro !fs !io)
+  (progn
+    (entry/emit-entry-obj (cat work "/entry.o"))
+    (entry/emit-user-start-obj (cat work "/user_start.o"))
+    (entry/emit-user-fpu-obj (cat work "/user_fpu.o"))
+    (entry/emit-r3-ks-bench-obj (cat work "/x64_r3_bench.o"))
+    (write-file (cat work "/img.bin") "unified bench image")
+    (entry/emit-user-images-obj (cat work "/img.bin") (cat work "/user_images.o"))
+    (pins-ok work
+      '(("entry.o" . "8c38292b96cd99f5fd18b263b48429fe95ef9cb383c5dafbf4535c2a7b01cb78")
+        ("user_start.o" . "7c33b19811d18fc78bba6d84d7287fd19103fb79e9a2fb52c7a22e5b80d988bb")
+        ("user_fpu.o" . "82abff8b82f08a3ec0ee0a5956ce6cb38f41021c8ad39451dbc5b143936b3a5d")
+        ("user_images.o" . "e01d70a1cfca0c1f912a18d2f7d0d45d3799aeae7ed057238974dccddae87a92")
+        ("x64_r3_bench.o" . "ce199185064611a08b014233bfc2971a8118074478a447e85453382070f06c28"))
+      t)))
+
+;; Machine code of a forward JNE over `n` padding bytes, without the padding.
+(def- jne-over ((n i64)) -> str
+  (let ((code (str (at (a/asm-link (list (a/x-br 5 "l") (a/zero-bytes n) (a/lbl "l"))) 0))))
+    (sub code 0 (fx- (len code) n))))
+
+;; Machine code of a backward JMP over `n` padding bytes, without the padding.
+(def- jmp-back ((n i64)) -> str
+  (let ((code (str (at (a/asm-link (list (a/lbl "l") (a/zero-bytes n) (a/x-br -1 "l"))) 0))))
+    (sub code n (len code))))
+
+;; `n` forward jumps, each over 125 bytes and the next jump, the last one out of rel8 range: every pass widens one more.
+(def- chain ((i i64) (n i64) (acc (list any))) -> (list any)
+  (if (fx>= i n) (reverse (cons (a/lbl (cat "l" (str (fx- n 1)))) (cons (a/zero-bytes 128) acc)))
+    (chain (fx+ i 1) n (cons (a/lbl (cat "l" (str (fx- i 1)))) (cons (a/x-br -1 (cat "l" (str i))) (cons (a/zero-bytes 125) acc))))))
+
+;; Final size of the chain: all `n` jumps must be rel32.
+(def- chain-size ((n i64)) -> i64
+  (len (str (at (a/asm-link (chain 1 n (list (a/x-br -1 "l0")))) 0))))
+
+;; rel8 reaches +127/-128 from the end of the branch; one byte further needs rel32.
+(def- check-relax () -> bool !io
+  (check "asm relaxation: rel8/rel32 boundary"
+    (and (equal (jne-over 127) (a/bs '(117 127))) (equal (jne-over 128) (a/bs '(15 133 128 0 0 0)))
+         (equal (jmp-back 126) (a/bs '(235 128))) (equal (jmp-back 127) (a/bs '(233 124 255 255 255)))
+         (fx= (chain-size 4) (fx+ (fx* 4 5) (fx+ (fx* 3 125) 128)))
+         (fx= (chain-size 400) (fx+ (fx* 400 5) (fx+ (fx* 399 125) 128))))
+    "unexpected branch encoding"))
+
+;; True when `text` compiles (syntax and static assertions only) with WORKDIR on the include path.
+(def- compiles ((work str) (cc str) (text str)) -> bool (!fs-ro !fs !exec)
+  (let ((p (cat work "/probe.c")))
+    (progn
+      (write-file p text)
+      (fx= (at (run (list cc "-std=c11" "-Wall" "-Wextra" "-Werror" "-fsyntax-only" "-I" work p)) 0) 0))))
+
+;; `text` must contain `from`, and must stop compiling once it reads `to`.
+(def- mutant-dies ((work str) (cc str) (name str) (text str) (from str) (to str)) -> bool (!fs-ro !fs !exec !io)
+  (check (cat "lock mutant rejected: " name)
+    (and (fx>= (string-find text from 0) 0) (not (compiles work cc (s/replace-all text from to))))
+    "mutant still compiles or its target text is missing"))
+
+;; Number of non-overlapping occurrences of `pat` in `text`.
+(def- count-sub ((text str) (pat str) (i i64) (n i64)) -> i64
+  (let ((k (string-find text pat i)))
+    (if (fx< k 0) n (count-sub text pat (fx+ k (len pat)) (fx+ n 1)))))
+
+;; Pinned expressions as a set.
+(def- pin-names ((rows (list (list any))) (m (map str bool))) -> (map str bool)
+  (if (null rows) m (pin-names (cdr rows) (put m (str (car (car rows))) t))))
+
+;; First object-like constant `#define` (upper-case initial; the LAPIC pointer aside) without a pin, else the number of pinned ones.
+(def- unpinned ((lines (list str)) (names (map str bool)) (n i64)) -> str
+  (if (null lines) (str n)
+    (let* ((ws (s/split-ws (car lines)))
+           (nm (if (and (fx>= (length ws) 3) (equal (car ws) "#define")) (nth 1 ws) ""))
+           (const (and (fx> (len nm) 0) (not (s/contains nm "(")) (fx>= (byte nm 0) 65) (fx<= (byte nm 0) 90) (not (equal nm "LAPIC")))))
+      (cond ((not const) (unpinned (cdr lines) names n))
+            ((has names nm) (unpinned (cdr lines) names (fx+ n 1)))
+            (t nm)))))
+
+;; The generated policy tables must satisfy the row locks of policy_abi.h.
+(def- policy-ok ((work str) (cc str)) -> bool (!fs-ro !fs !exec !io)
+  (let ((r (run (list "build/alien-run" "--lib-dir" "lib" "tools/os_capstone_pack.aln" "--emit-policy-header"
+                      (cat work "/capstone_policy_tables.h"))))
+        (pre "#include \"kernel_abi.h\"\n#pragma GCC diagnostic ignored \"-Wunused-const-variable\"\n#include \"capstone_policy_tables.h\"\n"))
+    (and (check "policy tables match policy_abi.h"
+           (and (fx= (at r 0) 0) (compiles work cc (cat pre "#include \"policy_abi.h\"\n")))
+           (cat "generated policy tables rejected " (at r 2)))
+         (mutant-dies work cc "cap_net_grant_row.cap_zones offset" (cat pre (read-file (cat work "/policy_abi.h")))
+                      "offsetof(struct cap_net_grant_row, cap_zones) == 16"
+                      "offsetof(struct cap_net_grant_row, cap_zones) == 20"))))
+
+;; Compiles both C views, then kills one offset, one size, one object, one constant and one host-UAPI mutant.
+(def- check-locks ((work str) (cc str)) -> bool (!fs-ro !fs !exec !io)
+  (progn
+    (abi/emit-abi-headers work)
+    (let* ((k (read-file (cat work "/kernel_abi.h")))
+           (f (read-file (cat work "/files_abi.h")))
+           (u (uapi/uapi-probe-c))
+           (r1 (check "kernel, test-kernel and Files C views compile"
+                 (and (compiles work cc k) (compiles work cc (cat "#define CAPSTONE_W1_TESTS 1\n" k)) (compiles work cc f))
+                 "rendered header does not compile"))
+           (r2 (check "host UAPI probe compiles" (compiles work cc u) "host UAPI differs from kvm_uapi_locks.aln"))
+           (r3 (mutant-dies work cc "dom.dom_gen offset" k "offsetof(struct dom, dom_gen) == 400"
+                            "offsetof(struct dom, dom_gen) == 408"))
+           (r4 (mutant-dies work cc "reply_ticket field width" k "  u32 req_dom_id;" "  u64 req_dom_id;"))
+           (r5 (mutant-dies work cc "caps_all size" k "sizeof caps_all == 16384" "sizeof caps_all == 8192"))
+           (r6 (mutant-dies work cc "afs_core size" f "sizeof(struct afs_core) == 156936" "sizeof(struct afs_core) == 156928"))
+           (r8 (mutant-dies work cc "DOM_FILES value" (read-file (cat work "/unified_abi.h"))
+                            "#define DOM_FILES 3u" "#define DOM_FILES 5u"))
+           (r9 (and (mutant-dies work cc "PEND_CAP value" f "#define PEND_CAP 8u" "#define PEND_CAP 16u")
+                    (mutant-dies work cc "OBJS_LEN value" k "#define OBJS_LEN 1024" "#define OBJS_LEN 1025")
+                    (mutant-dies work cc "AFS_MAX_BLOBS value" f "#define AFS_MAX_BLOBS 512u" "#define AFS_MAX_BLOBS 513u")))
+           (all (append (pins/shared-pins) (append (pins/kernel-pins) (pins/files-pins))))
+           (hdrs (cat (read-file (cat work "/unified_abi.h")) k f))
+           (r10 (check "every ABI constant has a rendered pin"
+                  (and (fx= (count-sub hdrs "ABI pin mismatch" 0 0) (length all))
+                       (equal (unpinned (s/split-lines hdrs) (pin-names all (map)) 0) "372"))
+                  (cat "unpinned or missing constant: " (unpinned (s/split-lines hdrs) (pin-names all (map)) 0))))
+           (r11 (policy-ok work cc))
+           (r7 (mutant-dies work cc "KVM_RUN ioctl" u "(KVM_RUN) == 44672" "(KVM_RUN) == 44673")))
+      (and r1 r2 r3 r4 r5 r6 r7 r8 r9 r10 r11))))
+
+;; First drift reported for one leaf header line.
+(def- drift-of ((line str)) -> str (str (at (abi/leaf-layout-drift (abi/leaf-layout-index) (list line)) 2)))
+
+;; Matching fields and sizes count, fields without a C member are tallied, and each drift is named.
+(def- check-leaf-drift () -> bool !io
+  (let ((good (abi/leaf-layout-drift (abi/leaf-layout-index)
+                '("#define afsresv_SIZEOF 184" "#define afsresv_OFF_id 8" "#define afsresv_OFF_pad0 28"
+                  "#define mtspacehdr_SIZEOF 88" "int64_t kafs_s_op(int64_t op);"))))
+    (check "leaf struct cross-check: offsets, sizes and unknown structs"
+      (and (equal good (vec 3 1 ""))
+           (equal (drift-of "#define afsresv_OFF_files_gen 24") "afsresv_OFF_files_gen = 24 in the leaf, 16 in kabi_*.aln")
+           (equal (drift-of "#define afsresv_SIZEOF 192") "afsresv_SIZEOF = 192 in the leaf, 184 in kabi_*.aln")
+           (equal (drift-of "#define c5policyrow_OFF_has_netbroker_neg 6")
+                  "c5policyrow_OFF_has_netbroker_neg = 6 in the leaf, 7 in kabi_*.aln")
+           (equal (drift-of "#define afsblobhdr_OFF_blen 16") "afsblobhdr_OFF_blen = 16 in the leaf, 4 in kabi_*.aln")
+           (equal (drift-of "#define afsblobhdr_SIZEOF 24") "afsblobhdr_SIZEOF = 24 in the leaf, 16 in kabi_*.aln")
+           (equal (drift-of "#define newstruct_SIZEOF 8") "leaf struct newstruct has no kabi_*.aln row"))
+      (str good))))
+
+;; Constant literals parse exactly; malformed or digit-free ones never read as zero.
+(def- check-literals () -> bool !io
+  (let ((rows '(("A" "0x40u") ("B" "-11") ("C" "4096ull") ("D" "0") ("E" "") ("F" "0x") ("G" "-") ("H" "u") ("I" "(1 << 2)"))))
+    (check "ABI literal parser"
+      (and (equal (rnd/lookup-int "A" rows) 64) (equal (rnd/lookup-int "B" rows) -11) (equal (rnd/lookup-int "C" rows) 4096)
+           (equal (rnd/lookup-int "D" rows) 0) (null (rnd/lookup-int "E" rows)) (null (rnd/lookup-int "F" rows))
+           (null (rnd/lookup-int "G" rows)) (null (rnd/lookup-int "H" rows)) (null (rnd/lookup-int "I" rows)))
+      "wrong literal value")))
+
+;; Instruction and relocation text after the address column of each objdump line, without `#` annotations.
+(def- dis-lines ((lines (list str)) (acc (list str))) -> (list str)
+  (if (null lines) (reverse acc)
+    (let* ((ln (car lines))
+           (k (string-find ln ":\t" 0))
+           (r (string-find ln ": R_" 0))
+           (body (cond ((fx>= k 0) (sub ln (fx+ k 2) (len ln))) ((fx>= r 0) (sub ln (fx+ r 2) (len ln))) (t "")))
+           (h (string-find body "#" 0)))
+      (dis-lines (cdr lines) (if (equal body "") acc (cons (string-join (s/split-ws (if (fx>= h 0) (sub body 0 h) body)) " ") acc))))))
+
+;; The argument setup of the one production call to kafs_s_policy_capmask, as linked into the kernel: rdi/rsi = C5
+;; table and byte length, edx = fsm[160] mask, ecx = fsm[48] domain, r8d = kcs.wave3_mode, r9d = kcs.neg_probe_mode.
+(def- check-capmask-binding ((work str) (od str)) -> bool (!fs-ro !fs !exec !io)
+  (let ((o (cat work "/x64_kcap3.o")))
+    (progn
+      (kcap3/emit-kcap3-obj o)
+      (let* ((r (run (list od "-dr" "--no-show-raw-insn" o)))
+             (txt (string-join (dis-lines (s/split-lines (str (at r 1))) nil) "|"))
+             (want (string-join
+                     '("mov 0x0(%rip),%rdi" "R_X86_64_PC32 g_kcap_fsm_cfg+0xc" "mov 0x0(%rip),%rsi" "R_X86_64_PC32 g_kcap_fsm_cfg+0x14"
+                       "mov 0xa0(%rbx),%edx" "mov 0x30(%rbx),%ecx" "mov 0x0(%rip),%r8d" "R_X86_64_PC32 kcs+0x140"
+                       "mov 0x0(%rip),%r9d" "R_X86_64_PC32 kcs+0x144") "|"))
+             (i (string-find txt want 0))
+             (tail (if (fx< i 0) "" (sub txt (fx+ i (len want)) (len txt))))
+             (c (string-find tail "R_X86_64_PLT32 kafs_s_policy_capmask-0x4|mov %eax,%eax|mov %rax,0x18(%rbx)" 0)))
+        (check "spawn driver binds the policy mask arguments"
+          (and (fx= (at r 0) 0) (s/starts-with tail "|call") (fx> c 0) (fx< c 60)
+               (fx= (count-sub txt "kafs_s_policy_capmask" 0 0) 1))
+          "x64_kcap3.o does not call kafs_s_policy_capmask with the expected arguments")))))
+
+;; C harness: reference versions of both lookups over synthetic tables whose values differ from every default.
+(def- harness-c () -> str
+  (cat "#include <stdint.h>\n#include <stdio.h>\ntypedef int64_t i64; typedef uint64_t u64; typedef uint32_t u32;\n"
+       "struct c5 { u32 dom_id; uint8_t gpu, inp, pri, neg, n; };\n"
+       "struct grant { u32 id, dom, ip; uint16_t port, conns; u32 zones, rest[8]; };\n"
+       "_Static_assert(sizeof(struct c5) == 12 && sizeof(struct grant) == 52, \"row size\");\n"
+       "static const struct c5 T[5] = {{3,1,1,0,0,0},{6,0,0,1,0,1},{14,1,1,0,1,0},{46,0,0,1,1,0},{0x80000001u,0,0,1,0,0}};\n"
+       "static const struct grant G[3] = {{.zones = 5}, {.zones = 0x80000007u}, {.zones = 9}};\n"
+       "const void *const g_nb_cfg[2] = {G, (const void *)3};\nvoid nb_run_fsm(void) {}\n"
+       "i64 kafs_s_policy_capmask(const void *, i64, i64, i64, i64, i64);\nu32 nb_grant_cap_zones(i64);\n"
+       "static u32 mask_ref(u32 m, u32 d, int n, int w3, int neg) {\n"
+       "  u32 c = m & ~(1u << 20);\n"
+       "  for (int i = 0; w3 && i < n; ++i)\n"
+       "    if (T[i].dom_id == d && (neg ? T[i].neg : T[i].pri)) c |= 1u << 20;\n  return c;\n}\n"
+       "int main(void) {\n  static const u32 D[8] = {0, 3, 6, 14, 40, 46, 0x80000001u, 0xffffffffu};\n"
+       "  static const i64 I[10] = {0, 1, 2, 3, -1, 64, 1ll << 32, -(1ll << 32), INT64_MAX, INT64_MIN};\n"
+       "  u64 n = 0, bad = 0;\n"
+       "  for (int k = 0; k < 8; ++k) for (int f = 0; f < 4; ++f) for (int rows = 0; rows <= 5; ++rows)\n"
+       "    for (int b = 0; b < 34; ++b) {\n"
+       "      u32 m = b < 32 ? 1u << b : b == 32 ? 0u : 0xffffffffu;\n"
+       "      i64 got = kafs_s_policy_capmask(T, rows * 12, m, D[k], f & 1, f >> 1);\n"
+       "      ++n; bad += got != (i64)mask_ref(m, D[k], rows, f & 1, f >> 1);\n    }\n"
+       "  ++n; bad += kafs_s_policy_capmask(0, 60, 0x100001, 6, 1, 0) != 1;\n"
+       "  for (int k = 0; k < 10; ++k) {\n"
+       "    u32 want = I[k] >= 0 && I[k] < 3 ? G[I[k]].zones : 2u;\n    ++n; bad += nb_grant_cap_zones(I[k]) != want;\n  }\n"
+       "  printf(\"POLICY-LOOKUP-DIFF: cases=%llu failed=%llu\\n\", (unsigned long long)n, (unsigned long long)bad);\n"
+       "  return bad != 0;\n}\n"))
+
+;; Builds both lookups from the shipped sources and runs the harness.
+(def- check-policy-lookups ((work str) (cc str)) -> bool (!fs-ro !fs !exec !io)
+  (let ((leaf (cat work "/kafs.o")) (shim (cat work "/knb.o")) (src (cat work "/h.c")) (exe (cat work "/h")))
+    (progn
+      (kcap/emit-knb-shims-obj shim nil)
+      (write-file src (harness-c))
+      (let* ((b (run (list "build/alien" "--target" "x86-64-none" "--alien-s" "-Os" "--verify-ir" "--file"
+                           "examples/alien_os/unified_x64/capstone_kafs_s.aln" "--out-obj" leaf)))
+             (l (if (fx= (at b 0) 0)
+                  (run (list cc "-std=c11" "-O1" "-Wall" "-Wextra" "-Werror" src leaf shim "-o" exe)) b))
+             (r (if (fx= (at l 0) 0) (run (list exe)) l)))
+        (check "policy lookups: spawn capability mask and grant zones (6539 cases)"
+          (and (fx= (at r 0) 0) (equal (s/trim (at r 1)) "POLICY-LOOKUP-DIFF: cases=6539 failed=0"))
+          (cat (at r 1) (at r 2)))))))
+
+;; Runs every check in a private directory; exit 77 without a C compiler or objdump.
+(def xa-cli-main () -> i64 (!fs-ro !fs !io !exec !try)
+  (let ((cc (sh/which "cc")) (od (sh/which "objdump")))
+    (if (or (null cc) (null od)) (progn (print "[SKIP] test_kabi: cc or objdump not found") 77)
+      (sh/with-temp-dir "os-kabi"
+        (lambda ((work str)) -> i64
+          (let* ((c (cat cc ""))
+                 (r1 (check-entry-pins work))
+                 (r2 (check-relax))
+                 (r3 (check-locks work c))
+                 (r4 (and (check-leaf-drift) (check-literals)))
+                 (r5 (check-policy-lookups work c))
+                 (r6 (check-capmask-binding work (cat od "")))
+                 (ok (and r1 r2 r3 r4 r5 r6)))
+            (print (if ok "UNIFIED-KABI: PASS" "UNIFIED-KABI: FAIL"))
+            (if ok 0 1)))))))

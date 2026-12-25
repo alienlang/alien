@@ -43,7 +43,7 @@
   ;;   +80=fpu_scrub +81=afs_ticket_expired_framelocked +82=afs_reap_ticket_framelocked
   ;;   +83=afs_blk_reset_framelocked +84=afs_fence_latch_locked +85=afs_cut1_latched_locked
   ;;   +86=afs_unread_request_retired_framelocked +87=uk_rdtsc +88=afs_keystore_gate
-  ;;   +89=kkeystore_syscall
+  ;;   +89=kkeystore_syscall +90=kafs_s_policy_capmask
   (def- kcap3-exts () -> (list (pair str bool))
     (a/ext-pairs
       (list "doms" "st" "caps_all" "objs" "g_tickets" "g_ticket_slot_ep" "frame_owner" "dma_owner"
@@ -66,7 +66,7 @@
             "fpu_scrub" "afs_ticket_expired_framelocked" "afs_reap_ticket_framelocked"
             "afs_blk_reset_framelocked" "afs_fence_latch_locked" "afs_cut1_latched_locked"
             "afs_unread_request_retired_framelocked" "uk_rdtsc" "afs_keystore_gate"
-            "kkeystore_syscall")))
+            "kkeystore_syscall" "kafs_s_policy_capmask")))
 
   ;; Emit cap_merge_prov_locked(rdi=slot, rsi=hwm, rdx=fhwm, rcx=sinks) and
   ;; capstone_cut1_fault(rdi=f, rsi=c, rdx=vec).
@@ -725,8 +725,11 @@
       (a/lbl "a66_54z") (a/x-st64-imm (a/RBX) 24 0) (a/x-jmp "fsm_loop")
 
       (a/lbl "a9_74")
-      (a/x-ld32 (a/RDI) (a/RBX) 160) (a/x-ld32 (a/RSI) (a/RBX) 48)
-      (a/x-ld64-rip (a/RAX) (fx+ eb 27) 24) (a/x-call-reg (a/RAX)) (a/x-mov32-rr (a/RAX) (a/RAX))
+      ;; kafs_s_policy_capmask(c5_rows, c5_len, capmask, dom_id, kcs.wave3_mode, kcs.neg_probe_mode)
+      (a/x-ld64-rip (a/RDI) (fx+ eb 27) 16) (a/x-ld64-rip (a/RSI) (fx+ eb 27) 24)
+      (a/x-ld32 (a/RDX) (a/RBX) 160) (a/x-ld32 (a/RCX) (a/RBX) 48)
+      (a/x-ld32-rip (a/R8) (fx+ eb 8) 324) (a/x-ld32-rip (a/R9) (fx+ eb 8) 328)
+      (a/x-call-sym (fx+ eb 90)) (a/x-mov32-rr (a/RAX) (a/RAX))
       (a/x-st64 (a/RBX) 24 (a/RAX)) (a/x-jmp "fsm_loop")
 
       (a/lbl "a9_77")

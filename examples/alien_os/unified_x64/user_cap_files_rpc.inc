@@ -2,36 +2,6 @@
  * Driven by MIR-verified Typed Alien-S FSM ufs_rpc_handle_step in capstone_ufiles_rpc_s.aln over
  * one compact C effect loop. */
 
-extern i64 ufs_rpc_handle_step(u8 *, i64, u8 *, i64, const u8 *, i64, u8 *, i64, const u8 *, i64,
-                               u8 *, i64);
-
-struct rpc_ctx {
-  u64 m[32];
-  u64 h[6];
-  u64 pol[4];
-  u64 st[4];
-  struct req req;
-  struct fold f;
-  u8 cid[32];
-  u8 data[4008];
-};
-
-_Static_assert(offsetof(struct req, op) == 0 && offsetof(struct req, plen) == 2 &&
-                   offsetof(struct req, src) == 4 && offsetof(struct req, op_id) == 8 &&
-                   offsetof(struct req, rtok) == 16 && offsetof(struct req, pl) == 24 &&
-                   offsetof(struct req, prov) == 32 &&
-                   offsetof(struct afs_ticket_prov, dom_hwm) == 16 &&
-                   offsetof(struct afs_ticket_prov, dom_fhwm) == 24 &&
-                   offsetof(struct afs_ticket_prov, dom_sinks_ceil) == 32 &&
-                   sizeof(struct cap32_mint_req) == 96 &&
-                   offsetof(struct cap32_mint_req, space_id) == 24 &&
-                   offsetof(struct cap32_mint_req, obj_id) == 32 &&
-                   sizeof(struct rpc_ctx) == 4528 && offsetof(struct rpc_ctx, h) == 256 &&
-                   offsetof(struct rpc_ctx, pol) == 304 && offsetof(struct rpc_ctx, st) == 336 &&
-                   offsetof(struct rpc_ctx, req) == 368 && offsetof(struct rpc_ctx, f) == 464 &&
-                   offsetof(struct rpc_ctx, cid) == 488 && offsetof(struct rpc_ctx, data) == 520,
-               "req / rpc_ctx / cap32_mint_req ABI mismatch with capstone_ufiles_rpc_s.aln");
-
 static struct rpc_ctx g_rpc;
 
 void handle_request(i64 msg, u64 rdx, u64 pva, u64 sgen, u64 rtok) {

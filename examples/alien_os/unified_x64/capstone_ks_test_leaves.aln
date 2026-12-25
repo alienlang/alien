@@ -1,6 +1,6 @@
 ;;; AlienOS Capstone V2.1 Ring-0 Keystore TEST-ONLY Typed Alien-S leaves (capstone_ks_test_leaves.aln).
 ;;; STRICTLY test-only: linked ONLY into k_kkeystore_test.o (unified_test.elf / unified_pq_test.elf) and verified
-;;; ABSENT from release unified.elf and unified_pq.elf via aux-linked-sym-absent in build_unified.aln.
+;;; ABSENT from release unified.elf and unified_pq.elf (check-test-objs in build_unified.aln).
 ;;; Pure Typed Alien-S (<= 6 flattened ABI words, zero constant pool) passing --strict-unpriv on x86-64 + AArch64.
 
 ;; Part 1 of xa-ks-test-mod-src: buffer, tag, syscall, mint, seal, stage, and RAM-wipe helpers.

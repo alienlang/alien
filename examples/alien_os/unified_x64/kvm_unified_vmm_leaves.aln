@@ -1,5 +1,5 @@
 ;;; AlienOS Unified Host VMM freestanding Typed Alien-S leaves (kvm_unified_vmm_leaves.aln).
-;;; Emitted into .text.alien_vmm and linked into kvm_unified (called by kvm_unified.c and Pure-Alien VMM modules);
+;;; Emitted into .text.alien_vmm and linked into kvm_unified (called by the Pure-Alien VMM modules);
 ;;; pure reentrant Typed Alien-S (no heap, no GC/TLS, no FP/SIMD/x87, <= 6 flattened ABI words,
 ;;; empty constant pool) verified --strict-unpriv on both x86-64 and AArch64.
 

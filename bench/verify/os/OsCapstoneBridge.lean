@@ -342,7 +342,7 @@ def capstoneNegProbePolicy : List CapstoneDomPolicy :=
   capstonePrimaryPolicy ++
   [ { domId := 13, untrusted := 1, hasDma := false, hasMmio := false, hasIrq := false, hasGpu := false, hasInp := false, hasNetBrokerEp := true, netGrantCount := 0 } ]
 
-/-- Fixed kernel ObjectTable IDs (synced 1-to-1 with `kernel.h` and `kcapstone.h`). -/
+/-- Fixed kernel ObjectTable IDs (synced 1-to-1 with `kabi_kernel.aln`). -/
 def objConsole : Nat := 0
 def objSpawn : Nat := 1
 def objBlk : Nat := 2
@@ -1278,7 +1278,7 @@ theorem ipc_retire32_short_fails (ring : Slice) (src_dom_id src_dom_gen : W) (hs
 
 /-! ## Section 7: Capstone V2.1 Bridge Proofs (`C8..C10` & `OBJ_KEYSTORE = 14`) -/
 
-/-- `OBJ_KEYSTORE = 14` in `kcapstone.h`, disjoint from `0..13` and `OBJ_DOM(d) = 16 + d`. -/
+/-- `OBJ_KEYSTORE = 14` in `kabi_kernel.aln`, disjoint from `0..13` and `OBJ_DOM(d) = 16 + d`. -/
 def objKeystore : Nat := 14
 
 /-- **C5.V21 (`OBJ_KEYSTORE = 14` ObjectTable Disjointness)**:

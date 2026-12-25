@@ -9,6 +9,7 @@
           fn-syms-from-lbls loc-fn-syms-from-lbls build-ext-syms build-ext-or-def-syms pair-names
           tag-syms ext-pairs ro-cstrs bss-def-map x-concat
           x-cmp-je-tbl x-lea-st64-run x-copy-qwords x-idx-lea-chain
+          sym-rel16 x-br x-loop8 write-elf-secs
           write-elf-obj write-elf-obj-data write-elf-obj-ro write-elf-obj-bss
           write-elf-obj-ro-bss16 write-elf-obj-ctrl
           x-push x-pop x-ret x-nop x-cli x-sti x-hlt x-pause x-lfence x-rdtsc
@@ -294,6 +295,13 @@
   (def lbl ((nm str)) -> any (vec 'lbl nm))
   (def rel32 ((op (list i64)) (dst str)) -> any (vec 'rel32 (bs op) dst))
   (def sym-rel ((pfx str) (sidx i64) (rtype i64) (add i64)) -> any (vec 'sym pfx sidx rtype add))
+  ;; R_X86_64_16 reference occupying 2 bytes (real-mode absolute disp16).
+  (def sym-rel16 ((sidx i64) (add i64)) -> any (vec 'sym16 "" sidx 12 add))
+  ;; Relaxable branch to a label of the same stream: condition code `cc` (0..15), or -1 for JMP. Encodes
+  ;; as rel8 whenever the target is in range, else as rel32 (the GNU as relaxation rule).
+  (def x-br ((cc i64) (dst str)) -> any (vec 'br cc dst))
+  ;; LOOP rel8 to a label of the same stream.
+  (def x-loop8 ((dst str)) -> any (vec 'loop8 -2 dst))
   ;; Construct a symbol relocation from a raw prefix byte list.
   (def sym-rel-bs ((pfx (list i64)) (sidx i64) (rtype i64) (add i64)) -> any (sym-rel (bs pfx) sidx rtype add))
   ;; Construct a RIP-relative LEA relocation from a raw prefix byte list.
@@ -333,34 +341,84 @@
   (def x-js ((dst str)) -> any (rel32 (list 15 136) dst))
   (def x-jns ((dst str)) -> any (rel32 (list 15 137) dst))
 
+  ;; Encoded size of one non-label stream item; `wide` holds the stream indices of rel32 branches.
+  (def- item-size ((it any) (i i64) (wide (map i64 bool))) -> i64
+    (cond
+      ((stringp it) (len it))
+      ((eq (at it 0) 'sym16) 2)
+      ((eq (at it 0) 'loop8) 2)
+      ((eq (at it 0) 'br) (if (has wide i) (if (fx< (int (at it 1)) 0) 5 6) 2))
+      (t (fx+ (len (str (at it 1))) 4))))
+
   ;; Pass 1: record label byte offsets.
-  (def- asm-pass1 ((items (list any)) (off i64) (m (map str i64))) -> (map str i64)
+  (def- asm-pass1 ((items (list any)) (i i64) (off i64) (wide (map i64 bool)) (m (map str i64))) -> (map str i64)
     (if (null items) m
       (let ((it (car items)))
-        (cond
-          ((stringp it) (asm-pass1 (cdr items) (fx+ off (len it)) m))
-          ((eq (at it 0) 'lbl) (asm-pass1 (cdr items) off (put m (str (at it 1)) off)))
-          (t (asm-pass1 (cdr items) (fx+ off (fx+ (len (str (at it 1))) 4)) m))))))
+        (if (and (not (stringp it)) (eq (at it 0) 'lbl))
+          (asm-pass1 (cdr items) (fx+ i 1) off wide (put m (str (at it 1)) off))
+          (asm-pass1 (cdr items) (fx+ i 1) (fx+ off (item-size it i wide)) wide m)))))
+
+  ;; Adds every rel8 branch whose displacement does not fit to `wide`.
+  (def- asm-widen ((items (list any)) (i i64) (off i64) (lbls (map str i64)) (wide (map i64 bool))
+                   (acc (map i64 bool))) -> (map i64 bool)
+    (if (null items) acc
+      (let* ((it (car items))
+             (lb (and (not (stringp it)) (eq (at it 0) 'lbl)))
+             (nx (if lb off (fx+ off (item-size it i wide))))
+             (far (and (not (stringp it)) (eq (at it 0) 'br) (not (has wide i))
+                       (not (fits-i8 (fx- (get lbls (str (at it 2))) nx))))))
+        (asm-widen (cdr items) (fx+ i 1) nx lbls wide (if far (put acc i t) acc)))))
+
+  ;; Indices of every relaxable branch in the stream.
+  (def- all-branches ((items (list any)) (i i64) (acc (map i64 bool))) -> (map i64 bool)
+    (if (null items) acc
+      (let ((it (car items)))
+        (all-branches (cdr items) (fx+ i 1) (if (and (not (stringp it)) (eq (at it 0) 'br)) (put acc i t) acc)))))
+
+  ;; Grows branches until every rel8 fits, returning (rel32-branch-set . label-offsets). A chain of branches that
+  ;; each push the next one out of range widens one branch per pass, so after `left` passes all remaining branches
+  ;; take rel32: total work stays linear in the stream, and rel32 always reaches. LOOP has no rel32 form, so an x-br
+  ;; placed inside a LOOP span near the rel8 limit can make that fallback trap in enc-br (never misencode).
+  (def- asm-relax ((items (list any)) (wide (map i64 bool)) (left i64)) -> (pair (map i64 bool) (map str i64))
+    (let* ((lbls (asm-pass1 items 0 0 wide (map)))
+           (nw (asm-widen items 0 0 lbls wide wide)))
+      (cond ((fx= (len nw) (len wide)) (cons wide lbls))
+            ((fx<= left 0) (asm-relax items (all-branches items 0 (map)) 0))
+            (t (asm-relax items nw (fx- left 1))))))
+
+  ;; Encode a relaxed branch or LOOP whose end offset is `nx`; traps when a rel8 displacement does not fit.
+  (def- enc-br ((it any) (is-wide bool) (disp i64)) -> str
+    (let ((cc (int (at it 1))))
+      (cond
+        ((and (not is-wide) (not (fits-i8 disp))) (error (cat "x64_asm_lib: rel8 out of range: " (str (at it 2)))))
+        ((not is-wide) (bs (list (cond ((fx= cc -2) 226) ((fx< cc 0) 235) (t (fx+ 112 cc))) disp)))
+        ((fx< cc 0) (cat (bytes-byte 233) (u32le disp)))
+        (t (cat (bs (list 15 (fx+ 128 cc))) (u32le disp))))))
 
   ;; Pass 2: emit code bytes and collect RELA tuples.
-  (def- asm-pass2 ((items (list any)) (off i64) (lbls (map str i64))
+  (def- asm-pass2 ((items (list any)) (i i64) (off i64) (wide (map i64 bool)) (lbls (map str i64))
                    (acc (list str)) (relas (list (vec i64)))) -> (pair str (list (vec i64)))
     (if (null items) (cons (bytes-concat (reverse acc)) (reverse relas))
-      (let ((it (car items)))
+      (let ((it (car items)) (ni (fx+ i 1)))
         (cond
-          ((stringp it) (asm-pass2 (cdr items) (fx+ off (len it)) lbls (cons it acc) relas))
-          ((eq (at it 0) 'lbl) (asm-pass2 (cdr items) off lbls acc relas))
+          ((stringp it) (asm-pass2 (cdr items) ni (fx+ off (len it)) wide lbls (cons it acc) relas))
+          ((eq (at it 0) 'lbl) (asm-pass2 (cdr items) ni off wide lbls acc relas))
+          ((or (eq (at it 0) 'br) (eq (at it 0) 'loop8))
+           (let ((nx (fx+ off (item-size it i wide))))
+             (asm-pass2 (cdr items) ni nx wide lbls
+                        (cons (enc-br it (has wide i) (fx- (get lbls (str (at it 2))) nx)) acc) relas)))
           ((eq (at it 0) 'rel32)
            (let* ((op (str (at it 1)))
                   (nx (fx+ off (fx+ (len op) 4)))
                   (disp (fx- (get lbls (str (at it 2))) nx)))
-             (asm-pass2 (cdr items) nx lbls (cons (cat op (u32le disp)) acc) relas)))
+             (asm-pass2 (cdr items) ni nx wide lbls (cons (cat op (u32le disp)) acc) relas)))
           (t
            (let* ((pfx (str (at it 1)))
                   (roff (fx+ off (len pfx)))
+                  (w (if (eq (at it 0) 'sym16) 2 4))
                   (r (vec roff (int (at it 2)) (int (at it 3)) (int (at it 4)))))
-             (asm-pass2 (cdr items) (fx+ roff 4) lbls
-                        (cons (cat pfx (zero-bytes 4)) acc) (cons r relas))))))))
+             (asm-pass2 (cdr items) ni (fx+ roff w) wide lbls
+                        (cons (cat pfx (zero-bytes w)) acc) (cons r relas))))))))
 
   ;; Encode one ELF64 RELA entry (24 B).
   (def- enc-rela ((off i64) (sym i64) (rtype i64) (add i64)) -> str
@@ -374,8 +432,9 @@
 
   ;; Link instruction stream and return #(text-bytes rela-bytes label-map).
   (def asm-link ((items (list any))) -> (vec any)
-    (let* ((lbls (asm-pass1 items 0 (map)))
-           (res (asm-pass2 items 0 lbls nil nil)))
+    (let* ((rx (asm-relax items (map) 8))
+           (lbls (cdr rx))
+           (res (asm-pass2 items 0 0 (car rx) lbls nil nil)))
       (vec (car res) (encode-relas (cdr res) nil) lbls)))
 
   ;; Build exact non-overlapping ELF64 function symbol entries with binding `bind` (0=LOCAL, 1=GLOBAL).
@@ -624,6 +683,59 @@
       (write-file out-path
         (bytes-concat (append head (append (at ex 1)
                         (append tail (append (enc-extra-shdrs extras shm (at ex 2) o-rt nil) sh-tail))))))
+      t))
+
+  ;; Append `.rela<name>` rows for every section with relocations: #(name type flags align payload size link info entsize).
+  (def- sec-rela-rows ((secs (list (vec any))) (i i64) (isym i64) (acc (list (vec any)))) -> (list (vec any))
+    (if (null secs) (reverse acc)
+      (let* ((s (car secs)) (r (str (at s 5))))
+        (sec-rela-rows (cdr secs) (fx+ i 1) isym
+          (if (fx= (len r) 0) acc
+            (cons (vec (cat ".rela" (str (at s 0))) 4 64 8 r (len r) isym i 24) acc))))))
+
+  ;; Full rows of the caller's sections (a NOBITS section passes its byte size as the payload).
+  (def- sec-main-rows ((secs (list (vec any))) (acc (list (vec any)))) -> (list (vec any))
+    (if (null secs) (reverse acc)
+      (let* ((s (car secs)) (nb (fx= (int (at s 1)) 8)) (p (if nb "" (str (at s 4)))))
+        (sec-main-rows (cdr secs)
+          (cons (vec (at s 0) (at s 1) (at s 2) (at s 3) p (if nb (int (at s 4)) (len p)) 0 0 0) acc)))))
+
+  ;; Names of section rows in order.
+  (def- row-names ((rows (list (vec any))) (acc (list str))) -> (list str)
+    (if (null rows) (reverse acc) (row-names (cdr rows) (cons (str (at (car rows) 0)) acc))))
+
+  ;; Lay out section rows from file offset `off`; returns #(end-offset body-bytes header-bytes).
+  (def- layout-rows ((rows (list (vec any))) (shm (map str i64)) (off i64) (body (list str)) (hdrs (list str))) -> (vec any)
+    (if (null rows) (vec off (bytes-concat (reverse body)) (bytes-concat (reverse hdrs)))
+      (let* ((r (car rows)) (p (str (at r 4))) (nx (align8 (fx+ off (len p)))))
+        (layout-rows (cdr rows) shm nx
+          (cons (zero-bytes (fx- nx (fx+ off (len p)))) (cons p body))
+          (cons (enc-shdr (get shm (str (at r 0))) (int (at r 1)) (int (at r 2)) off (int (at r 5))
+                          (int (at r 6)) (int (at r 7)) (int (at r 3)) (int (at r 8)))
+                hdrs)))))
+
+  ;; Write an EM_X86_64 ET_REL object with arbitrary sections #(name type flags align payload-or-nobits-size
+  ;; rela-bytes) at section indices 1..n, their .rela sections, and the symbol tables.
+  (def write-elf-secs ((out-path str) (secs (list (vec any))) (syms (list (vec any))) (first-globl i64)) -> bool !fs
+    (let* ((n (length secs))
+           (isym0 (sec-rela-rows secs 1 0 nil))
+           (isym (fx+ n (fx+ (length isym0) 2)))
+           (heads (append (sec-main-rows secs nil)
+                          (append (sec-rela-rows secs 1 isym nil) (list (vec ".note.GNU-stack" 1 0 1 "" 0 0 0 0)))))
+           (sh-pr (build-strtab-loop (append (row-names heads nil) (list ".symtab" ".strtab" ".shstrtab"))
+                                     1 (list (bytes-byte 0)) (map)))
+           (st-pr (build-strtab-loop (sym-names-loop syms nil) 1 (list (bytes-byte 0)) (map)))
+           (symtab (encode-syms syms (cdr st-pr) nil))
+           (shstr (car sh-pr))
+           (strtab (car st-pr))
+           (rows (append heads
+                   (list (vec ".symtab" 2 0 8 symtab (len symtab) (fx+ isym 1) first-globl 24)
+                         (vec ".strtab" 3 0 1 strtab (len strtab) 0 0 0)
+                         (vec ".shstrtab" 3 0 1 shstr (len shstr) 0 0 0))))
+           (lay (layout-rows rows (cdr sh-pr) 64 nil nil)))
+      (write-file out-path
+        (bytes-concat (list (enc-ehdr (int (at lay 0)) (fx+ (length rows) 1) (length rows))
+                            (str (at lay 1)) (enc-shdr 0 0 0 0 0 0 0 0 0) (str (at lay 2)))))
       t))
 
   ;; Write a 9-section EM_X86_64 ET_REL object: .text, .rodata, .bss (align 64/4096).

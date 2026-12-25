@@ -1,0 +1,424 @@
+;;; examples/alien_os/unified_x64/kabi_kernel.aln -- Ring-0 ABI tables of unified_x64: kernel constants,
+;;; per-CPU/domain/Capstone state layouts shared by the Pure-Alien emitters (x64_k*_emit.aln) and the
+;;; Typed Alien-S leaves (capstone_*.aln), and the C view of the objects and helpers they export.
+
+(module kabi_kernel
+  (import kabi_pins :as p)
+  (import kabi_render :as r)
+  (export kernel-abi-h policy-abi-h shared-structs)
+
+  ;; Ring-0 constants.
+  (def- kernel-consts () -> (list (list str))
+    '(
+    ("LAPIC_LEN" "4096") ("PG" "4096ull") ("NX_BIT" "(1ull << 63)")
+    ("OBJS_LEN" "1024")  ;; 64 x 16-byte ObjEntry
+    ("CAPS_DOM" "1024")  ;; 32 x 32-byte CapSlot per domain
+    ("IPC_RING_LEN" "208")  ;; 16-byte header + 8 x 24-byte descriptors
+    ("OBJ_CONSOLE" "0") ("OBJ_SPAWN" "1") ("OBJ_BLK" "2") ("OBJ_NET" "3") ("OBJ_IRQ_BLK" "4")
+    ("OBJ_IRQ_NET" "5") ("OBJ_DMA" "6") ("OBJ_SHARED" "7") ("OBJ_NETBROKER" "8") ("OBJ_KIND_NETBROKER" "9")
+    ;; Frame owner tag inside G_POOL (distinct from domain slot_idx + 1 in 1..16 and PT_OWNER 0xfe)
+    ("SNAP_OWNER" "0xfa") ("KERNEL_TRANSIT" "0xfd")
+    ;; Move slot states (per-domain 16-slot U_MOVE sidecar)
+    ("MOVE_SLOT_FREE" "0u") ("MOVE_SLOT_RESERVED" "1u") ("MOVE_SLOT_PUBLISHED" "2u") ("MOVE_SLOT_MAPPED" "3u")
+    ;; Health state machine for FloorPort single-word CAS election
+    ("HEALTH_LIVE" "1u") ("HEALTH_INVALIDATED" "4u")
+    ;; ReplyTicket table capacity, shared partition and per-caller quota
+    ("REPLY_TICKET_CAP" "64u") ("REPLY_TICKET_SHARED" "56u") ("REPLY_TICKET_QUOTA" "8u") ("TICKET_FREE" "0u")
+    ("TICKET_LIVE" "1u") ("TICKET_EXPIRED_PENDING" "2u")
+    ("TICKET_ORPHAN" "3u")  ;; dead Files generation's issued device request still owned by the live driver frontier
+    ("TICKET_QUEUED" "4u")  ;; Files success reply enqueued to its caller: delivery is rechecked when it is received
+    ;; Kernel ObjectTable IDs for Capstone objects (disjoint from 0..8 and OBJ_DOM(0..15) = 16..31)
+    ("OBJ_CONSENT" "9u") ("OBJ_GPU" "10u") ("OBJ_INP" "11u") ("OBJ_FLOOR" "13u") ("OBJ_KEYSTORE" "14u")
+    ;; ReplyTicket pending provenance flags (R14-03 dependency-publication invariant)
+    ("PROV_PEND_OBJ" "1u") ("PROV_PEND_PEER" "2u") ("CONSENT_TICKET_CAP" "16u") ("CTICKET_FREE" "0u")
+    ("CTICKET_ARMED" "1u")
+    ;; Normative 5-handle CAPSTONE-VTPM-V1 inventory (Appendix B.12 handles)
+    ("TPM_H_SRK" "0x8101A1B0u") ("TPM_H_SEED" "0x8101A1B1u") ("TPM_H_CTR_SVN" "0x01A1B00Eu")
+    ("TPM_H_FRESH" "0x01A1B013u") ("TPM_H_MARKER" "0x01A1B008u")
+    ;; TPM_H_FRESH (112 B) pending state enum
+    ("AOSK_PEND_NONE" "0u") ("AOSK_PEND_STAGED" "2u")))
+
+  ;; Core kernel state. GS_BASE points at percpu: gs:0 self, gs:8 CPU index, gs:16 SYSCALL stack top, gs:24
+  ;; user RSP scratch. tpm_pub is the derived-key custody and public TPM state at g_tpm_io[8032..8160),
+  ;; scrubbed on fault.
+  (def- core-structs () -> (list (list any))
+    '(
+    ("percpu aligned(64)" 256 (0 "struct percpu *self") (8 "u64 cpu") (16 "u64 kstack") (24 "u64 uscratch")
+     (32 "u64 apic") (40 "u64 cr3") (48 "volatile u64 online") (56 "volatile u64 timer_on")
+     (64 "volatile u64 stopped") (72 "volatile u64 gs_ok") (80 "volatile u64 prot_ok")
+     (88 "volatile u64 seen_cmd") (96 "volatile u64 prot_gen") (104 "volatile u64 cr3_gen")
+     (112 "volatile u64 cr0") (120 "volatile u64 cr4") (128 "volatile u64 efer") (136 "volatile u64 xcr0")
+     (144 "volatile u64 lstar") (152 "volatile u64 star") (160 "volatile u64 fmask") (168 "u64 tick_cycles")
+     (176 "u64 ticks") (184 "u64 shoot_ipis") (192 "u64 faults") (200 "u64 kicks") (208 "u64 syscalls")
+     (216 "u64 sysret_fast") (224 "u64 sysret_slow") (232 "u64 dirty_faults"))
+    ("dom" 1256 (0 "u64 pml4") (8 "u64 pdpt") (16 "u64 pd") (24 "u64 pt") (32 "u64 cr3") (40 "u64 entry")
+     (48 "u64 arg[3]") (72 "int used") (76 "int parent") (80 "int end") (84 "int exit_code") (88 "int irq_wait")
+     (92 "int ipc_wait") (96 "int moved") (100 "u32 cpu_mask") (104 "u32 loaded_cpu_mask")
+     (108 "u32 move_slots") (112 "u32 move_pending") (116 "u32 caps_granted") (120 "u64 fvec") (128 "u64 ferr")
+     (136 "u64 fcr2") (144 "u64 frip") (152 "u64 pages") (160 "u8 ring[208]")
+     ;; Capstone certified-mode metadata (untouched in legacy !capstone_mode).
+     (368 "u32 dom_id") (372 "u32 role_kind") (376 "u32 untrusted") (380 "u32 ipc_closed")
+     (384 "u32 ipc_in_flight") (388 "u32 ring_reserved") (392 "u32 svc_ready") (396 "u32 quarantined")
+     (400 "u64 dom_gen") (408 "u64 ready_ver") (416 "u64 active_syscalls") (424 "u32 dom_hwm")
+     (428 "u32 dom_fhwm") (432 "u32 dom_sinks_ceil") (436 "int inp_wait") (440 "u8 inp_restarted")
+     (448 "u64 inp_deadline_ns") (456 "u8 ring32[528]") (984 "u64 move_pa[16]") (1112 "u8 move_slot_state[16]")
+     (1128 "u64 move_slot_owner_gen[16]"))
+    ("reply_ticket" 208
+     (0 "u8 state")  ;; TICKET_FREE, TICKET_LIVE, TICKET_EXPIRED_PENDING, TICKET_ORPHAN, TICKET_QUEUED
+     (1 "u8 err_code") (2 "u16 opcode") (4 "u16 req_tag") (6 "u16 req_tx_id") (8 "u32 req_dom_id")
+     (12 "u32 dst_dom_id") (16 "u64 boot_id") (24 "u64 req_dom_gen") (32 "u64 dst_dom_gen") (40 "u64 reply_tok")
+     (48 "u64 slot_ep") (56 "u64 expires_ns") (64 "u64 lease_exp_ms") (72 "u8 req_prov_pending")
+     (73 "u8 pending_obj_cls") (74 "u8 pending_obj_foreign") (75 "u8 pending_obj_sinks")
+     (76 "u8 pending_peer_cls") (77 "u8 pending_peer_sinks") (78 "u16 res_prov")
+     ;; AlienFS per-ticket binding (Files requests and Files device requests). request Space ID (0 when
+     ;; malformed or absent)
+     (80 "u8 afs_sid")
+     (81 "u8 afs_committed")  ;; mutation success bound by a successful kernel SPACE_MUT_END
+     (82 "u8 afs_resv")  ;; ticket bound to the active publication reservation
+     (83 "u8 afs_rflush")  ;; Files recovery flush that settles the device frontier
+     (84 "u8 afs_attach")  ;; V2.1 bootstrap OP_FS_ATTACH_KEYSTORE queued reply
+     (85 "u8 afs_hwm") (86 "u8 afs_fhwm") (87 "u8 afs_sinks") (88 "u8 afs_req_digest_ok")
+     (89 "u8 afs_wadm")  ;; Files device write admitted inside a publication or recovery reservation
+     ;; the request reached the device (kernel SYS_BLK_IO submission bound to this token), once
+     (90 "u8 afs_dev_issued")
+     (91 "u8 afs_dev_done")  ;; kernel used-ring completion of that submission: 1 success, 2 failure
+     (92 "u8 afs_fold_apply")  ;; queued read reply: provenance fold applied when the caller receives it
+     (93 "u8 afs_fold_cls") (94 "u8 afs_fold_fhwm") (95 "u8 afs_fold_sinks") (96 "u8 afs_fold_res")
+     (98 "u16 afs_rep_len")  ;; immutable mutation success reply bound by SPACE_MUT_END
+     (100 "u32 afs_lba")  ;; Files device request LBA
+     (104 "u64 afs_sep")  ;; admission Space epoch
+     (112 "u64 afs_sgen")  ;; admission committed store generation
+     (120 "u64 afs_resv_id")  ;; reservation (or staged recovery) a Files device write / flush was admitted in, else 0
+     (128 "u8 afs_req_digest[32]")  ;; sha256 of the Files mutation request payload at admission
+     (160 "u8 afs_rep[48]"))
+    ("consent_ticket" 160 (0 "u8 state") (1 "u8 cancelled") (2 "u16 dest_port") (4 "u16 proto") (6 "u16 res")
+     (8 "u64 ticket_id") (16 "u64 boot_id") (24 "u32 req_dom_id") (28 "u32 owner_dom_id") (32 "u64 req_dom_gen")
+     (40 "u64 owner_dom_gen") (48 "u64 display_dom_gen") (56 "u64 space_id") (64 "u64 obj_id")
+     (72 "u64 obj_ver") (80 "u64 expiry_ms") (88 "u64 confirm_ms") (96 "u64 presented_egress_epoch")
+     (104 "u64 picker_space_epoch") (112 "u32 obj_meta_epoch") (116 "u32 sink") (120 "u32 dest_ip")
+     (124 "u32 ev_m_gen") (128 "u8 photo_cid[32]"))
+    ("consent_bind" 112 (0 "u8 active") (1 "u8 res0") (2 "u16 dest_port") (4 "u16 proto") (6 "u16 res1")
+     (8 "u32 dst_dom_id") (12 "u32 obj_meta_epoch") (16 "u64 dst_dom_gen") (24 "u64 space_id") (32 "u64 obj_id")
+     (40 "u64 obj_ver") (48 "u64 expiry_ms") (56 "u64 presented_egress_epoch") (64 "u64 picker_space_epoch")
+     (72 "u32 sink") (76 "u32 dest_ip") (80 "u8 photo_cid[32]"))
+    ("kcap_state" 336 (0 "volatile u64 health_state") (8 "volatile u64 health_dirty")
+     (16 "volatile u64 svc_inval_epoch") (24 "volatile u64 next_dom_gen") (32 "u64 aosu1_svn")
+     (40 "u64 floor_svn") (48 "u64 multi_caller") (56 "u64 wave2_mode") (64 "volatile u64 last_pic_exit_status")
+     (72 "volatile u64 init_done") (80 "volatile i64 init_exit_code") (88 "i64 init_slot")
+     (96 "volatile i64 deferred_files_slot") (104 "volatile u64 deferred_files_requeue_gen")
+     (112 "u64 b1_boot_ns") (120 "u64 b1_stage1_done_ns") (128 "volatile u64 b1_spawn_done_ns")
+     (136 "volatile u64 b1_seen_client") (144 "volatile u64 b1_logged") (152 "i64 b1_s1_us")
+     (160 "i64 b1_sp_us") (168 "i64 b1_ff_us") (176 "u64 next_consent_tid") (184 "u64 ev_m_gen")
+     (192 "volatile u64 reaper_head") (200 "volatile u64 reaper_tail") (208 "u64 blk_inflight_r3_write")
+     (216 "u64 blk_inflight_r3_lba") (224 "u64 blk_inflight_r3_phys") (232 "u64 blk_inflight_r3_flush")
+     (240 "u64 blk_probe_st[3]")
+     ;; Extended shared Capstone/NetBroker state (offsets 264..336).
+     (264 "u64 boot_id") (272 "u64 next_reply_tok") (280 "u64 live_egress_epoch") (288 "u64 space_epoch[4]")
+     (320 "u8 space_needs_reconcile[4]") (324 "int wave3_mode") (328 "int neg_probe_mode") (332 "u32 res_pad"))
+    ("tpm_pub" 128 (0 "u8 cdi_auth[32]") (32 "u8 kek_root[32]") (64 "u64 svn_base") (72 "u64 effective_svn")
+     (80 "u64 nv_write_count") (88 "int frozen") (92 "int pcr12_closed") (96 "u32 last_rc") (100 "u32 settled")
+     (104 "u64 op_mode") (112 "u64 aux0") (120 "u64 aux1"))))
+
+  ;; State private to the Pure-Alien emitters x64_{kern,kcap3,kdev}_emit.aln (Stage-1 workspace, spawn
+  ;; snapshots, reaper ring, IRQ lines, device and input state).
+  (def- emitter-structs () -> (list (list any))
+    '(
+    ("kern_ctl" 128 (0 "volatile u64 deadline") (8 "volatile u64 cmd") (16 "volatile u64 count")
+     (24 "volatile u64 prot_gen") (32 "volatile u64 timed_out") (40 "volatile u64 s1_gen")
+     (48 "volatile u64 s1_done") (56 "volatile u64 tsc_cpu") (64 "volatile u64 tsc_ap")
+     (72 "volatile u64 tsc_done") (80 "u64 ap_s1_seen[4]") (112 "u64 req_op_a") (120 "u64 req_arg"))
+    ("cap_snapshot" 536 (0 "u32 valid") (4 "u32 dom_id") (8 "u64 len") (16 "u64 nframes") (24 "u64 frames[64]"))
+    ("reaper_item" 16 (0 "u32 slot") (4 "u32 res") (8 "u64 dom_gen"))
+    ("s1_ws" 398248 (0 "u8 aosu1_buf[65608]") (65608 "u8 aosc_buf[8192]") (73800 "u8 sec0[512]")
+     (74312 "u8 aosc_rel[32]") (74344 "u8 aosu1_hash[32]") (74376 "u8 aost_k[96]") (74472 "u8 pdigs[384]")
+     (74856 "u8 s1w[968]") (75824 "u64 ba_out[27]") (76040 "u8 bh[216]") (76256 "u64 ctx[48]")
+     (76640 "u8 sig_buf[55296]") (131936 "u8 verify_buf[266248]") (398184 "u64 ext[8]"))
+    ("irqline" 24 (0 "u32 pin") (4 "u32 vec") (8 "volatile int owner") (12 "volatile int masked")
+     (16 "volatile u64 pending"))
+    ("kdev_state" 280 (0 "u64 blk_closed_gen") (8 "u64 blk_owner_gen") (16 "u64 blk_cur_tok")
+     (24 "u64 blk_cur_resv") (32 "u64 blk_cur_op") (40 "u64 rx_user_pa") (48 "u64 rx_user_len")
+     (56 "i64 blk_busy") (64 "i64 rx_busy") (72 "i64 tx_busy") (80 "u32 blk_up") (84 "u32 net_up")
+     (88 "u32 gpu_up") (92 "u32 inp_up") (96 "u32 dma_quarantined") (100 "u32 blk_saw_needs_reset")
+     (104 "u32 blk_saw_cfg_irq") (108 "u32 res") (112 "volatile u64 gpu_busy_flag")
+     (120 "volatile u64 display_quarantined") (128 "volatile u64 blk_kdone") (136 "volatile u64 gpu_kdone")
+     (144 "volatile u64 inp_kdone") (152 "volatile u64 blk_kcpu") (160 "i64 inp_waiter_slot")
+     (168 "u64 inp_cap_armed") (176 "u64 irq_count[4]") (208 "u64 irq_spurious") (216 "u64 io_cmd")
+     (224 "u64 io_a0") (232 "u64 io_a1") (240 "u64 io_a2") (248 "u64 gpu_io[4]"))
+    ("inp_mev" 64 (0 "u32 op") (4 "u32 head") (8 "u32 tail") (12 "u32 res") (16 "u64 seq") (24 "u64 overflow")
+     (32 "u8 ev[32]"))
+    ("kdev_priv" 1464 (0 "struct kdev_state ks") (280 "struct irqline lines[4]") (376 "struct inp_mev inp_st")
+     (440 "struct cap_inp_event inp_ring[32]"))))
+
+  ;; Kernel AlienFS store authority (capstone_kafs_s.aln): publication reservation, store metadata and the
+  ;; reply provenance fold.
+  (def- afs-structs () -> (list (list any))
+    '(
+    ("afs_resv" 184 (0 "u8 active") (1 "u8 issued") (2 "u8 canceled") (3 "u8 prov_broken") (4 "u32 mask")
+     (8 "u64 id") (16 "u64 files_gen") (24 "int t_idx") (32 "u64 rtok") (40 "int writer_slot")
+     (48 "u64 writer_gen") (56 "u64 base_gen") (64 "u64 blk_gen") (72 "u16 opcode") (74 "u16 rep_len")
+     (76 "u8 rep[48]") (124 "u8 new_root[32]") (156 "u32 writes_admitted") (160 "u32 flushes_admitted")
+     (164 "u32 dev_inflight") (168 "u32 dev_writes_ok") (172 "u32 dev_flushes_ok") (176 "u8 dev_unflushed")
+     (177 "u8 dev_failed"))
+    ("afs_meta" 96 (0 "u64 fence_gen") (8 "u64 store_gen") (16 "u64 recover_gen") (24 "u64 frontier_gen")
+     (32 "u64 next_resv_id") (40 "u64 recover_id") (48 "u64 ks_attach_gen") (56 "u32 rec_dev_inflight")
+     (60 "u8 frontier_clean") (61 "u8 rec_dev_unflushed") (62 "u8 rec_dev_failed") (63 "u8 pad0")
+     (64 "u8 root3[32]"))
+    ("afs_fold" 48 (0 "int apply") (4 "u32 cls") (8 "u32 fhwm") (12 "u32 sinks") (16 "int settle_frontier")
+     (24 "u64 frontier_gen") (32 "u64 ks_attached_gen") (40 "int queue") (44 "int is_attach"))))
+
+  ;; Test-only runner contexts of capstone_kt_{w1,w2,w3,w3b,afs_*}_s.aln.
+  (def- test-structs () -> (list (list any))
+    '(
+    ("kt_w1_ctx" 1168 (0 "u64 pc") (8 "u64 mode") (16 "i64 rc") (24 "u64 out1") (32 "u64 out2") (40 "u64 out3")
+     (48 "u64 a0") (56 "u64 a1") (64 "u64 a2") (72 "u64 a3") (80 "u64 a4") (88 "u64 a5") (96 "u64 r[24]")
+     (288 "u8 str_buf[160]") (448 "u8 ring[528]") (976 "u8 ent[32]") (1008 "u8 out_ent[32]")
+     (1040 "u8 buf[128]"))
+    ("kt_w2_ctx" 2200 (0 "u64 pc") (8 "u64 mode") (16 "i64 rc") (24 "u64 out1") (32 "u64 out2") (40 "u64 out3")
+     (48 "u64 a0") (56 "u64 a1") (64 "u64 a2") (72 "u64 a3") (80 "u64 a4") (88 "u64 a5") (96 "u64 r[24]")
+     (288 "u8 str_buf[192]") (480 "u8 pl[32]") (512 "u8 rx[256]") (768 "u8 eg[32]") (800 "u8 treq[120]")
+     (920 "u8 mreq[96]") (1016 "u8 cid[32]") (1048 "u8 tbl[1024]") (2072 "u64 sr[16]"))
+    ("w3_ctx" 1352 (0 "u64 r[32]") (256 "u64 a[8]") (320 "u64 res[6]") (368 "u64 arr[16]") (496 "u8 buf[256]")
+     (752 "u8 env0[72]") (824 "u8 env1[72]") (896 "u8 tag[32]") (928 "u8 banner[192]") (1120 "u8 eg[32]")
+     (1152 "u8 treq[120]") (1272 "u8 meta[80]"))
+    ("kt_afs_kb" 2032 (0 "struct afs_mut_plan plan") (176 "u8 desc[32]") (208 "struct afs_fold fo")
+     (256 "u8 ks[368]") (624 "u8 saved[256]") (880 "u64 mo[4]") (912 "u8 req1_dig[32]") (944 "u64 next_tok")
+     (952 "u64 now_ns") (960 "u64 blk_gen") (968 "u64 slots_packed") (976 "u64 fence_cut1") (984 "u64 pg_pa")
+     (992 "struct reply_ticket t_loc") (1200 "struct afs_meta meta") (1296 "struct afs_resv resv")
+     (1480 "u8 sp[40]") (1520 "u64 slot_ep[64]"))))
+
+  ;; Shared kernel objects: ("declaration" size).
+  (def- kernel-objects () -> (list (list any))
+    '(
+    ("struct percpu percpu[4]" 1024) ("u8 st[8192]" 8192) ("u64 kglob[16]" 128) ("struct dom doms[16]" 20096)
+    ("u8 objs[1024]" 1024) ("u8 caps_all[16384]" 16384) ("u8 frame_owner[4096]" 4096) ("u8 dma_owner[768]" 768)
+    ("struct kcap_state kcs" 336) ("u8 g_cap32_tbl[1024]" 1024) ("struct consent_bind g_consent_bind[32]" 3584)
+    ("struct consent_ticket g_consent_tickets[16]" 2560) ("struct reply_ticket g_tickets[64]" 13312)
+    ("u64 g_ticket_slot_ep[64]" 512) ("u8 g_tpm_io[8160]" 8160) ("u8 cap_scratch[8192]" 8192)
+    ("volatile u32 sched_lock" 4) ("volatile u32 frame_lock" 4) ("volatile u32 permit_lock" 4)
+    ("volatile u32 prov_lock" 4)))
+
+  ;; Test-kernel fault-injection state (emitted only into the CAPSTONE_W1_TESTS objects).
+  (def- test-objects () -> (list (list any))
+    '(
+    ("int g_test_svc_ready_kill_slot" 4) ("int g_test_svc_ready_post_store_kill_slot" 4)
+    ("int g_test_revoke_before_step3" 4) ("int g_test_spawn_parked" 4) ("int g_test_spawn_cut1_kill_slot" 4)
+    ("int g_test_spawn_saw_dying_before_inval" 4) ("u64 g_test_hst[6]" 48) ("u64 g_test_recv_seq_map" 8)
+    ("u32 g_test_recv_held_bits" 4) ("volatile int g_test_afs_cut1_pause" 4)
+    ("volatile int g_test_afs_cut1_entered" 4) ("volatile int g_test_afs_cut1_slot" 4)
+    ("volatile int g_test_recv_ser_slot" 4) ("volatile int g_b3_pf_watch_slot" 4)
+    ("volatile u64 g_test_sched_lock_seq" 8) ("volatile u64 g_b3_pf_start_ns" 8)))
+
+  ;; Accessors and dispatcher wrappers over the emitted kernel entry points.
+  (def- kernel-macros () -> (list (list str))
+    '(
+    ("LAPIC" "((void *)(uintptr_t)G_LAPIC)") ("tsc_khz" "(kglob[0])") ("lapic_khz" "(kglob[1])")
+    ("ncpu" "(kglob[2])") ("g_next_reply_tok" "(kcs.next_reply_tok)")
+    ("g_live_egress_epoch" "(kcs.live_egress_epoch)") ("g_space_epoch" "(kcs.space_epoch)")
+    ("g_wave3_mode" "(kcs.wave3_mode)") ("g_neg_probe_mode" "(kcs.neg_probe_mode)")
+    ("g_tpm_pub" "(*(struct tpm_pub *)(g_tpm_io + 8032))") ("g_tpm_effective_svn" "(g_tpm_pub.effective_svn)")
+    ("g_health_state" "(kcs.health_state)") ("g_svc_inval_epoch" "(kcs.svc_inval_epoch)")
+    ("g_ev_m_gen" "(kcs.ev_m_gen)") ("g_deferred_files_slot" "(kcs.deferred_files_slot)")
+    ("g_blk_inflight_r3_write" "(kcs.blk_inflight_r3_write)")
+    ("g_blk_inflight_r3_flush" "(kcs.blk_inflight_r3_flush)") ("mem_eq" "cap_mem_eq") ("rd_u16" "cap_rd_u16")
+    ("dom_is_live_slot" "cap_dom_is_live_slot") ("find_live_slot_by_dom_id" "cap_find_live_slot_by_dom_id")
+    ("OBJ_DOM(d)" "(16 + (d))") ("kick_cpu(c)" "((void)kern_exec(12, (c), cpu_id(), 0, 0, 0, 0))")
+    ("sched_start_aps(m, n)" "((void)kern_exec(13, (m), (n), 0, 0, 0, 0))")
+    ("sched_stop_aps(m)" "kern_exec(8, (m), 0, 0, 0, 0, 0)") ("frame_alloc(own)" "kpool_op(0, 0, (own), 0, 2)")
+    ("frame_free_locked(pa)" "((void)kpool_op(0, 1, 0, (pa), 0))")
+    ("dom_map_fresh(d, va, fl)" "kdom_dir(2, (d), (va), (u64)(fl), 0, 0)")
+    ("dom_copy_from_user(d, dst, va, ln)" "kdom_dir(4, (d), (va), (ln), 0, (u64)(uintptr_t)(dst))")
+    ("dom_copy_to_user(d, va, src, ln)" "kdom_dir(4, (d), (va), (ln), 1, (u64)(uintptr_t)(src))")
+    ("capstone_dma_quarantined()" "kdev_dir(12, 1, 0, 0, 0, 0, 0)")
+    ("capstone_blk_saw_needs_reset()" "kdev_dir(12, 2, 0, 0, 0, 0, 0)")
+    ("capstone_blk_saw_cfg_irq()" "kdev_dir(12, 3, 0, 0, 0, 0, 0)")
+    ("capstone_gpu_emergency_takeover(ms)" "kdev_dir(17, 3, 0, (ms), (ms), 0, 0)")
+    ("capstone_display_quarantined()" "kdev_dir(12, 0, 0, 0, 0, 0, 0)")
+    ("capstone_blk_reset_sync(ms)" "kdev_dir(16, 1, 0, (ms), 0, 0, 0)")
+    ("capstone_blk_init(g)" "kdev_dir(3, (g), 0, 0, 0, 0, 0)")
+    ("capstone_blk_irq_gate(w, d, g, a)" "kdev_dir(4, (w) ? 2u : 0u, (d), (g), (u64)(a), 0, 0)")
+    ("capstone_net_irq_gate(d, g, a)" "kdev_dir(4, 1, (d), (g), (u64)(a), 0, 0)")
+    ("capstone_blk_idle_locked(g)" "kdev_dir(13, (g), 0, 0, 0, 0, 0)")
+    ("capstone_inp_arm_wait(d, o, srf)" "kdev_dir(6, (d), 0, 0, 0, (u8 *)(o), (srf))")
+    ("netbroker_step()" "((int)netbroker_ctl(6, 0, 0, 0))")
+    ("netbroker_sys_net_idx(d, g, op, a)" "netbroker_ctl(9, (g), (op), (a))")
+    ("netbroker_dom_tx_active_locked(d, g)" "((int)netbroker_ctl(5, (d), (g), 0))")
+    ("kkeystore_r3_inflight_count()" "((u32)kkeystore_op(11, 0, 0, 0))")
+    ("spawn_from_snapshot(id, ps)" "cap_fsm(14u, (id), (u64)(i64)(ps), 0, 0, 0)")))
+
+  ;; Test-kernel accessors; the unlock wrappers count critical sections.
+  (def- test-macros () -> (list (list str))
+    '(
+    ("g_test_files_cut_flush" "(g_test_hst[0])") ("g_test_files_fail_flush" "(g_test_hst[1])")
+    ("g_test_files_cut_mask" "(g_test_hst[2])") ("g_test_v21_ks_cut_op" "(g_test_hst[4])")
+    ("g_test_v21_ks_fail_op" "(g_test_hst[5])")
+    ("capstone_inp_test_inject_overflow()" "((void)kdev_dir(10, 5u, 1, 0, 0, 0, 0))")
+    ("kkeystore_test_mint_files_cap(fg)" "((u64)kkeystore_op(16, (fg), 0, 0))")
+    ("cut1_end_locked(d, w, c)" "((void)cap_fsm(11u, (d), (u64)(i64)(w), (u64)(i64)(c), 0, 0))")
+    ("spin_unlock(l)" "test_spin_unlock(l)")
+    ("spin_unlock_irqrestore(l, rf)" "test_spin_unlock_irqrestore((l), (rf))")))
+
+  ;; Verified Typed Alien-S leaves and Pure-Alien kernel helpers called from C.
+  (def- leaf-protos () -> (list str)
+    '("i64 obj_revoke_all(void *objs, i64 on, i64 id)"
+      "i64 cap_mint(void *caps, i64 cn, const void *objs, i64 on, i64 slot_obj, i64 rights)"
+      "i64 cap_check(const void *caps, i64 cn, const void *objs, i64 on, i64 slot, i64 req)"
+      "i64 cap_grant(void *caps, i64 cn, const void *objs, i64 on, i64 route, i64 mask)"
+      "i64 sched_wake(void *st, i64 sn, i64 d)"
+      "i64 sched_set(void *st, i64 sn, i64 d, i64 state)"
+      "i64 lapic_timer(void *l, i64 ln, i64 lvt, i64 count)"
+      "i64 upt_lookup(const void *pt, i64 pn, i64 va, i64 need_w)"
+      "i64 cap32_mint(void *tbl, i64 tn, const void *objs, i64 on, i64 slot_oid, i64 rights_flags)"
+      "i64 cap32_check_consume(void *tbl, i64 tn, const void *objs, i64 on, i64 handle, i64 req)"
+      "i64 cap32_revoke_slot(void *tbl, i64 tn, i64 slot)"
+      "i64 cap_sha256(const void *msg, i64 mlen, void *out, i64 out_len, void *scratch, i64 scratch_len)"
+      "i64 cap_aosb1_leaf(const void *chunk, i64 clen, void *out, i64 out_len, void *scratch, i64 scratch_len)"
+      "i64 ipc_ring_push32(void *ring, i64 ring_len, const void *desc_in, i64 desc_len)"
+      "i64 ipc_take32(void *ring, i64 ring_len, void *out, i64 out_len)"
+      "i64 ipc_retire32(void *ring, i64 ring_len, i64 src_dom_id, i64 src_dom_gen)"
+      "i64 os_net_zone_v4(i64 a, i64 b, i64 c, i64 d)"
+      "i64 os_net_zone_ok(i64 zone, i64 cap_zones, i64 untrusted, i64 lo_dev)"
+      "i64 kcore_leaf_dom_table_op(u8 *doms, i64 dlen, const u8 *st, i64 slen, i64 op, i64 arg)"
+      "void *memset(void *dst, int byte, size_t len)"
+      "void *memcpy(void *dst, const void *src, size_t len)"
+      "void spin_lock(volatile u32 *l)"
+      "void spin_unlock(volatile u32 *l)"
+      "u64 spin_lock_irqsave(volatile u32 *l)"
+      "void spin_unlock_irqrestore(volatile u32 *l, u64 rf)"
+      "u64 rdtsc(void)"
+      "unsigned cpu_id(void)"
+      "u64 g64(const u8 *p, u64 o)"
+      "u32 g32(const u8 *p, u64 o)"
+      "void p64(u8 *p, u64 o, u64 v)"
+      "void print(const char *s)"
+      "void kv(const char *k, u64 v)"
+      "_Noreturn void panic(const char *why)"
+      "_Noreturn void poweroff(int failure)"
+      "u64 clock_ns(void)"
+      "i64 kern_exec(u64 mode, u64 a0, u64 a1, u64 *f, char *line, size_t cap, u64 *out_extra)"
+      "i64 kdom_dir(u64 dm, u64 d, u64 p0, u64 p1, u64 p2, u64 p3)"
+      "u8 *dom_pt(unsigned d)"
+      "u64 kpool_op(int is_dma, int is_free, u8 own, u64 pa, int fl)"
+      "i64 kdev_dir(u64 mode, u64 a0, u64 a1, u64 x0, u64 x1, u8 *buf, u64 *srf)"
+      "i64 capstone_blk_io(unsigned d, u64 caller_dom_gen, u64 op, u64 sector, u64 phys, u64 rtok)"
+      "i64 capstone_afs_dev_submit_locked(u64, u64, u64, u64, u64 *, u64 *, int *)"
+      "void capstone_afs_resv_authority_lost_framelocked(void)"
+      "void capstone_afs_dev_complete_locked(u64 tok, u64 resv_id, u64 bop, u64 drv_gen, int ok, int reached_dev)"
+      "int capstone_reaper_step(void)"
+      "i64 netbroker_ctl(int op, u64 a0, u64 a1, u64 a2)"
+      "int cap_dom_is_live_slot(unsigned s)"
+      "int cap_find_live_slot_by_dom_id(u32 dom_id)"
+      "void cap_wake_slot_under_framelock(unsigned s)"
+      "void cap_merge_prov_locked(unsigned slot, u32 hwm, u32 fhwm, u32 sinks)"
+      "int capstone_afs_store_open(void)"
+      "int capstone_afs_halt_serialized(void)"
+      "int capstone_afs_halted_schedlocked(void)"
+      "int capstone_afs_writer_reserved_locked(unsigned slot)"
+      "int cap_mem_eq(const u8 *a, const u8 *b, u64 n)"
+      "u16 cap_rd_u16(const u8 *p, u64 off)"
+      "i64 kkeystore_op(u64 kind, u64 a0, u64 a1, const u8 *buf)"
+      "i64 kkeystore_syscall(unsigned, u32, u64, u64, u64, u64, u64, u64, u64, u64 *)"
+      "i64 cap_fsm(u64 fid, u64 d, u64 a0, u64 a1, u64 *f, const u8 *ext)"
+      "_Noreturn void boot_err(const char *err, const char *reason)"))
+
+  ;; Test-only inspection and fault-injection entry points (absent from release kernels).
+  (def- test-protos () -> (list str)
+    '("void nb_test_nic_state(int *live, int *term, u64 *closed_gen)"
+      "void nb_test_tx_hold_state(u32 *draining_cnt, u32 *inflight_refs, u32 *grant_conns)"
+      "void nb_test_saturate_pool(int busy)"
+      "void nb_test_saturate_inflight(int hold)"
+      "void nb_test_set_grant_concurrency(i64 mc, i64 ed)"
+      "void nb_test_set_tx_owner_locked(i64 i, i64 d, u64 g, int a)"
+      "u32 nb_test_in_flight(void)"
+      "u32 nb_test_free_pool_slots(void)"
+      "u32 nb_test_grant_live_conns(i64 gid)"
+      "u32 nb_test_set_grant_conns(i64 gid, i64 val)"
+      "u64 nb_test_net_idx_calls(void)"
+      "u64 nb_test_set_wire_op_id(u64 val)"
+      "int nb_test_force_vnet_reset_drain(void)"
+      "int nb_test_stale_tx_release_check(void)"
+      "int nb_test_teardown_vs_idx_race(u64 ng)"
+      "int nb_test_late_rx_reuse_check(void)"
+      "int nb_test_kernel_ticket_handoff_check(void)"
+      "int nb_test_deferred_reply_expired_check(unsigned ds)"
+      "int nb_test_r14_fetch_expire_check(unsigned ds)"
+      "int nb_test_slot_state_machine_check(u64 ng)"
+      "int nb_test_kernel_reserve_drain_check(unsigned s)"
+      "int nb_test_delayed_respawn_check(u64 og, unsigned s)"
+      "int nb_test_forged_files_inject(unsigned s, unsigned fs, u64 hc, u64 fva, int m, u64 *ot)"
+      "int nb_test_rx_forged_dst_inject(unsigned s, int bm, u64 *ot)"
+      "int nb_test_rx_used_len_overflow_check(void)"
+      "int nb_test_draining_timer_wake_check(void)"
+      "int nb_test_gated_reset_closed_nic_check(void)"
+      "int nb_test_consent_tx_cut1_check(void)"
+      "int nb_test_consent_stepc_cut1_race(unsigned s, u64 hc, const u8 *pl, const u8 *cid)"
+      "void test_spin_unlock(volatile u32 *l)"
+      "void test_spin_unlock_irqrestore(volatile u32 *l, u64 rf)"
+      "void floor_wr32(u32 off, u32 v)"
+      "void rebind_files_blk_cap_locked(unsigned blk_slot)"
+      "void kcap_s1_test_cb(u64 p, u64 a0, u64 a1, u64 a2)"
+      "void sys_floor_op(unsigned d, u64 *f)"
+      "void sys_ipc_send_cap(unsigned d, u64 *f)"
+      "u32 floor_rd32(u32 off)"
+      "u64 cap_ticket_ttl_ns(u64 d, u64 o)"
+      "i64 kcap_fsm_test_cb(u64 kind, u64 a0, u64 a1, u64 a2)"
+      "i64 sys_svc_ready(unsigned d, u64 ov, u64 sg)"
+      "i64 sys_mem_cap(unsigned d, u64 nr, u64 va, u64 n)"
+      "i64 sys_dma_cap(unsigned d, u64 sl, u64 va)"
+      "i64 sys_blk_io_cap(unsigned d, u64 *f)"
+      "i64 sys_cap32_op(unsigned d, u64 op, u64 arg, u64 aux)"
+      "i64 sys_gpu_commit(unsigned d, u64 gc, u64 bd, u64 xy, u64 wh, u64 va)"
+      "int ipc_wait_transition_sched_locked(unsigned d)"
+      "int sys_ipc_recv_cap(unsigned d, unsigned c, u64 *f, int w)"
+      "int sys_inp_recv(unsigned d, unsigned c, u64 *f)"))
+
+  ;; Row layouts of the generated capstone_policy_tables.h, as read by capstone_{fspol,kcap4,nb}_leaves.aln and
+  ;; x64_{fspol,kcap3,knb}_emit.aln.
+  (def- policy-locks () -> (list (list any))
+    '(
+    ("cap_fs_space_row" 40 (0 "space_id") (4 "owner_dom") (8 "min_cls") (16 "max_bytes") (24 "max_snap_bytes")
+     (32 "max_objs") (36 "max_ckpt_bytes"))
+    ("cap_fs_grant_row" 16 (0 "dom_id") (4 "space_id") (8 "cap_kind") (9 "op_mask") (10 "type_mask")
+     (12 "sink_mask") (13 "meta_mask") (14 "max_cls") (15 "flags"))
+    ("cap_fs_sealed_row" 72 (0 "space_id") (4 "type_bit") (8 "conf_cls") (16 "size") (24 "label_len")
+     (32 "label") (40 "cid"))
+    ("cap_svc_desc" 40 (0 "dom_id") (4 "role_kind") (5 "untrusted") (6 "crit") (7 "dep_count") (8 "cap_mask")
+     (12 "deps") (32 "app_id"))
+    ("cap_c5_policy_row" 12 (0 "dom_id") (4 "has_gpu") (5 "has_inp") (6 "has_netbroker_primary")
+     (7 "has_netbroker_neg") (8 "net_grant_count"))
+    ("cap_net_grant_row" 52 (0 "grant_id") (4 "dom_id") (8 "dest_ip") (12 "dest_port") (14 "max_conns")
+     (16 "cap_zones") (20 "cap_sinks") (24 "cap_schemes") (28 "cap_ops") (32 "cap_flags") (36 "cap_tls")
+     (40 "max_req_bytes") (44 "ingress_cls") (48 "ingress_sinks"))))
+
+  ;; Ring-0 layouts that the standalone Typed Alien-S modules declare with their own `struct-layout`s.
+  (def shared-structs () -> (list (list any))
+    (append (core-structs) (append (afs-structs) (append (test-structs) (policy-locks)))))
+
+  ;; C view of the Ring-0 kernel; test-only declarations exist only under CAPSTONE_W1_TESTS.
+  (def kernel-abi-h () -> str
+    (r/header "ALIENOS_KERNEL_ABI_H"
+      (list "#include \"unified_abi.h\"\n\n"
+            (r/consts (kernel-consts))
+            "enum dom_end { END_NONE, END_EXIT, END_FAULT, END_KILLED, END_GUARD };\n"
+            (r/structs (core-structs)) (r/structs (emitter-structs)) (r/structs (afs-structs))
+            (r/objects (kernel-objects)) (r/protos (leaf-protos)) (r/macros (kernel-macros))
+            (r/pins (p/kernel-pins))
+            "#ifdef CAPSTONE_W1_TESTS\n"
+            (r/structs (test-structs)) (r/objects (test-objects)) (r/protos (test-protos)) (r/macros (test-macros))
+            "#endif\n")))
+
+  ;; Locks over capstone_policy_tables.h plus the policy view shared by the kernel and the Files service
+  ;; (verification and grant lookup live in capstone_fspol_leaves.aln, driven by x64_fspol.o).
+  (def policy-abi-h () -> str
+    (r/header "ALIENOS_POLICY_ABI_H"
+      (list (r/locks (policy-locks))
+            "_Static_assert(sizeof CAP_SVC_TABLE == 280 && sizeof CAP_POLICY_C5_SUMMARY == 72 &&\n"
+            "    CAP_NET_GRANTS_LEN == 1u && CAP_THR_RELEASE == 1u && CAP_TRUST_EPOCH == 1u &&\n"
+            "    CAP_DEVICE_CLASS == 0x43415031u && CAP_TIER == 6u,\n"
+            "    \"policy tables drifted from capstone_boot_leaves.aln / x64_kcap2_emit.aln\");\n"
+            (r/protos '("int cap_fs_aosp1_view_ok(void)" "int cap_fs_aosbs1_view_ok(void)"
+                        "const struct cap_fs_grant_row *cap_fs_grant(uint32_t dom, uint64_t sid)"
+                        "extern const void *const g_fspol_cfg[11]"))
+            (r/macros '(("CAP_TBL(t)" "(t), (const void *)sizeof(t)")
+                        ("CAP_FSPOL_CFG_INIT"
+                         "{CAP_TBL(CAP_AOSP1_BYTES), CAP_TBL(CAP_AOSBS1_BYTES), CAP_TBL(CAP_FS_SPACES), \\
+ CAP_TBL(CAP_FS_GRANTS), CAP_TBL(CAP_FS_SEALED), (const void *)(uintptr_t)CAP_FS_SEALED_LEN}")))))))

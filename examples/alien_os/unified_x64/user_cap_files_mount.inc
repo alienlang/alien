@@ -2,38 +2,6 @@
  * replay. Included only by user_cap_files.c. Driven by MIR-verified Typed Alien-S FSM ufs_mt_step
  * in capstone_ufiles_mount_s.aln over one compact C effect loop. */
 
-extern i64 ufs_mt_step(u8 *, i64, u8 *, i64, const u8 *, i64, const u8 *, i64, u8 *, i64);
-
-#define SB_BLANK 0
-#define SB_INVALID 1
-#define SB_VALID 2
-#define SB_TORN 3
-
-struct sb_scan {
-  int has_inv;
-  int conflict;
-  int torn_after;
-  int any_torn;
-  i64 v_idx;
-  i64 hi_nb;
-  u64 max_seq;
-  u8 raw[100];
-};
-
-struct mt_ctx {
-  u64 m[20];
-  struct sb_scan b0;
-  struct sb_scan b1;
-  u8 b32[4][32];
-  u8 er[AFS_MAX_SNAPS][32];
-  u64 tmp[8];
-};
-
-_Static_assert(sizeof(struct mt_ctx) == 768 && offsetof(struct mt_ctx, b0) == 160 &&
-                   offsetof(struct mt_ctx, b1) == 304 && offsetof(struct mt_ctx, b32) == 448 &&
-                   offsetof(struct mt_ctx, er) == 576 && offsetof(struct mt_ctx, tmp) == 704,
-               "mt_ctx layout mismatch with capstone_ufiles_mount_s.aln");
-
 static int mt_run(u64 mode, u64 sid, u64 rec_off, const u8 *in, i64 ilen, u8 *out, i64 olen,
                   int *repair_blk, int *same_gen) {
   struct mt_ctx mc;

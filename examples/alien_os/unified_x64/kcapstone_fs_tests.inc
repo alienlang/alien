@@ -3,59 +3,7 @@
  * 208..212, V1 and V2.1), Section 2.2 authority suites, SMP Cut-1 handshakes, wait/polling FSMs,
  * envelope packers, and output banners live in freestanding MIR-verified Typed Alien-S
  * (capstone_kt_afs_{drv,ops,v21,auth,smp}_s.aln); this file holds only the compact C effect
- * executor, spinlock/atomic/HW primitives, and compile-time ABI locks. */
-
-extern i64 kt_afs_ops_fsm_step(u8 *s, i64 sl, u8 *a, i64 al, u8 *p, i64 pl, const u8 *r, i64 rl);
-extern i64 kt_afs_v21_fsm_step(u8 *s, i64 sl, u8 *a, i64 al, u8 *p, i64 pl, const u8 *r, i64 rl);
-extern i64 kt_afs_auth_step(u8 *s, i64 sl, u8 *a, i64 al, u8 *p, i64 pl, u8 *kb, i64 kbl, u8 *tk,
-                            i64 tkl, u8 *dm, i64 dml);
-extern i64 kt_afs_drv_step(u8 *s, i64 sl, u8 *a, i64 al, u8 *p, i64 pl, const u8 *r, i64 rl);
-extern i64 kt_afs_smp_step(u8 *s, i64 sl, u8 *a, i64 al, u8 *p, i64 pl, const u8 *r, i64 rl);
-
-struct kt_afs_kb {
-  struct afs_mut_plan plan;
-  u8 desc[32];
-  struct afs_fold fo;
-  u8 ks[368], saved[256];
-  u64 mo[4];
-  u8 req1_dig[32];
-  u64 next_tok, now_ns, blk_gen, slots_packed, fence_cut1, pg_pa;
-  struct reply_ticket t_loc;
-  struct afs_meta meta;
-  struct afs_resv resv;
-  u8 sp[40];
-  u64 slot_ep[64];
-};
-
-_Static_assert(
-    sizeof(struct afs_resv) == 184 && sizeof(struct afs_meta) == 96 && AFS_SP_LEN == 36 &&
-        sizeof(g_space_mut_owner_gen) == 32 && sizeof(struct reply_ticket) == 208 &&
-        sizeof(struct afs_mut_plan) == 176 && sizeof(struct dom) == 1256 &&
-        sizeof(struct cap_ipc_env) == 72 && sizeof(struct consent_ticket_req) == 120 &&
-        sizeof(struct cap32_mint_req) == 96 && sizeof(struct afs_fold) == 48 &&
-        sizeof(struct kt_afs_kb) == 2032 && offsetof(struct kt_afs_kb, desc) == 176 &&
-        offsetof(struct kt_afs_kb, fo) == 208 && offsetof(struct kt_afs_kb, ks) == 256 &&
-        offsetof(struct kt_afs_kb, saved) == 624 && offsetof(struct kt_afs_kb, mo) == 880 &&
-        offsetof(struct kt_afs_kb, req1_dig) == 912 &&
-        offsetof(struct kt_afs_kb, next_tok) == 944 &&
-        offsetof(struct kt_afs_kb, slots_packed) == 968 &&
-        offsetof(struct kt_afs_kb, t_loc) == 992 && offsetof(struct kt_afs_kb, meta) == 1200 &&
-        offsetof(struct kt_afs_kb, resv) == 1296 && offsetof(struct kt_afs_kb, sp) == 1480 &&
-        offsetof(struct kt_afs_kb, slot_ep) == 1520 && DOM_KERNEL == 1u && DOM_INIT == 2u &&
-        DOM_FILES == 3u && DOM_ALIEN_PIC == 6u && DOM_DISPLAY == 14u && DOM_BLK_DRV == 40u &&
-        BLK_OP_READ == 0 && BLK_OP_WRITE == 1 && BLK_OP_FLUSH == 6 && CAP_BLK == 2 && F_RDI == 9 &&
-        F_RSI == 10 && F_RDX == 11 && F_R10 == 5 && U_DMA == 0x40190000ull &&
-        KS_OP_AOSK_STAGE_ROOT == 9u && KS_OP_AOSK_COMMIT == 10u &&
-        CAP32_OP_SPACE_MUT_RECOVER == 6u && CAP32_OP_SNAPSHOT_SPACE_EPOCH == 7u &&
-        CAP32_OP_STORE_FENCE == 8u && CAP32_SPACES_ALL == 0x10eu && REPLY_TICKET_SHARED == 56u &&
-        AOS_ENOMEM == -12 && MOVE_SLOT_FREE == 0u && MOVE_SLOT_RESERVED == 1u &&
-        CAP_ERR_DEV_TIMEOUT == 25u && offsetof(struct cap_ipc_env, flags) == 14 &&
-        offsetof(struct cap_ipc_env, src_dom_id) == 16 &&
-        offsetof(struct cap_ipc_env, src_dom_gen) == 24 &&
-        offsetof(struct cap_ipc_env, arg3) == 64 &&
-        offsetof(struct consent_ticket_req, photo_cid) == 88 &&
-        offsetof(struct cap32_mint_req, photo_cid) == 64,
-    "kcapstone_fs_tests.inc ABI mismatch with capstone_kt_afs_*_s.aln");
+ * executor and spinlock/atomic/HW primitives. */
 
 static u8 g_afs_rep[4096];
 #define AFS_SEND_ERR(rc) (0x10000u + (u32)(-(rc)))
@@ -193,7 +141,7 @@ static void afs_exec_auth_op(i64 kind, u64 *a, u8 *pl, struct kt_afs_kb *kb, con
 }
 
 _Noreturn void capstone_run_afs_test(u64 mode) {
-  typedef i64 (*kt_step_fn)(u8 *, i64, u8 *, i64, u8 *, i64, const u8 *, i64);
+  typedef i64 (*kt_step_fn)(void *, i64, void *, i64, void *, i64, const void *, i64);
   static const kt_step_fn fns[5] = {kt_afs_drv_step, kt_afs_ops_fsm_step, kt_afs_v21_fsm_step, 0,
                                     kt_afs_smp_step};
   static u8 st_s[6][256], act_s[6][128], pl[4096] __attribute__((aligned(4096)));

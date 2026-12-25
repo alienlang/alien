@@ -277,13 +277,35 @@
          (st6 (report (and (fx= (at r6 0) 0)
                            (has-sub (at r6 1) "OS-WAVE19C-REGRESS: pass=11 fail=0"))
                       "offline: run_os_wave19c_regress_test.aln (MIR + 11/11 leaf cases)"
-                      (if (fx= (at r6 0) 0) "" (why r6)))))
-    (list st1 st2 st3 st4 st5 st6)))
+                      (if (fx= (at r6 0) 0) "" (why r6))))
+         (r7 (sh/exec-timeout 300 nil
+               (list "build/alien-run" "--lib-dir" "lib" "examples/alien_os/unified_x64/test_kabi.aln") ""))
+         (n7 "offline: test_kabi.aln (entry stub pins, ABI lock mutants, 6539/6539 policy lookups)")
+         (st7 (if (fx= (at r7 0) 77) (skip n7 "cc or objdump not found")
+                (report (and (fx= (at r7 0) 0) (has-sub (at r7 1) "UNIFIED-KABI: PASS")) n7
+                        (if (fx= (at r7 0) 0) "" (why r7))))))
+    (list st1 st2 st3 st4 st5 st6 st7)))
 
 ;; ---- Phase 2: Positive Controls & Cold Reboot Persistence ----
 
+;; True when --check-mir on a private, fully dereferenced copy of `work` fails with `want` after `edit` (cp or rm argv)
+;; is applied to the copy's unified_test.elf (and unified.elf for cp). Never touches `work` or any sibling of it.
+(def- hygiene-mutant-dies ((work str) (edit (list str)) (is-cp bool) (want str)) -> bool (!io !fs !exec !try)
+  (sh/with-temp-dir "os-cap-hygiene"
+    (lambda ((tmp str)) -> bool
+      (let* ((m (cat tmp "/w"))
+             (c (sh/exec-timeout 120 nil (list "cp" "-RL" "--" work m) "")))
+        (if (not (fx= (at c 0) 0)) nil
+          (let* ((tst (cat m "/unified_test.elf"))
+                 (e (sh/exec-timeout 30 nil (append edit (if is-cp (list tst (cat m "/unified.elf")) (list tst))) ""))
+                 (r (if (fx= (at e 0) 0)
+                      (sh/exec-timeout 120 nil (list "build/alien-run" "--lib-dir" "lib"
+                                                     "examples/alien_os/unified_x64/build_unified.aln" "--check-mir" m) "")
+                      e)))
+            (and (fx= (at e 0) 0) (not (fx= (at r 0) 0)) (has-sub (cat (at r 1) (at r 2)) want))))))))
+
 ;; Verify release unified.elf has ZERO Wave-1/Wave-2/Wave-3 test symbols or marker strings and --check-mir passes 56/56.
-(def- check-release-hygiene ((work str)) -> (list sym) (!io !fs-ro !exec)
+(def- check-release-hygiene ((work str)) -> (list sym) (!io !fs !exec !try)
   (let* ((elf-path (cat work "/unified.elf"))
          (nm (sh/which "nm"))
          (objdump (sh/which "objdump"))
@@ -295,13 +317,15 @@
          (st1 (if (and (null nm) (null objdump))
                 (skip "build: release unified.elf symbol scan" "nm and objdump not found")
                 (let ((clean-ok (and (fx= (at rnm 0) 0)
-                                     (not (has-sub syms "capstone_run_w"))
+                                     (not (has-sub syms "capstone_run_"))
                                      (not (has-sub syms "w2_"))
                                      (not (has-sub syms "w3_"))
                                      (not (has-sub syms "nb_test_"))
+                                     (not (has-sub syms "r3_ks_bench"))
+                                     (not (has-sub syms " kt_"))
                                      (not (has-sub syms "g_test_")))))
                   (report clean-ok "build: release unified.elf has zero Wave-1/2/3 test symbols"
-                          (if clean-ok "0 capstone_run_w / w2_ / w3_ / nb_test_ / g_test_ symbols" (why rnm))))))
+                          (if clean-ok "0 capstone_run_ / w2_ / w3_ / nb_test_ / r3_ks_bench / kt_ / g_test_ symbols" (why rnm))))))
          (raw-elf (read-file elf-path))
          (bytes-ok (and (fx> (len raw-elf) 0)
                         (not (has-sub raw-elf "CAPSTONE_NEG"))
@@ -339,8 +363,12 @@
                          (not (has-sub syms "g_test_files")) (not (has-sub syms "g_test_afs"))
                          (not (has-sub syms "afs_cut_cycle"))))
          (st3 (report afs-clean "build: release unified.elf has zero AlienFS test hooks, strings or symbols"
-                      (if afs-clean "" "found AlienFS test hook in unified.elf"))))
-    (list st1 st1b st2 st3)))
+                      (if afs-clean "" "found AlienFS test hook in unified.elf")))
+         (dies (and (hygiene-mutant-dies work (list "cp" "--") t "unified.elf contains symbol ")
+                    (hygiene-mutant-dies work (list "rm" "--") nil "unified_test.elf lacks symbol ")))
+         (st4 (report dies "build: --check-mir rejects a test kernel shipped as unified.elf and a missing test-kernel control"
+                      (if dies "" "release hygiene mutant accepted"))))
+    (list st1 st1b st2 st3 st4)))
 
 ;; Read little-endian u64 from byte string `raw` at offset `off` (0 <= off, off+8 <= len).
 (def- rd-u64-le ((raw str) (off i64)) -> i64
@@ -1450,7 +1478,7 @@
       (if (and (fx= nf 0) (or (not req-kvm) (fx= ns 0))) 0 1))))
 
 ;; Run the live KVM suite inside workdir after build_unified.aln succeeds (afs-only runs release hygiene + all 19 afs: checks).
-(def- run-kvm-suite ((work str) (afs-only bool)) -> (list sym) (!io !fs !fs-ro !exec)
+(def- run-kvm-suite ((work str) (afs-only bool)) -> (list sym) (!io !fs !fs-ro !exec !try)
   (let* ((rb (sh/exec-timeout 180 nil
                (list "build/alien-run" "--lib-dir" "lib"
                      "examples/alien_os/unified_x64/build_unified.aln" work) ""))
@@ -1478,7 +1506,7 @@
                                                                                           (check-afs work)))))))))))))))))
 
 ;; CLI entrypoint for Wave-1 Capstone adversarial test suite.
-(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec)
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
   (let ((cli (parse-cli-loop (cdr (sys-argv)) nil nil "")))
     (if (not (at cli 0))
       (progn (print-err (cat "[FAIL] run_os_capstone_test: " (at cli 4))) 2)

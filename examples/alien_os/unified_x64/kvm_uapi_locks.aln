@@ -1,0 +1,84 @@
+;;; examples/alien_os/unified_x64/kvm_uapi_locks.aln -- Linux x86-64 POSIX/KVM/pthread UAPI values and
+;;; layouts hard-coded by the Pure-Alien kvm_unified VMM (kvm_unified_*.aln, x64_kvm_emit.aln) and its Typed
+;;; Alien-S leaves (kvm_unified_vmm*_leaves.aln). Only the host C compiler can evaluate the kernel and libc
+;;; headers, so build_unified.aln renders one _Static_assert per row into WORKDIR and compiles it before the
+;;; VMM is linked: a host whose UAPI differs fails the build. The probe contributes no code to kvm_unified.
+
+(module kvm_uapi_locks
+  (import kabi_render :as r)
+  (export uapi-probe-c uapi-lock-count)
+
+  ;; Headers the probe consults.
+  (def- uapi-headers () -> (list str)
+    '("errno.h" "fcntl.h" "linux/kvm.h" "poll.h" "pthread.h" "sched.h" "signal.h" "stdatomic.h" "stddef.h"
+      "stdint.h" "sys/eventfd.h" "sys/file.h" "sys/ioctl.h" "sys/mman.h" "sys/socket.h" "sys/stat.h"
+      "sys/syscall.h" "time.h"))
+
+  ;; POSIX, libc and pthread values: (C-expression value).
+  (def- posix-locks () -> (list (list any))
+    '(("O_RDONLY | O_CLOEXEC | O_NONBLOCK | O_NOCTTY" 526592)
+      ("O_RDWR | O_CLOEXEC | O_NONBLOCK | O_NOCTTY" 526594)
+      ("O_RDWR | O_CREAT | O_NOFOLLOW | O_CLOEXEC | O_NOCTTY" 655682)
+      ("O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC | O_NOCTTY" 655809)
+      ("O_RDONLY | O_DIRECTORY | O_CLOEXEC" 589824) ("O_NOFOLLOW" 131072) ("LOCK_EX | LOCK_NB" 6)
+      ("EFD_NONBLOCK | EFD_CLOEXEC" 526336) ("POLLIN" 1) ("AF_UNIX" 1) ("SOCK_DGRAM | SOCK_CLOEXEC" 524290)
+      ("MSG_DONTWAIT" 64) ("PROT_READ | PROT_WRITE" 3) ("MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE" 16418)
+      ("MAP_SHARED" 1) ("MADV_HUGEPAGE" 14) ("S_IFMT" 61440) ("S_IFREG" 32768) ("S_IFCHR" 8192) ("SYS_fstat" 5)
+      ("sizeof(struct stat)" 144) ("offsetof(struct stat, st_mode)" 24) ("offsetof(struct stat, st_size)" 48)
+      ("sizeof(struct pollfd)" 8) ("sizeof(struct timespec)" 16) ("offsetof(struct timespec, tv_nsec)" 8)
+      ("CLOCK_REALTIME" 0) ("CLOCK_MONOTONIC" 1) ("CPU_SETSIZE" 1024) ("sizeof(cpu_set_t)" 128)
+      ("sizeof(sigset_t)" 128) ("sizeof(struct sigaction)" 152) ("offsetof(struct sigaction, sa_handler)" 0)
+      ("sizeof(pthread_t)" 8) ("sizeof(pthread_barrier_t)" 32) ("sizeof(pthread_mutex_t)" 40)
+      ("sizeof(pthread_cond_t)" 48) ("sizeof(atomic_uint)" 4) ("SIG_BLOCK" 0) ("SIG_UNBLOCK" 1)
+      ("SIG_SETMASK" 2) ("SIGUSR1" 10) ("EINTR" 4) ("EAGAIN" 11) ("ENOENT" 2) ("ENODEV" 19) ("EACCES" 13)
+      ("EPERM" 1) ("EISDIR" 21) ("ENXIO" 6) ("ENOTDIR" 20) ("ENOTTY" 25) ("EINVAL" 22) ("E2BIG" 7)
+      ("ETIMEDOUT" 110)))
+
+  ;; KVM ioctls, exit reasons and struct layouts: (C-expression value).
+  (def- kvm-locks () -> (list (list any))
+    '(("KVM_GET_API_VERSION" 44544) ("KVM_CREATE_VM" 44545) ("KVM_CHECK_EXTENSION" 44547) ("KVM_CAP_IRQCHIP" 0)
+      ("KVM_GET_VCPU_MMAP_SIZE" 44548) ("KVM_SET_TSS_ADDR" 44615) ("KVM_CREATE_IRQCHIP" 44640)
+      ("KVM_CREATE_VCPU" 44609) ("KVM_RUN" 44672) ("KVM_IRQ_LINE" 1074310753) ("sizeof(struct kvm_irq_level)" 8)
+      ("offsetof(struct kvm_irq_level, level)" 4) ("KVM_SET_USER_MEMORY_REGION" 1075883590)
+      ("KVM_GET_SUPPORTED_CPUID" 3221794309) ("KVM_SET_CPUID2" 1074310800) ("KVM_GET_TSC_KHZ" 44707)
+      ("KVM_GET_SREGS" 2167975555) ("KVM_SET_SREGS" 1094233732) ("KVM_GET_REGS" 2156965505)
+      ("KVM_SET_REGS" 1083223682) ("KVM_SET_SIGNAL_MASK" 1074048651) ("sizeof(struct kvm_signal_mask)" 4)
+      ("sizeof(struct kvm_userspace_memory_region)" 32) ("sizeof(struct kvm_regs)" 144)
+      ("offsetof(struct kvm_regs, rbx)" 8) ("offsetof(struct kvm_regs, rsp)" 48)
+      ("offsetof(struct kvm_regs, rip)" 128) ("offsetof(struct kvm_regs, rflags)" 136)
+      ("sizeof(struct kvm_sregs)" 312) ("offsetof(struct kvm_sregs, cr2)" 232)
+      ("offsetof(struct kvm_sregs, cr3)" 240) ("offsetof(struct kvm_sregs, cr4)" 248)
+      ("sizeof(struct kvm_run)" 2352) ("offsetof(struct kvm_run, immediate_exit)" 1)
+      ("offsetof(struct kvm_run, exit_reason)" 8) ("offsetof(struct kvm_run, io.direction)" 32)
+      ("offsetof(struct kvm_run, io.size)" 33) ("offsetof(struct kvm_run, io.port)" 34)
+      ("offsetof(struct kvm_run, io.count)" 36) ("offsetof(struct kvm_run, io.data_offset)" 40)
+      ("offsetof(struct kvm_run, mmio.phys_addr)" 32) ("offsetof(struct kvm_run, mmio.data)" 40)
+      ("offsetof(struct kvm_run, mmio.len)" 48) ("offsetof(struct kvm_run, mmio.is_write)" 52) ("KVM_EXIT_IO" 2)
+      ("KVM_EXIT_MMIO" 6) ("KVM_EXIT_SHUTDOWN" 8) ("KVM_EXIT_INTR" 10) ("KVM_EXIT_IO_OUT" 1)
+      ("sizeof(struct kvm_cpuid2)" 8) ("sizeof(struct kvm_cpuid_entry2)" 40) ("sizeof(struct kvm_segment)" 24)
+      ("offsetof(struct kvm_segment, selector)" 12) ("offsetof(struct kvm_sregs, tr)" 144)
+      ("offsetof(struct kvm_sregs, cr0)" 224) ("offsetof(struct kvm_sregs, efer)" 264)))
+
+  ;; VmAttach: the VMM's shared attachment record (g_att in x64_kvm_shims.o).
+  (def- attach-struct () -> (list (list any))
+    '(("vm_attach" 160 (0 "int32_t kvm") (4 "int32_t vm") (8 "int32_t ncpu") (12 "int32_t stop_evt_fd")
+       (16 "int32_t net_fd") (20 "int32_t disk_fd") (24 "uint64_t run_size") (32 "uint64_t ram")
+       (40 "uint64_t tsc_khz") (48 "int32_t vcpu[4]") (64 "uint64_t run[4]") (96 "uint64_t disk_sectors")
+       (104 "uint64_t com1_ptr") (112 "uint64_t com1_len") (120 "uint64_t opt_ptr") (128 "int32_t com1_inter")
+       (132 "int32_t floor_dir_fd") (136 "uint32_t floor_svn") (140 "uint32_t vtpm_present")
+       (144 "int32_t vtpm_evt_fd") (148 "int32_t vtpm_inj_to") (152 "int32_t vtpm_inj_stall")
+       (156 "int32_t sigmask_fallback"))))
+
+  ;; `#include <h>` lines in order.
+  (def- include-lines ((hs (list str)) (acc str)) -> str
+    (if (null hs) acc (include-lines (cdr hs) (cat acc "#include <" (car hs) ">\n"))))
+
+  ;; Number of (expression value) locks in the probe.
+  (def uapi-lock-count () -> i64 (fx+ (length (posix-locks)) (length (kvm-locks))))
+
+  ;; The probe translation unit.
+  (def uapi-probe-c () -> str
+    (cat "/* Generated by build_unified.aln from kvm_uapi_locks.aln; do not edit. */\n#define _GNU_SOURCE\n"
+         (include-lines (uapi-headers) "")
+         (r/pins (posix-locks)) (r/pins (kvm-locks))
+         (r/structs (attach-struct)))))
