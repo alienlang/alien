@@ -464,26 +464,72 @@
   ;; Explicit parent frame for O(1)-stack iterative HTML->AML lowering under Wasm32 --wasm-no-tail-call.
   (struct LwrFrame (kind i64) (sid i64) (txt str) (rem (list LegacyNode)) (acc (list ast/AmlNode)))
 
+  ;; Inline `#text` tag check macro (O(1) pointer-eq fast path on interned `"#text"` + exact 5-byte fallback).
+  (defmacro is-text-tag-m (tg)
+    `(let ((it--t ,tg))
+       (or (eq it--t "#text")
+           (and (fx= (len it--t) 5) (fx= (byte it--t 0) 35) (fx= (bytes-u32-at it--t 1) 1954047348)))))
+
   ;; Zero-call inline `#text` tag check (5 bytes: '#' + little-endian "text" = 0x74786574).
-  (def- is-text-tag? ((tg str)) -> bool
-    (and (fx= (len tg) 5) (fx= (byte tg 0) 35) (fx= (bytes-u32-at tg 1) 1954047348)))
+  (def- is-text-tag? ((tg str)) -> bool (is-text-tag-m tg))
 
   ;; Try lowering one zero-attr single-#text leaf element using precomputed MRU `(sid, kd)` (zero string compare!).
   (def- try-lower-stext-mru ((nd LegacyNode) (m StyleMru)) -> (? ast/AmlNode)
-    (if (not (fx= (len (legacynode-attrs nd)) 0)) nil
-      (let ((tg (legacynode-tag nd)))
+    (if (not (fx= (len (lp/legacynode-attrs nd)) 0)) nil
+      (let ((tg (lp/legacynode-tag nd)))
         (cond
           ((eq tg (stylemru-e0-tg m))
-           (let ((sid (stylemru-e0-sid m)) (kd (stylemru-e0-kd m)) (cs (legacynode-children nd)))
-             (if (and (fx>= sid 0) (fx>= kd 0) (not (null cs)) (null (cdr cs)) (is-text-tag? (legacynode-tag (car cs))))
-               (ast/make-amlnode kd 0 sid 65535 "" 0 0 nil (list (sr-nd 34 (legacynode-text (car cs)) nil)))
+           (let ((sid (stylemru-e0-sid m)) (kd (stylemru-e0-kd m)) (cs (lp/legacynode-children nd)))
+             (if (and (fx>= sid 0) (fx>= kd 0) (not (null cs)) (null (cdr cs)) (is-text-tag-m (lp/legacynode-tag (car cs))))
+               (ast/make-amlnode kd 0 sid 65535 "" 0 0 nil (list (ast/make-amlnode 34 0 0 65535 (lp/legacynode-text (car cs)) 0 0 nil nil)))
                nil)))
           ((eq tg (stylemru-e1-tg m))
-           (let ((sid (stylemru-e1-sid m)) (kd (stylemru-e1-kd m)) (cs (legacynode-children nd)))
-             (if (and (fx>= sid 0) (fx>= kd 0) (not (null cs)) (null (cdr cs)) (is-text-tag? (legacynode-tag (car cs))))
-               (ast/make-amlnode kd 0 sid 65535 "" 0 0 nil (list (sr-nd 34 (legacynode-text (car cs)) nil)))
+           (let ((sid (stylemru-e1-sid m)) (kd (stylemru-e1-kd m)) (cs (lp/legacynode-children nd)))
+             (if (and (fx>= sid 0) (fx>= kd 0) (not (null cs)) (null (cdr cs)) (is-text-tag-m (lp/legacynode-tag (car cs))))
+               (ast/make-amlnode kd 0 sid 65535 "" 0 0 nil (list (ast/make-amlnode 34 0 0 65535 (lp/legacynode-text (car cs)) 0 0 nil nil)))
                nil)))
           (t nil)))))
+
+  ;; Zero-call 6-param MRU card fast loop (all 6 non-negative style/kind ids pre-verified and packed in `sk`:
+  ;; bits 0..5=a-kd, 6..15=a-sid, 16..21=e0-kd, 22..31=e0-sid, 32..37=e1-kd, 38..47=e1-sid; e01 = (cons e0-tg e1-tg)).
+  (def- lower-mru-cards ((rem (list LegacyNode)) (acc (list ast/AmlNode)) (a-tg str) (a-map (map str str))
+                         (e01 (pair str str)) (sk i64)) -> (values (list LegacyNode) (list ast/AmlNode))
+    (if (null rem) (values rem acc)
+      (bind (tx0 tx1 ord) (lp/legacy-try-card-2 (car rem) a-tg a-map (car e01) (cdr e01))
+        (cond
+          ((fx= ord 0) (values rem acc))
+          ((fx= ord 1)
+           (let* ((g0 (ast/make-amlnode 34 0 0 65535 tx0 0 0 nil nil))
+                  (a0 (ast/make-amlnode (fxand (fxshr sk 32) 63) 0 (fxand (fxshr sk 38) 1023) 65535 "" 0 0 nil (list g0)))
+                  (g1 (ast/make-amlnode 34 0 0 65535 tx1 0 0 nil nil))
+                  (a1 (ast/make-amlnode (fxand (fxshr sk 16) 63) 0 (fxand (fxshr sk 22) 1023) 65535 "" 0 0 nil (list g1)))
+                  (card (ast/make-amlnode (fxand sk 63) 0 (fxand (fxshr sk 6) 1023) 65535 "" 0 0 nil (list a0 a1))))
+             (lower-mru-cards (cdr rem) (cons card acc) a-tg a-map e01 sk)))
+          (t
+           (let* ((sh0 (if (or (fx= ord 2) (fx= ord 3)) 16 32))
+                  (sh1 (if (or (fx= ord 1) (fx= ord 3)) 16 32))
+                  (g0 (ast/make-amlnode 34 0 0 65535 tx0 0 0 nil nil))
+                  (a0 (ast/make-amlnode (fxand (fxshr sk sh0) 63) 0 (fxand (fxshr sk (fx+ sh0 6)) 1023) 65535 "" 0 0 nil (list g0)))
+                  (g1 (ast/make-amlnode 34 0 0 65535 tx1 0 0 nil nil))
+                  (a1 (ast/make-amlnode (fxand (fxshr sk sh1) 63) 0 (fxand (fxshr sk (fx+ sh1 6)) 1023) 65535 "" 0 0 nil (list g1)))
+                  (card (ast/make-amlnode (fxand sk 63) 0 (fxand (fxshr sk 6) 1023) 65535 "" 0 0 nil (list a0 a1))))
+             (lower-mru-cards (cdr rem) (cons card acc) a-tg a-map e01 sk)))))))
+
+  ;; Dispatch to hoisted 6-param `lower-mru-cards` when all three MRU slots (a, e0, e1) are valid and in-range (<1024).
+  (def- lower-mru-sibs ((rem (list LegacyNode)) (acc (list ast/AmlNode)) (m StyleMru))
+      -> (values (list LegacyNode) (list ast/AmlNode))
+    (let ((atg (stylemru-a-tg m)) (e0t (stylemru-e0-tg m)) (e1t (stylemru-e1-tg m))
+          (as (stylemru-a-sid m)) (ak (stylemru-a-kd m))
+          (s0 (stylemru-e0-sid m)) (k0 (stylemru-e0-kd m))
+          (s1 (stylemru-e1-sid m)) (k1 (stylemru-e1-kd m)))
+      (if (and (not (null atg)) (not (null e0t)) (not (null e1t))
+               (fx>= as 0) (fx< as 1024) (fx>= ak 0) (fx< ak 64)
+               (fx>= s0 0) (fx< s0 1024) (fx>= k0 0) (fx< k0 64)
+               (fx>= s1 0) (fx< s1 1024) (fx>= k1 0) (fx< k1 64))
+        (let ((sk (fxor ak (fxor (fxshl as 6) (fxor (fxshl k0 16)
+                    (fxor (fxshl s0 22) (fxor (fxshl k1 32) (fxshl s1 38))))))))
+          (lower-mru-cards rem acc atg (stylemru-a-map m) (cons e0t e1t) sk))
+        (values rem acc))))
 
   ;; Lower one non-#text LegacyNode header in 4 register values (zero TLS 5th-value spill, compact MRU fast path).
   (def- lower-node-head ((nd LegacyNode) (tg str) (lcx LwrCtx) (tab StyleTab))
@@ -540,25 +586,29 @@
       (t (reverse xs))))
 
   ;; Single-branch self-tail-recursive HTML->AML lowering loop (6 register args -> zero TLS spills,
-  ;; typed cur-fr, 4-value lower-node-head, inline 2-child MRU card fast path, pointer-eq #text check).
+  ;; typed cur-fr, 3-param zero-call MRU sibling fast loop, 4-value lower-node-head, inline #text check).
   (def- lower-styled-loop ((cur-fr LwrFrame) (stk (list LwrFrame)) (rem (list LegacyNode)) (acc (list ast/AmlNode))
                            (lcx LwrCtx) (tab StyleTab))
       -> (res/Result (pair (? ast/AmlNode) StyleTab) str)
-    (if (null rem)
-      (let ((done (ast/make-amlnode (lwrframe-kind cur-fr) 0 (lwrframe-sid cur-fr) 65535 (lwrframe-txt cur-fr) 0 0 nil (rev-aml-nodes acc))))
-        (if (null stk) (res/Ok (cons done tab))
-          (let ((pfr (car stk)))
-            (lower-styled-loop pfr (cdr stk) (lwrframe-rem pfr) (cons done (lwrframe-acc pfr)) lcx tab))))
-      (let* ((nd (car rem)) (rem1 (cdr rem)) (tg (legacynode-tag nd)))
-        (if (is-text-tag? tg)
-          (lower-styled-loop cur-fr stk rem1 (cons (sr-nd 34 (legacynode-text nd) nil) acc) lcx tab)
-          (bind (n0 nfr t1 err) (lower-node-head nd tg lcx tab)
-            (cond
-              ((fx> (len err) 0) (res/Err err))
-              ((null nfr) (lower-styled-loop cur-fr stk rem1 (if (null n0) acc (cons n0 acc)) lcx t1))
-              (t (lower-styled-loop nfr
-                   (cons (make-lwrframe (lwrframe-kind cur-fr) (lwrframe-sid cur-fr) (lwrframe-txt cur-fr) rem1 acc) stk)
-                   (lwrframe-rem nfr) nil lcx t1))))))))
+    (bind (rem acc)
+      (if (and (not (null rem)) (at lcx 2) (null (at lcx 3)))
+        (lower-mru-sibs rem acc (styletab-mru tab))
+        (values rem acc))
+      (if (null rem)
+        (let ((done (ast/make-amlnode (lwrframe-kind cur-fr) 0 (lwrframe-sid cur-fr) 65535 (lwrframe-txt cur-fr) 0 0 nil (rev-aml-nodes acc))))
+          (if (null stk) (res/Ok (cons done tab))
+            (let ((pfr (car stk)))
+              (lower-styled-loop pfr (cdr stk) (lwrframe-rem pfr) (cons done (lwrframe-acc pfr)) lcx tab))))
+        (let* ((nd (car rem)) (rem1 (cdr rem)) (tg (lp/legacynode-tag nd)))
+          (if (is-text-tag-m tg)
+            (lower-styled-loop cur-fr stk rem1 (cons (ast/make-amlnode 34 0 0 65535 (lp/legacynode-text nd) 0 0 nil nil) acc) lcx tab)
+            (bind (n0 nfr t1 err) (lower-node-head nd tg lcx tab)
+              (cond
+                ((fx> (len err) 0) (res/Err err))
+                ((null nfr) (lower-styled-loop cur-fr stk rem1 (if (null n0) acc (cons n0 acc)) lcx t1))
+                (t (lower-styled-loop nfr
+                     (cons (make-lwrframe (lwrframe-kind cur-fr) (lwrframe-sid cur-fr) (lwrframe-txt cur-fr) rem1 acc) stk)
+                     (lwrframe-rem nfr) nil lcx t1)))))))))
 
   ;; Lower LegacyDoc + concatenated CSS rules into unified AmlDoc ready for layout.aln + paint.aln.
   (def legacy-lower-to-aml-doc ((ldoc LegacyDoc) (vw-px i64) (dark bool) (limits lim/BrowserLimits))

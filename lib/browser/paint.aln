@@ -173,8 +173,11 @@
   ;; Updates 2-bit vertical ink-hull mask for one LayoutBox against rows `[vy0, vy1)` (bit 0: top < vy1, bit 1: bot > vy0).
   (def- box-self-ink ((bx lay/LayoutBox) (vy0 i64) (vy1 i64) (acc i64)) -> i64
     (let* ((r (lay/layoutbox-rect bx)) (st (lay/layoutbox-style bx)) (bw (ast/computedstyle-border-w-q4 st))
-           (ry (lay/rectq4-y r)) (b0 (if (or (not (fx= (fxand acc 1) 0)) (fx< (q4c (fx- ry bw)) vy1)) 1 0))
-           (b1 (if (not (fx= (fxand acc 2) 0)) 2
+           (ry (lay/rectq4-y r))
+           (b0 (if (or (not (fx= (fxand acc 1) 0)) (fx< (if (fx= bw 0) ry (q4c (fx- ry bw))) vy1)) 1 0))
+           (b1 (if (or (not (fx= (fxand acc 2) 0))
+                       (and (fx>= ry vy1) (fx> vy1 vy0) (fx>= (lay/rectq4-h r) 0) (fx>= bw 0)))
+                 2
                  (let* ((y1-box (q4-end ry (fx+ (lay/rectq4-h r) bw)))
                         (lines (lay/layoutbox-lines bx))
                         (y1 (if (or (fx> y1-box vy0) (null lines)) y1-box
@@ -204,7 +207,7 @@
     (if (null cur) (if (null stk) nil (box-has-above? (car stk) (cdr stk) vy1))
       (let* ((bx (car cur)) (rst (cdr cur)) (st (lay/layoutbox-style bx))
              (ry (lay/rectq4-y (lay/layoutbox-rect bx))) (bw (ast/computedstyle-border-w-q4 st)))
-        (if (fx< (q4c (fx- ry bw)) vy1) t
+        (if (fx< (if (fx= bw 0) ry (q4c (fx- ry bw))) vy1) t
           (let ((raw-cs (lay/layoutbox-children bx)))
             (if (null raw-cs)
               (box-has-above? rst stk vy1)
@@ -216,7 +219,7 @@
                   ((and (null (cdr cs)) (null (lay/layoutbox-children (car cs))))
                    (let* ((c0 (car cs)) (cy (lay/rectq4-y (lay/layoutbox-rect c0)))
                           (cbw (ast/computedstyle-border-w-q4 (lay/layoutbox-style c0))))
-                     (if (fx< (q4c (fx- cy cbw)) vy1) t (box-has-above? rst stk vy1))))
+                     (if (fx< (if (fx= cbw 0) cy (q4c (fx- cy cbw))) vy1) t (box-has-above? rst stk vy1))))
                   ((null rst) (box-has-above? cs stk vy1))
                   (t (box-has-above? cs (cons rst stk) vy1))))))))))
   ;; True iff LayoutBox `cb` or any unclipped descendant intersects vertical viewport `[vy0, vy1)` (O(1) zero-alloc on hit/leaf).

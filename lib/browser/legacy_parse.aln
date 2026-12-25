@@ -8,7 +8,7 @@
           legacydoc-title legacydoc-root legacydoc-styles legacydoc-scripts
           legacydoc-blocked-sinks legacydoc-external-urls legacydoc-raw-doc
           legacy-parse-html legacy-parse-html-forgiving legacy-decode-entities
-          normalize-legacy-dom-ids legacydoc-with-normalized-ids)
+          normalize-legacy-dom-ids legacydoc-with-normalized-ids legacy-try-card-2)
   (import result :as res)
   (import common_util :as _cu)
   (import html5 :as h5)
@@ -415,12 +415,64 @@
     (parent-nodes (list LegacyNode)))
   ;; Invariant fast-path parser context `(tuple max-d max-n empty-m no-amp?)` (zero extra top-level struct defs).
   (type FpCtx (tuple i64 i64 (map str str) bool))
+  ;; Typed invariant context for `fp-sibs-fast` (unboxed `max-n`, typed maps/str -> zero per-iter tag checks).
+  (struct FpSc (max-n i64) (em (map str str)) (cls str) (cm (map str str)))
+  ;; Fast 6-param zero-TLS sibling card loop for `<div class="last-cls">...</div>` when anc==0, no-amp?, depth+2<=max-d.
+  ;; Returns 3 register values `(values next-i next-cnt next-nodes)` (zero TLS spills in or out); falls back cleanly on any mismatch.
+  (def- fp-sibs-fast ((s str) (i i64) (n i64) (cnt i64) (nodes (list LegacyNode)) (sc FpSc))
+      -> (values i64 i64 (list LegacyNode))
+    (let ((max-n (fpsc-max-n sc)) (empty-m (fpsc-em sc)) (last-cls (fpsc-cls sc)) (last-cm (fpsc-cm sc)))
+      (if (or (fx>= (fx+ i 18) n) (fx> (fx+ cnt 5) max-n)
+              (not (fx= (bytes-u32-at s i) 1986618428))
+              (not (fx= (bytes-u32-at s (fx+ i 4)) 1634493216))
+              (not (fx= (bytes-u32-at s (fx+ i 8)) 574452595)))
+        (values i cnt nodes)
+        (let* ((vs (fx+ i 12)) (lcl (len last-cls)) (after-gt (fx+ (fx+ vs lcl) 2)))
+          (if (or (fx>= after-gt n) (not (fx= (byte s (fx+ vs lcl)) 34))
+                  (not (fx= (byte s (fx+ (fx+ vs lcl) 1)) 62))
+                  (not (fp-eq-at? s vs last-cls lcl)))
+            (values i cnt nodes)
+            (let ((nid1 (fx+ cnt 1)))
+              (if (and (fx<= (fx+ after-gt 10) n) (fx= (bytes-u32-at s after-gt) 1043556412)
+                       (not (fx= (byte s (fx+ after-gt 4)) 60)))
+                (let* ((t1s (fx+ after-gt 4))
+                       (e10 (fx+ t1s 4096))
+                       (t1e (bytes-find-byte-in s t1s (if (fx< e10 n) e10 n) 60)))
+                  (if (and (fx> t1e t1s) (fx<= (fx+ t1e 12) n)
+                           (fx= (bytes-u32-at s t1e) 862465852) (fx= (byte s (fx+ t1e 4)) 62)
+                           (fx= (bytes-u16-at s (fx+ t1e 5)) 28732) (fx= (byte s (fx+ t1e 7)) 62)
+                           (not (fx= (byte s (fx+ t1e 8)) 60)))
+                    (let* ((t2s (fx+ t1e 8))
+                           (e20 (fx+ t2s 4096))
+                           (t2e (bytes-find-byte-in s t2s (if (fx< e20 n) e20 n) 60)))
+                      (if (and (fx> t2e t2s) (fx<= (fx+ t2e 10) n)
+                               (fx= (bytes-u32-at s t2e) 1047539516)
+                               (fx= (bytes-u32-at s (fx+ t2e 4)) 1768173372)
+                               (fx= (bytes-u16-at s (fx+ t2e 8)) 15990))
+                        (let* ((tn1 (make-legacynode "#text" empty-m (sub s t1s t1e) nil (fx+ cnt 3)))
+                               (el1 (make-legacynode "h3" empty-m "" (list tn1) (fx+ cnt 2)))
+                               (tn2 (make-legacynode "#text" empty-m (sub s t2s t2e) nil (fx+ cnt 5)))
+                               (el2 (make-legacynode "p" empty-m "" (list tn2) (fx+ cnt 4)))
+                               (card (make-legacynode "div" last-cm "" (list el1 el2) nid1)))
+                          (fp-sibs-fast s (fx+ t2e 10) n (fx+ cnt 5) (cons card nodes) sc))
+                        (values i cnt nodes)))
+                    (bind (card pcard ncard) (fp-try-2card s after-gt n "div" 3 last-cm empty-m nid1)
+                      (if (null card) (values i cnt nodes)
+                        (fp-sibs-fast s pcard n ncard (cons card nodes) sc)))))
+                (bind (card pcard ncard) (fp-try-2card s after-gt n "div" 3 last-cm empty-m nid1)
+                  (if (null card) (values i cnt nodes)
+                    (fp-sibs-fast s pcard n ncard (cons card nodes) sc))))))))))
   ;; Self-tail-recursive O(1)-stack fast-path parser; fails closed to full WHATWG html5 on any edge case.
   ;; Shares immutable single-class `(map "class" cls)` across repeated elements (e.g. card/row lists) via 1-entry cache.
   (def- fp-parse-iter ((cx FpCtx) (s str) (i i64) (n i64) (parent-tag str) (anc i64) (depth i64)
                        (nodes (list LegacyNode)) (cnt i64) (styles (list str)) (title str)
                        (ext (list str)) (frames (list FpFrame)) (last-cls str) (last-cm (map str str))) -> FpRes
     (let ((max-d (at cx 0)) (max-n (at cx 1)) (empty-m (at cx 2)) (no-amp? (at cx 3)))
+      (bind (i cnt nodes)
+        (if (and (fx= anc 0) no-amp? (fx<= (fx+ depth 2) max-d) (fx> (len last-cls) 0)
+                 (fx< (fx+ i 18) n) (fx= (byte s i) 60) (fx= (byte s (fx+ i 1)) 100))
+          (fp-sibs-fast s i n cnt nodes (make-fpsc max-n empty-m last-cls last-cm))
+          (values i cnt nodes))
       (cond
         ((or (fx> depth max-d) (fx> cnt max-n)) (fp-fail))
         ((fx>= i n)
@@ -525,7 +577,7 @@
                                             ((equal tg "html") 32)
                                             (t 0))))))
                         (fp-parse-iter cx s after-gt n tg nanc (fx+ depth 1) nil nid1 styles title ext1
-                          (cons (make-fpframe tg attrs nid1 parent-tag anc nodes) frames) ncls ncm)))))))))))))
+                          (cons (make-fpframe tg attrs nid1 parent-tag anc nodes) frames) ncls ncm))))))))))))))
   ;; Try fast-path direct parse for clean well-formed standard HTML5 documents (>= 1024 B, explicit <!doctype html><html><head>...</head><body>...</body></html>, zero \r or NUL).
   ;; Clamps only max-depth and max-nodes inline without allocating a 33-field BrowserLimits struct.
   (def- try-fast-parse-html ((raw str) (max-d i64) (max-n i64)) -> (? LegacyDoc)
@@ -716,6 +768,28 @@
   ;; Assign unique positive pre-order dom-id >= 1 to every node in a LegacyNode tree (O(1) call stack).
   (def normalize-legacy-dom-ids ((root LegacyNode)) -> LegacyNode
     (assign-uniq-loop (list (make-uniq-frame root 1)) 2))
+  ;; Local zero-cross-module-check extractor for repeated 2-child single-#text cards `(a-tg, a-map) -> [(e0t|e1t -> #text), (e0t|e1t -> #text)]`.
+  ;; Returns `(values txt0 txt1 order)` where order is 0=miss, 1=(e1,e0), 2=(e0,e1), 3=(e0,e0), 4=(e1,e1).
+  (def legacy-try-card-2 ((nd LegacyNode) (a-tg str) (a-map (map str str)) (e0t str) (e1t str)) -> (values str str i64)
+    (if (and (eq (legacynode-attrs nd) a-map) (eq (legacynode-tag nd) a-tg))
+      (let ((cs (legacynode-children nd)))
+        (if (and (not (null cs)) (not (null (cdr cs))) (null (cdr (cdr cs))))
+          (let* ((c0 (car cs)) (c1 (car (cdr cs)))
+                 (t0 (legacynode-tag c0)) (t1 (legacynode-tag c1))
+                 (ord (cond ((and (eq t0 e1t) (eq t1 e0t)) 1) ((and (eq t0 e0t) (eq t1 e1t)) 2)
+                            ((and (eq t0 e0t) (eq t1 e0t)) 3) ((and (eq t0 e1t) (eq t1 e1t)) 4) (t 0))))
+            (if (and (fx> ord 0) (fx= (len (legacynode-attrs c0)) 0) (fx= (len (legacynode-attrs c1)) 0))
+              (let ((cs0 (legacynode-children c0)) (cs1 (legacynode-children c1)))
+                (if (and (not (null cs0)) (null (cdr cs0)) (not (null cs1)) (null (cdr cs1)))
+                  (let* ((g0 (car cs0)) (g1 (car cs1)) (gt0 (legacynode-tag g0)) (gt1 (legacynode-tag g1)))
+                    (if (and (or (eq gt0 "#text") (and (fx= (len gt0) 5) (fx= (byte gt0 0) 35) (fx= (bytes-u32-at gt0 1) 1954047348)))
+                             (or (eq gt1 "#text") (and (fx= (len gt1) 5) (fx= (byte gt1 0) 35) (fx= (bytes-u32-at gt1 1) 1954047348))))
+                      (values (legacynode-text g0) (legacynode-text g1) ord)
+                      (values "" "" 0)))
+                  (values "" "" 0)))
+              (values "" "" 0)))
+          (values "" "" 0)))
+      (values "" "" 0)))
   ;; Return a copy of doc whose root LegacyNode tree carries strictly unique positive pre-order dom-id >= 1.
   (def legacydoc-with-normalized-ids ((doc LegacyDoc)) -> LegacyDoc
     (make-legacydoc (legacydoc-title doc) (normalize-legacy-dom-ids (legacydoc-root doc))
