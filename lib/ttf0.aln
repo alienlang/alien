@@ -38,7 +38,7 @@
     (make-ttflimits 33554432 128 65536 4096 65536 16 256))
 
   ;; Constructs TtfLimits with BigInt-safe clamping up to hard security ceilings.
-  (def (ttf-limits a b c d e f g) ((fb a) (tb b) (gl c) (ct d) (pt e) (cd f) (cp g)) -> TtfLimits
+  (def- (ttf-limits a b c d e f g) ((fb a) (tb b) (gl c) (ct d) (pt e) (cd f) (cp g)) -> TtfLimits
     (make-ttflimits (m/clamp-cap fb 67108864) (m/clamp-cap tb 1024) (m/clamp-cap gl 65536) (m/clamp-cap ct 16384)
                     (m/clamp-cap pt 262144) (m/clamp-cap cd 32) (m/clamp-cap cp 1024)))
 
@@ -74,13 +74,13 @@
     (fallback (? TtfFont)))
 
   ;; Font design units per em square.
-  (def ttf-units-per-em ((f TtfFont)) -> i64 (ttffont-units-per-em f))
+  (def- ttf-units-per-em ((f TtfFont)) -> i64 (ttffont-units-per-em f))
 
   ;; Typographic ascender in font units.
-  (def ttf-ascender ((f TtfFont)) -> i64 (ttffont-ascender f))
+  (def- ttf-ascender ((f TtfFont)) -> i64 (ttffont-ascender f))
 
   ;; Typographic descender in font units (typically negative).
-  (def ttf-descender ((f TtfFont)) -> i64 (ttffont-descender f))
+  (def- ttf-descender ((f TtfFont)) -> i64 (ttffont-descender f))
 
   ;; Out-of-line checked byte/u16/u32/div/vec helpers (deduplicates Wasm32 -O1 inline trap guards).
   (def- b-at ((s str) (i i64)) -> i64 (if (fx< (len s) 0) (b-at s i) (byte s i)))
@@ -181,7 +181,7 @@
       (_cu/clamp-cap (ttflimits-max-components lim) 1024)))
 
   ;; Parses and validates TrueType (.ttf) SFNT bytes under explicit TtfLimits without raising.
-  (def ttf-parse-opts ((data str) (lim TtfLimits)) -> (res/Result TtfFont str)
+  (def- ttf-parse-opts ((data str) (lim TtfLimits)) -> (res/Result TtfFont str)
     (let* ((clim (clamp-ttf-limits lim)) (flen (len data)))
       (if (or (fx> flen (ttflimits-max-file-bytes clim)) (fx< flen 12))
         (res/Err "ttf: invalid SFNT header")
@@ -318,7 +318,7 @@
                                         kidx lim nil))))))))))
 
   ;; Parses TrueType (.ttf) SFNT bytes under default TtfLimits.
-  (def ttf-parse ((data str)) -> (res/Result TtfFont str)
+  (def- ttf-parse ((data str)) -> (res/Result TtfFont str)
     (ttf-parse-opts data (ttf-default-limits)))
 
   ;; Return copy of `f` with updated fallback pointer `fb`.
@@ -338,7 +338,7 @@
           (font-with-fb fb (clamp-fb-chain (ttffont-fallback fb) (fx- rem-d 1) (fx+ used-ng ng)))))))
 
   ;; Returns a copy of font whose unmapped codepoints resolve through fb (chain depth <= 8, total glyphs <= 1048576).
-  (def ttf-with-fallback ((font TtfFont) (fb (? TtfFont))) -> TtfFont
+  (def- ttf-with-fallback ((font TtfFont) (fb (? TtfFont))) -> TtfFont
     (font-with-fb font (clamp-fb-chain fb 7 (ttffont-num-glyphs font))))
 
   ;; Typed leaf fallback resolution result (unboxed gid + f64 scale, zero cons boxing).
@@ -434,7 +434,7 @@
         (t (glyph-id-chain fb cp (fx+ base (ttffont-num-glyphs font)) (fx- rem 1))))))
 
   ;; Maps a Unicode scalar codepoint to its glyph ID (0 = .notdef), consulting the fallback chain (O(1) stack, depth <= 8).
-  (def ttf-glyph-id ((font TtfFont) (codepoint i64)) -> i64
+  (def- ttf-glyph-id ((font TtfFont) (codepoint i64)) -> i64
     (glyph-id-chain font codepoint 0 8))
 
   ;; Rescales a fallback font-unit value v from fb-upem to upem with rounding.
@@ -455,7 +455,7 @@
                                (rescale-units (glyphmetrics-lsb fm0) root-upem fu)))))))
 
   ;; Returns horizontal metrics (advance-width, lsb) in font units for glyph ID gid (O(1) stack, fallback rescaled to font's unitsPerEm).
-  (def ttf-glyph-metrics ((font TtfFont) (gid i64)) -> GlyphMetrics
+  (def- ttf-glyph-metrics ((font TtfFont) (gid i64)) -> GlyphMetrics
     (glyph-metrics-chain font gid (ttffont-units-per-em font) 8))
 
   ;; Returns horizontal advance width in font units for glyph ID gid without allocating GlyphMetrics.
@@ -472,7 +472,7 @@
         (rescale-units (glyph-advance-width font gid) root-upem (ttffont-units-per-em font)))))
 
   ;; Advance width in font units for glyph ID gid (fallback rescaled to font's unitsPerEm, no allocation).
-  (def ttf-glyph-advance ((font TtfFont) (gid i64)) -> i64
+  (def- ttf-glyph-advance ((font TtfFont) (gid i64)) -> i64
     (glyph-advance-chain font gid (ttffont-units-per-em font) 8))
 
   ;; Returns horizontal metrics from font's own hmtx table (out-of-range gid maps to glyph 0).
@@ -510,7 +510,7 @@
     (kern-lookup-range data base 0 hi key))
 
   ;; Returns kerning adjustment in font units for glyph pair (left-gid, right-gid) from Format 0 kern table.
-  (def ttf-kern-advance ((font TtfFont) (left-gid i64) (right-gid i64)) -> i64
+  (def- ttf-kern-advance ((font TtfFont) (left-gid i64) (right-gid i64)) -> i64
     (let ((koff (ttffont-kern-off font))
           (np (ttffont-kern-npairs font))
           (ng (ttffont-num-glyphs font)))
@@ -801,7 +801,7 @@
          (not (m/f64-le px-size 0.0)) (m/f64-finite? (f64* px-size 1.0e12))))
 
   ;; Builds an raster/Path for glyph gid at baseline origin (x, y) and font size px-size (Y-down canvas space).
-  (def ttf-glyph-path ((font TtfFont) (gid i64) (x f64) (y f64) (px-size f64)) -> (res/Result rp/Path str)
+  (def- ttf-glyph-path ((font TtfFont) (gid i64) (x f64) (y f64) (px-size f64)) -> (res/Result rp/Path str)
     (if (not (valid-pos? x y px-size))
       (res/Err "ttf: invalid placement")
       (let* ((lp (glyph-leaf-step font gid (f64/ px-size (f64 (ttffont-units-per-em font))) 8))
@@ -907,7 +907,7 @@
         (fxor pos (fxshl acc 17)))))
 
   ;; Measures horizontal advance width of UTF-8 text at px-size pixels (with kerning).
-  (def ttf-measure-text ((font TtfFont) (text str) (px-size f64)) -> f64
+  (def- ttf-measure-text ((font TtfFont) (text str) (px-size f64)) -> f64
     (if (or (not (f64= (f64- px-size px-size) 0.0)) (not (f64> px-size 0.0)))
       0.0
       (let* ((upem (ttffont-units-per-em font))
@@ -1048,7 +1048,7 @@
                                      (fx- rem-pts (if (fx> used 0) used 1)) (glyphdecodeout-path out1) fl xy)))))))))))
 
   ;; Builds an raster/Path for UTF-8 text enforcing max-pts total outline points incrementally.
-  (def ttf-text-path-bounded ((font TtfFont) (text str) (x f64) (y f64) (px-size f64) (max-pts i64))
+  (def- ttf-text-path-bounded ((font TtfFont) (text str) (x f64) (y f64) (px-size f64) (max-pts i64))
     -> (res/Result rp/Path str)
     (if (or (not (valid-pos? x y px-size)) (fx<= max-pts 0))
       (res/Err "ttf: invalid placement")
@@ -1057,11 +1057,11 @@
                       (u8-vec-make 128 0) (i32-vec-make 256 0))))
 
   ;; Builds an raster/Path for UTF-8 text at baseline (x, y) and font size px-size (bounded at 500,000 points).
-  (def ttf-text-path ((font TtfFont) (text str) (x f64) (y f64) (px-size f64)) -> (res/Result rp/Path str)
+  (def- ttf-text-path ((font TtfFont) (text str) (x f64) (y f64) (px-size f64)) -> (res/Result rp/Path str)
     (ttf-text-path-bounded font text x y px-size 500000))
 
   ;; Renders anti-aliased UTF-8 text directly onto an affine RGBA buffer buf at baseline (x, y) (safe on bad dims).
-  (def ttf-draw-text-buf ((buf !u8-vec) (w i64) (h i64) (clip sc/ClipRect) (lim rp/RasterLimits)
+  (def- ttf-draw-text-buf ((buf !u8-vec) (w i64) (h i64) (clip sc/ClipRect) (lim rp/RasterLimits)
                           (font TtfFont) (text str) (x f64) (y f64) (px-size f64) (paint sc/Paint))
     -> !u8-vec
     (if (or (fx<= w 0) (fx<= h 0) (fx> w (fxd (fxshr (u8-vec-len buf) 2) h)))
@@ -1487,7 +1487,7 @@
                                     (ttflimits-max-components lim) (ttflimits-max-points lim) ed nil)))))))))
 
   ;; Decode glyph `gid` directly into a flat Q12 edge table `[end, minx, miny, maxx, maxy, x0, y0, x1, y1, ...]` with zero f64.
-  (def ttf-glyph-edges-q12 ((font TtfFont) (gid i64) (ox-q12 i64) (oy-q12 i64) (px i64)) -> i64-vec
+  (def- ttf-glyph-edges-q12 ((font TtfFont) (gid i64) (ox-q12 i64) (oy-q12 i64) (px i64)) -> i64-vec
     (cond
       ((or (fx<= px 0) (fx> px 1024)) (i64-vec-make 1 5))
       ((or (null (ttffont-fallback font)) (fx< gid (ttffont-num-glyphs font)))

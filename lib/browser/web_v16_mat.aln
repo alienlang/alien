@@ -16,10 +16,10 @@
       (t (lim/lim-fxd num den))))
 
   ;; Exact mathematical floor(num / den) for any non-zero signed den (clamps I61-MIN / -1 to I61-MAX).
-  (def v16-div-floor ((num i64) (den i64)) -> i64 (div-floor num den))
+  (def- v16-div-floor ((num i64) (den i64)) -> i64 (div-floor num den))
 
   ;; Exact mathematical ceil(num / den) for any positive den without negating num (overflow-free at I61-MIN).
-  (def v16-div-ceil ((num i64) (den i64)) -> i64
+  (def- v16-div-ceil ((num i64) (den i64)) -> i64
     (if (fx<= den 0)
       0
       (let ((q (lim/lim-fxd num den)))
@@ -30,27 +30,27 @@
   ;; Public alias for Q16 2x3 affine matrix records.
   (type Mat2D Mat2DData)
   ;; Construct a `Mat2D` affine matrix `[a b tx; c d ty; 0 0 1]`.
-  (def make-mat2d ((a i64) (b i64) (c i64) (d i64) (tx i64) (ty i64)) -> Mat2D (make-mat2ddata a b c d tx ty nil))
+  (def- make-mat2d ((a i64) (b i64) (c i64) (d i64) (tx i64) (ty i64)) -> Mat2D (make-mat2ddata a b c d tx ty nil))
   ;; Entry `a` (row 0, col 0) of `Mat2D` `m`.
-  (def mat2d-a ((m Mat2D)) -> i64 (mat2ddata-a m))
+  (def- mat2d-a ((m Mat2D)) -> i64 (mat2ddata-a m))
   ;; Entry `b` (row 0, col 1) of `Mat2D` `m`.
-  (def mat2d-b ((m Mat2D)) -> i64 (mat2ddata-b m))
+  (def- mat2d-b ((m Mat2D)) -> i64 (mat2ddata-b m))
   ;; Entry `c` (row 1, col 0) of `Mat2D` `m`.
-  (def mat2d-c ((m Mat2D)) -> i64 (mat2ddata-c m))
+  (def- mat2d-c ((m Mat2D)) -> i64 (mat2ddata-c m))
   ;; Entry `d` (row 1, col 1) of `Mat2D` `m`.
-  (def mat2d-d ((m Mat2D)) -> i64 (mat2ddata-d m))
+  (def- mat2d-d ((m Mat2D)) -> i64 (mat2ddata-d m))
   ;; Translation `tx` of `Mat2D` `m`.
-  (def mat2d-tx ((m Mat2D)) -> i64 (mat2ddata-tx m))
+  (def- mat2d-tx ((m Mat2D)) -> i64 (mat2ddata-tx m))
   ;; Translation `ty` of `Mat2D` `m`.
-  (def mat2d-ty ((m Mat2D)) -> i64 (mat2ddata-ty m))
+  (def- mat2d-ty ((m Mat2D)) -> i64 (mat2ddata-ty m))
 
   ;; Canonical device-pixel center in viewport CSS-pixel Q16 (`dpr-q4` in 16..48).
-  (def v16-dev-sample-q16 ((ix i64) (iy i64) (dpr-q4 i64)) -> (pair i64 i64)
+  (def- v16-dev-sample-q16 ((ix i64) (iy i64) (dpr-q4 i64)) -> (pair i64 i64)
     (cons (div-floor (fx+ (fxshl ix 20) 524288) dpr-q4)
           (div-floor (fx+ (fxshl iy 20) 524288) dpr-q4)))
 
   ;; Exact single-division floor inverse M^{-1}(vx_q16, vy_q16) -> integer local (lx, ly) (zero double-rounding!).
-  (def v16-mat-inv-exact ((m Mat2D) (vx-q16 i64) (vy-q16 i64)) -> (pair i64 i64)
+  (def- v16-mat-inv-exact ((m Mat2D) (vx-q16 i64) (vy-q16 i64)) -> (pair i64 i64)
     (let* ((a (mat2ddata-a m)) (b (mat2ddata-b m)) (c (mat2ddata-c m)) (d (mat2ddata-d m))
            (det (fx- (fx* a d) (fx* b c)))
            (dx (fx- vx-q16 (mat2ddata-tx m)))

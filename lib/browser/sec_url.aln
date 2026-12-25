@@ -14,20 +14,20 @@
   ;; URL admission policy controlled exclusively by chrome/operator (never by documents).
   (struct UrlPolicy (allow-http bool) (allow-data-images bool) (allow-loopback bool) (max-data-image-bytes i64))
   ;; Default hardened production URL policy: HTTPS + aml:, no insecure HTTP, no loopback SSRF.
-  (def url-default-policy () -> UrlPolicy (make-urlpolicy nil t nil 524288))
+  (def- url-default-policy () -> UrlPolicy (make-urlpolicy nil t nil 524288))
   ;; Operator/test policy permitting loopback HTTP (never enabled by remote pages).
-  (def url-dev-policy () -> UrlPolicy (make-urlpolicy t t t 524288))
+  (def- url-dev-policy () -> UrlPolicy (make-urlpolicy t t t 524288))
   ;; Canonical security origin tuple (scheme-id, scheme, normalized ASCII host, port, opaque flag).
   (struct Origin (scheme-id i64) (scheme str) (host str) (port i64) (opaque bool))
   ;; Construct a unique opaque origin (used for passive data:image/* resources).
-  (def origin-opaque-new () -> Origin (make-origin (vs/SCHEME-DATA-IMG) "data" "" 0 t))
+  (def- origin-opaque-new () -> Origin (make-origin (vs/SCHEME-DATA-IMG) "data" "" 0 t))
   ;; Compare two origins for exact Same-Origin Policy equality (opaque origins never match anything).
-  (def origin-same? ((a Origin) (b Origin)) -> bool
+  (def- origin-same? ((a Origin) (b Origin)) -> bool
     (and (not (origin-opaque a)) (not (origin-opaque b))
          (fx= (origin-scheme-id a) (origin-scheme-id b)) (fx= (origin-port a) (origin-port b))
          (lim/lim-se? (origin-host a) (origin-host b))))
   ;; Serialize an Origin into canonical `scheme://host[:port]` form (omitting default ports 443/80).
-  (def origin-to-str ((o Origin)) -> str
+  (def- origin-to-str ((o Origin)) -> str
     (if (origin-opaque o) "null"
       (let* ((sid (origin-scheme-id o)) (p (origin-port o))
              (base (cat (cat (origin-scheme o) "://") (origin-host o)))
@@ -152,7 +152,7 @@
     (or (in-zone? h ".localhost") (in-zone? h ".localhost.localdomain") (lim/tbl-has? ";ip6-localhost;ip6-loopback;" h)))
   (def- internal-name? ((h str)) -> bool (or (lim/lim-se? h "metadata.goog") (ends-with? h ".internal")))
   ;; Check if a host string (IPv4, IPv6 bracketed/unbracketed, or localhost, with or without trailing dot) targets blocked private/SSRF ranges.
-  (def sec-ip-blocked? ((host str)) -> bool
+  (def- sec-ip-blocked? ((host str)) -> bool
     (let* ((h0 (bytes-ascii-downcase host)) (n (len h0))
            (h1 (if (and (fx>= n 2) (fx= (lim/lim-b-at h0 0) 91) (fx= (lim/lim-b-at h0 (fx- n 1)) 93)) (lim/lim-sub h0 1 (fx- n 1)) h0))
            (v6? (fx>= (bytes-find-byte h1 0 58) 0)) (h (if v6? h1 (strip-one-dot h1))))
@@ -182,7 +182,7 @@
     (let* ((bz (v6-best-zeros v 0 129)) (zs (fxshr bz 4)))
       (format-ipv6-go! v 0 zs (fx+ zs (fxand bz 15)) (strbuf-push-byte! (strbuf-new 48) 91))))
   ;; Alias for host-level SSRF/private check (blocks localhost, *.localhost, *.localhost.localdomain, cloud metadata *.internal, numeric/private IPs).
-  (def sec-host-is-private? ((host str)) -> bool
+  (def- sec-host-is-private? ((host str)) -> bool
     (let* ((h0 (bytes-ascii-downcase host)) (h (if (fx>= (bytes-find-byte h0 0 58) 0) h0 (strip-one-dot h0))))
       (or (sec-ip-blocked? h) (internal-name? h))))
   ;; RFC 3492 Punycode basic-digit decode (a-z -> 0..25, 0-9 -> 26..35, else -1).
@@ -227,7 +227,7 @@
   (def- basic-cps ((s str) (i i64) (from i64) (acc (list i64))) -> (list i64)
     (if (fx< i from) acc (let ((b (byte s i))) (if (fx> b 127) (list -1) (basic-cps s (fx- i 1) from (cons b acc))))))
   ;; Decode an `xn--` Punycode label into Unicode code points (RFC 3492 validation; requires >= 1 non-ASCII insertion).
-  (def sec-punycode-decode-label ((label str)) -> (res/Result (list i64) str)
+  (def- sec-punycode-decode-label ((label str)) -> (res/Result (list i64) str)
     (let* ((ins (puny-insertions label)) (cps (if (bad-il? ins) ins (basic-cps label (fx- (find-last-byte label (fx- (len label) 1) 45 0) 1) 4 nil))))
       (if (bad-il? cps) (res/Err "ERR_INVALID_HOST: punycode") (res/Ok (replay (reverse ins) cps)))))
   ;; Check whether any inserted code point is a disallowed control, invisible format, or BiDi codepoint (insertions start at U+0080).
@@ -330,7 +330,7 @@
         (let ((orig (make-origin sc-id sc chost port nil)))
           (res/Ok (make-safeurl sc-id sc chost port path query frag orig (canon-url orig path query frag nil) hwarn))))))
   ;; Parse and validate a URL string against UrlPolicy (docs/ALIEN-BROWSER-DESIGN.md §4.1).
-  (def sec-url-parse ((raw str) (pol UrlPolicy)) -> (res/Result SafeUrl str)
+  (def- sec-url-parse ((raw str) (pol UrlPolicy)) -> (res/Result SafeUrl str)
     (let ((n (len raw)))
       (cond
         ((fx= n 0) (url-err "empty"))
@@ -342,7 +342,7 @@
         (t (let ((colon (find-scheme-colon raw n)))
              (if (fx<= colon 0) (url-err "scheme")
                ;; `sk` is the `verify_sec` scheme id.
-               (let* ((sc (bytes-ascii-downcase (lim/lim-sub raw 0 colon))) (sk (lim/tbl-u8 ";https=01;http=02;aml=03;" sc)))
+               (let* ((sc (bytes-ascii-downcase (lim/lim-sub raw 0 colon))) (sk (lim/tbl-idx ";;https;http;aml;" sc -1)))
                  (cond
                    ((or (fx< sk 0) (and (fx= sk 2) (not (urlpolicy-allow-http pol)))) (res/Err (cat "ERR_SCHEME: " sc)))
                    ((or (fx> (fx+ colon 3) n) (not (string-eq-at raw (fx+ colon 1) "//"))) (url-err "//"))
@@ -361,7 +361,7 @@
         (res/Ok (make-safeurl (safeurl-scheme-id base) (safeurl-scheme base) (safeurl-host base) (safeurl-port base)
                               (safeurl-path base) q frag orig canon (safeurl-homograph-warn base))))))
   ;; Resolve a relative or absolute URL reference against a validated base SafeUrl.
-  (def sec-url-resolve ((base SafeUrl) (ref str) (pol UrlPolicy)) -> (res/Result SafeUrl str)
+  (def- sec-url-resolve ((base SafeUrl) (ref str) (pol UrlPolicy)) -> (res/Result SafeUrl str)
     (let ((n (len ref)))
       (cond
         ((fx= n 0) (if (fx= (len (safeurl-fragment base)) 0) (res/Ok base) (base-with-frag base "" nil)))
@@ -376,7 +376,7 @@
   (def- find-scheme-colon ((s str) (n i64)) -> i64
     (let ((e (span s 0 n 8))) (if (and (fx> e 0) (fx< e n) (fx= (lim/lim-b-at s e) 58) (_cu/ascii-alpha? (lim/lim-b-at s 0))) e -1)))
   ;; Verify mixed-content and remote-to-aml isolation via formally verified verify_sec kernel.
-  (def sec-url-check-subresource ((top Origin) (sub-url SafeUrl) (pol UrlPolicy)) -> (res/Result bool str)
+  (def- sec-url-check-subresource ((top Origin) (sub-url SafeUrl) (pol UrlPolicy)) -> (res/Result bool str)
     (let* ((ok (vs/sec-mixed-content-ok (origin-scheme-id top) (safeurl-scheme-id sub-url) (if (urlpolicy-allow-http pol) 1 0))))
       (cond ((fx= ok 1) (res/Ok t))
             ((and (fx= (origin-scheme-id top) (vs/SCHEME-HTTPS)) (fx= (safeurl-scheme-id sub-url) (vs/SCHEME-HTTP)))
@@ -384,7 +384,7 @@
             ((fx= (safeurl-scheme-id sub-url) (vs/SCHEME-AML)) (res/Err "ERR_SCHEME_DENIED: remote origin cannot access aml: resource"))
             (t (res/Err "ERR_SCHEME_DENIED: subresource scheme denied by policy")))))
   ;; Verify per-hop redirect safety via formally verified verify_sec kernel.
-  (def sec-url-check-redirect ((hops i64) (from-url SafeUrl) (to-url SafeUrl) (dest-allowed bool) (pol UrlPolicy)) -> (res/Result bool str)
+  (def- sec-url-check-redirect ((hops i64) (from-url SafeUrl) (to-url SafeUrl) (dest-allowed bool) (pol UrlPolicy)) -> (res/Result bool str)
     (let ((ok (vs/sec-redirect-ok (if (or (fx< hops 0) (fx> hops 100)) 100 hops) (safeurl-scheme-id from-url) (safeurl-scheme-id to-url)
                 (if dest-allowed 1 0) (if (urlpolicy-allow-http pol) 1 0))))
       (cond ((fx= ok 1) (res/Ok t)) ((fx>= hops 5) (res/Err "ERR_TOO_MANY_REDIRECTS: exceeded max 5 hops"))
