@@ -3519,7 +3519,10 @@
     tally
     (run-steps repo alien tmp (cdr fns) (cdr specs) (run-step repo alien tmp (car fns) (car specs) tally))))
 
-;; Returns one fixed-size chunk (1..10, 9..18 rows each) of the section table in `all` order via an O(1) jump-table case.
+;; Number of chunks in section-rows-chunk, shared by dispatch and argument validation.
+(def- section-chunk-count () -> i64 12)
+
+;; Returns one chunk (1..section-chunk-count) of the section table in `all` order via an O(1) jump-table case.
 (def- section-rows-chunk ((cid i64)) (!io !fs !exec !dyn)
   (case cid
     (1 (section-rows-1))
@@ -3530,8 +3533,10 @@
     (6 (section-rows-6))
     (7 (section-rows-7))
     (8 (section-rows-8))
-    (9 (section-rows-9))
-    (10 (section-rows-10))
+    (9 (section-rows-8b))
+    (10 (section-rows-9))
+    (11 (section-rows-9b))
+    (12 (section-rows-10))
     (else nil)))
 
 ;; Prepends rows of chunk cid..1 into acc in O(S) total time, returning all rows in forward table order.
@@ -3542,7 +3547,7 @@
 
 ;; Every library suite section row in `all` execution order.
 (def- section-table () (!io !fs !exec !dyn)
-  (append-chunks-down 10 nil))
+  (append-chunks-down (section-chunk-count) nil))
 
 ;; Prepends row r under each selector name in names inside idx.
 (def- index-row-names (names r idx)
@@ -3635,7 +3640,7 @@
          (idx (if (equal section "all") (map) (index-section-rows rows))))
     (run-section-with repo-dir alien tmp-dir section rows idx t0)))
 
-;; Section rows, part 1 of 10, in `all` execution order (see section-table).
+;; Section rows, part 1 of 12, in `all` execution order (see section-table).
 (def- section-rows-1 () (!io !fs !exec !dyn)
   (list
     ;; Cross-checks independent conformance transcripts and runs the malformed-input campaign under both heaps.
@@ -3786,7 +3791,7 @@
       (rat run-peak-live-cases "regex_mem" "tests/stdlib/text/regex_mem_test.aln" strict
         ("regex-replace-bytes" "regex-replace-groups" "regex-escape-meta") "REGEX_MEM_OK" (mem 100663296 1073741824 0) (o1 o2))))))
 
-;; Section rows, part 2 of 10, in `all` execution order (see section-table).
+;; Section rows, part 2 of 12, in `all` execution order (see section-table).
 (def- section-rows-2 () (!io !fs !exec !dyn)
   (list
     ;; Section deflate: zero-caps compile check of deflate, its pure suite in every mode and on AArch64, ratios on
@@ -3926,7 +3931,7 @@
       (ra run-modes "webauth_jwks --strict-types --caps none" "tests/crypto/webauth_jwks_test.aln" strict "WEBAUTH_JWKS_ALL_PASSED" all)
       (rat run-crypto-suite-a64 "webauth_jwks" "tests/crypto/webauth_jwks_test.aln" "WEBAUTH_JWKS_ALL_PASSED")))))
 
-;; Section rows, part 3 of 10, in `all` execution order (see section-table).
+;; Section rows, part 3 of 12, in `all` execution order (see section-table).
 (def- section-rows-3 () (!io !fs !exec !dyn)
   (list
     ;; Section toml: zero-caps compile check of toml, pure TOML v1.0.0 suite in every mode and on AArch64,
@@ -4073,7 +4078,7 @@
       (ra run-modes-call "xml hard allocation ceilings" "tests/stdlib/formats/markup/xml_test.aln" strict "main-caps" nil "XML_CAPS_OK" (o2))
       (ra run-modes "xml 100k elements in <100 ms" "tests/stdlib/formats/markup/xml_scale_test.aln" ("--strict-types" "--caps" "io") "XML_SCALE_OK" (o2))))))
 
-;; Section rows, part 4 of 10, in `all` execution order (see section-table).
+;; Section rows, part 4 of 12, in `all` execution order (see section-table).
 (def- section-rows-4 () (!io !fs !exec !dyn)
   (list
     ;; Section cidr: strict address and route conformance plus mixed-family native LPM throughput.
@@ -4224,7 +4229,7 @@
       (ra run-modes "sketch >= 5M adds/s and < 1 ms size rejections" "tests/stdlib/data/sketch_scale_test.aln" ("--strict-types" "--caps" "io")
         "SKETCH_SCALE_OK" (o2))))))
 
-;; Section rows, part 5 of 10, in `all` execution order (see section-table).
+;; Section rows, part 5 of 12, in `all` execution order (see section-table).
 (def- section-rows-5 () (!io !fs !exec !dyn)
   (list
     ;; Section mime: strict zero-capability conformance on both backends and native throughput and bomb gates.
@@ -4326,7 +4331,7 @@
         "PARQUET_WASM_ZSTD_OK")
       (ra run-parquet-oracle)))))
 
-;; Section rows, part 6 of 10, in `all` execution order (see section-table).
+;; Section rows, part 6 of 12, in `all` execution order (see section-table).
 (def- section-rows-6 () (!io !fs !exec !dyn)
   (list
     ;; Sections dw_hot/dw_suite/dw_core/dw_regress/dw_lake/dw_gpu/dw_codec (all selectable together via umbrella alias "dw"):
@@ -4429,9 +4434,9 @@
       (rat run-pure-a64 "image" "tests/stdlib/media/image_test.aln")
       (ra run-modes "image_scale resize, normalize, and PNM scale gate" "tests/stdlib/media/image_scale_test.aln"
         ("--strict-types" "--caps" "io,fs" "--args" "(\"image\")") "IMAGE_SCALE_OK" (o2))))
-    ;; Section sqlite: zero-caps strict compile, the fixture suite in every mode and on AArch64, the bit-exact C SQLite
-    ;; oracle, the fuzz, bomb and head-to-head scale gates, and sqlite_checked.
+    ;; SQLite: strict compile, B-tree hot loops, fixtures, C oracle, fuzz, bomb and scale gates, and sqlite_checked.
     (sec "sqlite" '((rat run-pdf-compiles ("store.sqlite"))
+      (ra run-opt-fallback-dual "store.sqlite_btree (11 @opt-hot)" "lib/store/sqlite_btree.aln")
       (rat run-sqlite-modes "sqlite --strict-types --caps none" "tests/stdlib/data/sqlite_test.aln" ("--caps" "none") "main" "ALL_TESTS_PASSED" all)
       (rat run-sqlite-a64) (rat run-sqlite-oracle)
       (rat run-sqlite-modes "sqlite fuzz, bomb and C SQLite head-to-head gates" "tests/stdlib/data/sqlite_scale_test.aln" nil "main" "SQLITE_SCALE_OK"
@@ -4500,7 +4505,7 @@
       ("--target" "aarch64-linux" "--opt-notes" "--opt-notes-fn"
        "ann.ann/sq-tile-f32!,ann.ann/mask-le-128,ann.ann/add-col-sq-f32!,ann.ann/init-axpy4-f32!,ann.ann/axpy4-f32!,ann.ann_hnsw/compute-all-norms,ann.ann_hnsw/assign-levels,ann.ann_hnsw/validate-query-batch,ann.ann_hnsw/hb-node,ann.ann_pq/best-ball-6,ann.ann_pq/eval-cw-seq!,ann.ann_pq/eval-cw-leaf!,ann.ann_pq/fill-lut-zmm!,ann.ann_pq/fill-query-balls!,ann.ann_pq/finish-balls!,ann.ann_pq/ff-update-mind!,ann.ann_pq/fill-raw-norms!")))))
 
-;; Section rows, part 7 of 10, in `all` execution order (see section-table).
+;; Section rows, part 7 of 12, in `all` execution order (see section-table).
 (def- section-rows-7 () (!io !fs !exec !dyn)
   (list
     ;; Section fft: zero-caps strict compile of num.fft, pure suite in every mode and on AArch64, plus NumPy oracle.
@@ -4634,11 +4639,13 @@
         (alien "--strict-types" "--check-only" "--lib-dir" "lib" "--file" "tools/scripts/check_stack_depth.aln") nil nil)
       (ra run-modes-call "stack_depth verifier suite" "tests/tooling/check_stack_depth_test.aln" nil "xa-cli-main" nil "STACK_DEPTH_TESTS_PASSED" all)))))
 
-;; Section rows, part 8 of 10, in `all` execution order (see section-table).
+;; Section rows, part 8 of 12, in `all` execution order (see section-table).
 (def- section-rows-8 () (!io !fs !exec !dyn)
   (list
     ;; Runs the pure tokenizer suite, no-capability compile checks, and optional live reference.
     (sec "bpe" '((rat run-pdf-compiles ("bpe"))
+      (ra run-opt-fallback-dual "bpe_merge (12 @opt-hot)" "lib/bpe_merge.aln")
+      (ra run-opt-fallback-dual "bpe (9 @opt-hot)" "lib/bpe.aln")
       (ra run-modes "bpe --strict-types --caps none" "tests/stdlib/text/bpe_test.aln" strict "ALL_TESTS_PASSED" all)
       (rat run-pure-a64 "bpe" "tests/stdlib/text/bpe_test.aln")
       (ra run-modes "bpe shared-prefix and WordPiece scale" "tests/stdlib/text/bpe_scale_test.aln" ("--strict-types" "--caps" "io") "BPE_SCALE_OK" (o2))
@@ -4724,7 +4731,11 @@
       (rat run-a64-file nil "[SKIP] xlsx_hostile aarch64 -O2: qemu-aarch64 not found" "xlsx_hostile_a64" "xlsx_hostile build aarch64 -O2"
         ("-O2" "--target" "aarch64-linux" "--strict-types" "--caps" "io,fs-ro,try") "tests/stdlib/formats/xlsx_hostile_test.aln"
         "xlsx_hostile aarch64 -O2 (qemu-aarch64)" "main-quick" "ALL_TESTS_PASSED")
-      (rat run-xlsx-oracle)))
+      (rat run-xlsx-oracle)))))
+
+;; Section rows, part 9 of 12, in `all` execution order (see section-table).
+(def- section-rows-8b () (!io !fs !exec !dyn)
+  (list
     ;; Section raster: zero-caps strict compiles of all 8 modules, deterministic conformance suite (all modes + AArch64),
     ;; real bench SVG + TrueType PNG round-trip, crafted hostile + 50,000-mutant fuzz gates (-O2 & GC64K), and ttf_checked.
     (sec "raster" '((rat run-pdf-compiles ("raster_math" "raster_path" "raster_stroke" "raster_scan" "raster" "ttf" "svg_parse" "svg"))
@@ -4758,6 +4769,9 @@
     ;; Verifies the exact byte oracles and the zero-raise FM snapshot mutation sweep.
     (sec "automata" '((rat run-pdf-compiles
                         ("text.automata_limits" "text.automata_trie" "text.suffix_array" "text.fm_index" "text.aho_corasick" "text.fst"))
+      (ra run-opt-fallback-dual "text.suffix_array (20 @opt-hot)" "lib/text/suffix_array.aln")
+      (ra run-opt-fallback-dual "text.aho_corasick (10 @opt-hot)" "lib/text/aho_corasick.aln")
+      (ra run-opt-fallback-dual "text.fm_index (11 @opt-hot)" "lib/text/fm_index.aln")
       (ra run-modes "automata exact oracles" "tests/stdlib/text/automata_test.aln" strict "SA=609 FM=2560 AC=1024 FST=500x5000x3 ALL_TESTS_PASSED" all)
       (rat run-pure-a64 "automata" "tests/stdlib/text/automata_test.aln")
       (ra run-modes "automata edge and wire mutations" "tests/stdlib/text/automata_edge_test.aln" strict
@@ -4792,7 +4806,7 @@
         ("--strict-types" "--caps" "io,fs-ro,try") "ALL_TESTS_PASSED" all)
       (rat run-raft-hostile-a64) (rt run-raft-c-sanitizer)))))
 
-;; Section rows, part 9 of 10, in `all` execution order (see section-table).
+;; Section rows, part 10 of 12, in `all` execution order (see section-table).
 (def- section-rows-9 () (!io !fs !exec !dyn)
   (list
     ;; Runs zero-caps strict compiles of {bech32,argon2,noise,age}, standards vectors with SHA-256 parity across all modes + AArch64, and hostile bombs + mutation fuzzing.
@@ -4874,7 +4888,11 @@
       (r run-marker-check "macho_checked -O2 --fail-on-opt-fallback"
         (alien "-O2" "--check-only" "--strict-types" "--caps" "none" "--fail-on-opt-fallback" "--lib-dir" "lib" "--file"
           "tests/stdlib/checked/macho_checked_test.aln") nil nil)
-      (rat run-pure-a64 "macho_checked" "tests/stdlib/checked/macho_checked_test.aln") (rat run-pure-wasm32-compact "macho_checked" "tests/stdlib/checked/macho_checked_test.aln")))
+      (rat run-pure-a64 "macho_checked" "tests/stdlib/checked/macho_checked_test.aln") (rat run-pure-wasm32-compact "macho_checked" "tests/stdlib/checked/macho_checked_test.aln")))))
+
+;; Section rows, part 11 of 12, in `all` execution order (see section-table).
+(def- section-rows-9b () (!io !fs !exec !dyn)
+  (list
     ;; Section ogg_checked: checked RFC 3533 Ogg anti-CVE codec conformance on x86-64, AArch64, and Wasm32 compact.
     (sec "ogg_checked" '((ra run-modes "ogg_checked --strict-types --caps none" "tests/stdlib/checked/ogg_checked_test.aln" strict "OGG_CHECKED_OK ALL_TESTS_PASSED" all)
       (r run-marker-check "ogg_checked -O2 --fail-on-opt-fallback"
@@ -4909,6 +4927,7 @@
     ;; and crafted hostile + 80,000-mutant grammar/input fuzz suite across all modes and AArch64.
     (sec "peg" '((rat run-pdf-compiles ("text.peg_syntax" "text.peg_opt" "text.peg_fast" "text.peg_vm" "text.peg"))
       (ra run-opt-fallback-dual "peg_fast" "lib/text/peg_fast.aln")
+      (ra run-opt-fallback-dual "text.peg_vm (7 @opt-hot)" "lib/text/peg_vm.aln")
       (ra run-modes "peg --strict-types --caps none" "tests/stdlib/text/peg_test.aln" strict "ALL_TESTS_PASSED digest=1573908768876304" all)
       (rat run-pure-a64 "peg" "tests/stdlib/text/peg_test.aln")
       (ra run-modes "peg_opt_regress --strict-types --caps none" "tests/stdlib/text/peg_opt_regress_test.aln" strict
@@ -4954,7 +4973,7 @@
         ("--strict-types" "--caps" "io") "SCICOMP_FUZZ_OK" 268435456 (o2 o2gc))
       (rat run-scicomp-parity) (ra run-scicomp-oracle)))))
 
-;; Section rows, part 10 of 10, in `all` execution order (see section-table).
+;; Section rows, part 12 of 12, in `all` execution order (see section-table).
 (def- section-rows-10 () (!io !fs !exec !dyn)
   (list
     ;; Section vision: zero-caps strict compiles of all 5 modules, deterministic conformance & seq==par parity across
@@ -5579,20 +5598,20 @@
        (print "All library tests PASSED!")
        0))))
 
-;; Parses a strict --inner-chunk id (1..10) from a 1 or 2 character string; nil otherwise (never raises on oversized input).
+;; Parses a strict --inner-chunk id (1..section-chunk-count) from a 1 or 2 character string; nil otherwise (never raises on oversized input).
 (def- parse-chunk-id (s)
   (if (and (stringp s) (fx>= (len s) 1) (fx<= (len s) 2))
     (let ((v (s/parse-uint s)))
-      (if (and (not (null v)) (fx>= v 1) (fx<= v 10)) v nil))
+      (if (and (not (null v)) (fx>= v 1) (fx<= v (section-chunk-count))) v nil))
     nil))
 
-;; Runs a parent-spawned `--inner-chunk <1..10> <section> ...` worker; any missing, malformed, out-of-range or
+;; Runs a parent-spawned `--inner-chunk <1..N> <section> ...` worker; any missing, malformed, out-of-range or
 ;; oversized chunk id or a missing section is a usage error (exit 2), never a fallback to the whole table.
 (def- run-inner-chunk ((args (list str))) (!io !fs !exec !dyn)
   (let ((cid (if (and (pairp args) (pairp (cdr args))) (parse-chunk-id (car args)) nil)))
     (if (null cid)
       (progn
-        (print-err "usage: tests/run_pkg_test.aln --inner-chunk <1..10> <section> ...")
+        (print-err (cat "usage: tests/run_pkg_test.aln --inner-chunk <1.." (str (section-chunk-count)) "> <section> ..."))
         2)
       (run-inner (cdr args) cid))))
 
@@ -5621,7 +5640,7 @@
               (secs-raw (if (pairp secs0) secs0 (list "all"))))
          (if (not (equal err ""))
            (progn (print-err (cat "Error: " err)) 2)
-           (let* ((indexed (index-chunks-down 10 (map) (map)))
+           (let* ((indexed (index-chunks-down (section-chunk-count) (map) (map)))
                   (idx (car indexed))
                   (cmap (cdr indexed))
                   (valid-raw (valid-sections-in-idx-p secs-raw idx t))
@@ -5641,7 +5660,7 @@
                 (run-counted (if (fx> (len secs) 1) (expand-sections-loop secs (map) nil) secs) fast cmap))))))))))
 
 ;; Runs the requested library suite section(s) and prints the summary; returns 0 when nothing failed, 1 on a failure and 2
-;; on a usage error. When cid > 0, only chunk cid (9..18 rows) is constructed for O(1) worker setup.
+;; on a usage error. When cid > 0, only the requested chunk is constructed for O(1) worker setup.
 (def- run-inner ((args (list str)) (cid i64)) (!io !fs !exec !dyn)
   (let* ((sections (if (pairp args) args (list "all")))
          (rows (if (fx> cid 0) (section-rows-chunk cid) (section-table)))

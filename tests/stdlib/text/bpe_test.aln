@@ -1,5 +1,6 @@
 ;;; Pure BPE and WordPiece regressions. Run at -O1/-O2, GC64K and on AArch64.
 (import bpe :as b)
+(import bpe_merge :as bm)
 (import bpe_hf_guard :as bhg)
 (import bpe_model :as m)
 (import bpe_pretok :as pre)
@@ -353,6 +354,25 @@
            (check (err-eq? (b/bpe-decode-bytes m (i32-vec-from-list (list 65 -1)))
                            "bpe: token ID is out of range") "odd negative ID")))))
 
+;; Verifies encode-piece handles pieces at and above 2^21 bytes (with off=0 and off>0) without silent truncation.
+(def- oversized-piece-tests ((raw b/BpeModel)) -> bool
+  (let* ((z64 "zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz")
+         (z2m (th/rep-into z64 32768 (strbuf-new 2097152)))
+         (big (cat "aaabz" z2m "zzzzzz"))
+         (p0 (ok (bm/encode-piece raw big 0 2097152)))
+         (p1 (ok (bm/encode-piece raw big 0 2097157)))
+         (p2 (ok (bm/encode-piece raw big 5 2097157)))
+         (p3 (ok (bm/encode-piece raw big 5 2097162))))
+    (and (check (fx= (len p0) (fx* 4 2097150)) "n=2097152 off=0 exact length (aaab -> 257,98)")
+         (check (and (fx= (bytes-u32-at p0 0) 257) (fx= (bytes-u32-at p0 4) 98)
+                     (fx= (bytes-u32-at p0 (fx- (len p0) 4)) 122)) "n=2097152 off=0 tokens")
+         (check (fx= (len p1) (fx* 4 2097155)) "n=2097157 off=0 exact length")
+         (check (fx= (len p2) (fx* 4 2097152)) "n=2097152 off=5 exact length (all z)")
+         (check (and (fx= (bytes-u32-at p2 0) 122) (fx= (bytes-u32-at p2 (fx- (len p2) 4)) 122)) "n=2097152 off=5 tokens")
+         (check (fx= (len p3) (fx* 4 2097157)) "n=2097157 off=5 exact length (all z)")
+         (check (equal (sub big 0 2097152) (ok (b/bpe-decode-bytes raw (bm/packed-to-ids p0)))) "n=2097152 round-trip")
+         (check (equal (sub big 5 2097162) (ok (b/bpe-decode-bytes raw (bm/packed-to-ids p3)))) "n=2097157 off=5 round-trip"))))
+
 ;; Runs all cases under the same no-capabilities compile and execution path.
 (def main () -> str
   (let* ((data (ranks 0 (strbuf-new 2048))) (l (b/bpe-default-limits))
@@ -360,4 +380,5 @@
          (o (ok (b/bpe-load-tiktoken data (pre/O200k) l))) (raw (ok (b/bpe-load-tiktoken data (pre/Raw) l))))
     (if (and (split-tests) (roundtrips (vec gpt cl o) 0) (codec-tests raw cl) (long-test raw)
              (files data l) (training l) (wordpiece) (review-allowlist) (review-hf) (review-blank) (review-range) (review-nbsp)
-             (special-automaton) (review-rule-bounds) (wasm-o1-stack) (decode-edge-tests)) "ALL_TESTS_PASSED" (error "failed BPE tests"))))
+             (special-automaton) (review-rule-bounds) (wasm-o1-stack) (decode-edge-tests) (oversized-piece-tests raw))
+      "ALL_TESTS_PASSED" (error "failed BPE tests"))))
