@@ -568,7 +568,7 @@ All `ffi-*` builtins require `!ffi` except the pure null-pointer helpers:
 - **`(ffi-atomic-fence!)`:**
   - **Signature:** `-> nil`
   - **Cap:** `!ffi`
-  - **Behavior:** Full sequentially consistent memory barrier (`mfence` on x86-64, `dmb ish` on AArch64, no-op on single-threaded Wasm32). Returns `nil`.
+  - **Behavior:** Full sequentially consistent memory barrier (locked `xchg` fence on x86-64, `dmb ish` on AArch64, no-op on single-threaded Wasm32). Returns `nil`.
 - **`(ffi-read-f64 ptr off)`:**
   - **Signature:** `int int -> f64`
   - **Cap:** `!ffi`

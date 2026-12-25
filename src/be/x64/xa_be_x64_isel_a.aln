@@ -1092,8 +1092,8 @@
   (let ((tmp2 (xa-be-x64-fr-tmp2 fr)))
     (->> st (xa-be-x64-emit (list 4 11 0)) (xa-be-x64-emit (list 3 5 tmp2 11)) (xa-be-x64-emit (list 73 5 tmp2 11)))))
 
-;; Lower `l.fence`: emit hardware I/O fences via opcode 186 (0=lfence, 1=sfence, 2=mfence) for io-acq/io-rel/io-seq,
-;; `mfence` (186 2) for C11 seq-cst (`sc`), and 0-byte compiler barrier for TSO-satisfied `acq`/`rel`/`acqrel`.
+;; Lower `l.fence`: opcode 186 (0=lfence, 1=sfence, 2=mfence) for hardware I/O io-acq/io-rel/io-seq, a locked stack `xchg`
+;; for C11 `sc` (full write-back-memory fence, much faster than `mfence`), 0 bytes for TSO-satisfied `acq`/`rel`/`acqrel`.
 (def xa-be-x64-emit-fence (ins args fr st)
   (let ((io-ord (xa-air-v-io-fence-ord args (xa-air-inst-attrs ins))))
     (cond
@@ -1103,7 +1103,7 @@
       (t
        (let ((ord (let ((h (xa-air-v-get-attr (xa-air-inst-attrs ins) "ord")))
                     (if (null h) "sc" (str (cdr h))))))
-         (if (equal ord "sc") (xa-be-x64-emit (list 186 2) st) st))))))
+         (if (equal ord "sc") (xa-be-x64-emit-sc-fence fr st) st))))))
 
 ;; Emit a typed store (f64/f32/b1/i8/i16/i32/i64/val) to [base+disp], using xchg or a
 ;; trailing SC fence when sequential consistency is required.

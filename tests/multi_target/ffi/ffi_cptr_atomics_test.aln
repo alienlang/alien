@@ -9,7 +9,7 @@
 ;;;   2. Compile-time `--caps none` and missing-`!ffi` rejection, `alien-eval` fail-closed FFI
 ;;;      diagnostic, standalone `alien-ir-verify --file` across x86-64, `--arch aarch64` (LL/SC),
 ;;;      and `--target aarch64-apple-darwin` (LSE) on all 9 ops + SPSC/MPSC loops, plus
-;;;      user-function-scoped disassembly audits (x86-64 `lock cmpxchg`/`lock xadd`/`mfence`,
+;;;      user-function-scoped disassembly audits (x86-64 `lock cmpxchg`/`lock xadd`/`lock xchg`,
 ;;;      AArch64 `ldar`/`stlr`/`casal`/`ldaddal`/`ldaxr`/`stlxr`/`clrex`/`dmb ish`).
 ;;;   3. Live x86-64 C11 + pthread execution (`-O1`, `-O2`, `-Os`, `-O2 --gc-size 65536`):
 ;;;      full 32-bit unsigned high-bit/wraparound + 64-bit signed BigInt (`INT64_MIN`/`INT64_MAX`),
@@ -1014,8 +1014,8 @@
       (fa-check "x86-64 -O2 al_xadd_u32/al_xadd_i64 user bodies emit lock xadd"
         (and (fa-x64-has-lock-op (fn-of "al_xadd_u32") "xadd")
              (fa-x64-has-lock-op (fn-of "al_xadd_i64") "xadd")))
-      (fa-check "x86-64 -O2 al_fence user body emits mfence"
-        (s/contains (fn-of "al_fence") "mfence")))))
+      (fa-check "x86-64 -O2 al_fence user body emits lock xchg fence, not mfence"
+        (and (fa-x64-has-lock-op (fn-of "al_fence") "xchg") (not (s/contains (fn-of "al_fence") "mfence")))))))
 
 ;; Phase 2: x86-64 native `--lib --caps ffi` compile (`--verify-ir`), user-body disasm audit, and live C11 + pthread suite.
 (def- fa-test-x64 ((alien str) (gcc (? str)) (od (? str)) (src str) (wd str) (opt (list str)) (tag str)) -> bool (!io !fs !exec)

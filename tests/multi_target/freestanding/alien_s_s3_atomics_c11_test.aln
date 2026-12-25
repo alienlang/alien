@@ -371,7 +371,8 @@
           (a7-chk "x64 u16 xchg emits native lock xchg WORD" (s/contains (a7-fn-dis d "xchg_u16_rlx") "lock xchg WORD PTR"))
           (a7-chk "x64 atomic-fence :acquire/:release/:acq-rel emit no mfence"
             (and (not (s/contains (a7-fn-dis d "fn_acq") "mfence")) (not (s/contains (a7-fn-dis d "fn_rel") "mfence")) (not (s/contains (a7-fn-dis d "fn_ar") "mfence"))))
-          (a7-chk "x64 atomic-fence :seq-cst emits mfence" (s/contains (a7-fn-dis d "fn_sc") "mfence")))
+          (a7-chk "x64 atomic-fence :seq-cst emits lock xchg, not mfence"
+            (and (s/contains (a7-fn-dis d "fn_sc") "lock xchg") (not (s/contains (a7-fn-dis d "fn_sc") "mfence")))))
         t)
       (a7-run-x64-opts alien cc objdump wd src csrc (cdr opts)))))
 
