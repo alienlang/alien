@@ -253,37 +253,57 @@
     (let ((sy (c/border-idx yy h border)))
       (if (fx< sy 0) zoff (fx* (fxmod sy slots) cw))))
 
-  ;; 8-wide ZMM single-pass 19-tap (r=9, sigma=3.0) symmetric horizontal convolution (dst param 0 PWF).
-  (def- hconv-sym10 ((dst !f64-vec) (src &f64-vec) (doff i64) (x i64) (cw i64) (r i64)
-                     (k0 f64) (k1 f64) (k2 f64) (k3 f64) (k4 f64)
-                     (k5 f64) (k6 f64) (k7 f64) (k8 f64) (k9 f64)) -> !f64-vec
+  ;; Shared 19-tap (r=9) and 11-tap (r=5) ZMM horizontal convolution tap bodies (macro keeps both fixed-offset and general loops DRY).
+  (defmacro hconv-sym10-sum (src c1 k0 k1 k2 k3 k4 k5 k6 k7 k8 k9)
+    `(let* ((c1# ,c1)
+            (a0# (f64* ,k0 (f64-vec-ref ,src c1#)))
+            (b0# (f64* ,k1 (f64+ (f64-vec-ref ,src (fx- c1# 1)) (f64-vec-ref ,src (fx+ c1# 1)))))
+            (a1# (f64+ a0# (f64* ,k2 (f64+ (f64-vec-ref ,src (fx- c1# 2)) (f64-vec-ref ,src (fx+ c1# 2))))))
+            (b1# (f64+ b0# (f64* ,k3 (f64+ (f64-vec-ref ,src (fx- c1# 3)) (f64-vec-ref ,src (fx+ c1# 3))))))
+            (a2# (f64+ a1# (f64* ,k4 (f64+ (f64-vec-ref ,src (fx- c1# 4)) (f64-vec-ref ,src (fx+ c1# 4))))))
+            (b2# (f64+ b1# (f64* ,k5 (f64+ (f64-vec-ref ,src (fx- c1# 5)) (f64-vec-ref ,src (fx+ c1# 5))))))
+            (a3# (f64+ a2# (f64* ,k6 (f64+ (f64-vec-ref ,src (fx- c1# 6)) (f64-vec-ref ,src (fx+ c1# 6))))))
+            (b3# (f64+ b2# (f64* ,k7 (f64+ (f64-vec-ref ,src (fx- c1# 7)) (f64-vec-ref ,src (fx+ c1# 7))))))
+            (a4# (f64+ a3# (f64* ,k8 (f64+ (f64-vec-ref ,src (fx- c1# 8)) (f64-vec-ref ,src (fx+ c1# 8))))))
+            (b4# (f64+ b3# (f64* ,k9 (f64+ (f64-vec-ref ,src (fx- c1# 9)) (f64-vec-ref ,src (fx+ c1# 9)))))))
+       (f64+ a4# b4#)))
+  (defmacro hconv-sym6-sum (src c1 k0 k1 k2 k3 k4 k5)
+    `(let* ((c1# ,c1)
+            (a0# (f64* ,k0 (f64-vec-ref ,src c1#)))
+            (b0# (f64* ,k1 (f64+ (f64-vec-ref ,src (fx- c1# 1)) (f64-vec-ref ,src (fx+ c1# 1)))))
+            (a1# (f64+ a0# (f64* ,k2 (f64+ (f64-vec-ref ,src (fx- c1# 2)) (f64-vec-ref ,src (fx+ c1# 2))))))
+            (b1# (f64+ b0# (f64* ,k3 (f64+ (f64-vec-ref ,src (fx- c1# 3)) (f64-vec-ref ,src (fx+ c1# 3))))))
+            (a2# (f64+ a1# (f64* ,k4 (f64+ (f64-vec-ref ,src (fx- c1# 4)) (f64-vec-ref ,src (fx+ c1# 4))))))
+            (b2# (f64+ b1# (f64* ,k5 (f64+ (f64-vec-ref ,src (fx- c1# 5)) (f64-vec-ref ,src (fx+ c1# 5)))))))
+       (f64+ a2# b2#)))
+  ;; Fixed center-offset 9 and 5 fast-path loops + 5-GPR wrappers (zero kernel arg spilling across caller loops!).
+  (def- hconv-sym10-z ((dst !f64-vec) (src &f64-vec) (doff i64) (x i64) (cw i64)
+                       (k0 f64) (k1 f64) (k2 f64) (k3 f64) (k4 f64) (k5 f64) (k6 f64) (k7 f64) (k8 f64) (k9 f64)) -> !f64-vec
     (if (fx>= x cw) dst
-      (let* ((c1 (fx+ x r))
-             (a0 (f64* k0 (f64-vec-ref src c1)))
-             (b0 (f64* k1 (f64+ (f64-vec-ref src (fx- c1 1)) (f64-vec-ref src (fx+ c1 1)))))
-             (a1 (f64+ a0 (f64* k2 (f64+ (f64-vec-ref src (fx- c1 2)) (f64-vec-ref src (fx+ c1 2))))))
-             (b1 (f64+ b0 (f64* k3 (f64+ (f64-vec-ref src (fx- c1 3)) (f64-vec-ref src (fx+ c1 3))))))
-             (a2 (f64+ a1 (f64* k4 (f64+ (f64-vec-ref src (fx- c1 4)) (f64-vec-ref src (fx+ c1 4))))))
-             (b2 (f64+ b1 (f64* k5 (f64+ (f64-vec-ref src (fx- c1 5)) (f64-vec-ref src (fx+ c1 5))))))
-             (a3 (f64+ a2 (f64* k6 (f64+ (f64-vec-ref src (fx- c1 6)) (f64-vec-ref src (fx+ c1 6))))))
-             (b3 (f64+ b2 (f64* k7 (f64+ (f64-vec-ref src (fx- c1 7)) (f64-vec-ref src (fx+ c1 7))))))
-             (a4 (f64+ a3 (f64* k8 (f64+ (f64-vec-ref src (fx- c1 8)) (f64-vec-ref src (fx+ c1 8))))))
-             (b4 (f64+ b3 (f64* k9 (f64+ (f64-vec-ref src (fx- c1 9)) (f64-vec-ref src (fx+ c1 9)))))))
-        (hconv-sym10 (f64-vec-set dst (fx+ doff x) (f64+ a4 b4)) src doff (fx+ x 1) cw r k0 k1 k2 k3 k4 k5 k6 k7 k8 k9))))
-
-  ;; 8-wide ZMM single-pass 11-tap (r=5, Canny sigma=1.4 & Harris sigma=1.5) symmetric horizontal convolution (dst param 0 PWF).
-  ;; Parameter cr = soff + r lets callers read directly from packed multi-row buffers at nonzero soff with zero extra add.
+      (hconv-sym10-z (f64-vec-set dst (fx+ doff x) (hconv-sym10-sum src (fx+ x 9) k0 k1 k2 k3 k4 k5 k6 k7 k8 k9))
+        src doff (fx+ x 1) cw k0 k1 k2 k3 k4 k5 k6 k7 k8 k9)))
+  (def- hconv-sym10-zk ((dst !f64-vec) (src &f64-vec) (doff i64) (cw i64) (kh f64-vec)) -> !f64-vec
+    (hconv-sym10-z dst src doff 0 cw (f64-vec-ref kh 0) (f64-vec-ref kh 1) (f64-vec-ref kh 2) (f64-vec-ref kh 3) (f64-vec-ref kh 4)
+      (f64-vec-ref kh 5) (f64-vec-ref kh 6) (f64-vec-ref kh 7) (f64-vec-ref kh 8) (f64-vec-ref kh 9)))
+  (def- hconv-sym6-z ((dst !f64-vec) (src &f64-vec) (doff i64) (x i64) (cw i64)
+                      (k0 f64) (k1 f64) (k2 f64) (k3 f64) (k4 f64) (k5 f64)) -> !f64-vec
+    (if (fx>= x cw) dst
+      (hconv-sym6-z (f64-vec-set dst (fx+ doff x) (hconv-sym6-sum src (fx+ x 5) k0 k1 k2 k3 k4 k5))
+        src doff (fx+ x 1) cw k0 k1 k2 k3 k4 k5)))
+  (def- hconv-sym6-zk ((dst !f64-vec) (src &f64-vec) (doff i64) (cw i64) (kh f64-vec)) -> !f64-vec
+    (hconv-sym6-z dst src doff 0 cw (f64-vec-ref kh 0) (f64-vec-ref kh 1) (f64-vec-ref kh 2)
+      (f64-vec-ref kh 3) (f64-vec-ref kh 4) (f64-vec-ref kh 5)))
+  ;; General-offset 8-wide ZMM single-pass 19-tap (r=9) and 11-tap (r=5) horizontal convolutions (dst param 0 PWF).
+  (def- hconv-sym10 ((dst !f64-vec) (src &f64-vec) (doff i64) (x i64) (cw i64) (r i64)
+                     (k0 f64) (k1 f64) (k2 f64) (k3 f64) (k4 f64) (k5 f64) (k6 f64) (k7 f64) (k8 f64) (k9 f64)) -> !f64-vec
+    (if (fx>= x cw) dst
+      (hconv-sym10 (f64-vec-set dst (fx+ doff x) (hconv-sym10-sum src (fx+ x r) k0 k1 k2 k3 k4 k5 k6 k7 k8 k9))
+        src doff (fx+ x 1) cw r k0 k1 k2 k3 k4 k5 k6 k7 k8 k9)))
   (def- hconv-sym6 ((dst !f64-vec) (src &f64-vec) (doff i64) (x i64) (cw i64) (cr i64)
                     (k0 f64) (k1 f64) (k2 f64) (k3 f64) (k4 f64) (k5 f64)) -> !f64-vec
     (if (fx>= x cw) dst
-      (let* ((c1 (fx+ x cr))
-             (a0 (f64* k0 (f64-vec-ref src c1)))
-             (b0 (f64* k1 (f64+ (f64-vec-ref src (fx- c1 1)) (f64-vec-ref src (fx+ c1 1)))))
-             (a1 (f64+ a0 (f64* k2 (f64+ (f64-vec-ref src (fx- c1 2)) (f64-vec-ref src (fx+ c1 2))))))
-             (b1 (f64+ b0 (f64* k3 (f64+ (f64-vec-ref src (fx- c1 3)) (f64-vec-ref src (fx+ c1 3))))))
-             (a2 (f64+ a1 (f64* k4 (f64+ (f64-vec-ref src (fx- c1 4)) (f64-vec-ref src (fx+ c1 4))))))
-             (b2 (f64+ b1 (f64* k5 (f64+ (f64-vec-ref src (fx- c1 5)) (f64-vec-ref src (fx+ c1 5)))))))
-        (hconv-sym6 (f64-vec-set dst (fx+ doff x) (f64+ a2 b2)) src doff (fx+ x 1) cw cr k0 k1 k2 k3 k4 k5))))
+      (hconv-sym6 (f64-vec-set dst (fx+ doff x) (hconv-sym6-sum src (fx+ x cr) k0 k1 k2 k3 k4 k5))
+        src doff (fx+ x 1) cw cr k0 k1 k2 k3 k4 k5)))
 
   ;; 8-wide ZMM center-tap horizontal seed dst[doff+x] = k0 * src[x+cr] (dst param 0 PWF).
   (def- hconv-sym-init1 ((dst !f64-vec) (src &f64-vec) (doff i64) (x i64) (cw i64) (cr i64) (k0 f64)) -> !f64-vec
@@ -1047,6 +1067,7 @@
          (t 3))))
 
   ;; 8-wide ZMM squared Sobel magnitude over interior columns [x, w1) reading 3 contiguous rows of bbuf (mbuf param 0 PWF).
+  ;; Keeps xm/xp short-lived so r0/r1/r2/mo stay 100% in GPRs with ZERO stack spills inside the ZMM loop!
   (def- canny-sobel-row ((mbuf !f64-vec) (bbuf &f64-vec) (r0 i64) (r1 i64) (r2 i64) (mo i64) (x i64) (w1 i64)) -> !f64-vec
     (if (fx>= x w1)
       mbuf
@@ -1117,7 +1138,8 @@
            (let ((hneed (if all-fit h (c/min-i64 h (fx+ (fx+ bn r) 1)))))
              (if (fx< hn hneed)
                (let* (((r1 !f64-vec) (c/pad-u8-row-f64 src (fx* hn w) w 0 w r 'clamp rbuf))
-                      ((h1 !f64-vec) (hconv-sym-row-at r1 0 hbuf (fx* (fxmod hn slots) rst) w kh r)))
+                      (hoff (fx* (fxmod hn slots) rst))
+                      ((h1 !f64-vec) (if (fx= r 5) (hconv-sym6-zk hbuf r1 hoff w kh) (hconv-sym-row-at r1 0 hbuf hoff w kh r))))
                  (canny-stream-go src w rst h y0 y yb (fx+ hn 1) bn mn all-fit slots kh r low2 high2 r1 h1 bbuf mbuf dst))
                (let (((b1 !f64-vec) (vconv-sym-row-st hbuf bbuf (fx* (fxand bn 3) rst) w rst bn h slots 0 'clamp kh r)))
                  (canny-stream-go src w rst h y0 y yb hn (fx+ bn 1) mn all-fit slots kh r low2 high2 rbuf hbuf b1 mbuf dst))))
@@ -1125,9 +1147,9 @@
                   ((m1 !f64-vec)
                    (if (or (fx<= mn 0) (fx>= mn (fx- h 1)))
                      (c/fill-f64-span mbuf mo (fx+ mo w) 0.0)
-                     (let* (((m0 !f64-vec) (f64-vec-set (f64-vec-set mbuf mo 0.0) (fx+ mo (fx- w 1)) 0.0)))
-                       (canny-sobel-row m0 bbuf (fx* (fxand (fx- mn 1) 3) rst) (fx* (fxand mn 3) rst)
-                                        (fx* (fxand (fx+ mn 1) 3) rst) mo 1 (fx- w 1))))))
+                     (let (((m0 !f64-vec) (f64-vec-set (f64-vec-set mbuf mo 0.0) (fx+ mo (fx- w 1)) 0.0)))
+                       (canny-sobel-row m0 bbuf (fx* (fxand (fx- mn 1) 3) rst)
+                                        (fx* (fxand mn 3) rst) (fx* (fxand (fx+ mn 1) 3) rst) mo 1 (fx- w 1))))))
              (canny-stream-go src w rst h y0 y yb hn bn (fx+ mn 1) all-fit slots kh r low2 high2 rbuf hbuf bbuf m1 dst)))))
       (t
        (let (((d1 !u8-vec) (canny-nms-row dst bbuf (fx* (fxand (fx- y 1) 3) rst) (fx* (fxand y 3) rst) (fx* (fxand (fx+ y 1) 3) rst)
@@ -1547,7 +1569,7 @@
     (if (fx>= i n) v
       (copy-row-f64! (f64-vec-set v (fx+ dst i) (f64-vec-ref v (fx+ src i))) src dst (fx+ i 1) n)))
 
-  ;; L1d/L2-batched r=9 ('clamp) u8 Gaussian blur at fixed stride 264 (64-row batch + clamped border-row copy reuse!).
+  ;; L1d/L2-batched r=9 ('clamp) u8 Gaussian blur at fixed stride 264 with direct hconv-sym10 (zero dispatch overhead!).
   (def- gauss-r9-s264-go ((src u8-vec) (w i64) (h i64) (x0 i64) (cw i64) (y0 i64) (y i64) (y1 i64)
                           (hy i64) (h-end i64) (hslot i64) (vs i64) (kh f64-vec)
                           (rbuf !f64-vec) (hbuf !f64-vec) (vrow !f64-vec) (dst !u8-vec)) -> !u8-vec
@@ -1558,7 +1580,7 @@
            (gauss-r9-s264-go src w h x0 cw y0 y y1 (fx+ hy 1) h-end (fx+ hslot 1) vs kh rbuf h1 vrow dst))
          (let* ((cy (c/clamp-i64 hy 0 (fx- h 1)))
                 ((r1 !f64-vec) (c/pad-u8-row-f64 src (fx* cy w) w x0 cw 9 'clamp rbuf))
-                ((h1 !f64-vec) (hconv-sym-row-at r1 0 hbuf (fx* hslot 264) cw kh 9)))
+                ((h1 !f64-vec) (hconv-sym10-zk hbuf r1 (fx* hslot 264) cw kh)))
            (gauss-r9-s264-go src w h x0 cw y0 y y1 (fx+ hy 1) h-end (fx+ hslot 1) vs kh r1 h1 vrow dst))))
       ((fx< vs (fx- hslot 18))
        (let* (((v1 !f64-vec) (c/vconv-sym10-s264-row vrow hbuf kh (fx+ 2376 (fx* vs 264)) cw))
