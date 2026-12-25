@@ -24,9 +24,16 @@
 (import str :as s)
 (import sh :as sh)
 
-;; Ordered H1 Lean 4.36.0 modules under bench/verify/tv/x86/.
-(def- h1-lean-modules () -> (list str)
-  (list "X64Syntax" "X64Decode" "X64Encode" "X64Sem" "X64Elf" "X64Mir" "X64Bridge" "X64MutantsNeg"))
+;; Ordered H1 Lean 4.36.0 modules and exact repo paths under bench/verify/tv/x86/.
+(def- h1-lean-modules () -> (list (pair str str))
+  (list (cons "X64Syntax" "bench/verify/tv/x86/X64Syntax.lean")
+        (cons "X64Decode" "bench/verify/tv/x86/X64Decode.lean")
+        (cons "X64Encode" "bench/verify/tv/x86/X64Encode.lean")
+        (cons "X64Sem" "bench/verify/tv/x86/X64Sem.lean")
+        (cons "X64Elf" "bench/verify/tv/x86/X64Elf.lean")
+        (cons "X64Mir" "bench/verify/tv/x86/X64Mir.lean")
+        (cons "X64Bridge" "bench/verify/tv/x86/X64Bridge.lean")
+        (cons "X64MutantsNeg" "bench/verify/tv/x86/X64MutantsNeg.lean")))
 
 ;; Locate Lean 4.36.0 deterministically (prefers elan v4.36.0 toolchain, falls back to PATH if 4.36.0).
 (def- find-lean-436 () -> str (!io !fs-ro !exec)
@@ -45,11 +52,12 @@
     (s/trim (at res 1))))
 
 ;; Helper loop scanning all 8 H1 modules and building the 7 library `.olean`s (`X64Syntax..X64Bridge`).
-(def- leg1-scan-loop ((lean-bin str) (olean-dir str) (mods (list str))) -> bool (!io !fs !exec !try)
+(def- leg1-scan-loop ((lean-bin str) (olean-dir str) (mods (list (pair str str)))) -> bool (!io !fs !exec !try)
   (if (null mods)
     t
-    (let* ((m (car mods))
-           (fp (cat "bench/verify/tv/x86/" m ".lean"))
+    (let* ((ent (car mods))
+           (m (car ent))
+           (fp (cdr ent))
            (sres (sh/exec-cmd (list "build/alien-run" "bench/verify/run_verify.aln" "--scan-lean-file" fp) ""))
            (src (at sres 0)))
       (cond
@@ -86,6 +94,7 @@
     "  , .movRM64 Reg64.rax { base := Reg64.rbp, disp := BitVec.ofInt 32 (-16) }\n"
     "  , .movSIBLoad64 Reg64.rax { base := Reg64.rdi, idx := Reg64.r12, sc := 3#2, disp := 0#32 }\n"
     "  , .movSIBStore64 { base := Reg64.r13, idx := Reg64.r12, sc := 2#2, disp := 16#32 } Reg64.r15\n"
+    "  , .movSIBStore16 { base := Reg64.rcx, idx := Reg64.rdi, sc := 0#2, disp := 0#32 } Reg64.r9\n"
     "  , .movRipLoad Reg64.r11 0x100#32\n"
     "  , .leaRip Reg64.rax 0x1234#32\n"
     "  , .testRI8 Reg64.rsp 0x7F#8\n"
@@ -152,12 +161,12 @@
              (_ (sh/write-atomic probe (leg2-lean-probe-src) 420))
              (lres (sh/exec-env (list (cons "LEAN_PATH" olean-dir)) (list lean-bin "--run" probe bin-f) ""))
              (lout (at lres 1)))
-        (if (or (not (fx= (at lres 0) 0)) (not (s/contains lout "OK_EDGE_CASES=45")))
+        (if (or (not (fx= (at lres 0) 0)) (not (s/contains lout "OK_EDGE_CASES=46")))
           (progn (print-err (cat "[FAIL] leg2 Lean edge matrix: " lout (at lres 2))) 0)
           (let ((objdump (find-opt-tool "objdump")))
             (if (equal objdump "")
               (progn
-                (print "[PASS] leg2: alien-ir-verify --check-encoder + 45 REX/ModR/M/SIB Lean edge cases")
+                (print "[PASS] leg2: alien-ir-verify --check-encoder + 46 REX/ModR/M/SIB Lean edge cases")
                 (print "[SKIP] leg2: optional disassembler (objdump) not installed on host")
                 2)
               (let* ((dres (sh/exec-cmd (list objdump "-D" "-b" "binary" "-m" "i386:x86-64" "-M" "intel" bin-f) ""))
@@ -168,7 +177,7 @@
                          (s/contains dout "tzcnt")
                          (s/contains dout "leave"))
                   (progn
-                    (print "[PASS] leg2: alien-ir-verify --check-encoder + 45 REX/ModR/M/SIB edge cases + GNU objdump parity (0 bad)")
+                    (print "[PASS] leg2: alien-ir-verify --check-encoder + 46 REX/ModR/M/SIB edge cases + GNU objdump parity (0 bad)")
                     (if enc-skip 2 1))
                   (progn (print-err (cat "[FAIL] leg2 objdump parity: " dout (at dres 2))) 0))))))))))
 

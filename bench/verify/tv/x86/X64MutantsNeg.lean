@@ -2089,6 +2089,24 @@ theorem scale_cfg_join_16_pos : runCfgJoinScale 16 = true := rfl
 /-- Genuine 32-block CFG join sweep verified end-to-end through `checkX64MirFn` (`O((I + E) log B)`). -/
 theorem scale_cfg_join_32_pos : runCfgJoinScale 32 = true := rfl
 
+/-- Positive + negative regressions for canonical 16-bit SIB store (`movSIBStore16`, `66 [REX] 89 /r SIB`):
+    decodes `mov r9w, [rcx+rdi*1]` (`66 44 89 0C 39`), rejects redundant `66 40 89` and non-SIB `REX.X`,
+    and rejects `[rsp+idx]` / `[rbp+idx]` SIB stack writes in `checkStubTemplate`. -/
+theorem mov_sib_store16_pos :
+    let ins := X64Inst.movSIBStore16 { base := Reg64.rcx, idx := Reg64.rdi, sc := 0#2, disp := 0#32 } Reg64.r9
+    encodeInst ins = some [0x66, 0x44, 0x89, 0x0C, 0x39] /\
+    decodeBytes [0x66, 0x44, 0x89, 0x0C, 0x39] = some (ins, 5) := And.intro rfl rfl
+
+theorem exploit_mov_sib_store16_rex_and_rsp_sib_neg :
+    let badRex40 : List UInt8 := [0x66, 0x40, 0x89, 0x0C, 0x39]
+    let badBaseDispRexX : List UInt8 := [0x66, 0x42, 0x89, 0x01]
+    let badRspSibStub : GroundedRuntimeStub :=
+      { sym := "rt_w1n_fmt_u64_long_diet", codeVA := 0x400180#64
+      , expectedBytes := [0x53, 0x66, 0x89, 0x04, 0x3C, 0x5B, 0xC3] }
+    decodeBytes badRex40 = none /\
+    decodeBytes badBaseDispRexX = none /\
+    checkStubTemplate badRspSibStub = false := And.intro rfl (And.intro rfl rfl)
+
 end Alien.Tv.X64.Mutants
 
 #print axioms Alien.Tv.X64.Mutants.xm1_pos
@@ -2321,3 +2339,5 @@ end Alien.Tv.X64.Mutants
 #print axioms Alien.Tv.X64.Mutants.scale_wide_frame_join_sweep
 #print axioms Alien.Tv.X64.Mutants.scale_cfg_join_16_pos
 #print axioms Alien.Tv.X64.Mutants.scale_cfg_join_32_pos
+#print axioms Alien.Tv.X64.Mutants.mov_sib_store16_pos
+#print axioms Alien.Tv.X64.Mutants.exploit_mov_sib_store16_rex_and_rsp_sib_neg

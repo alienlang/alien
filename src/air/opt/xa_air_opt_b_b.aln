@@ -1297,7 +1297,7 @@
 ;; After factoring a tag out of sar r, a matching shl r rounds the untagged input down by at most 2^(r-3)-1.
 ;; Record the required shift and a conservative magnitude width, never deriving it from a low-bits-only proof.
 (def xa-air-sf-rescale (ak d src (r i64) fit60)
-  (if (and (has ak 'sf-pairs) (eq (xa-air-v-op-tag src) 'var) (not (has ak (cat "m61:" (cadr src)))))
+  (if (and (has ak 'sf-pairs) (eq (xa-air-v-op-tag src) 'var) (not (has ak (cons 'm61 (cadr src)))))
     (let ((w (fx+ 1 (xa-air-ra-max2 (fx- r 3) (xa-air-sf-f60-w (get fit60 (cadr src)))))))
       (if (fx<= w 57) (put ak (cons 'sf-rescale d) (cons r w)) ak)) ak))
 
@@ -1405,7 +1405,7 @@
                         (i1 (xa-air-mk-inst (list (list tv "i64")) op (list x-op y-op) nil src nil))
                         (i2 (xa-air-mk-inst dsts "l.shl" (list (list 'var tv) (list 'imm-i k)) nil src nil))
                         (ak2a (if (equal op "l.add") (xa-air-opt-sf-track-ak tv op (list x-op y-op) ak1) ak1))
-                        (ak2 (if is-m61 (put ak2a (cat "m61:" tv) t) ak2a))
+                        (ak2 (if is-m61 (put ak2a (cons 'm61 tv) t) ak2a))
                         (ge02 (if (xa-air-opt-sf-inst-ge0-p op (list x-op y-op) blocks valtbl ge01 (cdr fp2)) (put ge01 tv t) ge01))
                         (acc0 (if chg acc (xa-air-opt-gvn-prefix insts 0 i nil))))
                    (xa-air-opt-sf-insts insts (fx+ i 1) n blocks valtbl uses-m sar3-m c64-m fp0-u
@@ -1424,7 +1424,7 @@
                   (cons nins (if chg acc (xa-air-opt-gvn-prefix insts 0 i nil))) t)))
              ((and (not (null s0)) (fx= (cdr s0) 3) (fx> r 3)
                    (or (xa-air-opt-l-op-fit61-blks-p (car s0) fit1 valtbl blocks)
-                       (and (eq (xa-air-v-op-tag (car s0)) 'var) (has ak1 (cat "m61:" (xa-air-v-op-arg1 (car s0))))
+                       (and (eq (xa-air-v-op-tag (car s0)) 'var) (has ak1 (cons 'm61 (xa-air-v-op-arg1 (car s0))))
                             (xa-air-opt-sf-sar-and-safe-p d0 (fx- r 3) insts (fx+ i 1) n uses-m))))
               (let* ((nr (fx- r 3)) (nins (xa-air-mk-inst dsts "l.sar" (list (car s0) (list 'imm-i nr)) nil (xa-air-inst-src ins) nil))
                      (ak2 (xa-air-sf-rescale ak1 d0 (car s0) r fit01)))
@@ -1485,7 +1485,7 @@
                (ge2 (if (eq (get ge1 av) t) (put ge1 bv t) ge1))
                (f60a (xa-air-opt-sf-edge-sub-f57 bv f60 ge2 blocks valtbl)))
           (if (not (and (has len-m (cat "ub:" bv)) (or (equal (str (xa-air-v-op-type (if sw b a) valtbl)) "i64") (eq (get ge2 av) t)))) (cons f60a ge2)
-            (let* ((f1 (if (and (eq (get ge2 av) t) (not (or (eq (get f60a av) 'f30) (eq (get f60a av) 'f40) (eq (get f60a av) 'f50)))) (put f60a av 'f57) f60a))
+            (let* ((f1 (if (eq (get ge2 av) t) (xa-air-opt-sf-f60-put f60a av 'f57) f60a))
                    (st (xa-air-opt-licm-site av valtbl blocks)) (ins (if (pairp st) (nth 1 st) nil)) (as (if (null ins) nil (xa-air-inst-args ins)))
                    (y (if (and (not (null ins)) (equal (xa-air-opt-licm-opstr (xa-air-inst-op ins)) "l.sar") (fx= (xa-list-len as) 2)
                                (eq (xa-air-v-op-tag (car as)) 'var) (equal (str (xa-air-v-op-type (car as) valtbl)) "i64")
@@ -1493,8 +1493,7 @@
                                (let ((k (xa-air-v-op-arg1 (cadr as)))) (and (xa-air-s3-fixnum-p k) (fx>= k 1) (fx<= k 6))))
                         (xa-air-v-op-arg1 (car as)) nil))
                    (f2 (if (and (not (null y)) (eq (get ge2 y) t))
-                         (let ((f1b (if (not (or (eq (get f1 av) 'f30) (eq (get f1 av) 'f40) (eq (get f1 av) 'f50))) (put f1 av 'f57) f1)))
-                           (if (not (or (eq (get f1b y) 'f30) (eq (get f1b y) 'f40) (eq (get f1b y) 'f50))) (put f1b y 'f57) f1b))
+                         (xa-air-opt-sf-f60-put (xa-air-opt-sf-f60-put f1 av 'f57) y 'f57)
                          f1)))
               (cons f2 ge2))))))))
 ;; Dominator-tree RPO walk applying cross-block shift factoring using dense `!vec` `st-em`/`edge-m` up to cap, else `!map` `fb-m`.
@@ -1571,10 +1570,10 @@
       (xa-air-opt-sf-rpo-bm (cdr rpo) blocks blkidx idom pred-cnt valtbl uses-m sar3-m c64-m fp0-u
         f61-seed f60-seed ge0-seed len-seed ak-seed inst-tgts inc-m (cdr bf)
         st1 em1 fb1 nsubst nsbm (vec-ref r 2) ned))))
-;; Split `f60-seed` (`'f61` = fit61-only, `'nn57` = non-negative `'f57`, else fit60) into `(f61-m . f60-m)`.
-(def- xa-air-opt-sf-split-f60 (ks m f61 f60) (if (null ks) (cons f61 f60) (let* ((k (car ks)) (v (get m k))) (xa-air-opt-sf-split-f60 (cdr ks) m (put f61 k t) (cond ((eq v 'f61) f60) ((eq v 'nn57) (put f60 k 'f57)) (t (put f60 k v)))))))
-;; Collect `'nn57` keys from `f60-seed` into `ge0-seed`.
-(def- xa-air-opt-sf-nn-seed (ks m acc) (if (null ks) acc (let ((k (car ks))) (xa-air-opt-sf-nn-seed (cdr ks) m (if (eq (get m k) 'nn57) (put acc k t) acc)))))
+;; Split `f60-seed` (`'f61` = fit61-only, `'nn57`/`'nn30` = non-negative `'f57`/`'f30`, else fit60) into `(f61-m . f60-m)`.
+(def- xa-air-opt-sf-split-f60 (ks m f61 f60) (if (null ks) (cons f61 f60) (let* ((k (car ks)) (v (get m k))) (xa-air-opt-sf-split-f60 (cdr ks) m (put f61 k t) (cond ((eq v 'f61) f60) ((eq v 'nn30) (put f60 k 'f30)) ((eq v 'nn57) (put f60 k 'f57)) (t (put f60 k v)))))))
+;; Collect `'nn57`/`'nn30` keys from `f60-seed` into `ge0-seed`.
+(def- xa-air-opt-sf-nn-seed (ks m acc) (if (null ks) acc (let ((k (car ks)) (v (get m (car ks)))) (xa-air-opt-sf-nn-seed (cdr ks) m (if (or (eq v 'nn57) (eq v 'nn30)) (put acc k t) acc)))))
 
 ;; Core cross-block shift-factoring pass with explicit `f60-seed` map (proven `[-2^58, 2^58 - 1]` or `'f61` unboxed params).
 (def- xa-air-opt-l-shl-factor-core-ex (fn f60-seed)

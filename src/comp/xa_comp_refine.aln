@@ -2698,10 +2698,10 @@
               (let ((r (xa-air-opt-l-dm-sext-zext-blks blocks 0 nb dm vt nil nil)))
                 (if (not (cdr r)) fn (xa-air-opt-rebuild-fn-bi fn (car r) (xa-air-fn-blkidx fn)))))))))))
 
-;; Preheader immediate `[0, 2^57 - 1]` value on `pre-as[j]`, or `-1` when not a non-negative `f57` immediate.
-(def xa-air-dsb-pre-imm-f57 (pre-as (j i64)) -> i64
-  (if (not (and (fx< j (xa-list-len pre-as)) (eq (xa-air-v-op-tag (nth j pre-as)) 'imm-i))) -1
-    (let ((c (xa-air-v-op-arg1 (nth j pre-as))))
+;; Preheader immediate `[0, 2^57 - 1]` value on head of `pre-as`, or `-1` when not a non-negative `f57` immediate.
+(def xa-air-dsb-pre-imm-f57 (pre-as) -> i64
+  (if (not (and (pairp pre-as) (eq (xa-air-v-op-tag (car pre-as)) 'imm-i))) -1
+    (let ((c (xa-air-v-op-arg1 (car pre-as))))
       (if (and (numberp c) (not (f64p c)) (>= c 0) (<= c 144115188075855871))
         (if (> c 1073741823) 1073741823 c) -1))))
 
@@ -2732,7 +2732,7 @@
 
 ;; True when `x` is proven signed non-negative (`>= 0`) for `(l.sar/l.shr x 3)` upper/lower-bound lifting in `dsb`.
 (def xa-air-dsb-shift-x-ge0-p (x def-m fit-m span-m) -> bool
-  (or (has span-m (cat x "@ge0")) (has span-m (cat "sr|" x)) (xa-air-dsb-sar-ge0-extra-p x def-m span-m)
+  (or (has span-m (cons 'ge0 x)) (has span-m (cons 'sr x)) (xa-air-dsb-sar-ge0-extra-p x def-m span-m)
       (let ((dx (get def-m x)))
         (and (pairp dx)
              (or (equal (car dx) "l.zext")
@@ -2742,19 +2742,23 @@
                       (eq (xa-air-v-op-tag (nth 1 dx)) 'var) (eq (xa-air-v-op-tag (nth 2 dx)) 'imm-i)
                       (let ((b (xa-air-v-op-arg1 (nth 1 dx))) (c (xa-air-v-op-arg1 (nth 2 dx))))
                         (and (xa-air-s3-fixnum-p c) (fx>= c 0) (fx<= c 32768)
-                             (or (has span-m (cat "sr|" b))
-                                 (and (has span-m (cat b "@ge0"))
+                             (or (has span-m (cons 'sr b))
+                                 (and (has span-m (cons 'ge0 b))
                                       (or (and (not (null fit-m)) (has fit-m b))
-                                          (has span-m (cat "f57|" b)) (has span-m (cat "f57u|" b))
-                                          (pairp (get span-m (cat "ub|" b))) (pairp (get span-m (cat "ubt|" b)))
-                                          (pairp (get span-m (cat "ub3|" b))) (pairp (get span-m (cat "ub3u|" b))))))))))))))
+                                          (has span-m (cons 'f57 b)) (has span-m (cons 'f57u b))
+                                          (pairp (get span-m (cons 'ub b))) (pairp (get span-m (cons 'ubt b)))
+                                          (pairp (get span-m (cons 'ub3 b))) (pairp (get span-m (cons 'ub3u b)))
+                                          (pairp (get span-m (cons 'ub3r b))) (pairp (get span-m (cons 'ub3ru b))))))))))))))
 
-;; Extended `-O2` `sub-m` tracking (`'nn`, `'nm <= 2^33 - 1`) for `zext`, `shr`, `shl`, and `add` in `ipa-ub`.
+;; Extended `-O2` `sub-m` tracking (`'nn`, `'nm <= 2^33 - 1`) for `zext`, `ctz`/`clz`/`popcnt`, `shr`, `shl`, and `add` in `ipa-ub`.
 (def xa-air-ipa-ub-scan-sm1-o2 ((op str) d0 (al i64) as vt sm0)
   (cond
-    ((or (not (or (equal op "l.zext") (equal op "l.shr") (equal op "l.shl") (equal op "l.add")))
+    ((or (not (or (equal op "l.zext") (equal op "l.shr") (equal op "l.shl") (equal op "l.add")
+                  (equal op "l.ctz") (equal op "l.clz") (equal op "l.popcnt")))
          (not (has sm0 (cons 'mode 'o2))) (not (equal (str (xa-air-v-val-type d0 vt)) "i64")))
      sm0)
+    ((and (or (equal op "l.ctz") (equal op "l.clz") (equal op "l.popcnt")) (fx= al 1))
+     (put (put sm0 (cons 'nn d0) t) (cons 'nm d0) 64))
     ((and (equal op "l.zext") (fx>= al 1))
      (let* ((s (if (eq (xa-air-v-op-tag (car as)) 'imm-type) (if (fx>= al 2) (cadr as) nil) (car as)))
             (ty (if (null s) "" (str (xa-air-v-op-type s vt)))))
@@ -2787,6 +2791,68 @@
 (def- xa-air-ipa-ub-x-ge0-p (x ub-m vb-m sub-m) -> bool
   (or (xa-air-ipa-ub-ge0-p ub-m x) (has sub-m (cons 'nn x))
       (let ((vx (get vb-m x))) (and (stringp vx) (xa-air-ipa-ub-ge0-p ub-m vx)))))
+
+;; True when operand `opnd` is a non-negative immediate or a variable satisfying `xa-air-ipa-ub-x-ge0-p`.
+(def- xa-air-ipa-ub-op-ge0-p (opnd ub-m vb-m sub-m) -> bool
+  (let ((tg (xa-air-v-op-tag opnd)))
+    (cond
+      ((eq tg 'imm-i) (let ((k (xa-air-v-op-arg1 opnd))) (and (numberp k) (not (f64p k)) (>= k 0))))
+      ((eq tg 'var) (xa-air-ipa-ub-x-ge0-p (xa-air-v-op-arg1 opnd) ub-m vb-m sub-m))
+      (t nil))))
+
+;; True when `(l.select cond a b)` is provably `>=_s 0` (including `max(C >= 0, x)` clamp selects).
+(def xa-air-ipa-ub-sel-ge0-p (c a b ub-m vb-m fw-m sub-m) -> bool
+  (let ((ag (xa-air-ipa-ub-op-ge0-p a ub-m vb-m sub-m))
+        (bg (xa-air-ipa-ub-op-ge0-p b ub-m vb-m sub-m)))
+    (or (and ag bg)
+        (and ag (eq (xa-air-v-op-tag b) 'var)
+             (let ((gv (xa-air-ipa-ub-ge0-var c nil)))
+               (and (stringp gv) (xa-air-ipa-ub-same-p (xa-air-v-op-arg1 b) gv ub-m vb-m fw-m))))
+        (and bg (eq (xa-air-v-op-tag a) 'var)
+             (let ((gv (xa-air-ipa-ub-ge0-var c t)))
+               (and (stringp gv) (xa-air-ipa-ub-same-p (xa-air-v-op-arg1 a) gv ub-m vb-m fw-m)))))))
+
+;; Update `bnd-m` across `(l.sub src (imm-i c))` (`sh` in `{0, 3, 7}`, promoting non-64-aligned `sh=3` subtracts to `sh=7`).
+(def xa-air-ipa-ub-bnd-sub (d0 bd c bnd-m)
+  (cond
+    ((not (and (pairp bd) (xa-air-s3-fixnum-p c) (fx>= c 0))) bnd-m)
+    ((and (eq (nth 3 bd) 'raw) (fx= (nth 2 bd) 0) (fx<= c 4096))
+     (put bnd-m d0 (list (nth 0 bd) (fx+ (nth 1 bd) c) 0 'raw)))
+    ((not (and (eq (nth 3 bd) 'tag) (fx<= c 262144) (fx= (fxand c 7) 0))) bnd-m)
+    ((and (fx= (nth 2 bd) 0) (fx<= c 32768))
+     (put bnd-m d0 (list (nth 0 bd) (fx+ (nth 1 bd) (fxshr c 3)) 0 'tag)))
+    ((fx= (nth 2 bd) 3)
+     (let ((cv (fxshr c 3)))
+       (if (fx= (fxand cv 7) 0)
+         (put bnd-m d0 (list (nth 0 bd) (fx+ (nth 1 bd) (fxshr cv 3)) 3 'tag))
+         (put bnd-m d0 (list (nth 0 bd) (fx+ (nth 1 bd) (fxshr (fx+ cv 7) 3)) 7 'tag)))))
+    ((fx= (nth 2 bd) 7)
+     (put bnd-m d0 (list (nth 0 bd) (fx+ (nth 1 bd) (fxshr c 6)) 7 'tag)))
+    (t bnd-m)))
+
+;; Propagate `ub-m` across `(l.or a b)`: monotone alignment `(iv | mc)` (`(mc & ~56) == 0` on `sh=3/7` -> `sh=7`) and `'ge0`.
+(def xa-air-ipa-ub-step-or (d0 as u1 bnd-m vb-m fw-m sub-m)
+  (let* ((a0 (car as)) (a1 (cadr as))
+         (pr (cond ((and (eq (xa-air-v-op-tag a0) 'var) (eq (xa-air-v-op-tag a1) 'imm-i))
+                    (cons (xa-air-v-op-arg1 a0) (xa-air-v-op-arg1 a1)))
+                   ((and (eq (xa-air-v-op-tag a1) 'var) (eq (xa-air-v-op-tag a0) 'imm-i))
+                    (cons (xa-air-v-op-arg1 a1) (xa-air-v-op-arg1 a0)))
+                   (t nil))))
+    (if (null pr)
+      (if (and (xa-air-ipa-ub-op-ge0-p a0 u1 vb-m sub-m) (xa-air-ipa-ub-op-ge0-p a1 u1 vb-m sub-m))
+        (put (put (put u1 (cons 'g0 d0) t) (cons 'ge0 d0) t) (cons 'gm30 d0) t) u1)
+      (let* ((x (car pr)) (mc (cdr pr))
+             (xg (xa-air-ipa-ub-x-ge0-p x u1 vb-m sub-m))
+             (u2 (if (and xg (numberp mc) (not (f64p mc)) (>= mc 0))
+                   (put (put (put u1 (cons 'g0 d0) t) (cons 'ge0 d0) t) (cons 'gm30 d0) t) u1)))
+        (if (not (and (has sub-m (cons 'mode 'o2)) (xa-air-s3-fixnum-p mc) (fx>= mc 0) (fx<= mc 56) (fx= (fxand mc -57) 0)))
+          u2
+          (let ((ux (xa-air-ipa-ub-lookup x u2 bnd-m vb-m fw-m)))
+            (cond
+              ((eq ux 'top) (put u2 d0 'top))
+              ((and (pairp ux) (or (fx= (nth 2 ux) 3) (fx= (nth 2 ux) 7)) (or xg (has u2 (cons 'gm30 x))))
+               (put (put u2 d0 (list (nth 0 ux) (nth 1 ux) 7)) (cons 'gm30 d0) t))
+              (t u2))))))))
 
 ;; Propagate `ub-m` across `(l.shl x 3/6)` (`'r6`, `sh=0 -> sh=3` bit-offset, `'i32` `'ge0`).
 (def xa-air-ipa-ub-step-shl (d0 x (sh6 bool) u1 bnd-m vb-m fw-m sub-m)
@@ -2838,6 +2904,16 @@
                     ((and xg (pairp ux0) (fx= (nth 2 ux0) 0) (fx<= dc 32768) (fx= (fxand dc 7) 0))
                      (let ((u2 (put u1 d0 (list (nth 0 ux0) (fx+ (nth 1 ux0) (fxshr dc 3)) 0))))
                        (if o2-p (put (put u2 (cons 'gm27 d0) t) (cons 'gm30 d0) t) u2)))
+                    ((and o2-p (pairp ux0) (or (fx= (nth 2 ux0) 3) (fx= (nth 2 ux0) 7))
+                          (fx<= dc 262144) (fx= (fxand dc 7) 0) (or xg (has u1 (cons 'gm30 x))))
+                     (let* ((cv (fxshr dc 3))
+                            (nu (if (fx= (nth 2 ux0) 3)
+                                  (if (fx= (fxand cv 7) 0)
+                                    (list (nth 0 ux0) (fx+ (nth 1 ux0) (fxshr cv 3)) 3)
+                                    (list (nth 0 ux0) (fx+ (nth 1 ux0) (fxshr (fx+ cv 7) 3)) 7))
+                                  (list (nth 0 ux0) (fx+ (nth 1 ux0) (fxshr cv 3)) 7)))
+                            (u2 (put u1 d0 nu)))
+                       (if xg (put (put u2 (cons 'gm30 d0) t) (cons 'gm27 d0) t) u2)))
                     ((and o2-p (fx<= dc 8589934591)
                           (or (eq ux0 'top) (and (pairp ux0) (fx< (nth 2 ux0) 100) (or xg (has u1 (cons 'gm30 x))))))
                      (let ((u2 (put u1 d0 ux0)))
@@ -2867,119 +2943,3 @@
             (put u1 d0 ux0))
            (t u1))))
       (t u1))))
-
-;; Track immediate `l.add`/`l.sub` offsets (`csub:`, `isub:`, `ak:`, `addk:`, `lb:`, `lb8:`, `ubv:`, `ub8v:`) in `ptr-m`.
-(def xa-air-opt-dp-imm-addsub (d0 sub-p a0 a1 t0 t1 has-pm rel-p ptr-m)
-  (let ((v0 (cond ((and (eq t0 'var) (eq t1 'imm-i)) (cons (xa-air-v-op-arg1 a0) (xa-air-v-op-arg1 a1)))
-                  ((and (not sub-p) (eq t1 'var) (eq t0 'imm-i)) (cons (xa-air-v-op-arg1 a1) (xa-air-v-op-arg1 a0)))
-                  (t nil))))
-    (cond
-      ((and sub-p rel-p (eq t0 'imm-i) (eq t1 'var) (xa-air-opt-kb-word-p (xa-air-v-op-arg1 a0))
-            (>= (xa-air-v-op-arg1 a0) 0) (<= (xa-air-v-op-arg1 a0) 2305843009213693951))
-       (put ptr-m (cat "csub:" d0) (cons (xa-air-v-op-arg1 a1) (xa-air-v-op-arg1 a0))))
-      ((or (null v0) (not (xa-air-opt-kb-word-p (cdr v0))) (= (cdr v0) -9223372036854775808))
-       ptr-m)
-      (t
-       (let* ((bn (car v0)) (d (if sub-p (- 0 (cdr v0)) (cdr v0)))
-              (p00 (if (and rel-p (<= d 0) (>= d -2305843009213693951)) (put ptr-m (cat "isub:" d0) (cons bn (- 0 d))) ptr-m))
-              (p0 (if (and rel-p (>= d 0) (<= d 576460752303423487) (has p00 (cat "lo60a:" bn))) (put p00 (cat "ge0:" d0) t) p00))
-              (p1a (if (and (>= d 1) (<= d (if rel-p 256 64))) (put p0 (cat "ak:" d0) (cons bn d)) p0))
-              (p1 (if (and rel-p (>= d 1) (<= d 4096)) (put p1a (cat "addk:" d0) (cons bn d)) p1a)))
-         (if (not has-pm) p1
-           (let* ((lv (if (and (>= d (if rel-p -512 -64)) (<= d 0)) (get p1 (cat "lv:" bn)) nil))
-                  (ls3 (if (and (>= d (if rel-p -4096 -512)) (<= d 0) (= (mod d 8) 0)) (get p1 (cat "ls3:" bn)) nil))
-                  (ub (if (>= d 1) (get p1 (cat "ubv:" bn)) nil))
-                  (ub8 (if (and (>= d 8) (= (mod d 8) 0)) (get p1 (cat "ub8v:" bn)) nil))
-                  (p2 (if (not (null lv)) (put p1 (cat "lb:" d0) (cons lv (- 0 d))) p1))
-                  (p3 (if (not (null ls3)) (put p2 (cat "lb8:" d0) (cons ls3 (/ (- 0 d) 8))) p2))
-                  (p4 (if (and (not (null ub)) (if rel-p (<= d (cdr ub)) (< d (cdr ub))))
-                        (xa-air-opt-dp-set-ubv d0 (cons (car ub) (- (cdr ub) d)) p3) p3)))
-             (if (and (not (null ub8)) (if rel-p (<= (/ d 8) (cdr ub8)) (< (/ d 8) (cdr ub8))))
-               (put p4 (cat "ub8v:" d0) (cons (car ub8) (- (cdr ub8) (/ d 8)))) p4))))))))
-
-;; Import `i64` `@ge0`, `lo50|`, `f57u|`, `ub|`, `ubt|`, and `ub3u|` entries for `vs` from `dsb` `sp` into `(ptr-m . srng)`.
-(def xa-air-r2rb-import-vs (vs sp vt ptr-m srng)
-  (if (null vs) (cons ptr-m srng)
-    (let* ((v (car vs)) (is64 (equal (str (xa-air-v-val-type v vt)) "i64")))
-      (if (not is64)
-        (xa-air-r2rb-import-vs (cdr vs) sp vt ptr-m srng)
-        (let* ((ok (has sp (cat v "@ge0")))
-               (f57u (and ok (has sp (cat "f57u|" v)))) (f57 (or f57u (and ok (has sp (cat "f57|" v)))))
-               (uu (get sp (cat "ub|" v)))
-               (ut0 (get sp (cat "ubt|" v))) (ut (if (pairp ut0) ut0 (get sp (cat "ub3u|" v))))
-               (p0 (if (has sp (cat "lo50|" v)) (put ptr-m (cat "lo50:" v) t) ptr-m))
-               (p1 (if ok (put p0 (cat "ge0:" v) t) p0)) (p2 (if f57 (put p1 (cat "lo60a:" v) t) p1))
-               (p3 (cond ((not (pairp uu)) p2)
-                         (ok (xa-air-opt-dp-put-ub v nil (cons (xa-air-r2rb-rv-of (car uu) p2) (cdr uu)) p2))
-                         (t (put p2 (cat "ubs:" v) (cons (xa-air-r2rb-rv-of (car uu) p2) (cdr uu))))))
-               (p4 (cond ((not (pairp ut)) p3)
-                         (ok (xa-air-opt-dp-put-ub v t (cons (xa-air-r2rb-rv-of (car ut) p3) (cdr ut)) p3))
-                         (t (put p3 (cat "ub8s:" v) (cons (xa-air-r2rb-rv-of (car ut) p3) (cdr ut))))))
-               (s1 (if ok (xa-air-opt-l-dp-srng-tighten srng v 0 (if f57u 144115188075855871 nil)) srng)))
-          (xa-air-r2rb-import-vs (cdr vs) sp vt p4 s1))))))
-
-;; Extract variable name from a block-0 `dsb` key (`@ge0`, `ub|`, `ubt|`, `ub3u|`, `lo50|`), else nil.
-(def- xa-air-r2rb-key-var ((k str))
-  (let ((n (len k)))
-    (cond ((and (fx> n 4) (string-eq-at k (fx- n 4) "@ge0")) (sub k 0 (fx- n 4)))
-          ((and (fx> n 3) (string-eq-at k 0 "ub|")) (sub k 3 n))
-          ((and (fx> n 4) (string-eq-at k 0 "ubt|")) (sub k 4 n))
-          ((and (fx> n 5) (or (string-eq-at k 0 "ub3u|") (string-eq-at k 0 "lo50|"))) (sub k 5 n))
-          (t nil))))
-
-;; Import block-0 `dsb` keys `ks` into `(ptr-m . srng)`.
-(def xa-air-r2rb-import-ks (ks sp vt acc)
-  (if (null ks) acc
-    (let ((v (stringp (car ks))))
-      (xa-air-r2rb-import-ks (cdr ks) sp vt
-        (let ((vn (if v (xa-air-r2rb-key-var (car ks)) nil)))
-          (if (null vn) acc (xa-air-r2rb-import-vs (list vn) sp vt (car acc) (cdr acc))))))))
-
-;; Import loop-header parameter bounds from `sp-lh` (both `i64` params and `vb-m` `l.val.bits` of `val` params).
-(def xa-air-r2rb-import-bps (bps sp-lh vb-m vt acc)
-  (if (null bps) acc
-    (let ((pn (xa-air-v-param-name (car bps))))
-      (xa-air-r2rb-import-bps (cdr bps) sp-lh vb-m vt (xa-air-r2rb-import-vs (cons pn (get vb-m pn)) sp-lh vt (car acc) (cdr acc))))))
-
-;; Propagate `i64` `ge0:`/`gt0:`/`lo50:`/`lo60a:`/`lo61:`/`ubs:`/`ub8s:`/`ubv:`/`ub8v:` across single-pred edge `ea -> bps`.
-(def xa-air-r2rb-bind-i64-ps (bps ea pm0 pm)
-  (if (or (null bps) (null ea)) pm
-    (let* ((p (car bps)) (pn (xa-air-v-param-name p)) (a (car ea))
-           (av (if (and (equal (str (xa-air-v-param-type p)) "i64") (eq (xa-air-v-op-tag a) 'var)) (xa-air-v-op-arg1 a) nil)))
-      (if (null av)
-        (xa-air-r2rb-bind-i64-ps (cdr bps) (cdr ea) pm0 pm)
-        (let* ((p1 (if (has pm0 (cat "ge0:" av)) (put pm (cat "ge0:" pn) t) pm))
-               (p1b (if (has pm0 (cat "gt0:" av)) (put p1 (cat "gt0:" pn) t) p1))
-               (p1c (if (has pm0 (cat "lo50:" av)) (put p1b (cat "lo50:" pn) t) p1b))
-               (p2a (if (has pm0 (cat "lo60a:" av)) (put p1c (cat "lo60a:" pn) t) p1c))
-               (p2 (if (has pm0 (cat "lo61:" av)) (put p2a (cat "lo61:" pn) t) p2a))
-               (us (get pm0 (cat "ubs:" av))) (u8s (get pm0 (cat "ub8s:" av)))
-               (p2s (if (pairp us) (put p2 (cat "ubs:" pn) us) p2))
-               (p2t (if (pairp u8s) (put p2s (cat "ub8s:" pn) u8s) p2s))
-               (uu (get pm0 (cat "ubv:" av))) (ut (get pm0 (cat "ub8v:" av)))
-               (p3 (if (pairp uu) (xa-air-opt-dp-put-ub pn nil uu p2t) p2t)))
-          (xa-air-r2rb-bind-i64-ps (cdr bps) (cdr ea) pm0 (if (pairp ut) (xa-air-opt-dp-put-ub pn t ut p3) p3)))))))
-
-;; Record span-mask bounds `0 <= idx <= hi` across `l.or` trees (`d <= 8`) along a dominating `(l.ge mv 0)` / `(l.lt mv 0)` edge.
-(def- xa-air-r2rb-edge-span-wl (wl ptr-m def-m len-m (fuel i64))
-  (if (or (null wl) (fx<= fuel 0)) ptr-m
-    (let* ((it (car wl)) (mv (car it)) (d (cdr it)) (rest (cdr wl))
-           (sp (xa-air-dsb-match-span mv def-m)))
-      (if (pairp sp)
-        (let* ((idx (car sp)) (p1 (put ptr-m (cat "ge0:" idx) t)) (hl (xa-air-dsb-hi-len (cdr sp) def-m len-m))
-               (p2 (if (and (pairp hl) (or (has p1 (cat "sar3r:" idx)) (has p1 (cat "lo60a:" idx)) (has p1 (cat "lo61:" idx))))
-                     (xa-air-opt-dp-put-ub idx nil (cons (xa-air-r2rb-rv-of (car hl) p1) (cdr hl)) p1) p1)))
-          (xa-air-r2rb-edge-span-wl rest p2 def-m len-m (fx- fuel 1)))
-        (let ((md (if (fx> d 0) (get def-m mv) nil)))
-          (if (and (pairp md) (equal (car md) "l.or") (fx= (xa-list-len (cdr md)) 2)
-                   (eq (xa-air-v-op-tag (nth 1 md)) 'var) (eq (xa-air-v-op-tag (nth 2 md)) 'var))
-            (xa-air-r2rb-edge-span-wl
-              (cons (cons (xa-air-v-op-arg1 (nth 1 md)) (fx- d 1))
-                    (cons (cons (xa-air-v-op-arg1 (nth 2 md)) (fx- d 1)) rest))
-              ptr-m def-m len-m (fx- fuel 1))
-            (xa-air-r2rb-edge-span-wl rest ptr-m def-m len-m (fx- fuel 1))))))))
-
-;; Record span-mask bounds along branch edge `(cinfo, pol)` via `xa-air-r2rb-edge-span-wl`.
-(def xa-air-r2rb-edge-span (cinfo pol ptr-m def-m len-m)
-  (let ((mv (if (pairp cinfo) (xa-air-dsb-ge0-var (car cinfo) pol (cdr cinfo)) nil)))
-    (if (not (stringp mv)) ptr-m (xa-air-r2rb-edge-span-wl (list (cons mv 8)) ptr-m def-m len-m 64))))

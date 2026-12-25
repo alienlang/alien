@@ -2195,9 +2195,9 @@
                    "AIR-L: 'pos col, bad selects, neg-sub, and add overshoot omit ipa-ub"
                    (at ra 2))
                (ck (and (air-fn-hdr-has-p ir "leaf-min2" "\"1:0:0:0\"")
-                        (air-fn-hdr-has-p ir "leaf-mink1" "\"1:0:5:0\"")
-                        (air-fn-hdr-has-p ir "leaf-mink2" "\"1:0:5:0\"")
-                        (air-fn-hdr-has-p ir "leaf-minb" "\"2:0:1:0\"")
+                        (air-fn-hdr-has-p ir "leaf-mink1" "\"1:0:5:300\"")
+                        (air-fn-hdr-has-p ir "leaf-mink2" "\"1:0:5:300\"")
+                        (air-fn-hdr-has-p ir "leaf-minb" "\"2:0:1:300\"")
                         (air-fn-hdr-has-p ir "leaf-ig" "\"1:0:1:300\"")
                         (air-fn-hdr-has-p ir "leaf-ge" "\"1:0:1:300\"")
                         (air-fn-hdr-has-p ir "leaf-ad" "\"1:0:1:0\"")

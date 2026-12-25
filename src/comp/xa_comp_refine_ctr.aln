@@ -2942,7 +2942,9 @@
            ((and (eq (xa-air-v-op-tag (nth 1 dv)) 'var)
                  (let ((hi (xa-air-v-op-arg1 (nth 1 dv))))
                    (and (xa-air-dsb-lo50-p hi def-m span-m)
-                        (or (has span-m (cat "ubt|" hi)) (has span-m (cat "ub|" hi)) (has span-m (cat "f57u|" hi)))))) t)
+                        (or (has span-m (cons 'ubt hi)) (has span-m (cons 'ub hi)) (has span-m (cons 'f57u hi))
+                            (pairp (xa-air-dsb-sub-ub-wl hi def-m span-m 4 nil))
+                            (pairp (xa-air-dsb-sub-ub-wl hi def-m span-m 4 t)))))) t)
            (t (xa-air-dsb-or-any-hi-wl rest raw def-m span-m (fx- fuel 1)))))
         (t (xa-air-dsb-or-any-hi-wl rest raw def-m span-m (fx- fuel 1)))))))
 
@@ -2965,17 +2967,12 @@
                                             (hi (xa-air-v-op-arg1 (if sw (nth 1 cd) (nth 2 cd)))))
                                        (and (or (equal eop "l.le") (equal eop "l.lt") (equal eop "l.ge") (equal eop "l.gt"))
                                             (equal lo raw)
-                                            (or (has span-m (cat "ubt|" hi)) (has span-m (cat "ub|" hi)) (has span-m (cat "f57u|" hi))))))
+                                            (or (has span-m (cons 'ubt hi)) (has span-m (cons 'ub hi)) (has span-m (cons 'f57u hi))
+                                                (pairp (xa-air-dsb-sub-ub-wl hi def-m span-m 9 nil))
+                                                (pairp (xa-air-dsb-sub-ub-wl hi def-m span-m 9 t))))))
                                 (let ((mv (xa-air-dsb-ge0-var (car cd) pol (cdr cd))))
                                   (and (stringp mv) (xa-air-dsb-or-any-hi-wl (list (cons mv 8)) raw def-m span-m 64)))))))))
       (cond
         (hit t)
         ((or (null p) (fx= p b)) nil)
         (t (xa-air-dsb-dom-any-hi-p raw p hdr blks idom pc def-m span-m (fx- fuel 1)))))))
-
-;; True when `(l.ult ix rhs)` with `rhs = (l.sub len W)` is proven true via `0 <= ix <= len - K` (`K >= W + 1`, so `len > W`).
-(def xa-air-dsb-ult-hi-ok-p (ix rhs def-m len-m fit-m span-m) -> bool
-  (let ((hl (xa-air-dsb-hi-len rhs def-m len-m)))
-    (and (pairp hl) (xa-air-dsb-idx-ge0-p ix def-m len-m fit-m span-m)
-         (let ((ub (xa-air-dsb-ub-get ix def-m len-m span-m)))
-           (and (pairp ub) (equal (car ub) (car hl)) (fx>= (cdr ub) (fx+ (cdr hl) 1)))))))

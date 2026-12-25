@@ -610,15 +610,6 @@
     ((eq (car occ) ent) (xa-air-ra-occ-drop (cdr occ) ent acc))
     (t (xa-air-ra-occ-drop (cdr occ) ent (cons (car occ) acc)))))
 
-;; True when an ascending `(pos . vid)` list holds a position strictly inside a range of `rs` that belongs to another vreg.
-(def xa-air-ra-soft-hit-p (ps vid rs)
-  (cond
-    ((or (null ps) (null rs)) nil)
-    ((fx<= (cdr (car rs)) (car (car ps))) (xa-air-ra-soft-hit-p ps vid (cdr rs)))
-    ((fx>= (car (car rs)) (car (car ps))) (xa-air-ra-soft-hit-p (cdr ps) vid rs))
-    ((fx= (cdr (car ps)) vid) (xa-air-ra-soft-hit-p (cdr ps) vid rs))
-    (t t)))
-
 ;; Register-only 6-arg free-reg scan on linear `active` (`n+1`, no soft clobbers), inlining 0/1-occupant check; at `active[nreg]`.
 (def xa-air-ra-lx-free-plain (cands (active !vec) (nreg i64) rs (s i64) (cm i64)) -> !vec
   (if (null cands) (vec-set active nreg -1)
@@ -1387,31 +1378,34 @@
          ((a2 !vec) (if need-ch (xa-air-ra-lx-fit-mask elig a1 nreg rs s 0) a1))
          (cf (if need-ch (vec-ref a2 nreg) 0))
          ((lv3 !i64-vec) (if (fx= cf 0) lv2 (xa-air-ra-lx-chain-partner-core iv vid cf lv2 loc-n cx)))
-         (res
-           (cond
-             ((fx>= pp0 0) pp0)
-             ((fx= cf 0) -1)
-             (t (i64-vec-ref lv3 loc-n)))))
+         (res (cond ((fx>= pp0 0) pp0) ((fx= cf 0) -1) (t (i64-vec-ref lv3 loc-n)))))
     (xa-air-ra-lx-assign-u iv rs (if (fx= res t2i) t2i ti) rest ord cx lv3 loc-n a2 spills wst used pm nreg)))
 
-;; Tie hints + fallback dispatch (fast-pathing 80% non-partner intervals).
+;; Tie hints + fallback dispatch (fast-pathing 80% non-partner intervals, avoiding soft-clobbered ties when another reg fits).
 (def- xa-air-ra-lx-step-ties-u (iv (s i64) rs (cm i64) cands (cmask i64) ein eout rest ord cx (loc-v !i64-vec) (loc-n i64)
                                 (active !vec) spills wst (used i64) (pm !i64-vec) (nreg i64))
-  (let* ((tied (vec-ref iv 7))
+  (let* ((sv (vec-ref cx 11)) (vid (vec-ref iv 0))
+         (tied (vec-ref iv 7))
          (ti0 (if (and (numberp tied) (fx>= tied 0) (fx< tied loc-n)) (i64-vec-ref loc-v tied) -1))
          (ti (if (and (fx>= ti0 0) (not (fx= (fxand cmask (fxshl 1 ti0)) 0))) ti0 -1))
-         (ti-ok (and (fx>= ti 0) (fx= (fxand cm (fxshl 1 ti)) 0)
-                     (let ((tocc (vec-ref active ti))) (or (xa-air-ra-lx-fits-p tocc rs s) (xa-air-ra-lx-copy-fits-p tocc iv rs s)))))
+         (ti-fit (and (fx>= ti 0) (fx= (fxand cm (fxshl 1 ti)) 0)
+                      (let ((tocc (vec-ref active ti))) (or (xa-air-ra-lx-fits-p tocc rs s) (xa-air-ra-lx-copy-fits-p tocc iv rs s)))))
+         (ti-sh (and ti-fit (not (null sv)) (not (null (vec-ref sv ti))) (xa-air-ra-soft-hit-p (vec-ref sv ti) vid rs)))
          (t2 (xa-air-ra-iv-tied2 iv))
          (t20 (if (and (numberp t2) (fx>= t2 0) (fx< t2 loc-n)) (i64-vec-ref loc-v t2) -1))
          (t2i (if (and (fx>= t20 0) (not (fx= (fxand cmask (fxshl 1 t20)) 0))) t20 -1))
-         (t2-ok (and (fx>= t2i 0) (not (fx= t2i ti)) (fx= (fxand cm (fxshl 1 t2i)) 0)
-                     (let ((t2occ (vec-ref active t2i))) (or (xa-air-ra-lx-fits-p t2occ rs s) (xa-air-ra-lx-copy-fits-p t2occ iv rs s))))))
+         (t2-fit (and (fx>= t2i 0) (not (fx= t2i ti)) (fx= (fxand cm (fxshl 1 t2i)) 0)
+                      (let ((t2occ (vec-ref active t2i))) (or (xa-air-ra-lx-fits-p t2occ rs s) (xa-air-ra-lx-copy-fits-p t2occ iv rs s)))))
+         (t2-sh (and t2-fit (not (null sv)) (not (null (vec-ref sv t2i))) (xa-air-ra-soft-hit-p (vec-ref sv t2i) vid rs)))
+         ((a1 !vec) (if (or ti-sh t2-sh) (xa-air-ra-lx-free-pass cands active nreg rs s cm sv vid) active))
+         (alt-ok (and (or ti-sh t2-sh) (fx>= (vec-ref a1 nreg) 0)))
+         (ti-ok (and ti-fit (or (not ti-sh) (not alt-ok))))
+         (t2-ok (and t2-fit (or (not t2-sh) (not alt-ok)))))
     (cond
-      ((and ti-ok t2-ok) (xa-air-ra-lx-step-tie2-u iv s rs cm cmask ti t2i ein eout rest ord cx loc-v loc-n active spills wst used pm nreg))
-      (ti-ok (xa-air-ra-lx-assign-u iv rs ti rest ord cx loc-v loc-n active spills wst used pm nreg))
-      (t2-ok (xa-air-ra-lx-assign-u iv rs t2i rest ord cx loc-v loc-n active spills wst used pm nreg))
-      (t (xa-air-ra-lx-step-rest-u iv s rs cm cands cmask ein eout rest ord cx loc-v loc-n active spills wst used pm nreg)))))
+      ((and ti-ok t2-ok) (xa-air-ra-lx-step-tie2-u iv s rs cm cmask ti t2i ein eout rest ord cx loc-v loc-n a1 spills wst used pm nreg))
+      (ti-ok (xa-air-ra-lx-assign-u iv rs ti rest ord cx loc-v loc-n a1 spills wst used pm nreg))
+      (t2-ok (xa-air-ra-lx-assign-u iv rs t2i rest ord cx loc-v loc-n a1 spills wst used pm nreg))
+      (t (xa-air-ra-lx-step-rest-u iv s rs cm cands cmask ein eout rest ord cx loc-v loc-n a1 spills wst used pm nreg)))))
 
 ;; Unboxed priority-partner tier (immediate bypass when `ein` and `eout` are both nil), then `step-ties-u`.
 (def- xa-air-ra-lx-step-hints-u (iv (s i64) rs (cm i64) cands (cmask i64) rest ord cx (loc-v !i64-vec) (loc-n i64)
@@ -2784,8 +2778,8 @@
                      (vps (if a64-opt-p 96 (xa-air-ra-remat-vregs-per-slot)))
                      (cap-ok (and (fx> ns 0)
                                   (or (fx<= nv (fx* vps ns))
-                                      (and has-loop (fx<= nv 4096) (fx<= nv (fx* 1024 ns)))
-                                       (and s-leaf-p (xa-air-ra-remat-any-sym-p split defs))))))
+                                      (and has-loop (fx<= nv 4096) (fx<= nv (fx* 2048 ns)))
+                                      (and s-leaf-p (xa-air-ra-remat-any-sym-p split defs))))))
                 (if (not cap-ok) nil
                   (xa-air-opt-rebuild-fn air-fn
                     (xa-air-ra-remat-blks blocks 0 nb split defs (xa-air-fn-valtbl air-fn) (cons (map) (map)) nil)))))))))))

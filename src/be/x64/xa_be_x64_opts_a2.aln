@@ -1532,6 +1532,7 @@
          (9
           (let ((tgt (nth 1 ins)))
             (cond
+              ((and (stringp tgt) (string-eq-at tgt 0 "rt_err_i64_r")) -1)
               ((or (xa-be-x64-noreturn-rt-p tgt) (xa-be-x64-pa-rt-p tgt)) 0)
               ((or (equal tgt "rt_tail_guard") (equal tgt "rt_tail_guard_chk")) -1)
               (t 112))))
@@ -1595,13 +1596,17 @@
   (let* ((ins (vec-ref v i)) (op (car ins)) (next (fx+ i 1)))
     (cond
       ((fx= op 21) 0)
-      ((and (fx= op 9) (xa-be-x64-noreturn-rt-p (nth 1 ins))) 0)
+      ((and (fx= op 9) (xa-be-x64-noreturn-rt-p (nth 1 ins)) (not (string-eq-at (nth 1 ins) 0 "rt_err_i64_r"))) 0)
       ((or (fx= op 7) (fx= op 8))
        (let* ((tgt (nth 1 ins)) (ti (get lbl-m tgt)))
-         (cond ((not (null ti)) (i64-vec-ref live-in ti)) ((xa-be-x64-noreturn-rt-p tgt) 0) (t -1))))
+         (cond ((not (null ti)) (i64-vec-ref live-in ti))
+               ((and (xa-be-x64-noreturn-rt-p tgt) (not (string-eq-at tgt 0 "rt_err_i64_r"))) 0)
+               (t -1))))
       ((or (fx= op 5) (fx= op 6))
        (let* ((tgt (nth 2 ins)) (ti (get lbl-m tgt))
-              (t-in (cond ((not (null ti)) (i64-vec-ref live-in ti)) ((xa-be-x64-noreturn-rt-p tgt) 0) (t -1))))
+              (t-in (cond ((not (null ti)) (i64-vec-ref live-in ti))
+                          ((and (xa-be-x64-noreturn-rt-p tgt) (not (string-eq-at tgt 0 "rt_err_i64_r"))) 0)
+                          (t -1))))
          (if (or (fx< t-in 0) (fx>= next n)) -1 (fxor (i64-vec-ref live-in next) t-in))))
       ((fx< next n) (i64-vec-ref live-in next))
       ((fx= op 75) 0)
@@ -1619,13 +1624,17 @@
      (let* ((ins (vec-ref v i)) (op (car ins)) (next (fx+ i 1))
             (out (cond
                    ((fx= op 21) 0)
-                   ((and (fx= op 9) (xa-be-x64-noreturn-rt-p (nth 1 ins))) 0)
+                   ((and (fx= op 9) (xa-be-x64-noreturn-rt-p (nth 1 ins)) (not (string-eq-at (nth 1 ins) 0 "rt_err_i64_r"))) 0)
                    ((or (fx= op 7) (fx= op 8))
                     (let* ((tgt (nth 1 ins)) (ti (get lbl-m tgt)))
-                      (cond ((not (null ti)) (i64-vec-ref live-in ti)) ((xa-be-x64-noreturn-rt-p tgt) 0) (t -1))))
+                      (cond ((not (null ti)) (i64-vec-ref live-in ti))
+                            ((and (xa-be-x64-noreturn-rt-p tgt) (not (string-eq-at tgt 0 "rt_err_i64_r"))) 0)
+                            (t -1))))
                    ((or (fx= op 5) (fx= op 6))
                     (let* ((tgt (nth 2 ins)) (ti (get lbl-m tgt))
-                           (t-in (cond ((not (null ti)) (i64-vec-ref live-in ti)) ((xa-be-x64-noreturn-rt-p tgt) 0) (t -1))))
+                           (t-in (cond ((not (null ti)) (i64-vec-ref live-in ti))
+                                       ((and (xa-be-x64-noreturn-rt-p tgt) (not (string-eq-at tgt 0 "rt_err_i64_r"))) 0)
+                                       (t -1))))
                       (if (or (fx< t-in 0) (fx>= next n)) -1 (fxor (i64-vec-ref live-in next) t-in))))
                    ((fx< next n) (i64-vec-ref live-in next))
                    ((fx= op 75) 0)
@@ -1779,7 +1788,7 @@
     (let* ((ins (car xs)) (op (car ins)))
       (cond
         ((fx= op 21) (if single-ret-p (not (fx= r 0)) (or (fx= r 10) (fx= r 11))))
-        ((and (or (fx= op 7) (fx= op 9)) (xa-be-x64-noreturn-rt-p (nth 1 ins))) (xa-be-x64-pp-non-arg-p r))
+        ((and (or (fx= op 7) (fx= op 9)) (xa-be-x64-noreturn-rt-p (nth 1 ins)) (not (string-eq-at (nth 1 ins) 0 "rt_err_i64_r"))) (xa-be-x64-pp-non-arg-p r))
         ((and (fx= op 4) (fx= (cadr ins) r)) t)
         ((and (or (fx= op 27) (fx= op 163)) (fx= (cadr ins) r) (fx= (nth 2 ins) r)) t)
         ((or (fx= op 4) (and (or (fx= op 27) (fx= op 163)) (fx= (cadr ins) (nth 2 ins))))
@@ -1815,7 +1824,7 @@
 
 ;; Tail-recursive worklist proving GPR `a` is overwritten before any read along every `(xs . fuel)` branch path.
 ;; At `ret` (21) `r10`/`r11` are always dead; volatile non-return GPRs (`rcx,rdx,r8,r9`) are dead only when `single-ret-p` is true.
-(def- xa-be-x64-pp-ow-work (a work lt-m single-ret-p)
+(def xa-be-x64-pp-ow-work (a work lt-m single-ret-p)
   (if (null work)
     t
     (let* ((item (car work)) (xs (car item)) (fuel (cdr item)) (rest-w (cdr work)))
@@ -1830,7 +1839,7 @@
                      (and single-ret-p (or (fx= a 1) (fx= a 2) (fx= a 8) (fx= a 9))))
                (xa-be-x64-pp-ow-work a rest-w lt-m single-ret-p)
                nil))
-            ((and (or (fx= op 7) (fx= op 9)) (xa-be-x64-noreturn-rt-p (nth 1 ins)))
+            ((and (or (fx= op 7) (fx= op 9)) (xa-be-x64-noreturn-rt-p (nth 1 ins)) (not (string-eq-at (nth 1 ins) 0 "rt_err_i64_r")))
              (if (xa-be-x64-pp-non-arg-p a) (xa-be-x64-pp-ow-work a rest-w lt-m single-ret-p) nil))
             ((and (or (fx= op 7) (fx= op 8)) (has lt-m (nth 1 ins)))
              (xa-be-x64-pp-ow-work a (cons (cons (get lt-m (nth 1 ins)) (fx- fuel 1)) rest-w) lt-m single-ret-p))

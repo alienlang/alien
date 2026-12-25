@@ -2682,10 +2682,10 @@
     (if (and ok-p1 ok-p2 ok-st ok-rt ok-jit) t
       (error (cat "x64 pa-r11 liveness selftest failed: " (str (list ok-p1 ok-p2 ok-st ok-rt ok-jit)))))))
 
-;; W16 unit selftest: `cntub|` vs `cntubt|` tag-unit isolation (H1), `uiv2` `'f50` vs `'f57` step width (H2),
+;; W16 unit selftest: `'cntub` vs `'cntubt` tag-unit isolation (H1), `uiv2` `'f50` vs `'f57` step width (H2),
 ;; `fit61` shift/neg-mask bounds, `fsl-stlf-fwd`, `lv-zs-scan`, and op-141 peephole positive + negative checks.
 (def- xa-be-x64-w16-soundness-selftest () -> bool
-  (let* (;; 1. H1: tagged limit `lim = (l.shl (l.sub lv 1) 3)` MUST record ONLY `cntubt|idx`, NEVER untagged `cntub|idx`.
+  (let* (;; 1. H1: tagged limit `lim = (l.shl (l.sub lv 1) 3)` MUST record ONLY `'cntubt`, NEVER untagged `'cntub`.
          (dm2 (xa-be-x64-stb-map
                 "lm1" '("l.sub" (var "lv") (imm-i 1)) "lim_t" '("l.shl" (var "lm1") (imm-i 3))
                 "ns" '("l.shl" (var "n0") (imm-i 0)) "hi_t" '("l.sub" (var "lim_t") (var "ns"))
@@ -2696,12 +2696,12 @@
                 "p1_s" '("l.sub" (var "pn_i") (imm-i 1)) "lo_n" '("l.shl" (var "n0") (imm-i 0))
                 "lim_b" '("l.sub" (var "lv") (imm-i 1))))
          (lm (xa-be-x64-stb-map "lv" "v:3"))
-         (sp1 (xa-be-x64-stb-map "n0@ge0" t "hi30|n0" t "lb|n0" 1 "n_t@ge0" t "hi30|n_t" t "lb|n_t" 8
-                "idx_raw@ge0" t "idx_t@ge0" t "lim_t@ge0" t "lm1@ge0" t "lb|lv" 16))
+         (sp1 (xa-be-x64-stb-map '(ge0 . "n0") t '(hi30 . "n0") t '(lb . "n0") 1 '(ge0 . "n_t") t '(hi30 . "n_t") t '(lb . "n_t") 8
+                '(ge0 . "idx_raw") t '(ge0 . "idx_t") t '(ge0 . "lim_t") t '(ge0 . "lm1") t '(lb . "lv") 16))
          (st-neg (xa-air-dsb-edge-cnt "idx_raw" "hi_t" 0 dm2 lm sp1))
          (st-tag (xa-air-dsb-edge-cnt "idx_t" "hi_tt" 0 dm2 lm sp1))
          (st-unt (xa-air-dsb-edge-cnt "idx_raw" "hi_u" 0 dm2 lm sp1))
-         (st-lb (xa-air-dsb-edge-cnt "lo_n" "idx_raw" 0 dm2 lm (put sp1 "ub|idx_raw" '("lv" . 1))))
+         (st-lb (xa-air-dsb-edge-cnt "lo_n" "idx_raw" 0 dm2 lm (put sp1 '(ub . "idx_raw") '("lv" . 1))))
          (cb0 (xa-air-mk-blk 0 "pre" nil (vec) (xa-air-mk-term "jump" '((blk-ref "hdr" ((var "n0") (var "idx_raw")))) nil nil) nil))
          (cb1 (xa-air-mk-blk 1 "hdr" '(("pn_n" "i64" nil) ("pn_i" "i64" nil)) (vec)
                 (xa-air-mk-term "jump" '((blk-ref "be" nil)) nil nil) '("loop-header")))
@@ -2716,9 +2716,9 @@
          (sd-unt (xa-air-dsb-lh-seed-counted bps '((var "n0") (var "idx_raw")) '((2 (var "n1") (var "p1"))) 1 cblks cid cpc dm2 st-unt))
          (sd-tag (xa-air-dsb-lh-seed-counted bps '((var "n_u") (var "idx_u")) '((2 (var "n1") (var "p1"))) 1 cblks cid cpc dm2 st-tag))
          (sd-lb (xa-air-dsb-lh-seed-counted bps '((var "n0") (var "idx_raw")) '((2 (var "n1") (var "p1_s"))) 1 (vec cb0 cb1 cb2s cb3) cid cpc dm2 st-lb))
-         (cnt-ok (and (has st-neg "cntubt|idx_raw") (not (has st-neg "cntub|idx_raw")) (not (has sd-neg "ub|pn_i"))
-                      (equal (get sd-unt "ub|pn_i") '("v:3" . 2)) (equal (get sd-tag "ub|pn_i") '("v:3" . 2))
-                      (equal (get sd-lb "lb|pn_i") 1)))
+         (cnt-ok (and (has st-neg '(cntubt . "idx_raw")) (not (has st-neg '(cntub . "idx_raw"))) (not (has sd-neg '(ub . "pn_i")))
+                      (equal (get sd-unt '(ub . "pn_i")) '("v:3" . 2)) (equal (get sd-tag '(ub . "pn_i")) '("v:3" . 2))
+                      (equal (get sd-lb '(lb . "pn_i")) 1)))
          ;; 2. H2 + fit61: counted `uiv2` returns `'f57` for wide step (`snn-wl` depth 3) and `'f50` for small step (`depth 1`).
          (mi xa-be-x64-stb-mi)
          (u-b0 (xa-air-mk-blk 0 "pre" nil
@@ -2823,13 +2823,13 @@
                    "cz3" '("l.shl" (var "cz") (imm-i 3)) "or56" '("l.or" (var "vb") (imm-i 56))
                    "nt" '("l.sub" (var "or56") (var "cz3")) "np" '("l.fix.word" (var "nt"))))
          (d-vb (xa-be-x64-stb-map "pn" '("vb")))
-         (d-sp0 (xa-be-x64-stb-map "ub3|a0" '("lv" . 8)))
+         (d-sp0 (xa-be-x64-stb-map '(ub3 . "a0") '("lv" . 8)))
          (ds-a (xa-air-dsb-lh-seed 1 0 (vec d-b0 d-b1 d-b2 d-b3) d-pm d-id d-pc d-def2 (map) d-vb d-sp0))
          (ds-b (xa-air-dsb-lh-seed 1 0 (vec d-b0 d-b1s d-b2 d-b3) d-pm d-id d-pc d-def2 (map) d-vb d-sp0))
-         (ds-c (xa-air-dsb-lh-seed 1 0 (vec d-b0 d-b1 d-b2 d-b3) d-pm d-id d-pc d-def2 (map) d-vb (put d-sp0 "lo50|a0" t))))
-    (and (equal (get ds-a "ub3|pn") '("lv" . 8)) (null (get ds-a "lo50|pn"))
-         (null (get ds-b "ub3|pn")) (null (get ds-b "lo50|pn"))
-         (equal (get ds-c "ub3|pn") '("lv" . 8)) (equal (get ds-c "lo50|pn") t))))
+         (ds-c (xa-air-dsb-lh-seed 1 0 (vec d-b0 d-b1 d-b2 d-b3) d-pm d-id d-pc d-def2 (map) d-vb (put d-sp0 '(lo50 . "a0") t))))
+    (and (equal (get ds-a '(ub3 . "pn")) '("lv" . 8)) (null (get ds-a '(lo50 . "pn")))
+         (null (get ds-b '(ub3 . "pn"))) (null (get ds-b '(lo50 . "pn")))
+         (equal (get ds-c '(ub3 . "pn")) '("lv" . 8)) (equal (get ds-c '(lo50 . "pn")) t))))
 
 ;; Direct O(P + |deps|) unit test on `xa-air-uiv2-wl-build` + `xa-air-uiv2-wl-run` over a `k`-slot hot-partner chain.
 (def- xa-be-x64-w15-uiv2-wl-chain-fill ((i i64) (k i64) js alive pnm dep)

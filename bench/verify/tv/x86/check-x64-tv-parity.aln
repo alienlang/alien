@@ -1,0 +1,332 @@
+#!/usr/bin/env alien-run
+;;; bench/verify/tv/x86/check-x64-tv-parity.aln -- Differential parity harness
+;;; coupling all 5 pinned Lean 4.36.0 x86-64 TV models (`X64Syntax`, `X64Decode`,
+;;; `X64Encode`, `X64Sem`, `X64Bridge`) against live `alien-compiler` (`xa-enc-inst-raw`)
+;;; and native `-O2` Alien execution (`movSIBStore16`, `movSIBLoad64`, `movSIBStore64`,
+;;; `shlx`, `shrx`, `sarx`, `decodeInstStream`, `alignMirItems`, and `checkMemWrite`).
+
+(import str :as s)
+(import sh :as sh)
+
+;; Locate Lean 4.36.0 deterministically (prefers ~/.elan v4.36.0, falls back to PATH).
+(def- find-lean-436 () -> str (!fs-ro !exec)
+  (let* ((home (sh/getenv-or "HOME" ""))
+         (elan (if (equal home "") "" (cat home "/.elan/toolchains/leanprover--lean4---v4.36.0/bin/lean"))))
+    (if (and (not (equal elan "")) (sh/exec-p elan))
+      elan
+      (s/trim (at (sh/exec-cmd '("sh" "-c" "command -v lean || true") "") 1)))))
+
+;; Ordered Lean 4.36.0 modules required to compile and import `X64Bridge`.
+(def- x64-tv-mods () -> (list (pair str str))
+  (list (cons "X64Syntax" "bench/verify/tv/x86/X64Syntax.lean")
+        (cons "X64Decode" "bench/verify/tv/x86/X64Decode.lean")
+        (cons "X64Encode" "bench/verify/tv/x86/X64Encode.lean")
+        (cons "X64Sem"    "bench/verify/tv/x86/X64Sem.lean")
+        (cons "X64Elf"    "bench/verify/tv/x86/X64Elf.lean")
+        (cons "X64Mir"    "bench/verify/tv/x86/X64Mir.lean")
+        (cons "X64Bridge" "bench/verify/tv/x86/X64Bridge.lean")))
+
+;; Hex byte formatter (2 lowercase hex digits).
+(def- hex-byte ((b i64)) -> str
+  (let ((ds "0123456789abcdef"))
+    (cat (sub ds (fxand (fxshr b 4) 15) (fx+ (fxand (fxshr b 4) 15) 1))
+         (sub ds (fxand b 15) (fx+ (fxand b 15) 1)))))
+
+;; Convert raw binary digest `raw` to lowercase hex string.
+(def- raw-to-hex ((raw str) (i i64) (acc (list str))) -> str
+  (if (fx>= i (len raw))
+    (string-join (reverse acc) "")
+    (raw-to-hex raw (fx+ i 1) (cons (hex-byte (byte raw i)) acc))))
+
+;; Concatenate `lean --version` and all 7 `.lean` source contents to form a tamper-proof SHA-256 cache key.
+(def- mods-cache-key ((lean-ver str) (mods (list (pair str str))) (acc (list str))) -> str !fs-ro
+  (if (null mods)
+    (raw-to-hex (sha256 (string-join (reverse acc) "\n@@\n")) 0 nil)
+    (let ((fp (cdar mods)))
+      (mods-cache-key lean-ver (cdr mods) (cons (cat fp ":" (read-file fp)) acc)))))
+
+;; True iff every `<Mod>.olean` exists and is non-empty inside `odir`.
+(def- oleans-ready-p ((odir str) (mods (list (pair str str)))) -> bool !fs-ro
+  (if (null mods) t
+    (let ((op (sh/path-join odir (cat (caar mods) ".olean"))))
+      (and (sh/file-p op) (oleans-ready-p odir (cdr mods))))))
+
+;; Build `.olean` files in topological order (`-j 2 -DwarningAsError=true`).
+(def- build-oleans ((lean-bin str) (odir str) (mods (list (pair str str)))) -> bool (!io !exec)
+  (if (null mods) t
+    (let* ((m (caar mods)) (fp (cdar mods))
+           (out-o (sh/path-join odir (cat m ".olean")))
+           (r (sh/exec-env (list (cons "LEAN_PATH" odir))
+                (list lean-bin "-j" "2" "-DwarningAsError=true" "-o" out-o fp) "")))
+      (if (fx= (at r 0) 0)
+        (build-oleans lean-bin odir (cdr mods))
+        (progn (print-err (cat "[FAIL] Lean build " fp ": " (at r 1) (at r 2))) nil)))))
+
+;; Ensure content-addressed `.olean` directory exists for exact current `X64*.lean` sources.
+(def- ensure-oleans ((lean-bin str) (tmp str) (mods (list (pair str str)))) -> str (!io !fs !fs-ro !exec)
+  (let* ((ver (s/trim (at (sh/exec-cmd (list lean-bin "--version") "") 1)))
+         (key (mods-cache-key ver mods (list ver)))
+         (croot "build/.x64_tv_parity_cache")
+         (cdir (sh/path-join croot key)))
+    (if (oleans-ready-p cdir mods)
+      cdir
+      (let ((bdir (sh/path-join tmp "olean_build")))
+        (sh/mkdir-p bdir)
+        (sh/mkdir-p croot)
+        (if (not (build-oleans lean-bin bdir mods))
+          ""
+          (progn
+            (sh/exec-cmd (list "sh" "-c" "mv -n \"$1\" \"$2\" 2>/dev/null || true" "mv-olean" bdir cdir) "")
+            (if (oleans-ready-p cdir mods) cdir bdir)))))))
+
+;; Unpack one `xa-enc-inst-raw` chunk word (`(cnt << 56) | le_bytes`) into hex tokens.
+(def- unpack-word ((w i64) (i i64) (n i64) (acc (list str))) -> (list str)
+  (if (fx>= i n) acc
+    (unpack-word w (fx+ i 1) n (cons (hex-byte (fxand (fxshr w (fx* i 8)) 255)) acc))))
+
+;; Parse decimal integer tokens from `(w_n ... w_0)` s-expr output of `xa-enc-inst-raw`.
+(def- parse-words-loop ((toks (list str)) (acc (list i64))) -> (list i64)
+  (if (null toks) acc
+    (let* ((t0 (s/replace-all (s/replace-all (car toks) "(" "") ")" ""))
+           (v (s/parse-uint t0)))
+      (parse-words-loop (cdr toks) (if (numberp v) (cons v acc) acc)))))
+
+;; Unpack reversed chunk list into space-joined hex string matching Lean output.
+(def- words-to-hex ((ws (list i64)) (acc (list str))) -> str
+  (if (null ws)
+    (string-join (reverse acc) " ")
+    (let* ((w (car ws)) (cnt (fxand (fxshr w 56) 255)))
+      (words-to-hex (cdr ws) (unpack-word w 0 cnt acc)))))
+
+;; Query live `build/alien-compiler --call xa-enc-inst-raw` for one MIR instruction string.
+(def- compiler-enc-hex ((mir-ins str)) -> str !exec
+  (let ((r (sh/exec-cmd (list "build/alien-compiler" "--call" "xa-enc-inst-raw"
+                              "--args" (cat "(" mir-ins " 0 nil nil)")) "")))
+    (if (not (fx= (at r 0) 0)) ""
+      (words-to-hex (parse-words-loop (s/split-ws (s/trim (at r 1))) nil) nil))))
+
+;; Verify one pinned Lean model file exists, is non-empty, and contains its expected Tier-1 symbol.
+(def- check-one-model ((p str) (sym-tok str)) -> bool (!io !fs-ro)
+  (let ((raw (read-file p)))
+    (if (and (fx> (len raw) 0) (s/contains raw sym-tok))
+      t
+      (progn (print-err (cat "[FAIL] check-x64-tv-parity: missing symbol " sym-tok " in " p)) nil))))
+
+;; Lean 4.36.0 differential probe exercising `X64Syntax`, `X64Decode`, `X64Encode`, `X64Sem` (`stepX64`),
+;; and `X64Bridge` (`decodeInstStream`, `matchSingleMirInst`, `alignMirItems`, `checkMemWrite`).
+(def- lean-probe-part1 () -> str
+  (cat
+    "import X64Syntax\nimport X64Decode\nimport X64Encode\nimport X64Sem\nimport X64Bridge\n"
+    "open Alien.Tv.X64\n"
+    "def hex2 (b : UInt8) : String :=\n"
+    "  let ds := \"0123456789abcdef\".toList\n"
+    "  String.ofList [ds[(b.toNat >>> 4) &&& 15]!, ds[b.toNat &&& 15]!]\n"
+    "def fmtBs (bs : List UInt8) : String := String.intercalate \" \" (bs.map hex2)\n"
+    "def hex64 (v : BitVec 64) : String :=\n"
+    "  let rec go (k : Nat) (acc : List String) : List String :=\n"
+    "    match k with\n"
+    "    | 0 => acc\n"
+    "    | j + 1 => go j (hex2 ((v >>> (j * 8)).toNat &&& 255).toUInt8 :: acc)\n"
+    "  String.join (go 8 []).reverse\n"
+    "def cases : List X64Inst :=\n"
+    "  [ .movSIBStore16 { base := .rcx, idx := .rdi, sc := 0#2, disp := 0#32 } .rax\n"
+    "  , .movSIBStore16 { base := .r13, idx := .r12, sc := 0#2, disp := 16#32 } .r15\n"
+    "  , .movSIBLoad64 .rax { base := .rdi, idx := .r12, sc := 3#2, disp := 0#32 }\n"
+    "  , .movSIBStore64 { base := .r13, idx := .r12, sc := 3#2, disp := 16#32 } .r15\n"
+    "  , .bmi2Shift64 .shlx .rax .rdi .rsi\n"
+    "  , .bmi2Shift64 .shrx .r8 .r9 .r10\n"
+    "  , .bmi2Shift64 .sarx .r14 .r15 .rcx ]\n"
+    "def baseMem : X64Mem :=\n"
+    "  let initBytes : List (Prod Nat UInt8) :=\n"
+    "    [ (0x500008, 0xaa), (0x500009, 0xbb), (0x50000a, 0xcc), (0x50000b, 0xdd)\n"
+    "    , (0x500024, 0xee), (0x500025, 0xff), (0x500026, 0x12), (0x500027, 0x34)\n"
+    "    , (0x500028, 0x10), (0x500029, 0x32), (0x50002a, 0x54), (0x50002b, 0x76)\n"
+    "    , (0x50002c, 0x98), (0x50002d, 0xba), (0x50002e, 0xdc), (0x50002f, 0xfe) ]\n"
+    "  { bytes := fun a =>\n"
+    "      let n := a.toNat\n"
+    "      if 0x500000 <= n && n < 0x500040 then\n"
+    "        match initBytes.find? (fun p => p.1 == n) with\n"
+    "        | some p => some (p.2, .rw)\n"
+    "        | none   => some (0x5a, .rw)\n"
+    "      else none\n"
+    "  , tc := fun _ => none }\n"
+    "def mkSt (rs : List (Prod Reg64 (BitVec 64))) : X64State :=\n"
+    "  { rip := 0x4000C0#64\n"
+    "  , regs := fun r => match rs.find? (fun p => p.1 == r) with | some p => Val64.defined p.2 | none => Val64.defined 0#64\n"
+    "  , flags := X64Flags.allUndef, mem := baseMem }\n"))
+
+;; Second half of Lean 4.36.0 differential probe (`stepX64` + `X64Bridge` stream/alignment/write checks).
+(def- lean-probe-part2 () -> str
+  (cat
+    "def runSemCase (idx : Nat) (xi : X64Inst) (ln : Nat) : Except String (BitVec 64) :=\n"
+    "  let hw : CpuFeatures := { hasPopcnt := true, hasBmi1 := true, hasBmi2 := true }\n"
+    "  let shIn : BitVec 64 := 0x80000000000000f5#64\n"
+    "  match idx with\n"
+    "  | 0 => match stepX64 hw (mkSt [(.rcx, 0x500000#64), (.rdi, 8#64), (.rax, 0x1122334455667788#64)]) xi ln with\n"
+    "         | .ok s1 => match s1.mem.readU32 false 0x500008#64 with | .ok w => .ok (BitVec.zeroExtend 64 w) | _ => .error \"c0 rd\"\n"
+    "         | _ => .error \"c0 step\"\n"
+    "  | 1 => match stepX64 hw (mkSt [(.r13, 0x500010#64), (.r12, 4#64), (.r15, 0xdeadbeefcafebabe#64)]) xi ln with\n"
+    "         | .ok s1 => match s1.mem.readU32 false 0x500024#64 with | .ok w => .ok (BitVec.zeroExtend 64 w) | _ => .error \"c1 rd\"\n"
+    "         | _ => .error \"c1 step\"\n"
+    "  | 2 => match stepX64 hw (mkSt [(.rdi, 0x500008#64), (.r12, 4#64)]) xi ln with\n"
+    "         | .ok s1 => if (s1.regs .rax).isDefined then .ok (s1.regs .rax).val else .error \"c2 undef\"\n"
+    "         | _ => .error \"c2 step\"\n"
+    "  | 3 => match stepX64 hw (mkSt [(.r13, 0x500010#64), (.r12, 2#64), (.r15, 0x0123456789abcdef#64)]) xi ln with\n"
+    "         | .ok s1 => match s1.mem.readU64 false 0x500030#64, s1.mem.readU8 false 0x500038#64 with\n"
+    "                     | .ok w, .ok 0x5a#8 => .ok w | _, _ => .error \"c3 rd\"\n"
+    "         | _ => .error \"c3 step\"\n"
+    "  | 4 => match stepX64 hw (mkSt [(.rdi, shIn), (.rsi, 4#64)]) xi ln with\n"
+    "         | .ok s1 => if (s1.regs .rax).isDefined then .ok (s1.regs .rax).val else .error \"c4 undef\"\n"
+    "         | _ => .error \"c4 step\"\n"
+    "  | 5 => match stepX64 hw (mkSt [(.r9, shIn), (.r10, 4#64)]) xi ln with\n"
+    "         | .ok s1 => if (s1.regs .r8).isDefined then .ok (s1.regs .r8).val else .error \"c5 undef\"\n"
+    "         | _ => .error \"c5 step\"\n"
+    "  | 6 => match stepX64 hw (mkSt [(.r15, shIn), (.rcx, 4#64)]) xi ln with\n"
+    "         | .ok s1 => if (s1.regs .r14).isDefined then .ok (s1.regs .r14).val else .error \"c6 undef\"\n"
+    "         | _ => .error \"c6 step\"\n"
+    "  | _ => .error \"bad idx\"\n"
+    "def checkBridgeChecks (allBs : List UInt8) : IO Unit := do\n"
+    "  if (decodeInstStream 0 [0x0f, 0x05]).isSome then throw (IO.userError \"syscall accepted\")\n"
+    "  let dec7 <- match decodeInstStream 0 allBs with | some d => pure d | none => throw (IO.userError \"decodeInstStream failed\")\n"
+    "  if dec7.length != cases.length || dec7.map (fun t => t.2.1) != cases then throw (IO.userError \"decodeInstStream mismatch\")\n"
+    "  let symIdx : SymIndex := { userFnsByVA := .leaf, stubsByVA := .leaf, stubsByName := .leaf, jtblsByVA := .leaf, labelsByName := .leaf, initProgramVA := 0x400160#64 }\n"
+    "  let elfStm := dec7.map (fun (off, ins, ln) => (BitVec.ofNat 64 (elfBaseVA + off), ins, ln))\n"
+    "  let mirItms := cases.map (fun ins => X64MirItem.inst ins none)\n"
+    "  let i0 := cases.getD 0 .ret\n"
+    "  let i3 := cases.getD 3 .ret\n"
+    "  if (matchSingleMirInst .ret i0 0x4000C0#64 5 none).isSome then throw (IO.userError \"matchSingleMirInst neg\")\n"
+    "  match alignMirItems symIdx mirItms elfStm [] with\n"
+    "  | some al => if al.length != cases.length then throw (IO.userError \"alignMirItems len\")\n"
+    "  | none    => throw (IO.userError \"alignMirItems failed\")\n"
+    "  let dfn : X64MirFn := { name := \"p\", codeStartVA := 0x4000C0#64, codeEndVA := 0x400100#64, arity := 0, retShape := 1, maxGcSlots := 0, items := [] }\n"
+    "  let bst : BlockExecState := { fs := FrameState.entry 0, stackInit := [], extraSafe := SafePrefixTree.reset 0, flagDef := FlagMask.empty, bmi2Known := true, jtblBound := none, r11Poison := true, prov := [(.rcx, .rawHeapPtrInit 64), (.rdi, .const64 8#64 false), (.r13, .rawHeapPtrInit 64), (.r12, .const64 2#64 false)], savedCalleeRegs := [], nonzeroRegs := [], afterNoReturnCall := false, pendingBmi2Cmp := false, pendingJtblCmp := none, pendingZeroCmp := none, pendingTzcnt := none }\n"
+    "  if !(checkMemWrite dfn bst i0).isSome then throw (IO.userError \"checkMemWrite store16 pos\")\n"
+    "  if !(checkMemWrite dfn bst i3).isSome then throw (IO.userError \"checkMemWrite store64 pos\")\n"
+    "  if (checkMemWrite dfn bst (.movSIBStore16 { base := .rcx, idx := .rdi, sc := 0#2, disp := BitVec.ofInt 32 (-4) } .rax)).isSome then throw (IO.userError \"checkMemWrite hdr neg\")\n"
+    "  if (checkMemWrite dfn bst (.movSIBStore64 { base := .r13, idx := .r12, sc := 3#2, disp := 48#32 } .r15)).isSome then throw (IO.userError \"checkMemWrite oob neg\")\n"
+    "def main : IO Unit := do\n"
+    "  if !isIntervalCanonicalLA48 0x400000#64 2 then throw (IO.userError \"LA48 check failed\")\n"
+    "  let mut allBs : List UInt8 := []\n"
+    "  let mut idx : Nat := 0\n"
+    "  for xi in cases do\n"
+    "    if !xi.wfInst then throw (IO.userError \"wfInst failed\")\n"
+    "    let bs := encodeInstRaw xi\n"
+    "    allBs := allBs ++ bs\n"
+    "    match decodeBytes bs, runSemCase idx xi bs.length with\n"
+    "    | some (xi', n), .ok v =>\n"
+    "      if xi' != xi || n != bs.length then throw (IO.userError \"roundtrip mismatch\")\n"
+    "      IO.println (fmtBs bs ++ \"|\" ++ hex64 v)\n"
+    "    | _, .error e => throw (IO.userError (\"sem: \" ++ e))\n"
+    "    | none, _ => throw (IO.userError \"decodeBytes failed\")\n"
+    "    idx := idx + 1\n"
+    "  checkBridgeChecks allBs\n"))
+
+;; Native `-O2` Alien execution probe computing all 7 concrete post-states with runtime-opaque shift counts/indices.
+(def- alien-sem-probe-src () -> str
+  (cat
+    "(def- hex2 (b) -> str\n"
+    "  (let ((ds \"0123456789abcdef\") (n (if (fixnump b) b 0)))\n"
+    "    (cat (sub ds (fxand (fxshr n 4) 15) (fx+ (fxand (fxshr n 4) 15) 1))\n"
+    "         (sub ds (fxand n 15) (fx+ (fxand n 15) 1)))))\n"
+    "(def- hex64 (w) -> str\n"
+    "  (let* ((b7 (u64->i64 (u64-and (u64-shr w 56) (u64 255))))\n"
+    "         (b6 (u64->i64 (u64-and (u64-shr w 48) (u64 255))))\n"
+    "         (b5 (u64->i64 (u64-and (u64-shr w 40) (u64 255))))\n"
+    "         (b4 (u64->i64 (u64-and (u64-shr w 32) (u64 255))))\n"
+    "         (b3 (u64->i64 (u64-and (u64-shr w 24) (u64 255))))\n"
+    "         (b2 (u64->i64 (u64-and (u64-shr w 16) (u64 255))))\n"
+    "         (b1 (u64->i64 (u64-and (u64-shr w 8) (u64 255))))\n"
+    "         (b0 (u64->i64 (u64-and w (u64 255)))))\n"
+    "    (cat (hex2 b7) (hex2 b6) (hex2 b5) (hex2 b4) (hex2 b3) (hex2 b2) (hex2 b1) (hex2 b0))))\n"
+    "(def- mk-buf () -> !u8-vec\n"
+    "  (let* (((b !u8-vec) (u8-vec-make 64 90))\n"
+    "         ((b !u8-vec) (u8-vec-set-u32 b 8 3721182122))\n"
+    "         ((b !u8-vec) (u8-vec-set-u32 b 36 873660398))\n"
+    "         ((b !u8-vec) (u8-vec-set-u32 b 40 1985229328)))\n"
+    "    (u8-vec-set-u32 b 44 4275878552)))\n"
+    "(def xa-cli-main () -> i64 !io\n"
+    "  (let* ((z (fxshr (len (sys-argv)) 30))\n"
+    "         (c (fx+ 4 z))\n"
+    "         (sh-in (u64-or (u64-shl (u64 2147483648) (fx+ 32 z)) (u64 (fx+ 245 z))))\n"
+    "         ((m0 !u8-vec) (u8-vec-set-u16 (mk-buf) (fx+ 8 z) (fx+ 30600 z)))\n"
+    "         (v0 (u64 (u8-vec-u32-at m0 8)))\n"
+    "         ((m1 !u8-vec) (u8-vec-set-u16 (mk-buf) (fx+ (fx+ 16 (fx+ 4 z)) 16) (fx+ 47806 z)))\n"
+    "         (v1 (u64 (u8-vec-u32-at m1 36)))\n"
+    "         ((m2 !u8-vec) (mk-buf))\n"
+    "         (v2 (u8-vec-u64-at m2 (fx+ 8 (fx* (fx+ 4 z) 8))))\n"
+    "         ((m3 !u8-vec) (mk-buf))\n"
+    "         (st-v (u64-or (u64-shl (u64 19088743) (fx+ 32 z)) (u64 2309737967)))\n"
+    "         ((m3 !u8-vec) (u8-vec-set-u64 m3 (fx+ 32 (fx+ 16 z)) st-v))\n"
+    "         (v3 (if (fx= (u8-vec-ref m3 56) 90) (u8-vec-u64-at m3 48) (u64 0)))\n"
+    "         (v4 (u64-shl sh-in c))\n"
+    "         (v5 (u64-shr sh-in c))\n"
+    "         (v6 (u64-sar sh-in c)))\n"
+    "    (print (hex64 v0)) (print (hex64 v1)) (print (hex64 v2)) (print (hex64 v3))\n"
+    "    (print (hex64 v4)) (print (hex64 v5)) (print (hex64 v6))\n"
+    "    0))\n"))
+
+;; Compile (on Linux x86_64) or run native `-O2` Alien semantics probe, returning its 7 output lines.
+(def- run-native-sem-probe ((tmp str)) -> (list str) (!io !fs !exec)
+  (let* ((sf (sh/path-join tmp "native_sem.aln"))
+         (ef (sh/path-join tmp "native_sem.elf"))
+         (_w (write-file sf (alien-sem-probe-src)))
+         (unm (s/trim (at (sh/exec-cmd '("uname" "-sm") "") 1)))
+         (r (if (equal unm "Linux x86_64")
+              (let ((cb (sh/exec-cmd (list "build/alien" "-O2" "--file" sf "--out-elf" ef) "")))
+                (if (fx= (at cb 0) 0) (sh/exec-cmd (list ef) "") cb))
+              (sh/exec-cmd (list "build/alien-run" sf) ""))))
+    (if (fx= (at r 0) 0)
+      (s/split-lines (s/trim (at r 1)))
+      (progn (print-err (cat "[FAIL] native Alien sem probe: " (at r 1) (at r 2))) nil))))
+
+;; Compare each `<hex-bytes>|<hex16-post>` Lean line against live `xa-enc-inst-raw` AND native `-O2` Alien execution.
+(def- compare-lines ((lean-lns (list str)) (mirs (list str)) (sem-lns (list str))) -> bool (!io !exec)
+  (cond
+    ((and (null lean-lns) (null mirs) (null sem-lns)) t)
+    ((or (null lean-lns) (null mirs) (null sem-lns)) nil)
+    (t (let* ((parts (s/split-str (s/trim (car lean-lns)) "|"))
+              (lh (if (pairp parts) (s/trim (car parts)) ""))
+              (lv (if (and (pairp parts) (pairp (cdr parts))) (s/trim (cadr parts)) ""))
+              (ch (compiler-enc-hex (car mirs)))
+              (nv (s/trim (car sem-lns))))
+         (cond
+           ((not (and (fx> (len lh) 0) (equal lh ch)))
+            (print-err (cat "[FAIL] enc mismatch on " (car mirs) ": lean=" lh " comp=" ch))
+            nil)
+           ((not (and (fx= (len lv) 16) (equal lv nv)))
+            (print-err (cat "[FAIL] stepX64 mismatch on " (car mirs) ": lean=" lv " native=" nv))
+            nil)
+           (t (compare-lines (cdr lean-lns) (cdr mirs) (cdr sem-lns))))))))
+
+;; CLI entry point (`--check`).
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
+  (let ((args (cli-args)))
+    (if (not (or (null args) (equal args '("--check"))))
+      (progn (print-err "usage: check-x64-tv-parity.aln [--check]") 2)
+      (let* ((ok-src (and (check-one-model "bench/verify/tv/x86/X64Syntax.lean" "movSIBStore16")
+                          (check-one-model "bench/verify/tv/x86/X64Decode.lean" "decodeBytes")
+                          (check-one-model "bench/verify/tv/x86/X64Encode.lean" "encodeInstRaw")
+                          (check-one-model "bench/verify/tv/x86/X64Sem.lean" "stepX64")
+                          (check-one-model "bench/verify/tv/x86/X64Bridge.lean" "decodeInstStream")))
+             (mods (x64-tv-mods))
+             (mirs '("(389 1 7 0 0)" "(389 13 12 15 16)" "(44 0 7 12 0)"
+                     "(45 13 12 15 16)" "(384 0 7 6)" "(385 8 9 10)" "(386 14 15 1)"))
+             (lean-bin (find-lean-436)))
+        (if (or (equal lean-bin "") (not ok-src))
+          1
+          (sh/with-temp-dir "x64-tv-par"
+            (lambda ((tmp str)) -> i64
+              (let ((odir (ensure-oleans lean-bin tmp mods))
+                    (pf (sh/path-join tmp "Probe.lean")))
+                (if (equal odir "")
+                  1
+                  (progn
+                    (write-file pf (cat (lean-probe-part1) (lean-probe-part2)))
+                    (let* ((lr (sh/exec-env (list (cons "LEAN_PATH" odir)) (list lean-bin "--run" pf) ""))
+                           (lns (if (fx= (at lr 0) 0) (s/split-lines (s/trim (at lr 1))) nil))
+                           (slns (if (fx= (at lr 0) 0) (run-native-sem-probe tmp) nil)))
+                      (if (and (fx= (at lr 0) 0) (compare-lines lns mirs slns))
+                        (progn
+                          (print "[PASS] check-x64-tv-parity: 7/7 Lean X64{Syntax..Bridge} stepX64 + bridge + native parity")
+                          0)
+                        (progn (print-err (cat "[FAIL] Lean probe: " (at lr 1) (at lr 2))) 1)))))))))))))

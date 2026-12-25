@@ -1076,8 +1076,8 @@
                     (eq (xa-air-v-op-tag (nth 1 dv)) 'var) (eq (xa-air-v-op-tag (nth 2 dv)) 'var)))
         nil
         (let* ((a (xa-air-v-op-arg1 (nth 1 dv))) (b (xa-air-v-op-arg1 (nth 2 dv)))
-               (lba (get span-m (cat "lb|" a)))
-               (has-ub (or (has fit-m a) (has span-m (cat "f57|" a)) (has span-m (cat "f57u|" a)) (has span-m (cat "ub|" a))))
+               (lba (get span-m (cons 'lb a)))
+               (has-ub (or (has fit-m a) (has span-m (cons 'f57 a)) (has span-m (cons 'f57u a)) (has span-m (cons 'ub a))))
                (dub (if (and (numberp lba) (fx>= lba 0) has-ub)
                       (xa-air-dsb-dist-ub-wl (list (cons b 3)) def-m 0 12) -1)))
           (and (fx>= dub 0) (fx>= lba dub)))))))
@@ -2325,10 +2325,9 @@
          (vr (xa-air-verify-mod m1)))
     (if (null (car vr)) (error (cat "air-verify: " (car (cadr vr))))
       (progn (write-file out-path (xa-air-print-mod m1)) t))))
-;; Refine half-bounded interval `rm` along true (`pol=t`) or false (`pol=nil`) branch edge of `(op a b)`.
-;; Handles signed `l.lt/le/gt/ge/eq/ne` and unsigned `l.ult/ule/ugt/uge` (when the bound is proven `>= 0`).
-;; Under `-O2` (`bidir-p = t`), refines both LHS and RHS; under `-O1`/`-Os`, refines LHS else RHS (zero extra cost).
-(def- xa-air-ipa-lr-edge-u (op av bv ra rb rm bidir-p)
+
+;; Unsigned comparison edge refinement helper for `xa-air-ipa-lr-edge-rm-opt` with `-O2` sum tightening.
+(def- xa-air-ipa-lr-edge-u (op av bv ra rb rm addk-m bidir-p)
   (let* ((do-a (and (not (null av)) (pairp rb) (not (null (car rb))) (>= (car rb) 0)
                     (not (null (cdr rb))) (<= (cdr rb) 9223372036854775807)
                     (or (equal op "l.ule") (and (equal op "l.ult") (>= (cdr rb) 1)))))
@@ -2337,8 +2336,10 @@
                        (uhi (if (equal op "l.ule") (cdr rb) (- (cdr rb) 1)))
                        (nlo (if (or (null lo0) (< lo0 0)) 0 lo0))
                        (nhi (if (or (null hi0) (< uhi hi0)) uhi hi0)))
-                  (if (and (xa-air-ipa-lr-rng-ok-p nlo nhi) (not (equal (get rm av) (cons nlo nhi))))
-                    (put rm av (cons nlo nhi)) rm))))
+                  (if (xa-air-ipa-lr-rng-ok-p nlo nhi)
+                    (let ((r1 (if (equal (get rm av) (cons nlo nhi)) rm (put rm av (cons nlo nhi)))))
+                      (if bidir-p (xa-air-ipa-lr-tighten-sum-ub av nhi r1 addk-m 2) r1))
+                    rm))))
          (do-b (and (not (null bv)) (or bidir-p (not do-a)) (pairp ra) (not (null (car ra))) (>= (car ra) 0)
                     (not (null (cdr ra))) (<= (cdr ra) 9223372036854775807)
                     (or (equal op "l.uge") (and (equal op "l.ugt") (>= (cdr ra) 1))))))
@@ -2347,8 +2348,10 @@
              (uhi (if (equal op "l.uge") (cdr ra) (- (cdr ra) 1)))
              (nlo (if (or (null lo0) (< lo0 0)) 0 lo0))
              (nhi (if (or (null hi0) (< uhi hi0)) uhi hi0)))
-        (if (and (xa-air-ipa-lr-rng-ok-p nlo nhi) (not (equal (get rm1 bv) (cons nlo nhi))))
-          (put rm1 bv (cons nlo nhi)) rm1)))))
+        (if (xa-air-ipa-lr-rng-ok-p nlo nhi)
+          (let ((r2 (if (equal (get rm1 bv) (cons nlo nhi)) rm1 (put rm1 bv (cons nlo nhi)))))
+            (if bidir-p (xa-air-ipa-lr-tighten-sum-ub bv nhi r2 addk-m 2) r2))
+          rm1)))))
 ;; Refine integer range map `rm` along branch edge `(ci, pol)` for signed/unsigned comparisons (`bidir-p` enables both sides).
 (def xa-air-ipa-lr-edge-rm-opt (ci pol rm addk-m bidir-p)
   (if (not (pairp ci))
@@ -2378,7 +2381,7 @@
                (do-a (and (not (null av)) (pairp rb))))
           (cond
             ((or (eq ra 'bot) (eq rb 'bot)) rm)
-            ((fx= (byte op 2) 117) (xa-air-ipa-lr-edge-u op av bv ra rb rm bidir-p))
+            ((fx= (byte op 2) 117) (xa-air-ipa-lr-edge-u op av bv ra rb rm addk-m bidir-p))
             (t
              (let* ((rm1 (if do-a
                            (let* ((lo0 (if (pairp ra) (car ra) nil)) (hi0 (if (pairp ra) (cdr ra) nil)) (blo (car rb)) (bhi (cdr rb))
@@ -2389,7 +2392,10 @@
                                              ((and (equal op "l.lt") (not (null bhi)) (> bhi -4611686018427387904)) (let ((thi (- bhi 1))) (if (or (null hi0) (< thi hi0)) thi hi0)))
                                              ((and (equal op "l.ne") (not (null blo)) (not (null bhi)) (= blo bhi) (not (null hi0)) (= hi0 bhi)) (- hi0 1)) (t hi0))))
                              (if (and (xa-air-ipa-lr-rng-ok-p nlo nhi) (not (equal (get rm av) (cons nlo nhi))))
-                               (put rm av (cons nlo nhi)) rm))
+                               (let ((r1 (put rm av (cons nlo nhi))))
+                                 (if (and bidir-p (not (null nhi)) (or (null hi0) (< nhi hi0)))
+                                   (xa-air-ipa-lr-tighten-sum-ub av nhi r1 addk-m 2) r1))
+                               rm))
                            rm))
                     (do-b (and (not (null bv)) (or bidir-p (not do-a))))
                     (ra1 (if (and do-b (pairp ra)) (if (not (eq rm1 rm)) (xa-air-ipa-lr-i64-rng a rm1 addk-m) ra) nil)))
@@ -2404,7 +2410,10 @@
                                    ((and (equal sop "l.lt") (not (null ahi)) (> ahi -4611686018427387904)) (let ((thi (- ahi 1))) (if (or (null hi0) (< thi hi0)) thi hi0)))
                                    ((and (equal sop "l.ne") (not (null alo)) (not (null ahi)) (= alo ahi) (not (null hi0)) (= hi0 ahi)) (- hi0 1)) (t hi0))))
                    (if (and (xa-air-ipa-lr-rng-ok-p nlo nhi) (not (equal (get rm1 bv) (cons nlo nhi))))
-                     (put rm1 bv (cons nlo nhi)) rm1))
+                     (let ((r2 (put rm1 bv (cons nlo nhi))))
+                       (if (and bidir-p (not (null nhi)) (or (null hi0) (< nhi hi0)))
+                         (xa-air-ipa-lr-tighten-sum-ub bv nhi r2 addk-m 2) r2))
+                     rm1))
                  rm1)))))))))
 ;; Legacy 4-argument single-sided wrapper over `xa-air-ipa-lr-edge-rm-opt`.
 (def xa-air-ipa-lr-edge-rm (ci pol rm addk-m) (xa-air-ipa-lr-edge-rm-opt ci pol rm addk-m nil))
@@ -2502,6 +2511,49 @@
                               (or (has cands tn) (let ((pt (xa-air-wproof-partner tn))) (and (not (null pt)) (has cands pt))))))))
               (xa-air-ipa-ub-cand-iv-need-p iv 0 (vec-len iv) cands))
         t (xa-air-ipa-ub-cand-need-pri-p blks (fx+ b 1) nb cands b0nm)))))
+
+;; Scan staying non-cold instructions of `iv` recording container bases (`mb`) and read counts (`rc`).
+(def- xa-air-licm-hdr-scan-iv ((iv vec) (i i64) (n i64) hs amap valtbl (blocks vec) mb rc)
+  (if (fx>= i n) (cons mb rc)
+    (let ((ins (vec-ref iv i)))
+      (if (xa-air-opt-licm-moved-p ins hs)
+        (xa-air-licm-hdr-scan-iv iv (fx+ i 1) n hs amap valtbl blocks mb rc)
+        (let* ((op (xa-air-opt-licm-opstr (xa-air-inst-op ins))) (as (xa-air-inst-args ins))
+               (b1 (if (and (or (equal op "l.loadx") (equal op "l.storex") (equal op "l.store")
+                                (equal op "v.load") (equal op "v.store") (equal op "call.rt"))
+                            (pairp (cdr as)) (xa-air-opt-licm-var-p (nth 1 as)))
+                     (let ((rt (xa-air-opt-licm-root-base (nth 1 (nth 1 as)) amap valtbl blocks 0)))
+                       (if (null rt) mb (put mb rt t)))
+                     mb))
+               (b2 (if (and (equal op "call.rt") (pairp (cddr as)) (xa-air-opt-licm-var-p (nth 2 as)))
+                     (let ((rt (xa-air-opt-licm-root-base (nth 1 (nth 2 as)) amap valtbl blocks 0)))
+                       (if (null rt) b1 (put b1 rt t)))
+                     b1))
+               (vs (xa-air-opt-licm-term-vars as nil)))
+          (xa-air-licm-hdr-scan-iv iv (fx+ i 1) n hs amap valtbl blocks b2 (xa-air-licm-hdr-inc-vs vs amap rc)))))))
+
+;; Increment `rc` for each resolved variable name in `vs`.
+(def- xa-air-licm-hdr-inc-vs (vs amap rc)
+  (if (null vs) rc
+    (let* ((av (get amap (car vs))) (v (if (xa-air-opt-licm-var-p av) (nth 1 av) (car vs))) (k (get rc v)))
+      (xa-air-licm-hdr-inc-vs (cdr vs) amap (put rc v (if (numberp k) (fx+ k 1) 1))))))
+
+;; Scan non-cold loop body blocks `bids` collecting staying memory-op bases and variable read counts.
+(def- xa-air-licm-hdr-scan-bids (bids bm hs amap (blocks vec) valtbl mb rc)
+  (if (null bids) (cons mb rc)
+    (let* ((blk (vec-ref blocks (car bids))) (iv (get bm (car bids))) (tm (xa-air-blk-term blk)))
+      (if (xa-air-opt-licm-tag-p (xa-air-blk-attrs blk) "cold")
+        (xa-air-licm-hdr-scan-bids (cdr bids) bm hs amap blocks valtbl mb rc)
+        (let* ((r1 (xa-air-licm-hdr-scan-iv iv 0 (vec-len iv) hs amap valtbl blocks mb rc))
+               (rc2 (if (null tm) (cdr r1) (xa-air-licm-hdr-inc-vs (xa-air-opt-licm-term-vars (xa-air-term-args tm) nil) amap (cdr r1)))))
+          (xa-air-licm-hdr-scan-bids (cdr bids) bm hs amap blocks valtbl (car r1) rc2))))))
+
+;; Prioritize invariant container base/length `l.load`s used by staying in-loop memory ops under `reg_pressure_cap`.
+(def xa-air-opt-licm-exempt-hdr-base (us0 opt bids bm hs amap (blocks vec) valtbl has-call)
+  (if (or (null us0) (fx= (map-len opt) 0)) opt
+    (let ((sc (xa-air-licm-hdr-scan-bids bids bm hs amap blocks valtbl (map) (map))))
+      (if (fx= (map-len (car sc)) 0) opt
+        (xa-air-licm-exempt-hdr-walk us0 opt (car sc) (cdr sc) (xa-air-opt-licm-need-set us0 (map)) amap blocks valtbl has-call)))))
 ;; ============================================================================
 ;; Pass 1: Zero-Call Inline `u64->val` / `i64->val` Guarded by `fixnump` (-O2)
 ;; ============================================================================

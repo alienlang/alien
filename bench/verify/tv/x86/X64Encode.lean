@@ -1,3 +1,5 @@
+-- @alien-proof: pinned-model
+-- @alien-diff-harness: bench/verify/tv/x86/check-x64-tv-parity.aln
 /-
   X64Encode.lean -- Clean-room Lean 4.36.0 (Init-only) canonical x86-64 encoder and
   bidirectional canonical round-trip proofs (`decode_encode_roundtrip` and
@@ -575,6 +577,7 @@ def encodeInstRaw : X64Inst → List UInt8
   | .movSIBStore64 addr src => [packRex true src.hi addr.idx.hi addr.base.hi, 0x89] ++ encodeSibDispTail src.lo addr
   | .movSIBLoad32 dst addr => optRexW0 dst.hi addr.idx.hi addr.base.hi ++ [0x8B] ++ encodeSibDispTail dst.lo addr
   | .movSIBStore32 addr src => optRexW0 src.hi addr.idx.hi addr.base.hi ++ [0x89] ++ encodeSibDispTail src.lo addr
+  | .movSIBStore16 addr src => [0x66] ++ optRexW0 src.hi addr.idx.hi addr.base.hi ++ [0x89] ++ encodeSibDispTail src.lo addr
   | .movSIBStore8 addr src => [packRex false src.hi addr.idx.hi addr.base.hi, 0x88] ++ encodeSibDispTail src.lo addr
   | .movZX8SIB64 dst addr => [packRex true dst.hi addr.idx.hi addr.base.hi, 0x0F, 0xB6] ++ encodeSibDispTail dst.lo addr
   | .movZX16SIB64 dst addr => [packRex true dst.hi addr.idx.hi addr.base.hi, 0x0F, 0xB7] ++ encodeSibDispTail dst.lo addr
@@ -878,6 +881,10 @@ private theorem decodeBytes_nop (k : Fin 10) (tail : List UInt8) :
 private theorem decode66_rexW0_mem (r b : Bool) (tail : List UInt8) (hRB : r || b = true) :
     decode66 (packRex false r false b :: tail) = decode66Body true { w := false, r := r, x := false, b := b } 2 tail := by
   cases r <;> cases b <;> simp_all <;> rfl
+
+private theorem decode66_rexW0_sib (r x b : Bool) (tail : List UInt8) (hRXB : (r || x || b) = true) :
+    decode66 (packRex false r x b :: tail) = decode66Body true { w := false, r := r, x := x, b := b } 2 tail := by
+  cases r <;> cases x <;> cases b <;> simp_all <;> rfl
 
 private theorem decodeVexC4_bmi2_aux (op : Bmi2ShiftOp) (dh sh : Bool) (dl sl : BitVec 3) (cnt : Reg64) (tail : List UInt8) :
     let pp : Nat := match op with | .shlx => 1 | .sarx => 2 | .shrx => 3
@@ -1527,7 +1534,8 @@ private theorem d66_89 (t : List UInt8) :
     decode66 (0x89 :: t) =
       match decodeMemTail false false t with
       | some (regLo, .baseDisp a, mLen, _) => some (.movMR16 a (Reg64.ofHiLo false regLo), 1 + 1 + mLen)
-      | _ => none := rfl
+      | some (regLo, .sibDisp a, mLen, _)  => some (.movSIBStore16 a (Reg64.ofHiLo false regLo), 1 + 1 + mLen)
+      | none => none := rfl
 
 private theorem d66_83 (t : List UInt8) :
     decode66 (0x83 :: t) =
@@ -1643,13 +1651,13 @@ theorem decode_encode_roundtrip_append (ins : X64Inst) (bs tail : List UInt8)
       · simp only [Bool.false_or, Bool.false_eq_true, ↓reduceIte, List.nil_append, List.length_cons]
         rw [d66_89, decodeMemTail_baseDisp_eq _ _ _ hB]; simp [reg_ofHiLo_eq _ _ hS]; omega
       · simp only [Bool.false_or, ↓reduceIte, List.cons_append, List.nil_append, List.length_cons]
-        rw [decode66_rexW0_mem false true _ rfl]; simp only [decode66Body, Bool.false_or, Bool.not_true, Bool.and_false, Bool.false_eq_true, ↓reduceIte]
+        rw [decode66_rexW0_mem false true _ rfl]; simp only [decode66Body, Bool.false_or, Bool.not_true, Bool.not_false, Bool.and_false, Bool.and_true, Bool.false_eq_true, ite_false]
         rw [decodeMemTail_baseDisp_eq _ _ _ hB]; simp [reg_ofHiLo_eq _ _ hS]; omega
       · simp only [Bool.true_or, ↓reduceIte, List.cons_append, List.nil_append, List.length_cons]
-        rw [decode66_rexW0_mem true false _ rfl]; simp only [decode66Body, Bool.false_or, Bool.not_true, Bool.and_false]
+        rw [decode66_rexW0_mem true false _ rfl]; simp only [decode66Body, Bool.false_or, Bool.not_true, Bool.not_false, Bool.and_false, Bool.false_eq_true, ite_false]
         rw [decodeMemTail_baseDisp_eq _ _ _ hB]; simp [reg_ofHiLo_eq _ _ hS]; omega
       · simp only [Bool.true_or, ↓reduceIte, List.cons_append, List.nil_append, List.length_cons]
-        rw [decode66_rexW0_mem true true _ rfl]; simp only [decode66Body, Bool.false_or, Bool.not_true, Bool.and_false, Bool.false_eq_true, ↓reduceIte]
+        rw [decode66_rexW0_mem true true _ rfl]; simp only [decode66Body, Bool.false_or, Bool.not_true, Bool.not_false, Bool.and_false, Bool.false_eq_true, ite_false]
         rw [decodeMemTail_baseDisp_eq _ _ _ hB]; simp [reg_ofHiLo_eq _ _ hS]; omega
     | movMR8 addr src =>
       simp only [encodeInstRaw, List.cons_append, List.nil_append, List.length_cons]
@@ -1725,6 +1733,17 @@ theorem decode_encode_roundtrip_append (ins : X64Inst) (bs tail : List UInt8)
       all_goals (
         simp only [Bool.false_or, Bool.true_or, ↓reduceIte, List.cons_append, List.nil_append, List.length_cons]
         rw [rexW0_decode, hEq, dW0_89_mem _ rfl _ _ hNe3, ← hEq, decodeMemTail_sibDisp_eq _ _ hWf _ _ hI hB]; simp [reg_ofHiLo_eq _ _ hS]; omega)
+    | movSIBStore16 addr src =>
+      simp only [encodeInstRaw, optRexW0, List.append_assoc, List.cons_append, List.nil_append]
+      rw [dB_66]
+      cases hS : src.hi <;> cases hI : addr.idx.hi <;> cases hB : addr.base.hi
+      . simp only [Bool.false_or, Bool.false_eq_true, ite_false, List.nil_append, List.length_cons]
+        rw [d66_89, decodeMemTail_sibDisp_eq _ _ hWf _ _ hI hB]; simp [reg_ofHiLo_eq _ _ hS]; omega
+      all_goals (
+        simp only [Bool.false_or, Bool.true_or, ite_true, eq_self, List.cons_append, List.nil_append, List.length_cons]
+        rw [decode66_rexW0_sib _ _ _ _ rfl]
+        simp only [decode66Body, Bool.false_or, Bool.not_true, Bool.not_false, Bool.and_false, Bool.and_true, Bool.false_eq_true, ite_false]
+        rw [decodeMemTail_sibDisp_eq _ _ hWf _ _ hI hB]; simp [reg_ofHiLo_eq _ _ hS]; omega)
     | movSIBStore8 addr src =>
       simp only [encodeInstRaw, List.cons_append, List.nil_append, List.length_cons]
       rw [rexW0_decode, dW0_88, decodeMemTail_encodeSibDisp _ _ hWf]; simp [Reg64.ofHiLo_hi_lo]; omega
@@ -2418,30 +2437,65 @@ private theorem bwd_decode66Body (hasRex : Bool) (rx : Rex) (pfxLen : Nat) (bs :
     split at h; · contradiction
     · rename_i hOk
       have hW : rx.w = false := by cases h1 : rx.w <;> simp_all
-      have hX : rx.x = false := by cases h1 : rx.x <;> simp_all
-      cases hm : decodeMemTail false rx.b tail with
+      cases hm : decodeMemTail rx.x rx.b tail with
       | none => simp [hm] at h
       | some p =>
         obtain ⟨regLo, mem, mLen, rest⟩ := p; simp only [hm] at h
-        cases mem with | sibDisp _ => simp at h | baseDisp a =>
-        simp only at h; injection h with hP; cases hP
-        have ⟨⟨_, hBHi, hEncT⟩, _⟩ := encodeMemTail_decodeMemTail false rx.b tail regLo (.baseDisp a) mLen rest hm
-        refine ⟨?_, by omega⟩
-        cases hasRex
-        · obtain ⟨rfl, rfl⟩ := hPfx
-          have hSub : 1 + 1 + mLen - 1 = 1 + mLen := by omega
-          rw [hSub, take_add_cons, ← hEncT]
-          simp [encodeInst, X64Inst.wfInst, encodeInstRaw, optRexW0, Reg64.hi_ofHiLo, Reg64.lo_ofHiLo, hBHi]
-        · subst hPfx
-          have hRB : (rx.r || rx.b) = true := by
-            cases h1 : rx.r <;> cases h2 : rx.b
-            · simp [h1, h2] at hOk
-            · rfl
-            · rfl
-            · rfl
-          have hSub : 2 + 1 + mLen - 2 = 1 + mLen := by omega
-          rw [hSub, take_add_cons, ← hEncT]
-          simp [encodeInst, X64Inst.wfInst, encodeInstRaw, optRexW0, Reg64.hi_ofHiLo, Reg64.lo_ofHiLo, hBHi, hW, hX, hRB]
+        cases mem with
+        | baseDisp a =>
+          simp only at h; split at h
+          . contradiction
+          . rename_i hNX
+            have hX : rx.x = false := bool_eq_false_of_ne_true hNX
+            injection h with hP; cases hP
+            cases encodeMemTail_decodeMemTail rx.x rx.b tail regLo (.baseDisp a) mLen rest hm with
+            | intro hEM _ =>
+            cases hEM with
+            | intro _ hBE =>
+            cases hBE with
+            | intro hBHi hEncT =>
+            refine And.intro ?_ (by omega)
+            cases hasRex
+            . cases hPfx with
+              | intro hP1 hP2 =>
+              cases hP1; cases hP2
+              have hSub : 1 + 1 + mLen - 1 = 1 + mLen := by omega
+              rw [hSub, take_add_cons, <- hEncT]
+              simp [encodeInst, X64Inst.wfInst, encodeInstRaw, optRexW0, Reg64.hi_ofHiLo, Reg64.lo_ofHiLo, hBHi]
+            . subst hPfx
+              have hRB : (rx.r || rx.b) = true := by
+                cases h1 : rx.r <;> cases h2 : rx.b
+                . simp [h1, hX, h2] at hOk
+                all_goals rfl
+              have hSub : 2 + 1 + mLen - 2 = 1 + mLen := by omega
+              rw [hSub, take_add_cons, <- hEncT]
+              simp [encodeInst, X64Inst.wfInst, encodeInstRaw, optRexW0, Reg64.hi_ofHiLo, Reg64.lo_ofHiLo, hBHi, hW, hX, hRB]
+        | sibDisp a =>
+          simp only at h; injection h with hP; cases hP
+          cases encodeMemTail_decodeMemTail rx.x rx.b tail regLo (.sibDisp a) mLen rest hm with
+          | intro hEM _ =>
+          cases hEM with
+          | intro hWfA hIBE =>
+          cases hIBE with
+          | intro hIHi hBE =>
+          cases hBE with
+          | intro hBHi hEncT =>
+          refine And.intro ?_ (by omega)
+          cases hasRex
+          . cases hPfx with
+            | intro hP1 hP2 =>
+            cases hP1; cases hP2
+            have hSub : 1 + 1 + mLen - 1 = 1 + mLen := by omega
+            rw [hSub, take_add_cons, <- hEncT]
+            simp [encodeInst, X64Inst.wfInst, encodeInstRaw, optRexW0, hWfA, Reg64.hi_ofHiLo, Reg64.lo_ofHiLo, hIHi, hBHi]
+          . subst hPfx
+            have hRXB : (rx.r || rx.x || rx.b) = true := by
+              cases h1 : rx.r <;> cases h2 : rx.x <;> cases h3 : rx.b
+              . simp [h1, h2, h3] at hOk
+              all_goals rfl
+            have hSub : 2 + 1 + mLen - 2 = 1 + mLen := by omega
+            rw [hSub, take_add_cons, <- hEncT]
+            simp [encodeInst, X64Inst.wfInst, encodeInstRaw, optRexW0, hWfA, Reg64.hi_ofHiLo, Reg64.lo_ofHiLo, hIHi, hBHi, hW, hRXB]
   · rename_i tail
     split at h; · contradiction
     · rename_i hOk

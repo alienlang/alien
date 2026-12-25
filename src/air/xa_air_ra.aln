@@ -2356,34 +2356,40 @@
            (sp (and is-i64 (xa-air-ra-any-slot-p loc))))
       (xa-air-ra-rvb-locs vregs (fx+ i 1) n loc-map cm
         (if (and (not is-i64) (equal rep "val") (stringp loc)) (put rm nm loc) rm)
-        (cond ((and is-i64 (stringp loc)) (put vloc nm loc)) ((and sp (has cm vid)) (put vloc nm 'spill)) (t vloc))
+        (cond ((and is-i64 (stringp loc)) (put vloc nm loc))
+              (sp (put vloc nm (if (has cm vid) 'spill 'spill0)))
+              (t vloc))
         (or i64sp sp) o2 (if (and o2 (xa-air-ra-any-slot-p loc)) (put spills nm rep) spills)))))
-;; Scans block `b`'s instructions for `(l.val.bits fix_var)` copies (root-split GPR or spilled `i64`), nil on arena ops.
-(def- xa-air-ra-rvb-scan-insts (blocks insts (i i64) (n i64) (b i64) valtbl rm vloc defs bad vbd dup)
+;; Scans block `b`'s instructions for `(l.val.bits fix_var)` or spilled `(alu bp_i64 imm)` copies, nil on arena ops.
+(def- xa-air-ra-rvb-scan-insts (blocks insts (i i64) (n i64) (b i64) valtbl rm vloc bps defs bad vbd dup)
   (if (fx>= i n) (cons vbd dup)
     (let* ((ins (vec-ref insts i)) (op (str (xa-air-inst-op ins))))
       (if (or (equal op "h.arena.enter") (equal op "h.arena.exit")) nil
         (let* ((ds (xa-air-inst-dsts ins)) (as (xa-air-inst-args ins))
-               (hit (and (equal op "l.val.bits") (pairp ds) (null (cdr ds)) (equal (str (nth 1 (car ds))) "i64")
-                         (pairp as) (null (cdr as)) (pairp (car as)) (eq (car (car as)) 'var)
-                         (let* ((y (nth 0 (car ds))) (x (nth 1 (car as))) (ly (get vloc y)) (rx (get rm x))
-                                (rt (or (equal rx "rbx") (equal rx "r14") (equal rx "r15"))))
-                           (and (not (null rx)) (not (null ly))
-                                (or (eq ly 'spill) (and rt (not (equal ly rx))))
-                                (not (has defs x)) (not (has defs y)) (not (has bad y))
-                                (xa-air-v-has-fact-p (xa-air-opt-val-owned-facts x blocks valtbl) "fix"))))))
-          (if (not hit) (xa-air-ra-rvb-scan-insts blocks insts (fx+ i 1) n b valtbl rm vloc defs bad vbd dup)
+               (i64d (and (pairp ds) (null (cdr ds)) (equal (str (nth 1 (car ds))) "i64")
+                          (pairp as) (pairp (car as)) (eq (car (car as)) 'var)))
+               (hit (and i64d
+                         (let* ((y (nth 0 (car ds))) (x (nth 1 (car as))) (ly (get vloc y)))
+                           (and (not (null ly)) (not (has defs x)) (not (has defs y)) (not (has bad y))
+                                (if (null (cdr as))
+                                  (let* ((rx (get rm x)) (rt (or (equal rx "rbx") (equal rx "r14") (equal rx "r15"))))
+                                    (and (equal op "l.val.bits") (not (null rx))
+                                         (or (eq ly 'spill) (and rt (stringp ly) (not (equal ly rx))))
+                                         (xa-air-v-has-fact-p (xa-air-opt-val-owned-facts x blocks valtbl) "fix")))
+                                  (and (null (cdr (cdr as))) (eq ly 'spill0) (has bps x) (stringp (get vloc x))
+                                       (xa-air-ra-rvb-alu-imm-p op (nth 1 as)))))))))
+          (if (not hit) (xa-air-ra-rvb-scan-insts blocks insts (fx+ i 1) n b valtbl rm vloc bps defs bad vbd dup)
             (let ((y (nth 0 (car ds))))
-              (xa-air-ra-rvb-scan-insts blocks insts (fx+ i 1) n b valtbl rm vloc defs bad
+              (xa-air-ra-rvb-scan-insts blocks insts (fx+ i 1) n b valtbl rm vloc bps defs bad
                 (cond ((has dup y) vbd) ((has vbd y) (del vbd y)) (t (put vbd y (cons b ins))))
                 (if (has vbd y) (put dup y t) dup)))))))))
-;; Scans blocks `b..nb` for GPR-resident `(l.val.bits fix_var)` copies, returning nil if any block uses arenas.
-(def- xa-air-ra-rvb-scan-blks (blocks (b i64) (nb i64) valtbl rm vloc defs bad vbd dup)
+;; Scans blocks `b..nb` for GPR-resident `(l.val.bits fix_var)` or `(alu bp_i64 imm)` copies, nil on arena ops.
+(def- xa-air-ra-rvb-scan-blks (blocks (b i64) (nb i64) valtbl rm vloc bps defs bad vbd dup)
   (if (fx>= b nb) vbd
     (let* ((is (xa-air-blk-insts (vec-ref blocks b)))
-           (r (xa-air-ra-rvb-scan-insts blocks is 0 (vec-len is) b valtbl rm vloc defs bad vbd dup)))
+           (r (xa-air-ra-rvb-scan-insts blocks is 0 (vec-len is) b valtbl rm vloc bps defs bad vbd dup)))
       (if (null r) nil
-        (xa-air-ra-rvb-scan-blks blocks (fx+ b 1) nb valtbl rm vloc defs bad (car r) (cdr r))))))
+        (xa-air-ra-rvb-scan-blks blocks (fx+ b 1) nb valtbl rm vloc bps defs bad (car r) (cdr r))))))
 ;; Updates `(count . cross-blk-p)` in linear `!map` `uc` for uses in `vns` inside block `b`.
 (def- xa-air-ra-rvb-bump (vns (b i64) vbd (uc !map)) -> !map
   (if (null vns) uc
@@ -2404,12 +2410,12 @@
            ((u1 !map) (xa-air-ra-rvb-cnt-insts is 0 (vec-len is) b vbd uc)))
       (xa-air-ra-rvb-cnt-blks blocks (fx+ b 1) nb vbd
         (if (null tm) u1 (xa-air-ra-rvb-bump (xa-air-ra-remat-all-vars (xa-air-term-args tm) nil) b vbd u1))))))
-;; Bound clone growth: at most six uses for `l.val.bits`, sixteen for spilled aliases or literal loads.
+;; Bound clone growth: at most six uses for `l.val.bits` / `alu bp_i64`, sixteen for spilled aliases or literal loads.
 (def- xa-air-ra-rvb-pick (ks vbd uc acc)
   (if (null ks) acc
-    (let* ((k (car ks)) (c (get uc k)))
+    (let* ((k (car ks)) (c (get uc k)) (op (if c (str (xa-air-inst-op (cdr (get vbd k)))) "")))
       (xa-air-ra-rvb-pick (cdr ks) vbd uc
-        (if (and c (cdr c) (fx<= (car c) (if (equal (str (xa-air-inst-op (cdr (get vbd k)))) "l.val.bits") 6 16)))
+        (if (and c (cdr c) (fx<= (car c) (if (or (equal op "l.cvt.f32.f64") (equal op "l.fix.word")) 16 6)))
           (cons k acc) acc)))))
 ;; Split cross-block fixnum copies and literal f32 spills in the existing bounded, arena-free x64 RA retry.
 (def xa-air-ra-remat-vb-x64 (fn vregs ra-res defs bad split0)
@@ -2417,10 +2423,12 @@
          (o2 (xa-air-o2-only-fn-p fn)) (ivinfo (xa-air-ra-res-ivinfo ra-res))
          (cm (if (null ivinfo) (map) (xa-air-ra-rvb-cross-map (xa-air-ra-ivinfo-ivs ivinfo) (map))))
          (ls (xa-air-ra-rvb-locs vregs 0 (vec-len vregs) (xa-air-ra-res-loc-map ra-res) cm (map) (map) nil o2 (map)))
-         (rm (nth 0 ls)) (vloc (nth 1 ls)) (old (and (nth 2 ls) (fx> (map-len rm) 0)))
+         (rm (nth 0 ls)) (vloc (nth 1 ls)) (i64sp (nth 2 ls))
+         (bps (if i64sp (xa-air-ra-rvb-blk-bps blocks 1 nb (map)) (map)))
+         (has-vb (and i64sp (or (fx> (map-len rm) 0) (fx> (map-len bps) 0))))
          (extra (if o2 (xa-air-ra-spill-candidates fn (nth 3 ls) defs bad) (map))))
-    (if (and (not old) (fx= (map-len extra) 0)) (cons defs split0)
-      (let ((vbd (xa-air-ra-rvb-scan-blks blocks 0 nb valtbl (if old rm (map)) vloc defs bad extra (map))))
+    (if (and (not has-vb) (fx= (map-len extra) 0)) (cons defs split0)
+      (let ((vbd (xa-air-ra-rvb-scan-blks blocks 0 nb valtbl (if has-vb rm (map)) vloc bps defs bad extra (map))))
         (if (or (null vbd) (fx= (map-len vbd) 0)) (cons defs split0)
           (let* ((uc (xa-air-ra-rvb-cnt-blks blocks 0 nb vbd (map)))
                  (picked (xa-air-ra-rvb-pick (map-keys vbd) vbd uc nil)))
@@ -2960,19 +2968,11 @@
            (if (xa-air-ipa-lr-rng-ok-p lo hi) (cons lo hi) 'fail)))
         (t 'fail)))
 
-;; Join key `k` across writer list `ws` in `pr-cache` (exact `rng-join(_, _, nil)`).
-(def- xa-air-ipa-lr-join-writers (ws pr-cache k acc)
-  (if (null ws) acc
-    (let* ((m (get pr-cache (car ws))) (v (if (null m) nil (get m k))))
-      (xa-air-ipa-lr-join-writers (cdr ws) pr-cache k (if (null v) acc (xa-air-ipa-lr-rng-join acc v nil))))))
-
-;; Narrow entry params `0..np-1` of `tgt` using `pr-cache` and `rev`; returns `(cons prng1 dirty1)` or nil on empty intersection.
-(def xa-air-ipa-lr-narrow-tgt (tgt (i i64) (np i64) ws pr-cache prng dirty)
-  (if (fx>= i np) (cons prng dirty)
-    (let* ((k (cat tgt ":" (str i))) (ov (get prng k)))
-      (if (or (null ov) (eq ov 'bot))
-        (xa-air-ipa-lr-narrow-tgt tgt (fx+ i 1) np ws pr-cache prng dirty)
-        (let ((nv (xa-air-ipa-lr-narrow-one ov (xa-air-ipa-lr-join-writers ws pr-cache k nil))))
-          (cond ((eq nv 'fail) nil)
-                ((equal nv ov) (xa-air-ipa-lr-narrow-tgt tgt (fx+ i 1) np ws pr-cache prng dirty))
-                (t (xa-air-ipa-lr-narrow-tgt tgt (fx+ i 1) np ws pr-cache (put prng k nv) (put dirty tgt t)))))))))
+;; True when an ascending `(pos . vid)` list holds a position inside a closed range of `rs` that belongs to another vreg.
+(def xa-air-ra-soft-hit-p (ps vid rs)
+  (cond
+    ((or (null ps) (null rs)) nil)
+    ((fx< (cdr (car rs)) (car (car ps))) (xa-air-ra-soft-hit-p ps vid (cdr rs)))
+    ((fx> (car (car rs)) (car (car ps))) (xa-air-ra-soft-hit-p (cdr ps) vid rs))
+    ((fx= (cdr (car ps)) vid) (xa-air-ra-soft-hit-p (cdr ps) vid rs))
+    (t t)))
