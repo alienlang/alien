@@ -968,7 +968,7 @@
 (def- step-audit-regressions (w comp alien qemu stress-elf-out pass-cnt) (!io !fs !exec)
   (let* ((stk-aln (cat w "/audit_a1_1_stk.aln"))
          (stk-a64 (cat w "/audit_a1_1_stk.a64"))
-         (_w (write-file stk-aln "(def f ((n i64)) (if (<= n 0) 0 (+ 1 (f (- n 1))))) (print (f 300000))\n"))
+         (_w (write-file stk-aln "(def f ((n i64)) (if (<= n 0) 0 (+ 1 (f (- n 1))))) (print (f 70000000))\n"))
          (c1 (sh/exec-cmd (list alien "--compiler" comp "--target" "aarch64-linux" "--file" stk-aln "--out-elf" stk-a64) "")))
     (cond
       ((not (fx= (at c1 0) 0))

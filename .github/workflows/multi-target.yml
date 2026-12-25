@@ -1339,6 +1339,19 @@ jobs:
           ftype=$(file iossim_host)
           grep -q 'arm64' <<< "$ftype"
 
+      - name: Install coreutils (gtimeout) for native Darwin test timeouts
+        shell: bash
+        run: |
+          set -euo pipefail
+          brew list --formula coreutils >/dev/null 2>&1 || brew install coreutils
+          coreutils_prefix="$(brew --prefix coreutils)"
+          if [ -n "$coreutils_prefix" ] && [ -d "$coreutils_prefix/bin" ]; then
+            printf '%s\n' "$coreutils_prefix/bin" >> "$GITHUB_PATH"
+            export PATH="$coreutils_prefix/bin:$PATH"
+          fi
+          command -v gtimeout >/dev/null || { echo "FAIL: gtimeout not found after installing coreutils" >&2; exit 1; }
+          gtimeout --version >/dev/null
+
       - name: Full native Darwin gate (bootstrap, Mach-O fixed point, render, native tests)
         shell: bash
         run: |
@@ -1479,7 +1492,6 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          brew list coreutils >/dev/null 2>&1 || brew install coreutils
           make test-multicore
 
   lean-verify:
