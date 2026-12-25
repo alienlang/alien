@@ -1825,6 +1825,8 @@
     (list "a64-v-fsub-secret" "(v-dup-gpr d2 1 0) (v-fsub d2 2 1 3) (ret)" "secret operand to floating-point MIR opcode v-fsub")
     (list "a64-v-zip1-d-taint" "(v-dup-gpr d2 1 0) (v-zip1-d 2 3 1) (v-umov-d 4 2 1) (cbz 4 1) (lbl 1) (ret)" "cbz on secret register x4")
     (list "a64-v-zip1-d-public" "(v-dup-gpr d2 1 9) (v-zip1-d 2 1 3) (v-umov-d 4 2 0) (cbz 4 1) (lbl 1) (ret)" "")
+    (list "a64-v-zip2-d-taint" "(v-dup-gpr d2 1 0) (v-zip2-d 2 3 1) (v-umov-d 4 2 1) (cbz 4 1) (lbl 1) (ret)" "cbz on secret register x4")
+    (list "a64-v-zip2-d-public" "(v-dup-gpr d2 1 9) (v-zip2-d 2 1 3) (v-umov-d 4 2 0) (cbz 4 1) (lbl 1) (ret)" "")
     (list "a64-v-smull-s4-taint" "(v-dup-gpr d2 1 0) (v-smull-s4 2 3 1) (v-umov-d 4 2 0) (cbz 4 1) (lbl 1) (ret)" "cbz on secret register x4")
     (list "a64-v-smull2-h8-taint" "(v-dup-gpr d2 1 0) (v-smull2-h8 2 1 3) (v-umov-d 4 2 1) (cbz 4 1) (lbl 1) (ret)" "cbz on secret register x4")
     (list "a64-v-addp-s4-taint" "(v-dup-gpr d2 1 0) (v-addp-s4 2 3 1) (v-umov-d 4 2 1) (cbz 4 1) (lbl 1) (ret)" "cbz on secret register x4")

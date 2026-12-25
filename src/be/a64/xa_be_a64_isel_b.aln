@@ -852,10 +852,11 @@
 
 ;; Lower `v.broadcast`: MOVI for a zero literal, DUP from the scalar's V register (float lanes) or GPR (integer
 ;; lanes, truncated to the lane width), staging other sources in v31 (f32 literals narrowed) or x16.
-;; Lower `v.pack` / `v.packh`: pack low (`hi-p=nil`) or high (`hi-p=t`) `f64` lanes into `(vec f64 2)` via NEON `zip1.2d`.
+;; Lower `v.pack` / `v.packh`: pack low (`hi-p=nil`) or high (`hi-p=t`) `f64` lanes into `(vec f64 2)` via NEON `zip1.2d`/`zip2.2d`.
 ;; Stages spilled scalar `f64` operands with 8-byte `ldr d` (never 16-byte over-reading an 8-byte scalar slot!).
 (def- xa-be-a64-emit-v-pack (d0-xloc a-op b-op hi-p valtbl loc-map vmap fr data-map st)
-  (let* ((rd (xa-be-a64-v-dst-reg d0-xloc 30)) (aty (xa-air-v-op-type a-op valtbl)))
+  (let* ((rd (xa-be-a64-v-dst-reg d0-xloc 30))
+         (aty (xa-air-v-op-type a-op valtbl)))
     (if (and (not hi-p) (equal (str aty) "i64"))
       (let* ((g0 (xa-be-a64-op-gpr-reg a-op loc-map vmap fr)) (r0 (if (fx>= g0 0) g0 16))
              (s0 (if (fx>= g0 0) st (xa-be-a64-load-op-gpr a-op 16 loc-map vmap fr nil data-map st))))
@@ -873,16 +874,13 @@
              (rb (if (fx>= bx 0) bx 31))
              (s0 (cond ((fx>= ax 0) st)
                        (vec-p (cdr (xa-be-a64-v-src a-op 30 loc-map vmap fr data-map st)))
-                       (t (xa-be-a64-load-op-fpr-typed a-op "f64" 30 loc-map vmap fr data-map st))))
-             (s1 (cond ((fx>= bx 0) s0)
-                       (vec-p (cdr (xa-be-a64-v-src b-op 31 loc-map vmap fr data-map s0)))
-                       (t (xa-be-a64-load-op-fpr-typed b-op "f64" 31 loc-map vmap fr data-map s0))))
-             (s2 (if hi-p
-                   (->> s1 (xa-be-a64-e4 'v-dup-d 30 ra 1)
-                           (xa-be-a64-e4 'v-dup-d 31 rb 1)
-                           (xa-be-a64-e4 'v-zip1-d rd 30 31))
-                   (xa-be-a64-e4 'v-zip1-d rd ra rb s1))))
-        (xa-be-a64-v-put d0-xloc rd fr s2)))))
+                       (t (xa-be-a64-load-op-fpr-typed a-op "f64" 30 loc-map vmap fr data-map st)))))
+        (->>
+          (cond ((fx>= bx 0) s0)
+                (vec-p (cdr (xa-be-a64-v-src b-op 31 loc-map vmap fr data-map s0)))
+                (t (xa-be-a64-load-op-fpr-typed b-op "f64" 31 loc-map vmap fr data-map s0)))
+          (xa-be-a64-e4 (if hi-p 'v-zip2-d 'v-zip1-d) rd ra rb)
+          (xa-be-a64-v-put d0-xloc rd fr))))))
 
 ;; Splat 32-bit IEEE-754 `f32` bit pattern `b32` into all lanes of `rd` (`arr` in `{s4, s2}`):
 ;; 1-insn `movi`/`fmov`, or 2-3-insn `movz[/movk] x16; dup vd, w16` with zero `fmov s, w` cross-domain hop.
@@ -2352,17 +2350,14 @@
            (ldn-r (xa-be-a64-new-lbl ".Lmcdn_" (cdr ltl-r))) (ldn (car ldn-r)))
       (->> (cdr ldn-r)
         (xa-be-a64-emit-fixed-args-setup args nil valtbl loc-map vmap fr data-map)
-        ;; Signed n <= 0 is a no-op (matches x64 jle guard); compact 8B + 1B loop for runtime/opt-size.
+        ;; Signed n <= 0 is a no-op (matches x64 jle guard); compact indexed 8B + 1B loop for runtime/opt-size.
         (xa-be-a64-e3 'cmp-i 2 0) (xa-be-a64-e3 'bcond "le" ldn)
-        (xa-be-a64-e3 'cmp-i 2 8) (xa-be-a64-e3 'bcond "lo" lt)
-        (xa-be-a64-e2 'lbl l8) (xa-be-a64-e4 'ldr-x 16 1 0)
-        (xa-be-a64-e4 'str-x 16 0 0) (xa-be-a64-e4 'add-i 1 1 8)
-        (xa-be-a64-e4 'add-i 0 0 8) (xa-be-a64-e4 'sub-i 2 2 8)
-        (xa-be-a64-e3 'cmp-i 2 8) (xa-be-a64-e3 'bcond "cs" l8)
-        (xa-be-a64-e2 'lbl lt) (xa-be-a64-e3 'cbz 2 ldn) (xa-be-a64-e2 'lbl ltl)
-        (xa-be-a64-e4 'ldr-b 16 1 0) (xa-be-a64-e4 'str-b 16 0 0)
-        (xa-be-a64-e4 'add-i 1 1 1) (xa-be-a64-e4 'add-i 0 0 1)
-        (xa-be-a64-e4 'subs-i 2 2 1) (xa-be-a64-e3 'bcond "ne" ltl)
+        (xa-be-a64-e4 'movz 3 0 0) (xa-be-a64-e4 'subs-i 2 2 8) (xa-be-a64-e3 'bcond "lo" lt)
+        (xa-be-a64-e2 'lbl l8) (xa-be-a64-e5 'ldr-rx 16 1 3 0) (xa-be-a64-e5 'str-rx 16 0 3 0)
+        (xa-be-a64-e4 'add-i 3 3 8) (xa-be-a64-e4 'subs-i 2 2 8) (xa-be-a64-e3 'bcond "cs" l8)
+        (xa-be-a64-e2 'lbl lt) (xa-be-a64-e4 'adds-i 2 2 8) (xa-be-a64-e3 'bcond "eq" ldn)
+        (xa-be-a64-e2 'lbl ltl) (xa-be-a64-e5 'ldr-rb 16 1 3 0) (xa-be-a64-e5 'str-rb 16 0 3 0)
+        (xa-be-a64-e4 'add-i 3 3 1) (xa-be-a64-e4 'subs-i 2 2 1) (xa-be-a64-e3 'bcond "ne" ltl)
         (xa-be-a64-e2 'lbl ldn)))))
 
 ;; Emit dynamic-length `l.memset`: 16B `stp` loop + 8B + 1B tail for fast user functions, else compact 8B + 1B.

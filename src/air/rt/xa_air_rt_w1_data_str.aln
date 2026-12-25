@@ -1060,7 +1060,8 @@
       (ret (* a b)))
     (parse-s "rt_w1d_u8_move" (($x7 d s n)) nil (attrs noguard)
       "(routine\"rt_w1d_u8_move\"(($x7 d s n))->()(attrs noguard)(if(or(== d s)(== n 0))(ret))($x11(or(u<=(+
-  s n)d)(u<=(+ d n)s))(memcpy(i64->ptr d)(i64->ptr s)n)(ret))(if(u< d s)($x9(gap(- s d)i 0)(if(u>= gap 64)(
+  s n)d)(u<=(+ d n)s))(impl(aarch64(if(u>= n 64)(tailcall\"rt_w1f_u8_copy_avx\"d s n)(memcpy(i64->ptr d)(
+  i64->ptr s)n)))(portable(memcpy(i64->ptr d)(i64->ptr s)n)))(ret))(if(u< d s)($x9(gap(- s d)i 0)(if(u>= gap 64)(
   while(u< i n)($x9(k(if(u< gap(- n i))gap(- n i)))(memcpy(i64->ptr(+ d i))(i64->ptr(+ s i))k)($x23 i k)))(
   progn(while(u<=(+ i 8)n)($x45(+ d i)0($x6(+ s i)0))($x23 i 8))(while(u< i n)(store i8(i64->ptr(+ d i))0(
   load i8(i64->ptr(+ s i))0))($x23 i 1)))))($x9(gap(- d s)j n)(if(u>= gap 64)(while(u> j 0)($x9(k(if(u< gap
@@ -1069,11 +1070,12 @@
   )")
     (parse-s "rt_w1d_blit2d_rows" (($x7 dp dst sp sst w rows)) () (attrs noguard)
       "(routine\"rt_w1d_blit2d_rows\"(($x7 dp dst sp sst w rows))->()(attrs noguard)($x13 dst($x9(s1(+ sp(*(
-  - rows 1)sst)))($x16(and(u>= w 32)(!=($x6(sym-addr\"rt_has_avx2_fma\")0)0))\"rt_w1f_u8_copy_avx\"dp s1 w)(
-  memcpy(i64->ptr dp)(i64->ptr s1)w)(ret)))(let((k i64(if(u< dst w)dst w)))($x16(and(u>= k 32)(!=($x6(
-  sym-addr\"rt_has_avx2_fma\")0)0))\"rt_w1f_blit2d_rows_avx\"dp dst sp sst w rows)($x9(r rows d dp s sp)(
-  while(> r 1)(memcpy(i64->ptr d)(i64->ptr s)k)($x23 d dst)($x23 s sst)($x24 r 1))(memcpy(i64->ptr d)(
-  i64->ptr s)w)))(ret))")
+  - rows 1)sst)))(impl(aarch64($x16(u>= w 32)\"rt_w1f_u8_copy_avx\"dp s1 w))(portable($x16(and(u>= w 32)(!=($x6(
+  sym-addr\"rt_has_avx2_fma\")0)0))\"rt_w1f_u8_copy_avx\"dp s1 w)))(memcpy(i64->ptr dp)(i64->ptr s1)w)(ret)))(
+  let((k i64(if(u< dst w)dst w)))(impl(aarch64($x16(u>= k 32)\"rt_w1f_blit2d_rows_avx\"dp dst sp sst w rows))(
+  portable($x16(and(u>= k 32)(!=($x6(sym-addr\"rt_has_avx2_fma\")0)0))\"rt_w1f_blit2d_rows_avx\"dp dst sp sst w
+  rows)))($x9(r rows d dp s sp)(while(> r 1)(memcpy(i64->ptr d)(i64->ptr s)k)($x23 d dst)($x23 s sst)($x24 r 1
+  ))(memcpy(i64->ptr d)(i64->ptr s)w)))(ret))")
     (parse-s "rt_w1d_blit2d_self" ((d val) ($x7 doff soff st w rows)) (val) (attrs noguard)
       "(routine\"rt_w1d_blit2d_self\"((d val)($x7 doff soff st w rows))val(if(u<= st w)(call-void
   \"rt_w1d_u8_move\"(+(val->i64 d)(+ 11 doff))(+(val->i64 d)(+ 11 soff))($x22(- rows 1)st w))(if(u< doff
@@ -1089,7 +1091,8 @@
               (if (== sb 2) (call-void "rt_w1d_sb_charge" (+ 1 (shr (+ total (call "rt_w1d_mul_sat62" r __WID__)) 6))))
               (set! obj (call "rt_w1d_vec_alloc" total 248 __LEN__))
               (let ((src i64 (- (val->i64 __VEC__) 5)))
-                (memcpy (i64->ptr (+ obj 16)) (i64->ptr (+ src 16)) (- total 16)))))
+                (impl (aarch64 (call-void "rt_w1f_u8_copy_avx" (+ obj 16) (+ src 16) (- total 16)))
+                      (portable (memcpy (i64->ptr (+ obj 16)) (i64->ptr (+ src 16)) (- total 16)))))))
          (copy-wrap
            (xa-air-rt-sub-rows
              '(routine __NM__ ((v val) (off val) (st val) (rows val) (s val)) -> (val)

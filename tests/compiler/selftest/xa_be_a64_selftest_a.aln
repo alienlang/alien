@@ -313,7 +313,8 @@
     ((v-smull2-h8 0 1 2) 1310900256)
     ((v-saddlp-s4 0 1) 1314924576)
     ((v-addp-s4 0 1 2) 1319287840)
-    ((v-sdot-s4 0 1 2) 1317180448)))
+    ((v-sdot-s4 0 1 2) 1317180448)
+    ((v-zip2-d 0 1 2) 1321367584)))
 
 ;; Second half of LLVM-sourced NEON encoding words (shifts, reductions, lane moves, byte splats, umin/umax/uabd).
 (def- xa-be-a64-neon-enc-table-b ()
