@@ -18,6 +18,7 @@
 ;;; (https://github.com/anthropics/rattle, Anthropic PBC, Apache-2.0).
 
 (import cli :as cli)
+(import devtools.mod_path :as mp)
 (import lean_extract_manifest_ast :as lma)
 (import sh :as sh)
 (import sjson :as sjson)
@@ -1105,7 +1106,7 @@
   (let* ((mod-path (s/join-nonempty (split-byte-loop mod 46 0 (len mod) nil) "/"))
          (d (sh/dirname rel-file))
          (c1 (if (or (equal d "") (equal d ".")) (cat mod-path ".aln") (cat d "/" mod-path ".aln")))
-         (c2 (cat "lib/" mod-path ".aln")))
+         (c2 (mp/locate root (cat "lib/" mod-path ".aln"))))
     (cond
       ((or (s/starts-with mod ":") (s/starts-with mod "(") (s/contains mod "..")) "")
       ((or (has cset c1) (and (not (path-has-symlink-component-p root c1)) (sh/file-p (sh/path-join root c1)))) c1)
@@ -1463,7 +1464,7 @@
 (def- regular-inputs-p ((root str) (inputs (list str)) (imports bool)) -> bool !fs-ro
   (if (null inputs)
     t
-    (let ((entry (if imports (cat "lib/" (car inputs) ".aln") (car inputs))))
+    (let ((entry (mp/locate root (mp/flat-path (if imports (cat "lib/" (car inputs) ".aln") (car inputs))))))
       (and (not (path-has-symlink-component-p root entry)) (eq (lstat-kind (sh/path-join root entry)) 'reg)
            (regular-inputs-p root (cdr inputs) imports)))))
 
@@ -1645,7 +1646,7 @@
 (def- extract-suite-row ((su Suite) (alien str) (lean str) (root str) (stem str) (row (list str)) (update bool))
   -> i64 (!io !fs !fs-ro !exec !try)
   (let* ((imports-p (equal (suite-mode su) "imports"))
-         (entry (if imports-p (cat stem ".entry.aln") (nth 2 row)))
+         (entry (if imports-p (cat stem ".entry.aln") (mp/locate root (mp/flat-path (nth 2 row)))))
          (expanded (cat stem ".expanded.aln")))
     (if (and imports-p
              (not (sh/write-atomic entry (import-wrapper (s/split-str (nth 2 row) ",") nil) 420)))
@@ -2852,11 +2853,191 @@
                                       " checks in " (str dt-ms) " ms:"))
                       (print-fail-lines all-errs)))))))))))))
 
-;; Run targeted mode against target-root (with mandatory manifest audit when .lean or extraction scripts changed).
-(def- run-targeted-flow ((target-root str) (scripts-root str) (mf (list CheckEntry)) (changed (list str))
+;;; Topic folders: the trusted ref and the candidate may store the same library file in different folders
+
+;; Library files that root keeps in topic folders, as repository paths.
+(def- lib-topic-files ((root str)) -> (list str) !fs-ro (in-topics (mp/library-files (sh/path-join root "lib")) nil))
+
+(def- in-topics ((ps (list str)) (acc (list str))) -> (list str)
+  (if (null ps) acc (in-topics (cdr ps) (if (equal (car ps) (mp/flat-path (car ps))) acc (cons (cat "lib/" (car ps)) acc)))))
+
+;; Give every file of ps that root stores elsewhere the place it has in `like`.
+(def- follow-layout ((root str) (like str) (ps (list str))) -> bool (!fs !fs-ro !exec)
+  (or (null ps)
+      (let* ((flat (mp/flat-path (car ps))) (from (mp/locate root flat)) (to (mp/locate like flat))
+             (move (and (not (equal from to)) (sh/file-p (sh/path-join root from)) (eq (lstat-kind (sh/path-join like to)) 'reg))))
+        (and (or (not move) (and (sh/mkdir-p (sh/dirname (sh/path-join root to))) (sys-rename (sh/path-join root from) (sh/path-join root to))))
+             (follow-layout root like (cdr ps))))))
+
+;; True when file p declares module `name` at top level, or cannot be parsed.
+(def- declares-p ((p str) (name str)) -> bool (!fs-ro !try)
+  (let ((r (xa-try (lambda () (parse-lisp (read-file p))))))
+    (or (not (eq (at r 0) 'ok)) (declares-in-p (at r 1) name))))
+
+(def- declares-in-p ((fs any) (name str)) -> bool
+  (and (pairp fs)
+       (or (and (pairp (car fs)) (eq (car (car fs)) 'module) (pairp (cdr (car fs))) (symbolp (car (cdr (car fs)))) (equal (str (car (cdr (car fs)))) name))
+           (declares-in-p (cdr fs) name))))
+
+;; First file of a package that an entry beside it would import in place of the library module of the same shorter name,
+;; or "": lib/os/str.aln declaring `str`. Its own name is os.str. `all` holds every logical path below lib/.
+(def- shadow-in ((root str) (all (map str str)) (p str) (flat str)) -> str (!fs-ro !try)
+  (let ((i (string-find flat "/" 0)))
+    (if (fx< i 0) ""
+      (let ((short (sub flat (fx+ i 1) (len flat))))
+        (if (and (has all short) (declares-p (sh/path-join root (cat "lib/" p)) (s/replace-all (sub short 0 (fx- (len short) 4)) "/" ".")))
+          (cat "lib/" p " declares the module of lib/" (get all short) " and would hide it from its neighbours")
+          (shadow-in root all p short))))))
+
+(def- shadows ((root str) (all (map str str)) (ps (list str))) -> str (!fs-ro !try)
+  (if (null ps) ""
+    (let ((w (if (s/ends-with (string-downcase (car ps)) ".aln") (shadow-in root all (car ps) (string-downcase (mp/flat-path (car ps)))) "")))
+      (if (equal w "") (shadows root all (cdr ps)) w))))
+
+(def- flat-index ((ps (list str)) (m (map str str))) -> (map str str)
+  (if (null ps) m (flat-index (cdr ps) (put m (string-downcase (mp/flat-path (car ps))) (car ps)))))
+
+;; Why the library of `root` does not give every module exactly one file, reached without links, or "". Checked on the
+;; candidate as it is, before anything is aligned: later checks read the file that a compiler would.
+(def- library-problem ((root str)) -> str (!fs-ro !try)
+  (if (not (eq (lstat-kind (sh/path-join root "lib")) 'dir)) ""
+    (let ((r (xa-try (lambda () (let ((ps (mp/library-files (sh/path-join root "lib")))) (shadows root (flat-index ps (map)) ps))))))
+      (if (eq (at r 0) 'ok) (at r 1) (str (at r 1))))))
+
+;; First import of library file p that a compiler starting there would take from a neighbour instead of the library, or "".
+;; `here` and `lib` are searches with and without the folder of p.
+(def- foreign-import ((p str) (names (list str)) (here mp/Search) (lib mp/Search)) -> str (!fs-ro !try)
+  (if (null names) ""
+    (let* ((a (mp/find-module here (car names))) (b (mp/find-module lib (car names))) (stop (or (mp/stop-text (cdr a)) (mp/stop-text (cdr b))))
+           (pa (match (cdr a) ((mp/Found x) x) (_ ""))) (pb (match (cdr b) ((mp/Found x) x) (_ ""))))
+      (cond (stop (cat p ": " stop))
+            ((and (not (equal pb "")) (not (equal pa pb))) (cat p " would import " (car names) " from " pa ", not from " pb))
+            (t (foreign-import p (cdr names) (car a) (car b)))))))
+
+(def- import-names ((root str) (p str)) -> (list str) (!fs-ro !try)
+  (let ((pr (try-parse-lisp (lma/strip-shebang (read-repo-regular-file-or root p "")))))
+    (if (and (eq (at pr 0) 'ok) (pairp (at pr 1))) (ast-collect-import-names (at pr 1) nil) nil)))
+
+(def- foreign-imports ((root str) (ps (list str)) (seen (map str bool))) -> str (!fs-ro !try)
+  (cond ((null ps) "") ((has seen (car ps)) (foreign-imports root (cdr ps) seen))
+        (t (let* ((lib (sh/path-join root "lib"))
+                  (w (foreign-import (car ps) (import-names root (car ps)) (mp/open-search (sh/dirname (sh/path-join root (car ps))) (list lib)) (mp/open-search "" (list lib)))))
+             (if (equal w "") (foreign-imports root (cdr ps) (put seen (car ps) t)) w)))))
+
+;; Every library file that the checks watch, where root stores it.
+(def- watched-files ((root str) (es (list CheckEntry)) (acc (list str))) -> (list str) !fs-ro
+  (if (null es) (mp/locate-all root (flats acc nil)) (watched-files root (cdr es) (lib-paths (checkentry-watched (car es)) acc))))
+
+;; Why the candidate's library cannot be trusted to mean what a compiler makes of it, or "": its files, then the imports of
+;; the watched ones, found by the real lookup.
+(def- candidate-problem ((root str) (es (list CheckEntry))) -> str (!fs-ro !try)
+  (let ((w (library-problem root))) (if (equal w "") (foreign-imports root (watched-files root es nil) (map)) w)))
+
+;; First registered library path of the checks that is not where the file is, or "". Only the full run asks: it reads the
+;; checkout's own manifest, while a targeted run may use a trusted manifest that the candidate cannot fix.
+(def- misplaced ((root str) (es (list CheckEntry))) -> str (!fs-ro !try)
+  (if (null es) ""
+    (let ((w (misplaced-in root (lib-paths (append (checkentry-watched (car es)) (checkentry-extracted (car es))) nil))))
+      (if (equal w "") (misplaced root (cdr es)) w))))
+
+(def- lib-paths ((ps (list str)) (acc (list str))) -> (list str)
+  (if (null ps) acc (lib-paths (cdr ps) (if (and (s/starts-with (car ps) "lib/") (s/ends-with (car ps) ".aln")) (cons (car ps) acc) acc))))
+
+(def- misplaced-in ((root str) (ps (list str))) -> str (!fs-ro !try)
+  (let ((r (xa-try (lambda () (first-moved ps (mp/locate-all root (flats ps nil)))))))
+    (if (eq (at r 0) 'ok) (at r 1) (str (at r 1)))))
+
+(def- flats ((ps (list str)) (acc (list str))) -> (list str) (if (null ps) (reverse acc) (flats (cdr ps) (cons (mp/flat-path (car ps)) acc))))
+
+;; A located path that equals the logical one may simply be absent, which the manifest audit reports itself.
+(def- first-moved ((ps (list str)) (qs (list str))) -> str
+  (cond ((null ps) "") ((or (equal (car ps) (car qs)) (equal (car qs) (mp/flat-path (car ps)))) (first-moved (cdr ps) (cdr qs)))
+        (t (cat "the manifest registers " (car ps) ", but the file is " (car qs)))))
+
+;; First library file that the candidate moved and changed, or "". `like` is the trusted tree. A changed file at a new place
+;; would otherwise pass as one file removed and another added. The candidate moved a file only when it touched the trusted
+;; place, so a branch that is merely older than a move is not blamed for it.
+(def- move-problem ((root str) (like str) (changed (map str bool)) (ps (list str))) -> str !fs-ro
+  (if (null ps) ""
+    (let* ((flat (mp/flat-path (car ps))) (from (mp/locate root flat)) (to (mp/locate like flat)))
+      (cond
+        ((and (not (equal from to)) (has changed to) (sh/file-p (sh/path-join root from)) (sh/file-p (sh/path-join like to))
+              (not (equal (read-file (sh/path-join root from)) (read-file (sh/path-join like to)))))
+         (cat "a library file was moved and changed in one push: " to " -> " from
+              ". Move it unchanged, on top of the newest main, and change it in a later push"))
+        (t (move-problem root like changed (cdr ps)))))))
+
+;; True when the trusted tree keeps the module of p elsewhere, or under a name that differs only in case, or when p is a
+;; package file named like a module of the library root.
+(def- other-place-p ((like str) (p str)) -> bool !fs-ro
+  (let* ((low (string-downcase (mp/flat-path p))) (top (cat "lib/" (sh/basename low))))
+    (and (s/ends-with low ".aln")
+         (or (not (equal (mp/locate like low) p)) (and (not (equal top low)) (sh/file-p (sh/path-join like (mp/locate like top))))))))
+
+;; True when a push can change which file holds a library module: it touches a topic folder, the marker, or the exact path
+;; of a module that the trusted tree keeps elsewhere. The library check then runs even if no proof input changed.
+(def- layout-changed-p ((like str) (ps (list str))) -> bool !fs-ro
+  (and (pairp ps)
+       (or (and (s/starts-with (car ps) "lib/")
+                (or (s/contains (car ps) "_mods/") (equal (car ps) "lib/TOPIC-FOLDERS") (other-place-p like (car ps))))
+           (layout-changed-p like (cdr ps)))))
+
+;; Name each changed library file also by its place in root, so a moved file still selects the checks that watch it.
+(def- with-layout ((root str) (ps (list str)) (acc (list str))) -> (list str) !fs-ro
+  (if (null ps) (reverse acc)
+    (let* ((p (car ps)) (q (if (s/starts-with p "lib/") (mp/locate root (mp/flat-path p)) p)))
+      (with-layout root (cdr ps) (if (equal p q) (cons p acc) (cons q (cons p acc)))))))
+
+;; True when the tools the hook lends us understand topic folders: an older alien or alien-run cannot find moved modules.
+(def- topic-tools-ok-p ((root str) (runner str)) -> bool (!io !fs !fs-ro !exec !try)
+  (sh/with-temp-dir "topic-probe"
+    (lambda ((d str))
+      (let* ((entry (sh/path-join d "e.aln")) (lib (sh/path-join d "lib")) (_m (sh/mkdir-p (sh/path-join lib "p_mods")))
+             (_w (write-file entry "(import topic_probe :as p)\n(def xa-cli-main () -> i64 (p/zero))\n"))
+             (_k (write-file (sh/path-join lib "TOPIC-FOLDERS") "alien-topic-folders 1\n"))
+             (_f (write-file (sh/path-join lib "p_mods/topic_probe.aln") "(module topic_probe (export zero) (def zero () -> i64 0))\n"))
+             (r1 (sh/exec-timeout 60 nil (list (resolve-tool root "alien") "--check-only" "--lib-dir" lib "--file" entry) ""))
+             (r2 (sh/exec-timeout 60 nil (list runner "--lib-dir" lib entry) "")))
+        (and (fx= (at r1 0) 0) (fx= (at r2 0) 0))))))
+
+;; Give a branch from before topic folders the trusted marker, so that it can hold moved files. A candidate that touches
+;; the marker keeps its own.
+(def- lend-marker ((root str) (like str) (changed (map str bool))) -> bool (!fs !fs-ro)
+  (let ((m "lib/TOPIC-FOLDERS"))
+    (or (has changed m) (not (eq (lstat-kind (sh/path-join like m)) 'reg)) (not (eq (lstat-kind (sh/path-join root m)) 'absent))
+        (progn (write-file (sh/path-join root m) (read-file (sh/path-join like m))) t))))
+
+;; Prepare a trusted run: check the tools, then store the snapshot's moved files where the trusted ref expects them. The
+;; caller has checked the library. The snapshot is a disposable worktree. Returns an error text, or "".
+(def- align-snapshot ((root str) (scripts-root str) (changed (map str bool))) -> str (!io !fs !fs-ro !exec !try)
+  (let ((ps (append (lib-topic-files root) (lib-topic-files scripts-root))))
+    (cond
+      ((or (null ps) (equal (sh/realpath root) (sh/realpath scripts-root))) "")
+      ((not (topic-tools-ok-p root (resolve-tool root "alien-run")))
+       "the installed Alien tools predate library topic folders (lib/TOPIC-FOLDERS): rebuild them and run make install-hooks")
+      (t
+       (let ((bad (move-problem root scripts-root changed ps)))
+         (cond
+           ((not (equal bad "")) bad)
+           ((not (and (lend-marker root scripts-root changed) (follow-layout root scripts-root ps))) "cannot align the snapshot with the layout of the trusted ref")
+           (t "")))))))
+
+;; Check the library of target-root as it is, then run targeted mode on it.
+(def- run-targeted-flow ((target-root str) (scripts-root str) (mf (list CheckEntry)) (changed0 (list str))
                          (jobs i64) (trusted-mode bool) (has-triggers-only bool)
                          (verify-lean bool) (req-lean bool) (lean-opt (? str))) -> i64 (!io !fs !fs-ro !exec !actors !try)
-  (let* ((ext-src-p (and trusted-mode (any-extractor-source-p changed)))
+  (let ((lib-err (if has-triggers-only "" (candidate-problem target-root mf))))
+    (if (equal lib-err "")
+      (run-checked-flow target-root scripts-root mf changed0 jobs trusted-mode has-triggers-only verify-lean req-lean lean-opt)
+      (progn (print-err (cat "[FAIL] check-lean-extraction: " lib-err)) 1))))
+
+;; Run targeted mode against target-root (with mandatory manifest audit when .lean or extraction scripts changed).
+(def- run-checked-flow ((target-root str) (scripts-root str) (mf (list CheckEntry)) (changed0 (list str))
+                         (jobs i64) (trusted-mode bool) (has-triggers-only bool)
+                         (verify-lean bool) (req-lean bool) (lean-opt (? str))) -> i64 (!io !fs !fs-ro !exec !actors !try)
+  (let* ((align-err (if (and trusted-mode (not has-triggers-only)) (align-snapshot target-root scripts-root (lma/list->set changed0 (map))) ""))
+         (changed (with-layout scripts-root changed0 nil))
+         (ext-src-p (and trusted-mode (any-extractor-source-p changed)))
          (spec-src-p (and trusted-mode (any-spec-source-p changed)))
          (chg-set (lma/list->set changed (map)))
          (cand-mf-p (and trusted-mode
@@ -2875,7 +3056,8 @@
          (selected (select-entries target-root mf changed trusted-mode))
          (dup-chk (index-suite-entries-checked mf (map) (map))))
     (cond
-      (has-triggers-only (if (or need-mf (not (null selected))) 0 3))
+      ((fx> (len align-err) 0) (print-err (cat "[FAIL] check-lean-extraction: " align-err)) 1)
+      (has-triggers-only (if (or need-mf (not (null selected)) (layout-changed-p scripts-root changed0)) 0 3))
       ((and (not need-mf) (not (car dup-chk)))
        (print-err (cat "[FAIL] check-lean-extraction: " (cdr dup-chk)))
        1)
@@ -2962,7 +3144,8 @@
                                   (pairp files-opt)
                                   (and (not (null files-file)) (fx> (len files-file) 0)))))
              (if (not has-target)
-               (let ((m-errs (audit-manifest root mf nil)))
+               (let* ((lib-err (let ((w (candidate-problem root mf))) (if (equal w "") (misplaced root mf) w)))
+                      (m-errs (if (equal lib-err "") (audit-manifest root mf nil) (list lib-err))))
                  (if (not (null m-errs))
                    (progn
                      (print-err (cat "[FAIL] check-lean-extraction manifest audit: " (str (len m-errs)) " violation(s):"))

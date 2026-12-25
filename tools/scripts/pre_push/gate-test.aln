@@ -52,7 +52,7 @@
 ;; the gate reads. `old` is the same tree without the helpers, as an earlier main would be. m1 splits big/.
 (def- history ((root str)) -> str
   (cat "g init -q -b work .; g config user.name T; g config user.email t@open.example; mkdir -p lib/devtools tools/scripts; cp '" root "'/lib/*.aln lib/; "
-       "cp '" root "/lib/devtools/ci_coverage.aln' lib/devtools/; "
+       "cp '" root "/lib/devtools/ci_coverage.aln' '" root "/lib/devtools/mod_path.aln' lib/devtools/; "
        "mkdir -p bench/perf_guard tools/scripts/perf_guard; cp '" root "/bench/perf_guard/budgets.json' bench/perf_guard/; cp '" root "/tools/scripts/perf_guard/catalog.aln' tools/scripts/perf_guard/; "
        "bad a/x.aln 1; bad a/y.aln 2; mk full 50; mk big 60; mk ext/ml 1; ci old; g tag old; cp -R '" root "/tools/scripts/pre_push' tools/scripts/; "
        "for f in check_pre_push perf_guard_tradeoff perf_guard_verdict; do cp '" root "/tools/scripts/'$f.aln tools/scripts/; done; ci m0; g tag m0; "

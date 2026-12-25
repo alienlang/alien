@@ -48,6 +48,7 @@
 (import sh :as sh)
 (import str :as s)
 (import sjson :as js)
+(import devtools.mod_path :as mp)
 (import non_aln_scope :as nas)
 (import perf_guard_tradeoff :as pgt)
 (import perf_guard_verdict :as pgv)
@@ -229,12 +230,13 @@
     ((s/starts-with p "tools/") "tools/") ((s/starts-with p "src/") "src/") ((s/starts-with p "lib/") "lib/")
     ((s/starts-with p "bench/") "bench/") (t "other")))
 ;; True when path p requires full 3-Frontier-LLM designated-panel review: compiler, ext, Lean proofs, security/crypto/vault/access/sig/TPM/entropy/TLS/auth/session/OIDC/MW/keystore/ACR, gate/verifier/perf-guard/doc-hygiene scripts, hooks/CI, and Makefile.
-(def- three-llm-path-p ((p str)) -> bool (let ((lo (ascii-lower p))) (or (release-path-p p) (starts-with-any-p p
+(def- three-llm-path-p ((p str)) -> bool (or (three-llm-at-p p) (three-llm-at-p (mp/flat-path p)))) ; a topic folder does not lift the rule
+(def- three-llm-at-p ((p str)) -> bool (let ((lo (ascii-lower p))) (or (release-path-p p) (starts-with-any-p p
           (list "src/" "ext/" "bench/verify/" "lib/crypto" "lib/acr_" "lib/acr/" "lib/db/acr_" "lib/db/vector_acr" "lib/db_mobile/seal_key" "lib/dw/aql_session"
                 "lib/mvc/auth_" "lib/mvc/privacy" "lib/mvc/session" "lib/mvc/test_acr" "lib/privacy/" "lib/audio_rt/cert"
                 "lib/browser/net_tab_access" "lib/browser/sec_" "lib/browser/verify_sec" "lib/browser/webauthn" "lib/browser/session"
                 "lib/web/" "lib/webauth" "lib/x509" "lib/security/" "lib/sandbox" "lib/tls" "lib/ssh"
-                ".githooks/" ".github/" "tools/ci/" "lib/perf_guard_" "lib/devtools/perf_guard_" "tools/scripts/perf_guard_" "tools/scripts/perf_guard/" "tools/scripts/pre_push/" "bench/perf_guard/devtools/perf_guard_" "tools/scripts/sync_doc_"))
+                ".githooks/" ".github/" "tools/ci/" "lib/perf_guard_" "lib/devtools/perf_guard_" "lib/devtools/mod_path" "lib/age" "lib/argon2" "lib/asn1" "lib/bech32" "lib/cose_" "lib/jwt_" "lib/noise" "lib/pem" "tools/scripts/perf_guard_" "tools/scripts/perf_guard/" "tools/scripts/pre_push/" "bench/perf_guard/devtools/perf_guard_" "tools/scripts/sync_doc_"))
         (and (or (s/starts-with lo "lib/os_") (s/starts-with lo "lib/os/"))
              (contains-any-p lo
                (list "_access" "/access" "_vault" "/vault" "_crypto" "/crypto" "_keystore" "/keystore" "_cert" "/cert"
@@ -244,6 +246,7 @@
         (equal-any-p p (list "Makefile" "lib/non_aln_scope.aln" "bench/perf_guard/tradeoff.json" "bench/perf_guard/coverage_manifest.sexp"
                 "tools/scripts/check_pre_push.aln" "tools/scripts/check_perf_guard.aln" "tools/scripts/check_perf_guard_coverage.aln"
                 "bench/verify/check-lean-extraction.aln" "tools/scripts/check-lean-extraction.aln" "bench/verify/extraction_manifest.txt"
+                "lib/TOPIC-FOLDERS" "lib/ct.aln"
                 "tools/scripts/check-test-hygiene.aln" "tools/scripts/check-ml-rt-size.aln" "tools/scripts/sync-doc-links.aln"
                 "lib/devtools/ci_coverage.aln")) (s/ends-with lo ".lean"))))
 ;; True when path p is a generated benchmark result/summary/chart/README artifact under bench/ (outside bench/perf_guard/ and bench/verify/). Uses a strict positive allowlist for canonical generated outputs (`README.md`, `*.svg`, `results.json`, `*_results.json`, `*_summary.json`, `*_report.json`, `*_measurements.json`, `*_timings*.json`) while rejecting specs, verifier metadata, oracle/pin/fixture/config paths (in BOTH directory and filename components), and SHA-256-audited ML parity scorecards (`bench/ml/results_*.json`) so all integrity inputs stay review-gated.
@@ -868,7 +871,7 @@
 ;; True when any path in paths touches ext/ml/, tools/, or Makefile (triggering Pure-Alien GPU lint gate).
 (def- any-pure-gpu-trigger-p ((paths (list str))) -> bool (cond ((null paths) nil)
     ((or (s/starts-with (car paths) "ext/ml/") (equal (car paths) "ext/ml") (s/starts-with (car paths) "tools/")
-         (equal (car paths) "tools") (equal (car paths) "Makefile")) t) (t (any-pure-gpu-trigger-p (cdr paths)))))
+         (equal (car paths) "tools") (equal (car paths) "Makefile") (and (s/starts-with (car paths) "lib/") (s/starts-with (sh/basename (car paths)) "dw_gpu_engine_ptx_"))) t) (t (any-pure-gpu-trigger-p (cdr paths)))))
 ;; True when any path in paths equals target.
 (def- contains-str-p ((paths (list str)) (target str)) -> bool (cond ((null paths) nil) ((equal (car paths) target) t) (t (contains-str-p (cdr paths) target))))
 ;; True when git diff-tree --raw modes (old-mode, new-mode) represent a plain non-executable regular file (`100644` added/modified/deleted) with zero symlink (`120000`), executable (`100755`), or gitlink (`160000`) changes.
@@ -1707,7 +1710,7 @@
               (check-commits-history (cdr shas) trailers splits skip-review force-3 pbs1 n-act valid-ids tr-meta1 pats em-cfg e5))))))))
 ;; Builds sparse checkout path list for detached worktree checks when full docs checkout is not required.
 (def- sparse-wt-checkout-paths ((need-budget bool) (need-gpu bool)) -> (list str)
-  (let ((p0 (if need-budget (list "bench/perf_guard") nil))) (if need-gpu (append p0 (list "ext/ml" "tools")) p0)))
+  (let ((p0 (if need-budget (list "bench/perf_guard") nil))) (if need-gpu (append p0 (list "ext/ml" "tools" "lib")) p0)))
 ;; Resolves directory holding the trusted Alien binaries (ALIEN_TRUSTED_BIN_DIR or <repo-cwd>/build).
 (def- resolve-trusted-bin-dir ((repo-cwd str)) -> str (!io !exec !try)
   (let ((tdir (sh/getenv-or "ALIEN_TRUSTED_BIN_DIR" ""))) (if (fx> (len tdir) 0) tdir (cat repo-cwd "/build"))))
@@ -2316,7 +2319,7 @@
                  (null (check-blobs-nul-loop "test" (list (cons "bench/sysid/results.json" "1111")) ok-m nil))
                  (valid-utf8-text-p (cat "hello\t\n\r" (s/hex-to-bytes "c3a9e282acf09f9a80"))) (any-doc-sync-trigger-p (list "bench/browser/results.json"))
                  (not (any-doc-sync-trigger-p (list "src/a.aln"))) (any-pure-gpu-trigger-p (list "ext/ml/rt_foo.h")) (any-pure-gpu-trigger-p (list "ext/ml"))
-                 (any-pure-gpu-trigger-p (list "tools/scripts/check-pure-aln-gpu.aln")) (any-pure-gpu-trigger-p (list "Makefile"))
+                 (any-pure-gpu-trigger-p (list "tools/scripts/check-pure-aln-gpu.aln")) (any-pure-gpu-trigger-p (list "lib/ptx_dw_mods/dw_gpu_engine_ptx_agg_a.aln")) (not (any-pure-gpu-trigger-p (list "lib/str.aln"))) (any-pure-gpu-trigger-p (list "Makefile"))
                  (not (any-pure-gpu-trigger-p (list "lib/str.aln" "docs/README.md")))
                  (any-lean-extract-trigger-p (list "lib/wasm_checked.aln")) (any-lean-extract-trigger-p (list "lib/result.aln"))
                  (any-lean-extract-trigger-p (list "tools/scripts/gen-w7-vectors.aln")) (any-lean-extract-trigger-p (list "tools/lean/prelude/xa_lean_prelude.aln"))
@@ -2325,7 +2328,7 @@
                  (not (any-lean-extract-trigger-p (list "docs/cli-and-tooling.md" "tests/regress/x.aln")))
                  (symlink-forbidden-p "bench/verify/db/AlienDbExtracted.lean") (symlink-forbidden-p "bench/verify/Foo.lean")
                  (three-llm-path-p "bench/verify/check-lean-extraction.aln") (three-llm-path-p "tools/scripts/check-lean-extraction.aln") (three-llm-path-p "lib/non_aln_scope.aln")
-                 (three-llm-path-p "lib/os/vault/store.aln") (three-llm-path-p "lib/os/net_tls.aln")
+                 (three-llm-path-p "lib/os/vault/store.aln") (three-llm-path-p "lib/devtools/mod_path.aln") (three-llm-path-p "lib/TOPIC-FOLDERS") (three-llm-path-p "lib/noise_pq.aln") (three-llm-path-p "lib/util_mods/crypto_hash.aln") (not (three-llm-path-p "lib/util_mods/str.aln")) (three-llm-path-p "lib/os/net_tls.aln")
                  (three-llm-path-p "lib/os/net/dns/sec.aln") (three-llm-path-p "lib/os/net/TLS/host.aln")
                  (three-llm-path-p "lib/os/boot/sig.aln") (three-llm-path-p "lib/os/hal/tpm.aln")
                  (not (three-llm-path-p "lib/os/fs_core.aln")) (not (three-llm-path-p "lib/os/fs/core.aln"))
@@ -2744,8 +2747,8 @@
            (_e (st-git td (list "config" "user.email" "dev@open.example")))
            (_w0 (sh/write-atomic (cat td "/notes.txt") "v1\n" nil))
            (_ms (sh/exec-cmd (list "/bin/sh" "-c"
-                                   (cat "mkdir -p \"$2/lib\" \"$2/tools/scripts\" \"$2/bench/verify\" \"$2/tests/browser\" && "
-                                        "cp \"$1/lib/\"*.aln \"$2/lib/\" && "
+                                   (cat "mkdir -p \"$2/lib/devtools\" \"$2/tools/scripts\" \"$2/bench/verify\" \"$2/tests/browser\" && "
+                                        "cp \"$1/lib/\"*.aln \"$2/lib/\" && cp \"$1/lib/devtools/mod_path.aln\" \"$2/lib/devtools/\" && "
                                         "printf '(def xa-cli-main () -> i64 0)\\n' > \"$2/bench/verify/check-lean-extraction.aln\" && "
                                         "for b in alien-compiler alien alien-run alien-fmt alien-lean; do if [ -x \"$1/build/$b\" ]; then ln -sf \"$1/build/$b\" \"$3/$b\"; else printf '#!/bin/sh\\nexit 0\\n' > \"$3/$b\" && chmod +x \"$3/$b\"; fi; done && "
                                         "for f in tools/scripts/stub tools/os_lean_extract tools/os_unified_extract tools/os_whole_audit "
