@@ -655,7 +655,8 @@
 
 ;; Wait briefly for server session sockets to close after client disconnect.
 (def- fds-settle ((lim i64) (tries i64)) -> i64 (!fs-ro !actors)
-  (let ((n (len (sys-readdir "/proc/self/fd"))))
+  (let ((n (len (or (sys-readdir "/proc/self/fd") (sys-readdir "/dev/fd")
+                    (error "cannot count open descriptors")))))
     (if (or (fx<= n lim) (fx<= tries 0)) n (let ((_ (nap 40))) (fds-settle lim (fx- tries 1))))))
 
 ;; Initialize an empty DiskDb directory for the mTLS ALNR server adapter.
@@ -903,17 +904,28 @@
          (tot (tally-sum (cdr s1) (tally-sum (cdr s2) (tally-sum (cdr s3) (tally-sum (cdr s4) (cdr s5b)))))))
     tot))
 
+;; Take the first executable regular node in an absolute PATH entry, else ask sh/which.
+;; Group-writable directories (Homebrew) are accepted. PATH is walked here because dash's
+;; command -v can report a non-executable file.
+(def- find-node () -> (? str) (!fs-ro !exec)
+  (let* ((walk (cat "IFS=:; set -f; for d in $PATH; do case $d in /*) p=$d/node; "
+                    "[ -f \"$p\" ] && [ -x \"$p\" ] && printf %s \"$p\" && exit 0;; "
+                    "esac; done; exit 1"))
+         (probe (sh/exec-cmd (list "/bin/sh" "-c" walk) "")))
+    (if (fx= (at probe 0) 0) (at probe 1) (sh/which "node"))))
+
 ;; Own temporary scratch dir, clean up all shard processes and files, and fail closed on any error.
 (def- run-suite () -> i64 (!fs !fs-ro !io !actors !try !exec)
-  (let* ((nb (sh/which "node"))
-         (node-bin (if (null nb) "" nb))
+  (let* ((exe (car (sys-argv)))
+         (node-bin (or (find-node) ""))
          (min-pass (if (fx= (len node-bin) 0) 2300 2500))
          (mk (sys-exec (list "mktemp" "-d" "-t" "w12-chaos-c8.XXXXXXXX") ""))
          ((out str) (at mk 1)))
     (if (or (not (fx= (at mk 0) 0)) (fx< (len out) 2))
       (error "mktemp -d failed")
       (let* ((base (sub out 0 (fx- (len out) 1)))
-             (res (r/from-try (xa-try (lambda () -> Tally (run-all-swarms (sys-readlink "/proc/self/exe") base node-bin)))))
+             (res (r/from-try
+                  (xa-try (lambda () -> Tally (run-all-swarms exe base node-bin)))))
              (_k (xa-try (lambda () (sys-exec (list "pkill" "-9" "-f" base) ""))))
              (_n (nap 150))
              (left (da/dist-alnr-lingering base))
