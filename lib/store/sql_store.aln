@@ -1796,7 +1796,7 @@
                                                   (if (and (fx= (i64-vec-len w0) 2240) (eq (colmat-dsd cm0) sd0)) w0 (i64-vec-make 0 0)))))
                                         (hit-cw (fx= (i64-vec-len rcw0) 2240))
                                         (htbl (if (or (fx= cb-shape 6) (fx= cb-shape 42)) (fi-make-htbl) (f64-vec-make 0 0.0)))
-                                        (ctx0 (make-cbinsctx tname tn maxr ochs hi0 hi0 pos nil sd0 rcw0)))
+                                        (ctx0 (make-cbinsctx tname tn maxr ochs hi0 hi0 pos nil sd0 htbl rcw0)))
                                    (bind (cb1 ghi gnxt gcnts cw-out)
                                          (if dict-ok
                                            (let (((cw0 !i64-vec)
@@ -1806,27 +1806,27 @@
                                                     (t (i64-vec-make 2240 0)))))
                                              (cond
                                                ((fx= cb-shape 6)
-                                                (cb-ins-6d ctx0 htbl cw0 src n (fx+ i4 1) rem0 hi0
+                                                (cb-ins-6d ctx0 cw0 src n (fx+ i4 1) rem0 hi0
                                                   (cb-seed-i has-t tc 0 rem0) (cb-seed-i has-t tc 1 rem0) (cb-seed-i has-t tc 2 rem0)
                                                   (cb-seed-i has-t tc 3 rem0) (cb-seed-f has-t tc 4 rem0) (cb-seed-d has-t tc 5 rem0)))
                                                ((fx= cb-shape 41)
-                                                (cb-ins-4d ctx0 htbl nil cw0 src n (fx+ i4 1) rem0 hi0
+                                                (cb-ins-4d ctx0 nil cw0 src n (fx+ i4 1) rem0 hi0
                                                   (cb-seed-i has-t tc 0 rem0) (cb-seed-d has-t tc 1 rem0) (cb-seed-i has-t tc 2 rem0)
                                                   (cb-seed-i has-t tc 3 rem0) (f64-vec-make 0 0.0) (f64-vec-make 0 0.0)))
-                                               (t (cb-ins-4d ctx0 htbl t cw0 src n (fx+ i4 1) rem0 hi0
+                                               (t (cb-ins-4d ctx0 t cw0 src n (fx+ i4 1) rem0 hi0
                                                     (cb-seed-i has-t tc 0 rem0) (cb-seed-d has-t tc 1 rem0) (i64-vec-make 0 0) (i64-vec-make 0 0)
                                                     (cb-seed-f has-t tc 2 rem0) (cb-seed-f has-t tc 3 rem0)))))
                                            (let ((sc-r (vec-make 64 "")))
                                              (cond
                                                ((fx= cb-shape 6)
-                                                (cb-ins-6r ctx0 htbl sc-r src n (fx+ i4 1) rem0 hi0
+                                                (cb-ins-6r ctx0 sc-r src n (fx+ i4 1) rem0 hi0
                                                   (cb-seed-i has-t tc 0 rem0) (cb-seed-i has-t tc 1 rem0) (cb-seed-i has-t tc 2 rem0)
                                                   (cb-seed-i has-t tc 3 rem0) (cb-seed-f has-t tc 4 rem0) (cb-seed-s has-t tc 5 rem0)))
                                                ((fx= cb-shape 41)
-                                                (cb-ins-4r ctx0 htbl nil sc-r src n (fx+ i4 1) rem0 hi0
+                                                (cb-ins-4r ctx0 nil sc-r src n (fx+ i4 1) rem0 hi0
                                                   (cb-seed-i has-t tc 0 rem0) (cb-seed-s has-t tc 1 rem0) (cb-seed-i has-t tc 2 rem0)
                                                   (cb-seed-i has-t tc 3 rem0) (f64-vec-make 0 0.0) (f64-vec-make 0 0.0)))
-                                               (t (cb-ins-4r ctx0 htbl t sc-r src n (fx+ i4 1) rem0 hi0
+                                               (t (cb-ins-4r ctx0 t sc-r src n (fx+ i4 1) rem0 hi0
                                                     (cb-seed-i has-t tc 0 rem0) (cb-seed-s has-t tc 1 rem0) (i64-vec-make 0 0) (i64-vec-make 0 0)
                                                     (cb-seed-f has-t tc 2 rem0) (cb-seed-f has-t tc 3 rem0))))))
                                      (if (pairp gcnts)

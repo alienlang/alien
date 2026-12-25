@@ -43,14 +43,11 @@
   ;; ---------------------------------------------------------------------------
   ;; Shared records and dynamic 4-slot replica interning (rm01, rm23)
   ;; ---------------------------------------------------------------------------
-
   ;; An integrated delete record (stored in dops for single deletes and reconstructed from dlog for batch deletes).
   (struct DelRec (id i64) (target i64) (lamport i64))
-
   ;; Output of cross-module cold batch split computation.
   (struct BSplitOut (p0 u8-vec) (m0 i64) (p1 u8-vec) (m1 i64) (nbs i32-vec)
                     (ncs (vec i32-vec)) (v0 i64) (v1 i64) (did-cs bool) (wovl (map i64 i64)))
-
   ;; Looks up interned slot 0..3 for 24-bit replica id r inside packed (rm01, rm23), or -1 if uninterned or negative.
   (def rslot ((rm01 i64) (rm23 i64) (r i64)) -> i64
     (if (fx< r 0) -1
@@ -61,7 +58,6 @@
           ((fx= (fxand rm23 33554431) r1) 2)
           ((fx= (fxshr rm23 25) r1) 3)
           (t -1)))))
-
   ;; Decodes the real 24-bit replica id stored in slot sl (0..3) of (rm01, rm23), or -1 if slot is empty.
   (def slot-rid ((rm01 i64) (rm23 i64) (sl i64)) -> i64
     (case sl
@@ -70,11 +66,9 @@
       (2 (fx- (fxand rm23 33554431) 1))
       (3 (fx- (fxshr rm23 25) 1))
       (t -1)))
-
   ;; Branchless 2-op decode of slot sl (0..3) from packed (rm01, rm23).
   (def- slot-rid-fast ((rm01 i64) (rm23 i64) (sl i64)) -> i64
     (fx- (fxand (fxshr (if (fx< sl 2) rm01 rm23) (if (fx= (fxand sl 1) 0) 0 25)) 33554431) 1))
-
   ;; Interns valid 24-bit replica r into the first free slot of (rm01, rm23); returns (values sl rm01' rm23').
   (def intern-rm ((rm01 i64) (rm23 i64) (r i64)) -> (values i64 i64 i64)
     (if (not (cr/crdt-valid-replica-p r))
@@ -89,11 +83,9 @@
               ((fx= (fxand rm23 33554431) 0) (values 2 rm01 (fxor rm23 r1)))
               ((fx= (fxshr rm23 25) 0) (values 3 rm01 (fxor rm23 (fxshl r1 25))))
               (t (values -1 rm01 rm23))))))))
-
   ;; True when no replica key in ks is interned in (rm01, rm23) (overflow map disjointness invariant).
   (def none-in-rm? ((ks (list i64)) (rm01 i64) (rm23 i64)) -> bool
     (or (null ks) (and (fx< (rslot rm01 rm23 (car ks)) 0) (none-in-rm? (cdr ks) rm01 rm23))))
-
   ;; True when all assigned slots in (rm01, rm23) hold distinct valid 24-bit replica ids.
   (def rm-valid? ((rm01 i64) (rm23 i64)) -> bool
     (let ((r0 (slot-rid rm01 rm23 0)) (r1 (slot-rid rm01 rm23 1))
@@ -111,10 +103,8 @@
   ;;   bits 43..63: cp21 = full Unicode cp      -> (fxshr (u8-vec-u32-at b (+ p 4)) 11)
   ;; Wide 32B (any 24-bit r, 36-bit s/l, full 21-bit Unicode) at p = 8 + (j << 5): [id64, key64, orig64, cp32, 0].
   ;; ---------------------------------------------------------------------------
-
   ;; Packed element or op id.
   (def pid ((r i64) (s i64)) -> i64 (fxor (fxshl r 36) s))
-
   ;; Replica of a packed id.
   (def pid-r ((x i64)) -> i64 (fxshr x 36))
 
@@ -1119,11 +1109,14 @@
       (let* ((cell (car ps)) (b (car cell)) (m (cdr cell)) (ser (fxshr (u8-vec-u32-at b 0) 1)))
         (bufs-put-pieces (vec-set bufs ser b) (i64-vec-set bmeta ser m) (cdr ps)))))
 
+  ;; Writes packed binfo (cbase | bi << 27 | old_low27) for serials bs[bi..n) preserving gen+next_ser.
+  (def- fill-chunk-binfo-loop ((v !i64-vec) (bs i32-vec) (cbase i64) (bi i64) (n i64)) -> !i64-vec
+    (if (fx>= bi n) v
+      (let* ((s (i32-vec-ref bs bi)) (lo (fxand (i64-vec-ref v s) 134217727)))
+        (fill-chunk-binfo-loop (i64-vec-set v s (fxor cbase (fxor (fxshl bi 27) lo))) bs cbase (fx+ bi 1) n))))
   ;; Writes packed binfo (ci << 33 | bi << 27 | old_low27) for serials bs[bi..] preserving gen+next_ser.
   (def- fill-chunk-binfo ((v !i64-vec) (bs i32-vec) (ci i64) (bi i64)) -> !i64-vec
-    (if (fx>= bi (i32-vec-len bs)) v
-      (let* ((s (i32-vec-ref bs bi)) (lo (fxand (i64-vec-ref v s) 134217727)))
-        (fill-chunk-binfo (i64-vec-set v s (fxor (fxshl ci 33) (fxor (fxshl bi 27) lo))) bs ci (fx+ bi 1)))))
+    (fill-chunk-binfo-loop v bs (fxshl ci 33) bi (i32-vec-len bs)))
 
   ;; Writes packed binfo of every serial chunk cs[ci..] preserving low-27 gen+next_ser bits.
   (def- fill-binfo ((v !i64-vec) (cs (vec i32-vec)) (ci i64)) -> !i64-vec
