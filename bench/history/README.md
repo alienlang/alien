@@ -1,12 +1,12 @@
 # Alien Longitudinal Benchmark History Ledger
 
-Append-only, commit-indexed JSONL benchmark time series and automated regression detection for Alien, implemented in Pure Alien ([`tools/scripts/bench_history.aln`](../../tools/scripts/bench_history.aln) and [`tools/scripts/bench_history_debt.aln`](../../tools/scripts/bench_history_debt.aln)).
+Append-only, commit-indexed JSONL benchmark time series and automated regression detection for Alien, implemented in Pure Alien ([`tools/scripts/bench_history.aln`](../../tools/scripts/bench_history.aln), [`tools/scripts/bench_history_a64.aln`](../../tools/scripts/bench_history_a64.aln) and [`tools/scripts/bench_history_debt.aln`](../../tools/scripts/bench_history_debt.aln)).
 
 ## Commands
 
 - **Backfill from git history:**
   - `./build/alien-run --lib-dir lib tools/scripts/bench_history.aln --backfill [--root <dir>] [--force]`
-  - Acquires `bench/history/.bench_history.lock`, walks git history chronologically (`git log --diff-filter=AMCR --reverse`) using batched `git cat-file --batch` reads, sorts all three ledgers stably by `(ts_utc, git_log_index)`, deduplicates consecutive identical metric snapshots (never dropping rows carrying non-empty `policy_resets`), records `policy_resets` on `budgets_backfill` rows only for metrics with a newly added `raises[]` entry whose ceiling value matches the actual current value in `budgets.json`, preserves existing `live_run` rows in `perf_guard.jsonl` (unless `--force`), and writes all three JSONL ledgers.
+  - Acquires `bench/history/.bench_history.lock`, walks git history chronologically (`git log --diff-filter=AMCR --reverse`) using batched `git cat-file --batch` reads, sorts all three ledgers stably by `(ts_utc, git_log_index)`, deduplicates consecutive identical metric snapshots (never dropping rows carrying non-empty `policy_resets`), records `policy_resets` on `budgets_backfill` rows only for metrics with a newly added `raises[]` entry whose ceiling value matches the actual current value in `budgets.json`, preserves existing `live_run` rows in `perf_guard.jsonl` (unless `--force`), preserves existing [`aarch64_*` rows](#real-hardware-aarch64_-suites) in `suites_summary.jsonl` whenever that ledger validates (git history cannot rebuild them; their recorded order is kept), and writes all three JSONL ledgers.
   - Fails closed (exit `2`, leaving existing ledgers untouched) if `--root` is not a valid git repository, `git log` or `git cat-file` fails/returns missing blobs, an existing ledger fails full Schema v1 validation (unless `--force`), the repository is shallow (unless `--force`), or the backfill would shrink a non-empty existing ledger (unless `--force`).
 - **Record current `HEAD` snapshots (idempotent append-only):**
   - `make record-bench-history` (runs `./build/alien-run --lib-dir lib tools/scripts/bench_history.aln --record [--root <dir>] [--allow-dirty] [--allow-over-cap] [--perf-guard-json <path>]`)
@@ -52,12 +52,35 @@ Every line in all three files is a compact RFC 8259 JSON object sorted chronolog
 
 - **Sources:** [`bench/awfy/results.json`](../awfy/results.json), [`bench/stdlib_summary.json`](../stdlib_summary.json), [`bench/acr/conc_bench/results.json`](../acr/conc_bench/results.json), and [`bench/rattle/results.json`](../rattle/results.json).
 - **Additional fields:**
-  - `suite`: `"awfy"`, `"stdlib"`, `"acr"`, or `"rattle"`.
+  - `suite`: `"awfy"`, `"stdlib"`, `"acr"`, `"rattle"`, or a real-hardware [`aarch64_*` suite](#real-hardware-aarch64_-suites).
   - `subject`: sanitized single-line commit subject.
   - **`awfy`:** `geomean_vs_clang`, `geomean_vs_cpp`, `geomean_vs_gcc` (when present), `geomean_vs_rust`, `geomean_vs_go`, `geomean_vs_node`, `geomean_vs_bun`, `geomean_vs_ocaml`, `wins_vs_clang`, `wins_vs_cpp`, `wins_vs_rust`, `total`, and `per_bench` (map of benchmark name to speedup ratio vs Clang). Running `best` / `delta_*` keys: `geomean_vs_clang`, `geomean_vs_rust`.
   - **`stdlib`:** `suites_count`, `suites_wins`, `suites_total`, `workloads_wins`, `workloads_total`, `geomean_vs_best_native`, `geomean_vs_c`, `geomean_vs_rust`, `geomean_vs_go`, `geomean_vs_node`, `geomean_vs_python`. Running `best` / `delta_*` keys: `geomean_vs_best_native`, `geomean_vs_c`, `geomean_vs_rust`.
   - **`acr`:** `alien_vs_go`, `alien_vs_erl`, `alien_vs_c` (geometric means across comparable workloads), `wins`, `total`, and `workloads` (`pingpong_ns`, `ring_ns`, `fanout_ms`, `fanout_kb_per_actor`, `churn_us`, `http_ka_rps`, `http_ka_varied_rps`). Running `best` / `delta_*` keys: `alien_vs_go`, `alien_vs_erl`.
   - **`rattle`:** `awfy_geomean_vs_rattle`, `awfy_geomean_vs_gcc`, `awfy_geomean_vs_clang`, `awfy_geomean_vs_rust`, `wins`, `ties`, `losses`, `total`, `self_compile_ratio` (`rattle_stage5_s / alien_stage3_s`), `alien_stage3_s`, `rattle_stage5_s`. Running `best` / `delta_*` keys: `awfy_geomean_vs_rattle`, `self_compile_ratio`.
+
+#### Real-hardware `aarch64_*` suites
+
+Hardware runs such as `aarch64_multicore` (T=1/4/8 scaling) are appended to `suites_summary.jsonl` by hand: `--record` and `--backfill` never generate them. Use an `aarch64_` suite name for every real-hardware AArch64 result, so it cannot join an x86-64 series.
+
+- **Series isolation:** one series per `(suite, host_profile, platform)`, shown as `suite@host_profile/platform`. Nothing is compared across series: no previous row, no all-time best, no `#1` flip. In particular:
+  - `aarch64-apple-darwin` (for example `"Apple M4 Pro (Virtual)"`), `aarch64-linux` (for example `"CPU implementer 0x41 part 0xd4f"`) and `x86-64-linux` never share a baseline.
+  - A virtual and a bare-metal CPU string are different hosts.
+  - CPU strings are compared trimmed and without regard to ASCII case.
+- **Platform:** the optional `target` field (`aarch64-apple-darwin` or `aarch64-linux`). Without it, an `Apple ` host_profile means `aarch64-apple-darwin` and a `CPU implementer ` one means `aarch64-linux` (the two forms [`mc_matrix.aln`](../aarch64/mc_matrix.aln) records); any other host has no platform suffix.
+- **Row fields:** the shared envelope (with empty `best` / `delta_*` objects) plus:
+  - `arch` = `"aarch64"`, `qemu` = `false`, and empty `skips` (`0`, `[]`, `{}` or `false`).
+  - `host_profile` naming the AArch64 CPU (not blank, `unknown`, `arm`, `aarch64`, `arm64` or an x86 CPU, in any case).
+  - `workloads`: a non-empty map of workload name to a non-empty map of positive numbers that are finite as `f64`. An optional `total` must equal the workload count.
+- **Metric names** carry their unit and direction, with no `.`:
+  - `*_ms`, `*_us`, `*_ns`: timings, lower is better.
+  - `*_bytes`, `*_kb`: lower is better, strict 3% policy.
+  - `*_rps`, `*_per_s`, `*_mbps`, `*_gbps`: higher is better.
+  - `*_vs_tN` (such as `t8_vs_t1`): self-scaling ratio, higher is better, never a rival flip.
+  - Other `*_vs_*` or `vs_*`: rival ratio, higher is better, `P0` on falling below `1.0`.
+- **Checks:** a malformed row fails `--check` and `--summary` with exit `2`. Timings and ratios use the 5% single-step and 8% all-time-best policy; `--summary` prints one line per series plus its historical step findings. A workload or metric missing from the newest row is not reported.
+- **Ordering:** `ts_utc` is the measured commit's time, so insert a late run at its chronological position.
+- **Source documents:** validate raw results with [`validate_results_a64.aln`](../aarch64/validate_results_a64.aln) first. Cross-language comparisons also pass `--mode rival`, which requires `alien` and native `c` arms in every workload and SHA-256 parity across all arms. It rejects `native` other than `true` or a `target` other than `aarch64` or `aarch64-*` (arm, workload or root), and a `c` arm whose `language` is not C.
 
 ### 3. [`perf_guard.jsonl`](perf_guard.jsonl)
 

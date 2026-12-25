@@ -13,6 +13,7 @@
 (import sh :as sh)
 (import sjson :as j)
 (import bench_history_debt :as bhd)
+(import bench_history_a64 :as a64)
 
 ;; ===========================================================================
 ;; Local strict-typed string & formatting helpers (zero lib/str, lib/cli deps)
@@ -1455,6 +1456,7 @@
      (append (suite-metric-specs "awfy")
              (awfy-per-bench-specs-loop (map-keys (j/jget-map rec "per_bench" (map))) nil)))
     ((equal series-kind "perf_guard") (pg-record-specs rec))
+    ((equal series-kind "aarch64") (a64/metric-specs rec))
     (t (suite-metric-specs series-kind))))
 
 ;; Reads the numeric value described by spec from a JSONL record map, or nil if absent (preserves 0 for lower-is-better).
@@ -1850,7 +1852,8 @@
                 (or (not (has rec "delta_vs_best_pct")) (mapp (get rec "delta_vs_best_pct")))))
          (cond
            ((equal expected-kind "core_compile") (f64p (jpos rec "alien_o1_ms")))
-           ((equal expected-kind "suites_summary") (stringp (jstr-nonempty rec "suite")))
+           ((equal expected-kind "suites_summary")
+            (and (stringp (jstr-nonempty rec "suite")) (equal (a64/row-problem rec) "")))
            (is-pg
             (let ((src (jstr-nonempty rec "source")))
               (and (stringp src)
@@ -1867,7 +1870,7 @@
     nil
     (let ((r (car recs)))
       (if (not (valid-schema-v1-rec-p r expected-kind))
-        (cat "schema v1 violation in " expected-kind " at record " (str idx))
+        (cat "schema v1 violation in " expected-kind " at record " (str idx) " " (a64/row-problem r))
         (let ((ts (j/jget-str r "ts_utc" "")))
           (if (and (fx> (len prev-ts) 0) (not (str-le prev-ts ts)))
             (cat "non-monotonic ts_utc in " expected-kind " at record " (str idx) ": " ts " < " prev-ts)
@@ -2069,9 +2072,12 @@
           (let* ((core0 (strip-ord-loop (dedup-consecutive-loop (sort-suite-recs (cdr r-core)) nil (map) nil) nil))
                  (core (annotate-records-loop core0 (map) (map) nil))
                  (suites0 (strip-ord-loop
-                            (dedup-consecutive-loop
-                              (sort-suite-recs (append (cdr r-awfy) (append (cdr r-stdlib) (append (cdr r-acr) (cdr r-rattle)))))
-                              t (map) nil)
+                            (merge-recs
+                              (dedup-consecutive-loop
+                                (sort-suite-recs (append (cdr r-awfy) (append (cdr r-stdlib) (append (cdr r-acr) (cdr r-rattle)))))
+                                t (map) nil)
+                              (if (eq (car ex-s) 'ok) (a64/preserved (cdr ex-s)) nil)
+                              nil)
                             nil))
                  (suites (annotate-records-loop suites0 (map) (map) nil))
                  (pg-bf (dedup-consecutive-loop (sort-suite-recs (cdr r-pg)) nil (map) nil))
@@ -2695,9 +2701,10 @@
              (rt-res (check-series "rattle" "rattle" rt-recs))
              (pg-bf-res (check-series "perf_guard:budgets_backfill" "perf_guard" pg-bf))
              (pg-live-res (check-series "perf_guard:live_run" "perf_guard" pg-live))
-             (step-fs (append (at c-res 0) (append (at aw-res 0) (append (at st-res 0)
+             (a64-res (a64/check (cdr r-suites) check-series))
+             (step-fs (append (at a64-res 0) (at c-res 0) (append (at aw-res 0) (append (at st-res 0)
                         (append (at ac-res 0) (append (at rt-res 0) (append (at pg-bf-res 0) (at pg-live-res 0))))))))
-             (best-fs (append (at c-res 1) (append (at aw-res 1) (append (at st-res 1)
+             (best-fs (append (at a64-res 1) (at c-res 1) (append (at aw-res 1) (append (at st-res 1)
                         (append (at ac-res 1) (append (at rt-res 1) (at pg-live-res 1)))))))
              (notes (append (at c-res 2) (append (at aw-res 2) (append (at st-res 2)
                       (append (at ac-res 2) (append (at rt-res 2) (append (at pg-bf-res 2) (at pg-live-res 2))))))))
@@ -2836,7 +2843,9 @@
              (pg (if (and (mapp pg-last) (schema2-pg-p pg-last))
                    (filter-cohort-recs-loop pg0 (rec-cohort-key pg-last) nil)
                    pg0))
-             (hist (append (scan-series-history-loop "core_compile" "core_compile" core (map) nil nil)
+             (hist (append (a64/history (cdr r-suites)
+                                        scan-series-history-loop)
+                           (scan-series-history-loop "core_compile" "core_compile" core (map) nil nil)
                      (append (scan-series-history-loop "awfy" "awfy" awfy (map) nil nil)
                        (append (scan-series-history-loop "stdlib" "stdlib" stdlib (map) nil nil)
                          (append (scan-series-history-loop "acr" "acr" acr (map) nil nil)
@@ -2858,6 +2867,7 @@
           (print-trajectory-line "perf_guard.mini_o1_x64_insns" pg "compile_insns" "mini_o1_x64" nil " insns")
           (print-trajectory-line "perf_guard.compiler_bytes" pg "sizes" "size.compiler.bytes" nil " B")
           (print-trajectory-line "perf_guard.hello_wasm32_bytes" pg "sizes" "size.hello_o1_wasm32.bytes" nil " B")
+          (a64/print-summary (cdr r-suites) check-series)
           (print "")
           (print-findings-section "Historical Step Regressions Surfaced Across Git History" hist)
           0))))))))

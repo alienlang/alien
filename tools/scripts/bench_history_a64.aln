@@ -1,0 +1,310 @@
+;;; tools/scripts/bench_history_a64.aln -- Real-hardware aarch64_* suites for bench_history.aln.
+;;; Rows live in suites_summary.jsonl and are appended by hand from hardware runs.
+;;; Each (suite, host_profile, platform) is its own series, so an Apple Silicon row
+;;; is never compared with ARM64 Linux or x86-64, not even for #1 rival flips.
+
+(module bench_history_a64
+  (export row-problem metric-specs preserved check history print-summary)
+  (import sjson :as j)
+
+  ;; Same shape as bench_history MetricSpec: #(id section key higher-better kind host-independent).
+  (type Spec (tuple str str str bool sym bool))
+
+  ;; True iff s begins with p.
+  (def- starts-p ((s str) (p str)) -> bool
+    (and (fx>= (len s) (len p)) (equal (sub s 0 (len p)) p)))
+
+  ;; True iff s ends with any of the suffixes.
+  (def- ends-any-p ((s str) (sufs (list str))) -> bool
+    (and (not (null sufs))
+         (or (and (fx>= (len s) (len (car sufs)))
+                  (equal (sub s (fx- (len s) (len (car sufs))) (len s)) (car sufs)))
+             (ends-any-p s (cdr sufs)))))
+
+  ;; True iff every byte from i onward is an ASCII digit.
+  (def- digits-from-p ((s str) (i i64)) -> bool
+    (or (fx>= i (len s))
+        (and (fx>= (byte s i) 48) (fx<= (byte s i) 57) (digits-from-p s (fx+ i 1)))))
+
+  ;; True for self-scaling ratios such as t8_vs_t1, which are not rival comparisons.
+  (def- scaling-ratio-p ((name str)) -> bool
+    (let ((i (string-find name "_vs_t" 0)))
+      (and (fx>= i 0) (fx< (fx+ i 5) (len name)) (digits-from-p name (fx+ i 5)))))
+
+  ;; Unit suffix to (higher-better . kind); kind 'unknown rejects the row.
+  (def- direction ((name str)) -> (pair bool sym)
+    (cond
+      ((scaling-ratio-p name) (cons t 'perf))
+      ((or (fx>= (string-find name "_vs_" 0) 0) (starts-p name "vs_")) (cons t 'ratio))
+      ((ends-any-p name '("_rps" "_per_s" "_mbps" "_gbps")) (cons t 'perf))
+      ((ends-any-p name '("_bytes" "_kb")) (cons nil 'strict-size))
+      ((ends-any-p name '("_ms" "_us" "_ns")) (cons nil 'perf))
+      (t (cons nil 'unknown))))
+
+  ;; True iff the row belongs to a real-hardware AArch64 suite.
+  (def- (suite-p v) ((rec (map str v))) -> bool
+    (starts-p (j/jget-str rec "suite" "") "aarch64_"))
+
+  ;; ASCII whitespace: space or HTAB through CR (VT and FF included), as in lib/str.
+  (def- ws-p ((b i64)) -> bool (or (fx= b 32) (and (fx>= b 9) (fx<= b 13))))
+
+  ;; First byte at or after i that is not whitespace.
+  (def- skip-ws ((s str) (i i64)) -> i64
+    (if (and (fx< i (len s)) (ws-p (byte s i))) (skip-ws s (fx+ i 1)) i))
+
+  ;; End of s before trailing whitespace, never below lo.
+  (def- drop-ws ((s str) (lo i64) (j i64)) -> i64
+    (if (and (fx> j lo) (ws-p (byte s (fx- j 1)))) (drop-ws s lo (fx- j 1)) j))
+
+  ;; Appends s[i, n) with ASCII upper case folded to lower case.
+  (def- fold-case ((s str) (i i64) (n i64) (sb !strbuf)) -> str
+    (if (fx>= i n) (strbuf-to-str sb)
+      (let ((b (byte s i)))
+        (fold-case s (fx+ i 1) n
+                   (strbuf-push-byte! sb (if (and (fx>= b 65) (fx<= b 90)) (fx+ b 32) b))))))
+
+  ;; CPU string as compared: trimmed and lower case, so spelling cannot split or evade.
+  (def- norm-host ((raw str)) -> str
+    (let* ((lo (skip-ws raw 0))
+           (hi (drop-ws raw lo (len raw))))
+      (fold-case raw lo hi (strbuf-new (len raw)))))
+
+  ;; Platform implied by the CPU strings that bench/aarch64/mc_matrix.aln records, else "".
+  (def- implied-target ((raw str)) -> str
+    (let ((host (norm-host raw)))
+      (cond ((starts-p host "apple ") "aarch64-apple-darwin")
+            ((starts-p host "cpu implementer ") "aarch64-linux")
+            (t ""))))
+
+  ;; Declared target when present, else the platform implied by host_profile.
+  (def- (platform v) ((rec (map str v))) -> str
+    (let ((declared (j/jget-str rec "target" "")))
+      (if (equal declared "") (implied-target (j/jget-str rec "host_profile" "")) declared)))
+
+  ;; True iff s contains any of the needles.
+  (def- has-any-p ((s str) (needles (list str))) -> bool
+    (and (not (null needles))
+         (or (fx>= (string-find s (car needles) 0) 0) (has-any-p s (cdr needles)))))
+
+  ;; A cohort host must name one AArch64 CPU, never a bare architecture or an x86 part.
+  (def- arm-host-p ((raw str)) -> bool
+    (let ((host (norm-host raw)))
+      (not (or (member host '("" "unknown" "arm" "aarch64" "arm64"))
+               (has-any-p host '("x86" "amd" "epyc" "intel" "xeon"))))))
+
+  ;; An explicit target must be a known platform that agrees with the CPU string.
+  (def- (target-ok-p v) ((rec (map str v))) -> bool
+    (or (not (has rec "target"))
+        (let ((declared (j/jget-str rec "target" ""))
+              (implied (implied-target (j/jget-str rec "host_profile" ""))))
+          (and (member declared '("aarch64-apple-darwin" "aarch64-linux"))
+               (or (equal implied "") (equal implied declared))))))
+
+  ;; Only false, zero or an empty collection mean nothing was skipped.
+  (def- (no-skips-p v) ((x v)) -> bool
+    (or (j/json-false-p x)
+        (and (numberp x) (= x 0))
+        (and (or (vecp x) (mapp x)) (= (len x) 0))))
+
+  ;; Finite and above zero as the f64 that comparisons use; a huge integer becomes inf.
+  (def- (measured-p v) ((x v)) -> bool
+    (and (or (numberp x) (f64p x))
+         (let ((f (f64 x)))
+           (and (f64= (f64- f f) 0.0) (f64> f 0.0)))))
+
+  ;; Every measurement is a number above zero with a known unit and no "." in its name.
+  (def- (metrics-problem v) ((entry (map str v)) (names (list str)) (workload str)) -> str
+    (if (null names) ""
+      (let* ((name (car names))
+             (x (get entry name)))
+        (cond
+          ((or (fx>= (string-find name "." 0) 0) (eq (cdr (direction name)) 'unknown))
+           (cat "unknown metric unit: " workload "." name))
+          ((not (measured-p x))
+           (cat "expected a positive number: " workload "." name))
+          (t (metrics-problem entry (cdr names) workload))))))
+
+  ;; Each workload is a non-empty map of measurements.
+  (def- (workloads-problem v) ((wls (map str v)) (names (list str))) -> str
+    (if (null names) ""
+      (let ((entry (j/jget-map wls (car names) (map))))
+        (if (fx= (len entry) 0)
+          (cat "empty workload: " (car names))
+          (let ((why (metrics-problem entry (map-keys entry) (car names))))
+            (if (equal why "") (workloads-problem wls (cdr names)) why))))))
+
+  ;; Why an aarch64_* row is unusable, or "" (also "" for every other suite).
+  (def (row-problem v) ((rec (map str v))) -> str
+    (if (not (suite-p rec)) ""
+      (let ((wls (j/jget-map rec "workloads" (map))))
+        (cond
+          ((not (equal (j/jget-str rec "arch" "") "aarch64")) "expected arch=aarch64")
+          ((not (and (has rec "qemu") (j/json-false-p (get rec "qemu")))) "expected qemu=false")
+          ((not (and (has rec "skips") (no-skips-p (get rec "skips")))) "expected empty skips")
+          ((not (arm-host-p (j/jget-str rec "host_profile" ""))) "host_profile must name an AArch64 CPU")
+          ((not (target-ok-p rec)) "target is unknown or contradicts host_profile")
+          ((fx= (len wls) 0) "expected a non-empty workloads map")
+          ((and (has rec "total") (not (equal (get rec "total") (len wls))))
+           "total does not match the workload count")
+          (t (workloads-problem wls (map-keys wls)))))))
+
+  ;; Coerces a value into the record's polymorphic value type (mirrors lib/sjson.aln).
+  (def- (jnode input output) ((value input)) -> output
+    (let ((k 1)) (vec-ref (vec 0 value) k)))
+
+  ;; Adds "<workload>.<metric>" entries for one workload to the flat map.
+  (def- (flatten-metrics v) ((entry (map str v)) (names (list str)) (prefix str) (out (map str v)))
+    -> (map str v)
+    (if (null names) out
+      (flatten-metrics entry (cdr names) prefix
+                       (put out (cat prefix "." (car names)) (get entry (car names))))))
+
+  ;; Flattens workloads so the shared engine can read them one level deep.
+  (def- (flatten-loop v) ((wls (map str v)) (names (list str)) (out (map str v))) -> (map str v)
+    (if (null names) out
+      (let ((entry (j/jget-map wls (car names) (map))))
+        (flatten-loop wls (cdr names) (flatten-metrics entry (map-keys entry) (car names) out)))))
+
+  ;; Byte offset of the last "." before i, or -1.
+  (def- last-dot ((s str) (i i64)) -> i64
+    (cond ((fx<= i 0) -1)
+          ((fx= (byte s (fx- i 1)) 46) (fx- i 1))
+          (t (last-dot s (fx- i 1)))))
+
+  ;; One typed spec; the flat key doubles as the metric id suffix.
+  (def- spec-for ((k str) (dir (pair bool sym))) -> Spec
+    (vec (cat "workloads." k) "a64_flat" k (car dir) (cdr dir) nil))
+
+  ;; Builds one spec per flattened key of a validated row.
+  (def- specs-loop ((keys (list str)) (acc (list Spec))) -> (list Spec)
+    (if (null keys) (reverse acc)
+      (let* ((k (car keys))
+             (d (direction (sub k (fx+ (last-dot k (len k)) 1) (len k)))))
+        (specs-loop (cdr keys) (cons (spec-for k d) acc)))))
+
+  ;; Metric specs for one flattened row.
+  (def (metric-specs v) ((rec (map str v))) -> (list Spec)
+    (specs-loop (map-keys (j/jget-map rec "a64_flat" (map))) nil))
+
+  ;; Series name shown in findings: suite@host_profile/platform.
+  (def- (label v) ((rec (map str v))) -> str
+    (let ((target (platform rec)))
+      (cat (j/jget-str rec "suite" "") "@" (j/jget-str rec "host_profile" "")
+           (if (equal target "") "" (cat "/" target)))))
+
+  ;; Unambiguous series identity: length-prefixed suite and CPU, then platform.
+  (def- (series-key v) ((rec (map str v))) -> str
+    (let ((suite (j/jget-str rec "suite" ""))
+          (host (norm-host (j/jget-str rec "host_profile" ""))))
+      (cat (str (len suite)) ":" suite (str (len host)) ":" host (platform rec))))
+
+  ;; Gives every row of a series one CPU spelling, because the shared engine
+  ;; compares host_profile exactly.
+  (def- (respell v) ((rows (list (map str v))) (host str) (acc (list (map str v))))
+    -> (list (map str v))
+    (if (null rows) (reverse acc)
+      (respell (cdr rows) host (cons (put (car rows) "host_profile" (jnode host)) acc))))
+
+  ;; Restores first-appearance order of series and ledger order within each,
+  ;; pairing each with the display label of its first row.
+  (def- (ordered v) ((keys (list str)) (m (map str (list (map str v))))
+                     (acc (list (pair str (list (map str v))))))
+    -> (list (pair str (list (map str v))))
+    (if (null keys) acc
+      (let* ((rows (reverse (get m (car keys))))
+             (host (j/jget-str (car rows) "host_profile" "")))
+        (ordered (cdr keys) m (cons (cons (label (car rows)) (respell rows host nil)) acc)))))
+
+  ;; Groups flattened aarch64_* rows by series key.
+  (def- (group v) ((recs (list (map str v))) (m (map str (list (map str v)))) (keys (list str)))
+    -> (list (pair str (list (map str v))))
+    (if (null recs)
+      (ordered keys m nil)
+      (let ((r (car recs)))
+        (if (not (suite-p r))
+          (group (cdr recs) m keys)
+          (let* ((k (series-key r))
+                 (wls (j/jget-map r "workloads" (map)))
+                 (flat (put r "a64_flat" (jnode (flatten-loop wls (map-keys wls) (map))))))
+            (group (cdr recs) (put m k (cons flat (get m k))) (if (has m k) keys (cons k keys))))))))
+
+  ;; aarch64_* rows exactly as stored: --backfill cannot rebuild hardware runs from git.
+  (def (preserved v) ((recs (list (map str v)))) -> (list (map str v))
+    (cond ((null recs) nil)
+          ((suite-p (car recs)) (cons (car recs) (preserved (cdr recs))))
+          (t (preserved (cdr recs)))))
+
+  ;; Pushes xs onto acc in reverse, so concatenating all series stays linear.
+  (def- (push-all v) ((xs (list (map str v))) (acc (list (map str v)))) -> (list (map str v))
+    (if (null xs) acc (push-all (cdr xs) (cons (car xs) acc))))
+
+  ;; Concatenates #(step best notes) from the engine over every series.
+  (def- (check-loop v) ((groups (list (pair str (list (map str v)))))
+                        (eval (fn (str str (list (map str v)))
+                                  (tuple (list (map str v)) (list (map str v)) (list (map str v)))))
+                        (step (list (map str v))) (best (list (map str v))))
+    -> (tuple (list (map str v)) (list (map str v)))
+    (if (null groups) (vec (reverse step) (reverse best))
+      (let ((res (funcall eval (car (car groups)) "aarch64" (cdr (car groups)))))
+        (check-loop (cdr groups) eval (push-all (at res 0) step) (push-all (at res 1) best)))))
+
+  ;; Step and all-time-best findings across all series, using the caller's engine.
+  (def (check v) ((recs (list (map str v)))
+                  (eval (fn (str str (list (map str v)))
+                            (tuple (list (map str v)) (list (map str v)) (list (map str v))))))
+    -> (tuple (list (map str v)) (list (map str v)))
+    (check-loop (group recs (map) nil) eval nil nil))
+
+  ;; Concatenates the caller's historical scan over every series.
+  (def- (history-loop v) ((groups (list (pair str (list (map str v)))))
+                          (scan (fn (str str (list (map str v)) (map str (map str v)) (? (map str v)) (list (map str v)))
+                                (list (map str v))))
+                          (acc (list (map str v))))
+    -> (list (map str v))
+    (if (null groups) (reverse acc)
+      (history-loop (cdr groups) scan
+                    (push-all (funcall scan (car (car groups)) "aarch64" (cdr (car groups)) (map) nil nil) acc))))
+
+  ;; Every historical step finding across all series.
+  (def (history v) ((recs (list (map str v)))
+                    (scan (fn (str str (list (map str v)) (map str (map str v)) (? (map str v)) (list (map str v)))
+                                (list (map str v)))))
+    -> (list (map str v))
+    (history-loop (group recs (map) nil) scan nil))
+
+  ;; YYYY-MM-DD of a row's ts_utc.
+  (def- (day v) ((rec (map str v))) -> str
+    (let ((ts (j/jget-str rec "ts_utc" "")))
+      (if (fx>= (len ts) 10) (sub ts 0 10) ts)))
+
+  ;; Counts findings of one severity.
+  (def- (count-sev v) ((fs (list (map str v))) (sev str) (acc i64)) -> i64
+    (if (null fs) acc
+      (count-sev (cdr fs) sev (if (equal (j/jget-str (car fs) "severity" "") sev) (fx+ acc 1) acc))))
+
+  ;; Prints one trajectory line per series with its open drift counts.
+  (def- (summary-loop v) ((groups (list (pair str (list (map str v)))))
+                          (eval (fn (str str (list (map str v)))
+                                    (tuple (list (map str v)) (list (map str v)) (list (map str v))))))
+    -> i64 !io
+    (if (null groups) 0
+      (let* ((name (car (car groups)))
+             (rows (cdr (car groups)))
+             (first (car rows))
+             (latest (car (reverse rows)))
+             (drifts (at (funcall eval name "aarch64" rows) 1))
+             (p0 (count-sev drifts "P0" 0))
+             (p1 (count-sev drifts "P1" 0)))
+        (print (cat "  " name " (" (str (length rows)) " snapshots, " (day first) " to " (day latest)
+                    "): latest=" (j/jget-str latest "sha" "")
+                    " workloads=" (str (len (j/jget-map latest "workloads" (map))))
+                    " metrics=" (str (len (j/jget-map latest "a64_flat" (map))))
+                    " | open drift vs best: P0=" (str p0) " P1=" (str p1)))
+        (summary-loop (cdr groups) eval))))
+
+  ;; --summary lines for every series.
+  (def (print-summary v) ((recs (list (map str v)))
+                          (eval (fn (str str (list (map str v)))
+                                    (tuple (list (map str v)) (list (map str v)) (list (map str v))))))
+    -> i64 !io
+    (summary-loop (group recs (map) nil) eval)))

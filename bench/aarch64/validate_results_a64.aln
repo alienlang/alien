@@ -1,6 +1,12 @@
 #!/usr/bin/env alien-run
-;; Usage: build/alien-run --lib-dir lib bench/aarch64/validate_results_a64.aln FILE...
+;; Usage: build/alien-run --lib-dir lib bench/aarch64/validate_results_a64.aln
+;;        [--mode rival] FILE...
 ;; Every file is checked; the exit status is 1 if any file fails.
+;; --mode rival (cross-language comparisons) adds: every workload has arms,
+;; including ones named "alien" and "c" (the native AArch64 C build), and every
+;; arm carries sha256 or output_sha256. A checksum alone is not enough.
+;; A native field must be true and a target must be aarch64 or aarch64-*, on arms,
+;; workloads and the root; a language on the c arm must be C.
 ;; Root: arch=aarch64, qemu=false, cpu or hardware, lowercase 40-hex commit_sha,
 ;; and skips or skipped. Skip fields at any level must be 0, [], {} or false;
 ;; other skip* keys are rejected. Nested commit_sha, cpu, hardware and
@@ -308,6 +314,63 @@
             (t (first-problem (expected-problem m m) (workloads-problem ws m 0 (map))))))
     (workload-problem m m)))
 
+;; aarch64 itself or an aarch64- triple; a mere prefix such as aarch64x is another name.
+(def- a64-target ((v any)) -> bool
+  (and (stringp v) (or (equal v "aarch64") (s/starts-with v "aarch64-"))))
+
+;; Declared provenance must not contradict a native AArch64 build.
+(def- native-problem ((m (map str any)) (who str)) -> str
+  (cond ((and (has m "native") (not (sj/json-true-p (get m "native"))))
+         (cat "rival mode: " who ": native must be true"))
+        ((and (has m "target") (not (a64-target (get m "target"))))
+         (cat "rival mode: " who ": target must be aarch64"))
+        (t "")))
+
+;; One rival arm: native provenance, C in the c arm, and a SHA-256.
+(def- rival-arm-problem ((a (map str any)) (name str)) -> str
+  (first-problem
+    (native-problem a (cat "arm " name))
+    (if (and (equal name "c") (has a "language") (not (member (get a "language") '("c" "C"))))
+      "rival mode: arm c: language must be c" "")
+    (if (or (has a "sha256") (has a "output_sha256")) ""
+      (cat "rival mode: arm " name " lacks sha256 or output_sha256"))))
+
+;; Every rival arm must qualify, and both Alien and native C must be present.
+(def- rival-arms-problem ((arms (vec any)) (i i64) (alien bool) (c bool)) -> str
+  (if (= i (len arms))
+    (cond ((not alien) "rival mode: missing alien arm")
+          ((not c) "rival mode: missing c arm")
+          (t ""))
+    (let* ((a (at arms i))
+           (name (ident a "arm" "name"))
+           (why (rival-arm-problem a name)))
+      (if (equal why "")
+        (rival-arms-problem arms (+ i 1) (or alien (equal name "alien")) (or c (equal name "c")))
+        why))))
+
+;; A flat record has no second implementation to compare against.
+(def- rival-workload-problem ((w (map str any))) -> str
+  (first-problem
+    (native-problem w "workload")
+    (if (has w "arms") (rival-arms-problem (get w "arms") 0 nil nil)
+      "rival mode: workload has no arms")))
+
+;; Apply the rival rules to each workload of an already valid suite.
+(def- rival-list-problem ((ws (vec any)) (i i64)) -> str
+  (if (= i (len ws)) ""
+    (let* ((w (at ws i))
+           (why (rival-workload-problem w)))
+      (if (equal why "") (rival-list-problem ws (+ i 1))
+        (cat "workload " (ident w "name" "workload") ": " why)))))
+
+;; Extra requirements for cross-language documents, after the common checks pass.
+(def- rival-problem ((m (map str any))) -> str
+  (if (has m "workloads")
+    (first-problem
+      (native-problem m "root")
+      (rival-list-problem (get m "workloads") 0))
+    (rival-workload-problem m)))
+
 ;; Return the first failed requirement for a decoded document.
 (def- problem ((m any)) -> str
   (cond ((not (mapp m)) "expected JSON object")
@@ -320,16 +383,18 @@
         (t (first-problem (level-problem m m "root") (suite-problem m)))))
 
 ;; decode returns (ok . value) or (err . message); both tags are truthy.
-(def- check-json ((text str)) -> str
+(def- check-json ((text str) (rival bool)) -> str
   (let ((decoded (sj/decode text)))
     (if (eq (car decoded) 'ok)
-      (problem (cdr decoded))
+      (let* ((m (cdr decoded))
+             (why (problem m)))
+        (if (and rival (equal why "")) (rival-problem m) why))
       (cat "invalid JSON: " (str (cdr decoded))))))
 
 ;; Alien's (map ...) builds a hash map, so walk the fixtures explicitly.
 (def- all-rejected ((docs (list str))) -> bool
   (or (null docs)
-      (and (not (equal (check-json (car docs)) "")) (all-rejected (cdr docs)))))
+      (and (not (equal (check-json (car docs) nil) "")) (all-rejected (cdr docs)))))
 
 ;; Exercise later-arm failures as well as root metadata and placeholder values.
 (def- self-test () -> i64 !io
@@ -340,25 +405,38 @@
                     (s/replace-all doc "\"med\":3" "\"med\":0.5") (s/replace-all doc "\"min\":1" "\"min\":0")
                     (s/replace-all doc "42" "\"n/a\"") (s/replace-all doc "42}]" "43}]")
                     (s/replace-all doc "\"c\"" "\"alien\"") "{")))
-    (if (and (equal (check-json doc) "") (all-rejected bad))
+    (if (and (equal (check-json doc nil) "") (all-rejected bad)
+             (not (equal (check-json doc t) ""))
+             (equal (check-json (s/replace-all doc "\"checksum\":42"
+                                  (cat "\"sha256\":\"" (s/bytes-to-hex (sha256 "42")) "\"")) t) ""))
       (progn (print "[PASS] validator fixtures") 0)
       (progn (print "[FAIL] validator fixtures") 1))))
 
 ;; An unreadable path is a failure of that file, not of the whole run.
-(def- file-problem ((path str)) -> str (!fs-ro !try)
+(def- file-problem ((path str) (rival bool)) -> str (!fs-ro !try)
   (let ((r (xa-try (lambda () (read-file path)))))
-    (if (eq (at r 0) 'ok) (check-json (at r 1)) "cannot read file")))
+    (if (eq (at r 0) 'ok) (check-json (at r 1) rival) "cannot read file")))
 
 ;; Report every file; remember any failure in the exit status.
-(def- validate ((paths (list str)) (status i64)) -> i64 (!io !fs-ro !try)
+(def- validate ((paths (list str)) (rival bool) (status i64)) -> i64 (!io !fs-ro !try)
   (if (null paths) status
-    (let* ((path (car paths)) (why (file-problem path)))
+    (let* ((path (car paths)) (why (file-problem path rival)))
       (print (if (equal why "") (cat "[PASS] " path) (cat "[FAIL] " path ": " why)))
-      (validate (cdr paths) (if (equal why "") status 1)))))
+      (validate (cdr paths) rival (if (equal why "") status 1)))))
+
+;; Usage errors exit 2, so a mistyped mode can never pass as a weaker check.
+(def- usage () -> i64 !io
+  (print "usage: validate_results_a64.aln [--mode rival] FILE... | --self-test")
+  2)
 
 ;; Make the result usable as an exit-status gate, not a printed return value.
 (def xa-cli-main () -> i64 (!io !fs-ro !try)
   (let ((paths (cdr (sys-argv))))
-    (cond ((null paths) (print "usage: validate_results_a64.aln FILE... | --self-test") 2)
+    (cond ((null paths) (usage))
           ((equal paths '("--self-test")) (self-test))
-          (t (validate paths 0)))))
+          ((equal (car paths) "--mode")
+           (if (and (cdr paths) (equal (nth 1 paths) "rival") (cdr (cdr paths)))
+             (validate (cdr (cdr paths)) t 0)
+             (usage)))
+          ((member "--mode" paths) (usage))
+          (t (validate paths nil 0)))))
