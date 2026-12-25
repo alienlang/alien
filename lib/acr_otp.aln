@@ -654,7 +654,10 @@
            (if (and (fx= (tpinflight-ref inf) ref) (equal (tpinflight-caller inf) caller))
              (progn
                (send caller (TpResult ref result))
-               (tp-pool-loop pool-self worker-fn (tp-assign (upd-tpstate st (:busy (del busy worker-pid))) worker-pid)))
+               (if (and (null (tpstate-front st)) (null (tpstate-back st)))
+                 (tp-pool-loop pool-self worker-fn
+                   (upd-tpstate st (:idle (cons worker-pid idle)) (:busy (del busy worker-pid))))
+                 (tp-pool-loop pool-self worker-fn (tp-assign (upd-tpstate st (:busy (del busy worker-pid))) worker-pid))))
              (tp-pool-loop pool-self worker-fn st))
            (tp-pool-loop pool-self worker-fn st)))
         ((list 'exit dead-w _)
@@ -824,15 +827,21 @@
         (ps-try-send (car ks) ev)
         (ps-fanout (cdr ks) ev))))
 
-  ;; Cancel and forget the remote monitor of a subscriber that left its last topic in O(1) via reverse sub-topics.
+  ;; Collect subscriber pids from a topic map in O(K) without sorting (avoids map-keys O(K log K) sort on PsPublish).
+  (def- (ps-sub-keys q) ((subs (map (pid (PubSubSubMsg q)) bool))) -> (list (pid (PubSubSubMsg q)))
+    (map-fold (lambda ((acc (list (pid (PubSubSubMsg q)))) (k (pid (PubSubSubMsg q))) (_v bool))
+                -> (list (pid (PubSubSubMsg q))) (cons k acc))
+      nil subs))
+
+  ;; Cancel and forget the remote monitor of a subscriber that left its last topic in O(1) via single monitored lookup.
   ;; A local monitor (ref 0) cannot be cancelled, so its entry stays until 'down and re-subscribe reuses it.
   (def- (ps-prune q) ((sub-topics (map (pid (PubSubSubMsg q)) (map sym bool)))
                       (monitored (map (pid (PubSubSubMsg q)) i64))
                       (who (pid (PubSubSubMsg q)))) -> (map (pid (PubSubSubMsg q)) i64) !actors
-    (if (and (has monitored who) (fx> (get monitored who) 0) (not (has sub-topics who)))
-      (progn
-        (otp-demonitor (get monitored who))
-        (del monitored who))
+    (if-some (mr (get monitored who))
+      (if (and (fx> mr 0) (not (has sub-topics who)))
+        (progn (otp-demonitor mr) (del monitored who))
+        monitored)
       monitored))
 
   ;; Give a stopping caller time to drain its mailbox before dropping an undeliverable acknowledgment.
@@ -878,17 +887,21 @@
                      (monitored (map (pid (PubSubSubMsg q)) i64))) -> sym (!actors !try)
     (recv-match
       ((PsSubscribe topic subscriber)
-       (let* ((subs (if-some (s (get topics topic)) s (map)))
-              (subs1 (put subs subscriber t))
-              (topics1 (put topics topic subs1))
-              (tlists1 (if (has tlists topic) (del tlists topic) tlists))
-              (st0 (if-some (ts (get sub-topics subscriber)) ts (map)))
-              (sub-topics1 (put sub-topics subscriber (put st0 topic t)))
-              (monitored1 (if (has monitored subscriber)
-                            monitored
-                            (let ((mr (monitor subscriber)))
-                              (put monitored subscriber (if (numberp mr) (fx+ mr 0) 0))))))
-         (ps-loop topics1 tlists1 sub-topics1 monitored1)))
+        (let ((subs (if-some (s (get topics topic)) s (map))))
+          (if (has subs subscriber)
+            (ps-loop topics tlists sub-topics monitored)
+            (let* ((topics1 (put topics topic (put subs subscriber t)))
+                   (tlists1
+                     (if-some (ks (get tlists topic))
+                       (put tlists topic (cons subscriber ks))
+                       tlists))
+                   (st0 (if-some (ts (get sub-topics subscriber)) ts (map)))
+                   (sub-topics1 (put sub-topics subscriber (put st0 topic t)))
+                   (monitored1 (if (has monitored subscriber)
+                                 monitored
+                                 (let ((mr (monitor subscriber)))
+                                   (put monitored subscriber (if (numberp mr) (fx+ mr 0) 0))))))
+              (ps-loop topics1 tlists1 sub-topics1 monitored1)))))
       ((PsUnsubscribe topic subscriber)
         (if-some (subs (get topics topic))
           (let* ((subs1 (if (has subs subscriber) (del subs subscriber) subs))
@@ -909,7 +922,7 @@
            (ps-fanout ks (PsEvent topic payload))
            (ps-loop topics tlists sub-topics monitored))
          (if-some (subs (get topics topic))
-           (let ((ks (map-keys subs)))
+           (let ((ks (ps-sub-keys subs)))
              (ps-fanout ks (PsEvent topic payload))
              (ps-loop topics (put tlists topic ks) sub-topics monitored))
            (ps-loop topics tlists sub-topics monitored))))

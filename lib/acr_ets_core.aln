@@ -168,22 +168,18 @@
                 (b (u64-and (u64* (u64-xor (u64-xor a (u64-shr a 27)) hi) 346858237876965867) m)))
            (u64-fx-ets (u64-and (u64-xor b (u64-shr b 31)) m))))
         ((fx<= n 16)
-         ;; Keyed bilinear 2-word hash for 9..16B strings: derives two 64-bit secret subkeys from seed,
-         ;; cross-multiplies both words and their 32-bit rotations in full 64-bit width so every input bit
-         ;; (including top bits 60..63) mixes non-linearly with the secret seed before 2-round finalization.
+         ;; Keyed bilinear 2-word hash for 9..16B strings: 2 rotated secret subkeys (0 serial mul) + parallel cross-muls + SplitMix finalizer.
          (let* ((m 1152921504606846975)
                 (w0 (bytes-u64-at s 0))
                 (w1 (bytes-u64-at s (fx- n 8)))
-                (sd (u64-xor (u64+ seed 0) (u64-shl (u64+ (fxand seed 268435455) 0) 32)))
-                (k0 (u64* (u64-xor sd 1105712113983612345) 346858237876965867))
-                (k1 (u64* (u64-xor k0 9650029242287828579) 13787848793156543929))
+                (k0 (u64-xor (u64+ seed 0) 1105712113983612345))
+                (k1 (u64-xor (u64-rotl k0 31) 13787848793156543929))
                 (a (u64* (u64-xor w0 k0) (u64-xor (u64-rotl w1 32) k1)))
                 (b (u64* (u64-xor (u64-rotl w0 32) k1) (u64-xor w1 k0)))
                 (x0 (u64-xor (u64-xor a (u64-shr a 32))
                       (u64-xor b (u64-xor (u64-rotl b 29) (u64+ (u64+ n 0) (u64-xor w0 (u64-rotl w1 17)))))))
-                (x1 (u64* (u64-xor x0 (u64-shr x0 30)) 13787848793156543929))
-                (x2 (u64* (u64-xor x1 (u64-shr x1 27)) 10723151780598845931)))
-           (u64-fx-ets (u64-and (u64-xor x2 (u64-shr x2 31)) m))))
+                (x1 (u64* (u64-xor x0 (u64-shr x0 30)) 10723151780598845931)))
+           (u64-fx-ets (u64-and (u64-xor x1 (u64-shr x1 31)) m))))
         (t
          (let ((s32 (fxand (fxxor seed 2654435761) 4294967295)))
            (splitmix61-seeded-m (fxor (bytes-xxh32 s 0 n s32) (fxshl n 32)) seed))))))
@@ -809,9 +805,14 @@
       ((fx= n 8) (bytes-u64 (u8-vec-u64-at slab off)))
       (t (slab-read-sb (strbuf-new n) slab off n))))
 
-  ;; Tail-recursive 8-byte unboxed u64 chunk comparison for strings longer than 16 bytes.
+  ;; Tail-recursive 16B/8B unboxed u64 chunk comparison for strings longer than 16 bytes.
   (def- slab-eq-long ((slab &u8-vec) (off i64) (s str) (i i64) (n i64)) -> bool
     (cond
+      ((fx<= (fx+ i 16) n)
+       (if (and (u64= (u8-vec-u64-at slab (fx+ off (fx+ i 8))) (bytes-u64-at s (fx+ i 8)))
+                (u64= (u8-vec-u64-at slab (fx+ off i)) (bytes-u64-at s i)))
+         (slab-eq-long slab off s (fx+ i 16) n)
+         nil))
       ((fx> (fx+ i 8) n)
        (let ((tail (fx- n 8)))
          (u64= (u8-vec-u64-at slab (fx+ off tail)) (bytes-u64-at s tail))))
@@ -828,6 +829,7 @@
       ((fx= n 3)
        (and (fx= (u8-vec-ref slab (fx+ off 2)) (byte s 2))
             (fx= (u8-vec-u16-at slab off) (bytes-u16-at s 0))))
+      ((fx= n 4) (fx= (u8-vec-u32-at slab off) (bytes-u32-at s 0)))
       ((fx<= n 7)
        (let ((d (fx- n 4)))
          (and (fx= (u8-vec-u32-at slab (fx+ off d)) (bytes-u32-at s d))

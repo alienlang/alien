@@ -311,11 +311,12 @@
         s
         (make-orset adds (union-bool-maps (orset-tombstones s) edots) (orset-clocks s)))))
 
-  ;; Return t iff at least one dot in dot-map edots is absent from tombstones (zero map-keys allocation).
+  ;; Return t iff at least one dot in dot-map edots is absent from tombstones (0-closure fast path for 1-dot sets!).
   (def- any-live-dot-map ((edots (map str bool)) (tombs (map str bool))) -> bool
-    (map-fold (lambda ((live bool) (d str) (_v bool)) -> bool
-                (if live t (not (has tombs d))))
-              nil edots))
+    (cond
+      ((fx= (len edots) 0) nil)
+      ((fx= (len edots) 1) (not (has tombs (map-fold pick-bool-key "" edots))))
+      (t (map-fold (lambda ((live bool) (d str) (_v bool)) -> bool (if live t (not (has tombs d)))) nil edots))))
 
   ;; Return t iff elem is currently present (has at least one non-tombstoned dot; single HAMT lookup!).
   (def orset-contains ((s ORSet) (elem str)) -> bool
@@ -437,7 +438,7 @@
                ((sb1 !strbuf) (strbuf-push-byte! (sb-enc-str! (sb-enc-uint-delim! sb0 cksl 58) k1) 61))
                ((sb2 !strbuf) (sb-enc-str! (sb-enc-uint-delim! sb1 c1 59) v))
                (pos (fx> c1 0)))
-          (make-mvprep (strbuf-to-str sb2) e vc (if pos (list (cons k1 c1)) nil)
+          (make-mvprep (strbuf-to-str sb2) e vc nil
             (if pos 1 0) (if pos c1 0) (if pos k1 "") (if pos c1 0)))
         (bind ((cks str) (pairs (list (pair str i64))) (cnt i64) (sum i64) (pk str) (pv i64))
               (prep-vc-loop (map-keys vc) vc (strbuf-new (fx+ (fxshl nvc 4) 16)) nil 0 0 "" 0)
@@ -452,16 +453,18 @@
       (t (prep-vc-leq (cdr ps) b))))
 
   ;; Return t iff prepared entry a is strictly causally dominated by prepared entry b.
+  ;; When cnt(a) <= 1, line 4 already verified a's sole positive component (pk, pv) <= b[pk], skipping prep-vc-leq!
   (def- prep-vc-lt ((a MVPrep) (b MVPrep)) -> bool
     (let ((sa (mvprep-sum a))
           (sb (mvprep-sum b))
-          (pv (mvprep-pv a)))
+          (pv (mvprep-pv a))
+          (ca (mvprep-cnt a)))
       (cond
-        ((fx> (mvprep-cnt a) (mvprep-cnt b)) nil)
+        ((fx> ca (mvprep-cnt b)) nil)
         ((fx> sa sb) nil)
         ((and (fx= sa sb) (fx< sb (crdt-fx-cap))) nil)
         ((and (fx> pv 0) (fx> pv (get-or (mvprep-vc b) (mvprep-pk a) 0))) nil)
-        ((not (prep-vc-leq (mvprep-pairs a) (mvprep-vc b))) nil)
+        ((and (fx> ca 1) (not (prep-vc-leq (mvprep-pairs a) (mvprep-vc b)))) nil)
         ((fx< sa sb) t)
         (t (not (prep-vc-leq (mvprep-pairs b) (mvprep-vc a)))))))
 
@@ -499,9 +502,16 @@
       ((str-lt (mvprep-key (car b)) (mvprep-key (car a))) (merge-prep-lists a (cdr b) (cons (car b) acc)))
       (t (merge-prep-lists (cdr a) b (cons (car a) acc)))))
 
-  ;; Wrap each prepared MVEntry in a singleton run for bottom-up merge sort.
+  ;; Build 2-element ascending MVPrep runs directly (halves merge-sort passes and cons churn on 4+ entries).
   (def- msort-prep-init ((xs (list MVEntry)) (acc (list (list MVPrep)))) -> (list (list MVPrep))
-    (if (null xs) acc (msort-prep-init (cdr xs) (cons (list (prep-mventry (car xs))) acc))))
+    (cond
+      ((null xs) acc)
+      ((null (cdr xs)) (cons (list (prep-mventry (car xs))) acc))
+      (t
+       (let ((p0 (prep-mventry (car xs)))
+             (p1 (prep-mventry (cadr xs))))
+         (msort-prep-init (cddr xs)
+           (cons (if (str-lt (mvprep-key p1) (mvprep-key p0)) (list p1 p0) (list p0 p1)) acc))))))
 
   ;; Perform one pairwise merge pass over sorted MVPrep runs.
   (def- msort-prep-pass ((runs (list (list MVPrep))) (acc (list (list MVPrep)))) -> (list (list MVPrep))
@@ -554,36 +564,54 @@
     (let ((b (mventry-vc hi)))
       (all-vc-lt-loop xs b (vc-pos-count b))))
 
-  ;; Canonical MV entry set: zero-alloc causal-dominance check before canonical-key prep on 2-entry sets, else sort+dedup+max.
+  ;; Canonical MV entry set: 0-alloc 1-entry-VC fast path + single-pass dominance check on 2-entry sets, else sort+dedup+max.
   (def- mv-normalize ((xs (list MVEntry))) -> (list MVEntry)
     (cond
       ((or (null xs) (null (cdr xs))) xs)
       ((null (cddr xs))
-       (let* ((e0 (car xs)) (e1 (cadr xs)) (vc0 (mventry-vc e0)) (vc1 (mventry-vc e1)))
+       (let* ((e0 (car xs))
+              (e1 (cadr xs))
+              (vc0 (mventry-vc e0))
+              (vc1 (mventry-vc e1)))
          (cond
+           ((and (fx= (len vc0) 1) (fx= (len vc1) 1))
+            (let* ((k0 (map-fold pick-i64-key "" vc0)) (v0 (get-or vc0 k0 0))
+                   (k1 (map-fold pick-i64-key "" vc1)) (v1 (get-or vc1 k1 0)))
+              (cond
+                ((equal k0 k1)
+                 (cond
+                   ((and (fx< v0 v1) (fx> v1 0)) (list e1))
+                   ((and (fx< v1 v0) (fx> v0 0)) (list e0))
+                   ((and (fx= v0 v1) (equal (mventry-val e0) (mventry-val e1))) (list e0))
+                   (t
+                    (let ((p0 (mvprep-key (prep-mventry e0))) (p1 (mvprep-key (prep-mventry e1))))
+                      (if (str-lt p1 p0) (list e1 e0) (list e0 e1))))))
+                ((and (fx<= v0 0) (fx> v1 0)) (list e1))
+                ((and (fx<= v1 0) (fx> v0 0)) (list e0))
+                ((and (fx> v0 0) (fx> v1 0) (fx= (len k0) (len k1)) (fx< (len k0) 10)
+                      (or (and (fx< v0 10) (fx< v1 10)) (and (fx>= v0 10) (fx< v0 100) (fx>= v1 10) (fx< v1 100))))
+                 (if (str-lt k1 k0) (list e1 e0) (list e0 e1)))
+                (t
+                 (let ((p0 (mvprep-key (prep-mventry e0))) (p1 (mvprep-key (prep-mventry e1))))
+                   (cond ((equal p0 p1) (list e0)) ((str-lt p1 p0) (list e1 e0)) (t (list e0 e1))))))))
            ((vc-strictly-lt-cnt vc0 vc1 (vc-pos-count vc1)) (list e1))
            ((vc-strictly-lt-cnt vc1 vc0 (vc-pos-count vc0)) (list e0))
            (t
-            (let* ((p0 (prep-mventry e0))
-                   (p1 (prep-mventry e1))
-                   (k0 (mvprep-key p0))
-                   (k1 (mvprep-key p1)))
-              (cond
-                ((equal k0 k1) (list e0))
-                ((str-lt k1 k0) (list e1 e0))
-                (t (list e0 e1))))))))
+            (let ((p0 (mvprep-key (prep-mventry e0))) (p1 (mvprep-key (prep-mventry e1))))
+              (cond ((equal p0 p1) (list e0)) ((str-lt p1 p0) (list e1 e0)) (t (list e0 e1))))))))
       (t
        (let* ((sorted (msort-prep-all (msort-prep-init xs nil)))
               (uniq (dedup-sorted-prep sorted nil nil))
               (maxed (filter-maximal-prep uniq uniq nil)))
          (rev-append-mv maxed nil)))))
 
-  ;; Semilattice join of two MV-Registers: empty/eq/singleton causal-overwrite fast paths, else canonical maximal antichain.
+  ;; Semilattice join of two MV-Registers: empty/eq/1x1/singleton causal-overwrite fast paths, else canonical maximal antichain.
   (def mvreg-merge ((a MVRegister) (b MVRegister)) -> MVRegister
     (let ((ea (mvregister-entries a)) (eb (mvregister-entries b)))
       (cond
         ((or (eq a b) (null eb)) a)
         ((null ea) b)
+        ((and (null (cdr ea)) (null (cdr eb))) (make-mvregister (mv-normalize (list (car ea) (car eb)))))
         ((and (null (cdr eb)) (all-vc-lt-entry ea (car eb))) b)
         ((and (null (cdr ea)) (all-vc-lt-entry eb (car ea))) a)
         (t (make-mvregister (mv-normalize (append-mventries ea eb)))))))
