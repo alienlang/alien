@@ -1543,7 +1543,7 @@
                       ((not (null rest)) (cons (cat "- **Setup:** " setup-inner ".") rest))
                       (t nil))))
       (if (null bullets)
-        "Concurrency benchmark summary is unavailable (run `./bench/acr/conc_bench/run_conc_bench.sh` to populate)."
+        "Concurrency benchmark summary is unavailable (run `./bench/acr/conc_bench/run_conc_bench.aln` to populate)."
         (string-join bullets "\n"))))
 
   ;; Checks whether language lk has a measured metric (or fanout OS-thread-limit record) on workload spec sp.

@@ -630,7 +630,7 @@ Within-round paired ratios (**median ratio, wins/11**):
 
 ### Six-language concurrency and HTTP/1.1 benchmark
 
-The [concurrency runner](../bench/acr/conc_bench/run_conc_bench.sh) checks all 252 samples across seven rounds (`W=4`). The six arms and shared HTTP client inherit the same 16-CPU mask. The [results JSON](../bench/acr/conc_bench/results.json) stores one elapsed-time median run per cell.
+The [concurrency runner](../bench/acr/conc_bench/run_conc_bench.aln) checks all 252 samples across seven rounds (`W=4`). The six arms and shared HTTP client inherit the same 16-CPU mask. The [results JSON](../bench/acr/conc_bench/results.json) stores one elapsed-time median run per cell.
 
 - **Ping-pong:** **51.92 ns/hop** (**2.97x** Go).
 - **1,000-actor ring:** **101.21 ns/hop** (**1.73x** Go).

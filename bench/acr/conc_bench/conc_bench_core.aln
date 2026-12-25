@@ -1,0 +1,494 @@
+;;; bench/acr/conc_bench/conc_bench_core.aln -- Pure core of run_conc_bench.aln (compiles with --caps none):
+;;;   - settings with strict validation, and the six workloads with their exact expected checksums
+;;;   - parsing of RESULT and READY lines, sample checks and the median sample
+;;;   - the results.json text and the bullet summary
+;;;   - /proc/<pid>/stat fields that identify a process, process trees and the ownership text of the watchdog
+
+(module conc_bench_core
+  (import binfmt_wire :only (sort-list))
+  (import sjson :as json)
+  (export Config make-config config-runs config-workers config-clients config-reqs
+          setting-names parse-config
+          Arm arm-key arms
+          Workload workload-name workload-heading workload-http arm-args arm-checksum workloads
+          Versions make-versions versions-commit versions-go versions-erl versions-node versions-gcc versions-rust
+          Sample sample-text check-sample median-sample
+          Row make-row
+          words lines starts-with first-line count-or-zero time-hwm fmt-ratio ready-port
+          stat-name stat-ppid stat-start with-descendants watch-ids-p owner-text
+          versions-line summary-text report-json)
+
+  (type StrList (list str))
+
+  ;; Strings paired with strings, here a pid with its parent pid.
+  (type PairList (list (pair str str)))
+
+  ;; ---- Text ----
+
+  ;; Index of the first byte at or after i that occurs in seps, or the length of s.
+  (def- token-end ((s str) (i i64) (seps str)) -> i64
+    (if (or (fx>= i (len s)) (fx>= (bytes-find-byte seps 0 (byte s i)) 0)) i (token-end s (fx+ i 1) seps)))
+
+  ;; Push the non-empty pieces of s from i on, newest first, and return them in order.
+  (def- tokens ((s str) (i i64) (seps str) (acc StrList)) -> StrList
+    (if (fx>= i (len s))
+      (reverse acc)
+      (let ((e (token-end s i seps)))
+        (tokens s (fx+ e 1) seps (if (fx= e i) acc (cons (sub s i e) acc))))))
+
+  ;; Words of s, separated by blanks and line ends.
+  (def words ((s str)) -> StrList
+    (tokens s 0 " \t\r\n" nil))
+
+  ;; Non-empty lines of s, ended by LF or CRLF.
+  (def lines ((s str)) -> StrList
+    (tokens s 0 "\r\n" nil))
+
+  ;; True when s begins with prefix.
+  (def starts-with ((s str) (prefix str)) -> bool
+    (and (fx>= (len s) (len prefix)) (string-eq-at s 0 prefix)))
+
+  ;; First item that begins with prefix, or nil.
+  (def- find-prefix ((prefix str) (xs StrList)) -> (? str)
+    (cond ((null xs) nil) ((starts-with (car xs) prefix) (car xs)) (t (find-prefix prefix (cdr xs)))))
+
+  ;; Value of the first "key=value" word of a line, or "" when there is none.
+  (def field ((line str) (key str)) -> str
+    (let ((hit (find-prefix (cat key "=") (words line))))
+      (if (null hit) "" (sub hit (fx+ (len key) 1) (len hit)))))
+
+  ;; First non-empty line of s, or "".
+  (def first-line ((s str)) -> str
+    (let ((ls (lines s))) (if (null ls) "" (car ls))))
+
+  ;; True when s holds only ASCII digits from i on.
+  (def- digits-from ((s str) (i i64)) -> bool
+    (or (fx>= i (len s)) (and (fx>= (byte s i) 48) (fx<= (byte s i) 57) (digits-from s (fx+ i 1)))))
+
+  ;; True for a decimal integer without sign or leading zeros.
+  (def- integer-p ((s str)) -> bool
+    (and (fx> (len s) 0) (digits-from s 0) (or (fx= (len s) 1) (not (fx= (byte s 0) 48)))))
+
+  ;; True for an unsigned decimal number that is also valid JSON ("12", "0.50"), so never inf, nan or an empty field. Up
+  ;; to 18 digits may stand on each side of the point, so every JSON reader gets a finite value.
+  (def- number-p ((s str)) -> bool
+    (let* ((dot (bytes-find-byte s 0 46)) (end (if (fx< dot 0) (len s) dot)) (frac (fx- (len s) (fx+ end 1))))
+      (and (integer-p (sub s 0 end)) (fx<= end 18)
+           (or (fx< dot 0) (and (fx>= frac 1) (fx<= frac 18) (digits-from s (fx+ end 1)))))))
+
+  ;; Integer from lo to hi, or nil. hi has at most 18 digits, so the value always fits i64.
+  (def- parse-int ((s str) (lo i64) (hi i64)) -> (? i64)
+    (if (and (integer-p s) (fx<= (len s) 18))
+      (let ((n (int s))) (if (and (fx>= n lo) (fx<= n hi)) n nil))
+      nil))
+
+  ;; Integer below 10^18 without sign, or 0 for any other text.
+  (def count-or-zero ((s str)) -> i64
+    (let ((n (parse-int s 0 999999999999999999))) (if (null n) 0 n)))
+
+  ;; Peak KiB in the last line that GNU time wrote with the format __VMHWM_KB__=%M, or 0 when it is missing or malformed.
+  (def time-hwm ((err str)) -> i64
+    (let* ((key "__VMHWM_KB__=") (hit (find-prefix key (reverse (lines err)))))
+      (if (null hit) 0 (count-or-zero (sub hit (len key) (len hit))))))
+
+  ;; 2^e as an exact integer.
+  (def- pow2 ((e int) (acc int)) -> int
+    (if (= e 0) acc (pow2 (- e 1) (* acc 2))))
+
+  ;; num/den rounded to an integer, ties to even.
+  (def- round-even ((num int) (den int)) -> int
+    (let* ((q (/ num den)) (rem2 (* 2 (mod num den))))
+      (if (or (> rem2 den) (and (= rem2 den) (= (mod q 2) 1))) (+ q 1) q)))
+
+  ;; a/b with two decimals, the same digits as C's printf("%.2f", a / b): the f64 quotient is rounded once from its
+  ;; exact binary value. A zero denominator gives "0.00". Both values must be below 10^18 and not negative.
+  (def fmt-ratio ((a i64) (b i64)) -> str
+    (if (or (fx= a 0) (fx= b 0))
+      "0.00"
+      (let* ((bits (f64->bits (f64/ (f64 a) (f64 b))))
+             (expo (/ bits 4503599627370496))
+             (mant (+ 4503599627370496 (mod bits 4503599627370496)))
+             (cents (if (>= expo 1075)
+                      (* 100 mant (pow2 (- expo 1075) 1))
+                      (round-even (* 100 mant) (pow2 (- 1075 expo) 1)))))
+        (cat (str (/ cents 100)) "." (sub (str (+ 100 (mod cents 100))) 1 3)))))
+
+  ;; ---- Settings ----
+
+  ;; Validated sizes of one run.
+  (struct Config (runs i64) (pp-rounds i64) (ring-n i64) (ring-m i64) (green-n i64) (os-n i64)
+                 (churn-n i64) (churn-batch i64) (clients i64) (reqs i64) (workers i64))
+
+  ;; One integer setting: variable name, default and largest accepted value.
+  (struct Setting (name str) (dflt i64) (hi i64))
+
+  ;; Settings in the order of the Config fields. The limits keep every expected checksum below 2^59. bench_alien.aln
+  ;; closes a connection after 10000 requests, which limits HTTP_REQS.
+  (def- settings () -> (list Setting)
+    (list (make-setting "RUNS" 3 10000)
+          (make-setting "PP_ROUNDS" 100000 100000000)
+          (make-setting "RING_N" 1000 100000000)
+          (make-setting "RING_M" 100 100000000)
+          (make-setting "FANOUT_GREEN_N" 50000 100000000)
+          (make-setting "FANOUT_OSTHREAD_N" 1000 100000000)
+          (make-setting "CHURN_N" 10000 100000000)
+          (make-setting "CHURN_BATCH" 64 100000000)
+          (make-setting "HTTP_CLIENTS" 64 60000)
+          (make-setting "HTTP_REQS" 200 10000)
+          (make-setting "WORKERS" 4 1024)))
+
+  ;; Collect the names of settings.
+  (def- names-of ((ss (list Setting)) (acc StrList)) -> StrList
+    (if (null ss) (reverse acc) (names-of (cdr ss) (cons (setting-name (car ss)) acc))))
+
+  ;; Environment variables read by parse-config.
+  (def setting-names () -> StrList
+    (names-of (settings) nil))
+
+  ;; Value of one setting. Unset and empty both give the default, as in ${NAME:-default}; anything else must be an
+  ;; integer from 1 to the limit.
+  (def- setting-value ((env (map str str)) (s Setting)) -> i64
+    (let ((raw (map-get-or env (setting-name s) "")))
+      (if (equal raw "")
+        (setting-dflt s)
+        (let ((n (parse-int raw 1 (setting-hi s))))
+          (if (null n)
+            (error (cat "usage: " (setting-name s) " must be an integer from 1 to " (str (setting-hi s)) ", got " (json/encode raw)))
+            n)))))
+
+  ;; Values of all settings in order.
+  (def- setting-values ((env (map str str)) (ss (list Setting)) (acc (list i64))) -> (list i64)
+    (if (null ss) (reverse acc) (setting-values env (cdr ss) (cons (setting-value env (car ss)) acc))))
+
+  ;; Settings from environment values. Raises a "usage: " error on the first invalid one.
+  (def parse-config ((env (map str str))) -> Config
+    (let ((v (setting-values env (settings) nil)))
+      (make-config (nth 0 v) (nth 1 v) (nth 2 v) (nth 3 v) (nth 4 v) (nth 5 v) (nth 6 v) (nth 7 v) (nth 8 v) (nth 9 v) (nth 10 v))))
+
+  ;; ---- Languages and workloads ----
+
+  ;; One language arm; os-threads marks arms whose fanout uses one kernel thread per actor and so a smaller count.
+  (struct Arm (key str) (label str) (os-threads bool))
+
+  ;; Language arms in run and report order.
+  (def arms ((with-node bool)) -> (list Arm)
+    (append (list (make-arm "alien" "Alien ACR" nil) (make-arm "go" "Go" nil) (make-arm "erl" "Erlang/BEAM" nil))
+            (if with-node (list (make-arm "node" "Node.js" nil)) nil)
+            (list (make-arm "c" "C (pthreads/epoll)" t) (make-arm "rust" "Rust (std)" t))))
+
+  ;; One workload: name, progress heading, arguments and expected checksum (with the values for OS-thread arms), whether
+  ;; it is an HTTP server workload, its JSON params text, the JSON fields of each result, and its summary title.
+  (struct Workload (name str) (heading str) (args StrList) (checksum i64) (os-args StrList) (os-checksum i64)
+                   (http bool) (params str) (fields StrList) (title str))
+
+  ;; Workload that is the same for every arm.
+  (def- uniform ((name str) (heading str) (args StrList) (checksum i64) (http bool) (params str) (fields StrList) (title str)) -> Workload
+    (make-workload name heading args checksum args checksum http params fields title))
+
+  ;; Sum of 1..n.
+  (def- triangle ((n i64)) -> i64
+    (fx/ (fx* n (fx+ n 1)) 2))
+
+  ;; One HTTP workload. Each 34-byte response body has the byte sum 3057.
+  (def- http-workload ((c Config) (name str) (lead str) (count str) (varied str)) -> Workload
+    (let* ((n (str (config-clients c)))
+           (m (str (config-reqs c)))
+           (total (fx* (config-clients c) (config-reqs c)))
+           (chk (fx* total 3057)))
+      (uniform name (cat name " (" lead n " clients x " m " reqs" count) (list "http_server" "0") chk t
+        (cat "{\"clients\": " n ", \"reqs_per_client\": " m ", \"total_reqs\": " (str total) ", \"varied_request_id\": " varied
+             ", \"expected_checksum\": " (str chk) "}")
+        (list "req_per_sec" "p50_us" "p99_us" "max_us" "elapsed_ms" "server_vmhwm_kb" "checksum")
+        (cat "`" name "` (" n "x" m " = " (str total) " reqs), req/s (p50 / p99 us)"))))
+
+  ;; The four actor workloads.
+  (def- actor-workloads ((c Config)) -> (list Workload)
+    (let* ((rounds (config-pp-rounds c))
+           (r (str rounds))
+           (hops2 (str (fx* 2 rounds)))
+           (n (str (config-ring-n c)))
+           (m (str (config-ring-m c)))
+           (hops (fx* (config-ring-n c) (config-ring-m c)))
+           (green (str (config-green-n c)))
+           (os (str (config-os-n c)))
+           (green-chk (triangle (config-green-n c)))
+           (os-chk (triangle (config-os-n c)))
+           (cn (config-churn-n c))
+           (batch (str (config-churn-batch c)))
+           (churn-chk (fx+ (fx/ (fx* 3 (fx* cn (fx- cn 1))) 2) (fx* 7 cn))))
+      (list
+        (uniform "pingpong" (cat "pingpong (rounds=" r ", hops=" hops2) (list "pingpong" r) rounds nil
+          (cat "{\"rounds\": " r ", \"hops\": " hops2 ", \"expected_checksum\": " r "}")
+          (list "ns_per_hop" "elapsed_ms" "elapsed_ns" "vmhwm_kb" "checksum")
+          (cat "`pingpong` (" r " rounds / " hops2 " hops), ns/hop (wall ms)"))
+        (uniform "ring" (cat "ring (N=" n ", M=" m ", hops=" (str hops)) (list "ring" n m) hops nil
+          (cat "{\"n\": " n ", \"m\": " m ", \"hops\": " (str hops) ", \"expected_checksum\": " (str hops) "}")
+          (list "ns_per_hop" "elapsed_ms" "total_ms" "elapsed_ns" "vmhwm_kb" "checksum")
+          (cat "`ring` (N=" n ", M=" m " / " (str hops) " hops), ns/hop (wall ms)"))
+        (make-workload "fanout" (cat "fanout (N=" green " green / N=" os " OS-thread")
+          (list "fanout" green) green-chk (list "fanout" os) os-chk nil
+          (cat "{\"green_n\": " green ", \"os_thread_n\": " os ", \"expected_green_checksum\": " (str green-chk)
+               ", \"expected_os_checksum\": " (str os-chk) "}")
+          (list "n" "os_thread_limit" "elapsed_ms" "elapsed_ns" "vmhwm_kb" "kb_per_actor" "checksum")
+          "`fanout` (barrier live + sum 1..N), wall ms / VmHWM (KB/actor)")
+        (uniform "churn" (cat "churn (N=" (str cn) ", batch=" batch) (list "churn" (str cn) batch) churn-chk nil
+          (cat "{\"n\": " (str cn) ", \"batch\": " batch ", \"expected_checksum\": " (str churn-chk) "}")
+          (list "us_per_actor" "elapsed_ms" "elapsed_ns" "vmhwm_kb" "checksum")
+          (cat "`churn` (N=" (str cn) ", batch=" batch "), us/actor (wall ms)")))))
+
+  ;; All six workloads in run and report order.
+  (def workloads ((c Config)) -> (list Workload)
+    (append (actor-workloads c)
+            (list (http-workload c "http_ka" "" (cat " = " (str (fx* (config-clients c) (config-reqs c))) " reqs") "false")
+                  (http-workload c "http_ka_varied" "unique X-Request-Id per request, " "" "true"))))
+
+  ;; Benchmark program arguments of a workload on one arm.
+  (def arm-args ((w Workload) (a Arm)) -> StrList
+    (if (arm-os-threads a) (workload-os-args w) (workload-args w)))
+
+  ;; Checksum that every sample of a workload on one arm must print.
+  (def arm-checksum ((w Workload) (a Arm)) -> i64
+    (if (arm-os-threads a) (workload-os-checksum w) (workload-checksum w)))
+
+  ;; Actor count of a fanout run on one arm, or 0 for the other workloads.
+  (def- arm-actors ((w Workload) (a Arm)) -> i64
+    (if (equal (workload-name w) "fanout") (count-or-zero (nth 1 (arm-args w a))) 0))
+
+  ;; ---- Samples ----
+
+  ;; One checked sample: the RESULT line of the program, its elapsed_ns, and what the runner knows itself: the peak
+  ;; memory in KiB and the configured fanout actor count.
+  (struct Sample (line str) (ns i64) (hwm-kb i64) (actors i64))
+
+  ;; Progress text of a sample.
+  (def sample-text ((s Sample)) -> str
+    (cat (sample-line s) " vmhwm_kb=" (str (sample-hwm-kb s))))
+
+  ;; Report fields that only the runner sets. A RESULT line must not contain them.
+  (def- runner-fields () -> StrList
+    (list "vmhwm_kb" "server_vmhwm_kb" "kb_per_actor" "os_thread_limit"))
+
+  ;; JSON text of one result field. The runner fields, n and elapsed_ns come from typed values. The rest is copied from the
+  ;; RESULT line, where check-sample accepted it as a number.
+  (def- field-value ((a Arm) (s Sample) (key str)) -> str
+    (cond
+      ((equal key "os_thread_limit") (if (arm-os-threads a) "true" "false"))
+      ((or (equal key "vmhwm_kb") (equal key "server_vmhwm_kb")) (str (sample-hwm-kb s)))
+      ((equal key "kb_per_actor") (fmt-ratio (sample-hwm-kb s) (sample-actors s)))
+      ((equal key "n") (str (sample-actors s)))
+      ((equal key "elapsed_ns") (str (sample-ns s)))
+      (t (field (sample-line s) key))))
+
+  ;; First runner field that a RESULT line sets, or nil.
+  (def- taken-field ((ws StrList) (keys StrList)) -> (? str)
+    (cond
+      ((null keys) nil)
+      ((null (find-prefix (cat (car keys) "=") ws)) (taken-field ws (cdr keys)))
+      (t (car keys))))
+
+  ;; First field that a report copies from the line and that is missing or not a number, or nil.
+  (def- bad-field ((line str) (keys StrList)) -> (? str)
+    (cond
+      ((null keys) nil)
+      ((or (member (car keys) (runner-fields)) (number-p (field line (car keys)))) (bad-field line (cdr keys)))
+      (t (car keys))))
+
+  ;; Last RESULT line of a program's output as a sample with the peak memory hwm-kb. Raises when the line is missing, has
+  ;; another checksum or fanout count than configured, sets a runner field, or lacks a number that the report needs.
+  (def check-sample ((w Workload) (a Arm) (what str) (out str) (hwm-kb i64)) -> Sample
+    (let* ((line (or (find-prefix "RESULT " (reverse (lines out))) ""))
+           (fail (cat "FAIL [" what "]: "))
+           (want (str (arm-checksum w a)))
+           (actors (arm-actors w a))
+           (ns (parse-int (field line "elapsed_ns") 0 999999999999999999))
+           (taken (taken-field (words line) (runner-fields)))
+           (bad (bad-field line (workload-fields w))))
+      (cond
+        ((equal line "") (error (cat fail "missing RESULT line\n" out)))
+        ((not (equal (field line "checksum") want))
+         (error (cat fail "checksum mismatch got=" (field line "checksum") " expected=" want)))
+        ((not (null taken)) (error (cat fail "the program must not print " taken ": " line)))
+        ((null ns) (error (cat fail "missing or malformed elapsed_ns: " line)))
+        ;; integer-p allows one spelling per number, so equal texts are equal integers.
+        ((not (or (fx= actors 0) (equal (field line "n") (str actors))))
+         (error (cat fail "actor count mismatch got=" (field line "n") " expected=" (str actors))))
+        ((not (null bad)) (error (cat fail "missing or malformed " bad ": " line)))
+        (t (make-sample line ns (if (fx< hwm-kb 0) 0 hwm-kb) actors)))))
+
+  ;; Checked sample with the median elapsed_ns, the lower middle one of an even count, found with an O(n log n) merge
+  ;; sort. Every reported number of a cell comes from this one run.
+  (def median-sample ((ss (list Sample))) -> Sample
+    (if (null ss)
+      (error "FAIL: no samples")
+      (nth (fx/ (fx- (len ss) 1) 2)
+        (sort-list ss (lambda ((x Sample) (y Sample)) -> bool (fx<= (sample-ns x) (sample-ns y)))))))
+
+  ;; Port of the first complete "READY <port>" line in a server log: nil while there is none, 0 when it is malformed.
+  (def ready-port ((log str)) -> (? i64)
+    (let* ((p (if (starts-with log "READY ") 0 (fx+ (string-find log "\nREADY " 0) 1)))
+           (hit (or (fx> p 0) (starts-with log "READY ")))
+           (end (if hit (bytes-find-byte log p 10) -1)))
+      (if (fx< end 0)
+        nil
+        (let* ((ws (cdr (words (sub log p end)))) (port (if (null ws) nil (parse-int (car ws) 1 65535))))
+          (if (null port) 0 port)))))
+
+  ;; ---- Process identity ----
+
+  ;; Command name in a stat row, or "". It can hold blanks and parentheses.
+  (def stat-name ((text str)) -> str
+    (let ((open (bytes-find-byte text 0 40)) (close (last-paren text (fx- (len text) 1))))
+      (if (or (fx< open 0) (fx< close open)) "" (sub text (fx+ open 1) close))))
+
+  ;; Field i of a /proc/<pid>/stat row, counted from the state after the command name. The name can hold blanks and
+  ;; ')', so counting starts after the last ')'. "" when the row is cut short.
+  (def- stat-field ((text str) (i i64)) -> str
+    (let* ((close (last-paren text (fx- (len text) 1)))
+           (ws (if (fx< close 0) nil (words (sub text (fx+ close 1) (len text))))))
+      (if (fx> (len ws) i) (nth i ws) "")))
+
+  ;; Index of the last ')' at or before i, or -1.
+  (def- last-paren ((s str) (i i64)) -> i64
+    (if (or (fx< i 0) (fx= (byte s i) 41)) i (last-paren s (fx- i 1))))
+
+  ;; Parent pid in a stat row, or "".
+  (def stat-ppid ((text str)) -> str
+    (stat-field text 1))
+
+  ;; Start time in clock ticks since boot, which with the pid identifies a process, or "" for a zombie or a cut row.
+  (def stat-start ((text str)) -> str
+    (let ((state (stat-field text 0)))
+      (if (or (equal state "Z") (equal state "X")) "" (stat-field text 19))))
+
+  ;; Children of every parent in a list of pid and parent pid pairs.
+  (def- children-of ((parents PairList) (acc (map str StrList))) -> (map str StrList)
+    (if (null parents)
+      acc
+      (let ((parent (cdr (car parents))))
+        (children-of (cdr parents) (map-put acc parent (cons (car (car parents)) (map-get-or acc parent nil)))))))
+
+  ;; Collect the pids to visit and all their descendants, each once.
+  (def- reach ((todo StrList) (children (map str StrList)) (seen (map str bool)) (acc StrList)) -> StrList
+    (cond
+      ((null todo) acc)
+      ((map-get-or seen (car todo) nil) (reach (cdr todo) children seen acc))
+      (t (reach (append (map-get-or children (car todo) nil) (cdr todo)) children (map-put seen (car todo) t) (cons (car todo) acc)))))
+
+  ;; The root pids and all their descendants, without duplicates, from pairs of pid and parent pid.
+  (def with-descendants ((roots StrList) (parents PairList)) -> StrList
+    (reach roots (children-of parents (make-map)) (make-map) nil))
+
+  ;; True when every item is a positive integer below 10^18.
+  (def- all-positive-p ((xs StrList)) -> bool
+    (or (null xs) (and (not (null (parse-int (car xs) 1 999999999999999999))) (all-positive-p (cdr xs)))))
+
+  ;; True for the pid and start time of the runner, with or without those of its launcher.
+  (def watch-ids-p ((ids StrList)) -> bool
+    (and (or (fx= (len ids) 2) (fx= (len ids) 4)) (all-positive-p ids)))
+
+  ;; Text by which a runner claims a private directory.
+  (def owner-text ((pid str) (start str)) -> str
+    (cat "conc_bench runner " pid " " start "\n"))
+
+  ;; ---- Reports ----
+
+  ;; Tool versions, source commit and usable CPUs of a run; node is nil when that arm is skipped.
+  (struct Versions (commit str) (go str) (erl str) (node (? str)) (gcc str) (rust str) (cpus str))
+
+  ;; Median samples of one workload, in the order of the arms.
+  (struct Row (workload Workload) (samples (list Sample)))
+
+  ;; "Versions: ..." progress line.
+  (def versions-line ((v Versions) (c Config)) -> str
+    (let ((node (versions-node v)))
+      (cat "Versions: Alien ACR (" (versions-commit v) ") | Go (" (versions-go v) ") | Erlang (" (versions-erl v) ") | "
+           (if (null node) "" (cat "Node.js (" node ") | "))
+           (versions-gcc v) " | " (versions-rust v) " | W=" (str (config-workers c)) " | runs=" (str (config-runs c)))))
+
+  ;; Summary label of an arm, with the version for the languages that have a short one.
+  (def- arm-title ((v Versions) (a Arm)) -> str
+    (let ((node (versions-node v)))
+      (cond
+        ((equal (arm-key a) "go") (cat "Go (" (versions-go v) ")"))
+        ((equal (arm-key a) "erl") (cat "Erlang (" (versions-erl v) ")"))
+        ((and (equal (arm-key a) "node") (not (null node))) (cat "Node.js (" node ")"))
+        (t (arm-label a)))))
+
+  ;; Summary text of one cell: the main metric with its context in parentheses.
+  (def- cell-text ((w Workload) (a Arm) (s Sample)) -> str
+    (let* ((line (sample-line s)) (ms (field line "elapsed_ms")))
+      (cond
+        ((workload-http w) (cat (field line "req_per_sec") " (" (field line "p50_us") " / " (field line "p99_us") " us)"))
+        ((equal (workload-name w) "fanout")
+         (cat ms " ms / " (str (sample-hwm-kb s)) " KB (" (field-value a s "kb_per_actor") " KB/act, N=" (str (sample-actors s))
+              (if (arm-os-threads a) " OS-limit)" ")")))
+        (t (cat (field line (car (workload-fields w))) " (" ms " ms)")))))
+
+  ;; Bullet of each arm below its workload.
+  (def- cell-bullets ((v Versions) (w Workload) (as (list Arm)) (ss (list Sample)) (acc StrList)) -> StrList
+    (if (or (null as) (null ss))
+      acc
+      (cell-bullets v w (cdr as) (cdr ss)
+        (cons (cat "  - " (arm-title v (car as)) ": " (cell-text w (car as) (car ss))) acc))))
+
+  ;; Bullets of all workloads, newest first.
+  (def- row-bullets ((v Versions) (as (list Arm)) (rows (list Row)) (acc StrList)) -> StrList
+    (if (null rows)
+      acc
+      (let ((w (row-workload (car rows))))
+        (row-bullets v as (cdr rows) (cell-bullets v w as (row-samples (car rows)) (cons (cat "- " (workload-title w) ":") acc))))))
+
+  ;; Closing summary: a banner and nested bullets, one group per workload.
+  (def summary-text ((v Versions) (c Config) (as (list Arm)) (rows (list Row))) -> str
+    (let ((bar "================================================================================")
+          (tail (cat "median of " (str (config-runs c)) ", W=" (str (config-workers c)) ")")))
+      (cat bar "\n"
+           (if (null (versions-node v))
+             "  5-LANGUAGE CONCURRENCY & HTTP/1.1 BENCHMARK SUMMARY (Node.js skipped; "
+             "  6-LANGUAGE CONCURRENCY & HTTP/1.1 BENCHMARK SUMMARY (")
+           tail "\n"
+           "  All checksums matched their expected values on every run (fanout uses separate actor counts).\n"
+           bar "\n\n"
+           (string-join (reverse (row-bullets v as rows nil)) "\n"))))
+
+  ;; Rendered "key": value members of one result.
+  (def- result-members ((a Arm) (s Sample) (keys StrList) (acc StrList)) -> StrList
+    (if (null keys)
+      (reverse acc)
+      (result-members a s (cdr keys) (cons (cat "\"" (car keys) "\": " (field-value a s (car keys))) acc))))
+
+  ;; One rendered result object per arm.
+  (def- results-json ((w Workload) (as (list Arm)) (ss (list Sample)) (acc StrList)) -> str
+    (if (or (null as) (null ss))
+      (string-join (reverse acc) ",\n")
+      (results-json w (cdr as) (cdr ss)
+        (cons (cat "        \"" (arm-key (car as)) "\": {"
+                   (string-join (result-members (car as) (car ss) (workload-fields w) nil) ", ") "}") acc))))
+
+  ;; One rendered workload object per row.
+  (def- rows-json ((as (list Arm)) (rows (list Row)) (acc StrList)) -> str
+    (if (null rows)
+      (string-join (reverse acc) ",\n")
+      (let ((w (row-workload (car rows))))
+        (rows-json as (cdr rows)
+          (cons (cat "    \"" (workload-name w) "\": {\n      \"params\": " (workload-params w) ",\n      \"results\": {\n"
+                     (results-json w as (row-samples (car rows)) nil) "\n      }\n    }") acc)))))
+
+  ;; Text of results.json for a run that finished at the UTC time stamp.
+  (def report-json ((stamp str) (v Versions) (c Config) (as (list Arm)) (rows (list Row))) -> str
+    (let ((node (versions-node v)))
+      (cat "{\n  \"meta\": {\n"
+           "    \"timestamp_utc\": " (json/encode stamp) ",\n"
+           "    \"alien_commit\": " (json/encode (versions-commit v)) ",\n"
+           "    \"workers\": " (str (config-workers c)) ",\n"
+           "    \"runs_per_cell\": " (str (config-runs c)) ",\n"
+           "    \"host_cpus\": " (json/encode (versions-cpus v)) ",\n"
+           "    \"versions\": {\n"
+           "      \"alien\": " (json/encode (cat "Alien ACR (" (versions-commit v) ", --acr -O2)")) ",\n"
+           "      \"go\": " (json/encode (versions-go v)) ",\n"
+           "      \"erlang\": " (json/encode (versions-erl v)) ",\n"
+           (if (null node) "" (cat "      \"node\": " (json/encode node) ",\n"))
+           "      \"c\": " (json/encode (versions-gcc v)) ",\n"
+           "      \"rust\": " (json/encode (versions-rust v)) "\n"
+           "    },\n    \"checksum_parity_verified\": true\n  },\n  \"workloads\": {\n"
+           (rows-json as rows nil) "\n  }\n}\n"))))

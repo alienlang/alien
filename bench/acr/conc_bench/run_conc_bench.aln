@@ -1,0 +1,628 @@
+#!/usr/bin/env alien-run
+;;; bench/acr/conc_bench/run_conc_bench.aln -- Concurrency and HTTP/1.1 benchmark runner for six languages:
+;;;   Alien ACR (--acr -O2) vs Go vs Erlang (BEAM) vs Node.js vs C (pthreads/epoll) vs Rust (std)
+;;; Usage: ./build/alien-run --lib-dir lib bench/acr/conc_bench/run_conc_bench.aln
+;;; Builds every program in a private directory below TMPDIR, checks the checksum of every sample, prints the median
+;;; samples and writes results.json. Settings come from the environment; see usage below or --help.
+;;;
+;;; Every child carries CONC_BENCH_RUN=<private directory> in its environment, so the processes of one run are found by
+;;; that value and by descent from such a process, never by name. A watchdog in its own session creates the directory and
+;;; polls this process and its alien-run launcher. If either dies, for example from Ctrl-C, timeout(1) or SIGKILL, it
+;;; stops all processes of the run and removes the directory.
+;;; alien-run prints the output of a script when it ends. For live progress run the binary that
+;;; `alien-run --build-only` names.
+
+(import conc_bench_core :as core)
+(import result :as res)
+(import result_io :as rio)
+(import sh :as sh)
+
+(type StrList (list str))
+
+;; A process that no reused pid can be taken for: pid and start time.
+(type Ident (pair str str))
+
+;; Exit status and output of one finished child.
+(struct Ran (rc i64) (out str) (err str))
+
+;; Resolved tool paths. node is nil when it is missing, and node-raw is the PATH entry it was resolved from.
+(struct Tools (go str) (erlc str) (erl str) (gcc str) (rustc str) (node (? str)) (node-raw str))
+
+;; One run: checkout root, private directory, settings, tools, arms, and pid and start words of this process and its launcher.
+(struct Run (root str) (work str) (cfg core/Config) (tools Tools) (arms (list core/Arm)) (ids StrList))
+
+;; Text printed by --help.
+(def- usage () -> str
+  (cat "Usage: ./build/alien-run --lib-dir lib bench/acr/conc_bench/run_conc_bench.aln [--help]\n"
+       "Environment (positive integers; unset or empty gives the default):\n"
+       "  RUNS=3                 samples per workload and language; the median is reported\n"
+       "  WORKERS=4              scheduler threads of Alien, Go, Erlang and the Node.js cluster\n"
+       "  PP_ROUNDS=100000       pingpong rounds\n"
+       "  RING_N=1000 RING_M=100 ring actors and revolutions\n"
+       "  FANOUT_GREEN_N=50000   fanout actors (Alien, Go, Erlang, Node.js)\n"
+       "  FANOUT_OSTHREAD_N=1000 fanout threads (C, Rust)\n"
+       "  CHURN_N=10000 CHURN_BATCH=64\n"
+       "  HTTP_CLIENTS=64 HTTP_REQS=200 (requests per client, at most 10000)\n"
+       "  OUT_JSON=FILE          report (default: results.json here, or results.partial.json without Node.js)\n"
+       "  UPDATE_BENCH_DOCS=1    0 keeps charts and docs unchanged after a full run into results.json\n"
+       "Requires go, erlc, erl, gcc, rustc and GNU /usr/bin/time. Without node its arm is skipped."))
+
+;; ---- Files, environment and tools ----
+
+;; Content of a file, or "" when it cannot be read, as for a process that just exited.
+(def- read-or-empty ((path str)) -> str (!fs-ro !try)
+  (match (rio/try-result (lambda () -> str (read-file path))) ((res/Ok s) s) ((res/Err _e) "")))
+
+;; Environment value, with "" for an unset variable.
+(def- env-value ((name str)) -> str !exec
+  (or (sh/getenv name) ""))
+
+;; True for an executable non-directory. An unsearchable path counts as a miss.
+(def- exe-p ((path str)) -> bool (!fs-ro !try)
+  (match (rio/try-result (lambda () -> bool (sh/exec-p path))) ((res/Ok ok) ok) ((res/Err _e) nil)))
+
+;; Absolute directories of a PATH value.
+(def- path-dirs ((path str) (i i64) (acc StrList)) -> StrList
+  (let* ((colon (string-find path ":" i))
+         (end (if (fx< colon 0) (len path) colon))
+         (next (if (and (fx< i end) (fx= (byte path i) 47)) (cons (sub path i end) acc) acc)))
+    (if (fx< colon 0) (reverse next) (path-dirs path (fx+ end 1) next))))
+
+;; First directory entry that is an executable of this name, or nil.
+(def- find-in ((dirs StrList) (name str)) -> (? str) (!fs-ro !try)
+  (cond
+    ((null dirs) nil)
+    ((exe-p (cat (car dirs) "/" name)) (cat (car dirs) "/" name))
+    (t (find-in (cdr dirs) name))))
+
+;; Path of a tool every run needs. PATH decides, so the toolchain that the caller put first is the one measured.
+(def- required ((dirs StrList) (name str)) -> str (!fs-ro !try)
+  (or (find-in dirs name) (error (cat "ERROR: required tool not found: " name))))
+
+;; Find every tool without running any; only node may be missing. node can still be a launcher script here.
+(def- find-tools ((root str)) -> Tools (!fs-ro !exec !try)
+  (let* ((dirs (path-dirs (env-value "PATH") 0 nil))
+         (go (required dirs "go"))
+         (erlc (required dirs "erlc"))
+         (erl (required dirs "erl"))
+         (gcc (required dirs "gcc"))
+         (rustc (required dirs "rustc"))
+         (node (find-in dirs "node")))
+    (if (not (exe-p "/usr/bin/time")) (error "ERROR: required tool not found: /usr/bin/time"))
+    (if (not (exe-p (cat root "/build/alien"))) (error (cat "ERROR: prebuilt " root "/build/alien not found")))
+    (make-tools go erlc erl gcc rustc node (or node ""))))
+
+;; Directory of this suite in a checkout.
+(def- suite-dir ((root str)) -> str
+  (cat root "/bench/acr/conc_bench"))
+
+;; Nearest checkout root at or above an absolute directory, or nil.
+(def- root-above ((dir str)) -> (? str) !fs-ro
+  (cond
+    ((sh/file-p (cat (suite-dir (if (equal dir "/") "" dir)) "/bench_alien.aln")) dir)
+    ((or (equal dir "/") (not (core/starts-with dir "/"))) nil)
+    (t (root-above (sh/dirname dir)))))
+
+;; Path of this script when alien-run started it, else "". The name check ignores a value inherited from another script.
+(def- script-path () -> str !exec
+  (let ((path (env-value "ALIEN_SCRIPT_PATH")))
+    (if (and (core/starts-with path "/") (equal (sh/basename path) "run_conc_bench.aln")) path "")))
+
+;; Canonical checkout root: the one that holds this script, or for a directly started binary the one at or above the
+;; working directory.
+(def- checkout-root () -> str (!fs-ro !exec)
+  (let* ((script (script-path))
+         (from-script (if (equal script "") nil (root-above (sh/dirname script))))
+         (root (or from-script (root-above (or (sh/cwd) "/")))))
+    (or (if (null root) nil (sh/realpath-existing root))
+        (error "ERROR: bench/acr/conc_bench/bench_alien.aln not found; run from an Alien checkout"))))
+
+;; ---- Processes of one run ----
+
+;; Names of /proc entries whose process was started with the tag of this private directory. A zombie has no environment
+;; and does not count.
+(def- tagged ((names StrList) (tag str) (acc StrList)) -> StrList (!fs-ro !try)
+  (if (null names)
+    acc
+    (let* ((name (car names))
+           (digit (and (fx>= (byte name 0) 48) (fx<= (byte name 0) 57)))
+           (env (if digit (cat (bytes-byte 0) (read-or-empty (cat "/proc/" name "/environ"))) "")))
+      (tagged (cdr names) tag (if (fx< (string-find env tag 0) 0) acc (cons name acc))))))
+
+;; Environment entry that tags the processes of a run.
+(def- tag-entry ((work str)) -> str
+  (cat "CONC_BENCH_RUN=" work))
+
+;; Pairs of pid and parent pid of all processes among the names of /proc entries.
+(def- parent-pairs ((names StrList) (acc (list Ident))) -> (list Ident) (!fs-ro !try)
+  (if (null names)
+    acc
+    (let* ((name (car names))
+           (digit (and (fx>= (byte name 0) 48) (fx<= (byte name 0) 57)))
+           (ppid (if digit (core/stat-ppid (read-or-empty (cat "/proc/" name "/stat"))) "")))
+      (parent-pairs (cdr names) (if (equal ppid "") acc (cons (cons name ppid) acc))))))
+
+;; Pids of the tagged processes of a run, of the extra pids, and of all their descendants. Descent finds children that
+;; were started with a clean environment.
+(def- run-pids ((work str) (extra StrList)) -> StrList (!fs-ro !try)
+  (let* ((names (sys-readdir "/proc"))
+         (roots (tagged names (cat (bytes-byte 0) (tag-entry work) (bytes-byte 0)) extra)))
+    (if (null roots) nil (core/with-descendants roots (parent-pairs names nil)))))
+
+;; Pids of a server and all its descendants. The load generator and its children are tagged too, but are not among them.
+(def- server-tree-pids ((server-pid str)) -> StrList (!fs-ro !try)
+  (core/with-descendants (list server-pid) (parent-pairs (sys-readdir "/proc") nil)))
+
+;; Start time of a running process, or "".
+(def- start-of ((pid str)) -> str (!fs-ro !try)
+  (core/stat-start (read-or-empty (cat "/proc/" pid "/stat"))))
+
+;; True while the process with this pid and start time runs.
+(def- alive-p ((pid str) (start str)) -> bool (!fs-ro !try)
+  (and (not (equal start "")) (equal (start-of pid) start)))
+
+;; Identities of the pids that still run.
+(def- idents ((pids StrList) (acc (list Ident))) -> (list Ident) (!fs-ro !try)
+  (if (null pids)
+    acc
+    (let ((start (start-of (car pids))))
+      (idents (cdr pids) (if (equal start "") acc (cons (cons (car pids) start) acc))))))
+
+;; Pids of the identities that still run.
+(def- alive-pids ((ids (list Ident)) (acc StrList)) -> StrList (!fs-ro !try)
+  (if (null ids) acc (alive-pids (cdr ids) (if (alive-p (car (car ids)) (cdr (car ids))) (cons (car (car ids)) acc) acc))))
+
+;; Sleep without a subprocess; the main actor never receives a message.
+(def- nap ((ms i64)) -> bool !actors
+  (progn (recv-timeout ms) t))
+
+;; Send a signal to processes by pid. An empty list signals nothing, and /proc never lists 0 or a negative pid.
+(def- signal! ((sig str) (pids StrList)) -> bool !exec
+  (or (null pids)
+      (progn (sys-exec (append (list "/bin/sh" "-c" "kill -s \"$0\" \"$@\" 2>/dev/null" sig) pids) "") t)))
+
+;; Wait up to ms milliseconds until none of the processes runs any more.
+(def- wait-gone ((ids (list Ident)) (ms i64)) -> bool (!fs-ro !try !actors)
+  (cond ((null (alive-pids ids nil)) t) ((fx<= ms 0) nil) (t (nap 10) (wait-gone ids (fx- ms 10)))))
+
+;; SIGKILL whatever is left of a run, including the known processes, until a scan finds nothing.
+(def- kill-left! ((work str) (known (list Ident)) (tries i64)) -> bool (!fs-ro !exec !try !actors)
+  (let ((left (idents (run-pids work (alive-pids known nil)) nil)))
+    (cond
+      ((null left) t)
+      ((fx<= tries 0) (error (cat "FAIL: processes survived SIGKILL: " (string-join (alive-pids left nil) " "))))
+      (t (signal! "KILL" (alive-pids left nil)) (wait-gone left 1000) (kill-left! work left (fx- tries 1))))))
+
+;; File that lists the processes being stopped, one "pid start" line each.
+(def- stopping-path ((work str)) -> str
+  (cat work "/stopping"))
+
+;; Text of the stopping file for these identities.
+(def- stopping-text ((ids (list Ident)) (acc StrList)) -> str
+  (if (null ids) (string-join acc "") (stopping-text (cdr ids) (cons (cat (car (car ids)) " " (cdr (car ids)) "\n") acc))))
+
+;; Identities in the lines of a stopping file. Any other line is skipped.
+(def- stopping-idents ((rows StrList) (acc (list Ident))) -> (list Ident)
+  (if (null rows)
+    acc
+    (let ((ws (core/words (car rows))))
+      (stopping-idents (cdr rows) (if (core/watch-ids-p ws) (cons (cons (car ws) (cadr ws)) acc) acc)))))
+
+;; Stop every process of a run: SIGTERM, up to 3 seconds to exit, then SIGKILL. The processes are listed before the first
+;; signal, because a child with a clean environment cannot be found any more once its parent is gone. The list is saved
+;; first, and processes on a saved list that still run are stopped too, so the watchdog can finish what a runner that was
+;; killed during those 3 seconds began. A failed save must not prevent the stop.
+(def- stop-run! ((work str)) -> bool (!fs !exec !try !actors)
+  (let* ((saved (stopping-idents (core/lines (read-or-empty (stopping-path work))) nil))
+         (ids (idents (run-pids work (alive-pids saved nil)) nil)))
+    (or (null ids)
+        (progn
+          (sh/write-atomic (stopping-path work) (stopping-text ids nil) nil)
+          (signal! "TERM" (alive-pids ids nil))
+          (wait-gone ids 3000)
+          (kill-left! work ids 10)))))
+
+;; Sum of the kernel's peak resident sizes (VmHWM, KiB) of these processes.
+(def- sum-hwm ((pids StrList) (acc i64)) -> i64 (!fs-ro !try)
+  (if (null pids)
+    acc
+    (let* ((text (read-or-empty (cat "/proc/" (car pids) "/status")))
+           (p (string-find text "\nVmHWM:" 0))
+           (ws (if (fx< p 0) nil (core/words (sub text (fx+ p 7) (len text))))))
+      (sum-hwm (cdr pids) (if (null ws) acc (fx+ acc (core/count-or-zero (car ws))))))))
+
+;; Command that runs argv as a tagged process of the run, with its temporary files in the private directory. An Erlang
+;; process that gets a signal must not leave an erl_crash.dump in the working directory.
+(def- tag-argv ((work str) (argv StrList)) -> StrList
+  (append (list "/usr/bin/env" (tag-entry work) (cat "TMPDIR=" work) "ERL_CRASH_DUMP_BYTES=0") argv))
+
+;; Run argv as a tagged process with its output in files. A pipe would stay open, and block this process, for as long as
+;; a background child of argv lives.
+(def- run-tagged ((work str) (argv StrList)) -> Ran (!fs-ro !exec !try)
+  (let* ((base (cat work "/child"))
+         (r (sh/exec-cmd (tag-argv work (append (list "/bin/sh" "-c" "exec \"$@\" </dev/null >\"$0.out\" 2>\"$0.err\"" base) argv)) "")))
+    (make-ran (at r 0) (read-or-empty (cat base ".out")) (cat (at r 2) (read-or-empty (cat base ".err"))))))
+
+;; First output line of a tagged command that must succeed. The watchdog stops the command when this process dies.
+(def- probe ((work str) (argv StrList)) -> str (!fs-ro !exec !try)
+  (let ((r (run-tagged work argv)))
+    (if (fx= (ran-rc r) 0)
+      (core/first-line (ran-out r))
+      (error (cat "FAIL: exit " (str (ran-rc r)) " from " (string-join argv " ") "\n" (ran-out r) (ran-err r))))))
+
+;; First output line of a tagged command, or "unknown" when it fails.
+(def- probe-or-unknown ((work str) (argv StrList)) -> str (!fs-ro !exec !try)
+  (let* ((r (run-tagged work argv)) (line (core/first-line (ran-out r))))
+    (if (and (fx= (ran-rc r) 0) (not (equal line ""))) line "unknown")))
+
+;; Tools with the real Node.js binary in place of a launcher script. The launcher stays when it does not name one.
+(def- resolve-node ((work str) (tools Tools)) -> Tools (!fs-ro !exec !try)
+  (let ((node (tools-node tools)))
+    (if (null node)
+      tools
+      (let ((path (probe-or-unknown work (list node "-p" "process.execPath"))))
+        (make-tools (tools-go tools) (tools-erlc tools) (tools-erl tools) (tools-gcc tools) (tools-rustc tools)
+                    (if (and (core/starts-with path "/") (exe-p path)) path node) node)))))
+
+;; True while all processes in a list of pid and start words run.
+(def- all-alive-p ((ids StrList)) -> bool (!fs-ro !try)
+  (or (null ids) (null (cdr ids)) (and (alive-p (car ids) (cadr ids)) (all-alive-p (cddr ids)))))
+
+;; Pid and start words of this process and, when alien-run started it, of that launcher. Raises when the launcher is
+;; already gone. The parent pid is read again after the launcher row, so the row cannot belong to a reused pid.
+(def- launch-ids () -> StrList (!fs-ro !exec !try)
+  (let* ((self (read-or-empty "/proc/self/stat"))
+         (parent (core/stat-ppid self))
+         (row (read-or-empty (cat "/proc/" parent "/stat")))
+         (start (core/stat-start row))
+         (me (list (car (core/words self)) (core/stat-start self))))
+    (cond
+      ((equal (script-path) "") me)
+      ((and (equal (core/stat-name row) "alien-run") (not (equal start ""))
+            (equal (core/stat-ppid (read-or-empty "/proc/self/stat")) parent))
+       (append me (list parent start)))
+      (t (error "ERROR: the alien-run launcher of this script is gone")))))
+
+;; Stop unless this run still has its launcher. Without one, nobody reads the output, so no result may be published.
+(def- require-launcher ((ids StrList)) -> bool (!fs-ro !try)
+  (or (all-alive-p ids) (error "ERROR: the alien-run launcher of this run is gone")))
+
+;; ---- Builds ----
+
+;; s without its last newline, which print adds back.
+(def- chomp ((s str)) -> str
+  (let ((n (fx- (len s) 1))) (if (and (fx>= n 0) (fx= (byte s n) 10)) (sub s 0 n) s)))
+
+;; Forward the captured output of a child to the matching streams.
+(def- echo ((out str) (err str)) -> bool !io
+  (progn
+    (if (not (equal out "")) (print (chomp out)))
+    (if (not (equal err "")) (print-err (chomp err)))
+    t))
+
+;; Run a build step, forward its output and stop unless it succeeds.
+(def- build! ((work str) (label str) (argv StrList)) -> bool (!io !fs-ro !exec !try)
+  (let ((r (run-tagged work argv)))
+    (echo (ran-out r) (ran-err r))
+    (or (fx= (ran-rc r) 0) (error (cat "FAIL: " label " exited with status " (str (ran-rc r)))))))
+
+;; Compile all arms and the shared load generator, and syntax-check the Node.js arm.
+(def- build-all! ((run Run)) -> bool (!io !fs-ro !exec !try)
+  (let* ((root (run-root run))
+         (dir (suite-dir root))
+         (work (run-work run))
+         (tools (run-tools run))
+         (node (tools-node tools)))
+    (print (if (null node)
+             "=== Compiling 5 languages (Node.js skipped) + shared HTTP/1.1 load generator ==="
+             "=== Compiling / checking all 6 languages + shared HTTP/1.1 load generator ==="))
+    (if (not (or (null node) (equal node (tools-node-raw tools))))
+      (print (cat "Resolved Node.js interpreter: " node " (bypassing wrapper " (tools-node-raw tools) ")")))
+    (build! work "alien" (list (cat root "/build/alien") "--acr" "-O2" "--lib-dir" (cat root "/lib")
+                               "--file" (cat dir "/bench_alien.aln") "--bin" (cat work "/bench_alien")))
+    (build! work "go build" (list (tools-go tools) "build" "-o" (cat work "/bench_go") (cat dir "/bench_go.go")))
+    (build! work "go build" (list (tools-go tools) "build" "-o" (cat work "/http_loadgen") (cat dir "/http_loadgen.go")))
+    (build! work "erlc" (list (tools-erlc tools) "-o" work (cat dir "/bench_erl.erl")))
+    (if (not (null node)) (build! work "node --check" (list node "--check" (cat dir "/bench_node.js"))))
+    (build! work "gcc" (list (tools-gcc tools) "-O2" "-pthread" "-Wall" "-Wextra" "-o" (cat work "/bench_c") (cat dir "/bench_c.c")))
+    (build! work "rustc" (list (tools-rustc tools) "-O" "-o" (cat work "/bench_rust") (cat dir "/bench_rust.rs")))
+    (print (cat "Compiled successfully into " work))
+    t))
+
+;; Versions, source commit and CPU count for the report.
+(def- probe-versions ((run Run)) -> core/Versions (!fs-ro !exec !try)
+  (let* ((work (run-work run))
+         (tools (run-tools run))
+         (go (core/words (probe work (list (tools-go tools) "version"))))
+         (node (tools-node tools))
+         (otp (probe work (list (tools-erl tools) "-noshell" "-eval" "io:format(\"~s\", [erlang:system_info(otp_release)]), halt()."))))
+    (core/make-versions
+      (probe-or-unknown work (list "git" "-C" (run-root run) "rev-parse" "--short" "HEAD"))
+      (if (fx> (len go) 2) (nth 2 go) (error "FAIL: cannot parse the output of go version"))
+      (cat "OTP-" otp)
+      (if (null node) nil (probe work (list node "--version")))
+      (probe work (list (tools-gcc tools) "--version"))
+      (probe work (list (tools-rustc tools) "--version"))
+      (probe-or-unknown work (list "nproc")))))
+
+;; ---- Samples ----
+
+;; Command of one arm for a workload, with the worker count in the form that its runtime reads.
+(def- arm-argv ((run Run) (w core/Workload) (a core/Arm)) -> StrList
+  (let* ((work (run-work run))
+         (key (core/arm-key a))
+         (n (str (core/config-workers (run-cfg run))))
+         (args (core/arm-args w a))
+         (js (list (or (tools-node (run-tools run)) "") (cat (suite-dir (run-root run)) "/bench_node.js"))))
+    (cond
+      ((equal key "alien") (append (list "env" (cat "ALIEN_ACR_WORKERS=" n) (cat work "/bench_alien") "--") args))
+      ((equal key "go") (append (list "env" (cat "GOMAXPROCS=" n) (cat work "/bench_go")) args))
+      ((equal key "erl")
+       (append (list (tools-erl (run-tools run)) "+S" (cat n ":" n) "+P" "1048576" "-noshell" "-pa" work
+                     "-s" "bench_erl" "main" "-extra") args))
+      ((not (equal key "node")) (append (list (cat work "/bench_" key)) args))
+      ((core/workload-http w) (append (list "env" (cat "WORKERS=" n)) js args (list n)))
+      (t (append js args)))))
+
+;; Run one actor benchmark process, stop any child it left behind, and return its checked sample.
+(def- actor-sample ((run Run) (w core/Workload) (a core/Arm) (what str)) -> core/Sample (!fs !exec !try !actors)
+  (let* ((work (run-work run))
+         ;; The line break keeps the memory line apart from an unfinished last line of the program.
+         (r (run-tagged work (append (list "/usr/bin/time" "-f" "\n__VMHWM_KB__=%M") (arm-argv run w a)))))
+    (stop-run! work)
+    (if (fx= (ran-rc r) 0)
+      (core/check-sample w a what (ran-out r) (core/time-hwm (ran-err r)))
+      (error (cat "FAIL [" what "]: benchmark process failed\n" (ran-out r) (ran-err r))))))
+
+;; Wait until the server with this pid and start time announces its port, polling every 20 ms for 10 seconds.
+(def- wait-ready ((what str) (pid str) (start str) (log str) (tries i64)) -> i64 (!fs-ro !try !actors)
+  (let* ((alive (alive-p pid start))
+         (text (read-or-empty log))
+         (port (core/ready-port text)))
+    (cond
+      ((not alive) (error (cat "FAIL [" what "]: server exited prematurely\n" text)))
+      ((and (not (null port)) (fx> port 0)) port)
+      ((or (not (null port)) (fx<= tries 0)) (error (cat "FAIL [" what "]: server never printed READY <port>\n" text)))
+      (t (nap 20) (wait-ready what pid start log (fx- tries 1))))))
+
+;; Drive one running server with the shared load generator and return its checked sample. Memory is read while the
+;; server still runs and is summed over the server and its descendants, so pages shared by cluster workers count more than
+;; once and a child that the load generator left behind does not count.
+(def- load-server ((run Run) (w core/Workload) (a core/Arm) (what str) (pid str) (log str)) -> core/Sample (!fs-ro !exec !try !actors)
+  (let* ((work (run-work run))
+         (cfg (run-cfg run))
+         (start (start-of pid))
+         (port (wait-ready what pid start log 500))
+         (r (run-tagged work
+              (list "/usr/bin/env" "GOMAXPROCS=8" (cat work "/http_loadgen") (str port) (str (core/config-clients cfg)) (str (core/config-reqs cfg))
+                    (if (equal (core/workload-name w) "http_ka_varied") "1" "0")))))
+    (if (fx= (ran-rc r) 0)
+      (core/check-sample w a what (ran-out r) (sum-hwm (server-tree-pids pid) 0))
+      (error (cat "FAIL [" what "]: load generator failed\n" (ran-out r) (ran-err r))))))
+
+;; Start a fresh server, take one sample, and always stop the server and its children.
+(def- http-sample ((run Run) (w core/Workload) (a core/Arm) (what str)) -> core/Sample (!fs !exec !try !actors)
+  (let* ((work (run-work run))
+         (log (cat work "/server.log"))
+         ;; The shell empties the log, so no earlier READY line is left, reports its pid and then becomes the server.
+         (h (proc-spawn (tag-argv work (append (list "/bin/sh" "-c" ": >\"$0\"; echo $$; exec \"$@\" </dev/null >\"$0\" 2>&1" log) (arm-argv run w a)))))
+         (pid (proc-read-line h))
+         (r (rio/try-result
+              (lambda () -> core/Sample
+                (if (null pid) (error (cat "FAIL [" what "]: cannot start the server")) (load-server run w a what pid log)))))
+         (_stop (stop-run! work)))
+    ;; proc-wait has no time limit, so the server must be dead by now even if the scan missed it. Its pid cannot be
+    ;; reused before proc-wait reaps it.
+    (if (not (null pid)) (signal! "KILL" (list pid)))
+    (proc-wait h)
+    (match r ((res/Ok s) s) ((res/Err e) (error e)))))
+
+;; Samples of one cell in run order.
+(def- samples ((run Run) (w core/Workload) (a core/Arm) (i i64) (acc (list core/Sample))) -> (list core/Sample) (!fs !exec !try !actors)
+  (if (fx> i (core/config-runs (run-cfg run)))
+    (reverse acc)
+    (let ((what (cat (core/arm-key a) "/" (core/workload-name w) " run " (str i))))
+      (samples run w a (fx+ i 1)
+        (cons (if (core/workload-http w) (http-sample run w a what) (actor-sample run w a what)) acc)))))
+
+;; Median samples of one workload in arm order.
+(def- measure-arms ((run Run) (w core/Workload) (as (list core/Arm)) (acc (list core/Sample))) -> (list core/Sample) (!fs !exec !try !actors)
+  (if (null as) (reverse acc) (measure-arms run w (cdr as) (cons (core/median-sample (samples run w (car as) 1 nil)) acc))))
+
+;; Print the median samples of one workload.
+(def- print-cells ((as (list core/Arm)) (ss (list core/Sample))) -> bool !io
+  (if (or (null as) (null ss))
+    t
+    (progn (print (cat "  [" (core/arm-key (car as)) "] " (core/sample-text (car ss)))) (print-cells (cdr as) (cdr ss)))))
+
+;; Measure every workload in order.
+(def- measure ((run Run) (ws (list core/Workload)) (i i64) (acc (list core/Row))) -> (list core/Row) (!io !fs !exec !try !actors)
+  (if (null ws)
+    (reverse acc)
+    (let ((w (car ws)))
+      (print (cat "\n=== [" (str i) "/6] Running " (core/workload-heading w) ", median of " (str (core/config-runs (run-cfg run))) ") ==="))
+      (let ((ss (measure-arms run w (run-arms run) nil)))
+        (print-cells (run-arms run) ss)
+        (measure run (cdr ws) (fx+ i 1) (cons (core/make-row w ss) acc))))))
+
+;; ---- Report ----
+
+;; Report path: OUT_JSON, or a file of this suite. A run without Node.js never replaces the full results by default.
+(def- report-path ((root str) (with-node bool)) -> str (!fs-ro !exec)
+  (let* ((set (env-value "OUT_JSON"))
+         (path (if (equal set "") (cat (suite-dir root) (if with-node "/results.json" "/results.partial.json")) set)))
+    (cond
+      ((sh/dir-p path) (error (cat "ERROR: OUT_JSON is a directory: " path)))
+      ((not (sh/dir-p (sh/dirname path))) (error (cat "ERROR: no such directory for OUT_JSON: " path)))
+      (t path))))
+
+;; True for a report path in /dev or /proc. Such a name can lead to an open descriptor of a regular file, for example
+;; /dev/stdout after "> file", and replacing that file would lose the output. /dev/shm is an ordinary tmpfs, not a device.
+(def- device-path-p ((path str)) -> bool
+  (or (and (core/starts-with path "/dev/") (not (equal path "/dev/shm")) (not (core/starts-with path "/dev/shm/")))
+      (core/starts-with path "/proc/")))
+
+;; Write the report. A regular file, also one behind a symlink, is replaced atomically. The own stdout and stderr are used
+;; through their descriptors, because opening them by name would truncate a regular file. Every other device, descriptor
+;; or pipe is written to.
+(def- write-report! ((path str) (text str)) -> bool (!io !fs !exec !try)
+  (cond
+    ((member path (list "/dev/stdout" "/dev/fd/1" "/proc/self/fd/1")) (write-stdout text) t)
+    ((member path (list "/dev/stderr" "/dev/fd/2" "/proc/self/fd/2")) (print-err (chomp text)) t)
+    ((or (device-path-p path) (and (sh/exists-p path) (not (sh/file-p path)))) (write-file path text) t)
+    (t (or (sh/write-atomic (sh/realpath path) text nil) (error (cat "FAIL: cannot write " path))))))
+
+;; After a full run into the tracked results.json, regenerate the charts and tables made from it.
+(def- refresh-docs! ((run Run) (path str) (update bool)) -> bool (!io !fs-ro !exec !try)
+  (let* ((root (run-root run))
+         (tool (cat root "/tools/scripts/update-bench-docs.aln"))
+         (alien-run (cat root "/build/alien-run"))
+         (tracked (and (not (device-path-p path)) (equal (or (sh/realpath path) "") (cat (suite-dir root) "/results.json")))))
+    (cond
+      ((null (tools-node (run-tools run)))
+       (print (cat "[SKIP] PARTIAL RUN: Node.js arm skipped; "
+                   (if tracked "" "committed results.json and ") "benchmark docs left untouched"))
+       t)
+      ((and update tracked (exe-p alien-run) (exe-p tool))
+       (print "\n=== Updating benchmark charts & docs via tools/scripts/update-bench-docs.aln ===")
+       (build! (run-work run) "update-bench-docs.aln"
+         (list "/usr/bin/env" (cat "PATH=" root "/build:" (env-value "PATH")) alien-run tool "--root" root)))
+      (t t))))
+
+;; Build, measure and report inside the private directory.
+(def- bench ((run Run) (path str) (update bool)) -> i64 (!io !fs !exec !try !actors)
+  (let* ((cfg (run-cfg run))
+         (versions (probe-versions run))
+         (_b (build-all! run))
+         (_v (print (core/versions-line versions cfg)))
+         (rows (measure run (core/workloads cfg) 1 nil))
+         (stamp (probe (run-work run) (list "date" "-u" "+%Y-%m-%dT%H:%M:%SZ"))))
+    (require-launcher (run-ids run))
+    (write-report! path (core/report-json stamp versions cfg (run-arms run) rows))
+    (print (cat "\n" (core/summary-text versions cfg (run-arms run) rows)))
+    (print (cat "\nSaved structured JSON results to: " path))
+    (require-launcher (run-ids run))
+    (refresh-docs! run path update)
+    0))
+
+;; ---- Private directory and watchdog ----
+;; The watchdog creates the private directory, so it exists only while something can remove it:
+;;   1. The runner starts the watchdog, which checks its arguments, creates the directory and prints its path.
+;;   2. The runner writes its pid and start time into <directory>/owner.
+;;   3. The watchdog compares that text with its arguments and prints "ready". Only then does the run begin.
+;; Before step 3 the watchdog sends no signal and removes at most the empty directory that it created.
+
+;; File by which the runner claims a private directory.
+(def- owner-path ((work str)) -> str
+  (cat work "/owner"))
+
+;; Text of the owner file that the runner with these pid and start words writes.
+(def- owner-of ((ids StrList)) -> str
+  (core/owner-text (car ids) (cadr ids)))
+
+;; Wait up to ms milliseconds for the complete owner file of a running runner. nil when it never comes or names another.
+(def- await-owner ((work str) (ids StrList) (ms i64)) -> bool (!fs-ro !try !actors)
+  (let ((running (alive-p (car ids) (cadr ids))) (text (read-or-empty (owner-path work))))
+    (cond
+      ((equal text (owner-of ids)) t)
+      ((or (not running) (fx<= ms 0) (not (core/starts-with (owner-of ids) text))) nil)
+      (t (nap 5) (await-owner work ids (fx- ms 5))))))
+
+;; Give up a directory that was never claimed: remove an owner file that its writer could not finish, then the directory
+;; if it is empty. Anything else stays.
+(def- abandon! ((work str) (ids StrList)) -> i64 (!io !fs !exec !try)
+  (progn
+    (if (core/starts-with (owner-of ids) (read-or-empty (owner-path work))) (sys-unlink (owner-path work)))
+    (sys-exec (list "rmdir" "--" work) "")
+    (print-err "conc_bench watchdog: the runner did not claim its private directory")
+    1))
+
+;; Watchdog loop: poll the runner (first id) and its launcher until the runner removes the private directory. If one of
+;; them dies first, kill the runner, stop the processes of the run and remove the directory. The second pass finds a
+;; child that was forked, but not yet tagged, when the runner died. The owner file was checked before; it can be missing
+;; now if the runner died while it removed the directory, but another text means another owner.
+(def- watch ((work str) (ids StrList)) -> i64 (!fs !exec !try !actors)
+  (cond
+    ((not (sh/dir-p work)) 0)
+    ((all-alive-p ids) (nap 100) (watch work ids))
+    ((not (member (read-or-empty (owner-path work)) (list "" (owner-of ids)))) 1)
+    (t
+     (if (alive-p (car ids) (cadr ids)) (signal! "KILL" (list (car ids))))
+     (stop-run! work)
+     (nap 200)
+     (stop-run! work)
+     (if (sh/rm-rf work) 0 1))))
+
+;; Watchdog process. Its only arguments are the pid and start words of its running parent, the runner, and of the
+;; launcher. Anything else exits 2 before any file or process is touched.
+(def- watchdog ((ids StrList)) -> i64 (!io !fs !exec !try !actors)
+  (if (not (and (core/watch-ids-p ids)
+                (equal (core/stat-ppid (read-or-empty "/proc/self/stat")) (car ids))
+                (alive-p (car ids) (cadr ids))))
+    (progn (print-err "usage: --watchdog is internal; its arguments must identify the runner that starts it") 2)
+    (let* ((made (or (sh/mktemp-dir "conc_bench") (error "FAIL: cannot create a private directory below TMPDIR")))
+           (work (or (sh/realpath-existing made) (error (cat "FAIL: cannot resolve " made)))))
+      ;; print raises when the runner died and closed the pipe; await-owner then sees that it is gone.
+      (rio/try-result (lambda () -> bool (print work) t))
+      (if (not (await-owner work ids 10000))
+        (abandon! work ids)
+        (progn (rio/try-result (lambda () -> bool (print "ready") t)) (watch work ids))))))
+
+;; Start this program again as the watchdog. It ignores terminal signals and leaves the session when setsid exists, so
+;; the signal that ends a run cannot end its cleanup too.
+(def- start-watchdog! ((ids StrList)) -> i64 (!fs-ro !exec !try)
+  (let ((exe (or (sys-readlink "/proc/self/exe") (error "FAIL: cannot resolve /proc/self/exe"))))
+    (proc-spawn (append (list "/bin/sh" "-c" "trap '' HUP INT TERM; command -v setsid >/dev/null && exec setsid \"$@\"; exec \"$@\""
+                              "watchdog" exe "--" "--watchdog")
+                        ids))))
+
+;; Claim the private directory that the watchdog created and return its path once the watchdog guards it.
+(def- claim-work! ((dog i64) (ids StrList)) -> str (!fs !exec !try)
+  (let ((work (proc-read-line dog)))
+    (if (null work) (error "FAIL: the watchdog created no private directory below TMPDIR"))
+    (write-file (owner-path work) (owner-of ids))
+    (if (not (equal (proc-read-line dog) "ready")) (progn (sh/rm-rf work) (error (cat "FAIL: no watchdog guards " work))))
+    work))
+
+;; Run body in a private directory, then stop what is left of the run and remove the directory on success and error.
+(def- (with-work !e) ((ids StrList) (body (fn (str) i64 !e))) -> i64 (!fs !exec !try !actors !e)
+  (let* ((dog (start-watchdog! ids))
+         (work (claim-work! dog ids))
+         (r (rio/try-result (lambda () -> i64 (body work))))
+         (_stop (stop-run! work))
+         (removed (sh/rm-rf work)))
+    (if (not removed) (error (cat "FAIL: cannot remove " work)))
+    (proc-wait dog)
+    (match r ((res/Ok rc) rc) ((res/Err e) (error e)))))
+
+;; Check settings and tools, then run the benchmark. The launcher is identified first, while it is sure to be the parent.
+(def- run-bench () -> i64 (!io !fs !exec !try !actors)
+  (let* ((ids (launch-ids))
+         (cfg (core/parse-config (sh/getenv-many (core/setting-names))))
+         (docs (env-value "UPDATE_BENCH_DOCS"))
+         (_d (if (not (or (equal docs "") (equal docs "0") (equal docs "1"))) (error "usage: UPDATE_BENCH_DOCS must be 0 or 1")))
+         (root (checkout-root))
+         (tools (find-tools root))
+         (with-node (not (null (tools-node tools))))
+         (_s (if (not with-node) (print "[SKIP] conc_bench Node.js arm: node not found")))
+         (path (report-path root with-node)))
+    (with-work ids
+      (lambda ((work str)) -> i64
+        (bench (make-run root work cfg (resolve-node work tools) (core/arms with-node) ids) path (not (equal docs "0")))))))
+
+;; Arguments after the "--" that separates them from the options of the Alien runtime.
+(def- user-args () -> StrList !io
+  (let ((raw (cdr (sys-argv))))
+    (if (and (not (null raw)) (equal (car raw) "--")) (cdr raw) raw)))
+
+;; Entry point: exit status 0 on success, 2 for a usage error and 1 for any other failure.
+(def xa-cli-main () -> i64 (!io !fs !exec !try !actors)
+  (let ((args (user-args)))
+    (cond
+      ((null args)
+       (match (rio/try-result (lambda () -> i64 (run-bench)))
+         ((res/Ok rc) rc)
+         ((res/Err e) (print-err e) (if (core/starts-with e "usage: ") 2 1))))
+      ((equal (car args) "--watchdog") (watchdog (cdr args)))
+      ((or (equal (car args) "--help") (equal (car args) "-h")) (print (usage)) 0)
+      (t (print-err (cat "usage: unknown argument " (car args) "\n" (usage))) 2))))

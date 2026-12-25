@@ -125,11 +125,11 @@ Before writing custom hot parsers, hash tables, or math loops, reuse Alien's ver
 - **Clean Measurement Protocol:** Measure on a quiet host (`uptime` well below core count), pin single-core runs with `taskset -c <core>`, run warmup iterations, interleave arms (`A,B / B,A`), record cold and warm timings plus peak RSS and stripped binary size, verify exact bit-for-bit or documented numerical parity across every arm, and score pure vs `asm`/SIMD modes side by side where applicable.
 - **Required Pre-Push Benchmark Matrix:** Whenever landing compiler, runtime, optimizer, ACR concurrency, Alien-ML, or benchmark performance changes (or modifying `bench/mini_alien.*`, `bench/acr/conc_bench/*`, or `bench/ml/*`), run ALL THREE core suites before committing and pushing (plus `make verify` whenever verification/Lean metrics change, and the owning `bench/<pillar>/` suite for pillar perf wins):
   - `make bench` (full 7-language Mini-Alien run including `node`)
-  - `./bench/acr/conc_bench/run_conc_bench.sh` (6-language ACR concurrency including `node`, writing canonical `bench/acr/conc_bench/results.json`)
+  - `./bench/acr/conc_bench/run_conc_bench.aln` (6-language ACR concurrency including `node`, writing canonical `bench/acr/conc_bench/results.json`)
   - `./bench/ml/run_bench.aln --threads 8 --iters 20 --warmup 5 --out-json bench/ml/results.json --with-infer` (matched 8-thread CPU baselines)
 - **Automatic Doc/SVG Sync (`UPDATE_BENCH_DOCS`):** `./tools/scripts/update-bench-docs.aln` runs
   automatically when `UPDATE_BENCH_DOCS` is effectively `1` (default) after a full `make bench` run, after
-  `./bench/acr/conc_bench/run_conc_bench.sh` when `node` ran and wrote canonical
+  `./bench/acr/conc_bench/run_conc_bench.aln` when `node` ran and wrote canonical
   `bench/acr/conc_bench/results.json`, and after `make verify`; `./bench/ml/run_bench.aln` runs it whenever
   `UPDATE_BENCH_DOCS` is not `0` and `--out-json` succeeds at `<repo>/bench/ml/results.json` (printing a
   skip message otherwise). Never hand-edit `<!-- BENCH:*:START/END -->` blocks or generated SVGs;

@@ -1,0 +1,204 @@
+;;; Unit checks for bench/acr/conc_bench/conc_bench_core.aln, run by tests/regress/conc/conc_bench_runner_test.aln with
+;;; the suite directory on the module path. Prints CORE_OK or stops at the first wrong value.
+
+(import conc_bench_core :as core)
+(import result :as res)
+(import result_io :as rio)
+
+;; Stop unless got equals want.
+(def- same ((label str) (got str) (want str)) -> bool
+  (or (equal got want) (error (cat "core probe FAIL [" label "]: got " got ", want " want))))
+
+;; Error text of a call that must raise.
+(def- raised ((f (fn () str))) -> str !try
+  (match (rio/try-result f) ((res/Ok s) (cat "no error: " s)) ((res/Err e) e)))
+
+;; Settings from one variable.
+(def- config-of ((name str) (value str)) -> core/Config
+  (core/parse-config (config-map name value)))
+
+;; Environment with one variable.
+(def- config-map ((name str) (value str)) -> (map str str)
+  (map-put (make-map) name value))
+
+;; Error text for one bad setting.
+(def- rejected ((name str) (value str)) -> str !try
+  (raised (lambda () -> str (str (core/config-runs (config-of name value))))))
+
+;; Every malformed value of RUNS gives the same usage error.
+(def- check-rejects ((values (list str))) -> bool !try
+  (or (null values)
+      (progn
+        (same (cat "RUNS=" (car values)) (sub (rejected "RUNS" (car values)) 0 47) "usage: RUNS must be an integer from 1 to 10000,")
+        (check-rejects (cdr values)))))
+
+;; Pingpong with five rounds, and the Alien arm.
+(def- five-rounds () -> core/Workload
+  (car (core/workloads (config-of "PP_ROUNDS" "5"))))
+
+;; Arm that uses green threads.
+(def- green-arm () -> core/Arm
+  (car (core/arms t)))
+
+;; Checked pingpong samples with these elapsed_ns values.
+(def- timed ((ns (list i64)) (acc (list core/Sample))) -> (list core/Sample)
+  (if (null ns)
+    (reverse acc)
+    (timed (cdr ns)
+      (cons (core/check-sample (five-rounds) (green-arm) "x" (cat "RESULT elapsed_ns=" (str (car ns)) " elapsed_ms=1 ns_per_hop=1 checksum=5") 7) acc))))
+
+;; Numbers 1..n in scrambled order; (i * 2731) mod 4099 visits every index once.
+(def- scrambled ((i i64) (n i64) (acc (list i64))) -> (list i64)
+  (if (fx= i n) acc (scrambled (fx+ i 1) n (cons (fx+ 1 (fxmod (fx* i 2731) n)) acc))))
+
+;; Progress text of the median of samples with these elapsed_ns values.
+(def- median-of ((ns (list i64))) -> str
+  (core/sample-text (core/median-sample (timed ns nil))))
+
+;; Progress text of the sample with elapsed_ns n.
+(def- timed-text ((n i64)) -> str
+  (cat "RESULT elapsed_ns=" (str n) " elapsed_ms=1 ns_per_hop=1 checksum=5 vmhwm_kb=7"))
+
+;; Expected checksums of all workloads for an arm.
+(def- checksums ((ws (list core/Workload)) (a core/Arm) (acc (list str))) -> str
+  (if (null ws) (string-join (reverse acc) " ") (checksums (cdr ws) a (cons (str (core/arm-checksum (car ws) a)) acc))))
+
+;; Settings: defaults, limits and rejected values.
+(def- check-settings () -> bool !try
+  (let ((c (config-of "RUNS" "")))
+    (same "default runs" (str (core/config-runs c)) "3")
+    (same "default workers" (str (core/config-workers c)) "4")
+    (same "largest runs" (str (core/config-runs (config-of "RUNS" "10000"))) "10000")
+    (check-rejects (list "0" "-1" "+1" "03" "1.5" "1e3" " 3" "3 " "," "abc" "10001" "99999999999999999999" "3;id"))
+    (same "largest requests" (str (core/config-reqs (config-of "HTTP_REQS" "10000"))) "10000")
+    (same "request limit" (rejected "HTTP_REQS" "10001") "usage: HTTP_REQS must be an integer from 1 to 10000, got \"10001\"")
+    (same "client limit" (rejected "HTTP_CLIENTS" "60001") "usage: HTTP_CLIENTS must be an integer from 1 to 60000, got \"60001\"")
+    (same "green checksums" (checksums (core/workloads c) (car (core/arms t)) nil) "100000 100000 1250025000 150055000 39129600 39129600")
+    (same "OS-thread checksums" (checksums (core/workloads c) (nth 5 (core/arms t)) nil) "100000 100000 500500 150055000 39129600 39129600")
+    (same "arms without node" (str (len (core/arms nil))) "5")))
+
+;; Two-decimal quotients, equal to C's printf("%.2f", a / b).
+(def- check-ratios () -> bool
+  (progn
+    (same "0/5" (core/fmt-ratio 0 5) "0.00")
+    (same "5/0" (core/fmt-ratio 5 0) "0.00")
+    (same "1/8" (core/fmt-ratio 1 8) "0.12")
+    (same "3/8" (core/fmt-ratio 3 8) "0.38")
+    (same "201/200" (core/fmt-ratio 201 200) "1.00")
+    (same "1999/1000" (core/fmt-ratio 1999 1000) "2.00")
+    (same "large" (core/fmt-ratio 999999999999999999 1) "1000000000000000000.00")))
+
+;; Medians: numeric order, lower middle of an even count, and a long scrambled series.
+(def- check-medians () -> bool !try
+  (progn
+    (same "numeric" (median-of (list 1000 90 95)) (timed-text 95))
+    (same "even" (median-of (list 4 1 3 2)) (timed-text 2))
+    (same "4099 samples" (median-of (scrambled 0 4099 nil)) (timed-text 2050))
+    (same "no samples" (raised (lambda () -> str (median-of nil))) "FAIL: no samples")))
+
+;; Lines with LF and CRLF ends, and the memory line of GNU time.
+(def- check-lines () -> bool
+  (progn
+    (same "CRLF lines" (string-join (core/lines "a\r\nb c\r\n\r\nd\n") "|") "a|b c|d")
+    (same "CRLF first line" (core/first-line "\r\nv1.2\r\nmore") "v1.2")
+    (same "CRLF port" (str (core/ready-port "READY 8080\r\n")) "8080")
+    (same "memory" (str (core/time-hwm "warn\n__VMHWM_KB__=512\n")) "512")
+    (same "last memory line" (str (core/time-hwm "__VMHWM_KB__=1\r\n__VMHWM_KB__=2\r\n")) "2")
+    (same "memory inside a line" (str (core/time-hwm "__VMHWM_KB__=3\nsaw __VMHWM_KB__=bogus\n")) "3")
+    (same "no memory line" (str (core/time-hwm "warn __VMHWM_KB__=4\n")) "0")
+    (same "bad memory" (str (core/time-hwm "__VMHWM_KB__=5\n__VMHWM_KB__=6x\n")) "0")
+    (same "negative memory" (str (core/time-hwm "__VMHWM_KB__=-6\n")) "0")
+    (same "huge memory" (str (core/time-hwm "__VMHWM_KB__=99999999999999999999\n")) "0")))
+
+;; READY lines and /proc/<pid>/stat rows.
+(def- check-parsers () -> bool
+  (let ((row "42 (a) b) S 7 1 1 0 -1 0 0 0 0 0 0 0 0 0 20 0 1 0 987 0"))
+    (same "no line end" (str (core/ready-port "READY 80")) "nil")
+    (same "port" (str (core/ready-port "warn\nREADY 8080\n")) "8080")
+    (same "word inside a line" (str (core/ready-port "NOT READY 8080\n")) "nil")
+    (same "bad port" (str (core/ready-port "READY 70000\n")) "0")
+    (same "name" (core/stat-name row) "a) b")
+    (same "no name" (core/stat-name "42") "")
+    (same "ppid" (core/stat-ppid row) "7")
+    (same "start" (core/stat-start row) "987")
+    (same "cut row" (core/stat-start "42 (a") "")
+    (same "zombie" (core/stat-start "42 (a) Z 7 1 1 0 -1 0 0 0 0 0 0 0 0 0 20 0 1 0 987 0") "")))
+
+;; Descendants of processes, and the pid and start words of the watchdog.
+(def- check-processes () -> bool
+  (let ((parents (list (cons "5" "2") (cons "2" "1") (cons "3" "2") (cons "9" "5") (cons "8" "1") (cons "1" "0"))))
+    (same "descendants" (string-join (core/with-descendants (list "2" "5") parents) " ") "9 5 3 2")
+    (same "cycle" (string-join (core/with-descendants (list "a") (list (cons "a" "b") (cons "b" "a"))) " ") "b a")
+    (same "runner" (str (core/watch-ids-p (list "12" "345"))) "t")
+    (same "runner and launcher" (str (core/watch-ids-p (list "12" "345" "6" "7"))) "t")
+    (same "bad words"
+          (str (list (core/watch-ids-p nil) (core/watch-ids-p (list "12")) (core/watch-ids-p (list "12" "0")) (core/watch-ids-p (list "-1" "5"))
+                     (core/watch-ids-p (list "+1" "5")) (core/watch-ids-p (list "01" "5")) (core/watch-ids-p (list "1" ""))
+                     (core/watch-ids-p (list "/tmp/x" "1" "5")) (core/watch-ids-p (list "1" "5" "bogus" "5"))
+                     (core/watch-ids-p (list "99999999999999999999" "5"))))
+          "(nil nil nil nil nil nil nil nil nil nil)")))
+
+;; Outcome of checking one pingpong line: its progress text or the error.
+(def- pingpong ((line str)) -> str !try
+  (checked-text (five-rounds) (green-arm) line))
+
+;; Progress text of a checked sample with 12 KiB, or the error text.
+(def- checked-text ((w core/Workload) (a core/Arm) (out str)) -> str !try
+  (match (rio/try-result (lambda () -> str (core/sample-text (core/check-sample w a "x" out 12)))) ((res/Ok s) s) ((res/Err e) e)))
+
+;; Sample checks: the last RESULT line wins, and bad checksums, numbers and runner fields are rejected.
+(def- check-samples () -> bool !try
+  (let ((good "RESULT elapsed_ns=9 elapsed_ms=0.01 ns_per_hop=1.50 checksum=5")
+        (malformed "FAIL [x]: missing or malformed "))
+    (same "last line" (pingpong (cat "RESULT checksum=6\nnoise\n" good "\r\n")) (cat good " vmhwm_kb=12"))
+    (same "no line" (pingpong "noise\n") "FAIL [x]: missing RESULT line\nnoise\n")
+    (same "checksum" (pingpong "RESULT checksum=6\n") "FAIL [x]: checksum mismatch got=6 expected=5")
+    (same "not a number" (sub (pingpong "RESULT elapsed_ns=9 elapsed_ms=nan ns_per_hop=1 checksum=5\n") 0 42) (cat malformed "elapsed_ms:"))
+    (same "leading zero" (sub (pingpong "RESULT elapsed_ns=9 elapsed_ms=01.5 ns_per_hop=1 checksum=5") 0 42) (cat malformed "elapsed_ms:"))
+    (same "19 digits" (sub (pingpong "RESULT elapsed_ns=9 elapsed_ms=1234567890123456789 ns_per_hop=1 checksum=5") 0 42) (cat malformed "elapsed_ms:"))
+    (same "bad time" (pingpong "RESULT elapsed_ns=9.5 checksum=5") (cat malformed "elapsed_ns: RESULT elapsed_ns=9.5 checksum=5"))
+    (same "memory from the program" (pingpong (cat good " vmhwm_kb=bogus"))
+          (cat "FAIL [x]: the program must not print vmhwm_kb: " good " vmhwm_kb=bogus"))
+    (same "ratio from the program" (pingpong (cat good " kb_per_actor="))
+          (cat "FAIL [x]: the program must not print kb_per_actor: " good " kb_per_actor="))))
+
+;; RESULT line of a fanout program.
+(def- fanout-line ((n str) (checksum str)) -> str
+  (cat "RESULT n=" n " elapsed_ns=9 elapsed_ms=0.01 checksum=" checksum))
+
+;; Outcome of checking a green fanout line with this count and the checksum of ten actors.
+(def- green-fanout ((w core/Workload) (n str)) -> str !try
+  (checked-text w (green-arm) (fanout-line n "55")))
+
+;; Fanout samples must print the configured count of their arm, and the report uses that count.
+(def- check-fanout () -> bool !try
+  (let* ((cfg (core/parse-config (map-put (config-map "FANOUT_GREEN_N" "10") "FANOUT_OSTHREAD_N" "4")))
+         (w (nth 2 (core/workloads cfg)))
+         (os-arm (nth 5 (core/arms t)))
+         (green (core/check-sample w (green-arm) "x" (fanout-line "10" "55") 25))
+         (versions (core/make-versions "c" "g" "e" nil "gcc" "rust" "1"))
+         (json (core/report-json "s" versions cfg (list (green-arm)) (list (core/make-row w (list green))))))
+    (same "n=1" (green-fanout w "1") "FAIL [x]: actor count mismatch got=1 expected=10")
+    (same "n=0.5" (green-fanout w "0.5") "FAIL [x]: actor count mismatch got=0.5 expected=10")
+    (same "n=10.0" (green-fanout w "10.0") "FAIL [x]: actor count mismatch got=10.0 expected=10")
+    (same "n above i64" (green-fanout w "99999999999999999999") "FAIL [x]: actor count mismatch got=99999999999999999999 expected=10")
+    (same "no n" (green-fanout w "") "FAIL [x]: actor count mismatch got= expected=10")
+    (same "count of the other arms" (checked-text w os-arm (fanout-line "10" "10")) "FAIL [x]: actor count mismatch got=10 expected=4")
+    (same "OS-thread count" (checked-text w os-arm (fanout-line "4" "10")) (cat (fanout-line "4" "10") " vmhwm_kb=12"))
+    (same "report" (sub json (string-find json "\"alien\": {" 0) (string-find json "\n      }\n" 0))
+          (cat "\"alien\": {\"n\": 10, \"os_thread_limit\": false, \"elapsed_ms\": 0.01, \"elapsed_ns\": 9, \"vmhwm_kb\": 25, "
+               "\"kb_per_actor\": 2.50, \"checksum\": 55}"))))
+
+;; Entry point.
+(def xa-cli-main () -> i64 (!io !try)
+  (progn
+    (check-settings)
+    (check-ratios)
+    (check-medians)
+    (check-lines)
+    (check-parsers)
+    (check-processes)
+    (check-samples)
+    (check-fanout)
+    (print "CORE_OK")
+    0))

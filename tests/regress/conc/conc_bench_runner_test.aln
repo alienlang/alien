@@ -1,0 +1,391 @@
+;; regress: modes=o2,noa64
+;;; Regression suite for bench/acr/conc_bench/run_conc_bench.aln and its pure core. Covers strict compilation, the unit
+;;; checks in tests/fixtures/conc_bench_core_probe.aln, rejected settings, and complete runs through alien-run and as a
+;;; directly started binary in a scratch checkout, where shell stubs replace compilers, benchmark programs and servers.
+;;; The stubs leave background children behind that hold their output open, also with an empty environment, and one server
+;;; ignores SIGTERM. Every run has a time limit, so a runner that waits for such a child fails here. No run may leave a
+;;; process or directory behind, not even one that is killed while it starts, probes tools, measures or stops a server.
+;;; The reported server memory must not include a child that the load generator left behind.
+;;; No imports: the regression runner compiles cases without a library path.
+
+;; One subprocess result: exit code, stdout and stderr.
+(struct Ran (rc i64) (out str) (err str))
+
+;; Raise a labelled error unless ok.
+(def- cb-assert ((ok bool) (label str) (detail str)) -> bool
+  (if ok t (error (cat "conc_bench_runner_test FAIL [" label "]: " detail))))
+
+;; True when hay contains needle.
+(def- cb-has ((hay str) (needle str)) -> bool
+  (fx>= (string-find hay needle 0) 0))
+
+;; Run a command for at most 90 seconds. Every subprocess of this file starts here.
+(def- cb-exec ((argv (list str))) -> Ran !exec
+  (let ((r (sys-exec (append (list "/usr/bin/env" "timeout" "-k" "5" "90") argv) "")))
+    (make-ran (car r) (cadr r) (nth 2 r))))
+
+;; Require an exit code and texts that occur in this order in stdout or stderr.
+(def- cb-expect ((label str) (r Ran) (rc i64) (texts (list str))) -> bool
+  (let ((all (cat (ran-out r) (ran-err r))))
+    (cb-assert (fx= (ran-rc r) rc) label (cat "rc=" (str (ran-rc r)) "\n" all))
+    (cb-in-order label all texts 0)))
+
+;; Check that the texts occur in order.
+(def- cb-in-order ((label str) (doc str) (texts (list str)) (pos i64)) -> bool
+  (if (null texts)
+    t
+    (let ((p (string-find doc (car texts) pos)))
+      (cb-assert (fx>= p 0) label (cat "missing or misplaced: " (car texts) "\nin: " doc))
+      (cb-in-order label doc (cdr texts) (fx+ p (len (car texts)))))))
+
+;; Run a command that must succeed and return its stdout.
+(def- cb-ok ((label str) (argv (list str))) -> str !exec
+  (let ((r (cb-exec argv)))
+    (cb-expect label r 0 nil)
+    (ran-out r)))
+
+;; ---- Scratch checkout ----
+
+;; Stub for every tool, benchmark program and server, chosen by its file name. Samples take 1000, 90 and 95 ns in turn,
+;; so a median by text order is wrong. Go programs leave a child that holds stdout; servers have a child, and the
+;; server named by STUBBORN and its children ignore SIGTERM. One child of each server has an empty environment, and that of
+;; the server named by LONER ignores SIGTERM alone. The step named by STALL_AT creates the file STALL and hangs; at the
+;; step grace, a server that gets SIGTERM writes its pid to STALL and exits. With HELD set, the first server and the first
+;; load generator each leave a child that holds memory and has written its peak KiB to HELD.server or HELD.loadgen. With
+;; ORPHAN set, date suspends the watchdog for 2 seconds, so only the runner itself can notice, kills the parent of the
+;; runner and waits until it is dead. Erlang must run without crash dumps.
+(def- cb-stub () -> str
+  (cat "#!/bin/sh\n"
+       "me=${0##*/}\n"
+       "to_out() { while [ \"$1\" != \"$flag\" ]; do shift; done; cp \"$STUBS/prog\" \"$2\"; }\n"
+       "stall() { [ \"$STALL_AT\" != \"$1\" ] || { : >\"$STALL\"; sleep 300; }; }\n"
+       "hold() {\n"
+       "  [ -n \"$HELD\" ] && [ ! -e \"$HELD.$1\" ] || return 0\n"
+       "  /bin/sh -c 'x=$(head -c $1 /dev/zero | tr \"\\0\" x); while read -r k v u; do [ $k != VmHWM: ] || echo $v; done </proc/$$/status >\"$0.new\"\n"
+       "    mv \"$0.new\" \"$0\"; while :; do sleep 1; done' \"$HELD.$1\" $2 &\n"
+       "  while [ ! -e \"$HELD.$1\" ]; do sleep 0.02; done\n"
+       "}\n"
+       "case $me in\n"
+       "  date) [ -z \"$ORPHAN\" ] || {\n"
+       "    for d in /proc/[0-9]*; do\n"
+       "      p=${d#/proc/}; read -r s <$d/stat || continue\n"
+       "      case ${s##*) } in ?\" $PPID \"*) [ $p = $$ ] || { kill -STOP $p; env -i /bin/sh -c 'sleep 2; kill -CONT $0' $p & };; esac\n"
+       "    done 2>/dev/null\n"
+       "    s=$(cat /proc/$PPID/stat); s=${s##*) }; set -- $s; kill -KILL $2\n"
+       "    while s=$(cat /proc/$2/stat 2>/dev/null); do case ${s##*) } in Z*) break;; esac; done; }; echo 2026-01-02T03:04:05Z; exit;;\n"
+       "  go) [ \"$1\" = version ] && { echo go version go1.99.0 linux/amd64; exit; }; flag=-o; to_out \"$@\"; exit;;\n"
+       "  gcc|rustc) [ \"$1\" = --version ] && { echo \"$me \\\"9\\\" \\\\ stub\"; echo second line; exit; }; flag=-o; to_out \"$@\"; exit;;\n"
+       "  alien) flag=--bin; to_out \"$@\"; echo compiler output; exit;;\n"
+       "  alien-run) echo docs refreshed; exit;;\n"
+       "  erlc) exit;;\n"
+       "  erl) [ \"$ERL_CRASH_DUMP_BYTES\" = 0 ] || exit 3\n"
+       "    case \"$*\" in *-eval*) stall erl; printf 26; exit;; esac; while [ \"$1\" != -extra ]; do shift; done; shift;;\n"
+       "  node) case $1 in -p) stall node; echo \"$0\"; exit;; --version) echo v24.0.0; exit;; --check) exit;; esac; shift;;\n"
+       "  bench_alien) shift;;\n"
+       "  http_loadgen) stall loadgen; hold loadgen 67108864; set -- http \"$2\" \"$3\";;\n"
+       "esac\n"
+       "if [ \"$1\" = http_server ]; then\n"
+       "  [ \"$me\" != \"$STUBBORN\" ] || trap '' TERM\n"
+       "  [ \"$STALL_AT\" != grace ] || trap 'echo $$ >\"$STALL.new\"; mv \"$STALL.new\" \"$STALL\"; exit' TERM\n"
+       "  hold server 8388608\n"
+       "  loop='while :; do sleep 1; done'; [ \"$me\" != \"$LONER\" ] || loop=\"trap '' TERM; $loop\"\n"
+       "  env -i /bin/sh -c \"$loop\" \"$STATE\" &\n"
+       "  echo READY 1234; sleep 300 & while :; do wait; sleep 1; done\n"
+       "fi\n"
+       "[ $me != bench_go ] || sleep 300 &\n"
+       "w=$1 n=$2 m=${3:-1} k=$STATE/$me.$1\n"
+       "i=$(cat \"$k\" 2>/dev/null || echo 0); echo $((i + 1)) >\"$k\"\n"
+       "case $w in\n"
+       "  pingpong) c=$n;; ring) c=$((n * m));; fanout) c=$((n * (n + 1) / 2));;\n"
+       "  churn) c=$((3 * n * (n - 1) / 2 + 7 * n));; http) c=$((n * m * 3057));;\n"
+       "esac\n"
+       "[ \"$BAD\" != $me.$w ] || c=$((c + 1))\n"
+       "set -- 1000 90 95; shift $((i % 3))\n"
+       "echo noise\n"
+       "echo \"RESULT workload=$w n=$n elapsed_ns=$1 elapsed_ms=0.$1 total_ms=1.$1 ns_per_hop=2.$1 us_per_actor=3.$1"
+       " req_per_sec=$1.0 p50_us=1.$1 p99_us=2.$1 max_us=3.$1 checksum=$c\"\n"))
+
+;; Build the scratch checkout and the stub directories below work. stubs has every tool; no-node lacks node.
+(def- cb-setup ((root str) (work str)) -> bool (!fs !exec)
+  (let ((script
+          (cat "set -eu; cd \"$1\"; suite=repo/bench/acr/conc_bench\n"
+               "mkdir -p $suite repo/build repo/tools/scripts stubs no-node tmp state\n"
+               "cp -p \"$0\"/bench/acr/conc_bench/* $suite/; echo tracked >$suite/results.json\n"
+               "chmod +x stubs.prog; mv stubs.prog stubs/prog\n"
+               "for t in go erlc erl gcc rustc; do cp stubs/prog stubs/$t; cp stubs/prog no-node/$t; done\n"
+               "cp stubs/prog stubs/node; cp stubs/prog stubs/date; cp stubs/prog repo/build/alien; cp stubs/prog repo/build/alien-run\n"
+               "cp stubs/prog repo/tools/scripts/update-bench-docs.aln\n"
+               "for t in sh env cat cp sleep rm mktemp date nproc git setsid timeout grep id dirname mkdir mv chmod; do\n"
+               "  p=$(command -v $t) && ln -s \"$p\" no-node/$t || :\n"
+               "done\n")))
+    (write-file (cat work "/stubs.prog") (cb-stub))
+    (cb-ok "setup" (list "/bin/sh" "-c" script root work))
+    t))
+
+;; Command with a clean environment for the stub run, plus extra settings.
+(def- cb-stubbed ((work str) (path str) (env (list str)) (argv (list str))) -> (list str)
+  (append (list "/usr/bin/env" "-i" (cat "HOME=" work) (cat "PATH=" path) (cat "TMPDIR=" work "/tmp")
+                (cat "STUBS=" work "/stubs") (cat "STATE=" work "/state"))
+          env argv))
+
+;; PATH with every stub tool in front of the system.
+(def- cb-full-path ((work str)) -> str
+  (cat work "/stubs:/usr/bin:/bin"))
+
+;; Command that starts the compiled runner from a subdirectory of the scratch checkout, without ALIEN_SCRIPT_PATH.
+(def- cb-binary ((work str)) -> (list str)
+  (list "/bin/sh" "-c" "cd \"$0/repo/bench\" && exec \"$0/runner\"" work))
+
+;; Command that runs the script of the scratch checkout through alien-run.
+(def- cb-script ((root str) (work str)) -> (list str)
+  (list (cat root "/build/alien-run") "--lib-dir" (cat root "/lib") (cat work "/repo/bench/acr/conc_bench/run_conc_bench.aln")))
+
+;; ---- Leaks ----
+
+;; Content of a file, or "" when it cannot be read.
+(def- cb-read ((path str)) -> str (!fs-ro !try)
+  (let ((r (xa-try (lambda () -> str (read-file path))))) (if (eq (at r 0) 'ok) (at r 1) "")))
+
+;; Command lines of the processes started by runs below work, found by their environment or, for the servers' children
+;; with an empty environment, by the STATE directory in their arguments.
+(def- cb-leaked ((names (list str)) (work str) (acc str)) -> str (!fs-ro !try)
+  (if (null names)
+    acc
+    (let* ((name (car names))
+           (digit (and (fx>= (byte name 0) 48) (fx<= (byte name 0) 57)))
+           (hit (and digit
+                     (or (cb-has (cb-read (cat "/proc/" name "/environ")) (cat "STATE=" work "/state"))
+                         (cb-has (cb-read (cat "/proc/" name "/cmdline")) (cat (bytes-byte 0) work "/state" (bytes-byte 0)))))))
+      (cb-leaked (cdr names) work (if hit (cat acc " " name ":" (cb-read (cat "/proc/" name "/cmdline"))) acc)))))
+
+;; Wait up to 10 seconds until no process and no private directory of a run is left. The watchdog leaves last.
+(def- cb-check-clean ((label str) (work str) (tries i64)) -> bool (!fs-ro !exec !try)
+  (let ((procs (cb-leaked (sys-readdir "/proc") work "")) (dirs (string-join (sys-readdir (cat work "/tmp")) " ")))
+    (if (and (equal procs "") (equal dirs ""))
+      t
+      (progn
+        (cb-assert (fx> tries 0) label (cat "left behind: processes" procs "; directories " dirs))
+        (cb-ok "sleep" (list "sleep" "0.1"))
+        (cb-check-clean label work (fx- tries 1))))))
+
+;; ---- Checks ----
+
+;; True when a directory listing holds a shell script.
+(def- cb-any-sh ((names (list str))) -> bool
+  (and (not (null names))
+       (let ((n (len (car names))))
+         (or (and (fx>= n 3) (equal (sub (car names) (fx- n 3) n) ".sh")) (cb-any-sh (cdr names))))))
+
+;; The core compiles without capabilities, the runner compiles under strict types, and the unit checks pass.
+(def- cb-check-compile ((root str) (work str)) -> bool !exec
+  (let ((suite (cat root "/bench/acr/conc_bench"))
+        (cc (list (cat root "/build/alien") "--lib-dir" (cat root "/lib") "--strict-types" "-O2" "--verify-ir")))
+    (cb-ok "compile core" (append cc (list "--caps" "none" "--file" (cat suite "/conc_bench_core.aln") "--bin" (cat work "/core"))))
+    (cb-ok "compile runner" (append cc (list "--file" (cat suite "/run_conc_bench.aln") "--bin" (cat work "/runner"))))
+    (cb-assert
+      (cb-has (cb-ok "core probe" (list (cat root "/build/alien-run") "--lib-dir" (cat root "/lib") "--lib-dir" suite
+                                        (cat root "/tests/fixtures/conc_bench_core_probe.aln"))) "CORE_OK")
+      "core probe" "no CORE_OK")))
+
+;; Bad settings and arguments exit 2 before any work; a missing tool, checkout or report directory exits 1.
+(def- cb-check-usage ((work str)) -> bool !exec
+  (let ((path (cb-full-path work)) (bin (cb-binary work)))
+    (cb-expect "help" (cb-exec (list (cat work "/runner") "--" "--help")) 0 (list "Usage: " "UPDATE_BENCH_DOCS"))
+    (cb-expect "bad flag" (cb-exec (list (cat work "/runner") "--" "--bogus")) 2 (list "usage: unknown argument --bogus"))
+    (cb-expect "bad runs" (cb-exec (cb-stubbed work path (list "RUNS=0") bin)) 2 (list "usage: RUNS must be"))
+    (cb-expect "bad workers" (cb-exec (cb-stubbed work path (list "WORKERS=,") bin)) 2 (list "usage: WORKERS must be"))
+    (cb-expect "too many requests" (cb-exec (cb-stubbed work path (list "HTTP_REQS=10001") bin)) 2
+      (list "usage: HTTP_REQS must be an integer from 1 to 10000"))
+    (cb-expect "launcher gone at start"
+      (cb-exec (cb-stubbed work path (list (cat "ALIEN_SCRIPT_PATH=" work "/repo/bench/acr/conc_bench/run_conc_bench.aln")) bin)) 1
+      (list "ERROR: the alien-run launcher of this script is gone"))
+    (cb-expect "bad docs flag" (cb-exec (cb-stubbed work path (list "UPDATE_BENCH_DOCS=yes") bin)) 2 (list "usage: UPDATE_BENCH_DOCS"))
+    (cb-expect "missing tool" (cb-exec (cb-stubbed work "/nonexistent" nil bin)) 1 (list "ERROR: required tool not found: go"))
+    (cb-expect "no checkout" (cb-exec (cb-stubbed work path nil (list "/bin/sh" "-c" "cd / && exec \"$0/runner\"" work))) 1
+      (list "run from an Alien checkout"))
+    (cb-expect "bad report path" (cb-exec (cb-stubbed work path (list (cat "OUT_JSON=" work "/none/x.json")) bin)) 1
+      (list "ERROR: no such directory for OUT_JSON"))))
+
+;; Report lines of a complete run with three samples per cell, in order.
+(def- cb-report-lines () -> (list str)
+  (list "\"workers\": 2," "\"runs_per_cell\": 3," "\"go\": \"go1.99.0\"," "\"erlang\": \"OTP-26\"," "\"node\": \"v24.0.0\","
+        "\"c\": \"gcc \\\"9\\\" \\\\ stub\"," "\"checksum_parity_verified\": true"
+        "    \"pingpong\": {\n      \"params\": {\"rounds\": 7, \"hops\": 14, \"expected_checksum\": 7},"
+        "\"go\": {\"ns_per_hop\": 2.95, \"elapsed_ms\": 0.95, \"elapsed_ns\": 95, \"vmhwm_kb\": "
+        "    \"ring\": {" "\"total_ms\": 1.95," "    \"fanout\": {"
+        "\"alien\": {\"n\": 10, \"os_thread_limit\": false," "\"checksum\": 55}"
+        "\"rust\": {\"n\": 4, \"os_thread_limit\": true," "\"checksum\": 10}\n"
+        "    \"churn\": {" "\"us_per_actor\": 3.95," "    \"http_ka\": {" "\"varied_request_id\": false, \"expected_checksum\": 18342},"
+        "\"c\": {\"req_per_sec\": 95.0, \"p50_us\": 1.95, \"p99_us\": 2.95, \"max_us\": 3.95, \"elapsed_ms\": 0.95, \"server_vmhwm_kb\": "
+        "    \"http_ka_varied\": {" "\"varied_request_id\": true," "\"checksum\": 18342}\n      }\n    }\n  }\n}\n"))
+
+;; Small sizes for stub runs.
+(def- cb-sizes ((runs str)) -> (list str)
+  (list (cat "RUNS=" runs) "WORKERS=2" "PP_ROUNDS=7" "RING_N=3" "RING_M=2" "FANOUT_GREEN_N=10" "FANOUT_OSTHREAD_N=4" "CHURN_N=5"
+        "HTTP_CLIENTS=3" "HTTP_REQS=2"))
+
+;; A complete run of the compiled binary writes the tracked results, refreshes the docs and stops every stub.
+(def- cb-check-full ((work str)) -> bool (!fs-ro !exec !try)
+  (let* ((r (cb-exec (cb-stubbed work (cb-full-path work) (cb-sizes "3") (cb-binary work))))
+         (json (read-file (cat work "/repo/bench/acr/conc_bench/results.json"))))
+    (cb-expect "full run" r 0
+      (list "all 6 languages" "compiler output\nCompiled successfully" "=== [1/6] Running pingpong (rounds=7, hops=14, median of 3) ==="
+            "  [node] RESULT workload=pingpong n=7 elapsed_ns=95 " "=== [6/6] Running http_ka_varied" "6-LANGUAGE"
+            "- `pingpong` (7 rounds / 14 hops), ns/hop (wall ms):\n  - Alien ACR: 2.95 (0.95 ms)\n  - Go (go1.99.0): "
+            "Saved structured JSON results to: " "docs refreshed"))
+    (cb-assert (not (cb-has (ran-out r) "| ---")) "full run" "printed a table")
+    (cb-in-order "report" json (cb-report-lines) 0)
+    (cb-check-clean "full run" work 100)))
+
+;; Without node, a run through alien-run says so and writes only results.partial.json. The C server needs SIGKILL here.
+(def- cb-check-partial ((root str) (work str)) -> bool (!fs !exec !try)
+  (let* ((suite (cat work "/repo/bench/acr/conc_bench"))
+         (_w (write-file (cat suite "/results.json") "tracked\n"))
+         (r (cb-exec (cb-stubbed work (cat work "/no-node") (cons "STUBBORN=bench_c" (cb-sizes "1"))
+                       (cb-script root work)))))
+    (cb-expect "run without node" r 0
+      (list "[SKIP] conc_bench Node.js arm: node not found" "Compiling 5 languages (Node.js skipped)" "5-LANGUAGE" "[SKIP] PARTIAL RUN"))
+    (cb-assert (equal (read-file (cat suite "/results.json")) "tracked\n") "run without node" "results.json changed")
+    (cb-assert (not (cb-has (read-file (cat suite "/results.partial.json")) "\"node\"")) "run without node" "node in the report")
+    (cb-check-clean "run without node" work 100)))
+
+;; A wrong checksum from a program or a server stops the run before any report is written.
+(def- cb-check-mismatch ((work str) (bad str) (cell str)) -> bool (!fs-ro !exec !try)
+  (let* ((out (cat work "/mismatch.json"))
+         (env (append (cb-sizes "1") (list (cat "BAD=" bad) (cat "OUT_JSON=" out)))))
+    (cb-expect cell (cb-exec (cb-stubbed work (cb-full-path work) env (cb-binary work))) 1
+      (list (cat "FAIL [" cell " run 1]: checksum mismatch")))
+    (cb-assert (null (sys-stat out)) cell "report written")
+    (cb-check-clean cell work 100)))
+
+;; With stdout in a file, OUT_JSON=/dev/stdout puts the report between the progress lines and the summary.
+(def- cb-check-stdout ((work str)) -> bool (!fs-ro !exec !try)
+  (let ((env (cons "OUT_JSON=/dev/stdout" (cb-sizes "1"))))
+    (cb-ok "report to stdout"
+      (cb-stubbed work (cb-full-path work) env (list "/bin/sh" "-c" "cd \"$0/repo/bench\" && exec \"$0/runner\" >\"$0/stdout.txt\"" work)))
+    (cb-in-order "report to stdout" (read-file (cat work "/stdout.txt"))
+      (list "=== Compiling / checking all 6 languages" "=== [6/6] Running http_ka_varied" "\n{\n  \"meta\": {\n" "\"runs_per_cell\": 1,"
+            "    \"pingpong\": {" "    \"http_ka_varied\": {" "\"checksum\": 18342}\n      }\n    }\n  }\n}\n" "6-LANGUAGE"
+            "Saved structured JSON results to: /dev/stdout\n") 0)
+    (cb-assert (not (cb-has (read-file (cat work "/stdout.txt")) "docs refreshed")) "report to stdout" "docs refreshed")
+    (cb-check-clean "report to stdout" work 100)))
+
+;; Number after the texts that occur in this order in doc.
+(def- cb-number-after ((label str) (doc str) (texts (list str)) (pos i64)) -> i64
+  (if (null texts)
+    (int (sub doc pos (string-find doc "," pos)))
+    (let ((p (string-find doc (car texts) pos)))
+      (cb-assert (fx>= p 0) label (cat "missing: " (car texts) "\nin: " doc))
+      (cb-number-after label doc (cdr texts) (fx+ p (len (car texts)))))))
+
+;; Number in a file that holds one line.
+(def- cb-line-number ((path str)) -> i64 !fs-ro
+  (let ((s (read-file path))) (int (sub s 0 (fx- (len s) 1)))))
+
+;; The memory of a server includes its child, but not the larger child that the load generator left running. Both children
+;; are gone after the run.
+(def- cb-check-memory ((work str)) -> bool (!fs-ro !exec !try)
+  (let* ((label "server memory")
+         (out (cat work "/held.json"))
+         (env (append (cb-sizes "1") (list (cat "HELD=" work "/held") (cat "OUT_JSON=" out)))))
+    (cb-ok label (cb-stubbed work (cb-full-path work) env (cb-binary work)))
+    (let ((kb (cb-number-after label (read-file out) (list "\"http_ka\": {" "\"alien\": {" "\"server_vmhwm_kb\": ") 0))
+          (server (cb-line-number (cat work "/held.server")))
+          (loadgen (cb-line-number (cat work "/held.loadgen"))))
+      (cb-assert (and (fx>= server 8192) (fx>= loadgen 65536)) label (cat "children hold " (str server) " and " (str loadgen) " KiB"))
+      (cb-assert (and (fx> kb server) (fx< kb loadgen)) label
+        (cat "reported " (str kb) " KiB, server child " (str server) ", load generator child " (str loadgen)))
+      (cb-check-clean label work 100))))
+
+;; Send a signal to the started command while a run hangs at a step, or at the step grace once the server that got SIGTERM
+;; is dead and only its child without a tag is left. The watchdog stops the run and removes the private directory, and no
+;; report appears.
+(def- cb-check-killed ((work str) (step str) (sig str) (rc str) (argv (list str))) -> bool (!fs-ro !exec !try)
+  (let ((label (cat "SIG" sig " at " step))
+        (script
+          (cat "cd \"$0/repo/bench\" || exit 9; sig=$1 rc=$2; shift 2; rm -f \"$STALL\"; \"$@\" >/dev/null 2>&1 & p=$!; i=0\n"
+               "while [ ! -e \"$STALL\" ]; do i=$((i + 1)); [ $i -lt 600 ] || { kill -KILL $p; exit 8; }; sleep 0.1; done\n"
+               "if read -r s <\"$STALL\"; then while read -r l </proc/$s/stat; do case ${l##*) } in Z*) break;; esac; done; fi 2>/dev/null\n"
+               "kill -$sig $p; wait $p; [ $? = $rc ]\n"))
+        (env (list "LONER=bench_alien" (cat "STALL_AT=" step) (cat "STALL=" work "/stalled") (cat "OUT_JSON=" work "/killed.json"))))
+    (cb-ok label (cb-stubbed work (cb-full-path work) (append (cb-sizes "1") env) (append (list "/bin/sh" "-c" script work sig rc) argv)))
+    (cb-check-clean label work 100)
+    (cb-assert (null (sys-stat (cat work "/killed.json"))) label "report written")))
+
+;; alien-run dies just before the report is written: the run ends without a report.
+(def- cb-check-orphaned ((root str) (work str)) -> bool (!fs-ro !exec !try)
+  (let ((env (append (cb-sizes "1") (list "ORPHAN=1" (cat "OUT_JSON=" work "/orphan.json")))))
+    (cb-ok "orphaned run"
+      (cb-stubbed work (cb-full-path work) env (append (list "/bin/sh" "-c" "\"$@\" >/dev/null 2>&1; [ $? = 137 ]" "sh") (cb-script root work))))
+    (cb-check-clean "orphaned run" work 100)
+    (cb-assert (null (sys-stat (cat work "/orphan.json"))) "orphaned run" "report written")))
+
+;; SIGTERM at 50 moments of the start, up to 200 ms after the fork, leaves no private directory, not even an empty one.
+(def- cb-check-early ((work str)) -> bool (!fs-ro !exec !try)
+  (let ((script
+          (cat "cd \"$0/repo/bench\" || exit 9; i=0\n"
+               "while [ $i -lt 200 ]; do\n"
+               "  \"$0/runner\" >/dev/null 2>&1 & p=$!; sleep 0.$(printf %03d $i); kill -TERM $p; wait $p; [ $? = 143 ] || exit 8; i=$((i + 4))\n"
+               "done\n")))
+    (cb-ok "early SIGTERM"
+      (cb-stubbed work (cb-full-path work) (list "STALL_AT=node" (cat "STALL=" work "/stalled")) (list "/bin/sh" "-c" script work)))
+    (cb-check-clean "early SIGTERM" work 100)))
+
+;; --watchdog accepts only the pid and start time of its own parent, and acts only on a directory with that owner text.
+;; Every other call exits 2 and leaves the named directory, its owner file and the named process alone.
+(def- cb-check-watchdog ((work str)) -> bool (!fs-ro !exec !try)
+  (let ((script
+          (cat "cd \"$0\" || exit 9; mkdir victim; echo mine >victim/owner; mkfifo pipe; sleep 300 & v=$!\n"
+               "start() { s=$(cat /proc/$1/stat); s=${s##*) }; set -- $s; echo ${20}; }\n"
+               "bad() {\n"
+               "  \"$0/runner\" -- --watchdog \"$@\" >dog.out 2>&1; [ $? = 2 ] || { echo \"not rejected: $*\"; exit 1; }\n"
+               "  [ -z \"$(ls -A tmp)\" ] && [ \"$(cat victim/owner)\" = mine ] && kill -0 $v || { echo \"damage: $*\"; exit 1; }\n"
+               "}\n"
+               "vs=$(start $v) me=$(start $$) d=$0/victim\n"
+               "bad; bad $d; bad $d bogus 0; bad $d 1 1; bad $d $v $vs; bad $d $$ $me; bad $d 999999999 1; bad $d $v $vs $$ $me\n"
+               "bad $v $vs; bad $v $vs $$ $me; bad $$; bad $$ 1; bad $$ bogus; bad $$ ''; bad $$ -$me; bad $$ $me.5; bad 0$$ $me; bad +$$ $me\n"
+               "bad 0 0; bad -1 $me; bad 99999999999999999999 1; bad $$ $me 1; bad $$ $me bogus 1; bad $$ $me 1 0; bad $$ $me 1 1 1\n"
+               ;; Another owner text in the new directory: no signal and no removal.
+               "\"$0/runner\" -- --watchdog $$ $me 999999999 1 >pipe 2>/dev/null & p=$!; read -r w <pipe\n"
+               "echo other >$w/owner; wait $p && { echo accepted another owner; exit 1; }\n"
+               "[ \"$(cat $w/owner)\" = other ] || { echo removed another owner; exit 1; }\n"
+               "rm -r $w; kill $v\n")))
+    (cb-ok "watchdog arguments" (cb-stubbed work (cb-full-path work) nil (list "/bin/sh" "-c" script work)))
+    (cb-check-clean "watchdog arguments" work 100)))
+
+;; Stub runs need the GNU time program at the path that the runner uses.
+(def- cb-check-runs ((root str) (work str)) -> bool (!io !fs !exec !try)
+  (if (null (sys-stat "/usr/bin/time"))
+    (progn (print-err "[SKIP] conc_bench_runner_test stub runs: /usr/bin/time not found") t)
+    (progn
+      (cb-setup root work)
+      (cb-check-usage work)
+      (cb-check-full work)
+      (cb-check-partial root work)
+      (cb-check-mismatch work "bench_rust.ring" "rust/ring")
+      (cb-check-mismatch work "http_loadgen.http" "alien/http_ka")
+      (cb-check-stdout work)
+      (cb-check-memory work)
+      (cb-check-watchdog work)
+      (cb-check-early work)
+      (cb-check-killed work "loadgen" "KILL" "137" (list (cat work "/runner")))
+      (cb-check-killed work "erl" "TERM" "143" (list (cat work "/runner")))
+      (cb-check-killed work "node" "KILL" "137" (cb-script root work))
+      (cb-check-killed work "grace" "KILL" "137" (list (cat work "/runner")))
+      (cb-check-killed work "grace" "KILL" "137" (cb-script root work))
+      (cb-check-orphaned root work))))
+
+;; Run every check from the repository root in a private directory, then print the expected line.
+(def xa-cli-main () -> i64 (!io !fs !exec !try)
+  (let* ((root (sys-getcwd))
+         (tmp (cb-ok "mktemp" (list "mktemp" "-d" "-t" "conc_bench_runner.XXXXXXXX")))
+         (work (sub tmp 0 (fx- (len tmp) 1)))
+         (r (xa-try
+              (lambda () -> bool
+                (cb-assert (not (cb-any-sh (sys-readdir (cat root "/bench/acr/conc_bench")))) "no shell" "the suite has a .sh file")
+                (cb-check-compile root work)
+                (cb-check-runs root work))))
+         (_rm (cb-exec (list "rm" "-rf" "--" work))))
+    (if (not (eq (at r 0) 'ok)) (error (str (at r 1))))
+    (print "\"CONC_BENCH_RUNNER_OK\"")
+    0))
