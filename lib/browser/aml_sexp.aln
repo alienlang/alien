@@ -9,7 +9,6 @@
   (import common_util :as _cu)
   (import unicode_utf8 :as uc)
   (import browser.limits :as lim)
-  (import internal_util :as _iu)
 
   ;; Zero-interning S-expression node ADT: atoms/keywords/colors/units are plain strings (never symbols).
   (data SxVal
@@ -68,10 +67,10 @@
               (parse-u-escape s (fx+ i 1) n (fx+ (fx* acc 16) hv) (fx+ cnt 1))))))))
 
   ;; Scan a double-quoted UTF-8 string literal with bounded max length, returning `(values text next-pos)` or `(values error -1)`.
-  (def- read-str-loop ((s str) (i i64) (n i64) (sb !strbuf) (out-len i64) (max-len i64)) -> (values str i64)
+  (def- read-str-loop ((s str) (i i64) (n i64) (sb !strbuf) (max-len i64)) -> (values str i64)
     (cond
       ((fx>= i n) (values "ERR_SYNTAX: unterminated string literal" -1))
-      ((fx> out-len max-len) (values "ERR_LIMIT: string literal exceeds limit" -1))
+      ((fx> (strbuf-len sb) max-len) (values "ERR_LIMIT: string literal exceeds limit" -1))
       (t
        (let ((b (byte s i)))
          (cond
@@ -81,20 +80,18 @@
               (values "ERR_SYNTAX: dangling escape in string" -1)
               (let ((e (byte s (fx+ i 1))))
                 (cond
-                  ((fx= e 34) (read-str-loop s (fx+ i 2) n (strbuf-push-byte! sb 34) (fx+ out-len 1) max-len))
-                  ((fx= e 92) (read-str-loop s (fx+ i 2) n (strbuf-push-byte! sb 92) (fx+ out-len 1) max-len))
-                  ((fx= e 110) (read-str-loop s (fx+ i 2) n (strbuf-push-byte! sb 10) (fx+ out-len 1) max-len))
-                  ((fx= e 114) (read-str-loop s (fx+ i 2) n (strbuf-push-byte! sb 13) (fx+ out-len 1) max-len))
-                  ((fx= e 116) (read-str-loop s (fx+ i 2) n (strbuf-push-byte! sb 9) (fx+ out-len 1) max-len))
+                  ((fx= e 34) (read-str-loop s (fx+ i 2) n (strbuf-push-byte! sb 34) max-len))
+                  ((fx= e 92) (read-str-loop s (fx+ i 2) n (strbuf-push-byte! sb 92) max-len))
+                  ((fx= e 110) (read-str-loop s (fx+ i 2) n (strbuf-push-byte! sb 10) max-len))
+                  ((fx= e 114) (read-str-loop s (fx+ i 2) n (strbuf-push-byte! sb 13) max-len))
+                  ((fx= e 116) (read-str-loop s (fx+ i 2) n (strbuf-push-byte! sb 9) max-len))
                   ((and (fx= e 117) (fx< (fx+ i 2) n) (fx= (byte s (fx+ i 2)) 123))
                    (match (parse-u-escape s (fx+ i 3) n 0 0)
                      ((res/Err err) (values err -1))
                      ((res/Ok pr)
-                      (let* ((cp (car pr))
-                             (cw (cond ((fx< cp 128) 1) ((fx< cp 2048) 2) ((fx< cp 65536) 3) (t 4))))
-                        (read-str-loop s (cdr pr) n (_iu/push-utf8! sb cp) (fx+ out-len cw) max-len)))))
+                      (read-str-loop s (cdr pr) n (uc/push-cp sb (car pr)) max-len))))
                   (t (values "ERR_SYNTAX: unsupported string escape" -1))))))
-           (t (read-str-loop s (fx+ i 1) n (strbuf-push-byte! sb b) (fx+ out-len 1) max-len)))))))
+           (t (read-str-loop s (fx+ i 1) n (strbuf-push-byte! sb b) max-len)))))))
 
   ;; Fast zero-strbuf string literal reader: O(n) worst-case even with a trailing backslash in a comment!
   (def- read-str-fast ((s str) (i i64) (n i64) (max-len i64) (no-bs? bool)) -> (values str i64)
@@ -103,7 +100,7 @@
         ((fx< q 0) (values "ERR_SYNTAX: unterminated string literal" -1))
         ((fx> (fx- end i) max-len) (values "ERR_LIMIT: string literal exceeds limit" -1))
         ((fx< bs 0) (values (sub s i q) (fx+ q 1)))
-        (t (read-str-loop s bs n (strbuf-push-str! (strbuf-new (fx+ (fx- bs i) 32)) (sub s i bs)) (fx- bs i) max-len)))))
+        (t (read-str-loop s bs n (strbuf-push-str! (strbuf-new (fx+ (fx- bs i) 32)) (sub s i bs)) max-len)))))
 
   ;; Scan end index of an unquoted atom.
   (def- scan-atom-end ((s str) (i i64) (n i64)) -> i64

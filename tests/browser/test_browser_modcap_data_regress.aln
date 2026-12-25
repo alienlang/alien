@@ -13,7 +13,7 @@
 (import browser.aml_style :as st)
 (import browser.decode :as dec)
 (import browser.paint :as pt)
-(import browser_test_helpers :only (when-ok when-err ok-or pack-bytes))
+(import browser_test_helpers :only (when-ok when-err ok-or pack-bytes rep-str))
 
 ;; Record a passing check or print the failing check name and poison the running tally.
 (def check ((ok bool) (name str) (passed i64)) -> i64 !io
@@ -30,6 +30,10 @@
 ;; True when res is an Err whose message contains sub-s.
 (def (err-with? a) ((r (res/Result a str)) (sub-s str)) -> bool
   (when-err (e r) (fx>= (string-find e sub-s 0) 0)))
+
+;; String payload of an Ok(SxStr) parse result, or "<err>" for an error.
+(def when-ok-str ((r (res/Result sx/SxVal str))) -> str
+  (match r ((res/Ok v) (sx/sx-str-val v)) ((res/Err _) "<err>")))
 
 ;; --- Group 1 helpers: pure-Alien transitive module import scanner ---
 
@@ -195,7 +199,42 @@
                         (not (str-in? sec-imps "audio"))
                         (not (str-in? sec-imps "webp_lossless"))
                         (fx= (str-count-go sec-imps "browser.legacy_html" 0) 1))
-                   "modcap-security-imports-cleaned" p)))
+                   "modcap-security-imports-cleaned" p))
+         (p (check (not (or (has fuz-cl "internal_util") (has fuz-cl "archive_crc")
+                            (has fuz-cl "compress_xxh") (has fuz-cl "db_mobile.codec")
+                            (has fuz-cl "png") (has sec-cl "internal_util")
+                            (has sec-cl "archive_crc") (has sec-cl "compress_xxh")
+                            (has sec-cl "db_mobile.codec")))
+                   "modcap-excludes-single-helper-imports" p)))
+    p))
+
+;; Group 1b: AML `\u{...}` escapes encode 1..4-byte scalars at every UTF-8 width boundary and reject non-scalars.
+(def test-aml-unicode-escapes ((p0 i64)) -> i64 !io
+  (let* ((lims (lim/browser-default-limits))
+         (esc (lambda ((hex str)) -> str
+                (when-ok-str (sx/sx-parse (cat "\"\\u{" hex "}\"") lims))))
+         (p (check (and (equal (funcall esc "7F") (bytes-of (list 127)))
+                        (equal (funcall esc "80") (bytes-of (list 194 128)))
+                        (equal (funcall esc "7FF") (bytes-of (list 223 191)))
+                        (equal (funcall esc "800") (bytes-of (list 224 160 128)))
+                        (equal (funcall esc "FFFF") (bytes-of (list 239 191 191)))
+                        (equal (funcall esc "10000") (bytes-of (list 240 144 128 128)))
+                        (equal (funcall esc "10FFFF") (bytes-of (list 244 143 191 191))))
+                   "aml-sexp-unicode-escape-utf8-widths" p0))
+         (p (check (and (err-with? (sx/sx-parse "\"\\u{D800}\"" lims) "ERR_SYNTAX:")
+                        (err-with? (sx/sx-parse "\"\\u{110000}\"" lims) "ERR_SYNTAX:"))
+                   "aml-sexp-unicode-escape-rejects-non-scalars" p))
+         (lim1k (lim/make-browserlimits 8192 16384 50 5 64 50000 2048 8 32768 1024
+                  3686400 8388608 4194304 33554432 524288 4194304 64
+                  4096 8388608 100000 8 500000 1000000 20000000
+                  16384 8388608 10000 32 256 200000 4 4 67108864))
+         (w4x256 (rep-str "\\u{10000}" 256 (strbuf-new 2304)))
+         (w2x512 (rep-str "\\u{80}" 512 (strbuf-new 3072)))
+         (p (check (and (res/ok-p (sx/sx-parse (cat "\"" w4x256 "\"") lim1k))
+                        (res/ok-p (sx/sx-parse (cat "\"" w2x512 "\"") lim1k))
+                        (err-with? (sx/sx-parse (cat "\"" w4x256 "\\n\"") lim1k) "ERR_LIMIT:")
+                        (err-with? (sx/sx-parse (cat "\"" w2x512 "z\"") lim1k) "ERR_LIMIT:"))
+                   "aml-sexp-unicode-escape-byte-limit" p)))
     p))
 
 ;; True when decode-image-bytes returns a 1x1 red RGBA bitmap (255, 0, 0, 255).
@@ -550,7 +589,7 @@
 ;; Run all regression groups and exit 0 on full pass.
 (def main () -> i64 (!io !fs-ro)
   (let* ((p1 (test-module-cap-and-imports 0))
-         (p2 (test-decode-codecs p1))
+         (p2 (test-decode-codecs (test-aml-unicode-escapes p1)))
          (p3 (test-aml-ast-kinds p2))
          (p4 (test-aml-style-units p3))
          (p5 (test-aml-style-px-slots p4))

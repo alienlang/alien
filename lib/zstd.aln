@@ -17,13 +17,12 @@
   (import result :as res)
   (import compress_bytes :as b)
   (import compress_output :as out)
-  (import compress_xxh :as xx)
   (import zstd_fse :as f)
   (import zstd_huff :as h)
   (import zstd_seq :as seq)
 
   ;; Returns the unsigned seed-zero XXH64 hash as an exact integer.
-  (def xxh64 ((s str)) -> int (xx/xxh64 s))
+  (def xxh64 ((s str)) -> int (bytes-xxh64 s 0 (len s) 0))
 
   ;; Out-of-band dictionary content (starting at content-start, zero-sub for >16 MiB formatted dicts),
   ;; 64B-padded u8-vec for inline SIMD cross-dict copies, and starting entropy.
@@ -159,7 +158,7 @@
            (out/BInvalid "zstd: content size mismatch"))
           ((not (header-checksum hd)) (out/BDecoded data p))
           ((fx> (fx+ p 4) send) (out/BInvalid "zstd: truncated content checksum"))
-          ((not (fx= (xx/xxh64-low data) (bytes-u32-at s p))) (out/BInvalid "zstd: content checksum mismatch"))
+          ((not (fx= (bytes-xxh64-low data 0 (len data) 0) (bytes-u32-at s p))) (out/BInvalid "zstd: content checksum mismatch"))
           (t (out/BDecoded data (fx+ p 4)))))
 
   ;; Decodes one direct (non-empty-budget) frame within s[..send) without linking the legacy `Cursor`/`Step` block streamer.

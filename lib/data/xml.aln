@@ -8,7 +8,6 @@
     xml-kind xml-name xml-content xml-text xml-attr xml-attrs xml-children xml-find-all xml-find-path xml-equal?)
   (import result :as res)
   (import json_scan :as utf8)
-  (import internal_util :as _iu)
 
   ;; Generates a 256-byte RO-data lookup table for XML ASCII name classification:
   ;; 0 = NameChar (- . 0-9), 1 = NCNameStart (A-Z a-z _), 2 = ':' (58), 3 = invalid ASCII, 4 = non-ASCII (>=128).

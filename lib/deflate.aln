@@ -26,7 +26,6 @@
           deflate-compress-chunk)
 
   (import result :as res)
-  (import archive_crc :as acrc)
   (import deflate_enc :as enc)
   (import deflate_inf :as inf)
 
@@ -42,10 +41,10 @@
   (def adler32-update ((adler i64) (s str)) -> i64
     (let* ((a0 (fxand adler 4294967295))
            (s0 (fxor (fxshl (fxmod (fxshr a0 16) 65521) 16) (fxmod (fxand a0 65535) 65521))))
-      (if (fx= (len s) 0) s0 (acrc/adler32-slice s0 s 0 (len s)))))
+      (if (fx= (len s) 0) s0 (inf/adler32-slice s0 s 0 (len s)))))
 
   ;; Adler-32 (RFC 1950) of s, in [0, 2^32).
-  (def adler32 ((s str)) -> i64 (if (fx= (len s) 0) 1 (acrc/adler32-slice 1 s 0 (len s))))
+  (def adler32 ((s str)) -> i64 (if (fx= (len s) 0) 1 (inf/adler32-slice 1 s 0 (len s))))
 
   ;; --- Shared tables, error codes, and small helpers ---
 
@@ -1589,7 +1588,7 @@
             (let ((e (into-end-pos o1)))
               (cond
                 ((fx> e (fx- n 4)) (put-err! o1 22))
-                ((not (fx= (be32 src e) (acrc/adler32-u8 o1 olen))) (put-err! o1 23))
+                ((not (fx= (be32 src e) (inf/adler32-u8 o1 olen))) (put-err! o1 23))
                 ((fx< (fx+ e 4) n) (put-err! o1 24))
                 (t o1))))))))
 
