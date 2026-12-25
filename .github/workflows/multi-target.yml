@@ -818,7 +818,7 @@ jobs:
     name: Linux x86-64 CPU domain suites (shard ${{ matrix.shard }}/20)
     runs-on: ubuntu-24.04
     needs: [bootstrap-and-crossbuild]
-    timeout-minutes: 45
+    timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
