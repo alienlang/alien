@@ -1,0 +1,470 @@
+;;; examples/alienpic/playground/pg_html.aln -- Pure (--caps none) generator for the AlienPic Full-Stack
+;;; Playground `index.html` (strict offline CSP with Trusted Types, one external module script, no inline
+;;; script or style). build_playground.aln writes the returned bytes into the static bundle.
+;;;
+;;; The page is a small node tree rendered with two-space indentation. Text and attribute values are plain
+;;; strings; the renderer escapes them, so markup only comes from node constructors.
+
+(module pg_html
+  (export pg-index-html)
+  (import str :as s)
+
+  ;; Page node. Attrs are flat name/value pairs; a nil value renders a bare boolean attribute.
+  ;; Box indents its children, Flat keeps them in the parent column, Line keeps them on one line.
+  (data Node (Box (tag str) (attrs (list (? str))) (kids (list Node)))
+    (Flat (tag str) (attrs (list (? str))) (kids (list Node)))
+    (Line (tag str) (attrs (list (? str))) (kids (list Node)))
+    (Void (tag str) (attrs (list (? str))))
+    (Text (s str))
+    (Gap))
+
+  ;; Escape the bytes that would otherwise open markup in element text.
+  (def- escape-text ((v str)) -> str
+    (s/replace-all (s/replace-all (s/replace-all v "&" "&amp;") "<" "&lt;") ">" "&gt;"))
+
+  ;; Push one attribute into sb, single-quoting values that themselves contain double quotes.
+  (def- push-attr ((sb !strbuf) (name str) (value (? str))) -> !strbuf
+    (if (null value)
+      (strbuf-push-str! (strbuf-push-str! sb " ") name)
+      (let ((safe (s/replace-all value "&" "&amp;")))
+        (if (s/contains safe "\"")
+          (strbuf-push-str!
+            (strbuf-push-str!
+              (strbuf-push-str! (strbuf-push-str! (strbuf-push-str! sb " ") name) "='")
+              (s/replace-all safe "'" "&#39;"))
+            "'")
+          (strbuf-push-str!
+            (strbuf-push-str!
+              (strbuf-push-str! (strbuf-push-str! (strbuf-push-str! sb " ") name) "=\"")
+              safe)
+            "\"")))))
+
+  ;; Push the name/value pairs of an element into sb in O(N).
+  (def- push-attrs ((sb !strbuf) (attrs (list (? str)))) -> !strbuf
+    (if (null attrs)
+      sb
+      (push-attrs (push-attr sb (str (car attrs)) (cadr attrs)) (cddr attrs))))
+
+  ;; Push the start tag of an element into sb.
+  (def- push-start-tag ((sb !strbuf) (tag str) (attrs (list (? str)))) -> !strbuf
+    (strbuf-push-str! (push-attrs (strbuf-push-str! (strbuf-push-str! sb "<") tag) attrs) ">"))
+
+  ;; Push an end tag into sb.
+  (def- push-end-tag ((sb !strbuf) (tag str)) -> !strbuf
+    (strbuf-push-str! (strbuf-push-str! (strbuf-push-str! sb "</") tag) ">"))
+
+  ;; Push a node into sb with no line breaks or indentation.
+  (def- push-inline ((sb !strbuf) (n Node)) -> !strbuf
+    (match n
+      ((Box tag attrs kids) (push-end-tag (push-inline-all (push-start-tag sb tag attrs) kids) tag))
+      ((Flat tag attrs kids) (push-end-tag (push-inline-all (push-start-tag sb tag attrs) kids) tag))
+      ((Line tag attrs kids) (push-end-tag (push-inline-all (push-start-tag sb tag attrs) kids) tag))
+      ((Void tag attrs) (push-start-tag sb tag attrs))
+      ((Text v) (strbuf-push-str! sb (escape-text v)))
+      ((Gap) sb)))
+
+  ;; Push sibling inline nodes into sb in O(N).
+  (def- push-inline-all ((sb !strbuf) (ns (list Node))) -> !strbuf
+    (if (null ns) sb (push-inline-all (push-inline sb (car ns)) (cdr ns))))
+
+  ;; Push a node into sb as newline-terminated lines starting at indentation pad.
+  (def- push-block ((sb !strbuf) (n Node) (pad str)) -> !strbuf
+    (match n
+      ((Box tag attrs kids)
+       (strbuf-push-str!
+         (push-end-tag
+           (strbuf-push-str!
+             (push-blocks
+               (strbuf-push-str! (push-start-tag (strbuf-push-str! sb pad) tag attrs) "\n")
+               kids (cat pad "  "))
+             pad)
+           tag)
+         "\n"))
+      ((Flat tag attrs kids)
+       (strbuf-push-str!
+         (push-end-tag
+           (strbuf-push-str!
+             (push-blocks
+               (strbuf-push-str! (push-start-tag (strbuf-push-str! sb pad) tag attrs) "\n")
+               kids pad)
+             pad)
+           tag)
+         "\n"))
+      ((Line tag attrs kids) (strbuf-push-str! (push-inline (strbuf-push-str! sb pad) n) "\n"))
+      ((Void tag attrs) (strbuf-push-str! (push-inline (strbuf-push-str! sb pad) n) "\n"))
+      ((Text v) (strbuf-push-str! (push-inline (strbuf-push-str! sb pad) n) "\n"))
+      ((Gap) (strbuf-push-str! sb "\n"))))
+
+  ;; Push sibling block nodes into sb in O(N).
+  (def- push-blocks ((sb !strbuf) (ns (list Node)) (pad str)) -> !strbuf
+    (if (null ns) sb (push-blocks (push-block sb (car ns) pad) (cdr ns) pad)))
+
+  ;; Build a one-line element that holds only text.
+  (def- txt ((tag str) (attrs (list (? str))) (body str)) -> Node
+    (Line tag attrs (list (Text body))))
+
+  ;; Build an empty element on one line.
+  (def- slot ((tag str) (attrs (list (? str)))) -> Node
+    (Line tag attrs nil))
+
+  ;; Build a button with the given classes; extra attributes follow the class.
+  (def- btn ((id str) (classes str) (extra (list (? str))) (label str)) -> Node
+    (txt "button" (cons "type" (cons "button" (cons "id" (cons id (cons "class" (cons classes extra)))))) label))
+
+  ;; Build the dark and light theme variants of a square brand icon.
+  (def- icons ((name str) (px str)) -> (list Node)
+    (let ((base (cat "./assets/brand/alien-" name "-icon")))
+      (list (Void "img" (list "class" "pg-pillar-icon pg-img-dark" "src" (cat base "-dark.svg")
+                              "alt" "" "width" px "height" px))
+            (Void "img" (list "class" "pg-pillar-icon pg-img-light" "src" (cat base ".svg")
+                              "alt" "" "width" px "height" px)))))
+
+  ;; Build one stack tab of the workbench.
+  (def- stack-tab ((stack str) (icon str) (label str) (classes str) (selected str)) -> Node
+    (Box "button" (list "type" "button" "class" classes "data-stack" stack "role" "tab" "aria-selected" selected)
+      (append (icons icon "15") (list (txt "span" nil label)))))
+
+  ;; Build a labelled select control.
+  (def- picker ((id str) (label str) (classes str)) -> Node
+    (Box "label" (list "class" "pg-select-wrap" "for" id)
+      (list (txt "span" nil label)
+            (slot "select" (list "id" id "class" classes)))))
+
+  ;; Build a hidden-by-default inspector panel.
+  (def- panel ((id str) (kids (list Node))) -> Node
+    (Box "div" (list "class" "pg-insp-panel pg-hidden" "id" id) kids))
+
+  ;; Name a meta tag whose content points at a bundle file.
+  (def- meta ((name str) (content str)) -> Node
+    (Void "meta" (list "name" name "content" content)))
+
+  ;; The Content-Security-Policy of the zero-server bundle.
+  (def- csp () -> str
+    (cat "default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; worker-src 'self'; connect-src 'self'; "
+         "img-src 'self' data: blob:; style-src 'self'; frame-src 'self'; base-uri 'none'; form-action 'none'; "
+         "trusted-types alien-pg-worker alien-pg-ssr; require-trusted-types-for 'script'"))
+
+  ;; UTF-8 bytes of a two-byte or three-byte sequence (string literals have no byte escapes).
+  (def- utf8 ((bs (list i64))) -> str
+    (utf8-into bs (strbuf-new 4)))
+
+  ;; Push each byte of bs into sb and return the string.
+  (def- utf8-into ((bs (list i64)) (sb !strbuf)) -> str
+    (if (null bs) (strbuf-to-str sb) (utf8-into (cdr bs) (strbuf-push-byte! sb (car bs)))))
+
+  ;; U+00B7 middle dot with its surrounding spaces.
+  (def- dot () -> str (cat " " (utf8 (list 194 183)) " "))
+
+  ;; U+2014 dash used by two page strings, with its surrounding spaces.
+  (def- dash () -> str (cat " " (utf8 (list 226 128 148)) " "))
+
+  ;; Document head: CSP, bundle asset metadata, stylesheet and the one module script.
+  (def- page-head () -> Node
+    (Flat "head" nil
+      (list
+        (Void "meta" (list "http-equiv" "Content-Security-Policy" "content" (csp)))
+        (Void "meta" (list "charset" "utf-8"))
+        (meta "viewport" "width=device-width, initial-scale=1, viewport-fit=cover")
+        (meta "theme-color" "#0F172A")
+        (Void "link" (list "rel" "icon" "type" "image/svg+xml" "href" "./assets/brand/alien-os-icon-dark.svg"))
+        (meta "ap-vm-wasm" "./alien_touch_vm_dev.wasm")
+        (meta "ap-compiler-wasm" "./alien_touch_compiler.wasm")
+        (meta "ap-backend-wasm" "./alienpic_backend.wasm")
+        (meta "ap-warehouse-wasm" "./alienpic_warehouse.wasm")
+        (meta "ap-ml-wasm" "./alienpic_ml.wasm")
+        (meta "ap-llm-wasm" "./alienpic_llm.wasm")
+        (meta "ap-os-wasm" "./alien_os.wasm")
+        (meta "ap-initial-ambc" "./alienpic_live.ambc")
+        (meta "ap-ui-src" "./alienpic_live.aln")
+        (meta "ap-backend-src" "./backend_default.aln")
+        (meta "ap-model-src" "./model_default.aln")
+        (meta "ap-packs-base" "./packs/")
+        (meta "ap-assets" "./assets/")
+        (txt "title" nil (cat "AlienPic Full-Stack Playground" (dash) "Zero-Server Alien Wasm"))
+        (Void "link" (list "rel" "stylesheet" "href" "./playground.css"))
+        (slot "script" (list "type" "module" "src" "./playground_app.mjs")))))
+
+  ;; Banner shown when the page runs inside an iframe.
+  (def- framed-banner () -> Node
+    (Box "div" (list "id" "pg-framed-banner" "class" "pg-framed-banner pg-hidden" "role" "status")
+      (list
+        (txt "span" nil
+          "Framed Read-Only Preview: edits, DB mutations, local imports, and optional downloads are disabled inside an iframe.")
+        (txt "a" (list "id" "pg-open-new-tab" "class" "pg-btn pg-btn-sm pg-btn-primary" "href" "./index.html"
+                       "target" "_blank" "rel" "noopener noreferrer")
+          "Open Full Playground"))))
+
+  ;; Top bar: brand lockup, AlienOS status strip and global controls.
+  (def- topbar () -> Node
+    (Box "header" (list "class" "pg-topbar")
+      (list
+        (Box "div" (list "class" "pg-brand")
+          (list
+            (Void "img" (list "class" "pg-lockup pg-img-dark" "src" "./assets/brand/alien-lockup-dark.svg"
+                              "alt" "Alien" "height" "24"))
+            (Void "img" (list "class" "pg-lockup pg-img-light" "src" "./assets/brand/alien-lockup-light.svg"
+                              "alt" "Alien" "height" "24"))
+            (txt "span" (list "class" "pg-brand-sep" "aria-hidden" "true") "/")
+            (txt "span" (list "class" "pg-title") "AlienPic Full-Stack Playground")
+            (txt "span" (list "class" "pg-badge" "id" "pg-badge-stack")
+              (cat "AlienOS" (dot) "Touch" (dot) "Web" (dot) "DB (AQL)" (dot) "DW (AQL)" (dot) "ML"))))
+        (Box "div" (list "class" "pg-os-strip" "aria-label" "AlienOS Microkernel Status")
+          (append (icons "os" "15")
+            (list
+              (txt "span" (list "class" "pg-os-tick" "id" "pg-os-tick-badge") "AlienOS booting...")
+              (slot "div" (list "class" "pg-os-health" "id" "pg-os-health-strip"))
+              (slot "div" (list "class" "pg-ws-toggle" "id" "pg-ws-toggle" "role" "group"
+                                "aria-label" "Workspace layout")))))
+        (global-controls))))
+
+  ;; Preset, live reload, run, skin, theme, share and reset controls.
+  (def- global-controls () -> Node
+    (Box "div" (list "class" "pg-controls")
+      (list
+        (picker "pg-preset" "Preset:" "pg-select")
+        (Box "label" (list "class" "pg-toggle")
+          (list (Void "input" (list "type" "checkbox" "id" "pg-auto-reload" "checked" nil))
+                (txt "span" nil "Live Reload")))
+        (btn "pg-run-btn" "pg-btn pg-btn-primary" nil "Run (Ctrl+Enter)")
+        (slot "div" (list "class" "pg-os-toggle" "id" "pg-os-toggle" "role" "group" "aria-label" "Device skin"))
+        (btn "pg-theme-btn" "pg-btn" (list "title" "Switch Alien Cosmic Dark / Crisp Light theme") "Light Mode")
+        (btn "pg-share-btn" "pg-btn" (list "title" "Copy zero-server shareable workspace permalink (#pg1=...)")
+          "Share")
+        (btn "pg-viewport-btn" "pg-btn" nil "Full Width")
+        (btn "pg-reset-db-btn" "pg-btn pg-btn-danger" nil "Reset All"))))
+
+  ;; Editor pane: stack tabs, highlighted editor, status bar and error banner.
+  (def- editor-pane () -> Node
+    (Box "section" (list "class" "pg-editor-pane")
+      (list
+        (Box "div" (list "class" "pg-tabs pg-stack-tabs" "role" "tablist" "aria-label" "Alien Stack Workbench")
+          (list
+            (stack-tab "web" "web" "Web" "pg-tab pg-tab-active" "true")
+            (stack-tab "db" "db" "DB" "pg-tab" "false")
+            (stack-tab "warehouse" "warehouse" "Warehouse" "pg-tab" "false")
+            (stack-tab "ml" "ml" "ML" "pg-tab" "false")
+            (slot "div" (list "class" "pg-tabs-spacer"))
+            (slot "div" (list "class" "pg-subtabs" "id" "pg-web-subtabs"))
+            (slot "div" (list "class" "pg-subtabs pg-hidden" "id" "pg-db-subtabs"))
+            (slot "div" (list "class" "pg-subtabs pg-hidden" "id" "pg-wh-subtabs"))
+            (slot "div" (list "class" "pg-subtabs pg-hidden" "id" "pg-ml-subtabs"))
+            (slot "span" (list "id" "pg-syntax-toggle" "class" "pg-subtabs" "role" "group"
+                               "aria-label" "Editor syntax"))
+            (btn "pg-revert-tab-btn" "pg-btn pg-btn-sm" nil "Reset File")))
+        (Gap)
+        (code-editor)
+        (Gap)
+        (Box "div" (list "class" "pg-statusbar" "id" "pg-statusbar" "role" "status" "aria-live" "polite")
+          (list
+            (slot "span" (list "class" "pg-status-dot pg-dot-ok" "id" "pg-status-dot"))
+            (txt "span" (list "id" "pg-status-text") "Booting Zero-Server Alien Wasm stack...")
+            (slot "span" (list "class" "pg-status-metrics" "id" "pg-status-metrics"))))
+        (slot "div" (list "class" "pg-error-banner pg-hidden" "id" "pg-error-banner" "role" "alert")))))
+
+  ;; Gutter, highlight layer and textarea of the code editor.
+  (def- code-editor () -> Node
+    (Box "div" (list "class" "pg-editor-wrap" "id" "pg-editor-host")
+      (list
+        (slot "div" (list "class" "pg-gutter" "id" "pg-gutter" "aria-hidden" "true"))
+        (Box "div" (list "class" "pg-code-stack")
+          (list
+            (Line "pre" (list "class" "pg-highlight" "id" "pg-highlight" "aria-hidden" "true")
+              (list (slot "code" (list "id" "pg-highlight-code"))))
+            (slot "textarea" (list "class" "pg-textarea" "id" "pg-textarea" "spellcheck" "false"
+                                   "autocomplete" "off" "autocorrect" "off" "autocapitalize" "off"
+                                   "aria-label" "Alien code editor")))))))
+
+  ;; Preview pane: header, device stage and inspector.
+  (def- preview-pane () -> Node
+    (Box "section" (list "class" "pg-preview-pane")
+      (list
+        (preview-header)
+        (Gap)
+        (device-stage)
+        (Gap)
+        (inspector))))
+
+  ;; Preview title, feed ranker and assistant toggle.
+  (def- preview-header () -> Node
+    (Box "div" (list "class" "pg-preview-header")
+      (list
+        (Box "div" (list "class" "pg-preview-title")
+          (append (icons "touch" "15")
+            (list (txt "span" nil "Live AlienPic App")
+                  (txt "span" (list "class" "pg-ml-pill" "id" "pg-ml-rank-pill") "ML Rank: Off"))))
+        (Box "div" (list "class" "pg-preview-actions")
+          (list
+            (picker "pg-ml-rank-select" "Feed Ranker:" "pg-select pg-select-sm")
+            (btn "pg-ai-toggle-btn" "pg-btn pg-btn-sm" nil "AlienAI Assistant"))))))
+
+  ;; Phone shell that hosts the live app mount.
+  (def- device-stage () -> Node
+    (Box "div" (list "class" "pg-preview-stage" "id" "pg-preview-stage")
+      (list
+        (Box "div" (list "class" "pg-phone-shell" "id" "pg-phone-shell" "data-am-platform" "ios")
+          (list
+            (Box "div" (list "class" "pg-dev-sb" "aria-hidden" "true")
+              (list (txt "span" nil "9:41")
+                    (slot "span" (list "class" "pg-dev-cut"))
+                    (txt "span" nil "5G 100%")))
+            (Box "div" (list "class" "pg-dev-screen")
+              (list (slot "div" (list "id" "app" "class" "pg-app-mount" "data-am-platform" "ios"))))
+            (Line "div" (list "class" "pg-dev-home" "aria-hidden" "true")
+              (list (slot "span" (list "class" "pg-dev-ind")))))))))
+
+  ;; Inspector tabs, route tester and the six inspector panels.
+  (def- inspector () -> Node
+    (Box "div" (list "class" "pg-inspector")
+      (list
+        (Box "div" (list "class" "pg-tabs pg-insp-tabs" "id" "pg-insp-tabs" "role" "tablist")
+          (list
+            (slot "div" (list "class" "pg-tabs-spacer"))
+            (Box "div" (list "class" "pg-route-tester")
+              (list
+                (Void "input" (list "type" "text" "id" "pg-test-path" "class" "pg-input-sm" "value" "/api/stats"
+                                    "aria-label" "Test route path"))
+                (btn "pg-test-route-btn" "pg-btn pg-btn-sm" nil "GET")))))
+        (Gap)
+        (Box "div" (list "class" "pg-insp-body")
+          (list (net-panel) (Gap) (db-panel) (Gap) (ssr-panel) (Gap)
+                (warehouse-panel) (Gap) (ml-panel) (Gap) (ai-panel))))))
+
+  ;; Request list and response detail.
+  (def- net-panel () -> Node
+    (Box "div" (list "class" "pg-insp-panel" "id" "pg-insp-net")
+      (list
+        (slot "div" (list "class" "pg-net-list" "id" "pg-net-list"))
+        (txt "pre" (list "class" "pg-net-detail" "id" "pg-net-detail")
+          "Click any request or press \"GET\" to inspect live AlienWeb JSON/HTML responses."))))
+
+  ;; AlienDB table cards and AQL output.
+  (def- db-panel () -> Node
+    (panel "pg-insp-db"
+      (list
+        (slot "div" (list "class" "pg-db-cards" "id" "pg-db-cards"))
+        (txt "div" (list "class" "pg-sql-out" "id" "pg-sql-out")
+          "Run AlienQL (AQL) in the DB tab or interact with AlienPic to inspect AlienDB MVCC tables and ADBW WAL growth."))))
+
+  ;; Server-side rendering preview (sandboxed frame) and raw bytes.
+  (def- ssr-panel () -> Node
+    (panel "pg-insp-ssr"
+      (list
+        (Box "div" (list "class" "pg-ssr-bar")
+          (list
+            (txt "span" (list "id" "pg-ssr-meta") "GET /p/24 via web.html SafeHtml")
+            (btn "pg-ssr-refresh-btn" "pg-btn pg-btn-sm" nil "Refresh SSR")))
+        (Box "div" (list "class" "pg-ssr-split")
+          (list
+            (slot "iframe" (list "id" "pg-ssr-frame" "class" "pg-ssr-frame" "sandbox" ""
+                                 "title" "AlienWeb SafeHtml SSR Preview"))
+            (slot "pre" (list "id" "pg-ssr-raw" "class" "pg-ssr-raw")))))))
+
+  ;; Warehouse statistics, actions, chart and query output.
+  (def- warehouse-panel () -> Node
+    (panel "pg-insp-wh"
+      (list
+        (Box "div" (list "class" "pg-wh-toolbar")
+          (list
+            (txt "div" (list "class" "pg-wh-stats" "id" "pg-wh-stats") "AlienDW starter pack loading...")
+            (slot "div" (list "class" "pg-wh-actions" "id" "pg-wh-actions"))))
+        (Box "div" (list "class" "pg-wh-split")
+          (list
+            (slot "div" (list "class" "pg-wh-chart" "id" "pg-wh-chart"))
+            (txt "div" (list "class" "pg-sql-out" "id" "pg-wh-out")
+              "Run AlienQL (AQL) in the Warehouse tab (e.g. Funnel or Join Top Users). SQL is export-only via sql_render."))))))
+
+  ;; Model metrics, actions, chart and training log.
+  (def- ml-panel () -> Node
+    (panel "pg-insp-ml"
+      (list
+        (Box "div" (list "class" "pg-ml-toolbar")
+          (list
+            (txt "div" (list "class" "pg-ml-metrics" "id" "pg-ml-metrics")
+              "Loading pretrained ALNM1 RecSys bundle...")
+            (slot "div" (list "class" "pg-ml-actions" "id" "pg-ml-actions"))))
+        (Box "div" (list "class" "pg-ml-split")
+          (list
+            (slot "div" (list "class" "pg-ml-chart" "id" "pg-ml-chart"))
+            (txt "div" (list "class" "pg-ml-log" "id" "pg-ml-log")
+              "Edit model.aln and press \"Train in Browser\" to run live ml.autograd AdamW steps on the embargoed Warehouse split."))))))
+
+  ;; Assistant status, load controls, prompt row and transcript.
+  (def- ai-panel () -> Node
+    (panel "pg-insp-ai"
+      (list
+        (Box "div" (list "class" "pg-ai-bar")
+          (list
+            (txt "span" (list "id" "pg-ai-status")
+              (cat "AlienAI Mini-GPT (2L RoPE SwiGLU, INT8 q8_row, 153 KiB)" (dash) "Not loaded"))
+            (Box "div" (list "class" "pg-ai-bar-btns")
+              (list
+                (btn "pg-ai-load-btn" "pg-btn pg-btn-sm pg-btn-primary" nil "Download & Load Mini-GPT (153 KiB)")
+                (btn "pg-ai-unload-btn" "pg-btn pg-btn-sm pg-hidden" nil "Unload Model")))))
+        (Box "div" (list "class" "pg-ai-prompt-row")
+          (list
+            (Void "input" (list "type" "text" "id" "pg-ai-input" "class" "pg-ai-input"
+                                "placeholder"
+                                "Try: \"show europa photos\", \"warehouse funnel\", \"enable ml ranking\", \"like post 24\""
+                                "aria-label" "Ask AlienAI Assistant"))
+            (btn "pg-ai-send-btn" "pg-btn pg-btn-sm pg-btn-primary" (list "disabled" nil) "Ask")
+            (btn "pg-ai-stop-btn" "pg-btn pg-btn-sm pg-hidden" nil "Stop")))
+        (txt "div" (list "class" "pg-ai-log" "id" "pg-ai-log")
+          "Download the pure-Alien Mini-GPT pack to run zero-server tool routing inside a dedicated unloadable Web Worker."))))
+
+  ;; AlienOS console and kernel inspector.
+  (def- os-pane () -> Node
+    (Box "section" (list "class" "pg-os-pane" "id" "pg-os-pane" "aria-label" "AlienOS Microkernel Console and Inspector")
+      (list
+        (Box "div" (list "class" "pg-os-pane-hdr")
+          (list
+            (Box "div" (list "class" "pg-os-pane-title")
+              (append (icons "os" "16")
+                (list (txt "span" nil
+                        (cat "AlienOS Microkernel (10 Isolated Domains" (dot) "Capability-Gated Wasm)")))))
+            (Box "div" (list "class" "pg-os-scenarios" "id" "pg-os-scenarios")
+              (list (btn "pg-os-reboot-btn" "pg-btn pg-btn-sm pg-btn-danger" nil "Reboot OS")))))
+        (os-grid))))
+
+  ;; Shell terminal column and inspector column.
+  (def- os-grid () -> Node
+    (Box "div" (list "class" "pg-os-grid")
+      (list
+        (Box "div" (list "class" "pg-os-term-col")
+          (list
+            (slot "div" (list "class" "pg-os-term-out" "id" "pg-os-term-out"))
+            (Box "div" (list "class" "pg-os-term-row")
+              (list
+                (txt "span" (list "class" "pg-os-prompt") "alien-os>")
+                (Void "input" (list "type" "text" "id" "pg-os-term-input" "class" "pg-os-term-input"
+                                    "placeholder"
+                                    "Type 'help', 'ps', 'ls /apps/alienpic', 'test-uam', 'crash aliendb'..."
+                                    "aria-label" "AlienOS shell command"))
+                (btn "pg-os-term-run" "pg-btn pg-btn-sm pg-btn-primary" nil "Run")))))
+        (Box "div" (list "class" "pg-os-insp-col")
+          (list
+            (slot "div" (list "class" "pg-tabs pg-os-insp-tabs" "id" "pg-os-insp-tabs" "role" "tablist"
+                              "aria-label" "AlienOS Kernel Inspector"))
+            (slot "div" (list "class" "pg-os-insp-body" "id" "pg-os-insp-body")))))))
+
+  ;; Body: framed banner, top bar, workspace and AlienOS pane.
+  (def- page-body () -> Node
+    (Flat "body" nil
+      (list
+        (framed-banner)
+        (Gap)
+        (topbar)
+        (Gap)
+        (Flat "div" (list "id" "pg-root" "class" "pg-root" "data-os-mode" "playground")
+          (list
+            (Box "main" (list "class" "pg-workspace")
+              (list (editor-pane) (Gap) (preview-pane)))
+            (Gap)
+            (os-pane))))))
+
+  ;; The complete index.html bytes of the playground bundle (single O(N) strbuf pass).
+  (def pg-index-html () -> str
+    (strbuf-to-str
+      (push-block
+        (strbuf-push-str! (strbuf-new 16384) "<!doctype html>\n")
+        (Flat "html" (list "lang" "en" "data-theme" "dark") (list (page-head) (page-body)))
+        ""))))
