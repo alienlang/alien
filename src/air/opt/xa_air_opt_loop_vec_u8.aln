@@ -243,33 +243,31 @@
 (def- xa-air-opt-gvn-store-only-p (op attrs)
   (and (not (xa-air-opt-gvn-special-attrs-p attrs))
        (or (equal op "l.store") (equal op "l.storex") (equal op "v.store"))))
-;; True when GVN key `k` remains valid across a plain non-safepoint store.
-(def- xa-air-opt-gvn-store-keep-p (k valtbl)
+;; True when GVN key `k` remains valid across a plain non-safepoint store (`val-st` true for `val`-base payload stores).
+(def- xa-air-opt-gvn-store-keep-p (k val-st valtbl)
   (cond
     ((not (xa-air-opt-gvn-key-mem-p k)) t)
-    ((and (fx> (len k) 17) (string-eq-at k 0 "l.load:var:6:i64:"))
-     (xa-air-opt-licm-str-kind-p (xa-air-v-val-facts (substring k 17 (len k)) valtbl)))
-    ((and (fx> (len k) 17) (string-eq-at k 0 "l.load:var:3:i64:"))
-     (xa-air-opt-licm-pvec-kind-p (xa-air-v-val-facts (substring k 17 (len k)) valtbl)))
+    ((not val-st) nil)
+    ((and (fx> (len k) 17) (or (string-eq-at k 0 "l.load:var:6:i64:") (string-eq-at k 0 "l.load:var:3:i64:")))
+     (let ((v (substring k 17 (len k))))
+       (and (xa-air-v-type-is-p (xa-air-v-val-type v valtbl) "val")
+            (if (fx= (byte k 11) 54) (xa-air-opt-licm-str-kind-p (xa-air-v-val-facts v valtbl)) (xa-air-opt-licm-pvec-kind-p (xa-air-v-val-facts v valtbl))))))
     (t nil)))
 ;; True when every key of `ks` survives a plain store, letting the caller reuse `av` without allocation.
-(def- xa-air-opt-gvn-store-all-p (ks valtbl)
-  (cond
-    ((null ks) t)
-    ((xa-air-opt-gvn-store-keep-p (car ks) valtbl) (xa-air-opt-gvn-store-all-p (cdr ks) valtbl))
-    (t nil)))
+(def- xa-air-opt-gvn-store-all-p (ks val-st valtbl)
+  (cond ((null ks) t) ((xa-air-opt-gvn-store-keep-p (car ks) val-st valtbl) (xa-air-opt-gvn-store-all-p (cdr ks) val-st valtbl)) (t nil)))
 ;; Rebuilds a GVN pmap keeping only keys that survive a plain non-safepoint store.
-(def- xa-air-opt-gvn-store-rebuild (ks src valtbl acc)
+(def- xa-air-opt-gvn-store-rebuild (ks src val-st valtbl acc)
   (if (null ks) acc
-    (let* ((k (car ks)) (keep (xa-air-opt-gvn-store-keep-p k valtbl)))
-      (xa-air-opt-gvn-store-rebuild (cdr ks) src valtbl
+    (let* ((k (car ks)) (keep (xa-air-opt-gvn-store-keep-p k val-st valtbl)))
+      (xa-air-opt-gvn-store-rebuild (cdr ks) src val-st valtbl
         (if keep (xa-air-opt-pmap-put acc k (get src k)) acc)))))
 ;; Handles a GVN barrier in `xa-air-opt-gvn-insts`.
-(def xa-air-opt-gvn-on-barrier (op attrs av vctx valtbl)
+(def xa-air-opt-gvn-on-barrier (op args attrs av vctx valtbl)
   (if (and (not (null vctx)) (xa-air-opt-gvn-store-only-p op attrs))
-    (let* ((m (vec-ref av 0)) (ks (map-keys m)))
-      (if (xa-air-opt-gvn-store-all-p ks valtbl) av
-        (let ((pm (xa-air-opt-gvn-store-rebuild ks m valtbl (xa-air-opt-pmap-empty))))
+    (let* ((m (vec-ref av 0)) (ks (map-keys m)) (vs (xa-air-opt-gvn-val-el-store-p op args valtbl)))
+      (if (xa-air-opt-gvn-store-all-p ks vs valtbl) av
+        (let ((pm (xa-air-opt-gvn-store-rebuild ks m vs valtbl (xa-air-opt-pmap-empty))))
           (vec (vec-ref pm 0) (vec-ref pm 1) (vec-ref pm 2) (xa-air-opt-gvn-av-safe av)
             (or (fx<= (vec-len av) 4) (vec-ref av 4))))))
     (xa-air-opt-gvn-filter-pure av)))
@@ -970,7 +968,7 @@
       (let* ((i0 (vec-ref insts 0)) (i1 (vec-ref insts 1)) (ik (xa-air-sroa-dst1 i0)) (c2 (xa-air-sroa-dst1 i1))
              (a0 (xa-air-inst-args i0)) (a1 (xa-air-inst-args i1)) (ta (xa-air-term-args tm)))
         (if (not (and (not (null ik)) (not (null c2)) (null (xa-air-inst-attrs i0)) (null (xa-air-inst-attrs i1))
-                      (equal (xa-air-opt-licm-opstr (xa-air-inst-op i0)) "l.add")
+                      (xa-air-r3mb-i64-def-p i0) (equal (xa-air-opt-licm-opstr (xa-air-inst-op i0)) "l.add")
                       (equal (xa-air-opt-licm-opstr (xa-air-inst-op i1)) "l.ult")
                       (fx= (xa-list-len a0) 2) (fx= (xa-list-len a1) 2) (fx= (xa-list-len ta) 3)
                       (equal (nth 0 ta) (xa-air-vop c2))
@@ -1079,21 +1077,21 @@
                (eq (xa-air-v-op-tag (nth 0 as)) 'imm-type) (equal (str (xa-air-v-op-arg1 (nth 0 as))) "i64")
                (eq (xa-air-v-op-tag (nth 1 as)) 'var) (eq (xa-air-v-op-tag (nth 2 as)) 'imm-i))
         (let* ((v (xa-air-v-op-arg1 (nth 1 as))) (off (xa-air-v-op-arg1 (nth 2 as)))
-               (fs (xa-air-v-val-facts v valtbl)))
+               (fs (if (equal (str (xa-air-opt-licm-type-of v valtbl)) "val") (xa-air-v-val-facts v valtbl) nil)))
           (cond
             ((not (xa-air-opt-l-lut-inv-var-p v h body largs fx)) nil)
             ((and (equal off 6) (xa-air-opt-licm-str-kind-p fs)) (cons v 'str6))
             ((and (equal off 3) (xa-air-opt-licm-pvec-kind-p fs)) (cons v 'pvec3))
             (t nil)))
         nil))))
-;; Computes KnownBits upper bound `hi >= 0` for index operand `idx-op` (including `(l.add X K)` over KB-bounded `X`).
+;; Computes KnownBits upper bound `hi >= 0` for index operand `idx-op` (including `i64` `(l.add X K)` over KB-bounded `X`).
 (def- xa-air-opt-l-lut-idx-hi (idx-op av-m fx (max-hi i64))
   (if (not (eq (xa-air-v-op-tag idx-op) 'var)) nil
     (let* ((vn (xa-air-v-op-arg1 idx-op)) (h0 (xa-air-opt-l-kb-nonneg-hi (get av-m vn) max-hi)))
       (if (not (null h0)) h0
         (let* ((ins (xa-air-opt-loop-def vn fx)) (op (if (null ins) "" (xa-air-opt-licm-opstr (xa-air-inst-op ins))))
                (as (if (null ins) nil (xa-air-inst-args ins))))
-          (if (and (equal op "l.add") (fx= (xa-list-len as) 2))
+          (if (and (xa-air-r3mb-i64-def-p ins) (equal op "l.add") (fx= (xa-list-len as) 2))
             (let* ((p0 (nth 0 as)) (p1 (nth 1 as))
                    (vk (cond ((and (eq (xa-air-v-op-tag p0) 'var) (eq (xa-air-v-op-tag p1) 'imm-i))
                               (cons (xa-air-v-op-arg1 p0) (xa-air-v-op-arg1 p1)))

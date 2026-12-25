@@ -372,10 +372,8 @@
       "l.tc.load:sandbox"
       nil)))
 
-;; Reuses an available definition or materializes a predicate whose outcome is known on this path. In a `cold`
-;; block (`cold`) arithmetic entries (`#` keys) are neither reused nor recorded: reusing a hot-path value there would
-;; stretch its live range over the hot path (often into a spill slot stored on every iteration) to save work that
-;; rarely runs.
+;; Reuse available defs or materialize path-known predicates in `insts[i..n)`. In `cold` blocks, skip `#` arithmetic
+;; keys so hot-path live ranges are not stretched across the hot path for cold-block savings.
 (def- xa-air-opt-gvn-insts ((insts vec) (i i64) (n i64) (av vec) cold subst (sbm i64) tests acc chg hi valtbl vctx lb1 no-s)
   (if (fx>= i n)
     (vec (if chg (xa-air-list-to-vec (reverse acc)) insts) av subst tests chg vctx lb1 sbm)
@@ -421,7 +419,7 @@
                    (next (cond ((not av-nonempty) av)
                                (arena (if (fx<= (vec-len av) 6) (xa-air-opt-gvn-av-empty-5) (xa-air-opt-gvn-av-empty)))
                                (is-st (xa-air-opt-gvn-filter-store av op (vec-ref ins 3) valtbl))
-                               (bar-p (xa-air-opt-gvn-on-barrier op attrs av vctx1 valtbl)) (t av)))
+                               (bar-p (xa-air-opt-gvn-on-barrier op (vec-ref ins 3) attrs av vctx1 valtbl)) (t av)))
                    (nacc (cond (chg (cons ins acc)) (sub-chg (cons ins (xa-air-opt-gvn-prefix insts 0 i nil))) (t nil))))
               (xa-air-opt-gvn-insts insts (fx+ i 1) n next cold subst sbm tests nacc sub-chg hi valtbl vctx1
                 (if (and lb1-ne (or arena is-st bar-p)) nil lb1) no-s))

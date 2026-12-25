@@ -1157,39 +1157,50 @@
 ;;; ============================================================================
 ;;; Store-Preserving GVN Barrier (`xa-air-opt-gvn-filter-store`)
 ;;; ============================================================================
-;;; Plain `l.store`/`l.storex` are NOT safepoints (no GC, no MIR R1 hazard): all
-;;; non-memory entries (pure arithmetic `#` keys, comparisons, branch truth facts)
-;;; survive intact. For `val`-base element stores at constant offset >= 11,
-;;; immutable heap headers (`-5`), immutable packed-vector lengths (`+3`),
-;;; `l.load.imm`, and `l.tc.load:sandbox` also survive. Slot 3 (`safe-pm`) stays
-;;; unchanged so any subsequent call/safepoint barrier still swaps in O(1).
+;;; Plain `l.store`/`l.storex`/`v.store` are NOT safepoints (no GC, no MIR R1
+;;; hazard): all non-memory entries (`#` arithmetic keys, comparisons, branch
+;;; truth facts) survive intact. For `val`-base payload stores with canonical
+;;; non-wrapping effective offset in `[11, 2147483647]` (variable-offset
+;;; `v.store` and variable/unproven-index `l.storex` conservatively kill memory
+;;; keys), `val`-base immutable heap headers (`-5`), packed-vector/string
+;;; lengths (`+3`/`+6`), `l.load.imm`, and `l.tc.load:sandbox` survive. Slot 3
+;;; (`safe-pm`) stays unchanged so safepoint barriers still swap in O(1).
 
-(def- xa-air-opt-gvn-val-el-store-p (op args valtbl)
-  (cond
-    ((and (equal op "l.storex") (pairp args) (pairp (cdr args)) (pairp (cddr args))
-          (pairp (cdr (cddr args))) (pairp (cddr (cddr args))))
-     (let ((base (nth 1 args)) (idx (nth 2 args)) (off (nth 4 args)))
-       (and (eq (xa-air-v-op-tag base) 'var)
-            (xa-air-v-type-is-p (xa-air-v-val-type (xa-air-v-op-arg1 base) valtbl) "val")
-            (eq (xa-air-v-op-tag off) 'imm-i) (numberp (xa-air-v-op-arg1 off))
-            (>= (xa-air-v-op-arg1 off) 11)
-            (not (and (eq (xa-air-v-op-tag idx) 'imm-i) (numberp (xa-air-v-op-arg1 idx))
-                      (< (xa-air-v-op-arg1 idx) 0))))))
-    ((and (equal op "l.store") (pairp args) (pairp (cdr args)) (pairp (cddr args)))
-     (let ((base (nth 1 args)) (off (nth 2 args)))
-       (and (eq (xa-air-v-op-tag base) 'var)
-            (xa-air-v-type-is-p (xa-air-v-val-type (xa-air-v-op-arg1 base) valtbl) "val")
-            (eq (xa-air-v-op-tag off) 'imm-i) (numberp (xa-air-v-op-arg1 off)) (>= (xa-air-v-op-arg1 off) 11))))
-    (t nil)))
+;; True when `l.store`/`l.storex`/`v.store` targets a `val` base at a canonical non-wrapping payload offset in `[11, 2^31-1]`.
+(def xa-air-opt-gvn-val-el-store-p (op args valtbl)
+  (let ((rem (if (and (pairp args) (eq (xa-air-v-op-tag (car args)) 'imm-type)) (cdr args) args)))
+    (cond
+      ((and (equal op "l.storex") (fx= (xa-list-len rem) 5))
+       (let ((base (nth 0 rem)) (idx (nth 1 rem)) (sc (nth 2 rem)) (disp (nth 3 rem)))
+         (and (eq (xa-air-v-op-tag base) 'var)
+              (xa-air-v-type-is-p (xa-air-v-val-type (xa-air-v-op-arg1 base) valtbl) "val")
+              (eq (xa-air-v-op-tag idx) 'imm-i) (eq (xa-air-v-op-tag sc) 'imm-i) (eq (xa-air-v-op-tag disp) 'imm-i)
+              (let ((iv (xa-air-v-op-arg1 idx)) (sv (xa-air-v-op-arg1 sc)) (dv (xa-air-v-op-arg1 disp)))
+                (and (numberp iv) (numberp sv) (numberp dv)
+                     (>= dv 11) (<= dv 1073741823)
+                     (>= iv 0) (<= iv 134217727)
+                     (or (= sv 1) (= sv 2) (= sv 4) (= sv 8))
+                     (<= (+ dv (* iv sv)) 2147483647))))))
+      ((and (or (equal op "l.store") (equal op "v.store")) (fx= (xa-list-len rem) 3))
+       (let ((base (nth 0 rem)) (off-op (nth 1 rem)))
+         (and (eq (xa-air-v-op-tag base) 'var)
+              (xa-air-v-type-is-p (xa-air-v-val-type (xa-air-v-op-arg1 base) valtbl) "val")
+              (eq (xa-air-v-op-tag off-op) 'imm-i)
+              (let ((off (xa-air-v-op-arg1 off-op)))
+                (and (numberp off) (>= off 11) (<= off 2147483647))))))
+      (t nil))))
 
 ;; True when memory GVN key `k` survives a `val`-base element store at offset >= 11 (immutable header/length/tc/imm loads).
 (def xa-air-opt-gvn-valel-mem-keep-p (k valtbl)
   (cond
     ((equal k "l.tc.load:sandbox") t)
     ((string-eq-at k 0 "l.load.imm:") t)
-    ((string-eq-at k 0 "l.load:var:-5:i64:") t)
+    ((and (not (null valtbl)) (string-eq-at k 0 "l.load:var:-5:i64:") (fx> (len k) 18))
+     (xa-air-v-type-is-p (xa-air-v-val-type (sub k 18 (len k)) valtbl) "val"))
     ((and (not (null valtbl)) (string-eq-at k 0 "l.load:var:3:i64:") (fx> (len k) 17))
-     (xa-air-opt-licm-pvec-kind-p (xa-air-v-val-facts (sub k 17 (len k)) valtbl)))
+     (let ((v (sub k 17 (len k))))
+       (and (xa-air-v-type-is-p (xa-air-v-val-type v valtbl) "val")
+            (xa-air-opt-licm-pvec-kind-p (xa-air-v-val-facts v valtbl)))))
     (t nil)))
 
 ;; True when GVN key `k` survives a plain store (`val-el-p` true for val-element stores at offset >= 11).
@@ -2259,8 +2270,8 @@
       ((not (eq (xa-air-v-op-tag len-op) 'var)) nil)
       (t
        (let* ((ins (xa-air-opt-loop-def (xa-air-v-op-arg1 len-op) fx))
-              (op (if (null ins) "" (xa-air-opt-licm-opstr (xa-air-inst-op ins))))
-              (as (if (null ins) nil (xa-air-inst-args ins))))
+              (op (if (xa-air-r3mb-i64-def-p ins) (xa-air-opt-licm-opstr (xa-air-inst-op ins)) ""))
+              (as (if (equal op "") nil (xa-air-inst-args ins))))
          (if (and (equal op "l.shl") (fx= (xa-list-len as) 2) (equal (nth 1 as) '(imm-i 3)))
            (let ((sub (xa-air-opt-l-lut-load-spec (nth 0 as) h body largs fx)))
              (if (and (not (null sub)) (eq (cdr sub) 'pvec3)) (cons (car sub) 'pvec3s) nil))

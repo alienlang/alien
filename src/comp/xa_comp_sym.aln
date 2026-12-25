@@ -1400,7 +1400,7 @@
                      (eq (xa-air-v-op-tag (nth 0 as)) 'imm-type) (equal (str (xa-air-v-op-arg1 (nth 0 as))) "i64")
                      (eq (xa-air-v-op-tag (nth 1 as)) 'var) (eq (xa-air-v-op-tag (nth 2 as)) 'imm-i))
                 (let* ((v (xa-air-v-op-arg1 (nth 1 as))) (off (xa-air-v-op-arg1 (nth 2 as)))
-                       (fs (xa-air-opt-licm-facts-of v vt)))
+                       (fs (if (equal (str (xa-air-opt-licm-type-of v vt)) "val") (xa-air-opt-licm-facts-of v vt) nil)))
                   (if (or (and (equal off 6) (xa-air-opt-loop-kind-p fs "string"))
                           (and (equal off 3) (xa-air-opt-licm-pvec-kind-p fs)))
                     (list d 0 b t) nil)))
@@ -1652,7 +1652,8 @@
         (is-ld
          (let ((as (xa-air-inst-args ins)) (d (xa-air-sroa-dst1 ins)))
            (if (and (stringp d) (fx= (xa-list-len as) 3) (eq (xa-air-v-op-tag (nth 1 as)) 'var)
-                    (let ((off (nth 2 as)) (fs (xa-air-opt-licm-facts-of (xa-air-v-op-arg1 (nth 1 as)) vt)))
+                    (let* ((v (xa-air-v-op-arg1 (nth 1 as))) (off (nth 2 as))
+                           (fs (if (equal (str (xa-air-opt-licm-type-of v vt)) "val") (xa-air-opt-licm-facts-of v vt) nil)))
                       (or (and (equal off '(imm-i 6)) (xa-air-opt-loop-kind-p fs "string"))
                           (and (equal off '(imm-i 3)) (xa-air-opt-licm-pvec-kind-p fs)))))
              (xa-air-ou-slm-iv iv (fx+ i 1) n vt (put lm d t))
