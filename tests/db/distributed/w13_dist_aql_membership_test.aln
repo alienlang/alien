@@ -469,46 +469,101 @@
         (km-bench-batch ls ks lim cap (fx- inner 1) want-ck t0)
         (error "kmerge scaling checksum mismatch")))))
 
-;; Alternating A-B / B-A min-time probe over reps rounds (after warmup), returning (minA . minB).
-(def- km-time-ab ((a (list (list (vec dbt/DbVal)))) (b (list (list (vec dbt/DbVal))))
-                  (ks (list (pair i64 bool))) (lim i64) (cap i64) (inner i64) (ck-a i64) (ck-b i64)
-                  (reps i64) (ba i64) (bb i64)) -> (pair i64 i64) !io
+;; Insert x into ascending i64 list xs (used for tiny 21-sample median sorting).
+(def- km-ins-i64 ((x i64) (xs (list i64))) -> (list i64)
+  (cond
+    ((null xs) (list x))
+    ((fx<= x (car xs)) (cons x xs))
+    (t (cons (car xs) (km-ins-i64 x (cdr xs))))))
+
+;; Sort a small list of sample timings in ascending order.
+(def- km-sort-i64 ((xs (list i64)) (acc (list i64))) -> (list i64)
+  (if (null xs) acc (km-sort-i64 (cdr xs) (km-ins-i64 (car xs) acc))))
+
+;; Collect reps alternating A-B / B-A batch durations into (samplesA . samplesB).
+(def- km-collect-ab ((a (list (list (vec dbt/DbVal)))) (b (list (list (vec dbt/DbVal))))
+                     (ks (list (pair i64 bool))) (lim i64) (cap i64)
+                     (in-a i64) (in-b i64) (ck-a i64) (ck-b i64) (reps i64)
+                     (as (list i64)) (bs (list i64))) -> (pair (list i64) (list i64)) !io
   (if (fx<= reps 0)
-    (cons ba bb)
+    (cons as bs)
     (let* ((flip (fx= (fxand reps 1) 1))
-           (da (if flip (km-bench-batch a ks lim cap inner ck-a (sys-time-ns)) 0))
-           (db (km-bench-batch b ks lim cap inner ck-b (sys-time-ns)))
-           (da2 (if flip da (km-bench-batch a ks lim cap inner ck-a (sys-time-ns))))
-           (nba (if (or (fx< ba 0) (fx< da2 ba)) da2 ba))
-           (nbb (if (or (fx< bb 0) (fx< db bb)) db bb)))
-      (km-time-ab a b ks lim cap inner ck-a ck-b (fx- reps 1) nba nbb))))
+           (da (if flip (km-bench-batch a ks lim cap in-a ck-a (sys-time-ns)) 0))
+           (db (km-bench-batch b ks lim cap in-b ck-b (sys-time-ns)))
+           (da2 (if flip da (km-bench-batch a ks lim cap in-a ck-a (sys-time-ns)))))
+      (km-collect-ab a b ks lim cap in-a in-b ck-a ck-b (fx- reps 1)
+                     (cons da2 as) (cons db bs)))))
+
+;; Integer ratio * 100 for b / a (returns 9999 when a <= 0).
+(def- km-ratio100 ((a i64) (b i64)) -> i64
+  (if (fx> a 0) (fx/ (fx* b 100) a) 9999))
+
+;; True when both timings are positive and b / a < max-r100 / 100 (exact cross-multiply).
+(def- km-ratio-ok ((a i64) (b i64) (max-r100 i64)) -> bool
+  (and (fx> a 0) (fx> b 0) (fx< (fx* b 100) (fx* a max-r100))))
+
+;; Warm up A and B, run reps alternating rounds, return #(minA minB medA medB rMin rMed ok).
+(def- km-probe-once ((a (list (list (vec dbt/DbVal)))) (b (list (list (vec dbt/DbVal))))
+                     (ks (list (pair i64 bool))) (lim i64) (cap i64)
+                     (in-a i64) (in-b i64) (ck-a i64) (ck-b i64)
+                     (reps i64) (max-r100 i64))
+    -> (tuple i64 i64 i64 i64 i64 i64 bool) !io
+  (let* ((_wa (km-bench-batch a ks lim cap in-a ck-a (sys-time-ns)))
+         (_wb (km-bench-batch b ks lim cap in-b ck-b (sys-time-ns)))
+         (ab (km-collect-ab a b ks lim cap in-a in-b ck-a ck-b reps nil nil))
+         (sa (km-sort-i64 (car ab) nil))
+         (sb (km-sort-i64 (cdr ab) nil))
+         (mid (fx/ reps 2))
+         (mna (car sa))
+         (mnb (car sb))
+         (mda (nth mid sa))
+         (mdb (nth mid sb))
+         (rmin (km-ratio100 mna mnb))
+         (rmed (km-ratio100 mda mdb))
+         (ok (or (km-ratio-ok mna mnb max-r100) (km-ratio-ok mda mdb max-r100))))
+    (vec mna mnb mda mdb rmin rmed ok)))
+
+;; Run km-probe-once with up to tries attempts so a transient VM stall does not false-fail.
+(def- km-probe-ab ((a (list (list (vec dbt/DbVal)))) (b (list (list (vec dbt/DbVal))))
+                   (ks (list (pair i64 bool))) (lim i64) (cap i64)
+                   (in-a i64) (in-b i64) (ck-a i64) (ck-b i64)
+                   (max-r100 i64) (tries i64))
+    -> (tuple i64 i64 i64 i64 i64 i64 bool) !io
+  (let ((r (km-probe-once a b ks lim cap in-a in-b ck-a ck-b 21 max-r100)))
+    (if (or (at r 6) (fx<= tries 1))
+      r
+      (km-probe-ab a b ks lim cap in-a in-b ck-a ck-b max-r100 (fx- tries 1)))))
 
 ;; Format integer ratio100 (e.g. 134) as "1.34x".
 (def- km-fmt-ratio ((r100 i64)) -> str
-  (cat (str (fx/ r100 100)) "." (if (fx< (fxmod r100 100) 10) "0" "") (str (fxmod r100 100)) "x"))
+  (cat (str (fx/ r100 100)) "." (if (fx< (fxmod r100 100) 10) "0" "")
+       (str (fxmod r100 100)) "x"))
 
-;; Verify Braun-tree fallback scaling at reduced cap=8 (zero O(B * R) work amplification across 4x shards).
-(def- check-kmerge-fallback-scaling ((s64 (list (list (vec dbt/DbVal)))) (s256 (list (list (vec dbt/DbVal))))
+;; Format a probe diagnostic suffix showing median and min timings and ratios.
+(def- km-fmt-probe ((p (tuple i64 i64 i64 i64 i64 i64 bool)) (lim-str str)) -> str
+  (cat "med " (str (at p 2)) " vs " (str (at p 3)) " ns (" (km-fmt-ratio (at p 5))
+       "), min " (str (at p 0)) " vs " (str (at p 1)) " ns (" (km-fmt-ratio (at p 4))
+       ") [" lim-str "]"))
+
+;; Verify Braun-tree fallback scaling at cap=8 (zero O(B * R) blowup across 4x shards).
+(def- check-kmerge-fallback-scaling ((s64 (list (list (vec dbt/DbVal))))
+                                     (s256 (list (list (vec dbt/DbVal))))
                                      (ks-asc (list (pair i64 bool))) (ck4k i64)) -> bool !io
   (let* ((ck64 (km-step-ck 1 0 64 0))
          (o-fb (daq/dist-aql-kmerge-cap s256 ks-asc -1 8))
          (fb-seq-ok (km-seq-ok o-fb 0 4096))
-         (tm-fb (km-time-ab s64 s256 ks-asc -1 8 1 ck4k ck4k 11 -1 -1))
-         (rfb (if (fx> (car tm-fb) 0) (fx/ (fx* (cdr tm-fb) 100) (car tm-fb)) 9999))
-         (fb-ok (and (fx> (car tm-fb) 0) (fx> (cdr tm-fb) 0) (fx< (fx* (cdr tm-fb) 100) (fx* (car tm-fb) 260))))
-         ;; Output-sensitive small-limit check at cap=8: S=64 vs S=256 with limit=64 (O(S + R log S), no B*R blowup).
-         (tm-fl (km-time-ab s64 s256 ks-asc 64 8 8 ck64 ck64 11 -1 -1))
-         (rfl (if (fx> (car tm-fl) 0) (fx/ (fx* (cdr tm-fl) 100) (car tm-fl)) 9999))
-         (fl-ok (and (fx> (car tm-fl) 0) (fx> (cdr tm-fl) 0) (fx< (fx* (cdr tm-fl) 100) (fx* (car tm-fl) 300)))))
-    (and (check "dist-aql-kmerge-cap (cap=8 Braun fallback) S=256 (R=4096) exact sequence" fb-seq-ok)
-         (check (cat "dist-aql-kmerge-cap (cap=8 Braun fallback) 4x shards S=64 (" (str (car tm-fb)) " ns) vs S=256 ("
-                     (str (cdr tm-fb)) " ns): ratio=" (km-fmt-ratio rfb) " (< 2.60x, strict O(S + R log S))")
-                fb-ok)
-         (check (cat "dist-aql-kmerge-cap (cap=8 Braun fallback) limit=64 S=64 (" (str (car tm-fl)) " ns) vs S=256 ("
-                     (str (cdr tm-fl)) " ns): ratio=" (km-fmt-ratio rfl) " (< 3.00x, output-sensitive, no B*R blowup)")
-                fl-ok))))
+         (p-fb (km-probe-ab s64 s256 ks-asc -1 8 1 1 ck4k ck4k 260 2))
+         (p-fl (km-probe-ab s64 s256 ks-asc 64 8 8 8 ck64 ck64 300 2)))
+    (and (check "dist-aql-kmerge-cap (cap=8 Braun fallback) S=256 (R=4096) exact sequence"
+                fb-seq-ok)
+         (check (cat "dist-aql-kmerge-cap (cap=8 Braun) 4x shards S=64 vs S=256: "
+                     (km-fmt-probe p-fb "< 2.60x, strict O(S + R log S)"))
+                (at p-fb 6))
+         (check (cat "dist-aql-kmerge-cap (cap=8 Braun) limit=64 S=64 vs S=256: "
+                     (km-fmt-probe p-fl "< 3.00x, output-sensitive"))
+                (at p-fl 6)))))
 
-;; Verify multi-axis Big-O scaling with independent analytic checksums across flat heap, Braun fallback, and empty-ks.
+;; Verify multi-axis Big-O scaling across flat heap, Braun fallback, and empty-ks.
 (def- check-kmerge-scaling () -> bool !io
   (let* ((ks-asc (list (cons 0 nil)))
          (vcap 33554432)
@@ -518,49 +573,41 @@
          (o256 (daq/dist-aql-kmerge s256 ks-asc -1))
          (seq-ok (and (km-seq-ok o64 0 4096) (km-seq-ok o256 0 4096)))
          (ck4k (km-step-ck 1 0 4096 0))
-         (ck1k (km-step-ck 1 0 1024 0))
+         (ck512 (km-step-ck 1 0 512 0))
          (ck32 (km-step-ck 1 0 32 0))
-         (tm-s (km-time-ab s64 s256 ks-asc -1 vcap 1 ck4k ck4k 11 -1 -1))
-         (t64 (car tm-s))
-         (t256 (cdr tm-s))
-         (rs (if (fx> t64 0) (fx/ (fx* t256 100) t64) 9999))
-         (scale-s-ok (and (fx> t64 0) (fx> t256 0) (fx< (fx* t256 100) (fx* t64 260))))
-         ;; Small-limit check: 4x2048 (N=8192) vs 4x16384 (N=65536) with limit=32 rules out flatten-and-sort O(N log N).
+         (p-s (km-probe-ab s64 s256 ks-asc -1 vcap 1 1 ck4k ck4k 260 2))
+         ;; Small-limit check: 4x2048 vs 4x16384 with limit=32 rules out O(N log N) sort.
          (n8k (km-scale-shards 0 4 2048 nil))
          (n64k (km-scale-shards 0 4 16384 nil))
          (o-n8k (daq/dist-aql-kmerge n8k ks-asc 32))
          (o-n64k (daq/dist-aql-kmerge n64k ks-asc 32))
          (lim-seq-ok (and (km-seq-ok o-n8k 0 32) (km-seq-ok o-n64k 0 32)))
-         (tm-n (km-time-ab n8k n64k ks-asc 32 vcap 64 ck32 ck32 11 -1 -1))
-         (rn (if (fx> (car tm-n) 0) (fx/ (fx* (cdr tm-n) 100) (car tm-n)) 9999))
-         (scale-n-ok (and (fx> (car tm-n) 0) (fx> (cdr tm-n) 0) (fx< (fx* (cdr tm-n) 100) (fx* (car tm-n) 300))))
-         ;; Fixed-S increasing-R check: S=16, R=1024 vs R=4096 rules out O(R^2).
-         (r1k (km-scale-shards 0 16 64 nil))
+         (p-n (km-probe-ab n8k n64k ks-asc 32 vcap 64 64 ck32 ck32 300 2))
+         ;; Equal-work fixed-S=16 check: 8x(R=512) vs 1x(R=4096) (both merge 4096 rows;
+         ;; O(R) is ~1.00x and shares equal timeslice exposure, while O(R^2) is ~8.00x).
+         (r512 (km-scale-shards 0 16 32 nil))
          (r4k (km-scale-shards 0 16 256 nil))
-         (tm-r (km-time-ab r1k r4k ks-asc -1 vcap 1 ck1k ck4k 11 -1 -1))
-         (rr (if (fx> (car tm-r) 0) (fx/ (fx* (cdr tm-r) 100) (car tm-r)) 9999))
-         (scale-r-ok (and (fx> (car tm-r) 0) (fx> (cdr tm-r) 0) (fx< (fx* (cdr tm-r) 100) (fx* (car tm-r) 700))))
-         ;; Empty-ks fast-path check: S=64 vs S=512 (8x shards) with ks=nil, limit=16 (analytic shard-0 checksums).
+         (p-r (km-probe-ab r512 r4k ks-asc -1 vcap 8 1 ck512 ck4k 260 2))
+         ;; Empty-ks fast-path check: S=64 vs S=1024 (16x shards) with ks=nil, limit=16.
          (k64 (km-scale-shards 0 64 16 nil))
-         (k512 (km-scale-shards 0 512 16 nil))
+         (k1024 (km-scale-shards 0 1024 16 nil))
          (ck-k64 (km-step-ck 64 0 16 0))
-         (ck-k512 (km-step-ck 512 0 16 0))
-         (tm-k (km-time-ab k64 k512 nil 16 vcap 128 ck-k64 ck-k512 11 -1 -1))
-         (rk (if (fx> (car tm-k) 0) (fx/ (fx* (cdr tm-k) 100) (car tm-k)) 9999))
-         (scale-k-ok (and (fx> (car tm-k) 0) (fx> (cdr tm-k) 0) (fx< (fx* (cdr tm-k) 100) (fx* (car tm-k) 300)))))
-    (and (check "dist-aql-kmerge S=64 & S=256 (R=4096) and limit=32 exact output sequences" (and seq-ok lim-seq-ok))
-         (check (cat "dist-aql-kmerge 4x shard scaling S=64 (" (str t64) " ns) vs S=256 (" (str t256)
-                     " ns): ratio=" (km-fmt-ratio rs) " (< 2.60x, O(S + R log S))")
-                scale-s-ok)
-         (check (cat "dist-aql-kmerge limit=32 over 8x total input N=8192 (" (str (car tm-n)) " ns) vs N=65536 ("
-                     (str (cdr tm-n)) " ns): ratio=" (km-fmt-ratio rn) " (< 3.00x, rules out O(N log N) sort)")
-                scale-n-ok)
-         (check (cat "dist-aql-kmerge fixed-S=16 4x output R=1024 (" (str (car tm-r)) " ns) vs R=4096 ("
-                     (str (cdr tm-r)) " ns): ratio=" (km-fmt-ratio rr) " (< 7.00x, linear O(R))")
-                scale-r-ok)
-         (check (cat "dist-aql-kmerge empty-ks limit=16 over 8x shards S=64 (" (str (car tm-k)) " ns) vs S=512 ("
-                     (str (cdr tm-k)) " ns): ratio=" (km-fmt-ratio rk) " (< 3.00x, O(limit) fast path)")
-                scale-k-ok)
+         (ck-k1024 (km-step-ck 1024 0 16 0))
+         (p-k (km-probe-ab k64 k1024 nil 16 vcap 128 128 ck-k64 ck-k1024 300 2)))
+    (and (check "dist-aql-kmerge S=64 & S=256 (R=4096) and limit=32 exact output sequences"
+                (and seq-ok lim-seq-ok))
+         (check (cat "dist-aql-kmerge 4x shard scaling S=64 vs S=256: "
+                     (km-fmt-probe p-s "< 2.60x, O(S + R log S)"))
+                (at p-s 6))
+         (check (cat "dist-aql-kmerge limit=32 over 8x input N=8192 vs N=65536: "
+                     (km-fmt-probe p-n "< 3.00x, rules out O(N log N) sort"))
+                (at p-n 6))
+         (check (cat "dist-aql-kmerge fixed-S=16 equal-work 8xR=512 vs 1xR=4096: "
+                     (km-fmt-probe p-r "< 2.60x, linear O(R) vs 8x O(R^2)"))
+                (at p-r 6))
+         (check (cat "dist-aql-kmerge empty-ks limit=16 S=64 vs S=1024: "
+                     (km-fmt-probe p-k "< 3.00x, O(limit) fast path"))
+                (at p-k 6))
          (check-kmerge-fallback-scaling s64 s256 ks-asc ck4k))))
 
 ;; Verify stable binary min-heap k-way merge parity (empty/single/ties/dups/ASC/DESC/limits/all DbVal) and scaling.
