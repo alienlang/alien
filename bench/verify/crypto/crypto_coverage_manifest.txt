@@ -1,13 +1,16 @@
 # Reviewed Crypto Coverage Denominator Manifest
-# Reconciles 100% of registered bench/verify/crypto extracted roots (186 across 12 modules)
+# Reconciles 100% of registered bench/verify/crypto extracted roots (189 across 12 modules)
 # and 100% of production (export ...) symbols across all 21 source files behind those 12 modules.
 # Formats:
 #   root-group|<Mod>|<class>|<ref>|<reason>|<root1>[,<root2>...]
+#     Note: for `probed` roots, `<ref>` may list comma-separated probe IDs (`base` or `base__tag`)
+#     when one extracted root is exercised by multiple claim-specific live mutants (27 probed roots
+#     yield 30 direct-root probes + 2 sliced-helper probes = 32 total live mutants).
 #   helper|<Mod>|<file>|<helper>|<class>|<ref>|<reason>
 #   export-group|<file>|<class>|<ref>|<reason>|<sym1>[,<sym2>...]
 # Classes: probed | extracted-root-pending | out-of-scope-non-extracted
 
-# --- Registered Extracted Roots (186 total: 24 probed, 162 extracted-root-pending) ---
+# --- Registered Extracted Roots (189 total: 27 probed, 162 extracted-root-pending) ---
 root-group|Field25519Extracted|probed|fp-add|wave-a-live-semantic-mutant|fp-add
 root-group|Field25519Extracted|extracted-root-pending|tests/run_pkg_test.aln:crypto|wave-a-root-pending-follow-on-mutant|fp-sub,fp-mul,fp-square,fp-a24,fp-select,fp-chain250,fp-inv,ct-eq-mask
 root-group|Scalar25519Extracted|probed|cond-add-l|wave-a-live-semantic-mutant|cond-add-l
@@ -45,6 +48,9 @@ root-group|NoiseExtracted|extracted-root-pending|tests/run_pkg_test.aln:cryptopr
 root-group|NoiseExtracted|extracted-root-pending|tests/run_pkg_test.aln:cryptoproto|wave-a-root-pending-follow-on-mutant|cipher-alg-valid?,nonce-halves-valid?,nonce-exhausted?,bswap32,pattern-msg-count
 root-group|NoiseExtracted|extracted-root-pending|tests/run_pkg_test.aln:cryptoproto|wave-a-root-pending-follow-on-mutant|pattern-tokens,write-overhead,slot-aead-alg
 root-group|MlDsaNttExtracted|probed|reject-combine|wave-a-live-semantic-mutant|reject-combine
+root-group|MlDsaNttExtracted|probed|hint-row-strict-p|wave-b-live-semantic-mutant|hint-row-strict-p
+root-group|MlDsaNttExtracted|probed|zero-tail|wave-b-live-semantic-mutant|zero-tail
+root-group|MlDsaNttExtracted|probed|hint-scan-code,hint-scan-code__weight,hint-scan-code__endpoint|wave-b-live-semantic-mutant|hint-scan-code
 root-group|MlDsaNttExtracted|extracted-root-pending|tests/crypto/openssl_diff/diff_mldsa_openssl.aln|wave-a-root-pending-follow-on-mutant|mldsa-q,sign-mask,eq-mask,select-mask,montgomery-reduce,reduce32,caddq,freeze,power2-round
 root-group|MlDsaNttExtracted|extracted-root-pending|tests/crypto/openssl_diff/diff_mldsa_openssl.aln|wave-a-root-pending-follow-on-mutant|decompose,make-hint,use-hint,norm-step
 root-group|P256Extracted|extracted-root-pending|tests/run_pkg_test.aln:crypto|wave-a-root-pending-follow-on-mutant|p256-fe-add,p256-fe-sub,p256-fe-neg,p256-fe-mul,p256-fe-sqr,p256-fe-cond-sel
@@ -56,7 +62,7 @@ root-group|SlhDsaExtracted|probed|slh-params|slhdsa-live-semantic-mutant|slh-par
 root-group|SlhDsaExtracted|probed|slh-prehash-bits|slhdsa-live-semantic-mutant|slh-prehash-bits
 root-group|SlhDsaExtracted|probed|slh-prehash-ok|slhdsa-live-semantic-mutant|slh-prehash-ok
 root-group|SlhDsaExtracted|probed|tree-idx-step-leaf|slhdsa-live-semantic-mutant|tree-idx-step-leaf
-root-group|SlhDsaExtracted|probed|tree-idx-step-next|slhdsa-live-semantic-mutant|tree-idx-step-next
+root-group|SlhDsaExtracted|probed|tree-idx-step-next,tree-idx-step-next__carry|slhdsa-live-semantic-mutant|tree-idx-step-next
 root-group|SlhDsaExtracted|probed|bswap32-fx|slhdsa-live-semantic-mutant|bswap32-fx
 root-group|SlhDsaExtracted|probed|slhdsa-max-msg-bytes|slhdsa-live-semantic-mutant|slhdsa-max-msg-bytes
 root-group|SlhDsaExtracted|probed|pack4|slhdsa-live-semantic-mutant|pack4
@@ -378,7 +384,7 @@ export-group|lib/crypto_slhdsa_hash.aln|probed|slh-params|slhdsa-live-semantic-m
 export-group|lib/crypto_slhdsa_hash.aln|probed|slh-prehash-bits|slhdsa-live-semantic-mutant|slh-prehash-bits
 export-group|lib/crypto_slhdsa_hash.aln|probed|slh-prehash-ok|slhdsa-live-semantic-mutant|slh-prehash-ok
 export-group|lib/crypto_slhdsa_hash.aln|probed|tree-idx-step-leaf|slhdsa-live-semantic-mutant|tree-idx-step-leaf
-export-group|lib/crypto_slhdsa_hash.aln|probed|tree-idx-step-next|slhdsa-live-semantic-mutant|tree-idx-step-next
+export-group|lib/crypto_slhdsa_hash.aln|probed|tree-idx-step-next,tree-idx-step-next__carry|slhdsa-live-semantic-mutant|tree-idx-step-next
 export-group|lib/crypto_slhdsa_hash.aln|extracted-root-pending|SlhDsaExtracted:tests/crypto/openssl_diff/diff_slhdsa_openssl.aln|slhdsa-exported-root-pending-follow-on-mutant|ADRS-WOTS-PK,ADRS-TREE,ADRS-FORS-TREE,ADRS-FORS-ROOTS,ADRS-WOTS-PRF,ADRS-FORS-PRF
 export-group|lib/crypto_slhdsa_hash.aln|out-of-scope-non-extracted|tests/crypto/openssl_diff/diff_slhdsa_openssl.aln|slhdsa-hash-types-and-sponge-io-outside-pure-guard-slice|ParamSet,SlhSha2_128s,SlhSha2_128f,SlhSha2_192s,SlhSha2_192f,SlhSha2_256s,SlhSha2_256f
 export-group|lib/crypto_slhdsa_hash.aln|out-of-scope-non-extracted|tests/crypto/openssl_diff/diff_slhdsa_openssl.aln|slhdsa-hash-types-and-sponge-io-outside-pure-guard-slice|SlhShake_128s,SlhShake_128f,SlhShake_192s,SlhShake_192f,SlhShake_256s,SlhShake_256f,PreHash

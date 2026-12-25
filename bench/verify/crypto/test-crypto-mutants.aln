@@ -72,6 +72,47 @@
       "reject_combine_typed_accept_iff" "reject_combine_typed_spec" "reject_combine_typed 0 0 0 80 80 = 0"
       (cat "exact (reject_combine_typed_accept_iff 0 0 0 80 80 (Or.inl rfl) (Or.inl rfl) (Or.inl rfl) "
            "(by decide) (by decide)).mpr (And.intro rfl (And.intro rfl (And.intro rfl (by omega))))"))
+    (make-Probe "hint-row-strict-p" "MlDsaNttExtracted" "crypto_mldsa_ntt" "(if (fx<= j prev)" "(if (fx< j prev)"
+      "hint_row_strict_p_iff" "hint_row_strict_p_eval"
+      "Not (hint_row_strict_p 3 (AVal.str [5, 5]) (.int 0) (.int 2) (.int (-1)) = aTrue)"
+      (cat "intro h; have hev := hint_row_strict_p_iff 3 [5, 5] 0 2 (-1) (by decide) (by decide) "
+           "(by decide) (by decide) (by decide) (by decide); "
+           "have heq : aBool (hintRowStrictNative [5, 5] 0 2 (-1)) = aTrue := Eq.trans hev.1.symm h; "
+           "have hbt : hintRowStrictNative [5, 5] 0 2 (-1) = true := "
+           "(by cases hb : hintRowStrictNative [5, 5] 0 2 (-1) with | true => rfl | false => rw [hb] at heq; cases heq); "
+           "have hs := hev.2.mp hbt; have hlt := hs.2 0 1 (by decide) (by decide) (by decide); "
+           "exact Nat.lt_irrefl 5 hlt"))
+    (make-Probe "zero-tail" "MlDsaNttExtracted" "crypto_mldsa_ntt" "(fx= (byte s i) 0)" "(fx<= (byte s i) 1)"
+      "zero_tail_iff" "zero_tail_eval"
+      "Not (zero_tail 2 (AVal.str [1]) (.int 0) (.int 1) = aTrue)"
+      (cat "intro h; have hev := zero_tail_iff 2 [1] 0 1 (by decide) (by decide) (by decide) (by decide); "
+           "have heq : aBool (zeroTailNative [1] 0 1) = aTrue := Eq.trans hev.1.symm h; "
+           "have hbt : zeroTailNative [1] 0 1 = true := "
+           "(by cases hb : zeroTailNative [1] 0 1 with | true => rfl | false => rw [hb] at heq; cases heq); "
+           "have hz := hev.2.mp hbt; have h0 := hz 0 (by decide) (by decide); "
+           "exact (by decide : Not ((1 : UInt8) = 0)) h0"))
+    (make-Probe "hint-scan-code" "MlDsaNttExtracted" "crypto_mldsa_ntt" "((fx< end used) 2)" "((fx< end (fx- used 1)) 2)"
+      "hint_scan_code_accept_iff" "hint_scan_code_eval"
+      "Not (hint_scan_code 6 (AVal.str [0, 0, 1, 0]) (.int 0) (.int 2) (.int 2) (.int 0) aTrue = AVal.int 0)"
+      (cat "intro h; have hev := hint_scan_code_accept_iff 6 [0, 0, 1, 0] 0 2 2 0 true (by decide) (by decide) "
+           "(by decide) (by decide) (by decide); "
+           "have heq : AVal.int (hintScanCodeNative [0, 0, 1, 0] 0 2 2 0 true) = AVal.int 0 := Eq.trans hev.1.symm h; "
+           "have hc1 := (hev.2.2.mp (AVal.int.inj heq)).2; unfold CanonicalHints at hc1; "
+           "simp only [show (0 : Nat) < 2 by decide, dite_true] at hc1; have hc2 := hc1.2.2.2; "
+           "unfold CanonicalHints at hc2; simp only [show (1 : Nat) < 2 by decide, dite_true] at hc2; "
+           "exact (by decide : Not (1 <= 0)) hc2.1"))
+    (make-Probe "hint-scan-code__weight" "MlDsaNttExtracted" "crypto_mldsa_ntt" "((fx> end omega) 1)" "((fx> end (fx+ omega 1)) 1)"
+      "hint_scan_code_canonical_weight" "hint_scan_code_eval"
+      "Not (hint_scan_code 6 (AVal.str [1, 2]) (.int 0) (.int 1) (.int 1) (.int 0) aTrue = AVal.int 0)"
+      (cat "intro h; have hw := (hint_scan_code_canonical_weight 6 [1, 2] 1 1 (by decide) (by decide) (by decide) h).2; "
+           "unfold encodedHintWeight at hw; simp only [show (0 : Nat) < 1 by decide, dite_true] at hw; "
+           "unfold encodedHintWeight at hw; simp only [show Not ((1 : Nat) < 1) by decide, dite_false] at hw; "
+           "exact (by decide : Not (([1, 2] : List UInt8)[1 + 0]!.toNat <= 1)) hw"))
+    (make-Probe "hint-scan-code__endpoint" "MlDsaNttExtracted" "crypto_mldsa_ntt" "((fx> end omega) 1)" "((fx> end omega) 2)"
+      "hint_scan_code_endpoint_reject_codes" ""
+      "hint_scan_code 6 (AVal.str [1, 2]) (.int 0) (.int 1) (.int 1) (.int 0) aTrue = AVal.int 1"
+      (cat "exact (hint_scan_code_endpoint_reject_codes 6 [1, 2] 0 1 1 0 aTrue "
+           "(by decide) (by decide) (by decide) (by decide) (by decide)).1 (by decide)"))
     (make-Probe "mlkem-q" "MlKemNttExtracted" "crypto_mlkem_ntt" "(def mlkem-q () -> i64 3329)" "(def mlkem-q () -> i64 3330)"
       "mlkem_q_eq" "" "crypto_mlkem_ntt_mlkem_q = AVal.int 3329" "")
     (make-Probe "compress-d" "MlKemNttExtracted" "crypto_mlkem_ntt"
@@ -158,6 +199,11 @@
       "tree_idx_step_next_sound" ""
       "tree_idx_step_next (make_treeidx (.int 0) (.int 8)) (.int 3) = make_treeidx (.int 0) (.int 1)"
       "exact (tree_idx_step_next_sound.1 0 8 3 (by decide) (by decide) (by decide) (by decide)).1")
+    (make-Probe "tree-idx-step-next__carry" "SlhDsaExtracted" "crypto_slhdsa_hash"
+      "(next-lo (fxor (fxshr lo hp) carry))" "(next-lo (fxshr lo hp))"
+      "tree_idx_step_next_sound" ""
+      "tree_idx_step_next (make_treeidx (.int 1) (.int 0)) (.int 3) = make_treeidx (.int 0) (.int 536870912)"
+      "exact (tree_idx_step_next_sound.1 1 0 3 (by decide) (by decide) (by decide) (by decide)).1")
     (make-Probe "bswap32-fx" "SlhDsaExtracted" "crypto_slhdsa_hash"
       "(fxor (fxshl (fxand x 255) 24)" "(fxor (fxshl (fxand x 255) 16)"
       "bswap32_fx_exact_involutive_bridge" ""
@@ -416,27 +462,44 @@
         (values nil m (cat "duplicate probe id: " (probe-id p)))
         (index-probes (cdr ps) (put m (probe-id p) p))))))
 
-;; Check every `probed` manifest entry references a real probe with exact matching (id, mod, file, sym).
-(def- verify-probed-reqs ((reqs (list ProbedReq)) (pmap (map str Probe)) (used (map str bool)))
-    -> (values bool (map str bool) str)
-  (if (null reqs)
+;; Base root/export symbol for a probe id (`sym` or `sym__tag`).
+(def- probe-base-sym ((pid str)) -> str
+  (nth 0 (s/split-str (string-downcase pid) "__")))
+
+;; Verify every comma-separated probe id listed on one `probed` manifest row.
+(def- verify-probed-id-list ((pids (list str)) (kind str) (owner str) (sym str) (rfile str)
+                             (pmap (map str Probe)) (used (map str bool))) -> (values bool (map str bool) str)
+  (if (null pids)
     (values t used "")
-    (let* ((r (car reqs)) (kind (probedreq-kind r)) (owner (probedreq-owner r))
-           (pid (probedreq-ref r)) (sym (probedreq-sym r)) (rfile (probedreq-file r)))
+    (let ((pid (car pids)))
       (if (not (has pmap pid))
-        (values nil used (cat "missing mandatory Wave A probe: " pid))
+        (values nil used (cat "missing mandatory Wave A/B probe: " pid))
         (let* ((p (get pmap pid))
                (want-file (cat "lib/" (probe-file p) ".aln"))
                (want-owner (if (equal kind "export-group") want-file (probe-mod p)))
                (file-ok (or (equal kind "root-group") (equal rfile want-file))))
           (cond
-            ((not (equal (string-downcase sym) (string-downcase (probe-id p))))
+            ((not (equal (string-downcase sym) (probe-base-sym (probe-id p))))
              (values nil used (cat "probed symbol mismatch for " pid ": " sym " vs " (probe-id p))))
             ((not (equal owner want-owner))
              (values nil used (cat "probe owner mismatch for " pid ": " owner " vs " want-owner)))
             ((not file-ok)
              (values nil used (cat "probe file mismatch for " pid ": " rfile " vs " want-file)))
-            (t (verify-probed-reqs (cdr reqs) pmap (put used pid t)))))))))
+            (t (verify-probed-id-list (cdr pids) kind owner sym rfile pmap (put used pid t)))))))))
+
+;; Check every `probed` manifest entry references real probe(s) with exact matching (id, mod, file, sym).
+(def- verify-probed-reqs ((reqs (list ProbedReq)) (pmap (map str Probe)) (used (map str bool)))
+    -> (values bool (map str bool) str)
+  (if (null reqs)
+    (values t used "")
+    (let* ((r (car reqs)) (kind (probedreq-kind r)) (owner (probedreq-owner r))
+           (pids (trim-syms (s/split-str (probedreq-ref r) ",") nil))
+           (sym (probedreq-sym r)) (rfile (probedreq-file r)))
+      (if (null pids)
+        (values nil used (cat "empty probe ref for " sym))
+        (bind ((ok bool) (used2 (map str bool)) (err str))
+          (verify-probed-id-list pids kind owner sym rfile pmap used)
+          (if ok (verify-probed-reqs (cdr reqs) pmap used2) (values nil used2 err)))))))
 
 ;; Map `src-file|lower-root` -> `mod` for all live extracted roots across `srcs` and `roots`.
 (def- add-file-roots-inner ((mod str) (src str) (roots (list str)) (m (map str str))) -> (map str str)
@@ -889,7 +952,7 @@
 ;; A fresh snapshot must include exactly the reviewed set of output modules.
 (def- prepare ((dir str) (lean LeanRun) (base str) (mods (list str)) (probe-count i64)) -> bool (!io !fs !exec !actors !try)
   (let* ((deps (list "ChaChaGhashAesProofs" "Field25519Proofs" "MlKemProofs" "Poly1305Proofs" "Ed25519Proofs"))
-         (_ (require-ok (and (fx= (len mods) 12) (fx= probe-count 26)) "incomplete probe inventory"))
+         (_ (require-ok (and (fx= (len mods) 12) (fx= probe-count 32)) "incomplete probe inventory"))
          (_ (mapcar (lambda ((m str)) (clean dir m)) mods))
          (_ (check-jobs lean (list (job lean base base "AlienPrelude" "AlienPrelude" t)) nil))
          (_ (check-jobs lean (list (job lean base base "AlienTypedPrelude" "AlienTypedPrelude" t)) nil)))
@@ -1189,6 +1252,147 @@
          (_ (require-ok (successes (cons (car rs) (after-mutants (len jobs) (cdr rs))) nil) "clean proofs")))
     (cdr rs)))
 
+;; Return true iff `form` is the symbol `name` (case-folded).
+(def- sym-is? ((form any) (name str)) -> bool
+  (and (symbolp form) (equal (string-downcase (str form)) name)))
+
+;; Return the last element of a non-empty proper list, or `(values nil nil)` on empty/improper list.
+(def- list-last ((xs any)) -> (values bool any)
+  (cond
+    ((not (pairp xs)) (values nil nil))
+    ((null (cdr xs)) (values t (car xs)))
+    (t (list-last (cdr xs)))))
+
+;; Find `(def- step-proofs ...)` among top-level / `(module ...)` / `(progn ...)` forms (never quoted forms).
+(def- find-step-proofs-def ((forms any)) -> (values bool any)
+  (if (not (pairp forms))
+    (values nil nil)
+    (let ((f (car forms)))
+      (cond
+        ((and (pairp f) (sym-is? (car f) "def-") (pairp (cdr f)) (sym-is? (car (cdr f)) "step-proofs"))
+         (values t f))
+        ((and (pairp f) (sym-is? (car f) "module") (pairp (cdr f)))
+         (bind ((ok bool) (hit any)) (find-step-proofs-def (cddr f))
+           (if ok (values t hit) (find-step-proofs-def (cdr forms)))))
+        ((and (pairp f) (sym-is? (car f) "progn"))
+         (bind ((ok bool) (hit any)) (find-step-proofs-def (cdr f))
+           (if ok (values t hit) (find-step-proofs-def (cdr forms)))))
+        (t (find-step-proofs-def (cdr forms)))))))
+
+;; Extract the `(t ...)` fallback clause body from a `(cond ...)` clause list.
+(def- cond-t-branch ((clauses any)) -> (values bool any)
+  (if (not (pairp clauses))
+    (values nil nil)
+    (let ((c (car clauses)))
+      (if (and (pairp c) (sym-is? (car c) "t") (pairp (cdr c)))
+        (list-last (cdr c))
+        (cond-t-branch (cdr clauses))))))
+
+;; Unwrap tail-position `let`/`let*`/`cond`-`t` forms to reach the returned `(->> ...)` chain.
+(def- unwrap-returned-thread ((expr any)) -> (values bool any)
+  (cond
+    ((not (pairp expr)) (values nil nil))
+    ((sym-is? (car expr) "->>") (values t expr))
+    ((or (sym-is? (car expr) "let") (sym-is? (car expr) "let*"))
+     (bind ((ok bool) (body any)) (list-last (cdr expr))
+       (if ok (unwrap-returned-thread body) (values nil nil))))
+    ((sym-is? (car expr) "cond")
+     (bind ((ok bool) (branch any)) (cond-t-branch (cdr expr))
+       (if ok (unwrap-returned-thread branch) (values nil nil))))
+    (t (values nil nil))))
+
+;; Skip leading `--lib-dir <str>` pairs in runner argv and require the positional script slot itself
+;; to be `"bench/verify/crypto/test-crypto-mutants.aln"` (not passed as a data arg to another script).
+(def- runner-argv-script-is-mutants? ((args any)) -> bool
+  (cond
+    ((not (pairp args)) nil)
+    ((and (stringp (car args)) (equal (car args) "--lib-dir")
+          (pairp (cdr args)) (stringp (car (cdr args))))
+     (runner-argv-script-is-mutants? (cdr (cdr args))))
+    (t (and (stringp (car args))
+            (equal (car args) "bench/verify/crypto/test-crypto-mutants.aln")))))
+
+;; Return true iff `cmd` is `(list runner [--lib-dir <str>]* "bench/verify/crypto/test-crypto-mutants.aln" ...)`.
+(def- cmd-runs-mutants-script? ((cmd any)) -> bool
+  (and (pairp cmd) (sym-is? (car cmd) "list")
+       (pairp (cdr cmd)) (sym-is? (car (cdr cmd)) "runner")
+       (runner-argv-script-is-mutants? (cdr (cdr cmd)))))
+
+;; Collect markers (even non-string ones, so duplicates are always counted) from direct `(step-into ...)`
+;; steps in the returned `(->> ...)` chain of `step-proofs`.
+(def- collect-thread-mutant-markers ((steps any) (acc (list any))) -> (list any)
+  (if (not (pairp steps))
+    acc
+    (let ((s (car steps)))
+      (if (and (pairp s) (sym-is? (car s) "step-into")
+               (pairp (cdr s)) (pairp (cdr (cdr s))) (pairp (cdr (cdr (cdr s))))
+               (null (cdr (cdr (cdr (cdr s)))))
+               (cmd-runs-mutants-script? (car (cdr (cdr s)))))
+        (collect-thread-mutant-markers (cdr steps) (cons (car (cdr (cdr (cdr s)))) acc))
+        (collect-thread-mutant-markers (cdr steps) acc)))))
+
+;; Parse `src` as Alien S-expressions and require `step-proofs`'s returned `->>` chain to contain
+;; exactly one `(step-into ...)` invoking `test-crypto-mutants.aln` in the runner script slot,
+;; with a string-literal marker matching `want`.
+(def- check-parent-gate-marker-src ((src str) (want str)) -> (values bool str)
+  (let ((parsed (try-parse-lisp src)))
+    (if (not (eq (at parsed 0) 'ok))
+      (values nil (cat "parent gate parse error: " (str (at parsed 1))))
+      (bind ((dok bool) (def-form any)) (find-step-proofs-def (at parsed 1))
+        (if (not dok)
+          (values nil "parent gate missing (def- step-proofs ...)")
+          (bind ((bok bool) (body any)) (list-last def-form)
+            (bind ((tok bool) (chain any)) (if bok (unwrap-returned-thread body) (values nil nil))
+              (if (or (not tok) (not (pairp (cdr chain))))
+                (values nil "parent gate step-proofs missing returned (->> ...) chain")
+                (let ((ms (collect-thread-mutant-markers (cdr (cdr chain)) nil)))
+                  (cond
+                    ((not (fx= (len ms) 1))
+                     (values nil (cat "expected 1 parent-gate mutants step-into call, found " (str (len ms)))))
+                    ((not (stringp (car ms)))
+                     (values nil "parent-gate mutants step-into marker must be a string literal"))
+                    ((not (equal (str (car ms)) want))
+                     (values nil (cat "parent-gate marker mismatch: got " (str (car ms)) " want " want)))
+                    (t (values t ""))))))))))))
+
+;; Verify `tests/crypto/run_verify_crypto.aln` consumes our exact `[PASS] crypto mutants:` banner,
+;; plus 4 negative controls: stale comment, quoted `step-into`, wrong script argv, and duplicate non-literal marker.
+(def- parent-gate-marker-control ((repo str) (probe-count i64) (mod-count i64)) -> bool (!fs-ro !try)
+  (let* ((k (str probe-count))
+         (want (cat "[PASS] crypto mutants: " k "/" k " killed across " (str mod-count) " outputs, 0 survived, 0 invalid"))
+         (bad (cat "[PASS] crypto mutants: " (str (fx- probe-count 1)) "/" (str (fx- probe-count 1))
+                   " killed across " (str mod-count) " outputs, 0 survived, 0 invalid"))
+         (argv-good "(list runner \"--lib-dir\" \"lib\" \"--lib-dir\" \"bench/verify\" \"bench/verify/crypto/test-crypto-mutants.aln\")")
+         (argv-other "(list runner \"tools/other.aln\" \"bench/verify/crypto/test-crypto-mutants.aln\")")
+         (step-good (cat "(step-into \"Live source mutations across all crypto extractions\"\n"
+                         "             " argv-good "\n"
+                         "             \"" want "\")"))
+         (step-dup (cat step-good "\n"
+                        "           (step-into \"dup\" " argv-good " dyn-marker)"))
+         (src (sh/read-file-or (cat repo "/tests/crypto/run_verify_crypto.aln") "")))
+    (bind ((ok bool) (err str)) (check-parent-gate-marker-src src want)
+      (let ((_ (require-ok ok (cat "parent gate tests/crypto/run_verify_crypto.aln: " err))))
+        (bind ((rok bool) (spoof str)) (vm/replace-unique src want bad)
+          (let* ((_ (require-ok rok "parent gate negative control edit"))
+                 (commented (cat ";; stale comment: \"" want "\"\n" spoof))
+                 (quoted (cat spoof "\n(def- spoof-q () -> any '(step-into \"q\" " argv-good " \"" want "\"))\n")))
+            (bind ((cok bool) (cerr str)) (check-parent-gate-marker-src commented want)
+              (let ((_ (require-ok (and (not cok) (s/contains cerr "parent-gate marker mismatch"))
+                         (cat "parent gate stale-comment control failed: " cerr))))
+                (bind ((qok bool) (qerr str)) (check-parent-gate-marker-src quoted want)
+                  (let ((_ (require-ok (and (not qok) (s/contains qerr "parent-gate marker mismatch"))
+                             (cat "parent gate quoted-form control failed: " qerr))))
+                    (bind ((aok bool) (other-src str)) (vm/replace-unique src argv-good argv-other)
+                      (let ((_ (require-ok aok "parent gate wrong-script edit")))
+                        (bind ((wok bool) (werr str)) (check-parent-gate-marker-src other-src want)
+                          (let ((_ (require-ok (and (not wok) (s/contains werr "found 0"))
+                                     (cat "parent gate wrong-script control failed: " werr))))
+                            (bind ((dok bool) (dup-src str)) (vm/replace-unique src step-good step-dup)
+                              (let ((_ (require-ok dok "parent gate duplicate-step edit")))
+                                (bind ((uok bool) (uerr str)) (check-parent-gate-marker-src dup-src want)
+                                  (require-ok (and (not uok) (s/contains uerr "found 2"))
+                                    (cat "parent gate duplicate non-literal control failed: " uerr)))))))))))))))))))
+
 ;; A successful compiler exit is mandatory for every regenerated module before testing proof failure.
 (def- run-suite ((repo str) (dir str) (lean LeanRun)) -> i64 (!io !fs !exec !actors !try)
   (let* ((base (crypto-base dir)) (pr (probes)) (ps (cons (control) pr)))
@@ -1197,6 +1401,8 @@
              (_ (print "[CONTROL] VERIFY_JOBS clamps to 1..4 without overflow"))
              (_ (cli-control))
              (_ (print "[CONTROL] malformed command lines rejected"))
+             (_ (parent-gate-marker-control repo (len pr) (len mods)))
+             (_ (print "[CONTROL] parent gate run_verify_crypto.aln marker matches probe count"))
              (_ (snapshot dir mod-set)))
         (bind ((cov-ok bool) (cov-msg str)) (reconcile-coverage repo dir pr)
           (let* ((_ (require-ok cov-ok (cat "coverage reconciliation: " cov-msg)))

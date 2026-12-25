@@ -70,7 +70,6 @@
         "bench/verify/crypto/Field25519Proofs.lean"
         "bench/verify/crypto/MlDsaNttExtracted.lean"
         "bench/verify/crypto/MlDsaNttExtractedProof.lean"
-        "bench/verify/crypto/MlDsaProofs.lean"
         "bench/verify/crypto/MlKemNttExtracted.lean"
         "bench/verify/crypto/MlKemNttExtractedProof.lean"
         "bench/verify/crypto/MlKemProofs.lean"
@@ -86,7 +85,6 @@
         "bench/verify/crypto/Scalar25519ExtractedProof.lean"
         "bench/verify/crypto/SlhDsaExtracted.lean"
         "bench/verify/crypto/SlhDsaExtractedProof.lean"
-        "bench/verify/crypto/SlhDsaProofs.lean"
         "bench/verify/crypto/TlsAndAsn1Proofs.lean"
         "bench/verify/crypto/TlsQuicKeyScheduleExtracted.lean"
         "bench/verify/crypto/TlsQuicKeyScheduleExtractedProof.lean"
@@ -555,7 +553,7 @@
              "[PASS] SlhDsaExtracted matches a fresh alien-lean extraction")
            (step-into "Live source mutations across all crypto extractions"
              (list runner "--lib-dir" "lib" "--lib-dir" "bench/verify" "bench/verify/crypto/test-crypto-mutants.aln")
-             "[PASS] crypto mutants: 26/26 killed across 12 outputs, 0 survived, 0 invalid")))))))
+             "[PASS] crypto mutants: 32/32 killed across 12 outputs, 0 survived, 0 invalid")))))))
 
 ;; Step 3 body for one extra suite: enforce its success marker or run the generic test modes.
 (def- extra-suite ((g Gate) (runner str) (alien str) (name str)) -> Gate (!io !fs-ro !exec !try)

@@ -292,14 +292,14 @@ Run either with `build/alien --strict-types --caps none --lib-dir lib --file <fi
 
 Alien's cryptography assurance is continuously enforced by [`make verify-crypto`](#6-the-make-verify-crypto-gate):
 
-- **Lean 4.36.0 kernel-checked proofs ([`AlienPrelude.lean`](../bench/verify/AlienPrelude.lean) + [`AlienTypedPrelude.lean`](../bench/verify/AlienTypedPrelude.lean) + `33` crypto files = `35` files / `1,830` public theorems, including `1,434` crypto public / `1,834` total):** All pass `run_verify.aln --verify-acr-file` with `0 sorry`, `0 axiom`, `0 opaque`, `0 native_decide`, `Init`/`Std` only, `-DwarningAsError=true`, and 100% `#print axioms` auditing. See the [proof inventory](designs/crypto/crypto-audit-scope.md#4-lean-4-proof-inventory-extraction-vs-reference-model) for exact per-file details:
+- **Lean 4.36.0 kernel-checked proofs ([`AlienPrelude.lean`](../bench/verify/AlienPrelude.lean) + [`AlienTypedPrelude.lean`](../bench/verify/AlienTypedPrelude.lean) + `31` crypto files = `33` files / `1,798` public theorems, including `1,402` crypto public / `1,803` total):** All pass `run_verify.aln --verify-acr-file` with `0 sorry`, `0 axiom`, `0 opaque`, `0 native_decide`, `Init`/`Std` only, `-DwarningAsError=true`, and 100% `#print axioms` auditing. See the [proof inventory](designs/crypto/crypto-audit-scope.md#4-lean-4-proof-inventory-extraction-vs-reference-model) for exact per-file details:
   - **12 zero-drift `alien-lean` extracted proof pairs:**
     [`Field25519ExtractedProof.lean`](../bench/verify/crypto/Field25519ExtractedProof.lean) (72),
     [`Scalar25519ExtractedProof.lean`](../bench/verify/crypto/Scalar25519ExtractedProof.lean) (23),
     [`P256ExtractedProof.lean`](../bench/verify/crypto/P256ExtractedProof.lean) (53 incl. SafeGCD
     `divsteps_26_invariants`),
     [`MlKemNttExtractedProof.lean`](../bench/verify/crypto/MlKemNttExtractedProof.lean) (57),
-    [`MlDsaNttExtractedProof.lean`](../bench/verify/crypto/MlDsaNttExtractedProof.lean) (87),
+    [`MlDsaNttExtractedProof.lean`](../bench/verify/crypto/MlDsaNttExtractedProof.lean) (92, incl. canonical FIPS 204 hint decoding),
     [`AesCtExtractedProof.lean`](../bench/verify/crypto/AesCtExtractedProof.lean) (67),
     [`Poly1305ExtractedProof.lean`](../bench/verify/crypto/Poly1305ExtractedProof.lean) (37),
     [`ChaChaGhashExtractedProof.lean`](../bench/verify/crypto/ChaChaGhashExtractedProof.lean) (55),
@@ -307,14 +307,12 @@ Alien's cryptography assurance is continuously enforced by [`make verify-crypto`
     (33), [`TlsSansIoExtractedProof.lean`](../bench/verify/crypto/TlsSansIoExtractedProof.lean) (32),
     [`NoiseExtractedProof.lean`](../bench/verify/crypto/NoiseExtractedProof.lean) (28), and
     [`SlhDsaExtractedProof.lean`](../bench/verify/crypto/SlhDsaExtractedProof.lean) (11, FIPS 205, 11/11 live-mutant-bound).
-  - **9 reference-model proof files:**
+  - **7 reference-model proof files:**
     [`Field25519Proofs.lean`](../bench/verify/crypto/Field25519Proofs.lean) (132),
     [`Ed25519Proofs.lean`](../bench/verify/crypto/Ed25519Proofs.lean) (71),
     [`Poly1305Proofs.lean`](../bench/verify/crypto/Poly1305Proofs.lean) (75),
     [`ChaChaGhashAesProofs.lean`](../bench/verify/crypto/ChaChaGhashAesProofs.lean) (196),
     [`MlKemProofs.lean`](../bench/verify/crypto/MlKemProofs.lean) (123),
-    [`MlDsaProofs.lean`](../bench/verify/crypto/MlDsaProofs.lean) (17),
-    [`SlhDsaProofs.lean`](../bench/verify/crypto/SlhDsaProofs.lean) (20, FIPS 205),
     [`TlsAndAsn1Proofs.lean`](../bench/verify/crypto/TlsAndAsn1Proofs.lean) (70), and
     [`QuicTlsStateProofs.lean`](../bench/verify/crypto/QuicTlsStateProofs.lean) (91).
 - **89,245+ live OpenSSL 3.5.9 / reference-oracle differential checks (`0 mismatches`):**
@@ -454,7 +452,7 @@ Each entry reflects the live state of the repository, distinguishing constant-ti
   - **CT & Verification:** Constant-time NTT/PQMul (`k = 1..4` via AVX2/NEON `i64-vec-pqmul`), Barrett `Compress_d`, FO implicit rejection, oblivious `ExpandS`/`SampleInBall`, combined reject mask (`--ct-check` + `--ct-leaf` audited across `k = 2, 3`); Lean 4 extracted NTT round-trips + 42,608-check SHA-3 / ML-KEM-512/768/1024 / hybrids driver (`diff_pqc_openssl.aln`) + 1,080 ML-DSA checks (945 OpenSSL).
 - **SLH-DSA (FIPS 205, all 12 SHA2/SHAKE `{128,192,256}{s,f}` sets):**
   - **Modules:** [`lib/crypto_slhdsa.aln`](../lib/crypto_slhdsa.aln), [`lib/crypto_slhdsa_hash.aln`](../lib/crypto_slhdsa_hash.aln), [`lib/crypto_slhdsa_internal.aln`](../lib/crypto_slhdsa_internal.aln), opt-in [`lib/crypto_slhdsa_secret.aln`](../lib/crypto_slhdsa_secret.aln)
-  - **CT & Verification:** Pure + Pre-Hash `HashSLH-DSA`, 4-lane AVX2 Keccak (`PRF4`/`F4`/`H4`), 344/344 bit-exact OpenSSL 3.5.9 diff checks, 18 offline KATs, 20/20 CT-taint checks across x86-64 & AArch64, and 20 Lean 4 proofs (`SlhDsaProofs.lean`).
+  - **CT & Verification:** Pure + Pre-Hash `HashSLH-DSA`, 4-lane AVX2 Keccak (`PRF4`/`F4`/`H4`), 344/344 bit-exact OpenSSL 3.5.9 diff checks, 18 offline KATs, 20/20 CT-taint checks across x86-64 & AArch64, and 11 live-mutant-bound extracted Lean 4 proofs ([`SlhDsaExtractedProof.lean`](../bench/verify/crypto/SlhDsaExtractedProof.lean)).
 - **HPKE + X-Wing (`0x647A`), Noise + Alien-defined Post-Quantum Hybrid Noise (`XX`/`IK`/`NK` over `25519+MLKEM{512,768,1024}`), `age`, X.509 / ML-DSA X.509, JWT/JWKS, RSA Verify:**
   - **Modules:** [`lib/crypto_hpke.aln`](../lib/crypto_hpke.aln), [`lib/noise.aln`](../lib/noise.aln), [`lib/noise_pq.aln`](../lib/noise_pq.aln), [`lib/age.aln`](../lib/age.aln), [`lib/x509*.aln`](../lib/x509.aln), [`lib/webauth*.aln`](../lib/webauth.aln)
   - **CT & Verification:** `--caps none` isolation (`0 B` classical Noise bloat), FIPS 203 Section 7.2/7.3
@@ -674,8 +672,8 @@ build/alien --strict-types -O2 --file tests/crypto/constant_time/ct_leaf_audit_t
 
 `make verify-crypto` ([`tests/crypto/run_verify_crypto.aln`](../tests/crypto/run_verify_crypto.aln)) is the canonical CI gate for Alien's cryptography stack. Set `VERIFY_CRYPTO_STRICT=1` so **any** `[SKIP]` fails closed.
 
-- **1. Lean 4.36.0 Proof & Extraction Gate (`make verify-crypto-lean`):** Verifies `AlienPrelude.lean` + `AlienTypedPrelude.lean` + all **33** files in [`bench/verify/crypto/`](../bench/verify/crypto/) (**35** files / **1,830** public theorems, including **1,434** crypto public theorems with **84** generated `AlienNative` typed-to-`AVal` bridges across 9 of the 10 `--typed` modules) in parallel (`0 sorry`, `0 axiom`, `#print axioms` audited), **9/9** live extraction drift checks, and **8/8** negative hand-edit rejections.
-  - `make verify-crypto-mutants` runs 26 live semantic-mutation controls across all 12 crypto extracted outputs (including 11/11 public theorems in `SlhDsaExtractedProof.lean`, not exhaustive mutation of all 186 registered roots yet), plus fail-closed export/root coverage reconciliation across all 21 production source files ([`crypto_coverage_manifest.txt`](../bench/verify/crypto/crypto_coverage_manifest.txt)). Each isolated edit must trigger extraction drift, an attributed proof error in the target theorem or a verified bridge dependency, and a kernel-checked counterexample bound to the frozen target statement. The `mlkem-q` accessor and compression rounding are tested independently.
+- **1. Lean 4.36.0 Proof & Extraction Gate (`make verify-crypto-lean`):** Verifies `AlienPrelude.lean` + `AlienTypedPrelude.lean` + all **31** files in [`bench/verify/crypto/`](../bench/verify/crypto/) (**33** files / **1,798** public theorems, including **1,402** crypto public theorems with **84** generated `AlienNative` typed-to-`AVal` bridges across 9 of the 10 `--typed` modules) in parallel (`0 sorry`, `0 axiom`, `#print axioms` audited), **9/9** live extraction drift checks, and **8/8** negative hand-edit rejections.
+  - `make verify-crypto-mutants` runs 32 live semantic-mutation controls across all 12 crypto extracted outputs (including 11/11 public theorems in `SlhDsaExtractedProof.lean` with separate low-word shift and cross-word carry kills, and 5/5 claim-specific kills across all 5 canonical ML-DSA hint-decoding theorems, not exhaustive mutation of all 189 registered roots yet), plus fail-closed export/root coverage reconciliation across all 21 production source files ([`crypto_coverage_manifest.txt`](../bench/verify/crypto/crypto_coverage_manifest.txt)). Each isolated edit must trigger extraction drift, an attributed proof error in the target theorem or a verified bridge dependency, and a kernel-checked counterexample bound to the frozen target statement. The `mlkem-q` accessor and compression rounding are tested independently.
 - **2. Pure & Linked Crypto Suites (`run_pkg_test.aln crypto`):** Compiles pure `--caps none --strict-types` modules standalone and runs functional, Wycheproof-style, ACVP-style, P-256, SLH-DSA (18 offline KATs), SHA-256/512 HW parity, BLAKE2b, SHA-1, and `dudect` suites across `-O1`, `-O2`, GC64K, and AArch64 QEMU.
 - **3. Hardening, `SecretSlot`, HW AEAD v2 & PQ X.509:** Runs `adversarial_cve_suite.aln`,
   [`aes_ct_test.aln`](../tests/crypto/constant_time/aes_ct_test.aln),

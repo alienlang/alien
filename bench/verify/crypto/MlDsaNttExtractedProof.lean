@@ -5,8 +5,9 @@
 
   The executable definitions come from the imported `MlDsaNttExtracted` module. These proofs check
   their semantics; source regeneration and byte-for-byte comparison are separate checks. The two
-  guarded Parts bridges hold for every `AValModel` interpretation. The remaining theorems do not
-  need an instance. The mask results describe values, not machine-level timing.
+  guarded Parts bridges and the five canonical hint-decoding theorems hold for every `AValModel`
+  interpretation. The remaining theorems do not need an instance. The mask results describe values,
+  not machine-level timing.
 
   1. Fixnum layer & AVal bridges. Every extracted 61-bit primitive (`sign-mask`, `eq-mask`, `select-mask`,
      `signed32`, `montgomery-reduce`, `reduce32`, `caddq`, `freeze`, `power2-round`, `decompose`, `make-hint`,
@@ -29,6 +30,11 @@
      Its inputs and outputs are polynomials represented by coefficient functions. The proof covers the bounded
      arithmetic for all 256 lanes. The builtin implementation, including vector mutation, offset and count
      handling, SIMD paths, and machine-code timing, is outside its scope.
+  9. Canonical FIPS 204 hint decoding (`hint-row-strict-p`, `zero-tail`, `hint-scan-code`). Total structural
+     typed references (`hintRowStrictNative`, `zeroTailNative`, `hintScanCodeNative`) bridged to the live
+     extracted `AVal` evaluators with fuel sufficiency, totality, complete `{0, 1, 2, 3}` scanner result
+     classification, strict ascending per-row indices (zero duplicates), zero-padded tail, `<= omega` weight,
+     and endpoint-over-row rejection precedence.
 -/
 
 import MlDsaNttExtracted
@@ -1932,6 +1938,652 @@ theorem layered_roundtrip (f : Nat → Int) (hf : ∀ i < 256, -Q < f i ∧ f i 
   rw [Int.one_mul] at hfinal
   exact ⟨hc, hfinal, hg⟩
 
+/-! ## Canonical FIPS 204 hint decoding (`hint_row_strict_p`, `zero_tail`, `hint_scan_code`) -/
+
+/-- Strict ascending order of hint byte indices in `s[pos..end_)` with every byte strictly above `prev`. -/
+def HintRowStrict (s : List UInt8) (pos end_ : Nat) (prev : Int) : Prop :=
+  (forall p, pos <= p -> p < end_ -> prev < (s[p]!.toNat : Int)) /\
+  (forall p q, pos <= p -> p < q -> q < end_ -> s[p]!.toNat < s[q]!.toNat)
+
+/-- All trailing hint index bytes in `s[i..end_)` are zero. -/
+def ZeroTail (s : List UInt8) (i end_ : Nat) : Prop :=
+  forall p, i <= p -> p < end_ -> s[p]! = 0
+
+/-- Canonical FIPS 204 hint encoding for rows `i..k`: nondecreasing endpoints bounded by `omega`,
+    strictly ascending per-row byte indices (no duplicates), and zero-padded tail `[finalEnd..omega)`. -/
+def CanonicalHints (s : List UInt8) (i k omega used : Nat) : Prop :=
+  if _h : i < k then
+    let e := s[omega + i]!.toNat
+    used <= e /\ e <= omega /\ HintRowStrict s used e (-1) /\
+      CanonicalHints s (i + 1) k omega e
+  else
+    ZeroTail s used omega
+termination_by k - i
+
+/-- Total structural typed reference for `hint-row-strict-p` (no fuel). -/
+def hintRowStrictNative (s : List UInt8) (pos end_ : Nat) (prev : Int) : Bool :=
+  if _h : pos < end_ then
+    let j : Int := (s[pos]!.toNat : Int)
+    if j <= prev then false else hintRowStrictNative s (pos + 1) end_ j
+  else true
+termination_by end_ - pos
+
+/-- Total structural typed reference for `zero-tail` (no fuel). -/
+def zeroTailNative (s : List UInt8) (i end_ : Nat) : Bool :=
+  if _h : i < end_ then
+    if s[i]!.toNat = 0 then zeroTailNative s (i + 1) end_ else false
+  else true
+termination_by end_ - i
+
+/-- Total structural typed reference for `hint-scan-code` (no fuel; returns `0`, `1`, `2`, or `3`). -/
+def hintScanCodeNative (s : List UInt8) (i k omega used : Nat) (rowOk : Bool) : Int :=
+  if _h : i < k then
+    let end_ := s[omega + i]!.toNat
+    if omega < end_ then 1
+    else if end_ < used then 2
+    else hintScanCodeNative s (i + 1) k omega end_ (rowOk && hintRowStrictNative s used end_ (-1))
+  else if rowOk && zeroTailNative s used omega then 0 else 3
+termination_by k - i
+
+/-- Final cumulative hint weight (the last row's endpoint, or `used` when `i >= k`). -/
+def encodedHintWeight (s : List UInt8) (i k omega used : Nat) : Nat :=
+  if _h : i < k then
+    encodedHintWeight s (i + 1) k omega s[omega + i]!.toNat
+  else
+    used
+termination_by k - i
+
+private theorem aCharCodeAt_str_nat (s : List UInt8) (i : Nat)
+    (hi : i < s.length) (hfix : (i : Int) < FX_HALF) :
+    aCharCodeAt (AVal.str s) (AVal.int i) = AVal.int (s[i]!.toNat) := by
+  have hf : aIsFix (i : Int) = true := (fix_iff (i : Int)).mpr (And.intro (by unfold FX_HALF; omega) hfix)
+  have hge : Not ((i : Int) < 0) := by omega
+  have hsome : s[i]? = some s[i]! := by
+    rw [List.getElem?_eq_getElem hi, List.getElem!_eq_getElem?_getD, List.getElem?_eq_getElem hi]
+    rfl
+  simp only [aCharCodeAt, hf, Bool.not_true, Bool.false_eq_true, ite_false, hge, Int.toNat_natCast, hsome]
+  rfl
+
+private theorem aGuard_t (c : Bool) (h : c = true) (v : AVal) : aGuard c v = v := by
+  subst h; rfl
+
+private theorem aGuardTy_str [AValModel] (s : List UInt8) (v : AVal) :
+    aGuardTy (aIsStr (AVal.str s)) (AVal.str s) v = v := rfl
+
+private theorem aRet61_t (v : AVal) (h : aIn61 v = true) : aRet61 v = v := by
+  simp only [aRet61, h, ite_true]
+
+private theorem ite_true_eq (a b : AVal) : (if true = true then a else b) = a := rfl
+
+private theorem ite_false_eq (a b : AVal) : (if false = true then a else b) = b := rfl
+
+private theorem aFxAdd_int (a b : Int) (ha : -FX_HALF <= a /\ a < FX_HALF) (hb : -FX_HALF <= b /\ b < FX_HALF)
+    (hs : -FX_HALF <= a + b /\ a + b < FX_HALF) :
+    aFxAdd (AVal.int a) (AVal.int b) = AVal.int (a + b) := by
+  have hfa : aIsFix a = true := (fix_iff a).mpr ha
+  have hfb : aIsFix b = true := (fix_iff b).mpr hb
+  simp only [aFxAdd, hfa, hfb, Bool.and_self, ite_true, fxAdd_exact a b ha hb hs]
+
+private theorem aFxGe_int (a b : Int) (ha : aIsFix a = true) (hb : aIsFix b = true) :
+    aFxGe (AVal.int a) (AVal.int b) = aBool (decide (a >= b)) := by
+  simp only [aFxGe, ha, hb, Bool.and_self, ite_true]
+
+private theorem aFxGt_int (a b : Int) (ha : aIsFix a = true) (hb : aIsFix b = true) :
+    aFxGt (AVal.int a) (AVal.int b) = aBool (decide (a > b)) := by
+  simp only [aFxGt, ha, hb, Bool.and_self, ite_true]
+
+private theorem aFxLt_int (a b : Int) (ha : aIsFix a = true) (hb : aIsFix b = true) :
+    aFxLt (AVal.int a) (AVal.int b) = aBool (decide (a < b)) := by
+  simp only [aFxLt, ha, hb, Bool.and_self, ite_true]
+
+private theorem aFxLe_int (a b : Int) (ha : aIsFix a = true) (hb : aIsFix b = true) :
+    aFxLe (AVal.int a) (AVal.int b) = aBool (decide (a <= b)) := by
+  simp only [aFxLe, ha, hb, Bool.and_self, ite_true]
+
+private theorem aFxEq_int (a b : Int) (ha : aIsFix a = true) (hb : aIsFix b = true) :
+    aFxEq (AVal.int a) (AVal.int b) = aBool (decide (a = b)) := by
+  simp only [aFxEq, ha, hb, Bool.and_self, ite_true]
+
+private theorem hint_row_strict_p_eval [AValModel] :
+    forall (n fuel : Nat) (s : List UInt8) (pos end_ : Nat) (prev : Int),
+      end_ - pos = n -> pos <= end_ -> end_ <= s.length -> (s.length : Int) < FX_HALF ->
+      -FX_HALF <= prev -> prev < FX_HALF -> n + 1 <= fuel ->
+      (hint_row_strict_p fuel (AVal.str s) (AVal.int pos) (AVal.int end_) (AVal.int prev) =
+        aBool (hintRowStrictNative s pos end_ prev) /\
+       (hintRowStrictNative s pos end_ prev = true <-> HintRowStrict s pos end_ prev)) := by
+  intro n
+  induction n with
+  | zero =>
+    intro fuel s pos end_ prev hn hle hlen hfix hplo hphi hfuel
+    cases fuel with
+    | zero => omega
+    | succ f =>
+      have heq : pos = end_ := by omega
+      subst heq
+      have hfx : FX_HALF = 1152921504606846976 := rfl
+      have hinp : aIn61 (AVal.int (pos : Int)) = true := (in61_iff _).mpr (And.intro (by omega) (by omega))
+      have hinpr : aIn61 (AVal.int prev) = true := (in61_iff _).mpr (And.intro hplo hphi)
+      have hfp : aIsFix (pos : Int) = true := (fix_iff _).mpr (And.intro (by omega) (by omega))
+      have hge_t : decide ((pos : Int) >= (pos : Int)) = true := decide_eq_true (Int.le_refl _)
+      have hnat : hintRowStrictNative s pos pos prev = true := by
+        unfold hintRowStrictNative
+        have hlt : Not (pos < pos) := Nat.lt_irrefl pos
+        simp only [hlt, dite_false]
+      have hstep : hint_row_strict_p (f + 1) (AVal.str s) (AVal.int pos) (AVal.int pos) (AVal.int prev) = aTrue := by
+        conv => lhs; unfold hint_row_strict_p
+        rw [aGuardTy_str, aGuard_t _ hinp, aGuard_t _ hinp, aGuard_t _ hinpr,
+            aFxGe_int _ _ hfp hfp, hge_t, aTruth_aBool, ite_true_eq]
+      rw [hstep, hnat]
+      exact And.intro rfl (Iff.intro (fun _ => And.intro (fun _ h1 h2 => by omega) (fun _ _ h1 h2 h3 => by omega)) (fun _ => rfl))
+  | succ m ih =>
+    intro fuel s pos end_ prev hn hle hlen hfix hplo hphi hfuel
+    cases fuel with
+    | zero => omega
+    | succ f =>
+      have hfx : FX_HALF = 1152921504606846976 := rfl
+      have hlt : pos < end_ := by omega
+      have hpos_len : pos < s.length := by omega
+      have hinp : aIn61 (AVal.int (pos : Int)) = true := (in61_iff _).mpr (And.intro (by omega) (by omega))
+      have hine : aIn61 (AVal.int (end_ : Int)) = true := (in61_iff _).mpr (And.intro (by omega) (by omega))
+      have hinpr : aIn61 (AVal.int prev) = true := (in61_iff _).mpr (And.intro hplo hphi)
+      have hfp : aIsFix (pos : Int) = true := (fix_iff _).mpr (And.intro (by omega) (by omega))
+      have hfe : aIsFix (end_ : Int) = true := (fix_iff _).mpr (And.intro (by omega) (by omega))
+      have hfpr : aIsFix prev = true := (fix_iff _).mpr (And.intro hplo hphi)
+      have hbyte := aCharCodeAt_str_nat s pos hpos_len (by omega)
+      have hbnat : s[pos]!.toNat < 256 := UInt8.toNat_lt _
+      have hfb : aIsFix ((s[pos]!.toNat : Nat) : Int) = true := (fix_iff _).mpr (And.intro (by omega) (by omega))
+      have hge_f : decide ((pos : Int) >= (end_ : Int)) = false := by
+        rw [decide_eq_false_iff_not]; omega
+      have hadd : aFxAdd (AVal.int (pos : Int)) (AVal.int 1) = AVal.int ((pos + 1 : Nat) : Int) := by
+        rw [aFxAdd_int _ _ (And.intro (by omega) (by omega)) (And.intro (by omega) (by omega))
+              (And.intro (by omega) (by omega))]
+        exact congrArg AVal.int (by omega)
+      by_cases hcmp : (s[pos]!.toNat : Int) <= prev
+      . have hle_t : decide ((s[pos]!.toNat : Int) <= prev) = true := decide_eq_true hcmp
+        have hnat : hintRowStrictNative s pos end_ prev = false := by
+          conv => lhs; unfold hintRowStrictNative
+          simp only [hlt, dite_true, hcmp, ite_true]
+        have hstep : hint_row_strict_p (f + 1) (AVal.str s) (AVal.int pos) (AVal.int end_) (AVal.int prev) = AVal.nil := by
+          conv => lhs; unfold hint_row_strict_p
+          rw [aGuardTy_str, aGuard_t _ hinp, aGuard_t _ hine, aGuard_t _ hinpr,
+              aFxGe_int _ _ hfp hfe, hge_f, aTruth_aBool, ite_false_eq]
+          dsimp only
+          rw [hbyte, aFxLe_int _ _ hfb hfpr, hle_t, aTruth_aBool, ite_true_eq]
+        rw [hstep, hnat]
+        refine And.intro rfl (Iff.intro (fun h => by cases h) ?_)
+        intro hs
+        have hgt := hs.1 pos (Nat.le_refl _) hlt
+        omega
+      . have hle_f : decide ((s[pos]!.toNat : Int) <= prev) = false := decide_eq_false hcmp
+        have hnat : hintRowStrictNative s pos end_ prev = hintRowStrictNative s (pos + 1) end_ (s[pos]!.toNat : Int) := by
+          conv => lhs; unfold hintRowStrictNative
+          simp only [hlt, dite_true, hcmp, ite_false]
+        have hstep :
+            hint_row_strict_p (f + 1) (AVal.str s) (AVal.int pos) (AVal.int end_) (AVal.int prev) =
+            hint_row_strict_p f (AVal.str s) (AVal.int (pos + 1 : Nat)) (AVal.int end_) (AVal.int s[pos]!.toNat) := by
+          conv => lhs; unfold hint_row_strict_p
+          rw [aGuardTy_str, aGuard_t _ hinp, aGuard_t _ hine, aGuard_t _ hinpr,
+              aFxGe_int _ _ hfp hfe, hge_f, aTruth_aBool, ite_false_eq]
+          dsimp only
+          rw [hbyte, aFxLe_int _ _ hfb hfpr, hle_f, aTruth_aBool, ite_false_eq, hadd]
+        rw [hstep, hnat]
+        have hrec := ih f s (pos + 1) end_ (s[pos]!.toNat : Int) (by omega) (by omega) hlen hfix (by omega) (by omega) (by omega)
+        refine And.intro hrec.1 (Iff.trans hrec.2 (Iff.intro ?_ ?_))
+        . intro hr
+          refine And.intro ?_ ?_
+          . intro p hp1 hp2
+            by_cases hpeq : p = pos
+            . subst hpeq; omega
+            . have hgt := hr.1 p (by omega) hp2; omega
+          . intro p q hp1 hpq hq2
+            by_cases hpeq : p = pos
+            . subst hpeq
+              have hgt := hr.1 q (by omega) hq2
+              omega
+            . exact hr.2 p q (by omega) hpq hq2
+        . intro hs
+          refine And.intro ?_ ?_
+          . intro p hp1 hp2
+            have hlt2 := hs.2 pos p (Nat.le_refl _) (by omega) hp2
+            omega
+          . intro p q hp1 hpq hq2
+            exact hs.2 p q (by omega) hpq hq2
+
+/-- Checked typed bridge, fuel sufficiency, totality, and `<->` semantics for live extracted
+    `hint_row_strict_p`: evaluates to `aBool (hintRowStrictNative ...)` and accepts iff all indices
+    in `s[pos..end_)` are strictly ascending and strictly above `prev` (zero duplicates). -/
+theorem hint_row_strict_p_iff [AValModel] (fuel : Nat) (s : List UInt8) (pos end_ : Nat) (prev : Int)
+    (hle : pos <= end_) (hlen : end_ <= s.length) (hfix : (s.length : Int) < FX_HALF)
+    (hplo : -FX_HALF <= prev) (hphi : prev < FX_HALF) (hfuel : end_ - pos + 1 <= fuel) :
+    hint_row_strict_p fuel (AVal.str s) (AVal.int pos) (AVal.int end_) (AVal.int prev) =
+      aBool (hintRowStrictNative s pos end_ prev) /\
+    (hintRowStrictNative s pos end_ prev = true <-> HintRowStrict s pos end_ prev) :=
+  hint_row_strict_p_eval (end_ - pos) fuel s pos end_ prev rfl hle hlen hfix hplo hphi hfuel
+
+private theorem zero_tail_eval [AValModel] :
+    forall (n fuel : Nat) (s : List UInt8) (i end_ : Nat),
+      end_ - i = n -> i <= end_ -> end_ <= s.length -> (s.length : Int) < FX_HALF ->
+      n + 1 <= fuel ->
+      (zero_tail fuel (AVal.str s) (AVal.int i) (AVal.int end_) =
+        aBool (zeroTailNative s i end_) /\
+       (zeroTailNative s i end_ = true <-> ZeroTail s i end_)) := by
+  intro n
+  induction n with
+  | zero =>
+    intro fuel s i end_ hn hle hlen hfix hfuel
+    cases fuel with
+    | zero => omega
+    | succ f =>
+      have heq : i = end_ := by omega
+      subst heq
+      have hfx : FX_HALF = 1152921504606846976 := rfl
+      have hini : aIn61 (AVal.int (i : Int)) = true := (in61_iff _).mpr (And.intro (by omega) (by omega))
+      have hfi : aIsFix (i : Int) = true := (fix_iff _).mpr (And.intro (by omega) (by omega))
+      have hge_t : decide ((i : Int) >= (i : Int)) = true := decide_eq_true (Int.le_refl _)
+      have hnat : zeroTailNative s i i = true := by
+        unfold zeroTailNative
+        have hlt : Not (i < i) := Nat.lt_irrefl i
+        simp only [hlt, dite_false]
+      have hstep : zero_tail (f + 1) (AVal.str s) (AVal.int i) (AVal.int i) = aTrue := by
+        conv => lhs; unfold zero_tail
+        rw [aGuardTy_str, aGuard_t _ hini, aGuard_t _ hini,
+            aFxGe_int _ _ hfi hfi, hge_t, aTruth_aBool, ite_true_eq]
+      rw [hstep, hnat]
+      exact And.intro rfl (Iff.intro (fun _ _ h1 h2 => by omega) (fun _ => rfl))
+  | succ m ih =>
+    intro fuel s i end_ hn hle hlen hfix hfuel
+    cases fuel with
+    | zero => omega
+    | succ f =>
+      have hfx : FX_HALF = 1152921504606846976 := rfl
+      have hlt : i < end_ := by omega
+      have hi_len : i < s.length := by omega
+      have hini : aIn61 (AVal.int (i : Int)) = true := (in61_iff _).mpr (And.intro (by omega) (by omega))
+      have hine : aIn61 (AVal.int (end_ : Int)) = true := (in61_iff _).mpr (And.intro (by omega) (by omega))
+      have hfi : aIsFix (i : Int) = true := (fix_iff _).mpr (And.intro (by omega) (by omega))
+      have hfe : aIsFix (end_ : Int) = true := (fix_iff _).mpr (And.intro (by omega) (by omega))
+      have hf0 : aIsFix (0 : Int) = true := (fix_iff _).mpr (And.intro (by omega) (by omega))
+      have hbyte := aCharCodeAt_str_nat s i hi_len (by omega)
+      have hbnat : s[i]!.toNat < 256 := UInt8.toNat_lt _
+      have hfb : aIsFix ((s[i]!.toNat : Nat) : Int) = true := (fix_iff _).mpr (And.intro (by omega) (by omega))
+      have hge_f : decide ((i : Int) >= (end_ : Int)) = false := by
+        rw [decide_eq_false_iff_not]; omega
+      have hadd : aFxAdd (AVal.int (i : Int)) (AVal.int 1) = AVal.int ((i + 1 : Nat) : Int) := by
+        rw [aFxAdd_int _ _ (And.intro (by omega) (by omega)) (And.intro (by omega) (by omega))
+              (And.intro (by omega) (by omega))]
+        exact congrArg AVal.int (by omega)
+      by_cases hbz : (s[i]!.toNat : Int) = 0
+      . have hbz_n : s[i]!.toNat = 0 := by omega
+        have heq_t : decide ((s[i]!.toNat : Int) = 0) = true := decide_eq_true hbz
+        have hnat : zeroTailNative s i end_ = zeroTailNative s (i + 1) end_ := by
+          conv => lhs; unfold zeroTailNative
+          simp only [hlt, dite_true, hbz_n, ite_true]
+        have hstep : zero_tail (f + 1) (AVal.str s) (AVal.int i) (AVal.int end_) =
+            zero_tail f (AVal.str s) (AVal.int (i + 1 : Nat)) (AVal.int end_) := by
+          conv => lhs; unfold zero_tail
+          rw [aGuardTy_str, aGuard_t _ hini, aGuard_t _ hine,
+              aFxGe_int _ _ hfi hfe, hge_f, aTruth_aBool, ite_false_eq,
+              hbyte, aFxEq_int _ _ hfb hf0, heq_t, aTruth_aBool, ite_true_eq, hadd]
+        rw [hstep, hnat]
+        have hrec := ih f s (i + 1) end_ (by omega) (by omega) hlen hfix (by omega)
+        have hbi0 : s[i]! = 0 := by
+          apply UInt8.eq_of_toBitVec_eq
+          apply BitVec.eq_of_toNat_eq
+          exact hbz_n
+        refine And.intro hrec.1 (Iff.trans hrec.2 (Iff.intro ?_ ?_))
+        . intro hz p hp1 hp2
+          by_cases hpeq : p = i
+          . subst hpeq; exact hbi0
+          . exact hz p (by omega) hp2
+        . intro hz p hp1 hp2
+          exact hz p (by omega) hp2
+      . have hbz_n : Not (s[i]!.toNat = 0) := by omega
+        have heq_f : decide ((s[i]!.toNat : Int) = 0) = false := decide_eq_false hbz
+        have hnat : zeroTailNative s i end_ = false := by
+          conv => lhs; unfold zeroTailNative
+          simp only [hlt, dite_true, hbz_n, ite_false]
+        have hstep : zero_tail (f + 1) (AVal.str s) (AVal.int i) (AVal.int end_) = AVal.nil := by
+          conv => lhs; unfold zero_tail
+          rw [aGuardTy_str, aGuard_t _ hini, aGuard_t _ hine,
+              aFxGe_int _ _ hfi hfe, hge_f, aTruth_aBool, ite_false_eq,
+              hbyte, aFxEq_int _ _ hfb hf0, heq_f, aTruth_aBool, ite_false_eq]
+        rw [hstep, hnat]
+        refine And.intro rfl (Iff.intro (fun h => by cases h) ?_)
+        intro hz
+        have h0 := hz i (Nat.le_refl _) hlt
+        have h0n : s[i]!.toNat = 0 := by rw [h0]; rfl
+        exact False.elim (hbz_n h0n)
+
+/-- Checked typed bridge, fuel sufficiency, totality, and `<->` semantics for live extracted
+    `zero_tail`: evaluates to `aBool (zeroTailNative ...)` and accepts iff every trailing padding
+    byte in `s[i..end_)` is zero. -/
+theorem zero_tail_iff [AValModel] (fuel : Nat) (s : List UInt8) (i end_ : Nat)
+    (hle : i <= end_) (hlen : end_ <= s.length) (hfix : (s.length : Int) < FX_HALF)
+    (hfuel : end_ - i + 1 <= fuel) :
+    zero_tail fuel (AVal.str s) (AVal.int i) (AVal.int end_) = aBool (zeroTailNative s i end_) /\
+    (zeroTailNative s i end_ = true <-> ZeroTail s i end_) :=
+  zero_tail_eval (end_ - i) fuel s i end_ rfl hle hlen hfix hfuel
+
+private theorem hint_scan_code_eval [AValModel] :
+    forall (rem fuel : Nat) (s : List UInt8) (i k omega used : Nat) (rowOk : Bool),
+      k - i = rem -> i <= k -> used <= omega -> omega + k <= s.length ->
+      (s.length : Int) < FX_HALF -> rem + omega + 2 <= fuel ->
+      (hint_scan_code fuel (AVal.str s) (AVal.int i) (AVal.int k) (AVal.int omega) (AVal.int used)
+        (aBool rowOk) = AVal.int (hintScanCodeNative s i k omega used rowOk) /\
+       (hintScanCodeNative s i k omega used rowOk = 0 \/
+        hintScanCodeNative s i k omega used rowOk = 1 \/
+        hintScanCodeNative s i k omega used rowOk = 2 \/
+        hintScanCodeNative s i k omega used rowOk = 3) /\
+       (hintScanCodeNative s i k omega used rowOk = 0 <->
+        rowOk = true /\ CanonicalHints s i k omega used)) := by
+  intro rem
+  induction rem with
+  | zero =>
+    intro fuel s i k omega used rowOk hrem hik hu hlen hfix hfuel
+    cases fuel with
+    | zero => omega
+    | succ f =>
+      have heq : i = k := by omega
+      subst heq
+      have hfx : FX_HALF = 1152921504606846976 := rfl
+      have hini : aIn61 (AVal.int (i : Int)) = true := (in61_iff _).mpr (And.intro (by omega) (by omega))
+      have hino : aIn61 (AVal.int (omega : Int)) = true := (in61_iff _).mpr (And.intro (by omega) (by omega))
+      have hinu : aIn61 (AVal.int (used : Int)) = true := (in61_iff _).mpr (And.intro (by omega) (by omega))
+      have hfi : aIsFix (i : Int) = true := (fix_iff _).mpr (And.intro (by omega) (by omega))
+      have hin0 : aIn61 (AVal.int 0) = true := (in61_iff _).mpr (And.intro (by omega) (by omega))
+      have hin3 : aIn61 (AVal.int 3) = true := (in61_iff _).mpr (And.intro (by omega) (by omega))
+      have hge_t : decide ((i : Int) >= (i : Int)) = true := decide_eq_true (Int.le_refl _)
+      have hnlt : Not (i < i) := Nat.lt_irrefl i
+      have hcan : CanonicalHints s i i omega used <-> ZeroTail s used omega := by
+        unfold CanonicalHints
+        simp only [hnlt, dite_false]
+      rw [hcan]
+      cases rowOk with
+      | false =>
+        have hnat : hintScanCodeNative s i i omega used false = 3 := by
+          unfold hintScanCodeNative
+          simp only [hnlt, dite_false, Bool.false_and, Bool.false_eq_true, ite_false]
+        have hstep : hint_scan_code (f + 1) (AVal.str s) (AVal.int i) (AVal.int i) (AVal.int omega)
+            (AVal.int used) (aBool false) = AVal.int 3 := by
+          conv => lhs; unfold hint_scan_code
+          rw [aGuardTy_str, aGuard_t _ hini, aGuard_t _ hini, aGuard_t _ hino, aGuard_t _ hinu,
+              aFxGe_int _ _ hfi hfi, hge_t, aTruth_aBool, ite_true_eq]
+          change aRet61 (if aTruth (if false = true then _ else AVal.nil) = true then AVal.int 0 else AVal.int 3) = AVal.int 3
+          rw [ite_false_eq]
+          change aRet61 (if false = true then AVal.int 0 else AVal.int 3) = AVal.int 3
+          rw [ite_false_eq, aRet61_t _ hin3]
+        rw [hstep, hnat]
+        exact And.intro rfl (And.intro (Or.inr (Or.inr (Or.inr rfl)))
+          (Iff.intro (fun h => by omega) (fun h => False.elim (Bool.false_ne_true h.1))))
+      | true =>
+        have hzt := zero_tail_eval (omega - used) f s used omega rfl hu (by omega) hfix (by omega)
+        cases hzb : zeroTailNative s used omega with
+        | true =>
+          have hzt_eq : zero_tail f (AVal.str s) (AVal.int used) (AVal.int omega) = aTrue := by
+            rw [hzt.1, hzb]; rfl
+          have hnat : hintScanCodeNative s i i omega used true = 0 := by
+            unfold hintScanCodeNative
+            simp only [hnlt, dite_false, hzb, Bool.and_self, ite_true]
+          have hstep : hint_scan_code (f + 1) (AVal.str s) (AVal.int i) (AVal.int i) (AVal.int omega)
+              (AVal.int used) (aBool true) = AVal.int 0 := by
+            conv => lhs; unfold hint_scan_code
+            rw [aGuardTy_str, aGuard_t _ hini, aGuard_t _ hini, aGuard_t _ hino, aGuard_t _ hinu,
+                aFxGe_int _ _ hfi hfi, hge_t, aTruth_aBool, ite_true_eq]
+            change aRet61 (if aTruth (if true = true then zero_tail f (AVal.str s) (AVal.int used) (AVal.int omega) else AVal.nil) = true then AVal.int 0 else AVal.int 3) = AVal.int 0
+            rw [ite_true_eq, hzt_eq]
+            change aRet61 (if true = true then AVal.int 0 else AVal.int 3) = AVal.int 0
+            rw [ite_true_eq, aRet61_t _ hin0]
+          rw [hstep, hnat]
+          exact And.intro rfl (And.intro (Or.inl rfl)
+            (Iff.intro (fun _ => And.intro rfl (hzt.2.mp hzb)) (fun _ => rfl)))
+        | false =>
+          have hzt_eq : zero_tail f (AVal.str s) (AVal.int used) (AVal.int omega) = AVal.nil := by
+            rw [hzt.1, hzb]; rfl
+          have hnat : hintScanCodeNative s i i omega used true = 3 := by
+            unfold hintScanCodeNative
+            simp only [hnlt, dite_false, hzb, Bool.true_and, Bool.false_eq_true, ite_false]
+          have hstep : hint_scan_code (f + 1) (AVal.str s) (AVal.int i) (AVal.int i) (AVal.int omega)
+              (AVal.int used) (aBool true) = AVal.int 3 := by
+            conv => lhs; unfold hint_scan_code
+            rw [aGuardTy_str, aGuard_t _ hini, aGuard_t _ hini, aGuard_t _ hino, aGuard_t _ hinu,
+                aFxGe_int _ _ hfi hfi, hge_t, aTruth_aBool, ite_true_eq]
+            change aRet61 (if aTruth (if true = true then zero_tail f (AVal.str s) (AVal.int used) (AVal.int omega) else AVal.nil) = true then AVal.int 0 else AVal.int 3) = AVal.int 3
+            rw [ite_true_eq, hzt_eq]
+            change aRet61 (if false = true then AVal.int 0 else AVal.int 3) = AVal.int 3
+            rw [ite_false_eq, aRet61_t _ hin3]
+          rw [hstep, hnat]
+          refine And.intro rfl (And.intro (Or.inr (Or.inr (Or.inr rfl))) (Iff.intro (fun h => by omega) ?_))
+          intro h
+          have ht := hzt.2.mpr h.2
+          rw [hzb] at ht
+          cases ht
+  | succ m ih =>
+    intro fuel s i k omega used rowOk hrem hik hu hlen hfix hfuel
+    cases fuel with
+    | zero => omega
+    | succ f =>
+      have hfx : FX_HALF = 1152921504606846976 := rfl
+      have hlt : i < k := by omega
+      have hidx_len : omega + i < s.length := by omega
+      have hini : aIn61 (AVal.int (i : Int)) = true := (in61_iff _).mpr (And.intro (by omega) (by omega))
+      have hink : aIn61 (AVal.int (k : Int)) = true := (in61_iff _).mpr (And.intro (by omega) (by omega))
+      have hino : aIn61 (AVal.int (omega : Int)) = true := (in61_iff _).mpr (And.intro (by omega) (by omega))
+      have hinu : aIn61 (AVal.int (used : Int)) = true := (in61_iff _).mpr (And.intro (by omega) (by omega))
+      have hfi : aIsFix (i : Int) = true := (fix_iff _).mpr (And.intro (by omega) (by omega))
+      have hfk : aIsFix (k : Int) = true := (fix_iff _).mpr (And.intro (by omega) (by omega))
+      have hfo : aIsFix (omega : Int) = true := (fix_iff _).mpr (And.intro (by omega) (by omega))
+      have hfu : aIsFix (used : Int) = true := (fix_iff _).mpr (And.intro (by omega) (by omega))
+      have hin1 : aIn61 (AVal.int 1) = true := (in61_iff _).mpr (And.intro (by omega) (by omega))
+      have hin2 : aIn61 (AVal.int 2) = true := (in61_iff _).mpr (And.intro (by omega) (by omega))
+      have hge_f : decide ((i : Int) >= (k : Int)) = false := by
+        rw [decide_eq_false_iff_not]; omega
+      have hadd_oi : aFxAdd (AVal.int (omega : Int)) (AVal.int (i : Int)) = AVal.int ((omega + i : Nat) : Int) := by
+        rw [aFxAdd_int _ _ (And.intro (by omega) (by omega)) (And.intro (by omega) (by omega))
+              (And.intro (by omega) (by omega))]
+        exact congrArg AVal.int (by omega)
+      have hadd_i1 : aFxAdd (AVal.int (i : Int)) (AVal.int 1) = AVal.int ((i + 1 : Nat) : Int) := by
+        rw [aFxAdd_int _ _ (And.intro (by omega) (by omega)) (And.intro (by omega) (by omega))
+              (And.intro (by omega) (by omega))]
+        exact congrArg AVal.int (by omega)
+      have hbyte := aCharCodeAt_str_nat s (omega + i) hidx_len (by omega)
+      have he_lt256 : s[omega + i]!.toNat < 256 := UInt8.toNat_lt _
+      have hfe : aIsFix ((s[omega + i]!.toNat : Nat) : Int) = true := (fix_iff _).mpr (And.intro (by omega) (by omega))
+      have hcan : CanonicalHints s i k omega used <->
+          (used <= s[omega + i]!.toNat /\ s[omega + i]!.toNat <= omega /\
+           HintRowStrict s used s[omega + i]!.toNat (-1) /\ CanonicalHints s (i + 1) k omega s[omega + i]!.toNat) := by
+        conv => lhs; unfold CanonicalHints
+        simp only [hlt, dite_true]
+      rw [hcan]
+      by_cases hgt : (s[omega + i]!.toNat : Int) > (omega : Int)
+      . have hgt_n : omega < s[omega + i]!.toNat := by omega
+        have hgt_t : decide ((s[omega + i]!.toNat : Int) > (omega : Int)) = true := decide_eq_true hgt
+        have hnat : hintScanCodeNative s i k omega used rowOk = 1 := by
+          conv => lhs; unfold hintScanCodeNative
+          simp only [hlt, dite_true, hgt_n, ite_true]
+        have hstep :
+            hint_scan_code (f + 1) (AVal.str s) (AVal.int i) (AVal.int k) (AVal.int omega)
+              (AVal.int used) (aBool rowOk) = AVal.int 1 := by
+          conv => lhs; unfold hint_scan_code
+          rw [aGuardTy_str, aGuard_t _ hini, aGuard_t _ hink, aGuard_t _ hino, aGuard_t _ hinu,
+              aFxGe_int _ _ hfi hfk, hge_f, aTruth_aBool, ite_false_eq]
+          dsimp only
+          rw [hadd_oi, hbyte, aFxGt_int _ _ hfe hfo, hgt_t, aTruth_aBool, ite_true_eq, aRet61_t _ hin1]
+        rw [hstep, hnat]
+        exact And.intro rfl (And.intro (Or.inr (Or.inl rfl)) (Iff.intro (fun h => by omega) (fun h => by omega)))
+      . have hgt_n : Not (omega < s[omega + i]!.toNat) := by omega
+        have hgt_f : decide ((s[omega + i]!.toNat : Int) > (omega : Int)) = false := decide_eq_false hgt
+        by_cases hlt_u : (s[omega + i]!.toNat : Int) < (used : Int)
+        . have hlt_un : s[omega + i]!.toNat < used := by omega
+          have hlt_t : decide ((s[omega + i]!.toNat : Int) < (used : Int)) = true := decide_eq_true hlt_u
+          have hnat : hintScanCodeNative s i k omega used rowOk = 2 := by
+            conv => lhs; unfold hintScanCodeNative
+            simp only [hlt, dite_true, hgt_n, ite_false, hlt_un, ite_true]
+          have hstep :
+              hint_scan_code (f + 1) (AVal.str s) (AVal.int i) (AVal.int k) (AVal.int omega)
+                (AVal.int used) (aBool rowOk) = AVal.int 2 := by
+            conv => lhs; unfold hint_scan_code
+            rw [aGuardTy_str, aGuard_t _ hini, aGuard_t _ hink, aGuard_t _ hino, aGuard_t _ hinu,
+                aFxGe_int _ _ hfi hfk, hge_f, aTruth_aBool, ite_false_eq]
+            dsimp only
+            rw [hadd_oi, hbyte, aFxGt_int _ _ hfe hfo, hgt_f, aTruth_aBool, ite_false_eq,
+                aFxLt_int _ _ hfe hfu, hlt_t, aTruth_aBool, ite_true_eq, aRet61_t _ hin2]
+          rw [hstep, hnat]
+          exact And.intro rfl (And.intro (Or.inr (Or.inr (Or.inl rfl))) (Iff.intro (fun h => by omega) (fun h => by omega)))
+        . have hlt_un : Not (s[omega + i]!.toNat < used) := by omega
+          have hlt_f : decide ((s[omega + i]!.toNat : Int) < (used : Int)) = false := decide_eq_false hlt_u
+          have he_lo : used <= s[omega + i]!.toNat := by omega
+          have he_hi : s[omega + i]!.toNat <= omega := by omega
+          have hrs := hint_row_strict_p_eval (s[omega + i]!.toNat - used) f s used s[omega + i]!.toNat (-1)
+            rfl he_lo (by omega) hfix (by omega) (by omega) (by omega)
+          have hnat : hintScanCodeNative s i k omega used rowOk =
+              hintScanCodeNative s (i + 1) k omega s[omega + i]!.toNat
+                (rowOk && hintRowStrictNative s used s[omega + i]!.toNat (-1)) := by
+            conv => lhs; unfold hintScanCodeNative
+            simp only [hlt, dite_true, hgt_n, ite_false, hlt_un, ite_false]
+          have hstep_base :
+              hint_scan_code (f + 1) (AVal.str s) (AVal.int i) (AVal.int k) (AVal.int omega)
+                (AVal.int used) (aBool rowOk) =
+              aRet61 (hint_scan_code f (AVal.str s) (AVal.int (i + 1 : Nat)) (AVal.int k) (AVal.int omega)
+                (AVal.int s[omega + i]!.toNat) (if aTruth (aBool rowOk) then
+                  hint_row_strict_p f (AVal.str s) (AVal.int used) (AVal.int s[omega + i]!.toNat) (AVal.int (-1)) else AVal.nil)) := by
+            conv => lhs; unfold hint_scan_code
+            rw [aGuardTy_str, aGuard_t _ hini, aGuard_t _ hink, aGuard_t _ hino, aGuard_t _ hinu,
+                aFxGe_int _ _ hfi hfk, hge_f, aTruth_aBool, ite_false_eq]
+            dsimp only
+            rw [hadd_oi, hbyte, aFxGt_int _ _ hfe hfo, hgt_f, aTruth_aBool, ite_false_eq,
+                aFxLt_int _ _ hfe hfu, hlt_f, aTruth_aBool, ite_false_eq, hadd_i1]
+          have hbool_arg :
+              (if aTruth (aBool rowOk) then
+                hint_row_strict_p f (AVal.str s) (AVal.int used) (AVal.int s[omega + i]!.toNat) (AVal.int (-1))
+              else AVal.nil) =
+              aBool (rowOk && hintRowStrictNative s used s[omega + i]!.toNat (-1)) := by
+            rw [aTruth_aBool, hrs.1]
+            cases rowOk with
+            | false => rfl
+            | true => simp only [ite_true, Bool.true_and]
+          have hrec := ih f s (i + 1) k omega s[omega + i]!.toNat
+            (rowOk && hintRowStrictNative s used s[omega + i]!.toNat (-1))
+            (by omega) (by omega) he_hi hlen hfix (by omega)
+          have hin_c : aIn61 (AVal.int (hintScanCodeNative s (i + 1) k omega s[omega + i]!.toNat
+              (rowOk && hintRowStrictNative s used s[omega + i]!.toNat (-1)))) = true := by
+            apply (in61_iff _).mpr
+            rcases hrec.2.1 with h0 | h1 | h2 | h3 <;> omega
+          rw [hstep_base, hbool_arg, hrec.1, aRet61_t _ hin_c, hnat]
+          refine And.intro rfl (And.intro hrec.2.1 (Iff.trans hrec.2.2 ?_))
+          cases rowOk with
+          | false =>
+            rw [Bool.false_and]
+            exact Iff.intro (fun h => False.elim (Bool.false_ne_true h.1)) (fun h => False.elim (Bool.false_ne_true h.1))
+          | true =>
+            rw [Bool.true_and]
+            exact Iff.intro
+              (fun h => And.intro rfl (And.intro he_lo (And.intro he_hi (And.intro (hrs.2.mp h.1) h.2))))
+              (fun h => And.intro (hrs.2.mpr h.2.2.2.1) h.2.2.2.2)
+
+/-- Checked typed bridge, fuel sufficiency, totality, complete `{0, 1, 2, 3}` scanner result
+    classification, and `<->` canonical acceptance characterization for live extracted
+    `hint_scan_code`. -/
+theorem hint_scan_code_accept_iff [AValModel] (fuel : Nat) (s : List UInt8) (i k omega used : Nat) (rowOk : Bool)
+    (hik : i <= k) (hu : used <= omega) (hlen : omega + k <= s.length)
+    (hfix : (s.length : Int) < FX_HALF) (hfuel : (k - i) + omega + 2 <= fuel) :
+    hint_scan_code fuel (AVal.str s) (AVal.int i) (AVal.int k) (AVal.int omega) (AVal.int used)
+      (aBool rowOk) = AVal.int (hintScanCodeNative s i k omega used rowOk) /\
+    (hintScanCodeNative s i k omega used rowOk = 0 \/
+     hintScanCodeNative s i k omega used rowOk = 1 \/
+     hintScanCodeNative s i k omega used rowOk = 2 \/
+     hintScanCodeNative s i k omega used rowOk = 3) /\
+    (hintScanCodeNative s i k omega used rowOk = 0 <->
+      rowOk = true /\ CanonicalHints s i k omega used) :=
+  hint_scan_code_eval (k - i) fuel s i k omega used rowOk rfl hik hu hlen hfix hfuel
+
+private theorem canonical_hints_weight_bound :
+    forall (rem : Nat) (s : List UInt8) (i k omega used : Nat),
+      k - i = rem -> i <= k -> used <= omega -> CanonicalHints s i k omega used ->
+      encodedHintWeight s i k omega used <= omega := by
+  intro rem
+  induction rem with
+  | zero =>
+    intro s i k omega used hrem hik hu _
+    have heq : i = k := by omega
+    subst heq
+    unfold encodedHintWeight
+    have hlt : Not (i < i) := Nat.lt_irrefl i
+    simp only [hlt, dite_false]
+    exact hu
+  | succ m ih =>
+    intro s i k omega used hrem hik hu hc
+    have hlt : i < k := by omega
+    conv at hc => unfold CanonicalHints
+    simp only [hlt, dite_true] at hc
+    conv => lhs; unfold encodedHintWeight
+    simp only [hlt, dite_true]
+    exact ih s (i + 1) k omega s[omega + i]!.toNat (by omega) (by omega) hc.2.1 hc.2.2.2
+
+/-- Every accepted hint encoding from `i = 0, used = 0` is canonical and has total cumulative encoded
+    hint weight `<= omega`. -/
+theorem hint_scan_code_canonical_weight [AValModel] (fuel : Nat) (s : List UInt8) (k omega : Nat)
+    (hlen : omega + k <= s.length) (hfix : (s.length : Int) < FX_HALF) (hfuel : k + omega + 2 <= fuel)
+    (hacc : hint_scan_code fuel (AVal.str s) (AVal.int 0) (AVal.int k) (AVal.int omega) (AVal.int 0) aTrue = AVal.int 0) :
+    CanonicalHints s 0 k omega 0 /\ encodedHintWeight s 0 k omega 0 <= omega := by
+  have hev := hint_scan_code_eval k fuel s 0 k omega 0 true (by omega) (Nat.zero_le k) (Nat.zero_le omega) hlen hfix (by omega)
+  have heq : AVal.int (hintScanCodeNative s 0 k omega 0 true) = AVal.int 0 := by
+    rw [<- hev.1]; exact hacc
+  have hc0 : hintScanCodeNative s 0 k omega 0 true = 0 := AVal.int.inj heq
+  have hc := hev.2.2.mp hc0
+  exact And.intro hc.2 (canonical_hints_weight_bound k s 0 k omega 0 (by omega) (Nat.zero_le k) (Nat.zero_le omega) hc.2)
+
+/-- First-row endpoint rejection codes: `hint_scan_code` returns `1` on an endpoint `> omega` and
+    `2` on a decreasing endpoint `< used` (preserving endpoint-check precedence over row-order errors). -/
+theorem hint_scan_code_endpoint_reject_codes [AValModel] (fuel : Nat) (s : List UInt8) (i k omega used : Nat)
+    (rowOk : AVal) (hlt : i < k) (hu : used <= omega) (hlen : omega + k <= s.length)
+    (hfix : (s.length : Int) < FX_HALF) (hfuel : 1 <= fuel) :
+    (omega < s[omega + i]!.toNat ->
+      hint_scan_code fuel (AVal.str s) (AVal.int i) (AVal.int k) (AVal.int omega) (AVal.int used) rowOk = AVal.int 1) /\
+    (s[omega + i]!.toNat <= omega -> s[omega + i]!.toNat < used ->
+      hint_scan_code fuel (AVal.str s) (AVal.int i) (AVal.int k) (AVal.int omega) (AVal.int used) rowOk = AVal.int 2) := by
+  cases fuel with
+  | zero => omega
+  | succ f =>
+    have hfx : FX_HALF = 1152921504606846976 := rfl
+    have hidx_len : omega + i < s.length := by omega
+    have hini : aIn61 (AVal.int (i : Int)) = true := (in61_iff _).mpr (And.intro (by omega) (by omega))
+    have hink : aIn61 (AVal.int (k : Int)) = true := (in61_iff _).mpr (And.intro (by omega) (by omega))
+    have hino : aIn61 (AVal.int (omega : Int)) = true := (in61_iff _).mpr (And.intro (by omega) (by omega))
+    have hinu : aIn61 (AVal.int (used : Int)) = true := (in61_iff _).mpr (And.intro (by omega) (by omega))
+    have hfi : aIsFix (i : Int) = true := (fix_iff _).mpr (And.intro (by omega) (by omega))
+    have hfk : aIsFix (k : Int) = true := (fix_iff _).mpr (And.intro (by omega) (by omega))
+    have hfo : aIsFix (omega : Int) = true := (fix_iff _).mpr (And.intro (by omega) (by omega))
+    have hfu : aIsFix (used : Int) = true := (fix_iff _).mpr (And.intro (by omega) (by omega))
+    have hin1 : aIn61 (AVal.int 1) = true := (in61_iff _).mpr (And.intro (by omega) (by omega))
+    have hin2 : aIn61 (AVal.int 2) = true := (in61_iff _).mpr (And.intro (by omega) (by omega))
+    have hge_f : decide ((i : Int) >= (k : Int)) = false := by
+      rw [decide_eq_false_iff_not]; omega
+    have hadd_oi : aFxAdd (AVal.int (omega : Int)) (AVal.int (i : Int)) = AVal.int ((omega + i : Nat) : Int) := by
+      rw [aFxAdd_int _ _ (And.intro (by omega) (by omega)) (And.intro (by omega) (by omega))
+            (And.intro (by omega) (by omega))]
+      exact congrArg AVal.int (by omega)
+    have hbyte := aCharCodeAt_str_nat s (omega + i) hidx_len (by omega)
+    have he_lt256 : s[omega + i]!.toNat < 256 := UInt8.toNat_lt _
+    have hfe : aIsFix ((s[omega + i]!.toNat : Nat) : Int) = true := (fix_iff _).mpr (And.intro (by omega) (by omega))
+    refine And.intro ?_ ?_
+    . intro hgt
+      have hgt_t : decide ((s[omega + i]!.toNat : Int) > (omega : Int)) = true := decide_eq_true (by omega)
+      conv => lhs; unfold hint_scan_code
+      rw [aGuardTy_str, aGuard_t _ hini, aGuard_t _ hink, aGuard_t _ hino, aGuard_t _ hinu,
+          aFxGe_int _ _ hfi hfk, hge_f, aTruth_aBool, ite_false_eq]
+      dsimp only
+      rw [hadd_oi, hbyte, aFxGt_int _ _ hfe hfo, hgt_t, aTruth_aBool, ite_true_eq, aRet61_t _ hin1]
+    . intro hle hlt_u
+      have hgt_f : decide ((s[omega + i]!.toNat : Int) > (omega : Int)) = false := by
+        rw [decide_eq_false_iff_not]; omega
+      have hlt_t : decide ((s[omega + i]!.toNat : Int) < (used : Int)) = true := decide_eq_true (by omega)
+      conv => lhs; unfold hint_scan_code
+      rw [aGuardTy_str, aGuard_t _ hini, aGuard_t _ hink, aGuard_t _ hino, aGuard_t _ hinu,
+          aFxGe_int _ _ hfi hfk, hge_f, aTruth_aBool, ite_false_eq]
+      dsimp only
+      rw [hadd_oi, hbyte, aFxGt_int _ _ hfe hfo, hgt_f, aTruth_aBool, ite_false_eq,
+          aFxLt_int _ _ hfe hfu, hlt_t, aTruth_aBool, ite_true_eq, aRet61_t _ hin2]
+
 end MlDsaNttExtractedProof
 
 #print axioms MlDsaNttExtractedProof.layered_roundtrip
@@ -2021,3 +2673,8 @@ end MlDsaNttExtractedProof
 #print axioms MlDsaNttExtractedProof.use_hint_aval
 #print axioms MlDsaNttExtractedProof.norm_step_aval
 #print axioms MlDsaNttExtractedProof.reject_combine_aval
+#print axioms MlDsaNttExtractedProof.hint_row_strict_p_iff
+#print axioms MlDsaNttExtractedProof.zero_tail_iff
+#print axioms MlDsaNttExtractedProof.hint_scan_code_accept_iff
+#print axioms MlDsaNttExtractedProof.hint_scan_code_canonical_weight
+#print axioms MlDsaNttExtractedProof.hint_scan_code_endpoint_reject_codes

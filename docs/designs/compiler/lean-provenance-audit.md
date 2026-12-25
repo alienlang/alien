@@ -51,13 +51,13 @@ Once wired into `check_pre_push.aln` via `--provenance-ratchet`, all newly added
 
 ## Snapshot Inventory Summary
 
-- **`--provenance-audit`** scans `bench/verify/` and `lib/`: 444 Lean files, including 154 generated files
+- **`--provenance-audit`** scans `bench/verify/` and `lib/`: 442 Lean files, including 154 generated files
   and preludes, two support libraries and tactics, and 14 negative fixtures.
-  - Of 274 proof files, 135 carry `extracted`, 6 carry `pinned-model` and 26 carry `design-spec`.
+  - Of 272 proof files, 135 carry `extracted`, 6 carry `pinned-model` and 24 carry `design-spec`.
   - The 107 untagged legacy files comprise 23 extracted, 10 pinned and 74 unpinned files. No tags are invalid.
-- **[Proof value](../../../bench/verify/audit_proof_value.aln)** covers 446 Lean files, including the U64
+- **[Proof value](../../../bench/verify/audit_proof_value.aln)** covers 444 Lean files, including the U64
   benchmark and diffusion driver outside those two trees. This structural audit records 154 quarantined
-  extracts, 173 support files and 119 debt files. No claims qualify for Tier A, Tier B-TV or Tier B-DIFF.
+  extracts, 173 support files and 117 debt files. No claims qualify for Tier A, Tier B-TV or Tier B-DIFF.
   It reports 23 resource overrides across 16 files.
 - **[Extraction manifest](../../../bench/verify/check-lean-extraction.aln)**: `--check-manifest` reports
   152 checks covering all registered extraction targets.
@@ -198,9 +198,9 @@ Grouped by owning Domain Sub-Orchestrator with each file's target burn-down tier
   - `bench/verify/alien_macro_proofs.lean` (hygienic `defmacro` staging soundness), `bench/verify/alien_s/DualBodyLeafContract.lean` (dual-body verified hardware leaf refinement contract), `bench/verify/c_model_proofs.lean` (C11 machine-model Workload 5 benchmark spec)
   - `bench/verify/tv/TvCompose.lean` (end-to-end TV stage composition), `bench/verify/tv/TvSemantics.lean` (AIR/MIR/Wasm operational semantics), `bench/verify/tv/x86/X64Sem.lean` (x86-64 ISA subset semantics), `bench/verify/tv/x86/X64Syntax.lean` (x86-64 instruction AST)
 
-### Quality/Crypto (10 files: 5 `extracted`, 0 `pinned-model`, 5 `design-spec`)
+### Quality/Crypto (historical baseline: 10 files; `MlDsaProofs.lean` and `SlhDsaProofs.lean` retired in Wave B)
 
-- **`extracted`** (pure `.aln`): `bench/verify/crypto/MlDsaProofs.lean` (ML-DSA sign/verify beyond `MlDsaNttExtracted`), `bench/verify/crypto/QuicTlsStateProofs.lean` (QUIC/TLS handshake state machine; key schedule already extracted), `bench/verify/crypto/SlhDsaProofs.lean` (SLH-DSA)
+- **`extracted`** (pure `.aln`): `bench/verify/crypto/MlDsaProofs.lean` (historical baseline; retired in Wave B -- see [`crypto-audit-scope.md`](../crypto/crypto-audit-scope.md#4-lean-4-proof-inventory-extraction-vs-reference-model)), `bench/verify/crypto/QuicTlsStateProofs.lean` (QUIC/TLS handshake state machine; key schedule already extracted), `bench/verify/crypto/SlhDsaProofs.lean` (historical baseline; retired in Wave B)
   - `bench/verify/crypto/TlsAndAsn1Proofs.lean` (TLS/ASN.1 logic; wire parsers already extracted in `tls13_checked`/`asn1_checked`), `bench/verify/playground/PlaygroundGuardProofs.lean` (playground guard, resource-cap policy)
 - **`design-spec`** (mathematical reference spec imported by the named extracted proof): `bench/verify/crypto/ChaChaGhashAesProofs.lean` (`AesCtExtractedProof.lean`, `ChaChaGhashExtractedProof.lean`), `bench/verify/crypto/Ed25519Proofs.lean` (`Scalar25519ExtractedProof.lean`)
   - `bench/verify/crypto/Field25519Proofs.lean` (`Field25519ExtractedProof.lean`), `bench/verify/crypto/MlKemProofs.lean` (`MlKemNttExtractedProof.lean`), `bench/verify/crypto/Poly1305Proofs.lean` (`Poly1305ExtractedProof.lean`)
