@@ -20,6 +20,7 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
 - The [AlienBrowser comparison with WKWebView and Mobile Safari](../bench/browser/README.md#wkwebview-and-mobile-safari-on-a-mac)
   now runs in pure Alien instead of Python. A failed Safari check exits 1, and the asset version follows the web app.
 - Accelerated AlienDW parallel/serial `Q1` and `Q2` and AlienDB `db-col-sum-where-ge` (`dw_q1`, `dw_q2`, and `db_multi_shard`) with AVX2 range-mask Dekker TwoSum, zero-flatten stripe binary search, flat worker-partial folding, and non-negative `i61` checked sum fast paths while preserving bit-exact `T=1..64` parity.
+- Bounded ACR slab cold-slot ledger growth (`acr_slab_cold_pages`) to `min(2048, ceil(acr_max_live / 510) + 16)` pages, moved cold-page `mmap`/`munmap` outside `acr_slab_lock` with bounded spare-page retention (`acr_slab_cold_spare`) on failed `munmap` and `--lib` teardown, and restored unpushed slots on `mmap` outage (`t80_acr_slab_cold_outage`).
 - Accelerated AArch64 NEON 2D blits (`u8-vec-blit-2d`), long string/buffer copies (`rt_w1d_str_append_copy_long`,
   `rt_w1d_join_copy_long`, `rt_w1d_u8_move`, `rt_w1d_strbuf_reserve`), dynamic `l.memcpy` loops, and lowered
   `v.packh` directly to single-instruction NEON `zip2.2d` (`v-zip2-d`) across the AArch64 ELF/Mach-O backends

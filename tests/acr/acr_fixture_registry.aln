@@ -269,7 +269,8 @@
           "t_r98_acr_jtbl_restore"
           "t_w65_peer_signal"
           "t74_acr_ets_packed"
-          "t77_acr_kill_blocking_waits"))
+          "t77_acr_kill_blocking_waits"
+          "t80_acr_slab_cold_outage"))
 
   ;; Sources a runner names directly: CLI, CFG, jump-table, fairness, QoS, scale, hook-stub rejections and the
   ;; alien-run fixture scripts.
