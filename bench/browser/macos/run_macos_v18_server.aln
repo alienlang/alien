@@ -1,0 +1,276 @@
+;;; bench/browser/macos/run_macos_v18_server.aln -- HTTP server of the AlienBrowser V18 shootout and Mobile Safari check.
+;;; It listens on an ephemeral port of 127.0.0.1, sends the pages of the shootout or the files of a web directory, and
+;;; keeps a log of all requests. run_macos_v18.aln compiles it with --acr, which brings the TCP runtime, and controls it
+;;; through its standard input and output:
+;;;   PAGE <id> "<html>" | WEB "<dir>" | MAXLOG <n> | MAXCONNS <n>
+;;;                                       what to send and bounds, one per line, then START; the answer is READY <port>
+;;;   LOG [since]                         the answer is LOG <n> <next> <dropped> and n request lines from offset since (default 0)
+;;;   DRAIN <ms>                          stop accepting and wait up to ms for open requests; DRAINED 1 or 0, then LOG
+;;; It ends at the end of its input, so it cannot outlive the runner, whatever ends that one.
+(import run_macos_v18_core :as core)
+(import acr_net :as net)
+(import result :as res)
+(import result_io :as rio)
+
+(type Log (list core/Entry))
+
+;; Answers of the log actor: the number of a new request or -1 after the server was closed, or a copy of the log with the
+;; number of open requests, absolute next id, and evicted count.
+(data Answer (Opened (id i64)) (Copied (entries Log) (inflight i64) (next-id i64) (dropped i64)))
+
+;; Messages to the log actor.
+(data Note
+  (Open (path str) (who (pid Answer)))
+  (Done (id i64) (status i64) (size i64) (sent i64))
+  (Copy (since i64) (who (pid Answer)))
+  (Shut))
+
+;; Messages to the accept loop: a connection worker ended, or stop accepting.
+(data AcceptMsg (ConnDone) (StopAccept))
+
+;; What to send and concurrency/retention bounds.
+(struct Site (pages (map str str)) (dir str) (max-log i64) (max-conns i64))
+
+;; A response: its status, the announced length and the body bytes sent.
+(struct Sent (status i64) (size i64) (bytes i64))
+
+;; ---- Log ----
+
+;; Entries of a log from id from through i inclusive, in order.
+(def- entries-range ((log (map i64 core/Entry)) (from i64) (i i64) (acc Log)) -> Log
+  (if (fx< i from) acc (entries-range log from (fx- i 1) (cons (map-get-or log i (core/make-entry "" nil 0 0 0)) acc))))
+
+;; Keep a bounded window of the log. base is the oldest retained id, n the next id, cap the retention limit, and
+;; inflight the count of requests that are still open.
+(def- keep-log ((log (map i64 core/Entry)) (base i64) (n i64) (cap i64) (inflight i64) (shut bool)) -> i64 !actors
+  (let (((note Note) (recv)))
+    (match note
+      ((Open path who)
+       (if shut
+         (progn (send who (Opened -1)) (keep-log log base n cap inflight shut))
+         (let* ((m1 (put log n (core/make-entry path nil 0 0 0))) (n1 (fx+ n 1)))
+           (send who (Opened n))
+           (if (fx> (fx- n1 base) cap)
+             (keep-log (del m1 base) (fx+ base 1) n1 cap (fx+ inflight 1) shut)
+             (keep-log m1 base n1 cap (fx+ inflight 1) shut)))))
+      ((Done id status size sent)
+       (let ((m1 (if (fx>= id base)
+                   (let ((e (map-get-or log id (core/make-entry "" nil 0 0 0))))
+                     (put log id (core/make-entry (core/entry-path e) t status size sent)))
+                   log)))
+         (keep-log m1 base n cap (fx- inflight 1) shut)))
+      ((Copy since who)
+       (let* ((from (if (fx> since base) since base))
+              (dropped (if (fx< since base) (fx- base since) 0))
+              (entries (if (fx>= from n) nil (entries-range log from (fx- n 1) nil))))
+         (send who (Copied entries inflight n dropped))
+         (keep-log log base n cap inflight shut)))
+      ((Shut) (keep-log log base n cap inflight t)))))
+
+;; Ask for a copy of the log from offset since and wait for it.
+(def- copy-log ((log (pid Note)) (since i64)) -> Answer !actors
+  (progn (send log (Copy since (self))) (let (((a Answer) (recv))) a)))
+
+;; ---- Responses ----
+
+;; Read a request head up to its blank line. Returns it with status 0, or the status that refuses it. "" with status 0
+;; is a connection without a request. The deadline is in ns.
+(def- read-head ((fd i64) (head str) (deadline i64)) -> (pair i64 str) !io
+  (let* ((left (fx/ (fx- deadline (sys-time-ns)) 1000000))
+         (more (if (fx> left 0) (net/acr-tcp-read-opt fd 4096 left) nil)))
+    (cond
+      ((null more) (cons (if (equal head "") 0 408) ""))
+      ((equal more "") (cons (if (equal head "") 0 400) ""))
+      (t
+       (let* ((from (if (fx> (len head) 3) (fx- (len head) 3) 0)) (all (cat head more)) (end (string-find all "\r\n\r\n" from)))
+         (cond
+           ((fx> (len all) 16384) (cons 431 ""))
+           ;; The parser refuses bytes behind the head, because a GET has no body.
+           ((fx>= end 0) (cons 0 all))
+           (t (read-head fd all deadline))))))))
+
+;; Send a text and return the number of bytes sent: all or none that count.
+(def- send-text ((fd i64) (text str)) -> i64 !io
+  (let ((n (net/acr-tcp-write-opt fd text 10000)))
+    (if (or (null n) (fx< n (len text))) 0 (len text))))
+
+;; Send a head and a body in one write. Returns the body bytes sent.
+(def- send-body ((fd i64) (status i64) (kind str) (body str)) -> i64 !io
+  (if (fx> (send-text fd (cat (core/response-head status kind (len body)) body)) 0) (len body) 0))
+
+;; Send size bytes of an open file from offset on, behind head. Returns the body bytes sent.
+(def- send-file ((conn i64) (fd i64) (head str) (size i64) (from i64)) -> i64 (!io !fs-ro)
+  (if (fx>= from size)
+    from
+    (let* ((left (fx- size from)) (part (fd-pread fd (if (fx< left 262144) left 262144) from)))
+      (if (or (not (stringp part)) (equal part "") (fx= (send-text conn (cat head part)) 0))
+        from
+        (send-file conn fd "" size (fx+ from (len part)))))))
+
+;; Open the file below a directory that the names lead to. Neither a directory in between nor the file may be a link,
+;; and the file must be regular. Consumes dir and returns a descriptor or -errno.
+(def- open-below ((dir i64) (names core/StrList)) -> i64 !fs
+  (if (or (fx< dir 0) (null names))
+    dir
+    (let ((next (fd-openat dir (car names) (if (null (cdr names)) 448 576) 0)))
+      (fd-close dir)
+      (open-below next (cdr names)))))
+
+;; Send a refusal.
+(def- refuse ((conn i64) (status i64)) -> Sent !io
+  (let ((body (core/error-text status)))
+    (make-sent status (len body) (send-body conn status "text/plain" body))))
+
+;; Send a file of the web directory, or 404.
+(def- send-static ((conn i64) (dir str) (names core/StrList) (kind str)) -> Sent (!io !fs !try)
+  (let ((fd (open-below (fd-open dir 512 0) names)))
+    (if (fx< fd 0)
+      (refuse conn 404)
+      (unwind-protect
+        (let* ((size (fd-size fd)) (head (core/response-head 200 kind size)))
+          (cond ((fx< size 0) (refuse conn 500))
+                ((fx= size 0) (send-text conn head) (make-sent 200 0 0))
+                (t (make-sent 200 size (send-file conn fd head size 0)))))
+        (fd-close fd)))))
+
+;; Answer a request.
+(def- answer ((conn i64) (site Site) (request core/Request)) -> Sent (!io !fs !try)
+  (match request
+    ((core/Refuse status _target) (refuse conn status))
+    ((core/Fetch target)
+     (match (core/route target (site-pages site) (not (equal (site-dir site) "")))
+       ((core/Page html) (make-sent 200 (len html) (send-body conn 200 "text/html; charset=utf-8" html)))
+       ((core/NoContent) (send-text conn (core/response-head 204 "" 0)) (make-sent 204 0 0))
+       ((core/Static names kind) (send-static conn (site-dir site) names kind))
+       ((core/Refused status) (refuse conn status))))))
+
+;; Target of a request for the log. One that cannot be read counts as a request too.
+(def- target-of ((request core/Request)) -> str
+  (match request
+    ((core/Fetch target) target)
+    ((core/Refuse _status target) (if (equal target "") "<malformed>" target))))
+
+;; Log a request, answer it and log the result, also when the handler fails. A server that was closed answers nothing.
+(def- handle ((conn i64) (site Site) (log (pid Note)) (request core/Request)) -> bool (!io !fs !actors !try)
+  (progn
+    (send log (Open (target-of request) (self)))
+    (let (((a Answer) (recv)))
+      (match a
+        ((Copied _entries _inflight _next _dropped) nil)
+        ((Opened id)
+         (if (fx< id 0)
+           nil
+           (let ((r (res/result-unwrap-or (rio/try-result (lambda () -> Sent (answer conn site request))) (make-sent 500 0 0))))
+             (send log (Done id (sent-status r) (sent-size r) (sent-bytes r)))
+             t)))))))
+
+;; Serve the one request of a connection and close it.
+(def- serve ((conn i64) (site Site) (log (pid Note))) -> bool (!io !fs !actors !try)
+  (unwind-protect
+    (let* ((r (read-head conn "" (fx+ (sys-time-ns) 5000000000))) (status (car r)) (head (cdr r)))
+      (cond ((not (fx= status 0)) (handle conn site log (core/Refuse status "")))
+            ((equal head "") nil)
+            (t (handle conn site log (core/parse-request head)))))
+    (net/acr-tcp-close conn)))
+
+;; Drain queued ConnDone/StopAccept notices, waiting up to wait-ms for the first when wait-ms > 0.
+(def- poll-accept ((active i64) (wait-ms i64)) -> (pair i64 bool) !actors
+  (let ((got (recv-timeout wait-ms)))
+    (if (null got)
+      (cons active nil)
+      (let (((m AcceptMsg) (cdr got)))
+        (match m
+          ((ConnDone) (poll-accept (if (fx> active 0) (fx- active 1) 0) 0))
+          ((StopAccept) (cons active t)))))))
+
+;; Accept connections up to the concurrency bound until StopAccept arrives, then close the listener and notify main.
+;; Excess connections queue in the kernel listen backlog until an active handler finishes.
+(def- accept-loop ((lfd i64) (site Site) (log (pid Note)) (main (pid Answer)) (active i64) (limit i64)) -> bool (!io !fs !actors !try)
+  (let* ((st (poll-accept active (if (fx>= active limit) 10 0))) (cur (car st)) (stop (cdr st)))
+    (cond
+      (stop (net/acr-tcp-close lfd) (send main (Opened -1)) t)
+      ((fx>= cur limit) (accept-loop lfd site log main cur limit))
+      (t
+       (let ((conn (net/acr-tcp-accept-opt lfd 100)))
+         (if (null conn)
+           (let* ((st2 (poll-accept cur 1)) (cur2 (car st2)) (stop2 (cdr st2)))
+             (if stop2
+               (progn (net/acr-tcp-close lfd) (send main (Opened -1)) t)
+               (accept-loop lfd site log main cur2 limit)))
+           (let (((me (pid AcceptMsg)) (self)))
+             (spawn (lambda () (unwind-protect (serve conn site log) (send me (ConnDone)))) nil)
+             (accept-loop lfd site log main (fx+ cur 1) limit))))))))
+
+;; ---- Control ----
+
+;; Write a text to the runner. A runner that is gone ends the server.
+(def- tell ((text str)) -> bool !io (write-stdout text))
+
+;; Lines of a log, in reverse order.
+(def- log-lines ((entries Log) (acc core/StrList)) -> core/StrList
+  (if (null entries) acc (log-lines (cdr entries) (cons (core/entry-line (car entries)) acc))))
+
+;; Send the log to the runner.
+(def- tell-log ((a Answer)) -> bool !io
+  (match a
+    ((Copied entries _inflight next-id dropped)
+     (tell (bytes-concat (cons (core/log-header (len entries) next-id dropped) (reverse (log-lines entries nil))))))
+    ((Opened _id) nil)))
+
+;; Wait until no request is open or the deadline in ns has passed. Returns the last copy of the log.
+(def- wait-idle ((log (pid Note)) (deadline i64)) -> Answer (!io !actors)
+  (let ((a (copy-log log 0)))
+    (match a
+      ((Copied _entries inflight _next _dropped)
+       (if (or (fx= inflight 0) (fx>= (sys-time-ns) deadline)) a (progn (recv-timeout 20) (wait-idle log deadline))))
+      ((Opened _id) a))))
+
+;; Refuse new requests, stop accepting, wait for open requests and send the log. Connections without a request count for
+;; nothing: once the log is shut, they get no answer.
+(def- drain ((log (pid Note)) (acceptor (pid AcceptMsg)) (ms i64)) -> bool (!io !actors)
+  (progn
+    (send log (Shut))
+    (send acceptor (StopAccept))
+    (let* (((_closed Answer) (recv)) (a (wait-idle log (fx+ (sys-time-ns) (fx* ms 1000000)))))
+      (match a
+        ((Copied _entries inflight _next _dropped) (tell (if (fx= inflight 0) "DRAINED 1\n" "DRAINED 0\n")) (tell-log a))
+        ((Opened _id) nil)))))
+
+;; Obey commands until the input ends. A command after DRAIN gets the log. Returns the exit status.
+(def- command-loop ((log (pid Note)) (acceptor (pid AcceptMsg)) (open bool)) -> i64 (!io !actors)
+  (let ((line (read-line)))
+    (if (null line)
+      0
+      (match (core/parse-command line)
+        ((core/SendLog since) (tell-log (copy-log log since)) (command-loop log acceptor open))
+        ((core/Drain ms) (if open (drain log acceptor ms) (tell-log (copy-log log 0))) (command-loop log acceptor nil))
+        ((core/Unknown) (print-err (cat (core/server-name) ": unknown command")) 2)))))
+
+;; Read the setup up to START, or nil when it is malformed.
+(def- read-setup ((pages (map str str)) (dir str) (max-log i64) (max-conns i64)) -> (? Site) !io
+  (let ((line (read-line)))
+    (if (null line)
+      nil
+      (match (core/parse-setup line)
+        ((core/AddPage path html) (read-setup (put pages path html) dir max-log max-conns))
+        ((core/WebRoot root) (read-setup pages root max-log max-conns))
+        ((core/MaxLog n) (read-setup pages dir n max-conns))
+        ((core/MaxConns n) (read-setup pages dir max-log n))
+        ((core/Start) (make-site pages dir max-log max-conns))
+        ((core/BadLine) nil)))))
+
+;; Listen and obey the runner.
+(def xa-cli-main () -> i64 (!io !fs !actors !try)
+  (let ((site (read-setup (map) "" 65536 64)) (listener (net/acr-tcp-listen-opt 0)))
+    (cond
+      ((null site) (print-err (cat (core/server-name) ": malformed setup")) 2)
+      ((or (null listener) (fx= (cdr listener) 0))
+       (print-err (cat (core/server-name) ": cannot listen; compile it with --acr"))
+       1)
+      (t
+       (let* (((log (pid Note)) (spawn (lambda () (keep-log (map) 0 0 (site-max-log site) 0 nil)) nil))
+              ((main (pid Answer)) (self))
+              (lfd (car listener))
+              ((acceptor (pid AcceptMsg)) (spawn (lambda () (accept-loop lfd site log main 0 (site-max-conns site))) nil)))
+         (tell (cat "READY " (str (cdr listener)) "\n"))
+         (command-loop log acceptor t))))))

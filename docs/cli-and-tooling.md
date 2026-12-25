@@ -3082,6 +3082,9 @@ All major subsystem and formal-verification runners support parallel execution a
 - **`make test-browser`:**
   - **Runner / Behavior:** `tests/browser/run_browser_tests.aln` (security, corpus, fuzz, wasm32, live loopback)
   - **Parallelism & Tier Knobs:** none
+- **`make test-browser-macos`:**
+  - **Runner / Behavior:** [`tests/browser/run_macos_v18_test.aln`](../tests/browser/run_macos_v18_test.aln) (suite of the V18 Mac benchmark runner with stand-ins for the Mac programs; also part of `make test-browser`)
+  - **Parallelism & Tier Knobs:** none
 - **`make test-pgo`:**
   - **Runner / Behavior:** `tests/pgo/run_pgo_tests.aln` (Proof-Safe PGO T1-T6 verification suite covering zero-delta inactive and neutral controls, fail-closed Class A parser and CLI rejection plus mutation fuzzing, Layer 1/2A/2B/3 independent verification, runtime exclusion, consumer and Pettis-Hansen scaling, `--pgo-emit-marks` real AIR-L opcode buckets and Tier-1/2/3 binding, and `tools/scripts/alien-pgo-profile.aln` converter/security matrix)
   - **Parallelism & Tier Knobs:** none

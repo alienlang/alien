@@ -6,6 +6,8 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
 
 ## Unreleased
 
+- The [AlienBrowser comparison with WKWebView and Mobile Safari](../bench/browser/README.md#wkwebview-and-mobile-safari-on-a-mac)
+  now runs in pure Alien instead of Python. A failed Safari check exits 1, and the asset version follows the web app.
 - Accelerated AArch64 NEON 2D blits (`u8-vec-blit-2d`), long string/buffer copies (`rt_w1d_str_append_copy_long`,
   `rt_w1d_join_copy_long`, `rt_w1d_u8_move`, `rt_w1d_strbuf_reserve`), dynamic `l.memcpy` loops, and lowered
   `v.packh` directly to single-instruction NEON `zip2.2d` (`v-zip2-d`) across the AArch64 ELF/Mach-O backends
