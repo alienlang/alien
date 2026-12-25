@@ -1391,30 +1391,159 @@
     fails
     (sdk-c-run-modes pre env bin tag (cdr ms) (+ fails (sdk-c-run-mode pre env bin tag (car ms))))))
 
-;; Links amm_core.c and the header/pthread SDK bridge with the Pure-Alien driver, Alien --lib, and Typed Alien-S leaf
-;; objects under -std=c11 -O2 -Wall -Wextra -Werror -Wpedantic; returns the binary path or "" (after a [FAIL]).
-(def- sdk-c-link ((cc str) (wdir str) (objs (list str)) (prof str) (tag str) (flags (list str))) -> str (!io !fs-ro !exec)
-  (let* ((bin (sh/path-join wdir (cat "sdk_c_" tag)))
-         (c (sh/exec-cmd (append (list (timeout-path) "180" cc "-std=c11" "-O2" "-DNDEBUG" "-Wall" "-Wextra" "-Werror"
-                                       "-Wpedantic" "-D_DEFAULT_SOURCE" "-D_DARWIN_C_SOURCE" (cat "-DAMM_PROFILE=" prof) "-Iext/media_mobile/core")
-                                 (append flags (append (list "ext/media_mobile/core/amm_core.c" "tests/media/sdk_c_test.c")
-                                                       (append objs (list "-lpthread" "-lm" "-o" bin))))) "")))
-    (if (= (at c 0) 0)
-      bin
-      (progn (print (cat "[FAIL] sdk_c " tag " C compile/link failed")) (show (at c 1) (at c 2)) ""))))
+;; C11 -fsyntax-only ABI header pin: verifies amm_core.h sizeof/offsetof (including -fshort-enums), all public
+;; amm_* prototype signatures, AmmTestHooks layout under AMM_TESTING, and <pthread.h>/<dlfcn.h>/<sys/mman.h> constants.
+(def- sdk-c-check-header ((cc str) (prof str) (tag str) (flags (list str))) -> i64 (!io !exec)
+  (let* ((probe (cat "#include <dlfcn.h>\n#include <pthread.h>\n#include <stddef.h>\n"
+                     "#include <sys/mman.h>\n#include <sys/utsname.h>\n#include \"amm_core.h\"\n"
+                     "#define O(T, F) offsetof(Amm##T, F)\n"
+                     "_Static_assert(sizeof(pthread_mutex_t) <= 128 && sizeof(pthread_cond_t) <= 112"
+                     " && sizeof(pthread_t) == 8, \"pthread sizes\");\n"
+                     "_Static_assert(RTLD_LAZY == 1, \"RTLD_LAZY\");\n"
+                     "_Static_assert(sizeof(AmmError) == 4 && sizeof(AmmPixelFormat) == 4 && sizeof(AmmContainerFormat) == 4, \"enum sizes\");\n"
+                     "_Static_assert(O(Limits, struct_size) == 0 && O(Limits, max_width) == 4 && O(Limits, max_height) == 8"
+                     " && O(Limits, max_pixels) == 16 && O(Limits, max_bytes) == 24 && O(Limits, max_frames) == 32"
+                     " && O(Limits, max_input_bytes) == 36 && O(Limits, max_output_bytes) == 40 && O(Limits, auto_orient) == 44"
+                     " && sizeof(AmmLimits) == 48, \"AmmLimits\");\n"
+                     "_Static_assert(O(Image, struct_size) == 0 && O(Image, data) == 8 && O(Image, len) == 16 && O(Image, width) == 24"
+                     " && O(Image, height) == 28 && O(Image, channels) == 32 && O(Image, pixel_format) == 36 && O(Image, orientation) == 40"
+                     " && O(Image, orientation_applied) == 41 && sizeof(AmmImage) == 48, \"AmmImage\");\n"
+                     "_Static_assert(sizeof(AmmProbe) == 24 && O(Probe, format) == 4 && O(Probe, width) == 8 && O(Probe, height) == 12"
+                     " && O(Probe, channels) == 16 && O(Probe, bit_depth) == 17 && O(Probe, interlaced) == 18 && O(Probe, progressive) == 19"
+                     " && O(Probe, orientation) == 20, \"AmmProbe\");\n"
+                     "_Static_assert(sizeof(AmmMeta) == 56 && O(Meta, icc_data) == 8 && O(Meta, icc_len) == 16 && O(Meta, exif_data) == 24"
+                     " && O(Meta, exif_len) == 32 && O(Meta, xmp_data) == 40 && O(Meta, xmp_len) == 48, \"AmmMeta\");\n"
+                     "#ifdef __APPLE__\n"
+                     "_Static_assert((PROT_READ | PROT_WRITE) == 3 && (MAP_PRIVATE | MAP_ANON) == 4098, \"mmap\");\n"
+                     "_Static_assert(PTHREAD_CANCEL_DISABLE == 0, \"PTHREAD_CANCEL_DISABLE\");\n"
+                     "#else\n"
+                     "_Static_assert((PROT_READ | PROT_WRITE) == 3 && (MAP_PRIVATE | MAP_ANON) == 34, \"mmap\");\n"
+                     "_Static_assert(PTHREAD_CANCEL_DISABLE == 1, \"PTHREAD_CANCEL_DISABLE\");\n"
+                     "_Static_assert(offsetof(struct utsname, sysname) == 0 && offsetof(struct utsname, machine) == 260, \"utsname\");\n"
+                     "#endif\n"
+                     "uint32_t (*p_abi)(void) = amm_abi_version;\n"
+                     "void (*p_ii)(AmmImage *) = amm_image_init;\n"
+                     "void (*p_pi)(AmmProbe *) = amm_probe_init;\n"
+                     "void (*p_mi)(AmmMeta *) = amm_meta_init;\n"
+                     "void (*p_mf)(AmmMeta *) = amm_meta_free;\n"
+                     "AmmLimits (*p_lim)(void) = amm_limits_default;\n"
+                     "AmmError (*p_dec)(const uint8_t *, size_t, const AmmLimits *, AmmImage *) = amm_decode;\n"
+                     "AmmError (*p_exif)(const uint8_t *, size_t, uint8_t *) = amm_exif_orientation;\n"
+                     "uint8_t (*p_tiff)(const uint8_t *, size_t) = amm_exif_tiff_orientation;\n"
+                     "AmmError (*p_enc)(const uint8_t *, size_t, uint32_t, uint32_t, AmmPixelFormat, AmmContainerFormat, uint8_t, const AmmLimits *, uint8_t **, size_t *) = amm_encode;\n"
+                     "AmmError (*p_nv)(const uint8_t *, size_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint8_t *, size_t) = amm_camera_nv21_grade;\n"
+                     "AmmError (*p_pr)(const uint8_t *, size_t, AmmProbe *) = amm_probe;\n"
+                     "AmmError (*p_reg)(const uint8_t *, size_t, uint32_t, uint32_t, uint32_t, uint32_t, const AmmLimits *, AmmImage *) = amm_decode_region;\n"
+                     "AmmError (*p_meta)(const uint8_t *, size_t, AmmMeta *) = amm_extract_meta;\n"
+                     "AmmError (*p_th)(const uint8_t *, size_t, uint32_t, uint32_t, const AmmLimits *, AmmImage *) = amm_decode_thumbnail;\n"
+                     "const char *(*p_err)(void) = amm_last_error;\n"
+                     "AmmError (*p_shut)(void) = amm_shutdown;\n"
+                     "void (*p_if)(AmmImage *) = amm_image_free;\n"
+                     "void (*p_bf)(uint8_t *) = amm_buffer_free;\n"
+                     "#ifdef AMM_TESTING\n"
+                     "_Static_assert(sizeof(AmmTestHooks) == 40 && offsetof(AmmTestHooks, fail_pthread_create) == 0"
+                     " && offsetof(AmmTestHooks, fail_lib_init) == 4 && offsetof(AmmTestHooks, delay_start_ms) == 8"
+                     " && offsetof(AmmTestHooks, delay_cmd_ms) == 12 && offsetof(AmmTestHooks, force_trap_once) == 16"
+                     " && offsetof(AmmTestHooks, fail_teardown) == 20 && offsetof(AmmTestHooks, on_starting_hook) == 24"
+                     " && offsetof(AmmTestHooks, on_cmd_enter_hook) == 32, \"AmmTestHooks\");\n"
+                     "void (*p_hooks)(const AmmTestHooks *) = amm_test_set_hooks;\n"
+                     "void (*p_reset)(void) = amm_test_reset_after_shutdown;\n"
+                     "#endif\n"))
+         (r (sh/exec-cmd (append (list (timeout-path) "60" cc "-std=c11" "-fsyntax-only" "-Wall" "-Wextra" "-Werror"
+                                       "-Wpedantic" "-D_DEFAULT_SOURCE" "-D_DARWIN_C_SOURCE" (cat "-DAMM_PROFILE=" prof)
+                                       "-Iext/media_mobile/core")
+                                 (append flags (list "-x" "c" "-"))) probe)))
+    (if (= (at r 0) 0)
+      0
+      (progn (print (cat "[FAIL] sdk_c " tag " header ABI check failed")) (show (at r 1) (at r 2)) 1))))
 
-;; One configuration (cfg = tag cc prof flags modes): links and runs every mode; returns failures.
-(def- sdk-c-config ((wdir str) (drv str) (leaf str) (cfg (list any)) (env (list any))) -> i64 (!io !fs-ro !exec)
-  (let* ((prof (nth 2 cfg))
+;; True on Linux hosts where -rdynamic exports executable symbols for dlopen(NULL).
+(def- sdk-linux-host-p () -> bool !exec
+  (fx>= (string-find (at (sh/exec-cmd (list "uname" "-s") "") 1) "Linux" 0) 0))
+
+;; Compiles and runs a tiny stdin C11 runtime probe against core-obj + lib/leaf objects to verify the public
+;; by-value C ABI of amm_limits_default() on every ISA (both SysV x86-64 rdi sret and AAPCS64 x8 sret).
+(def- sdk-c-check-limits-default ((cc str) (wdir str) (core-obj str) (lib-obj str) (leaf str) (prof str) (tag str)
+                                  (flags (list str)) (env (list any))) -> i64 (!io !fs-ro !exec)
+  (let* ((bin (sh/path-join wdir (cat "sdk_c_lim_" tag)))
+         (src (cat "#include \"amm_core.h\"\n"
+                   "int main(void) {\n"
+                   "  AmmLimits l = amm_limits_default();\n"
+                   "  return (l.struct_size == 48U && l.max_width == 16384U && l.max_height == 16384U"
+                   " && l.max_pixels == 16777216ULL && l.max_bytes == 67108864ULL && l.max_frames == 64U"
+                   " && l.max_input_bytes == 67108864U && l.max_output_bytes == 67108864U"
+                   " && l.auto_orient == 1U) ? 0 : 1;\n"
+                   "}\n"))
+         (c (sh/exec-cmd (append (list (timeout-path) "120" cc "-std=c11" "-O2" "-DNDEBUG" "-Wall" "-Wextra" "-Werror"
+                                       "-Wpedantic" "-D_DEFAULT_SOURCE" "-D_DARWIN_C_SOURCE" (cat "-DAMM_PROFILE=" prof)
+                                       "-Iext/media_mobile/core")
+                                 (append flags (list "-x" "c" "-" "-x" "none" core-obj lib-obj leaf "-lpthread" "-lm"
+                                                     "-ldl" "-o" bin)))
+                         src)))
+    (if (not (= (at c 0) 0))
+      (progn (print (cat "[FAIL] sdk_c " tag " amm_limits_default probe link failed")) (show (at c 1) (at c 2)) 1)
+      (let ((r (sh/exec-in-dir "." env (list (timeout-path) "60" bin) "")))
+        (if (= (at r 0) 0)
+          0
+          (progn (print (cat "[FAIL] sdk_c " tag " amm_limits_default runtime probe failed (rc=" (str (at r 0)) ")"))
+                 (show (at r 1) (at r 2)) 1))))))
+
+;; Compiles amm_core.c once into amm_core_<tag>.o, verifies public amm_limits_default() via native C11 ABI on all
+;; ISAs, and links the Pure-Alien driver, worker library, Typed Alien-S state leaf, Alien --lib, and core leaf.
+(def- sdk-c-link ((cc str) (wdir str) (objs (list str)) (prof str) (tag str) (flags (list str)) (env (list any))) -> str (!io !fs-ro !exec)
+  (if (not (= (sdk-c-check-header cc prof tag flags) 0))
+    ""
+    (let* ((core-obj (sh/path-join wdir (cat "amm_core_" tag ".o")))
+           (bin (sh/path-join wdir (cat "sdk_c_" tag)))
+           (rdyn (if (sdk-linux-host-p) (list "-rdynamic") nil))
+           (cc-core (sh/exec-cmd (append (list (timeout-path) "180" cc "-std=c11" "-O2" "-DNDEBUG" "-Wall" "-Wextra"
+                                               "-Werror" "-Wpedantic" "-D_DEFAULT_SOURCE" "-D_DARWIN_C_SOURCE"
+                                               (cat "-DAMM_PROFILE=" prof) "-Iext/media_mobile/core")
+                                         (append flags (list "-c" "ext/media_mobile/core/amm_core.c" "-o" core-obj))) "")))
+      (cond
+        ((not (= (at cc-core 0) 0))
+         (progn (print (cat "[FAIL] sdk_c " tag " amm_core.c compile failed")) (show (at cc-core 1) (at cc-core 2)) ""))
+        ((not (= (sdk-c-check-limits-default cc wdir core-obj (nth 3 objs) (nth 4 objs) prof tag flags env) 0))
+         "")
+        (t
+         (let ((c (sh/exec-cmd (append (list (timeout-path) "180" cc "-std=c11" "-O2")
+                                       (append rdyn
+                                               (append flags (append (list core-obj)
+                                                                     (append objs (list "-lpthread" "-lm" "-ldl" "-o" bin)))))) "")))
+           (if (= (at c 0) 0)
+             bin
+             (progn (print (cat "[FAIL] sdk_c " tag " C link failed")) (show (at c 1) (at c 2)) ""))))))))
+
+;; Runs --neg-oob-check on bin and asserts non-zero exit + canary/bounds markers (plus ASan poison marker under ASan).
+(def- sdk-c-run-neg-oob ((bin str) (tag str) (env (list any)) (expect-asan bool)) -> i64 (!io !fs-ro !exec)
+  (let* ((r (sh/exec-in-dir "." env (list (timeout-path) "60" bin "--neg-oob-check") ""))
+         (err (at r 2))
+         (ok (and (not (= (at r 0) 0))
+                  (fx>= (string-find err "NEG_OOB_CANARY_CAUGHT" 0) 0)
+                  (fx>= (string-find err "NEG_OOB_BOUNDS_CAUGHT" 0) 0)
+                  (or (not expect-asan) (fx>= (string-find err "NEG_OOB_ASAN_POISON_DETECTED" 0) 0)))))
+    (if ok
+      0
+      (progn (print (cat "[FAIL] sdk_c " tag " --neg-oob-check (rc=" (str (at r 0)) ")"))
+             (show (at r 1) err) 1))))
+
+;; One configuration (cfg = tag cc prof flags modes): links and runs every mode plus --neg-oob-check; returns failures.
+(def- sdk-c-config ((wdir str) (drv str) (leaf str) (state str) (cfg (list any)) (env (list any))) -> i64 (!io !fs-ro !exec)
+  (let* ((tag (nth 0 cfg))
+         (prof (nth 2 cfg))
          (lib-obj (sh/path-join wdir (cat "amm_p" prof ".o")))
-         (bin (sdk-c-link (nth 1 cfg) wdir (list drv lib-obj leaf) prof (nth 0 cfg) (nth 3 cfg))))
-    (if (fx= (len bin) 0) 1 (sdk-c-run-modes nil env bin (nth 0 cfg) (nth 4 cfg) 0))))
+         (wrk-obj (sh/path-join wdir "sdk_c_worker.o"))
+         (bin (sdk-c-link (nth 1 cfg) wdir (list drv wrk-obj state lib-obj leaf) prof tag (nth 3 cfg) env)))
+    (if (fx= (len bin) 0)
+      1
+      (+ (sdk-c-run-modes nil env bin tag (nth 4 cfg) 0)
+         (sdk-c-run-neg-oob bin tag env (fx>= (string-find tag "asan" 0) 0))))))
 
 ;; Sums failures over configurations.
-(def- sdk-c-configs ((wdir str) (drv str) (leaf str) (cfgs (list any)) (env (list any)) (fails i64)) -> i64 (!io !fs-ro !exec)
+(def- sdk-c-configs ((wdir str) (drv str) (leaf str) (state str) (cfgs (list any)) (env (list any)) (fails i64)) -> i64 (!io !fs-ro !exec)
   (if (null cfgs)
     fails
-    (sdk-c-configs wdir drv leaf (cdr cfgs) env (+ fails (sdk-c-config wdir drv leaf (car cfgs) env)))))
+    (sdk-c-configs wdir drv leaf state (cdr cfgs) env (+ fails (sdk-c-config wdir drv leaf state (car cfgs) env)))))
 
 ;; True when cc builds and runs a trivial C program with the given sanitizer flags (no masking of real build errors).
 (def- sdk-c-san-ok ((cc str) (wdir str) (tag str) (flags (list str))) -> bool (!fs !exec)
@@ -1433,14 +1562,16 @@
 (def- sdk-c-sanitizers ((wdir str) (drv str) (leaf str) (cc str) (all-m (list str))) -> (list i64) (!io !fs !fs-ro !exec)
   (let* ((asan (list "-DAMM_TESTING" "-g" "-fno-omit-frame-pointer" "-fsanitize=address,undefined" "-fno-sanitize-recover=all"))
          (tsan (list "-DAMM_TESTING" "-g" "-fsanitize=thread"))
+         (state (sh/path-join wdir "sdk_c_state.o"))
+         (state-tsan (sh/path-join wdir "sdk_c_state_tsan.o"))
          (a-ok (sdk-c-san-ok cc wdir "asan" (cdr asan)))
          (t-ok (sdk-c-san-ok cc wdir "tsan" (cdr tsan)))
          (fa (if a-ok
-               (sdk-c-configs wdir drv leaf (list (list "asan_p0" cc "0" asan all-m) (list "asan_p1" cc "1" asan all-m))
+               (sdk-c-configs wdir drv leaf state (list (list "asan_p0" cc "0" asan all-m) (list "asan_p1" cc "1" asan all-m))
                               (list (cons "ASAN_OPTIONS" "detect_leaks=1:abort_on_error=1")) 0)
                (progn (print (cat "[SKIP] sdk_c ASan+UBSan: sanitizer runtime unavailable for " cc)) 0)))
          (ft (if t-ok
-               (sdk-c-configs wdir drv leaf (list (list "tsan_p0" cc "0" tsan all-m) (list "tsan_p1" cc "1" tsan all-m))
+               (sdk-c-configs wdir drv leaf state-tsan (list (list "tsan_p0" cc "0" tsan all-m) (list "tsan_p1" cc "1" tsan all-m))
                               (list (cons "TSAN_OPTIONS" "halt_on_error=1")) 0)
                (progn (print (cat "[SKIP] sdk_c TSan: sanitizer runtime unavailable for " cc)) 0))))
     (list (+ fa ft) (+ (if a-ok 0 1) (if t-ok 0 1)))))
@@ -1461,7 +1592,13 @@
   (sh/exec-cmd (list (timeout-path) "120" alien "--alien-s" "--hidden" "--target" htgt opt "--verify-ir" "--caps" "none"
                      "--file" "lib/media_core_leaf_s.aln" "--out-obj" (sh/path-join wdir name)) ""))
 
-;; Builds the per-profile Alien --lib objects, the Pure-Alien driver, and both leaves; returns a failure tag or "".
+;; Build the Typed Alien-S atomic context leaf (.als), optionally with --tsan-atomics.
+(def- sdk-c-state-leaf ((alien str) (htgt str) (wdir str) (tsan bool) (name str)) -> (tuple i64 str str) (!fs-ro !exec)
+  (sh/exec-cmd (append (list (timeout-path) "120" alien "--hidden" "--target" htgt "-O2" "--allow-static-mut" "--verify-ir")
+                       (append (if tsan (list "--tsan-atomics") nil)
+                               (list "--file" "tests/media/sdk_c_state.als" "--out-obj" (sh/path-join wdir name)))) ""))
+
+;; Builds the per-profile Alien --lib objects, the Pure-Alien driver + worker, and the Typed Alien-S leaves; returns a failure tag or "".
 (def- sdk-c-objects ((alien str) (htgt str) (wdir str)) -> str (!io !fs-ro !exec)
   (let* ((lib0 (sh/exec-cmd (list (timeout-path) "300" alien "-O2" "--out-obj" (sh/path-join wdir "amm_p0.o") "--lib"
                                   "--strict-types" "--strict-c-abi" "--lib-prefix" "amm_" "--lib-dir" "lib"
@@ -1472,11 +1609,19 @@
          (drv (sh/exec-cmd (list (timeout-path) "180" alien "-O2" "--strict-types" "--verify-ir" "--caps" "ffi,io"
                                  "--target" htgt "--lib-dir" "lib" "--file" "tests/media/sdk_c_driver.aln"
                                  "--out-obj" (sh/path-join wdir "sdk_c_driver.o")) ""))
+         (wrk (sh/exec-cmd (list (timeout-path) "180" alien "-O2" "--lib" "--lib-prefix" "sdkb_" "--strict-types"
+                                 "--verify-ir" "--caps" "ffi" "--target" htgt "--lib-dir" "lib" "--file"
+                                 "tests/media/sdk_c_worker.aln" "--out-obj" (sh/path-join wdir "sdk_c_worker.o")) ""))
+         (st0 (sdk-c-state-leaf alien htgt wdir nil "sdk_c_state.o"))
+         (st1 (sdk-c-state-leaf alien htgt wdir t "sdk_c_state_tsan.o"))
          (leaf (sdk-c-leaf alien htgt wdir "-O2" "amm_core_leaf_s.o"))
          (small (sdk-c-leaf alien htgt wdir "-Os" "amm_core_leaf_os.o")))
     (cond ((not (= (at lib0 0) 0)) (progn (show (at lib0 1) (at lib0 2)) "amm_p0.o"))
           ((not (= (at lib1 0) 0)) (progn (show (at lib1 1) (at lib1 2)) "amm_p1.o"))
           ((not (= (at drv 0) 0)) (progn (show (at drv 1) (at drv 2)) "sdk_c_driver.o"))
+          ((not (= (at wrk 0) 0)) (progn (show (at wrk 1) (at wrk 2)) "sdk_c_worker.o"))
+          ((not (= (at st0 0) 0)) (progn (show (at st0 1) (at st0 2)) "sdk_c_state.o"))
+          ((not (= (at st1 0) 0)) (progn (show (at st1 1) (at st1 2)) "sdk_c_state_tsan.o"))
           ((not (= (at leaf 0) 0)) (progn (show (at leaf 1) (at leaf 2)) "amm_core_leaf_s.o"))
           ((not (= (at small 0) 0)) (progn (show (at small 1) (at small 2)) "amm_core_leaf_os.o"))
           (t ""))))
@@ -1494,18 +1639,19 @@
 (def- sdk-c-matrix ((wdir str) (gcc str) (clang str)) -> (list i64) (!io !fs !fs-ro !exec)
   (let* ((drv (sh/path-join wdir "sdk_c_driver.o"))
          (leaf (sh/path-join wdir "amm_core_leaf_s.o"))
+         (state (sh/path-join wdir "sdk_c_state.o"))
          (all-m (list "" "s2" "s3" "s4" "s4_td" "s5" "s6" "s7"))
          (t1 (list "-DAMM_TESTING"))
-         (fg (sdk-c-configs wdir drv leaf
+         (fg (sdk-c-configs wdir drv leaf state
                             (list (list "p0" gcc "0" t1 all-m) (list "p1" gcc "1" t1 all-m)
                                   (list "p1_se" gcc "1" (list "-DAMM_TESTING" "-fshort-enums") all-m)
                                   (list "p1_prod" gcc "1" nil (list ""))) nil 0))
-         (fs (sdk-c-configs wdir drv (sh/path-join wdir "amm_core_leaf_os.o")
+         (fs (sdk-c-configs wdir drv (sh/path-join wdir "amm_core_leaf_os.o") state
                             (list (list "os_p0" gcc "0" t1 all-m) (list "os_p1" gcc "1" t1 all-m)) nil 0))
          (no-clang (fx= (len clang) 0))
          (fc (if no-clang
                (progn (print "[SKIP] sdk_c clang matrix: clang not found (set ALIEN_CLANG_BIN)") 0)
-               (sdk-c-configs wdir drv leaf
+               (sdk-c-configs wdir drv leaf state
                               (list (list "clang_p0" clang "0" t1 all-m) (list "clang_p1" clang "1" t1 all-m)
                                     (list "clang_p1_prod" clang "1" nil (list ""))) nil 0)))
          (san (sdk-c-sanitizers wdir drv leaf (if no-clang gcc clang) all-m))

@@ -1,0 +1,105 @@
+;;; tests/media/sdk_c_worker.aln -- Pure-Alien foreign-pthread worker and hook library for sdk_c_driver.aln
+;;;
+;;; Built as a `--lib --lib-prefix sdkb_` object so `sdkb_worker` (passed to `pthread_create`) and `sdkb_hook`
+;;; (passed to `amm_test_set_hooks` and invoked on `amm_core.c`'s worker pthread) execute cleanly on foreign OS
+;;; threads without colliding with `amm_p{0,1}.o` or `sdk_c_driver.o`.
+
+(extern-c c-abort "abort" () -> void)
+(extern-c c-strnlen "strnlen" ((s c-ptr) (limit u64)) -> u64)
+(extern-c c-mutex-lock "pthread_mutex_lock" ((mu c-ptr)) -> i32)
+(extern-c c-mutex-unlock "pthread_mutex_unlock" ((mu c-ptr)) -> i32)
+(extern-c c-cond-broadcast "pthread_cond_broadcast" ((cv c-ptr)) -> i32)
+(extern-c c-cond-wait "pthread_cond_wait" ((cv c-ptr) (mu c-ptr)) -> i32)
+(extern-c c-setcancelstate "pthread_setcancelstate" ((state i32) (oldstate c-ptr)) -> i32)
+(extern-c ctx-ptr-get "sdkb_ctx_ptr_get" () -> i64)
+(extern-c amm-shutdown "amm_shutdown" () -> i32)
+(extern-c amm-decode "amm_decode" ((in c-ptr) (n u64) (lim c-ptr) (out c-ptr)) -> i32)
+(extern-c amm-exif "amm_exif_orientation" ((in c-ptr) (n u64) (ori c-ptr)) -> i32)
+(extern-c amm-last-error "amm_last_error" () -> c-ptr)
+
+;; DriverCtx offsets shared with tests/media/sdk_c_driver.aln:
+;;   0..127: pthread_mutex_t mu, 128..239: pthread_cond_t cv,
+;;   240: count (i32), 244: reached (i32), 248: released (i32).
+(def- sync-wait-loop ((ctx int) (op i64) (need i64)) -> i64 !ffi
+  (let ((reached (ffi-read-i32 ctx 244))
+        (released (ffi-read-i32 ctx 248))
+        (count (ffi-read-i32 ctx 240)))
+    (if (or (and (fx= op 1) (fx= released 0))
+            (and (fx= op 2) (fx= reached 0))
+            (and (fx= op 4) (fx< count need)))
+      (progn
+        (if (not (fx= (c-cond-wait (ffi-ptr-add ctx 128) ctx) 0)) (c-abort) nil)
+        (sync-wait-loop ctx op need))
+      0)))
+
+;; Synchronizes worker threads and AMM_TESTING hooks on the shared mutex/condvar in DriverCtx.
+(def- do-sync ((op i64) (need i64)) -> i64 !ffi
+  (let ((ctx (ctx-ptr-get)))
+    (if (not (fx= (c-mutex-lock ctx) 0)) (c-abort) nil)
+    (cond
+      ((fx= op 0)
+       (progn (ffi-write-i32 ctx 240 0) (ffi-write-i32 ctx 244 0) (ffi-write-i32 ctx 248 0)))
+      ((fx= op 1) (ffi-write-i32 ctx 244 1))
+      ((fx= op 3) (ffi-write-i32 ctx 248 1))
+      ((fx= op 4) (ffi-write-i32 ctx 240 (fx+ (ffi-read-i32 ctx 240) 1)))
+      (t nil))
+    (if (and (or (fx= op 1) (fx= op 3) (fx= op 4))
+             (not (fx= (c-cond-broadcast (ffi-ptr-add ctx 128)) 0)))
+      (c-abort)
+      nil)
+    (sync-wait-loop ctx op need)
+    (if (not (fx= (c-mutex-unlock ctx) 0)) (c-abort) nil)
+    0))
+
+;; Bounds- and ASan-poison-checked slot access guard over Slot[0..560); aborts on any OOB or poisoned byte.
+(def- slot-check-range ((ctx int) (s int) (off i64) (sz i64)) -> i64 !ffi
+  (let ((fn-asan (ffi-read-ptr ctx 312)))
+    (if (or (fx< off 0) (fx< sz 1) (fx> (fx+ off sz) 560)
+            (and (not (ffi-ptr-null? fn-asan))
+                 (or (not (= (call-c-fn (c-fn (c-ptr) -> i32) fn-asan (ffi-ptr-add s off)) 0))
+                     (not (= (call-c-fn (c-fn (c-ptr) -> i32) fn-asan (ffi-ptr-add s (fx- (fx+ off sz) 1))) 0)))))
+      (progn (c-abort) -1)
+      0)))
+
+;; Copies up to 511 bytes + NUL from amm_last_error() into s[40..552) with bounds and ASan poison checks.
+(def- copy-err ((ctx int) (s int)) -> i64 !ffi
+  (slot-check-range ctx s 40 512)
+  (let ((dst (ffi-ptr-add s 40))
+        (p (amm-last-error)))
+    (if (ffi-ptr-null? p)
+      (progn (ffi-write-u8 dst 0 0) 0)
+      (let ((n (c-strnlen p 511)))
+        (if (fx> n 0) (ffi-memcpy dst p n) nil)
+        (ffi-write-u8 dst n 0)
+        0))))
+
+;; C-ABI pthread entry: executes the requested SDK operation on Slot s (with checked slot bounds + ASan poison
+;; verification), disables POSIX cancellation immediately after the SDK call returns (so a deferred cancel in s6
+;; cannot unwind while holding DriverCtx's mutex in do-sync; s6 tests cancellation inside the SDK call itself),
+;; synchronizes on the barrier, and saves TLS error.
+;; Slot layout (560 B): +0 th, +8 in, +16 len, +24 op, +28 barrier, +32 state, +36 rc, +40 msg[512], +552 ori(u8).
+(def sdkb-worker ((s int)) -> int !ffi
+  (let* ((ctx (ctx-ptr-get))
+         (_chk0 (slot-check-range ctx s 0 560))
+         (in (ffi-read-ptr s 8))
+         (n (ffi-read-u64 s 16))
+         (op (ffi-read-i32 s 24))
+         (barrier (ffi-read-i32 s 28))
+         (_o (ffi-write-u8 s 552 1))
+         (rc (cond
+               ((fx= op 2) (amm-shutdown))
+               ((fx= op 1) (amm-decode in n 0 0))
+               (t (amm-exif in n (ffi-ptr-add s 552)))))
+         (_cs (c-setcancelstate (ffi-read-i32 ctx 324) 0)))
+    (slot-check-range ctx s 36 4)
+    (ffi-write-i32 s 36 rc)
+    (do-sync 4 barrier)
+    (copy-err ctx s)
+    0))
+
+;; C-ABI AMM_TESTING rendezvous hook called on amm_core.c's worker thread.
+(def sdkb-hook () -> i64 !ffi
+  (do-sync 1 0))
+
+(export-c "sdkb_worker" sdkb-worker ((s c-ptr)) -> c-ptr)
+(export-c "sdkb_hook" sdkb-hook () -> void)

@@ -1,14 +1,37 @@
 ;;; tests/media/sdk_c_driver.aln -- Pure-Alien C-ABI caller suite for the ext/media_mobile C11 SDK (Wave 11).
-;;; Drives every public amm_* entry point through extern-c: AMM_PROFILE=0 (decode-only) and 1 (full), mixed
-;;; -fshort-enums ABI facts, validation edge cases, short AmmLimits, encode output-slot overlap, exact NV21 length,
-;;; out_cap > 256 MiB, orientation-6 JPEG/WebP parity, PNG/WebP-LL/VP8/JPEG encode, NV21 grading, POSIX cancel,
-;;; teardown failure, and barrier/condvar lifecycle, startup-failure, trap, and shutdown stress.
-;;; Built with `build/alien --out-obj --strict-types --verify-ir -O2 --caps ffi,io` and linked with amm_core.c
-;;; plus the thin pthread/ABI bridge tests/media/sdk_c_test.c (see sdk-c-check in run_media_tests.aln).
+;;; Drives every public amm_* entry point through extern-c (amm_limits_default is called directly via SysV sret
+;;; on x86-64 and also verified via a C11 runtime probe on all ISAs including AArch64 in run_media_tests.aln):
+;;; AMM_PROFILE=0 (decode-only) and 1 (full), mixed -fshort-enums ABI facts, validation edge cases, short
+;;; AmmLimits, encode output-slot overlap, exact NV21 length, out_cap > 256 MiB, orientation-6 JPEG/WebP parity,
+;;; PNG/WebP-LL/VP8/JPEG encode, NV21 grading, POSIX cancel, teardown failure, and barrier/condvar lifecycle,
+;;; startup-failure, trap, and shutdown stress.
+;;; Built with `build/alien --out-obj --strict-types --verify-ir -O2 --caps ffi,io` and linked with amm_core.c,
+;;; the Pure-Alien pthread/hook library tests/media/sdk_c_worker.aln (--lib --lib-prefix sdkb_), and the Typed
+;;; Alien-S atomic context leaf tests/media/sdk_c_state.als (see sdk-c-check in run_media_tests.aln).
 
 (extern-c c-calloc "calloc" ((n u64) (sz u64)) -> c-ptr)
 (extern-c c-free "free" ((p c-ptr)) -> void)
 (extern-c c-abort "abort" () -> void)
+(extern-c c-dlopen "dlopen" ((path c-ptr) (flags i32)) -> c-ptr)
+(extern-c c-dlsym "dlsym" ((h c-ptr) (sym c-str)) -> c-ptr)
+(extern-c c-dlclose "dlclose" ((h c-ptr)) -> i32)
+(extern-c c-uname "uname" ((buf c-ptr)) -> i32)
+(extern-c c-mutex-init "pthread_mutex_init" ((mu c-ptr) (attr c-ptr)) -> i32)
+(extern-c c-mutex-destroy "pthread_mutex_destroy" ((mu c-ptr)) -> i32)
+(extern-c c-mutex-lock "pthread_mutex_lock" ((mu c-ptr)) -> i32)
+(extern-c c-mutex-unlock "pthread_mutex_unlock" ((mu c-ptr)) -> i32)
+(extern-c c-cond-init "pthread_cond_init" ((cv c-ptr) (attr c-ptr)) -> i32)
+(extern-c c-cond-destroy "pthread_cond_destroy" ((cv c-ptr)) -> i32)
+(extern-c c-cond-broadcast "pthread_cond_broadcast" ((cv c-ptr)) -> i32)
+(extern-c c-cond-wait "pthread_cond_wait" ((cv c-ptr) (mu c-ptr)) -> i32)
+(extern-c c-pthread-create "pthread_create" ((th c-ptr) (attr c-ptr) (fn c-ptr) (arg c-ptr)) -> i32)
+(extern-c c-pthread-join "pthread_join" ((th u64) (ret c-ptr)) -> i32)
+(extern-c c-pthread-cancel "pthread_cancel" ((th u64)) -> i32)
+(extern-c ctx-ptr-set "sdkb_ctx_ptr_set" ((p i64)) -> i64)
+(extern-c ctx-ptr-get "sdkb_ctx_ptr_get" () -> i64)
+(extern-c sdkb-lib-init "sdkb_alien_lib_init" () -> i32)
+(extern-c sdkb-lib-detach "sdkb_alien_lib_thread_detach" () -> i32)
+(extern-c sdkb-lib-shutdown "sdkb_alien_lib_shutdown" () -> i32)
 (extern-c amm-abi-version "amm_abi_version" () -> u32)
 (extern-c amm-image-init "amm_image_init" ((img c-ptr)) -> void)
 (extern-c amm-probe-init "amm_probe_init" ((p c-ptr)) -> void)
@@ -20,9 +43,11 @@
 (extern-c amm-shutdown "amm_shutdown" () -> i32)
 (extern-c amm-decode "amm_decode" ((in c-ptr) (n u64) (lim c-ptr) (out c-ptr)) -> i32)
 (extern-c amm-exif "amm_exif_orientation" ((in c-ptr) (n u64) (ori c-ptr)) -> i32)
-;; The bridge narrows quality to the header's uint8_t; extern-c has no u8 parameter type.
-(extern-c amm-encode "sdkb_encode"
+;; Direct C-ABI call: quality is in 0..100, matching uint8_t on SysV x86-64 (stack slot) and AAPCS64 (w6).
+(extern-c amm-encode "amm_encode"
           ((px c-ptr) (n u64) (w u32) (h u32) (pf u32) (fmt u32) (q u32) (lim c-ptr) (ob c-ptr) (ol c-ptr)) -> i32)
+(extern-c amm-limits-default-sret "amm_limits_default" ((out c-ptr)) -> c-ptr)
+(extern-c leaf-limits-default "amm_s_limits_default" ((out c-ptr) (n i64)) -> i64)
 (extern-c amm-nv21 "amm_camera_nv21_grade"
           ((nv c-ptr) (n u64) (sw u32) (sh u32) (ys u32) (uvs u32) (dw u32) (dh u32) (preset u32) (seed u32)
            (out c-ptr) (cap u64)) -> i32)
@@ -42,13 +67,6 @@
 (extern-c leaf-publish "amm_s_publish"
   ((kind i64) (rc i64) (raw i64) (ctx c-ptr) (n i64) (wire c-ptr) (m i64) (out c-ptr) (sz i64)
    (olen c-ptr) (osz i64) (err c-ptr) (cap i64)) -> i64)
-(extern-c b-abi "sdkb_abi" ((i i32)) -> i64)
-(extern-c b-limits-default "sdkb_limits_default" ((out c-ptr)) -> void)
-(extern-c b-fail-meta-slot "amm_test_set_fail_meta_slot" ((s i32)) -> void)
-(extern-c b-set-hooks "sdkb_hooks" ((f i32)) -> i32)
-(extern-c b-thread "sdkb_thread" ((action i32) (i i32) (op i32) (in c-ptr) (n u64) (barrier i32)) -> i32)
-(extern-c b-msg "sdkb_msg" ((i i32)) -> c-ptr)
-(extern-c b-sync "sdkb_sync" ((op i32) (need i32)) -> void)
 (extern-c c-usleep "usleep" ((us u32)) -> i32)
 (extern-c c-mmap "mmap" ((addr c-ptr) (len u64) (prot i32) (flags i32) (fd i32) (off i64)) -> c-ptr)
 (extern-c c-mprotect "mprotect" ((addr c-ptr) (len u64) (prot i32)) -> i32)
@@ -144,7 +162,7 @@
 (def- put-u32 ((p int) (o i64) (v i64)) -> i64 !ffi
   (progn (ffi-write-i32 p o (if (fx>= v 2147483648) (fx- v 4294967296) v)) 0))
 
-;; AmmImage field offsets (verified against the bridge's offsetof facts in test-abi-layout).
+;; AmmImage field offsets (pinned against amm_core.h by sdk-c-check-header in run_media_tests.aln).
 (def- img-data ((p int)) -> int !ffi (ptr@ p 8))
 (def- img-len ((p int)) -> int !ffi (u64@ p 16))
 (def- img-w ((p int)) -> i64 !ffi (u32@ p 24))
@@ -157,7 +175,273 @@
 (def- img-new () -> int (!io !ffi)
   (let ((p (zalloc 48))) (amm-image-init p) p))
 
-;; Fresh AmmLimits from amm_limits_default() via the bridge's by-value wrapper.
+;; Non-zero 16-byte canary guard pattern placed between DriverCtx header and Slot[0..3], plus a 64-byte 0xA5
+;; trailing redzone at offset 2648..2711 (all poisoned under ASan and verified on teardown).
+(def- canary-w0 () -> i64 745976197794407770)
+(def- canary-w1 () -> i64 970311681834555244)
+(def- redzone-off () -> i64 2648)
+(def- redzone-bytes () -> i64 64)
+(def- redzone-byte () -> i64 165)
+(def- slot-cap () -> i64 4)
+(def- slot-bytes () -> i64 560)
+
+;; Optional ASan manual redzone poisoning/unpoisoning and address-poison query helpers (no-op / false outside ASan).
+(def- asan-poison ((ctx int) (p int) (n i64)) -> i64 !ffi
+  (let ((fn (ptr@ ctx 296)))
+    (if (ffi-ptr-null? fn) 0 (progn (call-c-fn (c-fn (c-ptr u64) -> void) fn p n) 0))))
+
+(def- asan-unpoison ((ctx int) (p int) (n i64)) -> i64 !ffi
+  (let ((fn (ptr@ ctx 304)))
+    (if (ffi-ptr-null? fn) 0 (progn (call-c-fn (c-fn (c-ptr u64) -> void) fn p n) 0))))
+
+(def- asan-addr-poisoned-p ((ctx int) (p int)) -> bool !ffi
+  (let ((fn (ptr@ ctx 312)))
+    (and (not (ffi-ptr-null? fn)) (not (= (call-c-fn (c-fn (c-ptr) -> i32) fn p) 0)))))
+
+;; Writes the 16-byte canary guard at ctx + off.
+(def- write-canary ((ctx int) (off i64)) -> i64 !ffi
+  (progn (ffi-write-i64 ctx off (canary-w0)) (ffi-write-i64 ctx (fx+ off 8) (canary-w1)) 0))
+
+;; True when the 16-byte canary guard at ctx + off is intact.
+(def- canary-ok-p ((ctx int) (off i64)) -> bool !ffi
+  (and (= (ffi-read-i64 ctx off) (canary-w0)) (= (ffi-read-i64 ctx (fx+ off 8)) (canary-w1))))
+
+;; Verifies the 16-byte canary guard at ctx + off (aborts on corruption).
+(def- check-canary ((ctx int) (off i64) (tag str)) -> i64 (!io !ffi)
+  (chk (canary-ok-p ctx off) (cat "DriverCtx canary " tag)))
+
+;; True when every byte in ctx[off+i .. off+n) equals the 0xA5 trailing redzone canary.
+(def- redzone-ok-p ((ctx int) (off i64) (i i64) (n i64)) -> bool !ffi
+  (cond
+    ((fx>= i n) t)
+    ((fx= (u8@ ctx (fx+ off i)) (redzone-byte))
+     (redzone-ok-p ctx off (fx+ i 1) n))
+    (t nil)))
+
+;; Poisons (when mode=1) or unpoisons (when mode=0) all 5 internal 16-byte guards and the 64-byte trailing redzone.
+(def- poison-all-guards ((ctx int) (mode i64)) -> i64 !ffi
+  (if (fx= mode 1)
+    (progn (asan-poison ctx (ffi-ptr-add ctx 328) 16)
+           (asan-poison ctx (ffi-ptr-add ctx 904) 16)
+           (asan-poison ctx (ffi-ptr-add ctx 1480) 16)
+           (asan-poison ctx (ffi-ptr-add ctx 2056) 16)
+           (asan-poison ctx (ffi-ptr-add ctx 2632) 16)
+           (asan-poison ctx (ffi-ptr-add ctx (redzone-off)) (redzone-bytes)))
+    (progn (asan-unpoison ctx (ffi-ptr-add ctx 328) 16)
+           (asan-unpoison ctx (ffi-ptr-add ctx 904) 16)
+           (asan-unpoison ctx (ffi-ptr-add ctx 1480) 16)
+           (asan-unpoison ctx (ffi-ptr-add ctx 2056) 16)
+           (asan-unpoison ctx (ffi-ptr-add ctx 2632) 16)
+           (asan-unpoison ctx (ffi-ptr-add ctx (redzone-off)) (redzone-bytes)))))
+
+;; Initializes DriverCtx (2648 B + 64 B trailing redzone = 2712 B): mutex/condvar, dlsym handles + optional ASan
+;; hooks, profile/testing/host flags, 4 slots, 5 internal 16-byte guards (328/904/1480/2056/2632), and 64 B 0xA5
+;; trailing redzone (all poisoned under ASan).
+(def- init-driver-ctx () -> i64 (!io !ffi)
+  (let* ((ctx (zalloc (fx+ (redzone-off) (redzone-bytes))))
+         (un (zalloc 2048))
+         (hdl (c-dlopen 0 1))
+         (_ (chk (not (ffi-ptr-null? hdl)) "dlopen self"))
+         (_ (chk (= (c-uname un) 0) "uname"))
+         (darwin (fx= (u8@ un 0) 68))
+         (x64 (and (fx= (u8@ un 0) 76) (fx= (u8@ un 260) 120)))
+         (fn-hooks (c-dlsym hdl "amm_test_set_hooks"))
+         (fn-meta (c-dlsym hdl "amm_test_set_fail_meta_slot"))
+         (fn-enc (c-dlsym hdl "amm_native_encode"))
+         (fn-worker (c-dlsym hdl "sdkb_worker"))
+         (fn-hook (c-dlsym hdl "sdkb_hook"))
+         (fn-ap (c-dlsym hdl "__asan_poison_memory_region"))
+         (fn-au (c-dlsym hdl "__asan_unpoison_memory_region"))
+         (fn-ac (c-dlsym hdl "__asan_address_is_poisoned")))
+    (chk (not (ffi-ptr-null? fn-worker)) "dlsym sdkb_worker")
+    (chk (not (ffi-ptr-null? fn-hook)) "dlsym sdkb_hook")
+    (chk (= (c-mutex-init ctx 0) 0) "pthread_mutex_init")
+    (chk (= (c-cond-init (ffi-ptr-add ctx 128) 0) 0) "pthread_cond_init")
+    (ffi-write-i32 ctx 252 (if darwin 4098 34))
+    (ptr! ctx 256 hdl)
+    (ptr! ctx 264 fn-hooks)
+    (ptr! ctx 272 fn-meta)
+    (ptr! ctx 280 fn-worker)
+    (ptr! ctx 288 fn-hook)
+    (ptr! ctx 296 fn-ap)
+    (ptr! ctx 304 fn-au)
+    (ptr! ctx 312 fn-ac)
+    (u8! ctx 320 (if (ffi-ptr-null? fn-enc) 0 1))
+    (u8! ctx 321 (if (ffi-ptr-null? fn-hooks) 0 1))
+    (u8! ctx 322 (if x64 1 0))
+    (ffi-write-i32 ctx 324 (if darwin 0 1))
+    (write-canary ctx 328)
+    (write-canary ctx 904)
+    (write-canary ctx 1480)
+    (write-canary ctx 2056)
+    (write-canary ctx 2632)
+    (fill (ffi-ptr-add ctx (redzone-off)) (redzone-byte) (redzone-bytes))
+    (poison-all-guards ctx 1)
+    (ctx-ptr-set ctx)
+    (chk (= (sdkb-lib-init) 0) "sdkb_alien_lib_init")
+    (free-all (list un))))
+
+;; Unpoisons and verifies all 5 DriverCtx/Slot canary guards + the 64-byte trailing redzone, shuts down the worker
+;; library, destroys sync primitives, and frees ctx.
+(def- fini-driver-ctx () -> i64 (!io !ffi)
+  (let ((ctx (ctx-ptr-get)))
+    (poison-all-guards ctx 0)
+    (check-canary ctx 328 "header-slot0")
+    (check-canary ctx 904 "slot0-slot1")
+    (check-canary ctx 1480 "slot1-slot2")
+    (check-canary ctx 2056 "slot2-slot3")
+    (check-canary ctx 2632 "slot3-tail")
+    (chk (redzone-ok-p ctx (redzone-off) 0 (redzone-bytes)) "DriverCtx trailing redzone")
+    (chk (= (sdkb-lib-detach) 0) "sdkb_alien_lib_thread_detach")
+    (chk (= (sdkb-lib-shutdown) 0) "sdkb_alien_lib_shutdown")
+    (chk (= (c-cond-destroy (ffi-ptr-add ctx 128)) 0) "pthread_cond_destroy")
+    (chk (= (c-mutex-destroy ctx) 0) "pthread_mutex_destroy")
+    (chk (= (c-dlclose (ptr@ ctx 256)) 0) "dlclose self")
+    (ctx-ptr-set 0)
+    (free-all (list ctx))))
+
+;; Populates out[0..48) via amm_limits_default() on SysV x86-64 (sret in rdi); on AArch64 uses amm_s_limits_default
+;; while run_media_tests.aln also runs a native C11 runtime probe of public amm_limits_default() on every ISA.
+(def- b-limits-default ((out int)) -> i64 !ffi
+  (let ((ctx (ctx-ptr-get)))
+    (if (fx= (u8@ ctx 322) 1)
+      (progn (amm-limits-default-sret out) 0)
+      (leaf-limits-default out 48))))
+
+;; Calls amm_test_set_fail_meta_slot(s) when present (AMM_TESTING && AMM_PROFILE >= 1), else no-op.
+(def- b-fail-meta-slot ((s i64)) -> i64 !ffi
+  (let ((fn (ptr@ (ctx-ptr-get) 272)))
+    (if (ffi-ptr-null? fn) 0 (progn (call-c-fn (c-fn (i32) -> void) fn s) 0))))
+
+;; Installs AMM_TESTING hooks (when available and f != -2) and returns profile + (testing ? 16 : 0).
+(def- b-set-hooks ((f i64)) -> i64 (!io !ffi)
+  (let* ((ctx (ctx-ptr-get))
+         (prof (u8@ ctx 320))
+         (testing (u8@ ctx 321))
+         (fn-hooks (ptr@ ctx 264)))
+    (if (and (fx= testing 1) (not (fx= f -2)))
+      (if (fx< f 0)
+        (call-c-fn (c-fn (c-ptr) -> void) fn-hooks 0)
+        (let ((h (zalloc 40)) (hk (ptr@ ctx 288)))
+          (ffi-write-i32 h 0 (fxand f 1))
+          (ffi-write-i32 h 4 (fxand (fxshr f 1) 1))
+          (ffi-write-i32 h 16 (fxand (fxshr f 2) 1))
+          (ffi-write-i32 h 20 (fxand (fxshr f 3) 1))
+          (ptr! h 24 (if (fx> (fxand f 16) 0) hk 0))
+          (ptr! h 32 (if (fx> (fxand f 32) 0) hk 0))
+          (call-c-fn (c-fn (c-ptr) -> void) fn-hooks h)
+          (free-all (list h))))
+      nil)
+    (fx+ prof (fx* testing 16))))
+
+;; Wait loop for b-sync on DriverCtx's shared mutex/condvar.
+(def- b-sync-wait ((ctx int) (op i64) (need i64)) -> i64 !ffi
+  (let ((reached (ffi-read-i32 ctx 244))
+        (released (ffi-read-i32 ctx 248))
+        (count (ffi-read-i32 ctx 240)))
+    (if (or (and (fx= op 1) (fx= released 0))
+            (and (fx= op 2) (fx= reached 0))
+            (and (fx= op 4) (fx< count need)))
+      (progn
+        (if (not (fx= (c-cond-wait (ffi-ptr-add ctx 128) ctx) 0)) (c-abort) nil)
+        (b-sync-wait ctx op need))
+      0)))
+
+;; Main-thread synchronization helper matching sdk_c_worker.aln's do-sync over DriverCtx.
+(def- b-sync ((op i64) (need i64)) -> i64 !ffi
+  (let ((ctx (ctx-ptr-get)))
+    (if (not (fx= (c-mutex-lock ctx) 0)) (c-abort) nil)
+    (cond
+      ((fx= op 0)
+       (progn (ffi-write-i32 ctx 240 0) (ffi-write-i32 ctx 244 0) (ffi-write-i32 ctx 248 0)))
+      ((fx= op 1) (ffi-write-i32 ctx 244 1))
+      ((fx= op 3) (ffi-write-i32 ctx 248 1))
+      ((fx= op 4) (ffi-write-i32 ctx 240 (fx+ (ffi-read-i32 ctx 240) 1)))
+      (t nil))
+    (if (and (or (fx= op 1) (fx= op 3) (fx= op 4))
+             (not (fx= (c-cond-broadcast (ffi-ptr-add ctx 128)) 0)))
+      (c-abort)
+      nil)
+    (b-sync-wait ctx op need)
+    (if (not (fx= (c-mutex-unlock ctx) 0)) (c-abort) nil)
+    0))
+
+;; Checked slot index guard: verifies 0 <= i < 4 and returns the Slot pointer, aborting immediately on OOB or
+;; ASan-poisoned address.
+(def- slot-ptr ((ctx int) (i i64)) -> int !ffi
+  (if (or (fx< i 0) (fx>= i (slot-cap)))
+    (progn (c-abort) 0)
+    (let ((s (ffi-ptr-add ctx (fx+ 344 (fx* i 576)))))
+      (if (or (asan-addr-poisoned-p ctx s) (asan-addr-poisoned-p ctx (ffi-ptr-add s (fx- (slot-bytes) 1))))
+        (progn (c-abort) 0)
+        s))))
+
+;; Checked slot-field bounds + ASan poison guard for [off .. off + sz) inside a 560-byte Slot.
+(def- slot-check-range ((ctx int) (s int) (off i64) (sz i64)) -> i64 !ffi
+  (if (or (fx< off 0) (fx< sz 1) (fx> (fx+ off sz) (slot-bytes))
+          (asan-addr-poisoned-p ctx (ffi-ptr-add s off))
+          (asan-addr-poisoned-p ctx (ffi-ptr-add s (fx- (fx+ off sz) 1))))
+    (progn (c-abort) -1)
+    0))
+
+;; Bounds- and ASan-checked slot field accessors.
+(def- slot-i32@ ((ctx int) (s int) (off i64)) -> i64 !ffi
+  (progn (slot-check-range ctx s off 4) (ffi-read-i32 s off)))
+(def- slot-u64@ ((ctx int) (s int) (off i64)) -> int !ffi
+  (progn (slot-check-range ctx s off 8) (u64@ s off)))
+(def- slot-i32! ((ctx int) (s int) (off i64) (v i64)) -> i64 !ffi
+  (progn (slot-check-range ctx s off 4) (ffi-write-i32 s off v) 0))
+(def- slot-ptr! ((ctx int) (s int) (off i64) (v int)) -> i64 !ffi
+  (progn (slot-check-range ctx s off 8) (ptr! s off v) 0))
+(def- slot-u64! ((ctx int) (s int) (off i64) (v int)) -> i64 !ffi
+  (progn (slot-check-range ctx s off 8) (u64! s off v) 0))
+
+;; Non-aborting slot-index bounds check used by --neg-oob-check to prove OOB indices are rejected cleanly.
+(def- checked-slot-index ((i i64)) -> i64 !io
+  (if (or (fx< i 0) (fx>= i (slot-cap)))
+    (progn (print-err (cat "NEG_OOB_BOUNDS_CAUGHT: slot index " (str i) " out of [0.." (str (slot-cap)) ")")) -1)
+    i))
+
+;; Manages the 4 foreign-pthread worker slots: action 0=spawn, 1=join, 2=cancel, 3=rc.
+(def- b-thread ((action i64) (i i64) (op i64) (in int) (n int) (barrier i64)) -> i64 !ffi
+  (let* ((ctx (ctx-ptr-get))
+         (s (slot-ptr ctx i))
+         (st (slot-i32@ ctx s 32)))
+    (cond
+      ((fx= action 2) (if (fx= st 1) (c-pthread-cancel (slot-u64@ ctx s 0)) -1))
+      ((fx= action 1)
+       (if (or (not (fx= st 1)) (not (fx= (c-pthread-join (slot-u64@ ctx s 0) 0) 0)))
+         -1
+         (progn (slot-i32! ctx s 32 2) 0)))
+      ((or (fx= st 1) (not (fx= action 0)))
+       (if (and (fx= st 2) (fx= action 3)) (slot-i32@ ctx s 36) -1))
+      (t
+       (slot-check-range ctx s 0 (slot-bytes))
+       (ffi-memset s 0 (slot-bytes))
+       (slot-ptr! ctx s 8 in)
+       (slot-u64! ctx s 16 n)
+       (slot-i32! ctx s 24 op)
+       (slot-i32! ctx s 28 barrier)
+       (slot-i32! ctx s 36 -1)
+       (let ((ok (if (fx= (c-pthread-create s 0 (ptr@ ctx 280) s) 0) 1 0)))
+         (slot-i32! ctx s 32 ok)
+         (if (fx= ok 1) 0 -1))))))
+
+;; Saved TLS error diagnostic of joined slot i, or "" when inactive.
+(def- b-msg ((i i64)) -> str !ffi
+  (let* ((ctx (ctx-ptr-get))
+         (s (slot-ptr ctx i)))
+    (if (fx= (slot-i32@ ctx s 32) 2)
+      (progn (slot-check-range ctx s 40 512) (cstr (ffi-ptr-add s 40)))
+      "")))
+
+;; Host MAP_PRIVATE | MAP_ANON flags (verified against <sys/mman.h> by sdk-c-check-header).
+(def- mmap-flags () -> i64 !ffi (ffi-read-i32 (ctx-ptr-get) 252))
+
+;; Host PROT_READ | PROT_WRITE flags (verified against <sys/mman.h> by sdk-c-check-header).
+(def- prot-rw () -> i64 3)
+
+;; Fresh AmmLimits from amm_limits_default().
 (def- lim-new () -> int (!io !ffi)
   (let ((p (zalloc 48))) (b-limits-default p) p))
 
@@ -183,9 +467,9 @@
 ;; Copy src to the writable tail so out-parameters cannot alias claimed input spans.
 (def- guarded-copy ((src int) (n int)) -> int (!io !ffi)
   (chk (and (> n 0) (<= n 65536)) "guarded fixture length")
-  (let ((base (c-mmap 0 (guarded-length) 0 (b-abi 39) -1 0)))
+  (let ((base (c-mmap 0 (guarded-length) 0 (mmap-flags) -1 0)))
     (chk (not (= base 18446744073709551615)) "mmap fixture data")
-    (if (not (= (c-mprotect base 65536 (b-abi 40)) 0))
+    (if (not (= (c-mprotect base 65536 (prot-rw)) 0))
       (progn (c-munmap base (guarded-length)) (chk nil "mprotect fixture data"))
       nil)
     (let ((g (ffi-ptr-add base (- 65536 n))))
@@ -207,20 +491,13 @@
                 "744c807e8001d9b75b180000" "fef93d25b1a3740af900c624" "27cf8f529d0df27503754082"
                 "82af5570bf5e0dfa8a8e9c6f" "ad872a000000") 90))
 
-;; Expected ABI facts: 23 frozen AmmLimits/AmmImage entries, then AmmProbe and AmmMeta layout used by this driver.
-(def- abi-want () -> (list i64)
-  (list 4 4 4 0 4 8 16 24 32 36 40 44 48 0 8 16 24 28 32 36 40 41 48
-        24 4 8 12 16 17 18 19 20 56 8 16 24 32 40 48))
-
-;; Compare exact layout facts, then validate the two host VM flag slots and the terminal sentinel.
-(def- abi-step ((ws (list i64)) (i i64)) -> i64 (!io !ffi)
-  (if (null ws)
-    (chk (and (fx> (b-abi i) 0) (fx> (b-abi (fx+ i 1)) 0) (= (b-abi (fx+ i 2)) -1)) "abi table tail")
-    (progn (chk (= (b-abi i) (car ws)) (cat "abi[" (str i) "]")) (abi-step (cdr ws) (fx+ i 1)))))
-
-;; amm_abi_version plus every sizeof/offsetof fact under the active C flags (-fshort-enums included).
+;; amm_abi_version plus runtime struct_size sanity (compile-time sizeof/offsetof facts are pinned per config by
+;; sdk-c-check-header against amm_core.h, including under -fshort-enums).
 (def- test-abi-layout () -> i64 (!io !ffi)
-  (progn (chk (= (amm-abi-version) 1) "amm_abi_version") (abi-step (abi-want) 0)))
+  (let ((img (img-new)) (pr (probe-new)) (mt (meta-new)) (lim (lim-new)))
+    (chk (= (amm-abi-version) 1) "amm_abi_version")
+    (chk (and (= (u32@ img 0) 48) (= (u32@ pr 0) 24) (= (u32@ mt 0) 56) (= (u32@ lim 0) 48)) "struct_size init")
+    (free-all (list img pr mt lim))))
 
 ;; One EXIF orientation row: ori starts at 7 and must be reset to 1 alongside the expected error code.
 (def- exif-row ((in int) (n i64) (want i64) (tag str)) -> i64 (!io !ffi)
@@ -622,7 +899,7 @@
     (test-full-meta rgb w h testing)
     (free-all (list rgb rgba))))
 
-;; Bridge worker operations and AMM_TESTING hook flag bits.
+;; Foreign-pthread worker operations and AMM_TESTING hook flag bits.
 (def- op-exif () -> i64 0)
 (def- op-decode () -> i64 1)
 (def- op-shutdown () -> i64 2)
@@ -637,7 +914,7 @@
 (def- b-spawn ((i i64) (op i64) (in int) (n int) (barrier i64)) -> i64 !ffi
   (b-thread 0 i op in n barrier))
 
-;; Join only started threads; the bridge fails closed for an inactive slot.
+;; Join only started threads; b-thread fails closed for an inactive slot.
 (def- b-join ((i i64)) -> i64 !ffi (b-thread 1 i 0 0 0 0))
 
 ;; Request POSIX cancellation on an active SDK caller.
@@ -647,21 +924,21 @@
 (def- b-rc ((i i64)) -> i64 !ffi (b-thread 3 i 0 0 0 0))
 
 ;; Reset the condition-variable state before the next controlled schedule.
-(def- b-reset-sync () -> void !ffi (b-sync 0 0))
+(def- b-reset-sync () -> i64 !ffi (b-sync 0 0))
 
 ;; Wait for the SDK hook to enter its rendezvous (the hook itself uses op 1).
-(def- b-wait-reached () -> void !ffi (b-sync 2 0))
+(def- b-wait-reached () -> i64 !ffi (b-sync 2 0))
 
 ;; Give the queued callers time to enter before releasing the SDK hook.
-(def- b-release-after-ms ((ms i64)) -> void (!io !ffi)
+(def- b-release-after-ms ((ms i64)) -> i64 (!io !ffi)
   (chk (= (c-usleep (fx* ms 1000)) 0) "usleep before releasing SDK hook")
   (b-sync 3 0))
 
-;; Joins bridge thread slots i..n-1, asserting pthread_join == 0.
+;; Joins worker thread slots i..n-1, asserting pthread_join == 0.
 (def- join-all ((i i64) (n i64)) -> i64 (!io !ffi)
   (if (fx>= i n) 0 (progn (chk (= (b-join i) 0) (cat "pthread_join " (str i))) (join-all (fx+ i 1) n))))
 
-;; True when bridge slot i finished with one of the two allowed codes.
+;; True when worker slot i finished with one of the two allowed codes.
 (def- rc-in ((i i64) (a i64) (b i64)) -> bool !ffi
   (let ((rc (b-rc i))) (or (= rc a) (= rc b))))
 
@@ -682,7 +959,7 @@
     (s1-tls-check 0)
     (s1-tls-check 1)
     (s1-tls-check 2)
-    (let ((m0 (cstr (b-msg 0))) (m1 (cstr (b-msg 1))) (m2 (cstr (b-msg 2))))
+    (let ((m0 (b-msg 0)) (m1 (b-msg 1)) (m2 (b-msg 2)))
       (chk (and (not (equal m0 m1)) (not (equal m1 m2)) (not (equal m0 m2))) "s1 distinct TLS errors"))
     (chk (and (= (amm-shutdown) (e-ok)) (= (amm-shutdown) (e-ok))) "s1 double shutdown")
     (chk (= (at (exif-call png (png-n)) 0) (e-shutdown)) "s1 post-shutdown")
@@ -690,7 +967,7 @@
 
 ;; One S1 slot: failing rc plus a non-empty diagnostic.
 (def- s1-tls-check ((i i64)) -> i64 (!io !ffi)
-  (chk (and (not (= (b-rc i) 0)) (fx> (len (cstr (b-msg i))) 0)) (cat "s1 slot " (str i))))
+  (chk (and (not (= (b-rc i) 0)) (fx> (len (b-msg i)) 0)) (cat "s1 slot " (str i))))
 
 ;; S2: two first-time callers race amm_shutdown while startup is held in AMM_LC_STARTING.
 (def- test-s2-starting-race ((png int)) -> i64 (!io !ffi)
@@ -733,7 +1010,7 @@
               (= (b-spawn 3 (op-shutdown) 0 0 0) 0)) "s5 spawn queued")
     (b-release-after-ms 10)
     (join-all 0 4)
-    (chk (and (= (b-rc 3) (e-trapped)) (fx> (len (cstr (b-msg 3))) 0) (= (b-rc 0) (e-trapped))
+    (chk (and (= (b-rc 3) (e-trapped)) (fx> (len (b-msg 3)) 0) (= (b-rc 0) (e-trapped))
               (rc-in 1 (e-trapped) (e-shutdown)) (rc-in 2 (e-trapped) (e-shutdown))) "s5 outcomes")
     (s5-post-trap png)
     (if full (s5-post-trap-full png) 0)))
@@ -871,15 +1148,54 @@
       (if testing (test-s1-tls-and-clean-shutdown png) (chk (= (amm-shutdown) (e-ok)) "shutdown"))
       (if (fx>= prof 1) (post-shutdown-full psm) 0))))
 
-;; Entry point: `sdk_c [s2|s3|s4|s4_td|s5|s6|s7]` (cases only in AMM_TESTING builds).
+;; Negative self-check (--neg-oob-check): proves that (a) all 5 internal DriverCtx guards and the 64-byte
+;; trailing redzone are ASan-poisoned when ASan is loaded, (b) canary and trailing redzone corruption is caught,
+;; and (c) out-of-bounds slot indices are rejected cleanly (exits 2 with zero leaked allocations).
+(def- neg-oob-check () -> i64 (!io !ffi)
+  (let* ((ctx (ctx-ptr-get))
+         (has-asan (not (ffi-ptr-null? (ptr@ ctx 312))))
+         (asan-hit (if has-asan
+                     (and (asan-addr-poisoned-p ctx (ffi-ptr-add ctx 328))
+                          (asan-addr-poisoned-p ctx (ffi-ptr-add ctx 904))
+                          (asan-addr-poisoned-p ctx (ffi-ptr-add ctx 1480))
+                          (asan-addr-poisoned-p ctx (ffi-ptr-add ctx 2056))
+                          (asan-addr-poisoned-p ctx (ffi-ptr-add ctx 2632))
+                          (asan-addr-poisoned-p ctx (ffi-ptr-add ctx (redzone-off)))
+                          (not (asan-addr-poisoned-p ctx (ffi-ptr-add ctx 344))))
+                     t))
+         (_ma (if (and has-asan asan-hit) (print-err "NEG_OOB_ASAN_POISON_DETECTED") nil))
+         (_u (poison-all-guards ctx 0))
+         (_c0 (ffi-write-u8 ctx 328 0))
+         (guard-caught (not (canary-ok-p ctx 328)))
+         (_r0 (write-canary ctx 328))
+         (_c1 (ffi-write-u8 ctx (redzone-off) 0))
+         (rz-caught (not (redzone-ok-p ctx (redzone-off) 0 (redzone-bytes))))
+         (_r1 (ffi-write-u8 ctx (redzone-off) (redzone-byte)))
+         (_p (poison-all-guards ctx 1))
+         (canary-caught (and guard-caught rz-caught))
+         (_mc (if canary-caught (print-err "NEG_OOB_CANARY_CAUGHT") nil))
+         (oob-hi (checked-slot-index (slot-cap)))
+         (oob-lo (checked-slot-index -1)))
+    (if (and asan-hit canary-caught (fx< oob-hi 0) (fx< oob-lo 0))
+      2
+      (progn (print-err "FAIL neg-oob: expected DriverCtx ASan/canary/slot-bounds guards to catch OOB") 0))))
+
+;; Entry point: `sdk_c [--neg-oob-check|s2|s3|s4|s4_td|s5|s6|s7]` (s2..s7 only in AMM_TESTING builds).
 (def main () -> i64 (!io !ffi)
-  (let* ((build (b-set-hooks -2)) (prof (fxand build 15)) (testing (fx> (fxand build 16) 0))
-         (args (sys-argv)) (name (if (fx>= (len args) 2) (at args 1) ""))
-         (png (tiny-png)) (vp8 (tiny-vp8)) (pfx (cat "AMM_SDK_C_TEST_OK (profile=" (str prof))))
-    (test-abi-layout)
-    (if (and testing (run-case name png (fx>= prof 1)))
-      (print (cat pfx " case=" name ")"))
-      (progn (run-default png vp8 prof testing) (print (cat pfx ")"))))
-    (b-guarded-free png (png-n))
-    (free-all (list vp8))
-    0))
+  (init-driver-ctx)
+  (let* ((args (sys-argv))
+         (name (if (fx>= (len args) 2) (at args 1) "")))
+    (if (equal name "--neg-oob-check")
+      (let ((rc (neg-oob-check)))
+        (fini-driver-ctx)
+        rc)
+      (let* ((build (b-set-hooks -2)) (prof (fxand build 15)) (testing (fx> (fxand build 16) 0))
+             (png (tiny-png)) (vp8 (tiny-vp8)) (pfx (cat "AMM_SDK_C_TEST_OK (profile=" (str prof))))
+        (test-abi-layout)
+        (if (and testing (run-case name png (fx>= prof 1)))
+          (print (cat pfx " case=" name ")"))
+          (progn (run-default png vp8 prof testing) (print (cat pfx ")"))))
+        (b-guarded-free png (png-n))
+        (free-all (list vp8))
+        (fini-driver-ctx)
+        0))))
