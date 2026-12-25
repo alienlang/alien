@@ -2,7 +2,8 @@
 ;;; tests/touch/leaf_s/test_layout_leaf_s.aln -- `ext/touch/core/am_layout_leaf_s.aln`: differential parity against
 ;;; embedded C11 flex, wrapping and geometry oracles (-O2 and -Os, ASan+UBSan, Valgrind, AArch64 via QEMU,
 ;;; Wasm32 via Node), exact-exit mutants, and an 8-target object audit with --emit-header parity against
-;;; `am_layout.c`, a hidden-symbol `.so` link and a zero-stack Wasm32 verifier pass.
+;;; `am_layout.c` and `am_layout_v2.c`, a hidden-symbol `.so` link and a zero-stack Wasm32 verifier pass.
+;;; test_layout_v2_leaf_s.aln executes the variable-height list kernels of the same object.
 
 (import sh :as sh)
 (import str :as s)
@@ -944,7 +945,8 @@
 ;; Keep one required symbol inventory for object, header and shared-link audits.
 (def- leaves () -> (list str)
   (list "am_layout_s_flex_positions" "am_layout_s_place_lines" "am_layout_s_line" "am_layout_s_size"
-        "am_layout_s_position" "am_layout_s_mirror" "am_layout_s_scroll" "am_layout_s_flex_resolve"))
+        "am_layout_s_position" "am_layout_s_mirror" "am_layout_s_scroll" "am_layout_s_flex_resolve"
+        "am_layout_s_build" "am_layout_s_add" "am_layout_s_seek" "am_layout_s_anchor" "am_layout_s_rows"))
 
 ;; Compile job for the shared 8-target audit at level `opt`.
 (def- job ((opt str)) -> (tuple str str (tuple str (list str)) (list str))
@@ -963,17 +965,18 @@
   (let* ((od (opt-dir dir opt))
          (specs (oa/target-specs))
          (bad (oa/run-targets "build/alien" (job opt) od specs 0))
-         (want (oa/c-protos "am_layout_s_" "ext/touch/core/am_layout.c")))
+         (want (append (oa/c-protos "am_layout_s_" "ext/touch/core/am_layout.c")
+                       (oa/c-protos "am_layout_s_" "ext/touch/core/am_layout_v2.c"))))
     (if (> bad 0) (error (cat "layout leaf object audit failed at " opt)))
     (if (not (and (= (len specs) 8) (= (distinct-targets specs nil) 8)))
       (error "layout leaf audit needs 8 distinct targets"))
-    (if (or (null want) (not (= (len want) 8)) (not (= (len want) (len (leaves)))))
-      (error "am_layout.c leaf prototype count drift"))
+    (if (or (null want) (not (= (len want) 13)) (not (= (len want) (len (leaves)))))
+      (error "am_layout.c and am_layout_v2.c leaf prototype count drift"))
     (let ((drift (oa/header-drift (job opt) od specs want)))
       (if (not (null drift)) (error (cat "--emit-header drift at " opt " on " (at drift 0)))))
     (if (not (= (oa/check-a64-regs od "am_layout_leaf_s") 0))
       (error (cat "layout leaf AArch64 reserved-register audit did not pass at " opt)))
-    (print (cat "[PASS] layout leaf 8-target audit " opt ": 0 UND, 8 hidden leaves, --emit-header == am_layout.c"))
+    (print (cat "[PASS] layout leaf 8-target audit " opt ": 0 UND, 13 hidden leaves, --emit-header == C"))
     0))
 
 ;; The verifier must accept the Wasm32 object with no shadow stack at all.
@@ -992,7 +995,7 @@
         ((not (s/contains table (cat " " (car names) "\n"))) (error (cat ".so lost the layout leaf " (car names))))
         (t (need-symbols table (cdr names)))))
 
-;; A real shared link of am_layout.c + leaf must neither export nor relocate (PLT/GOT) the private kernels.
+;; A real shared link of both C boundaries + leaf must neither export nor relocate (PLT/GOT) the private kernels.
 (def- audit-so ((dir str) (cc str)) -> i64 (!io !exec !fs-ro)
   (let ((re (oa/find-tool "readelf")) (obj (cat dir "/so-leaf.o")) (so (cat dir "/liblayout.so")))
     (if (not re)
@@ -1000,7 +1003,7 @@
       (progn
         (compile-leaf (source) "x86-64-linux" "-O2" obj (cat dir "/so.h"))
         (build-output (list cc "-std=c11" "-O2" "-shared" "-fPIC" "-fvisibility=hidden" "-Iext/touch/core"
-                            "ext/touch/core/am_layout.c" obj) so)
+                            "ext/touch/core/am_layout.c" "ext/touch/core/am_layout_v2.c" obj) so)
         (need-symbols (need-run (list re "-sW" so) 0) (leaves))
         (if (or (s/contains (need-run (list re "-rW" so) 0) "am_layout_s_")
                 (s/contains (need-run (list re "--dyn-syms" "-W" so) 0) "am_layout_s_"))

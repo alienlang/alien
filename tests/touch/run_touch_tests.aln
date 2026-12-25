@@ -865,6 +865,7 @@
       "tests/touch/leaf_s/test_anim_leaf_s.aln"
       "tests/touch/leaf_s/leaf_obj_audit.aln"
       "tests/touch/leaf_s/test_layout_leaf_s.aln"
+      "tests/touch/leaf_s/test_layout_v2_leaf_s.aln"
       "tests/touch/leaf_s/test_reconcile_leaf_s.aln"
       "tests/touch/leaf_s/test_vm_leaf_s.aln"
       "tests/touch/leaf_s/test_ios_leaf_s.aln"
@@ -1900,6 +1901,8 @@
                 (list "build/alien-run" "--no-cache" "--lib-dir" "lib" "tests/touch/leaf_s/test_anim_leaf_s.aln")))
          (f7e (run "am_layout flex and wrap placement Typed Alien-S leaf suite"
                 (list "build/alien-run" "--no-cache" "--lib-dir" "lib" "tests/touch/leaf_s/test_layout_leaf_s.aln")))
+         (f7i (run "am_layout_v2 variable-height list Typed Alien-S leaf suite"
+                (list "build/alien-run" "--no-cache" "--lib-dir" "lib" "tests/touch/leaf_s/test_layout_v2_leaf_s.aln")))
          (f7f (run "AMDP Typed Alien-S leaf parity and sanitizer suite"
                 (list "build/alien-run" "--no-cache" "--lib-dir" "lib" "tests/touch/leaf_s/test_reload_leaf_s.aln")))
          (f7g (run "am_reconcile Typed Alien-S leaf suite"
@@ -1917,7 +1920,7 @@
          (f26 (diff-reload-suite r15))
          (f28 (run "R80 ARM64 AOT Milestone 4 adversarial fuzz"
                 (list "build/alien-run" "--no-cache" "tests/touch/aot/test_r80_arm64_m4_fuzz.aln" (cat root "/r80_arm64_m4")))))
-    (+ fcodec f4 f5 f7c f7d f7e f7f f7g f7h f9 f10 f11 f14 f24 f26 f28)))
+    (+ fcodec f4 f5 f7c f7d f7e f7i f7f f7g f7h f9 f10 f11 f14 f24 f26 f28)))
 
 ;; Shard 4 (disjoint scratch root/r15_s4, root/r48_s4, root/s4_sub): parity, UI v1, MVC, inc_compile, anim, layout_v2, DB.
 ;; Disjointness invariant: root/assets is written ONLY by emit-fixtures before any shard starts and read-only thereafter;
