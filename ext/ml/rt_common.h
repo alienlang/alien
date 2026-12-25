@@ -1763,6 +1763,10 @@ extern int64_t cmn_as_advance_gen(int64_t gen);
 extern int64_t cmn_as_make_handle(int64_t slot, int64_t gen);
 extern int64_t cmn_as_handle_slot(int64_t h);
 extern int64_t cmn_as_handle_gen(int64_t h);
+_Static_assert(sizeof(RtSlot) == 224 && offsetof(RtSlot, in_use) == 0 &&
+               offsetof(RtSlot, gen) == 8 && offsetof(RtSlot, is_cuda) == 48 && offsetof(RtSlot, is_optim_state) == 56 &&
+               offsetof(RtSlot, last_use_epoch) == 160 && sizeof(((AlienArg *)0)->val) == 8, "common slot/scalar ABI");
+extern int64_t cmn_as_live_slot(void *, int64_t, int64_t, int64_t, int64_t);
 extern int64_t cmn_as_parse_u64(const uint8_t *s, int64_t n, uint8_t *out, int64_t out_n);
 extern int64_t cmn_as_parse_i64(const uint8_t *s, int64_t n, uint8_t *out, int64_t out_n);
 extern int64_t cmn_as_parse_hex_u64(const uint8_t *s, int64_t n, uint8_t *out, int64_t out_n);
@@ -2101,26 +2105,15 @@ static inline uint64_t rt_slot_handle(const RtState *st, const RtSlot *s) {
 static inline int rt_handle_slot(uint64_t h) { return (int)cmn_as_handle_slot((int64_t)h); }
 static inline uint64_t rt_handle_gen(uint64_t h) { return (uint64_t)cmn_as_handle_gen((int64_t)h); }
 
-static inline RtSlot *rt_lookup_handle_peek(RtState *st, uint64_t h) {
-    int slot = rt_handle_slot(h);
-    uint64_t gen = rt_handle_gen(h);
-    if (slot <= 0 || slot >= RT_MAX_SLOTS || gen == 0) return NULL;
-    RtSlot *s = &st->slots[slot];
-    return (s->in_use && s->gen == gen) ? s : NULL;
+static inline RtSlot *rt_lookup_live(RtState *st, uint64_t h, bool stamp, bool tensor) {
+    uint64_t ep = stamp ? (st->comp_epoch ? st->comp_epoch : 1) : 0;
+    int64_t i = cmn_as_live_slot(st->slots, sizeof(st->slots), (int64_t)h, (int64_t)ep, tensor);
+    return i ? &st->slots[i] : NULL;
 }
-static inline RtSlot *rt_lookup_handle_raw(RtState *st, uint64_t h) {
-    return rt_lookup_handle_peek(st, h);
-}
-
-static inline RtSlot *rt_lookup_any(RtState *st, uint64_t h) {
-    RtSlot *s = rt_lookup_handle_raw(st, h);
-    if (s && s->is_cuda) s->last_use_epoch = st->comp_epoch ? st->comp_epoch : 1u;
-    return s;
-}
-static inline RtSlot *rt_lookup_handle(RtState *st, uint64_t h) {
-    RtSlot *s = rt_lookup_any(st, h);
-    return (s && !s->is_optim_state) ? s : NULL;
-}
+static inline RtSlot *rt_lookup_handle_peek(RtState *st, uint64_t h) { return rt_lookup_live(st, h, false, false); }
+static inline RtSlot *rt_lookup_handle_raw(RtState *st, uint64_t h) { return rt_lookup_handle_peek(st, h); }
+static inline RtSlot *rt_lookup_any(RtState *st, uint64_t h) { return rt_lookup_live(st, h, true, false); }
+static inline RtSlot *rt_lookup_handle(RtState *st, uint64_t h) { return rt_lookup_live(st, h, true, true); }
 
 /* Protocol integers are ASCII digits, without locale, separators, or a '+'. */
 static inline bool rt_parse_u64(const char *s, uint64_t *out) {
@@ -2162,19 +2155,14 @@ static inline uint16_t rt_f64_to_bf16(double d) { uint64_t u; memcpy(&u, &d, 8);
 static inline bool rt_parse_scalar_val(RtDtype dt, const char *tok, AlienArg *arg) {
     memset(&arg->val, 0, sizeof(arg->val));
     arg->kind = 0; arg->dtype = (int32_t)dt;
-    if (!tok || tok[0] == '\0' || isspace((unsigned char)tok[0])) return false;
+    if (!tok || !*tok || isspace((unsigned char)*tok)) return false;
     uint64_t raw = 0;
-    int64_t r = cmn_as_parse_scalar_int((int64_t)dt, (const uint8_t *)tok, (int64_t)strlen(tok), (uint8_t *)&raw, 8);
+    int64_t r = cmn_as_parse_scalar_int(dt, (const uint8_t *)tok, (int64_t)strlen(tok), (uint8_t *)&raw, 8);
     if (r == 0) return false;
     if (r == 1) {
-        if (dt == DT_F32) { uint32_t u = (uint32_t)raw; memcpy(&arg->val.f32, &u, 4); }
-        else if (dt == DT_F64) memcpy(&arg->val.f64, &raw, 8);
-        else if (dt == DT_F16 || dt == DT_BF16) arg->val.u16 = (uint16_t)raw;
-        else if (dt == DT_I32) arg->val.i32 = (int32_t)(int64_t)raw;
-        else if (dt == DT_U32) arg->val.u32 = (uint32_t)raw;
-        else if (dt == DT_I64) arg->val.i64 = (int64_t)raw;
-        else if (dt == DT_U64) arg->val.u64 = raw;
-        else arg->val.b = (uint8_t)raw;
+        /* The leaf zero-extends every narrow encoding except signed i32. */
+        if (dt == DT_I32) raw = (uint32_t)raw;
+        memcpy(&arg->val, &raw, sizeof(raw));
         return true;
     }
     char *end = NULL; errno = 0;

@@ -110,7 +110,32 @@
 
     ;; Extracts the generation counter from an opaque handle.
     (def cmn_as_handle_gen ((h i64)) -> i64
-      (return (shr h 15)))))
+      (return (shr h 15)))
+
+    ;; Resolve before stamping. Epoch zero means peek; tensor lookups reject optimizer state
+    ;; only after stamping it, just like an ordinary CUDA read followed by a type check.
+    (def cmn_as_live_slot ((slots (slice u8 mut)) (h i64) (epoch i64) (tensor i64)) -> i64
+      (let* ((idx i64 (bit-and h 32767)) (gen i64 (shr h 15)) (off i64 (* idx 224)))
+        (if (or (= idx 0) (= gen 0) (slice-null? slots) (< (len slots) (+ off 224))
+                (= (at slots off) 0) (!= (load-u64 slots (+ off 8)) gen)) (return 0))
+        (if (and (!= epoch 0) (!= (at slots (+ off 48)) 0)) (put-u64! slots (+ off 160) epoch))
+        (return (if (and (!= tensor 0) (!= (at slots (+ off 56)) 0)) 0 idx))))
+
+    ;; Multi-op RtPlanRef arrays have a fixed stride. Hoist the slot bound out of the
+    ;; replay loop, but stop stamping at exactly the first rejected tensor.
+    (def cmn_as_refs_live ((slots (slice u8 mut)) (refs (slice u8)) (epoch i64)) -> i64
+      (let ((off i64 0) (n i64 (len refs)))
+        (if (or (< n 0) (!= (bit-and n 15) 0) (and (!= n 0) (slice-null? refs))
+                (slice-null? slots) (< (len slots) 7340032)) (return 0))
+        (while (< off n)
+          (if (= (at refs off) 3)
+            (let* ((h i64 (load-u64 refs (+ off 8))) (idx i64 (bit-and h 32767))
+                   (so i64 (* idx 224)) (gen i64 (shr h 15)))
+              (if (or (= idx 0) (= gen 0) (= (at slots so) 0) (!= (load-u64 slots (+ so 8)) gen)) (return 0))
+              (if (!= (at slots (+ so 48)) 0) (put-u64! slots (+ so 160) epoch))
+              (if (!= (at slots (+ so 56)) 0) (return 0))))
+          (set! off (+ off 16)))
+        (return 1)))))
 
 ;; Strict ASCII u64/i64/hex/scalar-int parsing and decimal u64 formatting.
 (def xa-cmn-parse-src ()

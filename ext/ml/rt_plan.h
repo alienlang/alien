@@ -540,6 +540,10 @@ _Static_assert(sizeof(RtCgpBufDesc) == 32 && offsetof(RtCgpBufDesc, cand) == 24 
                sizeof(RtPlanCgBuf) == 16 &&
                offsetof(RtPlanCgBuf, dev_ptr) == 0 && offsetof(RtPlanCgBuf, alloc_bytes) == 8,
                "Cgp/Copy/CgBuf ABI");
+_Static_assert(sizeof(RtOptimStateReg) == 40 && offsetof(RtOptimStateReg, norm_round) == 8 &&
+               offsetof(RtOptimStateReg, adv_round) == 16 && offsetof(RtOptimStateReg, step_ub) == 24 &&
+               offsetof(RtOptimStateReg, norm_pending) == 32 && offsetof(RtOptimStateReg, step_exact) == 33,
+               "optimizer registry snapshot ABI");
 _Static_assert(sizeof(bool) == 1 && sizeof(W6vOptimStep) == 16 && sizeof(W6vOptimState) == 64 &&
                sizeof(W6vAliasRec) == 24 && offsetof(W6vAliasRec, slot_id) == 16 &&
                sizeof(W6eSlotInfo) == 24 && offsetof(W6eSlotInfo, flags) == 20 &&
@@ -725,6 +729,7 @@ typedef const void *W6R;
 typedef void *W6W;
 typedef int64_t W6I;
 #define W6F(name, ...) extern W6I name(__VA_ARGS__) RT_W6_HIDDEN
+W6F(cmn_as_refs_live, W6W, W6I, W6R, W6I, W6I);
 W6F(w6p_parse_ref, W6R, W6I, W6W, W6I, W6W, W6I);
 W6F(w6p_parse_opt_ref, W6R, W6I, W6W, W6I, W6W, W6I);
 W6F(w6p_split_line_spans, W6R, W6I, W6W, W6I, W6I);
@@ -1318,8 +1323,7 @@ static bool rt_plan_ref_handles_live(RtState *st, const RtCompiledPlan *pl) {
         if (rt_plan_is_multi_op(op->kind) && op->adamw_multi) {
             const struct RtPlanAdamwMulti *am = op->adamw_multi;
             if (am->state_ref.kind == REF_HANDLE && !rt_lookup_any(st, am->state_ref.handle)) return false;
-            for (int t = 0; t < am->nrefs; ++t)
-                if (am->refs[t].kind == REF_HANDLE && !rt_lookup_handle(st, am->refs[t].handle)) return false;
+            if (!cmn_as_refs_live(st->slots, sizeof(st->slots), am->refs, (W6I)am->nrefs * 16, (W6I)ep)) return false;
         }
         const RtPlanKernelLaunch *kl = rt_plan_kl(op);
         if (!kl || !kl->nargs) continue;
@@ -2134,106 +2138,50 @@ static int rt_plan_optim_rounds_prepare(RtState *st, const RtCompiledPlan *pl, R
     RtPlanOptimTxn *out = txn ? txn : &local_txn;
     RtSlot *slots[RT_OPTIM_MAX_STATES];
     W6vOptimStep chunk[64];
-    int nsh = 0;
-    for (int oi = 0; oi < pl->n_optim_ops; ++oi) {
-        int i = pl->optim_ops[oi];
-        const struct RtPlanAdamwMulti *am = pl->ops[i].adamw_multi;
-        if (!am || am->state_ref.kind != REF_HANDLE) continue;
-        RtOptimStateReg *reg = NULL;
-        RtSlot *sl = rt_lookup_any(st, am->state_ref.handle);
-        if (!sl || !rt_optim_state_by_handle(st, am->state_ref.handle, &reg, ec, eb, esz)) {
-            if (!sl) rt_op_errf(ec, eb, esz, "ERR_STALE_HANDLE", "stale optimizer state handle in plan");
-            return 0;
-        }
-        int idx = -1;
-        for (int j = 0; j < nsh; ++j) {
-            if (out->regs[j] == reg) {
-                idx = j;
-                break;
-            }
-        }
-        if (idx < 0) {
-            if (nsh >= RT_OPTIM_MAX_STATES) {
-                rt_op_errf(ec, eb, esz, "ERR_INVALID_ARG", "too many optimizer states in plan");
-                return 0;
-            }
-            out->regs[nsh] = reg;
-            slots[nsh] = sl;
-            nsh++;
-        }
-    }
-    out->nsh = nsh;
-    if (nsh == 0) return 1;
-    for (;;) {
-        for (int j = 0; j < nsh; ++j) {
-            RtOptimStateReg *r = out->regs[j];
-            out->states[j] = (W6vOptimState){
-                r->norm_pending ? 1u : 0u, r->step_exact ? 1u : 0u, 0u, 0u,
-                r->norm_round, r->adv_round, r->step_ub, 0, 0, 0
-            };
-        }
-        bool need_eager = false;
-        bool need_refresh = false;
-        int64_t refresh_idx = 0;
-        int64_t err_kind = 0;
-        int oi = 0;
-        bool first_chunk = true;
+    const RtOptimCtx *cx = st->cu.optim_ctx;
+    for (bool retry = false;; retry = true) {
+        /* Validate every handle once before reporting a round error or doing IO.
+         * A refresh may advance comp_epoch: retries stamp only through the failing chunk. */
+        uint8_t seen[RT_OPTIM_MAX_STATES] = {0};
+        int oi = 0, nsh = 0;
+        W6I hdr[6], rc = 1;
+        bool eager = false;
         while (oi < pl->n_optim_ops) {
-            int nc = 0;
+            int nc = 0, first = nsh;
             while (oi < pl->n_optim_ops && nc < 64) {
-                int i = pl->optim_ops[oi++];
-                const struct RtPlanAdamwMulti *am = pl->ops[i].adamw_multi;
+                const RtPlanOp *op = &pl->ops[pl->optim_ops[oi++]];
+                const struct RtPlanAdamwMulti *am = op->adamw_multi;
                 if (!am || am->state_ref.kind != REF_HANDLE) continue;
+                uint64_t h = am->state_ref.handle;
                 RtOptimStateReg *reg = NULL;
-                RtSlot *sl = rt_lookup_any(st, am->state_ref.handle);
-                if (!sl || !rt_optim_state_by_handle(st, am->state_ref.handle, &reg, ec, eb, esz)) {
-                    if (!sl) rt_op_errf(ec, eb, esz, "ERR_STALE_HANDLE", "stale optimizer state handle in plan");
-                    return 0;
+                RtSlot *sl = rt_lookup_any(st, h);
+                if (!sl) return rt_op_errf(ec, eb, esz, "ERR_STALE_HANDLE", "stale optimizer state handle in plan");
+                if (!rt_optim_state_by_handle(st, h, &reg, ec, eb, esz)) return 0;
+                if (rc == 0 || rc == -2) continue;
+                /* The lookup returns an element of this session's fixed registry. */
+                uint8_t *index = &seen[reg - cx->states];
+                if (!*index) {
+                    out->regs[nsh] = reg;
+                    slots[nsh] = sl;
+                    memcpy(&out->states[nsh], reg, sizeof(*reg));
+                    *index = (uint8_t)++nsh;
                 }
-                int idx = -1;
-                for (int j = 0; j < nsh; ++j) {
-                    if (out->regs[j] == reg) {
-                        idx = j;
-                        break;
-                    }
-                }
-                if (idx < 0) {
-                    rt_op_errf(ec, eb, esz, "ERR_INTERNAL", "optimizer state index missing in plan");
-                    return 0;
-                }
-                chunk[nc++] = (W6vOptimStep){ /* flag 256 (no_step): Muon never reads or advances the f32 step */
-                    pl->ops[i].kind == POP_GRAD_NORM_MULTI ? 1u : 0u,
-                    am->flags | (pl->ops[i].kind == POP_MUON_GNS_MULTI ? 256u : 0u), (uint32_t)idx, 0u
-                };
+                chunk[nc++] = (W6vOptimStep){ op->kind, am->flags, *index - 1u, 0 };
             }
-            bool is_last = (oi >= pl->n_optim_ops);
-            if (nc == 0 && !is_last) continue;
-            int64_t mode_flags = (first_chunk ? 0 : 2) | (is_last ? 0 : 4);
-            int64_t hdr[6] = { nc, nsh, mode_flags, 0, 0, 0 };
-            int64_t rc = w6v_optim_rounds_step(chunk, (W6I)nc * 16, out->states, (W6I)nsh * 64,
-                                               hdr, (W6I)sizeof(hdr));
-            first_chunk = false;
-            if (rc == 0) {
-                err_kind = hdr[3];
-                rt_op_errf(ec, eb, esz, "ERR_INVALID_ARG",
-                           err_kind == 2 ? "optimizer step counter reached 2^24 float32 ceiling"
-                                         : "USE_NORM requires a fresh finalized GRAD_NORM_MULTI");
-                return 0;
-            }
-            if (rc == -2) {
-                need_refresh = true;
-                refresh_idx = hdr[4];
-                break;
-            }
-            if (rc == -1) need_eager = true;
+            if (rc == 0 || rc == -2) break;
+            hdr[0] = nc; hdr[1] = nsh; hdr[2] = 8 | (oi < pl->n_optim_ops ? 4 : 0);
+            hdr[3] = hdr[4] = 0; hdr[5] = first;
+            rc = w6v_optim_rounds_step(chunk, (W6I)nc * 16, out->states, (W6I)nsh * 64, hdr, sizeof(hdr));
+            if (retry && (rc == 0 || rc == -2)) break;
+            if (rc == -1) eager = true;
         }
-        if (need_refresh) {
-            if (refresh_idx < 0 || refresh_idx >= nsh ||
-                !rt_optim_refresh_step(st, slots[refresh_idx], out->regs[refresh_idx], NULL, ec, eb, esz))
-                return 0;
-            continue;
-        }
-        return need_eager ? -1 : 1;
+        out->nsh = nsh;
+        if (rc == 0) return rt_op_errf(ec, eb, esz, "ERR_INVALID_ARG",
+            hdr[3] == 2 ? "optimizer step counter reached 2^24 float32 ceiling"
+                        : "USE_NORM requires a fresh finalized GRAD_NORM_MULTI");
+        if (rc != -2) return eager ? -1 : 1;
+        W6I j = hdr[4];
+        if (j < 0 || j >= nsh || !rt_optim_refresh_step(st, slots[j], out->regs[j], NULL, ec, eb, esz)) return 0;
     }
 }
 
