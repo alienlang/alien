@@ -125,6 +125,32 @@
   (defmacro dec-q4-hi-128 (tb w)
     `(u64-or (u64-or (bytes-u32-at ,tb (u64-and (u64-shr ,w 30) 508)) (bytes-u32-at ,tb (u64-or (u64-and (u64-shr ,w 38) 508) 512)))
              (u64-or (bytes-u32-at ,tb (u64-or (u64-and (u64-shr ,w 46) 508) 1024)) (bytes-u32-at ,tb (u64-or (u64-and (u64-shr ,w 54) 508) 1536)))))
+  ;; Decode 4 verified-ASCII bytes at s[p..p+3] via one 2 KiB table (u64-or + 508 keeps 0-BCE in Wasm32 & folds byte loads on x86-64).
+  (defmacro dec-q4-at-128 (s tb p)
+    `(u64-or (u64-or (bytes-u32-at ,tb (u64-and (u64-shl (byte ,s ,p) 2) 508))
+                     (bytes-u32-at ,tb (u64-or (u64-and (u64-shl (byte ,s (fx+ ,p 1)) 2) 508) 512)))
+             (u64-or (bytes-u32-at ,tb (u64-or (u64-and (u64-shl (byte ,s (fx+ ,p 2)) 2) 508) 1024))
+                     (bytes-u32-at ,tb (u64-or (u64-and (u64-shl (byte ,s (fx+ ,p 3)) 2) 508) 1536)))))
+  ;; Decode one 32-byte PEM chunk at p into 24 bytes in out via 2 KiB ASCII LUT with direct SIB*4+disp byte loads (zero w3 spill).
+  (defmacro dec32-pem-step (s tb out p fail-expr cont-expr)
+    `(if (not (u64= (u64-and (u64-or (u64-or (bytes-u64-at ,s ,p) (bytes-u64-at ,s (fx+ ,p 8)))
+                                     (u64-or (bytes-u64-at ,s (fx+ ,p 16)) (bytes-u64-at ,s (fx+ ,p 24)))) (hi8-mask)) 0))
+       ,fail-expr
+       (let* ((__p0 (dec-q4-at-128 ,s ,tb ,p)) (__p1 (dec-q4-at-128 ,s ,tb (fx+ ,p 4)))
+              (__e0 (u64-or __p0 __p1)) (__a0 (u64-or __p0 (u64-shl __p1 24)))
+              (__p2 (dec-q4-at-128 ,s ,tb (fx+ ,p 8))) (__e1 (u64-or __e0 __p2))
+              ((,out !strbuf) (strbuf-push-u64! ,out (u64-or __a0 (u64-shl __p2 48))))
+              (__p3 (dec-q4-at-128 ,s ,tb (fx+ ,p 12))) (__e2 (u64-or __e1 __p3))
+              (__a1 (u64-or (u64-shr __p2 16) (u64-shl __p3 8)))
+              (__p4 (dec-q4-at-128 ,s ,tb (fx+ ,p 16))) (__e3 (u64-or __e2 __p4))
+              (__a2 (u64-or __a1 (u64-shl __p4 32)))
+              (__p5 (dec-q4-at-128 ,s ,tb (fx+ ,p 20))) (__e4 (u64-or __e3 __p5))
+              ((,out !strbuf) (strbuf-push-u64! ,out (u64-or __a2 (u64-shl __p5 56))))
+              (__p6 (dec-q4-at-128 ,s ,tb (fx+ ,p 24))) (__e5 (u64-or __e4 __p6))
+              (__a3 (u64-or (u64-shr __p5 8) (u64-shl __p6 16)))
+              (__p7 (dec-q4-at-128 ,s ,tb (fx+ ,p 28))) (__e6 (u64-or __e5 __p7)))
+         (if (u64>= __e6 2147483648) ,fail-expr
+           (let (((,out !strbuf) (strbuf-push-u64! ,out (u64-or __a3 (u64-shl __p7 40))))) ,cont-expr)))))
   ;; Decode one 32-byte Base64 chunk at p into 24 bytes in out via combined 2 KiB ASCII LUT, then run cont-expr.
   (defmacro dec32-1-step (s tb out p fail-expr cont-expr)
     `(let* ((__w0 (bytes-u64-at ,s ,p)) (__w1 (bytes-u64-at ,s (fx+ ,p 8)))
@@ -240,7 +266,7 @@
              ((out !strbuf) (enc-step6-alpha s a out (fx+ i 24))) ((out !strbuf) (enc-step6-alpha s a out (fx+ i 30)))
              ((out !strbuf) (enc-step6-alpha s a out (fx+ i 36))) ((out !strbuf) (enc-step6-alpha s a out (fx+ i 42))))
         (encode-pem-48! s (strbuf-push-byte! out 10) (fx+ i 48) lim))))
-  ;; Encode final <50-byte PEM tail into out (handles exact 48-byte final line + inline 24B short final line).
+  ;; Encode final <50-byte PEM tail into out (handles exact 48-byte final line + compact short final line).
   (def- encode-pem-tail! ((s str) (i i64) (n i64) (out !strbuf)) -> !strbuf
     (let ((a "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"))
       (cond
@@ -248,10 +274,6 @@
          (let* (((out !strbuf) (base64-enc-std-alpha6 s out i (fx+ i 42)))
                 ((out !strbuf) (encode-3 s a (fx+ i 42) out)) ((out !strbuf) (encode-3 s a (fx+ i 45) out)))
            (encode-pem-tail! s (fx+ i 48) n (strbuf-push-byte! out 10))))
-        ((fx<= (fx+ i 26) n)
-         (let* (((out !strbuf) (enc-step6-alpha s a out i)) ((out !strbuf) (enc-step6-alpha s a out (fx+ i 6)))
-                ((out !strbuf) (enc-step6-alpha s a out (fx+ i 12))) ((out !strbuf) (enc-step6-alpha s a out (fx+ i 18))))
-           (encode-pem-tail! s (fx+ i 24) n out)))
         ((fx< i n)
          (let* ((rem (fx- n i)) (lim6 (if (fx>= rem 8) (fx+ i (fx* (fx/ (fx- rem 2) 6) 6)) i))
                 ((out !strbuf) (if (fx> lim6 i) (base64-enc-std-alpha6 s out i lim6) out)))
@@ -349,19 +371,15 @@
             (t (strbuf-to-str (push-3 out a b c d))))))
   ;; Decode one final canonical padded Base64 line [p..nl) directly into out (zero Result/closure alloc).
   (def- decode-pem-last ((s str) (p i64) (nl i64) (out !strbuf)) -> (? str)
-    (let* ((ln (fx- nl p)) (end (fx- nl 4)))
-      (cond
-        ((or (fx< ln 4) (fx> ln 64) (not (fx= (fxand ln 3) 0))) nil)
-        ((and (fx>= p 0) (fx<= (fx+ p 32) end) (fx<= (fx+ p 32) (len s)))
-         (let ((tb (make-dec1-lut4 "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/")))
-           (dec32-1-step s tb out p nil (decode-pem-q8! s (fx+ p 32) end out))))
-        (t (decode-pem-q8! s p end out)))))
+    (let ((ln (fx- nl p)))
+      (if (or (fx< ln 4) (fx> ln 64) (not (fx= (fxand ln 3) 0))) nil
+        (decode-pem-q8! s p (fx- nl 4) out))))
   ;; Loop-versioned 65->48 PEM line decoder loop over [p..lim) where lim <= (len s) - 64 (each line pushes exactly 48 B).
   (def- decode-pem-lines! ((s str) (out !strbuf) (p i64) (lim i64)) -> !strbuf
     (if (fx>= p lim) out
       (let ((tb (make-dec1-lut4 "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/")))
         (if (or (fx= (byte s p) 45) (not (fx= (byte s (fx+ p 64)) 10)) (fx= (byte s (fx+ p 63)) 61)) out
-          (dec32-1-step s tb out p out (dec32-1-step s tb out (fx+ p 32) out (decode-pem-lines! s out (fx+ p 65) lim)))))))
+          (dec32-pem-step s tb out p out (dec32-pem-step s tb out (fx+ p 32) out (decode-pem-lines! s out (fx+ p 65) lim)))))))
   ;; Stream 64-col LF-terminated PEM Base64 lines directly into out using the 2 KiB dec1 LUT (nil on non-canonical).
   (def base64-decode-pem-into! ((s str) (p i64) (out !strbuf)) -> (? str)
     (let ((n (len s)))
