@@ -36,6 +36,9 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
 
 - Added [PostgreSQL v3.0 checked framing](../lib/pgwire_checked.aln) and 16 canonical encoders.
   The clean-room extraction and mutation methodology was inspired by [Rattle](https://github.com/anthropics/rattle).
+- Added [checked MQTT 3.1.1 and 5.0 framing](../lib/mqtt_checked.aln) and canonical packet encoders.
+  The [mechanically extracted proof suite](../bench/verify/mqtt_checked/) uses a clean-room
+  checked-codec methodology inspired by [anthropics/rattle](https://github.com/anthropics/rattle).
 
 - **API change:** `ets-size`, `ets-expire-now`, `ets-i64-size` and `ets-i64-expire-now` in
   [`acr_ets`](../lib/acr_ets.aln) now return `(? i64)`: `nil` when a shard is unavailable, never a

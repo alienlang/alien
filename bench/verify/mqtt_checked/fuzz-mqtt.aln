@@ -1,0 +1,118 @@
+#!/usr/bin/env alien-run
+;;; Deterministic MQTT grammar checks and arbitrary byte robustness sweep.
+(import mqtt_checked :as m)
+
+;; Nonzero xorshift32 state. Use separate draws for scenario, fields and data.
+(def- draw ((s i64)) -> i64
+  (let* ((a (fxxor s (fxand (fxshl s 13) 4294967295))) (b (fxxor a (fxshr a 17))))
+    (fxxor b (fxand (fxshl b 5) 4294967295))))
+
+;; Draw a vector one byte at a time, using high bits.
+(def- bytes ((b !u8-vec) (n i64) (s i64)) -> !u8-vec
+  (if (<= n 0) b (bytes (u8-vec-set b (- n 1) (fxshr s 24)) (- n 1) (draw s))))
+
+;; Source and encoded payload must match byte for byte, including embedded NULs.
+(def- suffix ((b &u8-vec) (pay &u8-vec) (n i64)) -> bool
+  (or (<= n 0)
+      (and (= (u8-vec-ref b (- (u8-vec-len b) n)) (u8-vec-ref pay (- (u8-vec-len pay) n)))
+           (suffix b pay (- n 1)))))
+
+;; Check wrapper, reusable metadata, exact consumption and one-byte truncation.
+(def- accept ((b &u8-vec) (f i64) (k i64) (q i64) (id i64) (props i64) (topics i64)) -> bool
+  (let* ((n (u8-vec-len b)) ((a !i64-vec) (m/mqtt-validate-into b 0 n f n 1 topics props (m/mqtt-meta-new))))
+    (and (> n 1) (= (m/mqtt-meta-rc a) 0) (= (i64-vec-ref a 1) 1) (= (i64-vec-ref a 2) n)
+         (= (i64-vec-ref a 3) k) (= (i64-vec-ref a 4) q) (= (i64-vec-ref a 5) id)
+         (= (i64-vec-ref a 6) props) (= (i64-vec-ref a 7) topics)
+         (= (m/mqtt-validate b 0 n f n 1 topics props) 0)
+         (< (m/mqtt-validate b 0 (- n 1) f n 1 topics props) 0))))
+
+;; Validate a deliberately malformed packet with an exact error oracle.
+(def- reject ((b &u8-vec) (f i64) (rc i64)) -> bool
+  (= (m/mqtt-validate b 0 (u8-vec-len b) f 4096 2 1 1) rc))
+
+;; Inject faults into a known single-byte-length PUBLISH, keeping unrelated fields valid.
+(def- corrupt ((bucket i64) (x i64) (y i64) (name &u8-vec) (id i64)) -> bool
+  (let* (((props !u8-vec) (u8-vec-set (u8-vec-make 2 1) 1 (fxand x 1)))
+         ((b !u8-vec) (m/mqtt-encode-publish t name 1 t id props (u8-vec-make (mod y 81) (fxand x 255))))
+         (n (u8-vec-len b)))
+    (case bucket
+      (14 (reject b (+ 32 (mod y 128)) -1))
+      (15 (= (m/mqtt-validate b 0 n 1 (- n 1) 1 0 1) -2))
+      (16 (reject (u8-vec-set b 0 (+ 54 (fxand x 1))) 1 -3))
+      (17 (reject (u8-vec-set b 0 (+ 56 (fxand x 1))) 1 -3))
+      (18 (reject (u8-vec-set b 1 (+ 127 (mod x 128))) 1 -4))
+      (19 (reject (u8-vec-set (u8-vec-set b 1 128) 2 0) 1 -4))
+      (20 (reject (u8-vec-set b 4 (mod y 32)) 1 -5))
+      (21 (reject (u8-vec-set b 4 (+ 128 (mod y 128))) 1 -5))
+      (22 (reject (u8-vec-set b 4 (if (= (fxand x 1) 0) 35 43)) 1 -7))
+      (23 (reject (u8-vec-set (u8-vec-set b 5 0) 6 0) 1 -7))
+      (24 (reject (u8-vec-set b 7 127) 1 -8))
+      (25 (reject (u8-vec-set b 8 (+ 43 (mod x 213))) 1 -8))
+      (26 (reject (u8-vec-set b 9 (+ 2 (mod y 254))) 1 -8))
+      (27 (reject b 5 -9))
+      (28 (= (m/mqtt-validate b 0 n 1 n 1 0 0) -10))
+      (else (= (m/mqtt-validate b 0 n 1 n 0 1 1) -10)))))
+
+;; Vary QoS, retain, identifier, version, properties and payload across VBI widths.
+(def- publish ((bucket i64) (x i64) (y i64) (name &u8-vec) (id i64)) -> bool
+  (let* ((q (mod bucket 3)) (v5 (>= bucket 3)) (pid (if (= q 0) 0 id)) (n (mod x 288))
+         ((pay !u8-vec) (bytes (u8-vec-make n 0) n (draw y)))
+         ((props !u8-vec) (if v5 (u8-vec-set (u8-vec-make 2 1) 1 (fxand y 1)) (u8-vec-make 0 0)))
+         ((b !u8-vec) (m/mqtt-encode-publish v5 name q (= (fxand x 4) 4) pid props pay)))
+    (and (accept b (if v5 1 0) 3 q pid (if v5 1 0) 0) (suffix b pay n))))
+
+;; A nonempty AUTH header carries an explicit one-character Authentication Method.
+(def- auth ((x i64) (y i64)) -> bool
+  (let* ((reason (mod x 3)) ((a !u8-vec) (u8-vec-set (u8-vec-set (u8-vec-make 8 0) 0 240) 1 6))
+         ((b !u8-vec) (u8-vec-set a 2 (if (= reason 0) 0 (+ reason 23))))
+         ((c !u8-vec) (u8-vec-set (u8-vec-set (u8-vec-set b 3 4) 4 21) 6 1)))
+    (accept (u8-vec-set c 7 (+ 65 (mod y 26))) 1 15 0 0 1 0)))
+
+;; Disjoint scenarios. ASCII topic alphabet excludes reserved characters.
+(def- scenario ((bucket i64) (x i64) (y i64) (z i64)) -> bool
+  (let* ((id (+ 1 (mod z 65535))) (f (fxand x 1)) (v5 (= f 1))
+         ((name !u8-vec) (u8-vec-make 1 (+ 65 (mod y 26)))))
+    (cond ((< bucket 6) (publish bucket x y name id))
+          ((= bucket 6) (accept (m/mqtt-encode-connect v5 name (mod z 65536)) f 1 0 0 0 0))
+          ((= bucket 7) (accept (m/mqtt-encode-connack v5 (= (fxand z 1) 0) 0) f 2 0 0 0 0))
+          ((= bucket 8) (accept (m/mqtt-encode-puback id) f 4 0 id 0 0))
+          ((= bucket 9) (accept (m/mqtt-encode-pubrel id) f 6 0 id 0 0))
+          ((= bucket 10) (accept (m/mqtt-encode-subscribe v5 id name (mod y 3)) f 8 0 id 0 1))
+          ((= bucket 11) (accept (m/mqtt-encode-suback v5 id (mod y 3)) f 9 0 id 0 0))
+          ((= bucket 12) (accept (m/mqtt-encode-unsubscribe v5 id name) f 10 0 id 0 1))
+          ((= bucket 13) (reject (m/mqtt-encode-unsubscribe v5 id (u8-vec-make 1 35)) (+ f 8) -9))
+          ((= bucket 30) (reject (m/mqtt-encode-connect v5 name id) (- 1 f) -6))
+          ((= bucket 31) (reject (u8-vec-set (u8-vec-set (u8-vec-make 3 (+ 32 (mod y 96))) 0 240) 1 1) 1 -11))
+          ((= bucket 32) (auth x y))
+          ((= bucket 33) (let (((props !u8-vec) (u8-vec-set (u8-vec-set (u8-vec-make 3 35) 1 (fxshr id 8)) 2 (fxand id 255))))
+                           (accept (m/mqtt-encode-publish t (u8-vec-make 0 0) 1 nil id props name) 1 3 1 id 1 0)))
+          ((= bucket 34) (accept (u8-vec-set (m/mqtt-encode-connect t (u8-vec-make 0 0) id) 9 0) 1 1 0 0 0 0))
+          (t (corrupt bucket x y name id)))))
+
+;; Accumulate observed (not scheduled) coverage; report a reproducible PRNG state on failure.
+(def- properties ((left i64) (s i64) (mask i64)) -> i64
+  (if (= left 0) mask
+    (let* ((bucket (mod s 35)) (x (draw s)) (y (draw x)) (z (draw y)))
+      (if (scenario bucket x y z)
+        (properties (- left 1) (draw z) (fxor mask (fxshl 1 bucket)))
+        (error (cat "MQTT property violation: bucket=" (str bucket) " state=" (str s)))))))
+
+;; Arbitrary bytes, nonzero offsets, random bounds, dirty metadata and an untouched tail.
+(def- raw ((left i64) (s i64)) -> bool
+  (if (= left 0) t
+    (let* ((x (draw s)) (y (draw x)) (z (draw y)) (n (mod x 513)) (p (mod y 5)) (end (+ p n))
+           (f (mod z 32)) (cap (mod s 17)) ((b !u8-vec) (bytes (u8-vec-make (+ end 1) 0) (+ end 1) (draw z)))
+           ((a !i64-vec) (m/mqtt-validate-into b p end f n cap cap cap (i64-vec-make 9 123)))
+           (rc (m/mqtt-meta-rc a)) (size (i64-vec-ref a 2)))
+      (if (and (>= rc -11) (<= rc 0) (= rc (m/mqtt-validate b p end f n cap cap cap))
+               (>= size 0) (<= size n) (or (< rc 0) (and (= size n) (> n 0)))
+               (<= (i64-vec-ref a 1) cap) (<= (i64-vec-ref a 6) cap) (<= (i64-vec-ref a 7) cap)
+               (= (i64-vec-ref a 8) 123))
+        (raw (- left 1) (draw (fxxor z 1431655765)))
+        (error (cat "MQTT raw violation: state=" (str s)))))))
+
+;; The production gate never accepts reduced iterations or an unvisited bucket.
+(def xa-cli-main () -> i64 !io
+  (if (and (= (properties 500000 2463534242 0) 34359738367) (raw 10000 401238965))
+    (progn (print "[PASS] MQTT: 500000 property iterations, 35/35 buckets, 10000 raw sweeps, 0 violations") 0)
+    (progn (print-err "[FAIL] MQTT coverage or invariant") 1)))

@@ -1,0 +1,348 @@
+;;; OASIS MQTT 3.1.1 / 5.0. Independent hex fixtures, not encoder-derived expectations.
+(import mqtt_checked :as m)
+
+;; Lowercase hexadecimal digit, rejecting typos in the fixtures.
+(def- nib ((x i64)) -> i64
+  (cond ((and (>= x 48) (<= x 57)) (- x 48)) ((and (>= x 97) (<= x 102)) (- x 87))
+        (t (error "bad MQTT test hex"))))
+
+;; Build a byte vector from octet pairs.
+(def- fill ((s str) (i i64) (d !u8-vec)) -> !u8-vec
+  (if (>= i (len s)) d
+    (fill s (+ i 2) (u8-vec-set d (/ i 2) (+ (* 16 (nib (byte s i))) (nib (byte s (+ i 1))))))))
+
+;; Decode a complete fixture.
+(def- hex ((s str)) -> !u8-vec (fill s 0 (u8-vec-make (/ (len s) 2) 0)))
+
+;; Run with generous but finite caps.
+(def- rc ((b &u8-vec) (f i64)) -> i64
+  (m/mqtt-validate b 0 (u8-vec-len b) f 10000000 1000000 100000 100000))
+
+;; Retain the exact counterexample on failure, including when testing semantic mutants.
+(def- expect ((s str) (f i64) (want i64)) -> bool
+  (let ((got (rc (hex s) f)))
+    (if (= got want) t (error (cat "MQTT " s " flags=" (str f) " expected=" (str want) " got=" (str got))))))
+
+;; Compare a wire image with an independent expected vector.
+(def- equal-bytes ((a &u8-vec) (b &u8-vec) (i i64)) -> bool
+  (or (= i (u8-vec-len a)) (and (= (u8-vec-ref a i) (u8-vec-ref b i)) (equal-bytes a b (+ i 1)))))
+
+;; Require a nonempty byte-exact encoding and successful validation.
+(def- wire ((b &u8-vec) (s str) (f i64)) -> bool
+  (if (and (= (* (u8-vec-len b) 2) (len s)) (equal-bytes b (hex s) 0) (= (rc b f) 0)) t
+    (error (cat "MQTT encoding mismatch: " s))))
+
+;; Exercise both versions and every encoder, including options, payload and a real property.
+(def- encoders () -> bool
+  (let (((a !u8-vec) (hex "61")) ((z !u8-vec) (hex "")) ((pay !u8-vec) (hex "00ff")))
+    (and (wire (m/mqtt-encode-connect nil a 60) "100d00044d5154540402003c000161" 0)
+         (wire (m/mqtt-encode-connect nil a 31) "100d00044d5154540402001f000161" 0)
+         (wire (m/mqtt-encode-connect t a 257) "100e00044d5154540502010100000161" 1)
+         (wire (m/mqtt-encode-connect t a 0) "100e00044d5154540502000000000161" 1)
+         (wire (m/mqtt-encode-connack nil t 0) "20020100" 0)
+         (wire (m/mqtt-encode-connack t nil 135) "2003008700" 1)
+         (wire (m/mqtt-encode-publish nil a 0 nil 0 z pay) "300500016100ff" 0)
+         (wire (m/mqtt-encode-publish t a 1 t 258 (hex "0101") pay) "330a000161010202010100ff" 1)
+         (wire (m/mqtt-encode-publish t a 2 nil 65535 z z) "3406000161ffff00" 1)
+         (wire (m/mqtt-encode-publish t z 0 nil 0 (hex "230005") z) "3006000003230005" 1)
+         (= (rc (m/mqtt-encode-publish t (u8-vec-make 256 97) 0 nil 0 z z) 1) 0)
+         (= (u8-vec-len (m/mqtt-encode-publish nil a 0 nil 1 z z)) 0)
+         (= (u8-vec-len (m/mqtt-encode-publish nil a 0 nil 0 (hex "0101") z)) 0)
+         (= (u8-vec-len (m/mqtt-encode-publish t z 0 nil 0 z z)) 0)
+         (wire (m/mqtt-encode-puback 258) "40020102" 0)
+         (wire (m/mqtt-encode-pubrel 258) "62020102" 1)
+         (wire (m/mqtt-encode-subscribe nil 1 a 1) "8206000100016101" 0)
+         (wire (m/mqtt-encode-subscribe t 1 a 2) "820700010000016102" 1)
+         (wire (m/mqtt-encode-subscribe t 1 a 16) "820700010000016110" 1)
+         (wire (m/mqtt-encode-subscribe t 257 a 1) "820701010000016101" 1)
+         (wire (m/mqtt-encode-subscribe t 1 a 42) "82070001000001612a" 1)
+         (wire (m/mqtt-encode-suback nil 2 128) "9003000280" 0)
+         (wire (m/mqtt-encode-suback t 2 2) "900400020002" 1)
+         (wire (m/mqtt-encode-unsubscribe nil 1 a) "a2050001000161" 0)
+         (wire (m/mqtt-encode-unsubscribe t 1 a) "a206000100000161" 1)
+         (wire (m/mqtt-encode-pingreq) "c000" 0) (wire (m/mqtt-encode-pingresp) "d000" 1)
+         (wire (m/mqtt-encode-disconnect) "e000" 1)
+         (= (u8-vec-len (m/mqtt-encode-connect nil pay 0)) 0)
+         (= (u8-vec-len (m/mqtt-encode-connack t t 128)) 0)
+         (= (u8-vec-len (m/mqtt-encode-publish t a 1 nil 0 z z)) 0)
+         (= (u8-vec-len (m/mqtt-encode-publish t a 0 nil 0 (hex "0102") z)) 0)
+         (= (u8-vec-len (m/mqtt-encode-subscribe nil 2 z 1)) 0)
+         (= (u8-vec-len (m/mqtt-encode-suback t 2 3)) 0)
+         (= (u8-vec-len (m/mqtt-encode-unsubscribe nil 0 a)) 0)
+         (= (u8-vec-len (m/mqtt-encode-puback 0)) 0)
+         (= (u8-vec-len (m/mqtt-encode-pubrel 65536)) 0))))
+
+;; Values outside the field width must never become a different valid packet on write.
+(def- encoder-ranges () -> bool
+  (let (((a !u8-vec) (hex "61")) ((z !u8-vec) (hex "")))
+    (and (= (u8-vec-len (m/mqtt-encode-connect t a 65536)) 0)
+         (= (u8-vec-len (m/mqtt-encode-connect t a -1)) 0)
+         (= (u8-vec-len (m/mqtt-encode-connack t nil 256)) 0)
+         (= (u8-vec-len (m/mqtt-encode-connack t nil -1)) 0)
+         (= (u8-vec-len (m/mqtt-encode-publish t a 1 nil -1 z z)) 0)
+         (= (u8-vec-len (m/mqtt-encode-publish t a 1 nil 65536 z z)) 0)
+         (= (u8-vec-len (m/mqtt-encode-publish t a 1 nil 65537 z z)) 0)
+         (= (u8-vec-len (m/mqtt-encode-subscribe t 65537 a 0)) 0)
+         (= (u8-vec-len (m/mqtt-encode-subscribe t 0 a 0)) 0)
+         (= (u8-vec-len (m/mqtt-encode-subscribe t -1 a 0)) 0)
+         (= (u8-vec-len (m/mqtt-encode-subscribe t 1 a 256)) 0)
+         (= (u8-vec-len (m/mqtt-encode-subscribe t 1 a -1)) 0)
+         (= (u8-vec-len (m/mqtt-encode-suback t 65537 0)) 0)
+         (= (u8-vec-len (m/mqtt-encode-suback t 0 0)) 0)
+         (= (u8-vec-len (m/mqtt-encode-suback t -1 0)) 0)
+         (= (u8-vec-len (m/mqtt-encode-suback t 1 256)) 0)
+         (= (u8-vec-len (m/mqtt-encode-suback t 1 -1)) 0))))
+
+;; Exercise the maximum two-byte string and a four-octet Remaining Length.
+(def- large-frames () -> bool
+  (let (((name !u8-vec) (u8-vec-make 65535 97)) ((z !u8-vec) (hex "")))
+    (and (= (rc (m/mqtt-encode-connect nil name 0) 0) 0)
+         (= (rc (m/mqtt-encode-publish nil name 0 nil 0 z z) 0) 0)
+         (= (rc (m/mqtt-encode-subscribe nil 1 name 0) 0) 0)
+         (= (rc (m/mqtt-encode-publish nil (hex "61") 0 nil 0 z (u8-vec-make 2097152 23)) 0) 0))))
+
+;; Check width and decoding independently, not just their composition.
+(def- vbi ((s str) (v i64)) -> bool
+  (let ((n (/ (len s) 2)))
+    (and (= (m/mqtt-read-vbi (hex s) 0 n) v) (or (< v 0) (= (m/mqtt-vbi-size v) n)))))
+
+;; All size transitions, overflow, truncation, non-minimal forms and packet overruns.
+(def- lengths () -> bool
+  (and (= (m/mqtt-read-vbi (hex "") 0 1) -4)
+       (vbi "00" 0) (vbi "7f" 127) (vbi "8001" 128) (vbi "ff7f" 16383)
+       (vbi "808001" 16384) (vbi "ffff7f" 2097151) (vbi "80808001" 2097152)
+       (vbi "ffffff7f" 268435455) (vbi "80" -4) (vbi "8000" -4) (vbi "818000" -4)
+       (vbi "ffffffff00" -4) (= (m/mqtt-vbi-size -1) -4) (= (m/mqtt-vbi-size 268435456) -4)
+       (expect "3080" 0 -4) (expect "c08000" 0 -4) (expect "30ffffff7f" 0 -4)
+       (expect "3004000161" 0 -4) (expect "308080808000" 1 -4)
+       (= (rc (m/mqtt-encode-publish nil (hex "61") 0 nil 0 (hex "") (u8-vec-make 16381 23)) 0) 0)))
+
+;; Check the entire 256-byte fixed header space against the table of legal bytes.
+(def- headers ((i i64) (b !u8-vec)) -> bool
+  (if (= i 256) t
+    (let* ((ok (or (= i 16) (= i 32) (and (>= i 48) (<= i 53)) (and (>= i 58) (<= i 61))
+                   (= i 64) (= i 80) (= i 98) (= i 112) (= i 130) (= i 144) (= i 162)
+                   (= i 176) (= i 192) (= i 208) (= i 224) (= i 240)))
+           ((a !u8-vec) (u8-vec-set b 0 i)))
+      (and (equal ok (not (= (rc a 1) -3))) (equal (and ok (< i 240)) (not (= (rc a 0) -3)))
+           (headers (+ i 1) a)))))
+
+;; CONNECT and CONNACK, including binary credentials, Will, protocol and reserved bits.
+(def- connection () -> bool
+  (and (expect "100d00044d51545404020000000161" 0 0) (expect "100c00044d515454040200000000" 0 0)
+       (expect "100c00044d515454040000000000" 0 -6) (expect "100d00044d51545405020000000161" 0 -6)
+       (expect "100d00044d51545404020000000161" 1 -6) (expect "100d00044d50545404020000000161" 0 -6)
+       (expect "100d00044d51545304020000000161" 0 -6) (expect "100d00034d51545404020000000161" 0 -6)
+       (expect "100d00054d51545404020000000161" 0 -6) (expect "100d00044dff545404020000000161" 0 -6)
+       (expect "100d00044d5154ff04020000000161" 0 -6) (expect "100d00044d51545404000000000161" 0 0)
+       (expect "101100044d5154540404000000000001620000" 0 -6)
+       (expect "101300044d51545405040000000000000001610000" 1 0)
+       (expect "101200044d51545404c200000001610001620001" 0 -6)
+       (expect "101000044d51545405020000031600000000" 1 -8)
+       (expect "100f00044d515454050200000217010000" 1 0)
+       (expect "101500044d5154540506000000000161017f0001620000" 1 -8)
+       (expect "100900044d515454050200" 1 -6) (expect "200100" 1 -6)
+       (expect "101300044d51545404c200000001610001ff000162" 0 -5)
+       (expect "101300044d51545404860000000161000162000578" 0 -6)
+       (expect "100d00044d51545404030000000161" 0 -6) (expect "100d00044d515454040a0000000161" 0 -6)
+       (expect "100d00044d51545404220000000161" 0 -6) (expect "100d00044d515454041e0000000161" 0 -6)
+       (expect "100d00044d51545405000000000000" 1 0)
+       (expect "101200044d5154540500003c051100000e100000" 1 0)
+       (expect "101000044d515454048200000001610001ff" 0 -5)
+       (expect "101300044d5154540406000000016100012b0001ff" 0 -6)
+       (expect "101000044d515454044200000001610001ff" 0 -6)
+       (expect "101100044d51545405420000000001610001ff" 1 0)
+       (expect "101300044d51545404c20000000161000162000100" 0 0)
+       (expect "101300044d515454042600000001610001620001ff" 0 0)
+       (expect "101300044d515454042600000001610001620001ff" 2 -9)
+       (expect "101300044d515454042600000001610001620001ff" 4 -9)
+       (expect "101a00044d51545405060000000001610518000000000001620001ff" 1 0)
+       (expect "100e00044d5154540402000000016100" 0 -6) (expect "1000" 0 -6)
+       (expect "20020005" 0 0) (expect "20020006" 0 -6) (expect "20020101" 0 -6)
+       (expect "20020200" 0 -6) (expect "2003000000" 0 -6) (expect "2003000000" 1 0)
+       (expect "2003018000" 1 -6) (expect "2003008c00" 1 0)
+       (expect "2003000100" 1 -11) (expect "20020000" 1 -8)))
+
+;; Test scalar boundaries in a topic name (the payload itself is arbitrary bytes).
+(def- utf8 () -> bool
+  (and (expect "3000" 0 -5) (expect "300100" 0 -5) (expect "3003000261" 0 -5)
+       (expect "3003000100" 0 -5) (expect "3003000101" 0 -5) (expect "300300011f" 0 -5)
+       (expect "3003000120" 0 0) (expect "300300017f" 0 -5) (expect "3003000180" 0 -5)
+       (expect "30030001c2" 0 -5) (expect "30040002c080" 0 -5) (expect "30040002c1bf" 0 -5)
+       (expect "30040002c280" 0 -5) (expect "30040002c29f" 0 -5) (expect "30040002c2a0" 0 0)
+       (expect "30040002dfbf" 0 0) (expect "30040002c37f" 0 -5) (expect "30040002c3c0" 0 -5)
+       (expect "30050003e09fbf" 0 -5) (expect "30050003e0a080" 0 0) (expect "30050003ed9fbf" 0 0)
+       (expect "30050003eda080" 0 -5) (expect "30050003edbfbf" 0 -5) (expect "30050003ee8080" 0 0)
+       (expect "30050003e0a020" 0 -5) (expect "30060004f08fbfbf" 0 -5) (expect "30060004f0908080" 0 0)
+       (expect "30060004f48fbfbf" 0 0) (expect "30060004f4908080" 0 -5) (expect "30060004f5808080" 0 -5)
+       (expect "30060004f0902080" 0 -5) (expect "30060004f090807f" 0 -5) (expect "30060003f0908080" 0 -5)))
+
+;; An alias belongs to this property block, not the payload or a previous frame.
+(def- aliases () -> bool
+  (and (expect "3007000161032300013006000003230001" 1 0) (expect "3006000003230005" 1 0)
+       (expect "30020000" 1 -8) (expect "32050000000100" 1 -7) (expect "300100" 1 -5) (expect "320400016100c000" 0 -7)
+       (expect "32080000000103230005" 1 0) (expect "3006000003230005" 0 -7)
+       (expect "3003000000" 1 -7) (expect "3006000000230001" 1 -7)
+       (expect "3007000161032300013003000000" 1 -7) (expect "30050000020101" 1 -7)
+       (expect "3006000003230000" 1 -8) (expect "3009000006230001230002" 1 -8)))
+
+;; Topic name, identifier, subscription list, options, wildcard and policy rules.
+(def- subscriptions () -> bool
+  (and (expect "30020000" 0 -7) (expect "3003000123" 0 -7) (expect "300300012b" 0 -7)
+       (expect "3103000161" 4 -9) (expect "3203000161" 0 -7) (expect "34050001610000" 0 -7)
+       (expect "3c050001610001" 0 0) (expect "82020001" 0 -7) (expect "a2020001" 0 -7)
+       (expect "8206000000016100" 0 -7) (expect "82050001000161" 0 -7)
+       (expect "8206000100016103" 0 -7) (expect "8206000100016104" 0 -7)
+       (expect "820700010000016103" 1 -7) (expect "820700010000016130" 1 -7)
+       (expect "820700010000016140" 1 -7) (expect "82070001000001612e" 1 0)
+       (expect "8206000100012302" 8 -9) (expect "a2050001000123" 8 -9)
+       (expect "a207000100032b2f23" 0 0) (expect "a20700010003232f61" 0 -7)
+       (expect "a206000100026123" 0 -7) (expect "a206000100022b61" 0 -7)
+       (expect "a20600010002612b" 0 -7) (expect "a207000100032f2b2f" 8 0)
+       (expect "a20400010000" 0 -7) (expect "a2080001000161000162" 0 0)
+       (expect "8210000100000a2473686172652f612f2b00" 1 0)
+       (expect "8210000100000a2473686172652f612f2b04" 1 -7)
+       (expect "820f00010000092473686172652f2f2b00" 1 -7)
+       (expect "a20d000100092473686172652f2f61" 0 0) (expect "a20600010002212b" 0 -7)
+       (expect "a20c00010000072473686172652f" 1 -7) (expect "a20f000100000a2473686172652f232f61" 1 -7)
+       (expect "a20d00010000082461686172652f61" 1 0) (expect "a20d00010000082473686161652f61" 1 0)
+       (expect "a20d00010000082f73686172652f61" 1 0) (expect "a20d00010000082173686172652f61" 1 0)
+       (expect "a20d00010000082478686172652f61" 1 0) (expect "a20d00010000082473686172622f61" 1 0)
+       (expect "a210000100000b2473686172652f67232f61" 1 -7)
+       (expect "a20e00010000092473686172652f2f61" 1 -7)
+       (expect "a20f000100000a2473686172652f2b2f23" 1 -7)
+       (expect "a20e0001000009247368617265612f2b" 1 0)))
+
+;; ACK stages, default reason omission, nonempty lists, policy and stream boundary.
+(def- acknowledgements () -> bool
+  (and (expect "40020001500200016202000170020001" 0 0) (expect "40020000" 1 -7)
+       (expect "4003000100" 0 -7) (expect "4003000110" 1 0) (expect "500400019900" 1 0)
+       (expect "6203000192" 1 0) (expect "7003000192" 1 0) (expect "7003000191" 1 -11)
+       (expect "6203000110" 1 -11) (expect "4003000192" 1 -11) (expect "5003000101" 1 -11)
+       (expect "40050001000000" 1 -7) (expect "9006000100010280" 0 0) (expect "9003000103" 0 -7)
+       (expect "90030001ed" 0 -7) (expect "4008000100041f000161" 1 0) (expect "e0069c041c000161" 1 0)
+       (expect "9003000100" 1 -7) (expect "900400010011" 1 -11) (expect "9004000100a2" 1 0)
+       (expect "b0020001" 0 0) (expect "b003000100" 0 -7) (expect "b00400010011" 1 0)
+       (expect "b00400010002" 1 -11) (expect "c00100" 0 -7) (expect "d00100" 1 -7)
+       (expect "c000d000e000" 31 0) (expect "c000d0" 0 -11) (expect "e00100" 0 -7)
+       (expect "e00104" 1 0) (expect "e00105" 1 -11) (expect "f000" 0 -3) (expect "f000" 1 0)
+       (expect "e00188" 1 -11) (expect "e0018c" 1 -11) (expect "f000" 17 -9) (expect "f0011a" 1 -11)
+       (expect "f00100" 1 -8) (expect "f00118" 1 -8) (expect "f00119" 1 -8)
+       (expect "f0020000" 1 -8) (expect "f0021800" 1 -8) (expect "f0021900" 1 -8)
+       (expect "f00718052600000000" 1 -8) (expect "f0061804150001ff" 1 -8) (expect "f006150415000161" 1 -11)
+       (expect "f00518031f0000" 1 -8) (expect "f006180415000161" 1 0) (expect "f006190415000161" 1 0)))
+
+;; Build a v5 PUBLISH property block without using the production encoder.
+(def- props ((s str) (want i64)) -> bool
+  (let* ((n (/ (len s) 2)) ((b !u8-vec) (hex (cat "300000016100" s)))
+         ((a !u8-vec) (u8-vec-set (u8-vec-set b 1 (+ n 4)) 5 n)) (got (rc a 1)))
+    (if (= want got) t (error (cat "MQTT properties " s " got=" (str got))))))
+
+;; Exercise each property class, duplicate mask (including high bits) and exact block bounds.
+(def- property-blocks () -> bool
+  (and (props "0100" 0) (props "0102" -8) (props "01000101" -8) (props "01" -8)
+       (props "0200000000" 0) (props "02000000" -8) (props "03000161" 0) (props "03000100" -8)
+       (props "08000161" 0) (props "08000123" -8) (props "09000100" 0) (props "09000200" -8)
+       (props "0b01" 0) (props "0b0000" -8) (props "0b8000" -8) (props "0b80010b02" 0)
+       (props "230001" 0) (props "230000" -8) (props "230001230002" -8) (props "2300" -8)
+       (props "260000000026000161000162" 0) (props "260000" -8) (props "260001ff0000" -8)
+       (props "04" -8) (props "1f0000" -8) (props "810001" -8) (props "2b01" -8)
+       (expect "30050001618000" 1 -8) (expect "30050001610201" 1 -8) (expect "3006000161010101" 1 -8)
+       (expect "300a000161062600000001ff" 1 -8)
+       (expect "2006000003120000" 1 -8) (expect "200700000412000161" 1 0)
+       (expect "300700016103030000" 1 0) (expect "2006000003130000" 1 0) (expect "2006000003220000" 1 0)
+       (expect "20080000052700010000" 1 0) (expect "200a00000727000000002a01" 1 -8)
+       (expect "200600000313003c" 1 0) (expect "20050000021300" 1 -8)
+       (expect "20070000041a000161" 1 0) (expect "20070000041a0001ff" 1 -8)
+       (expect "2006000003160000" 1 -8) (expect "200a00000716000015000161" 1 0)
+       (expect "2006000003210000" 1 -8) (expect "2006000003210001" 1 0)
+       (expect "20080000052700000000" 1 -8) (expect "20080000052700000001" 1 0)
+       (expect "20070000042a012a01" 1 -8) (expect "20050000022a01" 1 0)
+       (expect "f0051803160000" 1 -8) (expect "f0081806150000160000" 1 0)
+       (expect "820b0001040b010b0200016100" 1 -8) (expect "82090001020b0100016100" 1 0)))
+
+;; A failed second packet must not leak its identifier, properties or filters into the prefix.
+(def- rollback ((s str) (err i64) (size i64) (kind i64) (id i64)) -> bool
+  (let* (((b !u8-vec) (hex s))
+         ((a !i64-vec) (m/mqtt-validate-into b 0 (u8-vec-len b) 1 100 9 9 9 (m/mqtt-meta-new))))
+    (and (= (i64-vec-ref a 0) err) (= (i64-vec-ref a 1) 1) (= (i64-vec-ref a 2) size)
+         (= (i64-vec-ref a 3) kind) (= (i64-vec-ref a 4) 0) (= (i64-vec-ref a 5) id)
+         (= (i64-vec-ref a 6) 0) (= (i64-vec-ref a 7) 0))))
+
+;; Observe every slot after reusing dirty storage, including on preflight failure.
+(def- dirty ((s str) (f i64) (err i64) (n i64) (size i64) (kind i64) (props i64)) -> bool
+  (let* (((b !u8-vec) (hex s))
+         ((a !i64-vec) (m/mqtt-validate-into b 0 (u8-vec-len b) f 100 9 9 9 (i64-vec-make 8 77))))
+    (and (= (i64-vec-ref a 0) err) (= (i64-vec-ref a 1) n) (= (i64-vec-ref a 2) size)
+         (= (i64-vec-ref a 3) kind) (= (i64-vec-ref a 4) 0) (= (i64-vec-ref a 5) 0)
+         (= (i64-vec-ref a 6) props) (= (i64-vec-ref a 7) 0))))
+
+;; Whole-stream count limits, offset endpoints, prefix rollback and oversized metadata canary.
+(def- caps () -> bool
+  (let* (((b !u8-vec) (hex "ffc000330a000161010202010100ffff"))
+         ((a !i64-vec) (m/mqtt-validate-into b 1 15 1 14 2 0 1 (i64-vec-make 9 77)))
+         ((short !i64-vec) (m/mqtt-validate-into b 1 3 0 2 1 0 0 (i64-vec-make 7 42))))
+    (and (= (m/FLAG-V5) 1) (= (m/FLAG-FORBID-WILL) 2) (= (m/FLAG-FORBID-RETAIN) 4)
+         (= (m/FLAG-FORBID-WILDCARD-MULTI) 8) (= (m/FLAG-FORBID-AUTH-PACKET) 16)
+         (= (m/mqtt-meta-rc short) -1) (= (i64-vec-ref short 0) -1)
+         (= (i64-vec-ref a 0) 0) (= (i64-vec-ref a 1) 2) (= (i64-vec-ref a 2) 14)
+         (= (i64-vec-ref a 3) 3) (= (i64-vec-ref a 4) 1) (= (i64-vec-ref a 5) 258)
+         (= (i64-vec-ref a 6) 1) (= (i64-vec-ref a 7) 0) (= (i64-vec-ref a 8) 77)
+         (expect "c000" -1 -1) (expect "c000" 32 -1) (expect "" 0 -2) (expect "c0" 0 -2)
+         (= (m/mqtt-validate b -1 3 0 4 1 0 0) -1) (= (m/mqtt-validate b 3 2 0 2 1 0 0) -1)
+         (= (m/mqtt-validate b 1 3 0 -1 1 0 0) -1) (= (m/mqtt-validate b 1 3 0 2 -1 0 0) -1)
+         (= (m/mqtt-validate b 1 3 0 2 1 -1 0) -1) (= (m/mqtt-validate b 1 3 0 2 1 0 -1) -1)
+         (= (m/mqtt-validate b 1 3 0 1 1 0 0) -2) (= (m/mqtt-validate b 1 17 0 20 1 0 0) -2)
+         (= (m/mqtt-validate b 1 3 0 2 0 0 0) -10) (= (m/mqtt-validate b 1 15 1 14 1 0 1) -10)
+         (= (m/mqtt-validate b 1 15 1 14 2 0 0) -10)
+         (= (m/mqtt-validate (hex "3005000161012600") 0 7 1 7 1 0 0) -10)
+         (dirty "40021234c000" 0 0 2 6 12 0)
+         (dirty "3006000161020101300100" 1 -5 1 8 3 1)
+         (dirty "c00100" 0 -7 0 0 0 0) (dirty "" 0 -2 0 0 0 0)
+         (rollback "40022ab182050001020b01" -7 4 4 10929)
+         (rollback "c00030080001610401000102" -8 2 12 0)
+         (rollback "c00082090001020b0100016103" -7 2 12 0)
+         (= (m/mqtt-validate (hex "82090001020b0100016100") 0 11 1 11 1 1 1) 0)
+         (= (m/mqtt-validate (hex "a2080001000161000162") 0 10 0 10 1 1 0) -10)
+         (let (((c !i64-vec) (m/mqtt-validate-into b 1 15 1 14 2 0 0 a)))
+           (and (= (i64-vec-ref c 0) -10) (= (i64-vec-ref c 1) 1) (= (i64-vec-ref c 2) 2)
+                (= (i64-vec-ref c 3) 12) (= (i64-vec-ref c 5) 0) (= (i64-vec-ref c 6) 0))))))
+
+;; Reuse the same result on success and after a malformed property deep inside a stream.
+(def- spin ((n i64) (b &u8-vec) (bad &u8-vec) (a !i64-vec)) -> i64
+  (if (<= n 0) 0
+    (let* (((x !i64-vec) (m/mqtt-validate-into b 0 (u8-vec-len b) 1 256 8 4 4 a))
+           (ok (and (= (m/mqtt-meta-rc x) 0) (= (i64-vec-ref x 7) 1) (= (i64-vec-ref x 6) 3)))
+           ((y !i64-vec) (m/mqtt-validate-into bad 0 (u8-vec-len bad) 1 256 8 4 4 x)))
+      (if (and ok (= (m/mqtt-meta-rc y) -8)) (spin (- n 1) b bad y) -1))))
+
+;; Compare --gc-stats with equal-width arguments (10000 and 99999) at -O1 and -O2.
+(def gc-probe ((n i64)) -> i64
+  (spin n (hex "820700010000016100330a000161010202010100ff3006000003230005f006180415000161")
+        (hex "c0003006000161020102") (m/mqtt-meta-new)))
+
+;; Long linear walk through disjoint frames, also under compact Wasm without tail calls.
+(def- pings ((b !u8-vec) (i i64)) -> !u8-vec
+  (if (< i 0) b (pings (u8-vec-set b i 192) (- i 2))))
+
+;; Scaling probe: one visit per packet and exact accounting, no stack growth.
+(def linear-probe ((n i64)) -> i64
+  (let* ((size (* 2 n)) ((b !u8-vec) (pings (u8-vec-make size 0) (- size 2)))
+         ((a !i64-vec) (m/mqtt-validate-into b 0 size 0 size n 0 0 (m/mqtt-meta-new))))
+    (if (and (= (m/mqtt-meta-rc a) 0) (= (i64-vec-ref a 1) n)) (i64-vec-ref a 2) -1)))
+
+;; Portable conformance entry point.
+(def main () -> str
+  (cond ((not (caps)) (error "MQTT arguments or metadata"))
+        ((not (lengths)) (error "MQTT Remaining Length"))
+        ((not (headers 0 (hex "0000"))) (error "MQTT fixed header"))
+        ((not (connection)) (error "MQTT connection")) ((not (utf8)) (error "MQTT UTF-8"))
+        ((not (aliases)) (error "MQTT topic alias"))
+        ((not (subscriptions)) (error "MQTT subscription"))
+        ((not (acknowledgements)) (error "MQTT acknowledgement"))
+        ((not (property-blocks)) (error "MQTT properties")) ((not (encoders)) (error "MQTT encoders"))
+        ((not (encoder-ranges)) (error "MQTT encoder ranges"))
+        ((not (large-frames)) (error "MQTT large frames"))
+        ((not (= (gc-probe 2000) 0)) (error "MQTT reuse"))
+        ((not (= (linear-probe 16384) 32768)) (error "MQTT stream scaling"))
+        (t "MQTT_CHECKED_OK ALL_TESTS_PASSED")))

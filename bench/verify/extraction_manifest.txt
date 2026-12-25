@@ -56,5 +56,6 @@ rtp-rtcp-checked|roots|bench/verify/rtp_rtcp_checked/rtp_rtcp_roots.txt|typed
 pgwire-checked|roots|bench/verify/pgwire_checked/pgwire_roots.txt|typed
 brotli-checked|roots|bench/verify/brotli_checked/brotli_roots.txt|typed
 tiff-checked|roots|bench/verify/tiff_checked/tiff_roots.txt|typed
+mqtt-checked|roots|bench/verify/mqtt_checked/mqtt_roots.txt|typed
 parquet-checked|roots|bench/verify/parquet_checked/parquet_roots.txt|typed
 ebml-checked|roots|bench/verify/ebml_checked/ebml_roots.txt|typed

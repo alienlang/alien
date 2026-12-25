@@ -1,0 +1,438 @@
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir bench/verify
+;;; OASIS MQTT: production semantic edits, runtime counterexamples and independent
+;;; kernel rechecks. Clean-room methodology inspired by https://github.com/anthropics/rattle.
+;;; The positive control checks the full manifest and all axiom reports. Mutants
+;;; of independent scalar guards re-extract the target's dependencies only. Every
+;;; pinned statement and proof is copied verbatim with its original line numbers.
+(import sh :as sh)
+(import str :as s)
+(import verify_mutants :as vm)
+
+;; Bounds, canonical VBI widths, the decoder and the policy preflight.
+(def- bounds () -> (list (list str))
+  (list
+    (list "neg-start" "preflight_exact" "(or (< p 0) (< end p)" "(or (< p -1) (< end p)")
+    (list "reverse-span" "preflight_exact" "(< end p) (< f 0)" "(< end (- p 1)) (< f 0)")
+    (list "neg-flags" "preflight_exact" "(< f 0) (> f 31)" "(< f -1) (> f 31)")
+    (list "upper-flags" "preflight_exact" "(> f 31)" "(> f 32)")
+    (list "neg-byte-cap" "preflight_exact" "(< bytes 0)" "(< bytes -1)")
+    (list "neg-packets" "preflight_exact" "(< packets 0)" "(< packets -1)")
+    (list "neg-filters" "preflight_exact" "(< tc 0)" "(< tc -1)")
+    (list "neg-properties" "preflight_exact" "(< pc 0)" "(< pc -1)")
+    (list "span-equality" "preflight_exact" "(> end size)" "(>= end size)")
+    (list "empty-span" "preflight_exact" "(= p end) (> (- end p) bytes)" "(> p end) (> (- end p) bytes)")
+    (list "byte-cap" "preflight_exact" "(> (- end p) bytes)" "(>= (- end p) bytes)")
+    (list "single-packet" "preflight_exact" "(= packets 0)" "(<= packets 1)")
+    (list "lost-status" "invalid_policy" "(result m rc 0 0 0 0 0 0 0)" "(result m 0 0 0 0 0 0 0 0)")
+    (list "negative-vbi" "vbi_width" "(< v 0) -4" "(< v -1) -4")
+    (list "width-one" "vbi_width" "(< v 128)" "(<= v 128)")
+    (list "width-two" "vbi_width" "(< v 16384)" "(<= v 16384)")
+    (list "width-three" "vbi_width" "(< v 2097152)" "(<= v 2097152)")
+    (list "width-four" "vbi_width" "(<= v 268435455)" "(< v 268435455)")
+    (list "terminal-zero" "vbi_terminal" "(> scale 1)" "(> scale 128)")
+    (list "terminal-factor" "vbi_terminal" "(+ acc (* scale x))" "(+ acc x)")
+    (list "carry-bit" "vbi_wire" "(>= x 128) (digits" "(> x 128) (digits")
+    (list "multiplier" "vbi_wire" "(* scale 128)" "(* scale 127)")
+    (list "continue-digit" "vbi_wire" "(- x 128)" "(- x 127)")
+    (list "digit-budget" "vbi_wire" "(digits b p end 0 1 4)" "(digits b p end 0 1 3)")
+    (list "truncated-vbi" "vbi_wire" "((>= p end) -4)" "((>= p end) 0)")))
+
+;; UTF-8 classes, wildcard placement and fixed-header nibble policy.
+(def- syntax () -> (list (list str))
+  (list
+    (list "control-us" "ascii_controls" "(< x 32)" "(< x 31)")
+    (list "control-space" "ascii_controls" "(or (< x 32) (= x 127))" "(or (<= x 32) (= x 127))")
+    (list "control-del" "ascii_controls" "(= x 127)" "(= x 126)")
+    (list "ascii-width" "ascii_controls" "((< x 128) 1)" "((< x 128) 2)")
+    (list "continuation-low" "multibyte_tails" "(>= x 128) (<= x 191)" "(> x 128) (<= x 191)")
+    (list "continuation-high" "utf8_pairs" "(<= x 191)" "(< x 191)")
+    (list "overlong-two" "utf8_pairs" "(< x 194)" "(< x 193)")
+    (list "out-of-unicode" "utf8_pairs" "(> x 244)" "(> x 245)")
+    (list "control-c1" "utf8_pairs" "(= x 194) (< y 160)" "(= x 194) (< y 159)")
+    (list "width-transition" "utf8_pairs" "(< x 224) 2" "(< x 223) 2")
+    (list "overlong-three" "utf8_pairs" "(= x 224) (< y 160)" "(= x 224) (< y 159)")
+    (list "surrogate" "utf8_pairs" "(= x 237) (>= y 160)" "(= x 237) (> y 160)")
+    (list "four-as-three" "utf8_pairs" "(< x 240) 3" "(<= x 240) 3")
+    (list "overlong-four" "utf8_pairs" "(= x 240) (< y 144)" "(= x 240) (< y 143)")
+    (list "unicode-limit" "utf8_pairs" "(= x 244) (>= y 144)" "(= x 244) (> y 144)")
+    (list "literal-hash" "wildcard_levels" "(not (= x 35))" "(not (= x 36))")
+    (list "literal-plus" "wildcard_levels" "(not (= x 43))" "(not (= x 42))")
+    (list "publish-wild" "wildcard_levels" "(not filter)" "(and (not filter) (= x 35))")
+    (list "left-level" "wildcard_levels" "(not left)" "(and (not left) (= x 35))")
+    (list "right-level" "wildcard_levels" "(not right)" "(and (not right) (= x 35))")
+    (list "hash-middle" "wildcard_levels" "(and (= x 35) (not last))" "(and (= x 35) (not right))")
+    (list "hash-policy" "wildcard_levels" "(= x 35) (bit? f (FLAG-FORBID-WILDCARD-MULTI))" "(= x 43) (bit? f (FLAG-FORBID-WILDCARD-MULTI))")
+    (list "reserved-type" "fixed_header" "(= k 0) (and (= k 15)" "(= k 1) (and (= k 15)")
+    (list "auth-version" "fixed_header" "(= k 15) (not (bit? f (FLAG-V5)))" "(= k 15) (bit? f (FLAG-V5))")
+    (list "qos-reserved" "fixed_header" "(= (fxand x 6) 6)" "(= (fxand x 6) 4)")))
+
+;; Flags, options, property applicability and repetition.
+(def- policy () -> (list (list str))
+  (list
+    (list "dup-qos-zero" "fixed_header" "(= (fxand x 14) 8)" "(= (fxand x 14) 10)")
+    (list "retain" "fixed_header" "(bit? x 1) (bit? f (FLAG-FORBID-RETAIN))" "(bit? x 2) (bit? f (FLAG-FORBID-RETAIN))")
+    (list "pubrel-flags" "fixed_header" "(or (= k 6) (= k 8)" "(or (= k 7) (= k 8)")
+    (list "subscribe-flags" "fixed_header" "(= k 6) (= k 8) (= k 10)" "(= k 6) (= k 9) (= k 10)")
+    (list "unsubscribe-flags" "fixed_header" "(= k 10)) (if (= x 2)" "(= k 11)) (if (= x 2)")
+    (list "required-two" "fixed_header" "(if (= x 2) 0 -3)" "(if (= x 1) 0 -3)")
+    (list "reserved-nibble" "fixed_header" "((not (= x 0)) -3)" "((> x 1) -3)")
+    (list "auth-policy" "fixed_header" "(= k 15) (bit? f (FLAG-FORBID-AUTH-PACKET))" "(= k 14) (bit? f (FLAG-FORBID-AUTH-PACKET))")
+    (list "connect-reserved" "connect_policy" "((bit? x 1) -6)" "((bit? x 2) -6)")
+    (list "orphan-will-qos" "connect_policy" "(bit? x 56)" "(bit? x 32)")
+    (list "orphan-will-retain" "connect_policy" "(not (bit? x 4)) (bit? x 56)" "(not (bit? x 4)) (bit? x 24)")
+    (list "will-qos-three" "connect_policy" "(= (fxand x 24) 24)" "(= (fxand x 24) 16)")
+    (list "password-version" "connect_policy" "(not (bit? f (FLAG-V5))) (bit? x 64)" "(bit? f (FLAG-V5)) (bit? x 64)")
+    (list "password-user" "connect_policy" "(bit? x 64) (not (bit? x 128))" "(bit? x 64) (bit? x 128)")
+    (list "will-policy" "connect_policy" "(bit? x 4) (bit? f (FLAG-FORBID-WILL))" "(bit? x 8) (bit? f (FLAG-FORBID-WILL))")
+    (list "will-retain" "connect_policy" "(bit? x 32) (bit? f (FLAG-FORBID-RETAIN))" "(bit? x 16) (bit? f (FLAG-FORBID-RETAIN))")
+    (list "sub-qos" "subscription_options" "(< (fxand x 3) 3)" "(<= (fxand x 3) 3)")
+    (list "sub-reserved" "subscription_options" "(< x 64)" "(<= x 64)")
+    (list "retain-handling" "subscription_options" "(< (fxand x 48) 48)" "(<= (fxand x 48) 48)")
+    (list "shared-local" "shared_filters" "(and shared (bit? x 4))" "(and shared (bit? x 8))")
+    (list "v3-options" "subscription_options" "(< x 3))))" "(< x 5))))")
+    (list "user-repeat" "repeatable" "(or (= id 38) (and" "(or (= id 37) (and")
+    (list "subscription-repeat" "repeatable" "(and (= id 11) (= k 3))" "(and (= id 11) (= k 8))")
+    (list "alias-repeat" "repeatable" "(= id 38) (and (= id 11)" "(= id 38) (= id 35) (and (= id 11)")
+    (list "property-duplicate" "property_rejection" "(not (repeatable? k id))" "(repeatable? k id)")))
+
+;; Positive property tables, value classes, handshake reasons and actual wire encoders.
+(def- packets () -> (list (list str))
+  (list
+    (list "payload-format" "property_kinds" "(or (= id 1) (= id 2)" "(or (= id 4) (= id 2)")
+    (list "message-expiry" "property_kinds" "(= id 2) (= id 3)" "(= id 5) (= id 3)")
+    (list "content-type" "property_kinds" "(= id 3) (= id 8)" "(= id 6) (= id 8)")
+    (list "response-topic" "property_kinds" "(= id 8) (= id 9)" "(= id 7) (= id 9)")
+    (list "correlation" "property_kinds" "(= id 9)) (or (= k 3)" "(= id 10)) (or (= k 3)")
+    (list "will-properties" "client_fields" "((= id 24) (= k 16))" "((= id 24) (= k 1))")
+    (list "subscription-id" "property_kinds" "((= id 11) (or (= k 3) (= k 8)))" "((= id 11) (= k 8))")
+    (list "topic-alias" "publish_alias" "((= id 35) (= k 3))" "((= id 35) (= k 2))")
+    (list "auth-method" "authentication" "(= id 21) (= id 22)" "(= id 20) (= id 22)")
+    (list "maximum-size" "connack_properties" "(= id 34) (= id 39)" "(= id 34) (= id 32)")
+    (list "receive-maximum" "property_kinds" "(or (= id 33) (= id 34)" "(or (= id 32) (= id 34)")
+    (list "shared-support" "property_kinds" "(= id 41) (= id 42)" "(= id 41) (= id 43)")
+    (list "property-boolean" "property_values" "(> (oct b p) 1)" "(> (oct b p) 2)")
+    (list "property-alias-zero" "property_values" "(or (= id 33) (= id 35))" "(= id 33)")
+    (list "property-size-zero" "property_values" "(= id 39) (= (be16 b p) 0)" "(= id 24) (= (be16 b p) 0)")
+    (list "property-response-wild" "property_values" "((= id 8) (topic b p end nil 0))" "((= id 8) (topic b p end t 0))")
+    (list "property-binary" "property_values" "(= id 22)) (field b p end t)" "(= id 22)) (field b p end nil)")
+    (list "connack-reason" "reason_tables" "(<= r 138)" "(<= r 134)")
+    (list "publish-reason" "reason_tables" "(= r 16) (= r 128)" "(= r 17) (= r 128)")
+    (list "publish-version" "encoder_sound" "payload) (if v5 1 0)" "payload) (if v5 0 1)")
+    (list "client-keepalive" "encoder_images" "(put16 c (+ p 8) keep)" "(put16 c (+ p 8) 0)")
+    (list "ping-response" "control_roundtrip" "(frame 208 0)" "(frame 192 0)")
+    (list "packet-id-one" "ack_roundtrip" "(and need (= id 0))" "(and need (<= id 1))")
+    (list "pubrel-header" "ack_images" "(ack-frame 98 id)" "(ack-frame 96 id)")
+    (list "auth-reason" "exact_errors" "(= r 24) (= r 25)" "(= r 24) (= r 26)")))
+
+;; Distinguish valid packets with different semantics, not just validator round trips.
+(def- wire-boundaries () -> (list (list str))
+  (list
+    (list "will-clean-start" "client_fields" "(not v5) (= z" "(or (not v5) (bit? x 4)) (= z")
+    (list "clean-session" "client_fields" "(not (bit? x 2))" "t")
+    (list "auth-user-method" "authentication" "(bit? seen 2097152)" "(bit? seen (fxor 2097152 (fxshl 1 38)))")
+    (list "alias-after-id" "publish_alias" "v5 alias-required pc" "v5 (and alias-required (not need)) pc")
+    (list "alias-any-property" "publish_alias" "(not (bit? seen (fxshl 1 35)))" "(= seen 0)")
+    (list "keep-high-byte" "encoder_images" "(+ p 8) keep" "(+ p 8) (fxand keep 255)")
+    (list "retain-option" "encoder_images" "len) opt)" "len) (fxand opt 47))")
+    (list "filter-id-high-byte" "encoder_images" "n) p id)" "n) p (fxand id 255))")
+    (list "topic-high-byte" "wide_topic" "(>= (- end p) 2) (= (be16 b p) 0)" "(>= (- end p) 2) (= (oct b (+ p 1)) 0)")
+    (list "cross-frame-id" "stream_prefix" "(and need (>= (- end p) 2))" "need")
+    (list "rollback-count" "stream_prefix" "(store (store a 5 id) 6 props)" "(store a 5 id)")
+    (list "rollback-id" "stream_prefix" "(id (slot m 5))" "(id (slot m 4))")
+    (list "qos-zero-id" "encoder_images" "(and (= q 0) (not (= id 0)))" "nil")
+    (list "legacy-properties" "encoder_images" "(and (not v5) (> pn 0))" "nil")
+    (list "password-overrun" "client_fields" "(> stop end) (if binary -6 -5)" "(> stop end) -5")
+    (list "share-hash" "shared_filters" "((or (= x 35) (= x 43)) -7)" "((= x 43) -7)")))
+
+;; Distinguish near matches, precedence on malformed inputs and dirty output records.
+(def- stream-boundaries () -> (list (list str))
+  (list
+    (list "topic-fuel" "max_topic" "(levels b start start stop filter f 65535)" "(levels b start start stop filter f 65534)")
+    (list "share-slash" "shared_filters" "(= (oct b p) 36)" "(or (= (oct b p) 36) (= (oct b p) 47))")
+    (list "share-dollar" "shared_filters" "(= (oct b p) 36) (= (be16" "(<= (oct b p) 36) (= (be16")
+    (list "share-s" "shared_filters" "(= (be16 b (+ p 1)) 29544)" "(= (oct b (+ p 2)) 104)")
+    (list "share-e" "shared_filters" "(= (be16 b (+ p 5)) 25903)" "(= (oct b (+ p 6)) 47)")
+    (list "vbi-end" "vbi_wire" "(> end (u8-vec-len b))" "(> end (+ 1 (u8-vec-len b)))")
+    (list "property-cap-first" "error_precedence" "((> p end) -8) ((>= count cap) -10)" "((> p end) -8) ((> count cap) -10)")
+    (list "will-before-user" "error_precedence" "(and (>= p 0) (bit? x 128))" "(bit? x 128)")
+    (list "user-before-password" "error_precedence" "(and (>= u 0) (bit? x 64))" "(bit? x 64)")
+    (list "will-property-code" "error_precedence" "((= w -7) -6)" "((<= w -7) -6)")
+    (list "short-connect" "error_precedence" "(< (- end p) 10)" "(< (- end p) 9)")
+    (list "short-connack" "error_precedence" "(< (- end p) 2) (status m -6)" "(< (- end p) 1) (status m -6)")
+    (list "empty-no-properties" "error_precedence" "(and v5 (>= (- end p) 2)" "(and v5 (> (- end p) 2)")
+    (list "dirty-kind" "dirty_metadata" "(store (store a 2 size) 3 k)" "(store a 2 size)")
+    (list "dirty-qos" "dirty_metadata" "(store b 4 q)" "b")
+    (list "dirty-id" "dirty_metadata" "(store (store b 4 q) 5 id)" "(store b 4 q)")
+    (list "save-properties" "dirty_metadata" "(props (slot m 6))" "(props (slot m 7))")
+    (list "stale-id" "dirty_metadata" "tc pc (store m 5 0)" "tc pc m")
+    (list "zero-properties" "dirty_metadata" "(store (store (store a 5 id) 6 props) 7 topics)" "(store (store (store a 5 id) 6 0) 7 topics)")))
+
+;; Narrow a legal length or allow a value that aliases a different legal byte image.
+(def- encoder-boundaries () -> (list (list str))
+  (list
+    (list "client-max" "large_frames" "(> len 65535) (< keep 0)" "(>= len 65535) (< keep 0)")
+    (list "publish-max" "large_frames" "(> len 65535) (and (not v5)" "(>= len 65535) (and (not v5)")
+    (list "filter-max" "large_frames" "(> len 65535) (< opt 0)" "(>= len 65535) (< opt 0)")
+    (list "payload-four-digits" "large_frames" "(> n 268435451)" "(> n 2097151)")
+    (list "keep-low" "encoder_ranges" "(< keep 0)" "(< keep -1)")
+    (list "keep-high" "encoder_ranges" "(> keep 65535)" "(> keep 65536)")
+    (list "connack-low" "encoder_ranges" "(< reason 0)" "(< reason -1)")
+    (list "connack-high" "encoder_ranges" "(> reason 255)" "(> reason 256)")
+    (list "publish-id-low" "encoder_ranges" "(< id 0) (> id 65535)" "(< id -1) (> id 65535)")
+    (list "publish-id-high" "encoder_ranges" "(> id 65535) (and (= q 0)" "(> id 65537) (and (= q 0)")
+    (list "filter-id-low" "encoder_ranges" "(< id 1) (> id 65535) (> len" "(< id -1) (> id 65535) (> len")
+    (list "filter-id-high" "encoder_ranges" "(> id 65535) (> len" "(> id 65537) (> len")
+    (list "option-low" "encoder_ranges" "(< opt 0)" "(< opt -1)")
+    (list "option-high" "encoder_ranges" "(> opt 255)" "(> opt 256)")
+    (list "suback-id-low" "encoder_ranges" "(< id 1) (> id 65535) (< r" "(< id -1) (> id 65535) (< r")
+    (list "suback-id-high" "encoder_ranges" "(> id 65535) (< r" "(> id 65537) (< r")
+    (list "suback-low" "encoder_ranges" "(< r 0) (> r 255)" "(< r -1) (> r 255)")
+    (list "suback-high" "encoder_ranges" "(> r 255)" "(> r 256)")))
+
+;; One edit at one unambiguous production location per case.
+(def- catalog () -> (list (list str))
+  (append (encoder-boundaries) (stream-boundaries) (bounds) (syntax) (policy) (packets) (wire-boundaries)))
+
+;; Any occurrence in either stream vetoes a kill, even after a real in-span error.
+(def- vetoes () -> (list str)
+  (list "`sorry`" "'sorry'" "sorryax" "unknown module" "no such file" "maxheartbeats" "heartbeat"
+        "deterministic timeout" "timeout" "timed out" "deep recursion" "maxrecdepth" "maximum recursion"
+        "excessive memory" "not enough memory" "memory exhausted" "cannot allocate memory"
+        "memory limit exceeded" "out of memory" "std::bad_alloc" "stack overflow" "interrupted"
+        "aborting" "aborted" "segmentation fault" "segfault" "killed" "maximum number of steps"
+        "unknown identifier" "unknown constant" "unknown tactic" "unexpected token"))
+
+;; Case-fold the diagnostic once per process, not once per marker.
+(def- clean? ((d str) (ms (list str))) -> bool
+  (or (null ms) (and (not (s/contains d (car ms))) (clean? d (cdr ms)))))
+
+;; Require a substantive rejection in the same diagnostic. A new file, even
+;; on the next line after an empty error header, cannot supply its message.
+(def- rejection? ((msg str)) -> bool
+  (or (s/contains msg "unsolved goals") (s/contains msg "type mismatch")
+      (s/contains msg "omega could not prove") (s/contains msg "`grind` failed")
+      (s/contains msg "tactic `rewrite` failed") (s/contains msg "tactic `rfl` failed")
+      (s/contains msg "tactic `decide` proved") (s/contains msg "tactic `assumption` failed")))
+
+;; The shared verifier parses both decimal coordinates and the anchored severity.
+;; Recheck individual headers so a warning or a different source cannot bleed into a hit.
+(def- substantive? ((xs (list str)) (file str) (lo i64) (hi i64) (refuted bool)) -> bool
+  (if (null xs) nil
+    (let* ((ln (car xs)) (ys (cdr xs)) (next (if (null ys) "" (car ys))))
+      (or (and (s/starts-with ln (cat file ":")) (vm/diag-hits-target-error? ln file lo hi)
+               (or (rejection? (string-downcase ln))
+                   (and refuted (s/contains ln "Tactic `decide` failed to reduce"))
+                   (and (not (s/contains next ":")) (rejection? (string-downcase next)))))
+          (substantive? ys file lo hi refuted)))))
+
+;; Strict process status and a global veto precede structural span matching.
+(def- killed? ((rc i64) (out str) (err str) (file str) (lo i64) (hi i64)) -> bool
+  (and (= rc 1) (> lo 0) (>= hi lo) (clean? (string-downcase (cat out "\n" err)) (vetoes))
+       (let* ((d (cat out "\n" err)) (tag "'MqttCheckedProof.mqtt_mutant_counterexample' ")
+              (refuted (or (s/contains d (cat tag "depends on axioms:"))
+                           (s/contains d (cat tag "does not depend on any axioms")))))
+         (or (substantive? (s/split-lines out) file lo hi refuted)
+             (substantive? (s/split-lines err) file lo hi refuted)))))
+
+;; Exercise the complete veto set before and after the hit, across both output streams.
+(def- poison-controls ((ms (list str)) (hit str)) -> bool
+  (if (null ms) t
+    (let ((x (car ms)))
+      (and (not (killed? 1 x hit "P.lean" 7 8)) (not (killed? 1 hit x "P.lean" 7 8))
+           (not (killed? 1 (cat hit "\n  " x) "" "P.lean" 7 8))
+           (not (killed? 1 "" (cat x "\n" hit) "P.lean" 7 8)) (poison-controls (cdr ms) hit)))))
+
+;; Compiled positive and negative controls independent of the implementation list.
+(def- controls () -> bool
+  (let ((hit "P.lean:7:0: error: unsolved goals") (named "P.lean:8:10: error(lean.X): Type mismatch"))
+    (and (killed? 1 hit "" "P.lean" 7 8) (killed? 1 "" named "P.lean" 7 8)
+         (not (killed? 0 hit "" "P.lean" 7 8)) (not (killed? 2 "" hit "P.lean" 7 8))
+         (not (killed? 124 hit "" "P.lean" 7 8)) (not (killed? 137 named "" "P.lean" 7 8))
+         (not (killed? 139 hit "" "P.lean" 7 8)) (not (killed? 1 named "" "P.lean" 7 7))
+         (not (killed? 1 named "" "X.lean" 7 8))
+         (not (killed? 1 "P.lean:7:0: error: Tactic `decide` failed to reduce" "" "P.lean" 7 8))
+         (not (killed? 1 "P.lean:7:2: warning: text: error: Type mismatch" "" "P.lean" 7 8))
+         (not (killed? 1 "P.lean:7:2: warning: text: error(lean.X): unsolved goals" "" "P.lean" 7 8))
+         (not (killed? 1 "P.lean:7:: error: unsolved goals" "" "P.lean" 7 8))
+         (not (killed? 1 "P.lean:7:2: error:\nX.lean:7:0: error(lean.X): unsolved goals" "" "P.lean" 7 8))
+         (not (killed? 1 "P.lean:7:2: error:\nX.lean:7:1: warning:\nunsolved goals" "" "P.lean" 7 8))
+         (poison-controls (list "`sorry`" "'sorry'" "sorryAx" "unknown module" "no such file" "maxHeartbeats"
+                                "HEARTBEAT" "deterministic timeout" "TiMeOuT" "timed out" "deep recursion" "maxRecDepth"
+                                "maximum recursion" "excessive memory" "not enough memory" "memory exhausted"
+                                "cannot allocate memory" "memory limit exceeded" "out of memory" "std::bad_alloc"
+                                "stack overflow" "interrupted" "aborting" "aborted" "segmentation fault" "segfault"
+                                "killed" "maximum number of steps") hit))))
+
+;; Select exact roots for independent contracts; compound packet proofs use the entire manifest.
+(def- cone ((thm str) (all str)) -> str
+  (let ((root (cond ((equal thm "preflight_exact") "preflight") ((equal thm "vbi_width") "mqtt-vbi-size")
+                    ((equal thm "vbi_terminal") "digits") ((equal thm "vbi_wire") "mqtt-read-vbi")
+                    ((or (equal thm "ascii_controls") (equal thm "multibyte_tails")) "scalar-width") ((equal thm "utf8_pairs") "pair-width")
+                    ((equal thm "wildcard_levels") "wildcard") ((equal thm "fixed_header") "fixed")
+                    ((equal thm "connect_policy") "connect-flags") ((equal thm "subscription_options") "options?")
+                    ((equal thm "property_kinds") "allowed?") ((equal thm "repeatable") "repeatable?")
+                    ((equal thm "property_rejection") "property-end") ((equal thm "property_values") "value-end")
+                    ((equal thm "reason_tables") "conn-reason?,mqtt_checked/disconnect-reason?,mqtt_checked/publish-reason?,mqtt_checked/sub-reason?")
+                    (t ""))))
+    (if (= (len root) 0) all (cat "mqtt_checked/" root))))
+
+;; Lean can report a stuck decision when a closed well-founded computation is false.
+;; Require an independent kernel proof of the negated, verbatim proposition in that case.
+;; The sole parameter of control_roundtrip is instantiated at protocol level 4.
+(def- finish-slice ((text str)) -> str
+  (let* ((start (string-find text "\ntheorem " 0))
+         (sep (if (>= start 0) (string-find text " :\n" start) -1))
+         (stop (if (>= sep 0) (string-find text " := by" sep) -1))
+         (control (s/contains text "\ntheorem control_roundtrip "))
+         (closed (and (> stop sep) (or control (s/starts-with (sub text stop (len text)) " := by decide +kernel"))))
+         (refute (if closed
+                   (cat "\ntheorem mqtt_mutant_counterexample : Not (" (if control "let v := false; " "")
+                        (sub text (+ sep 3) stop) ") := by decide +kernel\n#print axioms mqtt_mutant_counterexample\n") "")))
+    (cat text "\n" refute "\nend MqttCheckedProof\n")))
+
+;; A proof slice keeps the original preamble and complete in-span theorem, replacing unrelated
+;; public declarations with blank lines. In particular, a failed proof's axiom report is never
+;; requested: Lean would emit a placeholder dependency even after a genuine counterexample.
+(def- slice ((xs (list str)) (i i64) (lo i64) (hi i64) (head bool) (helpers bool) (keep bool)
+             (acc (list str))) -> str
+  (if (or (null xs) (> i hi)) (finish-slice (string-join (reverse acc) "\n"))
+    (let* ((ln (car xs)) (pub (s/starts-with ln "theorem ")) (pre (and head (not pub)))
+           (priv (or (s/starts-with ln "private def validate ")
+                     (and helpers (s/starts-with ln "private ")) (and keep (not pub) (not (s/starts-with ln "private ")))))
+           (line (if (or pre priv (>= i lo)) ln "")))
+      (slice (cdr xs) (+ i 1) lo hi pre helpers priv (cons line acc)))))
+
+;; Immutable run context. No mutated module can resolve its .olean in the baseline directory.
+(struct Context (dir str) (lean str) (jobs i64) (roots str) (src str) (proof (list str))
+                (spans (map str (pair i64 i64))))
+
+;; The shared indexer rejects missing or ambiguous declarations.
+(def- span ((ctx Context) (name str)) -> (pair i64 i64)
+  (let ((sp (get (Context-spans ctx) name))) (if (null sp) (cons -1 -1) sp)))
+
+;; Check that all public theorems have both a mutant and an audit, not merely a matching total.
+(def- covered ((xs (list str)) (targets (map str bool)) (body str) (n i64)) -> bool
+  (cond ((null xs) (and (= n 35) (= (length (map-keys targets)) n)))
+        ((s/starts-with (car xs) "theorem ")
+         (let ((nm (nth 1 (s/split-str (car xs) " "))))
+           (and (has targets nm) (s/contains body (cat "#print axioms MqttCheckedProof." nm "\n"))
+                (covered (cdr xs) targets body (+ n 1)))))
+        (t (covered (cdr xs) targets body n))))
+
+;; Inject exactly one edit, requiring distinct IDs, mutation sites and changed sources.
+(def- prepare ((ctx Context) (ms (list (list str))) (ids (map str bool)) (sites (map str bool))
+               (targets (map str bool)) (sources (map str bool))) -> bool (!io !fs !try)
+  (if (null ms)
+    (covered (Context-proof ctx) targets (cat (string-join (Context-proof ctx) "\n") "\n") 0)
+    (let* ((m (car ms)) (id (car m)) (thm (nth 1 m)) (old (nth 2 m)) (new (nth 3 m))
+           (sp (span ctx thm)) (dir (sh/path-join (Context-dir ctx) id)) (lib (sh/path-join dir "lib"))
+           (helpers (or (equal thm "encoder_sound") (equal thm "ack_roundtrip"))))
+      (bind ((ok bool) (src str)) (vm/replace-unique (Context-src ctx) old new)
+        (if (and ok (not (equal old new)) (> (car sp) 0) (not (has ids id)) (not (has sites old))
+                 (not (has sources src)) (sh/mkdir-p lib)
+                 (sh/write-atomic (sh/path-join lib "mqtt_checked.aln") src 420)
+                 (sh/write-atomic (sh/path-join dir "MqttCheckedProof.lean")
+                   (slice (Context-proof ctx) 1 (car sp) (cdr sp) t helpers nil nil) 420))
+          (prepare ctx (cdr ms) (put ids id t) (put sites old t) (put targets thm t) (put sources src t))
+          (progn (print-err (cat "[FAIL] catalog or workspace: " id " -> " thm)) nil))))))
+
+;; Baseline .olean files live in a separate directory from the common preludes.
+(def- compile-control ((ctx Context) (name str) (path str) (base bool)) -> bool (!io !exec)
+  (let* ((dir (Context-dir ctx)) (dst (if base (sh/path-join dir "base") dir))
+         (r (sh/exec-cmd (list "/usr/bin/env" (cat "LEAN_PATH=" dst ":" dir) (Context-lean ctx) "-j1"
+                               "-DwarningAsError=true" "-o" (cat dst "/" name ".olean") (cat path name ".lean")) ""))
+         (diag (cat (at r 1) (at r 2))))
+    (if (and (= (at r 0) 0) (clean? (string-downcase diag) (vetoes)))
+      (progn (print (cat "[PASS] " name " positive control")) t)
+      (progn (print-err (cat "[FAIL] " name " " diag)) nil))))
+
+;; Compile the unedited tests and require the actual success marker, not just a zero exit code.
+(def- baseline ((ctx Context)) -> bool (!io !fs !exec)
+  (let* ((dir (Context-dir ctx)) (lean (Context-lean ctx)) (version (sh/exec-cmd (list lean "--version") ""))
+         (r (sh/exec-cmd (list "build/alien" "--lib-dir" "lib" "-O1" "--strict-types" "--caps" "none"
+                               "--file" "tests/stdlib/checked/mqtt_checked_test.aln" "--run" "main") "")))
+    (and (= (at version 0) 0) (vm/exact-lean-version? (at version 1) "4.36.0")
+         (= (at r 0) 0) (s/contains (at r 1) "MQTT_CHECKED_OK ALL_TESTS_PASSED")
+         (sh/mkdir-p (sh/path-join dir "base"))
+         (compile-control ctx "AlienPrelude" "bench/verify/" nil)
+         (compile-control ctx "AlienTypedPrelude" "bench/verify/" nil)
+         (compile-control ctx "MqttCheckedExtracted" "bench/verify/mqtt_checked/" t)
+         (compile-control ctx "MqttCheckedProof" "bench/verify/mqtt_checked/" t))))
+
+;; Each phase is barriered. Compile errors or crashes never count as runtime counterexamples.
+(def- jobs-for ((ctx Context) (phase i64) (ms (list (list str))))
+    -> (list (tuple str (list (? str)) (? (list (pair str (? str)))) (? str) i64))
+  (if (null ms) nil
+    (let* ((m (car ms)) (id (car m)) (dir (sh/path-join (Context-dir ctx) id))
+           (lib (cat dir "/lib")) (bin (cat dir "/run")) (expanded (cat dir "/expanded.aln"))
+           (ext (cat dir "/MqttCheckedExtracted")) (lean (Context-lean ctx))
+           (env (list (cons "LEAN_PATH" (cat dir ":" (Context-dir ctx)))))
+           (args (case phase
+                   (0 (list "build/alien" "--lib-dir" lib "--file" "tests/stdlib/checked/mqtt_checked_test.aln" "-O1"
+                            "--caps" "none" "--strict-types" "--bin" bin))
+                   (1 (list bin "--call" "main"))
+                   (2 (list "build/alien" "--expand-macros" "--file" (cat lib "/mqtt_checked.aln") "--lib-dir" lib "--out" expanded))
+                   (3 (list "build/alien-lean" "--file" expanded "--module" "MqttCheckedExtracted" "--typed" "--import-prelude"
+                            "--roots" (cone (nth 1 m) (Context-roots ctx)) "--out" (cat ext ".lean")))
+                   (4 (list lean "-j1" "-R" dir "-DwarningAsError=true" "-o" (cat ext ".olean") (cat ext ".lean")))
+                   (else (list lean "-j1" "-R" dir "-DwarningAsError=true" (cat dir "/MqttCheckedProof.lean"))))))
+      (cons (vec id args env nil 180) (jobs-for ctx phase (cdr ms))))))
+
+;; Match result cardinality and identity as well as status. Diagnostics never cross processes.
+(def- check-results ((ctx Context) (phase i64) (ms (list (list str)))
+                     (rs (list (tuple str i64 str str i64)))) -> bool !io
+  (if (or (null rs) (null ms)) (and (null ms) (null rs))
+    (let* ((r (car rs)) (m (car ms)) (id (car m)) (thm (nth 1 m)) (sp (span ctx thm))
+           (file (cat (Context-dir ctx) "/" id "/MqttCheckedProof.lean"))
+           (rc (at r 1)) (out (at r 2)) (err (at r 3))
+           (ok (and (equal (at r 0) id)
+                    (cond ((= phase 1) (and (= rc 1) (s/contains (cat out err) "LispError: MQTT")))
+                          ((= phase 5) (killed? rc out err file (car sp) (cdr sp)))
+                          (t (= rc 0)))))
+           (_log (cond ((not ok) (print-err (cat "[FAIL] " id " phase=" (str phase) " rc=" (str rc) " target=" thm
+                                                "\n" out "\n" err)))
+                       ((= phase 5) (print (cat "[PASS] " id " KILLED rc=1 in " thm)))
+                       (t nil))))
+      (and (check-results ctx phase (cdr ms) (cdr rs)) ok))))
+
+;; Run the complete pipeline on one bounded batch.
+(def- phases ((ctx Context) (ms (list (list str))) (phase i64)) -> bool (!io !fs-ro !exec !try !actors)
+  (or (> phase 5)
+      (let ((rs (sh/run-parallel (Context-jobs ctx) (jobs-for ctx phase ms))))
+        (and (check-results ctx phase ms rs) (phases ctx ms (+ phase 1))))))
+
+;; Release binaries and extracted modules after each successful batch.
+(def- release-batch ((dir str) (ms (list (list str)))) -> bool (!fs-ro !exec)
+  (or (null ms) (and (sh/rm-rf (sh/path-join dir (car (car ms)))) (release-batch dir (cdr ms)))))
+
+;; Collect small groups to surface any failed case promptly.
+(def- batches ((ctx Context) (ms (list (list str))) (chunk (list (list str))) (n i64) (done i64))
+    -> bool (!io !fs-ro !exec !try !actors)
+  (cond ((and (= n 0) (null ms)) (= done 153))
+        ((or (= n 4) (null ms))
+         (let* ((_msg (print (cat "[BATCH] " (str done) "/153 complete; next " (str n))))
+                (ok (phases ctx (reverse chunk) 0)))
+           (and ok (release-batch (Context-dir ctx) chunk) (batches ctx ms nil 0 (+ done n)))))
+        (t (batches ctx (cdr ms) (cons (car ms) chunk) (+ n 1) done))))
+
+;; Resolve the manifest and index all theorem boundaries exactly once.
+(def- suite ((dir str) (lean str) (jobs i64)) -> i64 (!io !fs !exec !actors !try)
+  (let* ((path "bench/verify/mqtt_checked/")
+         (proof (s/split-lines (sh/read-file-or (cat path "MqttCheckedProof.lean") "")))
+         (roots (vm/find-manifest-roots (s/split-lines (sh/read-file-or (cat path "mqtt_roots.txt") "")) "MqttCheckedExtracted"))
+         (ctx (make-Context dir lean jobs roots (sh/read-file-or "lib/mqtt_checked.aln" "") proof (vm/index-thm-spans proof)))
+         (ms (catalog)))
+    (cond ((not (and (= (length ms) 153) (> (len roots) 0)
+                     (prepare ctx ms (make-map) (make-map) (make-map) (make-map))))
+           (progn (print-err "[FAIL] MQTT mutation catalog / public theorem coverage") 1))
+          ((not (baseline ctx)) (progn (print-err "[FAIL] MQTT positive control") 1))
+          ((not (batches ctx ms nil 0 0)) 1)
+          (t (progn (print "[PASS] MQTT: 153/153 runtime failures and direct rc=1 Lean kills; 35/35 public theorems") 0)))))
+
+;; Controls always run, including when invoked outside make. No partial-catalog success mode.
+(def xa-cli-main () -> i64 (!io !fs !exec !actors !try)
+  (let* ((args (cdr (sys-argv))) (lean (if (and (pairp args) (equal (car args) "--lean")) (cadr args) "lean"))
+         (jobs (if (and (= (length args) 4) (equal (nth 3 args) "1")) 1 2)))
+    (cond ((not (controls)) (progn (print-err "[FAIL] MQTT classifier self-controls") 1))
+          (t (progn (print "[PASS] MQTT classifier self-controls")
+                    (sh/with-temp-dir "mqtt-check" (lambda ((d str)) (suite d lean jobs))))))))

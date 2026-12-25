@@ -1,0 +1,543 @@
+;;; OASIS MQTT 3.1.1 and 5.0 checked wire framing. Clean-room methodology
+;;; inspired by https://github.com/anthropics/rattle. No session state, broker
+;;; limits, authentication negotiation, payload decoding or topic alias lookup.
+;;; Reject controls. Only a v5 PUBLISH with a Topic Alias may omit its name.
+;;; All spans use exclusive ends. Count caps apply to the entire stream.
+;;; The reusable validator only mutates the first eight caller-owned slots:
+;;; [rc, packets, bytes, last type, last QoS, last id, properties, filters].
+;;; On failure counters and last packet describe the accepted prefix only.
+;;; -1 arguments, -2 span, -3 fixed header, -4 Remaining Length, -5 UTF-8,
+;;; -6 connection framing, -7 packet body, -8 properties, -9 policy,
+;;; -10 count cap, -11 reason code or dangling stream boundary.
+(module mqtt_checked
+  (export FLAG-V5 FLAG-FORBID-WILL FLAG-FORBID-RETAIN FLAG-FORBID-WILDCARD-MULTI
+          FLAG-FORBID-AUTH-PACKET mqtt-meta-new mqtt-meta-rc mqtt-validate-into mqtt-validate
+          mqtt-vbi-size mqtt-read-vbi mqtt-encode-connect mqtt-encode-connack mqtt-encode-publish
+          mqtt-encode-puback mqtt-encode-pubrel mqtt-encode-subscribe mqtt-encode-suback
+          mqtt-encode-unsubscribe mqtt-encode-pingreq mqtt-encode-pingresp mqtt-encode-disconnect)
+
+  ;; Select protocol level 5 instead of 4.
+  (def FLAG-V5 () -> i64 1)
+
+  ;; Reject CONNECT with a Will.
+  (def FLAG-FORBID-WILL () -> i64 2)
+
+  ;; Reject retained publications and retained Wills.
+  (def FLAG-FORBID-RETAIN () -> i64 4)
+
+  ;; Reject multi-level subscription wildcards.
+  (def FLAG-FORBID-WILDCARD-MULTI () -> i64 8)
+
+  ;; Reject enhanced authentication packets.
+  (def FLAG-FORBID-AUTH-PACKET () -> i64 16)
+
+  ;; Test a single bit in a wire field or policy mask.
+  (def- bit? ((v i64) (mask i64)) -> bool (not (= (fxand v mask) 0)))
+
+  ;; Keep the extracted scalar readers total even outside their packet preconditions.
+  (def- oct ((b &u8-vec) (i i64)) -> i64
+    (if (and (>= i 0) (< i (u8-vec-len b))) (u8-vec-ref b i) 0))
+
+  ;; Do not permit relative indexing into metadata.
+  (def- slot ((m &i64-vec) (i i64)) -> i64
+    (if (and (>= i 0) (< i (i64-vec-len m))) (i64-vec-ref m i) -1))
+
+  ;; Total bounded result update.
+  (def- store ((m !i64-vec) (i i64) (x i64)) -> !i64-vec
+    (if (and (>= i 0) (< i (i64-vec-len m))) (i64-vec-set m i x) m))
+
+  ;; Total bounded byte update.
+  (def- emit ((d !u8-vec) (i i64) (x i64)) -> !u8-vec
+    (if (and (>= i 0) (< i (u8-vec-len d)) (>= x 0) (<= x 255)) (u8-vec-set d i x) d))
+
+  ;; Allocate once outside the validation loop.
+  (def mqtt-meta-new () -> !i64-vec (i64-vec-make 8 0))
+
+  ;; An undersized result can never represent success.
+  (def mqtt-meta-rc ((m &i64-vec)) -> i64
+    (if (< (i64-vec-len m) 8) -1 (slot m 0)))
+
+  ;; Slot zero doubles as the next cursor inside a packet.
+  (def- status ((m !i64-vec) (rc i64)) -> !i64-vec (store m 0 rc))
+
+  ;; Overwrite the complete record; leave any tail canaries alone.
+  (def- result ((m !i64-vec) (rc i64) (n i64) (size i64) (k i64) (q i64)
+                (id i64) (props i64) (topics i64)) -> !i64-vec
+    (let* (((a !i64-vec) (store (status m rc) 1 n))
+           ((b !i64-vec) (store (store a 2 size) 3 k))
+           ((c !i64-vec) (store (store b 4 q) 5 id)))
+      (store (store c 6 props) 7 topics)))
+
+  ;; Read a network-order short only after the enclosing span check.
+  (def- be16 ((b &u8-vec) (p i64)) -> i64
+    (+ (* 256 (oct b p)) (oct b (+ p 1))))
+
+  ;; Width of the unique minimal base-128 representation, or -4.
+  (def mqtt-vbi-size ((v i64)) -> i64
+    (cond ((< v 0) -4) ((< v 128) 1) ((< v 16384) 2) ((< v 2097152) 3)
+          ((<= v 268435455) 4) (t -4)))
+
+  ;; Stop at the fourth digit. A zero high group is never minimal.
+  (def- digits ((b &u8-vec) (p i64) (end i64) (acc i64) (scale i64) (fuel i64)) -> i64
+    (requires (>= fuel 0)) (decreases fuel)
+    (cond ((<= fuel 0) -4) ((>= p end) -4)
+      (t (let ((x (oct b p)))
+        (cond ((>= x 128) (digits b (+ p 1) end (+ acc (* scale (- x 128))) (* scale 128) (- fuel 1)))
+              ((and (> scale 1) (= x 0)) -4)
+              (t (+ acc (* scale x))))))))
+
+  ;; Decode one VBI; on success advance by mqtt-vbi-size of the result.
+  (def mqtt-read-vbi ((b &u8-vec) (p i64) (end i64)) -> i64
+    (if (or (< p 0) (> end (u8-vec-len b))) -4 (digits b p end 0 1 4)))
+
+  ;; Remaining continuation bytes must have the prefix 10.
+  (def- tail? ((x i64)) -> bool (and (>= x 128) (<= x 191)))
+
+  ;; UTF-8 lead pair restrictions exclude C1, overlongs, surrogates and > U+10FFFF.
+  (def- pair-width ((x i64) (y i64)) -> i64
+    (cond ((or (< x 194) (> x 244) (not (tail? y))) -5)
+          ((and (= x 194) (< y 160)) -5)
+          ((< x 224) 2)
+          ((and (= x 224) (< y 160)) -5)
+          ((and (= x 237) (>= y 160)) -5)
+          ((< x 240) 3)
+          ((and (= x 240) (< y 144)) -5)
+          ((and (= x 244) (>= y 144)) -5)
+          (t 4)))
+
+  ;; Check one complete scalar without reading any byte outside its field.
+  (def- scalar-width ((b &u8-vec) (p i64) (end i64)) -> i64
+    (let ((x (oct b p)))
+      (cond ((or (< x 32) (= x 127)) -5)
+            ((< x 128) 1)
+            ((>= (+ p 1) end) -5)
+            (t (let ((w (pair-width x (oct b (+ p 1)))))
+                 (if (or (> w (- end p))
+                         (and (>= w 3) (not (tail? (oct b (+ p 2)))))
+                         (and (= w 4) (not (tail? (oct b (+ p 3)))))) -5 w))))))
+
+  ;; Walk scalar boundaries; each step consumes at least one byte.
+  (def- text-end ((b &u8-vec) (p i64) (end i64) (fuel i64)) -> i64
+    (requires (>= fuel 0)) (decreases fuel)
+    (cond ((= p end) end) ((<= fuel 0) -5)
+          (t (let ((w (scalar-width b p end)))
+               (if (< w 0) -5 (text-end b (+ p w) end (- fuel 1)))))))
+
+  ;; A length-prefixed binary field is opaque; a string additionally checks every scalar.
+  (def- field ((b &u8-vec) (p i64) (end i64) (binary bool)) -> i64
+    (if (or (< p 0) (< (- end p) 2))
+      (if binary -6 -5)
+      (let* ((n (be16 b p)) (start (+ p 2)) (stop (+ start n)))
+        (cond ((< n 0) -5) ((> stop end) (if binary -6 -5)) (binary stop)
+              (t (text-end b start stop n))))))
+
+  ;; Wildcards occupy a whole level. A multi-level wildcard must also be final.
+  (def- wildcard ((x i64) (left bool) (right bool) (last bool) (filter bool) (f i64)) -> i64
+    (cond ((and (not (= x 35)) (not (= x 43))) 0)
+          ((or (not filter) (not left) (not right) (and (= x 35) (not last))) -7)
+          ((and (= x 35) (bit? f (FLAG-FORBID-WILDCARD-MULTI))) -9)
+          (t 0)))
+
+  ;; Scan the already validated string. UTF-8 continuation bytes cannot be separators.
+  (def- levels ((b &u8-vec) (start i64) (p i64) (end i64) (filter bool) (f i64) (fuel i64)) -> i64
+    (requires (>= fuel 0)) (decreases fuel)
+    (cond ((= p end) end) ((<= fuel 0) -7)
+          (t (let* ((last (= (+ p 1) end))
+                    (left (or (= p start) (= (oct b (- p 1)) 47)))
+                    (right (or last (= (oct b (+ p 1)) 47)))
+                    (rc (wildcard (oct b p) left right last filter f)))
+               (if (< rc 0) rc (levels b start (+ p 1) end filter f (- fuel 1)))))))
+
+  ;; Match the v5 shared subscription prefix within a verified string.
+  (def- shared? ((b &u8-vec) (p i64) (end i64)) -> bool
+    (and (>= (- end p) 7) (= (oct b p) 36) (= (be16 b (+ p 1)) 29544)
+         (= (be16 b (+ p 3)) 24946) (= (be16 b (+ p 5)) 25903)))
+
+  ;; Skip a nonempty ShareName, requiring a slash and a nonempty filter after it.
+  (def- group-end ((b &u8-vec) (start i64) (p i64) (end i64) (fuel i64)) -> i64
+    (requires (>= fuel 0)) (decreases fuel)
+    (cond ((<= fuel 0) -7) ((>= (+ p 1) end) -7)
+      (t (let ((x (oct b p)))
+        (cond ((= x 47) (if (= start p) -7 (+ p 1)))
+              ((or (= x 35) (= x 43)) -7)
+              (t (group-end b start (+ p 1) end (- fuel 1))))))))
+
+  ;; Validate a topic name (including a Will or Response Topic) or a topic filter.
+  (def- topic ((b &u8-vec) (p i64) (end i64) (filter bool) (f i64)) -> i64
+    (let* ((stop (field b p end nil)) (s (+ p 2))
+           (start (if (and filter (bit? f (FLAG-V5)) (shared? b s stop))
+                    (group-end b (+ s 7) (+ s 7) stop 65535) s)))
+      (cond ((< stop 0) stop) ((or (< start 0) (>= start stop)) -7)
+            (t (levels b start start stop filter f 65535)))))
+
+  ;; OASIS 5.0 property applicability, with kind 16 denoting Will Properties.
+  (def- allowed? ((k i64) (id i64)) -> bool
+    (cond ((= id 38) (and (>= k 1) (<= k 16) (not (= k 12)) (not (= k 13))))
+          ((or (= id 1) (= id 2) (= id 3) (= id 8) (= id 9)) (or (= k 3) (= k 16)))
+          ((= id 11) (or (= k 3) (= k 8)))
+          ((= id 17) (or (= k 1) (= k 2) (= k 14)))
+          ((or (= id 21) (= id 22)) (or (= k 1) (= k 2) (= k 15)))
+          ((or (= id 23) (= id 25)) (= k 1))
+          ((= id 24) (= k 16))
+          ((= id 28) (or (= k 2) (= k 14)))
+          ((= id 31) (or (= k 2) (and (>= k 4) (<= k 7)) (= k 9) (= k 11) (= k 14) (= k 15)))
+          ((or (= id 33) (= id 34) (= id 39)) (or (= k 1) (= k 2)))
+          ((= id 35) (= k 3))
+          ((or (= id 18) (= id 19) (= id 26) (= id 36) (= id 37) (= id 40) (= id 41) (= id 42)) (= k 2))
+          (t nil)))
+
+  ;; Exactly User Property and PUBLISH Subscription Identifier may repeat.
+  (def- repeatable? ((k i64) (id i64)) -> bool
+    (or (= id 38) (and (= id 11) (= k 3))))
+
+  ;; Return the next byte after one allowed property. All malformed values map to -8.
+  (def- value-end ((b &u8-vec) (p i64) (end i64) (id i64)) -> i64
+    (cond
+      ((= id 11) (let ((v (mqtt-read-vbi b p end))) (if (> v 0) (+ p (mqtt-vbi-size v)) -8)))
+      ((= id 38) (field b (field b p end nil) end nil))
+      ((= id 8) (topic b p end nil 0))
+      ((or (= id 9) (= id 22)) (field b p end t))
+      ((or (= id 3) (= id 18) (= id 21) (= id 26) (= id 28) (= id 31))
+       (let ((stop (field b p end nil))) (if (and (= id 18) (= stop (+ p 2))) -8 stop)))
+      ((or (= id 19) (= id 33) (= id 34) (= id 35))
+       (if (or (< (- end p) 2) (and (or (= id 33) (= id 35)) (= (be16 b p) 0))) -8 (+ p 2)))
+      ((or (= id 2) (= id 17) (= id 24) (= id 39))
+       (if (or (< (- end p) 4) (and (= id 39) (= (be16 b p) 0) (= (be16 b (+ p 2)) 0))) -8 (+ p 4)))
+      (t (if (or (>= p end) (> (oct b p) 1)) -8 (+ p 1)))))
+
+  ;; Check the ID before indexing the bitset or dispatching the value parser.
+  (def- property-end ((b &u8-vec) (p i64) (end i64) (k i64) (id i64) (seen i64)) -> i64
+    (cond ((not (allowed? k id)) -8)
+          ((and (bit? seen (fxshl 1 id)) (not (repeatable? k id))) -8)
+          (t (value-end b (+ p 1) end id))))
+
+  ;; Check dependencies once per block, after validating every value in either order.
+  ;; Only an empty v5 PUBLISH name needs alias 35. AUTH or data 22 needs method 21.
+  (def- prop-loop ((b &u8-vec) (p i64) (end i64) (k i64) (alias-required bool) (seen i64) (count i64)
+                   (cap i64) (fuel i64)) -> i64
+    (requires (>= fuel 0)) (decreases fuel)
+    (cond ((< p 0) -8)
+          ((= p end) (cond ((and (or (= k 15) (bit? seen 4194304)) (not (bit? seen 2097152))) -8)
+                           ((and alias-required (not (bit? seen (fxshl 1 35)))) -7)
+                           (t count)))
+          ((<= fuel 0) -8) ((> p end) -8) ((>= count cap) -10)
+          (t (let ((id (oct b p)))
+               (prop-loop b (property-end b p end k id seen) end k alias-required
+                          (fxor seen (fxshl 1 (fxand id 63))) (+ count 1) cap (- fuel 1))))))
+
+  ;; Limit the value reader to the declared block, not the rest of the packet.
+  (def- properties ((b &u8-vec) (p i64) (end i64) (k i64) (v5 bool) (alias-required bool)
+                    (cap i64) (m !i64-vec)) -> !i64-vec
+    (if (or (not v5) (< p 0)) (status m p)
+      (let* ((n (mqtt-read-vbi b p end)) (start (+ p (mqtt-vbi-size n))) (stop (+ start n))
+             (count (slot m 6)))
+        (cond ((< n 0) (status m -8)) ((> stop end) (status m -8))
+              (t (let ((v (prop-loop b start stop k alias-required 0 count cap n)))
+                   (if (< v 0) (status m v) (status (store m 6 v) stop))))))))
+
+  ;; CONNACK reason codes (v5 Table 3-2).
+  (def- conn-reason? ((r i64)) -> bool
+    (or (= r 0) (and (>= r 128) (<= r 138)) (= r 140) (= r 144) (= r 149) (= r 151)
+        (and (>= r 153) (<= r 157)) (= r 159)))
+
+  ;; DISCONNECT Table 3-10 excludes 0x8C (Bad authentication method), unlike CONNACK.
+  (def- disconnect-reason? ((r i64)) -> bool
+    (or (= r 0) (= r 4) (and (>= r 128) (<= r 131)) (= r 135) (= r 137) (= r 139)
+        (and (>= r 141) (<= r 144)) (and (>= r 147) (<= r 162))))
+
+  ;; Publish handshake stages have two distinct reason spaces.
+  (def- publish-reason? ((k i64) (r i64)) -> bool
+    (if (<= k 5)
+      (or (= r 0) (= r 16) (= r 128) (= r 131) (= r 135) (= r 144) (= r 145) (= r 151) (= r 153))
+      (or (= r 0) (= r 146))))
+
+  ;; SUBACK and UNSUBACK reason lists must use their own code sets.
+  (def- sub-reason? ((k i64) (r i64)) -> bool
+    (if (<= k 9)
+      (or (and (>= r 0) (<= r 2)) (= r 128) (= r 131) (= r 135) (= r 143) (= r 145)
+          (= r 151) (= r 158) (= r 161) (= r 162))
+      (or (= r 0) (= r 17) (= r 128) (= r 131) (= r 135) (= r 143) (= r 145))))
+
+  ;; Check all reasons, including the more restricted v3 SUBACK codes.
+  (def- reasons ((b &u8-vec) (p i64) (end i64) (k i64) (v5 bool) (fuel i64)) -> i64
+    (requires (>= fuel 0)) (decreases fuel)
+    (cond
+      ((= p end) 0)
+      ((<= fuel 0) -7)
+      (t
+       (let ((r (oct b p)))
+         (cond
+           ((if v5 (sub-reason? k r) (or (<= r 2) (= r 128)))
+            (reasons b (+ p 1) end k v5 (- fuel 1)))
+           (v5 -11)
+           (t -7))))))
+
+  ;; Acknowledgements may omit an empty property block and a default reason.
+  (def- optional-reason ((b &u8-vec) (p i64) (end i64) (k i64) (v5 bool) (cap i64) (m !i64-vec)) -> !i64-vec
+    (cond ((= p end) (status m 0)) ((not v5) (status m -7))
+          (t (let* ((r (oct b p))
+                    (ok (cond ((= k 14) (disconnect-reason? r))
+                              ((= k 15) (or (= r 0) (= r 24) (= r 25)))
+                              (t (publish-reason? k r)))))
+               (cond ((not ok) (status m -11)) ((= (+ p 1) end) (status m (if (= k 15) -8 0)))
+                     (t (let* (((a !i64-vec) (properties b (+ p 1) end k t nil cap m)) (z (mqtt-meta-rc a)))
+                          (status a (cond ((< z 0) z) ((= z end) 0) (t -7))))))))))
+
+  ;; Validate reserved bits, Will QoS, credentials and policy in that order.
+  (def- connect-flags ((x i64) (f i64)) -> i64
+    (cond ((bit? x 1) -6)
+          ((and (not (bit? x 4)) (bit? x 56)) -6)
+          ((= (fxand x 24) 24) -6)
+          ((and (not (bit? f (FLAG-V5))) (bit? x 64) (not (bit? x 128))) -6)
+          ((and (bit? x 4) (bit? f (FLAG-FORBID-WILL))) -9)
+          ((and (bit? x 32) (bit? f (FLAG-FORBID-RETAIN))) -9)
+          (t 0)))
+
+  ;; Username is UTF-8; password and Will payload are binary, including in v5.
+  (def- credentials ((b &u8-vec) (p i64) (end i64) (x i64)) -> i64
+    (let* ((u (if (and (>= p 0) (bit? x 128)) (field b p end nil) p))
+           (z (if (and (>= u 0) (bit? x 64)) (field b u end t) u)))
+      (cond ((< z 0) z) ((= z end) 0) (t -6))))
+
+  ;; Validate Client Identifier then conditional Will Properties, topic and data.
+  (def- client ((b &u8-vec) (p i64) (end i64) (x i64) (v5 bool) (cap i64) (m !i64-vec)) -> !i64-vec
+    (let ((z (field b p end nil)))
+      (cond ((< z 0) (status m z))
+            ((and (not v5) (= z (+ p 2)) (not (bit? x 2))) (status m -6))
+            ((not (bit? x 4)) (status m (credentials b z end x)))
+            (t (let* (((a !i64-vec) (properties b z end 16 v5 nil cap m)) (s (mqtt-meta-rc a))
+                      (w (if (< s 0) s (topic b s end nil 0))))
+                 (status a (cond ((= w -7) -6) ((< w 0) w)
+                                 (t (credentials b (field b w end t) end x)))))))))
+
+  ;; Fixed CONNECT prefix: 00 04 'M' 'Q' 'T' 'T' level flags keep-alive.
+  (def- connect-body ((b &u8-vec) (p i64) (end i64) (f i64) (cap i64) (m !i64-vec)) -> !i64-vec
+    (let ((v5 (bit? f (FLAG-V5))))
+      (if (or (< (- end p) 10) (not (= (be16 b p) 4)) (not (= (be16 b (+ p 2)) 19793))
+              (not (= (be16 b (+ p 4)) 21588)) (not (= (oct b (+ p 6)) (if v5 5 4))))
+        (status m -6)
+        (let* ((x (oct b (+ p 7))) (rc (connect-flags x f)))
+          (if (< rc 0) (status m rc)
+            (let* (((a !i64-vec) (properties b (+ p 10) end 1 v5 nil cap m)) (z (mqtt-meta-rc a)))
+              (if (< z 0) a (client b z end x v5 cap a))))))))
+
+  ;; Session Present cannot accompany an unsuccessful return code.
+  (def- connack ((b &u8-vec) (p i64) (end i64) (v5 bool) (cap i64) (m !i64-vec)) -> !i64-vec
+    (if (< (- end p) 2) (status m -6)
+      (let ((ack (oct b p)) (r (oct b (+ p 1))))
+        (cond ((or (> ack 1) (and (not v5) (> r 5))) (status m -6))
+              ((and v5 (not (conn-reason? r))) (status m -11))
+              ((and (= ack 1) (> r 0)) (status m -6))
+              (t (let* (((a !i64-vec) (properties b (+ p 2) end 2 v5 nil cap m)) (z (mqtt-meta-rc a)))
+                   (status a (cond ((< z 0) z) ((= z end) 0) (t -6)))))))))
+
+  ;; SUBSCRIBE options: QoS, No Local, RAP and Retain Handling.
+  (def- options? ((x i64) (v5 bool) (shared bool)) -> bool
+    (and (< (fxand x 3) 3)
+         (if v5 (and (< x 64) (< (fxand x 48) 48) (not (and shared (bit? x 4)))) (< x 3))))
+
+  ;; Consume one subscription entry, including options only for SUBSCRIBE.
+  (def- filter-end ((b &u8-vec) (p i64) (end i64) (sub bool) (f i64)) -> i64
+    (let ((z (topic b p end t f)))
+      (cond ((or (< z 0) (not sub)) z)
+            ((or (= z end) (not (options? (oct b z) (bit? f (FLAG-V5)) (shared? b (+ p 2) z)))) -7)
+            (t (+ z 1)))))
+
+  ;; Parse the nonempty list, counting filters, not levels or reason codes.
+  (def- filters ((b &u8-vec) (p i64) (end i64) (sub bool) (f i64) (count i64)
+                 (cap i64) (fuel i64)) -> i64
+    (requires (>= fuel 0)) (decreases fuel)
+    (cond ((< p 0) p) ((= p end) count) ((>= count cap) -10) ((<= fuel 0) -7)
+          (t (filters b (filter-end b p end sub f) end sub f (+ count 1) cap (- fuel 1)))))
+
+  ;; Packet Identifier precedes Properties for publishes and subscription packets.
+  (def- identified ((b &u8-vec) (p i64) (end i64) (k i64) (q i64) (f i64)
+                    (alias-required bool) (tc i64) (pc i64) (m !i64-vec)) -> !i64-vec
+    (let* ((v5 (bit? f (FLAG-V5))) (need (or (not (= k 3)) (> q 0)))
+           (id (if (and need (>= (- end p) 2)) (be16 b p) 0))
+           (s (if need (+ p 2) p)) ((a !i64-vec) (store m 5 id)))
+      (cond ((< end 0) (status a -7)) ((and need (= id 0)) (status a -7))
+            ((and (>= k 4) (<= k 7)) (optional-reason b s end k v5 pc a))
+            ((and (= k 11) (not v5)) (status a (if (= s end) 0 -7)))
+            (t (let* (((c !i64-vec) (properties b s end k v5 alias-required pc a)) (z (mqtt-meta-rc c))
+                      (count (slot c 7)))
+                 (cond ((< z 0) c) ((= k 3) (status c 0)) ((= z end) (status c -7))
+                       ((or (= k 8) (= k 10))
+                        (let ((v (filters b z end (= k 8) f count tc end)))
+                          (if (< v 0) (status c v) (status (store c 7 v) 0))))
+                       (t (status c (reasons b z end k v5 end)))))))))
+
+  ;; Dispatch only after validating the entire fixed header and packet extent.
+  (def- packet ((b &u8-vec) (p i64) (end i64) (k i64) (q i64) (f i64)
+                (tc i64) (pc i64) (m !i64-vec)) -> !i64-vec
+    (let ((v5 (bit? f (FLAG-V5))))
+      (cond ((= k 1) (connect-body b p end f pc m))
+            ((= k 2) (connack b p end v5 pc m))
+            ((= k 3) (let* ((empty (and v5 (>= (- end p) 2) (= (be16 b p) 0)))
+                            (s (if empty (+ p 2) (topic b p end nil f))))
+                       (if (< s 0) (status m s) (identified b s end k q f empty tc pc m))))
+            ((<= k 11) (identified b p end k q f nil tc pc m))
+            ((<= k 13) (status m (if (= p end) 0 -7)))
+            (t (optional-reason b p end k v5 pc m)))))
+
+  ;; Table 2.2, including DUP on QoS zero. Reject structural faults before policy.
+  (def- fixed ((k i64) (x i64) (f i64)) -> i64
+    (cond ((or (= k 0) (and (= k 15) (not (bit? f (FLAG-V5))))) -3)
+          ((= k 3) (cond ((= (fxand x 6) 6) -3) ((= (fxand x 14) 8) -3)
+                         ((and (bit? x 1) (bit? f (FLAG-FORBID-RETAIN))) -9) (t 0)))
+          ((or (= k 6) (= k 8) (= k 10)) (if (= x 2) 0 -3))
+          ((not (= x 0)) -3)
+          ((and (= k 15) (bit? f (FLAG-FORBID-AUTH-PACKET))) -9)
+          (t 0)))
+
+  ;; Commit or roll back the in-progress packet without allocating a second vector.
+  (def- step ((b &u8-vec) (p i64) (stop i64) (k i64) (q i64) (f i64) (tc i64) (pc i64)
+              (m !i64-vec)) -> !i64-vec
+    (let* ((id (slot m 5)) (props (slot m 6)) (topics (slot m 7))
+           ((a !i64-vec) (packet b p stop k q f tc pc (store m 5 0))) (rc (mqtt-meta-rc a)))
+      (if (< rc 0)
+        (store (store (store a 5 id) 6 props) 7 topics)
+        (store (store a 3 k) 4 q))))
+
+  ;; Return the exact boundary of one accepted packet in the scratch cursor.
+  (def- advance ((b &u8-vec) (p i64) (end i64) (f i64) (tc i64) (pc i64) (a !i64-vec)) -> !i64-vec
+    (let* ((h (oct b p)) (k (fxshr h 4)) (x (fxand h 15)) (rc (fixed k x f))
+           (q (if (= k 3) (fxshr (fxand x 6) 1) 0))
+           (len (mqtt-read-vbi b (+ p 1) end)) (s (+ (+ p 1) (mqtt-vbi-size len))) (stop (+ s len)))
+      (cond ((< rc 0) (status a rc)) ((or (< len 0) (> stop end)) (status a -4))
+            (t (let (((c !i64-vec) (step b s stop k q f tc pc a)))
+                 (if (< (mqtt-meta-rc c) 0) c (status c stop)))))))
+
+  ;; Every accepted frame moves forward by at least two bytes; fuel is a conservative bound.
+  (def- stream ((b &u8-vec) (start i64) (p i64) (end i64) (f i64) (limit i64)
+                (tc i64) (pc i64) (n i64) (m !i64-vec) (fuel i64)) -> !i64-vec
+    (requires (>= fuel 0)) (decreases fuel)
+    (let (((a !i64-vec) (store (store m 1 n) 2 (- p start))))
+      (cond ((= p end) (status a 0)) ((>= n limit) (status a -10))
+            ((<= fuel 0) (status a -11))
+            ((< (- end p) 2) (status a (if (= n 0) -2 -11)))
+            (t (let* (((c !i64-vec) (advance b p end f tc pc a)) (z (mqtt-meta-rc c)))
+                 (if (< z 0) c (stream b start z end f limit tc pc (+ n 1) c (- fuel 1))))))))
+
+  ;; Reject invalid ranges before subtracting, including negative caps and reserved policy bits.
+  (def- preflight ((size i64) (p i64) (end i64) (f i64) (bytes i64) (packets i64) (tc i64) (pc i64)) -> i64
+    (cond ((or (< p 0) (< end p) (< f 0) (> f 31) (< bytes 0) (< packets 0) (< tc 0) (< pc 0)) -1)
+          ((or (> end size) (= p end) (> (- end p) bytes)) -2)
+          ((= packets 0) -10) (t 0)))
+
+  ;; Validate b[p,end) as one or more packets. No slices, strings, tuples or heap scratch.
+  (def mqtt-validate-into ((b &u8-vec) (p i64) (end i64) (f i64) (bytes i64) (packets i64)
+                           (tc i64) (pc i64) (m !i64-vec)) -> !i64-vec
+    (cond ((< (i64-vec-len m) 8) (if (> (i64-vec-len m) 0) (status m -1) m))
+          (t (let* ((rc (preflight (u8-vec-len b) p end f bytes packets tc pc))
+                    ((a !i64-vec) (result m rc 0 0 0 0 0 0 0)))
+               (cond ((< end 0) a) ((< rc 0) a) (t (stream b p p end f packets tc pc 0 a end)))))))
+
+  ;; Pure convenience wrapper, returning only the exact result code.
+  (def mqtt-validate ((b &u8-vec) (p i64) (end i64) (f i64) (bytes i64) (packets i64)
+                      (tc i64) (pc i64)) -> i64
+    (mqtt-meta-rc (mqtt-validate-into b p end f bytes packets tc pc (mqtt-meta-new))))
+
+  ;; Write one network-order short into a pre-sized output.
+  (def- put16 ((d !u8-vec) (p i64) (x i64)) -> !u8-vec
+    (emit (emit d p (fxshr x 8)) (+ p 1) (fxand x 255)))
+
+  ;; Emit the shortest VBI; callers have already checked its range.
+  (def- put-vbi ((d !u8-vec) (p i64) (x i64) (fuel i64)) -> !u8-vec
+    (requires (>= fuel 0)) (decreases fuel)
+    (cond ((<= fuel 0) d) ((< x 128) (emit d p x))
+          (t (put-vbi (emit d p (+ 128 (fxand x 127))) (+ p 1) (fxshr x 7) (- fuel 1)))))
+
+  ;; Reverse-indexed copy, bounded by the source length.
+  (def- copy-loop ((d !u8-vec) (p i64) (b &u8-vec) (n i64)) -> !u8-vec
+    (requires (>= n 0)) (decreases n)
+    (if (<= n 0) d
+      (let ((i (- n 1))) (copy-loop (emit d (+ p i) (oct b i)) p b i))))
+
+  ;; Copy an entire input vector at a precomputed offset.
+  (def- copy ((d !u8-vec) (p i64) (b &u8-vec)) -> !u8-vec
+    (let ((n (u8-vec-len b))) (if (< n 0) d (copy-loop d p b n))))
+
+  ;; Make a frame with the fixed header in place and zeroed body.
+  (def- frame ((h i64) (n i64)) -> !u8-vec
+    (let ((size (+ (+ 1 (mqtt-vbi-size n)) n)))
+      (if (and (>= size 2) (<= size 268435456))
+        (put-vbi (emit (u8-vec-make size 0) 0 h) 1 n 4) (u8-vec-make 0 0))))
+
+  ;; Fail closed on invalid fields, including caller-supplied raw property values.
+  ;; Return a complete single packet or the empty vector, never a partial encoding.
+  (def- checked ((d !u8-vec) (f i64)) -> !u8-vec
+    (if (= (mqtt-validate d 0 (u8-vec-len d) f 268435460 1 65535 268435455) 0) d (u8-vec-make 0 0)))
+
+  ;; Clean Start / Clean Session, no Will or credentials, keep-alive in seconds.
+  (def mqtt-encode-connect ((v5 bool) (client-id &u8-vec) (keep i64)) -> !u8-vec
+    (let* ((f (if v5 1 0)) (len (u8-vec-len client-id)) (n (+ (+ 12 f) len))
+           (p (+ 1 (mqtt-vbi-size n))) (s (+ (+ p 10) f)))
+      (if (or (> len 65535) (< keep 0) (> keep 65535)) (u8-vec-make 0 0)
+        (let* (((a !u8-vec) (put16 (frame 16 n) p 4))
+               ((b !u8-vec) (put16 (put16 a (+ p 2) 19793) (+ p 4) 21588))
+               ((c !u8-vec) (emit (emit b (+ p 6) (+ 4 f)) (+ p 7) 2))
+               ((d !u8-vec) (put16 (put16 c (+ p 8) keep) s len)))
+          (checked (copy d (+ s 2) client-id) f)))))
+
+  ;; CONNACK with empty v5 properties.
+  (def mqtt-encode-connack ((v5 bool) (present bool) (reason i64)) -> !u8-vec
+    (let ((f (if v5 1 0)))
+      (if (or (< reason 0) (> reason 255)) (u8-vec-make 0 0)
+        (checked (emit (emit (frame 32 (+ 2 f)) 2 (if present 1 0)) 3 reason) f))))
+
+  ;; PUBLISH without DUP. Pass id=0 for QoS 0. Properties exclude the length prefix.
+  (def mqtt-encode-publish ((v5 bool) (name &u8-vec) (q i64) (retain bool) (id i64)
+                            (props &u8-vec) (payload &u8-vec)) -> !u8-vec
+    (let* ((len (u8-vec-len name)) (pn (u8-vec-len props)) (pw (if v5 (mqtt-vbi-size pn) 0))
+           (head (+ (+ 2 len) (if (= q 0) 0 2))) (n (+ (+ head (+ pw pn)) (u8-vec-len payload))))
+      (if (or (< q 0) (> q 2) (< id 0) (> id 65535) (and (= q 0) (not (= id 0)))
+              (> len 65535) (and (not v5) (> pn 0)) (< pw 0) (> n 268435451))
+        (u8-vec-make 0 0)
+        (let* ((p (+ 1 (mqtt-vbi-size n))) (s (+ p head)) (h (+ (+ 48 (* q 2)) (if retain 1 0)))
+               ((a !u8-vec) (copy (put16 (frame h n) p len) (+ p 2) name))
+               ((b !u8-vec) (if (= q 0) a (put16 a (- s 2) id)))
+               ((c !u8-vec) (if v5 (copy (put-vbi b s pn 4) (+ s pw) props) b)))
+          (checked (copy c (+ s (+ pw pn)) payload) (if v5 1 0))))))
+
+  ;; Shortest success handshake, common to both versions.
+  (def- ack-frame ((h i64) (id i64)) -> !u8-vec
+    (if (or (< id 1) (> id 65535)) (u8-vec-make 0 0) (put16 (frame h 2) 2 id)))
+
+  ;; PUBACK success.
+  (def mqtt-encode-puback ((id i64)) -> !u8-vec (ack-frame 64 id))
+
+  ;; PUBREL success with reserved flags 0010.
+  (def mqtt-encode-pubrel ((id i64)) -> !u8-vec (ack-frame 98 id))
+
+  ;; Encode a single filter with optional subscription options and no properties.
+  (def- filter-frame ((v5 bool) (sub bool) (id i64) (name &u8-vec) (opt i64)) -> !u8-vec
+    (let* ((f (if v5 1 0)) (len (u8-vec-len name)) (n (+ (+ (+ 4 f) len) (if sub 1 0)))
+           (p (+ 1 (mqtt-vbi-size n))) (s (+ (+ p 2) f)))
+      (if (or (< id 1) (> id 65535) (> len 65535) (< opt 0) (> opt 255)) (u8-vec-make 0 0)
+        (let* (((a !u8-vec) (put16 (frame (if sub 130 162) n) p id))
+               ((b !u8-vec) (copy (put16 a s len) (+ s 2) name)))
+          (checked (if sub (emit b (+ (+ s 2) len) opt) b) f)))))
+
+  ;; SUBSCRIBE with a single filter.
+  (def mqtt-encode-subscribe ((v5 bool) (id i64) (name &u8-vec) (opt i64)) -> !u8-vec
+    (filter-frame v5 t id name opt))
+
+  ;; SUBACK with a single return or reason code.
+  (def mqtt-encode-suback ((v5 bool) (id i64) (r i64)) -> !u8-vec
+    (let ((f (if v5 1 0)))
+      (if (or (< id 1) (> id 65535) (< r 0) (> r 255)) (u8-vec-make 0 0)
+        (checked (emit (put16 (frame 144 (+ 3 f)) 2 id) (+ 4 f) r) f))))
+
+  ;; UNSUBSCRIBE with a single filter.
+  (def mqtt-encode-unsubscribe ((v5 bool) (id i64) (name &u8-vec)) -> !u8-vec
+    (filter-frame v5 nil id name 0))
+
+  ;; Version-independent PINGREQ.
+  (def mqtt-encode-pingreq () -> !u8-vec (frame 192 0))
+
+  ;; Version-independent PINGRESP.
+  (def mqtt-encode-pingresp () -> !u8-vec (frame 208 0))
+
+  ;; Normal DISCONNECT with the reason omitted.
+  (def mqtt-encode-disconnect () -> !u8-vec (frame 224 0)))
