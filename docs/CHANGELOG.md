@@ -42,6 +42,10 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
 
 - Fixed iOS VoiceOver labels and tap roles, focus restoration, reentrant effect delivery and HTTP/storage effect leaks.
 
+- Fixed iOS VoiceOver skipping labelled containers that hold only images, and native views announcing their own
+  label instead of the node's. A native view that an app reuses gets its own label back. Corrected the haptic effect
+  kind (`3`) in the [AlienTouch](touch.md) guide and widget gallery.
+
 - Moved the [desktop audio DSP benchmark](../bench/alien_os/README.md#desktop-audio-dsp-benchmark) from JavaScript
   to Alien. A bridge of 180 lines remains for V8, AudioWorklet and Chromium.
 

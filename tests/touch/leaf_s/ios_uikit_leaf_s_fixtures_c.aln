@@ -142,7 +142,7 @@
 
   ;; Run the host's sync, tap bookkeeping and caption refresh paths against C property storage. Only substitute
   ;; Objective-C accessors and UIKit constants; all grouping, trait and ancestor decisions come from production.
-  (def accessibility-checks ((sync str) (bind str) (text str) (visibility str)) -> str
+  (def accessibility-checks ((sync str) (bind str) (text str) (visibility str) (hosted str)) -> str
     (let* ((body (cat sync "\n}\nstatic void tapBinding(AMUIKitNode *n, uint32_t hd) {\n"
                       "  int ev = AM_EV_TAP; double gc[7];\n" bind "  syncAccessibility(n);\n}\n"
                       "static void captionText(AMUIKitNode *n, const char *x) { UILabel *lb = n.view;\n" text "\n}\n"
@@ -161,20 +161,210 @@
         " UIAccessibilityTraitImage=8, UIAccessibilityTraitHeader=16, UIAccessibilityTraitSearchField=32,\n"
         " UIAccessibilityTraitNotEnabled=64, UIAccessibilityTraitSelected=128 };\n"
         "typedef struct { int control, enabled, accessibilityElementsHidden, isAccessibilityElement;\n"
-        " uint64_t accessibilityTraits; const char *text, *accessibilityLabel; } UIView, UIControl, UILabel;\n"
+        " uint64_t accessibilityTraits;\n"
+        " const char *text, *accessibilityLabel, *computed; int hides, suffixes; } UIView, UIControl, UILabel;\n"
         "typedef struct AMUIKitNode AMUIKitNode; struct AMUIKitNode {\n"
-        "  int kind, isIcon, _active, refreshControl; uint32_t _ps[33], _handlers[19], _bindings, _activeChildren;\n"
-        "  UIView *view; AMUIKitNode *parent; struct { int count; AMUIKitNode *firstObject; } children;\n"
-        "  const char *_label; uint64_t _role, _intrinsic;\n};\n"
+        "  int kind, isIcon, refreshControl, _hostBase; uint32_t _ps[33], _handlers[19], _bindings;\n"
+        "  UIView *view, *nativeHostedView; AMUIKitNode *parent;\n"
+        "  struct { int count; AMUIKitNode *firstObject; } children;\n"
+        "  const char *_label, *_hostLabel, *_appliedLabel; uint64_t _role, _intrinsic, _nested, _weight;\n};\n"
         (s/replace-all f "children->" "children.")
-        (accessibility-cases) "#undef AMUIKitNode\n")))
+        (hosted-label-c hosted)
+        (group-cases) (held-cases) (dispose-cases) (hosted-cases) (accessibility-cases) "#undef AMUIKitNode\n")))
+
+  ;; Apply (old, new) rewrites in order.
+  (def- rewrite ((text str) (ps (list (vec str)))) -> str
+    (if (null ps) text (rewrite (s/replace-all text (at (car ps) 0) (at (car ps) 1)) (cdr ps))))
+
+  ;; C spelling of the host's nameHosted and its mount, update, destroy, dealloc and label paths. An unset label reads
+  ;; as the text UIKit computes, `suffixes` marks a subclass getter that decorates a set label, and `hides` marks a
+  ;; subclass that stores its label where UIView's getter cannot see it. The registered blocks see the live label.
+  (def- hosted-label-c ((hosted str)) -> str
+    (let ((caught " @catch (NSException *ex) { (void)ex;"))
+      (cat
+        "static const char *storedLabel(const UIView *v) { return v->hides ? NULL : v->accessibilityLabel; }\n"
+        "static const char *decorated(const char *s) { /* interned: equal readings are one pointer */\n"
+        "  static char pool[32][64]; static int used; char want[64];\n"
+        "  strcat(strcpy(want, s), \" [custom]\");\n"
+        "  for (int i=0; i<used; ++i) if (!strcmp(pool[i], want)) return pool[i];\n"
+        "  return strcpy(pool[used++], want);\n}\n"
+        "static const char *hostName(const UIView *v) {\n"
+        "  if (!v || !v->accessibilityLabel) return v ? v->computed : NULL;\n"
+        "  return v->suffixes ? decorated(v->accessibilityLabel) : v->accessibilityLabel;\n}\n"
+        "static int sameName(const char *a, const char *b) { return a && b && strcmp(a, b) == 0; }\n"
+        "static const char *hostedSet, *hostedSeen;\n"
+        "static AMUIKitNode *hostNodes[4]; /* the node map of a host about to go away */\n"
+        "static AMUIKitNode *nextNode(uint32_t *i) { return *i < 4 ? hostNodes[(*i)++] : NULL; }\n"
+        "static void updateHosted(UIView *v) { hostedSeen = hostName(v); if (hostedSet) v->accessibilityLabel ="
+        " hostedSet; }\n"
+        "static void destroyHosted(const UIView *v) { hostedSeen = hostName(v); }\n"
+        (rewrite hosted
+          (list (vec "[n->_appliedLabel isEqual:heldLabel(hv, n->_hostBase)]"
+                     "sameName(n->_appliedLabel, heldLabel(hv, n->_hostBase))")
+                (vec "storedLabel(hv) : hv.accessibilityLabel" "storedLabel(hv) : hostName(hv)")
+                (vec "[now isEqual:hv.accessibilityLabel]" "sameName(now, hostName(hv))")
+                (vec "stored ?: hv.accessibilityLabel" "stored ? stored : hostName(hv)")
+                (vec "[applied isEqual:heldLabel(hv, base)]" "sameName(applied, heldLabel(hv, base))")
+                (vec "[now copy]" "now")
+                (vec "[heldLabel(hv, n->_hostBase) copy]" "heldLabel(hv, n->_hostBase)")
+                (vec "node_map_next(&_nodes, &i)" "nextNode(&i)")
+                (vec "onMain(^{" "{")
+                (vec "    });\n" "    }\n")
+                (vec "x.length" "(x && *x)")
+                (vec "  AMUIKitNativeFactory *f = vc.nativeViewFactories[n.nativeKind];\n" "")
+                (vec "  n.nativeMounted = NO;\n" "")
+                (vec (cat "@try { if (f.destroyBlock) f.destroyBlock(hv); }" caught " }") "destroyHosted(hv);")
+                (vec (cat caught " destroyNativeHostedView(vc, n); }") "")
+                (vec "@try {" "{")
+                (vec "f.updateBlock(n.nativeHostedView, x);" "updateHosted(n.nativeHostedView);")
+                (vec "  hv.frame = n.view.bounds;\n  hv.autoresizingMask = AMFlexible;\n  [n.view addSubview:hv];\n" "")
+                (vec "nil" "NULL")
+                (vec "." "->"))))))
+
+  ;; Containers whose only children are images speak their own label. Any other stop inside keeps its own turn.
+  (def- group-cases () -> str
+    (cat
+      "static void attachChild(AMUIKitNode *p, AMUIKitNode *c) {\n"
+      "  c->parent = p; if (!p->children.count++) p->children.firstObject = c;\n"
+      "  p->_nested += c->_weight; syncAccessibility(p);\n}\n"
+      "static void detachChild(AMUIKitNode *p, AMUIKitNode *c) {\n"
+      "  --p->children.count; p->_nested -= c->_weight; syncAccessibility(p); c->parent = NULL;\n}\n"
+      "static int t_group(void) {\n"
+      "  const int kinds[] = {AM_VIEW_BOX, AM_VIEW_VSTACK, AM_VIEW_HSTACK, AM_VIEW_ZSTACK};\n"
+      "  for (int k=0; k<4; ++k) {\n"
+      "    UIView views[9] = {0}; AMUIKitNode nodes[9] = {0};\n"
+      "    for (int j=0; j<9; ++j) { nodes[j].view = &views[j]; views[j].enabled = 1; }\n"
+      "    AMUIKitNode *card=nodes, *row=nodes+1, *star=nodes+2, *box=nodes+7, *x=nodes+8;\n"
+      "    row->kind = kinds[k]; UIView *v = row->view;\n"
+      "    for (int j=0; j<5; ++j) {\n"
+      "      star[j].kind = AM_VIEW_IMAGE; syncAccessibility(star+j); attachChild(row, star+j);\n    }\n"
+      "    attachChild(card, row);\n"
+      "    CHK(!v->isAccessibilityElement && !v->accessibilityLabel && !card->_nested, 413);\n"
+      "    labelNode(row, \"Rated 4.4 of 5\");\n"
+      "    CHK(v->isAccessibilityElement && sameName(v->accessibilityLabel, \"Rated 4.4 of 5\"), 401);\n"
+      "    for (int j=0; j<5; ++j) CHK(!star[j].view->isAccessibilityElement, 402);\n"
+      "    labelNode(card, \"Venue\"); CHK(!card->view->isAccessibilityElement && v->isAccessibilityElement, 403);\n"
+      "    labelNode(row, \"\"); CHK(!v->isAccessibilityElement && card->view->isAccessibilityElement, 404);\n"
+      "    labelNode(row, \"Rated 5 of 5\"); row->_role = 16; syncAccessibility(row);\n"
+      "    CHK(v->isAccessibilityElement && v->accessibilityTraits == 16, 405);\n"
+      "    /* Labelled photo and icon, text, button, field, switch, list and native view, direct or in a box. */\n"
+      "    const int in[] = {AM_VIEW_IMAGE, AM_VIEW_IMAGE, AM_VIEW_TEXT, AM_VIEW_BUTTON, AM_VIEW_TEXT_FIELD,\n"
+      "                      AM_VIEW_TOGGLE, AM_VIEW_LAZY_LIST, AM_VIEW_NATIVE};\n"
+      "    for (int i=0; i<16; ++i) {\n"
+      "      int c = i & 7; x->kind = in[c]; x->isIcon = c == 1; x->_label = c < 2 ? \"Star\" : NULL;\n"
+      "      x->_weight = 0; syncAccessibility(x);\n"
+      "      if (i > 7) { attachChild(box, x); attachChild(row, box); } else attachChild(row, x);\n"
+      "      CHK(!v->isAccessibilityElement && x->view->isAccessibilityElement == (c < 6), 406);\n"
+      "      tapBinding(row, 9); CHK(v->isAccessibilityElement == (c == 1 || c == 2), 407); tapBinding(row, 0);\n"
+      "      captionMask(x, 4); CHK(v->isAccessibilityElement && !x->view->isAccessibilityElement, 408);\n"
+      "      captionMask(x, 0); CHK(!v->isAccessibilityElement, 409);\n"
+      "      if (i > 7) { detachChild(row, box); detachChild(box, x); } else detachChild(row, x);\n"
+      "      CHK(v->isAccessibilityElement && !row->_nested && !box->_nested, 410);\n"
+      "    }\n"
+      "    tapBinding(star, 3); CHK(!v->isAccessibilityElement && (uint32_t)row->_nested == 1, 411);\n"
+      "    tapBinding(star, 0); CHK(v->isAccessibilityElement && !row->_nested, 412);\n"
+      "  }\n  return 0;\n}\n"))
+
+  ;; A NATIVE node's label reaches the hosted view through every mount, relabel, update and teardown order. The view
+  ;; gets back the label it had, or keeps one it has set since.
+  (def- hosted-cases () -> str
+    (cat
+      "static int t_hosted(void) {\n"
+      "  for (int own=0; own<5; ++own) for (int first=0; first<2; ++first) {\n"
+      "    UIView wrap = {0}, map = ownMap(own);\n"
+      "    const char *was = hostName(&map), *stored = map.accessibilityLabel;\n"
+      "    AMUIKitNode n = {.kind=AM_VIEW_NATIVE, .view=&wrap}; hostedSet = hostedSeen = NULL;\n"
+      "    if (first) { labelNode(&n, \"Map of Xenoterra\"); CHK(!n._appliedLabel && !n._hostLabel, 420); }\n"
+      "    mountHosted(&n, &map);\n"
+      "    if (!first) {\n"
+      "      CHK(hostName(&map) == was && map.accessibilityLabel == stored && !n._appliedLabel, 421);\n"
+      "      updateNode(&n); CHK(hostedSeen == was && map.accessibilityLabel == stored, 422);\n"
+      "      labelNode(&n, \"\"); CHK(map.accessibilityLabel == stored, 423);\n"
+      "      labelNode(&n, \"Map of Xenoterra\");\n"
+      "    }\n"
+      "    CHK(sameName(hostName(&map), \"Map of Xenoterra\") && !wrap.isAccessibilityElement, 424);\n"
+      "    labelNode(&n, \"Map of Yavin\"); CHK(sameName(hostName(&map), \"Map of Yavin\"), 425);\n"
+      "    updateNode(&n); CHK(sameName(hostName(&map), \"Map of Yavin\"), 426);\n"
+      "    CHK(was ? sameName(hostedSeen, was) : !hostedSeen, 426);\n"
+      "    if (map.computed) map.computed = \"Globe\";\n"
+      "    labelNode(&n, NULL); CHK(map.accessibilityLabel == stored && !n._appliedLabel && !n._hostLabel, 427);\n"
+      "    CHK(own == 1 ? sameName(hostName(&map), \"Globe\") : hostName(&map) == stored, 428);\n"
+      "    /* The view relabels itself, or drops its label, while it carries the node's. */\n"
+      "    labelNode(&n, \"Map of Xenoterra\"); map.accessibilityLabel = \"Favorited\"; labelNode(&n, NULL);\n"
+      "    CHK(sameName(map.accessibilityLabel, \"Favorited\") && !n._appliedLabel && !n._hostLabel, 432);\n"
+      "    labelNode(&n, \"Map of Xenoterra\"); map.accessibilityLabel = \"Favorite\";\n"
+      "    labelNode(&n, \"Map of Yavin\");\n"
+      "    CHK(sameName(hostName(&map), \"Map of Yavin\") && sameName(n._hostLabel, \"Favorite\"), 433);\n"
+      "    map.accessibilityLabel = \"Favorited\"; updateNode(&n);\n"
+      "    CHK(sameName(hostedSeen, \"Favorited\") && sameName(hostName(&map), \"Map of Yavin\"), 434);\n"
+      "    map.accessibilityLabel = NULL; labelNode(&n, NULL); CHK(!map.accessibilityLabel, 435);\n"
+      "    labelNode(&n, \"Map of Xenoterra\"); hostedSet = \"Atlas\"; updateNode(&n);\n"
+      "    CHK(sameName(hostName(&map), \"Map of Xenoterra\") && sameName(n._hostLabel, \"Atlas\"), 429);\n"
+      "    unmountHosted(&n); CHK(sameName(hostedSeen, \"Atlas\") && !n.nativeHostedView && !n._appliedLabel, 430);\n"
+      "    AMUIKitNode next = {.kind=AM_VIEW_NATIVE, .view=&wrap}; mountHosted(&next, &map);\n"
+      "    CHK(sameName(hostName(&map), \"Atlas\"), 431);\n"
+      "    labelNode(&next, \"Map of Yavin\"); map.accessibilityLabel = \"Favorited\"; unmountHosted(&next);\n"
+      "    CHK(sameName(hostedSeen, \"Favorited\") && sameName(map.accessibilityLabel, \"Favorited\"), 436);\n"
+      "  }\n  return t_dispose();\n}\n"))
+
+  ;; A view that drops its own label keeps it dropped. A decorating getter over private storage leaves no node label
+  ;; behind: an unset label stays unset, and a set one comes back as the getter read it.
+  (def- held-cases () -> str
+    (cat
+      "static void endHosted(AMUIKitNode *n, int dealloc) {\n"
+      "  if (!dealloc) { labelNode(n, NULL); return; }\n"
+      "  hostNodes[0] = n; hostNodes[1] = NULL; disposeHosted();\n}\n"
+      "static int t_held(void) {\n"
+      "  for (int end=0; end<2; ++end) {\n"
+      "    UIView wrap = {0}, map = {.accessibilityLabel = \"Atlas\", .computed = \"Map\"};\n"
+      "    AMUIKitNode n = {.kind=AM_VIEW_NATIVE, .view=&wrap}; labelNode(&n, \"Map\"); mountHosted(&n, &map);\n"
+      "    map.accessibilityLabel = NULL; endHosted(&n, end); map.computed = \"Globe\";\n"
+      "    CHK(!map.accessibilityLabel && sameName(hostName(&map), \"Globe\"), 441 + end);\n"
+      "  }\n"
+      "  for (int own=0; own<2; ++own) for (int end=0; end<2; ++end) {\n"
+      "    UIView wrap = {0}, map = {.hides = 1, .suffixes = 1, .computed = \"Globe\"};\n"
+      "    if (own) map.accessibilityLabel = \"Map\";\n"
+      "    AMUIKitNode n = {.kind=AM_VIEW_NATIVE, .view=&wrap}; mountHosted(&n, &map);\n"
+      "    labelNode(&n, \"Map of Xenoterra\"); labelNode(&n, \"Map of Yavin\");\n"
+      "    CHK(sameName(hostName(&map), \"Map of Yavin [custom]\"), 443);\n"
+      "    endHosted(&n, end);\n"
+      "    CHK(own ? sameName(map.accessibilityLabel, \"Map [custom]\") : !map.accessibilityLabel, 443 + end);\n"
+      "  }\n  return 0;\n}\n"))
+
+  ;; An app keeps its hosted views while the host goes away without a destroy patch, then mounts them elsewhere.
+  (def- dispose-cases () -> str
+    (cat
+      "/* The hosted view's own label: set, computed by UIKit, none, set to the text UIKit computes too, kept by a\n"
+      " * subclass where UIView's getter misses it, or decorated by a subclass getter. */\n"
+      "static UIView ownMap(int own) {\n"
+      "  UIView map = {.hides = own == 4, .suffixes = own == 5};\n"
+      "  if (own != 1 && own != 2) map.accessibilityLabel = \"Map\";\n"
+      "  if (own == 1 || own == 3) map.computed = \"Map\";\n"
+      "  return map;\n}\n"
+      "static int t_dispose(void) {\n"
+      "  for (int own=0; own<6; ++own) for (int self=0; self<2; ++self) {\n"
+      "    UIView wrap = {0}, maps[3]; AMUIKitNode nodes[4] = {0};\n"
+      "    for (int j=0; j<4; ++j) { hostNodes[j] = &nodes[j]; nodes[j].view = &wrap; } /* node 0 hosts nothing */\n"
+      "    for (int j=1; j<4; ++j) {\n"
+      "      nodes[j].kind = AM_VIEW_NATIVE; maps[j-1] = ownMap(own); mountHosted(&nodes[j], &maps[j-1]);\n"
+      "      if (j > 1) labelNode(&nodes[j], \"Map of Xenoterra\"); /* map 0 keeps its own */\n"
+      "      if (self) maps[j-1].accessibilityLabel = \"Favorited\";\n"
+      "    }\n"
+      "    const char *stored = self ? \"Favorited\" : own == 1 || own == 2 ? NULL : \"Map\";\n"
+      "    disposeHosted();\n"
+      "    for (int j=0; j<3; ++j) {\n"
+      "      const char *now = maps[j].accessibilityLabel;\n"
+      "      CHK(stored ? sameName(now, stored) : !now, 437);\n"
+      "      AMUIKitNode next = {.kind=AM_VIEW_NATIVE, .view=&wrap}; mountHosted(&next, &maps[j]);\n"
+      "      CHK(maps[j].accessibilityLabel == now && !next._appliedLabel, 438);\n"
+      "      labelNode(&next, \"Map of Yavin\"); CHK(sameName(maps[j].accessibilityLabel, \"Map of Yavin\"), 439);\n"
+      "      labelNode(&next, NULL); CHK(maps[j].accessibilityLabel == now, 440);\n"
+      "    }\n"
+      "  }\n  return t_held();\n}\n"))
 
   ;; Build concrete trees with passive content before binding. Verify transitions on the same nodes, not fresh ones.
   (def- accessibility-cases () -> str
     (cat
-      "static void attachChild(AMUIKitNode *p, AMUIKitNode *c) {\n"
-      "  c->parent = p; if (!p->children.count++) p->children.firstObject = c;\n"
-      "  p->_activeChildren += c->_active; syncAccessibility(p);\n}\n"
       "static int t_accessibility(void) {\n"
       "  const int kinds[] = {AM_VIEW_TEXT, AM_VIEW_BUTTON, AM_VIEW_TEXT_FIELD, AM_VIEW_TOGGLE, AM_VIEW_SPACER};\n"
       "  const int intrinsic[] = {1,2,32,256,0};\n"
@@ -200,7 +390,7 @@
       "    if (tree==2) { attachChild(box,icon); attachChild(p,box); attachChild(p,title); }\n"
       "    if (tree==3) { attachChild(p,icon); attachChild(p,title); attachChild(p,sub); }\n"
       "    if (tree==4) { attachChild(box,title); attachChild(p,box); }\n"
-      "    tapBinding(p, 7); CHK(p->_active && v->isAccessibilityElement == (tree<2), 368);\n"
+      "    tapBinding(p, 7); CHK(p->_weight == 1 && v->isAccessibilityElement == (tree<2), 368);\n"
       "    if (!tree) CHK(v->accessibilityLabel == icon->_label, 369);\n"
       "    if (tree==1) {\n"
       "      CHK(v->accessibilityLabel == title->view->text, 370); captionText(title, \"Next\");\n"
@@ -213,10 +403,10 @@
       "      CHK(!v->accessibilityLabel && title->view->isAccessibilityElement, 375);\n"
       "      p->_role=2; syncAccessibility(p); CHK(!v->isAccessibilityElement, 376);\n"
       "      p->_label=\"Open\"; syncAccessibility(p); CHK(v->isAccessibilityElement, 377);\n"
-      "      tapBinding(title,8); CHK(!v->isAccessibilityElement && p->_activeChildren==1, 378);\n"
-      "      tapBinding(title,0); CHK(v->isAccessibilityElement && !p->_activeChildren, 379);\n"
+      "      tapBinding(title,8); CHK(!v->isAccessibilityElement && (uint32_t)p->_nested == 1, 378);\n"
+      "      tapBinding(title,0); CHK(v->isAccessibilityElement && !(uint32_t)p->_nested, 379);\n"
       "    }\n"
-      "  }\n  return 0;\n}\n"))
+      "  }\n  int r = t_group(); return r ? r : t_hosted();\n}\n"))
 
   ;; The reconciler must borrow exactly the title span, leave unused slots alone and publish only scalar root ids.
   (def presentation-unit () -> str
@@ -442,7 +632,7 @@
          (s/contains p "    bindSheetDismissal(sp, vc, ep, i);\n") ;; executed by ios_uikit_leaf_s_sheet.aln
          (not (s/contains m "presentationControllerDidAttemptToDismiss"))
          (s/contains m "v.accessibilityElementsHidden = (mask & 4) != 0;")
-         (s/contains m "am_uikit_s_element(n.kind, mask, n.children.count, n->_activeChildren, semantic, n->_bindings)")
+         (s/contains m "am_uikit_s_element(n.kind, mask, n.children.count, n->_nested, semantic, n->_bindings)")
          (s/contains m "v.isAccessibilityElement = plan & 1;")
          (s/contains p (cat "if (r != 2 || !presentNativeSheet(vc, n, i, ep))\n"
                             "      pushOverlay(vc, n, &es[i], i, route[i]);"))
@@ -495,6 +685,42 @@
     (list (vec "tap without UIKit route" "364" "ev != AM_EV_TAP || gb > 0" "ev != AM_EV_TAP || gb >= 0")
           (vec "implicit tap keeps static text" "365" "if (role) base &=" "if (n->_role) base &=")
           (vec "hidden chip caption" "372" "!child->view->accessibilityElementsHidden" "1")
+          (vec "child weight accumulates" "379" "n->parent->_nested += weight - n->_weight;"
+               "n->parent->_nested += weight;")
+          (vec "ancestor misses a stop" "406" "if (weight == n->_weight) break;"
+               "if ((uint32_t)weight == (uint32_t)n->_weight) break;")
+          (vec "passive text blocks the caption" "368" "!(uint32_t)n->_nested" "!n->_nested")
+          (vec "hosted own label not saved" "426" "if (op == 3) {" "if (op == 4) {")
+          (vec "hosted computed label frozen" "427" "stored || !sameName(now, hostName(hv)) ? now : NULL" "now")
+          (vec "hosted label equal to its text lost" "427" "stored || !sameName(now, hostName(hv)) ? now : NULL"
+               "!sameName(now, hostName(hv)) ? now : NULL")
+          (vec "hosted subclass label lost" "426" "stored || !sameName(now, hostName(hv)) ? now : NULL"
+               "stored ? now : NULL")
+          (vec "hosted subclass suffix taken for a change" "440" "stored ? stored : hostName(hv)" "hostName(hv)")
+          (vec "hosted own change overwritten" "432" "sameName(n->_appliedLabel, heldLabel(hv, n->_hostBase))"
+               "n->_appliedLabel != NULL")
+          (vec "hosted backup outlives restore" "427" "  if (op < 2) n->_hostLabel = NULL;\n" "")
+          (vec "hosted dispose keeps node label" "437" "hv->accessibilityLabel = own;" ";")
+          (vec "hosted dispose drops own label" "437" "*own = n->_hostLabel;" "*own = NULL;")
+          (vec "hosted dispose overwrites own change" "437" "sameName(applied, heldLabel(hv, base))" "1")
+          (vec "hosted dispose misses subclass suffix" "437" "heldLabel(hv, base))" "hostName(hv))")
+          (vec "hosted cleared label resurrected" "441" "base ? storedLabel(hv) : hostName(hv)"
+               "hv && storedLabel(hv) ? storedLabel(hv) : hostName(hv)")
+          (vec "hosted dispose resurrects cleared label" "442" "sameName(applied, heldLabel(hv, base))"
+               "sameName(applied, storedLabel(hv) ? storedLabel(hv) : hostName(hv))")
+          (vec "hosted applied label not read back" "443" "op & 2 ? heldLabel(hv, n->_hostBase) : NULL;"
+               "op & 2 ? label : NULL;")
+          (vec "hosted read flag never set" "441" "n->_hostBase = op & 2 && storedLabel(hv);" "n->_hostBase = 0;")
+          (vec "hosted label owner swapped" "424" "op & 2 ? label : n->_hostLabel" "op & 2 ? n->_hostLabel : label")
+          (vec "hosted rename forgotten" "426" "n->_appliedLabel = op & 2 ? heldLabel(hv, n->_hostBase) : NULL;"
+               "n->_appliedLabel = NULL;")
+          (vec "hosted label change ignored" "424" "syncAccessibility(n);\n    nameHosted(n, n->_label);"
+               "syncAccessibility(n);")
+          (vec "hosted mount unlabelled" "424" "n->nativeHostedView = hv;\n  nameHosted(n, n->_label);"
+               "n->nativeHostedView = hv;")
+          (vec "hosted update sees node label" "426" "    nameHosted(n, NULL); /* the block" "    /* the block")
+          (vec "hosted update drops node label" "426" "      nameHosted(n, n->_label);\n" "")
+          (vec "hosted destroy keeps node label" "430" "  nameHosted(n, NULL);\n" "")
           (vec "chip caption refresh" "371" "lb->text = x;" "lb->text = x; return;")
           (vec "nodeTransform translation order" "342" "(int32_t)xf[1], (int32_t)xf[2], (int32_t)xf[3]"
                "(int32_t)xf[2], (int32_t)xf[1], (int32_t)xf[3]")

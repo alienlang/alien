@@ -35,7 +35,7 @@ static BOOL nodeHasChromeNav(AMUIKitNode *n) {
   return NO;
 }
 
-/* Typed Alien-S AM_PRES_NAV transition plan (tx 0 none, 1 fade, else slide): a push (flags 0) moves v in, a pop
+/* AM_PRES_NAV transition plan (tx 0 none, 1 fade, else slide): a push (flags 0) moves v in, a pop
  * (flags 1, | 2 while host animations are off) moves a snapshot of v out over host, and the underlay parallax-shifts
  * then springs back; a pop without an animation or a snapshot just resets the underlay to identity. */
 static void animateNav(UIView *host, UIView *v, UIView *underlay, uint8_t tx, CGFloat width, int64_t flags) {
@@ -82,7 +82,7 @@ static void animateNav(UIView *host, UIView *v, UIView *underlay, uint8_t tx, CG
   [anim startAnimation];
 }
 /* Nav bar (n nil: default title + Back bar for AM_PRES_NAV screens without a chrome:nav node) or sheet / alert card
- * (backdrop, title, Dismiss and the presented body of n beneath them), all framed by the Typed Alien-S
+ * (backdrop, title, Dismiss and the presented body of n beneath them), all framed by the
  * am_uikit_s_pres_layout spec L of the overlay; added to overlay and returned. */
 static UIView *addPresChrome(AMUIKitViewController *vc, UIView *overlay, AMUIKitNode *n, const AmIosPresentation *e,
                              uint32_t i, double L[12]) {
@@ -147,7 +147,7 @@ static void pushOverlay(AMUIKitViewController *vc, AMUIKitNode *n, const AmIosPr
     return;
   }
   overlay.alpha = 0.0;
-  card.transform = CGAffineTransformMake(L[8], 0, 0, L[8], 0, L[9]); /* sheet slide or alert scale */
+  card.transform = CGAffineTransformMake(L[8], 0, 0, L[8], 0, L[9]);
   [[[UIViewPropertyAnimator alloc] initWithDuration:L[7] dampingRatio:L[6] animations:^{
     overlay.alpha = 1.0;
     card.transform = CGAffineTransformIdentity;
@@ -185,7 +185,7 @@ static BOOL presentNativeSheet(AMUIKitViewController *vc, AMUIKitNode *n, uint32
     sc.modalPresentationStyle = UIModalPresentationPageSheet;
     sc.modalInPresentation = YES;
     sc.view.backgroundColor = UIColor.systemBackgroundColor;
-    attachPresentedBody(vc, n, sc.view, sc.view.bounds).scrollsToTop = YES; /* unlike overlay cards' bodies */
+    attachPresentedBody(vc, n, sc.view, sc.view.bounds).scrollsToTop = YES;
     UISheetPresentationController *sp = sc.sheetPresentationController;
     bindSheetDismissal(sp, vc, ep, i);
     CGFloat largeH = MAX(120.0, n.layoutFrame.size.height);
@@ -211,7 +211,7 @@ static BOOL presentNativeSheet(AMUIKitViewController *vc, AMUIKitNode *n, uint32
   return NO;
 }
 
-/* Typed Alien-S am_uikit_s_pres_plan: an append-only AM_PRES_NAV push keeps (and retags) every entry, a strict prefix
+/* am_uikit_s_pres_plan: an append-only AM_PRES_NAV push keeps (and retags) every entry, a strict prefix
  * pop slides the departing top out over the kept ones, anything else drops every entry and resets the root first;
  * route[keep..depth) then pushes in order (only the full stack's top stays accessibility-modal). */
 static int ui_present(void *c, const AmIosPresentation *es, uint8_t depth, uint32_t ep) {
@@ -285,7 +285,7 @@ static int ui_window(void *c, uint32_t id, const AmIosListWindow *w) {
   if (!n || !w || n.kind != AM_VIEW_LAZY_LIST)
     return AM_ERR_INVALID;
   UIScrollView *s = (UIScrollView *)n.view;
-  /* Typed Alien-S window plan at validation's display scale (even for detached presentation roots): io[2..3] <- the
+  /* Window plan at validation's display scale (even for detached presentation roots): io[2..3] <- the
    * surface-clamped content size; coverage of the Q4 native offset decides the re-anchor and w lands in n->_ls. */
   double io[6] = {s.bounds.size.width, s.bounds.size.height, s.contentSize.width, s.contentSize.height,
                   s.contentOffset.x, s.contentOffset.y};
@@ -324,7 +324,7 @@ static int ui_measure(void *c, uint16_t fid, uint16_t fw, int32_t fs, int32_t mw
     CGRect r = [x boundingRectWithSize:CGSizeMake(MAX(1, pt(mw)), CGFLOAT_MAX)
                                options:NSStringDrawingUsesLineFragmentOrigin | NSStringDrawingUsesFontLeading
                             attributes:attrs context:nil];
-    /* Typed Alien-S: maxLines clamp + ceil + saturating Q4, packed as (u32 w << 32) | u32 h. */
+    /* maxLines clamp + ceil + saturating Q4, packed as (u32 w << 32) | u32 h. */
     packed = (uint64_t)am_uikit_s_measure_pack(r.size.width, r.size.height,
                                                ((UIFont *)attrs[NSFontAttributeName]).lineHeight, ml, mw);
     if (skey) [vc.measureSizeCache setObject:@(packed) forKey:skey];

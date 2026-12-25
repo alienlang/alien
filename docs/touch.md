@@ -133,7 +133,7 @@ Every checked `AM_PROFILE_UI_V1` AlienTouch app defines a state `struct` plus th
   (let ((hid (ev-handler-id ev)))
     (case hid
       (1 (cons (make-State (+ (State-count s) 1) (State-spring-on s) (State-note s))
-               (vec (make-effect 4 "light"))))
+               (vec (make-effect 3 "light"))))
       (2 (cons (make-State (State-count s) (not (State-spring-on s)) (State-note s)) nil))
       (3 (cons (make-State (State-count s) (State-spring-on s) (ev-text ev)) nil))
       (t (cons s nil)))))
@@ -150,7 +150,9 @@ Every checked `AM_PROFILE_UI_V1` AlienTouch app defines a state `struct` plus th
   - `(ev-handler-id ev)` returns the `i64` handler ID bound via `v-button`, `v-toggle`, `make-bind`, or `on-*`.
   - `(ev-text ev)` returns UTF-8 text payloads (for `AM_EV_TEXT_CHANGE`, `AM_EV_TEXT_SUBMIT`, deep links, and native events).
   - `(ev-arg0 ev)` through `(ev-arg4 ev)` carry typed integer gesture/scroll/lifecycle payloads (pinch scale/anchor, pan velocity, scroll offset, swipe direction, phase `0..3`, and IME keyboard insets).
-- **Ordered host effects:** Return `(cons next-state effects)` where `effects` is `nil` or a `(vec Effect)` created with `(make-effect kind payload)` (e.g. kind `4` haptic feedback `"light"` / `"medium"`, kind `6` native service dispatch such as `touch.bridge.db.v1`, `native.share`, `native.clipboard`, or `native.open_url`).
+- **Ordered host effects:** Return `(cons next-state effects)` where `effects` is `nil` or a `(vec Effect)` created
+  with `(make-effect kind payload)` (e.g. kind `3` haptic feedback `"light"` / `"medium"`, kind `6` native service
+  dispatch such as `touch.bridge.db.v1`, `native.share`, `native.clipboard`, or `native.open_url`).
 - **Headless runtime API ([`lib/touch/app.aln`](../lib/touch/app.aln)):**
   - `app-init` / `app-init-profile` initialize an `(AppRuntime s)` from an `(AppSpec s)`.
   - `app-step` ingests `AMEV v1` event bytes and produces a staged `(pair (AppRuntime s) PatchEnvelope)` carrying the `AMBP v1` patch buffer.
@@ -175,7 +177,20 @@ Every widget takes a stable integer `key` (preserving native view identity and a
   - `v-toggle` (`AM_VIEW_TOGGLE = 10`): Native boolean switch (`UISwitch` on iOS, Material 3 `Switch` on Android) controlled by `AM_PROP_CHECKED` (`10`) and `AM_EV_TOGGLE` (`5`).
   - `v-image` (`AM_VIEW_IMAGE = 7`): Native cached image view (`UIImageView` / `ImageView`) supporting bundled assets (`AM_PROP_ASSET_ID = 102`), remote/file URIs (`p-image-uri`), aspect/fit modes (`p-image-fit`, `p-image-aspect`), clipping, and live pinch/pan transforms.
   - `v-native` (`AM_VIEW_NATIVE = 12`): Embedded platform-native view escape hatch (such as SwiftUI views via `AMSwiftUIBridge.register` on iOS or custom Android/Compose views via `registerNativeViewFactory`) configured with `kind` (`108`), JSON `config` (`109`), and bidirectional `on-native` callbacks (`18`).
+    On Android, `AlienViewBackend.setNativeEventListener` defaults to a no-op, so a custom wrapper around
+    `AndroidViewBackend` must forward that call to receive native view events.
+    On iOS, VoiceOver speaks the node's accessibility label only if the hosted root `UIView` is itself an
+    accessibility element (`isAccessibilityElement = YES`).
+    For a custom `UIView` subclass that overrides both `accessibilityLabel` and `setAccessibilityLabel:` without
+    storing in `super`, an explicit value equal to its computed default cannot be told apart from that default, and
+    a decorated getter's reading is what gets restored (public UIKit limitation).
 - **Low-level `v-node` constructor:** For checked-frontend `.aln` files (`AM_PROFILE_UI_V1`), `(v-node kind key props binds children style extra)` builds any of the 13 `AM_VIEW_*` kinds directly with packed `(make-prop id val)` and `(make-bind ev-kind handler-id)` vectors (see [`examples/touch/widget_gallery.aln`](../examples/touch/widget_gallery.aln) for a complete, runnable template).
+  The [wire protocol reference](touch-internals.md#31-ambp-v1-alientouch-binary-patch-format-core---host), section 3.1,
+  lists the numeric property IDs.
+- **Positional `make-style`:** Checked-frontend files pass 17 arguments in this order: `w`, `h`, `min-w`, `max-w`,
+  `min-h`, `max-h`, `pad-top`, `pad-right`, `pad-bottom`, `pad-left`, `gap`, `flex-grow`, `flex-shrink`,
+  `flex-basis`, `align-items`, `justify-content`, `align-self`. Lengths are Q4 (`16` = 1 pt). `-1` means auto for
+  `w`, `h` and `flex-basis`, and `255` means auto for `align-self`.
 
 ### Native Platform Chrome Delegation (`chrome:*` Roles)
 

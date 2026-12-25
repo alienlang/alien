@@ -23,7 +23,7 @@ static BOOL recordSlot(AMUIKitViewController *vc, AmAnimHandle h, int64_t op) {
   _animLastTs = 0.0;
 }
 - (void)onAnimDisplayLink:(CADisplayLink *)link {
-  /* Typed Alien-S: [1000, 33333] us, else 8333; a finite timestamp becomes _animLastTs. */
+  /* [1000, 33333] us, else 8333; a finite timestamp becomes _animLastTs. */
   uint32_t dtUs = (uint32_t)am_uikit_s_anim_dt_us(link.timestamp, &_animLastTs);
   AmAnimOut outs[AM_ANIM_MAX_SLOTS];
   uint32_t n = am_anim_tick(&_animEngine, dtUs, outs, AM_ANIM_MAX_SLOTS);
@@ -32,7 +32,7 @@ static BOOL recordSlot(AMUIKitViewController *vc, AmAnimHandle h, int64_t op) {
     [CATransaction setDisableActions:YES];
     for (uint32_t i = 0U; i < n; ++i) {
       AMUIKitNode *node = node_map_get(&_nodes, outs[i].node_id);
-      /* Typed Alien-S tick plan: retires settled slots (handle + hero bit), then 1 alpha / 2 corner radius in dv,
+      /* Tick plan: retires settled slots (handle + hero bit), then 1 alpha / 2 corner radius in dv,
        * 3 transform field written straight into node->_ps (xf = {scale, tx, ty, rot}), 4 hero progress in dv with
        * _animSt[1] = the pre-settle slot handle. A nil / view-less node gets a scratch xf. */
       uint32_t xz[4] = {0U, 0U, 0U, 0U}, *xf = node.view ? node->_ps + AM_PROP_SCALE_Q8 : xz;
@@ -55,7 +55,7 @@ static BOOL recordSlot(AMUIKitViewController *vc, AmAnimHandle h, int64_t op) {
          * so am_anim_hero_eval evaluates the final clamped geometry at progress dv. */
         if (!am_anim_hero_get_rect(&_animEngine, slotHandle, &hr))
           hr = am_anim_hero_eval(&_animHeroFrom[si], &_animHeroTo[si], dv);
-        double g[6]; /* Typed Alien-S: {bounds w, h, center x, y, radius, alpha}, MAX(0, .) clamped */
+        double g[6]; /* {bounds w, h, center x, y, radius, alpha}, MAX(0, .) clamped */
         (void)am_uikit_s_hero_geom((const float *)(const void *)&hr, g);
         v.bounds = CGRectMake(0.0, 0.0, g[0], g[1]);
         v.center = CGPointMake(g[2], g[3]);
@@ -100,7 +100,7 @@ static BOOL recordSlot(AMUIKitViewController *vc, AmAnimHandle h, int64_t op) {
 }
 - (void)cancelPhysicsAnimation:(AmAnimHandle)handle {
   assertMain(@"Alien physics animation");
-  if (am_anim_cancel(&_animEngine, handle)) /* Typed Alien-S: slot < 64 -> {0xFFFF, 0}, hero bit cleared */
+  if (am_anim_cancel(&_animEngine, handle)) /* slot < 64 -> {0xFFFF, 0}, hero bit cleared */
     (void)recordSlot(self, handle, 3);
   if (am_anim_active_count(&_animEngine) == 0U)
     [self stopAnimDisplayLink];

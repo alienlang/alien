@@ -357,18 +357,31 @@
       ((and (= n 6) (= w0 114776330036595)) (return 7))
       (t (return 0)))))
 
-;; Bit 0: VoiceOver stop. Bit 1: protect this subtree from grouping by an ancestor. Semantic 1 is a passive
-;; icon label, 2 an independent name, 3 a role without a name. Binding bit 2 requires a UIKit tap route.
-(def am_uikit_s_element ((kind i64) (mask i64) (children i64) (has_interactive_child i64)
+;; Bit 0: VoiceOver stop. The rest is this subtree's weight in its parent: bit 1 forbids grouping by an ancestor,
+;; bit 33 marks passive stops (text, icon label) that only a tappable ancestor may group. `nested` sums the child
+;; weights, so a named container without either kind of descendant is itself the stop (a row of rating stars).
+;; Semantic 1 is a passive icon label, 2 an independent name, 3 a role without a name. Binding bit 2 requires a
+;; UIKit tap route.
+(def am_uikit_s_element ((kind i64) (mask i64) (children i64) (nested i64)
                         (semantic i64) (bindings i64)) -> i64
   (if (!= (bit-and mask 4) 0) (return 0))
-  (if (or (!= has_interactive_child 0) (= kind 8) (= kind 9) (= kind 12)) (return 2))
+  (if (or (!= (bit-and nested 4294967295) 0) (= kind 8) (= kind 9) (= kind 12)) (return 2))
   (if (or (= kind 5) (= kind 6) (= kind 10)) (return 3))
   (if (!= (bit-and bindings 4) 0)
     (return (if (or (= children 0) (= semantic 1) (= semantic 2)) 3 2)))
-  (let ((active i64 (if (or (!= bindings 0) (>= semantic 2) (!= (bit-and mask 3) 0)) 2 0)))
-    (if (and (= children 0) (or (= kind 4) (!= semantic 0))) (return (+ active 1)))
-    (return active)))
+  (let ((active i64 (if (or (!= bindings 0) (>= semantic 2) (!= (bit-and mask 3) 0)) 2 0))
+        (stop i64 (if (= children 0)
+                    (if (or (= kind 4) (!= semantic 0)) 1 0)
+                    (if (and (= semantic 2) (= nested 0)) 1 0))))
+    (if (and (= active 0) (or (!= stop 0) (!= nested 0))) (set! active 8589934592))
+    (return (+ active stop))))
+
+;; Label handoff to a NATIVE view's hosted UIView: bit 1 applies the node label, bit 0 marks a change of owner. 3 saves
+;; the view's own label first, 2 replaces an earlier node label, 1 restores the saved label, 0 leaves the view alone.
+(def am_uikit_s_host_label ((hosted i64) (labelled i64) (renamed i64)) -> i64
+  (if (= hosted 0) (return 0))
+  (if (!= labelled 0) (return (if (= renamed 0) 3 2)))
+  (return (if (= renamed 0) 0 1)))
 
 ;; UIAccessibilityTraits header/selected merge (trait bits passed by the caller: UIKit exports them as variables).
 ;; mode 0 ORs mask bit 0 -> hdr, bit 1 -> sel; mode 1 sets or clears each in that order. Returns the new traits.

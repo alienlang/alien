@@ -84,12 +84,12 @@
         "am_ios_s_validate_misc" "am_ios_s_ammq_op" "am_ios_s_utf8_ok" "am_ios_s_valid_uri"
         "am_ios_s_dl_op" "am_ios_s_amev_write" "am_ios_s_event_op" "am_ios_s_present" "am_ios_s_modal_tag"))
 
-;; Return the 62 expected `am_uikit_s_*` leaf names of `ext/touch/ios/am_uikit_leaf_s.aln` (AMUIKitHost.m kernels).
+;; Return the 63 expected `am_uikit_s_*` leaf names of `ext/touch/ios/am_uikit_leaf_s.aln` (AMUIKitHost.m kernels).
 (def- expected-uikit-names () -> (list str)
   (list "am_uikit_s_q4"
         "am_uikit_s_weight_idx" "am_uikit_s_rgba_dark" "am_uikit_s_img_magic_ok" "am_uikit_s_utf8_clamp"
         "am_uikit_s_anim_dt_us" "am_uikit_s_anim_plan" "am_uikit_s_kb_inset" "am_uikit_s_scroll_offset"
-        "am_uikit_s_dismiss" "am_uikit_s_nav_plan" "am_uikit_s_element"
+        "am_uikit_s_dismiss" "am_uikit_s_nav_plan" "am_uikit_s_element" "am_uikit_s_host_label"
         "am_uikit_s_chrome_bits" "am_uikit_s_amef_next" "am_uikit_s_measure_pack"
         "am_uikit_s_photo_key" "am_uikit_s_ui_enum" "am_uikit_s_text_rev" "am_uikit_s_a11y_role"
         "am_uikit_s_a11y_traits" "am_uikit_s_deep_link" "am_uikit_s_pres_layout" "am_uikit_s_chrome_frame_v2"
@@ -1609,24 +1609,35 @@
     "    }\n"
     "    CHK(am_uikit_s_amef_next(b, cut, ec) == -1, 355);\n"
     "  }\n"
+    "  const int64_t quiet = INT64_C(1) << 33; /* passive stop weight, one bit up in the plan */\n"
+    "  for (int i = 0; i < 8; ++i) {\n"
+    "    int hosted = i >> 2, name = i >> 1 & 1, was = i & 1;\n"
+    "    CHK(am_uikit_s_host_label(hosted, name, was) == (hosted ? 2*name + (name != was) : 0), 381);\n"
+    "  }\n"
     "  for (int k = 0; k <= 12; ++k) for (int mask = 0; mask < 8; ++mask) {\n"
     "    for (int label = 0; label <= 3; ++label) for (int bind = 0; bind <= 8; bind += 4) {\n"
     "      int host = k == 8 || k == 9 || k == 12, control = k == 5 || k == 6 || k == 10;\n"
     "      int protect = host || control || bind || label >= 2 || (mask & 3);\n"
     "      int leaf = !host && (control || bind == 4 || k == 4 || label);\n"
-    "      CHK(am_uikit_s_element(k, mask, 0, 0, label, bind) == (mask < 4 ? 2*protect + leaf : 0), 356);\n"
+    "      int64_t own = protect ? 2 : leaf ? quiet : 0;\n"
+    "      CHK(am_uikit_s_element(k, mask, 0, 0, label, bind) == (mask < 4 ? own + leaf : 0), 356);\n"
     "      CHK(am_uikit_s_element(k, mask, 2, 1, label, bind) == (mask < 4 ? 2 : 0), 357);\n"
+    "      CHK(am_uikit_s_element(k, mask, 2, quiet / 2 + 1, label, bind) == (mask < 4 ? 2 : 0), 357);\n"
     "      int group = !host && (control || (bind == 4 && label && label != 3));\n"
-    "      for (int count=1; count<=3; ++count)\n"
-    "        CHK(am_uikit_s_element(k, mask, count, 0, label, bind) == (mask < 4 ? 2*protect + group : 0), 361);\n"
+    "      int alone = group || (!host && bind != 4 && label == 2);\n"
+    "      for (int count=1; count<=3; ++count) {\n"
+    "        CHK(am_uikit_s_element(k, mask, count, 0, label, bind) == (mask < 4 ? 2*protect + alone : 0), 361);\n"
+    "        CHK(am_uikit_s_element(k, mask, count, count * (quiet / 2), label, bind) ==\n"
+    "            (mask < 4 ? (protect ? 2 : quiet) + group : 0), 380);\n"
+    "      }\n"
     "    }\n"
     "  }\n"
     "  /* Chip text and the duplicate icon label can group; a nested button protects every ancestor. */\n"
-    "  int icon = am_uikit_s_element(7, 0, 0, 0, 1, 0), text = am_uikit_s_element(4, 0, 0, 0, 0, 0);\n"
+    "  int64_t icon = am_uikit_s_element(7, 0, 0, 0, 1, 0), text = am_uikit_s_element(4, 0, 0, 0, 0, 0);\n"
     "  CHK(am_uikit_s_element(0, 0, 1, icon >> 1, 2, 4) == 3, 362);\n"
     "  CHK(am_uikit_s_element(0, 0, 1, text >> 1, 2, 4) == 3, 362);\n"
-    "  int button = am_uikit_s_element(5, 0, 1, 0, 0, 0);\n"
-    "  int wrapper = am_uikit_s_element(1, 0, 1, button >> 1, 0, 0);\n"
+    "  int64_t button = am_uikit_s_element(5, 0, 1, 0, 0, 0);\n"
+    "  int64_t wrapper = am_uikit_s_element(1, 0, 1, button >> 1, 0, 0);\n"
     "  CHK(am_uikit_s_element(0, 0, 2, wrapper >> 1, 2, 4) == 2, 363);\n"
     "  return 0;\n}\n"))
 
@@ -1739,7 +1750,7 @@
     "  out_i(g_fma_diff);\n"
     "  out_s(\" knife-edge colors (|luma - 0.28| <= 1 ulp)\\n\");\n"
     "#endif\n"
-    "  out_s(\"[PASS] uikit_leaf_s parity (62 leaves, UIKit parity and effects)\\n\");\n"
+    "  out_s(\"[PASS] uikit_leaf_s parity (63 leaves, UIKit parity and effects)\\n\");\n"
     "  return 0;\n"
     "}\n"))
 
@@ -1902,13 +1913,13 @@
                 (list 0 "" "")
                 (sh/exec-cmd (append (list cxx "-std=c++20" "-x" "c++") (append base (list tu))) ""))))
     (cond
-      ((not (and (fx= (len rp) 25) (fx= (len up) 62)))
-       (progn (print-err (cat "[FAIL] expected 25 + 62 declarations, got " (str (len rp)) " + " (str (len up)))) -1))
+      ((not (and (fx= (len rp) 25) (fx= (len up) 63)))
+       (progn (print-err (cat "[FAIL] expected 25 + 63 declarations, got " (str (len rp)) " + " (str (len up)))) -1))
       ((not (fx= miss 0))
        (progn (print-err (cat "[FAIL] leaf header: " (str miss) " prototype mismatch(es) in am_ios_leaf_s.h")) -1))
       ((not (and (fx= (at r99 0) 0) (fx= (at r11 0) 0) (fx= (at rxx 0) 0)))
        (progn (print-err (cat "[FAIL] leaf header redeclaration:\n" (at r99 2) (at r11 2) (at rxx 2))) -1))
-      (t (progn (print (cat "[OK] test_ios_leaf_s --emit-header == am_ios_leaf_s.h (25 reconciler + 62 UIKit, "
+      (t (progn (print (cat "[OK] test_ios_leaf_s --emit-header == am_ios_leaf_s.h (25 reconciler + 63 UIKit, "
                             (if (null cxx) "C99/C11)" "C99/C11/C++20)")))
                 (if (null cxx) (progn (print "[SKIP] C++20 header: clang++ not found") 1) 0))))))
 
@@ -1918,7 +1929,25 @@
     (c-fn-body m "static void syncAccessibility(")
     (c-span (c-fn-body m "static int ui_bind(") "int64_t gb = am_uikit_s_bind(" "  if (gb == 1)")
     (c-span (c-fn-body m "static int ui_str(") "lb.text = x;" "\n    }")
-    (c-span (c-fn-body m "static int ui_i32(") "syncAccessibility(n);\n    if (n.kind == AM_VIEW_TEXT &&" "\n  }")))
+    (c-span (c-fn-body m "static int ui_i32(") "syncAccessibility(n);\n    if (n.kind == AM_VIEW_TEXT &&" "\n  }")
+    (hosted-source m)))
+
+;; nameHosted, then the label, mount, config and teardown statements that call it, as functions on one node.
+(def- hosted-source ((m str)) -> str
+  (let ((str-body (c-fn-body m "static int ui_str(")))
+    (cat (c-span m "static NSString *heldLabel(" "\n") "\n" (c-fn-body m "static void nameHosted(") "\n}\n"
+         "static void labelNode(AMUIKitNode *n, const char *x) {\n"
+         (c-span str-body "    n->_label = x.length" "\n  } else if (p == AM_PROP_A11Y_ROLE)")
+         "\n}\nstatic void mountHosted(AMUIKitNode *n, UIView *hv) {\n"
+         (c-span m "  if (!hv) return;\n  hv.frame" "\n}")
+         "\n}\nstatic void updateNode(AMUIKitNode *n) {\n"
+         (c-span str-body "    nameHosted(n, nil);" "\n  }\n  return AM_OK;")
+         "\n}\nstatic void unmountHosted(AMUIKitNode *n) {\n  UIView *hv = n.nativeHostedView;\n"
+         (c-span (c-fn-body m "static void destroyNativeHostedView(") "  nameHosted(n, nil);"
+                 "\n  [hv removeFromSuperview];")
+         "\n}\nstatic void disposeHosted(void) {\n"
+         (c-span (c-fn-body m "- (void)dealloc {") "  AMUIKitNode *n;" "  node_map_dispose(&_nodes);")
+         "}\n")))
 
 ;; Assemble the am_uikit_s_* parity driver for a prelude (hosted or freestanding).
 (def- uikit-drv-src ((prelude str) (accessibility str)) -> str
@@ -2030,8 +2059,22 @@
         (vec "haptic selection suffix" "353" "(= (at b (+ p 8)) 110)" "(= (at b (+ p 8)) 120)")
         (vec "haptic medium length only" "353" "(and (= n 6) (= word 120351046788461))" "(= n 6)")
         (vec "VoiceOver hidden" "356" "(!= (bit-and mask 4) 0) (return 0)" "(!= (bit-and mask 2) 0) (return 0)")
-        (vec "VoiceOver child button" "357" "(!= has_interactive_child 0)" "(> has_interactive_child 1)")
-        (vec "VoiceOver passive child" "361" "(!= has_interactive_child 0)" "(!= children 0)")
+        (vec "VoiceOver child button" "357" "(!= (bit-and nested 4294967295) 0)" "(> (bit-and nested 4294967295) 1)")
+        (vec "VoiceOver passive child" "361" "(!= (bit-and nested 4294967295) 0)" "(!= children 0)")
+        (vec "VoiceOver passive child as control" "380" "(!= (bit-and nested 4294967295) 0)" "(!= nested 0)")
+        (vec "VoiceOver labelled images skipped" "361" "(and (= semantic 2) (= nested 0)) 1 0" "(= 1 0) 1 0")
+        (vec "VoiceOver label swallows text" "380" "(and (= semantic 2) (= nested 0))" "(= semantic 2)")
+        (vec "VoiceOver nameless role group" "361" "(and (= semantic 2) (= nested 0))"
+             "(and (>= semantic 2) (= nested 0))")
+        (vec "VoiceOver unnamed images exposed" "361" "(and (= semantic 2) (= nested 0))" "(= nested 0)")
+        (vec "VoiceOver passive stop weight" "380" "(set! active 8589934592)" "(set! active 0)")
+        (vec "VoiceOver passive stop as control" "380" "(set! active 8589934592)" "(set! active 2)")
+        (vec "VoiceOver nested text lost" "380" "(or (!= stop 0) (!= nested 0))" "(!= stop 0)")
+        (vec "hosted label without a view" "381" "(if (= hosted 0) (return 0))" "(if (= hosted 2) (return 0))")
+        (vec "hosted label saved twice" "381" "(if (= renamed 0) 3 2)" "3")
+        (vec "hosted label never saved" "381" "(if (= renamed 0) 3 2)" "2")
+        (vec "hosted label never restored" "381" "(if (= renamed 0) 0 1)" "0")
+        (vec "hosted label restored unowned" "381" "(if (= renamed 0) 0 1)" "1")
         (vec "VoiceOver unnamed group" "361" "(= children 0) (= semantic 1)" "(>= children 0) (= semantic 1)")
         (vec "VoiceOver role as name" "361" "(= semantic 2)) 3 2" "(>= semantic 2)) 3 2")))
 
@@ -2341,6 +2384,36 @@
                      (list "am_ios_host_send_text_change(" "if (rc == AM_OK)" "[self dispatchCommittedEffects];"
                            "if (N(self, n.nodeId) != n) return;") 0))))
 
+;; The hosted view takes the node label only after it is mounted, returns its own label before the update and destroy
+;; blocks run, and a throwing update still tears the view down. A host that goes away returns every label before its
+;; node map, on the main thread and through a block that holds the view, the read flag and two strings, never the
+;; host or a node. The label held now is read the way the applied one was: UIView's getter alone, or the view's.
+(def- hosted-label-wired ((m str)) -> bool
+  (and (s/contains m (cat "static NSString *storedLabel(UIView *v) {\n  SEL get = @selector(accessibilityLabel);\n"
+                          "  return ((id (*)(id, SEL))[UIView instanceMethodForSelector:get])(v, get);\n}\n"))
+       (s/contains m "stored = hv ? storedLabel(hv) : nil,")
+       (s/contains m (cat "static NSString *heldLabel(UIView *hv, BOOL base) { "
+                          "return base ? storedLabel(hv) : hv.accessibilityLabel; }\n"))
+       (s/contains m (cat "    BOOL base = n->_hostBase;\n"
+                          "    NSString *applied = n->_appliedLabel, *own = n->_hostLabel;\n"
+                          "    if (applied) onMain(^{\n      if ([applied isEqual:heldLabel(hv, base)]) "
+                          "hv.accessibilityLabel = own;\n    });\n  }\n  node_map_dispose(&_nodes);\n}\n@end"))
+       (host-order (c-fn-body m "static void nameHosted(")
+                   (list "[n->_appliedLabel isEqual:heldLabel(hv, n->_hostBase)]" "? [now copy] : nil;"
+                         "n->_hostBase = op & 2 && storedLabel(hv);" "? [heldLabel(hv, n->_hostBase) copy] : nil;") 0)
+       (host-order (c-fn-body m "static void mountNativeHostedViewIfReady(")
+                   (list "f.createBlock(" "if (!hv) return;" "[n.view addSubview:hv];" "n.nativeHostedView = hv;"
+                         "nameHosted(n, n->_label);") 0)
+       (host-order (c-fn-body m "static void destroyNativeHostedView(")
+                   (list "UIView *hv = n.nativeHostedView;" "if (!hv) return;" "nameHosted(n, nil);"
+                         "n.nativeHostedView = nil;" "n.nativeMounted = NO;" "f.destroyBlock(hv);"
+                         "[hv removeFromSuperview];") 0)
+       (host-order (c-fn-body m "static int ui_str(")
+                   (list "n->_label = x.length ? x : nil;" "syncAccessibility(n);" "nameHosted(n, n->_label);"
+                         "n.nativeConfig = x;" "if (!f.updateBlock) return AM_OK;" "nameHosted(n, nil);" "@try {"
+                         "f.updateBlock(n.nativeHostedView, x);" "nameHosted(n, n->_label);"
+                         "destroyNativeHostedView(vc, n);") 0)))
+
 ;; Verify both teardown paths, reset before pooling, and checkout/role/child transitions that restore accessibility.
 (def- reuse-wired ((m str)) -> bool
   (and (host-order (c-fn-body m "static void detachNode(")
@@ -2363,9 +2436,9 @@
                    (list "popPooled(" "UIAccessibilityTraitStaticText" "UIAccessibilityTraitImage"
                          "syncAccessibility(n);") 0)
        (host-order (c-fn-body m "static int ui_insert(")
-                   (list "b.parent = a;" "a->_activeChildren += b->_active;" "syncAccessibility(a);") 0)
+                   (list "b.parent = a;" "a->_nested += b->_weight;" "syncAccessibility(a);") 0)
        (host-order (c-fn-body m "static int ui_remove(")
-                   (list "a->_activeChildren -= b->_active;" "syncAccessibility(a);" "b.parent = nil;") 0)
+                   (list "a->_nested -= b->_weight;" "syncAccessibility(a);" "b.parent = nil;") 0)
        (host-order (c-fn-body m "static void syncAccessibility(")
                    (list "n = n.parent" "base = n->_intrinsic;" "if (role) base &= ~(UIAccessibilityTraitStaticText"
                          "UIAccessibilityTraitButton" "UIAccessibilityTraitLink" "UIAccessibilityTraitImage"
@@ -2373,8 +2446,9 @@
                          "PS_HAS(n, AM_PROP_ENABLED) && !PS_VAL(n, AM_PROP_ENABLED)" "UIAccessibilityTraitNotEnabled"
                          "am_uikit_s_a11y_traits(base" "((UILabel *)child.view).text" "n.isIcon && !n->_role ? 1 : 2"
                          "am_uikit_s_element(" "plan & 1;" "v.accessibilityLabel = (plan & 1) && name.length"
-                         "BOOL active = (plan & 2) != 0;" "if (active == n->_active) break;" "n->_active = active;"
-                         "if (active) ++parent->_activeChildren;" "else --parent->_activeChildren;") 0)
+                         "uint64_t weight = plan >> 1;" "if (weight == n->_weight) break;"
+                         "if (n.parent) n.parent->_nested += weight - n->_weight;" "n->_weight = weight;") 0)
+       (hosted-label-wired m)
        (host-order (c-fn-body m "static int ui_str(")
                    (list "n->_label = x.length ? x : nil;" "syncAccessibility(n);" "n->_role = 0;"
                          "n->_role = rt[row];" "syncAccessibility(n);") 0)
@@ -2556,7 +2630,7 @@
          (s0 (let ((a (amc-header-scan root))) (if (fx< a 0) -1 (sf-header-scan root))))
          (specs (ios-targets))
          (names (leaf-set (expected-uikit-names) (map)))
-         (s1 (if (or (fx< s0 0) (not (fx= (len names) 62))) -1 (leaf-targets alien src wd specs names t)))
+         (s1 (if (or (fx< s0 0) (not (fx= (len names) 63))) -1 (leaf-targets alien src wd specs names t)))
          (d2 (if (fx< s1 0) -1 (audit-targets wd "am_uikit_leaf_s_" specs 0)))
          (cc (or (find-tool "clang") (find-tool "gcc")))
          (s2 (cond ((fx< d2 0) -1)
@@ -2606,7 +2680,7 @@
             ((fx= (fx+ s1 (fx+ s1b (fx+ s2 (fx+ s3 s4)))) 0)
              (progn (print (cat "[PASS] test_ios_leaf_s (7 ELF64+Mach-O64 targets, 0 UND, 25 hidden, 0 x18/x28,"
                                 " 0 JUMP_SLOT, ASan/UBSan + Valgrind + OOM + mock parity + AArch64 C11;"
-                                " am_uikit_leaf_s 7 targets, 62 hidden, AMC + SF header scans,"
+                                " am_uikit_leaf_s 7 targets, 63 hidden, AMC + SF header scans,"
                                 " header + hosted + qemu parity)"))
                     (print "TOUCH_IOS_LEAF_S_OK") 0))
             (t (progn (print "[PASS-WITH-SKIPS] test_ios_leaf_s (14 target builds verified; see [SKIP] lines above)")
