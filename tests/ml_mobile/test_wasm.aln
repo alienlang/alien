@@ -15,6 +15,7 @@
 (import mlm_xxh64 :as xh)
 (import wasm_protocol_test :as wpt)
 (import w7_wasm_audit :as wwa)
+(import wasm_bin :as wb)
 
 ;; Suite inputs table audited by tools/scripts/check-test-hygiene.aln.
 (def- suite-inputs () -> (list (pair str (list str)))
@@ -175,14 +176,6 @@
                                                     (append uext (list "-c" src "-o" o))))) "")))
       (if (fx= (at c 0) 0) (compile-units cl (cdr us) opt extra relaxed dir tag (cons o acc)) (cons nil c)))))
 
-;; Count occurrences of the `memory.grow` opcode instruction line (`\tmemory.grow`) in llvm-objdump output.
-(def- count-mem-grow ((ls (list str)) (acc i64)) -> i64
-  (if (null ls)
-    acc
-    (let ((ln (car ls)))
-      (count-mem-grow (cdr ls)
-                      (fx+ acc (if (and (s/contains ln "\tmemory.grow") (not (s/starts-with (s/trim ln) "#"))) 1 0))))))
-
 ;; Verify shipping browser modules have strictly 0 imports and WASI declares only fd_filestat_get + fd_pread.
 (def- check-wasm-imports ((ws str) (wr str) (ww str)) -> i64 (!io !fs-ro)
   (let* ((is (wwa/wasm-imports-of (read-file ws)))
@@ -195,32 +188,71 @@
           0)
       (progn (print-err "[FAIL] wasm import audit failed on shipping modules") 1))))
 
-;; Verify each shipping wasm module contains EXACTLY ONE memory.grow instruction (Sections 7.5 & 7.9), through
-;; llvm-objdump when it supports wasm32 and otherwise the built-in decoder of mlm_test_common.
-(def- check-single-mem-grow ((od (? str)) (ws str) (wr str) (ww str)) -> i64 (!io !fs-ro !exec)
-  (let* ((d1 (if (null od) nil (sh/exec-cmd (list od "-d" ws) "")))
-         (use-dec (or (null od)
-                      (and (not (fx= (at d1 0) 0))
-                           (or (s/contains (at d1 2) "unable to get target")
-                               (s/contains (at d1 2) "cannot find target")
-                               (s/contains (at d1 2) "format not recognized"))))))
-    (if use-dec
-      (let ((c1 (tc/wasm-mem-grow-count (read-file ws))) (c2 (tc/wasm-mem-grow-count (read-file wr))) (c3
-          (tc/wasm-mem-grow-count (read-file ww))))
-        (if (and (fx= c1 1) (fx= c2 1) (fx= c3 1))
-          (progn (print "[PASS] wasm single memory.grow audit (built-in decoder): SIMD128=1, Relaxed-SIMD=1, WASI=1") 0)
-          (progn (print-err (cat "[FAIL] wasm single memory.grow audit (built-in decoder): simd=" (cat (str c1) (cat
-              " relaxed=" (cat (str c2) (cat " wasi=" (str c3)))))))
-                 1)))
-      (let* ((d2 (sh/exec-cmd (list od "-d" wr) ""))
-             (d3 (sh/exec-cmd (list od "-d" ww) ""))
-             (c1 (if (fx= (at d1 0) 0) (count-mem-grow (s/split-lines (at d1 1)) 0) -1))
-             (c2 (if (fx= (at d2 0) 0) (count-mem-grow (s/split-lines (at d2 1)) 0) -1))
-             (c3 (if (fx= (at d3 0) 0) (count-mem-grow (s/split-lines (at d3 1)) 0) -1)))
-        (if (and (fx= c1 1) (fx= c2 1) (fx= c3 1))
-          (progn (print "[PASS] wasm single memory.grow audit: SIMD128=1, Relaxed-SIMD=1, WASI=1") 0)
-          (progn (print-err (cat "[FAIL] wasm single memory.grow audit: simd=" (cat (str c1)
-                                 (cat " relaxed=" (cat (str c2) (cat " wasi=" (str c3))))))) 1))))))
+;; Encode non-negative i64 as unsigned LEB128 bytes for synthetic Wasm canaries.
+(def- wr-u32 ((v i64)) -> str
+  (let ((b (fxand v 127)) (rest (fxshr v 7)))
+    (if (fx= rest 0) (bytes-byte b) (cat (bytes-byte (fxor b 128)) (wr-u32 rest)))))
+
+;; Build a well-formed Function section with n+1 entries while keeping the Code section at n, exercising the
+;; Function/Code agreement check after the Function section payload itself parses cleanly.
+(def- corrupt-function-count ((b str) (p i64)) -> i64 !io
+  (if (fx>= p (len b))
+    (progn (print-err "[FAIL] wasm count canary: no Function section") 1)
+    (bind ((size i64) (q i64)) (wb/rd-u32 b (fx+ p 1) (len b))
+      (cond
+        ((or (fx< q 0) (fx> size (fx- (len b) q)))
+         (progn (print-err "[FAIL] wasm count canary: malformed section header") 1))
+        ((not (fx= (byte b p) 3)) (corrupt-function-count b (fx+ q size)))
+        (t (bind ((n i64) (j i64)) (wb/rd-u32 b q (fx+ q size))
+             (if (or (fx< j 0) (fx<= n 0))
+               (progn (print-err "[FAIL] wasm count canary: malformed Function vector") 1)
+               (let* ((end (fx+ q size))
+                      (payload (bytes-concat (list (wr-u32 (fx+ n 1)) (sub b j end) (bytes-byte 0))))
+                      (mut (bytes-concat (list (sub b 0 p) (bytes-byte 3) (wr-u32 (len payload)) payload
+                                               (sub b end (len b))))))
+                 (if (fx< (tc/wasm-mem-grow-count mut) 0)
+                   (progn (print (cat "[PASS] wasm decoder rejected well-formed Function count " (str n) " -> "
+                                      (str (fx+ n 1)) " with unchanged Code")) 0)
+                   (progn (print-err "[FAIL] wasm decoder accepted a Function/Code count mismatch") 1))))))))))
+
+;; True when every hex-encoded invalid Wasm module is rejected by tc/wasm-opcode-counts.
+(def- all-bad-wasm-p ((hxs (list str))) -> bool
+  (or (null hxs) (and (null (tc/wasm-opcode-counts (s/hex-to-bytes (car hxs)))) (all-bad-wasm-p (cdr hxs)))))
+
+;; Pin structural Wasm 2.0 decoder checks (header, section order, duplicate Function, missing Code, else
+;; without if, trailing Code bytes, Function/Code mismatch, custom section name, and SIMD opcode classes).
+(def- check-decoder-canaries () -> i64 !io
+  (let* ((hdr "0061736d01000000010401600000")
+         (bad (list "0061736e01000000"
+                    (cat hdr "030201000a060104000b000b")
+                    (cat hdr "030201000a080106000240050b0b")
+                    (cat hdr "030201000a050102000b00")
+                    (cat hdr "03020100030201000a040102000b")
+                    (cat hdr "030201000d030100000a040102000b")
+                    (cat hdr "03030100000a040102000b")
+                    (cat hdr "03030200000a040102000b")
+                    (cat hdr "03020100")
+                    (cat hdr "000202ff")))
+         (bad-ok (all-bad-wasm-p bad))
+         (c-rel (tc/wasm-opcode-counts (s/hex-to-bytes (cat hdr "030201000a07010500fd80020b"))))
+         (c-ext (tc/wasm-opcode-counts (s/hex-to-bytes (cat hdr "030201000a07010500fd9c010b"))))
+         (cls-ok (and (not (null c-rel)) (equal c-rel (vec 0 1 1 0 0))
+                      (not (null c-ext)) (equal c-ext (vec 0 1 0 1 0)))))
+    (if (and bad-ok cls-ok)
+      (progn (print "[PASS] wasm decoder structural & SIMD classification canaries (10 neg + 2 class)") 0)
+      (progn (print-err "[FAIL] wasm decoder structural or SIMD classification canary failed") 1))))
+
+;; Sections 7.5 and 7.9: decode the shipping modules directly. A malformed body returns -1, never a pass.
+(def- check-single-mem-grow ((ws str) (wr str) (ww str)) -> i64 (!io !fs-ro)
+  (let* ((relaxed (read-file wr))
+         (c1 (tc/wasm-mem-grow-count (read-file ws)))
+         (c2 (tc/wasm-mem-grow-count relaxed))
+         (c3 (tc/wasm-mem-grow-count (read-file ww))))
+    (if (and (fx= c1 1) (fx= c2 1) (fx= c3 1))
+      (progn (print "[PASS] wasm single memory.grow audit: SIMD128=1, Relaxed-SIMD=1, WASI=1")
+             (fx+ (corrupt-function-count relaxed 8) (check-decoder-canaries)))
+      (progn (print-err (cat "[FAIL] wasm single memory.grow audit: simd=" (str c1)
+                             " relaxed=" (str c2) " wasi=" (str c3))) 1))))
 
 ;; Native C units compiled fresh in scratch dir for the isolated scalar oracle (no dependency on
 ;; build/ml_mobile/libampk.a).
@@ -390,11 +422,9 @@
          (dir0 (if (null rest) "/tmp/ampk-wasm" (car rest)))
          (dir (if (s/starts-with dir0 "/") dir0 (sh/path-join (sh/cwd) dir0)))
          (_mk (sh/mkdir-p dir))
-         (f-art (fx+ (check-artifacts) (wwa/self-test-wasm-imports)))
+         (f-art (fx+ (check-artifacts) (wwa/self-test-wasm-audit)))
          (cl (tc/find-wasm-clang dir))
-         (ld (tc/find-wasm-ld))
-         (od (let ((env (sh/getenv "LLVM_OBJDUMP")))
-               (cond ((and (stringp env) (sh/exec-p env)) env) (t (sh/which "llvm-objdump"))))))
+         (ld (tc/find-wasm-ld)))
     (if (or (null cl) (null ld))
       (let* ((s0 (tc/skip "wasm import audit: wasm32 clang or wasm-ld not found"))
              (s1 (tc/skip "wasm single memory.grow audit: wasm32 clang or wasm-ld not found"))
@@ -438,7 +468,7 @@
                    lr)))
         (if (not (fx= (at lw 0) 0))
           (progn (print-err (cat "[FAIL] wasm build/link: " (at lw 2))) 1)
-          (let* ((f-mg (fx+ (check-wasm-imports ws wr ww) (check-single-mem-grow od ws wr ww)))
+          (let* ((f-mg (fx+ (check-wasm-imports ws wr ww) (check-single-mem-grow ws wr ww)))
                  (l-res (build-llama-fixture dir))
                  (vp (cat dir "/wasm_vision.ampk"))
                  (ep (cat dir "/wasm_extras.ampk"))

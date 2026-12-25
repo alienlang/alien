@@ -179,8 +179,9 @@
            (xexp (if x nil
                    (list "-exported_symbol" "_ampk_exec_logit_rules"
                          "-U" "_bzero" "-U" "_memcpy" "-U" "_ampk_expdiff_row_f32")))
+           ;; Use macOS 14 chained fixups even on older LLD; lazy stubs otherwise need libSystem's dyld_stub_binder.
            (cmd (append (list ld "-arch" arch "-platform_version" "macos" "14.0" "14.0" "-dylib" "-dead_strip"
-                              "-exported_symbol" "_ampk_tokenize" "-exported_symbol" "_ampk_token_bytes"
+                              "-fixup_chains" "-exported_symbol" "_ampk_tokenize" "-exported_symbol" "_ampk_token_bytes"
                               "-exported_symbol" "_ampk_whisper_grammar_state")
                         xexp (list "-o" out wh tok vobj) mobj)))
       (checked (append cmd objs))

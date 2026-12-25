@@ -11,7 +11,6 @@
 (extern-c c-open-path "ampk_open_path" ((path c-str) (opts c-ptr) (out-m c-ptr) (err c-ptr)) -> i32)
 (extern-c c-open-fd "ampk_open_fd" ((fd i32) (opts c-ptr) (out-m c-ptr) (err c-ptr)) -> i32)
 (extern-c c-pread "pread" ((fd i32) (buf c-ptr) (n u64) (off i64)) -> i64)
-(extern-c c-lseek "lseek" ((fd i32) (off i64) (whence i32)) -> i64)
 (extern-c c-prefill "ampk_prefill" ((m c-ptr) (toks c-ptr) (n i32) (err c-ptr)) -> i32)
 (extern-c c-append "ampk_append" ((m c-ptr) (tok i32) (err c-ptr)) -> i32)
 (extern-c c-sample "ampk_sample" ((m c-ptr) (sp c-ptr) (out-t c-ptr) (err c-ptr)) -> i32)
@@ -222,8 +221,8 @@
   (let ((fd (fc/fd-open path (fc/o-rdonly-nonblock))))
     (if (fx< fd 0)
       -2
-      (let* ((sz (c-lseek fd 0 2))
-             (nr (if (fx>= sz 4) (c-pread fd hdr4 4 0) -1))
+      (let* ((sz (fc/fd-size fd))
+             (nr (if (and (fx>= sz 4) (fx<= sz 268435456)) (c-pread fd hdr4 4 0) -1))
              (ok-reg (and (fx= nr 4) (fx= (ffi-read-u32 hdr4 0) 1263553857)))
              (rc (if ok-reg
                    (progn

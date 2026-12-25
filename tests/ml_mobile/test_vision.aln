@@ -1269,7 +1269,7 @@
 
 ;; Check full, text and vision Wasm profiles and weak/strong pruning. We group leaves with their feature objects;
 ;; size_report.aln appends the FP/SIMD leaves last, so these builds need not have identical hashes.
-(def- build-wasm ((cl str) (wld str) (dir str)) -> (pair (list str) i64) (!io !fs-ro !exec)
+(def- build-wasm ((cl str) (wld str) (dir str)) -> (pair (list str) i64) (!io !fs !fs-ro !exec)
   (let* ((os (wasm-obj-sets cl dir))
          (e10r (if (null os)
                  (cons (vec 1 "" "compile") nil)
@@ -1303,31 +1303,52 @@
              (bo-f (swap-run bo run-f)) (bo-v (swap-run bo run-v))
              (z1s (wasm-link wld (append bo-f (append ao (append so vo))) t t nil (cat dir "/ampk_full_strong.wasm")))
              (zvs (wasm-link wld (append bo-v (append ao vo)) nil t nil (cat dir "/ampk_vision_strong.wasm")))
-             (zta (wasm-link wld (append bo (lazy-objs (append ao (append so vo)))) nil nil nil (cat dir
-                 "/ampk_text_lazy.wasm")))
-             (zfl (wasm-link wld (append bo-f (append ao (append so (lazy-objs vo)))) t t nil (cat dir
-                 "/ampk_full_lazy.wasm")))
-             (zvl (wasm-link wld (append bo-v (append ao (append vo (lazy-objs so)))) nil t nil (cat dir
-                 "/ampk_vision_lazy.wasm")))
-             (prune-ok (and (fx> zt 0) (fx= zta zt) (fx= zfl z1s) (fx= zvl zvs) (fx> zv zt) (fx< zv z1))))
-        (if prune-ok
-          (print (bytes-concat (list
-              "[PASS] vision weak/strong pruning: the text module links 0 bytes of full attention, speech and vision ("
-                                  (str zt)
-                                      " B with them offered lazily), the standalone vision module 0 bytes of speech ("
-                                      (str zvs)
-                                  " B with speech offered lazily) and the full ampk_run.o pulls vision (" (str z1s)
-                                      " B)")))
-          (print-err (bytes-concat (list "[FAIL] vision weak/strong pruning: text " (str zt) " B, text+lazy " (str zta)
-              " B, vision " (str zvs)
-                                  " B, vision+lazy speech " (str zvl) " B, full " (str z1s) " B, full lazy " (str zfl)
-                                      " B"))))
+             (group (tc/wasm-ld-has-flag-p wld "--start-lib"))
+             (ar (if group nil (tc/find-llvm-bin "LLVM_AR" "llvm-ar")))
+             (lazy-skip (and (not group) (null ar)))
+             (zta (if lazy-skip 0
+                    (link-lazy wld group ar bo (append ao so vo) nil nil (cat dir "/ampk_text_lazy.wasm"))))
+             (zfl (if lazy-skip 0
+                    (link-lazy wld group ar (append bo-f ao so) vo t t (cat dir "/ampk_full_lazy.wasm"))))
+             (zvl (if lazy-skip 0
+                    (link-lazy wld group ar (append bo-v ao vo) so nil t (cat dir "/ampk_vision_lazy.wasm"))))
+             (prune-ok (and (fx> zt 0) (fx> z1s 0) (fx> zvs 0) (fx= zta zt) (fx= zfl z1s) (fx= zvl zvs)
+                            (fx> zv zt) (fx< zv z1)))
+             (prune-rc
+               (cond
+                 (lazy-skip (tc/skip "vision weak/strong pruning: llvm-ar not found"))
+                 (prune-ok
+                  (progn
+                    (print (bytes-concat (list
+                        "[PASS] vision weak/strong pruning: text links 0 B of full attention, speech and vision ("
+                        (str zt) " B lazy), standalone vision links 0 B of speech ("
+                        (str zvs) " B lazy), full ampk_run.o pulls vision (" (str z1s) " B)")))
+                    0))
+                 (t
+                  (progn
+                    (print-err (bytes-concat (list "[FAIL] vision weak/strong pruning: text " (str zt) " B, text+lazy "
+                        (str zta) " B, vision " (str zvs) " B, vision+lazy speech " (str zvl)
+                        " B, full " (str z1s) " B, full lazy " (str zfl) " B")))
+                    1)))))
         (cons (list p-s p-r p-w p-t p-v p-vr p-vw)
-              (fx+ (if (and (fx> z1 0) (fx> z2 0) (fx> z3 0) (fx> zt 0) (fx> zv 0) (fx> zvr 0) (fx> zvw 0)) 0 1) (if
-                  prune-ok 0 1)))))))
+              (fx+ (if (and (fx> z1 0) (fx> z2 0) (fx> z3 0) (fx> zt 0) (fx> zv 0) (fx> zvr 0) (fx> zvw 0)
+                            (fx> z1s 0) (fx> zvs 0))
+                     0 1)
+                   prune-rc))))))
 
-;; Objects offered lazily to wasm-ld (linked only when referenced).
-(def- lazy-objs ((os (list str))) -> (list str) (cons "--start-lib" (append os (list "--end-lib"))))
+;; On linkers without --start-lib, offer exactly the same lazy members through a fresh indexed Wasm archive.
+(def- link-lazy ((wld str) (group bool) (ar (? str)) (objs (list str)) (lazy (list str)) (speech bool) (vision bool)
+                 (out str)) -> i64 (!io !fs !fs-ro !exec)
+  (if group
+    (wasm-link wld (append objs (list "--start-lib") lazy (list "--end-lib")) speech vision nil out)
+    (let ((path (cat out ".a")))
+      (if (null ar)
+        -1
+        (let* ((_ (if (sh/file-p path) (sys-unlink path) nil))
+               (r (sh/exec-cmd (append (list ar "rcs" path) lazy) "")))
+          (if (fx= (at r 0) 0)
+            (wasm-link wld (append objs (list path)) speech vision nil out)
+            (progn (print-err (cat "[FAIL] vision lazy archive: " (at r 2))) -1)))))))
 
 ;; Element i of a list of string lists.
 (def- at-l ((xs (list (list str))) (i i64)) -> (list str) (if (fx<= i 0) (car xs) (at-l (cdr xs) (fx- i 1))))

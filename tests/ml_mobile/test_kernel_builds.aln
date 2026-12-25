@@ -134,15 +134,18 @@
   (sh/exec-cmd (cons cc (append flags (list "-S" src "-o" s-path))) ""))
 
 ;; Reassemble s-path (directives stripped) with the allowed feature flags: the result #(rc out err).
-(def- reassemble ((cl str) (flags (list str)) (s-path str) (dir str)) -> (vec any) (!io !fs !fs-ro !exec)
+(def- reassemble ((cc str) (flags (list str)) (s-path str) (dir str)) -> (vec any) (!io !fs !fs-ro !exec)
   (let ((clean (cat s-path ".clean.s")))
     (write-file clean (string-join (ka/strip-arch (s/split-lines (read-file s-path))) "\n"))
-    (sh/exec-cmd (cons cl (append flags (list "-c" "-x" "assembler" clean "-o" (cat dir "/reasm.o")))) "")))
+    (sh/exec-cmd (cons cc (append flags (list "-c" "-x" "assembler" clean "-o" (cat dir "/reasm.o")))) "")))
 
-;; The fixed audit baseline for a target: its triple, -mcpu=generic and -march=armv8-a plus the unit's
-;; features, independent of the compile flags, so a wrong compile flag cannot widen what the audit allows.
+;; Both assemblers enforce the dispatch features, independently of each unit's production compile flags.
+(def- audit-march ((feat str)) -> str
+  (if (equal feat "") "-march=armv8-a" (cat "-march=armv8-a+" feat)))
+
+;; Clang also needs the target triple and a generic CPU to avoid platform-specific defaults.
 (def- audit-flags ((tgt (pair str (list str))) (feat str)) -> (list str)
-  (list (car (cdr tgt)) "-mcpu=generic" (if (equal feat "") "-march=armv8-a" (cat "-march=armv8-a+" feat))))
+  (list (car (cdr tgt)) "-mcpu=generic" (audit-march feat)))
 
 ;; True when a raw compiler-output line is exactly the marker clang prints to open an inline assembly region (//APP
 ;; or ; InlineAsm Start per asm statement, a Start of file scope inline assembly comment for file-scope asm). The
@@ -203,39 +206,6 @@
       ((and (s/contains path "ampk_ops_text") (not (equal opt "-O0"))) (list "-Wframe-larger-than=3072"))
       (t nil))))
 
-;; Count dynamic stack realignment (and sp, ...) in all units, plus in ampk_tier_i8mm.s: any br/blr/bra* or
-;; call violating the 4-tier DAG wrappers(1)->single(2)->cores(3)->helpers(0)->0B leaves (with zero unmeasured
-;; external calls from cores/helpers; local labels are .* on ELF and .*/L* on Apple Mach-O where C syms use _).
-(def- count-asm-stack-bad ((lines (list str)) (chk-i8 bool) (is-apple bool) (lvl i64)) -> i64
-  (if (null lines)
-    0
-    (let* ((f (s/split-ws (s/trim (ka/strip-asm-comment (car lines) nil 0 (len (car lines)) nil))))
-           (w0 (if (pairp f) (car f) "")) (m (string-downcase w0))
-           (is-lbl (and (s/ends-with w0 ":") (not (or (s/starts-with w0 ".") (and is-apple (s/starts-with w0 "L"))))))
-           (n0 (if is-lbl (sub w0 0 (fx- (len w0) 1)) "")) (nm (if (and is-apple (s/starts-with n0 "_")) (sub n0 1 (len
-               n0)) n0))
-           (nxt (cond ((not is-lbl) lvl)
-                      ((ka/has-word (list "ampk_dot_q8_0_l2_rg_a8_32_i8mm" "ampk_dot_q8_0_l2_a8_32_i8mm"
-                          "ampk_dot_q4_0_l2_a8_32_i8mm" "ampk_dot_q4_k_4r_a8_256_i8mm" "ampk_dot_q6_k_4r_a8_256_i8mm")
-                          nm) 1)
-                      ((equal nm "i8mm_dot_q8_0_l2_single") 2)
-                      ((s/ends-with nm "_core") 3) (t 0)))
-           (t0 (if (and (pairp f) (pairp (cdr f))) (car (cdr f)) "")) (tgt (if (and is-apple (s/starts-with t0 "_"))
-               (sub t0 1 (len t0)) t0))
-           (call-p (and chk-i8 (not is-lbl) (or (equal m "bl") (equal m "b")) (not (or (s/starts-with t0 ".") (and
-               is-apple (s/starts-with t0 "L"))))))
-           (bad (and (not is-lbl)
-                     (or (and (equal m "and") (s/starts-with (string-downcase t0) "sp,"))
-                         (and chk-i8 (or (equal m "blr") (equal m "br") (s/starts-with m "bra")))
-                         (and call-p (fx= lvl 1) (s/ends-with tgt "_i8mm"))
-                         (and call-p (fx= lvl 2) (or (s/ends-with tgt "_i8mm") (s/contains tgt "_single")))
-                         (and call-p (fx= lvl 3) (not (or (ka/has-word (list "i8mm_q8_rg_pack_a" "i8mm_pack_a8_256_8t"
-                             "i8mm_q4k_term" "i8mm_qk_eo_store" "__stack_chk_fail" "__chkstk_darwin") tgt)
-                             (s/starts-with tgt "OUTLINED_FUNCTION_"))))
-                         (and call-p (fx= lvl 0) (not (or (ka/has-word (list "ampk_load_u32" "__stack_chk_fail") tgt)
-                             (s/starts-with tgt "OUTLINED_FUNCTION_"))))))))
-      (fx+ (if bad 1 0) (count-asm-stack-bad (cdr lines) chk-i8 is-apple nxt)))))
-
 ;; Parse decimal non-negative integer from s, returning -1 on empty or non-digit input.
 (def- parse-su-int ((s str) (i i64) (acc i64)) -> i64
   (cond ((fx= (len s) 0) -1) ((fx>= i (len s)) acc)
@@ -294,8 +264,8 @@
              (lines (s/split-lines (read-file s-path)))
              (banned (ka/count-insns lines (ka/a64-banned)))
              (raw (ka/count-raw-in-text lines t))
-             (stk-bad (count-asm-stack-bad lines (and (s/contains (car u) "ampk_tier_i8mm") (not (equal opt "-O0")))
-                                           (s/contains (car (cdr tgt)) "apple") 0))
+             (check-i8 (and (s/contains (car u) "ampk_tier_i8mm") (not (equal opt "-O0"))))
+             (stk-bad (ka/count-asm-stack-bad lines check-i8 (s/contains (car (cdr tgt)) "apple") 0))
              (su-bad (if (and (s/contains (car u) "ampk_tier_") (not (s/contains (car u) "wasm")) (not (equal opt
                  "-O0")))
                        (check-su-file su-path (s/contains (car u) "i8mm") label)
@@ -340,9 +310,8 @@
 
 ;; A C source that needs DotProd and LSE when its flags allow them, for the reassembly canary.
 (def- canary-src () -> str
-  (cat "#include <stdint.h>\n"
-       "int32_t dotp(const int8_t *a, const int8_t *b, int n) {\n"
-       "    int32_t s = 0;\n    for (int i = 0; i < n; i++) s += a[i] * b[i];\n    return s;\n}\n"
+  (cat "#include <arm_neon.h>\n"
+       "int32x4_t dotp(int32x4_t s, int8x16_t a, int8x16_t b) { return vdotq_s32(s, a, b); }\n"
        "long bump(long *p) { return __atomic_fetch_add(p, 1, __ATOMIC_SEQ_CST); }\n"))
 
 ;; Positive canaries: DotProd and LSE code must fail baseline reassembly, I8MM smmla must fail DotProd-only
@@ -894,14 +863,14 @@
                                    (custom-section-canary cl dir))
                               (audit-all cl (a64-targets) opts dir))
                          (cross-decoded-scan cl opts dir)))
-             (gcc-fails (run-a64-gcc-audit cl opts dir)))
+             (gcc-fails (run-a64-gcc-audit opts dir)))
         (if (fx= (fails-of fails) 0)
           (print (cat "[PASS] AArch64 ISA audit: " (cat (str (len (units))) (cat " units x " (cat (str (len
               (a64-targets)))
                       (cat " targets x " (cat (str (len opts))
                           " levels: baseline ARMv8-A only, no fused multiply-add")))))))
           nil)
-        (fx+ fails gcc-fails)))))
+        (fx+ (ka/stack-call-canary) (fx+ fails gcc-fails))))))
 
 ;; An AArch64 GCC: $AARCH64_CC when it is a GCC, else aarch64-linux-gnu-gcc on PATH, else the host gcc when
 ;; gcc -dumpmachine reports aarch64; nil otherwise.
@@ -913,33 +882,53 @@
       ((and (not (null gc)) (s/starts-with (at (sh/exec-cmd (list gc "-dumpmachine") "") 1) "aarch64")) gc)
       (t nil))))
 
-;; Audit the units as an AArch64 GCC compiles them, reassembling with clang; or a SKIP line.
-(def- run-a64-gcc-audit ((cl str) (opts (list str)) (dir str)) -> i64 (!io !fs !fs-ro !exec)
+;; Ask the same GCC driver which GAS it invoked, not a possibly unrelated host assembler on PATH.
+(def- gas-diagnostic ((gcc str) (src str) (dir str) (feat str)) -> str !exec
+  (let* ((r (sh/exec-cmd (list gcc "-Wa,--version" "-c" src "-o" (cat dir "/gas-version.o")) ""))
+         (lines (s/split-lines (cat (at r 1) (at r 2)))))
+    (cat "positive " (audit-march feat) " failed with " (if (pairp lines) (car lines) "unknown assembler")
+         "; GNU as before 2.42 may reject narrow DotProd/I8MM flags. Use binutils 2.42 or newer.\n")))
+
+;; Test one instruction both ways through the real stripping and GAS path. A broken tool must not pass.
+(def- gcc-feature-canary ((gcc str) (dir str) (directive str) (insn str) (base str) (feat str)) -> i64
+  (!io !fs !fs-ro !exec)
+  (let* ((op (car (s/split-ws insn))) (src (cat dir "/gcc-" op ".s"))
+         (_ (write-file src (cat ".text\n\t" directive "\n\t" insn "\n")))
+         (allow (reassemble gcc (list (audit-march feat)) src dir))
+         (deny (reassemble gcc (list (audit-march base)) src dir)))
+    (if (and (fx= (at allow 0) 0) (not (fx= (at deny 0) 0)) (s/contains (at deny 2) (cat op " ")))
+      (progn (print (cat "[PASS] AArch64 GCC ISA canary: " op " rejected at " (audit-march base))) 0)
+      (let ((hint (if (and (not (fx= (at allow 0) 0)) (s/contains feat "dotprod"))
+                    (gas-diagnostic gcc src dir feat) "")))
+        (print-err (cat "[FAIL] AArch64 GCC ISA canary: " op ": " hint (at allow 2) (at deny 2))) 1))))
+
+;; GCC emits GAS syntax (including sign-extended movi and unaligned prfm) that Clang MC may reject.
+(def- run-a64-gcc-audit ((opts (list str)) (dir str)) -> i64 (!io !fs !fs-ro !exec)
   (let ((gcc (find-a64-gcc)))
     (if (null gcc)
       (skip "AArch64 GCC ISA audit: aarch64-linux-gnu-gcc not found (set AARCH64_CC)")
-      (let ((fails (gcc-units gcc cl (units) opts dir)))
+      (let* ((dot (gcc-feature-canary gcc dir ".arch armv8.2-a+dotprod" "sdot v0.4s,v1.16b,v2.16b" "" "dotprod"))
+             (lse (gcc-feature-canary gcc dir ".arch_extension lse" "ldaddal x0,x1,[x2]" "" "lse"))
+             (i8 (gcc-feature-canary gcc dir ".cpu generic+i8mm" "smmla v0.4s,v1.16b,v2.16b" "dotprod" "dotprod+i8mm"))
+             (fails (fx+ (fx+ dot lse) (fx+ i8 (gcc-units gcc (units) opts dir)))))
         (if (fx= fails 0) (print "[PASS] AArch64 GCC ISA audit: baseline ARMv8-A only, no fused multiply-add") nil)
         fails))))
 
 ;; Compile each unit with the AArch64 GCC, then reassemble and scan it as audit-a64 does.
-(def- gcc-units ((gcc str) (cl str) (us (list (pair str str))) (opts (list str)) (dir str)) -> i64 (!io !fs !fs-ro
-    !exec)
+(def- gcc-units ((gcc str) (us (list (pair str str))) (opts (list str)) (dir str)) -> i64 (!io !fs !fs-ro !exec)
   (if (null us)
     0
-    (fx+ (gcc-unit-opts gcc cl (car us) opts dir) (gcc-units gcc cl (cdr us) opts dir))))
+    (fx+ (gcc-unit-opts gcc (car us) opts dir) (gcc-units gcc (cdr us) opts dir))))
 
 ;; One unit at every level with the AArch64 GCC.
-(def- gcc-unit-opts ((gcc str) (cl str) (u (pair str str)) (opts (list str)) (dir str)) -> i64 (!io !fs !fs-ro !exec)
+(def- gcc-unit-opts ((gcc str) (u (pair str str)) (opts (list str)) (dir str)) -> i64 (!io !fs !fs-ro !exec)
   (if (null opts)
     0
     (let* ((s-path (cat dir (cat "/gcc" (cat (car opts) (cat "-" (cat (sh/basename (car u)) ".s"))))))
            (extra (if (s/contains (car u) "fenv") (list "-frounding-math") nil))
            (c (to-asm gcc (append (base-flags) (append (unit-isa "aarch64" (cdr u)) (cons (car opts) extra))) (car u)
                s-path))
-           (r (if (fx= (at c 0) 0) (reassemble cl (audit-flags (cons "linux" (list "--target=aarch64-linux-gnu")) (cdr
-               u))
-                                               s-path dir) c))
+           (r (if (fx= (at c 0) 0) (reassemble gcc (list (audit-march (cdr u))) s-path dir) c))
            (banned (if (fx= (at c 0) 0) (let ((ls (s/split-lines (read-file s-path)))) (fx+ (ka/count-insns ls
                (ka/a64-banned)) (ka/count-raw-in-text ls t))) 0))
            (bad (or (not (fx= (at r 0) 0)) (fx> banned 0))))
@@ -947,7 +936,7 @@
         (print-err (cat "[FAIL] AArch64 GCC ISA audit " (cat (car u) (cat (car opts) (cat ": " (if (fx> banned 0)
                         (cat (str banned) " raw .inst, fused multiply-add or estimate instructions") (at r 2)))))))
         nil)
-      (fx+ (if bad 1 0) (gcc-unit-opts gcc cl u (cdr opts) dir)))))
+      (fx+ (if bad 1 0) (gcc-unit-opts gcc u (cdr opts) dir)))))
 
 ;; Scan one compiler's x86-64-v3 output of every unit for fused multiply-adds; returns the failure count.
 (def- x64-units ((cc str) (us (list (pair str str))) (opt str) (dir str)) -> i64 (!io !fs !fs-ro !exec)
@@ -1034,97 +1023,41 @@
            (c (sh/exec-cmd (cons cl (append flags (append cold (append uext (list src "-o" (car objs)))))) "")))
       (if (fx= (at c 0) 0) (wasm-compile-var cl flags extra relaxed (cdr us) (cdr objs)) c))))
 
-;; Extract the hex-byte column between ':' and tab from one llvm-objdump wasm line, or "".
-(def- wasm-dis-hex ((ln str)) -> str
-  (let ((c (s/index-of ln ":")))
-    (if (fx< c 0)
-      ""
-      (let* ((rest (sub ln (fx+ c 1) (len ln)))
-             (tb (s/index-of rest "\t")))
-        (if (fx< tb 0) "" (s/trim (sub rest 0 tb)))))))
+;; Only the relaxed tier can use 0x113. Even there every other relaxed instruction is forbidden.
+(def- wasm-tier-ok-p ((r (vec i64)) (simd bool) (relaxed bool)) -> bool
+  (and (if simd (and (fx> (at r 1) 0) (fx> (at r 3) 0)) (fx= (at r 1) 0))
+       (if relaxed (fx> (at r 4) 0) (fx= (at r 4) 0)) (fx= (at r 2) (at r 4))))
 
-;; Parse one hex nibble (0..15) or -1.
-(def- hex-nib ((c i64)) -> i64
-  (cond
-    ((and (fx>= c 48) (fx<= c 57)) (fx- c 48))
-    ((and (fx>= c 97) (fx<= c 102)) (fx- c 87))
-    ((and (fx>= c 65) (fx<= c 70)) (fx- c 55))
-    (t -1)))
+;; Decode Code directly: llvm-objdump 18 can print unbounded output on valid linked modules.
+(def- audit-wasm-opcodes ((wasm str) (simd bool) (relaxed bool) (label str)) -> i64 (!io !fs-ro)
+  (let ((r (tc/wasm-opcode-counts (read-file wasm))))
+    (if (null r)
+      (progn (print-err (cat "[FAIL] wasm opcode audit " label ": invalid module")) 1)
+      (let ((msg (cat "wasm opcode audit " label ": SIMD=" (str (at r 1)) ", relaxed=" (str (at r 2))
+                      ", extmul=" (str (at r 3)) ", relaxed_dot=" (str (at r 4))
+                      ", forbidden_relaxed=" (str (fx- (at r 2) (at r 4))))))
+        (if (wasm-tier-ok-p r simd relaxed)
+          (progn (print (cat "[PASS] " msg)) 0)
+          (progn (print-err (cat "[FAIL] " msg)) 1))))))
 
-;; Parse one 2-digit hex byte string or -1.
-(def- parse-hex-byte ((tok str)) -> i64
-  (if (not (fx= (len tok) 2))
-    -1
-    (let ((hi (hex-nib (byte tok 0))) (lo (hex-nib (byte tok 1))))
-      (if (or (fx< hi 0) (fx< lo 0)) -1 (fxor (fxshl hi 4) lo)))))
-
-;; Decode unsigned LEB128 (up to 5 bytes, including padded encodings) from hex byte token list; -1 on malformed.
-(def- decode-uleb-hex ((bs (list str)) (shift i64) (acc i64) (cnt i64)) -> i64
-  (cond
-    ((null bs) -1)
-    ((equal (car bs) "") (decode-uleb-hex (cdr bs) shift acc cnt))
-    ((fx>= cnt 5) -1)
-    (t (let ((b (parse-hex-byte (car bs))))
-         (if (fx< b 0)
-           -1
-           (let ((v (fxor acc (fxshl (fxand b 127) shift))))
-             (if (fx= (fxand b 128) 0) v (decode-uleb-hex (cdr bs) (fx+ shift 7) v (fx+ cnt 1)))))))))
-
-;; Scan wasm disassembly lines by decoding every 0xfd SIMD subopcode as unsigned LEB128 (including padded
-;; encodings like fd 85 82 00), failing closed on unparseable 0xfd instructions, and matching mnemonics only
-;; on instruction lines. Returns (extmul-count . (relaxed-dot-count . relaxed-other-count)).
-(def- scan-wasm-dis ((ls (list str)) (ext i64) (rdot i64) (roth i64)) -> (pair i64 (pair i64 i64))
-  (if (null ls)
-    (cons ext (cons rdot roth))
-    (let* ((ln (car ls))
-           (hx (wasm-dis-hex ln))
-           (is-insn (fx> (len hx) 0))
-           (toks (if is-insn (s/split-ws hx) nil))
-           (is-fd (and (pairp toks) (equal (car toks) "fd")))
-           (subop (if is-fd (decode-uleb-hex (cdr toks) 0 0 0) -2))
-           (is-ext (and is-insn (or (fx= subop 156) (s/contains ln "extmul_low_i8x16"))))
-           (is-rdot (and is-fd (fx= subop 275)))
-           (is-roth (and is-insn
-                         (or (and is-fd (or (fx< subop 0) (and (fx>= subop 256) (not (fx= subop 275)))))
-                             (and (s/contains ln "relaxed_") (not (s/contains ln "relaxed_dot_i8x16_i7x16_add")))))))
-      (scan-wasm-dis (cdr ls) (fx+ ext (if is-ext 1 0)) (fx+ rdot (if is-rdot 1 0)) (fx+ roth (if is-roth 1 0))))))
-
-;; Audit a wasm binary's SIMD128/relaxed-SIMD opcode isolation using llvm-objdump.
-(def- audit-wasm-opcodes ((od str) (wasm str) (want-ext bool) (want-rdot bool) (label str)) -> i64 (!io !exec)
-  (let ((d (sh/exec-cmd (list od "-d" wasm) "")))
-    (if (not (fx= (at d 0) 0))
-      (progn (print-err (cat "[FAIL] wasm opcode audit " (cat label (cat " disassemble: " (at d 2))))) 1)
-      (let* ((r (scan-wasm-dis (s/split-lines (at d 1)) 0 0 0))
-             (ext (car r)) (rdot (car (cdr r))) (roth (cdr (cdr r)))
-             (ok (and (or (not want-ext) (fx> ext 0))
-                      (if want-rdot (fx> rdot 0) (fx= rdot 0))
-                      (fx= roth 0))))
-        (if ok
-          (progn (print (cat "[PASS] wasm opcode audit " (cat label (cat ": extmul=" (cat (str ext)
-                             (cat ", relaxed_dot=" (cat (str rdot) (cat ", forbidden_relaxed=" (str roth))))))))) 0)
-          (progn (print-err (cat "[FAIL] wasm opcode audit " (cat label (cat ": extmul=" (cat (str ext)
-                                 (cat ", relaxed_dot=" (cat (str rdot) (cat ", forbidden_relaxed=" (str roth)))))))))
-                                     1))))))
-
-;; Audit every non-relaxed input object in a relaxed build so 0x113 stays strictly inside ampk_tier_wasm_relaxed.c.
-(def- audit-wasm-nonrelaxed-objs ((od str) (objs (list str))) -> i64 (!io !exec)
+;; Count even dead code before linking. Only the dedicated relaxed unit may use relaxed_dot_add.
+(def- wasm-object-simd ((objs (list str)) (total i64)) -> i64 (!io !fs-ro)
   (if (null objs)
-    0
-    (let* ((o (car objs))
-           (f0 (if (s/contains o "ampk_tier_wasm_relaxed")
-                 0
-                 (let ((d (sh/exec-cmd (list od "-d" o) "")))
-                   (if (not (fx= (at d 0) 0))
-                     (progn (print-err (cat "[FAIL] wasm object audit disassemble " o)) 1)
-                     (let ((r (scan-wasm-dis (s/split-lines (at d 1)) 0 0 0)))
-                       (if (and (fx= (car (cdr r)) 0) (fx= (cdr (cdr r)) 0))
-                         0
-                         (progn (print-err (cat "[FAIL] wasm object isolation: relaxed opcode leaked into " o))
-                             1))))))))
-      (fx+ f0 (audit-wasm-nonrelaxed-objs od (cdr objs))))))
+    total
+    (let* ((o (car objs)) (r (tc/wasm-opcode-counts (read-file o)))
+           (relaxed (equal (sh/basename o) "wr-ampk_tier_wasm_relaxed.c.o")))
+      (cond
+        ((null r) (print-err (cat "[FAIL] wasm object decode: " o)) -1)
+        ((not (fx= (at r 2) (if relaxed (at r 4) 0)))
+         (print-err (cat "[FAIL] wasm object isolation: forbidden relaxed opcode in " o)) -1)
+        (t (wasm-object-simd (cdr objs) (fx+ total (at r 1))))))))
 
-;; Positive canaries proving the wasm opcode auditor catches f32x4.relaxed_madd AND padded LEB128 (fd 85 82 00).
-(def- wasm-opcode-canary ((cl str) (od str) (dir str)) -> i64 (!io !fs !exec)
+;; A forbidden relaxed_madd must not pass as relaxed_dot_add, even with legal LEB padding.
+(def- forbidden-madd-p ((r (? (vec i64)))) -> bool
+  (and (not (null r)) (fx= (at r 2) 1) (fx= (at r 4) 0) (not (wasm-tier-ok-p r t t))))
+
+;; Test the real compiler and a one-function module with unreachable, padded relaxed_madd, drop and end.
+(def- wasm-opcode-canary ((cl str) (dir str)) -> i64 (!io !fs !fs-ro !exec)
   (let* ((src (cat dir "/wasm-relaxed-canary.c"))
          (obj (cat dir "/wasm-relaxed-canary.o"))
          (_ (write-file src
@@ -1132,10 +1065,12 @@
                   " return wasm_f32x4_relaxed_madd(a, b, c); }\n")))
          (c (sh/exec-cmd (list cl "--target=wasm32-unknown-unknown" "-O2" "-msimd128" "-mrelaxed-simd" "-c" src "-o"
              obj) ""))
-         (d (if (fx= (at c 0) 0) (sh/exec-cmd (list od "-d" obj) "") c))
-         (r (if (fx= (at d 0) 0) (scan-wasm-dis (s/split-lines (at d 1)) 0 0 0) (cons 0 (cons 0 0))))
-         (rp (scan-wasm-dis (list "  10: fd 85 82 00\t<unknown>") 0 0 0)))
-    (if (and (fx= (at d 0) 0) (fx> (cdr (cdr r)) 0) (fx> (cdr (cdr rp)) 0))
+         (r (if (fx= (at c 0) 0) (tc/wasm-opcode-counts (read-file obj)) nil))
+         (rp (tc/wasm-opcode-counts (s/hex-to-bytes "0061736d01000000010401600000030201000a0a01080000fd8582001a0b"))))
+    (if (and (forbidden-madd-p r) (forbidden-madd-p rp)
+             (not (wasm-tier-ok-p (vec 0 1 0 1 0) nil nil))
+             (not (wasm-tier-ok-p (vec 0 2 1 1 1) t nil))
+             (not (wasm-tier-ok-p (vec 0 3 2 1 1) t t)))
       (progn (print "[PASS] wasm opcode audit canary: f32x4.relaxed_madd and padded LEB128 fd 85 82 00 caught") 0)
       (progn (print-err "[FAIL] wasm opcode audit canary did not flag relaxed_madd or padded LEB128") 1))))
 
@@ -1183,8 +1118,8 @@
                                       "--wasm-min-pages" "128" "--lib-dir" "lib" "-O2" "--strict-types" "--verify-ir"
                                       "--caps" "ffi" "--file" (input-of "dispatch-wasm-aln") "--out-obj" aw) "")
                    c4))
-             (lexp (append (s/split-ws (cat "--no-entry --import-memory --no-stack-first "
-                                            "--global-base=67108864 -z stack-size=262144"))
+             (lexp (append (tc/wasm-ld-no-stack-first-flags ld)
+                     (s/split-ws "--no-entry --import-memory --global-base=67108864 -z stack-size=262144")
                      (append (s/split-ws "--gc-sections --strip-all --compress-relocations -O2")
                        (pref-exp (s/split-ws (bytes-concat
                          (list "hx_puts hx_wasm_buffer hx_wasm_capacity hx_wasm_arg_buffer hx_scratch_base"
@@ -1287,6 +1222,20 @@
 (def- wasm-exports () -> (list str)
   (append (wasm-speech-exports) (vision-entry-exports)))
 
+;; Shared FP leaves explicitly use v128 even for scalar dispatch. Keep the fully resolved all-export link and
+;; check it for relaxed leaks. Also link the same scalar units with those leaves imported to require zero SIMD.
+(def- audit-scalar-tier ((ld str) (dir str) (full str) (objs (list str)) (leaves (list str))) -> i64 (!io !fs-ro !exec)
+  (let* ((scalar (cat dir "/ampk-scalar.wasm")) (r (tc/wasm-opcode-counts (read-file full)))
+         (plain (list (nth 1 leaves) (nth 5 leaves))) (vectors (wasm-object-simd leaves 0))
+         (link (tc/fp-link-wasm (list ld "--no-entry" "--import-undefined") (wasm-exports) scalar objs plain "full")))
+    (cond
+      ((not (fx= (wasm-object-simd (append objs plain) 0) 0)) (print-err "[FAIL] scalar object audit") 1)
+      ((or (null r) (not (fx= (at r 2) 0)) (not (fx= (at r 1) vectors)))
+       (print-err "[FAIL] scalar dispatch full link: invalid, relaxed or SIMD not accounted for by FP leaves") 1)
+      ((not (fx= (at link 0) 0)) (print-err (cat "[FAIL] scalar isolation link: " (at link 2))) 1)
+      (t (print (cat "[PASS] scalar dispatch full link: shared FP SIMD=" (str (at r 1)) ", relaxed=0"))
+         (audit-wasm-opcodes scalar nil nil "scalar (shared vector leaves imported)")))))
+
 ;; Link scalar, SIMD128 and Relaxed-SIMD wasm modules, audit opcodes, and run tier dispatch/fenv tests.
 (def- wasm-link-run ((cl str) (dir str) (objs (list str)) (sobjs (list str)) (robjs (list str))) -> i64 (!io !fs !fs-ro
     !exec)
@@ -1305,18 +1254,11 @@
         (if (or (not (fx= (at l0 0) 0)) (not (fx= (at ls 0) 0)) (not (fx= (at lr 0) 0)))
           (progn (print-err (cat "[FAIL] wasm32 link: " (cat (at l0 2) (cat (at ls 2) (at lr 2))))) 1)
           (let* ((_p (print "[PASS] wasm32 link of scalar, SIMD128 and Relaxed-SIMD modules, every kernel exported"))
-                 (od (find-a64-objdump (sh/sys-which "objdump")))
-                 (wp (if (null od) "" (at (sh/exec-cmd (list od "-d" ws) "") 2)))
-                 (f-op (cond
-                         ((null od) (skip "wasm opcode audit: llvm-objdump not found (set LLVM_OBJDUMP)"))
-                         ((or (s/contains wp "unable to get target") (s/contains wp "cannot find target")
-                              (s/contains wp "format not recognized"))
-                          (skip "wasm opcode audit: llvm-objdump lacks wasm32 target (set LLVM_OBJDUMP)"))
-                         (t (fx+ (fx+ (wasm-opcode-canary cl od dir) (audit-wasm-opcodes od ws t nil "SIMD128"))
-                                 (fx+ (audit-wasm-opcodes od wr t t "Relaxed-SIMD") (audit-wasm-nonrelaxed-objs od
-                                     robjs))))))
+                 (f-op (fx+ (fx+ (wasm-opcode-canary cl dir) (audit-scalar-tier ld dir w0 objs e10w))
+                            (fx+ (audit-wasm-opcodes ws t nil "SIMD128") (audit-wasm-opcodes wr t t "Relaxed-SIMD"))))
+                 (f-obj (if (fx< (wasm-object-simd (append sobjs robjs) 0) 0) 1 0))
                  (f-tr (run-wasm-tier-tests cl ld dir (list (car e10w) (nth 5 e10w)))))
-            (fx+ f-op f-tr)))))))
+            (fx+ f-op (fx+ f-obj f-tr))))))))
 
 ;; The host's (uname -s . uname -m).
 (def- host-os-arch () -> (pair str str) (!io !exec) (tc/host-os-arch))

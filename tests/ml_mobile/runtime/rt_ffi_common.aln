@@ -3,7 +3,7 @@
 ;;; rt_hot_alloc.aln, rt_metal_host*.aln, rt_jni_test.aln, rt_vision_e2e.aln, rt_speech_e2e.aln) to avoid helper duplication across harnesses.
 
 (module rt_ffi_common
-  (export xalloc xfree xalloc-cstr xalloc-bytes mem-copy access-r fd-open fd-close fclose-fp
+  (export xalloc xfree xalloc-cstr xalloc-bytes mem-copy access-r fd-open fd-close fd-size fclose-fp
           host-sysname is-darwin-p is-darwin-arm64-p is-linux-p o-rdonly-nonblock close-model close-if-open
           err-msg slurp-file cb-mem-read-at cb-fd-read-at cb-seq-read cb-seq-size init-mem-reader
           init-fd-reader init-seq-reader write-open-opts write-sampling)
@@ -59,6 +59,11 @@
   ;; Close a POSIX file descriptor when non-negative.
   (def fd-close ((fd i64)) -> i64 (!ffi)
     (if (fx< fd 0) 0 (c-close-fd fd)))
+
+  ;; SEEK_END on an ext4 directory can return INT64_MAX, boxed by the FFI. Reject it before fixnum arithmetic.
+  (def fd-size ((fd i64)) -> i64 (!ffi)
+    (let ((sz (if (fx< fd 0) -1 (c-lseek fd 0 2))))
+      (if (and (fixnump sz) (fx>= sz 0)) sz -1)))
 
   ;; Close a stdio FILE pointer when non-null.
   (def fclose-fp ((fp int)) -> i64 (!ffi)
@@ -204,11 +209,11 @@
                (progn (ffi-write-u64 out-n 0 0) 5)
                (progn (ffi-write-u64 out-n 0 got) 0)))))))
 
-  ;; Populate 32-byte fd_ctx and 32-byte seekable ampk_reader from an open FD using lseek(SEEK_END).
-  ;; Returns non-negative file size on success or -1 if lseek fails.
+  ;; Probe the open FD before populating fd_ctx and ampk_reader. Some directories have small seek offsets
+  ;; but reject pread; an empty regular file must return EOF instead.
   (def init-fd-reader ((sc int) (rd int) (fd i64)) -> int (!ffi)
-    (let ((sz (if (fx< fd 0) -1 (c-lseek fd 0 2))))
-      (if (< sz 0)
+    (let ((sz (fd-size fd)))
+      (if (or (fx< sz 0) (not (= (c-pread fd sc 1 0) (if (fx= sz 0) 0 1))))
         -1
         (progn
           (ffi-memset sc 0 32)

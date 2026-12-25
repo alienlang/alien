@@ -8,6 +8,7 @@
 (module w7_wasm_audit
   (import str :as s)
   (import wasm_bin :as wb)
+  (import mlm_test_common :as dec)
   (import ml_mobile.ref_numerics :as rn)
   (export run-wasm-binary-audits emit-wasm-extras self-test-wasm-audit wasm-imports-of self-test-wasm-imports)
 
@@ -53,20 +54,6 @@
   (def- map-inc ((m (map str i64)) (k str)) -> (map str i64)
     (put m k (fx+ (get-or m k 0) 1)))
 
-  ;; Skip k unsigned LEB128 u32 values starting at p; returns next offset or negative error code.
-  (def- skip-u32s ((bs str) (p i64) (end i64) (k i64)) -> i64
-    (if (fx<= k 0)
-      p
-      (bind ((_ i64) (q i64)) (wb/rd-u32 bs p end)
-        (if (fx< q 0) q (skip-u32s bs q end (fx- k 1))))))
-
-  ;; Read one WebAssembly 2.0 value type (numeric, v128, funcref 0x70, or externref 0x6f).
-  (def- rd-valtype2 ((bs str) (p i64) (end i64)) -> (values i64 i64)
-    (if (fx>= p end)
-      (values 0 -1)
-      (let ((b (byte bs p)))
-        (if (or (fx= b 112) (fx= b 111)) (values b (fx+ p 1)) (wb/rd-valtype bs p end)))))
-
   ;; Read WebAssembly 2.0 limits, rejecting max < min when an upper bound is present (Spec 3.2.1).
   (def- rd-limits2 ((bs str) (p i64) (end i64)) -> (values i64 i64 i64)
     (bind ((mn i64) (mx i64) (q i64)) (wb/rd-limits-raw bs p end)
@@ -90,19 +77,12 @@
 
   ;; Read WebAssembly 2.0 global type (value type including funcref/externref plus mutability 0|1).
   (def- rd-globaltype2 ((bs str) (p i64) (end i64)) -> (values i64 bool i64)
-    (bind ((vt i64) (q i64)) (rd-valtype2 bs p end)
+    (bind ((vt i64) (q i64)) (dec/rd-valtype2 bs p end)
       (cond
         ((or (fx< q 0) (fx>= q end)) (values 0 nil -1))
         ((fx= (byte bs q) 0) (values vt nil (fx+ q 1)))
         ((fx= (byte bs q) 1) (values vt t (fx+ q 1)))
         (t (values 0 nil -9)))))
-
-  ;; Skip k validated WebAssembly 2.0 value types (e.g. typed select 0x1c); fails closed on invalid bytes.
-  (def- skip-valtypes ((bs str) (p i64) (end i64) (k i64)) -> i64
-    (if (fx<= k 0)
-      p
-      (bind ((_vt i64) (q i64)) (rd-valtype2 bs p end)
-        (if (fx< q 0) q (skip-valtypes bs q end (fx- k 1))))))
 
   ;; Parse custom "name" section function-name entries (subId == 1), enforcing strictly ascending indices.
   (def- parse-name-entries ((bs str) (p i64) (end i64) (rem i64) (prev-idx i64)
@@ -211,143 +191,6 @@
         (cons nil nil)
         (wasm-imports-loop bs 8 n 0 nil))))
 
-  ;; Skip local declarations at the start of one Wasm function body, enforcing Wasm 2.0 value types and <= 2^32-1 locals.
-  (def- skip-locals ((bs str) (p i64) (end i64) (rem i64) (tot i64)) -> i64
-    (if (fx<= rem 0)
-      p
-      (bind ((c i64) (p1 i64)) (wb/rd-u32 bs p end)
-        (let ((tot2 (fx+ tot c)))
-          (if (or (fx< p1 0) (fx> tot2 4294967295))
-            -1
-            (bind ((_vt i64) (p2 i64)) (rd-valtype2 bs p1 end)
-              (if (fx< p2 0) p2 (skip-locals bs p2 end (fx- rem 1) tot2))))))))
-
-  ;; Read single-memory memarg (align, offset) enforcing natural alignment <= max-align (also rejects multi-memory bit 6).
-  (def- skip-memarg ((bs str) (p i64) (end i64) (max-align i64)) -> i64
-    (bind ((al i64) (p1 i64)) (wb/rd-u32 bs p end)
-      (if (or (fx< p1 0) (fx> al max-align))
-        -1
-        (bind ((_off i64) (p2 i64)) (wb/rd-u32 bs p1 end) p2))))
-
-  ;; Maximum log2 natural alignment for core load/store opcodes 0x28..0x3e (40..62).
-  (def- core-mem-max-align ((op i64)) -> i64
-    (case op
-      ((44 45 48 49 58 60) 0)
-      ((46 47 50 51 59 61) 1)
-      ((40 42 52 53 54 56 62) 2)
-      (else 3)))
-
-  ;; Maximum log2 natural alignment for SIMD128 load/store sub-opcodes (0..11, 84..93).
-  (def- simd-mem-max-align ((sub i64)) -> i64
-    (case sub
-      ((7 84 88) 0)
-      ((8 85 89) 1)
-      ((9 86 90 92) 2)
-      ((0 11) 4)
-      (else 3)))
-
-  ;; Lane count upper bound for SIMD128 extract/replace/load_lane/store_lane sub-opcodes.
-  (def- simd-lane-limit ((sub i64)) -> i64
-    (case sub
-      ((21 22 23 84 88) 16)
-      ((24 25 26 85 89) 8)
-      ((27 28 31 32 86 90) 4)
-      (else 2)))
-
-  ;; Validate all rem immediate lane indices of i8x16.shuffle (each must be < 32).
-  (def- check-shuffle-lanes ((bs str) (p i64) (end i64) (rem i64)) -> i64
-    (cond
-      ((fx<= rem 0) p)
-      ((or (fx>= p end) (fx>= (byte bs p) 32)) -1)
-      (t (check-shuffle-lanes bs (fx+ p 1) end (fx- rem 1)))))
-
-  ;; Advance past one 0xfc bulk-memory / saturating-truncation immediate sequence; fail closed on sub > 17.
-  (def- skip-fc-imm ((bs str) (p i64) (end i64) (sub i64)) -> i64
-    (cond
-      ((and (fx>= sub 0) (fx<= sub 7)) p)
-      ((fx= sub 8)
-       (bind ((_d i64) (p1 i64)) (wb/rd-u32 bs p end)
-         (if (fx< p1 0)
-           p1
-           (bind ((m0 i64) (p2 i64)) (wb/rd-u32 bs p1 end)
-             (if (or (fx< p2 0) (not (fx= m0 0))) -1 p2)))))
-      ((or (fx= sub 12) (fx= sub 14)) (skip-u32s bs p end 2))
-      ((or (fx= sub 9) (fx= sub 13) (fx= sub 15) (fx= sub 16) (fx= sub 17)) (skip-u32s bs p end 1))
-      ((fx= sub 10)
-       (bind ((m0 i64) (p1 i64)) (wb/rd-u32 bs p end)
-         (if (or (fx< p1 0) (not (fx= m0 0)))
-           -1
-           (bind ((m1 i64) (p2 i64)) (wb/rd-u32 bs p1 end)
-             (if (or (fx< p2 0) (not (fx= m1 0))) -1 p2)))))
-      ((fx= sub 11)
-       (bind ((m0 i64) (p1 i64)) (wb/rd-u32 bs p end)
-         (if (or (fx< p1 0) (not (fx= m0 0))) -1 p1)))
-      (t -1)))
-
-  ;; True iff sub is an assigned WebAssembly SIMD128 (0..255) or Relaxed-SIMD (256..275) sub-opcode.
-  (def- valid-simd-sub-p ((sub i64)) -> bool
-    (and (fx>= sub 0) (fx<= sub 275)
-         (not (or (fx= sub 154) (fx= sub 162) (fx= sub 165) (fx= sub 166)
-                  (fx= sub 175) (fx= sub 176) (and (fx>= sub 178) (fx<= sub 180))
-                  (fx= sub 187) (fx= sub 194) (fx= sub 197) (fx= sub 198)
-                  (fx= sub 207) (fx= sub 208) (and (fx>= sub 210) (fx<= sub 212))
-                  (fx= sub 226) (fx= sub 238)))))
-
-  ;; Advance past one 0xfd SIMD128 / Relaxed-SIMD immediate sequence; fail closed on unassigned opcodes, bad align, or OOB lanes.
-  (def- skip-fd-imm ((bs str) (p i64) (end i64) (sub i64)) -> i64
-    (cond
-      ((not (valid-simd-sub-p sub)) -1)
-      ((or (and (fx>= sub 0) (fx<= sub 11)) (fx= sub 92) (fx= sub 93))
-       (skip-memarg bs p end (simd-mem-max-align sub)))
-      ((fx= sub 12) (if (fx> 16 (fx- end p)) -1 (fx+ p 16)))
-      ((fx= sub 13) (if (fx> 16 (fx- end p)) -1 (check-shuffle-lanes bs p end 16)))
-      ((and (fx>= sub 21) (fx<= sub 34))
-       (if (or (fx>= p end) (fx>= (byte bs p) (simd-lane-limit sub))) -1 (fx+ p 1)))
-      ((and (fx>= sub 84) (fx<= sub 91))
-       (let ((p1 (skip-memarg bs p end (simd-mem-max-align sub))))
-         (if (or (fx< p1 0) (fx>= p1 end) (fx>= (byte bs p1) (simd-lane-limit sub))) -1 (fx+ p1 1))))
-      (t p)))
-
-  ;; True when op is a known zero-immediate Wasm 1.0/sign-ext/ref.is_null core opcode.
-  (def- zero-imm-op-p ((op i64)) -> bool
-    (or (fx= op 0) (fx= op 1) (fx= op 5) (fx= op 11) (fx= op 15)
-        (fx= op 26) (fx= op 27) (fx= op 209)
-        (and (fx>= op 69) (fx<= op 196))))
-
-  ;; Advance past immediates of one non-0xfc/non-0xfd core Wasm opcode; fail closed (-1) on unknown or invalid immediates.
-  (def- skip-core-imm ((bs str) (op i64) (p i64) (end i64)) -> i64
-    (cond
-      ((zero-imm-op-p op) p)
-      ((or (fx= op 2) (fx= op 3) (fx= op 4))
-       (if (fx>= p end)
-         -1
-         (let ((bt (byte bs p)))
-           (if (or (fx= bt 64) (fx= bt 127) (fx= bt 126) (fx= bt 125) (fx= bt 124) (fx= bt 123)
-                   (fx= bt 112) (fx= bt 111))
-             (fx+ p 1)
-             (bind ((v i64) (q i64)) (wb/rd-s33 bs p end)
-               (if (or (fx< q 0) (fx< v 0)) -1 q))))))
-      ((or (fx= op 12) (fx= op 13) (fx= op 16) (and (fx>= op 32) (fx<= op 38)) (fx= op 210))
-       (skip-u32s bs p end 1))
-      ((or (fx= op 63) (fx= op 64))
-       (bind ((m0 i64) (p1 i64)) (wb/rd-u32 bs p end)
-         (if (or (fx< p1 0) (not (fx= m0 0))) -1 p1)))
-      ((fx= op 28)
-       (bind ((n i64) (p1 i64)) (wb/rd-u32 bs p end)
-         (if (or (fx< p1 0) (not (fx= n 1))) -1 (skip-valtypes bs p1 end 1))))
-      ((fx= op 208)
-       (if (or (fx>= p end) (not (or (fx= (byte bs p) 112) (fx= (byte bs p) 111)))) -1 (fx+ p 1)))
-      ((fx= op 14)
-       (bind ((n i64) (p1 i64)) (wb/rd-u32 bs p end)
-         (if (fx< p1 0) p1 (skip-u32s bs p1 end (fx+ n 1)))))
-      ((fx= op 17) (skip-u32s bs p end 2))
-      ((and (fx>= op 40) (fx<= op 62)) (skip-memarg bs p end (core-mem-max-align op)))
-      ((fx= op 65) (bind ((_v i64) (q i64)) (wb/rd-s32 bs p end) q))
-      ((fx= op 66) (bind ((_lo i64) (_hi i64) (q i64)) (wb/rd-s64 bs p end) q))
-      ((fx= op 67) (if (fx> 4 (fx- end p)) -1 (fx+ p 4)))
-      ((fx= op 68) (if (fx> 8 (fx- end p)) -1 (fx+ p 8)))
-      (t -1)))
-
   ;; Scan one Wasm function body [p, body-end), tracking control-frame kinds (0=fn 1=block/loop 2=if 3=else) and SIMD counts.
   ;; Returns (vec next-p fn-simd fn-relaxed fn-counts tot-counts stk last-op).
   (def- scan-body ((bs str) (p i64) (end i64) (fs i64) (fr i64)
@@ -360,13 +203,13 @@
          (cond
            ((fx= op 252)
             (bind ((sub i64) (p2 i64)) (wb/rd-u32 bs p1 end)
-              (let ((p3 (if (fx< p2 0) p2 (skip-fc-imm bs p2 end sub))))
+              (let ((p3 (if (fx< p2 0) p2 (dec/skip-fc-imm bs p2 end sub))))
                 (if (fx< p3 0) (vec p3 fs fr fc tc stk op) (scan-body bs p3 end fs fr fc tc stk op)))))
            ((fx= op 253)
             (bind ((sub i64) (p2 i64)) (wb/rd-u32 bs p1 end)
               (if (fx< p2 0)
                 (vec p2 fs fr fc tc stk op)
-                (let ((p3 (skip-fd-imm bs p2 end sub))
+                (let ((p3 (dec/skip-fd-imm bs p2 end sub))
                       (nm (simd-name sub))
                       (rel (if (fx>= sub 256) 1 0)))
                   (if (fx< p3 0)
@@ -377,7 +220,7 @@
               (vec -1 fs fr fc tc stk op)
               (scan-body bs p1 end fs fr fc tc (cons 3 (cdr stk)) op)))
            (t
-            (let ((p2 (skip-core-imm bs op p1 end))
+            (let ((p2 (dec/skip-core-imm bs op p1 end))
                   (ns (cond
                         ((or (fx= op 2) (fx= op 3)) (cons 1 stk))
                         ((fx= op 4) (cons 2 stk))
@@ -398,7 +241,7 @@
           (vec -1 tot-s tot-r tot-c per-fn fn-sz)
           (let ((bend (fx+ p1 blen)))
             (bind ((ldecs i64) (p2 i64)) (wb/rd-u32 bs p1 bend)
-              (let ((p3 (if (fx< p2 0) p2 (skip-locals bs p2 bend ldecs 0))))
+              (let ((p3 (if (fx< p2 0) p2 (dec/skip-locals bs p2 bend ldecs 0))))
                 (if (or (fx< p3 0) (fx>= p3 bend))
                   (vec -1 tot-s tot-r tot-c per-fn fn-sz)
                   (let* ((sr (scan-body bs p3 bend 0 0 (map) tot-c (list 0) -1))
@@ -432,7 +275,7 @@
   ;; Handle one Function section (id == 3), decoding all u32 type-index LEBs and recording declared function count.
   (def- audit-sec-func ((bs str) (p1 i64) (sec-end i64) (n i64) (st (vec any))) -> (vec any)
     (bind ((cnt i64) (p2 i64)) (wb/rd-u32 bs p1 sec-end)
-      (let ((p3 (if (fx< p2 0) p2 (skip-u32s bs p2 sec-end cnt))))
+      (let ((p3 (if (fx< p2 0) p2 (dec/skip-u32s bs p2 sec-end cnt))))
         (if (not (fx= p3 sec-end))
           (audit-err "malformed wasm function section")
           (audit-secs bs sec-end n (at st 0) (at st 1) (at st 2) (at st 3) (at st 4)
@@ -719,12 +562,12 @@
   ;; Verify LEB128/EOF read-error guards in memarg, SIMD lane-mem, memory.init, globaltype, and valtype fail closed on 80 00 (end=1) (5 checks).
   (def- check-leb-trunc-guards () -> bool
     (let ((tbuf (bytes-list->bin (list 128 0) nil)))
-      (and (fx< (skip-memarg tbuf 0 1 4) 0)
-           (fx< (skip-fd-imm tbuf 0 1 84) 0)
-           (fx< (skip-fc-imm tbuf 0 1 8) 0)
+      (and (fx< (dec/skip-memarg tbuf 0 1 4) 0)
+           (fx< (dec/skip-fd-imm tbuf 0 1 84) 0)
+           (fx< (dec/skip-fc-imm tbuf 0 1 8) 0)
            (bind ((_vt i64) (_mut bool) (q i64)) (rd-globaltype2 tbuf 1 1)
              (fx< q 0))
-           (bind ((_vt i64) (q i64)) (rd-valtype2 tbuf 1 1)
+           (bind ((_vt i64) (q i64)) (dec/rd-valtype2 tbuf 1 1)
              (fx< q 0)))))
 
   ;; Self-test Wasm 2.0 reference-type, memidx, natural-alignment, SIMD-lane, local-count, Function/Code, EOF, and Name checks.
