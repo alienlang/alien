@@ -94,11 +94,11 @@ function makeIoViews(buf, addrs, frames) {
   return out;
 }
 
-// Zero-GC pool writer. Takes record `s`, not its value: V8 boxes a double argument unless it inlines the call.
-function setPoolEvent(pool, idx, s, flags, target, whenVal, group) {
+// Pass records, not doubles: V8 boxes arguments on non-inlined calls.
+function setPoolEvent(pool, idx, s, flags, target, group) {
   const d = pool[idx];
   d.kind = s.kind; d.flags = flags; d.target = target;
-  d.when = whenVal; d.offset = 0; d.group = group; d.value = s.value;
+  d.when = s.when; d.group = group; d.value = s.value;
 }
 
 // Strict nested Map lookup for bank matching by (name:string, size:int, unit_size:int, partial:bool)
@@ -281,10 +281,9 @@ export function createAdspProcessorClass(BaseClass, getSampleRate, getCurrentFra
         slot: {
           variant, manifest: slotManifest, ex, memBuf: buf, hdrI32: new Int32Array(buf), mbDv: new DataView(buf),
           ioInAddrs: inAddrs, ioOutAddrs: outAddrs, ioInViews: makeIoViews(buf, inAddrs, qSize), ioOutViews: makeIoViews(buf, outAddrs, qSize),
-          viewFrames: qSize, maxFrames, latencyFrames: m.latency_frames | 0, ringCap: m.ring_cap >>> 0, groupCap: m.group_cap | 0,
-          prodIdx: ((m.slab_offset >>> 0) + (m.header_offsets.prod >>> 0)) >>> 2,
-          consIdx: ((m.slab_offset >>> 0) + (m.header_offsets.cons >>> 0)) >>> 2,
-          mbBase: m.wasm_offsets.mailbox >>> 0, ringBase: m.wasm_offsets.ring >>> 0, ringMask: ((m.ring_cap >>> 0) - 1) >>> 0,
+          viewFrames: qSize, maxFrames, latencyFrames: m.latency_frames | 0, ringCap: m.ring_cap, groupCap: m.group_cap | 0,
+          prodIdx: (m.slab_offset + m.header_offsets.prod) >>> 2, consIdx: (m.slab_offset + m.header_offsets.cons) >>> 2,
+          mbBase: m.wasm_offsets.mailbox, ringBase: m.wasm_offsets.ring, ringMask: m.ring_cap - 1,
           bus, lead: 0, paramVals, paramHas,
         },
       };
@@ -381,10 +380,10 @@ export function createAdspProcessorClass(BaseClass, getSampleRate, getCurrentFra
 
     _freeSlots() {
       const a = this._hdrI32, sh = this._variant === "shared";
-      const prod = (sh ? Atomics.load(a, this._prodIdx) : a[this._prodIdx]) >>> 0;
-      const cons = (sh ? Atomics.load(a, this._consIdx) : a[this._consIdx]) >>> 0;
-      const used = (prod - cons) >>> 0;
-      return used >= this._ringCap ? 0 : (this._ringCap - used);
+      const prod = sh ? Atomics.load(a, this._prodIdx) : a[this._prodIdx];
+      const cons = sh ? Atomics.load(a, this._consIdx) : a[this._consIdx];
+      const used = (prod - cons) | 0;
+      return used < 0 || used >= this._ringCap ? 0 : this._ringCap - used;
     }
 
     _maybeGrant() {
@@ -476,17 +475,13 @@ export function createAdspProcessorClass(BaseClass, getSampleRate, getCurrentFra
 
         if (this._variant === "shared") {
           const cap = this._ringCap;
-          if (!this._mirrorPoolA || this._mirrorPoolA.length < cap ||
-              !this._mirrorPoolB || this._mirrorPoolB.length < cap ||
-              !this._mirrorMem || this._mirrorMem.length < cap) {
-            const poolA = Array.from({ length: cap }, () => ({ kind: 0, flags: 0, target: 0, when: 0, offset: 0, group: 0, value: 0 }));
-            const poolB = Array.from({ length: cap }, () => ({ kind: 0, flags: 0, target: 0, when: 0, offset: 0, group: 0, value: 0 }));
+          if (!(this._mirrorPoolA?.length >= cap && this._mirrorPoolB?.length >= cap && this._mirrorMem?.length >= cap)) {
+            const poolA = Array.from({ length: cap }, () => ({ kind: 0, flags: 0, target: 0, when: 0, stamp: 0, tag: 0, group: 0, value: 0 }));
+            const poolB = Array.from({ length: cap }, () => ({ kind: 0, flags: 0, target: 0, when: 0, group: 0, value: 0 }));
             const mem = new Int32Array(cap);
-            this._mirrorPoolA = poolA;
-            this._mirrorPoolB = poolB;
-            this._mirrorMem = mem;
+            this._mirrorPoolA = poolA; this._mirrorPoolB = poolB; this._mirrorMem = mem;
           }
-          this._mirrorCursorA = Atomics.load(this._hdrI32, this._consIdx) >>> 0;
+          this._mirrorCursorA = Atomics.load(this._hdrI32, this._consIdx);
         }
 
         for (let c = 0; c < this._compB.length; c++) this._compB[c].fill(0);
@@ -542,12 +537,12 @@ export function createAdspProcessorClass(BaseClass, getSampleRate, getCurrentFra
         si += sz;
       }
       if (mapped.length === 0 || validateEventBatch(mB, mapped, true) !== ADSP_OK) return;
-      const pos = sb.ex.position() >>> 0, n = mapped.length;
+      const pos = sb.ex.position() | 0, n = mapped.length;
       let lead = sb.lead;
       for (let i = 0; i < n;) {
         const sz = classifyEventUnit(mB, mapped, i, true);
         if (sz <= 0) return;
-        const off = mapped[i].offset | 0, eff = off < lead ? lead : off, when = (pos + eff) >>> 0;
+        const off = mapped[i].offset | 0, eff = off < lead ? lead : off, when = (pos + eff) | 0;
         for (let j = 0; j < sz; j++) {
           const e = mapped[i + j];
           writeEventRecord(sb.mbDv, sb.mbBase + (i + j) * ADSP_EV_STRIDE, e.kind, e.flags, e.target, when, e.group, e.value);
@@ -568,48 +563,50 @@ export function createAdspProcessorClass(BaseClass, getSampleRate, getCurrentFra
     // Zero-allocation steady-state shared-mode parameter tracker so _handleSwap snapshots live SAB params.
     _trackSharedParams() {
       if (this._variant !== "shared" || !this._paramVals) return;
-      const a = this._hdrI32, prodA = Atomics.load(a, this._prodIdx) >>> 0, consA = Atomics.load(a, this._consIdx) >>> 0;
-      let cursor = this._shadowCursorA === undefined ? consA : (this._shadowCursorA >>> 0);
-      if (((prodA - cursor) >>> 0) > this._ringCap) cursor = consA;
-      const n = (prodA - cursor) >>> 0;
-      if (n === 0 || n > this._ringCap) return;
+      const a = this._hdrI32, prodA = Atomics.load(a, this._prodIdx), consA = Atomics.load(a, this._consIdx);
+      let cursor = this._shadowCursorA ?? consA, n = (prodA - cursor) | 0;
+      if (n < 0 || n > this._ringCap) { cursor = consA; n = (prodA - cursor) | 0; }
+      if (n <= 0 || n > this._ringCap) return;
       const dvA = this._mbDv, rBase = this._ringBase, rMask = this._ringMask, pv = this._paramVals, ph = this._paramHas;
       for (let k = 0; k < n; k++) {
-        const off = rBase + (((cursor + k) & rMask) >>> 0) * ADSP_EV_STRIDE;
+        const off = rBase + ((cursor + k) & rMask) * ADSP_EV_STRIDE;
         if (dvA.getUint16(off, true) === EV_PARAM) {
-          const tgt = dvA.getUint32(off + 4, true);
-          if (tgt < pv.length) { pv[tgt] = dvA.getFloat64(off + 16, true); ph[tgt] = 1; }
+          const tgt = dvA.getInt32(off + 4, true);
+          if (tgt >= 0 && tgt < pv.length) { pv[tgt] = dvA.getFloat64(off + 16, true); ph[tgt] = 1; }
         }
       }
       this._shadowCursorA = prodA;
     }
 
-    // Zero-allocation shared-mode SAB ring event mirroring from Slot A -> Slot B during the swap window.
+    // Mirror new shared ring events during a swap without allocating.
     _mirrorSharedEventsToSlotB() {
       const sb = this._slotB;
       if (!sb || this._variant !== "shared" || sb.variant !== "shared") return;
-      const a = this._hdrI32, prodA = Atomics.load(a, this._prodIdx) >>> 0, consA = Atomics.load(a, this._consIdx) >>> 0;
-      let cursor = this._mirrorCursorA >>> 0;
-      if (((prodA - cursor) >>> 0) > this._ringCap) cursor = consA;
-      const n = (prodA - cursor) >>> 0;
-      if (n === 0 || n > this._ringCap) return;
+      const a = this._hdrI32, prodA = Atomics.load(a, this._prodIdx), consA = Atomics.load(a, this._consIdx);
+      let cursor = this._mirrorCursorA, n = (prodA - cursor) | 0;
+      if (n < 0 || n > this._ringCap) { cursor = consA; n = (prodA - cursor) | 0; }
+      if (n <= 0 || n > this._ringCap) return;
 
       const dvA = this._mbDv, rBaseA = this._ringBase, rMaskA = this._ringMask;
       const poolA = this._mirrorPoolA, poolB = this._mirrorPoolB, memBuf = this._mirrorMem;
+      // Groups are contiguous. Key equal stamps by run start and opaque group tags by record
+      // index so only small unsigned keys cross helper calls, even with 31-bit Smis.
       for (let k = 0; k < n; k++) {
-        const off = rBaseA + (((cursor + k) & rMaskA) >>> 0) * ADSP_EV_STRIDE, rec = poolA[k];
+        const off = rBaseA + ((cursor + k) & rMaskA) * ADSP_EV_STRIDE, rec = poolA[k];
         rec.kind = dvA.getUint16(off, true); rec.flags = dvA.getUint16(off + 2, true);
-        rec.target = dvA.getUint32(off + 4, true); rec.when = dvA.getUint32(off + 8, true);
-        rec.group = dvA.getUint32(off + 12, true); rec.value = dvA.getFloat64(off + 16, true);
+        rec.stamp = dvA.getInt32(off + 8, true); rec.tag = dvA.getInt32(off + 4, true);
+        rec.when = k > 0 && rec.stamp === poolA[k - 1].stamp ? poolA[k - 1].when : k;
+        rec.target = rec.kind === EV_PARAM_GROUP ? k : rec.tag;
+        rec.group = dvA.getInt32(off + 12, true); rec.value = dvA.getFloat64(off + 16, true);
       }
 
       const mA = this._manifest, mB = sb.manifest, pMap = this._paramMapAtoB, bMap = this._bankMapAtoB;
-      const gbB = mB.group_cap | 0, posA = this._ex.position() >>> 0, posB = sb.ex.position() >>> 0;
+      const gbB = mB.group_cap | 0, posA = this._ex.position() | 0, posB = sb.ex.position() | 0;
       let outCnt = 0;
       for (let si = 0; si < n;) {
         const sz = classifyEventUnit(mA, poolA, si, false, n);
         if (sz <= 0) { si++; continue; }
-        const head = poolA[si], dWhen = (head.when - posA) | 0, whenB = (posB + (dWhen > 0 ? dWhen : 0)) >>> 0;
+        const head = poolA[si];
         if (head.kind === EV_PARAM_GROUP) {
           let mCnt = 0;
           for (let j = 1; j < sz; j++) {
@@ -618,29 +615,29 @@ export function createAdspProcessorClass(BaseClass, getSampleRate, getCurrentFra
           }
           if (mCnt === 1 && outCnt < poolB.length) {
             const m = poolA[memBuf[0]];
-            setPoolEvent(poolB, outCnt++, m, EV_FLAG_SINGLE, pMap[m.target], whenB, 0);
+            setPoolEvent(poolB, outCnt++, m, EV_FLAG_SINGLE, pMap[m.target], 0);
           } else if (mCnt > 1 && mCnt + 1 <= gbB && outCnt + 1 + mCnt <= poolB.length) {
-            setPoolEvent(poolB, outCnt++, head, EV_FLAG_HEAD, head.target, whenB, mCnt + 1);
+            setPoolEvent(poolB, outCnt++, head, EV_FLAG_HEAD, head.target, mCnt + 1);
             for (let j = 0; j < mCnt; j++) {
               const m = poolA[memBuf[j]];
-              setPoolEvent(poolB, outCnt++, m, EV_FLAG_MEMBER, pMap[m.target], whenB, 0);
+              setPoolEvent(poolB, outCnt++, m, EV_FLAG_MEMBER, pMap[m.target], 0);
             }
           } else if (mCnt > 1 && mCnt + 1 > gbB && outCnt + mCnt <= poolB.length) {
             for (let j = 0; j < mCnt; j++) {
               const m = poolA[memBuf[j]];
-              setPoolEvent(poolB, outCnt++, m, EV_FLAG_SINGLE, pMap[m.target], whenB, 0);
+              setPoolEvent(poolB, outCnt++, m, EV_FLAG_SINGLE, pMap[m.target], 0);
             }
           }
         } else if (head.kind === EV_PARAM) {
           if (pMap && head.target >= 0 && head.target < pMap.length && pMap[head.target] >= 0 && outCnt < poolB.length)
-            setPoolEvent(poolB, outCnt++, head, EV_FLAG_SINGLE, pMap[head.target], whenB, 0);
+            setPoolEvent(poolB, outCnt++, head, EV_FLAG_SINGLE, pMap[head.target], 0);
         } else if (head.kind === EV_BANK) {
           if (bMap && head.target >= 0 && head.target < bMap.length && bMap[head.target] >= 0 && outCnt + sz <= poolB.length) {
             const baseOut = outCnt;
-            setPoolEvent(poolB, outCnt++, head, head.flags, bMap[head.target], whenB, head.group);
+            setPoolEvent(poolB, outCnt++, head, head.flags, bMap[head.target], head.group);
             for (let j = 1; j < sz; j++) {
               const s = poolA[si + j];
-              setPoolEvent(poolB, outCnt++, s, s.flags, s.target, whenB, s.group);
+              setPoolEvent(poolB, outCnt++, s, s.flags, s.target, s.group);
             }
             if (classifyEventUnit(mB, poolB, baseOut, false, outCnt) !== sz) outCnt = baseOut;
           }
@@ -649,13 +646,15 @@ export function createAdspProcessorClass(BaseClass, getSampleRate, getCurrentFra
       }
 
       if (outCnt === 0) { this._mirrorCursorA = prodA; return; }
-      const bI32 = sb.hdrI32, prodB = Atomics.load(bI32, sb.prodIdx) >>> 0, consB = Atomics.load(bI32, sb.consIdx) >>> 0;
-      const usedB = (prodB - consB) >>> 0;
-      if (usedB > sb.ringCap || (sb.ringCap - usedB) < outCnt) return;
+      const bI32 = sb.hdrI32, prodB = Atomics.load(bI32, sb.prodIdx), consB = Atomics.load(bI32, sb.consIdx);
+      const usedB = (prodB - consB) | 0;
+      if (usedB < 0 || sb.ringCap - usedB < outCnt) return;
       for (let k = 0; k < outCnt; k++) {
-        const e = poolB[k], dv = sb.mbDv, o = sb.ringBase + (((prodB + k) & sb.ringMask) >>> 0) * ADSP_EV_STRIDE;
-        dv.setUint16(o, e.kind, true); dv.setUint16(o + 2, e.flags, true); dv.setUint32(o + 4, e.target, true);
-        dv.setUint32(o + 8, e.when, true); dv.setUint32(o + 12, e.group, true); dv.setFloat64(o + 16, e.value, true);
+        const e = poolB[k], dv = sb.mbDv, o = sb.ringBase + ((prodB + k) & sb.ringMask) * ADSP_EV_STRIDE;
+        const delta = (poolA[e.when].stamp - posA) | 0, when = (posB + (delta > 0 ? delta : 0)) | 0;
+        dv.setUint16(o, e.kind, true); dv.setUint16(o + 2, e.flags, true);
+        dv.setInt32(o + 4, e.kind === EV_PARAM_GROUP ? poolA[e.target].tag : e.target, true);
+        dv.setInt32(o + 8, when, true); dv.setInt32(o + 12, e.group, true); dv.setFloat64(o + 16, e.value, true);
         if (e.kind === EV_PARAM && e.target >= 0 && e.target < sb.paramVals.length) {
           sb.paramVals[e.target] = e.value; sb.paramHas[e.target] = 1;
         }
@@ -671,11 +670,11 @@ export function createAdspProcessorClass(BaseClass, getSampleRate, getCurrentFra
         if (!Array.isArray(events)) { this.rejectedAnswers++; return; }
         const snap = snapshotEvents(events, true);
         if (validateEventBatch(m, snap, true) !== ADSP_OK) { this.rejectedAnswers++; return; }
-        const pos = this._ex.position() >>> 0, n = snap.length;
+        const pos = this._ex.position() | 0, n = snap.length;
         let lead = this._lead, raised = 0;
         for (let i = 0; i < n;) {
           const sz = classifyEventUnit(m, snap, i, true), off = snap[i].offset | 0;
-          const eff = off < lead ? lead : off, when = (pos + eff) >>> 0;
+          const eff = off < lead ? lead : off, when = (pos + eff) | 0;
           if (eff > off) raised++;
           for (let j = 0; j < sz; j++) {
             const e = snap[i + j];
