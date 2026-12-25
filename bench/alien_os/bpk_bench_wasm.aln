@@ -1,0 +1,66 @@
+#!/usr/bin/env alien-run
+;;; bench/alien_os/bpk_bench_wasm.aln -- Wasm32 benchmark of AlienOS boot, packages and keystore (bpk-6).
+;;;
+;;; Usage: build/alien-run --lib-dir lib bench/alien_os/bpk_bench_wasm.aln [--engine node|bun|PATH] <bpk_wasm.wasm>
+;;;          | --self-test | --help
+;;;
+;;; Audits the module that examples/alien_os/bpk_wasm.aln compiles to, checks that every operation except run_roots,
+;;; which needs no fixtures, refuses to work before bpk_wasm_init and that its 36 negative checks pass, and times five
+;;; operations interleaved after a shared warmup, then the same hash and signature work in node:crypto. A JSON report
+;;; goes to stdout. run_bpk_bench.aln runs the same code.
+;;;
+;;; A compiled copy finds the checkout from the working directory or from its own location. Only bpk_bench_wasm.mjs is
+;;; JavaScript. It runs the operations and returns raw words.
+
+(import result :as res)
+(import result_io :as rio)
+(import sh :as sh)
+(import bpk_wasm_input :as in)
+(import bpk_wasm_run :as wr)
+(import bpk_wasm_selftest :as st)
+
+;; Nearest directory at or above dir that holds this benchmark, or nil.
+(def- climb ((dir str)) -> (? str) !fs-ro
+  (cond
+    ((and (sh/file-p (sh/path-join dir "bench/alien_os/bpk_bench_wasm.aln"))
+          (sh/file-p (sh/path-join dir (wr/bridge-file)))) dir)
+    ((equal (sh/dirname dir) dir) nil)
+    (t (climb (sh/dirname dir)))))
+
+;; Checkout that holds file, with symbolic links resolved, or nil.
+(def- checkout-of ((file str)) -> (? str) (!fs-ro !exec)
+  (let ((real (sh/realpath-existing file))) (if (null real) nil (climb (sh/dirname real)))))
+
+;; Checkout that holds this program's file, or nil.
+(def- checkout-of-self () -> (? str) !fs-ro
+  (let ((exe (sys-readlink "/proc/self/exe"))) (if (null exe) nil (climb (sh/dirname exe)))))
+
+;; Checkout of the script that alien-run started, else the one around the working directory, else the one around this
+;; program. A script path left in the environment by another program is ignored.
+(def- repo-root () -> str (!fs-ro !exec)
+  (let* ((script (or (sh/getenv "ALIEN_SCRIPT_PATH") ""))
+         (dir (sh/cwd))
+         (root (or (if (equal (sh/basename script) "bpk_bench_wasm.aln") (checkout-of script) nil)
+                   (if (null dir) nil (climb dir))
+                   (checkout-of-self))))
+    (if (null root) (error "no Alien checkout around the working directory or this program") root)))
+
+;; Run the requested mode after the controls of the pure modules.
+(def- dispatch ((mode in/Mode)) -> i64 (!io !fs !fs-ro !exec !try)
+  (let ((failed (st/self-test-error)))
+    (if (not (null failed)) (error failed))
+    (match mode
+      ((in/Help) (print (in/usage)))
+      ((in/SelfTest) (print "[PASS] bpk_bench_wasm self-test"))
+      ((in/Bench engine file)
+       (print (wr/bench (wr/find-engine engine) (sh/path-join (repo-root) (wr/bridge-file)) file))))
+    0))
+
+;; Exit status 0 on success, 1 on any failed check and 2 on a bad command line.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
+  (match (in/parse-args (cdr (sys-argv)))
+    ((res/Err e) (progn (print-err (cat "bpk_bench_wasm: " e "\n" (in/usage))) 2))
+    ((res/Ok mode)
+     (match (rio/try-result (lambda () -> i64 (dispatch mode)))
+       ((res/Ok status) status)
+       ((res/Err e) (progn (print-err (cat "[FAIL] bpk_bench_wasm: " e)) 1))))))

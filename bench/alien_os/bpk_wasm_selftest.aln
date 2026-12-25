@@ -1,0 +1,211 @@
+;;; bench/alien_os/bpk_wasm_selftest.aln -- Controls for the pure parts of bpk_bench_wasm.aln.
+;;; Pure (--caps none). Each control feeds a small input with a known answer or one planted fault, and compares the
+;;; whole result or error text.
+
+(module bpk_wasm_selftest
+  (export self-test-error)
+  (import result)
+  (import desktop_dsp_json :as js)
+  (import bpk_wasm_input :as in)
+  (import bpk_wasm_object :as obj)
+  (import bpk_wasm_plan :as plan)
+  (import bpk_wasm_report :as rep)
+
+  ;; Error text of a control whose result is not the wanted one, or nil.
+  (def- expect ((label str) (got str) (want str)) -> (? str)
+    (if (equal got want) nil (cat "self-test " label ": got '" got "', want '" want "'")))
+
+  ;; First error in a list, or nil.
+  (def- first-error ((es (list (? str)))) -> (? str)
+    (cond ((null es) nil) ((null (car es)) (first-error (cdr es))) (t (car es))))
+
+  ;; ---- Command line ----
+
+  ;; Mode in words, or the error.
+  (def- mode-text ((args (list str))) -> str
+    (match (in/parse-args args)
+      ((Err e) e)
+      ((Ok mode)
+       (match mode ((in/Help) "help") ((in/SelfTest) "self-test") ((in/Bench engine file) (cat engine " " file))))))
+
+  ;; Version, or the error.
+  (def- version-text ((text str)) -> str (match (in/parse-version text) ((Err _) "error") ((Ok v) v)))
+
+  ;; Command lines and engine versions, right and wrong.
+  (def- input-errors () -> (? str)
+    (first-error
+      (list
+        (expect "args" (mode-text (list "w")) "node w")
+        (expect "args engine" (mode-text (list "w" "--engine" "bun")) "bun w")
+        (expect "args help" (mode-text (list "-h")) "help")
+        (expect "args self-test" (mode-text (list "--self-test")) "self-test")
+        (expect "args none" (mode-text nil) "missing <bpk_wasm.wasm>")
+        (expect "args empty" (mode-text (list "")) "empty argument")
+        (expect "args option" (mode-text (list "w" "--rounds")) "unknown option: --rounds")
+        (expect "args help and more" (mode-text (list "--help" "w")) "unknown option: --help")
+        (expect "args value" (mode-text (list "w" "--engine")) "--engine needs a value")
+        (expect "args value empty" (mode-text (list "--engine" "" "w")) "--engine needs a value")
+        (expect "args value option" (mode-text (list "--engine" "--self-test" "w")) "--engine needs a value")
+        (expect "args twice" (mode-text (list "--engine" "a" "--engine" "b" "w")) "--engine given twice")
+        (expect "args second" (mode-text (list "w" "x")) "unexpected argument: x")
+        (expect "version" (version-text "v24.19.0\n") "v24.19.0")
+        (expect "version nightly" (version-text "v25.0.0-nightly+1a\n") "v25.0.0-nightly+1a")
+        (expect "version none" (version-text "") "error")
+        (expect "version line" (version-text "v24.19.0") "error")
+        (expect "version two" (version-text "v24.19.0\nv1\n") "error")
+        (expect "version CRLF" (version-text "v24.19.0\r\n") "error")
+        (expect "version quote" (version-text "v24\"\n") "error"))))
+
+  ;; ---- Module audit ----
+
+  ;; Bytes given as a list.
+  (def- bs ((ns (list i64))) -> str (if (null ns) "" (cat (bytes-byte (car ns)) (bs (cdr ns)))))
+
+  ;; Audit error of a module with the given bytes after its header that must export the function f, or "".
+  (def- audit-text ((body (list i64))) -> str
+    (or (obj/audit (cat (bs (list 0 97 115 109 1 0 0 0)) (bs body)) (list "f")) ""))
+
+  ;; Modules, right and wrong. One exports a memory called f, not a function.
+  (def- audit-errors () -> (? str)
+    (first-error
+      (list
+        (expect "module" (audit-text (list 7 5 1 1 102 0 0)) "")
+        (expect "module two exports" (audit-text (list 7 10 2 1 109 2 0 1 102 0 129 1)) "")
+        (expect "module no exports" (audit-text nil) "module does not export the function f")
+        (expect "module memory" (audit-text (list 7 5 1 1 102 2 0)) "module does not export the function f")
+        (expect "module imports" (audit-text (list 2 7 1 1 97 1 98 0 0 7 5 1 1 102 0 0))
+          "module has 1 imports, want none")
+        (expect "module no import" (audit-text (list 2 1 0 7 5 1 1 102 0 0)) "")
+        (expect "module trailing import" (audit-text (list 2 2 0 0 7 5 1 1 102 0 0))
+          "trailing bytes in the import section")
+        (expect "module import count" (audit-text (list 2 1 128 7 5 1 1 102 0 0))
+          "wasm: malformed: unexpected end (entry count at offset 10)")
+        (expect "module header" (or (obj/audit "GIF89a.." nil) "") "wasm-strict: invalid magic or binary version")
+        (expect "module short" (or (obj/audit "" nil) "") "wasm-strict: truncated header (< 8 bytes)")
+        (expect "module cut" (audit-text (list 7 6 1 1 102 0 0)) "wasm-strict: malformed section envelope")
+        (expect "module order" (audit-text (list 7 1 0 2 1 0)) "wasm-strict: malformed section envelope")
+        (expect "module trailing" (audit-text (list 7 6 1 1 102 0 0 0)) "trailing bytes in the export section")
+        (expect "module entry" (audit-text (list 7 3 1 1 102)) "wasm: malformed: unexpected end (export at offset 11)")
+        (expect "module index" (audit-text (list 7 4 1 1 102 0))
+          "wasm: malformed: unexpected end (export index at offset 13)"))))
+
+  ;; ---- Results ----
+
+  ;; Append the results of steps of g.
+  (def- push-results ((g plan/Group) (steps (list (pair i64 i64))) (units (list i64)) (sb !strbuf)) -> !strbuf
+    (if (null steps)
+      sb
+      (push-results g (cdr steps) units (strbuf-push-u64! sb (fx* (cdr (car steps)) (nth (car (car steps)) units))))))
+
+  ;; Append the milliseconds base * (arm + 1) * n for the n-th run of each arm in steps. seen counts the runs so far.
+  (def- push-times ((steps (list (pair i64 i64))) (base f64) (seen (map i64 i64)) (sb !strbuf)) -> !strbuf
+    (if (null steps)
+      sb
+      (let* ((arm (car (car steps))) (n (fx+ (get-or seen arm 0) 1)))
+        (push-times (cdr steps) base (put seen arm n)
+          (strbuf-push-f64! sb (f64* base (f64* (f64 (fx+ arm 1)) (f64 n))))))))
+
+  ;; Append a group with those times and right results.
+  (def- push-group ((g plan/Group) (units (list i64)) (base f64) (sb !strbuf)) -> !strbuf
+    (let* (((sb !strbuf) (push-times (plan/group-runs g) base (map) sb))
+           ((sb !strbuf) (push-results g (plan/group-warmup g) units sb)))
+      (push-results g (plan/group-runs g) units sb)))
+
+  ;; Append 64-bit words.
+  (def- push-words ((ns (list i64)) (sb !strbuf)) -> !strbuf
+    (if (null ns) sb (push-words (cdr ns) (strbuf-push-u64! sb (car ns)))))
+
+  ;; Right result of the job on a module of 1000 bytes. Times grow by base milliseconds per run.
+  (def- good ((base f64)) -> str
+    (let* ((gs (plan/groups))
+           ((sb !strbuf) (push-words (list 1000 500 0 0 0 0 0 0 1 1) (strbuf-new 8192)))
+           ((sb !strbuf) (push-group (nth 0 gs) (list 1 1 262144 1 1) base sb))
+           ((sb !strbuf) (push-group (nth 1 gs) (list 1) base sb)))
+      (strbuf-to-str (push-group (nth 2 gs) (list 1) base sb))))
+
+  ;; text with the 8 bytes at pos replaced.
+  (def- patch ((text str) (pos i64) (word str)) -> str
+    (cat (sub text 0 pos) word (sub text (fx+ pos 8) (len text))))
+
+  ;; The double x in 8 bytes.
+  (def- double ((x f64)) -> str (strbuf-to-str (strbuf-push-f64! (strbuf-new 8) x)))
+
+  ;; The integer n in 8 bytes.
+  (def- integer ((n i64)) -> str (strbuf-to-str (strbuf-push-u64! (strbuf-new 8) n)))
+
+  ;; Error for a job result, or its report.
+  (def- outcome ((out str)) -> str
+    (or (plan/check-result out 1000) (match (rep/report "v1" 1000 out) ((Err e) e) ((Ok text) text))))
+
+  ;; part when text holds it, else text.
+  (def- found ((text str) (part str)) -> str (if (fx< (string-find text part 0) 0) text part))
+
+  ;; Whole nanoseconds of a time in milliseconds, or the error.
+  (def- ns-text ((ms f64)) -> str (match (rep/nanoseconds ms) ((Err e) e) ((Ok ns) (js/fixed ns 2))))
+
+  ;; Median and 99th percentile, or the error.
+  (def- stats-text ((xs (list f64))) -> str
+    (match (rep/stats-of xs)
+      ((Err e) e)
+      ((Ok st) (cat (js/fixed (rep/stats-p50 st) 2) " " (js/fixed (rep/stats-p99 st) 2)))))
+
+  ;; Arms of the runs of a group.
+  (def- order-text ((steps (list (pair i64 i64)))) -> str
+    (if (null steps) "" (cat (str (car (car steps))) (order-text (cdr steps)))))
+
+  ;; Clock readings and percentiles. The first percentile lies between two items. The larger tie is 1.125.
+  (def- number-errors () -> (? str)
+    (let ((infinite (f64/ 1.0 0.0)) (range "engine reported a time outside 0 to 300 s"))
+      (first-error
+        (list
+          (expect "time" (ns-text 1.254919) "1254919")
+          (expect "time below" (ns-text 1.2549189999) "1254919")
+          (expect "time zero" (ns-text -0.0) "0")
+          (expect "time limit" (ns-text 299999.999999) "299999999999")
+          (expect "time over" (ns-text 300000.0) range)
+          (expect "time negative" (ns-text -0.000001) range)
+          (expect "time NaN" (ns-text (f64/ 0.0 0.0)) range)
+          (expect "time infinite" (ns-text infinite) range)
+          (expect "time overflow" (ns-text 1.7e308) range)
+          (expect "stats" (stats-text (list 7.0 1.0 5.0 3.0)) "3 5")
+          (expect "stats one" (stats-text (list 1.125)) "1.13 1.13")
+          (expect "stats below tie" (stats-text (list 1.005)) "1 1")
+          (expect "stats zero" (stats-text (list 0.0 0.004 9.0)) "median time is 0 ns")
+          (expect "warmup order" (sub (order-text (plan/group-warmup (car (plan/groups)))) 0 12) "012340123401")
+          (expect "runs order" (sub (order-text (plan/group-runs (car (plan/groups)))) 0 12) "012344321001")
+          (expect "last runs" (sub (order-text (plan/group-runs (car (plan/groups)))) 120 155)
+            "01234100110011001100110011001100110")))))
+
+  ;; Checks of a whole job result with one planted fault each.
+  (def- result-errors () -> (? str)
+    (let* ((ok (good 0.5)) (at (plan/group-at 0)) (range "engine reported a time outside 0 to 300 s")
+           (roots "\"p50_us\": 2,\n      \"p99_us\": 3.9,"))
+      (first-error
+        (list
+          (expect "job size" (str (len ok)) (str (plan/job-size)))
+          (expect "report" (found (outcome ok) roots) roots)
+          (expect "short" (outcome (sub ok 0 (fx- (len ok) 1))) "engine returned too little data")
+          (expect "long" (outcome (cat ok "x")) "engine returned too much data")
+          (expect "raw size" (outcome (patch ok 0 (integer 999))) "engine read 999 module bytes, want 1000")
+          (expect "gzip size" (outcome (patch ok 8 (integer 0))) "engine returned the gzip size 0")
+          (expect "gzip limit" (outcome (patch ok 8 (cat (bytes-u32 0) (bytes-u32 1))))
+            "engine returned the gzip size 4294967296")
+          (expect "guard" (outcome (patch ok 24 (integer 1)))
+            "bpk_wasm_boot_init before bpk_wasm_init returned 1, want 0")
+          (expect "init" (outcome (patch ok 64 (integer 0))) "bpk_wasm_init returned 0, want 1")
+          (expect "negative checks" (outcome (patch ok 72 (integer 0))) "bpk_wasm_neg_checks returned 0, want 1")
+          (expect "warmup result" (outcome (patch ok (fx+ at 1240) (integer 4999))) "roots_5 returned 4999, want 5000")
+          (expect "high bits" (outcome (patch ok (fx+ at 1240) (cat (bytes-u32 5000) (bytes-u32 2147483648))))
+            "roots_5 returned -9223372036854770808, want 5000")
+          (expect "timed result" (outcome (patch ok (fx+ at 1656) (integer 262143)))
+            "blob_256k_stream returned 262143, want 262144")
+          (expect "last result" (outcome (patch ok (fx- (len ok) 8) (integer 19)))
+            "node:crypto ed25519 returned 19, want 20")
+          (expect "time" (outcome (patch ok at (double -1.0))) (cat "roots_5: " range))
+          (expect "blob time" (outcome (patch ok (plan/group-at 1) (double (f64/ 0.0 0.0))))
+            (cat "node:crypto blob: " range))
+          (expect "clock" (outcome (good 0.0)) "node:crypto blob: median time is 0 ns")))))
+
+  ;; First failed control, or nil.
+  (def self-test-error () -> (? str)
+    (first-error (list (input-errors) (audit-errors) (number-errors) (result-errors)))))

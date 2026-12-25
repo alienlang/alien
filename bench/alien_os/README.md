@@ -49,6 +49,23 @@ Each rate runs 100 warmup blocks and 1,000 timed blocks. Timing restarts the one
 - Chromium runs only when Playwright is installed or `PLAYWRIGHT_CORE_PATH` names it. A non-empty `PLAYWRIGHT_DISABLE_AUTODISCOVER` ignores installed packages, leaving only `PLAYWRIGHT_CORE_PATH`. `--require-browser` makes a missing browser an error and needs both `--pin-chromium-sha256` and `--pin-chromium-version`.
 - [`run_os_desktop_dsp_bench_test.aln`](../../tests/os/run_os_desktop_dsp_bench_test.aln) plants bugs in private copies of the worklets and the bridge, and requires each to fail with its own error.
 
+### Boot, package and keystore Wasm32 benchmark
+
+[`bpk_bench_wasm.aln`](bpk_bench_wasm.aln) prints one JSON report, the `wasm32` part of [`bpk_results.json`](bpk_results.json). `make bench-alienboot` runs the same code.
+
+```sh
+./build/alien --target wasm32-web --lib -O2 --wasm-compact --wasm-strip --lib-dir lib \
+  --file examples/alien_os/bpk_wasm.aln --out-obj "$WORK/bpk_wasm.wasm"
+./build/alien-run --lib-dir lib bench/alien_os/bpk_bench_wasm.aln [--engine node|bun|PATH] "$WORK/bpk_wasm.wasm"
+```
+
+- **Checks:** the module must be a regular file of at most 16 MiB, not a symbolic link, that imports nothing and exports every operation. Every operation except `run_roots`, which needs no fixtures, must refuse to work before `bpk_wasm_init`, and the 36 negative checks must pass after it. Every operation must return an `i64`. Every untimed and timed run must return its exact result.
+- **Timing:** five operations share 10 warmup rounds and then run interleaved, forward in even rounds and backward in odd ones. After them, `node:crypto` verifies the same 256 KiB blob tree and an Ed25519 signature on a fixed key from RFC 8032.
+- **Statistics:** 25 or 40 samples per operation. Percentile `p` is the sample of rank `floor((n - 1) * p / 100)`. A time outside 0 to 300 s or a median of 0 ns is an error.
+- **Exit status:** 0 on success, 1 on a failed check, 2 on a bad command line. `--self-test` runs the controls of the pure modules, which also run before every `bpk_bench_wasm.aln` benchmark.
+- **Files:** [`bpk_wasm_input.aln`](bpk_wasm_input.aln) (command line), [`bpk_wasm_object.aln`](bpk_wasm_object.aln) (module audit), [`bpk_wasm_plan.aln`](bpk_wasm_plan.aln) (engine job and exact checks), [`bpk_wasm_report.aln`](bpk_wasm_report.aln) (statistics and JSON) and [`bpk_wasm_selftest.aln`](bpk_wasm_selftest.aln) are pure (`--caps none`). [`bpk_wasm_run.aln`](bpk_wasm_run.aln) holds the effects. [`bpk_bench_wasm.mjs`](bpk_bench_wasm.mjs) is the only JavaScript. It runs one job and writes raw words.
+- [`run_os_bpk_bench_wasm_test.aln`](../../tests/os/boot/run_os_bpk_bench_wasm_test.aln) (in `make test-os-wasm`) compares reports and timed work with the JavaScript program that this one replaced, and plants faults in the module, the bridge and the engine's results.
+
 ### Measurements
 
 - **Sampling.** Seven rounds on an AMD EPYC Genoa Linux VM, after a discarded warm-up. The first arm rotates each round. Each sample is a fresh process and uses its own monotonic clock; its timer excludes harness, compiler, and process startup except where replacement is the operation. On Linux, [`sys-time-ns`](../../src/air/rt/xa_air_rt_core_str.aln#L481) reads `CLOCK_MONOTONIC` (clock ID 1); ACR also reads the same clock through the vDSO when available (see its [scheduler source](../../src/acr/xa_acr_runtime_sched.aln)). The driver checks each affinity mask at startup, records Linux-visible sibling lists, and reapplies affinity and clears inherited runtime tuning for every sample. The host's physical vCPU placement is not known. Use the [retained samples and tool versions](results/results.json) rather than interpreting small differences as wins; neither host exclusivity nor fixed frequency is assumed.

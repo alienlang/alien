@@ -4632,11 +4632,13 @@ test-os-desktop: build/alien-compiler build/alien build/alien-lean build/alien-r
 	build/alien-run --lib-dir lib tests/os/fs/run_alienfs_desktop_sync_test.aln
 
 # Run the AlienOS /os/ Wasm32 interactive demo suite (pure properties, compiled wasm32-web E2E, Capstone V2/V2.1
-# vTPM/KeystoreCap/AOSKBLK1 CoW & NEG-11/NEG-12 checks, CSP hash pins, byte-size ratchets, and optional Chromium E2E).
+# vTPM/KeystoreCap/AOSKBLK1 CoW & NEG-11/NEG-12 checks, CSP hash pins, byte-size ratchets, and optional Chromium E2E)
+# and the checks of the boot, package and keystore Wasm32 benchmark.
 test-os-wasm: build/alien-compiler build/alien build/alien-run
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)"; \
 	build/alien-run --lib-dir lib examples/alien_os/test_os_fuzz.aln; \
 	build/alien-run --lib-dir lib examples/alien_os/test_os_wasm.aln; \
+	build/alien-run --lib-dir lib --lib-dir bench/alien_os tests/os/boot/run_os_bpk_bench_wasm_test.aln; \
 	d=$$(mktemp -d); trap 'rm -rf "$$d"' EXIT; \
 	build/alien-run --lib-dir lib examples/alien_os/build_os_wasm.aln --out-dir "$$d"; \
 	if command -v node >/dev/null 2>&1; then ALIEN_OS_DIST="$$d" build/alien-run --lib-dir lib tests/web/os_wasm_e2e_test.aln; else echo "[SKIP] tests/web/os_wasm_e2e_test.aln: node not found"; fi

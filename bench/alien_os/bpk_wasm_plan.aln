@@ -1,0 +1,249 @@
+;;; bench/alien_os/bpk_wasm_plan.aln -- Job for bpk_bench_wasm.mjs and the exact check of what it returns.
+;;; Pure (--caps none). The job measures the module, makes the guard calls, times the Wasm operations interleaved and
+;;; then times node:crypto on the same kind of work. The bridge returns 64-bit words in job order, so sizes and
+;;; positions follow from the plan alone.
+
+(module bpk_wasm_plan
+  (export Arm arm-id arm-batch arm-samples wasm-arms blob-arms signature-arms
+          Group group-arms group-warmup group-runs groups group-at
+          function-names job job-size gzip-bytes check-result time-at result-at
+          blob-size chunk-size golden-cid message-byte message-size public-key signature)
+  (import desktop_dsp_json :as js)
+
+  ;; Members of a JSON object.
+  (type Members (list (pair str js/Json)))
+
+  ;; A call before the benchmark, with the Wasm type of its result, i64 or i32, and the value that it must return.
+  (struct Guard (name str) (args (list i64)) (result str) (want int))
+
+  ;; One timed operation: name in the report, kind and input for the bridge, units of work per warmup run and per
+  ;; sample, number of samples, and the result of one unit.
+  (struct Arm (id str) (kind str) (input Members) (warm i64) (batch i64) (samples i64) (unit int))
+
+  ;; Arms that run interleaved, with the (arm . units) pairs of the untimed and the timed runs in order.
+  (struct Group (arms (list Arm)) (warmup (list (pair i64 i64))) (runs (list (pair i64 i64))))
+
+  ;; ---- Workload ----
+
+  ;; Calls before and after bpk_wasm_init. Before it, every operation except run_roots, which needs no fixtures, must
+  ;; refuse to work. After it, the 36 negative checks must pass.
+  (def- guards () -> (list Guard)
+    (list (make-guard "alien_lib_init" nil "i32" 0)
+          (make-guard "bpk_wasm_boot_init" nil "i64" 0)
+          (make-guard "bpk_wasm_neg_checks" nil "i64" 0)
+          (make-guard "bpk_wasm_verify_sig" (list 1) "i64" 0)
+          (make-guard "bpk_wasm_verify_blob" (list 1) "i64" 0)
+          (make-guard "bpk_wasm_verify_aosa1" (list 1) "i64" 0)
+          (make-guard "bpk_wasm_init" nil "i64" 1)
+          (make-guard "bpk_wasm_neg_checks" nil "i64" 1)))
+
+  ;; Blob of the node:crypto reference: 256 KiB of the byte 0x41 in chunks of 64 KiB, as in bpk_wasm.aln.
+  (def blob-size () -> i64 262144)
+
+  ;; Chunk of a BlobRef.
+  (def chunk-size () -> i64 65536)
+
+  ;; Content identifier of that blob, from os.boot_blob/bpk-blob-cid.
+  (def golden-cid () -> str "3969be51955ee0a87df8fd263a77e3dc53372e2239059d6bac108b650ec3e803")
+
+  ;; The Ed25519 reference signs 40 bytes of 0x42, the size of the statement in SIG-HYBRID-1.
+  (def message-byte () -> str "42")
+
+  ;; Length of the signed message.
+  (def message-size () -> i64 40)
+
+  ;; Public key of the first test vector of RFC 8032, as SubjectPublicKeyInfo.
+  (def public-key () -> str
+    "302a300506032b6570032100d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a")
+
+  ;; Signature of the message under that key.
+  (def signature () -> str
+    (cat "aab186d5d55bf7dc404c2260190b5ef854eac7ef18a8aea89b9f3950894fc2ab"
+         "1ccf8aee6b373437481ceca35c699b234d90cf2c7ed7eb1c304331443640210f"))
+
+  ;; Arm that calls an export.
+  (def- wasm-arm ((id str) (kind str) (name str) (batch i64) (samples i64) (unit int)) -> Arm
+    (make-arm id kind (list (cons "name" (js/jstr name))) batch batch samples unit))
+
+  ;; Wasm operations in report order. batch exports take the number of repetitions. boot_init runs once per call.
+  (def wasm-arms () -> (list Arm)
+    (list (wasm-arm "roots_5" "batch" "bpk_wasm_run_roots" 5000 40 1)
+          (wasm-arm "aosa1_decode_sha256" "batch" "bpk_wasm_verify_aosa1" 50 40 1)
+          (wasm-arm "blob_256k_stream" "batch" "bpk_wasm_verify_blob" 1 25 (blob-size))
+          (wasm-arm "sig_hybrid_verify" "batch" "bpk_wasm_verify_sig" 1 25 1)
+          (wasm-arm "boot_init_e2e" "repeat" "bpk_wasm_boot_init" 1 25 1)))
+
+  ;; text n times.
+  (def- repeated ((text str) (n i64)) -> str (if (fx= n 0) "" (cat text (repeated text (fx- n 1)))))
+
+  ;; Native BlobRef reference. A leaf hashes "AOSB1", 0 and its length in 8 bytes before its data, a node "AOSB1", 1 and
+  ;; its number of children in 4 bytes before their hashes.
+  (def blob-arms () -> (list Arm)
+    (list (make-arm "node:crypto blob" "merkle"
+            (list (cons "leaf" (js/jstr "414f534231000000010000000000")) (cons "node" (js/jstr "414f5342310104000000"))
+                  (cons "fill" (js/jstr "41")) (cons "size" (js/jint (blob-size)))
+                  (cons "chunk" (js/jint (chunk-size))) (cons "want" (js/jstr (golden-cid))))
+            1 1 25 1)))
+
+  ;; Native Ed25519 reference.
+  (def signature-arms () -> (list Arm)
+    (list (make-arm "node:crypto ed25519" "signature"
+            (list (cons "key" (js/jstr (public-key)))
+                  (cons "message" (js/jstr (repeated (message-byte) (message-size))))
+                  (cons "signature" (js/jstr (signature))))
+            1 20 40 1)))
+
+  ;; ---- Order ----
+
+  ;; Untimed runs from number i on, round by round.
+  (def- warmup-from ((arms (list Arm)) (i i64) (n i64)) -> (list (pair i64 i64))
+    (if (fx= i n)
+      nil
+      (let ((arm (fxmod i (len arms)))) (cons (cons arm (arm-warm (nth arm arms))) (warmup-from arms (fx+ i 1) n)))))
+
+  ;; Timed runs from number i on, before the end n. Even rounds go forward and odd ones backward. An arm that has all
+  ;; its samples is left out.
+  (def- runs-from ((arms (list Arm)) (i i64) (n i64)) -> (list (pair i64 i64))
+    (if (fx= i n)
+      nil
+      (let* ((count (len arms)) (round (fx/ i count)) (at (fxmod i count))
+             (arm (if (fx= (fxmod round 2) 0) at (fx- (fx- count 1) at)))
+             (more (runs-from arms (fx+ i 1) n)))
+        (if (fx< round (arm-samples (nth arm arms))) (cons (cons arm (arm-batch (nth arm arms))) more) more))))
+
+  ;; Most samples of any arm.
+  (def- most-samples ((arms (list Arm)) (acc i64)) -> i64
+    (cond ((null arms) acc)
+          ((fx> (arm-samples (car arms)) acc) (most-samples (cdr arms) (arm-samples (car arms))))
+          (t (most-samples (cdr arms) acc))))
+
+  ;; Interleave arms after some untimed rounds.
+  (def- group-of ((arms (list Arm)) (rounds i64)) -> Group
+    (make-group arms (warmup-from arms 0 (fx* rounds (len arms)))
+                (runs-from arms 0 (fx* (most-samples arms 0) (len arms)))))
+
+  ;; Everything that is timed, in order: Wasm, then the two node:crypto references.
+  (def groups () -> (list Group)
+    (list (group-of (wasm-arms) 10) (group-of (blob-arms) 5) (group-of (signature-arms) 5)))
+
+  ;; ---- Job ----
+
+  ;; f of every item of xs.
+  (def- (each a b) ((f (fn (a) b)) (xs (list a))) -> (list b)
+    (if (null xs) nil (cons (f (car xs)) (each f (cdr xs)))))
+
+  ;; Operation of the bridge.
+  (def- operation ((kind str) (members Members)) -> js/Json (js/JObj (cons (cons "kind" (js/jstr kind)) members)))
+
+  ;; JSON pairs of arm and count.
+  (def- steps ((runs (list (pair i64 i64)))) -> js/Json
+    (js/JArr (each (lambda ((r (pair i64 i64))) -> js/Json (js/JArr (list (js/jint (car r)) (js/jint (cdr r))))) runs)))
+
+  ;; Operation of one guard call.
+  (def- guard-op ((g Guard)) -> js/Json
+    (operation "call"
+      (list (cons "name" (js/jstr (guard-name g))) (cons "args" (js/JArr (each js/jint (guard-args g))))
+            (cons "result" (js/jstr (guard-result g))))))
+
+  ;; Operation of one group.
+  (def- group-op ((g Group)) -> js/Json
+    (operation "time"
+      (list (cons "arms" (js/JArr (each (lambda ((a Arm)) -> js/Json (operation (arm-kind a) (arm-input a)))
+                                        (group-arms g))))
+            (cons "warmup" (steps (group-warmup g))) (cons "runs" (steps (group-runs g))))))
+
+  ;; Job text.
+  (def job () -> str
+    (js/render (js/JArr (cons (operation "measure" nil)
+                              (append (each guard-op (guards)) (each group-op (groups)))))))
+
+  ;; Exports that the job calls. Only run_roots, which needs no fixtures, is timed without a guard call before it.
+  (def function-names () -> (list str)
+    (append (each (lambda ((g Guard)) -> str (guard-name g)) (guards))
+            (list "bpk_wasm_run_roots")))
+
+  ;; ---- Result layout ----
+
+  ;; Result bytes of the module sizes and the guard calls.
+  (def- head-size () -> i64 (fx* 8 (fx+ 2 (len (guards)))))
+
+  ;; Result bytes of a group: its times, then the results of its untimed and timed runs.
+  (def- group-size ((g Group)) -> i64 (fx* 8 (fx+ (len (group-warmup g)) (fx* 2 (len (group-runs g))))))
+
+  ;; Result bytes of the groups gs, added to acc.
+  (def- groups-size ((gs (list Group)) (acc i64)) -> i64
+    (if (null gs) acc (groups-size (cdr gs) (fx+ acc (group-size (car gs))))))
+
+  ;; Result bytes of the job.
+  (def job-size () -> i64 (groups-size (groups) (head-size)))
+
+  ;; Position of the part of group i of gs, when the first one starts at pos.
+  (def- group-from ((gs (list Group)) (i i64) (pos i64)) -> i64
+    (if (fx= i 0) pos (group-from (cdr gs) (fx- i 1) (fx+ pos (group-size (car gs))))))
+
+  ;; Position of the part of group i in the job's result.
+  (def group-at ((i i64)) -> i64 (group-from (groups) i (head-size)))
+
+  ;; Module size that the engine read.
+  (def- raw-bytes ((out str)) -> int (bytes-i64-at out 0))
+
+  ;; Gzip level 9 size of the module.
+  (def gzip-bytes ((out str)) -> int (bytes-i64-at out 8))
+
+  ;; Elapsed milliseconds of timed run i of the group at pos.
+  (def time-at ((out str) (pos i64) (i i64)) -> f64 (bytes-f64-at out (fx+ pos (fx* 8 i))))
+
+  ;; Result of run i of the group at pos. The untimed runs come first.
+  (def result-at ((out str) (pos i64) (g Group) (i i64)) -> int
+    (bytes-i64-at out (fx+ pos (fx* 8 (fx+ (len (group-runs g)) i)))))
+
+  ;; ---- Checks ----
+
+  ;; Error for a result of got bytes, or nil when that is the size of a job's result.
+  (def- size-error ((got i64)) -> (? str)
+    (cond ((fx< got (job-size)) "engine returned too little data")
+          ((fx> got (job-size)) "engine returned too much data")
+          (t nil)))
+
+  ;; Error for the sizes of a module with size bytes, or nil.
+  (def- measure-error ((out str) (size i64)) -> (? str)
+    (cond
+      ((not (= (raw-bytes out) size)) (cat "engine read " (str (raw-bytes out)) " module bytes, want " (str size)))
+      ((not (and (> (gzip-bytes out) 0) (< (gzip-bytes out) 4294967296)))
+       (cat "engine returned the gzip size " (str (gzip-bytes out))))
+      (t nil)))
+
+  ;; First guard whose result, from position pos on, is not the wanted one, or nil.
+  (def- guards-error ((out str) (pos i64) (gs (list Guard))) -> (? str)
+    (cond
+      ((null gs) nil)
+      ((= (bytes-i64-at out pos) (guard-want (car gs))) (guards-error out (fx+ pos 8) (cdr gs)))
+      (t (cat (guard-name (car gs)) (if (fx< pos 64) " before bpk_wasm_init" "") " returned "
+              (str (bytes-i64-at out pos)) ", want " (str (guard-want (car gs)))))))
+
+  ;; First run of the group at pos whose result is not its units of work times the result of one unit, or nil. steps
+  ;; holds the runs from number i on.
+  (def- runs-error ((out str) (pos i64) (g Group) (i i64) (steps (list (pair i64 i64)))) -> (? str)
+    (if (null steps)
+      nil
+      (let* ((a (nth (car (car steps)) (group-arms g)))
+             (want (* (cdr (car steps)) (arm-unit a)))
+             (got (result-at out pos g i)))
+        (if (= got want)
+          (runs-error out pos g (fx+ i 1) (cdr steps))
+          (cat (arm-id a) " returned " (str got) ", want " (str want))))))
+
+  ;; First error of the groups gs, whose results start at pos, or nil.
+  (def- groups-error ((out str) (pos i64) (gs (list Group))) -> (? str)
+    (if (null gs)
+      nil
+      (let ((g (car gs)))
+        (or (runs-error out pos g 0 (append (group-warmup g) (group-runs g)))
+            (groups-error out (fx+ pos (group-size g)) (cdr gs))))))
+
+  ;; First error of the job's result for a module of size bytes, or nil. Times are checked by the report.
+  (def check-result ((out str) (size i64)) -> (? str)
+    (or (size-error (len out))
+        (measure-error out size)
+        (guards-error out 16 (guards))
+        (groups-error out (head-size) (groups)))))

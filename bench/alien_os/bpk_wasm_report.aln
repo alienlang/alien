@@ -1,0 +1,134 @@
+;;; bench/alien_os/bpk_wasm_report.aln -- Statistics and JSON report of bpk_bench_wasm.aln.
+;;; Pure (--caps none). Numbers print as JavaScript's JSON.stringify(Number(x.toFixed(2))) prints them, so that reports
+;;; stay comparable with the published bpk_results.json. A time that is out of range is an error, never null.
+
+(module bpk_wasm_report
+  (export nanoseconds Stats stats-p50 stats-p99 stats-of report)
+  (import macros)
+  (import result)
+  (import desktop_dsp_json :as js)
+  (import bpk_wasm_plan :as plan)
+
+  ;; Median and 99th percentile of one arm in nanoseconds per unit of work, rounded to two decimals.
+  (struct Stats (p50 f64) (p99 f64))
+
+  ;; Members of a JSON object.
+  (type Members (list (pair str js/Json)))
+
+  ;; ---- Statistics ----
+
+  ;; Longest accepted time, 300 seconds in nanoseconds. The engine may not run for longer. It also keeps every number
+  ;; of the report finite and below 10^13, where two decimals are exact in a double's shortest text.
+  (def- longest () -> f64 3.0e11)
+
+  ;; Whole nanoseconds in an elapsed time in milliseconds. Engines count nanoseconds and divide by 10^6, so rounding
+  ;; gives their count back. The comparison is false for NaN.
+  (def nanoseconds ((ms f64)) -> (Result f64 str)
+    (let ((ns (f64* ms 1.0e6)))
+      (if (and (not (f64< ns 0.0)) (f64< ns (longest)))
+        (Ok (f64 (f64->int (f64+ ns 0.5))))
+        (Err "engine reported a time outside 0 to 300 s"))))
+
+  ;; Number(x.toFixed(2)).
+  (def- round2 ((x f64)) -> f64 (f64 (js/fixed x 2)))
+
+  ;; x added to the sorted list xs.
+  (def- insert ((x f64) (xs (list f64))) -> (list f64)
+    (if (or (null xs) (not (f64< (car xs) x))) (cons x xs) (cons (car xs) (insert x (cdr xs)))))
+
+  ;; xs in ascending order. The plan gives an arm at most 40 samples, so insertion is enough.
+  (def- sorted-list ((xs (list f64))) -> (list f64) (if (null xs) nil (insert (car xs) (sorted-list (cdr xs)))))
+
+  ;; Item of the sorted times xs at rank floor((n - 1) * percent / 100), rounded.
+  (def- percentile ((xs (list f64)) (percent i64)) -> f64
+    (round2 (nth (fx/ (fx* (fx- (len xs) 1) percent) 100) xs)))
+
+  ;; Statistics of a non-empty list of nanoseconds. A median of 0 would mean a broken
+  ;; clock, and a chart could not divide by it.
+  (def stats-of ((xs (list f64))) -> (Result Stats str)
+    (let* ((sorted (sorted-list xs)) (p50 (percentile sorted 50)))
+      (if (f64> p50 0.0) (Ok (make-stats p50 (percentile sorted 99))) (Err "median time is 0 ns"))))
+
+  ;; Nanoseconds per unit of the timed runs of an arm among runs, which start at number i of the group at pos.
+  (def- samples ((out str) (pos i64) (runs (list (pair i64 i64))) (arm i64) (i i64)) -> (Result (list f64) str)
+    (cond
+      ((null runs) (Ok nil))
+      ((not (fx= (car (car runs)) arm)) (samples out pos (cdr runs) arm (fx+ i 1)))
+      (t (let-result ((ns (nanoseconds (plan/time-at out pos i)))
+                      (more (samples out pos (cdr runs) arm (fx+ i 1))))
+           (Ok (cons (f64/ ns (f64 (cdr (car runs)))) more))))))
+
+  ;; Statistics of arm number i of group number g.
+  (def- arm-stats ((out str) (g i64) (i i64)) -> (Result Stats str)
+    (let ((group (nth g (plan/groups))))
+      (result-map-err
+        (result-and-then (samples out (plan/group-at g) (plan/group-runs group) i 0) stats-of)
+        (lambda ((e str)) -> str (cat (plan/arm-id (nth i (plan/group-arms group))) ": " e)))))
+
+  ;; Sum of the results of an arm among runs, which start at number i of the group at pos, added to acc.
+  (def- sum-results ((out str) (pos i64) (g plan/Group) (runs (list (pair i64 i64))) (arm i64) (i i64) (acc int)) -> int
+    (cond
+      ((null runs) acc)
+      ((fx= (car (car runs)) arm)
+       (sum-results out pos g (cdr runs) arm (fx+ i 1) (+ acc (plan/result-at out pos g i))))
+      (t (sum-results out pos g (cdr runs) arm (fx+ i 1) acc))))
+
+  ;; ---- Report ----
+
+  ;; Members for a pair of nanosecond percentiles times scale over a unit of so many nanoseconds.
+  (def- percentiles ((st Stats) (scale f64) (unit f64) (p50 str) (p99 str)) -> Members
+    (list (cons p50 (js/jfixed (f64/ (f64* (stats-p50 st) scale) unit) 2))
+          (cons p99 (js/jfixed (f64/ (f64* (stats-p99 st) scale) unit) 2))))
+
+  ;; Members for the percentiles per MiB of an operation on 256 KiB.
+  (def- per-mib ((st Stats)) -> Members
+    (append (percentiles st 4.0 1.0e6 "p50" "p99") (percentiles st 4.0 1.0 "p50_ns" "p99_ns")))
+
+  ;; Members for the sample counts of an arm.
+  (def- counts ((a plan/Arm)) -> Members
+    (list (cons "samples" (js/jint (plan/arm-samples a))) (cons "batch" (js/jint (plan/arm-batch a)))))
+
+  ;; Report of Wasm arm number i.
+  (def- operation ((out str) (i i64) (a plan/Arm) (st Stats)) -> (pair str js/Json)
+    (let* ((g (car (plan/groups)))
+           (sum (sum-results out (plan/group-at 0) g (append (plan/group-warmup g) (plan/group-runs g)) i 0 0)))
+      (cons (plan/arm-id a)
+            (js/JObj (append (percentiles st 1.0 1.0 "p50_ns" "p99_ns")
+                             (append (percentiles st 1.0 1000.0 "p50_us" "p99_us")
+                                     (append (percentiles st 1.0 1.0e6 "p50_ms" "p99_ms")
+                                             (append (counts a) (list (cons "sink" (js/jstr (str sum))))))))))))
+
+  ;; Reports of the Wasm arms from number i on. The one on a blob is followed by its times per MiB.
+  (def- operations ((out str) (i i64) (arms (list plan/Arm))) -> (Result Members str)
+    (if (null arms)
+      (Ok nil)
+      (let-result ((st (arm-stats out 0 i))
+                   (more (operations out (fx+ i 1) (cdr arms))))
+        (let ((rest (if (equal (plan/arm-id (car arms)) "blob_256k_stream")
+                      (cons (cons "blob_per_mib_ms" (js/JObj (per-mib st))) more)
+                      more)))
+          (Ok (cons (operation out i (car arms) st) rest))))))
+
+  ;; Report for the checked result of the job on a module of size bytes.
+  (def report ((version str) (size i64) (out str)) -> (Result str str)
+    (let-result ((blob (arm-stats out 1 0))
+                 (sig (arm-stats out 2 0))
+                 (ops (operations out 0 (plan/wasm-arms))))
+      (Ok (js/pretty
+            (js/JObj
+              (list (cons "runtime" (js/jstr (cat "node " version)))
+                    (cons "timing_scope" (js/jstr "post_init_warm_interleaved_cpu"))
+                    (cons "wasm_raw_bytes" (js/jint size))
+                    (cons "wasm_gzip_bytes" (js/JRaw (str (plan/gzip-bytes out))))
+                    (cons "pre_init_guards_passed" (js/jbool t))
+                    (cons "neg_checks_passed" (js/jbool t))
+                    (cons "node_crypto_ref"
+                      (js/JObj
+                        (list (cons "timing_scope" (js/jstr "separate_post_wasm_cpu"))
+                              (cons "blob_per_mib_ms"
+                                (js/JObj (append (per-mib blob) (counts (car (plan/blob-arms))))))
+                              (cons "ed25519_only_verify_us"
+                                (js/JObj (append (percentiles sig 1.0 1000.0 "p50" "p99")
+                                                 (append (percentiles sig 1.0 1.0 "p50_ns" "p99_ns")
+                                                         (counts (car (plan/signature-arms))))))))))
+                    (cons "ops" (js/JObj ops)))))))))

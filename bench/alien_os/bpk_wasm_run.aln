@@ -1,0 +1,89 @@
+;;; bench/alien_os/bpk_wasm_run.aln -- Run the boot, package and keystore Wasm benchmark on one JavaScript engine.
+;;; The effects behind bpk_bench_wasm.aln and run_bpk_bench.aln: read the module, copy it to a private directory, start
+;;; the engine on bpk_bench_wasm.mjs there, and read its raw result. Checks and the report are in the pure modules.
+
+(module bpk_wasm_run
+  (export bench bridge-file find-engine)
+  (import result :as res)
+  (import sh :as sh)
+  (import bpk_wasm_input :as in)
+  (import bpk_wasm_object :as obj)
+  (import bpk_wasm_plan :as plan)
+  (import bpk_wasm_report :as rep)
+
+  ;; Environment changes for a child: a value, or nil to unset.
+  (type EnvPairs (list (pair str (? str))))
+
+  ;; Bridge in the checkout.
+  (def bridge-file () -> str "bench/alien_os/bpk_bench_wasm.mjs")
+
+  ;; Largest file that is read, 16 MiB.
+  (def- size-limit () -> i64 16777216)
+
+  ;; Unwrap a checked value or raise its error.
+  (def- (need a) ((r (res/Result a str))) -> a
+    (match r ((res/Ok v) v) ((res/Err e) (error e))))
+
+  ;; Raise an error text, if any.
+  (def- must ((e (? str))) -> bool (if (null e) t (error e)))
+
+  ;; Read a regular file of at most 16 MiB. Links, devices and FIFOs are refused before any read, which might never
+  ;; end. The open flags are NOFOLLOW, NONBLOCK and REGONLY, in case the file is replaced after the check.
+  (def- read-regular ((path str)) -> str (!fs !fs-ro)
+    (let* ((st (sys-lstat path))
+           (size (if (and (not (null st)) (fx= (fxand (nth 2 st) 61440) 32768)) (nth 0 st) -1)))
+      (cond
+        ((fx< size 0) (error (cat "missing or not a regular file: " path)))
+        ((fx> size (size-limit)) (error (cat "file over " (str (size-limit)) " bytes: " path)))
+        (t (let* ((fd (fd-open path 448 0)) (text (if (fx< fd 0) "" (fd-pread fd (fx+ size 1) 0))))
+             (if (fx>= fd 0) (fd-close fd))
+             (if (and (fx>= fd 0) (fx= (len text) size))
+               text
+               (error (cat "cannot read " (str size) " bytes of " path))))))))
+
+  ;; Text without trailing spaces and line breaks.
+  (def- trimmed ((s str) (n i64)) -> str
+    (if (and (fx> n 0) (fx<= (byte s (fx- n 1)) 32)) (trimmed s (fx- n 1)) (sub s 0 n)))
+
+  ;; Run the job in dir for at most 300 seconds and return the engine's version and the raw result. --foreground keeps
+  ;; the engine in this process group, so Ctrl-C ends it too.
+  (def- run-job ((engine str) (dir str)) -> (pair str str) (!io !fs !fs-ro !exec)
+    (let* (((env EnvPairs) (list (cons "LC_ALL" "C") (cons "LANGUAGE" nil)))
+           (r (sh/exec-in-dir dir env
+                (list "timeout" "--foreground" "-k" "5" "--" "300" engine "bpk_bench_wasm.mjs" "module.wasm" "job.json"
+                      "result.bin") ""))
+           (notes (trimmed (at r 2) (len (at r 2)))))
+      (cond
+        ((fx= (at r 0) 124) (error (cat "timed out after 300 s: " engine)))
+        ((not (fx= (at r 0) 0)) (error (cat "exit " (str (at r 0)) " from " engine "\n" notes)))
+        (t (let ((version (need (in/parse-version (at r 1)))))
+             (if (not (equal notes "")) (print-err notes))
+             (cons version (read-regular (sh/path-join dir "result.bin"))))))))
+
+  ;; Copy the bridge and the audited module to dir, which is private and empty, run the job there and check the result.
+  (def- bench-in ((dir str) (engine str) (bridge str) (text str)) -> str (!io !fs !fs-ro !exec)
+    (progn
+      (write-file (sh/path-join dir "bpk_bench_wasm.mjs") (read-regular bridge))
+      (write-file (sh/path-join dir "module.wasm") text)
+      (write-file (sh/path-join dir "job.json") (plan/job))
+      (let ((r (run-job engine dir)))
+        (must (plan/check-result (cdr r) (len text)))
+        (need (rep/report (car r) (len text) (cdr r))))))
+
+  ;; Benchmark report as JSON text for the module in file. engine is an absolute path. Raises on any failed check.
+  (def bench ((engine str) (bridge str) (file str)) -> str (!io !fs !fs-ro !exec !try)
+    (let ((text (read-regular file)))
+      (must (let ((e (obj/audit text (plan/function-names)))) (if (null e) nil (cat file ": " e))))
+      (sh/with-temp-dir "bpk_wasm"
+        (lambda ((dir str)) -> str
+          (let ((full (sh/abs-path dir)))
+            (if (null full)
+              (error "cannot resolve the temporary directory")
+              (bench-in full engine bridge text)))))))
+
+  ;; Absolute path of an engine given as a path or as a name on PATH.
+  (def find-engine ((name str)) -> str (!fs-ro !exec)
+    (let ((path (if (fx< (string-find name "/" 0) 0) (sh/which name) (sh/abs-path name))))
+      (if (or (null path) (not (sh/file-p path)) (not (sh/exec-p path)))
+        (error (cat "engine not found: " name))
+        path))))

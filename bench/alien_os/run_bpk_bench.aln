@@ -2,15 +2,18 @@
 ;;; bench/alien_os/run_bpk_bench.aln -- End-to-end benchmark & SVG generator for AlienOS Boot, Packages & Keystore (bpk-6)
 ;;;
 ;;; Runs bench/alien_os/bpk_bench.aln (native x86-64 -O2), compiles examples/alien_os/bpk_wasm.aln to wasm32-web
-;;; and runs bench/alien_os/bpk_bench_wasm.mjs ([SKIP] ONLY when node is absent; build/runtime failures fail closed),
+;;; and times it as bench/alien_os/bpk_bench_wasm.aln does ([SKIP] ONLY when node is absent; build/runtime failures fail closed),
 ;;; collects ELF64 -O2 -g .o .text deltas and live defined-symbol crypto audit on T0/T1 + real stage1.aln,
 ;;; parses outputs strictly via sjson, evaluates targets in raw nanoseconds, writes bpk_results.json, and renders
 ;;; mobile-compliant light/dark SVGs (bpk_bench_{light,dark}.svg).
 ;;; Usage: bench/alien_os/run_bpk_bench.aln [--out-dir bench/alien_os]
 
+(import result :as res)
+(import result_io :as rio)
 (import str :as s)
 (import sh :as sh)
 (import sjson :as sj)
+(import bpk_wasm_run :as wr)
 
 ;; ---------------------------------------------------------------------------
 ;; Bounds-checked ELF64 .o .text & defined-symbol (.symtab) reader
@@ -890,12 +893,19 @@
                   (fx>= (at p-t2h 1) 0) (fx>= (at p-t2n 1) 0) (fx>= (at p-t2t 1) 0) (fx>= (at p-t3h 1) 0) (fx>= (at p-s1 1) 0))))
     (cons ok (vec p-bare p-acc p-t0 p-t1 p-t1u p-t2h p-t2n p-t2t p-t3h p-s1))))
 
+;; Time the module in wasm-o on Node with the code of bpk_bench_wasm.aln: (vec exit-status report error).
+(def- run-wasm-bench ((root str) (wasm-o str)) -> (tuple i64 str str) (!io !fs !fs-ro !exec !try)
+  (match (rio/try-result
+           (lambda () -> str (wr/bench (wr/find-engine "node") (sh/path-join root (wr/bridge-file)) wasm-o)))
+    ((res/Ok report) (vec 0 report ""))
+    ((res/Err e) (vec 1 "" e))))
+
 ;; ---------------------------------------------------------------------------
 ;; Main driver
 ;; ---------------------------------------------------------------------------
 
 ;; Run native & Wasm32 bpk-6 benchmarks, audit ELF64 .o probes, write bpk_results.json and SVGs.
-(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec)
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
   (let ((rcwd (sh/cwd)))
     (if (null rcwd) (progn (print-err "[FAIL] run_bpk_bench: cwd failed") 1)
       (let* ((root rcwd)
@@ -938,7 +948,7 @@
                         (run-w (cond
                                  ((not (fx= rc-w 0)) (vec 1 "" "wasm32 compile failed"))
                                  (w-skip (vec 0 "" ""))
-                                 (t (sh/exec-cmd (list nd-p (sh/path-join root "bench/alien_os/bpk_bench_wasm.mjs") wasm-o) ""))))
+                                 (t (run-wasm-bench root wasm-o))))
                         (w-dec (cond
                                  (w-skip (cons 'ok (put (map) "skipped" (sj/json-true))))
                                  ((fx= (at run-w 0) 0) (sj/decode (at run-w 1)))

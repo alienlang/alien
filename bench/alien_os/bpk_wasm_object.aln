@@ -1,0 +1,68 @@
+;;; bench/alien_os/bpk_wasm_object.aln -- Audit of the Wasm module under test for bpk_bench_wasm.aln.
+;;; Pure (--caps none). The section envelope is checked by lib/wasm_bin.aln. This reads the import and export sections,
+;;; so that a wrong file is refused before an engine starts. The engine validates the function bodies.
+
+(module bpk_wasm_object
+  (export audit)
+  (import macros)
+  (import result)
+  (import wasm_bin :as wb)
+
+  ;; Body [pos, end) of a section.
+  (struct Span (pos i64) (end i64))
+
+  ;; Body of the section with the given id in a module with a valid envelope, or nil. Sections start at pos.
+  (def- section ((text str) (pos i64) (id i64)) -> (? Span)
+    (if (fx>= pos (len text))
+      nil
+      (bind ((size i64) (body i64)) (wb/rd-u32 text (fx+ pos 1) (len text))
+        (if (fx= (byte text pos) id) (make-span body (fx+ body size)) (section text (fx+ body size) id)))))
+
+  ;; Entry count at the start of a section, with the position after it. An absent section has no entries.
+  (def- entries ((text str) (s (? Span))) -> (Result (pair i64 i64) str)
+    (if (null s)
+      (Ok (cons 0 0))
+      (bind ((n i64) (next i64)) (wb/rd-u32 text (span-pos s) (span-end s))
+        (if (fx< next 0) (Err (wb/rd-err next "entry count" (span-pos s))) (Ok (cons n next))))))
+
+  ;; Names of the exported functions among n exports at pos, before end, added to acc.
+  (def- functions ((text str) (pos i64) (end i64) (n i64) (acc (map str bool))) -> (Result (map str bool) str)
+    (if (fx= n 0)
+      (if (fx= pos end) (Ok acc) (Err "trailing bytes in the export section"))
+      (bind ((name str) (kind i64)) (wb/rd-name text pos end)
+        (if (or (fx< kind 0) (fx>= kind end))
+          (Err (wb/rd-err (if (fx< kind 0) kind -1) "export" pos))
+          (bind ((_index i64) (next i64)) (wb/rd-u32 text (fx+ kind 1) end)
+            (if (fx< next 0)
+              (Err (wb/rd-err next "export index" kind))
+              (functions text next end (fx- n 1) (if (fx= (byte text kind) 0) (put acc name t) acc))))))))
+
+  ;; First name that is not among the exported functions, or nil.
+  (def- missing ((names (list str)) (found (map str bool))) -> (? str)
+    (cond ((null names) nil) ((has found (car names)) (missing (cdr names) found)) (t (car names))))
+
+  ;; Exported functions of the module text.
+  (def- exported ((text str)) -> (Result (map str bool) str)
+    (let ((s (section text 8 7)))
+      (let-result ((n (entries text s)))
+        (functions text (cdr n) (if (null s) 0 (span-end s)) (car n) (map)))))
+
+  ;; Error for a module text with a valid envelope that imports something or has bytes after an import count of 0.
+  (def- no-imports ((text str)) -> (Result bool str)
+    (let ((s (section text 8 2)))
+      (let-result ((n (entries text s)))
+        (cond
+          ((fx> (car n) 0) (Err (cat "module has " (str (car n)) " imports, want none")))
+          ((and (not (null s)) (fx< (cdr n) (span-end s))) (Err "trailing bytes in the import section"))
+          (t (Ok t))))))
+
+  ;; Error for the module text unless it is a well-formed Wasm module that imports nothing and exports every named
+  ;; function, or nil.
+  (def audit ((text str) (names (list str))) -> (? str)
+    (match (let-result ((_size (wb/wasm-validate-envelope text nil))
+                        (_none (no-imports text))
+                        (found (exported text)))
+             (let ((absent (missing names found)))
+               (if (null absent) (Ok t) (Err (cat "module does not export the function " absent)))))
+      ((Ok _) nil)
+      ((Err e) e))))
