@@ -107,31 +107,28 @@
   (defmacro scatter-at-64k (out adj k x)
     `(let ((_v (fxand (i32-vec-ref ,adj ,k) 65535))) (f64-vec-set ,out _v (f64+ (f64-vec-ref ,out _v) ,x))))
 
+  ;; Unrolled 8-edge scatter block over adj[base..base+7] binding base and x once (identical IR to 8 inline steps).
+  (defmacro scatter8 (op out adj base x)
+    `(let* ((b# ,base) (x# ,x)
+            ((s1# !f64-vec) (,op ,out ,adj b# x#))
+            ((s2# !f64-vec) (,op s1# ,adj (fx+ b# 1) x#))
+            ((s3# !f64-vec) (,op s2# ,adj (fx+ b# 2) x#))
+            ((s4# !f64-vec) (,op s3# ,adj (fx+ b# 3) x#))
+            ((s5# !f64-vec) (,op s4# ,adj (fx+ b# 4) x#))
+            ((s6# !f64-vec) (,op s5# ,adj (fx+ b# 5) x#))
+            ((s7# !f64-vec) (,op s6# ,adj (fx+ b# 6) x#)))
+       (,op s7# ,adj (fx+ b# 7) x#)))
+
   ;; 0-BCE 6-GP-param zero-spill 2-vertex (16-edge) scatter over contiguous degree-8 [u, end) into >=65536-lane out.
   (def- rank-deg8-fast-64k ((out !f64-vec) (scale f64) (adj i32-vec) (cur &f64-vec)
                             (u i64) (end i64) (delta i64)) -> !f64-vec
     (cond
       ((fx< (f64-vec-len out) 65536) (rank-deg8-fast out scale adj cur u end delta))
       ((fx>= (fx+ u 1) end) (rank-deg8-fast out scale adj cur u end delta))
-      (t
-       (let* ((base (fx+ delta (fxshl u 3))) (x0 (f64* scale (f64-vec-ref cur u)))
-              ((o1 !f64-vec) (scatter-at-64k out adj base x0))
-              ((o2 !f64-vec) (scatter-at-64k o1 adj (fx+ base 1) x0))
-              ((o3 !f64-vec) (scatter-at-64k o2 adj (fx+ base 2) x0))
-              ((o4 !f64-vec) (scatter-at-64k o3 adj (fx+ base 3) x0))
-              ((o5 !f64-vec) (scatter-at-64k o4 adj (fx+ base 4) x0))
-              ((o6 !f64-vec) (scatter-at-64k o5 adj (fx+ base 5) x0))
-              ((o7 !f64-vec) (scatter-at-64k o6 adj (fx+ base 6) x0))
-              ((o8 !f64-vec) (scatter-at-64k o7 adj (fx+ base 7) x0))
-              (x1 (f64* scale (f64-vec-ref cur (fx+ u 1))))
-              ((p1 !f64-vec) (scatter-at-64k o8 adj (fx+ base 8) x1))
-              ((p2 !f64-vec) (scatter-at-64k p1 adj (fx+ base 9) x1))
-              ((p3 !f64-vec) (scatter-at-64k p2 adj (fx+ base 10) x1))
-              ((p4 !f64-vec) (scatter-at-64k p3 adj (fx+ base 11) x1))
-              ((p5 !f64-vec) (scatter-at-64k p4 adj (fx+ base 12) x1))
-              ((p6 !f64-vec) (scatter-at-64k p5 adj (fx+ base 13) x1))
-              ((p7 !f64-vec) (scatter-at-64k p6 adj (fx+ base 14) x1)))
-         (rank-deg8-fast-64k (scatter-at-64k p7 adj (fx+ base 15) x1) scale adj cur (fx+ u 2) end delta)))))
+      (t (let* ((base (fx+ delta (fxshl u 3)))
+                ((o8 !f64-vec) (scatter8 scatter-at-64k out adj base (f64* scale (f64-vec-ref cur u)))))
+           (rank-deg8-fast-64k (scatter8 scatter-at-64k o8 adj (fx+ base 8) (f64* scale (f64-vec-ref cur (fx+ u 1))))
+             scale adj cur (fx+ u 2) end delta)))))
 
   ;; Copies the first n lanes of padded rank vector src into an exact length-n output f64-vec.
   (def- trim-f64-vec ((src f64-vec) (i i64) (n i64) (out !f64-vec)) -> f64-vec
@@ -142,15 +139,8 @@
   (def- rank-deg8-fast ((out !f64-vec) (scale f64) (adj i32-vec) (cur &f64-vec)
                         (u i64) (end i64) (delta i64)) -> !f64-vec
     (if (fx>= u end) out
-      (let* ((base (fx+ delta (fxshl u 3))) (x (f64* scale (f64-vec-ref cur u)))
-             ((o1 !f64-vec) (scatter-at out adj base x))
-             ((o2 !f64-vec) (scatter-at o1 adj (fx+ base 1) x))
-             ((o3 !f64-vec) (scatter-at o2 adj (fx+ base 2) x))
-             ((o4 !f64-vec) (scatter-at o3 adj (fx+ base 3) x))
-             ((o5 !f64-vec) (scatter-at o4 adj (fx+ base 4) x))
-             ((o6 !f64-vec) (scatter-at o5 adj (fx+ base 5) x))
-             ((o7 !f64-vec) (scatter-at o6 adj (fx+ base 6) x)))
-        (rank-deg8-fast (scatter-at o7 adj (fx+ base 7) x) scale adj cur (fx+ u 1) end delta))))
+      (rank-deg8-fast (scatter8 scatter-at out adj (fx+ delta (fxshl u 3)) (f64* scale (f64-vec-ref cur u)))
+        scale adj cur (fx+ u 1) end delta)))
 
   ;; Fused 0-BCE 1x flat scatter over unit-weight CSR rows [u, end) into >=65536-lane out (0 out[v] BCE, 0 odd-tail
   ;; branch mispredicts, 0 per-vertex BCE preheaders, 0 off[u] reloads, 0 div-deg mispredicts; 0-ULP bit-exact scatter).
@@ -1017,12 +1007,6 @@
     (if (fx>= k 56) row
       (bp-row-set1! (f64-vec-set row k (f64-vec-ref src (fx+ s0 k))) src s0 (fx+ k 1))))
 
-  ;; Initializes nursery 56-lane L1d row from 2 active neighbor rows in strict left-to-right order.
-  (def- bp-row-set2! ((row !f64-vec) (src &f64-vec) (s0 i64) (s1 i64) (k i64)) -> !f64-vec
-    (if (fx>= k 56) row
-      (bp-row-set2! (f64-vec-set row k (f64+ (f64-vec-ref src (fx+ s0 k)) (f64-vec-ref src (fx+ s1 k))))
-        src s0 s1 (fx+ k 1))))
-
   ;; Initializes nursery 56-lane L1d row from 3 active neighbor rows in strict left-to-right order (6 GP params, 0 spills).
   (def- bp-row-set3! ((row !f64-vec) (src &f64-vec) (s0 i64) (s1 i64) (s2 i64) (k i64)) -> !f64-vec
     (if (fx>= k 56) row
@@ -1061,7 +1045,7 @@
       (cond
         ((fx= st 0) (f64-vec-set row 56 0.0))
         ((fx= st 1) (f64-vec-set (bp-row-set1! row buf s0 0) 56 1.0))
-        ((fx= st 2) (f64-vec-set (bp-row-set2! row buf s0 s1 0) 56 1.0))
+        ((fx= st 2) (f64-vec-set (bp-row-add1! (bp-row-set1! row buf s0 0) buf s1 0) 56 1.0))
         ((fx= st 4) (f64-vec-set row 56 1.0))
         ((fx= st 5) (f64-vec-set (bp-row-add1! row buf s0 0) 56 1.0))
         (t          (f64-vec-set (bp-row-add2! row buf s0 s1 0) 56 1.0)))
@@ -1166,7 +1150,31 @@
             (bp-rev-fin! (f64-vec-set (f64-vec-set buf (fx+ cvb k0) q0) (fx+ cvb k1) q1)
               row cvb sigb out-u (fxand m1 (fx- m1 1)) (f64+ (f64+ acc du0) du1)))))))
 
+  ;; 5-GP-param 0-TLS Loop-BCE leaf summing single active lane k across adj[p..end) (inactive buf lanes are +0.0).
+  (def- bp-pull-1 ((acc f64) (buf &f64-vec) (adj &i32-vec) (p i64) (end i64) (sk i64)) -> f64
+    (if (fx>= p end) acc
+      (bp-pull-1 (f64+ acc (f64-vec-ref buf (fx+ sk (fx* (i32-vec-ref adj p) 56)))) buf adj (fx+ p 1) end sk)))
+
+  ;; 6-GP-param 0-TLS Loop-BCE leaf summing two active lanes (k0, k0 + d1) across adj[p..end) (inactive buf lanes are +0.0).
+  (def- bp-pull-2 ((a0 f64) (a1 f64) (buf &f64-vec) (adj &i32-vec) (p i64) (end i64) (sk0 i64) (d1 i64)) -> (values f64 f64)
+    (if (fx>= p end) (values a0 a1)
+      (let ((base (fx+ sk0 (fx* (i32-vec-ref adj p) 56))))
+        (bp-pull-2 (f64+ a0 (f64-vec-ref buf base)) (f64+ a1 (f64-vec-ref buf (fx+ base d1)))
+          buf adj (fx+ p 1) end sk0 d1))))
+
+  ;; 6-GP-param 0-TLS Loop-BCE leaf summing 3 or 4 active lanes (k0 + 0, d1, d2, d3) across adj[p..end) (inactive buf lanes are +0.0).
+  (def- bp-pull-4 ((a0 f64) (a1 f64) (a2 f64) (a3 f64) (buf &f64-vec) (adj &i32-vec)
+                   (p i64) (end i64) (sk0 i64) (d123 i64)) -> (values f64 f64 f64 f64)
+    (if (fx>= p end) (values a0 a1 a2 a3)
+      (let ((base (fx+ sk0 (fx* (i32-vec-ref adj p) 56))))
+        (bp-pull-4 (f64+ a0 (f64-vec-ref buf base))
+                   (f64+ a1 (f64-vec-ref buf (fx+ base (fxand d123 63))))
+                   (f64+ a2 (f64-vec-ref buf (fx+ base (fxand (fxshr d123 6) 63))))
+                   (f64+ a3 (f64-vec-ref buf (fx+ base (fxshr d123 12))))
+                   buf adj (fx+ p 1) end sk0 d123))))
+
   ;; Unified level sweeper for forward sigma (fwd=t) and reverse backprop/leaf init (fwd=nil; pull-base < 0 skips pull).
+  ;; For sparse masks popcnt(fv) <= 4 (40%+ of vertex-layers), fills active row[k] lanes directly via 0-TLS Loop-BCE leaves.
   (def- bp-lvl! ((buf !f64-vec) (row !f64-vec) (bm &i64-vec) (off &i32-vec) (adj &i32-vec)
                  (v i64) (n i64) (act-base i64) (pull-base i64) (src0 i64) (dst0 i64) (nb i64) (fwd bool)) -> !f64-vec
     (if (fx>= v n) buf
@@ -1177,8 +1185,25 @@
             (if (fx< pull-base 0)
               (bp-lvl! (bp-rev-leaf! buf (fx+ dst0 vb) (fx+ sig0 vb) fv) row bm off adj
                 (fx+ v 1) n act-base pull-base src0 dst0 nb fwd)
-              (let* (((r1 !f64-vec) (bp-pull-u! row buf bm adj (i32-vec-ref off v) (i32-vec-ref off (fx+ v 1)) fv pull-base src0 0 0 0))
+              (let* ((lo (i32-vec-ref off v)) (hi (i32-vec-ref off (fx+ v 1)))
+                     (f1 (fxand fv (fx- fv 1))) (f2 (fxand f1 (fx- f1 1))) (f3 (fxand f2 (fx- f2 1)))
                      (out0 (fx+ sig0 nb))
+                     ((r1 !f64-vec)
+                      (cond
+                        ((fx= f1 0)
+                         (let ((k0 (i64-ctz fv)))
+                           (f64-vec-set (f64-vec-set row k0 (bp-pull-1 0.0 buf adj lo hi (fx+ src0 k0))) 56 1.0)))
+                        ((fx= f2 0)
+                         (let ((k0 (i64-ctz fv)) (k1 (i64-ctz f1)))
+                           (mv-let (s0 s1) (bp-pull-2 0.0 0.0 buf adj lo hi (fx+ src0 k0) (fx- k1 k0))
+                             (f64-vec-set (f64-vec-set (f64-vec-set row k0 s0) k1 s1) 56 1.0))))
+                        ((fx= (fxand f3 (fx- f3 1)) 0)
+                         (let* ((k0 (i64-ctz fv)) (k1 (i64-ctz f1)) (k2 (i64-ctz f2))
+                                (k3 (if (fx= f3 0) k2 (i64-ctz f3)))
+                                (d123 (fxor (fxshl (fx- k3 k0) 12) (fxor (fxshl (fx- k2 k0) 6) (fx- k1 k0)))))
+                           (mv-let (s0 s1 s2 s3) (bp-pull-4 0.0 0.0 0.0 0.0 buf adj lo hi (fx+ src0 k0) d123)
+                             (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set row k0 s0) k1 s1) k2 s2) k3 s3) 56 1.0))))
+                        (t (bp-pull-u! row buf bm adj lo hi fv pull-base src0 0 0 0))))
                      (inited (f64> (f64-vec-ref r1 56) 0.5))
                      ((r2 !f64-vec) (if (and fwd (not inited)) (fill-const r1 0.0 0 56) r1))
                      ((b1 !f64-vec)

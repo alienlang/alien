@@ -326,7 +326,11 @@
              (let* ((nv32 (if (and (not exact) (fx= (fxand u 4278190080) 0))
                             0
                             (fxor (fxand u 4278255360) (fxor (fxshl (fxand u 255) 16) (fxand (fxshr u 16) 255)))))
-                    (pr (pal-probe dict (fib-hash-bucket nv32) nv32 0 (if (fx< rem mp-left) rem mp-left))))
+                    (bkt (fib-hash-bucket nv32))
+                    (e0 (i64-vec-ref dict bkt))
+                    (pr (if (or (fx= e0 0) (fx= (fxshr e0 9) nv32))
+                          (fxor 1024 bkt)
+                          (pal-probe dict (fxand (fx+ bkt 1) 1023) nv32 1 (if (fx< rem mp-left) rem mp-left)))))
                (if (fx< pr 0)
                  (if (fx<= rem mp-left)
                    (make-palres -1 colors indices 0)
@@ -786,20 +790,23 @@
   ;; Result of Preset-0 forward predictor pass (residuals, predictor sub-image, remaining work).
   (struct PredP0Res (out i32-vec) (psub i32-vec) (rem i64))
 
-  ;; Shared constant-alpha 16x16 tile predictor dispatch for opaque & const-alpha tiles (saves duplicate AArch64 -Os .text!).
-  (def- apply-tile-op-raw! ((bm i64) (raw u8-vec) (w4 i64) (i0 i64) (i1 i64) (o0 i64) (geom i64) (out !i32-vec)) -> !i32-vec
-    (case bm
-      (1 (tile-m1-raw! raw i0 i1 geom (u8-vec-u32-at raw (fx- o0 4)) out))
-      (2 (tile-m2-raw! raw w4 i0 i1 geom out))
-      (7 (tile-m7-raw! raw i0 i1 geom (u8-vec-u32-at raw (fx- o0 4)) out))
-      (11 (tile-m11-raw! out raw i0 i1 geom
-                         (fxor (fxshl (fxand (u8-vec-u32-at raw (fx- o0 4)) 16777215) 24)
-                               (fxand (u8-vec-u32-at raw (fx- (fx- o0 w4) 4)) 16777215))))
-      (else (let ((l (u8-vec-u32-at raw (fx- o0 4))) (tl (u8-vec-u32-at raw (fx- (fx- o0 w4) 4))))
-              (tile-m12-raw! out raw i0 i1 geom
-                             (fx- (fxand l 255) (fxand tl 255))
-                             (fx- (fxand (fxshr l 8) 255) (fxand (fxshr tl 8) 255))
-                             (fx- (fxand (fxshr l 16) 255) (fxand (fxshr tl 16) 255)))))))
+  ;; Shared 6-GP-param constant-alpha 16x16 tile predictor dispatch (zero TLS spills, zero .data jump table).
+  (def- apply-tile-op-raw! ((bm i64) (raw u8-vec) (i0 i64) (i1 i64) (geom i64) (out !i32-vec)) -> !i32-vec
+    (let ((w4 (fxshr geom 25)) (o0 (fxshl i0 2)))
+      (cond
+        ((fx= bm 12)
+         (let ((l (u8-vec-u32-at raw (fx- o0 4))) (tl (u8-vec-u32-at raw (fx- (fx- o0 w4) 4))))
+           (tile-m12-raw! out raw i0 i1 geom
+                          (fx- (fxand l 255) (fxand tl 255))
+                          (fx- (fxand (fxshr l 8) 255) (fxand (fxshr tl 8) 255))
+                          (fx- (fxand (fxshr l 16) 255) (fxand (fxshr tl 16) 255)))))
+        ((fx= bm 11)
+         (tile-m11-raw! out raw i0 i1 geom
+                        (fxor (fxshl (fxand (u8-vec-u32-at raw (fx- o0 4)) 16777215) 24)
+                              (fxand (u8-vec-u32-at raw (fx- (fx- o0 w4) 4)) 16777215))))
+        ((fx= bm 7) (tile-m7-raw! raw i0 i1 geom (u8-vec-u32-at raw (fx- o0 4)) out))
+        ((fx= bm 2) (tile-m2-raw! raw w4 i0 i1 geom out))
+        (t (tile-m1-raw! raw i0 i1 geom (u8-vec-u32-at raw (fx- o0 4)) out)))))
 
   ;; Walks preset-0 16x16 tiles directly on raw RGBA8 (alpha?=nil opaque, alpha?=t checks constant-alpha to reuse opaque fast path).
   (def- pred-tiles-p0-raw! ((raw u8-vec) (w i64) (h i64) (tw i64) (th i64) (tx i64) (ty i64)
@@ -832,7 +839,7 @@
                       ((out1 !i32-vec)
                        (if const-a
                          (let ((geom (fxor (fxshl w4 25) (fxor (fxshl (fx- w cols) 10) (fxor (fxshl cols 5) rows)))))
-                           (apply-tile-op-raw! bm raw w4 i0 i1 o0 geom out))
+                           (apply-tile-op-raw! bm raw i0 i1 geom out))
                          (let ((geom (fxor (fxshl (fx- w cols) 16) (fxor (fxshl cols 5) rows))))
                            (pred-apply-p0-raw-a-tile! raw w4 bm i0 i1 geom out))))
                       ((psub1 !i32-vec) (i32-vec-set psub (fx+ (fx* ty tw) tx) (fxor -16777216 (fxshl bm 8)))))
@@ -968,104 +975,89 @@
             ((__h3 !i32-vec) (inc-h31 __h2 (fx+ 8984 (fxand __p 255)))))
        (inc-h31 __h3 (fx+ 9240 (fxand (fxshr __p 24) 255)))))
 
-  ;; Cold exit helper writing (i, ntok) into ht[slot..slot+2) for lz-p0-{op,alpha}-skip! (avoids duplicate exit blocks at -Os).
-  (def- lz-skip-done! ((ht !i32-vec) (slot i64) (i i64) (ntok i64)) -> !i32-vec
-    (i32-vec-set (i32-vec-set ht slot i) (fx+ slot 1) ntok))
-
-  ;; Zero-call 5-GP-param self-recursive 3-pixel fast-skip leaf for sustained miss streaks (miss >= 16, i >= 1).
-  ;; Hoists loop-invariant ht/src length checks to the first cond arm; writes (i, ntok) into ht[5440..5442).
-  (def- lz-p0-op-skip! ((ht !i32-vec) (src i32-vec) (n2 i64) (i i64) (ntok i64)) -> !i32-vec
-    (cond
-      ((or (fx< (i32-vec-len ht) (fx+ n2 5444)) (fx< (i32-vec-len src) (fx+ n2 2)) (fx< n2 0))
-       (lz-skip-done! ht 5440 i ntok))
-      ((or (fx>= i n2) (fx>= ntok (fx+ n2 5442)) (fx< ntok 5442) (fx< i 1))
-       (lz-skip-done! ht 5440 i ntok))
-      (t
-       (let* ((px0 (i32-vec-ref src i))
-              (px1 (i32-vec-ref src (fx+ i 1)))
-              (px2 (i32-vec-ref src (fx+ i 2)))
-              (hv (fxand (fxshr (fx* (fxxor px0 (fxxor (fxshl px1 7) (fxshl px2 14))) 2654435) 18) 4095))
-              (tag (fxand (fxxor px0 (fxshr px1 7)) 63))
-              (e1 (i32-vec-ref ht hv)))
-         (if (and (or (not (fx= px0 px1)) (not (fx= (i32-vec-ref src (fx- i 1)) px0)))
-                  (or (not (fx= (fxshr e1 25) tag)) (fx= e1 0)))
-           (let* (((h1 !i32-vec) (i32-vec-set ht hv (fxor (fxshl tag 25) (fx+ i 1))))
-                  ((h2 !i32-vec) (emit-op-px h1 px0 ntok))
-                  ((h3 !i32-vec) (emit-op-px h2 px1 (fx+ ntok 1))))
-             (lz-p0-op-skip! (emit-op-px h3 px2 (fx+ ntok 2)) src n2 (fx+ i 3) (fx+ ntok 3)))
-           (lz-skip-done! ht 5440 i ntok))))))
+  ;; Zero-call 5-GP-param Loop-BCE 3-pixel fast-skip leaf for sustained opaque miss streaks (miss >= 16, diff = ntok - i).
+  ;; Caller validated ht/src lengths and i >= 1; single linear IV i -> i + 3 enables full Loop-BCE; writes stop i to ht[5440].
+  (def- lz-p0-op-skip! ((ht !i32-vec) (src i32-vec) (n2 i64) (i i64) (diff i64)) -> !i32-vec
+    (if (fx>= i n2)
+      (i32-vec-set ht 5440 i)
+      (let* ((px0 (i32-vec-ref src i))
+             (px1 (i32-vec-ref src (fx+ i 1)))
+             (px2 (i32-vec-ref src (fx+ i 2)))
+             (hv (fxand (fxshr (fx* (fxxor px0 (fxxor (fxshl px1 7) (fxshl px2 14))) 2654435) 18) 4095))
+             (tag (fxand (fxxor px0 (fxshr px1 7)) 63))
+             (e1 (i32-vec-ref ht hv)))
+        (if (and (or (not (fx= px0 px1)) (not (fx= (i32-vec-ref src (fx- i 1)) px0)))
+                 (or (not (fx= (fxshr e1 25) tag)) (fx= e1 0)))
+          (let* ((pos (fx+ i diff))
+                 ((h1 !i32-vec) (i32-vec-set ht hv (fxor (fxshl tag 25) (fx+ i 1))))
+                 ((h2 !i32-vec) (emit-op-px h1 px0 pos))
+                 ((h3 !i32-vec) (emit-op-px h2 px1 (fx+ pos 1))))
+            (lz-p0-op-skip! (emit-op-px h3 px2 (fx+ pos 2)) src n2 (fx+ i 3) diff))
+          (i32-vec-set ht 5440 i)))))
 
   ;; Cold error constructor for merged ht LZ77 loops (non-acyclic so -Os keeps lz-p0-{op,alpha}-loop! compact).
   (def- lz-op-fail ((ht !i32-vec) (code i64)) -> LzOpRes
     (if (fx< (i32-vec-len ht) 0) (lz-op-fail ht code) (let ((f ht)) (make-lzopres f f code))))
 
   ;; L1D-hot 7-parameter self-recursive Preset-0 opaque LZ77 + histogram over merged ht ([0..5440) hh | [5442..) tok).
-  ;; Delegates miss >= 16 streaks to zero-call 5-param leaf lz-p0-op-skip! (strict O(1) stack on --wasm-no-tail-call!).
+  ;; Delegates miss >= 16 streaks to 5-GP-param Loop-BCE leaf lz-p0-op-skip! (zero per-pixel length rechecks; O(1) Wasm stack).
   (def- lz-p0-op-loop! ((ht !i32-vec) (cfg LzCfg) (src i32-vec) (n2 i64) (i i64)
                         (ntok i64) (miss i64)) -> LzOpRes
-    (cond
-      ((fx>= i n2) (lz-p0-op-tail! src i (lzcfg-n cfg) ntok ht))
-      ((or (fx< (i32-vec-len ht) (fx+ n2 5444))
-           (fx< (i32-vec-len src) (fx+ n2 2)) (fx>= ntok (fx+ n2 5442)) (fx< ntok 5442) (fx< i 0))
-       (lz-op-fail ht -1))
-      (t
-       (let* ((px0 (i32-vec-ref src i))
-              (px1 (i32-vec-ref src (fx+ i 1)))
-              (px2 (i32-vec-ref src (fx+ i 2)))
-              (hv (fxand (fxshr (fx* (fxxor px0 (fxxor (fxshl px1 7) (fxshl px2 14))) 2654435) 18) 4095))
-              (tag (fxand (fxxor px0 (fxshr px1 7)) 63))
-              (e1 (i32-vec-ref ht hv))
-              (htval (fxor (fxshl tag 25) (fx+ i 1)))
-              (rle? (and (fx= px0 px1) (fx> i 0) (fx= (i32-vec-ref src (fx- i 1)) px0)))
-              (hit (if (and (not rle?) (or (not (fx= (fxshr e1 25) tag)) (fx= e1 0)))
-                     0
-                     (lz-p0-try-match cfg src i px0 px1 px2 e1 rle?))))
-         (if (fx> hit 0)
-           (let* ((bl (fxshr hit 18))
-                  (dcode (fxand hit 262143))
-                  ((h1 !i32-vec) (i32-vec-set ht hv htval))
-                  ((h2 !i32-vec) (inc-h31 h1 (fx+ 4352 (eh/prefix-sym bl))))
-                  ((h3 !i32-vec) (inc-h31 h2 (fx+ 5400 (eh/prefix-sym dcode)))))
-             (lz-p0-op-loop! (i32-vec-set h3 ntok (fx- -1 (fxor (fxshl (fx- bl 2) 17) dcode))) cfg src n2 (fx+ i bl) (fx+ ntok 1) 0))
-           (let* (((h1 !i32-vec) (emit-op-px (i32-vec-set ht hv htval) px0 ntok))
-                  (m1 (fx+ miss 1)))
-             (if (fx>= m1 16)
-               (let* (((hs !i32-vec) (lz-p0-op-skip! h1 src n2 (fx+ i 1) (fx+ ntok 1)))
-                      (i2 (i32-vec-ref hs 5440))
-                      (nt2 (i32-vec-ref hs 5441)))
-                 (lz-p0-op-loop! hs cfg src n2 i2 nt2 16))
-               (lz-p0-op-loop! h1 cfg src n2 (fx+ i 1) (fx+ ntok 1) m1))))))))
+    (if (fx>= i n2)
+      (lz-p0-op-tail! src i (lzcfg-n cfg) ntok ht)
+      (let* ((px0 (i32-vec-ref src i))
+             (px1 (i32-vec-ref src (fx+ i 1)))
+             (px2 (i32-vec-ref src (fx+ i 2)))
+             (hv (fxand (fxshr (fx* (fxxor px0 (fxxor (fxshl px1 7) (fxshl px2 14))) 2654435) 18) 4095))
+             (tag (fxand (fxxor px0 (fxshr px1 7)) 63))
+             (e1 (i32-vec-ref ht hv))
+             (htval (fxor (fxshl tag 25) (fx+ i 1)))
+             (rle? (and (fx= px0 px1) (fx> i 0) (fx= (i32-vec-ref src (fx- i 1)) px0)))
+             (hit (if (and (not rle?) (or (not (fx= (fxshr e1 25) tag)) (fx= e1 0)))
+                    0
+                    (lz-p0-try-match cfg src i px0 px1 px2 e1 rle?))))
+        (if (fx> hit 0)
+          (let* ((bl (fxshr hit 18))
+                 (dcode (fxand hit 262143))
+                 ((h1 !i32-vec) (i32-vec-set ht hv htval))
+                 ((h2 !i32-vec) (inc-h31 h1 (fx+ 4352 (eh/prefix-sym bl))))
+                 ((h3 !i32-vec) (inc-h31 h2 (fx+ 5400 (eh/prefix-sym dcode)))))
+            (lz-p0-op-loop! (i32-vec-set h3 ntok (fx- -1 (fxor (fxshl (fx- bl 2) 17) dcode))) cfg src n2 (fx+ i bl) (fx+ ntok 1) 0))
+          (let* (((h1 !i32-vec) (emit-op-px (i32-vec-set ht hv htval) px0 ntok))
+                 (m1 (fx+ miss 1)))
+            (if (fx>= m1 16)
+              (let* ((diff (fx- ntok i))
+                     ((hs !i32-vec) (lz-p0-op-skip! h1 src n2 (fx+ i 1) diff))
+                     (i2 (i32-vec-ref hs 5440)))
+                (lz-p0-op-loop! hs cfg src n2 i2 (fx+ i2 diff) 16))
+              (lz-p0-op-loop! h1 cfg src n2 (fx+ i 1) (fx+ ntok 1) m1)))))))
 
-  ;; Entry wrapper establishing static length refinements for merged ht ([0..5440) hh | [5442..5442+n) tok) and src.
+  ;; Entry wrapper validating static lengths for merged ht ([0..5440) hh | [5442..5442+n) tok) and src once.
   (def- lz-p0-op-fused! ((cfg LzCfg) (src i32-vec) (n2 i64) (ht !i32-vec)) -> LzOpRes
-    (if (and (fx>= (i32-vec-len ht) (fx+ n2 5444))
-             (fx>= (i32-vec-len src) (fx+ n2 2)))
+    (if (and (fx>= n2 0) (fx>= (i32-vec-len ht) (fx+ n2 5444)) (fx>= (i32-vec-len src) (fx+ n2 2)))
       (lz-p0-op-loop! ht cfg src n2 0 5442 0)
       (lz-op-fail ht -1)))
 
-  ;; Zero-call 5-GP-param self-recursive 2-pixel fast-skip leaf for sustained alpha miss streaks (miss >= 24, i >= 1).
-  ;; Hoists loop-invariant ht/src length checks to the first cond arm; writes (i, ntok) into ht[9536..9538).
-  (def- lz-p0-alpha-skip! ((ht !i32-vec) (src i32-vec) (n2 i64) (i i64) (ntok i64)) -> !i32-vec
-    (cond
-      ((or (fx< (i32-vec-len ht) (fx+ n2 9540)) (fx< (i32-vec-len src) (fx+ n2 2)) (fx< n2 0))
-       (lz-skip-done! ht 9536 i ntok))
-      ((or (fx>= i n2) (fx> (fx+ ntok 2) (fx+ n2 9540)) (fx< ntok 9538) (fx< i 1))
-       (lz-skip-done! ht 9536 i ntok))
-      (t
-       (let* ((px0 (i32-vec-ref src i))
-              (px1 (i32-vec-ref src (fx+ i 1)))
-              (px2 (i32-vec-ref src (fx+ i 2)))
-              (q0 (fxxor px0 (fxshr px0 25)))
-              (hv (lz-hash3 q0 (fxxor px1 (fxshr px1 25)) px2 8191))
-              (tag (fxand (fxxor q0 (fxshr px1 7)) 63))
-              (e1 (i32-vec-ref ht hv)))
-         (if (and (not (fx= px0 -2147483648)) (not (fx= px1 -2147483648))
-                  (or (not (fx= px0 px1)) (not (fx= (i32-vec-ref src (fx- i 1)) px0)))
-                  (or (not (fx= (fxshr e1 25) tag)) (fx= e1 0)))
-           (let* (((h1 !i32-vec) (i32-vec-set (hist-a-px (i32-vec-set ht hv (fxor (fxshl tag 25) (fx+ i 1))) px0) ntok px0))
-                  ((h2 !i32-vec) (i32-vec-set (hist-a-px h1 px1) (fx+ ntok 1) px1)))
-             (lz-p0-alpha-skip! h2 src n2 (fx+ i 2) (fx+ ntok 2)))
-           (lz-skip-done! ht 9536 i ntok))))))
+  ;; Zero-call 5-GP-param Loop-BCE 2-pixel fast-skip leaf for sustained alpha miss streaks (miss >= 24, diff = ntok - i).
+  ;; Caller validated ht/src lengths, i >= 1, and lim = min(n2, tend - 1 - diff); writes stop i to ht[9536].
+  (def- lz-p0-alpha-skip! ((ht !i32-vec) (src i32-vec) (lim i64) (i i64) (diff i64)) -> !i32-vec
+    (if (fx>= i lim)
+      (i32-vec-set ht 9536 i)
+      (let* ((px0 (i32-vec-ref src i))
+             (px1 (i32-vec-ref src (fx+ i 1)))
+             (px2 (i32-vec-ref src (fx+ i 2)))
+             (q0 (fxxor px0 (fxshr px0 25)))
+             (hv (lz-hash3 q0 (fxxor px1 (fxshr px1 25)) px2 8191))
+             (tag (fxand (fxxor q0 (fxshr px1 7)) 63))
+             (e1 (i32-vec-ref ht hv)))
+        (if (and (not (fx= px0 -2147483648)) (not (fx= px1 -2147483648))
+                 (or (not (fx= px0 px1)) (not (fx= (i32-vec-ref src (fx- i 1)) px0)))
+                 (or (not (fx= (fxshr e1 25) tag)) (fx= e1 0)))
+          (let* ((pos (fx+ i diff))
+                 ((h1 !i32-vec) (i32-vec-set (hist-a-px (i32-vec-set ht hv (fxor (fxshl tag 25) (fx+ i 1))) px0) pos px0))
+                 ((h2 !i32-vec) (i32-vec-set (hist-a-px h1 px1) (fx+ pos 1) px1)))
+            (lz-p0-alpha-skip! h2 src lim (fx+ i 2) diff))
+          (i32-vec-set ht 9536 i)))))
 
   ;; Tail helper for final 0..2 pixels of merged-buffer lz-p0-alpha-fused! (ht = [0..9536) hh | [9536..9538) scratch | [9538..) tok).
   (def- lz-p0-alpha-tail! ((src i32-vec) (i i64) (n i64) (ntok i64) (ht !i32-vec)) -> LzOpRes
@@ -1084,58 +1076,56 @@
           (t (lz-p0-alpha-tail! src (fx+ i 1) n (fx+ ntok 1) (i32-vec-set h4 ntok px)))))))
 
   ;; L1D-hot 7-parameter self-recursive Preset-0 alpha LZ77 + histogram over merged ht ([0..9536) hh | [9538..) tok).
-  ;; Delegates miss >= 24 streaks to zero-call 5-param leaf lz-p0-alpha-skip! (strict O(1) stack on --wasm-no-tail-call!).
+  ;; Delegates miss >= 24 streaks to 5-GP-param Loop-BCE leaf lz-p0-alpha-skip! (zero per-pixel length rechecks; O(1) stack).
   (def- lz-p0-alpha-loop! ((ht !i32-vec) (cfg LzCfg) (src i32-vec) (n2 i64) (i i64)
                            (ntok i64) (miss i64)) -> LzOpRes
     (let ((tend (fx+ n2 9540)))
-      (cond
-        ((fx>= i n2) (lz-p0-alpha-tail! src i (lzcfg-n cfg) ntok ht))
-        ((or (fx< (i32-vec-len ht) tend) (fx< (i32-vec-len src) (fx+ n2 2)) (fx< ntok 9538) (fx< i 0))
-         (lz-op-fail ht -1))
-        (t
-         (let* ((px0 (i32-vec-ref src i))
-                (px1 (i32-vec-ref src (fx+ i 1)))
-                (px2 (i32-vec-ref src (fx+ i 2)))
-                (q0 (fxxor px0 (fxshr px0 25)))
-                (hv (lz-hash3 q0 (fxxor px1 (fxshr px1 25)) px2 8191))
-                (tag (fxand (fxxor q0 (fxshr px1 7)) 63))
-                (e1 (i32-vec-ref ht hv))
-                (htval (fxor (fxshl tag 25) (fx+ i 1)))
-                (rle? (and (fx= px0 px1) (fx> i 0) (fx= (i32-vec-ref src (fx- i 1)) px0)))
-                (hit (if (and (not rle?) (or (not (fx= (fxshr e1 25) tag)) (fx= e1 0)))
-                       0
-                       (lz-p0-try-match cfg src i px0 px1 px2 e1 rle?))))
-           (if (fx> hit 0)
-             (if (fx> (fx+ ntok 2) tend)
-               (lz-op-fail ht -2)
-               (let* ((bl (fxshr hit 18))
-                      (dcode (fxand hit 262143))
-                      ((h1 !i32-vec) (i32-vec-set ht hv htval))
-                      ((h2 !i32-vec) (inc-h31 h1 (fx+ 8448 (eh/prefix-sym bl))))
-                      ((h3 !i32-vec) (inc-h31 h2 (fx+ 9496 (eh/prefix-sym dcode))))
-                      ((h4 !i32-vec) (i32-vec-set h3 ntok -2147483648)))
-                 (lz-p0-alpha-loop! (i32-vec-set h4 (fx+ ntok 1) (fxor (fxshl (fx- bl 2) 17) dcode))
-                                    cfg src n2 (fx+ i bl) (fx+ ntok 2) 0)))
-             (let* (((h5 !i32-vec) (hist-a-px (i32-vec-set ht hv htval) px0))
-                    (m1 (fx+ miss 1)))
-               (cond
-                 ((fx= px0 -2147483648)
-                  (if (fx> (fx+ ntok 2) tend)
-                    (lz-op-fail h5 -2)
-                    (let (((h6 !i32-vec) (i32-vec-set h5 ntok -2147483648)))
-                      (lz-p0-alpha-loop! (i32-vec-set h6 (fx+ ntok 1) -1) cfg src n2 (fx+ i 1) (fx+ ntok 2) m1))))
-                 ((fx>= ntok tend) (lz-op-fail h5 -2))
-                 ((fx>= m1 24)
-                  (let* (((hs !i32-vec) (lz-p0-alpha-skip! (i32-vec-set h5 ntok px0) src n2 (fx+ i 1) (fx+ ntok 1)))
-                         (i2 (i32-vec-ref hs 9536))
-                         (nt2 (i32-vec-ref hs 9537)))
-                    (lz-p0-alpha-loop! hs cfg src n2 i2 nt2 24)))
-                 (t (lz-p0-alpha-loop! (i32-vec-set h5 ntok px0) cfg src n2 (fx+ i 1) (fx+ ntok 1) m1))))))))))
+      (if (fx>= i n2)
+        (lz-p0-alpha-tail! src i (lzcfg-n cfg) ntok ht)
+        (let* ((px0 (i32-vec-ref src i))
+               (px1 (i32-vec-ref src (fx+ i 1)))
+               (px2 (i32-vec-ref src (fx+ i 2)))
+               (q0 (fxxor px0 (fxshr px0 25)))
+               (hv (lz-hash3 q0 (fxxor px1 (fxshr px1 25)) px2 8191))
+               (tag (fxand (fxxor q0 (fxshr px1 7)) 63))
+               (e1 (i32-vec-ref ht hv))
+               (htval (fxor (fxshl tag 25) (fx+ i 1)))
+               (rle? (and (fx= px0 px1) (fx> i 0) (fx= (i32-vec-ref src (fx- i 1)) px0)))
+               (hit (if (and (not rle?) (or (not (fx= (fxshr e1 25) tag)) (fx= e1 0)))
+                      0
+                      (lz-p0-try-match cfg src i px0 px1 px2 e1 rle?))))
+          (if (fx> hit 0)
+            (if (fx> (fx+ ntok 2) tend)
+              (lz-op-fail ht -2)
+              (let* ((bl (fxshr hit 18))
+                     (dcode (fxand hit 262143))
+                     ((h1 !i32-vec) (i32-vec-set ht hv htval))
+                     ((h2 !i32-vec) (inc-h31 h1 (fx+ 8448 (eh/prefix-sym bl))))
+                     ((h3 !i32-vec) (inc-h31 h2 (fx+ 9496 (eh/prefix-sym dcode))))
+                     ((h4 !i32-vec) (i32-vec-set h3 ntok -2147483648)))
+                (lz-p0-alpha-loop! (i32-vec-set h4 (fx+ ntok 1) (fxor (fxshl (fx- bl 2) 17) dcode))
+                                   cfg src n2 (fx+ i bl) (fx+ ntok 2) 0)))
+            (let* (((h5 !i32-vec) (hist-a-px (i32-vec-set ht hv htval) px0))
+                   (m1 (fx+ miss 1)))
+              (cond
+                ((fx= px0 -2147483648)
+                 (if (fx> (fx+ ntok 2) tend)
+                   (lz-op-fail h5 -2)
+                   (let (((h6 !i32-vec) (i32-vec-set h5 ntok -2147483648)))
+                     (lz-p0-alpha-loop! (i32-vec-set h6 (fx+ ntok 1) -1) cfg src n2 (fx+ i 1) (fx+ ntok 2) m1))))
+                ((fx>= ntok tend) (lz-op-fail h5 -2))
+                ((fx>= m1 24)
+                 (let* ((diff (fx- ntok i))
+                        (s1 (fx- (fx- tend 1) diff))
+                        (slim (if (fx< s1 n2) s1 n2))
+                        ((hs !i32-vec) (lz-p0-alpha-skip! (i32-vec-set h5 ntok px0) src slim (fx+ i 1) diff))
+                        (i2 (i32-vec-ref hs 9536)))
+                   (lz-p0-alpha-loop! hs cfg src n2 i2 (fx+ i2 diff) 24)))
+                (t (lz-p0-alpha-loop! (i32-vec-set h5 ntok px0) cfg src n2 (fx+ i 1) (fx+ ntok 1) m1)))))))))
 
-  ;; Entry wrapper establishing static length refinements for merged ht ([0..9536) hh | [9538..9538+n) tok) and src.
+  ;; Entry wrapper validating static lengths for merged ht ([0..9536) hh | [9538..9538+n) tok) and src once.
   (def- lz-p0-alpha-fused! ((cfg LzCfg) (src i32-vec) (n2 i64) (ht !i32-vec)) -> LzOpRes
-    (if (and (fx>= (i32-vec-len ht) (fx+ n2 9540))
-             (fx>= (i32-vec-len src) (fx+ n2 2)))
+    (if (and (fx>= n2 0) (fx>= (i32-vec-len ht) (fx+ n2 9540)) (fx>= (i32-vec-len src) (fx+ n2 2)))
       (lz-p0-alpha-loop! ht cfg src n2 0 9538 0)
       (lz-op-fail ht -1)))
 
