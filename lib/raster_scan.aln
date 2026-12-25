@@ -700,55 +700,47 @@
                   ((delta !f64-vec) (dep-pair! delta roff0 bxp ax x-after0 sh0)))
              (walk-edge-rest! delta stride syp bxp (fxor y0 (fxshl y1 28)) ax ay bx by dx-dy dir))))))
 
-  ;; Clips one pre-oriented edge (ay0 < by0p, dir = +/-1.0, base = 5 + 4*k) to strip syp (fsy0..fsy1);
-  ;; fast path validates |coords| < 1e12 and |dx/dy| < 1e12, cold fallback checks per-coord finiteness (overflow-free up to DBL_MAX).
+  ;; Clips one pre-oriented edge (ay0 < by0p, dir = +/-1.0, base = 5 + 4*k) to strip syp reusing caller's fsy0/fsy1;
+  ;; 1-row interior edges bypass vdivsd (dx/dy), coord-square finiteness, and loc-floor/ceil completely!
   (def- accum-one-edge! ((delta !f64-vec) (stride i64) (syp i64) (bxp i64) (edata f64-vec) (base i64)
-                         (ay0 f64) (by0p f64) (dir f64)) -> !f64-vec
+                         (ay0 f64) (by0p f64) (dir f64) (fsy0 f64) (fsy1 f64)) -> !f64-vec
     (let* ((ax0 (f64-vec-ref edata (if (f64> dir 0.0) base (fx+ base 2))))
            (bx0p (f64-vec-ref edata (if (f64> dir 0.0) (fx+ base 2) base)))
            (sy0 (pk-lo syp))
-           (sy1 (fxshr syp 28))
-           (fsy0 (f64 sy0))
-           (fsy1 (f64 sy1))
            (dy (f64- by0p ay0))
-           (dx-dy (f64/ (f64- bx0p ax0) dy)))
-      (cond
-        ((and (f64< (f64* dx-dy dx-dy) 1.0e24)
-              (f64< (f64+ (f64+ (f64* ax0 ax0) (f64* ay0 ay0)) (f64+ (f64* bx0p bx0p) (f64* by0p by0p))) 1.0e24))
-         (let* ((clip-top (f64< ay0 fsy0))
-                (clip-bot (f64> by0p fsy1))
-                (ax (if clip-top (f64+ ax0 (f64* (f64- fsy0 ay0) dx-dy)) ax0))
-                (ay (if clip-top fsy0 ay0))
-                (bx (if clip-bot (f64+ ax0 (f64* (f64- fsy1 ay0) dx-dy)) bx0p))
-                (by (if clip-bot fsy1 by0p)))
-           (walk-edge-clipped! delta stride syp bxp ax ay bx by dx-dy dir)))
-        ((not (and (f64= (f64- ax0 ax0) 0.0) (f64= (f64- ay0 ay0) 0.0)
-                   (f64= (f64- bx0p bx0p) 0.0) (f64= (f64- by0p by0p) 0.0)))
-         delta)
-        (t
-         (let* ((bx0 (pk-lo bxp))
-                (bx1 (fxshr bxp 28))
-                (ay (if (f64< ay0 fsy0) fsy0 ay0))
-                (by (if (f64> by0p fsy1) fsy1 by0p))
-                (y0 (loc-floor-i ay sy0 (fx- sy1 1)))
-                (y1 (loc-ceil-i by sy0 sy1)))
-           (m/walk-edge-safe-rows! delta stride sy0 bx0 bx1 (f64 bx0) (f64 bx1)
-                                   ax0 ay0 bx0p by0p ay by dir y0 y1))))))
+           (y0i (if (and (not (f64< ay0 fsy0)) (not (f64> by0p fsy1))) (f64->int ay0) -1)))
+      (if (and (fx>= y0i sy0) (not (f64> by0p (f64 (fx+ y0i 1))))
+               (f64< (f64+ (f64+ (f64* ax0 ax0) (f64* ay0 ay0)) (f64+ (f64* bx0p bx0p) (f64* by0p by0p))) 1.0e24)
+               (let ((dx (f64- bx0p ax0))) (f64< (f64* dx dx) (f64* (f64* dy dy) 1.0e24))))
+        (dep-pair! delta (fx+ (fx* (fx- y0i sy0) stride) 2) bxp ax0 bx0p (f64* dir dy))
+        (let ((dx-dy (f64/ (f64- bx0p ax0) dy)))
+          (cond
+            ((and (f64< (f64* dx-dy dx-dy) 1.0e24)
+                  (f64< (f64+ (f64+ (f64* ax0 ax0) (f64* ay0 ay0)) (f64+ (f64* bx0p bx0p) (f64* by0p by0p))) 1.0e24))
+             (let* ((clip-top (f64< ay0 fsy0)) (clip-bot (f64> by0p fsy1))
+                    (ax (if clip-top (f64+ ax0 (f64* (f64- fsy0 ay0) dx-dy)) ax0)) (ay (if clip-top fsy0 ay0))
+                    (bx (if clip-bot (f64+ ax0 (f64* (f64- fsy1 ay0) dx-dy)) bx0p)) (by (if clip-bot fsy1 by0p)))
+               (walk-edge-clipped! delta stride syp bxp ax ay bx by dx-dy dir)))
+            ((not (and (f64= (f64- ax0 ax0) 0.0) (f64= (f64- ay0 ay0) 0.0)
+                       (f64= (f64- bx0p bx0p) 0.0) (f64= (f64- by0p by0p) 0.0)))
+             delta)
+            (t
+             (let* ((sy1 (fxshr syp 28)) (bx0 (pk-lo bxp)) (bx1 (fxshr bxp 28))
+                    (ay (if (f64< ay0 fsy0) fsy0 ay0)) (by (if (f64> by0p fsy1) fsy1 by0p))
+                    (y0 (loc-floor-i ay sy0 (fx- sy1 1))) (y1 (loc-ceil-i by sy0 sy1)))
+               (m/walk-edge-safe-rows! delta stride sy0 bx0 bx1 (f64 bx0) (f64 bx1)
+                                       ax0 ay0 bx0p by0p ay by dir y0 y1))))))))
 
-  ;; Accumulates all edges intersecting strip [fsy0, fsy1) via direct base (+4) stepping and early out-of-strip reject.
+  ;; Accumulates all edges intersecting strip [fsy0, fsy1) via direct base (+4) stepping and fsy0/fsy1 hoist.
   (def- accum-edges-strip! ((delta !f64-vec) (edata f64-vec) (base i64) (end i64) (stride i64)
                             (syp i64) (bxp i64) (fsy0 f64) (fsy1 f64)) -> !f64-vec
-    (if (fx>= base end)
-      delta
-      (let* ((y0 (f64-vec-ref edata (fx+ base 1)))
-             (y1 (f64-vec-ref edata (fx+ base 3)))
+    (if (fx>= base end) delta
+      (let* ((y0 (f64-vec-ref edata (fx+ base 1))) (y1 (f64-vec-ref edata (fx+ base 3)))
              ((delta !f64-vec)
               (if (and (or (f64> y0 fsy0) (f64> y1 fsy0)) (or (f64< y0 fsy1) (f64< y1 fsy1)))
-                (let* ((down (f64> y1 y0))
-                       (ay (if down y0 y1))
-                       (by (if down y1 y0)))
+                (let* ((down (f64> y1 y0)) (ay (if down y0 y1)) (by (if down y1 y0)))
                   (if (f64> by ay)
-                    (accum-one-edge! delta stride syp bxp edata base ay by (if down 1.0 -1.0))
+                    (accum-one-edge! delta stride syp bxp edata base ay by (if down 1.0 -1.0) fsy0 fsy1)
                     delta))
                 delta)))
         (accum-edges-strip! delta edata (fx+ base 4) end stride syp bxp fsy0 fsy1))))
@@ -860,16 +852,14 @@
   ;; Zero-cost u64->i64 narrowing for masks <= 2^60-1 (-O2 eliminates fixnump and proves [0, mask] for BCE/i32-set).
   (defmacro u64-fx (x mask) `(let ((uv# (u64-and ,x ,mask))) (if (fixnump uv#) uv# 0)))
 
-  ;; Unpacks 4 opaque 64-bit pixel pairs tmp[k .. k+3] into px[pi+2k .. pi+2k+7] (zero jo traps & zero i32 range checks).
+  ;; Unpacks 4 opaque 64-bit pixel pairs tmp[k .. k+3] into px[pi+2k .. pi+2k+7] (preloaded uw0..uw3, zero jo/i32 checks).
   (defmacro unpack4! (px tmp pi k)
     `(let* ((uj# (fx+ ,pi (fxshl ,k 1)))
-            (uw0# (i64-vec-ref ,tmp ,k))
+            (uw0# (i64-vec-ref ,tmp ,k)) (uw1# (i64-vec-ref ,tmp (fx+ ,k 1)))
+            (uw2# (i64-vec-ref ,tmp (fx+ ,k 2))) (uw3# (i64-vec-ref ,tmp (fx+ ,k 3)))
             ((up1# !i32-vec) (i32-vec-set (i32-vec-set ,px uj# (fx- (u64-fx uw0# 16777215) 16777216)) (fx+ uj# 1) (fx- (u64-fx (u64-shr uw0# 32) 16777215) 16777216)))
-            (uw1# (i64-vec-ref ,tmp (fx+ ,k 1)))
             ((up2# !i32-vec) (i32-vec-set (i32-vec-set up1# (fx+ uj# 2) (fx- (u64-fx uw1# 16777215) 16777216)) (fx+ uj# 3) (fx- (u64-fx (u64-shr uw1# 32) 16777215) 16777216)))
-            (uw2# (i64-vec-ref ,tmp (fx+ ,k 2)))
-            ((up3# !i32-vec) (i32-vec-set (i32-vec-set up2# (fx+ uj# 4) (fx- (u64-fx uw2# 16777215) 16777216)) (fx+ uj# 5) (fx- (u64-fx (u64-shr uw2# 32) 16777215) 16777216)))
-            (uw3# (i64-vec-ref ,tmp (fx+ ,k 3))))
+            ((up3# !i32-vec) (i32-vec-set (i32-vec-set up2# (fx+ uj# 4) (fx- (u64-fx uw2# 16777215) 16777216)) (fx+ uj# 5) (fx- (u64-fx (u64-shr uw2# 32) 16777215) 16777216))))
        (i32-vec-set (i32-vec-set up3# (fx+ uj# 6) (fx- (u64-fx uw3# 16777215) 16777216)) (fx+ uj# 7) (fx- (u64-fx (u64-shr uw3# 32) 16777215) 16777216))))
 
   ;; 4x-unrolled (8 px/iter) unpacker of opaque 64-bit pixel pairs via unboxed u64 loads (zero jo traps).
@@ -974,7 +964,7 @@
   (def- store-rad-opq! ((px !i32-vec) (rad-u &f64-vec) (lut &i64-vec) (p0 i64) (j i64) (n i64)) -> !i32-vec
     (if (fx>= j n)
       px
-      (let ((pw (i64-vec-ref lut (fxand (u64-fx (f64->bits (f64-vec-ref rad-u j)) 255) 255))))
+      (let ((pw (i64-vec-ref lut (u64-fx (f64->bits (f64-vec-ref rad-u j)) 255))))
         (store-rad-opq! (i32-vec-set px (fx+ p0 j) (fx- (u64-fx pw 16777215) 16777216))
                         rad-u lut p0 (fx+ j 1) n))))
 

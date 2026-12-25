@@ -445,15 +445,33 @@
           (res/Ok (make-browserosstate (at tr 0) (browserosstate-policies bs) inf1 (browserosstate-retired bs)
                     (browserosstate-next-nav-id bs) (browserosstate-next-gesture-id bs)
                     (browserosstate-token-seed bs) (browserosstate-clip-grants bs) (browserosstate-storage-used bs)))))))
-  ;; Direct linear os-send-move over a dedicated channel (sender reuse traps with ERR_MOVED).
+  ;; Zero-alloc boot-manifest send cap ID for pool slot index si (0..11) on svc (r=0) or comp (r=1) channel.
+  (def- slot-send-cap ((si i64) (is-comp? bool)) -> str
+    (case si
+      ((0) (if is-comp? "c31" "c29")) ((1) (if is-comp? "c45" "c43")) ((2) (if is-comp? "c59" "c57"))
+      ((3) (if is-comp? "c73" "c71")) ((4) (if is-comp? "c87" "c85")) ((5) (if is-comp? "c101" "c99"))
+      ((6) (if is-comp? "c115" "c113")) ((7) (if is-comp? "c129" "c127")) ((8) (if is-comp? "c143" "c141"))
+      ((9) (if is-comp? "c157" "c155")) ((10) (if is-comp? "c171" "c169")) ((11) (if is-comp? "c185" "c183"))
+      (else "")))
+  ;; Direct linear os-send-move over a dedicated channel (O(1) boot-manifest cap probe + full fallback; sender reuse traps ERR_MOVED).
   (def os-browser-send-frame ((bs BrowserOsState) (src-dom str) (chan-obj str) (handle str) (dst-dom str))
       -> (res/Result BrowserOsState str)
     (let* ((kst (browserosstate-kst bs))
-           (slot (find-cap-slot kst src-dom chan-obj 8)))
+           (p (r/ref-principal-of kst src-dom))
+           (pgen (y/principal-gen p))
+           (si (pool-slot-idx src-dom))
+           (hint (cond
+                   ((fx< si 0) "")
+                   ((equal chan-obj (slot-svc-chan si src-dom)) (slot-send-cap si nil))
+                   ((equal chan-obj (slot-comp-chan si src-dom)) (slot-send-cap si t))
+                   (t "")))
+           (caps (get kst "caps"))
+           (slot (if (and (fx> (len hint) 0) (mapp caps) (cap-matches? (get caps hint) src-dom pgen chan-obj 8))
+                   hint
+                   (find-cap-slot-gen kst src-dom pgen chan-obj 8))))
       (if (fx= (len slot) 0)
         (res/Err "ERR_RIGHTS: sender lacks S capability on channel")
-        (let* ((p (r/ref-principal-of kst src-dom))
-               (tr (life/ref-trap kst p "ipc_send_move" (vec slot handle dst-dom))))
+        (let ((tr (life/ref-trap kst p "ipc_send_move" (vec slot handle dst-dom))))
           (if (not (at tr 1))
             (res/Err (str (at tr 2)))
             (res/Ok (with-kst bs (at tr 0))))))))

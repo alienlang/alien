@@ -139,33 +139,15 @@
           ((res/Err e) (res/Err e))
           ((res/Ok w) (interleave layout codec s (fx+ b 1) next (scatter out layout w b d)))))))
 
-  ;; Strips the reservation tag in 4-byte SWAR chunks, leaving writable modules white (out param 0 for PWF).
-  (def- shade ((out !u8-vec) (template u8-vec) (i i64) (end i64)) -> !u8-vec
-    (cond
-      ((fx<= (fx+ i 4) end)
-       (shade (u8-vec-set-u32 out i (fxand (u8-vec-u32-at template i) 16843009)) template (fx+ i 4) end))
-      ((fx>= i end) out)
-      (t (shade (u8-vec-set out i (fxand (u8-vec-ref template i) 1)) template (fx+ i 1) end))))
-
-  ;; Places codewords MSB first (out param 0 for PWF; skips zero bits since shade already zeroed writable modules).
-  (def- place ((out !u8-vec) (w str) (route i32-vec) (i i64) (end i64) (n i64)) -> str
-    (if (fx>= i end) (bytes-from-tvec out 0 n)
-      (let ((bit (q/qr-bit (byte w (fxshr i 3)) (fx- 7 (fxand i 7)))))
-        (if (fx= bit 0)
-          (place out w route (fx+ i 1) end n)
-          (place (u8-vec-set out (i32-vec-ref route i) 1) w route (fx+ i 1) end n)))))
-
-  ;; Builds the final matrix from the selected (or explicitly forced) mask (single-buffer direct fast path when forced >= 0).
+  ;; Builds the final matrix from the selected (or explicitly forced) mask (analytic zero-route placement on both paths!).
   (def- matrix ((w str) (layout q/QrLayout) (v i64) (mode sym) (e i64) (opts QrOptions)) -> QrCode
     (let ((n (q/qrlayout-size layout)) (forced (qroptions-mask opts)))
       (if (fx>= forced 0)
         (make-qrcode v n (qroptions-level opts) mode forced
           (mask/qr-place-masked-v (q/qr-base-matrix v n) w v n e forced (q/qrlayout-bits layout)))
-        (let* ((count (fx* n n)) (template (q/qr-template v n))
-               ((base0 !u8-vec) (shade (u8-vec-make count 0) template 0 count))
-               (route (q/qr-route layout template))
-               (base (place base0 w route 0 (fxshl (len w) 3) count))
-               (best (mask/qr-best-mask base n e route)))
+        (let* ((template (q/qr-template v n))
+               (base (mask/qr-place-unmasked-v (q/qr-base-matrix v n) w v n (q/qrlayout-bits layout)))
+               (best (mask/qr-best-mask-v base template n e)))
           (make-qrcode v n (qroptions-level opts) mode (mask/qrmask-number best) (mask/qrmask-modules best))))))
 
   ;; Builds the data and error-correction stream after all geometry has been bounded.

@@ -197,19 +197,22 @@
              ((d1 !u8-vec) (nearest-row-loop src (fx* sy sw) xlut dst (fx* (fx- y ybase) dw) 0 dw)))
         (nearest-strip src sw dw xlut ylut (fx+ y 1) yend ybase d1))))
 
-  ;; Unpacks 8 source bytes/iter via BCE-hoisted byte loads + direct cvtsi2sd into deinterleaved eo (zero LUT bounds checks).
+  ;; Unpacks 8 source bytes/iter with hoisted independent f64 conversions into deinterleaved eo (breaks xmm0 serialization).
   (def- unpack-eo8 ((eo !f64-vec) (src u8-vec) (soff i64) (x i64) (dw4 i64) (ost i64)) -> !f64-vec
     (if (fx>= x dw4) eo
-      (let* ((s (fx+ soff (fxshl x 1)))
-             (ox (fx+ ost x))
-             ((a1 !f64-vec) (f64-vec-set eo x (f64 (u8-vec-ref src s))))
-             ((a2 !f64-vec) (f64-vec-set a1 ox (f64 (u8-vec-ref src (fx+ s 1)))))
-             ((a3 !f64-vec) (f64-vec-set a2 (fx+ x 1) (f64 (u8-vec-ref src (fx+ s 2)))))
-             ((a4 !f64-vec) (f64-vec-set a3 (fx+ ox 1) (f64 (u8-vec-ref src (fx+ s 3)))))
-             ((a5 !f64-vec) (f64-vec-set a4 (fx+ x 2) (f64 (u8-vec-ref src (fx+ s 4)))))
-             ((a6 !f64-vec) (f64-vec-set a5 (fx+ ox 2) (f64 (u8-vec-ref src (fx+ s 5)))))
-             ((a7 !f64-vec) (f64-vec-set a6 (fx+ x 3) (f64 (u8-vec-ref src (fx+ s 6))))))
-        (unpack-eo8 (f64-vec-set a7 (fx+ ox 3) (f64 (u8-vec-ref src (fx+ s 7)))) src soff (fx+ x 4) dw4 ost))))
+      (let* ((s (fx+ soff (fxshl x 1))) (ox (fx+ ost x))
+             (e0 (f64 (u8-vec-ref src s))) (o0 (f64 (u8-vec-ref src (fx+ s 1))))
+             (e1 (f64 (u8-vec-ref src (fx+ s 2)))) (o1 (f64 (u8-vec-ref src (fx+ s 3))))
+             (e2 (f64 (u8-vec-ref src (fx+ s 4)))) (o2 (f64 (u8-vec-ref src (fx+ s 5))))
+             (e3 (f64 (u8-vec-ref src (fx+ s 6)))) (o3 (f64 (u8-vec-ref src (fx+ s 7))))
+             ((a1 !f64-vec) (f64-vec-set eo x e0))
+             ((a2 !f64-vec) (f64-vec-set a1 (fx+ x 1) e1))
+             ((a3 !f64-vec) (f64-vec-set a2 (fx+ x 2) e2))
+             ((a4 !f64-vec) (f64-vec-set a3 (fx+ x 3) e3))
+             ((a5 !f64-vec) (f64-vec-set a4 ox o0))
+             ((a6 !f64-vec) (f64-vec-set a5 (fx+ ox 1) o1))
+             ((a7 !f64-vec) (f64-vec-set a6 (fx+ ox 2) o2)))
+        (unpack-eo8 (f64-vec-set a7 (fx+ ox 3) o3) src soff (fx+ x 4) dw4 ost))))
 
   ;; Scalar tail for deinterleaved eo unpacking (handles final 0..3 even/odd pixel pairs).
   (def- unpack-eo-tail ((eo !f64-vec) (src u8-vec) (soff i64) (x i64) (dw i64) (ost i64)) -> !f64-vec

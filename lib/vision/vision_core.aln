@@ -909,26 +909,31 @@
         (vconv-sym6-s264-go dst hbuf (fx+ d0 (fx* i dstr)) (fx+ o0 (fx* i 264)) 0 cw k0 k1 k2 k3 k4 k5)
         hbuf d0 dstr o0 (fx+ i 1) cnt cw k0 k1 k2 k3 k4 k5)))
 
-  ;; Private compact 4-pair (k6..k9) fixed-stride 264 vertical accumulator finishing r=9 after vconv-sym6-s264-go.
-  ;; Matches exact IEEE-754 addition tree of vconv-acc3(k6,k7,k8) + vconv-acc1(k9) while reusing vconv-sym6-s264-go for k0..k5.
-  (def- vconv-acc4-s264-go ((dst !f64-vec) (hbuf &f64-vec) (o0 i64) (x i64) (cw i64)
-                            (k6 f64) (k7 f64) (k8 f64) (k9 f64)) -> !f64-vec
+  ;; Private single-pass 8-wide ZMM 19-tap (r=9) vertical blur at L1d-hot fixed stride 264 (eliminates intermediate vrow pass!).
+  ;; Preserves exact IEEE-754 addition tree of vconv-sym6-s264-go + vconv-acc4-s264-go for bit-for-bit parity.
+  (def- vconv-sym10-s264-go ((dst !f64-vec) (hbuf &f64-vec) (o0 i64) (x i64) (cw i64)
+                             (k0 f64) (k1 f64) (k2 f64) (k3 f64) (k4 f64)
+                             (k5 f64) (k6 f64) (k7 f64) (k8 f64) (k9 f64)) -> !f64-vec
     (if (fx>= x cw) dst
       (let* ((c1 (fx+ o0 x))
-             (s1 (f64-vec-ref dst x))
+             (a0 (f64* k0 (f64-vec-ref hbuf c1)))
+             (b0 (f64* k1 (f64+ (f64-vec-ref hbuf (fx- c1 264)) (f64-vec-ref hbuf (fx+ c1 264)))))
+             (d0 (f64+ (f64+ a0 (f64* k2 (f64+ (f64-vec-ref hbuf (fx- c1 528)) (f64-vec-ref hbuf (fx+ c1 528))))) b0))
+             (c0 (f64+ d0 (f64* k4 (f64+ (f64-vec-ref hbuf (fx- c1 1056)) (f64-vec-ref hbuf (fx+ c1 1056))))))
+             (c2 (f64+ (f64* k3 (f64+ (f64-vec-ref hbuf (fx- c1 792)) (f64-vec-ref hbuf (fx+ c1 792))))
+                       (f64* k5 (f64+ (f64-vec-ref hbuf (fx- c1 1320)) (f64-vec-ref hbuf (fx+ c1 1320))))))
+             (s1 (f64+ c0 c2))
              (a1 (f64+ s1 (f64* k7 (f64+ (f64-vec-ref hbuf (fx- c1 1848)) (f64-vec-ref hbuf (fx+ c1 1848))))))
              (b1 (f64+ (f64* k6 (f64+ (f64-vec-ref hbuf (fx- c1 1584)) (f64-vec-ref hbuf (fx+ c1 1584))))
                        (f64* k8 (f64+ (f64-vec-ref hbuf (fx- c1 2112)) (f64-vec-ref hbuf (fx+ c1 2112))))))
              (s3 (f64+ (f64+ a1 b1) (f64* k9 (f64+ (f64-vec-ref hbuf (fx- c1 2376)) (f64-vec-ref hbuf (fx+ c1 2376)))))))
-        (vconv-acc4-s264-go (f64-vec-set dst x s3) hbuf o0 (fx+ x 1) cw k6 k7 k8 k9))))
+        (vconv-sym10-s264-go (f64-vec-set dst x s3) hbuf o0 (fx+ x 1) cw k0 k1 k2 k3 k4 k5 k6 k7 k8 k9))))
 
-  ;; Zero-boxing r=9 fixed-stride 264 vertical blur of one L1d-hot row reusing vconv-sym6-s264-go + compact vconv-acc4-s264-go.
+  ;; Zero-boxing single-pass r=9 fixed-stride 264 vertical blur of one L1d-hot row (zero intermediate vrow read+write!).
   (def vconv-sym10-s264-row ((dst !f64-vec) (hbuf &f64-vec) (kh f64-vec) (o0 i64) (cw i64)) -> !f64-vec
-    (let (((d1 !f64-vec) (vconv-sym6-s264-go dst hbuf 0 o0 0 cw
-                           (f64-vec-ref kh 0) (f64-vec-ref kh 1) (f64-vec-ref kh 2)
-                           (f64-vec-ref kh 3) (f64-vec-ref kh 4) (f64-vec-ref kh 5))))
-      (vconv-acc4-s264-go d1 hbuf o0 0 cw
-        (f64-vec-ref kh 6) (f64-vec-ref kh 7) (f64-vec-ref kh 8) (f64-vec-ref kh 9))))
+    (vconv-sym10-s264-go dst hbuf o0 0 cw
+      (f64-vec-ref kh 0) (f64-vec-ref kh 1) (f64-vec-ref kh 2) (f64-vec-ref kh 3) (f64-vec-ref kh 4)
+      (f64-vec-ref kh 5) (f64-vec-ref kh 6) (f64-vec-ref kh 7) (f64-vec-ref kh 8) (f64-vec-ref kh 9)))
 
   ;; Zero-boxing batched 8-wide ZMM 11-tap (r=5) fixed-stride 264 vertical convolution (Harris).
   (def vbatch-sym6-s264 ((dst !f64-vec) (hbuf &f64-vec) (kh f64-vec) (d0 i64) (dstr i64) (o0 i64)
@@ -960,19 +965,23 @@
     (if (fx>= x w) dst
       (unpack-u8-tail (f64-vec-set dst (fx+ doff x) (f64 (u8-vec-ref src (fx+ soff x)))) src soff doff (fx+ x 1) w)))
 
-  ;; Unpacks 8 u8 pixels per iter via BCE-hoisted byte loads (zero shift/mask ALU ops, compact Wasm32, dst param 0 PWF).
+  ;; Unpacks 8 u8 pixels per iter with hoisted independent f64 conversions (breaks xmm0 serialization, compact Wasm32).
   (def- unpack-u8-8 ((dst !f64-vec) (src u8-vec) (soff i64) (doff i64) (x i64) (w8 i64)) -> !f64-vec
     (if (fx>= x w8)
       dst
       (let* ((s (fx+ soff x)) (d (fx+ doff x))
-             ((a1 !f64-vec) (f64-vec-set dst d (f64 (u8-vec-ref src s))))
-             ((a2 !f64-vec) (f64-vec-set a1 (fx+ d 1) (f64 (u8-vec-ref src (fx+ s 1)))))
-             ((a3 !f64-vec) (f64-vec-set a2 (fx+ d 2) (f64 (u8-vec-ref src (fx+ s 2)))))
-             ((a4 !f64-vec) (f64-vec-set a3 (fx+ d 3) (f64 (u8-vec-ref src (fx+ s 3)))))
-             ((a5 !f64-vec) (f64-vec-set a4 (fx+ d 4) (f64 (u8-vec-ref src (fx+ s 4)))))
-             ((a6 !f64-vec) (f64-vec-set a5 (fx+ d 5) (f64 (u8-vec-ref src (fx+ s 5)))))
-             ((a7 !f64-vec) (f64-vec-set a6 (fx+ d 6) (f64 (u8-vec-ref src (fx+ s 6))))))
-        (unpack-u8-8 (f64-vec-set a7 (fx+ d 7) (f64 (u8-vec-ref src (fx+ s 7)))) src soff doff (fx+ x 8) w8))))
+             (v0 (f64 (u8-vec-ref src s))) (v1 (f64 (u8-vec-ref src (fx+ s 1))))
+             (v2 (f64 (u8-vec-ref src (fx+ s 2)))) (v3 (f64 (u8-vec-ref src (fx+ s 3))))
+             (v4 (f64 (u8-vec-ref src (fx+ s 4)))) (v5 (f64 (u8-vec-ref src (fx+ s 5))))
+             (v6 (f64 (u8-vec-ref src (fx+ s 6)))) (v7 (f64 (u8-vec-ref src (fx+ s 7))))
+             ((a1 !f64-vec) (f64-vec-set dst d v0))
+             ((a2 !f64-vec) (f64-vec-set a1 (fx+ d 1) v1))
+             ((a3 !f64-vec) (f64-vec-set a2 (fx+ d 2) v2))
+             ((a4 !f64-vec) (f64-vec-set a3 (fx+ d 3) v3))
+             ((a5 !f64-vec) (f64-vec-set a4 (fx+ d 4) v4))
+             ((a6 !f64-vec) (f64-vec-set a5 (fx+ d 5) v5))
+             ((a7 !f64-vec) (f64-vec-set a6 (fx+ d 6) v6)))
+        (unpack-u8-8 (f64-vec-set a7 (fx+ d 7) v7) src soff doff (fx+ x 8) w8))))
 
   ;; Converts w contiguous u8 bytes from src[soff .. soff+w) to f64 in dst[doff .. doff+w).
   (def unpack-u8-row ((src u8-vec) (soff i64) (dst !f64-vec) (doff i64) (w i64)) -> !f64-vec
