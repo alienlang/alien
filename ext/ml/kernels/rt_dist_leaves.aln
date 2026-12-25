@@ -44,6 +44,7 @@
     ;; Total unsigned 64-bit integer division (returns 0 when b == 0).
     (def- dist_udiv64 ((a i64) (b i64)) -> i64
       (if (or (= b 0) (u< a b)) (return 0))
+      (if (>= a 0) (return (/ a b)))
       (let* ((sh i64 (- (clz b) (clz a)))
              (d i64 (shl b sh))
              (q i64 0)
@@ -148,27 +149,40 @@
     (def dist_as_chunk_end ((n i64) (r i64) (w i64)) -> i64
       (return (call-leaf dist_as_chunk_start n (+ r 1) w)))
 
-    ;; Computes one ring step's (send_start, send_len, recv_start, recv_len) into out[0..32).
-    ;; phase: 0 = reduce-scatter (sc=(r-s-1)%W, rc=(r-s-2)%W), 1 = all-gather (sc=(r-s)%W, rc=(r-s-1)%W).
-    (def dist_as_ring_step ((n i64) (r_s_ph i64) (w i64) (out (slice u8 mut))) -> i64
-      (if (or (<= w 0) (< (len out) 32)) (return -1))
-      (let* ((r i64 (bit-and r_s_ph 65535))
-             (s i64 (bit-and (shr r_s_ph 16) 65535))
-             (ph i64 (shr r_s_ph 32))
-             (w2 i64 (shl w 1))
-             (sc0 i64 (if (= ph 0) (- (- (+ r w2) s) 1) (- (+ r w2) s)))
-             (rc0 i64 (- sc0 1))
-             (sc i64 (- sc0 (* (call-leaf dist_udiv64 sc0 w) w)))
-             (rc i64 (- rc0 (* (call-leaf dist_udiv64 rc0 w) w)))
-             (ss i64 (call-leaf dist_as_chunk_start n sc w))
-             (se i64 (call-leaf dist_as_chunk_end n sc w))
-             (rs i64 (call-leaf dist_as_chunk_start n rc w))
-             (re i64 (call-leaf dist_as_chunk_end n rc w)))
-        (put-u64! out 0 ss)
-        (put-u64! out 8 (- se ss))
-        (put-u64! out 16 rs)
-        (put-u64! out 24 (- re rs))
-        (return 0)))
+    ;; Plan both TCP phases in one pass. Store [offset,count] in reverse ring order starting
+    ;; and ending at self. RS sends entries 1..W-1; gather sends 0..W-2. Receive the next entry.
+    (def dist_as_ring_plan ((n i64) (r i64) (w i64) (es i64) (out (slice u8 mut))) -> i64
+      (if (or (slice-null? out) (< w 1) (> w 256) (u>= r w) (< n 0) (<= es 0)
+              (!= (umulh n es) 0) (< (* n es) 0) (< (len out) (shl (+ w 1) 4))) (return -1))
+      ;; Carry N mod W instead of dividing r*N at every step. The carry never reaches 2*W.
+      (let* ((q i64 (/ n w)) (rem i64 (- n (* q w))) (carry i64 0) (total i64 0) (i i64 0) (j i64 r))
+        (while (< i w)
+          (let ((cnt i64 q) (atb i64 (shl j 4)))
+            (set! carry (+ carry rem))
+            (if (>= carry w) (progn (set! carry (- carry w)) (set! cnt (+ cnt 1))))
+            (put-u64! out atb total)
+            (put-u64! out (+ atb 8) cnt)
+            (set! total (+ total cnt)))
+          (set! j (- (if (= j 0) w j) 1))
+          (set! i (+ i 1)))
+        (put-u64! out (shl w 4) (load-u64 out 0))
+        (put-u64! out (+ (shl w 4) 8) (load-u64 out 8))
+        (return total)))
+
+    ;; Uneven gather uses W8C's rank-indexed byte offsets and lengths. One division bounds
+    ;; both the prefix sum and every product, including the final byte of the last rank.
+    (def dist_as_allgather_plan ((counts (slice u8)) (out (slice u8 mut)) (w i64) (es i64)) -> i64
+      (if (or (slice-null? counts) (slice-null? out) (< w 1) (> w 256) (<= es 0)
+              (< (len counts) (shl w 3)) (< (len out) (shl w 4))) (return -1))
+      (let ((cap i64 (/ 9223372036854775807 es)) (total i64 0) (i i64 0))
+        (while (< i w)
+          (let ((cnt i64 (load-u64 counts (shl i 3))))
+            (if (u> cnt (- cap total)) (return -1))
+            (put-u64! out (shl i 3) (* total es))
+            (put-u64! out (shl (+ w i) 3) (* cnt es))
+            (set! total (+ total cnt)))
+          (set! i (+ i 1)))
+        (return total)))
 
     ;; Computes overflow-checked ring scratch sizes into out[0..16): [acc_bytes, tmp_bytes]; returns 0 ok / -1 ovf.
     (def dist_as_ring_buf_sizes ((numel i64) (w i64) (es i64) (is_lowp i64) (out (slice u8 mut))) -> i64
@@ -367,6 +381,19 @@
 ;; AllGather / AllToAllv / QComms split planners, peer packet verifiers, and integer reductions.
 (def xa-dist-plan-src ()
   '(
+    ;; A negative QComms vote is data, not a broken ring. Return -1 on mismatch,
+    ;; the preceding rank on agreement, or that rank + 256 on a peer data error.
+    (def dist_as_relay_vote ((local (slice u8)) (remote (slice u8)) (dim i64) (flags i64)) -> i64
+      (let* ((rank i64 (bit-and flags 65535)) (step i64 (bit-and (shr flags 16) 65535))
+             (w i64 (bit-and (shr flags 32) 65535)) (check i64 (shr flags 48))
+             (peer i64 (- (- rank step) 1)))
+        (if (or (slice-null? local) (slice-null? remote) (> w 256) (>= rank w) (>= step (- w 1)) (> check 1)) (return -1))
+        (if (< peer 0) (set! peer (+ peer w)))
+        (if (> dim 0)
+          (let ((vote i64 (call-leaf dist_as_preflight_match_qcomms local remote dim)))
+            (return (if (< vote 0) -1 (+ peer (shl vote 8))))))
+        (return (if (= (call-leaf dist_as_preflight_match local remote check) 0) -1 peer))))
+
     ;; Checked unsigned multiply: returns -1 on overflow (result > INT64_MAX), else a * b.
     (def- dist_mul_i64_ok ((a i64) (b i64)) -> i64
       (if (or (< a 0) (< b 0)) (return -1))
@@ -391,31 +418,11 @@
             (return (call-leaf dist_mul_i64_ok nrows (+ row_dim 8))))))
       (return -1))
 
-    ;; Plans AllGather byte_offsets[0..W) and byte_lens[0..W) packed in offs_lens[0..16*W); returns total_numel or -1.
-    (def dist_as_allgather_plan ((numels (slice u8)) (offs_lens (slice u8 mut)) (w i64) (es i64)) -> i64
-      (if (or (<= w 0) (> w 256) (<= es 0)
-              (< (len numels) (shl w 3)) (< (len offs_lens) (shl w 4)))
-        (return -1))
-      (let ((tot i64 0) (i i64 0) (lbase i64 (shl w 3)))
-        (while (< i w)
-          (let ((ni i64 (load-u64 numels (shl i 3))))
-            (if (< ni 0) (return -1))
-            (let ((bo i64 (call-leaf dist_mul_i64_ok tot es))
-                  (bl i64 (call-leaf dist_mul_i64_ok ni es)))
-              (if (or (< bo 0) (< bl 0)) (return -1))
-              (if (> ni (- 9223372036854775807 tot)) (return -1))
-              (put-u64! offs_lens (shl i 3) bo)
-              (put-u64! offs_lens (+ lbase (shl i 3)) bl)
-              (set! tot (+ tot ni))))
-          (set! i (+ i 1)))
-        (if (< (call-leaf dist_mul_i64_ok tot es) 0) (return -1))
-        (return tot)))
-
-    ;; Plans AllToAllv (qmode < 0) or QComms AllToAllv (qmode >= 0) offsets & wire payload size.
-    ;; splits = [send_splits[W], recv_splits[W]]; offs = [send_off[W], recv_off[W], optional wire_splits[W]].
+    ;; Emit send/receive offsets, wire counts and peer-only byte totals in one pass.
+    ;; C9E converts the counts into checked packet offsets after the header has been copied.
     ;; Returns 0 ok, -1 neg split, -2 int8 div, -3 overflow, -4 send_tot mismatch, -5 self mismatch, -6 wire overflow.
     (def dist_as_a2av_plan ((ctx (slice u8 mut)) (splits (slice u8)) (offs (slice u8 mut))) -> i64
-      (if (< (len ctx) (sizeof DistA2avCtx)) (return -3))
+      (if (or (slice-null? ctx) (slice-null? splits) (slice-null? offs) (< (len ctx) (sizeof DistA2avCtx))) (return -3))
       (let* ((w i64 (field-get DistA2avCtx w ctx 0))
              (r i64 (field-get DistA2avCtx r ctx 0))
              (in_n i64 (field-get DistA2avCtx in_numel ctx 0))
@@ -450,6 +457,10 @@
             (set! i (+ i 1)))
           (if (!= st in_n) (return -4))
           (if (!= (load-u64 splits (shl r 3)) (load-u64 splits (+ wb (shl r 3)))) (return -5))
+          (if (< qm 0)
+            (let ((remote i64 (- st (load-u64 splits (shl r 3)))))
+              (set! wbytes (call-leaf dist_mul_i64_ok remote (field-get DistA2avCtx es ctx 0)))
+              (if (< wbytes 0) (return -6))))
           (field-put! DistA2avCtx out_recv_tot ctx 0 rt)
           (field-put! DistA2avCtx out_wire_bytes ctx 0 wbytes)
           (return 0))))))
@@ -540,17 +551,6 @@
             (put-u64! splits (shl i 3) q)
             (set! i (+ i 1))))
         (return q)))
-
-    ;; Sums peer wire bytes across splits[0..W) excluding self rank r, multiplied by es.
-    (def dist_as_peer_wire_bytes ((splits (slice u8)) (w i64) (r i64) (es i64)) -> i64
-      (if (or (< w 2) (> w 256) (< r 0) (>= r w) (<= es 0) (< (len splits) (shl w 3))) (return 0))
-      (let ((pe i64 0) (p i64 0))
-        (while (< p w)
-          (if (!= p r)
-            (let ((sp i64 (load-u64 splits (shl p 3))))
-              (if (> sp 0) (set! pe (+ pe sp)))))
-          (set! p (+ p 1)))
-        (return (* pe es))))
 
     ;; Verifies all W entries in numels equal expect and returns total = sum(numels), or -1 if uneven/overflow.
     (def dist_as_ag_check_even ((numels (slice u8)) (w i64) (expect i64)) -> i64
