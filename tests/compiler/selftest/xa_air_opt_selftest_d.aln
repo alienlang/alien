@@ -12042,6 +12042,216 @@
          (chk "(l.ult x (i 1))" t) (chk "(l.ugt x (i 1))" t) (chk "(l.le x (i 0))" t)
          (xa-air-opt-w4pa-r10-param-case-p "(m)" (via "(block cold () (jump (sh))) ") nil nil))))
 
+;; True iff AIR function `fn` contains any `(l.and ... (i mask))` (or commuted) instruction.
+(def- xa-air-opt-w4qd-has-and-p (fn (mask i64)) -> bool
+  (let* ((bs (xa-air-fn-blocks fn)) (nb (if (vecp bs) (vec-len bs) 0)))
+    (xa-air-opt-w4qd-has-and-b bs 0 nb mask)))
+
+;; Scan `bs[b..nb)` for an `l.and` instruction with immediate operand `mask`.
+(def- xa-air-opt-w4qd-has-and-b ((bs vec) (b i64) (nb i64) (mask i64)) -> bool
+  (if (fx>= b nb) nil
+    (let ((iv (xa-air-blk-insts (vec-ref bs b))))
+      (if (xa-air-opt-w4qd-has-and-iv iv 0 (vec-len iv) mask) t
+        (xa-air-opt-w4qd-has-and-b bs (fx+ b 1) nb mask)))))
+
+;; Scan instruction vector `iv[i..n)` for an `l.and` instruction with immediate operand `mask`.
+(def- xa-air-opt-w4qd-has-and-iv ((iv vec) (i i64) (n i64) (mask i64)) -> bool
+  (if (fx>= i n) nil
+    (let* ((ins (vec-ref iv i)) (op (xa-air-opt-licm-opstr (xa-air-inst-op ins)))
+           (pr (if (equal op "l.and") (xa-air-bof-and-pair (xa-air-inst-args ins)) nil)))
+      (if (and (pairp pr) (equal (xa-air-bof-s64 (cdr pr)) mask)) t
+        (xa-air-opt-w4qd-has-and-iv iv (fx+ i 1) n mask)))))
+
+;; Parse `src`, run `xa-air-opt-bitop-fold-fn`, verify IR, and check whether `(l.and _ (i mask))` was elided (`want-drop`).
+(def- xa-air-opt-w4qd-bof-p ((src str) (mask i64) (want-drop bool)) -> bool
+  (let ((pr (xa-air-parse-str src)))
+    (if (xa-air-err-p pr) nil
+      (let* ((f0 (car (xa-air-mod-funcs (cdr pr)))) (f1 (xa-air-opt-bitop-fold-fn f0))
+             (has-m (xa-air-opt-w4qd-has-and-p f1 mask)))
+        (and (xa-air-opt-w4pa-vfn-p f1 (map)) (if want-drop (not has-m) has-m))))))
+
+;; Build a loop-header AIR-L fixture for Wave-4Q-D bitop-fold testing with configurable attrs, compare, range, and body.
+(def- xa-air-opt-w4qd-mk-loop ((attrs str) (cmp-op str) (cmp-at str) (ehi str) (b0-tail str) (body str)) -> str
+  (cat "(air-module m (func f ((w val ((kind i32-vec))) (jb i64) (e0 i64 ((range -1152921504606846976 " ehi ")))) -> (i64) "
+       "(attrs (effects read write trap div) " attrs ") "
+       "(block b0 ((w val ((kind i32-vec))) (jb i64) (e0 i64 ((range -1152921504606846976 " ehi ")))) " b0-tail ") "
+       "(block hdr ((iv i64) (e i64 ((range -1152921504606846976 " ehi ")))) (attrs loop-header) "
+       "(= (c b1) (" cmp-op " iv e)" cmp-at ") (br c (ex iv) body)) "
+       body "(block ex ((r i64)) (ret r))) )"))
+
+;; Build a straight-line AIR-L fixture applying `(l.add x (i k))` and `(l.and y (i mask))` to `(range lo hi)` param `x`.
+(def- xa-air-opt-w4qd-mk-add ((lo str) (hi str) (k str) (add-at str) (mask str)) -> str
+  (cat "(air-module m (func f ((x i64 ((range " lo " " hi ")))) -> (i64) (attrs (effects read write trap) loop-opt) "
+       "(block b0 ((x i64 ((range " lo " " hi ")))) (= (y i64) (l.add x (i " k "))" add-at ") "
+       "(= (m i64) (l.and y (i " mask "))) (ret m))) )"))
+
+;; Parse a 2-function module `(pairfn f)`, verify, fold `f`, re-verify, and check `(l.and _ (i mask))` elision.
+(def- xa-air-opt-w4qd-mod-bof-p ((src str) (mask i64) (want-drop bool)) -> bool
+  (let ((fs (xa-air-r3st-fns "w4qd" src)))
+    (if (not (and (pairp fs) (pairp (cdr fs)))) nil
+      (let* ((f1 (xa-air-opt-bitop-fold-fn (nth 1 fs))) (has-m (xa-air-opt-w4qd-has-and-p f1 mask)))
+        (and (xa-air-r3st-ok-p (list (car fs) f1)) (if want-drop (not has-m) has-m))))))
+
+;; Parse `src`, verify, run `xa-air-opt-bitop-fold-fn`, re-verify, and check `(l.shl _ (i 3))` elision (`want-drop`).
+(def- xa-air-opt-w4qd-shl-bof-p ((src str) (want-drop bool)) -> bool
+  (let ((fs (xa-air-r3st-fns "w4qd" src)))
+    (if (null fs) nil
+      (let* ((f1 (xa-air-opt-bitop-fold-fn (car fs))) (nshl (xa-air-r3st-ops f1 "l.shl")))
+        (and (xa-air-r3st-ok-p (list f1)) (if want-drop (fx= nshl 0) (fx= nshl 1)))))))
+
+;; Verify Wave-4Q-D R3 controls: H1 multi-result `vhi`, L1 2-latch backedges, M2 handler `it-m`, and L3 `sext`/`cw` guards.
+(def- xa-air-opt-w4qd-r3-st-p ()
+  (let* ((chk xa-air-opt-licm-st-check) (bof xa-air-opt-w4qd-bof-p) (mbof xa-air-opt-w4qd-mod-bof-p)
+         (sbof xa-air-opt-w4qd-shl-bof-p) (mkl xa-air-opt-w4qd-mk-loop)
+         (e-ok "(= (j0 i64) (l.sar jb (i 3))) (= (g0 b1) (l.ge j0 (i 0))) (br g0 (hdr j0 e0) (ex (i 0)))")
+         (b-2latch
+           (cat "(block body () (= (k b1) (l.lt iv (i 10))) (br k b2a b2b)) "
+                "(block b2a () (= (iv1a i64) (l.add iv (i 1))) (= (ma i64) (l.and iv1a (i 2147483647))) "
+                "(= (ta i32) (l.trunc (type i32) ma)) (l.storex (type i32) w (i 0) (i 4) (i 11) ta) (jump hdr iv1a e)) "
+                "(block b2b () (= (iv1b i64) (l.add iv (i 2))) (= (mb i64) (l.and iv1b (i 2147483647))) "
+                "(= (tb i32) (l.trunc (type i32) mb)) (l.storex (type i32) w (i 0) (i 4) (i 11) tb) (jump hdr iv1b e)) "))
+         (mk-catch (lambda (hnd-p)
+           (cat " (func f ((jb i64) (e0 i64 ((range -1152921504606846976 2147483595)))) -> (i64) "
+                "(attrs (effects read write alloc move hp trap div) loop-opt) "
+                "(block b0 ((jb i64) (e0 i64 ((range -1152921504606846976 2147483595)))) "
+                "(= (j0 i64) (l.sar jb (i 3))) (= (g0 b1) (l.ge j0 (i 0))) (br g0 (hdr j0 e0) (ex (i 0)))) "
+                "(block hdr ((iv i64) (e i64 ((range -1152921504606846976 2147483595)))) (attrs loop-header) "
+                (if hnd-p "(h.catch.enter (blk body)) " "")
+                "(= (s i64) (l.shl iv (i 3))) (= (u i64) (l.sar s (i 3))) (= (c b1) (l.ge iv e)) "
+                (if hnd-p "(h.catch.exit) " "") "(br c (ex u) body)) "
+                "(block body () " (if hnd-p "(attrs handler) " "")
+                "(= (iv1 i64) (l.add iv (i 1))) (jump hdr iv1 e)) "
+                "(block ex ((r i64)) (ret r)))")))
+         (mk-pair (lambda (rv)
+           (cat " (func pairfn () -> (val val) (block pe () (= (z val) (h.const (i 0))) (= (s val) (h.const (i 7))) (ret z s))) "
+                "(func f ((w val ((kind i32-vec))) (jb i64)) -> (i64) (attrs (effects read write alloc move hp trap div) loop-opt) "
+                "(block b0 ((w val ((kind i32-vec))) (jb i64)) "
+                "(= ((r0 val) (r1 val)) (call (sym pairfn)) (facts fix (range 0 100))) "
+                "(= (eb0 i64) (l.val.bits " rv ")) (= (eb i64) (l.val.bits " rv ")) (= (e i64) (l.sar eb (i 3))) "
+                "(= (j0 i64) (l.sar jb (i 3))) (= (g0 b1) (l.ge j0 (i 0))) (br g0 (hdr j0) (ex eb0))) "
+                "(block hdr ((iv i64)) (attrs loop-header) (= (c b1) (l.ge iv e)) (br c (ex iv) body)) "
+                "(block body () (= (iv1 i64) (l.add iv (i 1))) (= (m i64) (l.and iv1 (i 2147483647))) "
+                "(= (tv i32) (l.trunc (type i32) m)) (l.storex (type i32) w (i 0) (i 4) (i 11) tv) (jump hdr iv1)) "
+                "(block ex ((r i64)) (ret r)))")))
+         (sext-noge0
+           (cat "(air-module m (func f ((x32 i32)) -> (i64) (attrs (effects read trap) loop-opt) "
+                "(block b0 ((x32 i32)) (= (x i64) (l.sext (type i64) x32)) (= (y i64) (l.add x (i 0))) "
+                "(= (m i64) (l.and y (i 2147483647))) (ret m))) )"))
+         (sext-ge0
+           (cat "(air-module m (func f ((x32 i32)) -> (i64) (attrs (effects read trap) loop-opt) "
+                "(block b0 ((x32 i32)) (= (x i64) (l.sext (type i64) x32)) (= (g b1) (l.ge x (i 0))) (br g pos ex)) "
+                "(block pos () (= (y i64) (l.add x (i 0))) (= (m i64) (l.and y (i 2147483647))) (ret m)) "
+                "(block ex () (ret (i 0)))) )"))
+         (mk-sext-hi (lambda (ty k)
+           (cat "(air-module m (func f ((w val ((kind i32-vec))) (jb i64) (es " ty ")) -> (i64) "
+                "(attrs (effects read write trap div) loop-opt) "
+                "(block b0 ((w val ((kind i32-vec))) (jb i64) (es " ty ")) (= (e i64) (l.sext (type i64) es)) "
+                "(= (j0 i64) (l.sar jb (i 3))) (= (g0 b1) (l.ge j0 (i 0))) (br g0 (hdr j0) (ex (i 0)))) "
+                "(block hdr ((iv i64)) (attrs loop-header) (= (c b1) (l.ge iv e)) (br c (ex iv) body)) "
+                "(block body () (= (iv1 i64) (l.add iv (i 1))) (= (v i64) (l.add iv (i " k "))) "
+                "(= (m i64) (l.and v (i 2147483647))) (= (tv i32) (l.trunc (type i32) m)) "
+                "(l.storex (type i32) w (i 0) (i 4) (i 11) tv) (jump hdr iv1)) "
+                "(block ex ((r i64)) (ret r))) )")))
+         (narrow-cw5
+           (cat "(air-module m (func f ((x i64 ((range 0 31))) (y i64 ((range -1000 2147483647)))) -> (i64) "
+                "(attrs (effects read trap) loop-opt) "
+                "(block b0 ((x i64 ((range 0 31))) (y i64 ((range -1000 2147483647)))) (= (c b1) (l.lt x y)) (br c b1 ex)) "
+                "(block b1 () (= (m i64) (l.and x (i 31))) (ret m)) (block ex () (ret (i 0)))) )")))
+    (xa-air-opt-licm-st-fails
+      (list (chk (bof (mkl "loop-opt" "l.ge" "" "2147483595" e-ok b-2latch) 2147483647 t) "w4qd-r3-2latch-pos")
+            (chk (sbof (funcall mk-catch t) nil) "w4qd-r3-catch-hdr-neg")
+            (chk (sbof (funcall mk-catch nil) t) "w4qd-r3-catch-hdr-pos")
+            (chk (mbof (funcall mk-pair "r0") 2147483647 t) "w4qd-r3-vhi-dst0-pos")
+            (chk (mbof (funcall mk-pair "r1") 2147483647 nil) "w4qd-r3-vhi-dst1-neg")
+            (chk (bof sext-noge0 2147483647 nil) "w4qd-r3-sext-i32-noge0-neg")
+            (chk (bof sext-ge0 2147483647 t) "w4qd-r3-sext-i32-ge0-pos")
+            (chk (bof (funcall mk-sext-hi "i16" "2147450881") 2147483647 t) "w4qd-r3-sext-i16-pos")
+            (chk (bof (funcall mk-sext-hi "i16" "2147450882") 2147483647 nil) "w4qd-r3-sext-i16-hi-neg")
+            (chk (bof (funcall mk-sext-hi "i8" "2147483521") 2147483647 t) "w4qd-r3-sext-i8-pos")
+            (chk (bof (funcall mk-sext-hi "i8" "2147483522") 2147483647 nil) "w4qd-r3-sext-i8-hi-neg")
+            (chk (bof narrow-cw5 31 t) "w4qd-r3-refine-narrow-cw5")) nil)))
+
+;; Verify Wave-4Q-D R2: inductive `>=0` + `hi<=2^31-1` mask elision, C1/C2/H1/M1/L1 boundaries, and pure-ins/`it-m` guards.
+(def- xa-air-opt-w4qd-st-p ()
+  (let* ((chk xa-air-opt-licm-st-check) (bof xa-air-opt-w4qd-bof-p) (mkl xa-air-opt-w4qd-mk-loop) (mka xa-air-opt-w4qd-mk-add)
+         (e-ok "(= (j0 i64) (l.sar jb (i 3))) (= (g0 b1) (l.ge j0 (i 0))) (br g0 (hdr j0 e0) (ex (i 0)))")
+         (e-no-ge0 "(= (j0 i64) (l.sar jb (i 3))) (jump hdr j0 e0)")
+         (e-nondom "(= (j0 i64) (l.sar jb (i 3))) (= (g0 b1) (l.ge j0 (i 0))) (br g0 (hdr j0 e0) (alt j0 e0))")
+         (mkb (lambda (step add-at)
+                (cat "(block body () (= (iv1 i64) (l.add iv (i " step "))" add-at ") "
+                     "(= (m i64) (l.and iv1 (i 2147483647))) (= (tv i32) (l.trunc (type i32) m)) "
+                     "(l.storex (type i32) w (i 0) (i 4) (i 11) tv) (jump hdr iv1 e)) ")))
+         (b1 (funcall mkb "1" ""))
+         (b2 "(block body () (= (k b1) (l.lt iv (i 10))) (br k b2a b2b)) (block b2a () (jump b2b)) (block b2b () (= (iv1 i64) (l.add iv (i 1))) (= (m i64) (l.and iv1 (i 2147483647))) (= (tv i32) (l.trunc (type i32) m)) (l.storex (type i32) w (i 0) (i 4) (i 11) tv) (jump hdr iv1 e)) ")
+         (b-nondom (cat b1 "(block alt ((aj i64) (ae i64 ((range -1152921504606846976 2147483595)))) (jump hdr aj ae)) "))
+         (catch-hnd-src
+           (cat "(air-module m (func f ((jb i64) (e0 i64 ((range -1152921504606846976 2147483595)))) -> (i64) "
+                "(attrs (effects read write alloc move hp trap div) loop-opt) "
+                "(block b0 ((jb i64) (e0 i64 ((range -1152921504606846976 2147483595)))) (= (j0 i64) (l.sar jb (i 3))) "
+                "(= (g0 b1) (l.ge j0 (i 0))) (br g0 (hdr j0 e0) (ex (i 0)))) "
+                "(block hdr ((iv i64) (e i64 ((range -1152921504606846976 2147483595)))) (attrs loop-header) "
+                "(h.catch.enter (blk body)) (h.catch.exit) (= (c b1) (l.ge iv e)) (br c (ex iv) body)) "
+                "(block body () (attrs handler) (= (iv1 i64) (l.add iv (i 1))) (= (m i64) (l.and iv1 (i 2147483647))) (jump hdr iv1 e)) "
+                "(block ex ((r i64)) (ret r))) )"))
+         (vhi-mk (lambda (efacts vb-at)
+           (cat "(air-module m (func f ((w val ((kind i32-vec))) (jb i64) (ev val (" efacts "))) -> (i64) (attrs (effects read write trap div) loop-opt) "
+                "(block b0 ((w val ((kind i32-vec))) (jb i64) (ev val (" efacts "))) (= (eb i64) (l.val.bits ev)" vb-at ") (= (e i64) (l.sar eb (i 3))) "
+                "(= (j0 i64) (l.sar jb (i 3))) (= (g0 b1) (l.ge j0 (i 0))) (br g0 (hdr j0) (ex (i 0)))) "
+                "(block hdr ((iv i64)) (attrs loop-header) (= (c b1) (l.ge iv e)) (br c (ex iv) body)) "
+                "(block body () (= (iv1 i64) (l.add iv (i 1))) (= (m i64) (l.and iv1 (i 2147483647))) (= (tv i32) (l.trunc (type i32) m)) (l.storex (type i32) w (i 0) (i 4) (i 11) tv) (jump hdr iv1)) "
+                "(block ex ((r i64)) (ret r))) )")))
+         (sext-mk (lambda (cmp-op)
+           (cat "(air-module m (func f ((w val ((kind i32-vec))) (jb i64) (e32 i32)) -> (i64) (attrs (effects read write trap div) loop-opt) "
+                "(block b0 ((w val ((kind i32-vec))) (jb i64) (e32 i32)) (= (e i64) (l.sext (type i64) e32)) (= (j0 i64) (l.sar jb (i 3))) "
+                "(= (g0 b1) (l.ge j0 (i 0))) (br g0 (hdr j0) (ex (i 0)))) "
+                "(block hdr ((iv i64)) (attrs loop-header) (= (c b1) (" cmp-op " iv e)) (br c (ex iv) body)) "
+                "(block body () (= (iv1 i64) (l.add iv (i 1))) (= (m i64) (l.and iv1 (i 2147483647))) (= (tv i32) (l.trunc (type i32) m)) (l.storex (type i32) w (i 0) (i 4) (i 11) tv) (jump hdr iv1)) "
+                "(block ex ((r i64)) (ret r))) )")))
+         (l1-src
+           (cat "(air-module m (func f ((x i64 ((range 0 1152921504606846975))) (et i64 ((range -1000 1000))) (ew i64 ((range -1000 2147483647)))) -> (i64) "
+                "(attrs (effects read trap) loop-opt) "
+                "(block b0 ((x i64 ((range 0 1152921504606846975))) (et i64 ((range -1000 1000))) (ew i64 ((range -1000 2147483647)))) "
+                "(= (c1 b1) (l.lt x et)) (br c1 b1 ex)) "
+                "(block b1 () (= (c2 b1) (l.lt x ew)) (br c2 b2 ex)) "
+                "(block b2 () (= (y i64) (l.add x (i 2))) (= (m i64) (l.and y (i 2147483647))) (ret m)) "
+                "(block ex () (ret (i 0)))) )")))
+    (xa-air-opt-licm-st-fails
+      (list (chk (bof (mkl "loop-opt" "l.ge" "" "2147483595" e-ok b1) 2147483647 t) "w4qd-bof-1blk")
+            (chk (bof (mkl "loop-opt" "l.ge" "" "2147483595" e-ok b2) 2147483647 t) "w4qd-bof-2blk")
+            (chk (bof (mkl "" "l.ge" "" "2147483595" e-ok b1) 2147483647 nil) "w4qd-bof-o1")
+            (chk (bof (mkl "loop-opt opt-size" "l.ge" "" "2147483595" e-ok b1) 2147483647 nil) "w4qd-bof-os")
+            (chk (bof (mkl "loop-opt wasm-compact" "l.ge" "" "2147483595" e-ok b1) 2147483647 nil) "w4qd-bof-wc")
+            (chk (bof (mkl "loop-opt wasm-compact-mod" "l.ge" "" "2147483595" e-ok b1) 2147483647 nil) "w4qd-bof-wcm")
+            (chk (bof (mka "-1000" "100" "1" "" "2147483647") 2147483647 nil) "w4qd-c1-neg-lo")
+            (chk (bof (mka "0" "2147483646" "1" "" "2147483647") 2147483647 t) "w4qd-c1-pos-ge0")
+            (chk (bof (mka "0" "100" "1152921504606846975" "" "2147483647") 2147483647 nil) "w4qd-c2-huge-k")
+            (chk (bof (mka "0" "100" "2147483648" "" "2147483647") 2147483647 nil) "w4qd-c2-k-2p31")
+            (chk (bof (mkl "loop-opt" "l.gt" "" "2147483647" e-ok b1) 2147483647 nil) "w4qd-gt-hi-max")
+            (chk (bof (mkl "loop-opt" "l.gt" "" "2147483646" e-ok b1) 2147483647 t) "w4qd-gt-hi-maxm1")
+            (chk (bof (mkl "loop-opt" "l.ge" "" "2147483647" e-ok b1) 2147483647 t) "w4qd-ge-hi-max")
+            (chk (bof (mkl "loop-opt" "l.ge" "" "2147483647" e-ok (funcall mkb "2" "")) 2147483647 nil) "w4qd-ge-hi-max-s2")
+            (chk (bof (mka "0" "10" "1" "" "31") 31 t) "w4qd-m1-narrow-31")
+            (chk (bof (mkl "loop-opt" "l.ge" "" "0" e-ok b1) 2147483647 nil) "w4qd-h1-hi0-strict")
+            (chk (bof (mka "-1000" "-10" "1" "" "2147483647") 2147483647 nil) "w4qd-h1-neg-hi")
+            (chk (bof (mkl "loop-opt" "l.ge" "" "2147483595" e-no-ge0 b1) 2147483647 nil) "w4qd-iv-no-ge0")
+            (chk (bof (mkl "loop-opt" "l.ge" "" "2147483595" e-ok (funcall mkb "0" "")) 2147483647 nil) "w4qd-iv-step-0")
+            (chk (bof (mkl "loop-opt" "l.ge" "" "2147483595" e-ok (funcall mkb "-1" "")) 2147483647 nil) "w4qd-iv-step-neg")
+            (chk (bof (mkl "loop-opt" "l.ge" "" "2147483595" e-nondom b-nondom) 2147483647 nil) "w4qd-iv-nondom")
+            (chk (bof catch-hnd-src 2147483647 nil) "w4qd-iv-catch-handler")
+            (chk (bof (mkl "loop-opt" "l.ge" " (attr volatile t)" "2147483595" e-ok b1) 2147483647 nil) "w4qd-bof-vol-cmp")
+            (chk (bof (mkl "loop-opt" "l.ge" " (eff read)" "2147483595" e-ok b1) 2147483647 nil) "w4qd-bof-eff-cmp")
+            (chk (bof (mkl "loop-opt" "l.ge" " (attr effects 1)" "2147483595" e-ok b1) 2147483647 nil) "w4qd-bof-effects-cmp")
+            (chk (bof (mkl "loop-opt" "l.ge" "" "2147483595" e-ok (funcall mkb "1" " (attr volatile t)")) 2147483647 nil) "w4qd-bof-vol-add")
+            (chk (bof (mkl "loop-opt" "l.ge" "" "2147483595" e-ok (funcall mkb "1" " (eff read)")) 2147483647 nil) "w4qd-bof-eff-add")
+            (chk (bof (mkl "loop-opt" "l.ge" "" "2147483595" e-ok (funcall mkb "1" " (attr effects 1)")) 2147483647 nil) "w4qd-bof-effects-add")
+            (chk (bof (mka "0" "2147483646" "1" " (attr volatile t)" "2147483647") 2147483647 nil) "w4qd-bof-vol-add-direct")
+            (chk (bof l1-src 2147483647 t) "w4qd-l1-mono-hi")
+            (chk (bof (funcall vhi-mk "(range -2147483648 2147483647) fix" "") 2147483647 t) "w4qd-vhi-fix-pos")
+            (chk (bof (funcall vhi-mk "(range -2147483648 2147483647)" "") 2147483647 nil) "w4qd-vhi-nofix-neg")
+            (chk (bof (funcall vhi-mk "(range -2147483648 2147483647) fix" " (attr volatile t)") 2147483647 nil) "w4qd-vhi-vol-neg")
+            (chk (bof (funcall sext-mk "l.ge") 2147483647 t) "w4qd-sext-i32-ge-pos")
+            (chk (bof (funcall sext-mk "l.gt") 2147483647 nil) "w4qd-sext-i32-gt-neg")) nil)))
+
 ;; Part 5: direct worklist polarity and full x64 versioning, with a positive fusion control.
 (def- xa-air-opt-w4n-bitop-st-e ()
   (let ((sub1 "(l.sub s (i 1))"))
@@ -12078,12 +12288,14 @@
 
 ;; Portable AIR, worklist and x64 backend checks for bit-op folding and `l.bzhi` mask elision.
 (def xa-air-opt-w4n-bitop-selftest ()
-  (append (xa-air-opt-w4n-bitop-st-a)
-    (append (xa-air-opt-w4n-bitop-st-b)
-      (append (xa-air-opt-w4n-bitop-st-c)
-        (append (xa-air-opt-w4n-cn1-checks xa-air-opt-bitop-fold-fn "w4n-bitop")
-          (append (xa-air-opt-w4n-cn1-checks xa-air-opt-r2-and-zext-fn "w4n-andz")
-            (append (xa-air-opt-w4n-bitop-st-d) (xa-air-opt-w4n-bitop-st-e))))))))
+  (append (xa-air-opt-w4qd-st-p)
+    (append (xa-air-opt-w4qd-r3-st-p)
+      (append (xa-air-opt-w4n-bitop-st-a)
+        (append (xa-air-opt-w4n-bitop-st-b)
+          (append (xa-air-opt-w4n-bitop-st-c)
+            (append (xa-air-opt-w4n-cn1-checks xa-air-opt-bitop-fold-fn "w4n-bitop")
+              (append (xa-air-opt-w4n-cn1-checks xa-air-opt-r2-and-zext-fn "w4n-andz")
+                (append (xa-air-opt-w4n-bitop-st-d) (xa-air-opt-w4n-bitop-st-e))))))))))
 
 ;; Append to `acc` a chain of blocks `z<i> .. z<n>` before the block `e0`, so that a function has a chosen number of blocks.
 (def- xa-air-w4qc-pad ((i i64) (n i64) (acc str)) -> str

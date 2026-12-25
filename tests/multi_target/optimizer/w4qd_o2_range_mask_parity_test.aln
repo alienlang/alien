@@ -1,0 +1,254 @@
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/multi_target
+;;; tests/multi_target/optimizer/w4qd_o2_range_mask_parity_test.aln -- Wave-4Q-D R3 multi-target parity test.
+;;;   1. Verifies -O2 inductive >=0 + hi<=2^31-1 `fxand _ 2147483647` mask elision preserves exact semantics across
+;;;      x86-64, AArch64, and Wasm32 (both regular and --wasm-compact) at -O0/-O1/-Os/-O2, using separate buffers
+;;;      so each loop's output is checksummed independently, plus real i32 boundary (2147483600..2147483647) and
+;;;      negative-lo (C1) / huge-k (C2) parity cases.
+;;;   2. Inspects emitted AIR-L (--emit-air-l) at -O2 vs -O1/-Os, confirming `fill-mask` elides the `2147483647` mask
+;;;      at -O2 and keeps it at -O1/-Os while negative/huge-k masks stay intact at -O2, and checks -O2 -g matches -O2.
+;;;   3. Verifies out-of-i32-range inputs trap with exit code 1 and the expected range diagnostic across targets.
+
+(import str :as s)
+(import sh :as sh)
+(import mt_test_helpers :only (air-fn-slice ck count-of elf-find-sec find-js-rt find-qemu join-path no-skip-mode-p
+                               rd-u16 rd-u32 rd-u64 run-cmd run-rc-combined wasm-uleb))
+
+;; Program exercising inductive >=0 + hi<=i32 mask elision, independent buffer checksums, and C1/C2 negative controls.
+(def- fixture-src () -> str
+  "(def- fill-mask ((w !i32-vec) (j i64) (e i64)) -> !i32-vec
+  (if (fx>= j e) w
+    (let* ((v (fxand (fx+ j 1) 2147483647))
+           (idx (fxand j 63))
+           ((w1 !i32-vec) (i32-vec-set w idx v)))
+      (fill-mask w1 (fx+ j 1) e))))
+(def- fill-raw ((w !i32-vec) (j i64) (e i64)) -> !i32-vec
+  (if (fx>= j e) w
+    (let* ((v (fx+ j 1))
+           (idx (fxand j 63))
+           ((w1 !i32-vec) (i32-vec-set (i32-vec-set w idx v) (fx+ 64 idx) v)))
+      (fill-raw w1 (fx+ j 1) e))))
+(def- neg-mask ((j i64) (e i64) (acc i64)) -> i64
+  (if (fx>= j e) acc
+    (neg-mask (fx+ j 1) e (fx+ acc (fxand (fx+ j 1) 2147483647)))))
+(def- huge-k-mask ((j i64) (e i64) (acc i64)) -> i64
+  (if (fx>= j e) acc
+    (huge-k-mask (fx+ j 1) e (fx+ acc (fxand (fx+ j 1152921504606846975) 2147483647)))))
+(def- sum-vec ((w &i32-vec) (i i64) (n i64) (acc i64)) -> i64
+  (if (fx>= i n) acc (sum-vec w (fx+ i 1) n (fx+ acc (i32-vec-ref w i)))))
+(def- run-case ((n i64)) -> str
+  (let* (((w0 !i32-vec) (i32-vec-make 128 0))
+         ((w1 !i32-vec) (i32-vec-set w0 127 n))
+         (lim (i32-vec-ref w1 127))
+         ((wm0 !i32-vec) (i32-vec-make 64 0))
+         ((wm1 !i32-vec) (fill-mask wm0 0 lim))
+         ((wr1 !i32-vec) (fill-raw w1 0 lim)))
+    (cat (str (sum-vec wm1 0 64 0)) \" \" (str (sum-vec wr1 0 64 0)) \" \" (str (sum-vec wr1 64 128 0)))))
+(def- run-hi-boundary () -> str
+  (let* (((w0 !i32-vec) (i32-vec-make 128 0))
+         ((w1 !i32-vec) (i32-vec-set w0 127 2147483647))
+         (lim (i32-vec-ref w1 127))
+         ((wm0 !i32-vec) (i32-vec-make 64 0))
+         ((wm1 !i32-vec) (fill-mask wm0 2147483600 lim))
+         ((wr1 !i32-vec) (fill-raw w1 2147483600 lim)))
+    (cat (str (sum-vec wm1 0 64 0)) \" \" (str (sum-vec wr1 0 64 0)) \" \" (str (sum-vec wr1 64 128 0)))))
+(def run-all () -> str
+  (let* (((nb !i32-vec) (i32-vec-set (i32-vec-make 2 0) 0 -10))
+         (lo (i32-vec-ref nb 0)))
+    (cat (run-case -3) \",\" (run-case 0) \",\" (run-case 1) \",\" (run-case 17) \",\" (run-case 64) \",\" (run-case 100)
+         \",\" (run-hi-boundary) \",\" (str (neg-mask lo 4 0)) \",\" (str (huge-k-mask 0 5 0)))))
+(def xa-cli-main () -> i64 !io (print (run-all)) 0)
+")
+
+;; Minimal trap fixture: stores 2^31 (out of signed i32 range) into an i32-vec and must trap cleanly.
+(def- trap-src () -> str
+  "(def- store-val ((w !i32-vec) (v i64)) -> !i32-vec (i32-vec-set w 0 v))
+(def xa-cli-main () -> i64 !io
+  (let* (((w0 !i32-vec) (i32-vec-make 4 0))
+         ((w1 !i32-vec) (store-val w0 2147483648)))
+    (print (str (i32-vec-ref w1 0))) 0))
+")
+
+;; Report a check which cannot run because of `why`: a failure if `strict`, else 1000000.
+(def- skip ((lbl str) (why str) (strict bool)) -> i64 !io
+  (if strict (ck nil lbl why) (progn (print (cat "[SKIP] " lbl ": " why)) 1000000)))
+
+;; Return the section `.text` of ELF64 object `b`, or "".
+(def- elf-text ((b str)) -> str
+  (let* ((so (rd-u64 b 40)) (sn (rd-u16 b 60)) (sh (fx+ so (fx* 64 (rd-u16 b 62)))) (st (rd-u64 b (fx+ sh 24)))
+         (i (elf-find-sec b so sn st (fx+ st (rd-u64 b (fx+ sh 32))) 0 ".text" 0)) (h (fx+ so (fx* 64 i))))
+    (if (fx< i 0) "" (sub b (rd-u64 b (fx+ h 24)) (fx+ (rd-u64 b (fx+ h 24)) (rd-u64 b (fx+ h 32)))))))
+
+;; Return the code section of Wasm module `b` from offset `p`, or "".
+(def- wasm-text ((b str) (p i64)) -> str
+  (if (fx>= p (len b)) ""
+    (let* ((r (wasm-uleb b (fx+ p 1) 0 0)) (e (fx+ (cdr r) (car r))))
+      (if (fx= (byte b p) 10) (sub b (cdr r) e) (wasm-text b e)))))
+
+;; Validate an explicit non-empty env override `ov` for `env-name` (rejecting trailing `/`, anchoring relative paths without `sh/abs-path` normalization) via `sh/safe-exe-p`.
+(def- resolve-override ((env-name str) (ov str)) -> (pair bool str) (!fs-ro !exec)
+  (let* ((cand (cond
+                 ((or (fx= (len ov) 0) (fx= (byte ov (fx- (len ov) 1)) 47)) nil)
+                 ((fx= (byte ov 0) 47) ov)
+                 ((fx>= (string-find ov "/" 0) 0) (let ((wd (sh/cwd))) (if (stringp wd) (cat wd "/" ov) nil)))
+                 (t (sh/which ov))))
+         (ok (and (stringp cand) (sh/safe-exe-p cand))))
+    (if ok (cons t cand)
+      (cons nil (cat "invalid " env-name " override '" ov "' (must resolve to an existing safe executable)")))))
+
+;; Resolve required tool: fail hard on any non-empty invalid `env-name` override; else use `fallback` or PATH `bin-name`.
+(def- find-bin ((env-name str) (bin-name str) (fallback str)) -> (pair bool str) (!fs-ro !exec)
+  (let ((ov (sh/getenv env-name)))
+    (cond
+      ((and (stringp ov) (fx> (len ov) 0)) (resolve-override env-name ov))
+      ((and (fx> (len fallback) 0) (sh/exec-p fallback)) (cons t fallback))
+      (t (let ((w (sh/which bin-name)))
+           (if (stringp w) (cons t w) (cons nil (cat "missing tool " bin-name " (fallback: " fallback ")"))))))))
+
+;; Resolve optional baseline compiler: fail hard on any non-empty invalid `BASE_ALIEN` override; "" only when unset/empty.
+(def- find-base-bin () -> (pair bool str) (!fs-ro !exec)
+  (let ((ov (sh/getenv "BASE_ALIEN")))
+    (if (and (stringp ov) (fx> (len ov) 0)) (resolve-override "BASE_ALIEN" ov) (cons t ""))))
+
+;; True iff AIR-L function slice `fn-txt` contains an `(l.and ... (i 2147483647))` or tagged `(i 17179869176)` mask.
+(def- has-mask-and-p ((fn-txt str)) -> bool
+  (has-mask-and-loop fn-txt 0))
+
+;; Scan `fn-txt` from `pos` for `(l.and ` with immediate `2147483647` (unboxed) or `17179869176` (`2147483647 << 3`).
+(def- has-mask-and-loop ((fn-txt str) (pos i64)) -> bool
+  (let ((p (string-find fn-txt "(l.and " pos)))
+    (if (fx< p 0) nil
+      (let* ((nl (string-find fn-txt "\n" p)) (end (if (fx< nl 0) (len fn-txt) nl))
+             (ln (sub fn-txt p end)))
+        (if (or (fx>= (string-find ln "(i 2147483647)" 0) 0)
+                (fx>= (string-find ln "(i 17179869176)" 0) 0)) t
+          (has-mask-and-loop fn-txt end))))))
+
+;; Inspect emitted AIR-L at -O2 vs -O1/-Os: `fill-mask__pwf` elides the mask only at -O2; `neg-mask` and `huge-k-mask` keep it.
+(def- check-airl ((alien str) (base str) (src str) (work str)) -> i64 (!io !fs-ro !exec)
+  (let* ((p2 (join-path work "o2.air")) (p1 (join-path work "o1.air")) (ps (join-path work "os.air"))
+         (r2 (run-cmd (list alien "--file" src "--emit-air-l" "-O2" "--out" p2)))
+         (r1 (run-cmd (list alien "--file" src "--emit-air-l" "-O1" "--out" p1)))
+         (rs (run-cmd (list alien "--file" src "--emit-air-l" "-Os" "--out" ps)))
+         (t2 (if (car r2) (read-file p2) "")) (t1 (if (car r1) (read-file p1) "")) (ts (if (car rs) (read-file ps) ""))
+         (fm2 (air-fn-slice t2 "fill-mask__pwf")) (fm1 (air-fn-slice t1 "fill-mask")) (fms (air-fn-slice ts "fill-mask"))
+         (nm2 (air-fn-slice t2 "neg-mask")) (hk2 (air-fn-slice t2 "huge-k-mask")))
+    (+ (ck (and (car r2) (fx> (len fm2) 0) (not (has-mask-and-p fm2))) "AIR-L -O2: fill-mask__pwf elides 2147483647 mask" fm2)
+       (ck (and (car r1) (fx> (len fm1) 0) (has-mask-and-p fm1)) "AIR-L -O1: fill-mask preserves 2147483647 mask" fm1)
+       (ck (and (car rs) (fx> (len fms) 0) (has-mask-and-p fms)) "AIR-L -Os: fill-mask preserves 2147483647 mask" fms)
+       (ck (and (fx> (len nm2) 0) (has-mask-and-p nm2)) "AIR-L -O2: neg-mask keeps 2147483647 mask (C1)" nm2)
+       (ck (and (fx> (len hk2) 0) (has-mask-and-p hk2)) "AIR-L -O2: huge-k-mask keeps 2147483647 mask (C2)" hk2)
+       (if (fx= (len base) 0) 0
+         (let* ((pb (join-path work "base_o2.air"))
+                (rb (run-cmd (list base "--file" src "--emit-air-l" "-O2" "--out" pb)))
+                (fb (if (car rb) (air-fn-slice (read-file pb) "fill-mask__pwf") "")))
+           (ck (and (car rb) (fx> (len fb) 0) (has-mask-and-p fb)) "AIR-L -O2 (base): fill-mask__pwf kept 2147483647 mask" fb))))))
+
+;; Compile `src` for `target` with `opts` into `(object . code)`.
+(def- build-obj ((alien str) (src str) (work str) (target str) (opts (list str))) -> (pair str str) (!fs-ro !exec)
+  (let* ((o (join-path work "w4qd.o")) (r (run-cmd (append (list alien "--file" src "--target" target "--out-obj" o) opts)))
+         (b (if (car r) (read-file o) "")))
+    (cons b (cond ((not (car r)) "") ((equal target "wasm32-wasi") (wasm-text b 8)) (t (elf-text b))))))
+
+;; Check object builds for `target`: -O2 + --verify-ir succeeds, -O2 -g matches -O2 code bytes, and when `base` is non-empty,
+;; -O0/-O1/-Os objects (and Wasm32 --wasm-compact) are byte-identical to `base`.
+(def- check-target ((alien str) (base str) (src str) (work str) (target str)) -> i64 (!io !fs-ro !exec)
+  (let* ((o0 (build-obj alien src work target (list "-O0")))
+         (o1 (build-obj alien src work target (list "-O1")))
+         (os (build-obj alien src work target (list "-Os")))
+         (o2 (cdr (build-obj alien src work target (list "-O2" "--verify-ir"))))
+         (og (cdr (build-obj alien src work target (list "-O2" "-g")))))
+    (+ (ck (fx> (len (cdr o0)) 0) (cat target " -O0: obj build") "empty")
+       (ck (fx> (len (cdr o1)) 0) (cat target " -O1: obj build") "empty")
+       (ck (fx> (len (cdr os)) 0) (cat target " -Os: obj build") "empty")
+       (ck (and (fx> (len o2) 0) (equal o2 og)) (cat target " -O2 -g: same code as -O2") (cat (str (len o2)) " vs " (str (len og))))
+       (if (fx= (len base) 0) 0
+         (+ (ck (equal (car o0) (car (build-obj base src work target (list "-O0")))) (cat target " -O0: byte-identical to base") "diff")
+            (ck (equal (car o1) (car (build-obj base src work target (list "-O1")))) (cat target " -O1: byte-identical to base") "diff")
+            (ck (equal (car os) (car (build-obj base src work target (list "-Os")))) (cat target " -Os: byte-identical to base") "diff")))
+       (if (not (equal target "wasm32-wasi")) 0
+         (let ((owc (build-obj alien src work target (list "-O2" "--wasm-compact"))))
+           (+ (ck (fx> (len (cdr owc)) 0) "wasm32-wasi -O2 --wasm-compact: obj build" "empty")
+              (if (fx= (len base) 0) 0
+                (ck (equal (car owc) (car (build-obj base src work target (list "-O2" "--wasm-compact"))))
+                  "wasm32-wasi -O2 --wasm-compact: byte-identical to base" "diff"))))))))
+
+;; Join a list of short CLI flags with single spaces (tail-recursive).
+(def- join-sp ((xs (list str)) (acc str)) -> str
+  (if (null xs) acc (join-sp (cdr xs) (if (fx= (len acc) 0) (car xs) (cat acc " " (car xs))))))
+
+;; Run `src` on `target` across flag lists `fsets` behind `pre` and verify exact parity with `want`.
+(def- check-runs ((alien str) (src str) (work str) (target str) (pre (list str)) (fsets (list (list str))) (want str) (fails i64)) -> i64 (!io !exec)
+  (if (null fsets) fails
+    (let* ((fl (car fsets)) (lbl (join-sp fl ""))
+           (bin (join-path work "w4qd.bin")) (out (if (equal target "wasm32-wasi") "--out-obj" "--bin"))
+           (b (run-cmd (append (list alien "--file" src "--target" target) (append fl (list out bin)))))
+           (r (if (car b) (run-cmd (append pre (list bin))) b)))
+      (check-runs alien src work target pre (cdr fsets) want
+        (fx+ fails (ck (and (car r) (equal (s/trim (cdr r)) want)) (cat target " " lbl ": output") (cdr r)))))))
+
+;; Run out-of-range trap fixture on `target` across `fsets` behind `pre` and verify exit code 1 with the range diagnostic.
+(def- check-traps ((alien str) (tsrc str) (work str) (target str) (pre (list str)) (fsets (list (list str))) (fails i64)) -> i64 (!io !exec)
+  (if (null fsets) fails
+    (let* ((fl (car fsets)) (lbl (join-sp fl ""))
+           (bin (join-path work "w4qd_trap.bin")) (out (if (equal target "wasm32-wasi") "--out-obj" "--bin"))
+           (b (run-cmd (append (list alien "--file" tsrc "--target" target) (append fl (list out bin)))))
+           (r (if (car b) (run-rc-combined (append pre (list bin))) (cons 0 (cdr b))))
+           (ok (and (car b) (fx= (car r) 1) (fx>= (string-find (cdr r) "i32 element out of range" 0) 0))))
+      (check-traps alien tsrc work target pre (cdr fsets)
+        (fx+ fails (ck ok (cat target " " lbl ": out-of-range traps (rc=1 + range diagnostic)")
+                     (cat "rc=" (str (car r)) " out=" (cdr r))))))))
+
+;; Minimal Node.js WASI stdout host.
+(def- wasm-host () -> str
+  "import fs from 'fs';let m;const w={fd_write(f,v,c,r){const d=new DataView(m.buffer);let t=0;for(let i=0;i<c;i++){
+const p=d.getUint32(v+i*8,true),l=d.getUint32(v+i*8+4,true);fs.writeSync(f,new Uint8Array(m.buffer,p,l));t+=l;}d.setUint32(r,t,true);return 0;},proc_exit(c){process.exit(c);}};
+const x=new Proxy(w,{get:(t,k)=>k in t?t[k]:()=>0});
+const {instance}=await WebAssembly.instantiate(fs.readFileSync(process.argv[2]),{wasi_snapshot_preview1:x});m=instance.exports.memory;instance.exports._start();\n")
+
+;; Run all Wave-4Q-D multi-target checks.
+(def- run-suite ((alien str) (eval-bin str) (base str) (work str)) -> i64 (!io !fs-ro !fs !exec)
+  (let* ((src (join-path work "w4qd.aln")) (_ (write-file src (fixture-src)))
+         (tsrc (join-path work "w4qd_trap.aln")) (_t (write-file tsrc (trap-src)))
+         (js (join-path work "host.mjs")) (_2 (write-file js (wasm-host)))
+         (ev (run-cmd (list eval-bin "--eval-file" src "--call" "run-all" "--raw")))
+         (want (s/trim (cdr ev)))
+         (qemu (find-qemu)) (nd (find-js-rt "NODE" "node"))
+         (levels (list (list "-O0") (list "-O1") (list "-Os") (list "-O2")))
+         (wlevels (append levels (list (list "-O2" "--wasm-compact")))))
+    (+ (ck (and (car ev) (fx= (count-of want "," 0 0) 8)) "alien-eval reference output" want)
+       (check-airl alien base src work)
+       (check-target alien base src work "x86_64-linux")
+       (check-target alien base src work "aarch64-linux")
+       (check-target alien base src work "wasm32-wasi")
+       (check-runs alien src work "x86_64-linux" nil levels want 0)
+       (check-traps alien tsrc work "x86_64-linux" nil levels 0)
+       (if (null qemu) (skip "AArch64 execution" "qemu-aarch64 not found" (no-skip-mode-p))
+         (+ (check-runs alien src work "aarch64-linux" (list qemu) levels want 0)
+            (check-traps alien tsrc work "aarch64-linux" (list qemu) levels 0)))
+       (if (null nd) (skip "Wasm32 execution" "node not found" (no-skip-mode-p))
+         (+ (check-runs alien src work "wasm32-wasi" (list nd js) wlevels want 0)
+            (check-traps alien tsrc work "wasm32-wasi" (list nd js) wlevels 0))))))
+
+;; Entry point on x86-64 Linux.
+(def xa-cli-main () -> i64 (!io !fs-ro !fs !exec !try)
+  (if (not (equal (cdr (run-cmd (list "uname" "-sm"))) "Linux x86_64"))
+    (progn (print "[SKIP] w4qd_o2_range_mask_parity_test: host is not x86-64 Linux") 0)
+    (let* ((ar (find-bin "ALIEN" "alien" "build/alien"))
+           (er (find-bin "EVAL" "alien-eval" "build/alien-eval"))
+           (br (find-base-bin)))
+      (cond
+        ((not (car ar)) (progn (print (cat "[FAIL] " (cdr ar))) 1))
+        ((not (car er)) (progn (print (cat "[FAIL] " (cdr er))) 1))
+        ((not (car br)) (progn (print (cat "[FAIL] " (cdr br))) 1))
+        (t
+         (let* ((base-skip (if (fx= (len (cdr br)) 0)
+                             (progn (print "[SKIP] BASE_ALIEN unset; skipping baseline comparison") 1000000)
+                             0))
+                (ov-chk (ck (not (car (resolve-override "ALIEN" "build/alien/")))
+                          "resolve-override: rejects trailing slash" "accepted build/alien/"))
+                (r (+ base-skip ov-chk
+                      (sh/with-temp-dir "w4qd_" (lambda ((work str)) (run-suite (cdr ar) (cdr er) (cdr br) work)))))
+                (f (fxmod r 1000000)) (n (fx/ r 1000000)))
+           (print (cat "w4qd_o2_range_mask_parity_test: "
+                    (cond ((fx> f 0) (cat "FAILED " (str f))) ((fx> n 0) (cat "PASSED-WITH-SKIPS (" (str n) " skipped)")) (t "ALL PASSED"))))
+           (if (fx= f 0) 0 1)))))))
