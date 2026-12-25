@@ -197,6 +197,12 @@ If you already have a native `build/alien-compiler` (or set `BOOTSTRAP_BIN=/path
   `make -C ext/ml/serve server` and drives the real server linked against `libalien_serve_cuda.a`). It also runs the
   [regression suite](../tests/ml/embed/bench_online_http_test.aln) of the online HTTP benchmark of AlienEmbed with
   stand-ins for both servers.
+- **`make test-ml-fsm`:** Runs the Pure-Alien AlienFSM benchmark harness verification suite
+  ([`tests/ml/fsm/bench_all_test.aln`](../tests/ml/fsm/bench_all_test.aln) and `--caps none`
+  [`tests/ml/fsm/bench_all_core_checks.aln`](../tests/ml/fsm/bench_all_core_checks.aln)), exercising BPE vocab
+  and trace parity, live C-ABI FFI ABBA with `0x5A` poisoning, shrunk `bench/ml/fsm/bench_all.py` worker
+  integration, locked cwd ancestors, `0555` preflight, atomic `0644` publication, closed stdio, and
+  `RLIMIT_FSIZE` / `/proc` guards.
 - **`make test-ml-train`:** Runs the GPU-free AlienTrain-GPU and pinned async DMA host verification suites ([`ext/ml/Makefile`](../ext/ml/Makefile) `test-pinned-async-lt`, [`ext/ml/train/Makefile`](../ext/ml/train/Makefile) `c11-check` and `host-whitebox`, and [`ext/ml/train/test_pure_aln.aln`](../ext/ml/train/test_pure_aln.aln)).
 - **`make test-ml-dw-gpu`:** Runs the GPU-free AlienDW-GPU Pure-Alien PTX 7.8/8.5 and C-ABI v1 verification suite ([`ext/ml/dw_gpu/Makefile`](../ext/ml/dw_gpu/Makefile) `line-gate`, `c11-check`, `host-test`, `aln-test`, `aln-ffi-check`, and [`tests/ml/llm/m38_dw_gpu_cuda_pure_aln_test.aln`](../tests/ml/llm/m38_dw_gpu_cuda_pure_aln_test.aln)).
 - **`make ptx-check`:** Runs the optional CUDA PTX reproducibility and SASS register-spill audit (`verify-ptx-repro.aln` and `audit-all-ptx-sass.aln --fail-on-spill`).

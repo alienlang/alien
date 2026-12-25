@@ -1,0 +1,675 @@
+;;; tests/ml/fsm/bench_all_core_checks.aln -- Capability-free pure unit & adversarial checks
+;;; for bench/ml/fsm/bench_all_core.aln.
+;;;
+;;; Compiles strictly under `--strict-types --caps none -O2 --verify-ir`.
+;;; Pins byte-exact parity against the original Python bench/ml/fsm/bench_all.py for:
+;;;   - build_bpe_vocab (V=329, 512, 32000, 128256, 151936), greedy_tokenize, make_workloads, build_draft_tree
+;;;   - combine_abba, cumulative-work-bounded linear-time introselect/BFPRT pct (including 40k adversarial inputs)
+;;;   - IEEE-754 binary64 round-half-to-even, shallow-compact results.json formatting, console summary
+;;;   - strict CLI validation before --help, pre-walk --out UTF-8/control/leaf guards
+;;;   - strict full-row /proc/self/limits and single-pass /proc/self/fdinfo/<fd> parsers
+
+(module bench_all_core_checks
+  (import bench_all_core :as core)
+  (import crypto :as crypto)
+  (import result :as res)
+  (export run-all-pure-checks run-adversarial-select-40k run-adversarial-select-tight)
+
+  (def- (ok-p a b) ((r (res/Result a b))) -> bool
+    (match r ((res/Ok _) t) ((res/Err _) nil)))
+
+  (def- (err-p a b) ((r (res/Result a b))) -> bool
+    (match r ((res/Err _) t) ((res/Ok _) nil)))
+
+  (def- chk ((ok bool) (msg str)) -> bool
+    (if ok t (error (cat "bench_all_core_checks FAIL: " msg))))
+
+  (def- sha16 ((s str)) -> str
+    (sub (crypto/hex-encode (crypto/sha256 s)) 0 16))
+
+  (def- sha12 ((s str)) -> str
+    (sub (crypto/hex-encode (crypto/sha256 s)) 0 12))
+
+  ;; Join i64 list as ASCII comma-separated decimal string for golden SHA-256 comparison.
+  (def- join-i64-csv-go ((xs (list i64)) (first bool) (sb !strbuf)) -> str
+    (if (null xs)
+      (strbuf-to-str sb)
+      (let* (((s1 !strbuf) (if first sb (strbuf-push-byte! sb 44)))
+             ((s2 !strbuf) (strbuf-push-str! s1 (str (car xs)))))
+        (join-i64-csv-go (cdr xs) nil s2))))
+
+  (def- join-i64-csv ((xs (list i64))) -> str
+    (join-i64-csv-go xs t (strbuf-new 256)))
+
+  (def- join-vec-pair-csv-go ((v (vec i64)) (i i64) (n i64) (first bool) (sb !strbuf)) -> !strbuf
+    (if (fx>= i n)
+      sb
+      (let* (((s1 !strbuf) (if first sb (strbuf-push-byte! sb 44)))
+             ((s2 !strbuf) (strbuf-push-str! s1 (str (at v i)))))
+        (join-vec-pair-csv-go v (fx+ i 1) n nil s2))))
+
+  (def- tree-hash12 ((p (vec i64)) (d (vec i64))) -> str
+    (let* (((s0 !strbuf) (strbuf-new 1024))
+           ((s1 !strbuf) (join-vec-pair-csv-go p 0 (len p) t s0))
+           ((s2 !strbuf) (join-vec-pair-csv-go d 0 (len d) nil s1)))
+      (sha12 (strbuf-to-str s2))))
+
+  (def- vocab-offs-hash16-go ((v core/BpeVocab) (i i64) (n i64) (sb !strbuf)) -> str
+    (if (fx>= i n)
+      (sha16 (strbuf-to-str sb))
+      (let* (((s1 !strbuf) (if (fx= i 0) sb (strbuf-push-byte! sb 44)))
+             ((s2 !strbuf) (strbuf-push-str! s1 (str (core/vocab-offset v i)))))
+        (vocab-offs-hash16-go v (fx+ i 1) n s2))))
+
+  ;; Materialize a BpeVocab into (vec str) to cross-check general greedy-tokenize against O(N) greedy-tokenize-bpe.
+  (def- vocab-to-vec-go ((v core/BpeVocab) (i i64) (n i64) (out (!vec str))) -> (vec str)
+    (if (fx>= i n)
+      out
+      (vocab-to-vec-go v (fx+ i 1) n (vec-set out i (core/vocab-token v i)))))
+
+  ;; Build raw byte string from list of byte values 0..255.
+  (def- raw-bytes-go ((bs (list i64)) (sb !strbuf)) -> str
+    (if (null bs)
+      (strbuf-to-str sb)
+      (raw-bytes-go (cdr bs) (strbuf-push-byte! sb (car bs)))))
+
+  (def- raw-bytes ((bs (list i64))) -> str
+    (raw-bytes-go bs (strbuf-new 16)))
+
+  ;; ---- 1. Workloads Golden Parity ----
+
+  (def- check-workloads () -> bool
+    (let ((wls (core/make-workloads)))
+      (chk (fx= (len wls) 5) "5 workloads")
+      (let ((w1 (car wls))
+            (w2 (car (cdr wls)))
+            (w3 (car (cdr (cdr wls))))
+            (w4 (car (cdr (cdr (cdr wls)))))
+            (w5 (car (cdr (cdr (cdr (cdr wls)))))))
+        (chk (and (equal (core/workload-name w1) "S1_simple_json")
+                  (equal (core/workload-kind w1) "json")
+                  (fx= (len (core/workload-spec w1)) 322)
+                  (equal (sha16 (core/workload-spec w1)) "b617e3d082e204f7")
+                  (fx= (len (core/workload-sample w1)) 82)
+                  (equal (sha16 (core/workload-sample w1)) "3cde51e610483c87"))
+             "S1_simple_json exact spec & sample parity")
+        (chk (and (equal (core/workload-name w2) "S2_tool_call_40")
+                  (equal (core/workload-kind w2) "json")
+                  (fx= (len (core/workload-spec w2)) 3503)
+                  (equal (sha16 (core/workload-spec w2)) "c4697f0703adfb5a")
+                  (fx= (len (core/workload-sample w2)) 122)
+                  (equal (sha16 (core/workload-sample w2)) "5b1c523054c2dad9"))
+             "S2_tool_call_40 exact spec & sample parity")
+        (chk (and (equal (core/workload-name w3) "S3_recursive_json")
+                  (equal (core/workload-kind w3) "json")
+                  (fx= (len (core/workload-spec w3)) 241)
+                  (equal (sha16 (core/workload-spec w3)) "f8207edfdd00528a")
+                  (fx= (len (core/workload-sample w3)) 114)
+                  (equal (sha16 (core/workload-sample w3)) "0cf49d9ede52ceb3"))
+             "S3_recursive_json exact spec & sample parity")
+        (chk (and (equal (core/workload-name w4) "S4_regex_uuid")
+                  (equal (core/workload-kind w4) "regex")
+                  (fx= (len (core/workload-spec w4)) 60)
+                  (equal (sha16 (core/workload-spec w4)) "cbe3d5f56ec09de1")
+                  (fx= (len (core/workload-sample w4)) 36)
+                  (equal (sha16 (core/workload-sample w4)) "205de884130b41bf"))
+             "S4_regex_uuid exact spec & sample parity")
+        (chk (and (equal (core/workload-name w5) "S5_sql_cfg")
+                  (equal (core/workload-kind w5) "ebnf")
+                  (fx= (len (core/workload-spec w5)) 169)
+                  (equal (sha16 (core/workload-spec w5)) "0eeb4f5fe679eccb")
+                  (fx= (len (core/workload-sample w5)) 64)
+                  (equal (sha16 (core/workload-sample w5)) "43e348c175398934"))
+             "S5_sql_cfg exact spec & sample parity"))
+      t))
+
+  ;; ---- 2. BPE Vocab, Greedy Tokenize & Draft Tree Golden Parity ----
+
+  (def- check-one-vocab ((vs i64) (exp-bytes i64) (exp-tb-sha str) (exp-off-sha str)) -> core/BpeVocab
+    (let ((v (core/build-bpe-vocab vs)))
+      (chk (fx= (core/bpevocab-vocab-size v) vs) (cat "vocab size V=" (str vs)))
+      (chk (fx= (core/bpevocab-eos-id v) (fx- vs 2)) (cat "eos_id V=" (str vs)))
+      (chk (fx= (core/bpevocab-spec-id v) (fx- vs 1)) (cat "spec_id V=" (str vs)))
+      (chk (fx= (len (core/bpevocab-token-bytes v)) exp-bytes) (cat "token_bytes len V=" (str vs)))
+      (chk (fx= (len (core/bpevocab-offsets-le32 v)) (fx* (fx+ vs 1) 4)) (cat "offsets_le32 len V=" (str vs)))
+      (chk (equal (sha16 (core/bpevocab-token-bytes v)) exp-tb-sha) (cat "token_bytes sha256 V=" (str vs)))
+      (chk (equal (vocab-offs-hash16-go v 0 (fx+ vs 1) (strbuf-new (fx* vs 6))) exp-off-sha)
+           (cat "offsets sha256 V=" (str vs)))
+      (chk (equal (core/vocab-token v 256) "{\"") "compound 256 is {\"")
+      (chk (equal (core/vocab-token v 326) (raw-bytes (list 228 184))) "compound 326 is \\xe4\\xb8 (0xAD skipped)")
+      (chk (equal (core/vocab-token v (fx- vs 2)) "<|eot_id|>") "eos token")
+      (chk (equal (core/vocab-token v (fx- vs 1)) "<|pad|>") "pad token")
+      v))
+
+  (def- check-trace-and-trees ((vs i64) (wl core/Workload) (exp-len i64)
+                               (exp-tr str) (exp-t64 str) (exp-t128 str)) -> bool
+    (let* ((tr (core/greedy-tokenize-bpe-with-eos vs (core/workload-sample wl)))
+           (spec-id (fx- vs 1))
+           (t64 (core/build-draft-tree tr 64 spec-id))
+           (t128 (core/build-draft-tree tr 128 spec-id))
+           (tag (cat "V=" (str vs) " " (core/workload-name wl))))
+      (chk (fx= (len tr) exp-len) (cat tag " trace_len"))
+      (chk (equal (sha12 (join-i64-csv tr)) exp-tr) (cat tag " trace sha256"))
+      (chk (equal (tree-hash12 (car t64) (cdr t64)) exp-t64) (cat tag " tree64 sha256"))
+      (chk (equal (tree-hash12 (car t128) (cdr t128)) exp-t128) (cat tag " tree128 sha256"))
+      t))
+
+  (def- check-vocabs-and-traces () -> bool
+    (check-one-vocab 329 638 "b750e3451191302a" "42804d185f7030df")
+    (let* ((v512 (check-one-vocab 512 1391 "bff72b00e8c32a56" "ee695986874843b1"))
+           (toks512 (vocab-to-vec-go v512 0 512 (vec-make 512 "")))
+           (wls (core/make-workloads))
+           (w1 (car wls))
+           (w2 (car (cdr wls)))
+           (w3 (car (cdr (cdr wls))))
+           (w4 (car (cdr (cdr (cdr wls)))))
+           (w5 (car (cdr (cdr (cdr (cdr wls)))))))
+      ;; Cross-check general greedy-tokenize vs O(N) greedy-tokenize-bpe on all 5 workloads & 4-letter roots!
+      (chk (equal (core/greedy-tokenize toks512 510 511 (core/workload-sample w1))
+                  (core/greedy-tokenize-bpe 512 (core/workload-sample w1)))
+           "greedy-tokenize == greedy-tokenize-bpe S1 V=512")
+      (chk (equal (core/greedy-tokenize toks512 510 511 (core/workload-sample w2))
+                  (core/greedy-tokenize-bpe 512 (core/workload-sample w2)))
+           "greedy-tokenize == greedy-tokenize-bpe S2 V=512")
+      (chk (equal (core/greedy-tokenize toks512 510 511 (core/workload-sample w5))
+                  (core/greedy-tokenize-bpe 512 (core/workload-sample w5)))
+           "greedy-tokenize == greedy-tokenize-bpe S5 V=512")
+      ;; Explicit 4-letter root tests (data, item, node) with/without prefixes and suffixes!
+      (let* ((s4-a " data\"item,node:data}item]node{data[item_node-data.itemdataitemnode")
+             (s4-b "data0 item0 node0 data item node _data _item _node -the,and:for")
+             (v32k (core/build-bpe-vocab 32000))
+             (toks32k (vocab-to-vec-go v32k 0 32000 (vec-make 32000 "")))
+             (s4-c " data12\"item7,node45_data3:item68-node73 data0 item00 node99999"))
+        (chk (equal (core/greedy-tokenize toks512 510 511 s4-a) (core/greedy-tokenize-bpe 512 s4-a))
+             "greedy-tokenize-bpe matches 4-letter roots (data/item/node) at V=512 (a)")
+        (chk (equal (core/greedy-tokenize toks512 510 511 s4-b) (core/greedy-tokenize-bpe 512 s4-b))
+             "greedy-tokenize-bpe matches 4-letter roots & zero-suffix rejection at V=512 (b)")
+        (chk (equal (core/greedy-tokenize toks32k 31998 31999 s4-c) (core/greedy-tokenize-bpe 32000 s4-c))
+             "greedy-tokenize-bpe matches 4-letter roots + numeric suffixes at V=32000")
+        ;; Verify exact token ID for " data" (327 + 0*432 + 3*12 + 0 = 363), "item" (327 + 4*12 + 11 = 386), "node" (398)
+        (chk (equal (core/greedy-tokenize-bpe 512 " data") (list 363)) "exact BPE id for ' data' == 363")
+        (chk (equal (core/greedy-tokenize-bpe 512 "item") (list 386)) "exact BPE id for 'item' == 386")
+        (chk (equal (core/greedy-tokenize-bpe 512 "node") (list 398)) "exact BPE id for 'node' == 398")
+        ;; Verify general greedy-tokenize honors full 16-byte window
+        (let ((ctoks (vec "a" "0123456789abcdef" "<eos>" "<pad>")))
+          (chk (equal (core/greedy-tokenize ctoks 2 3 "0123456789abcdefa") (list 1 0))
+               "general greedy-tokenize matches 16-byte token")))
+      ;; Golden trace & Tree64/Tree128 hashes at V=512
+      (check-trace-and-trees 512 w1 32 "5e49c1f47205" "6e0c118a087a" "0015259a0b70")
+      (check-trace-and-trees 512 w2 44 "23dc4e18950f" "9c64462c30b2" "af44a6127a98")
+      (check-trace-and-trees 512 w3 44 "adc071a315f2" "71b5b7bbc033" "c4d72a627fbc")
+      (check-trace-and-trees 512 w4 26 "9deb9c6bc8cb" "adb3d369a6ed" "c6cd765a0dc4")
+      (check-trace-and-trees 512 w5 15 "15ade24f307c" "f3fe3e26b35b" "f85f12507cc2")
+      ;; Full V1=32000, V2=128256, V3=151936 byte-for-byte vocab, trace & draft-tree parity!
+      (check-one-vocab 32000 185937 "49b79dbe2825c997" "a8882df9f3cdd55a")
+      (check-trace-and-trees 32000 w1 32 "c492f393e824" "d54c22e39dc4" "9b091d9dfed3")
+      (check-trace-and-trees 32000 w2 39 "fb7e6b3b1795" "57e0246c5648" "467e8a4072b4")
+      (check-trace-and-trees 32000 w3 44 "03e460acd892" "fa9cf92ffad8" "c50bfcd00165")
+      (check-trace-and-trees 32000 w4 26 "ccefdff934d3" "af2d14e45008" "a9bb27a837d9")
+      (check-trace-and-trees 32000 w5 15 "8165217d1b3d" "31a8b2d05549" "50ffb32e5aed")
+      (check-one-vocab 128256 848190 "4f73fce5c1a0aaf9" "1e4fe4cf52934f17")
+      (check-trace-and-trees 128256 w1 32 "17e1d1b4d59c" "2a78fc3432ed" "e17a2ae84a87")
+      (check-trace-and-trees 128256 w2 39 "7fce57c1cf08" "6b0fbe1b29e5" "bb4a4faac4bc")
+      (check-trace-and-trees 128256 w3 44 "4b6ac2de4300" "7f4deb8d67dd" "6e6b5a6657f4")
+      (check-trace-and-trees 128256 w4 26 "16676cade3b3" "38670f9e8252" "1c22167b1bb6")
+      (check-trace-and-trees 128256 w5 15 "332b1714bef0" "b313bc8dc735" "f514ea6efde9")
+      (check-one-vocab 151936 1013938 "84643a0c2dab9f4e" "9ef93ed954a09624")
+      (check-trace-and-trees 151936 w1 32 "23826a5ea184" "7b65444d9b76" "b8137d3a2dfc")
+      (check-trace-and-trees 151936 w2 39 "394c9d74d695" "b8179f92ed87" "0fba5a16cd2e")
+      (check-trace-and-trees 151936 w3 44 "aeeccaa99856" "912de5f730e7" "94d20e690763")
+      (check-trace-and-trees 151936 w4 26 "508b3950d462" "2f86b3376222" "c324e8c1dc32")
+      (check-trace-and-trees 151936 w5 15 "64a4d80a0543" "5eff3ba983dc" "feb0d26f7ceb")
+      t))
+
+  ;; ---- 3. ABBA, Linear-Time Introselect/BFPRT pct, Rounding & JSON Parity ----
+
+  (def- check-abba-and-math () -> bool
+    (let* ((r1 (core/make-nativebenchresult 1.0 2.0 3.0 4.0 5.0 6.0 7.0 8.0 9.0 100 10 3405691582 3735928559))
+           (r2 (core/make-nativebenchresult 3.0 1.5 5.0 6.0 9.0 4.0 9.0 10.0 11.0 200 20 1 2))
+           (c (core/combine-abba r1 r2)))
+      (chk (f64= (core/nativebenchresult-fill-p50-us c) 2.0) "abba fill_p50 mean")
+      (chk (f64= (core/nativebenchresult-fill-p95-us c) 2.0) "abba fill_p95 max")
+      (chk (f64= (core/nativebenchresult-fill-p99-us c) 5.0) "abba fill_p99 max")
+      (chk (f64= (core/nativebenchresult-step-p50-us c) 5.0) "abba step_p50 mean")
+      (chk (f64= (core/nativebenchresult-step-p95-us c) 9.0) "abba step_p95 max")
+      (chk (f64= (core/nativebenchresult-step-p99-us c) 6.0) "abba step_p99 max")
+      (chk (f64= (core/nativebenchresult-tree64-leg-us c) 8.0) "abba tree64_leg mean")
+      (chk (f64= (core/nativebenchresult-tree64-mask-us c) 9.0) "abba tree64_mask mean")
+      (chk (f64= (core/nativebenchresult-tree128-leg-us c) 10.0) "abba tree128_leg mean")
+      (chk (and (= (core/nativebenchresult-cache-hits c) 100)
+                (= (core/nativebenchresult-cache-misses c) 10)
+                (fx= (core/nativebenchresult-checksum-lo c) 3405691582)
+                (fx= (core/nativebenchresult-checksum-hi c) 3735928559))
+           "abba keeps r1 telemetry & 64-bit checksum"))
+    ;; pct / introselect / bfprt exactness
+    (let ((xs (list 9.0 1.0 5.0 3.0 7.0 2.0 8.0 4.0 6.0 0.0)))
+      (chk (f64= (core/pct xs 0.0) 0.0) "pct q=0.0")
+      (chk (f64= (core/pct xs 0.5) 4.0) "pct q=0.5 matches int(0.5*9)=4")
+      (chk (f64= (core/pct xs 0.99) 8.0) "pct q=0.99 matches int(0.99*9)=8")
+      (chk (f64= (core/pct xs 1.0) 9.0) "pct q=1.0")
+      (chk (f64= (core/bfprt-select xs 4) 4.0) "bfprt k=4")
+      (chk (f64= (core/introselect-f64 xs 7) 7.0) "introselect k=7")
+      (chk (f64= (core/pct (list -0.0) 0.5) 0.0) "pct normalizes -0.0"))
+    ;; Exact IEEE-754 binary64 round-half-to-even (matching Python round(x, 3) & :.1f/:.2f/:.3f)
+    (chk (equal (core/format-round3-json (core/round3-thousandths 0.0)) "0.0") "round3 0.0")
+    (chk (equal (core/format-round3-json (core/round3-thousandths -0.0)) "0.0") "round3 -0.0")
+    (chk (equal (core/format-round3-json (core/round3-thousandths 0.11)) "0.11") "round3 0.11")
+    (chk (equal (core/format-round3-json (core/round3-thousandths 0.3)) "0.3") "round3 0.3")
+    (chk (equal (core/format-round3-json (core/round3-thousandths 1.0)) "1.0") "round3 1.0")
+    (chk (equal (core/format-round3-json (core/round3-thousandths 0.171)) "0.171") "round3 0.171")
+    ;; Exact binary tie cases: 1/16 = 0.0625 -> 0.062 (ties to even!), 3/16 = 0.1875 -> 0.188!
+    (chk (equal (core/format-round3-json (core/round3-thousandths 0.0625)) "0.062") "binary64 tie 0.0625 -> 0.062")
+    (chk (equal (core/format-round3-json (core/round3-thousandths 0.1875)) "0.188") "binary64 tie 0.1875 -> 0.188")
+    (chk (equal (core/format-round3-json (core/round3-thousandths 0.0005)) "0.001") "binary64 0.0005 > 1/2000 -> 0.001")
+    ;; Exact binary64 tie cases exercising shift > 60 (e=1014 -> shift=61) and shift > 63 (e=1011 -> shift=64)!
+    (chk (= (core/round-scaled-int (f64/ 1.0 512.0) 256) 0) "shift=61 tie 0.5 -> 0 (ties to even)")
+    (chk (= (core/round-scaled-int (f64/ 3.0 512.0) 256) 2) "shift=61 tie 1.5 -> 2 (ties to even)")
+    (chk (= (core/round-scaled-int (f64/ 5.0 512.0) 256) 2) "shift=61 tie 2.5 -> 2 (ties to even)")
+    (chk (= (core/round-scaled-int (f64/ 1.0 4096.0) 4096) 1) "shift=64 exact 1 (not truncated to 0)")
+    (chk (= (core/round-scaled-int (f64/ 1.0 4096.0) 10000) 2) "shift=64 scaled 2.4414 -> 2")
+    (chk (equal (core/format-fixed 0.11 3) "0.110") "fixed .3f")
+    (chk (equal (core/format-fixed 3.898 2) "3.90") "fixed .2f")
+    (chk (equal (core/format-fixed (f64/ 107904.0 1024.0) 1) "105.4") "fixed .1f KiB")
+    (chk (equal (core/format-comma-i64 32000) "32,000") "comma 32000")
+    (chk (equal (core/format-comma-i64 151936) "151,936") "comma 151936")
+    ;; Base64 RFC 4648 vectors
+    (chk (equal (core/base64-encode "") "") "b64 empty")
+    (chk (equal (core/base64-encode "f") "Zg==") "b64 f")
+    (chk (equal (core/base64-encode "fo") "Zm8=") "b64 fo")
+    (chk (equal (core/base64-encode "foo") "Zm9v") "b64 foo")
+    (chk (equal (core/base64-encode "foobar") "Zm9vYmFy") "b64 foobar")
+    (chk (equal (core/base64-encode (raw-bytes (list 0 255 128 127))) "AP+Afw==") "b64 binary")
+    t)
+
+  (def- check-json-parity () -> bool
+    (let* ((wls (list (core/make-workload "S1_simple_json" "json" "{}" "{}")
+                      (core/make-workload "S2_tool_call_40" "json" "{}" "{}")))
+           ;; Build r1 through build-result-row with 100% distinct values for every Alien vs C++ field!
+           (ra1 (core/make-nativebenchresult 0.11 0.14 0.171 0.17 0.21 0.24 0.952 4.131 1.452 6281 441 1 2))
+           (rc1 (core/make-nativebenchresult 0.08 0.10 0.121 0.12 0.15 0.19 0.716 2.479 1.067 999 88 1 2))
+           (nw1 (core/make-nativeworkloadres "S1_simple_json" 32 107904 3.898 ra1 rc1))
+           (rw1 (core/make-rivalworkloadres 0.19 0.25 0.31
+                                            (core/RivalNums (list 4.5 1.132 3.736 1.913))
+                                            (core/RivalNums (list 1.0 1.432 2.204 1.702))
+                                            (core/RivalNums (list 31.0 0.51 432.312))))
+           (r1 (core/build-result-row 32000 nw1 rw1 "ext"))
+           (r1-ct (core/build-result-row 32000 nw1 rw1 "ctypes"))
+           (r2 (core/make-resultrow 32000 "S2_tool_call_40" 39 358080
+                                    11.982 0.11 0.18 0.171 nil nil nil 1.132 4.066 1.688
+                                    0.07 0.11 0.121 0.897 2.379 1.141
+                                    (core/RivalStr "SKIPPED")
+                                    (core/RivalNull)
+                                    (core/RivalStr "UNSUPPORTED")
+                                    3492 630 "ext"))
+           (m32 (put (put (map) "S1_simple_json" r1) "S2_tool_call_40" r2))
+           (got (core/render-results-json (list 32000) wls (put (map) 32000 m32)))
+           (exp (cat "{\n"
+                     "  \"32000\": {\n"
+                     "    \"S1_simple_json\": {\"vocab\":32000,\"workload\":\"S1_simple_json\",\"trace_len\":32,\"gram_bytes\":107904,"
+                     "\"alien_compile_ms\":3.898,\"alien_native_fill_p50_us\":0.11,\"alien_native_fill_p99_us\":0.171,"
+                     "\"alien_native_step_p50_us\":0.17,\"alien_py_fill_p50_us\":0.19,\"alien_py_step_p50_us\":0.31,"
+                     "\"alien_tree64_leg_us\":0.952,\"alien_tree64_mask_us\":4.131,\"alien_tree128_leg_us\":1.452,"
+                     "\"cpp_native_fill_p50_us\":0.08,\"cpp_native_fill_p99_us\":0.121,\"cpp_native_step_p50_us\":0.12,"
+                     "\"cpp_tree64_leg_us\":0.716,\"cpp_tree64_mask_us\":2.479,\"cpp_tree128_leg_us\":1.067,"
+                     "\"xgrammar\":[4.5,1.132,3.736,1.913],\"llguidance\":[1.0,1.432,2.204,1.702],"
+                     "\"outlines_core\":[31.0,0.51,432.312],\"cache_hits\":6281,\"cache_misses\":441},\n"
+                     "    \"S2_tool_call_40\": {\"vocab\":32000,\"workload\":\"S2_tool_call_40\",\"trace_len\":39,\"gram_bytes\":358080,"
+                     "\"alien_compile_ms\":11.982,\"alien_native_fill_p50_us\":0.11,\"alien_native_fill_p99_us\":0.18,"
+                     "\"alien_native_step_p50_us\":0.171,\"alien_py_fill_p50_us\":null,\"alien_py_step_p50_us\":null,"
+                     "\"alien_tree64_leg_us\":1.132,\"alien_tree64_mask_us\":4.066,\"alien_tree128_leg_us\":1.688,"
+                     "\"cpp_native_fill_p50_us\":0.07,\"cpp_native_fill_p99_us\":0.11,\"cpp_native_step_p50_us\":0.121,"
+                     "\"cpp_tree64_leg_us\":0.897,\"cpp_tree64_mask_us\":2.379,\"cpp_tree128_leg_us\":1.141,"
+                     "\"xgrammar\":\"SKIPPED\",\"llguidance\":null,\"outlines_core\":\"UNSUPPORTED\","
+                     "\"cache_hits\":3492,\"cache_misses\":630}\n"
+                     "  }\n"
+                     "}\n"))
+           (exp-summary
+             (cat "--- S1_simple_json (gram=105.4 KiB, trace=32 toks) ---\n"
+                  "  Compile (ms):  AlienFSM=3.90  xgrammar=4.50  llguidance=1.00\n"
+                  "  Native Fill p50/p99 (us): AlienFSM=0.110/0.171  C++20(-O3)=0.080/0.121\n"
+                  "  Native Step p50     (us): AlienFSM=0.170  C++20(-O3)=0.120\n"
+                  "  Python Fill p50/p99 (us): AlienFSM(py)=0.190/0.250  xgrammar=1.132/3.736  llguidance=1.432/2.204\n"
+                  "  SpecTree64 leg/mask (us): AlienFSM=0.95/4.13  C++20(-O3)=0.72/2.48  Tree128 leg: Alien=1.45 C++=1.07\n")))
+      (chk (equal got exp) "build-result-row + render-results-json exact shallow-compact parity")
+      (chk (equal (core/format-workload-summary r1) exp-summary)
+           "format-workload-summary exact full multi-line parity")
+      (chk (fx>= (string-find (core/format-workload-summary r1-ct) "AlienFSM(py-ctypes)=0.190/0.250" 0) 0)
+           "format-workload-summary labels ctypes fallback honestly")
+      (chk (equal (core/format-env-banner (list 0 1 2 3 4 5 6 7 8 9) (list 1.25 0.5 0.12))
+                  "Bench environment: cpu_affinity=[0, 1, 2, 3, 4, 5, 6, 7] (n=10), loadavg=[1.25, 0.5, 0.12], methodology=interleaved_ABBA\n")
+           "format-env-banner exact 8-cap & count parity")
+      (chk (equal (core/format-vocab-header 32000) "\n================ VOCAB V = 32,000 ================\n")
+           "format-vocab-header exact comma formatting")
+      (chk (equal (core/format-vocab-init-line 1.5 2.5 3.25 4.75)
+                  "Vocab Init (ms): AlienFSM=1.50  xgrammar=2.50  llguidance=3.25  outlines_core=4.75\n")
+           "format-vocab-init-line finite values")
+      (chk (equal (core/format-vocab-init-line 1.5 nil nil nil)
+                  "Vocab Init (ms): AlienFSM=1.50  xgrammar=SKIPPED  llguidance=SKIPPED  outlines_core=SKIPPED\n")
+           "format-vocab-init-line skipped values")
+      ;; Native probe JSON validation (vocab mismatch + missing workload rejection!)
+      (let* ((zb (str (f64->bits 0.5)))
+             (nr (cat "{\"fill_p50_bits\":\"" zb "\",\"fill_p95_bits\":\"" zb "\",\"fill_p99_bits\":\"" zb
+                      "\",\"step_p50_bits\":\"" zb "\",\"step_p95_bits\":\"" zb "\",\"step_p99_bits\":\"" zb
+                      "\",\"tree64_leg_bits\":\"" zb "\",\"tree64_mask_bits\":\"" zb "\",\"tree128_leg_bits\":\"" zb
+                      "\",\"cache_hits\":\"1\",\"cache_misses\":\"0\",\"checksum_lo\":1,\"checksum_hi\":2}"))
+             (mkw (lambda ((nm str)) -> str
+                    (cat "{\"name\":\"" nm "\",\"trace_len\":10,\"gram_bytes\":64,\"compile_ms_bits\":\"" zb
+                         "\",\"alien\":" nr ",\"cpp\":" nr "}")))
+             (all5 (cat "[" (mkw "S1_simple_json") "," (mkw "S2_tool_call_40") "," (mkw "S3_recursive_json") ","
+                        (mkw "S4_regex_uuid") "," (mkw "S5_sql_cfg") "]"))
+             (only4 (cat "[" (mkw "S1_simple_json") "," (mkw "S2_tool_call_40") "," (mkw "S3_recursive_json") ","
+                         (mkw "S4_regex_uuid") "]"))
+             (good-nat (cat "{\"vocab_size\":512,\"vocab_init_ms_bits\":\"" zb "\",\"workloads\":" all5 "}"))
+             (miss-nat (cat "{\"vocab_size\":512,\"vocab_init_ms_bits\":\"" zb "\",\"workloads\":" only4 "}")))
+        (chk (ok-p (core/parse-native-vocab-json good-nat 512)) "parse-native-vocab-json valid")
+        (chk (err-p (core/parse-native-vocab-json good-nat 513)) "parse-native-vocab-json rejects vocab mismatch")
+        (chk (err-p (core/parse-native-vocab-json miss-nat 512)) "parse-native-vocab-json rejects missing workload"))
+      ;; encode-rival-worker-req exact field parity (n_rounds, kind, trace, allow flags)
+      (let* ((v329 (core/build-bpe-vocab 329))
+             (full-wls (core/make-workloads))
+             (trm (put (put (map) "S1_simple_json" (list 10 20 30)) "S4_regex_uuid" (list 7 8)))
+             (req-s (core/encode-rival-worker-req "s.so" v329 60 t nil full-wls trm)))
+        (chk (fx>= (string-find req-s "\"n_rounds\":60," 0) 0) "worker req encodes exact n_rounds")
+        (chk (fx>= (string-find req-s "\"allow_ctypes_fallback\":true,\"allow_missing_rivals\":false," 0) 0)
+             "worker req encodes allow flags")
+        (chk (fx>= (string-find req-s "\"kind\":\"regex\"" 0) 0) "worker req encodes regex kind")
+        (chk (fx>= (string-find req-s "\"kind\":\"ebnf\"" 0) 0) "worker req encodes ebnf kind")
+        (chk (fx>= (string-find req-s "\"trace\":[10,20,30]" 0) 0) "worker req encodes exact trace"))
+      t))
+
+  ;; ---- 3b. Strict Rival Worker JSON & Fail-Closed Opt-In Enforcement (Sol M1) ----
+
+  (def- check-rival-worker-json () -> bool
+    (let* ((wls1 (list (core/make-workload "S1_simple_json" "json" "{}" "{}")))
+           (wls2 (list (core/make-workload "S2_tool_call_40" "json" "{}" "{}")))
+           (vi-ok "\"vocab_init_ms\":{\"xgrammar\":1.0,\"llguidance\":1.5,\"outlines_core\":2.0}")
+           (vi-null "\"vocab_init_ms\":{\"xgrammar\":null,\"llguidance\":1.5,\"outlines_core\":null}")
+           (py-ok "\"alien_py_fill_p50_us\":0.2,\"alien_py_fill_p99_us\":0.3,\"alien_py_step_p50_us\":0.25")
+           (good-ct (cat "{\"alien_py_backend\":\"ctypes\"," vi-null
+                         ",\"workloads\":{\"S1_simple_json\":{" py-ok
+                         ",\"xgrammar\":null,\"llguidance\":[1.0,2.0,3.0,4.0],\"outlines_core\":\"ERR(no oc)\"}}}"))
+           (ok-v1 (cat "{\"alien_py_backend\":\"ext\"," vi-ok
+                       ",\"workloads\":{\"S1_simple_json\":{" py-ok
+                       ",\"xgrammar\":[1.0,2.0,3.0,4.0],\"llguidance\":[1.0,2.0,3.0,4.0],\"outlines_core\":[10.0,0.4,1.2]}}}"))
+           (ok-unsup (cat "{\"alien_py_backend\":\"ext\"," vi-ok
+                          ",\"workloads\":{\"S1_simple_json\":{" py-ok
+                          ",\"xgrammar\":[1.0,2.0,3.0,4.0],\"llguidance\":[1.0,2.0,3.0,4.0],\"outlines_core\":\"UNSUPPORTED\"}}}"))
+           (ok-s2 (cat "{\"alien_py_backend\":\"ext\"," vi-ok
+                       ",\"workloads\":{\"S2_tool_call_40\":{" py-ok
+                       ",\"xgrammar\":[1.0,2.0,3.0,4.0],\"llguidance\":[1.0,2.0,3.0,4.0],\"outlines_core\":\"UNSUPPORTED\"}}}"))
+           (err-rv (cat "{\"alien_py_backend\":\"ext\"," vi-ok
+                        ",\"workloads\":{\"S1_simple_json\":{" py-ok
+                        ",\"xgrammar\":\"ERR(boom)\",\"llguidance\":[1.0,2.0,3.0,4.0],\"outlines_core\":[10.0,0.4,1.2]}}}"))
+           (no-bk (cat "{" vi-ok ",\"workloads\":{\"S1_simple_json\":{" py-ok
+                       ",\"xgrammar\":[1.0,2.0,3.0,4.0],\"llguidance\":[1.0,2.0,3.0,4.0],\"outlines_core\":[10.0,0.4,1.2]}}}"))
+           (bad-str (cat "{\"alien_py_backend\":\"ext\"," vi-ok
+                         ",\"workloads\":{\"S1_simple_json\":{" py-ok
+                         ",\"xgrammar\":\"unavailable\",\"llguidance\":[1.0,2.0,3.0,4.0],\"outlines_core\":[10.0,0.4,1.2]}}}"))
+           (bad-llg-u (cat "{\"alien_py_backend\":\"ext\"," vi-ok
+                           ",\"workloads\":{\"S1_simple_json\":{" py-ok
+                           ",\"xgrammar\":[1.0,2.0,3.0,4.0],\"llguidance\":\"UNSUPPORTED\",\"outlines_core\":[10.0,0.4,1.2]}}}"))
+           (bad-oc-s (cat "{\"alien_py_backend\":\"ext\"," vi-ok
+                          ",\"workloads\":{\"S1_simple_json\":{" py-ok
+                          ",\"xgrammar\":[1.0,2.0,3.0,4.0],\"llguidance\":[1.0,2.0,3.0,4.0],\"outlines_core\":\"unavailable\"}}}"))
+           (null-py (cat "{\"alien_py_backend\":\"ext\"," vi-ok
+                         ",\"workloads\":{\"S1_simple_json\":{\"alien_py_fill_p50_us\":null,\"alien_py_fill_p99_us\":0.3,"
+                         "\"alien_py_step_p50_us\":0.25,\"xgrammar\":[1.0,2.0,3.0,4.0],\"llguidance\":[1.0,2.0,3.0,4.0],\"outlines_core\":[10.0,0.4,1.2]}}}")))
+      (match (core/parse-rival-worker-json good-ct wls1)
+        ((res/Err e) (chk nil (cat "ctypes+null rival JSON should parse: " e)))
+        ((res/Ok rv)
+         (chk (and (equal (core/rivalvocabrun-py-backend rv) "ctypes")
+                   (null (core/rivalvocabrun-init-xg rv))
+                   (not (null (core/rivalvocabrun-init-llg rv)))
+                   (null (core/rivalvocabrun-init-oc rv)))
+              "rival vocab_init_ms & py_backend decode")
+         (chk (err-p (core/validate-rival-run rv 512 wls1 nil t)) "ctypes rejected without --allow-ctypes-fallback")
+         (chk (err-p (core/validate-rival-run rv 512 wls1 t nil)) "null rival rejected without --allow-missing-rivals")
+         (chk (ok-p (core/validate-rival-run rv 512 wls1 t t)) "ctypes + missing allowed when both opt-ins set")
+         (chk (not (null (core/rival-run-first-error rv 512 wls1))) "rival-run-first-error catches null rival")))
+      (match (core/parse-rival-worker-json ok-v1 wls1)
+        ((res/Err e) (chk nil (cat "ok V=512 rival JSON should pass: " e)))
+        ((res/Ok rv)
+         (chk (ok-p (core/validate-rival-run rv 512 wls1 nil nil)) "validate-rival-run ok on V=512 S1")
+         (chk (null (core/rival-run-first-error rv 512 wls1)) "rival-run-first-error nil when all rivals ok")))
+      (match (core/parse-rival-worker-json ok-unsup wls1)
+        ((res/Err e) (chk nil (cat "unsup rival JSON should parse: " e)))
+        ((res/Ok rv)
+         (chk (err-p (core/validate-rival-run rv 512 wls1 nil nil)) "outlines_core UNSUPPORTED rejected on S1 at V=512")
+         (chk (err-p (core/validate-rival-run rv 512 wls1 t t)) "outlines_core UNSUPPORTED rejected on S1 at V=512 even with allow-missing")
+         (chk (ok-p (core/validate-rival-run rv 32001 wls1 nil nil)) "outlines_core UNSUPPORTED accepted on S1 at V=32001")))
+      (match (core/parse-rival-worker-json ok-s2 wls2)
+        ((res/Err e) (chk nil (cat "ok S2 rival JSON should parse: " e)))
+        ((res/Ok rv)
+         (chk (ok-p (core/validate-rival-run rv 512 wls2 nil nil)) "outlines_core UNSUPPORTED accepted on S2 at V=512")))
+      (match (core/parse-rival-worker-json err-rv wls1)
+        ((res/Err e) (chk nil (cat "err rival JSON should parse: " e)))
+        ((res/Ok rv)
+         (chk (err-p (core/validate-rival-run rv 512 wls1 nil nil)) "ERR(...) rejected without allow-missing")
+         (chk (ok-p (core/validate-rival-run rv 512 wls1 nil t)) "ERR(...) allowed with allow-missing")
+         (chk (not (null (core/rival-run-first-error rv 512 wls1))) "rival-run-first-error catches ERR(...)")))
+      (chk (err-p (core/parse-rival-worker-json no-bk wls1)) "omitted alien_py_backend rejected (Sol M1)")
+      (chk (err-p (core/parse-rival-worker-json bad-str wls1)) "xgrammar 'unavailable' rejected (Sol M1)")
+      (chk (err-p (core/parse-rival-worker-json bad-llg-u wls1)) "llguidance 'UNSUPPORTED' rejected (Sol M1)")
+      (chk (err-p (core/parse-rival-worker-json bad-oc-s wls1)) "outlines_core 'unavailable' rejected (Sol M1)")
+      (chk (err-p (core/parse-rival-worker-json null-py wls1)) "null alien_py_fill_p50_us rejected (Sol M1)")
+      (chk (err-p (core/parse-rival-worker-json
+                    (cat "{\"alien_py_backend\":\"bogus\"," vi-ok ",\"workloads\":{\"S1_simple_json\":{" py-ok ",\"xgrammar\":null,\"llguidance\":null,\"outlines_core\":\"UNSUPPORTED\"}}}") wls1))
+           "invalid alien_py_backend rejected")
+      (chk (err-p (core/parse-rival-worker-json
+                    (cat "{\"alien_py_backend\":\"ext\",\"vocab_init_ms\":{\"xgrammar\":-1.0,\"llguidance\":1.0,\"outlines_core\":1.0},\"workloads\":{\"S1_simple_json\":{" py-ok ",\"xgrammar\":null,\"llguidance\":null,\"outlines_core\":\"UNSUPPORTED\"}}}") wls1))
+           "negative rival init_ms rejected")
+      (chk (err-p (core/parse-rival-worker-json
+                    (cat "{\"alien_py_backend\":\"ext\"," vi-ok ",\"workloads\":{\"S1_simple_json\":{" py-ok ",\"xgrammar\":[1.0,2.0],\"llguidance\":null,\"outlines_core\":\"UNSUPPORTED\"}}}") wls1))
+           "wrong-arity xgrammar tuple rejected")
+      t))
+
+  ;; ---- 4. Strict CLI & Pre-Walk --out Path Validation ----
+
+  (def- cli-bad-p ((o core/CliOutcome)) -> bool
+    (match o ((core/CliBad _m) t) (_ nil)))
+
+  (def- cli-help-p ((o core/CliOutcome)) -> bool
+    (match o ((core/CliHelp) t) (_ nil)))
+
+  (def- check-cli-and-out-path () -> bool
+    (let ((p (lambda ((argv (list str))) -> core/CliOutcome
+               (core/parse-args argv "d.so" "d.json" "w.py"))))
+      (chk (cli-help-p (p (list "--help"))) "--help valid")
+      (chk (cli-help-p (p (list "-h"))) "-h valid")
+      (chk (cli-help-p (p (list "--rounds" "4" "--skip-python-rivals" "--help"))) "valid flags + --help")
+      ;; Defaults check (kills C35/C36) and default --so validation (kills C39)
+      (match (p nil)
+        ((core/CliRun dcfg)
+         (chk (and (fx= (core/config-rounds dcfg) 60)
+                   (equal (core/config-vocab-sizes dcfg) (list 32000 128256 151936))
+                   (not (core/config-skip-python-rivals dcfg))
+                   (not (core/config-allow-ctypes-fallback dcfg))
+                   (not (core/config-allow-missing-rivals dcfg)))
+              "default rounds=60, vocabs=[32000,128256,151936], fail-closed flags"))
+        (_ (chk nil "expected CliRun for empty argv")))
+      (chk (cli-bad-p (core/parse-args nil "bad\nso" "d.json" "w.py")) "bad default --so rejected")
+      ;; Invalid args MUST fail BEFORE --help!
+      (chk (cli-bad-p (p (list "--bogus" "--help"))) "unknown flag before --help -> CliBad")
+      (chk (cli-bad-p (p (list "--help" "--bogus"))) "unknown flag after --help -> CliBad")
+      (chk (cli-bad-p (p (list "--rounds" "0" "--help"))) "bad --rounds 0 before --help -> CliBad")
+      (chk (cli-bad-p (p (list "--rounds" "1" "--help"))) "odd --rounds 1 before --help -> CliBad")
+      (chk (cli-bad-p (p (list "--rounds" "3"))) "odd --rounds 3 -> CliBad")
+      (chk (cli-bad-p (p (list "--rounds" "2" "--rounds" "4"))) "duplicate --rounds -> CliBad")
+      (chk (cli-bad-p (p (list "--vocab-sizes" "100" "--help"))) "bad --vocab-sizes before --help -> CliBad")
+      (chk (cli-bad-p (p (list "--vocab-sizes" "262145" "--help"))) ">262144 --vocab-sizes before --help -> CliBad")
+      (chk (cli-bad-p (p (list "--vocab-sizes" "512,262145"))) "512,262145 fails fast -> CliBad")
+      (chk (cli-bad-p (p (list "--vocab-sizes" "32000,32000" "--help"))) "dup --vocab-sizes before --help")
+      (chk (cli-bad-p (p (list "--out" "bad/" "--help"))) "trailing slash --out before --help")
+      (chk (cli-bad-p (p (list "--out" "a\nb.json" "--help"))) "LF --out before --help")
+      (chk (cli-bad-p (p (list "--python" "a\nb"))) "ctrl byte --python rejected")
+      (chk (cli-bad-p (p (list "--so" "a\nb"))) "ctrl byte --so rejected")
+      (chk (cli-bad-p (p (list "--help" "--help"))) "duplicate --help -> CliBad")
+      (chk (cli-bad-p (p (list "--skip-python-rivals" "--skip-python-rivals"))) "duplicate --skip-python-rivals")
+      (chk (cli-bad-p (p (list "--skip-python-rivals=1"))) "--skip-python-rivals=1 rejected")
+      (chk (cli-bad-p (p (list "--allow-ctypes-fallback" "--allow-ctypes-fallback"))) "duplicate --allow-ctypes-fallback")
+      (chk (cli-bad-p (p (list "--allow-ctypes-fallback=1"))) "--allow-ctypes-fallback=1 rejected")
+      (chk (cli-bad-p (p (list "--allow-missing-rivals" "--allow-missing-rivals"))) "duplicate --allow-missing-rivals")
+      (chk (cli-bad-p (p (list "--allow-missing-rivals=1"))) "--allow-missing-rivals=1 rejected")
+      (chk (cli-bad-p (p (list "--rounds" "-5"))) "dash-leading value without = rejected")
+      (chk (cli-bad-p (p (list "--rounds=-5"))) "negative --rounds rejected")
+      (chk (cli-bad-p (p (list "--rounds" "100001"))) "--rounds > max rejected")
+      (chk (cli-bad-p (p (list "--" "--help"))) "bare -- rejected")
+      (chk (cli-bad-p (p (list "pos"))) "positional arg rejected")
+      (match (p (list "--so" "a.so" "--out" "o.json" "--vocab-sizes" "512,262144" "--rounds=12"
+                      "--python" "/usr/bin/python3" "--rival-worker" "r.py" "--skip-python-rivals"
+                      "--allow-ctypes-fallback" "--allow-missing-rivals"))
+        ((core/CliRun cfg)
+         (chk (and (equal (core/config-so cfg) "a.so")
+                   (equal (core/config-out cfg) "o.json")
+                   (equal (core/config-vocab-sizes cfg) (list 512 262144))
+                   (fx= (core/config-rounds cfg) 12)
+                   (equal (core/config-python cfg) "/usr/bin/python3")
+                   (equal (core/config-rival-worker cfg) "r.py")
+                   (core/config-skip-python-rivals cfg)
+                   (core/config-allow-ctypes-fallback cfg)
+                   (core/config-allow-missing-rivals cfg))
+              "full CLI parse"))
+        (_ (chk nil "expected CliRun"))))
+    ;; Pre-walk --out path validation (control bytes, invalid UTF-8, trailing /, ., ..)
+    (chk (ok-p (core/validate-out-path "results.json")) "plain relative out ok")
+    (chk (ok-p (core/validate-out-path "./sub/out.json")) "./sub/out.json ok")
+    (chk (ok-p (core/validate-out-path (cat "dir/r" (raw-bytes (list 195 169)) "s.json"))) "valid UTF-8 ok")
+    (chk (err-p (core/validate-out-path "")) "empty rejected")
+    (chk (err-p (core/validate-out-path "a/")) "trailing slash rejected")
+    (chk (err-p (core/validate-out-path ".")) "'.' rejected")
+    (chk (err-p (core/validate-out-path "..")) "'..' rejected")
+    (chk (err-p (core/validate-out-path "a/.")) "'a/.' rejected")
+    (chk (err-p (core/validate-out-path "a/..")) "'a/..' rejected")
+    (chk (err-p (core/validate-out-path "a\nb.json")) "LF rejected")
+    (chk (err-p (core/validate-out-path "a\rb.json")) "CR rejected")
+    (chk (err-p (core/validate-out-path "a\tb.json")) "TAB control byte rejected")
+    (chk (err-p (core/validate-out-path (cat "a" (raw-bytes (list 0)) "b.json"))) "NUL rejected")
+    (chk (err-p (core/validate-out-path (cat "a" (raw-bytes (list 127)) "b.json"))) "DEL 0x7F rejected")
+    (chk (err-p (core/validate-out-path (cat "a" (raw-bytes (list 128)) "b.json"))) "lone cont UTF-8 rejected")
+    (chk (err-p (core/validate-out-path (cat "a" (raw-bytes (list 192 175)) "b.json"))) "overlong UTF-8 rejected")
+    (chk (err-p (core/validate-out-path (cat "a" (raw-bytes (list 237 160 128)) "b.json"))) "UTF-16 surrogate rejected")
+    (chk (err-p (core/validate-out-path (cat "a" (raw-bytes (list 244 144 128 128)) "b.json"))) "> U+10FFFF rejected")
+    (chk (err-p (core/validate-out-path (cat "a" (raw-bytes (list 226 130))))) "truncated UTF-8 rejected")
+    t)
+
+  ;; ---- 5. Strict /proc/self/limits and /proc/self/fdinfo/<fd> Parsers ----
+
+  (def- check-proc-parsers () -> bool
+    ;; /proc/self/limits valid cases
+    (match (core/parse-limits-fsize "Limit                     Soft Limit           Hard Limit           Units     \nMax file size             unlimited            unlimited            bytes     \n")
+      ((res/Ok v) (chk (null v) "limits unlimited/unlimited -> nil"))
+      ((res/Err e) (chk nil (cat "unexpected limits err: " e))))
+    (match (core/parse-limits-fsize "Max file size             4096                 18446744073709551614 bytes     \n")
+      ((res/Ok v) (chk (and (not (null v)) (= v 4096)) "limits finite soft + u64 max-1 hard"))
+      ((res/Err e) (chk nil (cat "unexpected limits err: " e))))
+    (match (core/parse-limits-fsize "Max file size             9223372036854775807  18446744073709551614 bytes\n")
+      ((res/Ok v) (chk (and (not (null v)) (= v 9223372036854775807)) "limits INT64_MAX soft"))
+      ((res/Err e) (chk nil (cat "unexpected limits err: " e))))
+    ;; /proc/self/limits invalid cases
+    (chk (err-p (core/parse-limits-fsize "Max file size 9223372036854775808 18446744073709551614 bytes\n")) "soft > INT64_MAX rejected")
+    (chk (err-p (core/parse-limits-fsize "Max file size 4096 18446744073709551615 bytes\n")) "hard > UINT64_MAX-1 rejected")
+    (chk (err-p (core/parse-limits-fsize "Max file size 15 10 bytes\n")) "soft > hard (15 > 10) rejected")
+    (chk (err-p (core/parse-limits-fsize "Max file size unlimited 4096 bytes\n")) "unlimited <finite> rejected")
+    (chk (err-p (core/parse-limits-fsize "Max file size 4096 4096 KB\n")) "wrong units rejected")
+    (chk (err-p (core/parse-limits-fsize "Max file size 4096 4096 bytes extra\n")) "trailing garbage rejected")
+    (chk (err-p (core/parse-limits-fsize "Max file size 4096 4096 bytes\r\n")) "CRLF rejected")
+    (chk (err-p (core/parse-limits-fsize "Max file size 4096 4096 bytes")) "unterminated line rejected")
+    (chk (err-p (core/parse-limits-fsize "Max open files 1024 1024 files\n")) "missing row rejected")
+    (chk (err-p (core/parse-limits-fsize "Max file size 4096 4096 bytes\nMax file size 4096 4096 bytes\n")) "duplicate row rejected")
+    (chk (err-p (core/parse-limits-fsize " Max file size 4096 4096 bytes\n")) "indented row rejected")
+    (chk (err-p (core/parse-limits-fsize "Max file size 4096 4096 bytes\n Max file size 10 10 bytes\n")) "indented dup rejected")
+    ;; /proc/self/fdinfo/<fd> valid cases
+    (match (core/parse-fdinfo-pos-append "pos:\t0\nflags:\t0100001\nmnt_id:\t23\n")
+      ((res/Ok pa) (chk (and (= (car pa) 0) (not (cdr pa))) "fdinfo non-append"))
+      ((res/Err e) (chk nil (cat "unexpected fdinfo err: " e))))
+    (match (core/parse-fdinfo-pos-append "pos:\t0\nflags:\t02000\n")
+      ((res/Ok pa) (chk (and (= (car pa) 0) (cdr pa)) "fdinfo O_APPEND bit (02000) sets append=t"))
+      ((res/Err e) (chk nil (cat "unexpected fdinfo err: " e))))
+    (match (core/parse-fdinfo-pos-append "pos:\t0\nflags:\t04000\n")
+      ((res/Ok pa) (chk (and (= (car pa) 0) (not (cdr pa))) "fdinfo O_NONBLOCK bit (04000) keeps append=nil"))
+      ((res/Err e) (chk nil (cat "unexpected fdinfo err: " e))))
+    (match (core/parse-fdinfo-pos-append "pos:\t9223372036854775807\nflags:\t037777777777\n")
+      ((res/Ok pa) (chk (and (= (car pa) 9223372036854775807) (cdr pa)) "fdinfo max pos & flags with O_APPEND"))
+      ((res/Err e) (chk nil (cat "unexpected fdinfo err: " e))))
+    ;; /proc/self/fdinfo/<fd> invalid cases (malformed-before-canonical, duplicates, CRLF, unterminated, overflow)
+    (chk (err-p (core/parse-fdinfo-pos-append "pos: 0\npos:\t0\nflags:\t0100001\n")) "malformed pos before canonical rejected")
+    (chk (err-p (core/parse-fdinfo-pos-append "pos:\t0\nflags:\t0108001\nflags:\t0100001\n")) "malformed flags before canonical rejected")
+    (chk (err-p (core/parse-fdinfo-pos-append "pos:\t0\npos:\t1\nflags:\t0100001\n")) "duplicate pos rejected")
+    (chk (err-p (core/parse-fdinfo-pos-append "pos:\t0\nflags:\t0100001\nflags:\t0100001\n")) "duplicate flags rejected")
+    (chk (err-p (core/parse-fdinfo-pos-append "pos:\t0\r\nflags:\t0100001\n")) "CRLF on pos rejected")
+    (chk (err-p (core/parse-fdinfo-pos-append "pos:\t0\nflags:\t0100001\nmnt_id:\t1\r\n")) "CRLF on metadata line rejected")
+    (chk (err-p (core/parse-fdinfo-pos-append "pos:\t0\nflags:\t0100001")) "unterminated fdinfo rejected")
+    (chk (err-p (core/parse-fdinfo-pos-append "pos:\t9223372036854775808\nflags:\t0100001\n")) "pos > INT64_MAX rejected")
+    (chk (err-p (core/parse-fdinfo-pos-append "pos:\t0\nflags:\t040000000000\n")) "flags > 037777777777 rejected")
+    (chk (err-p (core/parse-fdinfo-pos-append " pos:\t0\nflags:\t0100001\n")) "indented pos rejected")
+    (chk (err-p (core/parse-fdinfo-pos-append "pos:\t0\n")) "missing flags rejected")
+    (chk (err-p (core/parse-fdinfo-pos-append "flags:\t0100001\n")) "missing pos rejected")
+    ;; fd-write-fits-limit-p
+    (chk (core/fd-write-fits-limit-p t 100 0 nil 100 100) "overwrite at pos 0 fits")
+    (chk (not (core/fd-write-fits-limit-p t 100 0 t 100 1)) "O_APPEND at size 100 exceeds 100")
+    (chk (core/fd-write-fits-limit-p nil 100 100 t 0 99999) "non-regular ignores RLIMIT_FSIZE")
+    t)
+
+  ;; ---- 6. 40,000-Element Adversarial Linear-Time Selection Stress ----
+
+  (def- build-asc ((i i64) (n i64) (acc (list f64))) -> (list f64)
+    (if (fx>= i n) (reverse acc) (build-asc (fx+ i 1) n (cons (f64 i) acc))))
+
+  (def- build-desc ((i i64) (n i64) (acc (list f64))) -> (list f64)
+    (if (fx>= i n) acc (build-desc (fx+ i 1) n (cons (f64 i) acc))))
+
+  ;; Organ-pipe: 0, 1, ..., n/2-1, n/2-1, ..., 1, 0 (classic median-of-3 quicksort adversary!).
+  (def- build-organ-pipe ((i i64) (n i64) (acc (list f64))) -> (list f64)
+    (if (fx>= i n)
+      (reverse acc)
+      (let* ((half (fx/ n 2))
+             (v (if (fx< i half) i (fx- (fx- n 1) i))))
+        (build-organ-pipe (fx+ i 1) n (cons (f64 v) acc)))))
+
+  ;; Exact reverse-aware O(N) median-of-3 killer for part3's reversed list partitions (forces n/4 worst-case
+  ;; steps = O(n^2) if introselect's 8*n budget is removed; n must be divisible by 4).
+  (def- build-med3-killer ((i i64) (n i64) (acc (list f64))) -> (list f64)
+    (if (fx>= i n)
+      (reverse acc)
+      (let* ((h (fx/ n 2))
+             (q (fx/ n 4))
+             (v (cond
+                  ((fx< i q) (fx* 4 i))
+                  ((fx< i h) (fx+ (fx* 4 (fx- (fx- h 1) i)) 3))
+                  ((fx< i (fx+ h q)) (fx+ (fx* 4 (fx- i h)) 1))
+                  (t (fx+ (fx* 4 (fx- (fx- n 1) i)) 2)))))
+        (build-med3-killer (fx+ i 1) n (cons (f64 v) acc)))))
+
+  ;; Tightly timed 20k adversarial test killing both C12 (no budget -> quadratic on real med3-killer)
+  ;; and C13 (first-chunk-median pivot -> quadratic on ascending bfprt-select).
+  (def run-adversarial-select-tight () -> bool
+    (let* ((n 20000)
+           (asc (build-asc 0 n nil))
+           (kill (build-med3-killer 0 n nil)))
+      (chk (f64= (core/pct kill 0.5) 9999.0) "20k real med3-killer pct 0.5 == 9999.0")
+      (chk (f64= (core/bfprt-select asc 10000) 10000.0) "20k asc bfprt-select == 10000.0")
+      t))
+
+  (def run-adversarial-select-40k () -> bool
+    (let* ((n 40000)
+           (asc (build-asc 0 n nil))
+           (desc (build-desc 0 n nil))
+           (pipe (build-organ-pipe 0 n nil))
+           (kill (build-med3-killer 0 n nil)))
+      (chk (f64= (core/pct asc 0.5) 19999.0) "40k asc pct 0.5")
+      (chk (f64= (core/pct desc 0.99) 39599.0) "40k desc pct 0.99")
+      (chk (f64= (core/pct pipe 0.5) 9999.0) "40k organ-pipe pct 0.5")
+      (chk (f64= (core/bfprt-select pipe 30000) 15000.0) "40k organ-pipe bfprt")
+      (chk (f64= (core/pct kill 0.5) 19999.0) "40k real med3-killer introselect == 19999.0")
+      t))
+
+  (def run-all-pure-checks () -> bool
+    (check-workloads)
+    (check-vocabs-and-traces)
+    (check-abba-and-math)
+    (check-json-parity)
+    (check-rival-worker-json)
+    (check-cli-and-out-path)
+    (check-proc-parsers)
+    (run-adversarial-select-40k)
+    t))

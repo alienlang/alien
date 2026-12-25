@@ -1,0 +1,2014 @@
+;;; bench/ml/fsm/bench_all_core.aln -- Capability-free pure core for AlienFSM head-to-head benchmark suite.
+;;;
+;;; Compiles strictly under `--strict-types --caps none -O2 --verify-ir`.
+;;; Implements byte-for-byte parity with original bench/ml/fsm/bench_all.py:
+;;;   - Exact build_bpe_vocab (V1=32000, V2=128256, V3=151936), greedy_tokenize, make_workloads, build_draft_tree
+;;;   - Exact combine_abba, pure linear-time introselect/BFPRT pct helpers, exact IEEE-754 binary64
+;;;     round-half-to-even, shallow-compact results.json renderer, and console summary formatter
+;;;   - Strict CLI validation (all invalid flags/values, odd --rounds, >262144 vocab rejected BEFORE --help -> exit 2)
+;;;   - Strict full-row /proc/self/limits and single-pass /proc/self/fdinfo/<fd> RLIMIT_FSIZE guards
+
+(module bench_all_core
+  (import result :as res)
+  (import sjson :as j)
+  (export
+    ;; Constants
+    min-vocab-size max-vocab-size default-vocab-sizes min-rounds default-rounds max-rounds max-stack-depth
+    ;; CLI types & entrypoints
+    Config make-config
+    config-so config-out config-vocab-sizes config-rounds config-python config-rival-worker
+    config-skip-python-rivals config-allow-ctypes-fallback config-allow-missing-rivals
+    CliOutcome CliHelp CliBad CliRun
+    usage-text help-text parse-args
+    ;; Pure vocab, tokenizer, workloads, and draft tree
+    BpeVocab make-bpevocab
+    bpevocab-vocab-size bpevocab-eos-id bpevocab-spec-id bpevocab-token-bytes bpevocab-offsets-le32
+    vocab-offset vocab-token build-bpe-vocab
+    greedy-tokenize greedy-tokenize-bpe greedy-tokenize-bpe-with-eos
+    Workload make-workload workload-name workload-kind workload-spec workload-sample
+    make-workloads build-draft-tree pack-i32-list-le32 pack-i32-vec-le32
+    ;; ABBA & linear-time selection & binary64 rounding
+    NativeBenchResult make-nativebenchresult
+    nativebenchresult-fill-p50-us nativebenchresult-fill-p95-us nativebenchresult-fill-p99-us
+    nativebenchresult-step-p50-us nativebenchresult-step-p95-us nativebenchresult-step-p99-us
+    nativebenchresult-tree64-leg-us nativebenchresult-tree64-mask-us nativebenchresult-tree128-leg-us
+    nativebenchresult-cache-hits nativebenchresult-cache-misses
+    nativebenchresult-checksum-lo nativebenchresult-checksum-hi
+    combine-abba f64-finite-p normalize-zero bfprt-select introselect-f64 pct
+    round-scaled-int round3-thousandths format-round3-json format-fixed format-comma-i64
+    ;; JSON codecs, row building & console formatting
+    NativeWorkloadRes make-nativeworkloadres
+    nativeworkloadres-name nativeworkloadres-trace-len nativeworkloadres-gram-bytes
+    nativeworkloadres-compile-ms nativeworkloadres-alien nativeworkloadres-cpp
+    NativeVocabRun make-nativevocabrun
+    nativevocabrun-vocab-size nativevocabrun-vocab-init-ms nativevocabrun-workloads
+    RivalOutcome RivalNull RivalStr RivalNums
+    RivalWorkloadRes make-rivalworkloadres
+    rivalworkloadres-py-fill-p50 rivalworkloadres-py-fill-p99 rivalworkloadres-py-step-p50
+    rivalworkloadres-xgrammar rivalworkloadres-llguidance rivalworkloadres-outlines-core
+    RivalVocabRun make-rivalvocabrun
+    rivalvocabrun-init-xg rivalvocabrun-init-llg rivalvocabrun-init-oc
+    rivalvocabrun-py-backend rivalvocabrun-workloads
+    ResultRow make-resultrow
+    resultrow-vocab resultrow-workload resultrow-trace-len resultrow-gram-bytes
+    resultrow-alien-compile-ms resultrow-alien-native-fill-p50-us resultrow-alien-native-fill-p99-us
+    resultrow-alien-native-step-p50-us resultrow-alien-py-fill-p50-us resultrow-alien-py-fill-p99-us
+    resultrow-alien-py-step-p50-us resultrow-alien-tree64-leg-us resultrow-alien-tree64-mask-us
+    resultrow-alien-tree128-leg-us resultrow-cpp-native-fill-p50-us resultrow-cpp-native-fill-p99-us
+    resultrow-cpp-native-step-p50-us resultrow-cpp-tree64-leg-us resultrow-cpp-tree64-mask-us
+    resultrow-cpp-tree128-leg-us resultrow-xgrammar resultrow-llguidance resultrow-outlines-core
+    resultrow-cache-hits resultrow-cache-misses resultrow-py-backend
+    skipped-rival-run rival-run-first-error validate-rival-run build-result-row parse-native-vocab-json
+    encode-rival-worker-req parse-rival-worker-json
+    render-results-json format-env-banner format-vocab-header format-vocab-init-line format-workload-summary
+    ;; Pure validation, path, base64 & /proc guards
+    has-nul-p has-ctrl-p valid-utf8-p parse-i32-strict parse-u64-exact parse-i64-exact
+    join-path-clean base64-encode validate-out-path split-out-path-segs
+    parse-limits-fsize parse-fdinfo-pos-append fd-write-fits-limit-p
+    parse-proc-cpus-allowed parse-proc-loadavg)
+
+  ;; ---- Constants ----
+
+  (def min-vocab-size () -> i64 329)
+  ;; Clamped to 262,144 to match ext/ml/fsm MAX_VOCAB = 262144 (well under the 16 MiB worker stdin cap).
+  (def max-vocab-size () -> i64 262144)
+  (def default-vocab-sizes () -> (list i64) (list 32000 128256 151936))
+  ;; Even rounds required because cpp_ref_fsm.cpp XORs 2*n rounds on Alien vs n rounds on C++.
+  (def min-rounds () -> i64 2)
+  (def default-rounds () -> i64 60)
+  (def max-rounds () -> i64 100000)
+  (def max-stack-depth () -> i64 128)
+
+  ;; ---- Data Types ----
+
+  (struct Config
+    (so str)
+    (out str)
+    (vocab-sizes (list i64))
+    (rounds i64)
+    (python str)
+    (rival-worker str)
+    (skip-python-rivals bool)
+    (allow-ctypes-fallback bool)
+    (allow-missing-rivals bool))
+
+  (data CliOutcome
+    (CliHelp)
+    (CliBad (msg str))
+    (CliRun (cfg Config)))
+
+  (struct BpeVocab
+    (vocab-size i64)
+    (eos-id i64)
+    (spec-id i64)
+    (token-bytes str)
+    (offsets-le32 str))
+
+  (struct Workload
+    (name str)
+    (kind str)
+    (spec str)
+    (sample str))
+
+  (struct NativeBenchResult
+    (fill-p50-us f64)
+    (fill-p95-us f64)
+    (fill-p99-us f64)
+    (step-p50-us f64)
+    (step-p95-us f64)
+    (step-p99-us f64)
+    (tree64-leg-us f64)
+    (tree64-mask-us f64)
+    (tree128-leg-us f64)
+    (cache-hits int)
+    (cache-misses int)
+    (checksum-lo i64)
+    (checksum-hi i64))
+
+  (struct NativeWorkloadRes
+    (name str)
+    (trace-len i64)
+    (gram-bytes i64)
+    (compile-ms f64)
+    (alien NativeBenchResult)
+    (cpp NativeBenchResult))
+
+  (struct NativeVocabRun
+    (vocab-size i64)
+    (vocab-init-ms f64)
+    (workloads (map str NativeWorkloadRes)))
+
+  (data RivalOutcome
+    (RivalNull)
+    (RivalStr (msg str))
+    (RivalNums (vals (list f64))))
+
+  (struct RivalWorkloadRes
+    (py-fill-p50 (? f64))
+    (py-fill-p99 (? f64))
+    (py-step-p50 (? f64))
+    (xgrammar RivalOutcome)
+    (llguidance RivalOutcome)
+    (outlines-core RivalOutcome))
+
+  (struct RivalVocabRun
+    (init-xg (? f64))
+    (init-llg (? f64))
+    (init-oc (? f64))
+    (py-backend str)
+    (workloads (map str RivalWorkloadRes)))
+
+  (struct ResultRow
+    (vocab i64)
+    (workload str)
+    (trace-len i64)
+    (gram-bytes i64)
+    (alien-compile-ms f64)
+    (alien-native-fill-p50-us f64)
+    (alien-native-fill-p99-us f64)
+    (alien-native-step-p50-us f64)
+    (alien-py-fill-p50-us (? f64))
+    (alien-py-fill-p99-us (? f64))
+    (alien-py-step-p50-us (? f64))
+    (alien-tree64-leg-us f64)
+    (alien-tree64-mask-us f64)
+    (alien-tree128-leg-us f64)
+    (cpp-native-fill-p50-us f64)
+    (cpp-native-fill-p99-us f64)
+    (cpp-native-step-p50-us f64)
+    (cpp-tree64-leg-us f64)
+    (cpp-tree64-mask-us f64)
+    (cpp-tree128-leg-us f64)
+    (xgrammar RivalOutcome)
+    (llguidance RivalOutcome)
+    (outlines-core RivalOutcome)
+    (cache-hits int)
+    (cache-misses int)
+    (py-backend str))
+
+  ;; ---- Byte, UTF-8, Integer, and Path Helpers ----
+
+  ;; True when s contains a NUL byte (0x00).
+  (def has-nul-p ((s str)) -> bool
+    (fx>= (bytes-find-byte s 0 0) 0))
+
+  ;; True when s contains any ASCII control byte (0x00..0x1F or 0x7F).
+  (def- has-ctrl-go ((s str) (i i64) (n i64)) -> bool
+    (if (fx>= i n)
+      nil
+      (let ((b (byte s i)))
+        (if (or (fx< b 32) (fx= b 127))
+          t
+          (has-ctrl-go s (fx+ i 1) n)))))
+
+  (def has-ctrl-p ((s str)) -> bool
+    (has-ctrl-go s 0 (len s)))
+
+  ;; True when byte b is a valid UTF-8 continuation byte (0x80..0xBF).
+  (def- utf8-cont-p ((b i64)) -> bool
+    (and (fx>= b 128) (fx<= b 191)))
+
+  ;; Strict RFC 3629 UTF-8 byte validator (rejects overlongs, surrogates U+D800..U+DFFF, > U+10FFFF, truncations).
+  (def- valid-utf8-go ((s str) (i i64) (n i64)) -> bool
+    (if (fx>= i n)
+      t
+      (let ((b0 (byte s i)))
+        (cond
+          ((fx< b0 128) (valid-utf8-go s (fx+ i 1) n))
+          ((and (fx>= b0 194) (fx<= b0 223))
+           (if (and (fx< (fx+ i 1) n) (utf8-cont-p (byte s (fx+ i 1))))
+             (valid-utf8-go s (fx+ i 2) n)
+             nil))
+          ((fx= b0 224)
+           (if (and (fx< (fx+ i 2) n)
+                    (let ((b1 (byte s (fx+ i 1)))) (and (fx>= b1 160) (fx<= b1 191)))
+                    (utf8-cont-p (byte s (fx+ i 2))))
+             (valid-utf8-go s (fx+ i 3) n)
+             nil))
+          ((or (and (fx>= b0 225) (fx<= b0 236)) (fx= b0 238) (fx= b0 239))
+           (if (and (fx< (fx+ i 2) n)
+                    (utf8-cont-p (byte s (fx+ i 1)))
+                    (utf8-cont-p (byte s (fx+ i 2))))
+             (valid-utf8-go s (fx+ i 3) n)
+             nil))
+          ((fx= b0 237)
+           (if (and (fx< (fx+ i 2) n)
+                    (let ((b1 (byte s (fx+ i 1)))) (and (fx>= b1 128) (fx<= b1 159)))
+                    (utf8-cont-p (byte s (fx+ i 2))))
+             (valid-utf8-go s (fx+ i 3) n)
+             nil))
+          ((fx= b0 240)
+           (if (and (fx< (fx+ i 3) n)
+                    (let ((b1 (byte s (fx+ i 1)))) (and (fx>= b1 144) (fx<= b1 191)))
+                    (utf8-cont-p (byte s (fx+ i 2)))
+                    (utf8-cont-p (byte s (fx+ i 3))))
+             (valid-utf8-go s (fx+ i 4) n)
+             nil))
+          ((and (fx>= b0 241) (fx<= b0 243))
+           (if (and (fx< (fx+ i 3) n)
+                    (utf8-cont-p (byte s (fx+ i 1)))
+                    (utf8-cont-p (byte s (fx+ i 2)))
+                    (utf8-cont-p (byte s (fx+ i 3))))
+             (valid-utf8-go s (fx+ i 4) n)
+             nil))
+          ((fx= b0 244)
+           (if (and (fx< (fx+ i 3) n)
+                    (let ((b1 (byte s (fx+ i 1)))) (and (fx>= b1 128) (fx<= b1 143)))
+                    (utf8-cont-p (byte s (fx+ i 2)))
+                    (utf8-cont-p (byte s (fx+ i 3))))
+             (valid-utf8-go s (fx+ i 4) n)
+             nil))
+          (t nil)))))
+
+  (def valid-utf8-p ((s str)) -> bool
+    (valid-utf8-go s 0 (len s)))
+
+  ;; True when b is an ASCII digit '0'..'9'.
+  (def- digit-p ((b i64)) -> bool
+    (and (fx>= b 48) (fx<= b 57)))
+
+  ;; True when b is an ASCII octal digit '0'..'7'.
+  (def- oct-digit-p ((b i64)) -> bool
+    (and (fx>= b 48) (fx<= b 55)))
+
+  ;; True when b is horizontal ASCII whitespace (' ' or '\t').
+  (def- horiz-ws-p ((b i64)) -> bool
+    (or (fx= b 32) (fx= b 9)))
+
+  ;; Parse exact base-10 unsigned integer into arbitrary-precision int, or nil.
+  (def- parse-uint-go ((s str) (i i64) (n i64) (acc int)) -> (? int)
+    (if (fx>= i n)
+      acc
+      (let ((b (byte s i)))
+        (if (digit-p b)
+          (parse-uint-go s (fx+ i 1) n (+ (* acc 10) (fx- b 48)))
+          nil))))
+
+  (def- parse-uint-exact ((s str)) -> (? int)
+    (if (fx= (len s) 0) nil (parse-uint-go s 0 (len s) 0)))
+
+  ;; Strict signed 32-bit decimal integer parser (no whitespace, no '+', rejects overflow).
+  (def parse-i32-strict ((s str)) -> (? i64)
+    (let ((n (len s)))
+      (if (fx= n 0)
+        nil
+        (let* ((neg (fx= (byte s 0) 45))
+               (start (if neg 1 0))
+               (digits (sub s start n)))
+          (if (or (fx= (len digits) 0) (fx> (len digits) 10))
+            nil
+            (let ((u (parse-uint-exact digits)))
+              (if (null u)
+                nil
+                (let ((v (if neg (- 0 u) u)))
+                  (if (and (>= v -2147483648) (<= v 2147483647) (fixnump v)) v nil)))))))))
+
+  ;; Strict unsigned 64-bit decimal integer parser in [0, 18446744073709551615].
+  (def parse-u64-exact ((s str)) -> (? int)
+    (let ((n (len s)))
+      (if (or (fx= n 0) (fx> n 20))
+        nil
+        (let ((u (parse-uint-exact s)))
+          (if (and (not (null u)) (>= u 0) (<= u 18446744073709551615)) u nil)))))
+
+  ;; Strict signed 64-bit decimal integer parser in [-2^63, 2^63-1].
+  (def parse-i64-exact ((s str)) -> (? int)
+    (let ((n (len s)))
+      (if (fx= n 0)
+        nil
+        (let* ((neg (fx= (byte s 0) 45))
+               (digits (sub s (if neg 1 0) n)))
+          (if (or (fx= (len digits) 0) (fx> (len digits) 19))
+            nil
+            (let ((u (parse-uint-exact digits)))
+              (if (null u)
+                nil
+                (let ((v (if neg (- 0 u) u)))
+                  (if (and (>= v -9223372036854775808) (<= v 9223372036854775807)) v nil)))))))))
+
+  ;; Split s on single byte sep preserving empty entries.
+  (def- split-byte-go ((s str) (sep i64) (start i64) (n i64) (acc (list str))) -> (list str)
+    (let ((pos (bytes-find-byte s start sep)))
+      (if (fx< pos 0)
+        (reverse (cons (sub s start n) acc))
+        (split-byte-go s sep (fx+ pos 1) n (cons (sub s start pos) acc)))))
+
+  (def- split-byte ((s str) (sep i64)) -> (list str)
+    (split-byte-go s sep 0 (len s) nil))
+
+  ;; Join two path components without duplicating '/'.
+  (def join-path-clean ((a str) (b str)) -> str
+    (cond
+      ((equal a "") b)
+      ((equal b "") a)
+      ((fx= (byte a (fx- (len a) 1)) 47) (cat a b))
+      (t (cat a "/" b))))
+
+  ;; Standard RFC 4648 base64 encoding over raw byte string using !strbuf.
+  (def- b64-ch ((v i64)) -> i64
+    (cond
+      ((fx< v 26) (fx+ 65 v))
+      ((fx< v 52) (fx+ 71 v))
+      ((fx< v 62) (fx- v 4))
+      ((fx= v 62) 43)
+      (t 47)))
+
+  (def- b64-loop ((s str) (i i64) (n i64) (sb !strbuf)) -> str
+    (if (fx>= i n)
+      (strbuf-to-str sb)
+      (let* ((rem (fx- n i))
+             (b0 (byte s i))
+             (b1 (if (fx> rem 1) (byte s (fx+ i 1)) 0))
+             (b2 (if (fx> rem 2) (byte s (fx+ i 2)) 0))
+             (c0 (b64-ch (fxshr b0 2)))
+             (c1 (b64-ch (fxor (fxshl (fxand b0 3) 4) (fxshr b1 4))))
+             (c2 (if (fx> rem 1) (b64-ch (fxor (fxshl (fxand b1 15) 2) (fxshr b2 6))) 61))
+             (c3 (if (fx> rem 2) (b64-ch (fxand b2 63)) 61))
+             ((o1 !strbuf) (strbuf-push-byte! sb c0))
+             ((o2 !strbuf) (strbuf-push-byte! o1 c1))
+             ((o3 !strbuf) (strbuf-push-byte! o2 c2))
+             ((o4 !strbuf) (strbuf-push-byte! o3 c3)))
+        (b64-loop s (fx+ i 3) n o4))))
+
+  (def base64-encode ((s str)) -> str
+    (let ((n (len s)))
+      (b64-loop s 0 n (strbuf-new (fx* (fx/ (fx+ n 2) 3) 4)))))
+
+  ;; ---- Pre-Walk Output Path Validation ----
+
+  (def- last-slash ((s str) (i i64)) -> i64
+    (cond
+      ((fx< i 0) -1)
+      ((fx= (byte s i) 47) i)
+      (t (last-slash s (fx- i 1)))))
+
+  ;; Pre-walk --out validation: rejects empty, \n, \r, all ASCII control bytes, invalid UTF-8, trailing '/', '.', '..'.
+  (def validate-out-path ((path str)) -> (res/Result (pair str str) str)
+    (let ((n (len path)))
+      (cond
+        ((fx= n 0) (res/Err "output path must not be empty"))
+        ((has-ctrl-p path) (res/Err "output path contains control byte (NUL, LF, CR, or 0x00..0x1F/0x7F)"))
+        ((not (valid-utf8-p path)) (res/Err "output path is not valid UTF-8"))
+        ((fx= (byte path (fx- n 1)) 47) (res/Err (cat "output path must not end with '/': " path)))
+        (t
+         (let* ((sl (last-slash path (fx- n 1)))
+                (leaf (if (fx< sl 0) path (sub path (fx+ sl 1) n)))
+                (dir (cond ((fx< sl 0) ".") ((fx= sl 0) "/") (t (sub path 0 sl)))))
+           (if (or (equal leaf "") (equal leaf ".") (equal leaf ".."))
+             (res/Err (cat "output path must name a regular file (not '.' or '..'): " path))
+             (res/Ok (cons dir leaf))))))))
+
+  ;; Split validated path into #(is-abs parent-segments leaf) preserving '..' without lexical collapse.
+  (def- split-segs-go ((path str) (i i64) (end i64) (acc (list str))) -> (list str)
+    (if (fx>= i end)
+      (reverse acc)
+      (let ((sl (bytes-find-byte-in path i end 47)))
+        (cond
+          ((fx< sl 0) (reverse (cons (sub path i end) acc)))
+          ((fx= sl i) (split-segs-go path (fx+ i 1) end acc))
+          (t (split-segs-go path (fx+ sl 1) end (cons (sub path i sl) acc)))))))
+
+  (def split-out-path-segs ((path str)) -> (tuple bool (list str) str)
+    (let* ((n (len path))
+           (is-abs (and (fx> n 0) (fx= (byte path 0) 47)))
+           (sl (last-slash path (fx- n 1)))
+           (leaf (if (fx< sl 0) path (sub path (fx+ sl 1) n)))
+           (segs (if (fx<= sl 0) nil (split-segs-go path (if is-abs 1 0) sl nil))))
+      (vec is-abs segs leaf)))
+
+  ;; ---- Strict CLI Parser (Invalid Args Validated BEFORE --help -> Exit 2) ----
+
+  (def usage-text () -> str
+    (cat "usage: bench_all.aln [-h] [--so SO] [--out OUT] [--vocab-sizes VOCAB_SIZES]\n"
+         "                     [--rounds ROUNDS] [--python PYTHON]\n"
+         "                     [--rival-worker RIVAL_WORKER] [--skip-python-rivals]\n"
+         "                     [--allow-ctypes-fallback] [--allow-missing-rivals]"))
+
+  (def help-text () -> str
+    (cat (usage-text)
+         "\n\nHead-to-Head Benchmark Suite for AlienFSM vs C++20 (-O3) and Python rivals.\n\n"
+         "options:\n"
+         "  -h, --help                   show this help message and exit\n"
+         "  --so SO                      Path to libcpp_ref_bench.so\n"
+         "  --out OUT                    Output JSON path (default: bench/ml/fsm/results.json)\n"
+         "  --vocab-sizes VOCAB_SIZES    Comma-separated vocab sizes in [329,262144]\n"
+         "                               (default: 32000,128256,151936)\n"
+         "  --rounds ROUNDS              Even ABBA rounds per workload in [2,100000] (default: 60)\n"
+         "  --python PYTHON              Python executable for optional rival worker\n"
+         "  --rival-worker RIVAL_WORKER  Path to Python rival worker script\n"
+         "  --skip-python-rivals         Skip xgrammar/llguidance/outlines_core Python worker\n"
+         "  --allow-ctypes-fallback      Allow slower ctypes fallback when _alien_fsm_py is absent\n"
+         "  --allow-missing-rivals       Publish ERR(...) rows when rival packages are missing/fail\n\n"
+         "environment:\n"
+         "  ALIEN_FSM_BENCH_SO           Default --so path\n"
+         "  ALIEN_FSM_BENCH_TIMEOUT_MS   Per-child timeout in ms (default: 600000 = 10 min)"))
+
+  (def- known-value-opt-p ((k str)) -> bool
+    (or (equal k "--so") (equal k "--out") (equal k "--vocab-sizes")
+        (equal k "--rounds") (equal k "--python") (equal k "--rival-worker")))
+
+  ;; Validate non-empty UTF-8 path string without control bytes.
+  (def- validate-safe-path-opt ((key str) (val str)) -> (res/Result str str)
+    (cond
+      ((equal val "") (res/Err (cat "argument " key ": must not be empty")))
+      ((has-ctrl-p val) (res/Err (cat "argument " key ": contains control byte")))
+      ((not (valid-utf8-p val)) (res/Err (cat "argument " key ": invalid UTF-8")))
+      (t (res/Ok val))))
+
+  ;; Scan ALL argv tokens without short-circuiting on --help so invalid syntax always exits 2.
+  (def- scan-argv ((args (list str)) (opts (map str str)) (saw-help bool)
+                   (skip-py bool) (allow-ct bool) (allow-mr bool))
+      -> (res/Result (tuple bool bool bool bool (map str str)) str)
+    (if (null args)
+      (res/Ok (vec saw-help skip-py allow-ct allow-mr opts))
+      (let ((arg (car args))
+            (rest (cdr args)))
+        (cond
+          ((has-nul-p arg) (res/Err "argument contains embedded NUL byte"))
+          ((or (equal arg "-h") (equal arg "--help"))
+           (if saw-help
+             (res/Err "argument -h/--help: given more than once")
+             (scan-argv rest opts t skip-py allow-ct allow-mr)))
+          ((equal arg "--skip-python-rivals")
+           (if skip-py
+             (res/Err "argument --skip-python-rivals: given more than once")
+             (scan-argv rest opts saw-help t allow-ct allow-mr)))
+          ((equal arg "--allow-ctypes-fallback")
+           (if allow-ct
+             (res/Err "argument --allow-ctypes-fallback: given more than once")
+             (scan-argv rest opts saw-help skip-py t allow-mr)))
+          ((equal arg "--allow-missing-rivals")
+           (if allow-mr
+             (res/Err "argument --allow-missing-rivals: given more than once")
+             (scan-argv rest opts saw-help skip-py allow-ct t)))
+          ((equal arg "--") (res/Err "unrecognized arguments: --"))
+          ((not (and (fx>= (len arg) 2) (string-eq-at arg 0 "--")))
+           (res/Err (cat "unrecognized arguments: " arg)))
+          (t
+           (let* ((eq-i (string-find arg "=" 0))
+                  (has-eq (fx>= eq-i 0))
+                  (key (if has-eq (sub arg 0 eq-i) arg)))
+             (cond
+               ((or (equal key "--skip-python-rivals")
+                    (equal key "--allow-ctypes-fallback")
+                    (equal key "--allow-missing-rivals")
+                    (equal key "--help"))
+                (res/Err (cat "argument " key ": takes no value")))
+               ((not (known-value-opt-p key))
+                (res/Err (cat "unrecognized arguments: " arg)))
+               ((has opts key)
+                (res/Err (cat "argument " key ": given more than once")))
+               (has-eq
+                (let ((val (sub arg (fx+ eq-i 1) (len arg))))
+                  (scan-argv rest (put opts key val) saw-help skip-py allow-ct allow-mr)))
+               ((null rest)
+                (res/Err (cat "argument " key ": expected one argument")))
+               (t
+                (let ((val (car rest)))
+                  (cond
+                    ((has-nul-p val) (res/Err (cat "argument " key ": contains embedded NUL byte")))
+                    ((and (fx> (len val) 0) (fx= (byte val 0) 45))
+                     (res/Err (cat "argument " key ": expected one argument (use " key "=VALUE for dash-leading values)")))
+                    (t (scan-argv (cdr rest) (put opts key val) saw-help skip-py allow-ct allow-mr))))))))))))
+
+  ;; Parse and validate unique comma-separated vocab sizes in [329, 262144].
+  (def- parse-vocab-sizes-go ((items (list str)) (seen (map i64 bool)) (acc (list i64))) -> (res/Result (list i64) str)
+    (if (null items)
+      (if (null acc) (res/Err "--vocab-sizes must not be empty") (res/Ok (reverse acc)))
+      (let ((raw (car items)))
+        (if (equal raw "")
+          (res/Err "empty entry in --vocab-sizes")
+          (let ((v (parse-i32-strict raw)))
+            (cond
+              ((null v) (res/Err (cat "invalid integer in --vocab-sizes: " raw)))
+              ((or (fx< v (min-vocab-size)) (fx> v (max-vocab-size)))
+               (res/Err (cat "vocab size out of range [" (str (min-vocab-size)) ", "
+                             (str (max-vocab-size)) "]: " (str v))))
+              ((has seen v) (res/Err (cat "duplicate vocab size in --vocab-sizes: " (str v))))
+              (t (parse-vocab-sizes-go (cdr items) (put seen v t) (cons v acc)))))))))
+
+  ;; Parse optional even rounds in [2, 100000].
+  (def- parse-rounds-opt ((opts (map str str))) -> (res/Result i64 str)
+    (if (not (has opts "--rounds"))
+      (res/Ok (default-rounds))
+      (let* ((raw (get opts "--rounds"))
+             (v (parse-i32-strict raw)))
+        (cond
+          ((null v) (res/Err (cat "argument --rounds: invalid int value: '" raw "'")))
+          ((fx< v (min-rounds)) (res/Err (cat "--rounds must be >= " (str (min-rounds)))))
+          ((fx> v (max-rounds)) (res/Err (cat "--rounds must be <= " (str (max-rounds)))))
+          ((not (fx= (fxand v 1) 0))
+           (res/Err "--rounds must be even (cpp_ref_fsm.cpp XORs 2*rounds on Alien vs rounds on C++)"))
+          (t (res/Ok v))))))
+
+  ;; Validate all supplied CLI options before honoring --help so any malformed option exits 2.
+  (def parse-args ((argv (list str)) (dflt-so str) (dflt-out str) (dflt-worker str)) -> CliOutcome
+    (match (scan-argv argv (map) nil nil nil nil)
+      ((res/Err e) (CliBad e))
+      ((res/Ok scanned)
+       (let* ((saw-help (at scanned 0))
+              (skip-py (at scanned 1))
+              (allow-ct (at scanned 2))
+              (allow-mr (at scanned 3))
+              (opts (at scanned 4))
+              (so-r (if (has opts "--so") (validate-safe-path-opt "--so" (get opts "--so")) (res/Ok dflt-so)))
+              (out-r (if (has opts "--out")
+                       (match (validate-out-path (get opts "--out"))
+                         ((res/Err e) (res/Err (cat "argument --out: " e)))
+                         ((res/Ok _ok) (res/Ok (get opts "--out"))))
+                       (res/Ok dflt-out)))
+              (py-r (if (has opts "--python") (validate-safe-path-opt "--python" (get opts "--python")) (res/Ok "")))
+              (wk-r (if (has opts "--rival-worker")
+                      (validate-safe-path-opt "--rival-worker" (get opts "--rival-worker"))
+                      (res/Ok dflt-worker)))
+              (vs-r (if (has opts "--vocab-sizes")
+                      (parse-vocab-sizes-go (split-byte (get opts "--vocab-sizes") 44) (map) nil)
+                      (res/Ok (default-vocab-sizes))))
+              (rd-r (parse-rounds-opt opts)))
+         (match so-r
+           ((res/Err e) (CliBad e))
+           ((res/Ok so)
+            (match out-r
+              ((res/Err e) (CliBad e))
+              ((res/Ok out)
+               (match py-r
+                 ((res/Err e) (CliBad e))
+                 ((res/Ok py)
+                  (match wk-r
+                    ((res/Err e) (CliBad e))
+                    ((res/Ok wk)
+                     (match vs-r
+                       ((res/Err e) (CliBad e))
+                       ((res/Ok vs)
+                        (match rd-r
+                          ((res/Err e) (CliBad e))
+                          ((res/Ok rd)
+                           (if saw-help
+                             (CliHelp)
+                             (match (validate-out-path out)
+                               ((res/Err e) (CliBad (cat "argument --out: " e)))
+                               ((res/Ok _ok)
+                                (match (validate-safe-path-opt "--so" so)
+                                  ((res/Err e) (CliBad e))
+                                  ((res/Ok _ok2)
+                                   (CliRun (make-config so out vs rd py wk skip-py allow-ct allow-mr)))))))))))))))))))))))
+
+  ;; ---- Exact BPE Vocabulary Builder (Byte-for-Byte Parity with bench_all.py) ----
+
+  (def- raw-bytes2 ((a i64) (b i64)) -> str
+    (let* (((s0 !strbuf) (strbuf-new 2))
+           ((s1 !strbuf) (strbuf-push-byte! s0 a))
+           ((s2 !strbuf) (strbuf-push-byte! s1 b)))
+      (strbuf-to-str s2)))
+
+  (def- raw-byte1 ((a i64)) -> str
+    (strbuf-to-str (strbuf-push-byte! (strbuf-new 1) a)))
+
+  ;; Exact 72 compound entries from bench_all.py (note 0xAD duplicates single-byte token 173 and is skipped).
+  (def- bpe-compounds () -> (list str)
+    (list "{\"" "\":" "\": " "\": \"" "\", \"" "\"}" "\"}," "\"}]}" "[]" "{}"
+          "true" "false" "null" ", " ": " "\n  " "  \"" "name" "age"
+          "score" "active" "role" "admin" "user" "guest" "arguments"
+          "value" "children" "query" "limit" "offset" "filter" "sort"
+          "search_docs" "run_sql" "send_msg" "create_task" "get_metric"
+          "update_cfg" "list_files" "fetch_url" "channel" "priority"
+          "timeout" "retries" "dry_run" "tags" "owner" "title"
+          "SELECT " " FROM " " WHERE " " ORDER BY " " LIMIT " " AND "
+          " = " "users" "orders" "id" "status" "created_at"
+          "123" "456" "00" "99" "3.14" "hello" "world"
+          (raw-bytes2 240 159) (raw-bytes2 152 128) (raw-bytes2 228 184) (raw-byte1 173)))
+
+  (def- bpe-prefixes () -> (vec str)
+    (vec " " "\"" "," ":" "}" "]" "{" "[" "_" "-" "." ""))
+
+  (def- bpe-roots () -> (vec str)
+    (vec "the" "and" "for" "data" "item" "node" "key" "val" "str"
+         "num" "idx" "len" "get" "set" "run" "req" "res" "err"
+         "msg" "cfg" "opt" "arg" "url" "tag" "log" "usr" "grp"
+         "tbl" "col" "row" "sql" "api" "rpc" "svc" "job" "mem"))
+
+  ;; Append one 32-bit little-endian integer into !strbuf.
+  (def- push-le32! ((sb !strbuf) (v i64)) -> !strbuf
+    (let* (((s1 !strbuf) (strbuf-push-byte! sb (fxand v 255)))
+           ((s2 !strbuf) (strbuf-push-byte! s1 (fxand (fxshr v 8) 255)))
+           ((s3 !strbuf) (strbuf-push-byte! s2 (fxand (fxshr v 16) 255))))
+      (strbuf-push-byte! s3 (fxand (fxshr v 24) 255))))
+
+  ;; Read 32-bit little-endian signed integer from packed offsets string at index i.
+  (def vocab-offset ((v BpeVocab) (i i64)) -> i64
+    (let* ((offs (bpevocab-offsets-le32 v))
+           (p (fx* i 4))
+           (b0 (byte offs p))
+           (b1 (byte offs (fx+ p 1)))
+           (b2 (byte offs (fx+ p 2)))
+           (b3 (byte offs (fx+ p 3))))
+      (fxor b0 (fxor (fxshl b1 8) (fxor (fxshl b2 16) (fxshl b3 24))))))
+
+  ;; Slice exact raw bytes of token i from BpeVocab in O(1).
+  (def vocab-token ((v BpeVocab) (i i64)) -> str
+    (sub (bpevocab-token-bytes v) (vocab-offset v i) (vocab-offset v (fx+ i 1))))
+
+  ;; Append generated BPE subwords p + r + ("" if k==0 else str(k)) up to target = vocab-size - 2,
+  ;; then finalize with <|eot_id|> (eos_id) and <|pad|> (spec_id) into a BpeVocab.
+  (def- gen-subwords-go ((idx i64) (tid i64) (vocab-size i64) (cur-off i64)
+                         (pfxs (vec str)) (roots (vec str)) (base-seen (map str i64))
+                         (tb !strbuf) (ob !strbuf)) -> BpeVocab
+    (if (fx>= tid (fx- vocab-size 2))
+      (let* ((eos-tok "<|eot_id|>")
+             (pad-tok "<|pad|>")
+             (eos-id tid)
+             (spec-id (fx+ tid 1))
+             ((tb1 !strbuf) (strbuf-push-str! tb eos-tok))
+             ((ob1 !strbuf) (push-le32! ob cur-off))
+             (off1 (fx+ cur-off (len eos-tok)))
+             ((tb2 !strbuf) (strbuf-push-str! tb1 pad-tok))
+             ((ob2 !strbuf) (push-le32! ob1 off1))
+             (off2 (fx+ off1 (len pad-tok)))
+             ((ob3 !strbuf) (push-le32! ob2 off2)))
+        (make-bpevocab vocab-size eos-id spec-id (strbuf-to-str tb2) (strbuf-to-str ob3)))
+      (let* ((p (at pfxs (mod idx 12)))
+             (r (at roots (mod (fx/ idx 12) 36)))
+             (k (fx/ idx 432))
+             (cand (if (fx= k 0) (cat p r) (cat p r (str k)))))
+        (if (has base-seen cand)
+          (gen-subwords-go (fx+ idx 1) tid vocab-size cur-off pfxs roots base-seen tb ob)
+          (let* (((tb1 !strbuf) (strbuf-push-str! tb cand))
+                 ((ob1 !strbuf) (push-le32! ob cur-off)))
+            (gen-subwords-go (fx+ idx 1) (fx+ tid 1) vocab-size (fx+ cur-off (len cand))
+                             pfxs roots base-seen tb1 ob1))))))
+
+  ;; Append non-duplicate compound tokens starting at next-id = 256, then tail-call gen-subwords-go.
+  (def- seed-compounds-go ((cs (list str)) (tid i64) (vocab-size i64) (cur-off i64)
+                           (tb !strbuf) (ob !strbuf) (seen (map str i64))) -> BpeVocab
+    (if (null cs)
+      (gen-subwords-go 0 tid vocab-size cur-off (bpe-prefixes) (bpe-roots) seen tb ob)
+      (let ((c (car cs)))
+        (if (has seen c)
+          (seed-compounds-go (cdr cs) tid vocab-size cur-off tb ob seen)
+          (let* (((tb1 !strbuf) (strbuf-push-str! tb c))
+                 ((ob1 !strbuf) (push-le32! ob cur-off))
+                 (s1 (put seen c tid)))
+            (seed-compounds-go (cdr cs) (fx+ tid 1) vocab-size (fx+ cur-off (len c)) tb1 ob1 s1))))))
+
+  ;; Seed the 256 single-byte tokens (IDs 0..255), then tail-call seed-compounds-go.
+  (def- seed-bytes-go ((b i64) (vocab-size i64) (tb !strbuf) (ob !strbuf) (seen (map str i64))) -> BpeVocab
+    (if (fx>= b 256)
+      (seed-compounds-go (bpe-compounds) 256 vocab-size 256 tb ob seen)
+      (let* (((tb1 !strbuf) (strbuf-push-byte! tb b))
+             ((ob1 !strbuf) (push-le32! ob b))
+             (s1 (put seen (raw-byte1 b) b)))
+        (seed-bytes-go (fx+ b 1) vocab-size tb1 ob1 s1))))
+
+  ;; Build exact BPE vocabulary matching bench_all.py:build_bpe_vocab(vocab_size).
+  (def build-bpe-vocab ((vocab-size i64)) -> BpeVocab
+    (if (or (fx< vocab-size (min-vocab-size)) (fx> vocab-size (max-vocab-size)))
+      (error (cat "build-bpe-vocab: vocab-size out of range: " (str vocab-size)))
+      (let ((est-bytes (fx+ 1024 (fx* vocab-size 7)))
+            (est-offs (fx* (fx+ vocab-size 1) 4)))
+        (seed-bytes-go 0 vocab-size (strbuf-new est-bytes) (strbuf-new est-offs) (map)))))
+
+  ;; ---- Exact Greedy Tokenizer ----
+
+  ;; Build base token->id map for IDs 0..326 (256 single bytes + 71 unique compounds).
+  (def- build-base-tok-map () -> (map str i64)
+    (let ((m0 (build-base-bytes-map 0 (map))))
+      (build-base-comp-map (bpe-compounds) 256 m0)))
+
+  (def- build-base-bytes-map ((b i64) (m (map str i64))) -> (map str i64)
+    (if (fx>= b 256) m (build-base-bytes-map (fx+ b 1) (put m (raw-byte1 b) b))))
+
+  (def- build-base-comp-map ((cs (list str)) (tid i64) (m (map str i64))) -> (map str i64)
+    (if (null cs)
+      m
+      (let ((c (car cs)))
+        (if (has m c)
+          (build-base-comp-map (cdr cs) tid m)
+          (build-base-comp-map (cdr cs) (fx+ tid 1) (put m c tid))))))
+
+  ;; Build root->index map (36 entries) for O(1) bijective lookup of generated BPE subwords.
+  (def- build-root-map ((roots (vec str)) (i i64) (m (map str i64))) -> (map str i64)
+    (if (fx>= i 36) m (build-root-map roots (fx+ i 1) (put m (at roots i) i))))
+
+  ;; Decode prefix byte into index 0..10, or 11 for empty prefix.
+  (def- prefix-byte-idx ((b i64)) -> i64
+    (case b
+      (32 0) (34 1) (44 2) (58 3) (125 4) (93 5)
+      (123 6) (91 7) (95 8) (45 9) (46 10)
+      (else 11)))
+
+  ;; Lookup candidate slice in generated BPE space [327 .. vocab-size - 3] for root length rlen (3 or 4).
+  (def- lookup-gen-bpe-rlen ((cand str) (n i64) (pi i64) (rs i64) (rlen i64)
+                             (vocab-size i64) (rmap (map str i64))) -> (? i64)
+    (let ((re (fx+ rs rlen)))
+      (if (fx> re n)
+        nil
+        (let ((r (sub cand rs re)))
+          (if (not (has rmap r))
+            nil
+            (let* ((ri (get rmap r))
+                   (suf (sub cand re n))
+                   (k (cond
+                        ((fx= (len suf) 0) 0)
+                        ((fx= (byte suf 0) 48) -1)
+                        (t (let ((v (parse-i32-strict suf))) (if (null v) -1 v))))))
+              (if (fx< k 0)
+                nil
+                (let ((tid (fx+ 327 (fx+ (fx* k 432) (fx+ (fx* ri 12) pi)))))
+                  (if (fx< tid (fx- vocab-size 2)) tid nil)))))))))
+
+  ;; Lookup candidate slice in generated BPE space [327 .. vocab-size - 3] in O(1) across 3- and 4-byte roots.
+  (def- lookup-gen-bpe-id ((cand str) (vocab-size i64) (rmap (map str i64))) -> (? i64)
+    (let ((n (len cand)))
+      (if (fx< n 3)
+        nil
+        (let* ((pi (prefix-byte-idx (byte cand 0)))
+               (rs (if (fx< pi 11) 1 0))
+               (hit4 (lookup-gen-bpe-rlen cand n pi rs 4 vocab-size rmap)))
+          (if (not (null hit4))
+            hit4
+            (lookup-gen-bpe-rlen cand n pi rs 3 vocab-size rmap))))))
+
+  ;; Find longest matching BPE token at raw[i..n) with L in min(16, n-i) down to 1.
+  (def- greedy-bpe-best ((raw str) (i i64) (l i64) (vocab-size i64)
+                         (bmap (map str i64)) (rmap (map str i64))) -> (pair i64 i64)
+    (if (fx<= l 0)
+      (error "greedy-tokenize-bpe: no matching token")
+      (let* ((cand (sub raw i (fx+ i l)))
+             (hit (if (has bmap cand)
+                    (get bmap cand)
+                    (lookup-gen-bpe-id cand vocab-size rmap))))
+        (if (not (null hit))
+          (cons l hit)
+          (greedy-bpe-best raw i (fx- l 1) vocab-size bmap rmap)))))
+
+  (def- greedy-bpe-loop ((raw str) (i i64) (n i64) (vocab-size i64)
+                         (bmap (map str i64)) (rmap (map str i64)) (acc (list i64))) -> (list i64)
+    (if (fx>= i n)
+      (reverse acc)
+      (let* ((rem (fx- n i))
+             (maxl (if (fx< rem 16) rem 16))
+             (best (greedy-bpe-best raw i maxl vocab-size bmap rmap)))
+        (greedy-bpe-loop raw (fx+ i (car best)) n vocab-size bmap rmap (cons (cdr best) acc)))))
+
+  ;; O(|raw|) exact greedy tokenization for build-bpe-vocab(vocab-size).
+  (def greedy-tokenize-bpe ((vocab-size i64) (raw str)) -> (list i64)
+    (greedy-bpe-loop raw 0 (len raw) vocab-size (build-base-tok-map) (build-root-map (bpe-roots) 0 (map)) nil))
+
+  ;; Exact trace + [eos_id] matching run_suite in bench_all.py.
+  (def greedy-tokenize-bpe-with-eos ((vocab-size i64) (raw str)) -> (list i64)
+    (append (greedy-tokenize-bpe vocab-size raw) (list (fx- vocab-size 2))))
+
+  ;; General greedy tokenizer over arbitrary token vector (matching Python greedy_tokenize).
+  (def- build-tok-map-go ((tokens (vec str)) (i i64) (n i64) (eos-id i64) (spec-id i64) (m (map str i64)))
+      -> (map str i64)
+    (if (fx>= i n)
+      m
+      (let ((m1 (if (or (fx= i eos-id) (fx= i spec-id)) m (put m (at tokens i) i))))
+        (build-tok-map-go tokens (fx+ i 1) n eos-id spec-id m1))))
+
+  (def- greedy-map-best ((raw str) (i i64) (l i64) (tmap (map str i64))) -> (pair i64 i64)
+    (if (fx<= l 0)
+      (error "greedy-tokenize: no matching token")
+      (let ((cand (sub raw i (fx+ i l))))
+        (if (has tmap cand)
+          (cons l (get tmap cand))
+          (greedy-map-best raw i (fx- l 1) tmap)))))
+
+  (def- greedy-map-loop ((raw str) (i i64) (n i64) (tmap (map str i64)) (acc (list i64))) -> (list i64)
+    (if (fx>= i n)
+      (reverse acc)
+      (let* ((rem (fx- n i))
+             (maxl (if (fx< rem 16) rem 16))
+             (best (greedy-map-best raw i maxl tmap)))
+        (greedy-map-loop raw (fx+ i (car best)) n tmap (cons (cdr best) acc)))))
+
+  (def greedy-tokenize ((tokens (vec str)) (eos-id i64) (spec-id i64) (raw str)) -> (list i64)
+    (let ((tmap (build-tok-map-go tokens 0 (len tokens) eos-id spec-id (map))))
+      (greedy-map-loop raw 0 (len raw) tmap nil)))
+
+  ;; ---- Exact 5 Workloads (Byte-for-Byte Parity with bench_all.py:make_workloads) ----
+
+  (def- s2-tool-branch ((tn str)) -> str
+    (cat "{\"type\": \"object\", \"properties\": {\"name\": {\"type\": \"string\", \"const\": \"" tn
+         "\"}, \"query\": {\"type\": \"string\"}, \"limit\": {\"type\": \"integer\", \"minimum\": 1, \"maximum\": 100},"
+         " \"priority\": {\"type\": \"string\", \"enum\": [\"low\", \"med\", \"high\"]},"
+         " \"dry_run\": {\"type\": \"boolean\"},"
+         " \"tags\": {\"type\": \"array\", \"items\": {\"type\": \"string\"}, \"maxItems\": 4}},"
+         " \"required\": [\"name\", \"query\", \"limit\", \"priority\", \"dry_run\"],"
+         " \"additionalProperties\": false}"))
+
+  (def- s2-branches-go ((tns (list str)) (acc (list str))) -> str
+    (if (null tns)
+      (cat "{\"oneOf\": [" (string-join (reverse acc) ", ") "]}")
+      (s2-branches-go (cdr tns) (cons (s2-tool-branch (car tns)) acc))))
+
+  (def make-workloads () -> (list Workload)
+    (let* ((s1-spec
+             (cat "{\"type\": \"object\", \"properties\": {\"name\": {\"type\": \"string\"},"
+                  " \"age\": {\"type\": \"integer\", \"minimum\": 0, \"maximum\": 120},"
+                  " \"score\": {\"type\": \"number\"}, \"active\": {\"type\": \"boolean\"},"
+                  " \"role\": {\"type\": \"string\", \"enum\": [\"admin\", \"user\", \"guest\"]}},"
+                  " \"required\": [\"name\", \"age\", \"active\", \"role\"], \"additionalProperties\": false}"))
+           (s1-sample "{\"name\": \"alice_world\", \"age\": 42, \"score\": 3.14, \"active\": true, \"role\": \"admin\"}")
+           (s2-spec
+             (s2-branches-go (list "search_docs" "run_sql" "send_msg" "create_task"
+                                   "get_metric" "update_cfg" "list_files" "fetch_url")
+                             nil))
+           (s2-sample "{\"name\": \"search_docs\", \"query\": \"hello world\", \"limit\": 50, \"priority\": \"high\", \"dry_run\": false, \"tags\": [\"api\", \"sql\"]}")
+           (s3-spec
+             (cat "{\"$defs\": {\"node\": {\"type\": \"object\", \"properties\": {\"value\": {\"type\": \"integer\"},"
+                  " \"children\": {\"type\": \"array\", \"items\": {\"$ref\": \"#/$defs/node\"}}},"
+                  " \"required\": [\"value\", \"children\"], \"additionalProperties\": false}},"
+                  " \"$ref\": \"#/$defs/node\"}"))
+           (s3-sample "{\"value\": 1, \"children\": [{\"value\": 2, \"children\": [{\"value\": 3, \"children\": []}]}, {\"value\": 4, \"children\": []}]}")
+           (s4-spec "[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
+           (s4-sample "12345678-1234-abcd-ef00-1234567890ab")
+           (s5-spec
+             (cat "root ::= \"SELECT \" cols \" FROM \" ident (\" WHERE \" cond)? (\" LIMIT \" num)?\n"
+                  "cols ::= ident (\", \" ident)*\n"
+                  "cond ::= ident \" = \" num\n"
+                  "ident ::= [a-z][a-z0-9_]*\n"
+                  "num ::= [0-9]+\n"))
+           (s5-sample "SELECT id, status, created_at FROM users WHERE id = 123 LIMIT 99"))
+      (list (make-workload "S1_simple_json" "json" s1-spec s1-sample)
+            (make-workload "S2_tool_call_40" "json" s2-spec s2-sample)
+            (make-workload "S3_recursive_json" "json" s3-spec s3-sample)
+            (make-workload "S4_regex_uuid" "regex" s4-spec s4-sample)
+            (make-workload "S5_sql_cfg" "ebnf" s5-spec s5-sample))))
+
+  ;; ---- Exact Speculative Draft Tree Builder ----
+
+  (def- list-to-vec-go ((xs (list i64)) (v (!vec i64)) (i i64)) -> (vec i64)
+    (if (null xs)
+      v
+      (list-to-vec-go (cdr xs) (vec-set v i (car xs)) (fx+ i 1))))
+
+  (def- list-len-i64 ((xs (list i64)) (acc i64)) -> i64
+    (if (null xs) acc (list-len-i64 (cdr xs) (fx+ acc 1))))
+
+  (def- build-tree-go ((tr (vec i64)) (l i64) (u i64) (n-nodes i64) (bad-tok i64)
+                       (pv (!vec i64)) (dv (!vec i64))) -> (pair (vec i64) (vec i64))
+    (if (fx>= u n-nodes)
+      (cons pv dv)
+      (let* ((lim (if (fx< l 12) l 12))
+             (par (cond ((fx= u 0) -1) ((fx< u lim) (fx- u 1)) (t (fx/ (fx- u 1) 4))))
+             (dtok (cond
+                     ((fx= u 0) (at tr 0))
+                     ((fx< u lim) (at tr u))
+                     ((and (fx= (fxand u 1) 0) (fx< (fx+ par 1) l))
+                      (at tr (let ((k (fx+ par 1))) (if (fx< k l) k (fx- l 1)))))
+                     (t bad-tok))))
+        (build-tree-go tr l (fx+ u 1) n-nodes bad-tok (vec-set pv u par) (vec-set dv u dtok)))))
+
+  ;; Build exact (parent . draft) arrays matching bench_all.py:build_draft_tree(trace, n_nodes, bad_tok).
+  (def build-draft-tree ((trace (list i64)) (n-nodes i64) (bad-tok i64)) -> (pair (vec i64) (vec i64))
+    (let ((l (list-len-i64 trace 0)))
+      (cond
+        ((fx<= l 0) (error "build-draft-tree: empty trace"))
+        ((fx<= n-nodes 0) (error "build-draft-tree: n-nodes must be > 0"))
+        (t
+         (let ((tr (list-to-vec-go trace (vec-make l 0) 0)))
+           (build-tree-go tr l 0 n-nodes bad-tok (vec-make n-nodes 0) (vec-make n-nodes 0)))))))
+
+  ;; Pack i64 list into raw little-endian int32 bytes for single-copy FFI transfer.
+  (def- pack-i32-list-go ((xs (list i64)) (sb !strbuf)) -> str
+    (if (null xs)
+      (strbuf-to-str sb)
+      (pack-i32-list-go (cdr xs) (push-le32! sb (car xs)))))
+
+  (def pack-i32-list-le32 ((xs (list i64))) -> str
+    (pack-i32-list-go xs (strbuf-new (fx* (list-len-i64 xs 0) 4))))
+
+  (def- pack-i32-vec-go ((v (vec i64)) (i i64) (n i64) (sb !strbuf)) -> str
+    (if (fx>= i n)
+      (strbuf-to-str sb)
+      (pack-i32-vec-go v (fx+ i 1) n (push-le32! sb (at v i)))))
+
+  (def pack-i32-vec-le32 ((v (vec i64))) -> str
+    (let ((n (len v)))
+      (pack-i32-vec-go v 0 n (strbuf-new (fx* n 4)))))
+
+  ;; ---- Float Validation, Exact Binary64 Ties-to-Even Rounding, and Linear-Time Selection ----
+
+  ;; True when x is a finite IEEE-754 binary64 value (neither NaN nor +/-Inf).
+  (def f64-finite-p ((x f64)) -> bool
+    (let* ((raw (f64->bits x))
+           (bits (mod raw 9223372036854775808))
+           (e (/ bits 4503599627370496)))
+      (not (= e 2047))))
+
+  ;; Normalize signed -0.0 to +0.0.
+  (def normalize-zero ((x f64)) -> f64
+    (if (f64= x 0.0) 0.0 x))
+
+  (def- pow2-int ((k i64)) -> int
+    (cond
+      ((fx<= k 0) 1)
+      ((fx<= k 50) (fxshl 1 k))
+      (t (* (fxshl 1 50) (pow2-int (fx- k 50))))))
+
+  ;; Exact round-half-to-even of num / 2^shift for non-negative num.
+  (def- round-div-pow2 ((num int) (shift i64)) -> int
+    (cond
+      ((fx<= shift -50) (round-div-pow2 (* num 1125899906842624) (fx+ shift 50)))
+      ((fx<= shift 0) (* num (fxshl 1 (fx- 0 shift))))
+      ((fx> shift 1080) 0)
+      ((fx> shift 60)
+       (let* ((half (fx/ shift 2))
+              (d (* (pow2-int half) (pow2-int (fx- shift half))))
+              (q (/ num d))
+              (twice (* 2 (mod num d))))
+         (if (or (> twice d) (and (= twice d) (= (mod q 2) 1))) (+ q 1) q)))
+      (t
+       (let* ((d (pow2-int shift))
+              (q (/ num d))
+              (twice (* 2 (mod num d))))
+         (if (or (> twice d) (and (= twice d) (= (mod q 2) 1))) (+ q 1) q)))))
+
+  ;; Exact IEEE-754 binary64 round-half-to-even of x * scale (e.g. scale=10, 100, 1000).
+  (def round-scaled-int ((x f64) (scale i64)) -> int
+    (let* ((xn (normalize-zero x))
+           (raw (f64->bits xn))
+           (neg (>= raw 9223372036854775808))
+           (bits (mod raw 9223372036854775808))
+           (e-int (/ bits 4503599627370496))
+           (frac (mod bits 4503599627370496)))
+      (cond
+        ((= e-int 2047) (error "round-scaled-int: non-finite f64"))
+        ((= bits 0) 0)
+        ((= e-int 0)
+         (let ((mag (round-div-pow2 (* frac scale) 1074)))
+           (if (or (not neg) (= mag 0)) mag (- 0 mag))))
+        (t
+         (let* ((e (if (fixnump e-int) e-int 0))
+                (sig (+ frac 4503599627370496))
+                (mag (round-div-pow2 (* sig scale) (fx- 1075 e))))
+           (if (or (not neg) (= mag 0)) mag (- 0 mag)))))))
+
+  ;; Exact binary64 round-half-to-even to integer thousandths (matches Python round(x, 3)).
+  (def round3-thousandths ((x f64)) -> int
+    (round-scaled-int x 1000))
+
+  (def- zpad-digits ((s str) (w i64)) -> str
+    (if (fx>= (len s) w) s (zpad-digits (cat "0" s) w)))
+
+  (def- strip-trail-zeros-keep1 ((s str) (hi i64)) -> str
+    (if (and (fx> hi 1) (fx= (byte s (fx- hi 1)) 48))
+      (strip-trail-zeros-keep1 s (fx- hi 1))
+      (sub s 0 hi)))
+
+  ;; Format integer thousandths matching Python json.dumps(round(x, 3)) (e.g. 0 -> "0.0", 110 -> "0.11", 300 -> "0.3").
+  (def format-round3-json ((t1000 int)) -> str
+    (if (= t1000 0)
+      "0.0"
+      (let* ((neg (< t1000 0))
+             (mag (if neg (- 0 t1000) t1000))
+             (whole (/ mag 1000))
+             (f3 (zpad-digits (str (mod mag 1000)) 3))
+             (ftrim (strip-trail-zeros-keep1 f3 3)))
+        (cat (if neg "-" "") (str whole) "." ftrim))))
+
+  (def- pow10-i64 ((d i64)) -> i64
+    (case d (0 1) (1 10) (2 100) (3 1000) (else 1000)))
+
+  ;; Format x with exact binary64 round-half-to-even and fixed decimal places (d in 1..3, matches Python :.1f/:.2f/:.3f).
+  (def format-fixed ((x f64) (d i64)) -> str
+    (let* ((sc (pow10-i64 d))
+           (v (round-scaled-int x sc))
+           (neg (< v 0))
+           (mag (if neg (- 0 v) v))
+           (whole (/ mag sc))
+           (frac (zpad-digits (str (mod mag sc)) d)))
+      (cat (if neg "-" "") (str whole) "." frac)))
+
+  ;; Format non-negative integer with ASCII comma thousands separators (e.g. 32000 -> "32,000").
+  (def- comma-digits-go ((s str) (i i64) (n i64) (sb !strbuf)) -> str
+    (if (fx>= i n)
+      (strbuf-to-str sb)
+      (let* ((rem (fx- n i))
+             ((s1 !strbuf) (if (and (fx> i 0) (fx= (mod rem 3) 0)) (strbuf-push-byte! sb 44) sb)))
+        (comma-digits-go s (fx+ i 1) n (strbuf-push-byte! s1 (byte s i))))))
+
+  (def format-comma-i64 ((v i64)) -> str
+    (let* ((neg (fx< v 0))
+           (s (str (if neg (fx- 0 v) v))))
+      (cat (if neg "-" "") (comma-digits-go s 0 (len s) (strbuf-new (fx+ (len s) 4))))))
+
+  ;; ---- Cumulative-Work-Bounded Linear-Time Introselect / BFPRT ----
+
+  (def- insert-f64 ((x f64) (xs (list f64))) -> (list f64)
+    (cond
+      ((null xs) (cons x nil))
+      ((or (f64< x (car xs)) (f64= x (car xs))) (cons x xs))
+      (t (cons (car xs) (insert-f64 x (cdr xs))))))
+
+  (def- isort-f64 ((xs (list f64)) (acc (list f64))) -> (list f64)
+    (if (null xs) acc (isort-f64 (cdr xs) (insert-f64 (car xs) acc))))
+
+  (def- nth-f64 ((xs (list f64)) (k i64)) -> f64
+    (if (fx<= k 0) (car xs) (nth-f64 (cdr xs) (fx- k 1))))
+
+  (def- take5-go ((xs (list f64)) (rem i64) (cnt i64) (acc (list f64))) -> (tuple (list f64) i64 (list f64))
+    (if (or (null xs) (fx<= rem 0))
+      (vec acc cnt xs)
+      (take5-go (cdr xs) (fx- rem 1) (fx+ cnt 1) (cons (car xs) acc))))
+
+  (def- chunk-medians ((xs (list f64)) (cnt i64) (acc (list f64))) -> (pair (list f64) i64)
+    (if (null xs)
+      (cons acc cnt)
+      (let* ((tk (take5-go xs 5 0 nil))
+             (grp (isort-f64 (at tk 0) nil))
+             (glen (at tk 1)))
+        (chunk-medians (at tk 2) (fx+ cnt 1) (cons (nth-f64 grp (fx/ glen 2)) acc)))))
+
+  ;; Tail-recursive 3-way partition around pivot: #(lt n-lt eq-cnt gt n-gt).
+  (def- part3 ((xs (list f64)) (piv f64) (lt (list f64)) (nlt i64) (eqc i64) (gt (list f64)) (ngt i64))
+      -> (tuple (list f64) i64 i64 (list f64) i64)
+    (if (null xs)
+      (vec lt nlt eqc gt ngt)
+      (let ((x (car xs)))
+        (cond
+          ((f64< x piv) (part3 (cdr xs) piv (cons x lt) (fx+ nlt 1) eqc gt ngt))
+          ((f64> x piv) (part3 (cdr xs) piv lt nlt eqc (cons x gt) (fx+ ngt 1)))
+          (t (part3 (cdr xs) piv lt nlt (fx+ eqc 1) gt ngt))))))
+
+  ;; Deterministic worst-case O(n) BFPRT median-of-medians 3-way selection.
+  (def- bfprt-list ((xs (list f64)) (n i64) (k i64)) -> f64
+    (if (fx<= n 10)
+      (nth-f64 (isort-f64 xs nil) k)
+      (let* ((cm (chunk-medians xs 0 nil))
+             (meds (car cm))
+             (m (cdr cm))
+             (piv (bfprt-list meds m (fx/ m 2)))
+             (p3 (part3 xs piv nil 0 0 nil 0))
+             (nlt (at p3 1))
+             (eqc (at p3 2)))
+        (cond
+          ((fx< k nlt) (bfprt-list (at p3 0) nlt k))
+          ((fx< k (fx+ nlt eqc)) piv)
+          (t (bfprt-list (at p3 3) (at p3 4) (fx- k (fx+ nlt eqc))))))))
+
+  ;; Median of 3 f64 values for fast introselect pivot choice.
+  (def- med3-f64 ((a f64) (b f64) (c f64)) -> f64
+    (cond
+      ((f64< a b) (cond ((f64< b c) b) ((f64< a c) c) (t a)))
+      ((f64< a c) a)
+      ((f64< b c) c)
+      (t b)))
+
+  ;; Cumulative-work-bounded introselect: spends at most budget element inspections in median-of-3 quickselect,
+  ;; then switches unconditionally to deterministic worst-case O(n) BFPRT. Never quadratic on any input!
+  (def- intro-list ((xs (list f64)) (n i64) (k i64) (budget i64)) -> f64
+    (cond
+      ((fx<= n 10) (nth-f64 (isort-f64 xs nil) k))
+      ((fx<= budget 0) (bfprt-list xs n k))
+      (t
+       (let* ((a (car xs))
+              (b (nth-f64 xs (fx/ n 2)))
+              (c (nth-f64 xs (fx- n 1)))
+              (piv (med3-f64 a b c))
+              (p3 (part3 xs piv nil 0 0 nil 0))
+              (nlt (at p3 1))
+              (eqc (at p3 2))
+              (nbud (fx- budget n)))
+         (cond
+           ((fx< k nlt) (intro-list (at p3 0) nlt k nbud))
+           ((fx< k (fx+ nlt eqc)) piv)
+           (t (intro-list (at p3 3) (at p3 4) (fx- k (fx+ nlt eqc)) nbud)))))))
+
+  (def- validate-finite-list ((xs (list f64)) (cnt i64) (acc (list f64))) -> (pair (list f64) i64)
+    (if (null xs)
+      (cons (reverse acc) cnt)
+      (let ((v (car xs)))
+        (if (not (f64-finite-p v))
+          (error "select: non-finite element")
+          (validate-finite-list (cdr xs) (fx+ cnt 1) (cons (normalize-zero v) acc))))))
+
+  ;; Deterministic worst-case O(n) BFPRT selection of 0-based k-th smallest finite f64.
+  (def bfprt-select ((xs (list f64)) (k i64)) -> f64
+    (let* ((vl (validate-finite-list xs 0 nil))
+           (n (cdr vl)))
+      (if (or (fx<= n 0) (fx< k 0) (fx>= k n))
+        (error "bfprt-select: index out of range")
+        (normalize-zero (bfprt-list (car vl) n k)))))
+
+  ;; Cumulative-work-bounded linear-time introselect (budget = 8*n -> deterministic BFPRT fallback).
+  (def introselect-f64 ((xs (list f64)) (k i64)) -> f64
+    (let* ((vl (validate-finite-list xs 0 nil))
+           (n (cdr vl)))
+      (if (or (fx<= n 0) (fx< k 0) (fx>= k n))
+        (error "introselect-f64: index out of range")
+        (normalize-zero (intro-list (car vl) n k (fx* n 8))))))
+
+  ;; Exact match for bench_all.py:pct(xs, q) = sorted(xs)[int(q * (len(xs) - 1))] in worst-case O(n) time.
+  (def pct ((xs (list f64)) (q f64)) -> f64
+    (if (or (not (f64-finite-p q)) (f64< q 0.0) (f64> q 1.0))
+      (error "pct: q must be finite in [0.0, 1.0]")
+      (let* ((vl (validate-finite-list xs 0 nil))
+             (n (cdr vl)))
+        (if (fx<= n 0)
+          (error "pct: empty input")
+          (let* ((raw-i (f64->int (f64* q (f64 (fx- n 1)))))
+                 (idx (cond
+                        ((not (fixnump raw-i)) (fx- n 1))
+                        ((fx< raw-i 0) 0)
+                        ((fx>= raw-i n) (fx- n 1))
+                        (t raw-i))))
+            (normalize-zero (intro-list (car vl) n idx (fx* n 8))))))))
+
+  ;; ---- Exact ABBA Combination ----
+
+  (def- valid-nonneg-f64-p ((x f64)) -> bool
+    (and (f64-finite-p x) (or (f64> x 0.0) (f64= x 0.0))))
+
+  (def- valid-native-res-p ((r NativeBenchResult)) -> bool
+    (and (valid-nonneg-f64-p (nativebenchresult-fill-p50-us r))
+         (valid-nonneg-f64-p (nativebenchresult-fill-p95-us r))
+         (valid-nonneg-f64-p (nativebenchresult-fill-p99-us r))
+         (valid-nonneg-f64-p (nativebenchresult-step-p50-us r))
+         (valid-nonneg-f64-p (nativebenchresult-step-p95-us r))
+         (valid-nonneg-f64-p (nativebenchresult-step-p99-us r))
+         (valid-nonneg-f64-p (nativebenchresult-tree64-leg-us r))
+         (valid-nonneg-f64-p (nativebenchresult-tree64-mask-us r))
+         (valid-nonneg-f64-p (nativebenchresult-tree128-leg-us r))))
+
+  (def- f64-max ((a f64) (b f64)) -> f64
+    (if (f64> b a) b a))
+
+  ;; Exact match for bench_all.py:_combine_abba(r1, r2): mean of p50/tree, conservative max of p95/p99, r1 telemetry.
+  (def combine-abba ((r1 NativeBenchResult) (r2 NativeBenchResult)) -> NativeBenchResult
+    (if (or (not (valid-native-res-p r1)) (not (valid-native-res-p r2)))
+      (error "combine-abba: non-finite or negative metric")
+      (make-nativebenchresult
+        (normalize-zero (f64* 0.5 (f64+ (nativebenchresult-fill-p50-us r1) (nativebenchresult-fill-p50-us r2))))
+        (normalize-zero (f64-max (nativebenchresult-fill-p95-us r1) (nativebenchresult-fill-p95-us r2)))
+        (normalize-zero (f64-max (nativebenchresult-fill-p99-us r1) (nativebenchresult-fill-p99-us r2)))
+        (normalize-zero (f64* 0.5 (f64+ (nativebenchresult-step-p50-us r1) (nativebenchresult-step-p50-us r2))))
+        (normalize-zero (f64-max (nativebenchresult-step-p95-us r1) (nativebenchresult-step-p95-us r2)))
+        (normalize-zero (f64-max (nativebenchresult-step-p99-us r1) (nativebenchresult-step-p99-us r2)))
+        (normalize-zero (f64* 0.5 (f64+ (nativebenchresult-tree64-leg-us r1) (nativebenchresult-tree64-leg-us r2))))
+        (normalize-zero (f64* 0.5 (f64+ (nativebenchresult-tree64-mask-us r1) (nativebenchresult-tree64-mask-us r2))))
+        (normalize-zero (f64* 0.5 (f64+ (nativebenchresult-tree128-leg-us r1) (nativebenchresult-tree128-leg-us r2))))
+        (nativebenchresult-cache-hits r1)
+        (nativebenchresult-cache-misses r1)
+        (nativebenchresult-checksum-lo r1)
+        (nativebenchresult-checksum-hi r1))))
+
+  ;; ---- Strict JSON Codecs (Native Probe & Python Rival Worker) ----
+
+  ;; Erase static type only at the heterogeneous sjson boundary.
+  (def- (jnode a b) ((x a)) -> b
+    (let ((i 1)) (vec-ref (vec 0 x) i)))
+
+  (def- (jreq-i64 a) ((m a) (key str) (lo i64) (hi i64)) -> (res/Result i64 str)
+    (let ((mv (jnode m)))
+      (if (not (and (mapp mv) (has mv key)))
+        (res/Err (cat "missing JSON field: " key))
+        (let ((v (get mv key)))
+          (if (and (fixnump v) (not (f64p v)) (fx>= v lo) (fx<= v hi))
+            (res/Ok v)
+            (res/Err (cat "invalid integer field '" key "'")))))))
+
+  (def- (jreq-str a) ((m a) (key str)) -> (res/Result str str)
+    (let ((mv (jnode m)))
+      (if (not (and (mapp mv) (has mv key)))
+        (res/Err (cat "missing JSON string field: " key))
+        (let ((v (get mv key)))
+          (if (stringp v) (res/Ok v) (res/Err (cat "field '" key "' must be string")))))))
+
+  ;; Extract exact IEEE-754 binary64 from a decimal u64-bit string field (zero double-rounding!).
+  (def- (jreq-f64-bits a) ((m a) (key str)) -> (res/Result f64 str)
+    (match (jreq-str m key)
+      ((res/Err e) (res/Err e))
+      ((res/Ok bs)
+       (let ((u (parse-u64-exact bs)))
+         (if (null u)
+           (res/Err (cat "invalid f64 bit string in field '" key "'"))
+           (let ((fv (bits->f64 u)))
+             (if (valid-nonneg-f64-p fv)
+               (res/Ok (normalize-zero fv))
+               (res/Err (cat "non-finite or negative f64 in field '" key "'")))))))))
+
+  ;; Extract finite non-negative f64 from JSON number (int or float).
+  (def- (jval-nonneg-f64 a) ((raw a) (label str)) -> (res/Result f64 str)
+    (let ((v (jnode raw)))
+      (cond
+        ((and (fixnump v) (not (f64p v)) (fx>= v 0)) (res/Ok (normalize-zero (f64 v))))
+        ((f64p v)
+         (let (((fv f64) v))
+           (if (valid-nonneg-f64-p fv)
+             (res/Ok (normalize-zero fv))
+             (res/Err (cat "non-finite or negative float in " label)))))
+        (t (res/Err (cat "expected finite non-negative number in " label))))))
+
+  ;; Extract signed 64-bit int from JSON integer or decimal string field.
+  (def- (jreq-i64-wide a) ((m a) (key str)) -> (res/Result int str)
+    (let ((mv (jnode m)))
+      (if (not (and (mapp mv) (has mv key)))
+        (res/Err (cat "missing JSON field: " key))
+        (let ((v (get mv key)))
+          (cond
+            ((stringp v)
+             (let ((p (parse-i64-exact v)))
+               (if (null p) (res/Err (cat "invalid i64 string in '" key "'")) (res/Ok p))))
+            ((and (numberp v) (not (f64p v))) (res/Ok v))
+            (t (res/Err (cat "invalid i64 field '" key "'"))))))))
+
+  ;; Decode one NativeBenchResult JSON object emitted by bench_all_ffi.aln.
+  (def- (parse-native-res-obj a) ((obj a)) -> (res/Result NativeBenchResult str)
+    (let ((m (jnode obj)))
+      (if (not (mapp m))
+        (res/Err "native bench result must be JSON object")
+        (match (jreq-f64-bits m "fill_p50_bits")
+          ((res/Err e) (res/Err e))
+          ((res/Ok fp50)
+           (match (jreq-f64-bits m "fill_p95_bits")
+             ((res/Err e) (res/Err e))
+             ((res/Ok fp95)
+              (match (jreq-f64-bits m "fill_p99_bits")
+                ((res/Err e) (res/Err e))
+                ((res/Ok fp99)
+                 (match (jreq-f64-bits m "step_p50_bits")
+                   ((res/Err e) (res/Err e))
+                   ((res/Ok sp50)
+                    (match (jreq-f64-bits m "step_p95_bits")
+                      ((res/Err e) (res/Err e))
+                      ((res/Ok sp95)
+                       (match (jreq-f64-bits m "step_p99_bits")
+                         ((res/Err e) (res/Err e))
+                         ((res/Ok sp99)
+                          (match (jreq-f64-bits m "tree64_leg_bits")
+                            ((res/Err e) (res/Err e))
+                            ((res/Ok t64l)
+                             (match (jreq-f64-bits m "tree64_mask_bits")
+                               ((res/Err e) (res/Err e))
+                               ((res/Ok t64m)
+                                (match (jreq-f64-bits m "tree128_leg_bits")
+                                  ((res/Err e) (res/Err e))
+                                  ((res/Ok t128l)
+                                   (match (jreq-i64-wide m "cache_hits")
+                                     ((res/Err e) (res/Err e))
+                                     ((res/Ok ch)
+                                      (match (jreq-i64-wide m "cache_misses")
+                                        ((res/Err e) (res/Err e))
+                                        ((res/Ok cm)
+                                         (match (jreq-i64 m "checksum_lo" 0 4294967295)
+                                           ((res/Err e) (res/Err e))
+                                           ((res/Ok clo)
+                                            (match (jreq-i64 m "checksum_hi" 0 4294967295)
+                                              ((res/Err e) (res/Err e))
+                                              ((res/Ok chi)
+                                               (res/Ok (make-nativebenchresult
+                                                         fp50 fp95 fp99 sp50 sp95 sp99
+                                                         t64l t64m t128l ch cm clo chi)))))))))))))))))))))))))))))))
+
+  (def- (parse-native-wls a) ((arr (vec a)) (i i64) (n i64) (acc (map str NativeWorkloadRes)))
+      -> (res/Result (map str NativeWorkloadRes) str)
+    (if (fx>= i n)
+      (res/Ok acc)
+      (let ((item (jnode (at arr i))))
+        (if (not (mapp item))
+          (res/Err "native workload entry must be JSON object")
+          (match (jreq-str item "name")
+            ((res/Err e) (res/Err e))
+            ((res/Ok wn)
+             (if (has acc wn)
+               (res/Err (cat "duplicate workload in native probe output: " wn))
+               (match (jreq-i64 item "trace_len" 1 1000000)
+                 ((res/Err e) (res/Err e))
+                 ((res/Ok tlen)
+                  (match (jreq-i64 item "gram_bytes" 1 536870912)
+                    ((res/Err e) (res/Err e))
+                    ((res/Ok gbytes)
+                     (match (jreq-f64-bits item "compile_ms_bits")
+                       ((res/Err e) (res/Err e))
+                       ((res/Ok cms)
+                        (if (not (and (has item "alien") (has item "cpp")))
+                          (res/Err (cat "missing alien/cpp result for " wn))
+                          (match (parse-native-res-obj (get item "alien"))
+                            ((res/Err e) (res/Err (cat wn ".alien: " e)))
+                            ((res/Ok ra)
+                             (match (parse-native-res-obj (get item "cpp"))
+                               ((res/Err e) (res/Err (cat wn ".cpp: " e)))
+                               ((res/Ok rc)
+                                (parse-native-wls arr (fx+ i 1) n
+                                  (put acc wn (make-nativeworkloadres wn tlen gbytes cms ra rc)))))))))))))))))))))
+
+  (def- verify-native-wls ((wls (list Workload)) (m (map str NativeWorkloadRes))) -> (res/Result bool str)
+    (if (null wls)
+      (res/Ok t)
+      (let ((wn (workload-name (car wls))))
+        (if (has m wn)
+          (verify-native-wls (cdr wls) m)
+          (res/Err (cat "native probe output missing workload: " wn))))))
+
+  ;; Strictly parse bench_all_ffi.aln --native-bench JSON output.
+  (def parse-native-vocab-json ((txt str) (expect-v i64)) -> (res/Result NativeVocabRun str)
+    (let ((dec (j/decode txt)))
+      (if (not (eq (car dec) 'ok))
+        (res/Err (cat "invalid native probe JSON: " (str (cdr dec))))
+        (let ((obj (cdr dec)))
+          (if (not (mapp obj))
+            (res/Err "native probe JSON top-level must be object")
+            (match (jreq-i64 obj "vocab_size" (min-vocab-size) (max-vocab-size))
+              ((res/Err e) (res/Err e))
+              ((res/Ok vs)
+               (if (not (fx= vs expect-v))
+                 (res/Err (cat "native probe vocab_size mismatch: got " (str vs) ", expected " (str expect-v)))
+                 (match (jreq-f64-bits obj "vocab_init_ms_bits")
+                   ((res/Err e) (res/Err e))
+                   ((res/Ok vms)
+                    (if (not (and (has obj "workloads") (vecp (get obj "workloads"))))
+                      (res/Err "native probe JSON missing workloads array")
+                      (let ((warr (get obj "workloads")))
+                        (match (parse-native-wls warr 0 (len warr) (map))
+                          ((res/Err e) (res/Err e))
+                          ((res/Ok wmap)
+                           (match (verify-native-wls (make-workloads) wmap)
+                             ((res/Err e) (res/Err e))
+                             ((res/Ok _ok) (res/Ok (make-nativevocabrun vs vms wmap))))))))))))))))))
+
+  ;; Build skipped rival results when --skip-python-rivals is active.
+  (def- build-skipped-wls ((wls (list Workload)) (acc (map str RivalWorkloadRes))) -> (map str RivalWorkloadRes)
+    (if (null wls)
+      acc
+      (build-skipped-wls (cdr wls)
+        (put acc (workload-name (car wls))
+             (make-rivalworkloadres nil nil nil (RivalStr "SKIPPED") (RivalStr "SKIPPED") (RivalStr "SKIPPED"))))))
+
+  (def skipped-rival-run ((wls (list Workload))) -> RivalVocabRun
+    (make-rivalvocabrun nil nil nil "ext" (build-skipped-wls wls (map))))
+
+  ;; True when s has canonical rival error form "ERR(...)".
+  (def- err-str-p ((s str)) -> bool
+    (let ((n (len s)))
+      (and (fx>= n 5) (string-eq-at s 0 "ERR(") (fx= (byte s (fx- n 1)) 41))))
+
+  ;; True when outlines_core intentionally runs on workload wn at vocab size vs.
+  (def- outlines-supported-p ((wn str) (vs i64)) -> bool
+    (and (fx<= vs 32000) (or (equal wn "S1_simple_json") (equal wn "S4_regex_uuid"))))
+
+  (def- check-rival-outcome ((wn str) (rname str) (ro RivalOutcome)
+                             (allow-unsup bool) (allow-missing bool)) -> (? str)
+    (match ro
+      ((RivalNums _xs) nil)
+      ((RivalNull)
+       (if allow-missing nil (cat wn "." rname " failed (null outcome)")))
+      ((RivalStr s)
+       (cond
+         ((and allow-unsup (equal s "UNSUPPORTED")) nil)
+         ((err-str-p s) (if allow-missing nil (cat wn "." rname ": " s)))
+         (t (cat wn "." rname " has disallowed outcome string: " s))))))
+
+  (def- check-rival-wls ((wls (list Workload)) (vs i64) (wmap (map str RivalWorkloadRes))
+                         (allow-missing bool)) -> (? str)
+    (if (null wls)
+      nil
+      (let* ((wn (workload-name (car wls)))
+             (rw (get wmap wn))
+             (oc-unsup-ok (not (outlines-supported-p wn vs)))
+             (e (or (check-rival-outcome wn "xgrammar" (rivalworkloadres-xgrammar rw) nil allow-missing)
+                    (check-rival-outcome wn "llguidance" (rivalworkloadres-llguidance rw) nil allow-missing)
+                    (check-rival-outcome wn "outlines_core" (rivalworkloadres-outlines-core rw) oc-unsup-ok allow-missing))))
+        (if (not (null e)) e (check-rival-wls (cdr wls) vs wmap allow-missing)))))
+
+  ;; Enforce fail-closed backend & rival opt-in policy inside Alien regardless of --rival-worker.
+  (def validate-rival-run ((rv RivalVocabRun) (vs i64) (wls (list Workload))
+                           (allow-ctypes bool) (allow-missing bool)) -> (res/Result bool str)
+    (cond
+      ((and (equal (rivalvocabrun-py-backend rv) "ctypes") (not allow-ctypes))
+       (res/Err "rival worker used ctypes fallback without --allow-ctypes-fallback"))
+      (t
+       (let ((werr (check-rival-wls wls vs (rivalvocabrun-workloads rv) allow-missing)))
+         (cond
+           ((not (null werr))
+            (res/Err (cat "rival benchmark failed: " werr " (pass --allow-missing-rivals or --skip-python-rivals)")))
+           ((and (not allow-missing) (null (rivalvocabrun-init-xg rv)))
+            (res/Err "rival benchmark failed: xgrammar vocab init failed (null) (pass --allow-missing-rivals or --skip-python-rivals)"))
+           ((and (not allow-missing) (null (rivalvocabrun-init-llg rv)))
+            (res/Err "rival benchmark failed: llguidance vocab init failed (null) (pass --allow-missing-rivals or --skip-python-rivals)"))
+           ((and (not allow-missing) (null (rivalvocabrun-init-oc rv)))
+            (res/Err "rival benchmark failed: outlines_core vocab init failed (null) (pass --allow-missing-rivals or --skip-python-rivals)"))
+           (t (res/Ok t)))))))
+
+  ;; Return first rival error string when any rival failed init or workload evaluation, or nil when all succeeded.
+  (def rival-run-first-error ((rv RivalVocabRun) (vs i64) (wls (list Workload))) -> (? str)
+    (match (validate-rival-run rv vs wls t nil)
+      ((res/Ok _ok) nil)
+      ((res/Err e) e)))
+
+  ;; Encode JSON request sent over stdin to bench/ml/fsm/bench_all.py --worker.
+  (def- push-i64-json-arr ((xs (list i64)) (first bool) (sb !strbuf)) -> !strbuf
+    (if (null xs)
+      (strbuf-push-byte! sb 93)
+      (let* (((s1 !strbuf) (if first sb (strbuf-push-byte! sb 44)))
+             ((s2 !strbuf) (strbuf-push-str! s1 (str (car xs)))))
+        (push-i64-json-arr (cdr xs) nil s2))))
+
+  (def- push-req-wls ((wls (list Workload)) (traces (map str (list i64))) (first bool) (sb !strbuf)) -> !strbuf
+    (if (null wls)
+      (strbuf-push-byte! sb 93)
+      (let* ((w (car wls))
+             (wn (workload-name w))
+             (tr (map-get-or traces wn nil))
+             ((s1 !strbuf) (if first sb (strbuf-push-byte! sb 44)))
+             ((s2 !strbuf) (strbuf-push-str! s1 (cat "{\"name\":" (j/encode wn)
+                                                     ",\"kind\":" (j/encode (workload-kind w))
+                                                     ",\"spec\":" (j/encode (workload-spec w))
+                                                     ",\"trace\":[")))
+             ((s3 !strbuf) (push-i64-json-arr tr t s2))
+             ((s4 !strbuf) (strbuf-push-byte! s3 125)))
+        (push-req-wls (cdr wls) traces nil s4))))
+
+  (def encode-rival-worker-req ((so-path str) (vocab BpeVocab) (n-rounds i64)
+                                (allow-ctypes bool) (allow-missing bool)
+                                (wls (list Workload)) (traces (map str (list i64)))) -> str
+    (let* ((tb64 (base64-encode (bpevocab-token-bytes vocab)))
+           (ob64 (base64-encode (bpevocab-offsets-le32 vocab)))
+           (hdr (cat "{\"so\":" (j/encode so-path)
+                     ",\"vocab_size\":" (str (bpevocab-vocab-size vocab))
+                     ",\"eos_id\":" (str (bpevocab-eos-id vocab))
+                     ",\"spec_id\":" (str (bpevocab-spec-id vocab))
+                     ",\"n_rounds\":" (str n-rounds)
+                     ",\"allow_ctypes_fallback\":" (if allow-ctypes "true" "false")
+                     ",\"allow_missing_rivals\":" (if allow-missing "true" "false")
+                     ",\"token_bytes_b64\":" (j/encode tb64)
+                     ",\"offsets_le32_b64\":" (j/encode ob64)
+                     ",\"workloads\":["))
+           ((s0 !strbuf) (strbuf-new (fx+ (len hdr) 8192)))
+           ((s1 !strbuf) (strbuf-push-str! s0 hdr))
+           ((s2 !strbuf) (push-req-wls wls traces t s1))
+           ((s3 !strbuf) (strbuf-push-str! s2 "}\n")))
+      (strbuf-to-str s3)))
+
+  ;; Decode required non-negative finite f64 from rival JSON object (missing or null -> Err).
+  (def- (jreq-nonneg-f64 a) ((m a) (key str)) -> (res/Result f64 str)
+    (let ((mv (jnode m)))
+      (if (not (and (mapp mv) (has mv key)))
+        (res/Err (cat "rival worker JSON missing numeric field: " key))
+        (jval-nonneg-f64 (get mv key) key))))
+
+  ;; Decode required-key nullable non-negative finite f64 from vocab_init_ms (missing key -> Err, JSON null -> Ok(nil)).
+  (def- (jopt-nonneg-f64 a) ((m a) (key str)) -> (res/Result (? f64) str)
+    (let ((mv (jnode m)))
+      (if (not (and (mapp mv) (has mv key)))
+        (res/Err (cat "rival worker JSON missing field: " key))
+        (let ((v (get mv key)))
+          (if (or (null v) (j/json-null-p v))
+            (res/Ok nil)
+            (match (jval-nonneg-f64 v key)
+              ((res/Err e) (res/Err e))
+              ((res/Ok fv) (res/Ok fv))))))))
+
+  (def- (decode-f64-arr a) ((arr (vec a)) (i i64) (n i64) (label str) (acc (list f64))) -> (res/Result (list f64) str)
+    (if (fx>= i n)
+      (res/Ok (reverse acc))
+      (match (jval-nonneg-f64 (at arr i) label)
+        ((res/Err e) (res/Err e))
+        ((res/Ok fv) (decode-f64-arr arr (fx+ i 1) n label (cons fv acc))))))
+
+  ;; Decode one rival outcome: JSON null, canonical "ERR(...)" (or "UNSUPPORTED" when allow-unsup), or exact-arity array.
+  (def- (parse-rival-outcome a) ((m a) (key str) (want-len i64) (allow-unsup bool)) -> (res/Result RivalOutcome str)
+    (let ((mv (jnode m)))
+      (if (not (and (mapp mv) (has mv key)))
+        (res/Err (cat "rival worker JSON missing field: " key))
+        (let ((v (get mv key)))
+          (cond
+            ((or (null v) (j/json-null-p v)) (res/Ok (RivalNull)))
+            ((stringp v)
+             (if (or (err-str-p v) (and allow-unsup (equal v "UNSUPPORTED")))
+               (res/Ok (RivalStr v))
+               (res/Err (cat "invalid string in rival field '" key "': " v))))
+            ((vecp v)
+             (if (not (fx= (len v) want-len))
+               (res/Err (cat "rival field '" key "' expected " (str want-len) " numbers, got " (str (len v))))
+               (match (decode-f64-arr v 0 (len v) key nil)
+                 ((res/Err e) (res/Err e))
+                 ((res/Ok fs) (res/Ok (RivalNums fs))))))
+            (t (res/Err (cat "invalid type for rival field '" key "'"))))))))
+
+  (def- (parse-rival-wls-go a) ((wobj a) (wls (list Workload)) (acc (map str RivalWorkloadRes)))
+      -> (res/Result (map str RivalWorkloadRes) str)
+    (if (null wls)
+      (res/Ok acc)
+      (let* ((wn (workload-name (car wls)))
+             (wm (jnode wobj)))
+        (if (not (and (mapp wm) (has wm wn) (mapp (get wm wn))))
+          (res/Err (cat "rival worker JSON missing workload object: " wn))
+          (let ((row (get wm wn)))
+            (match (jreq-nonneg-f64 row "alien_py_fill_p50_us")
+              ((res/Err e) (res/Err (cat wn "." e)))
+              ((res/Ok pf50)
+               (match (jreq-nonneg-f64 row "alien_py_fill_p99_us")
+                 ((res/Err e) (res/Err (cat wn "." e)))
+                 ((res/Ok pf99)
+                  (match (jreq-nonneg-f64 row "alien_py_step_p50_us")
+                    ((res/Err e) (res/Err (cat wn "." e)))
+                    ((res/Ok ps50)
+                     (match (parse-rival-outcome row "xgrammar" 4 nil)
+                       ((res/Err e) (res/Err (cat wn "." e)))
+                       ((res/Ok xg)
+                        (match (parse-rival-outcome row "llguidance" 4 nil)
+                          ((res/Err e) (res/Err (cat wn "." e)))
+                          ((res/Ok llg)
+                           (match (parse-rival-outcome row "outlines_core" 3 t)
+                             ((res/Err e) (res/Err (cat wn "." e)))
+                             ((res/Ok oc)
+                              (parse-rival-wls-go wobj (cdr wls)
+                                (put acc wn (make-rivalworkloadres pf50 pf99 ps50 xg llg oc))))))))))))))))))))
+
+  ;; Require explicit alien_py_backend metadata ("ext" or "ctypes"); never default a missing field to "ext".
+  (def- (parse-py-backend a) ((obj a)) -> (res/Result str str)
+    (let ((m (jnode obj)))
+      (if (not (and (mapp m) (has m "alien_py_backend")))
+        (res/Err "rival worker JSON missing alien_py_backend field")
+        (let ((v (get m "alien_py_backend")))
+          (if (and (stringp v) (or (equal v "ext") (equal v "ctypes")))
+            (res/Ok v)
+            (res/Err "invalid alien_py_backend (expected 'ext' or 'ctypes')"))))))
+
+  ;; Strictly parse JSON emitted by bench/ml/fsm/bench_all.py --worker.
+  (def parse-rival-worker-json ((txt str) (wls (list Workload))) -> (res/Result RivalVocabRun str)
+    (let ((dec (j/decode txt)))
+      (if (not (eq (car dec) 'ok))
+        (res/Err (cat "invalid rival worker JSON: " (str (cdr dec))))
+        (let ((obj (cdr dec)))
+          (cond
+            ((not (mapp obj)) (res/Err "rival worker JSON top-level must be object"))
+            ((not (and (has obj "vocab_init_ms") (mapp (get obj "vocab_init_ms"))))
+             (res/Err "rival worker JSON missing vocab_init_ms object"))
+            ((not (and (has obj "workloads") (mapp (get obj "workloads"))))
+             (res/Err "rival worker JSON missing workloads object"))
+            (t
+             (let ((vi (get obj "vocab_init_ms"))
+                   (wo (get obj "workloads")))
+               (match (parse-py-backend obj)
+                 ((res/Err e) (res/Err e))
+                 ((res/Ok pyb)
+                  (match (jopt-nonneg-f64 vi "xgrammar")
+                    ((res/Err e) (res/Err e))
+                    ((res/Ok ixg)
+                     (match (jopt-nonneg-f64 vi "llguidance")
+                       ((res/Err e) (res/Err e))
+                       ((res/Ok illg)
+                        (match (jopt-nonneg-f64 vi "outlines_core")
+                          ((res/Err e) (res/Err e))
+                          ((res/Ok ioc)
+                           (match (parse-rival-wls-go wo wls (map))
+                             ((res/Err e) (res/Err e))
+                             ((res/Ok wmap) (res/Ok (make-rivalvocabrun ixg illg ioc pyb wmap)))))))))))))))))))
+
+  ;; Combine native and rival results into one ResultRow matching bench_all.py's exact schema.
+  (def build-result-row ((vocab-size i64) (nw NativeWorkloadRes) (rw RivalWorkloadRes) (py-backend str)) -> ResultRow
+    (let ((ra (nativeworkloadres-alien nw))
+          (rc (nativeworkloadres-cpp nw)))
+      (make-resultrow
+        vocab-size
+        (nativeworkloadres-name nw)
+        (nativeworkloadres-trace-len nw)
+        (nativeworkloadres-gram-bytes nw)
+        (nativeworkloadres-compile-ms nw)
+        (nativebenchresult-fill-p50-us ra)
+        (nativebenchresult-fill-p99-us ra)
+        (nativebenchresult-step-p50-us ra)
+        (rivalworkloadres-py-fill-p50 rw)
+        (rivalworkloadres-py-fill-p99 rw)
+        (rivalworkloadres-py-step-p50 rw)
+        (nativebenchresult-tree64-leg-us ra)
+        (nativebenchresult-tree64-mask-us ra)
+        (nativebenchresult-tree128-leg-us ra)
+        (nativebenchresult-fill-p50-us rc)
+        (nativebenchresult-fill-p99-us rc)
+        (nativebenchresult-step-p50-us rc)
+        (nativebenchresult-tree64-leg-us rc)
+        (nativebenchresult-tree64-mask-us rc)
+        (nativebenchresult-tree128-leg-us rc)
+        (rivalworkloadres-xgrammar rw)
+        (rivalworkloadres-llguidance rw)
+        (rivalworkloadres-outlines-core rw)
+        (nativebenchresult-cache-hits ra)
+        (nativebenchresult-cache-misses ra)
+        py-backend)))
+
+  ;; ---- Shallow-Compact JSON Renderer (Byte-Exact with bench/ml/_bench_common.py & results.json) ----
+
+  (def- jopt-round3 ((v (? f64))) -> str
+    (if (null v) "null" (format-round3-json (round3-thousandths v))))
+
+  (def- jnums-go ((xs (list f64)) (acc (list str))) -> str
+    (if (null xs)
+      (cat "[" (string-join (reverse acc) ",") "]")
+      (jnums-go (cdr xs) (cons (j/encode (normalize-zero (car xs))) acc))))
+
+  (def- jrival-outcome ((ro RivalOutcome)) -> str
+    (match ro
+      ((RivalNull) "null")
+      ((RivalStr s) (j/encode s))
+      ((RivalNums xs) (jnums-go xs nil))))
+
+  (def- render-compact-row ((r ResultRow)) -> str
+    (cat "{\"vocab\":" (str (resultrow-vocab r))
+         ",\"workload\":" (j/encode (resultrow-workload r))
+         ",\"trace_len\":" (str (resultrow-trace-len r))
+         ",\"gram_bytes\":" (str (resultrow-gram-bytes r))
+         ",\"alien_compile_ms\":" (format-round3-json (round3-thousandths (resultrow-alien-compile-ms r)))
+         ",\"alien_native_fill_p50_us\":" (format-round3-json (round3-thousandths (resultrow-alien-native-fill-p50-us r)))
+         ",\"alien_native_fill_p99_us\":" (format-round3-json (round3-thousandths (resultrow-alien-native-fill-p99-us r)))
+         ",\"alien_native_step_p50_us\":" (format-round3-json (round3-thousandths (resultrow-alien-native-step-p50-us r)))
+         ",\"alien_py_fill_p50_us\":" (jopt-round3 (resultrow-alien-py-fill-p50-us r))
+         ",\"alien_py_step_p50_us\":" (jopt-round3 (resultrow-alien-py-step-p50-us r))
+         ",\"alien_tree64_leg_us\":" (format-round3-json (round3-thousandths (resultrow-alien-tree64-leg-us r)))
+         ",\"alien_tree64_mask_us\":" (format-round3-json (round3-thousandths (resultrow-alien-tree64-mask-us r)))
+         ",\"alien_tree128_leg_us\":" (format-round3-json (round3-thousandths (resultrow-alien-tree128-leg-us r)))
+         ",\"cpp_native_fill_p50_us\":" (format-round3-json (round3-thousandths (resultrow-cpp-native-fill-p50-us r)))
+         ",\"cpp_native_fill_p99_us\":" (format-round3-json (round3-thousandths (resultrow-cpp-native-fill-p99-us r)))
+         ",\"cpp_native_step_p50_us\":" (format-round3-json (round3-thousandths (resultrow-cpp-native-step-p50-us r)))
+         ",\"cpp_tree64_leg_us\":" (format-round3-json (round3-thousandths (resultrow-cpp-tree64-leg-us r)))
+         ",\"cpp_tree64_mask_us\":" (format-round3-json (round3-thousandths (resultrow-cpp-tree64-mask-us r)))
+         ",\"cpp_tree128_leg_us\":" (format-round3-json (round3-thousandths (resultrow-cpp-tree128-leg-us r)))
+         ",\"xgrammar\":" (jrival-outcome (resultrow-xgrammar r))
+         ",\"llguidance\":" (jrival-outcome (resultrow-llguidance r))
+         ",\"outlines_core\":" (jrival-outcome (resultrow-outlines-core r))
+         ",\"cache_hits\":" (str (resultrow-cache-hits r))
+         ",\"cache_misses\":" (str (resultrow-cache-misses r))
+         "}"))
+
+  (def- render-vocab-rows ((wls (list Workload)) (rows (map str ResultRow)) (acc (list str))) -> str
+    (if (null wls)
+      (string-join (reverse acc) ",\n")
+      (let ((wn (workload-name (car wls))))
+        (if (has rows wn)
+          (render-vocab-rows (cdr wls) rows
+            (cons (cat "    " (j/encode wn) ": " (render-compact-row (get rows wn))) acc))
+          (render-vocab-rows (cdr wls) rows acc)))))
+
+  (def- render-vocabs-go ((vs (list i64)) (wls (list Workload)) (all-res (map i64 (map str ResultRow)))
+                          (acc (list str))) -> str
+    (if (null vs)
+      (if (null acc)
+        "{}\n"
+        (cat "{\n" (string-join (reverse acc) ",\n") "\n}\n"))
+      (let ((v (car vs)))
+        (if (has all-res v)
+          (let ((block (cat "  " (j/encode (str v)) ": {\n"
+                            (render-vocab-rows wls (get all-res v) nil)
+                            "\n  }")))
+            (render-vocabs-go (cdr vs) wls all-res (cons block acc)))
+          (render-vocabs-go (cdr vs) wls all-res acc)))))
+
+  ;; Render complete shallow-compact results.json matching bench/ml/_bench_common.py:write_compact_json.
+  (def render-results-json ((vocab-sizes (list i64)) (wls (list Workload))
+                            (all-res (map i64 (map str ResultRow)))) -> str
+    (render-vocabs-go vocab-sizes wls all-res nil))
+
+  ;; ---- Console Summary Formatting (Exact Parity with bench_all.py) ----
+
+  (def- fmt-i64-list-short ((xs (list i64)) (rem i64) (acc (list str))) -> str
+    (if (or (null xs) (fx<= rem 0))
+      (cat "[" (string-join (reverse acc) ", ") "]")
+      (fmt-i64-list-short (cdr xs) (fx- rem 1) (cons (str (car xs)) acc))))
+
+  (def- fmt-loadavg-list ((xs (list f64)) (acc (list str))) -> str
+    (if (null xs)
+      (cat "[" (string-join (reverse acc) ", ") "]")
+      (fmt-loadavg-list (cdr xs) (cons (format-round3-json (* (round-scaled-int (car xs) 100) 10)) acc))))
+
+  (def format-env-banner ((cpus (list i64)) (loadavg (list f64))) -> str
+    (cat "Bench environment: cpu_affinity=" (fmt-i64-list-short cpus 8 nil)
+         " (n=" (str (list-len-i64 cpus 0)) "), loadavg=" (fmt-loadavg-list loadavg nil)
+         ", methodology=interleaved_ABBA\n"))
+
+  (def format-vocab-header ((vocab-size i64)) -> str
+    (cat "\n================ VOCAB V = " (format-comma-i64 vocab-size) " ================\n"))
+
+  (def- fmt-opt-ms2 ((v (? f64))) -> str
+    (if (null v) "SKIPPED" (format-fixed v 2)))
+
+  (def format-vocab-init-line ((t-alien f64) (t-xg (? f64)) (t-llg (? f64)) (t-oc (? f64))) -> str
+    (cat "Vocab Init (ms): AlienFSM=" (format-fixed t-alien 2)
+         "  xgrammar=" (fmt-opt-ms2 t-xg)
+         "  llguidance=" (fmt-opt-ms2 t-llg)
+         "  outlines_core=" (fmt-opt-ms2 t-oc) "\n"))
+
+  (def- fmt-rival-comp ((ro RivalOutcome)) -> str
+    (match ro
+      ((RivalNull) "None")
+      ((RivalStr s) s)
+      ((RivalNums xs) (if (pairp xs) (format-fixed (car xs) 2) "None"))))
+
+  (def- fmt-rival-fill ((ro RivalOutcome)) -> str
+    (match ro
+      ((RivalNull) "None")
+      ((RivalStr s) s)
+      ((RivalNums xs)
+       (if (and (pairp xs) (pairp (cdr xs)) (pairp (cdr (cdr xs))))
+         (cat (format-fixed (car (cdr xs)) 3) "/" (format-fixed (car (cdr (cdr xs))) 3))
+         "None"))))
+
+  (def- fmt-opt-py-fill ((p50 (? f64)) (p99 (? f64))) -> str
+    (if (or (null p50) (null p99))
+      "SKIPPED"
+      (cat (format-fixed p50 3) "/" (format-fixed p99 3))))
+
+  (def format-workload-summary ((r ResultRow)) -> str
+    (let ((gram-kib (f64/ (f64 (resultrow-gram-bytes r)) 1024.0))
+          (py-lbl (if (equal (resultrow-py-backend r) "ctypes") "AlienFSM(py-ctypes)=" "AlienFSM(py)=")))
+      (cat "--- " (resultrow-workload r) " (gram=" (format-fixed gram-kib 1)
+           " KiB, trace=" (str (resultrow-trace-len r)) " toks) ---\n"
+           "  Compile (ms):  AlienFSM=" (format-fixed (resultrow-alien-compile-ms r) 2)
+           "  xgrammar=" (fmt-rival-comp (resultrow-xgrammar r))
+           "  llguidance=" (fmt-rival-comp (resultrow-llguidance r)) "\n"
+           "  Native Fill p50/p99 (us): AlienFSM="
+           (format-fixed (resultrow-alien-native-fill-p50-us r) 3) "/"
+           (format-fixed (resultrow-alien-native-fill-p99-us r) 3)
+           "  C++20(-O3)="
+           (format-fixed (resultrow-cpp-native-fill-p50-us r) 3) "/"
+           (format-fixed (resultrow-cpp-native-fill-p99-us r) 3) "\n"
+           "  Native Step p50     (us): AlienFSM="
+           (format-fixed (resultrow-alien-native-step-p50-us r) 3)
+           "  C++20(-O3)="
+           (format-fixed (resultrow-cpp-native-step-p50-us r) 3) "\n"
+           "  Python Fill p50/p99 (us): " py-lbl
+           (fmt-opt-py-fill (resultrow-alien-py-fill-p50-us r) (resultrow-alien-py-fill-p99-us r))
+           "  xgrammar=" (fmt-rival-fill (resultrow-xgrammar r))
+           "  llguidance=" (fmt-rival-fill (resultrow-llguidance r)) "\n"
+           "  SpecTree64 leg/mask (us): AlienFSM="
+           (format-fixed (resultrow-alien-tree64-leg-us r) 2) "/"
+           (format-fixed (resultrow-alien-tree64-mask-us r) 2)
+           "  C++20(-O3)="
+           (format-fixed (resultrow-cpp-tree64-leg-us r) 2) "/"
+           (format-fixed (resultrow-cpp-tree64-mask-us r) 2)
+           "  Tree128 leg: Alien=" (format-fixed (resultrow-alien-tree128-leg-us r) 2)
+           " C++=" (format-fixed (resultrow-cpp-tree128-leg-us r) 2) "\n")))
+
+  ;; ---- Strict /proc/self/limits and /proc/self/fdinfo/<fd> RLIMIT_FSIZE Guards ----
+
+  (def- skip-hws ((s str) (i i64) (n i64)) -> i64
+    (if (and (fx< i n) (horiz-ws-p (byte s i))) (skip-hws s (fx+ i 1) n) i))
+
+  (def- find-hws-end ((s str) (i i64) (n i64)) -> i64
+    (if (and (fx< i n) (not (horiz-ws-p (byte s i)))) (find-hws-end s (fx+ i 1) n) i))
+
+  (def- skip-any-ws ((s str) (i i64) (n i64)) -> i64
+    (if (and (fx< i n)
+             (let ((b (byte s i))) (or (fx= b 32) (and (fx>= b 9) (fx<= b 13)))))
+      (skip-any-ws s (fx+ i 1) n)
+      i))
+
+  ;; Parse one soft or hard RLIMIT_FSIZE token: "unlimited" -> Ok(nil), pure decimal <= max-lim -> Ok(int).
+  (def- parse-limit-field ((tok str) (kind str) (max-lim int) (bound-msg str)) -> (res/Result (? int) str)
+    (cond
+      ((equal tok "") (res/Err (cat "missing RLIMIT_FSIZE " kind " limit")))
+      ((equal tok "unlimited") (res/Ok nil))
+      (t
+       (let ((lim (parse-uint-exact tok)))
+         (cond
+           ((null lim) (res/Err (cat "malformed RLIMIT_FSIZE " kind " limit: " tok)))
+           ((> lim max-lim) (res/Err (cat "RLIMIT_FSIZE " kind " limit exceeds " bound-msg)))
+           (t (res/Ok lim)))))))
+
+  ;; Strictly validate full column-0 "Max file size" row (LF already verified; rejects \r / trailing garbage):
+  ;;   "Max file size" <hws+> <soft> <hws+> <hard> <hws+> "bytes" <hws*>
+  ;; Soft <= INT64_MAX (9223372036854775807), hard <= UINT64_MAX-1 (18446744073709551614), soft <= hard.
+  (def- parse-limits-fsize-row ((line str) (llen i64)) -> (res/Result (? int) str)
+    (cond
+      ((fx>= (bytes-find-byte line 0 13) 0)
+       (res/Err "CR byte in Max file size row of /proc/self/limits"))
+      ((or (fx<= llen 13) (not (horiz-ws-p (byte line 13))))
+       (res/Err "malformed Max file size separator in /proc/self/limits"))
+      (t
+       (let* ((s0 (skip-hws line 13 llen))
+              (s1 (find-hws-end line s0 llen)))
+         (match (parse-limit-field (sub line s0 s1) "soft" 9223372036854775807 "INT64_MAX")
+           ((res/Err e) (res/Err e))
+           ((res/Ok soft-val)
+            (if (or (fx>= s1 llen) (not (horiz-ws-p (byte line s1))))
+              (res/Err "missing hard limit on Max file size line")
+              (let* ((h0 (skip-hws line s1 llen))
+                     (h1 (find-hws-end line h0 llen)))
+                (match (parse-limit-field (sub line h0 h1) "hard" 18446744073709551614 "UINT64_MAX-1")
+                  ((res/Err e) (res/Err e))
+                  ((res/Ok hard-val)
+                   (cond
+                     ((and (null soft-val) (not (null hard-val)))
+                      (res/Err "RLIMIT_FSIZE soft limit unlimited exceeds finite hard limit"))
+                     ((and (not (null soft-val)) (not (null hard-val)) (> soft-val hard-val))
+                      (res/Err "RLIMIT_FSIZE soft limit exceeds hard limit"))
+                     ((or (fx>= h1 llen) (not (horiz-ws-p (byte line h1))))
+                      (res/Err "missing units on Max file size line"))
+                     (t
+                      (let* ((u0 (skip-hws line h1 llen))
+                             (u1 (find-hws-end line u0 llen))
+                             (units (sub line u0 u1))
+                             (t0 (skip-hws line u1 llen)))
+                        (cond
+                          ((not (equal units "bytes"))
+                           (res/Err (cat "invalid RLIMIT_FSIZE units (expected bytes): " units)))
+                          ((not (fx= t0 llen))
+                           (res/Err "trailing garbage on Max file size line"))
+                          (t (res/Ok soft-val))))))))))))))))
+
+  ;; Scan /proc/self/limits requiring complete LF-terminated lines and rejecting duplicates & indented rows.
+  (def- scan-limits-fsize ((txt str) (i i64) (n i64) (found bool) (val (? int))) -> (res/Result (? int) str)
+    (if (fx>= i n)
+      (if found
+        (res/Ok val)
+        (res/Err "Max file size line missing from /proc/self/limits"))
+      (let ((nl (bytes-find-byte txt i 10)))
+        (if (fx< nl 0)
+          (res/Err "unterminated line in /proc/self/limits")
+          (let* ((line (sub txt i nl))
+                 (llen (len line))
+                 (first-nb (skip-any-ws line 0 llen)))
+            (cond
+              ((fx>= (bytes-find-byte line 0 13) 0)
+               (res/Err "CR byte in /proc/self/limits"))
+              ((and (fx> first-nb 0) (fx>= (fx- llen first-nb) 13) (string-eq-at line first-nb "Max file size"))
+               (res/Err "indented Max file size line in /proc/self/limits"))
+              ((and (fx>= llen 13) (string-eq-at line 0 "Max file size"))
+               (if found
+                 (res/Err "duplicate Max file size line in /proc/self/limits")
+                 (match (parse-limits-fsize-row line llen)
+                   ((res/Err e) (res/Err e))
+                   ((res/Ok soft-val) (scan-limits-fsize txt (fx+ nl 1) n t soft-val)))))
+              (t (scan-limits-fsize txt (fx+ nl 1) n found val))))))))
+
+  (def parse-limits-fsize ((limits-text str)) -> (res/Result (? int) str)
+    (scan-limits-fsize limits-text 0 (len limits-text) nil nil))
+
+  ;; Parse strict non-empty unsigned 32-bit octal integer ('0'..'7', <= 037777777777 = 4294967295).
+  (def- parse-octal-go ((s str) (i i64) (n i64) (acc i64)) -> (? i64)
+    (if (fx>= i n)
+      acc
+      (let ((b (byte s i)))
+        (if (not (oct-digit-p b))
+          nil
+          (let ((next (fx+ (fxshl acc 3) (fx- b 48))))
+            (if (fx> next 4294967295)
+              nil
+              (parse-octal-go s (fx+ i 1) n next)))))))
+
+  (def- parse-octal-strict ((s str)) -> (? i64)
+    (if (fx= (len s) 0) nil (parse-octal-go s 0 (len s) 0)))
+
+  ;; Single-pass strict /proc/self/fdinfo/<fd> parser:
+  ;;   pos:\t<dec 0..INT64_MAX>\n
+  ;;   flags:\t<oct 0..037777777777>\n
+  ;; Rejects malformed-before-canonical, duplicates, indented pos:/flags:, CRLF, and unterminated lines.
+  (def- scan-fdinfo ((txt str) (i i64) (n i64) (pos (? int)) (flags (? i64))) -> (res/Result (pair int bool) str)
+    (if (fx>= i n)
+      (if (or (null pos) (null flags))
+        (res/Err "fdinfo missing pos: or flags: line")
+        (res/Ok (cons pos (not (fx= (fxand flags 1024) 0)))))
+      (let ((nl (bytes-find-byte txt i 10)))
+        (if (fx< nl 0)
+          (res/Err "unterminated line in /proc/self/fdinfo")
+          (let* ((line (sub txt i nl))
+                 (llen (len line))
+                 (first-nb (skip-any-ws line 0 llen)))
+            (cond
+              ((fx>= (bytes-find-byte line 0 13) 0)
+               (res/Err "CR byte in /proc/self/fdinfo"))
+              ((and (fx> first-nb 0)
+                    (or (and (fx>= (fx- llen first-nb) 4) (string-eq-at line first-nb "pos:"))
+                        (and (fx>= (fx- llen first-nb) 6) (string-eq-at line first-nb "flags:"))))
+               (res/Err "indented pos: or flags: line in /proc/self/fdinfo"))
+              ((and (fx>= llen 4) (string-eq-at line 0 "pos:"))
+               (cond
+                 ((not (null pos)) (res/Err "duplicate fdinfo pos: line"))
+                 ((not (and (fx>= llen 5) (fx= (byte line 4) 9)))
+                  (res/Err (cat "malformed fdinfo pos: line: " line)))
+                 (t
+                  (let ((v (parse-uint-exact (sub line 5 llen))))
+                    (if (or (null v) (> v 9223372036854775807))
+                      (res/Err (cat "malformed fdinfo pos: " line))
+                      (scan-fdinfo txt (fx+ nl 1) n v flags))))))
+              ((and (fx>= llen 6) (string-eq-at line 0 "flags:"))
+               (cond
+                 ((not (null flags)) (res/Err "duplicate fdinfo flags: line"))
+                 ((not (and (fx>= llen 7) (fx= (byte line 6) 9)))
+                  (res/Err (cat "malformed fdinfo flags: line: " line)))
+                 (t
+                  (let ((v (parse-octal-strict (sub line 7 llen))))
+                    (if (null v)
+                      (res/Err (cat "malformed fdinfo flags: " line))
+                      (scan-fdinfo txt (fx+ nl 1) n pos v))))))
+              (t (scan-fdinfo txt (fx+ nl 1) n pos flags))))))))
+
+  (def parse-fdinfo-pos-append ((fdinfo-text str)) -> (res/Result (pair int bool) str)
+    (scan-fdinfo fdinfo-text 0 (len fdinfo-text) nil nil))
+
+  ;; Decide whether writing nbytes to an open fd fits under soft-lim (nil = unlimited).
+  (def fd-write-fits-limit-p ((is-reg bool) (file-size int) (pos int) (is-append bool)
+                              (soft-lim (? int)) (nbytes i64)) -> bool
+    (cond
+      ((fx< nbytes 0) nil)
+      ((not is-reg) t)
+      ((null soft-lim) t)
+      ((or (< file-size 0) (< pos 0) (< soft-lim 0) (> soft-lim 9223372036854775807)) nil)
+      (t (<= (+ (if is-append file-size pos) nbytes) soft-lim))))
+
+  ;; ---- Pure /proc/self/status & /proc/loadavg Environment Banner Parsers ----
+
+  (def- expand-cpu-range ((lo i64) (hi i64) (acc (list i64))) -> (list i64)
+    (if (fx> lo hi) acc (expand-cpu-range (fx+ lo 1) hi (cons lo acc))))
+
+  (def- parse-cpulist-items ((items (list str)) (acc (list i64))) -> (list i64)
+    (if (null items)
+      (reverse acc)
+      (let* ((it (car items))
+             (dash (bytes-find-byte it 0 45)))
+        (if (fx< dash 0)
+          (let ((v (parse-i32-strict it)))
+            (parse-cpulist-items (cdr items) (if (and (not (null v)) (fx>= v 0)) (cons v acc) acc)))
+          (let ((lo (parse-i32-strict (sub it 0 dash)))
+                (hi (parse-i32-strict (sub it (fx+ dash 1) (len it)))))
+            (if (and (not (null lo)) (not (null hi)) (fx>= lo 0) (fx<= lo hi) (fx<= (fx- hi lo) 4096))
+              (parse-cpulist-items (cdr items) (expand-cpu-range lo hi acc))
+              (parse-cpulist-items (cdr items) acc)))))))
+
+  ;; Extract Cpus_allowed_list from /proc/self/status text (best-effort informational banner).
+  (def- scan-cpus-status ((txt str) (i i64) (n i64)) -> (list i64)
+    (if (fx>= i n)
+      nil
+      (let* ((nl0 (bytes-find-byte txt i 10))
+             (nl (if (fx< nl0 0) n nl0))
+             (line (sub txt i nl))
+             (llen (len line)))
+        (if (and (fx> llen 18) (string-eq-at line 0 "Cpus_allowed_list:"))
+          (let* ((s0 (skip-hws line 18 llen))
+                 (val (sub line s0 llen)))
+            (if (equal val "") nil (parse-cpulist-items (split-byte val 44) nil)))
+          (scan-cpus-status txt (fx+ nl 1) n)))))
+
+  (def parse-proc-cpus-allowed ((status-text str)) -> (list i64)
+    (scan-cpus-status status-text 0 (len status-text)))
+
+  ;; Extract first 3 floating-point load averages from /proc/loadavg text.
+  (def- parse-loadavg-toks ((s str) (i i64) (n i64) (rem i64) (acc (list f64))) -> (list f64)
+    (if (or (fx<= rem 0) (fx>= i n))
+      (reverse acc)
+      (let* ((a (skip-hws s i n))
+             (b (find-hws-end s a n)))
+        (if (fx<= b a)
+          (reverse acc)
+          (let* ((tok (sub s a b))
+                 (dec (j/decode tok)))
+            (if (eq (car dec) 'ok)
+              (let ((dv (jnode (cdr dec))))
+                (cond
+                  ((f64p dv)
+                   (let (((fv f64) dv))
+                     (if (f64-finite-p fv)
+                       (parse-loadavg-toks s b n (fx- rem 1) (cons fv acc))
+                       (reverse acc))))
+                  ((fixnump dv)
+                   (parse-loadavg-toks s b n (fx- rem 1) (cons (f64 dv) acc)))
+                  (t (reverse acc))))
+              (reverse acc)))))))
+
+  (def parse-proc-loadavg ((loadavg-text str)) -> (list f64)
+    (let* ((n (len loadavg-text))
+           (nl0 (bytes-find-byte loadavg-text 0 10))
+           (end (if (fx< nl0 0) n nl0)))
+      (parse-loadavg-toks loadavg-text 0 end 3 nil))))

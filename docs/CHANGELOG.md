@@ -6,6 +6,13 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
 
 ## Unreleased
 
+- The [AlienFSM](ml-fsm.md) head-to-head benchmark suite is now driven by pure Alien (`bench/ml/fsm/bench_all_core.aln`
+  with `--caps none`, `bench/ml/fsm/bench_all_ffi.aln` with `--caps ffi,io`, and `bench/ml/fsm/bench_all.aln`),
+  shrinking `bench/ml/fsm/bench_all.py` in place from 589 to 189 LOC as a thin stdin/stdout worker for optional
+  Python-only rival packages (`xgrammar`, `llguidance`, `outlines_core`) and the Python call-boundary arm. It runs
+  exact BPE vocab/trace/draft-tree generation, native C-ABI ABBA with `0x5A` struct poisoning and 64-bit checksum
+  equality checks (requiring even `--rounds`), exact binary64 rounding, `RLIMIT_FSIZE` guards, and atomic `0644`
+  publication, verified by `make test-ml-fsm`.
 - Improved parallel multi-core scaling and throughput across `lib/ann/` (`ann.aln`, `ann_hnsw.aln`, `ann_pq.aln`,
   `hnsw.aln`) with zero-box flat `f64-vec` `pmap-vec` handoff, up-front fast-fail query validation preserving exact
   first-error order, zero-alloc in-place beam rescore/sort, L2-cache-adaptive certified AVX2 slab flat search with

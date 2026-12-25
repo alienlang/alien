@@ -1,0 +1,1760 @@
+#!/usr/bin/env alien-run
+;;; tests/ml/fsm/bench_all_test.aln -- Exhaustive hermetic integration test suite for
+;;; bench/ml/fsm/bench_all{,_core,_ffi}.aln and shrunk bench/ml/fsm/bench_all.py.
+;;;
+;;; Exercises (with 0 skips across all 4 modes on Linux hosts with unshare/strace/prlimit/setpriv/cc/python3):
+;;;   0. Startup tool preflight (AGENTS.md:22), strict compilation (--strict-types -O2 --verify-ir;
+;;;      --caps none on core & pure checks; --caps ffi,io on FFI), isolated py_compile (0 __pycache__ in tree)
+;;;      + <=190 LOC check on bench_all.py, pure parity checks, and tightly timed 20k/40k selection
+;;;   1. Real C-ABI FFI + 5x ABBA (A,C,C,A) + 0x5A 96-byte struct poisoning + 64-bit checksum + non-mult64 V=513
+;;;      + relative --so + multi-chunk >32KiB stdin + -B check + real shrunk bench_all.py --worker with fake
+;;;      rivals (H1 lb liveness, M1 direct loops, M2 fail-closed ctypes/rivals & sys.executable forwarding, L6 V2/V3)
+;;;   2. Strict CLI validation before --help (exit 2) including odd --rounds & >262144 vocab, and --help (exit 0)
+;;;   3. Effective X_OK enforcement (mode 0600 refused even under unshare -r) + symlink/FIFO --so & --rival-worker
+;;;   4. Unsearchable locked cwd ancestors (000 / 600 / 444 with setpriv cap drop; zero sh/cwd calls)
+;;;   5. 0555 output dir preflight BEFORE running benchmarks (0 C-ABI calls) + atomic 0644 publication (umask 0,
+;;;      symlinks, strace pwrite64:retval=0, pread64:EIO, renameat2:EACCES, pre/post-commit fsync:EIO, 0 leaked tmps)
+;;;   6. Closed-stdio FD safety (0<&-, 2>&-, 0<&- 2>&- succeed; 1>&- and 0<&- 1>&- fail cleanly exit 1)
+;;;   7. Real broken-pipe (closed read-end pipe + FIFO), RLIMIT_FSIZE (prlimit 0, 100, exact Saved-trunc, u64-hard,
+;;;      >, >>, 1<>, 2>, /dev/full) + compiled-ELF unshare -r -m bind-mounted fake-/proc regressions
+;;;   8. All 17 C-ABI FFI fault injections (incl. 0x5A poison on fill/cache_misses/checksum & hi/pair2 checksum),
+;;;      direct --native-bench bounds (incl. odd rounds & >262144 vocab), --exec-server protocol/overflow/pdeath/cancel,
+;;;      default timeout (R08) & live --cleanup-self (R22/F22), timeout + pgrp grandchild teardown, on-demand supervisor
+;;;      whole-PGID SIGKILL (compile & link stages), exec-fail/SIGPIPE cleanup, nohup SIGHUP=SIG_IGN, & strace fork-race
+;;;
+;;; Usage:
+;;;   build/alien-run --lib-dir lib --lib-dir bench/ml/fsm --lib-dir tests/ml/fsm \
+;;;     tests/ml/fsm/bench_all_test.aln
+
+(import bench_all_core :as core)
+(import bench_all_core_checks :as checks)
+(import result :as res)
+(import sh :as sh)
+(import sjson :as j)
+
+(type StrList (list str))
+(type EnvList (list (pair str (? str))))
+(type ExecRes (tuple i64 str str))
+
+(struct ToolCaps
+  (has-timeout bool)
+  (has-cc bool)
+  (has-py bool)
+  (py-bin str)
+  (has-setpriv bool)
+  (has-strace bool)
+  (strace-ok bool)
+  (has-prlimit bool)
+  (has-unshare bool)
+  (unshare-ok bool))
+
+(struct Ctx
+  (repo str)
+  (tmp str)
+  (so-path str)
+  (helper-bin str)
+  (elf-bin str)
+  (tools ToolCaps)
+  (mock-worker str)
+  (fake-rivals-dir str)
+  (runner-cmd StrList))
+
+;; ---- Core Test Utilities ----
+
+(def- chk ((ok bool) (label str)) -> bool
+  (if ok t (error (cat "bench_all_test FAIL: " label))))
+
+(def- env-drop ((k str) (e EnvList) (acc EnvList)) -> EnvList
+  (cond
+    ((null e) (reverse acc))
+    ((equal (car (car e)) k) (env-drop k (cdr e) acc))
+    (t (env-drop k (cdr e) (cons (car e) acc)))))
+
+(def- env-set ((k str) (v (? str)) (e EnvList)) -> EnvList
+  (cons (cons k v) (env-drop k e nil)))
+
+(def- tool! ((argv StrList)) -> str !exec
+  (let ((r (sh/exec-cmd argv "")))
+    (if (fx= (at r 0) 0)
+      (at r 1)
+      (error (cat "tool failed: " (string-join argv " ") " (rc=" (str (at r 0)) ")\nstdout: "
+                  (at r 1) "\nstderr: " (at r 2))))))
+
+(def- has-tool-p ((name str)) -> bool !exec
+  (fx= (at (sh/exec-cmd (list "/bin/sh" "-c" "command -v \"$1\" >/dev/null 2>&1" "_" name) "") 0) 0))
+
+(def- run-cmd ((cwd str) (env EnvList) (argv StrList)) -> ExecRes !exec
+  (sh/exec-in-dir cwd env (append (list "timeout" "-k" "2" "60") argv) ""))
+
+(def- env-base ((c Ctx)) -> EnvList
+  (env-set "ALIEN_ROOT" (ctx-repo c)
+    (env-set "ALIEN_FSM_BENCH_HELPER_BIN" (ctx-helper-bin c)
+      (env-set "PYTHONDONTWRITEBYTECODE" "1"
+        (env-set "PYTHONPYCACHEPREFIX" (cat (ctx-tmp c) "/pycache")
+          (env-set "TMPDIR" (ctx-tmp c) nil))))))
+
+(def- drop-dac-prefix () -> StrList
+  (list "setpriv"
+        "--bounding-set" "-dac_override,-dac_read_search"
+        "--inh-caps" "-dac_override,-dac_read_search"
+        "--ambient-caps" "-dac_override,-dac_read_search"
+        "--"))
+
+(def- find-repo () -> str (!fs-ro !exec)
+  (let ((ev (sh/getenv "ALIEN_ROOT")))
+    (if (and (stringp ev) (fx> (len ev) 0)) ev (or (sh/cwd) "."))))
+
+(def- make-test-tmp () -> str (!fs !fs-ro !exec)
+  (let* ((td (sh/getenv "TMPDIR"))
+         (base (if (and (stringp td) (fx> (len td) 0) (fx= (byte td 0) 47)) td "/tmp"))
+         (bfd (fd-open base 512 0))
+         (leaf (cat "alien_fsm_bench_test_" (sh/rand-hex 10))))
+    (chk (fx>= bfd 0) (cat "open temp base " base))
+    (let ((rc (fd-mkdirat bfd leaf 448)))
+      (fd-close bfd)
+      (chk (fx= rc 0) "mkdirat test temp dir")
+      (core/join-path-clean base leaf))))
+
+(def- count-prefix ((names StrList) (pfx str) (acc i64)) -> i64
+  (if (null names)
+    acc
+    (let ((n (car names)))
+      (count-prefix (cdr names) pfx
+        (if (and (fx>= (len n) (len pfx)) (string-eq-at n 0 pfx)) (fx+ acc 1) acc)))))
+
+(def- no-leaked-prefix-p ((dir str) (pfx str)) -> bool !fs-ro
+  (fx= (count-prefix (sys-readdir dir) pfx 0) 0))
+
+(def- count-lines-go ((s str) (i i64) (n i64) (acc i64)) -> i64
+  (if (fx>= i n)
+    acc
+    (count-lines-go s (fx+ i 1) n (if (fx= (byte s i) 10) (fx+ acc 1) acc))))
+
+(def- count-substr-go ((s str) (sub-s str) (i i64) (acc i64)) -> i64
+  (let ((p (string-find s sub-s i)))
+    (if (fx< p 0) acc (count-substr-go s sub-s (fx+ p (len sub-s)) (fx+ acc 1)))))
+
+;; Preflight optional host tools ONCE at startup without hard-failing when missing (AGENTS.md:22).
+(def- preflight-tools ((repo str) (tmp str)) -> ToolCaps (!fs !exec)
+  (let* ((has-to (has-tool-p "timeout"))
+         (has-cc (has-tool-p "cc"))
+         (has-py (has-tool-p "python3"))
+         (py-bin (if has-py
+                   (let* ((p0 (tool! (list "/bin/sh" "-c" "command -v python3")))
+                          (pn (len p0)))
+                     (if (and (fx> pn 0) (fx= (byte p0 (fx- pn 1)) 10)) (sub p0 0 (fx- pn 1)) p0))
+                   ""))
+         (has-sp (has-tool-p "setpriv"))
+         (has-st (has-tool-p "strace"))
+         (st-ok (if (and has-to has-st)
+                  (fx= (at (run-cmd repo nil (list "strace" "-e" "inject=fsync:error=EIO:when=99" "true")) 0) 0)
+                  nil))
+         (has-pr (has-tool-p "prlimit"))
+         (has-un (has-tool-p "unshare"))
+         (un-ok (if (and has-to has-un)
+                  (let ((pref (cat tmp "/pref_unshare")))
+                    (tool! (list "mkdir" "-p" pref))
+                    (write-file (cat pref "/ok") "1\n")
+                    (fx= (at (run-cmd repo nil
+                                      (list "unshare" "-r" "-m" "/bin/sh" "-c"
+                                            "set -eu; mount --bind \"$1\" /proc; test -f /proc/ok" "_" pref))
+                             0)
+                         0))
+                  nil)))
+    (make-toolcaps has-to has-cc has-py py-bin has-sp has-st st-ok has-pr has-un un-ok)))
+
+;; ---- Tiny C Stub libcpp_ref_bench.so (Compiled in Test Private Temp Dir) ----
+
+(def- stub-c-head () -> str
+  (cat
+    "#include <stdint.h>\n"
+    "#include <stdio.h>\n"
+    "#include <stdlib.h>\n"
+    "#include <string.h>\n"
+    "#include <math.h>\n"
+    "#include <time.h>\n"
+    "struct NativeBenchResult {\n"
+    "  double fill_p50_us, fill_p95_us, fill_p99_us;\n"
+    "  double step_p50_us, step_p95_us, step_p99_us;\n"
+    "  double tree64_leg_us, tree64_mask_us, tree128_leg_us;\n"
+    "  int64_t cache_hits, cache_misses;\n"
+    "  uint64_t checksum;\n"
+    "};\n"
+    "static int is_fault(const char* name) {\n"
+    "  const char* f = getenv(\"ALIEN_FSM_STUB_FAULT\");\n"
+    "  return f && strcmp(f, name) == 0;\n"
+    "}\n"
+    "static void maybe_delay(void) {\n"
+    "  const char* d = getenv(\"ALIEN_FSM_STUB_DELAY_MS\");\n"
+    "  if (!d || !*d) return;\n"
+    "  long ms = strtol(d, NULL, 10);\n"
+    "  if (ms > 0) { struct timespec ts = { ms / 1000, (ms % 1000) * 1000000L }; nanosleep(&ts, NULL); }\n"
+    "}\n"
+    "static void log_ev(const char* msg) {\n"
+    "  const char* p = getenv(\"ALIEN_FSM_STUB_LOG\");\n"
+    "  if (!p || !*p) return;\n"
+    "  FILE* fp = fopen(p, \"a\");\n"
+    "  if (fp) { fprintf(fp, \"%s\\n\", msg); fclose(fp); }\n"
+    "}\n"
+    "static int check_poison96(const void* p) {\n"
+    "  const unsigned char* b = (const unsigned char*)p;\n"
+    "  for (int i = 0; i < 96; ++i) if (b[i] != 0x5A) return 0;\n"
+    "  return 1;\n"
+    "}\n"
+    "static int check_rounds(int32_t n_rounds) {\n"
+    "  if (n_rounds < 2 || (n_rounds & 1) != 0) return 0;\n"
+    "  const char* er = getenv(\"ALIEN_FSM_STUB_EXPECT_ROUNDS\");\n"
+    "  if (er && *er && n_rounds != (int32_t)strtol(er, NULL, 10)) return 0;\n"
+    "  return 1;\n"
+    "}\n"
+    "static int check_trees(const int32_t* p64, const int32_t* d64, const int32_t* p128, const int32_t* d128, int32_t t0) {\n"
+    "  if (p64[0] != -1 || p128[0] != -1 || d64[0] != t0 || d128[0] != t0) return 0;\n"
+    "  for (int i = 64; i < 128; ++i) if (p128[i] != (i - 1) / 4) return 0;\n"
+    "  return 1;\n"
+    "}\n"
+    "static int32_t g_vocab_size = 0;\n"
+    "int32_t alien_lib_init(void) {\n"
+    "  log_ev(\"init\");\n"
+    "  return is_fault(\"init_fail\") ? -1 : 0;\n"
+    "}\n"
+    "const char* alien_last_error(void) { return \"stub_ok\"; }\n"
+    "int64_t alien_fsm_vocab_size_bytes(int32_t v, int32_t tb_len) {\n"
+    "  if (is_fault(\"vocab_sz_bad\")) return -5;\n"
+    "  if (v < 329 || tb_len <= 0) return -1;\n"
+    "  return 4096;\n"
+    "}\n"
+    "int32_t alien_fsm_vocab_init(void* vm, int64_t vsz, int32_t v, const void* tb, int32_t tb_len,\n"
+    "                             const int32_t* offs, const int32_t* eos, int32_t neos, const uint8_t* spec) {\n"
+    "  log_ev(\"vocab_init\");\n"
+    "  maybe_delay();\n"
+    "  if (is_fault(\"vocab_init_fail\")) return -2;\n"
+    "  if (!vm || ((uintptr_t)vm % 64) != 0 || vsz < 4096 || !tb || !offs || !eos || neos != 1 || !spec) return -3;\n"
+    "  if (offs[0] != 0 || offs[v] != tb_len || eos[0] != v - 2 || spec[v - 1] != 1) return -4;\n"
+    "  g_vocab_size = v;\n"
+    "  ((int32_t*)vm)[0] = v;\n"
+    "  return 0;\n"
+    "}\n"
+    "int64_t alien_fsm_matcher_size_bytes(int32_t d) {\n"
+    "  if (is_fault(\"matcher_sz_bad\")) return 0;\n"
+    "  return d == 128 ? 2048 : -1;\n"
+    "}\n"))
+
+(def- stub-c-bench () -> str
+  (cat
+    "static int64_t stub_compile(const char* kind, const void* vm, const void* sp, int32_t slen, void* gm, int64_t gcap) {\n"
+    "  if (!vm || !sp || slen <= 0) return -1;\n"
+    "  if (!gm) {\n"
+    "    if (is_fault(\"compile_sz_bad\")) return -6;\n"
+    "    return 1024 + (int64_t)slen;\n"
+    "  }\n"
+    "  if (((uintptr_t)gm % 64) != 0 || gcap < 1024 + slen) return -7;\n"
+    "  maybe_delay();\n"
+    "  char buf[64]; snprintf(buf, sizeof(buf), \"compile:%s:%d\", kind, slen); log_ev(buf);\n"
+    "  if (is_fault(\"compile_used_mismatch\")) return gcap - 1;\n"
+    "  ((int32_t*)gm)[0] = slen;\n"
+    "  return gcap;\n"
+    "}\n"
+    "int64_t alien_fsm_compile_json_schema(void* vm, void* sp, int32_t l, int32_t fl, void* gm, int64_t gc) {\n"
+    "  (void)fl; return stub_compile(\"json\", vm, sp, l, gm, gc);\n"
+    "}\n"
+    "int64_t alien_fsm_compile_regex(void* vm, void* sp, int32_t l, int32_t fl, void* gm, int64_t gc) {\n"
+    "  (void)fl; return stub_compile(\"regex\", vm, sp, l, gm, gc);\n"
+    "}\n"
+    "int64_t alien_fsm_compile_ebnf(void* vm, void* sp, int32_t l, int32_t fl, void* gm, int64_t gc) {\n"
+    "  (void)fl; return stub_compile(\"ebnf\", vm, sp, l, gm, gc);\n"
+    "}\n"
+    "int32_t alien_fsm_matcher_init(void* mm, int64_t msz, void* vm, void* gm, int64_t gsz, int32_t d) {\n"
+    "  log_ev(\"matcher_init\");\n"
+    "  if (is_fault(\"matcher_init_fail\")) return -8;\n"
+    "  if (!mm || ((uintptr_t)mm % 64) != 0 || msz < 2048 || !vm || !gm || gsz <= 0 || d != 128) return -9;\n"
+    "  return 0;\n"
+    "}\n"
+    "int32_t alien_fsm_matcher_reset(void* mm) { return mm ? 0 : -1; }\n"
+    "int32_t alien_fsm_fill_bitmask(void* mm, void* out, int32_t w64) {\n"
+    "  if (!mm || !out || w64 <= 0) return -1;\n"
+    "  ((uint64_t*)out)[0] = 1ULL; return 0;\n"
+    "}\n"
+    "int32_t alien_fsm_accept_token(void* mm, int32_t tok) { return (mm && tok >= 0) ? 0 : -1; }\n"
+    "int32_t alien_fsm_rollback(void* mm, int32_t k) { return (mm && k >= 0) ? 0 : -1; }\n"
+    "static int g_a_cnt = 0, g_c_cnt = 0;\n"
+    "int32_t run_native_bench_alien(void* mm, int32_t w64, const int32_t* tr, int32_t tlen, int32_t n_rounds,\n"
+    "                               const int32_t* p64, const int32_t* d64, const int32_t* p128, const int32_t* d128,\n"
+    "                               struct NativeBenchResult* out) {\n"
+    "  log_ev(\"bench:A\");\n"
+    "  if (is_fault(\"alien_bench_fail\")) return -10;\n"
+    "  if (!mm || !tr || tlen <= 0 || !check_rounds(n_rounds) || !p64 || !d64 || !p128 || !d128 || !out) return -11;\n"
+    "  if (g_vocab_size > 0 && w64 != (g_vocab_size + 63) / 64) return -14;\n"
+    "  if (!check_trees(p64, d64, p128, d128, tr[0])) return -12;\n"
+    "  if (!check_poison96(out)) return -77;\n"
+    "  int pass = (g_a_cnt++ & 1);\n"
+    "  if (!is_fault(\"skip_poison_write\")) out->fill_p50_us = pass ? 0.14 : 0.10;\n"
+    "  out->fill_p95_us = pass ? 0.15 : 0.16;\n"
+    "  out->fill_p99_us = pass ? 0.17 : 0.19;\n"
+    "  out->step_p50_us = pass ? 0.22 : 0.18;\n"
+    "  out->step_p95_us = 0.25;\n"
+    "  out->step_p99_us = pass ? 0.30 : 0.28;\n"
+    "  out->tree64_leg_us = pass ? 1.10 : 0.90;\n"
+    "  out->tree64_mask_us = 4.20;\n"
+    "  out->tree128_leg_us = 1.50;\n"
+    "  out->cache_hits = 1000 + tlen;\n"
+    "  if (!is_fault(\"skip_cache_misses_write\")) out->cache_misses = 42;\n"
+    "  if (!is_fault(\"skip_checksum_write\")) out->checksum = 0xDEADBEEFCAFEBABEULL ^ (uint64_t)w64 ^ (uint64_t)tlen;\n"
+    "  if (is_fault(\"nan_metric\")) out->fill_p50_us = NAN;\n"
+    "  if (is_fault(\"neg_metric\")) out->step_p50_us = -0.5;\n"
+    "  return 0;\n"
+    "}\n"
+    "int32_t run_native_bench_cpp(void* vm, void* gm, int32_t w64, const int32_t* tr, int32_t tlen, int32_t n_rounds,\n"
+    "                             const int32_t* p64, const int32_t* d64, const int32_t* p128, const int32_t* d128,\n"
+    "                             struct NativeBenchResult* out) {\n"
+    "  log_ev(\"bench:C\");\n"
+    "  if (is_fault(\"cpp_bench_fail\")) return -20;\n"
+    "  if (!vm || !gm || !tr || tlen <= 0 || !check_rounds(n_rounds) || !p64 || !d64 || !p128 || !d128 || !out) return -21;\n"
+    "  if (g_vocab_size > 0 && w64 != (g_vocab_size + 63) / 64) return -24;\n"
+    "  if (!check_trees(p64, d64, p128, d128, tr[0])) return -22;\n"
+    "  if (!check_poison96(out)) return -77;\n"
+    "  int pass = (g_c_cnt++ & 1);\n"
+    "  out->fill_p50_us = 0.08;\n"
+    "  out->fill_p95_us = 0.11;\n"
+    "  out->fill_p99_us = 0.13;\n"
+    "  out->step_p50_us = 0.12;\n"
+    "  out->step_p95_us = 0.14;\n"
+    "  out->step_p99_us = 0.16;\n"
+    "  out->tree64_leg_us = 0.72;\n"
+    "  out->tree64_mask_us = 2.48;\n"
+    "  out->tree128_leg_us = 1.07;\n"
+    "  out->cache_hits = 1000 + tlen;\n"
+    "  out->cache_misses = 42;\n"
+    "  if (!is_fault(\"skip_checksum_write\")) {\n"
+    "    uint64_t cs = 0xDEADBEEFCAFEBABEULL ^ (uint64_t)w64 ^ (uint64_t)tlen;\n"
+    "    if (is_fault(\"checksum_mismatch\")) cs ^= 1ULL;\n"
+    "    if (is_fault(\"checksum_mismatch_hi\")) cs ^= (1ULL << 32);\n"
+    "    if (is_fault(\"checksum_mismatch_pair2\") && pass == 1) cs ^= 1ULL;\n"
+    "    out->checksum = cs;\n"
+    "  }\n"
+    "  return 0;\n"
+    "}\n"))
+
+(def- stub-c-src () -> str
+  (cat (stub-c-head) (stub-c-bench)))
+
+;; Hermetic mock rival worker checking multi-chunk stdin, -B flag, exact n_rounds, live --cleanup-self,
+;; Sol M1 fail-closed custom-worker responses, & deterministic outputs.
+(def- mock-worker-py-src () -> str
+  (cat
+    "import base64, json, os, struct, sys\n"
+    "req = json.load(sys.stdin)\n"
+    "tb = base64.b64decode(req['token_bytes_b64'])\n"
+    "ob = base64.b64decode(req['offsets_le32_b64'])\n"
+    "offs = struct.unpack(f'<{len(ob)//4}i', ob)\n"
+    "assert len(offs) == req['vocab_size'] + 1 and offs[-1] == len(tb)\n"
+    "er = os.environ.get('MOCK_EXPECT_ROUNDS')\n"
+    "if er: assert req['n_rounds'] == int(er), f'got {req[\"n_rounds\"]} != {er}'\n"
+    "if os.environ.get('MOCK_REQUIRE_DONT_WRITE_BYTECODE') == '1': assert sys.dont_write_bytecode\n"
+    "if os.environ.get('MOCK_ASSERT_NO_PRIVDIR') == '1':\n"
+    "    td = os.environ.get('TMPDIR', '/tmp')\n"
+    "    leaked = [x for x in os.listdir(td) if x.startswith('alien_fsm_bench_')]\n"
+    "    assert not leaked, f'privdir still present before runner exit (--cleanup-self broken): {leaked}'\n"
+    "ep = os.environ.get('MOCK_RECORD_PY')\n"
+    "if ep:\n"
+    "    with open(ep, 'w') as fp: fp.write(sys.executable)\n"
+    "wls = {}\n"
+    "xg_ov = os.environ.get('MOCK_XG_VAL')\n"
+    "llg_ov = os.environ.get('MOCK_LLG_VAL')\n"
+    "oc_ov = os.environ.get('MOCK_OC_VAL')\n"
+    "for w in req['workloads']:\n"
+    "    oc = [12.5, 0.41, 1.23] if w['name'] in ('S1_simple_json', 'S4_regex_uuid') and req['vocab_size'] <= 32000 else 'UNSUPPORTED'\n"
+    "    if os.environ.get('MOCK_OC_FORCE_UNSUP') == '1': oc = 'UNSUPPORTED'\n"
+    "    if oc_ov is not None: oc = oc_ov\n"
+    "    xg = 'ERR(injected_rival_err)' if os.environ.get('MOCK_EMIT_ERR') == '1' else [4.25, 1.132, 3.736, 1.913]\n"
+    "    if xg_ov is not None: xg = xg_ov\n"
+    "    llg = llg_ov if llg_ov is not None else [0.95, 1.432, 2.204, 1.702]\n"
+    "    pf50 = None if os.environ.get('MOCK_NULL_PY_FILL') == '1' else 0.191\n"
+    "    wls[w['name']] = {\n"
+    "        'alien_py_fill_p50_us': pf50, 'alien_py_fill_p99_us': 0.251, 'alien_py_step_p50_us': 0.312,\n"
+    "        'xgrammar': xg, 'llguidance': llg, 'outlines_core': oc,\n"
+    "    }\n"
+    "out = {'vocab_init_ms': {'xgrammar': 2.5, 'llguidance': 1.25, 'outlines_core': 0.75}, 'workloads': wls}\n"
+    "bk = os.environ.get('MOCK_BACKEND', 'ext')\n"
+    "if bk != 'OMIT': out['alien_py_backend'] = bk\n"
+    "sys.stdout.write(json.dumps(out) + '\\n')\n"
+    "ec = os.environ.get('MOCK_EXIT_CODE')\n"
+    "if ec: sys.exit(int(ec))\n"))
+
+;; Build tiny fake Python rival modules on PYTHONPATH to exercise 100% of bench_all.py deterministically
+;; (kills P01..P10 incl. P05 EOS rollback & rival step=fill, verifies H1 lb liveness, and L6 V2/V3 outlines_core init!).
+(def- write-fake-rivals! ((rdir str)) -> bool (!fs !exec)
+  (tool! (list "mkdir" "-p" (cat rdir "/llguidance")))
+  (write-file (cat rdir "/_alien_fsm_py.py")
+    (cat
+      "import os, time\n"
+      "cnt = 0\n"
+      "def init():\n"
+      "    p = os.environ.get('FAKE_EXT_MARKER')\n"
+      "    if p:\n"
+      "        with open(p, 'w') as fp: fp.write('used_ext\\n')\n"
+      "    return 0\n"
+      "def fill_bitmask(m, out, w64):\n"
+      "    global cnt\n"
+      "    cnt += 1\n"
+      "    if cnt % 25 == 0: time.sleep(0.00035)\n"
+      "    return 0\n"
+      "def accept_token(m, tok):\n"
+      "    time.sleep(0.00004)\n"
+      "    return 0\n"
+      "def rollback(m, k): return 0\n"))
+  (write-file (cat rdir "/xgrammar.py")
+    (cat
+      "import os, time\n"
+      "class VocabType:\n"
+      "    RAW = 0\n"
+      "class TokenizerInfo:\n"
+      "    def __init__(self, *a, **kw): pass\n"
+      "class Grammar:\n"
+      "    @staticmethod\n"
+      "    def from_regex(s):\n"
+      "        assert 'root ::=' not in s, 'EBNF passed to from_regex!'\n"
+      "        return ('regex', s)\n"
+      "    @staticmethod\n"
+      "    def from_ebnf(s):\n"
+      "        assert 'root ::=' in s\n"
+      "        return ('ebnf', s)\n"
+      "class GrammarCompiler:\n"
+      "    def __init__(self, ti, cache_enabled=False): pass\n"
+      "    def compile_json_schema(self, s): time.sleep(0.003); return ('json', s)\n"
+      "    def compile_grammar(self, g): time.sleep(0.003); return g\n"
+      "def allocate_token_bitmask(b, v): return bytearray((v + 7) // 8)\n"
+      "class GrammarMatcher:\n"
+      "    def __init__(self, cg): self.rb = 0\n"
+      "    def fill_next_token_bitmask(self, bm): pass\n"
+      "    def accept_token(self, tid): time.sleep(0.00008); return True\n"
+      "    def rollback(self, k):\n"
+      "        self.rb += 1\n"
+      "        p = os.environ.get('FAKE_XG_RB_LOG')\n"
+      "        if p:\n"
+      "            with open(p, 'a') as fp: fp.write('1\\n')\n"))
+  (write-file (cat rdir "/llguidance/__init__.py")
+    (cat
+      "import ctypes, gc, os, time\n"
+      "class TokenizerWrapper:\n"
+      "    def __init__(self, w): self.w = w\n"
+      "class LLTokenizer:\n"
+      "    def __init__(self, tw): self.tw = tw\n"
+      "def grammar_from(kind, spec): return (kind, spec)\n"
+      "class LLMatcher:\n"
+      "    def __init__(self, tok, g):\n"
+      "        self.eos = tok.tw.w.eos_token_id; self.kind = g[0]\n"
+      "        self.pos = 0; self.trace = []; self.done = False\n"
+      "    def unsafe_compute_mask_ptr(self, ptr, nbytes):\n"
+      "        if self.pos == 0:\n"
+      "            gc.collect()\n"
+      "            _noise = [(ctypes.c_uint32 * (nbytes // 4))() for _ in range(4)]\n"
+      "        buf = (ctypes.c_uint32 * (nbytes // 4)).from_address(ptr)\n"
+      "        buf[0] = 0xA5A5A5A5\n"
+      "        buf[-1] = 0x5A5A5A5A\n"
+      "    def consume_token(self, tid):\n"
+      "        if self.done: raise RuntimeError('consume after EOS without rollback (P05)!')\n"
+      "        if len(self.trace) <= self.pos: self.trace.append(tid)\n"
+      "        elif self.trace[self.pos] != tid: raise RuntimeError('rollback mismatch (P05)!')\n"
+      "        self.pos += 1\n"
+      "        if tid == self.eos: self.done = True\n"
+      "        time.sleep(0.00008)\n"
+      "        return True\n"
+      "    def rollback(self, k):\n"
+      "        assert self.pos >= k, f'rollback({k}) at pos={self.pos}'\n"
+      "        self.pos -= k; self.done = False\n"
+      "        p = os.environ.get('FAKE_LLG_RB_LOG')\n"
+      "        if p:\n"
+      "            with open(p, 'a') as fp: fp.write(self.kind + '\\n')\n"))
+  (write-file (cat rdir "/llguidance/gbnf_to_lark.py")
+    "def gbnf_to_lark(s): return s\n")
+  (write-file (cat rdir "/outlines_core.py")
+    (cat
+      "class json_schema:\n"
+      "    @staticmethod\n"
+      "    def build_regex_from_schema(s): return s\n"
+      "class Vocabulary:\n"
+      "    def __init__(self, eos, m): self.eos = eos\n"
+      "class Index:\n"
+      "    def __init__(self, re_s, v): self.re_s = re_s\n"
+      "class Guide:\n"
+      "    def __init__(self, idx): pass\n"
+      "    def reset(self): pass\n"
+      "    def get_tokens(self): return [0]\n"
+      "    def advance(self, tid, return_tokens=False): pass\n"))
+  t)
+
+;; ---- Group 1: Live C-ABI FFI + ABBA + 0x5A Poisoning + Rival Workers + H1/M1/M2/L6 ----
+
+(def- test-e2e-ffi-and-workers ((c Ctx)) -> str (!io !fs !fs-ro !exec !try)
+  (let* ((py-bin (toolcaps-py-bin (ctx-tools c)))
+         (out1 (cat (ctx-tmp c) "/res_skip.json"))
+         (out-rel (cat (ctx-tmp c) "/res_rel.json"))
+         (out2 (cat (ctx-tmp c) "/res_mock.json"))
+         (out2-bad (cat (ctx-tmp c) "/res_mock_bad.json"))
+         (log1 (cat (ctx-tmp c) "/stub_log1.txt"))
+         (e1 (env-set "ALIEN_FSM_STUB_LOG" log1
+               (env-set "ALIEN_FSM_STUB_EXPECT_ROUNDS" "4"
+                 (env-set "ALIEN_FSM_STUB_DELAY_MS" "5" (env-base c)))))
+         ;; 1a. ELF --skip-python-rivals with V=513 (non-multiple of 64 -> kills F08) & rounds=4 (kills F07) & 5ms delay (kills F09/F10)
+         (r1 (run-cmd (ctx-repo c) e1
+                      (list (ctx-elf-bin c) "--so" (ctx-so-path c) "--out" out1
+                            "--vocab-sizes" "513" "--rounds" "4" "--skip-python-rivals"))))
+    (chk (fx= (at r1 0) 0) (cat "1a ELF --skip-python-rivals V=513 ok, got rc=" (str (at r1 0)) " err=" (at r1 2)))
+    (chk (fx>= (string-find (at r1 1) "VOCAB V = 513" 0) 0) "1a printed vocab header")
+    (chk (fx>= (string-find (at r1 1) "AlienFSM=0.120/0.190" 0) 0) "1a ABBA mean p50=0.120 & max p99=0.190")
+    (chk (fx>= (string-find (at r1 1) (cat "Saved " out1) 0) 0) "1a printed Saved path")
+    ;; Verify vocab_init_ms is non-zero (> 0.00 -> kills F10)
+    (chk (fx< (string-find (at r1 1) "Vocab Init (ms): AlienFSM=0.00" 0) 0) "1a vocab_init_ms > 0.00 (kills F10)")
+    ;; Verify exact ABBA ordering (5x A,C,C,A)
+    (let ((ltxt (read-file log1)))
+      (chk (fx= (count-substr-go ltxt "bench:A\nbench:C\nbench:C\nbench:A\n" 0 0) 5)
+           (cat "1a exact 5x interleaved ABBA (A,C,C,A) order in C stub log, got:\n" ltxt))
+      (chk (fx= (count-substr-go ltxt "compile:json:" 0 0) 3) "1a 3 json compiles")
+      (chk (fx= (count-substr-go ltxt "compile:regex:" 0 0) 1) "1a 1 regex compile")
+      (chk (fx= (count-substr-go ltxt "compile:ebnf:" 0 0) 1) "1a 1 ebnf compile"))
+    ;; Verify results.json schema & ALL Alien + C++ fields + compile_ms scaling (kills F09!)
+    (let* ((jtxt (read-file out1))
+           (dec (j/decode jtxt)))
+      (chk (eq (car dec) 'ok) "1a output JSON valid")
+      (let* ((s1 (get (get (cdr dec) "513") "S1_simple_json"))
+             (cms (get s1 "alien_compile_ms")))
+        (chk (and (f64p cms) (f64> cms 3.0) (f64< cms 500.0))
+             (cat "1a alien_compile_ms in [3, 500] ms (kills F09 1000x unit bug), got " (str cms))))
+      (chk (fx>= (string-find jtxt "\"alien_native_fill_p50_us\":0.12,\"alien_native_fill_p99_us\":0.19,\"alien_native_step_p50_us\":0.2," 0) 0)
+           "1a exact Alien native fill/step")
+      (chk (fx>= (string-find jtxt "\"alien_tree64_leg_us\":1.0,\"alien_tree64_mask_us\":4.2,\"alien_tree128_leg_us\":1.5," 0) 0)
+           "1a exact Alien tree timings")
+      (chk (fx>= (string-find jtxt "\"cpp_native_fill_p50_us\":0.08,\"cpp_native_fill_p99_us\":0.13,\"cpp_native_step_p50_us\":0.12," 0) 0)
+           "1a exact C++ native fill/step")
+      (chk (fx>= (string-find jtxt "\"cpp_tree64_leg_us\":0.72,\"cpp_tree64_mask_us\":2.48,\"cpp_tree128_leg_us\":1.07," 0) 0)
+           "1a exact C++ tree timings")
+      (chk (fx>= (string-find jtxt "\"cache_hits\":1032,\"cache_misses\":42}" 0) 0) "1a exact cache hits/misses")
+      (chk (fx>= (string-find jtxt "\"alien_py_fill_p50_us\":null," 0) 0) "1a null py fill when skipped")
+      (chk (fx>= (string-find jtxt "\"xgrammar\":\"SKIPPED\"," 0) 0) "1a SKIPPED rivals"))
+    ;; 1a2. Bare relative --so libcpp_ref_bench.so (no '/') prefixed with ./ (kills R13)
+    (let ((rrel (run-cmd (ctx-tmp c) (env-base c)
+                         (list (ctx-elf-bin c) "--so" "libcpp_ref_bench.so" "--out" out-rel
+                               "--vocab-sizes" "512" "--rounds" "2" "--skip-python-rivals"))))
+      (chk (fx= (at rrel 0) 0) (cat "1a2 bare relative --so ok (kills R13), err=" (at rrel 2))))
+    ;; 1b. alien-run + mock rival worker: V=4000 (>32KiB multi-chunk stdin -> kills R25), rounds=4 (kills R14), no PYTHONDONTWRITEBYTECODE (-B -> kills R24)
+    (let* ((e2 (env-set "PYTHONDONTWRITEBYTECODE" nil
+                 (env-set "MOCK_EXPECT_ROUNDS" "4"
+                   (env-set "MOCK_REQUIRE_DONT_WRITE_BYTECODE" "1" (env-base c)))))
+           (r2 (run-cmd (ctx-repo c) e2
+                        (append (ctx-runner-cmd c)
+                                (list "--so" (ctx-so-path c) "--out" out2 "--vocab-sizes" "4000"
+                                      "--rounds" "4" "--python" py-bin "--rival-worker" (ctx-mock-worker c)))))
+           ;; Non-zero worker exit with valid stdout JSON MUST fail (kills R10)
+           (r2-rc (run-cmd (ctx-repo c) (env-set "MOCK_EXIT_CODE" "7" (env-base c))
+                           (list (ctx-elf-bin c) "--so" (ctx-so-path c) "--out" out2-bad "--vocab-sizes" "512"
+                                 "--rounds" "2" "--python" py-bin "--rival-worker" (ctx-mock-worker c))))
+           ;; Mock worker returning exit 0 with ERR(...) JSON MUST be rejected without --allow-missing-rivals!
+           (r2-err (run-cmd (ctx-repo c) (env-set "MOCK_EMIT_ERR" "1" (env-base c))
+                            (list (ctx-elf-bin c) "--so" (ctx-so-path c) "--out" out2-bad "--vocab-sizes" "512"
+                                  "--rounds" "2" "--python" py-bin "--rival-worker" (ctx-mock-worker c)))))
+      (chk (fx= (at r2 0) 0) (cat "1b alien-run mock worker V=4000 ok, rc=" (str (at r2 0)) " err=" (at r2 2)))
+      (chk (fx>= (string-find (at r2 1) "xgrammar=2.50  llguidance=1.25  outlines_core=0.75" 0) 0) "1b vocab init line")
+      (let ((j2 (read-file out2)))
+        (chk (fx>= (string-find j2 "\"alien_py_fill_p50_us\":0.191,\"alien_py_step_p50_us\":0.312," 0) 0) "1b py timings")
+        (chk (fx>= (string-find j2 "\"xgrammar\":[4.25,1.132,3.736,1.913]," 0) 0) "1b xgrammar tuple")
+        (chk (fx>= (string-find j2 "\"outlines_core\":[12.5,0.41,1.23]," 0) 0) "1b outlines_core S1/S4")
+        (chk (fx>= (string-find j2 "\"outlines_core\":\"UNSUPPORTED\"," 0) 0) "1b outlines_core S2/S3/S5"))
+      (chk (and (fx= (at r2-rc 0) 1) (equal (fd-fstatat -100 out2-bad 1) -2)) "1b worker rc=7 fails closed (kills R10)")
+      (chk (and (fx= (at r2-err 0) 1) (equal (fd-fstatat -100 out2-bad 1) -2)) "1b ERR(...) row fails closed without --allow-missing-rivals"))
+    (at r1 1)))
+
+;; Sol M1: verify Alien runner itself enforces fail-closed backend & rival checks on custom --rival-worker!
+(def- test-custom-rival-worker-fail-closed ((c Ctx)) -> bool (!io !fs !fs-ro !exec)
+  (let* ((py-bin (toolcaps-py-bin (ctx-tools c)))
+         (out-no (cat (ctx-tmp c) "/res_m1_denied.json"))
+         (out-ct (cat (ctx-tmp c) "/res_m1_ctypes_ok.json"))
+         (out-mr (cat (ctx-tmp c) "/res_m1_missing_ok.json"))
+         (base-args (list (ctx-elf-bin c) "--so" (ctx-so-path c) "--out" out-no "--vocab-sizes" "512"
+                          "--rounds" "2" "--python" py-bin "--rival-worker" (ctx-mock-worker c)))
+         ;; Case 1: custom worker returns ctypes WITHOUT --allow-ctypes-fallback -> exit 1, 0 publication
+         (r-ct-no (run-cmd (ctx-repo c) (env-set "MOCK_BACKEND" "ctypes" (env-base c)) base-args))
+         ;; Case 1b: custom worker returns ctypes WITH --allow-ctypes-fallback -> exit 0, labeled AlienFSM(py-ctypes)=
+         (r-ct-ok (run-cmd (ctx-repo c) (env-set "MOCK_BACKEND" "ctypes" (env-base c))
+                           (list (ctx-elf-bin c) "--so" (ctx-so-path c) "--out" out-ct "--vocab-sizes" "512"
+                                 "--rounds" "2" "--python" py-bin "--rival-worker" (ctx-mock-worker c)
+                                 "--allow-ctypes-fallback")))
+         ;; Case 2: custom worker omits alien_py_backend -> exit 1, 0 publication
+         (r-omit (run-cmd (ctx-repo c) (env-set "MOCK_BACKEND" "OMIT" (env-base c)) base-args))
+         ;; Case 3a/3b: custom worker returns xgrammar="unavailable" (rejected without AND with --allow-missing-rivals!)
+         (r-unav (run-cmd (ctx-repo c) (env-set "MOCK_XG_VAL" "unavailable" (env-base c)) base-args))
+         (r-unav-m (run-cmd (ctx-repo c) (env-set "MOCK_XG_VAL" "unavailable" (env-base c))
+                            (append base-args (list "--allow-missing-rivals"))))
+         ;; Case 4: custom worker returns llguidance="UNSUPPORTED" -> exit 1, 0 publication
+         (r-llg-u (run-cmd (ctx-repo c) (env-set "MOCK_LLG_VAL" "UNSUPPORTED" (env-base c)) base-args))
+         ;; Case 5: custom worker returns outlines_core="UNSUPPORTED" on S1 at V=512 (supported!) -> exit 1, 0 publication
+         (r-oc-u (run-cmd (ctx-repo c) (env-set "MOCK_OC_FORCE_UNSUP" "1" (env-base c)) base-args))
+         ;; Case 6: custom worker returns null alien_py_fill_p50_us -> exit 1, 0 publication
+         (r-py-n (run-cmd (ctx-repo c) (env-set "MOCK_NULL_PY_FILL" "1" (env-base c)) base-args))
+         ;; Case 7: custom worker returns ERR(...) WITH --allow-missing-rivals -> exit 0
+         (r-err-ok (run-cmd (ctx-repo c) (env-set "MOCK_EMIT_ERR" "1" (env-base c))
+                            (list (ctx-elf-bin c) "--so" (ctx-so-path c) "--out" out-mr "--vocab-sizes" "512"
+                                  "--rounds" "2" "--python" py-bin "--rival-worker" (ctx-mock-worker c)
+                                  "--allow-missing-rivals"))))
+    (chk (and (fx= (at r-ct-no 0) 1) (equal (fd-fstatat -100 out-no 1) -2))
+         (cat "1f Sol M1: custom worker ctypes rejected without --allow-ctypes-fallback, got rc=" (str (at r-ct-no 0))))
+    (chk (and (fx= (at r-ct-ok 0) 0) (fx>= (string-find (at r-ct-ok 1) "AlienFSM(py-ctypes)=" 0) 0)
+              (eq (car (j/decode (read-file out-ct))) 'ok))
+         (cat "1f Sol M1: custom worker ctypes allowed with --allow-ctypes-fallback, err=" (at r-ct-ok 2)))
+    (chk (and (fx= (at r-omit 0) 1) (equal (fd-fstatat -100 out-no 1) -2))
+         "1f Sol M1: omitted alien_py_backend rejected before publication")
+    (chk (and (fx= (at r-unav 0) 1) (fx= (at r-unav-m 0) 1) (equal (fd-fstatat -100 out-no 1) -2))
+         "1f Sol M1: xgrammar='unavailable' rejected before publication (with & without --allow-missing-rivals)")
+    (chk (and (fx= (at r-llg-u 0) 1) (equal (fd-fstatat -100 out-no 1) -2))
+         "1f Sol M1: llguidance='UNSUPPORTED' rejected before publication")
+    (chk (and (fx= (at r-oc-u 0) 1) (equal (fd-fstatat -100 out-no 1) -2))
+         "1f Sol M1: outlines_core='UNSUPPORTED' on S1 V=512 rejected before publication")
+    (chk (and (fx= (at r-py-n 0) 1) (equal (fd-fstatat -100 out-no 1) -2))
+         "1f Sol M1: null alien_py_fill_p50_us rejected before publication")
+    (chk (and (fx= (at r-err-ok 0) 0) (eq (car (j/decode (read-file out-mr))) 'ok))
+         (cat "1f Sol M1: canonical ERR(...) accepted with --allow-missing-rivals, err=" (at r-err-ok 2)))
+    t))
+
+(def- test-real-worker-and-r2-fixes ((c Ctx)) -> bool (!io !fs !fs-ro !exec !try)
+  (let* ((py-bin (toolcaps-py-bin (ctx-tools c)))
+         (out-ok (cat (ctx-tmp c) "/res_real_fake_rivals.json"))
+         (out-v2 (cat (ctx-tmp c) "/res_real_v32001.json"))
+         (out-fc (cat (ctx-tmp c) "/res_fail_closed.json"))
+         (out-ct (cat (ctx-tmp c) "/res_ctypes_ok.json"))
+         (out-fwd (cat (ctx-tmp c) "/res_py_fwd.json"))
+         (ext-mk (cat (ctx-tmp c) "/ext_used.txt"))
+         (xg-rb (cat (ctx-tmp c) "/xg_rb.txt"))
+         (llg-rb (cat (ctx-tmp c) "/llg_rb.txt"))
+         (e-rivals (env-set "PYTHONPATH" (ctx-fake-rivals-dir c)
+                     (env-set "FAKE_EXT_MARKER" ext-mk
+                       (env-set "FAKE_XG_RB_LOG" xg-rb
+                         (env-set "FAKE_LLG_RB_LOG" llg-rb (env-base c))))))
+         ;; 1c. REAL shrunk bench_all.py --worker with fake rival modules (kills P01..P10 & rival step=fill!)
+         (r-ok (run-cmd (ctx-repo c) e-rivals
+                        (list (ctx-elf-bin c) "--so" (ctx-so-path c) "--out" out-ok
+                              "--vocab-sizes" "512" "--rounds" "4" "--python" py-bin))))
+    (chk (fx= (at r-ok 0) 0) (cat "1c real bench_all.py + fake rivals ok, rc=" (str (at r-ok 0)) " err=" (at r-ok 2)))
+    (chk (equal (read-file ext-mk) "used_ext\n") "1c used _alien_fsm_py ext (kills P09)")
+    ;; 5 workloads * min(4, 30) = 20 rollbacks in xgrammar (kills P08) AND llguidance incl. 4 S5 lark (kills P05!)
+    (chk (fx= (count-lines-go (read-file xg-rb) 0 (len (read-file xg-rb)) 0) 20) "1c exact r30=4 rollbacks x 5 wls (kills P08)")
+    (let ((ltxt (read-file llg-rb)))
+      (chk (and (fx= (count-lines-go ltxt 0 (len ltxt) 0) 20)
+                (fx= (count-substr-go ltxt "lark\n" 0 0) 4))
+           (cat "1c exact 20 llguidance rollbacks incl. 4 S5 lark (kills P05), got:\n" ltxt)))
+    (let* ((d3 (j/decode (read-file out-ok)))
+           (s1 (get (get (cdr d3) "512") "S1_simple_json"))
+           (s2 (get (get (cdr d3) "512") "S2_tool_call_40"))
+           (pf50 (get s1 "alien_py_fill_p50_us"))
+           (ps50 (get s1 "alien_py_step_p50_us"))
+           (xg (get s1 "xgrammar"))
+           (llg (get s1 "llguidance"))
+           (oc1 (get s1 "outlines_core"))
+           (oc2 (get s2 "outlines_core")))
+      (chk (and (f64p pf50) (f64p ps50) (f64> ps50 (f64+ pf50 20.0)) (f64< pf50 5000.0))
+           (cat "1c step > fill & us units (kills P01/P03): fill=" (str pf50) " step=" (str ps50)))
+      ;; Also check p99 > p95 via console Python Fill p50/p99 line (kills P02)
+      (chk (fx>= (string-find (at r-ok 1) "AlienFSM(py)=" 0) 0) "1c ext labeled AlienFSM(py)=")
+      (chk (and (vecp xg) (fx= (len xg) 4) (f64> (at xg 0) 1.5) (f64< (at xg 1) 25.0)
+                (f64> (at xg 3) (f64+ (at xg 1) 40.0)))
+           (cat "1c xgrammar [tc, p50, p99, step] order & step>fill (kills P07/P10/rival step=fill), got " (str xg)))
+      (chk (and (vecp llg) (fx= (len llg) 4) (f64> (at llg 3) (f64+ (at llg 1) 40.0)))
+           (cat "1c llguidance live H1 buffer, EOS rollback & step>fill (kills P05/rival step=fill), got " (str llg)))
+      (chk (and (vecp oc1) (fx= (len oc1) 3) (equal oc2 "UNSUPPORTED"))
+           "1c outlines_core ran S1 at V=512 <= 32000 & UNSUPPORTED on S2 (kills P06)"))
+    ;; Verify P02 (pct(fills, 0.99) vs pct(fills, 0.95)) directly on bench_all.py's bench_py_alien
+    (let ((rp2 (run-cmd (ctx-repo c) e-rivals
+                        (list py-bin "-B" "-c"
+                              (cat "import importlib.util, sys\n"
+                                   "spec = importlib.util.spec_from_file_location('ba', sys.argv[1])\n"
+                                   "ba = importlib.util.module_from_spec(spec); spec.loader.exec_module(ba)\n"
+                                   "xs = [float(i) for i in range(100)]\n"
+                                   "assert ba.pct(xs, 0.99) == 98.0 and ba.pct(xs, 0.95) == 94.0\n"
+                                   "# Deterministic H1 UAF unit check: track c_uint32 buffer lifetime via weakref.finalize!\n"
+                                   "import ctypes, gc, struct, weakref\n"
+                                   "import llguidance as llg\n"
+                                   "freed, allocated, checked = set(), set(), []\n"
+                                   "real_u32 = ctypes.c_uint32\n"
+                                   "class _U32Proxy:\n"
+                                   "    def __rmul__(self, n): return self.__mul__(n)\n"
+                                   "    def __mul__(self, n):\n"
+                                   "        arr_t = real_u32 * n\n"
+                                   "        def mk():\n"
+                                   "            obj = arr_t()\n"
+                                   "            addr = ctypes.addressof(obj)\n"
+                                   "            allocated.add(addr)\n"
+                                   "            weakref.finalize(obj, freed.add, addr)\n"
+                                   "            return obj\n"
+                                   "        return mk\n"
+                                   "class _CtypesProxy:\n"
+                                   "    def __init__(self, mod): self._m = mod; self.c_uint32 = _U32Proxy()\n"
+                                   "    def __getattr__(self, k): return getattr(self._m, k)\n"
+                                   "orig_ct = ba.ctypes\n"
+                                   "orig_u = llg.LLMatcher.unsafe_compute_mask_ptr\n"
+                                   "def check_u(self, ptr, nb):\n"
+                                   "    gc.collect()\n"
+                                   "    assert ptr in allocated and ptr not in freed, f'H1 UAF: lb at {hex(ptr)} was already freed!'\n"
+                                   "    checked.append(ptr)\n"
+                                   "    orig_u(self, ptr, nb)\n"
+                                   "ba.ctypes = _CtypesProxy(orig_ct)\n"
+                                   "llg.LLMatcher.unsafe_compute_mask_ptr = check_u\n"
+                                   "try:\n"
+                                   "    init_ms, per_wl = ba.bench_rivals([bytes([b]) for b in range(256)] + [b'x']*73, 327, 328, 329, [{'name':'S1_simple_json','kind':'json','spec':'{}','trace':[0,1,327]}], 2, False)\n"
+                                   "    assert isinstance(per_wl['S1_simple_json']['llguidance'], list) and len(checked) >= 4\n"
+                                   "finally:\n"
+                                   "    ba.ctypes = orig_ct\n"
+                                   "    llg.LLMatcher.unsafe_compute_mask_ptr = orig_u\n"
+                                   "gc.collect()\n"
+                                   "assert all(p in freed for p in checked), 'lb leaked after bench_rivals returned!'\n"
+                                   "# Also assert p99 > p95 on real bench_py_alien (every 25th call sleeps 350us -> p99>=300us, p95<50us)\n"
+                                   "tb = bytes(range(256)) + b'x'*73; offs = struct.pack('<330i', *range(330))\n"
+                                   "res, bk = ba.bench_py_alien(sys.argv[2], tb, offs, 329, 327, 328, [{'name':'S1','kind':'json','spec':'{}','trace':[0,1,2,3,4,5,6,7,8,9]}], 10, False)\n"
+                                   "p50, p99, sp50 = res['S1']\n"
+                                   "assert bk == 'ext' and p99 > p50 + 150.0, f'p99={p99} p50={p50}'\n")
+                              (core/join-path-clean (ctx-repo c) "bench/ml/fsm/bench_all.py")
+                              (ctx-so-path c)))))
+      (chk (fx= (at rp2 0) 0) (cat "1c direct H1/P02 unit check on bench_all.py failed: " (at rp2 2))))
+    ;; 1c2. L6: V=32001 (> 32000) outlines_core vocab init prints finite number (NOT SKIPPED) while workloads are UNSUPPORTED
+    (let ((rv2 (run-cmd (ctx-repo c) e-rivals
+                        (list (ctx-elf-bin c) "--so" (ctx-so-path c) "--out" out-v2
+                              "--vocab-sizes" "32001" "--rounds" "2" "--python" py-bin))))
+      (chk (fx= (at rv2 0) 0) (cat "1c2 V=32001 ok, err=" (at rv2 2)))
+      (chk (fx< (string-find (at rv2 1) "outlines_core=SKIPPED" 0) 0)
+           (cat "1c2 L6: V=32001 outlines_core vocab init does NOT print SKIPPED:\n" (at rv2 1)))
+      (chk (fx>= (string-find (read-file out-v2) "\"outlines_core\":\"UNSUPPORTED\"" 0) 0)
+           "1c2 V=32001 outlines_core workloads UNSUPPORTED"))
+    ;; 1d. M2 fail-closed checks on real bench_all.py (clean PYTHONPATH, NO _alien_fsm_py, NO rivals)
+    (let ((r-noext (run-cmd (ctx-repo c) (env-set "PYTHONPATH" nil (env-base c))
+                            (list (ctx-elf-bin c) "--so" (ctx-so-path c) "--out" out-fc
+                                  "--vocab-sizes" "512" "--rounds" "2" "--python" py-bin)))
+          (r-noriv (run-cmd (ctx-repo c) (env-set "PYTHONPATH" nil (env-base c))
+                            (list (ctx-elf-bin c) "--so" (ctx-so-path c) "--out" out-fc
+                                  "--vocab-sizes" "512" "--rounds" "2" "--python" py-bin
+                                  "--allow-ctypes-fallback")))
+          (r-both (run-cmd (ctx-repo c) (env-set "PYTHONPATH" nil (env-base c))
+                           (list (ctx-elf-bin c) "--so" (ctx-so-path c) "--out" out-ct
+                                 "--vocab-sizes" "512" "--rounds" "2" "--python" py-bin
+                                 "--allow-ctypes-fallback" "--allow-missing-rivals"))))
+      (chk (and (fx= (at r-noext 0) 1) (fx>= (string-find (at r-noext 2) "_alien_fsm_py" 0) 0)
+                (equal (fd-fstatat -100 out-fc 1) -2))
+           "1d M2: missing _alien_fsm_py fails closed without --allow-ctypes-fallback")
+      (chk (and (fx= (at r-noriv 0) 1) (equal (fd-fstatat -100 out-fc 1) -2))
+           "1d M2: missing rivals fail closed without --allow-missing-rivals")
+      (chk (and (fx= (at r-both 0) 0) (fx>= (string-find (at r-both 1) "AlienFSM(py-ctypes)=" 0) 0)
+                (eq (car (j/decode (read-file out-ct))) 'ok))
+           (cat "1d M2: --allow-ctypes-fallback + --allow-missing-rivals labels AlienFSM(py-ctypes)=, err=" (at r-both 2))))
+    ;; 1e. M2: python3 bench_all.py forwards --python=<sys.executable> (decoy python3 on PATH MUST NOT be used!)
+    (let* ((decoy-d (cat (ctx-tmp c) "/decoy_py_bin"))
+           (rec-f (cat (ctx-tmp c) "/recorded_py.txt"))
+           (old-path (or (sh/getenv "PATH") "/usr/bin:/bin"))
+           (e-fwd (env-set "PATH" (cat decoy-d ":" old-path)
+                    (env-set "MOCK_RECORD_PY" rec-f (env-base c)))))
+      (tool! (list "mkdir" "-p" decoy-d))
+      (write-file (cat decoy-d "/python3") "#!/bin/sh\necho WRONG_PATH_PYTHON >&2\nexit 99\n")
+      (tool! (list "chmod" "755" (cat decoy-d "/python3")))
+      (let ((rfwd (run-cmd (ctx-repo c) e-fwd
+                           (list py-bin "-B" (core/join-path-clean (ctx-repo c) "bench/ml/fsm/bench_all.py")
+                                 "--so" (ctx-so-path c) "--out" out-fwd "--vocab-sizes" "512" "--rounds" "2"
+                                 "--rival-worker" (ctx-mock-worker c)))))
+        (chk (fx= (at rfwd 0) 0) (cat "1e M2: bench_all.py forwarded sys.executable (bypassed decoy PATH), err=" (at rfwd 2)))
+        (chk (fx> (len (read-file rec-f)) 0) "1e recorded forwarded python executable")))
+    (test-custom-rival-worker-fail-closed c)
+    (chk (no-leaked-prefix-p (ctx-tmp c) "alien_fsm_bench_") "1 no leaked privdirs")
+    (print "[PASS] Group 1: live C-ABI FFI (V=513/4000/32001), 5x ABBA, 0x5A poison, Sol M1 fail-closed & P01..P10 kills")
+    t))
+
+;; ---- Group 2: Strict CLI (Invalid Validated BEFORE --help -> Exit 2) ----
+
+(def- check-cli-case ((c Ctx) (cmd StrList) (args StrList) (want-rc i64) (label str)) -> bool !exec
+  (let ((r (run-cmd (ctx-repo c) (env-base c) (append cmd args))))
+    (chk (fx= (at r 0) want-rc)
+         (cat "CLI " label ": expected rc=" (str want-rc) ", got " (str (at r 0)) " err=" (at r 2)))
+    t))
+
+(def- test-cli ((c Ctx)) -> bool (!io !fs-ro !exec)
+  (let ((elf (list (ctx-elf-bin c)))
+        (arun (ctx-runner-cmd c)))
+    (check-cli-case c elf (list "--help") 0 "ELF --help")
+    (check-cli-case c arun (list "--help") 0 "alien-run --help")
+    (check-cli-case c elf (list "--bogus" "--help") 2 "ELF --bogus before --help")
+    (check-cli-case c arun (list "--bogus" "--help") 2 "alien-run --bogus before --help")
+    (check-cli-case c elf (list "--rounds" "0" "--help") 2 "ELF --rounds 0 before --help")
+    (check-cli-case c elf (list "--rounds" "1" "--help") 2 "ELF odd --rounds 1 before --help")
+    (check-cli-case c elf (list "--rounds" "3") 2 "ELF odd --rounds 3")
+    (check-cli-case c elf (list "--vocab-sizes" "100" "--help") 2 "ELF --vocab-sizes 100 before --help")
+    (check-cli-case c elf (list "--vocab-sizes" "262145" "--help") 2 "ELF >262144 --vocab-sizes before --help")
+    ;; Opus L1: 512,262145 must fail fast with exit 2 BEFORE running V=512 (0 C-ABI calls!)
+    (let* ((vlog (cat (ctx-tmp c) "/cli_maxv_zero.log"))
+           (rv (run-cmd (ctx-repo c) (env-set "ALIEN_FSM_STUB_LOG" vlog (env-base c))
+                        (list (ctx-elf-bin c) "--so" (ctx-so-path c) "--out" (cat (ctx-tmp c) "/cli_maxv.json")
+                              "--vocab-sizes" "512,262145" "--rounds" "2" "--skip-python-rivals"))))
+      (chk (and (fx= (at rv 0) 2) (equal (fd-fstatat -100 vlog 1) -2))
+           (cat "Opus L1: --vocab-sizes 512,262145 failed fast exit 2 with 0 .so calls, got rc=" (str (at rv 0)))))
+    (check-cli-case c elf (list "--out" "bad/" "--help") 2 "ELF --out bad/ before --help")
+    (check-cli-case c elf (list "--out" "a\nb.json" "--help") 2 "ELF --out LF before --help")
+    (check-cli-case c elf (list "--out" "a/.." "--help") 2 "ELF --out .. before --help")
+    (check-cli-case c elf (list "--help" "--help") 2 "ELF dup --help")
+    (check-cli-case c elf (list "--skip-python-rivals=1") 2 "ELF --skip-python-rivals=1")
+    (check-cli-case c elf (list "--allow-ctypes-fallback=1") 2 "ELF --allow-ctypes-fallback=1")
+    (check-cli-case c elf (list "--allow-missing-rivals=1") 2 "ELF --allow-missing-rivals=1")
+    (print "[PASS] Group 2: strict CLI validation before --help (exit 2, incl. odd --rounds & >262144 MAX_VOCAB)")
+    t))
+
+;; ---- Group 3: Effective X_OK & Symlink/FIFO Input Refusals ----
+
+(def- test-xok-and-inputs ((c Ctx)) -> bool (!io !fs !fs-ro !exec)
+  (let* ((d (cat (ctx-tmp c) "/g3"))
+         (py-bin (toolcaps-py-bin (ctx-tools c)))
+         (noexec (cat d "/noexec_bin"))
+         (sym-so (cat d "/sym.so"))
+         (fifo-so (cat d "/fifo.so"))
+         (sym-wk (cat d "/sym.py"))
+         (fifo-wk (cat d "/fifo.py"))
+         (out-p (cat d "/out.json")))
+    (tool! (list "mkdir" "-p" d))
+    (write-file noexec "#!/bin/sh\nexit 0\n")
+    (tool! (list "chmod" "600" noexec))
+    (tool! (list "ln" "-s" (ctx-so-path c) sym-so))
+    (tool! (list "mkfifo" fifo-so))
+    (tool! (list "ln" "-s" (ctx-mock-worker c) sym-wk))
+    (tool! (list "mkfifo" fifo-wk))
+    (let ((r-hlp (run-cmd (ctx-repo c) (env-set "ALIEN_FSM_BENCH_HELPER_BIN" noexec (env-base c))
+                          (list (ctx-elf-bin c) "--so" (ctx-so-path c) "--out" out-p "--vocab-sizes" "512" "--rounds" "2" "--skip-python-rivals")))
+          (r-prb (run-cmd (ctx-repo c) (env-set "ALIEN_FSM_BENCH_PROBE_BIN" noexec (env-base c))
+                          (list (ctx-elf-bin c) "--so" (ctx-so-path c) "--out" out-p "--vocab-sizes" "512" "--rounds" "2" "--skip-python-rivals")))
+          (r-py (run-cmd (ctx-repo c) (env-base c)
+                         (list (ctx-elf-bin c) "--so" (ctx-so-path c) "--out" out-p "--vocab-sizes" "512" "--rounds" "2"
+                               "--python" noexec "--rival-worker" (ctx-mock-worker c))))
+          (r-sso (run-cmd (ctx-repo c) (env-base c)
+                          (list (ctx-elf-bin c) "--so" sym-so "--out" out-p "--vocab-sizes" "512" "--rounds" "2" "--skip-python-rivals")))
+          (r-fso (run-cmd (ctx-repo c) (env-base c)
+                          (list (ctx-elf-bin c) "--so" fifo-so "--out" out-p "--vocab-sizes" "512" "--rounds" "2" "--skip-python-rivals")))
+          (r-swk (run-cmd (ctx-repo c) (env-base c)
+                          (list (ctx-elf-bin c) "--so" (ctx-so-path c) "--out" out-p "--vocab-sizes" "512" "--rounds" "2"
+                                "--python" py-bin "--rival-worker" sym-wk)))
+          (r-fwk (run-cmd (ctx-repo c) (env-base c)
+                          (list (ctx-elf-bin c) "--so" (ctx-so-path c) "--out" out-p "--vocab-sizes" "512" "--rounds" "2"
+                                "--python" py-bin "--rival-worker" fifo-wk))))
+      (chk (fx= (at r-hlp 0) 1) "mode 0600 helper refused")
+      (chk (fx= (at r-prb 0) 1) "mode 0600 probe refused")
+      (chk (fx= (at r-py 0) 1) "mode 0600 --python refused")
+      (chk (fx= (at r-sso 0) 1) "symlink --so refused")
+      (chk (fx= (at r-fso 0) 1) "FIFO --so refused without hanging")
+      (chk (fx= (at r-swk 0) 1) "symlink --rival-worker refused")
+      (chk (fx= (at r-fwk 0) 1) "FIFO --rival-worker refused without hanging"))
+    (print "[PASS] Group 3: effective X_OK (0600) & symlink/FIFO refusals on --so and --rival-worker")
+    t))
+
+;; ---- Group 4: Locked CWD Ancestors (000 / 600 / 444 with setpriv) ----
+
+(def- test-locked-cwd-mode ((c Ctx) (parent-dir str) (leaf-dir str) (mode str)) -> bool (!fs !fs-ro !exec)
+  (let ((out-p (cat (ctx-tmp c) "/locked_" mode ".json")))
+    (tool! (list "chmod" "755" parent-dir))
+    (let ((r (run-cmd (ctx-repo c) (env-base c)
+                      (list "/bin/sh" "-c"
+                            "set -eu; cd \"$1\"; chmod \"$2\" \"$3\"; exec setpriv --bounding-set -dac_override,-dac_read_search --inh-caps -dac_override,-dac_read_search --ambient-caps -dac_override,-dac_read_search -- \"$4\" --so \"$5\" --out \"$6\" --vocab-sizes 512 --rounds 2 --skip-python-rivals"
+                            "_" leaf-dir mode parent-dir (ctx-elf-bin c) (ctx-so-path c) out-p))))
+      (tool! (list "chmod" "755" parent-dir))
+      (chk (fx= (at r 0) 0)
+           (cat "locked cwd mode " mode " succeeded, got rc=" (str (at r 0)) " err=" (at r 2)))
+      (chk (eq (car (j/decode (read-file out-p))) 'ok) (cat "locked cwd mode " mode " valid JSON"))
+      t)))
+
+(def- test-locked-cwd ((c Ctx)) -> i64 (!io !fs !fs-ro !exec)
+  (if (not (toolcaps-has-setpriv (ctx-tools c)))
+    (progn (print "[SKIP] Group 4: locked cwd (000/600/444): setpriv not found") 1)
+    (let* ((pdir (cat (ctx-tmp c) "/locked_parent"))
+           (ldir (cat pdir "/child")))
+      (tool! (list "mkdir" "-p" ldir))
+      (test-locked-cwd-mode c pdir ldir "000")
+      (test-locked-cwd-mode c pdir ldir "600")
+      (test-locked-cwd-mode c pdir ldir "444")
+      (print "[PASS] Group 4: locked cwd ancestors (000 / 600 / 444 with setpriv cap drop)")
+      0)))
+
+;; ---- Group 5: 0555 Output Dir Preflight + Atomic 0644 Publication + strace Faults ----
+
+(def- test-publish-and-preflight ((c Ctx)) -> i64 (!io !fs !fs-ro !exec !try)
+  (let* ((d (cat (ctx-tmp c) "/g5"))
+         (ro-dir (cat d "/ro555"))
+         (ro-log (cat d "/ro555_stub.log"))
+         (ok-dir (cat d "/ok_pub"))
+         (sym-out (cat d "/sym_out.json"))
+         (dir-out (cat d "/dir_out"))
+         (fifo-out (cat d "/fifo_out")))
+    (tool! (list "mkdir" "-p" ro-dir ok-dir dir-out))
+    (tool! (list "ln" "-s" (cat ok-dir "/real.json") sym-out))
+    (tool! (list "mkfifo" fifo-out))
+    ;; 5a. umask 0 -> published mode is strictly 0644 (420), never world-writable!
+    (let* ((uout (cat ok-dir "/umask0.json"))
+           (ru (run-cmd (ctx-repo c) (env-base c)
+                        (list "/bin/sh" "-c"
+                              "set -eu; umask 0; exec \"$@\"" "_"
+                              (ctx-elf-bin c) "--so" (ctx-so-path c) "--out" uout
+                              "--vocab-sizes" "512" "--rounds" "2" "--skip-python-rivals"))))
+      (chk (fx= (at ru 0) 0) (cat "5a umask 0 publish ok, err=" (at ru 2)))
+      (let ((st (fd-fstatat -100 uout 1)))
+        (chk (and (vecp st) (fx= (fxand (at st 3) 4095) 420))
+             (cat "5a published file mode is 0644 (420), got " (if (vecp st) (str (fxand (at st 3) 4095)) "err")))))
+    ;; 5b. Symlink, directory, and FIFO targets refused BEFORE running benchmarks (0 stub calls!)
+    (let ((e-log (env-set "ALIEN_FSM_STUB_LOG" ro-log (env-base c))))
+      (let ((rs (run-cmd (ctx-repo c) e-log (list (ctx-elf-bin c) "--so" (ctx-so-path c) "--out" sym-out "--vocab-sizes" "512" "--rounds" "2" "--skip-python-rivals")))
+            (rd (run-cmd (ctx-repo c) e-log (list (ctx-elf-bin c) "--so" (ctx-so-path c) "--out" dir-out "--vocab-sizes" "512" "--rounds" "2" "--skip-python-rivals")))
+            (rf (run-cmd (ctx-repo c) e-log (list (ctx-elf-bin c) "--so" (ctx-so-path c) "--out" fifo-out "--vocab-sizes" "512" "--rounds" "2" "--skip-python-rivals"))))
+        (chk (and (fx= (at rs 0) 1) (fx= (at rd 0) 1) (fx= (at rf 0) 1)) "5b symlink/dir/FIFO --out refused")
+        (chk (equal (fd-fstatat -100 ro-log 1) -2) "5b preflight stopped BEFORE any C-ABI call")))
+    ;; 5c. 0555 read-only output dir preflight BEFORE running benchmarks (0 C-ABI calls!)
+    (let* ((s1 (if (not (toolcaps-has-setpriv (ctx-tools c)))
+                 (progn (print "[SKIP] Group 5c: 0555 output dir preflight: setpriv not found") 1)
+                 (progn
+                   (tool! (list "chmod" "555" ro-dir))
+                   (let ((r555 (run-cmd (ctx-repo c) (env-set "ALIEN_FSM_STUB_LOG" ro-log (env-base c))
+                                        (append (drop-dac-prefix)
+                                                (list (ctx-elf-bin c) "--so" (ctx-so-path c) "--out" (cat ro-dir "/out.json")
+                                                      "--vocab-sizes" "512" "--rounds" "2" "--skip-python-rivals")))))
+                     (tool! (list "chmod" "755" ro-dir))
+                     (chk (fx= (at r555 0) 1) (cat "5c 0555 dir refused, got rc=" (str (at r555 0))))
+                     (chk (equal (fd-fstatat -100 ro-log 1) -2) "5c 0555 preflight stopped BEFORE running benchmarks (0 C-ABI calls)"))
+                   0)))
+           ;; 5d. strace fault probes: pwrite64:retval=0, pread64:EIO (R02), renameat2:EACCES, pre- & parent-dir fsync:EIO
+           (s2 (cond
+                 ((not (toolcaps-has-strace (ctx-tools c)))
+                  (print "[SKIP] Group 5d: strace atomic publish fault probes: strace not found") 1)
+                 ((not (toolcaps-strace-ok (ctx-tools c)))
+                  (print "[SKIP] Group 5d: strace fault injection denied by ptrace_scope") 1)
+                 (t
+                  (let* ((fdir (cat d "/strace_pub"))
+                         (t-pw (cat fdir "/pw0.json"))
+                         (t-pr (cat fdir "/pr.json"))
+                         (t-rn (cat fdir "/rn.json"))
+                         (t-fs1 (cat fdir "/fs1.json"))
+                         (t-fs2 (cat fdir "/fs2.json")))
+                    (tool! (list "mkdir" "-p" fdir))
+                    (write-file t-pw "{\"orig\":1}\n")
+                    (write-file t-pr "{\"orig\":5}\n")
+                    (write-file t-rn "{\"orig\":2}\n")
+                    (write-file t-fs1 "{\"orig\":3}\n")
+                    (write-file t-fs2 "{\"orig\":4}\n")
+                    (let ((r-pw (run-cmd (ctx-repo c) (env-base c)
+                                         (list "strace" "-e" "inject=pwrite64:retval=0:when=1"
+                                               (ctx-elf-bin c) "--so" (ctx-so-path c) "--out" t-pw
+                                               "--vocab-sizes" "512" "--rounds" "2" "--skip-python-rivals")))
+                          (r-pr (run-cmd (ctx-repo c) (env-base c)
+                                         (list "strace" "-e" "inject=pread64:error=EIO:when=1"
+                                               (ctx-elf-bin c) "--so" (ctx-so-path c) "--out" t-pr
+                                               "--vocab-sizes" "512" "--rounds" "2" "--skip-python-rivals")))
+                          (r-rn (run-cmd (ctx-repo c) (env-base c)
+                                         (list "strace" "-e" "inject=renameat2:error=EACCES:when=1"
+                                               (ctx-elf-bin c) "--so" (ctx-so-path c) "--out" t-rn
+                                               "--vocab-sizes" "512" "--rounds" "2" "--skip-python-rivals")))
+                          (r-fs1 (run-cmd (ctx-repo c) (env-base c)
+                                          (list "strace" "-e" "inject=fsync:error=EIO:when=1"
+                                                (ctx-elf-bin c) "--so" (ctx-so-path c) "--out" t-fs1
+                                                "--vocab-sizes" "512" "--rounds" "2" "--skip-python-rivals")))
+                          (r-fs2 (run-cmd (ctx-repo c) (env-base c)
+                                          (list "strace" "-e" "inject=fsync:error=EIO:when=2"
+                                                (ctx-elf-bin c) "--so" (ctx-so-path c) "--out" t-fs2
+                                                "--vocab-sizes" "512" "--rounds" "2" "--skip-python-rivals"))))
+                      (chk (and (fx= (at r-pw 0) 1) (equal (read-file t-pw) "{\"orig\":1}\n")) "5d pwrite64:retval=0 preserves orig")
+                      (chk (and (fx= (at r-pr 0) 1) (equal (read-file t-pr) "{\"orig\":5}\n")) "5d pread64:EIO readback failure preserves orig (kills R02)")
+                      (chk (and (fx= (at r-rn 0) 1) (equal (read-file t-rn) "{\"orig\":2}\n")) "5d renameat2:EACCES preserves orig")
+                      (chk (and (fx= (at r-fs1 0) 1) (equal (read-file t-fs1) "{\"orig\":3}\n")) "5d pre-commit fsync:EIO preserves orig")
+                      (chk (and (fx= (at r-fs2 0) 1) (fx>= (string-find (at r-fs2 2) "parent directory fsync failed" 0) 0)
+                                (eq (car (j/decode (read-file t-fs2))) 'ok))
+                           (cat "5d post-commit parent-dir fsync:EIO reported cleanly, err=" (at r-fs2 2)))
+                      (chk (no-leaked-prefix-p fdir ".bench_all.") "5d 0 leaked temp files"))
+                    0))))
+           (tot (fx+ s1 s2)))
+      (if (fx= tot 0)
+        (print "[PASS] Group 5: 0555 preflight (0 C-ABI calls), umask-0 0644, & strace pwrite64/pread64/renameat2/fsync:EIO"))
+      tot)))
+
+;; ---- Group 6: Closed-Stdio FD Safety (0<&-, 1>&-, 2>&-) ----
+
+(def- test-closed-stdio ((c Ctx)) -> bool (!io !fs !fs-ro !exec)
+  (let* ((d (cat (ctx-tmp c) "/g6"))
+         (o0 (cat d "/c0.json"))
+         (o2 (cat d "/c2.json"))
+         (o02 (cat d "/c02.json"))
+         (o1 (cat d "/c1.json"))
+         (o01 (cat d "/c01.json")))
+    (tool! (list "mkdir" "-p" d))
+    (let ((r0 (run-cmd (ctx-repo c) (env-base c)
+                       (list "/bin/sh" "-c" "exec \"$@\" 0<&-" "_"
+                             (ctx-elf-bin c) "--so" (ctx-so-path c) "--out" o0 "--vocab-sizes" "512" "--rounds" "2" "--skip-python-rivals")))
+          (r2 (run-cmd (ctx-repo c) (env-base c)
+                       (list "/bin/sh" "-c" "exec \"$@\" 2>&-" "_"
+                             (ctx-elf-bin c) "--so" (ctx-so-path c) "--out" o2 "--vocab-sizes" "512" "--rounds" "2" "--skip-python-rivals")))
+          (r02 (run-cmd (ctx-repo c) (env-base c)
+                        (list "/bin/sh" "-c" "exec \"$@\" 0<&- 2>&-" "_"
+                              (ctx-elf-bin c) "--so" (ctx-so-path c) "--out" o02 "--vocab-sizes" "512" "--rounds" "2" "--skip-python-rivals")))
+          (r1 (run-cmd (ctx-repo c) (env-base c)
+                       (list "/bin/sh" "-c" "exec \"$@\" 1>&-" "_"
+                             (ctx-elf-bin c) "--so" (ctx-so-path c) "--out" o1 "--vocab-sizes" "512" "--rounds" "2" "--skip-python-rivals")))
+          (r01 (run-cmd (ctx-repo c) (env-base c)
+                        (list "/bin/sh" "-c" "exec \"$@\" 0<&- 1>&-" "_"
+                              (ctx-elf-bin c) "--so" (ctx-so-path c) "--out" o01 "--vocab-sizes" "512" "--rounds" "2" "--skip-python-rivals"))))
+      (chk (and (fx= (at r0 0) 0) (eq (car (j/decode (read-file o0))) 'ok)) (cat "6a 0<&- ok, err=" (at r0 2)))
+      (chk (and (fx= (at r2 0) 0) (eq (car (j/decode (read-file o2))) 'ok)) (cat "6b 2>&- ok, err=" (at r2 2)))
+      (chk (and (fx= (at r02 0) 0) (eq (car (j/decode (read-file o02))) 'ok)) (cat "6c 0<&- 2>&- ok, err=" (at r02 2)))
+      (chk (and (fx= (at r1 0) 1) (equal (fd-fstatat -100 o1 1) -2)) (cat "6d 1>&- fails cleanly exit 1, rc=" (str (at r1 0))))
+      (chk (and (fx= (at r01 0) 1) (equal (fd-fstatat -100 o01 1) -2)) (cat "6e 0<&- 1>&- fails cleanly exit 1, rc=" (str (at r01 0))))
+      (let ((rh01 (run-cmd (ctx-repo c) (env-base c)
+                           (list "/bin/sh" "-c" "exec \"$@\" 0<&- 1>&-" "_" (ctx-elf-bin c) "--help")))
+            (rf02 (run-cmd (ctx-repo c) (env-base c)
+                           (list "/bin/sh" "-c" "exec \"$@\" 0<&- 2>&-" "_"
+                                 (ctx-helper-bin c) "--native-bench" (ctx-so-path c) "512" "2")))
+            (rf1 (run-cmd (ctx-repo c) (env-base c)
+                          (list "/bin/sh" "-c" "exec \"$@\" 1>&-" "_"
+                                (ctx-helper-bin c) "--native-bench" (ctx-so-path c) "512" "2")))
+            (rs1 (run-cmd (ctx-repo c) (env-base c)
+                          (list "/bin/sh" "-c" "exec \"$@\" 1>&-" "_"
+                                (ctx-helper-bin c) "--exec-server"))))
+        (chk (fx= (at rh01 0) 1) "6f --help 0<&- 1>&- fails cleanly exit 1")
+        (chk (and (fx= (at rf02 0) 0) (eq (car (j/decode (at rf02 1))) 'ok)) "6g direct FFI --native-bench 0<&- 2>&- ok")
+        (chk (fx= (at rf1 0) 1) "6h direct FFI --native-bench 1>&- fails cleanly exit 1")
+        (chk (fx= (at rs1 0) 126) "6i direct FFI --exec-server 1>&- exits 126 (kills F21)"))
+      (chk (no-leaked-prefix-p d ".bench_all.") "6 0 leaked tmps"))
+    (print "[PASS] Group 6: closed-stdio FD safety (0<&-, 2>&-, 0<&- 2>&-, 1>&-, 0<&- 1>&-, & exec-server 126)")
+    t))
+
+;; ---- Group 7: Real Broken Pipe + RLIMIT_FSIZE (prlimit) + Fake-/proc Bind-Mount Regressions ----
+
+(def- run-fp-help ((c Ctx) (fp-root str) (out-f str) (expect-rc i64) (label str)) -> bool (!fs !fs-ro !exec)
+  (write-file out-f "")
+  (let ((r (run-cmd (ctx-repo c) (env-base c)
+                    (list "unshare" "-r" "-m" "/bin/sh" "-c"
+                          "set -eu; mount --bind \"$1\" /proc; exec > \"$2\"; exec \"$3\" --help"
+                          "_" fp-root out-f (ctx-elf-bin c)))))
+    (chk (fx= (at r 0) expect-rc)
+         (cat "7 fake-/proc --help " label ": want rc=" (str expect-rc) ", got " (str (at r 0)) " err=" (at r 2)))
+    (if (fx= expect-rc 1)
+      (chk (equal (read-file out-f) "") (cat "7 fake-/proc --help " label ": 0 stdout bytes"))
+      (chk (fx>= (string-find (read-file out-f) "usage: bench_all.aln" 0) 0) (cat "7 fake-/proc --help " label ": wrote help")))
+    t))
+
+(def- run-fp-out ((c Ctx) (fp-root str) (out-dir str) (out-f str) (expect-rc i64) (label str)) -> bool (!fs !fs-ro !exec)
+  (let ((r (run-cmd (ctx-repo c) (env-base c)
+                    (list "unshare" "-r" "-m" "/bin/sh" "-c"
+                          "set -eu; mount --bind \"$1\" /proc; shift; exec \"$@\""
+                          "_" fp-root (ctx-elf-bin c) "--so" (ctx-so-path c) "--out" out-f
+                          "--vocab-sizes" "512" "--rounds" "2" "--skip-python-rivals"))))
+    (chk (fx= (at r 0) expect-rc)
+         (cat "7 fake-/proc --out " label ": want rc=" (str expect-rc) ", got " (str (at r 0)) " err=" (at r 2)))
+    (if (fx= expect-rc 1)
+      (progn
+        (chk (equal (fd-fstatat -100 out-f 1) -2) (cat "7 fake-/proc --out " label ": no output created"))
+        (chk (no-leaked-prefix-p out-dir ".bench_all.") (cat "7 fake-/proc --out " label ": 0 leaked tmps")))
+      (chk (eq (car (j/decode (read-file out-f))) 'ok) (cat "7 fake-/proc --out " label ": valid JSON")))
+    t))
+
+(def- pad-bytes-go ((n i64) (sb !strbuf)) -> str
+  (if (fx<= n 0) (strbuf-to-str sb) (pad-bytes-go (fx- n 1) (strbuf-push-byte! sb 120))))
+
+(def- test-fsize-and-fake-proc ((c Ctx) (g1-out str)) -> i64 (!io !fs !fs-ro !exec !try)
+  (let* ((d (cat (ctx-tmp c) "/g7"))
+         (py-bin (toolcaps-py-bin (ctx-tools c)))
+         (fifo-bp (cat d "/bp.fifo")))
+    (tool! (list "mkdir" "-p" d))
+    (tool! (list "mkfifo" fifo-bp))
+    ;; 7a. /dev/full + deterministic broken pipe (closed read-end with SIG_IGN -> exit 1 + FIFO reader close -> non-zero!)
+    (let ((rf (run-cmd (ctx-repo c) (env-base c)
+                       (list "/bin/sh" "-c" "exec \"$1\" --help >/dev/full" "_" (ctx-elf-bin c))))
+          (rp-ign (run-cmd (ctx-repo c) (env-base c)
+                           (list py-bin "-B" "-c"
+                                 "import os, signal, subprocess, sys; r, w = os.pipe(); os.close(r); p = subprocess.run([sys.argv[1], '--help'], stdout=w, stderr=subprocess.PIPE, preexec_fn=lambda: signal.signal(signal.SIGPIPE, signal.SIG_IGN)); os.close(w); sys.exit(p.returncode)"
+                                 (ctx-elf-bin c))))
+          (rp-fifo (run-cmd (ctx-repo c) (env-base c)
+                            (list py-bin "-B" "-c"
+                                  (cat "import os, signal, subprocess, sys\n"
+                                       "rfd = os.open(sys.argv[2], os.O_RDONLY | os.O_NONBLOCK)\n"
+                                       "wfd = os.open(sys.argv[2], os.O_WRONLY)\n"
+                                       "os.close(rfd)\n"
+                                       "p = subprocess.run([sys.argv[1], '--help'], stdout=wfd, stderr=subprocess.PIPE, preexec_fn=lambda: signal.signal(signal.SIGPIPE, signal.SIG_IGN))\n"
+                                       "os.close(wfd)\n"
+                                       "sys.exit(p.returncode)\n")
+                                  (ctx-elf-bin c) fifo-bp))))
+      (chk (fx= (at rf 0) 1) "7a >/dev/full exits 1")
+      (chk (fx= (at rp-ign 0) 1) (cat "7a closed-pipe EPIPE (SIG_IGN) exits 1, got " (str (at rp-ign 0))))
+      (chk (fx= (at rp-fifo 0) 1) (cat "7a FIFO reader-close broken pipe exits 1, got " (str (at rp-fifo 0)))))
+    ;; 7b. Real prlimit RLIMIT_FSIZE guards (0, 100->R07, Saved-trunc->R12, u64-hard, >, >>, 1<>, 2>)
+    (let* ((s1 (if (not (toolcaps-has-prlimit (ctx-tools c)))
+                 (progn (print "[SKIP] Group 7b: real prlimit RLIMIT_FSIZE checks: prlimit not found") 1)
+                 (let* ((f0 (cat d "/f0.txt"))
+                        (fa (cat d "/fa.txt"))
+                        (frw (cat d "/frw.txt"))
+                        (fe (cat d "/fe.txt"))
+                        (fout0 (cat d "/fout0.json"))
+                        (fout100 (cat d "/fout100.json"))
+                        (fsav (cat d "/fsav_stdout.txt"))
+                        (fsav-out (cat d "/fsav.json"))
+                        (fout-u64 (cat d "/fout_u64.json"))
+                        (pre-saved-pos (string-find g1-out "\nSaved " 0))
+                        ;; Pad stdout file with 8192B + >> append so RLIMIT_FSIZE (~9.8KiB) easily fits the ~2.4KiB
+                        ;; JSON --out file (publish-atomic succeeds!) while rejecting ONLY the final "Saved ..." line!
+                        (sav-lim (fx+ 8192 (fx+ (if (fx> pre-saved-pos 0) pre-saved-pos 100) 12))))
+                   (write-file fa "01234567890123456789012345678901234567890123456789")
+                   (write-file frw "01234567890123456789012345678901234567890123456789")
+                   (write-file fsav (pad-bytes-go 8192 (strbuf-new 8192)))
+                   (let ((r0 (run-cmd (ctx-repo c) (env-base c)
+                                      (list "prlimit" "--fsize=0" "/bin/sh" "-c"
+                                            "exec \"$1\" --help > \"$2\"" "_" (ctx-elf-bin c) f0)))
+                         (ra (run-cmd (ctx-repo c) (env-base c)
+                                      (list "prlimit" "--fsize=100" "/bin/sh" "-c"
+                                            "exec \"$1\" --help >> \"$2\"" "_" (ctx-elf-bin c) fa)))
+                         (rrw (run-cmd (ctx-repo c) (env-base c)
+                                       (list "prlimit" "--fsize=4096" "/bin/sh" "-c"
+                                             "exec \"$1\" --help 1<> \"$2\"" "_" (ctx-elf-bin c) frw)))
+                         (re (run-cmd (ctx-repo c) (env-base c)
+                                      (list "prlimit" "--fsize=0" "/bin/sh" "-c"
+                                            "exec \"$1\" --bogus 2> \"$2\"" "_" (ctx-elf-bin c) fe)))
+                         (ro0 (run-cmd (ctx-repo c) (env-base c)
+                                       (list "prlimit" "--fsize=0" (ctx-elf-bin c)
+                                             "--so" (ctx-so-path c) "--out" fout0
+                                             "--vocab-sizes" "512" "--rounds" "2" "--skip-python-rivals")))
+                         ;; R07: fsize=100 passes 1-byte preflight, MUST be caught by publish-atomic len check (exit 1, NOT 153 SIGXFSZ!)
+                         (ro100 (run-cmd (ctx-repo c) (env-base c)
+                                         (list "prlimit" "--fsize=100" (ctx-elf-bin c)
+                                               "--so" (ctx-so-path c) "--out" fout100
+                                               "--vocab-sizes" "512" "--rounds" "2" "--skip-python-rivals")))
+                         ;; R12: JSON publishes under sav-lim (~9.8KiB), ONLY final "Saved <path>\n" append hits RLIMIT_FSIZE -> exit 1!
+                         (rsav (run-cmd (ctx-repo c) (env-base c)
+                                        (list "prlimit" (cat "--fsize=" (str sav-lim)) "/bin/sh" "-c"
+                                              "exec \"$1\" --so \"$2\" --out \"$3\" --vocab-sizes 513 --rounds 4 --skip-python-rivals >> \"$4\""
+                                              "_" (ctx-elf-bin c) (ctx-so-path c) fsav-out fsav)))
+                         (ru64 (run-cmd (ctx-repo c) (env-base c)
+                                        (list "prlimit" "--fsize=8192:18446744073709551614" (ctx-elf-bin c)
+                                              "--so" (ctx-so-path c) "--out" fout-u64
+                                              "--vocab-sizes" "512" "--rounds" "2" "--skip-python-rivals"))))
+                     (chk (fx= (at r0 0) 1) (cat "7b prlimit --fsize=0 > exits 1, got " (str (at r0 0))))
+                     (chk (fx= (at ra 0) 1) (cat "7b prlimit --fsize=100 >> exits 1, got " (str (at ra 0))))
+                     (chk (fx= (at rrw 0) 0) (cat "7b prlimit --fsize=4096 1<> pos=0 fits, got " (str (at rrw 0))))
+                     (chk (fx= (at re 0) 2) (cat "7b prlimit --fsize=0 2> exits 2, got " (str (at re 0))))
+                     (chk (and (fx= (at ro0 0) 1) (equal (fd-fstatat -100 fout0 1) -2)) "7b prlimit --fsize=0 --out exits 1")
+                     (chk (and (fx= (at ro100 0) 1) (equal (fd-fstatat -100 fout100 1) -2))
+                          (cat "7b prlimit --fsize=100 caught by publish-atomic (kills R07, not 153 SIGXFSZ), got " (str (at ro100 0))))
+                     (chk (and (fx= (at rsav 0) 1)
+                               (eq (car (j/decode (read-file fsav-out))) 'ok)
+                               (fx< (string-find (read-file fsav) "Saved " 0) 0))
+                          (cat "7b publish succeeded & ONLY final Saved line rejected -> exits 1 (kills R12), got rc=" (str (at rsav 0))))
+                     (chk (and (fx= (at ru64 0) 0) (eq (car (j/decode (read-file fout-u64))) 'ok))
+                          (cat "7b prlimit --fsize=8192:UINT64_MAX-1 accepted, got rc=" (str (at ru64 0)) " err=" (at ru64 2))))
+                   0)))
+           ;; 7c. Compiled-ELF unshare -r -m bind-mounted fake-/proc regressions
+           (pout (cat d "/fp_out.txt"))
+           (s2 (cond
+                 ((not (toolcaps-has-unshare (ctx-tools c)))
+                  (print "[SKIP] Group 7c: fake-/proc bind mounts: unshare not found") 1)
+                 ((not (toolcaps-unshare-ok (ctx-tools c)))
+                  (print "[SKIP] Group 7c: fake-/proc bind mounts: unshare -r -m mount denied") 1)
+                 (t
+                  (let ((dm (cat d "/fp_miss"))
+                        (di (cat d "/fp_indent"))
+                        (dd (cat d "/fp_dup"))
+                        (du (cat d "/fp_unlim_fin"))
+                        (df1 (cat d "/fp_bad_fd1"))
+                        (df2 (cat d "/fp_crlf_fd1"))
+                        (dok (cat d "/fp_ok"))
+                        (pdir (cat d "/fp_pub")))
+                    (tool! (list "mkdir" "-p"
+                                 (cat dm "/self/fdinfo") (cat di "/self/fdinfo") (cat dd "/self/fdinfo")
+                                 (cat du "/self/fdinfo") (cat df1 "/self/fdinfo") (cat df2 "/self/fdinfo")
+                                 (cat dok "/self/fdinfo") pdir))
+                    (write-file (cat di "/self/limits") "Max file size 8192 8192 bytes\n Max file size 10 10 bytes\n")
+                    (write-file (cat dd "/self/limits") "Max file size 8192 8192 bytes\nMax file size 8192 8192 bytes\n")
+                    (write-file (cat du "/self/limits") "Max file size unlimited 8192 bytes\n")
+                    (write-file (cat df1 "/self/limits") "Max file size 8192 8192 bytes\n")
+                    (write-file (cat df1 "/self/fdinfo/1") "pos: 0\npos:\t0\nflags:\t0100001\n")
+                    (write-file (cat df2 "/self/limits") "Max file size 8192 8192 bytes\n")
+                    (write-file (cat df2 "/self/fdinfo/1") "pos:\t0\r\nflags:\t0100001\n")
+                    (write-file (cat dok "/self/limits") "Max file size 8192 18446744073709551614 bytes\n")
+                    (write-file (cat dok "/self/fdinfo/1") "pos:\t0\nflags:\t0100001\n")
+                    (run-fp-help c dm pout 1 "missing limits")
+                    (run-fp-help c di pout 1 "indented dup limits")
+                    (run-fp-help c dd pout 1 "dup limits")
+                    (run-fp-help c du pout 1 "unlimited <finite> limits")
+                    (run-fp-help c df1 pout 1 "malformed-before-canonical fdinfo")
+                    (run-fp-help c df2 pout 1 "CRLF fdinfo")
+                    (run-fp-help c dok pout 0 "valid finite+u64max-1 positive control")
+                    (run-fp-out c dm pdir (cat pdir "/m.json") 1 "missing limits --out")
+                    (run-fp-out c di pdir (cat pdir "/i.json") 1 "indented dup limits --out")
+                    (run-fp-out c dok pdir (cat pdir "/ok.json") 0 "valid limits --out")
+                    0))))
+           (tot (fx+ s1 s2)))
+      (if (fx= tot 0)
+        (print "[PASS] Group 7: real broken-pipe (pipe/FIFO), prlimit RLIMIT_FSIZE (R07/R12/u64-hard), & fake-/proc bind mounts"))
+      tot)))
+
+;; ---- Group 8: FFI Faults, --exec-server Lifecycle, Timeout, & On-Demand Supervisor Races ----
+
+(def- check-stub-fault ((c Ctx) (fault str) (expect-substr str)) -> bool !exec
+  (let* ((out-p (cat (ctx-tmp c) "/fault_" fault ".json"))
+         (r (run-cmd (ctx-repo c) (env-set "ALIEN_FSM_STUB_FAULT" fault (env-base c))
+                     (list (ctx-elf-bin c) "--so" (ctx-so-path c) "--out" out-p
+                           "--vocab-sizes" "512" "--rounds" "2" "--skip-python-rivals"))))
+    (chk (and (fx= (at r 0) 1) (fx>= (string-find (at r 2) expect-substr 0) 0))
+         (cat "8 fault " fault ": want '" expect-substr "', got rc=" (str (at r 0)) " err=" (at r 2)))
+    t))
+
+;; Exercise --exec-server protocol & process lifecycle directly (kills F12..F20, F23..F26).
+(def- test-exec-server-lifecycle ((c Ctx)) -> bool (!io !fs !exec)
+  (let* ((py-bin (toolcaps-py-bin (ctx-tools c)))
+         (script (cat (ctx-tmp c) "/test_exec_srv.py")))
+    (write-file script
+      (cat
+        "import os, signal, subprocess, sys, time\n"
+        "hb, td = sys.argv[1], sys.argv[2]\n"
+        "def hx(s): return s.encode().hex()\n"
+        "def run_req(p, tms, argv):\n"
+        "    line = f'RUN {tms} 0 {len(argv)} ' + ' '.join(hx(a) for a in argv) + '\\n'\n"
+        "    p.stdin.write(line); p.stdin.flush()\n"
+        "    out, err = bytearray(), bytearray()\n"
+        "    while True:\n"
+        "        l = p.stdout.readline()\n"
+        "        if not l: raise RuntimeError('unexpected EOF')\n"
+        "        l = l.rstrip('\\n')\n"
+        "        if l.startswith('O '): out.extend(bytes.fromhex(l[2:]))\n"
+        "        elif l.startswith('E '): err.extend(bytes.fromhex(l[2:]))\n"
+        "        else: return l, bytes(out), bytes(err)\n"
+        "def alive(pid):\n"
+        "    try: os.kill(pid, 0); return True\n"
+        "    except ProcessLookupError: return False\n"
+        "def wait_dead(pid, lim=1.5):\n"
+        "    t0 = time.monotonic()\n"
+        "    while time.monotonic() - t0 < lim:\n"
+        "        if not alive(pid): return True\n"
+        "        time.sleep(0.02)\n"
+        "    return not alive(pid)\n"
+        "# 1. NUL in argv hex rejected (F26)\n"
+        "p = subprocess.Popen([hb, '--exec-server'], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)\n"
+        "assert p.stdout.readline().strip() == 'READY'\n"
+        "p.stdin.write('RUN 5000 0 1 610062\\n'); p.stdin.flush()\n"
+        "assert p.stdout.readline().strip() == 'ERR invalid hex argv'\n"
+        "p.stdin.close(); p.wait(5)\n"
+        "# 2. SigBlk restored (F19), CLOEXEC no leaked fds (F20), 128KiB final drain (F24), leftover pgrp killed (F25), 16MiB overflow (F18)\n"
+        "p = subprocess.Popen([hb, '--exec-server'], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)\n"
+        "assert p.stdout.readline().strip() == 'READY'\n"
+        "l, out, _ = run_req(p, 5000, [sys.executable, '-B', '-c', 'import os; fds=sorted(int(x) for x in os.listdir(\"/proc/self/fd\")); st=open(\"/proc/self/status\").read(); sb=[int(ln.split()[1],16) for ln in st.splitlines() if ln.startswith(\"SigBlk:\")][0]; assert len(fds)<=4 and (sb&(1<<14))==0, (fds,hex(sb)); print(\"OK\")'])\n"
+        "assert l.startswith('DONE 0 ') and out == b'OK\\n', (l, out)\n"
+        "for _ in range(3):\n"
+        "    l, out, _ = run_req(p, 5000, [sys.executable, '-B', '-c', 'import sys; sys.stdout.buffer.write(b\"Z\"*131072)'])\n"
+        "    assert l.startswith('DONE 0 ') and len(out) == 131072, (l, len(out))\n"
+        "gpf = os.path.join(td, 'leftover_gc.pid')\n"
+        "l, _, _ = run_req(p, 5000, ['/bin/sh', '-c', 'sleep 30 </dev/null >/dev/null 2>&1 & echo $! > \"$1\"; exit 0', '_', gpf])\n"
+        "assert l.startswith('DONE 0 ')\n"
+        "gpid = int(open(gpf).read().strip())\n"
+        "assert wait_dead(gpid), f'leftover grandchild {gpid} survived normal exit (F25)!'\n"
+        "l, _, _ = run_req(p, 5000, ['/bin/sh', '-c', 'head -c 17825792 /dev/zero'])\n"
+        "assert l == 'OVERFLOW stdout', f'expected OVERFLOW stdout (F18), got {l}'\n"
+        "p.stdin.close(); p.wait(5)\n"
+        "# 3. SIGTERM to --exec-server cancels immediately via signalfd (F14) and kills child + grandchild pgrp (F15)\n"
+        "p = subprocess.Popen([hb, '--exec-server'], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)\n"
+        "assert p.stdout.readline().strip() == 'READY'\n"
+        "cf = os.path.join(td, 'cancel_pids.txt')\n"
+        "cmd = ['/bin/sh', '-c', 'sleep 30 </dev/null >/dev/null 2>&1 & echo $$ $! > \"$1\"; sleep 30', '_', cf]\n"
+        "p.stdin.write(f'RUN 30000 0 {len(cmd)} ' + ' '.join(hx(a) for a in cmd) + '\\n'); p.stdin.flush()\n"
+        "for _ in range(100):\n"
+        "    if os.path.exists(cf) and len(open(cf).read().split()) == 2: break\n"
+        "    time.sleep(0.02)\n"
+        "cpid, gpid = map(int, open(cf).read().split())\n"
+        "t0 = time.monotonic(); p.send_signal(signal.SIGTERM); rc = p.wait(5); dt = time.monotonic() - t0\n"
+        "assert rc == -15 or rc == 143, f'expected 143/-15 on SIGTERM (F14), got {rc}'\n"
+        "assert dt < 2.0 and wait_dead(cpid) and wait_dead(gpid), f'cancel leak c={cpid} g={gpid} dt={dt}'\n"
+        "# 4. SIGKILL to --exec-server triggers child PR_SET_PDEATHSIG(SIGKILL) (F12)\n"
+        "p = subprocess.Popen([hb, '--exec-server'], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)\n"
+        "assert p.stdout.readline().strip() == 'READY'\n"
+        "cf2 = os.path.join(td, 'pdeath_child.pid')\n"
+        "cmd2 = ['/bin/sh', '-c', 'echo $$ > \"$1\"; exec sleep 30', '_', cf2]\n"
+        "p.stdin.write(f'RUN 30000 0 {len(cmd2)} ' + ' '.join(hx(a) for a in cmd2) + '\\n'); p.stdin.flush()\n"
+        "for _ in range(100):\n"
+        "    if os.path.exists(cf2) and open(cf2).read().strip(): break\n"
+        "    time.sleep(0.02)\n"
+        "cpid2 = int(open(cf2).read().strip())\n"
+        "p.kill(); p.wait(5)\n"
+        "assert wait_dead(cpid2), f'child {cpid2} survived SIGKILL of exec-server (F12)!'\n"
+        "# 5. Closing exec-server stdout pipe triggers dead-pipe cancellation (F23) and parent death kills server (F13)\n"
+        "p = subprocess.Popen([hb, '--exec-server'], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)\n"
+        "assert p.stdout.readline().strip() == 'READY'\n"
+        "cf3 = os.path.join(td, 'deadpipe_child.pid')\n"
+        "cmd3 = ['/bin/sh', '-c', 'echo $$ > \"$1\"; exec sleep 30', '_', cf3]\n"
+        "p.stdin.write(f'RUN 30000 0 {len(cmd3)} ' + ' '.join(hx(a) for a in cmd3) + '\\n'); p.stdin.flush()\n"
+        "for _ in range(100):\n"
+        "    if os.path.exists(cf3) and open(cf3).read().strip(): break\n"
+        "    time.sleep(0.02)\n"
+        "cpid3 = int(open(cf3).read().strip())\n"
+        "p.stdout.close()\n"
+        "assert p.wait(5) != 0 and wait_dead(cpid3), f'dead-pipe child {cpid3} survived (F23)!'\n"
+        "p.stdin.close()\n"))
+    (let ((r (run-cmd (ctx-repo c) (env-base c) (list py-bin "-B" script (ctx-helper-bin c) (ctx-tmp c)))))
+      (chk (fx= (at r 0) 0) (cat "8 exec-server lifecycle failed: " (at r 2) "\n" (at r 1)))
+      t)))
+
+;; Kill R08 (default timeout 600000ms) via recording exec-server proxy, & F22 (direct live --cleanup-self before exit).
+(def- test-default-timeout-and-cleanup-self ((c Ctx)) -> bool (!io !fs !fs-ro !exec)
+  (let* ((py-bin (toolcaps-py-bin (ctx-tools c)))
+         (d (cat (ctx-tmp c) "/g8_r08_f22"))
+         (proxy-sh (cat d "/proxy_helper.sh"))
+         (proxy-py (cat d "/proxy_helper.py"))
+         (proxy-log (cat d "/proxy_runs.log"))
+         (o-u (cat d "/o_unset.json"))
+         (o-e (cat d "/o_empty.json"))
+         (f22-py (cat d "/test_f22.py")))
+    (tool! (list "mkdir" "-p" d))
+    (write-file proxy-py
+      (cat "import os, subprocess, sys\n"
+           "p = subprocess.Popen([os.environ['REAL_HELPER_BIN']] + sys.argv[1:], stdin=subprocess.PIPE, stdout=subprocess.PIPE)\n"
+           "sys.stdout.buffer.write(p.stdout.readline()); sys.stdout.buffer.flush()\n"
+           "for req in sys.stdin.buffer:\n"
+           "    if req.startswith(b'RUN '):\n"
+           "        with open(os.environ['PROXY_LOG'], 'ab') as fp: fp.write(req)\n"
+           "    p.stdin.write(req); p.stdin.flush()\n"
+           "    if req.startswith(b'I '):\n"
+           "        sys.stdout.buffer.write(p.stdout.readline()); sys.stdout.buffer.flush()\n"
+           "    elif req.startswith(b'RUN '):\n"
+           "        while True:\n"
+           "            rl = p.stdout.readline()\n"
+           "            if not rl: break\n"
+           "            sys.stdout.buffer.write(rl); sys.stdout.buffer.flush()\n"
+           "            if rl.startswith((b'DONE ', b'TIMEOUT', b'OVERFLOW', b'ERR ')): break\n"
+           "p.stdin.close(); sys.exit(p.wait())\n"))
+    (write-file proxy-sh (cat "#!/bin/sh\nexec \"" py-bin "\" -B \"" proxy-py "\" \"$@\"\n"))
+    (tool! (list "chmod" "755" proxy-sh))
+    (let* ((e-p (env-set "ALIEN_FSM_BENCH_HELPER_BIN" proxy-sh
+                  (env-set "REAL_HELPER_BIN" (ctx-helper-bin c)
+                    (env-set "PROXY_LOG" proxy-log (env-base c)))))
+           (ru (run-cmd (ctx-repo c) (env-set "ALIEN_FSM_BENCH_TIMEOUT_MS" nil e-p)
+                        (list (ctx-elf-bin c) "--so" (ctx-so-path c) "--out" o-u
+                              "--vocab-sizes" "512" "--rounds" "2" "--skip-python-rivals")))
+           (re (run-cmd (ctx-repo c) (env-set "ALIEN_FSM_BENCH_TIMEOUT_MS" "" e-p)
+                        (list (ctx-elf-bin c) "--so" (ctx-so-path c) "--out" o-e
+                              "--vocab-sizes" "512" "--rounds" "2" "--skip-python-rivals")))
+           (ptxt (read-file proxy-log)))
+      (chk (and (fx= (at ru 0) 0) (fx= (at re 0) 0)) "8r08 proxy runs ok")
+      (chk (fx= (count-substr-go ptxt "RUN 600000 " 0 0) 2)
+           (cat "8r08 default timeout is exact 600000ms for unset & empty env (kills R08), got:\n" ptxt)))
+    (write-file f22-py
+      (cat "import os, shutil, subprocess, sys\n"
+           "hb, d = sys.argv[1], sys.argv[2]\n"
+           "pdir = os.path.join(d, 'alien_fsm_bench_f22self')\n"
+           "os.mkdir(pdir, 0o700)\n"
+           "pb = os.path.join(pdir, 'probe')\n"
+           "shutil.copy2(hb, pb); os.chmod(pb, 0o755)\n"
+           "p = subprocess.Popen([pb, '--exec-server', '--cleanup-self'], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)\n"
+           "assert p.stdout.readline().strip() == 'READY'\n"
+           "assert not os.path.exists(pdir), 'F22: --cleanup-self did not unlink privdir before READY!'\n"
+           "p.stdin.close(); assert p.wait(5) == 0\n"))
+    (let ((rf22 (run-cmd (ctx-repo c) (env-base c) (list py-bin "-B" f22-py (ctx-helper-bin c) d))))
+      (chk (fx= (at rf22 0) 0) (cat "8f22 direct --cleanup-self before READY failed: " (at rf22 2)))
+      t)))
+
+;; Sol H1: whole-runner-PGID SIGKILL (compile & link stages), exec-fail/SIGPIPE cleanup, & nohup SIGHUP=SIG_IGN.
+(def- test-pgid-sigkill-and-nohup ((c Ctx) (d str)) -> bool (!io !fs !fs-ro !exec)
+  (let* ((py-bin (toolcaps-py-bin (ctx-tools c)))
+         (h1-py (cat d "/test_pgid_h1.py"))
+         (h1-d (cat d "/h1_work")))
+    (tool! (list "mkdir" "-p" h1-d))
+    (write-file h1-py
+      (cat
+        "import os, re, shutil, signal, subprocess, sys, time\n"
+        "elf, so, repo, hb, aln_path, work_d = sys.argv[1:]\n"
+        "def alive(pid):\n"
+        "    try: os.kill(pid, 0); return True\n"
+        "    except ProcessLookupError: return False\n"
+        "def parse_stat(s):\n"
+        "    pid = int(s.split(' ', 1)[0])\n"
+        "    rest = s.rsplit(')', 1)[1].split()\n"
+        "    return pid, int(rest[2])\n"
+        "al_ok = os.path.join(work_d, 'al_ok.sh')\n"
+        "open(al_ok, 'w').write('#!/bin/sh\\nfor a in \"$@\"; do prev=\"$cur\"; cur=\"$a\"; [ \"$prev\" = \"--out-obj\" ] && printf obj > \"$cur\"; done\\nexit 0\\n')\n"
+        "stall = os.path.join(work_d, 'stall.sh')\n"
+        "open(stall, 'w').write('#!/bin/sh\\nread -r cs < /proc/self/stat\\nread -r ps < \"/proc/$PPID/stat\"\\nprintf \"%s|%s\\n\" \"$cs\" \"$ps\" > \"$STALL_INFO\"\\nexec sleep 30\\n')\n"
+        "cc_bad = os.path.join(work_d, 'cc_badexec.sh')\n"
+        "open(cc_bad, 'w').write('#!/bin/sh\\nfor a in \"$@\"; do prev=\"$cur\"; cur=\"$a\"; [ \"$prev\" = \"-o\" ] && out=\"$cur\"; done\\nprintf \"#!/nonexistent_interp_xyz\\\\n\" > \"$out\"\\nchmod 755 \"$out\"\\nexit 0\\n')\n"
+        "al_hup = os.path.join(work_d, 'al_hup.sh')\n"
+        "open(al_hup, 'w').write('#!/bin/sh\\nh_ign=0\\nwhile IFS=\" \\t\" read -r _k _v; do\\n  if [ \"$_k\" = \"SigIgn:\" ]; then case \"$_v\" in *[13579bdfBDF]) h_ign=1 ;; esac; break; fi\\ndone < \"/proc/$PPID/status\"\\nkill -s HUP -- \"$PPID\" 2>/dev/null || true\\nsleep 0.05\\nal=0; kill -s 0 -- \"$PPID\" 2>/dev/null && al=1\\nprintf \"%s %s\\n\" \"$h_ign\" \"$al\" > \"$HUP_INFO\"\\nfor a in \"$@\"; do prev=\"$cur\"; cur=\"$a\"; [ \"$prev\" = \"--out-obj\" ] && printf obj > \"$cur\"; done\\nexit 0\\n')\n"
+        "cc_copy = os.path.join(work_d, 'cc_copy.sh')\n"
+        "open(cc_copy, 'w').write('#!/bin/sh\\nfor a in \"$@\"; do prev=\"$cur\"; cur=\"$a\"; [ \"$prev\" = \"-o\" ] && out=\"$cur\"; done\\ncp -- \"$REAL_HELPER\" \"$out\" && chmod 755 \"$out\"\\n')\n"
+        "for fp in (al_ok, stall, cc_bad, al_hup, cc_copy): os.chmod(fp, 0o755)\n"
+        "# 1. Whole-PGID SIGKILL at BOTH compile stage & link stage (Sol H1)\n"
+        "for stage in ('compile', 'link'):\n"
+        "    td = os.path.join(work_d, f'pg_{stage}')\n"
+        "    os.mkdir(td)\n"
+        "    inf = os.path.join(work_d, f'pg_{stage}.info')\n"
+        "    env = dict(os.environ, ALIEN_ROOT=repo, TMPDIR=td, STALL_INFO=inf,\n"
+        "               ALIEN=(stall if stage == 'compile' else al_ok),\n"
+        "               CC=(cc_bad if stage == 'compile' else stall))\n"
+        "    env.pop('ALIEN_FSM_BENCH_HELPER_BIN', None)\n"
+        "    p = subprocess.Popen([elf, '--so', so, '--out', os.path.join(td, 'o.json'), '--vocab-sizes', '512', '--rounds', '2', '--skip-python-rivals'],\n"
+        "                         env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True)\n"
+        "    cpid = spid = None\n"
+        "    try:\n"
+        "        for _ in range(150):\n"
+        "            if os.path.exists(inf) and '|' in open(inf).read(): break\n"
+        "            time.sleep(0.02)\n"
+        "        assert os.path.exists(inf) and '|' in open(inf).read(), f'{stage} stall fixture never started'\n"
+        "        cs, ps = open(inf).read().strip().split('|', 1)\n"
+        "        cpid, cpg = parse_stat(cs); spid, spg = parse_stat(ps)\n"
+        "        rpg = os.getpgid(p.pid)\n"
+        "        assert spg != rpg and cpg != rpg, f'{stage}: sup_pgid={spg} child_pgid={cpg} runner_pgid={rpg}'\n"
+        "        os.killpg(rpg, signal.SIGKILL)\n"
+        "        rc = p.wait(5)\n"
+        "        assert rc == -9, f'{stage}: expected runner rc=-9, got {rc}'\n"
+        "        for _ in range(100):\n"
+        "            leaked = [x for x in os.listdir(td) if x.startswith('alien_fsm_bench_')]\n"
+        "            if not alive(cpid) and not alive(spid) and not leaked: break\n"
+        "            time.sleep(0.02)\n"
+        "        assert not alive(cpid), f'Sol H1 {stage}: build child {cpid} leaked after whole-PGID SIGKILL!'\n"
+        "        assert not alive(spid), f'Sol H1 {stage}: supervisor {spid} leaked after whole-PGID SIGKILL!'\n"
+        "        leaked = [x for x in os.listdir(td) if x.startswith('alien_fsm_bench_')]\n"
+        "        assert not leaked, f'Sol H1 {stage}: temp dir leaked after whole-PGID SIGKILL: {leaked}'\n"
+        "    finally:\n"
+        "        for pid in (cpid, spid):\n"
+        "            if pid and alive(pid):\n"
+        "                try: os.kill(pid, signal.SIGKILL)\n"
+        "                except OSError: pass\n"
+        "# 2. exec failure cleans $dir BEFORE writing handshake ERR (normal pipe AND broken-pipe SIGPIPE!)\n"
+        "ex_td = os.path.join(work_d, 'ex_fail'); os.mkdir(ex_td)\n"
+        "env_ex = dict(os.environ, ALIEN_ROOT=repo, TMPDIR=ex_td, ALIEN=al_ok, CC=cc_bad)\n"
+        "env_ex.pop('ALIEN_FSM_BENCH_HELPER_BIN', None)\n"
+        "rex = subprocess.run([elf, '--so', so, '--out', os.path.join(ex_td, 'o.json'), '--vocab-sizes', '512', '--rounds', '2', '--skip-python-rivals'], env=env_ex, stdout=subprocess.PIPE, stderr=subprocess.PIPE)\n"
+        "assert rex.returncode == 1, f'expected rc=1 on exec fail, got {rex.returncode}'\n"
+        "assert not [x for x in os.listdir(ex_td) if x.startswith('alien_fsm_bench_')], 'exec fail leaked privdir'\n"
+        "src = open(aln_path).read()\n"
+        "m = re.search(r'\\(def- ondemand-supervisor-script \\(\\) -> str\\n\\s*\\(cat\\n(.*?)\\)\\)\\n\\n', src, re.S)\n"
+        "parts = re.findall(r'\"((?:\\\\.|[^\"\\\\])*)\"', m.group(1))\n"
+        "script = ''.join(bytes(x, 'utf-8').decode('unicode_escape') for x in parts)\n"
+        "shells = ['/bin/sh']\n"
+        "dash_p = shutil.which('dash')\n"
+        "if dash_p and os.path.realpath(dash_p) != os.path.realpath('/bin/sh'): shells.append(dash_p)\n"
+        "for idx, shb in enumerate(shells):\n"
+        "    rfd, wfd = os.pipe(); os.close(rfd)\n"
+        "    sdir = os.path.join(work_d, f'sigpipe_exec_{idx}')\n"
+        "    pr = subprocess.run([shb, '-c', script, '_', sdir, al_ok, cc_bad, work_d, work_d, al_ok, '/usr/bin/setsid'], stdin=subprocess.DEVNULL, stdout=wfd, stderr=subprocess.PIPE)\n"
+        "    os.close(wfd)\n"
+        "    assert pr.returncode != 0 and not os.path.exists(sdir), f'SIGPIPE exec fail leaked {sdir} under {shb}'\n"
+        "# 3. nohup SIGHUP=SIG_IGN preservation via /proc/self/status SigIgn bit 0\n"
+        "hup_td = os.path.join(work_d, 'hup_ign'); os.mkdir(hup_td)\n"
+        "hup_inf = os.path.join(work_d, 'hup.info')\n"
+        "hup_out = os.path.join(hup_td, 'o.json')\n"
+        "env_h = dict(os.environ, ALIEN_ROOT=repo, TMPDIR=hup_td, ALIEN=al_hup, CC=cc_copy, HUP_INFO=hup_inf, REAL_HELPER=hb)\n"
+        "env_h.pop('ALIEN_FSM_BENCH_HELPER_BIN', None)\n"
+        "rh = subprocess.run([elf, '--so', so, '--out', hup_out, '--vocab-sizes', '512', '--rounds', '2', '--skip-python-rivals'],\n"
+        "                    env=env_h, stdout=subprocess.PIPE, stderr=subprocess.PIPE,\n"
+        "                    preexec_fn=lambda: signal.signal(signal.SIGHUP, signal.SIG_IGN))\n"
+        "assert rh.returncode == 0, f'nohup SIGHUP=SIG_IGN run failed rc={rh.returncode} err={rh.stderr.decode()}'\n"
+        "assert open(hup_inf).read().strip() == '1 1', f'bad nohup info: {open(hup_inf).read()!r}'\n"
+        "assert not [x for x in os.listdir(hup_td) if x.startswith('alien_fsm_bench_')], 'nohup run leaked privdir'\n"))
+    (let ((rh (run-cmd (ctx-repo c) (env-base c)
+                       (list py-bin "-B" h1-py (ctx-elf-bin c) (ctx-so-path c) (ctx-repo c)
+                             (ctx-helper-bin c) (core/join-path-clean (ctx-repo c) "bench/ml/fsm/bench_all.aln") h1-d))))
+      (chk (fx= (at rh 0) 0) (cat "8h1 whole-PGID SIGKILL / exec-fail / nohup failed: " (at rh 2) "\n" (at rh 1)))
+      t)))
+
+;; Exercise on-demand supervisor cancellation, live --cleanup-self (R22/F22), whole-PGID SIGKILL (Sol H1),
+;; umask 077, --verify-ir, TMPDIR, exec-window cleanup, & strace fork race!
+(def- test-supervisor-and-races ((c Ctx)) -> i64 (!io !fs !fs-ro !exec)
+  (let* ((py-bin (toolcaps-py-bin (ctx-tools c)))
+         (d (cat (ctx-tmp c) "/g8_sup"))
+         (od-tmp (cat d "/od_tmp"))
+         (od-out (cat od-tmp "/od_res.json"))
+         (od-env (env-set "ALIEN_ROOT" (ctx-repo c)
+                   (env-set "ALIEN_FSM_BENCH_HELPER_BIN" nil
+                     (env-set "MOCK_ASSERT_NO_PRIVDIR" "1"
+                       (env-set "TMPDIR" od-tmp nil))))))
+    (tool! (list "mkdir" "-p" od-tmp))
+    ;; 8d. Live on-demand FFI build supervisor (NO HELPER_BIN) + spy worker asserting privdir ALREADY gone (kills R22/F22!)
+    (let ((ro (run-cmd (ctx-repo c) od-env
+                       (list (ctx-elf-bin c) "--so" (ctx-so-path c) "--out" od-out
+                             "--vocab-sizes" "512" "--rounds" "2"
+                             "--python" py-bin "--rival-worker" (ctx-mock-worker c)))))
+      (chk (fx= (at ro 0) 0) (cat "8d on-demand FFI build supervisor + live --cleanup-self (R22/F22) ok, rc=" (str (at ro 0)) " err=" (at ro 2)))
+      (chk (eq (car (j/decode (read-file od-out))) 'ok) "8d on-demand published valid JSON")
+      (chk (no-leaked-prefix-p od-tmp "alien_fsm_bench_") "8d 0 leaked alien_fsm_bench_* dirs"))
+    ;; Sol H1 whole-PGID SIGKILL (compile & link stages), exec-fail/SIGPIPE cleanup, & nohup SIGHUP=SIG_IGN
+    (test-pgid-sigkill-and-nohup c d)
+    ;; 8e. Supervisor watchdog + umask 077 (R21) + --verify-ir (R27) + TMPDIR (R23) + parent SIGKILL cleanup (R16/R18/R19/R20)
+    ;;     + exec-window probe death parent unwind-protect cleanup (Opus L3)!
+    (let* ((wd-tmp (cat d "/wd_tmp"))
+           (ew-tmp (cat d "/ew_tmp"))
+           (fake-al (cat d "/fake_alien.sh"))
+           (fake-cc (cat d "/fake_cc.sh"))
+           (wd-info (cat d "/wd_info.txt"))
+           (sup-py (cat d "/test_sup.py")))
+      (tool! (list "mkdir" "-p" wd-tmp ew-tmp))
+      (write-file fake-al
+        (cat "#!/bin/sh\n"
+             "if [ \"$FAKE_MODE\" = \"watchdog\" ]; then\n"
+             "  echo \"$$|$(umask)|$TMPDIR|$*\" > \"$FAKE_INFO\"\n"
+             "  exec sleep 30\n"
+             "fi\n"
+             "touch \"$@\" 2>/dev/null || true\n"
+             "for a in \"$@\"; do prev=\"$cur\"; cur=\"$a\"; [ \"$prev\" = \"--out-obj\" ] && printf 'obj' > \"$cur\"; done\n"
+             "exit 0\n"))
+      (write-file fake-cc
+        (cat "#!/bin/sh\n"
+             "for a in \"$@\"; do prev=\"$cur\"; cur=\"$a\"; [ \"$prev\" = \"-o\" ] && out=\"$cur\"; done\n"
+             "printf '#!/bin/sh\\nkill -TERM $$\\n' > \"$out\"\n"
+             "chmod 755 \"$out\"\n"
+             "exit 0\n"))
+      (tool! (list "chmod" "755" fake-al fake-cc))
+      (write-file sup-py
+        (cat
+          "import os, signal, subprocess, sys, time\n"
+          "elf, so, repo, fake_al, fake_cc, wd_tmp, wd_info, ew_tmp = sys.argv[1:]\n"
+          "def alive(pid):\n"
+          "    try: os.kill(pid, 0); return True\n"
+          "    except ProcessLookupError: return False\n"
+          "# Watchdog + umask + --verify-ir + TMPDIR test\n"
+          "env = dict(os.environ, ALIEN_ROOT=repo, ALIEN=fake_al, CC=fake_cc, TMPDIR=wd_tmp, FAKE_MODE='watchdog', FAKE_INFO=wd_info)\n"
+          "env.pop('ALIEN_FSM_BENCH_HELPER_BIN', None)\n"
+          "p = subprocess.Popen([elf, '--so', so, '--out', os.path.join(wd_tmp, 'o.json'), '--vocab-sizes', '512', '--rounds', '2', '--skip-python-rivals'], env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE)\n"
+          "for _ in range(100):\n"
+          "    if os.path.exists(wd_info) and open(wd_info).read().strip(): break\n"
+          "    time.sleep(0.02)\n"
+          "info = open(wd_info).read().strip()\n"
+          "fpid_s, um, td, args_s = info.split('|', 3)\n"
+          "fpid = int(fpid_s)\n"
+          "assert um in ('0077', '077'), f'bad supervisor umask={um} (R21)'\n"
+          "assert '--verify-ir' in args_s, f'missing --verify-ir (R27): {args_s}'\n"
+          "assert td.startswith(wd_tmp + '/alien_fsm_bench_'), f'TMPDIR ignored (R23): {td}'\n"
+          "# SIGKILL parent bench_all_elf -> stdin pipe EOF -> watchdog kills supervisor -> supervisor kills fake_alien & removes dir!\n"
+          "p.kill(); p.wait(5)\n"
+          "for _ in range(100):\n"
+          "    if not alive(fpid) and not any(x.startswith('alien_fsm_bench_') for x in os.listdir(wd_tmp)): break\n"
+          "    time.sleep(0.02)\n"
+          "assert not alive(fpid), f'fake_alien {fpid} survived parent SIGKILL (R16/R18/R20)!'\n"
+          "assert not any(x.startswith('alien_fsm_bench_') for x in os.listdir(wd_tmp)), 'privdir leaked after watchdog cancel (R19)!'\n"
+          "# Opus L3 exec-window test: probe dies by SIGTERM right after exec before --cleanup-self -> parent unwind-protect cleans dir!\n"
+          "env2 = dict(os.environ, ALIEN_ROOT=repo, ALIEN=fake_al, CC=fake_cc, TMPDIR=ew_tmp, FAKE_MODE='execwin')\n"
+          "env2.pop('ALIEN_FSM_BENCH_HELPER_BIN', None)\n"
+          "r2 = subprocess.run([elf, '--so', so, '--out', os.path.join(ew_tmp, 'o.json'), '--vocab-sizes', '512', '--rounds', '2', '--skip-python-rivals'], env=env2, stdout=subprocess.PIPE, stderr=subprocess.PIPE)\n"
+          "assert r2.returncode == 1, f'expected rc=1 on exec-window probe death, got {r2.returncode}'\n"
+          "leaked = [x for x in os.listdir(ew_tmp) if x.startswith('alien_fsm_bench_')]\n"
+          "assert not leaked, f'Opus L3 exec-window leaked privdir: {leaked}'\n"))
+      (let ((rs (run-cmd (ctx-repo c) (env-base c)
+                         (list py-bin "-B" sup-py (ctx-elf-bin c) (ctx-so-path c) (ctx-repo c)
+                               fake-al fake-cc wd-tmp wd-info ew-tmp))))
+        (chk (fx= (at rs 0) 0) (cat "8e supervisor watchdog/exec-window test failed: " (at rs 2) "\n" (at rs 1)))))
+    ;; 8f. Deterministic strace fork-before-cpid=$! cancellation regression on extracted supervisor script (Sol H1 + Opus L2)!
+    (cond
+      ((not (toolcaps-has-strace (ctx-tools c)))
+       (print "[SKIP] Group 8f: strace fork-before-cpid=$! supervisor race: strace not found") 1)
+      ((not (toolcaps-strace-ok (ctx-tools c)))
+       (print "[SKIP] Group 8f: strace fork-before-cpid=$! supervisor race: ptrace_scope denied") 1)
+      (t
+       (let* ((race-py (cat d "/test_fork_race.py"))
+              (race-d (cat d "/race_work")))
+         (tool! (list "mkdir" "-p" race-d))
+         (write-file race-py
+           (cat
+             "import os, re, signal, subprocess, sys, time\n"
+             "aln_path, work_d = sys.argv[1], sys.argv[2]\n"
+             "src = open(aln_path).read()\n"
+             "m = re.search(r'\\(def- ondemand-supervisor-script \\(\\) -> str\\n\\s*\\(cat\\n(.*?)\\)\\)\\n\\n', src, re.S)\n"
+             "assert m, 'could not extract ondemand-supervisor-script from bench_all.aln'\n"
+             "parts = re.findall(r'\"((?:\\\\.|[^\"\\\\])*)\"', m.group(1))\n"
+             "script = ''.join(bytes(p, 'utf-8').decode('unicode_escape') for p in parts)\n"
+             "fake_al = os.path.join(work_d, 'fake_al.sh')\n"
+             "pidf = os.path.join(work_d, 'al.pid')\n"
+             "open(fake_al, 'w').write('#!/bin/sh\\necho $$ > \"' + pidf + '\"\\nexec sleep 30\\n')\n"
+             "os.chmod(fake_al, 0o755)\n"
+             "def alive(pid):\n"
+             "    try: os.kill(pid, 0); return True\n"
+             "    except ProcessLookupError: return False\n"
+             "# Test both when=2 (dash) and when=4 (bash) fork-before-cpid=$! windows!\n"
+             "hit_window = 0\n"
+             "for when_n in (2, 4):\n"
+             "    if os.path.exists(pidf): os.unlink(pidf)\n"
+             "    tdir = os.path.join(work_d, f'sup_dir_{when_n}')\n"
+             "    cmd = ['strace', '-e', 'trace=clone,clone3,vfork,fork', '-e', f'inject=clone,clone3,vfork,fork:delay_exit=400000:when={when_n}', '/bin/sh', '-c', script, '_', tdir, fake_al, '/usr/bin/cc', work_d, work_d, fake_al, '/usr/bin/setsid']\n"
+             "    p = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)\n"
+             "    time.sleep(0.18)\n"
+             "    # Find /bin/sh child of strace\n"
+             "    shpid = None\n"
+             "    for ent in os.listdir('/proc'):\n"
+             "        if ent.isdigit():\n"
+             "            try:\n"
+             "                st = open(f'/proc/{ent}/status').read()\n"
+             "                if f'PPid:\\t{p.pid}\\n' in st: shpid = int(ent); break\n"
+             "            except OSError: pass\n"
+             "    if shpid:\n"
+             "        try: os.kill(shpid, signal.SIGTERM)\n"
+             "        except ProcessLookupError: pass\n"
+             "    p.wait(5); p.stdin.close()\n"
+             "    time.sleep(0.15)\n"
+             "    if os.path.exists(pidf):\n"
+             "        hit_window += 1\n"
+             "        ap = int(open(pidf).read().strip())\n"
+             "        assert not alive(ap), f'Sol H1 fork-before-cpid=$! race leaked compiler pid={ap} (when={when_n})!'\n"
+             "    assert not os.path.exists(tdir), f'supervisor leaked dir {tdir} on when={when_n}'\n"
+             "assert hit_window >= 1, 'expected at least one fork-before-cpid=$! window to spawn fake_al'\n"))
+         (let ((rr (run-cmd (ctx-repo c) (env-base c)
+                            (list py-bin "-B" race-py (core/join-path-clean (ctx-repo c) "bench/ml/fsm/bench_all.aln") race-d))))
+           (chk (fx= (at rr 0) 0) (cat "8f strace fork-before-cpid=$! race failed: " (at rr 2) "\n" (at rr 1)))
+           0))))))
+
+(def- test-faults-timeout-and-ondemand ((c Ctx)) -> i64 (!io !fs !fs-ro !exec)
+  (let ((py-bin (toolcaps-py-bin (ctx-tools c))))
+    ;; 8a. All 17 C-ABI FFI fault injections (incl. 0x5A poison on fill, cache_misses, & checksum; hi/pair2 checksum!)
+    (check-stub-fault c "init_fail" "alien_lib_init failed")
+    (check-stub-fault c "vocab_sz_bad" "alien_fsm_vocab_size_bytes invalid")
+    (check-stub-fault c "vocab_init_fail" "alien_fsm_vocab_init failed")
+    (check-stub-fault c "matcher_sz_bad" "alien_fsm_matcher_size_bytes invalid")
+    (check-stub-fault c "compile_sz_bad" "size query failed")
+    (check-stub-fault c "compile_used_mismatch" "compile size mismatch")
+    (check-stub-fault c "matcher_init_fail" "alien_fsm_matcher_init failed")
+    (check-stub-fault c "alien_bench_fail" "run_native_bench_alien failed")
+    (check-stub-fault c "cpp_bench_fail" "run_native_bench_cpp failed")
+    (check-stub-fault c "checksum_mismatch" "checksum mismatch")
+    (check-stub-fault c "checksum_mismatch_hi" "checksum mismatch")
+    (check-stub-fault c "checksum_mismatch_pair2" "checksum mismatch")
+    (check-stub-fault c "nan_metric" "non-finite or negative")
+    (check-stub-fault c "neg_metric" "non-finite or negative")
+    (check-stub-fault c "skip_poison_write" "0x5A poison retained")
+    (check-stub-fault c "skip_cache_misses_write" "0x5A poison retained")
+    (check-stub-fault c "skip_checksum_write" "0x5A poison retained")
+    ;; 8b. Direct --native-bench invalid bounds (incl. odd rounds & >262144 vocab -> 0 .so calls!) & invalid TIMEOUT_MS (R09)
+    (let* ((zlog (cat (ctx-tmp c) "/bounds_zero.log"))
+           (ze (env-set "ALIEN_FSM_STUB_LOG" zlog (env-base c)))
+           (b1 (run-cmd (ctx-repo c) ze (list (ctx-helper-bin c) "--native-bench" (ctx-so-path c) "100" "2")))
+           (b2 (run-cmd (ctx-repo c) ze (list (ctx-helper-bin c) "--native-bench" (ctx-so-path c) "262145" "2")))
+           (b3 (run-cmd (ctx-repo c) ze (list (ctx-helper-bin c) "--native-bench" (ctx-so-path c) "512" "0")))
+           (b4 (run-cmd (ctx-repo c) ze (list (ctx-helper-bin c) "--native-bench" (ctx-so-path c) "512" "1")))
+           (b5 (run-cmd (ctx-repo c) ze (list (ctx-helper-bin c) "--native-bench" (ctx-so-path c) "512" "3")))
+           (b6 (run-cmd (ctx-repo c) ze (list (ctx-helper-bin c) "--native-bench" "" "512" "2")))
+           (b7 (run-cmd (ctx-repo c) ze (list (ctx-helper-bin c) "--native-bench" (ctx-so-path c) "512" "2" "extra")))
+           (bt (run-cmd (ctx-repo c) (env-set "ALIEN_FSM_BENCH_TIMEOUT_MS" "abc" (env-base c))
+                        (list (ctx-elf-bin c) "--so" (ctx-so-path c) "--out" (cat (ctx-tmp c) "/bt.json")
+                              "--vocab-sizes" "512" "--rounds" "2" "--skip-python-rivals"))))
+      (chk (and (fx= (at b1 0) 1) (fx= (at b2 0) 1) (fx= (at b3 0) 1) (fx= (at b4 0) 1)
+                (fx= (at b5 0) 1) (fx= (at b6 0) 1) (fx= (at b7 0) 1))
+           "8b direct --native-bench bounds (incl. odd rounds & >262144 vocab) rejected")
+      (chk (equal (fd-fstatat -100 zlog 1) -2) "8b 0 .so calls on invalid --native-bench bounds")
+      (chk (and (fx= (at bt 0) 1) (fx>= (string-find (at bt 2) "invalid ALIEN_FSM_BENCH_TIMEOUT_MS" 0) 0))
+           "8b invalid ALIEN_FSM_BENCH_TIMEOUT_MS rejected (kills R09)"))
+    ;; 8c. Child timeout (250ms) + setsid session check (F17) + grandchild pgrp SIGKILL (F16) + deadline <1.8s (F27)
+    (let* ((sleep-wk (cat (ctx-tmp c) "/sleep_worker.py"))
+           (gc-info (cat (ctx-tmp c) "/timeout_gc.txt"))
+           (tout (cat (ctx-tmp c) "/timeout.json")))
+      (write-file sleep-wk
+        (cat "import os, subprocess, sys, time\n"
+             "sys.stdin.read()\n"
+             "p = subprocess.Popen(['sleep', '30'])\n"
+             "with open(os.environ['GC_INFO'], 'w') as fp: fp.write(f'{os.getpid()} {os.getsid(0)} {p.pid}\\n')\n"
+             "time.sleep(30)\n"))
+      (let* ((t0 (sys-time-ns))
+             (rt (run-cmd (ctx-repo c)
+                          (env-set "ALIEN_FSM_BENCH_TIMEOUT_MS" "250"
+                            (env-set "GC_INFO" gc-info (env-base c)))
+                          (list (ctx-elf-bin c) "--so" (ctx-so-path c) "--out" tout
+                                "--vocab-sizes" "512" "--rounds" "2"
+                                "--python" py-bin "--rival-worker" sleep-wk)))
+             (dt-ms (fx/ (fx- (sys-time-ns) t0) 1000000)))
+        (chk (and (fx= (at rt 0) 1) (fx>= (string-find (at rt 2) "timed out" 0) 0))
+             (cat "8c timeout enforced cleanly, rc=" (str (at rt 0)) " err=" (at rt 2)))
+        (chk (fx< dt-ms 1800) (cat "8c timeout honored 250ms deadline (kills F27 10x bug), dt=" (str dt-ms) "ms"))
+        (let ((vc (run-cmd (ctx-repo c) nil
+                           (list py-bin "-B" "-c"
+                                 "import os, sys, time; c, s, g = map(int, open(sys.argv[1]).read().split()); assert c == s, (c, s); time.sleep(0.05); os.kill(g, 0)"
+                                 gc-info))))
+          (chk (not (fx= (at vc 0) 0)) "8c setsid verified (F17) & grandchild killed on timeout (F16)"))))
+    ;; Direct --exec-server lifecycle + R08/F22 + supervisor whole-PGID SIGKILL / nohup / strace fork-race
+    (test-exec-server-lifecycle c)
+    (test-default-timeout-and-cleanup-self c)
+    (let ((s8 (test-supervisor-and-races c)))
+      (if (fx= s8 0)
+        (print "[PASS] Group 8: 17/17 FFI faults, bounds, R08/F22/R22, exec-server lifecycle, whole-PGID SIGKILL, nohup, & fork-race"))
+      s8)))
+
+;; ---- Build Artifacts & Run Full Suite ----
+
+(def- build-and-run ((repo str) (tmp str)) -> i64 (!io !fs !fs-ro !exec !try)
+  (let* ((tools (preflight-tools repo tmp))
+         (py-bin (toolcaps-py-bin tools))
+         (alien (core/join-path-clean repo "build/alien"))
+         (alien-run (core/join-path-clean repo "build/alien-run"))
+         (lib-d (core/join-path-clean repo "lib"))
+         (fsm-d (core/join-path-clean repo "bench/ml/fsm"))
+         (t-d (core/join-path-clean repo "tests/ml/fsm"))
+         (core-o (cat tmp "/core.o"))
+         (chk-o (cat tmp "/checks.o"))
+         (ffi-o (cat tmp "/ffi.o"))
+         (helper-bin (cat tmp "/bench_all_ffi"))
+         (elf-bin (cat tmp "/bench_all_elf"))
+         (stub-c (cat tmp "/stub_fsm_bench.c"))
+         (so-path (cat tmp "/libcpp_ref_bench.so"))
+         (mock-wk (cat tmp "/mock_rival_worker.py"))
+         (fake-riv (cat tmp "/fake_rivals"))
+         (py-path (core/join-path-clean fsm-d "bench_all.py")))
+    ;; Pure tool-free Group 0 checks (only build/alien needed): strict compiles, <=190 LOC, & 20k/40k pure parity
+    (tool! (list alien "--strict-types" "--caps" "none" "-O2" "--verify-ir"
+                 "--lib-dir" lib-d "--lib-dir" fsm-d
+                 "--file" (core/join-path-clean fsm-d "bench_all_core.aln") "--out-obj" core-o))
+    (tool! (list alien "--strict-types" "--caps" "none" "-O2" "--verify-ir"
+                 "--lib-dir" lib-d "--lib-dir" fsm-d "--lib-dir" t-d
+                 "--file" (core/join-path-clean t-d "bench_all_core_checks.aln") "--out-obj" chk-o))
+    (tool! (list alien "--strict-types" "--caps" "ffi,io" "-O2" "--verify-ir"
+                 "--lib-dir" lib-d "--lib-dir" fsm-d
+                 "--file" (core/join-path-clean fsm-d "bench_all_ffi.aln") "--out-obj" ffi-o))
+    (tool! (list alien "--strict-types" "-O2" "--verify-ir"
+                 "--lib-dir" lib-d "--lib-dir" fsm-d
+                 "--file" (core/join-path-clean fsm-d "bench_all.aln") "--out-elf" elf-bin))
+    (let* ((py-src (read-file py-path))
+           (py-loc (count-lines-go py-src 0 (len py-src) 0)))
+      (chk (fx<= py-loc 190) (cat "bench_all.py LOC <= 190, got " (str py-loc))))
+    (let ((ts0 (sys-time-ns)))
+      (chk (checks/run-adversarial-select-tight) "20k real med3-killer & asc bfprt-select")
+      (let ((tight-ms (fx/ (fx- (sys-time-ns) ts0) 1000000)))
+        (chk (fx< tight-ms 250)
+             (cat "20k adversarial selection linear-time (<250ms, kills C12/C13), got " (str tight-ms) "ms"))))
+    (let ((t0 (sys-time-ns)))
+      (chk (checks/run-all-pure-checks) "all pure core parity checks")
+      (let ((ms (fx/ (fx- (sys-time-ns) t0) 1000000)))
+        (chk (fx< ms 15000) (cat "pure checks + 40k selection fast (" (str ms) " ms)"))))
+    ;; Opus L2 (AGENTS.md:22): missing optional timeout/cc/python3 prints [SKIP] <tool> not found & *_PASSED_WITH_SKIPS!
+    (let ((m-to (if (toolcaps-has-timeout tools) 0 (progn (print "[SKIP] timeout not found") 1)))
+          (m-cc (if (toolcaps-has-cc tools) 0 (progn (print "[SKIP] cc not found") 1)))
+          (m-py (if (toolcaps-has-py tools) 0 (progn (print "[SKIP] python3 not found") 1))))
+      (let ((miss-core (fx+ m-to (fx+ m-cc m-py))))
+        (if (fx> miss-core 0)
+          (progn
+            (print (cat "[PASSED_WITH_SKIPS] ML_FSM_BENCH_ALL_PASSED_WITH_SKIPS: "
+                        (str miss-core) " optional tool(s) missing"))
+            0)
+          (progn
+            (tool! (list "cc" "-O2" ffi-o "-ldl" "-lpthread" "-lm" "-o" helper-bin))
+            (let ((had-pycache (not (equal (fd-fstatat -100 (core/join-path-clean fsm-d "__pycache__") 1) -2))))
+              (tool! (list py-bin "-B" "-c"
+                           "import py_compile, sys; py_compile.compile(sys.argv[1], cfile=sys.argv[2], doraise=True)"
+                           py-path (cat tmp "/bench_all.pyc")))
+              (chk (or had-pycache (equal (fd-fstatat -100 (core/join-path-clean fsm-d "__pycache__") 1) -2))
+                   "Group 0: py_compile must NEVER create bench/ml/fsm/__pycache__"))
+            (print "[PASS] Group 0: preflight, strict builds, isolated py_compile (<=190 LOC, 0 __pycache__), & linear-time 20k/40k selection")
+            ;; Build tiny C stub .so, mock rival worker, and fake rival Python modules inside test private temp dir
+            (write-file stub-c (stub-c-src))
+            (tool! (list "cc" "-O2" "-shared" "-fPIC" stub-c "-lm" "-o" so-path))
+            (write-file mock-wk (mock-worker-py-src))
+            (write-fake-rivals! fake-riv)
+            (let* ((ctx (make-ctx repo tmp so-path helper-bin elf-bin tools mock-wk fake-riv
+                                  (list alien-run "--lib-dir" lib-d "--lib-dir" fsm-d
+                                        (core/join-path-clean fsm-d "bench_all.aln"))))
+                   (g1-out (test-e2e-ffi-and-workers ctx))
+                   (_g1b (test-real-worker-and-r2-fixes ctx))
+                   (_g2 (test-cli ctx))
+                   (_g3 (test-xok-and-inputs ctx))
+                   (s4 (test-locked-cwd ctx))
+                   (s5 (test-publish-and-preflight ctx))
+                   (_g6 (test-closed-stdio ctx))
+                   (s7 (test-fsize-and-fake-proc ctx g1-out))
+                   (s8 (test-faults-timeout-and-ondemand ctx))
+                   (total-skips (fx+ s4 (fx+ s5 (fx+ s7 s8)))))
+              (if (fx= total-skips 0)
+                (print "[PASS] bench_all_test: ALL 9 groups passed (0 skips)")
+                (print (cat "[PASSED_WITH_SKIPS] ML_FSM_BENCH_ALL_PASSED_WITH_SKIPS: "
+                            (str total-skips) " check(s) skipped")))
+              0)))))))
+
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
+  (let* ((repo (find-repo))
+         (tmp (make-test-tmp)))
+    (unwind-protect
+      (build-and-run repo tmp)
+      (sh/exec-cmd (list "rm" "-rf" "--" tmp) ""))))
