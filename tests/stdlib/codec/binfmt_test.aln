@@ -684,17 +684,23 @@
 ;; 7. Review regression tests (H1-H5, M1-M3, and LOW fixes)
 ;; ---------------------------------------------------------------------------
 
-;; Build a synthetic ELF64 LE whose .debug_line section is zlib-compressed with SHF_COMPRESSED (0x800).
-(def- build-elf-compressed-dwarf () -> str
+;; Real libzstd -19 frame (one Huffman/FSE compressed block) of (build-dwarf4-line) followed by 8 zero padding bytes.
+(def- zstd-dwarf4-line () -> str
+  (strbuf-to-str
+    (push-u8-list
+      (list 40 181 47 253 32 74 213 1 0 162 132 13 24 192 103 24 3 255 255 255 255 126 77 196 119 127 175 91 143 55 167 162 213 177
+            145 45 83 255 91 65 45 91 192 87 138 106 253 62 14 115 64 16 115 19 73 200 222 183 237 64 76 219 110 12 158 4 0)
+      (strbuf-new 67))))
+
+;; Build a synthetic ELF64 LE whose .debug_line section is SHF_COMPRESSED (0x800): Chdr ch_type ctyp, ch_size csz, payload zpay.
+(def- build-elf-compressed-dwarf ((ctyp i64) (csz i64) (zpay str)) -> str
   (let* ((shstrtab (cat (bytes-byte 0) ".text" (bytes-byte 0) ".symtab" (bytes-byte 0)
                         ".strtab" (bytes-byte 0) ".debug_line" (bytes-byte 0) ".shstrtab" (bytes-byte 0)))
          (strtab (cat (bytes-byte 0) "z_fn" (bytes-byte 0)))
          (text (rep-byte 144 32))
          (syms (cat (mk-sym64 0 0 0 0 0 0) (mk-sym64 1 18 0 1 4198400 16)))
-         (raw-dl (build-dwarf4-line))
-         (zpay (dfl/zlib-compress-level raw-dl 1))
-         ;; Elf64_Chdr: ch_type=1 (ZLIB), ch_reserved=0, ch_size=len(raw-dl), ch_addralign=1
-         (zdl (cat (le32 1) (le32 0) (le64 (len raw-dl)) (le64 1) zpay))
+         ;; Elf64_Chdr: ch_type (1 = ZLIB, 2 = ZSTD), ch_reserved=0, ch_size, ch_addralign=1
+         (zdl (cat (le32 ctyp) (le32 0) (le64 csz) (le64 1) zpay))
          (o-text 64)
          (o-sym (fx+ o-text (len text)))
          (o-str (fx+ o-sym (len syms)))
@@ -759,6 +765,16 @@
                     (le32 0) (le16 64) (le16 56) (le16 0) (le16 64) (le16 5) (le16 4))))
     (bytes-concat (list ehdr syms strtab shstrtab shdrs))))
 
+;; True when image s inspects without warnings and resolves 0x401004 through .debug_line to /src/app.aln:12.
+(def- compressed-dwarf-ok? ((s str)) -> bool
+  (match (bf/binfmt-inspect s)
+    ((r/Ok doc)
+     (let ((res (bf/binfmt-resolve-addr doc 4198404)))
+       (and (null (bf/binfmt-warnings doc))
+            (match (bf/binfmtresolution-file res) ((r/Some f) (equal f "/src/app.aln")) (_ nil))
+            (fx= (bf/binfmtresolution-line res) 12))))
+    (_ nil)))
+
 ;; Test H1-H5 and M1-M3 unit regressions under --caps none --strict-types.
 (def- test-regressions ((fails (list str))) -> (list str)
   (let* (;; H1: StrPool suffix-bomb cap (max-str-bytes = 256 rejects distinct offsets totaling > 256B)
@@ -798,8 +814,11 @@
                                      (mk-shdr64 1 6 3 0 o-d5 (len dyns-h5) 2 0 8 16)
                                      (mk-shdr64 10 3 2 0 o-s5 (len dstr-h5) 0 0 1 0)
                                      (mk-shdr64 18 3 0 0 o-sh5 (len shs-h5) 0 0 1 0))))
-         ;; M1: SHF_COMPRESSED zlib .debug_line + corrupt .debug_line warnings + trailing zero padding + CU isolation
-         (elf-z (build-elf-compressed-dwarf))
+         ;; M1: SHF_COMPRESSED zlib and zstd .debug_line + corrupt .debug_line warnings + trailing zero padding + CU isolation
+         (raw-dl (build-dwarf4-line))
+         (elf-z (build-elf-compressed-dwarf 1 (len raw-dl) (dfl/zlib-compress-level raw-dl 1)))
+         (elf-zst (build-elf-compressed-dwarf 2 (fx+ (len raw-dl) 8) (zstd-dwarf4-line)))
+         (elf-zst-bad (build-elf-compressed-dwarf 2 (fx+ (len raw-dl) 9) (zstd-dwarf4-line)))
          (elf-bd (build-elf-bad-dwarf))
          (dl-pad (cat (build-dwarf4-line) (rep-byte 0 8)))
          ;; Two CUs where CU1 has NO end_sequence (must not create bogus bridge range to CU2)
@@ -823,13 +842,21 @@
              ((r/Ok doc) (let ((sm (bf/binfmt-format-summary doc)))
                            (and (fx< (len sm) 4096) (contains? sm "... (+"))))
              (_ nil)) "H5 summary bounded on 4097 DT_NEEDED")
-      (chk (match (bf/binfmt-inspect elf-z)
+      (chk (compressed-dwarf-ok? elf-z) "M1 SHF_COMPRESSED zlib .debug_line decoded")
+      (chk (compressed-dwarf-ok? elf-zst) "M1 SHF_COMPRESSED zstd .debug_line decoded")
+      (chk (match (bf/binfmt-inspect elf-zst-bad)
              ((r/Ok doc)
-              (let ((res (bf/binfmt-resolve-addr doc 4198404)))
-                (and (null (bf/binfmt-warnings doc))
-                     (match (bf/binfmtresolution-file res) ((r/Some f) (equal f "/src/app.aln")) (_ nil))
-                     (fx= (bf/binfmtresolution-line res) 12))))
-             (_ nil)) "M1 SHF_COMPRESSED zlib .debug_line decoded")
+              (let ((ws (bf/binfmt-warnings doc))
+                    (syms (bf/binfmt-symbols doc))
+                    (res (bf/binfmt-resolve-addr doc 4198404)))
+                (and (fx= (length ws) 1)
+                     (equal (car ws) "elf: zstd section size mismatch")
+                     (r/none-p (bf/binfmtresolution-file res))
+                     (fx= (bf/binfmtresolution-line res) 0)
+                     (fx= (len syms) 1)
+                     (equal (bf/binfmtsymbol-name (at syms 0)) "z_fn")
+                     (match (bf/binfmtresolution-symbol res) ((r/Some s) (equal s "z_fn")) (_ nil)))))
+             (_ nil)) "M1 zstd ch_size mismatch emits size-mismatch warning, drops source loc, and preserves z_fn")
       (chk (match (bf/binfmt-inspect elf-bd)
              ((r/Ok doc) (and (pairp (bf/binfmt-warnings doc)) (fx= (len (bf/binfmt-symbols doc)) 1)))
              (_ nil)) "M1 bad .debug_line degrades to warning while preserving syms")
