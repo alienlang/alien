@@ -527,9 +527,50 @@
             (cons "audOk" (b/rp (list "aud" "ok"))) (cons "wipeOk" (b/rp (list "wipe" "ok"))))))
         "" nil (list (b/s-call0 (list "vw" "close") nil)))))
 
+  ;; Forward the exports of instance "vi13" while recording live blocks by pointer and size. A free whose pointer or
+  ;; size does not match its allocation counts in "badFrees".
+  (def- tracked-exports () -> any
+    (b/jspread (list (b/rp (list "vi13" "exports")) (b/jmap (list
+      (cons "alien_wasm_alloc" (b/jfn (list "n")
+        (list (b/s-call "p" (list "vi13" "exports" "alien_wasm_alloc") (list (b/r "n")))
+              (b/s-inc "allocs" 1) (b/s-set "live" (b/r "p") (b/r "n")))
+        (b/r "p")))
+      (cons "alien_wasm_free" (b/jfn (list "p" "n")
+        (list (b/s-if2 (b/jand (list (b/jin (b/r "p") (b/r "live")) (b/jeq (b/rp (list "live" (b/r "p"))) (b/r "n"))))
+                (list (b/s-del "live" (b/r "p"))) (list (b/s-inc "badFrees" 1)))
+              (b/s-call0 (list "vi13" "exports" "alien_wasm_free") (list (b/r "p") (b/r "n"))))
+        (b/jundef))))))))
+
+  ;; Test 13: 200 rejected blind leases on one vaultd instance. Every call must reach Wasm (ERR_PERM), free its 1 MiB
+  ;; output and both input strings with their exact sizes and leave linear memory flat, or the executor runs dry and dies.
+  (def- op-t13 () -> (list any)
+    (let ((lease (list (b/jmap (list (cons "op" "BLIND_EXEC") (cons "leaseId" 999) (cons "agentDom" 13) (cons "entryId" 3)
+                                     (cons "authMode" 1) (cons "chalHex" (b/rep "ab" 32)))))))
+      (list
+        (b/s-imp "vrt" "examples/alien_os/desktop/web/desktop_vault_runtime.mjs")
+        (b/s-wasm-mod "vm13" (b/r "v1Buf"))
+        (b/s-wasm-inst "vi13" (b/r "vm13") (b/jmap nil))
+        (b/s-let "allocs" 0) (b/s-let "badFrees" 0) (b/s-let "live" (b/jmap nil)) (b/s-let "perm" 0)
+        (b/s-call "vx13" (list "vrt" "createVaultExec") (list (b/jmap (list (cons "exports" (tracked-exports))))))
+        (b/s-call "init13" (list "vx13" "run")
+          (list (b/jmap (list (cons "op" "INIT_DEMO") (cons "pass" "FlatHeapPass#2026!") (cons "prodKdf" (b/jf))))))
+        (b/s-call0 (list "vx13" "run") lease)
+        (b/s-let "m13" (b/rp (list "vi13" "exports" "memory" "buffer" "byteLength")))
+        (b/s-mut "allocs" 0)
+        (b/s-for "i" 0 200 (list
+          (b/s-call "rep" (list "vx13" "run") lease)
+          (b/s-if (b/jsw (b/jor (list (b/rp (list "rep" "error")) "")) "ERR_PERM: unknown or missing Wasm lease")
+            (list (b/s-inc "perm" 1)))))
+        (b/s-call "dead13" (list "vx13" "isDead") nil)
+        (b/s-outs (list
+          (cons "initOk" (b/rp (list "init13" "ok"))) (cons "dead" (b/r "dead13"))
+          (cons "perm" (b/r "perm")) (cons "allocs" (b/r "allocs")) (cons "badFrees" (b/r "badFrees"))
+          (cons "live" (b/jlen (b/jkeys (b/r "live"))))
+          (cons "grown" (b/jsub (b/rp (list "vi13" "exports" "memory" "buffer" "byteLength")) (b/r "m13"))))))))
+
   ;; Build the complete ops pair list for desktop_vault_e2e_test.aln.
   (def build-vault-ops ((dist str)) -> (list any)
     (list (cons "t2" (op-t2)) (cons "t3" (op-t3)) (cons "t4" (op-t4)) (cons "t5" (op-t5))
           (cons "t7" (op-t7)) (cons "t8" (op-t8)) (cons "t9" (op-t9)) (cons "t10" (op-t10))
-          (cons "t11" (op-t11)) (cons "t12" (op-t12 dist))))
+          (cons "t11" (op-t11)) (cons "t12" (op-t12 dist)) (cons "t13" (op-t13))))
 )

@@ -1,7 +1,7 @@
 #!/usr/bin/env alien-run
 ;;; tests/web/desktop_vault_e2e_test.aln -- Pure-Alien T3-Wasm AlienKey Credential Vault & Blind Agent Auth E2E suite.
 ;;; Performs static manifest, budget, gzip9, SHA-256, 0-import Wasm binary ABI, zero-HTML-sink, and FMT-COMPACT UI
-;;; checks directly in Pure Alien, and asserts all 10 live vault/crypto/race/DOM/worker checks via shared desktop_e2e_shim.mjs (12 total).
+;;; checks directly in Pure Alien, and asserts all 11 live vault/crypto/race/DOM/worker/heap checks via shared desktop_e2e_shim.mjs (13 total).
 ;;; Usage:
 ;;;   ALIEN_DESKTOP_DIST=<dir> build/alien-run --lib-dir lib tests/web/desktop_vault_e2e_test.aln
 
@@ -257,6 +257,14 @@
     (print "  [PASS] 12. desktop_vault_worker.mjs MessageChannel allowlist, clock-freeze & v2-lab isolation")
     t))
 
+;; Assert Test 13: vault executor returns its input and output buffers to the vaultd.wasm allocator.
+(def- check-test-13 ((res (map str any))) -> bool !io
+  (let ((t13 (j/jget-map res "t13" (map))))
+    (h/chk-bools t13 (list "initOk") (list "dead") "t13")
+    (h/chk-ints t13 (list (cons "perm" 200) (cons "allocs" 600) (cons "badFrees" 0) (cons "live" 0) (cons "grown" 0)) "t13")
+    (print "  [PASS] 13. vaultd.wasm linear memory stays at +0 MiB over 200 x 1 MiB executor calls")
+    t))
+
 ;; Entry point: reads ALIEN_DESKTOP_DIST (default dist/alien-os-desktop), runs Pure-Alien + V8 shim checks.
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
   (let* ((root (h/resolve-root "examples/alien_os/desktop/build_desktop.aln"))
@@ -280,5 +288,6 @@
          (check-tests-7-and-8 dist man res)
          (check-tests-9-and-10 res)
          (check-tests-11-and-12 res)
-         (print "[PASS] desktop_vault_e2e_test: 12/12 checks passed")
+         (check-test-13 res)
+         (print "[PASS] desktop_vault_e2e_test: 13/13 checks passed")
          0)))))

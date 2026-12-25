@@ -90,7 +90,7 @@ export class SlabRegistry {
   }
   ensure(name, minCap) { const c = this.slabs.get(name); return (c && c.cap >= minCap) ? c : this.alloc(name, minCap); }
   get(name) { return this.slabs.get(name) || null; }
-  free(name) { const c = this.slabs.get(name); if (!c) return; this.slabs.delete(name); try { this.ex.alien_wasm_free(c.ptr); } catch (_) {} }
+  free(name) { const c = this.get(name); if (!c) return; this.slabs.delete(name); try { this.ex.alien_wasm_free(c.ptr, c.cap); } catch {} }
   freeAll() { for (const k of [...this.slabs.keys()]) this.free(k); }
   get count() { return this.slabs.size; }
   get totalBytes() { let s = 0; for (const v of this.slabs.values()) s += v.cap; return s; }
