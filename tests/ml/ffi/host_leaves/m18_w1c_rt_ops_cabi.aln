@@ -1,0 +1,405 @@
+;;; tests/ml/ffi/host_leaves/m18_w1c_rt_ops_cabi.aln
+;;; Hosted Pure Alien driver linked by m18_w1c_rt_ops_fs_test against its audited W1C object.
+;;; The oracle uses ordered specimen IDs, never a floating comparison, bit-key transform or merge.
+;;; Only the boundary reads and writes native memory. All slice lengths are bytes.
+
+(extern-c c-malloc "malloc" ((n u64)) -> c-ptr)
+(extern-c c-free "free" ((p c-ptr)) -> void)
+;; This hosted driver targets x86-64 Linux, where FE_INVALID is bit 0.
+(extern-c clear-fp "feclearexcept" ((flags i32)) -> i32)
+(extern-c read-fp "fetestexcept" ((flags i32)) -> i32)
+(extern-c c-memset "memset" ((p c-ptr) (v i32) (n u64)) -> c-ptr)
+(extern-c lf-single "mlops_argsort_single" ((src c-ptr) (n i64) (dt i64) (out c-ptr) (on i64)) -> i64)
+(extern-c lf-sort "mlops_argsort"
+          ((src c-ptr) (n i64) (dt i64) (axis i64) (inner i64) (desc i64)
+           (a c-ptr) (an i64) (b c-ptr) (bn i64) (out c-ptr) (on i64)) -> i64)
+(extern-c lf-count "mlops_unique_count" ((src c-ptr) (n i64) (dt i64)) -> i64)
+(extern-c lf-runs "mlops_unique_emit" ((src c-ptr) (n i64) (dt i64) (out c-ptr) (on i64) (limit i64)) -> i64)
+
+;; Standalone callers request every run, including preflight of a compact destination.
+(def- lf-emit ((src int) (n i64) (dt int) (out int) (on i64)) -> int !ffi
+  (lf-runs src n dt out on 0))
+
+;; Signed bit patterns, indexed in ascending order. For floats: -inf, -2, -tiny, -0, +0,
+;; +tiny, 1, 2, +inf, +qNaN, -qNaN, +sNaN. The last three carry distinct payloads.
+;; Integer endpoints and neighbors of 2^53 expose conversions through a floating key.
+(def- specimens ((dt i64)) -> (vec int)
+  (cond
+    ((fx= dt 0) (vec -8388608 -1073741824 -2147483647 -2147483648 0 1 1065353216 1073741824
+                     2139095040 2143289345 -4194302 2139095043))
+    ((fx= dt 1) (vec -4503599627370496 -4611686018427387904 -9223372036854775807 -9223372036854775808
+                     0 1 4607182418800017408 4611686018427387904 9218868437227405312
+                     9221120237041090561 -2251799813685246 9218868437227405315))
+    ((fx= dt 2) (vec -2147483648 -2147483647 -65536 -2 -1 0 1 2 65536 16777217 2147483646 2147483647))
+    (t (vec -9223372036854775808 -9223372036854775807 -9007199254740993 -9007199254740992 -1 0
+            1 2 9007199254740992 9007199254740993 9223372036854775806 9223372036854775807))))
+
+;; RtDtype: 0 F32, 1 F64, 2 I32, 4 I64 (3 is U32).
+(def- width ((dt i64)) -> i64
+  (if (or (fx= dt 0) (fx= dt 2)) 4 8))
+
+;; All NaNs tie for sorting but each starts its own consecutive run.
+(def- nan-id-p ((dt i64) (id i64)) -> bool
+  (and (fx< dt 2) (fx>= id 9)))
+
+;; Numeric equivalence classes in ascending order.
+(def- class-of ((dt i64) (id i64)) -> i64
+  (cond ((nan-id-p dt id) 9)
+        ((and (fx< dt 2) (fx= id 4)) 3)
+        (t id)))
+
+;; Return the original IDs of run heads, preserving the sign of the first zero and every NaN bit.
+(def- run-heads ((dt i64) (xs i32-vec) (i i64) (acc (list i64))) -> (list i64)
+  (if (fx= i (i32-vec-len xs)) (reverse acc)
+    (let* ((id (i32-vec-ref xs i))
+           (start (or (fx= i 0) (nan-id-p dt id)
+                      (not (fx= (class-of dt id) (class-of dt (i32-vec-ref xs (fx- i 1))))))))
+      (run-heads dt xs (fx+ i 1) (if start (cons id acc) acc)))))
+
+;; Count the entries ahead of index k in a single strided line. Equal classes always
+;; use the earlier axis index, including descending order and ties across run boundaries.
+(def- stable-rank ((dt i64) (xs i32-vec) (base i64) (axis i64) (inner i64) (desc i64)
+                   (k i64) (key i64) (j i64) (rank i64)) -> i64
+  (if (fx= j axis)
+    rank
+    (let* ((other (class-of dt (i32-vec-ref xs (fx+ base (fx* j inner)))))
+           (ahead
+             (cond
+               ((fx= other key) (fx< j k))
+               ((fx= desc 0) (fx< other key))
+               (t (fx> other key)))))
+      (stable-rank dt xs base axis inner desc k key (fx+ j 1) (if ahead (fx+ rank 1) rank)))))
+
+;; Every failure includes the dtype and the fixed fixture or reproducible seed.
+(def- check! ((tag str) (what str) (ok bool)) -> bool !io
+  (if ok t (error (cat "W1C " tag ": " what))))
+
+;; Poison the entire allocation. The payload starts 24 bytes in, so even an empty slice
+;; has two real guards and an aligned scalar need not be aligned to a vector boundary.
+(def- guarded ((n i64) (poison i64)) -> int !ffi
+  (let* ((size (u64 (fx+ n 88))) (p (c-malloc size)))
+    (if (= p 0) (error "W1C allocation failed")
+      (progn (c-memset p poison size) (+ p 24)))))
+
+;; Check every byte rather than sampling a machine word at either end.
+(def- intact-p ((p int) (i i64) (end i64) (poison i64)) -> bool !ffi
+  (cond ((fx= i end) t)
+        ((fx= (ffi-read-u8 p i) poison) (intact-p p (fx+ i 1) end poison))
+        (t nil)))
+
+;; Check the 24-byte prefix and 64-byte suffix before releasing the owning pointer.
+(def- release! ((tag str) (name str) (p int) (n i64) (poison i64)) -> bool (!io !ffi)
+  (let ((raw (- p 24)))
+    (check! tag (cat name " prefix") (intact-p raw 0 24 poison))
+    (check! tag (cat name " suffix") (intact-p p n (fx+ n 64) poison))
+    (c-free raw)
+    t))
+
+;; Use signed, full-width integer loads and stores even for floating data.
+(def- write-word! ((p int) (off i64) (w i64) (bits int)) -> bool !ffi
+  (if (fx= w 4) (ffi-write-i32 p off bits) (ffi-write-i64 p off bits))
+  t)
+
+;; Compare all bits, including the high word of every index.
+(def- word-at-p ((p int) (off i64) (w i64) (bits int)) -> bool !ffi
+  (= (if (fx= w 4) (ffi-read-i32 p off) (ffi-read-i64 p off)) bits))
+
+;; Materialize test data without converting a NaN through the hosted floating-point representation.
+(def- write-input! ((p int) (w i64) (words (vec int)) (xs i32-vec) (i i64)) -> bool !ffi
+  (if (fx= i (i32-vec-len xs)) t
+    (progn
+      (write-word! p (fx* i w) w (at words (i32-vec-ref xs i)))
+      (write-input! p w words xs (fx+ i 1)))))
+
+;; Check either an input snapshot or the compacted result against the independent specimen list.
+(def- words-match-p ((p int) (w i64) (words (vec int)) (ids (list i64)) (off i64)) -> bool !ffi
+  (cond ((null ids) t)
+        ((word-at-p p off w (at words (car ids))) (words-match-p p w words (cdr ids) (fx+ off w)))
+        (t nil)))
+
+;; Size the destination from the model, never from the count returned by the leaf.
+(def- test-unique! ((tag str) (dt i64) (src int) (n i64) (xs i32-vec) (words (vec int))) -> bool (!io !ffi)
+  (let* ((heads (run-heads dt xs 0 nil)) (w (width dt)) (on (fx* w (len heads)))
+         (out (guarded on 165)))
+    (check! tag "unique_count runs" (= (lf-count src n dt) (len heads)))
+    (check! tag "unique_emit bytes" (= (lf-emit src n dt out on) on))
+    (check! tag "unique_emit bits" (words-match-p out w words heads 0))
+    (c-memset out 165 (u64 on))
+    (check! tag "counted emit bytes" (= (lf-runs src n dt out on (len heads)) on))
+    (check! tag "counted emit bits" (words-match-p out w words heads 0))
+    (release! tag "unique_emit" out on 165)))
+
+;; Count NaNs only in the requested output domain, not in any extra input storage.
+(def- nan-count ((dt i64) (xs i32-vec) (n i64) (acc i64)) -> i64
+  (if (fx= n 0) acc
+    (let ((hit (nan-id-p dt (i32-vec-ref xs (fx- n 1)))))
+      (nan-count dt xs (fx- n 1) (if hit (fx+ acc 1) acc)))))
+
+;; Singleton axes return zero indices and the number of NaNs they actually examined.
+(def- test-single! ((tag str) (dt i64) (src int) (n i64) (xs i32-vec) (count i64)) -> bool (!io !ffi)
+  (let* ((on (fx* count 8)) (out (guarded on 166)))
+    (check! tag "argsort_single NaNs" (= (lf-single src n dt out on) (nan-count dt xs count 0)))
+    (check! tag "argsort_single indices" (intact-p out 0 on 0))
+    (release! tag "argsort_single" out on 166)))
+
+;; For every source position predict the exact output slot. Never use leaf-produced data as an address.
+(def- check-order! ((tag str) (dt i64) (xs i32-vec) (axis i64) (inner i64) (desc i64)
+                    (out int) (i i64)) -> bool (!io !ffi)
+  (if (fx= i (i32-vec-len xs)) t
+    (let* ((k (fxmod (fx/ i inner) axis)) (base (fx- i (fx* k inner)))
+           (key (class-of dt (i32-vec-ref xs i)))
+           (rank (stable-rank dt xs base axis inner desc k key 0 0))
+           (slot (fx+ base (fx* rank inner))) (got (ffi-read-i64 out (fx* slot 8))))
+      (if (= got k)
+        (check-order! tag dt xs axis inner desc out (fx+ i 1))
+        (error (cat "W1C " tag " slot=" (str slot) " expected=" (str k) " got=" (str got)))))))
+
+;; Two independently poisoned axis-sized RtSortItem arrays, reused across every line and batch.
+(def- test-sort! ((label str) (dt i64) (src int) (n i64) (xs i32-vec) (axis i64) (inner i64) (desc i64)) -> bool (!io !ffi)
+  (let* ((tag (cat label " desc=" (str desc))) (sn (fx* axis 16)) (on (fx* (i32-vec-len xs) 8))
+         (a (guarded sn 183)) (b (guarded sn 201)) (out (guarded on 167)))
+    (check! tag "argsort status" (= (lf-sort src n dt axis inner desc a sn b sn out on) 1))
+    (check-order! tag dt xs axis inner desc out 0)
+    (if (or (fx= on 0) (fx= axis 2))
+      (check! tag "unused scratch" (and (intact-p a 0 sn 183) (intact-p b 0 sn 201))) t)
+    (release! tag "scratch A" a sn 183)
+    (release! tag "scratch B" b sn 201)
+    (release! tag "argsort" out on 167)))
+
+;; Each fixture exercises both sort directions, the singleton routine and both unique passes.
+(def- scenario! ((dt i64) (words (vec int)) (label str) (ids (list i64)) (axis i64) (inner i64)) -> bool (!io !ffi)
+  (let* ((tag (cat "dt=" (str dt) " " label " axis=" (str axis) " inner=" (str inner)))
+         (xs (i32-vec-from-list ids)) (w (width dt)) (n (fx* (len ids) w)) (src (guarded n 149)))
+    (write-input! src w words xs 0)
+    (test-unique! tag dt src n xs words)
+    (test-single! tag dt src n xs (len ids))
+    (if (pairp ids) (test-single! tag dt src n xs (fx- (len ids) 1)) t)
+    (test-sort! tag dt src n xs axis inner 0)
+    (test-sort! tag dt src n xs axis inner 1)
+    (check! tag "input changed" (words-match-p src w words ids 0))
+    (release! tag "source" src n 149)))
+
+;; Park-Miller sequence over a small alphabet deliberately creates ties and repeated runs.
+(def- seeded-ids ((seed i64) (n i64) (acc (list i64))) -> (list i64)
+  (if (fx= n 0) (reverse acc)
+    (let ((next (fxmod (fx* seed 48271) 2147483647)))
+      (seeded-ids next (fx- n 1) (cons (fxmod next 12) acc)))))
+
+;; Two batches with three interleaved lines at each insertion/merge boundary and odd tail.
+(def- seeded-cases! ((dt i64) (words (vec int)) (axes (list i64)) (seed i64)) -> bool (!io !ffi)
+  (if (null axes) t
+    (let ((axis (car axes)) (label (cat "seed=" (str seed))))
+      (scenario! dt words label (seeded-ids seed (fx* 6 axis) nil) axis 3)
+      (seeded-cases! dt words (cdr axes) (fx+ seed 7919)))))
+
+;; Repeated pairs exercise the F32 four-transition shortcut. Both zero orders, equal and
+;; distinct NaN payloads, ties across the eighth element and a final partial run are explicit.
+(def- test-dtype! ((dt i64)) -> bool (!io !ffi)
+  (let ((words (specimens dt)))
+    (scenario! dt words "empty axis" nil 0 1)
+    (scenario! dt words "empty batch" nil 17 3)
+    (scenario! dt words "empty inner" nil 9 0)
+    (scenario! dt words "singleton" (list 11) 1 1)
+    (scenario! dt words "two values" (list 11 3) 2 1)
+    (scenario! dt words "runs of seven and nine" (list 1 1 1 1 1 1 1 2 2 2 2 2 2 2 2 2 5) 17 1)
+    (scenario! dt words "two-transition tail" (list 4 3 4 3 9 9 11) 7 1)
+    (scenario! dt words "eight repeated edges" (list 11 3 11 3 11 3 11 3 4) 9 1)
+    (scenario! dt words "zero pairs" (list 3 4 3 4 3 4 3 4 11 11 11 11) 12 1)
+    (scenario! dt words "pairs" (list 4 9 8 3 10 0 3 11 0 4 11 8) 2 3)
+    (scenario! dt words "ties" (list 3 4 3 4 9 9 9 9 10 11 8 0 4 3 6 6 9) 17 1)
+    (scenario! dt words "alternating" (list 8 1 8 1 2 2 2 2 0 1 2 3 4 5 6 7 8 9 10 11) 20 1)
+    (seeded-cases! dt words (list 2 3 4 5 7 8 9 15 16 17 31 32 33 63 64 65) 2684)))
+
+;; Descriptors rejected before any store must leave the entire payload untouched.
+(def- rejected! ((label str) (rc int) (out int)) -> bool (!io !ffi)
+  (check! label "expected -1" (= rc -1))
+  (check! label "wrote output" (intact-p out 0 64 165)))
+
+;; Each bad tag would otherwise fall through to a real 64-bit implementation.
+(def- bad-tag! ((dt int) (s int) (a int) (b int) (o int)) -> bool (!io !ffi)
+  (let ((tag (cat "bad dtype " (str dt))))
+    (rejected! (cat tag " single") (lf-single s 16 dt o 16) o)
+    (rejected! (cat tag " scalar") (lf-single s 16 dt o 8) o)
+    (rejected! (cat tag " sort") (lf-sort s 16 dt 2 1 0 a 32 b 32 o 16) o)
+    (rejected! (cat tag " count") (lf-count s 16 dt) o)
+    (rejected! (cat tag " emit") (lf-emit s 16 dt o 16) o)))
+
+;; Exercise malformed shapes with real backing storage, including a partial final batch.
+(def- bad-sort! ((s int) (a int) (b int) (o int)) -> bool (!io !ffi)
+  (rejected! "scalar null input" (lf-single 0 8 2 o 8) o)
+  (rejected! "scalar null output" (lf-single s 8 2 0 8) o)
+  (rejected! "scalar empty F32" (lf-single s 0 0 o 8) o)
+  (rejected! "scalar empty I32" (lf-single s 0 2 o 8) o)
+  (rejected! "scalar short F64" (lf-single s 4 1 o 8) o)
+  (rejected! "scalar short I64" (lf-single s 4 4 o 8) o)
+  (rejected! "scalar partial F64" (lf-single s 12 1 o 8) o)
+  (rejected! "scalar partial I64" (lf-single s 12 4 o 8) o)
+  (rejected! "single null input" (lf-single 0 8 2 o 16) o)
+  (rejected! "single null output" (lf-single s 8 2 0 16) o)
+  (rejected! "single short integer" (lf-single s 8 4 o 16) o)
+  (rejected! "single negative" (lf-single s -8 1 o 8) o)
+  (rejected! "single partial input" (lf-single s 9 0 o 8) o)
+  (rejected! "single partial output" (lf-single s 16 0 o 12) o)
+  (rejected! "single negative output" (lf-single s 16 0 o -8) o)
+  (rejected! "zero axis" (lf-sort s 16 2 0 1 0 a 64 b 64 o 16) o)
+  (rejected! "zero stride" (lf-sort s 16 2 2 0 0 a 64 b 64 o 16) o)
+  (rejected! "negative axis" (lf-sort s 16 2 -2 1 0 a 64 b 64 o 16) o)
+  (rejected! "negative stride" (lf-sort s 16 2 2 -1 0 a 64 b 64 o 16) o)
+  (rejected! "step wrap" (lf-sort s 16 2 4 4611686018427387905 0 a 64 b 64 o 32) o)
+  (rejected! "step sign" (lf-sort s 16 2 2 4611686018427387904 0 a 64 b 64 o 16) o)
+  (rejected! "workspace overflow" (lf-sort s 16 2 576460752303423488 1 0 a 64 b 64 o 0) o)
+  (rejected! "partial batch" (lf-sort s 32 2 2 2 0 a 64 b 64 o 48) o)
+  (rejected! "partial index" (lf-sort s 16 2 2 1 0 a 64 b 64 o 15) o)
+  (rejected! "negative output" (lf-sort s 16 2 2 1 0 a 64 b 64 o -8) o)
+  (rejected! "short source" (lf-sort s 8 1 2 1 0 a 64 b 64 o 16) o)
+  (rejected! "partial source" (lf-sort s 17 1 2 1 0 a 64 b 64 o 16) o)
+  (rejected! "negative source" (lf-sort s -8 1 2 1 0 a 64 b 64 o 16) o)
+  (rejected! "sort null source" (lf-sort 0 16 1 2 1 0 a 64 b 64 o 16) o)
+  (rejected! "sort null out" (lf-sort s 16 1 2 1 0 a 64 b 64 0 16) o)
+  (rejected! "sort null A" (lf-sort s 16 2 3 1 0 0 48 b 48 o 24) o)
+  (rejected! "sort null B" (lf-sort s 16 2 3 1 0 a 48 0 48 o 24) o)
+  (rejected! "sort short A" (lf-sort s 16 2 3 1 0 a 47 b 48 o 24) o)
+  (rejected! "sort short B" (lf-sort s 16 2 3 1 0 a 48 b 47 o 24) o)
+  (rejected! "sort negative A" (lf-sort s 16 2 3 1 0 a -1 b 48 o 24) o)
+  (rejected! "sort negative B" (lf-sort s 16 2 3 1 0 a 48 b -1 o 24) o)
+  (rejected! "desc 2" (lf-sort s 16 2 2 1 2 a 64 b 64 o 16) o)
+  (rejected! "desc -1" (lf-sort s 16 2 2 1 -1 a 64 b 64 o 16) o))
+
+;; Source contains three I32 runs: 1, 2, 2, 3. A whole-word short buffer is still too small.
+(def- bad-data! ((s int) (o int)) -> bool (!io !ffi)
+  (rejected! "count null" (lf-count 0 8 1) o)
+  (rejected! "count negative" (lf-count s -4 0) o)
+  (rejected! "count short" (lf-count s 4 4) o)
+  (rejected! "count partial" (lf-count s 10 2) o)
+  (rejected! "emit null source" (lf-emit 0 8 1 o 8) o)
+  (rejected! "emit null output" (lf-emit s 8 1 0 8) o)
+  (rejected! "emit negative source" (lf-emit s -8 1 o 8) o)
+  (rejected! "emit negative output" (lf-emit s 8 1 o -8) o)
+  (rejected! "emit partial source" (lf-emit s 12 4 o 8) o)
+  (rejected! "emit partial output" (lf-emit s 16 2 o 13) o)
+  (rejected! "emit no space" (lf-emit s 16 2 o 0) o)
+  (rejected! "emit missing run" (lf-emit s 16 2 o 8) o)
+  (rejected! "emit short wide" (lf-emit s 16 4 o 8) o)
+  (rejected! "emit short alias" (lf-emit s 16 2 s 8) o)
+  (rejected! "one run bad tag" (lf-runs s 16 3 o 4 1) o)
+  (rejected! "one run null source" (lf-runs 0 16 4 o 8 1) o)
+  (rejected! "one run null output" (lf-runs s 16 0 0 4 1) o)
+  (rejected! "one run short source" (lf-runs s 4 1 o 8 1) o)
+  (rejected! "one run partial tail" (lf-runs s 12 1 o 8 1) o)
+  (rejected! "one run negative source" (lf-runs s -4 0 o 4 1) o)
+  (rejected! "one run short output" (lf-runs s 16 4 o 4 1) o)
+  (rejected! "one run spare output" (lf-runs s 16 2 o 8 1) o)
+  (rejected! "negative limit" (lf-runs s 16 2 o 12 -1) o)
+  (rejected! "limit overflow" (lf-runs s 16 2 o 12 4611686018427387907) o)
+  (rejected! "limit exceeds slots" (lf-runs s 16 2 o 8 3) o)
+  (rejected! "limit below slots" (lf-runs s 16 2 o 12 2) o)
+  (rejected! "limit exceeds input" (lf-runs s 16 2 o 20 5) o)
+  (rejected! "limited null input" (lf-runs 0 16 2 o 12 3) o)
+  (rejected! "limited short alias" (lf-runs s 16 2 s 8 3) o))
+
+;; An empty domain may have null zero-length slices. Positive sizes still require storage.
+(def- test-abi! () -> bool (!io !ffi)
+  (let* ((s (guarded 32 149)) (a (guarded 64 183)) (b (guarded 64 201)) (o (guarded 64 165))
+         (ids (list 1 2 2 3)) (words (vec 0 1 2 3)))
+    (write-input! s 4 words (i32-vec-from-list ids) 0)
+    (bad-tag! 3 s a b o)
+    (bad-tag! -1 s a b o)
+    (bad-tag! 5 s a b o)
+    (bad-sort! s a b o)
+    (bad-data! s o)
+    (check! "ABI" "empty single" (= (lf-single 0 0 0 0 0) 0))
+    (check! "ABI" "empty sort" (= (lf-sort 0 0 4 0 0 1 0 0 0 0 0 0) 1))
+    (check! "ABI" "empty count" (= (lf-count 0 0 1) 0))
+    (check! "ABI" "empty emit" (= (lf-emit 0 0 2 0 0) 0))
+    (check! "ABI" "scratch A modified" (intact-p a 0 64 183))
+    (check! "ABI" "scratch B modified" (intact-p b 0 64 201))
+    (check! "ABI" "source modified" (and (words-match-p s 4 words ids 0) (intact-p s 16 32 149)))
+    (check! "ABI" "sort prefix" (= (lf-sort s 32 2 3 1 1 a 64 b 64 o 24) 1))
+    (check! "ABI" "sort prefix writes" (and (words-match-p o 8 words (list 1 2 0) 0) (intact-p o 24 64 165)))
+    (c-memset o 165 (u64 64))
+    (check! "ABI" "spare capacity" (= (lf-emit s 16 2 o 16) 12))
+    (check! "ABI" "spare suffix" (and (words-match-p o 4 words (list 1 2 3) 0) (intact-p o 12 64 165)))
+    (c-memset o 165 (u64 64))
+    (check! "ABI" "one run prefix" (= (lf-runs s 16 2 o 4 1) 4))
+    (check! "ABI" "one run suffix" (and (words-match-p o 4 words (list 1) 0) (intact-p o 4 64 165)))
+    (check! "ABI" "wide one run" (= (lf-runs s 16 1 o 8 1) 8))
+    (check! "ABI" "wide raw bits" (and (words-match-p o 4 words (list 1 2) 0) (intact-p o 8 64 165)))
+    (check! "ABI" "one run alias" (= (lf-runs s 16 1 s 8 1) 8))
+    (check! "ABI" "one run alias suffix" (and (words-match-p s 4 words ids 0) (intact-p s 16 32 149)))
+    (c-memset o 165 (u64 64))
+    (check! "ABI" "bounded prefix" (= (lf-runs s 16 2 o 8 2) 8))
+    (check! "ABI" "prefix only" (and (words-match-p o 4 words (list 1 2) 0) (intact-p o 8 64 165)))
+    (check! "ABI" "actual bytes on fewer runs" (= (lf-runs s 16 2 o 16 4) 12))
+    (check! "ABI" "actual suffix" (and (words-match-p o 4 words (list 1 2 3) 0) (intact-p o 12 64 165)))
+    (check! "ABI" "counted alias" (= (lf-runs s 16 2 s 12 3) 12))
+    (check! "ABI" "counted alias suffix" (and (words-match-p s 4 words (list 1 2 3 3) 0) (intact-p s 16 32 149)))
+    (write-input! s 4 words (i32-vec-from-list ids) 0)
+    (check! "ABI" "compact alias" (= (lf-emit s 16 2 s 12) 12))
+    (check! "ABI" "compact alias suffix" (and (words-match-p s 4 words (list 1 2 3 3) 0) (intact-p s 16 32 149)))
+    (release! "ABI" "src" s 32 149)
+    (release! "ABI" "A" a 64 183)
+    (release! "ABI" "B" b 64 201)
+    (release! "ABI" "out" o 64 165)))
+
+;; Only signaling NaNs should raise invalid. Materialize integer bits before clearing
+;; the flags so the check observes just the leaf, never an oracle conversion.
+(def- fp-case! ((dt i64) (id i64) (want i64)) -> bool (!io !ffi)
+  (let* ((tag (cat "FP dt=" (str dt) " specimen=" (str id))) (w (width dt)) (n (fx* 2 w))
+         (src (guarded 24 149)) (out (guarded 24 165)) (a (guarded 48 183)) (b (guarded 48 201))
+         (words (specimens dt)))
+    (write-input! src w words (i32-vec-from-list (list 6 id)) 0)
+    (check! tag "clear prefix" (= (clear-fp 1) 0))
+    (let* ((rc (lf-single src n dt out 8)) (flag (read-fp 1)))
+      (check! tag "excluded NaN" (and (= rc 0) (= flag 0))))
+    (check! tag "clear batch" (= (clear-fp 1) 0))
+    (let* ((rc (lf-single src n dt out 16)) (flag (read-fp 1)))
+      (check! tag "batch" (and (= rc 1) (= flag want))))
+    (check! tag "clear pair" (= (clear-fp 1) 0))
+    (let* ((rc (lf-sort src n dt 2 1 0 a 32 b 32 out 16)) (flag (read-fp 1)))
+      (check! tag "pair" (and (= rc 1) (= flag want))))
+    (check! tag "clear descending pair" (= (clear-fp 1) 0))
+    (let* ((rc (lf-sort src n dt 2 1 1 a 32 b 32 out 16)) (flag (read-fp 1)))
+      (check! tag "descending pair" (and (= rc 1) (= flag want))))
+    (write-word! src n w (at words 7))
+    (let ((span (fx* 3 w)))
+      (check! tag "clear general sort" (= (clear-fp 1) 0))
+      (let* ((rc (lf-sort src span dt 3 1 0 a 48 b 48 out 24)) (flag (read-fp 1)))
+        (check! tag "general sort" (and (= rc 1) (= flag want))))
+      (check! tag "clear count" (= (clear-fp 1) 0))
+      (let* ((rc (lf-count src span dt)) (flag (read-fp 1)))
+        (check! tag "unique count" (and (= rc 3) (= flag want))))
+      (check! tag "clear emit" (= (clear-fp 1) 0))
+      (let* ((rc (lf-runs src span dt out span 3)) (flag (read-fp 1)))
+        (check! tag "unique emit" (and (= rc span) (= flag want)))))
+    (let ((repeated (guarded 72 151)))
+      (write-input! repeated w words (i32-vec-from-list (list 6 id 6 id 6 id 6 id 6)) 0)
+      (check! tag "clear folded count" (= (clear-fp 1) 0))
+      (let* ((rc (lf-count repeated (fx* 9 w) dt)) (flag (read-fp 1)))
+        (check! tag "folded count" (and (= rc 9) (= flag want))))
+      (release! tag "repeated pairs" repeated 72 151))
+    (write-word! src 0 w (at words id))
+    (check! tag "clear one run" (= (clear-fp 1) 0))
+    (let* ((rc (lf-runs src n dt out w 1)) (flag (read-fp 1)))
+      (check! tag "one raw word" (and (= rc w) (= flag 0) (word-at-p out 0 w (at words id)))))
+    (check! tag "clear scalar" (= (clear-fp 1) 0))
+    (let* ((rc (lf-single src w dt src 8)) (flag (read-fp 1)))
+      (check! tag "aliased scalar" (and (= rc 1) (= flag want) (= (ffi-read-i64 src 0) 0))))
+    (check! tag "reset" (= (clear-fp 1) 0))
+    (release! tag "src" src 24 149)
+    (release! tag "out" out 24 165)
+    (release! tag "a" a 48 183)
+    (release! tag "b" b 48 201)))
+
+;; Only report success after every dtype has finished.
+(def xa-cli-main () -> i64 (!io !ffi)
+  (test-abi!)
+  (fp-case! 0 9 0)
+  (fp-case! 0 11 1)
+  (fp-case! 1 9 0)
+  (fp-case! 1 11 1)
+  (test-dtype! 0)
+  (test-dtype! 1)
+  (test-dtype! 2)
+  (test-dtype! 4)
+  (print "W1C_ORDER_CABI_OK")
+  0)

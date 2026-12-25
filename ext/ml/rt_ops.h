@@ -79,10 +79,10 @@ static inline bool rt_is_int_dtype(RtDtype dt) {
            dt == DT_BOOL || dt == DT_U8;
 }
 
-/* Cold planning, validation and hashing paths live in the freestanding zero-UND Typed Alien-S leaf
- * ext/ml/kernels/rt_ops_plan_leaves.aln (every bulk data loop stays inline C below). Each (ptr, nbytes) pair is a
- * bounds-checked byte slice; each leaf returns 1 = VALID or a negative error code. Builds without the leaf object
- * compile fail-closed abort() stubs instead. */
+/* Planning, validation, hashing and ordering share the freestanding zero-UND Typed Alien-S
+ * object built from ext/ml/kernels/rt_ops_plan_leaves.aln. Each (ptr, nbytes) pair is a bounds-checked byte
+ * slice. Validators return 1 = VALID or a negative error code. The Makefile and runtime_build require W1C for
+ * every runnable CPU build. The abort stubs below let subset probes link without a CPU fallback. */
 #ifdef ALIEN_ML_HAVE_RT_OPS_LEAVES
 extern int64_t mlops_copy_strided_plan(int64_t rank, const void *shape, int64_t shape_n, const void *ist, int64_t ist_n,
                                        const void *ost, int64_t ost_n, void *pb, int64_t pb_n);
@@ -98,6 +98,11 @@ extern int64_t mlops_kv_validate_slots_hash(const void *smap, int64_t smap_n, in
                                             void *ht, int64_t ht_n, int64_t cap);
 extern int64_t mlops_paged_attn_validate(const void *ql, int64_t ql_n, const void *sl, int64_t sl_n, const void *bt,
                                          int64_t bt_n, void *pb, int64_t pb_n);
+extern int64_t mlops_argsort_single(const void *src, int64_t bytes, int64_t dt, void *out, int64_t on);
+extern int64_t mlops_argsort(const void *src, int64_t bytes, int64_t dt, int64_t axis, int64_t inner,
+                             int64_t desc, void *a, int64_t an, void *b, int64_t bn, void *out, int64_t on);
+extern int64_t mlops_unique_count(const void *src, int64_t bytes, int64_t dt);
+extern int64_t mlops_unique_emit(const void *src, int64_t bytes, int64_t dt, void *out, int64_t on, int64_t limit);
 #else
 static inline int64_t mlops_fail_stub(int64_t tag, ...) { (void)tag; abort(); }
 #define mlops_copy_strided_plan(...) (mlops_fail_stub(0, __VA_ARGS__))
@@ -108,6 +113,10 @@ static inline int64_t mlops_fail_stub(int64_t tag, ...) { (void)tag; abort(); }
 #define mlops_kv_validate_slots_bitset(...) (mlops_fail_stub(0, __VA_ARGS__))
 #define mlops_kv_validate_slots_hash(...) (mlops_fail_stub(0, __VA_ARGS__))
 #define mlops_paged_attn_validate(...) (mlops_fail_stub(0, __VA_ARGS__))
+#define mlops_argsort_single(...) (mlops_fail_stub(0, __VA_ARGS__))
+#define mlops_argsort(...) (mlops_fail_stub(0, __VA_ARGS__))
+#define mlops_unique_count(...) (mlops_fail_stub(0, __VA_ARGS__))
+#define mlops_unique_emit(...) (mlops_fail_stub(0, __VA_ARGS__))
 #endif
 
 /* Fail-closed leaf status normalizer: VALID (1) -> 0, any other non-negative value -> -1, negative codes unchanged. */
@@ -15314,33 +15323,9 @@ typedef struct {
     int64_t idx;
 } RtSortItem;
 
-static bool rt_sort_item_less(const RtSortItem *a, const RtSortItem *b, bool descending) {
-    if (a->is_int) {
-        if (a->ikey != b->ikey) return descending ? (a->ikey > b->ikey) : (a->ikey < b->ikey);
-        return a->idx < b->idx;
-    }
-    /* Match PyTorch argsort(stable=True): NaN is treated as +infinity (last in asc, first in desc). */
-    if (a->is_nan != b->is_nan) return descending ? a->is_nan : !a->is_nan;
-    if (!a->is_nan && a->key != b->key) return descending ? (a->key > b->key) : (a->key < b->key);
-    return a->idx < b->idx;
-}
-
-static void rt_mergesort_items(RtSortItem *arr, RtSortItem *tmp, int64_t n, bool descending) {
-    for (int64_t width = 1; width < n; width *= 2) {
-        for (int64_t i = 0; i < n; i += 2 * width) {
-            int64_t mid = (i + width < n) ? (i + width) : n;
-            int64_t end = (i + 2 * width < n) ? (i + 2 * width) : n;
-            int64_t l = i, r = mid, k = i;
-            while (l < mid && r < end) {
-                if (rt_sort_item_less(&arr[l], &arr[r], descending)) tmp[k++] = arr[l++];
-                else tmp[k++] = arr[r++];
-            }
-            while (l < mid) tmp[k++] = arr[l++];
-            while (r < end) tmp[k++] = arr[r++];
-            memcpy(arr + i, tmp + i, (size_t)(end - i) * sizeof(RtSortItem));
-        }
-    }
-}
+/* Retain both original scratch allocations, but pass opaque storage, not a struct ABI. */
+_Static_assert(DT_F32 == 0 && DT_F64 == 1 && DT_I32 == 2 && DT_I64 == 4, "ordering dtypes");
+_Static_assert(sizeof(RtSortItem) >= 16, "ordering scratch must hold key/index pairs");
 
 /* 18. Stable Argsort along axis [outer, axis_len, inner] -> i64 indices (matches torch.argsort(stable=True)) */
 static bool rt_op_argsort(RtState *st, const RtSlot *in, int64_t outer, int64_t axis_len,
@@ -15359,47 +15344,32 @@ static bool rt_op_argsort(RtState *st, const RtSlot *in, int64_t outer, int64_t 
     if (slot < 0) return rt_op_err(errcode, NULL, 0, "ALLOC_FAIL", "");
     RtSlot *out = &st->slots[slot];
     if (total == 0) return true;
-    RtSortItem *items = (RtSortItem *)malloc((size_t)axis_len * sizeof(RtSortItem));
-    RtSortItem *tmp = (RtSortItem *)malloc((size_t)axis_len * sizeof(RtSortItem));
+    size_t scratch;
+    if (__builtin_mul_overflow(axis_len, sizeof(RtSortItem), &scratch) || scratch > INT64_MAX) {
+        rt_free_slot_idx(st, slot);
+        *out_h = 0;
+        return rt_op_err(errcode, errbuf, errsz, "ALLOC_FAIL", "argsort scratch OOM");
+    }
+    void *items = malloc(scratch);
+    void *tmp = malloc(scratch);
     if (!items || !tmp) {
         free(items); free(tmp);
         rt_free_slot_idx(st, slot); *out_h = 0;
         return rt_op_err(errcode, errbuf, errsz, "ALLOC_FAIL", "argsort scratch OOM");
     }
-    int64_t *op = (int64_t *)out->host_ptr;
-    for (int64_t o = 0; o < outer; ++o) {
-        int64_t base = o * axis_len * inner;
-        for (int64_t inr = 0; inr < inner; ++inr) {
-            for (int64_t a = 0; a < axis_len; ++a) {
-                int64_t idx = base + a * inner + inr;
-                double v = 0.0;
-                int64_t iv = 0;
-                bool is_int = false;
-                bool nanp = false;
-                if (in->dtype == DT_F32) {
-                    float f = ((const float *)in->host_ptr)[idx];
-                    nanp = isnan(f); v = (double)f;
-                } else if (in->dtype == DT_F64) {
-                    double d = ((const double *)in->host_ptr)[idx];
-                    nanp = isnan(d); v = d;
-                } else if (in->dtype == DT_I32) {
-                    is_int = true; iv = (int64_t)((const int32_t *)in->host_ptr)[idx];
-                } else {
-                    is_int = true; iv = ((const int64_t *)in->host_ptr)[idx];
-                }
-                items[a].key = v;
-                items[a].ikey = iv;
-                items[a].is_int = is_int;
-                items[a].is_nan = nanp;
-                items[a].idx = a;
-            }
-            if (axis_len > 1) rt_mergesort_items(items, tmp, axis_len, descending);
-            for (int64_t a = 0; a < axis_len; ++a) {
-                op[base + a * inner + inr] = items[a].idx;
-            }
-        }
+    bool ok;
+    if (axis_len == 1)
+        ok = mlops_argsort_single(in->host_ptr, in->nbytes, in->dtype, out->host_ptr, out->nbytes) >= 0;
+    else
+        ok = mlops_argsort(in->host_ptr, in->nbytes, in->dtype, axis_len, inner, descending,
+                           items, scratch, tmp, scratch, out->host_ptr, out->nbytes) == 1;
+    free(items);
+    free(tmp);
+    if (!ok) {
+        rt_free_slot_idx(st, slot);
+        *out_h = 0;
+        return rt_op_err(errcode, errbuf, errsz, "BAD_ARG", "invalid argsort args");
     }
-    free(items); free(tmp);
     return true;
 }
 
@@ -15460,23 +15430,6 @@ static bool rt_op_bucketize(RtState *st, const RtSlot *in, const RtSlot *boundar
     return true;
 }
 
-static inline bool rt_elem_eq(RtDtype dt, const uint8_t *base, int64_t i, int64_t j) {
-    if (dt == DT_F32) {
-        const float *p = (const float *)base;
-        return p[i] == p[j];
-    }
-    if (dt == DT_F64) {
-        const double *p = (const double *)base;
-        return p[i] == p[j];
-    }
-    if (dt == DT_I32) {
-        const int32_t *p = (const int32_t *)base;
-        return p[i] == p[j];
-    }
-    const int64_t *p = (const int64_t *)base;
-    return p[i] == p[j];
-}
-
 /* 20. 1D UniqueConsecutive (matches torch.unique_consecutive) */
 static bool rt_op_unique_consecutive(RtState *st, const RtSlot *in,
                                      uint64_t *out_h, char *errcode, char *errbuf, size_t errsz) {
@@ -15484,22 +15437,20 @@ static bool rt_op_unique_consecutive(RtState *st, const RtSlot *in,
         return rt_op_err(errcode, errbuf, errsz, "ERR_INVALID_ARG", "CPU op not supported on CUDA backend");
     if (!in || (in->dtype != DT_F32 && in->dtype != DT_F64 && in->dtype != DT_I32 && in->dtype != DT_I64))
         return rt_op_err(errcode, errbuf, errsz, "BAD_ARG", "invalid unique_consecutive args");
-    int64_t n = in->numel;
-    size_t es = rt_dtype_size(in->dtype);
-    int64_t uniq = 0;
-    const uint8_t *ip = (const uint8_t *)in->host_ptr;
-    for (int64_t i = 0; i < n; ++i) {
-        if (i == 0 || !rt_elem_eq(in->dtype, ip, i, i - 1)) uniq++;
-    }
+    int64_t n = in->numel, bytes;
+    if (n < 0 || __builtin_mul_overflow(n, rt_dtype_size(in->dtype), &bytes) || (uint64_t)bytes > in->nbytes)
+        return rt_op_err(errcode, errbuf, errsz, "BAD_ARG", "invalid unique_consecutive args");
+    const void *ip = in->host_ptr;
+    int64_t uniq = n > 1 ? mlops_unique_count(ip, bytes, in->dtype) : (n == 1);
+    if (uniq < 0 || uniq > n)
+        return rt_op_err(errcode, errbuf, errsz, "BAD_ARG", "invalid unique_consecutive args");
     int slot = rt_alloc_slot_ex(st, in->dtype, uniq, false, out_h, errbuf, errsz);
     if (slot < 0) return rt_op_err(errcode, NULL, 0, "ALLOC_FAIL", "");
-    uint8_t *op = (uint8_t *)st->slots[slot].host_ptr;
-    int64_t k = 0;
-    for (int64_t i = 0; i < n; ++i) {
-        if (i == 0 || !rt_elem_eq(in->dtype, ip, i, i - 1)) {
-            memcpy(op + (size_t)k * es, ip + (size_t)i * es, es);
-            k++;
-        }
+    RtSlot *out = &st->slots[slot];
+    if (uniq && mlops_unique_emit(ip, bytes, in->dtype, out->host_ptr, out->nbytes, uniq) != (int64_t)out->nbytes) {
+        rt_free_slot_idx(st, slot);
+        *out_h = 0;
+        return rt_op_err(errcode, errbuf, errsz, "BAD_ARG", "invalid unique_consecutive args");
     }
     return true;
 }

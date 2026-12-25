@@ -1,11 +1,10 @@
 ;;; ext/ml/kernels/rt_ops_plan_leaves.aln -- Freestanding zero-UND Typed Alien-S C-ABI leaves for ext/ml/rt_ops.h.
 ;;;
-;;; Holds only cold planning and validation paths of the CPU ops: the copy_strided O(rank) planner with an exact int64
-;;; bounds proof, the CSR offset/index validator (EmbeddingBag fwd/bwd, Jagged<->Padded), the KV-pool copy_op and
-;;; slot_map validators plus the SplitMix64 slot hash, and the paged-attention metadata validator. Every bulk data loop
-;;; stays inline C in rt_ops.h. Every int64 is a raw two's-complement word (no fixnum range, no limb math), every slice
-;;; access is bounds-checked (BCE removes the checks the entry guards prove), and every leaf returns 1 = VALID or a
-;;; negative error code (see mlops_rc_norm in rt_ops.h).
+;;; CPU planning and validation: the copy_strided O(rank) planner with an exact int64 bounds proof, the CSR offset/index
+;;; validator (EmbeddingBag fwd/bwd, Jagged<->Padded), KV-pool copy_op and slot_map validators, the SplitMix64 slot hash,
+;;; and paged-attention metadata checks. The same object implements stable argsort and unique_consecutive.
+;;; Every int64 is a raw two's-complement word (no fixnum range, no limb math), and every slice access is bounds-checked
+;;; (BCE removes the checks the entry guards prove). Validators return 1 = VALID or a negative error code (see mlops_rc_norm).
 ;;; Compiled via `build/alien --alien-s --hidden --allow-fp-simd -O2 --verify-ir --target <host> --out-obj`.
 
 ;; ---------------------------------------------------------------------------
@@ -414,3 +413,317 @@
     (put-u64! pb 40 tot)
     (put-u64! pb 48 (f64->bits work))
     (return 1)))
+
+;;; CPU ordering kernels for rt_ops.h. All slices are in bytes. Reject malformed
+;;; descriptors with -1. Only empty slices may have a null base.
+
+;; The four accepted tags are F32, F64, I32 and I64 (not U32, tag 3).
+(const-table OrderWidth (array u8 5) (4 8 4 0 8))
+
+;; Output defines the sorted prefix. Extra whole input elements are legal.
+(def- order-span ((src (slice u8)) (dt i64) (out (slice u8))) -> i64
+  (if (or (u> dt 4) (= dt 3) (< (bit-or (len src) (len out)) 0) (!= (bit-and (len out) 7) 0)
+          (and (!= (len src) 0) (slice-null? src)) (and (!= (len out) 0) (slice-null? out)))
+    (return -1))
+  (if (or (= dt 0) (= dt 2))
+    (if (or (!= (bit-and (len src) 3) 0) (< (len src) (shr (len out) 1))) (return -1))
+    (if (or (!= (bit-and (len src) 7) 0) (< (len src) (len out))) (return -1)))
+  (return (shr (len out) 3)))
+
+;; Match PyTorch argsort(stable=True): NaNs sort after +infinity ascending,
+;; before it descending. Collapse both zeros and reverse negative magnitudes.
+(def- order-float-key ((x f64)) -> i64
+  (if (!= (f64-ne x x) 0) (return 0x7fffffffffffffff))
+  (if (!= (f64-eq x 0.0) 0) (return 0))
+  (let ((bits i64 (f64->bits x)))
+    (return (bit-xor bits (shr (sar bits 63) 1)))))
+
+;; A singleton axis needs no sorting. Still classify each floating input:
+;; a plain zero fill would silently drop FE_INVALID on signaling NaNs.
+;; Batch input and output must be disjoint: an i64 store can span two F32 inputs.
+;; The runtime always allocates a fresh slot for the indices.
+(def- order-single-batch ((src (slice u8)) (dt i64) (out (slice u8 mut))) -> i64
+  (let ((p i64 0) (nans i64 0))
+    (cond
+      ((= dt 0)
+        (while (< p (len out))
+          (let ((x f32 (bits->f32 (load-u32 src (shr p 1)))))
+            (set! nans (+ nans (f32-ne x x))))
+          (put-u64! out p 0)
+          (set! p (+ p 8))))
+      ((= dt 1)
+        (while (< p (len out))
+          (let ((x f64 (bits->f64 (load-u64 src p))))
+            (set! nans (+ nans (f64-ne x x))))
+          (put-u64! out p 0)
+          (set! p (+ p 8))))
+      (t
+        (while (< p (len out))
+          (put-u64! out p 0)
+          (set! p (+ p 8)))))
+    (return nans)))
+
+;; A single output needs no loop. Validate the entire source span, but classify only
+;; the requested value and do so before the store in case the two spans alias.
+(def mlops_argsort_single ((src (slice u8)) (dt i64) (out (slice u8 mut))) -> i64
+  (if (!= (len out) 8)
+    (progn
+      (if (< (call-leaf order-span src dt out) 0) (return -1))
+      (return (call-leaf order-single-batch src dt out))))
+  (if (or (slice-null? src) (slice-null? out)) (return -1))
+  (let ((nans i64 0))
+    (cond
+      ((or (= dt 0) (= dt 2))
+        (if (or (< (len src) 4) (!= (bit-and (len src) 3) 0)) (return -1))
+        (if (= dt 0) (let ((x f32 (bits->f32 (load-u32 src 0)))) (set! nans (f32-ne x x)))))
+      ((or (= dt 1) (= dt 4))
+        (if (or (< (len src) 8) (!= (bit-and (len src) 7) 0)) (return -1))
+        (if (= dt 1) (let ((x f64 (bits->f64 (load-u64 src 0)))) (set! nans (f64-ne x x)))))
+      (t (return -1)))
+    (put-u64! out 0 0)
+    (return nans)))
+
+;; Integer keys stay signed and full precision, including both i64 endpoints.
+(def- order-key ((src (slice u8)) (dt i64) (i i64)) -> i64
+  (cond
+    ((= dt 0) (return (call-leaf order-float-key (f32->f64 (bits->f32 (load-u32 src (shl i 2)))))))
+    ((= dt 1) (return (call-leaf order-float-key (bits->f64 (load-u64 src (shl i 3))))))
+    ((= dt 2) (return (sar (shl (load-u32 src (shl i 2)) 32) 32)))
+    (t (return (load-u64 src (shl i 3))))))
+
+;; Gather each line directly into short insertion-sorted runs. Complement
+;; only the key for descending order so that equivalent elements stay stable.
+(def- order-runs ((src (slice u8)) (dt i64) (pos i64) (stride i64) (mask i64) (a (slice u8 mut)) (end i64) (width i64)) -> i64
+  (let ((i i64 pos) (p i64 0) (start i64 0))
+    (while (< p end)
+      (let ((key i64 (bit-xor (call-leaf order-key src dt i) mask)))
+        (if (= (- p start) width) (set! start p))
+        (let ((j i64 p))
+          (while (and (> j start) (> (load-u64 a (- j 16)) key))
+            (put-u64! a j (load-u64 a (- j 16)))
+            (put-u64! a (+ j 8) (load-u64 a (- j 8)))
+            (set! j (- j 16)))
+          (put-u64! a j key)
+          (put-u64! a (+ j 8) (shr p 4))))
+      (set! i (+ i stride))
+      (set! p (+ p 16)))
+    (return 1)))
+
+;; Merge adjacent runs. Taking the left run on equality implements the
+;; original index tie break for all dtypes, including a run of NaNs.
+(def- order-merge ((a (slice u8)) (b (slice u8 mut)) (end i64) (width i64)) -> i64
+  (let ((dst i64 0))
+    (while (< dst end)
+      (let* ((left i64 dst)
+             (mid i64 (if (< (- end left) width) end (+ left width)))
+             (right i64 mid)
+             (stop i64 (if (< (- end mid) width) end (+ mid width))))
+        (while (and (< left mid) (< right stop))
+          (let ((lk i64 (load-u64 a left)) (rk i64 (load-u64 a right)))
+            (if (<= lk rk)
+              (progn
+                (put-u64! b dst lk)
+                (put-u64! b (+ dst 8) (load-u64 a (+ left 8)))
+                (set! left (+ left 16)))
+              (progn
+                (put-u64! b dst rk)
+                (put-u64! b (+ dst 8) (load-u64 a (+ right 8)))
+                (set! right (+ right 16)))))
+          (set! dst (+ dst 16)))
+        (let ((rest i64 (if (< left mid) left right)))
+          (while (< dst stop)
+            (put-u64! b dst (load-u64 a rest))
+            (put-u64! b (+ dst 8) (load-u64 a (+ rest 8)))
+            (set! rest (+ rest 16))
+            (set! dst (+ dst 16))))))
+    (return 1)))
+
+;; Scatter the permutation only after all reads from this line finish.
+(def- order-scatter ((a (slice u8)) (end i64) (out (slice u8 mut)) (pos i64) (stride i64)) -> i64
+  (let ((p i64 8) (index i64 pos))
+    (while (< p end)
+      (put-u64! out (shl index 3) (load-u64 a p))
+      (set! index (+ index stride))
+      (set! p (+ p 16)))
+    (return 1)))
+
+;; Pairs need a single comparison, not two sortable keys. Reverse operands for descending
+;; order. Classify both values so signaling NaNs still raise invalid and equal keys never swap.
+(def- order-pair ((src (slice u8)) (dt i64) (i i64) (j i64)) -> i64
+  (cond
+    ((= dt 0)
+      (let* ((x f32 (bits->f32 (load-u32 src (shl i 2)))) (y f32 (bits->f32 (load-u32 src (shl j 2))))
+             (nx i64 (f32-ne x x)) (ny i64 (f32-ne y y)))
+        (return (if (!= (bit-or nx ny) 0) (bit-and nx (- 1 ny)) (f32-gt x y)))))
+    ((= dt 1)
+      (let* ((x f64 (bits->f64 (load-u64 src (shl i 3)))) (y f64 (bits->f64 (load-u64 src (shl j 3))))
+             (nx i64 (f64-ne x x)) (ny i64 (f64-ne y y)))
+        (return (if (!= (bit-or nx ny) 0) (bit-and nx (- 1 ny)) (f64-gt x y)))))
+    ((= dt 2)
+      (let ((x i64 (shl (load-u32 src (shl i 2)) 32)) (y i64 (shl (load-u32 src (shl j 2)) 32)))
+        (return (if (> x y) 1 0))))
+    (t (return (if (> (load-u64 src (shl i 3)) (load-u64 src (shl j 3))) 1 0)))))
+
+;; Stable argsort of [outer, axis, inner]. Alternate workspaces between
+;; passes instead of copying each run back. Widths and end are byte offsets.
+(def mlops_argsort ((src (slice u8)) (dt i64) (axis i64) (inner i64) (desc i64)
+                    (a (slice u8 mut)) (b (slice u8 mut)) (out (slice u8 mut))) -> i64
+  (let ((n i64 (call-leaf order-span src dt out)))
+    ;; Bound 16*axis first. Then high(2*axis*inner) detects even the sign bit
+    ;; of the batch size without evaluating a signed product that might wrap.
+    (if (or (< n 0) (u> desc 1) (u> axis 0x07ffffffffffffff) (< inner 0)
+            (!= (umulh (shl axis 1) inner) 0)
+            (< (len a) 0) (< (len b) 0)
+            (and (!= (len a) 0) (slice-null? a)) (and (!= (len b) 0) (slice-null? b)))
+      (return -1))
+    (if (= n 0) (return 1))
+    ;; Prove progress and complete batches before touching either workspace.
+    (if (or (= axis 0) (= inner 0) (< (len a) (shl axis 4)) (< (len b) (shl axis 4))
+            (and (!= n (* axis inner)) (!= (mod n (* axis inner)) 0)))
+      (return -1)))
+  (let ((base i64 0) (step i64 (* axis inner)) (end i64 (shl axis 4)) (mask i64 (- 0 desc)))
+    (while (< base (shr (len out) 3))
+      (let ((pos i64 base))
+        (while (< pos (+ base inner))
+          (if (= axis 2)
+            ;; One stable compare suffices; read both keys before either store.
+            (let* ((next i64 (+ pos inner))
+                   (swap i64 (call-leaf order-pair src dt (if (= desc 0) pos next) (if (= desc 0) next pos))))
+              (put-u64! out (shl pos 3) swap)
+              (put-u64! out (shl (+ pos inner) 3) (- 1 swap)))
+            (let ((width i64 128))
+              (call-leaf order-runs src dt pos inner mask a end width)
+              (while (< width (- end width))
+                (call-leaf order-merge a b end width)
+                (call-leaf order-merge b a end (* width 2))
+                ;; The final pair of passes can cover more than INT64_MAX bytes.
+                (set! width (if (> width (shr end 2)) end (* width 4))))
+              (if (< width end)
+                (progn
+                  (call-leaf order-merge a b end width)
+                  (call-leaf order-scatter b end out pos inner))
+                (call-leaf order-scatter a end out pos inner))))
+          (set! pos (+ pos 1))))
+      (set! base (+ base step)))
+    (return 1)))
+
+;; Repeated pairs repeat the same transition, even for alternating values,
+;; NaNs or signed zeros. Extend the shortcut across a full group when possible.
+(def- count-f32 ((src (slice u8))) -> i64
+  (let ((count i64 1) (i i64 0))
+    (while (<= i (- (len src) 20))
+      (let* ((ab i64 (load-u64 src i))
+             (cd i64 (load-u64 src (+ i 8)))
+             (a f32 (bits->f32 (bit-and ab 0xffffffff)))
+             (b f32 (bits->f32 (shr ab 32)))
+             (e f32 (bits->f32 (load-u32 src (+ i 16)))))
+        (if (= ab cd)
+          (if (and (<= i (- (len src) 36)) (= ab (load-u64 src (+ i 16))) (= ab (load-u64 src (+ i 24))))
+            (progn
+              (set! i (+ i 16))
+              (set! e (bits->f32 (load-u32 src (+ i 16))))
+              (set! count (+ count (+ (* 7 (f32-ne a b)) (f32-ne b e)))))
+            (set! count (+ count (+ (* 3 (f32-ne a b)) (f32-ne b e)))))
+          (let ((c f32 (bits->f32 (bit-and cd 0xffffffff))) (d f32 (bits->f32 (shr cd 32))))
+            (set! count (+ count (+ (+ (f32-ne a b) (f32-ne b c)) (+ (f32-ne c d) (f32-ne d e))))))))
+      (set! i (+ i 16)))
+    (while (<= i (- (len src) 8))
+      (set! count (+ count (f32-ne (bits->f32 (load-u32 src i)) (bits->f32 (load-u32 src (+ i 4))))))
+      (set! i (+ i 4)))
+    (return count)))
+
+;; Count before the runtime allocates the exact result. IEEE inequality
+;; counts every NaN as a new run, but merges positive and negative zero.
+(def mlops_unique_count ((src (slice u8)) (dt i64)) -> i64
+  (if (u> dt 4) (return -1))
+  (let ((w i64 (at OrderWidth dt)))
+    (if (or (= w 0) (< (len src) 0) (!= (bit-and (len src) (- w 1)) 0)) (return -1)))
+  (if (= (len src) 0) (return 0))
+  (if (slice-null? src) (return -1))
+  (let ((count i64 1) (i i64 0))
+    (cond
+      ((= dt 0) (set! count (call-leaf count-f32 src)))
+      ((= dt 1)
+        ;; Fold four edges at a time without suppressing signaling comparisons.
+        (while (<= i (- (len src) 40))
+          (let ((a f64 (bits->f64 (load-u64 src i)))
+                (b f64 (bits->f64 (load-u64 src (+ i 8))))
+                (c f64 (bits->f64 (load-u64 src (+ i 16))))
+                (d f64 (bits->f64 (load-u64 src (+ i 24))))
+                (e f64 (bits->f64 (load-u64 src (+ i 32)))))
+            (if (and (= (f64->bits a) (f64->bits c)) (= (f64->bits b) (f64->bits d)))
+              (set! count (+ count (+ (* 3 (f64-ne a b)) (f64-ne b e))))
+              (set! count (+ count (+ (+ (f64-ne a b) (f64-ne b c)) (+ (f64-ne c d) (f64-ne d e)))))))
+          (set! i (+ i 32)))
+        (while (<= i (- (len src) 16))
+          (set! count (+ count (f64-ne (bits->f64 (load-u64 src i)) (bits->f64 (load-u64 src (+ i 8))))))
+          (set! i (+ i 8))))
+      ((= dt 2)
+        (while (<= i (- (len src) 8))
+          (set! count (+ count (if (!= (load-u32 src i) (load-u32 src (+ i 4))) 1 0)))
+          (set! i (+ i 4))))
+      (t
+        (while (<= i (- (len src) 16))
+          (set! count (+ count (if (!= (load-u64 src i) (load-u64 src (+ i 8))) 1 0)))
+          (set! i (+ i 8)))))
+    (return count)))
+
+;; Copy run heads verbatim, including zero signs and NaN payloads. A positive limit requests
+;; a prefix with exactly that many output slots. Zero requests all runs with a capacity preflight.
+(def mlops_unique_emit ((src (slice u8)) (dt i64) (out (slice u8 mut)) (limit i64)) -> i64
+  (if (or (u> dt 4) (< limit 0)) (return -1))
+  ;; A one-run prefix only needs the first raw word. Check both spans before the copy,
+  ;; including the unused tail's element boundary. No floating conversion or comparison.
+  (if (= limit 1)
+    (let ((w i64 (at OrderWidth dt)))
+      (if (or (= w 0) (!= (len out) w) (< (len src) w) (!= (bit-and (len src) (- w 1)) 0)
+              (slice-null? src) (slice-null? out))
+        (return -1))
+      (if (= w 4) (put-u32! out 0 (load-u32 src 0)) (put-u64! out 0 (load-u64 src 0)))
+      (return w)))
+  (let ((w i64 (at OrderWidth dt)))
+    (if (or (= w 0) (< (bit-or (len src) (len out)) 0)
+            (!= (bit-and (bit-or (len src) (len out)) (- w 1)) 0)
+            (and (!= (len out) 0) (slice-null? out)))
+      (return -1))
+    ;; Check the slot count without multiplying a caller-supplied limit. The runtime already
+    ;; counted the unchanged input before allocating this exact span. Return actual bytes written.
+    (if (and (> limit 0) (or (> (len out) (len src)) (!= limit (shr (len out) (if (= w 4) 2 3)))))
+      (return -1))
+    (if (= (len src) 0) (return 0))
+    (if (or (slice-null? src) (= (len out) 0)) (return -1))
+    (if (and (= limit 0) (< (len out) (len src)) (> (* w (call-leaf mlops_unique_count src dt)) (len out)))
+      (return -1)))
+  (let ((i i64 0) (k i64 0))
+    (if (or (= dt 0) (= dt 2))
+      (progn
+        (put-u32! out 0 (load-u32 src 0))
+        (set! k 4)
+        (if (= dt 0)
+          (let ((prev f32 (bits->f32 (load-u32 src 0))))
+            (while (and (< k (len out)) (<= i (- (len src) 8)))
+              (let* ((bits i64 (load-u32 src (+ i 4))) (x f32 (bits->f32 bits)))
+                (if (!= (f32-ne x prev) 0)
+                  (progn (put-u32! out k bits) (set! k (+ k 4))))
+                (set! prev x))
+              (set! i (+ i 4))))
+          (while (and (< k (len out)) (<= i (- (len src) 8)))
+            (let ((x i64 (load-u32 src (+ i 4))))
+              (if (!= x (load-u32 src i))
+                (progn (put-u32! out k x) (set! k (+ k 4)))))
+            (set! i (+ i 4)))))
+      (progn
+        (put-u64! out 0 (load-u64 src 0))
+        (set! k 8)
+        (if (= dt 1)
+          (while (and (< k (len out)) (<= i (- (len src) 16)))
+            (let ((x i64 (load-u64 src (+ i 8))))
+              (if (!= (f64-ne (bits->f64 x) (bits->f64 (load-u64 src i))) 0)
+                (progn (put-u64! out k x) (set! k (+ k 8)))))
+            (set! i (+ i 8)))
+          (while (and (< k (len out)) (<= i (- (len src) 16)))
+            (let ((x i64 (load-u64 src (+ i 8))))
+              (if (!= x (load-u64 src i))
+                (progn (put-u64! out k x) (set! k (+ k 8)))))
+            (set! i (+ i 8))))))
+    (return k)))
