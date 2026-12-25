@@ -39,33 +39,17 @@
   ;; 'lcall (12 slots <= 12 -> inline bump-alloc):       #('lcall loop-folded args l0 c0 l1 c1 lead trail nil meta nil)
 
   ;; Returns the maximum of two i64 values.
-  (def- max-i64 ((a i64) (b i64)) -> i64
-    (if (fx> a b) a b))
-
-  ;; Returns packed slot-10 metadata word: depth[0..19] | dirty[20] | has-cmt[21].
-  (def- pnode-meta ((pn any)) -> i64
-    (vec-ref pn 10))
-
+  (def- max-i64 ((a i64) (b i64)) -> i64 (if (fx> a b) a b))
+  ;; Returns packed slot-10 metadata word: depth[0..19] | dirty[20] | has-cmt[21] | flat-len[22..29] | fl-valid[30] | no-flat[31].
+  (def- pnode-meta ((pn any)) -> i64 (vec-ref pn 10))
   ;; Returns raw slot-11 form-tag/meta payload of a PNode (nil for 11-slot untagged PNodes).
-  (def pnode-fslot ((pn any)) -> any
-    (if (fx> (vec-len pn) 11) (vec-ref pn 11) nil))
-
+  (def pnode-fslot ((pn any)) -> any (if (fx> (vec-len pn) 11) (vec-ref pn 11) nil))
   ;; Returns parser-supplied form tag symbol of a PNode (or nil for untagged PNodes).
-  (def pnode-ftag ((pn any)) -> any
-    (if (fx> (vec-len pn) 11)
-      (let ((f (vec-ref pn 11))) (if (pairp f) (car f) f))
-      nil))
-
+  (def pnode-ftag ((pn any)) -> any (if (fx> (vec-len pn) 11) (let ((f (vec-ref pn 11))) (if (pairp f) (car f) f)) nil))
   ;; Returns parser-supplied form metadata of a PNode (or nil when absent).
-  (def pnode-fmeta ((pn any)) -> any
-    (if (fx> (vec-len pn) 11)
-      (let ((f (vec-ref pn 11))) (if (pairp f) (cdr f) nil))
-      nil))
-
+  (def pnode-fmeta ((pn any)) -> any (if (fx> (vec-len pn) 11) (let ((f (vec-ref pn 11))) (if (pairp f) (cdr f) nil)) nil))
   ;; Returns the cached O(1) S-expression nesting depth of a PNode (masks out metadata flag bits).
-  (def pnode-depth ((pn any)) -> i64
-    (fxand (pnode-meta pn) 1048575))
-
+  (def pnode-depth ((pn any)) -> i64 (fxand (pnode-meta pn) 1048575))
   ;; Clamps a PNode flat-width sum to 255 (255 = wide, commented, or multiline).
   (def- p-clamp-fl ((w i64)) -> i64 (if (fx>= w 255) 255 w))
 
@@ -76,7 +60,12 @@
       ((not (fx= (fxand m 2097152) 0)) 255)
       (t 256)))
 
-  ;; Tail-recursively computes packed (max-depth[0..19] | or-dirty[20] | or-has-cmt[21] | flat-len[22..29] | fl-valid[30]) across child PNodes.
+  ;; Inline 1-byte check avoiding cross-module call on 95% of atoms (`b0 != '"' && b0 != '|'`).
+  (def- p-atom-nf-bit ((s str)) -> i64
+    (let ((n (string-length s)))
+      (if (and (fx> n 0) (let ((b0 (byte s 0))) (or (fx= b0 34) (fx= b0 124)))) (em/atom-nf-bit s) 0)))
+
+  ;; Tail-recursively computes packed (max-depth[0..19] | or-dirty[20] | or-has-cmt[21] | flat-len[22..29] | fl-valid[30] | no-flat[31]).
   (def- max-pnode-meta ((items (list any)) (md i64) (fl i64) (w i64) (first bool)) -> i64
     (if (null items)
       (if (fx= w 256) (fxor md fl) (fxor 1073741824 (fxor md (fxor fl (fxshl (p-clamp-fl w) 22)))))
@@ -86,41 +75,41 @@
                    ((or (fx= w 256) (fx= cw 256)) 256)
                    ((or (fx>= w 255) (fx>= cw 255)) 255)
                    (t (fx+ w (fx+ cw (if first 0 1)))))))
-        (max-pnode-meta (cdr items) (max-i64 md (fxand m 1048575)) (fxor fl (fxand m 3145728)) nw nil))))
+        (max-pnode-meta (cdr items) (max-i64 md (fxand m 1048575)) (fxor fl (fxand m 2150629376)) nw nil))))
 
-  ;; Builds an 11-slot atom PNode from pre-encoded .aln text (inline bump-alloc, O(1) cached flat-len in bits 22..30).
+  ;; Builds an 11-slot atom PNode from pre-encoded .aln text (inline bump-alloc, O(1) cached flat-len + no-flat bit 31).
   (def p-atom ((s str) (l0 i64) (c0 i64) (l1 i64) (c1 i64) (mk str) (ms str) (lead any) (trail any)) -> any
     (let* ((hc (or (not (null lead)) (not (null trail))))
-           (meta (if hc 2097153 (fxor 1073741825 (fxshl (p-clamp-fl (len s)) 22)))))
+           (meta (if hc 2097153 (fxor (fxor 1073741825 (p-atom-nf-bit s)) (fxshl (p-clamp-fl (len s)) 22)))))
       (vec 'atom s l0 c0 l1 c1 mk ms lead trail meta)))
 
-  ;; Builds an 11-slot atom PNode from an already ASCII-folded symbol name (inline bump-alloc, O(1) cached flat-len).
+  ;; Builds an 11-slot atom PNode from an already ASCII-folded symbol name (inline bump-alloc, O(1) cached flat-len + no-flat bit 31).
   (def p-sym-folded ((fnm str) (l0 i64) (c0 i64) (l1 i64) (c1 i64) (mk str) (ms str) (lead any) (trail any)) -> any
     (let* ((es (sx/encode-sym-folded fnm))
            (hc (or (not (null lead)) (not (null trail))))
-           (meta (if hc 2097153 (fxor 1073741825 (fxshl (p-clamp-fl (len es)) 22)))))
+           (meta (if hc 2097153 (fxor (fxor 1073741825 (p-atom-nf-bit es)) (fxshl (p-clamp-fl (len es)) 22)))))
       (vec 'atom es l0 c0 l1 c1 mk ms lead trail meta)))
 
   ;; Builds an atom PNode encoding raw-name as a bar-safe folded .aln symbol.
   (def p-sym ((raw-name str) (l0 i64) (c0 i64) (l1 i64) (c1 i64) (mk str) (ms str) (lead any) (trail any)) -> any
     (p-sym-folded (sx/sym-ascii-fold raw-name) l0 c0 l1 c1 mk ms lead trail))
 
-  ;; Builds an 11-slot list PNode with O(direct children) cached depth + dirty + has-cmt + flat-len metadata (inline bump-alloc).
-  (def p-list ((items any) (l0 i64) (c0 i64) (l1 i64) (c1 i64) (mk str) (ms str) (lead any) (trail any)) -> any
+  ;; Computes packed list/form metadata word (depth | dirty | has-cmt | flat-len | fl-valid | no-flat) in O(direct children).
+  (def- p-list-meta ((items any) (lead any) (trail any)) -> i64
     (let* ((hc (or (not (null lead)) (not (null trail))))
            (cm (max-pnode-meta items 0 0 (if hc 255 2) t))
-           (sc (if hc 2097152 0))
-           (meta (fxor (fx+ 1 (fxand cm 1048575)) (fxor sc (fxand cm 2146435072)))))
-      (vec 'list items l0 c0 l1 c1 mk ms lead trail meta)))
+           (nf (if (and (not hc) (fx= (fxand cm 3223322624) 1073741824) (fx<= (fxand (fxshr cm 22) 255) 80))
+                 (em/list-nf-bit items) 0)))
+      (fxor (fx+ 1 (fxand cm 1048575)) (fxor (fxor (if hc 2097152 0) nf) (fxand cm 4293918720)))))
+
+  ;; Builds an 11-slot list PNode with O(direct children) cached depth + dirty + has-cmt + flat-len + no-flat bit 31.
+  (def p-list ((items any) (l0 i64) (c0 i64) (l1 i64) (c1 i64) (mk str) (ms str) (lead any) (trail any)) -> any
+    (vec 'list items l0 c0 l1 c1 mk ms lead trail (p-list-meta items lead trail)))
 
   ;; Builds a 12-slot tagged special-form list PNode carrying ftag and optional fmeta (inline bump-alloc).
   (def p-form ((ftag sym) (fmeta any) (items any) (l0 i64) (c0 i64) (l1 i64) (c1 i64)
                (mk str) (ms str) (lead any) (trail any)) -> any
-    (let* ((hc (or (not (null lead)) (not (null trail))))
-           (cm (max-pnode-meta items 0 0 (if hc 255 2) t))
-           (sc (if hc 2097152 0))
-           (meta (fxor (fx+ 1 (fxand cm 1048575)) (fxor sc (fxand cm 2146435072)))))
-      (vec 'list items l0 c0 l1 c1 mk ms lead trail meta (if (null fmeta) ftag (cons ftag fmeta)))))
+    (vec 'list items l0 c0 l1 c1 mk ms lead trail (p-list-meta items lead trail) (if (null fmeta) ftag (cons ftag fmeta))))
 
   ;; Builds an 11-slot comment-only PNode emitted without atoms or parentheses (inline bump-alloc).
   (def p-cmt ((cmts any) (l0 i64) (c0 i64)) -> any
@@ -131,7 +120,7 @@
     (let* ((hc (or (not (null lead)) (not (null trail))))
            (cm (max-pnode-meta items 0 0 (if hc 255 3) t))
            (sc (if hc 2097152 0))
-           (meta (fxor (fx+ 1 (fxand cm 1048575)) (fxor sc (fxand cm 2146435072)))))
+           (meta (fxor (fx+ 1 (fxand cm 1048575)) (fxor sc (fxand cm 4293918720)))))
       (vec 'vec items l0 c0 l1 c1 mk ms lead trail meta)))
 
   ;; Builds a 12-slot quoted PNode tagged 'quote-lit automatically (inline bump-alloc).
@@ -140,23 +129,28 @@
            (hc (or (not (null lead)) (not (null trail))))
            (sc (if hc 2097152 0))
            (cfl (if hc 255 (p-meta-fl im)))
-           (dm (fxor (fx+ 1 (fxand im 1048575)) (fxor sc (fxand im 3145728))))
+           (dm (fxor (fx+ 1 (fxand im 1048575)) (fxor sc (fxand im 2150629376))))
            (meta (if (fx= cfl 256) dm (fxor 1073741824 (fxor dm (fxshl (p-clamp-fl (fx+ 1 cfl)) 22))))))
       (vec 'quote inner l0 c0 l1 c1 mk ms lead trail meta 'quote-lit)))
 
-  ;; Builds an 11-slot raw sexp("...") PNode (inline bump-alloc).
+  ;; Builds an 11-slot raw sexp("...") PNode (inline bump-alloc; always sets bit 31 no-flat).
   (def p-raw ((raw-str str) (ends-cmt bool) (starts-hb bool) (l0 i64) (c0 i64) (l1 i64) (c1 i64) (mk str) (ms str) (lead any) (trail any)) -> any
     (let* ((hc (or (not (null lead)) (not (null trail))))
            (fl (if (or hc ends-cmt starts-hb (fx>= (bytes-find-byte raw-str 0 10) 0)) 255 (p-clamp-fl (len raw-str))))
-           (meta (fxor 1073741825 (fxor (if hc 2097152 0) (fxshl fl 22)))))
+           (meta (fxor 3221225473 (fxor (if hc 2097152 0) (fxshl fl 22)))))
       (vec 'raw (vec raw-str ends-cmt starts-hb) l0 c0 l1 c1 mk ms lead trail meta)))
 
-  ;; Wraps an already-constructed EmitNode (from parse_types) as a 12-slot pass-through PNode (inline bump-alloc, dirty bit 20).
+  ;; Adopts an already-constructed EmitNode as a clean (bit-20 == 0!) PNode: zero-alloc for plain unmapped atoms,
+  ;; and 12-slot `'quote-lit`/`'emit-clean` pass-through otherwise so `pnode->emit` skips dirty re-walking.
   (def p-emit ((en any)) -> any
-    (let* ((em (if (fx> (vec-len en) 10) (vec-ref en 10) 1))
-           (meta (fxor (fxand em 2146435071) 1048576)))
-      (vec 'emit en (at en 2) (at en 3) (at en 4) (at en 5) (at en 6) (at en 7) (at en 8) (at en 9)
-           meta (if (eq (at en 0) 'quote) 'quote-lit nil))))
+    (let ((em (if (fx> (vec-len en) 10) (vec-ref en 10) 1))
+          (k (vec-ref en 0))
+          ((mk str) (vec-ref en 6)))
+      (if (and (eq k 'atom) (null (vec-ref en 8)) (fx= (string-length mk) 0))
+        en
+        (vec k (vec-ref en 1) (vec-ref en 2) (vec-ref en 3) (vec-ref en 4) (vec-ref en 5)
+             mk (vec-ref en 7) (vec-ref en 8) (vec-ref en 9)
+             (fxand em -1048577) (if (eq k 'quote) 'quote-lit 'emit-clean)))))
 
   ;; Builds a 12-slot placeholder tail-call PNode for an enclosing loop binder (inline bump-alloc, dirty bit 20).
   (def p-lcall ((loop-folded str) (args any) (l0 i64) (c0 i64) (l1 i64) (c1 i64) (lead any) (trail any)) -> any
@@ -251,32 +245,23 @@
 
   ;; Returns the reversed list of lifted helper PNodes in acc.
   (def acc-helpers ((acc any)) -> any (vec-ref acc 0))
-
   ;; Returns the reversed list of ALMAP1 loop records in acc.
   (def acc-recs ((acc any)) -> any (vec-ref acc 1))
-
   ;; Returns the map of allocated helper names in acc.
   (def acc-used ((acc any)) -> any (vec-ref acc 2))
-
   ;; Returns the reversed list of captured variable folded names in acc.
   (def acc-fvs ((acc any)) -> any (vec-ref acc 3))
-
   ;; Returns the map of inner binder names seen inside the current loop body.
   (def acc-binders ((acc any)) -> any (vec-ref acc 5))
-
   ;; Returns the monotonic count of 'lcall placeholders emitted into acc.
   (def acc-lcall-count ((acc any)) -> i64 (vec-ref acc 6))
-
   ;; Returns the per-prefix next-index HAMT map in acc.
   (def acc-pidx ((acc any)) -> any (vec-ref acc 7))
-
   ;; Returns the persistent 4-map type property cache in acc.
   (def acc-cache4 ((acc any)) -> any (vec-ref acc 8))
-
   ;; Returns a copy of acc with updated 4-map type property cache c4.
   (def acc-with-cache4 ((acc any) (c4 any)) -> any
     (vec (at acc 0) (at acc 1) (at acc 2) (at acc 3) (at acc 4) (at acc 5) (at acc 6) (at acc 7) c4 (at acc 9)))
-
   ;; Returns the list of loop-body TyAst annotations collected in acc (for effect-variable extraction).
   (def acc-ty-anns ((acc any)) -> any (vec-ref acc 9))
 
@@ -543,20 +528,33 @@
         (and (eq open-k 'lbrace) (eq k 'hash-lbrace))
         (and (eq open-k 'lbrack) (eq k 'hash-lbrack))))
 
-  ;; Zero-alloc index scan skipping one balanced group over typed token vector toks[i..n) with pre-resolved alt-open.
-  (def- skip-balanced-vec ((toks (vec lx/Tok)) (i i64) (n i64) (open-k sym) (alt-open sym) (close-k sym) (depth i64)) -> i64
+  ;; 4-arg register-only `{...}`/`#{...}` balanced-group scanner (95% of prescan skips; zero stack args).
+  (def- skip-braces-vec ((toks (vec lx/Tok)) (i i64) (n i64) (depth i64)) -> i64
     (if (fx>= i n)
       (if (fx> n 0) (fx- n 1) 0)
       (let ((k (lx/tok-kind (vec-ref toks i))))
         (cond
-          ((eq k close-k)
-           (if (fx<= depth 1)
-             (if (fx< (fx+ i 1) n) (fx+ i 1) i)
-             (skip-balanced-vec toks (fx+ i 1) n open-k alt-open close-k (fx- depth 1))))
-          ((or (eq k open-k) (eq k alt-open))
-           (skip-balanced-vec toks (fx+ i 1) n open-k alt-open close-k (fx+ depth 1)))
+          ((eq k 'rbrace) (if (fx<= depth 1) (if (fx< (fx+ i 1) n) (fx+ i 1) i) (skip-braces-vec toks (fx+ i 1) n (fx- depth 1))))
+          ((or (eq k 'lbrace) (eq k 'hash-lbrace)) (skip-braces-vec toks (fx+ i 1) n (fx+ depth 1)))
           ((eq k 'eof) i)
-          (t (skip-balanced-vec toks (fx+ i 1) n open-k alt-open close-k depth))))))
+          (t (skip-braces-vec toks (fx+ i 1) n depth))))))
+
+  ;; Zero-alloc index scan skipping one balanced group over typed token vector toks[i..n) with pre-resolved alt-open.
+  (def- skip-balanced-vec ((toks (vec lx/Tok)) (i i64) (n i64) (open-k sym) (alt-open sym) (close-k sym) (depth i64)) -> i64
+    (cond
+      ((eq open-k 'lbrace) (skip-braces-vec toks i n depth))
+      ((fx>= i n) (if (fx> n 0) (fx- n 1) 0))
+      (t
+       (let ((k (lx/tok-kind (vec-ref toks i))))
+         (cond
+           ((eq k close-k)
+            (if (fx<= depth 1)
+              (if (fx< (fx+ i 1) n) (fx+ i 1) i)
+              (skip-balanced-vec toks (fx+ i 1) n open-k alt-open close-k (fx- depth 1))))
+           ((or (eq k open-k) (eq k alt-open))
+            (skip-balanced-vec toks (fx+ i 1) n open-k alt-open close-k (fx+ depth 1)))
+           ((eq k 'eof) i)
+           (t (skip-balanced-vec toks (fx+ i 1) n open-k alt-open close-k depth)))))))
 
   ;; Skips one balanced {...}/#{...}, (...), or [...]/#[...] group starting at the opening delimiter (zero-alloc when pend=nil).
   (def- skip-balanced ((ps any) (open-k sym) (close-k sym) (depth i64)) -> any
@@ -1374,110 +1372,93 @@
                              (at a 2) (at a 3) (at a 4) (at a 5) (at a 6) (at a 7) (at a 8) (at a 9))))
             (rewrite-match-arms-loop (cdr arms) target hsym cap-args rmap sh (cons a1 acc)))))))
 
+  ;; Reconstructs a tagged PNode preserving span, ALMAP1 fields, and comments from `pn` with rewritten `items`.
+  (def- rebuild-pform ((pn any) (ftag sym) (fmeta any) (items any)) -> any
+    (p-form ftag fmeta items (at pn 2) (at pn 3) (at pn 4) (at pn 5) (at pn 6) (at pn 7) (at pn 8) (at pn 9)))
+
   ;; Rewrites a list PNode dispatching exclusively on parser-supplied ftag and fmeta (slot 11).
   (def- rewrite-list-form ((pn any) (target str) (hsym str) (cap-args (list any)) (rmap any) (sh any)) -> any
-    (let ((items (at pn 1))
-          (ftag (pnode-ftag pn))
-          (fmeta (pnode-fmeta pn)))
+    (let ((items (at pn 1)) (ftag (pnode-ftag pn)) (fmeta (pnode-fmeta pn)))
       (cond
         ((or (eq ftag 'quote-lit) (eq ftag 'const-ref)) pn)
         ((eq ftag 'cond-form)
-         (let ((new-items (cons (car items) (rewrite-body-list (cdr items) target hsym cap-args rmap sh))))
-           (p-form ftag fmeta new-items (at pn 2) (at pn 3) (at pn 4) (at pn 5) (at pn 6) (at pn 7) (at pn 8) (at pn 9))))
+         (rebuild-pform pn ftag fmeta (cons (car items) (rewrite-body-list (cdr items) target hsym cap-args rmap sh))))
         ((eq ftag 'cond-clause)
-         (let ((new-items (rewrite-body-list items target hsym cap-args rmap sh)))
-           (p-form ftag fmeta new-items (at pn 2) (at pn 3) (at pn 4) (at pn 5) (at pn 6) (at pn 7) (at pn 8) (at pn 9))))
+         (rebuild-pform pn ftag fmeta (rewrite-body-list items target hsym cap-args rmap sh)))
         ((eq ftag 'let-star)
-         (let* ((bl (car (cdr items)))
-                (rb (rewrite-let-star-binds (at bl 1) target hsym cap-args rmap sh nil))
-                (bl1 (p-list (at rb 0) (at bl 2) (at bl 3) (at bl 4) (at bl 5) (at bl 6) (at bl 7) (at bl 8) (at bl 9)))
-                (new-items (cons (car items) (cons bl1 (rewrite-body-list (cdr (cdr items)) target hsym cap-args rmap (at rb 1))))))
-           (p-form ftag fmeta new-items (at pn 2) (at pn 3) (at pn 4) (at pn 5) (at pn 6) (at pn 7) (at pn 8) (at pn 9))))
+         (let* ((bl (car (cdr items))) (rb (rewrite-let-star-binds (at bl 1) target hsym cap-args rmap sh nil))
+                (bl1 (p-list (at rb 0) (at bl 2) (at bl 3) (at bl 4) (at bl 5) (at bl 6) (at bl 7) (at bl 8) (at bl 9))))
+           (rebuild-pform pn ftag fmeta (cons (car items) (cons bl1 (rewrite-body-list (cdr (cdr items)) target hsym cap-args rmap (at rb 1)))))))
         ((or (eq ftag 'let-par) (eq ftag 'par-let))
-         (let* ((bl (car (cdr items)))
-                (rb (rewrite-par-binds (at bl 1) target hsym cap-args rmap sh sh nil))
-                (bl1 (p-list (at rb 0) (at bl 2) (at bl 3) (at bl 4) (at bl 5) (at bl 6) (at bl 7) (at bl 8) (at bl 9)))
-                (new-items (cons (car items) (cons bl1 (rewrite-body-list (cdr (cdr items)) target hsym cap-args rmap (at rb 1))))))
-           (p-form ftag fmeta new-items (at pn 2) (at pn 3) (at pn 4) (at pn 5) (at pn 6) (at pn 7) (at pn 8) (at pn 9))))
+         (let* ((bl (car (cdr items))) (rb (rewrite-par-binds (at bl 1) target hsym cap-args rmap sh sh nil))
+                (bl1 (p-list (at rb 0) (at bl 2) (at bl 3) (at bl 4) (at bl 5) (at bl 6) (at bl 7) (at bl 8) (at bl 9))))
+           (rebuild-pform pn ftag fmeta (cons (car items) (cons bl1 (rewrite-body-list (cdr (cdr items)) target hsym cap-args rmap (at rb 1)))))))
         ((eq ftag 'bind-form)
-         (let* ((tl (car (cdr items)))
-                (expr1 (rewrite-body (car (cdr (cdr items))) target hsym cap-args rmap sh))
-                (sh1 (shadow-param-list (at tl 1) sh))
-                (new-items (cons (car items) (cons tl (cons expr1 (rewrite-body-list (cdr (cdr (cdr items))) target hsym cap-args rmap sh1))))))
-           (p-form ftag fmeta new-items (at pn 2) (at pn 3) (at pn 4) (at pn 5) (at pn 6) (at pn 7) (at pn 8) (at pn 9))))
+         (let* ((tl (car (cdr items))) (expr1 (rewrite-body (car (cdr (cdr items))) target hsym cap-args rmap sh))
+                (sh1 (shadow-param-list (at tl 1) sh)))
+           (rebuild-pform pn ftag fmeta (cons (car items) (cons tl (cons expr1 (rewrite-body-list (cdr (cdr (cdr items))) target hsym cap-args rmap sh1)))))))
         ((eq ftag 'lambda-form)
-         (let* ((pl (car (cdr items)))
-                (sh1 (shadow-param-list (at pl 1) sh))
-                (new-items (cons (car items) (cons pl (rewrite-body-list (cdr (cdr items)) target hsym cap-args rmap sh1)))))
-           (p-form ftag fmeta new-items (at pn 2) (at pn 3) (at pn 4) (at pn 5) (at pn 6) (at pn 7) (at pn 8) (at pn 9))))
+         (let* ((pl (car (cdr items))) (sh1 (shadow-param-list (at pl 1) sh)))
+           (rebuild-pform pn ftag fmeta (cons (car items) (cons pl (rewrite-body-list (cdr (cdr items)) target hsym cap-args rmap sh1))))))
         ((or (eq ftag 'if-some) (eq ftag 'when-some))
-         (let* ((bp (car (cdr items)))
-                (bvar (car (at bp 1)))
+         (let* ((bp (car (cdr items))) (bvar (car (at bp 1)))
                 (bexp (rewrite-body (car (cdr (at bp 1))) target hsym cap-args rmap sh))
                 (bp1 (p-list (list bvar bexp) (at bp 2) (at bp 3) (at bp 4) (at bp 5) (at bp 6) (at bp 7) (at bp 8) (at bp 9)))
-                (bfn (binder-lhs-fold bvar))
-                (sh1 (if (fx> (len bfn) 0) (put sh bfn t) sh))
-                (rest (cdr (cdr items)))
-                (new-items
-                  (if (and (eq ftag 'if-some) (not (null rest)) (not (null (cdr rest))))
-                    (list (car items) bp1
-                          (rewrite-body (car rest) target hsym cap-args rmap sh1)
-                          (rewrite-body (car (cdr rest)) target hsym cap-args rmap sh))
-                    (cons (car items) (cons bp1 (rewrite-body-list rest target hsym cap-args rmap sh1))))))
-           (p-form ftag fmeta new-items (at pn 2) (at pn 3) (at pn 4) (at pn 5) (at pn 6) (at pn 7) (at pn 8) (at pn 9))))
+                (bfn (binder-lhs-fold bvar)) (sh1 (if (fx> (len bfn) 0) (put sh bfn t) sh)) (rest (cdr (cdr items))))
+           (rebuild-pform pn ftag fmeta
+             (if (and (eq ftag 'if-some) (not (null rest)) (not (null (cdr rest))))
+               (list (car items) bp1 (rewrite-body (car rest) target hsym cap-args rmap sh1)
+                     (rewrite-body (car (cdr rest)) target hsym cap-args rmap sh))
+               (cons (car items) (cons bp1 (rewrite-body-list rest target hsym cap-args rmap sh1)))))))
         ((or (eq ftag 'if-match) (eq ftag 'when-match))
-         (let* ((pat (car (cdr items)))
-                (expr1 (rewrite-body (car (cdr (cdr items))) target hsym cap-args rmap sh))
-                (sh1 (add-str-list-shadow fmeta sh))
-                (rest (cdr (cdr (cdr items))))
-                (new-items
-                  (if (and (eq ftag 'if-match) (not (null rest)) (not (null (cdr rest))))
-                    (list (car items) pat expr1
-                          (rewrite-body (car rest) target hsym cap-args rmap sh1)
-                          (rewrite-body (car (cdr rest)) target hsym cap-args rmap sh))
-                    (cons (car items) (cons pat (cons expr1 (rewrite-body-list rest target hsym cap-args rmap sh1)))))))
-           (p-form ftag fmeta new-items (at pn 2) (at pn 3) (at pn 4) (at pn 5) (at pn 6) (at pn 7) (at pn 8) (at pn 9))))
+         (let* ((pat (car (cdr items))) (expr1 (rewrite-body (car (cdr (cdr items))) target hsym cap-args rmap sh))
+                (sh1 (add-str-list-shadow fmeta sh)) (rest (cdr (cdr (cdr items)))))
+           (rebuild-pform pn ftag fmeta
+             (if (and (eq ftag 'if-match) (not (null rest)) (not (null (cdr rest))))
+               (list (car items) pat expr1 (rewrite-body (car rest) target hsym cap-args rmap sh1)
+                     (rewrite-body (car (cdr rest)) target hsym cap-args rmap sh))
+               (cons (car items) (cons pat (cons expr1 (rewrite-body-list rest target hsym cap-args rmap sh1))))))))
         ((eq ftag 'match-form)
          (let* ((scrut (rewrite-body (car (cdr items)) target hsym cap-args rmap sh))
-                (arms (rewrite-match-arms-loop (cdr (cdr items)) target hsym cap-args rmap sh nil))
-                (new-items (cons (car items) (cons scrut arms))))
-           (p-form ftag fmeta new-items (at pn 2) (at pn 3) (at pn 4) (at pn 5) (at pn 6) (at pn 7) (at pn 8) (at pn 9))))
+                (arms (rewrite-match-arms-loop (cdr (cdr items)) target hsym cap-args rmap sh nil)))
+           (rebuild-pform pn ftag fmeta (cons (car items) (cons scrut arms)))))
         ((eq ftag 'match-arm)
-         (let* ((sh1 (add-str-list-shadow fmeta sh))
-                (new-items (cons (car items) (rewrite-body-list (cdr items) target hsym cap-args rmap sh1))))
-           (p-form ftag fmeta new-items (at pn 2) (at pn 3) (at pn 4) (at pn 5) (at pn 6) (at pn 7) (at pn 8) (at pn 9))))
+         (let ((sh1 (add-str-list-shadow fmeta sh)))
+           (rebuild-pform pn ftag fmeta (cons (car items) (rewrite-body-list (cdr items) target hsym cap-args rmap sh1)))))
         (t
          (p-list (rewrite-body-list items target hsym cap-args rmap sh)
                  (at pn 2) (at pn 3) (at pn 4) (at pn 5) (at pn 6) (at pn 7) (at pn 8) (at pn 9))))))
 
   ;; Hygienically rewrites free capture references and 'lcall placeholders inside a loop body PNode tree.
   (def- rewrite-body ((pn any) (target str) (hsym str) (cap-args (list any)) (rmap any) (sh any)) -> any
-    (let ((tag (at pn 0)))
-      (cond
-        ((eq tag 'atom)
-         (let ((mk (at pn 6))
-               (ms (at pn 7)))
-           (if (and (or (equal mk "U") (equal mk "C"))
-                    (has rmap ms)
-                    (not (has sh ms)))
-             (let ((cnm (get rmap ms)))
-               (p-sym cnm (at pn 2) (at pn 3) (at pn 4) (at pn 5) mk (sx/sym-ascii-fold cnm) (at pn 8) (at pn 9)))
-             pn)))
-        ((eq tag 'lcall)
-         (if (equal (at pn 1) target)
-           (let* ((l0 (at pn 3))
-                  (c0 (at pn 4))
-                  (l1 (at pn 5))
-                  (c1 (at pn 6))
-                  (h-atom (p-sym hsym l0 c0 l0 (fx+ c0 1) "C" (sx/sym-ascii-fold hsym) nil nil))
-                  (args1 (rewrite-body-list (at pn 2) target hsym cap-args rmap sh)))
-             (p-list (cons h-atom (append-pnodes cap-args args1)) l0 c0 l1 c1 "" "" (at pn 7) (at pn 8)))
-           pn))
-        ((eq tag 'list) (rewrite-list-form pn target hsym cap-args rmap sh))
-        ((eq tag 'vec)
-         (p-vec (rewrite-body-list (at pn 1) target hsym cap-args rmap sh)
-                (at pn 2) (at pn 3) (at pn 4) (at pn 5) (at pn 6) (at pn 7) (at pn 8) (at pn 9)))
-        (t pn))))
+    (if (eq (pnode-ftag pn) 'emit-clean)
+      pn
+      (let ((tag (at pn 0)))
+        (cond
+          ((eq tag 'atom)
+           (let ((mk (at pn 6))
+                 (ms (at pn 7)))
+             (if (and (or (equal mk "U") (equal mk "C"))
+                      (has rmap ms)
+                      (not (has sh ms)))
+               (let ((cnm (get rmap ms)))
+                 (p-sym cnm (at pn 2) (at pn 3) (at pn 4) (at pn 5) mk (sx/sym-ascii-fold cnm) (at pn 8) (at pn 9)))
+               pn)))
+          ((eq tag 'lcall)
+           (if (equal (at pn 1) target)
+             (let* ((l0 (at pn 3))
+                    (c0 (at pn 4))
+                    (l1 (at pn 5))
+                    (c1 (at pn 6))
+                    (h-atom (p-sym hsym l0 c0 l0 (fx+ c0 1) "C" (sx/sym-ascii-fold hsym) nil nil))
+                    (args1 (rewrite-body-list (at pn 2) target hsym cap-args rmap sh)))
+               (p-list (cons h-atom (append-pnodes cap-args args1)) l0 c0 l1 c1 "" "" (at pn 7) (at pn 8)))
+             pn))
+          ((eq tag 'list) (rewrite-list-form pn target hsym cap-args rmap sh))
+          ((eq tag 'vec)
+           (p-vec (rewrite-body-list (at pn 1) target hsym cap-args rmap sh)
+                  (at pn 2) (at pn 3) (at pn 4) (at pn 5) (at pn 6) (at pn 7) (at pn 8) (at pn 9)))
+          (t pn)))))
 
   ;; Tail-recursively maps rewrite-body over xs into reverse accumulator acc.
   (def- rewrite-body-list-loop ((xs (list any)) (target str) (hsym str) (cap-args (list any))

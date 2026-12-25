@@ -120,10 +120,10 @@
 
   ;; ---- Expression printer (O(output) rope-based) ----
 
-  ;; Prints a list of expressions at min-prec 0 joined by ", " as a rope (returns "" for empty, nil on error).
+  ;; Prints a list of expressions at min-prec 0 joined by ", " as a rope (returns "" for empty, nil on error; zero double-reverse).
   (def- print-expr-list ((xs list) (indent i64) (acc list)) -> (? any)
     (if (null xs)
-      (ph/rope-join (reverse acc) ", ")
+      (ph/rope-join-rev-list acc ", ")
       (let ((s (print-expr (car xs) indent 0)))
         (if s (print-expr-list (cdr xs) indent (cons s acc)) nil))))
 
@@ -188,19 +188,19 @@
                    nil)))
               (t nil)))))))
 
-  ;; Prints a list of let* bindings as indented rope lines.
+  ;; Prints a list of let* bindings as reversed indented rope lines (consumed directly by rope-join-rev-list).
   (def- print-let-star-binds ((bs list) (indent i64) (acc list)) -> (? list)
     (if (null bs)
-      (reverse acc)
+      acc
       (let ((s (print-binding (car bs) indent t)))
         (if s
           (print-let-star-binds (cdr bs) indent (cons (ph/rope-cat2 (ph/print-spaces indent) s) acc))
           nil))))
 
-  ;; Prints a list of let_par / par_let bindings as ropes.
+  ;; Prints a list of let_par / par_let bindings as reversed ropes (consumed directly by rope-join-rev-list).
   (def- print-par-binds ((bs list) (indent i64) (acc list)) -> (? list)
     (if (null bs)
-      (reverse acc)
+      acc
       (let ((s (print-binding (car bs) indent nil)))
         (if s (print-par-binds (cdr bs) indent (cons s acc)) nil))))
 
@@ -224,10 +224,10 @@
                nil)))
           (t nil)))))
 
-  ;; Prints body statements of a block as ropes, adding ';' between non-final statements.
+  ;; Prints body statements of a block as reversed ropes (consumed directly by rope-join-rev-list), adding ';' between non-final statements.
   (def- print-body-stmts ((xs list) (indent i64) (acc list)) -> (? list)
     (if (null xs)
-      (reverse acc)
+      acc
       (let* ((nd (car xs))
              (is-last (null (cdr xs)))
              (s (print-expr nd indent 0)))
@@ -260,7 +260,7 @@
         (t
          (let ((lines (print-body-stmts body inner nil)))
            (if lines
-             (ph/rope-cat3 "{\n" (ph/rope-join lines "\n") (cat "\n" ind "}"))
+             (ph/rope-cat3 "{\n" (ph/rope-join-rev-list lines "\n") (cat "\n" ind "}"))
              nil))))))
 
   ;; Prints (let* (binds...) body...) as a rope "{ let ...; body... }".
@@ -279,8 +279,8 @@
                  (blines (print-let-star-binds blist inner nil))
                  (slines (print-body-stmts body inner nil)))
             (if (and blines slines)
-              (ph/rope-cat4 "{\n" (ph/rope-join blines "\n") "\n"
-                            (ph/rope-cat2 (ph/rope-join slines "\n")
+              (ph/rope-cat4 "{\n" (ph/rope-join-rev-list blines "\n") "\n"
+                            (ph/rope-cat2 (ph/rope-join-rev-list slines "\n")
                                           (cat "\n" (ph/print-spaces indent) "}")))
               nil))))))
 
@@ -300,7 +300,7 @@
             (if (and vs (pairp vs) es slines)
               (ph/rope-cat4 (cat "{\n" (ph/print-spaces inner) "let (" (ph/join-strs vs ", ") ") = ")
                             es ";\n"
-                            (ph/rope-cat2 (ph/rope-join slines "\n")
+                            (ph/rope-cat2 (ph/rope-join-rev-list slines "\n")
                                           (cat "\n" (ph/print-spaces indent) "}")))
               nil))))))
 
@@ -311,10 +311,10 @@
       ((null (cdr body)) (print-expr (car body) indent 0))
       (t (print-braced-body body indent t))))
 
-  ;; Prints cond clauses as ropes (NEVER emitting '_ =>'; rejecting 1-element test-only clauses).
+  ;; Prints cond clauses as reversed ropes (NEVER emitting '_ =>'; rejecting 1-element test-only clauses).
   (def- print-cond-clauses ((cs list) (indent i64) (acc list)) -> (? list)
     (if (null cs)
-      (reverse acc)
+      acc
       (let ((cl (car cs)))
         (if (not (eq (sx/snode-tag cl) 'list))
           nil
@@ -335,10 +335,10 @@
                                             acc))
                   nil))))))))
 
-  ;; Prints case clauses as ropes (falling back on '(t d)'; preserving 'else => d' and '(get)' vs 'get').
+  ;; Prints case clauses as reversed ropes (falling back on '(t d)'; preserving 'else => d' and '(get)' vs 'get').
   (def- print-case-clauses ((cs list) (indent i64) (acc list)) -> (? list)
     (if (null cs)
-      (reverse acc)
+      acc
       (let ((cl (car cs)))
         (if (not (eq (sx/snode-tag cl) 'list))
           nil
@@ -358,10 +358,10 @@
                                             acc))
                   nil))))))))
 
-  ;; Prints match clauses as ropes (preserving 'else => body' vs '_ => body').
+  ;; Prints match clauses as reversed ropes (preserving 'else => body' vs '_ => body').
   (def- print-match-clauses ((cs list) (indent i64) (acc list)) -> (? list)
     (if (null cs)
-      (reverse acc)
+      acc
       (let ((cl (car cs)))
         (if (not (eq (sx/snode-tag cl) 'list))
           nil
@@ -453,7 +453,7 @@
               (maybe-paren
                 (if (null bs)
                   (ph/rope-cat3 kw " {} " body)
-                  (ph/rope-cat4 kw " { " (ph/rope-join bs ", ") (ph/rope-cat2 " } " body)))
+                  (ph/rope-cat4 kw " { " (ph/rope-join-rev-list bs ", ") (ph/rope-cat2 " } " body)))
                 0 min-prec)
               nil))))))
 
@@ -547,7 +547,7 @@
         ((equal h "cond")
          (let ((cs (print-cond-clauses args inner nil)))
            (if (and cs (pairp cs))
-             (maybe-paren (ph/rope-cat3 "cond {\n" (ph/rope-join cs "\n") (cat "\n" ind "}")) 0 min-prec)
+             (maybe-paren (ph/rope-cat3 "cond {\n" (ph/rope-join-rev-list cs "\n") (cat "\n" ind "}")) 0 min-prec)
              nil)))
         ((equal h "case")
          (if (fx< nargs 2)
@@ -556,7 +556,7 @@
                  (cs (print-case-clauses (cdr args) inner nil)))
              (if (and sc cs)
                (maybe-paren
-                 (ph/rope-cat4 "case " sc " {\n" (ph/rope-cat2 (ph/rope-join cs "\n") (cat "\n" ind "}")))
+                 (ph/rope-cat4 "case " sc " {\n" (ph/rope-cat2 (ph/rope-join-rev-list cs "\n") (cat "\n" ind "}")))
                  0 min-prec)
                nil))))
         ((equal h "match")
@@ -566,7 +566,7 @@
                  (cs (print-match-clauses (cdr args) inner nil)))
              (if (and sc cs)
                (maybe-paren
-                 (ph/rope-cat4 "match " sc " {\n" (ph/rope-cat2 (ph/rope-join cs "\n") (cat "\n" ind "}")))
+                 (ph/rope-cat4 "match " sc " {\n" (ph/rope-cat2 (ph/rope-join-rev-list cs "\n") (cat "\n" ind "}")))
                  0 min-prec)
                nil))))
         ((equal h "lambda")

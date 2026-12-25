@@ -200,7 +200,7 @@
   (def- pn-strip-lead ((pn any)) -> any
     (let ((tag (at pn 0)))
       (cond
-        ((eq tag 'emit) pn)
+        ((or (eq tag 'emit) (eq (pl/pnode-ftag pn) 'emit-clean)) pn)
         ((eq tag 'lcall)
          (vec 'lcall (at pn 1) (at pn 2) (at pn 3) (at pn 4) (at pn 5) (at pn 6)
               nil (at pn 8) (at pn 9) (at pn 10) (pl/pnode-fslot pn)))
@@ -528,6 +528,16 @@
                 (vec pn (pt/ps-with-depth (vec-ref r 1) d) (vec-ref r 2)))))))
         (t (parse-postfix ps env acc tail-p)))))
 
+  ;; Inline 0..3-element list reversal before falling back to `reverse` (eliminates ~80% of `rt_b_reverse` calls in `parse-arg-list`).
+  (def- rev-args-fast ((xs (list any))) -> (list any)
+    (if (null xs) nil
+      (let ((r1 (cdr xs)))
+        (if (null r1) xs
+          (let ((r2 (cdr r1)))
+            (if (null r2) (cons (car r1) (cons (car xs) nil))
+              (let ((r3 (cdr r2)))
+                (if (null r3) (cons (car r2) (cons (car r1) (cons (car xs) nil))) (reverse xs)))))))))
+
   ;; Parses comma-separated argument expressions until stop-kind (rparen or rbrack), preserving interior comments (single tok read).
   (def- parse-arg-list ((ps pt/ParseState) (env any) (acc any) (stop sym) (items (list any))) -> any
     (let ((tok (pt/ps-cur ps)))
@@ -540,7 +550,7 @@
                             ((null c-lead) items)
                             ((not (null items)) (cons (pn-append-trail (car items) c-lead nil) (cdr items)))
                             (t (list (pl/p-cmt c-lead el0 ec0))))))
-          (vec (reverse items-out) el0 ec1 (lx/tok-trail tok) (pt/ps-next ps) acc))
+          (vec (rev-args-fast items-out) el0 ec1 (lx/tok-trail tok) (pt/ps-next ps) acc))
         (p-let* ((:try r (parse-expr ps env acc nil))
                  (arg0 (vec-ref r 0))
                  (ps1 (vec-ref r 1))
@@ -556,12 +566,12 @@
                (if (eq (lx/tok-kind t2) stop)
                  (let* ((c-lead (lx/tok-lead t2))
                         (items2 (if (null c-lead) items1 (cons (pn-append-trail arg1 c-lead nil) items))))
-                   (vec (reverse items2) (lx/tok-line t2) (fx+ (lx/tok-col t2) (fx- (lx/tok-end t2) (lx/tok-start t2)))
+                   (vec (rev-args-fast items2) (lx/tok-line t2) (fx+ (lx/tok-col t2) (fx- (lx/tok-end t2) (lx/tok-start t2)))
                         (lx/tok-trail t2) (pt/ps-next ps2) acc1))
                  (parse-arg-list ps2 env acc1 stop items1))))
             ((eq k1 stop)
              (let ((arg1 (pn-append-trail arg0 (lx/tok-lead t1) nil)))
-               (vec (reverse (cons arg1 items)) (lx/tok-line t1) (fx+ (lx/tok-col t1) (fx- (lx/tok-end t1) (lx/tok-start t1)))
+               (vec (rev-args-fast (cons arg1 items)) (lx/tok-line t1) (fx+ (lx/tok-col t1) (fx- (lx/tok-end t1) (lx/tok-start t1)))
                     (lx/tok-trail t1) (pt/ps-next ps1) acc1)))
             (t (pt/p-fail ps1 (if (eq stop 'rparen) "expected ',' or ')' in argument list" "expected ',' or ']' in vector"))))))))
 
@@ -864,7 +874,7 @@
                   (at ra 4) (pl/acc-inc-lcall (at ra 5)))))))))
 
   ;; Resolves an identifier or qualified name in expression position; bare 'ident uses single-tok read + env-fast-bare-ident.
-  (def- parse-ident-expr ((ps any) (env any) (acc any) (tail-p bool)) -> any
+  (def- parse-ident-expr ((ps pt/ParseState) (env any) (acc any) (tail-p bool)) -> any
     (let* ((tok (pt/ps-cur ps))
            (k (lx/tok-kind tok)))
       (if (and (or (eq k 'ident) (eq k 'raw-ident)) (not (eq (pt/ps-peek-kind ps 1) 'colon2)))
@@ -925,7 +935,7 @@
                (vec (pl/p-sym-folded fnm l0 c0 l1 c1 "U" fnm lead trail) ps1 acc1))))))))
 
   ;; Dispatches an 'ident primary expression by first byte in O(1), avoiding 18 sequential keyword comparisons.
-  (def- parse-ident-primary ((ps any) (env any) (acc any) (tail-p bool)) -> any
+  (def- parse-ident-primary ((ps pt/ParseState) (env any) (acc any) (tail-p bool)) -> any
     (let* ((s (pt/ps-text ps))
            (b0 (if (fx> (len s) 0) (byte s 0) 0)))
       (case b0
@@ -976,7 +986,7 @@
         (else (parse-ident-expr ps env acc tail-p)))))
 
   ;; Parses a primary expression returning #(pnode ps1 acc1), using single lx/Tok fetch on literal arms.
-  (def- parse-primary ((ps any) (env any) (acc any) (tail-p bool)) -> any
+  (def- parse-primary ((ps pt/ParseState) (env any) (acc any) (tail-p bool)) -> any
     (let* ((tok (pt/ps-cur ps))
            (k (lx/tok-kind tok)))
       (cond

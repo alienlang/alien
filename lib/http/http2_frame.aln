@@ -61,76 +61,41 @@
   ;; ---------------------------------------------------------------------------
 
   ;; The 24-octet client connection preface.
-  (def h2-preface () -> str
-    "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n")
-
+  (def h2-preface () -> str "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n")
   ;; Initial SETTINGS_MAX_FRAME_SIZE (16,384).
-  (def h2-default-max-frame-size () -> i64
-    16384)
-
+  (def h2-default-max-frame-size () -> i64 16384)
   ;; Largest legal SETTINGS_MAX_FRAME_SIZE (2^24 - 1).
-  (def h2-max-frame-size-limit () -> i64
-    16777215)
-
+  (def h2-max-frame-size-limit () -> i64 16777215)
   ;; Largest flow-control window (2^31 - 1).
-  (def h2-max-window () -> i64
-    2147483647)
-
+  (def h2-max-window () -> i64 2147483647)
   ;; Error code NO_ERROR (0x0).
-  (def h2-err-no-error () -> i64
-    0)
-
+  (def h2-err-no-error () -> i64 0)
   ;; Error code PROTOCOL_ERROR (0x1).
-  (def h2-err-protocol () -> i64
-    1)
-
+  (def h2-err-protocol () -> i64 1)
   ;; Error code INTERNAL_ERROR (0x2).
-  (def h2-err-internal () -> i64
-    2)
-
+  (def h2-err-internal () -> i64 2)
   ;; Error code FLOW_CONTROL_ERROR (0x3).
-  (def h2-err-flow-control () -> i64
-    3)
-
+  (def h2-err-flow-control () -> i64 3)
   ;; Error code SETTINGS_TIMEOUT (0x4).
-  (def h2-err-settings-timeout () -> i64
-    4)
-
+  (def h2-err-settings-timeout () -> i64 4)
   ;; Error code STREAM_CLOSED (0x5).
-  (def h2-err-stream-closed () -> i64
-    5)
-
+  (def h2-err-stream-closed () -> i64 5)
   ;; Error code FRAME_SIZE_ERROR (0x6).
-  (def h2-err-frame-size () -> i64
-    6)
-
+  (def h2-err-frame-size () -> i64 6)
   ;; Error code REFUSED_STREAM (0x7).
-  (def h2-err-refused-stream () -> i64
-    7)
-
+  (def h2-err-refused-stream () -> i64 7)
   ;; Error code CANCEL (0x8).
-  (def h2-err-cancel () -> i64
-    8)
-
+  (def h2-err-cancel () -> i64 8)
   ;; Error code COMPRESSION_ERROR (0x9).
-  (def h2-err-compression () -> i64
-    9)
-
+  (def h2-err-compression () -> i64 9)
   ;; Error code CONNECT_ERROR (0xa).
-  (def h2-err-connect () -> i64
-    10)
-
+  (def h2-err-connect () -> i64 10)
   ;; Error code ENHANCE_YOUR_CALM (0xb).
-  (def h2-err-enhance-your-calm () -> i64
-    11)
-
+  (def h2-err-enhance-your-calm () -> i64 11)
   ;; Error code INADEQUATE_SECURITY (0xc).
-  (def h2-err-inadequate-security () -> i64
-    12)
-
+  (def h2-err-inadequate-security () -> i64 12)
   ;; Error code HTTP_1_1_REQUIRED (0xd).
-  (def h2-err-http-1-1-required () -> i64
-    13)
+  (def h2-err-http-1-1-required () -> i64 13)
 
   ;; Name of an error code (unknown codes render as UNKNOWN_<n>).
   (def h2-err-name ((c i64)) -> str
@@ -142,36 +107,21 @@
       (else (cat "UNKNOWN_" (str c)))))
 
   ;; SETTINGS_HEADER_TABLE_SIZE (0x1).
-  (def h2-setting-header-table-size () -> i64
-    1)
-
+  (def h2-setting-header-table-size () -> i64 1)
   ;; SETTINGS_ENABLE_PUSH (0x2).
-  (def h2-setting-enable-push () -> i64
-    2)
-
+  (def h2-setting-enable-push () -> i64 2)
   ;; SETTINGS_MAX_CONCURRENT_STREAMS (0x3).
-  (def h2-setting-max-concurrent-streams () -> i64
-    3)
-
+  (def h2-setting-max-concurrent-streams () -> i64 3)
   ;; SETTINGS_INITIAL_WINDOW_SIZE (0x4).
-  (def h2-setting-initial-window-size () -> i64
-    4)
-
+  (def h2-setting-initial-window-size () -> i64 4)
   ;; SETTINGS_MAX_FRAME_SIZE (0x5).
-  (def h2-setting-max-frame-size () -> i64
-    5)
-
+  (def h2-setting-max-frame-size () -> i64 5)
   ;; SETTINGS_MAX_HEADER_LIST_SIZE (0x6).
-  (def h2-setting-max-header-list-size () -> i64
-    6)
-
+  (def h2-setting-max-header-list-size () -> i64 6)
   ;; SETTINGS_ENABLE_CONNECT_PROTOCOL (0x8, RFC 8441).
-  (def h2-setting-enable-connect-protocol () -> i64
-    8)
-
+  (def h2-setting-enable-connect-protocol () -> i64 8)
   ;; SETTINGS_NO_RFC7540_PRIORITIES (0x9, RFC 9218).
-  (def h2-setting-no-rfc7540-priorities () -> i64
-    9)
+  (def h2-setting-no-rfc7540-priorities () -> i64 9)
 
   ;; ---------------------------------------------------------------------------
   ;; Frame model
@@ -203,32 +153,16 @@
   ;; Wire type code of a frame.
   (def h2-frame-type ((f H2Frame)) -> i64
     (match f
-      ((FData _ _ _ _) 0)
-      ((FHeaders _ _ _ _ _ _ _) 1)
-      ((FPriority _ _ _ _) 2)
-      ((FRstStream _ _) 3)
-      ((FSettings _ _) 4)
-      ((FPushPromise _ _ _ _) 5)
-      ((FPing _ _) 6)
-      ((FGoaway _ _ _) 7)
-      ((FWindowUpdate _ _) 8)
-      ((FContinuation _ _ _) 9)
-      ((FUnknown ty _ _ _) ty)))
+      ((FData _ _ _ _) 0) ((FHeaders _ _ _ _ _ _ _) 1) ((FPriority _ _ _ _) 2) ((FRstStream _ _) 3)
+      ((FSettings _ _) 4) ((FPushPromise _ _ _ _) 5) ((FPing _ _) 6) ((FGoaway _ _ _) 7)
+      ((FWindowUpdate _ _) 8) ((FContinuation _ _ _) 9) ((FUnknown ty _ _ _) ty)))
 
   ;; Stream identifier of a frame (0 for connection frames).
   (def h2-frame-stream ((f H2Frame)) -> i64
     (match f
-      ((FData s _ _ _) s)
-      ((FHeaders s _ _ _ _ _ _) s)
-      ((FPriority s _ _ _) s)
-      ((FRstStream s _) s)
-      ((FSettings _ _) 0)
-      ((FPushPromise s _ _ _) s)
-      ((FPing _ _) 0)
-      ((FGoaway _ _ _) 0)
-      ((FWindowUpdate s _) s)
-      ((FContinuation s _ _) s)
-      ((FUnknown _ _ s _) s)))
+      ((FData s _ _ _) s) ((FHeaders s _ _ _ _ _ _) s) ((FPriority s _ _ _) s) ((FRstStream s _) s)
+      ((FSettings _ _) 0) ((FPushPromise s _ _ _) s) ((FPing _ _) 0) ((FGoaway _ _ _) 0)
+      ((FWindowUpdate s _) s) ((FContinuation s _ _) s) ((FUnknown _ _ s _) s)))
 
   ;; ---------------------------------------------------------------------------
   ;; Encoding
@@ -238,14 +172,6 @@
   (def- bswap32 ((v i64)) -> i64
     (let ((w (u64->i64 (u64-shr (u64-bswap (u64-or (fxand v 4294967295) 0)) 32))))
       (if (fixnump w) w 0)))
-
-  ;; Big-endian 32-bit word.
-  (def- be32 ((v i64)) -> str
-    (bytes-u32 (bswap32 v)))
-
-  ;; Big-endian 16-bit word.
-  (def- be16 ((v i64)) -> str
-    (strbuf-to-str (strbuf-push-u16! (strbuf-new 2) (fxor (fxshr (fxand v 65535) 8) (fxshl (fxand v 255) 8)))))
 
   ;; Inline macro pushing a 9-octet RFC 9113 frame header directly into !strbuf sb (single bswap + 2 stores, 0 calls, 0 allocs).
   (defmacro h2-push-header-into (sb n ty fl sid)
@@ -265,16 +191,11 @@
        (strbuf-push-u32! (strbuf-push-byte! (strbuf-push-u64! ,sb w0#) (fxand s# 255)) wi#)))
 
   ;; Appends the 9-octet RFC 9113 frame header directly into sb (zero intermediate allocations).
-  (def h2-encode-header-into ((sb !strbuf) (n i64) (ty i64) (fl i64) (sid i64)) -> !strbuf
-    (h2-push-header-into sb n ty fl sid))
-
+  (def h2-encode-header-into ((sb !strbuf) (n i64) (ty i64) (fl i64) (sid i64)) -> !strbuf (h2-push-header-into sb n ty fl sid))
   ;; Appends a 13-octet WINDOW_UPDATE frame directly into sb (zero allocations).
-  (def h2-encode-window-update-into ((sb !strbuf) (sid i64) (inc i64)) -> !strbuf
-    (h2-push-window-update-into sb sid inc))
-
+  (def h2-encode-window-update-into ((sb !strbuf) (sid i64) (inc i64)) -> !strbuf (h2-push-window-update-into sb sid inc))
   ;; Appends a 9-octet SETTINGS ACK frame directly into sb (zero allocations).
-  (def h2-encode-settings-ack-into ((sb !strbuf)) -> !strbuf
-    (h2-push-header-into sb 0 4 1 0))
+  (def h2-encode-settings-ack-into ((sb !strbuf)) -> !strbuf (h2-push-header-into sb 0 4 1 0))
 
   ;; Appends a 17-octet PING frame copying the 8-octet opaque payload from buf[off..off+8) directly into sb,
   ;; returning (Ok sb) or (Err ...) without mutating sb if off is negative or buf has fewer than 8 octets from off.
@@ -666,67 +587,84 @@
                           (t nil))))
            (hdr-aux (if (used? used? aux-v on-headers)
                       `(if (fx>= n# (fx+ pbit# 4))
-                         (fxor (fxand (fx- 0 prbit#) (fxand (bytes-u32be-at b# (fx+ p# pbit#)) 2147483647))
+                         (fxor (fxand (fx- 0 prbit#) (fxand (bytes-u32be-at b# (fx+ (fx+ o# 9) pbit#)) 2147483647))
                                (fx- prbit# 1))
                          -1)
                       -1))
-           (rst-aux (if (used? used? aux-v on-noop) `(bytes-u32be-at b# p#) 0)))
+           (rst-aux (if (used? used? aux-v on-noop) `(bytes-u32be-at b# (fx+ o# 9)) 0)))
       `(let* ((b# ,buf) (o# ,off) (bl# ,blen) (al# (len b#)) (mf# ,mfs)
-              (bl9# (fx- bl# 9))
-              (inv# (fxor (fxor bl# (fx- al# bl#)) bl9#))
-              (rem# (fx- bl9# o#)))
-         (if (fx< (fxor (fxor inv# o#) rem#) 0)
+              (bl10# (fx- bl# 10))
+              (inv# (fxor (fxor bl# (fx- al# bl#)) bl10#))
+              (rem10# (fx- bl10# o#)))
+         (if (fx< (fxor (fxor inv# o#) rem10#) 0)
            (cond
              ((or (fx< o# 0) (fx< bl# 0) (fx> bl# al#) (fx> o# bl#))
               (let ((,ty-v 0) (,sid-v 0) (,fl-v 0) (,ps-v 0) (,pl-v 0) (,aux-v 2) (,next-v 0)) ,on-err))
              ((fx= o# bl#) ,on-eof)
-             (t ,on-need-more))
-           (let* ((p# (fx+ o# 9))
-                  (h0# (bytes-u32be-at b# o#))
-                  (h1# (u64-bswap (bytes-u64-at b# (fx+ o# 1))))
+             ((fx< (fx- bl# o#) 9) ,on-need-more)
+             (t
+              (let* ((p# (fx+ o# 9)) (h0# (bytes-u32be-at b# o#)) (n# (fxshr h0# 8))
+                     (,ty-v (fxand h0# 255)) (,fl-v (byte b# (fx+ o# 4)))
+                     (,sid-v (fxand (bytes-u32be-at b# (fx+ o# 5)) 2147483647)) (,next-v p#))
+                (cond
+                  ((fx> n# mf#) (let ((,ps-v 0) (,pl-v 0) (,aux-v 6) (,next-v 0)) ,on-err))
+                  ((fx> n# 0) ,on-need-more)
+                  ((fx= ,ty-v 0)
+                   (cond ((fx= ,sid-v 0) (let ((,ps-v 0) (,pl-v 0) (,aux-v 1)) ,on-err))
+                         ((not (fx= (fxand ,fl-v 8) 0)) (let ((,ps-v 0) (,pl-v 0) (,aux-v 6)) ,on-err))
+                         (t (let ((,ps-v p#) (,pl-v 0) (,aux-v 0)) ,on-data))))
+                  ((fx= ,ty-v 1)
+                   (cond ((fx= ,sid-v 0) (let ((,ps-v 0) (,pl-v 0) (,aux-v 1)) ,on-err))
+                         ((not (fx= (fxand ,fl-v 40) 0)) (let ((,ps-v 0) (,pl-v 0) (,aux-v 6)) ,on-err))
+                         (t (let ((,ps-v p#) (,pl-v 0) (,aux-v -1)) ,on-headers))))
+                  ((or (fx= ,ty-v 4) (fx= ,ty-v 5) (fx= ,ty-v 7)) (let ((,ps-v p#) (,pl-v 0) (,aux-v 0)) ,on-rare))
+                  ((fx= ,ty-v 2) (let ((,ps-v 0) (,pl-v 0) (,aux-v (if (fx= ,sid-v 0) 1 -6))) ,on-err))
+                  ((or (fx= ,ty-v 3) (fx= ,ty-v 6) (fx= ,ty-v 8))
+                   (let ((,ps-v 0) (,pl-v 0) (,aux-v (if (or (fx= ,ty-v 8) (if (fx= ,ty-v 3) (not (fx= ,sid-v 0)) (fx= ,sid-v 0))) 6 1))) ,on-err))
+                  ((and (fx= ,ty-v 9) (fx= ,sid-v 0)) (let ((,ps-v 0) (,pl-v 0) (,aux-v 1)) ,on-err))
+                  (t (let ((,ps-v p#) (,pl-v 0) (,aux-v 0)) ,on-noop))))))
+           (let* ((h0# (bytes-u32be-at b# o#))
+                  (h1# (u64-bswap (bytes-u64-at b# (fx+ o# 2))))
                   (n# (fxshr h0# 8)))
              (cond
                ((fx> n# mf#)
-                (let* ((fl0# (u64->i64 (u64-and (u64-shr h1# 32) 255)))
-                       (sid0# (u64->i64 (u64-and h1# 2147483647)))
-                       (,ty-v (fxand h0# 255))
-                       (,fl-v (if (fixnump fl0#) fl0# 0))
-                       (,sid-v (if (fixnump sid0#) sid0# 0))
+                (let* ((fl0# (u64->i64 (u64-and (u64-shr h1# 40) 255)))
+                       (sid0# (u64->i64 (u64-and (u64-shr h1# 8) 2147483647)))
+                       (,ty-v (fxand h0# 255)) (,fl-v (if (fixnump fl0#) fl0# 0)) (,sid-v (if (fixnump sid0#) sid0# 0))
                        (,ps-v 0) (,pl-v 0) (,aux-v 6) (,next-v 0))
                   ,on-err))
-               ((fx> n# rem#) ,on-need-more)
+               ((fx> n# (fx+ rem10# 1)) ,on-need-more)
                (t
-                (let* ((,next-v (fx+ p# n#))
-                       (fl0# (u64->i64 (u64-and (u64-shr h1# 32) 255)))
-                       (sid0# (u64->i64 (u64-and h1# 2147483647)))
+                (let* ((,next-v (fx+ (fx+ o# 9) n#))
+                       (fl0# (u64->i64 (u64-and (u64-shr h1# 40) 255)))
+                       (sid0# (u64->i64 (u64-and (u64-shr h1# 8) 2147483647)))
                        (,fl-v (if (fixnump fl0#) fl0# 0))
                        (,sid-v (if (fixnump sid0#) sid0# 0)))
                   (case (fxand h0# 255)
                        ((0)
-                        (let ((,ty-v 0) (pbit# (fxand (fxshr ,fl-v 3) 1)))
+                        (let* ((,ty-v 0)
+                               (pbit# (fxand (fxshr ,fl-v 3) 1))
+                               (p0# (u64->i64 (u64-and h1# 255)))
+                               (pad# (fxand (fx- 0 pbit#) (fx+ 1 (if (fixnump p0#) p0# 0)))))
                           (cond
                             ((fx= ,sid-v 0) (let ((,ps-v 0) (,pl-v 0) (,aux-v 1)) ,on-err))
-                            ((fx= n# 0)
-                             (if (fx= pbit# 1)
-                               (let ((,ps-v 0) (,pl-v 0) (,aux-v 6)) ,on-err)
-                               (let ((,ps-v p#) (,pl-v 0) (,aux-v 0)) ,on-data)))
-                            (t (let ((pad# (fxand (fx- 0 pbit#) (fx+ 1 (byte b# p#)))))
-                                 (if (fx> pad# n#) (let ((,ps-v 0) (,pl-v 0) (,aux-v 1)) ,on-err)
-                                   (let ((,ps-v (fx+ p# pbit#)) (,pl-v (fx- n# pad#)) (,aux-v n#)) ,on-data)))))))
+                            ((fx> pad# n#) (let ((,ps-v 0) (,pl-v 0) (,aux-v (if (fx= n# 0) 6 1))) ,on-err))
+                            (t (let ((,ps-v (fx+ (fx+ o# 9) pbit#)) (,pl-v (fx- n# pad#)) (,aux-v n#)) ,on-data)))))
                       ((1)
                        (let* ((,ty-v 1)
                               (pbit# (fxand (fxshr ,fl-v 3) 1))
                               (prbit# (fxand (fxshr ,fl-v 5) 1))
-                              (hdr# (fx+ pbit# (fx+ prbit# (fxshl prbit# 2)))))
+                              (hdr# (fx+ pbit# (fx+ prbit# (fxshl prbit# 2))))
+                              (p0# (u64->i64 (u64-and h1# 255)))
+                              (pad# (fxand (fx- 0 pbit#) (if (fixnump p0#) p0# 0))))
                          (cond
                            ((fx= ,sid-v 0) (let ((,ps-v 0) (,pl-v 0) (,aux-v 1)) ,on-err))
                            ((fx< n# hdr#) (let ((,ps-v 0) (,pl-v 0) (,aux-v 6)) ,on-err))
-                           (t (let ((pad# (if (fx> n# 0) (fxand (fx- 0 pbit#) (byte b# p#)) 0)))
-                                (if (fx> (fx+ hdr# pad#) n#) (let ((,ps-v 0) (,pl-v 0) (,aux-v 1)) ,on-err)
-                                  (let ((,ps-v (fx+ p# hdr#)) (,pl-v (fx- (fx- n# hdr#) pad#)) (,aux-v ,hdr-aux))
-                                    ,on-headers)))))))
+                           ((fx> (fx+ hdr# pad#) n#) (let ((,ps-v 0) (,pl-v 0) (,aux-v 1)) ,on-err))
+                           (t (let ((,ps-v (fx+ (fx+ o# 9) hdr#)) (,pl-v (fx- (fx- n# hdr#) pad#)) (,aux-v ,hdr-aux))
+                                ,on-headers)))))
                       ((2)
-                       (let ((,ty-v 2))
+                       (let ((,ty-v 2) (p# (fx+ o# 9)))
                          (cond
                            ((fx= ,sid-v 0) (let ((,ps-v 0) (,pl-v 0) (,aux-v 1)) ,on-err))
                            ((not (fx= n# 5)) (let ((,ps-v 0) (,pl-v 0) (,aux-v -6)) ,on-err))
@@ -739,17 +677,17 @@
                          (cond
                            ((fx= ,sid-v 0) (let ((,ps-v 0) (,pl-v 0) (,aux-v 1)) ,on-err))
                            ((not (fx= n# 4)) (let ((,ps-v 0) (,pl-v 0) (,aux-v 6)) ,on-err))
-                           (t (let ((,ps-v p#) (,pl-v 4) (,aux-v ,rst-aux)) ,on-noop)))))
-                      ((4 5 7) (let ((,ty-v (fxand h0# 255)) (,ps-v p#) (,pl-v n#) (,aux-v 0)) ,on-rare))
+                           (t (let ((,ps-v (fx+ o# 9)) (,pl-v 4) (,aux-v ,rst-aux)) ,on-noop)))))
+                      ((4 5 7) (let ((,ty-v (fxand h0# 255)) (,ps-v (fx+ o# 9)) (,pl-v n#) (,aux-v 0)) ,on-rare))
                       ((6)
                        (let ((,ty-v 6))
                          (cond
                            ((not (fx= ,sid-v 0)) (let ((,ps-v 0) (,pl-v 0) (,aux-v 1)) ,on-err))
                            ((not (fx= n# 8)) (let ((,ps-v 0) (,pl-v 0) (,aux-v 6)) ,on-err))
-                           ((fx= (fxand ,fl-v 1) 1) (let ((,ps-v p#) (,pl-v 8) (,aux-v 0)) ,on-noop))
-                           (t (let ((,ps-v p#) (,pl-v 8) (,aux-v 0)) ,on-ping)))))
+                           ((fx= (fxand ,fl-v 1) 1) (let ((,ps-v (fx+ o# 9)) (,pl-v 8) (,aux-v 0)) ,on-noop))
+                           (t (let ((,ps-v (fx+ o# 9)) (,pl-v 8) (,aux-v 0)) ,on-ping)))))
                       ((8)
-                       (let ((,ty-v 8))
+                       (let ((,ty-v 8) (p# (fx+ o# 9)))
                          (if (not (fx= n# 4)) (let ((,ps-v 0) (,pl-v 0) (,aux-v 6)) ,on-err)
                            (let ((,aux-v (fxand (bytes-u32be-at b# p#) 2147483647)))
                              (if (fx= ,aux-v 0)
@@ -759,8 +697,8 @@
                        (let ((,ty-v 9))
                          (if (fx= ,sid-v 0)
                            (let ((,ps-v 0) (,pl-v 0) (,aux-v 1)) ,on-err)
-                           (let ((,ps-v p#) (,pl-v n#) (,aux-v 0)) ,on-noop))))
-                      (else (let ((,ty-v (fxand h0# 255)) (,ps-v p#) (,pl-v n#) (,aux-v 0)) ,on-noop)))))))))))
+                           (let ((,ps-v (fx+ o# 9)) (,pl-v n#) (,aux-v 0)) ,on-noop))))
+                      (else (let ((,ty-v (fxand h0# 255)) (,ps-v (fx+ o# 9)) (,pl-v n#) (,aux-v 0)) ,on-noop)))))))))))
 
   ;; Copy s[off..off+n) into a fresh u8-vec without slicing an intermediate string.
   (def- copy-slice-u8 ((s str) (off i64) (i i64) (n i64) (dst !u8-vec)) -> !u8-vec
