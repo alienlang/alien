@@ -564,28 +564,12 @@
   (def (ip-parse a) ((s a)) -> (res/Result IpAddr str)
     (if (stringp s) (ip-span (str s) (len s)) (res/Err "cidr: invalid IP address")))
 
-  ;; Join the four octets of an unsigned word in network order.
-  (def- v4-text ((w i64)) -> str
-    (cat (str (fxshr w 24)) "." (str (fxand (fxshr w 16) 255)) "."
-      (str (fxand (fxshr w 8) 255)) "." (str (fxand w 255))))
-
   ;; Select a word by MSB-first index in the address.
   (def- word-at ((addr IpAddr) (index i64)) -> i64
-    (case index
-      (0 (ipaddr-w0 addr))
-      (1 (ipaddr-w1 addr))
-      (2 (ipaddr-w2 addr))
-      (else (ipaddr-w3 addr))))
-
+    (case index (0 (ipaddr-w0 addr)) (1 (ipaddr-w1 addr)) (2 (ipaddr-w2 addr)) (else (ipaddr-w3 addr))))
   ;; Select a hextet without flattening all 128 bits into a single integer.
   (def- hextet ((addr IpAddr) (i i64)) -> i64
     (fxand (fxshr (word-at addr (fxshr i 1)) (if (fx= (fxand i 1) 0) 16 0)) 65535))
-
-  ;; Emit lowercase hex, adding a leading digit only when one is needed.
-  (def- hex-text ((n i64) (suffix str)) -> str
-    (let* ((i (fxand n 15)) (d (sub "0123456789abcdef" i (fx+ i 1))) (out (cat d suffix)))
-      (if (fx< n 16) out (hex-text (fxshr n 4) out))))
-
   ;; Track the longest zero run; retaining ties gives RFC 5952's leftmost choice.
   (def- zero-run ((addr IpAddr) (i i64) (start i64) (best i64) (size i64)) -> (values i64 i64)
     (cond
@@ -595,30 +579,43 @@
          (if (fx> n size) (zero-run addr (fx+ i 1) start start n)
            (zero-run addr (fx+ i 1) start best size))))
       (t (zero-run addr (fx+ i 1) (fx+ i 1) best size))))
-
-  ;; Render a non-compressed section with exactly one colon between hextets.
-  (def- section-text ((addr IpAddr) (lo i64) (hi i64) (acc str)) -> str
-    (if (fx= lo hi) acc
-      (section-text addr (fx+ lo 1) hi
-        (cat acc (if (fx= (len acc) 0) "" ":") (hex-text (hextet addr lo) "")))))
-
   ;; Only ::ffff:0:0/96 has the IPv4-mapped layout.
   (def- mapped? ((addr IpAddr)) -> bool
     (and (fx= (ipaddr-width addr) 128) (fx= (ipaddr-w0 addr) 0)
       (fx= (ipaddr-w1 addr) 0) (fx= (ipaddr-w2 addr) 65535)))
-
   ;; Use the underlying IPv4 address for policy, never for CIDR family comparison.
   (def ip-unwrap-mapped ((addr IpAddr)) -> IpAddr
     (if (mapped? addr) (make-ipaddr 32 (ipaddr-w3 addr) 0 0 0) addr))
-
-  ;; Canonical RFC 5952 text, including dotted IPv4 for mapped IPv6 addresses.
-  (def ip-format ((addr IpAddr)) -> str
+  ;; Self-tail-recursive IPv6 formatter loop into !strbuf (zero FBIP escape -> 100% rt_fbip_strbuf_to_str!, tiny Wasm32!).
+  (def- format-v6-lp ((addr IpAddr) (pfx i64) (i i64) (z0 i64) (z1 i64) (sb !strbuf)) -> str
     (cond
-      ((fx= (ipaddr-width addr) 32) (v4-text (ipaddr-w0 addr)))
-      ((mapped? addr) (cat "::ffff:" (v4-text (ipaddr-w3 addr))))
-      (t (bind ((start i64) (n i64)) (zero-run addr 0 0 0 1)
-           (if (fx< n 2) (section-text addr 0 8 "")
-             (cat (section-text addr 0 start "") "::" (section-text addr (fx+ start n) 8 "")))))))
+      ((fx>= i 8)
+       (strbuf-to-str (if (fx>= pfx 0) (strbuf-push-i64! (strbuf-push-byte! sb 47) pfx) sb)))
+      ((and (fx>= i z0) (fx< i z1))
+       (format-v6-lp addr pfx z1 z0 z1 (strbuf-push-str! sb "::")))
+      (t
+       (let* ((hx "0123456789abcdef") (h (hextet addr i))
+              ((s1 !strbuf) (if (and (fx> i 0) (not (fx= i z1))) (strbuf-push-byte! sb 58) sb))
+              ((s2 !strbuf) (if (fx>= h 4096) (strbuf-push-byte! s1 (byte hx (fxshr h 12))) s1))
+              ((s3 !strbuf) (if (fx>= h 256) (strbuf-push-byte! s2 (byte hx (fxand (fxshr h 8) 15))) s2))
+              ((s4 !strbuf) (if (fx>= h 16) (strbuf-push-byte! s3 (byte hx (fxand (fxshr h 4) 15))) s3)))
+         (format-v6-lp addr pfx (fx+ i 1) z0 z1 (strbuf-push-byte! s4 (byte hx (fxand h 15))))))))
+  ;; Self-tail-recursive IPv4 dotted-quad + optional "/prefix" formatter into !strbuf (zero FBIP escape, tiny Wasm32!).
+  (def- format-v4-lp ((w i64) (pfx i64) (sh i64) (sb !strbuf)) -> str
+    (if (or (fx< sh -8) (and (fx< sh 0) (fx< pfx 0)))
+      (strbuf-to-str sb)
+      (let* (((s1 !strbuf) (cond ((fx< sh 0) (strbuf-push-byte! sb 47)) ((fx< sh 24) (strbuf-push-byte! sb 46)) (t sb)))
+             (v (if (fx< sh 0) pfx (fxand (fxshr w sh) 255))))
+        (format-v4-lp w pfx (fx- sh 8) (strbuf-push-i64! s1 v)))))
+  ;; Zero-copy single-strbuf RFC 5952 IP + optional "/prefix" formatter (1 allocation vs ~55, compact Wasm32!).
+  (def- format-ip-opt-pfx ((addr IpAddr) (pfx i64)) -> str
+    (cond
+      ((fx= (ipaddr-width addr) 32) (format-v4-lp (ipaddr-w0 addr) pfx 24 (strbuf-new 20)))
+      ((mapped? addr) (format-v4-lp (ipaddr-w3 addr) pfx 24 (strbuf-push-str! (strbuf-new 28) "::ffff:")))
+      (t (bind ((st i64) (zn i64)) (zero-run addr 0 0 0 1)
+           (format-v6-lp addr pfx 0 (if (fx< zn 2) 9 st) (if (fx< zn 2) 9 (fx+ st zn)) (strbuf-new 48))))))
+  ;; Canonical RFC 5952 text, including dotted IPv4 for mapped IPv6 addresses.
+  (def ip-format ((addr IpAddr)) -> str (format-ip-opt-pfx addr -1))
 
   ;; A word's upper bits are the prefix; clear or fill the rest without widening it.
   (def- limit-word ((w i64) (n i64) (fill i64)) -> i64
@@ -705,9 +702,8 @@
   (def (cidr-parse-strict a) ((s a)) -> (res/Result Cidr str)
     (parse-block s t))
 
-  ;; A canonical CIDR prints as network address plus decimal mask length.
-  (def cidr-format ((c Cidr)) -> str
-    (cat (ip-format (cidr-addr c)) "/" (str (cidr-prefix c))))
+  ;; A canonical CIDR prints as network address plus decimal mask length (single zero-copy strbuf).
+  (def cidr-format ((c Cidr)) -> str (format-ip-opt-pfx (cidr-addr c) (cidr-prefix c)))
 
   ;; Read the already-masked network, including for host and default routes.
   (def cidr-network ((c Cidr)) -> IpAddr

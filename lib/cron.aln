@@ -16,7 +16,6 @@
           cron-matches? cron-next cron-prev cron-between cron-take cron-take-vec cron-take-u32-into!
           rrule-parse rrule-freq rrule-interval rrule-count rrule-until rrule-dtstart rrule-wkst
           rrule-matches? rrule-next rrule-between rrule-take)
-
   ;; Schedule parts are raw i64 structs of at most six fields, whose subtag-exact predicates reject parse-lisp forgeries.
   ;; Raw schedule part PA.
   (struct PA (fl i64) (sec i64) (mn i64) (hr i64) (mon i64) (dom i64))
@@ -136,48 +135,41 @@
   ;; Inline fixnum range check for raw-i64 struct slots (rejects BigInts from vec-set forgeries without rt_b_ge/rt_b_le).
   (defmacro raw-in? (x lo hi)
     `(and (fixnump ,x) (let (((rn# i64) (cast ,x))) (and (fx>= rn# ,lo) (fx<= rn# ,hi)))))
-  ;; Range checks of the flag and mask slots of a genuine raw part.
-  (def- pa-ok? ((p PA)) -> bool
-    (let ((a (pa-fl p)) (b (pa-sec p)) (c (pa-mn p)) (d (pa-hr p)) (e (pa-mon p)) (f (pa-dom p)))
-      (and (raw-in? a 0 127) (raw-in? b 1 1152921504606846975) (raw-in? c 1 1152921504606846975)
-           (raw-in? d 1 16777215) (raw-in? e 2 8190) (fx= (fxand (cast e) 1) 0)
-           (raw-in? f 0 4294967294) (fx= (fxand (cast f) 1) 0))))
-  ;; Range checks of the day-filter and frequency slots.
-  (def- pb-ok? ((p PB)) -> bool
-    (let ((a (pb-rneg p)) (b (pb-near p)) (c (pb-dow p)) (d (pb-dpos p)) (e (pb-dnth p)) (f (pb-freq p)))
-      (and (raw-in? a 0 4294967294) (fx= (fxand (cast a) 1) 0) (raw-in? b 0 4294967294) (fx= (fxand (cast b) 1) 0)
-           (raw-in? c 0 127) (raw-in? d 0 34359738367) (raw-in? e 0 34359738367) (raw-in? f -1 6))))
-  ;; Range checks of the interval, DTSTART, bound, anchor, week start and COUNT slots.
-  (def- pc-ok? ((p PC)) -> bool
-    (let ((a (pc-ivl p)) (b (pc-dts p)) (c (pc-last p)) (d (pc-anc p)) (e (pc-wkst p)) (f (pc-cnt p)))
-      (and (raw-in? a 1 10000) (raw-in? b 0 253402300799) (raw-in? c -1 253402300799)
-           (raw-in? d -1 253402300799) (raw-in? e 0 6) (raw-in? f 0 100000))))
-  ;; Range checks of the packed slots and their counts.
-  (def- pd-ok? ((p PD)) -> bool
-    (let ((a (pd-s0 p)) (b (pd-s1 p)) (c (pd-s2 p)) (d (pd-s3 p)) (e (pd-s4 p)) (f (pd-nyo p)))
-      (and (raw-in? a 0 1152921504606846975) (raw-in? b 0 1152921504606846975) (raw-in? c 0 1152921504606846975)
-           (raw-in? d 0 1152921504606846975) (raw-in? e 0 1152921504606846975) (raw-in? f 0 18))))
-  ;; Range checks of the BYSETPOS count and UNTIL.
-  (def- pe-ok? ((p PE)) -> bool
-    (let ((a (pe-nsp p)) (b (pe-unt p))) (and (raw-in? a 0 12) (raw-in? b -1 253402300799))))
-  ;; True for a schedule built from five genuine raw parts whose every slot is in range (validates once without
-  ;; re-fetching parts through sched-a..e).
+  ;; Monomorphic zero-spill single-call validator for all five raw parts of a Sched (sequential part checks -> 0 spills!).
+  (def- sched-parts-ok? ((pa PA) (pb PB) (pc PC) (pd PD) (pe PE)) -> bool
+    (let ((fl (pa-fl pa)))
+      (and (raw-in? fl 0 127) (raw-in? (pa-sec pa) 1 1152921504606846975) (raw-in? (pa-mn pa) 1 1152921504606846975)
+           (raw-in? (pa-hr pa) 1 16777215)
+           (let ((e (pa-mon pa)) (f (pa-dom pa)))
+             (and (raw-in? e 2 8190) (fx= (fxand e 1) 0) (raw-in? f 0 4294967294) (fx= (fxand f 1) 0)))
+           (let ((a (pb-rneg pb)) (b (pb-near pb)) (fr (pb-freq pb)))
+             (and (raw-in? a 0 4294967294) (fx= (fxand a 1) 0) (raw-in? b 0 4294967294) (fx= (fxand b 1) 0)
+                  (raw-in? (pb-dow pb) 0 127) (raw-in? (pb-dpos pb) 0 34359738367) (raw-in? (pb-dnth pb) 0 34359738367)
+                  (raw-in? fr -1 6)
+                  (let ((iv (pc-ivl pc)) (nsp (pe-nsp pe)))
+                    (and (raw-in? iv 1 10000) (raw-in? (pc-dts pc) 0 253402300799) (raw-in? (pc-last pc) -1 253402300799)
+                         (raw-in? (pc-anc pc) -1 253402300799) (raw-in? (pc-wkst pc) 0 6) (raw-in? (pc-cnt pc) 0 100000)
+                         (raw-in? nsp 0 12) (raw-in? (pe-unt pe) -1 253402300799)
+                         (if (fx= (fxand fl 1) 0)
+                           (and (fx= fr -1) (fx= iv 1) (fx= nsp 0)
+                                (let ((d0 (pd-s0 pd)) (d1 (pd-s1 pd)) (d2 (pd-s2 pd)) (d3 (pd-s3 pd)) (d4 (pd-s4 pd)) (d5 (pd-nyo pd)))
+                                  (and (fixnump d5) (fx= d5 0) (fixnump d0) (fixnump d1) (fixnump d2) (fixnump d3) (fixnump d4)
+                                       (fx= (fxor d0 (fxor d1 (fxor d2 (fxor d3 d4)))) 0))))
+                           (and (fx>= fr 0)
+                                (raw-in? (pd-s0 pd) 0 1152921504606846975) (raw-in? (pd-s1 pd) 0 1152921504606846975)
+                                (raw-in? (pd-s2 pd) 0 1152921504606846975) (raw-in? (pd-s3 pd) 0 1152921504606846975)
+                                (raw-in? (pd-s4 pd) 0 1152921504606846975) (raw-in? (pd-nyo pd) 0 18))))))))))
+  ;; True for a schedule built from five genuine raw parts whose every slot is in range.
   (def- (sched-ok? a) ((x a)) -> bool
     (and (sched-p x)
          (let* (((v (vec a)) (cast x))
                 (v1 (vec-ref v 1)) (v2 (vec-ref v 2)) (v3 (vec-ref v 3)) (v4 (vec-ref v 4)) (v5 (vec-ref v 5)))
            (and (pa-p v1) (pb-p v2) (pc-p v3) (pd-p v4) (pe-p v5)
-                (let (((pa PA) (cast v1)) ((pb PB) (cast v2)) ((pc PC) (cast v3))
-                      ((pd PD) (cast v4)) ((pe PE) (cast v5)))
-                  (and (pa-ok? pa) (pb-ok? pb) (pc-ok? pc) (pd-ok? pd) (pe-ok? pe)
-                       (if (fx= (fxand (pa-fl pa) 1) 0)
-                         (and (fx= (pb-freq pb) -1) (fx= (pc-ivl pc) 1) (fx= (pd-nyo pd) 0) (fx= (pe-nsp pe) 0))
-                         (fx>= (pb-freq pb) 0))))))))
+                (sched-parts-ok? (cast v1) (cast v2) (cast v3) (cast v4) (cast v5))))))
   ;; Public name of a compiled cron expression.
   (type CronExpr Sched)
   ;; Public name of a compiled RFC 5545 recurrence rule anchored at its DTSTART.
   (type RRule Sched)
-
   ;; Largest list returned by the between/take functions and the largest accepted COUNT.
   (def cron-max-results () -> i64 100000)
   ;; Searches give up after this many Gregorian years (one full 146097-day cycle).
@@ -194,7 +186,6 @@
   (def- call-budget () -> i64 250000)
   ;; Cumulative budget units one listing (between/take) or non-fast COUNT expansion may spend (under ~500 ms at -O2).
   (def- list-budget () -> i64 13000000)
-
   ;; Erases a static type after an explicit runtime check, without allocating.
   (def- (cast a b) ((x a)) -> b
     (let ((y (if (eq 0 1) 0 x))) y))
@@ -318,21 +309,28 @@
              (d (fx- doy (cum lp m))))
         (yord-days r lp j1 m (fx+ i 1)
           (if (and (fx>= doy 1) (fx<= doy yl) (fx>= d 1) (fx<= d (mdays lp m))) (fxor acc (bit d)) acc)))))
-  ;; Matching days of month m (bit d) using already-unpacked PA/PB (avoids repeated Sched struct-tag guards).
+  ;; Division-free mod 7 for 0 <= x <= 4095 via reciprocal 9363/65536.
+  (defmacro mod7-fast (x)
+    `(let ((x# ,x)) (fx- x# (fx* (fxshr (fx* x# 9363) 16) 7))))
+  ;; Matching days of month m (bit d) using pre-unpacked PA/PB (division-free mod 7 + fast path for plain cron!).
   (def- dmask-p ((r Sched) (pa PA) (pb PB) (lp i64) (j1 i64) (m i64)) -> i64
-    (let* ((fl (pa-fl pa)) (dim (mdays lp m)) (w1 (pmod (fx+ j1 (cum lp m)) 7))
-           (full (fxshl (fx- (fxshl 1 dim) 1) 1)) (wl (pmod (fx+ w1 (fx- dim 1)) 7)) (nr (pb-near pb))
-           (pos (pb-dpos pb)) (neg (pb-dnth pb))
-           (lw (if (fx= (fxand fl 8) 0) 0 (bit (cond ((fx= wl 6) (fx- dim 1)) ((fx= wl 0) (fx- dim 2)) (t dim)))))
-           (dp (fxor (fxor (fxand (pa-dom pa) full) (fxshr (pb-rneg pb) (fx- 31 dim))) (if (fx= nr 0) lw (near-days nr w1 dim lw))))
-           (od (if (fx= (fxor pos neg) 0) 0 (ord-days pos neg w1 dim 0 0)))
-           (wp (fxor (fxor (spread (pb-dow pb) w1) od) (if (fx= (fxand fl 32) 0) 0 (yord-days r lp j1 m 0 0)))))
-      (if (fx= (fxand fl 4) 0) (fxand full (fxand dp wp)) (fxand full (fxor dp wp)))))
+    (let* ((fl (pa-fl pa)) (dim (mdays lp m)) (w1 (mod7-fast (fx+ j1 (cum lp m))))
+           (full (fxshl (fx- (fxshl 1 dim) 1) 1)) (nr (pb-near pb)) (pos (pb-dpos pb)) (neg (pb-dnth pb))
+           (rneg (pb-rneg pb)) (dom (fxand (pa-dom pa) full)))
+      (if (and (fx= (fxand fl 40) 0) (fx= (fxor nr (fxor rneg (fxor pos neg))) 0))
+        (let ((wp (spread (pb-dow pb) w1)))
+          (if (fx= (fxand fl 4) 0) (fxand full (fxand dom wp)) (fxand full (fxor dom wp))))
+        (let* ((wl (mod7-fast (fx+ w1 (fx- dim 1))))
+               (lw (if (fx= (fxand fl 8) 0) 0 (bit (cond ((fx= wl 6) (fx- dim 1)) ((fx= wl 0) (fx- dim 2)) (t dim)))))
+               (dp (fxor (fxor dom (fxshr rneg (fx- 31 dim))) (if (fx= nr 0) lw (near-days nr w1 dim lw))))
+               (od (if (fx= (fxor pos neg) 0) 0 (ord-days pos neg w1 dim 0 0)))
+               (wp (fxor (fxor (spread (pb-dow pb) w1) od) (if (fx= (fxand fl 32) 0) 0 (yord-days r lp j1 m 0 0)))))
+          (if (fx= (fxand fl 4) 0) (fxand full (fxand dp wp)) (fxand full (fxor dp wp)))))))
   ;; Matching days of month m (bit d) for a year with leap flag lp whose January 1 has weekday j1.
   (def- dmask ((r Sched) (lp i64) (j1 i64) (m i64)) -> i64 (dmask-p r (sched-a r) (sched-b r) lp j1 m))
-  ;; Day mask of a concrete civil month with pre-unpacked PA/PB.
+  ;; Day mask of a concrete civil month with pre-unpacked PA/PB (division-free mod 7).
   (def- ymask-p ((r Sched) (pa PA) (pb PB) (lp i64) (z i64) (m i64) (d i64)) -> i64
-    (dmask-p r pa pb lp (pmod (fx- (wday z) (fx+ (cum lp m) (fx- d 1))) 7) m))
+    (dmask-p r pa pb lp (mod7-fast (fx- (fx+ 371 (wday z)) (fx+ (cum lp m) (fx- d 1)))) m))
   ;; Day mask of a concrete civil month.
   (def- ymask ((r Sched) (lp i64) (z i64) (m i64) (d i64)) -> i64
     (ymask-p r (sched-a r) (sched-b r) lp z m d))
@@ -398,12 +396,13 @@
     (step-p r (sched-a r) (sched-b r) (sched-c r) c dir w))
   ;; First (dir 1) or last (dir -1) member of a mask.
   (def- ext ((m i64) (dir i64)) -> i64 (if (fx> dir 0) (lowbit m) (highbit m)))
-  ;; Second of day of the earliest (dir 1) or latest (dir -1) hour:minute:second at or beyond sod, or -1.
+  ;; Second of day of the earliest (dir 1) or latest (dir -1) hour:minute:second at or beyond sod, or -1 (zero idiv!).
   (def- day-time ((hm i64) (mm i64) (sm i64) (sod i64) (dir i64)) -> i64
-    (let* ((h (fx/ sod 3600)) (mi (fxmod (fx/ sod 60) 60)) (h2 (seek hm h dir)))
+    (let* ((mt (fxshr (fx* sod 1118482) 26)) (sc (fx- sod (fx* mt 60)))
+           (h (fxshr (fx* mt 34953) 21)) (mi (fx- mt (fx* h 60))) (h2 (seek hm h dir)))
       (cond ((or (fx= mm 0) (fx= sm 0) (fx< h2 0)) -1)
             ((not (fx= h2 h)) (fx+ (fx* h2 3600) (fx+ (fx* (ext mm dir) 60) (ext sm dir))))
-            (t (let* ((m2 (seek mm mi dir)) (s2 (if (fx= m2 mi) (seek sm (fxmod sod 60) dir) -1)))
+            (t (let* ((m2 (seek mm mi dir)) (s2 (if (fx= m2 mi) (seek sm sc dir) -1)))
                  (cond ((fx>= s2 0) (fx+ (fx* h 3600) (fx+ (fx* mi 60) s2)))
                        (t (let ((m3 (if (fx= m2 mi) (seek mm (fx+ mi dir) dir) m2)))
                             (if (fx>= m3 0) (fx+ (fx* h 3600) (fx+ (fx* m3 60) (ext sm dir)))
@@ -450,11 +449,9 @@
   ;; Precompute exact 59-bit Barrett reciprocal floor(2^59 / m) + 1 for m in 2..10000 (fits positive fixnum).
   (def- barrett-r59 ((m i64)) -> i64
     (if (fx<= m 1) 0 (fx+ (fx/ 576460752303423488 m) 1)))
-
   ;; Exact unsigned quotient floor(x / m) for 0 <= x < 2^30 and 2 <= m <= 10000 via unboxed u64-mulhi (IR-verify clean!).
   (defmacro b59-div (x r59)
     `(let ((q# (u64-mulhi (u64-shl ,x 5) ,r59))) (if (fixnump q#) q# 0)))
-
   ;; 6-register zero-spill, division-free inner loop over bitmask `mask` for g == 1, pp >= 2.
   ;; cfg packs: pp (0..13), ustep (14..27), ubm (28..41), dir_neg (42), shape (43..44: 0->24/1, 1->1440/1, 2->86400/60, 3->86400/1).
   (def- tj-mask-g1 ((mask i64) (base-v0 i64) (uc i64) (best i64) (r59 i64) (cfg i64)) -> i64
@@ -1027,15 +1024,14 @@
                (fx> (pa-hr pa) 0) (fx> (pa-mn pa) 0))
         (pb-dow pb) 0)))
 
-  ;; Emit one hour's minute offsets in increasing order by clearing the low set bit.
+  ;; Materialize minutes of one hour directly into !i32-vec (typed i32-vec-set + direct i64-ctz, zero generic put!).
   (def- daily-minutes ((m i64) (base i64) (i i64) (v !i32-vec)) -> !i32-vec
     (if (fx= m 0) v
-      (daily-minutes (fxand m (fx- m 1)) base (fx+ i 1) (put v i (fx+ base (fx* (lowbit m) 60))))))
-
+      (daily-minutes (fxand m (fx- m 1)) base (fx+ i 1) (i32-vec-set v i (fx+ base (fx* (i64-ctz m) 60))))))
   ;; Materialize at most 1440 small offsets once for a batch, not once per date.
   (def- daily-hours ((h i64) (m i64) (stride i64) (i i64) (v !i32-vec)) -> !i32-vec
     (if (fx= h 0) v
-      (daily-hours (fxand h (fx- h 1)) m stride (fx+ i stride) (daily-minutes m (fx* (lowbit h) 3600) i v))))
+      (daily-hours (fxand h (fx- h 1)) m stride (fx+ i stride) (daily-minutes m (fx* (i64-ctz h) 3600) i v))))
 
   ;; Lower-bound the first daily offset at or after the inclusive timestamp's second of day.
   (def- daily-start ((v i32-vec) (sod i64) (lo i64) (hi i64)) -> i64

@@ -161,16 +161,28 @@
   (defmacro swar-alpha8-bad (w lw)
     `(let ((sa--m (u64-and ,lw 9187201950435737471)))
        (u64-and (u64-or (u64-or ,w (u64+ sa--m 361700864190383365)) (u64-not (u64+ sa--m 2242545357980376863))) 9259542123273814144)))
-  ;; 4-byte 1-branch 256B-LUT token scanner with bit-6 uppercase tracking (zero SWAR false-stops on '-', digits, '=').
+  ;; 8B SWAR alpha fast path + 4B 1-branch 256B-LUT token scanner with bit-6 uppercase tracking.
   (def- token-end-case ((s str) (i i64) (end i64) (up i64)) -> (values i64 bool)
     (let ((lut (mime-lut-str)))
       (cond
+        ((fx<= (fx+ i 8) end)
+         (let* ((w (bytes-u64-at s i)) (lw (u64-or w 2314885530818453536)))
+           (if (u64= (swar-alpha8-bad w lw) 0)
+             (token-end-case s (fx+ i 8) end (if (u64= w lw) up (fxor up 64)))
+             (let* ((w4 (bytes-u32-at s i))
+                    (c0 (byte lut (fxand w4 255))) (c1 (byte lut (fxand (fxshr w4 8) 255)))
+                    (c2 (byte lut (fxand (fxshr w4 16) 255))) (c3 (byte lut (fxshr w4 24))))
+               (cond
+                 ((not (fx= (fxand (fxand (fxand c0 c1) (fxand c2 c3)) 1) 0))
+                  (token-end-case s (fx+ i 4) end (fxor up (fxor (fxor c0 c1) (fxor c2 c3)))))
+                 ((fx= (fxand c0 1) 0) (values i (not (fx= (fxand up 64) 0))))
+                 ((fx= (fxand c1 1) 0) (values (fx+ i 1) (not (fx= (fxand (fxor up c0) 64) 0))))
+                 ((fx= (fxand c2 1) 0) (values (fx+ i 2) (not (fx= (fxand (fxor up (fxor c0 c1)) 64) 0))))
+                 (t (values (fx+ i 3) (not (fx= (fxand (fxor up (fxor (fxor c0 c1) c2)) 64) 0)))))))))
         ((fx<= (fx+ i 4) end)
          (let* ((w (bytes-u32-at s i))
-                (c0 (byte lut (fxand w 255)))
-                (c1 (byte lut (fxand (fxshr w 8) 255)))
-                (c2 (byte lut (fxand (fxshr w 16) 255)))
-                (c3 (byte lut (fxshr w 24))))
+                (c0 (byte lut (fxand w 255))) (c1 (byte lut (fxand (fxshr w 8) 255)))
+                (c2 (byte lut (fxand (fxshr w 16) 255))) (c3 (byte lut (fxshr w 24))))
            (cond
              ((not (fx= (fxand (fxand (fxand c0 c1) (fxand c2 c3)) 1) 0))
               (token-end-case s (fx+ i 4) end (fxor up (fxor (fxor c0 c1) (fxor c2 c3)))))
@@ -187,22 +199,19 @@
       (cond
         ((fx<= (fx+ i 4) end)
          (let* ((w (bytes-u32-at s i))
-                (c0 (byte lut (fxand w 255)))
-                (c1 (byte lut (fxand (fxshr w 8) 255)))
-                (c2 (byte lut (fxand (fxshr w 16) 255)))
-                (c3 (byte lut (fxshr w 24))))
+                (c0 (byte lut (fxand w 255))) (c1 (byte lut (fxand (fxshr w 8) 255)))
+                (c2 (byte lut (fxand (fxshr w 16) 255))) (c3 (byte lut (fxshr w 24))))
            (cond
-             ((not (fx= (fxand (fxand (fxand c0 c1) (fxand c2 c3)) 1) 0))
-              (token-end-lut s (fx+ i 4) end))
+             ((not (fx= (fxand (fxand (fxand c0 c1) (fxand c2 c3)) 1) 0)) (token-end-lut s (fx+ i 4) end))
              ((fx= (fxand c0 1) 0) i)
              ((fx= (fxand c1 1) 0) (fx+ i 1))
              ((fx= (fxand c2 1) 0) (fx+ i 2))
              (t (fx+ i 3)))))
         ((or (fx>= i end) (fx= (fxand (byte lut (byte s i)) 1) 0)) i)
         (t (token-end-lut s (fx+ i 1) end)))))
-  ;; Returns the end of the token run starting at i: 4x LUT fast path for <=15B tokens, 8B SWAR [A-Za-z] + LUT tail above.
+  ;; Returns the end of the token run starting at i: 4x LUT fast path for <=7B tokens, 8B SWAR [A-Za-z] + LUT tail above.
   (def- token-end ((s str) (i i64) (end i64)) -> i64
-    (if (fx< (fx- end i) 16)
+    (if (fx< (fx- end i) 8)
       (token-end-lut s i end)
       (let* ((w (bytes-u64-at s i)) (bad (swar-alpha8-bad w (u64-or w 2314885530818453536))))
         (if (u64= bad 0) (token-end s (fx+ i 8) end)
@@ -229,22 +238,34 @@
   (def- sub-lower ((s str) (lo i64) (hi i64) (up bool)) -> str
     (let ((n (fx- hi lo)))
       (case n
+        (3 (cond ((and (fx= (fxor (bytes-u16-at s lo) 8224) 28024) (fx= (fxor (byte s (fx+ lo 2)) 32) 108)) "xml")
+                 (up (lower-into! s lo hi (strbuf-new 3))) (t (sub s lo hi))))
         (4 (let ((w (fxor (bytes-u32-at s lo) 538976288)))
              (cond ((fx= w 1701667182) "name") ((fx= w 1954047348) "text")
+                   ((fx= w 1819112552) "html") ((fx= w 1852797802) "json")
                    (t (if up (lower-into! s lo hi (strbuf-new 4)) (sub s lo hi))))))
-        (5 (cond ((and (fx= (fxor (bytes-u32-at s lo) 538976288) 1767992432) (fx= (fxor (byte s (fx+ lo 4)) 32) 110)) "plain")
-                 (up (lower-into! s lo hi (strbuf-new 5))) (t (sub s lo hi))))
+        (5 (let ((w (fxor (bytes-u32-at s lo) 538976288)) (b4 (fxor (byte s (fx+ lo 4)) 32)))
+             (cond ((and (fx= w 1767992432) (fx= b4 110)) "plain")
+                   ((and (fx= (fxor (bytes-u32-at s lo) 538976288) 761689205) (fx= (byte s (fx+ lo 4)) 56)) "utf-8")
+                   (up (lower-into! s lo hi (strbuf-new 5))) (t (sub s lo hi)))))
+        (6 (cond ((and (fx= (fxor (bytes-u32-at s lo) 538976288) 1768713833) (fx= (fxor (bytes-u16-at s (fx+ lo 4)) 8224) 25966)) "inline")
+                 (up (lower-into! s lo hi (strbuf-new 6))) (t (sub s lo hi))))
         (7 (let ((w0 (fxor (bytes-u32-at s lo) 538976288)) (w1 (fxor (bytes-u32-at s (fx+ lo 3)) 538976288)))
              (cond ((and (fx= w0 1918986339) (fx= w1 1952805746)) "charset")
                    ((and (fx= w0 1784837491) (fx= w1 1952671082)) "subject")
+                   ((and (fx= w0 1936876918) (fx= w1 1852795251)) "version")
                    (t (if up (lower-into! s lo hi (strbuf-new 7)) (sub s lo hi))))))
         (8 (let ((w (u64-or (bytes-u64-at s lo) 2314885530818453536)))
              (cond ((u64= w 7308604897068083558) "filename") ((u64= w 8751164109912108898) "boundary")
                    (t (if up (lower-into! s lo hi (strbuf-new 8)) (sub s lo hi))))))
-        (9 (let ((w (u64-or (bytes-u64-at s lo) 2314885530818453536)) (b8 (fxor (byte s (fx+ lo 8)) 32)))
-             (cond ((and (u64= w 8386094127413096294) (fx= b8 97)) "form-data")
-                   ((and (u64= w 8241992391291860333) (fx= b8 116)) "multipart")
+        (9 (let ((w (u64-or (bytes-u64-at s lo) 2314885530818453536)) (b8 (byte s (fx+ lo 8))))
+             (cond ((and (u64= w 8386094127413096294) (fx= (fxor b8 32) 97)) "form-data")
+                   ((and (u64= w 8241992391291860333) (fx= (fxor b8 32) 116)) "multipart")
+                   ((and (u64= w 7308604897068083558) (fx= b8 42)) "filename*")
                    (up (lower-into! s lo hi (strbuf-new 9))) (t (sub s lo hi)))))
+        (10 (cond ((and (u64= (u64-or (bytes-u64-at s lo) 2314885530818453536) 7308612546338255969)
+                        (fx= (fxor (bytes-u16-at s (fx+ lo 8)) 8224) 29806)) "attachment")
+                  (up (lower-into! s lo hi (strbuf-new 10))) (t (sub s lo hi))))
         (11 (cond ((and (u64= (u64-or (bytes-u64-at s lo) 2314885530818453536) 8386093285582598241)
                         (fx= (fxor (bytes-u32-at s (fx+ lo 7)) 538976288) 1852795252)) "application")
                   (up (lower-into! s lo hi (strbuf-new 11))) (t (sub s lo hi))))
@@ -885,7 +906,6 @@
          (and (vbyte? b)
               (not (and (fx= b 194) (fx< (fx+ i 1) n) (fx>= (byte s (fx+ i 1)) 128) (fx< (byte s (fx+ i 1)) 160)))
               (decoded-ok-loop s (fx+ i 1) n))))))
-
   ;; Entry point for control-free UTF-8 validation.
   (def- decoded-ok? ((s str) (i i64)) -> bool (decoded-ok-loop s i (len s)))
   ;; Rejects decoded text that decoded-ok? refuses, so decoded values stay control-free and formattable.
@@ -893,7 +913,6 @@
     (match r
       ((res/Ok v) (if (decoded-ok? v 0) r (fail (cat "control character in decoded value of " (clip what)))))
       ((res/Err e) (res/Err e))))
-
   ;; Groups RFC 2231 continuation sections by base name: base -> (list (section ext . raw)).
   (def- collect-conts ((ps (list (pair str str))) (m (map str (list (pair i64 (pair bool str))))))
     -> (res/Result (map str (list (pair i64 (pair bool str)))) str)
@@ -902,13 +921,11 @@
         (cond ((fx= sec -2) (fail (cat "invalid parameter name " (clip (car (car ps))))))
               ((fx< sec 0) (collect-conts (cdr ps) m))
               (t (collect-conts (cdr ps) (put m base (cons (cons sec (cons ext (cdr (car ps)))) (get-or m base nil)))))))))
-
   ;; Indexes sections by number; nil when a number repeats or falls outside 0..n-1.
   (def- index-segs ((segs (list (pair i64 (pair bool str)))) (n i64) (m (map i64 (pair bool str)))) -> (? (map i64 (pair bool str)))
     (cond ((null segs) m)
           ((let ((k (car (car segs)))) (or (fx>= k n) (has m k))) nil)
           (t (index-segs (cdr segs) n (put m (car (car segs)) (cdr (car segs)))))))
-
   ;; Appends sections k..n-1 directly into out; extended sections after the first are bare value-chars.
   (def- cont-chunks-sb ((m (map i64 (pair bool str))) (k i64) (n i64) (out !strbuf)) -> (? str)
     (if (fx>= k n)
@@ -917,11 +934,9 @@
              (raw (cdr seg))
              (text (if (car seg) (pct-decode-clean raw 0 (len raw)) raw)))
         (if (null text) nil (cont-chunks-sb m (fx+ k 1) n (strbuf-push-str! out text))))))
-
   ;; True when any section is extended.
   (def- any-ext? ((segs (list (pair i64 (pair bool str))))) -> bool
     (and (pairp segs) (or (car (cdr (car segs))) (any-ext? (cdr segs)))))
-
   ;; Joins RFC 2231 sections 0..n-1 into (name . value); section 0 carries the charset of extended values.
   (def- join-conts ((base str) (segs (list (pair i64 (pair bool str))))) -> (res/Result (pair str str) str)
     (let* ((n (length segs)) (m (index-segs segs n (make-map))))
@@ -936,7 +951,6 @@
                          ((not ext) (res/Ok (cons base joined)))
                          (t (match (no-controls base (charset->utf8 (if (null p0) "" (car p0)) joined))
                               ((res/Ok v) (res/Ok (cons (cat base "*") v))) ((res/Err e) (res/Err e))))))))))))
-
   ;; Decodes plain, RFC 8187 and RFC 2231 parameters in their original order, rejecting duplicate results.
   (def- decode-params ((ps (list (pair str str))) (conts (map str (list (pair i64 (pair bool str)))))
                        (acc (list (pair str str))) (seen (map str bool))) -> (res/Result (list (pair str str)) str)
@@ -951,11 +965,9 @@
              (cond ((equal (car kv) "") (decode-params (cdr ps) conts acc seen))
                    ((has seen (car kv)) (fail (cat "duplicate parameter " (clip (car kv)))))
                    (t (decode-params (cdr ps) conts (cons kv acc) (if (fx>= sec 0) (put (put seen (car kv) t) (cat "*" base) t) (put seen (car kv) t)))))))))))
-
   ;; True when no parameter name holds "*", so no RFC 8187 or RFC 2231 decoding is needed.
   (def- starless? ((ps (list (pair str str)))) -> bool
     (or (null ps) (and (fx< (bytes-find-byte (car (car ps)) 0 42) 0) (starless? (cdr ps)))))
-
   ;; Parses an RFC 6266 value with RFC 8187 ext values and RFC 2231 continuations into decoded parameters.
   (def (content-disposition-parse a) ((input a)) -> (res/Result Disposition str)
     (cond
@@ -978,20 +990,17 @@
                  (match (decode-params ps conts nil (make-map))
                    ((res/Ok dps) (cd-make kind dps))
                    ((res/Err e) (res/Err e))))))))))))
-
   ;; Builds a validated disposition; a parameter named "name*" holds a UTF-8 value emitted in RFC 8187 form.
   (def (content-disposition-new a b) ((kind a) (params b)) -> (res/Result Disposition str)
     (match (check-token kind "disposition type")
       ((res/Err e) (res/Err e))
       ((res/Ok k) (match (check-params params 2 nil nil 0)
                    ((res/Ok ps) (cd-make k ps)) ((res/Err e) (res/Err e))))))
-
   ;; Builds a disposition whose formatted form fits in 16 KiB.
   (def- cd-make ((k str) (ps (list (pair str str)))) -> (res/Result Disposition str)
     (if (and (not (null ps)) (fx> (params-size ps 2 (len k)) 16384))
       (fail "formatted disposition exceeds 16384 bytes")
       (res/Ok (make-disposition k ps))))
-
   ;; Formats a disposition, quoting every plain value and writing "name*" values as UTF-8'' percent-encoding.
   (def (content-disposition-format a) ((x a)) -> (res/Result str str)
     (if (not (cd-shape? x)) (fail "expected a content disposition")
@@ -1002,7 +1011,6 @@
            (match (check-params (disposition-params d) 2 nil nil 0)
              ((res/Err e) (res/Err e))
              ((res/Ok ps) (format-head-parts k nil ps 2 "formatted disposition exceeds 16384 bytes"))))))))
-
   ;; True when s[p, p + 3) encodes a slash lookalike: U+2044, U+2215, U+2216, U+2571, U+2572, U+29F5, U+29F8,
   ;; U+29F9, U+FE68, U+FF0F or U+FF3C.
   (def- slash3? ((s str) (p i64)) -> bool
@@ -1011,14 +1019,12 @@
                (or (and (fx= b 129) (fx= c 132)) (and (fx= b 136) (or (fx= c 149) (fx= c 150)))
                    (and (fx= b 149) (or (fx= c 177) (fx= c 178))) (and (fx= b 167) (or (fx= c 181) (fx= c 184) (fx= c 185)))))
           (and (fx= a 239) (or (and (fx= b 188) (or (fx= c 143) (fx= c 188))) (and (fx= b 185) (fx= c 168)))))))
-
   ;; Start of the last path component: just past the final "/", "\" or Unicode slash lookalike, scanning backward.
   (def- name-start ((s str) (i i64)) -> i64
     (cond ((fx< i 0) 0)
           ((let ((b (byte s i))) (or (fx= b 47) (fx= b 92))) (fx+ i 1))
           ((and (fx>= i 2) (slash3? s (fx- i 2))) (fx+ i 1))
           (t (name-start s (fx- i 1)))))
-
   ;; Width of the UTF-8 sequence a lead byte announces (1 for ASCII and invalid leads).
   (def- utf8-width ((b i64)) -> i64 (cond ((fx< b 194) 1) ((fx< b 224) 2) ((fx< b 240) 3) ((fx< b 245) 4) (t 1)))
   ;; Code point of the RFC 3629 sequence of width w at i, or -1 when it is invalid, overlong or truncated.
@@ -1027,11 +1033,9 @@
       (cond ((fx< b 128) b)
             ((or (fx= w 1) (fx> (fx+ i w) n) (not (utf8? s i (fx+ i w)))) -1)
             (t (cp-fold s (fx+ i 1) (fx+ i w) (fxand b (cond ((fx= w 2) 31) ((fx= w 3) 15) (t 7))))))))
-
   ;; Folds UTF-8 continuation bytes into a code point.
   (def- cp-fold ((s str) (i i64) (end i64) (acc i64)) -> i64
     (if (fx>= i end) acc (cp-fold s (fx+ i 1) end (fxor (fxshl acc 6) (fxand (byte s i) 63)))))
-
   ;; Unicode Default_Ignorable_Code_Point plus U+2028 and U+2029.
   (def- ignorable? ((cp i64)) -> bool
     (if (fx< cp 8192)
@@ -1041,7 +1045,6 @@
           (fx= cp 12644) (and (fx>= cp 65024) (fx<= cp 65039)) (fx= cp 65279) (fx= cp 65440)
           (and (fx>= cp 65520) (fx<= cp 65528)) (and (fx>= cp 113824) (fx<= cp 113827))
           (and (fx>= cp 119155) (fx<= cp 119162)) (and (fx>= cp 917504) (fx<= cp 921599)))))
-
   ;; Filename policy for a code point (-1 is an invalid UTF-8 byte): 0 keep, 1 drop, 2 replace with "_".
   (def- name-class ((cp i64)) -> i64
     (cond
@@ -1052,7 +1055,6 @@
            (fx= cp 10741) (fx= cp 10744) (fx= cp 10745) (fx= cp 65128))
        2)
       (t 0)))
-
   ;; Copies the last component under name-class directly into out until 1,024 bytes are kept.
   (def- name-copy-sb ((s str) (i i64) (n i64) (lead bool) (kept i64) (run i64) (out !strbuf)) -> str
     (if (or (fx>= i n) (fx>= kept 1024))
@@ -1066,11 +1068,9 @@
           (t (let* (((o1 !strbuf) (if (fx> i run) (strbuf-push-slice! out s run i) out))
                     ((o2 !strbuf) (strbuf-push-byte! o1 (if (fx= c 2) 95 cp))))
                (name-copy-sb s (fx+ i k) n nil (fx+ kept 1) (fx+ i k) o2)))))))
-
   ;; Drops trailing dots and spaces from s[lo, hi).
   (def- trim-dots ((s str) (lo i64) (hi i64)) -> i64
     (if (and (fx> hi lo) (let ((b (byte s (fx- hi 1)))) (or (fx= b 46) (fx= b 32)))) (trim-dots s lo (fx- hi 1)) hi))
-
   ;; True when the name is a Windows device the way RtlIsDosDeviceName sees it.
   (def- device? ((s str)) -> bool
     (let ((e (trim-ws s 0 (find-in s 0 (len s) 46))))
@@ -1082,11 +1082,9 @@
                       (or (and (fx= e 4) (fx>= (byte stem 3) 48) (fx<= (byte stem 3) 57))
                           (and (fx= e 5) (fx= (byte stem 3) 194)
                                (let ((d (byte stem 4))) (or (fx= d 185) (fx= d 178) (fx= d 179)))))))))))
-
   ;; Backs a cut position off UTF-8 continuation bytes.
   (def- utf8-cut ((s str) (k i64)) -> i64
     (if (and (fx> k 0) (fx< k (len s)) (fx= (fxand (byte s k) 192) 128)) (utf8-cut s (fx- k 1)) k))
-
   ;; Trims trailing dots and spaces, cuts the valid UTF-8 text to at most k bytes and trims again.
   (def- cap-name ((s str) (k i64)) -> str
     (let* ((e (trim-dots s 0 (len s))) (cut (if (fx> e k) (utf8-cut s k) e)))

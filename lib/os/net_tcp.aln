@@ -237,50 +237,44 @@
   (def- b01 ((b bool)) -> i64 (if b 1 0))
   ;; Encode two raw bytes as a 2-byte string.
   (def- b2 ((a i64) (b i64)) -> str
-    (let* (((sb !strbuf) (strbuf-new 2))
-           ((sb !strbuf) (strbuf-push-byte! sb (fxand a 255)))
-           ((sb !strbuf) (strbuf-push-byte! sb (fxand b 255))))
-      (strbuf-to-str sb)))
+    (strbuf-to-str (strbuf-push-u16! (strbuf-new 3) (fxor (fxand a 255) (fxshl (fxand b 255) 8)))))
   ;; Encode four raw bytes as a 4-byte string.
   (def- b4 ((a i64) (b i64) (c i64) (d i64)) -> str
-    (let* (((sb !strbuf) (strbuf-new 4))
-           ((sb !strbuf) (strbuf-push-byte! sb (fxand a 255)))
-           ((sb !strbuf) (strbuf-push-byte! sb (fxand b 255)))
-           ((sb !strbuf) (strbuf-push-byte! sb (fxand c 255)))
-           ((sb !strbuf) (strbuf-push-byte! sb (fxand d 255))))
-      (strbuf-to-str sb)))
+    (strbuf-to-str (strbuf-push-u32! (strbuf-new 5)
+                     (fxor (fxor (fxand a 255) (fxshl (fxand b 255) 8))
+                           (fxor (fxshl (fxand c 255) 16) (fxshl (fxand d 255) 24))))))
   ;; Encode unsigned 16-bit big-endian integer as a 2-byte string.
-  (def- u16-be ((v i64)) -> str
-    (b2 (fxshr v 8) v))
+  (def- u16-be ((v i64)) -> str (b2 (fxshr v 8) v))
   ;; Encode unsigned 32-bit big-endian integer as a 4-byte string.
-  (def- u32-be ((v i64)) -> str
-    (b4 (fxshr v 24) (fxshr v 16) (fxshr v 8) v))
+  (def- u32-be ((v i64)) -> str (b4 (fxshr v 24) (fxshr v 16) (fxshr v 8) v))
   ;; Read unsigned 16-bit big-endian integer at offset off in s.
-  (def- rd-u16 ((s str) (off i64)) -> i64
-    (bytes-u16be-at s off))
+  (def- rd-u16 ((s str) (off i64)) -> i64 (bytes-u16be-at s off))
   ;; Read unsigned 32-bit big-endian integer at offset off in s.
-  (def- rd-u32 ((s str) (off i64)) -> i64
-    (bytes-u32be-at s off))
-  ;; Accumulate little-endian 32-bit words over s[i..end) in 32-byte strides (high-offset-first BCE, zero bswap).
-  (def- csum-sum-le-chunk ((s str) (i i64) (end i64) (acc i64)) -> i64
+  (def- rd-u32 ((s str) (off i64)) -> i64 (bytes-u32be-at s off))
+  ;; Unboxed 64-bit LE checksum accumulator over s[i..end) in 32B/8B strides (zero BCE via caller guard, zero shl$3, zero spill).
+  (def- csum-sum-le-u64-lp ((s str) (i i64) (end i64) (lo int) (hi int)) -> int
     (cond
       ((fx<= (fx+ i 32) end)
-       (let* ((w7 (bytes-u32-at s (fx+ i 28))) (w6 (bytes-u32-at s (fx+ i 24)))
-              (w5 (bytes-u32-at s (fx+ i 20))) (w4 (bytes-u32-at s (fx+ i 16)))
-              (w3 (bytes-u32-at s (fx+ i 12))) (w2 (bytes-u32-at s (fx+ i 8)))
-              (w1 (bytes-u32-at s (fx+ i 4)))  (w0 (bytes-u32-at s i)))
-         (csum-sum-le-chunk s (fx+ i 32) end
-                            (fx+ acc (fx+ (fx+ (fx+ w0 w1) (fx+ w2 w3)) (fx+ (fx+ w4 w5) (fx+ w6 w7)))))))
-      ((fx<= (fx+ i 16) end)
-       (let* ((w3 (bytes-u32-at s (fx+ i 12))) (w2 (bytes-u32-at s (fx+ i 8)))
-              (w1 (bytes-u32-at s (fx+ i 4)))  (w0 (bytes-u32-at s i)))
-         (csum-sum-le-chunk s (fx+ i 16) end (fx+ acc (fx+ (fx+ w0 w1) (fx+ w2 w3))))))
-      ((fx<= (fx+ i 4) end)
-       (csum-sum-le-chunk s (fx+ i 4) end (fx+ acc (bytes-u32-at s i))))
-      ((fx<= (fx+ i 2) end)
-       (csum-sum-le-chunk s (fx+ i 2) end (fx+ acc (bytes-u16-at s i))))
-      ((fx< i end) (fx+ acc (byte s i)))
-      (t acc)))
+       (let* ((w3 (bytes-u64-at s (fx+ i 24))) (w2 (bytes-u64-at s (fx+ i 16)))
+              (w1 (bytes-u64-at s (fx+ i 8)))  (w0 (bytes-u64-at s i)))
+         (csum-sum-le-u64-lp s (fx+ i 32) end
+           (u64+ lo (u64+ (u64+ (u64-and w0 4294967295) (u64-and w1 4294967295))
+                          (u64+ (u64-and w2 4294967295) (u64-and w3 4294967295))))
+           (u64+ hi (u64+ (u64+ (u64-shr w0 32) (u64-shr w1 32))
+                          (u64+ (u64-shr w2 32) (u64-shr w3 32)))))))
+      ((fx<= (fx+ i 8) end)
+       (let ((w (bytes-u64-at s i)))
+         (csum-sum-le-u64-lp s (fx+ i 8) end (u64+ lo (u64-and w 4294967295)) (u64+ hi (u64-shr w 32)))))
+      ((fx<= (fx+ i 4) end) (csum-sum-le-u64-lp s (fx+ i 4) end (u64+ lo (bytes-u32-at s i)) hi))
+      ((fx<= (fx+ i 2) end) (csum-sum-le-u64-lp s (fx+ i 2) end (u64+ lo (bytes-u16-at s i)) hi))
+      ((fx< i end) (u64+ (u64+ lo hi) (byte s i)))
+      (t (u64+ lo hi))))
+  ;; Accumulate little-endian 32-bit words over s[i..end) using 32B unboxed u64 loads (sum < 2^56 for <= 16 MiB).
+  (def- csum-sum-le-chunk ((s str) (i i64) (end i64) (acc i64)) -> i64
+    (if (and (fx>= i 0) (fx<= end (len s)))
+      (let ((u (u64->i64 (csum-sum-le-u64-lp s i end (u64-or acc 0) 0))))
+        (if (fixnump u) u 0))
+      acc))
   ;; Fold a < 2^58 little-endian one's-complement sum into a big-endian 16-bit sum (0..65535).
   (def- csum-le-to-be16 ((le i64)) -> i64
     (let* ((s1 (fx+ (fxand le 4294967295) (fxshr le 32)))
@@ -381,9 +375,7 @@
              ((not (fx= resv 0)) (res/Err "ERR_NET_PROTO"))
              ((or (not (fx= (fxand flags (TCP-FLAG-URG)) 0)) (not (fx= urg 0)))
               (res/Err "ERR_NET_PROTO"))
-             ((not (fx= (if (fx= family 4)
-                          (os-net-tcp-checksum-v4 src-ip dst-ip raw)
-                          (os-net-tcp-checksum-v6 src-ip dst-ip raw)) 0))
+             ((not (fx= (tcp-csum-fast family src-ip dst-ip rlen raw rlen 0) 0))
               (res/Err "ERR_NET_PROTO"))
              (t
               (match (if (fx= hdr-len 20) (res/Ok -1) (parse-tcp-opts raw 20 hdr-len -1))
@@ -394,14 +386,16 @@
                            doff flags (rd-u16 raw 14) (rd-u16 raw 16) urg mss-opt
                            (if (fx= hdr-len rlen) "" (sub raw hdr-len rlen)))))))))))))
 
+  ;; Pure-fixnum bswap32 helper (takes NO sb -> zero FBIP escape in os-net-tcp-build-segment!).
+  (def- bswap32-v ((v i64)) -> i64
+    (let ((bw (u64->i64 (u64-and (u64-shr (u64-bswap (u64-or v 0)) 32) 4294967295))))
+      (if (fixnump bw) bw 0)))
   ;; Push a big-endian u16 into !strbuf.
   (def- push-be16! ((sb !strbuf) (v i64)) -> !strbuf
     (strbuf-push-u16! sb (fxor (fxand (fxshr v 8) 255) (fxshl (fxand v 255) 8))))
-
-  ;; Push a big-endian u32 into !strbuf via hardware bswap32 (2 insns vs 12 software shifts/masks).
-  (def- push-be32! ((sb !strbuf) (v i64)) -> !strbuf
-    (let ((bw (u64->i64 (u64-and (u64-shr (u64-bswap (u64-or v 0)) 32) 4294967295))))
-      (strbuf-push-u32! sb (if (fixnump bw) bw 0))))
+  ;; Push a big-endian u32 into !strbuf (macro so sb never escapes -> 100% zero-copy rt_fbip_strbuf_to_str!).
+  (defmacro push-be32! (sb v)
+    `(strbuf-push-u32! ,sb (bswap32-v ,v)))
 
   ;; Build a wire TCP segment with optional MSS option (when mss-opt > 0) and computed checksum (single alloc/zero-copy freeze).
   (def os-net-tcp-build-segment ((family i64) (src-ip str) (dst-ip str)

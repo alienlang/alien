@@ -156,16 +156,12 @@
          (strbuf-push-u32! s1 (fxor (fxor b4 (fxshl b5 8)) (fxor (fxshl b6 16) (fxshl b7 24))))))))
   ;; Return encoded byte length (1, 2, 4, or 8) for non-negative RFC 9000 VLQ integer v.
   (def- vlq-encoded-len ((v i64)) -> i64
-    (cond
-      ((fx<= v 63) 1)
-      ((fx<= v 16383) 2)
-      ((fx<= v 1073741823) 4)
-      (t 8)))
-  ;; Encode non-negative integer v into RFC 9000 1/2/4/8-byte VLQ wire representation.
+    (cond ((fx<= v 63) 1) ((fx<= v 16383) 2) ((fx<= v 1073741823) 4) (t 8)))
+  ;; Encode non-negative integer v into RFC 9000 1/2/4/8-byte VLQ wire representation (+1 byte for zero-copy FBIP freeze).
   (def os-net-h3-vlq-encode ((v i64)) -> (res/Result str str)
     (if (fx< v 0)
       (res/Err "ERR_ARG")
-      (res/Ok (strbuf-to-str (push-vlq! (strbuf-new (vlq-encoded-len v)) v)))))
+      (res/Ok (strbuf-to-str (push-vlq! (strbuf-new (fx+ (vlq-encoded-len v) 1)) v)))))
   ;; Shared cold H3 error Result constructor (used only on cold paths so hot QPACK/skipper keep ret-sroa).
   (def- (h3-err a) ((msg str)) -> (res/Result a str)
     (cond ((fx< (len msg) 0) (at (vec (res/Err msg)) 0)) ((fx< (len msg) -1) (h3-err msg)) (t (res/Err msg))))
@@ -304,19 +300,18 @@
         (if (fx= (fxand b 128) 0)
           (cons nv (fx+ off 1))
           (decode-pref-int-cont s (fx+ off 1) n nv (fx+ shift 7))))))
-  ;; Append RFC 7541 / RFC 9204 prefix integer continuation bytes to sb.
-  (def- push-pref-int-cont ((sb !strbuf) (rem i64)) -> !strbuf
-    (if (fx< rem 128)
-      (strbuf-push-byte! sb rem)
-      (let (((s1 !strbuf) (strbuf-push-byte! sb (fxor 128 (fxand rem 127)))))
-        (push-pref-int-cont s1 (fxshr rem 7)))))
-  ;; Append prefix integer with leading tag bits and prefix mask to sb (1-byte & 2-byte fast paths).
-  (def- push-pref-int ((sb !strbuf) (tag i64) (mask i64) (val i64)) -> !strbuf
-    (cond
-      ((fx< val mask) (strbuf-push-byte! sb (fxor tag val)))
-      ((fx< val (fx+ mask 128)) (strbuf-push-u16! sb (fxor (fxor tag mask) (fxshl (fx- val mask) 8))))
-      (t (let (((s1 !strbuf) (strbuf-push-byte! sb (fxor tag mask))))
-           (push-pref-int-cont s1 (fx- val mask))))))
+  ;; Macro: append RFC 7541 / 9204 prefix integer (val >= mask, rem < 2^21; all H3 headers <= 65536) without escaping sb!
+  (defmacro push-pref-int (sb tag mask val)
+    `(let* ((b0# (fxor ,tag ,mask)) (rem# (fx- ,val ,mask)))
+       (cond
+         ((fx< rem# 128) (strbuf-push-u16! ,sb (fxor b0# (fxshl rem# 8))))
+         ((fx< rem# 16384)
+          (let ((b1# (fxor 128 (fxand rem# 127))) (b2# (fxshr rem# 7)))
+            (strbuf-push-byte! (strbuf-push-u16! ,sb (fxor b0# (fxshl b1# 8))) b2#)))
+         (t
+          (let* ((b1# (fxor 128 (fxand rem# 127))) (r1# (fxshr rem# 7))
+                 (b2# (fxor 128 (fxand r1# 127))) (b3# (fxshr r1# 7)))
+            (strbuf-push-u32! ,sb (fxor (fxor b0# (fxshl b1# 8)) (fxor (fxshl b2# 16) (fxshl b3# 24)))))))))
   ;; True iff byte c is a lowercase RFC 9110 tchar (no uppercase A..Z) via two unboxed bitmasks.
   (def- lower-tchar-p ((c i64)) -> bool
     (cond
@@ -406,17 +401,18 @@
     `(let ((hv--w ,w))
        (fxand (fxor (fxor hv--w (fx+ hv--w 16843009)) (fxxor (fx+ hv--w 1616928864) -1)) 2155905152)))
 
-  ;; 8-byte carry-free SWAR loop validating printable ASCII (32..126) over s[st..en) (unboxed u64 + overlapping tail).
+  ;; 16B/8B carry-free SWAR loop validating printable ASCII (32..126) over s[st..en) (unboxed u64 + compact tail).
   (def- h3-val-swar-loop ((s str) (st i64) (i i64) (en i64)) -> bool
     (let ((lim8 (fx- en 8)))
       (cond
         ((fx>= i en) t)
+        ((fx<= (fx+ i 16) en)
+         (if (u64= (u64-or (h3-val-bad-u64 (bytes-u64-at s i)) (h3-val-bad-u64 (bytes-u64-at s (fx+ i 8)))) 0)
+           (h3-val-swar-loop s st (fx+ i 16) en)
+           (h3-val-tail s i en)))
         ((fx<= i lim8)
          (let ((bad (h3-val-bad-u64 (bytes-u64-at s i))))
-           (if (u64= bad 0)
-             (h3-val-swar-loop s st (fx+ i 8) en)
-             (let ((q (fx+ i (fxshr (i64-ctz bad) 3))))
-               (if (fx= (byte s q) 9) (h3-val-swar-loop s st (fx+ q 1) en) nil)))))
+           (if (u64= bad 0) (h3-val-swar-loop s st (fx+ i 8) en) (h3-val-tail s i en))))
         ((fx>= lim8 st) (if (u64= (h3-val-bad-u64 (bytes-u64-at s lim8)) 0) t (h3-val-tail s i en)))
         (t (h3-val-tail s i en)))))
 
@@ -820,21 +816,14 @@
                        ((s3 !strbuf) (if (fx< vl 127) (strbuf-push-byte! s2 vl) (push-pref-int s2 0 127 vl))))
                   (qpack-encode-loop (cdr hs) (fx+ cnt 1) ndec (strbuf-push-str! s3 v)))))))))))
 
-  ;; Encode a list of validated HTTP/3 headers using static-only QPACK (RIC=0, Delta Base=0).
+  ;; Encode a list of validated HTTP/3 headers using static-only QPACK (RIC=0, Delta Base=0; zero-copy FBIP freeze).
   (def os-net-h3-qpack-encode-static ((hs (list (pair str str)))) -> (res/Result str str)
-    (let* (((sb !strbuf) (strbuf-new 512))
+    (let* (((sb !strbuf) (strbuf-new 256))
            ((s1 !strbuf) (strbuf-push-u16! sb 0)))
       (qpack-encode-loop hs 0 0 s1)))
-
-  ;; ---------------------------------------------------------------------------
-  ;; 4. HTTP/3 Frame Codec & Zero-Buffer Incremental Unknown-Frame Skipper
-  ;; ---------------------------------------------------------------------------
-
   ;; True iff frame-type is a reserved HTTP/2 frame type forbidden in HTTP/3 (0x02, 0x06, 0x08, 0x09).
-  (def os-net-h3-frame-reserved-p ((ft i64)) -> bool
-    (h3a/os-net-h3-frame-reserved-acc-p ft))
-
-  ;; Encode one HTTP/3 frame (VLQ type || VLQ len || payload) in a single pre-sized buffer (<= 64 MiB).
+  (def os-net-h3-frame-reserved-p ((ft i64)) -> bool (h3a/os-net-h3-frame-reserved-acc-p ft))
+  ;; Encode one HTTP/3 frame (VLQ type || VLQ len || payload) in a single pre-sized buffer (+1 B for zero-copy FBIP freeze).
   (def os-net-h3-encode-frame ((ft i64) (payload str)) -> (res/Result str str)
     (if (fx< ft 0)
       (res/Err "ERR_ARG")
@@ -842,7 +831,7 @@
              (tot (fx+ (fx+ (vlq-encoded-len ft) (vlq-encoded-len plen)) plen)))
         (if (fx> tot 67108864)
           (res/Err "ERR_SIZE")
-          (let* (((sb !strbuf) (strbuf-new tot))
+          (let* (((sb !strbuf) (strbuf-new (fx+ tot 1)))
                  ((s1 !strbuf) (push-vlq! sb ft))
                  ((s2 !strbuf) (push-vlq! s1 plen))
                  ((s3 !strbuf) (strbuf-push-str! s2 payload)))
