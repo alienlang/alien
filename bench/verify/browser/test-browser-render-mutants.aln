@@ -291,7 +291,71 @@
     (vec "style_words_swapped" "lib/browser/web_style.aln" "(p1 i64) (p2 i64))\n" "(p2 i64) (p1 i64))\n")
     (vec "stop_channels_swapped" "lib/browser/web_v18.aln" "(def- rgba-g ((c i64)) -> i64 (fxand (fxshr c 16) 255))" "(def- rgba-g ((c i64)) -> i64 (fxand (fxshr c 8) 255))")
     (vec "span_blend_weight" "lib/browser/web_v15f.aln" "(fxor rs (fxshl bs 16)) gs (fx- 255 sa))" "(fxor rs (fxshl bs 16)) gs (fx- 256 sa))")
-    (vec "bitmap_rows_shifted" "lib/browser/paint_fx.aln" "(blit-bitmap-rows! buf w y0c y1c x0c x1c rx0 ry0" "(blit-bitmap-rows! buf w y0c y1c x0c x1c ry0 rx0")))
+    (vec "bitmap_rows_shifted" "lib/browser/paint_fx.aln" "(blit-bitmap-rows! buf w y0c y1c x0c x1c rx0 ry0" "(blit-bitmap-rows! buf w y0c y1c x0c x1c ry0 rx0")
+    (vec "ctr_op_owner_shift" "lib/browser/web_v13.aln" "(fxshl own 33)" "(fxshl own 32)")
+    (vec "collect_one_cnt_mask" "lib/browser/web_v13.aln" "(e0 (fxand cc 65535))" "(e0 (fxand cc 65534))")
+    (vec "v13_kd_guard" "lib/browser/web_v13.aln" "(def- (kd a b) ((p (pair a b))) -> b (if (eq p \"\") (kd p) (cdr p)))" "(def- (kd a b) ((p (pair a b))) -> b (if (eq p \"x\") (kd p) (cdr p)))")
+    (vec "v13_tl_guard" "lib/browser/web_v13.aln" "(def- (tl a) ((xs (list a))) -> (list a) (if (eq xs \"\") (tl xs) (cdr xs)))" "(def- (tl a) ((xs (list a))) -> (list a) (if (eq xs \"x\") (tl xs) (cdr xs)))")))
+
+;; Permanent soundness negative controls: alternate declaration duplicates, builtin/macro shadowing, unqualified `:only`
+;; imports, missing exports and comparator macro drift. Both render_closure.aln and check-browser-render-extraction.aln
+;; (`--update`, without closure) must independently reject every entry.
+(def- gate-negatives () -> (list (vec str))
+  (list
+    (vec "dup_defun_local_ipv4" "lib/browser/sec_url.aln" "(def- ipv4-private? ((v i64)) -> bool"
+         "(defun-local ipv4-private? ((v i64)) -> bool nil)\n  (def- ipv4-private? ((v i64)) -> bool")
+    (vec "dup_defun_pos0" "lib/browser/web_style.aln" "(def pos0 ((v i64)) -> i64 (if (fx> v 0) v 0))"
+         "(defun pos0 ((v i64)) -> i64 0)\n  (def pos0 ((v i64)) -> i64 (if (fx> v 0) v 0))")
+    (vec "shadow_def_fxshl" "lib/browser/paint_fx.aln" "(defmacro u>= (a b)"
+         "(def- fxshl ((a i64) (b i64)) -> i64 a)\n  (defmacro u>= (a b)")
+    (vec "shadow_defun_local_fxeq" "lib/browser/web_v13.aln" "(def- (tl a) ((xs (list a)))"
+         "(defun-local fx= ((a i64) (b i64)) -> bool nil)\n  (def- (tl a) ((xs (list a)))")
+    (vec "unqual_import_only" "lib/browser/web_style.aln" "(import common_util :as _cu)"
+         "(import common_util :as _cu)\n  (import evilops :only (fx>))")
+    (vec "shadow_defmacro_fxeq" "lib/browser/sec_url.aln" "(def- ipv4-private? ((v i64)) -> bool"
+         "(defmacro fx= (a b) nil)\n  (def- ipv4-private? ((v i64)) -> bool")
+    (vec "unexported_blit_bitmap_raw" "lib/browser/paint_fx.aln" " fill-rrect-buf! blit-bitmap-raw! fnv-byte "
+         " fill-rrect-buf! fnv-byte ")
+    (vec "mutated_paint_fx_uge" "lib/browser/paint_fx.aln"
+         "(defmacro u>= (a b) `(fx>= (fxxor ,a -1152921504606846976) (fxxor ,b -1152921504606846976)))"
+         "(defmacro u>= (a b) `(fx>= ,a ,b))")
+    (vec "data_accessor_hijack_v15" "lib/browser/web_v15f.aln"
+         "(def- v15-blend-channel ((src i64) (dst i64) (a i64)) -> i64"
+         "(data Evil (v15 (blend-channel i64)))\n  (def- v15-blend-channel ((src i64) (dst i64) (a i64)) -> i64")
+    (vec "newtype_accessor_shadow_strbuf" "lib/browser/web_v13.aln"
+         "(def- (tl a) ((xs (list a)))"
+         "(newtype strbuf i64 new)\n  (def- (tl a) ((xs (list a)))")
+    (vec "dup_struct_updater_abslayerdata" "lib/browser/web_v13.aln"
+         "(def- abslayer-y ((a AbsLayer)) -> i64 (abslayerdata-y a))"
+         "(def- abslayerdata-with-y ((a AbsLayerData) (v i64)) -> AbsLayerData a)\n  (def- abslayer-y ((a AbsLayer)) -> i64 (abslayerdata-y a))")
+    (vec "unexported_layout_rectq4_x" "lib/browser/layout.aln"
+         " make-rectq4 rectq4-x rectq4-y "
+         " make-rectq4 rectq4-y ")
+    (vec "defstruct_mixed_group_v15" "lib/browser/web_v15f.aln"
+         "(def- v15-blend-channel ((src i64) (dst i64) (a i64)) -> i64"
+         "(defstruct v15 (num number (blend-channel i64) (b i64)))\n  (def- v15-blend-channel ((src i64) (dst i64) (a i64)) -> i64")
+    (vec "defstruct_nonbuiltin_u8_mul_div" "lib/browser/paint_fx.aln"
+         "(def- mul-div-u8 ((dc i64) (num i64) (den i64)) -> i64"
+         "(defstruct mul-div (audit-n u8))\n  (def- mul-div-u8 ((dc i64) (num i64) (den i64)) -> i64")
+    (vec "invalid_mod_name_v15" "lib/browser/web_v15f.aln"
+         "(module browser.web_v15f"
+         "(module 42")
+    (vec "defstruct_double_wrap_v15" "lib/browser/web_v15f.aln"
+         "(def- v15-blend-channel ((src i64) (dst i64) (a i64)) -> i64"
+         "(defstruct v15 ((zz blend-channel)))\n  (def- v15-blend-channel ((src i64) (dst i64) (a i64)) -> i64")))
+
+;; Permanent soundness positive controls: valid in-module local-type struct fields (both direct and grouped)
+;; must be accepted by both render_closure.aln and check-browser-render-extraction.aln without false positives.
+(def- gate-positives () -> (list (vec str))
+  (list
+    (vec "local_type_struct_v15" "lib/browser/web_v15f.aln"
+         "(def- v15-blend-channel ((src i64) (dst i64) (a i64)) -> i64"
+         (cat "(defstruct AuditPair ((x i64) (y i64)))\n"
+              "  (defstruct AuditValue (value AuditPair))\n"
+              "  (def- auditvalue-auditpair () -> i64 1)\n"
+              "  (defstruct AuditValueG ((value AuditPair)))\n"
+              "  (def- auditvalueg-auditpair () -> i64 1)\n"
+              "  (def- v15-blend-channel ((src i64) (dst i64) (a i64)) -> i64"))))
 
 ;; Edits that step 2 must refuse, each with the start of its complaint. Both once stood in the table above. The first makes
 ;; the shipped loop store every pixel twice and still end in the right place, while the mirror loses half of the span. The
@@ -370,7 +434,8 @@
 (def- checked-files () -> (list str)
   (list (mirror) "lib/browser/paint_fx.aln" "lib/browser/paint_band.aln" "lib/browser/web_v17.aln" "lib/browser/web_v15f.aln"
         "lib/browser/web_v18.aln" "lib/browser/render_rich.aln" "lib/browser/web_paint_v11.aln" "lib/browser/web_grid_table.aln"
-        "lib/browser/glyph_atlas.aln" "lib/browser/web_style.aln" "lib/common_util.aln" "lib/browser/limits.aln"
+        "lib/browser/glyph_atlas.aln" "lib/browser/web_style.aln" "lib/browser/web_v13.aln" "lib/browser/sec_url.aln"
+        "lib/common_util.aln" "lib/browser/limits.aln"
         "lib/browser/layout.aln" "lib/raster_scan.aln" "bench/verify/browser/BrowserRenderMathExtracted.lean"))
 
 ;; Copy the checked files below dir, at their logical paths.
@@ -401,9 +466,11 @@
                   (not (and (shipped-tree both (Fault-file f) (Fault-needle f) (Fault-repl f)) (edit-mirror both r))))
              (cat id ": mirror edit is not unique"))
             (t (stage (cdr fs) dir))))))
-;; True iff a complaint names a definition of the file.
+;; True iff a complaint names a definition or module error of the file.
 (def- names-file? ((found (list str)) (file str)) -> bool
-  (and (pairp found) (or (s/starts-with (car found) (cat "closure drift: " file "::")) (names-file? (cdr found) file))))
+  (and (pairp found) (or (s/starts-with (car found) (cat "closure drift: " file "::"))
+                         (s/starts-with (car found) (cat "closure drift: unpinned " file "::"))
+                         (names-file? (cdr found) file))))
 
 ;; Complaints about producer faults: each must make the closure check report a definition of the edited file.
 (def- judge-producers ((ps (list (vec str))) (dir str) (acc (list str))) -> (list str) (!fs !fs-ro !exec !try)
@@ -412,6 +479,38 @@
            (found (if (and (copy-tree (checked-files) tree) (edit-file tree (at p 1) (at p 2) (at p 3))) (rc/drift tree) nil)))
       (judge-producers (cdr ps) dir
         (if (names-file? found (at p 1)) acc (cons (cat (at p 0) ": no drift report for " (at p 1)) acc))))))
+
+;; Stage soundness negative controls and verify render_closure.aln reports every one on its own.
+(def- judge-negatives-closure ((ns (list (vec str))) (dir str) (acc (list str))) -> (list str) (!fs !fs-ro !exec !try)
+  (if (null ns) (reverse acc)
+    (let* ((n (car ns)) (tree (cat dir "/neg/" (at n 0)))
+           (staged (and (copy-tree (checked-files) tree) (edit-file tree (at n 1) (at n 2) (at n 3))))
+           (found (if staged (rc/drift tree) nil)))
+      (judge-negatives-closure (cdr ns) dir
+        (cond ((not staged) (cons (cat (at n 0) ": negative edit is not unique in " (at n 1)) acc))
+              ((names-file? found (at n 1)) acc)
+              (t (cons (cat (at n 0) ": render_closure missed " (at n 1)) acc)))))))
+
+;; Checker runs for soundness negative controls under `--update`, proving the extraction checker rejects each without rc/drift.
+(def- negative-jobs ((ns (list (vec str))) (dir str) (root str) (acc (list g/JobSpec))) -> (list g/JobSpec) !exec
+  (if (null ns) (reverse acc)
+    (negative-jobs (cdr ns) dir root (cons (checker-job dir root (cat "neg/" (at (car ns) 0)) "--update") acc))))
+
+;; Stage soundness positive controls and verify render_closure.aln accepts every one without false drift.
+(def- judge-positives-closure ((ps (list (vec str))) (dir str) (acc (list str))) -> (list str) (!fs !fs-ro !exec !try)
+  (if (null ps) (reverse acc)
+    (let* ((p (car ps)) (tree (cat dir "/pos/" (at p 0)))
+           (staged (and (copy-tree (checked-files) tree) (edit-file tree (at p 1) (at p 2) (at p 3))))
+           (found (if staged (rc/drift tree) nil)))
+      (judge-positives-closure (cdr ps) dir
+        (cond ((not staged) (cons (cat (at p 0) ": positive edit is not unique in " (at p 1)) acc))
+              ((null found) acc)
+              (t (cons (cat (at p 0) ": render_closure false positive: " (car found)) acc)))))))
+
+;; Checker runs for soundness positive controls under `--check`, proving the extraction checker accepts each cleanly.
+(def- positive-jobs ((ps (list (vec str))) (dir str) (root str) (acc (list g/JobSpec))) -> (list g/JobSpec) !exec
+  (if (null ps) (reverse acc)
+    (positive-jobs (cdr ps) dir root (cons (checker-job dir root (cat "pos/" (at (car ps) 0)) "--check") acc))))
 
 ;; Checker run on a snapshot; `--update` accepts a stale extraction but no drift between shipped code and mirror.
 (def- checker-job ((dir str) (root str) (id str) (mode str)) -> g/JobSpec !exec
@@ -424,12 +523,14 @@
     (let* ((id (at (Fault-row (car fs)) 0)) (acc1 (cons (checker-job dir root (cat "ship/" id) "--check") acc)))
       (checker-jobs (cdr fs) dir root (if (eq (Fault-tie (car fs)) 'direct) (cons (checker-job dir root (cat "both/" id) "--update") acc1) acc1)))))
 
-;; Complaints about the checker runs: a shipped edit alone must be reported as drift, a paired edit must pass.
+;; Complaints about the checker runs: a shipped edit alone or negative control must be reported as drift, a paired edit or positive control must pass.
 (def- judge-checks ((rs (list g/Result)) (acc (list str))) -> (list str)
   (if (null rs) (reverse acc)
     (let* ((r (car rs)) (id (str (at r 0))) (out (cat (str (at r 2)) (str (at r 3))))
-           (ok (if (s/starts-with id "ship/") (and (fx= (at r 1) 1) (s/contains out "[FAIL] browser-render ") (s/contains out " drift"))
-                 (and (fx= (at r 1) 0) (s/contains out "[PASS] browser-render-math: ") (s/contains out "Updated ")))))
+           (ok (if (or (s/starts-with id "ship/") (s/starts-with id "neg/"))
+                 (and (fx= (at r 1) 1) (s/contains out "[FAIL] browser-render ") (s/contains out " drift"))
+                 (and (fx= (at r 1) 0) (s/contains out "[PASS] browser-render-math: ")
+                      (or (s/starts-with id "pos/") (s/contains out "Updated "))))))
       (judge-checks (cdr rs) (if ok acc (cons (cat id ": exit " (str (at r 1)) ": " (s/trunc (s/trim out) 300 "...")) acc))))))
 
 ;; ---- Step 2: the same witness in the shipped code and in the mirror ----
@@ -550,20 +651,23 @@
           ((null fs) nil)
           (t (or (judged jobs (append (compile-jobs fs dir root nil) (probe-jobs fs dir root nil nil)) judge-builds) (judged jobs (probe-jobs fs dir root t nil) judge-probes))))))
 
-;; The closure check on the checkout, steps 1 and 2 for the picked faults, and the producer faults and decoys on a full
-;; run; returns the exit code.
-(def- check-shipped ((fs (list Fault)) (ps (list (vec str))) (ds (list (pair Fault str))) (jobs i64)) -> i64 (!io !fs !fs-ro !exec !actors !try)
+;; The closure check on the checkout, steps 1 and 2 for the picked faults, and the producer faults, negative/positive controls
+;; and decoys on a full run; returns the exit code.
+(def- check-shipped ((fs (list Fault)) (ps (list (vec str))) (ns (list (vec str))) (pos (list (vec str))) (ds (list (pair Fault str))) (jobs i64)) -> i64 (!io !fs !fs-ro !exec !actors !try)
   (g/with-owned-temp "browser-mutants"
     (lambda ((dir str)) -> i64
       (let* ((root (sh/abs-path ".")) (err (stage fs dir))
              (bad (if (not (equal err "")) (list err)
                     (or (rc/drift root)
                         (judge-producers ps dir nil)
-                        (judged jobs (checker-jobs fs dir root nil) judge-checks)
+                        (judge-negatives-closure ns dir nil)
+                        (judge-positives-closure pos dir nil)
+                        (judged jobs (append (checker-jobs fs dir root nil) (append (negative-jobs ns dir root nil) (positive-jobs pos dir root nil))) judge-checks)
                         (probe-problems fs dir root jobs)
                         (judge-decoys ds (probe-problems (decoy-faults ds nil) (cat dir "/decoys") root jobs) nil)))))
         (if (pairp bad) (progn (print-err (cat "[FAIL] browser mutants, shipped side:\n  " (string-join bad "\n  "))) 1)
-          (progn (print (cat "[PASS] browser: " (str (rc/pin-count)) " shipped definitions around the mirror unchanged; " (str (len ps)) " producer faults reported"))
+          (progn (print (cat "[PASS] browser: " (str (rc/pin-count)) " shipped definitions around the mirror unchanged; "
+                             (str (len ps)) " producer faults and " (str (len ns)) " gate negative controls reported"))
                  (print (cat "[PASS] browser: " (str (len fs)) " shipped edits rejected as drift; " (str (count-direct fs 0))
                              " accepted once the mirror carries the same edit"))
                  (print (cat "[PASS] browser: " (str (len fs)) " witnesses run through the shipped code and the mirror: same value before, same wrong value after; "
@@ -592,10 +696,10 @@
     (bind ((ok bool) (o g/GateOpts) (_err str)) (g/parse-gate-opts (append (list "--jobs" "4") args))
       (let* ((opts (g/GateOpts-run o)) (only (vm/RunOpts-only-ids opts)) (picked (if ok (select fs (name-set only (make-map)) nil) nil))
              (ms (list (render-math fs)))
-             (errs (append (g/id-errors (row-ids (append (producer-faults) (fault-rows (decoy-faults (decoys) nil) nil)) nil) (make-map) nil)
+             (errs (append (g/id-errors (row-ids (append (producer-faults) (append (gate-negatives) (append (gate-positives) (fault-rows (decoy-faults (decoys) nil) nil)))) nil) (make-map) nil)
                      (lx/table-errors (render-proof) ms))))
         (if (pairp errs) (lx/refuse "browser" errs)
           (g/run-owned "browser-render-mutants" 3600
             (lambda () -> i64
-              (let ((rc (if (null picked) 0 (check-shipped picked (if (null only) (producer-faults) nil) (if (null only) (decoys) nil) (vm/RunOpts-jobs opts)))))
+              (let ((rc (if (null picked) 0 (check-shipped picked (if (null only) (producer-faults) nil) (if (null only) (gate-negatives) nil) (if (null only) (gate-positives) nil) (if (null only) (decoys) nil) (vm/RunOpts-jobs opts)))))
                 (if (fx= rc 0) (lx/run-family "browser" (render-proof) ms args) rc)))))))))
