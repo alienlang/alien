@@ -186,16 +186,19 @@
                     (values nil nil "malformed '=' trailing clause (dotted tail)"))
                    (t
                     (let ((op (xav-air-id (car rhs))))
-                      (if (null op)
-                        (values nil nil "missing op in '=' RHS")
-                        (bind (ok-s args cls0 err-s) (xav-air-split-clauses-loop (cdr rhs) nil nil)
-                          (if (null ok-s)
-                            (values nil nil err-s)
-                            (let ((ce-err (xav-air-check-call-ext-args op args)))
-                              (if (not (null ce-err))
-                                (values nil nil ce-err)
-                                (values t (list dsts op args (xav-append-fast cls0 tcls)) nil))))))))))))))
+                      (cond
+                        ((null op) (values nil nil "missing op in '=' RHS"))
+                        ((equal op "h.case") (xav-air-mk-case-inst dsts (cdr rhs) tcls nil))
+                        (t
+                         (bind (ok-s args cls0 err-s) (xav-air-split-clauses-loop (cdr rhs) nil nil)
+                           (if (null ok-s)
+                             (values nil nil err-s)
+                             (let ((ce-err (xav-air-check-call-ext-args op args)))
+                               (if (not (null ce-err))
+                                 (values nil nil ce-err)
+                                 (values t (list dsts op args (xav-append-fast cls0 tcls)) nil)))))))))))))))
         ((null hd) (values nil nil "missing op in AIR instruction"))
+        ((equal hd "h.case") (xav-air-mk-case-inst nil (cdr form) nil t))
         (t
          (bind (ok-s args cls err-s) (xav-air-split-clauses-loop (cdr form) nil nil)
            (if (null ok-s)
@@ -205,12 +208,14 @@
                  (values nil nil ce-err)
                  (values t (list nil hd args cls) nil))))))))))
 
-;; Parse block-ref in br/switch: bare sym or (bname arg...) -> (values ok-p (cons bname args) err)
+;; Parse block-ref in br/switch: bare sym/str or (bname arg...) -> (values ok-p (cons bname args) err)
 (def xav-air-parse-blk-ref (x)
   (cond
-    ((and (symbolp x) (not (null x)) (not (eq x t)))
+    ((and (symbolp x) (not (null x)) (not (eq x t)) (fx> (len (str x)) 0))
      (values t (cons (str x) nil) nil))
-    ((and (pairp x) (fx>= (xav-list-len x) 1) (not (null (xav-air-id (car x)))))
+    ((and (stringp x) (fx> (len x) 0))
+     (values t (cons (string-downcase x) nil) nil))
+    ((and (pairp x) (fx>= (xav-list-len x) 1) (let ((bn (xav-air-id (car x)))) (and (stringp bn) (fx> (len bn) 0))))
      (values t (cons (xav-air-id (car x)) (cdr x)) nil))
     (t (values nil nil "malformed block reference"))))
 
@@ -238,6 +243,8 @@
           (if (and (pairp (cdr x)) (pairp (nth 1 x)))
             (xav-air-opnds-vars-loop (cdr (nth 1 x)) acc)
             acc))
+         ;; ((KEY T) ...) arm group of an h.case
+         ((pairp (car x)) (xav-air-collect-tgts-vars (xav-air-case-refs x nil) acc))
          (t acc))))
     (t acc)))
 
@@ -247,7 +254,7 @@
     acc
     (xav-air-opnds-vars-loop (cdr xs) (xav-air-opnd-vars (car xs) acc))))
 
-;; Extract all (blk bname arg...) handler/branch block refs embedded in instruction args
+;; Extract all (blk bname arg...) handler/branch and h.case arm block refs embedded in instruction args
 (def xav-air-collect-blk-opnds-loop ((args any) (acc (list (pair str list)))) -> (list (pair str list))
   (if (not (pairp args))
     (reverse acc)
@@ -255,8 +262,8 @@
       (if (and (pairp x) (equal (xav-air-id (car x)) "blk") (fx>= (xav-list-len x) 2))
         (let ((bn (xav-air-id (nth 1 x))))
           (xav-air-collect-blk-opnds-loop (cdr args)
-            (if (null bn) acc (cons (cons bn (cdr (cdr x))) acc))))
-        (xav-air-collect-blk-opnds-loop (cdr args) acc)))))
+            (if (and (stringp bn) (fx> (len bn) 0)) (cons (cons bn (cdr (cdr x))) acc) acc)))
+        (xav-air-collect-blk-opnds-loop (cdr args) (xav-air-case-refs x acc))))))
 
 ;; Extract switch arm targets: ((k1 tgt1) ...) -> (values ok-p ((bname . args) ...) err)
 (def xav-air-parse-sw-arms ((arms any) acc)
@@ -321,6 +328,7 @@
                             (v0 (xav-air-opnd-vars val-op nil))
                             (vs (xav-air-collect-tgts-vars tgts v0)))
                        (values t tgts vs nil))))))))))
+      ((or (equal op "h.case") (equal op "h.catch.enter")) (values t (xav-air-collect-blk-opnds-loop args nil) (xav-air-opnds-vars-loop args nil) nil))
       ((or (equal op "ret") (equal op "tailcall") (equal op "tailcall.u")
            (equal op "tailcall.clo") (equal op "tailcall.rt")
            (equal op "h.catch-ret") (equal op "trap") (equal op "unreachable"))
@@ -476,18 +484,19 @@
       (bind (ok-t ttgts _tv err-t) (xav-air-term-info term)
         (if (null ok-t)
           (values nil succs-m preds-m (cat fn-name "/" bname ": " err-t))
-          (let* ((irefs (xav-air-partition-inst-blk-refs insts nil nil))
-                 (htgts (car irefs))
-                 (otgts (cdr irefs)))
+          (let* ((is-ce (equal (nth 1 term) "h.catch.enter"))
+                 (irefs (xav-air-partition-inst-blk-refs insts nil nil))
+                 (htgts (if is-ce (xav-append-fast ttgts (car irefs)) (car irefs)))
+                 (otgts (if is-ce (cdr irefs) (xav-append-fast ttgts (cdr irefs)))))
             (bind (ok-s sids1 err-s)
-              (xav-air-check-tgt-list (xav-append-fast ttgts otgts) b2i b2a b2h fn-name bname nil nil)
+              (xav-air-check-tgt-list otgts b2i b2a b2h fn-name bname nil nil)
               (if (null ok-s)
                 (values nil succs-m preds-m err-s)
                 (bind (ok-h sids2 err-h)
                   (xav-air-check-tgt-list htgts b2i b2a b2h fn-name bname t nil)
                   (if (null ok-h)
                     (values nil succs-m preds-m err-h)
-                    (let* ((sids (xav-append-fast sids1 sids2))
+                    (let* ((sids (xav-append-fast (xav-air-cont-ids blk) (xav-append-fast sids1 sids2)))
                            (pm2 (xav-air-add-preds sids bid preds-m)))
                       (xav-air-build-cfg-loop (cdr blks) b2i b2a b2h fn-name
                         (put succs-m bid sids) pm2))))))))))))
@@ -577,16 +586,16 @@
          (rest (if (pairp rpo) (cdr rpo) nil)))
     (xav-air-chk-fixpt-loop rest nb preds-m idom0 rnum iters fn-name)))
 
-;; Tail loop driving in-place Cooper-Harvey-Kennedy passes until `idom` stabilizes, then emitting `(values ok tin tout err)`.
+;; Tail loop driving in-place Cooper-Harvey-Kennedy passes until `idom` stabilizes, then emitting `(values ok tin tout idom ch err)`.
 (def- xav-air-chk-fixpt-loop ((rest xai-int-list) (nb i64) (preds-m xai-int-list-map) (idom !i64-vec) (rnum i64-vec) (iters i64) (fn-name str))
   (if (fx<= iters 0)
-    (values nil nil nil (cat fn-name ": AIR dominator fixed-point did not converge"))
+    (values nil nil nil nil nil (cat fn-name ": AIR dominator fixed-point did not converge"))
     (let (((idom2 !i64-vec) (xav-air-chk-pass rest preds-m (i64-vec-set idom nb 0) rnum nb)))
       (if (fx= (i64-vec-ref idom2 nb) 0)
         (let ((ch (xav-air-dom-children rest idom2 (vec-make nb nil))))
           (bind (tin tout) (xav-air-dom-euler ch (list (cons 0 (at ch 0)))
                              (i64-vec-set (i64-vec-make nb -1) 0 0) (i64-vec-make nb -1) 1)
-            (values t tin tout nil)))
+            (values t tin tout idom2 ch nil)))
         (xav-air-chk-fixpt-loop rest nb preds-m idom2 rnum (fx- iters 1) fn-name)))))
 
 ;; Collect SSA defs across the function & reject duplicate defs.
@@ -890,8 +899,10 @@
                             (t nil))))
                (if (not (null e-tc))
                  e-tc
-                 (let* ((tsids (xav-air-tgts-to-ids ttgts b2i nil))
-                        (hsids (xav-air-tgts-to-ids (xav-air-collect-inst-blk-refs insts nil) b2i nil)))
+                 (let* ((is-ce (equal (nth 1 term) "h.catch.enter"))
+                        (ttids (xav-air-tgts-to-ids ttgts b2i nil))
+                        (tsids (xav-append-fast (xav-air-cont-ids blk) (if is-ce nil ttids)))
+                        (hsids (xav-append-fast (if is-ce ttids nil) (xav-air-tgts-to-ids (xav-air-collect-inst-blk-refs insts nil) b2i nil))))
                    (bind (im1 wl1) (xav-air-p1-prop-succs tsids out-st nil in-m rem)
                      (bind (im2 wl2) (xav-air-p1-prop-succs hsids out-st t im1 wl1)
                        (xav-air-p1-wl-loop wl2 blk-m b2i fn-eff-map im2 fn-name (fx- steps 1))))))))))))))
@@ -1678,7 +1689,9 @@
            (xav-air-opnd-in-err (xav-air-nth-opnd args 0) "val" val-ty "h.case scrutinee")))
       ((equal op "h.catch.enter")
        (or (xav-air-no-dst-err dsts op)
-           (if (and (pairp args) (null (cdr args)) (pairp (car args)) (equal (xav-air-id (car (car args))) "blk"))
+           (if (and (pairp args) (null (cdr args)) (pairp (car args))
+                    (fx>= (xav-list-len (car args)) 2) (equal (xav-air-id (car (car args))) "blk")
+                    (let ((bn (xav-air-id (nth 1 (car args))))) (and (stringp bn) (fx> (len bn) 0))))
              nil
              "h.catch.enter requires exactly 1 (blk HANDLER) argument")))
       ((or (equal op "h.catch.exit") (equal op "h.arena.enter") (equal op "h.fuel")) (xav-air-no-dst-err dsts op))
@@ -2216,6 +2229,7 @@
          (nargs (xav-list-len args))
          (e (cond
               ((null info) (cat "unknown AIR terminator '" op "'"))
+              ((or (equal op "h.case") (equal op "h.catch.enter")) (xav-air-check-inst-types term env ""))
               ((and (pairp (nth 3 term)) (pairp (xav-air-order-clauses (nth 3 term) nil))) "ordering attributes are not valid on terminators")
               ((or (fx< nargs (at info 0)) (and (fx>= (at info 1) 0) (fx> nargs (at info 1))))
                (cat "AIR terminator '" op "' arity mismatch (got " (str nargs) " operands)"))
@@ -2232,7 +2246,7 @@
     (if (not (null e))
       (cat pfx e)
       (bind (ok tgts _vs _e) (xav-air-term-info term)
-        (if ok (xav-air-edges-types-err tgts (at env 3) nil val-ty pfx) nil)))))
+        (if ok (xav-air-edges-types-err tgts (at env 3) (equal op "h.catch.enter") val-ty pfx) nil)))))
 
 ;; Check every instruction, embedded block reference and terminator of every block (including unreachable blocks, so
 ;; dead code cannot hide privileged ops, unknown ops, arity mismatches or type violations); first error or nil.
@@ -2249,11 +2263,6 @@
           (xav-air-edges-types-err (car irefs) (at env 3) t (at env 2) pfx)
           (xav-air-check-term-types (nth 4 blk) env pfx)
           (xav-air-check-blks-types (cdr blks) env fn-name)))))
-
-;; True when any block in `blks` contains a `v.select` instruction.
-(def- xav-air-blks-has-vselect-p ((blks list)) -> bool
-  (and (pairp blks) (or (xav-list-any-p (lambda (ins) -> bool (equal (nth 1 ins) "v.select")) (nth 3 (car blks)))
-                        (xav-air-blks-has-vselect-p (cdr blks)))))
 
 ;; Build SSA `var-name -> parsed-inst` map across all blocks (only run when `v.select` is present).
 (def- xav-air-build-def-m ((blks list) (m (map str any))) -> (map str any)
@@ -2315,21 +2324,8 @@
 
 ;; Verify every `v.select` mask operand across `blks` has canonical all-0s/all-1s provenance (zero cost when absent).
 (def- xav-air-check-vselect-masks ((blks list) (fn-name str)) -> (? str)
-  (if (not (xav-air-blks-has-vselect-p blks)) nil
-    (let ((def-m (xav-air-build-def-m blks (map))))
-      (xav-air-check-vselect-blks blks def-m fn-name))))
-
-;; Walk blocks verifying `v.select` mask provenance.
-(def- xav-air-check-vselect-blks ((blks list) (def-m (map str any)) (fn-name str)) -> (? str)
-  (if (null blks) nil
-    (let* ((blk (car blks)) (pfx (cat fn-name "/" (nth 1 blk) ": "))
-           (bad (xav-list-any-p (lambda (ins) -> bool
-                                  (and (equal (nth 1 ins) "v.select")
-                                       (not (and (pairp (nth 2 ins)) (xav-air-var-opnd-p (car (nth 2 ins)))
-                                                 (xav-air-canon-mask-wl (list (str (car (nth 2 ins)))) (map) def-m 256)))))
-                  (nth 3 blk))))
-      (if bad (cat pfx "v.select mask must be a canonical all-0s/all-1s lane mask")
-        (xav-air-check-vselect-blks (cdr blks) def-m fn-name)))))
+  (if (not (xav-air-blks-has-op-p blks "v.select")) nil
+    (xav-air-check-vselect-blks blks (xav-air-build-def-m blks (map)) fn-name)))
 
 ;; Check each instruction of a block in order, returning the first type-discipline violation or nil.
 (def xav-air-check-insts-types ((insts list) (env vec) (pfx str)) -> (? str)
@@ -2439,7 +2435,7 @@
              (let ((bforms (if (and (pairp body0) (pairp (car body0)) (equal (xav-air-id (car (car body0))) "attrs"))
                              (cdr body0)
                              body0)))
-               (bind (ok-bs blks b2i b2a b2h err-bs) (xav-air-parse-blocks-loop bforms 0 nil (map) (map) (map) fn-name)
+               (bind (ok-bs blks0 b2i b2a b2h err-bs blks) (xav-air-parse-split bforms fn-name)
                  (cond
                    ((null ok-bs) (values nil err-bs))
                    ((not (or (null (nth 2 (car blks))) (equal (nth 2 (car blks)) fparams)))
@@ -2460,7 +2456,7 @@
                                             succs-m (put (map) 0 t) nil))
                                      (nb (xav-list-len blks))
                                      (max-it (fx+ (fx* 4 (xav-list-len rpo)) 64)))
-                                  (bind (ok-dom tin tout dom-conv-err)
+                                  (bind (ok-dom tin tout idom ch dom-conv-err)
                                     (xav-air-dom-fixpt rpo nb preds-m max-it fn-name)
                                     (if (null ok-dom)
                                       (values nil dom-conv-err)
@@ -2474,13 +2470,14 @@
                                              (priv-p (and (fx> (len menv) 3) (at menv 3)))
                                              (no-tc-p (and priv-p (xav-air-list-has-id-p fn-attrs "no-tc")))
                                              (tenv (vec (at menv 0) (at menv 1) val-ty
-                                                        (xav-air-blk-param-tys blks (map)) frets vr-p (at menv 2) fn-ffi-p priv-p))
+                                                        (xav-air-blk-param-tys blks0 (map)) frets vr-p (at menv 2) fn-ffi-p priv-p))
                                              (ty-err (if (null dom-err)
                                                        (or (if priv-p nil (xav-air-fn-priv-attr-err fn-name fn-attrs))
                                                            (xav-air-fn-sig-err-opts fn-name (xav-air-pair-tys fparams nil) frets vr-p priv-p)
-                                                           (xav-air-blk-params-valid-err blks fn-name)
+                                                           (xav-air-blk-params-valid-err blks0 fn-name)
                                                            (xav-air-check-blks-types blks tenv fn-name)
-                                                           (xav-air-check-vselect-masks blks fn-name))
+                                                           (xav-air-check-vselect-masks blks fn-name)
+                                                           (xav-air-check-regions blks0 blks rpo preds-m idom ch b2i fn-name))
                                                        nil)))
                                         (cond
                                           ((not (null dom-err)) (values nil dom-err))

@@ -2831,7 +2831,7 @@
          (if (null ok-h)
            (values nil (cat "[" mode " AIR-H] " msg-h) 0 0 0)
            (bind (ok-l msg-l nf-l)
-             (if (null lmod) (values t "OK" 0) (xav-air-verify-mod-opts lmod (null mir-fns)))
+             (if (null lmod) (values t "OK" 0) (xav-air-verify-lmod lmod (not (null mir-fns))))
              (cond
                ((null ok-l) (values nil (cat "[" mode " AIR-L] " msg-l) nf-h 0 0))
                ((and (not (null mir-fns)) (fx< (xav-list-len mir-fns) 0))

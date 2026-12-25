@@ -2500,6 +2500,34 @@
        (bind (e code-lbls dup-err llmaps) (xav-amir-pre-fns (xav-mir-dump-strip-ev-fns (nth 4 form)) (map) owners0 jerr nil)
          (values (if (null e) nil (cat "[" (str (nth 1 form)) " MIR] " e)) code-lbls dup-err llmaps))))))
 
+;; Verify the AIR-L module `lmod` that MIR (`mir-p`) was lowered from. No backend lowers `h.case`, so a module with one
+;; is not the source of any MIR, and none of the checks that bind AIR-L to MIR has to follow its edges.
+(def xav-air-verify-lmod (lmod (mir-p bool))
+  (bind (ok msg nf) (xav-air-verify-mod-opts lmod (not mir-p))
+    (if (and ok mir-p (xav-air-has-case-p (cdr lmod) 0)) (values nil "h.case has no MIR lowering" nf) (values ok msg nf))))
+
+;; Whether a verified module's items (`depth` 0), a function's blocks (1) or a block's statements (2) hold an `h.case`.
+;; Skips `(func name params -> rets [attrs])` and `(block name params [attrs])` headers so a param named `h.case` is ignored.
+(def- xav-air-has-case-p ((xs any) (depth i64)) -> bool
+  (and (pairp xs)
+       (or (let* ((x (car xs)) (h (if (pairp x) (xav-air-id (car x)) nil)))
+             (cond
+               ((fx= depth 0)
+                (and (equal h "func") (fx>= (xav-list-len x) 6)
+                     (let ((body (cdr (cdr (cdr (cdr (cdr x)))))))
+                       (xav-air-has-case-p
+                         (if (and (pairp body) (pairp (car body)) (equal (xav-air-id (car (car body))) "attrs")) (cdr body) body)
+                         1))))
+               ((fx= depth 1)
+                (and (equal h "block") (fx>= (xav-list-len x) 4)
+                     (let ((body (cdr (cdr (cdr x)))))
+                       (xav-air-has-case-p
+                         (if (and (pairp body) (pairp (car body)) (equal (xav-air-id (car (car body))) "attrs")) (cdr body) body)
+                         2))))
+               (t (or (equal h "h.case")
+                      (and (equal h "=") (pairp (cdr (cdr x))) (pairp (nth 2 x)) (equal (xav-air-id (car (nth 2 x))) "h.case"))))))
+           (xav-air-has-case-p (cdr xs) depth))))
+
 ;; Verify either an (air-module ...) OR a full (xa-air-mir-dump[-v2] ...) using pre-built runtime tables.
 (def xav-verify-air-form-rt (form (rt-tbls any))
   (cond
@@ -2526,7 +2554,7 @@
              (if (null ok-h)
                (values nil (cat "[" (str mode) " AIR-H] " msg-h) 0 0 0)
                (bind (ok-l msg-l nf-l)
-                 (if (null lmod) (values t "OK" 0) (xav-air-verify-mod-opts lmod (null mir-fns)))
+                 (if (null lmod) (values t "OK" 0) (xav-air-verify-lmod lmod (not (null mir-fns))))
                  (cond
                    ((null ok-l)
                     (values nil (cat "[" (str mode) " AIR-L] " msg-l) nf-h 0 0))

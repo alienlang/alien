@@ -2205,3 +2205,116 @@
                   (append (xav-pol-neg-fxpar-flow2-cases)
                     (append (xav-pol-neg-fxpar-flow3-cases)
                       (append (xav-pol-neg-fxpar-flow4-cases) (xav-pol-neg-fxpar-flow5-cases)))))))))))))
+
+;; Generate an `n`-diamond nested-arena AIR module (`3*n + 2` blocks). When `esc-p` is true, the exit block frees `v`
+;; and returns `xN` so the verifier must catch the killed arena val across all `3*n` parameters in linear time.
+(def- xav-air-hcase-diamond-loop ((i i64) (n i64) (esc-p bool) (acc list)) -> list
+  (if (fx>= i n)
+    (let ((xn (string-to-symbol (cat "x" (str n)))))
+      (reverse (cons (list 'block (string-to-symbol (cat "d" (str n))) (list (list xn 'val))
+                       (list '= '(z val) (list 'h.arena.exit (if esc-p 'v xn))) (list 'ret (if esc-p xn 'z)))
+                 acc)))
+    (let* ((si (str i)) (s1 (str (fx+ i 1)))
+           (di (string-to-symbol (cat "d" si))) (d1 (string-to-symbol (cat "d" s1)))
+           (li (string-to-symbol (cat "l" si))) (ri (string-to-symbol (cat "r" si)))
+           (xi (string-to-symbol (cat "x" si))) (ci (string-to-symbol (cat "c" si)))
+           (xli (string-to-symbol (cat "xl" si))) (xri (string-to-symbol (cat "xr" si)))
+           (ti (string-to-symbol (cat "t" si))) (ui (string-to-symbol (cat "u" si)))
+           (bd (list 'block di (list (list xi 'val)) (list '= (list ci 'b1) (list 'h.null? xi))
+                 (list 'br ci (list li xi) (list ri xi))))
+           (bl (list 'block li (list (list xli 'val)) '(h.arena.enter)
+                 (list '= (list ti 'val) (list 'h.cons xli 'v))
+                 (list '= (list ui 'val) (list 'h.arena.exit ti))
+                 (list 'jump d1 ui)))
+           (br (list 'block ri (list (list xri 'val)) (list 'jump d1 xri))))
+      (xav-air-hcase-diamond-loop (fx+ i 1) n esc-p (cons br (cons bl (cons bd acc)))))))
+
+;; Build the `n`-diamond nested-arena AIR module for positive (`esc-p = nil`) or negative (`esc-p = t`) scaling checks.
+(def xav-air-hcase-diamond-mod ((n i64) (esc-p bool)) -> list
+  (list 'air-module 'm
+    (append '(func f ((v val)) -> (val)
+               (block b0 ((v val)) (h.arena.enter) (= (a val) (h.cons v v)) (jump d0 a)))
+      (xav-air-hcase-diamond-loop 0 n esc-p nil))))
+
+;; R2 positive `h.case` & arena/catch rows `(name block...)`.
+(def xav-air-pos-hcase-r2-rows () -> list
+  '(("ord-arm-eq" (block e ((v val)) (= (r val) (h.case v (ord (j)) (default (j)))) (ret r)) (block j () (ret v)))
+    ("ord-arm-void" (block e ((v val)) (h.case v (ord (j)) (default (j))) (ret v)) (block j () (ret v)))
+    ("str-target" (block e ((v val)) (h.case v (foo "j") (default "j")) (h.case v ((1 "j")) (default "j")) (ret v)) (block j () (ret v)))
+    ("catch-handler-arena"
+      (block e ((v val)) (h.arena.enter) (= (a val) (h.cons v v)) (h.catch.enter (blk h)) (h.catch.exit) (= (z val) (h.arena.exit a)) (ret z))
+      (block h ((x val)) (attrs handler) (= (y val) (h.arena.exit a)) (ret y)))
+    ("unreach-arena-no-poison"
+      (block e ((v val)) (jump j))
+      (block j () (ret v))
+      (block dead () (h.arena.enter) (jump j)))))
+
+;; R2 positive MIR dumps with a block parameter named `h.case` (typed and bare) plus the 400-diamond arena scaling fixture.
+(def xav-air-pos-hcase-r2-extra () -> list
+  (let ((insts '((0 "xfn_f") (18 5) (1 5 4) (20 0) (4 0 7) (1 4 5) (19 5) (21))))
+    (list
+      (cons "air-pos-hcase-arena-diamond-400" (xav-air-hcase-diamond-mod 400 nil))
+      (cons "air-mir-pos-hcase-param-typed"
+        (list 'xa-air-mir-dump "neg" nil
+          '(air-module m (func f ((h.case val)) -> (val) (block e ((h.case val)) (ret h.case))))
+          (list (list "xfn_f" 0 80 t insts))))
+      (cons "air-mir-pos-hcase-param-bare"
+        (list 'xa-air-mir-dump "neg" nil
+          '(air-module m (func f ((h.case val)) -> (val) (block e (h.case) (ret h.case))))
+          (list (list "xfn_f" 0 80 t insts)))))))
+
+;; R2 negative `h.case`, `h.catch.enter`, LIFO region-stack, unreachable-arena, tailcall, and handler-escape rows.
+(def xav-air-neg-hcase-r2-rows () -> list
+  '(("attrs-trail-target" "f/e: branch/jump to non-existent block 'zz'"
+      (block e ((v val)) (h.case v (foo (j)) (attrs (zz))) (ret v)) (block j () (ret v)))
+    ("attrs-trail-dom" "f/j: non-dominating SSA use of 'a'"
+      (block e ((v val)) (h.case v (foo (k)) (attrs (j))) (= (a val) (h.cons v v)) (ret a)) (block j () (ret a)) (block k () (ret v)))
+    ("ord-trail-clause" "f/e: ordering attributes are only valid on atomic ops and l.fence"
+      (block e ((v val)) (h.case v ((1 (j))) (default (j)) (ord acq)) (ret v)) (block j () (ret v)))
+    ("bad-key-garbage" "f/e: malformed h.case"
+      (block e ((v val)) (h.case v (((garbage 1) (j))) (default (j))) (ret v)) (block j () (ret v)))
+    ("bad-key-sym99" "f/e: malformed h.case"
+      (block e ((v val)) (h.case v (((sym 99) (j))) (default (j))) (ret v)) (block j () (ret v)))
+    ("bad-scrut-sym99" "f/e: malformed h.case"
+      (block e ((v val)) (h.case (sym 99) ((1 (j))) (default (j))) (ret v)) (block j () (ret v)))
+    ("bad-tail-sym99" "f/e: malformed h.case"
+      (block e ((v val)) (h.case v (foo (j)) (sym 99)) (ret v)) (block j () (ret v)))
+    ("str-target-missing" "f/e: branch/jump to non-existent block 'zz'"
+      (block e ((v val)) (h.case v (foo "zz") (default "j")) (ret v)) (block j () (ret v)))
+    ("catch-blk-123" "f/e: h.catch.enter requires exactly 1 (blk HANDLER) argument"
+      (block e ((v val)) (h.arena.enter) (h.catch.enter (blk 123)) (h.catch.exit) (= (z val) (h.arena.exit v)) (ret z)))
+    ("catch-blk-empty" "f/e: malformed AIR block/default operand (dotted tail)"
+      (block e ((v val)) (h.catch.enter (blk)) (h.catch.exit) (ret v)))
+    ("nonlifo-direct" "f/e: h.arena.exit without matching active arena frame (non-LIFO)"
+      (block e ((v val)) (h.arena.enter) (h.catch.enter (blk h)) (= (z val) (h.arena.exit v)) (h.catch.exit) (ret z))
+      (block h () (attrs handler) (= (y val) (h.arena.exit v)) (ret y)))
+    ("nonlifo-case-arm" "f/j: h.arena.exit without matching active arena frame (non-LIFO)"
+      (block e ((v val)) (h.arena.enter) (h.catch.enter (blk h)) (h.case v ((1 (j))) (default (k))) (h.catch.exit) (= (ze val) (h.arena.exit v)) (ret ze))
+      (block j () (= (zj val) (h.arena.exit v)) (h.catch.exit) (ret zj))
+      (block k () (h.catch.exit) (= (zk val) (h.arena.exit v)) (ret zk))
+      (block h () (attrs handler) (= (y val) (h.arena.exit v)) (ret y)))
+    ("nonlifo-jump-succ" "f/j: h.arena.exit without matching active arena frame (non-LIFO)"
+      (block e ((v val)) (h.arena.enter) (h.catch.enter (blk h)) (jump j))
+      (block j () (= (z val) (h.arena.exit v)) (h.catch.exit) (ret z))
+      (block h () (attrs handler) (= (y val) (h.arena.exit v)) (ret y)))
+    ("catch-late-def" "f/h: non-dominating SSA use of 'a'"
+      (block e ((v val)) (h.catch.enter (blk h)) (= (a val) (h.cons v v)) (h.catch.exit) (ret a))
+      (block h () (attrs handler) (ret a)))
+    ("unreach-open-ret" "f/dead: ret inside an open arena"
+      (block e ((v val)) (ret v))
+      (block dead () (h.arena.enter) (ret v)))
+    ("unreach-extra-exit" "f/dead: h.arena.exit without an open arena"
+      (block e ((v val)) (ret v))
+      (block dead () (= (z val) (h.arena.exit v)) (ret z)))
+    ("unreach-dead-use" "f/dead: use of arena val 'a' after h.arena.exit"
+      (block e ((v val)) (ret v))
+      (block dead () (h.arena.enter) (= (a val) (h.cons v v)) (= (z val) (h.arena.exit a)) (ret a)))
+    ("arena-open-tailcall" "f/j: tailcall inside an open arena"
+      (block e ((v val)) (h.arena.enter) (h.case v ((1 (j))) (default (j))) (= (z val) (h.arena.exit v)) (ret z))
+      (block j () (tailcall (sym f) v)))
+    ("catch-handler-arena-esc" "f/h: use of arena val 'a' after h.arena.exit"
+      (block e ((v val)) (h.arena.enter) (= (a val) (h.cons v v)) (h.catch.enter (blk h)) (h.catch.exit) (= (z val) (h.arena.exit a)) (ret z))
+      (block h () (attrs handler) (= (y val) (h.arena.exit v)) (ret a)))
+    ("catch-handler-arg-esc" "f/h: use of arena val 'x' after h.arena.exit"
+      (block e ((v val)) (h.arena.enter) (= (a val) (h.cons v v)) (h.catch.enter (blk h a)) (h.catch.exit) (= (z val) (h.arena.exit a)) (ret z))
+      (block h ((x val)) (attrs handler) (= (y val) (h.arena.exit v)) (ret x)))))

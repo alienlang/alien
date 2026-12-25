@@ -1935,6 +1935,7 @@
      (bind (ok p err) (xav-air-parse-inst (car forms))
        (cond
          ((null ok) (values nil nil nil err))
+         ((equal (nth 1 p) "h.case") (values nil nil nil "h.case edges are not modeled (fail closed)"))
          ((null (cdr forms))
           (if (xav-air-term-op-p (nth 1 p)) (values t (reverse acc) p nil) (values nil nil nil "block does not end in a terminator")))
          (t (xct-parse-body (cdr forms) (cons p acc))))))))

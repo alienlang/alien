@@ -886,7 +886,7 @@
     (list (xav-air-mir-pos-group-01) (xav-air-mir-pos-group-02) (xav-air-mir-pos-group-03)
       (xav-air-mir-pos-group-04) (xav-air-mir-pos-group-05) (xav-air-mir-pos-group-06) (xav-air-mir-pos-group-07)
       (xav-air-mir-pos-group-08) (xav-air-mir-pos-group-09) (xav-air-mir-pos-group-10)
-      (xav-air-mir-pos-nilm) (xav-air-mir-pos-str-eq) (xav-air-mir-pos-or-spill) (xav-air-mir-pos-vbump)) nil))
+      (xav-air-mir-pos-nilm) (xav-air-mir-pos-str-eq) (xav-air-mir-pos-or-spill) (xav-air-mir-pos-vbump) (xav-air-pos-hcase)) nil))
 
 ;; Verify every positive MIR fixture, failing on the first false rejection.
 (def xav-run-air-pos-rt-loop ((tests xai-neg-case-list) (rt-tbls list) verbose (logs-rev xai-str-list))
@@ -2167,17 +2167,19 @@
               (xav-run-air-neg-rt-loop (cdr tests) rt-tbls (fx+ cnt 1) verbose nlogs))))))))
 
 ;; Negative checks that are not a single dump form, each `(name accepted-p msg)`: a trailing second dump form, a
-;; handler edge omitting its arguments into a non-val parameter, and a string-headed `("call" ...)` missing `(abi ...)`.
-(def xav-air-extra-neg-results ((rt-tbls list)) -> list
+;; handler edge omitting its arguments into a non-val parameter, a string-headed `("call" ...)` missing `(abi ...)`, and
+;; the `h.case` negatives of the AArch64 dump and constant-time readers.
+(def xav-air-extra-neg-results ((rt-tbls list)) -> list !io
   (bind (tok tmsg _tm _ta _tf) (xav-verify-air-forms-rt (xav-air-trailing-form-case) rt-tbls "self-test")
     (let ((hmsg (xav-air-edges-types-err (list (cons "hnd" nil)) (put (map) "hnd" (list "i64")) t (map) "hnd/entry: "))
           (str-call-mod '(air-module m
                            (func callee ((a val)) -> (val) (attrs raw-mv) (block entry ((a val)) (ret a)))
                            (func caller ((a val)) -> (val) (block entry ((a val)) (= (r val) ("call" (sym callee) a)) (ret r))))))
       (bind (scok scmsg) (xav-t2-check-air-abi-mod str-call-mod)
-        (list (list "air-neg-r16-trailing-form" tok tmsg)
-              (list "air-neg-r26-l1-handler-omit-unit" (null hmsg) (if (null hmsg) "" hmsg))
-              (list "air-neg-t2-str-call-missing-abi" scok scmsg))))))
+        (append (xav-air-hcase-extra-negs rt-tbls)
+          (list (list "air-neg-r16-trailing-form" tok tmsg)
+                (list "air-neg-r26-l1-handler-omit-unit" (null hmsg) (if (null hmsg) "" hmsg))
+                (list "air-neg-t2-str-call-missing-abi" scok scmsg)))))))
 
 ;; Judge the extra negative checks in order, returning (values ok count logs err) like xav-run-air-neg-rt-loop.
 (def xav-run-air-extra-negs ((rs list) (cnt i64) verbose (logs-rev xai-str-list))
@@ -2307,7 +2309,7 @@
 ;; Number of positive MIR fixtures in xav-air-mir-positive-tests: raise it with every new positive. A fixture group
 ;; defined twice under one name silently runs only its later definition, which this count (and the expected-reason
 ;; check of xav-st-suite-integrity-err) turns into a self-test failure.
-(def- xav-air-mir-pos-count () -> i64 147)
+(def- xav-air-mir-pos-count () -> i64 166)
 
 ;; First string of `xs` already in `seen` (a repeated fixture name), or nil.
 (def- xav-st-first-dup ((xs list) (seen xai-str-set)) -> (? str)
@@ -2371,7 +2373,7 @@
     (vec ok (if ok "" "native verifier accepted malformed AIR or gave the wrong diagnostic"))))
 
 ;; Run one isolated verifier job using shared read-only runtime tables.
-(def xav-st-run-one-raw (job (comp str) (td str) (rt-tbls list) verbose) (!fs !exec !try)
+(def xav-st-run-one-raw (job (comp str) (td str) (rt-tbls list) verbose) (!fs !exec !try !io)
   (let ((kind (at job 0)))
     (cond
       ((eq kind 'air)
@@ -2433,7 +2435,7 @@
       (t (vec nil (cat "unknown self-test job kind: " (str kind)))))))
 
 ;; Execute one parallel self-test work unit under `xa-try`, converting exceptions into kind-matched failure vectors.
-(def xav-st-run-one (job (comp str) (td str) (rt-tbls list) verbose) -> vec (!fs !exec !try)
+(def xav-st-run-one (job (comp str) (td str) (rt-tbls list) verbose) -> vec (!fs !exec !try !io)
   (let* ((kind (at job 0))
          (tr (xa-try (lambda () -> vec (xav-st-run-one-raw job comp td rt-tbls verbose)))))
     (if (and (vecp tr) (eq (at tr 0) 'ok))
@@ -2441,7 +2443,7 @@
       (xav-st-crash-res kind (cat "verifier exception: " (str (at tr 1)))))))
 
 ;; OS-thread worker actor executing self-test verification jobs until receiving nil, isolating job exceptions via `xa-try`.
-(def xav-st-worker (parent (comp str) (td str) (rt-tbls list) verbose) (!actors !fs !exec !try)
+(def xav-st-worker (parent (comp str) (td str) (rt-tbls list) verbose) (!actors !fs !exec !try !io)
   (let ((job (recv)))
     (if (null job)
       nil
@@ -2451,7 +2453,7 @@
         (xav-st-worker parent comp td rt-tbls verbose)))))
 
 ;; Spawn and monitor `n` OS-thread worker actors for parallel verifier self-test execution.
-(def xav-st-spawn-workers (parent (comp str) (td str) (rt-tbls list) verbose (n i64) acc) (!actors !fs !exec !try)
+(def xav-st-spawn-workers (parent (comp str) (td str) (rt-tbls list) verbose (n i64) acc) (!actors !fs !exec !try !io)
   (if (fx<= n 0)
     acc
     (let ((pid (spawn xav-st-worker (list parent comp td rt-tbls verbose))))
@@ -2524,7 +2526,7 @@
         (t (xav-st-pool-loop rem-jobs pending alive res-map active live))))))
 
 ;; Execute a list of self-test jobs sequentially into a key-indexed result map (used when `--jobs 1`).
-(def xav-st-run-serial (job-list (comp str) (td str) (rt-tbls list) verbose res-map) (!fs !exec !try)
+(def xav-st-run-serial (job-list (comp str) (td str) (rt-tbls list) verbose res-map) (!fs !exec !try !io)
   (if (null job-list)
     res-map
     (let* ((job (car job-list))
@@ -2532,7 +2534,7 @@
       (xav-st-run-serial (cdr job-list) comp td rt-tbls verbose (put res-map (at job 1) res)))))
 
 ;; Run a list of self-test jobs serially (when `jobs <= 1`) or across up to `jobs` monitored worker actors.
-(def xav-st-run-pool (job-list (comp str) (td str) (rt-tbls list) verbose (jobs i64)) (!fs !exec !actors !try)
+(def xav-st-run-pool (job-list (comp str) (td str) (rt-tbls list) verbose (jobs i64)) (!fs !exec !actors !try !io)
   (let ((nj (xav-list-len job-list)))
     (cond
       ((fx= nj 0) (map))

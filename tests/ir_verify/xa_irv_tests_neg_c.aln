@@ -1738,7 +1738,7 @@
       "R1 violation: raw/uninit value live in GC-root slot at call rt_b_cons")
     (cons "air-mir-neg-x64-raw-mv-ret-rdx-raw-val"
       "xfn_f_rmv_vr@3: R1 violation: raw/uninit value in raw-mv val return reg rdx at ret"))
-    (xav-air-neg-expected-fs-stack) (xav-air-neg-expected-raw-s) (xav-air-neg-expected-fpx-extra) (xav-air-neg-expected-str6) (xav-air-neg-expected-fpx-pa)))
+    (xav-air-neg-expected-fs-stack) (xav-air-neg-expected-raw-s) (xav-air-neg-expected-fpx-extra) (xav-air-neg-expected-str6) (xav-air-neg-expected-fpx-pa) (xav-air-neg-expected-hcase)))
 
 ;; Negative x86-64 MIR cases sealing FP-only raw-mv GC slots and non-direct raw-mv entry/address-taking bypasses.
 (def- xav-air-neg-rmv-cases () -> list
@@ -2715,6 +2715,153 @@
              (= (w i64) (l.load (type i64) p (i 0)))
              (ret x)))))))
 
+;; AIR module whose function `f` takes the val `v` and consists of `blks`.
+(def- xav-air-hcase-mod ((blks list)) -> list
+  (list 'air-module 'm (append '(func f ((v val)) -> (val)) blks)))
+
+;; Valid `h.case` rows `(name block...)`: grouped and flat arms with every key form, a missing default, one block as the
+;; target of two arms, results, defs before the h.case seen in its arms and their successors, a loop closed by an arm, a
+;; raw ptr used on the arm side before a safepoint, and arenas left on every path, with their vals passed to arms.
+(def- xav-air-pos-hcase-rows () -> list
+  '(("grouped" (block e ((v val)) (h.case v ((1 (j)) (foo (k v))) (default (j))) (ret v)) (block j () (ret v)) (block k ((x val)) (ret x)))
+    ("flat-keys" (block e ((v val)) (h.case v (foo j) ((i 1) (k v)) ((sym s) (k v)) ("t" (j)) (default j) (src 7)) (ret v))
+      (block j () (ret v)) (block k ((x val)) (ret x)))
+    ("clause-key" (block e ((v val)) (= (r val) (h.case v (src (j)) (default (j)))) (ret r)) (block j () (ret v)))
+    ("no-default" (block e ((v val)) (h.case v ((1 (j)))) (ret v)) (block j () (ret v)))
+    ("result" (block e ((v val)) (= (r val) (h.case v ((1 (j))) (default (j)))) (= (s val) (h.cons r v)) (ret s)) (block j () (ret v)))
+    ("def-before" (block e ((v val)) (h.case v ((1 (l))) (default (l))) (= (a val) (h.cons v v)) (h.case v ((1 (j a))) (default (k))) (ret a))
+      (block j ((x val)) (= (y val) (h.cons x a)) (ret y)) (block k () (jump m)) (block m () (ret a)) (block l () (ret v)))
+    ("loop" (block e ((v val)) (jump b v)) (block b ((x val)) (= (y val) (h.cons x v)) (h.case y ((1 (b y))) (default (k))) (ret y))
+      (block k () (ret y)))
+    ("ptr-in-arm" (block e ((v val)) (= (p ptr) (l.addr v)) (h.case v ((1 (j p))) (default (k))) (ret v))
+      (block j ((q ptr)) (= (w i64) (l.load (type i64) q (i 0))) (= (x i64) (l.load (type i64) p (i 0))) (= (c val) (h.cons v v)) (ret c))
+      (block k () (ret v)))
+    ("arena" (block e ((v val)) (h.arena.enter) (= (a val) (h.cons v v)) (h.case v ((1 (j a)) (2 (j v))) (default (k))) (= (z val) (h.arena.exit a)) (ret z))
+      (block j ((x val)) (= (y val) (h.arena.exit x)) (ret y)) (block k () (= (u val) (h.arena.exit a)) (ret u)))
+    ("arena-loop" (block e ((v val)) (jump b v))
+      (block b ((x val)) (h.arena.enter) (= (a val) (h.cons x v)) (= (y val) (h.arena.exit a)) (h.case y ((1 (b y))) (default (k))) (ret y))
+      (block k () (ret y)))))
+
+;; Invalid `h.case` rows `(name reason block...)`: bad targets, arguments and shapes, vals and raw ptrs that a definition or
+;; safepoint does not cover across the edges out of the middle of a block, and arena vals that outlive their arena there.
+(def- xav-air-neg-hcase-rows () -> list
+  '(("arm-target" "f/e: branch/jump to non-existent block 'zz'"
+      (block e ((v val)) (h.case v ((1 (zz))) (default (j))) (ret v)) (block j () (ret v)))
+    ("default-target" "f/e: branch/jump to non-existent block 'zz'"
+      (block e ((v val)) (h.case v ((1 (j))) (default (zz))) (ret v)) (block j () (ret v)))
+    ("flat-target" "f/e: branch/jump to non-existent block 'zz'"
+      (block e ((v val)) (h.case v (foo zz) (default (j))) (ret v)) (block j () (ret v)))
+    ("clause-key-target" "f/e: branch/jump to non-existent block 'zz'"
+      (block e ((v val)) (= (r val) (h.case v (src (zz)) (default (j)))) (ret r)) (block j () (ret v)))
+    ("arm-arity" "f/e: block arg arity mismatch to 'j' (got 1, want 0)"
+      (block e ((v val)) (h.case v ((1 (j v))) (default (j))) (ret v)) (block j () (ret v)))
+    ("default-arity" "f/e: block arg arity mismatch to 'j' (got 0, want 1)"
+      (block e ((v val)) (h.case v ((1 (j v))) (default (j))) (ret v)) (block j ((x val)) (ret x)))
+    ("arm-type" "f/e: edge to 'j' operand 0 must be val (got i64)"
+      (block e ((v val)) (= (q i64) (l.val.bits v)) (h.case v ((1 (j q))) (default (j v))) (ret v)) (block j ((x val)) (ret x)))
+    ("arm-arg-undef" "f/e: use of undefined SSA value 'nope'"
+      (block e ((v val)) (h.case v ((1 (j nope))) (default (j v))) (ret v)) (block j ((x val)) (ret x)))
+    ("no-target" "f/e: malformed h.case" (block e ((v val)) (h.case v ()) (ret v)))
+    ("not-an-arm" "f/e: malformed h.case" (block e ((v val)) (h.case v ((1 (j))) (default (j)) v) (ret v)) (block j () (ret v)))
+    ("bad-arm-ref" "f/e: malformed h.case" (block e ((v val)) (h.case v ((1 ((j)))) (default (j))) (ret v)) (block j () (ret v)))
+    ("def-after" "f/j: non-dominating SSA use of 'a'"
+      (block e ((v val)) (h.case v ((1 (j))) (default (k))) (= (a val) (h.cons v v)) (jump k)) (block j () (ret a)) (block k () (ret v)))
+    ("def-after-succ" "f/l: non-dominating SSA use of 'a'"
+      (block e ((v val)) (h.case v ((1 (j))) (default (k))) (= (a val) (h.cons v v)) (jump k)) (block j () (jump l)) (block k () (ret v))
+      (block l () (ret a)))
+    ("arg-def-after" "f/e: non-dominating SSA use of 'a'"
+      (block e ((v val)) (h.case v ((1 (j a))) (default (j v))) (= (a val) (h.cons v v)) (ret a)) (block j ((x val)) (ret x)))
+    ("result-in-arm" "f/j: non-dominating SSA use of 'r'"
+      (block e ((v val)) (= (r val) (h.case v ((1 (j))) (default (k)))) (ret r)) (block j () (ret r)) (block k () (ret v)))
+    ("other-arm-def" "f/k: non-dominating SSA use of 'a'"
+      (block e ((v val)) (h.case v ((1 (j))) (default (k))) (ret v)) (block j () (= (a val) (h.cons v v)) (ret a)) (block k () (ret a)))
+    ("bypassed-def" "f/j: non-dominating SSA use of 'a'"
+      (block e ((v val)) (h.case v ((1 (j))) (default (k))) (jump k)) (block k () (= (a val) (h.cons v v)) (jump j)) (block j () (ret a)))
+    ("arm-only-block" "f/j: non-dominating SSA use of 'a'"
+      (block e ((v val)) (h.case v ((1 (j))) (default (j))) (ret v)) (block j () (= (b val) (h.cons a v)) (= (a val) (h.cons v v)) (ret b)))
+    ("arm-def-after" "f/e: non-dominating SSA use of 'a'"
+      (block e ((v val)) (h.case v ((1 (j))) (default (j))) (ret a)) (block j () (= (a val) (h.cons v v)) (ret a)))
+    ("ptr-after" "f/e: Rule P1 violation: derived ptr 'p' used after safepoint"
+      (block e ((v val)) (= (p ptr) (l.addr v)) (h.case v ((1 (j))) (default (j))) (= (c val) (h.cons v v)) (= (w i64) (l.load (type i64) p (i 0))) (ret c))
+      (block j () (ret v)))
+    ("ptr-in-arm" "f/j: Rule P1 violation: derived ptr 'p' used after safepoint"
+      (block e ((v val)) (= (p ptr) (l.addr v)) (h.case v ((1 (j))) (default (k))) (ret v))
+      (block j () (= (c val) (h.cons v v)) (= (w i64) (l.load (type i64) p (i 0))) (ret c)) (block k () (ret v)))
+    ("ptr-poisoned-before" "f/j: Rule P1 violation: derived ptr 'p' used after safepoint"
+      (block e ((v val)) (= (p ptr) (l.addr v)) (= (c val) (h.cons v v)) (h.case v ((1 (j))) (default (k))) (ret c))
+      (block j () (= (w i64) (l.load (type i64) p (i 0))) (ret v)) (block k () (ret v)))
+    ("arena-arm-arg" "f/j: use of arena val 'x' after h.arena.exit"
+      (block e ((v val)) (h.arena.enter) (= (a val) (h.cons v v)) (h.case v ((1 (j a))) (default (j v))) (jump j v))
+      (block j ((x val)) (= (z val) (h.arena.exit v)) (ret x)))
+    ("arena-arm-use" "f/j: use of arena val 'a' after h.arena.exit"
+      (block e ((v val)) (h.arena.enter) (= (a val) (h.cons v v)) (h.case v ((1 (j))) (default (j))) (= (y val) (h.arena.exit v)) (ret y))
+      (block j () (= (z val) (h.arena.exit v)) (ret a)))
+    ("arena-after" "f/e: use of arena val 'a' after h.arena.exit"
+      (block e ((v val)) (h.arena.enter) (= (a val) (h.cons v v)) (h.case v ((1 (j))) (default (j))) (= (z val) (h.arena.exit v)) (ret a))
+      (block j () (= (y val) (h.arena.exit v)) (ret y)))
+    ("arena-result" "f/e: use of arena val 'r' after h.arena.exit"
+      (block e ((v val)) (h.arena.enter) (= (r val) (h.case v ((1 (j))) (default (j)))) (= (z val) (h.arena.exit v)) (ret r))
+      (block j () (= (y val) (h.arena.exit v)) (ret y)))
+    ("arena-dead-arg" "f/e: use of arena val 'a' after h.arena.exit"
+      (block e ((v val)) (h.arena.enter) (= (a val) (h.cons v v)) (= (z val) (h.arena.exit v)) (h.case v ((1 (j a))) (default (j v))) (ret z))
+      (block j ((x val)) (ret x)))
+    ("arena-dead-in-arm" "f/j: use of arena val 'a' after h.arena.exit"
+      (block e ((v val)) (h.arena.enter) (= (a val) (h.cons v v)) (= (z val) (h.arena.exit v)) (h.case v ((1 (j))) (default (k))) (ret z))
+      (block j () (ret a)) (block k () (ret v)))
+    ("arena-open-ret" "f/j: ret inside an open arena"
+      (block e ((v val)) (h.arena.enter) (h.case v ((1 (j))) (default (j))) (= (z val) (h.arena.exit v)) (ret z)) (block j () (ret v)))
+    ("arena-depths" "f/e: paths to 'j' differ in open arenas"
+      (block e ((v val)) (h.arena.enter) (h.case v ((1 (j))) (default (j))) (= (z val) (h.arena.exit v)) (jump j)) (block j () (ret v)))
+    ("arena-extra-exit" "f/j: h.arena.exit without an open arena"
+      (block e ((v val)) (h.case v ((1 (j))) (default (j))) (ret v)) (block j () (= (z val) (h.arena.exit v)) (ret z)))))
+
+;; MIR dump of kind `root` whose AIR-L function holds `ins` and whose `insts` return nil.
+(def- xav-air-hcase-dump (root (mode str) (ins list) (insts list) (ev list)) -> list
+  (list root mode nil (xav-air-hcase-mod (list (append '(block e ((v val))) (append ins '((ret nil)))) '(block j () (ret nil))))
+    (list (append (list "xfn_f" 0 80 t insts) ev))))
+
+;; x86-64 dump of xav-air-hcase-dump: a valid leaf unless its AIR-L source `ins` cannot be lowered.
+(def- xav-air-hcase-x64-dump ((ins list)) -> list
+  (xav-air-hcase-dump 'xa-air-mir-dump "neg" ins '((0 "xfn_f") (18 5) (1 5 4) (20 0) (4 0 7) (1 4 5) (19 5) (21)) nil))
+
+;; Positive `h.case` fixtures, and the x86-64 dump that only the `h.case` in its AIR-L source makes invalid.
+(def xav-air-pos-hcase () -> list
+  (append (xav-air-pos-hcase-r2-extra)
+    (cons (cons "air-mir-pos-hcase-free-source" (xav-air-hcase-x64-dump nil))
+      (xav-list-fold (lambda ((acc list) r) -> list (cons (cons (cat "air-pos-hcase-" (car r)) (xav-air-hcase-mod (cdr r))) acc))
+        nil (append (xav-air-pos-hcase-rows) (xav-air-pos-hcase-r2-rows))))))
+
+;; Negative `h.case` fixtures.
+(def- xav-air-neg-hcase-cases () -> list
+  (cons (cons "air-mir-neg-hcase-source" (xav-air-hcase-x64-dump '((h.case v ((1 (j))) (default (j))))))
+    (xav-list-fold (lambda ((acc list) r) -> list (cons (cons (cat "air-neg-hcase-" (car r)) (xav-air-hcase-mod (cddr r))) acc))
+      nil (append (xav-air-neg-hcase-rows) (xav-air-neg-hcase-r2-rows)))))
+
+;; `h.case` negatives of the AArch64 dump, constant-time reader, and timed N=400 diamond arena scaling check (`< 1s`).
+(def xav-air-hcase-extra-negs ((rt-tbls list)) -> list !io
+  (let* ((ins '((h.case v ((1 (j))) (default (j)))))
+         (pf (xct-parse-func (nth 2 (xav-air-hcase-mod (list (append '(block e ((v val))) (append ins '((ret v)))) '(block j () (ret v)))))))
+         (dmod (xav-air-hcase-diamond-mod 400 t))
+         (t0 (sys-time-ns)))
+    (bind (dok dmsg _dnf) (xav-air-verify-mod dmod)
+      (let ((dms (fx/ (fx- (sys-time-ns) t0) 1000000)))
+        (bind (ok msg _a _f _i)
+          (xav-a64-verify-form-rt
+            (xav-air-hcase-dump 'xa-air-a64-mir-dump-v2 "a64-test" ins '((lbl "xfn_f") (movz 0 7 0) (ret)) '(nil (ev 1 (air-fn "f")))) rt-tbls)
+          (list (list "air-a64-neg-hcase-source" ok msg)
+                (list "air-ct-neg-hcase" (not (stringp pf)) (if (stringp pf) pf ""))
+                (list "air-neg-hcase-arena-diamond-400-esc" dok
+                  (if (fx>= dms 1000) (cat "arena diamond-400 exceeded 1000ms budget: " (str dms) "ms") dmsg))))))))
+
+;; Expected rejection reasons of the `h.case` negatives.
+(def- xav-air-neg-expected-hcase () -> xai-str-pair-list
+  (append
+    '(("air-mir-neg-hcase-source" . "[neg AIR-L] h.case has no MIR lowering") ("air-a64-neg-hcase-source" . "[a64-test AIR-L] h.case has no MIR lowering")
+      ("air-ct-neg-hcase" . "f: block e: h.case edges are not modeled (fail closed)")
+      ("air-neg-hcase-arena-diamond-400-esc" . "f/d400: use of arena val 'x400' after h.arena.exit"))
+    (xav-list-fold (lambda ((acc xai-str-pair-list) r) -> xai-str-pair-list (cons (cons (cat "air-neg-hcase-" (car r)) (nth 1 r)) acc))
+      nil (append (xav-air-neg-hcase-rows) (xav-air-neg-hcase-r2-rows)))))
+
 ;; Return the built-in suite of fault-injected AIR-H/AIR-L (CFG, dominance, Rule P1) and lowered x86-64 MIR (R1-R4, laundering, jump-table) negative test cases.
 (def xav-air-negative-tests ()
   (xav-amir-cat-segs
@@ -2743,4 +2890,5 @@
       (xav-air-neg-leaf-cases) (xav-air-neg-nilm-cases) (xav-air-neg-str-eq-cases) (xav-air-neg-or-spill-cases)
       (xav-air-neg-rmv-cases) (xav-air-neg-rmv-b-cases) (xav-air-neg-rmv-c-cases) (xav-air-neg-fs-stack-cases) (xav-air-neg-raw-s-cases)
       (xav-air-neg-wb1-cases) (xav-air-neg-str6-cases) (xav-air-neg-str6-seal-cases)
-      (xav-air-neg-xbit-ord-cases) (xav-air-neg-call-ext-arity-cases) (xav-air-neg-ext-ind-cases)) nil))
+      (xav-air-neg-xbit-ord-cases) (xav-air-neg-call-ext-arity-cases) (xav-air-neg-ext-ind-cases)
+      (xav-air-neg-hcase-cases)) nil))

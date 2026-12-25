@@ -1186,3 +1186,534 @@
      (xav-a64-vbit (xav-i2 ins)))
     (v-eor (xav-a64-vbit (if (fx= (xav-list-len ins) 4) (xav-i1 ins) (xav-i2 ins))))
     (else 0)))
+
+;;; ============================================================================
+;;; Section 8b: AIR h.case Parsing, Mid-Block Split, LIFO Regions & Linear Arena
+;;; ============================================================================
+
+;; True when `x` is a true AIR instruction tail clause (matches `xa-air-clause-head-p` + `xa-air-reserved-clause-p`
+;; in `src/air/xa_air_fmt.aln` verbatim; `"attrs"` is NEVER an instruction tail clause).
+(def- xav-air-case-clause-p (x) -> bool
+  (and (pairp x) (fx>= (xav-list-len x) 1)
+       (let ((h (xav-air-id (car x))))
+         (and (not (null h))
+              (or (equal h "facts") (equal h "src") (equal h "ord") (equal h "reuse")
+                  (equal h "cap") (equal h "eff") (equal h "attr")
+                  (equal h "wproof") (equal h "wproof-body") (equal h "wproof-calls")
+                  (equal h "abi") (equal h "fma3") (equal h "f16c") (equal h "sse41")
+                  (equal h "bmi2") (equal h "fpre") (equal h "nz") (equal h "u32"))))))
+
+;; Split trailing metadata clauses off a reversed void `h.case` raw operand list -> `(values operands clauses)`.
+(def- xav-air-split-case-tail ((rev any) (cls list)) -> (values list list)
+  (if (and (pairp rev) (xav-air-case-clause-p (car rev)))
+    (xav-air-split-case-tail (cdr rev) (cons (car rev) cls))
+    (values (reverse rev) cls)))
+
+;; True when `x` is a valid non-block-ref AIR simple operand (matches `xa-air-parse-simple-operand`).
+(def- xav-air-simple-opnd-p (x) -> bool
+  (cond
+    ((or (null x) (eq x t) (numberp x) (f64p x) (stringp x)) t)
+    ((symbolp x) (fx> (len (str x)) 0))
+    ((and (pairp x) (fx>= (xav-list-len x) 2))
+     (let ((hd (xav-air-id (car x))) (n (xav-list-len x)))
+       (cond
+         ((and (equal hd "i") (fx= n 2)) (and (numberp (nth 1 x)) (not (f64p (nth 1 x)))))
+         ((and (equal hd "f") (fx= n 2)) (or (f64p (nth 1 x)) (numberp (nth 1 x)) (stringp (nth 1 x)) (symbolp (nth 1 x))))
+         ((and (equal hd "sym") (fx= n 2)) (or (symbolp (nth 1 x)) (stringp (nth 1 x))))
+         ((and (equal hd "str") (fx= n 2)) (stringp (nth 1 x)))
+         ((and (equal hd "data") (fx= n 2)) (let ((s (xav-air-id (nth 1 x)))) (and (stringp s) (fx> (len s) 0))))
+         ((and (equal hd "type") (fx= n 2)) (not (equal (xav-air-type-str (nth 1 x)) "unknown")))
+         ((and (equal hd "kind") (fx= n 2)) (let ((s (xav-air-id (nth 1 x)))) (and (stringp s) (fx> (len s) 0))))
+         ((and (equal hd "fact") (fx= n 2)) t)
+         ((and (or (equal hd "v") (equal hd "vec")) (fx= n 3)) (not (equal (xav-air-type-str x) "unknown")))
+         (t nil))))
+    (t nil)))
+
+;; True when `k` is a valid `h.case` arm key (matches `xa-air-parse-sw-key`).
+(def- xav-air-case-key-p (k) -> bool
+  (cond
+    ((and (numberp k) (not (f64p k))) t)
+    ((symbolp k) (fx> (len (str k)) 0))
+    ((stringp k) (fx> (len k) 0))
+    ((and (pairp k) (fx= (xav-list-len k) 2))
+     (let ((hd (xav-air-id (car k))))
+       (cond
+         ((equal hd "sym") (let ((s (xav-air-id (nth 1 k)))) (and (stringp s) (fx> (len s) 0))))
+         ((equal hd "i") (and (numberp (nth 1 k)) (not (f64p (nth 1 k)))))
+         (t nil))))
+    (t nil)))
+
+;; True when `x` is a valid `h.case` target block ref (matches `xa-air-parse-blk-ref`, including bare strings).
+(def- xav-air-case-blk-ref-p (x) -> bool
+  (cond
+    ((and (symbolp x) (not (null x)) (not (eq x t))) (fx> (len (str x)) 0))
+    ((stringp x) (fx> (len x) 0))
+    ((and (pairp x) (fx>= (xav-list-len x) 1))
+     (let ((bn (xav-air-id (car x))))
+       (and (stringp bn) (fx> (len bn) 0) (xav-list-all-p xav-air-simple-opnd-p (cdr x)))))
+    (t nil)))
+
+;; True when `a` is a valid `(KEY TARGET)` arm of `h.case`.
+(def- xav-air-case-arm-p (a) -> bool
+  (and (pairp a) (fx= (xav-list-len a) 2) (xav-air-case-key-p (nth 0 a)) (xav-air-case-blk-ref-p (nth 1 a))))
+
+;; Whether `xs` is a grouped `h.case` arm list `((KEY T) ...)` (matches `xa-air-grouped-sw-arms-p`).
+(def- xav-air-case-group-p (xs) -> bool
+  (and (fx>= (xav-list-len xs) 0) (xav-list-all-p (lambda (a) -> bool (fx= (xav-list-len a) 2)) xs)
+       (or (null xs) (null (member (xav-air-id (car (car xs))) '("i" "sym"))) (pairp (nth 1 (car xs))))))
+
+;; Canonical flat `h.case` operand: `(default T)`, `(blk B ARG...)`, an arm as `((KEY T))`, or nil on error.
+(def- xav-air-case-opnd (x) -> any
+  (let* ((n (xav-list-len x)) (hd (if (pairp x) (xav-air-id (car x)) nil)) (sub-p (and (fx>= n 2) (pairp (nth 1 x)))))
+    (cond
+      ((and (equal hd "default") (fx= n 2) (xav-air-case-blk-ref-p (nth 1 x))) x)
+      ((and (equal hd "blk") (or (fx> n 2) (and (fx= n 2) (not sub-p))) (xav-air-case-blk-ref-p (cdr x))) x)
+      ((and (fx= n 2) (or sub-p (null (member hd '("i" "f" "sym" "str" "data" "type" "kind" "fact" "blk" "default"))))
+            (xav-air-case-arm-p x))
+       (list x))
+      (t nil))))
+
+;; Canonical trailing operand after `(default T)` in grouped `h.case` (only valid `(blk B ARG...)` targets).
+(def- xav-air-case-grp-tail-opnd (x) -> any
+  (let ((n (xav-list-len x)))
+    (if (and (pairp x) (equal (xav-air-id (car x)) "blk") (fx>= n 2) (xav-air-case-blk-ref-p (cdr x))) x nil)))
+
+;; Prepend the `(block . args)` targets of a canonical arm group or `(default T)` operand `x` to `acc`.
+(def xav-air-case-refs (x (acc (list (pair str list)))) -> (list (pair str list))
+  (let ((arms (cond ((not (pairp x)) nil) ((pairp (car x)) x) ((equal (xav-air-id (car x)) "default") (list x)) (t nil))))
+    (bind (ok refs _e) (if (null arms) (values t nil nil) (xav-air-parse-sw-arms arms nil))
+      (if ok (xav-list-fold (lambda ((a list) r) -> list (cons r a)) acc refs) acc))))
+
+;; Parse an `h.case` instruction from raw operands `raw` and outer clauses `cls` (`split-tail-p` true for void form).
+;; Only true trailing clauses enter `cls`, and scrutinee, arm keys, targets, and edge args are all strictly validated.
+(def xav-air-mk-case-inst ((dsts list) (raw any) (cls any) (split-tail-p bool))
+  (bind (xs out-cls) (if split-tail-p (xav-air-split-case-tail (reverse raw) nil) (values raw cls))
+    (if (not (xav-air-clauses-proper-p out-cls))
+      (values nil nil "malformed AIR tail clause (dotted tail)")
+      (let* ((scrut-ok (and (pairp xs) (xav-air-simple-opnd-p (car xs))))
+             (r (if scrut-ok (cdr xs) nil))
+             (grp-p (and (pairp r) (xav-air-case-group-p (car r))
+                         (or (null (cdr r))
+                             (and (pairp (nth 1 r)) (fx= (xav-list-len (nth 1 r)) 2)
+                                  (equal (xav-air-id (car (nth 1 r))) "default")))))
+             (g-ok (or (not grp-p) (xav-list-all-p xav-air-case-arm-p (car r))))
+             (def-ok (or (not grp-p) (null (cdr r)) (xav-air-case-blk-ref-p (nth 1 (nth 1 r)))))
+             (ops-rev (if grp-p
+                        (let ((a0 (if (pairp (car r)) (list (car r)) nil)))
+                          (if (null (cdr r)) a0
+                            (xav-list-fold (lambda ((a list) x) -> list (cons (xav-air-case-grp-tail-opnd x) a))
+                              (cons (nth 1 r) a0) (cddr r))))
+                        (xav-list-fold (lambda ((a list) x) -> list (cons (xav-air-case-opnd x) a)) nil r)))
+             (ops (reverse ops-rev))
+             (all-ok (and scrut-ok g-ok def-ok (xav-list-all-p (lambda (o) -> bool (not (null o))) ops)))
+             (want (if all-ok
+                     (xav-list-fold (lambda ((n i64) o) -> i64
+                                      (fx+ n (if (and (pairp o) (pairp (car o))) (xav-list-len o) 1)))
+                       0 ops)
+                     0)))
+        (if (and all-ok (fx> want 0) (fx= want (xav-list-len (xav-air-collect-blk-opnds-loop ops nil))))
+          (values t (list dsts "h.case" (cons (car xs) ops) out-cls) nil)
+          (values nil nil "malformed h.case (want a scrutinee, then (KEY TARGET) arms and an optional (default TARGET))"))))))
+
+;; True when `op` is a mid-block control-transfer op (`h.case` or `h.catch.enter`) where blocks must split.
+(def- xav-air-mid-split-op-p ((op str)) -> bool
+  (or (equal op "h.case") (equal op "h.catch.enter")))
+
+;; `(before mid-op after)` around the first `h.case` or `h.catch.enter` of `insts`, or nil without one.
+(def- xav-air-cut-mid ((insts list) (acc list)) -> list
+  (cond ((null insts) nil)
+        ((xav-air-mid-split-op-p (nth 1 (car insts))) (list (reverse acc) (car insts) (cdr insts)))
+        (t (xav-air-cut-mid (cdr insts) (cons (car insts) acc)))))
+
+;; Split blocks at each `h.case` and `h.catch.enter` so targets see only values defined strictly before the op.
+;; Head nodes end in the split op with continuation id as 6th element; continuations hold `h.case` results as params.
+(def- xav-air-split-mid ((blks list) (next i64) (acc list)) -> list
+  (if (null blks)
+    (reverse acc)
+    (let* ((b (car blks)) (c (xav-air-cut-mid (nth 3 b) nil)))
+      (if (null c)
+        (xav-air-split-mid (cdr blks) next (cons b acc))
+        (xav-air-split-mid (cons (list next (nth 1 b) (nth 0 (nth 1 c)) (nth 2 c) (nth 4 b)) (cdr blks)) (fx+ next 1)
+          (cons (list (nth 0 b) (nth 1 b) (nth 2 b) (nth 0 c) (nth 1 c) next) acc))))))
+
+;; The fallthrough successor of a split block ending in `h.case` or `h.catch.enter`, as a list of block ids.
+(def xav-air-cont-ids ((blk list)) -> xai-int-list
+  (if (xav-air-mid-split-op-p (nth 1 (nth 4 blk))) (list (nth 5 blk)) nil))
+
+;; xav-air-parse-blocks-loop over `bforms`, with the mid-split blocks as a 7th value.
+(def xav-air-parse-split (bforms (fn-name str))
+  (bind (ok blks b2i b2a b2h err) (xav-air-parse-blocks-loop bforms 0 nil (map) (map) (map) fn-name)
+    (values ok blks b2i b2a b2h err (if ok (xav-air-split-mid blks (xav-list-len blks) nil) nil))))
+
+;; ---- Pass 1: Ordered Catch/Arena LIFO Region-Stack Verifier (Linear O(V+E)) ----
+
+;; Count active `'arena` frames on LIFO region stack `rstk`.
+(def- xav-air-rstk-arena-depth ((rstk list) (d i64)) -> i64
+  (if (null rstk) d (xav-air-rstk-arena-depth (cdr rstk) (if (eq (car rstk) 'arena) (fx+ d 1) d))))
+
+;; Step non-terminator instructions `insts` on LIFO region stack `rstk` (also handles unsplit `h.catch.enter` for
+;; unreachable blocks). Returns `(values err out-rstk)`.
+(def- xav-air-rstk-step-insts ((insts list) (rstk list) (bid i64) (b2i xai-str-int-map)) -> (values (? str) list)
+  (if (null insts)
+    (values nil rstk)
+    (let ((op (nth 1 (car insts))))
+      (cond
+        ((equal op "h.arena.enter")
+         (xav-air-rstk-step-insts (cdr insts) (cons 'arena rstk) bid b2i))
+        ((equal op "h.arena.exit")
+         (cond
+           ((null rstk) (values "h.arena.exit without an open arena" rstk))
+           ((not (eq (car rstk) 'arena)) (values "h.arena.exit without matching active arena frame (non-LIFO)" rstk))
+           (t (xav-air-rstk-step-insts (cdr insts) (cdr rstk) bid b2i))))
+        ((equal op "h.catch.enter")
+         (let ((hs (xav-air-collect-blk-opnds-loop (nth 2 (car insts)) nil)))
+           (if (or (null hs) (not (pairp (car hs))) (not (has b2i (car (car hs)))))
+             (values "h.catch.enter missing handler target" rstk)
+             (xav-air-rstk-step-insts (cdr insts) (cons (list 'catch (get b2i (car (car hs))) bid) rstk) bid b2i))))
+        ((equal op "h.catch.exit")
+         (if (or (null rstk) (not (and (pairp (car rstk)) (eq (car (car rstk)) 'catch))))
+           (values "h.catch.exit without matching active catch frame (non-LIFO)" rstk)
+           (xav-air-rstk-step-insts (cdr insts) (cdr rstk) bid b2i)))
+        (t (xav-air-rstk-step-insts (cdr insts) rstk bid b2i))))))
+
+;; Error if exit terminator `top` leaves open catch/arena frames on `rstk`.
+(def- xav-air-rstk-exit-err ((top str) (rstk list)) -> (? str)
+  (if (and (not (null rstk)) (or (equal top "ret") (xav-str-starts-with-p top "tailcall")))
+    (if (eq (car rstk) 'arena)
+      (cat top " inside an open arena")
+      (cat top " with non-empty catch/arena region stack"))
+    nil))
+
+;; Push region stack `s` to each target id in `tids`, queueing newly visited nodes; flag stack/depth mismatches.
+(def- xav-air-rstk-push ((tids xai-int-list) (s list) (bm xai-inst-map) (rstack-m map) (wl xai-int-list)) -> (values (? str) map xai-int-list)
+  (if (null tids)
+    (values nil rstack-m wl)
+    (let ((tb (car tids)))
+      (if (not (has rstack-m tb))
+        (xav-air-rstk-push (cdr tids) s bm (put rstack-m tb s) (cons tb wl))
+        (let ((old (get rstack-m tb)))
+          (if (equal old s)
+            (xav-air-rstk-push (cdr tids) s bm rstack-m wl)
+            (let ((tbn (nth 1 (get bm tb))))
+              (values (if (not (fx= (xav-air-rstk-arena-depth old 0) (xav-air-rstk-arena-depth s 0)))
+                        (cat "paths to '" tbn "' differ in open arenas")
+                        (cat "region stack mismatch at merge block '" tbn "'"))
+                rstack-m wl))))))))
+
+;; Single-visit BFS/worklist checking LIFO catch/arena stacks across all reachable split nodes (`steps` bounds visits).
+(def- xav-air-rstk-wl ((wl xai-int-list) (rstack-m map) (bm xai-inst-map) (b2i xai-str-int-map) (fn-name str) (steps i64)) -> (values (? str) map)
+  (cond
+    ((null wl) (values nil rstack-m))
+    ((fx<= steps 0) (values (cat fn-name ": region stack verification exceeded iteration bound") rstack-m))
+    (t
+     (let* ((bid (car wl))
+            (blk (get bm bid))
+            (bname (nth 1 blk))
+            (term (nth 4 blk))
+            (top (nth 1 term)))
+       (bind (e1 orstk)
+         (xav-air-rstk-step-insts (nth 3 blk) (get rstack-m bid) bid b2i)
+         (let ((e2 (or e1 (xav-air-rstk-exit-err top orstk))))
+           (cond
+             ((not (null e2))
+              (values (cat fn-name "/" bname ": " e2) rstack-m))
+             ((equal top "h.catch.enter")
+              (let ((hs (xav-air-collect-blk-opnds-loop (nth 2 term) nil)))
+                (if (or (null hs) (not (pairp (car hs))) (not (has b2i (car (car hs)))))
+                  (values (cat fn-name "/" bname ": h.catch.enter missing handler target") rstack-m)
+                  (let ((hid (get b2i (car (car hs)))))
+                    (bind (e3 rm1 wl1) (xav-air-rstk-push (list hid) orstk bm rstack-m (cdr wl))
+                      (if (not (null e3))
+                        (values (cat fn-name "/" bname ": " e3) rm1)
+                        (bind (e4 rm2 wl2) (xav-air-rstk-push (list (nth 5 blk)) (cons (list 'catch hid bid) orstk) bm rm1 wl1)
+                          (if (not (null e4))
+                            (values (cat fn-name "/" bname ": " e4) rm2)
+                            (xav-air-rstk-wl wl2 rm2 bm b2i fn-name (fx- steps 1))))))))))
+             (t
+              (bind (_ok tgts _vs _et) (xav-air-term-info term)
+                (let ((tids (xav-append-fast (xav-air-tgts-to-ids tgts b2i nil) (xav-air-cont-ids blk))))
+                  (bind (e3 rm1 wl1) (xav-air-rstk-push tids orstk bm rstack-m (cdr wl))
+                    (if (not (null e3))
+                      (values (cat fn-name "/" bname ": " e3) rm1)
+                      (xav-air-rstk-wl wl1 rm1 bm b2i fn-name (fx- steps 1))))))))))))))
+
+;; Check unreachable original blocks in isolation for non-LIFO region ops and open regions on ret/tailcall.
+(def- xav-air-rstk-unreach ((blks0 list) (rstack-m map) (b2i xai-str-int-map) (fn-name str)) -> (? str)
+  (if (null blks0)
+    nil
+    (let* ((blk (car blks0)) (bid (nth 0 blk)))
+      (if (has rstack-m bid)
+        (xav-air-rstk-unreach (cdr blks0) rstack-m b2i fn-name)
+        (bind (e1 orstk) (xav-air-rstk-step-insts (nth 3 blk) nil bid b2i)
+          (let ((e2 (or e1 (xav-air-rstk-exit-err (nth 1 (nth 4 blk)) orstk))))
+            (if (not (null e2))
+              (cat fn-name "/" (nth 1 blk) ": " e2)
+              (xav-air-rstk-unreach (cdr blks0) rstack-m b2i fn-name))))))))
+
+;; ---- Pass 2: Linear O(N) Dominator-Tree Nested-Arena Solver (ported from src/air/xa_air_verify_b.aln) ----
+
+;; Rebuild merged min-skew-heap from `(prio val left)` spine stack `stk`.
+(def- xav-air-pq-unwind ((stk list) acc) -> any
+  (if (null stk) acc (let ((f (car stk))) (xav-air-pq-unwind (cdr stk) (vec (at f 0) (at f 1) acc (at f 2))))))
+
+;; Tail-recursive merge of two min-skew-heaps `h1` and `h2`.
+(def- xav-air-pq-merge (h1 h2 (stk list)) -> any
+  (cond
+    ((null h1) (xav-air-pq-unwind stk h2))
+    ((null h2) (xav-air-pq-unwind stk h1))
+    ((fx<= (at h1 0) (at h2 0)) (xav-air-pq-merge (at h1 3) h2 (cons (vec (at h1 0) (at h1 1) (at h1 2)) stk)))
+    (t (xav-air-pq-merge h1 (at h2 3) (cons (vec (at h2 0) (at h2 1) (at h2 2)) stk)))))
+
+;; Insert `(k, x)` into min-skew-heap `wl`.
+(def- xav-air-pq-push (wl (k i64) x) -> any
+  (xav-air-pq-merge wl (vec k x nil nil) nil))
+
+;; Depth of arena region stack `s` (`nil` or `((depth . id) . outer)`).
+(def- xav-air-ar-top ((s list)) -> i64 (if (null s) 0 (car (car s))))
+
+;; Drop regions of `s` deeper than `d`, clamping top to `d` with the same identity token.
+(def- xav-air-ar-outer ((s list) (d i64)) -> list
+  (cond
+    ((fx<= (xav-air-ar-top s) d) s)
+    ((fx>= (xav-air-ar-top (cdr s)) d) (xav-air-ar-outer (cdr s) d))
+    (t (cons (cons d (cdr (car s))) (cdr s)))))
+
+;; Add fresh arena regions to `s` up to depth `d`.
+(def- xav-air-ar-grow ((s list) (d i64)) -> list
+  (if (fx>= (xav-air-ar-top s) d) s (cons (cons d (list d)) s)))
+
+;; Record innermost active arena region `(car s)` for every `val`-typed destination in `dsts`.
+(def- xav-air-ar-add-dsts ((dsts xai-str-pair-list) (s list) (fm map)) -> map
+  (cond
+    ((or (null s) (null dsts)) fm)
+    ((equal (cdr (car dsts)) "val") (xav-air-ar-add-dsts (cdr dsts) s (put fm (car (car dsts)) (car s))))
+    (t (xav-air-ar-add-dsts (cdr dsts) s fm))))
+
+;; Least exit depth of `insts` starting at arena depth `d`, or `low` (`4294967296` if none).
+(def- xav-air-ar-insts-low ((insts list) (d i64) (low i64)) -> i64
+  (if (null insts) low
+    (let ((op (nth 1 (car insts))))
+      (cond
+        ((equal op "h.arena.enter") (xav-air-ar-insts-low (cdr insts) (fx+ d 1) low))
+        ((and (equal op "h.arena.exit") (fx> d 0))
+         (let ((d1 (fx- d 1))) (xav-air-ar-insts-low (cdr insts) d1 (if (fx< d1 low) d1 low))))
+        (t (xav-air-ar-insts-low (cdr insts) d low))))))
+
+;; Map every reachable split node `v` in `rpo` that executes an `h.arena.exit` to its least exited depth.
+(def- xav-air-ar-lows ((rpo xai-int-list) (bm xai-inst-map) (rstack-m map) (lows map)) -> map
+  (if (null rpo) lows
+    (let* ((v (car rpo)) (d0 (xav-air-rstk-arena-depth (get-or rstack-m v nil) 0))
+           (lv (xav-air-ar-insts-low (nth 3 (get bm v)) d0 4294967296)))
+      (xav-air-ar-lows (cdr rpo) bm rstack-m (if (fx< lv 4294967296) (put lows v lv) lows)))))
+
+;; Least depth recorded in `m` for node `x`, or `4294967296` when absent.
+(def- xav-air-ar-low ((m map) (x i64)) -> i64 (get-or m x 4294967296))
+
+;; Least depth that `z` or any path from `idom[z]` to `z` exits to.
+(def- xav-air-ar-least ((z i64) (lows map) (m map)) -> i64
+  (let ((a (xav-air-ar-low lows z)) (b (xav-air-ar-low m z))) (if (fx< a b) a b)))
+
+;; Path-compressing union-find root of `x` in finished dominator subtrees `up` -> `((root . min-depth) . up)`.
+(def- xav-air-ar-root ((x i64) (path list) (up map)) -> (pair any map)
+  (let ((e (get-or up x nil)))
+    (if (null e) (xav-air-ar-squash path (cons x 4294967296) up) (xav-air-ar-root (car e) (cons (cons x (cdr e)) path) up))))
+
+;; Compress union-find `path` straight to root `e`, propagating minimum exit depths.
+(def- xav-air-ar-squash ((path list) e (up map)) -> (pair any map)
+  (if (null path) (cons e up)
+    (let* ((d (cdr (car path))) (e1 (if (fx< d (cdr e)) (cons (car e) d) e)))
+      (xav-air-ar-squash (cdr path) e1 (put up (car (car path)) e1)))))
+
+;; Scan reachable predecessors of dominator-children `zs` of `p`, recording subtree-crossing `arcs` and depths in `m`.
+(def- xav-air-ar-arcs ((ys xai-int-list) (z i64) (zs xai-int-list) (p i64) (preds-m xai-int-list-map) (rstack-m map) (up map) (m map) (arcs map))
+  (cond
+    ((and (null ys) (null zs)) (values up m arcs))
+    ((null ys) (xav-air-ar-arcs (get-or preds-m (car zs) nil) (car zs) (cdr zs) p preds-m rstack-m up m arcs))
+    ((or (fx= (car ys) p) (not (has rstack-m (car ys))))
+     (xav-air-ar-arcs (cdr ys) z zs p preds-m rstack-m up m arcs))
+    (t (let* ((f (xav-air-ar-root (car ys) nil up)) (r (car (car f))) (d (cdr (car f))))
+         (xav-air-ar-arcs (cdr ys) z zs p preds-m rstack-m (cdr f)
+           (if (fx< d (xav-air-ar-low m z)) (put m z d) m)
+           (put arcs r (cons z (get-or arcs r nil))))))))
+
+;; Dijkstra-order depth propagation along `arcs` (each node lowered at most once, each arc followed at most twice).
+(def- xav-air-ar-spread ((zs xai-int-list) (d i64) wl (arcs map) (lows map) (m map)) -> map
+  (cond
+    ((pairp zs)
+     (let ((z (car zs)))
+       (if (fx>= d (xav-air-ar-low m z))
+         (xav-air-ar-spread (cdr zs) d wl arcs lows m)
+         (xav-air-ar-spread (cdr zs) d (if (fx< d (xav-air-ar-low lows z)) (xav-air-pq-push wl d z) wl)
+           arcs lows (put m z d)))))
+    ((null wl) m)
+    (t (xav-air-ar-spread (get-or arcs (at wl 1) nil) (at wl 0) (xav-air-pq-merge (at wl 2) (at wl 3) nil) arcs lows m))))
+
+;; Link finished dominator children `zs` to parent `p` in union-find `up`.
+(def- xav-air-ar-link ((zs xai-int-list) (p i64) (lows map) (m map) (up map)) -> map
+  (if (null zs) up (xav-air-ar-link (cdr zs) p lows m (put up (car zs) (cons p (xav-air-ar-least (car zs) lows m))))))
+
+;; Bottom-up dominator pass mapping each join `z` to the least depth any path from `idom[z]` to `z` exits to.
+(def- xav-air-ar-kill ((ps xai-int-list) (ch vec) (preds-m xai-int-list-map) (rstack-m map) (lows map) (up map) (m map)) -> map
+  (if (null ps) m
+    (let* ((p (car ps)) (zs (at ch p)))
+      (if (null zs)
+        (xav-air-ar-kill (cdr ps) ch preds-m rstack-m lows up m)
+        (bind (up1 m1 arcs) (xav-air-ar-arcs nil 0 zs p preds-m rstack-m up m (map))
+          (let ((m2 (if (fx= (map-len arcs) 0) m1
+                      (xav-air-ar-spread nil 0
+                        (map-fold (lambda (wl r _zs) (xav-air-pq-push wl (xav-air-ar-least r lows m1) r)) nil arcs)
+                        arcs lows m1))))
+            (xav-air-ar-kill (cdr ps) ch preds-m rstack-m lows (xav-air-ar-link zs p lows m2 up1) m2)))))))
+
+;; Step `insts` updating arena region stack `s` and recording arena val origins in `fm` -> `(values out-s fm)`.
+(def- xav-air-ar-step-defs ((insts list) (s list) (fm map)) -> (values list map)
+  (if (null insts) (values s fm)
+    (let* ((ins (car insts)) (op (nth 1 ins)) (d (xav-air-ar-top s))
+           (s1 (cond ((equal op "h.arena.enter") (xav-air-ar-grow s (fx+ d 1)))
+                     ((and (equal op "h.arena.exit") (fx> d 0)) (xav-air-ar-outer s (fx- d 1)))
+                     (t s))))
+      (xav-air-ar-step-defs (cdr insts) s1 (xav-air-ar-add-dsts (nth 0 ins) s1 fm)))))
+
+;; Record `val`-typed parameter feeds `(pname . tb)` for each variable argument passed to block `tb`.
+(def- xav-air-ar-feeds ((args any) (ps xai-str-pair-list) (tb i64) (feeds map)) -> map
+  (if (or (not (pairp args)) (null ps)) feeds
+    (let ((a (car args)) (p (car ps)))
+      (xav-air-ar-feeds (cdr args) (cdr ps) tb
+        (if (and (xav-air-var-opnd-p a) (equal (cdr p) "val"))
+          (let ((vn (str a))) (put feeds vn (cons (cons (car p) tb) (get-or feeds vn nil))))
+          feeds)))))
+
+;; Record feeds across every target `(tb-name . args)` of a terminator.
+(def- xav-air-ar-tgts-feeds ((tgts list) (bm xai-inst-map) (b2i xai-str-int-map) (feeds map)) -> map
+  (if (null tgts) feeds
+    (let* ((tg (car tgts)) (tb (get-or b2i (car tg) -1)))
+      (xav-air-ar-tgts-feeds (cdr tgts) bm b2i
+        (if (fx>= tb 0) (xav-air-ar-feeds (cdr tg) (nth 2 (get bm tb)) tb feeds) feeds)))))
+
+;; Single RPO walk over reachable split nodes building entry stacks `ent`, val regions `fm`, and param `feeds`.
+(def- xav-air-ar-walk ((rpo xai-int-list) (nb0 i64) (bm xai-inst-map) (b2i xai-str-int-map) (rstack-m map) (idom i64-vec)
+                       (km map) (ent map) (out map) (fm map) (feeds map))
+  (if (null rpo)
+    (values ent fm feeds)
+    (let* ((v (car rpo)) (blk (get bm v))
+           (s0 (if (fx= v 0) nil
+                 (xav-air-ar-grow (xav-air-ar-outer (get-or out (i64-vec-ref idom v) nil) (xav-air-ar-low km v))
+                   (xav-air-rstk-arena-depth (get-or rstack-m v nil) 0))))
+           (fm0 (if (fx>= v nb0) (xav-air-ar-add-dsts (nth 2 blk) s0 fm) fm)))
+      (bind (s1 fm1) (xav-air-ar-step-defs (nth 3 blk) s0 fm0)
+        (bind (_ok tgts _vs _et) (xav-air-term-info (nth 4 blk))
+          (xav-air-ar-walk (cdr rpo) nb0 bm b2i rstack-m idom km (put ent v s0) (put out v s1) fm1
+            (xav-air-ar-tgts-feeds tgts bm b2i feeds)))))))
+
+;; Priority-queue parameter flow (deepest arena first) propagating arena regions through block parameters and loops.
+(def- xav-air-ar-flow ((ps list) (d i64) wl (ent map) (fm map) (feeds map)) -> map
+  (cond
+    ((pairp ps)
+     (let* ((p (car (car ps))) (s (if (has fm p) nil (xav-air-ar-outer (get-or ent (cdr (car ps)) nil) d))))
+       (if (null s)
+         (xav-air-ar-flow (cdr ps) d wl ent fm feeds)
+         (xav-air-ar-flow (cdr ps) d (xav-air-pq-push wl (fx- 0 (xav-air-ar-top s)) p) ent (put fm p (car s)) feeds))))
+    ((null wl) fm)
+    (t (xav-air-ar-flow (get-or feeds (at wl 1) nil) (fx- 0 (at wl 0)) (xav-air-pq-merge (at wl 2) (at wl 3) nil) ent fm feeds))))
+
+;; First variable in `vars` whose arena region in `fm` is no longer live on region stack `s`, or nil.
+(def- xav-air-ar-killed-err ((vars xai-str-list) (s list) (fm map)) -> (? str)
+  (if (null vars) nil
+    (let* ((vn (car vars)) (f (get-or fm vn nil)))
+      (if (null f)
+        (xav-air-ar-killed-err (cdr vars) s fm)
+        (let ((o (xav-air-ar-outer s (car f))))
+          (if (and (fx= (xav-air-ar-top o) (car f)) (eq (cdr (car o)) (cdr f)))
+            (xav-air-ar-killed-err (cdr vars) s fm)
+            (cat "use of arena val '" vn "' after h.arena.exit")))))))
+
+;; Check instruction uses in one block from stack `s`, refreshing intra-block arena defs to match local enters.
+(def- xav-air-ar-check-insts ((insts list) (s list) (fm map)) -> (values (? str) list map)
+  (if (null insts) (values nil s fm)
+    (let* ((ins (car insts)) (op (nth 1 ins))
+           (vs (if (equal op "l.fence") nil (xav-air-opnds-vars-loop (nth 2 ins) nil)))
+           (e (xav-air-ar-killed-err vs s fm)))
+      (if (not (null e)) (values e s fm)
+        (let* ((d (xav-air-ar-top s))
+               (s1 (cond ((equal op "h.arena.enter") (xav-air-ar-grow s (fx+ d 1)))
+                         ((and (equal op "h.arena.exit") (fx> d 0)) (xav-air-ar-outer s (fx- d 1)))
+                         (t s))))
+          (xav-air-ar-check-insts (cdr insts) s1 (xav-air-ar-add-dsts (nth 0 ins) s1 fm)))))))
+
+;; Check all reachable split nodes for uses of killed arena vals.
+(def- xav-air-ar-emit-reach ((blks list) (ent map) (fm map) (fn-name str)) -> (? str)
+  (if (null blks) nil
+    (let* ((blk (car blks)) (bid (nth 0 blk)))
+      (if (not (has ent bid))
+        (xav-air-ar-emit-reach (cdr blks) ent fm fn-name)
+        (bind (e1 s1 fm1) (xav-air-ar-check-insts (nth 3 blk) (get ent bid) fm)
+          (if (not (null e1))
+            (cat fn-name "/" (nth 1 blk) ": " e1)
+            (bind (_ok _tgts tvs _et) (xav-air-term-info (nth 4 blk))
+              (let ((e2 (xav-air-ar-killed-err tvs s1 fm1)))
+                (if (not (null e2))
+                  (cat fn-name "/" (nth 1 blk) ": " e2)
+                  (xav-air-ar-emit-reach (cdr blks) ent fm fn-name))))))))))
+
+;; Check unreachable original blocks in isolation for local arena use-after-exit.
+(def- xav-air-ar-emit-unreach ((blks0 list) (ent map) (fn-name str)) -> (? str)
+  (if (null blks0) nil
+    (let* ((blk (car blks0)) (bid (nth 0 blk)))
+      (if (has ent bid)
+        (xav-air-ar-emit-unreach (cdr blks0) ent fn-name)
+        (bind (e1 s1 fm1) (xav-air-ar-check-insts (nth 3 blk) nil (map))
+          (if (not (null e1))
+            (cat fn-name "/" (nth 1 blk) ": " e1)
+            (bind (_ok _tgts tvs _et) (xav-air-term-info (nth 4 blk))
+              (let ((e2 (xav-air-ar-killed-err tvs s1 fm1)))
+                (if (not (null e2))
+                  (cat fn-name "/" (nth 1 blk) ": " e2)
+                  (xav-air-ar-emit-unreach (cdr blks0) ent fn-name))))))))))
+
+;; True when any block in `blks` contains an instruction whose op starts with `pfx`.
+(def xav-air-blks-has-op-p ((blks list) (pfx str)) -> bool
+  (and (pairp blks) (or (xav-list-any-p (lambda (ins) -> bool (string-eq-at (nth 1 ins) 0 pfx)) (nth 3 (car blks)))
+                        (xav-air-blks-has-op-p (cdr blks) pfx))))
+
+;; Walk blocks verifying `v.select` mask provenance (moved from `xa_irv_air.aln` for LOC budget).
+(def xav-air-check-vselect-blks ((blks list) (def-m (map str any)) (fn-name str)) -> (? str)
+  (if (null blks) nil
+    (let* ((blk (car blks)) (pfx (cat fn-name "/" (nth 1 blk) ": "))
+           (bad (xav-list-any-p (lambda (ins) -> bool
+                                  (and (equal (nth 1 ins) "v.select")
+                                       (not (and (pairp (nth 2 ins)) (xav-air-var-opnd-p (car (nth 2 ins)))
+                                                 (xav-air-canon-mask-wl (list (str (car (nth 2 ins)))) (map) def-m 256)))))
+                  (nth 3 blk))))
+      (if bad (cat pfx "v.select mask must be a canonical all-0s/all-1s lane mask")
+        (xav-air-check-vselect-blks (cdr blks) def-m fn-name)))))
+
+;; True when any original block in `blks0` contains a catch or arena region instruction (`h.arena.*` or `h.catch.*`).
+(def- xav-air-blks-has-region-p ((blks0 list)) -> bool
+  (and (pairp blks0)
+       (or (xav-list-any-p (lambda (ins) -> bool
+                             (let ((op (nth 1 ins))) (or (string-eq-at op 0 "h.arena.") (string-eq-at op 0 "h.catch."))))
+             (nth 3 (car blks0)))
+           (xav-air-blks-has-region-p (cdr blks0)))))
+
+;; Verify ordered catch/arena LIFO region stacks and linear O(N) dominator-based arena lifetimes (reachable + unreachable).
+(def xav-air-check-regions ((blks0 list) (blks list) (rpo xai-int-list) (preds-m xai-int-list-map) (idom i64-vec)
+                            (ch vec) (b2i xai-str-int-map) (fn-name str)) -> (? str)
+  (if (not (xav-air-blks-has-region-p blks0))
+    nil
+    (let ((bm (xav-air-index-blks-m blks (map)))
+          (nb (xav-list-len blks)))
+      (bind (e1 rstack-m) (xav-air-rstk-wl (list 0) (put (map) 0 nil) bm b2i fn-name (fx+ nb 1))
+        (let ((e2 (or e1 (xav-air-rstk-unreach blks0 rstack-m b2i fn-name))))
+          (cond
+            ((not (null e2)) e2)
+            ((not (xav-air-blks-has-op-p blks0 "h.arena.")) nil)
+            (t
+             (let* ((lows (xav-air-ar-lows rpo bm rstack-m (map)))
+                    (km (xav-air-ar-kill (reverse rpo) ch preds-m rstack-m lows (map) (map))))
+               (bind (ent fm0 feeds) (xav-air-ar-walk rpo (xav-list-len blks0) bm b2i rstack-m idom km (map) (map) (map) (map))
+                 (let* ((wl (map-fold (lambda (w v _ps) (let ((f (get-or fm0 v nil)))
+                                                          (if (null f) w (xav-air-pq-push w (fx- 0 (car f)) v))))
+                              nil feeds))
+                        (fm (xav-air-ar-flow nil 0 wl ent fm0 feeds)))
+                   (or (xav-air-ar-emit-reach blks ent fm fn-name)
+                       (xav-air-ar-emit-unreach blks0 ent fn-name))))))))))))
