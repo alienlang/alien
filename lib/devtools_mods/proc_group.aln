@@ -1,0 +1,977 @@
+;;; lib/devtools_mods/proc_group.aln -- Isolated process-group command runner with hard deadline reaping
+;;;
+;;; Spawns child executables in an isolated session and process group without touching
+;;; `set -m` whenever `setsid` is available (zero `SIGTTIN` hangs on both `bash` and
+;;; `dash`, with or without a controlling terminal): Mode 1 (default `run-opts`) runs
+;;; `setsid -- "$@" &` directly so `setsid(2)` runs in-place and detaches `/dev/tty`
+;;; (`ENXIO`); Mode 2 (custom `setsid` override via `run-opts-with-setsid`) launches
+;;; the wrapper subshell under the real system `setsid` so delayed wrappers and their
+;;; children live atomically in session/PGID `$_c` until `exec setsid` moves `$_w` into
+;;; PGID `$_w`; Mode 3 falls back to verified POSIX `set -m` only when no `setsid`
+;;; binary exists on the host, failing closed otherwise. Enforces monotonic
+;;; `/proc/uptime` deadlines directly inside the supervisor shell with zero watchdog
+;;; subprocesses and zero `SIGALRM` traps (immune to inherited `SIGALRM=SIG_IGN` and
+;;; blocked `SIGALRM`), parses multi-line `/proc/<pid>/stat` records safely even when
+;;; executable basenames contain `\n`, uses an O(1) live-leader and live-hint fast path
+;;; with at most a single bounded POSIX `awk` (or shell fallback) non-zombie scan per
+;;; dead PGID when a dead/zombie leader leaves un-reaped PGID zombies, yields before
+;;; any `SIGKILL` retry so targets never receive duplicate post-reap `SIGKILL`, captures
+;;; stdin/stdout/stderr in private 0600 files via direct syscalls (`fd-mkdirat` /
+;;; `fd-unlinkat`), and validates executable trust with a zero-fork syscall fast path
+;;; backed by `sh/safe-exe-p`.
+
+(module proc_group
+  (import result :as res)
+  (import sh :as sh)
+  (export ProcOpts make-procopts procopts-p
+          procopts-timeout-ms procopts-grace-ms procopts-cwd procopts-stdin
+          procopts-env procopts-reap-on-exit
+          ProcResult make-procresult procresult-p
+          procresult-exit-code procresult-timed-out procresult-sigkilled
+          procresult-stdout procresult-stderr procresult-elapsed-ms
+          default-opts
+          with-timeout with-grace with-cwd with-stdin with-env with-reap-on-exit
+          resolve-trusted-exe
+          run-opts-with-setsid run-opts run)
+
+  ;; Ordered list of command arguments.
+  (type ArgvList (list str))
+
+  ;; Environment override entries: `(cons key val)` sets `key=val`, `(cons key nil)` unsets `key`.
+  (type EnvPairs (list (pair str (? str))))
+
+  ;; Options controlling process-group execution, deadlines, working directory, stdin, and environment.
+  (struct ProcOpts
+    (timeout-ms i64)
+    (grace-ms i64)
+    (cwd str)
+    (stdin str)
+    (env EnvPairs)
+    (reap-on-exit bool))
+
+  ;; Structured result from a process-group run, preserving raw stdout/stderr and reaping metadata.
+  ;; `sigkilled` is `t` iff `SIGKILL` was needed to terminate the direct child (wait status 137) or a
+  ;; surviving non-zombie process-group member after the grace window, and `nil` when all processes
+  ;; exited cleanly or via `SIGTERM` (e.g. wait status 143) with no non-zombie survivors remaining.
+  (struct ProcResult
+    (exit-code i64)
+    (timed-out bool)
+    (sigkilled bool)
+    (stdout str)
+    (stderr str)
+    (elapsed-ms i64))
+
+  ;; Verified absolute paths to supervisor helper utilities.
+  ;; `mode`: "1" = direct setsid (zero set -m), "2" = real setsid wrapping custom override (zero set -m),
+  ;; "3" = no setsid available (fallback to verified POSIX set -m).
+  (struct SupTools
+    (env-bin str)
+    (sh-bin str)
+    (sleep-bin str)
+    (awk-bin str)
+    (mode str)
+    (real-ss-bin str)
+    (ss-bin str))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Option builders
+  ;; ---------------------------------------------------------------------------
+
+  ;; Default runner options: 30s deadline, 500ms SIGTERM grace, inherited cwd/env, reap group on exit.
+  (def default-opts () -> ProcOpts
+    (make-procopts 30000 500 "" "" nil t))
+
+  ;; Return a copy of opts with timeout-ms updated (0 disables the deadline).
+  (def with-timeout ((opts ProcOpts) (ms i64)) -> ProcOpts
+    (make-procopts ms (procopts-grace-ms opts) (procopts-cwd opts)
+                   (procopts-stdin opts) (procopts-env opts) (procopts-reap-on-exit opts)))
+
+  ;; Return a copy of opts with SIGTERM-to-SIGKILL grace window updated in milliseconds.
+  (def with-grace ((opts ProcOpts) (ms i64)) -> ProcOpts
+    (make-procopts (procopts-timeout-ms opts) ms (procopts-cwd opts)
+                   (procopts-stdin opts) (procopts-env opts) (procopts-reap-on-exit opts)))
+
+  ;; Return a copy of opts with working directory updated.
+  (def with-cwd ((opts ProcOpts) (dir str)) -> ProcOpts
+    (make-procopts (procopts-timeout-ms opts) (procopts-grace-ms opts) dir
+                   (procopts-stdin opts) (procopts-env opts) (procopts-reap-on-exit opts)))
+
+  ;; Return a copy of opts with child stdin payload updated.
+  (def with-stdin ((opts ProcOpts) (data str)) -> ProcOpts
+    (make-procopts (procopts-timeout-ms opts) (procopts-grace-ms opts) (procopts-cwd opts)
+                   data (procopts-env opts) (procopts-reap-on-exit opts)))
+
+  ;; Return a copy of opts with environment overrides updated.
+  (def with-env ((opts ProcOpts) (env EnvPairs)) -> ProcOpts
+    (make-procopts (procopts-timeout-ms opts) (procopts-grace-ms opts) (procopts-cwd opts)
+                   (procopts-stdin opts) env (procopts-reap-on-exit opts)))
+
+  ;; Return a copy of opts with reap-on-exit updated.
+  (def with-reap-on-exit ((opts ProcOpts) (on bool)) -> ProcOpts
+    (make-procopts (procopts-timeout-ms opts) (procopts-grace-ms opts) (procopts-cwd opts)
+                   (procopts-stdin opts) (procopts-env opts) on))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Zero-fork /proc/self/environ & syscall trust-verification fast path
+  ;; ---------------------------------------------------------------------------
+
+  ;; True when s contains an embedded NUL byte.
+  (def- has-nul-p ((s str)) -> bool
+    (fx>= (bytes-find-byte s 0 0) 0))
+
+  ;; Scan NUL-separated KEY=VALUE buffer for the first entry matching prefix ("KEY=").
+  (def- find-env-val ((buf str) (pos i64) (n i64) (pfx str) (pn i64)) -> (? str)
+    (if (fx>= pos n)
+      nil
+      (let* ((nul (bytes-find-byte buf pos 0))
+             (end (if (fx< nul 0) n nul))
+             (vpos (fx+ pos pn)))
+        (if (and (fx<= vpos end) (string-eq-at buf pos pfx))
+          (sub buf vpos end)
+          (find-env-val buf (fx+ end 1) n pfx pn)))))
+
+  ;; Read /proc/self/environ with zero subprocess forks, returning (vec readable-p buf).
+  (def- read-proc-environ () -> (tuple bool str) !fs-ro
+    (let ((st (sys-lstat "/proc/self/environ")))
+      (if (and (not (null st)) (fx= (fxand (nth 2 st) 256) 256))
+        (vec t (read-file "/proc/self/environ"))
+        (vec nil ""))))
+
+  ;; Strip trailing '/' bytes from path s while preserving "/" itself.
+  (def- strip-trail-slashes ((s str)) -> str
+    (let ((n (len s)))
+      (if (and (fx> n 1) (fx= (at s (fx- n 1)) 47))
+        (strip-trail-slashes (sub s 0 (fx- n 1)))
+        s)))
+
+  ;; Split absolute path p into non-empty path segments.
+  (def- split-path-segs ((p str) (pos i64) (n i64) (acc ArgvList)) -> ArgvList
+    (if (fx>= pos n)
+      (reverse acc)
+      (let ((sl (bytes-find-byte p pos 47)))
+        (cond
+          ((fx< sl 0) (reverse (cons (sub p pos n) acc)))
+          ((fx= sl pos) (split-path-segs p (fx+ sl 1) n acc))
+          (t (split-path-segs p (fx+ sl 1) n (cons (sub p pos sl) acc)))))))
+
+  ;; Join two path pieces without doubling '/'.
+  (def- join-seg ((dir str) (seg str)) -> str
+    (if (equal dir "/") (cat "/" seg) (cat dir "/" seg)))
+
+  ;; Return parent directory of canonical absolute path p.
+  (def- parent-dir ((p str)) -> str
+    (let ((n (len p)))
+      (if (fx<= n 1)
+        "/"
+        (let ((sl (rfind-slash p (fx- n 1))))
+          (if (fx<= sl 0) "/" (sub p 0 sl))))))
+
+  ;; Find the last '/' index at or before i in s, or -1 if absent.
+  (def- rfind-slash ((s str) (i i64)) -> i64
+    (cond
+      ((fx< i 0) -1)
+      ((fx= (at s i) 47) i)
+      (t (rfind-slash s (fx- i 1)))))
+
+  ;; True when path p equals base or lies strictly underneath base (base must be non-root normalized).
+  (def- under-dir-p ((p str) (base str)) -> bool
+    (let ((bn (len base)))
+      (and (fx> bn 1)
+           (or (equal p base)
+               (and (fx> (len p) bn)
+                    (string-eq-at p 0 base)
+                    (fx= (at p bn) 47))))))
+
+  ;; True when path p lies under raw or canonical HOME (requiring ownership verification).
+  (def- under-home-p ((p str) (h-raw str) (h-canon str)) -> bool
+    (or (under-dir-p p h-raw) (under-dir-p p h-canon)))
+
+  ;; Canonicalize an existing path with zero forks (up to 40 symlink hops), returning "" on failure.
+  (def- canon-path-loop ((cur str) (segs ArgvList) (hops i64)) -> str !fs-ro
+    (if (null segs)
+      cur
+      (let ((seg (car segs))
+            (rest (cdr segs)))
+        (cond
+          ((or (equal seg "") (equal seg ".")) (canon-path-loop cur rest hops))
+          ((equal seg "..") (canon-path-loop (parent-dir cur) rest hops))
+          (t
+           (let* ((nxt (join-seg cur seg))
+                  (lst (sys-lstat nxt)))
+             (cond
+               ((null lst) "")
+               ((fx= (fxand (nth 2 lst) 61440) 40960)
+                (if (fx>= hops 40)
+                  ""
+                  (let ((tgt (sys-readlink nxt)))
+                    (if (or (null tgt) (fx= (len tgt) 0) (has-nul-p tgt))
+                      ""
+                      (let* ((base (if (fx= (at tgt 0) 47) tgt (join-seg cur tgt)))
+                             (full (if (null rest) base (cat base "/" (string-join rest "/")))))
+                        (canon-path-loop "/" (split-path-segs full 0 (len full) nil) (fx+ hops 1)))))))
+               (t (canon-path-loop nxt rest hops)))))))))
+
+  ;; Resolve canonical path for p if p is an absolute non-root path, else "".
+  (def- canon-home ((p str)) -> str !fs-ro
+    (if (and (fx> (len p) 1) (fx= (at p 0) 47) (not (has-nul-p p)))
+      (let ((c (canon-path-loop "/" (split-path-segs p 0 (len p) nil) 0)))
+        (if (equal c "/") "" c))
+      ""))
+
+  ;; Check non-writable mode on file or immediate parent dir (no o+w; g+w returns -1 for UPG fallback).
+  ;; Returns 1 = verified safe, 0 = definitely unsafe, -1 = fallback to sh/safe-exe-p.
+  (def- no-uw-code ((p str)) -> i64 !fs-ro
+    (let ((st (sys-stat p)))
+      (if (null st)
+        -1
+        (let ((m (nth 2 st)))
+          (cond
+            ((not (fx= (fxand m 2) 0)) 0)
+            ((not (fx= (fxand m 16) 0)) -1)
+            (t 1))))))
+
+  ;; Check ancestor dir mode: allows sticky+o+w (e.g. /tmp 1777) or neither g+w nor o+w.
+  (def- anc-ok-code ((d str)) -> i64 !fs-ro
+    (let ((st (sys-stat d)))
+      (if (or (null st) (not (fx= (fxand (nth 2 st) 61440) 16384)))
+        -1
+        (let ((m (nth 2 st)))
+          (cond
+            ((fx= (fxand m 514) 514) 1)
+            ((not (fx= (fxand m 2) 0)) 0)
+            ((not (fx= (fxand m 16) 0)) -1)
+            (t 1))))))
+
+  ;; Walk absolute path components and symlink chains (<=40 hops) matching sh/safe-exe-p rules with zero forks.
+  ;; Returns 1 = verified safe, 0 = definitely unsafe, -1 = needs sh/safe-exe-p fallback (HOME or g+w).
+  (def- walk-safe-exe ((cur str) (segs ArgvList) (hops i64) (h-raw str) (h-canon str)) -> i64 !fs-ro
+    (let ((ac (anc-ok-code cur)))
+      (cond
+        ((not (fx= ac 1)) ac)
+        ((null segs) 0)
+        (t
+         (let ((seg (car segs))
+               (rest (cdr segs)))
+           (cond
+             ((or (equal seg "") (equal seg "."))
+              (walk-safe-exe cur rest hops h-raw h-canon))
+             ((equal seg "..")
+              (walk-safe-exe (parent-dir cur) rest hops h-raw h-canon))
+             (t
+              (let* ((nxt (join-seg cur seg))
+                     (lst (sys-lstat nxt)))
+                (if (null lst)
+                  -1
+                  (let ((fmt (fxand (nth 2 lst) 61440)))
+                    (cond
+                      ((fx= fmt 40960)
+                       (let ((pc (no-uw-code cur)))
+                         (cond
+                           ((not (fx= pc 1)) pc)
+                           ((under-home-p cur h-raw h-canon) -1)
+                           ((fx>= hops 40) 0)
+                           (t
+                            (let ((tgt (sys-readlink nxt)))
+                              (if (or (null tgt) (fx= (len tgt) 0) (has-nul-p tgt))
+                                0
+                                (let* ((base (if (fx= (at tgt 0) 47) tgt (join-seg cur tgt)))
+                                       (full (if (null rest) base (cat base "/" (string-join rest "/")))))
+                                  (walk-safe-exe "/" (split-path-segs full 0 (len full) nil)
+                                                 (fx+ hops 1) h-raw h-canon))))))))
+                      ((not (null rest))
+                       (if (fx= fmt 16384)
+                         (walk-safe-exe nxt rest hops h-raw h-canon)
+                         0))
+                      ((not (fx= fmt 32768)) 0)
+                      ((under-home-p nxt h-raw h-canon) -1)
+                      (t
+                       (let ((pc (no-uw-code cur)))
+                         (if (not (fx= pc 1))
+                           pc
+                           (no-uw-code nxt)))))))))))))))
+
+  ;; Zero-fork fast path for executable trust verification: 1 = safe, 0 = unsafe, -1 = delegate to sh/safe-exe-p.
+  (def- fast-safe-exe-code ((path str)) -> i64 !fs-ro
+    (let ((st (sys-stat path)))
+      (cond
+        ((or (null st) (not (fx= (fxand (nth 2 st) 61440) 32768)) (not (sys-eaccess-x path))) 0)
+        ((not (fx= (fxand (nth 2 st) 2) 0)) 0)
+        (t
+         (let ((env-r (read-proc-environ)))
+           (if (not (at env-r 0))
+             -1
+             (let* ((buf (at env-r 1))
+                    (h0 (find-env-val buf 0 (len buf) "HOME=" 5))
+                    (h-raw (if (and (stringp h0) (fx> (len h0) 1) (fx= (at h0 0) 47))
+                             (let ((s (strip-trail-slashes h0))) (if (equal s "/") "" s))
+                             ""))
+                    (h-canon (if (fx> (len h-raw) 0) (canon-home h-raw) "")))
+               (if (under-home-p path h-raw h-canon)
+                 -1
+                 (walk-safe-exe "/" (split-path-segs path 0 (len path) nil) 0 h-raw h-canon)))))))))
+
+  ;; Verify absolute executable path via zero-fork fast path, delegating edge cases (HOME/g+w) to sh/safe-exe-p.
+  (def- safe-exe-verified-p ((path str)) -> bool (!fs-ro !exec)
+    (let ((c (fast-safe-exe-code path)))
+      (cond
+        ((fx= c 1) t)
+        ((fx= c 0) nil)
+        (t (sh/safe-exe-p path)))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Validation & executable trust checks
+  ;; ---------------------------------------------------------------------------
+
+  ;; Validate that every argument string in xs contains no embedded NUL bytes.
+  (def- check-argv-clean ((xs ArgvList)) -> (res/Result bool str)
+    (cond
+      ((null xs) (res/Ok t))
+      ((has-nul-p (car xs)) (res/Err "proc_group: argument contains embedded NUL byte"))
+      (t (check-argv-clean (cdr xs)))))
+
+  ;; Validate that every environment override entry has a non-empty key free of '=' and NUL bytes.
+  (def- check-env-clean ((pairs EnvPairs)) -> (res/Result bool str)
+    (if (null pairs)
+      (res/Ok t)
+      (let* ((ent (car pairs))
+             (k (car ent))
+             (v (cdr ent)))
+        (cond
+          ((or (fx= (len k) 0) (has-nul-p k) (fx>= (bytes-find-byte k 0 61) 0))
+           (res/Err (cat "proc_group: invalid environment variable name: " k)))
+          ((and (stringp v) (has-nul-p v))
+           (res/Err (cat "proc_group: environment value contains NUL byte for: " k)))
+          (t (check-env-clean (cdr pairs)))))))
+
+  ;; Probe /usr/bin, /bin, and /usr/local/bin for bare executable name with zero subprocess forks.
+  (def- probe-sys-exe ((dirs ArgvList) (name str)) -> (? str) (!fs-ro !exec)
+    (if (null dirs)
+      nil
+      (let ((cand (cat (car dirs) "/" name)))
+        (if (safe-exe-verified-p cand)
+          cand
+          (probe-sys-exe (cdr dirs) name)))))
+
+  ;; Resolve exe to a trusted absolute path verified by zero-fork syscall checks + sh/safe-exe-p fallback.
+  (def resolve-trusted-exe ((exe str)) -> (res/Result str str) (!fs-ro !exec)
+    (cond
+      ((or (fx= (len exe) 0) (has-nul-p exe))
+       (res/Err "proc_group: executable path must be non-empty and NUL-free"))
+      ((fx>= (bytes-find-byte exe 0 47) 0)
+       (cond
+         ((not (fx= (at exe 0) 47))
+          (res/Err (cat "proc_group: executable path with '/' must be absolute: " exe)))
+         ((safe-exe-verified-p exe) (res/Ok exe))
+         (t (res/Err (cat "proc_group: refusing untrusted executable: " exe)))))
+      ((or (equal exe ".") (equal exe "..") (fx>= (bytes-find-byte exe 0 10) 0))
+       (res/Err (cat "proc_group: trusted executable not found: " exe)))
+      (t
+       (let ((sys-hit (probe-sys-exe (list "/usr/bin" "/bin" "/usr/local/bin") exe)))
+         (if (stringp sys-hit)
+           (res/Ok sys-hit)
+           (let ((found (sh/sys-which exe)))
+             (if (and (stringp found) (safe-exe-verified-p found))
+               (res/Ok found)
+               (res/Err (cat "proc_group: trusted executable not found: " exe)))))))))
+
+  ;; True when two absolute executable paths resolve to the same canonical file.
+  (def- same-exe-p ((a str) (b str)) -> bool !fs-ro
+    (if (equal a b)
+      t
+      (let ((ca (canon-home a))
+            (cb (canon-home b)))
+        (and (fx> (len ca) 0) (equal ca cb)))))
+
+  ;; Resolve required trusted supervisor helpers (env, /bin/sh, sleep, optional awk and setsid); fail closed if missing.
+  (def- resolve-sup-tools ((setsid-override str)) -> (res/Result SupTools str) (!fs-ro !exec)
+    (match (resolve-trusted-exe "/usr/bin/env")
+      ((res/Err e) (res/Err e))
+      ((res/Ok env-bin)
+        (match (resolve-trusted-exe "/bin/sh")
+          ((res/Err e) (res/Err e))
+          ((res/Ok sh-bin)
+            (match (resolve-trusted-exe "sleep")
+              ((res/Err e) (res/Err e))
+              ((res/Ok sleep-bin)
+                (let ((awk-bin (match (resolve-trusted-exe "awk") ((res/Ok p) p) ((res/Err _) "")))
+                      (real-ss (match (resolve-trusted-exe "setsid") ((res/Ok p) p) ((res/Err _) ""))))
+                  (cond
+                    ((fx> (len setsid-override) 0)
+                     (match (resolve-trusted-exe setsid-override)
+                       ((res/Err e) (res/Err e))
+                       ((res/Ok ov-ss)
+                        (if (and (fx> (len real-ss) 0) (not (same-exe-p ov-ss real-ss)))
+                          (res/Ok (make-suptools env-bin sh-bin sleep-bin awk-bin "2" real-ss ov-ss))
+                          (res/Ok (make-suptools env-bin sh-bin sleep-bin awk-bin "1" ov-ss ov-ss))))))
+                    ((fx> (len real-ss) 0)
+                     (res/Ok (make-suptools env-bin sh-bin sleep-bin awk-bin "1" real-ss real-ss)))
+                    (t
+                     (res/Ok (make-suptools env-bin sh-bin sleep-bin awk-bin "3" "" ""))))))))))))
+
+  ;; Validate ProcOpts fields (timeout, grace, cwd existence, env entries) before spawning.
+  (def- validate-opts ((opts ProcOpts)) -> (res/Result bool str) (!fs-ro !try)
+    (let ((tms (procopts-timeout-ms opts))
+          (gms (procopts-grace-ms opts))
+          (cwd (procopts-cwd opts)))
+      (cond
+        ((or (fx< tms 0) (fx> tms 86400000))
+         (res/Err "proc_group: timeout-ms must be in 0..86400000"))
+        ((or (fx< gms 0) (fx> gms 60000))
+         (res/Err "proc_group: grace-ms must be in 0..60000"))
+        ((has-nul-p cwd)
+         (res/Err "proc_group: cwd contains embedded NUL byte"))
+        ((and (fx> (len cwd) 0)
+              (let ((st (sys-stat cwd)))
+                (or (null st) (not (nth 3 st)))))
+         (res/Err (cat "proc_group: cwd does not exist or is not a directory: " cwd)))
+        (t (check-env-clean (procopts-env opts))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Environment wrapping & status parsing helpers
+  ;; ---------------------------------------------------------------------------
+
+  ;; Parse a non-negative integer prefix from a status file string, returning -1 if malformed.
+  (def- parse-rc-loop ((s str) (i i64) (n i64) (acc i64) (seen bool)) -> i64
+    (if (fx>= i n)
+      (if seen acc -1)
+      (let ((c (at s i)))
+        (cond
+          ((and (fx>= c 48) (fx<= c 57) (fx<= acc 1000000))
+           (parse-rc-loop s (fx+ i 1) n (fx+ (fx* acc 10) (fx- c 48)) t))
+          ((or (fx= c 10) (fx= c 13) (fx= c 32) (fx= c 9))
+           (if seen acc (parse-rc-loop s (fx+ i 1) n acc nil)))
+          (t -1)))))
+
+  ;; Build `/usr/bin/env` override argv tokens: all `-u KEY` options first, then `--`, then `KEY=VAL` assignments.
+  ;; Applies last-write-wins semantics per key by recording the final value in a map before emitting tokens.
+  (def- fold-env-map ((pairs EnvPairs) (m (map str (? str))) (keys-rev ArgvList)) -> (pair (map str (? str)) ArgvList)
+    (if (null pairs)
+      (cons m (reverse keys-rev))
+      (let* ((ent (car pairs))
+             (k (car ent))
+             (v (cdr ent))
+             (seen (has m k)))
+        (fold-env-map (cdr pairs) (put m k v) (if seen keys-rev (cons k keys-rev))))))
+
+  ;; Partition final env map keys into `-u KEY` tokens and `KEY=VAL` tokens in deterministic order.
+  (def- emit-env-tokens ((keys ArgvList) (m (map str (? str))) (u-rev ArgvList) (s-rev ArgvList)) -> ArgvList
+    (if (null keys)
+      (append (reverse u-rev) (cons "--" (reverse s-rev)))
+      (let* ((k (car keys))
+             (v (get m k)))
+        (if (stringp v)
+          (emit-env-tokens (cdr keys) m u-rev (cons (cat k "=" v) s-rev))
+          (emit-env-tokens (cdr keys) m (cons k (cons "-u" u-rev)) s-rev)))))
+
+  ;; Build `/usr/bin/env` arguments for env overrides (`-u KEY ... -- KEY=VAL ...`).
+  (def- build-env-args ((pairs EnvPairs)) -> ArgvList
+    (let ((folded (fold-env-map pairs (make-map) nil)))
+      (emit-env-tokens (cdr folded) (car folded) nil nil)))
+
+  ;; Wrap `(exe-abs . args)` with `/usr/bin/env` when env overrides are present; trampoline via trusted `nice -n 0 --`
+  ;; (or `/bin/sh -c 'exec "$@"' _`) whenever `exe-abs` contains '=' so GNU `env` never treats it as an assignment.
+  (def- build-target-argv ((tools SupTools) (env EnvPairs) (exe-abs str) (args ArgvList)) -> ArgvList (!fs-ro !exec)
+    (if (null env)
+      (cons exe-abs args)
+      (let ((env-prefix (cons (suptools-env-bin tools) (build-env-args env))))
+        (if (fx< (bytes-find-byte exe-abs 0 61) 0)
+          (append env-prefix (cons exe-abs args))
+          (match (resolve-trusted-exe "nice")
+            ((res/Ok nice-bin)
+             (append env-prefix (append (list nice-bin "-n" "0" "--") (cons exe-abs args))))
+            ((res/Err _)
+             (append env-prefix (append (list (suptools-sh-bin tools) "-c" "exec \"$@\"" "_")
+                                        (cons exe-abs args)))))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Watchdog-free, SIGALRM-free monotonic supervisor shell
+  ;; ---------------------------------------------------------------------------
+
+  ;; POSIX supervisor shell helpers: zero-fork /proc/uptime monotonic clock, multi-line-safe
+  ;; /proc/<pid>/stat reader (handling executable basenames with '\n'), PPID-verified probes,
+  ;; and O(1) live-leader/live-hint grp_live_p with at most one bounded awk (or shell) scan per dead PGID.
+  (def- supervisor-liveness-sh () -> str
+    (cat
+      "now_ms() { "
+      "  if [ -r /proc/uptime ] && read -r _u _ < /proc/uptime 2>/dev/null; then "
+      "    _f=\"${_u#*.}\"; _f=\"${_f#0}\"; "
+      "    _now_ms=$(( ${_u%.*} * 1000 + ${_f:-0} * 10 )); "
+      "  else "
+      "    _now_ms=$((_now_ms + 10)); "
+      "  fi; "
+      "}; "
+      "read_stat_file() { "
+      "  [ -r \"$1\" ] || return 1; "
+      "  _sf_buf=\"\"; "
+      "  while IFS= read -r _sf_l || [ -n \"$_sf_l\" ]; do "
+      "    _sf_buf=\"${_sf_buf}${_sf_l}\"; "
+      "  done < \"$1\" 2>/dev/null || return 1; "
+      "  case \"$_sf_buf\" in *')'*) ;; *) return 1 ;; esac; "
+      "  _sf_tail=\"${_sf_buf##*')'}\"; "
+      "}; "
+      "pid_live_p() { "
+      "  if [ -r /proc/self/stat ]; then "
+      "    read_stat_file \"/proc/$1/stat\" || return 1; "
+      "    set -- $_sf_tail; "
+      "    [ \"$2\" = \"$$\" ] && [ \"$1\" != \"Z\" ] && [ \"$1\" != \"X\" ]; "
+      "  else "
+      "    kill -0 \"$1\" 2>/dev/null; "
+      "  fi; "
+      "}; "
+      "pid_pgid_of() { "
+      "  _p_id=\"$1\"; _p_pp=\"$2\"; _pg_out=\"\"; "
+      "  if read_stat_file \"/proc/$_p_id/stat\"; then "
+      "    set -- $_sf_tail; "
+      "    if [ \"$2\" = \"$_p_pp\" ]; then _pg_out=\"$3\"; fi; "
+      "  fi; "
+      "}; "
+      "grp_live_p() { "
+      "  _pg=\"$1\"; _gslot=\"$2\"; "
+      "  if [ \"$_gslot\" = c ] && [ \"$_c_dead\" = 1 ]; then return 1; fi; "
+      "  if [ \"$_gslot\" = w ] && [ \"$_w_dead\" = 1 ]; then return 1; fi; "
+      "  if ! kill -0 -\"$_pg\" 2>/dev/null; then "
+      "    if [ \"$_gslot\" = c ]; then _c_dead=1; _c_hint=\"\"; "
+      "    elif [ \"$_gslot\" = w ]; then _w_dead=1; _w_hint=\"\"; fi; "
+      "    return 1; "
+      "  fi; "
+      "  if [ ! -r /proc/self/stat ]; then return 0; fi; "
+      "  if read_stat_file \"/proc/$_pg/stat\"; then "
+      "    set -- $_sf_tail; "
+      "    if [ \"$3\" = \"$_pg\" ] && [ \"$1\" != \"Z\" ] && [ \"$1\" != \"X\" ]; then return 0; fi; "
+      "  fi; "
+      "  _ghint=\"\"; "
+      "  if [ \"$_gslot\" = c ]; then _ghint=\"$_c_hint\"; elif [ \"$_gslot\" = w ]; then _ghint=\"$_w_hint\"; fi; "
+      "  if [ -n \"$_ghint\" ] && read_stat_file \"/proc/$_ghint/stat\"; then "
+      "    set -- $_sf_tail; "
+      "    if [ \"$3\" = \"$_pg\" ] && [ \"$1\" != \"Z\" ] && [ \"$1\" != \"X\" ]; then return 0; fi; "
+      "  fi; "
+      "  if [ -n \"$awk_bin\" ]; then "
+      "    _gpid=\"\"; _gr=2; set +f; "
+      "    _gpid=$(LC_ALL=C \"$awk_bin\" -v pg=\"$_pg\" 'BEGIN { "
+      "      for (i = 1; i < ARGC; i++) { "
+      "        f = ARGV[i]; buf = \"\"; "
+      "        while ((getline l < f) > 0) buf = buf l; "
+      "        close(f); "
+      "        if (!index(buf, pg)) continue; "
+      "        if (!sub(/^.*\\)/, \"\", buf)) continue; "
+      "        n = split(buf, a); "
+      "        if (n >= 3 && a[3] == pg && a[1] != \"Z\" && a[1] != \"X\") { "
+      "          split(f, p, \"/\"); print p[3]; exit 0 "
+      "        } "
+      "      } exit 1 "
+      "    }' /proc/[0-9]*/stat 2>/dev/null); _gr=$?; set -f; "
+      "    if [ \"$_gr\" = 0 ]; then "
+      "      if [ \"$_gslot\" = c ]; then _c_hint=\"$_gpid\"; elif [ \"$_gslot\" = w ]; then _w_hint=\"$_gpid\"; fi; "
+      "      return 0; "
+      "    elif [ \"$_gr\" = 1 ]; then "
+      "      if [ \"$_gslot\" = c ]; then _c_dead=1; _c_hint=\"\"; "
+      "      elif [ \"$_gslot\" = w ]; then _w_dead=1; _w_hint=\"\"; fi; "
+      "      return 1; "
+      "    fi; "
+      "  fi; "
+      "  _gr=1; set +f; "
+      "  for _gf in /proc/[0-9]*/stat; do "
+      "    read_stat_file \"$_gf\" || continue; "
+      "    set -- $_sf_tail; "
+      "    if [ \"$3\" = \"$_pg\" ] && [ \"$1\" != \"Z\" ] && [ \"$1\" != \"X\" ]; then "
+      "      _gpid=\"${_gf#/proc/}\"; _gpid=\"${_gpid%/stat}\"; "
+      "      if [ \"$_gslot\" = c ]; then _c_hint=\"$_gpid\"; elif [ \"$_gslot\" = w ]; then _w_hint=\"$_gpid\"; fi; "
+      "      _gr=0; break; "
+      "    fi; "
+      "  done; "
+      "  set -f; "
+      "  if [ \"$_gr\" = 1 ]; then "
+      "    if [ \"$_gslot\" = c ]; then _c_dead=1; _c_hint=\"\"; "
+      "    elif [ \"$_gslot\" = w ]; then _w_dead=1; _w_hint=\"\"; fi; "
+      "  fi; "
+      "  return \"$_gr\"; "
+      "}; "))
+
+  ;; POSIX supervisor helpers for reading the custom setsid child PID, checking whether setsid(2)
+  ;; has moved $_w into PGID $_w, yield-before-retry SIGKILL cleanup, and post-exit reaping.
+  (def- supervisor-reap-helpers-sh () -> str
+    (cat
+      "read_wpid() { "
+      "  if [ -z \"$_w\" ] && [ -r \"$wpidfile\" ]; then "
+      "    read -r _wt < \"$wpidfile\" 2>/dev/null || _wt=\"\"; "
+      "    case \"$_wt\" in \"\"|*[!0-9]*) ;; *) _w=\"$_wt\" ;; esac; "
+      "  fi; "
+      "}; "
+      "w_in_own_grp_p() { "
+      "  [ -n \"$_w\" ] || return 1; "
+      "  if [ -r /proc/self/stat ]; then "
+      "    pid_pgid_of \"$_w\" \"$_c\"; "
+      "    [ \"$_pg_out\" = \"$_w\" ] && return 0; "
+      "    grp_live_p \"$_w\" \"\" && return 0; "
+      "    return 1; "
+      "  else "
+      "    kill -0 -\"$_w\" 2>/dev/null; "
+      "  fi; "
+      "}; "
+      "kill_pg_until_dead() { "
+      "  _kpg=\"$1\"; _kslot=\"$2\"; _ki=0; "
+      "  while [ \"$_ki\" -lt 30 ]; do "
+      "    \"$sleep_bin\" 0.01; "
+      "    if grp_live_p \"$_kpg\" \"$_kslot\"; then kill -KILL -\"$_kpg\" 2>/dev/null || :; else break; fi; "
+      "    _ki=$((_ki + 1)); "
+      "  done; "
+      "}; "
+      "reap_c_dead() { "
+      "  if [ \"$_waited\" = 0 ] && ! pid_live_p \"$_c\"; then "
+      "    wait \"$_c\" 2>/dev/null; rc=$?; _waited=1; "
+      "  fi; "
+      "}; "
+      "reap_pg() { "
+      "  _rpg=\"$1\"; _rslot=\"$2\"; "
+      "  if ! grp_live_p \"$_rpg\" \"$_rslot\"; then return 0; fi; "
+      "  kill -TERM -\"$_rpg\" 2>/dev/null || :; "
+      "  if [ \"$gms\" -gt 0 ]; then "
+      "    now_ms; _gdl=$((_now_ms + gms)); "
+      "    while grp_live_p \"$_rpg\" \"$_rslot\"; do "
+      "      now_ms; if [ \"$_now_ms\" -ge \"$_gdl\" ]; then break; fi; "
+      "      \"$sleep_bin\" 0.01; "
+      "    done; "
+      "  fi; "
+      "  if grp_live_p \"$_rpg\" \"$_rslot\"; then "
+      "    printf '1\\n' > \"$kflag\"; "
+      "    kill -KILL -\"$_rpg\" 2>/dev/null || :; "
+      "    kill_pg_until_dead \"$_rpg\" \"$_rslot\"; "
+      "  fi; "
+      "}; "))
+
+  ;; Supervisor timeout teardown for Mode 1 (direct setsid) and Mode 3 (set -m fallback).
+  (def- supervisor-teardown-direct-sh () -> str
+    (cat
+      "_tgrp=0; "
+      "if [ \"$mode\" = 3 ]; then "
+      "  kill -TERM -\"$_c\" 2>/dev/null || :; _tgrp=1; "
+      "else "
+      "  pid_pgid_of \"$_c\" \"$$\"; "
+      "  if [ \"$_pg_out\" = \"$_c\" ]; then kill -TERM -\"$_c\" 2>/dev/null || :; _tgrp=1; "
+      "  elif pid_live_p \"$_c\"; then kill -TERM \"$_c\" 2>/dev/null || :; "
+      "  else reap_c_dead; if kill -0 -\"$_c\" 2>/dev/null; then kill -TERM -\"$_c\" 2>/dev/null || :; _tgrp=1; fi; fi; "
+      "fi; "
+      "if [ \"$gms\" -gt 0 ]; then "
+      "  now_ms; _gdl=$((_now_ms + gms)); "
+      "  while :; do "
+      "    if [ \"$_tgrp\" = 0 ]; then "
+      "      pid_pgid_of \"$_c\" \"$$\"; "
+      "      if [ \"$_pg_out\" = \"$_c\" ]; then kill -TERM -\"$_c\" 2>/dev/null || :; _tgrp=1; fi; "
+      "    fi; "
+      "    if ! pid_live_p \"$_c\"; then "
+      "      reap_c_dead; "
+      "      if ! grp_live_p \"$_c\" c; then break; fi; "
+      "    fi; "
+      "    now_ms; if [ \"$_now_ms\" -ge \"$_gdl\" ]; then break; fi; "
+      "    \"$sleep_bin\" 0.01; "
+      "  done; "
+      "fi; "
+      "reap_c_dead; "
+      "if [ \"$_waited\" = 0 ]; then "
+      "  printf '1\\n' > \"$kflag\"; "
+      "  if [ \"$_tgrp\" = 0 ]; then pid_pgid_of \"$_c\" \"$$\"; if [ \"$_pg_out\" = \"$_c\" ]; then _tgrp=1; fi; fi; "
+      "  if [ \"$_tgrp\" = 1 ]; then kill -KILL -\"$_c\" 2>/dev/null || :; "
+      "  else kill -KILL \"$_c\" 2>/dev/null || :; fi; "
+      "  wait \"$_c\" 2>/dev/null; rc=$?; _waited=1; "
+      "  if kill -0 -\"$_c\" 2>/dev/null; then kill_pg_until_dead \"$_c\" c; fi; "
+      "elif [ \"$_c_dead\" = 0 ] && grp_live_p \"$_c\" c; then "
+      "  printf '1\\n' > \"$kflag\"; kill -KILL -\"$_c\" 2>/dev/null || :; kill_pg_until_dead \"$_c\" c; "
+      "fi; "))
+
+  ;; Supervisor timeout teardown for Mode 2 (real setsid wrapping custom setsid override).
+  (def- supervisor-teardown-wrap-sh () -> str
+    (cat
+      "read_wpid; _in_w=0; _tgrp=0; "
+      "if w_in_own_grp_p; then _in_w=1; kill -TERM -\"$_w\" 2>/dev/null || :; "
+      "else "
+      "  pid_pgid_of \"$_c\" \"$$\"; "
+      "  if [ \"$_pg_out\" = \"$_c\" ]; then kill -TERM -\"$_c\" 2>/dev/null || :; _tgrp=1; "
+      "  elif pid_live_p \"$_c\"; then kill -TERM \"$_c\" 2>/dev/null || :; "
+      "  else reap_c_dead; if kill -0 -\"$_c\" 2>/dev/null; then kill -TERM -\"$_c\" 2>/dev/null || :; _tgrp=1; fi; fi; "
+      "fi; "
+      "if [ \"$gms\" -gt 0 ]; then "
+      "  now_ms; _gdl=$((_now_ms + gms)); "
+      "  while :; do "
+      "    if [ \"$_in_w\" = 1 ]; then "
+      "      if ! pid_live_p \"$_c\"; then reap_c_dead; if ! grp_live_p \"$_w\" w; then break; fi; fi; "
+      "    else "
+      "      read_wpid; "
+      "      if w_in_own_grp_p; then _in_w=1; kill -TERM -\"$_w\" 2>/dev/null || :; "
+      "      else "
+      "        if [ \"$_tgrp\" = 0 ]; then "
+      "          pid_pgid_of \"$_c\" \"$$\"; "
+      "          if [ \"$_pg_out\" = \"$_c\" ]; then kill -TERM -\"$_c\" 2>/dev/null || :; _tgrp=1; fi; "
+      "        fi; "
+      "        if ! pid_live_p \"$_c\"; then reap_c_dead; if ! grp_live_p \"$_c\" c; then break; fi; fi; "
+      "      fi; "
+      "    fi; "
+      "    now_ms; if [ \"$_now_ms\" -ge \"$_gdl\" ]; then break; fi; \"$sleep_bin\" 0.01; "
+      "  done; "
+      "fi; "
+      "if [ \"$_in_w\" = 0 ]; then read_wpid; if w_in_own_grp_p; then _in_w=1; fi; fi; "
+      "if [ \"$_in_w\" = 1 ]; then "
+      "  reap_c_dead; "
+      "  if [ \"$_waited\" = 0 ] || { [ \"$_w_dead\" = 0 ] && grp_live_p \"$_w\" w; }; then "
+      "    printf '1\\n' > \"$kflag\"; kill -KILL -\"$_w\" 2>/dev/null || :; "
+      "    if [ \"$_waited\" = 0 ]; then wait \"$_c\" 2>/dev/null; rc=$?; _waited=1; fi; "
+      "    if kill -0 -\"$_w\" 2>/dev/null; then kill_pg_until_dead \"$_w\" w; fi; "
+      "  fi; "
+      "else "
+      "  reap_c_dead; "
+      "  if [ \"$_waited\" = 0 ]; then "
+      "    printf '1\\n' > \"$kflag\"; "
+      "    if [ \"$_tgrp\" = 0 ]; then pid_pgid_of \"$_c\" \"$$\"; if [ \"$_pg_out\" = \"$_c\" ]; then _tgrp=1; fi; fi; "
+      "    if [ \"$_tgrp\" = 1 ]; then kill -KILL -\"$_c\" 2>/dev/null || :; "
+      "    else kill -KILL \"$_c\" 2>/dev/null || :; fi; "
+      "    wait \"$_c\" 2>/dev/null; rc=$?; _waited=1; "
+      "    if kill -0 -\"$_c\" 2>/dev/null; then kill_pg_until_dead \"$_c\" c; fi; "
+      "  elif [ \"$_c_dead\" = 0 ] && grp_live_p \"$_c\" c; then "
+      "    printf '1\\n' > \"$kflag\"; kill -KILL -\"$_c\" 2>/dev/null || :; kill_pg_until_dead \"$_c\" c; "
+      "  fi; "
+      "  read_wpid; "
+      "  if [ -n \"$_w\" ] && [ \"$_w_dead\" = 0 ] && kill -0 -\"$_w\" 2>/dev/null && grp_live_p \"$_w\" w; then "
+      "    printf '1\\n' > \"$kflag\"; kill -KILL -\"$_w\" 2>/dev/null || :; kill_pg_until_dead \"$_w\" w; "
+      "  fi; "
+      "fi; "))
+
+  ;; Supervisor timeout teardown dispatch across launch modes 1, 2, and 3.
+  (def- supervisor-teardown-sh () -> str
+    (cat
+      "if [ \"$timed_out\" = 1 ]; then "
+      "  printf '1\\n' > \"$tflag\"; "
+      "  if [ \"$mode\" = 2 ]; then "
+      (supervisor-teardown-wrap-sh)
+      "  else "
+      (supervisor-teardown-direct-sh)
+      "  fi; "
+      "fi; "))
+
+  ;; POSIX supervisor shell body: hardens shell builtins, NEVER touches `set -m` when `setsid` is
+  ;; available (Mode 1 direct setsid; Mode 2 real setsid wrapping custom setsid override), probes
+  ;; `set -m` only in Mode 3 fallback when no setsid exists, enforces monotonic `/proc/uptime`
+  ;; deadlines, reaps cleanly with at most one bounded non-zombie scan per dead PGID, and records rc.
+  (def- supervisor-sh () -> str
+    (cat
+      "unset -f '[' test cd kill printf sleep wait shift set trap exec read true exit 2>/dev/null || :; CDPATH=; "
+      "IFS=' \t\n'; set -f; "
+      "tms=\"$1\"; gms=\"$2\"; cwd=\"$3\"; reap=\"$4\"; "
+      "tflag=\"$5\"; kflag=\"$6\"; rcfile=\"$7\"; infile=\"$8\"; outfile=\"$9\"; shift 9; "
+      "errfile=\"$1\"; mode=\"$2\"; real_ss=\"$3\"; ss_bin=\"$4\"; sleep_bin=\"$5\"; awk_bin=\"$6\"; "
+      "sh_bin=\"$7\"; wpidfile=\"$8\"; shift 8; "
+      "if [ -n \"$cwd\" ]; then cd -- \"$cwd\" || exit 126; fi; "
+      (supervisor-liveness-sh)
+      (supervisor-reap-helpers-sh)
+      "_now_ms=0; _w=\"\"; _waited=0; rc=0; _c_dead=0; _c_hint=\"\"; _w_dead=0; _w_hint=\"\"; "
+      "if [ \"$mode\" = 1 ]; then "
+      "  \"$ss_bin\" -- \"$@\" <\"$infile\" >\"$outfile\" 2>\"$errfile\" & _c=$!; "
+      "elif [ \"$mode\" = 2 ]; then "
+      "  \"$real_ss\" -- \"$sh_bin\" -c "
+      "    'unset -f printf wait exit trap shift 2>/dev/null || :; "
+      "     _ss=\"$1\"; _wf=\"$2\"; _inf=\"$3\"; _out=\"$4\"; _err=\"$5\"; shift 5; "
+      "     \"$_ss\" -- \"$@\" <\"$_inf\" >\"$_out\" 2>\"$_err\" & _w=$!; "
+      "     trap \"\" TERM; printf \"%s\\n\" \"$_w\" >\"$_wf\"; wait \"$_w\"; exit \"$?\"' "
+      "    _ \"$ss_bin\" \"$wpidfile\" \"$infile\" \"$outfile\" \"$errfile\" \"$@\" "
+      "    </dev/null >/dev/null 2>/dev/null & _c=$!; "
+      "else "
+      "  set -m 2>/dev/null || exit 97; "
+      "  case \"$-\" in *m*) : ;; *) exit 97 ;; esac; "
+      "  \"$@\" <\"$infile\" >\"$outfile\" 2>\"$errfile\" & _c=$!; "
+      "  set +m 2>/dev/null || :; "
+      "fi; "
+      "timed_out=0; "
+      "if [ \"$tms\" -gt 0 ]; then "
+      "  now_ms; _dl=$((_now_ms + tms)); _it=0; "
+      "  while pid_live_p \"$_c\"; do "
+      "    now_ms; if [ \"$_now_ms\" -ge \"$_dl\" ]; then timed_out=1; break; fi; "
+      "    if [ \"$_it\" -lt 4 ]; then \"$sleep_bin\" 0.005; _it=$((_it + 1)); else \"$sleep_bin\" 0.01; fi; "
+      "  done; "
+      "fi; "
+      (supervisor-teardown-sh)
+      "if [ \"$_waited\" = 0 ]; then wait \"$_c\" 2>/dev/null; rc=$?; _waited=1; fi; "
+      "if [ \"$timed_out\" = 1 ]; then "
+      "  if [ \"$mode\" = 2 ] && [ \"$_c_dead\" = 0 ] && kill -0 -\"$_c\" 2>/dev/null && grp_live_p \"$_c\" c; then "
+      "    printf '1\\n' > \"$kflag\"; kill -KILL -\"$_c\" 2>/dev/null || :; kill_pg_until_dead \"$_c\" c; "
+      "  fi; "
+      "elif [ \"$reap\" = 1 ]; then "
+      "  if [ \"$mode\" = 2 ]; then read_wpid; if [ -n \"$_w\" ]; then reap_pg \"$_w\" w; fi; fi; "
+      "  reap_pg \"$_c\" c; "
+      "fi; "
+      "printf '%s\\n' \"$rc\" > \"$rcfile\"; exit 0"))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Zero-fork private temp directory lifecycle (fd-mkdirat / fd-unlinkat)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Select a writable scratch base directory from TMPDIR (via /proc/self/environ) or /tmp with zero forks.
+  (def- select-tmp-base () -> str !fs-ro
+    (let ((env-r (read-proc-environ)))
+      (if (not (at env-r 0))
+        "/tmp"
+        (let* ((buf (at env-r 1))
+               (td (find-env-val buf 0 (len buf) "TMPDIR=" 7)))
+          (if (and (stringp td) (fx> (len td) 0) (not (has-nul-p td)) (fx= (at td 0) 47))
+            (let* ((norm (strip-trail-slashes td))
+                   (st (sys-stat norm)))
+              (if (and (not (null st)) (fx= (fxand (nth 2 st) 61440) 16384) (sys-eaccess-x norm))
+                norm
+                "/tmp"))
+            "/tmp")))))
+
+  ;; Atomically create a private mode-0700 directory under base via fd-mkdirat (zero forks), retrying on EEXIST.
+  (def- try-mkdir-0700 ((base str) (tries i64)) -> (? str) !fs
+    (if (fx<= tries 0)
+      nil
+      (let* ((cand (cat base "/proc_group_" (sh/rand-hex 16)))
+             (rc (fd-mkdirat -100 cand 448)))
+        (cond
+          ((fx= rc 0)
+           (let ((st (sys-lstat cand)))
+             (if (and (not (null st))
+                      (fx= (fxand (nth 2 st) 61440) 16384)
+                      (fx= (fxand (nth 2 st) 63) 0))
+               cand
+               (progn (fd-unlinkat -100 cand 512) nil))))
+          ((fx= rc -17) (try-mkdir-0700 base (fx- tries 1)))
+          (t nil)))))
+
+  ;; Create a private mode-0700 temp directory directly via syscalls, falling back to sh/mktemp-dir if needed.
+  (def- make-private-temp-dir () -> (? str) (!fs !exec)
+    (let* ((base (select-tmp-base))
+           (d1 (try-mkdir-0700 base 8)))
+      (cond
+        ((stringp d1) d1)
+        ((not (equal base "/tmp"))
+         (let ((d2 (try-mkdir-0700 "/tmp" 8)))
+           (if (stringp d2) d2 (sh/mktemp-dir "proc_group_"))))
+        (t (sh/mktemp-dir "proc_group_")))))
+
+  ;; Unlink a list of entry names inside directory tdir via fd-unlinkat (zero forks).
+  (def- unlink-names-loop ((tdir str) (names ArgvList)) -> bool !fs
+    (if (null names)
+      t
+      (let ((_u (fd-unlinkat -100 (cat tdir "/" (car names)) 0)))
+        (unlink-names-loop tdir (cdr names)))))
+
+  ;; Remove a private temp directory via direct fd-unlinkat syscalls (zero forks), with shell fallback if needed.
+  (def- remove-temp-dir ((tools SupTools) (tdir str)) -> bool (!fs !exec)
+    (let* ((_u1 (unlink-names-loop tdir (list "stdin" "stdout" "stderr" "rc" "timed_out" "sigkilled" "w.pid")))
+           (rem (sys-readdir tdir))
+           (_u2 (if (pairp rem) (unlink-names-loop tdir rem) t))
+           (rm-rc (fd-unlinkat -100 tdir 512)))
+      (if (or (fx= rm-rc 0) (null (sys-lstat tdir)))
+        t
+        (let ((ex (sys-exec
+                    (list (suptools-env-bin tools) "-u" "SHELLOPTS" "-u" "BASHOPTS"
+                          "-u" "CDPATH" "-u" "ENV" "-u" "BASH_ENV"
+                          (suptools-sh-bin tools) "-c"
+                          "unset -f rm chmod true 2>/dev/null || :; PATH=/usr/bin:/bin; chmod -R -- u+rwx \"$1\" 2>/dev/null || :; rm -rf -- \"$1\""
+                          "_" tdir)
+                    "")))
+          (fx= (car ex) 0)))))
+
+  ;; Read a capture file under xa-try, returning Ok contents or Err description.
+  (def- read-capture-file ((path str) (label str)) -> (res/Result str str) (!fs-ro !try)
+    (let ((tr (xa-try (lambda () (read-file path)))))
+      (if (and (eq (at tr 0) 'ok) (stringp (at tr 1)))
+        (res/Ok (at tr 1))
+        (res/Err (cat "proc_group: failed to read " label)))))
+
+  ;; Run supervisor inside the already-created private 0700 temp directory tdir and read captured outputs.
+  (def- exec-in-temp-dir ((tdir str) (target-argv ArgvList) (opts ProcOpts) (tools SupTools)) -> (res/Result ProcResult str) (!io !fs !exec !try)
+    (let* ((tms-s (str (procopts-timeout-ms opts)))
+           (gms-s (str (procopts-grace-ms opts)))
+           (reap-s (if (procopts-reap-on-exit opts) "1" "0"))
+           (tflag (cat tdir "/timed_out"))
+           (kflag (cat tdir "/sigkilled"))
+           (rcfile (cat tdir "/rc"))
+           (wpidfile (cat tdir "/w.pid"))
+           (infile (cat tdir "/stdin"))
+           (outfile (cat tdir "/stdout"))
+           (errfile (cat tdir "/stderr"))
+           (init-ok (and (bytes-write-file (procopts-stdin opts) infile 384)
+                         (bytes-write-file "" outfile 384)
+                         (bytes-write-file "" errfile 384))))
+      (if (not init-ok)
+        (res/Err "proc_group: failed to create private capture files")
+        (let* ((cmd (append
+                      (list (suptools-env-bin tools)
+                            "-u" "SHELLOPTS" "-u" "BASHOPTS"
+                            "-u" "CDPATH" "-u" "ENV" "-u" "BASH_ENV"
+                            (suptools-sh-bin tools) "-c" (supervisor-sh) "_"
+                            tms-s gms-s (procopts-cwd opts) reap-s
+                            tflag kflag rcfile infile outfile errfile
+                            (suptools-mode tools) (suptools-real-ss-bin tools)
+                            (suptools-ss-bin tools) (suptools-sleep-bin tools)
+                            (suptools-awk-bin tools) (suptools-sh-bin tools) wpidfile)
+                      target-argv))
+               (t0 (sys-time-ns))
+               (ex (sys-exec cmd ""))
+               (elapsed-ms (fx/ (fx- (sys-time-ns) t0) 1000000))
+               (sup-rc (car ex))
+               (sup-err (nth 2 ex)))
+          (cond
+            ((fx= sup-rc 97)
+             (res/Err "proc_group: process-group isolation unavailable (neither setsid nor verified set -m)"))
+            ((not (fx= sup-rc 0))
+             (res/Err (cat "proc_group: supervisor exited with status " (str sup-rc) ": " sup-err)))
+            (t
+             (match (read-capture-file rcfile "exit status")
+               ((res/Err e) (res/Err e))
+               ((res/Ok rc-raw)
+                (let ((rc (parse-rc-loop rc-raw 0 (len rc-raw) 0 nil)))
+                  (if (fx< rc 0)
+                    (res/Err "proc_group: malformed exit status from supervisor")
+                    (match (read-capture-file outfile "stdout")
+                      ((res/Err e) (res/Err e))
+                      ((res/Ok out)
+                       (match (read-capture-file errfile "stderr")
+                         ((res/Err e) (res/Err e))
+                         ((res/Ok err)
+                          (let ((timed-out (not (null (sys-lstat tflag))))
+                                (sigkilled (not (null (sys-lstat kflag)))))
+                            (res/Ok (make-procresult rc timed-out sigkilled out err elapsed-ms)))))))))))))))))
+
+  ;; Create a private 0700 temp directory, execute the supervisor, and always clean up the temp directory.
+  (def- exec-in-group ((target-argv ArgvList) (opts ProcOpts) (tools SupTools)) -> (res/Result ProcResult str) (!io !fs !exec !try)
+    (let ((dir (make-private-temp-dir)))
+      (if (not (and (stringp dir) (fx> (len dir) 0)))
+        (res/Err "proc_group: failed to create private temporary directory")
+        (let* ((tdir (if (stringp dir) dir ""))
+               (tr (xa-try (lambda () (exec-in-temp-dir tdir target-argv opts tools))))
+               (_rm (remove-temp-dir tools tdir)))
+          (if (eq (at tr 0) 'ok)
+            (at tr 1)
+            (res/Err (cat "proc_group: supervisor error: " (str (at tr 1)))))))))
+
+  ;; Shared entry point for running argv in an isolated process group with optional trusted setsid override.
+  (def- run-opts-core ((argv ArgvList) (opts ProcOpts) (setsid-override str)) -> (res/Result ProcResult str) (!io !fs !exec !try)
+    (if (null argv)
+      (res/Err "proc_group: argv must not be empty")
+      (match (check-argv-clean argv)
+        ((res/Err e) (res/Err e))
+        ((res/Ok _)
+         (match (validate-opts opts)
+           ((res/Err e) (res/Err e))
+           ((res/Ok _)
+            (match (resolve-trusted-exe (car argv))
+              ((res/Err e) (res/Err e))
+              ((res/Ok exe-abs)
+               (match (resolve-sup-tools setsid-override)
+                 ((res/Err e) (res/Err e))
+                 ((res/Ok tools)
+                  (let ((target-argv (build-target-argv tools (procopts-env opts) exe-abs (cdr argv))))
+                    (exec-in-group target-argv opts tools))))))))))))
+
+  ;; Run argv in an isolated process group using a caller-specified trusted setsid executable.
+  (def run-opts-with-setsid ((argv ArgvList) (opts ProcOpts) (setsid-exe str)) -> (res/Result ProcResult str) (!io !fs !exec !try)
+    (if (fx= (len setsid-exe) 0)
+      (res/Err "proc_group: setsid executable path must be non-empty")
+      (run-opts-core argv opts setsid-exe)))
+
+  ;; Run argv in an isolated process group with full trust verification and deadline reaping.
+  (def run-opts ((argv ArgvList) (opts ProcOpts)) -> (res/Result ProcResult str) (!io !fs !exec !try)
+    (run-opts-core argv opts ""))
+
+  ;; Convenience helper: run argv in an isolated process group with a hard timeout in milliseconds.
+  (def run ((argv ArgvList) (timeout-ms i64)) -> (res/Result ProcResult str) (!io !fs !exec !try)
+    (run-opts argv (with-timeout (default-opts) timeout-ms))))

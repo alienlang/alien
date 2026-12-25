@@ -496,13 +496,14 @@
 (def xac-emit-json-err ((stage str) (msg str) (rc i64) (t0 i64)) -> i64 !io
   (xac-emit-json-err-fn stage msg "" rc t0))
 
-;; Report a CLI error as structured JSON when --json is set, or as a stderr message otherwise.
+;; Report a CLI error as structured JSON when --error-format=json or --json is set, or as a stderr message otherwise.
 (def xac-err-opts ((opts xac-Opts) (stage str) (msg str) (rc i64) (t0 i64)) -> i64 (!io !fs)
-  (if (get opts "json")
-    (xac-emit-json-err stage msg rc t0)
-    (progn
-      (xac-write-stderr (cat "xa_cli: error: " msg "\n"))
-      rc)))
+  (cond
+    ((equal (get opts "error-format") "json") (xac-efj-cli-err opts stage msg rc))
+    ((get opts "json") (xac-emit-json-err stage msg rc t0))
+    (t (progn
+         (xac-write-stderr (cat "xa_cli: error: " msg "\n"))
+         rc))))
 
 ;; Choose the best available failure message, preferring non-empty stderr, then stdout, then a fallback.
 (def xac-pick-err-msg ((out str) (err str) (fallback str)) -> str
@@ -1249,6 +1250,7 @@
     (print "  -g, --debug-info          Add DWARF debug info, unwind tables and symbols (x86-64/AArch64 Linux, Apple Mach-O, wasm32); docs/debug-info.md")
     (print "  --debug-prefix-map O=N    With -g, write source paths under O as under N (repeatable; O may be relative)")
     (print "  --diag-format=FMT         Diagnostic format: rich (source snippets + carets, default) or plain (also ALIEN_DIAG_PLAIN=1)")
+    (print "  --error-format=FMT        Error output format: text (default) or json (structured file:line:col diagnostics)")
     (print "  --warn=KIND               Opt-in static warnings: unused, shadow, unreachable, non-exhaustive, implicit-any, or all (off by default; comma-list or repeatable)")
     (print "  -Werror, --warn-error     Treat any emitted compiler warning as a fatal compile error")
     (print "  --profile                 Compile instrumented ELF64 and pass --profile on run")
@@ -1954,7 +1956,7 @@
   (or (not (null (xac-str-flag-key a)))
       (not (null (xac-uint-flag-key a)))
       (equal a "--assemble") (equal a "--mod-cache") (equal a "--setup-git-diff") (equal a "--caps")
-      (equal a "--runtime") (equal a "--diag-format") (equal a "--warn") (equal a "--acr-workers")
+      (equal a "--runtime") (equal a "--diag-format") (equal a "--error-format") (equal a "--warn") (equal a "--acr-workers")
       (equal a "--target") (equal a "--wasm-min-pages") (equal a "--wasm-max-pages") (equal a "--wasm-stack-size")
       (equal a "--lib-prefix") (equal a "--lib-tc") (equal a "--rt-from") (equal a "--android-api")
       (equal a "--minos") (equal a "--sdk-version") (equal a "--link-lib") (equal a "--link-dir")
@@ -1991,6 +1993,8 @@
         ((equal a "--no-otel") (xac-parse-args-loop rest (put opts "otel" nil)))
         ((equal a "--diag-format") (xac-take-diag-format rest opts))
         ((xac-starts-with-p a "--diag-format=") (xac-set-diag-format (sub a 14 (len a)) rest opts))
+        ((equal a "--error-format") (xac-take-error-format rest opts))
+        ((xac-starts-with-p a "--error-format=") (xac-set-error-format (sub a 15 (len a)) rest opts))
         ((equal a "--warn") (xac-take-warn rest opts))
         ((xac-starts-with-p a "--warn=") (xac-set-warn (sub a 7 (len a)) rest opts))
         ((equal a "--acr-workers") (xac-take-acr-workers rest opts))

@@ -929,7 +929,7 @@
   (or (equal k "file") (equal k "check-only") (equal k "run") (equal k "bin") (equal k "out-obj") (equal k "link-exe")
       (equal k "link-shared") (equal k "link-staticlib") (equal k "o0") (equal k "o1-set") (equal k "o2") (equal k "opt-size")
       (equal k "strict-types") (equal k "no-typecheck") (equal k "warn-mask") (equal k "warn-error") (equal k "json")
-      (equal k "lib-dir") (equal k "diag-format") (equal k "target") (equal k "target-set") (equal k "caps")
+      (equal k "lib-dir") (equal k "diag-format") (equal k "error-format") (equal k "target") (equal k "target-set") (equal k "caps")
       (equal k "args") (equal k "compiler") (equal k "darwin-tmp-link")))
 
 ;; Return the first raw CLI flag not in the v1 `.alh` allowlist, or nil when all flags are allowed.
@@ -939,21 +939,26 @@
       (cond
         ((or (equal a "--file") (equal a "--run") (equal a "--call") (equal a "--bin") (equal a "--out-elf")
              (equal a "--out-obj") (equal a "--link-exe") (equal a "--link-shared") (equal a "--link-staticlib")
-             (equal a "--warn") (equal a "--lib-dir") (equal a "--diag-format") (equal a "--target")
+             (equal a "--warn") (equal a "--lib-dir") (equal a "--diag-format") (equal a "--error-format") (equal a "--target")
              (equal a "--caps") (equal a "--args") (equal a "--compiler") (equal a "--native-compiler"))
          (if (pairp (cdr xs)) (xac-surface-check-raw-args (cdr (cdr xs))) nil))
         ((or (equal a "--check-only") (equal a "-O0") (equal a "--O0") (equal a "-O1") (equal a "--O1")
              (equal a "-O2") (equal a "--O2") (equal a "-Os") (equal a "--Os") (equal a "--strict-types")
              (equal a "--no-typecheck") (equal a "-Werror") (equal a "--warn-error") (equal a "--json")
-             (equal a "--") (xac-starts-with-p a "--warn=") (xac-starts-with-p a "--diag-format=") (xac-starts-with-p a "--lib-dir="))
+             (equal a "--") (xac-starts-with-p a "--warn=") (xac-starts-with-p a "--diag-format=") (xac-starts-with-p a "--error-format=") (xac-starts-with-p a "--lib-dir="))
          (xac-surface-check-raw-args (cdr xs)))
         (t a)))))
 
-;; Emit a surface-hook infrastructure error (exit code 3), honoring `--json`.
+;; Emit a surface-hook infrastructure error (exit code 3), honoring `--error-format json` and `--json`.
 (def- xac-surface-infra-err ((opts xac-Opts) (msg str) (t0 i64)) -> i64 (!io !fs)
-  (if (get opts "json") (xac-emit-json-err "surface" msg 3 t0) (progn (print-err (cat "ERROR: " msg)) 3)))
+  (cond
+    ((equal (get opts "error-format") "json")
+     (let ((f (or (get opts "surface-orig-file") (get opts "file") "")))
+       (xac-efj-emit-diag (if (stringp f) f "") 0 0 "error" "surface_error" (xac-first-err-line msg) 3)))
+    ((get opts "json") (xac-emit-json-err "surface" msg 3 t0))
+    (t (progn (print-err (cat "ERROR: " msg)) 3))))
 
-;; Format a failed `alien-surface to-aln` error with `<in-p>:` prefix; emit JSON `syntax_error`/`fn:""` or stderr.
+;; Format a failed `alien-surface to-aln` error with `<in-p>:` prefix; emit `--error-format json`, `--json`, or stderr.
 (def- xac-surface-transpile-err ((opts xac-Opts) (in-p str) (raw str) (t0 i64)) -> i64 (!io !fs)
   (let* ((m0 (xac-first-err-line raw))
          (m1 (if (xac-starts-with-p m0 "alien-surface: error: ") (sub m0 22 (len m0)) m0))
@@ -962,12 +967,15 @@
                 ((xac-starts-with-p m1 pfx) m1)
                 ((and (fx> (len m1) 0) (fx>= (at m1 0) 48) (fx<= (at m1 0) 57)) (cat pfx m1))
                 (t (cat pfx " " m1)))))
-    (if (get opts "json")
-      (progn
-        (print (bytes-concat (list "{\"ok\":false,\"stage\":\"surface\",\"kind\":\"syntax_error\",\"fn\":\"\",\"error\":"
-                                   (xac-json-str msg) ",\"rc\":1,\"ms\":" (xac-format-ms (- (sys-time-ns) t0)) "}")))
-        1)
-      (progn (xac-write-stderr (cat "xa_cli: error: " msg "\n")) 1))))
+    (cond
+      ((equal (get opts "error-format") "json")
+       (xac-efj-emit-surface-syntax-err in-p msg 1))
+      ((get opts "json")
+       (progn
+         (print (bytes-concat (list "{\"ok\":false,\"stage\":\"surface\",\"kind\":\"syntax_error\",\"fn\":\"\",\"error\":"
+                                    (xac-json-str msg) ",\"rc\":1,\"ms\":" (xac-format-ms (- (sys-time-ns) t0)) "}")))
+         1))
+      (t (progn (xac-write-stderr (cat "xa_cli: error: " msg "\n")) 1)))))
 
 ;; Enforce strict `.alh` allowlist, verify sibling `alien-surface` via `/proc/self/exe`, stage, and dispatch.
 (def- xac-run-surface-al ((args xac-StrList) (opts0 xac-Opts) (self-dir str) (t0 i64)) -> i64 (!io !fs !net !exec !try)
@@ -1062,6 +1070,8 @@
       ((null args) (xac-err "no arguments given (use --help for usage)"))
       ((null exe) (xac-err "cannot resolve the running alien executable"))
       ((and (null (cdr args)) (equal (car args) "--version")) (xac-print-version self-dir))
+      ((and (xac-args-has-flag-before-dd-p args "--json") (xac-args-error-format-json-p args))
+       (progn (xac-write-stderr "xa_cli: error: --json cannot be combined with --error-format json\n") 2))
       ((xac-has-tv-flag-p args)
        (let ((tv-bin (xac-path-join self-dir "alien-tv")))
          (if (null (sys-stat tv-bin))
@@ -1072,12 +1082,19 @@
              (at res 0)))))
       (t
        (xac-let-ok-with
-         (e (if (xac-list-contains-p args "--json")
-              (xac-emit-json-err "cli" e 1 t0)
-              (xac-err e)))
+         (e (cond
+              ((and (xac-args-has-flag-before-dd-p args "--json") (xac-args-error-format-json-p args))
+               (progn (xac-write-stderr "xa_cli: error: --json cannot be combined with --error-format json\n") 2))
+              ((xac-args-error-format-json-p args)
+               (xac-efj-emit-diag "" 0 0 "error" "cli_error" (xac-first-err-line e) 1))
+              ((xac-args-has-flag-before-dd-p args "--json")
+               (xac-emit-json-err "cli" e 1 t0))
+              (t (xac-err e))))
          ((opts0 (xac-parse-host-opts args self-dir))
           (_args (xac-validate-args (get opts0 "args"))))
          (cond
+           ((and (get opts0 "json") (equal (get opts0 "error-format") "json"))
+            (progn (xac-write-stderr "xa_cli: error: --json cannot be combined with --error-format json\n") 2))
            ((get opts0 "help") (xac-print-help))
            ((or (xac-has-alh-ext-p (get opts0 "file")) (xac-has-alh-ext-p (get opts0 "jit-aln")))
             (xac-run-surface-al args opts0 self-dir t0))

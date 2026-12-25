@@ -1,0 +1,500 @@
+#!/usr/bin/env alien-run
+;;; tests/test_diag_json.aln -- Unit and E2E tests for lib/devtools_mods/diag_json.aln and CLI --error-format json.
+
+(import diag_json :as dj)
+(import sjson :as js)
+(import sh :as sh)
+
+;; Typed subprocess execution result so the entire suite passes `--strict-types --check-only` with zero `any`.
+(struct CliRes
+  (rc i64)
+  (out str)
+  (err str))
+
+;; Fail loudly when boolean condition cond-val is false.
+(def- assert-true ((name str) (cond-val bool)) -> bool
+  (if cond-val
+    t
+    (error (cat "ASSERTION FAILED (" name ")"))))
+
+;; Fail loudly when two values are not structurally equal.
+(def- (assert-eq a b) ((name str) (want a) (got b)) -> bool
+  (if (equal want got)
+    t
+    (error (cat "ASSERTION FAILED (" name "): want=" (format-sexp want) " got=" (format-sexp got)))))
+
+;; Execute argv via sys-exec and wrap the exit status, stdout, and stderr in a typed CliRes struct.
+(def- exec-cli ((argv (list str))) -> CliRes !exec
+  (let ((ex (sys-exec argv "")))
+    (make-clires (car ex) (cadr ex) (nth 2 ex))))
+
+;; Repeat string s n times in O(n * len(s)) using a list accumulator.
+(def- repeat-str ((s str) (n i64) (acc (list str))) -> str
+  (if (fx<= n 0)
+    (bytes-concat acc)
+    (repeat-str s (fx- n 1) (cons s acc))))
+
+;; Decode a single-line JSON diagnostic envelope and assert ok, file, line, col, severity, code, and message needle.
+(def- assert-diag-json ((label str) (raw-json str) (want-file str) (want-line i64) (want-col i64)
+                        (want-code str) (msg-needle str)) -> bool
+  (let ((dr (js/decode raw-json)))
+    (assert-true (cat label ": valid JSON (got=" raw-json ")") (eq (car dr) 'ok))
+    (let* ((obj (cdr dr))
+           (ok-v (js/jget-bool obj "ok" t))
+           (ds (js/jget-vec obj "diagnostics" (vec))))
+      (assert-eq (cat label ": ok=false") nil ok-v)
+      (assert-eq (cat label ": 1 diagnostic") 1 (len ds))
+      (let* ((d0 (at ds 0))
+             (f (js/jget-str d0 "file" ""))
+             (ln (js/jget-int d0 "line" -1))
+             (cl (js/jget-int d0 "col" -1))
+             (sev (js/jget-str d0 "severity" ""))
+             (cd (js/jget-str d0 "code" ""))
+             (msg (js/jget-str d0 "message" "")))
+        (assert-eq (cat label ": file") want-file f)
+        (assert-eq (cat label ": line") want-line ln)
+        (assert-eq (cat label ": col") want-col cl)
+        (assert-eq (cat label ": severity") "error" sev)
+        (assert-eq (cat label ": code") want-code cd)
+        (assert-true (cat label ": message contains needle") (fx>= (string-find msg msg-needle 0) 0))))))
+
+;; Assert that a clean success JSON envelope decodes to {"ok":true,"diagnostics":[]}.
+(def- assert-ok-json ((label str) (raw-json str)) -> bool
+  (let ((dr (js/decode raw-json)))
+    (assert-true (cat label ": valid JSON") (eq (car dr) 'ok))
+    (let* ((obj (cdr dr))
+           (ok-v (js/jget-bool obj "ok" nil))
+           (ds (js/jget-vec obj "diagnostics" (vec 1))))
+      (assert-eq (cat label ": ok=true") t ok-v)
+      (assert-eq (cat label ": empty diagnostics") 0 (len ds)))))
+
+;; Test core pure lib/devtools_mods/diag_json.aln parsing, span extraction, and source locators.
+(def- test-unit-diag-json () -> bool
+  (let* ((ok-s (dj/report-to-json (dj/ok-report)))
+         (_1 (assert-ok-json "unit ok-report" ok-s))
+         ;; 1. Type error WITHOUT caret where fn is called on line 2 and defined on line 4.
+         (src-ty "(def caller ((x i64)) -> i64\n  (compute x))\n\n(def compute ((x i64)) -> i64\n  (+ x \"bad\"))\n")
+         (err-ty "LispError: Type error in compute: argument to + expected numeric, got str\nBacktrace:\n  at xa-typ-chk\n")
+         (j-ty (dj/compiler-error-to-json err-ty "sample.aln" src-ty))
+         (_2 (assert-diag-json "unit type error locates (def compute ...)"
+                               j-ty "sample.aln" 4 6 "type_error" "Type error in compute"))
+         ;; 2. Unclosed paren parse error on line 3 col 1 (ignoring parens inside strings and comments).
+         (src-p "; comment with (\n(def a ((x i64)) -> str \"(ok)\")\n(def b ((x i64)) -> i64\n  (+ x 1)\n")
+         (err-p "LispError: Unclosed '(' or '#(' or dangling quote\n")
+         (j-p (dj/compiler-error-to-json err-p "parse.aln" src-p))
+         (_3 (assert-diag-json "unit unclosed paren" j-p "parse.aln" 3 1 "parse_error" "Unclosed"))
+         ;; 3. Unexpected ')' parse error on line 2 col 12.
+         (src-rp "(def x () -> i64 1)\n(def y () ))\n")
+         (j-rp (dj/compiler-error-to-json "LispError: Unexpected ')'" "rp.aln" src-rp))
+         (_4 (assert-diag-json "unit unexpected rparen" j-rp "rp.aln" 2 12 "parse_error" "Unexpected"))
+         ;; 4. Unterminated string literal on line 2 col 18.
+         (src-us "(def a () -> i64 1)\n(def b () -> str \"unterminated)\n")
+         (j-us (dj/compiler-error-to-json "LispError: Unterminated string literal" "us.aln" src-us))
+         (_5 (assert-diag-json "unit unterminated string" j-us "us.aln" 2 18 "parse_error" "Unterminated"))
+         ;; 5. Explicit --> file:line:col span takes precedence.
+         (err-sp "LispError: Unbound variable: ghost\nBacktrace:\n  at lower\n  --> app/main.aln:9:14\n")
+         (j-sp (dj/compiler-error-to-json err-sp "fallback.aln" ""))
+         (_6 (assert-diag-json "unit explicit arrow span" j-sp "app/main.aln" 9 14 "name_error" "Unbound variable: ghost"))
+         ;; 6. Capability error in module-qualified helper `(def- noisy ...)` when file declares `(module demo ...)`.
+         (src-cap "(module demo\n  (def- noisy ((x str)) -> i64\n    (print x) 0))\n")
+         (err-cap "LispError: Capability error in demo/noisy: requires !io\n")
+         (j-cap (dj/compiler-error-to-json err-cap "demo.aln" src-cap))
+         (_7 (assert-diag-json "unit capability error qualified def-"
+                               j-cap "demo.aln" 2 9 "capability_error" "Capability error in demo/noisy"))
+         ;; 7. Synthetic temp path span is ignored in favor of default-file + source lookup.
+         (err-tmp "LispError: Type error in target: mismatch\n  --> /tmp/xa_src_99/tmp.aln:1:1\n")
+         (src-tmp "\n\n(def target ((x i64)) -> i64 x)\n")
+         (j-tmp (dj/compiler-error-to-json err-tmp "real.aln" src-tmp))
+         (_8 (assert-diag-json "unit ignores temp span" j-tmp "real.aln" 3 6 "type_error" "Type error in target")))
+    t))
+
+;; Test Layer-3 --mod-cache eligibility using a mode-0700 directory directly under /tmp (ignoring TMPDIR).
+(def- test-mod-cache-under-tmp ((alien str) (f-ok str) (bin-out str)) -> bool (!io !fs !exec !try)
+  (let* ((mc-dir (cat "/tmp/diag_json_mc_" (str (sys-time-ns)) "_" (sh/rand-hex 6)))
+         (mk (sys-exec (list "/bin/mkdir" "-m" "0700" mc-dir) "")))
+    (if (not (fx= (car mk) 0))
+      (error (cat "test_diag_json: failed to create /tmp mod-cache dir: " mc-dir))
+      (let* ((tr (xa-try
+                   (lambda ()
+                     (let* ((r-mc1 (exec-cli (list alien "--mod-cache" mc-dir "--error-format" "text" "--file" f-ok "--bin" bin-out)))
+                            (_17 (assert-eq "mod-cache populate with --error-format text" 0 (clires-rc r-mc1)))
+                            (r-mc2 (exec-cli (list alien "--mod-cache" mc-dir "--error-format" "text" "--file" f-ok "--bin" bin-out)))
+                            (_18 (assert-eq "mod-cache hit with --error-format text" 0 (clires-rc r-mc2)))
+                            (_19 (assert-true "mod-cache hit reported" (fx>= (string-find (clires-out r-mc2) "mod-cache" 0) 0))))
+                       t))))
+             (_rm (sys-exec (list "/bin/rm" "-rf" "--" mc-dir) "")))
+        (if (eq (at tr 0) 'ok)
+          (at tr 1)
+          (error (str (at tr 1))))))))
+
+;; Test locate-def edge cases (multi-line, comments, uppercase, quoted forms, bar-syms, foreign mod/fn),
+;; unambiguous arity/unbound resolution, space-containing spans, malformed suffix rejection, and UTF-8 JSON.
+(def- test-unit-locate-and-linear-span () -> bool
+  (let* (;; 1. Multi-line + comments + uppercase + skipped '(def ...), `(def ...), and (quote (def ...)) forms.
+         (src-mc (cat "(def q1 () '(def myfn () 1))\n"
+                      "(def q2 () `(def myfn () 2))\n"
+                      "(def q3 () (quote (def myfn () 3)))\n"
+                      "(def b1 () -> sym '|a(b|)\n"
+                      "(\n"
+                      "  ; comment before head\n"
+                      "  DEF ; comment before name\n"
+                      "  MyFn ((x i64)) -> i64\n"
+                      "  (+ x \"bad\"))\n"))
+         (loc-mc (dj/locate-def src-mc "myfn"))
+         (_1 (assert-eq "multi-line/comment/case/quote found" t (dj/lochit-found loc-mc)))
+         (_2 (assert-eq "multi-line/comment/case/quote line" 8 (dj/lochit-line loc-mc)))
+         (_3 (assert-eq "multi-line/comment/case/quote col" 3 (dj/lochit-col loc-mc)))
+         ;; 1b. locate-token also skips (quote ...), '..., and `... forms.
+         (src-qt "(def q () (quote target_tok))\n(def q2 () 'target_tok)\n(def real () target_tok)\n")
+         (loc-qt (dj/locate-token src-qt "target_tok" nil))
+         (_3b (assert-eq "locate-token skips (quote ...) line" 3 (dj/lochit-line loc-qt)))
+         ;; 1c. Reader-consistent |bar| backslash decoding + ASCII case folding in def and (module |Bar_Mod| ...).
+         (src-bm "(module |Bar_Mod|\n  (def- |A\\|B| ((x i64)) -> i64 x))\n")
+         (loc-bm (dj/locate-def src-bm "bar_mod/a|b"))
+         (_3c (assert-eq "bar-module + escaped bar-def found" t (dj/lochit-found loc-bm)))
+         (_3d (assert-eq "bar-module + escaped bar-def line" 2 (dj/lochit-line loc-bm)))
+         (_3e (assert-eq "bar-module + escaped bar-def col" 9 (dj/lochit-col loc-bm)))
+         ;; 2. Bar-quoted symbol with '(' inside does not confuse parse-error scanner or locate-def.
+         (src-bar "(def a () -> sym '|foo(bar|)\n(def real_fn () -> i64\n  (+ 1 2)\n")
+         (loc-bar (dj/locate-parse-error src-bar "Unclosed '('"))
+         (_4 (assert-eq "bar-sym parse-err line" 2 (dj/lochit-line loc-bar)))
+         (_5 (assert-eq "bar-sym parse-err col" 1 (dj/lochit-col loc-bar)))
+         ;; 3. Foreign-qualified helper/run2 MUST NOT falsely blame an unrelated local `(def run2 ...)`.
+         (src-for "(import helper :as h)\n(def run2 ((x i64)) -> i64 x)\n(def main () -> i64 (h/run2 1))\n")
+         (loc-for (dj/locate-def src-for "helper/run2"))
+         (_6 (assert-eq "foreign helper/run2 does not match local run2" nil (dj/lochit-found loc-for)))
+         (j-for (dj/compiler-error-to-json "LispError: Type error in helper/run2: mismatch\n" "main.aln" src-for))
+         (_7 (assert-diag-json "foreign helper/run2 reports 0:0 (no false blame)"
+                               j-for "main.aln" 0 0 "type_error" "Type error in helper/run2"))
+         ;; 4. When the file DOES declare `(module helper ...)`, `helper/run2` resolves cleanly to local `(def run2 ...)`.
+         (src-own "(module helper\n  (def run2 ((x i64)) -> i64 x))\n")
+         (loc-own (dj/locate-def src-own "helper/run2"))
+         (_8 (assert-eq "declared module helper/run2 found" t (dj/lochit-found loc-own)))
+         (_9 (assert-eq "declared module helper/run2 line" 2 (dj/lochit-line loc-own)))
+         ;; 5. Linear-time O(N) parse-span on pathological repeated arrows and `.aln:` tokens.
+         (patho-a (cat (repeat-str "--> not_a_span " 2000 nil) "\n  --> ok.aln:7:3\n"))
+         (sp-a (dj/parse-span patho-a))
+         (_10 (assert-eq "linear arrow span found" t (dj/spanhit-found sp-a)))
+         (_11 (assert-eq "linear arrow span file" "ok.aln" (dj/spanhit-file sp-a)))
+         (_12 (assert-eq "linear arrow span line" 7 (dj/spanhit-line sp-a)))
+         (patho-b (cat (repeat-str "foo.aln:xx\n" 2000 nil) "real.aln:12:4: err"))
+         (sp-b (dj/parse-span patho-b))
+         (_13 (assert-eq "linear ext span found" t (dj/spanhit-found sp-b)))
+         (_14 (assert-eq "linear ext span file" "real.aln" (dj/spanhit-file sp-b)))
+         (_15 (assert-eq "linear ext span line" 12 (dj/spanhit-line sp-b)))
+         (_16 (assert-eq "linear ext span col" 4 (dj/spanhit-col sp-b)))
+         ;; 6. Space/paren/apostrophe .alh paths preserved & malformed/extra/note/symbol spans rejected.
+         (sp-space (dj/parse-span "alien-surface: error: /tmp/my project/bad syn.alh:2:11: unexpected token"))
+         (_17 (assert-eq "space .alh span found" t (dj/spanhit-found sp-space)))
+         (_18 (assert-eq "space .alh span file" "/tmp/my project/bad syn.alh" (dj/spanhit-file sp-space)))
+         (_19 (assert-eq "space .alh span line" 2 (dj/spanhit-line sp-space)))
+         (_20 (assert-eq "space .alh span col" 11 (dj/spanhit-col sp-space)))
+         (sp-p1 (dj/parse-span "alien-surface: error: with (spaces)/bad syn.alh:2:11: unexpected"))
+         (_20a (assert-eq "paren+space .alh path intact" "with (spaces)/bad syn.alh" (dj/spanhit-file sp-p1)))
+         (sp-p2 (dj/parse-span "  --> x (1) it's/q.alh:4:7\n"))
+         (_20b (assert-eq "apostrophe+paren arrow path intact" "x (1) it's/q.alh" (dj/spanhit-file sp-p2)))
+         (sp-p3 (dj/parse-span "a /b/c.alh:1:5: syntax error"))
+         (_20c (assert-eq "space-before-slash path intact" "a /b/c.alh" (dj/spanhit-file sp-p3)))
+         (sp-p4 (dj/parse-span "dir with sp/c d.alh:3:9: unexpected"))
+         (_20d (assert-eq "relative space path intact" "dir with sp/c d.alh" (dj/spanhit-file sp-p4)))
+         (_20e (assert-eq "basename span preserves full default-file" "dir with sp/c d.alh"
+                          (dj/resolve-span-file "c d.alh" "dir with sp/c d.alh")))
+         (_21 (assert-eq "reject bad.aln:12oops" nil (dj/spanhit-found (dj/parse-span "bad.aln:12oops: err"))))
+         (_22 (assert-eq "reject bad.aln:12:3oops" nil (dj/spanhit-found (dj/parse-span "bad.aln:12:3oops: err"))))
+         (_23 (assert-eq "reject bad.aln:12:oops" nil (dj/spanhit-found (dj/parse-span "bad.aln:12:oops: err"))))
+         (_24 (assert-eq "reject --> bad.alh:12oops:3" nil (dj/spanhit-found (dj/parse-span "  --> bad.alh:12oops:3\n"))))
+         (_25 (assert-eq "reject bad.alh:12:3:777" nil (dj/spanhit-found (dj/parse-span "bad.alh:12:3:777: err"))))
+         (_26 (assert-eq "reject --> bad.alh:12:3:777" nil (dj/spanhit-found (dj/parse-span "  --> bad.alh:12:3:777\n"))))
+         (_27 (assert-eq "reject bare symbol |fake.aln:7:3|" nil
+                         (dj/spanhit-found (dj/parse-span "error: unbound symbol |fake.aln:7:3|\n"))))
+         (_28 (assert-eq "ignore note: first call at" nil
+                         (dj/spanhit-found (dj/parse-span "LispError: Arity mismatch: f expects 2, got 1\nnote: first call at demo.alh:2:3\n"))))
+         (_29 (assert-eq "ignore note: first use at" nil
+                         (dj/spanhit-found (dj/parse-span "LispError: Unbound variable: x\nnote: first use at demo.alh:4:9\n")))))
+    t))
+
+;; Test Round-3 reader-exact tokenization (`a|b`, `|my fn|`) and zero-false-blame regressions.
+(def- test-unit-round3-reader-and-zero-false-blame () -> bool
+  (let* (;; 1. Unbound |fake.aln:7:3| reports actual input file (NOT fake.aln:7:3).
+         (src-fk "(def f () -> i64 |fake.aln:7:3|)\n")
+         (j-fk (dj/compiler-error-to-json "LispError: Unbound variable: |fake.aln:7:3|\n" "real_in.aln" src-fk))
+         (_1 (assert-diag-json "unbound |fake.aln:7:3| keeps real input file"
+                               j-fk "real_in.aln" 1 18 "name_error" "fake.aln:7:3"))
+         ;; 2. Mid-token `a|b` is ONE symbol (never split into `a` + `b` to blame valid fn).
+         (src-ab "(def ok ((a|b i64)) -> i64 (+ a|b 1))\n")
+         (j-ab-a (dj/compiler-error-to-json "LispError: Unbound variable: a\n" "ab.aln" src-ab))
+         (_2 (assert-diag-json "a|b does not match a -> 0:0" j-ab-a "ab.aln" 0 0 "name_error" "Unbound variable: a"))
+         (j-ab-b (dj/compiler-error-to-json "LispError: Unbound variable: b\n" "ab.aln" src-ab))
+         (_3 (assert-diag-json "a|b does not match b -> 0:0" j-ab-b "ab.aln" 0 0 "name_error" "Unbound variable: b"))
+         (src-ab2 "(def f () -> i64 a|b)\n")
+         (j-ab2 (dj/compiler-error-to-json "LispError: Unbound variable: a|b\n" "ab2.aln" src-ab2))
+         (_4 (assert-diag-json "a|b resolves as single symbol" j-ab2 "ab2.aln" 1 18 "name_error" "Unbound variable: a|b"))
+         ;; 3. (defmacro gen-a ...) declines lexical fallback -> 0:0 (never blames valid fn).
+         (src-mac "(defmacro gen-a (x) `(+ ,x bad_var))\n(def ok () -> i64 (gen-a 1))\n(def bad_var () -> i64 0)\n")
+         (j-mac (dj/compiler-error-to-json "LispError: Unbound variable: bad_var\n" "mac.aln" src-mac))
+         (_5 (assert-diag-json "defmacro file returns 0:0" j-mac "mac.aln" 0 0 "name_error" "Unbound variable: bad_var"))
+         ;; 4. ->> pipeline arity returns 0:0 (does not blame threaded call with fewer visible args).
+         (src-thr "(def add ((a i64) (b i64)) -> i64 (+ a b))\n(def p () -> i64 (->> 1 (add 2)))\n")
+         (j-thr (dj/compiler-error-to-json "LispError: Arity mismatch: add expects 2 arguments, got 1\n" "thr.aln" src-thr))
+         (_6 (assert-diag-json "->> pipeline arity returns 0:0" j-thr "thr.aln" 0 0 "arity_error" "Arity mismatch: add"))
+         ;; 5. `|my fn|` resolves as one symbol (in def, unbound ref, and arity call).
+         (src-mf "(def |my fn| ((x i64)) -> i64 (+ x \"bad\"))\n")
+         (j-mf1 (dj/compiler-error-to-json "LispError: Type error in my fn: expected numeric, got str\n" "mf.aln" src-mf))
+         (_7 (assert-diag-json "|my fn| type error resolves as one symbol"
+                               j-mf1 "mf.aln" 1 6 "type_error" "Type error in my fn"))
+         (src-mf2 "(def |my fn| ((a i64) (b i64)) -> i64 (+ a b))\n(def bad () -> i64 (|my fn| 1))\n")
+         (j-mf2 (dj/compiler-error-to-json "LispError: Arity mismatch: my fn expects 2 arguments, got 1\n" "mf2.aln" src-mf2))
+         (_8 (assert-diag-json "|my fn| arity resolves as one symbol"
+                               j-mf2 "mf2.aln" 2 21 "arity_error" "Arity mismatch: my fn"))
+         ;; 6. `m1/run` does not blame top-level `run` (even when `(module m1 ...)` also appears in file).
+         (src-m1 "(def run () -> i64 1)\n(module m1\n  (def other () -> i64 2))\n")
+         (j-m1 (dj/compiler-error-to-json "LispError: Type error in m1/run: mismatch\n" "m1.aln" src-m1))
+         (_9 (assert-diag-json "m1/run does not blame top-level run" j-m1 "m1.aln" 0 0 "type_error" "m1/run"))
+         ;; 7. Legal redefinition (multiple defs of same name) returns 0:0 (does not blame first def).
+         (src-re "(def dup ((x i64)) -> i64 (+ x 1))\n(def dup ((x i64)) -> i64 (+ x \"bad\"))\n")
+         (j-re (dj/compiler-error-to-json "LispError: Type error in dup: mismatch\n" "re.aln" src-re))
+         (_10 (assert-diag-json "legal redefinition does not blame first def" j-re "re.aln" 0 0 "type_error" "Type error in dup"))
+         ;; 8. Quasiquote/unquote declines lexical fallback -> 0:0.
+         (src-qq "(def f ((x i64)) -> i64 x)\n(def g () -> list `(a ,x))\n")
+         (j-qq (dj/compiler-error-to-json "LispError: Unbound variable: x\n" "qq.aln" src-qq))
+         (_11 (assert-diag-json "quasiquote/unquote returns 0:0" j-qq "qq.aln" 0 0 "name_error" "Unbound variable: x"))
+         ;; 9. `.alh` file with `note: first call at` / `note: first use at` ignores notes and returns 0:0.
+         (j-alh-ar (dj/compiler-error-to-json
+                     "LispError: Arity mismatch: add expects 2 arguments, got 1\nnote: first call at app.alh:1:10\n"
+                     "app.alh" "fn add(a: i64, b: i64) -> i64 { a + b }\n"))
+         (_12 (assert-diag-json ".alh arity ignores note: first call at"
+                                j-alh-ar "app.alh" 0 0 "arity_error" "Arity mismatch: add"))
+         (j-alh-nm (dj/compiler-error-to-json
+                     "LispError: Unbound variable: ghost\nnote: first use at app.alh:2:5\n"
+                     "app.alh" "pub fn main() -> i64 { ghost }\n"))
+         (_13 (assert-diag-json ".alh name ignores note: first use at"
+                                j-alh-nm "app.alh" 0 0 "name_error" "Unbound variable: ghost"))
+         ;; 10. Prefix-first error classification: |Type error| unbound variable classifies as name_error.
+         (src-te "(def f () -> i64 |Type error|)\n")
+         (j-te (dj/compiler-error-to-json "LispError: Unbound variable: Type error\n" "te.aln" src-te))
+         (_14 (assert-diag-json "unbound |Type error| classifies as name_error"
+                                j-te "te.aln" 1 18 "name_error" "Unbound variable: Type error"))
+         (_15 (assert-eq "arity on Type error classifies as arity_error"
+                         "arity_error" (dj/classify-code "Arity mismatch: Type error expects 2, got 1")))
+         (_16 (assert-eq "type error in Unbound variable classifies as type_error"
+                         "type_error" (dj/classify-code "Type error in Unbound variable: expected i64"))))
+    t))
+
+;; Test O(N) offset-based prefix stripping on 8,192 stacked `error: ` prefixes (< 50 ms).
+(def- test-unit-stacked-prefix-linear () -> bool !io
+  (let* ((stacked (cat (repeat-str "error: " 8192 nil) "real.aln:12:4: err"))
+         (t0 (sys-time-ns))
+         (sp (dj/parse-span stacked))
+         (el-ms (fx/ (fx- (sys-time-ns) t0) 1000000)))
+    (assert-eq "8192 stacked error: prefixes found" t (dj/spanhit-found sp))
+    (assert-eq "8192 stacked error: prefixes file" "real.aln" (dj/spanhit-file sp))
+    (assert-eq "8192 stacked error: prefixes line" 12 (dj/spanhit-line sp))
+    (assert-eq "8192 stacked error: prefixes col" 4 (dj/spanhit-col sp))
+    (assert-true (cat "8192 stacked error: prefixes O(N) <50ms (got " (str el-ms) "ms)") (fx< el-ms 50))))
+
+;; Test unambiguous fallback rules (no false blame on arity or unbound_variable) and UTF-8 JSON sanitization.
+(def- test-unit-no-false-blame-and-utf8 () -> bool
+  (let* (;; 1. Unbound variable skips earlier def param list and locates the single body ref.
+         (src-u1 "(def f ((ghost i64)) -> i64 1)\n(def g () -> i64 ghost)\n")
+         (j-u1 (dj/compiler-error-to-json "LispError: Unbound variable: ghost\n" "u1.aln" src-u1))
+         (_1 (assert-diag-json "unbound skips earlier param list" j-u1 "u1.aln" 2 18 "name_error" "Unbound variable: ghost"))
+         ;; 2. Unbound variable appearing multiple times in bodies is ambiguous -> 0:0 (never blames earlier fn).
+         (src-u2 "(def f ((x i64)) -> i64 (+ x 1))\n(def g () -> i64 (+ x 2))\n")
+         (j-u2 (dj/compiler-error-to-json "LispError: Unbound variable: x\n" "u2.aln" src-u2))
+         (_2 (assert-diag-json "ambiguous unbound emits 0:0" j-u2 "u2.aln" 0 0 "name_error" "Unbound variable: x"))
+         ;; 3. Unbound variable in file with (import ...) emits 0:0.
+         (src-u3 "(import sh :as sh)\n(def g () -> i64 ghost)\n")
+         (j-u3 (dj/compiler-error-to-json "LispError: Unbound variable: ghost\n" "u3.aln" src-u3))
+         (_3 (assert-diag-json "imported-file unbound emits 0:0" j-u3 "u3.aln" 0 0 "name_error" "Unbound variable: ghost"))
+         ;; 4. Arity error skips valid (add 1 2) and blames ONLY the mismatched (add 1) call site.
+         (src-a1 "(def add ((a i64) (b i64)) -> i64 (+ a b))\n(def ok () -> i64 (add 1 2))\n(def bad () -> i64 (add 1))\n")
+         (j-a1 (dj/compiler-error-to-json "LispError: Arity mismatch: add expects 2 arguments, got 1\n" "a1.aln" src-a1))
+         (_4 (assert-diag-json "arity locates mismatched call site" j-a1 "a1.aln" 3 21 "arity_error" "Arity mismatch: add"))
+         ;; 5. Arity error with two mismatched call sites is ambiguous -> 0:0.
+         (src-a2 "(def add ((a i64) (b i64)) -> i64 (+ a b))\n(def b1 () -> i64 (add 1))\n(def b2 () -> i64 (add 9))\n")
+         (j-a2 (dj/compiler-error-to-json "LispError: Arity mismatch: add expects 2 arguments, got 1\n" "a2.aln" src-a2))
+         (_5 (assert-diag-json "ambiguous arity emits 0:0" j-a2 "a2.aln" 0 0 "arity_error" "Arity mismatch: add"))
+         ;; 6. Arity error in file with (import ...) emits 0:0.
+         (src-a3 "(import sh :as sh)\n(def bad () -> i64 (add 1))\n")
+         (j-a3 (dj/compiler-error-to-json "LispError: Arity mismatch: add expects 2 arguments, got 1\n" "a3.aln" src-a3))
+         (_6 (assert-diag-json "imported-file arity emits 0:0" j-a3 "a3.aln" 0 0 "arity_error" "Arity mismatch: add"))
+         ;; 7. UTF-8 JSON sanitizer: preserves valid multi-byte UTF-8 ("caf\xc3\xa9") and replaces ill-formed bytes with \uFFFD.
+         (cafe (cat "caf" (bytes-byte 195) (bytes-byte 169) ".aln"))
+         (j-utf8 (dj/report-to-json (dj/make-diagreport nil (list (dj/make-diag cafe 1 1 "error" "compile_error" "ok")))))
+         (_7 (assert-true "valid UTF-8 preserved verbatim" (fx>= (string-find j-utf8 cafe 0) 0)))
+         (_8 (assert-diag-json "valid UTF-8 decodes cleanly" j-utf8 cafe 1 1 "compile_error" "ok"))
+         (bad-path (cat "/tmp/" (bytes-byte 255) (bytes-byte 128) (bytes-byte 195) "bad.aln"))
+         (j-bad (dj/report-to-json (dj/make-diagreport nil (list (dj/make-diag bad-path 1 1 "error" "compile_error" "bad")))))
+         (_9 (assert-true "ill-formed non-UTF-8 replaced with \\uFFFD"
+                          (fx>= (string-find j-bad "\\uFFFD\\uFFFD\\uFFFD" 0) 0)))
+         (_10 (assert-true "sanitized non-UTF-8 JSON decodes cleanly" (eq (car (js/decode j-bad)) 'ok))))
+    t))
+
+;; Resolve the repository's build/alien binary or fail with a clear error.
+(def- find-alien-bin () -> str (!fs-ro !exec)
+  (let* ((env-b (sh/getenv "ALIEN_BIN"))
+         (cand (cond
+                 ((and (stringp env-b) (fx> (len env-b) 0)) env-b)
+                 ((sh/exec-p "build/alien") "build/alien")
+                 (t (sh/which "alien")))))
+    (if (and (stringp cand) (fx> (len cand) 0))
+      cand
+      (error "test_diag_json: could not locate build/alien"))))
+
+;; Run build/alien --check-only --strict-types --caps none --error-format json on src-path.
+(def- run-cli-efj ((alien str) (src-path str)) -> CliRes !exec
+  (exec-cli (list alien "--check-only" "--strict-types" "--caps" "none"
+                  "--error-format" "json" "--file" src-path)))
+
+;; Test live CLI `--error-format json` across clean, parse, unbound, type, capability, bundler, and foreign-mod cases.
+(def- test-cli-core-and-bundler ((alien str) (dir str)) -> bool (!io !fs !exec !try)
+  (let* ((f-ok (cat dir "/ok.aln"))
+         (f-parse (cat dir "/parse.aln"))
+         (f-unbound (cat dir "/unbound.aln"))
+         (f-type (cat dir "/type.aln"))
+         (f-cap (cat dir "/cap.aln"))
+         (f-imp-parse (cat dir "/imp_parse.aln"))
+         (f-helper (cat dir "/helper_mod.aln"))
+         (f-main-for (cat dir "/main_for.aln"))
+         (f-bar-te (cat dir "/bar_type_err.aln"))
+         (_w1 (write-file f-ok "(def add1 ((x i64)) -> i64\n  (fx+ x 1))\n"))
+         (_w2 (write-file f-parse "(def a ((x i64)) -> i64 x)\n\n(def b ((x i64)) -> i64\n  (+ x 1)\n"))
+         (_w3 (write-file f-unbound "(def a ((x i64)) -> i64 x)\n(def b ((x i64)) -> i64\n  (+ x missing_var))\n"))
+         (_w4 (write-file f-type "(def caller ((x i64)) -> i64\n  (bar x))\n\n(def bar ((x i64)) -> i64\n  (+ x \"nope\"))\n"))
+         (_w5 (write-file f-cap "(def ok ((x i64)) -> i64 x)\n\n(def noisy ((x str)) -> i64\n  (print x)\n  0)\n"))
+         (_w6 (write-file f-imp-parse "(import result :as res)\n\n(def broken ((x i64)) -> i64\n  (fx+ x 1)\n"))
+         (_w7 (write-file f-helper "(module helper_mod\n  (export run2)\n  (def run2 ((x i64)) -> i64 (+ x \"bad\")))\n"))
+         (_w8 (write-file f-main-for "(import helper_mod :as h)\n(def run2 ((x i64)) -> i64 x)\n(def main () -> i64 (h/run2 1))\n"))
+         (_w9 (write-file f-bar-te "(def f () -> i64 |Type error|)\n"))
+         (r-ok (run-cli-efj alien f-ok))
+         (_c1 (assert-eq "cli ok rc" 0 (clires-rc r-ok)))
+         (_c2 (assert-ok-json "cli ok json" (clires-out r-ok)))
+         (r-parse (run-cli-efj alien f-parse))
+         (_c3 (assert-true "cli parse rc!=0" (not (fx= (clires-rc r-parse) 0))))
+         (_c4 (assert-diag-json "cli parse error" (clires-out r-parse) f-parse 3 1 "parse_error" "Unclosed"))
+         (r-ub (run-cli-efj alien f-unbound))
+         (_c5 (assert-true "cli unbound rc!=0" (not (fx= (clires-rc r-ub) 0))))
+         (_c6 (assert-diag-json "cli unbound variable" (clires-out r-ub) f-unbound 3 8 "name_error" "Unbound variable: missing_var"))
+         (r-ty (run-cli-efj alien f-type))
+         (_c7 (assert-true "cli type rc!=0" (not (fx= (clires-rc r-ty) 0))))
+         (_c8 (assert-diag-json "cli type error locates def bar" (clires-out r-ty) f-type 4 6 "type_error" "Type error in bar"))
+         (r-cap (run-cli-efj alien f-cap))
+         (_c9 (assert-true "cli cap rc!=0" (not (fx= (clires-rc r-cap) 0))))
+         (_c10 (assert-diag-json "cli capability error" (clires-out r-cap) f-cap 3 6 "capability_error" "Capability error in noisy"))
+         ;; Bundler / pre-compile (import ...) syntax error reports exact line:col (never 0:0!).
+         (r-ip (exec-cli (list alien "--lib-dir" "lib" "--check-only" "--error-format" "json" "--file" f-imp-parse)))
+         (_c11 (assert-true "cli bundler import+parse rc!=0" (not (fx= (clires-rc r-ip) 0))))
+         (_c12 (assert-diag-json "cli bundler import+parse exact line:col"
+                                 (clires-out r-ip) f-imp-parse 3 1 "parse_error" "unclosed"))
+         ;; Imported helper_mod/run2 error must NOT falsely blame main_for.aln's unrelated local `(def run2 ...)`.
+         (r-for (exec-cli (list alien "--lib-dir" "lib" "--check-only" "--error-format" "json" "--file" f-main-for)))
+         (_c13 (assert-true "cli foreign helper_mod/run2 rc!=0" (not (fx= (clires-rc r-for) 0))))
+         (_c14 (assert-diag-json "cli foreign helper_mod/run2 no false blame on local run2"
+                                 (clires-out r-for) f-main-for 0 0 "type_error" "Type error in helper_mod/run2"))
+         ;; Live CLI regression: `(def f () -> i64 |Type error|)` MUST classify as `name_error` (not `type_error`).
+         (r-bte (run-cli-efj alien f-bar-te))
+         (_c15 (assert-true "cli unbound |Type error| rc!=0" (not (fx= (clires-rc r-bte) 0))))
+         (_c16 (assert-diag-json "cli unbound |Type error| classifies as name_error"
+                                 (clires-out r-bte) f-bar-te 1 18 "name_error" "Unbound variable")))
+    t))
+
+;; Test -Werror JSON, .alh surface syntax/compile JSON, flag parsing (--, last-write-wins, --json conflict), and Layer-3 cache.
+(def- test-cli-werror-surface-and-flags ((alien str) (dir str)) -> bool (!io !fs !exec !try)
+  (let* ((f-ok (cat dir "/ok2.aln"))
+         (f-warn (cat dir "/warn_unused.aln"))
+         (f-alh-syn (cat dir "/bad syn.alh"))
+         (f-alh-ty (cat dir "/bad_ty.alh"))
+         (bin-out (cat dir "/ok2_bin"))
+         (_w1 (write-file f-ok "(def main () -> i64 42)\n"))
+         (_w2 (write-file f-warn "(def- unused_helper () -> i64 1)\n(def main () -> i64 42)\n"))
+         (_w3 (write-file f-alh-syn "pub fn main() -> i64 {\n  let x = ;\n}\n"))
+         (_w4 (write-file f-alh-ty "fn bad_ty(x: i64) -> i64 { x + \"oops\" }\npub fn main() -> i64 { bad_ty(1) }\n"))
+         ;; 1. -Werror emits non-empty diagnostics[] JSON on stdout with ok=false.
+         (r-we (exec-cli (list alien "--check-only" "--warn=unused" "-Werror" "--error-format" "json" "--file" f-warn)))
+         (_1 (assert-true "cli -Werror rc!=0" (not (fx= (clires-rc r-we) 0))))
+         (_2 (assert-diag-json "cli -Werror JSON diagnostic"
+                               (clires-out r-we) f-warn 1 7 "warning_unused" "unused_helper"))
+         ;; 2. .alh surface syntax error with space in path emits clean JSON on stdout preserving full path.
+         (r-as (exec-cli (list alien "--check-only" "--error-format" "json" "--file" f-alh-syn)))
+         (_3 (assert-true "cli .alh syntax rc!=0" (not (fx= (clires-rc r-as) 0))))
+         (_4 (assert-diag-json "cli .alh syntax error JSON (space in path)"
+                               (clires-out r-as) f-alh-syn 2 11 "parse_error" "bad syn.alh"))
+         ;; 3. .alh compile (type) error emits clean JSON on stdout with .alh file, type_error code, and 0:0 (ignores note: declared at).
+         (r-at (exec-cli (list alien "--check-only" "--error-format" "json" "--file" f-alh-ty)))
+         (_5 (assert-true "cli .alh type rc!=0" (not (fx= (clires-rc r-at) 0))))
+         (_6 (assert-diag-json "cli .alh type error JSON (ignores note: declared at)"
+                               (clires-out r-at) f-alh-ty 0 0 "type_error" "Type error in bad-ty"))
+         ;; 4. Flag parsing: invalid value, last-write-wins, `--` cutoff, and `--json` + `--error-format json` conflict (exit 2, incl. --help).
+         (r-bad (exec-cli (list alien "--error-format=xml" "--check-only" "--file" f-ok)))
+         (_7 (assert-true "cli bad --error-format rc!=0" (not (fx= (clires-rc r-bad) 0))))
+         (r-lww-t (exec-cli (list alien "--error-format" "json" "--error-format" "text" "--unknown-xyz-flag")))
+         (_8 (assert-true "last-write-wins text rc!=0" (not (fx= (clires-rc r-lww-t) 0))))
+         (_9 (assert-eq "last-write-wins text stdout empty" "" (clires-out r-lww-t)))
+         (_10 (assert-true "last-write-wins text stderr has error" (fx>= (string-find (clires-err r-lww-t) "unknown argument" 0) 0)))
+         (r-lww-j (exec-cli (list alien "--error-format" "text" "--error-format" "json" "--unknown-xyz-flag")))
+         (_11 (assert-true "last-write-wins json rc!=0" (not (fx= (clires-rc r-lww-j) 0))))
+         (_12 (assert-diag-json "last-write-wins json emits cli_error"
+                                (clires-out r-lww-j) "" 0 0 "cli_error" "unknown argument"))
+         (r-dd (exec-cli (list alien "--check-only" "--file" f-ok "--" "--error-format=json")))
+         (_13 (assert-true "post-'--' flag rejected" (not (fx= (clires-rc r-dd) 0))))
+         (_14 (assert-eq "post-'--' --error-format=json does NOT trigger JSON" "" (clires-out r-dd)))
+         (r-conf (exec-cli (list alien "--json" "--error-format" "json" "--check-only" "--file" f-ok)))
+         (_15 (assert-eq "--json + --error-format json exits 2" 2 (clires-rc r-conf)))
+         (_16 (assert-eq "--json + --error-format json prints no mixed JSON stdout" "" (clires-out r-conf)))
+         (r-conf-h (exec-cli (list alien "--json" "--error-format" "json" "--help")))
+         (_16b (assert-eq "--json + --error-format json + --help exits 2" 2 (clires-rc r-conf-h)))
+         (_16c (assert-eq "--json + --error-format json + --help stdout empty" "" (clires-out r-conf-h)))
+         (r-conf-tv (exec-cli (list alien "--verify-compile" "--json" "--error-format" "json" "--help")))
+         (_16d (assert-eq "--verify-compile --json --error-format json --help exits 2" 2 (clires-rc r-conf-tv)))
+         (_16e (assert-eq "--verify-compile conflict stdout empty" "" (clires-out r-conf-tv)))
+         ;; 4b. Live CLI .alh paths with parens, apostrophes, and spaces preserved intact + .alh arity/name ignore notes.
+         (d-p1 (cat dir "/with (spaces)"))
+         (d-p2 (cat dir "/x (1) it's"))
+         (d-p3 (cat dir "/a /b"))
+         (d-p4 (cat dir "/dir with sp"))
+         (_mk (sys-exec (list "/bin/mkdir" "-p" d-p1 d-p2 d-p3 d-p4) ""))
+         (f-p1 (cat d-p1 "/bad syn.alh"))
+         (f-p2 (cat d-p2 "/q.alh"))
+         (f-p3 (cat d-p3 "/c.alh"))
+         (f-p4 (cat d-p4 "/c d.alh"))
+         (f-alh-ar (cat dir "/arity_note.alh"))
+         (f-alh-nm (cat dir "/name_note.alh"))
+         (_wp1 (write-file f-p1 "pub fn main() -> i64 {\n  let x = ;\n}\n"))
+         (_wp2 (write-file f-p2 "pub fn main() -> i64 {\n  let x = ;\n}\n"))
+         (_wp3 (write-file f-p3 "pub fn main() -> i64 {\n  let x = ;\n}\n"))
+         (_wp4 (write-file f-p4 "pub fn main() -> i64 {\n  let x = ;\n}\n"))
+         (_war (write-file f-alh-ar "fn add(a: i64, b: i64) -> i64 { a + b }\npub fn main() -> i64 {\n  let ok = add(1, 2);\n  add(1)\n}\n"))
+         (_wnm (write-file f-alh-nm "fn helper(ghost: i64) -> i64 { ghost }\npub fn main() -> i64 { ghost }\n"))
+         (r-p1 (exec-cli (list alien "--check-only" "--error-format" "json" "--file" f-p1)))
+         (_cp1 (assert-diag-json "cli .alh with (spaces)/bad syn.alh" (clires-out r-p1) f-p1 2 11 "parse_error" "bad syn.alh"))
+         (r-p2 (exec-cli (list alien "--check-only" "--error-format" "json" "--file" f-p2)))
+         (_cp2 (assert-diag-json "cli .alh x (1) it's/q.alh" (clires-out r-p2) f-p2 2 11 "parse_error" "q.alh"))
+         (r-p3 (exec-cli (list alien "--check-only" "--error-format" "json" "--file" f-p3)))
+         (_cp3 (assert-diag-json "cli .alh a /b/c.alh" (clires-out r-p3) f-p3 2 11 "parse_error" "c.alh"))
+         (r-p4 (exec-cli (list alien "--check-only" "--error-format" "json" "--file" f-p4)))
+         (_cp4 (assert-diag-json "cli .alh dir with sp/c d.alh" (clires-out r-p4) f-p4 2 11 "parse_error" "c d.alh"))
+         (r-ar (exec-cli (list alien "--check-only" "--error-format" "json" "--file" f-alh-ar)))
+         (_car1 (assert-true "cli .alh arity rc!=0" (not (fx= (clires-rc r-ar) 0))))
+         (_car2 (assert-diag-json "cli .alh arity ignores note: first call at (never blames line 3)"
+                                  (clires-out r-ar) f-alh-ar 0 0 "arity_error" "Arity mismatch"))
+         (r-nm (exec-cli (list alien "--check-only" "--error-format" "json" "--file" f-alh-nm)))
+         (_cnm1 (assert-true "cli .alh name rc!=0" (not (fx= (clires-rc r-nm) 0))))
+         (_cnm2 (assert-diag-json "cli .alh name ignores note: first use at (never blames line 1)"
+                                  (clires-out r-nm) f-alh-nm 0 0 "name_error" "Unbound variable")))
+    ;; 5. Layer-3 --mod-cache stays eligible when `--error-format text` is passed explicitly (mode-0700 dir directly under /tmp).
+    (test-mod-cache-under-tmp alien f-ok bin-out)))
+
+;; Script entry point for `alien-run` and `alien --run xa-cli-main`.
+(def xa-cli-main () -> i64 (!io !fs !exec !try)
+  (test-unit-diag-json)
+  (test-unit-locate-and-linear-span)
+  (test-unit-no-false-blame-and-utf8)
+  (test-unit-round3-reader-and-zero-false-blame)
+  (test-unit-stacked-prefix-linear)
+  (let ((alien (find-alien-bin)))
+    (sh/with-temp-dir "diag_json_e2e_"
+      (lambda ((dir str)) -> bool
+        (test-cli-core-and-bundler alien dir)
+        (test-cli-werror-surface-and-flags alien dir))))
+  (print "test_diag_json: ALL_TESTS_PASSED")
+  0)

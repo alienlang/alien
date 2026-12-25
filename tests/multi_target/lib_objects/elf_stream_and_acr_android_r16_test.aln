@@ -293,7 +293,9 @@
   (if (sh/file-p "build/xa_cli_all.aln")
     "build/xa_cli_all.aln"
     (let* ((out (sh/path-join tdir "xa_cli_all.aln"))
-           (src (cat (read-file "lib/devtools/mod_path.aln") "\n" (read-file "tools/common/xa_make_scan.aln") "\n"
+           (src (cat (read-file "lib/devtools/mod_path.aln") "\n"
+                     (read-file "lib/devtools_mods/diag_json.aln") "\n"
+                     (read-file "tools/common/xa_make_scan.aln") "\n"
                      (read-file "tools/alien_cli/xa_cli_core.aln") "\n"
                      (read-file "tools/alien_cli/xa_cli_freestanding.aln") "\n"
                      (read-file "tools/alien_cli/xa_cli_warn_unreach.aln") "\n"

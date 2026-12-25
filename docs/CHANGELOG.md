@@ -6,6 +6,11 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
 
 ## Unreleased
 
+- Added [`--error-format=json`](cli-and-tooling.md) backed by pure
+  [`lib/devtools_mods/diag_json.aln`](../lib/devtools_mods/diag_json.aln) for structured RFC 8259 UTF-8
+  compiler/CLI diagnostics, isolated process-group deadline reaping in
+  [`lib/devtools_mods/proc_group.aln`](../lib/devtools_mods/proc_group.aln), and pure-Alien RGB8/RGBA8 visual QA
+  metrics in [`lib/devtools_mods/image_qa.aln`](../lib/devtools_mods/image_qa.aln).
 - Reduced AArch64 `-Os`/`-O2` binary sizes and compile-time instructions via single-pass prologue register-safety
   bitmasking, frequency-ordered peephole predicates, expanded Tier-2 prologue/tail-call/`-Os` memcpy outlining,
   and static ELF `ADR`/`LDR-lit`/short-branch relaxation, shrinking `deltablue_os_a64` by 5.01% (`61,960 -> 58,856 B`),
@@ -14,7 +19,6 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
   (`1,446,312 -> 1,410,984 B`) while cutting `perf stat -e instructions:u` compile instructions by 0.16% to 1.30%
   on `mini_os_a64`, `browser_rt`, and `hello_darwin_a64` `-O2` (near-neutral on small `-Os` targets) with
   byte-identical x86-64/Wasm32 output.
-
 - Moved the [ABBA benchmark of AlienVLM against PyTorch](ml-vlm.md#abba-benchmark-against-pytorch) orchestration from
   Python to Alien (`run_a100_abba.aln` + capability-free `run_a100_abba_core.aln`) and shrunk `run_a100_abba.py` in
   place to the thin PyTorch/Transformers rival probe invoked by default (with `--py-bin`/`--pt-script` or `--pt-bin`

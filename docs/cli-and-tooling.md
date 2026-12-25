@@ -1870,6 +1870,7 @@ The unified driver ([`tools/xa_cli.aln`](../tools/xa_cli.aln)) wraps compilation
     debug names as noted under `-Os`).
 - **`--debug-prefix-map OLD=NEW`:** With `-g`, rewrites source paths matching `OLD` or `OLD/` to `NEW` (repeatable, first match wins; splits on first `=`, so use `.=.` when a path contains `=`; see [DEBUG-INFO.md](debug-info.md#7-paths--reproducible-builds---debug-prefix-map)).
 - **`--diag-format=rich|plain` (`--diag-format <rich|plain>`):** Controls compiler error and warning formatting. `rich` (default) preserves the original error line and appends source-line caret snippets plus bounded edit-distance (`<= 2`) "did you mean" hints; `plain` (or `ALIEN_DIAG_PLAIN=1`) prints only single-line raw diagnostics.
+- **`--error-format=text|json` (`--error-format <text|json>`):** Selects human-readable text diagnostics (`text`, default) or single-line RFC 8259 UTF-8 JSON envelopes (`json`) on stdout (`{"ok":true,"diagnostics":[]}` on clean `--check-only`, or `{"ok":false,"diagnostics":[{"file":...,"line":N,"col":N,"severity":"error","code":...,"message":...}]}` on compile, bundler, `.alh` surface, `-Werror`, or CLI errors). Cannot be combined with `--json` (exits 2).
 - **`--warn=<unused|shadow|unreachable|non-exhaustive|implicit-any|all>` (`--warn <list>`):** Opt-in static
   source warnings (off by default; comma-separated such as `--warn=unused,non-exhaustive` or repeatable).
   `unused` reports unused imports, unused private `def-`/`defun-local` functions, and unused `let`/`let*`
