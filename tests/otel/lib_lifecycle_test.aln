@@ -324,11 +324,20 @@
           (and (fx= (nth 0 cwp) 0) (fx= (nth 0 cwu) 0) ok-win)
           (cat "wp=" (nth 3 cwp) " wu=" (nth 3 cwu) " dis=" (str ok-win)))))))
 
+;; Library-source helper that overflows the stack for real. Only a runtime-raised stack overflow or OOM lets a failed
+;; alien_lib_init be retried; a user `(error "Stack overflow")` latches the library as permanently failed.
+(def- blow-stk-src () -> str
+  "(def blow_stk ((n i64)) -> i64 (if (fx<= n 0) 1 (fx+ 1 (fx* 3 (blow_stk (fx- n 1))))))\n")
+
+;; Run host binary bin under an 8 MiB stack, so blow_stk also overflows when the caller's stack is unlimited.
+(def- run-8m-stack ((bin str)) -> any (!io !exec)
+  (run-cmd (list "sh" "-c" "ulimit -S -s 8192; exec \"$0\"" bin)))
+
 ;; Verify complete rt_otel_lib_shutdown BSS reset across OOM init-rollback + retry (gp[0..511] + 16896..43007).
 (def- test-lib-rollback-bss-reset ((dir str) (fails i64)) -> i64 (!io !fs !exec)
   (if (not (which-p "gcc"))
     (progn (print "[SKIP] lib-init-rollback-otel-bss-reset: gcc not found") fails)
-    (let* ((rbs (cat "(extern-c host_fail_init \"host_fail_init\" () -> i64)\n"
+    (let* ((rbs (cat (blow-stk-src) "(extern-c host_fail_init \"host_fail_init\" () -> i64)\n"
                      "(export-c \"rb_check\" rb_check () -> i64)\n"
                      "(def emit_many ((i i64) (n i64)) -> i64 !trace\n"
                      "  (if (fx>= i n) 0 (progn (with-span \"rb.s\" nil nil) (emit_many (fx+ i 1) n))))\n"
@@ -343,7 +352,7 @@
                      "             (_f1 (otel-provider-finish-shutdown cap nil (cdr a1)))\n"
                      "             (_a2 (otel-provider-activate cap 256 2097152))\n"
                      "             (_sm (otel-set-sampler-cfg cap 0 0)))\n"
-                     "        (error \"Stack overflow\"))\n"
+                     "        (blow_stk 100000000))\n"
                      "      (progn (otel-release-drain-cap cap) 0))))\n"
                      "(rb_init_fn)\n"
                      "(def all_zero_7 ((sn (vec int)) (i i64)) -> bool\n"
@@ -377,7 +386,7 @@
            (_w1 (write-file rbsp rbs)) (_w2 (write-file rbcp rbc))
            (crb (run-cmd (list "build/alien" "--file" rbsp "--lib" "--otel" "-O1" "--out-obj" rbo)))
            (grb (if (fx= (nth 0 crb) 0) (run-cmd (list "gcc" "-Wall" "-Wextra" "-Werror" rbcp rbo "-lpthread" "-o" rbb)) '(-1 "" "" "")))
-           (rrb (if (fx= (nth 0 grb) 0) (run-cmd (list rbb)) '(-1 "" "" ""))))
+           (rrb (if (fx= (nth 0 grb) 0) (run-8m-stack rbb) '(-1 "" "" ""))))
       (check "lib-init-rollback-otel-bss-reset"
         (and (fx= (nth 0 crb) 0) (fx= (nth 0 grb) 0) (fx= (nth 0 rrb) 0))
         (cat (nth 3 crb) " " (nth 3 grb) " rc=" (str (nth 0 rrb))) fails))))
@@ -407,7 +416,7 @@
          (_w1 (write-file ap asrc)) (_w2 (write-file cp csrc))
          (cr (run-cmd (append (list "build/alien" "--file" ap) (append flags (list "--lib" "--otel" "-O1" "--out-obj" op)))))
          (gr (if (fx= (nth 0 cr) 0) (run-cmd (list "gcc" "-Wall" "-Wextra" "-Werror" "-O1" cp op "-lpthread" "-o" bp)) '(-1 "" "" "")))
-         (rr (if (fx= (nth 0 gr) 0) (run-cmd (list bp)) '(-1 "" "" ""))))
+         (rr (if (fx= (nth 0 gr) 0) (run-8m-stack bp) '(-1 "" "" ""))))
     (if (and (fx= (nth 0 cr) 0) (fx= (nth 0 gr) 0) (fx= (nth 0 rr) 77))
       (progn (print (cat "[SKIP] " name ": seccomp unavailable")) fails)
       (check name
@@ -418,7 +427,7 @@
 (def- test-lib-rollback-munmap-restore ((dir str) (fails i64)) -> i64 (!io !fs !exec)
   (if (not (which-p "gcc"))
     (progn (print "[SKIP] lib-init-rollback-munmap-restore: gcc not found") fails)
-    (let* ((asrc (cat "(extern-c host_fail_init \"host_fail_init\" () -> i64)\n"
+    (let* ((asrc (cat (blow-stk-src) "(extern-c host_fail_init \"host_fail_init\" () -> i64)\n"
                       "(export-c \"rb_budget_chk\" rb_budget_chk () -> i64)\n"
                       "(export-c \"rb_alloc_chk\" rb_alloc_chk () -> i64)\n"
                       "(def rb_init () -> i64 (!trace !io !ffi)\n"
@@ -426,7 +435,7 @@
                       "    (if (not (fx= (host_fail_init) 0))\n"
                       "      (progn (otel-provider-activate cap 2048 4194304)\n"
                       "        (with-span \"rb.mm\" (list (otel-kv-i64 \"k\" 1)) nil)\n"
-                      "        (error \"Stack overflow\"))\n"
+                      "        (blow_stk 100000000))\n"
                       "      (progn (otel-release-drain-cap cap) 0))))\n"
                       "(rb_init)\n"
                       "(def rb_budget_chk () -> i64 (!trace !io)\n"
@@ -505,7 +514,7 @@
 (def- test-lib-partial-shard-unmap-recovery ((dir str) (fails i64)) -> i64 (!io !fs !exec)
   (if (not (which-p "gcc"))
     (progn (print "[SKIP] lib-shutdown-partial-shard-unmap-recovery: gcc not found") fails)
-    (let* ((asrc (cat "(extern-c host-fail-init \"host_fail_init\" () -> i64)\n"
+    (let* ((asrc (cat (blow-stk-src) "(extern-c host-fail-init \"host_fail_init\" () -> i64)\n"
                       "(extern-c host-arm-deny \"host_arm_deny\" () -> i64)\n"
                       "(export-c \"ps_recover_and_drain\" ps_recover_and_drain () -> i64)\n"
                       "(def xw-act ((parent any) (idx i64)) -> i64 (!trace !actors)\n"
@@ -528,7 +537,7 @@
                       "         (_rl (otel-release-drain-cap cap)))\n"
                       "    (if (and (car c) (car a) (fx= dr 96) (car fs)) 1 -1)))\n"
                       "(if (fx= (host-fail-init) 1)\n"
-                      "  (let ((r (ps_run_xworker))) (host-arm-deny) (if (fx= r 1) (error \"Stack overflow\") (error \"xw\"))) 0)\n"
+                      "  (let ((r (ps_run_xworker))) (host-arm-deny) (if (fx= r 1) (blow_stk 100000000) (error \"xw\"))) 0)\n"
                       "(def ps_recover_and_drain () -> i64 (!trace !io)\n"
                       "  (let* ((c (otel-claim-drain-cap)) (cap (cdr c))\n"
                       "         (a (otel-provider-activate cap 131072 67108864))\n"
