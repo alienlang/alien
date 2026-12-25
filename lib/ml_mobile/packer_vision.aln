@@ -35,8 +35,7 @@
           vision-plan-stream vision-decode-f32 vision-convert-proj vision-probe-query-tile
           pack-safetensors-vision build-synth-vision-safetensors)
 
-  ;; Vision tower geometry: architecture (7 SigLIP, 8 CLIP), hidden size, layers, heads, MLP size, image size,
-  ;; patch size and output embedding size (the hidden size for SigLIP, the projection size for CLIP).
+  ;; Vision tower geometry: architecture (7 SigLIP, 8 CLIP), hidden size, layers, heads, MLP size, image size, patch size and output embedding size (the hidden size for SigLIP, the projection size for CLIP).
   (struct VisCfg (arch i64) (emb i64) (layers i64) (heads i64) (ffn i64) (image i64) (patch i64) (proj i64))
 
   ;; google/siglip-base-patch16-224 vision tower.
@@ -294,8 +293,7 @@
          (cons nil (cons (cat "non-finite value in safetensors tensor: " name) "")))
         (t w))))
 
-  ;; Decode a projection tile [k, rows] from src-dtype bytes, check finiteness, and convert to (wfmt, lay):
-  ;; returns (ok . (err . (quant-bytes . scale-bytes))).
+  ;; Decode a projection tile [k, rows] from src-dtype bytes, check finiteness, and convert to (wfmt, lay): returns (ok . (err . (quant-bytes . scale-bytes))).
   (def vision-convert-proj ((name str) (src-dtype str) (raw str) (k i64) (rows i64) (wfmt i64) (lay i64))
     -> (pair bool (pair str (pair str str)))
     (let ((d (vision-decode-f32 name src-dtype raw)))
@@ -778,8 +776,7 @@
              (raw (encode-as (synth-vals (numel sh) (fx+ seed (fx* 7919 (len acc))) (car pr) (cdr pr) nil) dt)))
         (synth-records (cdr specs) dt seed (cons (st/make-stwritetensor nm dt sh raw) acc)))))
 
-  ;; The extra non-vision tensors the official checkpoints carry (ignored by the packer): text-tower samples,
-  ;; logit scalars, and for CLIP the int64 position-id buffers.
+  ;; The extra non-vision tensors the official checkpoints carry (ignored by the packer): text-tower samples, logit scalars, and for CLIP the int64 position-id buffers.
   (def- extra-records ((c VisCfg) (dt str)) -> (list st/StWriteTensor)
     (let ((e (viscfg-emb c)))
       (if (fx= (viscfg-arch c) 8)
@@ -791,7 +788,6 @@
               (st/make-stwritetensor "logit_scale" "F32" (list 1) (ad/le32 1075419546))
               (st/make-stwritetensor "text_model.embeddings.token_embedding.weight" dt (list 4 e) (encode-as (synth-vals (fx* 4 e) 23 0.125 0.0 nil) dt))))))
 
-  ;; A deterministic synthetic `.safetensors` file with the exact official tensor names and shapes of
-  ;; configuration c (vision tensors in dtype dt: "F32", "F16" or "BF16"), plus the checkpoints' extra tensors.
+  ;; A deterministic synthetic `.safetensors` file with the exact official tensor names and shapes of configuration c (vision tensors in dtype dt: "F32", "F16" or "BF16"), plus the checkpoints' extra tensors.
   (def build-synth-vision-safetensors ((c VisCfg) (dt str) (seed i64)) -> str
     (st/st-write (append (extra-records c dt) (synth-records (vision-tensor-specs c) dt seed nil)) (list (cons "format" "pt")))))

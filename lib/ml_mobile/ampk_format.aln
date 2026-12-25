@@ -28,28 +28,23 @@
           meta-section meta-error meta-tail-error layout-file-size pack-error pack-ampk pack-ampk-full
           enc-tensor-entry enc-span-entries enc-meta-tail build-stream-prefix)
 
-  ;; A tensor to place in WEIGHTS: GGUF type id, layout id, dimensions (fastest first, 1 to 4), the span it
-  ;; belongs to, and its quant (or plain) array and scale array bytes ("" for layout 0).
+  ;; A tensor to place in WEIGHTS: GGUF type id, layout id, dimensions (fastest first, 1 to 4), the span it belongs to, and its quant (or plain) array and scale array bytes ("" for layout 0).
   (struct AmpkTensor (dtype i64) (layout i64) (dims (list i64)) (span i64) (quant str) (scale str))
 
-  ;; An unknown optional section for placement tests: kind, alignment exponent, bytes, and whether it follows
-  ;; WEIGHTS.
+  ;; An unknown optional section for placement tests: kind, alignment exponent, bytes, and whether it follows WEIGHTS.
   (struct AmpkExtra (kind i64) (align i64) (bytes str) (after-weights bool))
 
-  ;; A whole package: packer id, the META section bytes, tensors, PLAN, MEMPLAN, an optional TOKENIZER ("" for
-  ;; none) and unknown optional sections.
+  ;; A whole package: packer id, the META section bytes, tensors, PLAN, MEMPLAN, an optional TOKENIZER ("" for none) and unknown optional sections.
   (struct AmpkSpec (packer str) (meta str) (tensors (list AmpkTensor)) (plan str) (memplan str) (tokenizer str)
                    (extras (list AmpkExtra)))
 
   ;; A program descriptor (Appendix A.5): kind, first op index, op count.
   (struct AmpkProgram (kind i64) (first i64) (count i64))
 
-  ;; A view record: target (a tensor id with bit 31 set, or a buffer id), row mode, byte offset, row stride, row
-  ;; bytes, constant row count.
+  ;; A view record: target (a tensor id with bit 31 set, or a buffer id), row mode, byte offset, row stride, row bytes, constant row count.
   (struct AmpkView (target i64) (mode i64) (offset i64) (stride i64) (row-bytes i64) (rows i64))
 
-  ;; An op record: opcode, flags, its operands' view ids and integer immediates (at most six each; the rest are
-  ;; written as zero) and its two f32 immediates as bit patterns.
+  ;; An op record: opcode, flags, its operands' view ids and integer immediates (at most six each; the rest are written as zero) and its two f32 immediates as bit patterns.
   (struct AmpkOp (opcode i64) (flags i64) (views (list i64)) (ints (list i64)) (f0 i64) (f1 i64))
 
   ;; A buffer entry (Appendix A.6): persistent flag, offset in the static region, size, alignment exponent.
@@ -209,8 +204,7 @@
   (def- put-fields ((b str) (fields (list (pair i64 i64)))) -> str
     (if (null fields) b (put-fields (bytes-patch-u32 b (car (car fields)) (cdr (car fields))) (cdr fields))))
 
-  ;; The spans' (offset . size) pairs and each tensor's (quant offset . scale offset), laid out in WEIGHTS:
-  ;; spans in index order on 16 KiB boundaries, arrays on 64-byte boundaries inside their span.
+  ;; The spans' (offset . size) pairs and each tensor's (quant offset . scale offset), laid out in WEIGHTS: spans in index order on 16 KiB boundaries, arrays on 64-byte boundaries inside their span.
   (def- layout-spans ((ts (list AmpkTensor)) (span i64) (nspans i64) (base i64) (spans (list (pair i64 i64)))
                       (offs (list (pair i64 i64)))) -> (pair (list (pair i64 i64)) (list (pair i64 i64)))
     (let* ((nt (len ts))
@@ -380,8 +374,7 @@
                                   (cat (str (ac/verdict-check v3)) (cat " at " (str (ac/verdict-where v3))))) z-res))
              (cons t (cons "" (cons pref (cons off-w (cons wsize fsize)))))))))))
 
-  ;; The ordered sections: META, TOKENIZER, TENSORS, PLAN, MEMPLAN, the unknown optional sections before
-  ;; WEIGHTS, WEIGHTS, then those after it (offsets assigned later).
+  ;; The ordered sections: META, TOKENIZER, TENSORS, PLAN, MEMPLAN, the unknown optional sections before WEIGHTS, WEIGHTS, then those after it (offsets assigned later).
   (def- section-list ((spec AmpkSpec) (tensors str) (weights str)) -> (list Sec)
     (append (append (list (make-sec 1 0 6 (ampkspec-meta spec) 0))
                     (if (fx= (len (ampkspec-tokenizer spec)) 0) nil (list (make-sec 6 0 6 (ampkspec-tokenizer spec) 0))))
@@ -425,8 +418,7 @@
         (body-bytes (cdr placed) (fx+ (sec-off s0) (len (sec-bytes s0)))
                     (cons (sec-bytes s0) (cons (zeros (fx- (sec-off s0) at0)) acc))))))
 
-  ;; The PLAN section (Appendix A.5): header, program descriptors, view records and op records; "" when plan-error
-  ;; refuses them (a PLAN unlike its META counts, which pack-ampk refuses).
+  ;; The PLAN section (Appendix A.5): header, program descriptors, view records and op records; "" when plan-error refuses them (a PLAN unlike its META counts, which pack-ampk refuses).
   (def plan-section ((programs (list AmpkProgram)) (views (list AmpkView)) (ops (list AmpkOp))) -> str
     (if (null (plan-error programs views ops))
       (bytes-concat (list (le32 (len programs)) (le32 (len ops)) (le32 (len views)) (le32 0)
@@ -439,8 +431,7 @@
   ;; Whether every element fits a u32.
   (def- all-u32-p ((xs (list i64))) -> bool (cond ((null xs) t) ((fits-p (car xs) 32) (all-u32-p (cdr xs))) (t nil)))
 
-  ;; Why the PLAN records cannot be written, or nil: every field within its width (offsets below 2^48), at most six
-  ;; operands and six integer immediates per op.
+  ;; Why the PLAN records cannot be written, or nil: every field within its width (offsets below 2^48), at most six operands and six integer immediates per op.
   (def plan-error ((programs (list AmpkProgram)) (views (list AmpkView)) (ops (list AmpkOp))) -> (? str)
     (cond
       ((not (programs-fit-p programs)) "a program field does not fit its u32")
@@ -505,15 +496,13 @@
   (def- nth-or ((xs (list i64)) (i i64)) -> i64
     (cond ((null xs) 0) ((fx= i 0) (car xs)) (t (nth-or (cdr xs) (fx- i 1)))))
 
-  ;; The MEMPLAN section (Appendix A.6): header with the static region size, buffer entries (ids are the table
-  ;; index) and role entries; "" when memplan-error refuses them.
+  ;; The MEMPLAN section (Appendix A.6): header with the static region size, buffer entries (ids are the table index) and role entries; "" when memplan-error refuses them.
   (def memplan-section ((region i64) (buffers (list AmpkBuffer)) (roles (list AmpkRole))) -> str
     (if (null (memplan-error region buffers roles))
       (bytes-concat (list (le64 region) (le16 (len buffers)) (le16 (len roles)) (le32 0) (buffer-records buffers 0 nil) (role-records roles nil)))
       ""))
 
-  ;; Why the MEMPLAN records cannot be written, or nil: the region, offsets and sizes below 2^48, at most 65,535
-  ;; buffers and roles, alignment exponents and buffer ids within u32, roles within u16.
+  ;; Why the MEMPLAN records cannot be written, or nil: the region, offsets and sizes below 2^48, at most 65,535 buffers and roles, alignment exponents and buffer ids within u32, roles within u16.
   (def memplan-error ((region i64) (buffers (list AmpkBuffer)) (roles (list AmpkRole))) -> (? str)
     (cond
       ((not (fits-p region 48)) "the static region size does not fit")
@@ -590,8 +579,7 @@
   (def- span-too-big-p ((ss (list (pair i64 i64)))) -> bool
     (cond ((null ss) nil) ((fx> (cdr (car ss)) 1073741824) t) (t (span-too-big-p (cdr ss)))))
 
-  ;; Why the unknown optional sections cannot be packed, or nil: kinds 7 to 2^32 - 1, each once, alignment
-  ;; exponents 6 to 16, at most 16 MiB together.
+  ;; Why the unknown optional sections cannot be packed, or nil: kinds 7 to 2^32 - 1, each once, alignment exponents 6 to 16, at most 16 MiB together.
   (def- extras-error ((xs (list AmpkExtra)) (seen (list i64)) (total i64)) -> (? str)
     (cond
       ((null xs) nil)
@@ -606,8 +594,7 @@
   ;; The number of unknown optional sections.
   (def- count-extras ((xs (list AmpkExtra)) (acc i64)) -> i64 (if (null xs) acc (count-extras (cdr xs) (fx+ acc 1))))
 
-  ;; The end of sections of the given (length . alignment exponent) placed in file order from META at 640, each
-  ;; at align_up(previous end): the file size, computed from the lengths alone, saturating at 2^48 on invalid/overflow.
+  ;; The end of sections of the given (length . alignment exponent) placed in file order from META at 640, each at align_up(previous end): the file size, computed from the lengths alone, saturating at 2^48 on invalid/overflow.
   (def layout-file-size ((lens (list (pair i64 i64)))) -> i64
     (if (null lens)
       640

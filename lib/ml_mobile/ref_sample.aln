@@ -34,8 +34,7 @@
   ;; Ordered f64 >= (false on NaN).
   (def- f64-ge ((a f64) (b f64)) -> bool (or (f64> a b) (f64= a b)))
 
-  ;; AMPK binary64 exponential mirroring `ampk_exp_f64` in `ext/ml_mobile/ampk_math.h` bit for bit:
-  ;; Cody-Waite range reduction + degree-13 Horner polynomial on [-ln(2)/2, ln(2)/2].
+  ;; AMPK binary64 exponential mirroring `ampk_exp_f64` in `ext/ml_mobile/ampk_math.h` bit for bit: Cody-Waite range reduction + degree-13 Horner polynomial on [-ln(2)/2, ln(2)/2].
   (def exp-f64 ((x f64)) -> f64
     (cond
       ((not (f64= x x)) x)
@@ -64,8 +63,7 @@
                 (p13 (f64+ (f64* p12 r) 1.0)))
            (scale-pow2-f64 p13 k)))))
 
-  ;; Section 7.7 step 7 Philox-4x32-10 draw: key = (seed-lo, seed-hi), counter = (pos-lo, pos-hi, 0, 0),
-  ;; u = ((w0 >> 6) * 2^27 + (w1 >> 5)) * 2^-53.
+  ;; Section 7.7 step 7 Philox-4x32-10 draw: key = (seed-lo, seed-hi), counter = (pos-lo, pos-hi, 0, 0), u = ((w0 >> 6) * 2^27 + (w1 >> 5)) * 2^-53.
   (def philox-u64-uniform ((seed-lo i64) (seed-hi i64) (pos-lo i64) (pos-hi i64)) -> f64
     (let* ((key (philox/rng-key seed-lo seed-hi))
            (ws (philox/philox-4x32-10 (list pos-lo pos-hi 0 0) key))
@@ -169,8 +167,7 @@
   (def- wrap-c-runs ((xs (list Cand)) (acc (list (list Cand)))) -> (list (list Cand))
     (if (null xs) acc (wrap-c-runs (cdr xs) (cons (list (car xs)) acc))))
 
-  ;; Unified single-pass scan (strict-types clean, single tail call): k=0 greedy, 1<=k<=64 threshold top-k, k<0 collect.
-  ;; Returns (status . (best-id . cands)).
+  ;; Unified single-pass scan (strict-types clean, single tail call): k=0 greedy, 1<=k<=64 threshold top-k, k<0 collect. Returns (status . (best-id . cands)).
   (def- sample-scan ((logits (list f64)) (mask (? (list bool))) (hset (? (map i64 bool))) (rp f64)
                      (id i64) (k i64) (sz i64) (best-id i64) (rv f64) (top (list Cand)))
     -> (pair i64 (pair i64 (list Cand)))
@@ -210,8 +207,7 @@
   (def- take-c ((xs (list Cand)) (k i64) (acc (list Cand))) -> (list Cand)
     (if (or (null xs) (fx<= k 0)) (reverse acc) (take-c (cdr xs) (fx- k 1) (cons (car xs) acc))))
 
-  ;; Section 7.7 parameter check + full sampling pipeline.
-  ;; Returns `(status . token-id)`: status 0 = AMPK_OK, 1 = AMPK_ERR_ARG, 5 = AMPK_ERR_NONFINITE, 9 = AMPK_ERR_MASKED.
+  ;; Section 7.7 parameter check + full sampling pipeline. Returns `(status . token-id)`: status 0 = AMPK_OK, 1 = AMPK_ERR_ARG, 5 = AMPK_ERR_NONFINITE, 9 = AMPK_ERR_MASKED.
   (def sample-step ((logits (list f64)) (mask (? (list bool))) (hist (list i64))
                     (temp f64) (top-k i64) (top-p f64) (min-p f64) (rp f64)
                     (seed-lo i64) (seed-hi i64) (pos-lo i64) (pos-hi i64)) -> (pair i64 i64)
