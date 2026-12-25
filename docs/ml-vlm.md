@@ -107,9 +107,9 @@ multimodal LLM prefill, and CUDA-Graph paged KV-cache decode in BF16) and `SigLI
 </picture>
 
 Measured on A100-SXM4-80GB as **unranked serving-configuration measurements** (full JSON in `bench/ml/vlm/results.json`). Each engine runs in its own native serving boundary with distinct inputs, generation policies, and timing APIs rather than identical matched-work harnesses:
-- **AlienVLM ([`bench/ml/vlm/bench_alien_vlm.cu`](../bench/ml/vlm/bench_alien_vlm.cu), invoked in interleaved `A1 -> B1 -> B2 -> A2` cuts by `run_a100_abba.py`):** Host `std::chrono::steady_clock` wall time from host RGB (`vlm_engine_encode_images` + `vlm_seq_alloc` + `vlm_engine_prefill` for TTFT, `vlm_engine_decode` with `ignore_eos=1` raw argmax for 63 decode tokens) using synthetic RGB frames and synthetic prompt IDs.
+- **AlienVLM ([`bench/ml/vlm/bench_alien_vlm.cu`](../bench/ml/vlm/bench_alien_vlm.cu), recorded in interleaved `A1 -> B1 -> B2 -> A2` cuts by the original `run_a100_abba.py`; new runs are orchestrated by [`run_a100_abba.aln`](../bench/ml/vlm/run_a100_abba.aln)):** Host `std::chrono::steady_clock` wall time from host RGB (`vlm_engine_encode_images` + `vlm_seq_alloc` + `vlm_engine_prefill` for TTFT, `vlm_engine_decode` with `ignore_eos=1` raw argmax for 63 decode tokens) using synthetic RGB frames and synthetic prompt IDs.
 - **PyTorch 2.11 SDPA and `torch.compile`
-  ([`bench/ml/vlm/run_a100_abba.py`](../bench/ml/vlm/run_a100_abba.py)):** Per-workload timing on
+  ([`bench/ml/vlm/run_a100_abba.py`](../bench/ml/vlm/run_a100_abba.py), now the thin rival worker invoked by [`run_a100_abba.aln`](../bench/ml/vlm/run_a100_abba.aln) for new runs):** Per-workload timing on
   preprocessed GPU tensors using HF processor tokenization: W1-W4 (Qwen2.5-VL-7B SDPA) use CUDA events on
   separate `max_new_tokens=1` TTFT and `max_new_tokens=64, min_new_tokens=64` E2E loops (where the recorded
   A100 run used stock `min_new_tokens=64` EOS masking and checkpoint default `repetition_penalty=1.05`;
@@ -213,6 +213,20 @@ make -C ext/ml/vlm hopper-test && ./ext/ml/vlm/test_vlm_sm90_ptx
 
 # 4. Run the GPU-free Pure-Alien PTX + ASan/UBSan-instrumented mock-driver C11 ABI suite (also wired into make verify-vlm)
 ./build/alien-run --lib-dir lib tests/ml/llm/m35_vlm_cuda_pure_aln_test.aln
+
+# 5. Run the GPU-free regression suite of the ABBA benchmark runner (also part of make test-ml-serve)
+./build/alien-run --lib-dir lib --lib-dir bench/ml/vlm --lib-dir tests/ml/vlm tests/ml/vlm/run_a100_abba_test.aln
 ```
+
+### ABBA Benchmark Against PyTorch
+
+[`run_a100_abba.aln`](../bench/ml/vlm/run_a100_abba.aln) orchestrates the interleaved `A1 -> B1 -> B2 -> A2` cuts on a Linux GPU host, running the compiled `bench_alien_vlm.cu` alongside the thin PyTorch/Transformers rival probe [`run_a100_abba.py`](../bench/ml/vlm/run_a100_abba.py), each cut in its own session with file-backed logs and bounded timeout, and atomically writes the medians JSON. Compile it to see live progress:
+
+```bash
+./build/alien --lib-dir lib --lib-dir bench/ml/vlm -O2 --file bench/ml/vlm/run_a100_abba.aln --bin run_a100_abba
+./run_a100_abba --bench-bin ./bench_alien_vlm --qwen-dir QWEN --siglip-dir SIGLIP --out-json abba.json
+```
+
+By default, PyTorch cuts execute `python3 bench/ml/vlm/run_a100_abba.py <qwen_dir> <siglip_dir>`. Use `--py-bin` and `--pt-script` to override the Python interpreter or worker script, `--cut-timeout-sec` to bound each cut (default `3600` seconds), or `--pt-bin` to point directly at a custom executable stand-in that prints the JSON schema described by `--help`.
 
 See [ALIEN-VLM-DESIGN.md](designs/ml/alien-vlm-design.md) for the full design specification, static arena byte ledgers, and hardware synchronization protocol.

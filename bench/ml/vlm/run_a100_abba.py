@@ -1,55 +1,10 @@
 #!/usr/bin/env python3
-"""Formal Interleaved ABBA Benchmark Suite for AlienVLM vs PyTorch (SDPA / compile) & vLLM (W1..W6).
-Pure-OSS script: all model and binary paths are passed via CLI flags."""
+"""Thin PyTorch/Transformers rival worker for bench/ml/vlm/run_a100_abba.aln (W1..W6)."""
 import argparse
 import json
 import math
-import os
-import re
 import statistics
-import subprocess
-import sys
 import time
-
-
-def parse_alien_bench(output: str) -> dict:
-    res = {}
-    for line in output.splitlines():
-        s = line.strip()
-        m = re.match(
-            r"^(W[1-4])\s+(.+?)\s+\|\s+ViT=\s*([0-9.]+)\s+ms\s+\|\s+TTFT=\s*([0-9.]+)\s+ms\s+\|\s+Dec63=\s*([0-9.]+)\s+ms\s+\(\s*([0-9.]+)\s+tok/s\)\s+\|\s+E2E=\s*([0-9.]+)\s+ms",
-            s,
-        )
-        if m:
-            res[m.group(1)] = {
-                "name": m.group(2).strip(),
-                "vit_ms": float(m.group(3)),
-                "ttft_ms": float(m.group(4)),
-                "dec63_ms": float(m.group(5)),
-                "dec_tok_s": float(m.group(6)),
-                "e2e_ms": float(m.group(7)),
-            }
-        m5 = re.match(r"^W5\s+(.+?)\s+\|\s+B=8 ViT=\s*([0-9.]+)\s+ms\s+\(\s*([0-9.]+)\s+img/s\)", s)
-        if m5:
-            res["W5"] = {"name": m5.group(1).strip(), "lat_ms": float(m5.group(2)), "img_s": float(m5.group(3))}
-        m6_1 = re.match(r"^W6\s+SigLIP\s+B=1\s+\|\s+Lat=\s*([0-9.]+)\s+ms\s+\(\s*([0-9.]+)\s+img/s\)", s)
-        if m6_1:
-            res["W6_B1"] = {"name": "SigLIP B=1", "lat_ms": float(m6_1.group(1)), "img_s": float(m6_1.group(2))}
-        m6_16 = re.match(r"^W6\s+SigLIP\s+B=16\s+\|\s+Lat=\s*([0-9.]+)\s+ms\s+\(\s*([0-9.]+)\s+img/s\)", s)
-        if m6_16:
-            res["W6_B16"] = {"name": "SigLIP B=16", "lat_ms": float(m6_16.group(1)), "img_s": float(m6_16.group(2))}
-    if len(res) != 7:
-        raise RuntimeError(f"Expected 7 AlienVLM benchmark rows (W1..W4, W5, W6_B1, W6_B16), parsed {sorted(res.keys())}")
-    for wk, row in res.items():
-        for fld, val in row.items():
-            if isinstance(val, (int, float)) and (not math.isfinite(val) or val <= 0.0):
-                raise RuntimeError(f"Invalid nonpositive/nonfinite AlienVLM metric {wk}.{fld}={val}")
-    return res
-
-
-def run_alien_once(bench_bin: str, qwen_dir: str, siglip_dir: str) -> dict:
-    proc = subprocess.run([bench_bin, qwen_dir, siglip_dir], check=True, capture_output=True, text=True)
-    return parse_alien_bench(proc.stdout)
 
 
 def run_pt_rivals(qwen_dir: str, siglip_dir: str) -> dict:
@@ -156,53 +111,24 @@ def run_pt_rivals(qwen_dir: str, siglip_dir: str) -> dict:
         dec = e2e - ttft
         if not math.isfinite(dec) or dec <= 0.0:
             raise RuntimeError(f"PyTorch {key} invalid derived decode duration: e2e={e2e} ttft={ttft}")
-        out["pt_sdpa"][key] = {
-            "ttft_ms": round(ttft, 2),
-            "dec63_ms": round(dec, 2),
-            "dec_tok_s": round(63000.0 / dec, 2),
-            "e2e_ms": round(e2e, 2),
-        }
+        out["pt_sdpa"][key] = {"ttft_ms": round(ttft, 2), "dec63_ms": round(dec, 2), "dec_tok_s": round(63000.0 / dec, 2), "e2e_ms": round(e2e, 2)}
     return out
 
 
-def main():
-    ap = argparse.ArgumentParser()
-    ap.add_argument("--bench-bin", required=True)
-    ap.add_argument("--qwen-dir", required=True)
-    ap.add_argument("--siglip-dir", required=True)
-    ap.add_argument("--out-json", required=True)
+def main() -> None:
+    ap = argparse.ArgumentParser(description="Thin PyTorch/Transformers rival worker for run_a100_abba.aln.")
+    ap.add_argument("pos_qwen", nargs="?")
+    ap.add_argument("pos_siglip", nargs="?")
+    ap.add_argument("--qwen-dir", dest="opt_qwen")
+    ap.add_argument("--siglip-dir", dest="opt_siglip")
     args = ap.parse_args()
-
-    print("[ABBA] Cut A1: AlienVLM...", flush=True)
-    a1 = run_alien_once(args.bench_bin, args.qwen_dir, args.siglip_dir)
-    print("[ABBA] Cut B1: PyTorch SDPA + torch.compile...", flush=True)
-    b1 = run_pt_rivals(args.qwen_dir, args.siglip_dir)
-    print("[ABBA] Cut B2: PyTorch SDPA + torch.compile...", flush=True)
-    b2 = run_pt_rivals(args.qwen_dir, args.siglip_dir)
-    print("[ABBA] Cut A2: AlienVLM...", flush=True)
-    a2 = run_alien_once(args.bench_bin, args.qwen_dir, args.siglip_dir)
-
-    def med_pair(d1, d2):
-        out = {}
-        for k in d1:
-            out[k] = {}
-            for fld, val in d1[k].items():
-                out[k][fld] = round(statistics.median([d1[k][fld], d2[k][fld]]), 3) if isinstance(val, (int, float)) else val
-        return out
-
-    result = {
-        "gpu": b1["gpu_name"],
-        "torch_version": b1["torch_version"],
-        "protocol": "ABBA_interleaved_A1_B1_B2_A2_median",
-        "alien_vlm": med_pair(a1, a2),
-        "alien_a1": a1,
-        "alien_a2": a2,
-        "pt_sdpa": med_pair(b1["pt_sdpa"], b2["pt_sdpa"]),
-        "pt_compile": med_pair(b1["pt_compile"], b2["pt_compile"]),
-    }
-    with open(args.out_json, "w") as f:
-        json.dump(result, f, indent=2)
-    print(json.dumps(result, indent=2))
+    if (args.pos_qwen is not None or args.pos_siglip is not None) and (args.opt_qwen is not None or args.opt_siglip is not None):
+        ap.error("pass either positional <qwen_dir> <siglip_dir> or --qwen-dir/--siglip-dir, not both")
+    qwen_dir = args.opt_qwen if args.opt_qwen is not None else args.pos_qwen
+    siglip_dir = args.opt_siglip if args.opt_siglip is not None else args.pos_siglip
+    if not qwen_dir or not siglip_dir:
+        ap.error("both qwen_dir and siglip_dir are required")
+    print(json.dumps(run_pt_rivals(qwen_dir, siglip_dir)), flush=True)
 
 
 if __name__ == "__main__":

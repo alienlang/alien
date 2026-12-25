@@ -6,6 +6,11 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
 
 ## Unreleased
 
+- Moved the [ABBA benchmark of AlienVLM against PyTorch](ml-vlm.md#abba-benchmark-against-pytorch) orchestration from
+  Python to Alien (`run_a100_abba.aln` + capability-free `run_a100_abba_core.aln`) and shrunk `run_a100_abba.py` in
+  place to the thin PyTorch/Transformers rival probe invoked by default (with `--py-bin`/`--pt-script` or `--pt-bin`
+  overrides). Malformed output ends the benchmark, bounded per-cut timeouts and session cleanup end leftover processes,
+  and pre-commit failures preserve the old results.
 - Fixed standalone Darwin Mach-O `(cli-args)` and `ALIEN_GC_STATS=1` stderr reporting, enabled Darwin
   `acr_allowed_cpus` oversubscription detection, added AArch64 TTAS `sched_yield` backoff in `rt_spin_lock`, and
   calibrated AArch64 ACR spin thresholds (`rt_acr_pool_lock`, `xa-acr-links-worker-spin`), improving `bench_mc_acr`

@@ -1,0 +1,794 @@
+;;; bench/ml/vlm/run_a100_abba_core.aln -- Pure half of the interleaved ABBA benchmark of AlienVLM and PyTorch.
+;;; Command line, parsers of what both programs print, medians, results JSON, report, file size limits, and the search
+;;; for the processes of a run. Compiles with --caps none. run_a100_abba.aln performs the effects.
+
+(module run_a100_abba_core
+  (export StrList Cli Help Bad Settings parse-args help-text
+          Plan plan-bench plan-torch plan-py plan-script plan-qwen plan-siglip plan-out plan-timeout-sec
+          invalid-out-path-p parse-ready
+          Row row-key row-name row-nums Rows parse-bench Rival rival-gpu rival-version rival-sdpa rival-compiled parse-rival
+          select median fixed round-to pair-medians same-host-error heading headings-size results-json report trim excerpt
+          count-p limit-admits output-admits
+          Proc make-proc proc-pid proc-ppid proc-sid proc-start proc-dead Procs parse-stat family)
+  (import result :as res)
+  (import sjson :as j)
+  (import unicode_utf8 :as utf8)
+
+  (type StrList (list str))
+  (type StrMap (map str str))
+  (type F64List (list f64))
+
+  ;; ---- Text ----
+
+  ;; True for ASCII whitespace.
+  (def- blank-p ((b i64)) -> bool
+    (or (fx= b 32) (and (fx>= b 9) (fx<= b 13))))
+
+  ;; Column of the first byte from column i that is not blank, or the length.
+  (def- skip-blanks ((s str) (i i64)) -> i64
+    (if (and (fx< i (len s)) (blank-p (byte s i))) (skip-blanks s (fx+ i 1)) i))
+
+  ;; Column after the last byte before column i that is not blank, or 0.
+  (def- before-blanks ((s str) (i i64)) -> i64
+    (if (and (fx> i 0) (blank-p (byte s (fx- i 1)))) (before-blanks s (fx- i 1)) i))
+
+  ;; Text without the blanks at both ends.
+  (def trim ((s str)) -> str
+    (let ((from (skip-blanks s 0))) (if (fx= from (len s)) "" (sub s from (before-blanks s (len s))))))
+
+  ;; Bytes of a text from column i with a space for each blank and "?" for each other byte that is not printable ASCII.
+  (def- printable ((s str) (i i64) (out !strbuf)) -> str
+    (if (fx>= i (len s))
+      (strbuf-to-str out)
+      (let ((b (byte s i)))
+        (printable s (fx+ i 1) (strbuf-push-byte! out (cond ((blank-p b) 32) ((and (fx> b 32) (fx< b 127)) b) (t 63)))))))
+
+  ;; End of the diagnostics of a program, at most 1000 bytes that are safe for a terminal.
+  (def excerpt ((s str)) -> str
+    (let ((tail (trim s)))
+      (printable tail (if (fx> (len tail) 1000) (fx- (len tail) 1000) 0) (strbuf-new 1000))))
+
+  ;; True when a list holds a string.
+  (def- member-p ((x str) (xs StrList)) -> bool
+    (and (not (null xs)) (or (equal (car xs) x) (member-p x (cdr xs)))))
+
+  ;; ---- Command line ----
+
+  ;; Checked settings. No program takes one of the paths for an option.
+  ;; When torch is non-empty, --pt-bin runs directly; otherwise py runs script.
+  (struct Plan (bench str) (torch str) (py str) (script str) (qwen str) (siglip str) (out str) (timeout-sec i64))
+
+  ;; Result of a command line.
+  (data Cli (Help) (Bad (msg str)) (Settings (plan Plan)))
+
+  ;; Required options.
+  (def- required-options () -> StrList
+    (list "--bench-bin" "--qwen-dir" "--siglip-dir" "--out-json"))
+
+  ;; All known options, each taking a value.
+  (def- options () -> StrList
+    (list "--bench-bin" "--pt-bin" "--py-bin" "--pt-script" "--qwen-dir" "--siglip-dir" "--out-json" "--cut-timeout-sec"))
+
+  ;; First option that is missing, or nil.
+  (def- missing ((names StrList) (given StrMap)) -> (? str)
+    (cond ((null names) nil) ((has given (car names)) (missing (cdr names) given)) (t (car names))))
+
+  ;; Path that starts with no dash.
+  (def- plain-path ((path str)) -> str
+    (if (string-eq-at path 0 "-") (cat "./" path) path))
+
+  ;; True when s contains any ASCII control byte (< 0x20 or 0x7f).
+  (def- has-ctrl-p ((s str) (i i64)) -> bool
+    (and (fx< i (len s))
+         (let ((b (byte s i)))
+           (or (fx< b 32) (fx= b 127) (has-ctrl-p s (fx+ i 1))))))
+
+  ;; True when path cannot name a regular file (empty, ASCII control byte, invalid RFC 3629 UTF-8, trailing "/", or "." / "..").
+  (def invalid-out-path-p ((path str)) -> bool
+    (let ((n (len path)))
+      (or (fx= n 0)
+          (has-ctrl-p path 0)
+          (not (fx= (utf8/valid-to path 0 n) n))
+          (string-eq-at path (fx- n 1) "/")
+          (equal path ".")
+          (equal path "..")
+          (and (fx>= n 2) (string-eq-at path (fx- n 2) "/."))
+          (and (fx>= n 3) (string-eq-at path (fx- n 3) "/..")))))
+
+  ;; Parse guard ready line "ready <dev> <ino>" into (cons dev ino), or nil when malformed.
+  (def parse-ready ((line str)) -> (? (pair int int))
+    (if (not (string-eq-at line 0 "ready "))
+      nil
+      (let* ((blank (string-find line " " 6))
+             (dev-s (if (fx< blank 0) "" (sub line 6 blank)))
+             (ino-s (if (fx< blank 0) "" (sub line (fx+ blank 1) (len line)))))
+        (if (and (count-p dev-s 18446744073709551615) (count-p ino-s 18446744073709551615))
+          (cons (string-to-number dev-s) (string-to-number ino-s))
+          nil))))
+
+  ;; Validate optional --cut-timeout-sec value, returning seconds in 1..86400 or -1 when invalid.
+  (def- parse-timeout ((raw str)) -> i64
+    (if (and (count-p raw 86400) (fx>= (int raw) 1)) (int raw) -1))
+
+  ;; Collect "--name VALUE" and "--name=VALUE". --out is short for --out-json. An error anywhere wins over help.
+  (def- scan-args ((args StrList) (given StrMap) (wants-help bool)) -> Cli
+    (if (null args)
+      (let* ((conflict (and (has given "--pt-bin") (or (has given "--py-bin") (has given "--pt-script"))))
+             (raw-to (map-get-or given "--cut-timeout-sec" "3600"))
+             (timeout-sec (parse-timeout raw-to))
+             (absent (missing (required-options) given))
+             (value (lambda ((name str)) -> str (plain-path (map-get-or given name ""))))
+             (has-pt (has given "--pt-bin")))
+        (cond (conflict (Bad "--pt-bin cannot be combined with --py-bin or --pt-script"))
+              ((fx< timeout-sec 1) (Bad (cat "invalid --cut-timeout-sec " (format-sexp raw-to) ", want integer 1 to 86400")))
+              (wants-help (Help))
+              ((not (null absent)) (Bad (cat "missing required option " absent)))
+              (t (Settings (make-plan (value "--bench-bin")
+                                      (if has-pt (value "--pt-bin") "")
+                                      (if has-pt "" (plain-path (map-get-or given "--py-bin" "python3")))
+                                      (if has-pt "" (plain-path (map-get-or given "--pt-script" "bench/ml/vlm/run_a100_abba.py")))
+                                      (value "--qwen-dir")
+                                      (value "--siglip-dir")
+                                      (map-get-or given "--out-json" "")
+                                      timeout-sec)))))
+      (let* ((arg (car args)) (rest (cdr args)) (eq-at (string-find arg "=" 0)) (joined (fx>= eq-at 0))
+             (typed (if joined (sub arg 0 eq-at) arg)) (flag (if (equal typed "--out") "--out-json" typed))
+             (value (if joined (sub arg (fx+ eq-at 1) (len arg)) (list-head-or rest ""))))
+        (cond
+          ((or (equal arg "--help") (equal arg "-h")) (scan-args rest given t))
+          ((not (member-p flag (options))) (Bad (cat "unknown argument " (format-sexp arg))))
+          ((has given flag) (Bad (cat "repeated option " flag)))
+          ((or (equal value "") (and (not joined) (string-eq-at value 0 "-"))) (Bad (cat "missing value of " typed)))
+          (t (scan-args (if joined rest (cdr rest)) (put given flag value) wants-help))))))
+
+  ;; Parse the arguments after the program name.
+  (def parse-args ((args StrList)) -> Cli
+    (scan-args args (map) nil))
+
+  ;; Help text.
+  (def help-text () -> str
+    (cat "usage: run_a100_abba.aln [-h] --bench-bin PROGRAM [--pt-bin PROGRAM | [--py-bin PROGRAM] [--pt-script FILE]]\n"
+         "                         [--cut-timeout-sec SECONDS] --qwen-dir DIR --siglip-dir DIR --out-json FILE\n\n"
+         "Benchmark AlienVLM (A) and PyTorch (B) in the order A1 B1 B2 A2, so that a linear drift of the GPU cancels out,\n"
+         "and write the medians of both cuts of each program.\n\n"
+         "  -h, --help                 show this help and exit\n"
+         "  --bench-bin PROGRAM        compiled bench_alien_vlm.cu\n"
+         "  --pt-bin PROGRAM           direct PyTorch benchmark executable (conflicts with --py-bin / --pt-script)\n"
+         "  --py-bin PROGRAM           Python interpreter for the rival worker (default: python3)\n"
+         "  --pt-script FILE           PyTorch rival worker script (default: bench/ml/vlm/run_a100_abba.py)\n"
+         "  --cut-timeout-sec SECONDS  per-cut wall-clock timeout in seconds, 1..86400 (default: 3600)\n"
+         "  --qwen-dir DIR             Qwen2.5-VL-7B checkpoint\n"
+         "  --siglip-dir DIR           SigLIP-SO400M-384 checkpoint\n"
+         "  --out-json FILE            results JSON, replaced atomically, mode 0644 less the umask; also spelled --out.\n"
+         "                             Its directory must exist. No directory of the path may be a symbolic link, and each\n"
+         "                             must be readable\n\n"
+         "By default, PyTorch cuts run: python3 bench/ml/vlm/run_a100_abba.py <qwen_dir> <siglip_dir>.\n"
+         "A program without a slash is looked up in PATH. A value that starts with a dash must be given as --qwen-dir=-x.\n"
+         "Repeated or conflicting options are errors.\n\n"
+         "The PyTorch benchmark prints a JSON object at the end of its output:\n"
+         "  {\"gpu_name\": TEXT, \"torch_version\": TEXT, \"pt_sdpa\": {ROWS}, \"pt_compile\": {ROWS}}\n"
+         "pt_sdpa has the rows W6_B1, W6_B16, W5, W1, W2, W3 and W4, and pt_compile has W6_B1 and W6_B16. A row holds medians:\n"
+         "  W5, W6_B1, W6_B16:  {\"lat_ms\": X, \"img_s\": X}\n"
+         "  W1 to W4:           {\"ttft_ms\": X, \"dec63_ms\": X, \"dec_tok_s\": X, \"e2e_ms\": X}\n"
+         "or the samples, from which the medians and rates are computed:\n"
+         "  W5, W6_B1, W6_B16:  {\"lat_ms\": [X, ...]}\n"
+         "  W1 to W4:           {\"ttft_ms\": [X, ...], \"e2e_ms\": [X, ...]}\n\n"
+         "exit status: 0 success; 1 a failed cut, check or write; 2 a bad command line\n"))
+
+  ;; ---- Numbers ----
+
+  ;; Measurement from 0.001 to 1e9, or nil. Medians, rates and ratios of such numbers are finite and exact to round.
+  (def- (measure a) ((x a)) -> (? f64)
+    (if (or (numberp x) (f64p x))
+      (let ((v (f64 x))) (if (or (f64< v 0.001) (f64> v 1000000000.0)) nil v))
+      nil))
+
+  ;; Exact base^exp for exp >= 0 using binary exponentiation.
+  (def- pow-int ((base int) (exp i64) (acc int)) -> int
+    (cond ((fx<= exp 0) acc)
+          ((fx= (fxand exp 1) 1) (pow-int (* base base) (fxshr exp 1) (* acc base)))
+          (t (pow-int (* base base) (fxshr exp 1) acc))))
+
+  ;; num / 2^shift rounded to the nearest integer, ties to even, for num >= 0 and shift > 0.
+  (def- half-even ((num int) (shift i64)) -> int
+    (let* ((d (pow-int 2 shift 1))
+           (q (/ num d))
+           (twice (* 2 (mod num d))))
+      (if (or (> twice d) (and (= twice d) (= (mod q 2) 1))) (+ q 1) q)))
+
+  ;; Append count ASCII '0' bytes onto out.
+  (def- push-zeros ((count i64) (out !strbuf)) -> str
+    (if (fx<= count 0) (strbuf-to-str out) (push-zeros (fx- count 1) (strbuf-push-byte! out 48))))
+
+  ;; Zero-padding prefix of count ASCII '0' characters.
+  (def- pad-zeros ((count i64)) -> str
+    (if (fx<= count 0) "" (push-zeros count (strbuf-new count))))
+
+  ;; Format a positive finite f64 with exact binary rounding (ties to even), attaching "-" only when rounded magnitude > 0.
+  (def- fixed-mag ((x f64) (places i64) (neg bool)) -> str
+    (let* ((bits (f64->bits x))
+           (e (/ bits 4503599627370496))
+           (ei (if (fixnump e) e 0))
+           (scale
+             (cond
+               ((fx<= places 0) 1)
+               ((fx= places 2) 100)
+               ((fx= places 3) 1000)
+               (t (pow-int 10 places 1)))))
+      (if (fx>= ei 2047)
+        (cond
+          ((not (f64= x x)) "nan")
+          (neg "-inf")
+          (t "inf"))
+        (let* ((mant (+ (mod bits 4503599627370496) (if (fx= ei 0) 0 4503599627370496)))
+               (n (cond
+                    ((fx= ei 0) (half-even (* scale mant) 1074))
+                    ((fx>= ei 1075) (* scale (* mant (pow-int 2 (fx- ei 1075) 1))))
+                    (t (half-even (* scale mant) (fx- 1075 ei)))))
+               (frac (str (mod n scale)))
+               (body (if (fx<= places 0)
+                       (str (/ n scale))
+                       (cat (str (/ n scale)) "." (pad-zeros (fx- places (len frac))) frac))))
+          (if (and neg (> n 0)) (cat "-" body) body)))))
+
+  ;; Decimal text of finite x with places digits after ".", normalizing -0.0 -> +0.0 and rounding once like Python.
+  (def fixed ((x f64) (places i64)) -> str
+    (cond
+      ((not (f64= x x)) "nan")
+      ((f64= x 0.0) (if (fx<= places 0) "0" (cat "0." (pad-zeros places))))
+      ((f64< x 0.0) (fixed-mag (f64- 0.0 x) places t))
+      (t (fixed-mag x places nil))))
+
+  ;; Number nearest to that text, normalizing -0.0 -> +0.0.
+  (def round-to ((x f64) (places i64)) -> f64
+    (let ((r (j/decode (fixed x places))))
+      (if (and (eq (car r) 'ok) (or (f64p (cdr r)) (numberp (cdr r))))
+        (let ((v (f64 (cdr r)))) (if (f64= v 0.0) 0.0 v))
+        0.0)))
+
+  ;; Insert into an ascending list of at most five numbers.
+  (def- insert ((x f64) (xs F64List)) -> F64List
+    (if (or (null xs) (not (f64> x (car xs)))) (cons x xs) (cons (car xs) (insert x (cdr xs)))))
+
+  ;; Sort at most five numbers.
+  (def- sorted ((xs F64List) (acc F64List)) -> F64List
+    (if (null xs) acc (sorted (cdr xs) (insert (car xs) acc))))
+
+  ;; Medians of groups of five. group holds the n sorted numbers of the current one.
+  (def- group-medians ((xs F64List) (group F64List) (n i64) (acc F64List)) -> F64List
+    (cond ((fx= n 5) (group-medians xs nil 0 (cons (nth 2 group) acc)))
+          ((null xs) (if (fx= n 0) acc (cons (nth (fx/ n 2) group) acc)))
+          (t (group-medians (cdr xs) (insert (car xs) group) (fx+ n 1) acc))))
+
+  ;; Split numbers around a pivot and continue in the part that holds rank k.
+  (def- narrow ((xs F64List) (pivot f64) (k i64) (less F64List) (nless i64) (nequal i64) (more F64List)) -> f64
+    (cond ((null xs)
+           (cond ((fx< k nless) (select less k))
+                 ((fx< k (fx+ nless nequal)) pivot)
+                 (t (select more (fx- k (fx+ nless nequal))))))
+          ((f64< (car xs) pivot) (narrow (cdr xs) pivot k (cons (car xs) less) (fx+ nless 1) nequal more))
+          ((f64> (car xs) pivot) (narrow (cdr xs) pivot k less nless nequal (cons (car xs) more)))
+          (t (narrow (cdr xs) pivot k less nless (fx+ nequal 1) more))))
+
+  ;; Number of rank k, from 0, in ascending order. The median of medians is the pivot, so the worst case is linear.
+  (def select ((xs F64List) (k i64)) -> f64
+    (if (fx<= (length xs) 5)
+      (nth k (sorted xs nil))
+      (let ((medians (group-medians xs nil 0 nil)))
+        (narrow xs (select medians (fx/ (length medians) 2)) k nil 0 0 nil))))
+
+  ;; Median of a nonempty list, the mean of the middle two for an even count.
+  (def median ((xs F64List)) -> f64
+    (let* ((n (length xs)) (mid (fx/ n 2)))
+      (if (fx= (fxmod n 2) 1) (select xs mid) (f64/ (f64+ (select xs (fx- mid 1)) (select xs mid)) 2.0))))
+
+  ;; ---- Rows ----
+
+  ;; Measurements of a workload by name, in the order of the results. PyTorch rows have the name "".
+  (struct Row (key str) (name str) (nums (list (pair str f64))))
+  (type Rows (list Row))
+
+  ;; Row of a key, or nil.
+  (def- find-row ((key str) (rows Rows)) -> (? Row)
+    (cond ((null rows) nil) ((equal (row-key (car rows)) key) (car rows)) (t (find-row key (cdr rows)))))
+
+  ;; Measurement of a row, or 0 when it has none of that name.
+  (def- num-of ((field str) (nums (list (pair str f64)))) -> f64
+    (cond ((null nums) 0.0) ((equal (car (car nums)) field) (cdr (car nums))) (t (num-of field (cdr nums)))))
+
+  ;; ---- Output of bench_alien_vlm.cu ----
+
+  ;; Column after the digits and dots from column i.
+  (def- numeral-end ((s str) (i i64)) -> i64
+    (if (and (fx< i (len s)) (or (fx= (byte s i) 46) (and (fx>= (byte s i) 48) (fx<= (byte s i) 57)))) (numeral-end s (fx+ i 1)) i))
+
+  ;; Numerals of a line that has the given form from column i, or nil. In a form, "_" stands for blanks, "~" for blanks or
+  ;; nothing, "#" for a numeral, and any other byte for itself. No two of these can match the same byte, so there is
+  ;; nothing to try again.
+  (def- match-form ((s str) (i i64) (form str) (k i64) (acc StrList)) -> (? StrList)
+    (if (fx= k (len form))
+      (reverse acc)
+      (let ((want (byte form k)))
+        (cond
+          ((or (fx= want 95) (fx= want 126))
+           (let ((next (skip-blanks s i))) (if (and (fx= want 95) (fx= next i)) nil (match-form s next form (fx+ k 1) acc))))
+          ((fx= want 35)
+           (let ((next (numeral-end s i))) (if (fx= next i) nil (match-form s next form (fx+ k 1) (cons (sub s i next) acc)))))
+          ((and (fx< i (len s)) (fx= (byte s i) want)) (match-form s (fx+ i 1) form (fx+ k 1) acc))
+          (t nil)))))
+
+  ;; Workload, its name and its numerals.
+  (struct Raw (key str) (name str) (numerals StrList))
+
+  ;; Raw row of a line whose name ends before the first "|", from column i, at which the rest has the given form, or nil.
+  ;; A form spans at most four bars, so each byte is read a bounded number of times.
+  (def- named-row ((s str) (from i64) (i i64) (form str)) -> (? Raw)
+    (let ((bar (string-find s "|" i)))
+      (if (fx< bar 0)
+        nil
+        (let* ((end (before-blanks s bar)) (found (if (fx> end from) (match-form s end form 0 nil) nil)))
+          (if (null found) (named-row s from (fx+ bar 1) form) (make-raw (sub s 0 2) (sub s from end) found))))))
+
+  ;; Raw row of a W6 line for one batch size, or nil.
+  (def- siglip-row ((s str) (key str) (name str)) -> (? Raw)
+    (let ((found (match-form s 0 (cat "W6_SigLIP_" (sub name 7 (len name)) "_|_Lat=~#_ms_(~#_img/s)") 0 nil)))
+      (if (null found) nil (make-raw key name found))))
+
+  ;; Raw row of a line without outer blanks, or nil for any other line.
+  (def- read-row ((s str)) -> (? Raw)
+    (let ((from (skip-blanks s 2)) (digit (if (and (fx> (len s) 2) (string-eq-at s 0 "W")) (byte s 1) 0)))
+      (cond ((or (fx= from 2) (fx< digit 49) (fx> digit 54)) nil)
+            ((fx< digit 53) (named-row s from from "_|_ViT=~#_ms_|_TTFT=~#_ms_|_Dec63=~#_ms_(~#_tok/s)_|_E2E=~#_ms"))
+            ((fx= digit 53) (named-row s from from "_|_B=8 ViT=~#_ms_(~#_img/s)"))
+            (t (or (siglip-row s "W6_B1" "SigLIP B=1") (siglip-row s "W6_B16" "SigLIP B=16"))))))
+
+  ;; Value of a numeral with at most one dot and 64 bytes, or nil when it is malformed or out of range. The JSON decoder
+  ;; rounds correctly, but wants a digit on both sides of the dot and no leading zeros.
+  (def- numeral-value ((s str)) -> (? f64)
+    (let* ((dot (string-find s "." 0)) (end (if (fx< dot 0) (len s) dot)) (from (skip-zeros s 0 end)))
+      (if (or (fx> (len s) 64) (equal s ".") (fx>= (if (fx< dot 0) dot (string-find s "." (fx+ dot 1))) 0))
+        nil
+        (let ((r (j/decode (cat (if (fx= from end) "0" (sub s from end)) "." (if (fx< dot 0) "" (sub s (fx+ dot 1) (len s))) "0"))))
+          (if (eq (car r) 'ok) (measure (cdr r)) nil)))))
+
+  ;; Column of the first byte from column i that is not "0", or end.
+  (def- skip-zeros ((s str) (i i64) (end i64)) -> i64
+    (if (and (fx< i end) (fx= (byte s i) 48)) (skip-zeros s (fx+ i 1) end) i))
+
+  ;; Fields of a workload of the Alien benchmark.
+  (def- alien-fields ((key str)) -> StrList
+    (if (fx< (byte key 1) 53) (list "vit_ms" "ttft_ms" "dec63_ms" "dec_tok_s" "e2e_ms") (list "lat_ms" "img_s")))
+
+  ;; Check the numerals of a row and give them names.
+  (def- row-of ((raw Raw) (fields StrList) (numerals StrList) (acc (list (pair str f64)))) -> (res/Result Row str)
+    (if (or (null fields) (null numerals))
+      (res/Ok (make-row (raw-key raw) (raw-name raw) (reverse acc)))
+      (let ((x (numeral-value (car numerals))))
+        (if (null x)
+          (res/Err (cat "invalid AlienVLM metric " (raw-key raw) "." (car fields) "=" (excerpt (car numerals)) ", want 0.001 to 1e9"))
+          (row-of raw (cdr fields) (cdr numerals) (cons (cons (car fields) x) acc))))))
+
+  ;; Workloads of the Alien benchmark in the order of its output.
+  (def- alien-keys () -> StrList
+    (list "W1" "W2" "W3" "W4" "W5" "W6_B1" "W6_B16"))
+
+  ;; Rows of keys that a map has, in order.
+  (def- in-order ((keys StrList) (rows (map str Row)) (acc Rows)) -> Rows
+    (if (null keys)
+      (reverse acc)
+      (let ((row (map-get-or rows (car keys) nil))) (in-order (cdr keys) rows (if (null row) acc (cons row acc))))))
+
+  ;; Keys of rows.
+  (def- keys-of ((rows Rows) (acc StrList)) -> StrList
+    (if (null rows) (reverse acc) (keys-of (cdr rows) (cons (row-key (car rows)) acc))))
+
+  ;; Read all lines from column i. Other lines are allowed, but no second row of a workload.
+  (def- read-lines ((text str) (i i64) (rows (map str Row))) -> (res/Result Rows str)
+    (if (fx>= i (len text))
+      (let ((all (in-order (alien-keys) rows nil)))
+        (if (fx= (map-len rows) 7)
+          (res/Ok all)
+          (res/Err (cat "expected 7 AlienVLM benchmark rows (W1..W4, W5, W6_B1, W6_B16), parsed [" (string-join (keys-of all nil) ", ") "]"))))
+      (let* ((nl (string-find text "\n" i)) (end (if (fx< nl 0) (len text) nl)) (raw (read-row (trim (sub text i end)))))
+        (cond
+          ((null raw) (read-lines text (fx+ end 1) rows))
+          ((has rows (raw-key raw)) (res/Err (cat "repeated AlienVLM benchmark row " (raw-key raw))))
+          ((not (equal (excerpt (raw-name raw)) (raw-name raw))) (res/Err (cat "invalid name of AlienVLM benchmark row " (raw-key raw))))
+          (t (match (row-of raw (alien-fields (raw-key raw)) (raw-numerals raw) nil)
+               ((res/Err e) (res/Err e))
+               ((res/Ok row) (read-lines text (fx+ end 1) (put rows (row-key row) row)))))))))
+
+  ;; Rows of all workloads in the output of the Alien benchmark.
+  (def parse-bench ((text str)) -> (res/Result Rows str)
+    (read-lines text 0 (map)))
+
+  ;; ---- Output of the PyTorch benchmark ----
+
+  ;; Erase the static type at the heterogeneous JSON boundary.
+  (def- (node a b) ((x a)) -> b
+    (let ((i 1)) (vec-ref (vec 0 x) i)))
+
+  ;; Member of a decoded object, or nil when it is absent. JSON null is not nil.
+  (def- (member-of v b) ((doc (map str v)) (key str)) -> b
+    (node (map-get-or doc key nil)))
+
+  ;; Text from the last line that starts with "{", searching upwards from column i, or nil. Lines within an indented
+  ;; object start with a blank or "}".
+  (def- last-object ((text str) (i i64)) -> (? str)
+    (cond ((fx< i 0) nil)
+          ((and (fx= (byte text i) 123) (or (fx= i 0) (fx= (byte text (fx- i 1)) 10))) (sub text i (len text)))
+          (t (last-object text (fx- i 1)))))
+
+  ;; Workload with its number of images, or 0 when it generates tokens.
+  (struct Spec (key str) (images i64))
+  (type Specs (list Spec))
+
+  ;; Rows of pt_compile and of pt_sdpa in the order of the results.
+  (def- compiled-specs () -> Specs
+    (list (make-spec "W6_B1" 1) (make-spec "W6_B16" 16)))
+  (def- sdpa-specs () -> Specs
+    (append (compiled-specs)
+            (list (make-spec "W5" 8) (make-spec "W1" 0) (make-spec "W2" 0) (make-spec "W3" 0) (make-spec "W4" 0))))
+
+  ;; Samples from column i of an array in reverse order, or nil when one is invalid or there is none.
+  (def- (samples v) ((xs (vec v)) (i i64) (acc F64List)) -> (? F64List)
+    (if (fx= i (len xs))
+      acc
+      (let ((x (measure (at xs i)))) (if (null x) nil (samples xs (fx+ i 1) (cons x acc))))))
+
+  ;; Median of the samples of a field, or nil when they are no array of measurements.
+  (def- (sampled v) ((doc (map str v)) (field str)) -> (? f64)
+    (let* ((xs (member-of doc field)) (all (if (vecp xs) (samples (node xs) 0 nil) nil))) (if (null all) nil (median all))))
+
+  ;; Medians that are given for fields, or nil when one is invalid.
+  (def- (given-nums v) ((doc (map str v)) (fields StrList) (acc (list (pair str f64)))) -> (? (list (pair str f64)))
+    (if (null fields)
+      (reverse acc)
+      (let ((x (measure (member-of doc (car fields))))) (if (null x) nil (given-nums doc (cdr fields) (cons (cons (car fields) x) acc))))))
+
+  ;; Medians and rate of an encoder workload from its samples, rounded as before.
+  (def- (encoder-nums v) ((doc (map str v)) (images i64)) -> (? (list (pair str f64)))
+    (let ((ms (sampled doc "lat_ms")))
+      (if (null ms) nil (list (cons "lat_ms" (round-to ms 3)) (cons "img_s" (round-to (f64/ (f64 (fx* images 1000)) ms) 2))))))
+
+  ;; Medians and rate of a generating workload from its samples, rounded as before. Decoding takes the time after the
+  ;; first token, which must be positive.
+  (def- (decoder-nums v) ((doc (map str v))) -> (? (list (pair str f64)))
+    (let* ((ttft (sampled doc "ttft_ms")) (e2e (sampled doc "e2e_ms"))
+           (dec (if (or (null ttft) (null e2e)) nil (measure (f64- e2e ttft)))))
+      (if (or (null ttft) (null e2e) (null dec))
+        nil
+        (list (cons "ttft_ms" (round-to ttft 2)) (cons "dec63_ms" (round-to dec 2)) (cons "dec_tok_s" (round-to (f64/ 63000.0 dec) 2))
+              (cons "e2e_ms" (round-to e2e 2))))))
+
+  ;; Measurements of a row, which holds either all medians or all samples and nothing else, or nil.
+  (def- (rival-nums v) ((doc (map str v)) (images i64)) -> (? (list (pair str f64)))
+    (let ((encoder (fx> images 0)))
+      (cond ((fx= (map-len doc) (if encoder 1 2)) (if encoder
+                                                    (if (vecp (member-of doc "lat_ms")) (encoder-nums doc images) nil)
+                                                    (decoder-nums doc)))
+            ((fx= (map-len doc) (if encoder 2 4))
+             (given-nums doc (if encoder (list "lat_ms" "img_s") (list "ttft_ms" "dec63_ms" "dec_tok_s" "e2e_ms")) nil))
+            (t nil))))
+
+  ;; Rows of an object that has exactly the given ones.
+  (def- (rival-rows v) ((arm str) (doc (map str v)) (specs Specs) (left i64) (acc Rows)) -> (res/Result Rows str)
+    (if (null specs)
+      (if (fx= left 0) (res/Ok (reverse acc)) (res/Err (cat "has an unknown row in " arm)))
+      (let* ((key (spec-key (car specs))) (row (member-of doc key)) (nums (if (mapp row) (rival-nums (node row) (spec-images (car specs))) nil)))
+        (if (null nums)
+          (res/Err (cat "has no valid row " key " in " arm))
+          (rival-rows arm doc (cdr specs) (fx- left 1) (cons (make-row key "" nums) acc))))))
+
+  ;; Rows of a member of the result.
+  (def- (rival-arm v) ((doc (map str v)) (arm str) (specs Specs)) -> (res/Result Rows str)
+    (let ((x (member-of doc arm)))
+      (if (mapp x) (let (((rows (map str v)) (node x))) (rival-rows arm rows specs (map-len rows) nil)) (res/Err (cat "has no object " arm)))))
+
+  ;; Result of a PyTorch cut.
+  (struct Rival (gpu str) (version str) (sdpa Rows) (compiled Rows))
+
+  ;; Check a decoded result.
+  (def- (rival-of v) ((doc (map str v))) -> (res/Result Rival str)
+    (let ((gpu (member-of doc "gpu_name")) (version (member-of doc "torch_version")))
+      (cond
+        ((not (and (stringp gpu) (stringp version))) (res/Err "has no text gpu_name or torch_version"))
+        ((not (fx= (map-len doc) 4)) (res/Err "has unknown members"))
+        (t (match (rival-arm doc "pt_sdpa" (sdpa-specs))
+             ((res/Err e) (res/Err e))
+             ((res/Ok sdpa)
+              (match (rival-arm doc "pt_compile" (compiled-specs))
+                ((res/Err e) (res/Err e))
+                ((res/Ok compiled) (res/Ok (make-rival (node gpu) (node version) sdpa compiled))))))))))
+
+  ;; Result in the output of the PyTorch benchmark. It is the last object that starts a line, and nothing may follow it.
+  ;; The decoder rejects repeated members and numbers that are not finite.
+  (def parse-rival ((text str)) -> (res/Result Rival str)
+    (let ((last (last-object text (fx- (len text) 1))))
+      (if (null last)
+        (res/Err "printed no JSON object")
+        (let ((r (j/decode (trim last))))
+          (cond ((not (eq (car r) 'ok)) (res/Err (cat "printed invalid JSON: " (excerpt (node (cdr r))))))
+                (t (match (rival-of (node (cdr r)))
+                     ((res/Err e) (res/Err (cat "printed a result that " e)))
+                     ((res/Ok rival) (res/Ok rival)))))))))
+
+  ;; ---- Results ----
+
+  ;; Line that announces a cut.
+  (def heading ((cut str)) -> str
+    (cat "[ABBA] Cut " cut ": " (if (string-eq-at cut 0 "A") "AlienVLM" "PyTorch SDPA + torch.compile") "...\n"))
+
+  ;; Size of these lines for all cuts.
+  (def headings-size () -> i64
+    (fx* 2 (fx+ (len (heading "A1")) (len (heading "B1")))))
+
+  ;; Error for PyTorch cuts of different GPUs or versions, whose medians would describe neither, or nil.
+  (def same-host-error ((b1 Rival) (b2 Rival)) -> (? str)
+    (if (and (equal (rival-gpu b1) (rival-gpu b2)) (equal (rival-version b1) (rival-version b2)))
+      nil
+      "cuts B1 and B2 report different GPUs or PyTorch versions"))
+
+  ;; Medians of the measurements of two cuts, rounded to three places. Both have the same fields.
+  (def- pair-nums ((xs (list (pair str f64))) (ys (list (pair str f64))) (acc (list (pair str f64)))) -> (list (pair str f64))
+    (if (or (null xs) (null ys))
+      (reverse acc)
+      (pair-nums (cdr xs) (cdr ys) (cons (cons (car (car xs)) (round-to (median (list (cdr (car xs)) (cdr (car ys)))) 3)) acc))))
+
+  ;; Medians of the rows of two cuts, which have the same order.
+  (def pair-medians ((one Rows) (two Rows)) -> Rows
+    (if (or (null one) (null two))
+      nil
+      (cons (make-row (row-key (car one)) (row-name (car one)) (pair-nums (row-nums (car one)) (row-nums (car two)) nil))
+            (pair-medians (cdr one) (cdr two)))))
+
+  ;; Measurements as JSON members.
+  (def- num-members ((nums (list (pair str f64))) (acc StrList)) -> StrList
+    (if (null nums) (reverse acc) (num-members (cdr nums) (cons (cat (j/encode (car (car nums))) ":" (j/encode (cdr (car nums)))) acc))))
+
+  ;; One line of JSON for each row.
+  (def- row-lines ((rows Rows) (acc StrList)) -> StrList
+    (if (null rows)
+      (reverse acc)
+      (let* ((row (car rows)) (members (num-members (row-nums row) nil))
+             (all (if (equal (row-name row) "") members (cons (cat "\"name\":" (j/encode (row-name row))) members))))
+        (row-lines (cdr rows) (cons (cat "    " (j/encode (row-key row)) ": {" (string-join all ",") "}") acc)))))
+
+  ;; Member of the results that holds rows.
+  (def- rows-member ((name str) (rows Rows)) -> str
+    (cat ",\n  \"" name "\": {\n" (string-join (row-lines rows nil) ",\n") "\n  }"))
+
+  ;; Results of all cuts with one line per workload. Members, their order and numbers are those of the former Python script.
+  (def results-json ((a1 Rows) (b1 Rival) (b2 Rival) (a2 Rows)) -> str
+    (cat "{\n  \"gpu\": " (j/encode (rival-gpu b1)) ",\n  \"torch_version\": " (j/encode (rival-version b1))
+         ",\n  \"protocol\": \"ABBA_interleaved_A1_B1_B2_A2_median\""
+         (rows-member "alien_vlm" (pair-medians a1 a2)) (rows-member "alien_a1" a1) (rows-member "alien_a2" a2)
+         (rows-member "pt_sdpa" (pair-medians (rival-sdpa b1) (rival-sdpa b2)))
+         (rows-member "pt_compile" (pair-medians (rival-compiled b1) (rival-compiled b2))) "\n}\n"))
+
+  ;; Time of an engine and its ratio to that of AlienVLM, or "" without such a row.
+  (def- against ((name str) (key str) (field str) (alien f64) (rows Rows)) -> str
+    (let ((row (find-row key rows)))
+      (if (null row)
+        ""
+        (let ((ms (num-of field (row-nums row)))) (cat "; " name " " (fixed ms 3) " ms (" (fixed (f64/ ms alien) 3) "x)")))))
+
+  ;; One line for each workload.
+  (def- report-lines ((alien Rows) (sdpa Rows) (compiled Rows) (acc StrList)) -> str
+    (if (null alien)
+      (string-join (reverse acc) "")
+      (let* ((row (car alien)) (key (row-key row)) (field (if (fx< (byte key 1) 53) "e2e_ms" "lat_ms")) (ms (num-of field (row-nums row))))
+        (report-lines (cdr alien) sdpa compiled
+          (cons (cat "[ABBA] " key " " field ": AlienVLM " (fixed ms 3) " ms" (against "PyTorch SDPA" key field ms sdpa)
+                     (against "torch.compile" key field ms compiled) "\n")
+                acc)))))
+
+  ;; Medians for people, with the ratio of each PyTorch time to that of AlienVLM.
+  (def report ((a1 Rows) (b1 Rival) (b2 Rival) (a2 Rows)) -> str
+    (cat "[ABBA] Medians of both cuts. The engines run in different serving setups, so a ratio is not a ranking.\n"
+         (report-lines (pair-medians a1 a2) (pair-medians (rival-sdpa b1) (rival-sdpa b2))
+           (pair-medians (rival-compiled b1) (rival-compiled b2)) nil)))
+
+  ;; ---- File size limit ----
+
+  ;; True when all bytes from column i are decimal digits.
+  (def- digits-p ((s str) (i i64)) -> bool
+    (or (fx>= i (len s)) (and (fx>= (byte s i) 48) (fx<= (byte s i) 57) (digits-p s (fx+ i 1)))))
+
+  ;; True for 1 to 20 decimal digits, enough for any unsigned 64-bit number, with a value of at most limit.
+  (def count-p ((s str) (limit int)) -> bool
+    (and (fx> (len s) 0) (fx<= (len s) 20) (digits-p s 0) (<= (string-to-number s) limit)))
+
+  ;; True for horizontal ASCII whitespace (space or tab).
+  (def- hws-p ((b i64)) -> bool
+    (or (fx= b 32) (fx= b 9)))
+
+  ;; Column of the first byte in [i, end) that is not horizontal whitespace, or end.
+  (def- skip-hws ((s str) (i i64) (end i64)) -> i64
+    (if (and (fx< i end) (hws-p (byte s i))) (skip-hws s (fx+ i 1) end) i))
+
+  ;; Column of the first byte in [i, end) that is horizontal whitespace, or end.
+  (def- token-end ((s str) (i i64) (end i64)) -> i64
+    (if (and (fx< i end) (not (hws-p (byte s i)))) (token-end s (fx+ i 1) end) i))
+
+  ;; Parse one /proc/<pid>/limits numeric or "unlimited" field: -1 unlimited, 0..2^64-2 finite, -2 invalid.
+  (def- parse-rlim ((tok str)) -> int
+    (cond ((equal tok "unlimited") -1)
+          ((count-p tok 18446744073709551614) (string-to-number tok))
+          (t -2)))
+
+  ;; Parse a column-0 "Max file size" line [i, end): returns -1 for unlimited, 0..2^64-2 for finite soft (requiring
+  ;; soft <= hard and exact "bytes" units), or -2 when malformed.
+  (def- parse-fsize-line ((s str) (i i64) (end i64)) -> int
+    (let ((a (fx+ i 13)))
+      (if (or (fx>= a end) (not (hws-p (byte s a))))
+        -2
+        (let* ((s0 (skip-hws s a end))
+               (s1 (token-end s s0 end))
+               (h0 (if (and (fx> s1 s0) (fx< s1 end)) (skip-hws s s1 end) end))
+               (h1 (token-end s h0 end))
+               (u0 (if (and (fx> h1 h0) (fx< h1 end)) (skip-hws s h1 end) end))
+               (u1 (token-end s u0 end))
+               (tail (skip-hws s u1 end)))
+          (if (or (fx= s1 s0) (fx= h1 h0) (not (equal (sub s u0 u1) "bytes")) (not (fx= tail end)))
+            -2
+            (let ((sv (parse-rlim (sub s s0 s1)))
+                  (hv (parse-rlim (sub s h0 h1))))
+              (cond
+                ((or (= sv -2) (= hv -2)) -2)
+                ((= sv -1) (if (= hv -1) -1 -2))
+                ((and (>= hv 0) (> sv hv)) -2)
+                (t sv))))))))
+
+  ;; Single-pass scan of all lines in /proc/<pid>/limits. Rejects unterminated lines, duplicates and indented duplicates.
+  (def- scan-limits ((s str) (i i64) (found int)) -> int
+    (if (fx= i (len s))
+      found
+      (let ((nl (string-find s "\n" i)))
+        (if (fx< nl 0)
+          -2
+          (let ((start (skip-hws s i nl)))
+            (cond
+              ((and (fx> start i) (string-eq-at s start "Max file size")) -2)
+              ((string-eq-at s i "Max file size")
+               (if (not (= found -2))
+                 -2
+                 (let ((sv (parse-fsize-line s i nl)))
+                   (if (= sv -2) -2 (scan-limits s (fx+ nl 1) sv)))))
+              (t (scan-limits s (fx+ nl 1) found))))))))
+
+  ;; Parse 1 to 12 octal digits into an unsigned 32-bit integer (0..037777777777), or -1 if malformed.
+  (def- octal-loop ((s str) (i i64) (acc int)) -> int
+    (if (fx>= i (len s))
+      acc
+      (let ((b (byte s i)))
+        (if (and (fx>= b 48) (fx<= b 55))
+          (octal-loop s (fx+ i 1) (+ (* acc 8) (fx- b 48)))
+          -1))))
+
+  ;; Parse Linux 32-bit unsigned octal fdinfo flags (0..037777777777), or -1 when malformed or out of range.
+  (def- parse-octal-u32 ((s str)) -> int
+    (if (or (fx= (len s) 0) (fx> (len s) 12))
+      -1
+      (let ((v (octal-loop s 0 0)))
+        (if (and (>= v 0) (<= v 4294967295)) v -1))))
+
+  ;; Single-pass scan of all lines in /proc/<pid>/fdinfo/<fd>. Requires exactly one canonical "pos:\t<0..INT64_MAX>\n"
+  ;; and one "flags:\t<0..037777777777>\n", rejecting unterminated lines, duplicates, indented pos:/flags:, and
+  ;; malformed pos:/flags: lines while allowing distinct keys such as "notflags:" or "scm_fds: 0\n".
+  (def- scan-fdinfo ((info str) (i i64) (pos int) (flags int)) -> (? (pair int int))
+    (if (fx= i (len info))
+      (if (and (>= pos 0) (>= flags 0)) (cons pos flags) nil)
+      (let ((nl (string-find info "\n" i)))
+        (if (fx< nl 0)
+          nil
+          (let ((start (skip-hws info i nl)))
+            (cond
+              ((and (fx> start i) (or (string-eq-at info start "pos:") (string-eq-at info start "flags:")))
+               nil)
+              ((string-eq-at info i "pos:")
+               (if (or (>= pos 0) (fx>= (fx+ i 4) nl) (not (fx= (byte info (fx+ i 4)) 9)))
+                 nil
+                 (let ((v (sub info (fx+ i 5) nl)))
+                   (if (count-p v 9223372036854775807)
+                     (scan-fdinfo info (fx+ nl 1) (string-to-number v) flags)
+                     nil))))
+              ((string-eq-at info i "flags:")
+               (if (or (>= flags 0) (fx>= (fx+ i 6) nl) (not (fx= (byte info (fx+ i 6)) 9)))
+                 nil
+                 (let ((f (parse-octal-u32 (sub info (fx+ i 7) nl))))
+                   (if (>= f 0)
+                     (scan-fdinfo info (fx+ nl 1) pos f)
+                     nil))))
+              (t (scan-fdinfo info (fx+ nl 1) pos flags))))))))
+
+  ;; True when RLIMIT_FSIZE, as listed in /proc/self/limits, admits a file of size bytes.
+  ;; With a finite limit above 2^63 - 1, Linux ends a process at its first write to a file, so such a limit admits nothing.
+  (def limit-admits ((limits str) (size int)) -> bool
+    (if (or (< size 0) (fx= (len limits) 0)
+            (fx>= (bytes-find-byte limits 0 13) 0) (fx>= (bytes-find-byte limits 0 0) 0))
+      nil
+      (let ((soft (scan-limits limits 0 -2)))
+        (cond
+          ((= soft -2) nil)
+          ((= soft -1) t)
+          (t (and (<= soft 9223372036854775807) (>= soft size)))))))
+
+  ;; True when RLIMIT_FSIZE admits count more bytes in an open regular file of size bytes.
+  ;; info is /proc/<pid>/fdinfo/<fd>. Walks every line strictly; O_APPEND (octal 02000 = 1024) lands writes at size,
+  ;; otherwise writes land at pos (supporting 1<> overwrite).
+  (def output-admits ((limits str) (info str) (size int) (count int)) -> bool
+    (if (or (< size 0) (< count 0) (fx= (len info) 0)
+            (fx>= (bytes-find-byte info 0 13) 0) (fx>= (bytes-find-byte info 0 0) 0))
+      nil
+      (let ((pf (scan-fdinfo info 0 -1 -1)))
+        (if (null pf)
+          nil
+          (let* ((append-p (= (mod (/ (cdr pf) 1024) 2) 1))
+                 (base (if append-p size (car pf))))
+            (limit-admits limits (+ base count)))))))
+
+  ;; ---- Processes ----
+
+  ;; Process of a row of /proc/<pid>/stat. Its start time tells it from a later one with the same pid.
+  (struct Proc (pid i64) (ppid i64) (sid i64) (start i64) (dead bool))
+  (type Procs (list Proc))
+
+  ;; Column of the last ")" at or before column i, or -1.
+  (def- last-paren ((s str) (i i64)) -> i64
+    (if (or (fx< i 0) (fx= (byte s i) 41)) i (last-paren s (fx- i 1))))
+
+  ;; Field n, from 0, of the words from column i, or "".
+  (def- word ((s str) (i i64) (n i64)) -> str
+    (let* ((from (skip-blanks s i)) (blank (string-find s " " from)) (end (if (fx< blank 0) (before-blanks s (len s)) blank)))
+      (cond ((fx>= from end) "") ((fx= n 0) (sub s from end)) (t (word s end (fx- n 1))))))
+
+  ;; Number of a field, or -1.
+  (def- number-of ((s str)) -> i64
+    (if (count-p s 1152921504606846975) (int s) -1))
+
+  ;; Process of a row, or nil when it is malformed. The program name in parentheses can hold any byte. A zombie counts as
+  ;; dead unless it still has threads.
+  (def parse-stat ((row str)) -> (? Proc)
+    (let* ((close (last-paren row (fx- (len row) 1))) (rest (fx+ close 1)) (state (word row rest 0))
+           (pid (number-of (word row 0 0))) (ppid (number-of (word row rest 1))) (sid (number-of (word row rest 3)))
+           (threads (number-of (word row rest 17))) (start (number-of (word row rest 19))))
+      (if (or (fx< close 0) (fx< pid 1) (fx< ppid 0) (fx< sid 0) (fx< start 0))
+        nil
+        (make-proc pid ppid sid start (or (equal state "X") (and (equal state "Z") (fx<= threads 1)))))))
+
+  ;; Processes by the pid of their parent and by their session.
+  (type Kin (map i64 Procs))
+
+  ;; Add a process under an id.
+  (def- add-under ((kin (!map i64 Procs)) (id i64) (p Proc)) -> (!map i64 Procs)
+    (let ((old (get-or kin id nil))) (put kin id (cons p old))))
+
+  ;; Index all rows.
+  (def- index-rows ((rows Procs) (kin (!map i64 Procs))) -> Kin
+    (if (null rows) kin (index-rows (cdr rows) (add-under (add-under kin (proc-ppid (car rows)) (car rows)) (proc-sid (car rows)) (car rows)))))
+
+  ;; Follow fresh processes and ids to their children and sessions. Each id is looked up once and each process taken once,
+  ;; so the time is linear in the number of rows.
+  (def- follow ((fresh Procs) (ids (list i64)) (kin Kin) (asked (map i64 bool)) (taken (map i64 bool)) (acc Procs)) -> Procs
+    (cond
+      ((not (null fresh))
+       (let* ((p (car fresh)) (pid (proc-pid p)))
+         (if (get-or taken pid nil)
+           (follow (cdr fresh) ids kin asked taken acc)
+           (follow (cdr fresh) (cons pid (cons (proc-sid p) ids)) kin asked (put taken pid t) (if (proc-dead p) acc (cons p acc))))))
+      ((null ids) acc)
+      ((or (fx<= (car ids) 1) (get-or asked (car ids) nil)) (follow nil (cdr ids) kin asked taken acc))
+      (t (follow (get-or kin (car ids) nil) (cdr ids) kin (put asked (car ids) t) taken acc))))
+
+  ;; True when a later process has the pid of p.
+  (def- replaced-p ((p Proc) (rows Procs)) -> bool
+    (and (not (null rows))
+         (or (and (fx= (proc-pid (car rows)) (proc-pid p)) (not (fx= (proc-start (car rows)) (proc-start p)))) (replaced-p p (cdr rows)))))
+
+  ;; Running processes of a run: the marked ones, all their descendants, and the members of the sessions of any of them.
+  ;; leader is the process whose session belongs to the run even after its end, because the kernel does not reuse the id
+  ;; of a session with members. If spare is set, it is left out itself. No marked process may share a session with others.
+  (def family ((rows Procs) (marked Procs) (leader (? Proc)) (spare bool)) -> Procs
+    (let ((pid (if (or (null leader) (replaced-p leader rows)) 0 (proc-pid leader))))
+      (follow marked (list pid) (index-rows rows (map)) (map) (if spare (put (map) pid t) (map)) nil))))

@@ -1,0 +1,963 @@
+#!/usr/bin/env alien-run
+;;; tests/ml/vlm/run_a100_abba_test.aln -- Regression suite of bench/ml/vlm/run_a100_abba.aln:
+;;;   - the pure checks of run_a100_abba_core_checks.aln, which also compile with --caps none
+;;;   - whole benchmarks with programs that stand in for AlienVLM and PyTorch, compiled and through alien-run
+;;;   - failed and killed cuts, malformed output, unusable programs, relative PATH, SHELLOPTS and absolute system tools
+;;;   - processes that a cut leaves behind (session following, STOP before KILL, multi-pass sweep), and signals
+;;;   - closed stdio (0<&- 1>&- / 0<&- 2>&-), links, special files, 0555/unreadable dirs, umask 777, and size limits
+;;;   - cumulative alien-run stdout+stderr RLIMIT_FSIZE accounting, fake-/proc limits/fdinfo, and mutant killers
+;;; Every failure must leave the old results, no temporary file and no process. Optional tools are preflighted per AGENTS.md.
+;;; Usage, from the root of the checkout:
+;;;   build/alien-run --lib-dir lib --lib-dir bench/ml/vlm --lib-dir tests/ml/vlm tests/ml/vlm/run_a100_abba_test.aln
+(import run_a100_abba_core :as core)
+(import run_a100_abba_core_checks :as checks)
+(import sh :as sh)
+
+(type StrList (list str))
+(type EnvPairs (list (pair str (? str))))
+(type Result (tuple i64 str str))
+
+;; Root of the test files, the command under test and its environment.
+(struct Ctx (root str) (cmd StrList) (env EnvPairs))
+
+;; Availability of optional host tools preflighted at startup.
+(struct Tools (strace bool) (prlimit bool) (setpriv bool) (unshare-rm bool) (bash bool) (python3 bool))
+
+;; ---- Helpers ----
+
+;; Raise with a label at the first failed check.
+(def- require ((ok bool) (label str)) -> bool
+  (if ok t (error (cat "run_a100_abba: " label))))
+
+;; Run a tool that prepares a case. Its failure is a failure of the test.
+(def- tool! ((argv StrList)) -> bool !exec
+  (let ((r (sh/exec-cmd argv "")))
+    (require (fx= (at r 0) 0) (cat (string-join argv " ") ": " (at r 2)))))
+
+;; Return true when a probe command exits 0.
+(def- probe-ok-p ((argv StrList)) -> bool !exec
+  (fx= (at (sh/exec-cmd argv "") 0) 0))
+
+;; Preflight optional host tools per AGENTS.md so missing/denied tools emit explicit [SKIP] lines instead of silent PASS.
+(def- probe-tools ((tmp str) (root-user bool)) -> Tools (!fs !exec)
+  (let* ((probe-f (cat tmp "/.bind_probe"))
+         (_wf (write-file probe-f "x"))
+         (has-strace (probe-ok-p (list "strace" "--quiet=all" "-o" "/dev/null" "-e" "inject=fdatasync:error=EIO" "true")))
+         (has-prlimit (probe-ok-p (list "prlimit" "--fsize=1048576:" "--" "true")))
+         (has-setpriv (if root-user
+                        (probe-ok-p (list "setpriv" "--inh-caps=-dac_override,-dac_read_search"
+                                          "--ambient-caps=-dac_override,-dac_read_search"
+                                          "--bounding-set=-dac_override,-dac_read_search" "--" "true"))
+                        (probe-ok-p (list "setpriv" "--version"))))
+         (has-unshare (probe-ok-p (list "unshare" "-r" "-m" "sh" "-c"
+                                        "f=$1; mount --bind \"$f\" \"/proc/$$/limits\"" "sh" probe-f)))
+         (has-bash (probe-ok-p (list "bash" "-c" "true")))
+         (has-py (probe-ok-p (list "python3" "-B" "-c" "import sys; sys.exit(0)"))))
+    (tool! (list "rm" "-f" "--" probe-f))
+    (make-tools has-strace has-prlimit has-setpriv has-unshare has-bash has-py)))
+
+;; Print an AGENTS.md-compliant [SKIP] line and return 1 skipped check.
+(def- skip-check ((check str) (tool str)) -> i64 !io
+  (progn (print (cat "[SKIP] " check ": " tool " not found or not permitted")) 1))
+
+;; Path below the test directory.
+(def- in-root ((c Ctx) (rel str)) -> str
+  (cat (ctx-root c) "/" rel))
+
+;; Same context with words in front of the command.
+(def- under ((c Ctx) (words StrList)) -> Ctx
+  (make-ctx (ctx-root c) (append words (ctx-cmd c)) (ctx-env c)))
+
+;; Drop CAP_DAC_OVERRIDE and CAP_DAC_READ_SEARCH when running as uid 0 (e.g. under unshare -r) so owner/other
+;; permission tests run identically with zero skips.
+(def- no-dac ((c Ctx) (root-user bool)) -> Ctx
+  (if root-user
+    (under c (list "setpriv" "--inh-caps=-dac_override,-dac_read_search"
+                   "--ambient-caps=-dac_override,-dac_read_search"
+                   "--bounding-set=-dac_override,-dac_read_search" "--"))
+    c))
+
+;; Same context with one more environment variable. Later ones win.
+(def- setting ((c Ctx) (name str) (value (? str))) -> Ctx
+  (make-ctx (ctx-root c) (ctx-cmd c) (append (ctx-env c) (list (cons name value)))))
+
+;; Same context in which a cut, by number, has a fault.
+(def- fault ((c Ctx) (name str)) -> Ctx
+  (setting c "MOCK_FAULT" name))
+
+;; Results file that most cases replace.
+(def- out-path ((c Ctx)) -> str
+  (in-root c "out/results.json"))
+
+;; Arguments with the given programs and results file.
+(def- args-for ((alien str) (torch str) (out str)) -> StrList
+  (list "--bench-bin" alien "--pt-bin" torch "--qwen-dir" "q w" "--siglip-dir=-s" "--out-json" out))
+
+;; Arguments with a results file. The PyTorch program is found in PATH.
+(def- args-to ((c Ctx) (out str)) -> StrList
+  (args-for (in-root c "bin/alien") "torch" out))
+
+;; Run the command in a directory with umask 022. The time limit ends a program that waits for a FIFO.
+(def- invoke ((c Ctx) (cwd str) (args StrList)) -> Result !exec
+  (sh/exec-in-dir cwd (ctx-env c)
+    (append (list "timeout" "-k" "2" "120" "/bin/sh" "-c" "umask 022; exec \"$@\"" "sh") (append (ctx-cmd c) args)) ""))
+
+;; Run the benchmark with the usual arguments.
+(def- bench ((c Ctx)) -> Result !exec
+  (invoke c (in-root c "work") (args-to c (out-path c))))
+
+;; Require an exit status and both outputs.
+(def- same ((label str) (r Result) (rc i64) (out str) (err str)) -> bool
+  (require (and (fx= (at r 0) rc) (equal (at r 1) out) (equal (at r 2) err))
+           (cat label ": status " (str (at r 0)) " instead of " (str rc) "\nstdout:\n" (at r 1) "\ninstead of:\n" out
+                "\nstderr:\n" (at r 2) "\ninstead of:\n" err)))
+
+;; Message of the benchmark.
+(def- msg ((text str)) -> str
+  (cat "run_a100_abba.aln: " text "\n"))
+
+;; Output of the first n cuts.
+(def- headings ((n i64)) -> str
+  (let ((all (cat (core/heading "A1") (core/heading "B1") (core/heading "B2") (core/heading "A2"))))
+    (require (equal all (cat "[ABBA] Cut A1: AlienVLM...\n[ABBA] Cut B1: PyTorch SDPA + torch.compile...\n"
+                             "[ABBA] Cut B2: PyTorch SDPA + torch.compile...\n[ABBA] Cut A2: AlienVLM...\n")) "headings")
+    (sub all 0 (nth n (list 0 27 74 121 148)))))
+
+;; Output of a complete benchmark.
+(def- full-output () -> str
+  (cat (headings 4) (checks/expected-report) (checks/expected-json)))
+
+;; What the cuts logged, from number n on, one line each.
+(def- cuts-from ((c Ctx) (n i64)) -> str !fs-ro
+  (let* ((path (in-root c (cat "cuts/" (str n)))) (line (if (null (sys-lstat path)) nil (sys-readlink path))))
+    (if (null line) "" (cat line "\n" (cuts-from c (fx+ n 1))))))
+
+;; Expected log of the first n cuts. Every cut finds the one private directory of the run, with mode 0700.
+(def- cuts-log ((n i64)) -> str
+  (let ((line (lambda ((name str)) -> str (cat name " 700 directory [q w|./-s]\n"))))
+    (string-join (sh-take n (list (funcall line "alien") (funcall line "torch") (funcall line "torch") (funcall line "alien"))) "")))
+
+;; First n strings of a list.
+(def- sh-take ((n i64) (xs StrList)) -> StrList
+  (if (or (fx= n 0) (null xs)) nil (cons (car xs) (sh-take (fx- n 1) (cdr xs)))))
+
+;; Empty a directory of the test, which exists afterwards.
+(def- fresh-dir! ((c Ctx) (rel str)) -> bool !exec
+  (progn (tool! (list "rm" "-rf" "--" (in-root c rel))) (tool! (list "mkdir" "--" (in-root c rel)))))
+
+;; Put old results in place and forget all cuts.
+(def- reset! ((c Ctx)) -> bool (!fs !exec)
+  (progn (fresh-dir! c "out") (fresh-dir! c "cuts") (fresh-dir! c "pids") (write-file (out-path c) "untouched")
+         (tool! (list "chmod" "644" "--" (out-path c)))))
+
+;; True when no process with a pid that the stand-ins reported still runs.
+(def- all-dead-p ((c Ctx) (names StrList)) -> bool (!fs-ro !try)
+  (or (null names)
+      (let* ((pid (sys-readlink (in-root c (cat "pids/" (car names))))) (p (core/parse-stat (sh/read-file-or (cat "/proc/" (or pid "") "/stat") ""))))
+        (and (or (null p) (core/proc-dead p)) (all-dead-p c (cdr names))))))
+
+;; Require that a run left no temporary file and no process, and that the results file stands alone.
+(def- tidy ((c Ctx) (label str)) -> bool (!fs-ro !try)
+  (progn (require (null (sys-readdir-result (in-root c "tmp"))) (cat label ": left temporary files"))
+         (require (equal (sys-readdir-result (in-root c "out")) (list "results.json")) (cat label ": left files next to the results"))
+         (require (all-dead-p c (sys-readdir (in-root c "pids"))) (cat label ": left processes"))))
+
+;; ---- Stand-ins ----
+
+;; Both programs. A cut prints the text with its number. It logs its arguments and the mode of the private directory as
+;; the target of a link, because a file size limit applies to it too. It fails if a process that an earlier cut left behind
+;; still runs. MOCK_FAULT names a cut and what goes wrong in it. Hanging processes end in time to report a broken cleanup.
+(def- program-sh () -> str
+  (cat "#!/bin/sh\n"
+       "set -eu\n"
+       "PATH=/usr/bin:/bin\n"
+       "root=$MOCK_ROOT\n"
+       "n=$(($(ls \"$root/cuts\" | wc -l) + 1))\n"
+       "pdir=$(echo \"$root/tmp\"/run_a100_abba.*)\n"
+       "ln -s \"${0##*/} $(stat -c '%a %F' \"$pdir\") [$1|$2]\" \"$root/cuts/$n\"\n"
+       "for pid in \"$root\"/pids/*; do ! grep -qs '^State:.[RSDTt]' \"/proc/${pid##*/}/status\" || exit 9; done\n"
+       "leave() { ln -s \"$!\" \"$root/pids/$!\"; }\n"
+       "case ${MOCK_FAULT:-} in\n"
+       "  all:warn) echo 'slow kernel' >&2;;\n"
+       "  all:bigwarn) printf '%0999d\\n' \"$n\" >&2;;\n"
+       "  $n:text) printf '%s' \"$MOCK_TEXT\"; exit 0;;\n"
+       "  $n:fail) echo out; printf 'out of \\033memory\\n' >&2; exit 3;;\n"
+       "  $n:mute) echo 'no device'; exit 1;;\n"
+       "  $n:kill) kill -s KILL \"$$\";;\n"
+       "  $n:warn) echo 'slow kernel' >&2;;\n"
+       "  $n:hang) ln -s \"$$\" \"$root/pids/$$\"; setsid sleep 60 & leave; env -i /bin/sleep 60 & leave; sleep 60;;\n"
+       "  $n:hold) setsid sleep 60 & leave;;\n"
+       "  $n:quiet) sleep 60 >/dev/null 2>&1 & leave;;\n"
+       "  $n:orphan_sid) sh -c 'env -i /bin/sleep 60 >/dev/null 2>&1 & ln -s \"$!\" \"$MOCK_ROOT/pids/$!\"'; sleep 0.05;;\n"
+       "  $n:respawn) sh -c 'sleep 0.015; setsid /bin/sleep 60 >/dev/null 2>&1 & ln -s \"$!\" \"$MOCK_ROOT/pids/$!\"' & leave;;\n"
+       ;; It ignores all signals that can be ignored, always starts new processes, and dropped the mark.
+       "  $n:busy) env -i sh -c 'trap \"\" HUP INT TERM; while :; do /bin/sleep 0.01; done' & leave;;\n"
+       "  $n:timeout) setsid sleep 60 & leave; env -i /bin/sleep 60 & leave; sleep 60;;\n"
+       "  $n:flee_timeout) sh -c 'env -i /usr/bin/setsid /bin/sleep 60 & ln -s \"$!\" \"$MOCK_ROOT/pids/$!\"'; sleep 60;;\n"
+       "  $n:check_log_mode) [ \"$(stat -c '%a' \"$pdir/A1.out\")\" = 600 ] && [ \"$(stat -c '%a' \"$pdir/A1.err\")\" = 600 ] || exit 8;;\n"
+       "  $n:swap_out) rm -f \"$pdir/A1.out\" && cp \"$root/text/1\" \"$pdir/A1.out\";;\n"
+       "  $n:swap_err) rm -f \"$pdir/A1.err\" && : > \"$pdir/A1.err\";;\n"
+       "  $n:chmod_dir) chmod 755 \"$pdir\";;\n"
+       "esac\n"
+       "cat \"$root/text/$n\"\n"))
+
+;; Write an executable file.
+(def- write-program! ((path str) (text str)) -> bool (!fs !exec)
+  (progn (write-file path text) (tool! (list "chmod" "755" "--" path))))
+
+;; Create the stand-ins, the output of all cuts, and old results.
+(def- setup! ((c Ctx)) -> bool (!fs !exec)
+  (progn
+    (tool! (list "mkdir" "-p" "--" (in-root c "bin") (in-root c "tmp") (in-root c "work") (in-root c "text")))
+    (tool! (list "mkdir" "-m" "700" "--" (in-root c "cache")))
+    (write-program! (in-root c "bin/alien") (program-sh))
+    (write-program! (in-root c "bin/torch") (program-sh))
+    (write-file (in-root c "text/1") (checks/a1-text))
+    (write-file (in-root c "text/2") (checks/b1-text))
+    (write-file (in-root c "text/3") (checks/b2-text))
+    (write-file (in-root c "text/4") (checks/a2-text))
+    (reset! c)))
+
+;; ---- Cuts ----
+
+;; Require complete results of mode 0644, all cuts in order, and nothing else.
+(def- check-results ((c Ctx) (label str)) -> bool (!fs !exec !try)
+  (let ((st (sys-lstat (out-path c))) (text (read-file (out-path c))))
+    (require (equal text (checks/expected-json)) (cat label ": results\n" text))
+    (require (and (not (null st)) (fx= (nth 2 st) 33188)) (cat label ": mode"))
+    (require (equal (cuts-from c 1) (cuts-log 4)) (cat label ": cuts\n" (cuts-from c 1)))
+    (tidy c label)
+    (reset! c)))
+
+;; Require a complete benchmark with the given diagnostics.
+(def- succeeds ((c Ctx) (label str) (err str)) -> bool (!fs !exec !try)
+  (progn (same label (bench c) 0 (full-output) err) (check-results c label)))
+
+;; Require status 1, the output of n cuts and a message. The old results must be unchanged.
+(def- fails-with ((c Ctx) (label str) (args StrList) (n i64) (err str)) -> bool (!fs !exec !try)
+  (progn (same label (invoke c (in-root c "work") args) 1 (headings n) (msg err))
+         (require (equal (read-file (out-path c)) "untouched") (cat label ": changed the results"))
+         (require (equal (cuts-from c 1) (cuts-log n)) (cat label ": cuts\n" (cuts-from c 1)))
+         (tidy c label)
+         (reset! c)))
+
+;; The same for the usual arguments.
+(def- fails ((c Ctx) (label str) (n i64) (err str)) -> bool (!fs !exec !try)
+  (fails-with c label (args-to c (out-path c)) n err))
+
+;; Cuts that exit with an error, are killed, or print something else.
+(def- check-faults ((c Ctx)) -> bool (!fs !exec !try)
+  (let ((bad (lambda ((n i64) (text str) (err str)) -> bool
+               (fails (setting (fault c (cat (str n) ":text")) "MOCK_TEXT" text) text n err)))
+        (rows (lambda ((cut str)) -> str (cat "cut " cut ": expected 7 AlienVLM benchmark rows (W1..W4, W5, W6_B1, W6_B16), parsed []"))))
+    (succeeds (fault c "2:warn") "diagnostics" "slow kernel\n")
+    (fails (fault c "1:fail") "failed A1" 1 "cut A1 failed with status 3: out of ?memory")
+    (fails (fault c "2:mute") "failed B1" 2 "cut B1 failed with status 1: no device")
+    (fails (fault c "3:kill") "killed B2" 3 "cut B2 failed with status 137")
+    (fails (fault c "4:fail") "failed A2" 4 "cut A2 failed with status 3: out of ?memory")
+    (bad 1 "" (funcall rows "A1"))
+    (bad 4 "done\n" (funcall rows "A2"))
+    (bad 1 (cat (checks/a1-text) "W5 x | B=8 ViT= 1.00 ms ( 1.0 img/s)\n") "cut A1: repeated AlienVLM benchmark row W5")
+    (bad 2 "done\n" "cut B1: printed no JSON object")
+    (bad 3 "{\"gpu_name\":\"x\"}" "cut B2: printed a result that has no text gpu_name or torch_version")
+    ;; The second cut prints samples of the third one here, so the third one repeats it on another GPU.
+    (bad 3 (let ((i (string-find (checks/b2-text) "A100" 0))) (cat (sub (checks/b2-text) 0 i) "H100" (sub (checks/b2-text) (fx+ i 4) (len (checks/b2-text)))))
+      "cuts B1 and B2 report different GPUs or PyTorch versions")))
+
+;; Wait up to n times 10 ms for processes to end.
+(def- nap-until-dead ((c Ctx) (names StrList) (n i64)) -> bool (!fs-ro !exec !try)
+  (or (all-dead-p c names) (fx= n 0) (progn (tool! (list "sleep" "0.01")) (nap-until-dead c names (fx- n 1)))))
+
+;; Processes that a cut leaves behind, with its output open or not, end with the cut (including session-following
+;; unmarked PPID=1 orphans, multi-pass respawn, and bounded timeouts).
+(def- check-leftovers ((c Ctx) (tools Tools)) -> i64 (!io !fs !exec !try)
+  (let ((to-args (append (args-to c (out-path c)) (list "--cut-timeout-sec" "1"))))
+    (succeeds (fault c "1:hold") "held output" "")
+    (succeeds (fault c "2:quiet") "quiet process" "")
+    (succeeds (fault c "1:orphan_sid") "session-following orphan" "")
+    (succeeds (fault c "1:respawn") "multi-pass respawn" "")
+    (succeeds (fault c "4:busy") "stubborn process" "")
+    (fails-with (fault c "2:timeout") "bounded timeout" to-args 2 "cut B1 timed out after 1s")
+    ;; Even an unmarked setsid orphan (PPID=1) holding stdout/stderr open cannot hang the runner past its timeout.
+    (same "escaped timeout" (invoke (fault c "2:flee_timeout") (in-root c "work") to-args) 1 (headings 2) (msg "cut B1 timed out after 1s"))
+    (require (equal (read-file (out-path c)) "untouched") "escaped timeout: changed the results")
+    (let ((names (sys-readdir (in-root c "pids"))))
+      (if (not (null names))
+        (progn (sh/exec-cmd (append (list "/usr/bin/kill" "-s" "KILL" "--") names) "") (nap-until-dead c names 500))))
+    (tidy c "escaped timeout")
+    (reset! c)
+    ;; Verify sweep sends STOP before KILL with POSIX "--" via strace execve trace.
+    (if (not (tools-strace tools))
+      (skip-check "STOP-before-KILL sweep" "strace")
+      (let* ((trace (in-root c "sweep.trace"))
+             (traced (under (fault c "1:hold") (list "strace" "-f" "-e" "trace=execve" "-o" trace "--"))))
+        (succeeds traced "STOP before KILL trace" "")
+        (let* ((txt (read-file trace))
+               (i-stop (string-find txt "\"-s\", \"STOP\", \"--\"" 0))
+               (i-kill (string-find txt "\"-s\", \"KILL\", \"--\"" 0)))
+          (require (and (fx>= i-stop 0) (fx>= i-kill 0) (fx< i-stop i-kill))
+                   (cat "STOP must precede KILL in sweep trace:\n" (core/excerpt txt)))
+          (tool! (list "rm" "-f" "--" trace))
+          0)))))
+
+;; End the command with a signal while its second cut hangs with two background processes. Everything must be gone soon.
+(def- check-signal ((c Ctx) (label str) (name str)) -> bool (!fs !exec !try)
+  (let* ((script (cat "root=$1 signal=$2; shift 2; \"$@\" >\"$root/stdout\" 2>&1 & "
+                      "until [ \"$(ls \"$root/pids\" | wc -l)\" = 3 ]; do kill -0 \"$!\" || exit 97; sleep 0.01; done; "
+                      "kill -s \"$signal\" \"$!\"; rc=0; wait \"$!\" || rc=$?; n=0; "
+                      "until [ -z \"$(ls -A \"$root/tmp\")\" ]; do n=$((n + 1)); [ \"$n\" -lt 1000 ] || { ls -A \"$root/tmp\" >&2; exit 98; }; sleep 0.01; done; exit \"$rc\""))
+         (r (bench (under (fault c "2:hang") (list "bash" "-c" script "bash" (ctx-root c) name "env" "--default-signal"))))
+         (names (sys-readdir (in-root c "pids"))))
+    (require (fx= (at r 0) (case name ("INT" 130) ("KILL" 137) (else 143))) (cat label " " name ": status " (str (at r 0)) "\n" (at r 2)))
+    (require (fx= (length names) 3) "processes of the cut")
+    (require (equal (read-file (out-path c)) "untouched") (cat label ": changed the results"))
+    (tidy c (cat label " " name))
+    (reset! c)))
+
+;; ---- Command line, programs, SHELLOPTS & system tools ----
+
+;; Programs that are missing or cannot run, and the search in PATH (rejecting relative entries).
+(def- check-programs ((c Ctx) (root-user bool) (tools Tools)) -> i64 (!io !fs !exec !try)
+  (let* ((alien (in-root c "bin/alien")) (bad (in-root c "bad"))
+         (refused (lambda ((d Ctx) (label str) (program str)) -> bool
+                    (fails-with d label (args-for program "torch" (out-path c)) 0 (cat "--bench-bin is no executable file: " program)))))
+    (refused c "missing program" (in-root c "bin/none"))
+    (refused c "unknown name" "no-such-program")
+    (refused c "directory" (in-root c "bin"))
+    (fails-with c "missing PyTorch" (args-for alien "./torch" (out-path c)) 0 "--pt-bin is no executable file: ./torch")
+    (tool! (list "chmod" "600" "--" alien))
+    (refused c "mode 0600" alien)
+    (tool! (list "chmod" "655" "--" alien))
+    (let ((sk (if (and root-user (not (tools-setpriv tools)))
+                (skip-check "mode 0655 owner non-exec" "setpriv")
+                (progn (refused (no-dac c root-user) "mode 0655" alien) 0))))
+      (tool! (list "chmod" "755" "--" alien))
+      (tool! (list "mkdir" "-p" "--" (cat bad "/torch") (cat bad "2")))
+      (write-file (cat bad "2/torch") "#!/bin/sh\n")
+      (succeeds (setting c "PATH" (cat ":relative:" bad ":" bad "2:" (in-root c "bin") ":/usr/bin:/bin")) "unusable entries in PATH" "")
+      ;; Relative PATH entries MUST be rejected even when an executable exists in "." or "../bin".
+      (write-program! (in-root c "work/torch") (program-sh))
+      (fails-with (setting c "PATH" ".:../bin") "relative PATH rejected" (args-for alien "torch" (out-path c)) 0
+                  "--pt-bin is no executable file: torch")
+      (tool! (list "rm" "-f" "--" (in-root c "work/torch")))
+      (tool! (list "ln" "-s" "--" alien (in-root c "work/alien")))
+      (same "relative paths" (invoke c (in-root c "work") (args-for "./alien" "../bin/torch" "../out/results.json")) 0 (full-output) "")
+      (check-results c "relative paths")
+      (fails (setting c "TMPDIR" "relative") "no private directory" 0 (cat "cannot make a private directory in " (in-root c "work/relative")))
+      sk)))
+
+;; SHELLOPTS=noclobber/noexec isolation, trojan PATH immunity, PATH="" immunity, and masked env/setsid/kill preflights.
+(def- check-shellopts-and-sys-tools ((c Ctx) (script Ctx) (tools Tools)) -> i64 (!io !fs !exec !try)
+  (let ((trojan (in-root c "trojan")) (hit (in-root c "trojan_hit")))
+    ;; SHELLOPTS=noclobber and SHELLOPTS=noexec must never break cut redirection or execution.
+    (succeeds (under c (list "/usr/bin/env" "SHELLOPTS=noclobber")) "SHELLOPTS=noclobber ELF" "")
+    (succeeds (under script (list "/usr/bin/env" "SHELLOPTS=noclobber")) "SHELLOPTS=noclobber script" "")
+    (succeeds (under c (list "/usr/bin/env" "SHELLOPTS=noexec")) "SHELLOPTS=noexec ELF" "")
+    (succeeds (under script (list "/usr/bin/env" "SHELLOPTS=noexec")) "SHELLOPTS=noexec script" "")
+    (succeeds (under c (list "/usr/bin/env" "SHELLOPTS=noclobber:noexec" "ENV=/no/such" "BASH_ENV=/no/such")) "SHELLOPTS+ENV ELF" "")
+    ;; Trojan env/setsid/kill first on caller PATH must NEVER be invoked.
+    (tool! (list "mkdir" "-p" "--" trojan))
+    (let ((tr-sh (cat "#!/bin/sh\necho HIT > \"" hit "\"\nexit 99\n")))
+      (write-program! (cat trojan "/env") tr-sh)
+      (write-program! (cat trojan "/setsid") tr-sh)
+      (write-program! (cat trojan "/kill") tr-sh))
+    (succeeds (setting (fault c "1:hold") "PATH" (cat trojan ":" (in-root c "bin") ":/usr/bin:/bin")) "trojan PATH ignored" "")
+    (require (null (sys-lstat hit)) "trojan env/setsid/kill was executed")
+    ;; Empty PATH="" with absolute program paths must still succeed cleanly.
+    (let ((abs-args (args-for (in-root c "bin/alien") (in-root c "bin/torch") (out-path c))))
+      (same "PATH empty" (invoke (setting (fault c "1:hold") "PATH" "") (in-root c "work") abs-args) 0 (full-output) "")
+      (check-results c "PATH empty"))
+    ;; Masked system utilities (kill, setsid, env) must fail closed BEFORE Cut A1.
+    (if (not (tools-unshare-rm tools))
+      (skip-check "masked kill/setsid/env preflight" "unshare -r -m")
+      (let* ((dummy (in-root c "nonexec_dummy"))
+             (mask-run (lambda ((name str)) -> bool
+                         (let* ((sh-cmd (cat "d=$1; t=$2; shift 2; "
+                                             "mount --bind \"$d\" \"/usr/bin/$t\"; "
+                                             "[ /bin -ef /usr/bin ] || mount --bind \"$d\" \"/bin/$t\"; "
+                                             "exec \"$@\""))
+                                (masked (under c (list "unshare" "-r" "-m" "/bin/sh" "-c" sh-cmd "sh" dummy name)))
+                                (abs-args (args-for (in-root c "bin/alien") (in-root c "bin/torch") (out-path c))))
+                           (fails-with masked (cat "masked " name) abs-args 0
+                                       (cat "required system utility not found or not executable: /usr/bin/" name " or /bin/" name))))))
+        (write-file dummy "#!/bin/sh\n")
+        (tool! (list "chmod" "600" "--" dummy))
+        (mask-run "kill")
+        (mask-run "setsid")
+        (mask-run "env")
+        (tool! (list "rm" "-f" "--" dummy))
+        0))))
+
+;; Default --py-bin / --pt-script wiring (no --pt-bin), real python3 worker invocation, and thin run_a100_abba.py CLI checks.
+(def- check-py-wiring ((c Ctx) (repo str) (root-user bool) (tools Tools)) -> i64 (!io !fs !exec !try)
+  (let* ((alien (in-root c "bin/alien"))
+         (mock-py (in-root c "bin/mock-py"))
+         (mock-script (in-root c "work/mock_pt.py"))
+         (py-args (lambda ((py str) (sc (? str))) -> StrList
+                    (append (list "--bench-bin" alien "--py-bin" py)
+                            (append (if (null sc) nil (list "--pt-script" sc))
+                                    (list "--qwen-dir" "q w" "--siglip-dir=-s" "--out-json" (out-path c)))))))
+    (write-program! mock-py
+      (cat "#!/bin/sh\nset -eu\n[ \"$1\" = \"bench/ml/vlm/run_a100_abba.py\" ] || { echo \"bad script: $1\" >&2; exit 7; }\n"
+           "shift\nexec \"" (in-root c "bin/torch") "\" \"$@\"\n"))
+    (same "default pt-script" (invoke c repo (funcall py-args mock-py nil)) 0 (full-output) "")
+    (check-results c "default pt-script")
+    (write-file mock-script
+      (cat "import os, subprocess, sys\n"
+           "sys.exit(subprocess.call([os.path.join(os.environ['MOCK_ROOT'], 'bin/torch')] + sys.argv[1:]))\n"))
+    (let ((sk1 (if (not (tools-python3 tools))
+                 (skip-check "real python3 pt-script and worker CLI" "python3")
+                 (progn
+                   (same "real python3 pt-script" (invoke c (in-root c "work") (funcall py-args "python3" mock-script)) 0 (full-output) "")
+                   (check-results c "real python3 pt-script")
+                   (let ((real-py (cat repo "/bench/ml/vlm/run_a100_abba.py")))
+                     (tool! (list "python3" "-B" real-py "--help"))
+                     (let ((bad1 (sh/exec-cmd (list "python3" "-B" real-py) ""))
+                           (bad2 (sh/exec-cmd (list "python3" "-B" real-py "q" "s" "--qwen-dir" "q") "")))
+                       (require (and (fx= (at bad1 0) 2) (fx= (at bad2 0) 2)) "real run_a100_abba.py bad args exit 2")))
+                   0))))
+      (fails-with c "missing pt-script" (funcall py-args mock-py (in-root c "work/no_such.py")) 0
+                  (cat "--pt-script is no readable file: " (in-root c "work/no_such.py")))
+      (fails-with c "dir pt-script" (funcall py-args mock-py (in-root c "work")) 0
+                  (cat "--pt-script is no readable file: " (in-root c "work")))
+      (tool! (list "chmod" "000" "--" mock-script))
+      (let ((sk2 (if (and root-user (not (tools-setpriv tools)))
+                   (skip-check "unreadable pt-script" "setpriv")
+                   (progn
+                     (fails-with (no-dac c root-user) "unreadable pt-script" (funcall py-args mock-py mock-script) 0
+                                 (cat "--pt-script is no readable file: " mock-script))
+                     0))))
+        (tool! (list "chmod" "644" "--" mock-script))
+        (tool! (list "chmod" "600" "--" mock-py))
+        (fails-with c "non-exec py-bin" (funcall py-args mock-py mock-script) 0
+                    (cat "--py-bin is no executable file: " mock-py))
+        (tool! (list "chmod" "755" "--" mock-py))
+        (fx+ sk1 sk2)))))
+
+;; Bad command lines end with status 2 before anything runs, and help needs no other option.
+(def- check-usage ((c Ctx)) -> bool (!fs !exec !try)
+  (let ((bad (lambda ((args StrList) (err str)) -> bool
+               (progn (same (string-join args " ") (invoke c (in-root c "work") args) 2 "" (msg (cat err "; see --help")))
+                      (require (and (equal (cuts-from c 1) "") (equal (read-file (out-path c)) "untouched")) "started")
+                      (tidy c "usage"))))
+        (more (lambda ((args StrList)) -> StrList (append (args-to c (out-path c)) args))))
+    (bad nil "missing required option --bench-bin")
+    (bad (list "--bench-bin" "x" "--pt-bin" "x" "--qwen-dir" "x" "--siglip-dir" "x") "missing required option --out-json")
+    (bad (funcall more (list "--bogus")) "unknown argument \"--bogus\"")
+    (bad (funcall more (list "--help" "extra")) "unknown argument \"extra\"")
+    (bad (funcall more (list "--qwen-dir" "x")) "repeated option --qwen-dir")
+    (bad (funcall more (list "--out=x")) "repeated option --out-json")
+    (bad (funcall more (list "--py-bin" "python3")) "--pt-bin cannot be combined with --py-bin or --pt-script")
+    (bad (funcall more (list "--pt-script" "s.py")) "--pt-bin cannot be combined with --py-bin or --pt-script")
+    (bad (funcall more (list "--cut-timeout-sec" "0")) "invalid --cut-timeout-sec \"0\", want integer 1 to 86400")
+    (bad (list "--out-json" "--bench-bin" "x") "missing value of --out-json")
+    (same "help" (invoke c "/" (list "--help")) 0 (core/help-text) "")))
+
+;; ---- Results file ----
+
+;; Create a special file, and require that it is refused as a results file and stays as it is.
+(def- refuses-special ((c Ctx) (name str) (argv StrList)) -> bool (!fs !exec !try)
+  (let ((path (in-root c (cat "other/" name))))
+    (tool! (append argv (list path)))
+    (let ((st (sys-lstat path)))
+      (fails-with c path (args-to c path) 0 (cat "not a regular file: " path))
+      (require (equal (sys-lstat path) st) (cat "changed: " path)))))
+
+;; Run with absolute paths from beneath an unsearchable cwd parent (mode 000/600/444); must exit 0 and leak 0 temp dirs.
+(def- check-unsearchable-cwd ((c Ctx) (mode str) (root-user bool)) -> bool (!fs !exec !try)
+  (let* ((parent (in-root c (cat "unsearch_" mode)))
+         (sub (cat parent "/sub"))
+         (drop (if root-user
+                 "setpriv --inh-caps=-dac_override,-dac_read_search --ambient-caps=-dac_override,-dac_read_search --bounding-set=-dac_override,-dac_read_search -- "
+                 ""))
+         (script (cat "parent=$1; sub=$2; mode=$3; shift 3; "
+                      "trap 'chmod 755 -- \"$parent\" 2>/dev/null || true' EXIT; "
+                      "cd -- \"$sub\"; chmod \"$mode\" -- \"$parent\"; "
+                      drop "\"$@\"")))
+    (tool! (list "mkdir" "-p" "--" sub))
+    (let ((r (invoke (under c (list "/bin/sh" "-c" script "sh" parent sub mode)) "/"
+                     (args-for (in-root c "bin/alien") (in-root c "bin/torch") (out-path c)))))
+      (same (cat "unsearchable cwd " mode) r 0 (full-output) "")
+      (check-results c (cat "unsearchable cwd " mode)))))
+
+;; Links, special files, control/invalid-UTF-8 paths, 0555/unreadable directories and unsearchable cwds.
+(def- check-paths ((c Ctx) (victim str) (root-user bool) (tools Tools)) -> i64 (!io !fs !exec !try)
+  (let* ((other (in-root c "other")) (work (in-root c "work"))
+         (refused (lambda ((out str)) -> bool (fails-with c out (args-to c out) 0 (cat "not a regular file: " (core/excerpt out)))))
+         (closed (lambda ((d Ctx) (out str) (errno str)) -> bool
+                   (fails-with d out (args-to c out) 0
+                     (cat "cannot open the directory of " out " (errno " errno "); every directory of the path must be readable and not a link")))))
+    (tool! (list "mkdir" "--" other))
+    (refuses-special c "link" (list "ln" "-s" "--" victim))
+    (refuses-special c "dangling" (list "ln" "-s" "--" "nowhere"))
+    (refuses-special c "loop" (list "ln" "-s" "--" "loop"))
+    (refuses-special c "pipe" (list "mkfifo" "--"))
+    (refuses-special c "directory" (list "mkdir" "--"))
+    (refused (cat other "/directory/"))
+    (refused (cat other "/."))
+    (refused "..")
+    ;; Preflight rejects trailing "/", ".", "..", control bytes (< 0x20, 0x7f) and invalid UTF-8 BEFORE walking parents,
+    ;; and sanitizes paths in stderr via core/excerpt.
+    (refused "missing/dir/")
+    (refused "missing/.")
+    (refused "missing/..")
+    (refused (cat "missing/" (bytes-byte 27) "[31m.json"))
+    (refused (cat "missing/bad" (bytes-byte 10) ".json"))
+    (refused (cat "missing/bad" (bytes-byte 127) ".json"))
+    (refused (cat "missing/bad" (bytes-byte 255) ".json"))
+    (refused (cat "missing/bad" (bytes-byte 237) (bytes-byte 160) (bytes-byte 128) ".json"))
+    (tool! (list "ln" "-s" "--" other (in-root c "above")))
+    (refused (in-root c "above/dir/"))
+    (refused (in-root c "above/."))
+    (refused (in-root c "above/.."))
+    (closed c (in-root c "above/new.json") "20")
+    (closed c (in-root c "above/../out/results.json") "20")
+    (closed c (in-root c "text/1/new.json") "20")
+    (closed c "missing/new.json" "2")
+    (tool! (list "mkdir" "-p" "--" (in-root c "dark/inner")))
+    (tool! (list "chmod" "0311" "--" (in-root c "dark")))
+    (let ((sk (if (and root-user (not (tools-setpriv tools)))
+                (skip-check "0311/0555/unsearchable cwd permission checks" "setpriv")
+                (progn
+                  (closed (no-dac c root-user) (in-root c "dark/inner/new.json") "13")
+                  ;; Mode 0555 output directory MUST fail preflight BEFORE Cut A1 with 0 probe files left.
+                  (tool! (list "mkdir" "-p" "--" (in-root c "ro_out")))
+                  (tool! (list "chmod" "0555" "--" (in-root c "ro_out")))
+                  (fails-with (no-dac c root-user) "0555 unwritable dir" (args-to c (in-root c "ro_out/r.json")) 0
+                              (cat "cannot write " (in-root c "ro_out/r.json")))
+                  (require (null (sys-readdir-result (in-root c "ro_out"))) "0555: left probe file")
+                  (tool! (list "chmod" "0755" "--" (in-root c "ro_out")))
+                  (check-unsearchable-cwd c "000" root-user)
+                  (check-unsearchable-cwd c "600" root-user)
+                  (check-unsearchable-cwd c "444" root-user)
+                  0))))
+      (tool! (list "chmod" "0755" "--" (in-root c "dark")))
+      (reset! c)
+      (same "absolute path" (invoke c "/usr" (args-to c (cat work "/a.json"))) 0 (full-output) "")
+      (reset! c)
+      (same "relative path" (invoke c work (args-to c "..//work/./b.json")) 0 (full-output) "")
+      (reset! c)
+      (require (equal (cat (read-file (cat work "/a.json")) (read-file (cat work "/b.json"))) (cat (checks/expected-json) (checks/expected-json))) "new files")
+      (tool! (list "ln" "-f" "--" victim (out-path c)))
+      (succeeds c "hard link" "")
+      (require (equal (read-file victim) "untouched") "text of a linked file")
+      sk)))
+
+;; Run the benchmark under a command that lets it fail to write its results. They are still printed, and the old ones
+;; stay unchanged.
+(def- unwritten ((c Ctx) (label str) (words StrList) (err str)) -> bool (!fs !exec !try)
+  (progn (same label (bench (under c words)) 1 (full-output) (msg err))
+         (require (equal (read-file (out-path c)) "untouched") (cat label ": changed the results"))
+         (tidy c label)
+         (reset! c)))
+
+;; Words that set a soft file size limit with the default effect of its signal, which is to end the process.
+(def- fsize ((limit str)) -> StrList
+  (list "env" "--default-signal=XFSZ" "prlimit" (cat "--fsize=" limit ":") "--"))
+
+;; File size limits, limits that cannot be read, failed system calls, umask 0 (log mode 0600), umask 777 and few FDs.
+(def- check-writes ((c Ctx) (root-user bool) (tools Tools)) -> i64 (!io !fs !exec !try)
+  (let* ((small (cat "file size limit is unknown or too small for " (out-path c))) (failed (cat "cannot write " (out-path c)))
+         (size (len (checks/expected-json)))
+         (injected (lambda ((what str)) -> StrList (list "strace" "--quiet=all" "-o" "/dev/null" "-e" (cat "inject=" what))))
+         (unsaved (lambda ((limit str)) -> bool
+                    (let ((r (bench (under c (fsize limit)))))
+                      (require (and (fx= (at r 0) 1) (equal (at r 1) (headings 1))
+                                    (or (string-eq-at (at r 2) 0 (cat "run_a100_abba.aln: cannot save the output of cut A1 in " (in-root c "tmp/run_a100_abba.")))
+                                        (string-eq-at (at r 2) 0 "run_a100_abba.aln: cut A1 failed with status 153")))
+                               (cat "limit " limit ": rc=" (str (at r 0)) " err=" (at r 2)))
+                      (require (equal (read-file (out-path c)) "untouched") (cat "limit " limit ": changed the results"))
+                      (tidy c limit)
+                      (reset! c))))
+         (sk1 (if (not (tools-prlimit tools))
+                (skip-check "prlimit RLIMIT_FSIZE/NOFILE write checks" "prlimit")
+                (progn
+                  (unsaved "0")
+                  (unsaved "16")
+                  (unwritten c "limit below the size" (fsize (str (fx- size 1))) small)
+                  (succeeds (under c (fsize (str size))) "limit of the size" "")
+                  (succeeds (under c (fsize "9223372036854775807")) "largest limit" "")
+                  (fails (under c (fsize "9223372036854775808")) "limit above the largest offset" 0 small)
+                  (fails (under c (fsize "18446744073709551614")) "largest finite limit" 0 small)
+                  ;; umask 0 verifies both few descriptors AND that cut logs stay mode 0600 (not 0644/0666).
+                  (succeeds (under (fault c "1:check_log_mode") (list "sh" "-c" "umask 0; exec \"$@\"" "sh" "prlimit" "--nofile=16" "--"))
+                            "umask 0 log mode 0600 and few descriptors" "")
+                  0))))
+    ;; umask 777 must fail cleanly and NEVER leak an empty private directory (both normal and no-dac).
+    (let ((u777 (under c (list "sh" "-c" "umask 777; exec \"$@\"" "sh"))))
+      (fails u777 "umask 777 no dir leak" 0 (cat "cannot make a private directory in " (in-root c "tmp")))
+      (if (or (not root-user) (tools-setpriv tools))
+        (fails (no-dac u777 root-user) "umask 777 no-dac no dir leak" 0
+               (cat "cannot make a private directory in " (in-root c "tmp")))))
+    (let ((sk2 (if (not (tools-strace tools))
+                 (skip-check "strace write/fstat fault injections" "strace")
+                 (progn
+                   (fails (under c (list "strace" "--quiet=all" "-o" "/dev/null" "-P" "/proc/self/limits" "-e" "inject=open,openat:error=ENOENT")) "unreadable limits" 0 small)
+                   (unwritten c "full disk" (funcall injected "pwrite64:error=ENOSPC") failed)
+                   (unwritten c "no progress" (funcall injected "pwrite64:retval=0") failed)
+                   (unwritten c "short write" (funcall injected "pwrite64:retval=1:when=1") failed)
+                   (unwritten c "failed sync" (funcall injected "fdatasync:error=EIO") failed)
+                   (unwritten c "failed rename" (funcall injected "renameat2:error=EACCES") failed)
+                   ;; fstat fail-closed: entry fd-fstat 1 (when=2) AND self-room-p fd-fstat 1 (when=4) must fail closed.
+                   (same "fstat fail-closed entry" (invoke (under c (funcall injected "fstat:error=EIO:when=2")) "/" (list "--help"))
+                         1 "" (msg "cannot write to standard output"))
+                   (same "fstat fail-closed self-room-p" (invoke (under c (funcall injected "fstat:error=EIO:when=4")) "/" (list "--help"))
+                         1 "" (msg "cannot write to standard output"))
+                   0))))
+      (fx+ sk1 sk2))))
+
+;; While the benchmark waits for fdatasync, another entry takes the name of its new file. It must neither publish nor
+;; remove that entry. Status 99 reports that it did.
+(def- check-substitution ((c Ctx) (victim str) (tools Tools)) -> i64 (!io !fs !exec !try)
+  (cond
+    ((not (tools-strace tools)) (skip-check "check-substitution" "strace"))
+    ((not (tools-bash tools)) (skip-check "check-substitution" "bash"))
+    (t (let ((script (cat "dir=$1 victim=$2 link=$3; shift 3; \"$@\" & "
+                          "until tmp=$(compgen -G \"$dir/.run_a100_abba.*\"); do kill -0 \"$!\" || exit 98; sleep 0.01; done; "
+                          "ln \"$link\" -- \"$victim\" \"$tmp\"; rc=0; wait \"$!\" || rc=$?; "
+                          "[ \"$tmp\" -ef \"$victim\" ] || exit 99; rm -- \"$tmp\"; exit \"$rc\""))
+             (delay (list "strace" "--quiet=all" "-o" "/dev/null" "-e" "inject=fdatasync:delay_enter=2000000")))
+         (unwritten c "symbolic link as new file" (append (list "bash" "-c" script "bash" (in-root c "out") victim "-sf") delay) (cat "cannot write " (out-path c)))
+         (unwritten c "hard link as new file" (append (list "bash" "-c" script "bash" (in-root c "out") victim "-f") delay) (cat "cannot write " (out-path c)))
+         (require (equal (read-file victim) "untouched") "victim")
+         0))))
+
+;; ---- Closed stdio, fake-/proc, capture & read-regular-at mutant killers ----
+
+;; Closed stdio (0<&- 1>&- / 0<&- 2>&-) FD-aliasing immunity and --guard last-leader preservation.
+(def- check-closed-stdio ((c Ctx) (script Ctx)) -> bool (!fs !exec !try)
+  (let* ((lost (msg "cannot write to standard output"))
+         (close-01 (lambda ((d Ctx)) -> Ctx (under d (list "/bin/sh" "-c" "exec \"$@\" 0<&- 1>&-" "sh"))))
+         (close-012 (lambda ((d Ctx)) -> Ctx (under d (list "/bin/sh" "-c" "exec \"$@\" 0<&- 1>&- 2>&-" "sh"))))
+         (close-02 (lambda ((d Ctx)) -> Ctx (under d (list "/bin/sh" "-c" "exec \"$@\" 0<&- 2>&-" "sh")))))
+    ;; Compiled ELF 0<&- 1>&- fails immediately with exit 1 and 0 cuts.
+    (same "0<&- 1>&- help ELF" (invoke (funcall close-01 c) "/" (list "--help")) 1 "" lost)
+    (fails (funcall close-01 c) "0<&- 1>&- bench ELF" 0 "cannot write to standard output")
+    (same "0<&- 1>&- 2>&- bench ELF" (bench (funcall close-012 c)) 1 "" "")
+    (require (and (equal (cuts-from c 1) "") (equal (read-file (out-path c)) "untouched")) "0<&- 1>&- 2>&-: started")
+    (tidy c "0<&- 1>&- 2>&-")
+    (reset! c)
+    ;; Compiled ELF 0<&- 2>&- pins FD 0 & FD 2 to /dev/null: succeeds cleanly even with warnings, fails cleanly on errors.
+    (succeeds (funcall close-02 c) "0<&- 2>&- bench ELF" "")
+    (succeeds (funcall close-02 (fault c "2:warn")) "0<&- 2>&- warn ELF" "")
+    (same "0<&- 2>&- fail ELF" (bench (funcall close-02 (fault c "1:fail"))) 1 (headings 1) "")
+    (require (equal (read-file (out-path c)) "untouched") "0<&- 2>&- fail: changed results")
+    (tidy c "0<&- 2>&- fail")
+    (reset! c)
+    ;; alien-run 0<&- 1>&- and 0<&- 2>&- (with warning).
+    (fails (funcall close-01 script) "0<&- 1>&- bench script" 0 "cannot write to standard output")
+    (succeeds (funcall close-02 (fault script "2:warn")) "0<&- 2>&- warn script" "")
+    ;; Direct --guard test: valid leader line followed by malformed line MUST preserve previous leader and kill its session.
+    (let* ((gdir (in-root c "tmp/guard_leader_test"))
+           (gfifo (in-root c "guard_leader.fifo"))
+           (gsh (cat "elf=$1; gdir=$2; fifo=$3; "
+                     "rm -f \"$fifo\" \"$fifo.out\"; mkfifo \"$fifo\"; "
+                     "\"$elf\" --guard \"$gdir\" ALIEN_VLM_ABBA_RUN=none <\"$fifo\" >\"$fifo.out\" & gpid=$!; "
+                     "exec 3>\"$fifo\"; "
+                     "until [ -s \"$fifo.out\" ]; do kill -0 \"$gpid\" || exit 95; sleep 0.01; done; "
+                     "env -i /usr/bin/setsid /bin/sleep 60 </dev/null >/dev/null 2>&1 & spid=$!; "
+                     "st=$(awk '{print $22}' \"/proc/$spid/stat\"); "
+                     "printf '%s %s\\nnot-a-valid-id\\n' \"$spid\" \"$st\" >&3; "
+                     "exec 3>&-; "
+                     "rc=0; wait \"$gpid\" || rc=$?; "
+                     "! grep -qs '^State:.[RSDTt]' \"/proc/$spid/status\" || { /usr/bin/kill -s KILL -- \"$spid\" 2>/dev/null || true; exit 96; }; "
+                     "[ ! -e \"$gdir\" ] || exit 97; rm -f \"$fifo\" \"$fifo.out\"; exit \"$rc\""))
+           (gr (sh/exec-cmd (list "/bin/sh" "-c" gsh "sh" (car (ctx-cmd c)) gdir gfifo) "")))
+      (require (fx= (at gr 0) 0) (cat "guard last-leader preserve: rc=" (str (at gr 0)) " err=" (at gr 2)))
+      t)))
+
+;; Compiled-ELF fake-/proc limits & fdinfo strict parser regressions via unshare -r -m bind mounts.
+(def- check-fake-proc ((c Ctx) (tools Tools)) -> i64 (!io !fs !exec !try)
+  (if (not (tools-unshare-rm tools))
+    (skip-check "fake-/proc limits and fdinfo regressions" "unshare -r -m")
+    (let* ((flim (in-root c "fake_limits"))
+           (fdir (in-root c "fake_fdinfo"))
+           (fout (in-root c "fake_stdout"))
+           (small (cat "file size limit is unknown or too small for " (out-path c)))
+           (lim-ctx (lambda ((body str)) -> Ctx
+                      (progn (write-file flim body)
+                             (under c (list "unshare" "-r" "-m" "/bin/sh" "-c"
+                                            "f=$1; shift; mount --bind \"$f\" \"/proc/$$/limits\" && exec \"$@\"" "sh" flim)))))
+           (fd-run (lambda ((body str)) -> Result
+                     (progn (write-file (cat fdir "/1") body)
+                            (write-file fout "")
+                            (invoke (under c (list "unshare" "-r" "-m" "/bin/sh" "-c"
+                                                   "d=$1; o=$2; shift 2; mount --bind \"$d\" \"/proc/$$/fdinfo\" && exec \"$@\" >\"$o\""
+                                                   "sh" fdir fout))
+                                    "/" (list "--help"))))))
+      (tool! (list "mkdir" "-p" "--" fdir))
+      (fails (lim-ctx "Max file size  200  100  bytes\n") "fake /proc soft > hard" 0 small)
+      (fails (lim-ctx "Max file size  unlimited  100  bytes\n") "fake /proc unlimited > finite hard" 0 small)
+      (fails (lim-ctx "Max file size  100  18446744073709551615  bytes\n") "fake /proc hard=2^64-1" 0 small)
+      (fails (lim-ctx "Max file size  100000  100000  bytes\nMax file size  100000  100000  bytes\n") "fake /proc dup limits" 0 small)
+      (fails (lim-ctx "  Max file size  100000  100000  bytes\nMax file size  100000  100000  bytes\n") "fake /proc indented dup" 0 small)
+      (fails (lim-ctx "Max file size  100000  100000  bytes\r\n") "fake /proc CR limits" 0 small)
+      (fails (lim-ctx "Max file size  100000  100000  bytes\nMax open files  1024  1024  files") "fake /proc unterminated" 0 small)
+      (succeeds (lim-ctx "Max file size  100000  18446744073709551614  bytes   \n") "fake /proc finite hard 2^64-2" "")
+      (same "fake fdinfo malformed pos before canonical" (fd-run "pos: 0\npos:\t0\nflags:\t0100001\n") 1 "" (msg "cannot write to standard output"))
+      (same "fake fdinfo duplicate flags" (fd-run "pos:\t0\nflags:\t0100001\nflags:\t0100001\n") 1 "" (msg "cannot write to standard output"))
+      (same "fake fdinfo 32-bit overflow flags" (fd-run "pos:\t0\nflags:\t040000000000\n") 1 "" (msg "cannot write to standard output"))
+      (same "fake fdinfo valid distinct keys" (fd-run "pos:\t0\nflags:\t0100001\nnotflags:\t0102001\nscm_fds: 0\n") 0 "" "")
+      (require (equal (read-file fout) (core/help-text)) "fake fdinfo valid help text")
+      (tool! (list "rm" "-rf" "--" flim fdir fout))
+      0)))
+
+;; Kill capture identity rechecks and post-wait read-regular-at (O_NOFOLLOW/NONBLOCK/REGONLY) & run-cut dir recheck mutants.
+(def- check-capture-and-log-mutants ((c Ctx) (tools Tools)) -> i64 (!io !fs !exec !try)
+  (let* ((elf (car (ctx-cmd c)))
+         (bad-dir (in-root c "bad_cap_dir"))
+         (cap-fail (lambda ((label str) (dir str) (dev str) (ino str)) -> bool
+                     (let ((r (sh/exec-cmd (list "/bin/sh" "-c"
+                                                 "printf 'go\\n' | \"$1\" --capture \"$2\" \"$3\" \"$4\" A1 /bin/true"
+                                                 "sh" elf dir dev ino) "")))
+                       (require (fx= (at r 0) 1) (cat label ": expected rc 1, got " (str (at r 0))))))))
+    ;; Direct --capture entry checks: wrong ino and wrong mode (0755 != 0700).
+    (tool! (list "mkdir" "-m" "700" "--" bad-dir))
+    (cap-fail "capture wrong dev/ino" bad-dir "0" "0")
+    (let* ((st (sys-lstat bad-dir)) (dev (str (nth 0 st))) (ino (str (nth 1 st))))
+      (tool! (list "chmod" "755" "--" bad-dir))
+      (cap-fail "capture mode 0755" bad-dir dev ino))
+    (tool! (list "rm" "-rf" "--" bad-dir))
+    ;; Post-cut capture rechecks: swapped A1.out, swapped A1.err, and chmod 755 private dir inside cut.
+    (let ((expect-unsaved (lambda ((label str) (flt str)) -> bool
+                            (let ((r (bench (fault c flt))))
+                              (require (and (fx= (at r 0) 1) (equal (at r 1) (headings 1))
+                                            (string-eq-at (at r 2) 0 (cat "run_a100_abba.aln: cannot save the output of cut A1 in " (in-root c "tmp/run_a100_abba."))))
+                                       (cat label ": rc=" (str (at r 0)) " err=" (at r 2)))
+                              (require (equal (read-file (out-path c)) "untouched") (cat label ": changed results"))
+                              (tidy c label)
+                              (reset! c)))))
+      (expect-unsaved "capture swap_out" "1:swap_out")
+      (expect-unsaved "capture swap_err" "1:swap_err")
+      (expect-unsaved "capture chmod_dir" "1:chmod_dir"))
+    ;; Post-wait read-regular-at (O_NOFOLLOW, O_NONBLOCK, REGONLY) & run-cut post-wait private-dir-ok-p recheck.
+    (cond
+      ((not (tools-strace tools)) (skip-check "post-wait log/dir substitution mutant killers" "strace"))
+      ((not (tools-bash tools)) (skip-check "post-wait log/dir substitution mutant killers" "bash"))
+      (t (let* ((delay (list "strace" "--quiet=all" "-o" "/dev/null" "-e" "inject=wait4:delay_exit=350000" "--"))
+                (tamper (lambda ((label str) (action str) (want-err str)) -> bool
+                          (let* ((wsh (cat "root=$1; act=$2; shift 2; \"$@\" & pid=$!; "
+                                           "until rc=$(compgen -G \"$root/tmp/run_a100_abba.*/A1.rc\"); do kill -0 \"$pid\" || break; sleep 0.005; done; "
+                                           "if [ -n \"${rc:-}\" ]; then pdir=${rc%/A1.rc}; "
+                                           "case \"$act\" in "
+                                           "  symlink) rm -f \"$pdir/A1.out\" && ln -s \"$root/text/1\" \"$pdir/A1.out\";; "
+                                           "  fifo) rm -f \"$pdir/A1.out\" && mkfifo \"$pdir/A1.out\";; "
+                                           "  chmod) chmod 755 \"$pdir\";; "
+                                           "esac; fi; "
+                                           "st=0; wait \"$pid\" || st=$?; exit \"$st\""))
+                                 (r (bench (under c (append (list "bash" "-c" wsh "bash" (ctx-root c) action) delay)))))
+                            (require (and (fx= (at r 0) 1) (equal (at r 1) (headings 1))
+                                          (string-eq-at (at r 2) 0 (cat "run_a100_abba.aln: " want-err)))
+                                     (cat label ": rc=" (str (at r 0)) " err=" (at r 2)))
+                            (require (equal (read-file (out-path c)) "untouched") (cat label ": changed results"))
+                            (tidy c label)
+                            (reset! c)))))
+           (tamper "read-regular-at O_NOFOLLOW" "symlink" (cat "cannot open " (in-root c "tmp/run_a100_abba.")))
+           (tamper "read-regular-at O_NONBLOCK+REGONLY" "fifo" (cat "cannot open " (in-root c "tmp/run_a100_abba.")))
+           (tamper "run-cut post-wait private-dir-ok-p" "chmod" (cat "private directory changed: " (in-root c "tmp/run_a100_abba.")))
+           0)))))
+
+;; ---- Stdout & cumulative alien-run RLIMIT_FSIZE accounting ----
+
+;; Stdout that accepts no byte ends the benchmark before the first cut. alien-run collects the output of a script, so
+;; there the benchmark succeeds and alien-run fails.
+(def- check-stdout ((c Ctx) (script Ctx) (label str) (words StrList)) -> bool (!fs !exec !try)
+  (let ((lost "cannot write to standard output") (lost-script "alien-run: error: Cannot write to stdout\n"))
+    (same (cat label " for help") (invoke (under c words) "/" (list "--help")) 1 "" (msg lost))
+    (same (cat label " for script help") (invoke (under script words) "/" (list "--help")) 1 "" lost-script)
+    (fails (under c words) label 0 lost)
+    (same (cat label " for a script") (bench (under script words)) 1 "" lost-script)
+    (check-results c label)))
+
+;; Stdout and stderr redirected to files with tight RLIMIT_FSIZE (>, >>, 1<> overwrite at offset 0, 2>, 2>/dev/full).
+;; Neither the compiled runner nor alien-run may ever die with status 153 (SIGXFSZ).
+(def- check-full-file ((c Ctx) (script Ctx) (tools Tools)) -> i64 (!io !fs !exec !try)
+  (if (not (tools-prlimit tools))
+    (skip-check "check-full-file RLIMIT_FSIZE stdout/stderr" "prlimit")
+    (let* ((file (in-root c "stdout")) (efile (in-root c "stderr"))
+           (lost (msg "cannot write to standard output"))
+           (post-warn (msg "warning: wrote results file, but cannot write summary to standard output"))
+           (help (len (core/help-text)))
+           (to (lambda ((d Ctx) (limit i64) (redirect str)) -> Ctx
+                 (under d (append (fsize (str limit)) (list "sh" "-c" (cat "file=$1; shift; exec \"$@\" " redirect "\"$file\"") "sh" file)))))
+           (err-to (lambda ((d Ctx) (limit i64) (redirect str)) -> Ctx
+                     (under d (append (fsize (str limit)) (list "sh" "-c" (cat "file=$1; shift; exec \"$@\" " redirect "\"$file\"") "sh" efile)))))
+           (holds (lambda ((label str) (text str)) -> bool (require (equal (read-file file) text) (cat label ": stdout\n" (read-file file))))))
+      (write-file file "old")
+      (same "appended help" (invoke (funcall to c (fx+ help 2) ">>") "/" (list "--help")) 1 "" lost)
+      (holds "appended help" "old")
+      (same "fitting help" (invoke (funcall to c (fx+ help 3) ">>") "/" (list "--help")) 0 "" "")
+      (holds "fitting help" (cat "old" (core/help-text)))
+      (write-file file (core/help-text))
+      (same "1<> overwrite help" (invoke (funcall to c help "1<>") "/" (list "--help")) 0 "" "")
+      (holds "1<> overwrite help" (core/help-text))
+      (same "1<> overwrite script help" (invoke (funcall to script help "1<>") "/" (list "--help")) 0 "" "")
+      (holds "1<> overwrite script help" (core/help-text))
+      (same "short help" (invoke (funcall to c (fx- help 1) ">") "/" (list "--help")) 1 "" lost)
+      (holds "short help" "")
+      (same "post-rename results" (bench (funcall to c (fx+ (len (checks/expected-json)) 200) ">")) 0 "" post-warn)
+      (holds "post-rename results" (headings 4))
+      (check-results c "post-rename results")
+      (same "script help" (invoke (funcall to script (fx+ (len (read-file file)) (fx- help 1)) ">>") "/" (list "--help")) 1 "" lost)
+      (holds "script help" (headings 4))
+      (same "fitting script help" (invoke (funcall to script help ">") "/" (list "--help")) 0 "" "")
+      (holds "fitting script help" (core/help-text))
+      (same "script headings" (bench (funcall to script (fx- (len (headings 4)) 1) ">")) 1 "" lost)
+      (holds "script headings" "")
+      (require (equal (cuts-from c 1) "") "script headings: started")
+      (same "post-rename script results" (bench (funcall to script (fx- (len (full-output)) 1) ">")) 0 "" post-warn)
+      (holds "post-rename script results" (headings 4))
+      (check-results c "post-rename script results")
+      (same "fitting script results" (bench (funcall to script (len (full-output)) ">")) 0 "" "")
+      (holds "fitting script results" (full-output))
+      (check-results c "fitting script results")
+      (same "2> tiny fsize on usage err" (invoke (funcall err-to c 4 "2>") (in-root c "work") nil) 2 "" "")
+      (write-file efile (cat (checks/expected-report) ""))
+      (let ((elen (len (read-file efile))))
+        (same "2>> tight fsize on script usage err" (invoke (funcall err-to script (fx+ elen 4) "2>>") (in-root c "work") nil) 2 "" "")
+        (require (equal (read-file efile) (checks/expected-report)) "2>> script usage err: untouched stderr"))
+      (write-file efile (checks/expected-json))
+      (let ((jlen (len (checks/expected-json))))
+        (same "2>> fsize on warning" (bench (funcall err-to (fault c "2:warn") (fx+ jlen 4) "2>>")) 0 (full-output) "")
+        (require (equal (read-file efile) (checks/expected-json)) "2>> warning: untouched stderr")
+        (check-results c "2>> fsize on warning")
+        (same "2>> fsize on script warning" (bench (funcall err-to (fault script "2:warn") (fx+ jlen 4) "2>>")) 0 (full-output) "")
+        (require (equal (read-file efile) (checks/expected-json)) "2>> script warning: untouched stderr")
+        (check-results c "2>> fsize on script warning"))
+      (same "2>/dev/full on usage err" (invoke (under c (list "sh" "-c" "exec \"$@\" 2>/dev/full" "sh")) (in-root c "work") nil) 2 "" "")
+      (same "2>/dev/full on warning" (bench (under (fault c "2:warn") (list "sh" "-c" "exec \"$@\" 2>/dev/full" "sh"))) 0 (full-output) "")
+      (check-results c "2>/dev/full on warning")
+      0)))
+
+;; Cumulative alien-run stdout+stderr RLIMIT_FSIZE accounting: multi-warning 2>file, shared >file 2>&1, >>f 2>>f,
+;; post-cut renameat2:EACCES >file 2>&1, and renamed script detection (verifying 0 SIGXFSZ / 153 crashes).
+(def- check-cumulative-fsize ((script Ctx) (repo str) (tools Tools)) -> i64 (!io !fs !exec !try)
+  (if (not (tools-prlimit tools))
+    (skip-check "cumulative alien-run stdout+stderr RLIMIT_FSIZE" "prlimit")
+    (let* ((file (in-root script "shared_out")) (efile (in-root script "multi_err"))
+           (full (len (full-output)))
+           (post-warn (msg "warning: wrote results file, but cannot write summary to standard output"))
+           (warn-line "slow kernel\n") (wlen (len warn-line))
+           (redir (lambda ((d Ctx) (limit i64) (sh-redir str) (f str)) -> Ctx
+                    (under d (append (fsize (str limit)) (list "sh" "-c" (cat "f=$1; shift; exec \"$@\" " sh-redir) "sh" f))))))
+      ;; 1a. Multi-warning 2>file (non-append): 4 cuts x 1000B = 4000B under limit jlen+100 (~2400B) -> first 2 fit, 3rd/4th skipped, rc=0!
+      (let ((jlen (len (checks/expected-json))))
+        (same "multi-warning 2>file" (bench (funcall redir (fault script "all:bigwarn") (fx+ jlen 100) "2>\"$f\"" efile)) 0 (full-output) "")
+        (require (fx= (len (read-file efile)) 2000) (cat "multi-warning 2>file len: " (str (len (read-file efile)))))
+        (check-results script "multi-warning 2>file")
+        ;; 1b. Multi-warning 2>>file (append): prefilled jlen + 4 cuts x 12B under limit jlen+25 -> first 2 fit, 3rd/4th skipped, rc=0!
+        (write-file efile (checks/expected-json))
+        (same "multi-warning 2>>file" (bench (funcall redir (fault script "all:warn") (fx+ jlen 25) "2>>\"$f\"" efile)) 0 (full-output) "")
+        (require (equal (read-file efile) (cat (checks/expected-json) warn-line warn-line)) (cat "multi-warning 2>>file:\n" (read-file efile)))
+        (check-results script "multi-warning 2>>file"))
+      ;; 2. Shared >file 2>&1 with 1:warn: 1B short skips text & emits post-warn (rc=0); exact fit writes both (rc=0).
+      (same "shared >file 2>&1 short" (bench (funcall redir (fault script "1:warn") (fx+ full (fx- wlen 1)) ">\"$f\" 2>&1" file)) 0 "" "")
+      (require (equal (read-file file) (cat (headings 4) warn-line post-warn)) (cat "shared short:\n" (read-file file)))
+      (check-results script "shared >file 2>&1 short")
+      (same "shared >file 2>&1 exact" (bench (funcall redir (fault script "1:warn") (fx+ full wlen) ">\"$f\" 2>&1" file)) 0 "" "")
+      (require (equal (read-file file) (cat (full-output) warn-line)) (cat "shared exact:\n" (read-file file)))
+      (check-results script "shared >file 2>&1 exact")
+      ;; 3. Shared >>f 2>>f with 3B prefix + 1:warn: 1B short vs exact fit.
+      (write-file file "old")
+      (same "shared >>f 2>>f short" (bench (funcall redir (fault script "1:warn") (fx+ 3 (fx+ full (fx- wlen 1))) ">>\"$f\" 2>>\"$f\"" file)) 0 "" "")
+      (require (equal (read-file file) (cat "old" (headings 4) warn-line post-warn)) (cat "append shared short:\n" (read-file file)))
+      (check-results script "shared >>f 2>>f short")
+      (write-file file "old")
+      (same "shared >>f 2>>f exact" (bench (funcall redir (fault script "1:warn") (fx+ 3 (fx+ full wlen)) ">>\"$f\" 2>>\"$f\"" file)) 0 "" "")
+      (require (equal (read-file file) (cat "old" (full-output) warn-line)) (cat "append shared exact:\n" (read-file file)))
+      (check-results script "shared >>f 2>>f exact")
+      ;; 4. Renamed script under alien-run still detects alien-run launcher and accounts shared >file 2>&1 cleanly.
+      (let* ((renamed (in-root script "work/renamed_abba.aln"))
+             (r-cmd (append (list (cat repo "/build/alien-run") "--lib-dir" (cat repo "/lib") "--lib-dir" (cat repo "/bench/ml/vlm")) (list renamed)))
+             (r-ctx (make-ctx (ctx-root script) r-cmd (ctx-env script))))
+        (write-file renamed (read-file (cat repo "/bench/ml/vlm/run_a100_abba.aln")))
+        (same "renamed script shared >file 2>&1"
+              (bench (funcall redir (fault r-ctx "1:warn") (fx+ full (fx- wlen 1)) ">\"$f\" 2>&1" file)) 0 "" "")
+        (require (equal (read-file file) (cat (headings 4) warn-line post-warn)) "renamed script shared output")
+        (check-results script "renamed script shared >file 2>&1")
+        (tool! (list "rm" "-f" "--" renamed)))
+      ;; 5. Post-cut renameat2:EACCES under alien-run with >file 2>&1: complain accounts for full-output already queued!
+      (let ((sk (if (not (tools-strace tools))
+                  (skip-check "post-cut renameat2:EACCES >file 2>&1 alien-run" "strace")
+                  (let* ((err-msg (msg (cat "cannot write " (out-path script))))
+                         (st-inj (list "strace" "-f" "--quiet=all" "-o" "/dev/null" "-e" "inject=renameat2:error=EACCES" "--")))
+                    (same "renameat2:EACCES >file 2>&1 tight"
+                          (bench (funcall redir (under script st-inj) (fx+ full 5) ">\"$f\" 2>&1" file)) 1 "" "")
+                    (require (equal (read-file file) (full-output)) (cat "renameat2 tight file:\n" (read-file file)))
+                    (require (equal (read-file (out-path script)) "untouched") "renameat2 tight: changed results")
+                    (tidy script "renameat2:EACCES tight")
+                    (reset! script)
+                    (same "renameat2:EACCES >file 2>&1 exact"
+                          (bench (funcall redir (under script st-inj) (fx+ full (len err-msg)) ">\"$f\" 2>&1" file)) 1 "" "")
+                    (require (equal (read-file file) (cat (full-output) err-msg)) (cat "renameat2 exact file:\n" (read-file file)))
+                    (require (equal (read-file (out-path script)) "untouched") "renameat2 exact: changed results")
+                    (tidy script "renameat2:EACCES exact")
+                    (reset! script)
+                    0))))
+        (tool! (list "rm" "-f" "--" file efile))
+        sk))))
+
+;; ---- Entry ----
+
+;; Environment of all cases: the stand-ins without faults, nothing from an outer alien-run, and a private script cache.
+;; Without a cache, alien-run runs a copy of the script in TMPDIR and leaves it there when a signal ends it.
+(def- base-env ((root str)) -> EnvPairs
+  (list (cons "LC_ALL" "C") (cons "ALIEN_SCRIPT_PATH" nil) (cons "ALIEN_SCRIPT_NO_CACHE" nil) (cons "ALIEN_SCRIPT_CACHE" (cat root "/cache"))
+        (cons "TMPDIR" (cat root "/tmp")) (cons "PATH" (cat root "/bin:/usr/bin:/bin"))
+        (cons "MOCK_ROOT" root) (cons "MOCK_FAULT" nil) (cons "MOCK_TEXT" nil)))
+
+;; Compile the benchmark, create the stand-ins, preflight optional tools, and check all cases (returns skipped count).
+(def- exercise ((repo str) (tmp str)) -> i64 (!io !fs !exec !try)
+  (let* ((root (cat tmp "/it's a=b")) (elf (cat tmp "/run_a100_abba")) (victim (cat root "/victim")) (src (cat repo "/bench/ml/vlm/run_a100_abba.aln"))
+         (libs (list "--lib-dir" (cat repo "/lib") "--lib-dir" (cat repo "/bench/ml/vlm")))
+         (root-user (equal (at (sh/exec-cmd (list "id" "-u") "") 1) "0\n"))
+         (tools (probe-tools tmp root-user))
+         (c (make-ctx root (list elf) (base-env root)))
+         (script (make-ctx root (append (list (cat repo "/build/alien-run")) (append libs (list src))) (base-env root))))
+    (tool! (append (list (cat repo "/build/alien")) (append libs (list "--strict-types" "-O2" "--verify-ir" "--file" src "--bin" elf))))
+    (setup! c)
+    (write-file victim "untouched")
+    (tool! (list "chmod" "644" "--" victim))
+    (succeeds c "benchmark" "")
+    (succeeds script "script" "")
+    (check-faults c)
+    (fails (fault script "2:mute") "failed cut of a script" 2 "cut B1 failed with status 1: no device")
+    (let* ((sk1 (check-leftovers c tools))
+           (sk2 (if (not (tools-bash tools))
+                  (skip-check "signal teardown and closed pipe stdout" "bash")
+                  (progn
+                    (check-signal c "compiled" "INT")
+                    (check-signal c "compiled" "TERM")
+                    (check-signal c "compiled" "KILL")
+                    (check-signal script "alien-run" "TERM")
+                    (check-signal script "alien-run" "KILL")
+                    (check-stdout c script "closed pipe" (list "bash" "-c" "exec > >(exit 0); wait \"$!\"; exec \"$@\"" "bash"))
+                    0)))
+           (sk3 (check-programs c root-user tools))
+           (sk4 (check-shellopts-and-sys-tools c script tools))
+           (sk5 (check-py-wiring c repo root-user tools))
+           (_u1 (check-usage c))
+           (_u2 (check-usage script))
+           (sk6 (check-paths c victim root-user tools))
+           (sk7 (check-writes c root-user tools))
+           (sk8 (check-substitution c victim tools))
+           (_cs (check-closed-stdio c script))
+           (sk9 (check-fake-proc c tools))
+           (sk10 (check-capture-and-log-mutants c tools))
+           (_fd (check-stdout c script "full device" (list "sh" "-c" "exec \"$@\" >/dev/full" "sh")))
+           (sk11 (check-full-file c script tools))
+           (sk12 (check-cumulative-fsize script repo tools)))
+      (require (equal (read-file victim) "untouched") "victim")
+      (fx+ sk1 (fx+ sk2 (fx+ sk3 (fx+ sk4 (fx+ sk5 (fx+ sk6 (fx+ sk7 (fx+ sk8 (fx+ sk9 (fx+ sk10 (fx+ sk11 sk12))))))))))))))
+
+;; Run the pure checks and all cases. Optional tools are preflighted per AGENTS.md and surface PASSED-WITH-SKIPS if any skip.
+;; The temporary directory is resolved first, because the benchmark refuses links.
+(def xa-cli-main () -> i64 (!io !fs !exec !try)
+  (let ((repo (sh/cwd)))
+    (if (and (not (null repo)) (checks/core-checks))
+      (let ((sk (sh/with-temp-dir "run_a100_abba" (lambda ((dir str)) -> i64 (exercise repo (sh/realpath-existing dir))))))
+        (if (fx= sk 0)
+          (print "ML_VLM_RUN_A100_ABBA_ALL_PASSED")
+          (print (cat "ML_VLM_RUN_A100_ABBA_PASSED-WITH-SKIPS (" (str sk) " skipped)")))
+        0)
+      1)))
