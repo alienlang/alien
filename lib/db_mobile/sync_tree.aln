@@ -1,8 +1,5 @@
-;;; Pure Wave 1 persistent path-compressed fingerprint tree for AlienDB Mobile local-first sync
-;;; (docs/ALIEN-DB-MOBILE-DESIGN.md section 9.6): 15 levels of 4-bit digits + 1 level of 1-bit digit over bijective
-;;; 61-bit mixed keys, leaves <= 64 entries (split at 65, merge siblings back at <= 32), interior nodes only where >= 2
-;;; children are non-empty (at most 2 nodes per leaf), exact O(depth) count & 120-bit XOR for any prefix, and exact
-;;; node-count tracking for admission control. Pure (--caps none --strict-types); zero generic (str x).
+;;; Persistent sync tree (docs/ALIEN-DB-MOBILE-DESIGN.md section 9.6). Compressed paths give O(depth) prefix
+;;; counts and 120-bit XORs. Track exact node counts for admission, splitting leaves at 65 and merging at <= 32.
 (module db_mobile.sync_tree
   (export FPT-LEAF-MAX FPT-MERGE-MAX FPT-MAX-DEPTH
     FptErr FptBadPrefix FptBadArg fpt-err-msg fpt-err-code
@@ -71,10 +68,6 @@
 
   ;; Empty fingerprint tree.
   (def fpt-empty () -> FpTree (make-fptree (FpEmpty) 0))
-
-  ;; ---------------------------------------------------------------------------
-  ;; 61-Bit MixedKey Prefix Arithmetic (15 x 4-Bit + 1 x 1-Bit)
-  ;; ---------------------------------------------------------------------------
 
   ;; Root prefix covering all 61-bit mixed keys.
   (def prefix-root () -> Prefix (make-prefix 0 (rg/make-mixedkey 0 0)))
@@ -165,10 +158,6 @@
   (def- last-entry ((es (list LeafEntry)) (cur LeafEntry)) -> LeafEntry
     (if (null es) cur (last-entry (cdr es) (car es))))
 
-  ;; ---------------------------------------------------------------------------
-  ;; Leaf Entry Sorted List Operations & Node Helpers
-  ;; ---------------------------------------------------------------------------
-
   ;; Insert or replace entry e in ascending-by-mk list rest; returns (new-list . FpSummary(delta-count, delta-xor)).
   (def- leaf-upsert-loop ((e LeafEntry) (rest (list LeafEntry)) (pref (list LeafEntry)))
       -> (pair (list LeafEntry) FpSummary)
@@ -237,15 +226,11 @@
       (let* ((d (car ds)) (rev-es (get bm d)) (nd (make-leaf-from (reverse rev-es))))
         (build-split-children (cdr ds) bm (put cm d nd) (fx+ nc 1)))))
 
-  ;; Split an overfull leaf (> 64 entries) at its LCP depth into an FpInner with >= 2 child leaves; returns (node . delta).
+  ;; Split an overfull leaf at its longest common prefix into at least two children; return (node . delta).
   (def- split-leaf ((p Prefix) (cnt i64) (xr rg/RowDigest) (es (list LeafEntry))) -> (pair FpNode i64)
     (let* ((bm (bucket-by-digit es (prefix-depth p) (map)))
            (pr (build-split-children (map-keys bm) bm (map) 0)))
       (cons (FpInner p cnt xr (car pr)) (cdr pr))))
-
-  ;; ---------------------------------------------------------------------------
-  ;; Persistent Put & Delete (Exact Node Count, Split at 65, Merge at <= 32)
-  ;; ---------------------------------------------------------------------------
 
   ;; Insert or update entry e in node nd; returns (new-node . delta-nodes). Depth <= FPT-MAX-DEPTH = 16.
   (def- node-put ((nd FpNode) (e LeafEntry)) -> (pair FpNode i64)
@@ -283,7 +268,7 @@
     (let ((pr (node-put (fptree-root tree) (make-leafentry (rg/mix-pk pk) pk digest))))
       (make-fptree (car pr) (fx+ (fptree-node-count tree) (cdr pr)))))
 
-  ;; Collect all entries of node nd in ascending-by-mk order into reversed accumulator acc, also counting nodes collapsed.
+  ;; Visit entries by ascending mixed key, accumulating in reverse and counting collapsed nodes.
   (def- collect-all-entries ((nd FpNode) (acc (list LeafEntry)) (nc i64)) -> (pair (list LeafEntry) i64)
     (match nd
       ((FpEmpty) (cons acc nc))
@@ -343,10 +328,6 @@
     (let ((pr (node-del (fptree-root tree) (rg/mix-pk pk))))
       (make-fptree (car pr) (fx+ (fptree-node-count tree) (cdr pr)))))
 
-  ;; ---------------------------------------------------------------------------
-  ;; Section 9.6 Queries: roots, prefix-summary, children, keys, and range-after
-  ;; ---------------------------------------------------------------------------
-
   ;; Root summary (count and 120-bit XOR over the entire table, for ADMC `roots`).
   (def fpt-root-summary ((tree FpTree)) -> FpSummary (node-summary (fptree-root tree)))
 
@@ -396,8 +377,7 @@
         ((res/Ok cp)
          (children-loop tree q (fx+ i 1) nc (cons (node-prefix-summary (fptree-root tree) cp) acc))))))
 
-  ;; ADMC `children(table, prefix)`: returns exact count and XOR of every direct child (16 for depth 0..14, 2 for
-  ;; depth 15, empty children included; rejects depth 16 or non-canonical prefix).
+  ;; Summarize even empty children of canonical prefixes: 16 at depths 0..14, two at 15; reject depth 16.
   (def fpt-children ((tree FpTree) (q Prefix)) -> (res/Result (list FpSummary) FptErr)
     (let ((nc (prefix-child-count q)))
       (if (or (not (prefix-valid-p q)) (fx= nc 0))
@@ -449,8 +429,7 @@
       (t (let ((pr (node-take-range (get ch d) q has-after after rem acc)))
            (inner-take-range (fx+ d 1) lim ch q has-after after (cdr pr) (car pr))))))
 
-  ;; ADMC `keys(table, prefix)`: returns `(Ok (cons too-many? entries))` where `too-many?` is true iff the prefix
-  ;; holds > 64 entries (section 9.6), else false with all entries in strictly ascending mixed-key order.
+  ;; Flag prefixes with more than 64 entries; otherwise return all entries in strictly ascending mixed-key order.
   (def fpt-keys ((tree FpTree) (q Prefix)) -> (res/Result (pair bool (list LeafEntry)) FptErr)
     (if (not (prefix-valid-p q))
       (res/Err (FptBadPrefix))
@@ -469,10 +448,6 @@
       ((not (prefix-valid-p q)) (res/Err (FptBadPrefix)))
       ((or (fx< limit 1) (and has-after (not (mk-valid-p after)))) (res/Err (FptBadArg)))
       (t (res/Ok (reverse (car (node-take-range (fptree-root tree) q has-after after limit nil)))))))
-
-  ;; ---------------------------------------------------------------------------
-  ;; Structural Invariant Checker (Counts, XORs, Sort Order, Leaf/Inner Bounds)
-  ;; ---------------------------------------------------------------------------
 
   ;; Verify strictly ascending mk, membership inside p, and exact count & XOR on a leaf's entries (tail-rec).
   (def- check-leaf-entries ((es (list LeafEntry)) (p Prefix) (has-prev bool) (prev rg/MixedKey) (c i64)

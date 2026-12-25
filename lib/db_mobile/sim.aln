@@ -1,8 +1,4 @@
-;;; End-to-end pure Wave 1 crash-injected database simulator for AlienDB Mobile, composing store.aln (two-layer
-;;; edition-scoped SimFs with write/flush/crash fault injection and lost-writeback quarantine), recover.aln
-;;; (open-select, inspect-dir, higher unlisted log scan, segment verification, multi-log replay chain, open-end
-;;; manifest planner), codec.aln, and engine.aln. Pure (--caps none --strict-types); zero generic (str x);
-;;; 100% tail-recursive.
+;;; Exercise the mobile engine and recovery path on a two-layer SimFs that injects write, flush and crash faults.
 (module db_mobile.sim
   (export SimErr SimBadArg SimStoreErr SimRecErr SimEngErr sim-err-msg sim-err-code
     SimFail make-simfail simfail-fs simfail-engine simfail-free-bytes simfail-err
@@ -22,8 +18,7 @@
   (import db_mobile.codec :as cd)
   (import db_mobile.engine :as en)
 
-  ;; Forward the error payload (the success type can change across a step), evaluate expr once
-  ;; and keep body in tail position.
+  ;; Evaluate expr once, forwarding errors across success types and keeping the body in tail position.
   (defmacro with-ok (name expr body)
     `(match ,expr
        ((res/Err e#) (res/Err e#))
@@ -73,16 +68,14 @@
       ((SimRecErr re) (fx+ 200 (rc/rec-err-code re)))
       ((SimEngErr ee) (fx+ 300 (en/eng-err-code ee)))))
 
-  ;; Failure payload preserving the exact intermediate SimFs, optional poisoned/abandoned Engine, and free-bytes so
-  ;; callers can verify pre-mutation zero-write guarantees or trigger a second crash during recovery.
+  ;; Preserve the failure state so tests can check for zero writes or inject a second crash during recovery.
   (struct SimFail
     (fs st/SimFs)
     (engine (? en/Engine))
     (free-bytes i64)
     (err SimErr))
 
-  ;; End-to-end simulated database: two-layer SimFs, encoded DB name, edition ID, Engine, simulated free space, and
-  ;; whether this open fell back to a degraded/low-storage/failed-step read-only handle.
+  ;; Track an open edition, its remaining disk space and whether recovery fell back to read-only mode.
   (struct SimDb
     (fs st/SimFs)
     (name str)
@@ -100,10 +93,6 @@
   (def sim-db-with-free ((sdb SimDb) (free i64)) -> SimDb
     (make-simdb (simdb-fs sdb) (simdb-name sdb) (simdb-ed-id sdb) (simdb-engine sdb)
                 free (simdb-degraded-ro sdb)))
-
-  ;; ---------------------------------------------------------------------------
-  ;; Mode-Aware Fault-Injecting Storage Helpers (Zero sim-put-raw / sim-del-raw)
-  ;; ---------------------------------------------------------------------------
 
   ;; Compute manifest slot filename ("manifest.0" or "manifest.1").
   (def- slot-fname ((slot i64)) -> str (if (fx= slot 0) "manifest.0" "manifest.1"))
@@ -158,8 +147,7 @@
           (let ((next-free (if (fx>= delta 0) (fx- free delta) (cd/add-u60 free (fx- 0 delta)))))
             (res/Ok (cons fs1 (if (fx< next-free 0) free next-free))))))))
 
-  ;; Mode-aware edition flush with exact free-bytes delta tracking (accounts `.write-failed` written on flush fault!).
-  ;; Skipped with 0 flushes when do-flush is nil or mode == DUR-MODE-NONE.
+  ;; Flush only when requested and durable; charge even the .write-failed marker on a fault.
   (def- fs-flush-checked ((fs st/SimFs) (nm str) (ed str) (mode i64) (do-flush bool) (free i64))
       -> (res/Result (pair st/SimFs i64) (pair st/SimFs (pair i64 st/StoreErr)))
     (if (or (not do-flush) (fx= mode (sg/DUR-MODE-NONE)))
@@ -181,8 +169,7 @@
   (def- collect-log-names ((logs (list sg/LogEntry)) (acc (list str))) -> (list str)
     (if (null logs) (reverse acc) (collect-log-names (cdr logs) (cons (sg/logentry-name (car logs)) acc))))
 
-  ;; Read ONLY manifest-listed files (plus genesis.adms) into fmap, preserving 0-byte listed files and ignoring
-  ;; unreadable obsolete/unrelated files (section 6.8: obsolete files never affect recovered state).
+  ;; Read genesis.adms and listed files, including empty ones, so unreadable obsolete files cannot block recovery.
   (def- read-needed-files ((fs st/SimFs) (nm str) (ed str) (xs (list str)) (acc (map str str)))
       -> (res/Result (map str str) st/StoreErr)
     (if (null xs)
@@ -202,8 +189,7 @@
              (sz (if (has fmap nm) (len (get fmap nm)) (lg/ADML-HEADER-BYTES))))
         (build-log-sizes (cdr logs) fmap (put acc (sg/logentry-seq le) sz)))))
 
-  ;; Delete obsolete filenames via crash-steppable st/sim-unlink-step, crediting actual deleted sizes to free-bytes.
-  ;; Skips files already absent; unlinks ReadUnreadable obsolete files cleanly without aborting recovery.
+  ;; Unlink even unreadable obsolete files one crash step at a time, crediting only bytes actually freed.
   (def- delete-obsolete-step ((fs st/SimFs) (nm str) (ed str) (obs (list str)) (free i64) (tot i64))
       -> (res/Result (pair st/SimFs (pair i64 i64)) (pair st/SimFs (pair i64 st/StoreErr)))
     (if (null obs)
@@ -251,9 +237,7 @@
   (def- suspect-fnames ((xs (list (pair i64 str))) (acc (list str))) -> (list str)
     (if (null xs) (reverse acc) (suspect-fnames (cdr xs) (cons (cdr (car xs)) acc))))
 
-  ;; Apply all replayed frames to recovery engine eng. When `confirm-all` is t (writable open after stabilization),
-  ;; every replayed frame confirms durable; when nil (non-mutating read-only open), only frames `<= rec-frontier`
-  ;; confirm durable (section 6.8).
+  ;; Replay all frames but confirm only through rec-frontier unless stabilization made the entire replay durable.
   (def- replay-frames-to-eng ((eng en/Engine) (fmap (map str str)) (fs (list rc/ReplayedFrame))
                               (confirm-all bool) (rec-frontier i64)) -> (res/Result en/Engine SimErr)
     (if (null fs)
@@ -280,9 +264,7 @@
       (with-ok e-seg e-seg-r
         (replay-frames-to-eng e-seg fmap (rc/replayresult-frames rep) confirm-all rec-frontier))))
 
-  ;; Helper to build a read-only Engine in open-phase from selected manifest m without mutating disk.
-  ;; Pass `step1-flushed = t` ONLY after Step 1 already flushed the recovered logs (section 6.8); non-mutating
-  ;; opens pass `nil` so frames above `manifest-durable-frontier` are never confirmed.
+  ;; Build a read-only engine without writes. Only a completed step 1 flush permits confirming past the frontier.
   (def- build-ro-engine ((m sg/Manifest) (sel-slot i64) (max-cid i64) (max-seq i64) (gc-headroom i64)
                          (fmap (map str str)) (rep rc/ReplayResult) (step1-flushed bool))
       -> (res/Result en/Engine SimErr)
@@ -314,13 +296,7 @@
       (res/Ok (make-simdb (simdb-fs sdb) (simdb-name sdb) (simdb-ed-id sdb)
                           (simdb-engine sdb) (simdb-free-bytes sdb) t))))
 
-  ;; ---------------------------------------------------------------------------
-  ;; End-to-End Operations: Create, Commit, Checkpoint, Rotate, Migrate, Reopen
-  ;; ---------------------------------------------------------------------------
-
-  ;; Create a brand-new database edition on SimFs via eng-create + st/sim-create-edition.
-  ;; Pre-checks exact initial bytes including .created (ADMK) and .stable (ADMT) records, and accounts exact
-  ;; filesystem deltas on both success and partial failure.
+  ;; Reserve space for creation including .created and .stable, then charge actual writes even on partial failure.
   (def sim-db-create ((fs st/SimFs) (nm str) (ed str) (tables (list val/MobileTable)) (schema-ver i64)
                       (mode i64) (cls i64) (heap-budget i64) (gc-headroom i64) (replica-id i64)
                       (salt1 str) (free-bytes i64)) -> (res/Result SimDb SimFail)
@@ -382,9 +358,8 @@
                     (with-engine e3 ((car fpr) e2 (cdr fpr)) (en/eng-on-flush-ok e2 lsn)
                       (res/Ok (make-simdb (car fpr) nm ed e3 (cdr fpr) deg)))))))))))))
 
-  ;; Commit one write transaction using fault-injecting st/sim-write + mode-aware fs-flush-checked:
-  ;; - `torn-len >= 0` (crash-only fault mode): writes first `torn-len` bytes without acking;
-  ;; - `do-append = nil`: leaves txn staged in memory with zero disk writes.
+  ;; Commit with optional flush. A torn append writes only a prefix without acknowledgment;
+  ;; disabling append keeps the transaction in memory without touching disk.
   (def sim-db-commit ((sdb SimDb) (ops (list cd/WriteOp)) (do-append bool) (do-flush bool) (torn-len i64))
       -> (res/Result SimDb SimFail)
     (let ((fs (simdb-fs sdb)) (nm (simdb-name sdb)) (ed (simdb-ed-id sdb))
@@ -404,8 +379,7 @@
                     (res/Ok (make-simdb (car fpr) nm ed e1 (cdr fpr) deg)))))))
             (t (sim-append-and-ack fs nm ed sr free deg do-flush)))))))
 
-  ;; Helper: complete post-manifest obsolete cleanup + flush + ledger update for sim-db-checkpoint.
-  ;; Preserves existing has-more-obsolete, tracks `.write-failed` delta, and poisons engine if flush fails.
+  ;; Clean up after publication, preserving has-more-obsolete; charge .write-failed and poison on flush failure.
   (def- finish-ckpt-obsolete ((fs st/SimFs) (nm str) (ed str) (mode i64) (mp en/ManifestPubResult)
                               (free i64) (deg bool)) -> (res/Result SimDb SimFail)
     (let* ((emp (en/manifestpubresult-engine mp))
@@ -419,8 +393,7 @@
              (with-engine ef ((car fpr) emp (cdr fpr)) (en/eng-on-obsolete-deleted emp del-b keep-more)
                (res/Ok (make-simdb (car fpr) nm ed ef (cdr fpr) deg)))))))))
 
-  ;; Helper: cancel a synchronous failed checkpoint segment write (0 bytes written to disk), settling both
-  ;; abandoned-in-flight AND phantom known-obsolete-bytes back to 0 while preserving has-more-obsolete!
+  ;; On a zero-byte checkpoint failure, clear in-flight and phantom obsolete charges but keep has-more-obsolete.
   (def- cancel-unwritten-ckpt ((ec en/Engine) (seg-bytes i64)) -> en/Engine
     (match (en/eng-ckpt-abandon ec)
       ((res/Err _) (car (en/eng-on-io-fail ec)))
@@ -527,8 +500,7 @@
               (with-engine e-fin ((car fpr) eng (cdr fpr)) (en/eng-on-obsolete-deleted eng del-b has-more)
                 (res/Ok (make-simdb (car fpr) nm ed e-fin (cdr fpr) deg))))))))))
 
-  ;; Helper: step-2 fallback to recovered read-only handle when require-writable=nil (section 6.8 & storage 5.2 step 6;
-  ;; Step 1 has already flushed the recovered logs, so step1-flushed=t confirms all replayed frames as durable!).
+  ;; Step 2 may fall back to read-only: the step 1 flush already made all replayed frames durable.
   (def- step2-fail-or-ro ((fsx st/SimFs) (nm str) (ed str) (free i64) (se st/StoreErr) (m sg/Manifest)
                           (sel-slot i64) (isum rc/InspectSummary) (fmap (map str str)) (rep rc/ReplayResult)
                           (gc-headroom i64) (require-writable bool)) -> (res/Result SimDb SimFail)
@@ -539,11 +511,8 @@
         ((res/Err e) (res/Err (make-simfail fsx nil free e)))
         ((res/Ok ero) (res/Ok (make-simdb fsx nm ed ero free t))))))
 
-  ;; Execute Phase B of writable open (sections 6.8 steps 1-4 & 7) after Phase A has already validated load,
-  ;; reserve (ad/admit-open-mandatory-peak), and mandatory fence checkpoint heap peak:
-  ;; Step 1: adapter stabilization barrier (credits name-level garbage removal); Step 2: fresh log + flush;
-  ;; Step 3/4: open-end manifest & mandatory fence checkpoint (close + non-mutating RO reopen if not require-writable);
-  ;; Step 7: obsolete cleanup (degraded RO fallback if not require-writable).
+  ;; After admission, stabilize the adapter, flush a fresh log, publish the manifest, fence and clean up (6.8).
+  ;; If writes are optional, a failed fence can reopen read-only and failed cleanup can degrade to read-only.
   (def- run-writable-open-end ((fs0 st/SimFs) (nm str) (ed str) (free0 i64) (m sg/Manifest) (sel-slot i64)
                                (isum rc/InspectSummary) (fmap (map str str)) (rep rc/ReplayResult)
                                (plan rc/OpenEndPlan) (e-loaded en/Engine) (gc-headroom i64)
@@ -595,8 +564,7 @@
                            ((res/Ok sdb4)
                             (cleanup-open-obsolete sdb4 isum plan gc-headroom require-writable))))))))))))))))
 
-  ;; Phase A helper: validate storage reserve (ad/admit-open-mandatory-peak) and mandatory step-4 fence checkpoint
-  ;; heap peak BEFORE any disk write; falls back to non-mutating RO when permitted on stable editions.
+  ;; Check storage reserve and peak fence checkpoint heap before the first write.
   (def- admit-writable-open-a ((fs-orig st/SimFs) (fs-ro st/SimFs) (nm str) (ed str) (free-bytes i64)
                                (m sg/Manifest) (sel-slot i64) (isum rc/InspectSummary) (fmap (map str str))
                                (rep rc/ReplayResult) (plan rc/OpenEndPlan) (e-loaded en/Engine)
@@ -619,8 +587,7 @@
                           ((res/Ok _) nil)
                           ((res/Err ee) ee)))))
       (if (not (null fence-err))
-        ;; Storage or mandatory-fence budget cannot fit: write NOTHING!
-        ;; Stable non-require-writable opens degrade to non-mutating RO; unstable or require-writable fail!
+        ;; Only stable editions with optional writes can fall back to read-only here.
         (if (or require-writable is-unstable)
           (res/Err (make-simfail fs-orig nil free-bytes (SimEngErr fence-err)))
           (match (build-ro-engine m sel-slot (rc/inspectsummary-max-ckpt-id isum)
@@ -694,12 +661,8 @@
                                                 fmap rep plan e-loaded gc-headroom require-writable
                                                 is-unstable))))))))))))))))))))))))))
 
-  ;; Reopen an existing database on SimFs without crashing first (section 6.8 + storage design section 5.2):
-  ;; - For writable opens on EdGarbage-only or EdDestroying names, delegates directly to st/sim-open-name so
-  ;;   section 5.2 steps 1-2 cleanup/destruction completion execute identically to the adapter.
-  ;; - For EdUnstable writable opens, enforces the section 5.2 step-4 gate BEFORE Phase A, then runs Phase A pure
-  ;;   read-only BEFORE Phase B stabilization.
-  ;; - For EdStable opens, short-circuits degraded + require-writable immediately, then runs Phase A before Phase B.
+  ;; Reopen without a crash. Delegate garbage and destruction to the adapter; gate unstable editions per storage 5.2.
+  ;; Reject degraded stable editions when writes are required. Run read-only admission before stabilization.
   (def sim-db-reopen ((fs st/SimFs) (nm str) (free-bytes i64) (new-log-seq i64) (new-log-salt str)
                       (gc-headroom i64) (read-only-req bool) (require-writable bool))
       -> (res/Result SimDb SimFail)
@@ -747,8 +710,7 @@
                   (reopen-edition fs fs-ro nm ed free-bytes new-log-seq new-log-salt gc-headroom
                                   (or read-only-req deg) deg require-writable nil))))))))))
 
-  ;; Full crash-and-reopen helper: runs `st/sim-crash(fs, power-loss)`, credits any power-loss-discarded pending
-  ;; bytes across all editions of `nm` back into simulated free-bytes so `used + free` stays invariant, then reopens.
+  ;; After a crash, credit discarded bytes across all editions of nm before reopening so used + free stays fixed.
   (def sim-db-crash-and-reopen ((sdb SimDb) (power-loss bool) (new-log-seq i64) (new-log-salt str)
                                 (gc-headroom i64) (read-only-req bool) (require-writable bool))
       -> (res/Result SimDb SimFail)

@@ -1,8 +1,5 @@
-;;; Pure Wave 1 live-query subscription registry for AlienDB Mobile (docs/ALIEN-DB-MOBILE-DESIGN.md sections 5.5, 6.12):
-;;; bounded flag-based subscriptions (default 64, hard cap 256), bounded O(k) target deduplication, conservative table
-;;; and index invalidation fenced by publication LSN, SHA-256 result-digest deduplication on re-evaluation, ordered
-;;; dirty-ID reporting, and 3-state (Open -> Closing -> Closed) clean close fence.
-;;; Pure (--caps none --strict-types); zero generic (str x); 100% tail-recursive.
+;;; Bounded live-query registry (docs/ALIEN-DB-MOBILE-DESIGN.md sections 5.5, 6.12). Publication LSNs prevent
+;;; stale snapshots from clearing invalidations; SHA-256 digests suppress duplicate deliveries.
 (module db_mobile.live
   (export LIVE-DEFAULT-SUBS LIVE-MAX-SUBS LIVE-MAX-TARGETS
     LiveErr LiveBadArg LiveNotFound LiveTooManySubs LiveClosing LiveInvalidState live-err-msg live-err-code
@@ -54,8 +51,7 @@
     (match e
       ((LiveBadArg) 1) ((LiveNotFound) 2) ((LiveTooManySubs) 3) ((LiveClosing) 4) ((LiveInvalidState) 5)))
 
-  ;; One registered live-query subscription: dirty flag, highest invalidating LSN, 32-byte SHA-256 of last delivered
-  ;; result, and last delivered/checked snapshot LSN.
+  ;; Track dirty state, highest invalidating LSN, last delivered digest and last checked or delivered snapshot.
   (struct Subscription
     (id i64)
     (target-tids (list i64))
@@ -83,10 +79,6 @@
   ;; Output of `live-finish-close`: emptied closed registry and sorted list of dropped subscription IDs.
   (struct CloseResult (registry LiveRegistry) (dropped-ids (list i64)))
 
-  ;; ---------------------------------------------------------------------------
-  ;; Bounded Sorting, Zero-Alloc Duplicate Deduplication, and Target Helpers
-  ;; ---------------------------------------------------------------------------
-
   ;; True iff x is present in sorted ascending list xs (100% tail-recursive).
   (def- mem-sorted-p ((x i64) (xs (list i64))) -> bool
     (cond
@@ -102,9 +94,7 @@
       ((fx< x (car rest)) (sl/dbm-rev-append pref (cons x rest)))
       (t (ins-absent-i64 x (cdr rest) (cons (car rest) pref)))))
 
-  ;; Bounded validating deduplicated ascending sort (100% tail-recursive):
-  ;; rejects any id outside [1, 2^31 - 1], returns untouched acc with zero allocation on duplicate hits, and bails
-  ;; immediately upon exceeding max-distinct distinct IDs or max-raw raw list entries (prevents O(N^2) DoS).
+  ;; Sort IDs in [1, 2^31 - 1], reusing acc on duplicates. Bound both raw and distinct counts to cap sort work.
   (def- bounded-targets-loop ((xs (list i64)) (acc (list i64)) (cnt i64) (raw-rem i64) (max-d i64))
       -> (res/Result (list i64) LiveErr)
     (cond
@@ -134,10 +124,6 @@
       ((fx= (car a) (car b)) t)
       ((fx< (car a) (car b)) (sorted-intersects-p (cdr a) b))
       (t (sorted-intersects-p a (cdr b)))))
-
-  ;; ---------------------------------------------------------------------------
-  ;; Registry Lifecycle, Subscribe / Unsubscribe, and LSN-Fenced Invalidation
-  ;; ---------------------------------------------------------------------------
 
   ;; Create an empty LiveRegistry capped at max-subs in [1, LIVE-MAX-SUBS].
   (def live-empty ((max-subs i64)) -> (res/Result LiveRegistry LiveErr)
@@ -228,14 +214,8 @@
     (let ((subs (liveregistry-subs reg)))
       (collect-dirty-loop (map-keys subs) subs nil)))
 
-  ;; ---------------------------------------------------------------------------
-  ;; LSN-Fenced SHA-256 Digest Deduplication, Delivery, and 3-State Close Fence
-  ;; ---------------------------------------------------------------------------
-
-  ;; Re-evaluate a subscription against encoded-result-bytes at published snapshot snap-lsn (section 6.12):
-  ;; requires snap-lsn >= max(last-snap-lsn, dirty-since-lsn) so stale snapshots can never clear an invalidation.
-  ;; Clears dirty ONLY when SHA-256(encoded-result-bytes) equals last-digest (changed = nil); on mismatch sets
-  ;; dirty = t (preserving last-digest unchanged) and returns changed = t until `live-deliver` runs.
+  ;; Reject snapshots older than either the last check or the latest invalidation. A matching digest clears dirty;
+  ;; a mismatch keeps the delivered digest and reports a change until live-deliver runs.
   (def live-reeval-check ((reg LiveRegistry) (sub-id i64) (snap-lsn i64) (encoded-result-bytes str))
       -> (res/Result ReevalResult LiveErr)
     (let ((subs (liveregistry-subs reg)))
@@ -271,16 +251,14 @@
                                           (subscription-dirty-since-lsn s) (sha256 encoded-result-bytes) snap-lsn)))
                (res/Ok (reg-with-subs reg (liveregistry-count reg) (put subs sub-id s1))))))))))
 
-  ;; Begin clean close fence (Open -> Closing, section 6.12): blocks new `live-subscribe` calls while allowing
-  ;; in-flight persistence completions, invalidations, re-evaluations, deliveries, and unsubscribes to drain.
+  ;; Enter Closing to block new subscriptions while pending persistence and existing subscriptions drain.
   (def live-begin-close ((reg LiveRegistry)) -> (res/Result LiveRegistry LiveErr)
     (if (or (liveregistry-closing reg) (liveregistry-closed reg))
       (res/Err (LiveInvalidState))
       (res/Ok (make-liveregistry (liveregistry-next-id reg) (liveregistry-max-subs reg) t nil
                                  (liveregistry-count reg) (liveregistry-subs reg)))))
 
-  ;; Complete clean close fence (Closing -> Closed, section 6.12): drops all remaining subscriptions and returns
-  ;; their sorted IDs; rejects calling before `live-begin-close` or calling twice.
+  ;; Only Closing can transition to Closed. Drop remaining subscriptions and return their sorted IDs.
   (def live-finish-close ((reg LiveRegistry)) -> (res/Result CloseResult LiveErr)
     (if (or (not (liveregistry-closing reg)) (liveregistry-closed reg))
       (res/Err (LiveInvalidState))
