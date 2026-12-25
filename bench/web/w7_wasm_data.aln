@@ -1,0 +1,181 @@
+;;; bench/web/w7_wasm_data.aln -- Inputs and outputs of the W7 benchmark (bench_w7_wasm.aln).
+;;; Pure (--caps none): the command line, the input sequence of a run, the job lines of the Node.js client, and strict
+;;; checks of everything that comes back (READY lines, samples.bin and /proc/<pid>/status). Bad data is an error.
+
+(module w7_wasm_data
+  (export Mode Help Bench usage parse-args total warmup max-ms inputs-for-run inputs-bytes job-line
+          Greeting greeting-version greeting-gzip parse-greeting parse-version parse-hash parse-hwm
+          Samples samples-elapsed samples-latencies samples-answers samples-size parse-samples finite-p)
+  (import result)
+
+  ;; What the command line asks for: help, or a number of runs with scratch files below parent.
+  (data Mode (Help) (Bench (parent str) (runs i64)))
+
+  ;; Help text.
+  (def usage () -> str
+    (cat "Usage: build/alien-run --lib-dir lib bench/web/bench_w7_wasm.aln <parent-dir> <3|5>\n"
+         "  Compares the wasm32-web RPC client and the Alien server with a Node.js JSON client and server (W7).\n"
+         "  <parent-dir>  existing directory for private scratch files, which are always removed\n"
+         "  <3|5>         runs per arm; medians are reported\n"
+         "  NODE_BIN      environment variable: Node.js program (default: /usr/bin/node)"))
+
+  ;; Parse the arguments after the program name.
+  (def parse-args ((args (list str))) -> (Result Mode str)
+    (cond
+      ((or (equal args (list "--help")) (equal args (list "-h"))) (Ok (Help)))
+      ((not (fx= (len args) 2)) (Err (cat "want 2 arguments, got " (str (len args)))))
+      ((equal (car args) "") (Err "empty <parent-dir>"))
+      ((fx>= (bytes-find-byte (car args) 0 10) 0) (Err "newline in <parent-dir>"))
+      ((equal (nth 1 args) "3") (Ok (Bench (car args) 3)))
+      ((equal (nth 1 args) "5") (Ok (Bench (car args) 5)))
+      (t (Err (cat "runs must be 3 or 5, got '" (nth 1 args) "'")))))
+
+  ;; ---- Inputs ----
+
+  ;; Timed requests per run: 200 on each of 16 connections.
+  (def total () -> i64 3200)
+
+  ;; Requests before the clock starts, 16 on each connection.
+  (def warmup () -> i64 256)
+
+  ;; Largest |x| whose triple still fits in signed 61-bit: floor((2^60 - 1) / 3).
+  (def- safe-max () -> i64 384307168202282325)
+
+  ;; Every 256th input is one of these edge values.
+  (def- edges () -> (list i64)
+    (list 0 1 -1 42 -123456 384307168202282320 -384307168202282320 (safe-max) (fx- 0 (safe-max)) 123456789012345678
+          -98765432109876543))
+
+  ;; Input number i from the generator state of that input.
+  (def- input-at ((i i64) (state int)) -> i64
+    (if (fx= (fxmod i 256) 0)
+      (nth (fxmod (fx/ i 256) (len (edges))) (edges))
+      (let ((place (u64-rem state (fx+ (fx* 2 (safe-max)) 1))))
+        (if (fixnump place) (fx- place (safe-max)) (error "input outside signed 61-bit")))))
+
+  ;; Inputs i and later, from the generator state of input i - 1, onto acc.
+  (def- inputs-from ((i i64) (state int) (acc (list i64))) -> (list i64)
+    (if (fx>= i (total))
+      (reverse acc)
+      (let ((next (u64+ (u64* state 6364136223846793005) 1442695040888963407)))
+        (inputs-from (fx+ i 1) next (cons (input-at i next) acc)))))
+
+  ;; Inputs of run number run, from 0. Both arms of a run get the same ones, so their checksums must agree.
+  (def inputs-for-run ((run i64)) -> (list i64)
+    (inputs-from 0 (u64-xor 11400714819323198485 (u64* (+ run 1) 1099511628211)) nil))
+
+  ;; Little-endian 64-bit words of xs, added to sb.
+  (def- words ((xs (list i64)) (sb !strbuf)) -> str
+    (if (null xs) (strbuf-to-str sb) (words (cdr xs) (strbuf-push-u64! sb (car xs)))))
+
+  ;; Content of inputs.bin.
+  (def inputs-bytes ((inputs (list i64))) -> str (words inputs (strbuf-new (fx* 8 (len inputs)))))
+
+  ;; Job for the client. arm is "wasm" or "json", port and schema are digits. The JSON arm ignores the schema.
+  (def job-line ((arm str) (port str) (schema str)) -> str
+    (cat "{\"arm\":\"" arm "\",\"port\":" port ",\"schema\":\"" schema "\",\"warmup\":" (str (warmup)) "}\n"))
+
+  ;; ---- Text from other programs ----
+
+  ;; True when every byte of s from i on is one of chars.
+  (def- made-of-p ((s str) (i i64) (chars str)) -> bool
+    (or (fx>= i (len s)) (and (fx>= (bytes-find-byte chars 0 (byte s i)) 0) (made-of-p s (fx+ i 1) chars))))
+
+  ;; Positive number of 1 to 15 digits, or nil.
+  (def- count-of ((s str)) -> (? i64)
+    (if (and (fx> (len s) 0) (fx<= (len s) 15) (made-of-p s 0 "0123456789"))
+      (let ((n (int s))) (if (fx> n 0) n nil))
+      nil))
+
+  ;; Node.js version such as v24.19.0, without its line end.
+  (def parse-version ((text str)) -> (Result str str)
+    (let ((end (if (fx= (len text) 0) 0 (fx- (len text) (if (fx= (byte text (fx- (len text) 1)) 10) 1 0)))))
+      (if (and (fx> end 1) (fx< end 64) (string-eq-at text 0 "v")
+               (made-of-p (sub text 1 end) 0 "0123456789.abcdefghijklmnopqrstuvwxyz+-"))
+        (Ok (sub text 0 end))
+        (Err "Node.js printed something other than its version"))))
+
+  ;; First line of the client: its Node.js version and the gzip size of the wasm32-web module in bytes.
+  (struct Greeting (version str) (gzip i64))
+
+  ;; Parse "READY <version> <bytes>".
+  (def parse-greeting ((line (? str))) -> (Result Greeting str)
+    (let* ((text (or line ""))
+           (gap (if (string-eq-at text 0 "READY v") (string-find text " " 6) -1))
+           (size (if (fx< gap 0) nil (count-of (sub text (fx+ gap 1) (len text))))))
+      (if (null size)
+        (Err "the Node.js client did not start")
+        (match (parse-version (sub text 6 gap))
+          ((Err e) (Err e))
+          ((Ok version) (Ok (make-greeting version size)))))))
+
+  ;; True for the decimal text of a 60-bit hash.
+  (def- hash-p ((s str)) -> bool (and (fx> (len s) 0) (fx<= (len s) 19) (made-of-p s 0 "0123456789")))
+
+  ;; Schema hash of the Alien server from the words after READY, or "0" for the JSON server, which has none.
+  (def parse-hash ((arm str) (ready (list str))) -> (Result str str)
+    (cond
+      ((and (equal arm "json") (fx= (len ready) 1)) (Ok "0"))
+      ((and (equal arm "wasm") (fx= (len ready) 2) (hash-p (nth 1 ready))) (Ok (nth 1 ready)))
+      (t (Err (cat arm " server printed a malformed READY line")))))
+
+  ;; Position of the first byte of s at or after i that is not a blank.
+  (def- skip-blanks ((s str) (i i64)) -> i64
+    (if (and (fx< i (len s)) (or (fx= (byte s i) 32) (fx= (byte s i) 9))) (skip-blanks s (fx+ i 1)) i))
+
+  ;; Peak resident memory in KiB from the text of /proc/<pid>/status. A process that has exited has no VmHWM line,
+  ;; which is an error and never a 0 in the results.
+  (def parse-hwm ((status str)) -> (Result i64 str)
+    (let* ((text (cat "\n" status))
+           (hit (string-find text "\nVmHWM:" 0))
+           (start (if (fx< hit 0) 0 (skip-blanks text (fx+ hit 7))))
+           (end (if (fx< hit 0) -1 (string-find text " kB\n" start)))
+           (kib (if (fx< end start) nil (count-of (sub text start end)))))
+      (if (null kib) (Err "no VmHWM") (Ok kib))))
+
+  ;; ---- samples.bin ----
+
+  ;; Checked result of one arm: elapsed milliseconds, latencies in microseconds and answers, both in input order.
+  (struct Samples (elapsed f64) (latencies (list f64)) (answers (list i64)))
+
+  ;; Longest accepted run in milliseconds, which is also the time limit of the client.
+  (def max-ms () -> i64 600000)
+
+  ;; Size of samples.bin in bytes.
+  (def samples-size () -> i64 (fx* 8 (fx+ 1 (fx* 2 (total)))))
+
+  ;; False for infinities and NaN.
+  (def finite-p ((x f64)) -> bool (f64= (f64- x x) 0.0))
+
+  ;; Latencies of the inputs before i, onto acc. Each must be finite, not negative and at most limit.
+  (def- latencies ((bytes str) (i i64) (limit f64) (acc (list f64))) -> (Result (list f64) str)
+    (if (fx= i 0)
+      (Ok acc)
+      (let ((us (bytes-f64-at bytes (fx* 8 i))))
+        (if (and (finite-p us) (not (f64< us 0.0)) (not (f64> us limit)))
+          (latencies bytes (fx- i 1) limit (cons us acc))
+          (Err (cat "latency " (str (fx- i 1)) " is not a time within the run"))))))
+
+  ;; Answers to the inputs from the word at pos on, onto acc. Each must be exactly three times its input.
+  (def- answers ((bytes str) (pos i64) (inputs (list i64)) (acc (list i64))) -> (Result (list i64) str)
+    (cond
+      ((null inputs) (Ok (reverse acc)))
+      ((or (fx< (car inputs) (fx- 0 (safe-max))) (fx> (car inputs) (safe-max))) (Err "triple outside signed 61-bit range"))
+      (t (let ((got (bytes-i64-at bytes pos)) (want (fx* 3 (car inputs))))
+        (if (= got want)
+          (answers bytes (fx+ pos 8) (cdr inputs) (cons want acc))
+          (Err (cat "wrong answer: input=" (str (car inputs)) " expected=" (str want) " got=" (str got))))))))
+
+  ;; Check the content of samples.bin against the inputs. A latency may pass the elapsed time by 1 us of rounding.
+  (def parse-samples ((bytes str) (inputs (list i64))) -> (Result Samples str)
+    (if (not (and (fx= (len inputs) (total)) (fx= (len bytes) (samples-size))))
+      (Err (cat "samples have " (str (len bytes)) " bytes, want " (str (samples-size))))
+      (let ((ms (bytes-f64-at bytes 0)))
+        (if (not (and (finite-p ms) (not (f64< ms 1.0)) (not (f64> ms (f64 (max-ms))))))
+          (Err "elapsed time is not a number of milliseconds from 1 to the time limit")
+          (match (latencies bytes (total) (f64+ (f64* ms 1000.0) 1.0) nil)
+            ((Err e) (Err e))
+            ((Ok us)
+             (match (answers bytes (fx* 8 (fx+ 1 (total))) inputs nil)
+               ((Err e) (Err e))
+               ((Ok xs) (Ok (make-samples ms us xs)))))))))))

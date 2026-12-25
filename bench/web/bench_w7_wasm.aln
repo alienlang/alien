@@ -1,0 +1,71 @@
+#!/usr/bin/env alien-run
+;;; bench/web/bench_w7_wasm.aln -- W7: live wasm32-web browser RPC vs. Node.js JSON.
+;;;
+;;; Usage: build/alien-run --lib-dir lib bench/web/bench_w7_wasm.aln <parent-dir> <3|5> | --help
+;;;
+;;; Both arms send one HTTP/1.1 POST per call over 16 keep-alive connections, 3,200 per run. The wasm arm encodes and
+;;; decodes with the pure-Alien wasm32-web client and calls the native Alien server. The JSON arm uses a matching client
+;;; and calls a local Node.js server with the same operation. Every answer is checked, and a Markdown report goes to
+;;; stdout. Only bench_w7_wasm.mjs is JavaScript: it holds the Node.js server and sends the requests.
+;;;
+;;; Scratch files live in a private directory below <parent-dir>. It and all processes are gone afterwards, even when
+;;; this program is killed. A compiled copy finds the checkout from the working directory or from its own location.
+(import result :as res)
+(import result_io :as rio)
+(import sh :as sh)
+(import w7_wasm_data :as data)
+(import w7_wasm_run :as run)
+(import web_bench_common :as wb)
+
+;; Nearest directory at or above dir that holds this benchmark, or nil.
+(def- climb ((dir str)) -> (? str) !fs-ro
+  (cond
+    ((and (sh/file-p (sh/path-join dir "bench/web/bench_w7_wasm.aln"))
+          (sh/file-p (sh/path-join dir (run/script-file)))) dir)
+    ((equal (sh/dirname dir) dir) nil)
+    (t (climb (sh/dirname dir)))))
+
+;; Checkout that holds file, with symbolic links resolved, or nil.
+(def- checkout-of ((file str)) -> (? str) (!fs-ro !exec)
+  (let ((real (sh/realpath-existing file))) (if (null real) nil (climb (sh/dirname real)))))
+
+;; Checkout of the script that alien-run started, else the one around the working directory, else the one around this
+;; program. A script path left in the environment by another program is ignored.
+(def- repo-root () -> str (!fs-ro !exec)
+  (let* ((script (or (sh/getenv "ALIEN_SCRIPT_PATH") ""))
+         (dir (sh/cwd))
+         (exe (sys-readlink "/proc/self/exe")))
+    (or (if (equal (sh/basename script) "bench_w7_wasm.aln") (checkout-of script) nil)
+        (if (null dir) nil (climb dir))
+        (if (null exe) nil (climb (sh/dirname exe)))
+        (error "no Alien checkout around the working directory or this program"))))
+
+;; Print a failure and return status.
+(def- failed ((why str) (status i64)) -> i64 !io
+  (progn (print-err (cat "[FAIL] bench_w7_wasm: " why)) status))
+
+;; Run the benchmark below an absolute directory and print its report.
+(def- bench-below ((parent str) (runs i64)) -> i64 (!io !fs !fs-ro !exec !try !actors)
+  (let ((root (repo-root))
+        (node (if (equal (wb/env-or "NODE_BIN" "") "") "/usr/bin/node" (or (wb/find-tool "NODE_BIN" "node") ""))))
+    (print (wb/with-scratch-in parent "w7" (lambda ((work str)) -> str (run/bench root node work runs))))
+    0))
+
+;; Exit status 0 on success, 1 on any failed check and 2 on a bad command line.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try !actors)
+  (let* ((args (wb/user-args)) (dog (wb/watchdog-main args)))
+    (if (not (null dog))
+      dog
+      (match (data/parse-args args)
+        ((res/Err e) (progn (failed e 2) (print-err (data/usage)) 2))
+        ((res/Ok mode)
+         (match mode
+           ((data/Help) (print (data/usage)) 0)
+           ((data/Bench given runs)
+            (match (rio/try-result (lambda () -> i64
+                     (let (((parent (? str)) (sh/realpath-existing given)))
+                       (if (or (null parent) (not (sh/dir-p parent)))
+                         (failed (cat "<parent-dir> must be an existing directory: " given) 2)
+                         (bench-below parent runs)))))
+              ((res/Ok status) status)
+              ((res/Err e) (failed e 1))))))))))

@@ -1,0 +1,199 @@
+;;; bench/web/w7_wasm_report.aln -- Statistics and Markdown report of the W7 benchmark (bench_w7_wasm.aln).
+;;; Pure (--caps none). Numbers print as JavaScript's x.toFixed(digits) and the text is that of the JavaScript program
+;;; which this module replaced, so that reports stay comparable with the published ones.
+
+(module w7_wasm_report
+  (export fixed-text percentile median Arm arm-rate arm-p50 arm-p99 arm-hwm arm-hash arm-sum arm-answers arm-of
+          Round make-round round-wasm round-json progress-line Sizes make-sizes report)
+  (import result)
+  (import stats.sample :as stats)
+  (import crypto :only (sha256-hex))
+  (import w7_wasm_data :as data)
+
+  ;; ---- Numbers ----
+
+  ;; base^e as an exact integer.
+  (def- power ((base int) (e int) (acc int)) -> int (if (<= e 0) acc (power base (- e 1) (* acc base))))
+
+  ;; Finite x >= 0 times 10^digits, rounded to the nearest integer from its exact binary value with ties up.
+  (def- scaled ((x f64) (digits i64)) -> int
+    (let* ((bits (f64->bits (f64+ x 0.0)))
+           (biased (/ bits 4503599627370496))
+           (frac (mod bits 4503599627370496))
+           (mant (if (= biased 0) frac (+ frac 4503599627370496)))
+           (shift (- (if (= biased 0) 1 biased) 1075))
+           (num (* mant (power 10 digits 1))))
+      (if (>= shift 0)
+        (* num (power 2 shift 1))
+        (let ((den (power 2 (- 0 shift) 1))) (/ (+ (* 2 num) den) (* 2 den))))))
+
+  ;; n zero digits before text.
+  (def- zeros ((n i64) (text str)) -> str (if (fx<= n 0) text (zeros (fx- n 1) (cat "0" text))))
+
+  ;; Text of x.toFixed(digits) for 0 <= x < 1e21 and 0 to 20 digits.
+  (def fixed-text ((x f64) (digits i64)) -> str
+    (let* ((raw (str (scaled x digits)))
+           (text (zeros (fx- (fx+ digits 1) (len raw)) raw))
+           (cut (fx- (len text) digits)))
+      (if (fx= digits 0) text (cat (sub text 0 cut) "." (sub text cut (len text))))))
+
+  ;; Pad above all finite observations until n - 1 is a power of two. This takes fewer than n extra values
+  ;; and makes k / (n - 1) exact: the library's linear introselect never interpolates between adjacent ranks.
+  (def- padded ((xs (list f64)) (n i64) (span i64)) -> f64-vec
+    (cond
+      ((fx> (fx- n 1) span) (padded xs n (fx* 2 span)))
+      ((fx<= n span) (padded (cons 1.7976931348623157e308 xs) (fx+ n 1) span))
+      (t (f64-vec-from-list xs))))
+
+  ;; Zero-based order statistic in the padded sample.
+  (def- select-at ((xs f64-vec) (k i64)) -> f64
+    (match (stats/quantile xs (f64/ (f64 k) (f64 (fx- (f64-vec-len xs) 1))))
+      ((Ok x) x) ((Err e) (error e))))
+
+  ;; Nearest rank uses the original sample size, not the padding.
+  (def- rank-of ((xs f64-vec) (n i64) (p f64)) -> f64
+    (let ((rank (f64->int (f64-ceil (f64* (f64/ p 100.0) (f64 n))))))
+      (select-at xs (fx- (cond ((< rank 1) 1) ((and (fixnump rank) (fx<= rank n)) rank) (t n)) 1))))
+
+  ;; Percentile p of a list. An empty list is an error.
+  (def percentile ((xs (list f64)) (p f64)) -> f64
+    (let ((n (len xs))) (if (null xs) (error "percentile of an empty list") (rank-of (padded xs n 1) n p))))
+
+  ;; Median of a list. For an even count it is the mean of the two middle items.
+  (def median ((xs (list f64))) -> f64
+    (let* ((n (len xs)) (mid (fxshr n 1)) (v (padded xs n 1)))
+      (cond
+        ((fx= n 0) (error "median of an empty list"))
+        ((fx= (fxand n 1) 1) (select-at v mid))
+        (t (f64/ (f64+ (select-at v (fx- mid 1)) (select-at v mid)) 2.0)))))
+
+  ;; ---- One arm of one run ----
+
+  ;; Requests per second, latency percentiles in us, server memory in KiB, and the answers in input order with the
+  ;; SHA-256 of their decimal lines and their sum.
+  (struct Arm (rate f64) (p50 f64) (p99 f64) (hwm i64) (hash str) (sum str) (answers (list i64)))
+
+  ;; Both arms of a run.
+  (struct Round (wasm Arm) (json Arm))
+
+  ;; Decimal texts.
+  (def- texts ((xs (list i64)) (acc (list str))) -> (list str)
+    (if (null xs) (reverse acc) (texts (cdr xs) (cons (str (car xs)) acc))))
+
+  ;; Exact sum, added to acc.
+  (def- sum ((xs (list i64)) (acc int)) -> int (if (null xs) acc (sum (cdr xs) (+ acc (car xs)))))
+
+  ;; Statistics of checked samples and the server's peak memory.
+  (def arm-of ((s data/Samples) (hwm i64)) -> Arm
+    (let ((v (padded (data/samples-latencies s) (data/total) 1)) (answers (data/samples-answers s)))
+      (make-arm (f64/ (f64 (data/total)) (f64/ (data/samples-elapsed s) 1000.0)) (rank-of v (data/total) 50.0)
+                (rank-of v (data/total) 99.0) hwm (sha256-hex (string-join (texts answers nil) "\n")) (str (sum answers 0))
+                answers)))
+
+  ;; Progress line of one arm. run counts from 0.
+  (def progress-line ((run i64) (runs i64) (kind str) (a Arm)) -> str
+    (cat "[run " (str (fx+ run 1)) "/" (str runs) "] " kind " " (fixed-text (arm-rate a) 1) " req/s p50="
+         (fixed-text (arm-p50 a) 0) "us p99=" (fixed-text (arm-p99 a) 0) "us hwm=" (str (arm-hwm a)) "KiB checksum="
+         (arm-hash a)))
+
+  ;; ---- Report ----
+
+  ;; Sizes in bytes of the wasm32-web module, its gzip form, the JavaScript bridge and the Alien server.
+  (struct Sizes (wasm i64) (gzip i64) (bridge i64) (server i64))
+
+  ;; One table row.
+  (def- row ((cells (list str))) -> str (cat "| " (string-join cells " | ") " |"))
+
+  ;; Median of one number over the runs.
+  (def- median-by ((arms (list Arm)) (field (fn (Arm) f64))) -> f64 (median (values-by arms field)))
+
+  ;; That number for each arm.
+  (def- values-by ((arms (list Arm)) (field (fn (Arm) f64))) -> (list f64)
+    (if (null arms) nil (cons (field (car arms)) (values-by (cdr arms) field))))
+
+  ;; Table row with the medians of one arm.
+  (def- median-row ((label str) (arms (list Arm)) (verified i64)) -> str
+    (row (list label (fixed-text (median-by arms (lambda ((a Arm)) -> f64 (arm-rate a))) 1)
+               (fixed-text (median-by arms (lambda ((a Arm)) -> f64 (arm-p50 a))) 0)
+               (fixed-text (median-by arms (lambda ((a Arm)) -> f64 (arm-p99 a))) 0)
+               (fixed-text (median-by arms (lambda ((a Arm)) -> f64 (f64 (arm-hwm a)))) 0) (str verified))))
+
+  ;; Table row of one arm in one run.
+  (def- run-row ((run i64) (label str) (a Arm)) -> str
+    (row (list (str run) label (fixed-text (arm-rate a) 1) (fixed-text (arm-p50 a) 0) (fixed-text (arm-p99 a) 0)
+               (str (arm-hwm a)) (arm-hash a) (arm-sum a))))
+
+  ;; Rows of both arms for the runs from number run on.
+  (def- run-rows ((run i64) (rounds (list Round))) -> (list str)
+    (if (null rounds)
+      nil
+      (cons (run-row run "Wasm ALNR bridge" (round-wasm (car rounds)))
+            (cons (run-row run "Node JSON" (round-json (car rounds))) (run-rows (fx+ run 1) (cdr rounds))))))
+
+  ;; Bullets for the first n inputs and their answers.
+  (def- raw-lines ((n i64) (inputs (list i64)) (answers (list i64))) -> (list str)
+    (if (or (fx= n 0) (null inputs) (null answers))
+      nil
+      (cons (cat "- " (str (car inputs)) " -> " (str (car answers)))
+            (raw-lines (fx- n 1) (cdr inputs) (cdr answers)))))
+
+  ;; Number from 1 of the first run whose arms have different checksums, or 0.
+  (def- mismatch ((run i64) (rounds (list Round))) -> i64
+    (cond
+      ((null rounds) 0)
+      ((and (equal (arm-hash (round-wasm (car rounds))) (arm-hash (round-json (car rounds))))
+            (equal (arm-sum (round-wasm (car rounds))) (arm-sum (round-json (car rounds)))))
+       (mismatch (fx+ run 1) (cdr rounds)))
+      (t run)))
+
+  ;; Runs of one arm.
+  (def- arms-of ((rounds (list Round)) (field (fn (Round) Arm))) -> (list Arm)
+    (if (null rounds) nil (cons (field (car rounds)) (arms-of (cdr rounds) field))))
+
+  ;; Heading, sizes and medians.
+  (def- summary-lines ((sizes Sizes) (runs i64) (wasm (list Arm)) (json (list Arm))) -> (list str)
+    (let ((verified (fx* runs (data/total))) (rate (lambda ((a Arm)) -> f64 (arm-rate a))))
+      (list "### W7: wasm32-web Browser RPC (ALNR BigInt) vs Node JSON" ""
+            (cat "Live end-to-end triple RPCs with 16 concurrent calls and one server request worker per arm. "
+                 (str (data/total)) " requests per run, median of " (str runs) " runs. Every answer verified exactly "
+                 "against input * 3 as a decimal string. Inputs are 61-bit BigInts with |input| <= 384307168202282325 "
+                 "so every triple stays in the signed 61-bit range.")
+            "" "#### Sizes" "" (row (list "Artifact" "Bytes")) (row (list "---" "---:"))
+            (row (list "wasm32-web client .wasm (`lib/web/wasm_rpc.aln`)" (str (sizes-wasm sizes))))
+            (row (list "wasm32-web client .wasm.gz" (str (sizes-gzip sizes))))
+            (row (list "wasm bridge (`lib/web/wasm_bridge.mjs`)" (str (sizes-bridge sizes))))
+            (row (list "Native ACR server ELF (`tests/web/wasm_rpc_srv.aln`, --acr -O2)" (str (sizes-server sizes))))
+            "" "#### Results (median)" ""
+            (row (list "Arm" "Throughput (req/s)" "p50 (us)" "p99 (us)" "Server peak VmHWM (KiB)" "Verified"))
+            (row (list "---" "---:" "---:" "---:" "---:" "---:"))
+            (median-row "Wasm ALNR bridge (HTTP/1.1 keep-alive) + Alien ACR server" wasm verified)
+            (median-row "Node JSON (HTTP/1.1 keep-alive, decimal strings) + local Node HTTP server" json verified)
+            ""
+            (cat "Speedup (wasm throughput / JSON throughput): **"
+                 (fixed-text (f64/ (median-by wasm rate) (median-by json rate)) 2) "x**"))))
+
+  ;; Report for a non-empty list of runs in order.
+  (def report ((sizes Sizes) (rounds (list Round))) -> (Result str str)
+    (let ((wrong (mismatch 1 rounds)) (runs (len rounds)))
+      (cond
+        ((null rounds) (Err "no runs"))
+        ((fx> wrong 0) (Err (cat "run " (str wrong) " checksum mismatch")))
+        (t
+         (Ok (string-join
+               (append
+                 (summary-lines sizes runs (arms-of rounds (lambda ((r Round)) -> Arm (round-wasm r)))
+                                (arms-of rounds (lambda ((r Round)) -> Arm (round-json r))))
+                 (append
+                   (list "" "#### Per-run samples" ""
+                         (row (list "Run" "Arm" "Throughput (req/s)" "p50 (us)" "p99 (us)" "Server peak VmHWM (KiB)"
+                                    "Checksum (SHA-256, input order)" "Result sum"))
+                         (row (list "---:" "---" "---:" "---:" "---:" "---:" "---" "---:")))
+                   (append
+                     (run-rows 1 rounds)
+                     (append
+                       (list "" "#### Raw samples (run 1, first 5 inputs, identical for both arms)" "")
+                       (append
+                         (raw-lines 5 (data/inputs-for-run 0) (arm-answers (round-wasm (car rounds))))
+                         (list "" (cat "[PASS] W7: " (str (fx* runs (data/total))) " verified requests per arm, "
+                                       (str runs) " runs, checksums agree on every run.")))))))
+               "\n")))))))
