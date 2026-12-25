@@ -2,10 +2,8 @@
 ;;; UAX #29 Grapheme-Cluster-Safe Caret & Word Selection, UAX #9 Subset BiDi Run Ordering,
 ;;; and Multi-Line Q4 Selection Highlight Emitter for AlienBrowser.
 ;;; 100% pure (--caps none --strict-types), zero !dyn. Composes unicode, ttf, and browser.paint.
-
 (module browser.text_engine
   (export BidiRun make-bidirun bidirun-p bidirun-start bidirun-end WrappedLine make-wrappedline text-caret-clamp text-caret-left text-caret-right text-delete-prev-grapheme text-word-at-offset text-base-dir-rtl? text-bidi-runs text-wrap-unicode-q4 text-selection-rects text-selection-cmds)
-
   (import result :as res)
   (import common_util :as _cu)
   (import unicode :as uc)
@@ -13,18 +11,15 @@
   (import browser.verify_sec :as vs)
   (import browser.layout :as lay)
   (import browser.paint :as pt)
-
   ;; Hard ceilings guaranteeing true O(N) bounded layout even under adversarial zero-width input.
   (def- MAX-WRAP-LINES () -> i64 2048)
   (def- MAX-LINE-GRAPHEMES () -> i64 4096)
-
   ;; Contiguous directional run inside a paragraph (byte offsets [start, end)).
   (struct BidiRun
     (start i64)
     (end i64)
     (text str)
     (rtl bool))
-
   ;; Wrapped line with exact source byte offsets [start, end), measured Q4 width, and base direction.
   (struct WrappedLine
     (start i64)
@@ -32,11 +27,7 @@
     (text str)
     (width-q4 i64)
     (rtl bool))
-
-  ;; ===========================================================================
   ;; 1. UAX #29 Grapheme-Cluster-Safe Caret, Deletion & Double-Click Word Select
-  ;; ===========================================================================
-
   ;; Fallback UTF-8 lead-byte boundaries for ill-formed UTF-8 strings (always starts at 0 and ends at len).
   (def- fallback-bounds-go ((s str) (i i64) (n i64) (acc (list i64))) -> (list i64)
     (if (fx>= i n)
@@ -50,7 +41,6 @@
                      (t 1)))
              (nxt (if (fx> (fx+ i step) n) n (fx+ i step))))
         (fallback-bounds-go s nxt n (cons i acc)))))
-
   ;; Return strictly ascending grapheme cluster boundary byte offsets [0, ..., len(s)].
   (def- text-grapheme-bounds ((s str)) -> (list i64)
     (if (fx= (len s) 0)
@@ -58,7 +48,6 @@
       (match (uc/grapheme-bounds s)
         ((res/Ok bs) (if (null bs) (list 0 (len s)) bs))
         ((res/Err _e) (fallback-bounds-go s 0 (len s) nil)))))
-
   ;; Clamp any byte offset to the nearest valid grapheme boundary <= pos within [0, len(s)].
   (def- clamp-go ((bs (list i64)) (pos i64) (prev i64)) -> i64
     (if (null bs) prev
@@ -67,35 +56,29 @@
           ((fx= cur pos) cur)
           ((fx> cur pos) prev)
           (t (clamp-go (cdr bs) pos cur))))))
-
   (def text-caret-clamp ((s str) (pos i64)) -> i64
     (let ((n (len s)))
       (cond
         ((fx<= pos 0) 0)
         ((fx>= pos n) n)
         (t (clamp-go (text-grapheme-bounds s) pos 0)))))
-
   ;; Move caret strictly one grapheme cluster to the left (0 stays 0).
   (def- prev-bound-go ((bs (list i64)) (pos i64) (prev i64)) -> i64
     (if (null bs) prev
       (let ((cur (car bs)))
         (if (fx>= cur pos) prev (prev-bound-go (cdr bs) pos cur)))))
-
   (def text-caret-left ((s str) (pos i64)) -> i64
     (let ((p (text-caret-clamp s pos)))
       (if (fx<= p 0) 0 (prev-bound-go (text-grapheme-bounds s) p 0))))
-
   ;; Move caret strictly one grapheme cluster to the right (len stays len).
   (def- next-bound-go ((bs (list i64)) (pos i64) (n i64)) -> i64
     (if (null bs) n
       (let ((cur (car bs)))
         (if (fx> cur pos) cur (next-bound-go (cdr bs) pos n)))))
-
   (def text-caret-right ((s str) (pos i64)) -> i64
     (let ((n (len s))
           (p (text-caret-clamp s pos)))
       (if (fx>= p n) n (next-bound-go (text-grapheme-bounds s) p n))))
-
   ;; Delete exactly one whole grapheme cluster immediately before pos; returns (cons new-str new-caret).
   (def text-delete-prev-grapheme ((s str) (pos i64)) -> (pair str i64)
     (let* ((p (text-caret-clamp s pos))
@@ -103,7 +86,6 @@
       (if (fx>= l p)
         (cons s p)
         (cons (cat (sub s 0 l) (sub s p (len s))) l))))
-
   ;; Return UAX #29 word boundaries [0, ..., len(s)] with safe fallback.
   (def- word-bounds-safe ((s str)) -> (list i64)
     (if (fx= (len s) 0)
@@ -111,7 +93,6 @@
       (match (uc/word-bounds s)
         ((res/Ok bs) (if (null bs) (list 0 (len s)) bs))
         ((res/Err _e) (text-grapheme-bounds s)))))
-
   (def- word-span-go ((bs (list i64)) (pos i64) (prev i64) (n i64)) -> (pair i64 i64)
     (if (null bs)
       (cons prev n)
@@ -119,7 +100,6 @@
         (if (fx> cur pos)
           (cons prev cur)
           (word-span-go (cdr bs) pos cur n)))))
-
   ;; Double-click word selection: returns (cons start-byte end-byte) covering `pos` within [0, len(s)].
   (def text-word-at-offset ((s str) (pos i64)) -> (pair i64 i64)
     (let ((n (len s)))
@@ -128,18 +108,13 @@
         (let* ((p0 (cond ((fx< pos 0) 0) ((fx>= pos n) (text-caret-left s n)) (t (text-caret-clamp s pos))))
                (bs (word-bounds-safe s)))
           (word-span-go bs p0 0 n)))))
-
-  ;; ===========================================================================
   ;; 2. UAX #9 Subset BiDi Run Ordering (Hebrew, Arabic, Syriac, Thaana, RTL Marks)
-  ;; ===========================================================================
-
   ;; True if Unicode scalar is a combining mark or variation selector (NSM: inherits preceding run direction!).
   (def- cp-is-nsm? ((cp i64)) -> bool
     (or (fx> (uc/combining-class cp) 0)
         (and (fx>= cp 768) (fx<= cp 879))
         (and (fx>= cp 65024) (fx<= cp 65039))
         (and (fx>= cp 65056) (fx<= cp 65071))))
-
   ;; True if Unicode scalar is strongly right-to-left (Hebrew, Arabic, Syriac, Thaana, Arabic Presentation Forms, RTL marks).
   ;; Strictly excludes U+FE00..FE6F (variation selectors, combining half marks, CJK small forms)!
   (def- text-cp-is-rtl? ((cp i64)) -> bool
@@ -148,7 +123,6 @@
              (and (fx>= cp 64285) (fx<= cp 65023))
              (and (fx>= cp 65136) (fx<= cp 65276))
              (fx= cp 8207) (fx= cp 8235) (fx= cp 8238) (fx= cp 8295))))
-
   ;; True if Unicode scalar is strongly left-to-right (Latin, Greek, Cyrillic, CJK, Kana, Hangul, Indic, LRM).
   (def- cp-is-ltr? ((cp i64)) -> bool
     (and (not (cp-is-nsm? cp))
@@ -159,7 +133,6 @@
              (and (fx>= cp 2304) (fx<= cp 8191))
              (and (fx>= cp 12288) (fx<= cp 55295))
              (fx= cp 8206))))
-
   ;; Decode next code point and byte end; ill-formed byte advances by 1 as U+FFFD.
   (def- decode-next ((s str) (i i64) (n i64)) -> (pair i64 i64)
     (let ((cp (uc/utf8-decode-at s i)))
@@ -167,7 +140,6 @@
         (cons 65533 (fx+ i 1))
         (let ((nxt (uc/utf8-next s i)))
           (cons cp (if (or (fx<= nxt i) (fx> nxt n)) (fx+ i 1) nxt))))))
-
   ;; Paragraph base direction (UAX #9 P2/P3): first strong character determines RTL vs LTR.
   (def- base-dir-go ((s str) (i i64) (n i64)) -> bool
     (if (fx>= i n) nil
@@ -178,10 +150,8 @@
           ((text-cp-is-rtl? cp) t)
           ((cp-is-ltr? cp) nil)
           (t (base-dir-go s nxt n))))))
-
   (def text-base-dir-rtl? ((s str)) -> bool
     (base-dir-go s 0 (len s)))
-
   ;; Partition `s` into contiguous directional BidiRuns whose byte lengths sum exactly to `len(s)`.
   (def- bidi-runs-go ((s str) (i i64) (n i64) (base-rtl bool) (run-start i64) (run-rtl bool)
                       (have-run bool) (acc (list BidiRun))) -> (list BidiRun)
@@ -206,23 +176,17 @@
           (t
            (let ((r (make-bidirun run-start i (sub s run-start i) run-rtl)))
              (bidi-runs-go s nxt n base-rtl i dir t (cons r acc))))))))
-
   (def text-bidi-runs ((s str)) -> (list BidiRun)
     (let ((n (len s)))
       (if (fx= n 0)
         nil
         (let ((base-rtl (text-base-dir-rtl? s)))
           (bidi-runs-go s 0 n base-rtl 0 base-rtl nil nil)))))
-
   ;; Return runs in visual left-to-right painting order (reverses logical order for RTL paragraphs).
   (def- text-bidi-visual-runs ((s str)) -> (list BidiRun)
     (let ((runs (text-bidi-runs s)))
       (if (text-base-dir-rtl? s) (reverse runs) runs)))
-
-  ;; ===========================================================================
   ;; 3. True O(N) UAX #14-Aware Unicode Line Breaking & Overflow-Safe Measurement
-  ;; ===========================================================================
-
   ;; Clamp font size & display columns BEFORE multiplying to prevent 61-bit fixnum wrap!
   (def- text-measure-unicode-q4 ((s str) (font-sz-q4 i64) (font (? ttf/TtfFont))) -> i64
     (let ((sz (cond ((fx<= font-sz-q4 0) 256) ((fx> font-sz-q4 4096) 4096) (t font-sz-q4))))
@@ -232,28 +196,24 @@
           (vs/sec-q4-clamp (fx* cols (fx/ (fx* sz 6) 10))))
         (let ((px-f (f64/ (f64 sz) 16.0)))
           (lay/q4-from-f64 (ttf/ttf-measure-text font s px-f))))))
-
   ;; True if scalar is CJK / East-Asian wide ideograph or emoji (allows UAX #14 break after cluster).
   (def- cp-ideograph-or-wide? ((cp i64)) -> bool
     (or (and (fx>= cp 11904) (fx<= cp 40959))
         (and (fx>= cp 63744) (fx<= cp 64255))
         (and (fx>= cp 131072) (fx<= cp 196607))
         (fx= (uc/cp-width cp) 2)))
-
   ;; True if grapheme [g0, g1) is a mandatory hard line break (LF, CRLF, CR, NEL U+0085, LS U+2028, PS U+2029).
   (def- is-hard-break? ((s str) (g0 i64)) -> bool
     (let ((b (byte s g0)))
       (or (fx= b 10) (fx= b 13)
           (let ((cp (uc/utf8-decode-at s g0)))
             (or (fx= cp 133) (fx= cp 8232) (fx= cp 8233))))))
-
   ;; True if breaking directly AFTER the grapheme [g0, g1) is a UAX #14 break opportunity (preserves "1,000"!).
   (def- break-after-grapheme? ((s str) (g0 i64) (g1 i64)) -> bool
     (let ((b (byte s g0)))
       (or (fx= b 32) (fx= b 9) (fx= b 45) (fx= b 47)
           (let ((cp (uc/utf8-decode-at s g0)))
             (and (fx>= cp 128) (cp-ideograph-or-wide? cp))))))
-
   ;; O(N) incremental single-pass line wrapper:
   ;; Measures each grapheme cluster ONCE (accumulating `cur-w` in O(1)), saves the exact boundary tail
   ;; `last-brk-bs` at `last-break` so backtracking NEVER drops grapheme boundaries, handles LF/CRLF/CR/U+2028/U+2029,
@@ -298,7 +258,6 @@
                        (w (text-measure-unicode-q4 txt sz font))
                        (acc1 (cons (make-wrappedline line-start cut txt w rtl) acc)))
                   (scan-wrap-line s cut cut next-bs 0 0 -1 nil max-w-q4 sz font rtl (fx- rem-lines 1) acc1))))))))))
-
   ;; Wrap Unicode paragraph into bounded WrappedLines (true O(N) UAX #14 + grapheme-safe emergency break).
   (def text-wrap-unicode-q4 ((s str) (max-w-q4 i64) (font-sz-q4 i64) (font (? ttf/TtfFont)))
       -> (list WrappedLine)
@@ -310,11 +269,7 @@
         (list (make-wrappedline 0 0 "" 0 rtl))
         (let ((bs (text-grapheme-bounds s)))
           (scan-wrap-line s 0 0 (if (null bs) nil (cdr bs)) 0 0 -1 nil mw sz font rtl (MAX-WRAP-LINES) nil)))))
-
-  ;; ===========================================================================
   ;; 4. Multi-Line Q4 Selection Highlight Rectangles & DisplayCmd Emitter
-  ;; ===========================================================================
-
   (def- sel-rects-go ((lines (list WrappedLine)) (x0 i64) (y0 i64) (line-h i64)
                       (lo i64) (hi i64) (sz i64) (font (? ttf/TtfFont)) (acc (list lay/RectQ4)))
       -> (list lay/RectQ4)
@@ -337,7 +292,6 @@
                        (cons (lay/make-rectq4 rx y0 w1 line-h) acc))
                      acc)))
         (sel-rects-go (cdr lines) x0 (vs/sec-q4-safe-add y0 line-h) line-h lo hi sz font acc1))))
-
   ;; Compute exact Q4 highlight rectangles across wrapped lines for byte selection [sel-a, sel-b).
   (def text-selection-rects ((s str) (lines (list WrappedLine)) (x0-q4 i64) (y0-q4 i64) (line-h-q4 i64)
                              (sel-a i64) (sel-b i64) (font-sz-q4 i64) (font (? ttf/TtfFont)))
@@ -352,12 +306,10 @@
       (if (fx>= lo hi)
         nil
         (sel-rects-go lines x0 y0 lh lo hi font-sz-q4 font nil))))
-
   ;; Convert selection highlight rectangles into fill display commands in O(1) stack.
   (def- rects-to-cmds ((rs (list lay/RectQ4)) (rgba i64) (acc (list pt/DisplayCmd))) -> (list pt/DisplayCmd)
     (if (null rs) (reverse acc)
       (rects-to-cmds (cdr rs) rgba (cons (pt/DFillRect (car rs) rgba) acc))))
-
   ;; Emit DisplayCmd highlight rectangles for a multi-line text selection.
   (def text-selection-cmds ((s str) (lines (list WrappedLine)) (x0-q4 i64) (y0-q4 i64) (line-h-q4 i64)
                             (sel-a i64) (sel-b i64) (font-sz-q4 i64) (font (? ttf/TtfFont)) (rgba i64))
