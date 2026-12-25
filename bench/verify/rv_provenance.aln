@@ -217,9 +217,7 @@
           "bench/verify/alien_s/AlienSModel.lean"
           "bench/verify/audio_rt/AdspCertificates.lean"
           "bench/verify/contracts_demo.lean"
-          "bench/verify/ml_mobile/MlMobileLayoutContracts.lean"
           "bench/verify/ml_mobile/MlMobilePlanContracts.lean"
-          "bench/verify/ml_mobile/MlMobileQuantContracts.lean"
           "bench/verify/os/AlienOsAccessCert.lean"
           "bench/verify/os/AlienOsBootCert.lean"
           "bench/verify/os/AlienOsDesktopCert.lean"
@@ -1581,7 +1579,8 @@
   ;; out the tree and unpack the tools the comparison runs, so any extra or edited step there is rejected. Rotate like
   ;; `ci-step-digests`.
   (def- ci-prefix-digests () -> (list str)
-    (list "0f01aebb0166b4c08d808a09ad439b0f325160126c21c2052a3c5ba2cc3d7e63"))
+    (list "0f01aebb0166b4c08d808a09ad439b0f325160126c21c2052a3c5ba2cc3d7e63"
+          "54993edf32a503316df32001aa517ab7e7a5a49c30dfc22aa5d0fe0ba5edce5b"))
 
   ;; Trigger block of the workflow. Dropping `push` or `pull_request`, or filtering their paths, would skip the gate.
   (def- ci-triggers () -> (list str)

@@ -18,22 +18,28 @@
 ;;;      under `pp.all = true` directly to per-theorem files (zero stdout marker parsing), whose SHA-256 must match
 ;;;      the pinned digests in theorems.txt.
 ;;;
-;;; Usage: check_manifest.aln [--manifest FILE] [--lean PATH] [--jobs N] [--require-replay] [--print-hashes | --self-test] [FILE ...]
+;;; Usage: check_manifest.aln [--manifest FILE] [--lean PATH] [--jobs N] [--require-replay]
+;;;        [--require-native] [--print-hashes | --self-test] [FILE ...]
 
 (import sh :as sh)
 (import str :as s)
+(import obligation_ids :as ids)
 
 ;; Extracted contract pairs: (Alien source, committed Lean file, Lean module name).
 (def- contract-pairs () -> (list (list str))
-  (list (list "lib/ml_mobile/verify_quant.aln" "bench/verify/ml_mobile/MlMobileQuantContracts.lean" "MlMobileQuantContracts")
-        (list "lib/ml_mobile/verify_layout.aln" "bench/verify/ml_mobile/MlMobileLayoutContracts.lean" "MlMobileLayoutContracts")
-        (list "lib/ml_mobile/verify_plan.aln" "bench/verify/ml_mobile/MlMobilePlanContracts.lean" "MlMobilePlanContracts")
-        (list "lib/ml_mobile/verify_vision.aln" "bench/verify/ml_mobile/MlMobileVisionContracts.lean" "MlMobileVisionContracts")))
+  (list (list "bench/verify/ml_mobile/verify_quant.aln" "bench/verify/ml_mobile/MlMobileQuantTypedExtracted.lean"
+              "MlMobileQuantTypedExtracted")
+        (list "bench/verify/ml_mobile/verify_layout.aln" "bench/verify/ml_mobile/MlMobileLayoutTypedExtracted.lean"
+              "MlMobileLayoutTypedExtracted")
+        (list "bench/verify/ml_mobile/verify_plan.aln" "bench/verify/ml_mobile/MlMobilePlanContracts.lean"
+              "MlMobilePlanContracts")
+        (list "bench/verify/ml_mobile/verify_vision.aln" "bench/verify/ml_mobile/MlMobileVisionContracts.lean"
+              "MlMobileVisionContracts")))
 
 ;; All audited Lean files in canonical repo-relative form.
 (def- default-files () -> (list str)
-  (list "bench/verify/ml_mobile/MlMobileQuantContracts.lean"
-        "bench/verify/ml_mobile/MlMobileLayoutContracts.lean"
+  (list "bench/verify/ml_mobile/MlMobileQuantTypedExtracted.lean"
+        "bench/verify/ml_mobile/MlMobileLayoutTypedExtracted.lean"
         "bench/verify/ml_mobile/MlMobilePlanContracts.lean"
         "bench/verify/ml_mobile/MlMobileVisionContracts.lean"
         "bench/verify/ml_mobile/MlMobileQuantProofs.lean"
@@ -548,7 +554,8 @@
     (let ((contract (at (car pairs) 2)))
       (cond
         ((equal mod contract) "AlienPrelude")
-        ((equal mod (s/replace-all contract "Contracts" "Proofs")) contract)
+        ((equal mod (s/replace-all (s/replace-all contract "TypedExtracted" "Proofs") "Contracts" "Proofs"))
+         contract)
         (t (allowed-import mod (cdr pairs)))))))
 
 ;; Compile only in the new private directory. Never consume an olean supplied by a caller.
@@ -578,13 +585,17 @@
                  (cons nil (cat "typed prelude scan failed: " (at scan 1) (at scan 2))))))
     (if (car base) (compile-snapshot lean dir "AlienTypedPrelude") base)))
 
+;; Pin the typed support bytes before compiling either view of the extracted contracts.
 (def- prepare-prelude ((lean str) (dir str) (source-dir str) (need-olean bool)) -> (pair bool str) (!fs !fs-ro !exec)
   (let ((src (cat source-dir "/AlienPrelude.lean")) (typed (cat source-dir "/AlienTypedPrelude.lean")))
     (if (not (and (sh/file-p src) (sh/file-p typed)))
       (cons nil "missing AlienPrelude.lean or AlienTypedPrelude.lean source snapshot")
       (let* ((_ (write-file (cat dir "/AlienPrelude.lean") (read-file src)))
-             (_t (write-file (cat dir "/AlienTypedPrelude.lean") (read-file typed)))
-             (fresh (check-prelude dir)))
+             (support (read-file typed))
+             (_t (write-file (cat dir "/AlienTypedPrelude.lean") support))
+             (fresh (if (equal (hex-bytes (sha256 support))
+                               "ac1d9ccba58545d5c8e84f688c195cec074f79c137ea848a8d02f0bb99de5d33")
+                      (check-prelude dir) (cons nil "AlienTypedPrelude.lean digest mismatch"))))
         (if (and (car fresh) need-olean) (compile-preludes lean dir) fresh)))))
 
 ;; If a proof imports its pair, stage the fresh typed extraction, not a caller's olean.
@@ -746,8 +757,8 @@
         (t (let ((ws (s/split-ws tr)))
              (if (not (fx= (len ws) 3))
                (cons nil (cons (cat "malformed manifest line " (cat (str lno) (cat ": expected 3 tokens, got '" (cat tr "'")))) (cons "" nil)))
-               (let* ((fp (canon-path (car ws)))
-                      (tn (cadr ws))
+               (let* ((id (ids/resolve (canon-path (car ws)) (cadr ws)))
+                      (fp (car id)) (tn (cdr id))
                       (sh (car (cdr (cdr ws))))
                       (key (cat fp (cat ":" tn))))
                  (if (has seen key)
@@ -835,8 +846,8 @@
 (def- emit-file-hashes ((reqs (list ReqEntry)) (hm (map str str))) -> i64 !io
   (if (null reqs)
     0
-    (let ((rq (car reqs)))
-      (print (cat (reqentry-file rq) (cat " " (cat (reqentry-name rq) (cat " " (get-or hm (reqentry-name rq) ""))))))
+    (let* ((rq (car reqs)) (id (ids/stable (reqentry-file rq) (reqentry-name rq))))
+      (print (cat (car id) " " (cdr id) " " (get-or hm (reqentry-name rq) "")))
       (emit-file-hashes (cdr reqs) hm))))
 
 ;; ---- Section 10.1 positive, negative, lexer, and bypass fixtures ----
@@ -979,18 +990,19 @@
          (f3 (if (and (car h0) (car a3)) 0 (progn (print-err (cat "[FAIL] self-test 3 baseline: " (cdr a3))) 1)))
          (mini-failures (test-mini-mutations lean dir mini-p mini req0))
          ;; 10. EXACT same-signature, same-requires, same-module Alien contract with ONLY `ensures` weakened!
-         (q-src (read-file "lib/ml_mobile/verify_quant.aln"))
+         (q-src (read-file "bench/verify/ml_mobile/verify_quant.aln"))
          (q-weak (s/replace-all q-src "(<= (+ result kv-row-bytes) region3-bytes)" "(>= result 0)"))
          (q-aln (cat dir "/weak_quant.aln"))
          (q-lean (cat dir "/WeakQuant.lean"))
          (_wq1 (write-file q-aln q-weak))
-         (q-ext (sh/exec-cmd (list "build/alien-lean" "--file" q-aln "--module" "MlMobileQuantContracts" "--typed" "--import-prelude" "--out" q-lean) ""))
-         (q-req (reqs-for-file "bench/verify/ml_mobile/MlMobileQuantContracts.lean" reqs))
+         (q-ext (sh/exec-cmd (list "build/alien-lean" "--file" q-aln "--module" "MlMobileQuantTypedExtracted"
+                                   "--typed" "--import-prelude" "--out" q-lean) ""))
+         (q-req (reqs-for-file "bench/verify/ml_mobile/MlMobileQuantTypedExtracted.lean" reqs))
          (f10 (if (or (equal q-src q-weak) (not (fx= (at q-ext 0) 0)))
                 (progn (print-err "[FAIL] self-test 10 setup: alien-lean failed on weakened ensures fixture") 1)
                 (let ((wraw (read-file q-lean)))
                   (expect-reject "self-test 10 (ensures-only weakening)"
-                                 (audit-snapshot lean q-lean wraw "MlMobileQuantContracts"
+                                 (audit-snapshot lean q-lean wraw "MlMobileQuantTypedExtracted"
                                                  (parse-public-theorems wraw) q-req dir dir "st_weak_ens")
                                  "obligation-closure SHA-256 mismatch"))))
          ;; 11. Weakening definitions referenced ONLY after destructuring `let (a, b) := ...` (exact B33 pattern)
@@ -1092,7 +1104,8 @@
 
 ;; Evaluate the same module the kernel just inspected. No caller-supplied oleans.
 (def- replay-vision ((lean str) (dir str)) -> i64 (!io !fs-ro !exec)
-  (let* ((cmd (list "build/alien-run" "--lib-dir" "lib" "bench/verify/ml_mobile/vision_replay.aln" lean dir))
+  (let* ((cmd (list "build/alien-run" "--lib-dir" "lib" "--lib-dir" "bench/verify"
+                    "bench/verify/ml_mobile/vision_replay.aln" lean dir))
          (r (sh/exec-cmd (append cmd (replay-args)) "")))
     (if (> (len (at r 1)) 0) (print (s/trim-right (at r 1))) nil)
     (if (> (len (at r 2)) 0) (print-err (s/trim-right (at r 2))) nil)
@@ -1106,7 +1119,9 @@
   (let* ((raw (read-file snap-path))
          (names (parse-public-theorems raw))
          (f-reqs (reqs-for-file canon-file reqs))
-         (res (audit-snapshot lean snap-path raw (mod-name-of canon-file) names f-reqs dir pdir tag)))
+         (res (if (fx= (len names) (len f-reqs))
+                (audit-snapshot lean snap-path raw (mod-name-of canon-file) names f-reqs dir pdir tag)
+                (cons nil "public theorem count differs from manifest"))))
     (if (car res)
       (progn (print (cat "[PASS] " canon-file ": " (str (len names)) " public theorems audited, "
                          (str (len f-reqs)) " pinned obligation closures verified"))
@@ -1167,6 +1182,48 @@
     ((s/starts-with (car args) "--") (pos-args (cdr args)))
     (t (cons (car args) (pos-args (cdr args))))))
 
+;; Both views live in the same freshness-checked typed module. Do not re-read the production files.
+(def- replay-module ((lean str) (dir str) (mod str)) -> (pair bool str) (!fs !fs-ro !exec)
+  (write-file (cat dir "/" mod ".lean") (read-file (cat dir "/ext_" mod ".lean")))
+  (compile-snapshot lean dir mod))
+
+;; Replay identical operands in both views. Return (failures . native-skipped) so skips cannot hide failures.
+(def- replay-vectors ((lean str) (dir str) (required bool) (snaps (map str str)))
+  -> (pair i64 bool) (!io !fs !fs-ro !exec)
+  (let* ((q (replay-module lean dir "MlMobileQuantTypedExtracted"))
+         (l (replay-module lean dir "MlMobileLayoutTypedExtracted"))
+         (p (replay-module lean dir "MlMobilePlanContracts"))
+         (src (get snaps "bench/verify/ml_mobile/MlMobilePlanProofs.lean"))
+         (_ (write-file (cat dir "/MlMobilePlanProofs.lean") (read-file src)))
+         (proof (compile-snapshot lean dir "MlMobilePlanProofs"))
+         (cmd (list "build/alien-run" "--no-cache" "--lib-dir" "lib" "--lib-dir" "bench/verify"
+                    "bench/verify/ml_mobile/check-ml-mobile-vectors.aln" "--emit-replay"))
+         (r (sh/exec-cmd (if required (append cmd (list "--require-native")) cmd) ""))
+         (guards (at r 1)) (start (string-find guards "#guard " 0))
+         (skipped (or (s/contains (at r 2) "[SKIP]") (s/contains (at r 2) "[PASS-WITH-SKIPS]")))
+         (end (if skipped (len guards) (string-find guards "-- I8MM\n" 0))))
+    (if skipped (print-err (at r 2)) nil)
+    (cond
+      ((not (and (car q) (car l) (car p) (car proof)))
+       (print-err (cat "[FAIL] replay imports: " (cdr q) (cdr l) (cdr p) (cdr proof))) (cons 1 nil))
+      ((and required skipped) (print-err "[FAIL] required native replay skipped") (cons 1 nil))
+      ((or (not (fx= (at r 0) 0)) (fx< start 0) (fx<= end start)
+           (not (fx= (len (s/split-str (sub guards start end) "#guard ")) 195))
+           (not (fx= (len (s/split-str guards "#guard ml_mobile_verify_quant_kv_row_index_bound_typed ")) 13))
+           (not (fx= (len (s/split-str guards "#guard ml_mobile_verify_layout_scale_index_bound_typed ")) 7))
+           (not (s/contains guards "#guard ml_mobile_verify_plan_scratch_fits_typed "))
+           (and (not skipped) (not (fx= (len (s/split-str guards "#guard i8mmPathStack ")) 3))))
+       (print-err (cat "[FAIL] missing or incomplete live replay corpus: " (at r 2))) (cons 1 nil))
+      (t (let* ((body (sub guards start end))
+                (qualified (s/replace-all body "#guard ml_mobile_verify_" "#guard AlienNative.ml_mobile_verify_"))
+                (native (s/replace-all qualified "_typed " " ")))
+           (write-file (cat dir "/Replay.lean") (cat guards "\n" native))
+           (let ((checked (compile-snapshot lean dir "Replay")))
+             (if (car checked)
+               (progn (print (cat "[PASS] 194 differential guards per view (Int and Int64)"
+                                  (if skipped "" " + 2 measured I8MM paths"))) (cons 0 skipped))
+               (progn (print-err (cat "[FAIL] " (cdr checked))) (cons 1 nil)))))))))
+
 ;; Parse jobs cap (clamped to [1, 4]).
 (def- parse-jobs ((raw str)) -> i64
   (let ((v (parse-uint raw 0 0)))
@@ -1182,7 +1239,7 @@
          (snap-opt (opt-val args "--snap" ""))
          (pdir-opt (opt-val args "--prelude-dir" ""))
          (tag (opt-val args "--tag" "snap_0"))
-         (jobs (parse-jobs (opt-val args "--jobs" (sh/getenv-or "VERIFY_JOBS" "4"))))
+         (jobs (parse-jobs (opt-val args "--jobs" (sh/getenv-or "VERIFY_JOBS" "2"))))
          (print-h (has-flag args "--print-hashes"))
          (self-t (has-flag args "--self-test"))
          (pos (pos-args args))
@@ -1241,10 +1298,14 @@
                            (d-bad (check-extraction-drift (contract-pairs) snaps dir))
                            (audit (if (fx= d-bad 0) (verify-files-parallel lean mf-snap files snaps dir jobs) (cons 0 nil)))
                            (st-bad (run-self-test lean dir snaps reqs))
-                           (tot (+ d-bad (car audit) st-bad (if (and (cdr audit) (replay-args)) 1 0))))
+                           (replay (if (fx= d-bad 0)
+                                     (replay-vectors lean dir (has-flag args "--require-native") snaps)
+                                     (cons 0 nil)))
+                           (skipped (or (cdr audit) (cdr replay)))
+                           (tot (+ d-bad (car audit) st-bad (car replay) (if (and (cdr audit) (replay-args)) 1 0))))
                       (sh/rm-rf dir)
                       (if (fx= tot 0)
-                        (progn (print (cat (if (cdr audit) "[PASS-WITH-SKIPS]" "[PASS]") " verify-ml-mobile: "
+                        (progn (print (cat (if skipped "[PASS-WITH-SKIPS]" "[PASS]") " verify-ml-mobile: "
                                            (cat (str (len files))
                                                 (cat " Lean files, "
                                                      (cat (str (len reqs)) " pinned obligations + extraction drift + 18 self-tests verified")))))

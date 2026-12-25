@@ -8,7 +8,7 @@
 
 (ml-mobile-pin
   (lean-version "4.36.0")
-  (prefix-sha256 "eb577f4c67307aea28ce846e3eb4048bdef764ab00391a9d761a9e1eb300fec1")
+  (prefix-sha256 "ab3eda1d7e14f2f2bca03dbfaf7c89405a5043177eb236b9972ca25fbcd8535a")
   (lean-file "bench/verify/ml_mobile/MlMobileQuantProofs.lean")
   (vector-harness "bench/verify/ml_mobile/check-ml-mobile-vectors.aln")
   (pinned-constants
@@ -27,6 +27,9 @@
     (q4-0-dot-max 32512)
     (a8-bsum-max 4064))
   (model-constants
+    ;; Both accumulator bounds belong to the statement of extracted_acc_intervals.
+    (q8-acc-limit 520192 "-520192 <= acc /\\ acc <= 520192)")
+    (smmla-steps 4 "0 <= s /\\ s <= 4 /\\ -(s * (8 * 128 * 127))")
     (q6-k-superblock-max 133169152 "-133169152 <= sumInt 16 (fun k => scales k * q6kSubblockDot q qa k)")
     (q4-k-superblock-max 30723840 "-30723840 <= sumInt 8 (fun i => sc i * isum i)")
     (q4-k-min-max 2048256 "-2048256 <= sumInt 8 (fun i => m i * bsum i)")))

@@ -1,12 +1,13 @@
--- @alien-proof: pinned-model
+-- @alien-proof: extracted
 -- @alien-pins: bench/verify/ml_mobile/MlMobileQuantProofs.pins
 /-
   MlMobileQuantProofs.lean -- Wave 1 + Wave 2 + Wave 3 quantization integer-arithmetic bounds,
   Q4_0 XOR identity, Q4_K scale decoding, smmla lane bounds, and relaxed-SIMD dot correction
   (docs/ALIEN-ML-MOBILE-DESIGN.md, Sections 5.3 to 5.5, 8.1, 8.2, 10.1 and Appendix B1..B12).
 
-  Self-contained Init-only Lean 4 (no imports, 0 sorry, 0 axiom, standard axioms only).
+  The typed specifications are extracted from bench/verify/ml_mobile/verify_quant.aln.
 -/
+import MlMobileQuantTypedExtracted
 
 namespace MlMobileQuantProofs
 
@@ -459,5 +460,68 @@ theorem q8_0_a8_quant_clamp_bounds (qa : Nat -> Int)
     (-32768 <= sumInt 32 qa /\ sumInt 32 qa <= 32767) := by
   have := sumInt_bound 16 qa 127 fun i hi => ha i (by omega)
   have := sumInt_bound 32 qa 127 ha; omega
+
+open MlMobileQuantTypedExtracted
+
+/-- Both shifted signed fields agree with the UInt8 packer model on the entire byte domain. -/
+theorem extracted_q4_xor (b : UInt8) :
+    ml_mobile_verify_quant_q4_xor_lo_typed b.toNat = q4XorShiftLo b /\
+    ml_mobile_verify_quant_q4_xor_hi_typed b.toNat = q4XorShiftHi b := by
+  revert b; exact u8_forall _ (by decide)
+
+/-- Bridge all twelve header bytes, not just the range of the two decoded fields. -/
+theorem extracted_q4k_fields (s : Fin 12 -> UInt8) (i : Fin 8) :
+    let k := i.val % 4
+    let a := s (Fin.mk k (by omega))
+    let b := s (Fin.mk (k + 4) (by omega))
+    let p := s (Fin.mk (k + 8) (by omega))
+    ml_mobile_verify_quant_q4k_scale_typed i.val a.toNat p.toNat
+      (by have := a.toNat_lt; simp only [Int.fmod_eq_emod]; omega)
+      (by have := p.toNat_lt; simp only [Int.fmod_eq_emod]; omega) = (q4kDecodeSc s i : Int) /\
+    ml_mobile_verify_quant_q4k_min_typed i.val b.toNat p.toNat
+      (by have := b.toNat_lt; simp only [Int.fmod_eq_emod]; omega)
+      (by have := p.toNat_lt; simp only [Int.fmod_eq_emod]; omega) = (q4kDecodeMin s i : Int) := by
+  have digits (x : UInt8) : x.toNat / 16 % 16 = x.toNat / 16 /\ x.toNat / 64 % 4 = x.toNat / 64 := by
+    have := x.toNat_lt; omega
+  match i with
+  | Fin.mk 0 _ | Fin.mk 1 _ | Fin.mk 2 _ | Fin.mk 3 _ | Fin.mk 4 _ | Fin.mk 5 _ | Fin.mk 6 _ | Fin.mk 7 _ =>
+    simp (disch := simp only [u8_bits] <;> omega) only [q4kDecodeSc, q4kDecodeMin, Nat.reduceLT,
+      reduceDIte, u8_bits, u8_or_shl4, digits]
+    simp [Int.fdiv_eq_ediv, Int.fmod_eq_emod] <;> omega
+
+/-- Reconstitute the actual bitwise field before subtracting the Q6_K zero point. -/
+theorem extracted_q6k_signed (lo hi : UInt8) (hl : lo.toNat < 16) (hh : hi.toNat < 4) :
+    let q := ml_mobile_verify_quant_q6k_signed_typed lo.toNat hi.toNat
+      (by simp only [Int.fmod_eq_emod]; omega) (by simp only [Int.fmod_eq_emod]; omega)
+    q = ((lo ||| (hi <<< 4)).toNat : Int) - 32 /\ -32 <= q /\ q <= 31 := by
+  have := q6_k_nibble_decode_range _ _ hl hh
+  simp only [ml_mobile_verify_quant_q6k_signed_typed, u8_or_shl4 lo hi hl hh]; omega
+
+/-- Exact acceptance intervals, including rejection outside the signed block and step limits. -/
+theorem extracted_acc_intervals (s acc : Int) :
+    (ml_mobile_verify_quant_q8_acc_ok_typed acc = true <-> -520192 <= acc /\ acc <= 520192) /\
+    (ml_mobile_verify_quant_smmla_acc_ok_typed s acc = true <->
+      0 <= s /\ s <= 4 /\ -(s * (8 * 128 * 127)) <= acc /\ acc <= s * (8 * 128 * 127)) := by
+  simp only [ml_mobile_verify_quant_q8_acc_ok_typed, ml_mobile_verify_quant_smmla_acc_ok_typed,
+    Bool.and_eq_true, decide_eq_true_eq, and_assoc]; constructor <;> constructor <;> intro h <;> omega
+
+/-- Every eight-product prefix is accepted and fits Int32, including the full Q8_0 dot. -/
+theorem extracted_smmla_prefix (w a : Nat -> Int) (s : Nat) (hs : s <= 4)
+    (hw : forall i, i < 32 -> -128 <= w i /\ w i <= 127) (ha : forall i, i < 32 -> -127 <= a i /\ a i <= 127) :
+    ml_mobile_verify_quant_q8_acc_ok_typed (sumInt 32 (fun i => w i * a i)) = true /\
+    ml_mobile_verify_quant_smmla_acc_ok_typed s (smmlaPrefix s w a) = true /\
+    -2147483648 <= smmlaPrefix s w a /\ smmlaPrefix s w a <= 2147483647 := by
+  rw [(extracted_acc_intervals s _).1, (extracted_acc_intervals s _).2]
+  refine And.intro (q8_0_block_dot_bound w a hw ha) ?_
+  have := sumInt_bound s _ _ fun c hc => sumProd 8 (fun j => w (8 * c + j)) (fun j => a (8 * c + j)) 128 127
+    (fun j hj => hw _ (by omega)) (fun j hj => ha _ (by omega))
+  unfold smmlaPrefix; omega
+
+/-- The executable bias subtraction recovers the signed dot for every valid activation block. -/
+theorem extracted_relaxed_dot (nib qa : Nat -> Int)
+    (hn : forall i, i < 32 -> 0 <= nib i /\ nib i <= 15) (ha : forall i, i < 32 -> -127 <= qa i /\ qa i <= 127) :
+    ml_mobile_verify_quant_relaxed_dot_typed (sumInt 32 (fun i => nib i * qa i)) (sumInt 32 qa) =
+      sumInt 32 (fun i => (nib i - 8) * qa i) :=
+  (relaxed_dot_correction nib qa hn ha).1.symm
 
 end MlMobileQuantProofs

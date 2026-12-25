@@ -4,7 +4,7 @@
 ;;; suite as its own child process through sh/run-parallel, each in its own scratch directory, prints every
 ;;; child line, and reports PASSED-WITH-SKIPS whenever any check skipped.
 ;;; Usage (from the repository root): run_ml_mobile_tests.aln [--fast|--full] [--jobs N] SCRATCH_DIR
-;;; One suite in this process: run_ml_mobile_tests.aln --suite ID [--fast|--full] SCRATCH_DIR
+;;; Subset: run_ml_mobile_tests.aln --suite ID[,ID...] [--jobs N] [--fast|--full] [SCRATCH_DIR]
 
 (import sh :as sh)
 (import str :as s)
@@ -20,10 +20,10 @@
   (cond
     ((equal id "manifest") (list (list "ml_mobile manifest")))
     ((equal id "pure")
-     (list (list "strict build (none) lib/ml_mobile/verify_quant.aln")
-           (list "strict build (none) lib/ml_mobile/verify_layout.aln")
-           (list "strict build (none) lib/ml_mobile/verify_plan.aln")
-           (list "strict build (none) lib/ml_mobile/verify_vision.aln")))
+     (list (list "strict build (none) bench/verify/ml_mobile/verify_quant.aln")
+           (list "strict build (none) bench/verify/ml_mobile/verify_layout.aln")
+           (list "strict build (none) bench/verify/ml_mobile/verify_plan.aln")
+           (list "strict build (none) bench/verify/ml_mobile/verify_vision.aln")))
     ((equal id "fmt") (list (list "alien-fmt --check")))
     ((equal id "size") (list (list "size canaries") (list "size:")))
     ((equal id "kernels")
@@ -206,12 +206,15 @@
         "lib/ml_mobile_speech_native.aln" "lib/ml_mobile_whisper_native.aln"
         "lib/ml_mobile_tok_native.aln" "lib/ml_mobile_xxh64_native.aln"))
 
-;; The pure suite: every lib/ml_mobile module, flat freestanding leaves, and bench/ml_mobile/bench_*.aln.
+;; Build the verification-only contracts just as strictly as the runtime and benchmark modules.
 (def- run-pure ((dir str)) -> i64 (!io !fs-ro !exec)
   (let* ((lib-mods (append (with-suffix (walk-dirs (list "lib/ml_mobile")) ".aln")
                            (flat-modules)))
          (bench-mods (keep-bench-pure (with-suffix (walk-dirs (list "bench/ml_mobile")) ".aln"))))
-    (pure-loop (append lib-mods bench-mods) dir 0)))
+    (pure-loop (append lib-mods (append (list "bench/verify/ml_mobile/verify_quant.aln"
+                                              "bench/verify/ml_mobile/verify_layout.aln"
+                                              "bench/verify/ml_mobile/verify_plan.aln"
+                                              "bench/verify/ml_mobile/verify_vision.aln") bench-mods)) dir 0)))
 
 ;; Keep pure bench/ml_mobile/bench_*.aln library modules.
 (def- keep-bench-pure ((paths (list str))) -> (list str)
@@ -631,13 +634,12 @@
       (if bad (print-err (cat "[FAIL] suite " (at r 0))) nil)
       (report (cdr results) (if bad (fx+ fails 1) fails) seen2))))
 
-;; Run every suite in parallel and print the summary; 0 when every suite passed.
-(def- run-all ((tier str) (jobs i64) (scratch0 str)) -> i64 (!io !fs !fs-ro !exec !actors !try)
+;; Run the requested suites with the same result-family and skip checks as the full matrix.
+(def- run-selected ((ids (list str)) (tier str) (jobs i64) (scratch0 str)) -> i64 (!io !fs !fs-ro !exec !actors !try)
   (let* ((scratch (if (s/starts-with scratch0 "/") scratch0 (sh/path-join (sh/cwd) scratch0)))
          (_ (sh/mkdir-p scratch))
          (self-test (missing-families "builds" ""))
          (_t (if (fx< (len self-test) 5) (print-err "[FAIL] ml_mobile: the result check accepts an empty suite output") nil))
-         (ids (suite-ids))
          (results (sh/run-parallel jobs (suite-specs ids tier scratch)))
          (tally (report results 0 (map)))
          (skips (len (map-keys (cdr tally)))))
@@ -652,23 +654,32 @@
        0)
       (t (print (cat "[PASS] ml_mobile: all " (cat (str (len ids)) " suites passed, 0 skipped"))) 0))))
 
+;; Validate before constructing any scratch path. Duplicate IDs would share a worker directory.
+(def- valid-suites ((ids (list str)) (seen (map str bool))) -> bool
+  (if (null ids) (fx> (len seen) 0)
+    (and (member (car ids) (suite-ids)) (not (has seen (car ids)))
+         (valid-suites (cdr ids) (put seen (car ids) t)))))
+
 ;; Parsed command line: #(ok tier jobs suite scratch), ok nil on a usage error.
 (def- parse-args ((args (list str)) (tier str) (jobs i64) (suite (? str)) (scratch (? str))) -> (vec any)
   (cond
-    ((null args) (vec (not (null scratch)) tier jobs suite scratch))
+    ((null args) (vec (or (not (null scratch)) (not (null suite))) tier jobs suite scratch))
     ((or (equal (car args) "--fast") (equal (car args) "--full")) (parse-args (cdr args) (car args) jobs suite scratch))
     ((and (equal (car args) "--jobs") (pairp (cdr args)) (not (null (s/parse-pos-int (car (cdr args))))))
      (parse-args (cdr (cdr args)) tier (s/parse-pos-int (car (cdr args))) suite scratch))
-    ((and (equal (car args) "--suite") (pairp (cdr args))) (parse-args (cdr (cdr args)) tier jobs (car (cdr args)) scratch))
+    ((and (equal (car args) "--suite") (null suite) (pairp (cdr args)))
+     (parse-args (cdr (cdr args)) tier jobs (cadr args) scratch))
     ((or (s/starts-with (car args) "-") (not (null scratch))) (vec nil tier jobs suite scratch))
     (t (parse-args (cdr args) tier jobs suite (car args)))))
 
-;; Entry: run every suite (default --fast, 4 jobs), or one in-process suite with --suite; 2 on a usage error.
+;; A single in-process child already has a private directory. Top-level subsets may omit scratch.
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !actors !try)
-  (let ((p (parse-args (cdr (sys-argv)) "--fast" 4 nil nil)))
+  (let* ((p (parse-args (cdr (sys-argv)) "--fast" 4 nil nil))
+         (sel (at p 3)) (dir (at p 4)) (ids (if sel (s/split-char sel ",") (suite-ids))))
     (cond
-      ((not (at p 0))
-       (print-err "usage: run_ml_mobile_tests.aln [--fast|--full] [--jobs N] [--suite ID] SCRATCH_DIR")
+      ((or (not (at p 0)) (not (valid-suites ids (map))))
+       (print-err "usage: run_ml_mobile_tests.aln [--fast|--full] [--jobs N] [--suite ID[,ID...] [DIR] | DIR]")
        2)
-      ((null (at p 3)) (run-all (at p 1) (at p 2) (at p 4)))
-      (t (run-suite (at p 3) (at p 4))))))
+      ((and dir sel (null (cdr ids)) (null (suite-script sel))) (run-suite sel dir))
+      (dir (run-selected ids (at p 1) (at p 2) dir))
+      (t (sh/with-temp-dir "mlm-suites" (lambda (d) (run-selected ids (at p 1) (at p 2) d)))))))

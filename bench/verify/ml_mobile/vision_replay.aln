@@ -1,4 +1,4 @@
-#!/usr/bin/env alien-run
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir bench/verify
 ;;; Differential replay for the seven ampk_vis_e10_* leaves. The manifest worker
 ;;; supplies its private LEAN_PATH with the freshly compiled contract module.
 (import sh :as sh)

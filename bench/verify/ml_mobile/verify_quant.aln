@@ -1,0 +1,76 @@
+;;; Quantization and KV-cache bounds for MlMobileQuantTypedExtracted.lean (design Appendix B).
+
+(module ml_mobile.verify_quant
+  (export kv-row-index-bound q4-xor-lo q4-xor-hi q4k-scale q4k-min q6k-signed
+          q8-acc-ok smmla-acc-ok relaxed-dot)
+
+  ;; Interpret the low nibble after the packer's XOR, shifted into the sign position.
+  (def q4-xor-lo ((b i64)) -> i64
+    (let ((n (mod (fxxor b 136) 16))) (* 16 (if (< n 8) n (- n 16)))))
+
+  ;; The high nibble is already in the sign position.
+  (def q4-xor-hi ((b i64)) -> i64
+    (let ((n (/ (fxxor b 136) 16))) (* 16 (if (< n 8) n (- n 16)))))
+
+  ;; Bytes k and k+8 for k = j mod 4. A value fits in n bits iff reduction modulo 2^n leaves it unchanged.
+  (def q4k-scale ((j i64) (sc i64) (packed i64)) -> i64
+    (requires (= (mod sc 256) sc))
+    (requires (= (mod packed 256) packed))
+    (ensures (= (mod result 64) result))
+    (if (< j 4) (mod sc 64) (+ (mod packed 16) (* 16 (/ sc 64)))))
+
+  ;; Minima use bytes k+4 and k+8, sharing the latter with the scales.
+  (def q4k-min ((j i64) (mn i64) (packed i64)) -> i64
+    (requires (= (mod mn 256) mn))
+    (requires (= (mod packed 256) packed))
+    (ensures (= (mod result 64) result))
+    (if (< j 4) (mod mn 64) (+ (/ packed 16) (* 16 (/ mn 64)))))
+
+  ;; Join the low nibble and the two high bits before centering.
+  (def q6k-signed ((lo i64) (hi i64)) -> i64
+    (requires (= (mod lo 16) lo))
+    (requires (= (mod hi 4) hi))
+    (ensures (= (mod (+ result 32) 64) (+ result 32)))
+    (- (+ lo (* 16 hi)) 32))
+
+  ;; Tight signed block bound for 32 products of int8 weights and clamped activations.
+  (def q8-acc-ok ((acc i64)) -> bool (and (<= -520192 acc) (<= acc 520192)))
+
+  ;; A lane consumes eight products per step, up to four steps per block.
+  (def smmla-acc-ok ((steps i64) (acc i64)) -> bool
+    (and (<= 0 steps) (<= steps 4) (<= (* -130048 steps) acc) (<= acc (* 130048 steps))))
+
+  ;; Remove the unsigned nibble bias with the stored signed activation sum.
+  (def relaxed-dot ((raw i64) (bsum i64)) -> i64 (- raw (* 8 bsum)))
+
+  ;; B13: The stride equations keep each complete KV row inside region 3 for both Q8_0 and FP16.
+  (def kv-row-index-bound
+       ((layer i64) (kv-side i64) (kv-head i64) (pos i64) (n-layers i64) (n-kv i64) (eff-ctx i64)
+        (kv-row-bytes i64) (kv-head-stride i64) (side-stride i64) (layer-stride i64) (region3-bytes i64)) -> i64
+    (requires
+      (and (>= n-layers 1) (<= n-layers 256)
+           (>= n-kv 1) (<= n-kv 256)
+           (>= eff-ctx 1) (<= eff-ctx 131072)
+           (>= kv-row-bytes 34) (<= kv-row-bytes 512)
+           (>= layer 0) (< layer n-layers)
+           (>= kv-side 0) (< kv-side 2)
+           (>= kv-head 0) (< kv-head n-kv)
+           (>= pos 0) (< pos eff-ctx)
+           (= kv-head-stride (* eff-ctx kv-row-bytes))
+           (= side-stride (* n-kv kv-head-stride))
+           (= layer-stride (* 2 side-stride))
+           (= region3-bytes (* n-layers layer-stride))
+           (< region3-bytes 281474976710656)
+           (<= (+ (* pos kv-row-bytes) kv-row-bytes) kv-head-stride)
+           (<= (+ (* kv-head kv-head-stride) kv-head-stride) side-stride)
+           (<= (+ (* kv-side side-stride) side-stride) layer-stride)
+           (<= (+ (* layer layer-stride) layer-stride) region3-bytes)
+           (>= (* pos kv-row-bytes) 0)
+           (>= (* kv-head kv-head-stride) 0)
+           (>= (* kv-side side-stride) 0)
+           (>= (* layer layer-stride) 0)))
+    (ensures
+      (and (>= result 0)
+           (<= (+ result kv-row-bytes) region3-bytes)
+           (< (+ result kv-row-bytes) 281474976710656)))
+    (+ (+ (+ (* layer layer-stride) (* kv-side side-stride)) (* kv-head kv-head-stride)) (* pos kv-row-bytes))))

@@ -24,6 +24,7 @@
           parse-cli-opts replace-unique apply-edits exact-lean-version? valid-lean-version?
           valid-lean-mod? normalize-rel-path validate-lean-args validate-expand-args
           validate-extract-args find-manifest-roots parse-uint parse-uint-token
+          strip-lean-line-loop next-lean-command find-top-assign
           find-thm-span index-thm-spans ThmSpan make-ThmSpan ThmSpan-lo ThmSpan-lo-col ThmSpan-hi ThmSpan-hi-col
           index-thm-col-spans find-thm-col-span extract-lean-defs missing-extracted-defs
           extract-lean-def-sigs diff-extracted-sigs diff-extracted-sigs-for-proof extract-refute-thms parse-axioms-output
@@ -290,9 +291,12 @@
   (def- push-slice ((sb !strbuf) (ln str) (i i64) (end i64)) -> !strbuf
     (if (fx>= i end) sb (push-slice (strbuf-push-byte! sb (byte ln i)) ln (fx+ i 1) end)))
 
-  ;; Strip Lean `--` line comments and nested `/- ... -/` comments; blank (keep-lits=nil) or keep (keep-lits=t) char/raw/string literals with exact column offsets (Sol H1/M2).
-  (def- strip-lean-line-loop ((ln str) (i i64) (n i64) (depth i64) (in-str bool) (raw-h i64) (keep-lits bool) (sb !strbuf))
-      -> (values str i64 bool i64)
+  ;; Outside comments Lean consumes the whole /-- or /-! opener before looking for a closing -/.
+  (def- opener-width ((ln str) (i i64)) -> i64
+    (if (and (fx< (fx+ i 2) (len ln)) (member (byte ln (fx+ i 2)) (list 45 33))) 3 2))
+  ;; Mask nested comments and optionally character, raw and plain literals without shifting byte offsets.
+  (def strip-lean-line-loop ((ln str) (i i64) (n i64) (depth i64) (in-str bool) (raw-h i64)
+                             (keep-lits bool) (sb !strbuf)) -> (values str i64 bool i64)
     (if (fx>= i n) (values (strbuf-to-str sb) depth in-str raw-h)
       (let ((c (byte ln i)) (c2 (if (fx< (fx+ i 1) n) (byte ln (fx+ i 1)) -1)))
         (cond
@@ -314,7 +318,8 @@
                  ((and (fx= c 45) (fx= c2 47)) (strip-lean-line-loop ln (fx+ i 2) n (fx- depth 1) nil -1 keep-lits (push-spaces sb 2)))
                  (t (strip-lean-line-loop ln (fx+ i 1) n depth nil -1 keep-lits (strbuf-push-byte! sb 32)))))
           ((and (fx= c 45) (fx= c2 45)) (values (strbuf-to-str sb) 0 nil -1))
-          ((and (fx= c 47) (fx= c2 45)) (strip-lean-line-loop ln (fx+ i 2) n 1 nil -1 keep-lits (push-spaces sb 2)))
+          ((and (fx= c 47) (fx= c2 45))
+           (let ((k (opener-width ln i))) (strip-lean-line-loop ln (fx+ i k) n 1 nil -1 keep-lits (push-spaces sb k))))
           ((fx= c 39)
            (let ((ce (scan-char-lit-end ln i n)))
              (if (fx> ce 0)
@@ -329,15 +334,12 @@
                (strip-lean-line-loop ln (fx+ i 1) n 0 nil -1 keep-lits (strbuf-push-byte! sb c)))))
           ((fx= c 34) (strip-lean-line-loop ln (fx+ i 1) n 0 t -1 keep-lits (strbuf-push-byte! sb (if keep-lits 34 32))))
           (t (strip-lean-line-loop ln (fx+ i 1) n 0 nil -1 keep-lits (strbuf-push-byte! sb c)))))))
-
   ;; True iff byte c is NOT a UTF-8 continuation byte (`0x80..0xBF`), so it starts a Unicode char column (Sol H1/Opus L1).
   (def- utf8-lead-byte? ((c i64)) -> bool (or (fx< c 128) (fx>= c 192)))
-
   ;; Advance UTF-8 character column counter across raw[from..to) in O(to - from) time (Sol H1/M5).
   (def- utf8-col-advance ((raw str) (from i64) (to i64) (col i64)) -> i64
     (if (fx>= from to) col
       (utf8-col-advance raw (fx+ from 1) to (if (utf8-lead-byte? (byte raw from)) (fx+ col 1) col))))
-
   ;; Compute UTF-8 column of first code token after leading whitespace and inline `/- ... -/` block comments (Sol M2).
   (def- cont-indent-loop ((raw str) (i i64) (n i64) (depth i64) (col i64)) -> i64
     (if (fx>= i n) col
@@ -349,23 +351,19 @@
                  (t (cont-indent-loop raw (fx+ i 1) n depth (if (utf8-lead-byte? c) (fx+ col 1) col)))))
           ((fx= c 32) (cont-indent-loop raw (fx+ i 1) n 0 (fx+ col 1)))
           ((fx= c 9) (cont-indent-loop raw (fx+ i 1) n 0 (fx+ col 2)))
-          ((and (fx= c 47) (fx= c2 45)) (cont-indent-loop raw (fx+ i 2) n 1 (fx+ col 2)))
+          ((and (fx= c 47) (fx= c2 45))
+           (let ((k (opener-width raw i))) (cont-indent-loop raw (fx+ i k) n 1 (fx+ col k))))
           (t col)))))
-
   ;; True iff byte c belongs to a Lean identifier token (includes apostrophe `'` so `sorry'` != `sorry`) (Opus L4).
   (def- lean-word-byte? ((c i64)) -> bool (or (ident-byte? c nil) (fx= c 39)))
-
   ;; True iff byte c is ASCII space or horizontal tab.
   (def- ws-byte? ((c i64)) -> bool (or (fx= c 32) (fx= c 9)))
-
   ;; Skip spaces/tabs starting at i, returning first non-space byte offset.
   (def- skip-ws-col ((s str) (i i64) (n i64)) -> i64
     (if (and (fx< i n) (ws-byte? (byte s i))) (skip-ws-col s (fx+ i 1) n) i))
-
   ;; Scan end offset of an ASCII keyword/word token consisting of `lean-word-byte?` bytes.
   (def- scan-kw-end ((text str) (i i64) (n i64)) -> i64
     (if (and (fx< i n) (lean-word-byte? (byte text i))) (scan-kw-end text (fx+ i 1) n) i))
-
   ;; Scan end offset of a Lean identifier token starting at `start`, stopping before `.{` and mid-token `#@` (Opus L1/Sol H1/M5).
   (def- scan-ident-end-loop ((text str) (start i64) (i i64) (n i64)) -> i64
     (if (fx>= i n) i
@@ -375,10 +373,8 @@
                 (and (fx> i start) (or (fx= c 35) (fx= c 64)))
                 (and (fx= c 46) (fx< (fx+ i 1) n) (fx= (byte text (fx+ i 1)) 123)))
           i (scan-ident-end-loop text start (fx+ i 1) n)))))
-
   ;; Scan end offset of a Lean identifier token starting at byte offset `start` in `text`.
   (def- scan-ident-end ((text str) (start i64) (n i64)) -> i64 (scan-ident-end-loop text start start n))
-
   ;; True iff byte c cannot join an identifier (ASCII or UTF-8 non-ASCII / guillemets) or dotted projection around a command keyword.
   (def- cmd-sep-byte? ((c i64)) -> bool (and (fx< c 128) (not (lean-word-byte? c)) (not (fx= c 46))))
 
@@ -500,6 +496,9 @@
              (t (find-trailing-cmd-loop code (fx+ i 1) n dp db dc kws))))
           (t (find-trailing-cmd-loop code (fx+ i 1) n dp db dc kws))))))
 
+  ;; Reuse the span indexer's command boundaries on a masked declaration line.
+  (def next-lean-command ((code str) (from i64)) -> i64
+    (find-trailing-cmd-loop code from (len code) 0 0 0 (lean-cmd-keywords)))
   ;; Push tagged scope segments onto scope stack in order (`'ns` or `'sec`).
   (def- push-scope-segs ((scopes (list (pair sym str))) (kind sym) (segs (list str))) -> (list (pair sym str))
     (if (null segs) scopes
@@ -641,8 +640,8 @@
   (def find-thm-span ((lines (list str)) (target-thm str)) -> (pair i64 i64)
     (let ((sp (find-thm-col-span lines target-thm))) (cons (ThmSpan-lo sp) (ThmSpan-hi sp))))
 
-  ;; Find top-level `:=` at bracket depth 0 (`()`/`[]`/`{}`) so default binders `(x : Int := 0)` do not truncate def headers (Sol L1).
-  (def- find-top-assign ((s str) (i i64) (n i64) (dp i64) (db i64) (dc i64)) -> (values i64 i64 i64 i64)
+  ;; Carry (), [] and {} depth between masked lines so default binders never truncate a declaration header.
+  (def find-top-assign ((s str) (i i64) (n i64) (dp i64) (db i64) (dc i64)) -> (values i64 i64 i64 i64)
     (if (fx>= i n) (values -1 dp db dc)
       (let ((c (byte s i)))
         (cond

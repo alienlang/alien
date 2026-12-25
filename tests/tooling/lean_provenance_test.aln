@@ -137,8 +137,8 @@
   (let* ((has-lean (not (null (sh/find-lean))))
          (self (run-aln root root "bench/verify/check-lean-pins.aln" (list "--self-test")))
          (passed (- (len (s/split-str (at self 1) "  [OK] ")) 1))
-         (f0 (fx+ (check-cmd "check-lean-pins --self-test passes (142/142)" self 0 "142/142 checks passed")
-                  (check "pin self-test assertion count matches summary" (fx= passed 142) (str passed))))
+         (f0 (fx+ (check-cmd "check-lean-pins --self-test passes (177/177)" self 0 "177/177 checks passed")
+                  (check "pin self-test assertion count matches summary" (fx= passed 177) (str passed))))
          (pins (sh/exec-cmd (list "git" "-C" root "ls-files" "--" "*.pins") ""))
          (expected (s/sort-strings (s/split-ws (at pins 1))))
          (all (run-aln root root "bench/verify/check-lean-pins.aln"

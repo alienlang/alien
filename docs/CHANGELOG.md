@@ -20,6 +20,9 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
 - Moved [mobile scalar quantization and packed dot products](../ext/ml_mobile/ampk_scalar_s.aln) to
   freestanding Typed Alien-S, preserving the C API and the two-lane floating-point reduction order.
 
+- Added typed quantization and layout contracts to [ML Mobile verification](verification-and-security.md),
+  with live checks of scratch allocation, packed scales and production KV cache writes.
+
 - Fixed [AlienDB Mobile](db-mobile.md) queries that exceeded the heap budget for small rows with large column limits.
   Rows now charge their stored bytes in memory, after a checkpoint and after a reopen. A page reserves only its own
   rows and one lookahead. Selecting a narrow column from wide in-memory rows now charges every full row the query
