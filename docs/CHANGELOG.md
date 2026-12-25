@@ -6,6 +6,17 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
 
 ## Unreleased
 
+- Accelerated AlienDB `ColSegment` filtered and unfiltered aggregations (`db-col-sum-where-ge` and `db-col-sum-i64` in
+  `lib/db/store.aln`) with `< 128`-row frameless scalar dispatch, single-pass fused per-group non-trapping raw-64-bit
+  validity proofs (`col-sum-ge-pos-2x` pure-leaf 2x sign-bit-checked filtered scan and `col-sum-u64-4x` 4x biased
+  signed-range unfiltered scan, zero whole-column pre-pass), preserving exact `DB-I61-MAX`/`DB-I61-MIN`, raw
+  out-of-range `i64-vec` lane error ordering, O(1) early overflow exit, NULL/non-1 validity, and short-`valid`
+  length-guard semantics (native `db_multi_shard` 1.51-1.58x faster across T1/T4/T8; `db-col-sum-i64` ~1.70-1.90x on
+  all-valid/signed/late-overflow/tail-NULL and ~1.03x on 1-NULL/16 with 1.88 us per 100 1M-row early-overflow calls;
+  wasm32 `embed_lite_wasm` `alndb_wasm_sum_ge` 1.30-1.49x faster in normal `-O2` at `thresh >= 0`, while
+  `--wasm-compact` is 1.07-1.20x faster at the benchmark `thresh=50000` across 10K-200K and roughly neutral overall at
+  ~0.99x geomean across 21 size/threshold combinations including 0.93-0.96x at 10K `thresh=0`, with `--wasm-compact`
+  size `61,702 -> 63,343 B` raw (`+1,641 B`) and `26,817 -> 27,456 B` gzip-9 (`+639 B`)).
 - The [online HTTP benchmark of AlienEmbed](ml-embed.md) against vLLM is now pure Alien and needs no Python client.
   It checks malformed AE01 frames and embeddings strictly, and leaves no server behind, even after `SIGKILL`.
 - The [AlienServe HTTP/SSE benchmark harness](ml-serve.md) now runs in pure Alien (`bench_harness_core.aln` with

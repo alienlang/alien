@@ -761,11 +761,91 @@
            (t (col-sum-checked-loop vals valid (fx+ i 1) n (fx+ acc v) (fx+ cnt 1))))))
       (t (col-sum-checked-loop vals valid (fx+ i 1) n acc cnt))))
 
+  ;; @opt-hot Single-pass fused 4x non-trapping raw-64-bit validity + biased signed-range sum over [i..lim).
+  ;; Proves valid[i..i+3]==1, vals[i..i+3] in [-2^57, 2^57-1], and acc in [-2^59, 2^59-1] before adding,
+  ;; so every partial sum stays in [-2^60, 2^60-5] (valid i61) without ever trapping on out-of-i61 raw lanes.
+  (def- col-sum-u64-4x ((vals i64-vec) (valid i64-vec) (i i64) (lim i64) (acc int)) -> (values int i64)
+    (if (fx>= i lim) (values (u64->i64 acc) i)
+      (let* ((i3 (fx+ i 3))
+             (d3 (u64-xor (i64-vec-ref valid i3) 1))
+             (d2 (u64-xor (i64-vec-ref valid (fx+ i 2)) 1))
+             (d1 (u64-xor (i64-vec-ref valid (fx+ i 1)) 1))
+             (d0 (u64-xor (i64-vec-ref valid i) 1))
+             (v3 (i64-vec-ref vals i3))
+             (v2 (i64-vec-ref vals (fx+ i 2)))
+             (v1 (i64-vec-ref vals (fx+ i 1)))
+             (v0 (i64-vec-ref vals i))
+             (u0 (u64+ v0 144115188075855872))
+             (u1 (u64+ v1 144115188075855872))
+             (u2 (u64+ v2 144115188075855872))
+             (u3 (u64+ v3 144115188075855872))
+             (ua (u64+ acc 576460752303423488))
+             (d-all (u64-or (u64-or d0 d1) (u64-or d2 d3)))
+             (u-all (u64-or (u64-or u0 u1) (u64-or u2 u3))))
+        (if (u64= (u64-or d-all (u64-or (u64-shr u-all 58) (u64-shr ua 60))) 0)
+          (col-sum-u64-4x vals valid (fx+ i 4) lim (u64+ acc (u64+ (u64+ v0 v1) (u64+ v2 v3))))
+          (values (u64->i64 acc) i)))))
+
+  ;; Fast path for unfiltered ColSegment sum on n >= 128 (tail-called so n < 128 stays frameless).
+  (def- col-sum-i64-fast ((vals i64-vec) (valid i64-vec) (n i64)) -> (res/Result (pair i64 i64) dbt/DbErr)
+    (if (fx< (i64-vec-len valid) n)
+      (col-sum-checked-loop vals valid 0 n 0 0)
+      (bind ((s int) (idx i64)) (col-sum-u64-4x vals valid 0 (fx- n 3) 0)
+        (if (fixnump s)
+          (if (fx>= idx n) (res/Ok (cons s idx))
+            (col-sum-checked-loop vals valid idx n s idx))
+          (col-sum-checked-loop vals valid 0 n 0 0)))))
+
   ;; Sum column col-idx over a snapshot-aligned ColSegment (returns (sum . non-null-count)).
   (def db-col-sum-i64 ((seg ColSegment)) -> (res/Result (pair i64 i64) dbt/DbErr)
-    (let ((vals (colsegment-i64s seg))) (col-sum-checked-loop vals (colsegment-valid seg) 0 (i64-vec-len vals) 0 0)))
+    (let* ((vals (colsegment-i64s seg)) (valid (colsegment-valid seg)) (n (i64-vec-len vals)))
+      (if (fx< n 128)
+        (col-sum-checked-loop vals valid 0 n 0 0)
+        (col-sum-i64-fast vals valid n))))
 
-  ;; @opt-hot Filtered checked sum+count for thresh >= 0 (v >= 0 -> no underflow possible, single overflow guard, guarded versioned hot loop).
+  ;; @opt-hot Single-pass pure-leaf fused 2x non-trapping validity + sequential sign-bit-checked filtered sum (thresh >= 0).
+  ;; Returns (values acc cnt idx); acc < 0 signals immediate 61-bit overflow, idx < lim signals non-1 validity at [idx..idx+1].
+  (def- col-sum-ge-pos-2x ((vals i64-vec) (valid i64-vec) (i i64) (lim i64) (thresh i64) (acc i64) (cnt i64))
+      -> (values i64 i64 i64)
+    (if (fx>= i lim) (values acc cnt i)
+      (let* ((i1 (fx+ i 1))
+             (d1 (u64-xor (i64-vec-ref valid i1) 1))
+             (d0 (u64-xor (i64-vec-ref valid i) 1)))
+        (if (not (u64= (u64-or d0 d1) 0))
+          (values acc cnt i)
+          (let ((v0 (i64-vec-ref vals i)))
+            (if (fx>= v0 thresh)
+              (let ((a1 (fx+ acc v0)))
+                (if (fx< a1 0) (values -1 0 i)
+                  (let ((v1 (i64-vec-ref vals i1)))
+                    (if (fx>= v1 thresh)
+                      (let ((a2 (fx+ a1 v1)))
+                        (if (fx< a2 0) (values -1 0 i)
+                          (col-sum-ge-pos-2x vals valid (fx+ i 2) lim thresh a2 (fx+ cnt 2))))
+                      (col-sum-ge-pos-2x vals valid (fx+ i 2) lim thresh a1 (fx+ cnt 1))))))
+              (let ((v1 (i64-vec-ref vals i1)))
+                (if (fx>= v1 thresh)
+                  (let ((a2 (fx+ acc v1)))
+                    (if (fx< a2 0) (values -1 0 i)
+                      (col-sum-ge-pos-2x vals valid (fx+ i 2) lim thresh a2 (fx+ cnt 1))))
+                  (col-sum-ge-pos-2x vals valid (fx+ i 2) lim thresh acc cnt)))))))))
+
+  ;; @opt-hot Scalar tail/fallback for col-sum-ge-pos-2x (kept separate so col-sum-ge-pos keeps IPA i=0,acc=0,cnt=0 facts).
+  (def- col-sum-ge-pos-tail ((vals i64-vec) (valid i64-vec) (i i64) (n i64) (thresh i64) (acc i64) (cnt i64))
+                            -> (res/Result (pair i64 i64) dbt/DbErr)
+    (cond
+      ((fx>= i n) (res/Ok (cons acc cnt)))
+      ((fx= (i64-vec-ref valid i) 1)
+       (let ((v (i64-vec-ref vals i)))
+         (if (fx>= v thresh)
+           (let ((a1 (fx+ acc v)))
+             (if (fx< a1 0)
+               (dbt/db-err-range "i61 addition overflow")
+               (col-sum-ge-pos-tail vals valid (fx+ i 1) n thresh a1 (fx+ cnt 1))))
+           (col-sum-ge-pos-tail vals valid (fx+ i 1) n thresh acc cnt))))
+      (t (col-sum-ge-pos-tail vals valid (fx+ i 1) n thresh acc cnt))))
+
+  ;; @opt-hot Filtered checked sum+count for thresh >= 0 (v >= 0 -> no underflow possible, single sign-bit overflow guard).
   (def- col-sum-ge-pos ((vals i64-vec) (valid i64-vec) (i i64) (n i64) (thresh i64) (acc i64) (cnt i64))
                        -> (res/Result (pair i64 i64) dbt/DbErr)
     (cond
@@ -773,11 +853,22 @@
       ((fx= (i64-vec-ref valid i) 1)
        (let ((v (i64-vec-ref vals i)))
          (if (fx>= v thresh)
-           (if (fx> acc (fx- 1152921504606846975 v))
-             (dbt/db-err-range "i61 addition overflow")
-             (col-sum-ge-pos vals valid (fx+ i 1) n thresh (fx+ acc v) (fx+ cnt 1)))
+           (let ((a1 (fx+ acc v)))
+             (if (fx< a1 0)
+               (dbt/db-err-range "i61 addition overflow")
+               (col-sum-ge-pos vals valid (fx+ i 1) n thresh a1 (fx+ cnt 1))))
            (col-sum-ge-pos vals valid (fx+ i 1) n thresh acc cnt))))
       (t (col-sum-ge-pos vals valid (fx+ i 1) n thresh acc cnt))))
+
+  ;; Fast path for filtered ColSegment sum (thresh >= 0, n >= 128; tail-called so n < 128 stays frameless).
+  (def- col-sum-ge-pos-fast ((vals i64-vec) (valid i64-vec) (n i64) (thresh i64)) -> (res/Result (pair i64 i64) dbt/DbErr)
+    (if (fx< (i64-vec-len valid) n)
+      (col-sum-ge-pos vals valid 0 n thresh 0 0)
+      (bind ((a1 i64) (c1 i64) (idx i64)) (col-sum-ge-pos-2x vals valid 0 (fx- n 1) thresh 0 0)
+        (cond
+          ((fx< a1 0) (dbt/db-err-range "i61 addition overflow"))
+          ((fx>= idx n) (res/Ok (cons a1 c1)))
+          (t (col-sum-ge-pos-tail vals valid idx n thresh a1 c1))))))
 
   ;; @opt-hot Filtered checked sum+count of rows where column value >= threshold over packed i64-vec.
   (def- col-sum-ge-loop ((vals i64-vec) (valid i64-vec) (i i64) (n i64) (thresh i64) (acc i64) (cnt i64)) -> (res/Result (pair i64 i64) dbt/DbErr)
@@ -795,10 +886,16 @@
 
   ;; Compute checked (sum . count) for all non-null entries >= threshold in ColSegment.
   (def db-col-sum-where-ge ((seg ColSegment) (thresh i64)) -> (res/Result (pair i64 i64) dbt/DbErr)
-    (let ((vals (colsegment-i64s seg)) (valid (colsegment-valid seg)))
-      (if (fx>= thresh 0)
-        (col-sum-ge-pos vals valid 0 (i64-vec-len vals) thresh 0 0)
-        (col-sum-ge-loop vals valid 0 (i64-vec-len vals) thresh 0 0))))
+    (let* ((vals (colsegment-i64s seg))
+           (valid (colsegment-valid seg))
+           (n (i64-vec-len vals)))
+      (cond
+        ((fx< n 128)
+         (if (fx>= thresh 0)
+           (col-sum-ge-pos vals valid 0 n thresh 0 0)
+           (col-sum-ge-loop vals valid 0 n thresh 0 0)))
+        ((fx>= thresh 0) (col-sum-ge-pos-fast vals valid n thresh))
+        (t (col-sum-ge-loop vals valid 0 n thresh 0 0)))))
 
   ;; == 5. Transactions: Single-Writer Serializable & First-Committer-Wins SI ==
 
