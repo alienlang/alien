@@ -213,37 +213,42 @@
 
   ;; ---- ALMAP1 serializer ----
 
-  ;; NOGC `__pwf` decimal integer writer into `out` (fast 1..4 digit u8/u16 path for 99.9% of ALMAP1 line/col/row IDs).
-  (def- push-dec! ((out !strbuf) (v i64)) -> !strbuf
+  ;; NOGC `__pwf` space+decimal writer into `out` (exact multiply-shift div10/div100: zero `idiv`, fused leading `' '` in u16/u32).
+  (def- push-sp-dec! ((out !strbuf) (v i64)) -> !strbuf
     (cond
-      ((fx< v 0) (strbuf-push-i64! out v))
-      ((fx< v 10) (strbuf-push-byte! out (fx+ 48 v)))
-      ((fx< v 100) (let ((q (fx/ v 10))) (strbuf-push-u16! out (fxor (fx+ 48 q) (fxshl (fx+ 48 (fx- v (fx* q 10))) 8)))))
+      ((fx< v 0) (strbuf-push-i64! (strbuf-push-byte! out 32) v))
+      ((fx< v 10) (strbuf-push-u16! out (fxor 32 (fxshl (fx+ 48 v) 8))))
+      ((fx< v 100)
+       (let ((q (fxshr (fx* v 205) 11)))
+         (strbuf-push-byte! (strbuf-push-u16! out (fxor 32 (fxshl (fx+ 48 q) 8))) (fx+ 48 (fx- v (fx* q 10))))))
       ((fx< v 1000)
-       (let* ((q (fx/ v 100)) (r (fx- v (fx* q 100))) (q2 (fx/ r 10)))
-         (strbuf-push-byte! (strbuf-push-u16! out (fxor (fx+ 48 q) (fxshl (fx+ 48 q2) 8))) (fx+ 48 (fx- r (fx* q2 10))))))
+       (let* ((q (fxshr (fx* v 5243) 19)) (r (fx- v (fx* q 100))) (q2 (fxshr (fx* r 205) 11)))
+         (strbuf-push-u32! out (fxor (fxor 32 (fxshl (fx+ 48 q) 8))
+                                     (fxor (fxshl (fx+ 48 q2) 16) (fxshl (fx+ 48 (fx- r (fx* q2 10))) 24))))))
       ((fx< v 10000)
-       (let* ((hi (fx/ v 100)) (lo (fx- v (fx* hi 100))) (h1 (fx/ hi 10)) (l1 (fx/ lo 10)))
-         (strbuf-push-u16! (strbuf-push-u16! out (fxor (fx+ 48 h1) (fxshl (fx+ 48 (fx- hi (fx* h1 10))) 8)))
-                           (fxor (fx+ 48 l1) (fxshl (fx+ 48 (fx- lo (fx* l1 10))) 8)))))
-      (t (strbuf-push-i64! out v))))
+       (let* ((hi (fxshr (fx* v 5243) 19)) (lo (fx- v (fx* hi 100)))
+              (h1 (fxshr (fx* hi 205) 11)) (l1 (fxshr (fx* lo 205) 11)))
+         (strbuf-push-u32! (strbuf-push-byte! out 32)
+                           (fxor (fxor (fx+ 48 h1) (fxshl (fx+ 48 (fx- hi (fx* h1 10))) 8))
+                                 (fxor (fxshl (fx+ 48 l1) 16) (fxshl (fx+ 48 (fx- lo (fx* l1 10))) 24))))))
+      (t (strbuf-push-i64! (strbuf-push-byte! out 32) v))))
 
   ;; Appends all loop header records from lrecs[i..n) into out (`out` arg 0 -> `__pwf`, `vec-ref` instead of `at`).
   (def- ser-loops ((out !strbuf) (lrecs (vec any)) (i i64) (n i64)) -> !strbuf
     (if (fx>= i n) out
       (let* (((lr (vec any)) (vec-ref lrecs i))
              ((o1 !strbuf) (push-qstr-m! (strbuf-push-byte! (push-qstr-m! (strbuf-push-byte! (push-qstr-m! (strbuf-push-str! out "loop ") (vec-ref lr 0)) 32) (vec-ref lr 1)) 32) (vec-ref lr 2)))
-             ((o2 !strbuf) (push-dec! (strbuf-push-byte! (push-dec! (strbuf-push-byte! (push-dec! (strbuf-push-byte! o1 32) (vec-ref lr 3)) 32) (vec-ref lr 4)) 32) (vec-ref lr 5)))
-             ((o3 !strbuf) (push-dec! (strbuf-push-byte! (push-dec! (strbuf-push-byte! o2 32) (vec-ref lr 6)) 32) (vec-ref lr 7))))
+             ((o2 !strbuf) (push-sp-dec! (push-sp-dec! (push-sp-dec! o1 (vec-ref lr 3)) (vec-ref lr 4)) (vec-ref lr 5)))
+             ((o3 !strbuf) (push-sp-dec! (push-sp-dec! o2 (vec-ref lr 6)) (vec-ref lr 7))))
         (ser-loops (strbuf-push-byte! o3 10) lrecs (fx+ i 1) n))))
 
-  ;; Appends all M mapping rows from rows[i..n) into out (`out` arg 0 -> `__pwf`, inline `push-dec!` + `vec-ref`).
+  ;; Appends all M mapping rows from rows[i..n) into out (`out` arg 0 -> `__pwf`, fused `push-sp-dec!` + `vec-ref`).
   (def- ser-rows ((out !strbuf) (rows (vec any)) (i i64) (n i64)) -> !strbuf
     (if (fx>= i n) out
       (let* (((r (vec any)) (vec-ref rows i))
-             ((o1 !strbuf) (push-dec! (strbuf-push-byte! (push-dec! (strbuf-push-byte! (push-dec! (strbuf-push-u16! out 8269) (vec-ref r 0)) 32) (vec-ref r 1)) 32) (vec-ref r 2)))
-             ((o2 !strbuf) (push-dec! (strbuf-push-byte! (push-dec! (strbuf-push-byte! (push-dec! (strbuf-push-byte! o1 32) (vec-ref r 3)) 32) (vec-ref r 4)) 32) (vec-ref r 5)))
-             ((o3 !strbuf) (push-dec! (strbuf-push-byte! (push-dec! (strbuf-push-byte! (push-dec! (strbuf-push-byte! o2 32) (vec-ref r 6)) 32) (vec-ref r 7)) 32) (vec-ref r 8)))
+             ((o1 !strbuf) (push-sp-dec! (push-sp-dec! (push-sp-dec! (strbuf-push-byte! out 77) (vec-ref r 0)) (vec-ref r 1)) (vec-ref r 2)))
+             ((o2 !strbuf) (push-sp-dec! (push-sp-dec! (push-sp-dec! o1 (vec-ref r 3)) (vec-ref r 4)) (vec-ref r 5)))
+             ((o3 !strbuf) (push-sp-dec! (push-sp-dec! (push-sp-dec! o2 (vec-ref r 6)) (vec-ref r 7)) (vec-ref r 8)))
              ((o4 !strbuf) (push-qstr-m! (strbuf-push-byte! (strbuf-push-str! (strbuf-push-byte! o3 32) (vec-ref r 9)) 32) (vec-ref r 10))))
         (ser-rows (strbuf-push-byte! o4 10) rows (fx+ i 1) n))))
 

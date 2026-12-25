@@ -66,16 +66,17 @@
       (if (and (fx> n 0) (let ((b0 (byte s 0))) (or (fx= b0 34) (fx= b0 124)))) (em/atom-nf-bit s) 0)))
 
   ;; Tail-recursively computes packed (max-depth[0..19] | or-dirty[20] | or-has-cmt[21] | flat-len[22..29] | fl-valid[30] | no-flat[31]).
-  (def- max-pnode-meta ((items (list any)) (md i64) (fl i64) (w i64) (first bool)) -> i64
+  (def- max-pnode-meta ((items (list any)) (md i64) (fl i64) (w i64)) -> i64
     (if (null items)
       (if (fx= w 256) (fxor md fl) (fxor 1073741824 (fxor md (fxor fl (fxshl (p-clamp-fl w) 22)))))
       (let* ((m (pnode-meta (car items)))
-             (cw (p-meta-fl m))
-             (nw (cond
-                   ((or (fx= w 256) (fx= cw 256)) 256)
-                   ((or (fx>= w 255) (fx>= cw 255)) 255)
-                   (t (fx+ w (fx+ cw (if first 0 1)))))))
-        (max-pnode-meta (cdr items) (max-i64 md (fxand m 1048575)) (fxor fl (fxand m 2150629376)) nw nil))))
+             (nw (if (fx= w 256) 256
+                   (let ((cw (cond
+                               ((fx= (fxand m 1075838976) 1073741824) (fxand (fxshr m 22) 255))
+                               ((not (fx= (fxand m 2097152) 0)) 255)
+                               (t 256))))
+                     (cond ((fx= cw 256) 256) ((or (fx>= w 255) (fx>= cw 255)) 255) (t (fx+ w (fx+ cw 1))))))))
+        (max-pnode-meta (cdr items) (max-i64 md (fxand m 1048575)) (fxor fl (fxand m 2150629376)) nw))))
 
   ;; Builds an 11-slot atom PNode from pre-encoded .aln text (inline bump-alloc, O(1) cached flat-len + no-flat bit 31).
   (def p-atom ((s str) (l0 i64) (c0 i64) (l1 i64) (c1 i64) (mk str) (ms str) (lead any) (trail any)) -> any
@@ -97,7 +98,7 @@
   ;; Computes packed list/form metadata word (depth | dirty | has-cmt | flat-len | fl-valid | no-flat) in O(direct children).
   (def- p-list-meta ((items any) (lead any) (trail any)) -> i64
     (let* ((hc (or (not (null lead)) (not (null trail))))
-           (cm (max-pnode-meta items 0 0 (if hc 255 2) t))
+           (cm (max-pnode-meta items 0 0 (if hc 255 (if (null items) 2 1))))
            (nf (if (and (not hc) (fx= (fxand cm 3223322624) 1073741824) (fx<= (fxand (fxshr cm 22) 255) 80))
                  (em/list-nf-bit items) 0)))
       (fxor (fx+ 1 (fxand cm 1048575)) (fxor (fxor (if hc 2097152 0) nf) (fxand cm 4293918720)))))
@@ -118,7 +119,7 @@
   ;; Builds an 11-slot datum vector PNode (inline bump-alloc).
   (def p-vec ((items any) (l0 i64) (c0 i64) (l1 i64) (c1 i64) (mk str) (ms str) (lead any) (trail any)) -> any
     (let* ((hc (or (not (null lead)) (not (null trail))))
-           (cm (max-pnode-meta items 0 0 (if hc 255 3) t))
+           (cm (max-pnode-meta items 0 0 (if hc 255 (if (null items) 3 2))))
            (sc (if hc 2097152 0))
            (meta (fxor (fx+ 1 (fxand cm 1048575)) (fxor sc (fxand cm 4293918720)))))
       (vec 'vec items l0 c0 l1 c1 mk ms lead trail meta)))
@@ -154,7 +155,7 @@
 
   ;; Builds a 12-slot placeholder tail-call PNode for an enclosing loop binder (inline bump-alloc, dirty bit 20).
   (def p-lcall ((loop-folded str) (args any) (l0 i64) (c0 i64) (l1 i64) (c1 i64) (lead any) (trail any)) -> any
-    (let* ((am (max-pnode-meta args 0 0 255 t))
+    (let* ((am (max-pnode-meta args 0 0 255))
            (sc (if (or (not (null lead)) (not (null trail))) 2097152 0))
            (meta (fxor (fx+ 1 (fxand am 1048575)) (fxor 1048576 (fxor sc (fxand am 2097152))))))
       (vec 'lcall loop-folded args l0 c0 l1 c1 lead trail nil meta nil)))

@@ -483,19 +483,15 @@
   (def- parse-events-scan ((data !strbuf) (s str) (pos i64) (n i64) (next-lf i64) (next-cr i64)
                            (lflg i64) (d0 i64) (d1 i64) (ev-type str) (last-id str) (acc (list EventMap)))
     -> (list EventMap)
-    (if (fx>= pos n)
-      (reverse acc)
+    (if (fx>= pos n) (reverse acc)
       (let ((lf (if (and (fx>= next-lf 0) (fx< next-lf pos)) (if (fx= (byte s pos) 10) pos (bytes-find-byte s pos 10)) next-lf))
             (cr (if (and (fx>= next-cr 0) (fx< next-cr pos)) (bytes-find-byte s pos 13) next-cr)))
-        (if (and (fx< lf 0) (fx< cr 0))
-          (reverse acc)
-          (let* ((use-cr (and (fx>= cr 0) (or (fx< lf 0) (fx< cr lf))))
-                 (eol (if use-cr cr lf))
+        (if (and (fx< lf 0) (fx< cr 0)) (reverse acc)
+          (let* ((use-cr (and (fx>= cr 0) (or (fx< lf 0) (fx< cr lf)))) (eol (if use-cr cr lf))
                  (next-pos (if use-cr (if (fx= lf (fx+ cr 1)) (fx+ cr 2) (fx+ cr 1)) (fx+ lf 1)))
                  (lines (fxand lflg 3)) (nul-bit (fxand lflg 4)))
             (if (fx= eol pos)
-              (if (fx= lines 0)
-                (parse-events-scan data s next-pos n lf cr nul-bit 0 0 "" last-id acc)
+              (if (fx= lines 0) (parse-events-scan data s next-pos n lf cr nul-bit 0 0 "" last-id acc)
                 (let* ((ev-name (if (fx= (len ev-type) 0) "message" ev-type))
                        (data-str (cond ((fx= lines 1) (sub s d0 d1))
                                        ((fx> (strbuf-len data) (max-str-bytes)) (str-limit-error))
@@ -507,13 +503,17 @@
                 (cond
                   ((and (fx= b 100) (field-end-p s (fx+ pos 4) eol) (fx= (bytes-u32-at s pos) 1635017060))
                    (let ((start (field-start s (fx+ pos 4) eol)))
-                     (if (fx= lines 0)
-                       (parse-events-scan data s next-pos n lf cr (fxor nul-bit 1) start eol ev-type last-id acc)
-                       (let (((db !strbuf) (if (fx= lines 1)
-                                             (strbuf-push-byte! (strbuf-push-slice! data s d0 d1) 10)
-                                             (strbuf-push-byte! data 10))))
-                         (parse-events-scan (if (fx< start eol) (strbuf-push-slice! db s start eol) db)
-                                            s next-pos n lf cr (fxor nul-bit 2) 0 0 ev-type last-id acc)))))
+                     (cond
+                       ((and (fx= lines 0) (not use-cr) (fx< next-pos n) (fx= (byte s next-pos) 10))
+                        (parse-events-scan data s (fx+ next-pos 1) n next-pos cr nul-bit 0 0 "" last-id
+                                           (cons (map "event" (if (fx= (len ev-type) 0) "message" ev-type)
+                                                      "data" (sub s start eol) "id" last-id) acc)))
+                       ((fx= lines 0) (parse-events-scan data s next-pos n lf cr (fxor nul-bit 1) start eol ev-type last-id acc))
+                       (t (let (((db !strbuf) (if (fx= lines 1)
+                                                (strbuf-push-byte! (strbuf-push-slice! data s d0 d1) 10)
+                                                (strbuf-push-byte! data 10))))
+                            (parse-events-scan (if (fx< start eol) (strbuf-push-slice! db s start eol) db)
+                                               s next-pos n lf cr (fxor nul-bit 2) 0 0 ev-type last-id acc))))))
                   (t
                    (let ((et1 (if (and (fx= b 101) (field-end-p s (fx+ pos 5) eol) (fx= (bytes-u32-at s pos) 1852143205) (fx= (byte s (fx+ pos 4)) 116))
                                 (field-value s (fx+ pos 5) eol) ev-type))
@@ -578,11 +578,8 @@
 
   ;; Materializes register-threaded SSE fields back into the line-state map at chunk exit.
   (def- (pack-sse-state v) ((data-parts (list str)) (ev-type str) (last-id str) (retry (? i64))) -> (SseMap v)
-    (map "data-parts" (sse-node data-parts)
-         "event-type" (sse-node ev-type)
-         "last-id" (sse-node last-id)
-         "retry" (sse-node retry)
-         "seen-line" (sse-node t)))
+    (map "data-parts" (sse-node data-parts) "event-type" (sse-node ev-type)
+         "last-id" (sse-node last-id) "retry" (sse-node retry) "seen-line" (sse-node t)))
 
   ;; Folds this chunk's data lines onto the parts carried in from earlier chunks as one more part.
   (def- chunk-data-parts ((prev (list str)) (lines i64) (first str) (data !strbuf)) -> (list str)
@@ -590,10 +587,8 @@
       ((fx= lines 0) prev)
       ((fx= lines 1) (cons first prev))
       (t (let ((all (strbuf-to-str data)))
-           (if (fx<= (len all) (max-str-bytes))
-             (cons all prev)
-             (let ((cut (bytes-find-byte all 0 10)))
-               (cons (sub all (fx+ cut 1) (len all)) (cons (sub all 0 cut) prev))))))))
+           (if (fx<= (len all) (max-str-bytes)) (cons all prev)
+             (let ((cut (bytes-find-byte all 0 10))) (cons (sub all (fx+ cut 1) (len all)) (cons (sub all 0 cut) prev))))))))
 
   ;; Joins the pending event's data from earlier chunks' parts and this chunk's lines, separated by LF.
   (def- chunk-event-data ((prev (list str)) (lines i64) (first str) (data !strbuf)) -> str
@@ -602,10 +597,8 @@
 
   ;; Start of a known field's value after dropping at most one ASCII space after its colon (eol when it has none).
   (def- field-start ((s str) (field-end i64) (eol i64)) -> i64
-    (if (fx>= field-end eol)
-      eol
-      (let ((start (fx+ field-end 1)))
-        (if (and (fx< start eol) (fx= (byte s start) 32)) (fx+ start 1) start))))
+    (if (fx>= field-end eol) eol
+      (let ((start (fx+ field-end 1))) (if (and (fx< start eol) (fx= (byte s start) 32)) (fx+ start 1) start))))
 
   ;; Scans one decoded chunk slice with monotonic CR/LF cursors and register-threaded SSE state.
   (def- (scan-chunk-loop v) ((s str) (pos i64) (n i64) (next-lf i64) (next-cr i64)
@@ -634,15 +627,22 @@
                (if trail-cr
                  (values (pack-sse-state nil "" last-id retry) nil t ev-rev)
                  (scan-chunk-loop s next-pos n lf cr nil 0 "" data "" last-id retry nil ev-rev)))
+              ((and (fx>= lpos leol) (null prev) (fx= lines 1))
+               (let ((ev-rev1 (cons (map "event" (if (fx= (len ev-type) 0) "message" ev-type) "data" first "id" last-id) ev-rev)))
+                 (if trail-cr (values (pack-sse-state nil "" last-id retry) nil t ev-rev1)
+                   (scan-chunk-loop s next-pos n lf cr nil 0 "" data "" last-id retry nil ev-rev1))))
               ((fx>= lpos leol)
-               (let* ((ev-name (if (fx= (len ev-type) 0) "message" ev-type))
-                      (ev-rev1 (cons (map "event" ev-name "data" (chunk-event-data prev lines first data) "id" last-id) ev-rev)))
-                 (if trail-cr
-                   (values (pack-sse-state nil "" last-id retry) nil t ev-rev1)
+               (let ((ev-rev1 (cons (map "event" (if (fx= (len ev-type) 0) "message" ev-type)
+                                         "data" (chunk-event-data prev lines first data) "id" last-id) ev-rev)))
+                 (if trail-cr (values (pack-sse-state nil "" last-id retry) nil t ev-rev1)
                    (scan-chunk-loop s next-pos n lf cr nil 0 "" (strbuf-new 0) "" last-id retry nil ev-rev1))))
               ((and (fx= (byte ls lpos) 100) (field-end-p ls (fx+ lpos 4) leol) (fx= (bytes-u32-at ls lpos) 1635017060))
                (let ((start (field-start ls (fx+ lpos 4) leol)))
                  (cond
+                   ((and (null line-parts) (null prev) (fx= lines 0) (not use-cr) (fx< next-pos n) (fx= (byte s next-pos) 10))
+                    (scan-chunk-loop s (fx+ next-pos 1) n next-pos cr nil 0 "" data "" last-id retry nil
+                                     (cons (map "event" (if (fx= (len ev-type) 0) "message" ev-type)
+                                                "data" (sub s start eol) "id" last-id) ev-rev)))
                    ((and (fx= lines 0) trail-cr)
                     (values (pack-sse-state (cons (sub ls start leol) prev) ev-type last-id retry) nil t ev-rev))
                    ((fx= lines 0)
@@ -1041,9 +1041,9 @@
              (m (oa-swar-bad-u64 w)))
         (if (u64= m 0)
           (oa-scan-str s (fx+ p 8) end nesc)
-          (let* ((k (fxshr (i64-ctz m) 3))
-                 (j (fx+ p k))
-                 (b (u64-and (u64-shr w (fxshl k 3)) 255)))
+          (let* ((sh (fxand (i64-ctz m) -8))
+                 (j (fx+ p (fxshr sh 3)))
+                 (b (u64-and (u64-shr w sh) 255)))
             (cond
               ((u64= b 34) (values (fx+ j 1) nesc))
               ((u64< b 32) (values -1 0))
@@ -1624,14 +1624,11 @@
               (cond
                 ((u64= ch0 34)
                  (let* ((nx (fx+ (fx+ cs k0) 1)) ((o1 !u8-vec) (u8-vec-set-u64 out olen w0)))
-                   (if (oa-eq-ctail s nx ctail)
-                     (oa-fast-run! o1 s ctail (fx+ nx tstep) (fx+ olen k0) lims)
+                   (if (oa-eq-ctail s nx ctail) (oa-fast-run! o1 s ctail (fx+ nx tstep) (fx+ olen k0) lims)
                      (oa-run-exit! o1 (fx+ olim 16) pos olen 54043195528445952))))
                 ((let ((d (u64- (u64-and w0 16777215) 2256476))) (u64= (u64* d (u64- d 1536)) 0))
-                 (let* ((nx (fx+ cs 3))
-                        ((o1 !u8-vec) (u8-vec-set out olen (if (u64= (u64-and w0 16777215) 2256476) 10 9))))
-                   (if (oa-eq-ctail s nx ctail)
-                     (oa-fast-run! o1 s ctail (fx+ nx tstep) (fx+ olen 1) lims)
+                 (let* ((nx (fx+ cs 3)) ((o1 !u8-vec) (u8-vec-set out olen (if (u64= (u64-and w0 16777215) 2256476) 10 9))))
+                   (if (oa-eq-ctail s nx ctail) (oa-fast-run! o1 s ctail (fx+ nx tstep) (fx+ olen 1) lims)
                      (oa-run-exit! o1 (fx+ olim 16) pos olen 54043195528445952))))
                 ((u64>= ch0 128)
                  (let ((ul (oa-utf8-w0-len w0 k0)))
@@ -1641,8 +1638,7 @@
                          (let ((k2 (fx+ k1 (fxshr (i64-ctz m1) 3))))
                            (if (u64= (u64-and (u64-shr w0 (fxshl k2 3)) 255) 34)
                              (let* ((nx (fx+ (fx+ cs k2) 1)) ((o1 !u8-vec) (u8-vec-set-u64 out olen w0)))
-                               (if (oa-eq-ctail s nx ctail)
-                                 (oa-fast-run! o1 s ctail (fx+ nx tstep) (fx+ olen k2) lims)
+                               (if (oa-eq-ctail s nx ctail) (oa-fast-run! o1 s ctail (fx+ nx tstep) (fx+ olen k2) lims)
                                  (oa-run-exit! o1 (fx+ olim 16) pos olen 54043195528445952)))
                              (oa-run-exit! out (fx+ olim 16) pos olen 18014398509481984)))
                          (oa-run-exit! out (fx+ olim 16) pos olen 18014398509481984)))
@@ -1689,8 +1685,7 @@
                    (oa-scan-unesc-u8! (u8-vec-set o1 (fx+ olen k) 34) (fx+ (fx+ olen k) 1) cap s (fx+ (fx+ p k) 2) end)
                    (case c
                      ((92 47 98 102 110 114 116)
-                      (oa-scan-unesc-u8! (u8-vec-set o1 (fx+ olen k) (oa-esc-byte c))
-                                         (fx+ (fx+ olen k) 1) cap s (fx+ (fx+ p k) 2) end))
+                      (oa-scan-unesc-u8! (u8-vec-set o1 (fx+ olen k) (oa-esc-byte c)) (fx+ (fx+ olen k) 1) cap s (fx+ (fx+ p k) 2) end))
                      (else (u8-vec-set-u56 o1 cap 0))))))
               (t (u8-vec-set-u56 o1 cap 0))))))))
 

@@ -84,11 +84,19 @@
                  (ep (vec-ref en0 1)))
              (if (or (and (stringp ep)
                           (let ((raw (snoderec-raw s0)) (st (snoderec-tag s0)))
-                            (or (and (or (eq st 'sym) (eq st 'int) (eq st 'f64) (eq st 'str))
+                            (or (and (or (eq st 'sym) (eq st 'int) (eq st 'str) (eq st 'f64))
                                      (let ((rn (string-length raw)))
                                        (and (fx> rn 0) (fx= rn (string-length ep))
                                             (not (and (fx= rn 1) (fx= (byte raw 0) 46)))
-                                            (or (eq raw ep) (string-eq-at raw 0 ep)))))
+                                            (or (eq raw ep)
+                                                (cond
+                                                  ((fx= rn 1) (fx= (byte raw 0) (byte ep 0)))
+                                                  ((fx= rn 2) (fx= (bytes-u16-at raw 0) (bytes-u16-at ep 0)))
+                                                  ((fx= rn 4) (fx= (bytes-u32-at raw 0) (bytes-u32-at ep 0)))
+                                                  ((fx= rn 3) (and (fx= (bytes-u16-at raw 0) (bytes-u16-at ep 0)) (fx= (byte raw 2) (byte ep 2))))
+                                                  ((fx<= rn 8) (and (fx= (bytes-u32-at raw 0) (bytes-u32-at ep 0))
+                                                                    (fx= (bytes-u32-at raw (fx- rn 4)) (bytes-u32-at ep (fx- rn 4)))))
+                                                  (t (string-eq-at raw 0 ep)))))))
                                 (snode-atom-eq-p s0 ep))))
                      (sub-oracle s0 en0 d))
                (snode-emit-list-fast (cdr sns) (cdr ens) d sub-oracle)
@@ -434,19 +442,23 @@
        (advance-pos s (fx+ i 1) end (fx+ line 1) 1))
       (t (advance-pos s (fx+ i 1) end line (fx+ col 1)))))
 
-  ;; Scans a bare atom and tracks whether any uppercase byte (A-Z) occurred: returns end | (has-up ? (1<<40) : 0).
+  ;; Scans a bare atom (4B SWAR fast-skip over lowercase `[97..127]` runs) tracking A-Z: returns `end | (has-up ? (1<<40) : 0)`.
   (def- scan-atom-pk ((s str) (idx i64) (n i64) (up i64)) -> i64
-    (if (fx>= idx n)
-      (fxor idx up)
-      (let ((cc (byte s idx)))
-        (cond
-          ((fx> cc 96) (scan-atom-pk s (fx+ idx 1) n up))
-          ((fx>= cc 60)
-           (if (fx= cc 96)
-             (fxor idx up)
-             (scan-atom-pk s (fx+ idx 1) n (if (and (fx>= cc 65) (fx<= cc 90)) 1099511627776 up))))
-          ((fx= (fxand (fxshr 576482214255011328 cc) 1) 0) (scan-atom-pk s (fx+ idx 1) n up))
-          (t (fxor idx up))))))
+    (cond
+      ((fx>= idx n) (fxor idx up))
+      ((and (fx<= (fx+ idx 4) n)
+            (let* ((w (bytes-u32-at s idx)) (lo (fx- (fxor w 2155905152) 1633771873)))
+              (fx= (fxand (fxor w (fx- 2155905152 (fxand lo 2155905152))) 2155905152) 0)))
+       (scan-atom-pk s (fx+ idx 4) n up))
+      (t
+       (let ((cc (byte s idx)))
+         (cond
+           ((fx> cc 96) (scan-atom-pk s (fx+ idx 1) n up))
+           ((fx>= cc 60)
+            (if (fx= cc 96) (fxor idx up)
+              (scan-atom-pk s (fx+ idx 1) n (if (and (fx>= cc 65) (fx<= cc 90)) 1099511627776 up))))
+           ((fx= (fxand (fxshr 576482214255011328 cc) 1) 0) (scan-atom-pk s (fx+ idx 1) n up))
+           (t (fxor idx up)))))))
 
   ;; Scans a string or |symbol| body up to its closing delimiter or backslash.
   (def- scan-delim-run ((s str) (idx i64) (n i64) (term i64)) -> i64
@@ -539,12 +551,8 @@
 
   ;; Scans horizontal spaces/tabs after a completed datum, returning end index (jcol = col + (j - idx)).
   (def- scan-horiz-ws ((s str) (idx i64) (n i64)) -> i64
-    (if (fx>= idx n)
-      idx
-      (let ((cc (byte s idx)))
-        (if (or (fx= cc 32) (fx= cc 9))
-          (scan-horiz-ws s (fx+ idx 1) n)
-          idx))))
+    (if (fx>= idx n) idx
+      (let ((cc (byte s idx))) (if (or (fx= cc 32) (fx= cc 9)) (scan-horiz-ws s (fx+ idx 1) n) idx))))
 
   ;; Reads an optional same-line trailing ';' comment without consuming the terminating LF.
   (def- read-trail-comment ((s str) (idx i64) (n i64) (line i64) (col i64)) -> (values i64 i64 i64 list)

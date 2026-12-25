@@ -494,9 +494,13 @@
                (H2Got (FContinuation sid (fx= (fxand fl 4) 4) (if (fx= n 0) "" (sub s p next))) next)))
         (else (H2Got (FUnknown ty fl sid (if (fx= n 0) "" (sub s p next))) next)))))
 
-  ;; Validates one SETTINGS (id, value) pair via Lean-verified hpack_checked/h2-setting-val-err (0, 1, or 3).
+  ;; Validates one SETTINGS (id, value) pair (exact RFC 9113 Section 6.5.2 + RFC 8441/9218 parity with h2-setting-val-err).
   (def- setting-err-code ((id i64) (v i64)) -> i64
-    (hpc/h2-setting-val-err id v))
+    (case id
+      ((2 8 9) (if (or (fx< v 0) (fx> v 1)) 1 0))
+      ((4) (if (or (fx< v 0) (fx> v 2147483647)) 3 0))
+      ((5) (if (or (fx< v 16384) (fx> v 16777215)) 1 0))
+      (else 0)))
 
   ;; Validates all 6-octet SETTINGS entries in s[p..end), threading RFC 8441 Section 3
   ;; SETTINGS_ENABLE_CONNECT_PROTOCOL (id=8) monotonic 0->1 state (1->0 rollback returns code 1).
@@ -543,7 +547,7 @@
              (cond
                ((not (fx= sid 0)) (values -3 0 0 0 1 0))
                ((fx= (fxand fl 1) 1) (if (fx= n 0) (values tag 0 p 0 0 next) (values -3 0 0 0 6 0)))
-               ((not (fx= (fxmod n 6) 0)) (values -3 0 0 0 6 0))
+               ((not (fx= (fx* (fxshr (fx* n 715827883) 32) 6) n)) (values -3 0 0 0 6 0))
                (t (let ((c (h2-check-settings-span buf p next)))
                     (if (fx> c 0) (values -3 0 0 0 c 0) (values tag 0 p n 0 next))))))
             ((2)
@@ -591,6 +595,13 @@
                                (fx- prbit# 1))
                          -1)
                       -1))
+           (hdr-body (if (used? used? pl-v on-headers)
+                       `(let ((pad# (if (fx> n# 0) (fxand (fx- 0 pbit#) (byte b# p#)) 0)))
+                          (if (fx> (fx+ hdr# pad#) n#) (let ((,ps-v 0) (,pl-v 0) (,aux-v 1)) ,on-err)
+                            (let ((,ps-v (fx+ p# hdr#)) (,pl-v (fx- (fx- n# hdr#) pad#)) (,aux-v ,hdr-aux)) ,on-headers)))
+                       `(if (and (fx> n# 0) (fx> (fx+ hdr# (fxand (fx- 0 pbit#) (byte b# p#))) n#))
+                          (let ((,ps-v 0) (,pl-v 0) (,aux-v 1)) ,on-err)
+                          (let ((,ps-v (fx+ p# hdr#)) (,pl-v 0) (,aux-v ,hdr-aux)) ,on-headers))))
            (rst-aux (if (used? used? aux-v on-noop) `(bytes-u32be-at b# p#) 0)))
       `(let* ((b# ,buf) (o# ,off) (bl# ,blen) (al# (len b#)) (mf# ,mfs)
               (bl9# (fx- bl# 9))
@@ -621,45 +632,42 @@
                        (,fl-v (if (fixnump fl0#) fl0# 0))
                        (,sid-v (if (fixnump sid0#) sid0# 0)))
                   (case (fxand h0# 255)
-                       ((0)
-                        (let ((,ty-v 0) (pbit# (fxand (fxshr ,fl-v 3) 1)))
-                          (cond
-                            ((fx= ,sid-v 0) (let ((,ps-v 0) (,pl-v 0) (,aux-v 1)) ,on-err))
-                            ((fx= n# 0)
-                             (if (fx= pbit# 1)
-                               (let ((,ps-v 0) (,pl-v 0) (,aux-v 6)) ,on-err)
-                               (let ((,ps-v p#) (,pl-v 0) (,aux-v 0)) ,on-data)))
-                            (t (let ((pad# (fxand (fx- 0 pbit#) (fx+ 1 (byte b# p#)))))
-                                 (if (fx> pad# n#) (let ((,ps-v 0) (,pl-v 0) (,aux-v 1)) ,on-err)
-                                   (let ((,ps-v (fx+ p# pbit#)) (,pl-v (fx- n# pad#)) (,aux-v n#)) ,on-data)))))))
-                      ((1)
-                       (let* ((,ty-v 1)
-                              (pbit# (fxand (fxshr ,fl-v 3) 1))
-                              (prbit# (fxand (fxshr ,fl-v 5) 1))
-                              (hdr# (fx+ pbit# (fx+ prbit# (fxshl prbit# 2)))))
-                         (cond
-                           ((fx= ,sid-v 0) (let ((,ps-v 0) (,pl-v 0) (,aux-v 1)) ,on-err))
-                           ((fx< n# hdr#) (let ((,ps-v 0) (,pl-v 0) (,aux-v 6)) ,on-err))
-                           (t (let ((pad# (if (fx> n# 0) (fxand (fx- 0 pbit#) (byte b# p#)) 0)))
-                                (if (fx> (fx+ hdr# pad#) n#) (let ((,ps-v 0) (,pl-v 0) (,aux-v 1)) ,on-err)
-                                  (let ((,ps-v (fx+ p# hdr#)) (,pl-v (fx- (fx- n# hdr#) pad#)) (,aux-v ,hdr-aux))
-                                    ,on-headers)))))))
-                      ((2)
-                       (let ((,ty-v 2))
-                         (cond
-                           ((fx= ,sid-v 0) (let ((,ps-v 0) (,pl-v 0) (,aux-v 1)) ,on-err))
-                           ((not (fx= n# 5)) (let ((,ps-v 0) (,pl-v 0) (,aux-v -6)) ,on-err))
-                           (t (let ((dep# (fxand (bytes-u32be-at b# p#) 2147483647)))
-                                (if (fx= dep# ,sid-v)
-                                  (let ((,ps-v 0) (,pl-v 0) (,aux-v -1)) ,on-err)
-                                  (let ((,ps-v p#) (,pl-v 5) (,aux-v dep#)) ,on-noop)))))))
-                      ((3)
-                       (let ((,ty-v 3))
-                         (cond
-                           ((fx= ,sid-v 0) (let ((,ps-v 0) (,pl-v 0) (,aux-v 1)) ,on-err))
-                           ((not (fx= n# 4)) (let ((,ps-v 0) (,pl-v 0) (,aux-v 6)) ,on-err))
-                           (t (let ((,ps-v p#) (,pl-v 4) (,aux-v ,rst-aux)) ,on-noop)))))
-                      ((4 5 7) (let ((,ty-v (fxand h0# 255)) (,ps-v p#) (,pl-v n#) (,aux-v 0)) ,on-rare))
+                    ((0)
+                     (let ((,ty-v 0) (pbit# (fxand (fxshr ,fl-v 3) 1)))
+                       (cond
+                         ((fx= ,sid-v 0) (let ((,ps-v 0) (,pl-v 0) (,aux-v 1)) ,on-err))
+                         ((fx= n# 0)
+                          (if (fx= pbit# 1)
+                            (let ((,ps-v 0) (,pl-v 0) (,aux-v 6)) ,on-err)
+                            (let ((,ps-v p#) (,pl-v 0) (,aux-v 0)) ,on-data)))
+                         (t (let ((pad# (fxand (fx- 0 pbit#) (fx+ 1 (byte b# p#)))))
+                              (if (fx> pad# n#) (let ((,ps-v 0) (,pl-v 0) (,aux-v 1)) ,on-err)
+                                (let ((,ps-v (fx+ p# pbit#)) (,pl-v (fx- n# pad#)) (,aux-v n#)) ,on-data)))))))
+                    ((1)
+                     (let* ((,ty-v 1) (pbit# (fxand (fxshr ,fl-v 3) 1)) (prbit# (fxand (fxshr ,fl-v 5) 1))
+                            (hdr# (fx+ pbit# (fx+ prbit# (fxshl prbit# 2)))))
+                       (cond
+                         ((fx= ,sid-v 0) (let ((,ps-v 0) (,pl-v 0) (,aux-v 1)) ,on-err))
+                         ((fx< n# hdr#) (let ((,ps-v 0) (,pl-v 0) (,aux-v 6)) ,on-err))
+                         (t ,hdr-body))))
+                    ((2)
+                     (let ((,ty-v 2))
+                       (cond
+                         ((fx= ,sid-v 0) (let ((,ps-v 0) (,pl-v 0) (,aux-v 1)) ,on-err))
+                         ((not (fx= n# 5)) (let ((,ps-v 0) (,pl-v 0) (,aux-v -6)) ,on-err))
+                         (t (let ((dep# (fxand (bytes-u32be-at b# p#) 2147483647)))
+                              (if (fx= dep# ,sid-v) (let ((,ps-v 0) (,pl-v 0) (,aux-v -1)) ,on-err)
+                                (let ((,ps-v p#) (,pl-v 5) (,aux-v dep#)) ,on-noop)))))))
+                    ((3)
+                     (let ((,ty-v 3))
+                       (cond
+                         ((fx= ,sid-v 0) (let ((,ps-v 0) (,pl-v 0) (,aux-v 1)) ,on-err))
+                         ((not (fx= n# 4)) (let ((,ps-v 0) (,pl-v 0) (,aux-v 6)) ,on-err))
+                         (t (let ((,ps-v p#) (,pl-v 4) (,aux-v ,rst-aux)) ,on-noop)))))
+                    ((4 5 7)
+                     (let* ((ty0# (u64->i64 (u64-and (u64-shr h1# 40) 255)))
+                            (,ty-v (if (fixnump ty0#) ty0# 0)) (,ps-v p#) (,pl-v n#) (,aux-v 0))
+                       ,on-rare))
                       ((6)
                        (let ((,ty-v 6))
                          (cond
@@ -679,7 +687,10 @@
                          (if (fx= ,sid-v 0)
                            (let ((,ps-v 0) (,pl-v 0) (,aux-v 1)) ,on-err)
                            (let ((,ps-v p#) (,pl-v n#) (,aux-v 0)) ,on-noop))))
-                      (else (let ((,ty-v (fxand h0# 255)) (,ps-v p#) (,pl-v n#) (,aux-v 0)) ,on-noop)))))))))))
+                      (else
+                       (let* ((ty0# (u64->i64 (u64-and (u64-shr h1# 40) 255)))
+                              (,ty-v (if (fixnump ty0#) ty0# 0)) (,ps-v p#) (,pl-v n#) (,aux-v 0))
+                         ,on-noop)))))))))))
 
   ;; Copy s[off..off+n) into a fresh u8-vec without slicing an intermediate string.
   (def- copy-slice-u8 ((s str) (off i64) (i i64) (n i64) (dst !u8-vec)) -> !u8-vec
