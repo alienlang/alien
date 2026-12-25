@@ -1520,7 +1520,10 @@
            (ldir (sh/path-join out-dir lang)))
       (progn
         (if (rs-lstat-dir-p ldir)
-          (rs-prune-lang-subdirs-loop ldir suffix (len suffix) (rs-output-subdirs t) sources-set)
+          ;; Topic folders come from the output too: one that left lib/ still has old files there.
+          (rs-prune-lang-subdirs-loop ldir suffix (len suffix)
+            (append (rs-output-subdirs t) (if (rs-lstat-dir-chain-p ldir "lib") (rs-lib-topic-dirs (sys-readdir (sh/path-join ldir "lib")) nil) nil))
+            sources-set)
           nil)
         (rs-prune-langs-loop out-dir (cdr langs) all-p sources-set)))))
 

@@ -800,6 +800,11 @@ enforcement in `make check-pre-push` and CI; the 5 runtime-profile
 `lean-verify` workflow lives in [`tools/ci/multi-target.yml`](../tools/ci/multi-target.yml) for maintainer
 promotion into `.github/workflows/multi-target.yml`).
 
+The gate rejects an invalid [`lib/TOPIC-FOLDERS`](../lib/TOPIC-FOLDERS) marker. If one ever reaches `main`, the trusted
+snapshot cannot load modules, so the hook also rejects the repair. The repository owner then checks the repair against the
+last commit with a valid marker (`check_pre_push.aln --base <good> --head HEAD --trusted-ref <good>`) and lands it through
+the approved recovery process.
+
 `make verify` runs the core suites and live compiler gates together with:
 - **Runtime, TV, ML, MoE, crypto, MVC, Zstd, Checked Codec Emitter, f32 Math, SwissTable, Checked
   Wire/DNS/WebSocket/ASN.1/QUIC/TLS
