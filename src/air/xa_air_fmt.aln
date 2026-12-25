@@ -2950,7 +2950,7 @@
       (if (xa-air-v-has-attr-p (xa-air-fn-attrs fn) "ptw-wrap") (xa-air-r16il-caller-stats (cdr fns) acc)
         (let ((cm (xa-air-opt-ll-cnt-blks blks 0 (vec-len blks) (map))))
           (xa-air-r16il-caller-stats (cdr fns) (xa-air-r16il-add-callees (map-keys cm) cm acc)))))))
-;; True when loop-window base `base` is proven non-negative at block `b0` via `orm` or def facts.
+;; True when window base `base` is non-negative at block `b0` by `orm`, value facts or an `i64` def (a narrow one can be < 0).
 (def xa-air-r3wg-nonneg-p ((base str) (b0 i64) def-m vt orm) -> bool
   (let* ((rm (if (and (not (null orm)) (has orm b0)) (get orm b0) nil))
          (br (if (and (not (null rm)) (not (eq rm 'dead))) (get rm base) nil)))
@@ -2958,7 +2958,7 @@
         (let ((r (xa-air-r18rf-range-fact (xa-air-v-val-facts base vt))))
           (and (pairp r) (fx>= (car r) 0) (fx<= (cdr r) 1000000000000)))
         (let ((ins (get def-m base)))
-          (and (not (null ins))
+          (and (xa-air-r3mb-i64-def-p ins)
                (let ((op (xa-r23-op ins)) (as (xa-air-inst-args ins)))
                  (or (and (equal op "l.zext") (pairp as) (eq (xa-air-v-op-tag (car as)) 'var)
                           (let ((st (xa-air-v-val-type (xa-air-v-op-arg1 (car as)) vt)))

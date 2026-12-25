@@ -561,27 +561,30 @@
          (dead-m (xa-air-r7m-dead-ptw-map-data fns ptw-m mod-data)))
     (xa-air-r3ip32-rounds fns ptw-m dead-m 4)))
 ;; R3-W4D: Struct-in-Array Bounds-Check Window Fast-Path Guarding (`(base+k_min) <u (L-span)` ==> `(base+k) <u L` in Z/2^64Z).
-(def xa-air-r3wg-base-off (v def-m)
+(def xa-air-r3wg-base-off (v def-m) (xa-air-r3wg-base-off-hi v def-m 64))
+;; Split an `i64` sum `v = base + k` with `-32 <= k <= hi` into `(base . k)`, else `(v . 0)`. A narrower sum wraps early.
+(def- xa-air-r3wg-base-off-hi (v def-m (hi i64))
   (let ((ins (get def-m v)))
-    (if (and (not (null ins)) (equal (str (xa-air-inst-op ins)) "l.add"))
+    (if (and (xa-air-r3mb-i64-def-p ins) (equal (str (xa-air-inst-op ins)) "l.add"))
       (let ((as (xa-air-inst-args ins)))
         (cond
           ((and (fx= (xa-list-len as) 2) (eq (xa-air-v-op-tag (nth 0 as)) 'var)
                 (eq (xa-air-v-op-tag (nth 1 as)) 'imm-i) (xa-air-s3-fixnum-p (xa-air-v-op-arg1 (nth 1 as)))
-                (fx>= (xa-air-v-op-arg1 (nth 1 as)) -32) (fx<= (xa-air-v-op-arg1 (nth 1 as)) 64))
+                (fx>= (xa-air-v-op-arg1 (nth 1 as)) -32) (fx<= (xa-air-v-op-arg1 (nth 1 as)) hi))
            (cons (xa-air-v-op-arg1 (nth 0 as)) (xa-air-v-op-arg1 (nth 1 as))))
           ((and (fx= (xa-list-len as) 2) (eq (xa-air-v-op-tag (nth 1 as)) 'var)
                 (eq (xa-air-v-op-tag (nth 0 as)) 'imm-i) (xa-air-s3-fixnum-p (xa-air-v-op-arg1 (nth 0 as)))
-                (fx>= (xa-air-v-op-arg1 (nth 0 as)) -32) (fx<= (xa-air-v-op-arg1 (nth 0 as)) 64))
+                (fx>= (xa-air-v-op-arg1 (nth 0 as)) -32) (fx<= (xa-air-v-op-arg1 (nth 0 as)) hi))
            (cons (xa-air-v-op-arg1 (nth 1 as)) (xa-air-v-op-arg1 (nth 0 as))))
           (t (cons v 0))))
       (cons v 0))))
-;; Extract `(base . k)` from var `base + k` (`-32 <= k <= 64`) or constant non-negative index `'r3wg-imm` (`0 <= k <= 64`).
-;; Extract `(base . off)` from operand `opnd` (`var` affine add or small immediate `0..64`), else nil.
+;; Largest window offset: the value of the symbol key `'r3wg-hi`, which `r3wg-once` adds to `def-m` on non-compact `-O2`, else 64.
+(def- xa-air-r3wg-off-hi (def-m) -> i64 (let ((h (get def-m 'r3wg-hi))) (if (null h) 64 h)))
+;; Extract `(base . k)` from the var `base + k` or `('r3wg-imm . k)` from an immediate index `k >= 0`, else nil.
 (def xa-air-r3wg-base-off-op (opnd def-m)
   (let ((tg (xa-air-v-op-tag opnd)))
-    (cond ((eq tg 'var) (xa-air-r3wg-base-off (xa-air-v-op-arg1 opnd) def-m))
-          ((and (eq tg 'imm-i) (xa-air-s3-fixnum-p (xa-air-v-op-arg1 opnd)) (fx>= (xa-air-v-op-arg1 opnd) 0) (fx<= (xa-air-v-op-arg1 opnd) 64)) (cons 'r3wg-imm (xa-air-v-op-arg1 opnd))) (t nil))))
+    (cond ((eq tg 'var) (xa-air-r3wg-base-off-hi (xa-air-v-op-arg1 opnd) def-m (xa-air-r3wg-off-hi def-m)))
+          ((and (eq tg 'imm-i) (xa-air-s3-fixnum-p (xa-air-v-op-arg1 opnd)) (fx>= (xa-air-v-op-arg1 opnd) 0) (fx<= (xa-air-v-op-arg1 opnd) (xa-air-r3wg-off-hi def-m))) (cons 'r3wg-imm (xa-air-v-op-arg1 opnd))) (t nil))))
 ;; Scan all `l.ult` sites in `bids` (blocks dominated by `b0`) matching `(base, lk)`; returns `(list cnt kmin kmax)`.
 (def xa-air-r3wg-scan-dom ((blocks vec) bids base lk def-m len-m (cnt i64) (kmin i64) (kmax i64))
   (cond ((null bids) (list cnt kmin kmax))
@@ -630,11 +633,11 @@
       (if (or (null bo) (and (eq (car bo) 'r3wg-imm) (not (eq (xa-air-v-op-tag (nth 1 as)) 'var))))
         (xa-air-r3wg-b0-ult iv (fx+ i 1) n b0 dpos-m tin tout def-m len-m allow-imm)
         (let* ((base (car bo)) (lim (nth 1 as)) (is-c (eq base 'r3wg-imm)) (bp (if is-c nil (get dpos-m base)))
-               (b-dom (or is-c (null bp) (and (not (fx= (car bp) b0)) (xa-air-r3wg-dom-p (car bp) b0 tin tout))))
-               (b-avail (or b-dom (and (fx= (car bp) b0) (fx< (cdr bp) i))))
+               (b-dom (or is-c (xa-air-r3wg-avail-p bp b0 tin tout)))
+               (b-avail (or b-dom (and (not (null bp)) (fx= (car bp) b0) (fx< (cdr bp) i))))
                (lp (if (eq (xa-air-v-op-tag lim) 'var) (get dpos-m (xa-air-v-op-arg1 lim)) nil))
-               (l-dom (or (not (eq (xa-air-v-op-tag lim) 'var)) (null lp) (and (not (fx= (car lp) b0)) (xa-air-r3wg-dom-p (car lp) b0 tin tout))))
-               (l-avail (or l-dom (and (fx= (car lp) b0) (fx< (cdr lp) i)))))
+               (l-dom (or (not (eq (xa-air-v-op-tag lim) 'var)) (xa-air-r3wg-avail-p lp b0 tin tout)))
+               (l-avail (or l-dom (and (not (null lp)) (fx= (car lp) b0) (fx< (cdr lp) i)))))
           (if (and b-avail l-avail) (list (if (and b-dom l-dom) (xa-air-opt-licm-sink-pfx iv 0 n) i) base lim lk)
             (xa-air-r3wg-b0-ult iv (fx+ i 1) n b0 dpos-m tin tout def-m len-m allow-imm)))))))
 ;; Key string `(base, lk)` for whole-function `u-idx` dominator-preorder site index.
@@ -652,6 +655,8 @@
                    (eq (xa-air-v-op-tag (nth 1 sa)) 'imm-i) (xa-air-s3-fixnum-p (xa-air-v-op-arg1 (nth 1 sa)))
                    (fx>= (xa-air-v-op-arg1 (nth 1 sa)) 1) (fx<= (xa-air-v-op-arg1 (nth 1 sa)) 32))
             (let ((blk (xa-air-r2-ult-key (nth 0 sa) len-m))) (if (null blk) nil (cons blk (xa-air-v-op-arg1 (nth 1 sa))))) nil))))))
+;; Largest window span: 64 for at least 6 sites in at most 120 blocks if `def-m` has the key `'r3wg-hi`, else 32.
+(def- xa-air-r3wg-span-cap (def-m (cnt i64) (dn i64)) -> i64 (if (and (fx>= cnt 6) (fx<= dn 120) (has def-m 'r3wg-hi)) 64 32))
 ;; Find best candidate `(list b0 sp base lim lk kmin kmax cnt)` in RPO order using O(log S) segment-tree queries
 ;; and O(deg(b0)+|iv0|) escape/fref checks; materializes block/def sets only once for the final winner.
 (def- xa-air-r3wg-pick (fn rpo (blocks vec) bi idom dch-m (tin i64-vec) (tout i64-vec) rev-ord uidx esc dpos-m def-m len-m frp has-lh post-p best)
@@ -690,7 +695,7 @@
                                            (and (fx>= a1l 0) (fx>= a2l 0)
                                                 (xa-air-r3wg-has-u-p sv a1l (i64-vec-ref tout a1))
                                                 (xa-air-r3wg-has-u-p sv a2l (i64-vec-ref tout a2)))))))
-                       (cand-ok (and (or (null best) (fx> cnt (nth 7 best))) lim-ok lh-ok (fx>= cnt min-cnt) (fx<= span 32) arms-ok))
+                       (cand-ok (and (or (null best) (fx> cnt (nth 7 best))) lim-ok lh-ok (fx>= cnt min-cnt) (fx<= span (xa-air-r3wg-span-cap def-m cnt dn)) arms-ok))
                        (esc1 (if (and cand-ok (null esc)) (xa-air-r3wg-build-esc rev-ord blocks nb dch-m tin) esc))
                        (ne-ok (and cand-ok (xa-air-r3wg-no-esc-fast b0 sp iv dch-m esc1 t0 t1)))
                        (frp1 (if (and ne-ok (null frp)) (xa-air-r3wg-build-fref fn rev-ord blocks nb dch-m) frp))
@@ -728,7 +733,7 @@
                                        (xa-air-mk-blk b (xa-air-blk-name blk) (xa-air-blk-params blk) (xa-air-blk-insts blk) (xa-air-blk-term blk) (if (xa-air-v-has-attr-p at "cold") at (cons "cold" at)))))
                        (t blk))))
       (xa-air-r3wg-mark-cold blocks (fx+ b 1) nb b0 hb h-is dset nb0 (cons nblk acc)))))
-;; Fast 2-map single-dst scan `xa-air-r3wg-scan-defs` lives in `src/air/xa_air.aln`.
+;; Guard the window with the most checks. `xa-air-r3wg-scan-defs` lives in `src/air/opt/xa_air_opt_airl_b.aln`.
 ;; Fast zero-alloc precheck `xa-air-r3wg-has2-ult-p` lives in `src/xa_air_opt_vec_alias.aln`.
 (def- xa-air-r3wg-once (fn bp-rm post-p)
   (let* ((blocks (xa-air-fn-blocks fn)) (nb (vec-len blocks)) (at (xa-air-fn-attrs fn)))
@@ -737,13 +742,19 @@
             (fx< nb 6) (fx> nb 2400) (not (xa-air-r3wg-has2-ult-p blocks 0 nb nil 0 0 0)) (not (xa-air-r4-no-reg-p blocks 0 nb))) fn
       (let* ((bi (xa-air-fn-blkidx fn)) (vt (xa-air-fn-valtbl fn)) (pri (xa-air-opt-blks-pri-v blocks bi)) (rpo (nth 1 pri)) (idom (nth 2 pri)))
         (if (not (fx= (xa-list-len rpo) nb)) fn
-          (let* ((sc (xa-air-r3wg-scan-defs blocks 0 nb (vec) 0 0 (map) (map))) (def-m (car sc)) (dpos-m (cdr sc))
+          (let* ((sc (xa-air-r3wg-scan-defs blocks 0 nb (vec) 0 0 (map) (map))) (def-0 (car sc)) (def-m (if (xa-air-sbce-o2-noncompact-p fn) (put def-0 'r3wg-hi 128) def-0)) (dpos-m (cdr sc))
                  (len-m (xa-air-r3wg-ext-len-m blocks 0 nb (xa-air-bp-objlen-def-blk blocks 0 nb vt (map))))
                  (dch-m (xa-air-r5-dom-children-v nb idom))
                  (eu (xa-air-r3wg-euler dch-m nb)) (tin (nth 0 eu)) (tout (nth 1 eu)) (rev-ord (nth 2 eu))
                  (uidx (xa-air-r3wg-build-uidx rev-ord blocks tin def-m len-m))
-                 (hit (if (fx= (map-len uidx) 0) nil
-                        (xa-air-r3wg-pick fn rpo blocks bi idom dch-m tin tout rev-ord uidx nil dpos-m def-m len-m nil (xa-air-r2-has-lh-p blocks 0 nb) post-p nil))))
+                 (lhp (xa-air-r2-has-lh-p blocks 0 nb))
+                 (hit0 (if (fx= (map-len uidx) 0) nil
+                         (xa-air-r3wg-pick fn rpo blocks bi idom dch-m tin tout rev-ord uidx nil dpos-m def-m len-m nil lhp post-p nil)))
+                 ;; An offset above 64 can widen a group too far, so also search with the limits 64 and 32. A tie prefers these.
+                 (hit1 (if (has uidx "\x02")
+                         (xa-air-r3wg-pick fn rpo blocks bi idom dch-m tin tout rev-ord (xa-air-r3wg-build-uidx rev-ord blocks tin def-0 len-m) nil dpos-m def-0 len-m nil lhp post-p nil) nil))
+                 (low-p (and (not (null hit1)) (or (null hit0) (fx>= (nth 7 hit1) (nth 7 hit0)))))
+                 (hit (if low-p hit1 hit0)) (def-w (if low-p def-0 def-m)))
             (if (null hit) fn
               (let* ((b0 (nth 0 hit)) (sp (nth 1 hit)) (base (nth 2 hit)) (lim (nth 3 hit)) (lk (nth 4 hit))
                      (kmin (nth 5 hit)) (kmax (nth 6 hit))
@@ -768,7 +779,7 @@
                      (a-op (cond (is-c (xa-air-iop kmax)) ((fx= gk 0) (xa-air-vop base)) (t (xa-air-vop anm))))
                      (a-is (if (or is-c (fx= gk 0)) nil (list (xa-air-mk-i2 anm "i64" "l.add" (xa-air-vop base) (xa-air-iop gk)))))
                      (lp (if (and (not (or is-c is-imm (fx= span 0) nn-p)) (eq (xa-air-v-op-tag lim) 'var)) (get dpos-m (xa-air-v-op-arg1 lim)) nil))
-                     (hb (if (and (not (null lp)) (not (fx= (car lp) b0)) (not (has dset (car lp))) (xa-air-r1-dom-p (car lp) b0 idom nb)) (car lp) -1))
+                     (hb (if (and (not (null lp)) (fx>= (cdr lp) 0) (not (fx= (car lp) b0)) (not (has dset (car lp))) (xa-air-r1-dom-p (car lp) b0 idom nb)) (car lp) -1))
                      (ex-l (if (fx>= hb 0) (xa-air-r3wg-find-clamped (xa-air-blk-insts (vec-ref blocks hb)) lim span def-m) nil))
                      (l-op (cond (is-imm (xa-air-iop (if (fx>= (xa-air-v-op-arg1 lim) span) (fx- (xa-air-v-op-arg1 lim) span) 0)))
                                  ((or is-c (fx= span 0) nn-p) lim) ((not (null ex-l)) (xa-air-vop ex-l)) (t (xa-air-vop lnm))))
@@ -783,7 +794,7 @@
                             (xa-air-mk-br cnm (xa-air-bref0 fnm) (xa-air-bref0 snm)) (cons "r3wg-done" (xa-air-blk-attrs blk0))))
                      (sblk (xa-air-mk-blk -1 snm nil (xa-air-r1-vec-slice iv0 sp (vec-len iv0) nil)
                              (xa-air-blk-term blk0) (cons "cold" (cons "r3wg-done" (xa-air-r2u-strip-lh (xa-air-blk-attrs blk0) nil)))))
-                     (fblks (xa-air-r3wg-clone-blks (map-keys dset) b0 sp blocks vren bset-n sfx base lk kmin kmax def-m len-m nil))
+                     (fblks (xa-air-r3wg-clone-blks (map-keys dset) b0 sp blocks vren bset-n sfx base lk kmin kmax def-w len-m nil))
                      (blks1 (xa-air-r3wg-mark-cold blocks 0 nb b0 hb l-is dset nb0 nil))
                      (blks2 (xa-air-opt-l-append-blks blks1 0 nb (cons sblk fblks) nil)))
                 (xa-air-opt-l-fn-core-light (xa-air-opt-rebuild-fn fn blks2))))))))))

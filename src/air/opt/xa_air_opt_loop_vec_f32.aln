@@ -1853,6 +1853,9 @@
 (def xa-air-r3wg-dom-p ((a i64) (b i64) (tin i64-vec) (tout i64-vec)) -> bool
   (let ((ta (i64-vec-ref tin a)) (tb (i64-vec-ref tin b)))
     (and (fx>= ta 0) (fx>= tb ta) (fx<= tb (i64-vec-ref tout a)))))
+;; True when the value at `dp = (block . index)` is available on entry to `b0`: a parameter of `b0` or defined in a strict dominator.
+(def xa-air-r3wg-avail-p (dp (b0 i64) (tin i64-vec) (tout i64-vec)) -> bool
+  (and (not (null dp)) (if (fx= (car dp) b0) (fx< (cdr dp) 0) (xa-air-r3wg-dom-p (car dp) b0 tin tout))))
 
 ;; Entry wrapper returning `(list tin tout rev-ord)` for dominator tree `dch-m` rooted at block 0 (mutable dense
 ;; tables up to the cap, else the `!map` twin mapped to read-only `i64-vec`s so consumers keep O(1) typed reads).
@@ -1870,7 +1873,7 @@
         (let ((cs (xa-air-opt-dp-preds-at dch-m x)) (exit-m (cons (fx- -1 x) rest)))
           (xa-air-r3wg-euler-lp-m (if (null cs) exit-m (xa-append-fast cs exit-m)) dch-m (fx+ clk 1)
             (put tin x clk) tout (cons x ord)))))))
-;; Record `(tb k kh)` into `!map` `um` for every matching `l.ult` site in `iv[i..ni)`.
+;; Record `(tb k kh)` into `!map` `um` for every matching `l.ult` site in `iv[i..ni)`, and the first one with `k > 64` also as `"\x02"`.
 (def- xa-air-r3wg-u-iv ((iv vec) (i i64) (ni i64) (tb i64) def-m len-m (um !map)) -> !map
   (if (fx>= i ni) um
     (let* ((ins (vec-ref iv i)) (o (vec-ref ins 2))
@@ -1881,8 +1884,10 @@
         (let* ((base (car bo)) (k (cdr bo)) (lim (cadr as)) (lk0 (xa-air-r2-ult-key lim len-m))
                (bw (xa-air-r3wg-bw-lim lim def-m len-m))
                (uk0 (if (null lk0) nil (xa-air-r3wg-ukey base lk0)))
-               ((u1 !map) (if (null uk0) um (put um uk0 (cons (list tb k k) (get um uk0)))))
                (add-bw (and (not (null bw)) (or (null lk0) (not (equal (car bw) lk0)))))
+               (mark (and (fx> k 64) (or (not (null uk0)) add-bw) (not (has um "\x02"))))
+               ((u0 !map) (if mark (put um "\x02" (list (list tb k k))) um))
+               ((u1 !map) (if (null uk0) u0 (put u0 uk0 (cons (list tb k k) (get u0 uk0)))))
                (uk1 (if add-bw (xa-air-r3wg-ukey base (car bw)) nil))
                ((u2 !map) (if add-bw (put u1 uk1 (cons (list tb k (fx+ k (cdr bw))) (get u1 uk1))) u1)))
           (xa-air-r3wg-u-iv iv (fx+ i 1) ni tb def-m len-m u2))))))

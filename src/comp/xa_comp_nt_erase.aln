@@ -1860,8 +1860,7 @@
 ;; Extend object-length map `m0` with shifted `(l.shl len 3)` definitions across all blocks.
 (def xa-air-bp-objlen-shl3-blks ((blocks vec) (b i64) (nb i64) m0 m)
   (xa-air-bp-objlen-shl3-u blocks b nb nil 0 0 m0 m))
-;; Search direct non-cold `br` targets of `blk` for an `l.ult` whose `base` and `lim` both strictly dominate `b0`.
-;; Scan child block `iv[i..n)` for an `l.ult` check with base/lim strictly dominating `b0` (O(1) Euler dominance).
+;; Scan child block `iv[i..n)` for an `l.ult` check with base and lim available on entry to `b0` (O(1) Euler dominance).
 (def- xa-air-r3wg-child-iv ((iv vec) (i i64) (n i64) (b0 i64) dpos-m (tin i64-vec) (tout i64-vec) def-m len-m)
   (if (fx>= i n)
     nil
@@ -1875,13 +1874,11 @@
                nil)))
       (if (null lk)
         (xa-air-r3wg-child-iv iv (fx+ i 1) n b0 dpos-m tin tout def-m len-m)
-        (let* ((base (car (xa-air-r3wg-base-off (xa-air-v-op-arg1 (nth 0 as)) def-m)))
+        (let* ((base (car (xa-air-r3wg-base-off-op (nth 0 as) def-m)))
                (lim (nth 1 as))
-               (bp (get dpos-m base))
-               (lp (if (eq (xa-air-v-op-tag lim) 'var) (get dpos-m (xa-air-v-op-arg1 lim)) nil)))
-          (if (and (or (null bp) (and (not (fx= (car bp) b0)) (xa-air-r3wg-dom-p (car bp) b0 tin tout)))
-                   (or (not (eq (xa-air-v-op-tag lim) 'var)) (null lp)
-                       (and (not (fx= (car lp) b0)) (xa-air-r3wg-dom-p (car lp) b0 tin tout))))
+               (lim-v (eq (xa-air-v-op-tag lim) 'var)))
+          (if (and (xa-air-r3wg-avail-p (get dpos-m base) b0 tin tout)
+                   (or (not lim-v) (xa-air-r3wg-avail-p (get dpos-m (xa-air-v-op-arg1 lim)) b0 tin tout)))
             (list 0 base lim lk)
             (xa-air-r3wg-child-iv iv (fx+ i 1) n b0 dpos-m tin tout def-m len-m)))))))
 ;; Match a dominated child `l.ult` check suitable for R3WG window-guard combining (O(1) Euler dominance).
