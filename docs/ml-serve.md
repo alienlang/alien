@@ -183,7 +183,14 @@ verify rows, and confirms every single divergence on the 3 diverging cases (`cod
   valid JSON checks, `64/64` exact greedy speculative match + live non-degenerate stochastic speculative
   verification (`N=400`, `1,335` verify steps, `1.50x`, `TVD=0.0150`), and Radix KV 5-state conservation
   under 40-way 2K bursts, 68-way non-HOL cold coalescing, and forced deep-chain eviction.
-- **Executable Invariants ([`bench/ml/serve/verify_invariants.py`](../bench/ml/serve/verify_invariants.py), `2/2 PASS`):** 50,000-op randomized Radix KV 5-state conservation (`0` violations) and the point-mass Leviathan/Chen acceptance identity (analytic L1 + Monte Carlo). Its former direct C++ checks of the retired `as_fsm.h` / `as_kernels.cuh` are replaced by the Pure-Alien suites below.
+- **Executable Invariants ([`bench/ml/serve/verify_invariants.aln`](../bench/ml/serve/verify_invariants.aln), `2/2 PASS`):**
+  A pure Alien model of the host mathematics. It does not run the engine or PTX, which the suites below cover.
+  - 50,000 random Radix KV operations with a check of the whole 5-state block partition, tree and pin counts after each
+    (`0` violations).
+  - The Leviathan/Chen acceptance identity for point-mass and general drafts: analytic L1 below `1e-12` over 1,000 random
+    distributions, 50,000 Monte Carlo draws, and extreme cases such as `p_d = 1 - 1e-6`.
+  - Run it with `build/alien-run --lib-dir lib --lib-dir bench/ml/serve bench/ml/serve/verify_invariants.aln`. `--help`
+    lists the options for sizes and seed. `make test-ml-serve` also checks that it finds planted defects.
 - **GPU-free Pure-Alien suites (`make test-ml-serve`, `make -C ext/ml/serve test-pure`):** M40
   ([`tests/ml/llm/m40_serve_cuda_pure_aln_test.aln`](../tests/ml/llm/m40_serve_cuda_pure_aln_test.aln))
   verifies all emitted PTX kernels on both targets, the nullable-pointer CFG gate over a strict line whitelist, and the full C11 ABI

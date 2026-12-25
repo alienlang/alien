@@ -1387,6 +1387,7 @@ test-ml-serve: build/alien build/alien-run build/alien-ir-verify $(ML_DLPACK_LIV
 	trap 'rm -rf -- "$$bdir"' EXIT; \
 	$(MAKE) -C ext/ml/serve BUILD_DIR="$$PWD/$$bdir" test-host
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" build/alien-run --lib-dir lib tests/ml/core/m15_wave3_fs_leaves_test.aln
+	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" build/alien-run --lib-dir lib --lib-dir bench/ml/serve --lib-dir tests/ml/serve tests/ml/serve/verify_invariants_test.aln
 	@set -eu; $(SCRIPT_CACHE_SH); P=$(ML_CC_PARSE_Q); \
 	if [ "$(ML_CAN_BUILD_ML_RT_LIB)" = "err" ]; then \
 		printf '[FAIL] test-ml-serve: invalid CC: %s\n' "$${P#ERR:}" >&2; \

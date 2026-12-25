@@ -184,7 +184,9 @@ If you already have a native `build/alien-compiler` (or set `BOOTSTRAP_BIN=/path
   ([`ext/ml/serve/Makefile`](../ext/ml/serve/Makefile) `test-host`: the production Pure-Alien
   `libalien_serve_cuda.so` linked with `CUDA_LIBS=` against the strict mock `libcuda.so.1` of
   [`tests/ml/llm/alien_serve_mock_libcuda.aln`](../tests/ml/llm/alien_serve_mock_libcuda.aln), run natively
-  and under Valgrind Memcheck), the AlienFSM leaf suite, and the ACR HTTP / SSE E2E suite
+  and under Valgrind Memcheck), the AlienFSM leaf suite, the cache and sampling invariant checks
+  ([`tests/ml/serve/verify_invariants_test.aln`](../tests/ml/serve/verify_invariants_test.aln)), and the ACR
+  HTTP / SSE E2E suite
   ([`tests/ml/llm/alien_serve_e2e_test.aln`](../tests/ml/llm/alien_serve_e2e_test.aln), which builds
   `make -C ext/ml/serve server` and drives the real server linked against `libalien_serve_cuda.a`).
 - **`make test-ml-train`:** Runs the GPU-free AlienTrain-GPU and pinned async DMA host verification suites ([`ext/ml/Makefile`](../ext/ml/Makefile) `test-pinned-async-lt`, [`ext/ml/train/Makefile`](../ext/ml/train/Makefile) `c11-check` and `host-whitebox`, and [`ext/ml/train/test_pure_aln.aln`](../ext/ml/train/test_pure_aln.aln)).

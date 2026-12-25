@@ -1,0 +1,580 @@
+;;; tests/ml/serve/verify_invariants_core_checks.aln -- Pure checks of verify_invariants_core.aln. The full default run
+;;; must pass with exactly the text below. Each invariant must also reject states, distributions and samples that
+;;; violate it, so that a checker that accepts everything fails here.
+(module verify_invariants_core_checks
+  (import verify_invariants_core :as core)
+  (export checks default-text)
+
+  ;; Raise with a label at the first failed check.
+  (def- require ((ok bool) (label str)) -> bool
+    (if ok t (error (cat "verify_invariants: " label))))
+
+  ;; Require one exact error, or none if expected is nil.
+  (def- expect ((label str) (actual (? str)) (expected (? str))) -> bool
+    (require (equal actual expected)
+             (cat label ": got '" (if (null actual) "no error" actual) "' instead of '" (if (null expected) "no error" expected) "'")))
+
+  ;; Require an error that starts with a prefix, for messages that end with a rounded number.
+  (def- expect-prefix ((label str) (actual (? str)) (prefix str)) -> bool
+    (require (and (not (null actual)) (string-eq-at actual 0 prefix)) (cat label ": got '" (if (null actual) "no error" actual) "'")))
+
+  ;; ---- Random numbers ----
+
+  ;; First outputs of the reference splitmix64.c for three seeds, without the low 4 bits.
+  (def- check-random () -> bool
+    (require (equal (list (core/random60 1234567 0) (core/random60 1234567 1) (core/random60 1234567 2) (core/random60 1234567 3)
+                          (core/random60 1234567 4) (core/random60 0 0) (core/random60 0 1)
+                          (core/random60 1000000000000000000 0) (core/random60 1000000000000000000 1))
+                    '(403614232319397832 200198013199925498 613593245762398151 287086283007817651 1025557678716138988
+                      1018388026041162970 497517907637147231 695924763227719032 1068430289885097545))
+             "random numbers differ from SplitMix64"))
+
+  ;; ---- Radix KV: damaged states ----
+
+  ;; Move the top free block to a request.
+  (def- take ((s (!vec i64)) (slot i64)) -> (!vec i64)
+    (let ((b (at s (core/kv-cell s 'free (fx- (at s (core/kv-count 'free)) 1)))))
+      (core/kv-give (core/kv-pop-free s) slot b)))
+
+  ;; Move the top free block to a request and commit it.
+  (def- take-commit ((s (!vec i64)) (slot i64)) -> (!vec i64)
+    (core/kv-commit (take s slot) slot))
+
+  ;; State at step 1 with 8 blocks, each kind of state and a branch. Blocks 0 and 1 are free, 7 is private to request 0,
+  ;; and 2 is retired until step 3. The root has the children 5 and 3. Node 5 has the children 6, where request 0 ends,
+  ;; and 4, where request 1 ends. Node 3 has no pins.
+  (def- sample () -> (!vec i64)
+    (let* (((s (!vec i64)) (core/kv-init 8))
+           (step (core/kv-count 'step)) (fence (core/kv-cell s 'fence 2))
+           ((s (!vec i64)) (take (core/kv-arrive (put s step 1) 0 8) 0))
+           ((s (!vec i64)) (core/kv-commit (take-commit-below s) 0))
+           ((s (!vec i64)) (take-commit (core/kv-arrive s 1 5) 1))
+           ((s (!vec i64)) (take (take-commit (core/kv-arrive s 2 8) 2) 2)))
+      (put (core/kv-complete s 2 1 0) fence 3)))
+
+  ;; Give request 0 two more blocks and commit the newer one.
+  (def- take-commit-below ((s (!vec i64))) -> (!vec i64)
+    (core/kv-commit (take (take s 0) 0) 0))
+
+  ;; Cell of the sample. Its columns do not depend on its content.
+  (def- c ((column sym) (b i64)) -> i64
+    (core/kv-cell (core/kv-init 8) column b))
+
+  ;; Write several cells.
+  (def- edit ((s (!vec i64)) (edits (list (pair i64 i64)))) -> (!vec i64)
+    (if (null edits) s
+      (let* ((e (car edits)) (i (car e)) (v (cdr e))) (edit (put s i v) (cdr edits)))))
+
+  ;; Damage the sample, and require one exact error.
+  (def- damaged ((label str) (expected str) (edits (list (pair i64 i64)))) -> bool
+    (expect label (core/kv-error (edit (sample) edits)) expected))
+
+  ;; A block in two states, in one state twice, or in none.
+  (def- check-partition () -> bool
+    (let ((free (core/kv-count 'free)) (private (core/kv-count 'private)) (retired (core/kv-count 'retired)))
+      (damaged "free and private" "block 7 is both free and private" (list (cons (c 'free 0) 7)))
+      (damaged "free twice" "block 1 is both free and free" (list (cons (c 'free 0) 1)))
+      (damaged "free and retired" "block 2 is both free and retired" (list (cons (c 'free 1) 2)))
+      (damaged "free and cached" "block 5 is both free and cached" (list (cons (c 'free 1) 5)))
+      (damaged "private and retired" "block 2 is both private and retired" (list (cons (c 'private 1) 2) (cons (c 'next 2) -1)))
+      (damaged "private and cached" "block 4 is both private and cached" (list (cons (c 'private 1) 4) (cons (c 'next 4) -1)))
+      (damaged "private to two requests" "block 7 is both private and private" (list (cons (c 'private 1) 7)))
+      (damaged "cyclic private list" "block 7 is both private and private" (list (cons (c 'next 7) 7)))
+      (damaged "retired and cached" "block 6 is both retired and cached" (list (cons (c 'retired 0) 6)))
+      (damaged "free block leaks" "block 1 leaked: it is in no state" (list (cons free 1)))
+      (damaged "private block leaks" "block 7 leaked: it is in no state" (list (cons (c 'private 0) -1)))
+      (damaged "retired block leaks" "block 2 leaked: it is in no state" (list (cons retired 0)))
+      (damaged "cached block leaks" "block 3 leaked: it is in no state" (list (cons (c 'parent 3) -1)))
+      (damaged "free block 8" "a list holds an invalid block" (list (cons (c 'free 0) 8)))
+      (damaged "free block -1" "a list holds an invalid block" (list (cons (c 'free 0) -1)))
+      (damaged "private block 99" "a list holds an invalid block" (list (cons (c 'private 1) 99)))
+      (damaged "free count 9" "free or retired count is out of range" (list (cons free 9)))
+      (damaged "free count -1" "free or retired count is out of range" (list (cons free -1)))
+      (damaged "retired count 9" "free or retired count is out of range" (list (cons retired 9)))
+      (damaged "private count" "private block count drifts" (list (cons private 2)))
+      (damaged "cached count" "cached block count drifts" (list (cons (core/kv-count 'cached) 5)))))
+
+  ;; Counts, pins, links, requests and fences that do not fit together.
+  (def- check-tree () -> bool
+    (let ((evictable (core/kv-count 'evictable)) (alone (list (cons (c 'first 8) 5) (cons (c 'left 5) -1) (cons (c 'kids 8) 1))))
+      (damaged "evictable count too high" "evictable count drifts: 2 instead of 1" (list (cons evictable 2)))
+      (damaged "evictable count too low" "evictable count drifts: 0 instead of 1" (list (cons evictable 0)))
+      (damaged "pin lost" "node 5 has a wrong pin count" (list (cons (c 'pin 6) 0) (cons evictable 2)))
+      (damaged "pin of no request" "node 3 has a wrong pin count" (list (cons (c 'pin 3) 1) (cons evictable 0)))
+      (damaged "changed parent" "parent and child links of node 5 disagree" (list (cons (c 'parent 6) 3)))
+      (damaged "child count too low" "parent and child links of node 5 disagree" (list (cons (c 'kids 5) 1)))
+      (damaged "child count too high" "parent and child links of node 5 disagree" (list (cons (c 'kids 5) 3)))
+      (damaged "children lost" "parent and child links of node 5 disagree" (list (cons (c 'first 5) -1)))
+      (damaged "sibling lost" "parent and child links of node 5 disagree" (list (cons (c 'right 4) -1)))
+      (damaged "wrong left sibling" "parent and child links of node 5 disagree" (list (cons (c 'left 6) -1)))
+      (damaged "cyclic child list" "parent and child links of node 5 disagree" (list (cons (c 'right 6) 4) (cons (c 'left 4) 6)))
+      (damaged "invalid child" "parent and child links of node 5 disagree" (list (cons (c 'first 5) 99)))
+      (damaged "wrong depth" "parent and child links of node 5 disagree" (list (cons (c 'depth 6) 1)))
+      (damaged "unlisted child" "a node is missing among the children of its parent" alone)
+      (damaged "invalid parent" "a node is missing among the children of its parent" (cons (cons (c 'parent 3) 99) alone))
+      (damaged "own parent" "parent and child links of node 3 disagree"
+        (append (list (cons (c 'parent 3) 3) (cons (c 'first 3) 3) (cons (c 'kids 3) 1) (cons (c 'left 3) -1) (cons (c 'right 3) -1)) alone))
+      (damaged "request at a private block" "a request pins a block that is not cached" (list (cons (c 'tip 1) 7)))
+      (damaged "request at block 99" "a request pins a block that is not cached" (list (cons (c 'tip 1) 99)))
+      (damaged "request at block -5" "a request pins a block that is not cached" (list (cons (c 'tip 1) -5)))
+      (damaged "request at another node" "node 3 has a wrong pin count" (list (cons (c 'tip 1) 3)))
+      (damaged "private block of no request" "a request pins a block that is not cached"
+        (list (cons (c 'private 3) 1) (cons (c 'next 1) -1) (cons (core/kv-count 'free) 1) (cons (core/kv-count 'private) 2)))
+      (damaged "request count" "request count drifts" (list (cons (core/kv-count 'requests) 3)))
+      (damaged "fence not after the last release" "a retired block has a wrong fence step" (list (cons (c 'fence 2) 0)))
+      (damaged "fence too late" "a retired block has a wrong fence step" (list (cons (c 'fence 2) 4)))))
+
+  ;; ---- Radix KV: wrong transitions ----
+
+  ;; Evict node b for request 1. With forget, clear the record of bad evictions, so that only the structure can fail.
+  (def- evict-for ((s (!vec i64)) (b i64) (forget bool)) -> (? str)
+    (let* (((s (!vec i64)) (core/kv-give (core/kv-evict s b) 1 b)))
+      (core/kv-error (if forget (put s (core/kv-count 'bad-evictions) 0) s))))
+
+  ;; Release the retired block of the sample at a step of the caller, when the clock shows another one.
+  (def- release-at ((step i64) (clock i64)) -> (? str)
+    (core/kv-error (core/kv-release (put (sample) (core/kv-count 'step) clock) step)))
+
+  ;; Allocation without removal from the free stack, eviction of pinned and inner nodes, early release and lost blocks.
+  ;; The correct transitions pass.
+  (def- check-transitions () -> bool
+    (let ((bad "a pinned or inner node was evicted") (gone "a request pins a block that is not cached")
+          (unlisted "a node is missing among the children of its parent"))
+      (expect "sample" (core/kv-error (sample)) nil)
+      (expect "double allocation" (core/kv-error (core/kv-give (sample) 1 1)) "block 1 is both free and private")
+      (expect "lost allocation" (core/kv-error (core/kv-pop-free (sample))) "block 1 leaked: it is in no state")
+      (expect "lost eviction" (core/kv-error (core/kv-evict (sample) 3)) "block 3 leaked: it is in no state")
+      (expect "eviction of a leaf" (evict-for (sample) 3 nil) nil)
+      (expect "eviction of a pinned leaf" (evict-for (sample) 6 nil) bad)
+      (expect "eviction of a pinned leaf, structure" (evict-for (sample) 6 t) gone)
+      (expect "eviction of a pinned inner node" (evict-for (sample) 5 nil) bad)
+      (expect "eviction of a pinned inner node, structure" (evict-for (sample) 5 t) unlisted)
+      (expect "eviction of an inner node" (evict-for (unpinned) 5 nil) bad)
+      (expect "eviction of an inner node, structure" (evict-for (unpinned) 5 t) unlisted)
+      (expect "release at the fence" (release-at 3 3) nil)
+      (expect "release before the fence" (release-at 3 2) "a block was released before its fence step")
+      (expect "release of nothing" (release-at 2 2) nil)
+      (expect "fence after the last release" (fence-after-release 6) nil)
+      (expect "fence at the last release" (fence-after-release 5) "a retired block has a wrong fence step")))
+
+  ;; Release at step 5 while the retired block of the sample waits for step 7, and then change its fence step. A fence at
+  ;; or before the release means that the block was released too late.
+  (def- fence-after-release ((fence i64)) -> (? str)
+    (let* ((step (core/kv-count 'step)) (i (c 'fence 2)) ((s (!vec i64)) (core/kv-release (edit (sample) (list (cons step 5) (cons i 7))) 5)))
+      (require (and (null (core/kv-error s)) (fx= (at s (core/kv-count 'retired)) 1)) "the retired block must stay until step 7")
+      (core/kv-error (put s i fence))))
+
+  ;; The sample after request 0 ended and request 1 moved to the root, so that no node has a pin.
+  (def- unpinned () -> (!vec i64)
+    (core/kv-arrive (core/kv-complete (core/kv-complete (sample) 0 1 0) 1 1 9) 1 8))
+
+  ;; ---- Radix KV: runs ----
+
+  ;; Copy a state, so that the original stays in use.
+  (def- copy ((s (&vec i64)) (i i64) (to (!vec i64))) -> (!vec i64)
+    (if (fx= i (len s)) to (copy s (fx+ i 1) (put to i (at s i)))))
+
+  ;; Require that a state with d added to one cell is rejected.
+  (def- off-by ((s (&vec i64)) (i i64) (d i64) (label str)) -> bool
+    (let (((bad (!vec i64)) (copy s 0 (vec-make (len s) 0))) (v (fx+ (at s i) d)))
+      (require (not (null (core/kv-error (put bad i v)))) (cat "accepted " label " off by " (str d) " at step " (str (at s 1))))))
+
+  ;; The same for both neighbors of a cell.
+  (def- off-by-one ((s (&vec i64)) (i i64) (label str)) -> bool
+    (and (off-by s i 1 label) (off-by s i -1 label)))
+
+  ;; Require that wrong counts, depths and pins of each cached block are rejected.
+  (def- off-nodes ((s (&vec i64)) (b i64)) -> bool
+    (cond ((fx= b (at s 0)) t)
+          ((fx< (at s (core/kv-cell s 'parent b)) 0) (off-nodes s (fx+ b 1)))
+          (t (off-by-one s (core/kv-cell s 'pin b) "pin count")
+             (off-by-one s (core/kv-cell s 'kids b) "child count")
+             (off-by-one s (core/kv-cell s 'depth b) "depth")
+             (off-nodes s (fx+ b 1)))))
+
+  ;; Require that each wrong counter is rejected.
+  (def- off-counters ((s (&vec i64)) (names (list sym))) -> bool
+    (or (null names)
+        (and (off-by-one s (core/kv-count (car names)) (cat (str (car names)) " count")) (off-counters s (cdr names)))))
+
+  ;; Check that all states of a run are valid, and that all states with one wrong cell are not.
+  (def- sweep ((seed i64) (s (!vec i64)) (left i64)) -> bool
+    (if (fx= left 0) t
+      (progn
+        (expect "sweep" (core/kv-error s) nil)
+        (off-counters s '(free private retired cached evictable requests))
+        (off-nodes s 0)
+        (sweep seed (core/kv-step seed s) (fx- left 1)))))
+
+  ;; Runs of n blocks with several seeds.
+  (def- check-seeds ((n i64) (seed i64)) -> bool
+    (or (fx= seed 0)
+        (and (expect (cat "run of " (str n) " blocks, seed " (str seed)) (core/kvrun-error (core/kv-run seed n 3000)) nil)
+             (check-seeds n (fx- seed 1)))))
+
+  ;; Runs of each size.
+  (def- check-sizes ((sizes (list i64))) -> bool
+    (or (null sizes) (and (check-seeds (car sizes) 5) (check-sizes (cdr sizes)))))
+
+  ;; Run a number of steps without checks, for a state in the middle of a run.
+  (def- steps ((seed i64) (s (!vec i64)) (left i64)) -> (!vec i64)
+    (if (fx= left 0) s (steps seed (core/kv-step seed s) (fx- left 1))))
+
+  ;; A drain that forgets a block must not recover all blocks, and a complete one must.
+  (def- check-drain () -> bool
+    (let* (((s (!vec i64)) (core/kv-drain 5 (steps 5 (core/kv-init 64) 2000))) (top (at s (core/kv-cell s 'free 63))))
+      (require (and (null (core/kv-error s)) (fx= (at s (core/kv-count 'free)) 64) (fx= (at s (core/kv-count 'cached)) 0)
+                    (fx= (at s (core/kv-count 'private)) 0) (fx= (at s (core/kv-count 'retired)) 0))
+               "drain does not recover all blocks")
+      (expect "block lost by a drain" (core/kv-error (core/kv-pop-free s)) (cat "block " (str top) " leaked: it is in no state"))))
+
+  ;; ---- Rejection sampling: wrong kernels ----
+
+  ;; Multiply all entries.
+  (def- scale ((v f64-vec) (f f64)) -> f64-vec
+    (f64-vec-scale v f))
+
+  ;; Copy of v with entry x changed to y.
+  (def- with ((v f64-vec) (x i64) (y f64)) -> f64-vec
+    (put (scale v 1.0) x y))
+
+  ;; Require one exact error for a kernel.
+  (def- wrong ((label str) (draft f64-vec) (target f64-vec) (k core/Kernel) (expected str)) -> bool
+    (expect label (core/kernel-error draft target k) expected))
+
+  ;; Kernel of a point mass at token 3 whose residual was divided by 1 - p_d in binary32, which cancels.
+  (def- cancelled ((target f64-vec) (k core/Kernel)) -> core/Kernel
+    (let ((mass (f32-round (f64- 1.0 (f32-round (at target 3))))))
+      (core/make-kernel (core/kernel-accept k) (scale (core/kernel-residual k) (f64/ (core/kernel-mass k) mass)) mass)))
+
+  ;; Wrong normalization, clamp, cancellation and target. Each defect must be found by its own rule.
+  (def- check-kernels () -> bool
+    (let* ((point (core/point-mass 8 3)) (flat (f64-vec-make 8 0.125)) (target (core/mc-target))
+           (sharp (core/edgecase-target (car (core/edge-cases)))) (nan (f64/ 0.0 0.0)) (inf (f64/ 1.0 0.0))
+           (k (core/make-sampler point target)) (accept (core/kernel-accept k)) (residual (core/kernel-residual k))
+           (mass (core/kernel-mass k)) (ks (core/make-sampler point sharp)) (kc (cancelled sharp ks))
+           (range "acceptance probability is not in [0, 1]") (entry "residual entry is not a probability")
+           (norm "residual is not normalized") (inexact "residual mass is inexact"))
+      (expect "correct kernel" (core/kernel-error point target k) nil)
+      (expect "correct peaked kernel" (core/kernel-error point sharp ks) nil)
+      (wrong "residual without normalization" point target (core/make-kernel accept (scale residual mass) mass) norm)
+      (wrong "residual with the drafted token" point target (core/make-kernel accept target mass) norm)
+      (wrong "peaked residual without normalization" point sharp
+        (core/make-kernel (core/kernel-accept ks) (scale (core/kernel-residual ks) (core/kernel-mass ks)) (core/kernel-mass ks)) norm)
+      (wrong "peaked residual divided by a cancelled mass" point sharp
+        (core/make-kernel (core/kernel-accept ks) (core/kernel-residual kc) (core/kernel-mass ks)) norm)
+      (wrong "cancelled mass" point sharp kc inexact)
+      (require (f64> (core/output-error point sharp kc) 1.0e-9) "a cancelled mass must change the output")
+      (wrong "mass cancelled to 0" point sharp (core/make-kernel (core/kernel-accept ks) (f64-vec-make 8 0.0) 0.0) inexact)
+      (wrong "division by a mass of 0" point sharp
+        (core/make-kernel (core/kernel-accept ks) (with (f64-vec-make 8 inf) 3 nan) 0.0) entry)
+      (wrong "negative mass" point sharp (core/make-kernel (core/kernel-accept ks) (core/kernel-residual ks) -1.0e-6) inexact)
+      (wrong "ratio without clamp" flat sharp
+        (let ((kf (core/make-sampler flat sharp)))
+          (core/make-kernel (scale sharp 8.0) (core/kernel-residual kf) (core/kernel-mass kf))) range)
+      (wrong "ratio is NaN" point target (core/make-kernel (with accept 0 nan) residual mass) range)
+      (wrong "negative acceptance" point target (core/make-kernel (with accept 3 -0.25) residual mass) range)
+      (wrong "infinite acceptance" point target (core/make-kernel (with accept 0 inf) residual mass) range)
+      (wrong "negative residual" point target (core/make-kernel accept (with residual 3 -0.1) mass) entry)
+      (expect-prefix "low acceptance" (core/kernel-error point target (core/make-kernel (scale accept 0.5) residual mass))
+        "output differs from the target: L1 = ")
+      (wrong "target with another mass" point flat k inexact)
+      (wrong "target with other tokens" point (with (with target 0 0.10) 1 0.05) k norm)
+      (wrong "residual though draft = target" flat flat
+        (core/make-kernel (f64-vec-make 8 1.0) flat 0.0) "residual is not empty though the draft equals the target")
+      (wrong "target with sum 0.75" point (with target 3 0.0) k "draft or target is not a probability distribution")
+      (wrong "target is NaN" point (with target 3 nan) k "draft or target is not a probability distribution")
+      (wrong "negative target" point (with (with target 0 -0.05) 1 0.2) k "draft or target is not a probability distribution")
+      (wrong "draft with sum 2" (with point 0 1.0) target k "draft or target is not a probability distribution")
+      (wrong "other length" (core/point-mass 7 3) target k "vectors differ in length")))
+
+  ;; True if two numbers are equal up to a few binary64 roundings.
+  (def- near ((x f64) (y f64)) -> bool
+    (or (f64= x y) (and (f64< (f64- x y) (f64* 1.0e-14 y)) (f64< (f64- y x) (f64* 1.0e-14 y)))))
+
+  ;; Damage one token at a time, from x on. No sum may skip a token, wherever it starts and whatever its stride is.
+  (def- check-tokens ((x i64)) -> bool
+    (or (fx= x 8)
+        (let* ((point (core/point-mass 8 3)) (flat (f64-vec-make 8 0.125)) (target (core/mc-target)) (nan (f64/ 0.0 0.0))
+               (at-token (cat " at token " (str x))) (k (core/make-sampler point target)) (accept (core/kernel-accept k))
+               (residual (core/kernel-residual k)) (mass (core/kernel-mass k)) (kf (core/make-sampler flat target))
+               (lower (with (core/kernel-accept kf) x (f64- (at (core/kernel-accept kf) x) 0.1)))
+               (kl (core/make-kernel lower (core/kernel-residual kf) (core/kernel-mass kf)))
+               ;; 0.0125 of the output moves from token x to the residual, which returns a part of it to token x.
+               (error (f64- (core/output-error flat target kl) (f64* 0.025 (f64- 1.0 (at (core/kernel-residual kf) x))))))
+          (wrong (cat "residual" at-token) point target
+            (core/make-kernel accept (with residual x (f64+ (at residual x) 0.01)) mass) "residual is not normalized")
+          (wrong (cat "residual NaN" at-token) point target
+            (core/make-kernel accept (with residual x nan) mass) "residual entry is not a probability")
+          (wrong (cat "residual though draft = target" at-token) flat flat
+            (core/make-kernel (f64-vec-make 8 1.0) (core/point-mass 8 x) 0.0) "residual is not empty though the draft equals the target")
+          (wrong (cat "acceptance NaN" at-token) point target
+            (core/make-kernel (with accept x nan) residual mass) "acceptance probability is not in [0, 1]")
+          (wrong (cat "target NaN" at-token) point (with target x nan) k "draft or target is not a probability distribution")
+          (expect-prefix (cat "low acceptance" at-token) (core/kernel-error flat target kl) "output differs from the target: L1 = ")
+          (require (and (f64< error 1.0e-14) (f64> error -1.0e-14)) (cat "wrong output error" at-token))
+          (check-tokens (fx+ x 1)))))
+
+  ;; Each use of the limit 1e-12 accepts half of it and rejects twice as much, and thus also 1e-10.
+  (def- check-limits () -> bool
+    (let* ((point (core/point-mass 8 3)) (target (core/mc-target)) (k (core/make-sampler point target)) (accept (core/kernel-accept k))
+           (residual (core/kernel-residual k)) (mass (core/kernel-mass k))
+           (norm (lambda ((d f64)) -> (? str)
+                   (core/kernel-error point target (core/make-kernel accept (scale residual (f64+ 1.0 d)) mass))))
+           (total (lambda ((d f64)) -> (? str)
+                    (core/kernel-error point target (core/make-kernel accept residual (f64* mass (f64+ 1.0 d))))))
+           ;; Token 3 has the acceptance probability 0.25, so a relative change d of it moves the output by 0.5 d.
+           (output (lambda ((d f64)) -> (? str)
+                     (core/kernel-error point target (core/make-kernel (scale accept (f64- 1.0 (f64* 2.0 d))) residual mass))))
+           (sum (lambda ((d f64)) -> (? str)
+                  (let ((v (scale target (f64+ 1.0 d)))) (core/kernel-error point v (core/make-sampler point v))))))
+      (expect "residual within the limit" (norm 5.0e-13) nil)
+      (expect "residual beyond the limit" (norm 2.0e-12) "residual is not normalized")
+      (expect "residual scaled by 1 + 1e-10" (norm 1.0e-10) "residual is not normalized")
+      (expect "mass within the limit" (total 5.0e-13) nil)
+      (expect "mass beyond the limit" (total 2.0e-12) "residual mass is inexact")
+      (expect "mass scaled by 1 + 1e-10" (total 1.0e-10) "residual mass is inexact")
+      (expect "output within the limit" (output 5.0e-13) nil)
+      (expect-prefix "output beyond the limit" (output 2.0e-12) "output differs from the target: L1 = ")
+      (expect "target within the limit" (sum 5.0e-13) nil)
+      (expect "target beyond the limit" (sum 2.0e-12) "draft or target is not a probability distribution")))
+
+  ;; Extreme cases that must exist: label, probability of token 3 under draft and target, and mass of the residual. The
+  ;; numbers were computed apart from the core with rational arithmetic, so that no case can become a milder one.
+  (struct Edge (label str) (draft f64) (target f64) (mass f64))
+
+  ;; All of them in order.
+  (def- edges () -> (list Edge)
+    (list (make-edge "p_d = 1 - 1e-6" 1.0 0.999999 1.0000000000287557e-6)
+          (make-edge "p_d = 1" 1.0 1.0 0.0)
+          (make-edge "p_d = 0" 1.0 0.0 1.0)
+          (make-edge "p_d = 1 - 2^-50" 1.0 0.9999999999999991 8.881784197001252e-16)
+          (make-edge "p_d = 1 and subnormal residual" 1.0 1.0 3.5e-323)
+          (make-edge "peaked draft = target" 0.999999 0.999999 0.0)
+          (make-edge "uniform draft = target" 0.125 0.125 0.0)
+          (make-edge "disjoint" 0.25 0.0 1.0)
+          (make-edge "uniform target, point draft" 1.0 0.125 0.875)
+          (make-edge "uniform target, peaked draft" 0.999999 0.125 0.874999)
+          (make-edge "peaked target, uniform draft" 0.125 0.999999 0.874999)))
+
+  ;; Every extreme case has the expected numbers and a correct kernel that also samples correctly.
+  (def- check-edges ((cases (list core/EdgeCase)) (expected (list Edge))) -> bool
+    (if (null cases) (require (null expected) "an extreme case is missing")
+      (let* ((e (car cases)) (label (core/edgecase-label e)) (draft (core/edgecase-draft e)) (target (core/edgecase-target e))
+             (k (core/make-sampler draft target)))
+        (require (and (not (null expected)) (equal (edge-label (car expected)) label)) (cat "unexpected case " label))
+        (require (f64= (at draft 3) (edge-draft (car expected))) (cat label ": draft probability is " (str (at draft 3))))
+        (require (f64= (at target 3) (edge-target (car expected))) (cat label ": target probability is " (str (at target 3))))
+        (require (near (core/kernel-mass k) (edge-mass (car expected))) (cat label ": residual mass is " (str (core/kernel-mass k))))
+        (expect label (core/kernel-error draft target k) nil)
+        (expect label (core/counts-error draft target (core/simulate 11 draft k 20000) 20000) nil)
+        (check-edges (cdr cases) (cdr expected)))))
+
+  ;; Random trials count both kinds of draft, and fewer or more than n of either kind are an error.
+  (def- check-trials () -> bool
+    (let ((one (core/random-trials 1 1)) (three (core/random-trials 1 3))
+          (ran (lambda ((points i64) (generals i64)) -> (? str) (core/trial-error (core/make-trials nil 0.0 points generals) 3))))
+      (require (and (fx= (core/trials-point-count one) 1) (fx= (core/trials-general-count one) 1)) "one trial must run both drafts")
+      (require (and (fx= (core/trials-point-count three) 3) (fx= (core/trials-general-count three) 3)) "three trials must run both drafts")
+      (expect "one trial" (core/trial-error one 1) nil)
+      (expect "all trials" (ran 3 3) nil)
+      (expect "no point-mass trials" (ran 0 3) "0 point-mass trials ran instead of 3")
+      (expect "no general trials" (ran 3 0) "0 general trials ran instead of 3")
+      (expect "missing point-mass trial" (ran 2 3) "2 point-mass trials ran instead of 3")
+      (expect "missing general trial" (ran 3 2) "2 general trials ran instead of 3")
+      (expect "extra point-mass trial" (ran 4 3) "4 point-mass trials ran instead of 3")
+      (expect "extra general trial" (ran 3 4) "4 general trials ran instead of 3")
+      (expect "failed trial" (core/trial-error (core/make-trials "wrong" 0.0 3 3) 3) "wrong")))
+
+  ;; Sum in binary32 of all weights from x on.
+  (def- sum32 ((w f64-vec) (x i64) (sum f64)) -> f64
+    (if (fx= x (len w)) sum (sum32 w (fx+ x 1) (f32-round (f64+ sum (at w x))))))
+
+  ;; Sum of all weights from x on.
+  (def- sum64 ((w f64-vec) (x i64) (sum f64)) -> f64
+    (if (fx= x (len w)) sum (sum64 w (fx+ x 1) (f64+ sum (at w x)))))
+
+  ;; The direct binary32 sum passes. The sum of all weights minus the largest, and degenerate results, do not.
+  (def- check-mass () -> bool
+    (let* ((w (core/peaked-weights)) (direct (core/direct-mass w 0)) (difference (f32-round (f64- (sum32 w 0 0.0) (at w 0))))
+           (exact (sum64 w 1 0.0)) (cancels "binary32 residual mass cancels: "))
+      (expect "direct sum" (core/mass-error w 0 direct) nil)
+      (expect "mass above, within the limit" (core/mass-error w 0 (f64* exact 1.0000005)) nil)
+      (expect "mass below, within the limit" (core/mass-error w 0 (f64* exact 0.9999995)) nil)
+      (expect-prefix "mass above the limit" (core/mass-error w 0 (f64* exact 1.000002)) cancels)
+      (expect-prefix "mass below the limit" (core/mass-error w 0 (f64* exact 0.999998)) cancels)
+      (expect-prefix "difference" (core/mass-error w 0 difference) cancels)
+      (expect-prefix "zero" (core/mass-error w 0 0.0) cancels)
+      (expect-prefix "NaN" (core/mass-error w 0 (f64/ 0.0 0.0)) cancels)
+      (expect-prefix "infinity" (core/mass-error w 0 (f64/ 1.0 0.0)) cancels)
+      (expect-prefix "no other token" (core/mass-error (core/point-mass 8 0) 0 0.0) cancels)))
+
+  ;; ---- Rejection sampling: wrong samples ----
+
+  ;; Sample with a kernel for a target.
+  (def- sampled ((draft f64-vec) (target f64-vec) (k core/Kernel)) -> (? str)
+    (core/counts-error draft target (core/simulate 7 draft k 50000) 50000))
+
+  ;; The Monte Carlo check alone must find wrong kernels, a wrong target, impossible tokens and a wrong acceptance rate.
+  (def- check-samples () -> bool
+    (let* ((point (core/point-mass 8 3)) (flat (f64-vec-make 8 0.125)) (target (core/mc-target)) (k (core/make-sampler point target))
+           (accept (core/kernel-accept k)) (residual (core/kernel-residual k)) (mass (core/kernel-mass k))
+           (none (f64-vec-make 8 0.0)) (all (f64-vec-make 8 1.0)) (tv "total variation distance is "))
+      (expect "correct samples" (sampled point target k) nil)
+      (expect "correct samples of a uniform draft" (sampled flat target (core/make-sampler flat target)) nil)
+      (expect-prefix "always accepted" (sampled point target (core/make-kernel all residual mass)) tv)
+      (expect-prefix "never accepted" (sampled point target (core/make-kernel none residual mass)) tv)
+      (expect-prefix "residual without normalization" (sampled point target (core/make-kernel accept (scale residual mass) mass)) tv)
+      (expect-prefix "residual with the drafted token" (sampled point target (core/make-kernel accept target mass)) tv)
+      (expect-prefix "wrong target" (sampled point flat k) tv)
+      (expect "impossible token" (core/counts-error point point (vec 1 0 0 49999 0 0 0 0 50000 0) 50000) (cat tv "nan"))
+      (expect-prefix "needless rejections" (sampled flat flat (core/make-kernel (scale all 0.5) flat 0.0)) "acceptance rate is ")
+      (expect "empty residual" (sampled point target (core/make-kernel accept none 0.0)) "the sampler drew no token")))
+
+  ;; Check exact counts: 8 tokens, accepted draws and draws without a token.
+  (def- counted ((label str) (draft f64-vec) (target f64-vec) (draws i64) (counts (vec i64)) (expected (? str))) -> bool
+    (expect label (core/counts-error draft target counts draws) expected))
+
+  ;; The same for an error that ends with a number.
+  (def- miscounted ((label str) (draws i64) (counts (vec i64)) (prefix str)) -> bool
+    (expect-prefix label (core/counts-error (core/point-mass 8 3) (core/mc-target) counts draws) prefix))
+
+  ;; Counts must be nonnegative and add up exactly to a positive number of draws. Most of these errors are too small for
+  ;; the statistics. Counts of 2^59 = 576460752303423488 make a plain sum of fixnums wrap at 2^60.
+  (def- check-conservation () -> bool
+    (let* ((point (core/point-mass 8 3)) (last (core/point-mass 8 7)) (target (core/mc-target))
+           (seven (f64-vec-from-list '(0.05 0.10 0.15 0.25 0.30 0.10 0.05 0.0)))
+           (shifted (f64-vec-from-list '(0.0 0.05 0.10 0.15 0.25 0.30 0.10 0.05))) (mismatch "sample count does not match draws"))
+      (counted "exact counts" point target 50000 (vec 2500 5000 7500 12500 15000 5000 1500 1000 12500 0) nil)
+      (counted "49,999 draws" point target 50000 (vec 2500 5000 7500 12499 15000 5000 1500 1000 12500 0)
+        mismatch)
+      (counted "50,001 draws" point target 50000 (vec 2500 5000 7500 12501 15000 5000 1500 1000 12500 0)
+        mismatch)
+      (counted "one draw without a token" point target 50000 (vec 2500 5000 7500 12499 15000 5000 1500 1000 12500 1)
+        "the sampler drew no token")
+      (counted "negative count" point shifted 50000 (vec -1 2501 5000 7500 12500 15000 5000 2500 7500 0) "a token count is negative")
+      (counted "negative last count" point seven 50000 (vec 2500 5000 7500 12500 15000 5000 2500 -1 12500 0) "a token count is negative")
+      (counted "0 draws" point target 0 (vec 0 0 0 0 0 0 0 0 0 0) "number of draws 0 is not positive")
+      (counted "0 draws with counts" point target 0 (vec 2500 5000 7500 12500 15000 5000 1500 1000 12500 0) "number of draws 0 is not positive")
+      (counted "-1 draws" point target -1 (vec 0 0 0 0 0 0 0 0 0 0) "number of draws -1 is not positive")
+      (counted "sum 2^61 + 50,000" point target 50000
+        (vec 576460752303425988 576460752303428488 576460752303430988 576460752303435988 15000 5000 1500 1000 12500 0) mismatch)
+      (counted "sum 2^60" point target 50000 (vec 576460752303423488 576460752303423488 0 0 0 0 0 0 12500 0) mismatch)
+      ;; The first count fits, and a plain sum of all four wraps to exactly 2^60 - 1.
+      (counted "sum 2^61 + 2^60 - 1 of 2^60 - 1 draws" point target 1152921504606846975
+        (vec 1152921504606846975 1152921504606846975 1152921504606846975 2 0 0 0 0 0 0) mismatch)
+      (counted "negative count after too many" point seven 50000 (vec 2501 5000 7500 12500 15000 5000 2500 -1 12500 0) mismatch)
+      (counted "no accepted draw" last seven 50000 (vec 2500 5000 7500 12500 15000 5000 2500 0 0 0) nil)
+      (counted "accepted count -1" last seven 50000 (vec 2500 5000 7500 12500 15000 5000 2500 0 -1 0)
+        "accepted count -1 is not in [0, 50000]")
+      (counted "all draws accepted" point point 50000 (vec 0 0 0 50000 0 0 0 0 50000 0) nil)
+      (counted "accepted count 50,001" point point 50000 (vec 0 0 0 50000 0 0 0 0 50001 0) "accepted count 50001 is not in [0, 50000]")))
+
+  ;; The tolerance is 0.015 for 50,000 draws and 0.03 for a quarter of them, for the total variation distance and for the
+  ;; acceptance rate.
+  (def- check-tolerance () -> bool
+    (let ((point (core/point-mass 8 3)) (target (core/mc-target)) (tv "total variation distance is ") (rate "acceptance rate is "))
+      (counted "distance 0.014" point target 50000 (vec 3200 4300 7500 12500 15000 5000 1500 1000 12500 0) nil)
+      (miscounted "distance 0.016" 50000 (vec 3300 4200 7500 12500 15000 5000 1500 1000 12500 0) tv)
+      (counted "rate 0.264" point target 50000 (vec 2500 5000 7500 12500 15000 5000 1500 1000 13200 0) nil)
+      (counted "rate 0.236" point target 50000 (vec 2500 5000 7500 12500 15000 5000 1500 1000 11800 0) nil)
+      (miscounted "rate 0.266" 50000 (vec 2500 5000 7500 12500 15000 5000 1500 1000 13300 0) rate)
+      (miscounted "rate 0.234" 50000 (vec 2500 5000 7500 12500 15000 5000 1500 1000 11700 0) rate)
+      (counted "distance 0.028" point target 12500 (vec 975 900 1875 3125 3750 1250 375 250 3125 0) nil)
+      (miscounted "distance 0.032" 12500 (vec 1025 850 1875 3125 3750 1250 375 250 3125 0) tv)))
+
+  ;; ---- Command line ----
+
+  ;; Require exit-2 errors with exact messages.
+  (def- check-bad ((cases (list (pair str (list str))))) -> bool
+    (if (null cases) t
+      (let ((expected (car (car cases))) (args (cdr (car cases))))
+        (match (core/parse-args args)
+          ((core/Bad message) (expect (string-join args " ") message expected))
+          (else (require nil (cat "accepted " (string-join args " ")))))
+        (check-bad (cdr cases)))))
+
+  ;; Require a configuration.
+  (def- check-good ((args (list str)) (expected core/Config)) -> bool
+    (match (core/parse-args args)
+      ((core/Run config) (require (equal config expected) (cat "wrong configuration for " (string-join args " "))))
+      (else (require nil (cat "rejected " (string-join args " "))))))
+
+  ;; Require help.
+  (def- check-help ((args (list str))) -> bool
+    (match (core/parse-args args)
+      ((core/Help) t)
+      (else (require nil (cat "no help for " (string-join args " "))))))
+
+  ;; Error for a value outside of a range.
+  (def- out-of-range ((key str) (hi str) (text str)) -> (pair str (list str))
+    (cons (cat "option " key " needs an integer from 1 to " hi ", not '" text "'") (list key text)))
+
+  ;; Defaults, limits, both spellings, and every kind of bad argument.
+  (def- check-arguments () -> bool
+    (check-good nil (core/make-config 50000 256 1000 50000 20261218))
+    (check-good '("--steps" "1" "--blocks=1" "--trials" "1" "--draws=1000" "--seed" "1") (core/make-config 1 1 1 1000 1))
+    (check-good '("--seed=1000000000000000000" "--draws" "10000000" "--trials=1000000" "--blocks" "4096" "--steps=1000000")
+      (core/make-config 1000000 4096 1000000 10000000 1000000000000000000))
+    (check-good '("--steps" "0007") (core/make-config 7 256 1000 50000 20261218))
+    (check-help '("--help")) (check-help '("-h")) (check-help '("--steps" "5" "--help"))
+    (check-bad
+      (list (out-of-range "--steps" "1000000" "0") (out-of-range "--steps" "1000000" "-1") (out-of-range "--steps" "1000000" "1000001")
+            (out-of-range "--steps" "1000000" "+5") (out-of-range "--steps" "1000000" "5 ") (out-of-range "--steps" "1000000" "5x")
+            (out-of-range "--steps" "1000000" "1e3") (out-of-range "--steps" "1000000" "0x10") (out-of-range "--steps" "1000000" "1.5")
+            (out-of-range "--steps" "1000000" "1,000") (out-of-range "--steps" "1000000" "") (out-of-range "--steps" "1000000" "--blocks")
+            (out-of-range "--blocks" "4096" "4097") (out-of-range "--blocks" "4096" "0") (out-of-range "--trials" "1000000" "1000001")
+            (out-of-range "--trials" "1000000" "-0") (out-of-range "--seed" "1000000000000000000" "0")
+            (out-of-range "--seed" "1000000000000000000" "1000000000000000001")
+            (out-of-range "--seed" "1000000000000000000" "18446744073709551617")
+            (out-of-range "--seed" "1000000000000000000" "99999999999999999999999999999999999999999999")
+            (cons "option --draws needs an integer from 1000 to 10000000, not '999'" '("--draws" "999"))
+            (cons "option --draws needs an integer from 1000 to 10000000, not '10000001'" '("--draws=10000001"))
+            (cons "option --steps needs an integer from 1 to 1000000, not ''" '("--steps="))
+            (cons "option --steps needs a value" '("--steps"))
+            (cons "option --seed needs a value" '("--steps" "5" "--seed"))
+            (cons "option --steps is repeated" '("--steps" "5" "--steps" "5"))
+            (cons "option --steps is repeated" '("--steps=5" "--steps"))
+            (cons "option --help is repeated" '("-h" "--help"))
+            (cons "unexpected argument: --bogus" '("--bogus"))
+            (cons "unexpected argument: --bogus" '("--help" "--bogus"))
+            (cons "unexpected argument: --help=1" '("--help=1"))
+            (cons "unexpected argument: --step" '("--step" "5"))
+            (cons "unexpected argument: --Steps=5" '("--Steps=5"))
+            (cons "unexpected argument: 5" '("5"))
+            (cons "unexpected argument: " '(""))
+            (cons "unexpected argument: --" '("--")))))
+
+  ;; ---- Full run ----
+
+  ;; Exact output of a run without options.
+  (def default-text () -> str
+    (cat "=== AlienServe Host-Math Invariant Checks ===\n"
+         "[PASS] Verification 1 (Radix KV 5-State Model): 50,000 randomized ops, 0 conservation violations, 100% block recovery (256/256)\n"
+         "       6,932 arrivals (4,471 shared a prefix), 24,028 allocations, 5,864 commits, 5,710 evictions, 6,932 completions, 18,164 fence releases\n"
+         "[PASS] Verification 2 (Point-Mass Leviathan/Chen): 1,000 point-mass and 1,000 general trials, analytic L1_max=4.399150314859934e-16, 50,000 MC TVD=0.0035"
+         " (uniform draft 0.0032), 11 edge cases, peaked FP32 direct rem_sum=6.814551056777418e-7\n"
+         "=== ALL 2 / 2 VERIFICATION SUITES PASSED ===\n"))
+
+  ;; Run everything. The text also proves that the run evicted, shared and released blocks.
+  (def checks () -> bool
+    (check-random)
+    (check-partition)
+    (check-tree)
+    (check-transitions)
+    (sweep 3 (core/kv-init 24) 1000)
+    (check-sizes '(1 2 3 7 32 257))
+    (check-drain)
+    (check-kernels)
+    (check-tokens 0)
+    (check-limits)
+    (check-edges (core/edge-cases) (edges))
+    (check-trials)
+    (check-mass)
+    (check-samples)
+    (check-conservation)
+    (check-tolerance)
+    (check-arguments)
+    (let ((r (core/verify (core/default-config))))
+      (require (and (core/report-ok r) (equal (core/report-err r) "")) (core/report-err r))
+      (require (equal (core/report-out r) (default-text)) (cat "output of the full run:\n" (core/report-out r))))))

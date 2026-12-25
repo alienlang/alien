@@ -17,6 +17,9 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
 - The [AlienDiffusion checkpoint verifier](designs/ml/alien-diffusion-design.md) is now pure Alien and needs no Python.
   It refuses symbolic links inside checkpoints and malformed manifests, and replaces its output file atomically.
 
+- The [AlienServe invariant checks](ml-serve.md) for the radix KV cache and speculative sampling are now pure Alien and
+  need no Python or NumPy. They check the cache after every operation instead of every 100th.
+
 - Trimmed the [AlienTouch](touch.md) web bundle by 122 B gzipped and checked all 11 Kit roles against Android's parser.
 
 - Fixed [AudioWorklet](audio-dsp.md) hot swaps allocating boxed timestamps when the sample counter crosses 2^31 or wraps.

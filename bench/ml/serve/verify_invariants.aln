@@ -1,0 +1,23 @@
+#!/usr/bin/env alien-run
+;;; bench/ml/serve/verify_invariants.aln -- Check the mathematics of the AlienServe radix KV cache and of its
+;;; speculative sampling. All logic is in verify_invariants_core.aln. Usage, from the root of the checkout:
+;;;   build/alien-run --lib-dir lib --lib-dir bench/ml/serve bench/ml/serve/verify_invariants.aln [--help]
+(import verify_invariants_core :as core)
+(import result :as res)
+(import result_io :as rio)
+
+;; Write text to standard output and return an exit status. print would ignore a full disk or a closed pipe.
+(def- emit ((text str) (status i64)) -> i64 (!io !try)
+  (match (rio/try-result (lambda () -> bool (write-stdout text)))
+    ((res/Ok _t) status)
+    ((res/Err _e) (print-err "verify_invariants.aln: error: cannot write to standard output") 1)))
+
+;; Run the command line. Status 0 means that all checks passed, 1 a failed check or write, and 2 a bad command line.
+(def xa-cli-main () -> i64 (!io !try)
+  (match (core/parse-args (cdr (sys-argv)))
+    ((core/Help) (emit (core/help-text) 0))
+    ((core/Bad message) (print-err (cat (core/usage-text) "\nverify_invariants.aln: error: " message)) 2)
+    ((core/Run config)
+     (let ((r (core/verify config)))
+       (if (not (core/report-ok r)) (print-err (core/report-err r)))
+       (emit (core/report-out r) (if (core/report-ok r) 0 1))))))
