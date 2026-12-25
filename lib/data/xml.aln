@@ -68,10 +68,10 @@
            (let ((i1 (fx+ i 1)))
              (cond
                ((and (fx< i1 n) (fx> (byte s i1) 32)) i1)
-               ((fx= n (len s)) (bytes-skip-ws s i1))
+               ((fx= n (string-length s)) (bytes-skip-ws s i1))
                (t (bytes-skip-json-ws s i1 n)))))
           ((or (fx= b0 10) (fx= b0 9) (fx= b0 13))
-           (if (fx= n (len s)) (bytes-skip-ws s (fx+ i 1)) (bytes-skip-json-ws s (fx+ i 1) n)))
+           (if (fx= n (string-length s)) (bytes-skip-ws s (fx+ i 1)) (bytes-skip-json-ws s (fx+ i 1) n)))
           (t i)))))
   ;; XML Char permits these scalars, but excludes surrogates and BMP FFFE/FFFF.
   (def- char? ((cp i64)) -> bool
@@ -400,7 +400,7 @@
                   (h (fx+ i k))
                   (bh (u64-and (u64-shr w0 sh) 255)))
              (cond
-               ((u64= bh 60) (values t (strbuf-to-str (if (fx= k 0) out (push-u64-k-xml! out w0 k))) h))
+               ((u64= bh 60) (values t (strbuf-to-str (cond ((fx= k 0) out) ((fx= k 1) (strbuf-push-byte! out (byte s i))) (t (strbuf-push-slice! out s i h)))) h))
                ((u64= bh 38)
                 (let ((p (fx+ h 1)))
                   (cond
@@ -436,7 +436,7 @@
                                  (cp (fxor (fxshl h0 12) (fxor (fxshl h1 8) (fxor (fxshl h2 4) h3)))))
                             (if (and (fx< (fxor h0 (fxor h1 (fxor h2 h3))) 16)
                                      (fx>= cp 2048) (or (fx<= cp 55295) (and (fx>= cp 57344) (fx<= cp 65533))))
-                              (let (((o1 !strbuf) (if (fx= k 0) out (push-u64-k-xml! out w0 k))))
+                              (let (((o1 !strbuf) (cond ((fx= k 0) out) ((fx= k 1) (strbuf-push-byte! out (byte s i))) (t (strbuf-push-slice! out s i h)))))
                                 (read-text-rewritten
                                   (strbuf-push-byte! (strbuf-push-u16! o1 (fxor (fxor 224 (fxshr cp 12)) (fxshl (fxor 128 (fxand (fxshr cp 6) 63)) 8))) (fxor 128 (fxand cp 63)))
                                   s (fx+ p 7) n))
@@ -579,7 +579,7 @@
                  (t (scan-cdata-clean s (fx+ i 1) n)))))))
   ;; The first double hyphen must be the start of the closing delimiter (single-pass SWAR fast path skips string-find + plain-end-raw).
   (def- read-comment ((s str) (i i64) (left i64)) -> (values (? XmlNode) str i64 i64)
-    (let* ((start (fx+ i 4)) (n (len s)) (fast (scan-cmt-clean s start n)))
+    (let* ((start (fx+ i 4)) (n (string-length s)) (fast (scan-cmt-clean s start n)))
       (if (fx>= fast 0)
         (values (XComment (if (fx= start fast) "" (sub s start fast))) "" (fx+ fast 3) left)
         (let ((stop (string-find s "--" start)))
@@ -590,7 +590,7 @@
             (values nil "xml: invalid or unterminated comment" 0 0))))))
   ;; Stop at the first CDATA delimiter without interpreting references (single-pass SWAR fast path skips string-find + plain-end-raw).
   (def- read-cdata ((s str) (i i64) (left i64)) -> (values (? XmlNode) str i64 i64)
-    (let* ((start (fx+ i 9)) (n (len s)) (fast (scan-cdata-clean s start n)))
+    (let* ((start (fx+ i 9)) (n (string-length s)) (fast (scan-cdata-clean s start n)))
       (if (fx>= fast 0)
         (values (XCData (if (fx= start fast) "" (sub s start fast))) "" (fx+ fast 3) left)
         (let ((stop (string-find s "]]>" start)))
@@ -1548,10 +1548,11 @@
                                           (fx* (bytes-u32-at s (fx+ nx1 30)) 131)) 16777619) 23) 511)
                 (xml-hash-pfx s nx1 n)))
            (v (vec-ref avv h)))
-      (if (and (not (null v)) (eq (alval-scope v) scope) (fx<= (alval-acost v) lim) (string-eq-at s nx1 (alval-src v)))
-        v
-        (let ((v2 (vec-ref avv (fxand (fx+ h 1) 511))))
-          (if (and (not (null v2)) (eq (alval-scope v2) scope) (fx<= (alval-acost v2) lim) (string-eq-at s nx1 (alval-src v2))) v2 nil)))))
+      (cond
+        ((null v) nil)
+        ((and (eq (alval-scope v) scope) (fx<= (alval-acost v) lim) (string-eq-at s nx1 (alval-src v))) v)
+        (t (let ((v2 (vec-ref avv (fxand (fx+ h 1) 511))))
+             (if (and (not (null v2)) (eq (alval-scope v2) scope) (fx<= (alval-acost v2) lim) (string-eq-at s nx1 (alval-src v2))) v2 nil))))))
   ;; Forward-order 6-GPR-param / 4-GPR-return attribute parser + NS resolver (jend>=0 ok, -1 err, -2 fallback; zero TLS spills!).
   (def- read-ns-attrs-fast ((env NsEnv) (i i64) (left i64) (rcp i64) (scope NsScope) (ca (? NsFast))) -> (values i64 (list XmlAttr) (list XmlNsAttr) i64)
     (let* ((s (nsenv-s env)) (n (nsenv-n env)) (b0 (if (fx< i n) (byte s i) -1)))
@@ -1622,7 +1623,7 @@
                                 (let ((rk (xmlattr-name ra)))
                                   (if (and (not (eq rk (alval-a0nm avt))) (raw-attr-dup? (alval-rattrs avt) rk (string-length rk)))
                                     (values -1 nil nil 0)
-                                    (values (fx- (fx+ nx1 (len (alval-src avt))) (if (fx= (alval-kind avt) 1) 2 1))
+                                    (values (fx- (fx+ nx1 (string-length (alval-src avt))) (if (fx= (alval-kind avt) 1) 2 1))
                                             (cons ra (alval-rattrs avt)) (cons xa (alval-xattrs avt))
                                             (fx- (fx- left 1) (alval-acost avt)))))
                                 (bind (jend rt xt l1)
@@ -1668,7 +1669,7 @@
                 (t (open-ns-err "xml: malformed start tag" scope)))))))))
   ;; Finishes a leaf element (with optional single text node) into (values raw-node ns-elem).
   (def- make-ns-leaf ((rname str) (xnm XmlName) (xattrs (list XmlNsAttr)) (body str)) -> (values XmlNode XmlNsElem)
-    (let ((raw (XElem rname nil (if (fx= (len body) 0) nil (list (XText body)))))) (values raw (make-xmlnselem xnm xattrs nil raw))))
+    (let ((raw (XElem rname nil (if (fx= (string-length body) 0) nil (list (XText body)))))) (values raw (make-xmlnselem xnm xattrs nil raw))))
   ;; Builds a closed element from reversed child accumulators, preserving original raw attributes on xmlnselem-source.
   (def- close-ns-elem ((cur NsParseFrame) (rrev (list XmlNode)) (nrev (list XmlNsElem)) (pending (list str))) -> (values XmlNode XmlNsElem)
     (let* ((rkids0 (if (null pending) rrev (flush-text pending rrev)))
@@ -1771,25 +1772,22 @@
                                    (qv (if (fx> cend0 cstart) (qv-hit-fast (nsfast-eqv ca) s cstart cend0 scope) nil)))
                               (if (and (not (null qv)) (fx= eb 62) (fx> rest 0) (fx< (fx+ cend0 1) n)
                                        (or (not (fx= (byte s (fx+ cend0 1)) 60))
-                                           (and (fx< (fx+ cend0 10) n) (u64= (bytes-u64-at s (fx+ cend0 1)) 4707459271952638268) (fx= (byte s (fx+ cend0 9)) 91))))
+                                           (and (fx< (fx+ cend0 2) n) (fx= (byte s (fx+ cend0 2)) 33))))
                                 (read-ns-leaf-fast env (fx+ cend0 1) (qnval-raw qv) (qnval-xnm qv) (fx- cend0 cstart) rest)
                                 (bind (knd cn cattrs cxnm cxattrs cloc nx0 rem0)
-                                  (let ((av (if (and (not (null qv)) (ws? eb) (fx< depth (xmlopts-depth o)))
-                                              (let ((v (vec-ref (nsfast-av ca) (xml-hash-pfx s cend0 n))))
-                                                (if (and (not (null v)) (eq (alval-scope v) scope) (fx<= (alval-acost v) rest) (string-eq-at s cend0 (alval-src v))) v nil))
-                                              nil)))
-                                    (cond
-                                      ((and (not (null av)) (not (null qv)))
-                                       (values (alval-kind av) (qnval-raw qv) (alval-rattrs av) (qnval-xnm qv) (alval-xattrs av) scope
-                                         (fx+ cend0 (string-length (alval-src av))) (fx- rest (alval-acost av))))
-                                      ((and (not (null qv)) (ws? eb) (fx< depth (xmlopts-depth o)))
-                                       (bind (j ra xa l0) (read-ns-attrs-fast env cend0 rest (xmlopts-attrs o) scope ca)
-                                         (if (fx< j 0) (if (fx= j -1) (open-ns-err "" scope) (open-ns-tag env i cend0 col0 (fx+ depth 1) rest scope ca))
-                                           (let* ((jb (if (fx< j n) (byte s j) -1))
-                                                  (k1 (cond ((fx= jb 62) 2) ((and (fx= jb 47) (fx< (fx+ j 1) n) (fx= (byte s (fx+ j 1)) 62)) 1) (t 0))))
-                                             (if (fx= k1 0) (open-ns-err "" scope)
-                                               (values k1 (qnval-raw qv) ra (qnval-xnm qv) xa scope (if (fx= k1 2) (fx+ j 1) (fx+ j 2)) l0))))))
-                                      (t (open-ns-tag env i cend0 col0 (fx+ depth 1) rest scope ca))))
+                                  (if (and (not (null qv)) (ws? eb))
+                                    (let ((av (let ((v (vec-ref (nsfast-av ca) (xml-hash-pfx s cend0 n))))
+                                                (if (and (not (null v)) (eq (alval-scope v) scope) (fx<= (alval-acost v) rest) (string-eq-at s cend0 (alval-src v))) v nil))))
+                                      (if (not (null av))
+                                        (values (alval-kind av) (qnval-raw qv) (alval-rattrs av) (qnval-xnm qv) (alval-xattrs av) scope
+                                          (fx+ cend0 (string-length (alval-src av))) (fx- rest (alval-acost av)))
+                                        (bind (j ra xa l0) (read-ns-attrs-fast env cend0 rest (xmlopts-attrs o) scope ca)
+                                          (if (fx< j 0) (if (fx= j -1) (open-ns-err "" scope) (open-ns-tag env i cend0 col0 (fx+ depth 1) rest scope ca))
+                                            (let* ((jb (if (fx< j n) (byte s j) -1))
+                                                   (k1 (cond ((fx= jb 62) 2) ((and (fx= jb 47) (fx< (fx+ j 1) n) (fx= (byte s (fx+ j 1)) 62)) 1) (t 0))))
+                                              (if (fx= k1 0) (open-ns-err "" scope)
+                                                (values k1 (qnval-raw qv) ra (qnval-xnm qv) xa scope (if (fx= k1 2) (fx+ j 1) (fx+ j 2)) l0)))))))
+                                    (open-ns-tag env i cend0 col0 (fx+ depth 1) rest scope ca))
                                   (cond
                                     ((fx= knd 0) (values -1 nil nil 0))
                                     ((fx= knd 1) (let ((rw (XElem cn cattrs nil))) (values nx0 rw (make-xmlnselem cxnm cxattrs nil rw) rem0)))

@@ -1027,11 +1027,11 @@
                      (pb-k7-run-end src tv (fx+ i 2) (fx+ end 9) (fx- rem 9) tlim)
                      (values i end rem))))
                 (t (values i end rem)))))))))
-  ;; One-way 6-param self-tail-recursive ~1920B soft-cap L1D-hot wire-run chunk flusher (zero mutual recursion).
+  ;; One-way 6-param self-tail-recursive ~2560B soft-cap L1D-hot wire-run chunk flusher (>=2048B AVX-512 copy path, <<32KiB L1D).
   (def- pb-k7-chunks! ((sb !strbuf) (src str) (tv i64-vec) (i i64) (rem i64) (tpos i64)) -> !strbuf
     (let ((tlen (fxand tpos 268435455)) (pos (fxshr tpos 28)))
       (if (fx>= i tlen) sb
-        (bind ((ni i64) (ne i64) (nr i64)) (pb-k7-run-end src tv i pos rem (fxor tlen (fxshl (fx+ pos 1920) 28)))
+        (bind ((ni i64) (ne i64) (nr i64)) (pb-k7-run-end src tv i pos rem (fxor tlen (fxshl (fx+ pos 2560) 28)))
           (if (and (fx> ni i) (fx< ne 134217728))
             (pb-k7-chunks! (strbuf-push-slice! sb src pos ne) src tv ni nr (fxor tlen (fxshl ne 28)))
             (pb-tape-emit-loop sb src tv i tlen rem))))))
