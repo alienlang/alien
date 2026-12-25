@@ -1,0 +1,992 @@
+#!/usr/bin/env alien-run
+;;; tests/ml/llm/gpt_oss_tokenize_test.aln -- Exhaustive regression suite for bench/ml/llm/gpt_oss_tokenize.aln.
+;;;
+;;; Covers:
+;;;   - Pure (--caps none) unit, parity, CLI, and /proc parser checks in gpt_oss_tokenize_core_checks.aln
+;;;   - Strict builds (--strict-types -O2 --verify-ir; --caps none on core and core checks)
+;;;   - Compiled ELF and alien-run end-to-end parity (plain, --harmony default/low/medium/high, decode +65/CRLF,
+;;;     duplicate model.vocab/added_tokens file-order IDs, missing-vocab errors, and live python3 parity)
+;;;   - Timed O(N) scaling (3 x 50,000-char hostile chunks < 500 ms)
+;;;   - Compiled-ELF bind-mounted /proc tests (valid, poisoned, missing fdinfo, empty /proc, and spoofed
+;;;     SystemVersion.plist marker under unshare -r -m + chroot)
+;;;   - Locked 000/600/444 cwd parent tests and 0555 unwritable output dir preflight
+;;;   - Closed stdio (0<&- 1>&- and 2>&-), symlink/FIFO/dir input & output rejections, umask 0 -> 0644
+;;;   - RLIMIT_FSIZE exact boundaries (N vs N-1 on encode/decode/--help, >, >>, 1<>, /dev/full, EPIPE, stderr fsize=0)
+;;;   - strace fault-injection cleanup (fsync, fdatasync, pread64 tok/prompts/readback + corrupt readback, pwrite64,
+;;;     renameat2, > 2 MiB multi-chunk readback final-chunk verification, and concurrent temp substitution)
+;;;   - Startup tool preflight (strace, bash, prlimit, unshare -r -m, chroot, python3, setpriv) and exact skip-count banner
+;;;
+;;; Usage from checkout root:
+;;;   build/alien-run --lib-dir lib --lib-dir bench/ml/llm --lib-dir tests/ml/llm tests/ml/llm/gpt_oss_tokenize_test.aln
+(import gpt_oss_tokenize_core :as core)
+(import gpt_oss_tokenize_core_checks :as checks)
+(import sh :as sh)
+
+(type StrList (list str))
+(type EnvPairs (list (pair str (? str))))
+(type ExecRes (tuple i64 str str))
+
+;; Shared test fixture paths and command prefix (compiled ELF or alien-run).
+(struct Ctx (root str) (tok str) (prompts str) (cmd StrList) (env EnvPairs))
+
+;; Optional host tools preflighted once at suite startup (strictly respecting current PATH).
+(struct Tools (strace (? str)) (bash (? str)) (prlimit (? str)) (unshare (? str))
+              (chroot (? str)) (python3 (? str)) (setpriv (? str)) (is-root bool))
+
+;; ---- Core Assertions, Tool Preflight & Helpers ----
+
+;; Raises immediately with a clear label when a check fails.
+(def- require ((ok bool) (label str)) -> bool
+  (if ok t (error (cat "gpt_oss_tokenize_test: " label))))
+
+;; Prints a standardized AGENTS.md:22 skip line and returns 1 skipped check.
+(def- skip-check ((check str) (tool str)) -> i64 !io
+  (print (cat "[SKIP] " check ": " tool " not found"))
+  1)
+
+;; Runs a setup/helper command and requires exit status 0.
+(def- tool! ((argv StrList)) -> bool !exec
+  (let ((r (sh/exec-cmd argv "")))
+    (require (fx= (at r 0) 0) (cat (string-join argv " ") " failed: " (at r 2)))))
+
+;; Joins a relative path beneath the test root.
+(def- in-root ((c Ctx) (rel str)) -> str
+  (cat (ctx-root c) "/" rel))
+
+;; Prepends wrapper words (timeout, prlimit, strace, sh -c, etc.) in front of ctx-cmd.
+(def- under ((c Ctx) (words StrList)) -> Ctx
+  (make-ctx (ctx-root c) (ctx-tok c) (ctx-prompts c) (append words (ctx-cmd c)) (ctx-env c)))
+
+;; Invokes the command under test in cwd with a 60s timeout and LC_ALL=C.UTF-8.
+(def- invoke ((c Ctx) (cwd str) (args StrList)) -> ExecRes !exec
+  (sh/exec-in-dir cwd (ctx-env c)
+    (append (list "timeout" "-k" "2" "60") (append (ctx-cmd c) args)) ""))
+
+;; True when effective uid is 0 (root or inside unshare -r user namespace).
+(def- root-user-p () -> bool !exec
+  (equal (at (sh/exec-cmd (list "id" "-u") "") 1) "0\n"))
+
+;; Resolves an optional tool strictly on current PATH via `command -v`, returning its path or nil.
+(def- path-which ((name str)) -> (? str) !exec
+  (let ((r (sh/exec-cmd (list "/bin/sh" "-c" "command -v \"$1\"" "sh" name) "")))
+    (if (and (fx= (at r 0) 0) (fx> (len (at r 1)) 0))
+      (let* ((s (at r 1))
+             (n (len s)))
+        (if (and (fx> n 0) (fx= (byte s (fx- n 1)) 10)) (sub s 0 (fx- n 1)) s))
+      nil)))
+
+;; Checks whether an optional external probe command succeeds within 15s (AGENTS.md:22 preflight).
+(def- probe-ok? ((argv StrList)) -> bool !exec
+  (fx= (at (sh/exec-cmd (append (list "timeout" "-k" "2" "15") argv) "") 0) 0))
+
+;; Preflights all optional host tools once at startup: strace, bash, prlimit, unshare -r -m, python3, and setpriv.
+(def- preflight-tools ((root str)) -> Tools (!fs !exec)
+  (let* ((probe-dir (cat root "/probeproc"))
+         (s0 (path-which "strace"))
+         (strace-bin (if (and (not (null s0))
+                              (probe-ok? (list s0 "--quiet=all" "-o" "/dev/null"
+                                               "-e" "inject=fsync:error=EIO"
+                                               "-e" "inject=fdatasync:poke_exit=@arg1=21" "--" "true")))
+                       s0 nil))
+         (b0 (path-which "bash"))
+         (bash-bin (if (and (not (null b0)) (probe-ok? (list b0 "-c" "compgen -G / >/dev/null"))) b0 nil))
+         (p0 (path-which "prlimit"))
+         (prlimit-bin (if (and (not (null p0)) (probe-ok? (list p0 "--fsize=64:" "--" "true"))) p0 nil))
+         (py0 (path-which "python3"))
+         (python3-bin (if (and (not (null py0)) (probe-ok? (list py0 "-c" "import json, re"))) py0 nil))
+         (is-root (root-user-p))
+         (sp0 (if is-root (path-which "setpriv") nil))
+         (setpriv-bin (if (and (not (null sp0))
+                               (probe-ok? (list sp0 "--bounding-set=-dac_override,-dac_read_search" "true")))
+                        sp0 nil))
+         (u0 (path-which "unshare"))
+         (c0 (path-which "chroot")))
+    (tool! (list "mkdir" "-p" "--" (cat probe-dir "/self")))
+    (write-file (cat probe-dir "/self/limits") "probe\n")
+    (let* ((unshare-bin
+             (if (and (not (null u0))
+                      (probe-ok? (list u0 "-r" "-m" "/bin/sh" "-c"
+                                       "mount --bind \"$1\" /proc && [ \"$(cat /proc/self/limits)\" = probe ]"
+                                       "sh" probe-dir)))
+               u0 nil))
+           (chroot-bin
+             (if (and (not (null unshare-bin)) (not (null c0))
+                      (probe-ok? (list unshare-bin "-r" "-m" "/bin/sh" "-c"
+                                       "mount -t tmpfs tmpfs \"$1\" && exec \"$2\" / true"
+                                       "sh" probe-dir c0)))
+               c0 nil)))
+      (tool! (list "rm" "-rf" "--" probe-dir))
+      (make-tools strace-bin bash-bin prlimit-bin unshare-bin chroot-bin python3-bin setpriv-bin is-root))))
+
+;; True when every string in xs appears in ys.
+(def- all-in? ((xs StrList) (ys StrList)) -> bool
+  (or (null xs) (and (not (null (member (car xs) ys))) (all-in? (cdr xs) ys))))
+
+;; Verifies directory dir contains exactly the expected filenames (order-independent; no leaked temp files).
+(def- check-dir-entries ((dir str) (want StrList) (label str)) -> bool !fs-ro
+  (let ((ents (sys-readdir-result dir)))
+    (require (and (fx= (length ents) (length want)) (all-in? ents want) (all-in? want ents))
+      (cat label ": dir entries " (format-sexp ents) " != " (format-sexp want)))))
+
+;; Repeats ASCII string piece k times using a pre-sized strbuf.
+(def- repeat-loop ((piece str) (k i64) (out !strbuf)) -> str
+  (if (fx<= k 0) (strbuf-to-str out) (repeat-loop piece (fx- k 1) (strbuf-push-str! out piece))))
+
+;; Builds a string of k copies of piece.
+(def- repeat-str ((piece str) (k i64)) -> str
+  (repeat-loop piece k (strbuf-new (fx* (len piece) k))))
+
+;; Builds the exact literal Harmony header prefix for a given reasoning level (pinned directly against spec).
+(def- harmony-header-literal ((reasoning str)) -> str
+  (cat "<|start|>system<|message|>"
+       "You are ChatGPT, a large language model trained by OpenAI.\n"
+       "Knowledge cutoff: 2024-06\n"
+       "Current date: 2026-12-05\n\n"
+       "Reasoning: " reasoning "\n\n"
+       "# Valid channels: analysis, commentary, final. Channel must be included for every message."
+       "<|end|><|start|>user<|message|>"))
+
+;; ---- 1. End-to-End CLI, Parity, Duplicate-ID & Error Tests ----
+
+;; Exercises --help, bad flags/paths before --help (exit 2), Harmony default/low/medium/high, decode +65/CRLF, and errors.
+(def- check-cli-and-parity ((c Ctx) (tag str)) -> bool (!fs !fs-ro !exec)
+  (let* ((work (in-root c "work"))
+         (odir (in-root c (cat "out_" tag)))
+         (o-plain (cat odir "/plain.txt"))
+         (o-def (cat odir "/def.txt"))
+         (o-low (cat odir "/low.txt"))
+         (o-med (cat odir "/med.txt"))
+         (o-high (cat odir "/high.txt"))
+         (bad-tok (in-root c "bad.json"))
+         (bad-ids (in-root c "bad_ids.txt"))
+         (plus-ids (in-root c "plus_ids.txt"))
+         (bad-utf8 (in-root c "bad_utf8.txt")))
+    (tool! (list "mkdir" "-p" "--" odir))
+    (write-file bad-tok "{\"model\":")
+    (write-file bad-ids "272,abc\n")
+    (write-file plus-ids "+65,272\r\n+0066\r\n")
+    (write-file bad-utf8 (bytes-byte 255))
+    ;; Help exits 0 with exact usage prefix.
+    (let ((r (invoke c work (list "--help"))))
+      (require (and (fx= (at r 0) 0) (string-eq-at (at r 1) 0 "usage: gpt_oss_tokenize.aln encode ") (equal (at r 2) ""))
+        (cat tag ": --help")))
+    (let ((r (invoke c work (list "encode" "--help"))))
+      (require (and (fx= (at r 0) 0) (string-eq-at (at r 1) 0 "usage: gpt_oss_tokenize.aln encode "))
+        (cat tag ": encode --help")))
+    ;; Invalid flags/values/paths validated BEFORE --help -> exit 2.
+    (let ((r1 (invoke c work (list "--bogus" "--help")))
+          (r2 (invoke c work (list "encode" (ctx-tok c) (ctx-prompts c) o-plain "--reasoning" "ultra" "--help")))
+          (r3 (invoke c work (list "encode" (ctx-tok c) (ctx-prompts c) (cat odir "/") "--help")))
+          (r4 (invoke c work (list "encode" (ctx-tok c) (ctx-prompts c) (cat odir "/a\nb"))))
+          (r5 (invoke c work (list "encode" (ctx-tok c) (ctx-prompts c) (cat odir "/.."))))
+          (r6 (invoke c work (list "decode" (ctx-tok c) o-plain "--harmony" "--help")))
+          (r7 (invoke c work nil)))
+      (require (and (fx= (at r1 0) 2) (equal (at r1 1) "")) (cat tag ": --bogus --help exit 2"))
+      (require (and (fx= (at r2 0) 2) (equal (at r2 1) "")) (cat tag ": bad reasoning --help exit 2"))
+      (require (and (fx= (at r3 0) 2) (equal (at r3 1) "")) (cat tag ": trailing slash --help exit 2"))
+      (require (and (fx= (at r4 0) 2) (equal (at r4 1) "")) (cat tag ": newline in out path exit 2"))
+      (require (and (fx= (at r5 0) 2) (equal (at r5 1) "")) (cat tag ": dotdot leaf exit 2"))
+      (require (and (fx= (at r6 0) 2) (equal (at r6 1) "")) (cat tag ": decode --harmony --help exit 2"))
+      (require (and (fx= (at r7 0) 2) (equal (at r7 1) "")) (cat tag ": no args exit 2")))
+    ;; Plain and Harmony default (low) / low / medium / high encode + pinned literal header round-trip.
+    (let ((re0 (invoke c work (list "encode" (ctx-tok c) (ctx-prompts c) o-plain)))
+          (red (invoke c work (list "encode" (ctx-tok c) (ctx-prompts c) o-def "--harmony")))
+          (re1 (invoke c work (list "encode" (ctx-tok c) (ctx-prompts c) o-low "--harmony" "--reasoning" "low")))
+          (re2 (invoke c work (list "encode" (ctx-tok c) (ctx-prompts c) o-med "--harmony" "--reasoning=medium")))
+          (re3 (invoke c work (list "encode" (ctx-tok c) (ctx-prompts c) o-high "--harmony" "--reasoning" "high"))))
+      (require (and (fx= (at re0 0) 0) (equal (at re0 1) "") (equal (at re0 2) "")) (cat tag ": encode plain"))
+      (require (and (fx= (at red 0) 0) (equal (read-file o-def) (read-file o-low)))
+        (cat tag ": encode --harmony default reasoning == low"))
+      (require (and (fx= (at re1 0) 0) (fx= (len (read-file o-low)) 5042)) (cat tag ": encode harmony low"))
+      (require (and (fx= (at re2 0) 0) (fx= (len (read-file o-med)) 5114)) (cat tag ": encode harmony med"))
+      (require (and (fx= (at re3 0) 0) (fx= (len (read-file o-high)) 5066)) (cat tag ": encode harmony high")))
+    (let ((rd0 (invoke c work (list "decode" (ctx-tok c) o-plain)))
+          (rdd (invoke c work (list "decode" (ctx-tok c) o-def)))
+          (rd2 (invoke c work (list "decode" (ctx-tok c) o-med)))
+          (rd3 (invoke c work (list "decode" (ctx-tok c) o-high)))
+          (rdp (invoke c work (list "decode" (ctx-tok c) plus-ids))))
+      (require (and (fx= (at rd0 0) 0) (fx= (len (at rd0 1)) 173) (equal (at rd0 2) "")) (cat tag ": decode plain"))
+      (require (and (fx= (at rdd 0) 0) (string-eq-at (at rdd 1) 0 (harmony-header-literal "low")))
+        (cat tag ": decode harmony default literal header"))
+      (require (and (fx= (at rd2 0) 0) (string-eq-at (at rd2 1) 0 (harmony-header-literal "medium")))
+        (cat tag ": decode harmony medium literal header"))
+      (require (and (fx= (at rd3 0) 0) (fx= (len (at rd3 1)) 1973)
+                    (string-eq-at (at rd3 1) 0 (harmony-header-literal "high")))
+        (cat tag ": decode harmony high literal header"))
+      (require (and (fx= (at rdp 0) 0) (equal (at rdp 1) "Ahello\nB\n")) (cat tag ": decode +65 and CRLF")))
+    ;; Malformed JSON / IDs / UTF-8 / negative & bad-plus IDs fail cleanly with exit 1 and 0 leftover temp files.
+    (let ((neg-ids (cat odir "/neg_ids.txt"))
+          (plus-only (cat odir "/plus_only.txt"))
+          (dplus-ids (cat odir "/dplus_ids.txt")))
+      (write-file neg-ids "-1\n")
+      (write-file plus-only "+\n")
+      (write-file dplus-ids "++1\n")
+      (let ((e1 (invoke c work (list "encode" bad-tok (ctx-prompts c) (cat odir "/fail1.txt"))))
+            (e2 (invoke c work (list "encode" (ctx-tok c) bad-utf8 (cat odir "/fail2.txt"))))
+            (e3 (invoke c work (list "decode" (ctx-tok c) bad-ids)))
+            (e4 (invoke c work (list "decode" (ctx-tok c) neg-ids)))
+            (e5 (invoke c work (list "decode" (ctx-tok c) plus-only)))
+            (e6 (invoke c work (list "decode" (ctx-tok c) dplus-ids))))
+        (require (fx= (at e1 0) 1) (cat tag ": malformed json exit 1"))
+        (require (fx= (at e2 0) 1) (cat tag ": invalid utf8 prompts exit 1"))
+        (require (and (fx= (at e3 0) 1) (equal (at e3 1) "")) (cat tag ": malformed ids exit 1"))
+        (require (and (fx= (at e4 0) 1) (equal (at e4 1) "")) (cat tag ": negative id exit 1"))
+        (require (and (fx= (at e5 0) 1) (equal (at e5 1) "")) (cat tag ": bare + id exit 1"))
+        (require (and (fx= (at e6 0) 1) (equal (at e6 1) "")) (cat tag ": ++1 id exit 1"))))
+    (check-dup-and-missing-e2e c odir tag)
+    (tool! (list "rm" "-rf" "--" odir))))
+
+;; Verifies E2E duplicate IDs in model.vocab & added_tokens (file order last-wins), added_tokens override, and missing vocab error.
+(def- check-dup-and-missing-e2e ((c Ctx) (odir str) (tag str)) -> bool (!fs !fs-ro !exec)
+  (let* ((work (in-root c "work"))
+         (dup-tok (cat odir "/dup_tok.json"))
+         (dup-in (cat odir "/dup_in.txt"))
+         (dup-out (cat odir "/dup_out.txt"))
+         (dup-ids (cat odir "/dup_ids.txt"))
+         (miss-dir (cat odir "/miss"))
+         (miss-tok (cat miss-dir "/miss_tok.json"))
+         (miss-in (cat miss-dir "/miss_in.txt"))
+         (miss-out (cat miss-dir "/miss_out.txt")))
+    (tool! (list "mkdir" "-p" "--" miss-dir))
+    (write-file dup-tok
+      (cat "{\"model\":{\"vocab\":{\"b\":7,\"a\":7,\"x\":300},\"merges\":[]},"
+           "\"added_tokens\":["
+           "{\"content\":\"<|start|>\",\"id\":300},"
+           "{\"content\":\"<|dup|>\",\"id\":300}]}"))
+    (write-file dup-in "<|start|><|dup|>\n")
+    (write-file dup-ids "7,300\n+7,+300\n")
+    (let ((re (invoke c work (list "encode" dup-tok dup-in dup-out)))
+          (rd (invoke c work (list "decode" dup-tok dup-ids))))
+      (require (and (fx= (at re 0) 0) (equal (read-file dup-out) "300,300\n"))
+        (cat tag ": dup added_tokens encode"))
+      (require (and (fx= (at rd 0) 0) (equal (at rd 1) "a<|dup|>\na<|dup|>\n"))
+        (cat tag ": dup vocab+added_tokens file-order decode + override, got " (format-sexp (at rd 1)))))
+    ;; Missing-from-vocab token fails closed cleanly (exit 1, old output untouched, 0 temp files).
+    (write-file miss-tok "{\"model\":{\"vocab\":{\"a\":0,\"b\":1},\"merges\":[\"a b\"]},\"added_tokens\":[]}")
+    (write-file miss-in "ab\n")
+    (write-file miss-out "untouched")
+    (let ((rm (invoke c work (list "encode" miss-tok miss-in miss-out))))
+      (require (fx= (at rm 0) 1) (cat tag ": missing vocab token exit 1"))
+      (require (equal (read-file miss-out) "untouched") (cat tag ": missing vocab preserved old output"))
+      (check-dir-entries miss-dir (list "miss_tok.json" "miss_in.txt" "miss_out.txt")
+        (cat tag ": missing vocab zero temp files")))))
+
+;; Verifies live differential parity against Python 3 on duplicate IDs, added_tokens override, and +65 decode.
+(def- check-python-parity ((c Ctx) (tools Tools)) -> i64 (!io !fs !fs-ro !exec)
+  (let ((py (tools-python3 tools)))
+    (if (null py)
+      (skip-check "python3 parity" "python3")
+      (let* ((pdir (in-root c "pypar"))
+             (tok-f (cat pdir "/tok.json"))
+             (ids-f (cat pdir "/ids.txt"))
+             (script (cat "import json, sys\n"
+                          "t = json.load(open(sys.argv[1], encoding='utf-8'))\n"
+                          "inv = {v: k for k, v in t['model']['vocab'].items()}\n"
+                          "sp = {a['content']: a['id'] for a in t['added_tokens']}\n"
+                          "inv_sp = {v: k for k, v in sp.items()}\n"
+                          "for line in open(sys.argv[2], encoding='utf-8'):\n"
+                          "    ids = [int(x) for x in line.strip().split(',') if x.strip()]\n"
+                          "    out = ''.join(inv_sp[i] if i in inv_sp else inv.get(i, '') for i in ids)\n"
+                          "    print(out)\n")))
+        (tool! (list "mkdir" "-p" "--" pdir))
+        (write-file tok-f
+          (cat "{\"model\":{\"vocab\":{\"b\":65,\"a\":65,\"x\":300},\"merges\":[]},"
+               "\"added_tokens\":[{\"content\":\"<|start|>\",\"id\":300},{\"content\":\"<|dup|>\",\"id\":300}]}"))
+        (write-file ids-f "+65,300\n65,+300\n")
+        (let ((r-aln (invoke c (in-root c "work") (list "decode" tok-f ids-f)))
+              (r-py (sh/exec-cmd (list "timeout" "-k" "2" "15" py "-c" script tok-f ids-f) "")))
+          (require (fx= (at r-py 0) 0) (cat "python3 parity script failed: " (at r-py 2)))
+          (require (and (fx= (at r-aln 0) 0) (equal (at r-aln 1) (at r-py 1))
+                        (equal (at r-aln 1) "a<|dup|>\na<|dup|>\n"))
+            (cat "python3 parity mismatch: aln=" (format-sexp (at r-aln 1)) " py=" (format-sexp (at r-py 1)))))
+        (tool! (list "rm" "-rf" "--" pdir))
+        0))))
+
+;; ---- 2. Timed O(N) Hostile Scaling Check ----
+
+;; Verifies 3 x 50,000-char hostile chunks tokenize in < 500 ms with exact BPE merge count.
+(def- check-scaling ((c Ctx)) -> bool (!io !fs !fs-ro !exec)
+  (let* ((p50 (in-root c "hostile_50k.txt"))
+         (o50 (in-root c "hostile_50k.out"))
+         (txt (cat (repeat-str "a" 50000) "\n" (repeat-str " " 50000) "a\n" (repeat-str "!" 50000) "\n")))
+    (write-file p50 txt)
+    (let* ((t0 (sys-time-ns))
+           (r (invoke c (in-root c "work") (list "encode" (ctx-tok c) p50 o50)))
+           (dt-ms (fx/ (fx- (sys-time-ns) t0) 1000000))
+           (out (read-file o50))
+           (nl0 (bytes-find-byte out 0 10))
+           (line0 (sub out 0 nl0)))
+      (require (fx= (at r 0) 0) (cat "scaling 50k failed: " (at r 2)))
+      ;; 50,000 'a's -> 12,500 x "288" -> 12500*3 + 12499 commas = 49999 bytes on line 0.
+      (require (and (fx= (len line0) 49999) (string-eq-at line0 0 "288,288,288,"))
+        (cat "scaling 50k wrong merge result len=" (str (len line0))))
+      (require (fx< dt-ms 500) (cat "scaling 3x50k exceeded 500 ms budget: " (str dt-ms) " ms")))
+    (tool! (list "rm" "-f" "--" p50 o50))))
+
+;; ---- 3. Bind-Mounted /proc Tests (Compiled ELF via unshare -r -m) ----
+
+;; Runs compiled ELF against a bind-mounted synthetic /proc directory with custom limits and fdinfo/1.
+(def- run-fake-proc ((c Ctx) (unshare-bin str) (fakeproc str) (limits str) (fdinfo str)
+                     (args StrList) (redir-out str)) -> ExecRes (!fs !exec)
+  (let* ((pdir (cat fakeproc "/self/fdinfo"))
+         (script (cat "set -eu; fp=$1; out=$2; shift 2; "
+                      "mount --bind \"$fp\" /proc; "
+                      "if [ -n \"$out\" ]; then exec \"$@\" >\"$out\"; else exec \"$@\"; fi")))
+    (tool! (list "mkdir" "-p" "--" pdir))
+    (write-file (cat fakeproc "/self/limits") limits)
+    (write-file (cat pdir "/1") fdinfo)
+    (write-file (cat pdir "/2") "pos:\t0\nflags:\t02\n")
+    (invoke (under c (list unshare-bin "-r" "-m" "/bin/sh" "-c" script "sh" fakeproc redir-out))
+      (in-root c "work") args)))
+
+;; Runs compiled ELF against a bind-mounted EMPTY /proc (simulating missing procfs on Linux) with optional prlimit.
+(def- run-empty-proc ((c Ctx) (unshare-bin str) (empty-proc str) (redir str) (redir-path str)
+                      (prlimit-args StrList) (args StrList)) -> ExecRes !exec
+  (let* ((script (cat "set -eu; fp=$1; out=$2; shift 2; "
+                      "mount --bind \"$fp\" /proc; "
+                      (if (equal redir "") "exec \"$@\"" (cat "exec \"$@\" " redir "\"$out\""))))
+         (wrap (append (list unshare-bin "-r" "-m" "/bin/sh" "-c" script "sh" empty-proc redir-path)
+                       prlimit-args)))
+    (invoke (under c wrap) (in-root c "work") args)))
+
+;; Iterates poisoned /proc/self/limits payloads and asserts decode fails closed without writing.
+(def- check-bad-proc-limits ((c Ctx) (unshare-bin str) (fp str) (cases (list (pair str str)))
+                             (ok-fdi str) (ids-f str) (out-f str)) -> bool (!fs !fs-ro !exec)
+  (if (null cases)
+    t
+    (let* ((item (car cases))
+           (r (run-fake-proc c unshare-bin fp (cdr item) ok-fdi (list "decode" (ctx-tok c) ids-f) out-f)))
+      (require (and (fx= (at r 0) 1) (equal (read-file out-f) ""))
+        (cat "fake /proc bad limits (" (car item) "): rc=" (str (at r 0))))
+      (check-bad-proc-limits c unshare-bin fp (cdr cases) ok-fdi ids-f out-f))))
+
+;; Iterates poisoned /proc/self/fdinfo/1 payloads and asserts decode fails closed without writing.
+(def- check-bad-proc-fdinfos ((c Ctx) (unshare-bin str) (fp str) (ok-lim str) (cases (list (pair str str)))
+                              (ids-f str) (out-f str)) -> bool (!fs !fs-ro !exec)
+  (if (null cases)
+    t
+    (let* ((item (car cases))
+           (r (run-fake-proc c unshare-bin fp ok-lim (cdr item) (list "decode" (ctx-tok c) ids-f) out-f)))
+      (require (and (fx= (at r 0) 1) (equal (read-file out-f) ""))
+        (cat "fake /proc bad fdinfo (" (car item) "): rc=" (str (at r 0))))
+      (check-bad-proc-fdinfos c unshare-bin fp ok-lim (cdr cases) ids-f out-f))))
+
+;; Verifies missing /proc (empty bind-mount) and missing /proc/self/fdinfo/1 fail closed with exit 1/2 (never 153 SIGXFSZ).
+(def- check-missing-proc ((c Ctx) (tools Tools) (unshare-bin str) (ids-f str) (bad-ids str)
+                          (out-f str) (enc-dir str) (enc-out str)) -> bool (!fs !fs-ro !exec)
+  (let* ((ep (in-root c "emptyproc"))
+         (nofdi (in-root c "nofdiproc"))
+         (err-f (in-root c "emptyproc_err.out"))
+         (pr (tools-prlimit tools))
+         (lim0 (if (null pr) nil (list pr "--fsize=0:" "--")))
+         (lim10 (if (null pr) nil (list pr "--fsize=10:" "--"))))
+    (tool! (list "mkdir" "-p" "--" ep (cat nofdi "/self")))
+    (write-file (cat nofdi "/self/limits")
+      "Max file size             unlimited            unlimited            bytes     \n")
+    (write-file enc-out "untouched")
+    (write-file out-f "")
+    (write-file err-f "")
+    ;; Empty /proc on encode (normal and with prlimit --fsize=10:) must fail closed with exit 1, never 153.
+    (let ((r1 (run-empty-proc c unshare-bin ep "" "" nil (list "encode" (ctx-tok c) (ctx-prompts c) enc-out)))
+          (r2 (run-empty-proc c unshare-bin ep "" "" lim10 (list "encode" (ctx-tok c) (ctx-prompts c) enc-out))))
+      (require (fx= (at r1 0) 1) (cat "missing /proc encode expected rc 1, got " (str (at r1 0))))
+      (require (fx= (at r2 0) 1) (cat "missing /proc encode fsize=10 expected rc 1, got " (str (at r2 0))))
+      (require (equal (read-file enc-out) "untouched") "missing /proc encode left old file untouched")
+      (check-dir-entries enc-dir (list "out.txt") "missing /proc encode zero temp files"))
+    ;; Empty /proc on decode >out (normal and fsize=0), decode bad ID 2>err (fsize=0), and --bogus 2>err (fsize=0).
+    (let ((r3 (run-empty-proc c unshare-bin ep ">" out-f nil (list "decode" (ctx-tok c) ids-f))))
+      (require (and (fx= (at r3 0) 1) (equal (read-file out-f) ""))
+        (cat "missing /proc decode >out expected rc 1, got " (str (at r3 0)))))
+    (let ((r4 (run-empty-proc c unshare-bin ep ">" out-f lim0 (list "decode" (ctx-tok c) ids-f))))
+      (require (and (fx= (at r4 0) 1) (equal (read-file out-f) ""))
+        (cat "missing /proc decode >out fsize=0 expected rc 1, got " (str (at r4 0)))))
+    (let ((r5 (run-empty-proc c unshare-bin ep "2>" err-f lim0 (list "decode" (ctx-tok c) bad-ids))))
+      (require (and (fx= (at r5 0) 1) (equal (read-file err-f) ""))
+        (cat "missing /proc decode bad ID 2>err fsize=0 expected rc 1, got " (str (at r5 0)))))
+    (let ((r6 (run-empty-proc c unshare-bin ep "2>" err-f lim0 (list "--bogus"))))
+      (require (and (fx= (at r6 0) 2) (equal (read-file err-f) ""))
+        (cat "missing /proc --bogus 2>err fsize=0 expected rc 2, got " (str (at r6 0)))))
+    ;; Valid /proc/self/limits with missing /proc/self/fdinfo/1 fails closed on decode >out.
+    (let ((r7 (run-empty-proc c unshare-bin nofdi ">" out-f nil (list "decode" (ctx-tok c) ids-f))))
+      (require (and (fx= (at r7 0) 1) (equal (read-file out-f) ""))
+        (cat "missing fdinfo/1 decode >out expected rc 1, got " (str (at r7 0)))))
+    (tool! (list "rm" "-rf" "--" ep nofdi err-f))))
+
+;; Verifies a spoofed /System/Library/CoreServices/SystemVersion.plist with empty tmpfs /proc cannot bypass RLIMIT_FSIZE.
+(def- check-spoofed-macos-marker ((c Ctx) (tools Tools) (unshare-bin str)) -> i64 (!io !fs !fs-ro !exec)
+  (let ((chroot-bin (tools-chroot tools)))
+    (if (null chroot-bin)
+      (skip-check "spoofed-macos-marker" "chroot")
+      (let* ((sr (in-root c "spoof_root"))
+             (enc-dir (cat sr "/w/enc"))
+             (enc-out (cat enc-dir "/out.txt"))
+             (dec-out (cat sr "/w/dec.out"))
+             (err-out (cat sr "/w/err.out"))
+             (pr (tools-prlimit tools))
+             (lim0 (if (null pr) nil (list pr "--fsize=0:" "--")))
+             (strace-bin (tools-strace tools))
+             (run-ch
+               (lambda ((redir str) (rpath str) (pre StrList) (args StrList)) -> ExecRes
+                 (let ((sc (cat "set -eu; r=$1; out=$2; shift 2; "
+                                "mount -t tmpfs tmpfs \"$r/proc\"; mount --bind /dev/null \"$r/dev/null\"; "
+                                (if (equal redir "") "exec \"$@\"" (cat "exec \"$@\" " redir "\"$out\"")))))
+                   (sh/exec-in-dir (in-root c "work") (ctx-env c)
+                     (append (list "timeout" "-k" "2" "60" unshare-bin "-r" "-m" "/bin/sh" "-c" sc "sh" sr rpath)
+                       (append pre (append (list chroot-bin sr "/w/tok_bin") args))) "")))))
+        (tool! (list "mkdir" "-p" "--" (cat sr "/System/Library/CoreServices") (cat sr "/proc") (cat sr "/dev") enc-dir))
+        (write-file (cat sr "/System/Library/CoreServices/SystemVersion.plist") "fake plist\n")
+        (write-file (cat sr "/dev/null") "")
+        (tool! (list "cp" "--" (car (ctx-cmd c)) (cat sr "/w/tok_bin")))
+        (tool! (list "cp" "--" (ctx-tok c) (cat sr "/w/tok.json")))
+        (tool! (list "cp" "--" (ctx-prompts c) (cat sr "/w/prompts.txt")))
+        (write-file (cat sr "/w/ids.txt") "272\n")
+        (write-file (cat sr "/w/bad_ids.txt") "abc\n")
+        (write-file enc-out "untouched")
+        (write-file dec-out "")
+        (write-file err-out "")
+        ;; Unlimited and RLIMIT_FSIZE=0 encode/decode/cli in spoofed chroot must fail closed (rc 1/2, never 153, 0 temps).
+        (let ((r1 (run-ch "" "" nil (list "encode" "/w/tok.json" "/w/prompts.txt" "/w/enc/out.txt")))
+              (r2 (run-ch "2>" err-out lim0 (list "encode" "/w/tok.json" "/w/prompts.txt" "/w/enc/out.txt"))))
+          (require (and (fx= (at r1 0) 1) (fx>= (string-find (at r1 2) "cannot read /proc/self/limits" 0) 0))
+            (cat "spoofed plist encode expected rc 1 + limits err, got rc=" (str (at r1 0)) " err=" (at r1 2)))
+          (require (and (fx= (at r2 0) 1) (equal (read-file err-out) ""))
+            (cat "spoofed plist encode fsize=0 expected rc 1 (not 153), got rc=" (str (at r2 0))))
+          (require (equal (read-file enc-out) "untouched") "spoofed plist encode preserved old file")
+          (check-dir-entries enc-dir (list "out.txt") "spoofed plist encode zero temp files"))
+        (let ((r3 (run-ch ">" dec-out nil (list "decode" "/w/tok.json" "/w/ids.txt")))
+              (r4 (run-ch ">" dec-out lim0 (list "decode" "/w/tok.json" "/w/ids.txt")))
+              (r5 (run-ch "2>" err-out lim0 (list "decode" "/w/tok.json" "/w/bad_ids.txt")))
+              (r6 (run-ch "2>" err-out lim0 (list "--bogus"))))
+          (require (and (fx= (at r3 0) 1) (equal (read-file dec-out) ""))
+            (cat "spoofed plist decode >out expected rc 1, got " (str (at r3 0))))
+          (require (and (fx= (at r4 0) 1) (equal (read-file dec-out) ""))
+            (cat "spoofed plist decode >out fsize=0 expected rc 1, got " (str (at r4 0))))
+          (require (and (fx= (at r5 0) 1) (equal (read-file err-out) ""))
+            (cat "spoofed plist decode bad ID fsize=0 expected rc 1, got " (str (at r5 0))))
+          (require (and (fx= (at r6 0) 2) (equal (read-file err-out) ""))
+            (cat "spoofed plist --bogus fsize=0 expected rc 2, got " (str (at r6 0)))))
+        ;; When strace is available, assert /System/Library/CoreServices/SystemVersion.plist is never even stat'd/opened.
+        (if (not (null strace-bin))
+          (let* ((tr-f (in-root c "spoof_file.trace"))
+                 (r7 (run-empty-proc c unshare-bin (cat sr "/proc") "" ""
+                       (list strace-bin "-e" "trace=%file" "-o" tr-f "--")
+                       (list "encode" (ctx-tok c) (ctx-prompts c) enc-out)))
+                 (tr (read-file tr-f)))
+            (require (fx= (at r7 0) 1) (cat "strace empty /proc encode expected rc 1, got " (str (at r7 0))))
+            (require (and (fx>= (string-find tr "/proc/self/limits" 0) 0)
+                          (fx< (string-find tr "SystemVersion.plist" 0) 0))
+              (cat "strace empty /proc must probe /proc/self/limits and never SystemVersion.plist:\n" tr))
+            (tool! (list "rm" "-f" "--" tr-f))))
+        (tool! (list "rm" "-rf" "--" sr))
+        0))))
+
+;; Exercises valid, poisoned, and missing synthetic /proc under bind-mounted /proc.
+(def- check-bind-mounted-proc ((c Ctx) (tools Tools)) -> i64 (!io !fs !fs-ro !exec)
+  (let ((unshare-bin (tools-unshare tools)))
+    (if (null unshare-bin)
+      (skip-check "bind-mounted /proc" "unshare -r -m")
+      (let* ((fp (in-root c "fakeproc"))
+             (ids-f (in-root c "proc_ids.txt"))
+             (bad-ids (in-root c "proc_bad_ids.txt"))
+             (out-f (in-root c "proc_dec.out"))
+             (enc-dir (in-root c "proc_enc_dir"))
+             (enc-out (cat enc-dir "/out.txt"))
+             (ok-lim "Max file size             unlimited            unlimited            bytes     \n")
+             (ok-fdi "notflags: ok\npos:\t0\nflags:\t02\nscm_fds: 0\n"))
+        (tool! (list "mkdir" "-p" "--" enc-dir))
+        (write-file ids-f "272\n")
+        (write-file bad-ids "abc\n")
+        (write-file enc-out "untouched")
+        ;; Valid synthetic /proc with notflags and scm_fds succeeds.
+        (let ((r (run-fake-proc c unshare-bin fp ok-lim ok-fdi (list "decode" (ctx-tok c) ids-f) out-f)))
+          (require (and (fx= (at r 0) 0) (equal (read-file out-f) "hello\n"))
+            (cat "fake /proc valid case failed: " (at r 2))))
+        ;; Poisoned /proc/self/limits and /proc/self/fdinfo/1 cases fail closed on decode -> regular file.
+        (let ((bad-lims
+                (list
+                  (cons "indented dup" (cat ok-lim "  Max file size 100 100 bytes\n"))
+                  (cons "unlimited finite" "Max file size unlimited 100 bytes\n")
+                  (cons "hard u64_max" "Max file size 100 18446744073709551615 bytes\n")
+                  (cons "soft > INT64_MAX" "Max file size 9223372036854775808 unlimited bytes\n")
+                  (cons "crlf limits" "Max file size 100 100 bytes\r\n")
+                  (cons "missing bytes" "Max file size 100 100\n")
+                  (cons "truncated limits" "Max file size 100 100 bytes")))
+              (bad-fdis
+                (list
+                  (cons "pos space before tab" "pos: 0\npos:\t0\nflags:\t02\n")
+                  (cons "flags space before tab" "flags: 02\npos:\t0\nflags:\t02\n")
+                  (cons "duplicate flags" "pos:\t0\nflags:\t02\nflags:\t02\n")
+                  (cons "flags overflow" "pos:\t0\nflags:\t040000000000\n")
+                  (cons "crlf fdinfo" "pos:\t0\r\nflags:\t02\r\n")
+                  (cons "unterminated fdinfo" "pos:\t0\nflags:\t02\nscm_fds: 0"))))
+          (check-bad-proc-limits c unshare-bin fp bad-lims ok-fdi ids-f out-f)
+          (check-bad-proc-fdinfos c unshare-bin fp ok-lim bad-fdis ids-f out-f))
+        ;; Poisoned /proc/self/limits on encode leaves old output untouched and zero temp files.
+        (let ((r (run-fake-proc c unshare-bin fp "Max file size unlimited 100 bytes\n" ok-fdi
+                   (list "encode" (ctx-tok c) (ctx-prompts c) enc-out) "")))
+          (require (fx= (at r 0) 1) "fake /proc poisoned limits on encode exit 1")
+          (require (equal (read-file enc-out) "untouched") "fake /proc encode left old file untouched")
+          (check-dir-entries enc-dir (list "out.txt") "fake /proc encode zero temp files"))
+        ;; Empty /proc, missing /proc/self/fdinfo/1, and spoofed SystemVersion.plist fail closed (never SIGXFSZ 153).
+        (check-missing-proc c tools unshare-bin ids-f bad-ids out-f enc-dir enc-out)
+        (let ((skips (check-spoofed-macos-marker c tools unshare-bin)))
+          (tool! (list "rm" "-rf" "--" fp ids-f bad-ids out-f enc-dir))
+          skips)))))
+
+;; ---- 4. Locked 000/600/444 CWD Parent & 0555 Output Dir Preflight ----
+
+;; Verifies compiled ELF runs cleanly (encode with relative output + decode) when cwd parent has mode 000/600/444.
+(def- check-locked-cwd-loop ((c Ctx) (tools Tools) (modes StrList) (skips i64)) -> i64 (!io !fs !fs-ro !exec)
+  (if (null modes)
+    skips
+    (let* ((mode (car modes))
+           (locked (in-root c (cat "locked_" mode)))
+           (inner (cat locked "/in"))
+           (sp (tools-setpriv tools))
+           (drop (if (tools-is-root tools) (if (null sp) nil (list sp "--bounding-set=-dac_override,-dac_read_search")) nil))
+           (script (cat "set -eu; l=$1; m=$2; shift 2; "
+                        "cd -- \"$l/in\"; chmod \"$m\" -- \"$l\"; "
+                        "rc=0; \"$@\" || rc=$?; chmod 755 -- \"$l\"; exit \"$rc\"")))
+      (if (and (tools-is-root tools) (null sp))
+        (check-locked-cwd-loop c tools (cdr modes) (fx+ skips (skip-check (cat "locked-cwd-" mode) "setpriv")))
+        (progn
+          (tool! (list "mkdir" "-p" "--" inner))
+          (let* ((wrap (append (list "/bin/sh" "-c" script "sh" locked mode) drop))
+                 (r-enc (invoke (under c wrap) (in-root c "work")
+                          (list "encode" (ctx-tok c) (ctx-prompts c) "rel_out.txt")))
+                 (r-dec (invoke (under c wrap) (in-root c "work")
+                          (list "decode" (ctx-tok c) "rel_out.txt"))))
+            (require (fx= (at r-enc 0) 0) (cat "locked cwd " mode " encode failed: " (at r-enc 2)))
+            (require (and (fx= (at r-dec 0) 0) (fx= (len (at r-dec 1)) 173))
+              (cat "locked cwd " mode " decode failed: " (at r-dec 2)))
+            (tool! (list "rm" "-rf" "--" locked))
+            (check-locked-cwd-loop c tools (cdr modes) skips)))))))
+
+;; Verifies 0555 unwritable output dir fails BEFORE reading/parsing malformed tokenizer.json and leaves 0 files.
+(def- check-ro-out-preflight ((c Ctx) (tools Tools)) -> i64 (!io !fs !fs-ro !exec)
+  (let* ((ro (in-root c "ro_out"))
+         (bad-tok (in-root c "ro_bad.json"))
+         (sp (tools-setpriv tools))
+         (drop (if (tools-is-root tools) (if (null sp) nil (list sp "--bounding-set=-dac_override")) nil)))
+    (if (and (tools-is-root tools) (null sp))
+      (skip-check "0555-out-preflight" "setpriv")
+      (progn
+        (tool! (list "mkdir" "-m" "555" "--" ro))
+        (write-file bad-tok "{malformed")
+        (let ((r (invoke (under c drop) (in-root c "work")
+                   (list "encode" bad-tok (ctx-prompts c) (cat ro "/out.txt")))))
+          (tool! (list "chmod" "755" "--" ro))
+          (require (and (fx= (at r 0) 1) (fx>= (string-find (at r 2) "cannot create temporary file" 0) 0))
+            (cat "0555 preflight did not fail before JSON parse: rc=" (str (at r 0)) " err=" (at r 2)))
+          (check-dir-entries ro nil "0555 preflight zero files")
+          (tool! (list "rm" "-rf" "--" ro bad-tok))
+          0)))))
+
+;; ---- 5. Closed Stdio, Symlink/FIFO/Dir Rejections, and umask 0 -> 0644 ----
+
+;; Exercises closed stdio (0<&- 1>&- and 2>&-) across encode, decode, and --help.
+(def- check-closed-stdio ((c Ctx)) -> bool (!fs !fs-ro !exec)
+  (let* ((work (in-root c "work"))
+         (odir (in-root c "stdio_out"))
+         (o1 (cat odir "/o1.txt"))
+         (o2 (cat odir "/o2.txt"))
+         (ids (cat odir "/ids.txt"))
+         (bad (cat odir "/bad.txt"))
+         (sh-c (lambda ((redir str)) -> StrList (list "/bin/sh" "-c" (cat "exec \"$@\" " redir) "sh"))))
+    (tool! (list "mkdir" "-p" "--" odir))
+    (write-file ids "272\n")
+    (write-file bad "abc\n")
+    ;; encode succeeds with 0<&- 1>&- and 0<&- 1>&- 2>&- (internal fds never alias 0..2).
+    (let ((r1 (invoke (under c (sh-c "0<&- 1>&-")) work (list "encode" (ctx-tok c) (ctx-prompts c) o1)))
+          (r2 (invoke (under c (sh-c "0<&- 1>&- 2>&-")) work (list "encode" (ctx-tok c) (ctx-prompts c) o2))))
+      (require (and (fx= (at r1 0) 0) (fx= (len (read-file o1)) 386)) "encode 0<&- 1>&-")
+      (require (and (fx= (at r2 0) 0) (equal (read-file o2) (read-file o1))) "encode 0<&- 1>&- 2>&-"))
+    ;; decode and --help fail closed when fd 1 is closed.
+    (let ((r3 (invoke (under c (sh-c "0<&- 1>&-")) work (list "decode" (ctx-tok c) ids)))
+          (r4 (invoke (under c (sh-c "1>&-")) work (list "--help"))))
+      (require (and (fx= (at r3 0) 1)
+                    (or (fx>= (string-find (at r3 2) "standard output is closed" 0) 0)
+                        (fx>= (string-find (at r3 2) "Cannot write to stdout" 0) 0)))
+        (cat "decode 0<&- 1>&- fail closed: " (at r3 2)))
+      (require (and (fx= (at r4 0) 1)
+                    (or (fx>= (string-find (at r4 2) "standard output is closed" 0) 0)
+                        (fx>= (string-find (at r4 2) "Cannot write to stdout" 0) 0)))
+        (cat "--help 1>&- fail closed: " (at r4 2))))
+    ;; decode succeeds with 2>&- on valid input and fails cleanly with exit 1 on bad ID.
+    (let ((r5 (invoke (under c (sh-c "2>&-")) work (list "decode" (ctx-tok c) ids)))
+          (r6 (invoke (under c (sh-c "2>&-")) work (list "decode" (ctx-tok c) bad))))
+      (require (and (fx= (at r5 0) 0) (equal (at r5 1) "hello\n")) "decode 2>&- valid")
+      (require (and (fx= (at r6 0) 1) (equal (at r6 1) "")) "decode 2>&- invalid"))
+    (tool! (list "rm" "-rf" "--" odir))))
+
+;; Verifies symlinks, FIFOs, and directories are rejected on all inputs and output (plus hard-link replace and umask 0 -> 0644).
+(def- check-special-files-and-mode ((c Ctx)) -> bool (!fs !fs-ro !exec)
+  (let* ((work (in-root c "work"))
+         (sdir (in-root c "spec"))
+         (victim (cat sdir "/victim"))
+         (tok-link (cat sdir "/tok_link.json"))
+         (in-fifo (cat sdir "/in.fifo"))
+         (in-dir (cat sdir "/in.dir"))
+         (out-link (cat sdir "/out_link.txt"))
+         (out-dangling (cat sdir "/out_dang.txt"))
+         (out-fifo (cat sdir "/out.fifo"))
+         (out-dir (cat sdir "/out.dir"))
+         (anc-real (cat sdir "/anc_real"))
+         (anc-link (cat sdir "/anc_link"))
+         (out-ok (cat sdir "/ok.txt"))
+         (hl-dest (cat sdir "/hl.txt"))
+         (hl-keep (cat sdir "/hl_keep.txt")))
+    (tool! (list "mkdir" "-p" "--" sdir in-dir out-dir anc-real))
+    (write-file victim "untouched")
+    (write-file hl-keep "old_hardlink")
+    (tool! (list "ln" "--" hl-keep hl-dest))
+    (tool! (list "ln" "-s" "--" (ctx-tok c) tok-link))
+    (tool! (list "mkfifo" "--" in-fifo))
+    (tool! (list "ln" "-s" "--" victim out-link))
+    (tool! (list "ln" "-s" "--" "nowhere" out-dangling))
+    (tool! (list "mkfifo" "--" out-fifo))
+    (tool! (list "ln" "-s" "--" anc-real anc-link))
+    ;; Reject symlink/FIFO/dir inputs without hanging.
+    (require (fx= (at (invoke c work (list "encode" tok-link (ctx-prompts c) out-ok)) 0) 1) "reject symlink tok")
+    (require (fx= (at (invoke c work (list "encode" (ctx-tok c) in-fifo out-ok)) 0) 1) "reject FIFO prompts")
+    (require (fx= (at (invoke c work (list "encode" (ctx-tok c) in-dir out-ok)) 0) 1) "reject dir prompts")
+    (require (fx= (at (invoke c work (list "decode" (ctx-tok c) in-fifo)) 0) 1) "reject FIFO ids")
+    (require (fx= (at (invoke c work (list "decode" (ctx-tok c) "/dev/null")) 0) 1) "reject char-device ids")
+    (tool! (list "truncate" "-s" "62914561" "--" (cat sdir "/cap.txt")))
+    (let ((r (invoke c work (list "decode" (ctx-tok c) (cat sdir "/cap.txt")))))
+      (require (and (fx= (at r 0) 1) (fx>= (string-find (at r 2) "exceeds 60 MiB cap" 0) 0)) "reject ids above 60 MiB cap"))
+    (require (fx= (at (invoke c work (list "decode" tok-link (ctx-prompts c))) 0) 1) "reject symlink tok on decode")
+    ;; Reject symlink/dangling/FIFO/dir output and symlink ancestor.
+    (require (fx= (at (invoke c work (list "encode" (ctx-tok c) (ctx-prompts c) out-link)) 0) 1) "reject symlink out")
+    (require (fx= (at (invoke c work (list "encode" (ctx-tok c) (ctx-prompts c) out-dangling)) 0) 1) "reject dangling out")
+    (require (fx= (at (invoke c work (list "encode" (ctx-tok c) (ctx-prompts c) out-fifo)) 0) 1) "reject FIFO out")
+    (require (fx= (at (invoke c work (list "encode" (ctx-tok c) (ctx-prompts c) out-dir)) 0) 1) "reject dir out")
+    (require (fx= (at (invoke c work (list "encode" (ctx-tok c) (ctx-prompts c) (cat anc-link "/x.txt"))) 0) 1)
+      "reject symlink ancestor")
+    (require (fx= (at (invoke c work (list "encode" (ctx-tok c) (ctx-prompts c) (cat anc-link "/../x.txt"))) 0) 1)
+      "reject symlink/.. ancestor")
+    (require (equal (read-file victim) "untouched") "victim untouched after rejected outputs")
+    (require (null (sys-readdir-result anc-real)) "symlink ancestor target untouched")
+    ;; umask 0 -> published mode is exact 0644 (0100644 = 33188), never 0666.
+    (let ((r (invoke (under c (list "/bin/sh" "-c" "umask 0; exec \"$@\"" "sh")) work
+               (list "encode" (ctx-tok c) (ctx-prompts c) out-ok)))
+          (st (sys-lstat out-ok)))
+      (require (fx= (at r 0) 0) (cat "umask 0 encode failed: " (at r 2)))
+      (require (and (not (null st)) (fx= (nth 2 st) 33188))
+        (cat "umask 0 mode expected 33188 (0644), got " (format-sexp st))))
+    ;; Atomic rename replaces hard link without mutating other link name.
+    (let ((r (invoke c work (list "encode" (ctx-tok c) (ctx-prompts c) hl-dest))))
+      (require (fx= (at r 0) 0) "hardlink replace encode")
+      (require (equal (read-file hl-keep) "old_hardlink") "hardlink sibling preserved"))
+    (tool! (list "rm" "-rf" "--" sdir))))
+
+;; ---- 6. RLIMIT_FSIZE Exact Boundary Tests (N vs N-1, >, >>, 1<>, /dev/full, EPIPE, stderr=0) ----
+
+;; Exercises exact RLIMIT_FSIZE boundaries on encode, decode, --help, and stderr error diagnostics.
+(def- check-rlimit-fsize ((c Ctx) (tools Tools)) -> i64 (!io !fs !fs-ro !exec)
+  (let ((pr (tools-prlimit tools)))
+    (if (null pr)
+      (skip-check "rlimit-fsize" "prlimit")
+      (let* ((work (in-root c "work"))
+             (fdir (in-root c "fsize"))
+             (out-e (cat fdir "/enc.txt"))
+             (ids-d (cat fdir "/ids.txt"))
+             (bad-d (cat fdir "/bad_ids.txt"))
+             (out-d (cat fdir "/dec.txt"))
+             (fifo-ep (cat fdir "/epipe.fifo"))
+             (enc-sz 386)
+             (dec-sz 6)
+             (help-sz (len (core/help-text))))
+        (tool! (list "mkdir" "-p" "--" fdir))
+        (write-file ids-d "272\n")
+        (write-file bad-d "abc\n")
+        ;; encode output file: exact N succeeds, N-1 fails with exit 1 (NOT 153 SIGXFSZ), leaving old file and 0 temps.
+        (write-file out-e "untouched")
+        (let ((r-lo (invoke (under c (list pr (cat "--fsize=" (str (fx- enc-sz 1)) ":") "--")) work
+                      (list "encode" (ctx-tok c) (ctx-prompts c) out-e))))
+          (require (fx= (at r-lo 0) 1) (cat "encode fsize N-1 expected rc 1, got " (str (at r-lo 0))))
+          (require (equal (read-file out-e) "untouched") "encode fsize N-1 preserved old file")
+          (check-dir-entries fdir (list "enc.txt" "ids.txt" "bad_ids.txt") "encode fsize N-1 zero temp files"))
+        (let ((r-eq (invoke (under c (list pr (cat "--fsize=" (str enc-sz) ":") "--")) work
+                      (list "encode" (ctx-tok c) (ctx-prompts c) out-e))))
+          (require (and (fx= (at r-eq 0) 0) (fx= (len (read-file out-e)) enc-sz)) "encode fsize exact N ok"))
+        ;; decode stdout redirections: >, >>, 1<> at exact N and N-1.
+        (let ((run-redir
+                (lambda ((lim i64) (op str) (init str)) -> ExecRes
+                  (progn
+                    (write-file out-d init)
+                    (invoke (under c (list pr (cat "--fsize=" (str lim) ":") "--"
+                                           "/bin/sh" "-c" (cat "f=$1; shift; exec \"$@\" " op "\"$f\"") "sh" out-d))
+                      work (list "decode" (ctx-tok c) ids-d))))))
+          (let ((r1 (run-redir dec-sz ">" "")))
+            (require (and (fx= (at r1 0) 0) (equal (read-file out-d) "hello\n")) "decode > exact N"))
+          (let ((r2 (run-redir (fx- dec-sz 1) ">" "")))
+            (require (and (fx= (at r2 0) 1) (equal (read-file out-d) "")) "decode > N-1 no SIGXFSZ"))
+          (let ((r3 (run-redir dec-sz ">>" "")))
+            (require (and (fx= (at r3 0) 0) (equal (read-file out-d) "hello\n")) "decode >> empty exact N"))
+          (let ((r4 (run-redir dec-sz ">>" "x")))
+            (require (and (fx= (at r4 0) 1) (equal (read-file out-d) "x")) "decode >> 1B existing over limit"))
+          (let ((r5 (run-redir dec-sz "1<>" "1234567890")))
+            (require (and (fx= (at r5 0) 0) (equal (read-file out-d) "hello\n7890")) "decode 1<> exact N overwrite"))
+          (let ((r6 (run-redir (fx- dec-sz 1) "1<>" "1234567890")))
+            (require (and (fx= (at r6 0) 1) (equal (read-file out-d) "1234567890")) "decode 1<> N-1 preserved")))
+        ;; --help stdout exact boundary N vs N-1.
+        (let ((rh-ok (invoke (under c (list pr (cat "--fsize=" (str help-sz) ":") "--"
+                                            "/bin/sh" "-c" "f=$1; shift; exec \"$@\" >\"$f\"" "sh" out-d))
+                       work (list "--help"))))
+          (require (and (fx= (at rh-ok 0) 0) (fx= (len (read-file out-d)) help-sz)) "--help fsize exact N"))
+        (let ((rh-lo (invoke (under c (list pr (cat "--fsize=" (str (fx- help-sz 1)) ":") "--"
+                                            "/bin/sh" "-c" "f=$1; shift; exec \"$@\" >\"$f\"" "sh" out-d))
+                       work (list "--help"))))
+          (require (and (fx= (at rh-lo 0) 1) (equal (read-file out-d) "")) "--help fsize N-1 no SIGXFSZ"))
+        ;; /dev/full, closed pipe (EPIPE), and RLIMIT_FSIZE=0 on stderr for --bogus, decode error, and encode error.
+        (let ((rf (invoke (under c (list "/bin/sh" "-c" "exec \"$@\" >/dev/full" "sh")) work
+                    (list "decode" (ctx-tok c) ids-d)))
+              (rp (invoke (under c (list "/bin/sh" "-c"
+                                         (cat "set -eu; f=$1; shift; rm -f -- \"$f\"; mkfifo -m 600 -- \"$f\"; "
+                                              "(: <\"$f\") & pid=$!; exec >\"$f\"; wait \"$pid\"; rm -f -- \"$f\"; exec \"$@\"")
+                                         "sh" fifo-ep))
+                    work (list "decode" (ctx-tok c) ids-d))))
+          (require (fx= (at rf 0) 1) "decode /dev/full exit 1")
+          (require (fx= (at rp 0) 1) "decode closed pipe exit 1"))
+        (let ((re-cli (invoke (under c (list pr "--fsize=0:" "--"
+                                             "/bin/sh" "-c" "f=$1; shift; exec \"$@\" 2>\"$f\"" "sh" out-d))
+                        work (list "--bogus"))))
+          (require (and (fx= (at re-cli 0) 2) (equal (read-file out-d) "")) "cli stderr fsize=0 exit 2 no SIGXFSZ"))
+        (let ((re-dec (invoke (under c (list pr "--fsize=0:" "--"
+                                             "/bin/sh" "-c" "f=$1; shift; exec \"$@\" 2>\"$f\"" "sh" out-d))
+                        work (list "decode" (ctx-tok c) bad-d))))
+          (require (and (fx= (at re-dec 0) 1) (equal (read-file out-d) "")) "decode stderr fsize=0 exit 1 no SIGXFSZ"))
+        ;; A 552 MB decode raises inside run-decode; the outer guard must report exit 1, never a raw LispError or 153.
+        (let ((huge-tok (cat fdir "/huge_tok.json"))
+              (huge-ids (cat fdir "/huge_ids.txt")))
+          (write-file huge-tok
+            (cat "{\"model\":{\"vocab\":{},\"merges\":[]},\"added_tokens\":[{\"content\":\"" (repeat-str "x" 2047)
+                 "\",\"id\":5}]}"))
+          (write-file huge-ids (cat (repeat-str "5," 270000) "\n"))
+          (let ((re-huge (invoke (under c (list pr "--fsize=0:" "--"
+                                                "/bin/sh" "-c" "f=$1; shift; exec \"$@\" 2>\"$f\"" "sh" out-d))
+                           work (list "decode" huge-tok huge-ids))))
+            (require (and (fx= (at re-huge 0) 1) (equal (read-file out-d) ""))
+              (cat "oversized decode stderr fsize=0 expected exit 1, got " (str (at re-huge 0))))))
+        (let ((re-enc (invoke (under c (list pr "--fsize=0:" "--"
+                                             "/bin/sh" "-c" "f=$1; shift; exec \"$@\" 2>\"$f\"" "sh" out-d))
+                        work (list "encode" (cat fdir "/no_such.json") (ctx-prompts c) out-e))))
+          (require (and (fx= (at re-enc 0) 1) (equal (read-file out-d) "")) "encode stderr fsize=0 exit 1 no SIGXFSZ"))
+        (tool! (list "rm" "-rf" "--" fdir))
+        0))))
+
+;; ---- 7. strace Fault-Injection & Multi-Chunk Readback Verification Tests ----
+
+;; Runs one strace fault-injection encode case and verifies exit 1, stderr diagnostic, 0 temp files, and output text.
+(def- fault-case ((c Ctx) (strace-bin str) (label str) (inj str) (want-text str) (want-err str)) -> bool (!fs !fs-ro !exec)
+  (let* ((fdir (in-root c "fault"))
+         (out-f (cat fdir "/out.txt")))
+    (tool! (list "mkdir" "-p" "--" fdir))
+    (write-file out-f "untouched")
+    (let ((r (invoke (under c (list strace-bin "--quiet=all" "-o" "/dev/null" "-e" inj))
+               (in-root c "work") (list "encode" (ctx-tok c) (ctx-prompts c) out-f))))
+      (require (fx= (at r 0) 1) (cat "fault " label " expected exit 1, got " (str (at r 0))))
+      (require (fx>= (string-find (at r 2) want-err 0) 0)
+        (cat "fault " label " stderr missing '" want-err "': " (at r 2)))
+      (require (equal (read-file out-f) want-text) (cat "fault " label " output content mismatch"))
+      (check-dir-entries fdir (list "out.txt") (cat "fault " label " zero temp files")))
+    (tool! (list "rm" "-rf" "--" fdir))))
+
+;; Verifies bounded-chunk byte-for-byte readback across > 2 MiB (3 chunks) live under strace, including final-chunk faults.
+(def- check-multichunk-readback ((c Ctx) (strace-bin str)) -> bool (!fs !fs-ro !exec)
+  (let* ((mdir (in-root c "mchunk"))
+         (big-in (cat mdir "/big_in.txt"))
+         (out-f (cat mdir "/out.txt"))
+         (tr-f (cat mdir "/pread.trace"))
+         (line (cat (repeat-str "!" 50000) "\n"))
+         (big-txt (repeat-str line 15)))
+    (tool! (list "mkdir" "-p" "--" mdir))
+    (write-file big-in big-txt)
+    ;; Normal run: verify 2,250,000-byte output and strace log showing pread64 on all 3 chunks (0, 1048576, 2097152).
+    (let ((r0 (invoke (under c (list strace-bin "-e" "trace=pread64" "-o" tr-f))
+                (in-root c "work") (list "encode" (ctx-tok c) big-in out-f)))
+          (tr (read-file tr-f)))
+      (require (and (fx= (at r0 0) 0) (fx= (len (read-file out-f)) 2250000))
+        (cat "multichunk encode failed: rc=" (str (at r0 0)) " err=" (at r0 2)))
+      (require (and (fx>= (string-find tr ", 1048576, 0)" 0) 0)
+                    (fx>= (string-find tr ", 1048576, 1048576)" 0) 0)
+                    (fx>= (string-find tr ", 152849, 2097152)" 0) 0))
+        (cat "multichunk strace missing expected 1 MiB chunk pread64 offsets:\n" tr)))
+    ;; Final-chunk pread64 EIO (when=7) and corrupt readback (retval=5:when=7) both reject publication with 0 temps.
+    (tool! (list "rm" "-f" "--" tr-f))
+    (write-file out-f "untouched")
+    (let ((r1 (invoke (under c (list strace-bin "--quiet=all" "-o" "/dev/null" "-e" "inject=pread64:error=EIO:when=7"))
+                (in-root c "work") (list "encode" (ctx-tok c) big-in out-f))))
+      (require (and (fx= (at r1 0) 1) (fx>= (string-find (at r1 2) "temp file readback" 0) 0))
+        (cat "multichunk final-chunk EIO failed: rc=" (str (at r1 0)) " err=" (at r1 2)))
+      (require (equal (read-file out-f) "untouched") "multichunk final-chunk EIO preserved old output")
+      (check-dir-entries mdir (list "big_in.txt" "out.txt") "multichunk final-chunk EIO zero temp files"))
+    (let ((r2 (invoke (under c (list strace-bin "--quiet=all" "-o" "/dev/null" "-e" "inject=pread64:retval=5:when=7"))
+                (in-root c "work") (list "encode" (ctx-tok c) big-in out-f))))
+      (require (and (fx= (at r2 0) 1) (fx>= (string-find (at r2 2) "temp file readback verification failed" 0) 0))
+        (cat "multichunk final-chunk corrupt readback failed: rc=" (str (at r2 0)) " err=" (at r2 2)))
+      (require (equal (read-file out-f) "untouched") "multichunk final-chunk corrupt readback preserved old output")
+      (check-dir-entries mdir (list "big_in.txt" "out.txt") "multichunk final-chunk corrupt readback zero temp files"))
+    (tool! (list "rm" "-rf" "--" mdir))))
+
+;; Verifies 1-byte same-length readback corruption at each pread64 call index in whens is rejected cleanly.
+(def- check-over-cap-corrupt ((c Ctx) (strace-bin str) (bdir str) (big-tok str) (big-in str)
+                              (out-f str) (whens (list i64))) -> bool (!fs !fs-ro !exec)
+  (if (null whens)
+    t
+    (let* ((w (car whens))
+           (inj (cat "inject=pread64:poke_exit=@arg2=21:when=" (str w))))
+      (write-file out-f "untouched")
+      (let ((r (invoke (under c (list strace-bin "--quiet=all" "-o" "/dev/null" "-e" inj))
+                 (in-root c "work") (list "encode" big-tok big-in out-f))))
+        (require (and (fx= (at r 0) 1)
+                      (fx>= (string-find (at r 2) "temp file readback verification failed" 0) 0)
+                      (equal (read-file out-f) "untouched"))
+          (cat "over-cap 1-byte corrupt chunk when=" (str w) " rc=" (str (at r 0)) " err=" (at r 2)))
+        (check-dir-entries bdir (list "tok.json" "in.txt" "out.txt")
+          (cat "over-cap corrupt when=" (str w) " zero temp files"))
+        (check-over-cap-corrupt c strace-bin bdir big-tok big-in out-f (cdr whens))))))
+
+;; Verifies a 65,000,000-byte output (> 60 MiB, 62 chunks) catches 1-byte corruption at start (5), middle (35), and end (66).
+(def- check-over-cap-readback ((c Ctx) (strace-bin str)) -> bool (!fs !fs-ro !exec)
+  (let* ((bdir (in-root c "overcap"))
+         (big-tok (cat bdir "/tok.json"))
+         (big-in (cat bdir "/in.txt"))
+         (out-f (cat bdir "/out.txt")))
+    (tool! (list "mkdir" "-p" "--" bdir))
+    (write-file big-tok "{\"model\":{\"vocab\":{\"!\":1152921504606846975},\"merges\":[]},\"added_tokens\":[]}")
+    (write-file big-in (repeat-str (cat (repeat-str "!" 1000) "\n") 3250))
+    (let ((r0 (invoke c (in-root c "work") (list "encode" big-tok big-in out-f))))
+      (require (and (fx= (at r0 0) 0) (fx= (nth 0 (sys-lstat out-f)) 65000000))
+        (cat "over-cap encode failed: " (at r0 2))))
+    (check-over-cap-corrupt c strace-bin bdir big-tok big-in out-f (list 5 35 66))
+    (tool! (list "rm" "-rf" "--" bdir))))
+
+;; Substitutes victim over the staging temp name during a delayed fdatasync; asserts victim is preserved.
+(def- check-temp-substitution ((c Ctx) (strace-bin str) (bash-bin str) (flag str)) -> bool (!fs !fs-ro !exec)
+  (let* ((sdir (in-root c "sub"))
+         (out-f (cat sdir "/out.txt"))
+         (victim (in-root c "sub_victim"))
+         (script (cat "dir=$1 victim=$2 flag=$3; shift 3; \"$@\" & "
+                      "until tmp=$(compgen -G \"$dir/.gpt_oss_tok.*\"); do kill -0 \"$!\" || exit 98; sleep 0.01; done; "
+                      "ln \"$flag\" -- \"$victim\" \"$tmp\"; rc=0; wait \"$!\" || rc=$?; "
+                      "[ \"$tmp\" -ef \"$victim\" ] || exit 99; rm -- \"$tmp\"; exit \"$rc\"")))
+    (tool! (list "mkdir" "-p" "--" sdir))
+    (write-file out-f "untouched")
+    (write-file victim "victim_text")
+    (let ((r (invoke (under c (list bash-bin "-c" script "bash" sdir victim flag
+                                    strace-bin "--quiet=all" "-o" "/dev/null"
+                                    "-e" "inject=fdatasync:delay_enter=1500000"))
+               (in-root c "work") (list "encode" (ctx-tok c) (ctx-prompts c) out-f))))
+      (require (fx= (at r 0) 1) (cat "temp substitution ln " flag " expected exit 1, got " (str (at r 0))))
+      (require (equal (read-file out-f) "untouched") (cat "temp substitution ln " flag " preserved out"))
+      (require (equal (read-file victim) "victim_text") (cat "temp substitution ln " flag " preserved victim")))
+    (tool! (list "rm" "-rf" "--" sdir victim))))
+
+;; Verifies pre-commit, post-commit, corrupt-readback, multi-chunk, and concurrent-swap fault cleanup.
+(def- check-fault-injection ((c Ctx) (tools Tools)) -> i64 (!io !fs !fs-ro !exec)
+  (let ((strace-bin (tools-strace tools)))
+    (if (null strace-bin)
+      (skip-check "fault-injection" "strace")
+      (let ((ok-txt (read-file (in-root c "ref_plain.txt")))
+            (bash-bin (tools-bash tools)))
+        ;; Exact verified syscall indices (fd-pread(sz+1) performs data pread64 + EOF pread64):
+        ;;   when=1 tok data, when=3 prompts data, when=5 temp readback data.
+        (fault-case c strace-bin "fsync:EIO pre-commit" "inject=fsync:error=EIO:when=1" "untouched" "fsync failed")
+        (fault-case c strace-bin "fsync:EIO post-commit dir" "inject=fsync:error=EIO:when=2" ok-txt
+          "directory fsync failed")
+        (fault-case c strace-bin "fdatasync:EIO" "inject=fdatasync:error=EIO" "untouched" "fdatasync failed")
+        (fault-case c strace-bin "pread64:EIO tok" "inject=pread64:error=EIO:when=1" "untouched"
+          "read failed on tokenizer file")
+        (fault-case c strace-bin "pread64:EIO prompts" "inject=pread64:error=EIO:when=3" "untouched"
+          "read failed on input file")
+        (fault-case c strace-bin "pread64:EIO readback" "inject=pread64:error=EIO:when=5" "untouched"
+          "temp file readback")
+        (fault-case c strace-bin "pread64:retval=5 corrupt readback" "inject=pread64:retval=5:when=5" "untouched"
+          "temp file readback verification failed")
+        (fault-case c strace-bin "pread64:retval=0 truncated readback" "inject=pread64:retval=0:when=5" "untouched"
+          "temp file readback verification failed")
+        (fault-case c strace-bin "getrandom:ENOSYS" "inject=getrandom:error=ENOSYS" "untouched"
+          "gpt_oss_tokenize.aln: error: ")
+        (fault-case c strace-bin "pwrite64:ENOSPC" "inject=pwrite64:error=ENOSPC" "untouched"
+          "cannot write temporary output file")
+        (fault-case c strace-bin "renameat2:EACCES" "inject=renameat2:error=EACCES" "untouched" "renameat2 failed")
+        (check-multichunk-readback c strace-bin)
+        (check-over-cap-readback c strace-bin)
+        ;; Concurrent substitution of temp file during fdatasync requires preflighted bash (compgen -G).
+        (if (null bash-bin)
+          (skip-check "temp-substitution" "bash")
+          (progn
+            (check-temp-substitution c strace-bin bash-bin "-sf")
+            (check-temp-substitution c strace-bin bash-bin "-f")
+            0))))))
+
+;; ---- Entry Point ----
+
+;; Base test environment with deterministic C.UTF-8 locale and cleared outer ALIEN_SCRIPT_PATH.
+(def- base-env () -> EnvPairs
+  (list (cons "LC_ALL" "C.UTF-8") (cons "ALIEN_SCRIPT_PATH" nil)))
+
+;; Builds all strict targets, preflights optional tools once, runs every test group, and returns exact skip count.
+(def- exercise ((repo str) (tmp str)) -> i64 (!io !fs !fs-ro !exec)
+  (let* ((root (cat tmp "/gpt_oss_tok_suite"))
+         (work (cat root "/work"))
+         (tok-f (cat root "/tok.json"))
+         (prompts-f (cat root "/prompts.txt"))
+         (ref-plain (cat root "/ref_plain.txt"))
+         (core-bin (cat tmp "/core_check_bin"))
+         (checks-bin (cat tmp "/checks_check_bin"))
+         (runner-bin (cat tmp "/gpt_oss_tokenize"))
+         (alien-bin (cat repo "/build/alien"))
+         (run-bin (cat repo "/build/alien-run"))
+         (core-src (cat repo "/bench/ml/llm/gpt_oss_tokenize_core.aln"))
+         (checks-src (cat repo "/tests/ml/llm/gpt_oss_tokenize_core_checks.aln"))
+         (runner-src (cat repo "/bench/ml/llm/gpt_oss_tokenize.aln"))
+         (libs-core (list "--lib-dir" (cat repo "/lib") "--lib-dir" (cat repo "/bench/ml/llm")))
+         (libs-chk (append libs-core (list "--lib-dir" (cat repo "/tests/ml/llm"))))
+         (env (base-env))
+         (c-elf (make-ctx root tok-f prompts-f (list runner-bin) env))
+         (c-run (make-ctx root tok-f prompts-f
+                  (append (list run-bin) (append libs-core (list runner-src))) env)))
+    (tool! (list "mkdir" "-p" "--" root work))
+    ;; Preflight optional host tools once at startup.
+    (let ((tools (preflight-tools root)))
+      ;; Build strict targets (--caps none on core and core checks; --strict-types -O2 --verify-ir on all).
+      (tool! (append (list alien-bin) (append libs-core
+               (list "--caps" "none" "--strict-types" "-O2" "--verify-ir" "--file" core-src "--bin" core-bin))))
+      (tool! (append (list alien-bin) (append libs-chk
+               (list "--caps" "none" "--strict-types" "-O2" "--verify-ir" "--file" checks-src "--bin" checks-bin))))
+      (tool! (append (list alien-bin) (append libs-core
+               (list "--strict-types" "-O2" "--verify-ir" "--file" runner-src "--bin" runner-bin))))
+      (write-file tok-f (checks/build-fixture-json))
+      (write-file prompts-f (checks/build-fixture-prompts))
+      ;; Generate reference plain file once for post-commit fault-injection verification.
+      (let ((r0 (invoke c-elf work (list "encode" tok-f prompts-f ref-plain))))
+        (require (fx= (at r0 0) 0) (cat "ref encode failed: " (at r0 2))))
+      ;; Run full regression matrix across compiled ELF and alien-run, accumulating exact skip count.
+      (check-cli-and-parity c-elf "elf")
+      (check-cli-and-parity c-run "alien-run")
+      (check-scaling c-elf)
+      (check-closed-stdio c-elf)
+      (check-closed-stdio c-run)
+      (check-special-files-and-mode c-elf)
+      (let* ((s1 (check-python-parity c-elf tools))
+             (s2 (check-bind-mounted-proc c-elf tools))
+             (s3 (check-locked-cwd-loop c-elf tools (list "000" "600" "444") 0))
+             (s4 (check-ro-out-preflight c-elf tools))
+             (s5 (check-rlimit-fsize c-elf tools))
+             (s6 (check-fault-injection c-elf tools)))
+        (fx+ s1 (fx+ s2 (fx+ s3 (fx+ s4 (fx+ s5 s6)))))))))
+
+;; Runs pure checks and full integration suite under a resolved temp directory, printing ALL_PASSED only when skips == 0.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
+  (let ((repo (sh/cwd)))
+    (if (or (null repo) (not (checks/core-checks)))
+      1
+      (let ((skips (sh/with-temp-dir "gpt_oss_tok"
+                     (lambda ((dir str)) -> i64 (exercise repo (sh/realpath-existing dir))))))
+        (if (fx= skips 0)
+          (print "GPT_OSS_TOKENIZE_ALL_PASSED")
+          (print "GPT_OSS_TOKENIZE_PASSED-WITH-SKIPS"))
+        0))))

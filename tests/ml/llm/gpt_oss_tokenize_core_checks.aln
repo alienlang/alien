@@ -1,0 +1,817 @@
+;;; tests/ml/llm/gpt_oss_tokenize_core_checks.aln -- Pure (--caps none) unit and parity checks for gpt_oss_tokenize_core.
+;;;
+;;; Compiles cleanly with: --lib-dir lib --lib-dir bench/ml/llm --caps none --strict-types -O2 --verify-ir
+;;; All source text is strictly 7-bit ASCII; non-ASCII Unicode test strings are constructed from scalar values.
+
+(module gpt_oss_tokenize_core_checks
+  (export core-checks build-fixture-json build-fixture-prompts)
+  (import gpt_oss_tokenize_core :as core)
+  (import result :as res)
+  (import sjson :as sj)
+  (import unicode_utf8 :as u)
+
+  (type StrList (list str))
+
+  ;; Raises with a descriptive label on the first failed pure assertion.
+  (def- require ((ok bool) (label str)) -> bool
+    (if ok t (error (cat "gpt_oss_tokenize_core: " label))))
+
+  ;; Builds a UTF-8 string from a list of Unicode scalar values (keeps source strictly ASCII).
+  (def- cps-loop ((xs (list i64)) (out !strbuf)) -> str
+    (if (null xs)
+      (strbuf-to-str out)
+      (cps-loop (cdr xs) (u/push-cp out (car xs)))))
+
+  ;; Converts a list of Unicode scalars into a UTF-8 string.
+  (def- from-cps ((xs (list i64))) -> str
+    (cps-loop xs (strbuf-new 32)))
+
+  ;; Builds a raw byte string from a list of byte values 0..255.
+  (def- raw-loop ((xs (list i64)) (out !strbuf)) -> str
+    (if (null xs)
+      (strbuf-to-str out)
+      (raw-loop (cdr xs) (strbuf-push-byte! out (car xs)))))
+
+  ;; Converts a list of octets 0..255 into a raw byte string.
+  (def- from-bytes ((xs (list i64))) -> str
+    (raw-loop xs (strbuf-new 32)))
+
+  ;; ---- Fixture Tokenizer Builder (Exact Parity Match with Reference Python Fixture) ----
+
+  ;; Encodes raw bytes to GPT-2 Unicode alphabet, failing fast if invalid.
+  (def- u-tok ((raw str)) -> str
+    (match (core/bytes-to-gpt2-unicode raw)
+      ((res/Ok s) s)
+      ((res/Err e) (error e))))
+
+  ;; Populates the base 256 byte-level entries into a JSON vocab string buffer.
+  (def- vocab-bytes-loop ((b i64) (out !strbuf)) -> !strbuf
+    (if (fx>= b 256)
+      out
+      (let* (((o1 !strbuf) (if (fx= b 0) out (strbuf-push-byte! out 44)))
+             ((o2 !strbuf) (strbuf-push-str! o1 (sj/encode (u-tok (bytes-byte b)))))
+             ((o3 !strbuf) (strbuf-push-byte! o2 58))
+             ((o4 !strbuf) (strbuf-push-str! o3 (str b))))
+        (vocab-bytes-loop (fx+ b 1) o4))))
+
+  ;; Reference merge pairs matching the pinned Python parity fixture (34 merges, IDs 256..289).
+  (def- fixture-merges () -> (list (pair str str))
+    (list
+      (cons " " "a") (cons "t" "h") (cons "th" "e") (cons " " "the")
+      (cons "i" "n") (cons "in" "g") (cons "e" "r") (cons "r" "e")
+      (cons "o" "u") (cons "Y" "ou") (cons "a" "r") (cons " " "ar")
+      (cons " ar" "e") (cons "h" "e") (cons "l" "l") (cons "he" "ll")
+      (cons "hell" "o") (cons "s" "y") (cons "sy" "s") (cons "t" "e")
+      (cons "te" "m") (cons "sys" "tem") (cons "u" "s") (cons "us" "er")
+      (cons "a" "s") (cons "s" "i") (cons "a" "n") (cons "'" "s")
+      (cons "'" "re") (cons "1" "2") (cons "12" "3") (cons "a" "a")
+      (cons "aa" "aa") (cons (from-bytes (list 240)) (from-bytes (list 159)))))
+
+  ;; Appends merged vocab entries (IDs 256..289) onto the vocab JSON buffer.
+  (def- vocab-merges-loop ((ms (list (pair str str))) (id i64) (out !strbuf)) -> !strbuf
+    (if (null ms)
+      out
+      (let* ((p (car ms))
+             (tok (u-tok (cat (car p) (cdr p))))
+             ((o1 !strbuf) (strbuf-push-byte! out 44))
+             ((o2 !strbuf) (strbuf-push-str! o1 (sj/encode tok)))
+             ((o3 !strbuf) (strbuf-push-byte! o2 58))
+             ((o4 !strbuf) (strbuf-push-str! o3 (str id))))
+        (vocab-merges-loop (cdr ms) (fx+ id 1) o4))))
+
+  ;; Appends merges array entries alternating "a b" string format and ["a", "b"] pair format.
+  (def- merges-json-loop ((ms (list (pair str str))) (idx i64) (out !strbuf)) -> !strbuf
+    (if (null ms)
+      out
+      (let* ((p (car ms))
+             (ua (u-tok (car p)))
+             (ub (u-tok (cdr p)))
+             ((o1 !strbuf) (if (fx= idx 0) out (strbuf-push-byte! out 44)))
+             ((o2 !strbuf)
+              (if (fx= (fxand idx 1) 0)
+                (strbuf-push-str! o1 (sj/encode (cat ua " " ub)))
+                (strbuf-push-byte!
+                  (strbuf-push-str!
+                    (strbuf-push-byte!
+                      (strbuf-push-str! (strbuf-push-byte! o1 91) (sj/encode ua))
+                      44)
+                    (sj/encode ub))
+                  93))))
+        (merges-json-loop (cdr ms) (fx+ idx 1) o2))))
+
+  ;; Builds the compact complete 256-byte + 34-merge + 5-special Harmony fixture tokenizer.json.
+  (def build-fixture-json () -> str
+    (let* ((ms (fixture-merges))
+           ((v0 !strbuf) (vocab-bytes-loop 0 (strbuf-new 4096)))
+           ((v1 !strbuf) (vocab-merges-loop ms 256 v0))
+           ((v2 !strbuf) (strbuf-push-str! v1 ",\"<|start|>\":200006"))
+           ((m0 !strbuf) (merges-json-loop ms 0 (strbuf-new 1024))))
+      (cat "{\"version\":\"1.0\",\"model\":{\"type\":\"BPE\",\"vocab\":{"
+           (strbuf-to-str v2)
+           "},\"merges\":["
+           (strbuf-to-str m0)
+           "]},\"added_tokens\":["
+           "{\"id\":200006,\"content\":\"<|start|>\",\"special\":true},"
+           "{\"id\":200007,\"content\":\"<|end|>\",\"special\":true},"
+           "{\"id\":200008,\"content\":\"<|message|>\",\"special\":true},"
+           "{\"id\":200009,\"content\":\"<|endoftext|>\",\"special\":true},"
+           "{\"id\":200010,\"content\":\"<|end|>extra\",\"special\":true}]}")))
+
+  ;; Builds the 6-prompt reference parity corpus (with leading/trailing blank lines and emoji).
+  (def build-fixture-prompts () -> str
+    (let ((emoji-line (cat "emoji " (from-cps (list 128640 127881)) " end")))
+      (cat "\n"
+           "hello world\n"
+           "Line 1\\nLine 2\\n1234567\n"
+           "I'm we're DON'T CAN'T it's he'd they'll you've\n"
+           "   spaced  \\n !/\\n/ ...\n"
+           "aaaaa <|start|> <|end|>extra <|end|> <|endoftext|>\n"
+           emoji-line "\n\n")))
+
+  ;; ---- 1. Byte <-> Unicode Bijection Checks ----
+
+  ;; Verifies bytes-to-unicode-cp and unicode-cp-to-byte are an exact bijection on 0..255.
+  (def- check-bijection-loop ((b i64) (seen (map i64 bool)) (all !strbuf)) -> bool
+    (if (fx>= b 256)
+      (let ((raw (strbuf-to-str all)))
+        (require (fx= (map-len seen) 256) "bijection has 256 distinct code points")
+        (match (core/bytes-to-gpt2-unicode raw)
+          ((res/Err e) (require nil (cat "bytes-to-gpt2-unicode failed: " e)))
+          ((res/Ok ustr)
+           (match (core/gpt2-unicode-to-bytes ustr)
+             ((res/Err e) (require nil (cat "gpt2-unicode-to-bytes failed: " e)))
+             ((res/Ok rt) (require (equal rt raw) "256-byte GPT-2 alphabet round-trip"))))))
+      (let* ((cp (core/bytes-to-unicode-cp b))
+             (back (core/unicode-cp-to-byte cp)))
+        (require (and (fx>= cp 33) (fx<= cp 323)) (cat "cp range for byte " (str b)))
+        (require (fx= back b) (cat "inverse cp->byte for byte " (str b)))
+        (require (not (has seen cp)) (cat "duplicate cp for byte " (str b)))
+        (check-bijection-loop (fx+ b 1) (put seen cp t) (strbuf-push-byte! all b)))))
+
+  ;; Checks full byte <-> GPT-2 Unicode bijection and rejection of out-of-alphabet inputs.
+  (def- check-byte-bijection () -> bool
+    (check-bijection-loop 0 (map) (strbuf-new 256))
+    (require (fx= (core/bytes-to-unicode-cp -1) -1) "reject byte -1")
+    (require (fx= (core/bytes-to-unicode-cp 256) -1) "reject byte 256")
+    (require (fx= (core/unicode-cp-to-byte 0) -1) "reject cp 0")
+    (require (fx= (core/unicode-cp-to-byte 32) -1) "reject cp 32")
+    (require (fx= (core/unicode-cp-to-byte 127) -1) "reject cp 127")
+    (require (fx= (core/unicode-cp-to-byte 173) -1) "reject cp 173")
+    (require (fx= (core/unicode-cp-to-byte 324) -1) "reject cp 324")
+    (match (core/gpt2-unicode-to-bytes " ")
+      ((res/Err _) t)
+      ((res/Ok _) (require nil "reject ASCII space in gpt2 alphabet")))
+    (match (core/gpt2-unicode-to-bytes (from-bytes (list 255)))
+      ((res/Err _) t)
+      ((res/Ok _) (require nil "reject invalid UTF-8 in gpt2 alphabet")))
+    t)
+
+  ;; ---- 2. Loader & Schema Validation Checks ----
+
+  ;; Asserts load-tokenizer returns Err on malformed JSON or invalid schema.
+  (def- expect-load-err ((label str) (raw str)) -> bool
+    (match (core/load-tokenizer raw)
+      ((res/Err _) t)
+      ((res/Ok _) (require nil (cat "expected load error for " label)))))
+
+  ;; Repeats ASCII string piece k times into a pre-sized strbuf.
+  (def- repeat-loop ((piece str) (k i64) (out !strbuf)) -> str
+    (if (fx<= k 0) (strbuf-to-str out) (repeat-loop piece (fx- k 1) (strbuf-push-str! out piece))))
+
+  ;; Builds a string of k copies of piece.
+  (def- repeat-str ((piece str) (k i64)) -> str
+    (repeat-loop piece k (strbuf-new (fx* (len piece) k))))
+
+  ;; Loads a tokenizer JSON string, failing fast if loading returns Err.
+  (def- must-load ((js str) (label str)) -> core/Tokenizer
+    (match (core/load-tokenizer js)
+      ((res/Ok tok) tok)
+      ((res/Err e) (error (cat "load failed (" label "): " e)))))
+
+  ;; Encodes one text string, failing fast on Err.
+  (def- must-encode-text ((tok core/Tokenizer) (s str) (label str)) -> (list i64)
+    (match (core/encode-text tok s)
+      ((res/Ok ids) ids)
+      ((res/Err e) (error (cat "encode-text failed (" label "): " e)))))
+
+  ;; Decodes one ID list, failing fast on Err.
+  (def- must-decode-ids ((tok core/Tokenizer) (ids (list i64)) (label str)) -> str
+    (match (core/decode-ids tok ids)
+      ((res/Ok s) s)
+      ((res/Err e) (error (cat "decode-ids failed (" label "): " e)))))
+
+  ;; Checks valid loading and all malformed JSON/schema rejection paths.
+  (def- check-loader () -> bool
+    (match (core/load-tokenizer (build-fixture-json))
+      ((res/Ok _) t)
+      ((res/Err e) (require nil (cat "fixture load failed: " e))))
+    (match (core/load-tokenizer "{\"model\":{\"vocab\":{\"a\":0},\"merges\":[]},\"added_tokens\":[]}")
+      ((res/Ok _) t)
+      ((res/Err e) (require nil (cat "empty added_tokens load failed: " e))))
+    (match (core/load-tokenizer (cat "{\"model\":{\"vocab\":{},\"merges\":[]},\"added_tokens\":[{\"content\":\""
+                                     (repeat-str "x" 2047) "\",\"id\":1}]}"))
+      ((res/Ok _) t)
+      ((res/Err e) (require nil (cat "2047-byte special failed: " e))))
+    (expect-load-err "added content > 2047"
+      (cat "{\"model\":{\"vocab\":{},\"merges\":[]},\"added_tokens\":[{\"content\":\""
+           (repeat-str "x" 2048) "\",\"id\":1}]}"))
+    (expect-load-err "empty" "")
+    (expect-load-err "invalid utf8" (from-bytes (list 123 255 125)))
+    (expect-load-err "syntax error" "{\"model\":")
+    (expect-load-err "trailing garbage" "{\"model\":{\"vocab\":{},\"merges\":[]},\"added_tokens\":[]} 123")
+    (expect-load-err "duplicate key" "{\"model\":{\"vocab\":{},\"merges\":[]},\"model\":{\"vocab\":{},\"merges\":[]},\"added_tokens\":[]}")
+    (expect-load-err "root array" "[]")
+    (expect-load-err "missing model" "{\"added_tokens\":[]}")
+    (expect-load-err "missing vocab" "{\"model\":{\"merges\":[]},\"added_tokens\":[]}")
+    (expect-load-err "missing merges" "{\"model\":{\"vocab\":{}},\"added_tokens\":[]}")
+    (expect-load-err "missing added_tokens" "{\"model\":{\"vocab\":{},\"merges\":[]}}")
+    (expect-load-err "float vocab id" "{\"model\":{\"vocab\":{\"a\":1.5},\"merges\":[]},\"added_tokens\":[]}")
+    (expect-load-err "string vocab id" "{\"model\":{\"vocab\":{\"a\":\"0\"},\"merges\":[]},\"added_tokens\":[]}")
+    (expect-load-err "negative vocab id" "{\"model\":{\"vocab\":{\"a\":-1},\"merges\":[]},\"added_tokens\":[]}")
+    (expect-load-err "empty vocab key" "{\"model\":{\"vocab\":{\"\":0},\"merges\":[]},\"added_tokens\":[]}")
+    (expect-load-err "merge no space" "{\"model\":{\"vocab\":{\"a\":0},\"merges\":[\"ab\"]},\"added_tokens\":[]}")
+    (expect-load-err "merge empty left" "{\"model\":{\"vocab\":{\"a\":0},\"merges\":[\" a\"]},\"added_tokens\":[]}")
+    (expect-load-err "merge empty right" "{\"model\":{\"vocab\":{\"a\":0},\"merges\":[\"a \"]},\"added_tokens\":[]}")
+    (expect-load-err "merge 1-elem array" "{\"model\":{\"vocab\":{\"a\":0},\"merges\":[[\"a\"]]},\"added_tokens\":[]}")
+    (expect-load-err "merge 3-elem array" "{\"model\":{\"vocab\":{\"a\":0},\"merges\":[[\"a\",\"b\",\"c\"]]},\"added_tokens\":[]}")
+    (expect-load-err "merge non-str array" "{\"model\":{\"vocab\":{\"a\":0},\"merges\":[[1,\"b\"]]},\"added_tokens\":[]}")
+    (expect-load-err "merge empty array str" "{\"model\":{\"vocab\":{\"a\":0},\"merges\":[[\"\",\"b\"]]},\"added_tokens\":[]}")
+    (expect-load-err "merge int item" "{\"model\":{\"vocab\":{\"a\":0},\"merges\":[42]},\"added_tokens\":[]}")
+    (expect-load-err "merge non-gpt2 char" (cat "{\"model\":{\"vocab\":{\"a\":0},\"merges\":[\"a " (from-cps (list 8364)) "\"]},\"added_tokens\":[]}"))
+    (expect-load-err "added not obj" "{\"model\":{\"vocab\":{},\"merges\":[]},\"added_tokens\":[1]}")
+    (expect-load-err "added missing content" "{\"model\":{\"vocab\":{},\"merges\":[]},\"added_tokens\":[{\"id\":1}]}")
+    (expect-load-err "added missing id" "{\"model\":{\"vocab\":{},\"merges\":[]},\"added_tokens\":[{\"content\":\"<x>\"}]}")
+    (expect-load-err "added empty content" "{\"model\":{\"vocab\":{},\"merges\":[]},\"added_tokens\":[{\"content\":\"\",\"id\":1}]}")
+    (expect-load-err "added negative id" "{\"model\":{\"vocab\":{},\"merges\":[]},\"added_tokens\":[{\"content\":\"<x>\",\"id\":-5}]}")
+    t)
+
+  ;; ---- 3. Harmony Pre-Tokenizer PAT Checks ----
+
+  ;; Materializes half-open byte spans into piece strings and verifies lossless reconstruction.
+  (def- spans-to-pieces ((s str) (spans (list (pair i64 i64))) (pos i64) (acc StrList)) -> StrList
+    (if (null spans)
+      (progn
+        (require (fx= pos (len s)) "pretokenize spans cover full string")
+        (reverse acc))
+      (let* ((sp (car spans)) (lo (car sp)) (hi (cdr sp)))
+        (require (and (fx= lo pos) (fx> hi lo) (fx<= hi (len s))) "pretokenize span contiguous non-empty")
+        (spans-to-pieces s (cdr spans) hi (cons (sub s lo hi) acc)))))
+
+  ;; Asserts Harmony pre-tokenization produces exact expected piece list.
+  (def- expect-pieces ((label str) (s str) (want StrList)) -> bool
+    (let ((got (spans-to-pieces s (core/pretokenize-harmony s) 0 nil)))
+      (require (equal got want) (cat "pretokenize " label ": got " (format-sexp got)))))
+
+  ;; Verifies Harmony o200k_base pre-tokenizer regex rules across ASCII and full Unicode categories.
+  (def- check-pretokenizer () -> bool
+    (expect-pieces "contractions lower" "I'm don't we're you've they'll he'd it's"
+      (list "I'm" " don't" " we're" " you've" " they'll" " he'd" " it's"))
+    (expect-pieces "contractions upper" "DON'T A'RE X'VE Y'LL Z'D W'M"
+      (list "DON'T" " A'RE" " X'VE" " Y'LL" " Z'D" " W'M"))
+    (expect-pieces "contraction long-s" (cat "a'" (from-cps (list 383)))
+      (list (cat "a'" (from-cps (list 383)))))
+    (expect-pieces "case splits" "ABcd ABC aB helloWorld HTTPServer"
+      (list "ABcd" " ABC" " a" "B" " hello" "World" " HTTPServer"))
+    (expect-pieces "digits 1..3" "1234567" (list "123" "456" "7"))
+    (expect-pieces "arabic digits" (from-cps (list 1633 1634 1635 1636))
+      (list (from-cps (list 1633 1634 1635)) (from-cps (list 1636))))
+    (expect-pieces "accented latin" (cat "Caf" (from-cps (list 233)) " " (from-cps (list 252)) "ber")
+      (list (cat "Caf" (from-cps (list 233))) (cat " " (from-cps (list 252)) "ber")))
+    (expect-pieces "combining mark" (cat "e" (from-cps (list 769)) " A" (from-cps (list 769)) "B")
+      (list (cat "e" (from-cps (list 769))) (cat " A" (from-cps (list 769))) "B"))
+    (expect-pieces "leading mark before upper" (cat (from-cps (list 769)) "AB")
+      (list (from-cps (list 769)) "AB"))
+    (expect-pieces "lone mark before punct" (cat (from-cps (list 769)) "!")
+      (list (from-cps (list 769)) "!"))
+    (expect-pieces "cjk" (from-cps (list 26085 26412 35486))
+      (list (from-cps (list 26085 26412 35486))))
+    (expect-pieces "cyrillic" (from-cps (list 1055 1088 1080 1074 1077 1090))
+      (list (from-cps (list 1055 1088 1080 1074 1077 1090))))
+    (expect-pieces "emoji" (cat "hi " (from-cps (list 128640 127881)))
+      (list "hi" (cat " " (from-cps (list 128640 127881)))))
+    (expect-pieces "punct crlf slash" " !/\n/ ...///"
+      (list " !/\n/" " ...///"))
+    (expect-pieces "ws lookahead" "   a  !" (list "  " " a" " " " !"))
+    (expect-pieces "ws newline" "  \n " (list "  \n" " "))
+    (expect-pieces "unicode ws" (cat (from-cps (list 160 12288)) "a")
+      (list (from-cps (list 160)) (cat (from-cps (list 12288)) "a")))
+    ;; Harmony regex behavior on 0x1C-0x1F (not Unicode White_Space) and emoji variation selector U+FE0F (Mn = \p{M}).
+    (expect-pieces "ctrl 0x1C..0x1F non-ws" (cat "a" (from-bytes (list 28)) "b")
+      (list "a" (cat (from-bytes (list 28)) "b")))
+    (expect-pieces "emoji U+FE0F mark" (cat "a" (from-cps (list 10084 65039)) "!")
+      (list "a" (from-cps (list 10084 65039)) "!"))
+    t)
+
+  ;; ---- 4. Byte-Exact Parity, Non-Monotonic BPE, Round-Trip & Decode Checks ----
+
+  ;; Asserts encode-file-content succeeds and returns text.
+  (def- must-encode ((tok core/Tokenizer) (raw str) (harmony bool) (reasoning str) (label str)) -> str
+    (match (core/encode-file-content tok raw harmony reasoning)
+      ((res/Ok s) s)
+      ((res/Err e) (error (cat "encode failed (" label "): " e)))))
+
+  ;; Asserts decode-file-content succeeds and returns text.
+  (def- must-decode ((tok core/Tokenizer) (raw str) (label str)) -> str
+    (match (core/decode-file-content tok raw)
+      ((res/Ok s) s)
+      ((res/Err e) (error (cat "decode failed (" label "): " e)))))
+
+  ;; Pinned byte-exact reference output for plain encode on build-fixture-prompts.
+  (def- expected-plain-output () -> str
+    (cat "272,32,119,111,114,108,100\n"
+         "76,260,101,32,49,10,76,260,101,32,50,10,286,52,53,54,55\n"
+         "73,39,109,32,119,101,284,32,68,79,78,39,84,32,67,65,78,39,84,32,105,116,283,32,269,39,100,259,121,39,270,32,121,264,39,118,101\n"
+         "32,32,32,115,112,97,99,101,100,32,32,10,32,33,47,10,47,32,46,46,46\n"
+         "288,97,32,200006,32,200010,32,200007,32,200009\n"
+         "101,109,111,106,105,32,289,154,128,289,142,137,32,101,110,100\n"))
+
+  ;; Verifies non-monotonic merge table matches Python left-to-right batch-merge semantics.
+  (def- check-non-monotonic-bpe () -> bool
+    (let* (((v0 !strbuf) (vocab-bytes-loop 0 (strbuf-new 3072)))
+           ((v1 !strbuf) (strbuf-push-str! v0 ",\"ab\":256,\"aba\":257,\"abab\":258"))
+           (js (cat "{\"model\":{\"vocab\":{" (strbuf-to-str v1)
+                    "},\"merges\":[[\"ab\",\"a\"],\"a b\",\"ab ab\"]},\"added_tokens\":[]}")))
+      (match (core/load-tokenizer js)
+        ((res/Err e) (require nil (cat "non-monotonic load failed: " e)))
+        ((res/Ok tok)
+         (let ((got (must-encode tok "abab\nababa\nababab\naaaaa\n" nil "low" "non-monotonic")))
+           (require (equal got "258\n256,257\n258,256\n97,97,97,97,97\n")
+             (cat "non-monotonic parity mismatch: " got)))))))
+
+  ;; Verifies duplicate IDs in model.vocab and added_tokens preserve exact JSON file order (last wins),
+  ;; and verifies added_tokens overrides model.vocab on shared IDs (including non-GPT-2 vocab entries).
+  (def- check-dup-ids-and-order () -> bool
+    (let* ((euro (from-cps (list 8364)))
+           (t-ba (must-load "{\"model\":{\"vocab\":{\"b\":7,\"a\":7},\"merges\":[]},\"added_tokens\":[]}" "dup vocab b,a"))
+           (t-ab (must-load "{\"model\":{\"vocab\":{\"a\":7,\"b\":7},\"merges\":[]},\"added_tokens\":[]}" "dup vocab a,b"))
+           (t-esc (must-load "{\"\\u006dodel\":{\"\\u0076ocab\":{\"\\u0062\":7,\"\\u0061\":7},\"merges\":[]},\"added_tokens\":[]}"
+                    "dup vocab escaped"))
+           (t-bad-good (must-load (cat "{\"model\":{\"vocab\":{\"" euro "\":7,\"a\":7},\"merges\":[]},\"added_tokens\":[]}")
+                         "dup vocab bad then good"))
+           (t-good-bad (must-load (cat "{\"model\":{\"vocab\":{\"a\":7,\"" euro "\":7},\"merges\":[]},\"added_tokens\":[]}")
+                         "dup vocab good then bad"))
+           (t-bad-only (must-load (cat "{\"model\":{\"vocab\":{\"" euro "\":7},\"merges\":[]},\"added_tokens\":[]}")
+                         "bad vocab only"))
+           (t-sp1 (must-load
+                    (cat "{\"model\":{\"vocab\":{\"a\":97,\" \":32,\"x\":300,\"" euro "\":301},\"merges\":[]},"
+                         "\"added_tokens\":["
+                         "{\"content\":\"<|start|>\",\"id\":300},"
+                         "{\"content\":\"<|dup|>\",\"id\":300},"
+                         "{\"content\":\"<|sp1|>\",\"id\":301}]}")
+                    "dup added_tokens start,dup"))
+           (t-sp2 (must-load
+                    (cat "{\"model\":{\"vocab\":{},\"merges\":[]},"
+                         "\"added_tokens\":["
+                         "{\"content\":\"<|dup|>\",\"id\":300},"
+                         "{\"content\":\"<|start|>\",\"id\":300}]}")
+                    "dup added_tokens dup,start"))
+           (t-sp-rep (must-load
+                       (cat "{\"model\":{\"vocab\":{},\"merges\":[]},"
+                            "\"added_tokens\":["
+                            "{\"content\":\"<|x|>\",\"id\":300},"
+                            "{\"content\":\"<|x|>\",\"id\":301}]}")
+                       "repeated special content"))
+           (t-sp-reins (must-load
+                         (cat "{\"model\":{\"vocab\":{},\"merges\":[]},"
+                              "\"added_tokens\":["
+                              "{\"content\":\"<|x|>\",\"id\":300},"
+                              "{\"content\":\"<|y|>\",\"id\":301},"
+                              "{\"content\":\"<|x|>\",\"id\":301}]}")
+                         "reinserted special key order")))
+      (require (equal (must-decode-ids t-ba (list 7) "vocab b,a") "a") "vocab file order {b:7,a:7} -> a")
+      (require (equal (must-decode-ids t-ab (list 7) "vocab a,b") "b") "vocab file order {a:7,b:7} -> b")
+      (require (equal (must-decode-ids t-esc (list 7) "vocab escaped") "a") "vocab escaped key file order -> a")
+      (require (equal (must-decode-ids t-bad-good (list 7) "vocab bad->good") "a") "vocab bad then valid overwrites bad")
+      (match (core/decode-ids t-good-bad (list 7))
+        ((res/Err _) t)
+        ((res/Ok v) (require nil (cat "vocab valid then bad must fail, got " v))))
+      (match (core/decode-ids t-bad-only (list 7))
+        ((res/Err _) t)
+        ((res/Ok v) (require nil (cat "bad vocab only must fail, got " v))))
+      (require (equal (must-decode-ids t-sp1 (list 300) "added start,dup") "<|dup|>")
+        "added_tokens file order start,dup -> <|dup|>")
+      (require (equal (must-decode-ids t-sp2 (list 300) "added dup,start") "<|start|>")
+        "added_tokens file order dup,start -> <|start|>")
+      (require (equal (must-decode-ids t-sp1 (list 300 301) "added overrides vocab") "<|dup|><|sp1|>")
+        "added_tokens overrides both valid and invalid model.vocab on shared IDs")
+      (require (equal (must-encode-text t-sp1 "<|start|><|dup|>" "encode dup specials") (list 300 300))
+        "both duplicate-ID specials encode to 300")
+      (require (equal (must-encode-text t-sp-rep "<|x|>" "repeated special encode") (list 301))
+        "repeated special content last-wins on encode")
+      (require (equal (must-decode-ids t-sp-rep (list 301) "repeated special decode 301") "<|x|>")
+        "repeated special content decodes latest ID")
+      (require (equal (must-decode-ids t-sp-rep (list 300) "repeated special decode old 300") "")
+        "repeated special content drops overwritten old ID")
+      (require (equal (must-decode-ids t-sp-reins (list 301) "reinserted special key order") "<|y|>")
+        "reinserted special key preserves Python dict first-insertion order")
+      t))
+
+  ;; Verifies the file-order key scanner on HuggingFace-shaped JSON: indented, added_tokens before model, nested
+  ;; compounds, and strings containing brackets, commas, and escaped quotes, under LF, CRLF, and tab whitespace.
+  (def- check-hf-shaped-json ((nl str) (ind str) (label str)) -> bool
+    (let* ((sep (cat "," nl ind))
+           (js (cat "{" nl ind "\"version\": \"1.0, }]\"" sep "\"truncation\": null" sep
+                    "\"added_tokens\": [" nl ind "{" nl ind "\"id\": 300" sep "\"content\": \"<|start|>\"" nl ind "}" nl ind "]" sep
+                    "\"pre_tokenizer\": {" nl ind "\"model\": {\"vocab\": {\"z\": 7}}" sep
+                    "\"Regex\": \"[^\\\\s]{1,3}|}]\\\"{\"" sep "\"list\": [[], {}, [1, \"]\"]]" nl "}" sep
+                    "\"model\": {" nl ind "\"type\": \"BPE\"" sep "\"dropout\" : null" sep
+                    "\"vocab\" :" ind "{" nl ind "\"b\" : 7" sep "\"a\": 7 " sep "\"ab\": 2" nl ind "}" sep
+                    "\"merges\": [" nl ind "\"a b\"" nl ind "]" nl ind "}" nl "}" nl))
+           (tok (must-load js label)))
+      (require (equal (must-encode-text tok "ab<|start|>a" label) (list 2 300 7)) (cat label ": encode"))
+      (require (equal (must-decode-ids tok (list 7 2 300) label) "aab<|start|>") (cat label ": file-order decode"))))
+
+  ;; Verifies repeated merges (last-wins), stale BPE heap entries (dead nodes + stale live ranks), and missing vocab errors.
+  (def- check-bpe-edge-cases () -> bool
+    (let* ((t-rep-merge (must-load
+                          (cat "{\"model\":{\"vocab\":{\"a\":0,\"b\":1,\"c\":2,\"ab\":3,\"bc\":4,\"abc\":5},"
+                               "\"merges\":[\"a b\",\"b c\",\"a b\"]},\"added_tokens\":[]}")
+                          "repeated merges"))
+           (t-stale-dead (must-load
+                           (cat "{\"model\":{\"vocab\":{\"a\":0,\"b\":1,\"c\":2,\"d\":3,\"ab\":4,\"bc\":5,\"cd\":6},"
+                                "\"merges\":[\"a b\",\"b c\",\"c d\"]},\"added_tokens\":[]}")
+                           "stale dead node"))
+           (t-stale-splice (must-load
+                             (cat "{\"model\":{\"vocab\":{\"a\":0,\"b\":1,\"aa\":2,\"baa\":3,\"bb\":4},"
+                                  "\"merges\":[\"b b\",\"b aa\",\"a a\"]},\"added_tokens\":[]}")
+                             "stale dead splice"))
+           (t-stale-rank (must-load
+                           (cat "{\"model\":{\"vocab\":{\"x\":0,\"a\":1,\"b\":2,\"c\":3,\"bc\":4,\"ab\":5,\"xa\":6,\"abc\":7},"
+                                "\"merges\":[\"b c\",\"a b\",\"x a\",\"a bc\"]},\"added_tokens\":[]}")
+                           "stale live rank"))
+           (t-miss-byte (must-load "{\"model\":{\"vocab\":{\"a\":0},\"merges\":[]},\"added_tokens\":[]}"
+                          "missing byte"))
+           (t-miss-merge (must-load "{\"model\":{\"vocab\":{\"a\":0,\"b\":1},\"merges\":[\"a b\"]},\"added_tokens\":[]}"
+                           "missing merged tok")))
+      ;; Repeated merges: ("a","b") at idx 0 is overwritten by idx 2 > ("b","c") idx 1 -> merges b+c first -> [0, 4].
+      (require (equal (must-encode-text t-rep-merge "abc" "repeated merge last-wins") (list 0 4))
+        "repeated merge last-wins: abc -> [0, 4]")
+      ;; Dead-node stale heap entry: (1, pos=1 "bc") is invalidated after (0, pos=0 "ab") splices out node 1.
+      (require (equal (must-encode-text t-stale-dead "abcd" "stale dead node") (list 4 6))
+        "stale dead node heap entry discarded: abcd -> [4, 6]")
+      ;; Same-rank dead entry (pos=1 "bb") must not splice after pos=0 consumed it: bbbaa -> bb baa.
+      (require (equal (must-encode-text t-stale-splice "bbbaa" "stale dead splice") (list 4 3))
+        "stale same-rank dead node discarded: bbbaa -> [4, 3]")
+      ;; Live-node stale-rank heap entry: after b+c (rank 0), pos=1 holds (a, bc) with rank 3 != stale rank 1,
+      ;; so rank 2 (x+a) MUST fire before rank 3 (a+bc) -> [6, 4], NOT [0, 7].
+      (require (equal (must-encode-text t-stale-rank "xabc" "stale live rank") (list 6 4))
+        "stale live-node rank heap entry discarded: xabc -> [6, 4]")
+      ;; Missing-from-vocab paths must fail closed cleanly, never emitting -1.
+      (match (core/encode-text t-miss-byte "b")
+        ((res/Err _) t)
+        ((res/Ok ids) (require nil (cat "missing single-byte fast path emitted " (format-sexp ids)))))
+      (match (core/encode-text t-miss-byte "ab")
+        ((res/Err _) t)
+        ((res/Ok ids) (require nil (cat "missing single-byte BPE path emitted " (format-sexp ids)))))
+      (match (core/encode-text t-miss-merge "ab")
+        ((res/Err _) t)
+        ((res/Ok ids) (require nil (cat "missing merged vocab token emitted " (format-sexp ids)))))
+      (match (core/encode-file-content t-miss-merge "ab\n" nil "low")
+        ((res/Err _) t)
+        ((res/Ok s) (require nil (cat "missing merged vocab file encode emitted " s))))
+      ;; Empty text and special-free tokenizer direct encode-text paths.
+      (require (equal (must-encode-text t-rep-merge "" "empty encode-text") nil) "encode-text empty -> nil")
+      (match (core/encode-text t-rep-merge (from-bytes (list 255)))
+        ((res/Err _) t)
+        ((res/Ok _) (require nil "encode-text invalid UTF-8 rejected")))
+      t))
+
+  ;; Verifies pinned Harmony template literal bytes, Python parity, decode ID grammar (+65), CRLF, and Unicode strip.
+  (def- check-parity-and-bpe () -> bool
+    (match (core/load-tokenizer (build-fixture-json))
+      ((res/Err e) (require nil (cat "fixture load failed: " e)))
+      ((res/Ok tok)
+       (let* ((prompts (build-fixture-prompts))
+              (plain (must-encode tok prompts nil "low" "plain"))
+              (hlow (must-encode tok prompts t "low" "h_low"))
+              (hmed (must-encode tok prompts t "medium" "h_med"))
+              (hhigh (must-encode tok prompts t "high" "h_high"))
+              (h0-low (must-encode tok "hello world\n" t "low" "h0_low"))
+              (h0-med (must-encode tok "hello world\n" t "medium" "h0_med"))
+              (h0-high (must-encode tok "hello world\n" t "high" "h0_high"))
+              (rt-plain (must-decode tok plain "rt_plain"))
+              (rt-high (must-decode tok hhigh "rt_high"))
+              (fffd (from-cps (list 65533)))
+              (rocket (from-cps (list 128640)))
+              (bad-dec (must-decode tok "128,226,130,200007,172\n\n289,154,128\n999999,272\n" "bad_utf8"))
+              (uni-src (cat "Caf" (from-cps (list 233)) " " (from-cps (list 26085 26412 35486))
+                            " " (from-cps (list 1055 1088 1080 1074 1077 1090)) " " rocket "\n"))
+              (uni-enc (must-encode tok uni-src nil "low" "uni_enc"))
+              (uni-dec (must-decode tok uni-enc "uni_dec"))
+              (want-harmony
+                (lambda ((r str)) -> str
+                  (cat "<|start|>system<|message|>"
+                       "You are ChatGPT, a large language model trained by OpenAI.\n"
+                       "Knowledge cutoff: 2024-06\n"
+                       "Current date: 2026-12-05\n\n"
+                       "Reasoning: " r "\n\n"
+                       "# Valid channels: analysis, commentary, final. Channel must be included for every message."
+                       "<|end|>"
+                       "<|start|>user<|message|>hello world<|end|>"
+                       "<|start|>assistant"))))
+         (require (equal plain (expected-plain-output)) "plain encode byte-exact parity")
+         (require (fx= (len hlow) 5042) "harmony low total length parity")
+         (require (fx= (len hmed) 5114) "harmony medium total length parity")
+         (require (fx= (len hhigh) 5066) "harmony high total length parity")
+         (require (string-eq-at h0-low 0 "200006,277,200008,265,256,263,") "harmony low header parity")
+         (require (fx= (len h0-low) 803) "harmony low L0 length parity")
+         (require (fx= (len h0-med) 815) "harmony med L0 length parity")
+         (require (fx= (len h0-high) 807) "harmony high L0 length parity")
+         ;; Pin exact literal Harmony template bytes (never compare format-harmony only against itself).
+         (require (equal (core/format-harmony "hello world" "low") (want-harmony "low"))
+           "format-harmony low literal template")
+         (require (equal (core/format-harmony "hello world" "medium") (want-harmony "medium"))
+           "format-harmony medium literal template")
+         (require (equal (core/format-harmony "hello world" "high") (want-harmony "high"))
+           "format-harmony high literal template")
+         (require (equal (must-decode tok h0-low "h0_low_dec") (cat (want-harmony "low") "\n"))
+           "harmony low decoded literal template")
+         (require (equal (must-decode tok h0-med "h0_med_dec") (cat (want-harmony "medium") "\n"))
+           "harmony med decoded literal template")
+         (require (equal (must-decode tok h0-high "h0_high_dec") (cat (want-harmony "high") "\n"))
+           "harmony high decoded literal template")
+         (require (equal rt-plain
+                    (cat "hello world\n"
+                         "Line 1\nLine 2\n1234567\n"
+                         "I'm we're DON'T CAN'T it's he'd they'll you've\n"
+                         "   spaced  \n !/\n/ ...\n"
+                         "aaaaa <|start|> <|end|>extra <|end|> <|endoftext|>\n"
+                         "emoji " (from-cps (list 128640 127881)) " end\n"))
+           "plain decode exact round-trip")
+         (require (fx= (len rt-plain) 173) "plain decode round-trip UTF-8 byte length")
+         (require (fx= (len rt-high) 1973) "harmony high decode round-trip UTF-8 byte length")
+         (require (equal bad-dec (cat fffd fffd "<|end|>" fffd "\n\n" rocket "\nhello\n"))
+           "decode U+FFFD replacement across special token boundary")
+         (require (equal (must-decode tok "192,175,237,160,128,244,144,128,128\n" "bad_utf8_2")
+                    (cat fffd fffd fffd fffd fffd fffd fffd fffd fffd "\n"))
+           "decode overlong, surrogate, and out-of-range UTF-8 replacement")
+         (require (equal uni-dec uni-src) "Unicode CJK/Cyrillic/accented/emoji round-trip")
+         (require (equal (must-encode tok "" nil "low" "empty_enc") "\n") "empty file encode")
+         (require (equal (must-encode tok "\n\r\n\r" nil "low" "blank_enc") "\n") "blank lines encode")
+         (require (equal (must-encode tok "hello\r\nhello\rhello" nil "low" "crlf_enc") "272\n272\n272\n")
+           "CRLF and standalone CR line splitting on encode")
+         (require (equal (must-decode tok "" "empty_dec") "") "empty file decode")
+         (require (equal (must-decode tok "\n" "nl_dec") "\n") "single newline decode")
+         (require (equal (must-decode tok "272\r\n272\r+65\r\n" "crlf_dec") "hello\nhello\nA\n")
+           "CRLF and standalone CR line splitting on decode")
+         (require (equal (must-decode tok "65\r\n\r\n66\r\n" "crlf_blank_dec") "A\n\nB\n")
+           "CRLF blank line preservation on decode")
+         (require (equal (must-decode tok " , 272 , , \n" "ws_csv_dec") "hello\n") "comma ws decode")
+         ;; Decode ID grammar compatibility: optional leading '+' and leading zeros accepted; invalid forms rejected.
+         (require (equal (must-decode tok "+65\n" "plus_65") "A\n") "decode +65")
+         (require (equal (must-decode tok "+0065,+272,0000000000000000000066,+1152921504606846975\n" "plus_multi")
+                    "AhelloB\n") "decode +0065, +272, leading zeros, and max 2^60-1")
+         (require (equal (must-decode tok "+0\n" "plus_0") (cat (bytes-byte 0) "\n")) "decode +0")
+         ;; Unicode whitespace stripping on decode (0x09/0x0B/0x0C, 0x1C..0x1F, U+0085, U+00A0, U+2028, U+2029, U+3000).
+         (let* ((ws-line (cat (from-bytes (list 28 29 30 31 9 11 12))
+                              (from-cps (list 133 160 8232 8233 12288)) "\n"))
+                (ws-ids (cat (from-bytes (list 28)) (from-cps (list 133 160)) "+65"
+                             (from-cps (list 12288)) "," (from-cps (list 8232)) " 66"
+                             (from-bytes (list 31)) "\n"))
+                (zwsp-id (cat (from-cps (list 8203)) "65\n"))
+                (arab-id (cat (from-cps (list 1633)) "\n")))
+           (require (equal (must-decode tok ws-line "unicode_ws_blank") "\n")
+             "Unicode whitespace-only line decodes to blank line")
+           (require (equal (must-decode tok ws-ids "unicode_ws_padded") "AB\n")
+             "Unicode whitespace stripped around line and CSV tokens")
+           (match (core/decode-file-content tok zwsp-id)
+             ((res/Err _) t) ((res/Ok _) (require nil "reject U+200B non-whitespace around ID")))
+           (match (core/decode-file-content tok arab-id)
+             ((res/Err _) t) ((res/Ok _) (require nil "reject non-ASCII Unicode digit ID"))))
+         (match (core/decode-file-content tok "abc\n") ((res/Err _) t) ((res/Ok _) (require nil "reject non-int ID")))
+         (match (core/decode-file-content tok "-1\n") ((res/Err _) t) ((res/Ok _) (require nil "reject negative ID")))
+         (match (core/decode-file-content tok "+\n") ((res/Err _) t) ((res/Ok _) (require nil "reject bare plus ID")))
+         (match (core/decode-file-content tok "++1\n") ((res/Err _) t) ((res/Ok _) (require nil "reject double plus ID")))
+         (match (core/decode-file-content tok "+-1\n") ((res/Err _) t) ((res/Ok _) (require nil "reject +-1 ID")))
+         (match (core/decode-file-content tok "+ 65\n") ((res/Err _) t) ((res/Ok _) (require nil "reject '+ 65' ID")))
+         (match (core/decode-file-content tok "1_0\n") ((res/Err _) t) ((res/Ok _) (require nil "reject underscore ID")))
+         (match (core/decode-file-content tok "1.5\n") ((res/Err _) t) ((res/Ok _) (require nil "reject float ID")))
+         (match (core/decode-file-content tok "12a\n") ((res/Err _) t) ((res/Ok _) (require nil "reject trailing junk ID")))
+         (match (core/decode-file-content tok "1152921504606846976\n")
+           ((res/Err _) t) ((res/Ok _) (require nil "reject 2^60 overflow ID")))
+         (match (core/decode-file-content tok "2305843009213693952\n")
+           ((res/Err _) t) ((res/Ok _) (require nil "reject 2^61 wraparound ID")))
+         (match (core/decode-file-content tok "6:\n") ((res/Err _) t) ((res/Ok _) (require nil "reject ':' digit")))
+         (match (core/decode-file-content tok (cat (from-cps (list 169)) "65\n"))
+           ((res/Err _) t) ((res/Ok _) (require nil "reject U+00A9 around ID")))
+         (match (core/decode-file-content tok "+1152921504606846976\n")
+           ((res/Err _) t) ((res/Ok _) (require nil "reject +2^60 overflow ID")))
+         (match (core/decode-file-content tok "99999999999999999999\n")
+           ((res/Err _) t) ((res/Ok _) (require nil "reject huge overflow ID")))
+         (match (core/encode-file-content tok (from-bytes (list 255)) nil "low")
+           ((res/Err _) t) ((res/Ok _) (require nil "reject invalid UTF-8 prompts")))
+         (match (core/encode-file-content tok "hello\n" t "bogus")
+           ((res/Err _) t) ((res/Ok _) (require nil "reject invalid reasoning level")))
+         (match (core/decode-file-content tok (from-bytes (list 255)))
+           ((res/Err _) t) ((res/Ok _) (require nil "reject invalid UTF-8 ids")))
+         ;; Direct unescape-newlines and no-special-match checks.
+         (require (equal (core/unescape-newlines "plain") "plain") "unescape plain fast path")
+         (require (equal (core/unescape-newlines "a\\nb\\tc\\") "a\nb\\tc\\") "unescape \\n leaves \\t and trailing \\")
+         (require (equal (core/unescape-newlines "a\\\\nb") "a\\\nb") "unescape \\\\n matches Python str.replace")
+         (require (equal (must-encode-text tok "hello" "special tok without match") (list 272))
+           "encode-text on special tokenizer with no special match")
+         (check-non-monotonic-bpe)
+         (check-dup-ids-and-order)
+         (check-bpe-edge-cases)
+         (check-hf-shaped-json "\n" "  " "hf lf")
+         (check-hf-shaped-json "\r\n" "\t" "hf crlf tab")))))
+
+  ;; ---- 5. Strict CLI Parser Checks ----
+
+  ;; Asserts parse-args returns (Bad _).
+  (def- expect-cli-bad ((label str) (args StrList)) -> bool
+    (match (core/parse-args args)
+      ((core/Bad _) t)
+      (_ (require nil (cat "expected Bad CLI for " label)))))
+
+  ;; Asserts parse-args returns (Help).
+  (def- expect-cli-help ((label str) (args StrList)) -> bool
+    (match (core/parse-args args)
+      ((core/Help) t)
+      (_ (require nil (cat "expected Help CLI for " label)))))
+
+  ;; Verifies CLI parsing, flag validation before --help, and path rejections before dir walk.
+  (def- check-cli () -> bool
+    (expect-cli-help "top --help" (list "--help"))
+    (expect-cli-help "top -h" (list "-h"))
+    (expect-cli-help "top -h --help" (list "-h" "--help"))
+    (expect-cli-help "encode --help" (list "encode" "--help"))
+    (expect-cli-help "decode --help" (list "decode" "--help"))
+    (match (core/parse-args (list "encode" "t.json" "in.txt" "out.txt" "--harmony"))
+      ((core/Encode tk ip op h r)
+       (require (and (equal tk "t.json") (equal ip "in.txt") (equal op "out.txt") h (equal r "low"))
+         "encode default reasoning is low"))
+      (_ (require nil "expected Encode default reasoning")))
+    (match (core/parse-args (list "encode" "t.json" "in.txt" "out.txt" "--harmony" "--reasoning" "high"))
+      ((core/Encode tk ip op h r)
+       (require (and (equal tk "t.json") (equal ip "in.txt") (equal op "out.txt") h (equal r "high")) "encode args"))
+      (_ (require nil "expected Encode")))
+    (match (core/parse-args (list "encode" "--reasoning=medium" "t.json" "in.txt" "./out.txt"))
+      ((core/Encode tk ip op h r)
+       (require (and (equal tk "t.json") (equal ip "in.txt") (equal op "./out.txt") (not h) (equal r "medium")) "encode ="))
+      (_ (require nil "expected Encode =")))
+    (match (core/parse-args (list "encode" "--" "-t.json" "-i.txt" "-o.txt"))
+      ((core/Encode tk ip op _h _r)
+       (require (and (equal tk "-t.json") (equal ip "-i.txt") (equal op "-o.txt")) "encode --"))
+      (_ (require nil "expected Encode --")))
+    (match (core/parse-args (list "decode" "t.json" "ids.txt"))
+      ((core/Decode tk ip) (require (and (equal tk "t.json") (equal ip "ids.txt")) "decode args"))
+      (_ (require nil "expected Decode")))
+    (match (core/parse-args (list "decode" "--" "-t.json" "-i.txt"))
+      ((core/Decode tk ip) (require (and (equal tk "-t.json") (equal ip "-i.txt")) "decode --"))
+      (_ (require nil "expected Decode --")))
+    ;; split-output-path & validate-path boundaries.
+    (require (equal (core/split-output-path "out.txt") (vec nil nil "out.txt")) "split relative leaf")
+    (require (equal (core/split-output-path "./a//./b/out.txt") (vec nil (list "a" "b") "out.txt")) "split relative dirs")
+    (require (equal (core/split-output-path "/out.txt") (vec t nil "out.txt")) "split abs root leaf")
+    (require (equal (core/split-output-path "/a/./b//out.txt") (vec t (list "a" "b") "out.txt")) "split abs dirs")
+    (match (core/validate-path "out" (cat "dir/file " (from-cps (list 233)) ".txt"))
+      ((res/Ok _) t)
+      ((res/Err e) (require nil (cat "validate-path rejected valid UTF-8/space: " e))))
+    (expect-cli-bad "out 0x1F ctrl" (list "encode" "t" "i" (from-bytes (list 97 31 98))))
+    (expect-cli-bad "decode bad path before help" (list "decode" "dir/" "--help"))
+    (expect-cli-bad "no args" nil)
+    (expect-cli-bad "unknown mode" (list "bogus"))
+    (expect-cli-bad "unknown mode before help" (list "bogus" "--help"))
+    (expect-cli-bad "unknown top flag before help" (list "--bogus" "--help"))
+    (expect-cli-bad "help then unknown" (list "--help" "--bogus"))
+    (expect-cli-bad "encode unknown flag before help" (list "encode" "t" "i" "o" "--unknown" "--help"))
+    (expect-cli-bad "encode bad reasoning before help" (list "encode" "t" "i" "o" "--reasoning" "ultra" "--help"))
+    (expect-cli-bad "encode bad reasoning= before help" (list "encode" "t" "i" "o" "--reasoning=ultra" "--help"))
+    (expect-cli-bad "encode missing reasoning val" (list "encode" "t" "i" "o" "--reasoning"))
+    (expect-cli-bad "encode reasoning consumes --help" (list "encode" "t" "i" "o" "--reasoning" "--help"))
+    (expect-cli-bad "encode duplicate --harmony" (list "encode" "t" "i" "o" "--harmony" "--harmony"))
+    (expect-cli-bad "encode duplicate --reasoning" (list "encode" "t" "i" "o" "--reasoning" "low" "--reasoning=high"))
+    (expect-cli-bad "encode extra arg before help" (list "encode" "t" "i" "o" "extra" "--help"))
+    (expect-cli-bad "encode missing out" (list "encode" "t" "i"))
+    (expect-cli-bad "decode --harmony before help" (list "decode" "t" "i" "--harmony" "--help"))
+    (expect-cli-bad "decode --reasoning" (list "decode" "t" "i" "--reasoning" "low"))
+    (expect-cli-bad "decode extra arg" (list "decode" "t" "i" "extra"))
+    (expect-cli-bad "decode missing ids" (list "decode" "t"))
+    ;; Path validations (rejected BEFORE walking dirs and BEFORE --help)
+    (expect-cli-bad "empty out" (list "encode" "t" "i" ""))
+    (expect-cli-bad "out trailing slash" (list "encode" "t" "i" "dir/"))
+    (expect-cli-bad "out root slash" (list "encode" "t" "i" "/"))
+    (expect-cli-bad "out dot" (list "encode" "t" "i" "."))
+    (expect-cli-bad "out dotdot" (list "encode" "t" "i" ".."))
+    (expect-cli-bad "out dir/." (list "encode" "t" "i" "dir/."))
+    (expect-cli-bad "out dir/.." (list "encode" "t" "i" "dir/.."))
+    (expect-cli-bad "out newline" (list "encode" "t" "i" "a\nb"))
+    (expect-cli-bad "out cr" (list "encode" "t" "i" "a\rb"))
+    (expect-cli-bad "out nul" (list "encode" "t" "i" (from-bytes (list 97 0 98))))
+    (expect-cli-bad "out del" (list "encode" "t" "i" (from-bytes (list 97 127 98))))
+    (expect-cli-bad "out invalid utf8" (list "encode" "t" "i" (from-bytes (list 97 255 98))))
+    (expect-cli-bad "out trailing slash before help" (list "encode" "t" "i" "dir/" "--help"))
+    (expect-cli-bad "tok control byte" (list "decode" "t\n" "ids"))
+    t)
+
+  ;; ---- 6. Strict /proc/self/limits and /proc/self/fdinfo/<fd> Checks ----
+
+  ;; Asserts parse-fsize-limit returns Ok equal to want.
+  (def- expect-lim-ok ((label str) (raw str) (want int)) -> bool
+    (match (core/parse-fsize-limit raw)
+      ((res/Ok v) (require (= v want) (cat "limits " label ": got " (str v))))
+      ((res/Err e) (require nil (cat "limits " label " failed: " e)))))
+
+  ;; Asserts parse-fsize-limit returns Err.
+  (def- expect-lim-err ((label str) (raw str)) -> bool
+    (match (core/parse-fsize-limit raw)
+      ((res/Err _) t)
+      ((res/Ok v) (require nil (cat "limits " label " unexpectedly accepted " (str v))))))
+
+  ;; Asserts parse-fdinfo returns Ok (want-pos . want-append).
+  (def- expect-fdi-ok ((label str) (raw str) (want-pos int) (want-app bool)) -> bool
+    (match (core/parse-fdinfo raw)
+      ((res/Ok pf)
+       (require (and (= (car pf) want-pos) (equal (cdr pf) want-app)) (cat "fdinfo " label " mismatch")))
+      ((res/Err e) (require nil (cat "fdinfo " label " failed: " e)))))
+
+  ;; Asserts parse-fdinfo returns Err.
+  (def- expect-fdi-err ((label str) (raw str)) -> bool
+    (match (core/parse-fdinfo raw)
+      ((res/Err _) t)
+      ((res/Ok _) (require nil (cat "fdinfo " label " unexpectedly accepted")))))
+
+  ;; Exhaustive unit checks for /proc/self/limits, /proc/self/fdinfo/<fd>, limit-admits, and output-admits.
+  (def- check-proc-parsers () -> bool
+    (let ((hdr "Limit                     Soft Limit           Hard Limit           Units     \n")
+          (row-u "Max file size             unlimited            unlimited            bytes     \n")
+          (row-100 "Max file size             100                  100                  bytes     \n"))
+      (expect-lim-ok "unlimited/unlimited" (cat hdr row-u) -1)
+      (expect-lim-ok "finite/unlimited" (cat hdr "Max file size\t42\tunlimited\tbytes\n") 42)
+      (expect-lim-ok "soft==hard" (cat hdr row-100) 100)
+      (expect-lim-ok "soft<hard" "Max file size 0 18446744073709551614 bytes\n" 0)
+      (expect-lim-ok "soft==INT64_MAX" "Max file size 9223372036854775807 18446744073709551614 bytes   \n"
+        9223372036854775807)
+      (expect-lim-err "empty" "")
+      (expect-lim-err "missing row" hdr)
+      (expect-lim-err "crlf" "Max file size 100 100 bytes\r\n")
+      (expect-lim-err "unterminated" "Max file size 100 100 bytes")
+      (expect-lim-err "missing hspace" "Max file size100 100 bytes\n")
+      (expect-lim-err "label only" "Max file size\n")
+      (expect-lim-err "soft>INT64_MAX" "Max file size 9223372036854775808 unlimited bytes\n")
+      (expect-lim-err "hard==u64_max" "Max file size 100 18446744073709551615 bytes\n")
+      (expect-lim-err "soft>hard" "Max file size 101 100 bytes\n")
+      (expect-lim-err "unlimited finite" "Max file size unlimited 100 bytes\n")
+      (expect-lim-err "wrong units" "Max file size 100 100 blocks\n")
+      (expect-lim-err "units suffix" "Max file size 100 100 bytesx\n")
+      (expect-lim-err "missing units" "Max file size 100 100\n")
+      (expect-lim-err "trailing garbage" "Max file size 100 100 bytes extra\n")
+      (expect-lim-err "duplicate col-0" (cat hdr row-100 row-u))
+      (expect-lim-err "indented alone" " Max file size 100 100 bytes\n")
+      (expect-lim-err "indented before col-0" (cat "  Max file size 100 100 bytes\n" row-u))
+      (expect-lim-err "indented after col-0" (cat row-u "\tMax file size 100 100 bytes\n"))
+
+      ;; fdinfo valid cases
+      (expect-fdi-ok "basic" "pos:\t0\nflags:\t02\n" 0 nil)
+      (expect-fdi-ok "non-append 01777" "pos:\t0\nflags:\t01777\n" 0 nil)
+      (expect-fdi-ok "append 02000" "pos:\t0\nflags:\t02000\n" 0 t)
+      (expect-fdi-ok "append" "pos:\t17\nflags:\t0102001\n" 17 t)
+      (expect-fdi-ok "max pos and flags" "pos:\t9223372036854775807\nflags:\t037777777777\n" 9223372036854775807 t)
+      (expect-fdi-ok "allow notflags and scm_fds"
+        "notflags: bogus\npos:\t5\nflags:\t02001\nmnt_id:\t11\nscm_fds: 0\n" 5 t)
+      ;; fdinfo invalid cases
+      (expect-fdi-err "empty" "")
+      (expect-fdi-err "missing flags" "pos:\t0\n")
+      (expect-fdi-err "missing pos" "flags:\t02\n")
+      (expect-fdi-err "pos missing tab" "pos:\nflags:\t02\n")
+      (expect-fdi-err "flags missing tab" "pos:\t0\nflags:\n")
+      (expect-fdi-err "crlf" "pos:\t0\r\nflags:\t02\r\n")
+      (expect-fdi-err "unterminated trailing" "pos:\t0\nflags:\t02\nscm_fds: 0")
+      (expect-fdi-err "malformed pos space before canonical" "pos: 0\npos:\t0\nflags:\t02\n")
+      (expect-fdi-err "malformed flags space before canonical" "flags: 02\npos:\t0\nflags:\t02\n")
+      (expect-fdi-err "duplicate pos" "pos:\t0\npos:\t0\nflags:\t02\n")
+      (expect-fdi-err "duplicate flags" "pos:\t0\nflags:\t02\nflags:\t02\n")
+      (expect-fdi-err "indented pos" " pos:\t0\nflags:\t02\n")
+      (expect-fdi-err "indented flags" "pos:\t0\n\tflags:\t02\n")
+      (expect-fdi-err "pos>INT64_MAX" "pos:\t9223372036854775808\nflags:\t02\n")
+      (expect-fdi-err "pos negative" "pos:\t-1\nflags:\t02\n")
+      (expect-fdi-err "flags>037777777777" "pos:\t0\nflags:\t040000000000\n")
+      (expect-fdi-err "flags non-octal" "pos:\t0\nflags:\t08\n")
+      (expect-fdi-err "pos trailing space" "pos:\t0 \nflags:\t02\n")
+
+      ;; limit-admits & output-admits exact boundaries
+      (require (core/limit-admits (cat hdr row-100) 100) "limit-admits N")
+      (require (not (core/limit-admits (cat hdr row-100) 101)) "limit-admits N+1")
+      (require (not (core/limit-admits (cat hdr row-100) -1)) "limit-admits negative rejected")
+      (require (core/output-admits "Max file size 0 0 bytes\n" "pos:\t0\nflags:\t02\n" 0 0) "output-admits 0B at soft 0")
+      (require (not (core/output-admits (cat hdr row-100) "pos:\t0\nflags:\t02\n" -1 0)) "output-admits neg size rejected")
+      (require (not (core/output-admits (cat hdr row-100) "pos:\t0\nflags:\t02\n" 0 -1)) "output-admits neg count rejected")
+      (require (core/output-admits (cat hdr row-100) "pos:\t0\nflags:\t02\n" 0 100) "output-admits > exact N")
+      (require (not (core/output-admits (cat hdr row-100) "pos:\t0\nflags:\t02\n" 0 101)) "output-admits > N+1")
+      (require (core/output-admits (cat hdr row-100) "pos:\t0\nflags:\t02001\n" 10 90) "output-admits >> exact")
+      (require (not (core/output-admits (cat hdr row-100) "pos:\t0\nflags:\t02001\n" 10 91)) "output-admits >> over")
+      (require (core/output-admits (cat hdr row-100) "pos:\t0\nflags:\t02\n" 200 100) "output-admits 1<> overwrite")
+      (require (not (core/output-admits "Max file size 9223372036854775807 unlimited bytes\n"
+                      "pos:\t9223372036854775807\nflags:\t02\n" 0 1)) "output-admits INT64_MAX+1 no overflow")
+      t))
+
+  ;; Runs every capability-free pure check of gpt_oss_tokenize_core.
+  (def core-checks () -> bool
+    (check-byte-bijection)
+    (check-loader)
+    (check-pretokenizer)
+    (check-parity-and-bpe)
+    (check-cli)
+    (check-proc-parsers)
+    t))
