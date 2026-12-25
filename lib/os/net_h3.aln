@@ -65,18 +65,15 @@
   (def H3-FRAME-SETTINGS () -> i64 4)
   (def H3-FRAME-PUSH-PROMISE () -> i64 5)
   (def H3-FRAME-GOAWAY () -> i64 7)
-
   ;; RFC 9114 unidirectional stream types.
   (def H3-UNI-CONTROL () -> i64 0)
   (def H3-UNI-PUSH () -> i64 1)
   (def H3-UNI-QPACK-ENC () -> i64 2)
   (def H3-UNI-QPACK-DEC () -> i64 3)
-
   ;; RFC 9114 / RFC 9204 SETTINGS identifiers.
   (def H3-SET-QPACK-MAX-TABLE () -> i64 1)
   (def H3-SET-MAX-FIELD-SECTION () -> i64 6)
   (def H3-SET-QPACK-BLOCKED () -> i64 7)
-
   ;; Bounded protocol limits (Section 5.4).
   (def H3-MAX-PEER-UNKNOWN-UNI () -> i64 4)
   (def H3-MAX-HEADERS () -> i64 128)
@@ -84,14 +81,12 @@
   (def H3-MAX-DATA-CHUNK-BYTES () -> i64 65536)
   (def H3-MAX-SETTINGS-BYTES () -> i64 256)
   (def H3-MAX-GOAWAY-BYTES () -> i64 8)
-
   ;; Request/response stream ordering phases.
   (def H3-PHASE-INIT () -> i64 0)
   (def H3-PHASE-FINAL-HEAD () -> i64 1)
   (def H3-PHASE-DATA () -> i64 2)
   (def H3-PHASE-TRAILERS () -> i64 3)
   (def H3-PHASE-DONE () -> i64 4)
-
   ;; Incremental HTTP/3 frame reader with zero-buffer unknown-frame skipper, chunked DATA,
   ;; and O(1) cross-feed fragment accumulation (zero quadratic copying on fragmented bounded frames).
   (struct H3FrameSkipper
@@ -101,7 +96,6 @@
     (pend-chunks (list str))
     (pend-bytes i64)
     (pend-need i64))
-
   ;; Parsed HTTP/3 frame payload.
   (data H3Frame
     (H3FrmData (payload str))
@@ -110,7 +104,6 @@
     (H3FrmGoaway (stream-id i64))
     (H3FrmCancelPush (push-id i64))
     (H3FrmUnknownSkipped (frame-type i64) (skipped-len i64)))
-
   ;; Active or retiring client request stream entry tracking K7 credits, response phase, and Content-Length.
   (struct H3StreamEntry
     (stream-id i64)
@@ -126,7 +119,6 @@
     (expected-cl i64)
     (recvd-data-bytes i64)
     (is-head bool))
-
   ;; Pure HTTP/3 client connection state tracking singleton uni streams, GOAWAY, and K7 credits.
   (struct H3ConnState
     (peer-ctrl-id i64)
@@ -162,7 +154,6 @@
               (b6 (fxand (fxshr v 8) 255)) (b7 (fxand v 255))
               ((s1 !strbuf) (strbuf-push-u32! sb (fxor (fxor b0 (fxshl b1 8)) (fxor (fxshl b2 16) (fxshl b3 24))))))
          (strbuf-push-u32! s1 (fxor (fxor b4 (fxshl b5 8)) (fxor (fxshl b6 16) (fxshl b7 24))))))))
-
   ;; Return encoded byte length (1, 2, 4, or 8) for non-negative RFC 9000 VLQ integer v.
   (def- vlq-encoded-len ((v i64)) -> i64
     (cond
@@ -170,17 +161,14 @@
       ((fx<= v 16383) 2)
       ((fx<= v 1073741823) 4)
       (t 8)))
-
   ;; Encode non-negative integer v into RFC 9000 1/2/4/8-byte VLQ wire representation.
   (def os-net-h3-vlq-encode ((v i64)) -> (res/Result str str)
     (if (fx< v 0)
       (res/Err "ERR_ARG")
       (res/Ok (strbuf-to-str (push-vlq! (strbuf-new (vlq-encoded-len v)) v)))))
-
   ;; Shared cold H3 error Result constructor (used only on cold paths so hot QPACK/skipper keep ret-sroa).
   (def- (h3-err a) ((msg str)) -> (res/Result a str)
     (cond ((fx< (len msg) 0) (at (vec (res/Err msg)) 0)) ((fx< (len msg) -1) (h3-err msg)) (t (res/Err msg))))
-
   ;; Decode RFC 9000 62-bit VLQ at off into exact split limbs (vec hi30 lo32 next-off) (non-acyclic).
   (def- vlq-decode-limbs ((s str) (off i64)) -> (? (vec i64))
     (let ((n (len s)))
@@ -205,7 +193,6 @@
                       (lo32 (fxor (fxor (fxshl (byte s (fx+ off 4)) 24) (fxshl (byte s (fx+ off 5)) 16))
                                   (fxor (fxshl (byte s (fx+ off 6)) 8) (byte s (fx+ off 7))))))
                   (vec hi30 lo32 (fx+ off 8)))))))))))
-
   ;; Decode RFC 9000 VLQ at off and project via os.net_h3_access stream-ID domain [0, 2^52 - 1] (non-acyclic).
   (def- vlq-decode-checked ((s str) (off i64)) -> (res/Result (? (pair i64 i64)) str)
     (if (fx< (len s) 0) (vlq-decode-checked s off)
@@ -217,7 +204,6 @@
             (if (or (not (h3a/os-net-h3-vlq-id-ok hi30 lo32)) (fx< val 0))
               (h3-err (abi/net-err-proto))
               (res/Ok (cons val nxt))))))))
-
   ;; Decode RFC 9000 VLQ starting at off in s, returning (value . next-off) or nil if truncated/overflow.
   ;; Zero intermediate vec/Result allocations for all 1/2/4/8-byte encodings.
   (def os-net-h3-vlq-decode ((s str) (off i64)) -> (? (pair i64 i64))
@@ -279,7 +265,6 @@
       (91 "purpose") (92 "server") (93 "timing-allow-origin") (94 "upgrade-insecure-requests")
       (95 "user-agent") (96 "x-forwarded-for") (97 "x-frame-options") (98 "x-frame-options")
       (t "")))
-
   ;; RFC 9204 Appendix A static table value lookup (0..98) via O(1) jump-table case (zero rt_b_vec_ref!).
   (def- qpack-static-val-at ((idx i64)) -> str
     (case idx
@@ -304,13 +289,11 @@
       (85 "script-src 'none'; object-src 'none'; base-uri 'none'")
       (86 "1") (91 "prefetch") (93 "*") (94 "1") (97 "deny") (98 "sameorigin")
       (t "")))
-
   ;; Look up RFC 9204 static table entry by index 0..98.
   (def os-net-h3-qpack-static-get ((idx i64)) -> (? (pair str str))
     (if (or (fx< idx 0) (fx> idx 98))
       nil
       (cons (qpack-static-name-at idx) (qpack-static-val-at idx))))
-
   ;; Decode an RFC 7541 / RFC 9204 prefix integer with prefix-bits in 1..8 starting at off.
   (def- decode-pref-int-cont ((s str) (off i64) (n i64) (val i64) (shift i64))
     -> (? (pair i64 i64))
@@ -321,14 +304,12 @@
         (if (fx= (fxand b 128) 0)
           (cons nv (fx+ off 1))
           (decode-pref-int-cont s (fx+ off 1) n nv (fx+ shift 7))))))
-
   ;; Append RFC 7541 / RFC 9204 prefix integer continuation bytes to sb.
   (def- push-pref-int-cont ((sb !strbuf) (rem i64)) -> !strbuf
     (if (fx< rem 128)
       (strbuf-push-byte! sb rem)
       (let (((s1 !strbuf) (strbuf-push-byte! sb (fxor 128 (fxand rem 127)))))
         (push-pref-int-cont s1 (fxshr rem 7)))))
-
   ;; Append prefix integer with leading tag bits and prefix mask to sb (1-byte & 2-byte fast paths).
   (def- push-pref-int ((sb !strbuf) (tag i64) (mask i64) (val i64)) -> !strbuf
     (cond
@@ -336,7 +317,6 @@
       ((fx< val (fx+ mask 128)) (strbuf-push-u16! sb (fxor (fxor tag mask) (fxshl (fx- val mask) 8))))
       (t (let (((s1 !strbuf) (strbuf-push-byte! sb (fxor tag mask))))
            (push-pref-int-cont s1 (fx- val mask))))))
-
   ;; True iff byte c is a lowercase RFC 9110 tchar (no uppercase A..Z) via two unboxed bitmasks.
   (def- lower-tchar-p ((c i64)) -> bool
     (cond
@@ -785,11 +765,17 @@
       -1
       (let ((b0 (byte name 0)))
         (cond
+          ((fx= b0 120)
+           (if (or (and (fx= kl 15) (fx= (byte name 2) 102))
+                   (and (fx= kl 16) (fx= (byte name 2) 120))
+                   (and (fx= kl 22) (fx= (byte name 2) 99)))
+             (find-static-s-to-x name val b0 kl)
+             -1))
           ((or (fx= b0 58) (fx= b0 97)) (find-static-colon-a name val b0 kl))
           ((fx<= b0 114) (find-static-c-to-r name val b0 kl))
           (t (find-static-s-to-x name val b0 kl))))))
 
-  ;; Validate and encode HTTP/3 header lines incrementally into !strbuf.
+  ;; Validate and encode HTTP/3 header lines incrementally into !strbuf (cur + 12 + kl + vl <= ndec invariant eliminates strbuf-len!).
   (def- qpack-encode-loop ((hs (list (pair str str))) (cnt i64) (dec-bytes i64) (sb !strbuf)) -> (res/Result str str)
     (cond
       ((null hs) (res/Ok (strbuf-to-str sb)))
@@ -798,12 +784,12 @@
        (let* ((h (car hs)) (k (car h)) (v (cdr h)))
          (if (not (and (stringp k) (stringp v)))
            (res/Err "ERR_ARG")
-           (let* ((kl (len k)) (vl (len v)) (cur (strbuf-len sb)) (cap (H3-MAX-HEADER-BLOCK-BYTES))
+           (let* ((kl (len k)) (vl (len v)) (cap (H3-MAX-HEADER-BLOCK-BYTES))
                   (ndec (fx+ dec-bytes (fx+ 32 (fx+ kl vl))))
                   (sm (find-static-match k v kl)))
              (cond
                ((fx>= sm 0)
-                (if (or (fx> ndec cap) (fx> (fx+ cur 2) cap))
+                (if (fx> ndec cap)
                   (res/Err "ERR_SIZE")
                   (qpack-encode-loop (cdr hs) (fx+ cnt 1) ndec
                                      (if (fx< sm 63)
@@ -813,7 +799,7 @@
                 (let ((ni (fx- -2 sm)))
                   (cond
                     ((not (h3-field-val-range-p v 0 vl)) (res/Err "ERR_ARG"))
-                    ((or (fx> ndec cap) (fx> vl cap) (fx> (fx+ cur (fx+ vl 6)) cap)) (res/Err "ERR_SIZE"))
+                    ((fx> ndec cap) (res/Err "ERR_SIZE"))
                     (t
                      (let* (((s2 !strbuf)
                              (if (and (fx< ni 15) (fx< vl 127))
@@ -824,8 +810,7 @@
                                  (if (fx< vl 127) (strbuf-push-byte! s1 vl) (push-pref-int s1 0 127 vl))))))
                        (qpack-encode-loop (cdr hs) (fx+ cnt 1) ndec (strbuf-push-str! s2 v)))))))
                ((not (h3-header-valid-p k v)) (res/Err "ERR_ARG"))
-               ((or (fx> ndec cap) (fx> kl cap) (fx> vl cap) (fx> (fx+ cur (fx+ kl (fx+ vl 12))) cap))
-                (res/Err "ERR_SIZE"))
+               ((fx> ndec cap) (res/Err "ERR_SIZE"))
                (t
                 (let* (((s1 !strbuf) (cond
                                        ((fx< kl 7) (strbuf-push-byte! sb (fxor 32 kl)))
