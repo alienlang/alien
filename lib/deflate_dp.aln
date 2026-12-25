@@ -3,7 +3,7 @@
 ;;; 100% pure (--caps none --strict-types), O(1) Wasm32 stack.
 ;;;
 ;;; Architecture:
-;;;   Phase 1 (per 32 KiB chunk): 4x-unrolled zero-branch 4-byte hash-link build into 64K ring
+;;;   Phase 1 (per 32 KiB chunk): 8x-unrolled zero-branch 4-byte hash-link build into 64K ring
 ;;;     hp[0..65535] (prev, K=0) and 17-bit 131K head table hp[65536..196607] (head). Binary/high-entropy
 ;;;     chunks also build a lazily allocated 3-byte chain (0 B / 0 ns overhead on ASCII text/source).
 ;;;   Phase 2 (parse): scan-chunk-lo! parses the initial 32 KiB (i < 32768) with distance-aware text lazy
@@ -58,18 +58,20 @@
          (beats-m-nz? ,ml ,d ,bl __bd))))
 
   ;; Branchless 1-load match token packer: (253 + ln) << 23 as a signed i32 plus (di<<13 | dex) from the distance LUT.
-  ;; Uses 512-entry toks[32768..33279]: ((di<<13) - base_v) at v (v<256) and at 256+(v>>7) (v>=256).
+  ;; Uses u64 distance indexing to keep bd untagged in scan-chunk-txt! (0 tag/untag shifts!).
   (def- pack-utok-match ((w &i32-vec) (ln i64) (dist i64)) -> i64
-    (let* ((v (fx- dist 1))
-           (idx (fxand (if (fx< v 256) v (fx+ 256 (fxshr v 7))) 511))
-           (dt (fxand (fx+ (i32-vec-ref w (fx+ 32768 idx)) v) 8388607)))
+    (let* ((v (u64- (u64 dist) 1))
+           (idx (u64-fx (if (u64< v 256) v (u64+ 256 (u64-shr v 7))) 511))
+           (dt (u64-fx (u64+ (u64 (i32-vec-ref w (fx+ 32768 idx))) v) 8388607)))
       (fx+ (fxshl (fx- (fxand (fx- ln 3) 255) 256) 23) dt)))
 
   ;; Length of a match whose bytes before k agree: selects the first nonzero difference word, so the ctz needs no zero guard.
+  ;; Keeps result in untagged u64 until narrowing via u64-fx (eliminates tagged shl/sar in ml-in36 callers!).
   (defmacro ml-step16 (k x0 x1 next)
     `(let ((__x (if (u64= ,x0 0) ,x1 ,x0)))
        (if (not (u64= __x 0))
-         (let ((__c (fxshr (i64-ctz __x) 3))) (if (u64= ,x0 0) (fx+ __c ,(fx+ k 8)) (fx+ __c ,k)))
+         (let ((__c (u64-shr (u64 (i64-ctz __x)) 3)))
+           (u64-fx (if (u64= ,x0 0) (u64+ __c ,(fx+ k 8)) (u64+ __c ,k)) 63))
          ,next)))
 
   ;; Inline 0-call 36B match length for confirmed >= 4B match at (p, q); uses distinct temp names to avoid caller shadowing.
@@ -119,35 +121,47 @@
              (e (fx- 62 (i64-clz (fxor v 3)))) (q (fxshr v e)) (di (fx+ (fxshl e 1) q)))
         (init-l6-luts! (i32-vec-set w (fx+ 32768 k) (fx- (fxshl di 13) (fxshl q e))) (fx+ k 1)))))
 
-  ;; Counts non-printable-ASCII bytes in s[i..end) to gate 3-byte hash indexing for binary/high-entropy chunks.
+  ;; SWAR 8B/iter printable-ASCII fast-skip over s[i..end) (9728 = (1<<9)|(1<<10)|(1<<13) for tab/LF/CR).
   (def- count-non-ascii ((s str) (i i64) (end i64) (acc i64)) -> i64
-    (if (or (fx>= i end) (fx> acc 8))
-      acc
-      (let* ((b (byte s i))
-             (non (or (fx>= b 127) (and (fx< b 32) (not (fx= b 9)) (not (fx= b 10)) (not (fx= b 13))))))
-        (count-non-ascii s (fx+ i 1) end (if non (fx+ acc 1) acc)))))
+    (cond
+      ((or (fx>= i end) (fx> acc 8)) acc)
+      ((and (fx<= (fx+ i 8) end)
+            (let ((w (bytes-u64-at s i)))
+              (u64= (u64-and (u64-or (u64-or w (u64+ w (u64 72340172838076673)))
+                                     (u64- w (u64 2314885530818453536)))
+                             (u64 9259542123273814144))
+                    0)))
+       (count-non-ascii s (fx+ i 8) end acc))
+      (t (let* ((b (byte s i))
+                (non (or (fx>= b 127) (and (fx< b 32) (fx= (fxand 9728 (fxshl 1 b)) 0)))))
+           (count-non-ascii s (fx+ i 1) end (if non (fx+ acc 1) acc))))))
 
   ;; Returns true when the 512-byte prefix of a chunk contains > 8 non-printable-ASCII bytes.
   (def- is-bin-chunk ((s str) (base i64) (n i64)) -> bool
     (fx> (count-non-ascii s base (h/imin (fx+ base 512) n) 0) 8))
 
-  ;; Phase 1 inner 4x-unrolled 0-BCE 4-byte link builder (q always 4-aligned, so p0+3 stays inside the 64K ring).
-  ;; build-links-4! proves 0 <= q <= bend4 <= len(s) - 8 and bend4 < 2^29, so loads and i32 head stores need no checks.
-  (def- build-links-4-go! ((s str) (hp !i32-vec) (q i64) (bend4 i64)) -> !i32-vec
-    (if (fx> q bend4)
-      hp
-      (let* ((p0 (fxand q 65532))
-             (h0 (h4-slot s q)) (o0 (i32-vec-ref hp h0))
-             ((hp1 !i32-vec) (i32-vec-set (i32-vec-set hp p0 o0) h0 (fx+ q 1)))
-             (h1 (h4-slot s (fx+ q 1))) (o1 (i32-vec-ref hp1 h1))
-             ((hp2 !i32-vec) (i32-vec-set (i32-vec-set hp1 (fx+ p0 1) o1) h1 (fx+ q 2)))
-             (h2 (h4-slot s (fx+ q 2))) (o2 (i32-vec-ref hp2 h2))
-             ((hp3 !i32-vec) (i32-vec-set (i32-vec-set hp2 (fx+ p0 2) o2) h2 (fx+ q 3)))
-             (h3 (h4-slot s (fx+ q 3))) (o3 (i32-vec-ref hp3 h3))
-             ((hp4 !i32-vec) (i32-vec-set (i32-vec-set hp3 (fx+ p0 3) o3) h3 (fx+ q 4))))
-        (build-links-4-go! s hp4 (fx+ q 4) bend4))))
+  ;; Inserts one 4-byte hash link at position q + off into prev ring p0 + off and 17-bit head table hp[65536..196607].
+  (defmacro link4-step! (s hp q p0 off)
+    `(let* ((__h (h4-slot ,s (fx+ ,q ,off))) (__o (i32-vec-ref ,hp __h)))
+       (i32-vec-set (i32-vec-set ,hp (fx+ ,p0 ,off) __o) __h (fx+ ,q ,(fx+ off 1)))))
 
-  ;; Phase 1 tail loop: finishes the final 0..3 positions in [q..bend) without duplicating h4-slot code.
+  ;; Phase 1 inner 8x-unrolled 0-BCE 4-byte link builder (q always 8-aligned, so p0+7 stays inside the 64K ring).
+  ;; build-links-4! proves 0 <= q <= bend8 <= len(s) - 12 and bend8 < 2^29, so loads and i32 head stores need no checks.
+  (def- build-links-4-go! ((s str) (hp !i32-vec) (q i64) (bend8 i64)) -> !i32-vec
+    (if (fx> q bend8)
+      hp
+      (let* ((p0 (fxand q 65528))
+             ((hp1 !i32-vec) (link4-step! s hp q p0 0))
+             ((hp2 !i32-vec) (link4-step! s hp1 q p0 1))
+             ((hp3 !i32-vec) (link4-step! s hp2 q p0 2))
+             ((hp4 !i32-vec) (link4-step! s hp3 q p0 3))
+             ((hp5 !i32-vec) (link4-step! s hp4 q p0 4))
+             ((hp6 !i32-vec) (link4-step! s hp5 q p0 5))
+             ((hp7 !i32-vec) (link4-step! s hp6 q p0 6))
+             ((hp8 !i32-vec) (link4-step! s hp7 q p0 7)))
+        (build-links-4-go! s hp8 (fx+ q 8) bend8))))
+
+  ;; Phase 1 tail loop: finishes the final 0..7 positions in [q..bend) without duplicating h4-slot code.
   (def- build-links-4-tail! ((s str) (hp !i32-vec) (q i64) (bend i64)) -> !i32-vec
     (if (fx>= q bend)
       hp
@@ -155,13 +169,15 @@
         (build-links-4-tail! s (i32-vec-set (i32-vec-set hp (fxand q 65535) o0) h0 (fxand q1 536870911)) q1 bend))))
 
   ;; Phase 1 entry: builds 4-byte hash links over [q..bend) into 0-BCE hp[0..196607] (ipa-ub len-ge guard on hp!).
-  ;; The unrolled loop needs a 4-aligned q and in-range bounds. Anything else takes the checked scalar loop.
+  ;; Aligns q up to an 8-byte boundary with the scalar tail loop so every 32 KiB chunk runs 8x unrolled.
   (def- build-links-4! ((s str) (hp !i32-vec) (q i64) (bend i64)) -> !i32-vec
-    (let ((sn (len s)) (lim (fx- bend 4)))
+    (let* ((sn (len s)) (q0 (fxand (fx+ q 7) -8)) (lim (fx- bend 8)))
       (cond
         ((fx< (i32-vec-len hp) 196608) (error "deflate_dp: undersized hp workspace"))
-        ((and (fx= (fxand q 3) 0) (fx>= sn 8) (fx>= lim 0) (fx< lim 536870900) (fx<= lim (fx- sn 8)) (fx>= q 0) (fx<= q lim))
-         (build-links-4-tail! s (build-links-4-go! s hp q lim) (fx+ q (fxand (fx- bend q) -4)) bend))
+        ((and (fx>= sn 12) (fx>= q 0) (fx>= q0 0) (fx<= q0 lim) (fx< lim 536870900) (fx<= lim (fx- sn 12)))
+         (let* (((hp0 !i32-vec) (if (fx= q q0) hp (build-links-4-tail! s hp q q0)))
+                ((hp1 !i32-vec) (build-links-4-go! s hp0 q0 lim)))
+           (build-links-4-tail! s hp1 (fx+ q0 (fxand (fx- bend q0) -8)) bend)))
         (t (build-links-4-tail! s hp q bend)))))
 
   ;; Phase 1 (binary): builds 3-byte hash-links over [q..bend) into hp3[0..40959].
@@ -231,91 +247,95 @@
        (let ((__th (tj-scan-hit ,s ,prev ,c ,mc (fxor (fx+ ,del 1) (fxshl ,hops 10)) ,k32)))
          (if (fx= __th 0) ,best (tj-on-hit ,s ,prev __th ,pos ,nbc ,k32)))))
 
-  ;; Lean 6-param hit-only refinement loop using ml-in36 (ONLY entered on real k32 hits; built >= pos+34 guarantees na in-bounds!).
+  ;; Lean 6-param hit-only refinement loop using 0-BCE ml-in36 (proves 0 <= pos <= len(s) - 36 once so pos+4..pos+35 need no checks/spills!).
   ;; bc = bd(0..15) | bl(16..24) | hops(25..34) | delta(35..43). A longer match re-anchors on its own tail unless that is a run.
   (def- tj-on-hit ((s str) (prev &i32-vec) (hc i64) (pos i64) (bc i64) (k32 i64)) -> i64
-    (let* ((delta (fxand (fxshr bc 35) 511)) (anc (fx+ pos delta))
-           (pt (fx- hc 1)) (d (fx- anc pt))
-           (bl (fxand (fxshr bc 16) 511)) (bd (fxand bc 65535))
-           (nhops (fx- (fxand (fxshr bc 25) 1023) 1))
-           (m1 (if (and (not (fx= d bd)) (fx= (bytes-u32-at s pt) (bytes-u32-at s anc)))
-                 (let ((ml (ml-in36 s (fx- pt delta) pos)))
-                   (if (beats-m? ml d bl bd) (fxor (fxshl ml 16) d) 0))
-                 0)))
-      (cond
-        ((fx< (i32-vec-len prev) 65536) 0)
-        ((fx= m1 0)
-         (let ((best (if (fx> bd 0) (fxand bc 33554431) 0)))
-           (if (fx<= nhops 0) best
-             (let ((c (i32-vec-ref prev (fxand pt 65535)))
-                   (mc (if (fx> pos 32767) (fx- anc 32767) (fx+ delta 1))))
-               (tj-next s prev pos k32 c mc delta nhops best (fx- bc 33554432))))))
-        ((or (fx>= m1 2359296) (fx<= nhops 0)) m1)
-        (t
-         (let* ((nd0 (fx- (fxshr m1 16) 3))
-                (run (rle4? (bytes-u32-at s (fx+ pos nd0))))
-                (nd (if run delta nd0)) (na (fx+ pos nd))
-                (c (i32-vec-ref prev (fxand (if run pt na) 65535)))
-                (mc (if (fx> pos 32767) (fx- na 32767) (fx+ nd 1))))
-           (tj-next s prev pos k32 c mc nd nhops m1 (fxor m1 (fxor (fxshl nhops 25) (fxshl nd 35)))))))))
+    (if (or (fx< (i32-vec-len prev) 65536) (fx< pos 0) (fx> pos (fx- (len s) 36)))
+      0
+      (let* ((delta (fxand (fxshr bc 35) 511)) (anc (fx+ pos delta))
+             (pt (fx- hc 1)) (d (fx- anc pt))
+             (bl (fxand (fxshr bc 16) 511)) (bd (fxand bc 65535))
+             (nhops (fx- (fxand (fxshr bc 25) 1023) 1))
+             (m1 (if (and (not (fx= d bd)) (fx= (bytes-u32-at s pt) (bytes-u32-at s anc)))
+                   (let ((ml (ml-in36 s (fx- pt delta) pos)))
+                     (if (beats-m? ml d bl bd) (fxor (fxshl ml 16) d) 0))
+                   0)))
+        (cond
+          ((fx= m1 0)
+           (let ((best (if (fx> bd 0) (fxand bc 33554431) 0)))
+             (if (fx<= nhops 0) best
+               (let ((c (i32-vec-ref prev (fxand pt 65535)))
+                     (mc (if (fx> pos 32767) (fx- anc 32767) (fx+ delta 1))))
+                 (tj-next s prev pos k32 c mc delta nhops best (fx- bc 33554432))))))
+          ((or (fx>= m1 2359296) (fx<= nhops 0)) m1)
+          (t
+           (let* ((nd0 (fx- (fxshr m1 16) 3))
+                  (run (rle4? (bytes-u32-at s (fx+ pos nd0))))
+                  (nd (if run delta nd0)) (na (fx+ pos nd))
+                  (c (i32-vec-ref prev (fxand (if run pt na) 65535)))
+                  (mc (if (fx> pos 32767) (fx- na 32767) (fx+ nd 1))))
+             (tj-next s prev pos k32 c mc nd nhops m1 (fxor m1 (fxor (fxshl nhops 25) (fxshl nd 35))))))))))
 
   ;; Tail-chain probe budget for a match of length bl: 10, 6 or 2 links for lengths 4..7, 8..11 or 12+.
   (defmacro tj-hops (bl) `(fx- 14 (fxand (if (fx< ,bl 12) ,bl 12) 12)))
 
   ;; Reuse the original packed match on a tail-chain miss. Three probes and one refinement run inline before any call.
+  ;; Keeps candidates and packed match in untagged u64 so probes emit zero shl 3 / sar 3 tag shifts.
   (defmacro tj-ext-once (s prev pos k32 match)
-    `(let* ((__m ,match) (__bl (fxshr __m 16)) (__bd (fxand __m 65535)) (__pos ,pos) (__k32 ,k32)
+    `(let* ((__m ,match) (__bl (u64-fx (u64-shr __m 16) 511)) (__bd (u64-fx __m 65535)) (__pos ,pos) (__k32 ,k32)
             (__del (fx- __bl 3)) (__anc (fx+ __pos __del))
             (__t32 (bytes-u32-at ,s __anc)))
        (if (rle4? __t32)
          (let ((__c0 (i32-vec-ref ,prev (fxand (fx- __pos __bd) 65535)))
                (__fh (if (fx< __bl 8) 8 (tj-hops __bl))))
-           (tj-fallback ,s ,prev __c0 __pos (fxor __m (fxshl __fh 25)) __k32))
-         (let* ((__c0a (i32-vec-ref ,prev (fxand __anc 65535)))
-                (__mc (fx- __anc 32767))
-                (__c0 (if (fx= __c0a (fx+ (fx- __anc __bd) 1))
-                        (i32-vec-ref ,prev (fxand (fx- __c0a 1) 65535))
+           (u64 (tj-fallback ,s ,prev __c0 __pos (fxor (u64-fx __m 33554431) (fxshl __fh 25)) __k32)))
+         (let* ((__c0a (u64 (i32-vec-ref ,prev (fxand __anc 65535))))
+                (__mc (u64- (u64 __anc) 32767))
+                (__c0 (if (u64= __c0a (u64+ (u64- (u64 __anc) (u64 __bd)) 1))
+                        (u64 (i32-vec-ref ,prev (u64-fx (u64- __c0a 1) 65535)))
                         __c0a)))
-           (if (fx< __c0 __mc)
+           (if (u64< __c0 __mc)
              __m
-             (let* ((__d1 (fx+ __del 1))
-                    (__hit (if (fx= (bytes-u32-at ,s (fx- __c0 __d1)) __k32)
+             (let* ((__d1 (u64 (fx+ __del 1)))
+                    (__hit (if (fx= (bytes-u32-at ,s (u64-fx (u64- __c0 __d1) 536870911)) __k32)
                              __c0
-                             (let ((__c1 (i32-vec-ref ,prev (fxand (fx- __c0 1) 65535))))
-                               (if (fx< __c1 __mc) 0
-                                 (if (fx= (bytes-u32-at ,s (fx- __c1 __d1)) __k32)
+                             (let ((__c1 (u64 (i32-vec-ref ,prev (u64-fx (u64- __c0 1) 65535)))))
+                               (if (u64< __c1 __mc) (u64 0)
+                                 (if (fx= (bytes-u32-at ,s (u64-fx (u64- __c1 __d1) 536870911)) __k32)
                                    __c1
-                                   (if (fx>= __bl 12) 0
-                                     (let ((__c2 (i32-vec-ref ,prev (fxand (fx- __c1 1) 65535))))
-                                       (if (fx< __c2 __mc) 0
-                                         (if (fx= (bytes-u32-at ,s (fx- __c2 __d1)) __k32)
+                                   (if (fx>= __bl 12) (u64 0)
+                                     (let ((__c2 (u64 (i32-vec-ref ,prev (u64-fx (u64- __c1 1) 65535)))))
+                                       (if (u64< __c2 __mc) (u64 0)
+                                         (if (fx= (bytes-u32-at ,s (u64-fx (u64- __c2 __d1) 536870911)) __k32)
                                            __c2
-                                           (let ((__c3 (i32-vec-ref ,prev (fxand (fx- __c2 1) 65535))))
-                                             (if (fx< __c3 __mc) 0
-                                               (tj-scan-hit ,s ,prev __c3 __mc
-                                                            (fxor __d1 (fxshl (fx- (tj-hops __bl) 3) 10)) __k32)))))))))))))
-               (if (fx= __hit 0)
+                                           (let ((__c3 (u64 (i32-vec-ref ,prev (u64-fx (u64- __c2 1) 65535)))))
+                                             (if (u64< __c3 __mc) (u64 0)
+                                               (u64 (tj-scan-hit ,s ,prev (u64-fx __c3 536870911) (u64-fx __mc 536870911)
+                                                                 (fxor (fx+ __del 1) (if (fx< __bl 8) 7168 3072)) __k32))))))))))))))
+               (if (u64= __hit 0)
                  __m
-                 (let* ((__pt (fx- __hit 1)) (__d (fx- __anc __pt))
+                 (let* ((__pt (u64-fx (u64- __hit 1) 536870911)) (__d (fx- __anc __pt))
                         (__m1 (if (and (not (fx= __d __bd)) (fx= (bytes-u32-at ,s __pt) __t32))
                                 (let ((__ml (ml-in36 ,s (fx- __pt __del) __pos)))
-                                  (if (beats-m-nz? __ml __d __bl __bd) (fxor (fxshl __ml 16) __d) 0))
-                                0))
+                                  (if (beats-m-nz? __ml __d __bl __bd) (u64-or (u64-shl (u64 __ml) 16) (u64 __d)) (u64 0)))
+                                (u64 0)))
                         (__nh (fx- (tj-hops __bl) 1)))
                    (cond
-                     ((fx= __m1 0)
-                      (let ((__cn (i32-vec-ref ,prev (fxand __pt 65535))))
-                        (tj-next ,s ,prev __pos __k32 __cn __mc __del __nh __m
-                                 (fxor __m (fxor (fxshl __nh 25) (fxshl __del 35))))))
-                     ((fx>= __m1 2359296) __m1)
+                     ((u64= __m1 0)
+                      (let ((__cn (i32-vec-ref ,prev (fxand __pt 65535)))
+                            (__mf (u64-fx __m 33554431)))
+                        (u64 (tj-next ,s ,prev __pos __k32 __cn (u64-fx __mc 536870911) __del __nh __mf
+                                      (fxor __mf (fxor (fxshl __nh 25) (fxshl __del 35)))))))
+                     ((not (u64< __m1 2359296)) __m1)
                      (t
-                      (let* ((__nd0 (fx- (fxshr __m1 16) 3))
+                      (let* ((__nd0 (fx- (u64-fx (u64-shr __m1 16) 511) 3))
                              (__run (rle4? (bytes-u32-at ,s (fx+ __pos __nd0))))
                              (__nd (if __run __del __nd0)) (__na (fx+ __pos __nd))
                              (__nc (i32-vec-ref ,prev (fxand (if __run __pt __na) 65535)))
-                             (__mc2 (fx- __na 32767)))
-                        (tj-next ,s ,prev __pos __k32 __nc __mc2 __nd __nh __m1
-                                 (fxor __m1 (fxor (fxshl __nh 25) (fxshl __nd 35)))))))))))))))
+                             (__mc2 (fx- __na 32767))
+                             (__m1f (u64-fx __m1 33554431)))
+                        (u64 (tj-next ,s ,prev __pos __k32 __nc __mc2 __nd __nh __m1f
+                                      (fxor __m1f (fxor (fxshl __nh 25) (fxshl __nd 35))))))))))))))))
 
   ;; Shared non-inlined 5-param RLE-safe tail-jump helper (0 bend checks: built >= pos+34; delegates hits to tj-on-hit).
   (def- tj-ext-shared ((s str) (prev &i32-vec) (pos i64) (m-tok i64) (hops i64)) -> i64
@@ -358,41 +378,43 @@
                                  (fxor bd (fxor (fxshl bl 16) (fxor (fxshl hops 25) (fxshl del 35))))
                                  k32)))))))))))
 
-  ;; Zero-call 3-hop Break-on-First Direct-Tail Lazy-1 probe (0 bend checks: built >= pos+33; lo?=nil assumes pos >= 32768).
+  ;; Zero-call 3-hop Break-on-First Direct-Tail Lazy-1 probe (loads next link only after a miss; lo?=nil assumes pos >= 32768).
+  ;; Keeps candidates and packed return match in untagged u64 so probes emit zero shl 3 / sar 3 tag shifts.
   (defmacro lazy1-bof-gen (s prev pos pl pd lo?)
     `(let* ((__pos ,pos) (__pl ,pl) (__del (fx- __pl 3)) (__anc (fx+ __pos __del))
-            (__c0 (i32-vec-ref ,prev (fxand __anc 65535)))
-            (__mc ,(if lo? `(if (fx> __pos 32767) (fx- __anc 32767) (fx+ __del 1)) `(fx- __anc 32767))))
-       (if (fx< __c0 __mc) 0
-         (let* ((__k (bytes-u32-at ,s __pos)) (__d1 (fx+ __del 1))
-                (__c1 (i32-vec-ref ,prev (fxand (fx- __c0 1) 65535)))
-                (__hc (if (fx= (bytes-u32-at ,s (fx- __c0 __d1)) __k)
+            (__c0 (u64 (i32-vec-ref ,prev (fxand __anc 65535))))
+            (__mc ,(if lo? `(u64 (if (fx> __pos 32767) (fx- __anc 32767) (fx+ __del 1))) `(u64- (u64 __anc) 32767))))
+       (if (u64< __c0 __mc) (u64 0)
+         (let* ((__k (bytes-u32-at ,s __pos)) (__d1 (u64 (fx+ __del 1)))
+                (__hc (if (fx= (bytes-u32-at ,s (u64-fx (u64- __c0 __d1) 536870911)) __k)
                         __c0
-                        (if (fx< __c1 __mc) 0
-                          (let ((__c2 (i32-vec-ref ,prev (fxand (fx- __c1 1) 65535))))
-                            (if (fx= (bytes-u32-at ,s (fx- __c1 __d1)) __k)
+                        (let ((__c1 (u64 (i32-vec-ref ,prev (u64-fx (u64- __c0 1) 65535)))))
+                          (if (u64< __c1 __mc) (u64 0)
+                            (if (fx= (bytes-u32-at ,s (u64-fx (u64- __c1 __d1) 536870911)) __k)
                               __c1
-                              (if (and (fx>= __c2 __mc) (fx= (bytes-u32-at ,s (fx- __c2 __d1)) __k))
-                                __c2 0)))))))
-           (if (fx= __hc 0) 0
-             (let ((__pt (fx- __hc 1)) (__p (fx- __hc __d1)))
+                              (let ((__c2 (u64 (i32-vec-ref ,prev (u64-fx (u64- __c1 1) 65535)))))
+                                (if (and (not (u64< __c2 __mc)) (fx= (bytes-u32-at ,s (u64-fx (u64- __c2 __d1) 536870911)) __k))
+                                  __c2 (u64 0)))))))))
+           (if (u64= __hc 0) (u64 0)
+             (let ((__pt (u64-fx (u64- __hc 1) 536870911)) (__p (u64-fx (u64- __hc __d1) 536870911)))
                (if (fx= (bytes-u32-at ,s __pt) (bytes-u32-at ,s __anc))
                  (let ((__ml (ml-in36 ,s __p __pos)) (__d (fx- __anc __pt)))
-                   (if (beats-m-nz? __ml __d __pl ,pd) (fxor (fxshl __ml 16) __d) 0))
-                 0)))))))
+                   (if (beats-m-nz? __ml __d __pl ,pd) (u64-or (u64-shl (u64 __ml) 16) (u64 __d)) (u64 0)))
+                 (u64 0))))))))
 
   ;; Zero-call 1-hop inline Break-on-First Direct-Tail Lazy-2 probe (0 bend checks: built >= n2+32; lo?=nil assumes n2 >= 32768).
+  ;; Keeps candidate and packed return match in untagged u64.
   (defmacro lazy2-bof-gen (s prev n2 pl lo?)
     `(let* ((__n2 ,n2) (__del (fx- ,pl 2)) (__a2 (fx+ __n2 __del))
-            (__c0 (i32-vec-ref ,prev (fxand __a2 65535)))
-            (__mc ,(if lo? `(if (fx> __n2 32767) (fx- __a2 32767) (fx+ __del 1)) `(fx- __a2 32767))))
-       (if (fx< __c0 __mc) 0
-         (let ((__p (fx- __c0 (fx+ __del 1))))
+            (__c0 (u64 (i32-vec-ref ,prev (fxand __a2 65535))))
+            (__mc ,(if lo? `(u64 (if (fx> __n2 32767) (fx- __a2 32767) (fx+ __del 1))) `(u64- (u64 __a2) 32767))))
+       (if (u64< __c0 __mc) (u64 0)
+         (let ((__p (u64-fx (u64- __c0 (u64 (fx+ __del 1))) 536870911)))
            (if (and (fx= (bytes-u32-at ,s __p) (bytes-u32-at ,s __n2))
-                    (fx= (bytes-u32-at ,s (fx- __c0 1)) (bytes-u32-at ,s __a2)))
+                    (fx= (bytes-u32-at ,s (u64-fx (u64- __c0 1) 536870911)) (bytes-u32-at ,s __a2)))
              (let ((__ml (ml-in36 ,s __p __n2)))
-               (if (fx>= __ml (fx+ ,pl 2)) (fxor (fxshl __ml 16) (fx- __n2 __p)) 0))
-             0)))))
+               (if (fx>= __ml (fx+ ,pl 2)) (u64-or (u64-shl (u64 __ml) 16) (u64 (fx- __n2 __p))) (u64 0)))
+             (u64 0))))))
 
   ;; Non-inlined rare >= 36B match-length extender (only called ~16K times per 4 MiB; keeps scan-chunk-txt! tiny!).
   (def- ext-len-36 ((s str) (pos i64) (bd i64)) -> i64
@@ -433,20 +455,20 @@
                                     prev (fx+ i fl) (fx+ ns 1) bend))
                   (let* ((nxt (fx+ i 1))
                          (r1 (lazy1-bof-gen s prev nxt bl bd t)))
-                    (if (fx> r1 0)
-                      (let* ((r1l (fxand (fxshr r1 16) 511))
-                             (m1 (if (fx< r1l 20) (tj-ext-shared s prev nxt r1 5) r1))
+                    (if (not (u64= r1 0))
+                      (let* ((r1f (u64-fx r1 33554431))
+                             (m1 (if (u64< r1 1310720) (tj-ext-shared s prev nxt r1f 5) r1f))
                              (bl1 (fxand (fxshr m1 16) 511)) (bd1 (fxand m1 65535))
                              (fl1 (if (fx>= bl1 36) (fxand (ext-len-36 s nxt bd1) 511) bl1))
                              ((w1 !i32-vec) (i32-vec-set w (fxand ns 32767) (utok-lit (fxand k32 255))))
                              ((w2 !i32-vec) (i32-vec-set w1 (fxand (fx+ ns 1) 32767) (pack-utok-match w1 fl1 bd1))))
                         (scan-chunk-lo! s w2 prev (fx+ nxt fl1) (fx+ ns 2) bend))
                       (let ((r2 (if (and (fx< bl 11) (fx< ns 32738))
-                                  (lazy2-bof-gen s prev (fx+ nxt 1) bl t) 0)))
-                        (if (fx> r2 0)
+                                  (lazy2-bof-gen s prev (fx+ nxt 1) bl t) (u64 0))))
+                        (if (not (u64= r2 0))
                           (let* ((n2 (fx+ nxt 1))
-                                 (r2l (fxand (fxshr r2 16) 511))
-                                 (m2 (if (fx< r2l 18) (tj-ext-shared s prev n2 r2 5) r2))
+                                 (r2f (u64-fx r2 33554431))
+                                 (m2 (if (u64< r2 1179648) (tj-ext-shared s prev n2 r2f 5) r2f))
                                  (bl2 (fxand (fxshr m2 16) 511)) (bd2 (fxand m2 65535))
                                  (fl2 (if (fx>= bl2 36) (fxand (ext-len-36 s n2 bd2) 511) bl2))
                                  ((w1 !i32-vec) (i32-vec-set w (fxand ns 32767) (utok-lit (fxand k32 255))))
@@ -458,56 +480,56 @@
 
   ;; Scan text after the first 32 KiB with a complete 36-byte lookahead and token workspace.
   (def- scan-chunk-txt! ((s str) (w !i32-vec) (prev &i32-vec) (i i64) (ns i64) (bend i64)) -> !i32-vec
-    (if (or (fx>= i bend) (fx>= ns 32740) (fx< (i32-vec-len w) 33284) (fx< i 0) (fx> i (fx- (len s) 36)))
+    (if (or (fx< i 0) (not (u64< (u64 i) (u64 bend))) (fx>= ns 32740) (fx< (i32-vec-len w) 33284) (fx> i (fx- (len s) 36)))
       (i32-vec-set (i32-vec-set w 33280 i) 33281 ns)
       (let* ((cand (i32-vec-ref prev (fxand i 65535)))
-             (mc (fx- i 32767)))
-        (if (fx< cand mc)
+             (mc (u64- (u64 i) 32767)))
+        (if (u64< (u64 cand) mc)
           (scan-chunk-txt! s (i32-vec-set w (fxand ns 32767) (utok-lit (byte s i)))
-                           prev (fx+ i 1) (fx+ ns 1) bend)
+                           prev (fxand (fx+ i 1) 536870911) (fx+ ns 1) bend)
           (let* ((k32 (bytes-u32-at s i))
                  (p0 (fxand (fx- cand 1) 536870911))
                  (m0 (if (fx= (bytes-u32-at s p0) k32)
-                       (fxor (fxshl (ml-in36 s p0 i) 16) (fx- i p0))
+                       (u64-or (u64-shl (u64 (ml-in36 s p0 i)) 16) (u64 (fx- i p0)))
                        (let* ((c2 (i32-vec-ref prev (fxand p0 65535)))
                               (p1 (cond
-                                    ((fx< c2 mc) -1)
+                                    ((u64< (u64 c2) mc) -1)
                                     ((fx= (bytes-u32-at s (fxand (fx- c2 1) 536870911)) k32) (fx- c2 1))
-                                    (t (find-hit4 s prev (i32-vec-ref prev (fxand (fx- c2 1) 65535)) mc k32 14)))))
-                         (if (fx< p1 0) 0 (fxor (fxshl (ml-in36 s p1 i) 16) (fx- i p1)))))))
-            (if (fx= m0 0)
+                                    (t (find-hit4 s prev (i32-vec-ref prev (fxand (fx- c2 1) 65535)) (u64-fx mc 536870911) k32 14)))))
+                         (if (fx< p1 0) (u64 0) (u64-or (u64-shl (u64 (ml-in36 s (fxand p1 536870911) i)) 16) (u64 (fx- i p1))))))))
+            (if (u64= m0 0)
               (scan-chunk-txt! s (i32-vec-set w (fxand ns 32767) (utok-lit (fxand k32 255)))
-                               prev (fx+ i 1) (fx+ ns 1) bend)
-              (let* ((ext-m (if (fx< (fxshr m0 16) 32) (tj-ext-once s prev i k32 m0) m0))
-                     (bl (fxand (fxshr ext-m 16) 511)) (bd (fxand ext-m 65535)))
+                               prev (fxand (fx+ i 1) 536870911) (fx+ ns 1) bend)
+              (let* ((ext-m (if (u64< m0 2097152) (tj-ext-once s prev i k32 m0) m0))
+                     (bl (u64-fx (u64-shr ext-m 16) 511)) (bd (u64-fx ext-m 65535)))
                 (if (fx>= bl 18)
                   (let ((fl (if (fx>= bl 36) (fxand (ext-len-36 s i bd) 511) bl)))
                     (scan-chunk-txt! s (i32-vec-set w (fxand ns 32767) (pack-utok-match w fl bd))
-                                     prev (fx+ i fl) (fx+ ns 1) bend))
+                                     prev (fxand (fx+ i fl) 536870911) (fx+ ns 1) bend))
                   (let* ((nxt (fx+ i 1))
                          (r1 (lazy1-bof-gen s prev nxt bl bd nil)))
-                    (if (fx> r1 0)
-                      (let* ((r1l (fxand (fxshr r1 16) 511))
-                             (m1 (if (fx< r1l 20) (tj-ext-shared s prev nxt r1 5) r1))
+                    (if (not (u64= r1 0))
+                      (let* ((r1f (u64-fx r1 33554431))
+                             (m1 (if (u64< r1 1310720) (tj-ext-shared s prev nxt r1f 5) r1f))
                              (bl1 (fxand (fxshr m1 16) 511)) (bd1 (fxand m1 65535))
                              (fl1 (if (fx>= bl1 36) (fxand (ext-len-36 s nxt bd1) 511) bl1))
                              ((w1 !i32-vec) (i32-vec-set w (fxand ns 32767) (utok-lit (fxand k32 255))))
                              ((w2 !i32-vec) (i32-vec-set w1 (fxand (fx+ ns 1) 32767) (pack-utok-match w1 fl1 bd1))))
-                        (scan-chunk-txt! s w2 prev (fx+ nxt fl1) (fx+ ns 2) bend))
+                        (scan-chunk-txt! s w2 prev (fxand (fx+ nxt fl1) 536870911) (fx+ ns 2) bend))
                       (let ((r2 (if (and (fx< bl 11) (fx< ns 32738))
-                                  (lazy2-bof-gen s prev (fx+ nxt 1) bl nil) 0)))
-                        (if (fx> r2 0)
+                                  (lazy2-bof-gen s prev (fx+ nxt 1) bl nil) (u64 0))))
+                        (if (not (u64= r2 0))
                           (let* ((n2 (fx+ nxt 1))
-                                 (r2l (fxand (fxshr r2 16) 511))
-                                 (m2 (if (fx< r2l 18) (tj-ext-shared s prev n2 r2 5) r2))
+                                 (r2f (u64-fx r2 33554431))
+                                 (m2 (if (u64< r2 1179648) (tj-ext-shared s prev n2 r2f 5) r2f))
                                  (bl2 (fxand (fxshr m2 16) 511)) (bd2 (fxand m2 65535))
                                  (fl2 (if (fx>= bl2 36) (fxand (ext-len-36 s n2 bd2) 511) bl2))
                                  ((w1 !i32-vec) (i32-vec-set w (fxand ns 32767) (utok-lit (fxand k32 255))))
                                  ((w2 !i32-vec) (i32-vec-set w1 (fxand (fx+ ns 1) 32767) (utok-lit (byte s nxt))))
                                  ((w3 !i32-vec) (i32-vec-set w2 (fxand (fx+ ns 2) 32767) (pack-utok-match w2 fl2 bd2))))
-                            (scan-chunk-txt! s w3 prev (fx+ n2 fl2) (fx+ ns 3) bend))
+                            (scan-chunk-txt! s w3 prev (fxand (fx+ n2 fl2) 536870911) (fx+ ns 3) bend))
                           (scan-chunk-txt! s (i32-vec-set w (fxand ns 32767) (pack-utok-match w bl bd))
-                                           prev (fx+ i bl) (fx+ ns 1) bend)))))))))))))
+                                           prev (fxand (fx+ i bl) 536870911) (fx+ ns 1) bend)))))))))))))
 
   ;; Searches up to 6 hops in 3-byte chain hp3[0..32767] for a close 3-byte match (d <= 4096) on binary chunks.
   (def- search-h3 ((s str) (hp3 &i32-vec) (o3 i64) (i i64) (k32 i64) (rem i64)) -> i64
@@ -606,12 +628,14 @@
       (i32-vec-set (i32-vec-set w 33280 i) 33281 ns)
       (l6-tail! s (i32-vec-set w (fxand ns 32767) (utok-lit (byte s i))) (fx+ i 1) (fx+ ns 1) n)))
 
-  ;; Guarded dispatcher proving len(w) >= 33284 & len(prev) >= 196608 via ipa-ub len-ge for all Phase 2 scanners!
+  ;; Guarded dispatcher proving len(w) >= 33284, len(prev) >= 196608, and stop < 2^29 for all Phase 2 scanners!
   (def- scan-chunk-run! ((s str) (w !i32-vec) (prev &i32-vec) (hp3 &i32-vec)
                           (i i64) (ns i64) (stop i64) (is-bin bool)) -> !i32-vec
     (cond
       ((or (fx< (i32-vec-len w) 33284) (fx< (i32-vec-len prev) 196608))
        (error "deflate_dp: undersized dp workspace"))
+      ((fx>= stop 536870912)
+       (error "deflate_dp: input exceeds 512 MiB limit"))
       (is-bin (scan-chunk-bin! s w prev hp3 i ns stop))
       ((fx< i 32768) (scan-chunk-lo! s w prev i ns (h/imin stop 32768)))
       (t (scan-chunk-txt! s w prev i ns stop))))
@@ -649,11 +673,14 @@
                  (let ((op1 (h/u8-written o1)) (nb (h/u8-next-bb o1)) (nc (h/u8-next-bc o1)))
                    (dp-blocks-u8 s n w hw2 hp hp3 i built i 0 is-bin o1 op1 nb nc fin suffix))))))))))
 
-  ;; Encodes medium-repeat L6 input s directly into affine !u8-vec out using 0-BCE Two-Phase Tail-Jump encoder.
+  ;; Encodes medium-repeat L6 input s (requires len(s) < 512 MiB) directly into affine !u8-vec out.
   (def enc-dp-l6-u8! ((s str) (out !u8-vec) (opos i64) (bb i64) (bc i64) (fin bool) (suffix str)) -> !u8-vec
-    (dp-blocks-u8 s (len s) (init-l6-luts! (i32-vec-make 33284 0) 0) (i32-vec-make 4608 0)
-                  (i32-vec-make 196608 0) (i32-vec-make 0 0)
-                  0 0 0 0 nil out opos bb bc fin suffix))
+    (let ((n (len s)))
+      (if (fx>= n 536870912)
+        (error "deflate_dp: input exceeds 512 MiB limit")
+        (dp-blocks-u8 s n (init-l6-luts! (i32-vec-make 33284 0) 0) (i32-vec-make 4608 0)
+                      (i32-vec-make 196608 0) (i32-vec-make 0 0)
+                      0 0 0 0 nil out opos bb bc fin suffix))))
 
   ;; Chunked outer 32 KiB chunk / 32K-token block loop returning str.
   (def- dp-blocks-str ((s str) (n i64) (w !i32-vec) (hw !i32-vec) (hp !i32-vec) (hp3 !i32-vec)
@@ -688,12 +715,15 @@
                                 (u8-vec-make 262144 0) 0 (cons (h/tvec->str o1 op1) chunks) nb nc suffix)
                  (dp-blocks-str s n w hw2 hp hp3 i built i 0 is-bin o1 op1 chunks nb nc suffix)))))))))
 
-  ;; Encodes medium-repeat L6 input s wrapped with prefix/suffix into str using 0-BCE Two-Phase Tail-Jump encoder.
+  ;; Encodes medium-repeat L6 input s (requires len(s) < 512 MiB) wrapped with prefix/suffix into str.
   (def enc-dp-l6-str ((s str) (prefix str) (suffix str)) -> str
-    (let* ((n (len s)) (pl (len prefix))
-           (cap (h/imax 256 (h/imin (fx+ n 128) 262144)))
-           ((o0 !u8-vec) (u8-vec-make (fx+ cap (fx+ pl (fx+ (len suffix) 80))) 0))
-           ((o1 !u8-vec) (if (fx= pl 0) o0 (u8-vec-copy-str o0 0 prefix))))
-      (dp-blocks-str s n (init-l6-luts! (i32-vec-make 33284 0) 0) (i32-vec-make 4608 0)
-                     (i32-vec-make 196608 0) (i32-vec-make 0 0)
-                     0 0 0 0 nil o1 pl nil 0 0 suffix))))
+    (let ((n (len s)))
+      (if (fx>= n 536870912)
+        (error "deflate_dp: input exceeds 512 MiB limit")
+        (let* ((pl (len prefix))
+               (cap (h/imax 256 (h/imin (fx+ n 128) 262144)))
+               ((o0 !u8-vec) (u8-vec-make (fx+ cap (fx+ pl (fx+ (len suffix) 80))) 0))
+               ((o1 !u8-vec) (if (fx= pl 0) o0 (u8-vec-copy-str o0 0 prefix))))
+          (dp-blocks-str s n (init-l6-luts! (i32-vec-make 33284 0) 0) (i32-vec-make 4608 0)
+                         (i32-vec-make 196608 0) (i32-vec-make 0 0)
+                         0 0 0 0 nil o1 pl nil 0 0 suffix))))))

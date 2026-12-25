@@ -2,7 +2,7 @@
 ;;; Used by lib/deflate.aln. 100% pure (--caps none --strict-types), O(1) Wasm32 stack.
 
 (module deflate_enc
-  (export norm-level deflate-compress deflate-compress-level deflate-compress-framed deflate-compress-framed-into!
+  (export norm-level dp-l6-eligible? deflate-compress deflate-compress-level deflate-compress-framed deflate-compress-framed-into!
           deflate-compress-chunk-raw deflate-compress-filtered-raw deflate-compress-filtered-framed
           deflate-compress-batch deflate-compress-batch-at-epoch)
 
@@ -550,6 +550,10 @@
   (def- generic-chain? ((lv i64) (n i64) (hits i64)) -> bool
     (or (fx< lv 4) (and (fx>= hits 1536) (or (fx< lv 7) (fx< n 65536)))))
 
+  ;; Returns t when level lv and input length n qualify for the 29-bit-indexed L6 DP encoder (32 KiB <= n < 512 MiB).
+  (defmacro dp-l6-eligible? (lv n)
+    `(and (fx= ,lv 6) (fx>= ,n 32768) (fx< ,n 536870912)))
+
   ;; Dispatches level 0..9 encoding with framing prefix/suffix and pending bits directly into caller-owned dst !u8-vec.
   (def- encode-raw-into! ((data str) (lv i64) (bb i64) (bc i64) (fin bool) (prefix str) (suffix str) (dst !u8-vec)) -> !u8-vec
     (let* ((n (len data)) (pl (len prefix)) (sl (len suffix))
@@ -587,7 +591,7 @@
                 (enc-blocks-u8 data w 0 0 0 0 o1 pl bb bc bcfg suffix)))
              ((and (fx< hits 96) (fx<= lv 6))
               (ext/enc-2way-run-u8! data lv o1 pl bb bc fin suffix))
-             ((and (fx= lv 6) (fx>= n 32768) (fx< n 536870912))
+             ((dp-l6-eligible? lv n)
               (dp/enc-dp-l6-u8! data o1 pl bb bc fin suffix))
              (t (ext/enc-multi-run-u8! data lv o1 pl bb bc fin suffix))))))))
 
@@ -630,7 +634,7 @@
                             ((and (fx= lv 1) (fx>= n 65536) (fx< n 134217728)) (l1/enc-l1-run-u8! s (u8-vec-make cap 0) 0 0 0 t ""))
                             ((and (fx= lv 6) (fx>= n 65536) (fx>= hits 1536)) (ext/enc-dense-l6-run s (u8-vec-make cap 0) 0 0 0 t ""))
                             ((and (fx< hits 96) (fx<= lv 6)) (ext/enc-2way-run-u8! s lv (u8-vec-make cap 0) 0 0 0 t ""))
-                            ((and (fx= lv 6) (fx>= n 32768)) (dp/enc-dp-l6-u8! s (u8-vec-make cap 0) 0 0 0 t ""))
+                            ((dp-l6-eligible? lv n) (dp/enc-dp-l6-u8! s (u8-vec-make cap 0) 0 0 0 t ""))
                             (t (ext/enc-multi-run-u8! s lv (u8-vec-make cap 0) 0 0 0 t ""))))
                          (clen (h/u8-written o1)))
                     (if (fx> clen rem) (res/Err "deflate: output exceeds limit")
@@ -735,7 +739,7 @@
                      (bcfg (make-blkcfg n 0 cfg prev-off head-off mask greedy (and (fx<= lv 6) (fx>= n 8192)) t)))
                 (enc-blocks-str data w 0 0 0 0 o1 pl nil 0 0 bcfg suffix)))
              ((and (fx< hits 96) (fx<= lv 6)) (ext/enc-2way-run-str data lv prefix suffix))
-             ((and (fx= lv 6) (fx>= n 32768) (fx< n 536870912)) (dp/enc-dp-l6-str data prefix suffix))
+             ((dp-l6-eligible? lv n) (dp/enc-dp-l6-str data prefix suffix))
              (t (ext/enc-multi-run-str data lv prefix suffix))))))))
 
   ;; Compresses data to a raw DEFLATE stream (RFC 1951) at compression level 0..9.

@@ -9,6 +9,7 @@
 
 (import deflate :as z)
 (import deflate_dp :as dp)
+(import deflate_enc :as denc)
 (import deflate_enc_ext :as ext)
 (import deflate_huff :as dh)
 (import deflate_inf :as dinf)
@@ -4677,6 +4678,294 @@
                   (w7i-trunc-sweep-ok? mlm-c9 (fx- (len mlm-c9) 40) (fx- (len mlm-c9) 1) (len mlm) cx)
                   (w7i-bad-dist2-ok? cx))))))
 
+;; Builds an 8-byte word placing byte b at lane (0..7) flanked by 0x7E ('~') on the left and 0x20 (' ') on the right.
+(def- w7j-swar-word ((lane i64) (b i64)) -> str
+  (cat (rep "~" lane) (cat (bytes-byte b) (rep " " (fx- 7 lane)))))
+
+;; Builds 24 8-byte words placing tab(9), LF(10), and CR(13) in all 8 lanes 0..7 flanked by 0x7E and 0x20.
+(def- w7j-swar-ws-prefix ((sb !strbuf) (k i64)) -> str
+  (if (fx>= k 24)
+    (strbuf-to-str sb)
+    (let* ((lane (fxand k 7))
+           (grp (fxshr k 3))
+           (ws (cond ((fx= grp 0) 9) ((fx= grp 1) 10) (t 13))))
+      (w7j-swar-ws-prefix (strbuf-push-str! sb (w7j-swar-word lane ws)) (fx+ k 1)))))
+
+;; Generates an ASCII medium-repeat text stream with tab/LF/CR in every lane 0..7 and DP-routed L6 repeat density.
+(def- w7j-swar-text () -> str
+  (cat (w7j-swar-ws-prefix (strbuf-new 256) 0) (cat " ~!@#$%^&*()_+~ " (w9b-med-text 69792 47))))
+
+;; Builds 8 8-byte words placing 8 control/high bytes across lanes 0..7.
+(def- w7j-swar-8ctl-hdr () -> str
+  (cat (w7j-swar-word 0 31)
+       (cat (w7j-swar-word 1 127)
+            (cat (w7j-swar-word 2 128)
+                 (cat (w7j-swar-word 3 0)
+                      (cat (w7j-swar-word 4 8)
+                           (cat (w7j-swar-word 5 11)
+                                (cat (w7j-swar-word 6 31)
+                                     (w7j-swar-word 7 127)))))))))
+
+;; Builds a tail after byte 512 packed with 3-byte-only repeats so is-bin=t compresses much smaller than is-bin=nil.
+(def- w7j-tri3-tail ((sb !strbuf) (k i64) (n i64)) -> str
+  (if (fx>= k n)
+    (strbuf-to-str sb)
+    (let* ((a (fx+ 33 (fxmod k 90)))
+           (b (fx+ 33 (fxmod (fx+ (fx* k 7) 13) 90)))
+           (tag (if (fx= (fxand k 1) 0) "qzx" "jvk")))
+      (w7j-tri3-tail (strbuf-push-str! sb (cat tag (cat (bytes-byte a) (bytes-byte b)))) (fx+ k 1) n))))
+
+;; Checks one candidate byte b at lane (0..7) appended to an 8-ctl prefix: want-bin=t expects 3-byte match (<310B), else >340B.
+(def- w7j-swar-one-ok? ((hdr8 str) (tail str) (lane i64) (b i64) (want-bin bool)) -> bool
+  (let* ((s (cat hdr8 (cat (w7j-swar-word lane b) tail)))
+         (c (dp/enc-dp-l6-str s "" "")))
+    (and (ok-is (z/deflate-decompress c) s)
+         (if want-bin (fx< (len c) 310) (fx> (len c) 340)))))
+
+;; Checks every byte 0..31 at its matching lane (0..7) so tab/LF/CR stay text and all other control bytes trigger binary.
+(def- w7j-swar-ctl0-31-ok? ((hdr8 str) (tail str) (b i64)) -> bool
+  (if (fx>= b 32)
+    t
+    (let ((ws (or (fx= b 9) (fx= b 10) (fx= b 13))))
+      (if (w7j-swar-one-ok? hdr8 tail (fxand b 7) b (not ws))
+        (w7j-swar-ctl0-31-ok? hdr8 tail (fx+ b 1))
+        nil))))
+
+;; Checks all 8 lanes 0..7 for allowed whitespace/boundaries, non-ASCII (0,31,127,128,255), and adjacent borrow pairs.
+(def- w7j-swar-lanes-go? ((hdr8 str) (tail str) (lane i64)) -> bool
+  (if (fx>= lane 8)
+    t
+    (let* ((pair1 (cat (rep " " lane) (cat (bytes-byte 31) (cat (bytes-byte 32) (rep " " (fx- 14 lane))))))
+           (pair2 (cat (rep " " lane) (cat (bytes-byte 126) (cat (bytes-byte 127) (cat (bytes-byte 128) (rep " " (fx- 13 lane)))))))
+           (s1 (cat hdr8 (cat pair1 tail)))
+           (s2 (cat hdr8 (cat pair2 tail)))
+           (c1 (dp/enc-dp-l6-str s1 "" ""))
+           (c2 (dp/enc-dp-l6-str s2 "" ""))
+           (ok (and (w7j-swar-one-ok? hdr8 tail lane 9 nil)
+                    (w7j-swar-one-ok? hdr8 tail lane 10 nil)
+                    (w7j-swar-one-ok? hdr8 tail lane 13 nil)
+                    (w7j-swar-one-ok? hdr8 tail lane 32 nil)
+                    (w7j-swar-one-ok? hdr8 tail lane 126 nil)
+                    (w7j-swar-one-ok? hdr8 tail lane 0 t)
+                    (w7j-swar-one-ok? hdr8 tail lane 31 t)
+                    (w7j-swar-one-ok? hdr8 tail lane 127 t)
+                    (w7j-swar-one-ok? hdr8 tail lane 128 t)
+                    (w7j-swar-one-ok? hdr8 tail lane 255 t)
+                    (ok-is (z/deflate-decompress c1) s1) (fx< (len c1) 310)
+                    (ok-is (z/deflate-decompress c2) s2) (fx< (len c2) 310))))
+      (if ok (w7j-swar-lanes-go? hdr8 tail (fx+ lane 1)) nil))))
+
+;; Generates a deterministic skewed low-repeat binary stream (>= 64 KiB) exercising L1 raw-Huffman emit-raw-lits-8!/6!.
+(def- w7j-raw-bin ((sb !strbuf) (i i64) (n i64) (st i64)) -> str
+  (if (fx>= i n)
+    (strbuf-to-str sb)
+    (let* ((st1 (fxand (fx+ (fx* st 1103515245) 12345) 2147483647))
+           (r (fxand (fxshr st1 16) 255))
+           (b (if (fx< r 180) (fxand r 63) r)))
+      (w7j-raw-bin (strbuf-push-byte! sb b) (fx+ i 1) n st1))))
+
+;; Builds a 4179-byte Fibonacci-weight string (16 literal symbols with weights F(2)..F(17)) forcing ml == 15.
+(def- w7j-fib15-go ((sb !strbuf) (sym i64) (a i64) (b i64)) -> str
+  (if (fx>= sym 16)
+    (strbuf-to-str sb)
+    (w7j-fib15-go (strbuf-push-str! sb (rep (bytes-byte sym) b)) (fx+ sym 1) b (fx+ a b))))
+
+;; Length and Adler-32 of a zlib stream c in one integer, or -1 when c does not decode to s.
+(def- w7j-zlib-sig ((c str) (s str)) -> i64
+  (if (ok-is (z/zlib-decompress c) s) (fx+ (fx* (len c) 4294967296) (adler32-update 1 c 0 (len c))) -1))
+
+;; Checks that enc-dp-l6-str and enc-dp-l6-u8! produce byte-identical streams that roundtrip at every length in [lo..hi].
+(def- w7j-dp-align-ok? ((s str) (lo i64) (hi i64)) -> bool
+  (if (fx> lo hi)
+    t
+    (let* ((sub-s (sub s 0 lo))
+           (cs (dp/enc-dp-l6-str sub-s "" ""))
+           ((u !u8-vec) (dp/enc-dp-l6-u8! sub-s (u8-vec-make (fx+ lo 128) 0) 0 0 0 t ""))
+           (un (z/deflate-into-len u))
+           (cu (bytes-from-tvec u 0 un)))
+      (if (and (equal cs cu) (ok-is (z/deflate-decompress cs) sub-s))
+        (w7j-dp-align-ok? s (fx+ lo 1) hi)
+        nil))))
+
+;; Verifies emit-syms-fast! 20-bit wrap guard at end-cl == 1048575 (fast path max) and end-cl == 1048576 (scalar fallback).
+(def- w7j-syms-wrap-case? ((wlen i64)) -> bool
+  (let* ((ns (fx- wlen 4608))
+         ((w0 !i32-vec) (dh/zero-range! (i32-vec-make wlen 65) 16 332))
+         ((w1 !i32-vec) (i32-vec-set (i32-vec-set w0 4608 66) (fx- wlen 1) 66))
+         ((w2 !i32-vec) (i32-vec-set (i32-vec-set w1 (fx+ 16 65) (fx- ns 2)) (fx+ 16 66) 2))
+         ((wp !i32-vec) (dh/huff-plan-tallied-u8! w2 ns 0 ns nil t))
+         ((out !u8-vec) (dh/emit-planned-u8! "" wp (u8-vec-make 160000 0) 0 0 0))
+         (on (dh/u8-written out))
+         (c (dh/tvec->str out on))
+         (want (cat "B" (cat (rep "A" (fx- ns 2)) "B"))))
+    (ok-is (z/deflate-decompress c) want)))
+
+;; Fills w[off..off+n) with deterministic literal tokens (split?=nil for emit-syms-fast!, split?=t for emit-utoks-split-fast!).
+(def- w7j-fill-toks! ((w !i32-vec) (off i64) (i i64) (n i64) (split? bool)) -> !i32-vec
+  (if (fx>= i n)
+    w
+    (let ((b (fx+ 65 (fxmod (fx+ (fx* i 17) 3) 26))))
+      (w7j-fill-toks! (i32-vec-set w (fx+ off i) (if split? (fxor (fxshl b 23) 245760) b)) off (fx+ i 1) n split?))))
+
+;; Builds the expected literal string for w7j-fill-toks! of length n.
+(def- w7j-toks-str ((sb !strbuf) (i i64) (n i64)) -> str
+  (if (fx>= i n)
+    (strbuf-to-str sb)
+    (w7j-toks-str (strbuf-push-byte! sb (fx+ 65 (fxmod (fx+ (fx* i 17) 3) 26))) (fx+ i 1) n)))
+
+;; Sweeps tight output caps so opos crosses opos==olim and opos>olim in emit-syms-fast!/emit-raw-lits-8! without realloc.
+(def- w7j-sweep-planned-ok? ((s str) (w &i32-vec) (ref str) (cap i64) (hi i64)) -> bool
+  (if (fx> cap hi)
+    t
+    (let* (((o !u8-vec) (dh/emit-planned-u8! s w (u8-vec-make cap 0) 0 0 0))
+           (ok-cap (fx= (u8-vec-len o) cap))
+           (on (dh/u8-written o))
+           (got (dh/tvec->str o on)))
+      (if (and ok-cap (equal got ref) (ok-is (z/deflate-decompress got) s))
+        (w7j-sweep-planned-ok? s w ref (fx+ cap 1) hi)
+        nil))))
+
+;; Sweeps tight output caps so opos crosses opos==olim and opos>olim in emit-utoks-split-fast! without realloc.
+(def- w7j-sweep-split-ok? ((s str) (toks &i32-vec) (hw &i32-vec) (ref str) (cap i64) (hi i64)) -> bool
+  (if (fx> cap hi)
+    t
+    (let* (((o !u8-vec) (dh/emit-planned-utoks-split! s toks hw (u8-vec-make cap 0) 0 0 0))
+           (ok-cap (fx= (u8-vec-len o) cap))
+           (on (dh/u8-written o))
+           (got (dh/tvec->str o on)))
+      (if (and ok-cap (equal got ref) (ok-is (z/deflate-decompress got) s))
+        (w7j-sweep-split-ok? s toks hw ref (fx+ cap 1) hi)
+        nil))))
+
+;; Fills literal frequencies w[16+i..16+lim) with alternating weights so the dynamic header exceeds 80 bytes for entry opos>=olim checks.
+(def- w7j-fill-freqs! ((w !i32-vec) (i i64) (lim i64)) -> !i32-vec
+  (if (fx>= i lim)
+    w
+    (let ((f (cond ((fx= (fxand i 3) 0) 1) ((fx= (fxand i 3) 1) 4) ((fx= (fxand i 3) 2) 16) (t 64))))
+      (w7j-fill-freqs! (i32-vec-set w (fx+ 16 i) f) (fx+ i 1) lim))))
+
+;; Sweeps tight output caps so opos crosses opos==olim and opos>olim in emit-raw-lits-6! (ml==15, mode==2) without realloc.
+(def- w7j-sweep-raw6-ok? ((s str) (w &i32-vec) (ref str) (cap i64) (hi i64)) -> bool
+  (if (fx> cap hi)
+    t
+    (let* (((o1 !u8-vec) (dh/emit-hdr-u8! s w (u8-vec-make cap 0) 0 0 0))
+           (op1 (dh/u8-written o1))
+           (bb1 (dh/u8-next-bb o1))
+           (bc1 (dh/u8-next-bc o1))
+           ((o2 !u8-vec) (dh/emit-eob-u8! w (dh/emit-raw-lits-u8-direct! s w 0 o1 op1 (fxor bb1 (fxshl bc1 8)))))
+           (ok-cap (fx= (u8-vec-len o2) cap))
+           (on (dh/u8-written o2))
+           (got (dh/tvec->str o2 on)))
+      (if (and ok-cap (equal got ref) (ok-is (z/deflate-decompress got) s))
+        (w7j-sweep-raw6-ok? s w ref (fx+ cap 1) hi)
+        nil))))
+
+;; Exercises opos==olim and opos>olim fast-to-scalar handoff across emit-syms-fast!, emit-utoks-split-fast!, and emit-raw-lits-8!/6!.
+(def- w7j-tight-handoff-ok? () -> bool
+  (let* ((n 640)
+         (s (w7j-toks-str (strbuf-new n) 0 n))
+         ((ws0 !i32-vec) (w7j-fill-toks! (i32-vec-make (fx+ 4608 n) 0) 4608 0 n nil))
+         ((ws1 !i32-vec) (dh/huff-plan-u8! s ws0 n 0 n nil t))
+         ((os !u8-vec) (dh/emit-planned-u8! s ws1 (u8-vec-make 2048 0) 0 0 0))
+         (osn (dh/u8-written os))
+         (refs (dh/tvec->str os osn))
+         ((ws2 !i32-vec) (i32-vec-set ws1 14 0))
+         (ok-syms (w7j-sweep-planned-ok? s ws2 refs (fx+ osn 24) (fx+ osn 44)))
+         ((tk !i32-vec) (w7j-fill-toks! (i32-vec-make 32768 0) 0 0 n t))
+         ((hw1 !i32-vec) (dh/huff-plan-utoks-split! tk (i32-vec-make 4608 0) n 0 n t))
+         ((ou !u8-vec) (dh/emit-planned-utoks-split! s tk hw1 (u8-vec-make 2048 0) 0 0 0))
+         (oun (dh/u8-written ou))
+         (refu (dh/tvec->str ou oun))
+         ((hw2 !i32-vec) (i32-vec-set hw1 14 0))
+         (ok-split (w7j-sweep-split-ok? s tk hw2 refu (fx+ oun 24) (fx+ oun 44)))
+         ((wr1 !i32-vec) (dh/huff-plan-u8! s (i32-vec-make 4608 0) n 0 n t t))
+         ((or0 !u8-vec) (dh/emit-planned-u8! s wr1 (u8-vec-make 2048 0) 0 0 0))
+         (orn (dh/u8-written or0))
+         (refr (dh/tvec->str or0 orn))
+         ((wr2 !i32-vec) (i32-vec-set wr1 15 0))
+         (ok-raw (w7j-sweep-planned-ok? s wr2 refr (fx+ orn 24) (fx+ orn 44)))
+         (fib (w7j-fib15-go (strbuf-new 4200) 0 1 1))
+         ((wf1 !i32-vec) (dh/huff-plan-u8! fib (i32-vec-make 4608 0) (len fib) 0 (len fib) t t))
+         ((of0 !u8-vec) (dh/emit-planned-u8! fib wf1 (u8-vec-make 8192 0) 0 0 0))
+         (ofn (dh/u8-written of0))
+         (reff (dh/tvec->str of0 ofn))
+         ((wf2 !i32-vec) (i32-vec-set wf1 14 0))
+         (ok-raw6 (and (fx= (i32-vec-ref wf2 15) 15) (fx= (fxand (i32-vec-ref wf2 5) 3) 2)
+                       (w7j-sweep-raw6-ok? fib wf2 reff (fx+ ofn 24) (fx+ ofn 44))))
+         (ss (w7j-toks-str (strbuf-new 8) 0 8))
+         ((we0 !i32-vec) (w7j-fill-toks! (w7j-fill-freqs! (i32-vec-make 4616 0) 0 256) 4608 0 8 nil))
+         ((we1 !i32-vec) (i32-vec-set (dh/huff-plan-tallied-u8! we0 8 0 32768 nil t) 14 0))
+         ((oe0 !u8-vec) (dh/emit-planned-u8! ss we1 (u8-vec-make 512 0) 0 0 0))
+         (oe0n (dh/u8-written oe0))
+         (refe (dh/tvec->str oe0 oe0n))
+         (ok-entry (w7j-sweep-planned-ok? ss we1 refe (fx+ oe0n 19) (fx+ oe0n 32))))
+    (and ok-syms ok-split ok-raw ok-raw6 ok-entry)))
+
+;; Wave 7J: SWAR lane 0..7 + 7dcf0e24 base pins, 8x build-links-4!, L1 raw/zlib dedup, ml==15 -6!, tight handoff, and 20-bit wrap guard.
+(def- t-w7j ((tl Tally)) -> Tally
+  (let* ((swar-ok (w7j-swar-text))
+         (swar-8ctl (cat (w7j-swar-8ctl-hdr) (sub swar-ok 0 69936)))
+         (swar-9ctl (cat (w7j-swar-word 4 127) (sub swar-8ctl 0 69992)))
+         (hdr8 (cat (w7j-swar-word 0 0) (cat (w7j-swar-word 1 1) (cat (w7j-swar-word 2 2) (cat (w7j-swar-word 3 3)
+                (cat (w7j-swar-word 4 4) (cat (w7j-swar-word 5 5) (cat (w7j-swar-word 6 6) (w7j-swar-word 7 7)))))))))
+         (tri-tail (cat (rep "A" 440) (w7j-tri3-tail (strbuf-new 600) 0 110)))
+         (rawbin (w7j-raw-bin (strbuf-new 72000) 0 72000 314159))
+         (l1-str (z/deflate-compress-level rawbin 1))
+         ((l1-u !u8-vec) (z/deflate-compress-into! rawbin 1 (u8-vec-make 80000 0)))
+         (l1-n (z/deflate-into-len l1-u))
+         (l1-into (bytes-from-tvec l1-u 0 l1-n))
+         (l1-zstr (z/zlib-compress-level rawbin 1))
+         ((l1-zu !u8-vec) (z/zlib-compress-into! rawbin 1 (u8-vec-make 80000 0)))
+         (l1-zn (z/deflate-into-len l1-zu))
+         (l1-zinto (bytes-from-tvec l1-zu 0 l1-zn))
+         (l6-raw (z/deflate-compress-level rawbin 6))
+         ((l6-u !u8-vec) (z/deflate-compress-into! rawbin 6 (u8-vec-make 80000 0)))
+         (l6-n (z/deflate-into-len l6-u))
+         (l6-into (bytes-from-tvec l6-u 0 l6-n))
+         (sub65536 (sub swar-ok 0 65536))
+         (sub65544 (sub swar-ok 0 65544))
+         (fib (w7j-fib15-go (strbuf-new 4200) 0 1 1))
+         ((wf !i32-vec) (dh/huff-plan-u8! fib (i32-vec-make 4608 0) (len fib) 0 (len fib) t t))
+         (fib-ml (i32-vec-ref wf 15))
+         (fib-mode (fxand (i32-vec-ref wf 5) 3))
+         ((of !u8-vec) (dh/emit-planned-u8! fib wf (u8-vec-make 8192 0) 0 0 0))
+         (ofn (dh/u8-written of))
+         (fib-c (dh/tvec->str of ofn)))
+    (->> tl
+      (check "deflate w7j SWAR ASCII/8ctl/9ctl DP & L6 pinned to base 7dcf0e24"
+             (and (w9b-dp-routed? swar-ok) (w9b-dp-routed? swar-8ctl) (w9b-dp-routed? swar-9ctl)
+                  (fx= (w7h-stream-sig (dp/enc-dp-l6-str swar-ok "" "") swar-ok) 134495906397823)
+                  (fx= (w7h-sig swar-ok 6) 134495906397823)
+                  (fx= (w7h-stream-sig (dp/enc-dp-l6-str swar-8ctl "" "") swar-8ctl) 134527907502814)
+                  (fx= (w7h-sig swar-8ctl 6) 134527907502814)
+                  (fx= (w7h-stream-sig (dp/enc-dp-l6-str swar-9ctl "" "") swar-9ctl) 135492544927202)
+                  (fx= (w7h-sig swar-9ctl 6) 135492544927202)))
+      (check "deflate w7j SWAR lanes 0..7 control and borrow boundaries"
+             (and (w7j-swar-ctl0-31-ok? hdr8 tri-tail 0) (w7j-swar-lanes-go? hdr8 tri-tail 0)))
+      (check "deflate w7j 8x build-links-4! alignments and base 7dcf0e24 pins"
+             (and (w7j-dp-align-ok? swar-ok 65528 65548)
+                  (fx= (w7h-stream-sig (dp/enc-dp-l6-str sub65536 "" "") sub65536) 126122251756197)
+                  (fx= (w7h-sig sub65536 6) 126122251756197)
+                  (fx= (w7h-stream-sig (dp/enc-dp-l6-str sub65544 "" "") sub65544) 126135159990218)
+                  (fx= (w7h-sig sub65544 6) 126135159990218)))
+      (check "deflate w7j L1 raw-lit dedup raw+zlib str == into! pinned to base 7dcf0e24"
+             (and (equal l1-str l1-into) (fx= (w7h-stream-sig l1-str rawbin) 271563029005550)
+                  (equal l1-zstr l1-zinto) (fx= (w7j-zlib-sig l1-zstr rawbin) 271588272949119)))
+      (check "deflate w7j L6 emit-syms-fast! str == into! pinned to base 7dcf0e24"
+             (and (equal l6-raw l6-into) (fx= (w7h-stream-sig l6-raw rawbin) 270532177014668)))
+      (check "deflate w7j ml==15 Fibonacci emit-raw-lits-6! pinned to base 7dcf0e24"
+             (and (fx= fib-ml 15) (fx= fib-mode 2) (fx= (w7h-stream-sig fib-c fib) 5959974912012)))
+      (check "deflate w7j tight opos==olim/opos>olim fast-to-scalar handoff" (w7j-tight-handoff-ok?))
+      (check "deflate w7j emit-syms-fast! 20-bit wrap guard at end-cl 1048575/1048576"
+             (and (w7j-syms-wrap-case? 1048575) (w7j-syms-wrap-case? 1048576)))
+      (check "deflate w7j dp-l6-eligible? 32 KiB..512 MiB threshold"
+             (and (not (denc/dp-l6-eligible? 6 32767))
+                  (denc/dp-l6-eligible? 6 32768)
+                  (denc/dp-l6-eligible? 6 536870911)
+                  (not (denc/dp-l6-eligible? 6 536870912))
+                  (not (denc/dp-l6-eligible? 5 65536))
+                  (not (denc/dp-l6-eligible? 7 65536)))))))
+
 ;; Pure suite entry.
 (def main () -> str
   (let ((tl (->> (make-tally nil 0)
@@ -4732,7 +5021,8 @@
               (t-w7g-dist32k)
               (t-w7g-l1-sweep)
               (t-w7h)
-              (t-w7i))))
+              (t-w7i)
+              (t-w7j))))
     (if (null (tally-fails tl))
       (cat "ALL_TESTS_PASSED " (str (tally-count tl)))
       (cat "FAIL: " (string-join (reverse (tally-fails tl)) "; ")))))

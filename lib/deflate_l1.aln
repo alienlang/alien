@@ -1,7 +1,7 @@
 ;;; lib/deflate_l1.aln -- Pure 0-BCE NOGC-leaf tagged-diff by_pairs 1-pass direct-emit L1 DEFLATE encoder
 ;;; Used internally by lib/deflate_enc.aln. 100% pure (--caps none --strict-types), O(1) Wasm32 stack.
 ;;;
-;;; Sparse streams (l1-repeat-hits < 8): 18 KiB workspace (4608 i32s), direct 64 KiB raw-Huffman blocks + 6-param 0-BCE emitter.
+;;; Sparse streams (l1-repeat-hits < 8): 18 KiB workspace (4608 i32s), direct 64 KiB raw-Huffman blocks via shared h/emit-planned-u8!.
 ;;; Compressible streams (l1-repeat-hits >= 8): 123 KiB unified workspace (31492 i32s, 16K 0-BCE hash):
 ;;;   High-comp (raw/ns >= 12): 4.5M / 4 MiB superblocks with cold-path lim extension, 0-BCE plain-pos scan-direct-hc
 ;;;     (inline 32B + shared match-len-258), floors ONLY seen literals, 29 lens,
@@ -426,7 +426,8 @@
                (let* ((b1 (u64-or (u64 bb) (u64-shl (u64 (fxshr e0 9)) bc)))
                       (c1 (fx+ bc (fxand e0 31)))
                       ((o1 !u8-vec) (u8-vec-set-u32 out opos (u64-fx b1 4294967295))))
-                 (scan-direct-hc s w1 (fxand (fx+ i 1) 134217727) lim o1 (fxand (fx+ opos (fxshr c1 3)) 4294967295)
+                 (scan-direct-hc s w1 (fxand (fx+ i 1) 134217727) lim o1
+                                 (fxand (fx+ opos (u64-fx (u64-shr (u64 c1) 3) 7)) 4294967295)
                                  (u64-fx (u64-shr b1 (fxand c1 56)) 255) (fxand c1 7) olim)))))))))
 
   ;; Single guarded entrypoint for scan-direct-hc: proves len(w) >= 31492 and computes the output limit once.
@@ -469,7 +470,8 @@
                       (b1 (u64-or (u64 bb) (u64-shl (u64 (fxshr e0 9)) bc)))
                       (c1 (fx+ bc (fxand e0 31)))
                       ((o1 !u8-vec) (u8-vec-set-u32 out opos (u64-fx b1 4294967295))))
-                 (scan-direct-leaf s w1 (fxand (fx+ i 1) 134217727) lim o1 (fxand (fx+ opos (u64-fx (u64-shr (u64 c1) 3) 7)) 4294967295)
+                 (scan-direct-leaf s w1 (fxand (fx+ i 1) 134217727) lim o1
+                                   (fxand (fx+ opos (u64-fx (u64-shr (u64 c1) 3) 7)) 4294967295)
                                    (u64-fx (u64-shr b1 (fxand c1 56)) 255) (fxand c1 7) olim))))
            (let* ((w1v (u64-shr w0 8))
                   (hm1 (h5-mul w1v))
@@ -512,7 +514,8 @@
                           (b2 (u64-or (u64 bb) (u64-shl p01 bc)))
                           (c2 (fx+ bc (fx+ l0 (fxand e1 31))))
                           ((o1 !u8-vec) (u8-vec-set-u64 out opos b2)))
-                     (scan-direct-leaf s w2 (fxand i2 134217727) lim o1 (fxand (fx+ opos (u64-fx (u64-shr (u64 c2) 3) 7)) 4294967295)
+                     (scan-direct-leaf s w2 (fxand i2 134217727) lim o1
+                                       (fxand (fx+ opos (u64-fx (u64-shr (u64 c2) 3) 7)) 4294967295)
                                        (u64-fx (u64-shr b2 (fxand c2 56)) 255) (fxand c2 7) olim))
                    (let* (((w3 !i32-vec) (i32-vec-set w2 sl2 ent2))
                           (e0 (i32-vec-ref w3 (fx+ 336 (u64-fx w0 255))))
@@ -524,7 +527,8 @@
                           (b2 (u64-or (u64 bb) (u64-shl p02 bc)))
                           (c2 (fx+ bc (fx+ l01 (fxand e2 31))))
                           ((o1 !u8-vec) (u8-vec-set-u64 out opos b2)))
-                     (scan-direct-leaf s w3 (fxand (fx+ i 3) 134217727) lim o1 (fxand (fx+ opos (u64-fx (u64-shr (u64 c2) 3) 7)) 4294967295)
+                     (scan-direct-leaf s w3 (fxand (fx+ i 3) 134217727) lim o1
+                                       (fxand (fx+ opos (u64-fx (u64-shr (u64 c2) 3) 7)) 4294967295)
                                        (u64-fx (u64-shr b2 (fxand c2 56)) 255) (fxand c2 7) olim)))))))))))
 
   ;; Single guarded entrypoint for scan-direct-leaf: proves len(w) >= 31492 and both cursor limits once, so the
@@ -537,76 +541,13 @@
           (scan-direct-leaf s w i lim1 out opos bb bc olim)
           (dir-exit-eob-fn! w out i opos bb bc)))))
 
-  ;; 6-param 0-BCE 8B/iter raw-literal serializer (packs bb/bc into bb-bc; reads end8 from w[0]) when max lit len <= 14.
-  (def- emit-raw-lits-l1! ((s str) (w &i32-vec) (i i64) (out !u8-vec) (opos i64) (bb-bc i64)) -> !u8-vec
-    (let ((end8 (i32-vec-ref w 0)) (bb (fxand bb-bc 255)) (bc (fxshr bb-bc 8)))
-      (if (or (fx< opos 0) (fx> i end8) (fx> opos (fx- (u8-vec-len out) 32)))
-        (raw-put-exit! out i opos bb bc)
-        (let* ((w64 (bytes-u64-at s i))
-               (lo (u64-fx w64 4294967295))
-               (e0 (i32-vec-ref w (fx+ 336 (fxand lo 255))))
-               (e1 (i32-vec-ref w (fx+ 336 (fxand (fxshr lo 8) 255))))
-               (e2 (i32-vec-ref w (fx+ 336 (fxand (fxshr lo 16) 255))))
-               (e3 (i32-vec-ref w (fx+ 336 (fxand (fxshr lo 24) 255))))
-               (l0 (fxand e0 31)) (l1 (fxand e1 31)) (l2 (fxand e2 31)) (l3 (fxand e3 31))
-               (p01 (u64-or (u64 (fxshr e0 9)) (u64-shl (u64 (fxshr e1 9)) l0))) (n01 (fx+ l0 l1))
-               (p23 (u64-or (u64 (fxshr e2 9)) (u64-shl (u64 (fxshr e3 9)) l2))) (n23 (fx+ l2 l3))
-               (p03 (u64-or p01 (u64-shl p23 n01))) (n03 (fx+ n01 n23))
-               (b4 (u64-or (u64 bb) (u64-shl p03 bc))) (c4 (fx+ bc n03))
-               (nb1 (fxand (fxshr c4 3) 7))
-               ((o1 !u8-vec) (u8-vec-set-u64 out opos b4))
-               (op1 (fx+ opos nb1)) (bb1 (u64-shr b4 (fxshl nb1 3))) (bc1 (fxand c4 7))
-               (hi (u64-fx (u64-shr w64 32) 4294967295))
-               (f0 (i32-vec-ref w (fx+ 336 (fxand hi 255))))
-               (f1 (i32-vec-ref w (fx+ 336 (fxand (fxshr hi 8) 255))))
-               (f2 (i32-vec-ref w (fx+ 336 (fxand (fxshr hi 16) 255))))
-               (f3 (i32-vec-ref w (fx+ 336 (fxand (fxshr hi 24) 255))))
-               (m0 (fxand f0 31)) (m1 (fxand f1 31)) (m2 (fxand f2 31)) (m3 (fxand f3 31))
-               (q01 (u64-or (u64 (fxshr f0 9)) (u64-shl (u64 (fxshr f1 9)) m0))) (k01 (fx+ m0 m1))
-               (q23 (u64-or (u64 (fxshr f2 9)) (u64-shl (u64 (fxshr f3 9)) m2))) (k23 (fx+ m2 m3))
-               (q03 (u64-or q01 (u64-shl q23 k01))) (k03 (fx+ k01 k23))
-               (g4 (u64-or bb1 (u64-shl q03 bc1))) (h4 (fx+ bc1 k03))
-               (nb2 (fxand (fxshr h4 3) 7))
-               ((o2 !u8-vec) (u8-vec-set-u64 o1 op1 g4)))
-          (emit-raw-lits-l1! s w (fx+ i 8) o2 (fx+ op1 nb2)
-                             (fxor (u64-fx (u64-shr g4 (fxshl nb2 3)) 255) (fxshl (fxand h4 7) 8)))))))
-
-  ;; Scalar tail fallback for emit-raw-lits-l1!.
-  (def- emit-raw-tail-l1! ((s str) (w &i32-vec) (i i64) (end i64) (out !u8-vec) (opos i64) (bb i64) (bc i64)) -> !u8-vec
-    (if (fx>= i end)
-      (h/u8-put-hdr! out opos bb bc)
-      (let* ((e0 (i32-vec-ref w (fx+ 336 (byte s i))))
-             (b1 (fxor bb (fxshl (fxshr e0 9) bc))) (c1 (fx+ bc (fxand e0 31))) (nb (fxshr c1 3)))
-        (emit-raw-tail-l1! s w (fx+ i 1) end (u8-vec-set-u32 out opos b1)
-                           (fx+ opos nb) (fxshr b1 (fxshl nb 3)) (fxand c1 7)))))
-
-  ;; Emits one planned all-literal block using 6-param 0-BCE emit-raw-lits-l1! when dynamic/fixed with ml <= 14.
-  (def- emit-raw-block-l1! ((s str) (w &i32-vec) (bs i64) (be i64) (out !u8-vec) (opos i64)
-                            (bb i64) (bc i64) (fin bool)) -> !u8-vec
-    (let ((mode (fxand (i32-vec-ref w 5) 3)) (ml (i32-vec-ref w 15)))
-      (if (or (fx= mode 0) (fx> ml 14))
-        (h/emit-planned-u8! s w out opos bb bc)
-        (let* ((raw-n (fx- be bs))
-               (need (fx+ (fxshr (fx* raw-n ml) 3) 256))
-               ((o0 !u8-vec) (h/ensure-u8! out opos need))
-               ((o1 !u8-vec) (h/emit-hdr-u8! s w o0 opos bb bc))
-               (op1 (h/u8-written o1)) (bb1 (h/u8-next-bb o1)) (bc1 (h/u8-next-bc o1))
-               ((o2 !u8-vec) (emit-raw-lits-l1! s w bs o1 op1 (fxor bb1 (fxshl bc1 8))))
-               (c (u8-vec-len o2))
-               (i1 (u8-vec-u32-at o2 (fx- c 16))) (bb2 (u8-vec-u32-at o2 (fx- c 12)))
-               (bc2 (u8-vec-u32-at o2 (fx- c 8))) (op2 (u8-vec-u32-at o2 (fx- c 4)))
-               ((o3 !u8-vec) (h/emit-eob-u8! w (emit-raw-tail-l1! s w i1 be o2 op2 bb2 bc2))))
-          (if (fx> (fx- (h/u8-written o3) opos) (fx+ (h/stored-cap raw-n) (if (fx> bc 0) 1 0)))
-            (h/emit-stored-u8! s bs be o3 opos bb bc fin)
-            o3)))))
-
   ;; Direct raw-Huffman 64 KiB block loop for low-repeat streams (18 KiB workspace, zero hash table!).
   (def- l1-raw-u8 ((s str) (n i64) (w !i32-vec) (bs i64) (out !u8-vec) (opos i64)
                    (bb i64) (bc i64) (fin bool) (suffix str)) -> !u8-vec
     (let* ((be (h/imin n (fx+ bs 65535)))
            (done (fx>= be n))
-           ((w1 !i32-vec) (i32-vec-set (h/huff-plan-u8! s w (fx- be bs) bs be t (and done fin)) 0 (fx- be 8)))
-           ((o1 !u8-vec) (emit-raw-block-l1! s w1 bs be out opos bb bc (and done fin))))
+           ((w1 !i32-vec) (h/huff-plan-u8! s w (fx- be bs) bs be t (and done fin)))
+           ((o1 !u8-vec) (h/emit-planned-u8! s w1 out opos bb bc)))
       (if done (append-suffix-u8! o1 suffix)
         (let ((op1 (h/u8-written o1)) (nb (h/u8-next-bb o1)) (nc (h/u8-next-bc o1)))
           (l1-raw-u8 s n w1 be o1 op1 nb nc fin suffix)))))
@@ -616,8 +557,8 @@
                     (chunks (list str)) (bb i64) (bc i64) (suffix str)) -> str
     (let* ((be (h/imin n (fx+ bs 65535)))
            (done (fx>= be n))
-           ((w1 !i32-vec) (i32-vec-set (h/huff-plan-u8! s w (fx- be bs) bs be t done) 0 (fx- be 8)))
-           ((o1 !u8-vec) (emit-raw-block-l1! s w1 bs be out opos bb bc done)))
+           ((w1 !i32-vec) (h/huff-plan-u8! s w (fx- be bs) bs be t done))
+           ((o1 !u8-vec) (h/emit-planned-u8! s w1 out opos bb bc)))
       (if done (finish-u8-chunks o1 chunks suffix)
         (let ((op1 (h/u8-written o1)) (nb (h/u8-next-bb o1)) (nc (h/u8-next-bc o1)))
           (if (fx>= op1 196608)
