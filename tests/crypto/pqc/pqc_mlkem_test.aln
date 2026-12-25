@@ -689,6 +689,65 @@
 ;; Entry point
 ;; ---------------------------------------------------------------------------
 
+;; Overwrite packed 12-bit coefficient j (even or odd) in byte string s with v.
+(def- set-coeff12 ((s str) (j i64) (v i64)) -> str
+  (let ((o (fx* 3 (fxshr j 1))))
+    (if (fx= (fxand j 1) 0)
+      (cat (sub s 0 o) (bytes-byte (fxand v 255))
+           (bytes-byte (fxor (fxand (byte s (fx+ o 1)) 240) (fxshr v 8)))
+           (sub s (fx+ o 2) (len s)))
+      (cat (sub s 0 (fx+ o 1))
+           (bytes-byte (fxor (fxand (byte s (fx+ o 1)) 15) (fxshl (fxand v 15) 4)))
+           (bytes-byte (fxshr v 4))
+           (sub s (fx+ o 3) (len s))))))
+
+;; Rebuild dk = dk_pke || ek || SHA3-256(ek) || z with a valid H(ek) for testing embedded modulus checks.
+(def- rebuild-dk ((dk-pke str) (ek str) (z str)) -> str
+  (cat dk-pke ek (s3/sha3-256 ek) z))
+
+;; Regression: expand-dk / decaps reject non-canonical (>= q) coefficients in embedded ek (even with valid H(ek))
+;; and in dk_pke s-hat across all three parameter sets; poly-byte-decode rejects invalid bit-width d.
+(def- t-dk-modulus-regress ((tl Tally)) -> Tally
+  (let* ((kp5 (keys-or-die (k/mlkem512-keygen-seed (pat-seq 64 0))))
+         (kp7 (keys-or-die (k/mlkem768-keygen-seed (pat-seq 64 0))))
+         (kp10 (keys-or-die (k/mlkem1024-keygen-seed (pat-seq 64 0))))
+         (dk5 (k/kemkeys-dk kp5)) (ct5 (k/kemenc-ct (enc-or-die (k/mlkem512-encaps-internal (k/kemkeys-ek kp5) (pat-seq 32 100)))))
+         (dk7 (k/kemkeys-dk kp7)) (ct7 (k/kemenc-ct (enc-or-die (k/mlkem768-encaps-internal (k/kemkeys-ek kp7) (pat-seq 32 100)))))
+         (dk10 (k/kemkeys-dk kp10)) (ct10 (k/kemenc-ct (enc-or-die (k/mlkem1024-encaps-internal (k/kemkeys-ek kp10) (pat-seq 32 100)))))
+         (ek7-3328 (set-coeff12 (k/kemkeys-ek kp7) 767 3328))
+         (ek7-3329 (set-coeff12 (k/kemkeys-ek kp7) 767 3329))
+         (ek7-4095 (set-coeff12 (k/kemkeys-ek kp7) 385 4095))
+         (s7-3328 (set-coeff12 (sub dk7 0 1152) 767 3328))
+         (s7-3329 (set-coeff12 (sub dk7 0 1152) 767 3329))
+         (s7-4095 (set-coeff12 (sub dk7 0 1152) 0 4095))
+         (z7 (sub dk7 2368 2400))
+         (dk7-ek-ok (rebuild-dk (sub dk7 0 1152) ek7-3328 z7))
+         (dk7-ek-bad1 (rebuild-dk (sub dk7 0 1152) ek7-3329 z7))
+         (dk7-ek-bad2 (rebuild-dk (sub dk7 0 1152) ek7-4095 z7))
+         (dk7-s-ok (rebuild-dk s7-3328 (k/kemkeys-ek kp7) z7))
+         (dk7-s-bad1 (rebuild-dk s7-3329 (k/kemkeys-ek kp7) z7))
+         (dk7-s-bad2 (rebuild-dk s7-4095 (k/kemkeys-ek kp7) z7))
+         (dk5-ek-bad (rebuild-dk (sub dk5 0 768) (set-coeff12 (k/kemkeys-ek kp5) 511 3329) (sub dk5 1600 1632)))
+         (dk5-s-bad (rebuild-dk (set-coeff12 (sub dk5 0 768) 0 3329) (k/kemkeys-ek kp5) (sub dk5 1600 1632)))
+         (dk10-ek-bad (rebuild-dk (sub dk10 0 1536) (set-coeff12 (k/kemkeys-ek kp10) 1023 3329) (sub dk10 3136 3168)))
+         (dk10-s-bad (rebuild-dk (set-coeff12 (sub dk10 0 1536) 512 4095) (k/kemkeys-ek kp10) (sub dk10 3136 3168))))
+    (->> tl
+      (ckb "768 expand-dk accepts embedded ek coeff 3328 with valid H(ek)" (not (dkey-err (k/mlkem768-expand-dk dk7-ek-ok))))
+      (ckb "768 expand-dk rejects embedded ek coeff 3329 with valid H(ek)" (dkey-err (k/mlkem768-expand-dk dk7-ek-bad1)))
+      (ckb "768 expand-dk rejects embedded ek coeff 4095 with valid H(ek)" (dkey-err (k/mlkem768-expand-dk dk7-ek-bad2)))
+      (ckb "768 decaps rejects embedded ek coeff 3329 with valid H(ek)" (is-err (k/mlkem768-decaps dk7-ek-bad1 ct7)))
+      (ckb "768 expand-dk accepts s coeff 3328" (not (dkey-err (k/mlkem768-expand-dk dk7-s-ok))))
+      (ckb "768 expand-dk rejects s coeff 3329" (dkey-err (k/mlkem768-expand-dk dk7-s-bad1)))
+      (ckb "768 expand-dk rejects s coeff 4095" (dkey-err (k/mlkem768-expand-dk dk7-s-bad2)))
+      (ckb "768 decaps rejects s coeff 3329" (is-err (k/mlkem768-decaps dk7-s-bad1 ct7)))
+      (ckb "512 decaps rejects embedded ek coeff 3329 with valid H(ek)" (is-err (k/mlkem512-decaps dk5-ek-bad ct5)))
+      (ckb "512 decaps rejects s coeff 3329" (is-err (k/mlkem512-decaps dk5-s-bad ct5)))
+      (ckb "1024 decaps rejects embedded ek coeff 3329 with valid H(ek)" (is-err (k/mlkem1024-decaps dk10-ek-bad ct10)))
+      (ckb "1024 decaps rejects s coeff 4095" (is-err (k/mlkem1024-decaps dk10-s-bad ct10)))
+      (ckb "poly-byte-decode behavior pin: d=0 returns zero poly" (fx= (i64-vec-ref (n/poly-byte-decode (pat 64 1) 0) 0) 0))
+      (ckb "poly-byte-decode behavior pin: d=-1 returns zero poly" (fx= (i64-vec-ref (n/poly-byte-decode (pat 64 1) -1) 0) 0))
+      (ckb "poly-byte-decode rejects d=13 safely" (fx= (i64-vec-ref (n/poly-byte-decode (pat 512 1) 13) 0) 0)))))
+
 ;; Pure suite entry returning ALL_TESTS_PASSED with the check count, or the failure summary.
 (def main () -> str
   (let ((tl (->> (make-tally 0 nil)
@@ -697,6 +756,7 @@
               (t-ntt)
               (t-ntt-leaf)
               (t-audit-regress)
+              (t-dk-modulus-regress)
               (t-reduce)
               (t-encode)
               (t-sample)

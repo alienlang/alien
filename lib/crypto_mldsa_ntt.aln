@@ -300,9 +300,9 @@
       (let ((end (byte s (fx+ omega i))))
         (hint-fill s (fx+ i 1) k omega end (hint-row-fill s used end v (fxshl i 8))))))
 
-  ;; Decode exactly omega+k bytes, rejecting noncanonical encodings. Result has one extra zero sentinel.
+  ;; Decode exactly omega+k bytes, rejecting noncanonical encodings or invalid (k, omega) bounds. Result has one extra zero sentinel.
   (def hint-unpack ((s str) (k i64) (omega i64)) -> (res/Result i64-vec str)
-    (if (not (fx= (len s) (fx+ omega k)))
+    (if (or (fx<= k 0) (fx< omega 0) (fx> omega 255) (not (fx= (len s) (fx+ omega k))))
       (res/Err "mldsa: invalid hint length")
       (let ((code (hint-scan-code s 0 k omega 0 t)))
         (cond

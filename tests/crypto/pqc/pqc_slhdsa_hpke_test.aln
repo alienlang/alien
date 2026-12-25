@@ -1,11 +1,18 @@
 ;;; tests/crypto/pqc/pqc_slhdsa_hpke_test.aln -- Pure regression suite for crypto_hpke
-;;; (RFC 9180 + PQC X-Wing / MLKEM768-X25519 0x647A).
+;;; (RFC 9180 + PQC X-Wing / MLKEM768-X25519 0x647A) and FIPS 203 / 204 / 205 ACVP boundary checks.
 ;;;
 ;;; Runs with `--strict-types --caps none` at -O1, -O2, GC64K and on aarch64-linux (qemu-aarch64):
 ;;;   build/alien -O2 --strict-types --caps none --lib-dir lib --file tests/crypto/pqc/pqc_slhdsa_hpke_test.aln --run main
 
 (import crypto :as c)
 (import crypto_hpke :as hpke)
+(import crypto_mlkem :as kem)
+(import crypto_mldsa :as dsa)
+(import crypto_mldsa_ntt :as dntt)
+(import crypto_sha3 :as s3)
+(import crypto_slhdsa :as slh)
+(import crypto_slhdsa_hash :as sh)
+(import crypto_slhdsa_internal :as score)
 (import result :as res)
 
 ;; ---------------------------------------------------------------------------
@@ -289,6 +296,164 @@
       (ckb "pq forbid mode_auth" (match auth-res ((res/Ok _v) nil) ((res/Err _e) t))))))
 
 ;; ---------------------------------------------------------------------------
+;; 3b. FIPS 203 / 204 / 205 ACVP negative-boundary & hostile-input checks
+;; ---------------------------------------------------------------------------
+
+;; Replace byte at index off with value v.
+(def- set-byte ((s str) (off i64) (v i64)) -> str
+  (cat (sub s 0 off) (bytes-byte v) (sub s (fx+ off 1) (len s))))
+
+;; Overwrite packed 12-bit coefficient j (even or odd) of s with v.
+(def- set-coeff12 ((s str) (j i64) (v i64)) -> str
+  (let ((o (fx* 3 (fxshr j 1))))
+    (if (fx= (fxand j 1) 0)
+      (set-byte (set-byte s o (fxand v 255)) (fx+ o 1) (fxor (fxand (byte s (fx+ o 1)) 240) (fxshr v 8)))
+      (set-byte (set-byte s (fx+ o 1) (fxor (fxand (byte s (fx+ o 1)) 15) (fxshl (fxand v 15) 4))) (fx+ o 2) (fxshr v 4)))))
+
+;; Build n repeated bytes of value b.
+(def- rep-loop ((sb !strbuf) (b i64) (n i64)) -> !strbuf
+  (if (fx<= n 0) sb (rep-loop (strbuf-push-byte! sb b) b (fx- n 1))))
+
+;; Return n repeated bytes of value b.
+(def- rep-byte ((n i64) (b i64)) -> str
+  (strbuf-to-str (rep-loop (strbuf-new n) b n)))
+
+;; FIPS 203 ML-KEM-768 s7.2/s7.3 + X-Wing ek modulus boundary checks (first/middle/last coeff, dk/ct lengths, H(ek),
+;; embedded ek/s-hat modulus checks, and deterministic FO implicit rejection).
+(def- t-acvp-mlkem768-boundaries ((tl Tally)) -> Tally
+  (let* ((s-aes (hpke/hpke-suite (hpke/hpke-kem-xwing) 1 (hpke/hpke-aead-aes-128-gcm)))
+         (d (pat 32 41)) (z (pat 32 42)) (m (pat 32 43))
+         (kp (match (kem/mlkem768-keygen-internal d z) ((res/Ok v) v) ((res/Err e) (error e))))
+         (ek (kem/kemkeys-ek kp)) (dk (kem/kemkeys-dk kp))
+         (enc (match (kem/mlkem768-encaps-internal ek m) ((res/Ok v) v) ((res/Err e) (error e))))
+         (ct (kem/kemenc-ct enc)) (ss (kem/kemenc-ss enc))
+         (ek-last-ok (set-coeff12 ek 767 3328))
+         (ek-first-q (set-coeff12 ek 0 3329))
+         (ek-mid-max (set-coeff12 ek 385 4095))
+         (ek-last-q (set-coeff12 ek 767 3329))
+         (dk-pke (sub dk 0 1152))
+         (dk-ek-bad (cat dk-pke ek-last-q (s3/sha3-256 ek-last-q) z))
+         (dk-s-bad (cat (set-coeff12 dk-pke 384 3329) ek (s3/sha3-256 ek) z))
+         (ct-bad (flip ct 544 3))
+         (ir1 (ok-str "mlkem768 IR1" (kem/mlkem768-decaps dk ct-bad)))
+         (ir2 (ok-str "mlkem768 IR2" (kem/mlkem768-decaps dk ct-bad)))
+         (xw-kp (ok-kp "xwing boundary kp" (hpke/hpke-xwing-keygen-derand (pat 32 51))))
+         (xw-pk-bad (cat (set-coeff12 (sub (hpke/hpkekp-pk xw-kp) 0 1184) 767 3329) (sub (hpke/hpkekp-pk xw-kp) 1184 1216))))
+    (->> tl
+      (ckb "acvp mlkem768 ek 1184B & coeff 3328 ok" (and (fx= (len ek) 1184) (kem/mlkem768-check-ek ek-last-ok)))
+      (ckb "acvp mlkem768 ek 1183B/1185B rejected"
+        (and (not (kem/mlkem768-check-ek (sub ek 0 1183))) (not (kem/mlkem768-check-ek (cat ek "x")))))
+      (ckb "acvp mlkem768 ek first=3329 rejected" (match (kem/mlkem768-encaps-internal ek-first-q m) ((res/Ok _) nil) ((res/Err _) t)))
+      (ckb "acvp mlkem768 ek mid=4095 rejected" (match (kem/mlkem768-encaps-internal ek-mid-max m) ((res/Ok _) nil) ((res/Err _) t)))
+      (ckb "acvp mlkem768 ek last=3329 rejected" (match (kem/mlkem768-encaps-internal ek-last-q m) ((res/Ok _) nil) ((res/Err _) t)))
+      (ckb "acvp xwing rejects mlkem768 ek last=3329" (match (hpke/hpke-setup-base-s s-aes xw-pk-bad "i" (pat 64 52)) ((res/Ok _) nil) ((res/Err _) t)))
+      (ckb "acvp mlkem768 dk 2399B/2401B rejected"
+        (and (str-err? (kem/mlkem768-decaps (sub dk 0 2399) ct)) (str-err? (kem/mlkem768-decaps (cat dk "x") ct))))
+      (ckb "acvp mlkem768 ct 1087B/1089B rejected"
+        (and (str-err? (kem/mlkem768-decaps dk (sub ct 0 1087))) (str-err? (kem/mlkem768-decaps dk (cat ct "x")))))
+      (ckb "acvp mlkem768 H(ek) mismatch rejected" (str-err? (kem/mlkem768-decaps (flip dk 2367 7) ct)))
+      (ckb "acvp mlkem768 dk embedded ek>=q w/ valid H(ek) rejected" (str-err? (kem/mlkem768-decaps dk-ek-bad ct)))
+      (ckb "acvp mlkem768 dk s-hat>=q rejected" (str-err? (kem/mlkem768-decaps dk-s-bad ct)))
+      (ck "acvp mlkem768 IR deterministic == SHAKE256(z||ct)" (he (s3/shake256 (cat z ct-bad) 32)) (he ir1))
+      (ckb "acvp mlkem768 IR repeatable & != valid ss" (and (equal ir1 ir2) (not (equal ir1 ss)))))))
+
+;; FIPS 204 ML-DSA-65 s5.2/s5.3 hostile-input & negative-boundary checks (pk/sig/ctx lengths, hint strictness,
+;; ||z||_inf < gamma1 - beta exact boundary, c_tilde 48B mismatch).
+(def- t-acvp-mldsa65-boundaries ((tl Tally)) -> Tally
+  (let* ((xi (pat 32 61))
+         (kp (match (dsa/mldsa-keygen 65 xi) ((res/Ok v) v) ((res/Err e) (error e))))
+         (pk (dsa/keypair-pk kp))
+         (vk (match (dsa/mldsa-expand-pk 65 pk) ((res/Ok v) v) ((res/Err e) (error e))))
+         (msg "ACVP ML-DSA-65 boundary payload")
+         (sig (ok-str "mldsa65 sign" (dsa/mldsa-sign-deterministic 65 xi msg "")))
+         (ctx255 (pat 255 62)) (ctx256 (pat 256 62))
+         (sig255 (ok-str "mldsa65 sign255" (dsa/mldsa-sign-deterministic 65 xi msg ctx255)))
+         (sig-wrap (ok-str "mldsa65 sign-wrap" (dsa/mldsa-sign-deterministic 65 xi (cat ctx256 msg) "")))
+         (h0 (rep-byte 61 0))
+         (z-ok (cat (rep-byte 48 0) (dntt/pack (put (i64-vec-make 1280 0) 1279 524091) 1280 20 -1 524288) h0))
+         (z-pos-bad (cat (rep-byte 48 0) (dntt/pack (put (i64-vec-make 1280 0) 1279 524092) 1280 20 -1 524288) h0))
+         (z-neg-bad (cat (rep-byte 48 0) (dntt/pack (put (i64-vec-make 1280 0) 0 -524092) 1280 20 -1 524288) h0))
+         (h-nonmono (cat (bytes-byte 12) (bytes-byte 5) (rep-byte 53 0) (rep-byte 6 2)))
+         (h-over (set-byte h0 60 56))
+         (h-tail (set-byte h0 54 1))
+         (z0-bytes (dntt/pack (i64-vec-make 1280 0) 1280 20 -1 524288)))
+    (->> tl
+      (ckb "acvp mldsa65 exact 1952B pk & 3309B sig" (and (fx= (len pk) 1952) (fx= (len sig) 3309)))
+      (ckb "acvp mldsa65 valid verify ctx=0 & ctx=255" (and (dsa/mldsa-verify 65 pk msg "" sig) (dsa/mldsa-verify 65 pk msg ctx255 sig255)))
+      (ckb "acvp mldsa65 pk 1951B/1953B rejected"
+        (and (not (dsa/mldsa-verify 65 (sub pk 0 1951) msg "" sig)) (not (dsa/mldsa-verify 65 (cat pk "x") msg "" sig))))
+      (ckb "acvp mldsa65 sig 3308B/3310B rejected"
+        (and (not (dsa/mldsa-verify 65 pk msg "" (sub sig 0 3308))) (not (dsa/mldsa-verify 65 pk msg "" (cat sig "x")))))
+      (ckb "acvp mldsa65 ctx=256 sign & transcript-matched verify rejected"
+        (and (dsa/mldsa-verify 65 pk (cat ctx256 msg) "" sig-wrap)
+             (str-err? (dsa/mldsa-sign-deterministic 65 xi msg ctx256))
+             (not (dsa/mldsa-verify 65 pk msg ctx256 sig-wrap))
+             (not (dsa/mldsa-verify-expanded vk msg ctx256 sig-wrap))))
+      (ckb "acvp mldsa65 z=gamma1-beta-1 decodes" (match (dsa/decode-signature 65 z-ok) ((res/Ok _) t) ((res/Err _) nil)))
+      (ckb "acvp mldsa65 z=+(gamma1-beta) rejected" (match (dsa/decode-signature 65 z-pos-bad) ((res/Ok _) nil) ((res/Err _) t)))
+      (ckb "acvp mldsa65 z=-(gamma1-beta) rejected" (match (dsa/decode-signature 65 z-neg-bad) ((res/Ok _) nil) ((res/Err _) t)))
+      (ckb "acvp mldsa65 hint weight>55 rejected" (match (dsa/decode-signature 65 (cat (rep-byte 48 0) z0-bytes h-over)) ((res/Ok _) nil) ((res/Err _) t)))
+      (ckb "acvp mldsa65 hint non-monotonic rejected"
+        (match (dsa/decode-signature 65 (cat (rep-byte 48 0) z0-bytes h-nonmono))
+          ((res/Ok _) nil)
+          ((res/Err e) (equal e "mldsa: noncanonical hint indices"))))
+      (ckb "acvp mldsa65 hint nonzero tail rejected" (match (dsa/decode-signature 65 (cat (rep-byte 48 0) z0-bytes h-tail)) ((res/Ok _) nil) ((res/Err _) t)))
+      (ckb "acvp mldsa65 c_tilde 48B mismatch rejected"
+        (and (not (dsa/mldsa-verify 65 pk msg "" (flip sig 0 0)))
+             (not (dsa/mldsa-verify 65 pk msg "" (flip sig 47 7))))))))
+
+;; FIPS 205 SLH-DSA-SHA2-128s s9/s10 hostile-input & negative-boundary checks (32B pk, 7856B sig, 48B seed, 64B sk,
+;; ctx<=255, tampered R/FORS/HT, truncated/trailing bytes, pure vs prehash and ctx domain separation).
+(def- t-acvp-slhdsa128s-boundaries ((tl Tally)) -> Tally
+  (let* ((p (slh/SlhSha2_128s))
+         (seed (pat 48 71))
+         (kp (match (slh/slhdsa-keygen-from-seed p seed) ((res/Ok v) v) ((res/Err e) (error e))))
+         (vk (slh/slhdsa-keypair-vk kp))
+         (sk (slh/slhdsa-keypair-sk kp))
+         (pk (slh/slhdsa-export-pk vk))
+         (sk-raw (slh/slhdsa-export-sk sk))
+         (msg "ACVP SLH-DSA-SHA2-128s boundary payload")
+         (ctx255 (pat 255 72)) (ctx256 (pat 256 72))
+         (sig (ok-str "slh128s sign" (slh/slhdsa-sign-expanded-deterministic sk msg "")))
+         (sig255 (ok-str "slh128s sign255" (slh/slhdsa-sign-expanded-deterministic sk msg ctx255)))
+         (sig-wrap (ok-str "slh128s sign-wrap" (slh/slhdsa-sign-expanded-deterministic sk (cat ctx256 msg) "")))
+         (sig-ph (ok-str "slh128s hash-sign" (slh/slhdsa-hash-sign-expanded-deterministic sk (slh/PhSha256) msg "")))
+         (m-ph-wrap (cat (bytes-byte 1) (bytes-byte 0) ctx256 (sh/slh-prehash-oid-der (slh/PhSha256)) (sh/slh-prehash-digest (slh/PhSha256) msg)))
+         (sig-ph-wrap (ok-str "slh128s hash-sign-wrap" (score/slh-sign-internal p sk-raw m-ph-wrap (sub pk 0 16)))))
+    (->> tl
+      (ckb "acvp slhdsa128s exact 32B pk, 64B sk, 7856B sig" (and (fx= (len pk) 32) (fx= (len sk-raw) 64) (fx= (len sig) 7856)))
+      (ckb "acvp slhdsa128s valid pure/ctx255/prehash verify"
+        (and (slh/slhdsa-verify p pk msg "" sig) (slh/slhdsa-verify p pk msg ctx255 sig255)
+             (slh/slhdsa-verify p pk (cat ctx256 msg) "" sig-wrap)
+             (slh/slhdsa-hash-verify p (slh/PhSha256) pk msg "" sig-ph)
+             (score/slh-verify-internal p pk m-ph-wrap sig-ph-wrap)))
+      (ckb "acvp slhdsa128s malformed seed/sk rejected"
+        (and (match (slh/slhdsa-keygen-from-seed p (sub seed 0 47)) ((res/Ok _) nil) ((res/Err _) t))
+             (match (slh/slhdsa-expand-sk p (sub sk-raw 0 63)) ((res/Ok _) nil) ((res/Err _) t))
+             (match (slh/slhdsa-expand-sk p (cat sk-raw "x")) ((res/Ok _) nil) ((res/Err _) t))
+             (match (slh/slhdsa-expand-sk p (flip sk-raw 63 0)) ((res/Ok _) nil) ((res/Err _) t))))
+      (ckb "acvp slhdsa128s pk 31B/33B & sig 7855B/7857B rejected"
+        (and (not (slh/slhdsa-verify p (sub pk 0 31) msg "" sig)) (not (slh/slhdsa-verify p (cat pk "x") msg "" sig))
+             (not (slh/slhdsa-verify p pk msg "" (sub sig 0 7855))) (not (slh/slhdsa-verify p pk msg "" (cat sig "x")))))
+      (ckb "acvp slhdsa128s ctx=256 sign & transcript-matched pure/prehash verify rejected"
+        (and (str-err? (slh/slhdsa-sign-expanded-deterministic sk msg ctx256))
+             (str-err? (slh/slhdsa-hash-sign-expanded-deterministic sk (slh/PhSha256) msg ctx256))
+             (not (slh/slhdsa-verify p pk msg ctx256 sig-wrap))
+             (not (slh/slhdsa-verify-expanded vk msg ctx256 sig-wrap))
+             (not (slh/slhdsa-hash-verify p (slh/PhSha256) pk msg ctx256 sig-ph-wrap))
+             (not (slh/slhdsa-hash-verify-expanded vk (slh/PhSha256) msg ctx256 sig-ph-wrap))))
+      (ckb "acvp slhdsa128s tampered R/FORS/HT rejected"
+        (and (not (slh/slhdsa-verify p pk msg "" (flip sig 0 0)))
+             (not (slh/slhdsa-verify p pk msg "" (flip sig 16 0)))
+             (not (slh/slhdsa-verify p pk msg "" (flip sig 2928 0)))
+             (not (slh/slhdsa-verify p pk msg "" (flip sig 7855 7)))))
+      (ckb "acvp slhdsa128s pure vs prehash & ctx domain separation"
+        (and (not (slh/slhdsa-verify p pk msg "a" sig))
+             (not (slh/slhdsa-hash-verify p (slh/PhSha256) pk msg "" sig))
+             (not (slh/slhdsa-verify p pk msg "" sig-ph))
+             (not (slh/slhdsa-hash-verify p (slh/PhSha512) pk msg "" sig-ph)))))))
+
+;; ---------------------------------------------------------------------------
 ;; 4. Main entrypoint
 ;; ---------------------------------------------------------------------------
 
@@ -324,7 +489,7 @@
       (ckb "gcm256 reject equal-diff words 2+3" (str-err? (hpke/aes256-gcm-open k256 iv aad f256-23)))
       (ckb "gcm256 reject equal-diff all 4 words" (str-err? (hpke/aes256-gcm-open k256 iv aad f256-all))))))
 
-;; Run the full RFC 9180 HPKE + PQC hybrid test suite, returning ALL_TESTS_PASSED or FAIL.
+;; Run the full RFC 9180 HPKE + PQC hybrid + FIPS 203/204/205 ACVP test suite, returning ALL_TESTS_PASSED or FAIL.
 (def main () -> str
   (let ((tl (->> (make-tally 0 nil)
               (t-hpke-rfc-a1-base)
@@ -332,7 +497,10 @@
               (t-hpke-psk-auth)
               (t-hpke-seq-and-roles)
               (t-hpke-pqc-hybrid)
-              (t-aes-gcm-multiword-tag-forgery))))
+              (t-aes-gcm-multiword-tag-forgery)
+              (t-acvp-mlkem768-boundaries)
+              (t-acvp-mldsa65-boundaries)
+              (t-acvp-slhdsa128s-boundaries))))
     (if (null (tally-fails tl))
       (cat "ALL_TESTS_PASSED " (str (tally-n tl)) " checks")
       (cat "FAIL: " (join-fails (reverse (tally-fails tl)) "")))))

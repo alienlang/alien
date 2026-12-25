@@ -9,7 +9,7 @@
           slh-extract-sk-parts slh-extract-pk-parts
           slhdsa-prf-msg slhdsa-fors-sign slhdsa-xmss-sign-layer slhdsa-xmss-node
           slh-keygen-internal slh-sign-internal slh-verify-internal
-          slh-sign-core-expanded slh-verify-core-expanded
+          slh-sign-core-expanded slh-verify-core-expanded slh-verify-core-expanded-checked
           slh-hash-sign-internal-allow-weak slh-hash-verify-internal-allow-weak)
 
   (import crypto_slhdsa_hash :as h)
@@ -874,6 +874,13 @@
                (sk (cat (cat sk-seed sk-prf) pk)))
           (res/Ok (cons pk sk))))))
 
+  ;; Expected byte length of cached pk-pad (n for SHAKE, 32 for SHA2 Cat 1, 160 for SHA2 Cat 3/5).
+  (def- pk-pad-len ((pr h/SlhParams)) -> i64
+    (cond
+      ((h/slhparams-is-shake pr) (h/slhparams-n pr))
+      ((h/slhparams-is-cat1 pr) 32)
+      (t 160)))
+
   ;; Unwrapped signing kernel over pre-extracted key parts and cached pk-pad (validates lengths & M' cap).
   (def slh-sign-core-expanded ((p h/ParamSet) (sk-seed str) (sk-prf str) (pk-seed str)
                                (pk-root str) (pk-pad str) (m-prime str) (opt-rand str)) -> (res/Result str str)
@@ -883,8 +890,9 @@
         ((fx> (len m-prime) (SLHDSA-MAX-MPRIME-BYTES))
          (res/Err "slhdsa: M' exceeds maximum length"))
         ((not (and (fx= (len sk-seed) n) (fx= (len sk-prf) n)
-                   (fx= (len pk-seed) n) (fx= (len pk-root) n) (fx= (len opt-rand) n)))
-         (res/Err "slhdsa: invalid key or opt_rand length"))
+                   (fx= (len pk-seed) n) (fx= (len pk-root) n) (fx= (len opt-rand) n)
+                   (fx= (len pk-pad) (pk-pad-len pr))))
+         (res/Err "slhdsa: invalid key, pk-pad or opt_rand length"))
         (t
          (let* ((r (slhdsa-prf-msg pr sk-prf opt-rand m-prime))
                 (digest (h/slh-h-msg pr r pk-seed pk-root m-prime))
@@ -897,28 +905,40 @@
                 (sig-ht (ht-sign-loop pr (cdr fors-res) sk-seed pk-pad ti idx-leaf 0 d (strbuf-new (fx* d xmss-bytes)))))
            (res/Ok (cat r (cat (car fors-res) sig-ht))))))))
 
+  ;; Checked verification kernel over pre-extracted PK parts and cached pk-pad; compares root with ct/ct-eq.
+  (def slh-verify-core-expanded-checked ((p h/ParamSet) (pk-seed str) (pk-root str) (pk-pad str)
+                                         (m-prime str) (sig str)) -> (res/Result bool str)
+    (let* ((pr (h/slh-params p))
+           (n (h/slhparams-n pr)))
+      (cond
+        ((fx> (len m-prime) (SLHDSA-MAX-MPRIME-BYTES))
+         (res/Err "slhdsa: M' exceeds maximum length"))
+        ((not (fx= (len pk-pad) (pk-pad-len pr)))
+         (res/Err "slhdsa: invalid pk-pad length"))
+        ((or (not (fx= (len sig) (h/slhparams-sig-bytes pr)))
+             (not (fx= (len pk-seed) n))
+             (not (fx= (len pk-root) n)))
+         (res/Err "slhdsa: invalid pk or sig length"))
+        (t
+         (let* ((r (h/trunc-n sig n))
+                (digest (h/slh-h-msg pr r pk-seed pk-root m-prime))
+                (md (h/digest-split-md pr digest))
+                (ti (h/digest-split-tree pr digest))
+                (idx-leaf (h/digest-split-leaf pr digest))
+                (fors-bytes (fx* (h/slhparams-k pr) (fx* (fx+ 1 (h/slhparams-a pr)) n)))
+                (sig-fors (sub sig n (fx+ n fors-bytes)))
+                (sig-ht (sub sig (fx+ n fors-bytes) (h/slhparams-sig-bytes pr)))
+                (pk-fors (fors-pk-from-sig pr sig-fors md pk-pad (h/treeidx-hi ti) (h/treeidx-lo ti) idx-leaf))
+                (xmss-bytes (fx* (fx+ (h/slhparams-wots-len pr) (h/slhparams-hp pr)) n))
+                (root (ht-verify-loop pr pk-fors sig-ht pk-pad ti idx-leaf 0 (h/slhparams-d pr) xmss-bytes)))
+           (res/Ok (ct/ct-eq root pk-root)))))))
+
   ;; Unwrapped verification kernel over pre-extracted PK parts and cached pk-pad; compares root with ct/ct-eq.
   (def slh-verify-core-expanded ((p h/ParamSet) (pk-seed str) (pk-root str) (pk-pad str)
                                  (m-prime str) (sig str)) -> bool
-    (let* ((pr (h/slh-params p))
-           (n (h/slhparams-n pr)))
-      (if (or (fx> (len m-prime) (SLHDSA-MAX-MPRIME-BYTES))
-              (not (fx= (len sig) (h/slhparams-sig-bytes pr)))
-              (not (fx= (len pk-seed) n))
-              (not (fx= (len pk-root) n)))
-        nil
-        (let* ((r (h/trunc-n sig n))
-               (digest (h/slh-h-msg pr r pk-seed pk-root m-prime))
-               (md (h/digest-split-md pr digest))
-               (ti (h/digest-split-tree pr digest))
-               (idx-leaf (h/digest-split-leaf pr digest))
-               (fors-bytes (fx* (h/slhparams-k pr) (fx* (fx+ 1 (h/slhparams-a pr)) n)))
-               (sig-fors (sub sig n (fx+ n fors-bytes)))
-               (sig-ht (sub sig (fx+ n fors-bytes) (h/slhparams-sig-bytes pr)))
-               (pk-fors (fors-pk-from-sig pr sig-fors md pk-pad (h/treeidx-hi ti) (h/treeidx-lo ti) idx-leaf))
-               (xmss-bytes (fx* (fx+ (h/slhparams-wots-len pr) (h/slhparams-hp pr)) n))
-               (root (ht-verify-loop pr pk-fors sig-ht pk-pad ti idx-leaf 0 (h/slhparams-d pr) xmss-bytes)))
-          (ct/ct-eq root pk-root)))))
+    (match (slh-verify-core-expanded-checked p pk-seed pk-root pk-pad m-prime sig)
+      ((res/Ok b) b)
+      ((res/Err _) nil)))
 
   ;; FIPS 205 Algorithm 19 (slh_sign_internal): raw-byte internal signing over raw M' (no 0x00/ctx framing).
   (def slh-sign-internal ((p h/ParamSet) (sk-bytes str) (msg-prime str) (opt-rand str)) -> (res/Result str str)
