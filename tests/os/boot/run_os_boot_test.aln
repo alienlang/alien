@@ -938,6 +938,50 @@
         (sh/rm-rf empty-cwd)
         ok))))
 
+;; In a checkout without build/alien-run, the UAPI gate must run the pin check through ALIEN_RUN (a wrapper that leaves
+;; a marker, so an installed runner cannot stand in for it) and must reject a runner that exits 0 without checking.
+(def- uapi-runner-p ((arun str)) -> bool (!fs-ro !fs !exec !io)
+  (let ((dir (sh/mktemp-dir "alien-os-uapi-runner")) (noop (sh/which "true")))
+    (if (or (null dir) (null noop))
+      (progn (sh/rm-rf dir) (print-err "FAIL: the UAPI runner check needs a temp dir and true(1)") nil)
+      (let* ((pins "examples/alien_os/check_uapi_pins.aln")
+             (wrap (cat dir "/wrap-run")) (mark (cat dir "/used"))
+             (_ (sh/mkdir-p (cat dir "/lib")))
+             (_ (sh/mkdir-p (cat dir "/examples/alien_os")))
+             (_ (write-file (cat dir "/lib/sh.aln") (read-file "lib/sh.aln")))
+             (_ (write-file (cat dir "/" pins) (read-file pins)))
+             (_ (write-file wrap "#!/bin/sh\n: > \"$UAPI_MARK\"\nexec \"$UAPI_REAL\" \"$@\"\n"))
+             (_ (sh/exec-timeout 10 nil (list "chmod" "+x" wrap) ""))
+             (cmd "cd \"$1\" && export ALIEN_RUN=\"$2\" UAPI_REAL=\"$3\" UAPI_MARK=\"$1/used\" && exec \"$3\" --lib-dir \"$4\" \"$5\" --check-uapi")
+             (run (lambda ((env-r str)) (sh/exec-timeout 60 nil
+                    (list "sh" "-c" cmd "--" dir env-r (to-abs-path arun) (to-abs-path "lib")
+                          (to-abs-path (boot-build-script))) "")))
+             (good (run wrap))
+             (used (sh/file-p mark))
+             (bad (run noop)))
+        (sh/rm-rf dir)
+        (if (and used (fx= (at good 0) 0) (s/contains (at good 1) "UAPI-GATE PASS")
+                 (fx= (at bad 0) 1) (s/contains (at bad 2) "FAIL: UAPI pins:")) t
+          (progn (print-err (cat "FAIL: UAPI gate runner: " (str used) " " (str good) " " (str bad))) nil))))))
+
+;; The boot pin profile must pass with kernel headers that predate KVM_CAP_ENFORCE_PV_FEATURE_CPUID, and fail when a
+;; header defines it with another value. A wrapper <linux/kvm.h> supplies both cases.
+(def- uapi-old-headers-p ((arun str)) -> bool (!fs-ro !fs !exec !io)
+  (let ((dir (sh/mktemp-dir "alien-os-uapi-headers")))
+    (if (null dir)
+      (progn (print-err "FAIL: cannot create temp dir for the UAPI header check") nil)
+      (let* ((_ (sh/mkdir-p (cat dir "/linux")))
+             (run (lambda ((tail str))
+                    (let ((_ (write-file (cat dir "/linux/kvm.h")
+                               (cat "#include_next <linux/kvm.h>\n#undef KVM_CAP_ENFORCE_PV_FEATURE_CPUID\n" tail))))
+                      (sh/exec-timeout 60 nil (list arun "--lib-dir" "lib" "examples/alien_os/check_uapi_pins.aln" "boot"
+                                                    "-I" dir) ""))))
+             (old (run ""))
+             (wrong (run "#define KVM_CAP_ENFORCE_PV_FEATURE_CPUID 191\n")))
+        (sh/rm-rf dir)
+        (if (and (fx= (at old 0) 0) (fx= (at wrong 0) 1) (s/contains (at wrong 2) "KVM_CAP_ENFORCE_PV_FEATURE_CPUID==190")) t
+          (progn (print-err (cat "FAIL: UAPI pins with other kernel headers: " (str old) " " (str wrong))) nil))))))
+
 ;; Run an independent native alien-ir-verify check (strict or non-strict) on one emitted MIR file.
 (def- verify-mir-direct-opts-p ((verifier str) (path str) (strict bool) (want-fns i64)) -> bool (!fs-ro !exec !io)
   (if (not (sh/file-p path))
@@ -1157,7 +1201,7 @@
 ;; order-independent cleanup of regular files, both leaf maps and links.
 (def- stale-output-negative-p ((fixture str) (arun str)) -> bool (!fs-ro !fs !exec !io)
   (let* ((dir (cat fixture "/stale"))
-         (names (list "emitter.aln" "emitter" "kernel-leaves.elf.map" "kernel-leaves-x64.mir"
+         (names (list "boot-policy.h" "emitter.aln" "emitter" "kernel-leaves.elf.map" "kernel-leaves-x64.mir"
                       "user-leaves-a64.mir" "guest.o" "kv-svc.elf" "alienos-x64.elf"))
          (mid-blocker (cat dir "/kernel-leaves.S"))
          (end-blocker (cat dir "/boot_probe"))
@@ -1189,12 +1233,14 @@
        nil)
       (t
        (let* ((res (xa-try (lambda ()
-                             (and (mir-negative-cases-p work fixture arun)
+                             (and (uapi-runner-p arun)
+                                  (uapi-old-headers-p arun)
+                                  (mir-negative-cases-p work fixture arun)
                                   (stale-output-negative-p fixture arun)))))
               (ok (and (eq (at res 0) 'ok) (at res 1))))
          (sh/rm-rf fixture)
          (if ok
-           (print "[PASS] boot MIR positive/negative controls and stale-output rejection")
+           (print "[PASS] boot MIR positive/negative controls, stale-output rejection and UAPI runner checks")
            (if (not (eq (at res 0) 'ok))
              (print-err (cat "FAIL: build guard exception: " (str (at res 1))))))
          ok)))))
@@ -1515,7 +1561,15 @@
            (not (sh/exists-p disk))
            (and (sh/file-p disk) (equal expect-before (read-file disk)))))))
 
-;; Verify --bench-warm rejects missing, 64 KiB non-AlienFS, corrupt, and warm-reset-probe-populated disks.
+;; Give the cold NOBITS load (the fourth PT_LOAD) one file-backed zero page, so the image has two writable loads.
+(def- elf-two-writable ((raw str)) -> str
+  (let ((ph (find-load-phdr-off raw (u32-le raw 32) 0 (u16-le raw 56) 3 0)) (pad (fx- 4096 (fxand (len raw) 4095))))
+    (cat (patch-bytes (patch-bytes raw (fx+ ph 8) (cat (bytes-u32 (fx+ (len raw) pad)) (zero-bytes 4)))
+           (fx+ ph 32) (cat (bytes-u32 4096) (zero-bytes 4)))
+         (zero-bytes (fx+ pad 4096)))))
+
+;; Verify --bench-warm rejects missing, 64 KiB non-AlienFS, corrupt, and warm-reset-probe-populated disks, and a
+;; kernel with two writable loads.
 (def- warm-disk-guards-p ((work str) (vmm str) (elf-path str) (clean-disk-bytes str)) -> bool (!fs-ro !fs !io !exec)
   (let* ((bad-json (cat work "/warm-bad.json"))
          (missing (cat work "/warm-missing.img"))
@@ -1526,6 +1580,10 @@
          (corrupt (cat work "/warm-corrupt.img"))
          (corrupt-bytes (fs-flip-byte clean-disk-bytes (+ (* 128 512) 508)))
          (_ (write-file corrupt corrupt-bytes))
+         (two-rw (cat work "/warm-two-rw.elf"))
+         (_ (write-file two-rw (elf-two-writable (read-file elf-path))))
+         (two-rw-disk (cat work "/warm-two-rw.img"))
+         (_ (write-file two-rw-disk clean-disk-bytes))
          (probe-disk (cat work "/warm-probe-present.img")))
     (match (seed-bench-disk vmm elf-path probe-disk (cat work "/warm-probe-seed.script")
                             (warm-probe-present-steps) "warm probe-present disk seed")
@@ -1538,6 +1596,8 @@
           (print-err "FAIL: --bench-warm did not reject a 65536-byte non-AlienFS disk cleanly") nil)
          ((not (warm-bad-disk-rejected-p vmm elf-path corrupt bad-json corrupt-bytes "unexpected AlienFS mount output"))
           (print-err "FAIL: --bench-warm did not reject a corrupt AlienFS superblock cleanly") nil)
+         ((not (warm-bad-disk-rejected-p vmm two-rw two-rw-disk bad-json clean-disk-bytes "hybrid reset requires one interior ELF writable PT_LOAD"))
+          (print-err "FAIL: --bench-warm did not reject a kernel with two writable loads cleanly") nil)
          ((not (warm-bad-disk-rejected-p vmm elf-path probe-disk bad-json probe-bytes "unexpected clean AlienFS keyspace output"))
           (print-err "FAIL: --bench-warm did not reject a disk containing key warm-reset-probe cleanly") nil)
          (t t))))))
@@ -1552,19 +1612,28 @@
     (if (and (fx= (at res 0) want) (not (sh/exists-p report)) (s/contains (at res 2) reason)) t
       (progn (print-err (cat "FAIL: warm control " fault ": " (at res 1) (at res 2))) nil))))
 
-;; Fault controls run through the actual verifier in a separately compiled test-only launcher.
+;; Link the launcher objects of the boot build with a kb_warm_faults_on that returns 1: a test-only launcher with the
+;; fault flags enabled. Returns the linker or compiler error, or "" on success.
+(def- link-fault-launcher ((work str) (cc str) (vmm str)) -> str (!fs-ro !fs !exec)
+  (let* ((src (cat work "/kvm-boot-faults-on.aln")) (obj (cat work "/kvm-boot-faults-on.o"))
+         (_ (write-file src "(def kb_warm_faults_on () -> i64 (return 1))\n"))
+         (leaf (sh/exec-timeout 60 nil (list "./build/alien" "--alien-s" "-Os" "--verify-ir" "--target" "x86-64-linux"
+                                             "--file" src "--out-obj" obj) ""))
+         (res (if (fx= (at leaf 0) 0)
+                (sh/exec-timeout 60 nil (list cc (cat work "/kvm_boot_aln.o") obj "-lm" "-o" vmm) "")
+                leaf)))
+    (if (fx= (at res 0) 0) "" (cat "rc=" (str (at res 0)) " " (at res 1) (at res 2)))))
+
+;; Fault controls run through the actual verifier in a separately linked test-only launcher.
 (def- warm-fault-controls-p ((work str) (elf-path str) (disk str)) -> bool (!fs-ro !fs !io !exec)
   (let ((cc (sh/which "cc"))
         (vmm (cat work "/kvm_boot_faults"))
         (report (cat work "/warm-fault.json")))
     (if (null cc)
       (progn (print-err "FAIL: warm fault controls require the boot build's cc") nil)
-      (let ((build (sh/exec-timeout 60 nil
-                     (list cc "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" "-DALIENOS_TEST_WARM_FAULTS"
-                           "-iquote" work (cat work "/kvm_boot_aln.o") "examples/alien_os/boot_x64/kvm_boot.c"
-                           "-lm" "-o" vmm) "")))
-        (if (not (fx= (at build 0) 0))
-          (progn (print-err (cat "FAIL: build warm fault controls: " (at build 2))) nil)
+      (let ((why (link-fault-launcher work cc vmm)))
+        (if (fx> (len why) 0)
+          (progn (print-err (cat "FAIL: build warm fault controls: " why)) nil)
           (and (warm-fault-rejected-p vmm elf-path disk report "slot1" "leaked a slot 1 guest canary" 1)
                (warm-fault-rejected-p vmm elf-path disk report "slot2" "leaked a slot 2 guest canary" 1)
                (warm-fault-rejected-p vmm elf-path disk report "host-bitmap" "leaked a host bitmap canary" 1)
@@ -2126,7 +2195,7 @@
     (and (reject-command-p (append argv (car cases)) 2 diagnostic)
          (reject-cli-suffixes-p argv diagnostic (cdr cases)))))
 
-;; Exercise parser bounds without ever opening a VM.
+;; Exercise parser bounds without ever opening a VM. The production launcher also rejects the test-only fault flags.
 (def- check-vmm-cli-p ((work str) (elf-path str) (vmm str)) -> bool (!fs-ro !exec !io)
   (let* ((base (list vmm "--kernel" elf-path "--disk" (cat work "/elf-guard.img")))
          (scr (cat work "/elf-guard.script"))
@@ -2143,6 +2212,8 @@
                       (list "--kvm-dev" "--nosmap") (list "--kvm-dev" "/a" "--kvm-dev" "/b")
                       (list "--bench" "--json" j "--nosmap") (list "--bench" "--json" j "--noumip")
                       (list "--bench-user" "--json" j "--nosmap") (list "--bench-user-fallback" "--json" j "--noumip")
+                      (list "--test-stall-after-fs-replay") (list "--script" scr "--test-stall-after-fs-replay")
+                      (list "--bench-warm" "--json" j "--warm-inject-fault=slot1")
                       (list "--bogus") (list "positional"))))
     (and (reject-cli-suffixes-p base "Usage:" cases)
          (reject-command-p (list vmm "--kernel" "" "--disk" (cat work "/elf-guard.img")) 2 "Usage:")
@@ -2213,22 +2284,26 @@
       (if (and (fx= (at r 0) 1) (s/contains (at r 2) (cdr (car cases)))) (input-path-loop (cdr cases) (fx+ idx 1))
         (cat "case " (str idx) " (want \"" (cdr (car cases)) "\"): rc=" (str (at r 0)) " " (s/trim (at r 2)))))))
 
-;; Run the production span, I/O and warm restore checks without KVM. Only this
-;; executable links the ABI accessors for synthetic PTEs in its own copy of guest BSS.
-(def- check-vmm-policy-p ((work str)) -> bool (!fs-ro !exec !io)
+;; Run the production span, I/O and warm restore checks without KVM. extern-c cannot name the guest object's hidden
+;; data symbols, so only this executable links two address accessors for synthetic PTEs in its own copy of guest BSS.
+(def- check-vmm-policy-p ((work str)) -> bool (!fs-ro !fs !exec !io)
   (let ((cc (sh/which "cc"))
         (pol-o (cat work "/boot-host.o"))
         (aln-o (cat work "/vmm_policy_test.o"))
+        (acc-s (cat work "/user-domain-access.s"))
         (exe (cat work "/vmm-policy-test")))
     (if (null cc)
       (progn (print-err "FAIL: VMM policy check requires the boot build's cc") nil)
       (let* ((b-aln (sh/exec-timeout 60 nil
                       (list "./build/alien" "--strict-types" "--lib-dir" "examples/alien_os/boot_x64"
                         "--out-obj" aln-o "--file" "examples/alien_os/boot_x64/vmm_policy_test.aln") ""))
+             (_ (write-file acc-s (cat ".globl test_ud_table, test_ud_owners\n"
+                                       "test_ud_table: lea ud_table(%rip), %rax\n ret\n"
+                                       "test_ud_owners: lea ud_owners(%rip), %rax\n ret\n"
+                                       ".section .note.GNU-stack,\"\",@progbits\n")))
              (build (if (= (at b-aln 0) 0)
                       (sh/exec-timeout 30 nil
-                        (list cc aln-o pol-o (cat work "/user-domain.o") "-std=c11" "-Wall" "-Wextra" "-Werror"
-                              "-iquote" work "examples/alien_os/boot_x64/ring3/user_domain.c" "-lm" "-lpthread" "-o" exe) "")
+                        (list cc aln-o pol-o (cat work "/user-domain.o") acc-s "-lm" "-lpthread" "-o" exe) "")
                       b-aln))
              (res (if (= (at build 0) 0) (sh/exec-timeout 10 nil (list exe) "") build)))
         (if (and (= (at res 0) 0) (s/contains (at res 1) "VMM-POLICY PASS")) t
@@ -2465,11 +2540,8 @@
 (def- fs-stalled-write-p ((work str) (elf-path str)) -> bool (!fs-ro !fs !io !exec)
   (let ((cc (sh/which "cc")) (vmm (cat work "/kvm_boot_fs_fault")))
     (if (null cc) (progn (print-err "FAIL: filesystem fault control requires cc") nil)
-      (let ((build (sh/exec-timeout 30 nil
-                     (list cc "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" "-DALIENOS_TEST_WARM_FAULTS"
-                       "-iquote" work (cat work "/kvm_boot_aln.o") "examples/alien_os/boot_x64/kvm_boot.c"
-                       "-lm" "-o" vmm) "")))
-        (if (not (fx= (at build 0) 0)) (progn (print-err (at build 2)) nil)
+      (let ((why (link-fault-launcher work cc vmm)))
+        (if (fx> (len why) 0) (progn (print-err (cat "FAIL: build filesystem fault control: " why)) nil)
           (and (fs-post-replay-stall-p work vmm elf-path "append"
                  (list (cons "fs-status" "fs ready\n")
                        (cons "fs-put alpha not-durable" "error: filesystem status=-5\n")

@@ -14,7 +14,7 @@
 
 ;; AlienFS volume I/O state machine (drives mount replay, CRC selftest, status word, and get/list/put/del).
 (def xa-boot-afs4-src ()
-  '(;; Step the AlienFS I/O state machine for alienfs.c.
+  '(;; Step the AlienFS I/O state machine for alienfs.o.
     ;; args[32]: {phase, rc, arg0, arg1}. Returns: 0=done(args[1]), 1=read8k(args[2]),
     ;; 2=write512(sector=args[2], payload staged in batch[0..512)), 3=ack_isr(disable_if_args[3]!=0).
     (def afs4_step ((vol (slice u8 mut)) (batch (slice u8 mut)) (args (slice u8 mut))) -> i64

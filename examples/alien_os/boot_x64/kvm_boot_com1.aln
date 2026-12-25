@@ -43,7 +43,7 @@
       (make-Com1 mode 0 0 0 0 0 0 0 script 0 "" 0 eof 0 0
         packed-tx hold-after-ps 0 nil (vec) 0 0 0 0 0 "")))
 
-  ;; Push packed_tx (Vm+76) and LCR (Vm+80) to C Vm so boot_io_allowed sees exact UART flags.
+  ;; Push packed_tx (Vm+76) and LCR (Vm+80) to Vm so boot_io_event sees exact UART flags.
   (def com1-sync-c-flags ((vm int) (u Com1)) -> bool !ffi
     (ffi-write-i32 vm 76 (if (Com1-packed-tx u) 1 0))
     (ffi-write-u8 vm 80 (fxand (Com1-lcr u) 255))

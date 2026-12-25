@@ -1,0 +1,146 @@
+;;; Pure-Alien ELF64/PVH kernel staging and KVM memory-slot registration for kvm_boot. boot-warm-entry.o reads
+;;; the headers, the Xen PVH note and the segment bytes; boot_elf_s.aln validates every span before any segment is
+;;; staged; boot_slots.aln programs the KVM slots. Loading finishes before /dev/kvm is opened.
+;;;
+;;; ElfImage (1576 B, one per kb_elf_slot): entry@0, 64 x {addr, filesz, data}@8, nsegs@1544, rw_segments@1552,
+;;; rw_start@1560, rw_end@1568. Loader scratch (3728 B, static, after the last ElfImage): Elf64_Ehdr@0,
+;;; 64 x Elf64_Phdr@64, entry@3648, fd@3656, file size@3664, boot_elf_validate's three result words@3672, and the
+;;; 32-byte KVM memory region@3696.
+
+(module kvm_boot_elf
+  (export vm-load-elf vm-register-ram vm-copy-elf vm-free-elf)
+
+  (import kvm_boot_virtio :as vblk)
+
+  (extern-c c-elf-slot "kb_elf_slot" ((slot i32)) -> c-ptr)
+  (extern-c c-munmap "munmap" ((addr u64) (len u64)) -> i32)
+  (extern-c c-close "close" ((fd i32)) -> i32)
+  (extern-c c-prep-hdr "bw_elf_prep_hdr"
+    ((path c-str) (eh c-ptr) (ph c-ptr) (entry c-ptr) (fd c-ptr) (fsz c-ptr)) -> i32)
+  (extern-c c-stage-segs "bw_elf_stage_segs" ((fd i32) (ph c-ptr) (n i32) (img c-ptr)) -> i32)
+  (extern-c c-validate "boot_elf_validate"
+    ((ph c-ptr) (cap i64) (n i64) (fsz u64) (ram i64) (entry u64) (e-entry u64) (out c-ptr) (out-cap i64)) -> i64)
+  (extern-c c-hybrid-ok "boot_hybrid_span_valid" ((start u64) (end u64)) -> i64)
+  (extern-c c-register-ram "boot_register_ram"
+    ((region c-ptr) (fd i64) (ram u64) (hybrid i64) (start u64) (end u64)) -> i64)
+
+  ;; Static loader scratch in kb_host_shim.o. ffi-alloc-buf traps on failure, which would leave the terminal raw. A
+  ;; failed segment mapping is still an ordinary load error.
+  (def- scratch () -> int !ffi (ffi-ptr-add (c-elf-slot 3) 1576))
+
+  ;; Diagnostic for a positive boot_elf_validate code.
+  (def- elf-error ((rc i64)) -> str
+    (let ((msgs '("e_entry disagrees with the Xen PVH entry"
+                  "program header file range out of bounds"
+                  "PT_LOAD is both writable and executable"
+                  "PT_LOAD missing PF_R"
+                  "PT_LOAD is not identity-linked"
+                  "PT_LOAD alignment is not a power of two"
+                  "PT_LOAD alignment below 4 KiB"
+                  "PT_LOAD alignment mismatch"
+                  "PT_LOAD overlaps the PVH start_info area"
+                  "PT_LOAD overlaps a benchmark witness page"
+                  "overlapping ELF64 PT_LOAD segments"
+                  "PT_LOAD segments with conflicting W/X share a 4 KiB page")))
+      (if (and (fx>= rc 1) (fx<= rc 12)) (nth (fx- rc 1) msgs) "invalid program headers")))
+
+  ;; Explain a rejected image. Codes -1..-3 name the entry or the [addr, +memsz) span in the result words.
+  (def- print-reject ((rc i64) (path str) (h int)) -> bool (!io !ffi)
+    (let ((entry (vblk/hex-int (ffi-read-u64 h 3648))))
+      (print-err
+        (cat "kvm_boot: "
+             (cond
+               ((fx= rc -1) (cat "PVH entry " entry " outside 8 MiB guest RAM"))
+               ((fx= rc -2)
+                (cat "ELF64 PT_LOAD [" (vblk/hex-int (ffi-read-u64 h 3680)) ", +"
+                     (vblk/hex-int (ffi-read-u64 h 3688)) ") outside usable 8 MiB RAM"))
+               ((fx= rc -3) (cat "ELF64 '" path "' missing executable PT_LOAD covering PVH entry " entry))
+               (t (cat "ELF64 " (elf-error rc) " in '" path "'")))))
+      nil))
+
+  ;; Validate the program headers already read from fd, then stage every file-backed load into img.
+  (def- validate-stage ((path str) (img int) (h int) (fd i64)) -> bool (!io !ffi)
+    (let* ((ph (ffi-ptr-add h 64)) (rw (ffi-ptr-add h 3672)) (n (ffi-read-u16 h 56)) (entry (ffi-read-u64 h 3648))
+           (rc (c-validate ph 3584 n (ffi-read-u64 h 3664) 8388608 entry (ffi-read-u64 h 24) rw 24)))
+      (cond
+        ((not (fx= rc 0)) (print-reject rc path h))
+        ((not (fx= (c-stage-segs fd ph n img) 0))
+         (print-err (cat "kvm_boot: ELF64 cannot stage PT_LOAD data in '" path "'"))
+         nil)
+        (t
+         (ffi-write-u64 img 0 entry)
+         (ffi-memcpy (ffi-ptr-add img 1552) rw 24)
+         t))))
+
+  ;; Open and read the headers (bw_elf_prep_hdr reports everything but an open error), then validate and stage.
+  (def- load-image ((path str) (img int) (h int)) -> bool (!io !ffi)
+    (let ((rc (c-prep-hdr path h (ffi-ptr-add h 64) (ffi-ptr-add h 3648) (ffi-ptr-add h 3656) (ffi-ptr-add h 3664))))
+      (cond
+        ((fx> rc 0) (print-err (cat "kvm_boot: open kernel '" path "': " (vblk/err-str rc))) nil)
+        ((fx< rc 0) nil)
+        (t
+         (let* ((fd (ffi-read-i32 h 3656)) (ok (validate-stage path img h fd)))
+           (c-close fd)
+           ok)))))
+
+  ;; Hybrid reset needs exactly one writable file-backed load, strictly between the witness pages.
+  (def- hybrid-image-p ((img int)) -> bool (!io !ffi)
+    (if (and (= (ffi-read-u64 img 1552) 1)
+             (not (fx= (c-hybrid-ok (ffi-read-u64 img 1560) (ffi-read-u64 img 1568)) 0)))
+      t
+      (progn (print-err "kvm_boot: hybrid reset requires one interior ELF writable PT_LOAD") nil)))
+
+  ;; Load path into the zeroed ElfImage of slot and return its entry point. A rejected image returns nil and keeps
+  ;; no staged segment.
+  (def vm-load-elf ((path str) (slot i64) (hybrid i64)) -> (? int) (!io !ffi)
+    (let ((h (scratch)) (img (c-elf-slot slot)))
+      (ffi-memset img 0 1576)
+      (let ((ok (and (load-image path img h) (or (fx= hybrid 0) (hybrid-image-p img)))))
+        (if ok (ffi-read-u64 img 0) (progn (vm-free-elf slot) nil)))))
+
+  ;; Copy the staged image of slot into the VM's RAM, then register one slot, or three for hybrid reset.
+  (def vm-register-ram ((vm int) (slot i64) (hybrid i64)) -> bool (!io !ffi)
+    (let ((img (c-elf-slot slot)) (ram (ffi-read-u64 vm 16)) (region (ffi-ptr-add (scratch) 3696)))
+      (ffi-memset region 0 32)
+      (vm-copy-elf slot ram)
+      (if (not (fx= hybrid 0)) (ffi-memcpy (ffi-ptr-add vm 48) (ffi-ptr-add img 1560) 16) nil)
+      (let ((rc (c-register-ram region (ffi-read-i32 vm 4) ram hybrid (ffi-read-u64 vm 48) (ffi-read-u64 vm 56))))
+        (if (fx= rc 0) t
+          (progn
+            (print-err (cat "kvm_boot: register RAM slot " (str (ffi-read-u32 region 0)) ": " (vblk/err-str (fx- 0 rc))))
+            nil)))))
+
+  ;; Copy staged ELF segments [i..nsegs) from ElfImage into guest RAM.
+  (def- copy-elf-segs ((img int) (ram int) (i i64) (nsegs i64)) -> bool !ffi
+    (if (fx>= i nsegs)
+      t
+      (let* ((off (fx+ 8 (fx* i 24)))
+             (addr (ffi-read-u64 img off))
+             (fsz (ffi-read-u64 img (fx+ off 8)))
+             (data (ffi-read-u64 img (fx+ off 16))))
+        (if (and (> fsz 0) (not (= data 0))) (ffi-memcpy (ffi-ptr-add ram addr) data fsz) nil)
+        (copy-elf-segs img ram (fx+ i 1) nsegs))))
+
+  ;; Unmap staged ELF segment buffers [i..nsegs) from ElfImage.
+  (def- free-elf-segs ((img int) (i i64) (nsegs i64)) -> bool !ffi
+    (if (fx>= i nsegs)
+      t
+      (let* ((off (fx+ 8 (fx* i 24)))
+             (fsz (ffi-read-u64 img (fx+ off 8)))
+             (data (ffi-read-u64 img (fx+ off 16))))
+        (if (not (= data 0)) (c-munmap data fsz) nil)
+        (free-elf-segs img (fx+ i 1) nsegs))))
+
+  ;; Copy the staged ELF segments of slot into guest RAM.
+  (def vm-copy-elf ((slot i64) (ram int)) -> bool !ffi
+    (let* ((img (c-elf-slot slot))
+           (nsegs (ffi-read-u32 img 1544)))
+      (copy-elf-segs img ram 0 (if (fx< nsegs 64) nsegs 64))))
+
+  ;; Free the staged ELF buffers of slot and clear its ElfImage.
+  (def vm-free-elf ((slot i64)) -> bool !ffi
+    (let* ((img (c-elf-slot slot))
+           (nsegs (ffi-read-u32 img 1544)))
+      (free-elf-segs img 0 (if (fx< nsegs 64) nsegs 64))
+      (ffi-memset img 0 1576)
+      t)))

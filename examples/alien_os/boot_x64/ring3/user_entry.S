@@ -1,5 +1,4 @@
-/* UdRegs layout is checked against user_domain.aln. Never use the user's RSP in Ring 0. */
-#include "user_abi.h"
+/* build_boot.aln defines UD_* from the emitted UdEntry/UdRegs layout. Never use the user's RSP in Ring 0. */
 .text
 .global os_enter_user, os_syscall_entry, os_leave_user
 .type os_enter_user,@function

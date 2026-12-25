@@ -2,7 +2,7 @@
 ;; Build the freestanding ELF, its Linux KVM launcher, and the static timing probe behind a fail-closed MIR gate
 ;; (33/33 kernel + 3/3 user leaves on x86-64 and AArch64 under --strict-unpriv, plus 7/7 privileged D4a x86-64
 ;; ISA leaves under dual MIR verification, with canonical wrappers bound to the emitted leaf maps).
-;; Usage: build_boot.aln WORKDIR | build_boot.aln --check-mir WORKDIR [VERIFIER]
+;; Usage: build_boot.aln WORKDIR | build_boot.aln --check-mir WORKDIR [VERIFIER] | build_boot.aln --check-uapi
 
 (import sh :as sh)
 (import str :as s)
@@ -11,6 +11,7 @@
 (import boot_ud_emit :as ud0)
 (import boot_host_emit :as hb0)
 (import boot_warm_emit :as bwe)
+(import user_abi :as abi)
 
 ;; Keeps the source path relative to the checkout, independent of the output directory.
 (def- boot-src () -> str
@@ -22,7 +23,8 @@
     (if (fx= (at r 0) 0) t
       (progn (print-err (cat "FAIL: " (str argv) "\n" (at r 1) (at r 2))) nil))))
 
-;; Enumerate every generated file so a reused directory never supplies an old artifact.
+;; Enumerate every generated file so a reused directory never supplies an old artifact. boot-policy.h is retired:
+;; earlier builds emitted it.
 (def- boot-outputs () -> (list str)
   (list "emitter.aln" "emitter" "kernel-leaves.elf" "kernel-leaves.elf.map" "kernel-leaves.S"
         "user-leaves.elf" "user-leaves.elf.map" "user-leaves.S"
@@ -40,7 +42,8 @@
         "kernel-leaves-x64.mir" "kernel-leaves-a64.mir" "user-leaves-x64.mir" "user-leaves-a64.mir"
         "user-start.o" "user-leaves.o" "kv-svc.o" "kv-svc.elf" "mover-worker.o" "mover-worker.elf"
         "rogue-fault.o" "rogue-fault.elf" "guest.o" "guest-core.o" "user-domain.o" "ud-core.o" "alienfs.o" "boot_entry.o"
-        "user-entry.o" "user-images.o" "kernel-leaves.o" "alienos-x64.elf" "kvm_boot_aln_raw.o" "kb_host_shim.o" "kvm_boot_aln.o" "kvm_boot" "boot_probe"))
+        "user-entry.o" "user-images.o" "kernel-leaves.o" "alienos-x64.elf" "kvm_boot_aln_raw.o" "kb_host_shim.o" "kvm_boot_aln.o"
+        "kvm-boot-faults.o" "kvm-boot-faults.mir" "kvm_boot" "boot_probe"))
 
 ;; Unlink symlinks as well as regular files and attempt every cleanup even if one is blocked.
 ;; sys-unlink returns t on success and nil on failure (rt_b_sys_unlink).
@@ -384,14 +387,16 @@
          (r0/emit-guest-core-obj (cat work "/guest-core.o"))
          (boot-s verifier work (cat src "user_domain.aln") "user-domain" "x86-64-none" (list "--allow-static-mut")
                  (list "--emit-header" (cat work "/user-domain.h") "--emit-struct-defs"))
+         ;; The emitted header asserts each struct layout, including the packed TSS and gate, under the platform C ABI.
          (boot-command (list cc "-std=c11" "-ffreestanding" "-m64" "-Wall" "-Wextra" "-Werror" "-fsyntax-only"
-                             "-iquote" work (cat src "ring3/user_domain.c")) 120)
+                             "-x" "c" (cat work "/user-domain.h")) 120)
          (boot-s verifier work (cat src "user_domain_isa.aln") "user-domain-isa" "x86-64-none" (list "--allow-priv-isa") nil)
          (boot-s verifier work (cat src "boot_entry_s.aln") "boot-entry-s" "x86-64-none" (list "--allow-priv-isa") nil)
          (ud0/emit-ud-core-obj (cat work "/ud-core.o") (cat work "/user-domain.h"))
          (el0/emit-alienfs-obj (cat work "/alienfs.o"))
          (boot-command (list cc "-m64" "-c" (cat src "boot_entry.S") "-o" entry) 120)
-         (boot-command (list cc "-m64" "-c" (cat src "ring3/user_entry.S") "-o" (cat work "/user-entry.o")) 120)
+         (boot-command (append (list cc "-m64" "-c" (cat src "ring3/user_entry.S") "-o" (cat work "/user-entry.o"))
+                               (abi/asm-defines (read-file (cat work "/user-domain.h")))) 120)
          (ud0/emit-user-images-obj work)
          (boot-command (list as "--64" "-I" work "-o" leaves (cat work "/kernel-leaves.S")) 120)
          (boot-command (list as "--64" "-I" work "-o" isa (cat work "/boot-isa.S")) 120)
@@ -405,15 +410,32 @@
                              (cat work "/ud-core.o") (cat work "/alienfs.o"))
                        120))))
 
-;; The slot writer calls the shared span guard, so they form one syscall-enabled
-;; translation unit until call-leaf supports imports. The ELF validator has no grant.
-(def- build-host ((work str) (cc str) (as str) (ld str) (verifier str)) -> bool (!fs-ro !fs !exec !io)
+;; The script runner for the UAPI check: ALIEN_RUN, then the local build, then PATH.
+(def- find-runner () -> (? str) (!fs-ro !exec)
+  (let ((env-r (sh/getenv "ALIEN_RUN")))
+    (cond
+      ((and (stringp env-r) (fx> (len env-r) 0) (sh/exec-p env-r)) env-r)
+      ((sh/exec-p "build/alien-run") "build/alien-run")
+      (t (sh/which "alien-run")))))
+
+;; Check the Linux constants and struct offsets that the launcher modules spell as literals. Require the exact
+;; success line too: a runner that exits 0 without running the checker proves nothing.
+(def- uapi-pins-p ((runner str)) -> bool (!fs-ro !exec !io)
+  (let* ((argv (list runner "--lib-dir" "lib" "examples/alien_os/check_uapi_pins.aln" "boot"))
+         (r (sh/exec-timeout 120 nil argv "")))
+    (if (and (fx= (at r 0) 0) (equal (s/rstrip-nl (at r 1)) "[PASS] check_uapi_pins: 180 pins")) t
+      (progn (print-err (cat "FAIL: UAPI pins: " (str argv) " rc=" (str (at r 0)) "\n" (at r 1) (at r 2))) nil))))
+
+;; The slot writer calls the shared span guard, so both compile as one syscall-enabled
+;; translation unit. The ELF validator has no grant.
+(def- build-host ((work str) (cc str) (as str) (ld str) (verifier str) (runner str)) -> bool (!fs-ro !fs !exec !io)
   (let ((raw-o (cat work "/kvm_boot_aln_raw.o"))
         (shim-o (cat work "/kb_host_shim.o"))
         (aln-o (cat work "/kvm_boot_aln.o"))
         (wl-o (cat work "/boot-warm-leaves.o"))
         (we-o (cat work "/boot-warm-entry.o")))
-    (and (verify-dump verifier (cat work "/boot-warm-leaves.x64.airdump") 18 "warm x86-64")
+    (and (uapi-pins-p runner)
+         (verify-dump verifier (cat work "/boot-warm-leaves.x64.airdump") 18 "warm x86-64")
          (verify-dump verifier (cat work "/boot-warm-leaves.a64.mir") 18 "warm AArch64")
          (boot-command (list as "--64" "-I" work "-o" wl-o (cat work "/boot-warm-leaves.S")) 120)
          (bwe/emit-boot-warm-entry-obj we-o)
@@ -421,8 +443,7 @@
          (let ((policy (cat work "/boot-policy.aln")))
            (write-file policy (cat (read-file (cat (boot-src) "kvm_boot_policy.aln")) "\n"
                                    (read-file (cat (boot-src) "boot_slots.aln"))))
-           (boot-s verifier work policy "boot-policy" "x86-64-linux" (list "--allow-syscall")
-                   (list "--emit-header" (cat work "/boot-policy.h"))))
+           (boot-s verifier work policy "boot-policy" "x86-64-linux" (list "--allow-syscall") nil))
          (boot-command (list ld "-r" "-o" (cat work "/boot-host.o") we-o wl-o
                              (cat work "/boot-elf.o") (cat work "/boot-policy.o")) 120)
          (boot-command (list "build/alien" "-O2" "--strict-types" "--lib-dir" (boot-src)
@@ -430,9 +451,8 @@
                        120)
          (hb0/emit-kb-host-shim-obj shim-o)
          (boot-command (list ld "-r" "-o" aln-o raw-o shim-o (cat work "/boot-host.o")) 120)
-         (boot-command (list cc "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" "-iquote" work aln-o
-                             (cat (boot-src) "kvm_boot.c") "-lm" "-o" (cat work "/kvm_boot"))
-                       120)
+         (boot-s verifier work (cat (boot-src) "kvm_boot_faults.aln") "kvm-boot-faults" "x86-64-linux" nil nil)
+         (boot-command (list cc aln-o (cat work "/kvm-boot-faults.o") "-lm" "-o" (cat work "/kvm_boot")) 120)
          (boot-s verifier work (cat (boot-src) "boot_probe.aln") "boot-probe" "x86-64-linux" (list "--allow-syscall") nil)
          (boot-command (list cc "-m64" "-nostdlib" "-static" "-no-pie" "-Wl,--build-id=none"
                              (cat (boot-src) "boot_probe.S") (cat work "/boot-probe.o") "-o" (cat work "/boot_probe"))
@@ -440,33 +460,44 @@
 
 ;; Compile only after every stale output has been cleared, including on missing prerequisites (exit 77 skips).
 (def- build-clean ((work str) (verifier str)) -> i64 (!fs-ro !fs !io !exec)
-  (let ((cc (sh/which "cc")) (as (sh/which "as")) (ld (sh/which "ld")))
+  (let ((cc (sh/which "cc")) (as (sh/which "as")) (ld (sh/which "ld")) (runner (find-runner)))
     (cond
       ((not (rm-stale work (boot-outputs) t)) 1)
       ((not (sh/exec-p "build/alien-compiler"))
        (print "[SKIP] boot build: build/alien-compiler not found") 77)
       ((not (sh/exec-p "build/alien"))
        (print "[SKIP] boot build: build/alien not found") 77)
+      ((not runner) (print "[SKIP] boot build: alien-run not found") 77)
       ((not (sh/exec-p verifier)) (print-err (cat "FAIL: MIR gate verifier not found: " verifier)) 1)
       ((not cc) (print "[SKIP] boot build: cc not found") 77)
       ((not as) (print "[SKIP] boot build: as not found") 77)
       ((not ld) (print "[SKIP] boot build: ld not found") 77)
       ((not (sh/sys-which "timeout")) (print "[SKIP] boot build: timeout not found") 77)
       ((and (build-emitter work) (mir-gate work verifier) (build-users work cc as ld verifier)
-            (build-guest work cc as ld verifier) (build-host work cc as ld verifier)) 0)
+            (build-guest work cc as ld verifier) (build-host work cc as ld verifier runner)) 0)
       (t (rm-stale work (boot-outputs) t) 1))))
 
 ;; Use absolute output paths when invoking the emitter or checking existing artifacts.
 (def- abs-work ((path str)) -> str !fs-ro
   (if (s/starts-with path "/") path (cat (sys-getcwd) "/" path)))
 
-;; Check existing artifacts without rewriting them, or perform a clean, gated build.
+;; Run only the UAPI check of the build: 0 when every pin holds, 1 on a mismatch, 77 without a runner or cc.
+(def- check-uapi () -> i64 (!fs-ro !io !exec)
+  (let ((runner (find-runner)))
+    (cond
+      ((not runner) (print "[SKIP] boot build: alien-run not found") 77)
+      ((not (sh/which "cc")) (print "[SKIP] boot build: cc not found") 77)
+      ((uapi-pins-p runner) (print "UAPI-GATE PASS") 0)
+      (t 1))))
+
+;; Check existing artifacts or the host headers without writing anything, or perform a clean, gated build.
 (def xa-cli-main () -> i64 (!fs-ro !fs !io !exec)
   (let* ((args (cdr (sys-argv))) (n (length args)) (verifier "build/alien-ir-verify"))
     (cond
       ((and (or (fx= n 2) (fx= n 3)) (equal (car args) "--check-mir"))
        (if (mir-gate (abs-work (cadr args)) (if (fx= n 3) (nth 2 args) verifier)) 0 1))
+      ((and (fx= n 1) (equal (car args) "--check-uapi")) (check-uapi))
       ((or (not (fx= n 1)) (s/starts-with (car args) "-") (equal (car args) "") (equal (car args) "/"))
-       (print-err "usage: build_boot.aln WORKDIR | build_boot.aln --check-mir WORKDIR [VERIFIER]") 2)
+       (print-err "usage: build_boot.aln WORKDIR | build_boot.aln --check-mir WORKDIR [VERIFIER] | build_boot.aln --check-uapi") 2)
       ((not (sh/mkdir-p (car args))) (print-err "FAIL: cannot create work directory") 1)
       (t (build-clean (abs-work (car args)) verifier)))))

@@ -8,7 +8,7 @@ Machine-checked **Init-only Lean 4.36.0** formal verification suite for the Alie
   - **Hand-written Init-only proof suite** (`bench/verify/os/*.lean`, 6 modules): **215 public theorems** (**389 total** including 174 `private` helpers), covering **38/38 headline invariants**, with `0 sorry`, `0 sorryAx`, and `0` warnings.
   - **Exact declaration enforcement:** the gate enforces exact counts, requires all headline names and the public T23..T26, T27..T30, T31..T34, and T35..T38 witnesses, and matches all **215/215** public declarations to their `#print axioms` reports by name and order.
   - **Drift checks:** the runner verifies 16 inventory claims across this guide, the OS [design](designs/os/alien-os-design.md), [API](os.md), [example README](../examples/alien_os/README.md), and broader proof summaries.
-  - **Implementation anchors:** the runner requires 427 whitespace-normalized source fragments covering T19..T38; the T35..T38 pins quote whole definitions or guards with their neighbors, never test assertions. These pins catch source edits; they do not establish binary refinement.
+  - **Implementation anchors:** the runner requires 435 whitespace-normalized source fragments covering T19..T38; the T35..T38 pins quote whole definitions or guards with their neighbors, never test assertions. These pins catch source edits; they do not establish binary refinement.
   - **Direct Alien-to-Lean extraction** ([`bench/verify/os/os_spec_extract.aln`](../bench/verify/os/os_spec_extract.aln)):
     - **22 pure (`--caps none`) contracts** discharged by **22 contract theorems** (`0 sorry`) via `build/alien --verify`.
     - **231 VCs / 169 kernel certificates** via `build/alien --verify-native`.
@@ -215,7 +215,7 @@ Four headline theorems formalize the Typed Alien-S Layer-0 leaves in [`tests/ali
   - Every admitted RX/TX descriptor byte lies in `[net_base + 0x1000, net_base + 0x43000)`, and the offset-first aperture check uses the same captured address and length as packet access.
   - A malformed descriptor or ring fault latches `DEVICE_NEEDS_RESET` and the host's `broken` flag; nonreset status writes preserve the latch, subsequent processing touches no guest RAM while set, and a status-zero reset clears device status without clearing the host flag.
 - **T29 ([`kvm_io_policy_hybrid_partition_sound`](../bench/verify/os/KernelInvariants.lean#L4185)):**
-  - Boot's [`boot_io_allowed`](../examples/alien_os/boot_x64/kvm_boot_policy.h#L7) and SMP+Net's [`handle_io`](../examples/alien_os/smp_net_x64/kvm_smp_net.c#L235) admit only COM1 (byte-wide, plus boot's negotiated THR extension with DLAB clear) and a single 16-bit ACPI OUT.
+  - Boot's [`boot_port_allowed`](../examples/alien_os/boot_x64/kvm_boot_policy.aln#L3) and SMP+Net's [`handle_io`](../examples/alien_os/smp_net_x64/kvm_smp_net.c#L235) admit only COM1 (byte-wide, plus boot's negotiated THR extension with DLAB clear) and a single 16-bit ACPI OUT.
   - Widened `uint64_t` multiplication (`count` in boot, `size` in SMP+Net) prevents overflow and keeps payloads past the `kvm_run` header within its mmap.
   - The hybrid slot check guarantees a page-aligned, nonempty, pairwise-disjoint partition of `[0, 8 MiB)`, with two dirty-logged ranges flanking the hot RW slot.
 - **T30 ([`snapshot_delegation_forest_epochs_sound`](../bench/verify/os/KernelInvariants.lean#L4337)):**
@@ -234,7 +234,7 @@ Four headline theorems formalize the Typed Alien-S Layer-0 leaves in [`tests/ali
   - Only the original endpoint can replay its byte-identical latest request; a foreign endpoint or altered bytes for that ID receive `-4`, and valid older requests receive `-2`, never running the handler or mutating state.
   - [`os-service-read`](../lib/os/service.aln#L283) returns exact cached bytes to the original endpoint for any retained ID, and `-2` with no bytes to foreign callers.
 - **T33 ([`elf64_pre_kvm_entry_page_sound`](../bench/verify/os/KernelInvariants.lean#L4822)):**
-  - Density's [`k4h_elf_validate`](../bench/alien_os/density/kvm_host_leaves.aln#L595) and boot's [`elf64_load_image`](../examples/alien_os/boot_x64/kvm_boot_elf.h#L41) require readable, identity-linked loads with file/virtual alignment congruent modulo 4096, forbidding W+X on any physical page even across byte-disjoint loads.
+  - Density's [`k4h_elf_validate`](../bench/alien_os/density/kvm_host_leaves.aln#L595) and boot's [`validate-stage`](../examples/alien_os/boot_x64/kvm_boot_elf.aln#L62) require readable, identity-linked loads with file/virtual alignment congruent modulo 4096, forbidding W+X on any physical page even across byte-disjoint loads.
   - Inclusive PFNs `[p_paddr / 4096, (p_paddr + p_memsz - 1) / 4096]` exclude page 0 and each loader's reserved regions (density control/sample/stack/heap, or boot PVH/witness pages).
   - The entry point must lie inside file-backed bytes of a readable, executable load, not merely within its memory span.
 - **T34 ([`k4_io_payload_entry_flags_sound`](../bench/verify/os/KernelInvariants.lean#L4889)):**

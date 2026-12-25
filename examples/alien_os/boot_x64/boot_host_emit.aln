@@ -43,7 +43,8 @@
           (a/x-mov-imm32 184 2147483655) (a/bs (list 15 162)) ;; cpuid(0x80000007)
           (a/bs (list 193 234 8 131 226 1 137 208 91 195))    ;; (edx >> 8) & 1
           (a/lbl "tsc_0") (a/bs (list 49 192 91 195))
-          ;; kb_elf_slot(slot=edi) -> &g_elf_slots[slot<3 ? slot : 3] (bss+16, stride 1576)
+          ;; kb_elf_slot(slot=edi) -> &g_elf_slots[slot<3 ? slot : 3] (bss+16, stride 1576);
+          ;; kvm_boot_elf.aln keeps its 3728 B loader scratch right after slot 3 (bss+6320)
           (a/lbl "kb_elf_slot")
           (a/bs (list 131 255 3 184 3 0 0 0 15 66 199         ;; eax = ((u32)edi < 3) ? edi : 3
                       72 105 192 40 6 0 0))                   ;; rax *= 1576
@@ -163,4 +164,4 @@
            (s0 (list (vec "" 0 3 3 0 0) (vec "" 0 3 2 0 0)
                      (vec "" 0 3 1 0 0) (vec "" 0 0 0 0 0)))
            (syms (reverse (a/push-exp-syms exps (at lnk 2) (len tx) (a/push-ext-syms ext s0)))))
-      (a/write-elf-obj out-path tx ro 6320 8 ".bss.cold" 0 1 rt syms 4))))
+      (a/write-elf-obj out-path tx ro 10048 8 ".bss.cold" 0 1 rt syms 4))))
