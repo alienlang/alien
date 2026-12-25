@@ -6,6 +6,11 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
 
 ## Unreleased
 
+- Added [`--error-format=json`](cli-and-tooling.md) backed by pure
+  [`lib/devtools_mods/diag_json.aln`](../lib/devtools_mods/diag_json.aln) for structured RFC 8259 UTF-8
+  compiler/CLI diagnostics, isolated process-group deadline reaping in
+  [`lib/devtools_mods/proc_group.aln`](../lib/devtools_mods/proc_group.aln), and pure-Alien RGB8/RGBA8 visual QA
+  metrics in [`lib/devtools_mods/image_qa.aln`](../lib/devtools_mods/image_qa.aln).
 - Moved the [ABBA benchmark of AlienVLM against PyTorch](ml-vlm.md#abba-benchmark-against-pytorch) orchestration from
   Python to Alien (`run_a100_abba.aln` + capability-free `run_a100_abba_core.aln`) and shrunk `run_a100_abba.py` in
   place to the thin PyTorch/Transformers rival probe invoked by default (with `--py-bin`/`--pt-script` or `--pt-bin`

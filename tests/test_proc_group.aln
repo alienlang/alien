@@ -1,0 +1,537 @@
+#!/usr/bin/env alien-run
+;;; tests/test_proc_group.aln -- Unit and E2E tests for lib/devtools_mods/proc_group.aln.
+
+(import proc_group :as pg)
+(import result :as res)
+(import sh :as sh)
+
+;; Fail loudly when boolean condition cond-val is false.
+(def- assert-true ((name str) (cond-val bool)) -> bool
+  (if cond-val
+    t
+    (error (cat "ASSERTION FAILED (" name ")"))))
+
+;; Fail loudly when two values are not structurally equal.
+(def- (assert-eq a b) ((name str) (want a) (got b)) -> bool
+  (if (equal want got)
+    t
+    (error (cat "ASSERTION FAILED (" name "): want=" (format-sexp want) " got=" (format-sexp got)))))
+
+;; Strip trailing CR/LF from a single-line output string.
+(def- strip-nl ((s str)) -> str
+  (let ((n (len s)))
+    (cond
+      ((and (fx> n 0) (or (fx= (at s (fx- n 1)) 10) (fx= (at s (fx- n 1)) 13)))
+       (strip-nl (sub s 0 (fx- n 1))))
+      (t s))))
+
+;; Unwrap res/Ok ProcResult or fail the test with the error string.
+(def- expect-ok ((label str) (r (res/Result pg/ProcResult str))) -> pg/ProcResult
+  (match r
+    ((res/Ok v) v)
+    ((res/Err e) (error (cat "ASSERTION FAILED (" label "): expected Ok, got Err: " e)))))
+
+;; Assert res/Err whose error message contains needle.
+(def- expect-err ((label str) (r (res/Result pg/ProcResult str)) (needle str)) -> bool
+  (match r
+    ((res/Ok v) (error (cat "ASSERTION FAILED (" label "): expected Err, got Ok rc=" (str (pg/procresult-exit-code v)))))
+    ((res/Err e)
+     (assert-true (cat label ": err contains '" needle "', got '" e "'")
+                  (fx>= (string-find e needle 0) 0)))))
+
+;; Assert resolve-trusted-exe returns Err whose message contains needle.
+(def- expect-str-err ((label str) (r (res/Result str str)) (needle str)) -> bool
+  (match r
+    ((res/Ok v) (error (cat "ASSERTION FAILED (" label "): expected Err, got Ok=" v)))
+    ((res/Err e)
+     (assert-true (cat label ": err contains '" needle "', got '" e "'")
+                  (fx>= (string-find e needle 0) 0)))))
+
+;; Test clean runs: exit 0, non-zero exit, stdout/stderr, stdin piping, cwd, and env overrides.
+(def- test-clean-runs () -> bool (!io !fs !exec !try)
+  (let* ((r1 (expect-ok "echo" (pg/run (list "/bin/sh" "-c" "printf 'out1'; printf 'err1' >&2; exit 0") 5000)))
+         (_1 (assert-eq "echo rc" 0 (pg/procresult-exit-code r1)))
+         (_2 (assert-eq "echo timed-out" nil (pg/procresult-timed-out r1)))
+         (_3 (assert-eq "echo sigkilled" nil (pg/procresult-sigkilled r1)))
+         (_4 (assert-eq "echo stdout" "out1" (pg/procresult-stdout r1)))
+         (_5 (assert-eq "echo stderr" "err1" (pg/procresult-stderr r1)))
+         ;; Non-zero exit code preserved.
+         (r2 (expect-ok "nonzero" (pg/run (list "/bin/sh" "-c" "exit 7") 5000)))
+         (_6 (assert-eq "nonzero rc" 7 (pg/procresult-exit-code r2)))
+         (_7 (assert-eq "nonzero timed-out" nil (pg/procresult-timed-out r2)))
+         ;; Stdin piping preserved across setsid background launch.
+         (o3 (pg/with-stdin (pg/with-timeout (pg/default-opts) 5000) "stdin-payload-42\n"))
+         (r3 (expect-ok "stdin" (pg/run-opts (list "/bin/cat") o3)))
+         (_8 (assert-eq "stdin rc" 0 (pg/procresult-exit-code r3)))
+         (_9 (assert-eq "stdin echoed" "stdin-payload-42\n" (pg/procresult-stdout r3))))
+    (sh/with-temp-dir "pg_cwd_env_"
+      (lambda ((dir str)) -> bool
+        (let* ((o4 (pg/with-env (pg/with-cwd (pg/with-timeout (pg/default-opts) 5000) dir)
+                                (list (cons "PG_TEST_KEY" "hello-env") (cons "PG_UNSET_KEY" nil))))
+               (r4 (expect-ok "cwd+env"
+                     (pg/run-opts (list "/bin/sh" "-c" "printf '%s|%s|%s' \"$(pwd -P)\" \"$PG_TEST_KEY\" \"${PG_UNSET_KEY:-unset}\"") o4)))
+               (want-cwd (or (sh/realpath dir) dir)))
+          (assert-eq "cwd+env rc" 0 (pg/procresult-exit-code r4))
+          (assert-eq "cwd+env out" (cat want-cwd "|hello-env|unset") (pg/procresult-stdout r4)))))))
+
+;; Test hard timeout reaping with a stubborn grandchild trapping SIGTERM (verifying SIGKILL escalation + 0 orphans).
+(def- test-timeout-reaps-grandchildren () -> bool (!io !fs !exec !try)
+  (sh/with-temp-dir "pg_orphan_"
+    (lambda ((dir str)) -> bool
+      (let* ((pid-file (cat dir "/gc.pid"))
+             ;; Child spawns a grandchild that ignores SIGTERM and sleeps 30s; parent waits on it.
+             (script (cat "(/bin/sh -c 'trap \"\" TERM; /bin/sleep 30' >/dev/null 2>&1) & "
+                          "gc=$!; printf '%s\\n' \"$gc\" > \"$1\"; wait \"$gc\""))
+             (opts (pg/with-grace (pg/with-timeout (pg/default-opts) 200) 150))
+             (r (expect-ok "timeout-orphan" (pg/run-opts (list "/bin/sh" "-c" script "_" pid-file) opts)))
+             (gc-pid (strip-nl (read-file pid-file)))
+             ;; Give kernel a brief moment to finalize process table cleanup, then probe kill -0.
+             (_sl (sys-exec (list "/bin/sleep" "0.05") ""))
+             (alive (sys-exec (list "/bin/kill" "-0" gc-pid) "")))
+        (assert-eq "timeout-orphan timed-out" t (pg/procresult-timed-out r))
+        (assert-eq "timeout-orphan sigkilled" t (pg/procresult-sigkilled r))
+        (assert-true "timeout-orphan gc-pid recorded" (fx> (len gc-pid) 0))
+        (assert-true "timeout-orphan grandchild reaped (0 orphans)" (not (fx= (car alive) 0)))))))
+
+;; Repeat string s n times in O(n * len(s)) using a list accumulator.
+(def- repeat-str ((s str) (n i64) (acc (list str))) -> str
+  (if (fx<= n 0)
+    (bytes-concat acc)
+    (repeat-str s (fx- n 1) (cons s acc))))
+
+;; Resolve the current test binary path via /proc/self/exe.
+(def- get-self-exe () -> str (!fs-ro !try)
+  (let* ((rl (xa-try (lambda () (sys-readlink "/proc/self/exe"))))
+         (self-exe (if (and (eq (at rl 0) 'ok) (stringp (at rl 1))) (at rl 1) "")))
+    (assert-true "resolved /proc/self/exe" (fx> (len self-exe) 0))
+    self-exe))
+
+;; Test graceful timeout reaping where child exits on SIGTERM (exit 0 or 143) with sigkilled=nil (no zombie false positive),
+;; and contrast with a child trapping SIGTERM where SIGKILL is required (exit 137, sigkilled=t).
+(def- test-graceful-sigterm-timeout () -> bool (!io !fs !exec !try)
+  (let* ((opts1 (pg/with-grace (pg/with-timeout (pg/default-opts) 150) 800))
+         (r1 (expect-ok "graceful-term-trap"
+               (pg/run-opts (list "/bin/sh" "-c" "trap 'exit 0' TERM; /bin/sleep 30 & wait") opts1)))
+         (_1 (assert-eq "graceful-term-trap timed-out" t (pg/procresult-timed-out r1)))
+         (_2 (assert-eq "graceful-term-trap not sigkilled" nil (pg/procresult-sigkilled r1)))
+         ;; Direct child killed by SIGTERM (wait status 143) with no survivors -> sigkilled MUST be nil.
+         (opts2 (pg/with-grace (pg/with-timeout (pg/default-opts) 150) 500))
+         (r2 (expect-ok "sigterm-143" (pg/run-opts (list "/bin/sleep" "30") opts2)))
+         (_3 (assert-eq "sigterm-143 timed-out" t (pg/procresult-timed-out r2)))
+         (_4 (assert-eq "sigterm-143 exit-code" 143 (pg/procresult-exit-code r2)))
+         (_5 (assert-eq "sigterm-143 sigkilled=nil" nil (pg/procresult-sigkilled r2)))
+         ;; Child ignoring SIGTERM (long sleep 30) requires SIGKILL -> exit-code 137 and sigkilled=t.
+         (opts3 (pg/with-grace (pg/with-timeout (pg/default-opts) 250) 100))
+         (r3 (expect-ok "sigkill-137-sleep30"
+               (pg/run-opts (list "/bin/sh" "-c" "trap '' TERM; exec /bin/sleep 30") opts3)))
+         (el3 (pg/procresult-elapsed-ms r3))
+         (_6 (assert-eq "sigkill-137-sleep30 timed-out" t (pg/procresult-timed-out r3)))
+         (_7 (assert-eq "sigkill-137-sleep30 exit-code" 137 (pg/procresult-exit-code r3)))
+         (_8 (assert-eq "sigkill-137-sleep30 sigkilled=t" t (pg/procresult-sigkilled r3)))
+         (_9 (assert-true (cat "sigkill-137-sleep30 O(1) grp_live_p <1500ms (got " (str el3) "ms)") (fx< el3 1500)))
+         ;; Dedicated `trap '' TERM; exec /bin/sleep 2` (timeout=150, grace=100) regression.
+         (opts4 (pg/with-grace (pg/with-timeout (pg/default-opts) 150) 100))
+         (r4 (expect-ok "sigkill-137-sleep2"
+               (pg/run-opts (list "/bin/sh" "-c" "trap '' TERM; exec /bin/sleep 2") opts4)))
+         (el4 (pg/procresult-elapsed-ms r4))
+         (_10 (assert-eq "sigkill-137-sleep2 timed-out" t (pg/procresult-timed-out r4)))
+         (_11 (assert-eq "sigkill-137-sleep2 exit-code" 137 (pg/procresult-exit-code r4)))
+         (_12 (assert-eq "sigkill-137-sleep2 sigkilled=t" t (pg/procresult-sigkilled r4)))
+         (_13 (assert-true (cat "sigkill-137-sleep2 O(1) grp_live_p <1200ms (got " (str el4) "ms)") (fx< el4 1200))))
+    t))
+
+;; Test hard wall-clock deadline return when a detached setsid descendant holds stdout/stderr OR 128 KiB stdin open.
+(def- test-pipe-holding-detached-descendant () -> bool (!io !fs !exec !try)
+  (sh/with-temp-dir "pg_detach_"
+    (lambda ((dir str)) -> bool
+      (let* ((pid-file (cat dir "/detach.pid"))
+             (script (cat "setsid /bin/sh -c 'printf \"%s\\n\" \"$$\" > \"$1\"; exec /bin/sleep 4' _ \"$1\" & "
+                          "printf 'before-detach'; /bin/sleep 30"))
+             (opts (pg/with-grace (pg/with-timeout (pg/default-opts) 300) 150))
+             (r (expect-ok "detached-pipe" (pg/run-opts (list "/bin/sh" "-c" script "_" pid-file) opts)))
+             (elapsed (pg/procresult-elapsed-ms r))
+             (_clean (if (not (null (sys-lstat pid-file)))
+                       (let ((dpid (strip-nl (read-file pid-file))))
+                         (if (fx> (len dpid) 0) (sys-exec (list "/bin/kill" "-KILL" dpid) "") nil))
+                       nil))
+             (_1 (assert-eq "detached timed-out" t (pg/procresult-timed-out r)))
+             (_2 (assert-true (cat "detached returns <2500ms (got " (str elapsed) "ms, NOT 4000ms)") (fx< elapsed 2500)))
+             (_3 (assert-true "detached captured stdout" (fx>= (string-find (pg/procresult-stdout r) "before-detach" 0) 0)))
+             ;; 128 KiB file-backed stdin + detached `setsid -f /bin/sleep 6; exec /bin/sleep 30` MUST return < 2.5s!
+             (pid-file2 (cat dir "/detach_stdin.pid"))
+             (big-in (repeat-str "0123456789abcdef" 8192 nil))
+             (script2 (cat "setsid -f /bin/sh -c 'printf \"%s\\n\" \"$$\" > \"$1\"; exec /bin/sleep 6' _ \"$1\"; "
+                           "exec /bin/sleep 30"))
+             (opts2 (pg/with-stdin (pg/with-grace (pg/with-timeout (pg/default-opts) 250) 150) big-in))
+             (r2 (expect-ok "detached-128k-stdin" (pg/run-opts (list "/bin/sh" "-c" script2 "_" pid-file2) opts2)))
+             (elapsed2 (pg/procresult-elapsed-ms r2))
+             (_clean2 (if (not (null (sys-lstat pid-file2)))
+                        (let ((dpid2 (strip-nl (read-file pid-file2))))
+                          (if (fx> (len dpid2) 0) (sys-exec (list "/bin/kill" "-KILL" dpid2) "") nil))
+                        nil))
+             (_4 (assert-eq "detached-128k-stdin timed-out" t (pg/procresult-timed-out r2)))
+             (_5 (assert-true (cat "detached-128k-stdin returns <2500ms (got " (str elapsed2) "ms, NOT 6000ms)")
+                              (fx< elapsed2 2500))))
+        t))))
+
+;; Single worker probe for 20-way parallel short-deadline contention test.
+(def- run-deadline-probe ((ms-str str)) -> i64 (!io !fs !exec !try)
+  (let* ((ms (if (equal ms-str "200") 200 150))
+         (opts (pg/with-grace (pg/with-timeout (pg/default-opts) ms) 200))
+         (r (expect-ok "parallel-deadline" (pg/run-opts (list "/bin/sleep" "6") opts)))
+         (el (pg/procresult-elapsed-ms r)))
+    (assert-eq "parallel-deadline timed-out" t (pg/procresult-timed-out r))
+    (assert-eq "parallel-deadline sigkilled=nil" nil (pg/procresult-sigkilled r))
+    (assert-true (cat "parallel-deadline not late (<4500ms, got " (str el) "ms)") (fx< el 4500))
+    0))
+
+;; Stress test: 20 parallel short-deadline (150-200 ms) runs against `sleep 4` confirming 0/20 late.
+(def- test-parallel-deadline-contention () -> bool (!io !fs !exec !try)
+  (let* ((self-exe (get-self-exe))
+         (par-sh (cat "pids=''; fail=0; i=0; "
+                      "while [ \"$i\" -lt 20 ]; do "
+                      "  if [ $((i % 2)) -eq 0 ]; then ms=150; else ms=200; fi; "
+                      "  \"$1\" --deadline-probe \"$ms\" & pids=\"$pids $!\"; i=$((i + 1)); "
+                      "done; "
+                      "for p in $pids; do wait \"$p\" || fail=$((fail + 1)); done; "
+                      "exit \"$fail\""))
+         (ex (sys-exec (list "/bin/sh" "-c" par-sh "_" self-exe) "")))
+    (assert-eq (cat "20 parallel short-deadline runs: 0/20 late (err=" (nth 2 ex) ")") 0 (car ex))))
+
+;; Test '=' in executable path with with-env (trusted tool runs, untrusted 0777 arg never runs, no env dump).
+(def- test-equals-in-exe-with-env () -> bool (!io !fs !exec !try)
+  (sh/with-temp-dir "pg_eqexe_"
+    (lambda ((dir str)) -> bool
+      (let* ((eq-bin (cat dir "/run=tool"))
+             (evil-arg (cat dir "/evil_0777.sh"))
+             (canary (cat dir "/evil.canary"))
+             (_w1 (write-file eq-bin "#!/bin/sh\nprintf 'EQ_OK:%s:%s' \"$PG_EQ_ENV\" \"$1\"\n"))
+             (_c1 (sys-exec (list "/bin/chmod" "0755" eq-bin) ""))
+             (_w2 (write-file evil-arg (cat "#!/bin/sh\necho PWN > \"" canary "\"\n")))
+             (_c2 (sys-exec (list "/bin/chmod" "0777" evil-arg) ""))
+             (opts (pg/with-env (pg/with-timeout (pg/default-opts) 5000)
+                                (list (cons "PG_EQ_ENV" "ok42"))))
+             ;; 1. With untrusted 0777 script as argv[1]: GNU env must NOT treat eq-bin as assignment and exec evil-arg!
+             (r1 (expect-ok "eq-exe with arg" (pg/run-opts (list eq-bin evil-arg) opts)))
+             (_1 (assert-eq "eq-exe rc" 0 (pg/procresult-exit-code r1)))
+             (_2 (assert-eq "eq-exe stdout" (cat "EQ_OK:ok42:" evil-arg) (pg/procresult-stdout r1)))
+             (_3 (assert-true "untrusted 0777 arg never executed" (null (sys-lstat canary))))
+             ;; 2. With no extra args: GNU env must NOT dump environment to stdout!
+             (r2 (expect-ok "eq-exe no args" (pg/run-opts (list eq-bin) opts)))
+             (_4 (assert-eq "eq-exe no-arg rc" 0 (pg/procresult-exit-code r2)))
+             (_5 (assert-eq "eq-exe no-arg stdout" "EQ_OK:ok42:" (pg/procresult-stdout r2))))
+        t))))
+
+;; Hostile-environment self-probe invoked inside bash with exported BASH_FUNC kill/printf, CDPATH, and poisoned/empty PATH.
+(def- run-hostile-probe ((dir str)) -> i64 (!io !fs !exec !try)
+  (let* ((sub-dir (cat dir "/target_cwd"))
+         (want-cwd (or (sh/realpath sub-dir) sub-dir))
+         (o-cd (pg/with-cwd (pg/with-timeout (pg/default-opts) 5000) sub-dir))
+         (r-cd (expect-ok "hostile cwd" (pg/run-opts (list "/bin/sh" "-c" "printf 'CWD:%s' \"$(pwd -P)\"") o-cd)))
+         (_1 (assert-eq "hostile cwd rc" 0 (pg/procresult-exit-code r-cd)))
+         (_2 (assert-eq "hostile cwd out" (cat "CWD:" want-cwd) (pg/procresult-stdout r-cd)))
+         ;; Deadline MUST still fire via trusted /usr/bin/sleep and real builtin kill despite fake/missing PATH & BASH_FUNC!
+         (o-to (pg/with-grace (pg/with-timeout (pg/default-opts) 150) 100))
+         (r-to (expect-ok "hostile timeout" (pg/run-opts (list "/bin/sh" "-c" "/bin/sleep 30") o-to)))
+         (_3 (assert-eq "hostile timeout fired" t (pg/procresult-timed-out r-to))))
+    0))
+
+;; Probe invoked with exported BASH_FUNC_true%% to verify zero delay and zero execution.
+(def- run-true-hijack-probe () -> i64 (!io !fs !exec !try)
+  (let* ((o-fast (pg/with-timeout (pg/default-opts) 5000))
+         (r-fast (expect-ok "true-hijack fast" (pg/run-opts (list "/bin/sh" "-c" "exit 0") o-fast)))
+         (_1 (assert-eq "true-hijack fast rc" 0 (pg/procresult-exit-code r-fast)))
+         (_2 (assert-true (cat "true-hijack fast not delayed (<1200ms, got " (str (pg/procresult-elapsed-ms r-fast)) "ms)")
+                          (fx< (pg/procresult-elapsed-ms r-fast) 1200)))
+         (o-to (pg/with-grace (pg/with-timeout (pg/default-opts) 150) 150))
+         (r-to (expect-ok "true-hijack timeout" (pg/run-opts (list "/bin/sleep" "4") o-to)))
+         (_3 (assert-eq "true-hijack timeout fired" t (pg/procresult-timed-out r-to)))
+         (_4 (assert-true (cat "true-hijack 150ms not delayed (<1500ms, got " (str (pg/procresult-elapsed-ms r-to)) "ms)")
+                          (fx< (pg/procresult-elapsed-ms r-to) 1500))))
+    0))
+
+;; Test supervisor immunity to missing sleep in PATH, fake 0777 sleep in PATH, exported BASH_FUNC kill/printf/true, and CDPATH.
+(def- test-hostile-supervisor-env () -> bool (!io !fs !exec !try)
+  (sh/with-temp-dir "pg_hostile_"
+    (lambda ((dir str)) -> bool
+      (let* ((fakebin (cat dir "/fakebin"))
+             (target-cwd (cat dir "/target_cwd"))
+             (cdpath-dir (cat dir "/cdpath_decoy"))
+             (canary-sleep (cat dir "/sleep.canary"))
+             (canary-func (cat dir "/func.canary"))
+             (canary-true (cat dir "/true.canary"))
+             (_m1 (sys-exec (list "/bin/mkdir" "-p" fakebin target-cwd cdpath-dir) ""))
+             (_w1 (write-file (cat fakebin "/sleep") (cat "#!/bin/sh\necho FAKE_SLEEP > \"" canary-sleep "\"\nexit 0\n")))
+             (_c1 (sys-exec (list "/bin/chmod" "0777" (cat fakebin "/sleep")) ""))
+             (_chk-miss (expect-str-err "missing trusted tool fails closed"
+                                        (pg/resolve-trusted-exe "no_such_sleep_tool_xyz") "not found"))
+             (self-exe (get-self-exe))
+             (bash-script
+               (cat "export PG_CANARY_FUNC=\"$1\"; "
+                    "kill() { echo HIJACK_KILL > \"$PG_CANARY_FUNC\"; }; "
+                    "printf() { echo HIJACK_PRINTF > \"$PG_CANARY_FUNC\"; }; "
+                    "export -f kill printf; "
+                    "export CDPATH=\"$2\"; "
+                    "export PATH=\"$3\"; "
+                    "exec \"$4\" --hostile-probe \"$5\""))
+             ;; Run 1: fake 0777 sleep in PATH + exported BASH_FUNC kill/printf + CDPATH.
+             (ex1 (sys-exec (list "/bin/bash" "-c" bash-script "_" canary-func cdpath-dir fakebin self-exe dir) ""))
+             (_1 (assert-eq (cat "hostile fake-sleep run rc=0 (err=" (nth 2 ex1) ")") 0 (car ex1)))
+             (_2 (assert-true "fake 0777 sleep never executed" (null (sys-lstat canary-sleep))))
+             (_3 (assert-true "exported BASH_FUNC kill/printf never hijacked supervisor" (null (sys-lstat canary-func))))
+             ;; Run 2: PATH="" (missing sleep in PATH) + exported BASH_FUNC kill/printf + CDPATH.
+             (ex2 (sys-exec (list "/bin/bash" "-c" bash-script "_" canary-func cdpath-dir "" self-exe dir) ""))
+             (_4 (assert-eq (cat "hostile empty-PATH run rc=0 (err=" (nth 2 ex2) ")") 0 (car ex2)))
+             (_5 (assert-true "empty PATH did not trigger BASH_FUNC hijack" (null (sys-lstat canary-func))))
+             ;; Run 3: BASH_FUNC_true%% hijack exporting `true() { /bin/sleep 0.5; }` must neither run nor delay a 150ms run.
+             (true-script
+               (cat "export PG_CANARY_TRUE=\"$1\"; "
+                    "true() { echo HIJACK_TRUE > \"$PG_CANARY_TRUE\"; /bin/sleep 0.5; }; "
+                    "export -f true; "
+                    "exec \"$2\" --true-probe"))
+             (ex3 (sys-exec (list "/bin/bash" "-c" true-script "_" canary-true self-exe) ""))
+             (_6 (assert-eq (cat "BASH_FUNC_true%% probe rc=0 (err=" (nth 2 ex3) ")") 0 (car ex3)))
+             (_7 (assert-true "BASH_FUNC_true%% never executed" (null (sys-lstat canary-true)))))
+        t))))
+
+;; Test refusal of world-writable 0777 untrusted binaries via sh/safe-exe-p and refusal of invalid inputs.
+(def- test-untrusted-binary-and-validation () -> bool (!io !fs !exec !try)
+  (sh/with-temp-dir "pg_untrusted_"
+    (lambda ((dir str)) -> bool
+      (let* ((bad-bin (cat dir "/bad_0777.sh"))
+             (canary (cat dir "/canary"))
+             (_w (write-file bad-bin (cat "#!/bin/sh\necho ran > \"" canary "\"\n")))
+             (_ch (sys-exec (list "/bin/chmod" "0777" bad-bin) ""))
+             (_1 (expect-err "refuse 0777 binary" (pg/run (list bad-bin) 2000) "untrusted"))
+             (_2 (assert-true "0777 binary never executed" (null (sys-lstat canary))))
+             ;; Validation failures
+             (_3 (expect-err "empty argv" (pg/run nil 2000) "empty"))
+             (_4 (expect-err "nul arg" (pg/run (list "/bin/echo" (cat "a" (bytes-byte 0) "b")) 2000) "NUL"))
+             (_5 (expect-err "relative exe" (pg/run (list "./relative_bin") 2000) "absolute"))
+             (_6 (expect-err "negative timeout" (pg/run (list "/bin/true") -1) "timeout-ms"))
+             (_7 (expect-err "missing cwd"
+                   (pg/run-opts (list "/bin/true") (pg/with-cwd (pg/default-opts) (cat dir "/no_such_dir")))
+                   "cwd")))
+        t))))
+
+;; Probe verifying a 150ms deadline on `/bin/sleep 4` still fires (<2000ms) under SIGALRM=SIG_IGN or blocked SIGALRM.
+(def- run-sigalrm-probe () -> i64 (!io !fs !exec !try)
+  (let* ((opts (pg/with-grace (pg/with-timeout (pg/default-opts) 150) 150))
+         (r (expect-ok "sigalrm-probe" (pg/run-opts (list "/bin/sleep" "4") opts)))
+         (el (pg/procresult-elapsed-ms r)))
+    (assert-eq "sigalrm-probe timed-out" t (pg/procresult-timed-out r))
+    (assert-true (cat "sigalrm-probe <2000ms (got " (str el) "ms)") (fx< el 2000))
+    0))
+
+;; Test immunity to inherited SIGALRM=SIG_IGN and blocked SIGALRM (watchdog-free monotonic deadline loop).
+(def- test-sigalrm-ignored-and-blocked () -> bool (!io !fs !exec !try)
+  (let* ((self-exe (get-self-exe))
+         (ex-sh (sys-exec (list "/bin/sh" "-c" "trap '' ALRM; exec \"$1\" --sigalrm-probe" "_" self-exe) ""))
+         (_1 (assert-eq (cat "SIGALRM=SIG_IGN via sh trap rc=0 (err=" (nth 2 ex-sh) ")") 0 (car ex-sh)))
+         (ex-ign (sys-exec (list "/usr/bin/env" "--ignore-signal=ALRM" self-exe "--sigalrm-probe") ""))
+         (_2 (assert-eq (cat "SIGALRM=SIG_IGN via env rc=0 (err=" (nth 2 ex-ign) ")") 0 (car ex-ign)))
+         (ex-blk (sys-exec (list "/usr/bin/env" "--block-signal=ALRM" self-exe "--sigalrm-probe") ""))
+         (_3 (assert-eq (cat "blocked SIGALRM via env rc=0 (err=" (nth 2 ex-blk) ")") 0 (car ex-blk)))
+         (ex-both (sys-exec (list "/usr/bin/env" "--ignore-signal=ALRM" "--block-signal=ALRM"
+                                  self-exe "--sigalrm-probe") ""))
+         (_4 (assert-eq (cat "SIG_IGN + blocked SIGALRM rc=0 (err=" (nth 2 ex-both) ")") 0 (car ex-both))))
+    t))
+
+;; Probe run inside an interactive pty (via `script`) to verify `setsid` detaches `/dev/tty` with zero hang.
+(def- run-tty-detach-probe () -> i64 (!io !fs !exec !try)
+  (let* ((no-to (pg/with-timeout (pg/default-opts) 0))
+         (stat-cmd (cat "read -r _s < /proc/self/stat; _t=\"${_s##*)}\"; set -- $_t; "
+                        "if [ \"$$\" = \"$3\" ] && [ \"$$\" = \"$4\" ] && [ \"$5\" = 0 ]; then printf 'OK'; else printf 'BAD:%s:%s:%s:%s' \"$$\" \"$3\" \"$4\" \"$5\"; fi"))
+         (r1 (expect-ok "tty-stat" (pg/run-opts (list "/bin/sh" "-c" stat-cmd) no-to)))
+         (_1 (assert-eq "tty-stat rc=0" 0 (pg/procresult-exit-code r1)))
+         (_2 (assert-eq "tty-stat sid==pid==pgid && tty_nr==0" "OK" (pg/procresult-stdout r1)))
+         (r2 (expect-ok "tty-open" (pg/run-opts (list "/bin/cat" "/dev/tty") no-to)))
+         (el2 (pg/procresult-elapsed-ms r2))
+         (_3 (assert-true "tty-open fails with ENXIO (rc != 0)" (not (fx= (pg/procresult-exit-code r2) 0))))
+         (_4 (assert-true (cat "tty-open returns fast (<800ms, got " (str el2) "ms)") (fx< el2 800))))
+    0))
+
+;; Test `/dev/tty` detachment via real `setsid(2)` both directly and inside a live pty when `script` is present.
+(def- test-setsid-detaches-tty () -> bool (!io !fs !exec !try)
+  (let* ((_direct (run-tty-detach-probe))
+         (script-bin (sh/sys-which "script")))
+    (if (stringp script-bin)
+      (let* ((self-exe (get-self-exe))
+             (ex (sys-exec
+                   (list "/usr/bin/env" (cat "PG_TTY_EXE=" self-exe)
+                         script-bin "-qec" "exec \"$PG_TTY_EXE\" --tty-probe" "/dev/null")
+                   "")))
+        (assert-eq (cat "pty setsid /dev/tty detach probe rc=0 (out=" (nth 1 ex) " err=" (nth 2 ex) ")") 0 (car ex)))
+      t)))
+
+;; Test leaderless process-group reaping: clean background exit, graceful orphan reap, and stubborn orphan reap.
+(def- test-leaderless-group-reap () -> bool (!io !fs !exec !try)
+  (sh/with-temp-dir "pg_leaderless_"
+    (lambda ((dir str)) -> bool
+      (let* ((opts-clean (pg/with-grace (pg/with-timeout (pg/default-opts) 5000) 300))
+             ;; 1. Background child finishes before leader exits cleanly -> rc=0, sigkilled=nil.
+             (r1 (expect-ok "leaderless-clean"
+                   (pg/run-opts (list "/bin/sh" "-c" "(/bin/sleep 0.01 >/dev/null 2>&1) & exec /bin/sleep 0.1") opts-clean)))
+             (_1 (assert-eq "leaderless-clean rc=0" 0 (pg/procresult-exit-code r1)))
+             (_2 (assert-eq "leaderless-clean timed-out=nil" nil (pg/procresult-timed-out r1)))
+             (_3 (assert-eq "leaderless-clean sigkilled=nil" nil (pg/procresult-sigkilled r1)))
+             ;; 2. Leader exits while graceful background child is still alive -> reaped via SIGTERM, sigkilled=nil.
+             (r2 (expect-ok "leaderless-graceful"
+                   (pg/run-opts (list "/bin/sh" "-c" "(/bin/sleep 0.5 >/dev/null 2>&1) & exit 0") opts-clean)))
+             (_4 (assert-eq "leaderless-graceful rc=0" 0 (pg/procresult-exit-code r2)))
+             (_5 (assert-eq "leaderless-graceful timed-out=nil" nil (pg/procresult-timed-out r2)))
+             (_6 (assert-eq "leaderless-graceful sigkilled=nil" nil (pg/procresult-sigkilled r2)))
+             ;; 3. Leader exits while stubborn SIGTERM-ignoring orphan stays in PGID -> escalated to SIGKILL.
+             (pf (cat dir "/stubborn.pid"))
+             (opts-stub (pg/with-grace (pg/with-timeout (pg/default-opts) 5000) 100))
+             (stub-sh (cat "(/bin/sh -c 'trap \"\" TERM; printf \"%s\\n\" \"$$\" > \"$1\"; exec /bin/sleep 30' _ \"$1\" >/dev/null 2>&1) & "
+                           "/bin/sleep 0.05; exit 0"))
+             (r3 (expect-ok "leaderless-stubborn"
+                   (pg/run-opts (list "/bin/sh" "-c" stub-sh "_" pf) opts-stub)))
+             (sp (strip-nl (read-file pf)))
+             (_sl (sys-exec (list "/bin/sleep" "0.03") ""))
+             (al (sys-exec (list "/bin/kill" "-0" sp) ""))
+             (_7 (assert-eq "leaderless-stubborn rc=0" 0 (pg/procresult-exit-code r3)))
+             (_8 (assert-eq "leaderless-stubborn timed-out=nil" nil (pg/procresult-timed-out r3)))
+             (_9 (assert-eq "leaderless-stubborn sigkilled=t" t (pg/procresult-sigkilled r3)))
+             (_10 (assert-true "leaderless-stubborn orphan pid recorded" (fx> (len sp) 0)))
+             (_11 (assert-true "leaderless-stubborn orphan dead" (not (fx= (car al) 0)))))
+        t))))
+
+;; Test delayed child setsid (wrapper running foreground sleep 5 before exec setsid) enforces a 200ms deadline
+;; atomically via PGID $_c (0.05 ms, zero /proc scan) with ZERO leaked foreground sleep descendants.
+(def- test-delayed-setsid-teardown () -> bool (!io !fs !exec !try)
+  (sh/with-temp-dir "pg_slow_ss_"
+    (lambda ((dir str)) -> bool
+      (let* ((ss-path (or (sh/sys-which "setsid") "/usr/bin/setsid"))
+             (w1 (cat dir "/slow_ss.sh"))
+             (w2 (cat dir "/slow_ss_ign.sh"))
+             (w3 (cat dir "/fast_ss.sh"))
+             (w-bad (cat dir "/bad_ss_0777.sh"))
+             (pf1 (cat dir "/slow1.pid"))
+             (pf2 (cat dir "/slow2.pid"))
+             (_f1 (write-file w1
+                    (cat "#!/bin/sh\n/bin/sh -c 'printf \"%s\\n\" \"$$\" > \"" pf1
+                         "\"; exec /bin/sleep 5'\nexec \"" ss-path "\" \"$@\"\n")))
+             (_c1 (sys-exec (list "/bin/chmod" "0755" w1) ""))
+             (_f2 (write-file w2
+                    (cat "#!/bin/sh\ntrap '' TERM\n/bin/sh -c 'printf \"%s\\n\" \"$$\" > \"" pf2
+                         "\"; exec /bin/sleep 5'\nexec \"" ss-path "\" \"$@\"\n")))
+             (_c2 (sys-exec (list "/bin/chmod" "0755" w2) ""))
+             (_f3 (write-file w3 (cat "#!/bin/sh\n/bin/sleep 0.02\nexec \"" ss-path "\" \"$@\"\n")))
+             (_c3 (sys-exec (list "/bin/chmod" "0755" w3) ""))
+             (_f4 (write-file w-bad (cat "#!/bin/sh\nexec \"" ss-path "\" \"$@\"\n")))
+             (_c4 (sys-exec (list "/bin/chmod" "0777" w-bad) ""))
+             (opts (pg/with-grace (pg/with-timeout (pg/default-opts) 200) 100))
+             ;; 1. Delayed setsid wrapper with foreground sleep 5: rc=143, sk=nil, <600ms, foreground sleep dead.
+             (r1 (expect-ok "slow-setsid" (pg/run-opts-with-setsid (list "/bin/sleep" "3") opts w1)))
+             (el1 (pg/procresult-elapsed-ms r1))
+             (sp1 (strip-nl (read-file pf1)))
+             (al1 (sys-exec (list "/bin/kill" "-0" sp1) ""))
+             (_1 (assert-eq "slow-setsid timed-out" t (pg/procresult-timed-out r1)))
+             (_1b (assert-eq "slow-setsid rc=143" 143 (pg/procresult-exit-code r1)))
+             (_1c (assert-eq "slow-setsid sigkilled=nil" nil (pg/procresult-sigkilled r1)))
+             (_2 (assert-true (cat "slow-setsid <1500ms (got " (str el1) "ms)") (fx< el1 1500)))
+             (_2b (assert-true "slow-setsid foreground sleep pid recorded" (fx> (len sp1) 0)))
+             (_2c (assert-true "slow-setsid foreground sleep dead immediately (0 leaked descendants)" (not (fx= (car al1) 0))))
+             ;; 2. Delayed setsid wrapper ignoring SIGTERM with foreground sleep 5: rc=137, sk=t, <1500ms, sleep dead.
+             (r2 (expect-ok "slow-setsid-ign" (pg/run-opts-with-setsid (list "/bin/sleep" "3") opts w2)))
+             (el2 (pg/procresult-elapsed-ms r2))
+             (sp2 (strip-nl (read-file pf2)))
+             (al2 (sys-exec (list "/bin/kill" "-0" sp2) ""))
+             (_3 (assert-eq "slow-setsid-ign timed-out" t (pg/procresult-timed-out r2)))
+             (_4 (assert-eq "slow-setsid-ign sigkilled" t (pg/procresult-sigkilled r2)))
+             (_5 (assert-eq "slow-setsid-ign rc=137" 137 (pg/procresult-exit-code r2)))
+             (_6 (assert-true (cat "slow-setsid-ign <1500ms (got " (str el2) "ms)") (fx< el2 1500)))
+             (_6b (assert-true "slow-setsid-ign foreground sleep pid recorded" (fx> (len sp2) 0)))
+             (_6c (assert-true "slow-setsid-ign foreground sleep dead immediately (0 leaked descendants)" (not (fx= (car al2) 0))))
+             ;; 3. Delayed setsid wrapper that completes before timeout runs setsid in-place and preserves exit code.
+             (r3 (expect-ok "fast-setsid"
+                   (pg/run-opts-with-setsid (list "/bin/sh" "-c" "exit 7")
+                                            (pg/with-timeout (pg/default-opts) 5000) w3)))
+             (_6d (assert-eq "fast-setsid rc=7" 7 (pg/procresult-exit-code r3)))
+             (_6e (assert-eq "fast-setsid timed-out=nil" nil (pg/procresult-timed-out r3)))
+             ;; 4. Untrusted 0777 setsid wrapper must still be rejected fail-closed.
+             (_7 (expect-err "refuse 0777 setsid" (pg/run-opts-with-setsid (list "/bin/true") opts w-bad) "untrusted")))
+        t))))
+
+;; Test multi-line /proc/<pid>/stat parsing when an executable basename contains '\n' (sleep<LF>probe).
+(def- test-newline-exe-comm () -> bool (!io !fs !exec !try)
+  (sh/with-temp-dir "pg_lf_comm_"
+    (lambda ((dir str)) -> bool
+      (let* ((lf-bin (cat dir "/sleep" (bytes-byte 10) "probe"))
+             (pf1 (cat dir "/lf1.pid"))
+             (pf3 (cat dir "/lf3.pid"))
+             (ln-ex (sys-exec (list "/bin/ln" "-s" "/bin/sleep" lf-bin) ""))
+             (_ln (assert-eq "symlink sleep<LF>probe created" 0 (car ln-ex)))
+             (opts (pg/with-grace (pg/with-timeout (pg/default-opts) 150) 100))
+             ;; 1. SIGTERM-ignoring sleep<LF>probe 2: rc=137, timed-out=t, sigkilled=t, dead at return (0 leaks).
+             (r1 (expect-ok "lf-comm-sigkill"
+                   (pg/run-opts
+                     (list "/bin/sh" "-c" "trap '' TERM; printf '%s\\n' \"$$\" > \"$1\"; exec \"$2\" 2" "_" pf1 lf-bin)
+                     opts)))
+             (el1 (pg/procresult-elapsed-ms r1))
+             (p1 (strip-nl (read-file pf1)))
+             (al1 (sys-exec (list "/bin/kill" "-0" p1) ""))
+             (_1 (assert-eq "lf-comm-sigkill rc=137" 137 (pg/procresult-exit-code r1)))
+             (_2 (assert-eq "lf-comm-sigkill timed-out=t" t (pg/procresult-timed-out r1)))
+             (_3 (assert-eq "lf-comm-sigkill sigkilled=t" t (pg/procresult-sigkilled r1)))
+             (_4 (assert-true (cat "lf-comm-sigkill <1200ms (got " (str el1) "ms)") (fx< el1 1200)))
+             (_5 (assert-true "lf-comm-sigkill pid recorded" (fx> (len p1) 0)))
+             (_6 (assert-true "lf-comm-sigkill sleep process dead at return (0 leaks)" (not (fx= (car al1) 0))))
+             ;; 2. Direct sleep<LF>probe 2 invocation: rc=143, timed-out=t, sigkilled=nil, <1200ms.
+             (r2 (expect-ok "lf-comm-direct" (pg/run-opts (list lf-bin "2") opts)))
+             (el2 (pg/procresult-elapsed-ms r2))
+             (_7 (assert-eq "lf-comm-direct rc=143" 143 (pg/procresult-exit-code r2)))
+             (_8 (assert-eq "lf-comm-direct timed-out=t" t (pg/procresult-timed-out r2)))
+             (_9 (assert-eq "lf-comm-direct sigkilled=nil" nil (pg/procresult-sigkilled r2)))
+             (_10 (assert-true (cat "lf-comm-direct <1200ms (got " (str el2) "ms)") (fx< el2 1200)))
+             ;; 3. Leaderless stubborn orphan sleep<LF>probe 2: exercises multi-line /proc/[0-9]*/stat scan.
+             (opts3 (pg/with-grace (pg/with-timeout (pg/default-opts) 5000) 100))
+             (r3 (expect-ok "lf-comm-orphan"
+                   (pg/run-opts
+                     (list "/bin/sh" "-c"
+                           "(/bin/sh -c 'trap \"\" TERM; printf \"%s\\n\" \"$$\" > \"$1\"; exec \"$2\" 2' _ \"$1\" \"$2\" >/dev/null 2>&1) & /bin/sleep 0.05; exit 0"
+                           "_" pf3 lf-bin)
+                     opts3)))
+             (p3 (strip-nl (read-file pf3)))
+             (_sl3 (sys-exec (list "/bin/sleep" "0.03") ""))
+             (al3 (sys-exec (list "/bin/kill" "-0" p3) ""))
+             (_11 (assert-eq "lf-comm-orphan rc=0" 0 (pg/procresult-exit-code r3)))
+             (_12 (assert-eq "lf-comm-orphan timed-out=nil" nil (pg/procresult-timed-out r3)))
+             (_13 (assert-eq "lf-comm-orphan sigkilled=t" t (pg/procresult-sigkilled r3)))
+             (_14 (assert-true "lf-comm-orphan pid recorded" (fx> (len p3) 0)))
+             (_15 (assert-true "lf-comm-orphan dead at return (0 leaks)" (not (fx= (car al3) 0)))))
+        t))))
+
+;; Script entry point for `alien-run` and `alien --run xa-cli-main`.
+(def xa-cli-main () -> i64 (!io !fs !exec !try)
+  (let ((argv (sys-argv)))
+    (cond
+      ((and (pairp argv) (pairp (cdr argv)) (equal (cadr argv) "--hostile-probe") (pairp (cdr (cdr argv))))
+       (run-hostile-probe (nth 2 argv)))
+      ((and (pairp argv) (pairp (cdr argv)) (equal (cadr argv) "--true-probe"))
+       (run-true-hijack-probe))
+      ((and (pairp argv) (pairp (cdr argv)) (equal (cadr argv) "--sigalrm-probe"))
+       (run-sigalrm-probe))
+      ((and (pairp argv) (pairp (cdr argv)) (equal (cadr argv) "--tty-probe"))
+       (run-tty-detach-probe))
+      ((and (pairp argv) (pairp (cdr argv)) (equal (cadr argv) "--deadline-probe") (pairp (cdr (cdr argv))))
+       (run-deadline-probe (nth 2 argv)))
+      (t
+       (progn
+         (test-clean-runs)
+         (test-timeout-reaps-grandchildren)
+         (test-graceful-sigterm-timeout)
+         (test-pipe-holding-detached-descendant)
+         (test-parallel-deadline-contention)
+         (test-equals-in-exe-with-env)
+         (test-hostile-supervisor-env)
+         (test-untrusted-binary-and-validation)
+         (test-sigalrm-ignored-and-blocked)
+         (test-setsid-detaches-tty)
+         (test-leaderless-group-reap)
+         (test-delayed-setsid-teardown)
+         (test-newline-exe-comm)
+         (print "test_proc_group: ALL_TESTS_PASSED")
+         0)))))

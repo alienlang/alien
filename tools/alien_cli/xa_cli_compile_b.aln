@@ -1,5 +1,7 @@
 ;;; tools/alien_cli/xa_cli_compile_b.aln -- Contiguous companion shard split from tools/alien_cli/xa_cli_compile.aln.
 
+(import diag_json :as dj)
+
 ;; Return true iff source text src contains none of the conservative actor/import/socket needles.
 (def xac-acr-no-needles-p ((src str) (needles xac-StrList)) -> bool
   (cond
@@ -42,7 +44,7 @@
 
 ;; Driver/routing option keys that do not alter compiled output bytes (safe to ignore in Layer-3 keys).
 (def- xac-mc-driver-opt-keys () -> xac-StrList
-  (list "file" "bin" "out-obj" "mod-cache" "lib-dir" "compiler" "json" "no-macro-cache" "emit-lib-rt" "rt-from-rev"
+  (list "file" "bin" "out-obj" "mod-cache" "lib-dir" "compiler" "json" "error-format" "no-macro-cache" "emit-lib-rt" "rt-from-rev"
         "fast" "native" "orig-file" "target-set" "_mc-dir" "_mc-comp-fp"))
 
 ;; Deny-by-default check: every active option in `opts` must be explicitly allowlisted for Layer-3 caching.
@@ -282,7 +284,7 @@
                       (if (null (car a0)) a0 (xac-on-early-phase-a-check (cdr a0) compiler self-dir)))
                     (cons t eff-opts0))))
     (if (null (car dep-att))
-      (xac-err-opts eff-opts0 "compile" (cdr dep-att) 1 t0)
+      (xac-compile-err-opts eff-opts0 "compile" (cdr dep-att) 1 t0)
       (let* ((eff-opts (cdr dep-att))
              (mc-res (xac-mc-resolve-dir-checked eff-opts)))
     (if (eq (car mc-res) 'err)
@@ -299,7 +301,7 @@
              (bres (xac-prepare-bundle-src-opt eff-opts file-p lib-ok self-dir (cons nil compiler) pre-mc comp-rec (not art-elig) t)))
         (cond
           ((eq (car bres) 'err)
-           (xac-err-opts eff-opts "compile" (cdr bres) 1 t0))
+           (xac-compile-err-opts eff-opts "compile" (cdr bres) 1 t0))
           ((or (eq (car bres) 'raw) (eq (car bres) 'direct-src))
            (let* ((is-dir (eq (car bres) 'direct-src))
                   (raw-src (if is-dir (cdr (cdr bres)) (at (cdr bres) 2)))
@@ -383,7 +385,7 @@
          (strict-p (not (null (get opts "stdlib-cache-strict"))))
          (dres (xac-resolve-entry-deps-ex opts file-p lib-ok)))
     (if (eq (car dres) 'err)
-      (xac-err-opts opts "compile" (cdr dres) 1 t0)
+      (xac-compile-err-opts opts "compile" (cdr dres) 1 t0)
       (let ((xpaths (if (eq (car dres) 'direct)
                       (list (or (xac-realpath file-p) file-p))
                       (xac-xao-pair-paths-loop (cdr dres) nil))))
@@ -469,7 +471,7 @@
           (let ((dres (xac-resolve-entry-deps-ex eff-opts file-p lib-ok)))
             (cond
               ((eq (car dres) 'err)
-               (xac-err-opts eff-opts "compile" (cdr dres) 1 t0))
+               (xac-compile-err-opts eff-opts "compile" (cdr dres) 1 t0))
               ((eq (car dres) 'direct)
                (let ((abs-f (or (xac-realpath file-p) file-p)))
                  (xac-do-compile-with (put (put eff-opts "xao-files" (list abs-f)) "xao-nan-fallback" t) compiler self-dir t0)))
@@ -788,6 +790,7 @@
 (def- xac-run-static-warnings ((opts xac-Opts) (file-p str) (t0 i64)) -> (xac-Result any) (!io !fs !exec !try)
   (let* ((mask (map-get-or opts "warn-mask" 0))
          (is-json (not (null (get opts "json"))))
+         (is-efj (equal (get opts "error-format") "json"))
          (need-wj (and is-json
                        (or (get opts "warn-error")
                            (get opts "check-only")
@@ -804,16 +807,18 @@
                       (let ((mr (xac-surface-map-run opts "--json-warnings" raw-wj)))
                         (if (and (car mr) (fx> (len (xac-trim (cdr mr))) 0)) (xac-trim (cdr mr)) raw-wj))
                       raw-wj))
-             (wtxt (if (or (null ws) is-json)
+             (wtxt (if (or (null ws) is-json (and is-efj (get opts "warn-error")))
                      ""
                      (let* ((pl (xac-diag-plain-p opts)) (wt (xac-warn-format-text file-p src ws pl nil)))
                        (if smap-p (let ((mr (xac-surface-map-run opts (if pl "--plain" "") wt))) (if (car mr) (cdr mr) wt)) wt)))))
         (cond
           ((null ws) (cons t (if need-wj (put opts "warn-json" "[]") opts)))
           ((get opts "warn-error")
-           (if is-json
-             (print (cat "{\"ok\":false,\"stage\":\"compile\",\"error\":\"warnings treated as errors (-Werror)\",\"warnings\":" wjson ",\"ms\":" (xac-format-ms (- (sys-time-ns) t0)) "}"))
-             (progn (xac-write-stderr wtxt) (xac-write-stderr "xa_cli: error: warnings treated as errors (-Werror)\n")))
+           (cond
+             (is-efj (xac-efj-emit-warnings opts file-p src ws smap-p))
+             (is-json
+              (print (cat "{\"ok\":false,\"stage\":\"compile\",\"error\":\"warnings treated as errors (-Werror)\",\"warnings\":" wjson ",\"ms\":" (xac-format-ms (- (sys-time-ns) t0)) "}")))
+             (t (progn (xac-write-stderr wtxt) (xac-write-stderr "xa_cli: error: warnings treated as errors (-Werror)\n"))))
            (cons nil 1))
           (t
            (if (not is-json) (xac-write-stderr wtxt) nil)
@@ -1499,3 +1504,157 @@
        (if (not (null (get opts "pgo-anchor"))) (cons nil "duplicate --pgo-anchor flag")
          (xac-parse-args-loop rest (put opts "pgo-anchor" (sub a 13 (len a)))))))
     (t nil)))
+
+;; ---------------------------------------------------------------------------
+;; Structured Diagnostic JSON (--error-format json) -- backed by lib/devtools_mods/diag_json.aln
+;; ---------------------------------------------------------------------------
+
+;; Validate and store `--error-format=text|json` into opts.
+(def xac-set-error-format ((val str) (rest xac-StrList) (opts xac-Opts)) -> (xac-Result any)
+  (if (or (equal val "text") (equal val "json"))
+    (xac-parse-args-loop rest (put opts "error-format" val))
+    (cons nil (cat "invalid --error-format value: " val " (expected text or json)"))))
+
+;; Consume and validate `--error-format <text|json>`.
+(def xac-take-error-format ((rest xac-StrList) (opts xac-Opts)) -> (xac-Result any)
+  (if (null rest)
+    (cons nil "missing value for --error-format")
+    (xac-set-error-format (car rest) (cdr rest) opts)))
+
+;; Scan raw CLI argv before `--` (skipping flag values) with last-write-wins for `--error-format`.
+(def- xac-args-error-format-json-loop ((args xac-StrList) (want bool)) -> bool
+  (if (null args)
+    want
+    (let ((a (car args))
+          (rest (cdr args)))
+      (cond
+        ((equal a "--") want)
+        ((equal a "--error-format=json") (xac-args-error-format-json-loop rest t))
+        ((equal a "--error-format=text") (xac-args-error-format-json-loop rest nil))
+        ((equal a "--error-format")
+         (if (null rest)
+           want
+           (let ((v (car rest))
+                 (r2 (cdr rest)))
+             (cond
+               ((equal v "json") (xac-args-error-format-json-loop r2 t))
+               ((equal v "text") (xac-args-error-format-json-loop r2 nil))
+               (t (xac-args-error-format-json-loop r2 want))))))
+        ((or (xac-opt-takes-val-p a)
+             (equal a "--opt-notes-out")
+             (equal a "--opt-notes-fn")
+             (equal a "--opt-notes-pass"))
+         (if (null rest) want (xac-args-error-format-json-loop (cdr rest) want)))
+        (t (xac-args-error-format-json-loop rest want))))))
+
+;; True when raw CLI argv before `--` selects `--error-format json` under last-write-wins.
+(def xac-args-error-format-json-p ((args xac-StrList)) -> bool
+  (xac-args-error-format-json-loop args nil))
+
+;; True when raw CLI argv before `--` contains bare flag `flag` (skipping option values).
+(def xac-args-has-flag-before-dd-p ((args xac-StrList) (flag str)) -> bool
+  (if (null args)
+    nil
+    (let ((a (car args))
+          (rest (cdr args)))
+      (cond
+        ((equal a "--") nil)
+        ((equal a flag) t)
+        ((or (xac-opt-takes-val-p a)
+             (equal a "--opt-notes-out")
+             (equal a "--opt-notes-fn")
+             (equal a "--opt-notes-pass"))
+         (if (null rest) nil (xac-args-has-flag-before-dd-p (cdr rest) flag)))
+        (t (xac-args-has-flag-before-dd-p rest flag))))))
+
+;; Emit a single structured diagnostic JSON envelope via lib/devtools_mods/diag_json.aln and return exit code rc.
+(def xac-efj-emit-diag ((file str) (line i64) (col i64) (severity str) (code str) (msg str) (rc i64)) -> i64 !io
+  (progn
+    (print (dj/report-to-json (dj/make-diagreport nil (list (dj/make-diag file line col severity code msg)))))
+    rc))
+
+;; Extract explicit user path from a bundler `"parse error in <path>: ..."` message, or "" if absent.
+(def- xac-efj-parse-err-path ((msg str)) -> str
+  (if (xac-starts-with-p msg "parse error in ")
+    (let ((c (string-find msg ": " 15)))
+      (if (fx> c 15) (sub msg 15 c) ""))
+    ""))
+
+;; Emit a compile-stage failure using the single shared lib/devtools_mods/diag_json.aln formatter.
+(def xac-emit-error-format-json ((opts xac-Opts) (raw str) (rc i64)) -> i64 (!io !fs-ro !try)
+  (let* ((core (dj/first-error-line raw))
+         (p-path (xac-efj-parse-err-path core))
+         (sfp (get opts "surface-orig-file"))
+         (ufp (cond
+                ((and (fx> (len p-path) 0) (not (xac-diag-temp-path-p p-path))) p-path)
+                ((and (stringp sfp) (fx> (len sfp) 0)) sfp)
+                (t (xac-orig-label opts "file"))))
+         (disp (if (and (stringp ufp) (not (xac-diag-temp-path-p ufp))) ufp ""))
+         (is-alh (or (stringp (get opts "surface-map")) (xac-has-alh-ext-p disp)))
+         (src (if (and (not is-alh) (fx> (len disp) 0)) (xac-diag-read-src-opts opts disp) nil)))
+    (progn
+      (print (dj/compiler-error-to-json raw disp (if (stringp src) src "")))
+      rc)))
+
+;; Emit a CLI-stage error using `--error-format json` without requiring !try.
+(def xac-efj-cli-err ((opts xac-Opts) (stage str) (msg str) (rc i64)) -> i64 (!io !fs)
+  (let* ((f (or (get opts "surface-orig-file") (get opts "orig-file") (get opts "file") ""))
+         (disp (if (and (stringp f) (not (xac-diag-temp-path-p f))) f "")))
+    (if (equal stage "cli")
+      (xac-efj-emit-diag disp 0 0 "error" "cli_error" (dj/first-error-line msg) rc)
+      (progn (print (dj/compiler-error-to-json msg disp "")) rc))))
+
+;; Report a bundler/pre-compile error with source-located `--error-format json` when enabled, else `xac-err-opts`.
+(def- xac-compile-err-opts ((opts xac-Opts) (stage str) (msg str) (rc i64) (t0 i64)) -> i64 (!io !fs !try)
+  (if (equal (get opts "error-format") "json")
+    (xac-emit-error-format-json opts msg rc)
+    (xac-err-opts opts stage msg rc t0)))
+
+;; Emit a `.alh` surface syntax/transpile error using `--error-format json` with exact parsed line:col.
+(def xac-efj-emit-surface-syntax-err ((in-p str) (msg str) (rc i64)) -> i64 !io
+  (let* ((sp (dj/parse-span msg))
+         (f (if (dj/spanhit-found sp) (dj/resolve-span-file (dj/spanhit-file sp) in-p) in-p))
+         (ln (if (dj/spanhit-found sp) (dj/spanhit-line sp) 0))
+         (cl (if (dj/spanhit-found sp) (dj/spanhit-col sp) 0)))
+    (xac-efj-emit-diag f ln cl "error" "parse_error" msg rc)))
+
+;; Convert static warning records `(vec kind sym msg line col)` into `dj/Diag` entries for `-Werror`.
+(def- xac-efj-warn-diags-loop ((disp str) (ws (list vec)) (lines xac-StrList) (acc (list dj/Diag))) -> (list dj/Diag)
+  (if (null ws)
+    (reverse acc)
+    (let* ((w (car ws))
+           (kind (at w 0))
+           (msg (at w 2))
+           (ln (at w 3))
+           (cl (at w 4))
+           (mln (if (pairp lines) (car lines) ""))
+           (sp (if (fx> (len mln) 0) (dj/parse-span mln) (dj/make-spanhit nil "" 0 0)))
+           (df (if (dj/spanhit-found sp) (dj/resolve-span-file (dj/spanhit-file sp) disp) disp))
+           (dln (if (dj/spanhit-found sp) (dj/spanhit-line sp) ln))
+           (dcl (if (dj/spanhit-found sp) (dj/spanhit-col sp) cl))
+           (d (dj/make-diag df dln dcl "error" (cat "warning_" kind) msg)))
+      (xac-efj-warn-diags-loop disp (cdr ws) (if (pairp lines) (cdr lines) nil) (cons d acc)))))
+
+;; Split text on LF into a list of non-empty lines for `.alh` remapped warning alignment.
+(def- xac-efj-split-lines ((s str) (i i64) (n i64) (acc xac-StrList)) -> xac-StrList
+  (if (fx>= i n)
+    (reverse acc)
+    (let* ((nl (xac-find-nl s i n))
+           (line (sub s i nl))
+           (nxt (if (fx< nl n) (fx+ nl 1) n)))
+      (xac-efj-split-lines s nxt n (if (fx> (len line) 0) (cons line acc) acc)))))
+
+;; Emit `-Werror` warning-as-error failures as structured `--error-format json` diagnostics on stdout.
+(def xac-efj-emit-warnings ((opts xac-Opts) (file-p str) (src str) (ws (list vec)) (smap-p bool)) -> i64 (!io !fs !exec !try)
+  (let* ((sfp (get opts "surface-orig-file"))
+         (disp (if (and (stringp sfp) (fx> (len sfp) 0)) sfp (or (xac-orig-label opts "file") file-p)))
+         (lines (if smap-p
+                  (let* ((wt (xac-warn-format-text file-p src ws t nil))
+                         (mr (xac-surface-map-run opts "--plain" wt))
+                         (txt (if (car mr) (cdr mr) "")))
+                    (xac-efj-split-lines txt 0 (len txt) nil))
+                  nil))
+         (diags (xac-efj-warn-diags-loop disp ws lines nil)))
+    (progn
+      (print (dj/report-to-json (dj/make-diagreport nil diags)))
+      1)))

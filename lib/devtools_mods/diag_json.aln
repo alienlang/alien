@@ -1,0 +1,1276 @@
+;;; lib/devtools_mods/diag_json.aln -- Pure structured JSON compiler diagnostic parser and formatter
+;;;
+;;; Parses Alien compiler/CLI error output and optional source text into a structured
+;;; RFC 8259 UTF-8 JSON diagnostic report matching:
+;;;   {"ok":false,"diagnostics":[{"file":...,"line":N,"col":N,"severity":"error","code":...,"message":...}]}
+;;; and on success:
+;;;   {"ok":true,"diagnostics":[]}
+;;;
+;;; Uses strictly anchored `--> file:line[:col]` and start-of-line `file:line[:col]: `
+;;; spans (ignoring `note:` lines completely and rejecting malformed/extra numeric
+;;; suffixes), preserves full paths containing spaces/parentheses/apostrophes, matches
+;;; `parse-lisp` symbol boundaries (`|` starts a bar-quoted symbol only at token start;
+;;; mid-token `|` stays part of the bare symbol), and declines lexical fallback (`0:0`)
+;;; whenever the location is ambiguous or macro/surface/quasiquote-influenced.
+;;; Pure (`--caps none --strict-types`), zero imports, zero I/O, no dynamic effects.
+
+(module diag_json
+  (export Diag make-diag diag-p
+          diag-file diag-line diag-col diag-severity diag-code diag-message
+          DiagReport make-diagreport diagreport-p
+          diagreport-ok diagreport-diagnostics
+          SpanHit make-spanhit spanhit-p
+          spanhit-found spanhit-file spanhit-line spanhit-col
+          LocHit make-lochit lochit-p
+          lochit-found lochit-line lochit-col
+          classify-code
+          first-error-line
+          extract-fn-name
+          resolve-span-file
+          parse-span
+          locate-def
+          locate-token
+          locate-parse-error
+          parse-compiler-error
+          ok-report
+          diag-to-json
+          report-to-json
+          compiler-error-to-json)
+
+  ;; Single structured compiler or CLI diagnostic with 1-based source location (0 when unknown).
+  (struct Diag
+    (file str)
+    (line i64)
+    (col i64)
+    (severity str)
+    (code str)
+    (message str))
+
+  ;; Structured diagnostic report carrying success status and ordered diagnostics list.
+  (struct DiagReport
+    (ok bool)
+    (diagnostics (list Diag)))
+
+  ;; Result of parsing an explicit file:line:col span from compiler diagnostic text.
+  (struct SpanHit
+    (found bool)
+    (file str)
+    (line i64)
+    (col i64))
+
+  ;; Result of locating a 1-based (line, col) position inside Alien source text.
+  (struct LocHit
+    (found bool)
+    (line i64)
+    (col i64))
+
+  ;; Internal scanner state for tracking an unclosed open parenthesis on a stack.
+  (struct OpenPos
+    (line i64)
+    (col i64))
+
+  ;; Internal scanner frame for single-pass O(N) S-expression arity and reference resolution.
+  (struct SexpFrame
+    (await-head bool)
+    (is-target bool)
+    (hit-line i64)
+    (hit-col i64)
+    (argc i64)
+    (hdr-stage i64))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Low-level ASCII / reader-exact token scanning helpers (matching parse-lisp)
+  ;; ---------------------------------------------------------------------------
+
+  ;; True when byte c is ASCII whitespace (space, tab, LF, CR).
+  (def- ws-byte-p ((c i64)) -> bool
+    (or (fx= c 32) (fx= c 9) (fx= c 10) (fx= c 13)))
+
+  ;; True when byte c terminates a bare atom token, matching src/stdlib/xa_stdlib.aln `xa-std-is-delim` byte-for-byte.
+  ;; Bytes: TAB(9), LF(10), CR(13), SPACE(32), '"'(34), '\''(39), '('(40), ')'(41), ','(44), ';'(59), '`'(96).
+  ;; Note: '|'(124) is NOT a delimiter, so mid-token `a|b` and `a|b|` stay single bare symbols.
+  (def- delim-byte-p ((c i64)) -> bool
+    (or (fx= c 32) (fx= c 10) (fx= c 9) (fx= c 13)
+        (fx= c 40) (fx= c 41) (fx= c 34) (fx= c 59)
+        (fx= c 39) (fx= c 96) (fx= c 44)))
+
+  ;; True when byte c can continue a bare Alien atom token (non-delimiter, matching parse-lisp).
+  (def- sym-byte-p ((c i64)) -> bool
+    (not (delim-byte-p c)))
+
+  ;; True when byte c is an ASCII decimal digit '0'..'9'.
+  (def- digit-byte-p ((c i64)) -> bool
+    (and (fx>= c 48) (fx<= c 57)))
+
+  ;; Scan end of bare symbol token starting at byte offset i (mid-token '|' stays inside the symbol).
+  (def- scan-sym-end ((src str) (i i64) (n i64)) -> i64
+    (if (and (fx< i n) (sym-byte-p (at src i)))
+      (scan-sym-end src (fx+ i 1) n)
+      i))
+
+  ;; Advance past a ';' comment up to (not including) the terminating newline or EOF.
+  (def- skip-comment ((src str) (i i64) (n i64)) -> i64
+    (let ((nl (bytes-find-byte-in src i n 10)))
+      (if (fx< nl 0) n nl)))
+
+  ;; Scan past ASCII whitespace and ';' comments, returning (vec next-i next-line next-col).
+  (def- skip-ws-comments ((src str) (i i64) (n i64) (ln i64) (col i64)) -> (tuple i64 i64 i64)
+    (if (fx>= i n)
+      (vec i ln col)
+      (let ((c (at src i)))
+        (cond
+          ((fx= c 10) (skip-ws-comments src (fx+ i 1) n (fx+ ln 1) 1))
+          ((or (fx= c 32) (fx= c 9) (fx= c 13))
+           (skip-ws-comments src (fx+ i 1) n ln (fx+ col 1)))
+          ((fx= c 59)
+           (let ((e (skip-comment src i n)))
+             (skip-ws-comments src e n ln (fx+ col (fx- e i)))))
+          (t (vec i ln col))))))
+
+  ;; Advance past a double-quoted string literal starting right after the opening '"'.
+  ;; Returns (vec closed-p next-i next-line next-col).
+  (def- skip-string-lit ((src str) (i i64) (n i64) (ln i64) (col i64)) -> (tuple bool i64 i64 i64)
+    (if (fx>= i n)
+      (vec nil i ln col)
+      (let ((c (at src i)))
+        (cond
+          ((fx= c 92)
+           (cond
+             ((fx>= (fx+ i 1) n) (vec nil n ln col))
+             ((fx= (at src (fx+ i 1)) 10)
+              (skip-string-lit src (fx+ i 2) n (fx+ ln 1) 1))
+             (t (skip-string-lit src (fx+ i 2) n ln (fx+ col 2)))))
+          ((fx= c 34) (vec t (fx+ i 1) ln (fx+ col 1)))
+          ((fx= c 10) (skip-string-lit src (fx+ i 1) n (fx+ ln 1) 1))
+          (t (skip-string-lit src (fx+ i 1) n ln (fx+ col 1)))))))
+
+  ;; Advance past a |...| bar-quoted symbol starting right after the opening '|'.
+  ;; Returns (vec closed-p next-i next-line next-col).
+  (def- skip-bar-sym ((src str) (i i64) (n i64) (ln i64) (col i64)) -> (tuple bool i64 i64 i64)
+    (if (fx>= i n)
+      (vec nil i ln col)
+      (let ((c (at src i)))
+        (cond
+          ((fx= c 92)
+           (cond
+             ((fx>= (fx+ i 1) n) (vec nil n ln col))
+             ((fx= (at src (fx+ i 1)) 10)
+              (skip-bar-sym src (fx+ i 2) n (fx+ ln 1) 1))
+             (t (skip-bar-sym src (fx+ i 2) n ln (fx+ col 2)))))
+          ((fx= c 124) (vec t (fx+ i 1) ln (fx+ col 1)))
+          ((fx= c 10) (skip-bar-sym src (fx+ i 1) n (fx+ ln 1) 1))
+          (t (skip-bar-sym src (fx+ i 1) n ln (fx+ col 1)))))))
+
+  ;; Skip a balanced parenthesized list/vector body in O(N) starting right after '(' with depth >= 1.
+  ;; Matches parse-lisp: '|' opens a bar-quoted symbol ONLY at token start; mid-token '|' stays inside the bare atom.
+  (def- skip-balanced-list ((src str) (i i64) (n i64) (ln i64) (col i64) (depth i64)) -> (tuple i64 i64 i64)
+    (if (or (fx>= i n) (fx<= depth 0))
+      (vec i ln col)
+      (let ((c (at src i)))
+        (cond
+          ((fx= c 10) (skip-balanced-list src (fx+ i 1) n (fx+ ln 1) 1 depth))
+          ((or (fx= c 32) (fx= c 9) (fx= c 13))
+           (skip-balanced-list src (fx+ i 1) n ln (fx+ col 1) depth))
+          ((fx= c 59)
+           (let ((e (skip-comment src i n)))
+             (skip-balanced-list src e n ln (fx+ col (fx- e i)) depth)))
+          ((fx= c 34)
+           (let ((sr (skip-string-lit src (fx+ i 1) n ln (fx+ col 1))))
+             (skip-balanced-list src (at sr 1) n (at sr 2) (at sr 3) depth)))
+          ((fx= c 124)
+           (let ((br (skip-bar-sym src (fx+ i 1) n ln (fx+ col 1))))
+             (skip-balanced-list src (at br 1) n (at br 2) (at br 3) depth)))
+          ((fx= c 40)
+           (skip-balanced-list src (fx+ i 1) n ln (fx+ col 1) (fx+ depth 1)))
+          ((fx= c 41)
+           (skip-balanced-list src (fx+ i 1) n ln (fx+ col 1) (fx- depth 1)))
+          ((sym-byte-p c)
+           (let ((ed (scan-sym-end src i n)))
+             (skip-balanced-list src ed n ln (fx+ col (fx- ed i)) depth)))
+          (t (skip-balanced-list src (fx+ i 1) n ln (fx+ col 1) depth))))))
+
+  ;; Skip one complete S-expression datum after a quote or quasiquote prefix in strictly O(N) time.
+  ;; Returns (vec next-i next-line next-col).
+  (def- skip-datum ((src str) (i i64) (n i64) (ln i64) (col i64)) -> (tuple i64 i64 i64)
+    (let* ((w (skip-ws-comments src i n ln col))
+           (p (at w 0))
+           (l (at w 1))
+           (c0 (at w 2)))
+      (if (fx>= p n)
+        w
+        (let ((c (at src p)))
+          (cond
+            ((or (fx= c 39) (fx= c 96))
+             (skip-datum src (fx+ p 1) n l (fx+ c0 1)))
+            ((fx= c 44)
+             (let ((step (if (and (fx< (fx+ p 1) n) (fx= (at src (fx+ p 1)) 64)) 2 1)))
+               (skip-datum src (fx+ p step) n l (fx+ c0 step))))
+            ((fx= c 34)
+             (let ((sr (skip-string-lit src (fx+ p 1) n l (fx+ c0 1))))
+               (vec (at sr 1) (at sr 2) (at sr 3))))
+            ((fx= c 124)
+             (let ((br (skip-bar-sym src (fx+ p 1) n l (fx+ c0 1))))
+               (vec (at br 1) (at br 2) (at br 3))))
+            ((and (fx= c 35) (fx< (fx+ p 1) n) (fx= (at src (fx+ p 1)) 40))
+             (skip-balanced-list src (fx+ p 2) n l (fx+ c0 2) 1))
+            ((fx= c 40)
+             (skip-balanced-list src (fx+ p 1) n l (fx+ c0 1) 1))
+            ((sym-byte-p c)
+             (let ((ed (scan-sym-end src p n)))
+               (vec ed l (fx+ c0 (fx- ed p)))))
+            (t (vec (fx+ p 1) l (fx+ c0 1))))))))
+
+  ;; Decode backslash escapes inside a |...| bar-quoted symbol interior [i..end) identically to parse-lisp.
+  (def- decode-bar-loop ((src str) (i i64) (end i64) (sb !strbuf)) -> str
+    (if (fx>= i end)
+      (strbuf-to-str sb)
+      (let ((c (at src i)))
+        (if (and (fx= c 92) (fx< (fx+ i 1) end))
+          (let* ((nx (at src (fx+ i 1)))
+                 (out (cond
+                        ((fx= nx 110) 10)
+                        ((fx= nx 116) 9)
+                        ((fx= nx 114) 13)
+                        ((fx= nx 34) 34)
+                        ((fx= nx 92) 92)
+                        (t nx))))
+            (decode-bar-loop src (fx+ i 2) end (strbuf-push-byte! sb out)))
+          (decode-bar-loop src (fx+ i 1) end (strbuf-push-byte! sb c))))))
+
+  ;; Decode a |...| bar-quoted symbol interior [start..end) and apply ASCII case folding to match parse-lisp.
+  (def- decode-bar-lc ((src str) (start i64) (end i64)) -> str
+    (if (fx>= start end)
+      ""
+      (string-downcase (decode-bar-loop src start end (strbuf-new (fx- end start))))))
+
+  ;; Normalize a symbol name extracted from a diagnostic (decoding outer `|...|` if present, then ASCII-downcasing).
+  (def- normalize-sym-lc ((s str)) -> str
+    (let* ((t0 (str-trim s))
+           (n (len t0)))
+      (if (and (fx>= n 2) (fx= (at t0 0) 124) (fx= (at t0 (fx- n 1)) 124))
+        (decode-bar-lc t0 1 (fx- n 1))
+        (string-downcase t0))))
+
+  ;; Parse a positive decimal integer in s[i..end); returns -1 on invalid or empty input.
+  (def- parse-pos-int-range ((s str) (i i64) (end i64) (acc i64)) -> i64
+    (if (fx>= i end)
+      acc
+      (let ((c (at s i)))
+        (if (and (digit-byte-p c) (fx<= acc 100000000))
+          (parse-pos-int-range s (fx+ i 1) end (fx+ (fx* acc 10) (fx- c 48)))
+          -1))))
+
+  ;; Parse a positive decimal integer across the entire string s, or return -1.
+  (def- parse-pos-int ((s str)) -> i64
+    (let ((n (len s)))
+      (if (fx= n 0)
+        -1
+        (let ((v (parse-pos-int-range s 0 n 0)))
+          (if (fx> v 0) v -1)))))
+
+  ;; Scan forward across contiguous ASCII digits starting at idx.
+  (def- scan-digits-end ((s str) (idx i64) (n i64)) -> i64
+    (if (and (fx< idx n) (digit-byte-p (at s idx)))
+      (scan-digits-end s (fx+ idx 1) n)
+      idx))
+
+  ;; Parse a non-negative decimal integer starting at index i in s, returning -1 if no digit is present.
+  (def- parse-nonneg-at ((s str) (i i64) (n i64)) -> i64
+    (if (or (fx>= i n) (not (digit-byte-p (at s i))))
+      -1
+      (let ((ed (scan-digits-end s i n)))
+        (parse-pos-int-range s i ed 0))))
+
+  ;; Return the index of the last occurrence of byte b in s[0..hi), or -1 if absent.
+  (def- rfind-byte ((s str) (hi i64) (b i64)) -> i64
+    (let ((i (fx- hi 1)))
+      (cond
+        ((fx< i 0) -1)
+        ((fx= (at s i) b) i)
+        (t (rfind-byte s i b)))))
+
+  ;; True when path looks like a synthetic compiler staging/temp file rather than a user source path.
+  (def- temp-path-p ((p str)) -> bool
+    (or (fx>= (string-find p "/.alien-build." 0) 0)
+        (fx>= (string-find p "/xa_mac_" 0) 0)
+        (fx>= (string-find p "/xa_bundle_" 0) 0)
+        (fx>= (string-find p "/xa_src_" 0) 0)
+        (fx>= (string-find p "/xa_surface" 0) 0)))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Headline extraction & classification
+  ;; ---------------------------------------------------------------------------
+
+  ;; True when string haystack contains substring needle.
+  (def- str-contains-p ((haystack str) (needle str)) -> bool
+    (fx>= (string-find haystack needle 0) 0))
+
+  ;; True when string s begins with prefix pfx.
+  (def- str-starts-with-p ((s str) (pfx str)) -> bool
+    (let ((np (len pfx)))
+      (and (fx>= (len s) np) (string-eq-at s 0 pfx))))
+
+  ;; True when string s ends with suffix sfx.
+  (def- str-ends-with-p ((s str) (sfx str)) -> bool
+    (let ((n (len s))
+          (ns (len sfx)))
+      (and (fx>= n ns) (string-eq-at s (fx- n ns) sfx))))
+
+  ;; Scan left index past leading ASCII whitespace.
+  (def- trim-left-idx ((s str) (i i64) (n i64)) -> i64
+    (if (and (fx< i n) (ws-byte-p (at s i)))
+      (trim-left-idx s (fx+ i 1) n)
+      i))
+
+  ;; Scan right index past trailing ASCII whitespace.
+  (def- trim-right-idx ((s str) (i i64)) -> i64
+    (if (and (fx> i 0) (ws-byte-p (at s (fx- i 1))))
+      (trim-right-idx s (fx- i 1))
+      i))
+
+  ;; Strip leading ASCII whitespace from s.
+  (def- str-trim-left ((s str)) -> str
+    (let ((n (len s)))
+      (sub s (trim-left-idx s 0 n) n)))
+
+  ;; Strip trailing ASCII whitespace from s.
+  (def- str-trim-right ((s str)) -> str
+    (sub s 0 (trim-right-idx s (len s))))
+
+  ;; Strip leading and trailing ASCII whitespace from s.
+  (def- str-trim ((s str)) -> str
+    (let* ((n (len s))
+           (lo (trim-left-idx s 0 n))
+           (hi (trim-right-idx s n)))
+      (if (fx>= lo hi) "" (sub s lo hi))))
+
+  ;; Extract the first non-empty error headline before any Backtrace block, stripping "LispError: ".
+  (def first-error-line ((text str)) -> str
+    (let* ((trimmed (str-trim-left text))
+           (bt (string-find trimmed "\nBacktrace:" 0))
+           (pre (if (fx>= bt 0) (sub trimmed 0 bt) trimmed))
+           (nl (bytes-find-byte pre 0 10))
+           (raw (str-trim-right (if (fx>= nl 0) (sub pre 0 nl) pre))))
+      (cond
+        ((str-starts-with-p raw "LispError: ") (sub raw 11 (len raw)))
+        ((str-starts-with-p raw "xa_cli: error: ") (sub raw 15 (len raw)))
+        (t raw))))
+
+  ;; Classify leading compiler diagnostic prefixes FIRST so symbol names like `|Type error|`
+  ;; inside `Unbound variable: Type error` never hijack error-code classification.
+  (def- classify-code-prefix ((msg str)) -> str
+    (cond
+      ((or (str-starts-with-p msg "Unbound variable:")
+           (str-starts-with-p msg "Unbound ")
+           (str-starts-with-p msg "Undefined ")
+           (str-starts-with-p msg "Unknown symbol")) "name_error")
+      ((or (str-starts-with-p msg "Arity ")
+           (str-starts-with-p msg "Wrong number of arguments")) "arity_error")
+      ((or (str-starts-with-p msg "Type error")
+           (str-starts-with-p msg "Strict type error")
+           (str-starts-with-p msg "Type mismatch")
+           (str-starts-with-p msg "type error")) "type_error")
+      ((or (str-starts-with-p msg "Syntax error")
+           (str-starts-with-p msg "syntax error")
+           (str-starts-with-p msg "Parse error")
+           (str-starts-with-p msg "parse error")
+           (str-starts-with-p msg "Unclosed '('")
+           (str-starts-with-p msg "Unexpected ')'")
+           (str-starts-with-p msg "Unterminated string")
+           (str-starts-with-p msg "Unterminated |symbol|")
+           (str-starts-with-p msg "Dangling quote")
+           (str-starts-with-p msg "Dotted pair syntax")) "parse_error")
+      ((str-starts-with-p msg "Security error") "security_error")
+      ((str-starts-with-p msg "Module error") "module_error")
+      ((str-starts-with-p msg "Capability error") "capability_error")
+      ((or (str-starts-with-p msg "Pure error")
+           (str-starts-with-p msg "Pure mode forbids")) "pure_error")
+      ((str-starts-with-p msg "Contract violation") "contract_violation")
+      ((or (str-starts-with-p msg "Non-exhaustive match")
+           (str-starts-with-p msg "Match error")) "match_error")
+      (t "")))
+
+  ;; Classify a compiler or CLI error headline into a stable machine-readable diagnostic code.
+  (def classify-code ((msg str)) -> str
+    (let ((pfx (classify-code-prefix msg)))
+      (cond
+        ((fx> (len pfx) 0) pfx)
+        ((str-contains-p msg "Security error") "security_error")
+        ((str-contains-p msg "Module error") "module_error")
+        ((or (str-contains-p msg "Type error")
+             (str-contains-p msg "Strict type error")
+             (str-contains-p msg "Type mismatch")
+             (str-contains-p msg "type error")) "type_error")
+        ((str-contains-p msg "Capability error") "capability_error")
+        ((or (str-contains-p msg "Pure error")
+             (str-contains-p msg "Pure mode forbids")) "pure_error")
+        ((str-contains-p msg "Contract violation") "contract_violation")
+        ((or (str-contains-p msg "Non-exhaustive match")
+             (str-contains-p msg "Match error")) "match_error")
+        ((or (str-contains-p msg "Parse error")
+             (str-contains-p msg "parse error")
+             (str-contains-p msg "Syntax error")
+             (str-contains-p msg "syntax error")
+             (str-contains-p msg "Unclosed '('")
+             (str-contains-p msg "Unexpected ')'")
+             (str-contains-p msg "Unterminated string")
+             (str-contains-p msg "Unterminated |symbol|")
+             (str-contains-p msg "Dangling quote")
+             (str-contains-p msg "Dotted pair syntax")) "parse_error")
+        ((or (str-contains-p msg "Unbound variable")
+             (str-contains-p msg "Unbound function")
+             (str-contains-p msg "Undefined function")
+             (str-contains-p msg "Unknown symbol")) "name_error")
+        ((or (str-contains-p msg "Arity mismatch")
+             (str-contains-p msg "Wrong number of arguments")) "arity_error")
+        (t "compile_error"))))
+
+  ;; Scan end of a function or identifier name inside a compiler diagnostic line (supports `|bar sym|`).
+  (def- msg-ident-end ((s str) (i i64) (n i64)) -> i64
+    (if (fx>= i n)
+      i
+      (let ((c (at s i)))
+        (if (or (ws-byte-p c) (fx= c 58) (fx= c 41) (fx= c 44))
+          i
+          (msg-ident-end s (fx+ i 1) n)))))
+
+  ;; Extract the full symbol tail immediately after prefix needle (preserves spaces in `|my fn|` names).
+  (def- rest-after ((msg str) (needle str)) -> str
+    (let ((p (string-find msg needle 0)))
+      (if (fx< p 0)
+        ""
+        (str-trim (sub msg (fx+ p (len needle)) (len msg))))))
+
+  ;; Extract the callee name between "Arity mismatch: " and " expects " (preserves spaces in `|my fn|`).
+  (def- extract-arity-fn ((msg str)) -> str
+    (let ((p (string-find msg "Arity mismatch: " 0)))
+      (if (fx< p 0)
+        ""
+        (let* ((st (fx+ p 16))
+               (ep (string-find msg " expects " st)))
+          (if (fx> ep st)
+            (str-trim (sub msg st ep))
+            (let ((ed (msg-ident-end msg st (len msg))))
+              (if (fx> ed st) (sub msg st ed) "")))))))
+
+  ;; Extract the failing function name referenced by " in <fn>:" or "in <fn>:" (preserves spaces in `|my fn|`).
+  (def extract-fn-name ((msg str)) -> str
+    (let* ((p0 (string-find msg " in " 0))
+           (st (cond
+                 ((fx>= p0 0) (fx+ p0 4))
+                 ((str-starts-with-p msg "in ") 3)
+                 (t -1))))
+      (if (fx< st 0)
+        ""
+        (let ((col-sp (string-find msg ": " st)))
+          (if (fx> col-sp st)
+            (str-trim (sub msg st col-sp))
+            (let ((ed (msg-ident-end msg st (len msg))))
+              (if (fx> ed st) (sub msg st ed) "")))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Strictly anchored span parsing (`--> path:line[:col]` or start-of-line `path:line[:col]: `)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Return the basename (substring after the last '/') of path p.
+  (def- path-basename ((p str)) -> str
+    (let ((sl (rfind-byte p (len p) 47)))
+      (if (fx< sl 0) p (sub p (fx+ sl 1) (len p)))))
+
+  ;; Preserve full default-file whenever extracted span path is empty or matches only default-file's basename.
+  (def resolve-span-file ((sp-file str) (default-file str)) -> str
+    (cond
+      ((fx= (len sp-file) 0) default-file)
+      ((and (fx> (len default-file) 0)
+            (fx< (rfind-byte sp-file (len sp-file) 47) 0)
+            (equal sp-file (path-basename default-file)))
+       default-file)
+      (t sp-file)))
+
+  ;; True when candidate path p has a non-empty stem ending strictly with `.aln`, `.als`, or `.alh`.
+  (def- valid-source-ext-p ((p str)) -> bool
+    (let ((n (len p)))
+      (and (fx> n 4)
+           (or (string-eq-at p (fx- n 4) ".aln")
+               (string-eq-at p (fx- n 4) ".als")
+               (string-eq-at p (fx- n 4) ".alh")))))
+
+  ;; True when a left-trimmed line begins with a case-insensitive `note:` prefix (always ignored for primary spans).
+  (def- note-line-p ((tline str)) -> bool
+    (and (fx>= (len tline) 5)
+         (let ((c0 (at tline 0))
+               (c1 (at tline 1))
+               (c2 (at tline 2))
+               (c3 (at tline 3))
+               (c4 (at tline 4)))
+           (and (or (fx= c0 110) (fx= c0 78))
+                (or (fx= c1 111) (fx= c1 79))
+                (or (fx= c2 116) (fx= c2 84))
+                (or (fx= c3 101) (fx= c3 69))
+                (fx= c4 58)))))
+
+  ;; Parse strictly `<path>:<line>` or `<path>:<line>:<col>` where `<path>` ends with `.aln`/`.als`/`.alh`
+  ;; and `<line>`/`<col>` are strictly positive integers with NO extra `:digits` or non-digit suffixes.
+  ;; Preserves spaces, parentheses, apostrophes, and leading spaces inside `<path>`.
+  (def- parse-strict-path-line-col ((raw str)) -> SpanHit
+    (let* ((s (str-trim-right raw))
+           (n (len s))
+           (c2 (rfind-byte s n 58)))
+      (if (fx<= c2 0)
+        (make-spanhit nil "" 0 0)
+        (let ((v2 (parse-pos-int (sub s (fx+ c2 1) n))))
+          (if (fx<= v2 0)
+            (make-spanhit nil "" 0 0)
+            (let ((head2 (sub s 0 c2)))
+              (if (valid-source-ext-p head2)
+                (make-spanhit t head2 v2 1)
+                (let ((c1 (rfind-byte s c2 58)))
+                  (if (fx<= c1 0)
+                    (make-spanhit nil "" 0 0)
+                    (let ((v1 (parse-pos-int (sub s (fx+ c1 1) c2)))
+                          (head1 (sub s 0 c1)))
+                      (if (and (fx> v1 0) (valid-source-ext-p head1))
+                        (make-spanhit t head1 v1 v2)
+                        (make-spanhit nil "" 0 0))))))))))))
+
+  ;; True when string s matches prefix pfx starting at byte offset pos within length n.
+  (def- str-starts-at-p ((s str) (pos i64) (n i64) (pfx str)) -> bool
+    (let ((np (len pfx)))
+      (and (fx<= (fx+ pos np) n) (string-eq-at s pos pfx))))
+
+  ;; Advance byte offset pos past any stacked start-of-line tool prefixes in strictly O(N) time.
+  (def- skip-sol-prefixes-pos ((s str) (pos i64) (n i64)) -> i64
+    (cond
+      ((str-starts-at-p s pos n "alien-surface: error: ") (skip-sol-prefixes-pos s (fx+ pos 22) n))
+      ((str-starts-at-p s pos n "xa_cli: error: ") (skip-sol-prefixes-pos s (fx+ pos 15) n))
+      ((str-starts-at-p s pos n "LispError: ") (skip-sol-prefixes-pos s (fx+ pos 11) n))
+      ((str-starts-at-p s pos n "warning: ") (skip-sol-prefixes-pos s (fx+ pos 9) n))
+      ((str-starts-at-p s pos n "ERROR: ") (skip-sol-prefixes-pos s (fx+ pos 7) n))
+      ((str-starts-at-p s pos n "error: ") (skip-sol-prefixes-pos s (fx+ pos 7) n))
+      (t pos)))
+
+  ;; Strip known stacked start-of-line tool prefixes in O(N) via one final slice (preserving leading path spaces).
+  (def- strip-sol-prefixes ((s str)) -> str
+    (let* ((n (len s))
+           (pos (skip-sol-prefixes-pos s 0 n)))
+      (if (fx= pos 0) s (sub s pos n))))
+
+  ;; Pass 1 (O(N)): scan line-by-line for an anchored `--> <path>:<line>[:<col>]` line, ignoring `note:` lines.
+  (def- parse-arrow-lines-loop ((text str) (pos i64) (n i64)) -> SpanHit
+    (if (fx>= pos n)
+      (make-spanhit nil "" 0 0)
+      (let* ((nl (bytes-find-byte-in text pos n 10))
+             (le0 (if (fx< nl 0) n nl))
+             (le (if (and (fx> le0 pos) (fx= (at text (fx- le0 1)) 13)) (fx- le0 1) le0))
+             (nxt (if (fx< nl 0) n (fx+ nl 1)))
+             (tline (str-trim-left (sub text pos le))))
+        (cond
+          ((note-line-p tline) (parse-arrow-lines-loop text nxt n))
+          ((str-starts-with-p tline "--> ")
+           (let ((sp (parse-strict-path-line-col (sub tline 4 (len tline)))))
+             (if (spanhit-found sp) sp (parse-arrow-lines-loop text nxt n))))
+          (t (parse-arrow-lines-loop text nxt n))))))
+
+  ;; Pass 2 (O(N)): scan line-by-line for a start-of-line `<path>:<line>[:<col>]: ` span, ignoring `note:` lines.
+  (def- parse-sol-lines-loop ((text str) (pos i64) (n i64)) -> SpanHit
+    (if (fx>= pos n)
+      (make-spanhit nil "" 0 0)
+      (let* ((nl (bytes-find-byte-in text pos n 10))
+             (le0 (if (fx< nl 0) n nl))
+             (le (if (and (fx> le0 pos) (fx= (at text (fx- le0 1)) 13)) (fx- le0 1) le0))
+             (nxt (if (fx< nl 0) n (fx+ nl 1)))
+             (line (sub text pos le))
+             (tline (str-trim-left line)))
+        (if (note-line-p tline)
+          (parse-sol-lines-loop text nxt n)
+          (let* ((s (strip-sol-prefixes line))
+                 (sep (string-find s ": " 0)))
+            (if (fx<= sep 0)
+              (parse-sol-lines-loop text nxt n)
+              (let ((sp (parse-strict-path-line-col (sub s 0 sep))))
+                (if (spanhit-found sp) sp (parse-sol-lines-loop text nxt n)))))))))
+
+  ;; Parse the first strictly anchored `--> file:line[:col]` or start-of-line `file:line[:col]: ` span in O(N).
+  ;; Ignores `note:` lines completely and rejects stray embedded tokens such as `|fake.aln:7:3|` or `bad.alh:12:3:777`.
+  (def parse-span ((text str)) -> SpanHit
+    (let* ((n (len text))
+           (s1 (parse-arrow-lines-loop text 0 n)))
+      (if (spanhit-found s1)
+        s1
+        (parse-sol-lines-loop text 0 n))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Source-level locators: (module ...), (def fn ...), tokens, and parse errors
+  ;; ---------------------------------------------------------------------------
+
+  ;; True when lowercased head symbol introduces a function or macro definition.
+  (def- def-head-p ((hd-lc str)) -> bool
+    (or (equal hd-lc "def") (equal hd-lc "def-") (equal hd-lc "defun")
+        (equal hd-lc "defun-local") (equal hd-lc "defmacro")))
+
+  ;; True when lowercased head symbol introduces a non-executable declaration form skipped by expr scanners.
+  (def- skip-decl-head-p ((hd-lc str)) -> bool
+    (or (equal hd-lc "quote") (equal hd-lc "export")
+        (equal hd-lc "struct") (equal hd-lc "type") (equal hd-lc "data")))
+
+  ;; Read the symbol immediately after `(module` (bare or decoded `|bar|` with ASCII downcase), or "".
+  (def- read-module-name ((src str) (i i64) (n i64) (ln i64) (col i64)) -> (tuple str i64 i64 i64)
+    (let* ((w (skip-ws-comments src i n ln col))
+           (p (at w 0))
+           (l (at w 1))
+           (c0 (at w 2)))
+      (cond
+        ((fx>= p n) (vec "" p l c0))
+        ((fx= (at src p) 124)
+         (let* ((br (skip-bar-sym src (fx+ p 1) n l (fx+ c0 1)))
+                (ni (at br 1))
+                (nm (if (and (at br 0) (fx>= ni (fx+ p 2))) (decode-bar-lc src (fx+ p 1) (fx- ni 1)) "")))
+           (vec nm ni (at br 2) (at br 3))))
+        ((sym-byte-p (at src p))
+         (let ((ed (scan-sym-end src p n)))
+           (vec (string-downcase (sub src p ed)) ed l (fx+ c0 (fx- ed p)))))
+        (t (vec "" p l c0)))))
+
+  ;; Inspect the identifier right after `(def` (supporting multi-line, comments, `(def (fn a) ...)`,
+  ;; decoded `|bar|` symbols with backslash escapes, and ASCII case folding).
+  ;; Returns (vec found-p hit-line hit-col resume-i resume-line resume-col).
+  (def- check-def-target ((src str) (i i64) (n i64) (ln i64) (col i64)
+                          (target-lc str)) -> (tuple bool i64 i64 i64 i64 i64)
+    (let* ((w1 (skip-ws-comments src i n ln col))
+           (p1 (at w1 0))
+           (l1 (at w1 1))
+           (c1 (at w1 2)))
+      (if (fx>= p1 n)
+        (vec nil 0 0 p1 l1 c1)
+        (let* ((w2 (if (fx= (at src p1) 40)
+                     (skip-ws-comments src (fx+ p1 1) n l1 (fx+ c1 1))
+                     w1))
+               (p2 (at w2 0))
+               (l2 (at w2 1))
+               (c2 (at w2 2)))
+          (cond
+            ((fx>= p2 n) (vec nil 0 0 p2 l2 c2))
+            ((fx= (at src p2) 124)
+             (let* ((br (skip-bar-sym src (fx+ p2 1) n l2 (fx+ c2 1)))
+                    (ni (at br 1))
+                    (ok (and (at br 0) (fx>= ni (fx+ p2 2))
+                             (equal (decode-bar-lc src (fx+ p2 1) (fx- ni 1)) target-lc))))
+               (vec ok (if ok l2 0) (if ok c2 0) ni (at br 2) (at br 3))))
+            ((sym-byte-p (at src p2))
+             (let* ((ed (scan-sym-end src p2 n))
+                    (ok (equal (string-downcase (sub src p2 ed)) target-lc)))
+               (vec ok (if ok l2 0) (if ok c2 0) ed l2 (fx+ c2 (fx- ed p2)))))
+            (t (vec nil 0 0 p2 l2 c2)))))))
+
+  ;; Strictly linear O(N) source scan locating `(def <target> ...)` or `(def (<target> ...) ...)`,
+  ;; tracking enclosing `(module <name> ...)` scope and total hit count.
+  ;; When `req-mod` is non-empty, matches ONLY definitions inside `(module <req-mod> ...)` (never top-level defs).
+  ;; Returns LocHit ONLY when exactly 1 matching definition exists (multiple defs / redefinitions return 0:0).
+  (def- locate-def-loop ((src str) (i i64) (n i64) (ln i64) (col i64)
+                         (target-lc str) (req-mod str) (depth i64) (mod-stk (list (pair str i64)))
+                         (after-lp bool) (hits i64) (h-ln i64) (h-col i64)) -> LocHit
+    (if (fx>= i n)
+      (if (fx= hits 1) (make-lochit t h-ln h-col) (make-lochit nil 0 0))
+      (let ((c (at src i)))
+        (cond
+          ((fx= c 10)
+           (locate-def-loop src (fx+ i 1) n (fx+ ln 1) 1 target-lc req-mod depth mod-stk after-lp hits h-ln h-col))
+          ((or (fx= c 32) (fx= c 9) (fx= c 13))
+           (locate-def-loop src (fx+ i 1) n ln (fx+ col 1) target-lc req-mod depth mod-stk after-lp hits h-ln h-col))
+          ((fx= c 59)
+           (let ((e (skip-comment src i n)))
+             (locate-def-loop src e n ln (fx+ col (fx- e i)) target-lc req-mod depth mod-stk after-lp hits h-ln h-col)))
+          ((fx= c 34)
+           (let ((sr (skip-string-lit src (fx+ i 1) n ln (fx+ col 1))))
+             (locate-def-loop src (at sr 1) n (at sr 2) (at sr 3) target-lc req-mod depth mod-stk nil hits h-ln h-col)))
+          ((or (fx= c 39) (fx= c 96))
+           (let ((d (skip-datum src (fx+ i 1) n ln (fx+ col 1))))
+             (locate-def-loop src (at d 0) n (at d 1) (at d 2) target-lc req-mod depth mod-stk nil hits h-ln h-col)))
+          ((fx= c 40)
+           (locate-def-loop src (fx+ i 1) n ln (fx+ col 1) target-lc req-mod (fx+ depth 1) mod-stk t hits h-ln h-col))
+          ((fx= c 41)
+           (let* ((nd (if (fx> depth 0) (fx- depth 1) 0))
+                  (mstk2 (if (and (pairp mod-stk) (fx< nd (cdr (car mod-stk)))) (cdr mod-stk) mod-stk)))
+             (locate-def-loop src (fx+ i 1) n ln (fx+ col 1) target-lc req-mod nd mstk2 nil hits h-ln h-col)))
+          ((or (fx= c 124) (sym-byte-p c))
+           (let* ((is-bar (fx= c 124))
+                  (br (if is-bar (skip-bar-sym src (fx+ i 1) n ln (fx+ col 1)) (vec t 0 0 0)))
+                  (ed (if is-bar (at br 1) (scan-sym-end src i n)))
+                  (nln (if is-bar (at br 2) ln))
+                  (ncol (if is-bar (at br 3) (fx+ col (fx- ed i))))
+                  (tok-lc (if is-bar
+                            (if (and (at br 0) (fx>= ed (fx+ i 2))) (decode-bar-lc src (fx+ i 1) (fx- ed 1)) "")
+                            (string-downcase (sub src i ed))))
+                  (cur-mod (if (pairp mod-stk) (car (car mod-stk)) "")))
+             (cond
+               ((and after-lp (equal tok-lc "quote"))
+                (let* ((sk (skip-balanced-list src ed n nln ncol 1))
+                       (nd (if (fx> depth 0) (fx- depth 1) 0))
+                       (mstk2 (if (and (pairp mod-stk) (fx< nd (cdr (car mod-stk)))) (cdr mod-stk) mod-stk)))
+                  (locate-def-loop src (at sk 0) n (at sk 1) (at sk 2) target-lc req-mod nd mstk2 nil hits h-ln h-col)))
+               ((and after-lp (equal tok-lc "module"))
+                (let* ((mr (read-module-name src ed n nln ncol))
+                       (mname (at mr 0))
+                       (mstk2 (if (fx> (len mname) 0) (cons (cons mname depth) mod-stk) mod-stk)))
+                  (locate-def-loop src (at mr 1) n (at mr 2) (at mr 3) target-lc req-mod depth mstk2 nil hits h-ln h-col)))
+               ((and after-lp (def-head-p tok-lc) (or (fx= (len req-mod) 0) (equal cur-mod req-mod)))
+                (let* ((chk (check-def-target src ed n nln ncol target-lc))
+                       (matched (at chk 0))
+                       (nhits (if matched (fx+ hits 1) hits))
+                       (fln (if (and matched (fx= hits 0)) (at chk 1) h-ln))
+                       (fcol (if (and matched (fx= hits 0)) (at chk 2) h-col)))
+                  (locate-def-loop src (at chk 3) n (at chk 4) (at chk 5) target-lc req-mod depth mod-stk nil nhits fln fcol)))
+               (t
+                (locate-def-loop src ed n nln ncol target-lc req-mod depth mod-stk nil hits h-ln h-col)))))
+          (t
+           (locate-def-loop src (fx+ i 1) n ln (fx+ col 1) target-lc req-mod depth mod-stk nil hits h-ln h-col))))))
+
+  ;; Locate the unambiguous 1-based (line, col) of `(def fn ...)` / `(def- fn ...)` / `(defun fn ...)` in src.
+  ;; For module-qualified `mod/fn`, matches ONLY `(def fn ...)` inside `(module mod ...)` (never top-level `fn`).
+  ;; Returns 0:0 when multiple definitions of the same name exist (legal redefinition -> zero false-blame).
+  (def locate-def ((src str) (fn-name str)) -> LocHit
+    (if (or (fx= (len src) 0) (fx= (len fn-name) 0))
+      (make-lochit nil 0 0)
+      (let* ((fn-lc (normalize-sym-lc fn-name))
+             (sl (rfind-byte fn-lc (len fn-lc) 47)))
+        (if (and (fx> sl 0) (fx< (fx+ sl 1) (len fn-lc)))
+          (let ((mod-pfx (sub fn-lc 0 sl))
+                (short (sub fn-lc (fx+ sl 1) (len fn-lc))))
+            (locate-def-loop src 0 (len src) 1 1 short mod-pfx 0 nil nil 0 0 0))
+          (locate-def-loop src 0 (len src) 1 1 fn-lc "" 0 nil nil 0 0 0)))))
+
+  ;; Tail-recursive O(N) source scan locating the first occurrence of token tok (case-folded, decoded `|bar|`,
+  ;; ignoring comments, strings, `'...`, `` `... ``, and `(quote ...)` forms).
+  (def- locate-token-loop ((src str) (i i64) (n i64) (ln i64) (col i64) (tok-lc str)
+                           (call-only bool) (after-lp bool)) -> LocHit
+    (if (fx>= i n)
+      (make-lochit nil 0 0)
+      (let ((c (at src i)))
+        (cond
+          ((fx= c 10) (locate-token-loop src (fx+ i 1) n (fx+ ln 1) 1 tok-lc call-only after-lp))
+          ((or (fx= c 32) (fx= c 9) (fx= c 13))
+           (locate-token-loop src (fx+ i 1) n ln (fx+ col 1) tok-lc call-only after-lp))
+          ((fx= c 59)
+           (let ((e (skip-comment src i n)))
+             (locate-token-loop src e n ln (fx+ col (fx- e i)) tok-lc call-only after-lp)))
+          ((fx= c 34)
+           (let ((sr (skip-string-lit src (fx+ i 1) n ln (fx+ col 1))))
+             (locate-token-loop src (at sr 1) n (at sr 2) (at sr 3) tok-lc call-only nil)))
+          ((or (fx= c 39) (fx= c 96))
+           (let ((d (skip-datum src (fx+ i 1) n ln (fx+ col 1))))
+             (locate-token-loop src (at d 0) n (at d 1) (at d 2) tok-lc call-only nil)))
+          ((fx= c 124)
+           (let* ((br (skip-bar-sym src (fx+ i 1) n ln (fx+ col 1)))
+                  (ni (at br 1))
+                  (w (if (and (at br 0) (fx>= ni (fx+ i 2))) (decode-bar-lc src (fx+ i 1) (fx- ni 1)) "")))
+             (cond
+               ((and after-lp (equal w "quote"))
+                (let ((sk (skip-balanced-list src ni n (at br 2) (at br 3) 1)))
+                  (locate-token-loop src (at sk 0) n (at sk 1) (at sk 2) tok-lc call-only nil)))
+               ((and (at br 0) (equal w tok-lc) (or (not call-only) after-lp))
+                (make-lochit t ln col))
+               (t (locate-token-loop src ni n (at br 2) (at br 3) tok-lc call-only nil)))))
+          ((fx= c 40) (locate-token-loop src (fx+ i 1) n ln (fx+ col 1) tok-lc call-only t))
+          ((sym-byte-p c)
+           (let* ((ed (scan-sym-end src i n))
+                  (w (string-downcase (sub src i ed)))
+                  (ncol (fx+ col (fx- ed i))))
+             (cond
+               ((and after-lp (equal w "quote"))
+                (let ((sk (skip-balanced-list src ed n ln ncol 1)))
+                  (locate-token-loop src (at sk 0) n (at sk 1) (at sk 2) tok-lc call-only nil)))
+               ((and (equal w tok-lc) (or (not call-only) after-lp))
+                (make-lochit t ln col))
+               (t (locate-token-loop src ed n ln ncol tok-lc call-only nil)))))
+          (t (locate-token-loop src (fx+ i 1) n ln (fx+ col 1) tok-lc call-only nil))))))
+
+  ;; Locate the 1-based (line, col) of the first occurrence of token tok in src (ignoring comments/strings/quotes).
+  (def locate-token ((src str) (tok str) (call-only bool)) -> LocHit
+    (if (or (fx= (len src) 0) (fx= (len tok) 0))
+      (make-lochit nil 0 0)
+      (locate-token-loop src 0 (len src) 1 1 (normalize-sym-lc tok) call-only nil)))
+
+  ;; Scan Alien source brackets, strings, bar-symbols, and dangling quotes to pinpoint a parse error.
+  ;; Matches parse-lisp: mid-token '|' inside `a|b` is consumed as part of the bare atom, not as a bar-quote.
+  (def- scan-parse-err ((src str) (i i64) (n i64) (ln i64) (col i64) (stk (list OpenPos))
+                        (q-line i64) (q-col i64)) -> LocHit
+    (if (fx>= i n)
+      (cond
+        ((not (null stk))
+         (let ((top (car stk)))
+           (make-lochit t (openpos-line top) (openpos-col top))))
+        ((fx> q-line 0) (make-lochit t q-line q-col))
+        (t (make-lochit nil 0 0)))
+      (let ((c (at src i)))
+        (cond
+          ((fx= c 10) (scan-parse-err src (fx+ i 1) n (fx+ ln 1) 1 stk q-line q-col))
+          ((or (fx= c 32) (fx= c 9) (fx= c 13))
+           (scan-parse-err src (fx+ i 1) n ln (fx+ col 1) stk q-line q-col))
+          ((fx= c 59)
+           (let ((e (skip-comment src i n)))
+             (scan-parse-err src e n ln (fx+ col (fx- e i)) stk q-line q-col)))
+          ((fx= c 34)
+           (let ((sr (skip-string-lit src (fx+ i 1) n ln (fx+ col 1))))
+             (if (not (at sr 0))
+               (make-lochit t ln col)
+               (scan-parse-err src (at sr 1) n (at sr 2) (at sr 3) stk 0 0))))
+          ((fx= c 124)
+           (let ((br (skip-bar-sym src (fx+ i 1) n ln (fx+ col 1))))
+             (if (not (at br 0))
+               (make-lochit t ln col)
+               (scan-parse-err src (at br 1) n (at br 2) (at br 3) stk 0 0))))
+          ((and (fx= c 35) (fx< (fx+ i 1) n) (fx= (at src (fx+ i 1)) 40))
+           (scan-parse-err src (fx+ i 2) n ln (fx+ col 2) (cons (make-openpos ln col) stk) 0 0))
+          ((fx= c 40)
+           (scan-parse-err src (fx+ i 1) n ln (fx+ col 1) (cons (make-openpos ln col) stk) 0 0))
+          ((fx= c 41)
+           (cond
+             ((fx> q-line 0) (make-lochit t q-line q-col))
+             ((null stk) (make-lochit t ln col))
+             (t (scan-parse-err src (fx+ i 1) n ln (fx+ col 1) (cdr stk) 0 0))))
+          ((or (fx= c 39) (fx= c 96) (fx= c 44))
+           (let ((step (if (and (fx= c 44) (fx< (fx+ i 1) n) (fx= (at src (fx+ i 1)) 64)) 2 1)))
+             (scan-parse-err src (fx+ i step) n ln (fx+ col step) stk ln col)))
+          (t
+           (let ((ed (if (sym-byte-p c) (scan-sym-end src i n) (fx+ i 1))))
+             (scan-parse-err src ed n ln (fx+ col (fx- ed i)) stk 0 0)))))))
+
+  ;; Locate the 1-based (line, col) of a reader/parse error inside Alien source text.
+  (def locate-parse-error ((src str) (msg str)) -> LocHit
+    (if (fx= (len src) 0)
+      (make-lochit nil 0 0)
+      (let ((h (scan-parse-err src 0 (len src) 1 1 nil 0 0)))
+        (cond
+          ((lochit-found h) h)
+          ((str-contains-p msg "Dotted pair") (locate-token src "." nil))
+          (t (make-lochit nil 0 0))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Unambiguous source resolution (feature flags, arity-site & ref scanners)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Single-pass O(N) source-feature flag scan (outside comments, strings, and `'...`/`(quote ...)`):
+  ;;   bit 1 = `(import ...)`
+  ;;   bit 2 = `(defmacro ...)`
+  ;;   bit 4 = `(-> ...)` or `(->> ...)` threading macro in call-head position (excludes return-type `->`)
+  ;;   bit 8 = quasiquote / unquote (backtick `` ` ``, `,`, `,@`, `(quasiquote ...)`, `(unquote ...)`)
+  (def- scan-src-flags-loop ((src str) (i i64) (n i64) (ln i64) (col i64) (after-lp bool) (flags i64)) -> i64
+    (if (or (fx>= i n) (fx= flags 15))
+      flags
+      (let ((c (at src i)))
+        (cond
+          ((fx= c 10) (scan-src-flags-loop src (fx+ i 1) n (fx+ ln 1) 1 after-lp flags))
+          ((or (fx= c 32) (fx= c 9) (fx= c 13))
+           (scan-src-flags-loop src (fx+ i 1) n ln (fx+ col 1) after-lp flags))
+          ((fx= c 59)
+           (let ((e (skip-comment src i n)))
+             (scan-src-flags-loop src e n ln (fx+ col (fx- e i)) after-lp flags)))
+          ((fx= c 34)
+           (let ((sr (skip-string-lit src (fx+ i 1) n ln (fx+ col 1))))
+             (scan-src-flags-loop src (at sr 1) n (at sr 2) (at sr 3) nil flags)))
+          ((fx= c 39)
+           (let ((d (skip-datum src (fx+ i 1) n ln (fx+ col 1))))
+             (scan-src-flags-loop src (at d 0) n (at d 1) (at d 2) nil flags)))
+          ((or (fx= c 96) (fx= c 44))
+           (let ((step (if (and (fx= c 44) (fx< (fx+ i 1) n) (fx= (at src (fx+ i 1)) 64)) 2 1)))
+             (scan-src-flags-loop src (fx+ i step) n ln (fx+ col step) nil (fxor flags 8))))
+          ((fx= c 40) (scan-src-flags-loop src (fx+ i 1) n ln (fx+ col 1) t flags))
+          ((or (fx= c 124) (sym-byte-p c))
+           (let* ((is-bar (fx= c 124))
+                  (br (if is-bar (skip-bar-sym src (fx+ i 1) n ln (fx+ col 1)) (vec t 0 0 0)))
+                  (ed (if is-bar (at br 1) (scan-sym-end src i n)))
+                  (nln (if is-bar (at br 2) ln))
+                  (ncol (if is-bar (at br 3) (fx+ col (fx- ed i))))
+                  (w (if is-bar
+                       (if (and (at br 0) (fx>= ed (fx+ i 2))) (decode-bar-lc src (fx+ i 1) (fx- ed 1)) "")
+                       (string-downcase (sub src i ed)))))
+             (cond
+               ((and after-lp (equal w "quote"))
+                (let ((sk (skip-balanced-list src ed n nln ncol 1)))
+                  (scan-src-flags-loop src (at sk 0) n (at sk 1) (at sk 2) nil flags)))
+               (after-lp
+                (let ((f2 (cond
+                            ((equal w "import") (fxor flags 1))
+                            ((equal w "defmacro") (fxor flags 2))
+                            ((or (equal w "->") (equal w "->>")) (fxor flags 4))
+                            ((or (equal w "quasiquote") (equal w "unquote") (equal w "unquote-splicing"))
+                             (fxor flags 8))
+                            (t flags))))
+                  (scan-src-flags-loop src ed n nln ncol nil f2)))
+               (t (scan-src-flags-loop src ed n nln ncol nil flags)))))
+          (t (scan-src-flags-loop src (fx+ i 1) n ln (fx+ col 1) nil flags))))))
+
+  ;; Compute source-feature flags bitmask for src in a single O(N) pass.
+  (def- scan-src-flags ((src str)) -> i64
+    (if (fx= (len src) 0) 0 (scan-src-flags-loop src 0 (len src) 1 1 nil 0)))
+
+  ;; Advance top stack frame after consuming a single non-head datum (counting args and stepping def hdr-stage).
+  (def- frame-consume-atom ((stk (list SexpFrame))) -> (list SexpFrame)
+    (if (null stk)
+      nil
+      (let* ((f (car stk))
+             (st (sexpframe-hdr-stage f)))
+        (cond
+          ((sexpframe-await-head f)
+           (cons (make-sexpframe nil nil 0 0 0 0) (cdr stk)))
+          ((fx= st 1)
+           (cons (make-sexpframe nil nil 0 0 (sexpframe-argc f) 2) (cdr stk)))
+          ((fx= st 2)
+           (cons (make-sexpframe nil nil 0 0 (fx+ (sexpframe-argc f) 1) 0) (cdr stk)))
+          (t
+           (cons (make-sexpframe nil (sexpframe-is-target f) (sexpframe-hit-line f) (sexpframe-hit-col f)
+                                 (fx+ (sexpframe-argc f) 1) 0)
+                 (cdr stk)))))))
+
+  ;; Update top stack frame when an opening '(' starts a nested list/call form; returns (vec skip-list-p new-stk).
+  (def- frame-open-list ((stk (list SexpFrame)) (is-vec bool)) -> (tuple bool (list SexpFrame))
+    (if (null stk)
+      (vec nil (list (make-sexpframe (not is-vec) nil 0 0 0 0)))
+      (let* ((f (car stk))
+             (st (sexpframe-hdr-stage f)))
+        (cond
+          ((and (not is-vec) (fx= st 1))
+           (vec t (cons (make-sexpframe nil nil 0 0 (sexpframe-argc f) 2) (cdr stk))))
+          ((and (not is-vec) (fx= st 2))
+           (vec t (cons (make-sexpframe nil nil 0 0 (sexpframe-argc f) 0) (cdr stk))))
+          (t
+           (let ((parent-upd (if (sexpframe-await-head f)
+                               (cons (make-sexpframe nil nil 0 0 0 0) (cdr stk))
+                               (cons (make-sexpframe nil (sexpframe-is-target f) (sexpframe-hit-line f)
+                                                     (sexpframe-hit-col f) (fx+ (sexpframe-argc f) 1) 0)
+                                     (cdr stk)))))
+             (vec nil (cons (make-sexpframe (not is-vec) nil 0 0 0 0) parent-upd))))))))
+
+  ;; Parse expected arity bounds `(vec got lo hi)` from an `"Arity mismatch: ..."` message (`-1` when absent).
+  (def- parse-arity-bounds ((msg str)) -> (tuple i64 i64 i64)
+    (let* ((n (len msg))
+           (gp (string-find msg ", got " 0))
+           (got (if (fx>= gp 0) (parse-nonneg-at msg (fx+ gp 6) n) -1))
+           (ep (string-find msg " expects " 0)))
+      (if (fx< ep 0)
+        (vec got -1 -1)
+        (let ((st (fx+ ep 9)))
+          (if (and (fx<= (fx+ st 9) n) (string-eq-at msg st "at least "))
+            (vec got (parse-nonneg-at msg (fx+ st 9) n) -1)
+            (let ((lo (parse-nonneg-at msg st n)))
+              (if (fx< lo 0)
+                (vec got -1 -1)
+                (let* ((ed (scan-digits-end msg st n))
+                       (is-to (and (fx<= (fx+ ed 4) n) (string-eq-at msg ed " to ")))
+                       (hi (if is-to (parse-nonneg-at msg (fx+ ed 4) n) lo)))
+                  (vec got lo hi)))))))))
+
+  ;; True when observed call-site argument count `argc` matches the reported mismatch `(got, lo, hi)`.
+  (def- arity-site-match-p ((argc i64) (got i64) (lo i64) (hi i64)) -> bool
+    (and (fx= argc got)
+         (or (fx< lo 0)
+             (fx< argc lo)
+             (and (fx>= hi 0) (fx> argc hi)))))
+
+  ;; Single-pass O(N) scanner matching call sites `(fn arg1 ...)` outside quotes/def headers whose argument count
+  ;; mismatches the reported arity; returns a LocHit only when exactly one matching site exists.
+  (def- scan-arity-loop ((src str) (i i64) (n i64) (ln i64) (col i64) (fn-lc str)
+                         (got i64) (lo i64) (hi i64) (stk (list SexpFrame))
+                         (hits i64) (h-ln i64) (h-col i64)) -> LocHit
+    (if (fx>= i n)
+      (if (fx= hits 1) (make-lochit t h-ln h-col) (make-lochit nil 0 0))
+      (let ((c (at src i)))
+        (cond
+          ((fx= c 10) (scan-arity-loop src (fx+ i 1) n (fx+ ln 1) 1 fn-lc got lo hi stk hits h-ln h-col))
+          ((or (fx= c 32) (fx= c 9) (fx= c 13))
+           (scan-arity-loop src (fx+ i 1) n ln (fx+ col 1) fn-lc got lo hi stk hits h-ln h-col))
+          ((fx= c 59)
+           (let ((e (skip-comment src i n)))
+             (scan-arity-loop src e n ln (fx+ col (fx- e i)) fn-lc got lo hi stk hits h-ln h-col)))
+          ((fx= c 34)
+           (let ((sr (skip-string-lit src (fx+ i 1) n ln (fx+ col 1))))
+             (scan-arity-loop src (at sr 1) n (at sr 2) (at sr 3) fn-lc got lo hi
+                              (frame-consume-atom stk) hits h-ln h-col)))
+          ((fx= c 39)
+           (let ((d (skip-datum src (fx+ i 1) n ln (fx+ col 1))))
+             (scan-arity-loop src (at d 0) n (at d 1) (at d 2) fn-lc got lo hi
+                              (frame-consume-atom stk) hits h-ln h-col)))
+          ((and (fx= c 35) (fx< (fx+ i 1) n) (fx= (at src (fx+ i 1)) 40))
+           (let ((op (frame-open-list stk t)))
+             (scan-arity-loop src (fx+ i 2) n ln (fx+ col 2) fn-lc got lo hi (at op 1) hits h-ln h-col)))
+          ((fx= c 40)
+           (let ((op (frame-open-list stk nil)))
+             (if (at op 0)
+               (let ((sk (skip-balanced-list src (fx+ i 1) n ln (fx+ col 1) 1)))
+                 (scan-arity-loop src (at sk 0) n (at sk 1) (at sk 2) fn-lc got lo hi (at op 1) hits h-ln h-col))
+               (scan-arity-loop src (fx+ i 1) n ln (fx+ col 1) fn-lc got lo hi (at op 1) hits h-ln h-col))))
+          ((fx= c 41)
+           (if (null stk)
+             (scan-arity-loop src (fx+ i 1) n ln (fx+ col 1) fn-lc got lo hi nil hits h-ln h-col)
+             (let* ((f (car stk))
+                    (hit-p (and (sexpframe-is-target f) (arity-site-match-p (sexpframe-argc f) got lo hi)))
+                    (nhits (if hit-p (fx+ hits 1) hits))
+                    (nln (if (and hit-p (fx= hits 0)) (sexpframe-hit-line f) h-ln))
+                    (ncol (if (and hit-p (fx= hits 0)) (sexpframe-hit-col f) h-col)))
+               (scan-arity-loop src (fx+ i 1) n ln (fx+ col 1) fn-lc got lo hi (cdr stk) nhits nln ncol))))
+          ((or (fx= c 124) (sym-byte-p c))
+           (let* ((is-bar (fx= c 124))
+                  (br (if is-bar (skip-bar-sym src (fx+ i 1) n ln (fx+ col 1)) (vec t 0 0 0)))
+                  (ed (if is-bar (at br 1) (scan-sym-end src i n)))
+                  (nln (if is-bar (at br 2) ln))
+                  (ncol (if is-bar (at br 3) (fx+ col (fx- ed i))))
+                  (w (if is-bar
+                       (if (and (at br 0) (fx>= ed (fx+ i 2))) (decode-bar-lc src (fx+ i 1) (fx- ed 1)) "")
+                       (string-downcase (sub src i ed))))
+                  (in-head (and (pairp stk) (sexpframe-await-head (car stk)))))
+             (cond
+               ((and in-head (skip-decl-head-p w))
+                (let ((sk (skip-balanced-list src ed n nln ncol 1)))
+                  (scan-arity-loop src (at sk 0) n (at sk 1) (at sk 2) fn-lc got lo hi (cdr stk) hits h-ln h-col)))
+               ((and in-head (def-head-p w))
+                (scan-arity-loop src ed n nln ncol fn-lc got lo hi
+                                 (cons (make-sexpframe nil nil 0 0 0 1) (cdr stk)) hits h-ln h-col))
+               ((and in-head (equal w "lambda"))
+                (scan-arity-loop src ed n nln ncol fn-lc got lo hi
+                                 (cons (make-sexpframe nil nil 0 0 0 2) (cdr stk)) hits h-ln h-col))
+               (in-head
+                (let ((is-t (equal w fn-lc)))
+                  (scan-arity-loop src ed n nln ncol fn-lc got lo hi
+                                   (cons (make-sexpframe nil is-t (if is-t ln 0) (if is-t col 0) 0 0) (cdr stk))
+                                   hits h-ln h-col)))
+               (t
+                (scan-arity-loop src ed n nln ncol fn-lc got lo hi (frame-consume-atom stk) hits h-ln h-col)))))
+          (t (scan-arity-loop src (fx+ i 1) n ln (fx+ col 1) fn-lc got lo hi stk hits h-ln h-col))))))
+
+  ;; Resolve an unambiguous arity-mismatch call site in src, declining (`0:0`) when imported, macro-defined,
+  ;; threaded (`->`/`->>`), quasiquoted, module-qualified (`mod/fn`), or ambiguous.
+  (def- locate-arity-call ((src str) (msg str) (flags i64)) -> LocHit
+    (let* ((afn (normalize-sym-lc (extract-arity-fn msg)))
+           (bnds (parse-arity-bounds msg))
+           (got (at bnds 0)))
+      (if (or (fx= (len afn) 0)
+              (fx< got 0)
+              (fx>= (bytes-find-byte afn 0 47) 0)
+              (not (fx= (fxand flags 15) 0)))
+        (make-lochit nil 0 0)
+        (scan-arity-loop src 0 (len src) 1 1 afn got (at bnds 1) (at bnds 2) nil 0 0 0))))
+
+  ;; Single-pass O(N) scanner counting references to `sym-lc` outside quotes, decls, and def/lambda param lists;
+  ;; returns a LocHit ONLY when `sym-lc` occurs unambiguously once.
+  (def- scan-ref-loop ((src str) (i i64) (n i64) (ln i64) (col i64) (sym-lc str)
+                       (stk (list SexpFrame)) (hits i64) (h-ln i64) (h-col i64)) -> LocHit
+    (if (fx>= i n)
+      (if (fx= hits 1) (make-lochit t h-ln h-col) (make-lochit nil 0 0))
+      (let ((c (at src i)))
+        (cond
+          ((fx= c 10) (scan-ref-loop src (fx+ i 1) n (fx+ ln 1) 1 sym-lc stk hits h-ln h-col))
+          ((or (fx= c 32) (fx= c 9) (fx= c 13))
+           (scan-ref-loop src (fx+ i 1) n ln (fx+ col 1) sym-lc stk hits h-ln h-col))
+          ((fx= c 59)
+           (let ((e (skip-comment src i n)))
+             (scan-ref-loop src e n ln (fx+ col (fx- e i)) sym-lc stk hits h-ln h-col)))
+          ((fx= c 34)
+           (let ((sr (skip-string-lit src (fx+ i 1) n ln (fx+ col 1))))
+             (scan-ref-loop src (at sr 1) n (at sr 2) (at sr 3) sym-lc (frame-consume-atom stk) hits h-ln h-col)))
+          ((fx= c 39)
+           (let ((d (skip-datum src (fx+ i 1) n ln (fx+ col 1))))
+             (scan-ref-loop src (at d 0) n (at d 1) (at d 2) sym-lc (frame-consume-atom stk) hits h-ln h-col)))
+          ((and (fx= c 35) (fx< (fx+ i 1) n) (fx= (at src (fx+ i 1)) 40))
+           (let ((op (frame-open-list stk t)))
+             (scan-ref-loop src (fx+ i 2) n ln (fx+ col 2) sym-lc (at op 1) hits h-ln h-col)))
+          ((fx= c 40)
+           (let ((op (frame-open-list stk nil)))
+             (if (at op 0)
+               (let ((sk (skip-balanced-list src (fx+ i 1) n ln (fx+ col 1) 1)))
+                 (scan-ref-loop src (at sk 0) n (at sk 1) (at sk 2) sym-lc (at op 1) hits h-ln h-col))
+               (scan-ref-loop src (fx+ i 1) n ln (fx+ col 1) sym-lc (at op 1) hits h-ln h-col))))
+          ((fx= c 41)
+           (scan-ref-loop src (fx+ i 1) n ln (fx+ col 1) sym-lc (if (pairp stk) (cdr stk) nil) hits h-ln h-col))
+          ((or (fx= c 124) (sym-byte-p c))
+           (let* ((is-bar (fx= c 124))
+                  (br (if is-bar (skip-bar-sym src (fx+ i 1) n ln (fx+ col 1)) (vec t 0 0 0)))
+                  (ed (if is-bar (at br 1) (scan-sym-end src i n)))
+                  (nln (if is-bar (at br 2) ln))
+                  (ncol (if is-bar (at br 3) (fx+ col (fx- ed i))))
+                  (w (if is-bar
+                       (if (and (at br 0) (fx>= ed (fx+ i 2))) (decode-bar-lc src (fx+ i 1) (fx- ed 1)) "")
+                       (string-downcase (sub src i ed))))
+                  (in-head (and (pairp stk) (sexpframe-await-head (car stk))))
+                  (in-def-nm (and (pairp stk) (fx= (sexpframe-hdr-stage (car stk)) 1))))
+             (cond
+               ((and in-head (skip-decl-head-p w))
+                (let ((sk (skip-balanced-list src ed n nln ncol 1)))
+                  (scan-ref-loop src (at sk 0) n (at sk 1) (at sk 2) sym-lc (cdr stk) hits h-ln h-col)))
+               ((and in-head (def-head-p w))
+                (scan-ref-loop src ed n nln ncol sym-lc (cons (make-sexpframe nil nil 0 0 0 1) (cdr stk))
+                               hits h-ln h-col))
+               ((and in-head (equal w "lambda"))
+                (scan-ref-loop src ed n nln ncol sym-lc (cons (make-sexpframe nil nil 0 0 0 2) (cdr stk))
+                               hits h-ln h-col))
+               (t
+                (let* ((hit-p (and (not in-def-nm) (equal w sym-lc)))
+                       (nhits (if hit-p (fx+ hits 1) hits))
+                       (fln (if (and hit-p (fx= hits 0)) ln h-ln))
+                       (fcol (if (and hit-p (fx= hits 0)) col h-col)))
+                  (scan-ref-loop src ed n nln ncol sym-lc (frame-consume-atom stk) nhits fln fcol))))))
+          (t (scan-ref-loop src (fx+ i 1) n ln (fx+ col 1) sym-lc stk hits h-ln h-col))))))
+
+  ;; Resolve an unambiguous unbound-variable/function reference in src, declining (`0:0`) when imported,
+  ;; macro-defined, quasiquoted, module-qualified (`mod/fn`), or ambiguous.
+  (def- locate-unambiguous-ref ((src str) (sym str) (flags i64)) -> LocHit
+    (let ((sym-lc (normalize-sym-lc sym)))
+      (if (or (fx= (len sym-lc) 0)
+              (fx>= (bytes-find-byte sym-lc 0 47) 0)
+              (not (fx= (fxand flags 11) 0)))
+        (make-lochit nil 0 0)
+        (scan-ref-loop src 0 (len src) 1 1 sym-lc nil 0 0 0))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Main diagnostic assembly and self-contained RFC 8259 UTF-8 JSON encoding
+  ;; ---------------------------------------------------------------------------
+
+  ;; Resolve the best 1-based source location from message headline and source text when no span exists.
+  ;; Never guesses on `.alh` surface syntax, `(defmacro ...)` files, quasiquoted/imported/ambiguous sites.
+  (def- resolve-source-loc ((code str) (msg str) (default-file str) (src str)) -> LocHit
+    (cond
+      ((or (fx= (len src) 0) (str-ends-with-p default-file ".alh")) (make-lochit nil 0 0))
+      ((equal code "parse_error") (locate-parse-error src msg))
+      (t
+       (let ((flags (scan-src-flags src)))
+         (cond
+           ((not (fx= (fxand flags 2) 0)) (make-lochit nil 0 0))
+           ((equal code "name_error")
+            (let* ((v1 (rest-after msg "Unbound variable: "))
+                   (v2 (if (fx> (len v1) 0) v1 (rest-after msg "Unbound function: ")))
+                   (v3 (if (fx> (len v2) 0) v2 (rest-after msg "Undefined function: "))))
+              (locate-unambiguous-ref src v3 flags)))
+           ((equal code "arity_error") (locate-arity-call src msg flags))
+           (t
+            (let ((fn (extract-fn-name msg)))
+              (if (fx> (len fn) 0)
+                (locate-def src fn)
+                (make-lochit nil 0 0)))))))))
+
+  ;; Parse raw compiler error text plus default file path and optional source text into a DiagReport.
+  (def parse-compiler-error ((err-text str) (default-file str) (src str)) -> DiagReport
+    (let* ((msg (first-error-line err-text))
+           (code (classify-code msg))
+           (sp (parse-span err-text))
+           (sp-ok (and (spanhit-found sp) (not (temp-path-p (spanhit-file sp))))))
+      (if sp-ok
+        (let ((f (resolve-span-file (spanhit-file sp) default-file)))
+          (make-diagreport nil (list (make-diag f (spanhit-line sp) (spanhit-col sp) "error" code msg))))
+        (let* ((loc (resolve-source-loc code msg default-file src))
+               (ln (if (lochit-found loc) (lochit-line loc) 0))
+               (cl (if (lochit-found loc) (lochit-col loc) 0)))
+          (make-diagreport nil (list (make-diag default-file ln cl "error" code msg)))))))
+
+  ;; Construct a clean success report (`{"ok":true,"diagnostics":[]}`).
+  (def ok-report () -> DiagReport
+    (make-diagreport t nil))
+
+  ;; Return the lowercase ASCII hex digit byte for nibble n in 0..15.
+  (def- hex-digit ((n i64)) -> i64
+    (if (fx< n 10) (fx+ 48 n) (fx+ 87 n)))
+
+  ;; True when byte b is a valid UTF-8 continuation byte (0x80..0xBF).
+  (def- utf8-cont-p ((b i64)) -> bool
+    (and (fx>= b 128) (fx<= b 191)))
+
+  ;; Return valid RFC 3629 multi-byte UTF-8 sequence length (2, 3, or 4) at s[i..n), or 0 if ill-formed.
+  (def- utf8-seq-len ((s str) (i i64) (n i64)) -> i64
+    (let ((b0 (at s i)))
+      (cond
+        ((and (fx>= b0 194) (fx<= b0 223) (fx< (fx+ i 1) n) (utf8-cont-p (at s (fx+ i 1))))
+         2)
+        ((and (fx>= b0 224) (fx<= b0 239) (fx< (fx+ i 2) n))
+         (let ((b1 (at s (fx+ i 1)))
+               (b2 (at s (fx+ i 2))))
+           (if (and (utf8-cont-p b2)
+                    (cond
+                      ((fx= b0 224) (and (fx>= b1 160) (fx<= b1 191)))
+                      ((fx= b0 237) (and (fx>= b1 128) (fx<= b1 159)))
+                      (t (utf8-cont-p b1))))
+             3 0)))
+        ((and (fx>= b0 240) (fx<= b0 244) (fx< (fx+ i 3) n))
+         (let ((b1 (at s (fx+ i 1)))
+               (b2 (at s (fx+ i 2)))
+               (b3 (at s (fx+ i 3))))
+           (if (and (utf8-cont-p b2) (utf8-cont-p b3)
+                    (cond
+                      ((fx= b0 240) (and (fx>= b1 144) (fx<= b1 191)))
+                      ((fx= b0 244) (and (fx>= b1 128) (fx<= b1 143)))
+                      (t (utf8-cont-p b1))))
+             4 0)))
+        (t 0))))
+
+  ;; Escape string s into valid RFC 8259 UTF-8 JSON string content inside affine strbuf sb,
+  ;; preserving valid multi-byte UTF-8 verbatim and replacing any ill-formed byte with `\uFFFD`.
+  (def- json-escape-loop ((s str) (i i64) (n i64) (sb !strbuf)) -> str
+    (if (fx>= i n)
+      (strbuf-to-str sb)
+      (let ((c (at s i)))
+        (cond
+          ((fx= c 34) (json-escape-loop s (fx+ i 1) n (strbuf-push-str! sb "\\\"")))
+          ((fx= c 92) (json-escape-loop s (fx+ i 1) n (strbuf-push-str! sb "\\\\")))
+          ((fx= c 8) (json-escape-loop s (fx+ i 1) n (strbuf-push-str! sb "\\b")))
+          ((fx= c 12) (json-escape-loop s (fx+ i 1) n (strbuf-push-str! sb "\\f")))
+          ((fx= c 10) (json-escape-loop s (fx+ i 1) n (strbuf-push-str! sb "\\n")))
+          ((fx= c 13) (json-escape-loop s (fx+ i 1) n (strbuf-push-str! sb "\\r")))
+          ((fx= c 9) (json-escape-loop s (fx+ i 1) n (strbuf-push-str! sb "\\t")))
+          ((fx< c 32)
+           (let* (((s1 !strbuf) (strbuf-push-str! sb "\\u00"))
+                  ((s2 !strbuf) (strbuf-push-byte! s1 (hex-digit (fxshr c 4))))
+                  ((s3 !strbuf) (strbuf-push-byte! s2 (hex-digit (fxand c 15)))))
+             (json-escape-loop s (fx+ i 1) n s3)))
+          ((fx< c 128) (json-escape-loop s (fx+ i 1) n (strbuf-push-byte! sb c)))
+          (t
+           (let ((k (utf8-seq-len s i n)))
+             (cond
+               ((fx= k 2)
+                (let* (((s1 !strbuf) (strbuf-push-byte! sb c))
+                       ((s2 !strbuf) (strbuf-push-byte! s1 (at s (fx+ i 1)))))
+                  (json-escape-loop s (fx+ i 2) n s2)))
+               ((fx= k 3)
+                (let* (((s1 !strbuf) (strbuf-push-byte! sb c))
+                       ((s2 !strbuf) (strbuf-push-byte! s1 (at s (fx+ i 1))))
+                       ((s3 !strbuf) (strbuf-push-byte! s2 (at s (fx+ i 2)))))
+                  (json-escape-loop s (fx+ i 3) n s3)))
+               ((fx= k 4)
+                (let* (((s1 !strbuf) (strbuf-push-byte! sb c))
+                       ((s2 !strbuf) (strbuf-push-byte! s1 (at s (fx+ i 1))))
+                       ((s3 !strbuf) (strbuf-push-byte! s2 (at s (fx+ i 2))))
+                       ((s4 !strbuf) (strbuf-push-byte! s3 (at s (fx+ i 3)))))
+                  (json-escape-loop s (fx+ i 4) n s4)))
+               (t (json-escape-loop s (fx+ i 1) n (strbuf-push-str! sb "\\uFFFD"))))))))))
+
+  ;; Wrap string s as a quoted RFC 8259 JSON string literal.
+  (def- json-quote ((s str)) -> str
+    (let* ((n (len s))
+           ((sb !strbuf) (strbuf-push-byte! (strbuf-new (fx+ n 8)) 34)))
+      (cat (json-escape-loop s 0 n sb) "\"")))
+
+  ;; Encode one Diag struct as a compact RFC 8259 JSON object.
+  (def diag-to-json ((d Diag)) -> str
+    (bytes-concat
+      (list "{\"file\":" (json-quote (diag-file d))
+            ",\"line\":" (str (diag-line d))
+            ",\"col\":" (str (diag-col d))
+            ",\"severity\":" (json-quote (diag-severity d))
+            ",\"code\":" (json-quote (diag-code d))
+            ",\"message\":" (json-quote (diag-message d))
+            "}")))
+
+  ;; Encode a list of Diag structs into comma-separated JSON objects (tail-recursive).
+  (def- diags-to-json-loop ((ds (list Diag)) (first bool) (acc (list str))) -> str
+    (if (null ds)
+      (bytes-concat (reverse acc))
+      (let* ((item (diag-to-json (car ds)))
+             (acc2 (if first (cons item acc) (cons item (cons "," acc)))))
+        (diags-to-json-loop (cdr ds) nil acc2))))
+
+  ;; Encode a DiagReport as a compact single-line RFC 8259 JSON envelope.
+  (def report-to-json ((r DiagReport)) -> str
+    (bytes-concat
+      (list "{\"ok\":" (if (diagreport-ok r) "true" "false")
+            ",\"diagnostics\":[" (diags-to-json-loop (diagreport-diagnostics r) t nil)
+            "]}")))
+
+  ;; Parse compiler error text and source, returning the single-line JSON diagnostic report directly.
+  (def compiler-error-to-json ((err-text str) (default-file str) (src str)) -> str
+    (report-to-json (parse-compiler-error err-text default-file src))))
