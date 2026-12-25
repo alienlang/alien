@@ -68,6 +68,17 @@ extern int64_t c7a_ffi_create_check(const uint8_t *, int64_t, int64_t, int64_t, 
 extern int64_t c7a_ffi_pinned_prep_cleanup(uint8_t *, int64_t, int64_t, int64_t, int64_t, uint8_t *, int64_t);
 extern int64_t c7a_ffi_pinned_find(const uint8_t *, int64_t, int64_t, int64_t, int64_t);
 
+/* The shared DLPack include pins the rest of the RtSlot layout. */
+_Static_assert(RT_HANDLE_SLOT_BITS == 15 && offsetof(RtSlot, is_kv_pool) == 49 &&
+               offsetof(RtSlot, is_mmap) == 52 && offsetof(RtSlot, mmap_writable) == 53 &&
+               offsetof(RtSlot, is_readonly) == 54 && offsetof(RtSlot, reuse_seen) == 220,
+               "FFI batch lookup ABI");
+extern int64_t c7a_ffi_plan_slots(void *, int64_t, int64_t, int64_t, const void *, int64_t, void *, int64_t,
+                                  int64_t, int64_t, int64_t, int64_t);
+extern int64_t c7a_ffi_download_slots(void *, int64_t, int64_t, int64_t, const void *, int64_t, void *, int64_t,
+                                      int64_t, const void *, int64_t, const void *, int64_t, void *, int64_t);
+#define FFI_SLOT_TABLE(st) (st)->slots, sizeof((st)->slots), (int64_t)(uintptr_t)(st)->slots, (int64_t)(st)->comp_epoch
+
 static void ffi_shampoo_cleanup_session(RtState *st, uint64_t sid, bool cuda_abandoned);
 static void ffi_shampoo_fork_reset(void);
 static void ffi_swish_ln_cleanup_session(RtState *st, uint64_t sid, bool cuda_abandoned);
@@ -224,20 +235,16 @@ static FfiPinnedEntry *g_ffi_pinned = NULL;
 static size_t g_ffi_pinned_len = 0;
 static size_t g_ffi_pinned_cap = 0;
 
-/* Slow path of ffi_join_async_if_pending: scans plans and joins any pending async CUDA replays. */
+/* Clear a stale hint without confusing a lost replay with a joinable live plan. */
+static bool ffi_pending_plans(RtState *st) {
+    for (int i = 0; i < RT_MAX_PLANS; ++i)
+        if (st->plans[i] && st->plans[i]->cg_async_pending) return true;
+    st->plan_async_maybe = false;
+    return false;
+}
+
 static bool ffi_join_async_slow(RtState *st) {
-    if (!st->is_cuda || !st->cu.loaded || st->cu.is_capturing) return true;
-    bool any_pending = false;
-    for (int i = 0; i < RT_MAX_PLANS; ++i) {
-        if (st->plans[i] && st->plans[i]->cg_async_pending) {
-            any_pending = true;
-            break;
-        }
-    }
-    if (!any_pending) {
-        st->plan_async_maybe = false;
-        return true;
-    }
+    if (!st->is_cuda || !st->cu.loaded || st->cu.is_capturing || !ffi_pending_plans(st)) return true;
     if (!rt_plan_join_async_all(st)) return false;
     if (rt_cuda_sync(st) != CUDA_SUCCESS) {
         st->poisoned = true;
@@ -258,14 +265,7 @@ static inline bool ffi_join_async_if_pending(RtState *st) {
  * hint when no plan is actually pending so an idle poisoned session does not block healthy
  * peers' pinned_free or orphan their pinned buffers on destroy. */
 static bool ffi_session_has_pending_async_plan(RtState *st) {
-    if (!st) return false;
-    if (st->plan_async_lost) return true;
-    if (!st->plan_async_maybe) return false;
-    for (int i = 0; i < RT_MAX_PLANS; ++i) {
-        if (st->plans[i] && st->plans[i]->cg_async_pending) return true;
-    }
-    st->plan_async_maybe = false;
-    return false;
+    return st && (st->plan_async_lost || (st->plan_async_maybe && ffi_pending_plans(st)));
 }
 
 /* Drains pending async DMA and async plan replays across all other live CUDA sessions in g_ffi_ctxs
@@ -1109,16 +1109,8 @@ static RtFfiState *ffi_create_impl(const char *backend, int32_t explicit_device_
     }
     uint64_t sid = ++g_ffi_next_session_id;
     RtFfiState *handle = ffi_handle_for(sid);
-    FfiCtxSlot *slot = &g_ffi_ctxs[slot_idx];
-    memset(slot, 0, sizeof(*slot));
-    slot->in_use = true;
-    slot->is_singleton = singleton;
-    slot->closed = false;
-    slot->session_id = sid;
-    slot->handle = handle;
-    slot->st = st;
-    slot->req = req;
-    slot->resp = resp;
+    g_ffi_ctxs[slot_idx] = (FfiCtxSlot){.in_use = true, .is_singleton = singleton, .session_id = sid,
+                                       .handle = handle, .st = st, .req = req, .resp = resp};
     g_ffi_live_count++;
     if (singleton) {
         g_ffi_singleton_live = true;
@@ -1409,20 +1401,20 @@ RT_FFI_API int32_t alien_ml_ffi_upload_f32_from_f64(RtFfiState *handle, const do
     return ffi_leave(ffi_upload_locked(st, RT_FFI_F32, src, numel, true, out_h));
 }
 
-/* Looks up a live tensor for a readback, synchronizing CUDA work first (as the binary download does). */
+/* One synchronization per readback, after the whole batch has been validated. */
+static int32_t ffi_sync_read(RtState *st) {
+    if (st->cu.is_capturing) return ffi_fail(RT_FFI_E_UNSUPPORTED, "ERR_CAPTURE %s", RT_CGRAPH_NO_DOWNLOAD);
+    if (!rt_plan_join_async_all(st) || rt_cuda_sync(st) != CUDA_SUCCESS)
+        return ffi_fail(RT_FFI_E_POISONED, "ERR_SESSION_POISONED cuStreamSynchronize before download failed");
+    return RT_FFI_OK;
+}
+
 static int32_t ffi_lookup_for_read(RtState *st, uint64_t h, RtSlot **out) {
     int32_t rc = ffi_check_poison(st);
     if (rc != RT_FFI_OK) return rc;
     RtSlot *s = rt_lookup_handle(st, h);
     if (!s) return ffi_fail(RT_FFI_E_STALE, "ERR_STALE_HANDLE stale handle");
-    if (s->is_cuda) {
-        if (st->cu.is_capturing) {
-            return ffi_fail(RT_FFI_E_UNSUPPORTED, "ERR_CAPTURE %s", RT_CGRAPH_NO_DOWNLOAD);
-        }
-        if (!rt_plan_join_async_all(st) || rt_cuda_sync(st) != CUDA_SUCCESS) {
-            return ffi_fail(RT_FFI_E_POISONED, "ERR_SESSION_POISONED cuStreamSynchronize before download failed");
-        }
-    }
+    if (s->is_cuda && (rc = ffi_sync_read(st)) != RT_FFI_OK) return rc;
     *out = s;
     return RT_FFI_OK;
 }
@@ -2106,27 +2098,8 @@ RT_FFI_API int32_t alien_ml_ffi_cgraph_end(RtFfiState *handle, int32_t *out_grap
     return ffi_leave(RT_FFI_OK);
 }
 
-RT_FFI_API int32_t alien_ml_ffi_cgraph_launch_fast(RtFfiState *handle, int32_t graph_id) {
-    if (graph_id <= 0) return ffi_fail(RT_FFI_E_INVAL, "ERR_INVALID_ARG invalid CUDA Graph id");
-    RtState *st = NULL;
-    int32_t rc = ffi_enter_live(handle, &st);
-    if (rc != RT_FFI_OK) return rc;
-    char errcode[64] = {0}, errbuf[256] = {0};
-    if (!rt_p2p_ar_check_poison(st, errcode, errbuf, sizeof(errbuf)) ||
-        !rt_dma_cap_check_poison(st, -1, errcode, errbuf, sizeof(errbuf)) ||
-        !rt_p2p_ar_order_before_graph(st, st->cu.stream, errcode, errbuf, sizeof(errbuf)) ||
-        !rt_cgraph_run(st, (int)graph_id, false, 1, false, errcode, errbuf, sizeof(errbuf)) ||
-        !rt_dma_cap_check_poison(st, -1, errcode, errbuf, sizeof(errbuf)) ||
-        !rt_p2p_ar_check_poison(st, errcode, errbuf, sizeof(errbuf))) {
-        return ffi_gpu_err(st, errcode, "ERR_CUDA", errbuf);
-    }
-    return ffi_leave(RT_FFI_OK);
-}
-
-RT_FFI_API int32_t alien_ml_ffi_cgraph_launch_ex(RtFfiState *handle, int32_t graph_id, int32_t do_sync, int32_t repeat) {
-    if (graph_id <= 0 || repeat <= 0 || (do_sync != 0 && do_sync != 1)) {
-        return ffi_fail(RT_FFI_E_INVAL, "ERR_INVALID_ARG invalid graph_id, do_sync, or repeat");
-    }
+/* Both graph entry points order and check the same DMA and peer streams. */
+static int32_t ffi_graph_launch(RtFfiState *handle, int32_t graph_id, int32_t do_sync, int32_t repeat) {
     RtState *st = NULL;
     int32_t rc = ffi_enter_live(handle, &st);
     if (rc != RT_FFI_OK) return rc;
@@ -2143,6 +2116,17 @@ RT_FFI_API int32_t alien_ml_ffi_cgraph_launch_ex(RtFfiState *handle, int32_t gra
         return ffi_gpu_err(st, errcode, "ERR_CUDA", errbuf);
     }
     return ffi_leave(RT_FFI_OK);
+}
+
+RT_FFI_API int32_t alien_ml_ffi_cgraph_launch_fast(RtFfiState *handle, int32_t graph_id) {
+    if (graph_id <= 0) return ffi_fail(RT_FFI_E_INVAL, "ERR_INVALID_ARG invalid CUDA Graph id");
+    return ffi_graph_launch(handle, graph_id, 0, 1);
+}
+
+RT_FFI_API int32_t alien_ml_ffi_cgraph_launch_ex(RtFfiState *handle, int32_t graph_id, int32_t do_sync, int32_t repeat) {
+    if (graph_id <= 0 || repeat <= 0 || (do_sync != 0 && do_sync != 1))
+        return ffi_fail(RT_FFI_E_INVAL, "ERR_INVALID_ARG invalid graph_id, do_sync, or repeat");
+    return ffi_graph_launch(handle, graph_id, do_sync, repeat);
 }
 
 RT_FFI_API int32_t alien_ml_ffi_cgraph_free(RtFfiState *handle, int32_t graph_id) {
@@ -2213,36 +2197,28 @@ RT_FFI_API int32_t alien_ml_ffi_download_multi(RtFfiState *handle, int32_t count
     int64_t pm = (handles != NULL) | ((dsts != NULL) << 1) | ((caps != NULL) << 2);
     int32_t rc = ffi_multi_enter(handle, 6, count, pm, "download_multi", &st);
     if (rc != RT_FFI_OK) return rc;
-    if (out_nbytes != NULL) {
-        for (int32_t i = 0; i < count; ++i) out_nbytes[i] = 0;
-    }
     if (count == 0) return ffi_leave(RT_FFI_OK);
+    /* Avoid an out-of-line memset for a scalar read. Zero before lookup even on scratch OOM. */
+    if (out_nbytes) {
+        if (count == 1) *out_nbytes = 0;
+        else memset(out_nbytes, 0, (size_t)count * sizeof(*out_nbytes));
+    }
     RtFfiScratch *fs = ffi_ensure_scratch(st);
     if (!fs) return ffi_leave(ffi_fail(RT_FFI_E_OOM, "ERR_OOM failed to allocate FFI scratch"));
     RtSlot **slots = fs->dl_slots;
-    bool any_cuda = false;
-    for (int32_t i = 0; i < count; ++i) {
-        RtSlot *s = rt_lookup_handle(st, handles[i]);
-        if (!s) return ffi_leave(ffi_fail(RT_FFI_E_STALE, "ERR_STALE_HANDLE stale handle at index %d", (int)i));
-        if (out_nbytes != NULL) out_nbytes[i] = (uint64_t)s->nbytes;
-        if ((uint64_t)s->nbytes > caps[i]) {
-            return ffi_leave(ffi_fail(RT_FFI_E_OVERFLOW, "ERR_TOO_LARGE tensor %d of %zu bytes exceeds cap",
-                                      (int)i, s->nbytes));
-        }
-        if (dsts[i] == NULL && s->nbytes > 0) {
-            return ffi_leave(ffi_fail(RT_FFI_E_INVAL, "ERR_INVALID_ARG NULL dst at index %d", (int)i));
-        }
-        if (s->is_cuda) any_cuda = true;
-        slots[i] = s;
-    }
-    if (any_cuda) {
-        if (st->cu.is_capturing) {
-            return ffi_leave(ffi_fail(RT_FFI_E_UNSUPPORTED, "ERR_CAPTURE %s", RT_CGRAPH_NO_DOWNLOAD));
-        }
-        if (!rt_plan_join_async_all(st) || rt_cuda_sync(st) != CUDA_SUCCESS) {
-            return ffi_leave(ffi_fail(RT_FFI_E_POISONED, "ERR_SESSION_POISONED cuStreamSynchronize before download failed"));
+    int64_t bytes = count * 8LL;
+    int64_t batch = c7a_ffi_download_slots(FFI_SLOT_TABLE(st), handles, bytes, slots, bytes, count,
+                                           dsts, bytes, caps, bytes, out_nbytes, out_nbytes ? bytes : 0);
+    if (batch < 0) {
+        int i = (int)(-batch / 4);
+        switch (-batch % 4) {
+        case 1: return ffi_leave(ffi_fail(RT_FFI_E_STALE, "ERR_STALE_HANDLE stale handle at index %d", i));
+        case 2: return ffi_leave(ffi_fail(RT_FFI_E_OVERFLOW, "ERR_TOO_LARGE tensor %d of %zu bytes exceeds cap",
+                                          i, slots[i]->nbytes));
+        default: return ffi_leave(ffi_fail(RT_FFI_E_INVAL, "ERR_INVALID_ARG NULL dst at index %d", i));
         }
     }
+    if (batch && (rc = ffi_sync_read(st)) != RT_FFI_OK) return ffi_leave(rc);
     for (int32_t i = 0; i < count; ++i) {
         rc = ffi_copy_out(st, slots[i], dsts[i], slots[i]->nbytes);
         if (rc != RT_FFI_OK) return ffi_leave(rc);
@@ -2316,33 +2292,27 @@ static bool ffi_plan_async_allowed(const RtState *st) {
            (!ss || st->cu.stream == ss->default_stream);
 }
 
-/* Validates caller-provided output handles for RT_FFI_PLAN_REUSE_OUTS in O(n_out) time. */
-static int32_t ffi_plan_validate_reuse_outs(RtState *st, int32_t n_out, const int64_t *out_handles,
-                                            RtSlot **out_slots) {
-    uint32_t seen_gen = (n_out > 1) ? rt_state_next_reuse_gen(st) : 0u;
-    for (int32_t j = 0; j < n_out; ++j) {
-        if (out_handles[j] <= 0) {
-            return ffi_fail(RT_FFI_E_STALE, "ERR_STALE_HANDLE invalid reuse output handle at index %d", (int)j);
-        }
-        RtSlot *os = rt_lookup_handle(st, (uint64_t)out_handles[j]);
-        if (!os) {
-            return ffi_fail(RT_FFI_E_STALE, "ERR_STALE_HANDLE stale reuse output handle at index %d", (int)j);
-        }
-        if (rt_slot_is_readonly(os) || os->is_kv_pool) {
-            return ffi_fail(RT_FFI_E_INVAL, "ERR_INVALID_ARG reuse output handle %d is not writable", (int)j);
-        }
-        if (os->is_cuda != st->is_cuda) {
-            return ffi_fail(RT_FFI_E_INVAL, "ERR_INVALID_ARG reuse output handle %d backend mismatch", (int)j);
-        }
-        if (seen_gen != 0u) {
-            if (os->reuse_seen == seen_gen) {
-                return ffi_fail(RT_FFI_E_INVAL, "ERR_INVALID_ARG duplicate reuse output handle at index %d", (int)j);
-            }
-            os->reuse_seen = seen_gen;
-        }
-        out_slots[j] = os;
+/* Resolve a whole batch while the slot table is stable. Stamps wrap under the runtime lock. */
+enum { FFI_INPUT, FFI_FRESH, FFI_REUSE };
+static int32_t ffi_plan_slots(RtState *st, int mode, int n, const int64_t *hs, RtSlot **out) {
+    if (!n) return RT_FFI_OK;
+    uint32_t seen = mode == FFI_REUSE && n > 1 ? rt_state_next_reuse_gen(st) : 0;
+    int64_t tag = c7a_ffi_plan_slots(FFI_SLOT_TABLE(st), hs, n * 8LL, out, n * 8LL, n, mode, st->is_cuda, seen);
+    if (!tag) return RT_FFI_OK;
+    int j = (int)(tag / 8);
+    if (mode == FFI_INPUT) return ffi_fail(RT_FFI_E_STALE, "ERR_STALE_HANDLE invalid PLAN_RUN input handle at index %d", j);
+    if (mode == FFI_FRESH) return ffi_fail(RT_FFI_E_STALE, "ERR_STALE_HANDLE missing output slot %d", j);
+    switch (tag % 8) {
+    case 1: return ffi_fail(RT_FFI_E_STALE, "ERR_STALE_HANDLE invalid reuse output handle at index %d", j);
+    case 2: return ffi_fail(RT_FFI_E_STALE, "ERR_STALE_HANDLE stale reuse output handle at index %d", j);
+    case 3: return ffi_fail(RT_FFI_E_INVAL, "ERR_INVALID_ARG reuse output handle %d is not writable", j);
+    case 4: return ffi_fail(RT_FFI_E_INVAL, "ERR_INVALID_ARG reuse output handle %d backend mismatch", j);
+    default: return ffi_fail(RT_FFI_E_INVAL, "ERR_INVALID_ARG duplicate reuse output handle at index %d", j);
     }
-    return RT_FFI_OK;
+}
+
+static int32_t ffi_plan_validate_reuse_outs(RtState *st, int n, const int64_t *hs, RtSlot **out) {
+    return ffi_plan_slots(st, FFI_REUSE, n, hs, out);
 }
 
 /* Validates reuse_slots[0..n_out-1] dtype/numel/nbytes against pl->cg_out_* metadata. */
@@ -2587,8 +2557,11 @@ static int32_t ffi_plan_sync_io_prevalidate_locked(RtState *st, RtCompiledPlan *
                                                    int32_t n_in, const int64_t *out_handles,
                                                    void *const *out_host_ptrs, const uint64_t *out_caps,
                                                    uint32_t flags, RtSlot **in_slots, RtSlot **reuse_slots) {
-    for (int32_t i = 0; i < n_in; ++i) {
-        bool upload = in_host_ptrs != NULL && in_host_ptrs[i] != NULL;
+    if (!in_host_ptrs) {
+        int32_t rc = ffi_plan_slots(st, FFI_INPUT, n_in, in_handles, in_slots);
+        if (rc != RT_FFI_OK) return rc;
+    } else for (int32_t i = 0; i < n_in; ++i) {
+        bool upload = in_host_ptrs[i] != NULL;
         if (in_handles[i] <= 0 || (!upload && !(in_slots[i] = rt_lookup_handle(st, (uint64_t)in_handles[i])))) {
             return ffi_fail(RT_FFI_E_STALE, "ERR_STALE_HANDLE invalid PLAN_RUN input handle at index %d", (int)i);
         }
@@ -2764,11 +2737,7 @@ RT_FFI_API int32_t alien_ml_ffi_pinned_alloc(RtFfiState *handle, uint64_t nbytes
             return ffi_leave(ffi_fail(RT_FFI_E_OOM, "ERR_OOM pinned host buffer allocation failed"));
         }
     }
-    g_ffi_pinned[g_ffi_pinned_len].ptr = ptr;
-    g_ffi_pinned[g_ffi_pinned_len].sid = g_ffi_active_slot->session_id;
-    g_ffi_pinned[g_ffi_pinned_len].is_cu_host = is_cu_host;
-    g_ffi_pinned[g_ffi_pinned_len].orphaned = false;
-    g_ffi_pinned_len++;
+    g_ffi_pinned[g_ffi_pinned_len++] = (FfiPinnedEntry){ptr, g_ffi_active_slot->session_id, is_cu_host, false};
     *out_ptr = ptr;
     return ffi_leave(RT_FFI_OK);
 }
@@ -2870,12 +2839,9 @@ static int32_t ffi_sync_io_d2h_locked(RtState *st, const int64_t *out_handles, R
     if (!slots) {
         RtFfiScratch *fs = ffi_ensure_scratch(st);
         if (!fs) return ffi_fail(RT_FFI_E_OOM, "ERR_OOM failed to allocate FFI scratch");
-        RtSlot **slots_buf = fs->d2h_slots;
-        for (int32_t j = 0; j < n_out; ++j) {
-            slots_buf[j] = rt_lookup_handle(st, (uint64_t)out_handles[j]);
-            if (!slots_buf[j]) return ffi_fail(RT_FFI_E_STALE, "ERR_STALE_HANDLE missing output slot %d", (int)j);
-        }
-        slots = slots_buf;
+        int32_t rc = ffi_plan_slots(st, FFI_FRESH, n_out, out_handles, fs->d2h_slots);
+        if (rc != RT_FFI_OK) return rc;
+        slots = fs->d2h_slots;
     }
     for (int32_t j = 0; j < n_out; ++j) {
         if (out_nbytes != NULL) out_nbytes[j] = (uint64_t)slots[j]->nbytes;
@@ -3142,6 +3108,132 @@ static void st_replacement_host_bus(int sig, siginfo_t *si, void *uc) {
     (void)si;
     (void)uc;
     g_st_repl_bus_hits = g_st_repl_bus_hits + 1;
+}
+
+/* Exercise the real PathGuard resolve/create/commit/release sequence for each quota probe.
+ * Only a commit refusal with the quota diagnostic counts as an expected rejection. */
+static bool st_pg_files(RtState *owner, const char *prefix, const char *suffix, int first, int count,
+                        int nonce, bool reject) {
+    for (int i = 0; i < count; ++i) {
+        char leaf[32], tmp[NAME_MAX + 1];
+        if (suffix) snprintf(leaf, sizeof(leaf), "%s%d%s", prefix, first + i, suffix);
+        else snprintf(leaf, sizeof(leaf), "%s", prefix);
+        const char *code = NULL, *msg = NULL;
+        RtPathRef ref;
+        if (!rt_pg_resolve(owner, leaf, true, &ref, &code, &msg)) return false;
+        int fd = rt_pg_create_tmp(&ref, (unsigned long long)(nonce + i), tmp, sizeof(tmp));
+        bool ok = false;
+        if (fd >= 0) {
+            close(fd);
+            bool committed = rt_pg_commit_tmp(&ref, tmp, &msg);
+            ok = reject ? !committed && msg && strstr(msg, "too many files") : committed;
+        }
+        rt_pg_release(&ref);
+        if (!ok) return false;
+    }
+    return true;
+}
+
+/* Whitebox dispatch on a bare RtState (not a registered FFI handle). Keep each job id
+ * separate so the tests can interleave other writers between BEGIN, COMMIT and WAIT. */
+static uint64_t st_ckpt(RtState *st, char *req, char *verb, char *leaf, int step, int sync,
+                        uint64_t jid, uint64_t handle) {
+    char payload[512], code[64], err[256], job[32], h[32];
+    if (!leaf && !jid) return 0;
+    snprintf(job, sizeof(job), "%" PRIu64, jid);
+    snprintf(h, sizeof(h), "%" PRIu64, handle);
+    char *args[] = {"V1", req, verb, leaf ? leaf : job, leaf ? (step == 1 ? "1" : "2") : "w",
+                    leaf ? "0" : h, "1", sync ? "1" : "0", "0"};
+    int n = leaf ? 9 : (handle ? 6 : 4);
+    if (rt_cuda_async_ckpt_try_dispatch(st, verb, args, n, payload, sizeof(payload), code, err, sizeof(err)) != 1)
+        return 0;
+    return leaf ? strtoull(payload, NULL, 10) : jid;
+}
+
+static uint64_t st_ckpt_begin(RtState *st, char *leaf, int step, int sync) {
+    return st_ckpt(st, step == 1 ? "1" : "10", "CKPT_ASYNC_BEGIN", leaf, step, sync, 0, 0);
+}
+
+static bool st_ckpt_commit(RtState *st, uint64_t jid, uint64_t h, int step) {
+    return st_ckpt(st, step == 1 ? "2" : "11", "CKPT_ASYNC_ADD", NULL, 0, 0, jid, h) &&
+           st_ckpt(st, step == 1 ? "3" : "12", "CKPT_ASYNC_COMMIT", NULL, 0, 0, jid, 0);
+}
+
+/* Quota isolation and atomic reservation with sync and async checkpoint writers. */
+static void st_quota_probes(RtState *a, RtState *b) {
+    const int limit = RT_PG_MAX_SESSION_FILES;
+    st_check(st_pg_files(a, "f", ".safetensors", 0, limit, 1, false),
+             "ST-FFI quota probe: owner A commits 64 session files");
+    st_check(st_pg_files(a, "f", ".safetensors", 64, 1, 65, true),
+             "ST-FFI quota probe: owner A 65th session file rejected by quota");
+    st_check(st_pg_files(b, "b", ".safetensors", 0, 1, 100, false) && g_rt_pg_nsess == (size_t)limit + 1,
+             "ST-FFI quota probe: owner B not starved when owner A is at 64");
+    rt_pg_cleanup_session(a);
+    st_check(g_rt_pg_nsess == 1, "ST-FFI quota probe: cleanup A removes A's 64 entries and keeps B's 1");
+    rt_pg_cleanup_session(b);
+    st_check(!g_rt_pg_nsess && rt_pg_buckets_empty_locked(), "ST-FFI quota probe: cleanup B frees backing array with 0 leaks");
+
+    uint64_t h = 0;
+    int slot = rt_alloc_slot_ex(b, DT_F32, 4, true, &h, NULL, 0);
+    st_check(slot >= 0 && h, "ST-FFI CKPT_ASYNC probe: alloc tensor slot on owner B");
+    if (slot < 0 || !h) return;
+    char path[PATH_MAX + 64];
+    struct stat sb;
+    for (int sm = 1; sm >= 0; --sm) {
+        st_check(rt_pg_buckets_empty_locked() && !g_rt_pg_nsess,
+                 "ST-FFI CKPT_ASYNC fresh probe starts with g_rt_pg_sess_files == NULL");
+        char *leaf = sm ? "ckpt_sync.bin" : "ckpt_async.bin";
+        uint64_t jid = st_ckpt_begin(b, leaf, 1, sm);
+        bool ok = st_ckpt_commit(b, jid, h, 1) && (sm || st_ckpt(b, "4", "CKPT_ASYNC_WAIT", NULL, 0, 0, jid, 0));
+        snprintf(path, sizeof(path), "%s/%s", b->session_dir, leaf);
+        st_check(ok && g_rt_pg_nsess == 1 && stat(path, &sb) == 0,
+                 sm ? "ST-FFI CKPT_ASYNC sync_mode=1 on NULL backing array commits & registers"
+                    : "ST-FFI CKPT_ASYNC sync_mode=0 on NULL backing array commits & registers");
+        rt_pg_cleanup_session(b);
+        st_check(!g_rt_pg_nsess && rt_pg_buckets_empty_locked() && stat(path, &sb) != 0,
+                 "ST-FFI CKPT_ASYNC teardown removes session file & frees backing array");
+    }
+    bool full = st_pg_files(a, "a", ".st", 0, limit, 200, false);
+    uint64_t jid = st_ckpt_begin(b, "ckpt_owner_b.bin", 2, 1);
+    bool done = st_ckpt_commit(b, jid, h, 2);
+    snprintf(path, sizeof(path), "%s/ckpt_owner_b.bin", b->session_dir);
+    st_check(full && done && g_rt_pg_nsess == (size_t)limit + 1 && stat(path, &sb) == 0,
+             "ST-FFI CKPT_ASYNC owner B succeeds & tracks while owner A holds 64 files");
+    rt_pg_cleanup_session(b);
+    st_check(g_rt_pg_nsess == (size_t)limit && stat(path, &sb) != 0,
+             "ST-FFI CKPT_ASYNC cleanup owner B removes B's checkpoint without touching A's 64");
+    rt_pg_cleanup_session(a);
+    st_check(!rt_pg_session_count() && rt_pg_buckets_empty_locked(),
+             "ST-FFI CKPT_ASYNC cleanup owner A leaves 0 entries & NULL backing array");
+
+    jid = st_ckpt_begin(b, "pending.ackpt", 2, 1);
+    bool filled = st_pg_files(b, "p", ".st", 0, limit - 1, 400, false);
+    bool rejected = st_pg_files(b, "p", ".st", 63, 1, 499, true);
+    done = st_ckpt_commit(b, jid, h, 2);
+    snprintf(path, sizeof(path), "%s/pending.ackpt", b->session_dir);
+    st_check(filled && rejected && done && rt_pg_session_count() == (size_t)limit && stat(path, &sb) == 0,
+             "ST-FFI quota reservation: pending CKPT_ASYNC reserves slot against 64th safetensors & commits cleanly");
+    rt_pg_cleanup_session(b);
+    st_check(!rt_pg_session_count() && stat(path, &sb) != 0,
+             "ST-FFI quota reservation: cleanup removes all 64 files including pending.ackpt");
+
+    filled = st_pg_files(b, "c", ".st", 0, limit - 1, 600, false);
+    jid = st_ckpt_begin(b, "aborted.ackpt", 2, 0);
+    done = st_ckpt(b, "11", "CKPT_ASYNC_ABORT", NULL, 0, 0, jid, 0) != 0;
+    st_check(filled && done && rt_pg_session_count() == (size_t)limit - 1,
+             "ST-FFI quota reservation: CKPT_ASYNC_ABORT releases reserved slot");
+    jid = st_ckpt_begin(b, "async_x.ackpt", 2, 0);
+    done = st_ckpt_commit(b, jid, h, 2);
+    rejected = st_pg_files(b, "sync_y.st", NULL, 0, 1, 700, true);
+    snprintf(path, sizeof(path), "%s/async_x.ackpt", b->session_dir);
+    st_check(done && st_ckpt(b, "12", "CKPT_ASYNC_WAIT", NULL, 0, 0, jid, 0) && rejected &&
+             rt_pg_session_count() == (size_t)limit && stat(path, &sb) == 0,
+             "ST-FFI quota reservation: 63 + in-flight async X rejects sync Y & tracks async X");
+    rt_pg_cleanup_session(b);
+    st_check(!rt_pg_session_count() && rt_pg_buckets_empty_locked() && stat(path, &sb) != 0,
+             "ST-FFI quota reservation: teardown removes async X + all 63 files with 0 survivors");
+    rt_free_slot_idx(b, slot);
+    rt_async_ckpt_shutdown(b);
 }
 
 /* Verifies in-process FFI SAFETENSORS_OPEN/LOAD/CLOSE, per-owner RtState & PathGuard cleanup,
@@ -3526,247 +3618,7 @@ static void st_safetensors_sigbus(void) {
                         ob->dir_fd = db;
                         snprintf(oa->session_dir, sizeof(oa->session_dir), "%s", qa_dir);
                         snprintf(ob->session_dir, sizeof(ob->session_dir), "%s", qb_dir);
-                        bool a64_ok = true;
-                        for (int i = 0; i < RT_PG_MAX_SESSION_FILES; ++i) {
-                            char leaf[32], tmpn[NAME_MAX + 1];
-                            snprintf(leaf, sizeof(leaf), "f%d.safetensors", i);
-                            RtPathRef ref;
-                            const char *code = NULL, *msg = NULL;
-                            if (!rt_pg_resolve(oa, leaf, true, &ref, &code, &msg)) { a64_ok = false; break; }
-                            int tfd = rt_pg_create_tmp(&ref, (unsigned long long)(i + 1), tmpn, sizeof(tmpn));
-                            if (tfd < 0) { rt_pg_release(&ref); a64_ok = false; break; }
-                            close(tfd);
-                            if (!rt_pg_commit_tmp(&ref, tmpn, &msg)) { rt_pg_release(&ref); a64_ok = false; break; }
-                            rt_pg_release(&ref);
-                        }
-                        st_check(a64_ok, "ST-FFI quota probe: owner A commits 64 session files");
-                        /* 65th file on owner A must fail with quota error. */
-                        RtPathRef ref65;
-                        const char *c65 = NULL, *m65 = NULL;
-                        char tmp65[NAME_MAX + 1];
-                        bool a65_rejected = false;
-                        if (rt_pg_resolve(oa, "f64.safetensors", true, &ref65, &c65, &m65)) {
-                            int tfd = rt_pg_create_tmp(&ref65, 65ull, tmp65, sizeof(tmp65));
-                            if (tfd >= 0) {
-                                close(tfd);
-                                a65_rejected = !rt_pg_commit_tmp(&ref65, tmp65, &m65) &&
-                                               m65 != NULL && strstr(m65, "too many files") != NULL;
-                            }
-                            rt_pg_release(&ref65);
-                        }
-                        st_check(a65_rejected, "ST-FFI quota probe: owner A 65th session file rejected by quota");
-                        /* Owner B must still be able to commit its own session files cleanly. */
-                        RtPathRef refb;
-                        const char *cb = NULL, *mb = NULL;
-                        char tmpb[NAME_MAX + 1];
-                        bool b_ok = false;
-                        if (rt_pg_resolve(ob, "b0.safetensors", true, &refb, &cb, &mb)) {
-                            int tfd = rt_pg_create_tmp(&refb, 100ull, tmpb, sizeof(tmpb));
-                            if (tfd >= 0) {
-                                close(tfd);
-                                b_ok = rt_pg_commit_tmp(&refb, tmpb, &mb);
-                            }
-                            rt_pg_release(&refb);
-                        }
-                        st_check(b_ok && g_rt_pg_nsess == (size_t)(RT_PG_MAX_SESSION_FILES + 1),
-                                 "ST-FFI quota probe: owner B not starved when owner A is at 64");
-                        rt_pg_cleanup_session(oa);
-                        st_check(g_rt_pg_nsess == 1,
-                                 "ST-FFI quota probe: cleanup A removes A's 64 entries and keeps B's 1");
-                        rt_pg_cleanup_session(ob);
-                        st_check(g_rt_pg_nsess == 0 && rt_pg_buckets_empty_locked(),
-                                 "ST-FFI quota probe: cleanup B frees backing array with 0 leaks");
-
-                        /* Fresh-context CKPT_ASYNC_* into session dir when g_rt_pg_sess_files == NULL
-                         * (both sync_mode=1 and sync_mode=0) + multi-owner isolation with owner A at 64 files. */
-                        uint64_t hb = 0;
-                        int slot_b = rt_alloc_slot_ex(ob, DT_F32, 4, true, &hb, NULL, 0);
-                        st_check(slot_b >= 0 && hb != 0, "ST-FFI CKPT_ASYNC probe: alloc tensor slot on owner B");
-                        if (slot_b >= 0 && hb != 0) {
-                            char payload[512], ecode[64], ebuf[256], hstr[32], fchk[PATH_MAX + 64];
-                            snprintf(hstr, sizeof(hstr), "%" PRIu64, hb);
-                            for (int sm = 1; sm >= 0; --sm) {
-                                st_check(rt_pg_buckets_empty_locked() && g_rt_pg_nsess == 0,
-                                         "ST-FFI CKPT_ASYNC fresh probe starts with g_rt_pg_sess_files == NULL");
-                                char leaf[32], sflag[4], v1[4] = "V1", r1s[4] = "1", r2s[4] = "2", r3s[4] = "3", r4s[4] = "4";
-                                char vb[24] = "CKPT_ASYNC_BEGIN", va[24] = "CKPT_ASYNC_ADD", vc[24] = "CKPT_ASYNC_COMMIT", vw[24] = "CKPT_ASYNC_WAIT";
-                                char one[4] = "1", zero[4] = "0", wname[4] = "w";
-                                snprintf(leaf, sizeof(leaf), "%s", sm ? "ckpt_sync.bin" : "ckpt_async.bin");
-                                snprintf(sflag, sizeof(sflag), "%d", sm);
-                                char *tb[9] = {v1, r1s, vb, leaf, one, zero, one, sflag, zero};
-                                int r1 = rt_cuda_async_ckpt_try_dispatch(ob, vb, tb, 9, payload, sizeof(payload), ecode, ebuf, sizeof(ebuf));
-                                uint64_t jid = (r1 == 1) ? strtoull(payload, NULL, 10) : 0;
-                                char jstr[32] = {0};
-                                snprintf(jstr, sizeof(jstr), "%" PRIu64, jid);
-                                char *ta[6] = {v1, r2s, va, jstr, wname, hstr};
-                                char *tc[4] = {v1, r3s, vc, jstr};
-                                int r2 = (r1 == 1 && jid > 0) ? rt_cuda_async_ckpt_try_dispatch(ob, va, ta, 6, payload, sizeof(payload), ecode, ebuf, sizeof(ebuf)) : -1;
-                                int r3 = (r2 == 1) ? rt_cuda_async_ckpt_try_dispatch(ob, vc, tc, 4, payload, sizeof(payload), ecode, ebuf, sizeof(ebuf)) : -1;
-                                if (r3 == 1 && sm == 0 && jid > 0) {
-                                    char *tw[4] = {v1, r4s, vw, jstr};
-                                    r3 = rt_cuda_async_ckpt_try_dispatch(ob, vw, tw, 4, payload, sizeof(payload), ecode, ebuf, sizeof(ebuf));
-                                }
-                                snprintf(fchk, sizeof(fchk), "%s/%s", qb_dir, leaf);
-                                struct stat csb;
-                                st_check(r1 == 1 && r2 == 1 && r3 == 1 && g_rt_pg_nsess == 1 && stat(fchk, &csb) == 0,
-                                         sm ? "ST-FFI CKPT_ASYNC sync_mode=1 on NULL backing array commits & registers"
-                                            : "ST-FFI CKPT_ASYNC sync_mode=0 on NULL backing array commits & registers");
-                                rt_pg_cleanup_session(ob);
-                                st_check(g_rt_pg_nsess == 0 && rt_pg_buckets_empty_locked() && stat(fchk, &csb) != 0,
-                                         "ST-FFI CKPT_ASYNC teardown removes session file & frees backing array");
-                            }
-                            /* Multi-owner CKPT_ASYNC: Owner A fills 64 files -> Owner B CKPT_ASYNC succeeds & cleans up. */
-                            bool a_refill = true;
-                            for (int i = 0; i < RT_PG_MAX_SESSION_FILES; ++i) {
-                                char leaf[32], tmpn[NAME_MAX + 1];
-                                snprintf(leaf, sizeof(leaf), "a%d.st", i);
-                                RtPathRef ref;
-                                const char *code = NULL, *msg = NULL;
-                                if (!rt_pg_resolve(oa, leaf, true, &ref, &code, &msg)) { a_refill = false; break; }
-                                int tfd = rt_pg_create_tmp(&ref, (unsigned long long)(i + 200), tmpn, sizeof(tmpn));
-                                if (tfd < 0) { rt_pg_release(&ref); a_refill = false; break; }
-                                close(tfd);
-                                if (!rt_pg_commit_tmp(&ref, tmpn, &msg)) { rt_pg_release(&ref); a_refill = false; break; }
-                                rt_pg_release(&ref);
-                            }
-                            char v1b[4] = "V1", r10[4] = "10", r11[4] = "11", r12[4] = "12", b_leaf[24] = "ckpt_owner_b.bin";
-                            char vb2[24] = "CKPT_ASYNC_BEGIN", va2[24] = "CKPT_ASYNC_ADD", vc2[24] = "CKPT_ASYNC_COMMIT";
-                            char two[4] = "2", one2[4] = "1", zero2[4] = "0", wname2[4] = "w";
-                            char *tb2[9] = {v1b, r10, vb2, b_leaf, two, zero2, one2, one2, zero2};
-                            int rb1 = rt_cuda_async_ckpt_try_dispatch(ob, vb2, tb2, 9, payload, sizeof(payload), ecode, ebuf, sizeof(ebuf));
-                            uint64_t jid2 = (rb1 == 1) ? strtoull(payload, NULL, 10) : 0;
-                            char jstr2[32] = {0};
-                            snprintf(jstr2, sizeof(jstr2), "%" PRIu64, jid2);
-                            char *ta2[6] = {v1b, r11, va2, jstr2, wname2, hstr};
-                            char *tc2[4] = {v1b, r12, vc2, jstr2};
-                            int rb2 = (rb1 == 1 && jid2 > 0) ? rt_cuda_async_ckpt_try_dispatch(ob, va2, ta2, 6, payload, sizeof(payload), ecode, ebuf, sizeof(ebuf)) : -1;
-                            int rb3 = (rb2 == 1) ? rt_cuda_async_ckpt_try_dispatch(ob, vc2, tc2, 4, payload, sizeof(payload), ecode, ebuf, sizeof(ebuf)) : -1;
-                            snprintf(fchk, sizeof(fchk), "%s/ckpt_owner_b.bin", qb_dir);
-                            struct stat csb;
-                            st_check(a_refill && rb1 == 1 && rb2 == 1 && rb3 == 1 &&
-                                     g_rt_pg_nsess == (size_t)(RT_PG_MAX_SESSION_FILES + 1) && stat(fchk, &csb) == 0,
-                                     "ST-FFI CKPT_ASYNC owner B succeeds & tracks while owner A holds 64 files");
-                            rt_pg_cleanup_session(ob);
-                            st_check(g_rt_pg_nsess == (size_t)RT_PG_MAX_SESSION_FILES && stat(fchk, &csb) != 0,
-                                     "ST-FFI CKPT_ASYNC cleanup owner B removes B's checkpoint without touching A's 64");
-                            rt_pg_cleanup_session(oa);
-                            st_check(rt_pg_session_count() == 0 && rt_pg_buckets_empty_locked(),
-                                     "ST-FFI CKPT_ASYNC cleanup owner A leaves 0 entries & NULL backing array");
-
-                            /* Atomic quota reservation tests:
-                             * Case 1: pending CKPT_ASYNC reserves slot #1 -> 63 safetensors commit, 64th fails,
-                             *         then pending CKPT_ASYNC commits into its reserved slot (total 64, 0 leaked). */
-                            char p_leaf[24] = "pending.ackpt", vab[24] = "CKPT_ASYNC_ABORT";
-                            char *tbp[9] = {v1b, r10, vb2, p_leaf, two, zero2, one2, one2, zero2};
-                            int rp1 = rt_cuda_async_ckpt_try_dispatch(ob, vb2, tbp, 9, payload, sizeof(payload), ecode, ebuf, sizeof(ebuf));
-                            uint64_t jidp = (rp1 == 1) ? strtoull(payload, NULL, 10) : 0;
-                            bool b63_ok = true;
-                            for (int i = 0; i < RT_PG_MAX_SESSION_FILES - 1; ++i) {
-                                char leaf[32], tmpn[NAME_MAX + 1];
-                                snprintf(leaf, sizeof(leaf), "p%d.st", i);
-                                RtPathRef ref;
-                                const char *code = NULL, *msg = NULL;
-                                if (!rt_pg_resolve(ob, leaf, true, &ref, &code, &msg)) { b63_ok = false; break; }
-                                int tfd = rt_pg_create_tmp(&ref, (unsigned long long)(i + 400), tmpn, sizeof(tmpn));
-                                if (tfd < 0) { rt_pg_release(&ref); b63_ok = false; break; }
-                                close(tfd);
-                                if (!rt_pg_commit_tmp(&ref, tmpn, &msg)) { rt_pg_release(&ref); b63_ok = false; break; }
-                                rt_pg_release(&ref);
-                            }
-                            bool b64_rejected = false;
-                            {
-                                RtPathRef ref;
-                                const char *code = NULL, *msg = NULL;
-                                char tmpn[NAME_MAX + 1];
-                                if (rt_pg_resolve(ob, "p63.st", true, &ref, &code, &msg)) {
-                                    int tfd = rt_pg_create_tmp(&ref, 499ull, tmpn, sizeof(tmpn));
-                                    if (tfd >= 0) {
-                                        close(tfd);
-                                        b64_rejected = !rt_pg_commit_tmp(&ref, tmpn, &msg) &&
-                                                       msg != NULL && strstr(msg, "too many files") != NULL;
-                                    }
-                                    rt_pg_release(&ref);
-                                }
-                            }
-                            char jstrp[32] = {0};
-                            snprintf(jstrp, sizeof(jstrp), "%" PRIu64, jidp);
-                            char *tap[6] = {v1b, r11, va2, jstrp, wname2, hstr};
-                            char *tcp[4] = {v1b, r12, vc2, jstrp};
-                            int rp2 = (rp1 == 1 && jidp > 0) ? rt_cuda_async_ckpt_try_dispatch(ob, va2, tap, 6, payload, sizeof(payload), ecode, ebuf, sizeof(ebuf)) : -1;
-                            int rp3 = (rp2 == 1) ? rt_cuda_async_ckpt_try_dispatch(ob, vc2, tcp, 4, payload, sizeof(payload), ecode, ebuf, sizeof(ebuf)) : -1;
-                            snprintf(fchk, sizeof(fchk), "%s/pending.ackpt", qb_dir);
-                            st_check(rp1 == 1 && b63_ok && b64_rejected && rp2 == 1 && rp3 == 1 &&
-                                     rt_pg_session_count() == (size_t)RT_PG_MAX_SESSION_FILES && stat(fchk, &csb) == 0,
-                                     "ST-FFI quota reservation: pending CKPT_ASYNC reserves slot against 64th safetensors & commits cleanly");
-                            rt_pg_cleanup_session(ob);
-                            st_check(rt_pg_session_count() == 0 && stat(fchk, &csb) != 0,
-                                     "ST-FFI quota reservation: cleanup removes all 64 files including pending.ackpt");
-
-                            /* Case 2: 63 committed -> async X (sync_mode=0) begins & commits -> sync Y rejected ->
-                             *         0 untracked files survive cleanup; plus ABORT releases reservation slot. */
-                            bool c63_ok = true;
-                            for (int i = 0; i < RT_PG_MAX_SESSION_FILES - 1; ++i) {
-                                char leaf[32], tmpn[NAME_MAX + 1];
-                                snprintf(leaf, sizeof(leaf), "c%d.st", i);
-                                RtPathRef ref;
-                                const char *code = NULL, *msg = NULL;
-                                if (!rt_pg_resolve(ob, leaf, true, &ref, &code, &msg)) { c63_ok = false; break; }
-                                int tfd = rt_pg_create_tmp(&ref, (unsigned long long)(i + 600), tmpn, sizeof(tmpn));
-                                if (tfd < 0) { rt_pg_release(&ref); c63_ok = false; break; }
-                                close(tfd);
-                                if (!rt_pg_commit_tmp(&ref, tmpn, &msg)) { rt_pg_release(&ref); c63_ok = false; break; }
-                                rt_pg_release(&ref);
-                            }
-                            /* Abort test: reserve slot #64 then ABORT -> slot #64 freed for async X. */
-                            char ab_leaf[24] = "aborted.ackpt";
-                            char *tba[9] = {v1b, r10, vb2, ab_leaf, two, zero2, one2, zero2, zero2};
-                            int rab1 = rt_cuda_async_ckpt_try_dispatch(ob, vb2, tba, 9, payload, sizeof(payload), ecode, ebuf, sizeof(ebuf));
-                            uint64_t jidab = (rab1 == 1) ? strtoull(payload, NULL, 10) : 0;
-                            char jstrab[32] = {0};
-                            snprintf(jstrab, sizeof(jstrab), "%" PRIu64, jidab);
-                            char *tabort[4] = {v1b, r11, vab, jstrab};
-                            int rab2 = (rab1 == 1 && jidab > 0) ? rt_cuda_async_ckpt_try_dispatch(ob, vab, tabort, 4, payload, sizeof(payload), ecode, ebuf, sizeof(ebuf)) : -1;
-                            st_check(c63_ok && rab1 == 1 && rab2 == 1 && rt_pg_session_count() == (size_t)(RT_PG_MAX_SESSION_FILES - 1),
-                                     "ST-FFI quota reservation: CKPT_ASYNC_ABORT releases reserved slot");
-                            char x_leaf[24] = "async_x.ackpt", vw2[24] = "CKPT_ASYNC_WAIT";
-                            char *tbx[9] = {v1b, r10, vb2, x_leaf, two, zero2, one2, zero2, zero2};
-                            int rx1 = rt_cuda_async_ckpt_try_dispatch(ob, vb2, tbx, 9, payload, sizeof(payload), ecode, ebuf, sizeof(ebuf));
-                            uint64_t jidx = (rx1 == 1) ? strtoull(payload, NULL, 10) : 0;
-                            char jstrx[32] = {0};
-                            snprintf(jstrx, sizeof(jstrx), "%" PRIu64, jidx);
-                            char *tax[6] = {v1b, r11, va2, jstrx, wname2, hstr};
-                            char *tcx[4] = {v1b, r12, vc2, jstrx};
-                            char *twx[4] = {v1b, r12, vw2, jstrx};
-                            int rx2 = (rx1 == 1 && jidx > 0) ? rt_cuda_async_ckpt_try_dispatch(ob, va2, tax, 6, payload, sizeof(payload), ecode, ebuf, sizeof(ebuf)) : -1;
-                            int rx3 = (rx2 == 1) ? rt_cuda_async_ckpt_try_dispatch(ob, vc2, tcx, 4, payload, sizeof(payload), ecode, ebuf, sizeof(ebuf)) : -1;
-                            /* While async X is writing (or just finished), sync Y must be rejected! */
-                            bool y_rejected = false;
-                            {
-                                RtPathRef ref;
-                                const char *code = NULL, *msg = NULL;
-                                char tmpn[NAME_MAX + 1];
-                                if (rt_pg_resolve(ob, "sync_y.st", true, &ref, &code, &msg)) {
-                                    int tfd = rt_pg_create_tmp(&ref, 700ull, tmpn, sizeof(tmpn));
-                                    if (tfd >= 0) {
-                                        close(tfd);
-                                        y_rejected = !rt_pg_commit_tmp(&ref, tmpn, &msg) &&
-                                                     msg != NULL && strstr(msg, "too many files") != NULL;
-                                    }
-                                    rt_pg_release(&ref);
-                                }
-                            }
-                            int rx4 = (rx3 == 1) ? rt_cuda_async_ckpt_try_dispatch(ob, vw2, twx, 4, payload, sizeof(payload), ecode, ebuf, sizeof(ebuf)) : -1;
-                            snprintf(fchk, sizeof(fchk), "%s/async_x.ackpt", qb_dir);
-                            st_check(rx1 == 1 && rx2 == 1 && rx3 == 1 && y_rejected && rx4 == 1 &&
-                                     rt_pg_session_count() == (size_t)RT_PG_MAX_SESSION_FILES && stat(fchk, &csb) == 0,
-                                     "ST-FFI quota reservation: 63 + in-flight async X rejects sync Y & tracks async X");
-                            rt_pg_cleanup_session(ob);
-                            st_check(rt_pg_session_count() == 0 && rt_pg_buckets_empty_locked() && stat(fchk, &csb) != 0,
-                                     "ST-FFI quota reservation: teardown removes async X + all 63 files with 0 survivors");
-
-                            rt_free_slot_idx(ob, slot_b);
-                            rt_async_ckpt_shutdown(ob);
-                        }
+                        st_quota_probes(oa, ob);
                     }
                     rt_host_pool_drain(oa);
                     rt_host_pool_drain(ob);

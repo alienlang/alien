@@ -1,6 +1,6 @@
 ;;; ext/ml/kernels/rt_lib_ffi_leaves.aln -- Freestanding Typed Alien-S leaves for ext/ml/alien_ml_rt_lib.c.
 ;;;
-;;; Ports pure FFI production logic out of ext/ml/alien_ml_rt_lib.c into 16 GLOBAL HIDDEN
+;;; Ports pure FFI production logic out of ext/ml/alien_ml_rt_lib.c into 20 GLOBAL HIDDEN
 ;;; freestanding Typed Alien-S leaves (0 UND, 0 relocs, --strict-unpriv, standalone), including
 ;;; internal response/handle parsing, protocol request formatting, and context slot lookup:
 ;;;   - Error-code status & backend classification (code_status, backend_kind)
@@ -8,7 +8,8 @@
 ;;;   - Protocol request encoders (KV_POOL_APPLY / PAGED_ATTN, QGEMM)
 ;;;   - Non-trapping TensorView population, full DLPack export planner, async DMA policy planner,
 ;;;     unified plan/multi-I/O argument validator, and CG reuse-output metadata validator
-;;;   - Context registry lookup + create pre-checks and pinned host cleanup/lookup bookkeeping.
+;;;   - Context registry lookup + create pre-checks and pinned host cleanup/lookup bookkeeping
+;;;   - Plan and download slot batches, DLPack interval finalization and candidate filtering.
 ;;; Bulk RPC framing stays on libc memcpy/memchr in C (zero throughput regression); dtype sizes and
 ;;; env u64 parsing reuse rt_common_leaves.aln (cmn_as_dtype_size / cmn_as_parse_u64) via C callers.
 
@@ -530,6 +531,96 @@
       (if (!= slot_dt cg_dt) (return -1))
       (if (or (!= slot_numel cg_numel) (!= slot_nbytes cg_nbytes)) (return -2))
       (return 0))))
+
+;; Batched lookups over the LP64 RtSlot table pinned by the two in-process runtime sources.
+(def xa-c7a-slots-src ()
+  '(
+    ;; Match rt_lookup_handle: even a rejected optimizer slot records its CUDA use.
+    (def- c7a_slot ((slots (slice u8 mut)) (epoch i64) (h i64)) -> i64
+      (let* ((idx i64 (bit-and h 32767)) (gen i64 (shr h 15)) (o i64 (* idx 224)))
+        (if (or (= idx 0) (= gen 0) (< (len slots) (+ o 224))
+                (= (at slots o) 0) (!= (load-u64 slots (+ o 8)) gen)) (return -1))
+        (if (!= (at slots (+ o 48)) 0) (put-u64! slots (+ o 160) (if (= epoch 0) 1 epoch)))
+        (return (if (= (at slots (+ o 56)) 0) o -1))))
+
+    ;; Resolve plain inputs (0), freshly allocated outputs (1) or writable reuse outputs (2).
+    ;; Return 8 * first bad index + reason; only the successful prefix is stamped and published.
+    (def c7a_ffi_plan_slots ((slots (slice u8 mut)) (base i64) (epoch i64) (hs (slice u8))
+                             (out (slice u8 mut)) (n i64) (mode i64) (cuda i64) (seen i64)) -> i64
+      (if (or (u> n 4096) (u> mode 2) (u> seen 4294967295)) (return -1))
+      (if (= n 0) (return 0))
+      (if (or (slice-null? slots) (slice-null? hs) (slice-null? out)
+              (< (len hs) (* n 8)) (< (len out) (* n 8))) (return -1))
+      (let ((p i64 0))
+        (while (< p (* n 8))
+          (let ((h i64 (load-u64 hs p)))
+            (if (and (!= mode 1) (<= h 0)) (return (+ p 1)))
+            (let ((o i64 (call-leaf c7a_slot slots epoch h)))
+              (if (< o 0) (return (+ p 2)))
+              (if (= mode 2)
+                (progn
+                  (if (or (!= (at slots (+ o 49)) 0) (!= (at slots (+ o 54)) 0)
+                          (and (!= (at slots (+ o 52)) 0) (= (at slots (+ o 53)) 0))) (return (+ p 3)))
+                  (if (!= (at slots (+ o 48)) cuda) (return (+ p 4)))
+                  (if (!= seen 0)
+                    (progn
+                      (if (= (load-u32 slots (+ o 220)) seen) (return (+ p 5)))
+                      (put-u32! slots (+ o 220) seen)))))
+              (put-u64! out p (+ base o))))
+          (set! p (+ p 8))))
+      (return 0))
+
+    ;; Preflight download_multi before any transfer. Publish the required size even for a short
+    ;; destination. Return any_cuda or -(4 * index + reason), in stale/cap/NULL order.
+    (def c7a_ffi_download_slots ((slots (slice u8 mut)) (base i64) (epoch i64) (hs (slice u8))
+                                 (out (slice u8 mut)) (n i64) (dst (slice u8)) (caps (slice u8))
+                                 (sizes (slice u8 mut))) -> i64
+      (if (u> n 4096) (return -4))
+      (if (= n 0) (return 0))
+      (let ((end i64 (* n 8)) (p i64 0) (cu i64 0))
+        (if (or (slice-null? slots) (slice-null? hs) (slice-null? out) (slice-null? dst) (slice-null? caps)
+                (< (len hs) end) (< (len out) end) (< (len dst) end) (< (len caps) end)
+                (and (not (slice-null? sizes)) (< (len sizes) end))) (return -4))
+        (while (< p end)
+          (let ((o i64 (call-leaf c7a_slot slots epoch (load-u64 hs p))))
+            (if (< o 0) (return (- -1 (shr p 1))))
+            (let ((nb i64 (load-u64 slots (+ o 32))))
+              ;; The error adapter uses this private scratch pointer, never re-reads caller handles.
+              (put-u64! out p (+ base o))
+              (if (not (slice-null? sizes)) (put-u64! sizes p nb))
+              (if (u> nb (load-u64 caps p)) (return (- -2 (shr p 1))))
+              (if (and (= (load-u64 dst p) 0) (!= nb 0)) (return (- -3 (shr p 1))))
+              (set! cu (bit-or cu (at slots (+ o 48))))))
+          (set! p (+ p 8)))
+        (return cu)))))
+
+;; DLPack interval and mask transforms over caller-owned scratch.
+(def xa-c7a-ranges-src ()
+  '(
+    ;; Convert only the newly appended (base, size, tag) records to inclusive intervals.
+    ;; Saturate at UINT64_MAX, including for sizes with the high bit set.
+    (def c7a_ffi_finish_refs ((iv (slice u8 mut))) -> i64
+      (if (or (slice-null? iv) (u> (len iv) 786432) (!= (urem (len iv) 24) 0)) (return -1))
+      (let ((p i64 0))
+        (while (< p (len iv))
+          (let* ((lo i64 (load-u64 iv p)) (nb i64 (load-u64 iv (+ p 8)))
+                 (last i64 (+ lo (if (= nb 0) 0 (- nb 1)))))
+            (put-u64! iv (+ p 8) (if (u< last lo) -1 last)))
+          (set! p (+ p 24))))
+      (return 0))
+
+    ;; Fuse overlap exclusion with classification for the sparse reference fast path.
+    ;; -1 means none, -2 means several, otherwise the index of the sole survivor.
+    (def c7a_ffi_patch_survivors ((mask (slice u8 mut)) (hit (slice u8))) -> i64
+      (if (or (slice-null? mask) (u> (len mask) 4096)
+              (and (not (slice-null? hit)) (< (len hit) (len mask)))) (return -1))
+      (let ((j i64 0) (sole i64 -1))
+        (while (< j (len mask))
+          (if (and (not (slice-null? hit)) (!= (at hit j) 0))
+            (put! mask j 0)
+            (if (!= (at mask j) 0) (set! sole (if (= sole -1) j -2))))
+          (set! j (+ j 1)))
+        (return sole)))))
 
 ;; Context slot registry (FfiCtxSlot) and pinned host registry (FfiPinnedEntry) bookkeeping leaves.
 (def xa-c7a-reg-src ()

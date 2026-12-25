@@ -5,7 +5,7 @@
 ;;;   ./build/alien-run --lib-dir lib --lib-dir tests/ml/ffi tests/ml/ffi/inproc/m13_cr12_inproc_plan_test.aln
 ;;;
 ;;; Gates:
-;;;   1. CPU + 5 C build tiers (GCC native without -D_GNU_SOURCE, GCC scalar -mno-avx512f -mno-avx2,
+;;;   1. CPU + 5 C build tiers (native without -D_GNU_SOURCE, GCC scalar -mno-avx512f -mno-avx2,
 ;;;      libalien_ml_rt.so -fPIC -shared, standalone rt_common.h, Clang/GCC ASan+UBSan -fno-sanitize-recover=all)
 ;;;      plus native linked .aln driver exercising ffi-gpu-plan-run-handles!, ffi-gpu-plan-run-repeat!,
 ;;;      ffi-gpu-pinned-alloc/free, ffi-gpu-plan-sync-io!, and optim-guard-run-inproc!.
@@ -39,12 +39,15 @@
 (def- link-flags () -> (list str)
   (list "-pthread" "-ldl" "-lm"))
 
-;; Finds a C compiler on PATH (preferring gcc, then cc, then clang), or "" if absent.
+;; Allow an explicit native compiler name without changing the separate GCC scalar tier.
 (def- find-c-compiler () -> str (!fs-ro !exec !try)
-  (let ((g (sh/which "gcc"))
+  (let ((requested (sh/getenv-or "ALIEN_ML_CC" ""))
+        (g (sh/which "gcc"))
         (c (sh/which "cc"))
         (cl (sh/which "clang")))
     (cond
+      ((sh/safe-exe-p requested) requested)
+      ((not (equal requested "")) (or (sh/which requested) (error (cat "unknown ALIEN_ML_CC: " requested))))
       ((not (null g)) g)
       ((not (null c)) c)
       ((not (null cl)) cl)
@@ -509,7 +512,7 @@
                       (vec "rt_common_standalone"
                            (append (list cc "-O2")
                                    (append (strict-flags)
-                                           (list "-I" repo "-fsyntax-only" rt-hdr-c)))
+                                           (list "-DALIEN_ML_HAVE_W2H_LEAVES" "-I" repo "-fsyntax-only" rt-hdr-c)))
                            nil repo 60)))
              (jobs1 (if (null gcc-bin)
                       (progn (print "[SKIP] gcc_scalar_daemon: gcc not found") jobs0)
@@ -534,7 +537,7 @@
                                                                               (sh/path-join repo "ext/ml/alien_ml_rt_lib.c"))
                                                                         (append leaves (append (list "-o" asan-bin) (link-flags)))))))
                                         nil repo 300)))))
-             (res (sh/run-parallel 4 jobs)))
+             (res (sh/run-parallel 2 jobs)))
         (verify-jobs res)
         (let* ((r-c (sh/exec-cmd (append (list cc "-O2")
                                          (append (strict-flags)

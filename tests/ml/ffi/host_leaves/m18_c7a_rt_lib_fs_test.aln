@@ -1,17 +1,17 @@
 #!/usr/bin/env alien-run
 ;;; tests/ml/ffi/host_leaves/m18_c7a_rt_lib_fs_test.aln -- Wave C7A freestanding Alien-S leaf certification suite.
 ;;;
-;;; Verifies ext/ml/kernels/rt_lib_ffi_leaves.aln (16 GLOBAL HIDDEN c7a_ffi_* exports, 0 UND, 0 relocs)
+;;; Verifies ext/ml/kernels/rt_lib_ffi_leaves.aln (20 GLOBAL HIDDEN c7a_ffi_* exports, 0 UND, 0 relocs)
 ;;; wired into ext/ml/alien_ml_rt_lib.c across Linux (x86-64/AArch64 ELF64) and Darwin (AArch64 Mach-O 64):
 ;;;   Gate 1: Fail-closed #ifndef ALIEN_ML_HAVE_C7A_RT_LIB_LEAVES -> #error (zero fallback stubs)
 ;;;   Gate 2: 3-target cross-compile (x86-64 ELF64, AArch64 ELF64, AArch64 Mach-O 64), byte-identical
 ;;;           determinism, hardened Pure-Alien ELF64 + Mach-O 64 parsers (dyld export trie, ULEB128
 ;;;           60-bit overflow, cycle/DAG visit cap, empty-edge/duplicate-export rejection, SHT_NOBITS,
 ;;;           sh_entsize == 24, positive symbol evidence, and synthetic positive/negative controls),
-;;;           16/16 live callers in alien_ml_rt_lib.o (-O2 & -march=native), 0 dynamic leaks in
+;;;           20/20 live callers in alien_ml_rt_lib.o (-O2 & -march=native), 0 dynamic leaks in
 ;;;           isolated fresh libc7a_audit and isolated tmp libalien_ml_rt (plus repo libalien_ml_rt
 ;;;           when present, never mutating ext/ml/build on a clean checkout)
-;;;   Gate 3: 16/16 Pure-Alien C-ABI differential + edge/SIGILL/precedence/hostile-slice + 512-round
+;;;   Gate 3: 20/20 Pure-Alien C-ABI differential + edge/SIGILL/precedence/hostile-slice + 512-round
 ;;;           fuzz (tests/ml/ffi/host_leaves/m18_c7a_rt_lib_cabi_test.aln) executed directly AND under Valgrind
 ;;;           Memcheck (linked freestanding leaf machine code, 0 errors, 0 leaks)
 ;;;   Gate 4: Live -DALIEN_ML_RT_FFI_SELFTEST compiled under Clang trapping-UBSan (C runtime code)
@@ -59,7 +59,7 @@
     (sub sym 1 (len sym))
     sym))
 
-;; All 16 expected Wave C7A hidden exports, sorted.
+;; All expected runtime FFI hidden exports, sorted.
 (def- c7a-all-syms () -> (list str)
   (s/sort-strings
     (list "c7a_ffi_async_dma_plan"
@@ -68,6 +68,10 @@
           "c7a_ffi_create_check"
           "c7a_ffi_ctx_find_slot"
           "c7a_ffi_dlpack_export_plan"
+          "c7a_ffi_download_slots"
+          "c7a_ffi_finish_refs"
+          "c7a_ffi_patch_survivors"
+          "c7a_ffi_plan_slots"
           "c7a_ffi_fill_view"
           "c7a_ffi_fmt_paged_attn"
           "c7a_ffi_fmt_qgemm"
@@ -856,7 +860,7 @@
     t))
 
 ;; ---------------------------------------------------------------------------
-;; Gate 2: 3-target cross-compile, determinism, 16/16 live callers, 0 .so leaks
+;; Gate 2: 3-target cross-compile, determinism, 20/20 live callers, 0 .so leaks
 ;; ---------------------------------------------------------------------------
 
 ;; Extract C7A undefined references from the native symbol listing.
@@ -1000,7 +1004,7 @@
     (chk! "x86-64 ELF64 exports mismatch" (equal (parse-elf64-leaf x64-b 62) expected))
     (chk! "AArch64 ELF64 exports mismatch" (equal (parse-elf64-leaf a64-b 183) expected))
     (chk! "AArch64 Mach-O 64 exports mismatch" (equal (parse-macho64-leaf mac-b 16777228) expected))
-    (print "[PASS] Gate 2b: 3-target cross-compile (x86-64 ELF64, AArch64 ELF64, AArch64 Mach-O 64) + determinism + 16/16 hidden exports, 0 UND, 0 relocs")
+    (print "[PASS] Gate 2b: 3-target cross-compile (x86-64 ELF64, AArch64 ELF64, AArch64 Mach-O 64) + determinism + 20/20 hidden exports, 0 UND, 0 relocs")
     (let* ((darwin (darwin-p))
            (arm64 (aarch64-p))
            (native (if (and darwin arm64) "-mcpu=native" "-march=native"))
@@ -1023,7 +1027,7 @@
            (_ok (check-par-ok! (sh/run-parallel 2 jobs)))
            (_l1 (check-live-callers! nm lib-o "alien_ml_rt_lib.o (-O2)" expected))
            (_l2 (check-live-callers! nm lib-nat-o (cat "alien_ml_rt_lib.o (-O2 " native ")") expected)))
-      (print (cat "[PASS] Gate 2c: 16/16 live c7a_ffi_* callers verified in alien_ml_rt_lib.o (-O2 & " native ")"))
+      (print (cat "[PASS] Gate 2c: 20/20 live c7a_ffi_* callers verified in alien_ml_rt_lib.o (-O2 & " native ")"))
       ;; Link isolated fresh libc7a_audit.{so,dylib} and audit 0 leaks + positive c7a_audit_entry evidence.
       (let* ((stub-src (sh/path-join tmp "fresh_so_stub.aln"))
              (stub-o (sh/path-join tmp "fresh_so_stub.o"))
@@ -1052,14 +1056,14 @@
           (if (fx> (len repo-so) 0)
             (progn
               (audit-so-zero-leaks! repo-so "repo libalien_ml_rt" req-rt)
-              (print "[PASS] Gate 2d: 0 of 16 c7a_ffi_* dynamic leaks + positive public exports verified in libc7a_audit, isolated tmp libalien_ml_rt, and repo libalien_ml_rt"))
+              (print "[PASS] Gate 2d: 0 of 20 c7a_ffi_* dynamic leaks + positive public exports verified in libc7a_audit, isolated tmp libalien_ml_rt, and repo libalien_ml_rt"))
             (progn
               (print "[SKIP] Gate 2d: ext/ml/build/libalien_ml_rt not built yet on clean checkout (working tree left untouched)")
-              (print "[PASS] Gate 2d: 0 of 16 c7a_ffi_* dynamic leaks + positive public exports verified in libc7a_audit and isolated tmp libalien_ml_rt")))
+              (print "[PASS] Gate 2d: 0 of 20 c7a_ffi_* dynamic leaks + positive public exports verified in libc7a_audit and isolated tmp libalien_ml_rt")))
           (vec host-o iso-so (at iso 1) (at iso 2) (at iso 3)))))))
 
 ;; ---------------------------------------------------------------------------
-;; Gate 3: Pure-Alien C-ABI 16/16 differential + 512-round fuzz + Valgrind
+;; Gate 3: Pure-Alien C-ABI 20/20 differential + 512-round fuzz + Valgrind
 ;; ---------------------------------------------------------------------------
 
 ;; Locates a built leaf object by basename in objs, failing closed if absent.
@@ -1082,13 +1086,13 @@
          (_l1 (chk! (cat "Gate 3 Pure-Alien C-ABI driver link failed: " (at rl1 2)) (fx= (at rl1 0) 0)))
          (rr1 (sh/exec-cmd (list drv-bin) ""))
          (_r1 (chk! (cat "Gate 3a Pure-Alien C-ABI differential run failed: " (at rr1 1) " " (at rr1 2))
-                    (and (fx= (at rr1 0) 0) (s/contains (at rr1 1) "GATE3_ALL_16_OK"))))
+                    (and (fx= (at rr1 0) 0) (s/contains (at rr1 1) "GATE3_ALL_20_OK"))))
          (vg-w (sh/which "valgrind")))
-    (print "[PASS] Gate 3a: Pure-Alien C-ABI 16/16 differential + edge/SIGILL/precedence/hostile + 512-round fuzz passed")
+    (print "[PASS] Gate 3a: Pure-Alien C-ABI 20/20 differential + edge/SIGILL/precedence/hostile + 512-round fuzz passed")
     (if (not (null vg-w))
       (let ((rv (sh/exec-cmd (list (str vg-w) "--quiet" "--error-exitcode=99" "--leak-check=full" drv-bin) "")))
         (chk! (cat "Gate 3b Valgrind Memcheck on linked leaf machine code failed: " (at rv 2))
-              (and (fx= (at rv 0) 0) (s/contains (at rv 1) "GATE3_ALL_16_OK")))
+              (and (fx= (at rv 0) 0) (s/contains (at rv 1) "GATE3_ALL_20_OK")))
         (print "[PASS] Gate 3b: Valgrind Memcheck on linked freestanding leaf machine code passed (0 errors, 0 leaks)"))
       (print "[SKIP] Gate 3b: valgrind not present on host"))
     t))

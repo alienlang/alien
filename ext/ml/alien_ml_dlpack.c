@@ -99,6 +99,8 @@ typedef uint64_t w7u;
 typedef const void *w7c;
 #define W7M void *, w7i
 #define W7C w7c, w7i
+extern w7i c7a_ffi_finish_refs(W7M);
+extern w7i c7a_ffi_patch_survivors(W7M, W7C);
 extern int32_t dlp_as_ptr_aligned(w7u, w7u, w7u);
 extern int32_t dlp_as_ranges_overlap(w7u, w7u, w7u, w7u);
 extern w7u dlp_as_interval_last(w7u, w7u);
@@ -331,19 +333,15 @@ static bool dlp_collect_merged_ref_ranges(RtState *st, const RtCompiledPlan *pl,
                                           RtDlpInterval **out_buf, size_t *out_count);
 
 /* Filters surviving candidates in ds->cand_mask[0..n_out) against pl's CUDA REF_HANDLEs. */
-static bool dlp_filter_cand_refs(RtState *st, const RtCompiledPlan *pl, RtDlpackScratch *ds, int32_t n_out) {
-    int32_t surv = 0, sole = -1, kept = 0;
-    for (int32_t j = 0; j < n_out; ++j) {
-        if (ds->cand_mask[j]) {
-            sole = j;
-            ++surv;
-        }
-    }
-    if (surv == 0) return false;
+static bool dlp_filter_cand_refs(RtState *st, const RtCompiledPlan *pl, RtDlpackScratch *ds,
+                                 int32_t n_out, const bool *hit) {
+    int sole = (int)c7a_ffi_patch_survivors(W7S(ds->cand_mask, n_out), W7S(hit, hit ? n_out : 0));
+    if (sole == -1) return false;
+    int32_t kept = 0;
     RtDlpInterval *ref_iv = NULL;
     size_t n_ref = 0u;
     if (!dlp_collect_merged_ref_ranges(st, pl, ds, &ref_iv, &n_ref)) return false;
-    if (surv == 1 && n_ref > 0u) {
+    if (sole >= 0 && n_ref > 0u) {
         w7u lo = ds->out_ranges[2 * sole], nb = ds->out_ranges[2 * sole + 1];
         if (dlp_ranges_bsearch_overlap(ref_iv, n_ref, lo, dlp_interval_last(lo, (size_t)nb))) ds->cand_mask[sole] = 0;
         else kept = 1;
@@ -367,7 +365,7 @@ static bool dlp_resolve_disjoint_outputs(RtState *st, const RtCompiledPlan *pl, 
         }
         return true;
     }
-    return dlp_filter_cand_refs(st, pl, ds, n_out);
+    return dlp_filter_cand_refs(st, pl, ds, n_out, NULL);
 }
 
 static void dlp_fill_in_ranges(uint64_t *dst, RtSlot *const *in_ptrs, int32_t n_in) {
@@ -456,8 +454,7 @@ static void dlp_cg_patch_reuse_slots(RtState *st, const RtCompiledPlan *pl, RtSl
         if (b && nb) ds->ov_intervals[n_iv++] = (RtDlpInterval){ b, dlp_interval_last(b, nb), j };
     }
     dlp_mark_overlapping_outputs(ds->ov_intervals, n_iv, ds->ov_hit, n_out);
-    for (int32_t j = 0; j < n_out; ++j) if (ds->ov_hit[j]) ds->cand_mask[j] = 0u;
-    if (!dlp_filter_cand_refs(st, pl, ds, n_out)) return;
+    if (!dlp_filter_cand_refs(st, pl, ds, n_out, ds->ov_hit)) return;
     for (int32_t j = 0; j < n_out; ++j)
         if (ds->cand_mask[j] && dlp_reuse_slot_resident(st, pl, reuse_slots[j]))
             patch_dst[j] = reuse_slots[j]->dev_ptr;
@@ -892,8 +889,10 @@ static bool dlp_grow_ref_buf(RtDlpInterval *inline_buf, RtDlpInterval **buf, siz
     return true;
 }
 
-static inline void dlp_finalize_iv_last(RtDlpInterval *buf, size_t from, size_t to) {
-    for (size_t k = from; k < to; ++k) buf[k].last = dlp_interval_last(buf[k].lo, (size_t)buf[k].last);
+/* Each nonempty tail contains at most one record per distinct live slot. */
+static inline bool dlp_finalize_iv_last(RtDlpInterval *buf, size_t from, size_t to) {
+    return from == to || (to > from && to <= RT_MAX_SLOTS &&
+                         c7a_ffi_finish_refs(W7S(buf + from, (to - from) * sizeof(*buf))) == 0);
 }
 
 static int dlp_visit_one_arr(RtState *st, w7c arr, w7i cnt, w7i str, w7i rof, w7i aof,
@@ -910,7 +909,7 @@ static int dlp_visit_one_arr(RtState *st, w7c arr, w7i cnt, w7i str, w7i rof, w7
         w7i rc = w7dl_ref_collect_arr(W7S(arr, cnt * str), cnt, str, rof, aof,
                                       st->slots, sb, sg, ce, W7S(*buf, *cap * 24u), (w7i)*n, (w7i)*cap, &cursor, 8);
         *n = (rc >= 0) ? (size_t)rc : (size_t)((-rc) - 1);
-        dlp_finalize_iv_last(*buf, prev_n, *n);
+        if (!dlp_finalize_iv_last(*buf, prev_n, *n)) return -1;
         if (rc >= 0) return 0;
         if (!dlp_grow_ref_buf(inline_buf, buf, n, cap)) return -1;
     }
@@ -962,7 +961,7 @@ static bool dlp_collect_merged_ref_ranges_ex(RtState *st, const RtCompiledPlan *
         w7i rc = w7dl_ref_collect_ops(W7S(pl->ops, pl->n_ops * 552LL), pl->n_ops, W7SL,
                                       sg, (w7i)st->comp_epoch, W7S(buf, cap * 24u), (w7i)n, (w7i)cap, W7S(cursor, sizeof(cursor)));
         n = (rc >= 0) ? (size_t)rc : (size_t)((-rc) - 1);
-        dlp_finalize_iv_last(buf, prev_n, n);
+        if (!dlp_finalize_iv_last(buf, prev_n, n)) goto oom;
         if (rc >= 0) break;
         if (!dlp_grow_ref_buf(inline_buf, &buf, &n, &cap)) goto oom;
     }

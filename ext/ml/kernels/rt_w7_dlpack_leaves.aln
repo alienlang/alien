@@ -558,7 +558,7 @@
           (return (call-leaf w7dl_ovlp base nbytes dp nb)))))
 
     ;; Appends one deduplicated live CUDA handle as raw (dev_ptr, nbytes, -1) into iv[io_n].
-    ;; Caller converts nbytes -> inclusive last via Wave 5 dlp_as_interval_last.
+    ;; The caller finalizes each newly appended tail via c7a_ffi_finish_refs.
     (def- w7dl_collect_one_h ((slots (slice u8 mut)) (h i64) (seen_gen i64) (comp_epoch i64)
                               (iv (slice u8 mut)) (io_n i64) (cap i64)) -> i64
       (let ((off i64 (call-leaf w7dl_lookup_off slots h comp_epoch 1)))
