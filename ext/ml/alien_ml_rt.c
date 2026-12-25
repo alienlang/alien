@@ -521,20 +521,15 @@ static void rt_batch_scratch_free(RtState *st);
 
 static int rt_alloc_slot_ex(RtState *st, RtDtype dt, int64_t numel, bool zero_init,
                             uint64_t *out_h, char *errbuf, size_t errsz) {
-    uint64_t plan[3] = {0, 0, 0};
-    int64_t pr = w7rt_slot_alloc_plan((int64_t)dt, numel, (int64_t)RT_MAX_SLOT_BYTES, st->is_cuda ? 1 : 0,
-                                      st->dlpack_out_target_armed ? 1 : 0, (int64_t)st->dlpack_out_target_dtype,
-                                      (int64_t)st->dlpack_out_target_bytes,
-                                      st->arena_bind_ptr != NULL ? 1 : 0, (int64_t)st->arena_bind_nbytes,
-                                      (uint8_t *)plan, 24);
+    uint64_t plan[3];
+    int64_t pr = w7rt_slot_alloc_plan(dt, numel, RT_MAX_SLOT_BYTES, st->is_cuda,
+        st->dlpack_out_target_armed, st->dlpack_out_target_dtype, (int64_t)st->dlpack_out_target_bytes,
+        st->arena_bind_ptr != NULL, (int64_t)st->arena_bind_nbytes, (uint8_t *)plan, sizeof(plan));
     if (pr == -2) { snprintf(errbuf, errsz, "invalid dtype or negative numel"); return -1; }
     if (pr == -3) { snprintf(errbuf, errsz, "buffer byte size overflow"); return -1; }
     if (pr != 1) { snprintf(errbuf, errsz, "buffer byte size exceeds limit"); return -1; }
-    size_t nbytes = (size_t)plan[0];
-    size_t alloc_bytes = (size_t)plan[1];
-    bool odd_half = (plan[2] & 1u) != 0u;
-    bool use_dlp = (plan[2] & 2u) != 0u;
-    bool use_arena = (plan[2] & 4u) != 0u;
+    size_t nbytes = (size_t)plan[0], alloc_bytes = (size_t)plan[1];
+    bool odd_half = plan[2] & 1u, use_dlp = plan[2] & 2u, use_arena = plan[2] & 4u;
     /* Pick a recycled slot first; otherwise claim the next untouched one. */
     int slot = st->free_slot_head ? st->free_slot_head : st->last_new_slot + 1;
     if (slot >= RT_MAX_SLOTS) {
@@ -858,7 +853,7 @@ static void rt_free_slot_idx(RtState *st, int slot) {
             s->ext_free_ctx = NULL;
         }
     }
-    rt_emb_hist_reset_handle(st, rt_make_handle(slot, s->gen), true);
+    if (st->is_cuda) rt_emb_hist_reset_handle(st, rt_make_handle(slot, s->gen), true);
     if (s->dl_pin) rt_dl_detach(st, s);
     if (!s->is_view) { if (st->active_bytes >= s->nbytes) st->active_bytes -= s->nbytes; else st->active_bytes = 0; }
     if (s->is_external) {
@@ -3024,7 +3019,7 @@ RT_NOINLINE static void handle_plan_profile(RtState *st, int fd, uint64_t req_id
     for (uint64_t i = 0; i < ni; ++i) {
         uint64_t h = 0; if (!rt_parse_u64(toks[5 + i], &h) || !(in_slots[i] = rt_lookup_handle(st, h))) { P_FAIL(0, "ERR_STALE_HANDLE", "invalid input"); return; }
     }
-    { int kv_fail = 0; char kvec[64] = {0}, kveb[256] = {0}; if (!rt_plan_kv_preflight(st, pl, in_slots, NULL, &kv_fail, kvec, kveb, sizeof(kveb))) { P_FAIL(kv_fail, kvec, kveb); return; } }
+    { int kv_fail = 0; char kvec[64] = {0}, kveb[256] = {0}; if (!rt_plan_kv_preflight(st, pl, in_slots, ps, &kv_fail, kvec, kveb, sizeof(kveb))) { P_FAIL(kv_fail, kvec, kveb); return; } }
     int nops = pl->n_ops; uint32_t pcat_cap = 16u; while (pcat_cap < (uint32_t)(nops > 0 ? nops : 1) * 2u) pcat_cap <<= 1;
     bool use_ev = st->is_cuda && st->cu.loaded && st->cu.cuEventCreate && st->cu.cuEventRecord && st->cu.cuEventElapsedTime && st->cu.cuEventDestroy_v2;
     CUevent *evs = use_ev ? (CUevent *)calloc((size_t)nops + 1u, sizeof(CUevent)) : NULL;

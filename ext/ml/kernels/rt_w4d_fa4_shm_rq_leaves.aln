@@ -307,10 +307,18 @@
     ;; Returns tlen >= 0 if clean, -1 on NUL, -2 on CR, -3 on embedded LF.
     (def w4d_shm_validate_text_line ((line (slice u8))) -> i64
       (let ((tlen i64 (len line)))
-        (if (< tlen 0) (return -1))
+        (if (or (< tlen 0) (and (> tlen 0) (slice-null? line))) (return -1))
         (if (and (> tlen 0) (= (at line (- tlen 1)) 10))
           (set! tlen (- tlen 1)))
         (let ((i i64 0) (has_cr i64 0) (has_lf i64 0))
+          ;; Skip eight bytes if none is below 16. Subtracting 0x10 per lane sets the
+          ;; high bit on low controls; mask out bytes already carrying the high bit.
+          ;; A suspect word and the tail use the scalar priority checks below.
+          (while (<= i (- tlen 8))
+            (let ((x i64 (load-u64 line i)))
+              (if (!= (bit-and (bit-and (- x 1157442765409226768) (bit-not x)) -9187201950435737472) 0)
+                (break)))
+            (set! i (+ i 8)))
           (while (< i tlen)
             (let ((b i64 (at line i)))
               (if (= b 0) (return -1))
@@ -324,11 +332,11 @@
     ;; Formats "OK <unsigned decimal h>\n" into resp[0..len), clipping exact prefix when cap < tot; returns bytes written.
     (def w4d_shm_fmt_ok_u64 ((resp (slice u8 mut)) (h i64)) -> i64
       (let ((cap i64 (len resp)))
-        (if (<= cap 0) (return 0))
-        ;; Count decimal digits of unsigned h (1..20)
+        (if (or (<= cap 0) (slice-null? resp)) (return 0))
+        ;; Keep the divisor literal in both passes so every upload avoids software long division.
         (let ((tmp i64 h) (nd i64 1))
           (while (u>= tmp 10)
-            (set! tmp (call-leaf w4d_fsr_udiv tmp 10))
+            (set! tmp (udiv tmp 10))
             (set! nd (+ nd 1)))
           (let ((tot i64 (+ nd 4)))
             (if (> cap 0) (put! resp 0 79))
@@ -336,7 +344,7 @@
             (if (> cap 2) (put! resp 2 32))
             (let ((pos i64 (+ 2 nd)) (v i64 h))
               (while (>= pos 3)
-                (let ((q i64 (call-leaf w4d_fsr_udiv v 10)))
+                (let ((q i64 (udiv v 10)))
                   (if (< pos cap) (put! resp pos (+ 48 (- v (* q 10)))))
                   (set! v q))
                 (set! pos (- pos 1))))

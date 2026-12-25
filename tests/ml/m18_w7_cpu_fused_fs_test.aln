@@ -683,12 +683,38 @@
       "  return 0; }")
     "\n"))
 
+;; Poison reused KV scratch and exercise both sets across every power-of-two transition.
+(def- kv-scratch-tests () -> str
+  (string-join
+    (list
+      "static int test_kv_scratch(void) {"
+      "  int64_t a[1024], b[1024]; uint8_t ht[65536]; memset(ht, 0xa5, sizeof(ht));"
+      "  for (int i = 0; i < 1024; ++i) { a[i] = i + 1; b[i] = i + 1025; }"
+      "  const uint8_t *t = (const uint8_t *)a, *d = (const uint8_t *)b;"
+      "  CHK(w7cf_lv_check_kv_handles(t, 32, 2, NULL, 0, 0, ht, 32768) == 0 && ht[128] == 0xa5, \"KV active prefix only\");"
+      "  CHK(w7cf_lv_check_kv_handles(t, 32, 2, d, 32, 1, ht, 65535) == 1, \"KV short scratch\");"
+      "  CHK(w7cf_lv_check_kv_handles(t, 32, 2, NULL, 32, 1, ht, 65536) == 1, \"KV missing draft\");"
+      "  CHK(w7cf_lv_check_kv_handles(t, 32, 2, d, 32, 1, NULL, 65536) == 1, \"KV null scratch\");"
+      "  for (int n = 1; n <= 512; ++n) {"
+      "    int j = 2*n - 1; int64_t saved = b[j];"
+      "    CHK(w7cf_lv_check_kv_handles(t, n*16, n, d, n*16, 1, ht, 65536) == 0, \"KV distinct\");"
+      "    b[j] = b[0]; CHK(w7cf_lv_check_kv_handles(t, n*16, n, d, n*16, 1, ht, 65536) == 2, \"KV duplicate draft\");"
+      "    b[j] = a[j]; CHK(w7cf_lv_check_kv_handles(t, n*16, n, d, n*16, 1, ht, 65536) == 3, \"KV shared\");"
+      "    b[j] = saved;"
+      "  }"
+      "  a[3] = a[0]; CHK(w7cf_lv_check_kv_handles(t, 32, 2, NULL, 0, 0, ht, 32768) == 2, \"KV duplicate target\");"
+      "  return 0;"
+      "}")
+    "\n"))
+
 ;; Append M4-M7 and the remaining parity checks in the same translation unit.
 (def- ubsan-c-tests () -> str
   (string-join
     (list
       (ubsan-c-boundaries)
+      (kv-scratch-tests)
       "static int test_m4_m5_m6_m7(void) {"
+      "  CHK(test_kv_scratch() == 0, \"KV scratch\");"
       "  /* M4: call production rt_ls_optimal_k from ext/ml/rt_cpu_fused_ops.h (2, 3, 15, 216, 1000) -> 3 */"
       "  int64_t ko = w7cf_call_prod_optimal_k(2, 3, 15, 216.0, 1000.0);"
       "  CHK(ko == 3, \"M4 prod rt_ls_optimal_k(2,3,15,216,1000) == 3\");"
