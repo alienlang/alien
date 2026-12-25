@@ -300,6 +300,9 @@ theorem bswap32_exact (v : Nat) (hv : v < 2 ^ 32) :
   have h3 : (v >>> 8) &&& 65280 < 2 ^ 60 := Nat.lt_of_le_of_lt Nat.and_le_right (by decide)
   have h4 : v >>> 24 < 2 ^ 60 := by
     rw [Nat.shiftRight_eq_div_pow]; exact Nat.lt_of_le_of_lt (Nat.div_le_self v _) (by omega)
+  have h4m : (v >>> 24) &&& 255 = v >>> 24 := by
+    have hb : v >>> 24 < 256 := by rw [Nat.shiftRight_eq_div_pow]; omega
+    exact (Nat.and_two_pow_sub_one_eq_mod (v >>> 24) 8).trans (Nat.mod_eq_of_lt hb)
   have hs : v >>> 8 < 2 ^ 60 := by
     rw [Nat.shiftRight_eq_div_pow]; exact Nat.lt_of_le_of_lt (Nat.div_le_self v _) (by omega)
   have e1 := and_nat v 255 (by omega) (by decide)
@@ -310,10 +313,11 @@ theorem bswap32_exact (v : Nat) (hv : v < 2 ^ 32) :
   have e6 := shr_nat v 8 (by omega) (by decide)
   have e7 := and_nat _ 65280 hs (by decide)
   have e8 := shr_nat v 24 (by omega) (by decide)
+  have e8m := and_nat _ 255 h4 (by decide)
   have e9 := or_nat _ _ h3 h4
   have e10 := or_nat _ _ (Nat.or_lt_two_pow h1 h2) (Nat.or_lt_two_pow h3 h4)
-  simp only [Int.ofNat_eq_natCast, Int.cast_ofNat_Int] at e1 e2 e3 e4 e5 e6 e7 e8 e9 e10 ⊢
-  simp only [e1, e2, e3, e4, e5, e6, e7, e8, e9, e10, Nat.or_assoc]
+  simp only [Int.ofNat_eq_natCast, Int.cast_ofNat_Int] at e1 e2 e3 e4 e5 e6 e7 e8 e8m e9 e10 |-
+  simp only [e1, e2, e3, e4, e5, e6, e7, e8, e8m, h4m, e9, e10, Nat.or_assoc]
 
 theorem bswap32Nat_lt (v : Nat) (hv : v < 2 ^ 32) : bswap32Nat v < 2 ^ 32 := by
   unfold bswap32Nat

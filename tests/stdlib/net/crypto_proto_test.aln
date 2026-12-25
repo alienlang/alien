@@ -161,7 +161,14 @@
       (ckerr "convert-bits excess zero pad 1x5" "excess zero" (b32/bech32-convert-bits (bytes-byte 0) 5 8 nil))
       (ckerr "convert-bits excess zero pad 3x5" "excess zero" (b32/bech32-convert-bits (rep-byte 0 3) 5 8 nil))
       (ckerr "convert-bits out of range" "exceeds frombits" (b32/bech32-convert-bits (bytes-byte 32) 5 8 nil))
-      (ckerr "convert-bits bad width" "bit width" (b32/bech32-convert-bits "a" 0 8 t)))))
+      (ckerr "convert-bits bad width" "bit width" (b32/bech32-convert-bits "a" 0 8 t))
+      ;; Error precedence on overlapping invalid inputs: total encoded length > 90 precedes empty/overlong HRP.
+      (ckerr "encode-bytes empty hrp + overlong payload precedence" "exceeds limit"
+        (b32/bech32-encode-bytes "" (rep-byte 0 60)))
+      (ckerr "encode-bytes 84-char hrp + empty payload precedence" "exceeds limit"
+        (b32/bech32-encode-bytes (rep-byte 97 84) ""))
+      (ckerr "encode-bytes empty hrp within length limit" "empty hrp"
+        (b32/bech32-encode-bytes "" "")))))
 
 ;; ---------------------------------------------------------------------------
 ;; 2. RFC 7693 BLAKE2b & RFC 9106 Argon2d / Argon2i / Argon2id + PHC

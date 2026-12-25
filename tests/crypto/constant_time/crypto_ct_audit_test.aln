@@ -1,0 +1,534 @@
+#!/usr/bin/env alien-run
+;;; tests/crypto/constant_time/crypto_ct_audit_test.aln -- Two-level CT-taint audit across HPKE/X-Wing, age/Bech32,
+;;; Argon2/BLAKE2b, Ed25519/SHA-512/ChaCha20-span, P-256, ML-KEM and ML-DSA (x86-64 + AArch64, -O1 + -O2, Level A + B).
+;;;
+;;; Run from the repository root: build/alien-run --lib-dir lib tests/crypto/constant_time/crypto_ct_audit_test.aln
+;;; Verifies every audited secret-handling production function (including regressions for real CT bugs fixed in
+;;; ed-expand-seed, acr_tls_crypto/ed-expand-secret, chacha20-poly1305-seal-span, crypto_hpke AES-128/256-GCM/GHASH,
+;;; and bech32 secret-key encoding) plus negative leak-detection controls (including Argon2d data-dependent addressing
+;;; vs Argon2i / Argon2id pass-0 data-independent steps) on both x86-64 and AArch64 at -O1 and -O2.
+
+(import sh :as sh)
+(import str :as s)
+
+;; Index of the last ')' at or before i in src (0 when absent).
+(def- last-close ((src str) (i i64)) -> i64
+  (cond ((fx< i 0) 0) ((fx= (at src i) 41) i) (t (last-close src (fx- i 1)))))
+
+;; Inject test-only exports and probe definitions inside a module form for private-kernel auditing.
+(def- inject ((src str) (exports str) (probes str)) -> str
+  (let* ((k (string-find src "(export " 0))
+         (s1 (if (fx< k 0) src (cat (sub src 0 (fx+ k 8)) exports " " (sub src (fx+ k 8) (len src)))))
+         (e (last-close s1 (fx- (len s1) 1))))
+    (cat (sub s1 0 e) "\n" probes "\n" (sub s1 e (len s1)))))
+
+;; Concatenate a list of repository-relative library files.
+(def- bundle ((paths (list str))) -> str (!fs-ro !try)
+  (if (null paths) "" (cat (sh/read-file-or (car paths) "") "\n" (bundle (cdr paths)))))
+
+;; Pure public-counter loop preventing -O2 if-conversion on negative branch-leak controls.
+(def- spin-src () -> str
+  "  (def- ct-spin ((n i64) (acc i64)) -> i64 (if (fx<= n 0) acc (ct-spin (fx- n 1) (fxxor (fx+ acc n) 7))))\n")
+
+;; Test-only probes injected into lib/crypto_hpke.aln (HPKE key schedule, nonce, AEAD, GHASH, X-Wing combiner + negatives).
+(def- hpke-probes () -> str
+  (cat (spin-src)
+       "  (def ct-hpke-extract ((salt str) (ikm str)) -> str (hpke-labeled-extract \"HPKE012345\" salt \"secret\" ikm))\n"
+       "  (def ct-hpke-expand ((prk str) (info str)) -> (res/Result str str) (hpke-labeled-expand \"HPKE012345\" prk \"key\" info 32))\n"
+       "  (def ct-compute-nonce ((bn str) (seq i64)) -> str (compute-nonce bn seq))\n"
+       "  (def ct-xwing-combine ((sm str) (sx str) (pe str) (pr str)) -> str (xwing-combine sm sx pe pr))\n"
+       "  (def ct-dhkem-eae ((dh str) (ctx str)) -> (res/Result str str) (dhkem-extract-and-expand dh ctx))\n"
+       "  (def ct-ghash ((h str) (ad str) (ct str)) -> str (ghash h ad ct (len ct)))\n"
+       "  (def ct-tag16 ((ct str) (exp str)) -> bool (ct-tag16-eq ct 0 exp))\n"
+       "  (def ct-tag16-off ((ct str) (off i64) (exp str)) -> bool (ct-tag16-eq ct off exp))\n"
+       "  (def ct-aes128-gcm-open-verify ((key str) (nonce str) (aad str) (ct-tag str)) -> bool\n"
+       "    (aes-gcm-verify-tag (aesct/aes-ct-key-schedule key) nonce aad ct-tag (fx- (len ct-tag) 16)))\n"
+       "  (def ct-aes256-gcm-open-verify ((key str) (nonce str) (aad str) (ct-tag str)) -> bool\n"
+       "    (aes-gcm-verify-tag (aesct/aes-ct-key-schedule key) nonce aad ct-tag (fx- (len ct-tag) 16)))\n"
+       "  (def ct-aes-gcm-open-ctr ((key str) (nonce str) (ct-tag str)) -> str\n"
+       "    (aes-gcm-open-ctr (aesct/aes-ct-key-schedule key) nonce ct-tag (fx- (len ct-tag) 16)))\n"
+       "  (def ct-hpke-ctx-export ((ctx HpkeContext) (ec str)) -> (res/Result str str) (hpke-ctx-export ctx ec 32))\n"
+       "  (def neg-hpke-nonce-br ((bn str) (seq i64)) -> i64\n"
+       "    (let ((x (byte (compute-nonce bn seq) 0))) (if (fx= x 0) 1 (ct-spin 64 x))))\n"
+       "  (def neg-xwing-combine-br ((sm str) (sx str) (pe str) (pr str)) -> i64\n"
+       "    (let ((x (byte (xwing-combine sm sx pe pr) 0))) (if (fx= x 0) 1 (ct-spin 64 x))))\n"
+       "  (def neg-ghash-sub1 ((s str)) -> str (cat (sub s 0 1) (zero-bytes 15)))\n"
+       "  (def neg-aes128-vlist ((k str)) -> i64 (at (i64-vec-from-list (list (bytes-u32-at k 0) 1 2 3)) 0))\n"))
+
+;; Test-only probes injected into lib/bech32.aln (branch-free 8->5 conversion and 5-bit encoding + negative control).
+(def- bech32-probes () -> str
+  (cat (spin-src)
+       "  (def ct-b32-bytes8-to-5 ((sk str)) -> str\n"
+       "    (bytes8-to-5-loop sk 0 (len sk) 0 0 (strbuf-new (fx/ (fx+ (fx* (len sk) 8) 4) 5))))\n"
+       "  (def ct-b32-enc-data5 ((d5 str)) -> str\n"
+       "    (encode-data5-ct-loop d5 0 (len d5) 1 t (polymod-hrp \"age-secret-key-\") (strbuf-new (fx+ (len d5) 6))))\n"
+       "  (def neg-b32-range-br ((sk str)) -> i64\n"
+       "    (let ((v (byte sk 0))) (if (fx>= v 128) (ct-spin 64 v) 0)))\n"))
+
+;; Test-only probes injected into lib/argon2.aln (H', H_0, h0-seed, real Argon2i step vs Argon2d negative + negatives).
+(def- argon2-probes () -> str
+  (cat (spin-src)
+       "  (def ct-a2-b2b-keyed ((k str) (m str)) -> (res/Result str str) (blake2b-keyed k m 32))\n"
+       "  (def ct-a2-hprime-32 ((msg str)) -> str (h-prime 32 msg))\n"
+       "  (def ct-a2-hprime-1024 ((msg str)) -> str (h-prime 1024 msg))\n"
+       "  (def ct-a2-h0 ((pwd str) (salt str) (sec str) (ad str)) -> str\n"
+       "    (compute-h0 (make-argon2params 'argon2id 32 1 1 32) 2 pwd salt sec ad))\n"
+       "  (def ct-a2-h0-seed ((h0 str)) -> str (h0-seed h0 0 0))\n"
+       "  (def ct-a2-argon2i-step ((mem !i32-vec) (addr i32-vec)) -> i32-vec\n"
+       "    (fill-single-step mem 0 1 2 8 32 (u32 (at addr 4))))\n"
+       "  (def neg-a2-argon2d-step ((mem !i32-vec)) -> i32-vec\n"
+       "    (let ((j1 (u32 (at mem 2304)))) (fill-single-step mem 0 1 2 8 32 j1)))\n"
+       "  (def neg-a2-h0-br ((pwd str) (salt str)) -> i64\n"
+       "    (let ((x (byte (compute-h0 (make-argon2params 'argon2id 32 1 1 32) 2 pwd salt \"\" \"\") 0)))\n"
+       "      (if (fx= x 0) 1 (ct-spin 64 x))))\n"
+       "  (def neg-a2-b2b-hmac-br ((k str) (m str)) -> i64\n"
+       "    (let ((x (byte (blake2b-hmac k m) 0))) (if (fx= x 0) 1 (ct-spin 64 x))))\n"))
+
+;; Test-only probes injected into lib/age.aln (header MAC, STREAM nonce/encrypt/decrypt, real X25519 wrap/unwrap + negatives).
+(def- age-probes () -> str
+  (cat (spin-src)
+       "  (def ct-age-hdr-mac ((fk str) (hnm str)) -> (res/Result str str) (compute-header-mac fk hnm))\n"
+       "  (def ct-age-stream-nonce ((ctr i64) (fin bool)) -> str (stream-nonce ctr fin))\n"
+       "  (def ct-age-stream-enc ((k str) (pt str)) -> (res/Result str str)\n"
+       "    (stream-encrypt-loop k pt 0 (len pt) 0 (strbuf-new (fx+ (len pt) 32))))\n"
+       "  (def ct-age-stream-dec ((k str) (ct str)) -> (res/Result str str)\n"
+       "    (stream-decrypt-loop k ct 0 (len ct) 0 (strbuf-new (len ct))))\n"
+       "  (def ct-age-wrap-core ((ep str) (rpub str) (sh str) (fk str)) -> str\n"
+       "    (wrap-x25519-core ep rpub sh fk))\n"
+       "  (def ct-age-unwrap-core ((ep str) (rpub str) (sh str) (body str)) -> (? str)\n"
+       "    (unwrap-x25519-core ep rpub sh body))\n"
+       "  (def neg-age-mac-br ((fk str) (hnm str)) -> i64\n"
+       "    (let* ((prk (c/hkdf-extract \"\" fk)) (mk (bytes-hkdf-sha256-expand prk \"header\" 32))\n"
+       "           (x (byte (c/hmac-sha256 mk hnm) 0)))\n"
+       "      (if (fx= x 0) 1 (ct-spin 64 x))))\n"
+       "  (def neg-age-nonce-br ((ctr i64)) -> i64\n"
+       "    (let ((x (byte (stream-nonce ctr nil) 10))) (if (fx= x 0) 1 (ct-spin 64 x))))\n"))
+
+;; Bundled fixture 1: HPKE + X-Wing + Bech32 + Argon2 + age.
+(def- fixture-1 () -> str (!fs-ro !try)
+  (cat (bundle (list "lib/result.aln" "lib/crypto_hash.aln" "lib/crypto_ecc_vm.aln"
+                     "lib/crypto_field25519.aln" "lib/crypto_scalar25519.aln" "lib/crypto.aln"
+                     "lib/crypto_sha3.aln" "lib/crypto_mlkem_ntt.aln" "lib/crypto_mlkem.aln"
+                     "lib/crypto_aes_ct.aln"))
+       (inject (sh/read-file-or "lib/crypto_hpke.aln" "")
+               (cat "aes-gcm-verify-tag aes-gcm-open-ctr ct-hpke-extract ct-hpke-expand ct-compute-nonce "
+                    "ct-xwing-combine ct-dhkem-eae ct-ghash ct-tag16 ct-tag16-off ct-aes128-gcm-open-verify "
+                    "ct-aes256-gcm-open-verify ct-aes-gcm-open-ctr ct-hpke-ctx-export neg-hpke-nonce-br "
+                    "neg-xwing-combine-br neg-ghash-sub1 neg-aes128-vlist")
+               (hpke-probes))
+       "\n"
+       (inject (sh/read-file-or "lib/bech32.aln" "")
+               "encode-bytes-emit ct-b32-bytes8-to-5 ct-b32-enc-data5 neg-b32-range-br"
+               (bech32-probes))
+       "\n"
+       (inject (sh/read-file-or "lib/argon2.aln" "")
+               (cat "ct-a2-b2b-keyed ct-a2-hprime-32 ct-a2-hprime-1024 ct-a2-h0 ct-a2-h0-seed ct-a2-argon2i-step "
+                    "neg-a2-argon2d-step neg-a2-h0-br neg-a2-b2b-hmac-br")
+               (argon2-probes))
+       "\n"
+       (inject (sh/read-file-or "lib/age.aln" "")
+               (cat "ct-age-hdr-mac ct-age-stream-nonce ct-age-stream-enc ct-age-stream-dec ct-age-wrap-core "
+                    "ct-age-unwrap-core neg-age-mac-br neg-age-nonce-br")
+               (age-probes))
+       "\n(import result :as res)\n(import crypto_aes_ct :as aesct)\n(import crypto_hpke :as hp)\n(import bech32 :as b32)\n"
+       "(import argon2 :as a2)\n(import age :as age)\n"
+       "(def xa-cli-main () -> i64 !io\n"
+       "  (let* ((k16 \"0123456789abcdef\") (k32 \"0123456789abcdef0123456789abcdef\")\n"
+       "         (n12 \"0123456789ab\") (ks16 (aesct/aes-ct-key-schedule k16)) (av (i32-vec-make 256 0)))\n"
+       "    (progn (print (len (hp/ct-hpke-extract k32 k32))) (print (hp/ct-hpke-expand k32 \"i\"))\n"
+       "           (print (len (hp/ct-compute-nonce n12 7))) (print (len (hp/ct-xwing-combine k32 k32 k32 k32)))\n"
+       "           (print (hp/ct-dhkem-eae k32 k32)) (print (hp/aes128-gcm-seal k16 n12 \"ad\" k16))\n"
+       "           (print (hp/aes256-gcm-seal k32 n12 \"ad\" k16))\n"
+       "           (print (hp/aes-gcm-verify-tag ks16 n12 \"ad\" k32 16))\n"
+       "           (print (len (hp/aes-gcm-open-ctr ks16 n12 k32 16)))\n"
+       "           (print (hp/ct-aes128-gcm-open-verify k16 n12 \"ad\" k32))\n"
+       "           (print (hp/ct-aes256-gcm-open-verify k32 n12 \"ad\" k32))\n"
+       "           (print (len (hp/ct-aes-gcm-open-ctr k16 n12 k32)))\n"
+       "           (print (len (hp/ct-ghash k16 k16 k16))) (print (len (hp/ghash-blocks3 k16 k16 k16 k16)))\n"
+       "           (print (hp/ct-tag16 k16 k16)) (print (hp/ct-tag16-off k32 16 k16))\n"
+       "           (match (hp/hpke-setup-base-s (hp/hpke-suite 32 1 3) k32 \"i\" k32)\n"
+       "             ((res/Ok su) (print (hp/ct-hpke-ctx-export (hp/hpkesetup-ctx su) \"ec\")))\n"
+       "             ((res/Err _) (print 0)))\n"
+       "           (print (hp/neg-hpke-nonce-br n12 7)) (print (hp/neg-xwing-combine-br k32 k32 k32 k32))\n"
+       "           (print (len (hp/neg-ghash-sub1 k16))) (print (hp/neg-aes128-vlist k16))\n"
+       "           (print (age/ct-age-hdr-mac k16 \"hdr\")) (print (len (age/ct-age-stream-nonce 5 nil)))\n"
+       "           (print (age/ct-age-stream-enc k32 k16)) (print (age/ct-age-stream-dec k32 k32))\n"
+       "           (print (len (age/ct-age-wrap-core k32 k32 k32 k16))) (print (age/ct-age-unwrap-core k32 k32 k32 k32))\n"
+       "           (print (age/neg-age-mac-br k16 \"hdr\")) (print (age/neg-age-nonce-br 5))\n"
+       "           (print (len (b32/ct-b32-bytes8-to-5 k32))) (print (len (b32/ct-b32-enc-data5 (b32/ct-b32-bytes8-to-5 k32))))\n"
+       "           (print (len (b32/encode-bytes-emit \"age-secret-key-\" k32 1 t 52 74)))\n"
+       "           (print (b32/neg-b32-range-br k32))\n"
+       "           (print (a2/ct-a2-b2b-keyed k32 \"m\")) (print (len (a2/blake2b-hmac k32 \"m\")))\n"
+       "           (print (len (a2/ct-a2-hprime-32 k32))) (print (len (a2/ct-a2-hprime-1024 k32)))\n"
+       "           (print (len (a2/ct-a2-h0 k16 k16 k16 \"ad\"))) (print (len (a2/ct-a2-h0-seed (cat k32 k32))))\n"
+       "           (print (len (a2/ct-a2-argon2i-step (i32-vec-make 8192 0) av)))\n"
+       "           (print (len (a2/neg-a2-argon2d-step (i32-vec-make 8192 0))))\n"
+       "           (print (a2/neg-a2-h0-br k16 k16)) (print (a2/neg-a2-b2b-hmac-br k32 \"m\")) 0)))\n"))
+
+;; Positive CT-clean specs for fixture 1 (35 specs across HPKE, X-Wing, age, Bech32, Argon2).
+(def- f1-pass-specs () -> (list str)
+  (list "crypto_hpke/ct-hpke-extract:0s,1s"
+        "crypto_hpke/ct-hpke-expand:0s"
+        "crypto_hpke/ct-compute-nonce:0s"
+        "crypto_hpke/ct-xwing-combine:0s,1s"
+        "crypto_hpke/ct-dhkem-eae:0s"
+        "crypto_hpke/aes128-gcm-seal:0s"
+        "crypto_hpke/aes128-gcm-seal:0s,2s,3s"
+        "crypto_hpke/aes256-gcm-seal:0s"
+        "crypto_hpke/aes256-gcm-seal:0s,2s,3s"
+        "crypto_hpke/aes-gcm-verify-tag:0n,2s"
+        "crypto_hpke/aes-gcm-open-ctr:0n"
+        "crypto_hpke/ct-aes128-gcm-open-verify:0s,2s"
+        "crypto_hpke/ct-aes256-gcm-open-verify:0s,2s"
+        "crypto_hpke/ct-aes-gcm-open-ctr:0s"
+        "crypto_hpke/ct-ghash:0s,1s,2s"
+        "crypto_hpke/ghash-blocks3:0s,1s,2s,3s"
+        "crypto_hpke/ct-tag16:0s,1s"
+        "crypto_hpke/ct-tag16-off:0s,2s"
+        "crypto_hpke/ct-hpke-ctx-export:0[0.r[32.1.3]ss0.1000.s]"
+        "age/ct-age-hdr-mac:0s"
+        "age/ct-age-stream-nonce:0x"
+        "age/ct-age-stream-enc:0s,1s"
+        "age/ct-age-stream-dec:0s"
+        "age/ct-age-wrap-core:2s,3s"
+        "age/ct-age-unwrap-core:2s"
+        "bech32/ct-b32-bytes8-to-5:0s"
+        "bech32/ct-b32-enc-data5:0s"
+        "bech32/encode-bytes-emit:1s"
+        "argon2/ct-a2-b2b-keyed:0s,1s"
+        "argon2/blake2b-hmac:0s,1s"
+        "argon2/ct-a2-hprime-32:0s"
+        "argon2/ct-a2-hprime-1024:0s"
+        "argon2/ct-a2-h0:0s,2s"
+        "argon2/ct-a2-h0-seed:0s"
+        "argon2/ct-a2-argon2i-step:0v"))
+
+;; Negative leak-detection controls for fixture 1 (10 controls: spec + required diagnostic needle).
+(def- f1-findings () -> (list (list str))
+  (list (list "crypto_hpke/neg-hpke-nonce-br:0s" "secret branch")
+        (list "crypto_hpke/neg-xwing-combine-br:0s,1s" "secret branch")
+        (list "crypto_hpke/neg-ghash-sub1:0s" "possible 1-byte result")
+        (list "crypto_hpke/neg-aes128-vlist:0s" "secret list content passed to rt_b_i64_vec_from_list")
+        (list "age/neg-age-mac-br:0s" "secret branch")
+        (list "age/neg-age-nonce-br:0x" "secret branch")
+        (list "bech32/neg-b32-range-br:0s" "secret branch")
+        (list "argon2/neg-a2-argon2d-step:0v" "secret ref offset passed to rt_fbip_i32_vec_argon2_fill_block")
+        (list "argon2/neg-a2-h0-br:0s" "secret branch")
+        (list "argon2/neg-a2-b2b-hmac-br:0s,1s" "secret branch")))
+
+;; Test-only probes injected into lib/crypto.aln (Ed25519, ChaCha20 span, SHA-512 + regression negative controls).
+(def- crypto-probes () -> str
+  (cat (spin-src)
+       "  (def ct-cc-seal-span1 ((k str) (n str) (ad str) (pt str)) -> (res/Result str str)\n"
+       "    (chacha20-poly1305-seal-span k n ad pt 1 2))\n"
+       "  (def ct-cc-open-span ((k str) (n str) (ad str) (ct str)) -> (res/Result str str)\n"
+       "    (chacha20-poly1305-open-span k n ad ct 0 32))\n"
+       "  (def neg-ed-expand-bytes-byte ((seed str)) -> str\n"
+       "    (let* ((h (sha512 seed)) (b0 (fxand (byte h 0) 248)))\n"
+       "      (cat (bytes-byte b0) (sub h 1 32))))\n"
+       "  (def neg-cc-seal-span-sub1 ((k str) (n str) (ad str) (pt str)) -> str\n"
+       "    (bytes-chacha20-poly1305-seal k n ad (sub pt 1 2)))\n"))
+
+;; Test-only probes injected into lib/crypto_p256.aln (limbs-be32, fe-to-bytes, Montgomery/scalar helpers + negative).
+(def- p256-probes () -> str
+  (cat (spin-src)
+       "  (def ct-p256-limbs-be32 ((a0 i64) (a1 i64) (a2 i64) (a3 i64) (a4 i64)) -> str (limbs-be32 a0 a1 a2 a3 a4))\n"
+       "  (def ct-p256-fe-to-bytes ((a0 i64) (a1 i64) (a2 i64) (a3 i64) (a4 i64)) -> str (fe-to-bytes a0 a1 a2 a3 a4))\n"
+       "  (def ct-p256-fe-canon ((a0 i64) (a1 i64) (a2 i64) (a3 i64) (a4 i64)) -> (values i64 i64 i64 i64 i64) (fe-canon a0 a1 a2 a3 a4))\n"
+       "  (def ct-p256-fe-from-mont ((a0 i64) (a1 i64) (a2 i64) (a3 i64) (a4 i64)) -> (values i64 i64 i64 i64 i64) (fe-from-mont a0 a1 a2 a3 a4))\n"
+       "  (def ct-p256-fe-to-mont ((a0 i64) (a1 i64) (a2 i64) (a3 i64) (a4 i64)) -> (values i64 i64 i64 i64 i64) (fe-to-mont a0 a1 a2 a3 a4))\n"
+       "  (def ct-p256-fe-lt-p ((a0 i64) (a1 i64) (a2 i64) (a3 i64) (a4 i64)) -> i64 (fe-lt-p a0 a1 a2 a3 a4))\n"
+       "  (def ct-p256-fe-csel ((m i64) (a0 i64) (a1 i64) (a2 i64) (a3 i64) (a4 i64) (b0 i64) (b1 i64) (b2 i64) (b3 i64) (b4 i64)) -> (values i64 i64 i64 i64 i64)\n"
+       "    (fe-csel m a0 a1 a2 a3 a4 b0 b1 b2 b3 b4))\n"
+       "  (def ct-p256-fe-neg ((a0 i64) (a1 i64) (a2 i64) (a3 i64) (a4 i64)) -> (values i64 i64 i64 i64 i64) (fe-neg a0 a1 a2 a3 a4))\n"
+       "  (def ct-p256-fe-addl ((a0 i64) (a1 i64) (a2 i64) (a3 i64) (a4 i64) (b0 i64) (b1 i64) (b2 i64) (b3 i64) (b4 i64)) -> (values i64 i64 i64 i64 i64)\n"
+       "    (fe-addl a0 a1 a2 a3 a4 b0 b1 b2 b3 b4))\n"
+       "  (def ct-p256-fe-mulk ((a0 i64) (a1 i64) (a2 i64) (a3 i64) (a4 i64)) -> (values i64 i64 i64 i64 i64) (fe-mulk a0 a1 a2 a3 a4 3))\n"
+       "  (def ct-p256-sn-add ((a0 i64) (a1 i64) (a2 i64) (a3 i64) (a4 i64) (b0 i64) (b1 i64) (b2 i64) (b3 i64) (b4 i64)) -> (values i64 i64 i64 i64 i64)\n"
+       "    (sn-add a0 a1 a2 a3 a4 b0 b1 b2 b3 b4))\n"
+       "  (def ct-p256-sn-reduce ((a0 i64) (a1 i64) (a2 i64) (a3 i64) (a4 i64)) -> (values i64 i64 i64 i64 i64) (sn-reduce a0 a1 a2 a3 a4))\n"
+       "  (def neg-p256-be32-br ((a0 i64) (a1 i64) (a2 i64) (a3 i64) (a4 i64)) -> i64\n"
+       "    (let ((x (byte (limbs-be32 a0 a1 a2 a3 a4) 0))) (if (fx= x 0) 1 (ct-spin 64 x))))\n"))
+
+;; Test-only probes injected into lib/crypto_mldsa.aln (ML-DSA-44/87 SignState, ct-diff, times-challenge, round-t + negative).
+(def- mldsa-probes () -> str
+  (cat (spin-src)
+       "  (def ct-dsa-state-probe ((st SignState)) -> i64\n"
+       "    (let* ((p (signstate-p st)) (kn (fxshl (params-k p) 8)) (g (params-gamma2 p)) (b (params-beta p))\n"
+       "           ((hw i64-vec) (w-high (i64-vec-make (fx+ kn 1) 0) (signstate-s2 st) 0 kn g))\n"
+       "           ((hv i64-vec) (hints (i64-vec-make (fx+ kn 1) 0) (signstate-s2 st) (signstate-t0 st) 0 kn g (fx- g b)\n"
+       "                                (params-omega p) 0 0)))\n"
+       "      (fxxor (fxxor (at hv kn) (at hw 3))\n"
+       "             (n/reject-mask (signstate-s1 st) hw (signstate-t0 st) hv (params-gamma1 p) g b (params-omega p)))))\n"
+       "  (def ct-dsa-ct-diff ((a str) (b str)) -> i64 (ct-diff a b 0 32 0))\n"
+       "  (def ct-dsa-times-ch ((c i64-vec) (s i64-vec)) -> i64 (at (times-challenge (i64-vec-make 1024 0) c s 0 4) 7))\n"
+       "  (def ct-dsa-round-t ((tv i64-vec)) -> i64 (at (round-t (i64-vec-make 256 0) tv 0 256 nil) 5))\n"
+       "  (def neg-dsa-diff-early ((a str) (b str) (i i64)) -> i64\n"
+       "    (cond ((fx>= i 32) 0) ((not (fx= (byte a i) (byte b i))) (ct-spin 64 1)) (t (neg-dsa-diff-early a b (fx+ i 1)))))\n"))
+
+;; Bundled fixture 2: Ed25519 + acr_tls_crypto + ChaCha20-span + SHA-512 + P-256 + ML-KEM + ML-DSA.
+(def- fixture-2 () -> str (!fs-ro !try)
+  (cat (bundle (list "lib/result.aln" "lib/crypto_hash.aln" "lib/crypto_ecc_vm.aln"
+                     "lib/crypto_field25519.aln" "lib/crypto_scalar25519.aln"))
+       (inject (sh/read-file-or "lib/crypto.aln" "")
+               "ed-bound-commit ct-cc-seal-span1 ct-cc-open-span neg-ed-expand-bytes-byte neg-cc-seal-span-sub1"
+               (crypto-probes))
+       "\n"
+       (inject (sh/read-file-or "lib/crypto_p256.aln" "")
+               (cat "p256-public-key-core sign-rs-zero? sign-finish rfc6979-seed-buf rfc6979-v0-buf "
+                    "ct-p256-limbs-be32 ct-p256-fe-to-bytes ct-p256-fe-canon ct-p256-fe-from-mont ct-p256-fe-to-mont "
+                    "ct-p256-fe-lt-p ct-p256-fe-csel ct-p256-fe-neg ct-p256-fe-addl ct-p256-fe-mulk ct-p256-sn-add "
+                    "ct-p256-sn-reduce neg-p256-be32-br")
+               (p256-probes))
+       "\n"
+       (bundle (list "lib/x509_crypto.aln" "lib/acr_tls_crypto.aln"
+                     "lib/crypto_sha3.aln" "lib/crypto_mlkem_ntt.aln" "lib/crypto_mlkem.aln" "lib/crypto_mldsa_ntt.aln"))
+       (inject (sh/read-file-or "lib/crypto_mldsa.aln" "")
+               "ct-dsa-state-probe ct-dsa-ct-diff ct-dsa-times-ch ct-dsa-round-t neg-dsa-diff-early"
+               (mldsa-probes))
+       "\n(import result :as res)\n(import crypto :as c)\n(import acr_tls_crypto :as tc)\n"
+       "(import crypto_p256 :as p256)\n(import crypto_mlkem :as kem)\n(import crypto_mldsa :as dsa)\n"
+       "(def check-sign-finish-4 () -> str\n"
+       "  (if (and (null (p256/sign-finish 0 0 0 0 0 0 0 0 0 0))\n"
+       "           (null (p256/sign-finish 0 0 0 0 0 1 0 0 0 0))\n"
+       "           (null (p256/sign-finish 1 0 0 0 0 0 0 0 0 0))\n"
+       "           (not (null (p256/sign-finish 1 0 0 0 0 1 0 0 0 0))))\n"
+       "    \"SIGN_FINISH_4_OK\" \"SIGN_FINISH_4_FAIL\"))\n"
+       "(def xa-cli-main () -> i64 !io\n"
+       "  (let* ((k16 \"0123456789abcdef\") (k32 \"0123456789abcdef0123456789abcdef\") (n12 \"0123456789ab\")\n"
+       "         (v256 (i64-vec-make 256 1)) (v1024 (i64-vec-make 1024 1)))\n"
+       "    (progn (print (c/ed25519-public-key k32)) (print (c/ed25519-sign k32 \"msg\"))\n"
+       "           (match (c/ed25519-expand-key k32) ((res/Ok ek) (print (len (c/ed25519-sign-expanded ek \"msg\")))) ((res/Err _) (print 0)))\n"
+       "           (print (len (c/ed-bound-commit k32 k32 k32)))\n"
+       "           (match (c/ed25519-pub-bind k32 k32) ((res/Ok bp) (print (c/ed25519-pub-bind-ct-eq bp bp))) ((res/Err _) (print 0)))\n"
+       "           (print (len (car (tc/ed-expand-secret k32)))) (print (len (c/hmac-sha512 k32 \"m\")))\n"
+       "           (print (len (c/hkdf-sha512-extract k32 k32))) (print (c/hkdf-sha512-expand k32 \"i\" 1))\n"
+       "           (print (c/hkdf-sha512 k32 k32 \"i\" 1)) (print (c/ct-cc-seal-span1 k32 n12 \"ad\" k16))\n"
+       "           (print (c/ct-cc-open-span k32 n12 \"ad\" k32)) (print (len (c/neg-ed-expand-bytes-byte k32)))\n"
+       "           (print (len (c/neg-cc-seal-span-sub1 k32 n12 \"ad\" k16)))\n"
+       "           (print (len (p256/ct-p256-limbs-be32 1 2 3 4 5))) (print (len (p256/ct-p256-fe-to-bytes 1 2 3 4 5)))\n"
+       "           (print (bind ((a0 i64) (a1 i64) (a2 i64) (a3 i64) (a4 i64)) (p256/ct-p256-fe-canon 1 2 3 4 5) a0))\n"
+       "           (print (bind ((a0 i64) (a1 i64) (a2 i64) (a3 i64) (a4 i64)) (p256/ct-p256-fe-from-mont 1 2 3 4 5) a0))\n"
+       "           (print (bind ((a0 i64) (a1 i64) (a2 i64) (a3 i64) (a4 i64)) (p256/ct-p256-fe-to-mont 1 2 3 4 5) a0))\n"
+       "           (print (p256/ct-p256-fe-lt-p 1 2 3 4 5))\n"
+       "           (print (bind ((a0 i64) (a1 i64) (a2 i64) (a3 i64) (a4 i64)) (p256/ct-p256-fe-csel -1 1 2 3 4 5 6 7 8 9 10) a0))\n"
+       "           (print (bind ((a0 i64) (a1 i64) (a2 i64) (a3 i64) (a4 i64)) (p256/ct-p256-fe-neg 1 2 3 4 5) a0))\n"
+       "           (print (bind ((a0 i64) (a1 i64) (a2 i64) (a3 i64) (a4 i64)) (p256/ct-p256-fe-addl 1 2 3 4 5 6 7 8 9 10) a0))\n"
+       "           (print (bind ((a0 i64) (a1 i64) (a2 i64) (a3 i64) (a4 i64)) (p256/ct-p256-fe-mulk 1 2 3 4 5) a0))\n"
+       "           (print (bind ((a0 i64) (a1 i64) (a2 i64) (a3 i64) (a4 i64)) (p256/ct-p256-sn-add 1 2 3 4 5 6 7 8 9 10) a0))\n"
+       "           (print (bind ((a0 i64) (a1 i64) (a2 i64) (a3 i64) (a4 i64)) (p256/ct-p256-sn-reduce 1 2 3 4 5) a0))\n"
+       "           (print (p256/p256-scalar-ok? k32)) (print (len (p256/p256-public-key-core k32)))\n"
+       "           (print (p256/sign-rs-zero? 1 2 3 4 5 6 7 8 9 10)) (print (check-sign-finish-4))\n"
+       "           (print (len (p256/rfc6979-seed-buf k32 0 k32 k32))) (print (len (p256/rfc6979-v0-buf k32)))\n"
+       "           (print (p256/neg-p256-be32-br 1 2 3 4 5))\n"
+       "           (print (len (kem/ssh-mlkem768x25519-combine k32 k32)))\n"
+       "           (print (dsa/mldsa-sign 44 k32 k32 \"\" k32)) (print (dsa/ct-dsa-ct-diff k32 k32))\n"
+       "           (print (dsa/ct-dsa-times-ch v256 v1024)) (print (dsa/ct-dsa-round-t v256))\n"
+       "           (print (dsa/neg-dsa-diff-early k32 k32 0)) 0)))\n"))
+
+;; Positive CT-clean specs for fixture 2 (35 specs across Ed25519, TLS, ChaCha20, SHA-512, P-256, ML-KEM, ML-DSA).
+(def- f2-pass-specs () -> (list str)
+  (list "crypto/ed25519-public-key:0s"
+        "crypto/ed25519-sign:0s,1s"
+        "crypto/ed25519-sign-expanded:0[ssS],1s"
+        "crypto/ed-bound-commit:0s,1s,2s"
+        "crypto/ed25519-pub-bind-ct-eq:0[ss],1[ss]"
+        "acr_tls_crypto/ed-expand-secret:0s"
+        "crypto/hmac-sha512:0s,1s"
+        "crypto/hkdf-sha512-extract:0s,1s"
+        "crypto/hkdf-sha512-expand:0s"
+        "crypto/hkdf-sha512:0s,1s"
+        "crypto/ct-cc-seal-span1:0s,3s"
+        "crypto/ct-cc-open-span:0s"
+        "crypto_p256/ct-p256-limbs-be32:0x,1x,2x,3x,4x"
+        "crypto_p256/ct-p256-fe-to-bytes:0x,1x,2x,3x,4x"
+        "crypto_p256/ct-p256-fe-canon:0x,1x,2x,3x,4x"
+        "crypto_p256/ct-p256-fe-from-mont:0x,1x,2x,3x,4x"
+        "crypto_p256/ct-p256-fe-to-mont:0x,1x,2x,3x,4x"
+        "crypto_p256/ct-p256-fe-lt-p:0x,1x,2x,3x,4x"
+        "crypto_p256/ct-p256-fe-csel:0x,1x,2x,3x,4x,5x,6x,7x,8x,9x,10x"
+        "crypto_p256/ct-p256-fe-neg:0x,1x,2x,3x,4x"
+        "crypto_p256/ct-p256-fe-addl:0x,1x,2x,3x,4x,5x,6x,7x,8x,9x"
+        "crypto_p256/ct-p256-fe-mulk:0x,1x,2x,3x,4x"
+        "crypto_p256/ct-p256-sn-add:0x,1x,2x,3x,4x,5x,6x,7x,8x,9x"
+        "crypto_p256/ct-p256-sn-reduce:0x,1x,2x,3x,4x"
+        "crypto_p256/p256-scalar-ok?:0s"
+        "crypto_p256/p256-public-key-core:0s"
+        "crypto_p256/sign-rs-zero?:0x,1x,2x,3x,4x,5x,6x,7x,8x,9x"
+        "crypto_p256/rfc6979-seed-buf:0s,2s"
+        "crypto_p256/rfc6979-v0-buf:0s"
+        "crypto_mlkem/ssh-mlkem768x25519-combine:0s,1s"
+        "crypto_mldsa/ct-dsa-state-probe:0[[4.4.2.39.78.131072.95232.80.32.3.18.6]Vnnnss]"
+        "crypto_mldsa/ct-dsa-state-probe:0[[8.7.2.60.120.524288.261888.75.64.3.20.4]Vnnnss]"
+        "crypto_mldsa/ct-dsa-ct-diff:0s,1s"
+        "crypto_mldsa/ct-dsa-times-ch:0n,1n"
+        "crypto_mldsa/ct-dsa-round-t:0n"))
+
+;; Negative leak-detection controls for fixture 2 (4 controls: spec + required diagnostic needle).
+(def- f2-findings () -> (list (list str))
+  (list (list "crypto/neg-ed-expand-bytes-byte:0s" "rt_b_bytes_byte")
+        (list "crypto/neg-cc-seal-span-sub1:0s,3s" "possible 1-byte result")
+        (list "crypto_p256/neg-p256-be32-br:0x,1x,2x,3x,4x" "secret branch")
+        (list "crypto_mldsa/neg-dsa-diff-early:0s,1s" "secret branch")))
+
+;; Append "--ct-check spec" pairs to base argv.
+(def- ct-args ((specs (list str)) (base (list str))) -> (list str)
+  (if (null specs) base (ct-args (cdr specs) (append base (list "--ct-check" (car specs))))))
+
+;; Extract first elements of a list of (spec needle) pairs.
+(def- firsts ((xs (list (list str)))) -> (list str)
+  (if (null xs) nil (cons (nth 0 (car xs)) (firsts (cdr xs)))))
+
+;; Start index of the line containing i in s.
+(def- line-start ((s str) (i i64)) -> i64
+  (cond ((fx<= i 0) 0) ((fx= (at s (fx- i 1)) 10) i) (t (line-start s (fx- i 1)))))
+
+;; Report block for spec at tag ("O1", "O2", "a64-O1", "a64-O2") in verifier output.
+(def- report-of ((out str) (tag str) (spec str)) -> str
+  (let ((p (string-find out (cat "[" tag "] " spec " ") 0)))
+    (if (fx< p 0)
+      ""
+      (let* ((st (line-start out p))
+             (en (string-find out "\nCT-CHECK " (fx+ st 1))))
+        (sub out st (if (fx< en 0) (len out) (fx+ en 1)))))))
+
+;; Verify every spec in pass got CT-CHECK PASS at tag.
+(def- check-pass-list ((out str) (tag str) (pass (list str)) (fails (list str))) -> (list str)
+  (if (null pass)
+    fails
+    (let* ((sp (car pass))
+           (rep (report-of out tag sp))
+           (f2 (if (s/starts-with rep "CT-CHECK PASS") fails (cons (cat "[" tag "] " sp " expected PASS") fails))))
+      (check-pass-list out tag (cdr pass) f2))))
+
+;; Verify every (spec needle) in finds got CT-CHECK FAIL with needle at tag.
+(def- check-fail-list ((out str) (tag str) (finds (list (list str))) (fails (list str))) -> (list str)
+  (if (null finds)
+    fails
+    (let* ((c (car finds))
+           (sp (nth 0 c))
+           (nd (nth 1 c))
+           (rep (report-of out tag sp))
+           (ok (and (s/starts-with rep "CT-CHECK FAIL") (s/contains rep nd)))
+           (f2 (if ok fails (cons (cat "[" tag "] " sp " expected FAIL with '" nd "'") fails))))
+      (check-fail-list out tag (cdr finds) f2))))
+
+;; Run one bundled fixture on one target (x86-64 or AArch64) at -O1 and -O2; returns (fails . checks).
+(def- run-fixture ((ivf str) (comp str) (path str) (label str) (pass (list str)) (finds (list (list str)))
+                   (extra (list str)) (a64-p bool)) -> (pair (list str) i64) (!io !exec)
+  (let* ((t1 (if a64-p "a64-O1" "O1"))
+         (t2 (if a64-p "a64-O2" "O2"))
+         (arch (if a64-p (list "--arch" "aarch64") nil))
+         (base (append arch (append (list "--compiler" comp "--file" path) extra)))
+         (argv (cons ivf (ct-args (append pass (firsts finds)) base)))
+         (r (sh/exec-cmd argv nil))
+         (rc (at r 0))
+         (out (cat (at r 1) (at r 2)))
+         (want-rc (if (null finds) 0 1))
+         (f0 (if (fx= rc want-rc) nil (list (cat label " (" t1 "): exit " (str rc) " != " (str want-rc)))))
+         (f1 (check-pass-list out t2 pass (check-pass-list out t1 pass f0)))
+         (f2 (check-fail-list out t2 finds (check-fail-list out t1 finds f1)))
+         (n (fx* 2 (fx+ (len pass) (len finds)))))
+    (progn
+      (if (null f2)
+        (print (cat "[PASS] " label " (" t1 "/" t2 "): " (str n) " checks (" (str (len pass)) " pos + " (str (len finds)) " neg x 2 opt)"))
+        (print (cat "[FAIL] " label " (" t1 "/" t2 "): " (string-join (reverse f2) "; ") "\n" out)))
+      (cons f2 n))))
+
+;; Expected AST for aes{128,256}-gcm-open: only public length checks before (if (not (aes-gcm-verify-tag ...)) Err (Ok (aes-gcm-open-ctr ...))).
+(def- expected-gcm-open-form ((fn-sym sym) (klen i64) (pfx str)) -> any
+  (list 'def fn-sym '((key str) (nonce str) (aad str) (ct-tag str)) '-> '(res/Result str str)
+        (list 'let '((total (len ct-tag)))
+              (list 'cond
+                    (list (list 'not (list 'and (list 'fx= '(len key) klen) '(fx= (len nonce) 12)))
+                          (list 'res/Err (cat pfx ": requires " (str klen) "-byte key and 12-byte nonce")))
+                    (list '(fx< total 16) (list 'res/Err (cat pfx ": ciphertext too short")))
+                    (list '(fx> (fx- total 16) (aes-gcm-max-pt-len))
+                          (list 'res/Err (cat pfx ": ciphertext exceeds SP 800-38D limit")))
+                    (list 't
+                          (list 'let* '((ct-len (fx- total 16)) (ks (aesct/aes-ct-key-schedule key)))
+                                (list 'if '(not (aes-gcm-verify-tag ks nonce aad ct-tag ct-len))
+                                      (list 'res/Err (cat pfx ": authentication failed"))
+                                      '(res/Ok (aes-gcm-open-ctr ks nonce ct-tag ct-len)))))))))
+
+;; Collect top-level definitions named fn-sym inside a list of module body forms.
+(def- find-module-defs ((forms any) (fn-sym sym) (acc (list any))) -> (list any)
+  (if (not (pairp forms))
+    acc
+    (let ((f (car forms)))
+      (find-module-defs (cdr forms) fn-sym
+                        (if (and (pairp f) (eq (car f) 'def) (pairp (cdr f)) (eq (car (cdr f)) fn-sym))
+                          (cons f acc)
+                          acc)))))
+
+;; Locate body forms of (module mod-sym ...) in top-level parsed forms.
+(def- find-module-body ((forms any) (mod-sym sym)) -> any
+  (if (not (pairp forms))
+    nil
+    (let ((f (car forms)))
+      (if (and (pairp f) (eq (car f) 'module) (pairp (cdr f)) (eq (car (cdr f)) mod-sym))
+        (cdr (cdr f))
+        (find-module-body (cdr forms) mod-sym)))))
+
+;; Structurally verify aes128-gcm-open and aes256-gcm-open in lib/crypto_hpke.aln enforce verify-before-decrypt.
+(def- check-aes-gcm-open-structure () -> (list str) (!io !fs-ro !try)
+  (let* ((src (sh/read-file-or "lib/crypto_hpke.aln" ""))
+         (parsed (try-parse-lisp src)))
+    (if (not (eq (at parsed 0) 'ok))
+      (let ((msg "aes-gcm-open structural check failed: could not parse lib/crypto_hpke.aln"))
+        (progn (print (cat "[FAIL] " msg)) (list msg)))
+      (let* ((body (find-module-body (at parsed 1) 'crypto_hpke))
+             (d128 (find-module-defs body 'aes128-gcm-open nil))
+             (d256 (find-module-defs body 'aes256-gcm-open nil))
+             (ok128 (and (fx= (len d128) 1) (equal (car d128) (expected-gcm-open-form 'aes128-gcm-open 16 "aes128-gcm"))))
+             (ok256 (and (fx= (len d256) 1) (equal (car d256) (expected-gcm-open-form 'aes256-gcm-open 32 "aes256-gcm"))))
+             (f1 (if ok128 nil (list "aes128-gcm-open failed verify-before-decrypt structural check")))
+             (f2 (if ok256 f1 (cons "aes256-gcm-open failed verify-before-decrypt structural check" f1))))
+        (progn
+          (if (null f2)
+            (print "[PASS] crypto_hpke/aes{128,256}-gcm-open structural verify-before-decrypt check")
+            (print (cat "[FAIL] " (string-join (reverse f2) "; "))))
+          f2)))))
+
+;; Run both fixtures on both x86-64 and AArch64 in an isolated temp directory.
+(def xa-cli-main () -> i64 (!io !exec !fs !fs-ro !try)
+  (let ((ivf (sh/realpath-existing "build/alien-ir-verify"))
+        (comp (sh/realpath-existing "build/alien-compiler")))
+    (cond
+      ((or (null ivf) (not (sh/safe-exe-p ivf)))
+       (progn (print "[SKIP] crypto_ct_audit_test: build/alien-ir-verify not found") 0))
+      ((or (null comp) (not (sh/safe-exe-p comp)))
+       (progn (print "[SKIP] crypto_ct_audit_test: build/alien-compiler not found") 0))
+      (t
+       (sh/with-temp-dir "crypto-ct-audit"
+         (lambda ((dir str)) -> i64
+           (let* ((p1 (cat dir "/audit_f1.aln"))
+                  (p2 (cat dir "/audit_f2.aln"))
+                  (_w1 (write-file p1 (fixture-1)))
+                  (_w2 (write-file p2 (fixture-2)))
+                  (ex1 (list "--ct-declassify" "crypto_hpke/ct-tag16-eq"
+                             "--ct-declassify" "crypto_hpke/aes-gcm-verify-tag"))
+                  (ex2 (list "--ct-declassify" "crypto/ed25519-pub-bind-ct-eq"
+                             "--ct-declassify" "crypto_p256/sn-in-range"
+                             "--ct-declassify" "crypto_p256/p256-scalar-ok?"
+                             "--ct-declassify" "crypto_p256/sign-rs-zero?"))
+                  (r1x (run-fixture ivf comp p1 "HPKE/X-Wing/age/Bech32/Argon2" (f1-pass-specs) (f1-findings) ex1 nil))
+                  (r1a (run-fixture ivf comp p1 "HPKE/X-Wing/age/Bech32/Argon2" (f1-pass-specs) (f1-findings) ex1 t))
+                  (r2x (run-fixture ivf comp p2 "Ed25519/TLS/ChaCha20/P-256/ML-KEM/ML-DSA" (f2-pass-specs) (f2-findings) ex2 nil))
+                  (r2a (run-fixture ivf comp p2 "Ed25519/TLS/ChaCha20/P-256/ML-KEM/ML-DSA" (f2-pass-specs) (f2-findings) ex2 t))
+                  (gcm-res (check-aes-gcm-open-structure))
+                  (alien (sh/realpath-existing "build/alien"))
+                  (sf-res (if (or (null alien) (not (sh/safe-exe-p alien)))
+                            (let ((msg "sign-finish 4-way zero-mask check failed: build/alien not found"))
+                              (progn (print (cat "[FAIL] " msg)) (list msg)))
+                            (let ((r (sh/exec-cmd (list alien "-O2" "--file" p2 "--run" "xa-cli-main") nil)))
+                              (if (and (fx= (at r 0) 0) (s/contains (at r 1) "SIGN_FINISH_4_OK"))
+                                (progn (print "[PASS] crypto_p256/sign-finish 4-way (r_zero, s_zero) check") nil)
+                                (let ((msg (cat "sign-finish 4-way zero-mask check failed: rc=" (str (at r 0))
+                                                " out=" (at r 1) " err=" (at r 2))))
+                                  (progn (print (cat "[FAIL] " msg)) (list msg)))))))
+                  (fails (append gcm-res (append sf-res (append (car r1x) (append (car r1a) (append (car r2x) (car r2a)))))))
+                  (tot (fx+ (cdr r1x) (fx+ (cdr r1a) (fx+ (cdr r2x) (cdr r2a))))))
+             (if (null fails)
+               (progn (print (cat "CRYPTO_CT_AUDIT_PASSED " (str tot) " checks")) 0)
+               1))))))))

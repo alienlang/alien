@@ -119,13 +119,17 @@
       (xor-const-loop s mask (fx+ i 1) n (strbuf-push-byte! sb (fxxor (byte s i) mask)))))
 
   ;; Accumulate bytewise differences across a and b without short-circuiting on mismatch.
-  (def- ct-eq-loop ((a str) (b str) (i i64) (n i64) (diff i64)) -> bool
+  (def- ct-diff-loop ((a str) (b str) (i i64) (n i64) (diff i64)) -> i64
     (cond
-      ((fx>= i n) (fx= diff 0))
+      ((fx>= i n) diff)
       ((fx<= (fx+ i 4) n)
-       (ct-eq-loop a b (fx+ i 4) n (fxor diff (fxxor (bytes-u32-at a i) (bytes-u32-at b i)))))
+       (ct-diff-loop a b (fx+ i 4) n (fxor diff (fxxor (bytes-u32-at a i) (bytes-u32-at b i)))))
       (t
-       (ct-eq-loop a b (fx+ i 1) n (fxor diff (fxxor (byte a i) (byte b i)))))))
+       (ct-diff-loop a b (fx+ i 1) n (fxor diff (fxxor (byte a i) (byte b i)))))))
+
+  ;; Return true iff a[i..n) and b[i..n) have zero accumulated bytewise difference from initial diff.
+  (def- ct-eq-loop ((a str) (b str) (i i64) (n i64) (diff i64)) -> bool
+    (fx= (ct-diff-loop a b i n diff) 0))
 
   ;; Compare two byte strings for equality in constant time over equal lengths without early exit.
   (def ct-eq ((a str) (b str)) -> bool
@@ -783,12 +787,18 @@
   (def hkdf-sha512-extract ((salt str) (ikm str)) -> str
     (hmac-sha512 (if (fx= (len salt) 0) (zero-bytes 64) salt) ikm))
 
-  ;; Generate HKDF-Expand SHA-512 blocks T(i)..T(n), each HMAC-SHA512(prk, T(i-1) || info || i).
-  (def- hkdf-sha512-loop ((prk str) (info str) (n i64) (i i64) (prev str) (acc (list str))) -> str
+  ;; Generate HKDF-Expand SHA-512 blocks T(i)..T(n) directly into out (slicing the tail block without 1-byte sub).
+  (def- hkdf-sha512-loop ((prk str) (info str) (n i64) (i i64) (prev str) (rem i64) (out !strbuf)) -> str
     (if (fx> i n)
-      (bytes-concat (reverse acc))
-      (let ((blk (hmac-sha512 prk (cat prev info (bytes-byte i)))))
-        (hkdf-sha512-loop prk info n (fx+ i 1) blk (cons blk acc)))))
+      (strbuf-to-str out)
+      (let* (((sb !strbuf) (strbuf-new (fx+ (fx+ (if (fx= i 1) 0 64) (len info)) 1)))
+             ((sb !strbuf) (strbuf-push-str! sb prev))
+             ((sb !strbuf) (strbuf-push-str! sb info))
+             ((sb !strbuf) (strbuf-push-byte! sb i))
+             (blk (hmac-sha512 prk (strbuf-to-str sb)))
+             (take (if (fx< rem 64) rem 64))
+             ((out1 !strbuf) (if (fx= take 64) (strbuf-push-str! out blk) (strbuf-push-slice! out blk 0 take))))
+        (hkdf-sha512-loop prk info n (fx+ i 1) blk (fx- rem take) out1))))
 
   ;; Perform RFC 5869 HKDF-Expand with SHA-512, rejecting negative lengths or L > 255 * 64.
   (def hkdf-sha512-expand ((prk str) (info str) (length i64)) -> (res/Result str str)
@@ -796,7 +806,7 @@
       ((fx< length 0) (res/Err "crypto: hkdf length must be non-negative"))
       ((fx> length 16320) (res/Err "crypto: hkdf length exceeds 255 * 64"))
       ((fx= length 0) (res/Ok ""))
-      (t (res/Ok (sub (hkdf-sha512-loop prk info (fx/ (fx+ length 63) 64) 1 "" nil) 0 length)))))
+      (t (res/Ok (hkdf-sha512-loop prk info (fx/ (fx+ length 63) 64) 1 "" length (strbuf-new length))))))
 
   ;; Perform combined RFC 5869 HKDF-Extract and HKDF-Expand with SHA-512.
   (def hkdf-sha512 ((salt str) (ikm str) (info str) (length i64)) -> (res/Result str str)
@@ -1179,7 +1189,10 @@
       ((not (fx= (len key) 32)) (res/Err "crypto: chacha20 key must be 32 bytes"))
       ((not (fx= (len nonce) 12)) (res/Err "crypto: chacha20 nonce must be 12 bytes"))
       (t
-       (let ((chunk (if (and (fx= start 0) (fx= end (len plaintext))) plaintext (sub plaintext start end))))
+       (let* ((span-len (fx- end start))
+              (chunk (if (and (fx= start 0) (fx= end (len plaintext)))
+                       plaintext
+                       (strbuf-to-str (strbuf-push-slice! (strbuf-new span-len) plaintext start end)))))
          (res/Ok (bytes-chacha20-poly1305-seal key nonce aad chunk))))))
 
   ;; Encrypt and authenticate plaintext with RFC 8439 ChaCha20-Poly1305 (`bytes-chacha20-poly1305-seal` runtime
@@ -1222,7 +1235,10 @@
       ((not (fx= (len nonce) 12)) (res/Err "crypto: chacha20 nonce must be 12 bytes"))
       ((fx< (fx- end start) 16) (res/Err "crypto: aead ciphertext shorter than 16-byte tag"))
       (t
-       (let* ((chunk (if (and (fx= start 0) (fx= end (len ciphertext-tag))) ciphertext-tag (sub ciphertext-tag start end)))
+       (let* ((span-len (fx- end start))
+              (chunk (if (and (fx= start 0) (fx= end (len ciphertext-tag)))
+                       ciphertext-tag
+                       (strbuf-to-str (strbuf-push-slice! (strbuf-new span-len) ciphertext-tag start end))))
               (pt (bytes-chacha20-poly1305-open key nonce aad chunk)))
          (if (null pt)
            (res/Err "crypto: aead authentication failed")
@@ -1281,13 +1297,16 @@
   (def- ed-scalar-lt-l ((s str)) -> bool
     (ed-scalar-lt-l-ct s))
 
-  ;; Expand a 32-byte Ed25519 private seed into clamped scalar a and nonce prefix via SHA-512.
+  ;; Expand a 32-byte Ed25519 private seed into clamped scalar a and nonce prefix via SHA-512 (no secret bytes-byte).
   (def- ed-expand-seed ((seed str)) -> (pair str str)
     (let* ((h (sha512 seed))
            (b0 (fxand (byte h 0) 248))
            (b31 (fxor (fxand (byte h 31) 63) 64))
-           (a (cat (bytes-byte b0) (sub h 1 31) (bytes-byte b31))))
-      (cons a (sub h 32 64))))
+           ((sb !strbuf) (strbuf-new 32))
+           ((sb !strbuf) (strbuf-push-byte! sb b0))
+           ((sb !strbuf) (strbuf-push-slice! sb h 1 31))
+           ((sb !strbuf) (strbuf-push-byte! sb b31)))
+      (cons (strbuf-to-str sb) (sub h 32 64))))
 
   ;; Classify a public RFC 8032 point encoding; valid excludes pure torsion, not mixed-order points.
   (def ed25519-point-status ((wire str)) -> sym
@@ -1305,7 +1324,7 @@
   (def- ed-sign-core ((a str) (prefix str) (pub str) (msg str)) -> str
     (let* ((r-sc (ed-reduce64 (sha512 (cat prefix msg))))
            (r-enc (ed-base-encode5 r-sc))
-           (k-sc (ed-reduce64 (sha512 (cat r-enc pub msg)))))
+           (k-sc (ed-reduce64 (sha512 (cat (cat r-enc pub) msg)))))
       (cat r-enc (ed-scalar-muladd r-sc k-sc a))))
 
   ;; Produce a deterministic 64-byte RFC 8032 Ed25519 signature over msg using a 32-byte seed.
@@ -1340,7 +1359,13 @@
 
   ;; Fixed-length domain-separated SHA-256 commitment binding (salt32, seed32, pub32): 117 B (2 SHA-256 blocks).
   (def- ed-bound-commit ((salt str) (seed str) (pub str)) -> str
-    (sha256 (cat "alien.ed25519.pub.v1" (bytes-byte 0) salt seed pub)))
+    (let* (((sb !strbuf) (strbuf-new (fx+ 21 (fx+ (len salt) (fx+ (len seed) (len pub))))))
+           ((sb !strbuf) (strbuf-push-str! sb "alien.ed25519.pub.v1"))
+           ((sb !strbuf) (strbuf-push-byte! sb 0))
+           ((sb !strbuf) (strbuf-push-str! sb salt))
+           ((sb !strbuf) (strbuf-push-str! sb seed))
+           ((sb !strbuf) (strbuf-push-str! sb pub)))
+      (sha256 (strbuf-to-str sb))))
 
   ;; Derive an Ed25519 public key from a 32-byte seed and bind it cryptographically to (salt32, seed32, pub32).
   (def ed25519-pub-bind ((salt str) (seed str)) -> (res/Result Ed25519PubBind str)
@@ -1361,9 +1386,7 @@
     (let ((ca (ed25519pubbind-seed-commit a)) (cb (ed25519pubbind-seed-commit b))
           (pa (ed25519pubbind-pub a)) (pb (ed25519pubbind-pub b)))
       (if (and (fx= (len ca) 32) (fx= (len cb) 32) (fx= (len pa) 32) (fx= (len pb) 32))
-        (let ((eq-c (if (ct-eq ca cb) 1 0))
-              (eq-p (if (ct-eq pa pb) 1 0)))
-          (fx= (fxand eq-c eq-p) 1))
+        (fx= (fxor (ct-diff-loop ca cb 0 32 0) (ct-diff-loop pa pb 0 32 0)) 0)
         nil)))
 
   ;; Sign msg with a 32-byte seed reusing its cryptographically bound public key bp (one base-point mul, not two).

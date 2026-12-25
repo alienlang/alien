@@ -4804,9 +4804,9 @@
     ;; Runs zero-caps strict compiles of {bech32,argon2,noise,age}, standards vectors with SHA-256 parity across all modes + AArch64, and hostile bombs + mutation fuzzing.
     (sec "cryptoproto" '((rat run-pdf-compiles ("bech32" "argon2" "noise" "age"))
       (ra run-modes "crypto_proto --strict-types --caps none" "tests/stdlib/net/crypto_proto_test.aln" strict
-        "ALL_TESTS_PASSED 326 checks DIGEST=dadc1f2c12b1b8b52d2027b909fe289777bec12edf4dd1f3b69ec38a56bf7a05" all)
+        "ALL_TESTS_PASSED 329 checks DIGEST=dadc1f2c12b1b8b52d2027b909fe289777bec12edf4dd1f3b69ec38a56bf7a05" all)
       (rat run-a64-cases "crypto_proto" "tests/stdlib/net/crypto_proto_test.aln" ("main")
-        "ALL_TESTS_PASSED 326 checks DIGEST=dadc1f2c12b1b8b52d2027b909fe289777bec12edf4dd1f3b69ec38a56bf7a05")
+        "ALL_TESTS_PASSED 329 checks DIGEST=dadc1f2c12b1b8b52d2027b909fe289777bec12edf4dd1f3b69ec38a56bf7a05")
       (ra run-modes "crypto_proto_hostile --strict-types --caps io,try" "tests/stdlib/net/crypto_proto_hostile_test.aln"
         ("--strict-types" "--caps" "io,try") "CRYPTO_PROTO_HOSTILE_OK" all)
       (rat run-caps-a64 "crypto_proto_hostile" "tests/stdlib/net/crypto_proto_hostile_test.aln" "io,try")))

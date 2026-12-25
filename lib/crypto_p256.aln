@@ -290,18 +290,28 @@
               (fxand (fxor (fxshr w3 28) (fxor (fxshl w2 4) (fxshl (fxand w1 65535) 36))) m)
               (fxand (fxor (fxshr w1 16) (fxshl w0 16)) m))))
 
-  ;; Encode an unsigned 32-bit integer as 4 big-endian bytes.
-  (def- u32-be ((v i64)) -> str
-    (bytes-u32 (fxor (fxand (fxshr v 24) 255)
-                 (fxor (fxshl (fxand (fxshr v 16) 255) 8)
-                   (fxor (fxshl (fxand (fxshr v 8) 255) 16) (fxshl (fxand v 255) 24))))))
+  ;; Byte-swap an unsigned 32-bit integer for big-endian strbuf emission.
+  (def- bswap32 ((v i64)) -> i64
+    (fxor (fxand (fxshr v 24) 255)
+      (fxor (fxshl (fxand (fxshr v 16) 255) 8)
+        (fxor (fxshl (fxand (fxshr v 8) 255) 16) (fxshl (fxand v 255) 24)))))
 
-  ;; Store five canonical radix-2^52 limbs (value < 2^256) as 32 big-endian bytes.
+  ;; Encode an unsigned 32-bit integer as 4 big-endian bytes via CT-summarized strbuf.
+  (def- u32-be ((v i64)) -> str
+    (strbuf-to-str (strbuf-push-u32! (strbuf-new 4) (bswap32 v))))
+
+  ;; Store five canonical radix-2^52 limbs (value < 2^256) as 32 big-endian bytes in one strbuf.
   (def- limbs-be32 ((v0 i64) (v1 i64) (v2 i64) (v3 i64) (v4 i64)) -> str
-    (cat (u32-be (fxshr v4 16)) (u32-be (fxor (fxshr v3 36) (fxshl (fxand v4 65535) 16)))
-         (u32-be (fxshr v3 4)) (u32-be (fxor (fxshr v2 24) (fxshl (fxand v3 15) 28)))
-         (u32-be (fxor (fxshr v1 44) (fxshl (fxand v2 16777215) 8))) (u32-be (fxshr v1 12))
-         (u32-be (fxor (fxshr v0 32) (fxshl (fxand v1 4095) 20))) (u32-be v0)))
+    (let* (((sb !strbuf) (strbuf-new 32))
+           ((sb !strbuf) (strbuf-push-u32! sb (bswap32 (fxshr v4 16))))
+           ((sb !strbuf) (strbuf-push-u32! sb (bswap32 (fxor (fxshr v3 36) (fxshl (fxand v4 65535) 16)))))
+           ((sb !strbuf) (strbuf-push-u32! sb (bswap32 (fxshr v3 4))))
+           ((sb !strbuf) (strbuf-push-u32! sb (bswap32 (fxor (fxshr v2 24) (fxshl (fxand v3 15) 28)))))
+           ((sb !strbuf) (strbuf-push-u32! sb (bswap32 (fxor (fxshr v1 44) (fxshl (fxand v2 16777215) 8)))))
+           ((sb !strbuf) (strbuf-push-u32! sb (bswap32 (fxshr v1 12))))
+           ((sb !strbuf) (strbuf-push-u32! sb (bswap32 (fxor (fxshr v0 32) (fxshl (fxand v1 4095) 20)))))
+           ((sb !strbuf) (strbuf-push-u32! sb (bswap32 v0))))
+      (strbuf-to-str sb)))
 
   ;; Canonical [0, P) representative of a loose field element.
   (def- fe-canon ((a0 i64) (a1 i64) (a2 i64) (a3 i64) (a4 i64)) -> (values i64 i64 i64 i64 i64)
@@ -951,10 +961,15 @@
   ;; 6. RFC 6979 deterministic ECDSA signing and public-key derivation
   ;; ---------------------------------------------------------------------------
 
-  ;; Package (r32 . s32) unless r or s is zero (released accept bit only).
+  ;; Return true iff either r or s is zero (single combined accept bit, no short-circuit between r and s).
+  (def- sign-rs-zero? ((r0 i64) (r1 i64) (r2 i64) (r3 i64) (r4 i64)
+                       (s0 i64) (s1 i64) (s2 i64) (s3 i64) (s4 i64)) -> bool
+    (fx= (fxor (ct-zero-mask r0 r1 r2 r3 r4) (ct-zero-mask s0 s1 s2 s3 s4)) -1))
+
+  ;; Package (r32 . s32) unless r or s is zero (single combined accept bit, no short-circuit between r and s).
   (def- sign-finish ((r0 i64) (r1 i64) (r2 i64) (r3 i64) (r4 i64)
                      (s0 i64) (s1 i64) (s2 i64) (s3 i64) (s4 i64)) -> (? (pair str str))
-    (if (or (fx= (ct-zero-mask r0 r1 r2 r3 r4) -1) (fx= (ct-zero-mask s0 s1 s2 s3 s4) -1))
+    (if (sign-rs-zero? r0 r1 r2 r3 r4 s0 s1 s2 s3 s4)
       nil
       (cons (limbs-be32 r0 r1 r2 r3 r4) (limbs-be32 s0 s1 s2 s3 s4))))
 
@@ -994,15 +1009,21 @@
   (def p256-scalar-ok? ((priv32 str)) -> bool
     (and (fx= (len priv32) 32) (sn-in-range priv32)))
 
+  ;; Compute the 65-byte uncompressed SEC1 public key d*G for a validated scalar priv32 (constant-time comb).
+  (def- p256-public-key-core ((priv32 str)) -> str
+    (let* ((st (comb-mul-vm priv32))
+           ((sb !strbuf) (strbuf-new 65))
+           ((sb !strbuf) (strbuf-push-byte! sb 4))
+           ((sb !strbuf) (strbuf-push-str! sb (limbs-be32 (at st 209) (at st 210) (at st 211) (at st 212) (at st 213))))
+           ((sb !strbuf) (strbuf-push-str! sb (limbs-be32 (at st 214) (at st 215) (at st 216) (at st 217) (at st 218)))))
+      (strbuf-to-str sb)))
+
   ;; Derive the 65-byte uncompressed SEC1 public key d*G from a 32-byte private scalar (constant-time comb).
   (def p256-public-key ((priv32 str)) -> (r/Result str str)
     (cond
       ((not (fx= (len priv32) 32)) (r/Err "x509_crypto: P-256 private key must be 32 bytes"))
       ((not (sn-in-range priv32)) (r/Err "x509_crypto: P-256 private scalar out of range"))
-      (t (let ((st (comb-mul-vm priv32)))
-           (r/Ok (cat (bytes-byte 4)
-                      (limbs-be32 (at st 209) (at st 210) (at st 211) (at st 212) (at st 213))
-                      (limbs-be32 (at st 214) (at st 215) (at st 216) (at st 217) (at st 218))))))))
+      (t (r/Ok (p256-public-key-core priv32)))))
 
   ;; Compile-time RFC 6979 initial V0 (32 x 0x01) and pre-hashed HMAC-SHA256 midstate for K0 (32 x 0x00).
   (defmacro rfc6979-v0-lit ()
@@ -1012,9 +1033,25 @@
     (let ((go (lambda (self n acc) (if (= n 0) (bytes-hmac-sha256-init (bytes-concat acc)) (self self (- n 1) (cons (bytes-byte 0) acc))))))
       (go go 32 nil)))
 
+  ;; Build 33-byte v || byte(0) in one CT-summarized strbuf for RFC 6979 HMAC-DRBG state update.
+  (def- rfc6979-v0-buf ((v str)) -> str
+    (let* (((sb !strbuf) (strbuf-new (fx+ (len v) 1)))
+           ((sb !strbuf) (strbuf-push-str! sb v))
+           ((sb !strbuf) (strbuf-push-byte! sb 0)))
+      (strbuf-to-str sb)))
+
+  ;; Build 97-byte v || tag || priv32 || h1 in one CT-summarized strbuf for RFC 6979 HMAC-DRBG seeding.
+  (def- rfc6979-seed-buf ((v str) (tag i64) (priv32 str) (h1 str)) -> str
+    (let* (((sb !strbuf) (strbuf-new (fx+ 1 (fx+ (len v) (fx+ (len priv32) (len h1))))))
+           ((sb !strbuf) (strbuf-push-str! sb v))
+           ((sb !strbuf) (strbuf-push-byte! sb tag))
+           ((sb !strbuf) (strbuf-push-str! sb priv32))
+           ((sb !strbuf) (strbuf-push-str! sb h1)))
+      (strbuf-to-str sb)))
+
   ;; Advance the RFC 6979 HMAC-DRBG state after a rejected candidate v1 and retry with one fewer attempt.
   (def- rfc6979-next ((ks str) (v1 str) (priv32 str) (h32 str) (tries i64)) -> (r/Result (pair str str) str)
-    (let* ((k2-st (bytes-hmac-sha256-init (bytes-hmac-sha256-mac ks (cat v1 (bytes-byte 0)))))
+    (let* ((k2-st (bytes-hmac-sha256-init (bytes-hmac-sha256-mac ks (rfc6979-v0-buf v1))))
            (v2 (bytes-hmac-sha256-mac k2-st v1)))
       (rfc6979-try k2-st v2 priv32 h32 (fx- tries 1))))
 
@@ -1039,9 +1076,9 @@
                       (bind ((c0 i64) (c1 i64) (c2 i64) (c3 i64) (c4 i64)) (sn-reduce h0 h1 h2 h3 h4)
                         (limbs-be32 c0 c1 c2 c3 c4))))
               (v0 (rfc6979-v0-lit))
-              (k1-st (bytes-hmac-sha256-init (bytes-hmac-sha256-mac (rfc6979-k0-lit) (cat v0 (bytes-byte 0) priv32 h1-b))))
+              (k1-st (bytes-hmac-sha256-init (bytes-hmac-sha256-mac (rfc6979-k0-lit) (rfc6979-seed-buf v0 0 priv32 h1-b))))
               (v1 (bytes-hmac-sha256-mac k1-st v0))
-              (k2-st (bytes-hmac-sha256-init (bytes-hmac-sha256-mac k1-st (cat v1 (bytes-byte 1) priv32 h1-b))))
+              (k2-st (bytes-hmac-sha256-init (bytes-hmac-sha256-mac k1-st (rfc6979-seed-buf v1 1 priv32 h1-b))))
               (v2 (bytes-hmac-sha256-mac k2-st v1)))
          (rfc6979-try k2-st v2 priv32 h1-b 64)))))
 

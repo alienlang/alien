@@ -298,6 +298,32 @@
     acc
     (join-fails (cdr xs) (if (fx= (len acc) 0) (car xs) (cat acc "; " (car xs))))))
 
+;; Flip the same bit in two or more 32-bit tag words to guard against XOR-cancellation in ct-tag16-eq.
+(def- t-aes-gcm-multiword-tag-forgery ((tl Tally)) -> Tally
+  (let* ((k128 (pat 16 11))
+         (k256 (pat 32 23))
+         (iv (pat 12 37))
+         (aad "multiword-tag-aad")
+         (pt "multiword-tag-plaintext-0123456789")
+         (ct128 (ok-str "gcm128 seal" (hpke/aes128-gcm-seal k128 iv aad pt)))
+         (ct256 (ok-str "gcm256 seal" (hpke/aes256-gcm-seal k256 iv aad pt)))
+         (off (len pt))
+         (f128-01 (flip (flip ct128 off 0) (fx+ off 4) 0))
+         (f128-23 (flip (flip ct128 (fx+ off 8) 3) (fx+ off 12) 3))
+         (f128-all (flip (flip (flip (flip ct128 (fx+ off 1) 5) (fx+ off 5) 5) (fx+ off 9) 5) (fx+ off 13) 5))
+         (f256-01 (flip (flip ct256 off 0) (fx+ off 4) 0))
+         (f256-23 (flip (flip ct256 (fx+ off 8) 3) (fx+ off 12) 3))
+         (f256-all (flip (flip (flip (flip ct256 (fx+ off 1) 5) (fx+ off 5) 5) (fx+ off 9) 5) (fx+ off 13) 5)))
+    (->> tl
+      (ck "gcm128 valid open" pt (ok-str "gcm128 open" (hpke/aes128-gcm-open k128 iv aad ct128)))
+      (ck "gcm256 valid open" pt (ok-str "gcm256 open" (hpke/aes256-gcm-open k256 iv aad ct256)))
+      (ckb "gcm128 reject equal-diff words 0+1" (str-err? (hpke/aes128-gcm-open k128 iv aad f128-01)))
+      (ckb "gcm128 reject equal-diff words 2+3" (str-err? (hpke/aes128-gcm-open k128 iv aad f128-23)))
+      (ckb "gcm128 reject equal-diff all 4 words" (str-err? (hpke/aes128-gcm-open k128 iv aad f128-all)))
+      (ckb "gcm256 reject equal-diff words 0+1" (str-err? (hpke/aes256-gcm-open k256 iv aad f256-01)))
+      (ckb "gcm256 reject equal-diff words 2+3" (str-err? (hpke/aes256-gcm-open k256 iv aad f256-23)))
+      (ckb "gcm256 reject equal-diff all 4 words" (str-err? (hpke/aes256-gcm-open k256 iv aad f256-all))))))
+
 ;; Run the full RFC 9180 HPKE + PQC hybrid test suite, returning ALL_TESTS_PASSED or FAIL.
 (def main () -> str
   (let ((tl (->> (make-tally 0 nil)
@@ -305,7 +331,8 @@
               (t-hpke-rfc-a2-base)
               (t-hpke-psk-auth)
               (t-hpke-seq-and-roles)
-              (t-hpke-pqc-hybrid))))
+              (t-hpke-pqc-hybrid)
+              (t-aes-gcm-multiword-tag-forgery))))
     (if (null (tally-fails tl))
       (cat "ALL_TESTS_PASSED " (str (tally-n tl)) " checks")
       (cat "FAIL: " (join-fails (reverse (tally-fails tl)) "")))))
