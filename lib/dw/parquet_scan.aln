@@ -229,16 +229,25 @@
             ((res/Err e) (res/Err e))
             ((res/Ok u) (pread-seq-lp fd (cdr lens) (cdr offs) (cons u acc))))))))
 
+  ;; File offset of the (rg, ci) chunk; 0 when the footer has no such chunk.
+  (def- required-chunk-off ((pf pq/File) (rg i64) (ci i64)) -> i64
+    (let ((ch (pq/chunk-of pf rg ci))) (if (null ch) 0 (pqm/chunk-start ch))))
+
+  ;; Bytes to read for a required (rg, ci) chunk. -1 marks an empty or missing extent in a row group with rows, so
+  ;; it can never be mistaken for an elided filter column.
+  (def- required-chunk-len ((pf pq/File) (rg i64) (ci i64)) -> i64
+    (let* ((ch (pq/chunk-of pf rg ci))
+           (n (if (null ch) 0 (fx- (pqm/chunk-end ch) (pqm/chunk-start ch)))))
+      (cond ((fx> n 0) n) ((fx> (pq/group-rows pf rg) 0) -1) (t 0))))
+
   ;; Collect byte-range reads for one row group's projected columns as a self-tail leaf.
   (def- collect-one-rg-into ((pf pq/File) (rg i64) (cs (list i64))
                              (lens (list i64)) (offs (list i64)) (tot i64))
                             -> (tuple (list i64) (list i64) i64)
     (if (null cs) (vec lens offs tot)
-      (let* ((ch (pq/chunk-of pf rg (car cs)))
-             (cs0 (if (null ch) 0 (pqm/chunk-start ch)))
-             (ce0 (if (null ch) 0 (pqm/chunk-end ch)))
-             (clen (if (fx> ce0 cs0) (fx- ce0 cs0) 0)))
-        (collect-one-rg-into pf rg (cdr cs) (cons clen lens) (cons cs0 offs) (fx+ tot clen)))))
+      (let ((clen (required-chunk-len pf rg (car cs))))
+        (collect-one-rg-into pf rg (cdr cs) (cons clen lens) (cons (required-chunk-off pf rg (car cs)) offs)
+                             (fx+ tot clen)))))
 
   ;; Collect ALL (surviving RGs x projected cols) byte-range reads into flat lists for ONE batched io_uring call!
   (def- collect-all-rg-ranges ((pf pq/File) (rgs (list i64)) (cols (list i64))
@@ -251,8 +260,17 @@
   (def- take-n-i64 ((xs (list i64)) (n i64) (acc (list i64))) -> (pair (list i64) (list i64))
     (if (or (null xs) (fx<= n 0)) (cons (reverse acc) xs) (take-n-i64 (cdr xs) (fx- n 1) (cons (car xs) acc))))
 
-  (def- append-u8-vec-list ((v (vec u8-vec)) (i i64) (n i64) (acc (list u8-vec))) -> (list u8-vec)
-    (if (fx>= i n) acc (append-u8-vec-list v (fx+ i 1) n (cons (at v i) acc))))
+  ;; Check every completion while gathering a nonempty batch. A short read must never look like an elided filter.
+  (def- append-u8-vec-list ((v (vec u8-vec)) (i i64) (lens (list i64)) (acc (list u8-vec))) -> (list u8-vec)
+    (cond
+      ((null lens) (if (fx= i (len v)) acc nil))
+      ((fx>= i (len v)) nil)
+      (t (let ((u (at v i)))
+           (if (fx= (u8-vec-len u) (car lens)) (append-u8-vec-list v (fx+ i 1) (cdr lens) (cons u acc)) nil)))))
+
+  ;; True iff any range in one batch is flagged -1 by required-chunk-len.
+  (def- neg-len-p ((lens (list i64))) -> bool
+    (and (not (null lens)) (or (fx< (car lens) 0) (neg-len-p (cdr lens)))))
 
   ;; Read byte-range slices in batches of up to 128 SQEs per io_uring submission.
   (def- read-batched-uring-lp ((rh i64) (fd i64) (lens (list i64)) (offs (list i64)) (acc (list u8-vec)))
@@ -260,11 +278,13 @@
     (if (null lens) (res/Ok (apply vec (reverse acc)))
       (let* ((pl (take-n-i64 lens 128 nil))
              (po (take-n-i64 offs 128 nil)))
-        (match (read-rg-bufs-io rh fd (car pl) (car po))
-          ((res/Err e) (res/Err e))
-          ((res/Ok chunk-bufs)
-           (read-batched-uring-lp rh fd (cdr pl) (cdr po)
-                                  (append-u8-vec-list chunk-bufs 0 (len chunk-bufs) acc)))))))
+        (if (neg-len-p (car pl)) (res/Err (s/DwErrCorrupt "empty required parquet column chunk"))
+          (match (read-rg-bufs-io rh fd (car pl) (car po))
+            ((res/Err e) (res/Err e))
+            ((res/Ok chunk-bufs)
+             (let ((next (append-u8-vec-list chunk-bufs 0 (car pl) acc)))
+               (if (null next) (res/Err (s/DwErrCorrupt "short pread on parquet file"))
+                 (read-batched-uring-lp rh fd (cdr pl) (cdr po) next)))))))))
 
   (def- read-all-slices-on-fd ((fd i64) (pf pq/File) (rgs (list i64)) (cols (list i64)))
                                -> (res/Result (pair (vec u8-vec) i64) s/DwErr) (!fs !fs-ro !try)
@@ -573,8 +593,7 @@
                         (acc (pvec (pvec c/DwZoneMap)))) -> (pvec (pvec c/DwZoneMap))
     (if (fx>= i n) acc (collect-wk-zms sc pf rgs (fx+ i 1) n (pvec-push acc (cpq/dw-parquet-rg-zones sc pf (pvec-ref rgs i))))))
 
-  ;; Build 1-RG tasks: DirectQ1Plan executes them in bounded w-RG waves (resetting each worker's 16 MiB nursery per RG),
-  ;; while DirectGlobPlan groups them (or half-RG Q6 page tasks) into <= w contiguous worker batches in RG order.
+  ;; Keep a task per RG so Q1 preserves reduction order and Q6 can partition on page boundaries.
   (def- make-rg-1tasks ((sc s/DwSchema) (pf pq/File) (rv (pvec i64)) (cv (pvec i64)) (n-cols i64) (bufs (vec u8-vec))
                         (ri i64) (n-surv i64) (acc (list WkTask))) -> (list WkTask)
     (if (fx>= ri n-surv) (reverse acc)
@@ -640,13 +659,11 @@
              (elide (and all-m (not (null nf-mask)) (fx= (u8-vec-ref nf-mask ci) 0))))
         (if elide
           (collect-cols-elide pf rg (cdr cols) nf-mask all-m lens offs (cons 1 skips) tot)
-          (let* ((ch (pq/chunk-of pf rg ci))
-                 (cs (if (null ch) 0 (pqm/chunk-start ch)))
-                 (ce (if (null ch) 0 (pqm/chunk-end ch)))
-                 (clen (if (fx> ce cs) (fx- ce cs) 0)))
-            (collect-cols-elide pf rg (cdr cols) nf-mask all-m
-                                (cons clen lens) (cons cs offs) (cons 0 skips) (fx+ tot clen)))))))
+          (let ((clen (required-chunk-len pf rg ci)))
+            (collect-cols-elide pf rg (cdr cols) nf-mask all-m (cons clen lens)
+                                (cons (required-chunk-off pf rg ci) offs) (cons 0 skips) (fx+ tot clen)))))))
 
+  ;; Avoid ring setup for small projections that fit in one short positional-read batch.
   (def- read-all-slices-elided-fd ((fd i64) (sc s/DwSchema) (pf pq/File) (rgs (list i64)) (cols (list i64))
                                    (pred (? p/DwPred)) (nf-mask (? u8-vec)))
                                   -> (res/Result (pair (vec u8-vec) i64) s/DwErr) (!fs !fs-ro !try)
@@ -654,8 +671,9 @@
            (lens (vec-ref r4 0)) (offs (vec-ref r4 1)) (skips (vec-ref r4 2)) (tot (vec-ref r4 3)))
       (if (null lens)
         (res/Ok (cons (expand-elided-bufs skips (vec) 0 nil) 0))
-        (let* ((rh0 (try-open-uring 128))
-               (rh (if (fx> rh0 0) rh0 (try-open-uring 64)))
+        (let* ((small (and (fx<= tot 65536) (fx<= (length lens) 32)))
+               (rh0 (if small -1 (try-open-uring 128)))
+               (rh (if (or small (fx> rh0 0)) rh0 (try-open-uring 64)))
                (r0 (read-batched-uring-lp rh fd lens offs nil))
                (_cu (safe-close-uring rh)))
           (match r0
@@ -1159,16 +1177,12 @@
                                                (if (null pf) nil (car pf)) (if (null pf) nil (cdr pf)))))
           (if (null sr) nil (make-directq1acc (car sr) (cdr sr)))))))
 
-  ;; Worker loop for DirectQ1Plan folding each RG into one running DirectQ1Acc (O(1) RAM <= 384 KiB/worker!).
+  ;; Keep independent partials in RG order. In-worker reduction would reassociate floating-point sums.
   (def- wk-direct-q1-lp ((sc s/DwSchema) (dq DirectQ1Plan) (pos-map i64-vec) (n-cols i64)
-                         (wt WkTask) (ri i64) (nr i64) (acc (? DirectQ1Acc))) -> (? DirectQ1Acc)
-    (let ((sp (fx* (directq1plan-span0 dq) (directq1plan-span1 dq))))
-      (if (fx>= ri nr)
-        (if (null acc) (make-directq1acc (i64-vec-make (fxshl sp 1) 0) (f64-vec-make (fxshl sp 2) 0.0)) acc)
-        (let ((a1 (dq1-one-rg sc dq pos-map n-cols wt ri)))
-          (if (null a1) nil
-            (let ((next-acc (if (null acc) a1 (dq1-merge-accs sp (list acc a1)))))
-              (wk-direct-q1-lp sc dq pos-map n-cols wt (fx+ ri 1) nr next-acc)))))))
+                         (wt WkTask) (ri i64) (nr i64) (acc (list DirectQ1Acc))) -> (list DirectQ1Acc)
+    (if (fx>= ri nr) (reverse acc)
+      (let ((a (with-arena (dq1-one-rg sc dq pos-map n-cols wt ri))))
+        (if (null a) nil (wk-direct-q1-lp sc dq pos-map n-cols wt (fx+ ri 1) nr (cons a acc))))))
 
   ;; Box aggregate values of one non-empty DirectQ1Acc slot sl.
   (def- dq1-box-aggs ((ks i64-vec) (i i64) (na i64) (sl i64) (c0 i64) (acc DirectQ1Acc) (row (pvec s/DwVal))) -> (pvec s/DwVal)
@@ -1196,33 +1210,29 @@
                  (r0 (pvec-push (pvec-push (pvec-empty) (s/DwValI32 v0)) (s/DwValI32 v1))))
             (dq1-finalize dq acc (fx+ sl 1) sp (cons (dq1-box-aggs ks 0 (i64-vec-len ks) sl c0 acc r0) rows)))))))
 
-  ;; Collect worker DirectQ1Acc results, returning nil if any worker declined.
-  (def- collect-dq1-accs ((rs (list (? DirectQ1Acc))) (acc (list DirectQ1Acc))) -> (? (list DirectQ1Acc))
-    (if (null rs) (reverse acc)
-      (let ((a (car rs)))
-        (if (null a) nil (collect-dq1-accs (cdr rs) (cons a acc))))))
+  ;; Prepend batches in reverse worker order, rejecting any batch the decoder declined.
+  (def- collect-dq1-accs ((rs (list (list DirectQ1Acc))) (acc (list DirectQ1Acc))) -> (list DirectQ1Acc)
+    (cond ((null rs) acc) ((null (car rs)) nil) (t (collect-dq1-accs (cdr rs) (append (car rs) acc)))))
 
-  ;; Fold DirectQ1Plan 1-RG tasks in bounded waves of at most `w` pmap tasks (respects caller `w` cap + resets worker nursery per RG!).
+  ;; Use the same contiguous tasks as the fallback for bounded domains, otherwise keep one RG per worker.
   (def- fold-dq1-waves ((w i64) (sp i64) (sc s/DwSchema) (dq DirectQ1Plan) (pos-map i64-vec) (n-cols i64)
                         (tasks (list WkTask)) (acc (? DirectQ1Acc))) -> (? DirectQ1Acc) !actors
-    (if (null tasks)
-      (if (null acc) (make-directq1acc (i64-vec-make (fxshl sp 1) 0) (f64-vec-make (fxshl sp 2) 0.0)) acc)
+    (if (null tasks) acc
       (let* ((pr (take-wktasks tasks (if (fx<= w 0) 1 w) nil))
-             (wres (pmap (lambda ((wt WkTask)) (wk-direct-q1-lp sc dq pos-map n-cols wt 0 (pvec-len (wktask-rgs wt)) nil)) (car pr)))
-             (accs (collect-dq1-accs wres nil)))
+             (wres (if (fx<= w 1)
+                     (list (wk-direct-q1-lp sc dq pos-map n-cols (car tasks) 0 (pvec-len (wktask-rgs (car tasks))) nil))
+                     (pmap (lambda ((wt WkTask)) (wk-direct-q1-lp sc dq pos-map n-cols wt 0 (pvec-len (wktask-rgs wt)) nil)) (car pr))))
+             (accs (collect-dq1-accs (reverse wres) nil)))
         (if (null accs) nil
           (fold-dq1-waves w sp sc dq pos-map n-cols (cdr pr)
                           (dq1-merge-accs sp (if (null acc) accs (cons acc accs))))))))
 
-  ;; Execute DirectQ1Plan across at most `w` workers; returns nil if any worker declined so caller falls back to D2Q1Plan.
+  ;; Merge each row group's partial in input order regardless of how many workers ran.
   (def- run-direct-q1-rows ((w i64) (sc s/DwSchema) (dq DirectQ1Plan) (pos-map i64-vec) (n-cols i64)
                             (tasks (list WkTask))) -> (? (list (pvec s/DwVal))) !actors
-    (if (null tasks) nil
-      (let* ((sp (fx* (directq1plan-span0 dq) (directq1plan-span1 dq)))
-             (tot (if (fx<= w 1)
-                    (wk-direct-q1-lp sc dq pos-map n-cols (car tasks) 0 (pvec-len (wktask-rgs (car tasks))) nil)
-                    (fold-dq1-waves w sp sc dq pos-map n-cols tasks nil))))
-        (if (null tot) nil (dq1-finalize dq tot 0 sp nil)))))
+    (let* ((sp (fx* (directq1plan-span0 dq) (directq1plan-span1 dq)))
+           (tot (fold-dq1-waves w sp sc dq pos-map n-cols tasks nil)))
+      (if (null tot) nil (dq1-finalize dq tot 0 sp nil))))
 
   ;; Direct-on-page plan for Q6 (kind=0) and Range+Count+M1M (kind=1) global scalar aggs.
   (struct DirectGlobPlan
@@ -1384,7 +1394,7 @@
            (pf (if need-f0 (wk-raw-ch wt pos-map n-cols 0 fc0) nil))
            (pe (if (and need-f0 (null pf)) nil (wk-raw-ch wt pos-map n-cols 0 (directglobplan-c-ep dg))))
            (pd (if (null pe) nil (wk-raw-ch wt pos-map n-cols 0 (directglobplan-c-disc dg))))
-           (pq (if (null pd) nil (wk-raw-ch wt pos-map n-cols 0 (directglobplan-fc2 dg)))))
+           (pq (if (or (null pe) (null pd)) nil (wk-raw-ch wt pos-map n-cols 0 (directglobplan-fc2 dg)))))
       (if (or (null pe) (null pd) (null pq)) nil
         (pff/dw-pq-fast-stream-glob-q6-rg-part rows (directglobplan-lo0 dg) (directglobplan-hi0 dg)
                                                (directglobplan-dlo dg) (directglobplan-dhi dg) (directglobplan-qhi dg)
@@ -1508,6 +1518,11 @@
           ((res/Err e) (res/Err e))
           ((res/Ok mg) (if (null mg) (res/Ok nil) (av/dw-vec-global-finalize sc mg)))))))
 
+  ;; Reuse the contiguous fallback tasks only when each holds at most eight RGs and 4096 aggregate slots.
+  (defmacro q1-batch-p (dq w nr)
+    `(and (fx> ,w 1) (fx<= ,nr (fx* ,w 8))
+          (fx<= (fx* (fx/ (fx+ ,nr (fx- ,w 1)) ,w) (fx* (directq1plan-span0 ,dq) (directq1plan-span1 ,dq))) 4096)))
+
   ;; Try fused 1-pass worker-local decode + aggregate directly over io_uring byte slices (0 MB cross-worker copy!).
   (def- try-fused-parquet-eval ((nw i64) (sc s/DwSchema) (pf pq/File) (surv-rgs (list i64)) (cols (list i64))
                                 (bufs (vec u8-vec)) (pl p/DwPlan))
@@ -1528,7 +1543,7 @@
            (let* ((tasks (make-rg-worker-tasks sc pf rv cv n-cols bufs 0 w n-surv nil))
                   (zsts (footer-zm-stripes sc pf rv 0 n-surv (pvec-empty)))
                   (dq (match-direct-q1-plan sc zsts pp gcs aggs))
-                  (qtasks (if (and (not (null dq)) (fx> w 1)) (make-rg-1tasks sc pf rv cv n-cols bufs 0 n-surv nil) tasks))
+                  (qtasks (if (or (null dq) (q1-batch-p dq w n-surv)) tasks (make-rg-1tasks sc pf rv cv n-cols bufs 0 n-surv nil)))
                   (drs (if (null dq) nil (run-direct-q1-rows w sc dq pos-map n-cols qtasks))))
              (if (not (null drs))
                (res/Ok drs)
@@ -1543,7 +1558,7 @@
            (let* ((tasks (make-rg-worker-tasks sc pf rv cv n-cols bufs 0 w n-surv nil))
                   (zsts (footer-zm-stripes sc pf rv 0 n-surv (pvec-empty)))
                   (dq (match-direct-q1-plan sc zsts pp gcs aggs))
-                  (qtasks (if (and (not (null dq)) (fx> w 1)) (make-rg-1tasks sc pf rv cv n-cols bufs 0 n-surv nil) tasks))
+                  (qtasks (if (or (null dq) (q1-batch-p dq w n-surv)) tasks (make-rg-1tasks sc pf rv cv n-cols bufs 0 n-surv nil)))
                   (drs (if (null dq) nil (run-direct-q1-rows w sc dq pos-map n-cols qtasks))))
              (if (not (null drs))
                (res/Ok (ea/dw-exec-sort-rows drs keys))
