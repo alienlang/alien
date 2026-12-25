@@ -923,6 +923,45 @@
   ;; Writes `text` to `name` in directory `td` and returns the path.
   (def- file-in ((td str) (name str) (text str)) -> str (!fs-ro !fs !try)
     (let ((p (cat td "/" name))) (if (sh/write-atomic p text nil) p (error (cat "cannot write " p)))))
+  ;; Runs the `--score-tradeoff` `--json-out ./bench/multicore/floors.json` refusal check inside an isolated disposable temp cwd with its own `floors.json` and policy copy, verifying exit 2, refusal diagnostic, byte-identical `floors.json`, and clean removal.
+  (def- cli-floors-json-out-refused-p ((rp str) (bp str) (hp str) (head str)) -> bool (!io !fs-ro !fs !exec !try)
+    (if (not (and (sh/file-p "bench/multicore/floors.json") (sh/file-p "bench/perf_guard/tradeoff.json")))
+      nil
+      (let* ((run-bin (sh/abs-path "build/alien-run"))
+             (lib-dir (sh/abs-path "lib"))
+             (script (sh/abs-path "tools/scripts/check_perf_guard.aln"))
+             (rp-abs (sh/abs-path rp)) (bp-abs (sh/abs-path bp)) (hp-abs (sh/abs-path hp))
+             (orig (read-file "bench/multicore/floors.json"))
+             (pol-text (read-file "bench/perf_guard/tradeoff.json"))
+             (t0 (sh/getenv "TMPDIR"))
+             (t-abs (if (and (stringp t0) (not (equal t0 ""))) (sh/abs-path t0) nil))
+             (env (if (and (stringp t-abs) (not (equal t-abs ""))) (list (cons "TMPDIR" t-abs)) nil))
+             (tr (xa-try (lambda () -> bool
+                           (sh/with-temp-dir "pg-tst-mcfl-"
+                             (lambda ((cwd-td str)) -> bool
+                               (let* ((mc-dir (cat cwd-td "/bench/multicore"))
+                                      (fl (cat mc-dir "/floors.json"))
+                                      (pol (cat cwd-td "/tradeoff.json"))
+                                      (hd (cat cwd-td "/head.json"))
+                                      (prep-ok (and (sh/mkdir-p mc-dir)
+                                                    (sh/write-atomic fl orig nil)
+                                                    (sh/write-atomic pol pol-text nil)
+                                                    (sh/write-atomic hd head nil)))
+                                      (r (if prep-ok
+                                           (sh/exec-in-dir cwd-td env
+                                             (list run-bin "--lib-dir" lib-dir script "--score-tradeoff"
+                                                   "--tradeoff-base" rp-abs "--tradeoff-head" "head.json"
+                                                   "--budgets" bp-abs "--head-budgets" hp-abs
+                                                   "--tradeoff-policy-ref" "WORKTREE" "--tradeoff-policy" "tradeoff.json"
+                                                   "--subject" "28f6f37a0411:9f8e7d6c5b4a"
+                                                   "--json-out" "./bench/multicore/floors.json") "")
+                                           (vec -1 "" "")))
+                                      (unchanged (and prep-ok (sh/file-p fl) (equal (read-file fl) orig))))
+                                 (and prep-ok
+                                      (fx= (at r 0) 2)
+                                      (s/contains (at r 1) "--json-out refuses to overwrite score input or protected file")
+                                      unchanged))))))))
+        (and (eq (at tr 0) 'ok) (not (null (at tr 1)))))))
   ;; End-to-end T1 gate, floor-only coverage and workload pins of the multicore rows in `--score-tradeoff`.
   (def- test-cli-mc-gate ((fails i64)) -> i64 (!io !fs-ro !fs !exec !try)
     (if (not (and (sh/exec-p "build/alien-run") (sh/file-p "bench/perf_guard/tradeoff.json")))
@@ -959,8 +998,8 @@
                                 (err (cli-run-head td fbase fp fp none nil) gone) (pass (cli-run-head td nbase fp fp none nil))
                                 (fx= (at (cli-run-head td fbase fp fp (with-verdict full s8 800 "FAIL") nil) 0) 1))
                            "CLI --score-tradeoff exits 2 when a floor-only profile loses a scaling row and 1 when that row fails" f2))
-             (f3a (csa-case (err (cli-run-head td fbase fp fp full (list "--json-out" "./bench/multicore/floors.json")) "--json-out refuses to overwrite score input or protected file")
-                            "CLI --score-tradeoff refuses a --json-out that aliases floors.json" f3))
+             (f3a (csa-case (cli-floors-json-out-refused-p fbase fp fp full)
+                            "CLI --score-tradeoff refuses a --json-out that aliases floors.json in isolated temp cwd without mutating it" f3))
              ;; T4 of par_pfold has a floor of 300. A head report that states a lower limit, no limit or INFO must not weaken it.
              (at4 (lambda ((x str) (v i64) (lim str)) -> str (s/replace-all x (cat "{\"id\":\"" s4 "\",\"cat\":\"scale\",\"value\":400,")
                                                                              (cat "{\"id\":\"" s4 "\",\"cat\":\"scale\",\"value\":" (str v) "," lim))))

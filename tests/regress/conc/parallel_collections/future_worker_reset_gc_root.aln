@@ -26,5 +26,5 @@
     (let ((v (force (car fs))) (b (force (cadr fs))))
       (and (f64= (at v 15) 1.0) (= b 93) (check (cddr fs))))))
 
-;; Queue more pairs than the pool has workers, so some worker runs a whole pair back to back at any pool width.
+;; Queue 32 pairs (64 futures), exceeding the 7-worker future pool cap, intended to exercise heap-result-then-fill worker reuse across scratch resets.
 (def main () -> bool !actors (check (queue 32 nil)))

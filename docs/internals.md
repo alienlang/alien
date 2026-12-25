@@ -962,8 +962,9 @@ Each thread owns a private heap and **thread context** (TC: the `gs:` base on x8
   that collection may have to copy: live old generation plus used nursery, clamped to the range. Live slabs do
   not count because they are marked in place. The mapping limit stays below the slab pool's 256-slab cap, so one
   sweep returns every dead slab for reuse:
-  - `pmap`, `pmap-vec`, `pfold` and `par-let` check the adaptive limits before they dispatch a batch, when the
-    previous batch is usually dead.
+  - On top-level (L0) stock-pool dispatch, `pmap`, `pmap-vec`, `pfold`, `par-run` and `par-let` check the
+    adaptive limits before they dispatch a batch, when the previous batch is usually dead (nested L1
+    `par-run` dispatches publish directly without L0's adaptive pre-dispatch check).
   - While a batch's own results are adopted, only fixed limits of 128 MiB and 256 mappings apply. A collection
     at that point frees little and copies any large leaf still in the nursery into a new slab.
   - Future results and messages use the adaptive limits before each adoption.

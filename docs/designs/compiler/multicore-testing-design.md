@@ -92,15 +92,16 @@ wave plan. It covers:
     concurrency witness whenever `min(T, effective_cap + 1) >= 2` and `ncpu >= 2`. Widths
     exceeding `effective_cap + 1` (or `T > 1` on single-CPU hosts) are reported explicitly as
     `[SKIP]`, never silently aliased to a lower width.
-  - **Darwin `envp`/CPU-count and `--lib` env limitations:** standalone Darwin `_main`
-    ([`src/be/a64/xa_be_a64_tramp.aln`](../../../src/be/a64/xa_be_a64_tramp.aln)) currently does
-    not store `x2` (`envp`) into `rt_cli_envp`, disabling EVERY runtime env var read via
-    `rt_w2p_env_get` (including `ALIEN_POOL_MAX_WORKERS`, `ALIEN_ACR_WORKERS`,
-    `ALIEN_ACR_BUDGET`, `ALIEN_ACR_STACK_KB`, `ALIEN_ACR_TC_CACHE`, and `ALIEN_ACR_SIM_SEED`),
-    and `rt_w2p_count_online_cpus` falls back to 4 when Linux `/sys` is absent. Both Darwin
-    fixes are Wave W1 prerequisites ahead of enabling env-driven macOS CI rows (which must
-    assert observed worker count matches requested width, or report `[SKIP]` fail-closed if the
-    prerequisite is absent). Hosted `--lib` builds also have `rt_cli_envp == 0`, so `--lib`
+  - **Darwin `envp`/CPU-count and `--lib` env handling:** standalone Darwin `_main`
+    ([`src/be/a64/xa_be_a64_tramp.aln`](../../../src/be/a64/xa_be_a64_tramp.aln)) saves `x2`
+    (`envp`) into `rt_cli_envp` (and `rt_w2p_env_get` falls back to `rt_pal_getenv` on Apple
+    targets), and `rt_w2p_count_online_cpus` queries `rt_pal_online_cpus`
+    (`sysconf(_SC_NPROCESSORS_ONLN)`, falling back to 4 only if unavailable), so runtime env
+    vars (`ALIEN_POOL_MAX_WORKERS`, `ALIEN_ACR_WORKERS`, `ALIEN_ACR_BUDGET`,
+    `ALIEN_ACR_STACK_KB`, `ALIEN_ACR_TC_CACHE`, `ALIEN_ACR_SIM_SEED`) and online CPU detection
+    are live on Darwin. `tests/multicore/run_multicore_tests.aln` still skips on hosts without
+    `/proc/self/task` (including macOS). Hosted `--lib` builds have `rt_cli_envp == 0` on
+    all targets (and only Apple targets fall back to `rt_pal_getenv` / `getenv`), so `--lib`
     tests never rely on env vars to select worker width.
 - **Reproducible Seeds vs Real Multi-Worker Stress:**
   - **Deterministic single-worker ACR simulator (`ALIEN_ACR_SIM_SEED != 0`):** forces `nw = 1`,
@@ -176,7 +177,7 @@ Target modules: [`src/acr/xa_acr_runtime_sched.aln`](../../../src/acr/xa_acr_run
     headroom (`ALIEN_ACR_GUARD_PAGES`, `ALIEN_ACR_STACK_KB`), callee-saved integer/SIMD register
     preservation (`xa_acr_x64_switch.aln`, `xa_acr_a64_switch.aln`).
   - Wire [`tests/acr/run-acr-darwin-tests.aln`](../../../tests/acr/run-acr-darwin-tests.aln)
-    into `Makefile` and `macos-15` CI in Wave W1 after the Darwin `rt_cli_envp` prerequisite,
+    into `Makefile` and `macos-15` CI in Wave W1 (Darwin `rt_cli_envp` support is landed),
     verifying observed worker counts match requested `ALIEN_ACR_WORKERS`.
   - Invariant: exact checksum parity across `ALIEN_ACR_WORKERS=1, 2, 4, 8, 16`, bounded hog
     fairness latency, and zero corrupted callee-saved registers or stack frames.
@@ -472,7 +473,7 @@ Target modules: [`lib/dw/exec_par.aln`](../../../lib/dw/exec_par.aln),
     - An overflow that only shows in the last chunks costs one wasted scan before the serial
       fallback, at every width. Set `strict-float-det` off when `T=1` speed matters more than
       matching other widths.
-  - Fixed: the final `p3-pos-tiles` / `p3-gen-tiles` tile no longer overflows `i64` at max key
+  - Fixed: the final `p3-tiles` tile in `lib/dw/exec_par.aln` no longer overflows `i64` at max key
     `2^60 - 1`. `dw_par_q3_test` places cancellation terms in different lanes and checks that
     neither the linear fold nor the reversed lane order gives the same sums. It passes explicit
     `threads` arguments (not `ALIEN_PAR_WORKERS`).
@@ -640,7 +641,7 @@ verification test and AArch64 lowering check:
     assertions. Optional `MULTICORE_ARGS=--scaling-check` runs local CPU-bound scaling sanity
     outside PR CI.
   - **Per-wave Tier A contents:**
-    - Wave W1: Darwin `rt_cli_envp` (`x2` save) + `rt_w2p_count_online_cpus` prerequisite;
+    - Wave W1: Darwin `rt_cli_envp` (`x2` save) + `rt_pal_online_cpus` support (landed);
       `mc_common`, `mc_pool_parity_test`, `mc_acr_parity_test`, `mc_gc_parity_test`,
       `mc_dw_db_parity_test`, host `203+203` rotation check, deterministic negative mutation
       controls, `check-test-hygiene` extension, and wiring `tests/acr/run-acr-darwin-tests.aln`
@@ -713,9 +714,10 @@ verification test and AArch64 lowering check:
 ## 6. Wave Plan and Recorded Deferrals
 
 - **Wave W1 (Darwin Env/CPU Prerequisite, Tier A Core Foundation, Hygiene, and CI Wiring):**
-  - Land Darwin `x2 -> rt_cli_envp` (`xa-be-a64-emit-darwin-main-sized`) +
-    `rt_w2p_count_online_cpus` prerequisite so Darwin runtime env vars and CPU caps are live
-    before enabling env-driven macOS CI rows (fail-closed `[SKIP]` if absent).
+  - Landed: Darwin `x2 -> rt_cli_envp` (`xa-be-a64-emit-darwin-main-sized`) +
+    `rt_pal_online_cpus` (`sysconf(_SC_NPROCESSORS_ONLN)`) so Darwin runtime env vars and CPU
+    caps are live for env-driven macOS CI rows (`tests/multicore/run_multicore_tests.aln` still
+    reports `[SKIP]` on hosts without `/proc/self/task`).
   - Land `tests/multicore/` core parity suite (`mc_common`, `mc_pool_parity_test`,
     `mc_acr_parity_test`, `mc_gc_parity_test`, `mc_dw_db_parity_test`, `run_multicore_tests`),
     `Makefile` `test-multicore:`, `docs/cli-and-tooling.md` docs entry,

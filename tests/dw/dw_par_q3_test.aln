@@ -1090,8 +1090,77 @@
          (fx= (vec-ref a 2) (vec-ref b 2))
          (or (and (not (f64= sa sa)) (not (f64= sb sb))) (f64= sa sb)))))
 
+;; Build an n-row Q1-schema chunk with uniform key (col 3) and amount (col 2) for multi-stripe Q2 tests.
+(def- q2-uniform-chunk ((n i64) (key i64) (amt f64)) -> c/DwChunk
+  (q1-mk-chunk n (i64-vec-make n 100) (i32-vec-make n 1) (s/dw-make-f64-vec n amt) nil (i32-vec-make n key)))
+
+;; Check Q2 (counts . sums) pair equality across all groups [i..cap) including NaN-equals-NaN.
+(def- q2-pair-eq ((a (pair i64-vec f64-vec)) (b (pair i64-vec f64-vec)) (i i64) (cap i64)) -> bool
+  (if (fx>= i cap) t
+    (let ((sa (f64-vec-ref (cdr a) i)) (sb (f64-vec-ref (cdr b) i)))
+      (and (fx= (i64-vec-ref (car a) i) (i64-vec-ref (car b) i))
+           (or (and (not (f64= sa sa)) (not (f64= sb sb))) (f64= sa sb))
+           (q2-pair-eq a b (fx+ i 1) cap)))))
+
+;; Test Q2 multi-stripe binary-search parity across 6 stripes (12 chunks, 768 rows, 8 lanes starting at
+;; non-zero stripes and mid-stripe offsets), verifying exact counts and sums for all 8 groups at T=1, 2, 4.
+(def- test-q2-multistripe-bsearch ((sc s/DwSchema) (empty-sbbf i64-vec)) -> bool !actors
+  (let* ((s0 (c/dw-stripe-from-chunks empty-sbbf sc
+               (pvec-push (pvec-empty) (q2-uniform-chunk 64 0 1.25)) 0))
+         (s1 (c/dw-stripe-from-chunks empty-sbbf sc
+               (pvec-push (pvec-push (pvec-empty) (q2-uniform-chunk 64 1 2.5))
+                          (q2-uniform-chunk 64 1 2.5)) 0))
+         (s2 (c/dw-stripe-from-chunks empty-sbbf sc
+               (pvec-push (pvec-empty) (q2-uniform-chunk 64 2 -3.75)) 0))
+         (s3 (c/dw-stripe-from-chunks empty-sbbf sc
+               (pvec-push (pvec-push (pvec-push (pvec-empty) (q2-uniform-chunk 64 3 4.5))
+                                    (q2-uniform-chunk 64 3 4.5))
+                          (q2-uniform-chunk 64 4 5.25)) 0))
+         ;; Stripe 4 has out-of-range key 9 on row 0 (forces checked leaf ok=0 across non-zero stripe).
+         (k4 (i32-vec-set (i32-vec-make 64 5) 0 9))
+         (c4 (q1-mk-chunk 64 (i64-vec-make 64 100) (i32-vec-make 64 1) (s/dw-make-f64-vec 64 6.5) nil k4))
+         (s4 (c/dw-stripe-from-chunks empty-sbbf sc (pvec-push (pvec-push (pvec-empty) c4) c4) 0))
+         (s5 (c/dw-stripe-from-chunks empty-sbbf sc
+               (pvec-push (pvec-push (pvec-push (pvec-empty) (q2-uniform-chunk 64 6 7.5))
+                                    (q2-uniform-chunk 64 7 -1.5))
+                          (q2-uniform-chunk 64 7 -1.5)) 0))
+         (tbl (c/dw-table-from-stripes sc
+                (pvec-push (pvec-push (pvec-push (pvec-push (pvec-push (pvec-push (pvec-empty) s0) s1) s2) s3) s4) s5)))
+         (exp-c (i64-vec-from-list '(64 128 64 128 64 126 64 128)))
+         (exp-s (f64-vec-from-list '(80.0 320.0 -240.0 576.0 336.0 819.0 480.0 -192.0)))
+         (exp (cons exp-c exp-s))
+         (q2-1 (ep/dw-par-q2 tbl 3 2 8 1))
+         (q2-2 (ep/dw-par-q2 tbl 3 2 8 2))
+         (q2-4 (ep/dw-par-q2 tbl 3 2 8 4)))
+    (and (q2-pair-eq q2-1 exp 0 8)
+         (q2-pair-eq q2-1 q2-2 0 8)
+         (q2-pair-eq q2-1 q2-4 0 8))))
+
+;; Test Q1 mixed-sign Dekker guard (f64> mn 0.0): small positive prefix followed by a huge negative amount
+;; must stay on Knuth TwoSum (removing mn > 0 switches to FastTwoSum and drops the leading positive sum).
+(def- test-q1-dekker-mixed-sign ((sc s/DwSchema) (empty-sbbf i64-vec)) -> bool !actors
+  (let* (;; Case 1: two 3-row chunks [1.0, -1e16, 1.0] -> exact -2e16+4.0 (-19999999999999996.0); Dekker gives -2e16.
+         (a3 (f64-vec-from-list '(1.0 -10000000000000000.0 1.0)))
+         (ch3 (q1-mk-chunk 3 (i64-vec-make 3 100) (i32-vec-make 3 1) a3 nil (i32-vec-make 3 1)))
+         (st3 (c/dw-stripe-from-chunks empty-sbbf sc (pvec-push (pvec-push (pvec-empty) ch3) ch3) 0))
+         (tbl3 (c/dw-table-from-stripes sc (pvec-push (pvec-empty) st3)))
+         (r3-1 (ep/dw-par-q1 tbl3 0 1 2 3 0 200 1 -20000000000000000.0 1))
+         (r3-2 (ep/dw-par-q1 tbl3 0 1 2 3 0 200 1 -20000000000000000.0 2))
+         ;; Case 2: 5-row chunk [1.0, 1.0, -2e16, 1.0, 1.0] -> exact -2e16+4.0 (-19999999999999996.0); Dekker gives -2e16.
+         (a5 (f64-vec-from-list '(1.0 1.0 -20000000000000000.0 1.0 1.0)))
+         (ch5 (q1-mk-chunk 5 (i64-vec-make 5 100) (i32-vec-make 5 1) a5 nil (i32-vec-make 5 1)))
+         (st5 (c/dw-stripe-from-chunks empty-sbbf sc (pvec-push (pvec-empty) ch5) 0))
+         (tbl5 (c/dw-table-from-stripes sc (pvec-push (pvec-empty) st5)))
+         (r5-1 (ep/dw-par-q1 tbl5 0 1 2 3 0 200 1 -30000000000000000.0 1))
+         (r5-2 (ep/dw-par-q1 tbl5 0 1 2 3 0 200 1 -30000000000000000.0 2)))
+    (and (fx= (vec-ref r3-1 0) 6) (f64= (vec-ref r3-1 1) -19999999999999996.0) (fx= (vec-ref r3-1 2) 6)
+         (q1-res-eq r3-1 r3-2)
+         (fx= (vec-ref r5-1 0) 5) (f64= (vec-ref r5-1 1) -19999999999999996.0) (fx= (vec-ref r5-1 2) 5)
+         (q1-res-eq r5-1 r5-2))))
+
 ;; Test Q1 mutants: (a) negative dwchunk-rows, (b) 19-row tail-mask + Dekker rounding, (c) merge overflow -> NaN,
-;; (d) cross-stripe NULL/NaN/Inf fallback + signed i32 extrema + short mask tail + Q2 multi-stripe binary search.
+;; (d) cross-stripe NULL/NaN/Inf fallback + signed i32 extrema + short mask tail + Q2 multi-stripe binary search,
+;; (e) mixed-sign Dekker mn > 0 guard.
 (def- test-q1-edge-mutants () -> bool !actors
   (let* ((sc (q1-schema)) (empty-sbbf (i64-vec-make 0 0))
          ;; (a) Negative dwchunk-rows (-1) terminates and returns count 0.
@@ -1159,21 +1228,21 @@
          (mx-4 (ep/dw-par-q1 tbl-d 0 1 2 3 80 200 i32-max 1.0 4))
          ;; Out-of-i32-range reg-v must return empty.
          (oob-1 (ep/dw-par-q1 tbl-d 0 1 2 3 80 200 2147483648 1.0 2))
-         ;; Multi-stripe Q2 binary-search parity across T=1, 2, 4.
+         ;; Multi-stripe Q2 parity on NULL/NaN/Inf table + dedicated 8-lane binary-search parity across T=1, 2, 4.
          (q2-1 (ep/dw-par-q2 tbl-d 3 2 8 1))
          (q2-2 (ep/dw-par-q2 tbl-d 3 2 8 2))
          (q2-4 (ep/dw-par-q2 tbl-d 3 2 8 4))
-         (ok-q2 (and (fx= (i64-vec-ref (car q2-1) 1) (i64-vec-ref (car q2-2) 1))
-                     (fx= (i64-vec-ref (car q2-1) 1) (i64-vec-ref (car q2-4) 1))
-                     (fx= (i64-vec-ref (car q2-1) 2) (i64-vec-ref (car q2-4) 2))
-                     (fx= (i64-vec-ref (car q2-1) 5) (i64-vec-ref (car q2-4) 5))))
+         (ok-q2 (and (q2-pair-eq q2-1 q2-2 0 8)
+                     (q2-pair-eq q2-1 q2-4 0 8)
+                     (test-q2-multistripe-bsearch sc empty-sbbf)))
+         (ok-e (test-q1-dekker-mixed-sign sc empty-sbbf))
          (ok-d (and (fx= (vec-ref mn-1 0) 6) (not (f64= (vec-ref mn-1 1) (vec-ref mn-1 1)))
                     (q1-res-eq mn-1 mn-2) (q1-res-eq mn-1 mn-4)
                     (fx= (vec-ref mx-1 0) 20) (f64= (vec-ref mx-1 1) (f64/ 1.0 0.0))
                     (q1-res-eq mx-1 mx-2) (q1-res-eq mx-1 mx-4)
                     (fx= (vec-ref oob-1 0) 0) (f64= (vec-ref oob-1 1) 0.0) (fx= (vec-ref oob-1 2) 0)
                     ok-q2)))
-    (and ok-a ok-b ok-c ok-d)))
+    (and ok-a ok-b ok-c ok-d ok-e)))
 
 ;; Run fresh-process bounded-worker checks for w=2 and w=3.
 (def- test-threads () -> bool (!io !exec)

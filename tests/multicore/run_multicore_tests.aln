@@ -403,6 +403,6 @@
       (cond
         ((get opts "help")
          (progn (print "Usage: test-multicore [--stress|--scaling-check] [--jobs 1..4]") 0))
-        ;; Decide this before looking up tools: macOS children see no environment either.
+        ;; Decide this before looking up timeout/env so hosts without /proc/self/task skip cleanly.
         ((fx= pool 0) (skip-all scaling))
         (t (launch jobs stress scaling pool))))))
