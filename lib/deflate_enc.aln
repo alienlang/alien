@@ -35,8 +35,8 @@
   ;; Computes 3-byte multiplicative hash index inside w[base..base+mask].
   (defmacro hash3 (w base mask) `(fx+ ,base (fxand (fxshr (fx* (fxand ,w 16777215) 2654435761) 16) ,mask)))
 
-  ;; Packs 4-bit tag from key and 1-based epoch-offset position (ep + i + 1) into a 31-bit chain link.
-  (defmacro chain-link-ep (i ep key) `(fxor (fxshl (fxand ,key 15728640) 7) (fx+ (fx+ ,ep ,i) 1)))
+  ;; Packs 4-bit tag from key and 1-based epoch-offset position (ep + i + 1) into a 31-bit chain link (0 i32-rng check!).
+  (defmacro chain-link-ep (i ep key) `(fxand (fxor (fxshl (fxand ,key 15728640) 7) (fx+ (fx+ ,ep ,i) 1)) 2147483647))
 
   ;; Returns t when a 3-byte match at short-d is cheaper to encode than a 4-byte match at much farther long-d.
   (defmacro prefer-short (short-d long-d)
@@ -167,7 +167,7 @@
 
   ;; Zero-BCE 6-param batch interior hash-chain inserter for fixed layout (po=20992, ho=53760, w.len>=119296).
   (def- enc-ins-ep-batch! ((s str) (w !i32-vec) (j i64) (lim4 i64) (ep i64) (mk i64)) -> !i32-vec
-    (if (or (fx< (i32-vec-len w) 119296) (fx< j 0) (fx> j lim4))
+    (if (or (fx< (i32-vec-len w) 119296) (fx< j 0) (fx> j lim4) (fx> j (fx- (len s) 7)))
       w
       (let* ((m16 (fxand mk 65535))
              (w56 (bytes-u56-at s j))
@@ -183,7 +183,7 @@
 
   ;; Zero-BCE 6-param fast scalar hash-chain inserter for fixed layout (po=20992, ho=53760, w.len>=119296, e<=len(s)-4).
   (def- enc-ins-ep-fast-tail! ((s str) (w !i32-vec) (j i64) (e i64) (ep i64) (mk i64)) -> !i32-vec
-    (if (or (fx< (i32-vec-len w) 119296) (fx< j 0) (fx>= j e))
+    (if (or (fx< (i32-vec-len w) 119296) (fx< j 0) (fx>= j e) (fx> j (fx- (len s) 4)))
       w
       (let* ((m16 (fxand mk 65535))
              (key (fxand (bytes-u32-at s j) 16777215))
@@ -226,15 +226,15 @@
   ;; 100% CALL-FREE 6-param 0-BCE stride-8 inner probe loop within one 64B window (0 TLS spills, 0 miss/imin arithmetic!).
   ;; epmk packs mk(0..15) | (ep<<16); returns w with w[0]=i, w[1]=ns, w[3]=0(boundary)/4(hit<16K)/6(hit>=16K).
   (def- skip-incomp-s8! ((s str) (w !i32-vec) (i i64) (ns i64) (blim i64) (epmk i64)) -> !i32-vec
-    (if (or (fx< (i32-vec-len w) 119296) (fx< i 0) (fx>= i blim))
+    (if (or (fx< (i32-vec-len w) 119296) (fx< i 0) (fx>= i blim) (fx> i (fx- (len s) 4)))
       (scan-ret w i ns 0 0 0 0)
-      (let* ((m16 (fxand epmk 65535)) (ep (fxshr epmk 16))
+      (let* ((m16 (fxand epmk 65535)) (ep (fxshr epmk 16)) (ep1 (fx+ ep 1))
              (key (bytes-u32-at s i))
              (h (hash3 key 53760 m16)) (old (i32-vec-ref w h))
-             (vp (fxand old 134217727)) (min-vp (fx+ (fx+ ep 1) (h/imax 0 (fx- i 32768)))))
+             (vp (fxand old 134217727)) (min-vp (fx+ ep1 (h/imax 0 (fx- i 32768)))))
         (if (and (fx>= vp min-vp)
                  (fx= (fxand old 2013265920) (fxand (fxshl key 7) 2013265920))
-                 (fx= (fxand (fxxor key (bytes-u32-at s (fx- vp (fx+ ep 1)))) 16777215) 0))
+                 (fx= (fxand (fxxor key (bytes-u32-at s (fx- vp ep1))) 16777215) 0))
           (scan-ret w i ns 0 0 (if (fx>= ns 16384) 6 4) 0)
           (skip-incomp-s8! s (push-chain-ep w 20992 i h old (chain-link-ep i ep key)) (fx+ i 8) (fx+ ns 8) blim epmk)))))
 
