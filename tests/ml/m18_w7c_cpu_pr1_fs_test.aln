@@ -1,13 +1,13 @@
 #!/usr/bin/env alien-run
 ;;; tests/ml/m18_w7c_cpu_pr1_fs_test.aln
 ;;; Certification suite for Wave 7C freestanding Typed Alien-S CPU PR #1 leaves:
-;;;   - ext/ml/kernels/rt_cpu_pr1_leaves.aln (14 GLOBAL HIDDEN pr1_as_* symbols)
+;;;   - ext/ml/kernels/rt_cpu_pr1_leaves.aln (17 GLOBAL HIDDEN pr1_as_* symbols)
 ;;;   - ext/ml/kernels/rt_cpu_pr1_istft_leaves.aln (10 GLOBAL HIDDEN pr1_as_istft_* symbols)
 ;;; Verifies x86-64-none (elf64) + aarch64-none (elf64 + macho64) --strict-unpriv, 0 UND, 0 relocs,
-;;; exact 14+10=24 symbol-name census across ELF64 and Mach-O64 (LC_SYMTAB), --batch-w2 w7c & w1b,
-;;; 5-source freshness + .o SHA-256 sidecars + 24/24 local presence + 0/24 leaked dynsyms on BOTH
+;;; exact 17+10=27 symbol-name census across ELF64 and Mach-O64 (LC_SYMTAB), --batch-w2 w7c & w1b,
+;;; 5-source freshness + .o SHA-256 sidecars + 27/27 local presence + 0/27 leaked dynsyms on BOTH
 ;;; alien-ml-rt and libalien_ml_rt.{so,dylib} (explicit [SKIP] when unbuilt on a clean checkout),
-;;; 24/24 direct Pure-Alien C-ABI tests, GCC -fstack-protector-all, Clang trapping-UBSan, Valgrind
+;;; 27/27 direct Pure-Alien C-ABI tests, GCC -fstack-protector-all, Clang trapping-UBSan, Valgrind
 ;;; Memcheck, live FE_OVERFLOW + x86 DAZ FE_DIVBYZERO trapping tests, R2/R3 regressions, and #error.
 
 (import sh :as sh)
@@ -19,12 +19,13 @@
 (def- chk! ((msg str) (ok bool)) -> bool
   (if ok t (error (cat "m18_w7c_cpu_pr1_fs_test FAIL: " msg))))
 
-;; Exact list of 14 live GLOBAL HIDDEN exports in ext/ml/kernels/rt_cpu_pr1_leaves.aln.
+;; Exact list of 17 live GLOBAL HIDDEN exports in ext/ml/kernels/rt_cpu_pr1_leaves.aln.
 (def- w7c-pr1-syms () -> (list str)
   (list "pr1_as_worker_range" "pr1_as_pad1d_plan" "pr1_as_pad2d_plan"
         "pr1_as_rope_plan" "pr1_as_sdpa_plan" "pr1_as_sdpa_causal_nkeys" "pr1_as_has_any_nf_f32"
         "pr1_as_scan_nf_1d" "pr1_as_scan_nf_2d" "pr1_as_conv1d_plan" "pr1_as_conv2d_plan"
-        "pr1_as_conv2d_co_bounds" "pr1_as_conv2d_job_coords" "pr1_as_conv_t2d_plan"))
+        "pr1_as_conv2d_co_bounds" "pr1_as_conv2d_job_coords" "pr1_as_conv_t2d_plan"
+        "pr1_as_pack" "pr1_as_gemm" "pr1_as_sparse"))
 
 ;; Exact list of 10 GLOBAL HIDDEN exports in ext/ml/kernels/rt_cpu_pr1_istft_leaves.aln.
 (def- w7c-istft-syms () -> (list str)
@@ -109,10 +110,11 @@
          (out-o (sh/path-join tmp name))
          (argv (list ar "--lib-dir" "lib" "ext/ml/kernels/build_fs_leaf_obj.aln"
                      "--prelude" "ext/ml/kernels/rt_w3_common_leaves.aln"
-                     "--src" src "--quoted-def" "auto" "--visibility" "hidden"
+                     "--src" src "--quoted-def" "auto" "--visibility" "hidden" "--no-cache"
                      "--target" tgt "--format" fmt "--platform" "macos" "--minos" "14.0"
                      "--out" out-o "--alien" al "--compiler" comp "--verifier" vf))
-         (r (sh/exec-cmd argv "")))
+         (cmd (if (s/ends-with src "rt_cpu_pr1_leaves.aln") (append argv (list "--allow-fp-simd")) argv))
+         (r (sh/exec-cmd cmd "")))
     (chk! (cat "build " name " (" tgt "/" fmt "): " (at r 1) (at r 2)) (fx= (at r 0) 0))
     (chk! (cat "missing output " name) (sh/file-p out-o))
     (if (equal fmt "elf64")
@@ -255,7 +257,7 @@
              (assert-present-no-leak! bin all-syms
                (collect-nm-syms (s/split-lines (at ra 1)) (map))
                (collect-nm-syms (s/split-lines (at rd 1)) (map)))
-             (print (cat "[OK] Fresh " bin ": all 24/24 W7C symbols locally present, 0/24 leaked dynsyms, .o SHA-256 verified"))
+             (print (cat "[OK] Fresh " bin ": all 27/27 W7C symbols locally present, 0/27 leaked dynsyms, .o SHA-256 verified"))
              t)))
         ((not (and (stringp nm) (stringp re)))
          (progn (print (cat "[SKIP] Runtime artifact symbol audit on " bin ": nm or readelf not found")) t))
@@ -264,8 +266,8 @@
                 (_rc (chk! (cat "readelf -sW failed on " bin ": " (at rs 2)) (fx= (at rs 0) 0)))
                 (maps (collect-elf-rt-syms (s/split-lines (at rs 1)) 0 is-so (map) (map))))
            (assert-present-no-leak! bin all-syms (car maps) (cdr maps))
-           (print (cat "[OK] Fresh " bin ": 24/24 " (if is-so "LOCAL" "GLOBAL HIDDEN")
-                       " in .symtab, 0/24 in .dynsym, .o SHA-256 verified"))
+           (print (cat "[OK] Fresh " bin ": 27/27 " (if is-so "LOCAL" "GLOBAL HIDDEN")
+                       " in .symtab, 0/27 in .dynsym, .o SHA-256 verified"))
            t))))))
 
 ;; Verifies cross-target symbol census (Mach-O64 LC_SYMTAB + ELF64 x86-64/AArch64) and runtime artifacts.
@@ -278,14 +280,14 @@
                    (t "ext/ml/build/libalien_ml_rt.so"))))
     (audit-macho-symtab! m1 p-syms)
     (audit-macho-symtab! m2 i-syms)
-    (print "[OK] Exact 14+10=24 Mach-O64 LC_SYMTAB symbol census passed (0 UND, all N_PEXT)")
+    (print "[OK] Exact 17+10=27 Mach-O64 LC_SYMTAB symbol census passed (0 UND, all N_PEXT)")
     (if (and (not is-mac) (stringp (sh/which "nm")) (stringp (sh/which "readelf")))
       (progn
         (audit-elf-obj-census! x1 p-syms)
         (audit-elf-obj-census! x2 i-syms)
         (audit-elf-obj-census! a1 p-syms)
         (audit-elf-obj-census! a2 i-syms)
-        (print "[OK] Exact 14+10=24 ELF64 symbol census passed (x86-64 + AArch64, 0 UND, all HIDDEN)"))
+        (print "[OK] Exact 17+10=27 ELF64 symbol census passed (x86-64 + AArch64, 0 UND, all HIDDEN)"))
       (print "[SKIP] ELF64 symbol census: skipped (non-ELF host or nm/readelf not found)"))
     (audit-rt-artifact! "ext/ml/build/alien-ml-rt" nil is-mac all-syms)
     (audit-rt-artifact! so t is-mac all-syms)
@@ -318,7 +320,7 @@
     (print "[OK] build_fs_leaf_obj.aln: --batch-w2 w7c emits flag+2 .o; --batch-w2 w1b omits -DALIEN_ML_HAVE_W7C_LEAVES")
     t))
 
-;; Direct Pure-Alien C-ABI driver declarations for all 24/24 live W7C pr1_as_* leaves.
+;; Direct C-ABI declarations for the planning and validation leaves.
 (def- cabi-decls () -> str
   (string-join
     (list
@@ -351,7 +353,7 @@
       "(def- chk! ((msg str) (ok bool)) -> bool !io (if ok t (error (cat \"W7C CABI FAIL: \" msg))))")
     "\n"))
 
-;; Direct Pure-Alien C-ABI tests exercising all 24/24 live W7C leaves.
+;; Direct C-ABI tests for the planning and validation leaves.
 (def- cabi-tests-src () -> str
   (string-join
     (list
@@ -413,10 +415,10 @@
       "    (chk! \"istft_ext_band_mask DBL_MAX\" (and (fx= (p-bm rf 16 im 16 2 1 9218868437227405311 9218868437227405312 1 rb 16 ib 16 out 24) 1) (fx= (ffi-read-i64-fx out 0) 1023)))"
       "    (c-free v) (c-free pl) (c-free tb) (c-free ss) (c-free w) (c-free wp) (c-free mt) (c-free out) (c-free rf) (c-free im) (c-free rb) (c-free ib))"
       "  (print \"[OK] Direct Pure-Alien C-ABI W7C iSTFT leaves (10/10)\") t)"
-      "(def main () -> i64 (!io !ffi) (test-ops1-7!) (test-istft!) (print \"W7C_DIRECT_CABI_OK\") 0)")
+      "(def main () -> i64 (!io !ffi) (test-ops1-7!) (test-conv-panels!) (test-istft!) (print \"W7C_DIRECT_CABI_OK\") 0)")
     "\n"))
 
-;; Runs 24/24 direct Pure-Alien C-ABI driver linked with native-format W7C leaf objects.
+;; Runs 27/27 direct Pure-Alien C-ABI driver linked with native-format W7C leaf objects.
 (def- run-direct-cabi! ((tmp str) (o1 str) (o2 str)) -> bool (!io !fs !fs-ro !exec)
   (let* ((al (find-tool "alien"))
          (cc (or (sh/which "gcc") (sh/which "cc") (sh/which "clang")))
@@ -424,7 +426,7 @@
          (drv-o (sh/path-join tmp "w7c_cabi_drv.o"))
          (bin (sh/path-join tmp "w7c_cabi_drv")))
     (chk! "C linker required for W7C C-ABI driver" (stringp cc))
-    (write-file drv (cat (cabi-decls) "\n" (cabi-tests-src) "\n"))
+    (write-file drv (cat (cabi-decls) "\n" (read-file "tests/ml/ffi/m18_w7c_conv_panels.aln") "\n" (cabi-tests-src) "\n"))
     (let ((cr (sh/exec-cmd (list al "-O2" "--lib-dir" "lib" "--file" drv "--out-obj" drv-o) "")))
       (chk! (cat "compile W7C C-ABI driver failed: " (at cr 1) (at cr 2)) (fx= (at cr 0) 0)))
     (let ((lr (sh/exec-cmd (list (str cc) "-O2" drv-o o1 o2 "-lm" "-o" bin) "")))
@@ -603,8 +605,23 @@
       "  assert(pr1_as_istft_ext_band_mask(b, 16, b, 16, 2, 1, 4607182418800017408LL, 9218868437227405312LL, 0, b, 16, b, 16, b, 24) < 0);"
       "  assert(pr1_as_istft_ext_band_mask(b, 16, b, 16, 2, 1, 4607182418800017408LL, 9218868437227405312LL, 1, b, 16, b, 16, b, n1) < 0);"
       "}"
+      "extern int64_t pr1_as_pack(const float*,float*,const uint8_t*,int64_t,int64_t,int64_t,int64_t,int64_t,int64_t);"
+      "extern int64_t pr1_as_sparse(const float*,const float*,float*,const uint8_t*,int64_t,const uint8_t*,int64_t,int64_t,int64_t,float);"
+      "extern int64_t pr1_as_gemm(const float*,int64_t,const float*,int64_t,float*,int64_t,const float*,int64_t,int64_t,int64_t,int64_t,int64_t);"
+      "static void test_panels(void) {"
+      "  int64_t geom[]={1,1,1,4,1,1,1,1,1,0,0}, box[]={0,-1,0,-1};"
+      "  uint8_t *g=(uint8_t*)geom, *nf=(uint8_t*)box; float x[]={1,2,3,4}, w=2, y[4], b[4];"
+      "  assert(!pr1_as_pack(x,b,g,88,4,0,4,0,1) && b[3]==4);"
+      "  assert(!pr1_as_gemm(&w,1,b,4,y,4,&w,1,1,4,1,1) && y[3]==10);"
+      "  assert(!pr1_as_sparse(x,&w,y,g,88,nf,32,1,4,0) && y[3]==8);"
+      "  assert(pr1_as_gemm(NULL,1,b,4,y,4,&w,1,1,4,1,1)<0 && pr1_as_gemm(&w,1,b,4,y,4,NULL,1,1,4,1,1)<0);"
+      "  assert(pr1_as_gemm(&w,1,b,4,y,4,&w,1,0,4,1,1)<0 && pr1_as_pack(NULL,b,g,88,4,0,4,0,1)<0);"
+      "  assert(pr1_as_pack(x,b,g,-1,4,0,4,0,1)<0 && pr1_as_sparse(x,&w,NULL,g,88,nf,32,1,4,0)<0);"
+      "  assert(pr1_as_sparse(x,&w,y,g,88,nf,-1,1,4,0)<0 && pr1_as_sparse(x,&w,y,g,88,nf,32,1,3,0)<0);"
+      "  geom[6]=0; assert(pr1_as_pack(x,b,g,88,4,0,4,0,1)<0 && pr1_as_sparse(x,&w,y,g,88,nf,32,1,4,0)<0);"
+      "}"
       "int main(void) {"
-      "  test_taps_and_r2_math(); test_nf_istft_and_hostile();"
+      "  test_taps_and_r2_math(); test_nf_istft_and_hostile(); test_panels();"
       "  printf(\"W7C_C11_PARITY_OK\\n\"); return 0;"
       "}")
     "\n"))
@@ -783,7 +800,7 @@
              (rr (sh/exec-cmd (list bin) "")))
         (chk! (cat "GCC -fstack-protector-all run failed: " (at rr 1) (at rr 2))
               (and (fx= (at rr 0) 0) (s/contains (at rr 1) "W7C_C11_PARITY_OK")))
-        (print "[OK] GCC -fstack-protector-all W7C parity + R2/R3 H1-H3/M1-M4 + 24-leaf hostile harness passed")
+        (print "[OK] GCC -fstack-protector-all W7C parity + R2/R3 H1-H3/M1-M4 + 27-leaf hostile harness passed")
         (if (stringp vg)
           (let ((vr (sh/exec-cmd (list (str vg) "--error-exitcode=99" "--leak-check=full"
                                        "--errors-for-leak-kinds=definite,indirect" bin) "")))
@@ -815,6 +832,11 @@
         (print "[OK] Fail-closed #error verified when -DALIEN_ML_HAVE_W7C_LEAVES is omitted")))
     t))
 
+;; Rebuild the compute object without cache hits and require identical bytes.
+(def- check-repeat! ((tmp str) (obj str) (tgt str) (fmt str)) -> bool (!io !fs !fs-ro !exec)
+  (let ((second (build-audit-leaf! tmp "ext/ml/kernels/rt_cpu_pr1_leaves.aln" "repeat.o" tgt fmt)))
+    (chk! (cat "non-deterministic PR1 object: " obj) (equal (read-file obj) (read-file second)))))
+
 ;; Entrypoint for Wave 7C freestanding Typed Alien-S CPU PR #1 leaf certification suite.
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
   (let* ((tmp (sh/mktemp-dir "m18_w7c_fs"))
@@ -832,6 +854,9 @@
                         (mac-2 (build-audit-leaf! tmp "ext/ml/kernels/rt_cpu_pr1_istft_leaves.aln" "istft_m64.o" "aarch64-none" "macho64"))
                         (h1 (cond (is-mac mac-1) (is-a64 a64-1) (t x64-1)))
                         (h2 (cond (is-mac mac-2) (is-a64 a64-2) (t x64-2))))
+                   (check-repeat! tmp x64-1 "x86-64-none" "elf64")
+                   (check-repeat! tmp a64-1 "aarch64-none" "elf64")
+                   (check-repeat! tmp mac-1 "aarch64-none" "macho64")
                    (print "[OK] W7C leaves verified (--strict-unpriv, 0 UND, 0 relocs) on x86-64 ELF64 + AArch64 ELF64 & Mach-O64")
                    (let* ((ver-p (collect-elf-rt-syms
                                    (list "Symbol table '.dynsym' contains 1 entries:"

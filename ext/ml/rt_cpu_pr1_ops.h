@@ -255,563 +255,141 @@ static inline RtSlot *rt_cfo_alloc_out(RtCfoCtx *c, RtDtype dt, int64_t n) {
     return rt_cfo_alloc(c, dt, n, false, &out) ? out : NULL;
 }
 
-/* ---- Portable scalar GEMM fallback (C += A[mc, kc] @ B[kc, nc]) ---------- */
-static inline void rt_pr1_gemm_acc_scalar_f32(const float *A, int64_t lda, const float *B, int64_t ldb, float *C,
-                                              int64_t ldc, int64_t mc, int64_t nc, int64_t kc) {
-    for (int64_t i = 0; i < mc; ++i) {
-        const float *ar = A + i * lda;
-        float *cr = C + i * ldc;
-        for (int64_t k = 0; k < kc; ++k) {
-            float av = ar[k];
-            const float *br = B + k * ldb;
-            for (int64_t j = 0; j < nc; ++j) cr[j] += av * br[j];
-        }
-    }
-}
+/* All convolution planners cap a panel at 64 columns. The portable leaf owns the
+ * complete K reduction, including continuation tiles and the final bias. AVX-512
+ * still needs masked loads, 24 live accumulators and fused multiply-add. */
+extern __attribute__((visibility("hidden"))) int64_t pr1_as_gemm(
+    const float *, int64_t, const float *, int64_t, float *, int64_t, const float *, int64_t,
+    int64_t, int64_t, int64_t, int64_t);
 
-/* Zeroes a rectangular [mc, nc] tile inside row-major C (stride ldc). */
-static inline void rt_pr1_zero_tile_f32(float *C, int64_t ldc, int64_t mc, int64_t nc) {
-    for (int64_t i = 0; i < mc; ++i) memset(C + i * ldc, 0, (size_t)nc * sizeof(float));
-}
-
-/* Adds broadcast bias[co0 + i] to row i of [mc, nc] tile in C (stride ldc). */
-static void rt_pr1_add_bias_tile_f32(float *C, int64_t ldc, const float *bias, int64_t co0, int64_t mc, int64_t nc) {
-    if (!bias) return;
-    for (int64_t i = 0; i < mc; ++i) {
-        float bv = bias[co0 + i];
-        float *cr = C + i * ldc;
-        for (int64_t j = 0; j < nc; ++j) cr[j] += bv;
-    }
-}
-
-/* ---- Shared 6x64 1-pass L2-resident AVX-512 GEMM microkernel ------------- */
 #if RT_PR1_CAN_AVX512
-/* Single-pass C[0..mc, 0..64) = A[0..mc, 0..K) @ Bp[0..K, 0..64) (+ bias) with compile-time
- * ldb == 64 and 64-byte-aligned Bp (packed im2col panels in L2): zero split-line loads, zero spills! */
-static __attribute__((noinline)) RT_PR1_AVX512_FN void
-rt_pr1_gemm64_packed_1pass_avx512(const float *__restrict__ A, int64_t lda, const float *__restrict__ Bp,
-                                  float *__restrict__ C, int64_t ldc, const float *__restrict__ bias, int64_t co0,
-                                  int64_t mc, int64_t K) {
-    const __m512 vz = _mm512_setzero_ps();
+/* Expand a row operation at compile time. Named accumulators avoid address-taken
+ * ZMM arrays and preserve the 6/4/2/1 row tails of the packed kernel. */
+#define PR1_ROWS1(F) F(0)
+#define PR1_ROWS2(F) PR1_ROWS1(F) F(1)
+#define PR1_ROWS4(F) PR1_ROWS2(F) F(2) F(3)
+#define PR1_ROWS6(F) PR1_ROWS4(F) F(4) F(5)
+/* Only form a vector address if its first lane is in range. The last mask
+ * applies to both the first-panel reload and the final write. */
+#define PR1_INIT(R) \
+    const float *a##R = A + (i + R) * lda; \
+    float *c##R = C + (i + R) * ldc; \
+    __m512 r##R##0 = first ? zero : _mm512_maskz_loadu_ps(m0, c##R); \
+    __m512 r##R##1 = first || nc <= 16 ? zero : _mm512_maskz_loadu_ps(m1, c##R + 16); \
+    __m512 r##R##2 = first || nc <= 32 ? zero : _mm512_maskz_loadu_ps(m2, c##R + 32); \
+    __m512 r##R##3 = first || nc <= 48 ? zero : _mm512_maskz_loadu_ps(m3, c##R + 48);
+#define PR1_FMA(R) \
+    __m512 v##R = _mm512_set1_ps(a##R[kk]); \
+    r##R##0 = _mm512_fmadd_ps(v##R, b0, r##R##0); \
+    if (nc > 16) r##R##1 = _mm512_fmadd_ps(v##R, b1, r##R##1); \
+    if (nc > 32) r##R##2 = _mm512_fmadd_ps(v##R, b2, r##R##2); \
+    if (nc > 48) r##R##3 = _mm512_fmadd_ps(v##R, b3, r##R##3);
+#define PR1_STORE(R) do { \
+    if (bias) { \
+        __m512 vb = _mm512_set1_ps(bias[i + R]); \
+        r##R##0 = _mm512_add_ps(r##R##0, vb); \
+        if (nc > 16) r##R##1 = _mm512_add_ps(r##R##1, vb); \
+        if (nc > 32) r##R##2 = _mm512_add_ps(r##R##2, vb); \
+        if (nc > 48) r##R##3 = _mm512_add_ps(r##R##3, vb); \
+    } \
+    _mm512_mask_storeu_ps(c##R, m0, r##R##0); \
+    if (nc > 16) _mm512_mask_storeu_ps(c##R + 16, m1, r##R##1); \
+    if (nc > 32) _mm512_mask_storeu_ps(c##R + 32, m2, r##R##2); \
+    if (nc > 48) _mm512_mask_storeu_ps(c##R + 48, m3, r##R##3); \
+} while (0);
+#define PR1_STEP(ROWS, K) do { \
+    const int64_t kk = (K); \
+    const float *bp = B + kk * ldb; \
+    __m512 b0 = _mm512_loadu_ps(bp), b1 = _mm512_loadu_ps(bp + 16); \
+    __m512 b2 = _mm512_loadu_ps(bp + 32), b3 = _mm512_loadu_ps(bp + 48); \
+    ROWS(PR1_FMA) \
+} while (0)
+#define PR1_MASK_PANEL(ROWS, N) \
+    for (; i + N <= mc; i += N) { \
+        ROWS(PR1_INIT) \
+        for (int64_t kk = 0; kk < kc; ++kk) { \
+            const float *bp = B + kk * ldb; \
+            __m512 b0 = _mm512_maskz_loadu_ps(m0, bp); \
+            __m512 b1 = nc > 16 ? _mm512_maskz_loadu_ps(m1, bp + 16) : zero; \
+            __m512 b2 = nc > 32 ? _mm512_maskz_loadu_ps(m2, bp + 32) : zero; \
+            __m512 b3 = nc > 48 ? _mm512_maskz_loadu_ps(m3, bp + 48) : zero; \
+            ROWS(PR1_FMA) \
+        } \
+        ROWS(PR1_STORE) \
+    }
+
+/* Specialize the packed one-pass call with constant stride and no reload. */
+static inline __attribute__((always_inline)) RT_PR1_AVX512_FN void
+rt_pr1_full_panel(const float *restrict A, int64_t lda, const float *restrict B, int64_t ldb,
+                  float *restrict C, int64_t ldc, const float *bias, int64_t mc, int64_t kc, bool first, bool packed) {
+    const int nc = 64;
+    const __mmask16 m0 = 0xffff, m1 = 0xffff, m2 = 0xffff, m3 = 0xffff;
+    const __m512 zero = _mm512_setzero_ps();
     int64_t i = 0;
     for (; i + 6 <= mc; i += 6) {
-        const float *a0 = A + (i + 0) * lda, *a1 = A + (i + 1) * lda, *a2 = A + (i + 2) * lda;
-        const float *a3 = A + (i + 3) * lda, *a4 = A + (i + 4) * lda, *a5 = A + (i + 5) * lda;
-        __m512 r00 = vz, r01 = vz, r02 = vz, r03 = vz;
-        __m512 r10 = vz, r11 = vz, r12 = vz, r13 = vz;
-        __m512 r20 = vz, r21 = vz, r22 = vz, r23 = vz;
-        __m512 r30 = vz, r31 = vz, r32 = vz, r33 = vz;
-        __m512 r40 = vz, r41 = vz, r42 = vz, r43 = vz;
-        __m512 r50 = vz, r51 = vz, r52 = vz, r53 = vz;
-#define RT_PR1_PKSTEP(KIDX)                                                                                            \
-    do {                                                                                                               \
-        const float *bp = Bp + ((KIDX) << 6);                                                                          \
-        __m512 b0 = _mm512_load_ps(bp), b1 = _mm512_load_ps(bp + 16);                                                  \
-        __m512 b2 = _mm512_load_ps(bp + 32), b3 = _mm512_load_ps(bp + 48);                                             \
-        __m512 v0 = _mm512_set1_ps(a0[(KIDX)]);                                                                        \
-        r00 = _mm512_fmadd_ps(v0, b0, r00);                                                                            \
-        r01 = _mm512_fmadd_ps(v0, b1, r01);                                                                            \
-        r02 = _mm512_fmadd_ps(v0, b2, r02);                                                                            \
-        r03 = _mm512_fmadd_ps(v0, b3, r03);                                                                            \
-        __m512 v1 = _mm512_set1_ps(a1[(KIDX)]);                                                                        \
-        r10 = _mm512_fmadd_ps(v1, b0, r10);                                                                            \
-        r11 = _mm512_fmadd_ps(v1, b1, r11);                                                                            \
-        r12 = _mm512_fmadd_ps(v1, b2, r12);                                                                            \
-        r13 = _mm512_fmadd_ps(v1, b3, r13);                                                                            \
-        __m512 v2 = _mm512_set1_ps(a2[(KIDX)]);                                                                        \
-        r20 = _mm512_fmadd_ps(v2, b0, r20);                                                                            \
-        r21 = _mm512_fmadd_ps(v2, b1, r21);                                                                            \
-        r22 = _mm512_fmadd_ps(v2, b2, r22);                                                                            \
-        r23 = _mm512_fmadd_ps(v2, b3, r23);                                                                            \
-        __m512 v3 = _mm512_set1_ps(a3[(KIDX)]);                                                                        \
-        r30 = _mm512_fmadd_ps(v3, b0, r30);                                                                            \
-        r31 = _mm512_fmadd_ps(v3, b1, r31);                                                                            \
-        r32 = _mm512_fmadd_ps(v3, b2, r32);                                                                            \
-        r33 = _mm512_fmadd_ps(v3, b3, r33);                                                                            \
-        __m512 v4 = _mm512_set1_ps(a4[(KIDX)]);                                                                        \
-        r40 = _mm512_fmadd_ps(v4, b0, r40);                                                                            \
-        r41 = _mm512_fmadd_ps(v4, b1, r41);                                                                            \
-        r42 = _mm512_fmadd_ps(v4, b2, r42);                                                                            \
-        r43 = _mm512_fmadd_ps(v4, b3, r43);                                                                            \
-        __m512 v5 = _mm512_set1_ps(a5[(KIDX)]);                                                                        \
-        r50 = _mm512_fmadd_ps(v5, b0, r50);                                                                            \
-        r51 = _mm512_fmadd_ps(v5, b1, r51);                                                                            \
-        r52 = _mm512_fmadd_ps(v5, b2, r52);                                                                            \
-        r53 = _mm512_fmadd_ps(v5, b3, r53);                                                                            \
-    } while (0)
+        PR1_ROWS6(PR1_INIT)
         int64_t k = 0;
-        for (; k + 4 <= K; k += 4) {
-            if (k + 8 < K) {
-                _mm_prefetch((const char *)(Bp + ((k + 8) << 6)), _MM_HINT_T0);
-                _mm_prefetch((const char *)(Bp + ((k + 8) << 6) + 32), _MM_HINT_T0);
-            }
-            RT_PR1_PKSTEP(k);
-            RT_PR1_PKSTEP(k + 1);
-            RT_PR1_PKSTEP(k + 2);
-            RT_PR1_PKSTEP(k + 3);
+        for (; k + 2 <= kc; k += 2) {
+            PR1_STEP(PR1_ROWS6, k);
+            PR1_STEP(PR1_ROWS6, k + 1);
         }
-        for (; k < K; ++k) RT_PR1_PKSTEP(k);
-#undef RT_PR1_PKSTEP
-#define RT_PR1_PKST(R)                                                                                                 \
-    do {                                                                                                               \
-        float *cr = C + (i + (R)) * ldc;                                                                               \
-        if (bias) {                                                                                                    \
-            __m512 vb = _mm512_set1_ps(bias[co0 + i + (R)]);                                                           \
-            r##R##0 = _mm512_add_ps(r##R##0, vb);                                                                      \
-            r##R##1 = _mm512_add_ps(r##R##1, vb);                                                                      \
-            r##R##2 = _mm512_add_ps(r##R##2, vb);                                                                      \
-            r##R##3 = _mm512_add_ps(r##R##3, vb);                                                                      \
-        }                                                                                                              \
-        _mm512_storeu_ps(cr, r##R##0);                                                                                 \
-        _mm512_storeu_ps(cr + 16, r##R##1);                                                                            \
-        _mm512_storeu_ps(cr + 32, r##R##2);                                                                            \
-        _mm512_storeu_ps(cr + 48, r##R##3);                                                                            \
-    } while (0)
-        RT_PR1_PKST(0);
-        RT_PR1_PKST(1);
-        RT_PR1_PKST(2);
-        RT_PR1_PKST(3);
-        RT_PR1_PKST(4);
-        RT_PR1_PKST(5);
-#undef RT_PR1_PKST
+        for (; k < kc; ++k) PR1_STEP(PR1_ROWS6, k);
+        PR1_ROWS6(PR1_STORE)
     }
-    for (; i + 4 <= mc; i += 4) {
-        const float *a0 = A + (i + 0) * lda, *a1 = A + (i + 1) * lda;
-        const float *a2 = A + (i + 2) * lda, *a3 = A + (i + 3) * lda;
-        __m512 r00 = vz, r01 = vz, r02 = vz, r03 = vz;
-        __m512 r10 = vz, r11 = vz, r12 = vz, r13 = vz;
-        __m512 r20 = vz, r21 = vz, r22 = vz, r23 = vz;
-        __m512 r30 = vz, r31 = vz, r32 = vz, r33 = vz;
-        for (int64_t k = 0; k < K; ++k) {
-            const float *bp = Bp + (k << 6);
-            __m512 b0 = _mm512_load_ps(bp), b1 = _mm512_load_ps(bp + 16);
-            __m512 b2 = _mm512_load_ps(bp + 32), b3 = _mm512_load_ps(bp + 48);
-            __m512 v0 = _mm512_set1_ps(a0[k]), v1 = _mm512_set1_ps(a1[k]);
-            __m512 v2 = _mm512_set1_ps(a2[k]), v3 = _mm512_set1_ps(a3[k]);
-            r00 = _mm512_fmadd_ps(v0, b0, r00);
-            r01 = _mm512_fmadd_ps(v0, b1, r01);
-            r02 = _mm512_fmadd_ps(v0, b2, r02);
-            r03 = _mm512_fmadd_ps(v0, b3, r03);
-            r10 = _mm512_fmadd_ps(v1, b0, r10);
-            r11 = _mm512_fmadd_ps(v1, b1, r11);
-            r12 = _mm512_fmadd_ps(v1, b2, r12);
-            r13 = _mm512_fmadd_ps(v1, b3, r13);
-            r20 = _mm512_fmadd_ps(v2, b0, r20);
-            r21 = _mm512_fmadd_ps(v2, b1, r21);
-            r22 = _mm512_fmadd_ps(v2, b2, r22);
-            r23 = _mm512_fmadd_ps(v2, b3, r23);
-            r30 = _mm512_fmadd_ps(v3, b0, r30);
-            r31 = _mm512_fmadd_ps(v3, b1, r31);
-            r32 = _mm512_fmadd_ps(v3, b2, r32);
-            r33 = _mm512_fmadd_ps(v3, b3, r33);
-        }
-#define RT_PR1_PKST4(R)                                                                                                \
-    do {                                                                                                               \
-        float *cr = C + (i + (R)) * ldc;                                                                               \
-        if (bias) {                                                                                                    \
-            __m512 vb = _mm512_set1_ps(bias[co0 + i + (R)]);                                                           \
-            r##R##0 = _mm512_add_ps(r##R##0, vb);                                                                      \
-            r##R##1 = _mm512_add_ps(r##R##1, vb);                                                                      \
-            r##R##2 = _mm512_add_ps(r##R##2, vb);                                                                      \
-            r##R##3 = _mm512_add_ps(r##R##3, vb);                                                                      \
-        }                                                                                                              \
-        _mm512_storeu_ps(cr, r##R##0);                                                                                 \
-        _mm512_storeu_ps(cr + 16, r##R##1);                                                                            \
-        _mm512_storeu_ps(cr + 32, r##R##2);                                                                            \
-        _mm512_storeu_ps(cr + 48, r##R##3);                                                                            \
-    } while (0)
-        RT_PR1_PKST4(0);
-        RT_PR1_PKST4(1);
-        RT_PR1_PKST4(2);
-        RT_PR1_PKST4(3);
-#undef RT_PR1_PKST4
-    }
-    for (; i + 2 <= mc; i += 2) {
-        const float *a0 = A + i * lda, *a1 = A + (i + 1) * lda;
-        __m512 r00 = vz, r01 = vz, r02 = vz, r03 = vz;
-        __m512 r10 = vz, r11 = vz, r12 = vz, r13 = vz;
-        for (int64_t k = 0; k < K; ++k) {
-            const float *bp = Bp + (k << 6);
-            __m512 b0 = _mm512_loadu_ps(bp), b1 = _mm512_loadu_ps(bp + 16);
-            __m512 b2 = _mm512_loadu_ps(bp + 32), b3 = _mm512_loadu_ps(bp + 48);
-            __m512 v0 = _mm512_set1_ps(a0[k]), v1 = _mm512_set1_ps(a1[k]);
-            r00 = _mm512_fmadd_ps(v0, b0, r00);
-            r01 = _mm512_fmadd_ps(v0, b1, r01);
-            r02 = _mm512_fmadd_ps(v0, b2, r02);
-            r03 = _mm512_fmadd_ps(v0, b3, r03);
-            r10 = _mm512_fmadd_ps(v1, b0, r10);
-            r11 = _mm512_fmadd_ps(v1, b1, r11);
-            r12 = _mm512_fmadd_ps(v1, b2, r12);
-            r13 = _mm512_fmadd_ps(v1, b3, r13);
-        }
-        float *c0 = C + i * ldc, *c1 = C + (i + 1) * ldc;
-        if (bias) {
-            __m512 vb0 = _mm512_set1_ps(bias[co0 + i]), vb1 = _mm512_set1_ps(bias[co0 + i + 1]);
-            r00 = _mm512_add_ps(r00, vb0);
-            r01 = _mm512_add_ps(r01, vb0);
-            r02 = _mm512_add_ps(r02, vb0);
-            r03 = _mm512_add_ps(r03, vb0);
-            r10 = _mm512_add_ps(r10, vb1);
-            r11 = _mm512_add_ps(r11, vb1);
-            r12 = _mm512_add_ps(r12, vb1);
-            r13 = _mm512_add_ps(r13, vb1);
-        }
-        _mm512_storeu_ps(c0, r00);
-        _mm512_storeu_ps(c0 + 16, r01);
-        _mm512_storeu_ps(c0 + 32, r02);
-        _mm512_storeu_ps(c0 + 48, r03);
-        _mm512_storeu_ps(c1, r10);
-        _mm512_storeu_ps(c1 + 16, r11);
-        _mm512_storeu_ps(c1 + 32, r12);
-        _mm512_storeu_ps(c1 + 48, r13);
-    }
-    for (; i < mc; ++i) {
-        const float *a0 = A + i * lda;
-        __m512 r00 = vz, r01 = vz, r02 = vz, r03 = vz;
-        for (int64_t k = 0; k < K; ++k) {
-            const float *bp = Bp + (k << 6);
-            __m512 v0 = _mm512_set1_ps(a0[k]);
-            r00 = _mm512_fmadd_ps(v0, _mm512_loadu_ps(bp), r00);
-            r01 = _mm512_fmadd_ps(v0, _mm512_loadu_ps(bp + 16), r01);
-            r02 = _mm512_fmadd_ps(v0, _mm512_loadu_ps(bp + 32), r02);
-            r03 = _mm512_fmadd_ps(v0, _mm512_loadu_ps(bp + 48), r03);
-        }
-        float *c0 = C + i * ldc;
-        if (bias) {
-            __m512 vb = _mm512_set1_ps(bias[co0 + i]);
-            r00 = _mm512_add_ps(r00, vb);
-            r01 = _mm512_add_ps(r01, vb);
-            r02 = _mm512_add_ps(r02, vb);
-            r03 = _mm512_add_ps(r03, vb);
-        }
-        _mm512_storeu_ps(c0, r00);
-        _mm512_storeu_ps(c0 + 16, r01);
-        _mm512_storeu_ps(c0 + 32, r02);
-        _mm512_storeu_ps(c0 + 48, r03);
-    }
+    if (packed) { PR1_MASK_PANEL(PR1_ROWS4, 4) }
+    PR1_MASK_PANEL(PR1_ROWS2, 2)
+    PR1_MASK_PANEL(PR1_ROWS1, 1)
 }
+#undef PR1_STEP
 
-/* Accumulates C[0..mc, 0..nc) += A[0..mc, 0..kc) @ Bp[0..kc, 0..nc) for strided B or partial nc < 64. */
-static __attribute__((noinline)) RT_PR1_AVX512_FN void
-rt_pr1_gemm64_kc_avx512(const float *__restrict__ A, int64_t lda, const float *__restrict__ Bp, int64_t ldb,
-                        float *__restrict__ C, int64_t ldc, const float *__restrict__ bias, int64_t co0, int64_t mc,
-                        int64_t nc, int64_t kc, bool first_k, bool last_k) {
-    const int nv = (int)((nc + 15) >> 4);
-    const __mmask16 mlast = rt_pr1_m16(nc - (int64_t)(nv - 1) * 16);
-    const __mmask16 m0 = (nv == 1) ? mlast : (__mmask16)0xFFFFu;
-    const __mmask16 m1 = (nv == 2) ? mlast : (nv > 2 ? (__mmask16)0xFFFFu : (__mmask16)0u);
-    const __mmask16 m2 = (nv == 3) ? mlast : (nv > 3 ? (__mmask16)0xFFFFu : (__mmask16)0u);
-    const __mmask16 m3 = (nv == 4) ? mlast : (__mmask16)0u;
-    const __m512 vz = _mm512_setzero_ps();
+static inline __attribute__((always_inline)) RT_PR1_AVX512_FN void
+rt_pr1_masked(const float *restrict A, int64_t lda, const float *restrict B, int64_t ldb, float *restrict C,
+              int64_t ldc, const float *bias, int64_t mc, int nc, int64_t kc, bool first, __mmask16 last) {
+    const __m512 zero = _mm512_setzero_ps();
+    const __mmask16 m0 = nc == 16 ? last : 0xffff, m1 = nc == 32 ? last : 0xffff;
+    const __mmask16 m2 = nc == 48 ? last : 0xffff, m3 = last;
     int64_t i = 0;
+    PR1_MASK_PANEL(PR1_ROWS6, 6)
+    PR1_MASK_PANEL(PR1_ROWS1, 1)
+}
+#undef PR1_MASK_PANEL
+#undef PR1_INIT
+#undef PR1_STORE
+#undef PR1_FMA
+#undef PR1_ROWS6
+#undef PR1_ROWS4
+#undef PR1_ROWS2
+#undef PR1_ROWS1
+
+/* Resolve the vector count outside the inner loop, not once per K step. */
+static __attribute__((noinline)) RT_PR1_AVX512_FN void
+rt_pr1_panel_avx512(const float *restrict A, int64_t lda, const float *restrict B, int64_t ldb, float *restrict C,
+                    int64_t ldc, const float *bias, int64_t mc, int64_t nc, int64_t kc, bool first) {
     if (nc == 64) {
-        for (; i + 6 <= mc; i += 6) {
-            const float *a0 = A + (i + 0) * lda, *a1 = A + (i + 1) * lda, *a2 = A + (i + 2) * lda;
-            const float *a3 = A + (i + 3) * lda, *a4 = A + (i + 4) * lda, *a5 = A + (i + 5) * lda;
-            float *c0 = C + (i + 0) * ldc, *c1 = C + (i + 1) * ldc, *c2 = C + (i + 2) * ldc;
-            float *c3 = C + (i + 3) * ldc, *c4 = C + (i + 4) * ldc, *c5 = C + (i + 5) * ldc;
-            __m512 r00 = first_k ? vz : _mm512_loadu_ps(c0), r01 = first_k ? vz : _mm512_loadu_ps(c0 + 16);
-            __m512 r02 = first_k ? vz : _mm512_loadu_ps(c0 + 32), r03 = first_k ? vz : _mm512_loadu_ps(c0 + 48);
-            __m512 r10 = first_k ? vz : _mm512_loadu_ps(c1), r11 = first_k ? vz : _mm512_loadu_ps(c1 + 16);
-            __m512 r12 = first_k ? vz : _mm512_loadu_ps(c1 + 32), r13 = first_k ? vz : _mm512_loadu_ps(c1 + 48);
-            __m512 r20 = first_k ? vz : _mm512_loadu_ps(c2), r21 = first_k ? vz : _mm512_loadu_ps(c2 + 16);
-            __m512 r22 = first_k ? vz : _mm512_loadu_ps(c2 + 32), r23 = first_k ? vz : _mm512_loadu_ps(c2 + 48);
-            __m512 r30 = first_k ? vz : _mm512_loadu_ps(c3), r31 = first_k ? vz : _mm512_loadu_ps(c3 + 16);
-            __m512 r32 = first_k ? vz : _mm512_loadu_ps(c3 + 32), r33 = first_k ? vz : _mm512_loadu_ps(c3 + 48);
-            __m512 r40 = first_k ? vz : _mm512_loadu_ps(c4), r41 = first_k ? vz : _mm512_loadu_ps(c4 + 16);
-            __m512 r42 = first_k ? vz : _mm512_loadu_ps(c4 + 32), r43 = first_k ? vz : _mm512_loadu_ps(c4 + 48);
-            __m512 r50 = first_k ? vz : _mm512_loadu_ps(c5), r51 = first_k ? vz : _mm512_loadu_ps(c5 + 16);
-            __m512 r52 = first_k ? vz : _mm512_loadu_ps(c5 + 32), r53 = first_k ? vz : _mm512_loadu_ps(c5 + 48);
-#define RT_PR1_KSTEP64(KIDX)                                                                                           \
-    do {                                                                                                               \
-        const float *bp = Bp + (KIDX) * ldb;                                                                           \
-        __m512 b0 = _mm512_loadu_ps(bp), b1 = _mm512_loadu_ps(bp + 16);                                                \
-        __m512 b2 = _mm512_loadu_ps(bp + 32), b3 = _mm512_loadu_ps(bp + 48);                                           \
-        __m512 v0 = _mm512_set1_ps(a0[(KIDX)]);                                                                        \
-        r00 = _mm512_fmadd_ps(v0, b0, r00);                                                                            \
-        r01 = _mm512_fmadd_ps(v0, b1, r01);                                                                            \
-        r02 = _mm512_fmadd_ps(v0, b2, r02);                                                                            \
-        r03 = _mm512_fmadd_ps(v0, b3, r03);                                                                            \
-        __m512 v1 = _mm512_set1_ps(a1[(KIDX)]);                                                                        \
-        r10 = _mm512_fmadd_ps(v1, b0, r10);                                                                            \
-        r11 = _mm512_fmadd_ps(v1, b1, r11);                                                                            \
-        r12 = _mm512_fmadd_ps(v1, b2, r12);                                                                            \
-        r13 = _mm512_fmadd_ps(v1, b3, r13);                                                                            \
-        __m512 v2 = _mm512_set1_ps(a2[(KIDX)]);                                                                        \
-        r20 = _mm512_fmadd_ps(v2, b0, r20);                                                                            \
-        r21 = _mm512_fmadd_ps(v2, b1, r21);                                                                            \
-        r22 = _mm512_fmadd_ps(v2, b2, r22);                                                                            \
-        r23 = _mm512_fmadd_ps(v2, b3, r23);                                                                            \
-        __m512 v3 = _mm512_set1_ps(a3[(KIDX)]);                                                                        \
-        r30 = _mm512_fmadd_ps(v3, b0, r30);                                                                            \
-        r31 = _mm512_fmadd_ps(v3, b1, r31);                                                                            \
-        r32 = _mm512_fmadd_ps(v3, b2, r32);                                                                            \
-        r33 = _mm512_fmadd_ps(v3, b3, r33);                                                                            \
-        __m512 v4 = _mm512_set1_ps(a4[(KIDX)]);                                                                        \
-        r40 = _mm512_fmadd_ps(v4, b0, r40);                                                                            \
-        r41 = _mm512_fmadd_ps(v4, b1, r41);                                                                            \
-        r42 = _mm512_fmadd_ps(v4, b2, r42);                                                                            \
-        r43 = _mm512_fmadd_ps(v4, b3, r43);                                                                            \
-        __m512 v5 = _mm512_set1_ps(a5[(KIDX)]);                                                                        \
-        r50 = _mm512_fmadd_ps(v5, b0, r50);                                                                            \
-        r51 = _mm512_fmadd_ps(v5, b1, r51);                                                                            \
-        r52 = _mm512_fmadd_ps(v5, b2, r52);                                                                            \
-        r53 = _mm512_fmadd_ps(v5, b3, r53);                                                                            \
-    } while (0)
-            int64_t k = 0;
-            for (; k + 4 <= kc; k += 4) {
-                if (k + 8 < kc) {
-                    _mm_prefetch((const char *)(Bp + (k + 8) * ldb), _MM_HINT_T0);
-                    _mm_prefetch((const char *)(Bp + (k + 8) * ldb + 32), _MM_HINT_T0);
-                }
-                RT_PR1_KSTEP64(k);
-                RT_PR1_KSTEP64(k + 1);
-                RT_PR1_KSTEP64(k + 2);
-                RT_PR1_KSTEP64(k + 3);
-            }
-            for (; k < kc; ++k) RT_PR1_KSTEP64(k);
-#undef RT_PR1_KSTEP64
-#define RT_PR1_ST64K(R, CP)                                                                                            \
-    do {                                                                                                               \
-        if (last_k && bias) {                                                                                          \
-            __m512 vb = _mm512_set1_ps(bias[co0 + i + (R)]);                                                           \
-            r##R##0 = _mm512_add_ps(r##R##0, vb);                                                                      \
-            r##R##1 = _mm512_add_ps(r##R##1, vb);                                                                      \
-            r##R##2 = _mm512_add_ps(r##R##2, vb);                                                                      \
-            r##R##3 = _mm512_add_ps(r##R##3, vb);                                                                      \
-        }                                                                                                              \
-        _mm512_storeu_ps((CP), r##R##0);                                                                               \
-        _mm512_storeu_ps((CP) + 16, r##R##1);                                                                          \
-        _mm512_storeu_ps((CP) + 32, r##R##2);                                                                          \
-        _mm512_storeu_ps((CP) + 48, r##R##3);                                                                          \
-    } while (0)
-            RT_PR1_ST64K(0, c0);
-            RT_PR1_ST64K(1, c1);
-            RT_PR1_ST64K(2, c2);
-            RT_PR1_ST64K(3, c3);
-            RT_PR1_ST64K(4, c4);
-            RT_PR1_ST64K(5, c5);
-#undef RT_PR1_ST64K
-        }
-        /* Full-width 1..5 row tail keeping all 4 ZMM columns per row. */
-        for (; i + 2 <= mc; i += 2) {
-            const float *a0 = A + i * lda, *a1 = A + (i + 1) * lda;
-            float *c0 = C + i * ldc, *c1 = C + (i + 1) * ldc;
-            __m512 r00 = first_k ? vz : _mm512_loadu_ps(c0), r01 = first_k ? vz : _mm512_loadu_ps(c0 + 16);
-            __m512 r02 = first_k ? vz : _mm512_loadu_ps(c0 + 32), r03 = first_k ? vz : _mm512_loadu_ps(c0 + 48);
-            __m512 r10 = first_k ? vz : _mm512_loadu_ps(c1), r11 = first_k ? vz : _mm512_loadu_ps(c1 + 16);
-            __m512 r12 = first_k ? vz : _mm512_loadu_ps(c1 + 32), r13 = first_k ? vz : _mm512_loadu_ps(c1 + 48);
-            for (int64_t k = 0; k < kc; ++k) {
-                const float *bp = Bp + k * ldb;
-                __m512 b0 = _mm512_loadu_ps(bp), b1 = _mm512_loadu_ps(bp + 16);
-                __m512 b2 = _mm512_loadu_ps(bp + 32), b3 = _mm512_loadu_ps(bp + 48);
-                __m512 v0 = _mm512_set1_ps(a0[k]), v1 = _mm512_set1_ps(a1[k]);
-                r00 = _mm512_fmadd_ps(v0, b0, r00);
-                r01 = _mm512_fmadd_ps(v0, b1, r01);
-                r02 = _mm512_fmadd_ps(v0, b2, r02);
-                r03 = _mm512_fmadd_ps(v0, b3, r03);
-                r10 = _mm512_fmadd_ps(v1, b0, r10);
-                r11 = _mm512_fmadd_ps(v1, b1, r11);
-                r12 = _mm512_fmadd_ps(v1, b2, r12);
-                r13 = _mm512_fmadd_ps(v1, b3, r13);
-            }
-            if (last_k && bias) {
-                __m512 vb0 = _mm512_set1_ps(bias[co0 + i]), vb1 = _mm512_set1_ps(bias[co0 + i + 1]);
-                r00 = _mm512_add_ps(r00, vb0);
-                r01 = _mm512_add_ps(r01, vb0);
-                r02 = _mm512_add_ps(r02, vb0);
-                r03 = _mm512_add_ps(r03, vb0);
-                r10 = _mm512_add_ps(r10, vb1);
-                r11 = _mm512_add_ps(r11, vb1);
-                r12 = _mm512_add_ps(r12, vb1);
-                r13 = _mm512_add_ps(r13, vb1);
-            }
-            _mm512_storeu_ps(c0, r00);
-            _mm512_storeu_ps(c0 + 16, r01);
-            _mm512_storeu_ps(c0 + 32, r02);
-            _mm512_storeu_ps(c0 + 48, r03);
-            _mm512_storeu_ps(c1, r10);
-            _mm512_storeu_ps(c1 + 16, r11);
-            _mm512_storeu_ps(c1 + 32, r12);
-            _mm512_storeu_ps(c1 + 48, r13);
-        }
-        for (; i < mc; ++i) {
-            const float *a0 = A + i * lda;
-            float *c0 = C + i * ldc;
-            __m512 r00 = first_k ? vz : _mm512_loadu_ps(c0), r01 = first_k ? vz : _mm512_loadu_ps(c0 + 16);
-            __m512 r02 = first_k ? vz : _mm512_loadu_ps(c0 + 32), r03 = first_k ? vz : _mm512_loadu_ps(c0 + 48);
-            for (int64_t k = 0; k < kc; ++k) {
-                const float *bp = Bp + k * ldb;
-                __m512 v0 = _mm512_set1_ps(a0[k]);
-                r00 = _mm512_fmadd_ps(v0, _mm512_loadu_ps(bp), r00);
-                r01 = _mm512_fmadd_ps(v0, _mm512_loadu_ps(bp + 16), r01);
-                r02 = _mm512_fmadd_ps(v0, _mm512_loadu_ps(bp + 32), r02);
-                r03 = _mm512_fmadd_ps(v0, _mm512_loadu_ps(bp + 48), r03);
-            }
-            if (last_k && bias) {
-                __m512 vb = _mm512_set1_ps(bias[co0 + i]);
-                r00 = _mm512_add_ps(r00, vb);
-                r01 = _mm512_add_ps(r01, vb);
-                r02 = _mm512_add_ps(r02, vb);
-                r03 = _mm512_add_ps(r03, vb);
-            }
-            _mm512_storeu_ps(c0, r00);
-            _mm512_storeu_ps(c0 + 16, r01);
-            _mm512_storeu_ps(c0 + 32, r02);
-            _mm512_storeu_ps(c0 + 48, r03);
-        }
+        if (first && ldb == 64 && !((uintptr_t)B & 63u))
+            rt_pr1_full_panel(A, lda, __builtin_assume_aligned(B, 64), 64, C, ldc, bias, mc, kc, true, true);
+        else rt_pr1_full_panel(A, lda, B, ldb, C, ldc, bias, mc, kc, first, false);
         return;
     }
-    /* Masked partial panel width (1 <= nc < 64) with 6-row strips. */
-    for (; i + 6 <= mc; i += 6) {
-        const float *a0 = A + (i + 0) * lda, *a1 = A + (i + 1) * lda, *a2 = A + (i + 2) * lda;
-        const float *a3 = A + (i + 3) * lda, *a4 = A + (i + 4) * lda, *a5 = A + (i + 5) * lda;
-        float *c0 = C + (i + 0) * ldc, *c1 = C + (i + 1) * ldc, *c2 = C + (i + 2) * ldc;
-        float *c3 = C + (i + 3) * ldc, *c4 = C + (i + 4) * ldc, *c5 = C + (i + 5) * ldc;
-        __m512 r00 = first_k ? vz : _mm512_maskz_loadu_ps(m0, c0);
-        __m512 r01 = (first_k || nv < 2) ? vz : _mm512_maskz_loadu_ps(m1, c0 + 16);
-        __m512 r02 = (first_k || nv < 3) ? vz : _mm512_maskz_loadu_ps(m2, c0 + 32);
-        __m512 r03 = (first_k || nv < 4) ? vz : _mm512_maskz_loadu_ps(m3, c0 + 48);
-        __m512 r10 = first_k ? vz : _mm512_maskz_loadu_ps(m0, c1);
-        __m512 r11 = (first_k || nv < 2) ? vz : _mm512_maskz_loadu_ps(m1, c1 + 16);
-        __m512 r12 = (first_k || nv < 3) ? vz : _mm512_maskz_loadu_ps(m2, c1 + 32);
-        __m512 r13 = (first_k || nv < 4) ? vz : _mm512_maskz_loadu_ps(m3, c1 + 48);
-        __m512 r20 = first_k ? vz : _mm512_maskz_loadu_ps(m0, c2);
-        __m512 r21 = (first_k || nv < 2) ? vz : _mm512_maskz_loadu_ps(m1, c2 + 16);
-        __m512 r22 = (first_k || nv < 3) ? vz : _mm512_maskz_loadu_ps(m2, c2 + 32);
-        __m512 r23 = (first_k || nv < 4) ? vz : _mm512_maskz_loadu_ps(m3, c2 + 48);
-        __m512 r30 = first_k ? vz : _mm512_maskz_loadu_ps(m0, c3);
-        __m512 r31 = (first_k || nv < 2) ? vz : _mm512_maskz_loadu_ps(m1, c3 + 16);
-        __m512 r32 = (first_k || nv < 3) ? vz : _mm512_maskz_loadu_ps(m2, c3 + 32);
-        __m512 r33 = (first_k || nv < 4) ? vz : _mm512_maskz_loadu_ps(m3, c3 + 48);
-        __m512 r40 = first_k ? vz : _mm512_maskz_loadu_ps(m0, c4);
-        __m512 r41 = (first_k || nv < 2) ? vz : _mm512_maskz_loadu_ps(m1, c4 + 16);
-        __m512 r42 = (first_k || nv < 3) ? vz : _mm512_maskz_loadu_ps(m2, c4 + 32);
-        __m512 r43 = (first_k || nv < 4) ? vz : _mm512_maskz_loadu_ps(m3, c4 + 48);
-        __m512 r50 = first_k ? vz : _mm512_maskz_loadu_ps(m0, c5);
-        __m512 r51 = (first_k || nv < 2) ? vz : _mm512_maskz_loadu_ps(m1, c5 + 16);
-        __m512 r52 = (first_k || nv < 3) ? vz : _mm512_maskz_loadu_ps(m2, c5 + 32);
-        __m512 r53 = (first_k || nv < 4) ? vz : _mm512_maskz_loadu_ps(m3, c5 + 48);
-        for (int64_t k = 0; k < kc; ++k) {
-            const float *bp = Bp + k * ldb;
-            __m512 b0 = _mm512_maskz_loadu_ps(m0, bp);
-            __m512 b1 = nv >= 2 ? _mm512_maskz_loadu_ps(m1, bp + 16) : vz;
-            __m512 b2 = nv >= 3 ? _mm512_maskz_loadu_ps(m2, bp + 32) : vz;
-            __m512 b3 = nv >= 4 ? _mm512_maskz_loadu_ps(m3, bp + 48) : vz;
-#define RT_PR1_PM(R, AV)                                                                                               \
-    do {                                                                                                               \
-        r##R##0 = _mm512_fmadd_ps((AV), b0, r##R##0);                                                                  \
-        if (nv >= 2) r##R##1 = _mm512_fmadd_ps((AV), b1, r##R##1);                                                     \
-        if (nv >= 3) r##R##2 = _mm512_fmadd_ps((AV), b2, r##R##2);                                                     \
-        if (nv >= 4) r##R##3 = _mm512_fmadd_ps((AV), b3, r##R##3);                                                     \
-    } while (0)
-            RT_PR1_PM(0, _mm512_set1_ps(a0[k]));
-            RT_PR1_PM(1, _mm512_set1_ps(a1[k]));
-            RT_PR1_PM(2, _mm512_set1_ps(a2[k]));
-            RT_PR1_PM(3, _mm512_set1_ps(a3[k]));
-            RT_PR1_PM(4, _mm512_set1_ps(a4[k]));
-            RT_PR1_PM(5, _mm512_set1_ps(a5[k]));
-#undef RT_PR1_PM
-        }
-#define RT_PR1_PST(R, CP)                                                                                              \
-    do {                                                                                                               \
-        if (last_k && bias) {                                                                                          \
-            __m512 vb = _mm512_set1_ps(bias[co0 + i + (R)]);                                                           \
-            r##R##0 = _mm512_add_ps(r##R##0, vb);                                                                      \
-            if (nv >= 2) r##R##1 = _mm512_add_ps(r##R##1, vb);                                                         \
-            if (nv >= 3) r##R##2 = _mm512_add_ps(r##R##2, vb);                                                         \
-            if (nv >= 4) r##R##3 = _mm512_add_ps(r##R##3, vb);                                                         \
-        }                                                                                                              \
-        _mm512_mask_storeu_ps((CP), m0, r##R##0);                                                                      \
-        if (nv >= 2) _mm512_mask_storeu_ps((CP) + 16, m1, r##R##1);                                                    \
-        if (nv >= 3) _mm512_mask_storeu_ps((CP) + 32, m2, r##R##2);                                                    \
-        if (nv >= 4) _mm512_mask_storeu_ps((CP) + 48, m3, r##R##3);                                                    \
-    } while (0)
-        RT_PR1_PST(0, c0);
-        RT_PR1_PST(1, c1);
-        RT_PR1_PST(2, c2);
-        RT_PR1_PST(3, c3);
-        RT_PR1_PST(4, c4);
-        RT_PR1_PST(5, c5);
-#undef RT_PR1_PST
-    }
-    for (; i < mc; ++i) {
-        const float *a0 = A + i * lda;
-        float *c0 = C + i * ldc;
-        __m512 r00 = first_k ? vz : _mm512_maskz_loadu_ps(m0, c0);
-        __m512 r01 = (first_k || nv < 2) ? vz : _mm512_maskz_loadu_ps(m1, c0 + 16);
-        __m512 r02 = (first_k || nv < 3) ? vz : _mm512_maskz_loadu_ps(m2, c0 + 32);
-        __m512 r03 = (first_k || nv < 4) ? vz : _mm512_maskz_loadu_ps(m3, c0 + 48);
-        for (int64_t k = 0; k < kc; ++k) {
-            const float *bp = Bp + k * ldb;
-            __m512 v0 = _mm512_set1_ps(a0[k]);
-            r00 = _mm512_fmadd_ps(v0, _mm512_maskz_loadu_ps(m0, bp), r00);
-            if (nv >= 2) r01 = _mm512_fmadd_ps(v0, _mm512_maskz_loadu_ps(m1, bp + 16), r01);
-            if (nv >= 3) r02 = _mm512_fmadd_ps(v0, _mm512_maskz_loadu_ps(m2, bp + 32), r02);
-            if (nv >= 4) r03 = _mm512_fmadd_ps(v0, _mm512_maskz_loadu_ps(m3, bp + 48), r03);
-        }
-        if (last_k && bias) {
-            __m512 vb = _mm512_set1_ps(bias[co0 + i]);
-            r00 = _mm512_add_ps(r00, vb);
-            if (nv >= 2) r01 = _mm512_add_ps(r01, vb);
-            if (nv >= 3) r02 = _mm512_add_ps(r02, vb);
-            if (nv >= 4) r03 = _mm512_add_ps(r03, vb);
-        }
-        _mm512_mask_storeu_ps(c0, m0, r00);
-        if (nv >= 2) _mm512_mask_storeu_ps(c0 + 16, m1, r01);
-        if (nv >= 3) _mm512_mask_storeu_ps(c0 + 32, m2, r02);
-        if (nv >= 4) _mm512_mask_storeu_ps(c0 + 48, m3, r03);
-    }
+    __mmask16 last = rt_pr1_m16(1 + ((nc - 1) & 15));
+    if (nc <= 16) rt_pr1_masked(A, lda, B, ldb, C, ldc, bias, mc, 16, kc, first, last);
+    else if (nc <= 32) rt_pr1_masked(A, lda, B, ldb, C, ldc, bias, mc, 32, kc, first, last);
+    else if (nc <= 48) rt_pr1_masked(A, lda, B, ldb, C, ldc, bias, mc, 48, kc, first, last);
+    else rt_pr1_masked(A, lda, B, ldb, C, ldc, bias, mc, 64, kc, first, last);
 }
 #endif
 
-static inline void rt_pr1_gemm_blocked_f32(const float *A, int64_t lda, const float *B, int64_t ldb, float *C,
+static inline void rt_pr1_gemm_kc_step_f32(const float *A, int64_t lda, const float *B, int64_t ldb, float *C,
                                            int64_t ldc, const float *bias, int64_t co0, int64_t mc, int64_t nc,
-                                           int64_t K) {
+                                           int64_t kc, bool first, bool last) {
+    const float *bv = last && bias ? bias + co0 : NULL;
 #if RT_PR1_CAN_AVX512
     if (rt_pr1_has_avx512()) {
-        if (nc == 64 && ldb == 64 && K <= 2048 && (((uintptr_t)B) & 63u) == 0u) {
-            rt_pr1_gemm64_packed_1pass_avx512(A, lda, B, C, ldc, bias, co0, mc, K);
-            return;
-        }
-        if (nc <= 64 && K <= 2048) {
-            rt_pr1_gemm64_kc_avx512(A, lda, B, ldb, C, ldc, bias, co0, mc, nc, K, true, true);
-            return;
-        }
-        const int64_t KC = 512;
-        for (int64_t j0 = 0; j0 < nc; j0 += 64) {
-            int64_t nj = nc - j0 < 64 ? nc - j0 : 64;
-            for (int64_t k0 = 0; k0 < K; k0 += KC) {
-                int64_t kc = K - k0 < KC ? K - k0 : KC;
-                rt_pr1_gemm64_kc_avx512(A + k0, lda, B + k0 * ldb + j0, ldb, C + j0, ldc, bias, co0, mc, nj, kc,
-                                        k0 == 0, k0 + kc >= K);
-            }
-        }
+        rt_pr1_panel_avx512(A, lda, B, ldb, C, ldc, bv, mc, nc, kc, first);
         return;
     }
 #endif
-    rt_pr1_zero_tile_f32(C, ldc, mc, nc);
-    const int64_t KC = 512;
-    for (int64_t k0 = 0; k0 < K; k0 += KC) {
-        int64_t kc = K - k0 < KC ? K - k0 : KC;
-        rt_pr1_gemm_acc_scalar_f32(A + k0, lda, B + k0 * ldb, ldb, C, ldc, mc, nc, kc);
-    }
-    rt_pr1_add_bias_tile_f32(C, ldc, bias, co0, mc, nc);
-}
-
-/* Shared K-tiled GEMM step (AVX-512 or scalar fallback) for Conv1d and Conv2d K > 2048. */
-static inline void rt_pr1_gemm_kc_step_f32(const float *A, int64_t lda, const float *Bp, int64_t ldb, float *C,
-                                           int64_t ldc, const float *bias, int64_t co0, int64_t mc, int64_t nc,
-                                           int64_t kc, bool first_k, bool last_k) {
-#if RT_PR1_CAN_AVX512
-    if (rt_pr1_has_avx512()) {
-        rt_pr1_gemm64_kc_avx512(A, lda, Bp, ldb, C, ldc, bias, co0, mc, nc, kc, first_k, last_k);
-        return;
-    }
-#endif
-    if (first_k) rt_pr1_zero_tile_f32(C, ldc, mc, nc);
-    rt_pr1_gemm_acc_scalar_f32(A, lda, Bp, ldb, C, ldc, mc, nc, kc);
-    if (last_k) rt_pr1_add_bias_tile_f32(C, ldc, bias, co0, mc, nc);
+    (void)pr1_as_gemm(A, lda, B, ldb, C, ldc, bv, bv != NULL, mc, nc, kc, first);
 }
 
 /* ---- 1. CPU_PAD_1D ------------------------------------------------------- */
@@ -1312,9 +890,7 @@ static bool rt_pr1_scan_nf_2d(const float *w, int64_t Cout, int64_t Cin, int64_t
 typedef struct {
     const float *x, *w, *bias;
     float *y;
-    int64_t B, Cin, Lin, Cout, K, Lout, stride, pad, groups, o_lo, o_hi, ntiles;
-    float *col_buf;
-    size_t col_stride;
+    int64_t B, Cin, Lin, K, Lout, stride, pad, o_lo, o_hi;
     const RtPr1Nf1d *nf_bounds;
 } RtPr1Conv1dArgs;
 
@@ -1332,16 +908,44 @@ static RT_PR1_AVX512_FN int64_t rt_pr1_conv1d_dw_interior_avx512(const float *xr
     return o;
 }
 
-static RT_PR1_AVX512_FN void rt_pr1_im2col_1d_s2_avx512(const float *p, float *dst, int64_t nc, int64_t avail_src) {
-    const __m512i even_idx = _mm512_setr_epi32(0, 2, 4, 6, 8, 10, 12, 14, 16, 18, 20, 22, 24, 26, 28, 30);
-    int64_t j = 0;
-    /* Each iteration reads p[2*j .. 2*j + 31], so require 2*(j + 16) <= avail_src to avoid any over-read! */
-    for (; j + 16 <= nc && 2 * (j + 16) <= avail_src; j += 16) {
-        __m512 v0 = _mm512_loadu_ps(p + 2 * j);
-        __m512 v1 = _mm512_loadu_ps(p + 2 * j + 16);
-        _mm512_storeu_ps(dst + j, _mm512_permutex2var_ps(v0, even_idx, v1));
+/* Reuse spatial indices across every non-overlapping patch row and channel. */
+static RT_PR1_AVX512_FN void rt_pr1_patch(const int64_t *v, const float *x, float *col, int64_t wo,
+                                          int64_t s0, int64_t nc, int64_t k0, int64_t kc) {
+    int32_t offsets[64] = {0};
+    for (int j = 0; j < nc; ++j)
+        offsets[j] = (int32_t)(((s0 + j) / wo) * v[7] * v[3] + ((s0 + j) % wo) * v[8]);
+    int64_t area = v[5] * v[6], ci = k0 / area, r = k0 % area / v[6], c = k0 % v[6];
+    /* Each butterfly swaps the low row/column bits into the other high bit.
+     * Four rounds transpose a 16x16 patch. Mask only the final stores. */
+    if (v[6] == 16 && !c && kc % 16 == 0) {
+        const __m512i even = _mm512_setr_epi32(0, 2, 4, 6, 8, 10, 12, 14, 16, 18, 20, 22, 24, 26, 28, 30);
+        for (int64_t i = 0; i < kc; i += 16, col += 16 * nc) {
+            const float *row = x + (ci * v[2] + r) * v[3];
+            for (int j = 0; j < nc; j += 16) {
+                __m512 t[2][16];
+                for (int q = 0; q < 16; ++q) t[0][q] = _mm512_loadu_ps(row + offsets[j + q]);
+#pragma GCC unroll 4
+                for (int p = 0; p < 4; ++p)
+#pragma GCC unroll 8
+                    for (int q = 0; q < 8; ++q) {
+                        __m512 a = t[p & 1][2 * q], b = t[p & 1][2 * q + 1];
+                        t[!(p & 1)][q] = _mm512_permutex2var_ps(a, even, b);
+                        t[!(p & 1)][q + 8] = _mm512_permutex2var_ps(a, _mm512_add_epi32(even, _mm512_set1_epi32(1)), b);
+                    }
+                for (int q = 0; q < 16; ++q) _mm512_mask_storeu_ps(col + q * nc + j, rt_pr1_m16(nc - j), t[0][q]);
+            }
+            if (++r == v[5]) { r = 0; ++ci; }
+        }
+        return;
     }
-    for (; j < nc; ++j) dst[j] = p[2 * j];
+    for (int64_t i = 0; i < kc; ++i, col += nc) {
+        const float *row = x + (ci * v[2] + r) * v[3] + c;
+        for (int j = 0; j < nc; j += 16) {
+            __m512 z = _mm512_i32gather_ps(_mm512_loadu_si512(offsets + j), row, 4);
+            _mm512_mask_storeu_ps(col + j, rt_pr1_m16(nc - j), z);
+        }
+        if (++c == v[6]) { c = 0; if (++r == v[5]) { r = 0; ++ci; } }
+    }
 }
 #endif
 
@@ -1393,109 +997,227 @@ static void rt_pr1_conv1d_dw_worker(void *arg, int tid, int nt) {
     }
 }
 
-static inline void rt_pr1_im2col_1d_strip(const float *xb, int64_t Cin, int64_t Lin, int64_t K, int64_t stride,
-                                          int64_t pad, int64_t o0, int64_t nc, int64_t k0, int64_t kc, float *col) {
-    (void)Cin;
-    bool use_avx512 = rt_pr1_has_avx512();
-    int64_t ci = k0 / K, k = k0 - ci * K;
-    for (int64_t r = 0; r < kc; ++r) {
-        const float *xr = xb + ci * Lin;
-        float *dst = col + r * nc;
-        int64_t base0 = o0 * stride - pad + k;
-        if (stride == 1) {
-            if (base0 >= 0 && base0 + nc <= Lin) {
-                memcpy(dst, xr + base0, (size_t)nc * sizeof(float));
-            } else {
-                for (int64_t j = 0; j < nc; ++j) {
-                    int64_t ix = base0 + j;
-                    dst[j] = (uint64_t)ix < (uint64_t)Lin ? xr[ix] : 0.0f;
-                }
-            }
-        } else if (base0 >= 0 && base0 + (nc - 1) * stride < Lin) {
-            if (stride == 2) {
-                const float *p = xr + base0;
-                int64_t avail_src = Lin - base0;
 #if RT_PR1_CAN_AVX512
-                if (use_avx512 && nc >= 16 && avail_src >= 32) rt_pr1_im2col_1d_s2_avx512(p, dst, nc, avail_src);
-                else
-#else
-                (void)use_avx512;
-                (void)avail_src;
-#endif
-                    for (int64_t j = 0; j < nc; ++j) dst[j] = p[2 * j];
-            } else {
-                for (int64_t j = 0; j < nc; ++j) dst[j] = xr[base0 + j * stride];
-            }
-        } else {
-            for (int64_t j = 0; j < nc; ++j) {
-                int64_t ix = base0 + j * stride;
-                dst[j] = (uint64_t)ix < (uint64_t)Lin ? xr[ix] : 0.0f;
-            }
-        }
-        if (++k == K) {
-            k = 0;
-            ++ci;
-        }
-    }
-}
-
-static void rt_pr1_conv1d_dense_worker(void *arg, int tid, int nt) {
-    const RtPr1Conv1dArgs *a = (const RtPr1Conv1dArgs *)arg;
-    const int64_t NTILE = 64, KC = 2048;
-    Pr1Range rg = rt_pr1_range(a->B * a->ntiles, tid, nt);
-    int64_t KK = a->Cin * a->K;
-    float *col = a->col_buf + (size_t)tid * a->col_stride;
-    for (int64_t job = rg.r0; job < rg.r1; ++job) {
-        int64_t b = job / a->ntiles, ti = job - b * a->ntiles;
-        int64_t o0 = ti * NTILE;
-        int64_t nc = a->Lout - o0 < NTILE ? a->Lout - o0 : NTILE;
-        const float *xb = a->x + b * a->Cin * a->Lin;
-        float *yb = a->y + b * a->Cout * a->Lout + o0;
-        if (a->K == 1 && a->stride == 1 && a->pad == 0) {
-            rt_pr1_gemm_blocked_f32(a->w, KK, xb + o0, a->Lin, yb, a->Lout, a->bias, 0, a->Cout, nc, KK);
-        } else if (KK <= KC) {
-            rt_pr1_im2col_1d_strip(xb, a->Cin, a->Lin, a->K, a->stride, a->pad, o0, nc, 0, KK, col);
-            rt_pr1_gemm_blocked_f32(a->w, KK, col, nc, yb, a->Lout, a->bias, 0, a->Cout, nc, KK);
-        } else {
-            for (int64_t k0 = 0; k0 < KK; k0 += KC) {
-                int64_t kc = KK - k0 < KC ? KK - k0 : KC;
-                rt_pr1_im2col_1d_strip(xb, a->Cin, a->Lin, a->K, a->stride, a->pad, o0, nc, k0, kc, col);
-                rt_pr1_gemm_kc_step_f32(a->w + k0, KK, col, nc, yb, a->Lout, a->bias, 0, a->Cout, nc, kc, k0 == 0,
-                                        k0 + kc >= KK);
-            }
-        }
-    }
-}
-
-static void rt_pr1_conv1d_sparse_worker(void *arg, int tid, int nt) {
-    const RtPr1Conv1dArgs *a = (const RtPr1Conv1dArgs *)arg;
-    Pr1Range rg = rt_pr1_range(a->B * a->Cout, tid, nt);
-    int64_t Lin = a->Lin, Lout = a->Lout, K = a->K, st = a->stride, pad = a->pad, Cin = a->Cin;
-    for (int64_t job = rg.r0; job < rg.r1; ++job) {
-        int64_t b = job / a->Cout, co = job - b * a->Cout;
-        const float *xb = a->x + b * Cin * Lin, *wco = a->w + co * Cin * K;
-        float *yb = a->y + (b * a->Cout + co) * Lout;
-        float bv = a->bias ? a->bias[co] : 0.0f;
-        int64_t nf_lo = a->nf_bounds ? a->nf_bounds[co].lo : K;
-        int64_t nf_hi = a->nf_bounds ? a->nf_bounds[co].hi : -1;
-        bool has_nf = nf_hi >= 0;
-        for (int64_t o = 0; o < Lout; ++o) {
-            int64_t base = o * st - pad;
-            int64_t k0 = base < 0 ? -base : 0, k1 = Lin - base < K ? Lin - base : K;
-            if (__builtin_expect(has_nf && (k0 >= k1 || nf_lo < k0 || nf_hi >= k1), 0)) {
-                yb[o] = (float)NAN;
-                continue;
-            }
-            float acc = 0.0f;
-            if (k0 < k1) {
-                int64_t len = k1 - k0, xoff = base + k0;
-                for (int64_t ci = 0; ci < Cin; ++ci) {
-                    const float *xr = xb + ci * Lin + xoff, *wr = wco + ci * K + k0;
-                    for (int64_t j = 0; j < len; ++j) acc += xr[j] * wr[j];
+/* Small inputs and large, partly padded filters: gather weights for 16 output
+ * columns at a time. For each lane the input order is the original tap order.
+ * Masked arithmetic must skip, not zero-multiply, omitted non-finite inputs. */
+static RT_PR1_AVX512_FN void rt_pr1_sparse_vec(const int64_t *v, const float *x, const float *w, float *y,
+                                              int64_t ho, int64_t wo, float bias) {
+    const __m512i lane = _mm512_setr_epi32(0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15);
+    const __m512i step = _mm512_mullo_epi32(lane, _mm512_set1_epi32((int)v[8]));
+    for (int64_t r = 0; r < ho; ++r) {
+        for (int64_t j = 0; j < wo; j += 16) {
+            __mmask16 mask = rt_pr1_m16(wo - j);
+            __m512i col = _mm512_sub_epi32(_mm512_set1_epi32((int)(v[10] - j * v[8])), step);
+            __m512 sum = _mm512_setzero_ps();
+            for (int64_t ci = 0; ci < v[1]; ++ci) {
+                for (int64_t iy = 0; iy < v[2]; ++iy) {
+                    int64_t k = iy + v[9] - r * v[7];
+                    if ((uint64_t)k >= (uint64_t)v[5]) continue;
+                    const float *wr = w + (ci * v[5] + k) * v[6];
+                    for (int64_t ix = 0; ix < v[3]; ++ix) {
+                        __m512i idx = _mm512_add_epi32(col, _mm512_set1_epi32((int)ix));
+                        __mmask16 m = mask & _mm512_cmplt_epu32_mask(idx, _mm512_set1_epi32((int)v[6]));
+                        __m512 b = _mm512_mask_i32gather_ps(_mm512_setzero_ps(), m, idx, wr, 4);
+                        __m512 a = _mm512_set1_ps(x[(ci * v[2] + iy) * v[3] + ix]);
+                        sum = _mm512_mask_add_ps(sum, m, sum, _mm512_maskz_mul_ps(m, a, b));
+                    }
                 }
             }
-            yb[o] = acc + bv;
+            _mm512_mask_storeu_ps(y + r * wo + j, mask, _mm512_add_ps(sum, _mm512_set1_ps(bias)));
         }
+    }
+}
+#endif
+
+/* Shared validated geometry: Conv1d is a one-row Conv2d. Workers borrow v and
+ * the optional NF tables only for the duration of synchronous dispatch. */
+typedef struct {
+    const float *x, *w, *bias;
+    float *y, *col;
+    const int64_t *v;
+    int64_t hout, wout, col_stride, co_tile;
+    const RtPr1Nf1d *nf1;
+    const RtPr1Nf2d *nf2;
+    bool one_d, by_co;
+} RtPr1ConvArgs;
+
+extern __attribute__((visibility("hidden"))) int64_t pr1_as_sparse(
+    const float *, const float *, float *, const uint8_t *, int64_t, const uint8_t *, int64_t, int64_t, int64_t, float);
+extern __attribute__((visibility("hidden"))) int64_t pr1_as_pack(
+    const float *, float *, const uint8_t *, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t);
+
+static void rt_pr1_sparse_worker(void *arg, int tid, int nt) {
+    const RtPr1ConvArgs *a = arg;
+    const int64_t *v = a->v;
+    Pr1Range rg = rt_pr1_range(v[0] * v[4], tid, nt);
+    for (int64_t job = rg.r0; job < rg.r1; ++job) {
+        int64_t b = job / v[4], co = job % v[4];
+        RtPr1Nf2d box = {0, -1, 0, -1};
+        if (a->nf2) box = a->nf2[co];
+        if (a->nf1 && a->nf1[co].hi >= 0) box = (RtPr1Nf2d){0, 0, a->nf1[co].lo, a->nf1[co].hi};
+        const float *x = a->x + b * v[1] * v[2] * v[3], *w = a->w + co * v[1] * v[5] * v[6];
+        float *y = a->y + job * a->hout * a->wout, bv = a->bias ? a->bias[co] : 0.0f;
+#if RT_PR1_CAN_AVX512
+        if (box.kh_hi < 0 && a->wout >= 8 && v[2] * v[3] <= 64 && v[6] <= INT32_MAX - 64 &&
+            v[9] < v[5] && v[10] < v[6] &&
+            (v[7] != 1 || v[8] != 1 || v[9] != v[5] - 1 || v[10] != v[6] - 1) && rt_pr1_has_avx512()) {
+            rt_pr1_sparse_vec(v, x, w, y, a->hout, a->wout, bv);
+            continue;
+        }
+#endif
+        (void)pr1_as_sparse(x, w, y, (const uint8_t *)v, 88, (const uint8_t *)&box, sizeof(box),
+                            a->hout, a->wout, bv);
+    }
+}
+
+#if RT_PR1_CAN_AVX512
+/* Gather a strided 1D strip without ever forming a pointer before the row.
+ * The caller checks that all live offsets fit a signed gather index. */
+static RT_PR1_AVX512_FN void rt_pr1_pack_line(const int64_t *v, const float *x, float *col, int64_t s0,
+                                             int64_t nc, int64_t k0, int64_t kc) {
+    const int64_t kw = v[6], w = v[3], sw = v[8], x0 = s0 * sw - v[10];
+    const __m512i lane = _mm512_setr_epi32(0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15);
+    const __m512i step = _mm512_mullo_epi32(lane, _mm512_set1_epi32((int)sw));
+    int64_t k = k0 % kw;
+    const float *row = x + (k0 / kw) * w;
+    for (int64_t r = 0; r < kc; ++r, col += nc) {
+        int64_t start = x0 + k;
+        if (sw == 2 && start >= 0 && w - start >= 2 * nc && !(nc % 16) && k + 1 < kw && r + 1 < kc) {
+            /* Extract two adjacent filter taps from the same pair of cache lines. */
+            for (int64_t j = 0; j < nc; j += 16) {
+                const float *p = row + start + 2 * j;
+                __m512 a = _mm512_loadu_ps(p), b = _mm512_loadu_ps(p + 16);
+                _mm512_storeu_ps(col + j, _mm512_permutex2var_ps(a, step, b));
+                __m512i odd = _mm512_add_epi32(step, _mm512_set1_epi32(1));
+                _mm512_storeu_ps(col + nc + j, _mm512_permutex2var_ps(a, odd, b));
+            }
+            ++k; ++r; col += nc;
+        } else if ((sw == 2 || sw == 3) && start >= 0 && w - start >= sw * nc) {
+            int64_t j = 0;
+            for (; j + 16 <= nc; j += 16) {
+                const float *p = row + start + j * sw;
+                __m512 z = _mm512_permutex2var_ps(_mm512_loadu_ps(p), step, _mm512_loadu_ps(p + 16));
+                if (sw == 3) z = _mm512_mask_permutexvar_ps(z, 0xf800, step, _mm512_loadu_ps(p + 32));
+                _mm512_storeu_ps(col + j, z);
+            }
+            for (; j < nc; ++j) col[j] = row[start + j * sw];
+        } else {
+            for (int64_t j = 0; j < nc; j += 16) {
+                __mmask16 mask = rt_pr1_m16(nc - j);
+                __m512i ix = _mm512_add_epi32(step, _mm512_set1_epi32((int)(start + j * sw)));
+                __mmask16 live = mask & _mm512_cmplt_epu32_mask(ix, _mm512_set1_epi32((int)w));
+                _mm512_mask_storeu_ps(col + j, mask, _mm512_mask_i32gather_ps(_mm512_setzero_ps(), live, ix, row, 4));
+            }
+        }
+        if (++k == kw) { k = 0; row += w; }
+    }
+}
+
+/* A unit-stride segment has at most one left and one right edge. Expand only
+ * the live lanes; no masked-off address before the start of the allocation. */
+static RT_PR1_AVX512_FN void rt_pr1_pack_unit(const int64_t *v, const float *x, float *col, int64_t wout,
+                                             int64_t s0, int64_t nc, int64_t k0, int64_t kc) {
+    int64_t h = v[2], w = v[3], kh = v[5], kw = v[6], area = kh * kw;
+    int64_t y0 = s0 / wout * v[7] - v[9], x0 = s0 % wout;
+    /* The same mask applies to every input channel with this tap. */
+    for (int64_t i = 0; i < area && i < kc; ++i) {
+        int64_t ci = (k0 + i) / area, tap = (k0 + i) % area, c = tap % kw;
+        int64_t y = y0 + tap / kw, off = x0, left = nc;
+        while (left) {
+            int64_t n = wout - off < left ? wout - off : left, ix = off - v[10] + c;
+            /* Keep full rows together, including partial first and last vectors. */
+            if (n == 64 && ix > -16 && w - ix > 48 && (uint64_t)y < (uint64_t)h) {
+                for (int64_t k = i, ch = ci; k < kc; k += area, ++ch) {
+                    const float *row = x + (ch * h + y) * w;
+                    float *out = col + k * 64;
+                    _mm512_storeu_ps(out, ix < 0 ? _mm512_maskz_expandloadu_ps(0xffffu << -ix, row)
+                                                 : _mm512_loadu_ps(row + ix));
+                    _mm512_storeu_ps(out + 16, _mm512_loadu_ps(row + (ix + 16)));
+                    _mm512_storeu_ps(out + 32, _mm512_loadu_ps(row + (ix + 32)));
+                    _mm512_storeu_ps(out + 48, _mm512_maskz_loadu_ps(rt_pr1_m16(w - ix - 48), row + (ix + 48)));
+                }
+                break;
+            }
+            for (int64_t j = 0; j < n; j += 16, ix += 16) {
+                __mmask16 mask = rt_pr1_m16(n - j), live = 0;
+                if ((uint64_t)y < (uint64_t)h && ix < w && ix > -16)
+                    live = mask & rt_pr1_m16(w - ix) & (0xffffu << (ix < 0 ? -ix : 0));
+                for (int64_t k = i, ch = ci; k < kc; k += area, ++ch) {
+                    __m512 z = _mm512_setzero_ps();
+                    if (live) {
+                        const float *row = x + (ch * h + y) * w;
+                        z = ix < 0 ? _mm512_maskz_expandloadu_ps(live, row) : _mm512_maskz_loadu_ps(live, row + ix);
+                    }
+                    _mm512_mask_storeu_ps(col + k * nc + (nc - left) + j, mask, z);
+                }
+            }
+            left -= n; off = 0;
+            if (left) y += v[7];
+        }
+    }
+}
+#endif
+
+/* Keep only the native vector specializations outside the portable packer. */
+static inline void rt_pr1_pack(const RtPr1ConvArgs *a, const float *xb, float *col, int64_t s0, int64_t nc,
+                               int64_t k0, int64_t kc) {
+    const int64_t *v = a->v;
+#if RT_PR1_CAN_AVX512
+    if (a->one_d && v[8] != 1 && v[3] <= INT32_MAX && v[10] <= (INT32_MAX - v[3]) / 2 && rt_pr1_has_avx512()) {
+        rt_pr1_pack_line(v, xb, col, s0, nc, k0, kc);
+        return;
+    }
+    if (v[8] == 1 && rt_pr1_has_avx512()) {
+        /* Limit each mask reuse block to eight channels, even for page-strided images. */
+        int64_t area = v[5] * v[6], block = area > 256 ? kc : 8 * area;
+        for (int64_t k = 0; k < kc; k += block)
+            rt_pr1_pack_unit(v, xb, col + k * nc, a->wout, s0, nc, k0 + k, kc - k < block ? kc - k : block);
+        return;
+    }
+    if (!v[9] && !v[10] && v[6] == v[8] && v[7] == v[5] && v[2] * v[3] <= INT32_MAX && rt_pr1_has_avx512()) {
+        rt_pr1_patch(v, xb, col, a->wout, s0, nc, k0, kc);
+        return;
+    }
+#endif
+    (void)pr1_as_pack(xb, col, (const uint8_t *)v, 88, a->wout, s0, nc, k0, kc);
+}
+
+/* Channel-balanced workers own a fixed channel range. Otherwise the planner
+ * orders jobs so an adjacent channel tile can reuse the previous packed panel. */
+static void rt_pr1_dense_worker(void *arg, int tid, int nt) {
+    const RtPr1ConvArgs *a = arg;
+    const int64_t *v = a->v;
+    const int64_t sout = a->hout * a->wout, kk = v[1] * v[5] * v[6], ns = (sout - 1) / 64 + 1;
+    const int64_t nco = (v[4] - 1) / a->co_tile + 1;
+    Pr1Range rg, co = {0, v[4]};
+    if (a->by_co) {
+        (void)pr1_as_conv2d_co_bounds(v[4], tid, nt, (uint8_t *)&co, sizeof(co));
+        if (co.r0 >= co.r1) return;
+        rg = (Pr1Range){0, v[0] * ns};
+    } else rg = rt_pr1_range(v[0] * ns * nco, tid, nt);
+    float *col = a->col ? a->col + tid * a->col_stride : NULL;
+    int64_t last_b = -1, last_s = -1;
+    for (int64_t job = rg.r0; job < rg.r1; ++job) {
+        Pr1Conv2dJob j = {0};
+        if (nco == 1) {
+            int64_t s = (job % ns) * 64;
+            j = (Pr1Conv2dJob){job / ns, co.r0, co.r1 - co.r0, s, sout - s < 64 ? sout - s : 64};
+        } else {
+            (void)pr1_as_conv2d_job_coords(job, !col, nco, ns, v[4], a->co_tile, sout, 64, (uint8_t *)&j, sizeof(j));
+        }
+        float *yb = a->y + (j.b * v[4] + j.co0) * sout + j.s0;
+        const float *xb = a->x + j.b * v[1] * v[2] * v[3], *w = a->w + j.co0 * kk;
+        /* Large reductions use L2-sized panels. Pointwise jobs read X directly. */
+        const int64_t step = kk <= 2048 ? kk : (col ? 2048 : 512);
+        for (int64_t k = 0; k < kk; k += step) {
+            int64_t kc = kk - k < step ? kk - k : step;
+            if (col && (kk > step || last_b != j.b || last_s != j.s0)) rt_pr1_pack(a, xb, col, j.s0, j.nc, k, kc);
+            rt_pr1_gemm_kc_step_f32(w + k, kk, col ? col : xb + k * sout + j.s0, col ? j.nc : sout, yb, sout,
+                                    a->bias, j.co0, j.mc, j.nc, kc, k == 0, k + kc == kk);
+        }
+        last_b = j.b;
+        last_s = j.s0;
     }
 }
 
@@ -1539,322 +1261,22 @@ static bool rt_cfo_conv1d_fwd(RtCfoCtx *c) {
         }
         col_buf = (float *)(void *)(((uintptr_t)raw_col + 63u) & ~(uintptr_t)63u);
     }
-    RtPr1Conv1dArgs a = {(const float *)xs->host_ptr,
-                         (const float *)ws->host_ptr,
-                         bs ? (const float *)bs->host_ptr : NULL,
-                         (float *)out->host_ptr,
-                         v[0],
-                         v[1],
-                         v[2],
-                         v[3],
-                         v[4],
-                         pl.lout,
-                         v[5],
-                         v[6],
-                         v[7],
-                         pl.o_lo,
-                         pl.o_hi,
-                         pl.ntiles,
-                         col_buf,
-                         (size_t)pl.col_stride,
-                         nf_bounds};
-    RtPoolTaskFn fn = (pl.mode == PR1_CONV1D_DW)
-                          ? rt_pr1_conv1d_dw_worker
-                          : (pl.mode == PR1_CONV1D_SPARSE ? rt_pr1_conv1d_sparse_worker : rt_pr1_conv1d_dense_worker);
-    if (nt > 1) rt_pool_run(&c->st->pool, nt, fn, &a);
-    else fn(&a, 0, 1);
+    if (pl.mode == PR1_CONV1D_DW) {
+        RtPr1Conv1dArgs a = {xs->host_ptr, ws->host_ptr, bs ? bs->host_ptr : NULL, out->host_ptr,
+                             v[0], v[1], v[2], v[4], pl.lout, v[5], v[6], pl.o_lo, pl.o_hi, nf_bounds};
+        rt_pr1_dispatch(&c->st->pool, nt, rt_pr1_conv1d_dw_worker, &a);
+    } else {
+        int64_t cv[] = {v[0], v[1], 1, v[2], v[3], 1, v[4], 1, v[5], 0, v[6]};
+        RtPr1ConvArgs a = {xs->host_ptr, ws->host_ptr, bs ? bs->host_ptr : NULL, out->host_ptr, col_buf,
+                           cv, 1, pl.lout, pl.col_stride, v[3], nf_bounds, NULL, true, false};
+        rt_pr1_dispatch(&c->st->pool, nt,
+                        pl.mode == PR1_CONV1D_SPARSE ? rt_pr1_sparse_worker : rt_pr1_dense_worker, &a);
+    }
     free(nf_bounds);
     return true;
 }
 
 /* ---- 6 & 7. CPU_CONV2D_FWD + CPU_CONV_TRANSPOSE2D_FWD -------------------- */
-typedef struct {
-    const float *x, *w, *bias;
-    float *y;
-    int64_t B, Cin, Hin, Win, Cout, Kh, Kw, sh, sw, ph, pw, Hout, Wout;
-    float *col_buf;
-    size_t col_stride;
-    int64_t ntile_s, co_tile;
-    const RtPr1Nf2d *nf_bounds;
-} RtPr1Conv2dArgs;
-
-static inline void rt_pr1_im2col_2d_strip(const float *xb, int64_t Cin, int64_t Hin, int64_t Win, int64_t Kh,
-                                          int64_t Kw, int64_t sh, int64_t sw, int64_t ph, int64_t pw, int64_t Wout,
-                                          int64_t s0, int64_t nc, int64_t k0, int64_t kc, float *col);
-
-static void rt_pr1_conv2d_gemm_co_worker(void *arg, int tid, int nt) {
-    const RtPr1Conv2dArgs *a = (const RtPr1Conv2dArgs *)arg;
-    int64_t Sout = a->Hout * a->Wout, NTILE = a->ntile_s;
-    int64_t ns = (Sout + NTILE - 1) / NTILE, KK = a->Cin * a->Kh * a->Kw;
-    Pr1Range rg = {0, 0};
-    (void)pr1_as_conv2d_co_bounds(a->Cout, tid, nt, (uint8_t *)&rg, (int64_t)sizeof(rg));
-    int64_t co0 = rg.r0, co1 = rg.r1;
-    if (co0 >= co1) return;
-    int64_t mc = co1 - co0;
-    float *col = a->col_buf + (size_t)tid * a->col_stride;
-    for (int64_t b = 0; b < a->B; ++b) {
-        const float *xb = a->x + b * a->Cin * a->Hin * a->Win;
-        for (int64_t si = 0; si < ns; ++si) {
-            int64_t s0 = si * NTILE;
-            int64_t nc = Sout - s0 < NTILE ? Sout - s0 : NTILE;
-            rt_pr1_im2col_2d_strip(xb, a->Cin, a->Hin, a->Win, a->Kh, a->Kw, a->sh, a->sw, a->ph, a->pw, a->Wout, s0,
-                                   nc, 0, KK, col);
-            float *yb = a->y + (b * a->Cout + co0) * Sout + s0;
-            rt_pr1_gemm_blocked_f32(a->w + co0 * KK, KK, col, nc, yb, Sout, a->bias, co0, mc, nc, KK);
-        }
-    }
-}
-
-/* Packs 2D im2col strip Col[kc, nc] for flat kernel rows [k0, k0 + kc) and output pixels [s0, s0 + nc).
- * Uses AVX-512 16x16 in-register transpose for Kw==16 non-overlapping patchify convolutions,
- * and contiguous row memcpy for stride-1 convolutions. */
-#if RT_PR1_CAN_AVX512
-static __attribute__((noinline)) RT_PR1_AVX512_FN void
-rt_pr1_im2col_patch16_avx512(const float *xb, int64_t Hin, int64_t Win, int64_t Cin, int64_t Kh, int64_t sh,
-                             int64_t Wout, int64_t s0, int64_t nc, float *col) {
-    int64_t hw = Hin * Win, k2 = Kh * 16;
-    int64_t oh_a[64], iw_a[64];
-    for (int64_t j = 0; j < nc; ++j) {
-        int64_t s = s0 + j;
-        int64_t oh = s / Wout, ow = s - oh * Wout;
-        oh_a[j] = oh * sh;
-        iw_a[j] = ow * 16;
-    }
-    for (int64_t ci = 0; ci < Cin; ++ci) {
-        const float *xp = xb + ci * hw;
-        for (int64_t kh = 0; kh < Kh; ++kh) {
-            float *cbase = col + (ci * k2 + kh * 16) * nc;
-            int64_t j = 0;
-            for (; j + 16 <= nc; j += 16) {
-                __m512 r[16], t[16], u[16], v[16];
-                for (int q = 0; q < 16; ++q) r[q] = _mm512_loadu_ps(xp + (oh_a[j + q] + kh) * Win + iw_a[j + q]);
-                for (int q = 0; q < 8; ++q) {
-                    t[2 * q] = _mm512_unpacklo_ps(r[2 * q], r[2 * q + 1]);
-                    t[2 * q + 1] = _mm512_unpackhi_ps(r[2 * q], r[2 * q + 1]);
-                }
-                for (int q = 0; q < 4; ++q) {
-                    u[4 * q + 0] = _mm512_shuffle_ps(t[4 * q + 0], t[4 * q + 2], 0x44);
-                    u[4 * q + 1] = _mm512_shuffle_ps(t[4 * q + 0], t[4 * q + 2], 0xEE);
-                    u[4 * q + 2] = _mm512_shuffle_ps(t[4 * q + 1], t[4 * q + 3], 0x44);
-                    u[4 * q + 3] = _mm512_shuffle_ps(t[4 * q + 1], t[4 * q + 3], 0xEE);
-                }
-                for (int q = 0; q < 4; ++q) {
-                    v[q + 0] = _mm512_shuffle_f32x4(u[q], u[q + 4], 0x88);
-                    v[q + 4] = _mm512_shuffle_f32x4(u[q], u[q + 4], 0xDD);
-                    v[q + 8] = _mm512_shuffle_f32x4(u[q + 8], u[q + 12], 0x88);
-                    v[q + 12] = _mm512_shuffle_f32x4(u[q + 8], u[q + 12], 0xDD);
-                }
-                for (int q = 0; q < 4; ++q) {
-                    _mm512_storeu_ps(cbase + (0 * 4 + q) * nc + j, _mm512_shuffle_f32x4(v[q], v[q + 8], 0x88));
-                    _mm512_storeu_ps(cbase + (1 * 4 + q) * nc + j, _mm512_shuffle_f32x4(v[q + 4], v[q + 12], 0x88));
-                    _mm512_storeu_ps(cbase + (2 * 4 + q) * nc + j, _mm512_shuffle_f32x4(v[q], v[q + 8], 0xDD));
-                    _mm512_storeu_ps(cbase + (3 * 4 + q) * nc + j, _mm512_shuffle_f32x4(v[q + 4], v[q + 12], 0xDD));
-                }
-            }
-            for (; j < nc; ++j) {
-                const float *xs = xp + (oh_a[j] + kh) * Win + iw_a[j];
-                for (int kw = 0; kw < 16; ++kw) cbase[kw * nc + j] = xs[kw];
-            }
-        }
-    }
-}
-#endif
-
-static inline void rt_pr1_im2col_2d_strip(const float *xb, int64_t Cin, int64_t Hin, int64_t Win, int64_t Kh,
-                                          int64_t Kw, int64_t sh, int64_t sw, int64_t ph, int64_t pw, int64_t Wout,
-                                          int64_t s0, int64_t nc, int64_t k0, int64_t kc, float *col) {
-    (void)Cin;
-    int64_t hw = Hin * Win, k2 = Kh * Kw;
-    int64_t oh0 = s0 / Wout, ow0 = s0 - oh0 * Wout;
-#if RT_PR1_CAN_AVX512
-    if (ph == 0 && pw == 0 && Kw == 16 && sw == 16 && sh == Kh && k0 == 0 && (kc % k2) == 0 && nc <= 64 &&
-        rt_pr1_has_avx512()) {
-        rt_pr1_im2col_patch16_avx512(xb, Hin, Win, kc / k2, Kh, sh, Wout, s0, nc, col);
-        return;
-    }
-#endif
-    if (ph == 0 && pw == 0 && sh == Kh && sw == Kw && k0 == 0 && (kc % k2) == 0 && nc <= 64 && Kw <= 32) {
-        int64_t cin_n = kc / k2;
-        float tmp[64 * 32];
-        int64_t oh_a[64], iw_a[64];
-        for (int64_t j = 0; j < nc; ++j) {
-            int64_t s = s0 + j, oh = s / Wout, ow = s - oh * Wout;
-            oh_a[j] = oh * sh;
-            iw_a[j] = ow * sw;
-        }
-        for (int64_t ci2 = 0; ci2 < cin_n; ++ci2) {
-            const float *xp = xb + ci2 * hw;
-            for (int64_t kh2 = 0; kh2 < Kh; ++kh2) {
-                for (int64_t j = 0; j < nc; ++j) {
-                    const float *xs = xp + (oh_a[j] + kh2) * Win + iw_a[j];
-                    float *td = tmp + j * Kw;
-                    for (int64_t kw2 = 0; kw2 < Kw; ++kw2) td[kw2] = xs[kw2];
-                }
-                float *cbase = col + (ci2 * k2 + kh2 * Kw) * nc;
-                for (int64_t kw2 = 0; kw2 < Kw; ++kw2) {
-                    float *dst = cbase + kw2 * nc;
-                    for (int64_t j = 0; j < nc; ++j) dst[j] = tmp[j * Kw + kw2];
-                }
-            }
-        }
-        return;
-    }
-    int64_t ci = k0 / k2, remk = k0 - ci * k2;
-    int64_t kh = remk / Kw, kw = remk - kh * Kw;
-    for (int64_t r = 0; r < kc; ++r) {
-        const float *xp = xb + ci * hw;
-        float *dst = col + r * nc;
-        if (sw == 1) {
-            int64_t oh = oh0, ow = ow0, pos = 0;
-            while (pos < nc) {
-                int64_t seg = Wout - ow;
-                if (seg > nc - pos) seg = nc - pos;
-                int64_t ih = oh * sh - ph + kh;
-                if ((uint64_t)ih >= (uint64_t)Hin) {
-                    memset(dst + pos, 0, (size_t)seg * sizeof(float));
-                } else {
-                    const float *xr = xp + ih * Win;
-                    int64_t iw0 = ow - pw + kw;
-                    int64_t lo = iw0 < 0 ? -iw0 : 0;
-                    if (lo > seg) lo = seg;
-                    if (lo > 0) memset(dst + pos, 0, (size_t)lo * sizeof(float));
-                    int64_t hi = iw0 + seg > Win ? Win - iw0 : seg;
-                    if (hi < lo) hi = lo;
-                    if (hi > lo) memcpy(dst + pos + lo, xr + (iw0 + lo), (size_t)(hi - lo) * sizeof(float));
-                    if (hi < seg) memset(dst + pos + hi, 0, (size_t)(seg - hi) * sizeof(float));
-                }
-                pos += seg;
-                ow = 0;
-                ++oh;
-            }
-        } else if (ph == 0 && pw == 0) {
-            int64_t oh = oh0, ow = ow0, pos = 0;
-            while (pos < nc) {
-                int64_t seg = Wout - ow;
-                if (seg > nc - pos) seg = nc - pos;
-                const float *xr = xp + (oh * sh + kh) * Win + kw;
-                float *dp = dst + pos;
-                int64_t iw = ow * sw;
-                for (int64_t j = 0; j < seg; ++j, iw += sw) dp[j] = xr[iw];
-                pos += seg;
-                ow = 0;
-                ++oh;
-            }
-        } else {
-            int64_t oh = oh0, ow = ow0;
-            for (int64_t j = 0; j < nc; ++j) {
-                int64_t ih = oh * sh - ph + kh, iw = ow * sw - pw + kw;
-                dst[j] = ((uint64_t)ih < (uint64_t)Hin && (uint64_t)iw < (uint64_t)Win) ? xp[ih * Win + iw] : 0.0f;
-                if (++ow == Wout) {
-                    ow = 0;
-                    ++oh;
-                }
-            }
-        }
-        if (++kw == Kw) {
-            kw = 0;
-            if (++kh == Kh) {
-                kh = 0;
-                ++ci;
-            }
-        }
-    }
-}
-
-static void rt_pr1_conv2d_worker(void *arg, int tid, int nt) {
-    const RtPr1Conv2dArgs *a = (const RtPr1Conv2dArgs *)arg;
-    const int64_t KC = 2048;
-    int64_t Sout = a->Hout * a->Wout, NTILE = a->ntile_s;
-    int64_t ns = (Sout + NTILE - 1) / NTILE, nco = (a->Cout + a->co_tile - 1) / a->co_tile;
-    int64_t KK = a->Cin * a->Kh * a->Kw;
-    bool is_1x1 = (a->Kh == 1 && a->Kw == 1 && a->sh == 1 && a->sw == 1 && a->ph == 0 && a->pw == 0);
-    Pr1Range rg = rt_pr1_range(a->B * nco * ns, tid, nt);
-    float *col = a->col_buf ? a->col_buf + (size_t)tid * a->col_stride : NULL;
-    int64_t last_b = -1, last_s0 = -1;
-    for (int64_t job = rg.r0; job < rg.r1; ++job) {
-        Pr1Conv2dJob jc = {0};
-        (void)pr1_as_conv2d_job_coords(job, is_1x1 ? 1 : 0, nco, ns, a->Cout, a->co_tile, Sout, NTILE, (uint8_t *)&jc,
-                                       (int64_t)sizeof(jc));
-        float *yb = a->y + (jc.b * a->Cout + jc.co0) * Sout + jc.s0;
-        if (is_1x1) {
-            const float *xb = a->x + jc.b * a->Cin * Sout + jc.s0;
-            rt_pr1_gemm_blocked_f32(a->w + jc.co0 * KK, KK, xb, Sout, yb, Sout, a->bias, jc.co0, jc.mc, jc.nc, KK);
-            continue;
-        }
-        const float *xb = a->x + jc.b * a->Cin * a->Hin * a->Win;
-        if (KK <= KC) {
-            if (nco == 1 || jc.b != last_b || jc.s0 != last_s0) {
-                rt_pr1_im2col_2d_strip(xb, a->Cin, a->Hin, a->Win, a->Kh, a->Kw, a->sh, a->sw, a->ph, a->pw, a->Wout,
-                                       jc.s0, jc.nc, 0, KK, col);
-                last_b = jc.b;
-                last_s0 = jc.s0;
-            }
-            rt_pr1_gemm_blocked_f32(a->w + jc.co0 * KK, KK, col, jc.nc, yb, Sout, a->bias, jc.co0, jc.mc, jc.nc, KK);
-        } else {
-            for (int64_t k0 = 0; k0 < KK; k0 += KC) {
-                int64_t kc = KK - k0 < KC ? KK - k0 : KC;
-                rt_pr1_im2col_2d_strip(xb, a->Cin, a->Hin, a->Win, a->Kh, a->Kw, a->sh, a->sw, a->ph, a->pw, a->Wout,
-                                       jc.s0, jc.nc, k0, kc, col);
-                rt_pr1_gemm_kc_step_f32(a->w + jc.co0 * KK + k0, KK, col, jc.nc, yb, Sout, a->bias, jc.co0, jc.mc,
-                                        jc.nc, kc, k0 == 0, k0 + kc >= KK);
-            }
-        }
-    }
-}
-
-static void rt_pr1_conv2d_sparse_worker(void *arg, int tid, int nt) {
-    const RtPr1Conv2dArgs *a = (const RtPr1Conv2dArgs *)arg;
-    Pr1Range rg = rt_pr1_range(a->B * a->Cout, tid, nt);
-    int64_t Hin = a->Hin, Win = a->Win, Hout = a->Hout, Wout = a->Wout;
-    int64_t Kh = a->Kh, Kw = a->Kw, sh = a->sh, sw = a->sw, ph = a->ph, pw = a->pw;
-    int64_t Cin = a->Cin, hw = Hin * Win, k2 = Kh * Kw, sout = Hout * Wout;
-    for (int64_t job = rg.r0; job < rg.r1; ++job) {
-        int64_t b = job / a->Cout, co = job - b * a->Cout;
-        const float *xb = a->x + b * Cin * hw, *wco = a->w + co * Cin * k2;
-        float *yb = a->y + (b * a->Cout + co) * sout;
-        float bv = a->bias ? a->bias[co] : 0.0f;
-        int64_t nf_kh_lo = a->nf_bounds ? a->nf_bounds[co].kh_lo : Kh;
-        int64_t nf_kh_hi = a->nf_bounds ? a->nf_bounds[co].kh_hi : -1;
-        int64_t nf_kw_lo = a->nf_bounds ? a->nf_bounds[co].kw_lo : Kw;
-        int64_t nf_kw_hi = a->nf_bounds ? a->nf_bounds[co].kw_hi : -1;
-        bool has_nf = nf_kh_hi >= 0;
-        for (int64_t oh = 0; oh < Hout; ++oh) {
-            int64_t ih0 = oh * sh - ph;
-            int64_t kh0 = ih0 < 0 ? -ih0 : 0, kh1 = Hin - ih0 < Kh ? Hin - ih0 : Kh;
-            float *yr = yb + oh * Wout;
-            if (kh0 >= kh1) {
-                float fill_v = has_nf ? (float)NAN : bv;
-                for (int64_t ow = 0; ow < Wout; ++ow) yr[ow] = fill_v;
-                continue;
-            }
-            if (__builtin_expect(has_nf && (nf_kh_lo < kh0 || nf_kh_hi >= kh1), 0)) {
-                for (int64_t ow = 0; ow < Wout; ++ow) yr[ow] = (float)NAN;
-                continue;
-            }
-            for (int64_t ow = 0; ow < Wout; ++ow) {
-                int64_t iw0 = ow * sw - pw;
-                int64_t kw0 = iw0 < 0 ? -iw0 : 0, kw1 = Win - iw0 < Kw ? Win - iw0 : Kw;
-                if (__builtin_expect(has_nf && (kw0 >= kw1 || nf_kw_lo < kw0 || nf_kw_hi >= kw1), 0)) {
-                    yr[ow] = (float)NAN;
-                    continue;
-                }
-                float acc = 0.0f;
-                if (kw0 < kw1) {
-                    int64_t wlen = kw1 - kw0, xw_off = iw0 + kw0;
-                    for (int64_t ci = 0; ci < Cin; ++ci) {
-                        const float *xc = xb + ci * hw, *wc = wco + ci * k2;
-                        for (int64_t kh = kh0; kh < kh1; ++kh) {
-                            const float *xr = xc + (ih0 + kh) * Win + xw_off, *wr = wc + kh * Kw + kw0;
-                            for (int64_t j = 0; j < wlen; ++j) acc += xr[j] * wr[j];
-                        }
-                    }
-                }
-                yr[ow] = acc + bv;
-            }
-        }
-    }
-}
-
 static bool rt_pr1_run_conv2d_f32_ex(RtCfoCtx *c, const float *xp, const float *wp, const float *bp, const int64_t *v,
                                      int64_t chk_dts, int64_t xnum, int64_t wnum, int64_t bnum,
                                      size_t scratch_prefix_bytes) {
@@ -1889,33 +1311,9 @@ static bool rt_pr1_run_conv2d_f32_ex(RtCfoCtx *c, const float *xp, const float *
         }
         col_buf = (float *)(void *)(((uintptr_t)(scr + scratch_prefix_bytes) + 63u) & ~(uintptr_t)63u);
     }
-    RtPr1Conv2dArgs a = {xp,
-                         wp,
-                         bp,
-                         (float *)out->host_ptr,
-                         v[0],
-                         v[1],
-                         v[2],
-                         v[3],
-                         v[4],
-                         v[5],
-                         v[6],
-                         v[7],
-                         v[8],
-                         v[9],
-                         v[10],
-                         pl.hout,
-                         pl.wout,
-                         col_buf,
-                         (size_t)pl.col_stride,
-                         pl.ntile_s,
-                         pl.co_tile,
-                         nf_bounds};
-    RtPoolTaskFn fn = (pl.mode == PR1_CONV2D_SPARSE)
-                          ? rt_pr1_conv2d_sparse_worker
-                          : (pl.mode == PR1_CONV2D_GEMM_CO ? rt_pr1_conv2d_gemm_co_worker : rt_pr1_conv2d_worker);
-    if (nt > 1) rt_pool_run(&c->st->pool, nt, fn, &a);
-    else fn(&a, 0, 1);
+    RtPr1ConvArgs a = {xp, wp, bp, out->host_ptr, col_buf, v, pl.hout, pl.wout, pl.col_stride, pl.co_tile,
+                       NULL, nf_bounds, false, pl.mode == PR1_CONV2D_GEMM_CO};
+    rt_pr1_dispatch(&c->st->pool, nt, pl.mode == PR1_CONV2D_SPARSE ? rt_pr1_sparse_worker : rt_pr1_dense_worker, &a);
     free(nf_bounds);
     rt_qd_scratch_trim(c->st);
     return true;

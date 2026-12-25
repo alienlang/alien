@@ -1,0 +1,204 @@
+;;; Linked into the W7C direct driver. Exercise portable convolution even on AVX-512 hosts.
+(extern-c panel-pack "pr1_as_pack" ((x c-ptr) (y c-ptr) (v c-ptr) (vl i64) (wo i64)
+                                    (s i64) (nc i64) (k i64) (kc i64)) -> i64)
+(extern-c panel-gemm "pr1_as_gemm" ((a c-ptr) (lda i64) (b c-ptr) (ldb i64) (y c-ptr) (ldc i64)
+                                    (bias c-ptr) (add i64) (mc i64) (nc i64) (kc i64) (first i64)) -> i64)
+(extern-c panel-sparse "pr1_as_sparse" ((x c-ptr) (w c-ptr) (y c-ptr) (v c-ptr) (vl i64)
+                                        (nf c-ptr) (nl i64) (ho i64) (wo i64) (bv f32)) -> i64)
+
+;; Use exact small integers so even a single missing lane or repeated bias fails.
+(def- panel-val ((i i64)) -> i64 (fx- (fxmod (fx* 7 i) 19) 9))
+
+;; Initialize raw storage independently of the kernel under test.
+(def- panel-init! ((p int) (n i64)) -> bool !ffi
+  (if (fx= n 0) t
+    (let ((i (fx- n 1)))
+      (ffi-write-f32 p (fx* i 4) (f64 (panel-val i)))
+      (panel-init! p i))))
+
+;; Reference cross-correlation for a 2-channel 3x21 image and 3x5 filter.
+(def- panel-tap ((pos i64) (k i64) (sw i64) (wo i64)) -> i64
+  (let* ((h (fx- (fx+ (fx/ pos wo) (fxmod (fx/ k 5) 3)) 2))
+         (w (fx- (fx+ (fx* sw (fxmod pos wo)) (fxmod k 5)) 4)))
+    (if (or (fx< w 0) (fx>= w 21) (fx< h 0) (fx>= h 3)) 0
+      (panel-val (fx+ (fx* 63 (fx/ k 15)) (fx+ (fx* h 21) w))))))
+
+;; Sum taps directly from coordinates, not from packed panels.
+(def- panel-dot ((pos i64) (k i64) (sw i64) (wo i64) (acc i64)) -> i64
+  (if (fx= k 30) acc
+    (panel-dot pos (fx+ k 1) sw wo (fx+ acc (fx* (panel-val k) (panel-tap pos k sw wo))))))
+
+;; Check all pixels of the sparse kernel, including the full-padding reverse scatter.
+(def- panel-check-plane! ((y int) (sw i64) (wo i64) (i i64)) -> bool (!io !ffi)
+  (if (fx= i (fx* 5 wo)) t
+    (progn
+      (chk! "sparse plane" (f64= (ffi-read-f32 y (fx* 4 i)) (f64 (panel-dot i 0 sw wo 3))))
+      (panel-check-plane! y sw wo (fx+ i 1)))))
+
+;; Verify the second K strip plus the matrix product and the untouched tail canary.
+(def- panel-check-cols! ((y int) (col int) (nc i64) (j i64)) -> bool (!io !ffi)
+  (if (fx= j nc) (chk! "GEMM tail store" (f64= (ffi-read-f32 y (fx* 4 j)) 999.0))
+    (progn
+      (chk! "GEMM reduction" (f64= (ffi-read-f32 y (fx* 4 j)) (f64 (panel-dot (fx+ 7 j) 0 1 25 3))))
+      (chk! "last packed row" (f64= (ffi-read-f32 col (fx* 4 (fx+ (fx* 12 nc) j)))
+                                    (f64 (panel-tap (fx+ 7 j) 29 1 25))))
+      (panel-check-cols! y col nc (fx+ j 1)))))
+
+;; Split K inside the second channel and check every width, including all SIMD tails.
+(def- panel-widths! ((x int) (w int) (y int) (v int) (col int) (bias int) (nc i64)) -> bool (!io !ffi)
+  (if (fx> nc 64) t
+    (progn
+      (ffi-write-f32 y (fx* 4 nc) 999.0)
+      (chk! "pack first" (fx= (panel-pack x col v 88 25 7 nc 0 17) 0))
+      (chk! "gemm first" (fx= (panel-gemm w 30 col nc y 65 0 0 1 nc 17 1) 0))
+      (chk! "pack last" (fx= (panel-pack x col v 88 25 7 nc 17 13) 0))
+      (chk! "gemm last" (fx= (panel-gemm (+ w 68) 30 col nc y 65 bias 1 1 nc 13 0) 0))
+      (panel-check-cols! y col nc 0)
+      (panel-widths! x w y v col bias (fx+ nc 1)))))
+
+;; Check three rows with gaps in all three matrices. Each row computes a different
+;; pair of coefficients; bias is applied exactly once across two K panels.
+(def- check-strides! ((y int) (nc i64) (i i64)) -> bool (!io !ffi)
+  (if (fx= i 201) t
+    (let* ((r (fx/ i 67)) (j (fxmod i 67))
+           (want (if (fx>= j nc) 999
+                   (fx+ (fx+ (fx* (panel-val (fx* r 4)) (panel-val j))
+                             (fx* (panel-val (fx+ 1 (fx* r 4))) (panel-val (fx+ 66 j)))) (panel-val r)))))
+      (chk! "padded row or canary" (f64= (ffi-read-f32 y (fx* 4 i)) (f64 want)))
+      (check-strides! y nc (fx+ i 1)))))
+
+;; Run widths in ascending order. Writing across a row boundary clobbers a canary.
+(def- strided-gemm! ((a int) (b int) (y int) (nc i64)) -> bool (!io !ffi)
+  (if (fx> nc 64) t
+    (progn
+      (chk! "strided GEMM start" (fx= (panel-gemm a 4 b 66 y 67 0 0 3 nc 1 1) 0))
+      (chk! "strided GEMM finish" (fx= (panel-gemm (+ a 4) 4 (+ b 264) 66 y 67 a 1 3 nc 1 0) 0))
+      (check-strides! y nc 0)
+      (strided-gemm! a b y (fx+ nc 1)))))
+
+;; Initialize canaries before the first panel and distinguish mul+add from FMA.
+(def- init-strides! ((a int) (b int) (y int) (i i64)) -> bool (!io !ffi)
+  (if (fx< i 201)
+    (progn (ffi-write-f32 y (fx* 4 i) 999.0) (init-strides! a b y (fx+ i 1)))
+    (progn
+      (panel-init! a 12) (panel-init! b 132)
+      (strided-gemm! a b y 1)
+      (ffi-write-f32 a 0 1.0000001192092896) (ffi-write-f32 b 0 0.9999998807907104)
+      (ffi-write-f32 y 0 -1.0)
+      (chk! "non-contracted f32" (and (fx= (panel-gemm a 1 b 1 y 1 0 0 1 1 1 0) 0)
+                                       (f64= (ffi-read-f32 y 0) 0.0))))))
+
+;; V has a 3x21 input and a 3x5 filter. Cross row boundaries at stride 2x3.
+(def- check-pack-edges! ((x int) (v int) (col int)) -> bool (!io !ffi)
+  (ffi-write-i64 v 56 2)
+  (chk! "strided padded pack" (and (fx= (panel-pack x col v 88 9 0 10 10 1) 0)
+    (f64= (ffi-read-f32 col 0) 0.0) (f64= (ffi-read-f32 col 8) (f64 (panel-val 2)))
+    (f64= (ffi-read-f32 col 32) (f64 (panel-val 20))) (f64= (ffi-read-f32 col 36) 0.0)))
+  (ffi-write-i64 v 80 0)
+  (chk! "strided row carry" (and (fx= (panel-pack x col v 88 6 5 2 10 1) 0)
+    (f64= (ffi-read-f32 col 0) (f64 (panel-val 15))) (f64= (ffi-read-f32 col 4) (f64 (panel-val 42)))))
+  (ffi-write-i64 v 64 1) (ffi-write-i64 v 80 4)
+  (chk! "entire segment padded" (and (fx= (panel-pack x col v 88 25 0 2 10 1) 0)
+    (f64= (ffi-read-f32 col 0) 0.0) (f64= (ffi-read-f32 col 4) 0.0))))
+
+;; At a single pixel, each channel contracts with the spatially reversed filter.
+(def- check-point! ((x int) (w int) (y int) (v int) (nf int) (cin i64)) -> bool (!io !ffi)
+  (ffi-write-i64 v 8 cin)
+  (let ((want (fx+ (fx* (panel-val 0) (panel-val 14))
+              (fx+ (if (fx> cin 1) (fx* (panel-val 1) (panel-val 29)) 0)
+                   (if (fx> cin 2) (fx* (panel-val 2) (panel-val 44)) 0)))))
+    (chk! "point" (and (fx= (panel-sparse x w y v 88 nf 32 3 5 0.0) 0) (f64= (ffi-read-f32 y 0) (f64 want))))
+    (if (fx< cin 3) (check-point! x w y v nf (fx+ cin 1)) t)))
+
+;; A non-finite first tap is omitted by every row but the last, and by all
+;; columns of that row but the final one. Both omission paths must produce NaN.
+(def- check-box! ((x int) (w int) (y int) (v int) (nf int)) -> bool (!io !ffi)
+  (ffi-write-i64 v 16 1) (ffi-write-i64 v 24 1) (ffi-write-i64 v 56 1)
+  (check-point! x w y v nf 1)
+  (ffi-write-i64 nf 8 0) (ffi-write-i32 w 0 2139095040)
+  (chk! "NF row and column" (and (fx= (panel-sparse x w y v 88 nf 32 3 5 0.0) 0)
+    (fx= (ffi-read-i32 y 0) 2143289344) (fx= (ffi-read-i32 y 40) 2143289344)
+    (fx= (ffi-read-i32 y 56) -8388608))))
+
+;; Correlate two short channels with a 300-tap kernel, omitting out-of-range terms.
+(def- partial-dot ((start i64) (i i64) (acc i64)) -> i64
+  (if (fx= i 16) acc
+    (let ((k (fx- (fxmod i 8) start)))
+      (partial-dot start (fx+ i 1)
+        (if (or (fx< k 0) (fx>= k 300)) acc
+          (fx+ acc (fx* (panel-val i) (panel-val (fx+ (fx* 300 (fx/ i 8)) k)))))))))
+
+;; Check every clipped window in both the contiguous and reverse-strided runs.
+(def- check-partial! ((y int) (sw i64) (n i64)) -> bool (!io !ffi)
+  (if (fx= n 0) t
+    (let ((i (fx- n 1)))
+      (chk! "partial dot" (f64= (ffi-read-f32 y (fx* i 4)) (f64 (partial-dot (fx- (fx* i sw) 298) 0 3))))
+      (check-partial! y sw i))))
+
+;; All windows overlap the input, but the first and last omit different pixels.
+(def- partial-cases! ((x int) (v int) (nf int)) -> bool (!io !ffi)
+  (let ((w (c-calloc 600 4)) (y (c-calloc 305 4)))
+    (panel-init! w 600)
+    (ffi-write-i64 v 8 2) (ffi-write-i64 v 16 1) (ffi-write-i64 v 24 8)
+    (ffi-write-i64 v 40 1) (ffi-write-i64 v 48 300) (ffi-write-i64 v 56 1)
+    (ffi-write-i64 v 64 1) (ffi-write-i64 v 72 0) (ffi-write-i64 v 80 298) (ffi-write-i64 nf 8 -1)
+    (chk! "partial stride 1" (fx= (panel-sparse x w y v 88 nf 32 1 305 3.0) 0))
+    (check-partial! y 1 305)
+    (ffi-write-i64 v 64 2)
+    (chk! "partial stride 2" (fx= (panel-sparse x w y v 88 nf 32 1 153 3.0) 0))
+    (check-partial! y 2 153)
+    (c-free y) (c-free w) t))
+
+;; Coordinate oracle for a two-channel 9x67 filter. Test row and channel gaps
+;; independently of the AVX-512 dispatch and the portable kernel's loop order.
+(def- plane-dot ((width i64) (r0 i64) (c0 i64) (i i64) (acc i64)) -> i64
+  (if (fx= i (fx* 6 width)) acc
+    (let* ((row (fx/ i width)) (r (fx+ r0 (fxmod row 3))) (c (fx+ c0 (fxmod i width)))
+           (k (fx+ (fx* (fx/ row 3) 603) (fx+ (fx* r 67) c)))
+           (term (if (or (fx< r 0) (fx>= r 9) (fx< c 0) (fx>= c 67)) 0 (fx* (panel-val i) (panel-val k)))))
+      (plane-dot width r0 c0 (fx+ i 1) (fx+ acc term)))))
+
+;; Validate the paired dots, the scalar tail, or a clipped, reverse-strided run.
+(def- plane-check! ((y int) (width i64) (wo i64) (clip bool) (n i64)) -> bool (!io !ffi)
+  (if (fx= n 0) t
+    (let* ((i (fx- n 1)) (r (fx- (if clip 8 4) (fx* (fx/ i wo) (if clip 2 1))))
+           (c (fx- (if clip 65 31) (fx* (fxmod i wo) (if clip 3 1)))))
+      (chk! "covered or clipped plane" (f64= (ffi-read-f32 y (fx* i 4)) (f64 (plane-dot width r c 0 3))))
+      (plane-check! y width wo clip i))))
+
+;; The 3x8 image has four covered outputs per row; 3x7 uses the scalar tail.
+(def- plane-case! ((x int) (y int) (v int) (nf int) (width i64) (clip bool)) -> bool (!io !ffi)
+  (let ((w (c-calloc 1206 4)) (ho (if clip 6 3)) (wo (if clip 24 (fx- width 4))))
+    (panel-init! w 1206)
+    (ffi-write-i64 v 16 3) (ffi-write-i64 v 24 width) (ffi-write-i64 v 40 9) (ffi-write-i64 v 48 67)
+    (ffi-write-i64 v 56 (if clip 2 1)) (ffi-write-i64 v 64 (if clip 3 1))
+    (ffi-write-i64 v 72 (if clip 8 4)) (ffi-write-i64 v 80 (if clip 65 31))
+    (chk! "2D sparse" (fx= (panel-sparse x w y v 88 nf 32 ho wo 3.0) 0))
+    (plane-check! y width wo clip (fx* ho wo))
+    (c-free w) t))
+
+;; Compute entrypoints consume the validated Conv2d geometry and NF box ABI.
+(def- test-conv-panels! () -> bool (!io !ffi)
+  (let ((x (c-calloc 126 4)) (w (c-calloc 45 4)) (y (c-calloc 201 4)) (bias (c-calloc 1 4))
+        (v (c-calloc 11 8)) (nf (c-calloc 4 8)) (col (c-calloc 1088 4)))
+    (panel-init! x 126) (panel-init! w 45) (ffi-write-f32 bias 0 3.0)
+    (ffi-write-i64 v 0 1) (ffi-write-i64 v 8 2) (ffi-write-i64 v 16 3) (ffi-write-i64 v 24 21)
+    (ffi-write-i64 v 32 1) (ffi-write-i64 v 40 3) (ffi-write-i64 v 48 5) (ffi-write-i64 v 56 1)
+    (ffi-write-i64 v 64 1) (ffi-write-i64 v 72 2) (ffi-write-i64 v 80 4) (ffi-write-i64 nf 8 -1)
+    (chk! "short geometry" (fx= (panel-pack x col v 87 25 0 1 0 1) -1))
+    (chk! "oversize tile" (fx= (panel-gemm w 30 col 65 y 65 bias 1 1 65 1 1) -1))
+    (chk! "short NF box" (fx= (panel-sparse x w y v 88 nf 31 5 25 3.0) -1))
+    (panel-widths! x w y v col bias 1)
+    (chk! "scatter" (fx= (panel-sparse x w y v 88 nf 32 5 25 3.0) 0))
+    (panel-check-plane! y 1 25 0)
+    (ffi-write-i64 v 64 3)
+    (chk! "strided" (fx= (panel-sparse x w y v 88 nf 32 5 9 3.0) 0))
+    (panel-check-plane! y 3 9 0)
+    (check-pack-edges! x v col)
+    (check-box! x w y v nf)
+    (partial-cases! x v nf)
+    (plane-case! x y v nf 8 nil) (plane-case! x y v nf 7 nil) (plane-case! x y v nf 8 t)
+    (init-strides! w col y 0)
+    (c-free x) (c-free w) (c-free y) (c-free bias) (c-free v) (c-free nf) (c-free col)
+    (print "[OK] portable GEMM widths 1..64, split K, sparse scatter and strided taps")
+    t))
