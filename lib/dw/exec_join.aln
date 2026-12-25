@@ -14,6 +14,7 @@
     dw-q4-build-all
     dw-q4-dense-build-all
     dw-q4-dense-build-u8-all
+    dw-q4-dense-build-u8-stripes
     dw-q4-surviving
     dw-q4-u8-range
     dw-q4-i32-range
@@ -305,20 +306,47 @@
          (q4-build-u8-row b (fx+ i 1) n (u8-vec-set lut (- (i64-vec-ref (q4buildcols-uk b) i) (q4buildcols-base b)) sv))))
       (t (q4-build-u8-row b (fx+ i 1) n lut))))
 
-  ;; Build compact u8-vec LUT across all users chunks [ci..nc) when seg-cap <= 255.
-  (def- q4-build-u8-chunks ((chs (pvec c/DwChunk)) (ci i64) (nc i64)
-                            (u-k i64) (u-s i64) (u-t i64) (min-tier i64) (base i64) (seg-cap i64)
-                            (lut !u8-vec)) -> u8-vec
+  ;; Null-free fast leaf for u8-vec LUT build (7 params, last-write-wins, nonzero base).
+  (def- q4-build-u8-fast ((uk i64-vec) (us i32-vec) (ut i32-vec) (mt-sc i64)
+                          (base i64) (i i64) (lut !u8-vec)) -> !u8-vec
+    (cond ((fx>= i (i32-vec-len ut)) lut)
+          ((fx>= (i32-vec-ref ut i) (fx- (fxshr mt-sc 8) 2147483648))
+           (let* ((seg (i32-vec-ref us i)) (sc (fxand mt-sc 255))
+                  (sv (if (and (fx>= seg 0) (fx< seg sc)) seg sc))
+                  (u0 (u64- (i64-vec-ref uk i) base)))
+             (q4-build-u8-fast uk us ut mt-sc base (fx+ i 1)
+                               (u8-vec-set lut (if (fixnump u0) u0 1152921504606846975) sv))))
+          (t (q4-build-u8-fast uk us ut mt-sc base (fx+ i 1) lut))))
+
+  ;; Build compact u8-vec LUT across users chunks [ci..nc) when seg-cap <= 255.
+  (def- q4-build-u8-chunks ((chs (pvec c/DwChunk)) (ci i64) (nc i64) (u-k i64) (u-s i64) (u-t i64)
+                            (min-tier i64) (base i64) (seg-cap i64) (lut !u8-vec)) -> !u8-vec
     (if (fx>= ci nc) lut
-      (let* ((ch (pvec-ref chs ci)) (b (q4-load-bcols ch u-k u-s u-t min-tier base seg-cap)))
-        (q4-build-u8-chunks chs (fx+ ci 1) nc u-k u-s u-t min-tier base seg-cap
-                            (q4-build-u8-row b 0 (c/dwchunk-rows ch) lut)))))
+      (let* ((ch (pvec-ref chs ci)) (nr (c/dwchunk-rows ch))
+             (b (q4-load-bcols ch u-k u-s u-t min-tier base seg-cap))
+             (uk (q4buildcols-uk b)) (us (q4buildcols-us b)) (ut (q4buildcols-ut b))
+             ((l1 !u8-vec)
+              (if (and (null (q4buildcols-uk-bm b)) (null (q4buildcols-us-bm b)) (null (q4buildcols-ut-bm b))
+                       (fx>= seg-cap 0) (fx<= seg-cap 255) (fx>= min-tier -2147483648) (fx<= min-tier 2147483647)
+                       (fx= (i64-vec-len uk) nr) (fx= (i32-vec-len us) nr) (fx= (i32-vec-len ut) nr))
+                (q4-build-u8-fast uk us ut (fx+ (fxshl (fx+ min-tier 2147483648) 8) seg-cap) base 0 lut)
+                (q4-build-u8-row b 0 nr lut))))
+        (q4-build-u8-chunks chs (fx+ ci 1) nc u-k u-s u-t min-tier base seg-cap l1))))
 
   ;; Exported compact u8-vec LUT builder across users chunks (shared by exec_par when seg-cap <= 255).
   (def dw-q4-dense-build-u8-all ((chs (pvec c/DwChunk)) (ci i64) (nc i64)
                                  (u-k i64) (u-s i64) (u-t i64) (min-tier i64) (base i64) (seg-cap i64)
-                                 (lut !u8-vec)) -> u8-vec
+                                 (lut !u8-vec)) -> !u8-vec
     (q4-build-u8-chunks chs ci nc u-k u-s u-t min-tier base seg-cap lut))
+
+  ;; Exported compact u8-vec LUT builder across users stripes without flattening chunks.
+  (def dw-q4-dense-build-u8-stripes ((ust (pvec c/DwStripe)) (si i64) (ns i64)
+                                     (u-k i64) (u-s i64) (u-t i64) (min-tier i64) (base i64) (seg-cap i64)
+                                     (lut !u8-vec)) -> !u8-vec
+    (if (fx>= si ns) lut
+      (let ((chs (c/dwstripe-chunks (pvec-ref ust si))))
+        (dw-q4-dense-build-u8-stripes ust (fx+ si 1) ns u-k u-s u-t min-tier base seg-cap
+                                      (q4-build-u8-chunks chs 0 (pvec-len chs) u-k u-s u-t min-tier base seg-cap lut)))))
 
   ;; True when an integer zone map proves all rows lie in [lo, hi] with 0 NULLs.
   (def- q4-zone-all-in ((zm c/DwZoneMap) (lo i64) (hi i64)) -> bool
@@ -443,32 +471,37 @@
                            (min-tier i64) (t0 i64) (seg-cap i64)) -> (pair i64-vec f64-vec)
     (let* ((tnm (s/dwschema-name (c/dwtable-schema events)))
            (ust (c/dwtable-stripes users)) (est (c/dwtable-stripes events))
-           (u-chs (flatten-stripe-chunks ust 0 (pvec-len ust) (pvec-empty)))
-           (bnds (if (fx<= seg-cap 0) (vec 0 0 nil) (q4-users-bounds ust 0 (pvec-len ust) u-uid nil 0 0 tnm)))
-           (n-qual (if (vec-ref bnds 2) 1 (q4-count-qual-chunks u-chs 0 (pvec-len u-chs) u-uid u-seg u-tier min-tier 0))))
-      (cond
-        ((or (fx= n-qual 0) (fx<= seg-cap 0))
-         (let ((sc (if (fx> seg-cap 0) seg-cap 0))) (ej-pair (i64-vec-make sc 0) (s/dw-make-f64-vec sc 0.0) tnm)))
-        ((and (vec-ref bnds 2) (fx<= seg-cap 255) (fx<= (c/dwtable-total-rows events) 4503599627370496))
-         (let* ((base (vec-ref bnds 0)) (hi (vec-ref bnds 1)) (span (fx+ (fx- hi base) 1))
-                (lut (q4-build-u8-chunks u-chs 0 (pvec-len u-chs) u-uid u-seg u-tier min-tier base seg-cap (u8-vec-make span seg-cap)))
-                (echs (q4-surviving-chunks est 0 (pvec-len est) e-ts e-uid t0 base hi (pvec-empty)))
-                (acc (q4-u8-range-lp lut base hi seg-cap echs 0 (pvec-len echs) e-ts e-uid e-amt t0
-                                     (s/dw-make-f64-vec-mut (fxshl (fx+ seg-cap 1) 1) 0.0))))
-           (q4-unpack-pair acc seg-cap tnm)))
-        ((vec-ref bnds 2)
-         (let* ((base (vec-ref bnds 0)) (hi (vec-ref bnds 1)) (span (fx+ (fx- hi base) 1))
-                (lut (q4-dense-build-chunks u-chs 0 (pvec-len u-chs) u-uid u-seg u-tier min-tier base seg-cap (i32-vec-make span -1)))
-                (echs (q4-surviving-chunks est 0 (pvec-len est) e-ts e-uid t0 base hi (pvec-empty))))
-           (dw-q4-i32-range lut base hi echs 0 (pvec-len echs) e-ts e-uid e-amt t0
-                            (i64-vec-make seg-cap 0) (s/dw-make-f64-vec-mut seg-cap 0.0))))
-        (t
-         (let* ((ht-sz (ht-size-for n-qual)) (mask (fx- ht-sz 1)) (seed (s/dwexecconfig-hash-seed cfg))
-                (built (dw-q4-build-all seed u-chs 0 (pvec-len u-chs) u-uid u-seg u-tier min-tier mask
-                                        (i64-vec-make ht-sz 0) (i32-vec-make ht-sz 0) (u8-vec-make ht-sz 0) 0 0 0))
-                (echs (q4-surviving-chunks est 0 (pvec-len est) e-ts e-uid t0 (vec-ref built 3) (vec-ref built 4) (pvec-empty))))
-           (dw-q4-ht-range seed (vec-ref built 0) (vec-ref built 1) (vec-ref built 2) mask echs 0 (pvec-len echs)
-                           e-ts e-uid e-amt t0 seg-cap (i64-vec-make seg-cap 0) (s/dw-make-f64-vec-mut seg-cap 0.0)))))))
+           (bnds (if (fx<= seg-cap 0) (vec 0 0 nil) (q4-users-bounds ust 0 (pvec-len ust) u-uid nil 0 0 tnm))))
+      (if (and (fx> seg-cap 0) (vec-ref bnds 2) (fx<= seg-cap 255)
+               (fx<= (c/dwtable-total-rows events) 4503599627370496))
+        (let* ((base (vec-ref bnds 0)) (hi (vec-ref bnds 1)) (span (fx+ (fx- hi base) 1))
+               (lut (dw-q4-dense-build-u8-stripes ust 0 (pvec-len ust) u-uid u-seg u-tier
+                                                  min-tier base seg-cap (u8-vec-make span seg-cap)))
+               (echs (q4-surviving-chunks est 0 (pvec-len est) e-ts e-uid t0 base hi (pvec-empty)))
+               (acc (q4-u8-range-lp lut base hi seg-cap echs 0 (pvec-len echs) e-ts e-uid e-amt t0
+                                    (s/dw-make-f64-vec-mut (fxshl (fx+ seg-cap 1) 1) 0.0))))
+          (q4-unpack-pair acc seg-cap tnm))
+        (let* ((u-chs (flatten-stripe-chunks ust 0 (pvec-len ust) (pvec-empty)))
+               (n-qual (if (vec-ref bnds 2) 1
+                         (q4-count-qual-chunks u-chs 0 (pvec-len u-chs) u-uid u-seg u-tier min-tier 0))))
+          (cond
+            ((or (fx= n-qual 0) (fx<= seg-cap 0))
+             (let ((sc (if (fx> seg-cap 0) seg-cap 0)))
+               (ej-pair (i64-vec-make sc 0) (s/dw-make-f64-vec sc 0.0) tnm)))
+            ((vec-ref bnds 2)
+             (let* ((base (vec-ref bnds 0)) (hi (vec-ref bnds 1)) (span (fx+ (fx- hi base) 1))
+                    (lut (q4-dense-build-chunks u-chs 0 (pvec-len u-chs) u-uid u-seg u-tier
+                                                min-tier base seg-cap (i32-vec-make span -1)))
+                    (echs (q4-surviving-chunks est 0 (pvec-len est) e-ts e-uid t0 base hi (pvec-empty))))
+               (dw-q4-i32-range lut base hi echs 0 (pvec-len echs) e-ts e-uid e-amt t0
+                                (i64-vec-make seg-cap 0) (s/dw-make-f64-vec-mut seg-cap 0.0))))
+            (t
+             (let* ((ht-sz (ht-size-for n-qual)) (mask (fx- ht-sz 1)) (seed (s/dwexecconfig-hash-seed cfg))
+                    (built (dw-q4-build-all seed u-chs 0 (pvec-len u-chs) u-uid u-seg u-tier min-tier mask
+                                            (i64-vec-make ht-sz 0) (i32-vec-make ht-sz 0) (u8-vec-make ht-sz 0) 0 0 0))
+                    (echs (q4-surviving-chunks est 0 (pvec-len est) e-ts e-uid t0 (vec-ref built 3) (vec-ref built 4) (pvec-empty))))
+               (dw-q4-ht-range seed (vec-ref built 0) (vec-ref built 1) (vec-ref built 2) mask echs 0 (pvec-len echs)
+                               e-ts e-uid e-amt t0 seg-cap (i64-vec-make seg-cap 0) (s/dw-make-f64-vec-mut seg-cap 0.0)))))))))
 
   ;; Execute Q4 star-schema hash join (events JOIN users ON uid WHERE tier >= min_tier AND ts >= t0 GROUP BY segment).
   (def dw-exec-q4-star-join ((_sbbf-t i64-vec) (cfg s/DwExecConfig) (events c/DwTable) (users c/DwTable)

@@ -616,35 +616,32 @@
                      (e-ts i64) (e-uid i64) (e-amt i64) (u-uid i64) (u-seg i64) (u-tier i64)
                      (min-tier i64) (t0 i64) (seg-cap i64) (threads i64))
                      -> (pair i64-vec f64-vec) (!actors)
-    (let* ((w (clamp-workers threads))
-           (tnm (s/dwschema-name (c/dwtable-schema events)))
+    (let* ((w (clamp-workers threads)) (tnm (s/dwschema-name (c/dwtable-schema events)))
            (ust (c/dwtable-stripes users))
-           (u-chs (all-table-chunks ust 0 (pvec-empty) 0 (pvec-empty)))
            (bnds (if (fx<= seg-cap 0) (vec 0 0 nil)
-                   (ej/dw-q4-users-bounds ust 0 (pvec-len ust) u-uid nil 0 0 tnm)))
-           (n-qual (if (vec-ref bnds 2) 1
-                     (ej/dw-q4-count-qual-all u-chs 0 (pvec-len u-chs) u-uid u-seg u-tier
-                                              min-tier 0))))
-      (cond
-        ((or (fx= n-qual 0) (fx<= seg-cap 0))
-         (let ((cap (if (fx> seg-cap 0) seg-cap 0)))
-           (cons (i64-vec-make cap 0) (s/dw-make-f64-vec cap 0.0))))
-        ((and (vec-ref bnds 2) (fx<= seg-cap 255)
-              (fx<= (c/dwtable-total-rows events) 4503599627370496))
-         (let* ((base (vec-ref bnds 0)) (hi (vec-ref bnds 1)) (span (fx+ (- hi base) 1))
-                (lut (ej/dw-q4-dense-build-u8-all u-chs 0 (pvec-len u-chs) u-uid u-seg u-tier
-                                                  min-tier base seg-cap
-                                                  (u8-vec-make span seg-cap)))
-                (echs (ej/dw-q4-surviving (c/dwtable-stripes events) e-ts e-uid t0 base hi))
-                (nc (pvec-len echs)) (n2 (fxshl (fx+ seg-cap 1) 1))
-                (probe (lambda ((rg (pair i64 i64))) -> f64-vec
-                         (ej/dw-q4-u8-range lut base hi seg-cap echs (fx+ (car rg) 0)
-                                            (fx+ (cdr rg) 0) e-ts e-uid e-amt t0
-                                            (s/dw-make-f64-vec-mut n2 0.0))))
-                (ps (map-jobs w probe (lane-ranges nc events seg-cap))))
-           (fold-inter-workers ps seg-cap)))
-        (t (par-q4-slow cfg events u-chs bnds n-qual e-ts e-uid e-amt u-uid
-                                        u-seg u-tier min-tier t0 seg-cap w)))))
+                   (ej/dw-q4-users-bounds ust 0 (pvec-len ust) u-uid nil 0 0 tnm))))
+      (if (and (fx> seg-cap 0) (vec-ref bnds 2) (fx<= seg-cap 255)
+               (fx<= (c/dwtable-total-rows events) 4503599627370496))
+        (let* ((base (vec-ref bnds 0)) (hi (vec-ref bnds 1)) (span (fx+ (- hi base) 1))
+               (lut (ej/dw-q4-dense-build-u8-stripes ust 0 (pvec-len ust) u-uid u-seg u-tier
+                                                     min-tier base seg-cap (u8-vec-make span seg-cap)))
+               (echs (ej/dw-q4-surviving (c/dwtable-stripes events) e-ts e-uid t0 base hi))
+               (nc (pvec-len echs)) (n2 (fxshl (fx+ seg-cap 1) 1))
+               (probe (lambda ((rg (pair i64 i64))) -> f64-vec
+                        (ej/dw-q4-u8-range lut base hi seg-cap echs (fx+ (car rg) 0)
+                                           (fx+ (cdr rg) 0) e-ts e-uid e-amt t0
+                                           (s/dw-make-f64-vec-mut n2 0.0))))
+               (ps (map-jobs w probe (lane-ranges nc events seg-cap))))
+          (fold-inter-workers ps seg-cap))
+        (let* ((u-chs (all-table-chunks ust 0 (pvec-empty) 0 (pvec-empty)))
+               (n-qual (if (vec-ref bnds 2) 1
+                         (ej/dw-q4-count-qual-all u-chs 0 (pvec-len u-chs) u-uid u-seg u-tier
+                                                  min-tier 0))))
+          (if (or (fx= n-qual 0) (fx<= seg-cap 0))
+            (let ((cap (if (fx> seg-cap 0) seg-cap 0)))
+              (cons (i64-vec-make cap 0) (s/dw-make-f64-vec cap 0.0)))
+            (par-q4-slow cfg events u-chs bnds n-qual e-ts e-uid e-amt u-uid
+                         u-seg u-tier min-tier t0 seg-cap w))))))
 
   ;; Execute Q4 star-schema hash join across W worker threads via pmap!
   (def dw-par-q4-star-join ((_sbbf-t i64-vec) (cfg s/DwExecConfig) (events c/DwTable)

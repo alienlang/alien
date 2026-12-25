@@ -10,6 +10,7 @@
 ;;; Nullable tables of 4M and 8M rows must aggregate under a 32 and a 16 MiB heap, also when every
 ;;; stripe holds a single 16-row chunk. How chunks are cut into stripes never changes a result.
 
+(import result :as res)
 (import dw.schema :as s)
 (import dw.column :as c)
 (import dw.exec_agg :as ea)
@@ -303,6 +304,194 @@
          (fx= (i64-vec-ref (car one) 0) 8) (same (f64-vec-ref (cdr one) 0) 3.25)
          (fx= (i64-vec-len (car one)) 100000)
          (groups-same one (ep/dw-par-q2 tiny 2 3 100000 16) 0))))
+
+;; Compare two u8-vec LUTs byte for byte.
+(def- q4-u8-same ((a u8-vec) (b u8-vec) (i i64)) -> bool
+  (or (fx>= i (u8-vec-len a))
+      (and (fx= (u8-vec-ref a i) (u8-vec-ref b i)) (q4-u8-same a b (fx+ i 1)))))
+
+;; Build a validity bitmap with bits [0..n) set except index skip (-1 sets all).
+(def- q4-mk-bm ((bm !i64-vec) (i i64) (n i64) (skip i64)) -> !i64-vec
+  (if (fx>= i n) bm (q4-mk-bm (c/dw-valid-set bm i (not (fx= i skip))) (fx+ i 1) n skip)))
+
+;; Fill users columns from lists of (uid-off seg tier) triples.
+(def- q4-fill-u ((rows (list (tuple i64 i64 i64))) (base i64) (i i64)
+                 (uk !i64-vec) (us !i32-vec) (ut !i32-vec)) -> c/DwChunk
+  (if (null rows)
+    (c/make-dwchunk i (s/dw-pvec-from-list
+                        (list (c/ChunkI64 uk nil) (c/ChunkI32 us nil) (c/ChunkI32 ut nil))))
+    (let ((r (car rows)))
+      (q4-fill-u (cdr rows) base (fx+ i 1)
+                 (i64-vec-set uk i (+ base (vec-ref r 0)))
+                 (i32-vec-set us i (vec-ref r 1))
+                 (i32-vec-set ut i (vec-ref r 2))))))
+
+;; Attach optional validity bitmaps to a users chunk (forces q4-build-u8-row fallback).
+(def- q4-with-bm ((ch c/DwChunk) (ku i64) (su i64) (tu i64)) -> c/DwChunk
+  (let* ((n (c/dwchunk-rows ch)) (cols (c/dwchunk-cols ch)) (w (c/dw-valid-words n))
+         (kb (if (fx= ku -2) nil (q4-mk-bm (i64-vec-make w 0) 0 n ku)))
+         (sb (if (fx= su -2) nil (q4-mk-bm (i64-vec-make w 0) 0 n su)))
+         (tb (if (fx= tu -2) nil (q4-mk-bm (i64-vec-make w 0) 0 n tu)))
+         (kv (match (pvec-ref cols 0) ((c/ChunkI64 d _) d) (_ (i64-vec-make 0 0))))
+         (sv (match (pvec-ref cols 1) ((c/ChunkI32 d _) d) (_ (i32-vec-make 0 0))))
+         (tv (match (pvec-ref cols 2) ((c/ChunkI32 d _) d) (_ (i32-vec-make 0 0)))))
+    (c/make-dwchunk n (s/dw-pvec-from-list
+                        (list (c/ChunkI64 kv kb) (c/ChunkI32 sv sb) (c/ChunkI32 tv tb))))))
+
+;; Construct one users chunk from (uid-off seg tier) triples.
+(def- q4-mk-u ((rows (list (tuple i64 i64 i64))) (base i64)) -> c/DwChunk
+  (let ((n (len rows)))
+    (q4-fill-u rows base 0 (i64-vec-make n 0) (i32-vec-make n 0) (i32-vec-make n 0))))
+
+;; Verify q4-build-u8-fast matches q4-build-u8-row byte-for-byte for one (base, mt, sc).
+(def- q4-lut-ok ((rows (list (tuple i64 i64 i64))) (base i64) (mt i64) (sc i64)
+                 (want (list i64))) -> bool
+  (let* ((cf (q4-mk-u rows base)) (cb (q4-with-bm cf -1 -2 -2))
+         (lf (ej/dw-q4-dense-build-u8-all (pvec-push (pvec-empty) cf) 0 1 0 1 2
+                                          mt base sc (u8-vec-make 5 sc)))
+         (lb (ej/dw-q4-dense-build-u8-all (pvec-push (pvec-empty) cb) 0 1 0 1 2
+                                          mt base sc (u8-vec-make 5 sc)))
+         (lw (list (u8-vec-ref lf 0) (u8-vec-ref lf 1) (u8-vec-ref lf 2)
+                   (u8-vec-ref lf 3) (u8-vec-ref lf 4))))
+    (and (q4-u8-same lf lb 0) (equal lw want))))
+
+;; Return true when a direct u8 LUT build traps OOB on both null-free and nullable chunks.
+(def- q4-oob-traps ((uid int) (base i64)) -> bool (!try)
+  (let* ((uk (i64-vec-set (i64-vec-make 1 0) 0 uid)) (us (i32-vec-make 1 1)) (ut (i32-vec-make 1 5))
+         (cf (c/make-dwchunk 1 (s/dw-pvec-from-list
+               (list (c/ChunkI64 uk nil) (c/ChunkI32 us nil) (c/ChunkI32 ut nil)))))
+         (cb (q4-with-bm cf -1 -2 -2))
+         (tf (res/err-p (res/from-try
+               (xa-try (lambda () -> u8-vec
+                         (ej/dw-q4-dense-build-u8-all (pvec-push (pvec-empty) cf)
+                                                      0 1 0 1 2 2 base 4 (u8-vec-make 5 4)))))))
+         (tb (res/err-p (res/from-try
+               (xa-try (lambda () -> u8-vec
+                         (ej/dw-q4-dense-build-u8-all (pvec-push (pvec-empty) cb)
+                                                      0 1 0 1 2 2 base 4 (u8-vec-make 5 4))))))))
+    (and tf tb)))
+
+;; Verify out-of-range uids trap instead of aliasing mod 2^60, and seg-cap <= 0 preserves error parity.
+(def- test-q4-lut-oob ((sb i64-vec) (cfg s/DwExecConfig)) -> bool (!actors !try)
+  (let* ((p59 576460752303423488)
+         (p60 1152921504606846976)
+         (ok-dir (and (q4-oob-traps (s/DW-I61-MIN) 0)
+                      (q4-oob-traps 0 (s/DW-I61-MIN))
+                      (q4-oob-traps (- p60 1000) -1000)
+                      (q4-oob-traps (- 0 p59) p59)
+                      (q4-oob-traps p59 (- 0 p59))
+                      (q4-oob-traps (+ p60 1) 0)
+                      (q4-oob-traps (+ (* 3 p60) 2) 0)
+                      (q4-oob-traps -6 0)))
+         ;; Stale users zone map [-8, -8] with forged second row uid = -8 + 2^60 must trap in serial & par.
+         (scu (users-schema))
+         (uk (i64-vec-set (i64-vec-make 2 -8) 1 (+ -8 p60)))
+         (us (i32-vec-set (i32-vec-make 2 1) 1 2))
+         (ut (i32-vec-make 2 5))
+         (uch (c/make-dwchunk 2 (s/dw-pvec-from-list
+                (list (c/ChunkI64 uk nil) (c/ChunkI32 us nil) (c/ChunkI32 ut nil)))))
+         (zms (s/dw-pvec-from-list
+                (list (c/IntZone -8 -8 2 0 4) (c/IntZone 1 2 2 0 4) (c/IntZone 5 5 2 0 4))))
+         (bfs (s/dw-pvec-from-list (list nil nil nil)))
+         (dms (s/dw-pvec-from-list (list (c/DictLocal) (c/DictLocal) (c/DictLocal))))
+         (ust (c/make-dwstripe 2 (pvec-push (pvec-empty) uch) zms bfs dms))
+         (utbl (c/dw-table-from-stripes scu (pvec-push (pvec-empty) ust)))
+         (evc (c/make-dwchunk 2 (s/dw-pvec-from-list
+                (list (c/ChunkI64 (i64-vec-make 2 10) nil)
+                      (c/ChunkI64 (i64-vec-make 2 -8) nil)
+                      (c/ChunkI32 (i32-vec-make 2 0) nil)
+                      (c/ChunkF64 (f64-vec-make 2 2.5) nil)))))
+         (ev (stripe-table (events-schema) (list evc)))
+         (ok-stale
+           (and (res/err-p (res/from-try
+                  (xa-try (lambda () -> (pair i64-vec f64-vec)
+                            (ej/dw-exec-q4-star-join sb cfg ev utbl 0 1 3 0 1 2 2 0 4)))))
+                (res/err-p (res/from-try
+                  (xa-try (lambda () -> (pair i64-vec f64-vec)
+                            (ep/dw-par-q4-star-join sb cfg ev utbl 0 1 3 0 1 2 2 0 4 1)))))
+                (res/err-p (res/from-try
+                  (xa-try (lambda () -> (pair i64-vec f64-vec)
+                            (ep/dw-par-q4-star-join sb cfg ev utbl 0 1 3 0 1 2 2 0 4 4)))))))
+         ;; Malformed users chunk (short tier vec) with seg-cap <= 0 must trap in both serial & par.
+         (bad-ch (c/make-dwchunk 1 (s/dw-pvec-from-list
+                   (list (c/ChunkI64 (i64-vec-make 1 0) nil)
+                         (c/ChunkI32 (i32-vec-make 1 0) nil)
+                         (c/ChunkI32 (i32-vec-make 0 0) nil)))))
+         (bad-u (c/dw-table-from-stripes scu
+                  (pvec-push (pvec-empty)
+                    (c/dw-stripe-from-chunks sb scu (pvec-push (pvec-empty) bad-ch) 0))))
+         (ok-cap0
+           (and (res/err-p (res/from-try
+                  (xa-try (lambda () -> (pair i64-vec f64-vec)
+                            (ej/dw-exec-q4-star-join sb cfg ev bad-u 0 1 3 0 1 2 2 0 0)))))
+                (res/err-p (res/from-try
+                  (xa-try (lambda () -> (pair i64-vec f64-vec)
+                            (ep/dw-par-q4-star-join sb cfg ev bad-u 0 1 3 0 1 2 2 0 0 1)))))
+                (res/err-p (res/from-try
+                  (xa-try (lambda () -> (pair i64-vec f64-vec)
+                            (ep/dw-par-q4-star-join sb cfg ev bad-u 0 1 3 0 1 2 2 0 0 4)))))
+                (res/err-p (res/from-try
+                  (xa-try (lambda () -> (pair i64-vec f64-vec)
+                            (ep/dw-par-q4-star-join sb cfg ev bad-u 0 1 3 0 1 2 2 0 -1 4))))))))
+    (and ok-dir ok-stale ok-cap0)))
+
+;; Verify duplicate-uid last-write-wins, nonzero/i61 base, nullable users, and multi-stripe Q4.
+(def- test-q4-lut ((sb i64-vec) (cfg s/DwExecConfig)) -> bool (!actors)
+  (let* ((rows (list (vec 0 1 2) (vec 0 3 1) (vec 0 2 3) (vec 1 1 2) (vec 1 2 1)
+                     (vec 2 1 2) (vec 2 4 2) (vec 3 0 2) (vec 3 -1 3) (vec 4 0 1)))
+         (want (list 2 1 4 4 4))
+         (ok-bases (and (q4-lut-ok rows 0 2 4 want)
+                        (q4-lut-ok rows 1000 2 4 want)
+                        (q4-lut-ok rows -500 2 4 want)
+                        (q4-lut-ok rows (s/DW-I61-MIN) 2 4 want)
+                        (q4-lut-ok rows (- (s/DW-I61-MAX) 5) 2 4 want)
+                        (q4-lut-ok rows 0 -2147483648 4 (list 2 2 4 4 0))
+                        (q4-lut-ok rows 0 -2147483649 4 (list 2 2 4 4 0))
+                        (q4-lut-ok rows 0 2147483647 4 (list 4 4 4 4 4))
+                        (q4-lut-ok (list (vec 0 254 2) (vec 1 255 2) (vec 2 10 1))
+                                   -100 2 255 (list 254 255 255 255 255))))
+         ;; Mixed null-free / nullable (NULL uid, seg, tier over poisoned values) / null-free.
+         (c0 (q4-mk-u (list (vec 0 1 2) (vec 1 2 2) (vec 2 0 2)) -50))
+         (c1 (q4-with-bm (q4-mk-u (list (vec 1 3 9) (vec 0 3 9) (vec 2 3 9)) -50) 0 1 2))
+         (c2 (q4-mk-u (list (vec 2 1 2) (vec 0 2 1)) -50))
+         (pm (pvec-push (pvec-push (pvec-push (pvec-empty) c0) c1) c2))
+         (pb (pvec-push (pvec-push (pvec-push (pvec-empty) (q4-with-bm c0 -1 -2 -2)) c1)
+                        (q4-with-bm c2 -1 -2 -2)))
+         (lm (ej/dw-q4-dense-build-u8-all pm 0 3 0 1 2 2 -50 4 (u8-vec-make 4 4)))
+         (lb (ej/dw-q4-dense-build-u8-all pb 0 3 0 1 2 2 -50 4 (u8-vec-make 4 4)))
+         (ok-mix (and (q4-u8-same lm lb 0)
+                      (equal (list (u8-vec-ref lm 0) (u8-vec-ref lm 1) (u8-vec-ref lm 2))
+                             (list 1 2 1))))
+         ;; End-to-end multi-stripe build-u8-stripes with nonzero base and seg-cap == 0.
+         (scu (users-schema))
+         (s0 (c/dw-stripe-from-chunks sb scu (pvec-push (pvec-empty) (q4-mk-u rows -500)) 0))
+         (s1 (c/dw-stripe-from-chunks sb scu
+               (pvec-push (pvec-empty) (q4-mk-u (list (vec 0 0 2)) -500)) 1))
+         (uf (c/dw-table-from-stripes scu (pvec-push (pvec-push (pvec-empty) s0) s1)))
+         (b0 (c/dw-stripe-from-chunks sb scu
+               (pvec-push (pvec-empty) (q4-with-bm (q4-mk-u rows -500) -1 -2 -2)) 0))
+         (b1 (c/dw-stripe-from-chunks sb scu
+               (pvec-push (pvec-empty) (q4-with-bm (q4-mk-u (list (vec 0 0 2)) -500) -1 -2 -2)) 1))
+         (ub (c/dw-table-from-stripes scu (pvec-push (pvec-push (pvec-empty) b0) b1)))
+         (evc (c/make-dwchunk 4 (s/dw-pvec-from-list
+                (list (c/ChunkI64 (i64-vec-make 4 10) nil)
+                      (c/ChunkI64 (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-make 4 -498)
+                                    0 -500) 1 -499) 2 -498) nil)
+                      (c/ChunkI32 (i32-vec-make 4 0) nil)
+                      (c/ChunkF64 (f64-vec-make 4 2.5) nil)))))
+         (ev (stripe-table (events-schema) (list evc)))
+         (rf (ep/dw-par-q4-star-join sb cfg ev uf 0 1 3 0 1 2 2 0 4 4))
+         (rb (ep/dw-par-q4-star-join sb cfg ev ub 0 1 3 0 1 2 2 0 4 4))
+         (r0 (ep/dw-par-q4-star-join sb cfg ev uf 0 1 3 0 1 2 2 0 0 4))
+         (ok-e2e (and (groups-same rf rb 0)
+                      (groups-same rf (ep/dw-par-q4-star-join sb cfg ev uf 0 1 3 0 1 2 2 0 4 1) 0)
+                      (groups-same rf (ep/dw-par-q4-star-join sb cfg ev uf 0 1 3 0 1 2 2 0 4 8) 0)
+                      (groups-same rf (ej/dw-exec-q4-star-join sb cfg ev uf 0 1 3 0 1 2 2 0 4) 0)
+                      (fx= (i64-vec-ref (car rf) 0) 1) (fx= (i64-vec-ref (car rf) 1) 1)
+                      (fx= (i64-vec-ref (car rf) 2) 0) (fx= (i64-vec-ref (car rf) 3) 0)
+                      (same (f64-vec-ref (cdr rf) 0) 2.5) (same (f64-vec-ref (cdr rf) 1) 2.5)
+                      (fx= (i64-vec-len (car r0)) 0) (fx= (f64-vec-len (cdr r0)) 0))))
+    (and ok-bases ok-mix ok-e2e)))
 
 ;; Row value by key class. Keys 0-7 are special and the rest are inexact decimals.
 (def- special ((key i64) (g i64) (early bool)) -> f64
@@ -620,7 +809,7 @@
        (capped-ok "heap-stripes" "16777216")))
 
 ;; Run all parallel edge and parity tests.
-(def main () -> i64 (!io !exec !actors)
+(def main () -> i64 (!io !exec !actors !try)
   (let* ((sc (q3-schema))
          (sbbf (s/dw-sbbf-make-table))
          (cfg (s/dw-default-config))
@@ -692,6 +881,7 @@
          (top (test-order sbbf cfg))
          (tiles (test-tiles sbbf cfg))
          (groups (test-groups sbbf cfg cfg-ns))
+         (q4-lut (and (test-q4-lut sbbf cfg) (test-q4-lut-oob sbbf cfg)))
          (specials (test-special sbbf cfg))
          (config (test-config sbbf cfg cfg-ns))
          (wrap (test-wrap sbbf cfg))
@@ -703,13 +893,14 @@
                      (nulls-ok 72 2048 8388608 (widths)) (nulls-ok 30 6000 8388608 (widths))
                      (nulls-ok 30 6000 1048576 (widths)) (test-heap)))
          (all-ok (and ok-empty ok-sm ok-md ok-few ok-neg ok-t2 ok-t2-ovf ok-hi ok-negk
-                      ok-bigk ok-ns many top tiles groups specials config wrap limits
+                      ok-bigk ok-ns many top tiles groups q4-lut specials config wrap limits
                       large-k stripes nulls)))
     (print "empty=" ok-empty " sm=" ok-sm " md=" ok-md " few=" ok-few
            " neg=" ok-neg " t2=" ok-t2 " t2_ovf=" ok-t2-ovf " hi=" ok-hi " negk=" ok-negk
            " bigk=" ok-bigk " nostrict=" ok-ns " many=" many " top=" top " tiles=" tiles
-           " groups=" groups " specials=" specials " config=" config " wrap=" wrap
-           " limits=" limits " large_k=" large-k " stripes=" stripes " nulls=" nulls)
+           " groups=" groups " q4_lut=" q4-lut " specials=" specials " config=" config
+           " wrap=" wrap " limits=" limits " large_k=" large-k " stripes=" stripes
+           " nulls=" nulls)
     (if all-ok
       (progn (print "DW_PAR_Q3_OK ALL_TESTS_PASSED") 0)
       (error "DW_PAR_Q3_FAIL"))))
