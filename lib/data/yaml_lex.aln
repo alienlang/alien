@@ -118,17 +118,16 @@
   (defmacro swar8-hit (m)
     `(fxshr (i64-ctz ,m) 3))
 
-  ;; Borrow-free 6-op 8-byte u64 check (unmasked): bit 7 of lane k is set iff byte k is NOT in [32..126] U {10}.
+  ;; Borrow-free 5-op 8-byte u64 check (unmasked): bit 7 of lane k is set iff byte k is NOT in [32..126] U {10}.
+  ;; Uses y = w ^ 0x0a: ((y + 0x7f) ^ (y + 0x60)) sets bit 7 iff y in [1..31] (i.e. b in [0..31]\{10}), eliminating NOT+AND.
   (defmacro yaml-bad-raw (w)
     (let ((c01 72340172838076673) (c0a (* 10 72340172838076673))
           (c60 (* 96 72340172838076673)) (c7f (* 127 72340172838076673)))
-      `(let ((yb--w ,w))
-         (u64-or yb--w
-           (u64-or (u64+ yb--w ,c01)
-             (u64-and (u64-not (u64+ yb--w ,c60))
-                      (u64+ (u64-xor yb--w ,c0a) ,c7f)))))))
+      `(let* ((yb--w ,w) (yb--y (u64-xor yb--w ,c0a)))
+         (u64-or (u64-or yb--w (u64+ yb--w ,c01))
+                 (u64-xor (u64+ yb--y ,c7f) (u64+ yb--y ,c60))))))
 
-  ;; 64-byte (8x u64) leaf 6-op SWAR ASCII+LF fast-scanner (left-linear 1-reg OR accumulator, zero spills, exact 16B hit locator).
+  ;; 64-byte (8x u64) leaf 5-op SWAR ASCII+LF fast-scanner (left-linear 1-reg OR accumulator, zero spills, exact 16B hit locator).
   (def- validate-clean-lf-swar ((s str) (i i64) (n i64)) -> i64
     (cond
       ((fx<= (fx+ i 64) n)
