@@ -367,10 +367,161 @@
       (fx= rc1 16) (fx= (ssh/ssh-meta-rc m2) -7)
       (fx= (i64-vec-ref m2 1) -1) (fx= (i64-vec-ref m2 11) -1))))
 
+(def- lcg-next ((st i64)) -> i64
+  (fxand (fx+ (fx* st 1103515245) 12345) 2147483647))
+
+(def- u8-copy ((src u8-vec) (dst !u8-vec) (i i64) (n i64)) -> !u8-vec
+  (if (fx>= i n) dst (u8-copy src (u8-vec-set dst i (u8-vec-ref src i)) (fx+ i 1) n)))
+
+(def- u8-flip ((src u8-vec) (idx i64) (mask i64)) -> u8-vec
+  (let ((n (u8-vec-len src)))
+    (u8-vec-set (u8-copy src (u8-vec-make n 0) 0 n) idx (fxxor (u8-vec-ref src idx) mask))))
+
+;; Exhaustive Terrapin CVE-2023-48795 sweep across all 256 possible msg_type bytes 0..255.
+(def- strict-kex-sweep ((mt i64)) -> bool
+  (if (fx>= mt 256) t
+    (let* ((pkt (mk-pkt mt 5 8))
+           (rc (ssh/ssh-validate-packet pkt 0 16 8 0 1024 1))
+           (allowed (or (fx= mt 1) (fx= mt 20) (fx= mt 21) (and (fx>= mt 30) (fx<= mt 49))))
+           (ok (if allowed (fx= rc 16) (fx= rc -7))))
+      (if ok (strict-kex-sweep (fx+ mt 1)) nil))))
+
+;; Verify all truncations 0..n-1 fail closed (< 0) on a banner/packet/kexinit/pubkey/sig.
+(def- trunc-sweep ((buf u8-vec) (i i64) (n i64) (kind i64)) -> bool
+  (if (fx>= i n) t
+    (let ((rc (case kind
+                (0 (ssh/ssh-validate-banner buf 0 i 0))
+                (1 (ssh/ssh-validate-packet buf 0 i 8 0 4096 1))
+                (2 (ssh/ssh-validate-kexinit buf 0 i 0))
+                (3 (ssh/ssh-validate-pubkey buf 0 i 0))
+                (else (ssh/ssh-validate-sig buf 0 i 0)))))
+      (if (fx< rc 0) (trunc-sweep buf (fx+ i 1) n kind) nil))))
+
+;; Crash-only / rc-bounds fuzz: 300 deterministic LCG random byte mutations across banner/packet/KEXINIT/pubkey/sig.
+(def- ssh-lcg-mut-loop ((k i64) (st i64) (bn u8-vec) (pk u8-vec) (kx u8-vec) (pub u8-vec) (sg u8-vec)) -> bool
+  (if (fx<= k 0) t
+    (let* ((s1 (lcg-next st)) (s2 (lcg-next s1)) (s3 (lcg-next s2))
+           (kind (fxmod (fxshr s1 8) 5))
+           (base (case kind (0 bn) (1 pk) (2 kx) (3 pub) (else sg)))
+           (n (u8-vec-len base))
+           (idx (fxmod (fxshr s2 8) n))
+           (xv (fx+ 1 (fxmod (fxshr s3 12) 255)))
+           (mut (u8-flip base idx xv))
+           (rc (case kind
+                 (0 (ssh/ssh-validate-banner mut 0 n 0))
+                 (1 (ssh/ssh-validate-packet mut 0 n 8 0 4096 1))
+                 (2 (ssh/ssh-validate-kexinit mut 0 n 0))
+                 (3 (ssh/ssh-validate-pubkey mut 0 n 0))
+                 (else (ssh/ssh-validate-sig mut 0 n 0))))
+           (ok (or (and (fx>= rc 1) (fx<= rc n)) (and (fx>= rc -14) (fx<= rc -1)))))
+      (if ok (ssh-lcg-mut-loop (fx- k 1) s3 bn pk kx pub sg) nil))))
+
+;; Wave 2 hostile-input CVE suite: asserted fail-closed checks (256-msg Terrapin sweep, per-list KEXINIT
+;; none-downgrade, mpint canonicality & 2^30+1 cap, ECDSA 33B r/s & pubkey/sig bounds, full truncations)
+;; plus 300 crash-only/rc-bounds deterministic LCG mutations.
+(def- test-hostile-cve-and-mutations () -> bool
+  (let* ((bn-ok (u8-str "SSH-2.0-OpenSSH_9.6\r\n"))
+         (pkt-ok (mk-pkt 21 5 8))
+         (kex-ok (mk-kex "curve25519-sha256" "ssh-ed25519" "aes256-gcm@openssh.com" "aes256-gcm@openssh.com"
+                         "hmac-sha2-256" "hmac-sha2-256" "none" "none" "" "" 0 0))
+         ;; Individual "none" downgrade in each of lists 2, 3, 4, 5
+         (k-n2 (mk-kex "curve25519-sha256" "ssh-ed25519" "none" "aes256-ctr" "hmac-sha2-256" "hmac-sha2-256" "none" "none" "" "" 0 0))
+         (k-n3 (mk-kex "curve25519-sha256" "ssh-ed25519" "aes256-ctr" "none" "hmac-sha2-256" "hmac-sha2-256" "none" "none" "" "" 0 0))
+         (k-n4 (mk-kex "curve25519-sha256" "ssh-ed25519" "aes256-ctr" "aes256-ctr" "none" "hmac-sha2-256" "none" "none" "" "" 0 0))
+         (k-n5 (mk-kex "curve25519-sha256" "ssh-ed25519" "aes256-ctr" "aes256-ctr" "hmac-sha2-256" "none" "none" "none" "" "" 0 0))
+         ((mn2 !i64-vec) (ssh/ssh-validate-kexinit-into k-n2 0 (u8-vec-len k-n2) 2 (ssh/ssh-meta-new)))
+         ((mn3 !i64-vec) (ssh/ssh-validate-kexinit-into k-n3 0 (u8-vec-len k-n3) 2 (ssh/ssh-meta-new)))
+         ((mn4 !i64-vec) (ssh/ssh-validate-kexinit-into k-n4 0 (u8-vec-len k-n4) 2 (ssh/ssh-meta-new)))
+         ((mn5 !i64-vec) (ssh/ssh-validate-kexinit-into k-n5 0 (u8-vec-len k-n5) 2 (ssh/ssh-meta-new)))
+         ;; Malformed name-list syntax: leading comma, trailing comma, space, 64B ok vs 65B fail, empty list 1..6
+         (k-lc (mk-kex ",a" "ssh-ed25519" "aes256-ctr" "aes256-ctr" "hmac-sha2-256" "hmac-sha2-256" "none" "none" "" "" 0 0))
+         (k-tc (mk-kex "a," "ssh-ed25519" "aes256-ctr" "aes256-ctr" "hmac-sha2-256" "hmac-sha2-256" "none" "none" "" "" 0 0))
+         (k-sp (mk-kex "a b" "ssh-ed25519" "aes256-ctr" "aes256-ctr" "hmac-sha2-256" "hmac-sha2-256" "none" "none" "" "" 0 0))
+         (k-64 (mk-kex "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+                       "ssh-ed25519" "aes256-ctr" "aes256-ctr" "hmac-sha2-256" "hmac-sha2-256" "none" "none" "" "" 0 0))
+         (k-e1 (mk-kex "curve25519-sha256" "" "aes256-ctr" "aes256-ctr" "hmac-sha2-256" "hmac-sha2-256" "none" "none" "" "" 0 0))
+         (k-e4 (mk-kex "curve25519-sha256" "ssh-ed25519" "aes256-ctr" "aes256-ctr" "" "hmac-sha2-256" "none" "none" "" "" 0 0))
+         ;; MPINT canonical edge cases + 2^30+1 length DoS cap
+         (mp-p128 (u8-hex "000000020080"))
+         (mp-m128 (u8-hex "0000000180"))
+         (mp-m129 (u8-hex "00000002ff7f"))
+         (mp-bad00 (u8-hex "000000020000"))
+         (mp-badff (u8-hex "00000002ffff"))
+         (mp-cap1 (u8-hex "4000000101020304"))
+         ;; Pubkey & sig trailing + off-by-1 + ECDSA wrong curve / compressed / r=0 / trailing in sig blob
+         (ed-pk (ssh/ssh-encode-ed25519-pubkey-into (u8-vec-make 32 9) 0 32 (u8-vec-make 51 0) 0))
+         (ed-sig (u8-cat (w-s "ssh-ed25519") (w-str (u8-vec-make 64 5))))
+         (ed-pk-tr (u8-cat ed-pk (u8-vec-make 1 0)))
+         (ed-sig-tr (u8-cat ed-sig (u8-vec-make 1 0)))
+         (ed-pk-33 (u8-cat (w-s "ssh-ed25519") (w-str (u8-vec-make 33 1))))
+         (ed-sig-63 (u8-cat (w-s "ssh-ed25519") (w-str (u8-vec-make 63 1))))
+         (ed-sig-65 (u8-cat (w-s "ssh-ed25519") (w-str (u8-vec-make 65 1))))
+         (ec-q (u8-hex (cat "046b17d1f2e12c4247f8bce6e563a440f277037d812deb33a0f4a13945d898c296"
+                            "4fe342e2fe1a7f9b8ee7eb4a7c0f9e162bce33576b315ececbb6406837bf51f5")))
+         (ec-badc (u8-cat (w-s "ecdsa-sha2-nistp256") (u8-cat (w-s "nistp384") (w-str ec-q))))
+         (ec-p64 (u8-cat (w-s "ecdsa-sha2-nistp256") (u8-cat (w-s "nistp256") (w-str (u8-vec-set (u8-vec-make 64 1) 0 4)))))
+         (mp-pos1 (u8-hex "0000000101"))
+         (mp-pos32-hi (w-str (u8-vec-set (u8-vec-set (u8-vec-make 33 1) 0 0) 1 128)))
+         (mp-pos33 (w-str (u8-vec-make 33 1)))
+         (ec-r0 (u8-cat (w-s "ecdsa-sha2-nistp256") (w-str (u8-cat (u8-hex "00000000") mp-pos1))))
+         (ec-r33 (u8-cat (w-s "ecdsa-sha2-nistp256") (w-str (u8-cat mp-pos33 mp-pos1))))
+         (ec-s33 (u8-cat (w-s "ecdsa-sha2-nistp256") (w-str (u8-cat mp-pos1 mp-pos33))))
+         (ec-rs32hi (u8-cat (w-s "ecdsa-sha2-nistp256") (w-str (u8-cat mp-pos32-hi mp-pos32-hi))))
+         (ec-sneg (u8-cat (w-s "ecdsa-sha2-nistp256") (w-str (u8-cat mp-pos1 mp-m128))))
+         (ec-tr (u8-cat (w-s "ecdsa-sha2-nistp256") (w-str (u8-cat (u8-cat mp-pos1 mp-pos1) (u8-vec-make 1 0)))))
+         (rsa-s255 (u8-cat (w-s "rsa-sha2-256") (w-str (u8-vec-make 255 7)))))
+    (and
+      ;; 256-value Terrapin strict-KEX allowlist sweep
+      (strict-kex-sweep 0)
+      ;; Per-list KEXINIT "none" downgrade rejection & exact bitmasks (1, 2, 4, 8)
+      (fx= (ssh/ssh-validate-kexinit k-n2 0 (u8-vec-len k-n2) 0) -10) (fx= (i64-vec-ref mn2 8) 1)
+      (fx= (ssh/ssh-validate-kexinit k-n3 0 (u8-vec-len k-n3) 0) -10) (fx= (i64-vec-ref mn3 8) 2)
+      (fx= (ssh/ssh-validate-kexinit k-n4 0 (u8-vec-len k-n4) 0) -10) (fx= (i64-vec-ref mn4 8) 4)
+      (fx= (ssh/ssh-validate-kexinit k-n5 0 (u8-vec-len k-n5) 0) -10) (fx= (i64-vec-ref mn5 8) 8)
+      (fx= (ssh/ssh-validate-kexinit k-lc 0 (u8-vec-len k-lc) 0) -9)
+      (fx= (ssh/ssh-validate-kexinit k-tc 0 (u8-vec-len k-tc) 0) -9)
+      (fx= (ssh/ssh-validate-kexinit k-sp 0 (u8-vec-len k-sp) 0) -9)
+      (fx= (ssh/ssh-validate-kexinit k-64 0 (u8-vec-len k-64) 0) (u8-vec-len k-64))
+      (fx= (ssh/ssh-validate-kexinit k-e1 0 (u8-vec-len k-e1) 0) -9)
+      (fx= (ssh/ssh-validate-kexinit k-e4 0 (u8-vec-len k-e4) 0) -9)
+      ;; MPINT canonicality & 2^30+1 DoS cap
+      (fx= (ssh/ssh-validate-mpint mp-p128 0 6 2) 6)
+      (fx= (ssh/ssh-validate-mpint mp-m128 0 5 0) 5) (fx= (ssh/ssh-validate-mpint mp-m128 0 5 1) -11)
+      (fx= (ssh/ssh-validate-mpint mp-m129 0 6 0) 6) (fx= (ssh/ssh-validate-mpint mp-m129 0 6 2) -11)
+      (fx= (ssh/ssh-validate-mpint mp-bad00 0 6 0) -11)
+      (fx= (ssh/ssh-validate-mpint mp-badff 0 6 0) -11)
+      (fx= (ssh/ssh-validate-mpint mp-cap1 0 8 0) -11)
+      ;; Pubkey & sig trailing + off-by-1 + ECDSA/RSA negative checks
+      (fx= (ssh/ssh-validate-pubkey ed-pk-tr 0 (u8-vec-len ed-pk-tr) 0) -4)
+      (fx= (ssh/ssh-validate-pubkey ed-pk-tr 0 (u8-vec-len ed-pk-tr) 4) 51)
+      (fx= (ssh/ssh-validate-sig ed-sig-tr 0 (u8-vec-len ed-sig-tr) 0) -4)
+      (fx= (ssh/ssh-validate-sig ed-sig-tr 0 (u8-vec-len ed-sig-tr) 4) 83)
+      (fx= (ssh/ssh-validate-pubkey ed-pk-33 0 (u8-vec-len ed-pk-33) 0) -13)
+      (fx= (ssh/ssh-validate-sig ed-sig-63 0 (u8-vec-len ed-sig-63) 0) -13)
+      (fx= (ssh/ssh-validate-sig ed-sig-65 0 (u8-vec-len ed-sig-65) 0) -13)
+      (fx= (ssh/ssh-validate-pubkey ec-badc 0 (u8-vec-len ec-badc) 0) -13)
+      (fx= (ssh/ssh-validate-pubkey ec-p64 0 (u8-vec-len ec-p64) 0) -13)
+      (fx= (ssh/ssh-validate-sig ec-r0 0 (u8-vec-len ec-r0) 0) -13)
+      ;; Kill (> rmag 32) and (> smag 32) mutants while accepting 32B-magnitude high-bit positive r,s (33 wire bytes)
+      (fx= (ssh/ssh-validate-sig ec-r33 0 (u8-vec-len ec-r33) 0) -13)
+      (fx= (ssh/ssh-validate-sig ec-s33 0 (u8-vec-len ec-s33) 0) -13)
+      (fx= (ssh/ssh-validate-sig ec-rs32hi 0 (u8-vec-len ec-rs32hi) 0) (u8-vec-len ec-rs32hi))
+      (fx= (ssh/ssh-validate-sig ec-sneg 0 (u8-vec-len ec-sneg) 0) -13)
+      (fx= (ssh/ssh-validate-sig ec-tr 0 (u8-vec-len ec-tr) 0) -13)
+      (fx= (ssh/ssh-validate-sig rsa-s255 0 (u8-vec-len rsa-s255) 0) -13)
+      ;; Asserted fail-closed truncation sweeps (0..n-1) + 300 crash-only/rc-bounds random LCG mutations
+      (trunc-sweep bn-ok 0 (u8-vec-len bn-ok) 0)
+      (trunc-sweep pkt-ok 0 (u8-vec-len pkt-ok) 1)
+      (trunc-sweep kex-ok 0 (u8-vec-len kex-ok) 2)
+      (trunc-sweep ed-pk 0 (u8-vec-len ed-pk) 3)
+      (trunc-sweep ed-sig 0 (u8-vec-len ed-sig) 4)
+      (ssh-lcg-mut-loop 300 9001 bn-ok pkt-ok kex-ok ed-pk ed-sig))))
+
 (def main () -> str
   (cond
     ((not (test-banner-and-args)) (error "ssh_checked_test: banner/args failed"))
     ((not (test-packet-terrapin-kexinit)) (error "ssh_checked_test: packet/terrapin/kexinit failed"))
     ((not (test-keys-sigs-mpint)) (error "ssh_checked_test: keys/sigs/mpint failed"))
     ((not (test-encoders-spin-61bit)) (error "ssh_checked_test: encoders/spin/61bit failed"))
+    ((not (test-hostile-cve-and-mutations)) (error "ssh_checked_test: hostile CVE/mutations failed"))
     (t "SSH_CHECKED_OK ALL_TESTS_PASSED")))
