@@ -1,4 +1,4 @@
-#!/usr/bin/env alien-run
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/multi_target
 ;;; tests/multi_target/optimizer/w4qa1_exit_shift_sink_test.aln -- Sinking of constant shifts out of loops at -O2.
 ;;;   1. In the AIR-L of -O2, no block on a cycle computes a shift which only exits use, and each such exit computes it once. A
 ;;;      shift which the loop uses stays there and no exit gets a copy.

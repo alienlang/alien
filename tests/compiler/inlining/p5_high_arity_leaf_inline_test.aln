@@ -1,4 +1,4 @@
-#!/usr/bin/env alien-run
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/compiler
 ;;; tests/compiler/inlining/p5_high_arity_leaf_inline_test.aln
 ;;; Differential, soundness, DWARF, and disassembly verification for high-arity leaf inlining,
 ;;; IPA known-fixnum specialization, and direct-TC overflow-argument lowering:

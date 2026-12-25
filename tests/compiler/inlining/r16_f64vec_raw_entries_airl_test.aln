@@ -1,4 +1,4 @@
-#!/usr/bin/env alien-run
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/compiler
 ;;; tests/compiler/inlining/r16_f64vec_raw_entries_airl_test.aln -- raw-entry lowering gate for f64-vec BLAS-1 builtins
 ;;; Checks, in order:
 ;;;   1. `alien --emit-air-l` at -O1 and -O2 on tests/regress/codegen/float_lowering_and_reductions/f64vec_blas_raw_scalar.aln: an `f64-vec-axpy` (allocating

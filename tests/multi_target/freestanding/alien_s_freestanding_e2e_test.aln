@@ -1,4 +1,4 @@
-#!/usr/bin/env alien-run
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/multi_target
 ;;; tests/multi_target/freestanding/alien_s_freestanding_e2e_test.aln
 ;;; Full Track A Wave 2c end-to-end integration test suite for first-class freestanding
 ;;; Typed Alien-S targets (x86-64-none, aarch64-none), alien-ir-verify, build/alien CLI,

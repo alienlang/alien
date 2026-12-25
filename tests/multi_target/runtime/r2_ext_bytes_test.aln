@@ -1,4 +1,4 @@
-#!/usr/bin/env alien-run
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/multi_target
 ;;; Runtime Request R2 (ext-bytes) comprehensive multi-target verification suite.
 ;;; Covers x86-64, AArch64 (qemu-aarch64), and Wasm32 (node): pure heap-backed API,
 ;;; -O1 == -O2 == GC64K parity, alien-ir-verify, Wasm32 0 B bloat, wasm32 compile-time

@@ -1,4 +1,4 @@
-#!/usr/bin/env alien-run
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/multi_target
 ;;; tests/multi_target/leaf_cabi/tier0_cabi_fast_entry_test.aln -- Regression & 8-thread concurrent stress suite for
 ;;; Tier-0 C-ABI `%gs` & `--lib-tc=r15` fast-entry diet:
 ;;;   1. Slimmed general Tier-0 SysV entry/exit diet (zero 4-slot TC save/restore, zero catch-return barrier

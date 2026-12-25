@@ -1,4 +1,4 @@
-#!/usr/bin/env alien-run
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/multi_target
 ;;; tests/multi_target/platforms/android_ndk_test.aln -- Android NDK (aarch64-linux-android, x86-64-linux-android) suite
 ;;; Part 1 builds --lib ELF64 objects for both Android triples from the repo root and audits them with llvm-readobj,
 ;;; llvm-objdump and llvm-nm: machine type, .note.GNU-stack, no text relocation that would force TEXTREL in a

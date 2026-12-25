@@ -1,4 +1,4 @@
-#!/usr/bin/env alien-run
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/multi_target
 ;;; tests/multi_target/wasm32/wasm32_lib_mcu_size_diet_test.aln -- End-to-end Wasm32 --lib, embedded 1-page MCU,
 ;;; and T0 size-diet soundness & regression suite.
 ;;;

@@ -1,4 +1,4 @@
-#!/usr/bin/env alien-run
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/multi_target
 ;;; tests/multi_target/runtime/rt_p6_simd_fastpath_test.aln -- Cross-target SIMD regressions for Swarm C P6-2:
 ;;;   1. Frameless nursery rt_w1d_copy_to_str (slice-to-string, str-range-to-str, 1-byte singleton eq) + str-range-eq SIMD.
 ;;;   2. AArch64 NEON + x86-64 SSE2 + op==2 (>) for i32-vec-mask-range, f64-vec-mul-add1, f64-vec-mask-filter (NaN-safe).

@@ -1,4 +1,4 @@
-#!/usr/bin/env alien-run
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/multi_target
 ;;; tests/multi_target/optimizer/w8a_mv_fix_sbpos_test.aln -- W8A profile-driven AIR-H + AIR-L deliverables:
 ;;;   1. AIR-H `xa-air-opt-h-fn-slot-fix-build` greatest-fixed-point computes per-slot fix bits across
 ;;;      inlined multi-value callees whose cold tailcall targets a sibling multi-value helper. When the

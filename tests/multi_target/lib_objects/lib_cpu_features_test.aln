@@ -1,4 +1,4 @@
-#!/usr/bin/env alien-run
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/multi_target
 ;;; tests/multi_target/lib_objects/lib_cpu_features_test.aln -- C-hosted `--lib` CPU feature initialization regression test.
 ;;;
 ;;; `alien_lib_init` runs `rt_pal_init_fsgsbase` instead of the static-ELF `m4b_detect_cpu_features`. This test checks
@@ -13,7 +13,7 @@
 ;;;      an override set in between (these print [SKIP] elsewhere). Every run clears inherited overrides. Chained
 ;;;      HMAC-SHA256 and SHA-1 output is identical across the standalone binary, the gs and r15 libraries and every
 ;;;      override.
-;;; Usage: build/alien-run --lib-dir lib tests/multi_target/lib_objects/lib_cpu_features_test.aln
+;;; Usage: build/alien-run --lib-dir lib --lib-dir tests/multi_target tests/multi_target/lib_objects/lib_cpu_features_test.aln
 
 (import str :as s)
 (import sh :as sh)

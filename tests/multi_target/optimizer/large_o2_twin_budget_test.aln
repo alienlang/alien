@@ -1,4 +1,4 @@
-#!/usr/bin/env alien-run
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/multi_target
 ;;; tests/multi_target/optimizer/large_o2_twin_budget_test.aln -- T1 soundness, budget, pruning, --opt-notes & parity suite for Lane A:
 ;;;   1. White-box compiler selftest via `build/alien-compiler-selftest --call xa-air-twin-selftest-all` (<2s, zero 37MB recompile)
 ;;;   2. A2 positive: dead-callee inline chain (`small-on`) + real R7-hoisted 1-writable-param wrapper (large-vec & small-vec paths)

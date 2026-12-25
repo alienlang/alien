@@ -1,4 +1,4 @@
-#!/usr/bin/env alien-run
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/compiler
 ;;; tests/compiler/loops/t21c_bce_airl_test.aln -- Wave-T21 Pillar C H2L-local post-guard BCE gate
 ;;; Checks, in order:
 ;;;   1. `alien --emit-air-l` on the T21C BCE regress corpus: positive read/write fixtures drop bounds checks

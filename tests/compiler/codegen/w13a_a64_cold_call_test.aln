@@ -1,4 +1,4 @@
-#!/usr/bin/env alien-run
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/compiler
 ;;; tests/compiler/codegen/w13a_a64_cold_call_test.aln -- Wave 13 track A gate: AArch64 cold-path safepoint calls.
 ;;; 1. Compiler selftests: `xa-be-a64-w13a-csp-selftest` (MIR conversion of safepoint calls in cold blocks, the nogc,
 ;;;    `call.clo`, NHR-demoted, hot-block and handler negatives, the emitted save/reload/scrub and the producer's

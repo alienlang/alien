@@ -1,6 +1,6 @@
-#!/usr/bin/env alien-run
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/multi_target
 ;;; Wasm32 runtime dead-stripping, binary-size ratchets, and hostile x86-64 parity test.
-;;; Usage: ./build/alien-run --lib-dir lib tests/multi_target/wasm32/wasm32_rt_diet_test.aln
+;;; Usage: ./build/alien-run --lib-dir lib --lib-dir tests/multi_target tests/multi_target/wasm32/wasm32_rt_diet_test.aln
 
 ;; Return trimmed stdout of a command or error with its stderr.
 (import testkit :as tk)

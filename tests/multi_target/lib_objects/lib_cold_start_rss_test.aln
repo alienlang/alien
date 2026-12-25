@@ -1,4 +1,4 @@
-#!/usr/bin/env alien-run
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/multi_target
 ;; Regression test for Mobile --lib Wave C: lazy cold-start nursery (0 B until first
 ;; GC allocation, 4 MiB demand-paged nursery on first alloc) and 64 KiB first --lib perm
 ;; slab, keeping cold-start anonymous RSS < 64 KiB and VmSize < 1 MiB, plus lazy-TC

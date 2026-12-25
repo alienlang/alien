@@ -1,4 +1,4 @@
-#!/usr/bin/env alien-run
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/compiler
 ;;; tests/compiler/binary_size/os_size_opt_test.aln -- Wave S5b `-Os` / `--wasm-compact` size-opt soundness & structure suite.
 ;;;
 ;;; Verifies -O1 == -O2 == -Os == -Os GC64K parity (values + errors), live GC collection across verified

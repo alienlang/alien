@@ -1,4 +1,4 @@
-#!/usr/bin/env alien-run
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/compiler
 ;; Regression test for Phase 6 Track 3 DWARF maturation:
 ;; 1) Multi-block formal parameter home tracking across loops, branches, joins, and struct pointer untagging
 ;; 2) C callee-saved CFI in export-c & ffi-callback wrappers (x86-64 RBX/RBP/R12..R15, AArch64 X19..X30/D8..D15) + live gdb

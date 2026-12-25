@@ -1,4 +1,4 @@
-#!/usr/bin/env alien-run
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/multi_target
 ;;; tests/multi_target/optimizer/oss_cpp_headroom_opt_test.aln -- Cross-target regression,
 ;;; IR/disasm-pin, trap-order, and C-ABI parity suite for general-purpose compiler
 ;;; headroom optimizations:

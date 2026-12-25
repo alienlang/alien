@@ -73,7 +73,7 @@
 
   (def g2w2-live-x64 (st alien oc gcc dir tag tgt extra) (!io !fs-ro !exec)
     (let* ((src (cat (g2w2-fix) "/pc_g2w2.aln"))
-           (host (cat (g2w2-fix) "/host_g2w2.aln"))
+           (host (cat (g2w2-fix) "/hosts/host_g2w2.aln"))
            (stub (cat (g2w2-fix) "/cabi_x64_stub.c"))
            (hobj (cat dir "/g2w2_x64_host.o"))
            (obj (cat dir "/g2w2_" tag ".o"))
@@ -101,7 +101,7 @@
       (if (or (null oc) (null clang) (null lld) (null qemu))
         (g2w2-opt-skip st "G2W2 live aarch64-linux (qemu-aarch64)" "llvm-objcopy/aarch64-linux-gnu-objcopy, clang, ld.lld or qemu-aarch64")
         (let* ((src (cat (g2w2-fix) "/pc_g2w2.aln"))
-               (host (cat (g2w2-fix) "/host_g2w2.aln"))
+               (host (cat (g2w2-fix) "/hosts/host_g2w2.aln"))
                (stub (cat (g2w2-fix) "/cabi_a64_stub.c"))
                (obj (cat dir "/g2w2_a64.o"))
                (gobj (cat dir "/g2w2_a64_g.o"))
@@ -128,7 +128,7 @@
 
   (def g2w2-live-win64 (st alien gcc dir) (!io !fs-ro !exec)
     (let* ((src (cat (g2w2-fix) "/pc_g2w2.aln"))
-           (host (cat (g2w2-fix) "/host_g2w2_win64.aln"))
+           (host (cat (g2w2-fix) "/hosts/host_g2w2_win64.aln"))
            (bridge (cat (g2w2-fix) "/win64_msabi_bridge.c"))
            (obj (cat dir "/g2w2_win64.obj"))
            (hobj (cat dir "/g2w2_win64_host.o"))

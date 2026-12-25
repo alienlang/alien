@@ -1,4 +1,4 @@
-#!/usr/bin/env alien-run
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/multi_target
 ;;; tests/multi_target/optimizer/r16_slp_multistore_test.aln -- multi-store SLP lane groups + commuted broadcasts gate
 ;;; Checks, in order:
 ;;;   1. `alien-compiler --call xa-air-opt-selftest` (its SLP fixtures: two lane groups, read-after-store and

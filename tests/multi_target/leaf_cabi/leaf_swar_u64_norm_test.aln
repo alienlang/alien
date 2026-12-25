@@ -1,4 +1,4 @@
-#!/usr/bin/env alien-run
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/multi_target
 ;;; tests/multi_target/leaf_cabi/leaf_swar_u64_norm_test.aln -- Regression suite for:
 ;;;   1. SWAR u64->i64 fixnum-safe leaf promotion (norm_only=1, repro_norm_v1=2, swar_or_shr_i64=1, neg_u64_full=0)
 ;;;      across x86-64 (gs + --lib-tc=r15), aarch64-linux, and win64 --win64-leaf-tier2, plus live C parity

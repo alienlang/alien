@@ -1,4 +1,4 @@
-#!/usr/bin/env alien-run
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/multi_target
 ;;; tests/multi_target/aarch64/a64_codegen_opt_test.aln -- AArch64 LSE Atomics & Peephole Codegen Test Suite
 ;;; Verifies ARMv8.1-A LSE encodings (casal/ldaddal/swpal/ldsetal/ldclral), Apple Silicon auto-LSE vs
 ;;; Linux default LL/SC + --a64-lse / ALIEN_A64_LSE=1, shifted-register ALU fusion, fmsub precision &

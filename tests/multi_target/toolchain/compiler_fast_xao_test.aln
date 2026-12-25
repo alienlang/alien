@@ -1,10 +1,10 @@
-#!/usr/bin/env alien-run
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/multi_target
 ;;; tests/multi_target/toolchain/compiler_fast_xao_test.aln -- `make compiler-fast` regression gate (Linux x86-64)
 ;;;   1. The real Makefile recipe links every COMPILER_MODULES file as its own .xao unit.
 ;;;   2. The staged copies in build/.compiler-fast parse to the `src/` forms with only top-level `def-` heads made public.
 ;;;   3. The linked compiler emits the packed compiler's exact ELF and stdlib .xao, and both agree on numeric labels.
 ;;;   4. alien-link keeps `def-` and `defun-local` private between ordinary user units.
-;;; Usage: build/alien-run --lib-dir lib tests/multi_target/toolchain/compiler_fast_xao_test.aln
+;;; Usage: build/alien-run --lib-dir lib --lib-dir tests/multi_target tests/multi_target/toolchain/compiler_fast_xao_test.aln
 
 (import mt_test_helpers :only (chk host-arch no-skip-mode-p))
 (import sh :as sh)

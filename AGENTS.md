@@ -56,6 +56,6 @@ For branches predating the layout move, use `git -c merge.directoryRenames=true 
 
 ## Tests and Verification
 
-- Wire every test into an execution runner, not just `tools/xa_run_tests_lib.aln` (formatter list). Cover every new library module. Extend family suites, not per-round micro-files. Standalone `tests/multi_target/*_test.aln` must be executable or run by an executable wrapper. Wire every proof into `verify-*` and `make verify`.
+- Wire every test into an execution runner, not just `tools/xa_run_tests_lib.aln` (formatter list). Cover every new library module. Extend family suites, not per-round micro-files. Standalone `tests/multi_target/**/*_test.aln` must be executable or run by an executable wrapper. Wire every proof into `verify-*` and `make verify`.
 - Run independent suites via `sh/run-parallel --jobs N` in isolated temp dirs (`sh/with-temp-dir`, `ALIEN_MVC_TEST_DIR`). Surface every child skip (`PASSED-WITH-SKIPS`). Check both exit status and exact printed result of `alien --run main`.
 - Iterate with fast suites. Run full matrices for major compiler/runtime/crypto landings. Use `make check`, Phase 0, test hygiene, performance guard, GIF, doc and benchmark freshness checks and `make check-pre-push` per the [verification checklist](docs/agent-roles/reviewer.md).

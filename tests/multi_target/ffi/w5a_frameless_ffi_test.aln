@@ -1,4 +1,4 @@
-#!/usr/bin/env alien-run
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/multi_target
 ;;; tests/multi_target/ffi/w5a_frameless_ffi_test.aln -- Regressions for W5A 100% frameless FFI entrypoints:
 ;;;   * Disassembly (objdump -d) check: rt_ffi_find_json_special, rt_ffi_skip_json_ws,
 ;;;     rt_ffi_span_eq, rt_ffi_copy_at, and rt_ffi_memcpy have ZERO push %rbp, ZERO callee-saved pushes,

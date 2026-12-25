@@ -1099,7 +1099,7 @@
            (hobj (cat dir "/w4b_win64_host.o"))
            (exe (cat dir "/w4b_win64_emu"))
            (src (cat (w4b-fix) "/w4b_lib.aln"))
-           (host (cat (w4b-fix) "/host_w4b_win64_emu.aln"))
+           (host (cat (w4b-fix) "/hosts/host_w4b_win64_emu.aln"))
            (bridge (cat (w4b-fix) "/win64_msabi_bridge.c"))
            (cb (cat (w4b-fix) "/w4b_w64_cb.c"))
            (b-ok (w4b-build alien src "x86-64-pc-windows-msvc"

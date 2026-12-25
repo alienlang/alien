@@ -1,4 +1,4 @@
-#!/usr/bin/env alien-run
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/compiler
 ;;; tests/compiler/binary_size/p2b_compile_speed_quote_test.aln -- Regression gate for P2b compile speed & static quote DAG:
 ;;; 1. Structural hash-consing + compact 8B `.data` / `.bss` unpacking of static quoted DAGs (64+ fns par-fused):
 ;;;    nested pairs, dotted pairs, symbols, fixnum 29-bit & 61-bit extremes, bignums, f64s, strings, eager vectors/maps,

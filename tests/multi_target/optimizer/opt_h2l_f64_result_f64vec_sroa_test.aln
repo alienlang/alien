@@ -1,4 +1,4 @@
-#!/usr/bin/env alien-run
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/multi_target
 ;;; tests/multi_target/optimizer/opt_h2l_f64_result_f64vec_sroa_test.aln -- Cross-target regression,
 ;;; IR/size-pin, and parity suite for:
 ;;;   0f: AIR H2L `(f64 x)` specialization on verified `i64`/`int`/typed-vec-ref/`at` operands

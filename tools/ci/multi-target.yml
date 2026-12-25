@@ -24,7 +24,7 @@
 #   core-and-mt               downloads `linux-x64-build`: Core gates (Phase 0, air-m2, air-m5a, examples,
 #                             test-hygiene, ci-coverage, `check_pre_push --self-test`, plus post-push
 #                             `check_pre_push` audit on pushes to `main`), every executable
-#                             `tests/multi_target/*_test.aln` in parallel via
+#                             `tests/multi_target/**/*_test.aln` in parallel via
 #                             `tools/scripts/run-mt-ci.aln --jobs $(nproc) --no-skip`, and NEON/SDOT.
 #                             (Trusted-toolchain PR enforcement lives in `tools/ci/pre-push-gate.yml`.)
 #   linux-perf-guard-opt-hot  downloads `linux-x64-build`: Perf Guard v3 quick host-independent size/RSS/LOC/
@@ -607,7 +607,7 @@ jobs:
             "$TRUSTED_DIR/tools/scripts/check_pre_push.aln" \
             --base "$BEFORE_SHA" --head "$HEAD_SHA" --trusted-ref "$BEFORE_SHA" --require-ff
 
-      - name: Multi-target suites (all executable tests/multi_target/*_test.aln in parallel + Linux test-mt tools)
+      - name: Multi-target suites (all executable tests/multi_target/**/*_test.aln in parallel + Linux test-mt tools)
         run: |
           set -eu
           export PATH="$PWD/build:$PATH"

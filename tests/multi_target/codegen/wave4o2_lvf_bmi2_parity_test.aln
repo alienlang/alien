@@ -1,4 +1,4 @@
-#!/usr/bin/env alien-run
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/multi_target
 ;;; tests/multi_target/codegen/wave4o2_lvf_bmi2_parity_test.aln -- End-to-end differential & adversarial parity test
 ;;; for Wave-4O-2: affine bitmask shift IVs, inline lv-avx2 BMI2 shlx, exact f32 literal broadcasts, and
 ;;; budget-safe duplicate v.broadcast CSE across -O0/-O1/-O2/-Os, ALIEN_NO_BMI2=1, ALIEN_NO_AVX2=1,

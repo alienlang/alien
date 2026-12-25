@@ -1,4 +1,4 @@
-#!/usr/bin/env alien-run
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/multi_target
 ;;; tests/multi_target/leaf_cabi/leaf_cabi_r3w_shared_join_test.aln -- Multi-target parity & soundness suite for
 ;;; store-block-keyed R3w wide-write collapse on shared join blocks and contiguous non-zero-disp stores.
 ;;; Verifies:

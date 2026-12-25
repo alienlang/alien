@@ -1,4 +1,4 @@
-#!/usr/bin/env alien-run
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/multi_target
 ;;; p9_a64_lib_simd_ffi_test.aln -- Verify AArch64 --lib media/CRC32C HW probe & 64B NEON FFI memcpy.
 ;;; Checks:
 ;;;   1. aarch64-linux-android & aarch64-linux --lib emit getauxval(16) + getenv probes in rt_w1f_media_hw_flags

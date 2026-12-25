@@ -1,10 +1,10 @@
-#!/usr/bin/env alien-run
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/multi_target
 ;;; tests/multi_target/leaf_cabi/leaf_iv_a64_spill_test.aln -- regression coverage for:
 ;;;   1. l.ctz / l.clz / l.popcnt [0, 64] IV bounds (overflow fold and u64 Tier 1),
 ;;;   2. (u64= p (u64 0)) zero/NULL guard back-propagation through l.sar/l.shr 3 under Z=true,
 ;;;   3. 8-arg AArch64 leaf with register pressure via framed leaf-c-abi fallback,
 ;;;   4. x86-64 constant spill store op 142 (mov qword [rbp-off], imm32) in spilling loops.
-;;; Usage: build/alien-run --lib-dir lib tests/multi_target/leaf_cabi/leaf_iv_a64_spill_test.aln
+;;; Usage: build/alien-run --lib-dir lib --lib-dir tests/multi_target tests/multi_target/leaf_cabi/leaf_iv_a64_spill_test.aln
 
 (import str :as s)
 (import sh :as sh)

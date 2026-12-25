@@ -1,4 +1,4 @@
-#!/usr/bin/env alien-run
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/compiler
 ;;; tests/compiler/loops/r16_bce_window_airl_test.aln -- straight-line bounds-check window coalescing gate (xa-air-opt-bw-fn)
 ;;; Checks, in order:
 ;;;   1. `alien --emit-air-l` on the r16_bce_window regress corpus: every listed window function (reads, in-place

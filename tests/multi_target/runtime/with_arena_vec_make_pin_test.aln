@@ -1,4 +1,4 @@
-#!/usr/bin/env alien-run
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/multi_target
 ;; Disassembly & execution pin for with-arena + rt_b_vec_make bump-alloc fast path (immediate & pointer init)
 ;; and inline x86-64 (SSE2 16B) / AArch64 (STP 16B) small-n vec-make bump allocation with range/fact elision.
 ;; Pins:

@@ -1,4 +1,4 @@
-#!/usr/bin/env alien-run
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/multi_target
 ;;; tests/multi_target/toolchain/irv_regress_test.aln -- alien-ir-verify regression family suite (soundness and completeness;
 ;;; new verifier regressions that need crafted dumps or repo sources belong here), run by `make test-mt`:
 ;;;   1. --ct-check Level A: a loop header that tests its own parameter (`q >= 0`) and branches back to itself with a

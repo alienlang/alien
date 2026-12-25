@@ -1,4 +1,4 @@
-#!/usr/bin/env alien-run
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/compiler
 ;;; tests/compiler/codegen/w14_bmi2_bzhi_dsb_sub_test.aln -- Wave 14 + Carbon compiler regression gate:
 ;;;   1. x86-64 BMI2 `l.bzhi` auto-fusion + BMI1 `tzcnt` + extended hot-loop versioning (`nb <= 400`, `vc >= 6`),
 ;;;      plus `-Os` size-guard exclusion and `ALIEN_NO_BMI2=1` runtime parity.

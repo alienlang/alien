@@ -1,4 +1,4 @@
-#!/usr/bin/env alien-run
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/multi_target
 ;;; tests/multi_target/ffi/w6a_cold_call_inline_test.aln -- W6A AIR-H inliner fast-path / cold-slow-path deliverable:
 ;;;   1. A multi-value (`(values i64 i64 i64 i64)`) `!ffi` helper (`fast-scan-str`) whose fast path calls three
 ;;;      whitelisted leaf FFI runtime routines (`ffi-read-u8` + `ffi-find-json-special` + `ffi-copy-at`) and whose

@@ -1,7 +1,7 @@
-#!/usr/bin/env alien-run
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/multi_target
 ;;; Phase 5 Track 3: Parallel Wasm32 lowering/finishing determinism, live-range local coloring,
 ;;; and post-lowering bytecode peephole soundness + `-g` DWARF parity regression test.
-;;; Usage: ./build/alien-run --lib-dir lib tests/multi_target/wasm32/p5_wasm_par_size_test.aln
+;;; Usage: ./build/alien-run --lib-dir lib --lib-dir tests/multi_target tests/multi_target/wasm32/p5_wasm_par_size_test.aln
 
 (import runner_fixtures :only (trim-trailing-crlf llvm-bin-or-home))
 

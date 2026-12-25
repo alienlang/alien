@@ -1,4 +1,4 @@
-#!/usr/bin/env alien-run
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/compiler
 ;;; tests/compiler/driver/p4_modcache_macho_test.aln -- Track 3 verification:
 ;;; All-target content-addressed `--mod-cache` (security, key isolation, Layer 1/2/3 parity)
 ;;; + Apple Silicon Mach-O dead-strip atom safety

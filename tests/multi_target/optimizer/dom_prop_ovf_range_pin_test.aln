@@ -1,4 +1,4 @@
-#!/usr/bin/env alien-run
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/multi_target
 ;; Pin test for dom-prop signed-64 interval overflow folding (`l.{add,sub,mul}.ovf`).
 ;; Verifies:
 ;;   1. `MicroIntChecked.aln` `loop-chk__fx` AIR-L folds `(* x 48271)`, `(+ ... 12345)`, and `(+ i 1)`

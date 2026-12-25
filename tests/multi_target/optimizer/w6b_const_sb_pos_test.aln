@@ -1,4 +1,4 @@
-#!/usr/bin/env alien-run
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/multi_target
 ;;; tests/multi_target/optimizer/w6b_const_sb_pos_test.aln -- W6B AIR-L zero-live-range boolean constant
 ;;; folding for dominated `sandbox != 2` and `wp > 0` guards:
 ;;;   1. Streaming FFI chain (`ffi-read-u8` -> `ffi-find-json-special` -> `ffi-read-u8` ->

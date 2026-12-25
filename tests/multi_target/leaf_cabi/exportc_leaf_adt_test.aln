@@ -1,4 +1,4 @@
-#!/usr/bin/env alien-run
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/multi_target
 ;;; tests/multi_target/leaf_cabi/exportc_leaf_adt_test.aln -- W2C regression: after the zero-field ADT
 ;;; return-guard elision + tailcall-devirt + multi-ret inliner fixes, a pure fixnum decision
 ;;; tree that goes through nullary ADT variant constructors (`(Public)` / `(Private)` / `(Unknown)`)
@@ -10,7 +10,7 @@
 ;;;      3 variant-returning tailcall targets fully inlined + constant-folded), and
 ;;;   D2 a sibling pure-fixnum decision tree (`which`) DOES get #267's TC-free zero-GC leaf
 ;;;      `export-c` fast path, confirming the x86-64 leaf detector still fires end-to-end.
-;;; Usage: build/alien-run --lib-dir lib tests/multi_target/leaf_cabi/exportc_leaf_adt_test.aln
+;;; Usage: build/alien-run --lib-dir lib --lib-dir tests/multi_target tests/multi_target/leaf_cabi/exportc_leaf_adt_test.aln
 ;;; (or [ALIEN_MT_TMPDIR=dir] ./tests/multi_target/leaf_cabi/exportc_leaf_adt_test.aln).
 
 (import sh :as sh)

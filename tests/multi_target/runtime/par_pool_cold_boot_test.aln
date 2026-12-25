@@ -1,4 +1,4 @@
-#!/usr/bin/env alien-run
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/multi_target
 ;;; tests/multi_target/runtime/par_pool_cold_boot_test.aln
 ;;; Deterministic multi-target regression suite for cold worker-pool bootstrap optimization:
 ;;;   (a) Cold worker-pool mmap/mprotect/madvise syscall budget (consolidated Linux batch mmap,

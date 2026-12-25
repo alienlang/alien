@@ -1,4 +1,4 @@
-#!/usr/bin/env alien-run
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/multi_target
 ;;; tests/multi_target/optimizer/o2_simd_scan_licm_bce_test.aln -- -O2 SIMD Byte-Scanner LICM, 64B BCE & Widening parity gate.
 ;;; Verifies:
 ;;;   1) Strict -O2-only non-compact gating (-O0/-O1/-Os/-O2 --wasm-compact emit zero sbce-wl / sbce-ws / sbv_o_ markers).

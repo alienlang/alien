@@ -1,4 +1,4 @@
-#!/usr/bin/env alien-run
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/compiler
 ;;; tests/compiler/codegen/p6_a64_x64_ovf_mv_test.aln
 ;;; Verification suite for Phase 6 Track 1 (AArch64/x86-64 direct-TC overflow args, single-value mv_count clear elision,
 ;;; compact leaf frames, and readable IPA clone symbols):

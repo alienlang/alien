@@ -1,10 +1,10 @@
-#!/usr/bin/env alien-run
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/multi_target
 ;;; Phase 7 Track 1: Wasm32 preheader g_memlim hoisting for proven in-bounds l.loadx, l.storex,
 ;;; early-exit loops, conditional RMW diamonds, 2x128-bit SIMD vpair loops, and direct AIR-L fixtures.
 ;;; Verifies live execution in Node & Bun, real bytecode check-pattern mchk decoding, Mode 1 & Mode 2
 ;;; l.le/l.gt exits, negative limits, steps 8/16/32, forced Mode 2 slow-path execution, negative AIR-L
 ;;; rejection cases, 0-byte `-g` Code-section drift + llvm-dwarfdump --verify, and ALIEN_PAR_WORKERS=1/2/4.
-;;; Usage: ./build/alien-run --lib-dir lib tests/multi_target/wasm32/p7_wasm_loadx_memlim_test.aln
+;;; Usage: ./build/alien-run --lib-dir lib --lib-dir tests/multi_target tests/multi_target/wasm32/p7_wasm_loadx_memlim_test.aln
 
 ;; Trim trailing CR/LF characters from stdout.
 (import testkit :as tk)

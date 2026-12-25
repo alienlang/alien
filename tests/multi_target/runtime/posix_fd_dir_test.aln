@@ -1,4 +1,4 @@
-#!/usr/bin/env alien-run
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/multi_target
 ;;; tests/multi_target/runtime/posix_fd_dir_test.aln -- Multi-target test suite for POSIX/Linux fd/dir primitives:
 ;;; Wave #12 (sys-rename-noreplace, sys-rename-exchange, fd-fstat, fd-openat, fd-unlinkat),
 ;;; Wave #21 (fd-fstatat), and Wave #2 (fd-fsync, fd-readdir, sys-readdir-result, fd-mkdirat, fd-renameat2)

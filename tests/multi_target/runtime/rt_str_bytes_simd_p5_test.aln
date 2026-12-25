@@ -1,4 +1,4 @@
-#!/usr/bin/env alien-run
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/multi_target
 ;;; tests/multi_target/runtime/rt_str_bytes_simd_p5_test.aln -- Cross-target SIMD regressions for Phase 5:
 ;;;   * bytes-ascii-upcase / bytes-ascii-downcase (exhaustive 256-byte classification, lengths 0..257 & 4096,
 ;;;     unchanged zero-alloc path, match at start/mid/end, tight 64 KiB GC nursery overflow).

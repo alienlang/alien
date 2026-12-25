@@ -1,4 +1,4 @@
-#!/usr/bin/env alien-run
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/compiler
 ;;; tests/compiler/simd/bytes_find_html_special_test.aln -- bytes-find-html-special gate
 ;;; Checks, in order:
 ;;;   1. The portable corpus (tests/regress/codegen/bytes_strings_and_u8_vectors/bytes_find_html_special.aln: every byte 0..255 at every offset 0..65,

@@ -1,4 +1,4 @@
-#!/usr/bin/env alien-run
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/multi_target
 ;;; tests/multi_target/platforms/mobile_ml_sampler_regress_test.aln -- Regression tests for the mobile ML C-ABI sampler fixture
 ;;;
 ;;; R61-3: ml_sample_argmax in tests/multi_target/fixtures/mobile_ml_sampler.aln compared logits scaled by 1/temp, so

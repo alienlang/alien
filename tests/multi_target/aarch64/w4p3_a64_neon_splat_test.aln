@@ -1,4 +1,4 @@
-#!/usr/bin/env alien-run
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/multi_target
 ;;; Wave-4P-3: cross-check NEON splat selection, pressure and loop placement against scalar x64.
 ;;; Usage: [ALIEN=...] ./tests/multi_target/aarch64/w4p3_a64_neon_splat_test.aln [work-dir]
 ;;; Checks which need a missing qemu-aarch64 or llvm-objdump print [SKIP]; ALIEN_W4P3_REQUIRE_TOOLS=1 makes that an error.

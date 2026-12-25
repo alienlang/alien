@@ -1,4 +1,4 @@
-#!/usr/bin/env alien-run
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/multi_target
 ;;; tests/multi_target/platforms/mobile_ml_e2e_test.aln -- On-device mobile ML (NEON/SDOT + Alien sampler) E2E test suite.
 ;;; Verifies host native parity & benchmark with Alien C-ABI sampler linkage, Android NDK .aar packaging + 16 KiB
 ;;; PT_LOAD alignment + arm64 SDOT emission + QEMU AArch64 execution (when ANDROID_NDK_HOME is set), and Apple

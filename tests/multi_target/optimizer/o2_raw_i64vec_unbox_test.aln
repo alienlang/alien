@@ -1,4 +1,4 @@
-#!/usr/bin/env alien-run
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/multi_target
 ;; Multi-target soundness & optimization test for AIR-L raw-i64 unboxing of
 ;; i64-vec-ref / i32-vec-ref / u8-vec-ref compare, select, phi, and store-back loops.
 

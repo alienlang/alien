@@ -1,4 +1,4 @@
-#!/usr/bin/env alien-run
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/compiler
 ;;; tests/compiler/simd/adler32_vnni_u8_set_u64_test.aln -- Regression gate for:
 ;;;   1. AVX-512 VNNI (`vpdpbusd`) 64B/iter `mode == 3` tier in `rt_adler32_hw`:
 ;;;      exact parity vs pure-Alien reference and across all 4 x86-64 modes (VNNI / AVX2 / SSSE3 / SW)

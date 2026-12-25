@@ -1,4 +1,4 @@
-#!/usr/bin/env alien-run
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/multi_target
 ;;; tests/multi_target/runtime/gc_trim_ring_rss_test.aln -- Lane A verification suite:
 ;;; ring-region post-major-GC MADV_DONTNEED, post-major nursery + rt_slab_pool drain,
 ;;; pure 0-arg (gc-trim!) builtin (--caps none, with-arena, closures, -O1/-O2/GC64K/AArch64/Wasm32/Win64/evaluators),

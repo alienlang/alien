@@ -1,4 +1,4 @@
-#!/usr/bin/env alien-run
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/multi_target
 ;;; tests/multi_target/ffi/ffi_zerocopy_buf_test.aln -- Regressions for zero-copy raw-pointer FFI buffers:
 ;;;   * Differential parity of ffi-crc32c, ffi-xxh64, ffi-find-byte, ffi-read-bytes-into!,
 ;;;     ffi-read-i32-vec, ffi-read-i32-vec-into!, ffi-write-i32-vec, and frameless ffi-read-bytes /

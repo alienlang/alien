@@ -1,7 +1,7 @@
-#!/usr/bin/env alien-run
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/multi_target
 ;;; Wasm32 structured reducible CFG, loop bounds-check tightening, writable-probe inlining,
 ;;; and closed-world formatter/error diet regression test.
-;;; Usage: ./build/alien-run --lib-dir lib tests/multi_target/wasm32/p3_wasm_cfg_loop_test.aln
+;;; Usage: ./build/alien-run --lib-dir lib --lib-dir tests/multi_target tests/multi_target/wasm32/p3_wasm_cfg_loop_test.aln
 
 ;; Trim trailing CR/LF characters from stdout.
 (import testkit :as tk)

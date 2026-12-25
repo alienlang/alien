@@ -1,4 +1,4 @@
-#!/usr/bin/env alien-run
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/multi_target
 ;;; tests/multi_target/freestanding/alien_s_wave_b1_test.aln
 ;;; Typed Alien-S Wave B1 end-to-end multi-target verification suite:
 ;;;   1. `(local-buf name N)` -> `(slice u8 mut)` stack buffers (zero-init, nested, passed to call-leaf,

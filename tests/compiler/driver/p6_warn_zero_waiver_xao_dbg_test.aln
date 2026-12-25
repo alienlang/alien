@@ -1,4 +1,4 @@
-#!/usr/bin/env alien-run
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/compiler
 ;;; tests/compiler/driver/p6_warn_zero_waiver_xao_dbg_test.aln -- Compiler hardening & UX verification:
 ;;; 1. Zero-waiver Phase 0 forward-macro ordering guard (empty nil allowlist in xa_st_phase0.aln).
 ;;; 2. Opt-in static warnings (--warn=unused, --warn=shadow, --warn=all, -Werror, plain, JSON, default-off).

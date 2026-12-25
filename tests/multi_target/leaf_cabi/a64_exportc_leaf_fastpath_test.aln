@@ -1,8 +1,8 @@
-#!/usr/bin/env alien-run
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/multi_target
 ;;; Audit AAPCS64 leaf entries in ELF and Mach-O, then run a freestanding Linux
 ;;; C host. The host counts pthread_getspecific calls to distinguish entries
 ;;; without relying on timing, including at 61-bit range and lifecycle misses.
-;;; Run: build/alien-run --lib-dir lib tests/multi_target/leaf_cabi/a64_exportc_leaf_fastpath_test.aln
+;;; Run: build/alien-run --lib-dir lib --lib-dir tests/multi_target tests/multi_target/leaf_cabi/a64_exportc_leaf_fastpath_test.aln
 
 (import sh :as sh)
 (import str :as s)

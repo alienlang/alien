@@ -1,4 +1,4 @@
-#!/usr/bin/env alien-run
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/multi_target
 ;;; tests/multi_target/codegen/w10b_sbpos_join_fix_test.aln -- W10B join-edge fix-v propagation test:
 ;;;   Verifies sb-pos join-edge fixnum propagation across diamond and loop block parameters,
 ;;;   and verifies soundness on mixed fixnum/boxed joins and loops.

@@ -1,4 +1,4 @@
-#!/usr/bin/env alien-run
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/multi_target
 ;;; tests/multi_target/codegen/w10_nhr_cold_call_test.aln -- Wave-10 r12/r13 unlock next to cold-block call safepoints:
 ;;;   1. tests/regress/w/native_codegen/w10_nhr_cold_call.aln compiles at -O1 and -O2 with no "counted GC frame" error.
 ;;;   2. Its frameless no-heap-regs loop (xfn_2) and the same loop with a cold-block call (xfn_3, whose cold calls stay

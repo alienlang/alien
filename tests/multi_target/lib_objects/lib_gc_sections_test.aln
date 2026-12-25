@@ -1,4 +1,4 @@
-#!/usr/bin/env alien-run
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/multi_target
 ;;; tests/multi_target/lib_objects/lib_gc_sections_test.aln -- Wave S8c verification suite:
 ;;;   1. ELF64 `--lib --function-sections` (alias `--gc-sections`) per-function `.text.<sym>` & `.data.{xclo,xjtbl}_*`
 ;;;      on x86-64 Linux (`%gs` and `--lib-tc=r15`), AArch64 Linux, and AArch64 Android

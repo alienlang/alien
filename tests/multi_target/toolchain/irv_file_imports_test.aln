@@ -1,4 +1,4 @@
-#!/usr/bin/env alien-run
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/multi_target
 ;;; tests/multi_target/toolchain/irv_file_imports_test.aln -- `alien-ir-verify --file` on sources that import modules.
 ;;; The compiler resolves no module paths, so the verifier flattens a source that imports a module it does not define
 ;;; with the sibling `alien` CLI (`--expand-macros`, modules beside the source first, then `--lib-dir`, by default the

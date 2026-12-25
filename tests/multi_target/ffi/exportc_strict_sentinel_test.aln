@@ -1,4 +1,4 @@
-#!/usr/bin/env alien-run
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/multi_target
 ;;; End-to-end tests for --strict-c-abi 64-bit integer soundness and export-c :on-error sentinels.
 ;;; Covers compile-time checks, C99 header comments, x86-64/AArch64/Android/Win64/Darwin object codegen,
 ;;; live x86-64 Linux C host, optional live AArch64 QEMU host, and live Wasm32 Node host.

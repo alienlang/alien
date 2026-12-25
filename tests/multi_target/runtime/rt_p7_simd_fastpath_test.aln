@@ -1,4 +1,4 @@
-#!/usr/bin/env alien-run
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/multi_target
 ;;; tests/multi_target/runtime/rt_p7_simd_fastpath_test.aln -- Cross-target SIMD regressions for Phase 7 runtime SIMD:
 ;;;   1. SIMD lexicographic byte compare (rt_w1d_cmp_bytes / rt_w1x_cmp_bytes_avx): AVX2/SSE2/NEON/portable.
 ;;;   2. AArch64 NEON i32 range filter count & write (rt_w1x_i32_filter_{count,write}_avx).

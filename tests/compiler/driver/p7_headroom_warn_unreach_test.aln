@@ -1,4 +1,4 @@
-#!/usr/bin/env alien-run
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/compiler
 ;;; tests/compiler/driver/p7_headroom_warn_unreach_test.aln -- Compiler headroom splits & --warn=unreachable verification:
 ;;; 1. All 10 split core modules exist and stay <= 3,000 LOC and every non-generated src/**/*.aln stays <= 3,000 LOC.
 ;;; 2. Opt-in --warn=unreachable static lint: cond catch-all, match unguarded wildcard/variable, dead constant if

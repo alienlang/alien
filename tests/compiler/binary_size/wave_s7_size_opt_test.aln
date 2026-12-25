@@ -1,4 +1,4 @@
-#!/usr/bin/env alien-run
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/compiler
 ;;; tests/compiler/binary_size/wave_s7_size_opt_test.aln -- Wave S7 binary-size, Wasm32 & mobile --lib verification suite.
 ;;;
 ;;; Verifies all 6 Wave S7 pillars end-to-end:

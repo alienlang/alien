@@ -1,4 +1,4 @@
-#!/usr/bin/env alien-run
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/compiler
 ;;; tests/compiler/simd/p11_autovec_v4_wasm_simd_test.aln -- Phase 11 Track 1 gate: first-class WebAssembly SIMD128
 ;;; lowering of every AIR v.* op and Auto-Vectorizer v4 (min/max tree maps: f32/f64/i32 clamps, i32 scalar-broadcast
 ;;; and elementwise min/max; the exact 4-wide i32 dot product), checked -O1 == -O2 bit-exact on x86-64, AArch64

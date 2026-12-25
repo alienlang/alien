@@ -1,4 +1,4 @@
-#!/usr/bin/env alien-run
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/multi_target
 ;;; tests/multi_target/freestanding/alienos_target_test.aln -- Wave 3 Lane A verification suite for
 ;;; `x86-64-alienos` and `aarch64-alienos` hosted compiler targets:
 ;;;   1. Cross-ISA compilation (x86-64-alienos + aarch64-alienos + aliases + --no-shake + user extern-c)

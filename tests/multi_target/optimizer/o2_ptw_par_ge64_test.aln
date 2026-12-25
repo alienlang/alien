@@ -1,4 +1,4 @@
-#!/usr/bin/env alien-run
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/multi_target
 ;;; tests/multi_target/optimizer/o2_ptw_par_ge64_test.aln -- Multi-target soundness & disassembly gate for >= 64-fn
 ;;; parallel -O2 PTW (__pwf ownership-probe elision) across both inlined and empty-plan M4b builds,
 ;;; covering shared/frozen containers, with-arena, xa-try traps, GC64K, sandbox mode 2, entry loops,

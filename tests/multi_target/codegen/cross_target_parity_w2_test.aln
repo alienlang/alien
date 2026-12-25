@@ -1,4 +1,4 @@
-#!/usr/bin/env alien-run
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/multi_target
 ;;; tests/multi_target/codegen/cross_target_parity_w2_test.aln -- Wave 2 Cross-Target Backend Parity Gate.
 ;;; Verifies native AArch64 and Wasm32 counterparts of x86-64 optimizations from 772b7d8cf6 and 65d157a0:
 ;;;   1) Bit-manipulation parity: AArch64 rbit+clz for l.ctz, ubfx (ubfm), and #imm (and-bm),

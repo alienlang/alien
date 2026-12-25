@@ -1,4 +1,4 @@
-#!/usr/bin/env alien-run
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/multi_target
 ;;; tests/multi_target/ffi/w4b_ffi_zerocopy_test.aln -- Regressions for the W4B zero-copy FFI deliverables:
 ;;;   * Fast fixnum + inline short-span `rt_ffi_memcpy` and the new `rt_ffi_copy_at` (lengths 0..256
 ;;;     with canary bytes before/after dst untouched).

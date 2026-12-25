@@ -1,4 +1,4 @@
-#!/usr/bin/env alien-run
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/multi_target
 ;;; tests/multi_target/ffi/a64_ffi2_cli_test.aln -- W5 AArch64 FFI v2 + multi-target driver/CLI regression checks.
 ;;; Live AArch64 Linux E2E (9..16-arg extern-c/export-c, standalone and --lib, callbacks) under qemu-aarch64,
 ;;; Apple Mach-O structural ABI checks, the 10-target CLI output matrix, and fail-closed rejection cases.

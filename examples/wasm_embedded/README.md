@@ -25,9 +25,9 @@ Four freestanding, zero-allocation, zero-GC embedded modules compiled from singl
 - Run the 4-module Wasm32 1-page build, smoke size caps (`<= 1,050-2,350 B` ABI-v1; `<= 320-850 B` minimal-ABI), and live Node/V8 runtime audit:
   `build/alien-run --lib-dir lib tests/multi_target/wasm32/wasm_embedded_example_test.aln`
 - Run the tighter 1-page MCU size diet ratchet (`<= 1,060-2,360 B` raw / `<= 670-1,100 B` gzip-9), ABI-v1 export, and `retguard` recovery suite:
-  `build/alien-run --lib-dir lib tests/multi_target/wasm32/wasm32_lib_mcu_size_diet_test.aln`
+  `build/alien-run --lib-dir lib --lib-dir tests/multi_target tests/multi_target/wasm32/wasm32_lib_mcu_size_diet_test.aln`
 - Run the freestanding native ELF64 (`x86-64-linux` + `aarch64-linux` bare-metal `-nostdlib -static`, `qemu-aarch64`, negative fail-closed rejections, and AIR-L optimizer) suite:
-  `build/alien-run --lib-dir lib tests/multi_target/freestanding/freestanding_lib_and_air_opt_test.aln`
+  `build/alien-run --lib-dir lib --lib-dir tests/multi_target tests/multi_target/freestanding/freestanding_lib_and_air_opt_test.aln`
 - Run the hostile 64-bit boundary fuzz (host Linux native ELF `--lib` + Wasm32) and `--gc-max-heap` / `ALIEN_MAX_HEAP` fail-closed OOM security gate (Linux x86-64 and AArch64):
   `build/alien-run --lib-dir lib tests/multi_target/wasm32/embedded_maturity_security_test.aln`
 - Run the zero-drift `alien-lean` extraction check + Lean 4 kernel proof gate (24 public theorems across `InterlockFsm.lean` and `EmbeddedKitProofs.lean`, `-DwarningAsError=true` across all 7 modules, audited by `bench/verify/run_verify.aln --verify-acr-file`, `0 sorry`, strict standard axioms only) + SHA-256 tamper gate:

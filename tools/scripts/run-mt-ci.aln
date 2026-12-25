@@ -1,8 +1,7 @@
 #!/usr/bin/env alien-run
 ;;; tools/scripts/run-mt-ci.aln -- Parallel Multi-Target CI test runner
-;;; Discovers every executable `*_test.aln` (first line mentions `alien-run`) under `--dir`
-;;; (default `tests/multi_target`), schedules known long-pole suites first to avoid tail stalls,
-;;; executes them in parallel via `sh/run-parallel`, verifies 1-to-1 job/result identity, and
+;;; Discovers every executable `*_test.aln` (first line mentions `alien-run`) at any depth under `--dir`
+;;; (default `tests/multi_target`), schedules known long-pole suites first to avoid tail stalls, executes them in parallel via `sh/run-parallel`, verifies 1-to-1 job/result identity, and
 ;;; prints clean `::group::` diagnostics.
 ;;; Usage:
 ;;;   build/alien-run --lib-dir lib tools/scripts/run-mt-ci.aln [--jobs N] [--shard I/N] [--no-skip]
@@ -19,7 +18,7 @@
 ;; Declare CLI options for the parallel multi-target suite runner.
 (def- cli-specs () -> (list any)
   (list
-    (list "dir" 'str nil "tests/multi_target" "Directory containing *_test.aln suites")
+    (list "dir" 'str nil "tests/multi_target" "Directory tree containing *_test.aln suites")
     (list "jobs" 'pos-int "-j" 4 "Maximum parallel test processes (1..16; default 4)")
     (list "shard" 'str nil nil "Run disjoint shard I/N (0 <= I < N; default 0/1)")
     (list "timeout" 'pos-int nil 600 "Per-test timeout in seconds (default 600)")
@@ -54,21 +53,45 @@
 ;; True when file `path` starts with a shebang/header line referencing `alien-run`; fails closed if unreadable.
 (def- executable-mt-suite-p ((path str)) -> bool (!fs-ro !try)
   (let ((tr (xa-try (lambda () -> str (read-file path)))))
-    (if (not (at tr 0))
+    (if (not (eq (at tr 0) 'ok))
       (error (cat "run-mt-ci: failed to read suite " path ": " (str (at tr 1))))
       (let ((txt (at tr 1)))
         (and (stringp txt) (fx> (len txt) 0) (s/contains (first-line txt) "alien-run"))))))
 
-;; Filter sorted directory entries to non-hidden `*_test.aln` paths whose first line mentions `alien-run`.
-(def- collect-suites-loop ((dir str) (ents (list str)) (acc (list str))) -> (list str) (!fs-ro !try)
-  (if (null ents)
-    (reverse acc)
-    (let ((name (car ents)))
-      (if (and (not (s/starts-with name ".")) (s/ends-with name "_test.aln"))
-        (let ((path (sh/path-join dir name)))
-          (collect-suites-loop dir (cdr ents)
-            (if (executable-mt-suite-p path) (cons path acc) acc)))
-        (collect-suites-loop dir (cdr ents) acc)))))
+;; Kind of `path` from one no-follow lstat: `dir`, `file`, `link` (never followed), or `other`. A failed lstat is an
+;; error, because the entry could be a folder with suites in it.
+(def- entry-kind ((path str)) -> sym (!fs-ro !try)
+  (let* ((r (xa-try (lambda () -> (? (list i64)) (sys-lstat path))))
+         (st (if (eq (at r 0) 'ok) (at r 1) nil))
+         (ty (if (null st) (error (cat "run-mt-ci: cannot stat " path)) (fxand (nth 2 st) 61440))))
+    (cond ((fx= ty 16384) 'dir) ((fx= ty 32768) 'file) ((fx= ty 40960) 'link) (t 'other))))
+
+;; Prefix each entry name other than `.` and `..` with `dir` and push it onto the worklist `work`.
+(def- push-entries ((dir str) (ents (list str)) (work (list str))) -> (list str)
+  (cond
+    ((null ents) work)
+    ((or (equal (car ents) ".") (equal (car ents) "..")) (push-entries dir (cdr ents) work))
+    (t (push-entries dir (cdr ents) (cons (sh/path-join dir (car ents)) work)))))
+
+;; Sorted `*_test.aln` files at any depth, hidden folders included, whose first line mentions `alien-run`. An
+;; unreadable directory or suite, a symlink, or a non-regular `*_test.aln` entry is an error. The only suites left out
+;; are those whose first line does not mention `alien-run`.
+(def- collect-suites-loop ((work (list str)) (acc (list str))) -> (list str) (!fs-ro !try)
+  (if (null work)
+    (s/sort-strings acc)
+    (let* ((path (car work))
+           (kind (entry-kind path))
+           (suite (s/ends-with path "_test.aln")))
+      (cond
+        ((eq kind 'dir)
+         (let ((ents (sys-readdir-result path)))
+           (if (or (null ents) (pairp ents))
+             (collect-suites-loop (push-entries path ents (cdr work)) acc)
+             (error (cat "run-mt-ci: cannot read directory: " path)))))
+        ((eq kind 'link) (error (cat "run-mt-ci: refusing symlink: " path)))
+        ((not suite) (collect-suites-loop (cdr work) acc))
+        ((not (eq kind 'file)) (error (cat "run-mt-ci: not a regular file: " path)))
+        (t (collect-suites-loop (cdr work) (if (executable-mt-suite-p path) (cons path acc) acc)))))))
 
 ;; Build an O(1) map of known long-pole suites launched ahead of short suites to eliminate tail stalls.
 (def- build-heavy-map ((xs (list str)) (m (map str bool))) -> (map str bool)
@@ -89,14 +112,15 @@
         "w13b_mv_f64_abi_test.aln"
         "irv_regress_test.aln"))
 
-;; Partition discovered paths into `(cons heavy-paths rest-paths)` in O(N) using `hmap`.
+;; Partition discovered paths into `(cons heavy-paths rest-paths)` in O(N) using `hmap`. When folders share a
+;; long-pole basename, the first path is heavy and the others stay in the rest list, so each path is kept exactly once.
 (def- split-heavy-loop ((paths (list str)) (hmap (map str bool)) (found (map str str)) (rest (list str)))
   -> (pair (map str str) (list str))
   (if (null paths)
     (cons found (reverse rest))
     (let* ((p (car paths))
            (bn (sh/basename p)))
-      (if (get-or hmap bn nil)
+      (if (and (get-or hmap bn nil) (null (get-or found bn nil)))
         (split-heavy-loop (cdr paths) hmap (put found bn p) rest)
         (split-heavy-loop (cdr paths) hmap found (cons p rest))))))
 
@@ -114,13 +138,22 @@
     ((fx= (fxmod idx sn) si) (shard-paths-loop (cdr xs) (fx+ idx 1) si sn (cons (car xs) acc)))
     (t (shard-paths-loop (cdr xs) (fx+ idx 1) si sn acc))))
 
+;; Import root of the helpers that suite `path` shares with other folders: the root of its test family under `cwd`, also
+;; when `--dir` names one topic folder, or `dir` for a suite outside both families.
+(def- import-root ((cwd str) (dir str) (path str)) -> str !fs-ro
+  (let ((full (or (sh/abs-path path) path)))
+    (cond
+      ((s/starts-with full (cat cwd "/tests/multi_target/")) "tests/multi_target")
+      ((s/starts-with full (cat cwd "/tests/compiler/")) "tests/compiler")
+      (t dir))))
+
 ;; Convert discovered suite paths into `sh/run-parallel` job tuples.
-(def- make-jobs-loop ((paths (list str)) (runner str) (env MtEnv) (cwd str) (tsecs i64) (acc (list MtJob))) -> (list MtJob)
+(def- make-jobs-loop ((paths (list str)) (runner str) (dir str) (env MtEnv) (cwd str) (tsecs i64) (acc (list MtJob))) -> (list MtJob) !fs-ro
   (if (null paths)
     (reverse acc)
     (let ((p (car paths)))
-      (make-jobs-loop (cdr paths) runner env cwd tsecs
-        (cons (vec p (list runner "--lib-dir" "lib" p) env cwd tsecs) acc)))))
+      (make-jobs-loop (cdr paths) runner dir env cwd tsecs
+        (cons (vec p (list runner "--lib-dir" "lib" "--lib-dir" (import-root cwd dir p) p) env cwd tsecs) acc)))))
 
 ;; Verify returned result labels match submitted job paths 1-to-1 in exact order.
 (def- labels-match-p ((jobs (list MtJob)) (results (list MtRes))) -> bool
@@ -175,11 +208,16 @@
         (cond
           ((not (sh/exec-p runner))
            (print-err (cat "run-mt-ci: missing executable runner: " runner)) 1)
+          ;; After a link, ".." leads somewhere else than the path text says, so refuse it instead of resolving it.
+          ((s/contains (cat "/" dir "/") "/../")
+           (print-err (cat "run-mt-ci: --dir must not contain '..': " dir)) 1)
           ((null ents)
            (print-err (cat "run-mt-ci: cannot read directory: " dir)) 1)
+          ;; lstat follows a link when the path ends in "/" or "/.", so check the normalized path.
+          ((not (eq (entry-kind (or (sh/abs-path dir) dir)) 'dir))
+           (print-err (cat "run-mt-ci: refusing symlink: " dir)) 1)
           (t
-           (let* ((sorted (s/sort-strings ents))
-                  (all (collect-suites-loop dir sorted nil))
+           (let* ((all (collect-suites-loop (list dir) nil))
                   (hnames (heavy-names))
                   (split (split-heavy-loop all (build-heavy-map hnames (make-map)) (make-map) nil))
                   (ordered (prepend-ordered-heavy hnames (car split) nil (cdr split)))
@@ -189,7 +227,7 @@
                   (env0 (list (cons "PATH" (cat (sh/path-join cwd "build") ":" cur-path))
                               (cons "REQUIRE_BASE" (sh/getenv-or "REQUIRE_BASE" "0"))))
                   (env (if no-skip (cons (cons "ALIEN_NO_SKIP" "1") env0) env0))
-                  (job-list (make-jobs-loop selected runner env cwd tsecs nil)))
+                  (job-list (make-jobs-loop selected runner dir env cwd tsecs nil)))
              (if (null job-list)
                (progn (print-err (cat "run-mt-ci: discovered 0 executable suites in " dir)) 1)
                (let* ((t0 (sys-time-ns))
@@ -235,7 +273,7 @@
            2)
           ((get opts "help")
            (print (cli/format-usage "run-mt-ci.aln"
-                    "Parallel multi-target CI runner for executable tests/multi_target/*_test.aln suites." specs))
+                    "Parallel multi-target CI runner for executable tests/multi_target/**/*_test.aln suites." specs))
            0)
           ((or (fx< jobs 1) (fx> jobs 16))
            (print-err "run-mt-ci: --jobs must be in 1..16") 2)

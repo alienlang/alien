@@ -1,4 +1,4 @@
-#!/usr/bin/env alien-run
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/multi_target
 ;; Multi-target soundness & optimization test for AIR-L wrapping 64-bit constant-mul folding,
 ;; trailing-zero `l.mul` known-bits propagation, commutative bitwise/mul/shift GVN (with R1/GC-slot
 ;; barrier safety), and typed-vector counted loop cleanups.

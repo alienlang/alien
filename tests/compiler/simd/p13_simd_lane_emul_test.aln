@@ -1,4 +1,4 @@
-#!/usr/bin/env alien-run
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/compiler
 ;;; tests/compiler/simd/p13_simd_lane_emul_test.aln -- x86-64 SIMD lane-emulation parity gate: v.sub / v.min / v.max /
 ;;; v.add / v.mul / v.cmpgt on the vector types the x86-64 backend emulates lane by lane (i8x16, i16x8 and every
 ;;; vector narrower than 16 bytes) match independent expected words on x86-64, AArch64 NEON (full and fast RA, under

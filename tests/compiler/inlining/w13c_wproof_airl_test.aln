@@ -1,4 +1,4 @@
-#!/usr/bin/env alien-run
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/compiler
 ;;; tests/compiler/inlining/w13c_wproof_airl_test.aln -- Wave 13 track C: certified cross-call `len-lin` facts and `wproof` sites
 ;;; Checks, in order:
 ;;;   1. `alien -O2 --emit-air-l` on the `tests/regress/w/vector_shape_proofs/w13c_*` corpus: every positive fixture has a guard-free twin

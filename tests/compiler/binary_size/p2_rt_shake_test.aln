@@ -1,4 +1,4 @@
-#!/usr/bin/env alien-run
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/compiler
 ;;; tests/compiler/binary_size/p2_rt_shake_test.aln -- Regression gate for P2 native runtime code/data shaking:
 ;;; 1. C1: x86-64 `--acr` (-O1, -O2, -g) with BigInt literal + `xa-cli-main` resolves `rt_cstr_to_num` and executes.
 ;;; 2. M1: lone-`f64` binary `(def main () (* 1.5 2.0))` and `r16_crossmod_f64_cc.aln` do NOT drag in HAMT/map

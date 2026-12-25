@@ -1,4 +1,4 @@
-#!/usr/bin/env alien-run
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/multi_target
 ;;; tests/multi_target/leaf_cabi/leaf_switch_test.aln -- dense `case` exports reach the TC-free leaf clone.
 ;;;
 ;;; A dense `case` lowers to an AIR `switch`, which the general backends emit as a jump table. Leaf clones get the
@@ -16,7 +16,7 @@
 ;;;      and mixsw against C reference code for keys -300..300 (every sparse and mixsw key included) plus out-of-range
 ;;;      64-bit inputs, loopsw and loopct for n = 0, 37, 74, ... 999; and a stack-canary probe proving that in-range calls
 ;;;      of dense10, negk, sparse and dense16 run the fast clone and out-of-range calls the general path.
-;;; Usage: build/alien-run --lib-dir lib tests/multi_target/leaf_cabi/leaf_switch_test.aln
+;;; Usage: build/alien-run --lib-dir lib --lib-dir tests/multi_target tests/multi_target/leaf_cabi/leaf_switch_test.aln
 
 (import str :as s)
 (import sh :as sh)

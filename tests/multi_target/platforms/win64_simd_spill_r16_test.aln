@@ -1,4 +1,4 @@
-#!/usr/bin/env alien-run
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/multi_target
 ;;; tests/multi_target/platforms/win64_simd_spill_r16_test.aln -- x64 targets compile every AVX2 runtime kernel
 ;;; Windows x64 allocates only xmm0..xmm5 and passes a fifth argument on the stack, so a 256-bit kernel written for the
 ;;; 16 SysV registers could leave a vector or a broadcast scalar spilled, which the register-resident 256-bit lowering
@@ -6,7 +6,7 @@
 ;;; bytes-skip-ws / bytes-scan-atom (parse-lisp), f64-vec-mul-add1, f64-vec-mask-filter or the f32 gather-dots
 ;;; (f32-vec-dot-rows / -batch, f32-beam-step) failed to compile. Each x64 target compiles a program reaching all of
 ;;; them at -O1 and -O2; llvm-readobj validates the objects when present.
-;;; Usage: build/alien-run --lib-dir lib tests/multi_target/platforms/win64_simd_spill_r16_test.aln
+;;; Usage: build/alien-run --lib-dir lib --lib-dir tests/multi_target tests/multi_target/platforms/win64_simd_spill_r16_test.aln
 ;;; Env: ALIEN_REPO (checkout, default the working directory), TMPDIR (parent of the private scratch directory),
 ;;; LLVM_READOBJ (llvm-readobj override; else PATH, then /opt/llvm/bin).
 

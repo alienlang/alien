@@ -1,4 +1,4 @@
-#!/usr/bin/env alien-run
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/multi_target
 ;;; tests/multi_target/optimizer/soundness_r2h_ra_media_lbl_test.aln -- Regression suite for P1 compiler soundness batch (0, 0b, 0g):
 ;;;   1. Bug 0:  `xa-air-r2h-seed-iv` `l.and` signed-i32 range soundness (`-O1 == -O2 == GC64K == eval == a64 == wasm32`).
 ;;;   2. Bug 0b: x86-64 IRV `[str+6]` raw-load precision (`b64-len-shape` + `loop-inner`) & AArch64 IRV `vec-base` provenance (H1 + H2).

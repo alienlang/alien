@@ -1,4 +1,4 @@
-#!/usr/bin/env alien-run
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/multi_target
 ;;; tests/multi_target/runtime/rt_gc_hamt_pvec_speed_test.aln
 ;;; Multi-target GC64K, HAMT key-edge / affine !map FBIP / map-keys, and packed-vector regression suite.
 ;;; Verifies exact parity across x86-64 (-O1, -O2 --verify-ir, -O2 --gc-size 65536),

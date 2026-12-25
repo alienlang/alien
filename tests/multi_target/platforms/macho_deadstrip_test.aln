@@ -1,4 +1,4 @@
-#!/usr/bin/env alien-run
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/multi_target
 ;;; tests/multi_target/platforms/macho_deadstrip_test.aln -- Mach-O MH_SUBSECTIONS_VIA_SYMBOLS & ld64 -dead_strip Audit Suite
 ;;; Verifies Mach-O header flags, N_ALT_ENTRY discipline, zero cross-atom unrelocated branches,
 ;;; valid relocation tables, and (on live macOS) actual clang -Wl,-dead_strip linking.

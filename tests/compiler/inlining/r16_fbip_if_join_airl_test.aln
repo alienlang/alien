@@ -1,4 +1,4 @@
-#!/usr/bin/env alien-run
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/compiler
 ;;; tests/compiler/inlining/r16_fbip_if_join_airl_test.aln -- FBIP join lowering gate
 ;;; Checks, in order:
 ;;;   1. `alien --emit-air-l` at -O1 and -O2 on the R16 join corpus: every update whose container argument is an

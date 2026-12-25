@@ -1,4 +1,4 @@
-#!/usr/bin/env alien-run
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/multi_target
 ;;; tests/multi_target/aarch64/a64_scalar_codegen_test.aln -- Hostile regression gate for AArch64 ARMv8.0 scalar codegen & peepholes.
 ;;; Verifies exact x86-64 -O1 == x86-64 -O2 == AArch64 -O1 == AArch64 -O2 == AArch64 GC64K parity across:
 ;;;   1) tag-check loops, boolean bit checks (tbz/tbnz), and zero compares (cbz/cbnz);

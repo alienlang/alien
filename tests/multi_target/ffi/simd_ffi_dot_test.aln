@@ -1,4 +1,4 @@
-#!/usr/bin/env alien-run
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/multi_target
 ;;; tests/multi_target/ffi/simd_ffi_dot_test.aln -- Regressions & benchmark for ffi-f64-dot-ptr / ffi-f64-dot-norm-ptr:
 ;;;   * Static --caps none rejection + --strict-types acceptance + alien-eval diagnostic.
 ;;;   * First-class funcall closure descriptors (rt_clo_ffi_f64_dot_ptr / rt_clo_ffi_f64_dot_norm_ptr).

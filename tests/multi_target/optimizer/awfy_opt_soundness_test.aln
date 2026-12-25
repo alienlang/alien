@@ -1,4 +1,4 @@
-#!/usr/bin/env alien-run
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/multi_target
 ;;; tests/multi_target/optimizer/awfy_opt_soundness_test.aln -- Multi-target soundness & parity regression suite for:
 ;;;   1. x86-64 streaming memory-op fusions (cmp-mi, movmi32/64, or32m, CFG GPR liveness, 8-bit 0x40 REX)
 ;;;   2. x86-64 AVX-128 VEX promotion & interior vzeroupper elision (IEEE-754 exactness, calls, xa-try, FPRE --image)

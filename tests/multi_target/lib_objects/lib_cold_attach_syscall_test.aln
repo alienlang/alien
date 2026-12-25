@@ -1,4 +1,4 @@
-#!/usr/bin/env alien-run
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/multi_target
 ;;; tests/multi_target/lib_objects/lib_cold_attach_syscall_test.aln -- Regression suite for --lib cold-attach syscall elimination:
 ;;;   1. Zero /proc/self/maps and zero /proc/self/auxv opens on x86-64-linux across init, first call, ext-bytes,
 ;;;      and pthread attach (plus zero gettid/getpid on worker pthreads after main-thread init).

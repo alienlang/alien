@@ -1,4 +1,4 @@
-#!/usr/bin/env alien-run
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/multi_target
 ;;; tests/multi_target/lib_objects/native_elf_diet_test.aln -- Native ELF64/AArch64/object binary-size ratchets & hostile soundness
 ;;; Verifies static zero-libc ELF64 (x86-64 & AArch64) and multi-target `--lib` object (Linux x64/A64, macOS Mach-O,
 ;;; Win64 COFF) binary-size ratchets alongside hostile closed-world soundness fixtures (quoted floats `#(1.5 2.5)`,

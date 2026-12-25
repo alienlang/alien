@@ -1,4 +1,4 @@
-#!/usr/bin/env alien-run
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/multi_target
 ;;; tests/multi_target/optimizer/o2_air_midlevel_opt_test.aln -- Multi-target soundness & codegen gate for -O2 AIR mid-level
 ;;; optimizations: LICM string-table hoisting (without hoisting boxed f64 out of fabs), alias-aware LICM pressure
 ;;; & multi-use length promotion, post-PTW writable-twin re-optimization, GVN block-local b1 branch-fusion preservation

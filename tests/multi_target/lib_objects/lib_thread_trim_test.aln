@@ -1,4 +1,4 @@
-#!/usr/bin/env alien-run
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/multi_target
 ;;; tests/multi_target/lib_objects/lib_thread_trim_test.aln -- Regression gate for Wave S4:
 ;;; 1. Outlined SysV C-ABI trampolines (fast, reentrant callback, error catch_f & catch_r, tc-r15 Android x64)
 ;;; 2. Automatic post-burst RSS trim & public C-ABI alien_lib_thread_trim() (before-init -1, unattached 0,

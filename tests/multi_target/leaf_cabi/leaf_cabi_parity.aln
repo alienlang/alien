@@ -66,7 +66,7 @@
            (hr (if (sh/file-p ho)
                  (vec 0 "" "")
                  (par-cmd (list alien "--target" "x86-64-linux" "-O2" "--lib-dir" (par-fix) "--caps" "io,ffi" "--out-obj" ho
-                                "--file" (cat (par-fix) "/host_parity.aln"))))))
+                                "--file" (cat (par-fix) "/hosts/host_parity.aln"))))))
       (if (par-ok-p hr)
         (par-cmd (list gcc "-std=gnu11" "-O2" "-Wall" "-Wextra" "-Werror" "-o" exe ho (cat (par-fix) "/cabi_x64_stub.c")
                        (cat (par-fix) "/cs_x64.S") gobj "-lm" "-pthread"))
@@ -276,7 +276,7 @@
                (gr (if (par-ok-p br) (par-cmd (append (cons oc (cons "--globalize-symbol=rt_lib_leaf_gate" (par-slow-flags))) (list obj gobj))) br))
                (hr (if (par-ok-p gr)
                      (par-cmd (list alien "--target" "aarch64-linux" "-O2" "--lib-dir" (par-fix) "--caps" "io,ffi" "--out-obj" hobj
-                                    "--file" (cat (par-fix) "/host_parity.aln")))
+                                    "--file" (cat (par-fix) "/hosts/host_parity.aln")))
                      gr))
                (cr (if (par-ok-p hr) (par-cmd (append cc (list (cat (par-fix) "/cabi_a64_stub.c") "-o" sobj))) hr))
                (ar (if (par-ok-p cr) (par-cmd (append cc (list (cat (par-fix) "/cs_a64.S") "-o" cobj))) cr))

@@ -1,4 +1,4 @@
-#!/usr/bin/env alien-run
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/multi_target
 ;;; tests/multi_target/optimizer/o2_multi_latch_iv_bce_test.aln -- Multi-target soundness & non-vacuous codegen gate for
 ;;; -O2 multi-latch self-loop IV unboxing, state-machine loop-header dispatch splitting, multi-latch monotone-IV
 ;;; bounds-check elimination (ascending stride 1/2 + shrinking limit, descending with invariant base), and

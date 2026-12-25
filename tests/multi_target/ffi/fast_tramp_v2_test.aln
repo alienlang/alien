@@ -1,4 +1,4 @@
-#!/usr/bin/env alien-run
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/multi_target
 ;;; tests/multi_target/ffi/fast_tramp_v2_test.aln -- Regression and microbenchmark suite for the unified SysV FFI v2
 ;;; export-c fast paths (used-only arg reg save, inline 61/60-bit fixnum marshaling, 4-slot non-reentrant host path,
 ;;; and inline TC[70064] cleanup-unwind guard) across 0/2/6/8/12 params, BigInt boundaries, reentrancy, and catches.

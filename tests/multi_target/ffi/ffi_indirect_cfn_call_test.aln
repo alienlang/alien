@@ -1,4 +1,4 @@
-#!/usr/bin/env alien-run
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/multi_target
 ;;; tests/multi_target/ffi/ffi_indirect_cfn_call_test.aln -- Live multi-target E2E & negative suite for `(call-c-fn ...)`.
 ;;; Covers x86-64 SysV (gs: + --lib-tc=r15), Win64 PE/COFF, AArch64 Linux (live qemu-aarch64),
 ;;; AArch64 Apple Darwin/iOS Mach-O, Wasm32 live call_indirect (node), capabilities, --freestanding, and O(arity).

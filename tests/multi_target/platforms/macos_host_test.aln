@@ -1,4 +1,4 @@
-#!/usr/bin/env alien-run
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/multi_target
 ;;; tests/multi_target/platforms/macos_host_test.aln -- native macOS Apple Silicon host support checks (MT3 W1)
 ;;; Every host: the `--call` dispatcher of object-built compilers (tools/cli/xa_compiler_main.aln) covers every
 ;;; compiler entry tools/**/*.aln passes to `--call` and runs `--args` / --emit-air[-l] like the packed ELF runtime
@@ -8,7 +8,7 @@
 ;;; unchanged Linux defaults, and the macOS portability of tools/bootstrap/stage0_vm.c.
 ;;; On a macOS Apple Silicon host it also checks the native toolchain: Mach-O build/alien-compiler `--call`, default
 ;;; `--bin` and `--acr --bin` links, and live stat/readdir/par-let/sys-exec runs.
-;;; Usage: build/alien-run --lib-dir lib tests/multi_target/platforms/macos_host_test.aln [--no-skip] [--heavy]
+;;; Usage: build/alien-run --lib-dir lib --lib-dir tests/multi_target tests/multi_target/platforms/macos_host_test.aln [--no-skip] [--heavy]
 ;;;   --heavy (Linux + qemu-aarch64): build the dispatcher-enabled compiler as an AArch64 ELF and check it emits the
 ;;;   same Mach-O compiler object as build/alien-compiler (the cross-built stage1 the macOS bootstrap links).
 
@@ -216,7 +216,7 @@
 (def- mh-tok-start ((s str) (i i64) (n i64)) -> i64
   (if (and (fx< i n) (mh-ws-byte-p (char-code-at s i))) (mh-tok-start s (fx+ i 1) n) i))
 
-;; Single-pass O(len) whitespace-token extractor for `tests/multi_target/*_test.aln` on one recipe line `ln`
+;; Single-pass O(len) whitespace-token extractor for `tests/multi_target/**/*_test.aln` on one recipe line `ln`
 ;; (caller filters `[N/A]` lines once before calling; deduplicates in O(1) via `seen`).
 (def- mh-darwin-mt-line ((ln str) (pos i64) (n i64) (acc (list str)) (seen (map str bool))) -> (pair (list str) (map str bool))
   (if (fx>= pos n)
@@ -263,7 +263,7 @@
     (mh-mk-kw-p ln b n "endif" nil t)))
 
 ;; Walk `mk` line by line tracking conditional depth inside `ifdef DARWIN_HOST` (`d-depth`: 0 outside, 1 in Darwin
-;; branch, >1 in nested inner conditional), collecting `tests/multi_target/*_test.aln` from Darwin's `test-mt:` recipe.
+;; branch, >1 in nested inner conditional), collecting `tests/multi_target/**/*_test.aln` from Darwin's `test-mt:` recipe.
 (def- mh-darwin-mt-walk ((mk str) (pos i64) (n i64) (d-depth i64) (in-mt bool) (acc (list str)) (seen (map str bool))) -> (list str)
   (if (fx>= pos n)
     (reverse acc)
@@ -296,7 +296,7 @@
         (t
          (mh-darwin-mt-walk mk nxt n d-depth nil acc seen))))))
 
-;; Every `tests/multi_target/*_test.aln` suite executed under `ifdef DARWIN_HOST` `test-mt:` in `Makefile`.
+;; Every `tests/multi_target/**/*_test.aln` suite executed under `ifdef DARWIN_HOST` `test-mt:` in `Makefile`.
 (def- mh-darwin-mt-files () -> (list str) !fs-ro
   (let ((mk (read-file "Makefile")))
     (mh-darwin-mt-walk mk 0 (len mk) 0 nil nil (make-map))))
@@ -407,7 +407,7 @@
          (dmt-fs (mh-darwin-mt-files))
          (dmt-names (mh-scan-darwin-mt dmt-fs nil (make-map)))
          (dmt-miss (mh-missing dmt-names disp nil))
-         (mk-imm "ifdef DARWIN_HOST\ntest-mt:\n\t@run tests/multi_target/a_test.aln\n\t@printf '[N/A] tests/multi_target/skip_test.aln'\n\t@run tests/multi_target/not-a-suite\tother_test.aln\n  ifdef\tNEVER_SET\n\t@run tests/multi_target/hidden_test.aln\n  endif# inner\n\t@run tests/multi_target/b_test.aln\nelse# non-Darwin\ntest-mt:\n\t@run tests/multi_target/linux_only_test.aln\nendif\n")
+         (mk-imm "ifdef DARWIN_HOST\ntest-mt:\n\t@run tests/multi_target/a_test.aln\n\t@printf '[N/A] tests/multi_target/skip_test.aln'\n\t@run tests/multi_target/not-a-suite\tother_test.aln\n  ifdef\tNEVER_SET\n\t@run tests/multi_target/hidden_test.aln\n  endif# inner\n\t@run tests/multi_target/sub/b_test.aln\nelse# non-Darwin\ntest-mt:\n\t@run tests/multi_target/linux_only_test.aln\nendif\n")
          (mk-out "ifdef DARWIN_HOST\nendif\ntest-mt:\n\t@run tests/multi_target/uncond_test.aln\n")
          (pin-imm (mh-darwin-mt-walk mk-imm 0 (len mk-imm) 0 nil nil (make-map)))
          (pin-out (mh-darwin-mt-walk mk-out 0 (len mk-out) 0 nil nil (make-map)))
@@ -415,7 +415,7 @@
          (_dm (if (null dmt-miss) nil (print-err (cat "  [MISSING-DARWIN-MT] " (str dmt-miss)))))
          (st1 (tally3-check st1a (cat "dispatcher AST registers & invokes all " (str (len dmt-names)) " build/alien-compiler --call entries in " (str (len dmt-fs)) " Darwin test-mt suites")
                 (and (fx> (len dmt-fs) 0) (fx> (len dmt-names) 0) (null dmt-miss)
-                     (equal pin-imm (list "tests/multi_target/a_test.aln" "tests/multi_target/b_test.aln"))
+                     (equal pin-imm (list "tests/multi_target/a_test.aln" "tests/multi_target/sub/b_test.aln"))
                      (null pin-out) (equal pin-cmt (list "xa-fake")))))
          (eobj (cat tmp "/eval_host.o"))
          (eobj2 (cat tmp "/eval_nohost.o"))

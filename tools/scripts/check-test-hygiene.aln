@@ -26,9 +26,17 @@
     (let ((x (car xs)))
       (pick-matching (cdr xs) suffix (if (s/ends-with x suffix) (cons x acc) acc)))))
 
-;; Collect sorted filenames in dir matching suffix (e.g. "_test.aln" or ".lean").
-(def- dir-matching ((dir str) (suffix str)) -> (list str) !fs-ro
-  (if (sh/dir-p dir) (pick-matching (sys-readdir dir) suffix nil) (error (cat "check-test-hygiene: missing required dir: " dir))))
+;; Drop the leading "/" that walk-entry puts before each path when the walk starts with an empty relative path.
+(def- drop-slashes ((xs (list str)) (acc (list str))) -> (list str)
+  (if (null xs) (reverse acc) (drop-slashes (cdr xs) (cons (sub (car xs) 1 (len (car xs))) acc))))
+
+;; Collect sorted files at any depth below dir matching suffix (e.g. "_test.aln"), as paths relative to dir such as
+;; "simd/avx2_v4f64_test.aln"; fails closed on a missing dir, an unreadable subfolder or a symlink.
+(def- dir-matching ((dir str) (suffix str)) -> (list str) (!fs-ro !try)
+  (let ((w (if (sh/dir-p dir) (walk-entry dir "" nil (cons nil nil)) (error (cat "check-test-hygiene: missing required dir: " dir)))))
+    (if (null (cdr w))
+      (drop-slashes (pick-matching (car w) suffix nil) nil)
+      (error (cat "check-test-hygiene: cannot walk " dir ": " (string-join (cdr w) "; "))))))
 
 ;; Filter directory entries matching either prefix+suffix or alt-suffix (deduplicated, sorted).
 (def- pick-either ((xs (list str)) (prefix str) (suffix str) (alt-suffix str) (acc (list str))) -> (list str)
@@ -112,6 +120,54 @@
         (progn
           (print-err (cat "[FAIL] " label ": unwired file '" f "'"))
           (check-wired-list label (cdr files) haystack (fx+ fails 1)))))))
+
+;; True when the runner text quotes the complete path, with or without a leading "./": as a string literal, or in single
+;; or escaped double quotes inside a shell command. A partial match would let a stray test pass as wired when its path is
+;; the tail of a wired one, or when only a longer name such as x_test.aln.bak is listed.
+(def- names-path-p ((haystack str) (path str)) -> bool
+  (names-quoted-p haystack path (list "\"" "'" "\\\"")))
+
+;; names-path-p for each quote mark in quotes.
+(def- names-quoted-p ((haystack str) (path str) (quotes (list str))) -> bool
+  (if (null quotes)
+    nil
+    (let ((q (car quotes)))
+      (or (s/contains haystack (cat q path q)) (s/contains haystack (cat q "./" path q))
+          (names-quoted-p haystack path (cdr quotes))))))
+
+;; Check that the runner text names every test by its full path label/f.
+(def- check-wired-paths ((label str) (files (list str)) (haystack str) (fails i64)) -> i64 !io
+  (cond
+    ((null files) fails)
+    ((names-path-p haystack (cat label "/" (car files))) (check-wired-paths label (cdr files) haystack fails))
+    (t
+     (progn
+       (print-err (cat "[FAIL] " label ": unwired file '" (car files) "'"))
+       (check-wired-paths label (cdr files) haystack (fx+ fails 1))))))
+
+;; Report each test directly in tests tree rel whose name also exists in one of its subfolders: a flat copy that an
+;; older branch brought back beside the moved test.
+(def- check-flat-copies ((root str) (rel str) (fails i64)) -> i64 (!io !fs-ro !try)
+  (let ((files (dir-matching (sh/path-join root rel) "_test.aln")))
+    (flat-copies-loop rel files (nested-names files (make-map)) fails)))
+
+;; Map the basename of every path in a subfolder to that path.
+(def- nested-names ((files (list str)) (m (map str str))) -> (map str str)
+  (cond
+    ((null files) m)
+    ((s/contains (car files) "/") (nested-names (cdr files) (put m (sh/basename (car files)) (car files))))
+    (t (nested-names (cdr files) m))))
+
+;; Print one failure per top-level name that nested holds; returns fails plus their count.
+(def- flat-copies-loop ((rel str) (files (list str)) (nested (map str str)) (fails i64)) -> i64 !io
+  (if (null files)
+    fails
+    (let ((hit (get-or nested (car files) nil)))
+      (if (null hit)
+        (flat-copies-loop rel (cdr files) nested fails)
+        (progn
+          (print-err (cat "[FAIL] " rel ": '" (car files) "' is a flat copy of '" hit "'"))
+          (flat-copies-loop rel (cdr files) nested (fx+ fails 1)))))))
 
 ;; Classify path p with one no-follow sys-lstat, run under xa-try because it raises on EACCES/ELOOP: "dir", "file",
 ;; or a diagnostic for anything else (symlinks, FIFOs, sockets, devices, a missing path or a failed lstat).
@@ -1074,13 +1130,14 @@
       ((fx= (check-mlm-manifest root) 0) (print "[PASS] ml_mobile manifest: every file mapped once, every suite uses its files") 0)
       (t 1))))
 
-;; Check every tests/multi_target/*_test.aln is either executable (+x for CI) or referenced by an executable runner.
+;; Check every tests/multi_target/**/*_test.aln is executable (+x for CI) or named by its full path in an
+;; executable runner.
 (def- check-mt-list ((root str) (files (list str)) (runners-txt str) (fails i64)) -> i64 (!io !fs-ro)
   (if (null files)
     fails
     (let* ((f (car files))
            (full (sh/path-join root (cat "tests/multi_target/" f)))
-           (ok (or (sh/exec-p full) (tok-contains runners-txt f))))
+           (ok (or (sh/exec-p full) (names-path-p runners-txt (cat "tests/multi_target/" f)))))
       (if ok
         (check-mt-list root (cdr files) runners-txt fails)
         (progn
@@ -2031,7 +2088,8 @@
              (mt-r (cat (read-aln-code (sh/path-join root "tests/multi_target/toolchain/compiler_concat_test.aln"))
                         (cat (read-aln-code (sh/path-join root "tests/multi_target/platforms/phase2b_apple_test.aln"))
                              (read-aln-code (sh/path-join root "tests/multi_target/runtime/embedded_perf_lib_test.aln")))))
-             (f1 (check-wired-list "tests/compiler" (dir-matching (sh/path-join root "tests/compiler") "_test.aln") xrt 0))
+             (f0 (check-flat-copies root "tests/compiler" (check-flat-copies root "tests/multi_target" 0)))
+             (f1 (check-wired-paths "tests/compiler" (dir-matching (sh/path-join root "tests/compiler") "_test.aln") xrt f0))
              (f2 (check-wired-list "tests/web" (dir-matching (sh/path-join root "tests/web") "_test.aln") web-r f1))
              (f3 (check-wired-list "tests/browser" (dir-either (sh/path-join root "tests/browser") "test_" ".aln" "_test.aln") br-r f2))
              (f4 (check-touch-tree root f3))

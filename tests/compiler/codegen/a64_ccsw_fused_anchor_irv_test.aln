@@ -1,4 +1,4 @@
-#!/usr/bin/env alien-run
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/compiler
 ;;; tests/compiler/codegen/a64_ccsw_fused_anchor_irv_test.aln -- AArch64 IR-Verify gate for Case-A cold-call bridge nil-scrub,
 ;;; fused 2-op arithmetic marker attribution (bfx, ubfx, shift-alu, madd), dead fused intermediate suppression,
 ;;; post-peephole owner tracking, and straight-line read-guarded ubfm def-anchor preservation.

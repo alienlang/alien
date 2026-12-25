@@ -1,4 +1,4 @@
-#!/usr/bin/env alien-run
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/compiler
 ;;; tests/compiler/loops/t14_vecn_bce_airl_test.aln -- Wave-T14 length-indexed bounds-check elimination gate
 ;;; Checks, in order:
 ;;;   1. `alien --emit-air-l` on the T14 regress corpus: every listed loop or constant-index function keeps its bounds

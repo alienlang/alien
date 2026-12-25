@@ -1,4 +1,4 @@
-#!/usr/bin/env alien-run
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/multi_target
 ;;; tests/multi_target/freestanding/alien_s_wasm32_fp_simd_test.aln
 ;;; End-to-end verification of freestanding Typed Alien-S `wasm32-none --out-obj --allow-fp-simd`:
 ;;;   1. Binary LLVM Wasm32 `.o` audit across -O1, -O2, -Os: exact Clang wasm32 C-ABI TYPE signatures

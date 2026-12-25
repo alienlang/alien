@@ -1,4 +1,4 @@
-#!/usr/bin/env alien-run
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/multi_target
 ;;; tests/multi_target/platforms/win64_coff_test.aln -- W4 Windows x64 COFF, tc-r15, Win32 PAL & x64 FFI v2 Test Suite
 ;;; Validates PE/COFF AMD64 .obj + .pdata/.xdata SEH unwind via llvm-readobj/llvm-objdump/llvm-nm & clang reference,
 ;;; proves tc-r15 2-root GC + xa-try LIVE on Linux (-O1 == -O2 with counted collections), and exercises SysV FFI v2 LIVE
@@ -1354,7 +1354,7 @@
              (b1 (exec-argv (list "./build/alien" "--target" "x86-64-linux" "-O1"
                               "--lib-dir" fix "--lib-dir" "lib"
                               "--caps" "io,fs-ro,ffi,try" "--out-obj" hobj
-                              "--file" (cat fix "/host_win64_pal.aln"))))
+                              "--file" (cat fix "/hosts/host_win64_pal.aln"))))
              (b2 (if (fx= (nth 0 b1) 0)
                    (exec-argv (list gcc "-std=gnu11" "-O2" "-Wall" "-Wextra" "-o" exe hobj
                                 (cat fix "/win64_msabi_bridge.c") "-lm" "-pthread")) b1))

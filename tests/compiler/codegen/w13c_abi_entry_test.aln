@@ -1,4 +1,4 @@
-#!/usr/bin/env alien-run
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/compiler
 ;;; tests/compiler/codegen/w13c_abi_entry_test.aln -- Wave 13 track C: XIF1 `abi-entry` records and the link-time check
 ;;; Checks, in order:
 ;;;   1. `xa-xif-abi-entry-selftest` (pure Stage-0 SHA-256 known answers, record build / validate, stale filter).

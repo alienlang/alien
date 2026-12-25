@@ -1,4 +1,4 @@
-#!/usr/bin/env alien-run
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/compiler
 ;;; tests/compiler/driver/p5_diag_macro_link_test.aln -- Compiler hardening & DX verification:
 ;;; 1. Phase 0 static forward-macro ordering guard (and built-in unit self-tests).
 ;;; 2. Actionable diagnostics: bounded edit-distance "did you mean", source-line caret snippets,

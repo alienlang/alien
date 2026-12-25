@@ -1,4 +1,4 @@
-#!/usr/bin/env alien-run
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/compiler
 ;;; tests/compiler/simd/avx2_v4f64_test.aln -- x86-64 AVX2 dual-width f64 loop gate: -O2 f64 maps, SLP loops (single-latch
 ;;; and 4x source-unrolled two-latch, 1..4 stored vectors) and their div / sqrt trees gain a 256-bit `(vec f64 4)` arm
 ;;; selected on the startup AVX2 flag beside the 128-bit arm, exiting through vzeroupper. The corpus of

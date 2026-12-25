@@ -1,4 +1,4 @@
-#!/usr/bin/env alien-run
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/compiler
 ;;; tests/compiler/binary_size/p2b_native_diet_test.aln -- P2B native binary-size diet & soundness regression gate
 ;;; Verifies aggressive closed-world runtime/trampoline/CLI shaking across Linux x86-64 ELF, Linux AArch64 ELF,
 ;;; Apple arm64 Mach-O .o, Win64 COFF .obj, --lib, --acr, -O1/-O2/-g, --verify-ir, alien-ir-verify --image,

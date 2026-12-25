@@ -1,4 +1,4 @@
-#!/usr/bin/env alien-run
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/multi_target
 ;;; tests/multi_target/lib_objects/m8_xao_wasm_stack_warn_test.aln -- Verifies Phase 8 Track M3:
 ;;; 1. Non-Linux `alien --xao-cache` (with & without `-g` / `--debug-prefix-map`) for Apple Silicon & Win64 COFF,
 ;;;    plus fail-closed rejection on Android, Wasm32, and non-Linux `--gc-size`.

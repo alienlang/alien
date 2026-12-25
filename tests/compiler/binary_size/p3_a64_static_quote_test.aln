@@ -1,4 +1,4 @@
-#!/usr/bin/env alien-run
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/compiler
 ;;; tests/compiler/binary_size/p3_a64_static_quote_test.aln -- Regression gate for AArch64 ELF64 & Apple Mach-O 64 static-quote DAG:
 ;;; 1. AArch64 Linux `--bin` (<64 non-fused and >=64 par-fused) under `-O1`, `-O2 --verify-ir`, and `--gc-size 65536`
 ;;;    on BOTH `-O1` and `-O2`, running natively on Linux aarch64 or via `qemu-aarch64`: concurrent `pmap` first-unpack

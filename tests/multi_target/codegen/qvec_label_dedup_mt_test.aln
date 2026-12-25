@@ -1,4 +1,4 @@
-#!/usr/bin/env alien-run
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/multi_target
 ;;; tests/multi_target/codegen/qvec_label_dedup_mt_test.aln -- One quoted vector keeps one identity while distinct equal literals
 ;;;   stay unaliased on every target and codegen path.
 ;;;   AIR-H inlining copies a callee's `h.const (data vec_N)` into each caller (W2C fae45d4a); each backend must resolve
@@ -16,7 +16,7 @@
 ;;;   * x86-64-pc-windows-msvc COFF object build,
 ;;;   * explicit private 0700 `XDG_CACHE_HOME` Tier-1 & Tier-2 cold/warm macro-cache checks (and cache-off parity),
 ;;;   * explicit and automatic XAO caches plus a multi-unit standalone XAO manifest.
-;;; Usage: build/alien-run --lib-dir lib tests/multi_target/codegen/qvec_label_dedup_mt_test.aln
+;;; Usage: build/alien-run --lib-dir lib --lib-dir tests/multi_target tests/multi_target/codegen/qvec_label_dedup_mt_test.aln
 
 (import str :as s)
 (import sh :as sh)

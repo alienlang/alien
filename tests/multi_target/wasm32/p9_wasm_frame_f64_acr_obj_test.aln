@@ -1,4 +1,4 @@
-#!/usr/bin/env alien-run
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/multi_target
 ;;; tests/multi_target/wasm32/p9_wasm_frame_f64_acr_obj_test.aln -- Regression tests for Wasm32 nogc/cold-wrap
 ;;; shadow-frame elision, non-string (f64 x) specialization, --verify-ir with extern-c/ffi-callback, and
 ;;; Linux x86-64 --acr --out-obj.

@@ -1,4 +1,4 @@
-#!/usr/bin/env alien-run
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/multi_target
 ;;; tests/multi_target/ffi/ffi_fast_bulk_test.aln -- Regressions for perf/ffi-fast-inline-and-bulk:
 ;;;   * 9 new FFI builtins (ffi-read-u8, ffi-write-u8, ffi-memcpy, ffi-memset,
 ;;;     ffi-read-f64-vec, ffi-read-f64-vec-into!, ffi-write-f64-vec,

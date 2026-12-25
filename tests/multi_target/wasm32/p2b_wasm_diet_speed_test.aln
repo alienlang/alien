@@ -1,7 +1,7 @@
-#!/usr/bin/env alien-run
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/multi_target
 ;;; Wasm32 string-print specialization, compact u64 formatting, and single-pass runtime shake regression test.
 ;;; Covers both well-typed specialization and flow-sensitive ill-typed / negative native parity (d1, d3, d4, loop phi).
-;;; Usage: ./build/alien-run --lib-dir lib tests/multi_target/wasm32/p2b_wasm_diet_speed_test.aln
+;;; Usage: ./build/alien-run --lib-dir lib --lib-dir tests/multi_target tests/multi_target/wasm32/p2b_wasm_diet_speed_test.aln
 
 (import runner_fixtures :only (trim-trailing-crlf command-v-or-home))
 

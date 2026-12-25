@@ -1,4 +1,4 @@
-#!/usr/bin/env alien-run
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/compiler
 ;;; tests/compiler/codegen/p12_scalar_fp_los_test.aln -- P12-C2 scalar FP codegen, constant pooling & LOS vector-set gate
 ;;; Checks, in order:
 ;;;   1. IEEE-754 f64=/(not f64=)/= edge cases (NaN, quiet-NaN payload, literal -0.0, +0.0, +/-Inf, subnormals,

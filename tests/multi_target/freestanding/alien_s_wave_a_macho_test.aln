@@ -1,4 +1,4 @@
-#!/usr/bin/env alien-run
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/multi_target
 ;;; tests/multi_target/freestanding/alien_s_wave_a_macho_test.aln
 ;;; P0 Wave A (0c + 0d) comprehensive regression suite:
 ;;;   1. (0d) AArch64 GPR audit fix for cmp-i/cmn-i/ccmp-i/tst-bm immediate operands (`(= x 28)`,

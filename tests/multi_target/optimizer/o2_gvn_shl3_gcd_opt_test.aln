@@ -1,4 +1,4 @@
-#!/usr/bin/env alien-run
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/multi_target
 ;;; tests/multi_target/optimizer/o2_gvn_shl3_gcd_opt_test.aln -- Multi-target soundness & codegen gate for -O2 AIR-L GVN
 ;;; (h.refine keying, cross-call val tag/nil folding, dead-pred join vpred propagation), comparison-only (l.shl x 3)
 ;;; strength reduction (fit61 + sub104 + exact floor-div8), same-target br collapse, str-bypass unshifted eq,

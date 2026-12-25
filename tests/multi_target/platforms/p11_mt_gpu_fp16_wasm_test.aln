@@ -1,4 +1,4 @@
-#!/usr/bin/env alien-run
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/multi_target
 ;;; tests/multi_target/platforms/p11_mt_gpu_fp16_wasm_test.aln -- P11-MT1 Multi-Target E2E Suite
 ;;; Covers all 4 first-class targets:
 ;;;   1. Android (aarch64-android): ELF64 .o + --link-shared --soname libalien_p11.so + -D__ANDROID__ Vulkan C99

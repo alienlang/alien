@@ -1,4 +1,4 @@
-#!/usr/bin/env alien-run
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/compiler
 ;;; tests/compiler/binary_size/par_fused_qs_gc64k_test.aln -- Regression suite for parallel-fused static-quote GC64K freeze
 ;;; Verifies that `xa-air-m4b-finish-hmod-par` (-O2 with `def-` inline plan) and `xa-compile-air-m4b-cmod-elf-plan`
 ;;; (-O1/-O2) overlay worker chunks' literals (`symord`, `bigord`, `quos` from `user-res-vec` and `top-cres`) onto

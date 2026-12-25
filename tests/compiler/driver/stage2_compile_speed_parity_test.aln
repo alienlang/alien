@@ -1,4 +1,4 @@
-#!/usr/bin/env alien-run
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/compiler
 ;;; tests/compiler/driver/stage2_compile_speed_parity_test.aln -- Differential parity & soundness gate for compile-speed paths.
 ;;;
 ;;; Verifies:

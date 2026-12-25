@@ -1,4 +1,4 @@
-#!/usr/bin/env alien-run
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/compiler
 ;;; tests/compiler/inlining/p10_phi_clo_sroa_test.aln -- -O2 loop-carried phi SROA + escape-free closure devirtualization gate
 ;;; Checks, in order:
 ;;;   1. `alien-compiler --call xa-air-sroa-selftest` (the IR fixtures: loop-carried `pt` and pair accumulators replaced,

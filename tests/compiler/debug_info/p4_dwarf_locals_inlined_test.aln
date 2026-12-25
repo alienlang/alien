@@ -1,4 +1,4 @@
-#!/usr/bin/env alien-run
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/compiler
 ;;; tests/compiler/debug_info/p4_dwarf_locals_inlined_test.aln
 ;;; End-to-end verification of DWARF 4 local variables (`DW_TAG_variable` + `.debug_loc`) and
 ;;; nested inlined subroutines (`DW_TAG_inlined_subroutine` + abstract `DW_TAG_subprogram`)

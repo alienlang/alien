@@ -379,40 +379,40 @@
 ;; Return the canonical ordered list of 34 AArch64 parity suite case names.
 (def- parity-expected-names ()
   (list
-    "bounded-increment"
+    "arithmetic/bounded-increment"
     "boxed-branches"
-    "boxed-byte"
-    "boxed-predicates"
-    "bitwise-values"
-    "case-values"
-    "cond-values"
-    "dynamic-strings"
-    "error-branches"
-    "fixnum-arithmetic"
-    "fixnum-divmod"
-    "fixnum-predicates"
-    "fixnum-shifts"
+    "data/boxed-byte"
+    "data/boxed-predicates"
+    "arithmetic/bitwise-values"
+    "control_flow/case-values"
+    "control_flow/cond-values"
+    "strings/dynamic-strings"
+    "control_flow/error-branches"
+    "arithmetic/fixnum-arithmetic"
+    "arithmetic/fixnum-divmod"
+    "arithmetic/fixnum-predicates"
+    "arithmetic/fixnum-shifts"
     "lexical-bindings"
-    "list-constructor"
-    "list-source"
-    "numeric-compare"
-    "polymorphic-reads"
-    "quoted-data"
-    "self-tail"
-    "sequences"
-    "short-circuit-values"
-    "static-symbols"
-    "string-equality"
-    "string-scanner"
-    "tag-predicates"
-    "truth-values"
-    "typed-pairs"
+    "data/list-constructor"
+    "data/list-source"
+    "arithmetic/numeric-compare"
+    "data/polymorphic-reads"
+    "data/quoted-data"
+    "control_flow/self-tail"
+    "control_flow/sequences"
+    "control_flow/short-circuit-values"
+    "strings/static-symbols"
+    "strings/string-equality"
+    "strings/string-scanner"
+    "data/tag-predicates"
+    "control_flow/truth-values"
+    "data/typed-pairs"
     "typed-string-reader"
-    "typed-strings"
-    "vector-updates"
-    "vectors"
-    "wide-calls"
-    "wide-tail"))
+    "strings/typed-strings"
+    "data/vector-updates"
+    "data/vectors"
+    "control_flow/wide-calls"
+    "control_flow/wide-tail"))
 
 ;; Parse MANIFEST.txt lines, skipping blank lines and lines whose first non-whitespace byte is '#'.
 (def- parse-manifest-lines (lines acc)
@@ -423,7 +423,7 @@
         (parse-manifest-lines (cdr lines) acc)
         (parse-manifest-lines (cdr lines) (cons ln acc))))))
 
-;; Build the expected directory filename list (MANIFEST.txt plus <name>.aln and <name>.expected for each case).
+;; Build the expected sorted list of paths relative to the parity directory (MANIFEST.txt plus <name>.aln and <name>.expected for each case).
 (def- build-expected-parity-files (names acc)
   (if (null names)
     (s/sort-strings acc)
@@ -432,14 +432,42 @@
                                    (cons (cat nm ".expected")
                                          (cons (cat nm ".aln") acc))))))
 
-;; Filter out "." and ".." entries from sys-readdir output and sort in ascending byte order.
-(def- filter-dir-entries (entries acc)
-  (if (null entries)
+;; Sorted paths, relative to `root`, of every file in it and its topic subfolders. `work` holds the relative paths still
+;; to visit. Links are not followed. An empty or unreadable folder is listed with a "/" suffix and anything that is
+;; neither a folder nor a regular file with an "@" suffix, so each of them fails the 1:1 comparison.
+(def- list-parity-files (root work acc) !fs-ro
+  (if (null work)
     (s/sort-strings acc)
-    (let ((e (car entries)))
-      (if (or (equal e ".") (equal e ".."))
-        (filter-dir-entries (cdr entries) acc)
-        (filter-dir-entries (cdr entries) (cons e acc))))))
+    (let* ((rel (car work))
+           (full (cat root "/" rel))
+           (st (sys-lstat full))
+           (ty (if (null st) 0 (fxand (nth 2 st) 61440)))
+           (ents (if (fx= ty 16384) (sys-readdir-result full) nil)))
+      (cond
+        ((pairp ents) (list-parity-files root (push-dir-entries (cat rel "/") ents (cdr work)) acc))
+        ((fx= ty 16384) (list-parity-files root (cdr work) (cons (cat rel "/") acc)))
+        ((fx= ty 32768) (list-parity-files root (cdr work) (cons rel acc)))
+        (t (list-parity-files root (cdr work) (cons (cat rel "@") acc)))))))
+
+;; Push each entry name other than "." and ".." onto `work` with `prefix` in front.
+(def- push-dir-entries (prefix entries work)
+  (cond
+    ((null entries) work)
+    ((or (equal (car entries) ".") (equal (car entries) "..")) (push-dir-entries prefix (cdr entries) work))
+    (t (push-dir-entries prefix (cdr entries) (cons (cat prefix (car entries)) work)))))
+
+;; Verify in scratch directory `w` that list-parity-files reports a link, an empty folder and an unreadable folder. Root
+;; can list the unreadable one, so there its file is reported.
+(def- parity-inventory-strict-p (w) (!io !fs-ro !exec)
+  (let* ((d (cat w "/parity_probe"))
+         (mk (sh/exec-cmd (list "/bin/sh" "-c" "set -e; mkdir -p \"$1/empty\" \"$1/locked\" \"$1/sub\"; : > \"$1/sub/a.aln\"; : > \"$1/locked/b.aln\"; ln -s sub \"$1/link\"; chmod 300 \"$1/locked\"" "_" d) ""))
+         (found (list-parity-files d (push-dir-entries "" (sys-readdir d) nil) nil))
+         (_ch (sh/chmod "700" (cat d "/locked")))
+         (ok (and (fx= (at mk 0) 0)
+                  (or (equal found (list "empty/" "link@" "locked/" "sub/a.aln"))
+                      (equal found (list "empty/" "link@" "locked/b.aln" "sub/a.aln"))))))
+    (if ok nil (print (cat "FAIL: parity inventory missed a stray entry: " (string-join found " "))))
+    ok))
 
 ;; Verify every offline parity fixture pair (<name>.aln and <name>.expected) is a non-empty regular file.
 (def- check-offline-fixtures-nonempty (parity-dir names) (!io !fs-ro)
@@ -458,7 +486,7 @@
         (t (check-offline-fixtures-nonempty parity-dir (cdr names)))))))
 
 ;; Run check 10: verify the offline parity manifest and 1:1 fixture integrity, returning #(ok pass-cnt label).
-(def- step-validate-parity-source (pass-cnt) (!io !fs-ro !exec)
+(def- step-validate-parity-source (w pass-cnt) (!io !fs-ro !exec)
   (let* ((parity-dir "tests/air_m5a_parity")
          (manifest (cat parity-dir "/MANIFEST.txt"))
          (label "offline parity fixtures")
@@ -470,7 +498,7 @@
       (let* ((m-lines (parse-manifest-lines (s/split-lines (read-file manifest)) nil))
              (exp-files (build-expected-parity-files expected (list "MANIFEST.txt")))
              (act-files (if (sh/dir-p parity-dir)
-                          (filter-dir-entries (sys-readdir parity-dir) nil)
+                          (list-parity-files parity-dir (push-dir-entries "" (sys-readdir parity-dir) nil) nil)
                           nil)))
         (cond
           ((not (equal expected m-lines))
@@ -479,7 +507,7 @@
           ((not (equal exp-files act-files))
            (print (cat "FAIL: " parity-dir " file set does not match MANIFEST.txt 1:1 (missing or orphan files)"))
            (vec nil pass-cnt nil))
-          ((not (check-offline-fixtures-nonempty parity-dir expected))
+          ((not (and (check-offline-fixtures-nonempty parity-dir expected) (parity-inventory-strict-p w)))
            (vec nil pass-cnt nil))
           (t (vec t (fx+ pass-cnt 1) label)))))))
 
@@ -834,7 +862,7 @@
            (fx-exp (cat parity-dir "/" fx-name ".expected"))
            (src (read-file fx-src))
            (exp-out (read-file fx-exp))
-           (res (diff-m5a w comp alien qemu (cat "a64_" fx-name) src (list "--gc-size" "65536"))))
+           (res (diff-m5a w comp alien qemu (cat "a64_" (sh/basename fx-name)) src (list "--gc-size" "65536"))))
       (if (not (at res 0))
         (vec nil pass-cnt arm64-cnt)
         (let* ((a64-rc (at res 2))
@@ -1127,7 +1155,7 @@
       (let ((p2 (step-emit-raw-elfs w comp p1)))
         (if (null p2)
           1
-          (let ((par-info (step-validate-parity-source p2)))
+          (let ((par-info (step-validate-parity-source w p2)))
             (if (not (at par-info 0))
               1
               (let* ((p3 (at par-info 1))

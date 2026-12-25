@@ -1,4 +1,4 @@
-#!/usr/bin/env alien-run
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/multi_target
 ;;; tests/multi_target/aarch64/p8_a64_parity_test.aln -- P8-C2 AArch64 Parity & Hardware Kernel Test Suite
 ;;; Verifies ARMv8.0 optional / ARMv8.1 mandatory CRC32C HW vs SW parity, ARMv8 SHA-256 HW vs SW parity + NIST vectors,
 ;;; native NEON cmgt/fcmgt/fmla lowering + IEEE NaN/boundary semantics, scaled-index ldr/str +

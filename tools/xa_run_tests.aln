@@ -1233,10 +1233,17 @@
 ;;; Section 6: Dual-Path Script Resolution & Example / Verification Helpers
 ;;; ============================================================================
 
+;; Import roots of a test in a tests/multi_target/ or tests/compiler/ subfolder, whose shared helpers stay in the parent.
+(def- xrt-test-lib-dirs ((aln-rel str)) -> xrt-str-list
+  (cond
+    ((s/starts-with aln-rel "tests/multi_target/") (list "--lib-dir" "lib" "--lib-dir" "tests/multi_target"))
+    ((s/starts-with aln-rel "tests/compiler/") (list "--lib-dir" "lib" "--lib-dir" "tests/compiler"))
+    (t nil)))
+
 ;; Build argv invoking a ported executable Alien script through build/alien-run.
 (def xrt-aln-script (repo-root aln-rel extra-args)
   (cons (sh/path-join repo-root "build/alien-run")
-        (cons aln-rel extra-args)))
+        (append (xrt-test-lib-dirs aln-rel) (cons aln-rel extra-args))))
 
 ;; Build argv invoking one of the kept POSIX shell scripts through /bin/sh.
 (def xrt-sh-script (sh-rel extra-args)

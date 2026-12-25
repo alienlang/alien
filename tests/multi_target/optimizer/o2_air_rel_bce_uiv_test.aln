@@ -1,4 +1,4 @@
-#!/usr/bin/env alien-run
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/multi_target
 ;;; tests/multi_target/optimizer/o2_air_rel_bce_uiv_test.aln -- Multi-target soundness & codegen gate for -O2 relational
 ;;; derived-bound `len(s) - K` BCE (AIR-H & AIR-L IPA + dominating `l.ult`), `norm-idx` `base + k` / direct
 ;;; `ptw_neg` fast-store matching, generalized `val (fix)` loop-header & fixnum-join unboxing (`uiv2`),

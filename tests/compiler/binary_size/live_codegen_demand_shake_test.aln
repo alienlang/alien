@@ -1,4 +1,4 @@
-#!/usr/bin/env alien-run
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/compiler
 ;;; tests/compiler/binary_size/live_codegen_demand_shake_test.aln -- Regression pin for:
 ;;;   1. Demand-JIT shaking of unreachable user AND embedded stdlib routines (`pvec-*`, `xa-std-*`)
 ;;;      during `--jit-aln --call <entry>`, verifying minimal package size and low GC allocation.

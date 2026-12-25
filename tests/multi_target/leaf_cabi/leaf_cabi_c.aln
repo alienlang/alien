@@ -127,7 +127,7 @@
     (let* ((oc (nth 0 tools)) (gcc (nth 1 tools)) (alien (nth 8 tools))
            (go (cat dir "/" tag "_aglob.o")) (ho (cat dir "/" tag "_ahost.o")) (exe (cat dir "/" tag "_ahost")))
       (if (and (lcc-globalize-a oc obj go (lcc-records arun obj))
-               (lcc-ok-p (lcc-run (append (list alien "--target" "x86-64-linux" "-O2" "--lib-dir" (lcc-fix) "--caps" "io,fs-ro,ffi" "--out-obj" ho "--file" (cat (lcc-fix) "/" host)) aflags)))
+               (lcc-ok-p (lcc-run (append (list alien "--target" "x86-64-linux" "-O2" "--lib-dir" (lcc-fix) "--caps" "io,fs-ro,ffi" "--out-obj" ho "--file" (cat (lcc-fix) "/hosts/" host)) aflags)))
                (lcc-ok-p (lcc-run (append (list gcc "-std=gnu11" copt "-Wall" "-Wextra" "-Werror" "-no-pie" "-o" exe ho (cat (lcc-fix) "/cabi_x64_stub.c"))
                                           (append extra (list go "-lm" "-pthread"))))))
         exe
@@ -139,7 +139,7 @@
            (go (cat dir "/" tag "_aglob.o")) (ho (cat dir "/" tag "_ahost.o")) (so (cat dir "/" tag "_astub.o")) (exe (cat dir "/" tag "_ahost"))
            (xo (lcc-a64-objs clang dir tag extra 0 nil)))
       (if (and (lcc-globalize-a oc obj go (lcc-records arun obj))
-               (lcc-ok-p (lcc-run (list alien "--target" "aarch64-linux" "-O2" "--lib-dir" (lcc-fix) "--caps" "io,fs-ro,ffi" "--out-obj" ho "--file" (cat (lcc-fix) "/" host))))
+               (lcc-ok-p (lcc-run (list alien "--target" "aarch64-linux" "-O2" "--lib-dir" (lcc-fix) "--caps" "io,fs-ro,ffi" "--out-obj" ho "--file" (cat (lcc-fix) "/hosts/" host))))
                (lcc-ok-p (lcc-run (list clang "--target=aarch64-linux-gnu" "-ffreestanding" "-fno-stack-protector" "-nostdlib" "-O2" "-Wall" "-Wextra" "-Werror"
                                         "-c" (cat (lcc-fix) "/cabi_a64_stub.c") "-o" so)))
                (not (lcc-in nil xo))
@@ -373,7 +373,7 @@
   ;; Build the Pure-Alien Win64 leaf runner (host_w64.aln + w64_probe.S) into exe: true on success.
   (def lcc-w64-host (tools dir exe) (!fs-ro !exec)
     (let ((gcc (nth 1 tools)) (alien (nth 8 tools)) (ho (cat dir "/host_w64_alien.o")))
-      (and (lcc-ok-p (lcc-run (list alien "--target" "x86-64-linux" "-O2" "--caps" "io,fs-ro,ffi" "--out-obj" ho "--file" (cat (lcc-fix) "/host_w64.aln"))))
+      (and (lcc-ok-p (lcc-run (list alien "--target" "x86-64-linux" "-O2" "--caps" "io,fs-ro,ffi" "--out-obj" ho "--file" (cat (lcc-fix) "/hosts/host_w64.aln"))))
            (lcc-ok-p (lcc-run (list gcc "-O2" "-no-pie" "-o" exe ho (cat (lcc-fix) "/w64_probe.S") "-lm" "-pthread"))))))
 
   ;; The FDE starting at pc in one section's `readelf --debug-dump=frames-interp` rows: `(cols rows)` with cols the
