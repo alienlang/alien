@@ -14,7 +14,6 @@
 ;;;     up to 134,217,724 lanes (packed 64-bit word MSD fast path for n <= 33,554,304; split-buffer
 ;;;     i32 ping-pong for 33,554,305..134,217,722; two-half arena-safe merge for 134,217,723..724);
 ;;;     fails closed above i32 counter cap 2,147,483,647
-
 (module radix_sort
   (export
     radix-sort-i64
@@ -165,38 +164,41 @@
     (if (fx< i 0) cur
       (let ((c (i32-vec-ref h (fx+ off i))))
         (prefix-256-desc h off (i32-vec-set cur i acc) (fx- i 1) (fx+ acc c)))))
-  ;; Inner signed-order 256-entry exclusive prefix sum over raw top-8-bit h[0..1024); writes max to cur[1024].
-  (def- prefix-m8-signed-lp ((h &u8-vec) (cur !u8-vec) (b i64) (acc i64) (mx i64)) -> !u8-vec
-    (if (fx>= b 256) (u8-vec-set-u32 cur 1024 mx)
-      (let* ((off (fxshl (fxxor b 128) 2)) (c (u8-vec-u32-at h off)))
-        (prefix-m8-signed-lp h (u8-vec-set-u32 cur off acc) (fx+ b 1) (fx+ acc c) (if (fx> c mx) c mx)))))
-  ;; Wrapper proving exact lengths (h=1024, cur=1028) for dom-prop BCE inside prefix-m8-signed-lp.
-  (def- prefix-m8-signed ((h &u8-vec) (cur !u8-vec)) -> !u8-vec
-    (if (and (fx= (u8-vec-len h) 1024) (fx= (u8-vec-len cur) 1028)) (prefix-m8-signed-lp h cur 0 0 0) cur))
-  ;; Convert signed-order i32-vec h0[0..256) into raw top-8-bit !u8-vec[1024] for shared bkt-888.
-  (def- h0-i32-to-m8 ((h0 &i32-vec) (h8 !u8-vec) (b i64)) -> !u8-vec
+  ;; Zero-BCE 256-entry exclusive prefix sum over &u8-vec h[hoff..hoff+1024) into !u8-vec cur[0..1028); writes max at cur[1024].
+  ;; fl packs desc-p (bit 0) | sign-p (bit 1) | scale2 (bit 2) | (hoff << 3).
+  (def- prefix-u8-256 ((h &u8-vec) (cur !u8-vec) (b i64) (acc i64) (mx i64) (fl i64)) -> !u8-vec
+    (cond
+      ((or (fx< (u8-vec-len h) (fx+ (fxshr fl 3) 1024)) (not (fx= (u8-vec-len cur) 1028))) cur)
+      ((fx>= b 256) (u8-vec-set-u32 cur 1024 mx))
+      (t (let* ((bi (if (fx= (fxand fl 1) 0) b (fx- 255 b)))
+                (off (fxshl (if (fx= (fxand fl 2) 0) bi (fxxor bi 128)) 2))
+                (c (u8-vec-u32-at h (fx+ (fxshr fl 3) off))))
+           (prefix-u8-256 h (u8-vec-set-u32 cur off acc) (fx+ b 1)
+                          (fx+ acc (fxshl c (fxand (fxshr fl 2) 1))) (if (fx> c mx) c mx) fl)))))
+  ;; Convert signed-order i32-vec h0[0..256) into raw top-8-bit !u8-vec[1024] (xm=128) or unsigned (xm=0).
+  (def- h0-i32-to-m8 ((h0 &i32-vec) (h8 !u8-vec) (b i64) (xm i64)) -> !u8-vec
     (if (fx>= b 256) h8
-      (h0-i32-to-m8 h0 (u8-vec-set-u32 h8 (fxshl (fxxor b 128) 2) (i32-vec-ref h0 b)) (fx+ b 1))))
-  ;; Convert raw top-8-bit !u8-vec[1024] into signed-order i32-vec[256] for mb > 8064 bkt-i64-2lsd fallback.
-  (def- m8-to-i32 ((h8 &u8-vec) (h0 !i32-vec) (b i64)) -> !i32-vec
+      (h0-i32-to-m8 h0 (u8-vec-set-u32 h8 (fxshl (fxxor b xm) 2) (i32-vec-ref h0 b)) (fx+ b 1) xm)))
+  ;; Convert raw !u8-vec[1024] into i32-vec[256] (xm=128 for signed-order top byte, xm=0 for unsigned).
+  (def- m8-to-i32 ((h8 &u8-vec) (h0 !i32-vec) (b i64) (xm i64)) -> !i32-vec
     (if (fx>= b 256) h0
-      (m8-to-i32 h8 (i32-vec-set h0 b (u8-vec-u32-at h8 (fxshl (fxxor b 128) 2))) (fx+ b 1))))
-  ;; @opt-hot Inner zero-BCE fused ascending exclusive prefix sum + max over u32 h[1024..2048); writes max to cur[1024].
+      (m8-to-i32 h8 (i32-vec-set h0 b (u8-vec-u32-at h8 (fxshl (fxxor b xm) 2))) (fx+ b 1) xm)))
+  ;; @opt-hot Inner zero-BCE fused ascending exclusive prefix sum + branchless OR-max over u32 h[1024..2048); writes OR-max to cur[1024].
   (def- prefix-256-hi-lp ((h &u8-vec) (cur !u8-vec) (i i64) (acc i64) (mx i64)) -> !u8-vec
     (if (fx>= i 1024) (u8-vec-set-u32 cur 1024 mx)
       (let ((c (u8-vec-u32-at h (fx+ 1024 i))))
-        (prefix-256-hi-lp h (u8-vec-set-u32 cur i acc) (fx+ i 4) (fx+ acc c) (if (fx> c mx) c mx)))))
+        (prefix-256-hi-lp h (u8-vec-set-u32 cur i acc) (fx+ i 4) (fx+ acc c) (fxor mx c)))))
   ;; Wrapper proving exact lengths (h=2048, cur=1028) for dom-prop BCE inside prefix-256-hi-lp.
   (def- prefix-256-hi ((h &u8-vec) (cur !u8-vec) (base i64)) -> !u8-vec
     (if (and (fx= (u8-vec-len h) 2048) (fx= (u8-vec-len cur) 1028)) (prefix-256-hi-lp h cur 0 base 0) cur))
   ;; Fresh 256-entry ascending exclusive prefix sum from h[off..off+256) starting at 0.
   (def- prefix-256-0 ((h &i32-vec) (off i64)) -> !i32-vec
     (prefix-256-asc h off (i32-vec-make 256 0) 0 0))
-  ;; @opt-hot Inner zero-BCE 256-entry scaled (<< sh) exclusive prefix sum over h[0..1024) starting at 1024 into tmp[0..1024); writes m1 at tmp[1024].
+  ;; @opt-hot Inner zero-BCE 256-entry scaled (<< sh) exclusive prefix sum over h[0..1024) starting at 1024 into tmp[0..1024); writes OR-max at tmp[1024].
   (def- prefix-256-sh-into-lp ((h &u8-vec) (tmp !u8-vec) (i i64) (acc i64) (mx i64) (sh i64)) -> !u8-vec
     (if (fx>= i 1024) (u8-vec-set-u32 tmp 1024 mx)
       (let ((c (u8-vec-u32-at h i)))
-        (prefix-256-sh-into-lp h (u8-vec-set-u32 tmp i acc) (fx+ i 4) (fx+ acc (fxshl c sh)) (if (fx> c mx) c mx) sh))))
+        (prefix-256-sh-into-lp h (u8-vec-set-u32 tmp i acc) (fx+ i 4) (fx+ acc (fxshl c sh)) (fxor mx c) sh))))
   ;; Fixed 64 KiB wrapper proving exact lengths (h=2048, tmp=65536) for zero-BCE prefix-256-sh-into-lp.
   (def- prefix-256-sh-64k ((h &u8-vec) (tmp !u8-vec) (sh i64)) -> !u8-vec
     (if (and (fx= (u8-vec-len h) 2048) (fx= (u8-vec-len tmp) 65536)) (prefix-256-sh-into-lp h tmp 0 1024 0 sh) tmp))
@@ -254,12 +256,16 @@
   (def- ins-range-u64-dense ((v !i64-vec) (lo i64) (i i64) (hi i64)) -> !i64-vec
     (if (fx>= i hi) v
       (ins-range-u64-dense (ins-back-u64 v lo (fx- i 1)) lo (fx+ i 1) hi)))
-  ;; Tight L1d-hot same-sign insertion sort over v[lo..hi) using lv-bce-fh 4x scanner (97%+ skip after 24-bit MSD+2LSD).
+  ;; Tight L1d-hot same-sign insertion sort over v[lo..hi) using lv-bce-fh 4x scanner (fast adjacent-swap + 97%+ skip).
   (def- ins-range-u64 ((v !i64-vec) (lo i64) (i i64) (hi i64)) -> !i64-vec
     (let* ((lim (fx- hi 1)) (i0 (fx- i 1))
            (k (if (fx< i0 lim) (scan-inv-i64 v i0 lim (i64-vec-ref v i0)) lim)))
       (if (fx>= k lim) v
-        (ins-range-u64 (ins-back-u64 v lo k) lo (fx+ k 2) hi))))
+        (let* ((a (i64-vec-ref v k)) (b (i64-vec-ref v (fx+ k 1)))
+               ((v1 !i64-vec) (i64-vec-set (i64-vec-set v k b) (fx+ k 1) a)))
+          (if (or (fx= k lo) (not (u64< b (i64-vec-ref v1 (fx- k 1)))))
+            (ins-range-u64 v1 lo (fx+ k 2) hi)
+            (ins-range-u64 (ins-back-u64 v1 lo (fx- k 1)) lo (fx+ k 2) hi))))))
   ;; @opt-hot Branchless single-pass prescan returning #(bad mn mx) over unsigned order-preserving keys (ascending).
   (def- prescan-i64-asc ((v &i64-vec) (i i64) (n i64) (prev int) (bad i64) (mn int) (mx int)) -> (tuple i64 int int)
     (if (fx>= i n) (vec bad mn mx)
@@ -305,10 +311,8 @@
   (def- hist-i64-m8-lp ((v &i64-vec) (h !u8-vec) (i i64) (hi i64)) -> !u8-vec
     (cond
       ((fx<= (fx+ i 4) hi)
-       (let* ((b0 (m8-x4 (i64-vec-ref v i)))
-              (b1 (m8-x4 (i64-vec-ref v (fx+ i 1))))
-              (b2 (m8-x4 (i64-vec-ref v (fx+ i 2))))
-              (b3 (m8-x4 (i64-vec-ref v (fx+ i 3))))
+       (let* ((b0 (m8-x4 (i64-vec-ref v i))) (b1 (m8-x4 (i64-vec-ref v (fx+ i 1))))
+              (b2 (m8-x4 (i64-vec-ref v (fx+ i 2)))) (b3 (m8-x4 (i64-vec-ref v (fx+ i 3))))
               ((h1 !u8-vec) (u8-vec-set-u32 h b0 (fx+ (u8-vec-u32-at h b0) 1)))
               ((h2 !u8-vec) (u8-vec-set-u32 h1 b1 (fx+ (u8-vec-u32-at h1 b1) 1)))
               ((h3 !u8-vec) (u8-vec-set-u32 h2 b2 (fx+ (u8-vec-u32-at h2 b2) 1))))
@@ -463,7 +467,7 @@
                   (m2 (u8-vec-u32-at c1 1024))
                   ((t0 !u8-vec) (prefix-256-sh-64k hz tmp 3))
                   (m1 (u8-vec-u32-at t0 1024))
-                  (skew (and (fx> 40 min-sh) (fx> m1 64) (fx> m2 64)))
+                  (skew (and (fx> 40 min-sh) (fx>= m1 64) (fx>= m2 64)))
                   ((o0 !i64-vec) (if skew (lsd-i64-slice out (i64-vec-make cnt 0) pos cnt min-sh 32) out))
                   ((t1 !u8-vec) (scatter-s40-8-64k o0 t0 pos hi))
                   ((o1 !i64-vec) (scatter-s48-8-lp t1 c1 o0 1024 (fx+ 1024 (fxshl cnt 3))))
@@ -497,17 +501,17 @@
              (bkt-i64-2lsd o2 t1 h0 hz (fx+ b 1) hi shlo min-sh)))))))
   ;; Launches 8-bit top MSD (256 L1d-fit buckets, zero XOR) + 8+8-bit L1d LSD (24 bits total) on i64-vec v from prebuilt h0[1024].
   (def- msd-i64-m8-run ((v &i64-vec) (h0 &u8-vec) (n i64) (min-sh i64)) -> !i64-vec
-    (let* (((cur !u8-vec) (prefix-m8-signed h0 (u8-vec-make 1028 0)))
+    (let* (((cur !u8-vec) (prefix-u8-256 h0 (u8-vec-make 1028 0) 0 0 0 2))
            (m (u8-vec-u32-at cur 0)) (mb (u8-vec-u32-at cur 1024))
            ((out !i64-vec) (scatter-i64-m8-lp v cur (i64-vec-make n 0) 0 n)))
       (cond
         ((fx<= mb 32) (ins-range-u64-dense (ins-range-u64-dense out 0 1 m) m (fx+ m 1) n))
-        ((fx> mb 8064) (bkt-i64-2lsd out (i64-vec-make mb 0) (m8-to-i32 h0 (i32-vec-make 256 0) 0) (i32-vec-make 512 0) 0 0 40 min-sh))
+        ((fx> mb 8064) (bkt-i64-2lsd out (i64-vec-make mb 0) (m8-to-i32 h0 (i32-vec-make 256 0) 0 128) (i32-vec-make 512 0) 0 0 40 min-sh))
         (t (bkt-888 out (u8-vec-make 65536 0) h0 (u8-vec-make 2048 0) 0 0 min-sh)))))
   ;; Launches 8-bit top MSD + 2-byte L1d LSD radix sort on i64-vec v from prebuilt 256-entry h0[0..256) at shift sh0.
   (def- msd-i64-run ((v &i64-vec) (h0 &i32-vec) (n i64) (sh0 i64) (min-sh i64)) -> !i64-vec
     (if (fx= sh0 56)
-      (msd-i64-m8-run v (h0-i32-to-m8 h0 (u8-vec-make 1024 0) 0) n min-sh)
+      (msd-i64-m8-run v (h0-i32-to-m8 h0 (u8-vec-make 1024 0) 0 128) n min-sh)
       (let* (((cur !i32-vec) (prefix-256-0 h0 0))
              ((out !i64-vec) (scatter-i64-u8 v cur (i64-vec-make n 0) 0 n sh0)))
         (if (fx<= sh0 min-sh) out
@@ -516,34 +520,28 @@
               ((fx<= mb 32) (ins-range-u64-dense out 0 1 n))
               ((fx>= shlo min-sh) (bkt-i64-2lsd out (i64-vec-make mb 0) h0 (i32-vec-make 512 0) 0 0 shlo min-sh))
               (t (lsd-i64-slice out (i64-vec-make n 0) 0 n min-sh sh0))))))))
-  ;; O(1) strided sample + single-pass top-byte histogram for i64-vec; returns (cons h0 ts) or (cons h0 -1) for exact fallback.
+  ;; O(1) strided sample + single-pass top-byte histogram for i64-vec; reuses 8x zero-BCE hist-i64-m8 when ts == 56.
   (def- i64-top-hist ((v &i64-vec) (n i64)) -> (pair i32-vec i64)
     (let* ((v0 (i64-vec-ref v 0))
-           (ts (top-diff-sh (i64-sample-diff v n v0)))
-           ((h0 !i32-vec) (i32-vec-make 257 0)))
+           (ts (top-diff-sh (i64-sample-diff v n v0))))
       (cond
         ((fx= ts 56)
-         (let ((hb (hist-i64-u8 v h0 0 n 56)))
-           (cons hb (if (fx< (i32-vec-ref hb (u8-b7 v0)) n) 56 -1))))
-        ((fx>= ts 16)
-         (let* ((top0 (u-fx (u64-shr v0 (fx+ ts 8))))
-                (hb (hist-i64-u8-chk v h0 0 n ts top0)))
-           (cons hb (if (and (fx= (i32-vec-ref hb 256) 0) (fx< (i32-vec-ref hb (u8-at v0 ts)) n)) ts -1))))
-        (t (cons h0 -1)))))
-  ;; Direct 8+8+8 MSD+2LSD / 8-bit MSD + 2-byte L1d LSD / adaptive counting sort body over unsorted i64-vec v (n > 32).
-  (def- radix-i64-body ((v &i64-vec) (n i64)) -> !i64-vec
-    (let* ((v0 (i64-vec-ref v 0))
-           (diff (i64-sample-diff v n v0))
-           (ts (top-diff-sh diff)))
-      (cond
-        ((fx= ts 56)
-         (msd-i64-m8-run v (hist-i64-m8 v (u8-vec-make 1024 0) 0 n) n 0))
+         (let ((h8 (hist-i64-m8 v (u8-vec-make 1024 0) 0 n)))
+           (cons (m8-to-i32 h8 (i32-vec-make 256 0) 0 128) (if (fx< (u8-vec-u32-at h8 (m8-x4 v0)) n) 56 -1))))
         ((fx>= ts 16)
          (let* ((top0 (u-fx (u64-shr v0 (fx+ ts 8))))
                 (hb (hist-i64-u8-chk v (i32-vec-make 257 0) 0 n ts top0)))
+           (cons hb (if (and (fx= (i32-vec-ref hb 256) 0) (fx< (i32-vec-ref hb (u8-at v0 ts)) n)) ts -1))))
+        (t (cons (i32-vec-make 1 0) -1)))))
+  ;; Direct 8+8+8 MSD+2LSD / 8-bit MSD + 2-byte L1d LSD / adaptive counting sort body over unsorted i64-vec v (n > 32).
+  (def- radix-i64-body ((v &i64-vec) (n i64)) -> !i64-vec
+    (let* ((v0 (i64-vec-ref v 0)) (ts (top-diff-sh (i64-sample-diff v n v0))))
+      (cond
+        ((fx= ts 56) (msd-i64-m8-run v (hist-i64-m8 v (u8-vec-make 1024 0) 0 n) n 0))
+        ((fx>= ts 16)
+         (let ((hb (hist-i64-u8-chk v (i32-vec-make 257 0) 0 n ts (u-fx (u64-shr v0 (fx+ ts 8))))))
            (if (and (fx= (i32-vec-ref hb 256) 0) (fx< (i32-vec-ref hb (u8-at v0 ts)) n))
-             (msd-i64-run v hb n ts 0)
-             (radix-i64-exact v n v0))))
+             (msd-i64-run v hb n ts 0) (radix-i64-exact v n v0))))
         (t (radix-i64-exact v n v0)))))
   ;; True when order-preserving unsigned range [mn, mx] fits fixnum endpoints with span <= lim.
   (def- fixnum-span-le-p ((mn int) (mx int) (lim i64)) -> bool
@@ -625,13 +623,15 @@
                           (t (scan-inv-i32 v (fx+ i 8) lim x8))))))))
       ((fx< i lim) (let ((x1 (i32-vec-ref v (fx+ i 1)))) (if (fx< x1 prev) i (scan-inv-i32 v (fx+ i 1) lim x1))))
       (t lim)))
-  ;; Tight L1d-hot ascending hole-shift insertion sort on i32-vec slice v[lo..hi) using lv-bce-fh 8x scanner.
+  ;; Tight L1d-hot ascending hole-shift insertion sort on i32-vec slice v[lo..hi) using lv-bce-fh 8x scanner + fast adjacent swap.
   (def- ins-range-i32 ((v !i32-vec) (lo i64) (i i64) (hi i64)) -> !i32-vec
     (let* ((lim (fx- hi 1)) (i0 (fx- i 1))
            (k (if (fx< i0 lim) (scan-inv-i32 v i0 lim (i32-vec-ref v i0)) lim)))
       (if (fx>= k lim) v
         (let ((prev (i32-vec-ref v k)) (x (i32-vec-ref v (fx+ k 1))))
-          (ins-range-i32 (ins-shift-i32 (i32-vec-set v (fx+ k 1) prev) lo (fx- k 1) x) lo (fx+ k 2) hi)))))
+          (if (or (fx= k lo) (fx>= x (i32-vec-ref v (fx- k 1))))
+            (ins-range-i32 (i32-vec-set (i32-vec-set v (fx+ k 1) prev) k x) lo (fx+ k 2) hi)
+            (ins-range-i32 (ins-shift-i32 (i32-vec-set v (fx+ k 1) prev) lo (fx- k 1) x) lo (fx+ k 2) hi))))))
   ;; In-place ascending insertion sort for small i32-vec inputs (n <= 32).
   (def- ins-sort-i32 ((v !i32-vec) (i i64) (n i64)) -> !i32-vec
     (ins-range-i32 v 0 i n))
@@ -677,16 +677,22 @@
           (i32-vec-set h 256 1)
           (let ((b (fxand (fxshr x sh) 255)))
             (hist-i32-u8-chk v (i32-vec-set h b (fx+ (i32-vec-ref h b) 1)) (fx+ i 1) hi sh top0))))))
-  ;; 4-arg 4x-unrolled zero-BCE raw top-byte (bits 31..24) histogram of i32-vec v[i..hi) into !u8-vec h[0..1024) (__pwf).
+  ;; 4-arg 8x-unrolled zero-BCE raw top-byte (bits 31..24) histogram of i32-vec v[i..hi) into !u8-vec h[0..1024) (__pwf).
   (def- hist-i32-b3-lp ((v &i32-vec) (h !u8-vec) (i i64) (hi i64)) -> !u8-vec
     (cond
-      ((fx<= (fx+ i 4) hi)
+      ((fx<= (fx+ i 8) hi)
        (let* ((b0 (fxand (fxshr (i32-vec-ref v i) 22) 1020)) (b1 (fxand (fxshr (i32-vec-ref v (fx+ i 1)) 22) 1020))
               (b2 (fxand (fxshr (i32-vec-ref v (fx+ i 2)) 22) 1020)) (b3 (fxand (fxshr (i32-vec-ref v (fx+ i 3)) 22) 1020))
               ((h1 !u8-vec) (u8-vec-set-u32 h b0 (fx+ (u8-vec-u32-at h b0) 1)))
               ((h2 !u8-vec) (u8-vec-set-u32 h1 b1 (fx+ (u8-vec-u32-at h1 b1) 1)))
-              ((h3 !u8-vec) (u8-vec-set-u32 h2 b2 (fx+ (u8-vec-u32-at h2 b2) 1))))
-         (hist-i32-b3-lp v (u8-vec-set-u32 h3 b3 (fx+ (u8-vec-u32-at h3 b3) 1)) (fx+ i 4) hi)))
+              ((h3 !u8-vec) (u8-vec-set-u32 h2 b2 (fx+ (u8-vec-u32-at h2 b2) 1)))
+              ((h4 !u8-vec) (u8-vec-set-u32 h3 b3 (fx+ (u8-vec-u32-at h3 b3) 1)))
+              (b4 (fxand (fxshr (i32-vec-ref v (fx+ i 4)) 22) 1020)) (b5 (fxand (fxshr (i32-vec-ref v (fx+ i 5)) 22) 1020))
+              (b6 (fxand (fxshr (i32-vec-ref v (fx+ i 6)) 22) 1020)) (b7 (fxand (fxshr (i32-vec-ref v (fx+ i 7)) 22) 1020))
+              ((h5 !u8-vec) (u8-vec-set-u32 h4 b4 (fx+ (u8-vec-u32-at h4 b4) 1)))
+              ((h6 !u8-vec) (u8-vec-set-u32 h5 b5 (fx+ (u8-vec-u32-at h5 b5) 1)))
+              ((h7 !u8-vec) (u8-vec-set-u32 h6 b6 (fx+ (u8-vec-u32-at h6 b6) 1))))
+         (hist-i32-b3-lp v (u8-vec-set-u32 h7 b7 (fx+ (u8-vec-u32-at h7 b7) 1)) (fx+ i 8) hi)))
       ((fx< i hi) (let ((b (fxand (fxshr (i32-vec-ref v i) 22) 1020))) (hist-i32-b3-lp v (u8-vec-set-u32 h b (fx+ (u8-vec-u32-at h b) 1)) (fx+ i 1) hi)))
       (t h)))
   ;; Top-byte i32 histogram wrapper proving exact (u8-vec-len h) == 1024 for zero-BCE __pwf.
@@ -801,11 +807,11 @@
       (t (let* ((x (i32-vec-ref src i)) (b (fxshl (fxand (fxshr x sh) 255) 2)) (p (u8-vec-u32-at cnt b))
                 ((c1 !u8-vec) (u8-vec-set-u32 cnt b (fx+ p 1))))
            (if (fx< p (i32-vec-len dst)) (scatter-i32-u8 src c1 (i32-vec-set dst p x) (fx+ i 1) hi sh) dst)))))
-  ;; Zero-BCE exclusive prefix sum over low 256 u32 counts in &u8-vec h[0..1024) into !u8-vec c[0..1024) from 0; stores max at c[1024].
+  ;; Zero-BCE exclusive prefix sum + branchless OR-max over low 256 u32 counts in &u8-vec h[0..1024) into !u8-vec c[0..1024) from 0; stores OR-max at c[1024].
   (def- prefix-u8-lo-lp ((h &u8-vec) (c !u8-vec) (i i64) (acc i64) (mx i64)) -> !u8-vec
     (if (fx>= i 1024) (u8-vec-set-u32 c 1024 mx)
       (let ((cnt (u8-vec-u32-at h i)))
-        (prefix-u8-lo-lp h (u8-vec-set-u32 c i acc) (fx+ i 4) (fx+ acc cnt) (if (fx> cnt mx) cnt mx)))))
+        (prefix-u8-lo-lp h (u8-vec-set-u32 c i acc) (fx+ i 4) (fx+ acc cnt) (fxor mx cnt)))))
   ;; Wrapper proving exact lengths (h=2048, c=1028) for zero-BCE __pwf inside prefix-u8-lo-lp.
   (def- prefix-u8-lo ((h &u8-vec) (c !u8-vec)) -> !u8-vec
     (if (and (fx= (u8-vec-len h) 2048) (fx= (u8-vec-len c) 1028)) (prefix-u8-lo-lp h c 0 0 0) c))
@@ -814,7 +820,6 @@
     (if (fx>= i 256) (u8-vec-set-u32 c 1024 mx)
       (let ((cnt (i32-vec-ref h i)))
         (prefix-i32-u8 h (u8-vec-set-u32 c (fxshl i 2) acc) (fx+ i 1) (fx+ acc cnt) (if (fx> cnt mx) cnt mx)))))
-
   ;; Strict O(N) single-byte LSD pass on i32-vec slice out[pos..pos+cnt) at shift sh (handles skewed byte-0 bucket >64).
   (def- lsd-i32-byte ((out !i32-vec) (tmp !i32-vec) (pos i64) (cnt i64) (sh i64)) -> !i32-vec
     (let* ((hi (fx+ pos cnt))
@@ -824,7 +829,6 @@
         (let* (((cur !u8-vec) (prefix-i32-u8 hb (u8-vec-make 1028 0) 0 0 0))
                ((t1 !i32-vec) (scatter-i32-u8 out cur tmp pos hi sh)))
           (copy-i32-range t1 0 out pos cnt)))))
-
   ;; Fast L1d-cached 8+8-bit i32 LSD (fixed 16384-elem zero-BCE 4x !i32-vec tmp, zero bias) + 8x scan ins-sort.
   (def- bkt-i32-888 ((out !i32-vec) (tmp !i32-vec) (h0 &u8-vec) (h2 !u8-vec) (b i64) (pos i64)) -> !i32-vec
     (if (fx>= b 256) out
@@ -840,13 +844,12 @@
                   (m1 (u8-vec-u32-at c0 1024))
                   ((c1 !u8-vec) (prefix-256-hi hz (u8-vec-make 1028 0) pos))
                   (m2 (u8-vec-u32-at c1 1024))
-                  (skew (and (fx> m1 64) (fx> m2 64)))
+                  (skew (and (fx>= m1 64) (fx>= m2 64)))
                   ((o0 !i32-vec) (if skew (lsd-i32-byte out (i32-vec-make cnt 0) pos cnt 0) out))
                   ((t1 !i32-vec) (scatter-i32-s8-16k o0 c0 tmp pos hi))
                   ((o1 !i32-vec) (scatter-i32-s16-lp t1 c1 o0 0 cnt))
                   ((o2 !i32-vec) (if (not skew) (ins-range-i32 o1 pos (fx+ pos 1) hi) o1)))
              (bkt-i32-888 o2 t1 h0 hz (fx+ b 1) hi)))))))
-
   ;; L1d-cached fused 2-byte LSD (zero-BCE !u8-vec[1028] cursors, shared tmp + h2) for sh0=16 (24-bit) and mb > 16384 (n >= 4.2M).
   (def- bkt-i32-2lsd ((out !i32-vec) (tmp !i32-vec) (h0 &i32-vec) (h2 !u8-vec) (b i64) (pos i64) (shlo i64)) -> !i32-vec
     (if (fx>= b 256) out
@@ -862,27 +865,25 @@
                   (m1 (u8-vec-u32-at c0 1024))
                   ((c1 !u8-vec) (prefix-256-hi hz (u8-vec-make 1028 0) pos))
                   (m2 (u8-vec-u32-at c1 1024))
-                  (skew (and (fx> shlo 0) (fx> m1 64) (fx> m2 64)))
+                  (skew (and (fx> shlo 0) (fx>= m1 64) (fx>= m2 64)))
                   ((o0 !i32-vec) (if skew (lsd-i32-byte out (i32-vec-make cnt 0) pos cnt 0) out))
                   ((t1 !i32-vec) (scatter-i32-u8 o0 c0 tmp pos hi shlo))
                   ((o1 !i32-vec) (scatter-i32-u8 t1 c1 o0 0 cnt (fx+ shlo 8)))
                   ((o2 !i32-vec) (if (and (fx> shlo 0) (not skew)) (ins-range-i32 o1 pos (fx+ pos 1) hi) o1)))
              (bkt-i32-2lsd o2 t1 h0 hz (fx+ b 1) hi shlo)))))))
-
   ;; Launches 8-bit top MSD (256 L1d-fit buckets, zero XOR) + 8+8-bit L1d LSD on i32-vec v from prebuilt h0[1024].
   (def- msd-i32-m8-run ((v &i32-vec) (h0 &u8-vec) (n i64)) -> !i32-vec
-    (let* (((cur !u8-vec) (prefix-m8-signed h0 (u8-vec-make 1028 0)))
+    (let* (((cur !u8-vec) (prefix-u8-256 h0 (u8-vec-make 1028 0) 0 0 0 2))
            (mb (u8-vec-u32-at cur 1024))
            ((out !i32-vec) (scatter-i32-m8-lp v cur (i32-vec-make n 0) 0 n)))
       (cond
         ((fx<= mb 32) (ins-range-i32 out 0 1 n))
-        ((fx> mb 16384) (bkt-i32-2lsd out (i32-vec-make mb 0) (m8-to-i32 h0 (i32-vec-make 256 0) 0) (u8-vec-make 2048 0) 0 0 8))
+        ((fx> mb 16384) (bkt-i32-2lsd out (i32-vec-make mb 0) (m8-to-i32 h0 (i32-vec-make 256 0) 0 128) (u8-vec-make 2048 0) 0 0 8))
         (t (bkt-i32-888 out (i32-vec-make 16384 0) h0 (u8-vec-make 2048 0) 0 0)))))
-
   ;; Launches 8-bit MSD + 2-byte L1d LSD sort on i32-vec v from prebuilt 256-entry h0[0..256) at shift sh0.
   (def- msd-i32-run ((v &i32-vec) (h0 &i32-vec) (n i64) (sh0 i64)) -> !i32-vec
     (if (fx= sh0 24)
-      (msd-i32-m8-run v (h0-i32-to-m8 h0 (u8-vec-make 1024 0) 0) n)
+      (msd-i32-m8-run v (h0-i32-to-m8 h0 (u8-vec-make 1024 0) 0 128) n)
       (let* (((cur !u8-vec) (prefix-i32-u8 h0 (u8-vec-make 1028 0) 0 0 0))
              (mb (u8-vec-u32-at cur 1024))
              ((out !i32-vec) (scatter-i32-u8 v cur (i32-vec-make n 0) 0 n sh0)))
@@ -894,24 +895,20 @@
            (let* (((o0 !i32-vec) (lsd-i32-byte out (i32-vec-make n 0) 0 n 0))
                   ((c1 !u8-vec) (prefix-i32-u8 h0 (u8-vec-make 1028 0) 0 0 0)))
              (scatter-i32-u8 o0 c1 (i32-vec-make n 0) 0 n 8)))))))
-
   ;; O(1) strided 32-point XOR sample over i32-vec v[0..n) returning highest differing byte shift (24, 16, 8, 0, or -1).
   (def- i32-sample-ts ((v &i32-vec) (n i64) (v0 i64)) -> i64
     (let ((step (let ((s (fxshr n 5))) (if (fx< s 1) 1 s))))
       (top-diff-i32 (sample-xor-i32 v step n step v0 0))))
-
   ;; Single-pass sh=16 checked histogram for i32-vec when sample ts == 16; returns len=257 with hb[256]=0 on valid split, else len=0.
   (def- i32-top-hist16 ((v &i32-vec) (n i64) (v0 i64)) -> i32-vec
     (let ((hb (hist-i32-u8-chk v (i32-vec-make 257 0) 0 n 16 (fxshr v0 24))))
       (if (and (fx= (i32-vec-ref hb 256) 0) (fx< (i32-vec-ref hb (fxand (fxshr v0 16) 255)) n)) hb (i32-vec-make 0 0))))
-
   ;; True when any byte pass in [b..nb) is non-constant for biased fixnum keys.
   (def- has-active-fx-p ((h &i32-vec) (d0 i64) (b i64) (nb i64) (n i64)) -> bool
     (cond
       ((fx>= b nb) nil)
       ((not (fx= (i32-vec-ref h (fx+ (fxshl b 8) (fxand (fxshr d0 (fxshl b 3)) 255))) n)) t)
       (t (has-active-fx-p h d0 (fx+ b 1) nb n))))
-
   ;; Merge first lim elements of sorted i32-vecs sa and sb into arena-writable half buffer dst.
   (def- merge-i32-lo ((sa &i32-vec) (sb &i32-vec) (na i64) (nb i64) (ia i64) (ib i64)
                       (dst !i32-vec) (k i64) (lim i64)) -> (tuple i32-vec i64 i64)
@@ -924,7 +921,6 @@
          (if (fx<= xa xb)
            (merge-i32-lo sa sb na nb (fx+ ia 1) ib (i32-vec-set dst k xa) (fx+ k 1) lim)
            (merge-i32-lo sa sb na nb ia (fx+ ib 1) (i32-vec-set dst k xb) (fx+ k 1) lim))))))
-
   ;; Adaptive zero-prescan 8-bit MSD + 2-byte L1d LSD + dense counting sort body for unsorted i32-vec v.
   (def- radix-i32-body ((v &i32-vec) (n i64)) -> !i32-vec
     (let* ((v0 (i32-vec-ref v 0))
@@ -941,7 +937,6 @@
                  (let* ((sp1 (fx+ span 1)) (cnt (count-hist-i32 v (i32-vec-make sp1 0) 0 n mn))) (count-emit-i32 cnt (i32-vec-make n 0) -1 sp1 0 0 mn)))
                 (t (let* ((ts2 (top-diff-i32 (fxxor (fx+ mn 2147483648) (fx+ mx 2147483648)))) (hb (hist-i32-u8 v (i32-vec-make 256 0) 0 n ts2)))
                      (msd-i32-run v hb n ts2))))))))))
-
   ;; Arena-scoped i32 sort core (uses two-half merge + vec-append at 134,217,723..724 so caller with-arena stays O(N)).
   (def- radix-i32-core ((v &i32-vec) (n i64)) -> !i32-vec
     (if (fx> n (I32-ARENA-MAX))
@@ -949,7 +944,6 @@
           (let* ((mid (fxshr n 1)) (n2 (fx- n mid))
                  (sa (radix-sort-i32 (vec-sub v 0 mid))) (sb (radix-sort-i32 (vec-sub v mid n))) (m1 (merge-i32-lo sa sb mid n2 0 0 (i32-vec-make mid 0) 0 mid)) (m2 (merge-i32-lo sa sb mid n2 (vec-ref m1 1) (vec-ref m1 2) (i32-vec-make n2 0) 0 n2))) (vec-append (vec-ref m1 0) (vec-ref m2 0))))
       (with-arena (radix-i32-body v n))))
-
   ;; Dispatch unsorted i32-vec (n > 32) to arena path (n <= 8192 or huge two-half merge) or direct path.
   (def- radix-i32-run ((v &i32-vec) (n i64)) -> !i32-vec
     (if (or (fx<= n 8192) (fx> n (I32-ARENA-MAX))) (radix-i32-core v n) (radix-i32-body v n)))
@@ -977,7 +971,6 @@
   ;; ---------------------------------------------------------------------------
   ;; 4. Stable Interleaved (Key, Val) Core & i64 Argsort / Slice / Two-Key Sort
   ;; ---------------------------------------------------------------------------
-
   ;; Stable insertion-sort inner shift on perm[lo..hi) ordered by keys[perm[k]] (preserves prior order on ties).
   (def- ins-shift-perm64 ((perm !i64-vec) (keys &i64-vec) (lo i64) (j i64) (pidx i64) (pk int) (desc-p bool)) -> !i64-vec
     (if (fx< j lo) (i64-vec-set perm lo pidx)
@@ -985,57 +978,68 @@
         (if (i64-lt-dir pk ck desc-p)
           (ins-shift-perm64 (i64-vec-set perm (fx+ j 1) cur) keys lo (fx- j 1) pidx pk desc-p)
           (i64-vec-set perm (fx+ j 1) pidx)))))
-
   ;; Stable in-place insertion sort on perm[lo..hi) by keys[perm[k]] (optimal for cnt <= 32).
   (def- ins-sort-perm64 ((perm !i64-vec) (keys &i64-vec) (lo i64) (i i64) (hi i64) (desc-p bool)) -> !i64-vec
     (if (fx>= i hi) perm
       (let ((pidx (i64-vec-ref perm i)))
         (ins-sort-perm64 (ins-shift-perm64 perm keys lo (fx- i 1) pidx (i64-vec-ref keys pidx) desc-p)
                          keys lo (fx+ i 1) hi desc-p))))
-
   ;; Small-array (n <= 32) stable insertion-sort permutation over keys[0..n).
   (def- perm-ins-small ((keys &i64-vec) (n i64) (desc-p bool)) -> !i64-vec
     (ins-sort-perm64 (iota-i64 (i64-vec-make n 0) 0 n) keys 0 1 n desc-p))
-
   ;; Single-pass dense counting argsort scatter writing perm[p] = i for biased fixnum keys.
   (def- scatter-dense-iota ((keys &i64-vec) (cnt !i32-vec) (dst !i64-vec) (i i64) (n i64) (base i64)) -> !i64-vec
     (if (fx>= i n) dst
       (let* ((b (fxand (u-fx (u64-and (u64- (i64-vec-ref keys i) base) 65535)) 65535))
              (p (i32-vec-ref cnt b)))
         (scatter-dense-iota keys (i32-vec-set cnt b (fx+ p 1)) (i64-vec-set dst p i) (fx+ i 1) n base))))
-
   ;; Single-pass full-64-bit byte argsort scatter writing perm[p] = i directly (when only 1 byte is active).
   (def- scatter-iota-only-raw ((keys &i64-vec) (cnt !i32-vec) (dst !i64-vec) (i i64) (n i64) (sh i64)) -> !i64-vec
     (if (fx>= i n) dst
       (let* ((b (u8-key64 (i64-vec-ref keys i) sh)) (p (i32-vec-ref cnt b)))
         (scatter-iota-only-raw keys (i32-vec-set cnt b (fx+ p 1)) (i64-vec-set dst p i) (fx+ i 1) n sh))))
-
-  ;; @opt-hot 6-arg Pass 0 MSD argsort scatter: updates cnt first then writes adjacent dst[q], dst[q+1] (coalesced PWF/BW).
-  (def- scatter-iota-kv-u8 ((keys &i64-vec) (cnt !i32-vec) (dst !i64-vec) (i i64) (n i64) (sh i64)) -> !i64-vec
-    (if (fx>= i n) dst
-      (let* ((x (i64-vec-ref keys i)) (b (u8-key64 x sh)) (p (i32-vec-ref cnt b)) (q (fxshl p 1))
-             ((c1 !i32-vec) (i32-vec-set cnt b (fx+ p 1)))
-             ((d1 !i64-vec) (i64-vec-set dst q x)))
-        (scatter-iota-kv-u8 keys c1 (i64-vec-set d1 (fx+ q 1) i) (fx+ i 1) n sh))))
-  ;; @opt-hot 5-arg 8-bit histogram over interleaved kv[i..hi) keys (step 2) into h[0..256) at shift sh.
-  (def- hist-kv-u8 ((kv &i64-vec) (h !i32-vec) (i i64) (hi i64) (sh i64)) -> !i32-vec
-    (if (fx>= i hi) h
-      (let ((b (u8-key64 (i64-vec-ref kv i) sh)))
-        (hist-kv-u8 kv (i32-vec-set h b (fx+ (i32-vec-ref h b) 1)) (fx+ i 2) hi sh))))
-  ;; @opt-hot 5-arg single-shift 2-byte L1d histogram (sh and sh+8) over interleaved kv[i..hi) keys (zero sh+8 spill).
-  (def- hist2-kv ((kv &i64-vec) (h !i32-vec) (i i64) (hi i64) (sh i64)) -> !i32-vec
-    (if (fx>= i hi) h
-      (let* ((w (fxand (u-fx (u64->i64 (u64-and (u64-shr (i64-vec-ref kv i) sh) 65535))) 65535))
-             (b0 (fxand w 255)) (b1 (fx+ 256 (fxshr w 8)))
-             ((h1 !i32-vec) (i32-vec-set h b0 (fx+ (i32-vec-ref h b0) 1))))
-        (hist2-kv kv (i32-vec-set h1 b1 (fx+ (i32-vec-ref h1 b1) 1)) (fx+ i 2) hi sh))))
-  ;; @opt-hot 6-arg 8-bit scatter of interleaved kv[i..hi) at shift sh (flips sign bit at sh=56; zero v spill, coalesced dst PWF).
-  (def- scatter-kv-u8 ((src &i64-vec) (cnt !i32-vec) (dst !i64-vec) (i i64) (hi i64) (sh i64)) -> !i64-vec
-    (if (fx>= i hi) dst
-      (let* ((x (i64-vec-ref src i)) (b (u8-key64 x sh)) (p (i32-vec-ref cnt b)) (q (fxshl p 1))
-             ((c1 !i32-vec) (i32-vec-set cnt b (fx+ p 1)))
-             ((d1 !i64-vec) (i64-vec-set dst q x)))
-        (scatter-kv-u8 src c1 (i64-vec-set d1 (fx+ q 1) (i64-vec-ref src (fx+ i 1))) (fx+ i 2) hi sh))))
+  ;; @opt-hot 6-arg zero-BCE Pass 0 MSD argsort scatter: updates x2-scaled !u8-vec cnt[1028] then writes dst[q], dst[q+1] (lv-wfh).
+  (def- scatter-iota-kv-u8 ((keys &i64-vec) (cnt !u8-vec) (dst !i64-vec) (i i64) (n i64) (sh i64)) -> !i64-vec
+    (cond
+      ((not (fx= (u8-vec-len cnt) 1028)) dst)
+      ((fx< i n)
+       (let* ((x (i64-vec-ref keys i)) (b (fxshl (u8-at x sh) 2)) (q (u8-vec-u32-at cnt b))
+              ((c1 !u8-vec) (u8-vec-set-u32 cnt b (fx+ q 2)))
+              (q1 (fx+ q 1)) (dl (i64-vec-len dst)))
+         (if (and (fx< q dl) (fx< q1 dl))
+           (scatter-iota-kv-u8 keys c1 (i64-vec-set (i64-vec-set dst q x) q1 i) (fx+ i 1) n sh)
+           dst)))
+      (t dst)))
+  ;; @opt-hot 5-arg zero-BCE raw 8-bit histogram over interleaved kv[i..hi) keys (step 2) into !u8-vec h[0..1024) at shift sh.
+  (def- hist-kv-u8 ((kv &i64-vec) (h !u8-vec) (i i64) (hi i64) (sh i64)) -> !u8-vec
+    (cond
+      ((not (fx= (u8-vec-len h) 1024)) h)
+      ((fx< i hi)
+       (let ((b (fxshl (u8-at (i64-vec-ref kv i) sh) 2)))
+         (hist-kv-u8 kv (u8-vec-set-u32 h b (fx+ (u8-vec-u32-at h b) 1)) (fx+ i 2) hi sh)))
+      (t h)))
+  ;; @opt-hot 5-arg zero-BCE 2-byte L1d !u8-vec[2048] histogram (sh, sh+8) over interleaved kv[i..hi).
+  (def- hist2-kv ((kv &i64-vec) (h !u8-vec) (i i64) (hi i64) (sh i64)) -> !u8-vec
+    (cond
+      ((not (fx= (u8-vec-len h) 2048)) h)
+      ((fx< i hi)
+       (let* ((w (fxand (u-fx (u64->i64 (u64-and (u64-shr (i64-vec-ref kv i) sh) 65535))) 65535))
+              (a0 (fxshl (fxand w 255) 2)) (b0 (fx+ 1024 (fxand (fxshr w 6) 1020)))
+              ((h1 !u8-vec) (u8-vec-set-u32 h a0 (fx+ (u8-vec-u32-at h a0) 1))))
+         (hist2-kv kv (u8-vec-set-u32 h1 b0 (fx+ (u8-vec-u32-at h1 b0) 1)) (fx+ i 2) hi sh)))
+      (t h)))
+  ;; @opt-hot 6-arg zero-BCE 8-bit scatter of interleaved kv[i..hi) via x2-scaled !u8-vec cnt[1028] (lv-wfh).
+  (def- scatter-kv-u8 ((src &i64-vec) (cnt !u8-vec) (dst !i64-vec) (i i64) (hi i64) (sh i64)) -> !i64-vec
+    (cond
+      ((not (fx= (u8-vec-len cnt) 1028)) dst)
+      ((fx< i hi)
+       (let* ((x (i64-vec-ref src i)) (b (fxshl (u8-at x sh) 2)) (q (u8-vec-u32-at cnt b))
+              ((c1 !u8-vec) (u8-vec-set-u32 cnt b (fx+ q 2)))
+              (q1 (fx+ q 1)) (dl (i64-vec-len dst)))
+         (if (and (fx< q dl) (fx< q1 dl))
+           (scatter-kv-u8 src c1 (i64-vec-set (i64-vec-set dst q x) q1 (i64-vec-ref src (fx+ i 1))) (fx+ i 2) hi sh)
+           dst)))
+      (t dst)))
   ;; Unboxed stable same-sign backward bubble-insert on L1d-hot kv[lo2..hi2) (strict < / > preserves stability, zero sign-XOR).
   (def- ins-kv-back-u64 ((kv !i64-vec) (lo2 i64) (j i64) (desc-p bool)) -> !i64-vec
     (if (fx< j lo2) kv
@@ -1046,38 +1050,42 @@
                  ((k2 !i64-vec) (i64-vec-set (i64-vec-set k1 j2 ka) (fx+ j 3) va)))
             (ins-kv-back-u64 k2 lo2 (fx- j 2) desc-p))
           kv))))
-  ;; @opt-hot Read-only same-sign ascending inversion scanner over kv[i..lim) keys (lv-bce-fh, zero bounds checks).
-  (def- scan-inv-kv-asc ((kv &i64-vec) (i i64) (lim i64)) -> i64
+  ;; @opt-hot 2x-unrolled carry-prev read-only same-sign ascending inversion scanner over kv[i..lim) keys (lv-bce-fh, zero BCE).
+  (def- scan-inv-kv-asc ((kv &i64-vec) (i i64) (lim i64) (prev int)) -> i64
     (cond
-      ((fx>= i lim) lim)
-      ((u64< (i64-vec-ref kv (fx+ i 2)) (i64-vec-ref kv i)) i)
-      (t (scan-inv-kv-asc kv (fx+ i 2) lim))))
-  ;; Tight stable L1d-hot same-sign insertion sort over interleaved kv[lo2..hi2) (lv-bce-fh scanner on ascending).
+      ((fx<= (fx+ i 4) lim)
+       (let* ((x1 (i64-vec-ref kv (fx+ i 2))) (x2 (i64-vec-ref kv (fx+ i 4))))
+         (cond ((u64< x1 prev) i) ((u64< x2 x1) (fx+ i 2)) (t (scan-inv-kv-asc kv (fx+ i 4) lim x2)))))
+      ((fx< i lim) (let ((x1 (i64-vec-ref kv (fx+ i 2)))) (if (u64< x1 prev) i (scan-inv-kv-asc kv (fx+ i 2) lim x1))))
+      (t lim)))
+  ;; Tight stable L1d-hot same-sign insertion sort over interleaved kv[lo2..hi2) (lv-bce-fh 2x scanner on ascending).
   (def- ins-kv-range-u64 ((kv !i64-vec) (lo2 i64) (i i64) (hi2 i64) (desc-p bool)) -> !i64-vec
-    (let* ((lim (fx- hi2 2))
-           (k (if desc-p (fx- i 2) (scan-inv-kv-asc kv (fx- i 2) lim))))
+    (let* ((lim (fx- hi2 2)) (i0 (fx- i 2))
+           (k (cond (desc-p i0) ((fx< i0 lim) (scan-inv-kv-asc kv i0 lim (i64-vec-ref kv i0))) (t lim))))
       (if (fx>= k lim) kv
         (ins-kv-range-u64 (ins-kv-back-u64 kv lo2 k desc-p) lo2 (fx+ k 4) hi2 desc-p))))
-  ;; Unpacks sorted interleaved kv[0..2*n) indices into perm[0..n) in one sequential pass.
+  ;; 2x-unrolled sequential unpack of sorted interleaved kv[0..2*n) indices into perm[0..n).
   (def- unpack-kv-vals ((kv &i64-vec) (out !i64-vec) (i i64) (n i64)) -> !i64-vec
-    (if (fx>= i n) out
-      (unpack-kv-vals kv (i64-vec-set out i (i64-vec-ref kv (fx+ (fxshl i 1) 1))) (fx+ i 1) n)))
-
+    (cond
+      ((fx<= (fx+ i 2) n)
+       (let* ((q (fxshl i 1)) ((o1 !i64-vec) (i64-vec-set out i (i64-vec-ref kv (fx+ q 1)))))
+         (unpack-kv-vals kv (i64-vec-set o1 (fx+ i 1) (i64-vec-ref kv (fx+ q 3))) (fx+ i 2) n)))
+      ((fx< i n) (unpack-kv-vals kv (i64-vec-set out i (i64-vec-ref kv (fx+ (fxshl i 1) 1))) (fx+ i 1) n))
+      (t out)))
   ;; Strict O(N) stable remaining-byte LSD over interleaved kv[lo2..lo2+2*cnt) for bytes sh..end-sh (handles skewed buckets >64).
   (def- lsd-kv-slice ((kv !i64-vec) (tmp !i64-vec) (lo2 i64) (cnt i64) (sh i64) (end-sh i64) (desc-p bool)) -> !i64-vec
     (if (fx> sh end-sh) kv
       (let* ((cnt2 (fxshl cnt 1)) (hi2 (fx+ lo2 cnt2))
-             (hb (hist-kv-u8 kv (i32-vec-make 256 0) lo2 hi2 sh))
-             (b0 (u8-key64 (i64-vec-ref kv lo2) sh)))
-        (if (fx= (i32-vec-ref hb b0) cnt)
+             (hb (hist-kv-u8 kv (u8-vec-make 1024 0) lo2 hi2 sh))
+             (b0 (fxshl (u8-at (i64-vec-ref kv lo2) sh) 2)))
+        (if (fx= (u8-vec-u32-at hb b0) cnt)
           (lsd-kv-slice kv tmp lo2 cnt (fx+ sh 8) end-sh desc-p)
-          (let* (((cur !i32-vec) (prefix-256-base hb 0 desc-p 0))
+          (let* (((cur !u8-vec) (prefix-u8-256 hb (u8-vec-make 1028 0) 0 0 0 (fxor 4 (fxor (if desc-p 1 0) (if (fx= sh 56) 2 0)))))
                  ((t1 !i64-vec) (scatter-kv-u8 kv cur tmp lo2 hi2 sh))
                  ((k1 !i64-vec) (copy-i64-range t1 0 kv lo2 cnt2)))
             (lsd-kv-slice k1 t1 lo2 cnt (fx+ sh 8) end-sh desc-p))))))
-
-  ;; Fast L1d-cached stable 2-byte LSD + 97%-skip L1d ins-sort across 256 Level-0 buckets of kv[2*n] (zero copy pass!).
-  (def- bkt-kv-2lsd ((kv !i64-vec) (tmp !i64-vec) (h0 &i32-vec) (h2 !i32-vec)
+  ;; Fast L1d-cached stable 2-byte LSD (zero-BCE !u8-vec cursors) + 2x scan ins-sort across 256 Level-0 buckets of kv[2*n].
+  (def- bkt-kv-2lsd ((kv !i64-vec) (tmp !i64-vec) (h0 &i32-vec) (h2 !u8-vec)
                      (b i64) (pos i64) (shlo i64) (desc-p bool)) -> !i64-vec
     (if (fx>= b 256) kv
       (let* ((bi (if desc-p (fx- 255 b) b)) (cnt (i32-vec-ref h0 bi)))
@@ -1089,43 +1097,44 @@
                           tmp h0 h2 (fx+ b 1) (fx+ pos cnt) shlo desc-p)))
           (t
            (let* ((lo2 (fxshl pos 1)) (cnt2 (fxshl cnt 1)) (hi2 (fx+ lo2 cnt2))
-                  ((hz !i32-vec) (hist2-kv kv (zero-i32-slice h2 0 512) lo2 hi2 shlo))
-                  (m2 (max-i32-slice hz 256 512 0))
+                  (dfl (fxor 4 (if desc-p 1 0)))
+                  ((hz !u8-vec) (hist2-kv kv (u8-vec-fill h2 0 2048 0) lo2 hi2 shlo))
+                  ((c1 !u8-vec) (prefix-u8-256 hz (u8-vec-make 1028 0) 0 lo2 0 (fxor dfl 8192)))
+                  (m2 (u8-vec-u32-at c1 1024))
                   ((k0 !i64-vec)
                    (if (and (fx> shlo 0) (fx> m2 64))
                      (lsd-kv-slice kv (i64-vec-make cnt2 0) lo2 cnt 0 (fx- shlo 8) desc-p)
                      kv))
-                  ((c0 !i32-vec) (prefix-256-base hz 0 desc-p 0))
+                  ((c0 !u8-vec) (prefix-u8-256 hz (u8-vec-make 1028 0) 0 0 0 dfl))
                   ((t1 !i64-vec) (scatter-kv-u8 k0 c0 tmp lo2 hi2 shlo))
-                  ((c1 !i32-vec) (prefix-256-base hz 256 desc-p pos))
                   ((k1 !i64-vec) (scatter-kv-u8 t1 c1 k0 0 cnt2 (fx+ shlo 8)))
                   ((k2 !i64-vec)
                    (if (and (fx> shlo 0) (fx<= m2 64))
                      (ins-kv-range-u64 k1 lo2 (fx+ lo2 2) hi2 desc-p)
                      k1)))
              (bkt-kv-2lsd k2 t1 h0 hz (fx+ b 1) (fx+ pos cnt) shlo desc-p)))))))
-
-  ;; Finishes 8-bit MSD + 2-byte L1d LSD on level-0-partitioned kv[2*n] (per-bucket same-sign even when sh0 == 56).
-  (def- msd-kv-sort-done ((kv !i64-vec) (h0 &i32-vec) (n i64) (sh0 i64) (desc-p bool) (m i64)) -> !i64-vec
+  ;; Finishes 8-bit MSD + 2-byte L1d LSD on level-0-partitioned kv[2*n] (m2 is x2-scaled negative/non-negative split).
+  (def- msd-kv-sort-done ((kv !i64-vec) (h0 &i32-vec) (n i64) (sh0 i64) (desc-p bool) (m2 i64)) -> !i64-vec
     (if (fx= sh0 0) kv
       (let ((mb (max-i32-slice h0 0 256 0)))
         (cond
           ((fx<= mb 32)
-           (let ((m2 (fxshl m 1)) (n2 (fxshl n 1)))
+           (let ((n2 (fxshl n 1)))
              (ins-kv-range-u64 (ins-kv-range-u64 kv 0 2 m2 desc-p) m2 (fx+ m2 2) n2 desc-p)))
-          ((fx>= sh0 16) (bkt-kv-2lsd kv (i64-vec-make (fxshl mb 1) 0) h0 (i32-vec-make 512 0) 0 0 (fx- sh0 16) desc-p))
+          ((fx>= sh0 16) (bkt-kv-2lsd kv (i64-vec-make (fxshl mb 1) 0) h0 (u8-vec-make 2048 0) 0 0 (fx- sh0 16) desc-p))
           (t (lsd-kv-slice kv (i64-vec-make (fxshl n 1) 0) 0 n 0 sh0 desc-p))))))
-
-  ;; Launches 8-bit MSD + 2-byte L1d LSD stable argsort directly from borrowed keys with prebuilt h0[0..256).
+  ;; Launches 8-bit MSD + 2-byte L1d LSD stable argsort directly from borrowed keys with prebuilt signed-order h0[0..256).
   (def- msd-argsort-run ((keys &i64-vec) (h0 &i32-vec) (n i64) (sh0 i64) (desc-p bool)) -> !i64-vec
-    (let* (((cur !i32-vec) (prefix-256-base h0 0 desc-p 0))
-           (m (if (fx= sh0 56) (i32-vec-ref cur (if desc-p 127 128)) 0)))
-      (if (fx= sh0 0)
-        (scatter-iota-only-raw keys cur (i64-vec-make n 0) 0 n 0)
-        (let* (((kv0 !i64-vec) (scatter-iota-kv-u8 keys cur (i64-vec-make (fxshl n 1) 0) 0 n sh0))
-               ((kv1 !i64-vec) (msd-kv-sort-done kv0 h0 n sh0 desc-p m)))
-          (unpack-kv-vals kv1 (i64-vec-make n 0) 0 n)))))
-
+    (if (fx= sh0 0)
+      (scatter-iota-only-raw keys (prefix-256-base h0 0 desc-p 0) (i64-vec-make n 0) 0 n 0)
+      (let* ((xm (if (fx= sh0 56) 128 0))
+             (fl (fxor 4 (fxor (if desc-p 1 0) (if (fx= sh0 56) 2 0))))
+             (h8 (h0-i32-to-m8 h0 (u8-vec-make 1024 0) 0 xm))
+             ((cur !u8-vec) (prefix-u8-256 h8 (u8-vec-make 1028 0) 0 0 0 fl))
+             (m2 (if (fx= sh0 56) (u8-vec-u32-at cur (if desc-p 1020 0)) 0))
+             ((kv0 !i64-vec) (scatter-iota-kv-u8 keys cur (i64-vec-make (fxshl n 1) 0) 0 n sh0))
+             ((kv1 !i64-vec) (msd-kv-sort-done kv0 h0 n sh0 desc-p m2)))
+        (unpack-kv-vals kv1 (i64-vec-make n 0) 0 n))))
   ;; Split-buffer value scatter for n > 16,777,216 (avoids 2*n i64-vec overflow): scatters sv[i] by sk[i] byte.
   (def- scatter-split-v64-raw ((sk &i64-vec) (sv &i64-vec) (cnt !i32-vec) (dv !i64-vec)
                                (i i64) (n i64) (sh i64)) -> !i64-vec
@@ -1133,7 +1142,6 @@
       (let* ((b (u8-key64 (i64-vec-ref sk i) sh)) (p (i32-vec-ref cnt b)))
         (scatter-split-v64-raw sk sv (i32-vec-set cnt b (fx+ p 1))
                                (i64-vec-set dv p (i64-vec-ref sv i)) (fx+ i 1) n sh))))
-
   ;; Split-buffer parallel (sk, sv) ping-pong argsort for n in (16,777,216 .. 33,554,432].
   (def- split-argsort-raw-pp ((sk !i64-vec) (sv !i64-vec) (dk !i64-vec) (dv !i64-vec)
                               (h &i32-vec) (n i64) (k0 int) (b i64) (desc-p bool)) -> !i64-vec
@@ -1145,8 +1153,7 @@
             (if (not (has-active-byte-p h k0 (fx+ b 1) 8 n)) ndv
               (let (((ndk !i64-vec) (scatter-i64-u8 sk (prefix-256-base h off desc-p 0) dk 0 n sh)))
                 (split-argsort-raw-pp ndk ndv sk sv h n k0 (fx+ b 1) desc-p))))))))
-
-  ;; Arena-scoped stable 8-bit MSD + 2-byte L1d LSD argsort core returning unique !i64-vec permutation 0..n-1.
+  ;; Stable 8-bit MSD + 2-byte L1d LSD argsort core returning unique !i64-vec permutation 0..n-1.
   (def- argsort-i64-core ((keys &i64-vec) (n i64) (desc-p bool)) -> !i64-vec
     (cond
       ((fx<= n 0) (i64-vec-make 0 0))
@@ -1158,27 +1165,25 @@
          (cond
            ((ordered-i64-p keys 1 n k0 (if desc-p 2 0)) (iota-i64 (i64-vec-make n 0) 0 n))
            ((ordered-i64-p keys 1 n k0 (if desc-p 3 1)) (rev-iota-i64 (i64-vec-make n 0) 0 n))
+           ((fx> n (KV-MAX))
+            (let ((h (hist8-raw keys (i32-vec-make 2048 0) 0 n 0)))
+              (split-argsort-raw-pp (clone-i64 keys n) (iota-i64 (i64-vec-make n 0) 0 n) (i64-vec-make n 0) (i64-vec-make n 0) h n k0 0 desc-p)))
            (t
-            (with-arena
-              (if (fx> n (KV-MAX))
-                (let ((h (hist8-raw keys (i32-vec-make 2048 0) 0 n 0)))
-                  (split-argsort-raw-pp (clone-i64 keys n) (iota-i64 (i64-vec-make n 0) 0 n) (i64-vec-make n 0) (i64-vec-make n 0) h n k0 0 desc-p))
-                (let* ((ht (i64-top-hist keys n)) (ts (cdr ht)))
-                  (if (fx>= ts 0) (msd-argsort-run keys (car ht) n ts desc-p)
-                    (let* ((mm (prescan-i64-asc keys 1 n k0 0 k0 k0))
-           (mn (vec-ref mm 1)) (mx (vec-ref mm 2)))
-      (cond
-        ((u64= mn mx) (iota-i64 (i64-vec-make n 0) 0 n))
-        ((dense-span-p mn mx n)
-         (let* ((base (u-fx (u64->i64 (u64-xor mn 9223372036854775808))))
-                (sp1 (fx+ (fxand (u-fx (u64- mx mn)) 65535) 1))
-                ((c0 !i32-vec) (count-hist-i64 keys (i32-vec-make sp1 0) 0 n base))
-                ((c1 !i32-vec) (if desc-p (prefix-dense-desc c0 (fx- sp1 1) 0) (prefix-dense-asc c0 0 sp1 0))))
-           (scatter-dense-iota keys c1 (i64-vec-make n 0) 0 n base)))
-        (t
-         (let* ((ts (top-diff-sh (u64-xor mn mx)))
-                (hb (hist-i64-u8 keys (i32-vec-make 256 0) 0 n ts)))
-           (msd-argsort-run keys hb n ts desc-p)))))))))))))))
+            (let* ((ht (i64-top-hist keys n)) (ts (cdr ht)))
+              (if (fx>= ts 0) (msd-argsort-run keys (car ht) n ts desc-p)
+                (let* ((mm (prescan-i64-asc keys 1 n k0 0 k0 k0)) (mn (vec-ref mm 1)) (mx (vec-ref mm 2)))
+                  (cond
+                    ((u64= mn mx) (iota-i64 (i64-vec-make n 0) 0 n))
+                    ((dense-span-p mn mx n)
+                     (let* ((base (u-fx (u64->i64 (u64-xor mn 9223372036854775808))))
+                            (sp1 (fx+ (fxand (u-fx (u64- mx mn)) 65535) 1))
+                            ((c0 !i32-vec) (count-hist-i64 keys (i32-vec-make sp1 0) 0 n base))
+                            ((c1 !i32-vec) (if desc-p (prefix-dense-desc c0 (fx- sp1 1) 0) (prefix-dense-asc c0 0 sp1 0))))
+                       (scatter-dense-iota keys c1 (i64-vec-make n 0) 0 n base)))
+                    (t
+                     (let* ((ts (top-diff-sh (u64-xor mn mx)))
+                            (hb (hist-i64-u8 keys (i32-vec-make 256 0) 0 n ts)))
+                       (msd-argsort-run keys hb n ts desc-p)))))))))))))
 
   ;; Stable ascending argsort of i64-vec returning permutation perm[0..n) with original index tie-breaking.
   (def radix-argsort-i64 ((keys i64-vec)) -> i64-vec
@@ -1187,7 +1192,6 @@
   ;; Stable descending argsort of i64-vec returning permutation perm[0..n) with ascending original index tie-breaking.
   (def radix-argsort-i64-desc ((keys i64-vec)) -> i64-vec
     (argsort-i64-core keys (i64-vec-len keys) t))
-
   ;; @opt-hot Unified prescan slice perm[lo..hi) through keys (asc/desc) returning #(bad mn mx) (compact Wasm32).
   (def- prescan-slice ((perm &i64-vec) (keys &i64-vec) (i i64) (hi i64)
                        (prev int) (bad i64) (mn int) (mx int) (desc-p bool)) -> (tuple i64 int int)
@@ -1197,20 +1201,17 @@
              (nmn (u64-xor mn (u64-and (u64-xor k mn) (u64- 0 (u64-sub-borrow k mn)))))
              (nmx (u64-xor mx (u64-and (u64-xor k mx) (u64- 0 (u64-sub-borrow mx k))))))
         (prescan-slice perm keys (fx+ i 1) hi k nbad nmn nmx desc-p))))
-
   ;; @opt-hot Gather (keys[perm[lo+j]], perm[lo+j]) into contiguous interleaved kv[2*cnt] (1 random pass only).
   (def- gather-slice-kv ((perm &i64-vec) (keys &i64-vec) (lo i64) (j i64) (cnt i64) (kv !i64-vec)) -> !i64-vec
     (if (fx>= j cnt) kv
       (let* ((r (i64-vec-ref perm (fx+ lo j))) (q (fxshl j 1))
              ((k1 !i64-vec) (i64-vec-set kv q (i64-vec-ref keys r))))
         (gather-slice-kv perm keys lo (fx+ j 1) cnt (i64-vec-set k1 (fx+ q 1) r)))))
-
   ;; @opt-hot Dense counting histogram over keys[perm[lo..hi)] with fixnum endpoints and span <= 65535.
   (def- count-hist-slice ((perm &i64-vec) (keys &i64-vec) (cnt !i32-vec) (i i64) (hi i64) (base i64)) -> !i32-vec
     (if (fx>= i hi) cnt
       (let ((idx (fxand (u-fx (u64-and (u64- (i64-vec-ref keys (i64-vec-ref perm i)) base) 65535)) 65535)))
         (count-hist-slice perm keys (i32-vec-set cnt idx (fx+ (i32-vec-ref cnt idx) 1)) (fx+ i 1) hi base))))
-
   ;; @opt-hot Single-pass dense counting scatter over perm[lo..hi) into compact out[0..cnt).
   (def- scatter-dense-slice ((perm &i64-vec) (keys &i64-vec) (cnt !i32-vec) (out !i64-vec)
                              (i i64) (hi i64) (base i64)) -> !i64-vec
@@ -1219,13 +1220,11 @@
              (b (fxand (u-fx (u64-and (u64- (i64-vec-ref keys r) base) 65535)) 65535))
              (p (i32-vec-ref cnt b)))
         (scatter-dense-slice perm keys (i32-vec-set cnt b (fx+ p 1)) (i64-vec-set out p r) (fx+ i 1) hi base))))
-
   ;; Gather keys[perm[lo..lo+cnt)] into separate length-cnt buffer for split-buffer slice sort (cnt > 16,777,216).
   (def- gather-slice-keys ((perm &i64-vec) (keys &i64-vec) (lo i64) (j i64) (cnt i64) (dst !i64-vec)) -> !i64-vec
     (if (fx>= j cnt) dst
       (gather-slice-keys perm keys lo (fx+ j 1) cnt
                          (i64-vec-set dst j (i64-vec-ref keys (i64-vec-ref perm (fx+ lo j)))))))
-
   ;; Arena-scoped stable 8-bit MSD + 2-byte L1d LSD / counting sort returning sorted indices for slice perm[lo..hi).
   (def- sort-slice-arena ((perm &i64-vec) (keys &i64-vec) (lo i64) (hi i64) (cnt i64)
                           (k0 int) (mn int) (mx int) (desc-p bool)) -> i64-vec
@@ -1247,11 +1246,13 @@
            (let* ((n2 (fxshl cnt 1))
                   ((kv0 !i64-vec) (gather-slice-kv perm keys lo 0 cnt (i64-vec-make n2 0)))
                   (ts (top-diff-sh (u64-xor mn mx)))
-                  ((h0 !i32-vec) (hist-kv-u8 kv0 (i32-vec-make 256 0) 0 n2 ts))
-                  ((cur !i32-vec) (prefix-256-base h0 0 desc-p 0))
-                  (m (if (fx= ts 56) (i32-vec-ref cur (if desc-p 127 128)) 0))
+                  (h8 (hist-kv-u8 kv0 (u8-vec-make 1024 0) 0 n2 ts))
+                  (h0 (m8-to-i32 h8 (i32-vec-make 256 0) 0 (if (fx= ts 56) 128 0)))
+                  (fl (fxor 4 (fxor (if desc-p 1 0) (if (fx= ts 56) 2 0))))
+                  ((cur !u8-vec) (prefix-u8-256 h8 (u8-vec-make 1028 0) 0 0 0 fl))
+                  (m2 (if (fx= ts 56) (u8-vec-u32-at cur (if desc-p 1020 0)) 0))
                   ((kv1 !i64-vec) (scatter-kv-u8 kv0 cur (i64-vec-make n2 0) 0 n2 ts))
-                  ((kv2 !i64-vec) (msd-kv-sort-done kv1 h0 cnt ts desc-p m)))
+                  ((kv2 !i64-vec) (msd-kv-sort-done kv1 h0 cnt ts desc-p m2)))
              (unpack-kv-vals kv2 (i64-vec-make cnt 0) 0 cnt)))))))
 
   ;; Stably sort sub-slice perm[lo..hi) in-place by keys[perm[k]] (ASC if desc-p=nil, DESC if desc-p=t).
@@ -1272,14 +1273,12 @@
              ((fx= bad (fx- cnt 1)) (reverse-slice-i64! perm lo (fx- hi 1)))
              ((and (fx<= cnt 64) (not (fixnum-span-le-p mn mx 4294967295))) (ins-sort-perm64 perm keys lo (fx+ lo 1) hi desc-p))
              (t (copy-i64-range (sort-slice-arena perm keys lo hi cnt k0 mn mx desc-p) 0 perm lo cnt))))))))
-
   ;; Scan end index of contiguous pk-equal run starting at i in perm[0..n).
   (def- pk-run-end ((pk &i64-vec) (perm &i64-vec) (i i64) (n i64) (pk0 int)) -> i64
     (cond
       ((fx>= i n) n)
       ((u64= (i64-vec-ref pk (i64-vec-ref perm i)) pk0) (pk-run-end pk perm (fx+ i 1) n pk0))
       (t i)))
-
   ;; Sort every pk-equal run of length > 1 inside perm by ord (ASC/DESC), preserving ascending row index on ties.
   (def- sort-pk-runs ((perm !i64-vec) (pk &i64-vec) (ord &i64-vec) (lo i64) (n i64) (desc-p bool)) -> !i64-vec
     (if (fx>= lo n) perm
@@ -1302,7 +1301,6 @@
   ;; ---------------------------------------------------------------------------
   ;; 5. Stable Compact 32-Bit Argsort (radix-argsort-i32)
   ;; ---------------------------------------------------------------------------
-
   ;; Stable insertion-sort inner shift on i32 permutation by i32 keys.
   (def- ins-shift-perm32 ((perm !i32-vec) (keys &i32-vec) (j i64) (pidx i64) (pk i64)) -> !i32-vec
     (if (fx< j 0) (i32-vec-set perm 0 pidx)
@@ -1310,32 +1308,27 @@
         (if (fx< pk (i32-vec-ref keys cur))
           (ins-shift-perm32 (i32-vec-set perm (fx+ j 1) cur) keys (fx- j 1) pidx pk)
           (i32-vec-set perm (fx+ j 1) pidx)))))
-
   ;; Stable in-place insertion sort on i32 permutation (n <= 32).
   (def- ins-sort-perm32 ((perm !i32-vec) (keys &i32-vec) (i i64) (n i64)) -> !i32-vec
     (if (fx>= i n) perm
       (let ((pidx (i32-vec-ref perm i)))
         (ins-sort-perm32 (ins-shift-perm32 perm keys (fx- i 1) pidx (i32-vec-ref keys pidx)) keys (fx+ i 1) n))))
-
   ;; Single-pass dense counting argsort scatter for i32-vec keys (span <= 65536).
   (def- scatter-dense-i32-iota ((keys &i32-vec) (cnt !i32-vec) (dst !i32-vec) (i i64) (n i64) (mn i64)) -> !i32-vec
     (if (fx>= i n) dst
       (let* ((b (fx- (i32-vec-ref keys i) mn)) (p (i32-vec-ref cnt b)))
         (scatter-dense-i32-iota keys (i32-vec-set cnt b (fx+ p 1)) (i32-vec-set dst p i) (fx+ i 1) n mn))))
-
   ;; Single-pass 1-byte radix argsort scatter directly into i32-vec perm.
   (def- scatter-i32-iota-only ((keys &i32-vec) (cnt !i32-vec) (dst !i32-vec) (i i64) (n i64) (mn i64) (sh i64)) -> !i32-vec
     (if (fx>= i n) dst
       (let* ((b (fxand (fxshr (fx- (i32-vec-ref keys i) mn) sh) 255)) (p (i32-vec-ref cnt b)))
         (scatter-i32-iota-only keys (i32-vec-set cnt b (fx+ p 1)) (i32-vec-set dst p i) (fx+ i 1) n mn sh))))
-
   ;; 6-arg Pass 0 MSD i32 argsort (sh < 24): packs (((key ^ 0x80000000) << 32) | i) into i64-vec by byte sh.
   (def- scatter-i32-pack-u8 ((keys &i32-vec) (cnt !i32-vec) (dst !i64-vec) (i i64) (n i64) (sh i64)) -> !i64-vec
     (if (fx>= i n) dst
       (let* ((x (i32-vec-ref keys i)) (b (fxand (fxshr x sh) 255)) (p (i32-vec-ref cnt b))
              (w (u64->i64 (u64-or (u64-shl (u64-xor x 2147483648) 32) i))))
         (scatter-i32-pack-u8 keys (i32-vec-set cnt b (fx+ p 1)) (i64-vec-set dst p w) (fx+ i 1) n sh))))
-
   ;; @opt-hot 4x-unrolled sequential unpack of low 31-bit original indices (n <= PACK64-MAX < 2^31) from sorted packed 64-bit words.
   (def- unpack-pack64-i32 ((src &i64-vec) (dst !i32-vec) (i i64) (n i64)) -> !i32-vec
     (cond
@@ -1347,7 +1340,6 @@
       ((fx< i n)
        (unpack-pack64-i32 src (i32-vec-set dst i (fxand (u-fx (u64->i64 (u64-and (i64-vec-ref src i) 2147483647))) 2147483647)) (fx+ i 1) n))
       (t dst)))
-
   ;; 5-arg 4x-unrolled zero-spill zero-XOR Pass 0 MSD i32 argsort (sh0=24): packs ((key << 32) | i) via !u8-vec[1028] (lv-wfh).
   (def- scatter-i32-pack-m8-lp ((keys &i32-vec) (cnt !u8-vec) (dst !i64-vec) (i i64) (n i64)) -> !i64-vec
     (cond
@@ -1374,23 +1366,21 @@
          (scatter-i32-pack-m8-lp keys (u8-vec-set-u32 cnt b (fx+ p 1))
                                  (i64-vec-set dst p (u64->i64 (u64-or (u64-shl x 32) i))) (fx+ i 1) n)))
       (t dst)))
-
   ;; Launches 8+8+8 packed i32 argsort directly from raw top-byte !u8-vec[1024] histogram h8 (same-sign buckets, zero XOR).
   (def- msd-argsort-i32-m8-run ((keys &i32-vec) (h8 &u8-vec) (n i64)) -> !i32-vec
-    (let* (((cur !u8-vec) (prefix-m8-signed h8 (u8-vec-make 1028 0)))
+    (let* (((cur !u8-vec) (prefix-u8-256 h8 (u8-vec-make 1028 0) 0 0 0 2))
            (m (u8-vec-u32-at cur 0)) (mb (u8-vec-u32-at cur 1024))
            ((pk !i64-vec) (scatter-i32-pack-m8-lp keys cur (i64-vec-make n 0) 0 n))
            ((pk2 !i64-vec)
             (cond
               ((fx<= mb 32) (ins-range-u64-dense (ins-range-u64-dense pk 0 1 m) m (fx+ m 1) n))
-              ((fx> mb 8064) (bkt-i64-2lsd pk (i64-vec-make mb 0) (m8-to-i32 h8 (i32-vec-make 256 0) 0) (i32-vec-make 512 0) 0 0 40 32))
+              ((fx> mb 8064) (bkt-i64-2lsd pk (i64-vec-make mb 0) (m8-to-i32 h8 (i32-vec-make 256 0) 0 128) (i32-vec-make 512 0) 0 0 40 32))
               (t (bkt-888 pk (u8-vec-make 65536 0) h8 (u8-vec-make 2048 0) 0 0 32)))))
       (unpack-pack64-i32 pk2 (i32-vec-make n 0) 0 n)))
-
   ;; Launches 8+8+8 or 8-bit MSD + 2-byte L1d LSD argsort over packed 64-bit ((key^0x80000000)<<32 | idx) words.
   (def- msd-argsort-i32-run ((keys &i32-vec) (h0 &i32-vec) (n i64) (sh0 i64)) -> !i32-vec
     (if (fx= sh0 24)
-      (msd-argsort-i32-m8-run keys (h0-i32-to-m8 h0 (u8-vec-make 1024 0) 0) n)
+      (msd-argsort-i32-m8-run keys (h0-i32-to-m8 h0 (u8-vec-make 1024 0) 0 128) n)
       (let (((cur !i32-vec) (prefix-256-0 h0 0)))
         (if (fx= sh0 0)
           (scatter-i32-iota-only keys cur (i32-vec-make n 0) 0 n 0 0)
@@ -1403,7 +1393,6 @@
                     ((fx>= sh0 16) (bkt-i64-2lsd pk (i64-vec-make mb 0) h0 (i32-vec-make 512 0) 0 0 (fx- sh64 16) 32))
                     (t (lsd-i64-slice pk (i64-vec-make n 0) 0 n 32 sh64)))))
             (unpack-pack64-i32 pk2 (i32-vec-make n 0) 0 n))))))
-
   ;; Split-buffer i32 index scatter for n > 33,554,432 (avoids packed i64-vec cap overflow).
   (def- scatter-split-i32-vals ((sk &i32-vec) (sv &i32-vec) (cnt !i32-vec) (dv !i32-vec)
                                 (i i64) (n i64) (mn i64) (sh i64)) -> !i32-vec
@@ -1411,7 +1400,6 @@
       (let* ((b (fxand (fxshr (fx- (i32-vec-ref sk i) mn) sh) 255)) (p (i32-vec-ref cnt b)))
         (scatter-split-i32-vals sk sv (i32-vec-set cnt b (fx+ p 1))
                                 (i32-vec-set dv p (i32-vec-ref sv i)) (fx+ i 1) n mn sh))))
-
   ;; Split-buffer parallel (sk, sv) i32 argsort ping-pong for n in (33,554,432 .. 134,217,722].
   (def- split-argsort-i32-pp ((sk !i32-vec) (sv !i32-vec) (dk !i32-vec) (dv !i32-vec)
                               (h &i32-vec) (n i64) (mn i64) (d0 i64) (b i64) (nb i64)) -> !i32-vec
@@ -1423,12 +1411,10 @@
             (if (not (has-active-fx-p h d0 (fx+ b 1) nb n)) ndv
               (let (((ndk !i32-vec) (scatter-i32 sk (prefix-256-0 h off) dk 0 n mn sh)))
                 (split-argsort-i32-pp ndk ndv sk sv h n mn d0 (fx+ b 1) nb))))))))
-
   ;; Build dense i32 prefix offsets (keys/n/mn die before prefix-dense-asc, keeping GP pressure <= 4).
   (def- dense-offsets-i32 ((keys &i32-vec) (n i64) (mn i64) (sp1 i64)) -> !i32-vec
     (let (((c0 !i32-vec) (count-hist-i32 keys (i32-vec-make sp1 0) 0 n mn)))
       (prefix-dense-asc c0 0 sp1 0)))
-
   ;; Adaptive zero-prescan 8-bit MSD + 2-byte L1d LSD + dense counting argsort body for borrowed i32-vec keys.
   (def- argsort-i32-body ((keys &i32-vec) (n i64)) -> !i32-vec
     (let* ((v0 (i32-vec-ref keys 0))
@@ -1453,7 +1439,6 @@
                  (let* ((ts2 (top-diff-i32 (fxxor (fx+ mn 2147483648) (fx+ mx 2147483648))))
                         (hb (hist-i32-u8 keys (i32-vec-make 256 0) 0 n ts2)))
                    (msd-argsort-i32-run keys hb n ts2))))))))))
-
   ;; Stably merge first lim argsort indices from left half pa and right half pb (offset mid) into dst.
   (def- merge-argsort-i32-lo ((keys &i32-vec) (pa &i32-vec) (pb &i32-vec) (mid i64) (nb i64)
                               (ia i64) (ib i64) (dst !i32-vec) (k i64) (lim i64)) -> (tuple i32-vec i64 i64)
@@ -1487,7 +1472,6 @@
   ;; ---------------------------------------------------------------------------
   ;; 6. Stable Key-Value Pair Sorting (radix-sort-pairs-i64 / -i64-i32)
   ;; ---------------------------------------------------------------------------
-
   ;; @opt-hot Pass 0 direct (i64, i64) pair scatter: updates cnt first then writes adjacent dst[q], dst[q+1] (coalesced PWF).
   (def- scatter-pair64-u8 ((keys &i64-vec) (vals &i64-vec) (cnt !i32-vec) (dst !i64-vec) (i i64) (n i64) (sh i64)) -> !i64-vec
     (if (fx>= i n) dst
@@ -1495,7 +1479,6 @@
              ((c1 !i32-vec) (i32-vec-set cnt b (fx+ p 1)))
              ((d1 !i64-vec) (i64-vec-set dst q x)))
         (scatter-pair64-u8 keys vals c1 (i64-vec-set d1 (fx+ q 1) (i64-vec-ref vals i)) (fx+ i 1) n sh))))
-
   ;; @opt-hot Pass 0 direct (i64, i32) pair scatter: updates cnt first then writes adjacent dst[q], dst[q+1] (coalesced PWF).
   (def- scatter-pair32-u8 ((keys &i64-vec) (vals &i32-vec) (cnt !i32-vec) (dst !i64-vec) (i i64) (n i64) (sh i64)) -> !i64-vec
     (if (fx>= i n) dst
@@ -1503,35 +1486,30 @@
              ((c1 !i32-vec) (i32-vec-set cnt b (fx+ p 1)))
              ((d1 !i64-vec) (i64-vec-set dst q x)))
         (scatter-pair32-u8 keys vals c1 (i64-vec-set d1 (fx+ q 1) (i32-vec-ref vals i)) (fx+ i 1) n sh))))
-
   ;; @opt-hot Unpack interleaved kv[2*n] into separate sorted (keys: i64-vec, vals: i64-vec).
   (def- unpack-kv-i64 ((kv &i64-vec) (ks !i64-vec) (vs !i64-vec) (i i64) (n i64)) -> (pair i64-vec i64-vec)
     (if (fx>= i n) (cons ks vs)
       (let ((q (fxshl i 1)))
         (unpack-kv-i64 kv (i64-vec-set ks i (i64-vec-ref kv q)) (i64-vec-set vs i (i64-vec-ref kv (fx+ q 1))) (fx+ i 1) n))))
-
   ;; @opt-hot Unpack interleaved kv[2*n] into separate sorted (keys: i64-vec, vals: i32-vec).
   (def- unpack-kv-i32 ((kv &i64-vec) (ks !i64-vec) (vs !i32-vec) (i i64) (n i64)) -> (pair i64-vec i32-vec)
     (if (fx>= i n) (cons ks vs)
       (let ((q (fxshl i 1)))
         (unpack-kv-i32 kv (i64-vec-set ks i (i64-vec-ref kv q)) (i32-vec-set vs i (i64-vec-ref kv (fx+ q 1))) (fx+ i 1) n))))
-
   ;; Launches 8-bit MSD + 2-byte L1d LSD directly on (keys, vals: i64-vec) with prebuilt h0[0..256).
   (def- msd-pairs64-run ((keys &i64-vec) (vals &i64-vec) (h0 &i32-vec) (n i64) (sh0 i64)) -> (pair i64-vec i64-vec)
     (let* (((cur !i32-vec) (prefix-256-0 h0 0))
-           (m (if (fx= sh0 56) (i32-vec-ref cur 128) 0))
+           (m2 (if (fx= sh0 56) (fxshl (i32-vec-ref cur 128) 1) 0))
            ((kv0 !i64-vec) (scatter-pair64-u8 keys vals cur (i64-vec-make (fxshl n 1) 0) 0 n sh0))
-           ((kv1 !i64-vec) (msd-kv-sort-done kv0 h0 n sh0 nil m)))
+           ((kv1 !i64-vec) (msd-kv-sort-done kv0 h0 n sh0 nil m2)))
       (unpack-kv-i64 kv1 (i64-vec-make n 0) (i64-vec-make n 0) 0 n)))
-
   ;; Launches 8-bit MSD + 2-byte L1d LSD directly on (keys, vals: i32-vec) with prebuilt h0[0..256).
   (def- msd-pairs32-run ((keys &i64-vec) (vals &i32-vec) (h0 &i32-vec) (n i64) (sh0 i64)) -> (pair i64-vec i32-vec)
     (let* (((cur !i32-vec) (prefix-256-0 h0 0))
-           (m (if (fx= sh0 56) (i32-vec-ref cur 128) 0))
+           (m2 (if (fx= sh0 56) (fxshl (i32-vec-ref cur 128) 1) 0))
            ((kv0 !i64-vec) (scatter-pair32-u8 keys vals cur (i64-vec-make (fxshl n 1) 0) 0 n sh0))
-           ((kv1 !i64-vec) (msd-kv-sort-done kv0 h0 n sh0 nil m)))
+           ((kv1 !i64-vec) (msd-kv-sort-done kv0 h0 n sh0 nil m2)))
       (unpack-kv-i32 kv1 (i64-vec-make n 0) (i32-vec-make n 0) 0 n)))
-
   ;; Combined fast-sample + exact top-byte histogram for pair sort; returns (cons hb ts) or (cons dummy -1) when constant.
   (def- pairs-hist ((keys &i64-vec) (n i64) (k0 int)) -> (pair i32-vec i64)
     (let* ((ht (i64-top-hist keys n)) (ts (cdr ht)))
@@ -1540,7 +1518,6 @@
           (if (u64= mn mx) (cons (i32-vec-make 1 0) -1)
             (let ((ets (top-diff-sh (u64-xor mn mx))))
               (cons (hist-i64-u8 keys (i32-vec-make 256 0) 0 n ets) ets)))))))
-
   ;; Gather (keys[perm[i]], vals[perm[i]]) into sorted pair for small n <= 32.
   (def- gather-pair64 ((keys &i64-vec) (vals &i64-vec) (perm &i64-vec) (ks !i64-vec) (vs !i64-vec)
                        (i i64) (n i64)) -> (pair i64-vec i64-vec)
@@ -1548,7 +1525,6 @@
       (let ((r (i64-vec-ref perm i)))
         (gather-pair64 keys vals perm (i64-vec-set ks i (i64-vec-ref keys r))
                        (i64-vec-set vs i (i64-vec-ref vals r)) (fx+ i 1) n))))
-
   ;; Gather (keys[perm[i]], vals[perm[i]]) into sorted (i64, i32) pair for small n <= 32.
   (def- gather-pair32 ((keys &i64-vec) (vals &i32-vec) (perm &i64-vec) (ks !i64-vec) (vs !i32-vec)
                        (i i64) (n i64)) -> (pair i64-vec i32-vec)
@@ -1556,7 +1532,6 @@
       (let ((r (i64-vec-ref perm i)))
         (gather-pair32 keys vals perm (i64-vec-set ks i (i64-vec-ref keys r))
                        (i32-vec-set vs i (i32-vec-ref vals r)) (fx+ i 1) n))))
-
   ;; Split-buffer i32 value scatter for radix-sort-pairs-i64-i32 when n > 16,777,216.
   (def- scatter-split-v32-raw ((sk &i64-vec) (sv &i32-vec) (cnt !i32-vec) (dv !i32-vec)
                                (i i64) (n i64) (sh i64)) -> !i32-vec
@@ -1564,7 +1539,6 @@
       (let* ((b (u8-key64 (i64-vec-ref sk i) sh)) (p (i32-vec-ref cnt b)))
         (scatter-split-v32-raw sk sv (i32-vec-set cnt b (fx+ p 1))
                                (i32-vec-set dv p (i32-vec-ref sv i)) (fx+ i 1) n sh))))
-
   ;; Split-buffer parallel (sk, sv) ping-pong pair sort for i64 keys + i64 vals when n > 16,777,216.
   (def- split-pairs64-pp ((sk !i64-vec) (sv !i64-vec) (dk !i64-vec) (dv !i64-vec)
                            (h &i32-vec) (n i64) (k0 int) (b i64)) -> (pair i64-vec i64-vec)
@@ -1575,7 +1549,6 @@
           (let* (((ndv !i64-vec) (scatter-split-v64-raw sk sv (prefix-256-0 h off) dv 0 n sh))
                  ((ndk !i64-vec) (scatter-i64-u8 sk (prefix-256-0 h off) dk 0 n sh)))
             (split-pairs64-pp ndk ndv sk sv h n k0 (fx+ b 1)))))))
-
   ;; Split-buffer parallel (sk, sv) ping-pong pair sort for i64 keys + i32 vals when n > 16,777,216.
   (def- split-pairs32-pp ((sk !i64-vec) (sv !i32-vec) (dk !i64-vec) (dv !i32-vec)
                            (h &i32-vec) (n i64) (k0 int) (b i64)) -> (pair i64-vec i32-vec)
