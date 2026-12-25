@@ -521,12 +521,12 @@ Target modules: [`lib/dw/exec_par.aln`](../../../lib/dw/exec_par.aln),
 
 - **x86-64 TSO:** permits **StoreLoad** reordering (store buffering); hides LoadLoad,
   StoreStore, and LoadStore. Both ordinary AIR-L `(fence)`/`(fence sc)` AND `ffi-atomic-fence!`
-  lower via `l.fence (ord "sc")` to `mfence`
+  lower via `l.fence (ord "sc")` to locked `xchg`
   ([`src/be/x64/xa_be_x64_isel_a.aln`](../../../src/be/x64/xa_be_x64_isel_a.aln), verified in
   [`tests/multi_target/ffi/ffi_cptr_atomics_test.aln`](../../../tests/multi_target/ffi/ffi_cptr_atomics_test.aln)).
-  Typed Alien-S hardware I/O `(fence-seq)` -> `(fence io-seq)`
-  ([`src/air/rt/xa_air_rt_expand.aln`](../../../src/air/rt/xa_air_rt_expand.aln)) also lowers to
-  `mfence` on x86-64, but to `dsb sy` (not `dmb ish`) on AArch64. Because
+  Only Typed Alien-S hardware I/O `(fence-seq)` -> `(fence io-seq)`
+  ([`src/air/rt/xa_air_rt_expand.aln`](../../../src/air/rt/xa_air_rt_expand.aln)) lowers to
+  `mfence` on x86-64 and `dsb sy` (not `dmb ish`) on AArch64. Because
   `ffi-atomic-fence!` shares the runtime's exact SC fence lowering, user-space litmus probes directly
   exercise the production fence path.
 - **AArch64 (ARMv8.0 LL/SC and ARMv8.1+ LSE):** weakly ordered (permits LoadLoad, LoadStore,
@@ -535,7 +535,7 @@ Target modules: [`lib/dw/exec_par.aln`](../../../lib/dw/exec_par.aln),
   missing fence!
 - **Deterministic Site-Specific Lowering Checks (Blocking in Tier A, Wave W3):** compile and
   verify disassembly at key runtime synchronization sites under BOTH `--a64-lse` and
-  `--no-a64-lse` (confirming `casal`/`ldaddal` vs `ldaxr`/`stlxr`, `mfence` / `dmb ish`
+  `--no-a64-lse` (confirming `casal`/`ldaddal` vs `ldaxr`/`stlxr`, locked `xchg` / `dmb ish`
   for `l.fence (ord "sc")` vs `mfence`/`dsb sy` for `io-seq`, Split Chase-Lev
   `xa-acr-cl-pop-bottom-form` / `xa-acr-cl-steal-victim-form`, and `isb` on cross-thread JIT
   install).

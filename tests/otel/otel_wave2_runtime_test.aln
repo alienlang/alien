@@ -4,7 +4,7 @@
 ;;; & depth-8 / non-vec subtag validation, single-word sampler, 0..8..64..66 suppressed unwind, 20-deep dynamic
 ;;; catch-return + 6-value MV + sync-op zero-span catch-return + AArch64 arena xa-try, S15-2 SHUTDOWN_INCOMPLETE
 ;;; active-spans-draining & exact-budget activation, drain fault & arena GC64K recovery, 4-worker ACR sidecar
-;;; backshift & sync-only stress, targeted `mfence` Dekker fence disasm, Wasm32 reentrant trap/JS-throw + WASI
+;;; backshift & sync-only stress, targeted locked-xchg Dekker fence disasm, Wasm32 reentrant trap/JS-throw + WASI
 ;;; random_get, and trusted sb=3 vs Tier-1 sb=2 vs Tier-2 sb=1 sandbox gates.
 
 (import otel_test_kit :only (has-sub-p run-cmd check trim-nl exact-out-p which-path which-p))
@@ -368,7 +368,7 @@
       (and (fx= (nth 0 co-x64) 0) (fx= (nth 0 co-a64) 0) (fx= (nth 0 co-x64p) 0) (fx= (nth 0 co-a64p) 0) ok-exp)
       (cat "x64=" (nth 3 co-x64) " a64=" (nth 3 co-a64) " exp=" (str ok-exp)) f1)))
 
-;; Verify x86-64 `mfence` Dekker fence disassembly specifically inside rt_otel_ring_push and rt_otel_drain_core.
+;; Verify x86-64 locked-xchg Dekker fence disassembly specifically inside rt_otel_ring_push and rt_otel_drain_core.
 (def- test-sc-fence-disasm ((dir str) (fails i64)) -> i64 (!io !fs !exec)
   (if (not (which-p "objdump"))
     (progn (print "[SKIP] wave2-x64-sc-fence: objdump not found") fails)
@@ -378,8 +378,8 @@
            (cr (run-cmd (list "build/alien" "--file" sp "--otel" "-O1" "--out-obj" op)))
            (d-push (if (fx= (nth 0 cr) 0) (run-cmd (list "objdump" "-d" "--disassemble=rt_otel_ring_push" op)) '(-1 "" "" "")))
            (d-drn (if (fx= (nth 0 cr) 0) (run-cmd (list "objdump" "-d" "--disassemble=rt_otel_drain_core" op)) '(-1 "" "" "")))
-           (ok-p (and (fx= (nth 0 d-push) 0) (has-sub-p (nth 1 d-push) "mfence")))
-           (ok-d (and (fx= (nth 0 d-drn) 0) (has-sub-p (nth 1 d-drn) "mfence"))))
+           (ok-p (and (fx= (nth 0 d-push) 0) (has-sub-p (nth 1 d-push) "lock xchg") (not (has-sub-p (nth 1 d-push) "mfence"))))
+           (ok-d (and (fx= (nth 0 d-drn) 0) (has-sub-p (nth 1 d-drn) "lock xchg") (not (has-sub-p (nth 1 d-drn) "mfence")))))
       (check "wave2-x64-sc-fence"
         (and (fx= (nth 0 cr) 0) ok-p ok-d)
         (cat (nth 3 cr) " push=" (str ok-p) " drain=" (str ok-d)) fails))))

@@ -1032,7 +1032,7 @@ Plain accesses are unordered between threads (like C11 relaxed, but with no tear
   - **AArch64:** LSE `ldsetal` / (`mvn w` or `mvn x`) + `ldclral`, or ARMv8.0 `ldaxr` + `orr`/`and` + `stlxr`
   - **Wasm32:** single-threaded read-modify-write (`i32`/`i64` load + `or`/`and` + store)
 - **fence.sc:**
-  - **x86-64:** mfence
+  - **x86-64:** locked `xchg` on a private stack slot (`mfence` only for `io-seq`)
   - **AArch64:** dmb ish
 - **spin-hint:**
   - **x86-64:** pause
