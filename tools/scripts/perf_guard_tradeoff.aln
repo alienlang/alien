@@ -1,4 +1,4 @@
-;;; tools/scripts/perf_guard_tradeoff.aln -- Rational Non-Pareto Tradeoff policy, 966-ID classifier, and trailer gate.
+;;; tools/scripts/perf_guard_tradeoff.aln -- Rational Non-Pareto Tradeoff policy, 1052-ID classifier, and trailer gate.
 ;;;
 ;;; Pure, zero-I/O shared module imported by both tools/scripts/check_pre_push.aln and
 ;;; tools/scripts/perf_guard/tradeoff_score.aln (single source of truth for docs/TRADEOFF-FRAMEWORK.md v1).
@@ -403,7 +403,7 @@
   (def policy-change-matches-p ((spec any) (de any)) -> bool (and (vecp spec) (vecp de) (equal (at spec 0) (at de 0))
          (val-str-match-p (at de 2) (at spec 1)) (val-str-match-p (at de 3) (at spec 2))))
   ;; ===========================================================================
-  ;; Exhaustive 966-ID Rule 1..6 Semantic Classifier
+  ;; Exhaustive 1052-ID Rule 1..6 Semantic Classifier
   ;; ===========================================================================
   ;; True when string s ends with any suffix in sfxs.
   (def- ends-any-p ((t0 str) (sfxs (list str))) -> bool (cond ((null sfxs) nil) ((s/ends-with t0 (car sfxs)) t) (t (ends-any-p t0 (cdr sfxs)))))

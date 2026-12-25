@@ -2,14 +2,14 @@
 ;;; Imports only `str` to guarantee zero circular dependencies across tools/scripts/perf_guard/*.aln.
 
 (module perf_guard.catalog
-  (export compile-catalog runtime-catalog runtime-builds
+  (export compile-catalog runtime-catalog runtime-catalog-multicore runtime-builds
           sized-outputs gz-outputs segment-outputs macho-outputs coff-outputs wasm-section-outputs
           codec-targets disasm-outputs rss-compiles gc-runs rss-runs cachegrind-runs devloop-runs
           once-wall-p warn-only-wall-p app-row-p tier-on-p sel-mode only-p
           run-mode run-env run-base emit-out subst-args build-opt
           leaf-calls browser-web-ceiling src-file-cap lib-file-cap tools-file-cap
           all-size-ids all-host-ids expected-metrics frozen-workloads abs-limit-defaults
-          compiler-size-key host-target-for-id foreign-compiler-size-p nothing-selected-for-p
+          compiler-size-key host-target-for-id foreign-compiler-size-p nothing-selected-for-p mc-row-on-p mc-inputs
           lib-subsystem-ids ext-component-ids repo-bloat-size-ids
           multi-worker-env-p mw-ok-p
           find-build compile-ids run-ids keep-strs member-str)
@@ -348,7 +348,13 @@
           "bench/aarch64/bench_mc_scaling.aln"
           "bench/aarch64/bench_mc_acr.aln"
           "bench/aarch64/mc_matrix.aln"
-          "bench/aarch64/validate_results_a64.aln"))
+          "bench/aarch64/validate_results_a64.aln"
+          "bench/multicore/floors.json"
+          "bench/multicore/run_multicore_bench.aln"
+          "bench/multicore/bench_primitives.aln"
+          "bench/multicore/bench_subsystems.aln"
+          "bench/multicore/bench_acr_scale.aln"
+          "bench/multicore/mc_host.aln"))
 
   ;; Default exact maximum growth overrides for all 11 Rule 2a non-waivable ceilings:
   ;; 5 isolated single-codec targets (+4096 B), 3 ext/ml C/CUDA/header LOC caps (+1),
@@ -427,6 +433,28 @@
           (vec "app_alienpic_kotlin" "full" "emit_kotlin"
                (list "@ROOT@/examples/alienpic/alienpic.aln" "--out" "@WORK@/alienpic_kt.r@REP@"
                      "--app-name" "AlienPic" "--profile" "ui-v1" "--force") "emit" nil)))
+
+  ;; Multicore scaling rows #(workload t1-id t4-id t8-id worker-source) for bench/multicore, --full only. The pre-push
+  ;; gate enrolls an id only when its whole stem is a literal here.
+  (def runtime-catalog-multicore () -> (list any)
+    (list (vec "par_pmap_compute" "mc_par_pmap_compute_t1" "mc_par_pmap_compute_t4" "mc_par_pmap_compute_t8" "bench/multicore/bench_primitives.aln")
+          (vec "par_pmap_vec_compute" "mc_par_pmap_vec_compute_t1" "mc_par_pmap_vec_compute_t4" "mc_par_pmap_vec_compute_t8" "bench/multicore/bench_primitives.aln")
+          (vec "par_pmap_vec_large_ret" "mc_par_pmap_vec_large_ret_t1" "mc_par_pmap_vec_large_ret_t4" "mc_par_pmap_vec_large_ret_t8" "bench/multicore/bench_primitives.aln")
+          (vec "par_let_flat_8" "mc_par_let_flat_8_t1" "mc_par_let_flat_8_t4" "mc_par_let_flat_8_t8" "bench/multicore/bench_primitives.aln")
+          (vec "par_let_nested_4x2" "mc_par_let_nested_4x2_t1" "mc_par_let_nested_4x2_t4" "mc_par_let_nested_4x2_t8" "bench/multicore/bench_primitives.aln")
+          (vec "par_pfold" "mc_par_pfold_t1" "mc_par_pfold_t4" "mc_par_pfold_t8" "bench/multicore/bench_primitives.aln")
+          (vec "dw_q1" "mc_dw_q1_t1" "mc_dw_q1_t4" "mc_dw_q1_t8" "bench/multicore/bench_subsystems.aln")
+          (vec "dw_q2" "mc_dw_q2_t1" "mc_dw_q2_t4" "mc_dw_q2_t8" "bench/multicore/bench_subsystems.aln")
+          (vec "dw_q3" "mc_dw_q3_t1" "mc_dw_q3_t4" "mc_dw_q3_t8" "bench/multicore/bench_subsystems.aln")
+          (vec "dw_q4" "mc_dw_q4_t1" "mc_dw_q4_t4" "mc_dw_q4_t8" "bench/multicore/bench_subsystems.aln")
+          (vec "parquet_par_read" "mc_parquet_par_read_t1" "mc_parquet_par_read_t4" "mc_parquet_par_read_t8" "bench/multicore/bench_subsystems.aln")
+          (vec "db_multi_shard" "mc_db_multi_shard_t1" "mc_db_multi_shard_t4" "mc_db_multi_shard_t8" "bench/multicore/bench_subsystems.aln")
+          (vec "acr_worker_throughput" "mc_acr_worker_throughput_t1" "mc_acr_worker_throughput_t4" "mc_acr_worker_throughput_t8" "bench/multicore/bench_acr_scale.aln")))
+
+  ;; Pinned files that decide what multicore row r measures, sorted by path: its worker, the golden checksums, core
+  ;; selection and the runner.
+  (def mc-inputs ((r (vec str))) -> (list str)
+    (list (at r 4) "bench/multicore/floors.json" "bench/multicore/mc_host.aln" "bench/multicore/run_multicore_bench.aln"))
 
   ;; Unmeasured x86-64 builds for runtime, RSS, cachegrind, and emit programs:
   ;; #(binary-key src extra-flags kind reuse-compile-id [opt]).
@@ -566,13 +594,15 @@
                (let ((e (find-build (compile-catalog) c)))
                  (and e (member-str (at e 1) (list "full1" "heavy1"))))))))
 
-  ;; True for fast emit walls that only ever warn; v3.0 enforces startup.* wall/instruction budgets.
+  ;; True for fast emit walls that only ever warn; v3.0 enforces startup.* wall/instruction budgets. Multicore T4 and T8
+  ;; walls warn too: a slowdown there with a steady T1 already fails the scaling row, and a common slowdown fails T1.
   (def warn-only-wall-p ((id str)) -> bool
-    (member-str id (list "compile.app_alienpic_aot.wall_us"
-                         "compile.app_alienpic_ambc.wall_us"
-                         "compile.app_alienpic_wasm.wall_us"
-                         "compile.app_alienpic_swift.wall_us"
-                         "compile.app_alienpic_kotlin.wall_us")))
+    (or (member-str id (list "compile.app_alienpic_aot.wall_us"
+                             "compile.app_alienpic_ambc.wall_us"
+                             "compile.app_alienpic_wasm.wall_us"
+                             "compile.app_alienpic_swift.wall_us"
+                             "compile.app_alienpic_kotlin.wall_us"))
+        (and (s/starts-with id "runtime.mc_") (or (s/ends-with id "_t4.median_us") (s/ends-with id "_t8.median_us")))))
 
   ;; True for real-world application and library rows (displayed first in human and JSON reports).
   (def app-row-p ((id str)) -> bool
@@ -641,13 +671,22 @@
       ((and (tier-on-p (at (car xs) 1) sm) (only-p only (at (car xs) 0))) t)
       (t (any-cat-selected-p (cdr xs) sm only))))
 
-  ;; True when --only selects zero workloads on host target ht after applying host-specific filtering (e.g. Darwin omits Linux /proc/self rss-runs).
+  ;; True when --only matches a stem of multicore row r, such as mc, mc_dw or mc_par_pfold_t8.
+  (def mc-row-on-p ((r (vec str)) (only str)) -> bool
+    (or (only-p only (at r 1)) (only-p only (at r 2)) (only-p only (at r 3))))
+
+  ;; True when --only matches any multicore row.
+  (def- any-mc-row-on-p ((rs (list any)) (only str)) -> bool
+    (cond ((null rs) nil) ((mc-row-on-p (car rs) only) t) (t (any-mc-row-on-p (cdr rs) only))))
+
+  ;; True when --only selects zero workloads on host target ht after applying host-specific filtering (e.g. Darwin omits Linux /proc/self rss-runs and the multicore suite).
   (def nothing-selected-for-p ((mode str) (sm str) (heavy bool) (only str) (ht str)) -> bool
     (let ((is-darwin (equal ht "aarch64-apple-darwin")))
       (and (not (equal only ""))
            (not (any-cat-selected-p (compile-catalog) sm only))
            (not (any-cat-selected-p (runtime-catalog) sm only))
            (or is-darwin (not (any-cat-selected-p (rss-runs) sm only)))
+           (or is-darwin (not (tier-on-p "full" sm)) (not (any-mc-row-on-p (runtime-catalog-multicore) only)))
            (not (any-cat-selected-p (cachegrind-runs) sm only))
            (not (any-cat-selected-p (devloop-runs) sm only))
            (not (only-p only "leaf_cabi"))
@@ -751,6 +790,15 @@
       ((and (s/starts-with (car ids) "size.") (not (s/ends-with (car ids) ".gz9"))) (host-only (cdr ids) acc))
       (t (host-only (cdr ids) (cons (car ids) acc)))))
 
+  ;; Adds the T1, T4 and T8 median ids of every multicore row.
+  (def- multicore-ids ((rs (list any)) (acc (list str))) -> (list str)
+    (if (null rs)
+      acc
+      (let ((r (car rs)))
+        (multicore-ids (cdr rs) (append (list (cat "runtime." (at r 1) ".median_us") (cat "runtime." (at r 2) ".median_us")
+                                              (cat "runtime." (at r 3) ".median_us"))
+                                        acc)))))
+
   ;; Every host-dependent metric id across all tiers (for profile schema validation).
   (def all-host-ids () -> (list str)
     (let* ((dids (compile-ids (devloop-runs)))
@@ -760,7 +808,7 @@
            (a2 (rss-run-ids (rss-runs) a1))
            (a3 (cg-run-ids (cachegrind-runs) a2))
            (a4 (append (leaf-metric-ids t t) a3))
-           (a5 (expect-runs (runtime-catalog) t t t a4))
+           (a5 (multicore-ids (runtime-catalog-multicore) (expect-runs (runtime-catalog) t t t a4)))
            (a6 (expect-pmu-ids cids "compile." ".wall_us" t t a5)))
       (host-only a6 nil)))
 

@@ -29,7 +29,7 @@
       ((s/ends-with id ".branches") " branches") ((s/ends-with id ".branch_misses") " misses") ((s/ends-with id ".cg_ir") " Ir")
       ((s/ends-with id ".cg_d1m") " D1m") ((s/ends-with id "_us") " us") ((or (s/ends-with id ".ps_per_call") (s/ends-with id "_ps")) " ps/call")
       ((or (s/ends-with id ".loc") (s/ends-with id "_loc")) " lines") ((s/ends-with id "_kb") " KiB") ((s/ends-with id ".dirty_pages") " pages")
-      ((or (s/ends-with id ".gc_count") (s/starts-with id "invariant.") (equal id "info.elf_missing_gnu_stack")) "") (t " B")))
+      ((or (s/ends-with id ".gc_count") (s/ends-with id ".x100") (s/starts-with id "invariant.") (equal id "info.elf_missing_gnu_stack")) "") (t " B")))
   ;; Quotes and escapes a string as a JSON string literal.
   (def jstr ((x str)) -> str (cat "\"" (js/json-escape x) "\""))
   ;; Emits a JSON string array on one line.
@@ -49,7 +49,7 @@
          (cat "[INFO]     " id " = " (s/fmt-commas (at r 2)) (unit-of id) " (tracked, not budgeted)" gtxt)) ((equal (at r 5) "NEW")
          (cat "[NEW]      " id " = " (s/fmt-commas (at r 2)) (unit-of id) (new-note (at r 1) (at r 7)) gtxt)) ((fx< (at r 3) 0)
          (cat (s/pad-right (cat "[" (at r 5) "]") 11 " ") id " = " (s/fmt-commas (at r 2)) (unit-of id)
-              " vs baseline (" (fmt-bp (at r 6)) ", limit " (s/fmt-commas (at r 4)) ")" gtxt))
+              (if (equal (at r 1) "scale") " vs floor (" " vs baseline (") (fmt-bp (at r 6)) ", limit " (s/fmt-commas (at r 4)) ")" gtxt))
         (t (cat (s/pad-right (cat "[" (at r 5) "]") 11 " ") id " = " (s/fmt-commas (at r 2)) (unit-of id)
               " vs budget " (s/fmt-commas (at r 3)) " (" (fmt-bp (at r 6)) ", limit " (s/fmt-commas (at r 4)) ")" gtxt)))))
   ;; Filters rows whose app-row classification matches want, preserving order.
@@ -103,7 +103,7 @@
   ;; Counts IMPROVED rows that --ratchet will lock in (wall/rss/cycles/branch_misses rows need >= 3 samples; multi-threaded parallel-compile RSS is advisory WARN-only and never auto-tightens).
   (def count-ratchetable ((rows (list any)) (acc i64)) -> i64 (if (null rows) acc (let* ((r (car rows)) (c (at r 1))
              (noisy (or (equal c "wall") (equal c "cycles") (equal c "branch_misses") (equal c "rss"))))
-        (count-ratchetable (cdr rows) (if (and (equal (at r 5) "IMPROVED") (not (pgv/mt-par-rss-p (at r 0))) (or (not noisy) (fx>= (at r 7) 3))) (fx+ acc 1)
+        (count-ratchetable (cdr rows) (if (and (equal (at r 5) "IMPROVED") (not (equal c "scale")) (not (pgv/mt-par-rss-p (at r 0))) (or (not noisy) (fx>= (at r 7) 3))) (fx+ acc 1)
                              acc)))))
   ;; ===========================================================================
   ;; Provenance collection and JSON v2 report emission
@@ -171,11 +171,16 @@
              (a1 (if (fx> (len pin) 0) (put acc id pin) acc))
              (a2 (if (and (equal id "startup_hello") (fx> (len pin) 0)) (put a1 "hello" pin) a1)))
         (index-run-srcs (cdr rs) rb-map wls a2))))
-  ;; Builds canonical O(catalog) stem->64-hex `workload_sha` index from `catalog.aln` inputs + protected `budgets.workloads` (`wls`), covering compile, devloop, runtime, leaf_cabi, RSS, and Cachegrind workloads with zero heuristics!
+  ;; Indexes the five stems of every multicore row (three medians and two scaling ratios) by the combined pin of its worker, golden checksums, core selection and runner.
+  (def- index-mc-rows ((rs (list any)) (wls any) (acc (map str str))) -> (map str str) (if (null rs) acc
+      (let* ((r (car rs)) (pin (combine-wl-pins wls (pgc/mc-inputs r) nil)) (sc (cat "mc_" (at r 0) "_scale_")))
+        (index-mc-rows (cdr rs) wls (if (equal pin "") acc
+                                      (put (put (put (put (put acc (at r 1) pin) (at r 2) pin) (at r 3) pin) (cat sc "4") pin) (cat sc "8") pin))))))
+  ;; Builds canonical O(catalog) stem->64-hex `workload_sha` index from `catalog.aln` inputs + protected `budgets.workloads` (`wls`), covering compile, devloop, runtime, multicore, leaf_cabi, RSS, and Cachegrind workloads with zero heuristics!
   (def build-workload-sha-index ((wls any)) -> (map str str) (if (not (mapp wls)) (make-map)
       (let* ((a0 (index-cat-srcs (pgc/compile-catalog) 2 wls (make-map))) (a1 (index-cat-srcs (pgc/devloop-runs) 3 wls a0))
              (rb-map (index-run-builds (pgc/runtime-builds) (make-map)))
-             (a2 (index-run-srcs (pgc/runtime-catalog) rb-map wls a1))
+             (a2 (index-mc-rows (pgc/runtime-catalog-multicore) wls (index-run-srcs (pgc/runtime-catalog) rb-map wls a1)))
              (p-leaf (combine-wl-pins wls (list "bench/perf_guard/leaf_call.aln" "bench/perf_guard/leaf_call.c") nil))
              (p-mrss (combine-wl-pins wls (list "bench/perf_guard/mem_rss.aln") nil))
              (p-trim (combine-wl-pins wls (list "bench/perf_guard/lib_rss_host.c" "bench/perf_guard/lib_trim_mod.aln") nil))
@@ -278,7 +283,7 @@
   (def- compare-thresh-bp ((id str)) -> i64 (cond ((or (s/starts-with id "invariant.") (s/starts-with id "size.")) 0)
       ((and (s/ends-with id ".insns") (s/starts-with id "compile.")) 50) ((or (s/ends-with id ".insns") (s/ends-with id ".alien_insns")) 30)
       ((or (s/ends-with id ".cg_ir") (s/ends-with id ".cg_d1m") (s/ends-with id ".branches")) 100) ((s/ends-with id ".cycles") 300)
-      ((s/ends-with id ".max_rss_kb") 1000) ((or (s/ends-with id ".branch_misses") (s/starts-with id "mem.")) 500) (t 1000)))
+      ((s/ends-with id ".max_rss_kb") 1000) ((or (s/ends-with id ".branch_misses") (s/starts-with id "mem.")) 500) ((s/ends-with id ".x100") 1250) (t 1000)))
   ;; True when id is an informational metric excluded from regression failures.
   (def- info-id-p ((id str)) -> bool (s/starts-with id "info."))
   ;; Merges and deduplicates keys from maps a and b into a sorted string list.
@@ -289,9 +294,9 @@
   ;; Exact overflow-safe basis-points threshold delta: floor(bv * bp / 10000), keeping remainder term.
   (def- bp-allow ((bv i64) (bp i64)) -> i64 (if (or (fx<= bv 0) (fx<= bp 0)) 0 (let* ((q (fx/ bv 10000)) (r (fx- bv (fx* q 10000))))
         (fx+ (fx* q bp) (fx/ (fx* r bp) 10000)))))
-  ;; True when id is a noisy CPU/wall metric (matching verdict.aln:metric-cat) that only WARNs when both reports have perf instruction counts.
-  (def- noisy-perf-id-p ((id str)) -> bool (or (s/ends-with id ".cycles") (s/ends-with id ".branch_misses")
-        (s/ends-with id ".wall_us") (s/ends-with id ".median_us") (s/ends-with id ".ps_per_call") (s/ends-with id "_ps")))
+  ;; True when id is a noisy CPU/wall metric (matching verdict.aln:metric-cat) that only WARNs when both reports have perf instruction counts. Multicore T1 medians gate in the guard even with perf on, so they stay regressions here.
+  (def- noisy-perf-id-p ((id str)) -> bool (and (not (pgv/mc-t1-p id)) (or (s/ends-with id ".cycles") (s/ends-with id ".branch_misses")
+        (s/ends-with id ".wall_us") (s/ends-with id ".median_us") (s/ends-with id ".ps_per_call") (s/ends-with id "_ps"))))
   ;; Partitions metric ids into #(regressions warnings improvements new-ids missing-ids). Compiler .max_rss_kb requires n >= 3 on both sides to classify as regression/improvement; multi-threaded parallel-compile RSS (pgv/mt-par-rss-p) is advisory WARN-only and never reports IMPROVED; when both reports have perf instruction counts (both-perf), noisy cycles/branch_misses/wall rows route regressions to warnings (matching the guard's WARN-only contract).
   (def- classify-diff ((ks (list str)) (bm any) (hm any) (both-perf bool) (s2-rat-ok bool) (regs (list str)) (warns (list str)) (imps (list str))
                        (news (list str)) (miss (list str))) -> (vec any)
@@ -303,8 +308,10 @@
           ((info-id-p k) (classify-diff (cdr ks) bm hm both-perf s2-rat-ok regs warns imps news miss))
           (t (let* ((be (get bm k)) (he (get hm k)) (bv (at be 0)) (bn (at be 1)) (hv (at he 0)) (hn (at he 1)) (bp (delta-bp hv bv)) (th (compare-thresh-bp k))
                     (allow (bp-allow bv th)) (line (cat k ": " (s/fmt-commas bv) " -> " (s/fmt-commas hv) (unit-of k) " (" (fmt-bp bp) ")"))
-                    (is-reg (if (fx= th 0) (fx> hv bv) (and (fx> hv bv) (fx> (fx- hv bv) allow))))
-                    (is-imp (if (fx= th 0) (fx< hv bv) (and (fx< hv bv) (fx> (fx- bv hv) allow)))) (mt-par-rss (pgv/mt-par-rss-p k))
+                    (up (if (fx= th 0) (fx> hv bv) (and (fx> hv bv) (fx> (fx- hv bv) allow))))
+                    (down (if (fx= th 0) (fx< hv bv) (and (fx< hv bv) (fx> (fx- bv hv) allow))))
+                    ;; Scaling ratios are the only higher-is-better rows.
+                    (hib (s/ends-with k ".x100")) (is-reg (if hib down up)) (is-imp (if hib up down)) (mt-par-rss (pgv/mt-par-rss-p k))
                     (rss-short (and (s/ends-with k ".max_rss_kb") (or (fx< bn 3) (fx< hn 3))))
                     (imp-blocked (or rss-short mt-par-rss (and (not s2-rat-ok) (equal k "mem.stage2_self.max_rss_kb"))))
                     (noisy-warn (and both-perf (noisy-perf-id-p k)))) (classify-diff (cdr ks) bm hm both-perf s2-rat-ok

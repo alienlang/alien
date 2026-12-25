@@ -1,0 +1,395 @@
+;;; tests/tooling/perf_guard_multicore_test.aln -- Scaling verdicts, ratcheting, workload hashes, output parsing and a
+;;; wrong golden checksum for the multicore rows of tools/scripts/check_perf_guard.aln --full.
+(import sh :as sh)
+(import str :as s)
+(import sjson :as js)
+(import perf_guard.catalog :as pgc)
+(import perf_guard.measure :as pgm)
+(import perf_guard.multicore :as pgmc)
+(import perf_guard.report :as pgr)
+(import perf_guard_verdict :as pgv)
+
+;; Prepends label to fails when ok is false.
+(def- chk ((label str) (ok bool) (fails (list str))) -> (list str)
+  (if ok fails (cons label fails)))
+
+;; Scaling row under test. The profile below gives it a budget of 800.
+(def- scale-8 () -> str "runtime.mc_par_pfold_scale_8.x100")
+
+;; Median budgets that define both scaling budgets of par_pfold.
+(def- profile () -> any
+  (map "runtime.mc_par_pfold_t1.median_us" 100000 "runtime.mc_par_pfold_t4.median_us" 25000
+       "runtime.mc_par_pfold_t8.median_us" 12500))
+
+;; Budgets file with one host profile.
+(def- budgets () -> any
+  (map "schema" "alien-perf-guard/v3" "sizes" (make-map) "profiles" (vec (map "host" "h" "metrics" (profile)))))
+
+;; Builds the production row for samples xs.
+(def- row ((prof any) (xs (list i64)) (quiet bool) (floor i64)) -> (vec any)
+  (pgv/make-row (budgets) prof (scale-8) xs
+    (map "perf-ok" t "quiet-ok" quiet "scale-floors" (if (fx> floor 0) (map (scale-8) floor) nil))))
+
+;; Verdict of the production row.
+(def- verdict ((prof any) (xs (list i64)) (quiet bool) (floor i64)) -> str (at (row prof xs quiet floor) 5))
+
+;; Direction, tolerance boundary, floor and noise rules of the higher-is-better rows.
+(def- test-verdicts ((f (list str))) -> (list str)
+  (let ((p (profile)))
+    (->> f
+      (chk "derived budget" (and (fx= (pgv/scale-budget p (scale-8)) 800)
+                                 (fx= (pgv/scale-budget p "runtime.mc_par_pfold_scale_4.x100") 400)
+                                 (fx= (pgv/scale-budget (make-map) (scale-8)) -1) (fx= (pgv/scale-budget nil (scale-8)) -1)))
+      (chk "on budget passes" (equal (verdict p (list 800 790 810) t 500) "PASS"))
+      (chk "limit is inclusive" (and (fx= (at (row p (list 700 700 700) t 500) 4) 700)
+                                     (equal (verdict p (list 700 700 700) t 500) "PASS")))
+      (chk "scaling regression fails even with perf on" (equal (verdict p (list 699 699 699) t 500) "FAIL"))
+      (chk "median decides" (equal (verdict p (list 400 800 800) t 500) "PASS"))
+      (chk "noisy cores only warn" (equal (verdict p (list 400 400 400) nil 500) "WARN"))
+      (chk "too few samples only warn" (equal (verdict p (list 400 400) t 500) "WARN"))
+      (chk "higher ratio improves" (and (equal (verdict p (list 881 881 881) t 500) "IMPROVED")
+                                        (equal (verdict p (list 880 880 880) t 500) "PASS")))
+      (chk "tighter floor wins" (and (equal (verdict p (list 749 749 749) t 750) "FAIL")
+                                     (equal (verdict p (list 750 750 750) t 750) "PASS")))
+      (chk "floor gates a host without budgets" (and (equal (verdict nil (list 499 499 499) t 500) "FAIL")
+                                                     (equal (verdict nil (list 499 499 499) nil 500) "WARN")
+                                                     (equal (verdict nil (list 500 500 500) t 500) "PASS")
+                                                     (equal (verdict nil (list 100 100 100) t 0) "INFO")))
+      (chk "T4 and T8 walls only warn" (and (pgc/warn-only-wall-p "runtime.mc_par_pfold_t8.median_us") (pgc/warn-only-wall-p "runtime.mc_dw_q1_t4.median_us")
+                                            (not (pgc/warn-only-wall-p "runtime.mc_par_pfold_t1.median_us"))
+                                            (not (pgc/warn-only-wall-p "runtime.awfy_sieve.median_us"))))
+      (chk "faster T1 lowers the budget" (equal (verdict (put p "runtime.mc_par_pfold_t1.median_us" 80000) (list 640 640 640) t 500) "PASS")))))
+
+;; Three equal samples.
+(def- same3 ((x i64)) -> (list i64) (list x x x))
+
+;; Samples of par_pfold with every median multiplied by k, so both ratios stay on budget.
+(def- slower ((k i64)) -> any
+  (map "runtime.mc_par_pfold_t1.median_us" (same3 (fx* k 100000)) "runtime.mc_par_pfold_t4.median_us" (same3 (fx* k 25000))
+       "runtime.mc_par_pfold_t8.median_us" (same3 (fx* k 12500))
+       "runtime.mc_par_pfold_scale_4.x100" (same3 400) (scale-8) (same3 800)))
+
+;; Rows for samples sm with perf on, as in a normal --full run. mc and pool are the quietness of the two core sets.
+(def- rows-of ((prof any) (sm any) (mc bool) (pool bool)) -> (list any)
+  (pgv/build-rows (budgets) prof sm
+    (map "perf-ok" t "quiet-ok" pool "mc-quiet-ok" mc "scale-floors" (map (scale-8) 500)
+         "warn-only-wall-ids" (list "runtime.mc_par_pfold_t4.median_us" "runtime.mc_par_pfold_t8.median_us"))))
+
+;; Verdicts of rows in id order: scale_4, scale_8, t1, t4, t8.
+(def- verdicts ((rows (list any)) (acc (list str))) -> (list str)
+  (if (null rows) (reverse acc) (verdicts (cdr rows) (cons (at (car rows) 5) acc))))
+
+;; A slowdown common to every width keeps the ratios, so the T1 median must catch it even though PMU counters are on
+;; for the rest of the run. Only the quietness of the multicore cores matters.
+(def- test-common-slowdown ((f (list str))) -> (list str)
+  (let ((p (profile)))
+    (->> f
+      (chk "on-budget medians pass" (equal (verdicts (rows-of p (slower 1) t t) nil) (list "PASS" "PASS" "PASS" "PASS" "PASS")))
+      (chk "doubling T1, T4 and T8 fails" (equal (verdicts (rows-of p (slower 2) t t) nil) (list "PASS" "PASS" "FAIL" "WARN" "WARN")))
+      (chk "busy pool cores do not hide it" (equal (verdicts (rows-of p (slower 2) t nil) nil) (list "PASS" "PASS" "FAIL" "WARN" "WARN")))
+      (chk "busy multicore cores only warn" (equal (verdicts (rows-of p (slower 2) nil t) nil) (list "PASS" "PASS" "WARN" "WARN" "WARN")))
+      (chk "busy pool cores do not hide a scaling drop"
+           (and (equal (at (car (rows-of p (map (scale-8) (same3 400)) t nil)) 5) "FAIL")
+                (equal (at (car (rows-of p (map (scale-8) (same3 400)) nil t)) 5) "WARN"))))))
+
+;; Profile whose T8 budget another ratchet run tightened, which raises the implied scaling budget.
+(def- tighter ((t8 i64)) -> any (put (profile) "runtime.mc_par_pfold_t8.median_us" t8))
+
+;; The recheck before a ratchet write must see scaling rows and T1 medians, not only stored budgets.
+(def- test-concurrent-ratchet ((f (list str))) -> (list str)
+  (let* ((b (budgets)) (p (profile)) (up (rows-of p (map (scale-8) (same3 800)) t nil)) (busy (rows-of p (map (scale-8) (same3 800)) nil t))
+         (t1 (rows-of p (map "runtime.mc_par_pfold_t1.median_us" (same3 105000)) t nil))
+         (still (lambda ((q any) (rows (list any))) -> bool (pgv/rows-still-pass-p b q rows t nil nil))))
+    (->> f
+      (chk "unchanged budgets still pass" (and (still p up) (still p t1)))
+      (chk "tightened T8 fails the scaling row" (and (still (tighter 10938) up) (null (still (tighter 10900) up))))
+      (chk "a busy scaling row stays a warning" (still (tighter 10900) busy))
+      (chk "tightened T1 fails with perf on" (null (still (put p "runtime.mc_par_pfold_t1.median_us" 90000) t1)))
+      (chk "a faster T1 budget keeps the scaling row" (still (put p "runtime.mc_par_pfold_t1.median_us" 90000) up)))))
+
+;; Profile whose T1 and T4 medians imply a scaling budget of 350.
+(def- slack () -> any
+  (map "runtime.mc_par_pfold_t1.median_us" 100000 "runtime.mc_par_pfold_t4.median_us" 28571))
+
+;; Budgets and notes after ratcheting slack with a measured T1, a T4 of 21739 us and a measured ratio.
+(def- ratcheted ((t1 i64) (ratio i64)) -> (vec any)
+  (pgv/ratchet (budgets-with (slack)) "h"
+    (rows-of (slack) (map "runtime.mc_par_pfold_t1.median_us" (same3 t1) "runtime.mc_par_pfold_t4.median_us" (same3 21739)
+                          "runtime.mc_par_pfold_scale_4.x100" (same3 ratio)) t t) 3 t))
+
+;; Budgets file whose only host profile is prof.
+(def- budgets-with ((prof any)) -> any (put (budgets) "profiles" (vec (map "host" "h" "metrics" prof))))
+
+;; T1 stays inside its ratchet floor while T4 beats its budget, so tightening T4 would lift the implied scaling budget
+;; from 350 to 460 and its limit to 402. A run that measured 390 passes now and must still pass after the ratchet.
+(def- test-ratchet-keeps-scale ((f (list str))) -> (list str)
+  (let* ((s4 "runtime.mc_par_pfold_scale_4.x100") (t4 "runtime.mc_par_pfold_t4.median_us") (prof-of (lambda ((r (vec any))) -> any (pgv/profile-metrics (at r 0) "h")))
+         (t4-of (lambda ((r (vec any))) -> any (get (pgv/profile-metrics (at r 0) "h") t4)))
+         (held (ratcheted 95000 390)) (edge (ratcheted 95000 402)) (below (ratcheted 95000 401)) (both (ratcheted 85000 390))
+         (rows (rows-of (slack) (map s4 (same3 390)) t t)))
+    (->> f
+      (chk "350 budget passes 390 and 460 does not" (and (fx= (pgv/scale-budget (slack) s4) 350) (equal (at (car rows) 5) "IMPROVED")
+                                                         (fx= (pgv/scale-budget (put (slack) t4 21739) s4) 460)
+                                                         (null (pgv/rows-still-pass-p (budgets) (put (slack) t4 21739) rows t t nil))))
+      (chk "T4 is held at its budget" (and (equal (t4-of held) 28571) (null (at held 1)) (fx= (len (at held 2)) 1) (s/contains (car (at held 2)) t4)))
+      (chk "the run still passes its ratcheted budgets" (pgv/rows-still-pass-p (at held 0) (prof-of held) rows t t nil))
+      (chk "402 is the limit" (and (equal (t4-of edge) 21739) (null (at edge 2)) (equal (t4-of below) 28571)))
+      (chk "a T1 that tightens too lets T4 follow" (and (equal (t4-of both) 21739) (equal (get (prof-of both) "runtime.mc_par_pfold_t1.median_us") 85000)
+                                                        (pgv/rows-still-pass-p (at both 0) (prof-of both) rows t t nil))))))
+
+;; Report of the rows for samples sm, as --json-out writes it, with the checked-in workload pins.
+(def- report-text ((prof any) (sm any)) -> str !fs-ro
+  (let ((pins (get (cdr (js/decode (read-file "bench/perf_guard/budgets.json"))) "workloads")))
+    (pgr/report-json-v2 (map "host" "h" "workloads_verified" t "workloads" pins) "full" t "PASS" nil (rows-of prof sm t t) nil)))
+
+;; Rows of a decoded report whose workload_sha equals the pin of their own worker and the shared suite files.
+(def- pinned-rows ((rows (vec any)) (i i64) (want any) (n i64)) -> i64
+  (if (fx= i (len rows)) n
+    (let* ((r (at rows i)) (id (get r "id")) (w (cond ((s/contains id "mc_par_") "primitives") ((s/contains id "mc_acr_") "acr_scale") (t "subsystems"))))
+      (pinned-rows rows (fx+ i 1) want (if (equal (js/jget-str r "workload_sha" "") (get want w)) (fx+ n 1) n)))))
+
+;; Combined pin of worker w, computed from the files on disk.
+(def- disk-pin ((w str)) -> str !fs-ro
+  (let ((line (lambda ((p str)) -> str (cat p "=" (s/bytes-to-hex (sha256 (read-file p)))))))
+    (s/bytes-to-hex (sha256 (cat (line (cat "bench/multicore/bench_" w ".aln")) "\n" (line "bench/multicore/floors.json") "\n"
+                                 (line "bench/multicore/mc_host.aln") "\n" (line "bench/multicore/run_multicore_bench.aln"))))))
+
+;; Every multicore report row must name the exact sources it measured.
+(def- test-workload-sha ((f (list str))) -> (list str) !fs-ro
+  (let* ((ids (pgmc/expected-ids (config (pgmc/select "full" "") 12)))
+         (rows (get (cdr (js/decode (report-text (profile) (fill ids "median_us" 1000 (fill ids "x100" 600 (make-map)))))) "rows"))
+         (want (map "primitives" (disk-pin "primitives") "subsystems" (disk-pin "subsystems") "acr_scale" (disk-pin "acr_scale"))))
+    (->> f
+      (chk "65 multicore rows" (fx= (len rows) 65))
+      (chk "every row carries its workload_sha" (fx= (pinned-rows rows 0 want 0) 65))
+      (chk "an unpinned input leaves no hash" (equal (pgr/row-workload-sha (scale-8) (map "bench/multicore/bench_primitives.aln" (disk-pin "primitives"))) "")))))
+
+;; --compare must fail a slower T1 even when both reports have perf on. T4 and T8 medians stay warnings.
+(def- test-compare ((tmp str) (f (list str))) -> (list str) (!fs-ro !fs !try)
+  (let* ((b (cat tmp "/base.json")) (h (cat tmp "/head.json"))
+         (_w (and (sh/write-atomic b (report-text (profile) (slower 1)) nil) (sh/write-atomic h (report-text (profile) (slower 2)) nil)))
+         (d (pgr/compare-reports-diff b h)) (same (pgr/compare-reports-diff b b)))
+    (->> f
+      (chk "a slower T1 is a regression" (and (fx= (at d 0) 1) (fx= (len (at d 1)) 1) (s/starts-with (car (at d 1)) "runtime.mc_par_pfold_t1.median_us: ")))
+      (chk "slower T4 and T8 only warn" (fx= (len (at d 2)) 2))
+      (chk "equal reports compare clean" (and (fx= (at same 0) 0) (null (at same 2)))))))
+
+;; Scaling budgets are derived, so nothing may store one or offer to ratchet one.
+(def- test-budget-file ((f (list str))) -> (list str)
+  (let* ((up (row (profile) (list 900 900 900) t 500)) (b (budgets))
+         (r (pgv/ratchet b "h" (list up) 3 t))
+         (bad (put b "profiles" (vec (map "host" "h" "metrics" (map (scale-8) 800))))))
+    (->> f
+      (chk "ratchet skips scaling rows" (and (null (at r 1)) (not (has (pgv/profile-metrics (at r 0) "h") (scale-8)))))
+      (chk "no ratchet hint" (fx= (pgr/count-ratchetable (list up) 0) 0))
+      (chk "median ids are known" (null (pgv/validate-budgets b (pgc/all-size-ids) (pgc/all-host-ids))))
+      (chk "stored scaling budget is rejected" (pairp (pgv/validate-budgets bad (pgc/all-size-ids) (pgc/all-host-ids)))))))
+
+;; Configuration for n usable cores with rows rs selected.
+(def- config ((rs (list any)) (n i64)) -> any
+  (map "mc" rs "taskset-bin" "taskset" "mc-cpus" (first-cores n nil)))
+
+;; CPU ids 0 to n - 1.
+(def- first-cores ((n i64) (acc (list i64))) -> (list i64)
+  (if (fx= n 0) acc (first-cores (fx- n 1) (cons (fx- n 1) acc))))
+
+;; True when every catalog workload has a policy in floors.json.
+(def- policies-p ((rs (list any)) (m any)) -> bool
+  (or (null rs) (and (has m (at (car rs) 0)) (policies-p (cdr rs) m))))
+
+;; True when every named file in bench/multicore has a required workload hash.
+(def- pinned-p ((xs (list str))) -> bool
+  (or (null xs) (and (pgc/member-str (cat "bench/multicore/" (car xs)) (pgc/frozen-workloads)) (pinned-p (cdr xs)))))
+
+;; --quick never selects the suite, and smaller hosts expect only the widths that fit.
+(def- test-selection ((f (list str))) -> (list str) !fs-ro
+  (let* ((all (pgmc/select "full" "")) (d (js/decode (read-file "bench/multicore/floors.json"))) (m (cdr d)))
+    (->> f
+      (chk "quick stays empty" (and (null (pgmc/select "quick" "")) (null (pgmc/select "quick" "mc"))))
+      (chk "full and --only mc select every row" (and (fx= (len all) 13) (fx= (len (pgmc/select "full" "mc")) 13)))
+      (chk "--only narrows" (and (fx= (len (pgmc/select "full" "mc_dw")) 4) (fx= (len (pgmc/select "fullh" "par_pfold")) 1)
+                                 (null (pgmc/select "full" "startup"))))
+      (chk "--only mc is not empty, except on Darwin"
+           (and (not (pgc/nothing-selected-for-p "full" "full" nil "mc_dw" "x86-64-linux")) (pgc/nothing-selected-for-p "full" "full" nil "mc_dw" "aarch64-apple-darwin")
+                (pgc/nothing-selected-for-p "quick" "quick" nil "mc_dw" "x86-64-linux")))
+      (chk "suite sources are pinned" (pinned-p (list "floors.json" "run_multicore_bench.aln" "bench_primitives.aln" "bench_subsystems.aln"
+                                                      "bench_acr_scale.aln" "mc_host.aln")))
+      (chk "catalog matches floors.json" (and (fx= (map-len m) 13) (policies-p all m)))
+      (chk "eight cores" (and (fx= (len (pgmc/expected-ids (config all 8))) 65) (null (pgmc/exempt-ids (config all 8)))))
+      (chk "seven cores drop T8" (and (fx= (len (pgmc/expected-ids (config all 7))) 39) (fx= (len (pgmc/exempt-ids (config all 7))) 26)
+                                      (not (pgc/member-str (scale-8) (pgmc/expected-ids (config all 7))))))
+      (chk "three cores drop everything" (and (null (pgmc/expected-ids (config all 3))) (fx= (len (pgmc/exempt-ids (config all 3))) 65)))
+      (chk "no taskset" (null (pgmc/expected-ids (put (config all 8) "taskset-bin" nil)))))))
+
+;; The --score-tradeoff floors come from the checked-in policy, rounded to hundredths. A bad policy is an error, not a missing floor.
+(def- test-floors ((f (list str))) -> (list str) !fs-ro
+  (let* ((raw (read-file "bench/multicore/floors.json")) (m (pgmc/scale-floors raw))
+         (bad (lambda ((text str)) -> bool (has (pgmc/scale-floors text) "error")))
+         (is (lambda ((id str) (v i64)) -> bool (equal (get m (cat "runtime.mc_" id ".x100")) v))))
+    (->> f
+      (chk "every scaling row has a floor" (fx= (map-len m) 26))
+      (chk "floor values" (and (is "par_pfold_scale_4" 300) (is "par_pfold_scale_8" 500) (is "par_let_nested_4x2_scale_8" 346)
+                               (is "par_pmap_vec_large_ret_scale_4" 120) (is "par_pmap_vec_large_ret_scale_8" 224)
+                               (is "dw_q3_scale_4" 153) (is "dw_q4_scale_4" 217) (is "dw_q4_scale_8" 281)))
+      (chk "bad policies" (and (bad "") (bad "{}") (bad "[]") (bad "{\"a\":1}") (bad (cat "{\"dw_q1\":{}," (sub raw 1 (len raw))))
+                               (bad "{\"a\":{\"ratchet_floor_4\":3.0}}") (bad "{\"a\":{\"ratchet_floor_4\":3.0,\"ratchet_floor_8\":\"5\"}}")
+                               (bad "{\"a\":{\"ratchet_floor_4\":-3.0,\"ratchet_floor_8\":5.0}}")))
+      (chk "a missing workload is an error" (s/contains (get (pgmc/scale-floors (s/replace-all raw "\"par_pfold\"" "\"other\"")) "error") "no policy for runtime.mc_par_pfold_scale_")))))
+
+;; Complete three-repetition output for par_pfold on n cores.
+(def- output ((n i64)) -> str
+  (cat "runtime.mc_par_pfold_t1.median_us 9 9 9\nruntime.mc_par_pfold_t4.median_us 4 4 4\nruntime.mc_par_pfold_scale_4.x100 400 400 400\n"
+       "FLOOR runtime.mc_par_pfold_scale_4.x100 300\n"
+       (if (fx< n 8) "SKIP small host\n" (cat "runtime.mc_par_pfold_t8.median_us 3 1 2\n" (scale-8) " 800 800 800\n"))
+       (if (fx< n 12) "" (cat "FLOOR " (scale-8) " 500\n")) "RESULT multicore reps=3 cores=" (str n) " verify=OK\n"))
+
+;; Parses output text for par_pfold on n cores.
+(def- parsed ((text str) (n i64)) -> (vec any) (pgmc/parse-output text 3 (pgmc/select "full" "mc_par_pfold") n))
+
+;; Error for the twelve-core output after replacing from with to.
+(def- parse-err ((from str) (to str)) -> str (at (parsed (s/replace-all (output 12) from to) 12) 3))
+
+;; Runner output is accepted only when every id and mandatory floor appears once with one sample per repetition.
+(def- test-output ((f (list str))) -> (list str)
+  (let* ((us "runtime.mc_par_pfold_t8.median_us") (f4 "FLOOR runtime.mc_par_pfold_scale_4.x100 300\n") (f8 (cat "FLOOR " (scale-8) " 500\n"))
+         (p (parsed (output 12) 12)) (small (parsed (output 4) 4)) (want "RESULT multicore reps=3 cores=12 verify=OK"))
+    (->> f
+      (chk "samples and floors" (and (equal (at p 3) "") (equal (get (at p 0) us) (list 2 1 3)) (equal (get (at p 1) (scale-8)) 500) (null (at p 2))))
+      (chk "small host" (and (equal (at small 3) "") (equal (at small 2) (list "small host")) (fx= (map-len (at small 0)) 3) (fx= (map-len (at small 1)) 1)))
+      (chk "no T8 floor below twelve cores" (and (equal (at (parsed (output 8) 8) 3) "")
+                                                 (s/starts-with (at (parsed (output 12) 11) 3) "unexpected line: FLOOR")))
+      (chk "missing T8 floor" (equal (parse-err f8 "") (cat "missing FLOOR: " (scale-8))))
+      (chk "missing T4 floor" (and (equal (parse-err f4 "") "missing FLOOR: runtime.mc_par_pfold_scale_4.x100")
+                                   (equal (at (parsed (s/replace-all (output 4) f4 "") 4) 3) "missing FLOOR: runtime.mc_par_pfold_scale_4.x100")))
+      (chk "missing metric" (equal (parse-err (cat us " 3 1 2\n") "") (cat "missing metric: " us)))
+      (chk "duplicate metric" (equal (parse-err (cat us " 3 1 2\n") (cat us " 3 1 2\n" us " 1 1 1\n")) (cat "duplicate line: " us " 1 1 1")))
+      (chk "duplicate floor" (equal (parse-err f8 (cat f8 "FLOOR " (scale-8) " 1\n")) (cat "duplicate line: FLOOR " (scale-8) " 1")))
+      (chk "unknown metric" (s/starts-with (parse-err f8 (cat f8 "runtime.mc_dw_q1_t1.median_us 1 1 1\n")) "unexpected line"))
+      (chk "missing marker" (equal (parse-err " verify=OK" "") "missing verify=OK"))
+      (chk "summary of another run" (and (equal (parse-err "reps=3" "reps=2") (cat "unexpected summary: RESULT multicore reps=2 cores=12 verify=OK (expected " want ")"))
+                                         (s/starts-with (parse-err "cores=12" "cores=8") "unexpected summary: ") (s/starts-with (parse-err "reps=3 " "") "unexpected summary: ")
+                                         (s/starts-with (parse-err "RESULT multicore" "RESULT other") "unexpected summary: ") (s/starts-with (parse-err "verify=OK" "verify=FAIL") "unexpected summary: ")))
+      (chk "extra summary" (and (s/starts-with (parse-err want (cat "RESULT other verify=OK\n" want)) "unexpected summary: ") (equal (parse-err want (cat want "\n" want)) (cat "duplicate line: " want))))
+      (chk "a mismatched summary is an error" (let ((bad (pgmc/absorb (map "samples" (make-map) "errors" nil "skips" nil) (parsed (s/replace-all (output 12) "reps=3" "reps=6") 12))))
+                                                (and (fx= (len (get bad "errors")) 1) (fx= (map-len (get bad "samples")) 0))))
+      (chk "short row" (s/starts-with (parse-err " 3 1 2\n" " 3 1\n") "malformed line"))
+      (chk "zero time" (s/starts-with (parse-err " 3 1 2\n" " 3 0 2\n") "malformed line"))
+      (chk "bad number" (s/starts-with (parse-err " 3 1 2\n" " 3 1x 2\n") "malformed line")))))
+
+;; A confirming run repeats only some rows. It must add samples, keep other floors and not repeat a skip.
+(def- test-merge ((f (list str))) -> (list str)
+  (let* ((q1 "runtime.mc_dw_q1_scale_4.x100")
+         (st (map "samples" (map "runtime.mc_par_pfold_t1.median_us" (list 8)) "errors" nil "skips" (list "small host" "other") "mc-floors" (map q1 220)))
+         (m (pgmc/absorb st (parsed (output 4) 4))) (bad (pgmc/absorb st (parsed "" 4))))
+    (->> f
+      (chk "samples add up" (equal (get (get m "samples") "runtime.mc_par_pfold_t1.median_us") (list 9 9 9 8)))
+      (chk "floors merge" (and (fx= (map-len (get m "mc-floors")) 2) (equal (get (get m "mc-floors") q1) 220)
+                               (equal (get (get m "mc-floors") "runtime.mc_par_pfold_scale_4.x100") 300)))
+      (chk "skips appear once" (equal (get m "skips") (list "small host" "other")))
+      (chk "bad output changes nothing else" (and (fx= (len (get bad "errors")) 1) (fx= (map-len (get bad "samples")) 1))))))
+
+;; Three samples of v for every id in ids whose name contains tag.
+(def- fill ((ids (list str)) (tag str) (v i64) (sm any)) -> any
+  (cond ((null ids) sm) ((s/contains (car ids) tag) (fill (cdr ids) tag v (put sm (car ids) (same3 v)))) (t (fill (cdr ids) tag v sm))))
+
+;; The checked-in Intel profile has no multicore budgets. Its medians are informational and floors.json still gates scaling,
+;; so --strict-profile has nothing to reject. A profile that lost one median still fails.
+(def- test-uncalibrated ((f (list str))) -> (list str) !fs-ro
+  (let* ((b (cdr (js/decode (read-file "bench/perf_guard/budgets.json")))) (ids (pgmc/expected-ids (config (pgmc/select "full" "") 12)))
+         (intel (pgv/profile-metrics b "x86_64 | Intel(R) Xeon(R) Platinum 8339HC CPU @ 1.80GHz | avx2,avx512f,avx512vl,bmi2,fma,pclmulqdq,aes,ssse3,sse4_2"))
+         (sm (fill ids "median_us" 1000 (fill ids "x100" 600 (make-map))))
+         (rows-with (lambda ((prof any) (m any) (quiet bool) (seed bool)) -> (list any)
+                      (pgv/build-rows b prof m (map "perf-ok" t "quiet-ok" t "mc-quiet-ok" quiet "seed-new" seed "scale-floors" (fill-floors ids (make-map))))))
+         (strict (lambda ((rows (list any))) -> (list str) (pgv/strict-check t t nil t t (make-map) rows nil nil)))
+         (ok (rows-with intel sm t nil)) (slow (rows-with intel (fill ids "scale_8" 100 sm) t nil)))
+    (->> f
+      (chk "Intel profile exists without multicore budgets" (and (mapp intel) (fx> (map-len intel) 0) (null (get intel "runtime.mc_par_pfold_t1.median_us"))))
+      (chk "all 65 rows pass strict checks" (and (fx= (len ok) 65) (null (strict ok)) (fx= (pgr/count-verdict ok "INFO" 0) 39)
+                                                 (fx= (pgr/count-verdict ok "PASS" 0) 26)))
+      (chk "floors still fail a scaling drop" (and (fx= (pgr/count-verdict slow "FAIL" 0) 13) (null (strict slow))))
+      (chk "busy cores warn without a strict error" (let ((r (rows-with intel (fill ids "scale_8" 100 sm) nil nil)))
+                                                      (and (fx= (pgr/count-verdict r "WARN" 0) 13) (null (strict r)))))
+      (chk "--ratchet can still seed the medians" (let ((r (rows-with intel sm t t)))
+                                                    (and (fx= (pgr/count-verdict r "NEW" 0) 39)
+                                                         (equal (get (pgv/profile-metrics (at (pgv/ratchet b "new" r 3 nil) 0) "new") "runtime.mc_dw_q1_t8.median_us") 1000))))
+      (chk "a partly calibrated profile stays strict"
+           (equal (strict (rows-with (profile) (map "runtime.mc_dw_q1_t1.median_us" (same3 5)) t nil))
+                  (list "--strict-profile: no budget for runtime.mc_dw_q1_t1.median_us"))))))
+
+;; A floor of 500 for every scaling id.
+(def- fill-floors ((ids (list str)) (m any)) -> any
+  (cond ((null ids) m) ((s/ends-with (car ids) ".x100") (fill-floors (cdr ids) (put m (car ids) 500))) (t (fill-floors (cdr ids) m))))
+
+;; Automatic selection leaves out the core of CPU 0, but the suite takes it when it needs the core. Never two threads of a core.
+(def- test-cores ((f (list str))) -> (list str) (!io !fs-ro !exec !try)
+  (let* ((all (pgm/all-phys-cpus)) (four (take (cons (last-of all) all) 4)))
+    (if (fx< (len all) 4) (progn (print "[SKIP] multicore core selection: needs 4 physical cores") f)
+      (->> f
+        (chk "every core of a small host" (and (fx= (len (pgm/fill-cores (cdr four) four 12)) 4) (equal (pgm/fill-cores (cdr four) four 12) (append (cdr four) (list (car four))))))
+        (chk "sampled cores come first" (equal (pgm/fill-cores (cdr four) four 3) (cdr four)))
+        (chk "no core twice" (equal (pgm/fill-cores four four 12) four))))))
+
+;; Last element of a non-empty list.
+(def- last-of ((xs (list i64))) -> i64 (if (null (cdr xs)) (car xs) (last-of (cdr xs))))
+
+;; Load that arrives on a multicore core before confirmation turns the failure into a warning without another run.
+(def- test-late-load ((f (list str))) -> (list str) (!io !fs-ro !exec !try)
+  (let ((all (pgm/all-phys-cpus)))
+    (if (or (null (sh/which "taskset")) (null (sh/which "timeout")) (null all) (not (sh/file-p "/proc/stat")))
+      (progn (print "[SKIP] multicore late load: needs taskset, timeout and /proc/stat") f)
+      (let* ((cpu (str (car all))) (st (map "samples" (make-map) "errors" nil "skips" nil "notes" nil "mc-quiet" t))
+             (cfg (map "mc" (pgmc/select "full" "mc_par_pfold") "mc-cpus" (list (car all)) "taskset-bin" "taskset"))
+             (rows (rows-of (profile) (slower 2) t t))
+             (_b (sh/exec-cmd (list "sh" "-c" (cat "timeout 9 taskset -c " cpu " sh -c 'while :; do :; done' >/dev/null 2>&1 &")) ""))
+             (late (pgmc/confirm cfg st rows)) (same (pgmc/confirm cfg st (rows-of (profile) (slower 1) t t))))
+        (->> f
+          (chk "late load downgrades" (and (null (get late "mc-quiet")) (null (get late "errors")) (fx= (map-len (get late "samples")) 0)
+                                           (equal (verdicts (rows-of (profile) (slower 2) (not (null (get late "mc-quiet"))) t) nil)
+                                                  (list "PASS" "PASS" "WARN" "WARN" "WARN"))))
+          (chk "nothing to confirm" (equal (get same "mc-quiet") t)))))))
+
+;; First n elements of xs.
+(def- take ((xs (list i64)) (n i64)) -> (list i64)
+  (if (or (null xs) (fx= n 0)) nil (cons (car xs) (take (cdr xs) (fx- n 1)))))
+
+;; Runs the real suite path in a copy of the runner directory. floors replaces the checked-in policy.
+(def- live ((root str) (floors str)) -> any (!io !fs-ro !fs !exec !try)
+  (let* ((repo (or (sh/cwd) ".")) (bench (cat root "/bench/multicore")))
+    (sh/mkdir-p (cat root "/bench"))
+    ;; alien-run refuses a symlinked library directory, so copy it.
+    (sh/exec-cmd (list "cp" "-r" (cat repo "/bench/multicore") bench) "")
+    (sh/exec-cmd (list "cp" "-r" (cat repo "/lib") root) "")
+    (sh/exec-cmd (list "ln" "-s" (cat repo "/build") root) "")
+    (sh/write-atomic (cat bench "/floors.json") floors 420)
+    (pgmc/measure (map "root" root "work" (cat root "/work") "taskset-bin" (sh/which "taskset") "reps" 1
+                       "mc" (pgmc/select "full" "mc_par_pfold") "mc-cpus" (take (pgm/all-phys-cpus) 12))
+                  (map "samples" (make-map) "errors" nil "skips" nil "notes" nil))))
+
+;; A correct run yields samples. A wrong golden checksum becomes a harness error, never a number.
+(def- test-live ((tmp str) (f (list str))) -> (list str) (!io !fs-ro !fs !exec !try)
+  (if (or (null (sh/which "taskset")) (fx< (len (pgm/all-phys-cpus)) 4))
+    (progn (print "[SKIP] multicore checksum control: needs taskset and 4 physical cores") f)
+    (let* ((raw (read-file "bench/multicore/floors.json")) (good (live (cat tmp "/good") raw))
+           (bad (live (cat tmp "/bad") (s/replace-all raw "\"expected_checksum\": 26400031" "\"expected_checksum\": 26400032"))))
+      (->> f
+        (chk (cat "clean run: " (str (get good "errors")))
+             (and (null (get good "errors")) (pairp (get (get good "samples") "runtime.mc_par_pfold_scale_4.x100"))))
+        (chk "runner floors match the --score-tradeoff floors"
+             (let ((id "runtime.mc_par_pfold_scale_4.x100")) (equal (get (get good "mc-floors") id) (get (pgmc/scale-floors raw) id))))
+        (chk (cat "checksum mismatch must fail: " (str (get bad "errors")))
+             (and (fx= (len (get bad "errors")) 1) (fx= (map-len (get bad "samples")) 0)
+                  (s/contains (car (get bad "errors")) "checksum mismatch at T=1: 26400031 != 26400032")))))))
+
+;; Joins failure labels.
+(def- join ((xs (list str)) (acc str)) -> str
+  (if (null xs) acc (join (cdr xs) (cat acc (if (equal acc "") "" "; ") (car xs)))))
+
+;; Runs every check from the repository root.
+(def main () -> str (!io !fs-ro !fs !exec !try)
+  (let ((fails (sh/with-temp-dir "alien_pg_mc"
+                 (lambda ((tmp str)) -> (list str)
+                   (->> nil (test-verdicts) (test-common-slowdown) (test-concurrent-ratchet) (test-ratchet-keeps-scale) (test-workload-sha)
+                     (test-compare tmp) (test-budget-file) (test-selection) (test-floors) (test-output)
+                     (test-merge) (test-uncalibrated) (test-cores) (test-late-load) (test-live tmp))))))
+    (if (null fails) "PERF_GUARD_MULTICORE_TESTS_PASSED"
+      (error (cat "perf_guard_multicore_test failed: " (join (reverse fails) ""))))))

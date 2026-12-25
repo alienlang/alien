@@ -1,6 +1,6 @@
 ;;; Linux topology and subprocess utilities for the multicore runner.
 (module mc_host
-  (export same fields uint checked choose mask load physical-cores)
+  (export same fields uint checked choose guard-cores mask load physical-cores)
 
   ;; Match complete tokens, not prefixes or object identity.
   (def same ((a str) (b str)) -> bool (and (fx= (len a) (len b)) (string-eq-at a 0 b)))
@@ -146,6 +146,15 @@
             (let* ((a (ticks)) (_ (checked (list "sleep" "3"))) (b (ticks)))
               (quiet cs (len cs) a b 0 nil)))))))
 
+  ;; Perf-Guard also runs on small hosts: keep the listed or quietest cores, however few remain.
+  (def guard-cores ((override str)) -> (list i64) (!fs-ro !exec)
+    (let* ((valid (allowed)) (listed (fx> (len override) 0))
+           (ids (if listed (expand (fields override ",") (len valid) nil) valid))
+           (cs (cores ids (map) nil)))
+      (cond ((not (permitted ids (block valid (map)))) (error "--cpus names a disallowed CPU"))
+            ((and (not listed) (fx>= (len cs) (capacity 8))) (choose ""))
+            (t (prefix cs (len cs))))))
+
   ;; Count physical cores visible to the unpinned runner, not logical CPUs or quota.
   (def physical-cores () -> i64 !fs-ro (len (cores (allowed) (map) nil)))
 
@@ -153,5 +162,6 @@
   (def- cpu-list ((ids (list i64)) (n i64)) -> str
     (if (fx= n 1) (str (car ids)) (cat (str (car ids)) "," (cpu-list (cdr ids) (fx- n 1)))))
 
-  ;; Pin T workers to T + 4 distinct cores without changing either worker cap.
-  (def mask ((ids (list i64)) (width i64)) -> str (cpu-list ids (capacity width))))
+  ;; Pin T workers to T + 4 distinct cores, or to all of them on a smaller Perf-Guard host.
+  (def mask ((ids (list i64)) (width i64)) -> str
+    (cpu-list ids (if (fx< (len ids) (capacity width)) (len ids) (capacity width)))))

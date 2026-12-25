@@ -1,7 +1,7 @@
 #!/usr/bin/env alien-run
 ;;; tools/scripts/check_perf_guard.aln -- Alien Perf-Guard v3.0 CLI entrypoint and orchestrator.
 ;;;
-;;; Modularized across tools/scripts/perf_guard/{catalog,formats,bloat,measure,verdict,report,selftest,tradeoff,tradeoff_score,tradeoff_selftest}.aln.
+;;; Modularized across tools/scripts/perf_guard/{catalog,formats,bloat,measure,multicore,verdict,report,selftest,tradeoff,tradeoff_score,tradeoff_selftest}.aln.
 ;;; Usage:
 ;;;   ./build/alien-run --lib-dir lib tools/scripts/check_perf_guard.aln [--quick | --full [--heavy]]
 ;;;     [--stage2-solo] [--ratchet] [--budgets <path>] [--json-out <path>] [--baseline <report.json>]
@@ -21,6 +21,7 @@
 (import perf_guard.formats :as pgf)
 (import perf_guard.bloat :as pgb)
 (import perf_guard.measure :as pgm)
+(import perf_guard.multicore :as pgmc)
 (import perf_guard_verdict :as pgv)
 (import perf_guard.report :as pgr)
 (import perf_guard.selftest :as pgst)
@@ -151,6 +152,9 @@
 ;; Takes up to n elements from xs preserving order.
 (def- take-n-list ((xs (list any)) (n i64) (acc (list any))) -> (list any) (if (or (null xs) (fx<= n 0)) (reverse acc)
     (take-n-list (cdr xs) (fx- n 1) (cons (car xs) acc))))
+;; Cores of the multicore suite: up to 12 of the sampled ones. Without --cpus a small host also adds the core of CPU 0.
+(def- mc-cores ((listed str) (sampled (list i64))) -> (list i64) (!io !fs-ro !exec !try)
+  (if (or (null sampled) (not (equal listed ""))) (take-n-list sampled 12 nil) (pgm/fill-cores sampled (pgm/all-phys-cpus) 12)))
 ;; Constructs the runtime configuration map cfg.
 (def- make-cfg ((o any) (b any)) -> any (!io !fs-ro !fs !exec !try) (let* ((root (or (sh/cwd) "."))
          (work (sh/mktemp-dir "alien-perf-guard-")) (mode (get o "mode")) (sm (pgc/sel-mode o)) (only (get o "only"))
@@ -158,12 +162,12 @@
          (ht (pgm/host-target)) (is-darwin (equal ht "aarch64-apple-darwin"))
          (runs (select-cat (pgc/runtime-catalog) sm only nil))
          (rsss (if is-darwin nil (select-cat (pgc/rss-runs) sm only nil)))
-         (cgs (select-cat (pgc/cachegrind-runs) sm only nil)) (devs (select-cat (pgc/devloop-runs) sm only nil)) (perf-bin (sh/which "perf"))
+         (cgs (select-cat (pgc/cachegrind-runs) sm only nil)) (devs (select-cat (pgc/devloop-runs) sm only nil)) (mc (if is-darwin nil (pgmc/select sm only))) (perf-bin (sh/which "perf"))
          (pmu (if (and (not (get o "no-perf")) (stringp perf-bin)) (pgm/perf-ok-p perf-bin work) (vec nil nil)))
          (perf (at pmu 0)) (pfull (at pmu 1)) (vg-bin0 (sh/which "valgrind"))
          (vg-ok (and (not (get o "no-valgrind")) (stringp vg-bin0) (pgm/valgrind-ok-p vg-bin0 work)))
          (jobs (if (fx> (get o "jobs") 0) (if (fx> (get o "jobs") 32) 32 (get o "jobs")) 32))
-         (mw-sel (any-mw-selected-p runs rsss)) (sample-n (if (and mw-sel (fx< jobs 4)) 4 jobs))
+         (mw-sel (any-mw-selected-p runs rsss)) (sample-n (cond ((and (pairp mc) (fx< jobs 12)) 12) ((and mw-sel (fx< jobs 4)) 4) (t jobs)))
          (pc (pgm/pick-cpus (get o "cpus") sample-n)) (sampled-cpus (at pc 0)) (cpus (take-n-list sampled-cpus jobs nil))
          (quiet-ok (and (at pc 1) (or (not mw-sel) (fx>= (len sampled-cpus) 4)))) (hid (pgm/host-id))
          (prof (pgv/profile-metrics b hid)) (s2-bud0 (if (mapp prof) (get prof "mem.stage2_self.max_rss_kb") nil))
@@ -189,7 +193,7 @@
          "stage2" (and (equal mode "full") (get o "heavy") (pgc/only-p only "stage2_self")) "heavy" (and (equal mode "full") (get o "heavy"))
          "gzip-bin" (sh/which "gzip") "objdump-bin" (pgm/find-objdump-for ht (sh/which "objdump"))
          "rss-helper" rss-h "p1-par-rss" p1-par "p1-nonrss-reps" nil "compiles" compiles "reuse-ids" reuse-ids
-         "runs" runs "rss-runs" rsss "cg-runs" cgs "devloop-runs" devs "builds" (needed-builds runs rsss cgs only reuse-ids (pgc/runtime-builds) nil)
+         "runs" runs "mc" mc "mc-cpus" (mc-cores (get o "cpus") sampled-cpus) "rss-runs" rsss "cg-runs" cgs "devloop-runs" devs "builds" (needed-builds runs rsss cgs only reuse-ids (pgc/runtime-builds) nil)
          "leaf-bin" nil "lib-trim-bin" nil "lib-rss-bin" nil)))
 ;; ===========================================================================
 ;; Task builders (compile, build, runtime, RSS, devloop, cachegrind)
@@ -670,7 +674,7 @@
          (st3 (extra-reps cfg st2 2)) (res-rss (run-task-batch cfg (rss-tasks cfg (get cfg "rss-runs") nil)))
          (st4 (absorb-rss-runs cfg st3 res-rss (get cfg "rss-runs"))) (st5 (run-and-absorb-cg cfg st4))
          (st5b (pgm/run-and-absorb-solo-rss cfg st5 solo-cs 1 (get cfg "reps")))
-         (st6 (run-and-absorb-devloop cfg st5b (get cfg "devloop-runs"))) (st7 (run-and-absorb-stage2 cfg st6)))
+         (st6 (run-and-absorb-devloop cfg st5b (get cfg "devloop-runs"))) (st7 (run-and-absorb-stage2 cfg (pgmc/measure cfg st6))))
     ;; Phase 3: sizes, multi-target format validation, and invariants.
     (vec cfg (absorb-sizes-and-invariants cfg st7))))
 ;; ===========================================================================
@@ -686,7 +690,7 @@
       (pgm/add-err st (cat id ": unstable instruction counts " (str (s/sort-ints xs)))) st)))
 ;; Computes orphan-check exemptions for metrics disabled by mode or missing optional tools.
 (def- orphan-exempt-ids ((cfg any) (b any)) -> (list str) (let ((all (append (map-keys (js/jget-map b "sizes" (make-map)))
-                     (if (mapp (get cfg "prof")) (map-keys (get cfg "prof")) nil)))) (exempt-loop cfg all nil)))
+                     (if (mapp (get cfg "prof")) (map-keys (get cfg "prof")) nil)))) (exempt-loop cfg all (pgmc/exempt-ids cfg))))
 ;; Loop of orphan-exempt-ids.
 (def- exempt-loop ((cfg any) (ids (list any)) (acc (list str))) -> (list str) (if (null ids) acc (let* ((id (str (car ids)))
            (ht (if (stringp (get cfg "host-target")) (get cfg "host-target") "x86-64-linux"))
@@ -713,7 +717,8 @@
 (def- evaluate-rows ((cfg any) (b any) (sm any) (base-m any)) -> (list any) (let* ((ks (map-keys sm))
          (opts (map "perf-ok" (get cfg "perf") "quiet-ok" (get cfg "quiet") "baseline" base-m "once-wall-ids" (filter-keys-by ks pgc/once-wall-p nil)
                     "warn-only-wall-ids" (filter-keys-by ks pgc/warn-only-wall-p nil)
-                    "no-ratchet-ids" (stage2-no-ratchet-ids sm)))) (pgv/build-rows b (get cfg "prof") sm opts)))
+                    "no-ratchet-ids" (stage2-no-ratchet-ids sm) "scale-floors" (get cfg "scale-floors")
+                    "mc-quiet-ok" (get cfg "mc-quiet") "seed-new" (get cfg "ratchet")))) (pgv/build-rows b (get cfg "prof") sm opts)))
 ;; Confirms non-warn-only wall regressions when perf is off on quiet cores with < 3 samples (fixes Bug B).
 (def- confirm-walls ((cfg any) (st any) (rows (list any))) -> any (!io !fs-ro !exec !actors !try)
   (if (or (get cfg "perf") (not (get cfg "quiet")) (fx>= (get cfg "reps") 3)) st
@@ -791,14 +796,15 @@
 ;; Evaluates measurements, writes --json-out atomically BEFORE mutating budgets via CAS ratchet, and emits final summary (re-writing --json-out as ERROR only if ratcheting fails).
 (def- finalize-guard ((cfg0 any) (b1 any) (o any) (bpath str) (ks (list str)) (kh (list str))
                       (base-m any) (argv (list str)) (t0 i64)) -> i64 (!io !fs-ro !fs !exec !actors !try)
-  (let* ((m (measure-all cfg0)) (cfg (at m 0)) (st0a (at m 1))
+  (let* ((m (measure-all cfg0)) (st0a (at m 1)) (cfg0m (pgmc/with-results (at m 0) st0a))
          (b-ex-err (pgv/baseline-examples-scope-err base-m (get st0a "samples")
                      (if (and (has st0a "examples-loc-scope") (stringp (get st0a "examples-loc-scope"))) (get st0a "examples-loc-scope") "")))
          (st0b (if (fx> (len b-ex-err) 0) (pgm/add-err st0a b-ex-err) st0a))
          (b-ext-err (pgv/baseline-ext-scope-err base-m (get st0b "samples") "non-aln-93-v1"))
          (st0 (if (fx> (len b-ext-err) 0) (pgm/add-err st0b b-ext-err) st0b))
-         (rows0 (evaluate-rows cfg b1 (get st0 "samples") base-m)) (st1 (confirm-walls cfg st0 rows0))
-         (rows (if (eq st1 st0) rows0 (evaluate-rows cfg b1 (get st1 "samples") base-m))) (exp (pgc/expected-metrics cfg)) (st2 (check-coverage st1 exp))
+         (rows0 (evaluate-rows cfg0m b1 (get st0 "samples") base-m)) (st1 (pgmc/confirm cfg0m (confirm-walls cfg0m st0 rows0) rows0))
+         (cfg (pgmc/with-results cfg0m st1))
+         (rows (if (eq st1 st0) rows0 (evaluate-rows cfg b1 (get st1 "samples") base-m))) (exp (append (pgmc/expected-ids cfg) (pgc/expected-metrics cfg))) (st2 (check-coverage st1 exp))
          (st2b (add-errs st2 (pgv/check-baseline-coverage base-m rows nil)))
          (st3 (if (get o "skip-workload-check") st2b (add-errs st2b (pgv/check-workloads (get cfg "root") b1))))
          (st4 (add-errs st3 (pgv/check-orphans (equal (get cfg "mode") "full") (get o "only") (get cfg "perf") (not (null (get cfg "leaf-bin")))
@@ -882,6 +888,12 @@
     (let ((r (sh/exec-cmd (list "git" "show" (cat pref ":bench/perf_guard/budgets.json")) ""))) (if (fx= (at r 0) 0)
         (pgv/budgets-from-text (cat pref ":bench/perf_guard/budgets.json") (at r 1) (pgc/all-size-ids) (pgc/all-host-ids))
         (map "error" (cat "fail-closed: cannot read protected budgets.json from ref " pref))))))
+;; Loads the scaling floors from `<pref>:bench/multicore/floors.json`, or from the worktree when `pref` is `"WORKTREE"`. Fails closed on any read or policy error.
+(def- load-protected-floors ((pref str)) -> any (!fs-ro !exec !try)
+  (let* ((p "bench/multicore/floors.json")
+         (r (if (equal pref "WORKTREE") (xa-try (lambda () -> str (read-file p)))
+              (let ((g (sh/exec-cmd (list "git" "show" (cat pref ":" p)) ""))) (vec (if (fx= (at g 0) 0) 'ok 'err) (at g 1))))))
+    (if (eq (at r 0) 'ok) (pgmc/scale-floors (at r 1)) (map "error" (cat "fail-closed: cannot read protected floors.json from ref " pref)))))
 ;; Loads optional `--debt-json` file fail-closed; returns `(cons ok map-or-err)`.
 (def- load-debt-json-strict ((dp str)) -> (pair bool any) (!fs-ro !try) (cond ((equal dp "") (cons t (make-map)))
     ((not (sh/file-p dp)) (cons nil (cat "--debt-json file not found: " dp))) (t (let ((tr (xa-try (lambda () -> str (read-file dp)))))
@@ -894,17 +906,50 @@
 ;; Tail-recursive character scan for `sha256-hex-p`.
 (def- sha256-hex-loop ((s0 str) (i i64) (n i64)) -> bool (if (fx>= i n) t
     (let ((b (at s0 i))) (if (or (and (fx>= b 48) (fx<= b 57)) (and (fx>= b 97) (fx<= b 102))) (sha256-hex-loop s0 (fx+ i 1) n) nil))))
-;; Extracts non-INFO `(id -> integer value)`, `(id -> samples)`, and `(id -> workload_sha)` maps from an `alien-perf-guard-report/v2` `rows` array, skipping `verdict == "INFO"` / `cat == "info"` informational rows and rejecting duplicate IDs or malformed `workload_sha`.
-(def- extract-report-metrics-vec ((v any) (i i64) (n i64) (acc (map str any)) (smp (map str i64)) (wsh (map str str))) -> (vec any)
-  (if (fx>= i n) (vec t acc smp wsh "") (let* ((e (at v i)) (id (js/jget-str e "id" "")) (vd (js/jget-str e "verdict" "")) (ct (js/jget-str e "cat" ""))
+;; Extracts non-INFO `(id -> integer value)`, `(id -> samples)`, and `(id -> workload_sha)` maps, plus every multicore row, INFO medians included, as `(id -> #(value verdict limit))`, from an `alien-perf-guard-report/v2` `rows` array, skipping `verdict == "INFO"` / `cat == "info"` informational rows and rejecting duplicate IDs or malformed `workload_sha`.
+(def- extract-report-metrics-vec ((v any) (i i64) (n i64) (acc (map str any)) (smp (map str i64)) (wsh (map str str)) (mcr (map str any))) -> (vec any)
+  (if (fx>= i n) (vec t acc smp wsh "" mcr) (let* ((e (at v i)) (id (js/jget-str e "id" "")) (vd (js/jget-str e "verdict" "")) (ct (js/jget-str e "cat" ""))
+           (is-scale (equal (pgv/metric-cat id) "scale")) (is-mc (or is-scale (s/starts-with id "runtime.mc_")))
            (is-info (or (equal vd "INFO") (equal ct "info") (s/starts-with id "info.")))
            (val (if (and (mapp e) (has e "value")) (get e "value") nil)) (has-s (and (mapp e) (has e "samples")))
            (s0 (if has-s (js/jget-int e "samples" -1) 3)) (ws0 (js/jget-str e "workload_sha" "")))
-      (cond ((fx= (len id) 0) (vec nil acc smp wsh "report row missing id")) (is-info (extract-report-metrics-vec v (fx+ i 1) n acc smp wsh))
-            ((has acc id) (vec nil acc smp wsh (cat "duplicate metric id in report: " id)))
+      (cond ((fx= (len id) 0) (vec nil acc smp wsh "report row missing id")) ((and is-info (not is-mc)) (extract-report-metrics-vec v (fx+ i 1) n acc smp wsh mcr))
+            ((or (has acc id) (has mcr id)) (vec nil acc smp wsh (cat "duplicate metric id in report: " id)))
             ((not (fixnump val)) (vec nil acc smp wsh (cat "non-integer value for report row (counts are JSON integer tokens, no fraction or exponent): " id)))
             ((and (fx> (len ws0) 0) (not (sha256-hex-p ws0))) (vec nil acc smp wsh (cat "malformed non-sha256 workload_sha for report row: " id)))
-            (t (extract-report-metrics-vec v (fx+ i 1) n (put acc id val) (if has-s (put smp id s0) smp) (if (fx> (len ws0) 0) (put wsh id ws0) wsh)))))))
+            (t (let ((priced (not (or is-scale is-info))))
+                 (extract-report-metrics-vec v (fx+ i 1) n (if priced (put acc id val) acc) (if (and priced has-s) (put smp id s0) smp)
+                                             (if (fx> (len ws0) 0) (put wsh id ws0) wsh)
+                                             (if is-mc (put mcr id (vec val vd (js/jget-int e "limit" -1))) mcr))))))))
+;; Profile `a` with every budget that `b` stores lower replaced by the lower value.
+(def- min-medians ((a any) (b any)) -> any
+  (if (not (and (mapp a) (mapp b))) a
+    (map-fold (lambda ((acc any) (k str) (v any)) -> any (if (and (fixnump v) (fixnump (get b k)) (fx< (get b k) v)) (put acc k (get b k)) acc)) a a)))
+;; Limit of T1 median `id`: the lower of the row's own limit `own` and the limit that profile `prof` implies, or -1 without either.
+(def- t1-limit ((bud any) (prof any) (id str) (own i64)) -> i64
+  (let* ((b1 (pgv/budget-of bud prof id)) (lp (if (fixnump b1) (pgv/row-limit bud id b1 (pgv/tol-of bud "wall")) -1)))
+    (cond ((fx< lp 0) own) ((fx< own 0) lp) ((fx< own lp) own) (t lp))))
+;; Errors for head multicore rows `mcr` that miss Gate 2. A FAIL verdict always counts. Any other verdict except WARN (busy cores) is also checked against the row's own limit and the limit that the lower of the protected and head medians imply. A raised budget cannot hide a slow T1 or a scaling drop that way, and a T1 budget lowered after a T1-only speedup still counts. A scaling row must also reach its protected floor in `floors`, whatever limit the report states or omits. The T1 check catches a slowdown that hits every width and keeps the ratios.
+(def- mc-gate-errs ((mcr (map str any)) (bud any) (hbud any) (floors any) (host str)) -> (list str)
+  (let ((prof (min-medians (pgv/profile-metrics bud host) (pgv/profile-metrics hbud host))))
+    (map-fold (lambda ((acc (list str)) (id str) (r any)) -> (list str)
+                (let* ((v (at r 0)) (vd (at r 1)) (own (at r 2)) (t1 (pgv/mc-t1-p id)) (scale (equal (pgv/metric-cat id) "scale"))
+                       (fl (if (and scale (has floors id)) (get floors id) -1))
+                       (lb (if scale (pgv/scale-limit bud prof id) -1)) (lp (if (fx> fl lb) fl lb)) (lim (cond (t1 (t1-limit bud prof id own)) ((fx> lp own) lp) (t own)))
+                       (miss (if t1 (and (fx>= lim 0) (fx> v lim)) (fx< v lim))))
+                  (if (and (or t1 scale) (or (equal vd "FAIL") (and (not (equal vd "WARN")) miss)))
+                    (cons (cat "Gate 2: " (if t1 "T1 median " "scaling row ") id " = " (str v) " is " (if t1 "above" "below") " limit " (str lim)
+                               " (verdict " vd "); no tradeoff can waive it") acc) acc)))
+              nil mcr)))
+;; Returns `cur`, or else the first multicore id that map `from` has or whose T4 or T8 median implies, but head rows `mcr` lack.
+(def- missing-mc-from ((from any) (mcr (map str any)) (cur str)) -> str
+  (map-fold (lambda ((acc str) (k str) (_v any)) -> str
+              (let ((id (pgv/median-scale-id k)))
+                (cond ((or (fx> (len acc) 0) (not (s/starts-with k "runtime.mc_"))) acc) ((not (has mcr k)) k)
+                      ((and (fx> (len id) 0) (not (has mcr id))) id) (t "")))) cur (if (mapp from) from (make-map))))
+;; First multicore id that head rows `mcr` must have but lack, or `""`. Protected medians for `host`, base rows `base` and the head's own T4 and T8 medians all call for their scaling rows, so a profile gated only by floors.json cannot lose one.
+(def- first-missing-mc ((mcr (map str any)) (base (map str any)) (bud any) (host str)) -> str
+  (missing-mc-from mcr mcr (missing-mc-from base mcr (missing-mc-from (pgv/profile-metrics bud host) mcr ""))))
 ;; True when JSON flags array `fv` contains any subset, bisect, or alternate-input flag disallowed in non-advisory scoring (`--only`, `--no-perf`, `--no-valgrind`, `--quick`, `--skip-workload-check`, `--awfy-dir`, `--mini-file`, `--budgets`, `--allow-unbudgeted`).
 (def- report-has-partial-flag-p ((fv any) (i i64) (n i64)) -> bool (if (fx>= i n) nil (let ((el (at fv i)))
       (if (and (stringp el) (pgc/member-str el (list "--only" "--no-perf" "--no-valgrind" "--quick" "--skip-workload-check"
@@ -913,7 +958,7 @@
 ;; Loads an `alien-perf-guard-report/v2` JSON report for `--score-tradeoff` (explicit `has-pcs`, `workloads_verified`, & `examples_loc_scope` tracking, fail-closed defaults on missing `mode`, `perf`, `stage2_rss_mode`, `stage2_rss_ratchet_ok`, plus `host_toolchain_sha` and per-row `workload_sha`).
 (def- load-tradeoff-report ((path str)) -> (vec any) (!fs-ro !try)
   (let ((bad (lambda ((msg str)) -> (vec any)
-(vec nil "" (make-map) "" nil nil "" nil 0 0 nil (make-map) (make-map) "" (make-map) msg nil nil "" ""))))
+(vec nil "" (make-map) "" nil nil "" nil 0 0 nil (make-map) (make-map) "" (make-map) msg nil nil "" "" (make-map)))))
     (if (not (sh/file-p path))
       (bad (cat "report not found: " path))
       (let ((tr (xa-try (lambda () -> str (read-file path)))))
@@ -973,12 +1018,12 @@
 ((or (not (pgc/member-str st (list "PASS" "FAIL"))) (fx> (len errs) 0))
 (bad (cat "report must have status PASS/FAIL and empty errors: " path)))
 ((null raw-m) (bad (cat "missing rows/metrics in report: " path))) ((vecp raw-m)
-(let ((ex (extract-report-metrics-vec raw-m 0 (len raw-m) (make-map) (make-map) (make-map)))) (cond
+(let ((ex (extract-report-metrics-vec raw-m 0 (len raw-m) (make-map) (make-map) (make-map) (make-map)))) (cond
 ((not (at ex 0)) (bad (cat path ": " (at ex 4)))) ((fx= (map-len (at ex 1)) 0) (bad (cat "report has 0 measured rows: " path)))
 (t (vec t host (at ex 1) s2m pcs s2r mode perf-ok exp-c
-(if (fx> meas-c 0) meas-c (map-len (at ex 1))) part-f tvers (at ex 2) htsha (at ex 3) "" has-pcs wlv-ok ex-scope ext-scope)))))
+(if (fx> meas-c 0) meas-c (map-len (at ex 1))) part-f tvers (at ex 2) htsha (at ex 3) "" has-pcs wlv-ok ex-scope ext-scope (at ex 5))))))
 ((mapp raw-m) (if (fx= (map-len raw-m) 0) (bad (cat "report has 0 measured metrics: " path))
-(vec t host raw-m s2m pcs s2r mode perf-ok exp-c (if (fx> meas-c 0) meas-c (map-len raw-m)) part-f tvers (make-map) htsha (make-map) "" has-pcs wlv-ok ex-scope ext-scope)))
+(vec t host raw-m s2m pcs s2r mode perf-ok exp-c (if (fx> meas-c 0) meas-c (map-len raw-m)) part-f tvers (make-map) htsha (make-map) "" has-pcs wlv-ok ex-scope ext-scope (make-map))))
 (t (bad (cat "invalid rows/metrics in report: " path))))))))))))
 ;; Resolves default canonical commit `subject=` from git HEAD via `pgt/format-subject` (handles 1- and 2-parent merges, rejects octopus merges).
 (def- resolve-head-subject () -> (pair bool str) (!fs-ro !exec !try) (let ((r (sh/exec-cmd (list "git" "show" "-s" "--format=%P|%T" "HEAD") "")))
@@ -1019,7 +1064,9 @@
          (wl-idx (pgr/build-workload-sha-index wls)) (tv7-ok (map-has-nonempty-strs-p (at br 11) (list "cc" "gzip" "kernel" "ld" "microcode" "perf" "valgrind")))
          (want-tc (if tv7-ok (derive-toolchain-sha (at br 11)) ""))
          (tc-ok (and tv7-ok (equal (at br 13) want-tc) (equal (at hr 13) want-tc)))
-         (bad-wb (first-bad-workload-sha wl-idx (at br 2) (at br 14) "base")) (bad-wh (first-bad-workload-sha wl-idx (at hr 2) (at hr 14) "head")))
+         (bad-of (lambda ((r (vec any)) (lbl str)) -> str (let ((e (first-bad-workload-sha wl-idx (at r 2) (at r 14) lbl)))
+                                                            (if (fx> (len e) 0) e (first-bad-workload-sha wl-idx (at r 20) (at r 14) lbl)))))
+         (bad-wb (bad-of br "base")) (bad-wh (bad-of hr "head")))
     (cond ((or (not (equal (at br 6) "full")) (not (equal (at hr 6) "full")))
            (cat "both base and head reports must be mode=full (got base=" (at br 6) ", head=" (at hr 6) ")"))
           ((or (not (at br 7)) (not (at hr 7))) "both base and head reports must have perf=true")
@@ -1111,13 +1158,15 @@
          (hb-p (if (fx> (len (get o "head-budgets")) 0) (get o "head-budgets") (get o "budgets")))
          (sxp (get o "sec-xfer-proof")) (adv-mode (get o "advisory")) (pol (load-protected-tradeoff-policy pref pp))
          (bud (load-protected-budgets pref (get o "budgets"))) (hbud (pgv/load-budgets (canon-path hb-p) (pgc/all-size-ids) (pgc/all-host-ids)))
+         (floors (load-protected-floors pref))
          (dj-r (load-debt-json-strict dp)) (fp-s (get o "flip-pct")) (fp-p (if (fx= (len fp-s) 0) (vec t 0.0 0) (pgt/parse-dec-f64 fp-s)))) (cond
       ((or (equal bp "") (equal hp "")) (progn (print "[ERROR] --score-tradeoff requires --tradeoff-base <base.json> and --tradeoff-head <head.json>") 2))
       ((and (not (equal jo "")) (or (not (safe-json-out-p jo (get o "budgets") (get o "mini-file") nil nil))
-                (aliases-any-p jo (list bp hp pp dp sxp hb-p) nil)))
+                (aliases-any-p jo (list bp hp pp dp sxp hb-p "bench/multicore/floors.json") nil)))
        (progn (print (cat "[ERROR] --json-out refuses to overwrite score input or protected file: " jo)) 2))
       ((not (pgt/policy-valid-p pol)) (progn (print (cat "[ERROR] " (get pol "error"))) 2))
       ((has bud "error") (progn (print (cat "[ERROR] " (get bud "error"))) 2))
+      ((has floors "error") (progn (print (cat "[ERROR] " (get floors "error"))) 2))
       ((has hbud "error") (progn (print (cat "[ERROR] --head-budgets: " (get hbud "error"))) 2))
       ((not (car dj-r)) (progn (print (cat "[ERROR] " (cdr dj-r))) 2)) ((not (at fp-p 0)) (progn (print (cat "[ERROR] invalid --flip-pct: " fp-s)) 2))
       ((and (not adv-mode) (or (fx> (len (get o "g1-exempt")) 0) (fx> (len (get o "bkt-exempt")) 0)))
@@ -1172,7 +1221,10 @@
                                (first-missing-cohort-id bud (at hr 1) (at br 2)) " (pass --advisory for partial preview)")) 2))
            ((and (not adv-mode) (fx> (len (first-missing-cohort-id bud (at hr 1) (at hr 2))) 0))
             (progn (print (cat "[ERROR] --score-tradeoff: head report missing required cohort metric: "
-                               (first-missing-cohort-id bud (at hr 1) (at hr 2)) " (pass --advisory for partial preview)")) 2)) (t (let* ((w-eff w-eff0)
+                               (first-missing-cohort-id bud (at hr 1) (at hr 2)) " (pass --advisory for partial preview)")) 2))
+           ((and (not adv-mode) (fx> (len (first-missing-mc (at hr 20) (at br 20) bud (at hr 1))) 0))
+            (progn (print (cat "[ERROR] --score-tradeoff: head report missing required cohort metric: "
+                               (first-missing-mc (at hr 20) (at br 20) bud (at hr 1)) " (pass --advisory for partial preview)")) 2)) (t (let* ((w-eff w-eff0)
                    (has-tf (get o "has-tradeoff-trailer"))
                    (g1-eff (if adv-mode (csv-to-set (get o "g1-exempt")) (merge-bool-maps (at pe-r 1) (at vbr-r 2))))
                    (bkt-eff (if adv-mode (csv-to-set (get o "bkt-exempt")) (at pe-r 2)))
@@ -1190,7 +1242,10 @@
                               "rebase-map" reb-m "require-registered" t "debt-supplied" (not (equal dp ""))
                               "flip-row" (get o "flip-row") "before-samples" (at br 12) "after-samples" (at hr 12)
                               "waived" w-eff "sec-xfer" (cdr sx-r) "bkt-exempt" bkt-eff "g1-exempt" g1-eff))
-                   (res0 (pgts/score-tradeoff pol bud (at br 2) (at hr 2) (cdr dj-r) opts)) (is-adv-acc (and adv-mode (not (equal (get res0 "verdict") "ERROR"))
+                   (res-s (pgts/score-tradeoff pol bud (at br 2) (at hr 2) (cdr dj-r) opts)) (sc-errs (mc-gate-errs (at hr 20) bud hbud floors (at hr 1)))
+                   (res0 (if (or (null sc-errs) (equal (get res-s "verdict") "ERROR")) res-s
+                           (map "verdict" "REJECT_RED_LINE" "tier" "" "base_tier" "" "profile" "" "roi_str" "" "trailer" ""
+                                "advisory" (get res-s "advisory") "errors" (append sc-errs (get res-s "errors"))))) (is-adv-acc (and adv-mode (not (equal (get res0 "verdict") "ERROR"))
                                     (not (equal (get res0 "verdict") "REJECT_RED_LINE")) (not (equal (get res0 "verdict") "ESCALATE_DEBT_CAP"))
                                     (not (equal (get res0 "verdict") "REJECT_LOW_ROI")))) (res (if is-adv-acc
 (let ((t0 (get res0 "trailer"))) (put (put (put res0 "verdict" (cat "ADVISORY_" (get res0 "verdict")))

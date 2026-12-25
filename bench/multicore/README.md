@@ -227,9 +227,47 @@ threads at T1, 4 of 7 at T4 and 8 of 11 at T8.
   - `2` only for inconclusive results: at least one round median/min
     exceeds 1.08 and no hard gate failed.
 
-This standalone Linux suite does not modify CI or Perf-Guard.
-
 [design]: ../../docs/designs/compiler/multicore-testing-design.md
+
+## Perf-Guard
+
+[Perf-Guard](../perf_guard/README.md) runs a short form of all 13
+workloads in `--full`, never in `--quick`. The suite itself takes about
+35 seconds. `--only mc_par` or `--only mc_dw` narrows it. `--only mc`
+runs all 13 in about two minutes, because the names of the four
+`bench_a64_mc_*` compiles also match:
+
+```sh
+build/alien-run --lib-dir lib tools/scripts/check_perf_guard.aln \
+  --full --only mc --cpus 96-111
+```
+
+Perf-Guard starts this runner with `--mode perf-guard --dir <dir>`,
+plus `--cpus`, `--only <name,name>` and `--reps <1-9>`. You can run it
+by hand. It needs no linker, `perf` or clean tree. It prints, with one
+sample per repetition:
+
+- `runtime.mc_<workload>_t{1,4,8}.median_us`: median batch time.
+- `runtime.mc_<workload>_scale_{4,8}.x100`: 100 times the T1 / T ratio.
+- `FLOOR <scale id> <x100>`: the ratchet from [floors.json](floors.json).
+- `RESULT multicore reps=<n> cores=<n> verify=OK`: the last line.
+
+Every batch must match `expected_checksum`. A mismatch, a missing or
+repeated row, a missing `FLOOR`, or a `RESULT` line that does not name
+the requested repetitions and cores makes Perf-Guard exit `2`. The
+number of physical cores decides what runs:
+
+- 12 or more: T1, T4 and T8, with T4 and T8 floors.
+- 8 to 11: T1, T4 and T8. The T4 floor applies. The T8 floor does not,
+  because it was calibrated with four spare cores. A T8 budget in the
+  host profile still applies.
+- 4 to 7: T1 and T4, with the T4 floor. T8 is skipped.
+- Fewer than 4: the suite is skipped.
+
+Without `--cpus`, Perf-Guard adds the core of CPU 0 when the other
+cores do not fill the mask of 12. Perf-Guard pins the SHA-256 of
+`floors.json`, the runner, `mc_host.aln` and the three worker sources.
+An edit to any of them needs a `Perf-Workload-Update:` trailer.
 
 ## Calibration and repeatability
 
