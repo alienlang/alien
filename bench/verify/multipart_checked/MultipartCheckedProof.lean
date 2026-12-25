@@ -163,38 +163,6 @@ theorem mp_validate_bad_flags_clears_meta
 
 /-! ## Section 3: Universal Security Invariants (Filename, CTE, Obs-Fold/CTL, Strict CRLF, Encoders) -/
 
-private theorem filename_safe_loop_inv (buf : List Int) (i end_v : Int) (prev_dot : Bool) (rem : Int) (hrem : rem >= 0)
-    (ht : multipart_checked_filename_safe_loop_typed buf i end_v prev_dot rem hrem = true)
-    (hi : i <= end_v) (hrem_ge : end_v - i <= rem) : (forall k, i <= k -> k < end_v ->
-      let b := multipart_checked_get_u8_typed buf k
-      32 <= b /\ Ne b 127 /\ Ne b 34 /\ Ne b 47 /\ Ne b 58 /\ Ne b 92) /\
-    (prev_dot = true -> i < end_v -> Ne (multipart_checked_get_u8_typed buf i) 46) /\
-    (forall k, i <= k -> k + 1 < end_v ->
-      Not (multipart_checked_get_u8_typed buf k = 46 /\ multipart_checked_get_u8_typed buf (k + 1) = 46)) := by
-  fun_induction multipart_checked_filename_safe_loop_typed buf i end_v prev_dot rem hrem
-  case case5 i prev_dot rem _ _ _ _ hnotbad hdot hnotprev ih =>
-    have hsub := ih ht (by omega) (by omega)
-    refine .intro (fun k hk0 hk1 => ?_) (.intro (fun hp _ => absurd hp hnotprev) (fun k hk0 hk1 => ?_))
-    . by_cases hki : k = i
-      . subst hki; dsimp only; omega
-      . exact hsub.1 k (by omega) hk1
-    . by_cases hki : k = i
-      . subst hki; exact fun h => hsub.2.1 rfl (by omega) h.2
-      . exact hsub.2.2 k (by omega) hk1
-  case case6 i prev_dot rem _ _ _ _ hnotbad hnotdot ih =>
-    have hsub := ih ht (by omega) (by omega)
-    simp only [multipart_checked_ascii_ctl_p_typed, Bool.or_eq_true, decide_eq_true_eq] at hnotbad
-    refine .intro (fun k hk0 hk1 => ?_) (.intro (fun _ _ => hnotdot) (fun k hk0 hk1 => ?_))
-    . by_cases hki : k = i
-      . subst hki; dsimp only; omega
-      . exact hsub.1 k (by omega) hk1
-    . by_cases hki : k = i
-      . subst hki; exact fun h => hnotdot h.1
-      . exact hsub.2.2 k (by omega) hk1
-  case case3 => cases ht
-  case case4 => cases ht
-  all_goals exact .intro (fun k _ _ => by omega) (.intro (fun _ _ => by omega) (fun k _ _ => by omega))
-
 private theorem mp_filename_safe_unpack (buf : List Int) (pos n : Int)
     (h : multipart_checked_mp_filename_safe_p_typed buf pos n = true) :
     exists hn : 0 <= n, 0 <= pos /\ n <= 256 /\ pos + n <= aU8VecLenTyped buf /\
@@ -220,9 +188,31 @@ theorem mp_filename_safe_rejects_bad_byte (buf : List Int) (pos n : Int)
       let b := multipart_checked_get_u8_typed buf k
       32 <= b /\ Ne b 0 /\ Ne b 127 /\ Ne b 34 /\ Ne b 47 /\ Ne b 58 /\ Ne b 92 := by
   let .intro hn0 hu := mp_filename_safe_unpack buf pos n h
-  have hinv := filename_safe_loop_inv buf pos (pos + n) false n hn0 hu.2.2.2.2 (by omega) (by omega)
+  -- the loop induction is here, not in a lemma, so a change to `filename-safe-loop` fails this theorem itself
+  have hinv : forall (i end_v : Int) (prev_dot : Bool) (rem : Int) (hrem : rem >= 0),
+      multipart_checked_filename_safe_loop_typed buf i end_v prev_dot rem hrem = true ->
+      i <= end_v -> end_v - i <= rem -> forall k, i <= k -> k < end_v ->
+        let b := multipart_checked_get_u8_typed buf k
+        32 <= b /\ Ne b 127 /\ Ne b 34 /\ Ne b 47 /\ Ne b 58 /\ Ne b 92 := by
+    intro i end_v prev_dot rem hrem ht hi hrem_ge
+    fun_induction multipart_checked_filename_safe_loop_typed buf i end_v prev_dot rem hrem
+    case case5 i prev_dot rem _ _ _ _ hnotbad hdot hnotprev ih =>
+      intro k hk0 hk1
+      by_cases hki : k = i
+      . subst hki; dsimp only; omega
+      . exact ih ht (by omega) (by omega) k (by omega) hk1
+    case case6 i prev_dot rem _ _ _ _ hnotbad hnotdot ih =>
+      simp only [multipart_checked_ascii_ctl_p_typed, Bool.or_eq_true, decide_eq_true_eq] at hnotbad
+      intro k hk0 hk1
+      by_cases hki : k = i
+      . subst hki; dsimp only; omega
+      . exact ih ht (by omega) (by omega) k (by omega) hk1
+    case case3 => cases ht
+    case case4 => cases ht
+    all_goals exact fun k _ _ => by omega
   refine .intro hn0 (.intro hu.2.1 (fun k hk0 hk1 => ?_))
-  have hb := hinv.1 k hk0 hk1; dsimp only at hb |-; omega
+  have hb := hinv pos (pos + n) false n hn0 hu.2.2.2.2 (by omega) (by omega) k hk0 hk1
+  dsimp only at hb |-; omega
 
 /-- Public Theorem 8: Universal `.` and `..` path-traversal rejection.
     No filename accepted by `mp-filename-safe?` is `.`, `..`, or contains an embedded `..`. -/
@@ -231,7 +221,31 @@ theorem mp_filename_safe_rejects_dot_and_dotdot (buf : List Int) (pos n : Int)
     Not (n = 1 /\ multipart_checked_get_u8_typed buf pos = 46) /\ forall k, pos <= k -> k + 1 < pos + n ->
       Not (multipart_checked_get_u8_typed buf k = 46 /\ multipart_checked_get_u8_typed buf (k + 1) = 46) := by
   let .intro hn0 hu := mp_filename_safe_unpack buf pos n h
-  exact .intro hu.2.2.2.1 (filename_safe_loop_inv buf pos (pos + n) false n hn0 hu.2.2.2.2 (by omega) (by omega)).2.2
+  -- the loop induction is here, not in a lemma, so a change to `filename-safe-loop` fails this theorem itself
+  have hinv : forall (i end_v : Int) (prev_dot : Bool) (rem : Int) (hrem : rem >= 0),
+      multipart_checked_filename_safe_loop_typed buf i end_v prev_dot rem hrem = true ->
+      i <= end_v -> end_v - i <= rem ->
+        (prev_dot = true -> i < end_v -> Ne (multipart_checked_get_u8_typed buf i) 46) /\
+        (forall k, i <= k -> k + 1 < end_v ->
+          Not (multipart_checked_get_u8_typed buf k = 46 /\ multipart_checked_get_u8_typed buf (k + 1) = 46)) := by
+    intro i end_v prev_dot rem hrem ht hi hrem_ge
+    fun_induction multipart_checked_filename_safe_loop_typed buf i end_v prev_dot rem hrem
+    case case5 i prev_dot rem _ _ _ _ hnotbad hdot hnotprev ih =>
+      have hsub := ih ht (by omega) (by omega)
+      refine .intro (fun hp _ => absurd hp hnotprev) (fun k hk0 hk1 => ?_)
+      by_cases hki : k = i
+      . subst hki; exact fun h => hsub.1 rfl (by omega) h.2
+      . exact hsub.2 k (by omega) hk1
+    case case6 i prev_dot rem _ _ _ _ hnotbad hnotdot ih =>
+      have hsub := ih ht (by omega) (by omega)
+      refine .intro (fun _ _ => hnotdot) (fun k hk0 hk1 => ?_)
+      by_cases hki : k = i
+      . subst hki; exact fun h => hnotdot h.1
+      . exact hsub.2 k (by omega) hk1
+    case case3 => cases ht
+    case case4 => cases ht
+    all_goals exact .intro (fun _ _ => by omega) (fun k _ _ => by omega)
+  exact .intro hu.2.2.2.1 (hinv pos (pos + n) false n hn0 hu.2.2.2.2 (by omega) (by omega)).2
 
 /-- Public Theorem 9: In `cd-apply-one-into`, an unsafe `filename=` parameter value
     (failing `mp-filename-safe?`) unconditionally writes error code `-10` to slot `base + 6`. -/

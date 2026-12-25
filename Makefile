@@ -2968,7 +2968,7 @@ $(MUTANT_SUITE_TARGETS): test-%-mutants: build/alien-compiler build/alien build/
 # 16-byte SIMD SwissTable map Lean 4.36.0 files (29-root mechanical alien-lean extraction + SIMD16-mask/probe/rehash proofs; referenced by verify-swiss-map).
 SWISS_MAP_LEAN_FILES := bench/verify/swiss_map/SwissMapExtracted.lean bench/verify/swiss_map/SwissMapProof.lean
 
-# Verify lib/swiss_map Lean 4.36.0 proofs (zero-drift 29-root extraction + bijective hash/sentinel/SIMD16-mask/triangular-probe/rehash theorems + 26 real-production mutants).
+# Verify lib/swiss_map Lean 4.36.0 proofs (zero-drift 29-root extraction + bijective hash/sentinel/SIMD16-mask/triangular-probe/rehash theorems + 27 real-production mutants).
 verify-swiss-map: build/alien-compiler build/alien build/alien-lean build/alien-run
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)"; \
 	LEAN_BIN="$${LEAN_BIN:-}"; \
@@ -3253,7 +3253,7 @@ verify-http1-checked: build/alien-compiler build/alien build/alien-lean build/al
 # Checked RFC 3986 URI/URL & anti-SSRF codec Lean 4.36.0 files (85-root mechanical alien-lean extraction + URI/URL proofs; referenced by verify-uri-checked).
 URI_CHECKED_LEAN_FILES := bench/verify/uri_checked/UriCheckedExtracted.lean bench/verify/uri_checked/UriCheckedProof.lean
 
-# Verify lib/uri_checked Lean 4.36.0 proofs (zero-drift 85-root extraction + universal dangerous-scheme/mandatory-authority/all-scheme-pct-host/SSRF/path-traversal/61-bit theorems + concrete witnesses + 75 real-production mutants).
+# Verify lib/uri_checked Lean 4.36.0 proofs (zero-drift 85-root extraction + universal dangerous-scheme/mandatory-authority/all-scheme-pct-host/SSRF/path-traversal/61-bit theorems + concrete witnesses + 88 real-production mutants).
 URI_MUTANT_JOBS ?= 16
 verify-uri-checked: build/alien-compiler build/alien build/alien-lean build/alien-run
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)"; \
@@ -3341,7 +3341,7 @@ verify-cose-checked: build/alien-compiler build/alien build/alien-lean build/ali
 # Checked RFC 7578 / RFC 2046 multipart/form-data anti-CVE codec Lean 4.36.0 files (110-root mechanical alien-lean extraction + multipart proofs; referenced by verify-multipart-checked).
 MULTIPART_CHECKED_LEAN_FILES := bench/verify/multipart_checked/MultipartCheckedExtracted.lean bench/verify/multipart_checked/MultipartCheckedProof.lean
 
-# Verify lib/multipart_checked Lean 4.36.0 proofs (zero-drift 110-root extraction + universal flags/RFC-2046-bchar/boundary-bounds/meta-hygiene/stale-table-clearing/filename-traversal/RFC-5987-ext-param/CTE-smuggling/obs-fold/strict-CRLF/64B-delim-LWS/bounded-body-scan/O(1)-encoder-dst-cap/encoder-error-untouched theorems + concrete witnesses + 93/93 real-production mutants).
+# Verify lib/multipart_checked Lean 4.36.0 proofs (zero-drift 110-root extraction + universal flags/RFC-2046-bchar/boundary-bounds/meta-hygiene/stale-table-clearing/filename-traversal/RFC-5987-ext-param/CTE-smuggling/obs-fold/strict-CRLF/64B-delim-LWS/bounded-body-scan/O(1)-encoder-dst-cap/encoder-error-untouched theorems + concrete witnesses + 96/96 real-production mutants).
 MULTIPART_MUTANT_JOBS ?= 16
 verify-multipart-checked: build/alien-compiler build/alien build/alien-lean build/alien-run
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)"; \
@@ -3385,7 +3385,7 @@ verify-ssh-checked: build/alien-compiler build/alien build/alien-lean build/alie
 # Checked System V gABI ELF64 anti-CVE loader codec Lean 4.36.0 files (82-root mechanical alien-lean extraction + ELF64 and kernel-image profile proofs; referenced by verify-elf-checked).
 ELF_CHECKED_LEAN_FILES := bench/verify/elf_checked/ElfCheckedExtracted.lean bench/verify/elf_checked/ElfCheckedProof.lean
 
-# Verify lib/elf_checked Lean 4.36.0 proofs (zero-drift 82-root extraction + universal u64 fixnum-61 safety/pow2/flags/W^X PT_LOAD & page-W^X & GNU_STACK & GNU_RELRO/pairwise-disjoint ascending PT_LOAD/PT_INTERP/PT_TLS/SHT/error-unchanged encoders theorems + 32-bit (hi, lo) limb kernel-image profile soundness (canonical high-half VA, no-wrap page spans, low PA, gABI p_offset/p_align and p_paddr/p_vaddr page-offset congruence, W^X, VA/PA page disjointness, file-backed PF_R|PF_X entry, 61-bit limb intermediates, boxed AVal root correspondence) + concrete witnesses + 45-image runtime kernel corpus + 167/167 real-production mutants).
+# Verify lib/elf_checked Lean 4.36.0 proofs (zero-drift 82-root extraction + universal u64 fixnum-61 safety/pow2/flags/W^X PT_LOAD & page-W^X & GNU_STACK & GNU_RELRO/pairwise-disjoint ascending PT_LOAD/PT_INTERP/PT_TLS/SHT/error-unchanged encoders theorems + 32-bit (hi, lo) limb kernel-image profile soundness (canonical high-half VA, no-wrap page spans, low PA, gABI p_offset/p_align and p_paddr/p_vaddr page-offset congruence, W^X, VA/PA page disjointness, file-backed PF_R|PF_X entry, 61-bit limb intermediates, boxed AVal root correspondence) + concrete witnesses + 45-image runtime kernel corpus + 196/196 real-production mutants).
 ELF_MUTANT_JOBS ?= 16
 verify-elf-checked: build/alien-compiler build/alien build/alien-lean build/alien-run
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)"; \
@@ -3407,7 +3407,7 @@ verify-elf-checked: build/alien-compiler build/alien build/alien-lean build/alie
 # Checked RFC 2083 PNG anti-CVE header/chunk codec Lean 4.36.0 files (53-root mechanical alien-lean extraction + PNG proofs; referenced by verify-png-checked).
 PNG_CHECKED_LEAN_FILES := bench/verify/png_checked/PngCheckedExtracted.lean bench/verify/png_checked/PngCheckedProof.lean
 
-# Verify lib/png_checked Lean 4.36.0 proofs (zero-drift 53-root typed extraction, 0 AValModel + 19 universal theorems incl. exact 7-pass Adam7 spec + 1 concrete end-to-end 1x1 RGBA8 encoder->validator witness + 101 real-production mutants + 500,000 fuzz).
+# Verify lib/png_checked Lean 4.36.0 proofs (zero-drift 53-root typed extraction, 0 AValModel + 19 universal theorems incl. exact 7-pass Adam7 spec + 1 concrete end-to-end 1x1 RGBA8 encoder->validator witness + 102 real-production mutants + 500,000 fuzz).
 PNG_MUTANT_JOBS ?= 16
 verify-png-checked: build/alien-compiler build/alien build/alien-lean build/alien-run
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)"; \
@@ -3429,7 +3429,7 @@ verify-png-checked: build/alien-compiler build/alien build/alien-lean build/alie
 # Checked POSIX ustar + PAX Tar anti-CVE codec Lean 4.36.0 files (89-root mechanical alien-lean extraction + Tar proofs; referenced by verify-tar-checked).
 TAR_CHECKED_LEAN_FILES := bench/verify/tar_checked/TarCheckedExtracted.lean bench/verify/tar_checked/TarCheckedProof.lean
 
-# Verify lib/tar_checked Lean 4.36.0 proofs (zero-drift 89-root extraction + universal Tar-Slip CVE-2007-4559/symlink-escape/checksum/octal-base256/PAX-anti-smuggling-size-desync/index-reuse/invalid-cap-clear/flags/61-bit/encoder-untouched theorems + concrete witnesses + 96 real-production mutants + 500K fuzz).
+# Verify lib/tar_checked Lean 4.36.0 proofs (zero-drift 89-root extraction + universal Tar-Slip CVE-2007-4559/symlink-escape/checksum/octal-base256/PAX-anti-smuggling-size-desync/index-reuse/invalid-cap-clear/flags/61-bit/encoder-untouched theorems + concrete witnesses + 97 real-production mutants + 500K fuzz).
 TAR_MUTANT_JOBS ?= 16
 verify-tar-checked: build/alien-compiler build/alien build/alien-lean build/alien-run
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)"; \
@@ -3670,7 +3670,7 @@ verify-lz4-checked: build/alien-compiler build/alien build/alien-lean build/alie
 # Checked RFC 9639 FLAC framing, metadata block chain & CRC-8 frame-sync audio codec Lean 4.36.0 files (52-root mechanical alien-lean extraction + FLAC proofs; referenced by verify-flac-checked).
 FLAC_CHECKED_LEAN_FILES := bench/verify/flac_checked/FlacCheckedExtracted.lean bench/verify/flac_checked/FlacCheckedProof.lean
 
-# Verify lib/flac_checked Lean 4.36.0 proofs (zero-drift 52-root extraction + universal flags/meta-hygiene/magic/STREAMINFO/meta-chain/SEEKTABLE/VORBIS_COMMENT/PICTURE/CUESHEET/APPLICATION/UTF-8/frame-sync-CRC8/CRC16/error-hygiene/flac-valid/encoder-untouched theorems + 4 concrete witnesses + 100 real-production mutants + 500K fuzz).
+# Verify lib/flac_checked Lean 4.36.0 proofs (zero-drift 52-root extraction + universal flags/meta-hygiene/magic/STREAMINFO/meta-chain/SEEKTABLE/VORBIS_COMMENT/PICTURE/CUESHEET/APPLICATION/UTF-8/frame-sync-CRC8/CRC16/error-hygiene/flac-valid/encoder-untouched theorems + 4 concrete witnesses + 101 real-production mutants + 500K fuzz).
 FLAC_MUTANT_JOBS ?= 16
 verify-flac-checked: build/alien-compiler build/alien build/alien-lean build/alien-run
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)"; \

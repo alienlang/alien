@@ -186,4 +186,7 @@
     ("T95_clear_slots_zero_instead_neg1" "tar_index_entries_reuse_no_stale_rows"
       "(clear-i64-loop (put-i64 out i -1) (+ i 1) (- rem 1))" "(clear-i64-loop (put-i64 out i 0) (+ i 1) (- rem 1))")
     ("T96_clear_slots_skip_first" "tar_index_entries_reuse_no_stale_rows"
-      "(if (<= rem 0) out (clear-i64-loop out start-slot rem))" "(if (<= rem 0) out (clear-i64-loop out (+ start-slot 1) (- rem 1)))"))))
+      "(if (<= rem 0) out (clear-i64-loop out start-slot rem))" "(if (<= rem 0) out (clear-i64-loop out (+ start-slot 1) (- rem 1)))")
+    ("T97_invalid_args_code_m3" "witness_err_neg1_invalid_args"
+      "(< max-total-bytes 0) (> max-total-bytes (max-fixnum)))\n         (fail-out out ebase max-entries -1))"
+      "(< max-total-bytes 0) (> max-total-bytes (max-fixnum)))\n         (fail-out out ebase max-entries -3))"))))

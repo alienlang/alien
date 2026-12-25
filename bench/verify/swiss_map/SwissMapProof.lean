@@ -332,7 +332,12 @@ theorem simd16_msb_mask_exact (ctrl : Nat -> Nat) (base : Nat) (hv : ValidCtrlGr
   refine And.intro hsp.1 (And.intro (fun j hj => ?_) (fun j hj => by rw [hsp.2 j, decide_eq_false (by omega)]; rfl))
   have hvj := hv j hj; have hlt : ctrl (base + j) < 256 := by rcases hvj with h | h | h <;> omega
   rw [hsp.2 j, Nat.mod_eq_of_lt hlt, decide_eq_true hj, Bool.true_and]
-  exact (ctrl_msb_iff_avail (ctrl (base + j)) hvj).2.1
+  -- evaluated on the shipped predicates, not through `ctrl_msb_iff_avail`, so a change to them fails this theorem
+  have hbytes : forall b : Fin 256, (b.val < 128 \/ b.val = 128 \/ b.val = 254) ->
+      (swiss_map_swiss_ctrl_msb_p_typed (b.val : Int) = true <->
+        swiss_map_swiss_ctrl_empty_p_typed (b.val : Int) = true \/
+        swiss_map_swiss_ctrl_deleted_p_typed (b.val : Int) = true) := by decide +kernel
+  exact hbytes (Fin.mk (ctrl (base + j)) hlt) hvj
 theorem simd16_deleted_mask_exact (ctrl : Nat -> Nat) (base : Nat) (hv : ValidCtrlGroup16 ctrl base) :
     let av := simdMsb16Mask ctrl base
     let em := simdEq16Mask ctrl base swiss_map_ctrl_empty_typed.toNat

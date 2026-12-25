@@ -348,7 +348,8 @@ private theorem dangerous_uri_returns_neg12 (buf : List Int) (colon : Int)
              show (0 : Int) + aU8VecLenTyped buf = aU8VecLenTyped buf by omega,
              hscan, show Not ((0 : Int) < 0) by omega, hcol, show Not (colon < 0) by omega,
              hcls, show (-12 : Int) < 0 by omega, reduceDIte]
-  exact meta_fail_rc uri_checked_uri_meta_new_typed (by rw [meta_new_len]; omega) (-12)
+  -- `rw`, not `exact`: a changed code then fails at once instead of timing out in unification
+  rw [meta_fail_rc uri_checked_uri_meta_new_typed (by rw [meta_new_len]; omega) (-12)]
 
 /-- Universal Dangerous-Scheme Impossibility: for any valid non-empty span (`n != 0`, `1 <= max-uri-len`,
     `n <= max-uri-len`), valid `flags`, all `allowed-scheme-mask`, a clean illegal-byte scan (`scan-illegal >= 0`),

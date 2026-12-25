@@ -945,30 +945,6 @@ private theorem adam7_spec_ge_two (w h bpp : Int) (hw : 1 <= w) (hh : 1 <= h) (h
     omega
   unfold adam7DecodedBytesSpec; omega
 
-private theorem decoded_adam7_eq_spec (w h ct bd : Int) (hw1 : 1 <= w) (hw2 : w <= 2147483647)
-    (hh1 : 1 <= h) (hh2 : h <= 2147483647) (hbpp1 : 1 <= png_checked_png_bpp_typed ct bd) :
-    png_checked_png_decoded_bytes_typed w h ct bd 1 =
-      (if adam7DecodedBytesSpec w h (png_checked_png_bpp_typed ct bd) <= png_checked_max_fixnum_typed
-       then adam7DecodedBytesSpec w h (png_checked_png_bpp_typed ct bd) else -1) := by
-  have hc : (decide (w < 1) || decide (w > 2147483647) || decide (h < 1) || decide (h > 2147483647) ||
-      decide (png_checked_png_bpp_typed ct bd < 1)) = false := by
-    simp only [Bool.or_eq_false_iff, decide_eq_false_iff_not]; omega
-  unfold png_checked_png_decoded_bytes_typed; dsimp only
-  simp only [hc, Bool.false_eq_true, Int.reduceEq, reduceDIte]
-  have := adam7_pass_bytes_nonneg w h _ 0 8 0 8 hbpp1; have := adam7_pass_bytes_nonneg w h _ 4 8 0 8 hbpp1
-  have := adam7_pass_bytes_nonneg w h _ 0 4 4 8 hbpp1; have := adam7_pass_bytes_nonneg w h _ 2 4 0 4 hbpp1
-  have := adam7_pass_bytes_nonneg w h _ 0 2 2 4 hbpp1; have := adam7_pass_bytes_nonneg w h _ 1 2 0 2 hbpp1
-  have h1 := add_adam7_pass_eq_spec 0 w h (png_checked_png_bpp_typed ct bd) 0 8 0 8 (by omega) hbpp1 (by omega)
-    (by omega)
-  rw [ite_eq_left (by decide)] at h1
-  rw [h1, add_adam7_pass_eq_spec _ w h _ 4 8 0 8 (by omega) hbpp1 (by omega) (by omega),
-    add_adam7_pass_eq_spec _ w h _ 0 4 4 8 (by omega) hbpp1 (by omega) (by omega),
-    add_adam7_pass_eq_spec _ w h _ 2 4 0 4 (by omega) hbpp1 (by omega) (by omega),
-    add_adam7_pass_eq_spec _ w h _ 0 2 2 4 (by omega) hbpp1 (by omega) (by omega),
-    add_adam7_pass_eq_spec _ w h _ 1 2 0 2 (by omega) hbpp1 (by omega) (by omega),
-    add_adam7_pass_eq_spec _ w h _ 0 1 1 2 (by omega) hbpp1 (by omega) (by omega)]
-  unfold adam7DecodedBytesSpec; simp only [Int.zero_add]
-
 /-- Universal Theorem 20: exact equivalence between `png-decoded-bytes w h ct bd 1` and the
     independent mathematical 7-pass RFC 2083 Adam7 specification `adam7DecodedBytesSpec`
     for ALL valid `1 <= w <= 2147483647`, `1 <= h <= 2147483647`, and valid `(ct, bd)`
@@ -994,7 +970,29 @@ theorem png_adam7_decoded_bytes_exact_spec
   have hb := (png_ct_bd_exhaustive_matrix_and_bpp ct bd).2.2.1 hvalid
   have hm := (png_ct_bd_exhaustive_matrix_and_bpp ct bd).1.mp hvalid
   have hspec := adam7_spec_ge_two w h (png_checked_png_bpp_typed ct bd) hw1 hh1 hb.1
-  have hexact := decoded_adam7_eq_spec w h ct bd hw1 hw2 hh1 hh2 hb.1
+  have hbpp1 := hb.1
+  -- proved here, not in a lemma, so that a change to `png-decoded-bytes` fails this theorem itself
+  have hexact : png_checked_png_decoded_bytes_typed w h ct bd 1 =
+        (if adam7DecodedBytesSpec w h (png_checked_png_bpp_typed ct bd) <= png_checked_max_fixnum_typed
+         then adam7DecodedBytesSpec w h (png_checked_png_bpp_typed ct bd) else -1) := by
+    have hc : (decide (w < 1) || decide (w > 2147483647) || decide (h < 1) || decide (h > 2147483647) ||
+        decide (png_checked_png_bpp_typed ct bd < 1)) = false := by
+      simp only [Bool.or_eq_false_iff, decide_eq_false_iff_not]; omega
+    unfold png_checked_png_decoded_bytes_typed; dsimp only
+    simp only [hc, Bool.false_eq_true, Int.reduceEq, reduceDIte]
+    have := adam7_pass_bytes_nonneg w h _ 0 8 0 8 hbpp1; have := adam7_pass_bytes_nonneg w h _ 4 8 0 8 hbpp1
+    have := adam7_pass_bytes_nonneg w h _ 0 4 4 8 hbpp1; have := adam7_pass_bytes_nonneg w h _ 2 4 0 4 hbpp1
+    have := adam7_pass_bytes_nonneg w h _ 0 2 2 4 hbpp1; have := adam7_pass_bytes_nonneg w h _ 1 2 0 2 hbpp1
+    have h1 := add_adam7_pass_eq_spec 0 w h (png_checked_png_bpp_typed ct bd) 0 8 0 8 (by omega) hbpp1 (by omega)
+      (by omega)
+    rw [ite_eq_left (by decide)] at h1
+    rw [h1, add_adam7_pass_eq_spec _ w h _ 4 8 0 8 (by omega) hbpp1 (by omega) (by omega),
+      add_adam7_pass_eq_spec _ w h _ 0 4 4 8 (by omega) hbpp1 (by omega) (by omega),
+      add_adam7_pass_eq_spec _ w h _ 2 4 0 4 (by omega) hbpp1 (by omega) (by omega),
+      add_adam7_pass_eq_spec _ w h _ 0 2 2 4 (by omega) hbpp1 (by omega) (by omega),
+      add_adam7_pass_eq_spec _ w h _ 1 2 0 2 (by omega) hbpp1 (by omega) (by omega),
+      add_adam7_pass_eq_spec _ w h _ 0 1 1 2 (by omega) hbpp1 (by omega) (by omega)]
+    unfold adam7DecodedBytesSpec; simp only [Int.zero_add]
   refine And.intro (by rw [hb.2.2]; grind) (And.intro hspec (And.intro hexact (fun hmd => ?_)))
   rw [hexact]; generalize adam7DecodedBytesSpec w h (png_checked_png_bpp_typed ct bd) = sp at hspec |-
   by_cases h1 : sp <= png_checked_max_fixnum_typed

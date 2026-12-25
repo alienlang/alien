@@ -322,4 +322,64 @@
     ("K63_non_load_validated" "witness_kernel_positive_flanked_and_pos"
       "(if (not (= (kimg-u32 buf base i 0) 1))\n      0" "(if nil\n      0")
     ("K64_base_drops_pos" "witness_kernel_positive_flanked_and_pos"
-      "(kimg-scan buf (+ pos (read-u32 buf (+ pos 32) nil))" "(kimg-scan buf (read-u32 buf (+ pos 32) nil)"))))
+      "(kimg-scan buf (+ pos (read-u32 buf (+ pos 32) nil))" "(kimg-scan buf (read-u32 buf (+ pos 32) nil)")
+    ("E101_entry_read_from_phoff" "elf64_validate_after_ehdr"
+      "(e-machine (read-u16 buf (+ pos 18) be))\n                  (e-entry (read-u64-at buf (+ pos 24) be))"
+      "(e-machine (read-u16 buf (+ pos 18) be))\n                  (e-entry (read-u64-at buf (+ pos 32) be))")
+    ("E102_meta_rc_reads_slot_2" "elf64_validate_of_phdr_fail"
+      "(if (< (i64-vec-len meta) 14) -1 (get-i64 meta 0))" "(if (< (i64-vec-len meta) 14) -1 (get-i64 meta 2))")
+    ("E103_meta_rc_rejects_14_slots" "elf64_validate_of_shdr_fail"
+      "(if (< (i64-vec-len meta) 14) -1 (get-i64 meta 0))" "(if (< (i64-vec-len meta) 15) -1 (get-i64 meta 0))")
+    ("E104_meta_rc_slot_gets_type" "elf64_validate_of_all_ok" "(put-i64 meta 0 s0)" "(put-i64 meta 0 s1)")
+    ("E105_bad_args_code_m2" "witness_err_neg1_args_flags_caps"
+      "(< max-shdrs 0) (> max-shdrs 65535))\n      -1" "(< max-shdrs 0) (> max-shdrs 65535))\n      -2")
+    ("E106_shstrndx_code_m4" "witness_err_neg5_table_oob_shstrndx_and_u64_overflow"
+      "((if (= e-shnum 0) (not (= e-shstrndx 0)) (>= e-shstrndx e-shnum)) -5)"
+      "((if (= e-shnum 0) (not (= e-shstrndx 0)) (>= e-shstrndx e-shnum)) -4)")
+    ("E107_exec_stack_code_m8" "witness_err_neg7_gnu_stack_and_gnu_relro"
+      "((or (< p-flags 0) (> p-flags 7) (and (not (bit-set? flags 1)) (bit-set? p-flags 1))) -7)"
+      "((or (< p-flags 0) (> p-flags 7) (and (not (bit-set? flags 1)) (bit-set? p-flags 1))) -8)")
+    ("E108_load_align_code_m9" "witness_err_neg8_p_align_and_congruence"
+      "(wx-forbidden? p-flags flags)) -7)\n      ((not (load-align-ok? p-vaddr p-offset p-align)) -8)"
+      "(wx-forbidden? p-flags flags)) -7)\n      ((not (load-align-ok? p-vaddr p-offset p-align)) -9)")
+    ("E109_interp_relative_ok" "witness_err_neg11_pt_interp_security"
+      "((not (= (get-u8 buf start) 47)) nil)" "((not (= (get-u8 buf start) 47)) (> filesz 2))")
+    ("E110_shdr_oob_code_m12" "witness_err_neg13_shdr_security"
+      "((and (not (= sh-type 8)) (or (> sh-offset n) (> sh-size (- n sh-offset)))) -13)"
+      "((and (not (= sh-type 8)) (or (> sh-offset n) (> sh-size (- n sh-offset)))) -12)")
+    ("K65_read_u32_le_top_byte_2x" "kimg_read_u32_limb"
+      "(+ (+ (+ b0 (* b1 256)) (* b2 65536)) (* b3 16777216))"
+      "(+ (+ (+ b0 (* b1 256)) (* b2 65536)) (* b3 33554432))")
+    ("K66_kimg_u32_doubled" "kimg_u32_limb"
+      "(read-u32 buf (+ (+ base (* i 56)) fo) nil))" "(* 2 (read-u32 buf (+ (+ base (* i 56)) fo) nil)))")
+    ("K67_bit1_inverted" "kimg_bit1_spec" "(1 (= (mod mask 2) 1))" "(1 (= (mod mask 2) 0))")
+    ("K68_bit2_inverted" "kimg_bit2_spec" "(2 (= (mod (/ mask 2) 2) 1))" "(2 (= (mod (/ mask 2) 2) 0))")
+    ("K69_bit4_inverted" "kimg_bit4_spec" "(4 (= (mod (/ mask 4) 2) 1))" "(4 (= (mod (/ mask 4) 2) 0))")
+    ("K70_read_u16_le_negative" "kimg_read_u16_nonneg" "(+ b0 (* b1 256)))))" "(+ b0 (* b1 -256)))))")
+    ("K71_phoff_inside_ehdr_ok" "elf64_kernel_valid_ehdr" "(< phoff 64) (> phoff n)" "(< phoff 0) (> phoff n)")
+    ("K72_filesz_le_memsz_dropped" "elf64_kernel_load_filesz_le_memsz"
+      "((or (and (= mhi 0) (= mlo 0)) (not (kimg-le? fhi flo mhi mlo))) -6)" "((and (= mhi 0) (= mlo 1)) -6)")
+    ("K73_file_range_4k_slack" "elf64_kernel_load_file_range"
+      "((not (kimg-file-in? n ohi olo fhi flo)) -7)" "((not (kimg-file-in? (+ n 4096) ohi olo fhi flo)) -7)")
+    ("K74_align_min_1024" "elf64_kernel_load_granule_alignment"
+      "((or (not (= ahi 0)) (< alo 4096)" "((or (not (= ahi 0)) (< alo 1024)")
+    ("K75_wx_without_read_allowed" "elf64_kernel_load_wx"
+      "((or (> pf 7) (and (bit-set? pf 2) (bit-set? pf 1))) -9)"
+      "((or (> pf 7) (and (bit-set? pf 4) (bit-set? pf 2) (bit-set? pf 1))) -9)")
+    ("K76_va_last_page_cap_2x" "elf64_kernel_load_rounded_spans_no_wrap"
+      "((> vl (kimg-max-page)) -10)" "((> vl (* 2 (kimg-max-page))) -10)")
+    ("K77_pa_low_cap_2x" "elf64_kernel_load_low_pa"
+      "((or (< ps 1) (> pl (kimg-low-max-page mach))) -13)"
+      "((or (< ps 1) (> pl (* 2 (kimg-low-max-page mach)))) -13)")
+    ("K78_va_pairs_share_edge_page" "elf64_kernel_va_page_disjoint"
+      "((and (<= vs1 vl2) (<= vs2 vl1)) -14)" "((and (< vs1 vl2) (<= vs2 vl1)) -14)")
+    ("K79_pa_pairs_share_edge_page" "elf64_kernel_pa_page_disjoint"
+      "((and (<= ps1 pl2) (<= ps2 pl1)) -15)" "((and (<= ps1 pl2) (< ps2 pl1)) -15)")
+    ("K80_va_pairs_share_other_edge" "elf64_kernel_wx_no_shared_page"
+      "((and (<= vs1 vl2) (<= vs2 vl1)) -14)" "((and (<= vs1 vl2) (< (+ vs2 1) vl1)) -14)")
+    ("K81_low_pa_code_m12" "witness_kernel_neg_low_pa"
+      "((or (< ps 1) (> pl (kimg-low-max-page mach))) -13)" "((or (< ps 1) (> pl (kimg-low-max-page mach))) -12)")
+    ("K82_file_range_code_m6" "witness_kernel_neg_filesz_memsz_file_range"
+      "((not (kimg-file-in? n ohi olo fhi flo)) -7)" "((not (kimg-file-in? n ohi olo fhi flo)) -6)")
+    ("K83_accept_length_overflows_i61" "elf64_kernel_boxed_root_eq_typed"
+      "(if (< rc 0) rc n)" "(if (< rc 0) rc (+ n 1152921504606846975))"))))

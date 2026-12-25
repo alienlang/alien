@@ -325,7 +325,7 @@ If you already have a native `build/alien-compiler` (or set `BOOTSTRAP_BIN=/path
     reused-metadata/nonzero-offset `-into` span bounds from concrete witness theorems for
     percent-encoding grammar, IPv4/IPv6-only/LDH/port examples, all 15 error codes `-1..-15`,
     end-to-end validation, and canonical percent + origin URI checked encoder 12-slot metadata
-    round-trip recovery; 75/75 mutants killed).
+    round-trip recovery; 88/88 mutants killed).
   - `verify-pem-checked` and `verify-x509-checked` pin Lean 4.36.0 and verify zero-drift mechanical
     `alien-lean` extraction, Init-only proofs, and target-pinned real-production semantic mutant suites for
     [`lib/pem_checked.aln`](../lib/pem_checked.aln) (93 roots, 41 public / 75 total theorems including 4
@@ -393,7 +393,7 @@ If you already have a native `build/alien-compiler` (or set `BOOTSTRAP_BIN=/path
     `Content-Type` boundary extraction,
     path-traversal/duplicate-CD/`obs-fold`/CTE/bare-CRLF/64-vs-65-byte-delim-LWS/preamble/epilogue/part-count/size-cap/RFC-5987
     rejections, stale table clearing, bounded body scanning, and canonical encoder round-trips &
-    boundary-injection rejection `-14`; 93/93 non-equivalent mutants killed).
+    boundary-injection rejection `-14`; 96/96 non-equivalent mutants killed).
   - `verify-ssh-checked` and `verify-elf-checked` pin Lean 4.36.0 and verify zero-drift mechanical
     `alien-lean` extraction, Init-only proofs, and target-pinned real-production semantic mutant suites for
     [`lib/ssh_checked.aln`](../lib/ssh_checked.aln) (103 roots, 54 public / 67 total theorems separating
@@ -420,7 +420,7 @@ If you already have a native `build/alien-compiler` (or set `BOOTSTRAP_BIN=/path
     `p_offset % p_align` and `p_paddr` page-offset congruence, no-wrap page-rounded spans, canonical 48-bit
     VA halves, low PA range, W^X, VA and `p_paddr` page disjointness, file-backed `PF_R|PF_X` entry, 61-bit
     fixnum safety of every limb intermediate, and boxed `AVal` root to typed root correspondence) with
-    positive 1/2/3-load low/high-half x86-64 and AArch64 kernel witnesses; 167/167 non-equivalent mutants
+    positive 1/2/3-load low/high-half x86-64 and AArch64 kernel witnesses; 196/196 non-equivalent mutants
     killed).
   - `verify-png-checked` pins Lean 4.36.0 and verifies zero-drift mechanical `alien-lean` extraction (53/53
     typed roots, `0` `AValModel`, `0` `eval*_eq`), Init-only proofs, and target-pinned real-production
@@ -435,7 +435,7 @@ If you already have a native `build/alien-compiler` (or set `BOOTSTRAP_BIN=/path
     including 1-entry PLTE and sticky `has-trns`, unknown critical chunk and duplicate IHDR rejection,
     ancillary bomb/DoS caps and cap monotonicity, wrapper propagation, and error-unchanged encoder
     destination safety from 1 concrete end-to-end 1x1 RGBA8 `0xAA`-buffer encoder->`png-validate-into`
-    witness; 101/101 strictly non-equivalent mutants killed).
+    witness; 102/102 strictly non-equivalent mutants killed).
   - `verify-tar-checked` and `verify-zip-checked` pin Lean 4.36.0 and verify zero-drift mechanical
     `alien-lean` extraction, Init-only proofs (`0 eval*_eq`; companion `*Proof.lean` files carry `0`
     `AValModel` references while generated `*Extracted.lean` carry `variable [AValModel]` for byte-vector
@@ -449,7 +449,7 @@ If you already have a native `build/alien-compiler` (or set `BOOTSTRAP_BIN=/path
     error-unchanged destination safety from 15 fixed witness theorems for all 14 error codes `-1..-14`,
     valid archives/symlinks/PAX, and canonical header/EOF encode -> validate -> index round-trips;
     opt-in `FLAG-ALLOW-TRAILING` permits bytes after the 2x512-byte EOF trailer, so callers enabling it must
-    ignore or bound bytes past `meta[1]`; 96/96 non-equivalent mutants killed) and
+    ignore or bound bytes past `meta[1]`; 97/97 non-equivalent mutants killed) and
     [`lib/zip_checked.aln`](../lib/zip_checked.aln) (80 roots, 48 public / 78 total theorems,
     including 13 `*_aval_bridge` theorems, separating 16
     universal proof theorems + 8 extracted `*_spec` termination theorems for PKZIP / ZIP64 flags/meta
@@ -634,8 +634,8 @@ If you already have a native `build/alien-compiler` (or set `BOOTSTRAP_BIN=/path
   - `verify-flac-checked` pins Lean 4.36.0 and verifies zero-drift mechanical `alien-lean` extraction (52/52
     typed roots; companion `*Proof.lean` carries `0` `AValModel` and `0 eval*_eq`, while generated
     `*Extracted.lean` carries `variable [AValModel]` for byte-vector builtins), Init-only proofs,
-    500,000-iteration decorrelated differential/property fuzzing (`0` violations), and 100/100 target-pinned
-    real-production semantic mutants KILLED across 22 proof-module public theorems on Lean 4.36.0 via
+    500,000-iteration decorrelated differential/property fuzzing (`0` violations), and 101/101 target-pinned
+    real-production semantic mutants KILLED across 23 proof-module public theorems on Lean 4.36.0 via
     [`flac mutants`](../bench/verify/flac_checked/mutants.sexp) for
     [`lib/flac_checked.aln`](../lib/flac_checked.aln) (52 roots, 39 public / 95 total theorems separating 19
     universal proof theorems + 11 extracted recursive-loop `*_spec` theorems + 5 `*_aval_bridge` theorems whose termination is checked by

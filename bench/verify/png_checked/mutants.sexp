@@ -223,4 +223,6 @@
     ("P91_enc_drop_idat_filter_zero" "png_encode_1x1_rgba_roundtrip_and_0xAA_hygiene"
       "(+ p 47) 255) (+ p 48) 0))" "(+ p 47) 255) (+ p 48) 1))")
     ("P92_enc_adler_s1_corrupt" "png_encode_1x1_rgba_roundtrip_and_0xAA_hygiene"
-      "(s1 (+ (+ (+ (+ 1 r) g) b) a))" "(s1 (+ (+ (+ (+ 2 r) g) b) a))"))))
+      "(s1 (+ (+ (+ (+ 1 r) g) b) a))" "(s1 (+ (+ (+ (+ 2 r) g) b) a))")
+    ("P102_adam7_pass7_y0_zero" "png_adam7_decoded_bytes_exact_spec"
+      "(add-adam7-pass a6 w h bpp 0 1 1 2)" "(add-adam7-pass a6 w h bpp 0 1 0 2)"))))

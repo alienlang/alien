@@ -878,10 +878,8 @@ theorem witness_err_neg1_invalid_args :
     tar_checked_tar_validate_typed (sparseBuf 1024 (fun _ => 0)) 0 1024 16 8 4096 4096 = -1 /\
     tar_checked_tar_validate_typed (sparseBuf 1024 (fun _ => 0)) 0 2048 0 8 4096 4096 = -1 /\
     tar_checked_tar_validate_typed (sparseBuf 1024 (fun _ => 0)) 0 1024 0 0 4096 4096 = -1 := by
-  have h := tar_validate_bad_flags_and_bounds_rejected (sparseBuf 1024 (fun _ => 0)) 0
-  rw [sparseBuf_len] at h
-  exact And.intro ((h 1024 16 8 4096 4096).1 (by omega)).1
-    (And.intro ((h 2048 0 8 4096 4096).1 (by omega)).1 ((h 1024 0 0 4096 4096).1 (by omega)).1)
+  -- evaluates the validator: a corollary of the general rejection theorem could not fail on its own
+  rw [sparseBuf_eq]; decide +kernel
 
 /-- Concrete witness for error `-2` (truncated `< 1024` B archive, short EOF block,
     and truncated data span). -/

@@ -193,4 +193,6 @@
     ("FL99_crc8_poly_m0_corrupt" "witness_rfc9639_crc8_crc16_check_vectors"
       "(m0 (fxand (fx- 0 (fxand x 1)) 7))" "(m0 (fxand (fx- 0 (fxand x 1)) 6))")
     ("FL100_crc16_poly_m0_corrupt" "witness_rfc9639_crc8_crc16_check_vectors"
-      "(m0 (fxand (fx- 0 (fxand x 1)) 32773))" "(m0 (fxand (fx- 0 (fxand x 1)) 32772))"))))
+      "(m0 (fxand (fx- 0 (fxand x 1)) 32773))" "(m0 (fxand (fx- 0 (fxand x 1)) 32772))")
+    ("FL101_metadata_only_rc_zero" "flac_validate_into_error_hygiene_universal"
+      "((= audio-off end) m1)" "((= audio-off end) (put-i64 m1 0 0))"))))
