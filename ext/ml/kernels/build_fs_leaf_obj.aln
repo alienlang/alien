@@ -1140,9 +1140,7 @@
                     (list (list "ext/ml/kernels/rt_cublas_leaves.aln"
                                 "xa-cb-layout-src,xa-cb-core-src"
                                 "rt_cublas_leaves.o" p)
-                          (list "ext/ml/kernels/rt_cublaslt_leaves.aln"
-                                "xa-lt-layout-src,xa-lt-parse-src,xa-lt-plan-src,xa-lt-cache-src,xa-lt-lease-src"
-                                "rt_cublaslt_leaves.o" p)
+                          (list "ext/ml/kernels/rt_cublaslt_leaves.aln" "auto" "rt_cublaslt_leaves.o" p)
                           (list "ext/ml/kernels/rt_cublaslt_fp8_leaves.aln"
                                 "xa-fp8-layout-src,xa-fp8-util-src,xa-fp8-plan-src,xa-fp8-tune-src"
                                 "rt_cublaslt_fp8_leaves.o" p)

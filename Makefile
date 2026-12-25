@@ -1870,7 +1870,7 @@ $(ML_BIO_LEAVES_O): $(ML_RT_DIR)/kernels/rt_bulk_io_leaves.aln $(ML_W3_LEAF_DEPS
 $(ML_CB_LEAVES_O): $(ML_RT_DIR)/kernels/rt_cublas_leaves.aln $(ML_W3_LEAF_DEPS)
 	$(call ML_BUILD_W3_LEAF_CMD,xa-cb-layout-src xa-cb-core-src)
 $(ML_LT_LEAVES_O): $(ML_RT_DIR)/kernels/rt_cublaslt_leaves.aln $(ML_W3_LEAF_DEPS)
-	$(call ML_BUILD_W3_LEAF_CMD,xa-lt-layout-src xa-lt-parse-src xa-lt-plan-src xa-lt-cache-src xa-lt-lease-src)
+	$(call ML_BUILD_W3_LEAF_CMD,auto)
 $(ML_FP8_LEAVES_O): $(ML_RT_DIR)/kernels/rt_cublaslt_fp8_leaves.aln $(ML_W3_LEAF_DEPS)
 	$(call ML_BUILD_W3_LEAF_CMD,xa-fp8-layout-src xa-fp8-util-src xa-fp8-plan-src xa-fp8-tune-src)
 $(ML_FP4_LEAVES_O): $(ML_RT_DIR)/kernels/rt_cublaslt_fp4_leaves.aln $(ML_W3_LEAF_DEPS)

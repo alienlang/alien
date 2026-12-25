@@ -110,8 +110,8 @@
          (nm (sh/which "nm"))
          (_nm (check! (not (null nm)) "nm tool required for shared-library symbol leak audit"))
          (leaf-syms (collect-leaf-globals (str nm) darwin objs nil))
-         (_nchk (check! (fx= (length leaf-syms) 61)
-                        (cat "expected 61 defined W3B leaf globals, got " (str (length leaf-syms)))))
+         (_nchk (check! (fx= (length leaf-syms) 76)
+                        (cat "expected 76 defined W3B leaf globals, got " (str (length leaf-syms)))))
          (ar (find-tool "alien-run"))
          (adir (sh/path-join tmp "so_audit"))
          (_md (sh/mkdir-p adir))
@@ -335,7 +335,7 @@
       "    (print \"[OK] Direct C-ABI FP8 leaves (14 fp8_as_* functions)\") t))")
     "\n"))
 
-;; Direct C-ABI driver part 4: tests for all 33 lt_as_* leaves (including overflow/bounds guards).
+;; Direct C-ABI driver part 4: tests for the original 33 lt_as_* leaves (including overflow/bounds guards).
 (def- driver-lt-src () -> str
   (string-join
     (list
@@ -426,11 +426,111 @@
       "static inline CUresult rt_cuda_sm90a_dense_fp8_gemm(RtState *s, CUdeviceptr a, CUdeviceptr b, CUdeviceptr d, CUdeviceptr sa, CUdeviceptr sb, int64_t m, int64_t n, int64_t k, float al) { (void)s;(void)a;(void)b;(void)d;(void)sa;(void)sb;(void)m;(void)n;(void)k;(void)al; return (CUresult)1; }")
     "\n"))
 
+;; Compare trial actions to a straight-line driver trace. Inject a failure at every possible dispatch point.
+(def- trial-parity-src () -> str
+  (string-join
+    (list
+      "#define MUT(x) (uint8_t *)&(x),sizeof(x)"
+      "#define SRC(x) (const uint8_t *)&(x),sizeof(x)"
+      "static void trial_parity(void) {"
+      "  for (int plain=0; plain<2; ++plain) for (int w=0; w<=2; ++w)"
+      "  for (int n=1; n<=5; ++n) for (int r=1; r<=4; ++r) {"
+      "    if (n==4) continue;"
+      "    int64_t st[7]={w,n,r,plain}, copy[7]; int ops[64]={1}, len=1;"
+      "    for(int i=0;i<w;i++){ ops[len++]=2; ops[len++]=3; }"
+      "    for(int i=0;i<n;i++){"
+      "      ops[len++]=2; ops[len++]=4; for(int j=0;j<r;j++) ops[len++]=3;"
+      "      if(plain) ops[len++]=5; ops[len++]=6; ops[len++]=7; ops[len++]=8;"
+      "    }"
+      "    int inflight=0, sample=0;"
+      "    for(int i=0;i<len;i++) {"
+      "      int op=ops[i]; assert(lt_as_trial_step(MUT(st),0)==op && st[5]==sample);"
+      "      int fault=plain?-1:-2; if(op==1||op==2||op==5) fault=!plain&&inflight?-3:0;"
+      "      memcpy(copy,st,sizeof st); assert(lt_as_trial_step(MUT(copy),-1)==fault);"
+      "      if(op==7||op==8||op==3){"
+      "        memcpy(copy,st,sizeof st); int special=op==3?15:1;"
+      "        assert(lt_as_trial_step(MUT(copy),special)==(plain||op==7?0:-2));"
+      "      }"
+      "      if(!plain && op==8 && !sample){ memcpy(copy,st,sizeof st); assert(!lt_as_trial_step(MUT(copy),2)); }"
+      "      if(op==3) inflight=1; if(op==7) inflight=0; if(op==8) sample++;"
+      "    }"
+      "    assert(lt_as_trial_step(MUT(st),0)==9 && !lt_as_trial_step(MUT(st),0));"
+      "  }"
+      "  int64_t bad[7]={0,5,1,0,7,5}; assert(!lt_as_trial_step(MUT(bad),0));"
+      "  assert(!lt_as_trial_step(NULL,56,0) && !lt_as_trial_step((uint8_t*)bad,55,0));"
+      "  for(int f=0; f<32; ++f) for(int r=-1;r<=2;r++) for(unsigned t=0;t<=4;t++){"
+      "    RtLtEntry e={.has_det_algo=f&1,.prefer_classic=f&2,.workspace_size=f&4,.det_workspace_size=f&8,.tune_tries=t};"
+      "    int det=f>>4, use=det&&e.has_det_algo, ws=use?e.det_workspace_size:e.workspace_size;"
+      "    int expected=(!det&&e.prefer_classic)+2*!!ws+4*use;"
+      "    assert(lt_as_plain_action(MUT(e),det,r)==expected && e.tune_tries==t+(r==2));"
+      "    assert(e.tune_done==(r==0||(r==2&&t>=2)));"
+      "  }"
+      "}")
+    "\n"))
+
+;; Exercise the production struct layout at the C boundary, including all representative masks and alignments.
+(def- table-parity-src () -> str
+  (string-join
+    (list
+      "static void table_parity(void) {"
+      "  static struct RtCublasLt lt; RtLtKey key={.m=13,.n=29,.k=11,.dtype=DT_BF16,.ep=RT_LT_NONE};"
+      "  for(int f=0;f<32;f++){"
+      "    RtLtKey k=key; k.ta=f&1; k.tb=!!(f&2); k.lda=(f&4)?88:0; k.ldb=(f&8)?77:0; k.ldc=(f&16)?66:0;"
+      "    assert(lt_as_pack_key(MUT(k)) && k.lda==((f&4)?88:k.ta?k.m:k.k));"
+      "    assert(k.ldb==((f&8)?77:k.tb?k.k:k.n) && k.ldc==((f&16)?66:k.n));"
+      "  }"
+      "  for(int i=0;i<=1024;i++) for(int j=0;j<4;j++)"
+      "    assert(lt_as_slot_fits(i,8,7,(j&1)?7:8,(j&2)?8:9)==(i&&i%256==0&&j==3));"
+      "  key=rt_lt_packed_defaults(key); RtLtCacheMeta meta={.key=key}; RtLtEntry *victim=NULL;"
+      "  assert(!rt_lt_plain_lookup(&lt,key,&victim) && victim==lt.plain_entries);"
+      "  lt.plain_entries[0]=(RtLtEntry){.used=9,.key=key}; lt.n_plain_entries=1;"
+      "  assert(rt_lt_plain_lookup(&lt,key,&victim)==lt.plain_entries);"
+      "  lt.entries[19]=(RtLtEntry){.used=1,.key=key,.op=(void*)1};"
+      "  assert(rt_lt_cache_lookup(&lt,key,&victim)==lt.entries+19);"
+      "  meta.key.m++; assert(lt_as_touch_sibling(MUT(lt.entries),MUT(meta),42)==19 && lt.entries[19].used==42);"
+      "  int ix=lt_as_touch_family(MUT(lt.fam),MUT(meta),5); assert(ix>=0 && ix<32);"
+      "  RtLtFamily *fam=lt.fam+ix; fam->tried=1; meta.key.m+=9; meta.key.lda++;"
+      "  assert(lt_as_touch_family(MUT(lt.fam),MUT(meta),6)==ix && fam->tried==1 && fam->used==6);"
+      "  for(unsigned mask=0; mask<131072; ++mask) {"
+      "    int b=0; while(b<17 && (mask&(1u<<b))) ++b; fam->tried=mask;"
+      "    RtLtKey k=key; k.ta=mask&1; k.dtype=(mask&2)?DT_F16:DT_F32;"
+      "    int x=lt_as_family_next(MUT(*fam),MUT(k),mask&4);"
+      "    if(b==17){ assert(x==-1); continue; }"
+      "    assert(x==b+256*((mask&6)==6?4:1) && k.m==(1<<b) && k.lda==(k.ta?k.m:k.k));"
+      "    assert(fam->tried==(mask|(1u<<b)));"
+      "  }"
+      "  RtLtHeuristic h[4]={0}; h[0].state=1; h[1].workspace_size=RT_LT_WORKSPACE_BYTES+1;"
+      "  h[2].workspace_size=RT_LT_WORKSPACE_BYTES; memset(&h[2].algo,42,64); memset(&h[3].algo,43,64);"
+      "  fam->warmed=131071; assert(!lt_as_family_commit(MUT(*fam),17,SRC(h),4));"
+      "  for(int b=0;b<17;b++){ assert(!lt_as_family_commit(MUT(*fam),b,SRC(h),2));"
+      "    assert(lt_as_family_commit(MUT(*fam),b,SRC(h),4) && !memcmp(&fam->algo[b],&h[2].algo,64)); }"
+      "  assert(fam->have==131071 && !fam->warmed); RtLtEntry entry={0};"
+      "  assert(lt_as_cache_fallback(MUT(entry),SRC(h),0,4) && entry.has_no_workspace_algo);"
+      "  assert(!memcmp(&entry.no_workspace_algo,&h[3].algo,64));"
+      "  RtLtHeuristic merged[4]={h[2]}; int count=1; rt_lt_merge_heuristics(merged,&count,4,h,4);"
+      "  assert(count==3 && !memcmp(&merged[2],&h[3],96));"
+      "  uint16_t ids[]={0,19,256,19}; RtLtCgScratch w; uint64_t rows[4][3];"
+      "  int64_t plan=lt_as_pending_layout(SRC(lt.entries),MUT(ids),4,4096,MUT(w));"
+      "  assert((plan&65535)==2 && ids[0]==19 && ids[1]==19 && (plan>>16)==w.total);"
+      "  assert(lt_as_scratch_slots(SRC(key),4096,4096,MUT(w),MUT(rows)));"
+      "  assert(rows[0][0]==4096 && rows[0][1]==143 && rows[0][2]==512 && rows[1][0]==4608 && rows[1][1]==319);"
+      "  assert(!lt_as_scratch_slots(SRC(key),-256,4096,MUT(w),MUT(rows)));"
+      "  assert(!lt_as_scratch_slots(SRC(key),4096,512,MUT(w),MUT(rows)));"
+      "  RtLtPlainCfg cfg; RtLtSelPlan sp; key.m=key.n=key.k=512; uint8_t arch[]=\"sm_100\";"
+      "  assert(lt_as_plain_search(SRC(key),arch,6,0,MUT(cfg)) && cfg.skip_classic && cfg.batch_reps==4);"
+      "  RtLtSelReq req={.count=2,.scratch_cap=1<<24,.key=key}; uint8_t opt[]={'1','0'};"
+      "  lt_as_trial_plan(MUT(req),0,opt,2,opt,1,MUT(sp)); assert(req.flags==48 && req.env_budget_ns==10000000);"
+      "  lt_as_trial_plan(MUT(req),0,opt,0,opt,2,MUT(sp)); assert(req.flags==0);"
+      "  assert(!lt_as_pack_key(NULL,48) && !lt_as_plain_search(NULL,48,arch,6,0,MUT(cfg)));"
+      "}")
+    "\n"))
+
 ;; C11 Clang trapping-UBSan host-integration & parity harness part 2.
 (def- ubsan-harness-p2 () -> str
   (string-join
     (list
       "int main(void) {"
+      "  trial_parity(); table_parity();"
       "  /* 1. O(1) clz lt_as_m_bucket parity vs naive shift loop. */"
       "  for (int m = 0; m <= 10000; ++m) {"
       "    int ref = 0; while (ref < 31 && (INT64_C(1) << ref) < (int64_t)m) ++ref;"
@@ -522,7 +622,7 @@
       "  puts(\"W3B_CLANG_UBSAN_OK\"); return 0; }" )
     "\n"))
 
-;; Seeded hostile C-ABI fuzz helper covering ALL 61 W3B leaves with SIGILL handler and alarm watchdog.
+;; Seeded hostile C-ABI fuzz helper covering all W3B leaves with SIGILL handler and alarm watchdog.
 (def- ubsan-fuzz-src () -> str
   (string-join
     (list
@@ -559,6 +659,13 @@
       "    (void)lt_as_family_find(b, l1, o, l2); (void)lt_as_family_warm_m(a, c, d); (void)lt_as_tbkt_of(a);"
       "    (void)lt_as_tbkt_remove(b, l1, a); (void)lt_as_tbkt_push(b, l1, a, c, d); (void)lt_as_tbkt_pick_gid(b, l1, o, l2, a, c);"
       "    (void)lt_as_scratch_grow_cap(a, c); (void)lt_as_spare_target(b, l1, a, c);"
+      "    (void)lt_as_slot_fits(a,c,d,a,c); (void)lt_as_pack_key(b,l1); (void)lt_as_find_entry(b,l1,o,l2,w,l3,a);"
+      "    (void)lt_as_touch_sibling(b,l1,o,l2,a); (void)lt_as_touch_family(b,l1,o,l2,c);"
+      "    (void)lt_as_family_next(b,l1,o,l2,d); (void)lt_as_family_commit(b,l1,a,o,l2,c);"
+      "    (void)lt_as_pending_layout(b,l1,o,l2,a,c,w,l3); (void)lt_as_scratch_slots(b,l1,a,c,w,l3,o,l2);"
+      "    (void)lt_as_append_heuristics(b,l1,a,c,o,l2,d,w,l3); (void)lt_as_cache_fallback(b,l1,o,l2,a,c);"
+      "    (void)lt_as_plain_action(b,l1,a,c); (void)lt_as_plain_search(b,l1,o,l2,d,w,l3);"
+      "    (void)lt_as_trial_plan(b,l1,a,o,l2,o,l2,w,l3); (void)lt_as_trial_step(w,l3,c);"
       "    (void)fp8_as_dtype_info(a); (void)fp8_as_epi_info(a); (void)fp8_as_qgemm_valid(a, c, d); (void)fp8_as_scratch_cap(a);"
       "    (void)fp8_as_find_u64(b, l1, a, c, d); (void)fp8_as_cache_lookup(b, l1, o, l2, w, l3); (void)fp8_as_aux_grid(b, l1, o, l2);"
       "    (void)fp8_as_post_epi_flags(b, l1); (void)fp8_as_plan_gemm(b, l1, o, l2); (void)fp8_as_tune_plan(a, c, d, w3b_pick(&seed), o, l2);"
@@ -586,7 +693,8 @@
     (check! (eq (car w8a) 'ok) (cat "build w8a leaves for W3B UBSan harness: " (str (cdr w8a))))
     (check! (eq (car w11) 'ok) (cat "build w11 leaves for W3B UBSan harness: " (str (cdr w11))))
     (check! (eq (car c9e) 'ok) (cat "build C9E leaves for W3B UBSan harness: " (str (cdr c9e))))
-    (write-file cpath (cat (ubsan-harness-p1) "\n" (ubsan-fuzz-src) "\n" (ubsan-harness-p2) "\n"))
+    (write-file cpath (cat (ubsan-harness-p1) "\n" (ubsan-fuzz-src) "\n" (trial-parity-src) "\n"
+                           (table-parity-src) "\n" (ubsan-harness-p2) "\n"))
     (let* ((cmd (append (list (str clang) "-std=c11" "-O2" "-ffp-contract=off" "-fno-fast-math"
                               "-Wall" "-Wextra" "-Werror" "-Wno-unused-function"
                               "-fsanitize=undefined" "-fsanitize-trap=undefined"
@@ -616,7 +724,7 @@
                   (build-and-audit-leaf! ar alien verifier "ext/ml/kernels/rt_cublas_leaves.aln"
                                          "xa-cb-layout-src,xa-cb-core-src" o-cb)
                   (build-and-audit-leaf! ar alien verifier "ext/ml/kernels/rt_cublaslt_leaves.aln"
-                                         "xa-lt-layout-src,xa-lt-parse-src,xa-lt-plan-src,xa-lt-cache-src,xa-lt-lease-src" o-lt)
+                                         "auto" o-lt)
                   (build-and-audit-leaf! ar alien verifier "ext/ml/kernels/rt_cublaslt_fp8_leaves.aln"
                                          "xa-fp8-layout-src,xa-fp8-util-src,xa-fp8-plan-src,xa-fp8-tune-src" o-fp8)
                   (build-and-audit-leaf! ar alien verifier "ext/ml/kernels/rt_cublaslt_fp4_leaves.aln"
