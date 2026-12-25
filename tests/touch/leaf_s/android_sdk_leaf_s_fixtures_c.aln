@@ -2,7 +2,66 @@
 
 (module android_sdk_leaf_s_fixtures_c
   (import str :as s)
-  (export add-reject-hook jvm-decoration-probe decoration-specs)
+  (export add-reject-hook jvm-decoration-probe decoration-specs asset-cases ime-stub view-stub)
+
+  ;; Exercise the byte interface directly, including embedded NULs invisible to strlen.
+  (def asset-cases () -> str
+    (cat
+      "  {\n"
+      "    const char *ok[] = {\"folder/name.png\", \"a/b/c\", \".hidden/file\", \"a.b/2.0.webp\", \"file\"};\n"
+      "    const char *bad[] = {\"\", \"/\", \"//a\", \"a//b\", \"b/\", \".\", \"..\", \"a/.\", \"a/..\",\n"
+      "      \"./b\", \"../b\",\n"
+      "      \"x/./b\", \"x/../b\", \"x\\\\b\", \"C:/x\", \"x:y\", \"a/\\177b\", \"a\\302\\205b\"};\n"
+      "    for (size_t j = 0; j < sizeof(ok)/sizeof(*ok); j++)\n"
+      "      assert(am_sdk_s_img_asset_op((const uint8_t *)ok[j], strlen(ok[j]), 4, 0, 0, 0, NULL) == 1);\n"
+      "    for (size_t j = 0; j < sizeof(bad)/sizeof(*bad); j++)\n"
+      "      assert(am_sdk_s_img_asset_op((const uint8_t *)bad[j], strlen(bad[j]), 4, 0, 0, 0, NULL) == 0);\n"
+      "    for (uint8_t c = 0; c < 32; c++) {\n"
+      "      uint8_t path[] = {'a', '/', 'b', c, 'c'};\n"
+      "      assert(am_sdk_s_img_asset_op(path, 5, 4, 0, 0, 0, NULL) == 0);\n"
+      "    }\n"
+      "    assert(am_sdk_s_img_asset_op(NULL, 1, 4, 0, 0, 0, NULL) == 0);\n"
+      "  }\n"))
+
+  ;; Record the actual editor and token; calling before window focus is a test failure, not a successful show.
+  (def ime-stub () -> str
+    (cat
+      "package android.view.inputmethod; import android.view.View;\n"
+      "public class InputMethodManager {\n"
+      "  public static final int SHOW_IMPLICIT = 1; public int shows, hides; public View shown;\n"
+      "  public boolean showSoftInput(View v, int flags) {\n"
+      "    if (!v.isAttachedToWindow() || !v.hasWindowFocus() || !v.isFocused() || !v.isEnabled()\n"
+      "        || flags != SHOW_IMPLICIT) throw new AssertionError(\"premature IME\");\n"
+      "    shows++; if (refusals > 0) { refusals--; return false; } shown = v; return true;\n"
+      "  }\n"
+      "  public int refusals;\n"
+      "  public boolean hideSoftInputFromWindow(Object token, int flags) {\n"
+      "    if (token == null || flags != 0) throw new AssertionError(\"invalid hide\");\n"
+      "    if (shown == token) shown = null; hides++; return true;\n"
+      "  }\n"
+      "}\n"))
+
+  ;; Control the attach, window-focus and queue edges independently of editor focus.
+  (def view-stub () -> str
+    (cat
+      "  private final Context context; private Drawable foreground;\n"
+      "  public View(Context c) { context = c; } public Context getContext() { return context; }\n"
+      "  public Drawable getForeground() { return foreground; }\n"
+      "  public void setForeground(Drawable d) { foreground = d; }\n"
+      "  public boolean attached = true, window = true, defer;\n"
+      "  public boolean isAttachedToWindow() { return attached; }\n"
+      "  public boolean hasWindowFocus() { return window; }\n"
+      "  public Object getWindowToken() { return attached ? this : null; }\n"
+      "  public void onWindowFocusChanged(boolean focus) { window = focus; }\n"
+      "  private final java.util.ArrayDeque<Runnable> pending = new java.util.ArrayDeque<>();\n"
+      "  protected void onFocusChanged(boolean gain, int dir, android.graphics.Rect rect) {}\n"
+      "  protected void onDetachedFromWindow() {}\n"
+      "  public void detach() { clearFocus(); onDetachedFromWindow(); attached = false; }\n"
+      "  public boolean postDelayed(Runnable r, long ms) { pending.add(r); return true; }\n"
+      "  public void turn() { pending.remove().run(); }\n"
+      "  public void drain() { for (int i = 0; !pending.isEmpty(); i++) {\n"
+      "    if (i > 12) throw new AssertionError(\"unbounded posts\"); turn(); } }\n"
+      "  public boolean post(Runnable r) { if (!attached || defer) pending.add(r); else r.run(); return true; }\n"))
 
   ;; Fault one scalar-plan op after `skip` matches (arg -1 = any second arg) with a chosen reply; count op 12 calls.
   (def add-reject-hook ((jni-c str)) -> str
@@ -1367,9 +1426,267 @@
       "    return mask == 0 ? 0 : 26 + mask;\n"
       "  }\n"))
 
+  ;; Test nested identifiers through JNI and observe the exact AssetManager path, without a decode worker.
+  (def- jvm-asset-paths () -> str
+    (cat
+      "  private static int assetPaths(AndroidViewBackend b, Context ctx) {\n"
+      "    b.createView(6, AmProtocol.VIEW_IMAGE); b.beginApplyBatch();\n"
+      "    int before = ctx.getResources().lookups;\n"
+      "    for (String path : new String[]{\"raw/hero\", \"pkg:type/name\", \"pkg:hero\", \"icon:pkg:hero\"})\n"
+      "      b.setPropString(6, AmProtocol.PROP_ASSET_ID, path);\n"
+      "    if (ctx.getResources().lookups != before) return 202;\n"
+      "    b.setPropString(6, AmProtocol.PROP_ASSET_ID, \"hero\");\n"
+      "    if (ctx.getResources().lookups != before + 1\n"
+      "        || ((android.widget.ImageView)b.getMountedView(6)).getDrawable() == null) return 203;\n"
+      "    b.destroyView(6); b.endApplyBatch();\n"
+      "    String file = \"folder/name.png\";\n"
+      "    for (String good : new String[]{file, \"a/b/c\", \"caf\\u00e9/thumb_01\", \".icons/photo.webp\"})\n"
+      "      if (TextMeasureCache.imgAssetOp(TextMeasureCache.utf8(good), 4, 0, 0, 0, null) != 1) return 2;\n"
+      "    for (String bad : new String[]{\"\", \"/a\", \"a/\", \"a//b\", \".\", \"..\", \"./a\", \"../a\",\n"
+      "        \"a/.\", \"a/..\",\n"
+      "        \"a/./b\", \"a/../b\", \"a\\\\b\", \"c:/x\", \"x:y\", \"a\\0b\", \"a\\nb\", \"a\\177b\", \"a\\205b\"})\n"
+      "      if (TextMeasureCache.imgAssetOp(TextMeasureCache.utf8(bad), 4, 0, 0, 0, null) != 0) return 3;\n"
+      "    try {\n"
+      "      java.lang.reflect.Method decode = AndroidViewBackend.class.getDeclaredMethod(\n"
+      "          \"decodeAndCacheBundledAsset\", String.class, int.class,\n"
+      "          AndroidViewTypes.NodeRecord.class, long.class);\n"
+      "      decode.setAccessible(true);\n"
+      "      decode.invoke(b, file, 64, null, 0L);\n"
+      "      if (!file.equals(ctx.getAssets().last)) return 4;\n"
+      "    } catch (ReflectiveOperationException e) { throw new AssertionError(e); }\n"
+      "    return 0;\n"
+      "  }\n"))
+
+  ;; Drive the public factory and listener, including an unrelated dismissal, a rebind and a stale emitter.
+  (def- jvm-native-events () -> str
+    (cat
+      "  private static void enqueue(NativeEventEmitter e) {\n"
+      "    android.os.Handler.worker = true;\n"
+      "    try { e.emit(6, 1, 2, null); } finally { android.os.Handler.worker = false; }\n"
+      "  }\n"
+      "  private static void deliver() {\n"
+      "    while (!android.os.Handler.UI.isEmpty()) android.os.Handler.UI.remove().run();\n"
+      "  }\n"
+      "  private static int nativeEvents(AndroidViewBackend b, Context ctx) {\n"
+      "    NativeEventEmitter[] saved = new NativeEventEmitter[1];\n"
+      "    b.getNativeViewRegistry().register(\"map\", new NativeViewFactory<View>() {\n"
+      "      public View create(String k, String conf, NativeEventEmitter e) { saved[0] = e; return new View(ctx); }\n"
+      "      public void updateConfig(View v, String cfg) {} public void destroy(View v) {}\n"
+      "    });\n"
+      "    java.util.List<String> seen = new java.util.ArrayList<>();\n"
+      "    com.alien.touch.AlienViewBackend backend = b;\n"
+      "    backend.setNativeEventListener((id,h,c,x,y,s,e) ->\n"
+      "        seen.add(id + \":\" + h + \":\" + c + \":\" + x + \":\" + y + \":\" + s + \":\" + e));\n"
+      "    b.createView(7, AmProtocol.VIEW_NATIVE);\n"
+      "    b.setPropString(7, AmProtocol.PROP_NATIVE_KIND, \"map\");\n"
+      "    NativeEventEmitter first = saved[0];\n"
+      "    b.bindEvent(7, AmProtocol.EV_DISMISS_MODAL, 55, 2);\n"
+      "    first.emit(2, 1, 3, null);\n"
+      "    b.bindEvent(7, AmProtocol.EV_NATIVE_EVENT, 99, 3);\n"
+      "    b.setPropString(7, AmProtocol.PROP_NATIVE_KIND, \"map\");\n"
+      "    first.emit(4, 0xffffffffL, -7, \"ok\");\n"
+      "    if (!seen.equals(java.util.Arrays.asList(\"7:99:4:-1:-7:ok:3\"))) return 5;\n"
+      "    enqueue(first); b.onCommitPublished(1, 4, 1); deliver();\n"
+      "    if (seen.size() != 1) return 204;\n"
+      "    enqueue(first);\n"
+      "    if (android.os.Handler.UI.size() != 1) return 205;\n"
+      "    b.bindEvent(7, AmProtocol.EV_NATIVE_EVENT, 88, 3); deliver();\n"
+      "    enqueue(first); b.bindEvent(7, AmProtocol.EV_NATIVE_EVENT, 0, 4); deliver();\n"
+      "    enqueue(first); b.bindEvent(7, AmProtocol.EV_NATIVE_EVENT, 77, 4); deliver();\n"
+      "    enqueue(first); b.bindEvent(7, AmProtocol.EV_NATIVE_EVENT, 77, 4); deliver();\n"
+      "    if (seen.size() != 1) return 206;\n"
+      "    b.bindEvent(7, AmProtocol.EV_NATIVE_EVENT, 88, 3); enqueue(first); deliver();\n"
+      "    enqueue(first); b.setPropString(7, AmProtocol.PROP_NATIVE_KIND, \"missing\");\n"
+      "    b.setPropString(7, AmProtocol.PROP_NATIVE_KIND, \"map\"); deliver();\n"
+      "    enqueue(saved[0]);\n"
+      "    b.destroyView(7); b.createView(7, AmProtocol.VIEW_NATIVE);\n"
+      "    b.bindEvent(7, AmProtocol.EV_NATIVE_EVENT, 77, 4);\n"
+      "    b.setPropString(7, AmProtocol.PROP_NATIVE_KIND, \"map\");\n"
+      "    deliver(); first.emit(6, 1, 2, null);\n"
+      "    if (seen.size() != 2 || !seen.get(1).equals(\"7:88:6:1:2::4\")) return 6;\n"
+      "    return 0;\n"
+      "  }\n"))
+
+  ;; The UI loop can drain before the window gains focus, after a blur or after a node is replaced.
+  (def- jvm-editor-focus () -> str
+    (cat
+      "  private static int editorFocus(AndroidViewBackend b, Context ctx) {\n"
+      "    b.createView(8, AmProtocol.VIEW_TEXT_FIELD);\n"
+      "    View et = b.getMountedView(8);\n"
+      "    et.attached = et.window = false; et.defer = true;\n"
+      "    b.setPropInt(8, AmProtocol.PROP_FOCUSED, 1);\n"
+      "    et.attached = true; et.drain();\n"
+      "    if (ctx.ime.shows != 0) return 7;\n"
+      "    et.onWindowFocusChanged(true); et.drain();\n"
+      "    if (ctx.ime.shown != et || ctx.ime.shows != 1) return 8;\n"
+      "    b.setPropInt(8, AmProtocol.PROP_FOCUSED, 1); et.drain();\n"
+      "    if (ctx.ime.shows != 2) return 9;\n"
+      "    b.setPropInt(8, AmProtocol.PROP_FOCUSED, 0);\n"
+      "    if (ctx.ime.hides != 1 || ctx.ime.shown != null || et.isFocused()) return 10;\n"
+      "    b.setPropInt(8, AmProtocol.PROP_FOCUSED, 1);\n"
+      "    b.setPropInt(8, AmProtocol.PROP_FOCUSED, 0); et.drain();\n"
+      "    b.setPropInt(8, AmProtocol.PROP_FOCUSED, 1);\n"
+      "    b.destroyView(8); et.drain();\n"
+      "    if (ctx.ime.shows != 2 || ctx.ime.hides != 1 || et.isFocused()) return 11;\n"
+      "    return 0;\n"
+      "  }\n"))
+
+  ;; Step the request, input connection and retry separately so loss of focus can intervene between turns.
+  (def- jvm-ime-retries () -> str
+    (cat
+      "  private static int imeRetries(AndroidViewBackend b, Context ctx) {\n"
+      "    b.createView(11, AmProtocol.VIEW_TEXT_FIELD); b.createView(12, AmProtocol.VIEW_TEXT_FIELD);\n"
+      "    View et = b.getMountedView(11), other = b.getMountedView(12); et.defer = true;\n"
+      "    AndroidViewTypes.TextFieldState st = recOf(b, 11).textField;\n"
+      "    int n = ctx.ime.shows; ctx.ime.refusals = 1;\n"
+      "    b.setPropInt(11, AmProtocol.PROP_FOCUSED, 1); et.drain();\n"
+      "    if (ctx.ime.shows != n+2 || ctx.ime.shown != et || st.pendingIme != null) return 207;\n"
+      "    ctx.ime.refusals = 20; b.setPropInt(11, AmProtocol.PROP_FOCUSED, 1); et.drain();\n"
+      "    et.onWindowFocusChanged(true); et.drain();\n"
+      "    if (ctx.ime.shows != n+5 || st.pendingIme != null) return 208;\n"
+      "    b.setPropInt(11, AmProtocol.PROP_FOCUSED, 1); et.turn(); et.turn();\n"
+      "    b.setPropInt(11, AmProtocol.PROP_FOCUSED, 0); et.drain();\n"
+      "    if (ctx.ime.shows != n+6 || et.isFocused() || st.pendingIme != null) return 209;\n"
+      "    b.setPropInt(11, AmProtocol.PROP_FOCUSED, 1); et.turn(); et.turn();\n"
+      "    b.setPropInt(11, AmProtocol.PROP_FOCUSED, 1); et.turn();\n"
+      "    if (ctx.ime.shows != n+7) return 210;\n"
+      "    et.turn(); et.turn(); et.clearFocus(); other.requestFocus(); et.drain();\n"
+      "    if (ctx.ime.shows != n+8 || et.isFocused() || st.pendingIme != null) return 211;\n"
+      "    other.clearFocus(); b.setPropInt(11, AmProtocol.PROP_FOCUSED, 1); other.requestFocus(); et.drain();\n"
+      "    if (et.isFocused() || ctx.ime.shows != n+8 || st.pendingIme != null) return 212;\n"
+      "    other.clearFocus(); b.setPropInt(11, AmProtocol.PROP_FOCUSED, 1); et.turn(); et.turn();\n"
+      "    b.destroyView(11); et.drain(); b.destroyView(12); ctx.ime.refusals = 0;\n"
+      "    return ctx.ime.shows == n+9 && st.pendingIme == null ? 0 : 213;\n"
+      "  }\n"))
+
+  ;; Detach an editor or its parent before the next IME turn, with and without an existing keyboard.
+  (def- jvm-ime-detach () -> str
+    (cat
+      "  private static int imeDetach(AndroidViewBackend b, Context ctx) {\n"
+      "    for (int mode = 0; mode < 6; mode++) {\n"
+      "      b.createView(20, AmProtocol.VIEW_BOX); b.createView(21, AmProtocol.VIEW_BOX);\n"
+      "      b.createView(22, AmProtocol.VIEW_TEXT_FIELD); b.insertChild(21, 22, 0);\n"
+      "      if (mode < 3) { b.insertChild(20, 21, 0); b.setRoot(20); }\n"
+      "      else b.presentStackEntries(new PresentationEntry[]{new PresentationEntry(1, 21,\n"
+      "          mode == 5 ? AmProtocol.PRES_SHEET : AmProtocol.PRES_ALERT, null)});\n"
+      "      View et = b.getMountedView(22); et.defer = true;\n"
+      "      b.setPropInt(22, AmProtocol.PROP_FOCUSED, 1); et.drain();\n"
+      "      if (ctx.ime.shown != et) return 214;\n"
+      "      int hides = ctx.ime.hides, shows = ctx.ime.shows;\n"
+      "      ctx.ime.refusals = 1; b.setPropInt(22, AmProtocol.PROP_FOCUSED, 1); et.turn(); et.turn();\n"
+      "      if (mode == 0) b.removeChild(21, 22);\n"
+      "      else if (mode == 1) b.removeChild(20, 21);\n"
+      "      else if (mode == 2) b.setRoot(0);\n"
+      "      else if (mode == 3) b.presentStackEntries(null);\n"
+      "      else b.presentStackWithTransition(null, null);\n"
+      "      if (ctx.ime.hides != hides+1 || ctx.ime.shown != null || et.isFocused()) return 215 + mode;\n"
+      "      et.attached = true; et.onWindowFocusChanged(true); et.drain();\n"
+      "      if (recOf(b, 22).textField.pendingIme != null || ctx.ime.shows != shows+1) return 221;\n"
+      "      b.destroyView(22); b.destroyView(21); b.destroyView(20);\n"
+      "    }\n"
+      "    b.createView(23, AmProtocol.VIEW_BOX); b.createView(24, AmProtocol.VIEW_TEXT_FIELD);\n"
+      "    b.insertChild(23, 24, 0); View et = b.getMountedView(24); et.defer = true;\n"
+      "    b.setPropInt(24, AmProtocol.PROP_FOCUSED, 1); b.removeChild(23, 24); b.insertChild(23, 24, 0);\n"
+      "    et.drain(); if (et.isFocused() || recOf(b, 24).textField.pendingIme != null) return 222;\n"
+      "    b.destroyView(24); b.destroyView(23); return 0;\n"
+      "  }\n"))
+
+  ;; Retiring an ancestor first must still hide the IME. Swapped ids cover both hash-slot retirement orders.
+  (def- jvm-ime-retire () -> str
+    (cat
+      "  private static int imeRetire(AndroidViewBackend b, Context ctx) {\n"
+      "    for (int mode = 0; mode < 6; mode++) {\n"
+      "      int parent = 1 + mode % 2, editor = 3 - parent;\n"
+      "      b.createView(parent, mode / 2 == 1 ? AmProtocol.VIEW_SCROLL_VIEW : AmProtocol.VIEW_BOX);\n"
+      "      b.createView(editor, AmProtocol.VIEW_TEXT_FIELD);\n"
+      "      b.insertChild(parent, editor, 0); b.setRoot(parent);\n"
+      "      View host = b.getMountedView(parent), et = b.getMountedView(editor);\n"
+      "      int shows = ctx.ime.shows, hides = ctx.ime.hides;\n"
+      "      b.setPropInt(editor, AmProtocol.PROP_FOCUSED, 1); et.drain();\n"
+      "      if (ctx.ime.shows != shows+1 || ctx.ime.shown != et || !host.hasFocus()) return 231;\n"
+      "      if (mode < 4) b.clearAll(); else b.destroyView(parent);\n"
+      "      if (ctx.ime.hides != hides+1 || ctx.ime.shown != null || et.isFocused()) return 232;\n"
+      "      b.destroyView(editor); b.destroyView(parent);\n"
+      "      if (field(b, \"imeTarget\") != null) return 233;\n"
+      "    }\n"
+      "    return 0;\n"
+      "  }\n"))
+
+  ;; All content hosts share the outer mask. Scroll hosts independently pin the inner viewport to bounds.
+  (def- jvm-clip-hosts () -> str
+    (cat
+      "  private static int clipHosts(AndroidViewBackend b) {\n"
+      "    for (int kind : new int[]{AmProtocol.VIEW_BOX, AmProtocol.VIEW_IMAGE, AmProtocol.VIEW_NATIVE,\n"
+      "        AmProtocol.VIEW_SCROLL_VIEW, AmProtocol.VIEW_LAZY_LIST}) {\n"
+      "      b.createView(15, kind); View host = b.getMountedView(15);\n"
+      "      b.setPropInt(15, AmProtocol.PROP_CLIP, 1); b.setPropInt(15, AmProtocol.PROP_RADIUS_Q4, 32);\n"
+      "      b.setPropInt(15, AmProtocol.PROP_BORDER_W_Q4, 16);\n"
+      "      b.setPropInt(15, AmProtocol.PROP_BORDER_RGBA, 0x112233ff);\n"
+      "      if (!host.getClipToOutline() || !(host.getOutlineProvider()\n"
+      "          instanceof AndroidViewTypes.RoundRectOutlineProvider)\n"
+      "          || !(host.getForeground() instanceof GradientDrawable)\n"
+      "          || ((GradientDrawable) host.getForeground()).strokeW != 2) return 223;\n"
+      "      AndroidViewTypes.AlienScrollView sv = recOf(b, 15).scrollView;\n"
+      "      if (sv != null) for (int clip : new int[]{1, 0, 1}) {\n"
+      "        b.setPropInt(15, AmProtocol.PROP_CLIP, clip);\n"
+      "        if (!sv.getClipChildren() || !sv.getClipToPadding() || !sv.getClipToOutline()\n"
+      "            || sv.getOutlineProvider() != android.view.ViewOutlineProvider.BOUNDS\n"
+      "            || !sv.surface.getClipChildren() || !sv.surface.getClipToPadding()\n"
+      "            || host.getClipToOutline() != (clip == 1)) return 224;\n"
+      "      }\n"
+      "      b.destroyView(15);\n"
+      "    }\n"
+      "    return 0;\n"
+      "  }\n"))
+
+  ;; Assert the foreground stroke and the actual outline across both property orders, clearing and reuse.
+  (def- jvm-rounded-box () -> str
+    (cat
+      "  private static int androidQa(Context ctx) {\n"
+      "    AndroidViewBackend b = new AndroidViewBackend(ctx, new FrameLayout(ctx));\n"
+      "    b.setProfile(AmProtocol.PROFILE_UI_V1);\n"
+      "    int code = assetPaths(b, ctx);\n"
+      "    if (code == 0) code = nativeEvents(b, ctx);\n"
+      "    if (code == 0) code = editorFocus(b, ctx);\n"
+      "    if (code == 0) code = imeRetries(b, ctx);\n"
+      "    if (code == 0) code = imeDetach(b, ctx);\n"
+      "    if (code == 0) code = imeRetire(b, ctx);\n"
+      "    if (code != 0) return code;\n"
+      "    b.createView(9, AmProtocol.VIEW_BOX);\n"
+      "    View box = b.getMountedView(9);\n"
+      "    b.setPropInt(9, AmProtocol.PROP_RADIUS_Q4, 32);\n"
+      "    b.setPropInt(9, AmProtocol.PROP_CLIP, 1);\n"
+      "    if (!box.getClipToOutline() || !(box.getOutlineProvider()\n"
+      "        instanceof AndroidViewTypes.RoundRectOutlineProvider)) return 12;\n"
+      "    AndroidViewTypes.RoundRectOutlineProvider p =\n"
+      "        (AndroidViewTypes.RoundRectOutlineProvider) box.getOutlineProvider();\n"
+      "    b.setPropInt(9, AmProtocol.PROP_BORDER_W_Q4, 16);\n"
+      "    b.setPropInt(9, AmProtocol.PROP_BORDER_RGBA, 0x112233ff);\n"
+      "    GradientDrawable edge = (GradientDrawable) box.getForeground();\n"
+      "    if (edge == null || edge.strokeW != 2 || edge.strokeColor != 0xff112233 || edge.color != 0\n"
+      "        || ((GradientDrawable) box.getBackground()).strokeW != 0) return 13;\n"
+      "    b.setPropInt(9, AmProtocol.PROP_RADIUS_Q4, 64);\n"
+      "    if (box.getOutlineProvider() != p || p.radius != 8 || edge.radius != 8) return 14;\n"
+      "    b.setPropInt(9, AmProtocol.PROP_CLIP, 0);\n"
+      "    if (box.getClipToOutline()) return 15;\n"
+      "    b.setPropInt(9, AmProtocol.PROP_CLIP, 1);\n"
+      "    b.setPropInt(9, AmProtocol.PROP_RADIUS_Q4, 0);\n"
+      "    if (!box.getClipToOutline() || box.getOutlineProvider() != android.view.ViewOutlineProvider.BOUNDS)\n"
+      "      return 16;\n"
+      "    b.setPropInt(9, AmProtocol.PROP_BORDER_W_Q4, 0);\n"
+      "    if (box.getForeground() != null) return 17;\n"
+      "    b.setPropInt(9, AmProtocol.PROP_RADIUS_Q4, 64);\n"
+      "    b.setPropInt(9, AmProtocol.PROP_BORDER_W_Q4, 16);\n"
+      "    b.destroyView(9); b.createView(10, AmProtocol.VIEW_BOX);\n"
+      "    if (b.getMountedView(10) != box || box.getForeground() != null || box.getClipToOutline()) return 18;\n"
+      "    code = clipHosts(b); b.destroy(); return code;\n"
+      "  }\n"))
+
   ;; Join the probes. styleProbe runs rollback, drain and reentry probes last, so earlier probes own failures.
   (def jvm-decoration-probe () -> str
-    (cat (jvm-theme-probe) (jvm-batch-probe) (jvm-drain-probe) (jvm-rollback-probe) (jvm-supersede-probe)
+    (cat (jvm-asset-paths) (jvm-native-events) (jvm-editor-focus) (jvm-ime-retries) (jvm-ime-detach)
+         (jvm-ime-retire) (jvm-clip-hosts) (jvm-rounded-box)
+         (jvm-theme-probe) (jvm-batch-probe) (jvm-drain-probe) (jvm-rollback-probe) (jvm-supersede-probe)
          (jvm-recreate-probe) (jvm-sibling-probe) (jvm-owner-probes)
          (jvm-stale-walk-probes) (jvm-getter-probe) (jvm-survivor-probe) (jvm-snapshot-probes)
          (jvm-drain-reentry-probe) (jvm-asset-reentry-probe) (jvm-reopen-probes) (jvm-reopen-later-probes)
@@ -1604,5 +1921,40 @@
                 " && AndroidViewTypes.isTintedChrome(r)) continue;")
            ") continue;" "22")))
 
+  ;; Independent exact-exit witnesses for the asset grammar, event binding, keyboard and decoration transitions.
+  (def- qa-specs () -> (list (vec str))
+    (list
+      (vec "leaf" "((= kind 18) 10)" "((= kind 18) 0)" "201")
+      (vec "leaf" "(< seg 3) (return 0)" "(<= seg 3) (return 0)" "201")
+      (vec "host" "key.indexOf('/') >= 0 ||" "" "202")
+      (vec "host" "key.indexOf(':', icon ? 5 : 0) >= 0" "false" "202")
+      (vec "leaf" "(< seg 3) (return 0)" "(< seg 2) (return 0)" "3")
+      (vec "leaf" "(= seg 3) 1 0" "(>= seg 0) 1 0" "3")
+      (vec "leaf" "(< c 32) (= c 127)" "(< c 0) (= c 127)" "3")
+      (vec "leaf" "(= c 92) (= c 58)" "(= c 58)" "3")
+      (vec "leaf" "(= c 92) (= c 58)" "(= c 92)" "3")
+      (vec "host" "explicit ? assetId :" "false ? assetId :" "4")
+      (vec "host" "new long[]{handlerId, viewEpoch}" "new long[]{0, viewEpoch}" "5")
+      (vec "host" "liveViewEpoch != epoch ||" "" "204")
+      (vec "host" "cur.nativeBinding != binding ||" "" "206")
+      (vec "host" "cur.mountGen != capturedMountGen ||" "" "6")
+      (vec "host" "focused && st.pendingIme != null" "false" "8")
+      (vec "host" "attempts < 4" "attempts < 2" "207")
+      (vec "host" "attempts < 4" "attempts < 5" "208")
+      (vec "host" "if (child.getParent() == vg) hideIme(child);" "" "215")
+      (vec "host" "hideIme(rec.view);" "if (rec.textField != null) hideIme(rec.view);" "232")
+      (vec "host" "if (imeTarget == rec.textField) imeTarget = null;" "" "233")
+      (vec "host" "hideIme(mainLayer);" "" "217")
+      (vec "host" "st.pendingIme = null;\n                        super.onDetachedFromWindow();"
+           "super.onDetachedFromWindow();" "222")
+      (vec "host" "DIRTY_GROUP_CLIP, on);" "DIRTY_GROUP_CLIP, on && rec.scrollView == null);" "223")
+      (vec "host" "ime.showSoftInput(v, InputMethodManager.SHOW_IMPLICIT)" "true" "8")
+      (vec "host" "ime.hideSoftInputFromWindow(v.getWindowToken(), 0);" "v.clearFocus();" "10")
+      (vec "leaf" "(bit-and dirty 512) (bit-or" "0 (bit-or" "201")
+      (vec "host" "\n                AndroidViewChromeStyle.applyRoundedClip(rec, viewPool);" "" "12")
+      (vec "chrome" "rec.view.setForeground(edge);" "rec.view.invalidate();" "13")
+      (vec "chrome" "edge.setCornerRadius(rad);" "edge.setCornerRadius(0);" "14")
+      (vec "host" "AndroidViewChromeStyle.clearBorder(rec, viewPool);" "" "18")))
+
   ;; Every backend mutant of this module.
-  (def decoration-specs () -> (list (vec str)) (append (core-specs) (late-specs))))
+  (def decoration-specs () -> (list (vec str)) (append (qa-specs) (append (core-specs) (late-specs)))))

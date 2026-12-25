@@ -9,6 +9,9 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
 - Fixed [AlienDB Mobile](db-mobile.md) queries that exceeded the heap budget after reopening small rows
   with large column limits. Segment reads now charge stored row bytes before decoding.
 
+- Fixed Android native event delivery after rebinding, keyboard focus and dismissal, bundled asset paths,
+  and rounded clipping with foreground borders in [AlienTouch](touch.md).
+
 - Added [PostgreSQL v3.0 checked framing](../lib/pgwire_checked.aln) and 16 canonical encoders.
   The clean-room extraction and mutation methodology was inspired by [Rattle](https://github.com/anthropics/rattle).
 

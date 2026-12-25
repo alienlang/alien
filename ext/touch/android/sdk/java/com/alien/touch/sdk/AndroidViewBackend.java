@@ -24,6 +24,7 @@ import android.view.ViewGroup;
 import android.view.ViewOutlineProvider;
 import android.view.accessibility.AccessibilityEvent;
 import android.view.inputmethod.EditorInfo;
+import android.view.inputmethod.InputMethodManager;
 import android.widget.EditText;
 import android.widget.FrameLayout;
 import android.widget.ImageView;
@@ -68,9 +69,7 @@ import static android.view.ViewGroup.LayoutParams.MATCH_PARENT;
  */
 public final class AndroidViewBackend implements AlienViewBackend {
 
-    private boolean isDarkSurface;
-    private boolean hasThemeInit;
-    private boolean chromeDirty;
+    private boolean isDarkSurface, hasThemeInit, chromeDirty;
     long themeSeq; /* Bumped by each theme commit, apart from roleSeq: a tint walk holding an older value stops. */
     int applyBatchDepth;
     private int tintRestoreDepth; /* Restore walks in flight: their tabs are delisted. */
@@ -89,24 +88,18 @@ public final class AndroidViewBackend implements AlienViewBackend {
     private final AlienNativeRegistries.EffectRegistry nativeEffectRegistry =
         new AlienNativeRegistries.EffectRegistry();
     private long nextMountGen = 1L;
-    private NativeEventListener nativeEventListener;
-
-    public interface NativeEventListener {
-        void onNativeEvent(long nodeId, long handlerId, int eventCode, int arg1U, int arg2,
-                           String payload, long viewEpoch);
+    private AlienViewBackend.NativeEventListener nativeEventListener;
+    // Retain the SDK's original listener descriptor for existing clients.
+    public interface NativeEventListener extends AlienViewBackend.NativeEventListener {}
+    public void setNativeEventListener(NativeEventListener l) {
+        setNativeEventListener((AlienViewBackend.NativeEventListener) l);
     }
-
-    public AlienNativeRegistries.ViewRegistry<View> getNativeViewRegistry() {
-        return nativeViewRegistry;
+    @Override public void setNativeEventListener(AlienViewBackend.NativeEventListener l) {
+        checkUiThread();
+        nativeEventListener = l;
     }
-
-    public AlienNativeRegistries.EffectRegistry getNativeEffectRegistry() {
-        return nativeEffectRegistry;
-    }
-
-    public void setNativeEventListener(NativeEventListener listener) {
-        this.nativeEventListener = listener;
-    }
+    public AlienNativeRegistries.ViewRegistry<View> getNativeViewRegistry() { return nativeViewRegistry; }
+    public AlienNativeRegistries.EffectRegistry getNativeEffectRegistry() { return nativeEffectRegistry; }
 
     private static final int DEFAULT_FONT_SIZE_Q4 = 14 * 16;
     private static final AtomicLong NEXT_BACKEND_INSTANCE_GEN = new AtomicLong(1L);
@@ -138,10 +131,8 @@ public final class AndroidViewBackend implements AlienViewBackend {
     }
 
     private final long instanceGen;
-    private final Context context;
-    private final Context appContext;
-    private final FrameLayout rootContainer;
-    private final FrameLayout mainLayer;
+    private final Context context, appContext;
+    private final FrameLayout rootContainer, mainLayer;
     private final AndroidViewModalPresenter modalPresenter;
     private final IdentityHashMap<View, NodeRecord> viewToNode = new IdentityHashMap<>();
     private final HashMap<Key, Integer> committedImageRefCounts = new HashMap<>();
@@ -158,15 +149,15 @@ public final class AndroidViewBackend implements AlienViewBackend {
         };
     private final ConcurrentHashMap<String, Boolean> inFlightAssetPrefetch = new ConcurrentHashMap<>();
     private final ConcurrentHashMap<String, Boolean> missingAssetCache = new ConcurrentHashMap<>();
-    private ThreadPoolExecutor assetDecodeExecutor;
-    private ThreadPoolExecutor assetPrefetchExecutor;
+    private ThreadPoolExecutor assetDecodeExecutor, assetPrefetchExecutor;
     private volatile boolean backendDestroyed;
     private final Thread uiThread;
     private final Handler uiHandler;
     private final AndroidWave3ImageLoader imageLoader;
     private int profile = AmProtocol.PROFILE_LEGACY_V1;
     private long liveCodeEpoch = 1L;
-    private long liveViewEpoch;
+    private volatile long liveViewEpoch;
+    private TextFieldState imeTarget;
     private final TextPaint measurePaint = new TextPaint(TextPaint.ANTI_ALIAS_FLAG);
     private final Paint.FontMetricsInt cachedFm = new Paint.FontMetricsInt();
     private int cachedFmFontSizeQ4 = -1;
@@ -183,9 +174,7 @@ public final class AndroidViewBackend implements AlienViewBackend {
     private final AmProtocol.LongSet pendingAssetNodes = new AmProtocol.LongSet(16);
     private final long[] propOut = new long[2];
 
-    private float density = 1.0f;
-    private float fontScale = 1.0f;
-    private float scaledDensity;
+    private float density = 1.0f, fontScale = 1.0f, scaledDensity;
     private long nextScrollBindIncarnation;
 
     private TapListener tapListener;
@@ -270,7 +259,7 @@ public final class AndroidViewBackend implements AlienViewBackend {
     /** Resolve a drawable resource ID with an O(1) cache (misses cached as 0); an "icon:<name>" asset ID (icon)
      * maps to ic_<name> without per-bind String normalization on cache hits. */
     private int resolveDrawableId(String key, boolean icon) {
-        if (key == null || key.isEmpty()) return 0;
+        if (key == null || key.isEmpty() || key.indexOf('/') >= 0 || key.indexOf(':', icon ? 5 : 0) >= 0) return 0;
         Integer cached = drawableIdCache.get(key);
         if (cached != null) return cached.intValue();
         String resName = icon ? "ic_" + key.substring(5).replace('.', '_') : key;
@@ -280,84 +269,24 @@ public final class AndroidViewBackend implements AlienViewBackend {
         return resId;
     }
 
-    public float getDensity() {
-        checkUiThread();
-        return density;
-    }
-
-    public float getFontScale() {
-        checkUiThread();
-        return fontScale;
-    }
-
-    public float getScaledDensity() {
-        checkUiThread();
-        return scaledDensity;
-    }
+    public float getDensity() { checkUiThread(); return density; }
+    public float getFontScale() { checkUiThread(); return fontScale; }
+    public float getScaledDensity() { checkUiThread(); return scaledDensity; }
 
     public float fontQ4ToPx(int fontSizeQ4) {
         return AndroidViewTypes.fontQ4ToPx(fontSizeQ4, scaledDensity);
     }
 
-    @Override
-    public void setTapListener(TapListener listener) {
-        checkUiThread();
-        this.tapListener = listener;
-    }
-
-    @Override
-    public void setScrollListener(ScrollListener listener) {
-        checkUiThread();
-        this.scrollListener = listener;
-    }
-
-    @Override
-    public void setTextChangeListener(TextChangeListener listener) {
-        checkUiThread();
-        this.textChangeListener = listener;
-    }
-
-    @Override
-    public void setTextSubmitListener(TextSubmitListener listener) {
-        checkUiThread();
-        this.textSubmitListener = listener;
-    }
-
-    @Override
-    public void setToggleListener(ToggleListener listener) {
-        checkUiThread();
-        this.toggleListener = listener;
-    }
-
-    @Override
-    public void setDismissModalListener(DismissModalListener listener) {
-        checkUiThread();
-        this.dismissModalListener = listener;
-    }
-
-    @Override
-    public void setLongPressListener(LongPressListener listener) {
-        checkUiThread();
-        this.longPressListener = listener;
-    }
-
-    @Override
-    public void setSwipeListener(SwipeListener listener) {
-        checkUiThread();
-        this.swipeListener = listener;
-    }
-
-    @Override
-    public void setRefreshListener(RefreshListener listener) {
-        checkUiThread();
-        this.refreshListener = listener;
-    }
-
-    @Override
-    public void setProfile(int profile) {
-        checkUiThread();
-        this.profile = profile;
-    }
+    @Override public void setTapListener(TapListener l) { checkUiThread(); tapListener = l; }
+    @Override public void setScrollListener(ScrollListener l) { checkUiThread(); scrollListener = l; }
+    @Override public void setTextChangeListener(TextChangeListener l) { checkUiThread(); textChangeListener = l; }
+    @Override public void setTextSubmitListener(TextSubmitListener l) { checkUiThread(); textSubmitListener = l; }
+    @Override public void setToggleListener(ToggleListener l) { checkUiThread(); toggleListener = l; }
+    @Override public void setDismissModalListener(DismissModalListener l) { checkUiThread(); dismissModalListener = l; }
+    @Override public void setLongPressListener(LongPressListener l) { checkUiThread(); longPressListener = l; }
+    @Override public void setSwipeListener(SwipeListener l) { checkUiThread(); swipeListener = l; }
+    @Override public void setRefreshListener(RefreshListener l) { checkUiThread(); refreshListener = l; }
+    @Override public void setProfile(int profile) { checkUiThread(); this.profile = profile; }
 
     /** Configure immutable HTTPS host/exact-path allowlist for Wave 3 IMAGE views. */
     public void setImageHttpsAllowlist(Set<String> hosts, Set<String> exactPaths) {
@@ -409,21 +338,10 @@ public final class AndroidViewBackend implements AlienViewBackend {
         imageLoader.tearDown();
     }
 
-    public int q4ToPx(int q4) {
-        return Math.round((q4 / 16.0f) * density);
-    }
-
-    public int q4ToPxLong(long q4) {
-        return q4ToPx((int) TextMeasureCache.colorMathOp(4, q4, 0));
-    }
-
-    public int pxToQ4(int px) {
-        return Math.round((px / density) * 16.0f);
-    }
-
-    public int scaleQ4() {
-        return (int) TextMeasureCache.colorMathOp(6, Math.round(density * 16.0f), 0);
-    }
+    public int q4ToPx(int q4) { return Math.round((q4 / 16.0f) * density); }
+    public int q4ToPxLong(long q4) { return q4ToPx((int) TextMeasureCache.colorMathOp(4, q4, 0)); }
+    public int pxToQ4(int px) { return Math.round((px / density) * 16.0f); }
+    public int scaleQ4() { return (int) TextMeasureCache.colorMathOp(6, Math.round(density * 16.0f), 0); }
 
     /** Read-only inspection. The Android ID and View instance may be reused after unmount. */
     public View getMountedView(long nodeId) {
@@ -432,10 +350,7 @@ public final class AndroidViewBackend implements AlienViewBackend {
         return (rec != null) ? rec.view : null;
     }
 
-    public int getMountedViewCount() {
-        checkUiThread();
-        return nodes.size();
-    }
+    public int getMountedViewCount() { checkUiThread(); return nodes.size(); }
 
     /** Back press: dispatch EV_DISMISS_MODAL for the topmost PRESENT_STACK entry (true), else false (default). */
     public boolean handleBackPressed() {
@@ -629,7 +544,22 @@ public final class AndroidViewBackend implements AlienViewBackend {
 
         switch (kind) {
             case AmProtocol.VIEW_TEXT_FIELD: {
-                final EditText et = new EditText(context);
+                final TextFieldState st = new TextFieldState();
+                final EditText et = new EditText(context) {
+                    @Override public void onWindowFocusChanged(boolean focused) {
+                        super.onWindowFocusChanged(focused);
+                        if (focused && st.pendingIme != null) post(st.pendingIme);
+                    }
+                    @Override protected void onFocusChanged(boolean gain, int dir, android.graphics.Rect rect) {
+                        if (!gain) st.pendingIme = null;
+                        else if (imeTarget != null && imeTarget != st) imeTarget.pendingIme = null;
+                        super.onFocusChanged(gain, dir, rect);
+                    }
+                    @Override protected void onDetachedFromWindow() {
+                        st.pendingIme = null;
+                        super.onDetachedFromWindow();
+                    }
+                };
                 et.setSingleLine(true);
                 et.setTextSize(TypedValue.COMPLEX_UNIT_PX, fontQ4ToPx(224));
                 et.setImeOptions(EditorInfo.IME_ACTION_DONE);
@@ -638,7 +568,6 @@ public final class AndroidViewBackend implements AlienViewBackend {
                         AmProtocol.utf8EditExceeds(dest, dstart, dend, source, start, end, AmProtocol.AM_STR_MAX_BYTES)
                             ? dest.subSequence(dstart, dend) : null
                 });
-                final TextFieldState st = new TextFieldState();
                 tfRef = st;
                 et.addTextChangedListener(new TextWatcher() {
                     @Override
@@ -744,6 +673,8 @@ public final class AndroidViewBackend implements AlienViewBackend {
     private void retireNode(NodeRecord rec) {
         rec.incarnation = 0L;
         rec.roleSeq++;
+        hideIme(rec.view);
+        AndroidViewChromeStyle.clearBorder(rec, viewPool);
         if (rec.kind == AmProtocol.VIEW_NATIVE) destroyNativeHostedView(rec);
         if (rec.kind == AmProtocol.VIEW_IMAGE) cancelAndUnpinNodeImage(rec);
         AndroidViewChromeStyle.cancelLongPress(uiHandler, rec);
@@ -760,6 +691,8 @@ public final class AndroidViewBackend implements AlienViewBackend {
         if (rec.textField != null) {
             rec.textField.suppressCallback = true;
             rec.textField.desiredFocused = false;
+            rec.textField.pendingIme = null;
+            if (imeTarget == rec.textField) imeTarget = null;
             if (rec.view instanceof EditText) ((EditText) rec.view).clearComposingText();
         }
         if (rec.toggle != null) rec.toggle.suppressCallback = true;
@@ -770,6 +703,7 @@ public final class AndroidViewBackend implements AlienViewBackend {
     public void setRoot(long id) {
         checkUiThread();
         activeRootId = id;
+        hideIme(mainLayer);
         mainLayer.removeAllViews();
         NodeRecord rec = nodes.get(id);
         if (rec != null) {
@@ -1051,7 +985,9 @@ public final class AndroidViewBackend implements AlienViewBackend {
         NodeRecord childRec = nodes.get(childId);
         if (vg != null && childRec != null) {
             boolean wasInTintedChrome = !AndroidViewTypes.isTintedChrome(childRec) && inTintedChrome(parentRec);
-            vg.removeView(childRec.view);
+            View child = childRec.view;
+            if (child.getParent() == vg) hideIme(child);
+            vg.removeView(child);
             if (wasInTintedChrome) AndroidViewChromeStyle.clearM3ChildTints(childRec.view, viewToNode);
         }
     }
@@ -1287,11 +1223,12 @@ public final class AndroidViewBackend implements AlienViewBackend {
     private Bitmap decodeAndCacheBundledAsset(String assetId, int bucketPx, NodeRecord rec, long reqGen) {
         final String cacheKey = assetCacheKey(assetId, bucketPx);
         boolean allNotFound = true;
-        for (int i = 0; i < ASSET_EXTS.length; i++) {
+        boolean explicit = assetId.endsWith(".jpg") || assetId.endsWith(".png") || assetId.endsWith(".webp");
+        for (int i = 0; i < (explicit ? 1 : ASSET_EXTS.length); i++) {
             if (backendDestroyed || (rec != null && rec.imageRequestGen != reqGen)) return null;
-            String ext = ASSET_EXTS[i];
+            String path = explicit ? assetId : assetId + ASSET_EXTS[i];
             int sample = 1;
-            try (InputStream probe = appContext.getAssets().open(assetId + ext)) {
+            try (InputStream probe = appContext.getAssets().open(path)) {
                 allNotFound = false;
                 BitmapFactory.Options bounds = new BitmapFactory.Options();
                 bounds.inJustDecodeBounds = true;
@@ -1305,11 +1242,11 @@ public final class AndroidViewBackend implements AlienViewBackend {
                 continue;
             }
             if (backendDestroyed || (rec != null && rec.imageRequestGen != reqGen)) return null;
-            try (InputStream is = appContext.getAssets().open(assetId + ext)) {
+            try (InputStream is = appContext.getAssets().open(path)) {
                 BitmapFactory.Options opts = new BitmapFactory.Options();
                 opts.inSampleSize = sample;
                 /* Opaque JPEG photos decode ~2x faster and consume half the RAM in RGB_565. */
-                if (i == 0) opts.inPreferredConfig = Bitmap.Config.RGB_565;
+                if (path.endsWith(".jpg")) opts.inPreferredConfig = Bitmap.Config.RGB_565;
                 Bitmap bmp = BitmapFactory.decodeStream(is, null, opts);
                 if (bmp != null) {
                     if (backendDestroyed || (rec != null && rec.imageRequestGen != reqGen)) {
@@ -1462,12 +1399,11 @@ public final class AndroidViewBackend implements AlienViewBackend {
 
     private void destroyNativeHostedView(NodeRecord rec) {
         rec.mountGen = ++nextMountGen;
-        rec.bindGen += 1L;
+        rec.setFlag(TextMeasureCache.NF_NATIVE_MOUNTED, false);
         if (rec.nativeHostedView != null) {
             AlienNativeRegistries.NativeViewFactory<View> f = nativeViewRegistry.get(rec.nativeKind);
             View hv = rec.nativeHostedView;
             rec.nativeHostedView = null;
-            rec.setFlag(TextMeasureCache.NF_NATIVE_MOUNTED, false);
             if (f != null) {
                 try { f.destroy(hv); } catch (RuntimeException ignored) {}
             }
@@ -1484,18 +1420,18 @@ public final class AndroidViewBackend implements AlienViewBackend {
         final AlienNativeRegistries.NativeViewFactory<View> f = nativeViewRegistry.get(rec.nativeKind);
         if (f == null) return; /* Unregistered kind mounts inert empty FrameLayout placeholder. */
         final long capturedMountGen = rec.mountGen;
-        AlienNativeRegistries.NativeEventEmitter emitter = new AlienNativeRegistries.NativeEventEmitter() {
-            @Override
-            public void emit(int eventCode, long arg1U, int arg2, String payload) {
+        AlienNativeRegistries.NativeEventEmitter emitter = (code, arg1, arg2, payload) -> {
+            long[] binding = rec.nativeBinding;
+            if (binding == null) return;
+            long epoch = liveViewEpoch;
+            Runnable send = () -> {
                 NodeRecord cur = nodes.get(id);
-                if (cur == null || cur.mountGen != capturedMountGen) return;
-                long handlerId = cur.binds[TextMeasureCache.B_DISMISS];
-                if (nativeEventListener != null && handlerId != 0L) {
-                    long ep = (liveViewEpoch != 0L) ? liveViewEpoch : cur.binds[TextMeasureCache.B_DISMISS + 1];
-                    nativeEventListener.onNativeEvent(id, handlerId, eventCode,
-                        (int) arg1U, arg2, (payload != null) ? payload : "", ep);
-                }
-            }
+                if (backendDestroyed || cur == null || cur.mountGen != capturedMountGen || cur.nativeHostedView == null
+                    || cur.nativeBinding != binding || liveViewEpoch != epoch || nativeEventListener == null) return;
+                nativeEventListener.onNativeEvent(id, binding[0], code, (int) arg1, arg2,
+                    payload != null ? payload : "", epoch != 0 ? epoch : binding[1]);
+            };
+            if (Looper.myLooper() == Looper.getMainLooper()) send.run(); else uiHandler.post(send);
         };
         try {
             View hv = f.create(rec.nativeKind, rec.nativeConfig, emitter);
@@ -1506,6 +1442,42 @@ public final class AndroidViewBackend implements AlienViewBackend {
         } catch (RuntimeException ignored) {
             destroyNativeHostedView(rec);
         }
+    }
+
+    // Only the first turn may acquire focus. Retry a refused input connection for at most two more frames.
+    private void focusEditor(View v, TextFieldState st) {
+        if (imeTarget != null) imeTarget.pendingIme = null;
+        imeTarget = st;
+        st.pendingIme = new Runnable() {
+            int attempts;
+            public void run() {
+                if (st.pendingIme != this || backendDestroyed || !st.desiredFocused) return;
+                if (!v.isAttachedToWindow() || !v.hasWindowFocus() || !v.isEnabled()) return;
+                if (attempts++ == 0) {
+                    if ((v.isFocused() || v.requestFocus()) && v.post(this)) return;
+                } else if (v.isFocused()) {
+                    InputMethodManager ime = v.getContext().getSystemService(InputMethodManager.class);
+                    if (ime != null && !ime.showSoftInput(v, InputMethodManager.SHOW_IMPLICIT)
+                            && attempts < 4 && st.pendingIme == this && v.postDelayed(this, 16)) return;
+                }
+                if (st.pendingIme == this) st.pendingIme = null;
+            }
+        };
+        if (!v.post(st.pendingIme)) st.pendingIme = null;
+    }
+
+    private void enableField(View v, TextFieldState st, boolean enabled) {
+        v.setEnabled(enabled);
+        if (enabled && st.pendingIme != null) v.post(st.pendingIme);
+    }
+
+    // Android can clear focus before dispatching detach, so capture the editor and token first.
+    static void hideIme(View root) {
+        View v = root == null ? null : root.findFocus();
+        if (!(v instanceof EditText)) return;
+        InputMethodManager ime = v.getContext().getSystemService(InputMethodManager.class);
+        if (ime != null && v.getWindowToken() != null) ime.hideSoftInputFromWindow(v.getWindowToken(), 0);
+        v.clearFocus();
     }
 
     /** Apply integer properties on the UI thread, leaving unsupported IDs inert. */
@@ -1551,7 +1523,7 @@ public final class AndroidViewBackend implements AlienViewBackend {
         } else if (propId == AmProtocol.PROP_ENABLED) {
             TextMeasureCache.propIntOp(rec.state, propId, value, 0, null);
             if (rec.textField != null) {
-                v.setEnabled(TextMeasureCache.textRevOp(rec.textField.rev, 4, value, 0L, 0L) == 1);
+                enableField(v, rec.textField, TextMeasureCache.textRevOp(rec.textField.rev, 4, value, 0L, 0L) == 1);
             } else {
                 v.setEnabled(on);
                 rec.setDirty(AndroidViewTypes.DIRTY_ENABLED, !on);
@@ -1559,11 +1531,10 @@ public final class AndroidViewBackend implements AlienViewBackend {
             }
             AndroidViewChromeStyle.applyWave3Accessibility(profile, rec);
         } else if (propId == AmProtocol.PROP_CLIP) {
-            if (rec.scrollView != null) {
-                rec.scrollView.pinViewportClip();
-            } else if (v instanceof ViewGroup) {
-                ((ViewGroup) v).setClipChildren(on);
-                ((ViewGroup) v).setClipToPadding(on);
+            if (v instanceof ViewGroup) {
+                if (rec.scrollView != null) rec.scrollView.pinViewportClip();
+                ((ViewGroup) v).setClipChildren(on || rec.scrollView != null);
+                ((ViewGroup) v).setClipToPadding(on || rec.scrollView != null);
                 rec.setDirty(AndroidViewTypes.DIRTY_GROUP_CLIP, on);
                 int ca = TextMeasureCache.clipPlan(rec.state, value,
                     (rec.dirtyFlags & AndroidViewTypes.DIRTY_OUTLINE) != 0 ? 1 : 0);
@@ -1575,6 +1546,7 @@ public final class AndroidViewBackend implements AlienViewBackend {
                     // Keep the outline for shadows until recycle.
                     v.setClipToOutline(false);
                 }
+                AndroidViewChromeStyle.applyRoundedClip(rec, viewPool);
             }
         } else if (propId == AmProtocol.PROP_TEXT_REV) {
             if (rec.textField != null && v instanceof EditText) {
@@ -1585,18 +1557,12 @@ public final class AndroidViewBackend implements AlienViewBackend {
                 rec.scrollView.applySurfaceBounds();
             }
         } else if (propId == AmProtocol.PROP_FOCUSED) {
-            if (!(v instanceof EditText)) return;
             TextFieldState st = rec.textField;
-            if (st != null) st.desiredFocused = on;
-            if (!on) {
-                if (v.isFocused()) v.clearFocus();
-            } else if (v.isAttachedToWindow()) {
-                if (!v.isFocused()) v.requestFocus();
-            } else {
-                v.post(() -> {
-                    if ((st == null || st.desiredFocused) && v.isAttachedToWindow() && !v.isFocused()) v.requestFocus();
-                });
-            }
+            if (st == null || !(v instanceof EditText)) return;
+            st.desiredFocused = on;
+            st.pendingIme = null;
+            if (on) focusEditor(v, st);
+            else hideIme(v);
         } else if (propId >= 1 && propId <= AmProtocol.PROP_SHEET_DETENT && propId != AmProtocol.PROP_FIELD_ID) {
             long[] out = propId == AmProtocol.PROP_BG_RGBA || propId == AmProtocol.PROP_IMAGE_FIT ? propOut : null;
             boolean root = propId == AmProtocol.PROP_BG_RGBA && rec.chromeRoleId() == 1;
@@ -1802,6 +1768,8 @@ public final class AndroidViewBackend implements AlienViewBackend {
                 break;
             case AmProtocol.PROP_NATIVE_KIND:
                 if (rec.kind == AmProtocol.VIEW_NATIVE) {
+                    if (text.equals(rec.nativeKind) && rec.nativeHostedView != null) return;
+                    if (rec.nativeKind != null) destroyNativeHostedView(rec);
                     rec.nativeKind = text;
                     rec.mountGen = ++nextMountGen;
                     mountNativeHostedViewIfReady(id, rec);
@@ -1865,12 +1833,16 @@ public final class AndroidViewBackend implements AlienViewBackend {
         AlienScrollView sv = rec.scrollView;
         int flags = (sv != null ? 1 : 0) | (rec.textField != null ? 2 : 0)
             | (target instanceof PooledButton && ((PooledButton) target).defaultClickable ? 4 : 0);
-        // act: 1/2 drop/set touch, 3 scroll, 4 change, 5/6 toggle off/on, 7/8 clear tap (8: recycle dirty), 9 tap.
+        // act: 1/2 drop/set touch, 3 scroll, 4 change, 5/6 toggle off/on, 7/8 clear tap, 9 tap, 10 native.
         int act = TextMeasureCache.gestureOp(rec.binds, 6, eventKind, handlerId, viewEpoch, flags, 1, null) - 256;
-        if (act < 0 || act > 9 || (act == 3 && sv == null) || (act == 4 && rec.textField == null)) {
+        if (act < 0 || act > 10 || (act == 10) != (eventKind == AmProtocol.EV_NATIVE_EVENT)
+                || (act == 3 && sv == null) || (act == 4 && rec.textField == null)) {
             throw new UnsatisfiedLinkError("Invalid SDK bind plan");
         }
-        if (act == 1 || act == 2) {
+        if (act == 10) {
+            if (rec.kind != AmProtocol.VIEW_NATIVE) return;
+            rec.nativeBinding = handlerId == 0 ? null : new long[]{handlerId, viewEpoch};
+        } else if (act == 1 || act == 2) {
             AndroidViewChromeStyle.updateWave3GestureTouchListener(id, rec, act == 2, this);
         } else if (act == 3) {
             sv.scrollHandlerId = handlerId;
@@ -1879,7 +1851,7 @@ public final class AndroidViewBackend implements AlienViewBackend {
         } else if (act == 4) {
             /* Stores the change binding; the field is enabled iff PROP_ENABLED and a handler is bound. */
             int enabled = TextMeasureCache.textRevOp(rec.textField.rev, 3, 0, handlerId, viewEpoch);
-            if (enabled >= 0 && v instanceof EditText) v.setEnabled(enabled == 1);
+            if (enabled >= 0 && v instanceof EditText) enableField(v, rec.textField, enabled == 1);
         } else if (act == 5 || act == 6) {
             rec.setFlag(TextMeasureCache.NF_HAS_BOUND_TOGGLE, act == 6);
             if (rec.toggle != null) {
@@ -1989,11 +1961,6 @@ public final class AndroidViewBackend implements AlienViewBackend {
         activeRootId = 0L;
     }
 
-    public long getActiveRootId() {
-        return activeRootId;
-    }
-
-    public int getCurrentModalDepth() {
-        return modalPresenter.getCurrentModalDepth();
-    }
+    public long getActiveRootId() { return activeRootId; }
+    public int getCurrentModalDepth() { return modalPresenter.getCurrentModalDepth(); }
 }

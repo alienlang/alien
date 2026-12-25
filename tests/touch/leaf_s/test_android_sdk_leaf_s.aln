@@ -830,7 +830,7 @@
 
 ;; Assemble full C11 unit + header-parity + ASan/UBSan test source covering every SDK leaf.
 (def- c11-unit-src () -> str
-  (cat (c11-unit-src-1) (c11-unit-src-2) (c11-unit-src-3) (c11-unit-src-4) (c11-unit-src-5)))
+  (cat (c11-unit-src-1) (sfx3/asset-cases) (c11-unit-src-2) (c11-unit-src-3) (c11-unit-src-4) (c11-unit-src-5)))
 
 ;; Build plain (non-sanitized) C11 unit: run the exhaustive 2^32 f32_round + wide parity sweep, then Valgrind.
 (def- run-c11-extra ((cc str) (wd str) (csrc str) (host-obj str)) -> i64 (!io !fs !fs-ro !exec)
@@ -894,6 +894,7 @@
   (progn
     (emit-java dir "android/R.java"
       (cat "package android;\npublic final class R {\n"
+           "  public static final class drawable { public static final int ic_menu_add = 101; }\n"
            "  public static final class attr { public static final int state_pressed = 1; public static final int "
            "progressBarStyleHorizontal = 2; }\n"
            "  public static final class style { public static final int Theme_Translucent_NoTitleBar = 1; }\n}\n"))
@@ -953,6 +954,7 @@
            "  public boolean containsKey(String k) { return m.containsKey(k); }\n}\n"))
     (emit-java dir "android/os/Looper.java"
       (cat "package android.os;\npublic final class Looper {\n  private static final Looper MAIN = new Looper();\n"
+           "  public static Looper myLooper() { return Handler.worker ? null : MAIN; }\n"
            "  public static Looper getMainLooper() { return MAIN; }\n  public Thread getThread() "
            "{ return Thread.currentThread();"
            " }\n}\n"))
@@ -960,7 +962,8 @@
       (cat "package android.os;\nimport java.util.*;\npublic class Handler {\n"
            "  public static final List<Runnable> DELAYED = new ArrayList<Runnable>();\n"
            "  public Handler(Looper l) {}\n"
-           "  public boolean post(Runnable r) { r.run(); return true; }\n"
+           "  public static boolean worker; public static final Queue<Runnable> UI = new ArrayDeque<>();\n"
+           "  public boolean post(Runnable r) { if (worker) UI.add(r); else r.run(); return true; }\n"
            "  public boolean postDelayed(Runnable r, long ms) { DELAYED.add(r); return true; }\n"
            "  public void removeCallbacks(Runnable r) { DELAYED.remove(r); }\n}\n"))
     (emit-java dir "android/os/Process.java"
@@ -998,8 +1001,8 @@
   (progn
     (emit-java dir "android/content/res/AssetManager.java"
       (cat "package android.content.res;\nimport java.io.*;\npublic class AssetManager { public "
-           "InputStream open(String "
-           "p) throws IOException { throw new FileNotFoundException(p); } }\n"))
+           "String last; public InputStream open(String p) throws IOException { last = p; "
+           "throw new FileNotFoundException(p); } }\n"))
     (emit-java dir "android/content/res/Configuration.java"
       (cat "package android.content.res;\npublic class Configuration {\n  public static final "
            "int DENSITY_DPI_UNDEFINED "
@@ -1020,14 +1023,15 @@
            "\n"
            "  public DisplayMetrics getDisplayMetrics() { return dm; }\n  public Configuration getConfiguration() "
            "{ return cfg; }\n"
-           "  public int getIdentifier(String n, String d, String p) { return "
-           "\"android:drawable/ic_menu_add\".equals(n) "
-           "? 101 : 0; }\n"
+           "  public int lookups; public int getIdentifier(String n, String d, String p) {\n"
+           "    lookups++; return n.equals(\"hero\") || n.equals(\"raw/hero\") ? 101 : 0; }\n"
            "  public InputStream openRawResource(int id) throws IOException { throw new FileNotFoundException();"
            " }\n}\n"))
     (emit-java dir "android/content/Context.java"
       (cat "package android.content;\nimport android.content.res.*;\npublic class Context {\n"
            "  private final Resources res = new Resources(); private final AssetManager am = new AssetManager();\n"
+           "  public final android.view.inputmethod.InputMethodManager ime = new android.view.inputmethod."
+           "InputMethodManager(); public <T> T getSystemService(Class<T> c) { return c.cast(ime); }\n"
            "  public Context getApplicationContext() { return this; }\n  public Resources getResources() { return "
            "res; }\n"
            "  public AssetManager getAssets() { return am; }\n  public String getPackageName() "
@@ -1052,9 +1056,10 @@
            "    return new OnBackInvokedDispatcher();\n  }\n}\n"))
     (emit-java dir "android/app/Dialog.java"
       (cat "package android.app;\nimport android.content.*; import android.view.View;\npublic class Dialog {\n  public "
-           "Dialog(Context c, int t) {}\n  public void setContentView(View v) {}\n  public void setCancelable(boolean "
+           "Dialog(Context c, int t) {}\n  private View root; public void setContentView(View v) { root = v; }\n"
+           "  public View getCurrentFocus() { return root.findFocus(); }\n  public void setCancelable(boolean "
            "b) {}\n  public void setOnKeyListener(DialogInterface.OnKeyListener l) {}\n  public void show() {}\n  "
-           "public void dismiss() {}\n}\n"))
+           "public void dismiss() { root.detach(); }\n}\n"))
     (emit-java dir "android/app/Instrumentation.java"
       (cat "package android.app;\nimport android.content.Context; import android.os.Bundle;\npublic "
            "class Instrumentation "
@@ -1232,6 +1237,7 @@
            "c) {} public void setClassName(CharSequence c) {} public void setHeading(boolean "
            "b) {} public void setSelected(boolean "
            "b) {} public void setEnabled(boolean b) {} }\n"))
+    (emit-java dir "android/view/inputmethod/InputMethodManager.java" (sfx3/ime-stub))
     (emit-java dir "android/view/inputmethod/EditorInfo.java"
       (cat "package android.view.inputmethod;\npublic final class EditorInfo { public static final "
            "int IME_ACTION_UNSPECIFIED = 0, IME_ACTION_GO = 2, IME_ACTION_SEARCH = 3, IME_ACTION_SEND "
@@ -1247,9 +1253,7 @@
     (emit-java dir "android/view/View.java"
       (cat "package android.view;\nimport android.animation.StateListAnimator; import android.content.Context;\n"
            "import android.graphics.Canvas; import android.graphics.drawable.*; import "
-           "android.view.accessibility.AccessibilityNodeInfo;"
-           "\n"
-           "public class View {\n"
+           "android.view.accessibility.AccessibilityNodeInfo;\npublic class View {\n"
            "  public static final int NO_ID = -1, VISIBLE = 0, GONE = 8;\n"
            "  public static final int IMPORTANT_FOR_ACCESSIBILITY_AUTO = 0, IMPORTANT_FOR_ACCESSIBILITY_YES = 1,"
            " IMPORTANT_FOR_ACCESSIBILITY_NO = 2, IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS = 4;\n"
@@ -1276,7 +1280,8 @@
            "\n"
            "  private StateListAnimator sla; private OnClickListener clickL; private OnTouchListener touchL;\n"
            "  private AccessibilityDelegate a11yDel; private ViewPropertyAnimator vpa;\n"
-           "  public View(Context c) {}\n  public int getId() { return id; }\n  public void setId(int i) { id = i; }\n"
+           (sfx3/view-stub)
+           "  public int getId() { return id; }\n  public void setId(int i) { id = i; }\n"
            "  public ViewParent getParent() { return parent; }\n  void setParent(ViewParent p) { parent = p; }\n"
            "  public ViewGroup.LayoutParams getLayoutParams() { return lp; }\n  public void "
            "setLayoutParams(ViewGroup.LayoutParams "
@@ -1341,10 +1346,9 @@
            "= c; }\n"
            "  public void setFocusable(boolean f) {}\n  public boolean isFocused() { return focused; }\n  public "
            "boolean hasFocus() { return focused; }\n"
-           "  public boolean requestFocus() { focused = true; return true; }\n  public void clearFocus() { focused "
-           "= false; }\n"
-           "  public boolean isAttachedToWindow() { return true; }\n  public boolean post(Runnable r) { r.run();"
-           " return true; }\n"
+           "  public View findFocus() { return focused ? this : null; }\n"
+           "  public boolean requestFocus() { focused = true; onFocusChanged(true, 0, null); return true; }\n"
+           "  public void clearFocus() { if (focused) { focused = false; onFocusChanged(false, 0, null); } }\n"
            "  public boolean removeCallbacks(Runnable r) { return true; }\n"
            "  public void addOnLayoutChangeListener(OnLayoutChangeListener l) {}\n"
            "  public void removeOnLayoutChangeListener(OnLayoutChangeListener l) {}\n"
@@ -1393,11 +1397,17 @@
            "  public View getChildAt(int i) { return kids.get(i); }\n"
            "  public void addView(View v) { addView(v, kids.size()); }\n"
            "  public void addView(View v, LayoutParams lp) { v.setLayoutParams(lp); addView(v, kids.size()); }\n"
-           "  public void addView(View v, int idx) { kids.add(idx, v); v.setParent(this); }\n"
+           "  public void addView(View v, int idx) { kids.add(idx, v); v.setParent(this); v.attached = true; }\n"
+           "  public View findFocus() { for (View v : kids) { View f = v.findFocus(); if (f != null) return f; }\n"
+           "    return super.findFocus(); }\n"
+           "  public boolean hasFocus() { return findFocus() != null; }\n"
+           "  public void clearFocus() { View f = findFocus();\n"
+           "    if (f == null || f == this) super.clearFocus(); else f.clearFocus(); }\n"
+           "  public void detach() { for (View v : kids) v.detach(); super.detach(); }\n"
            "  public Runnable onRemove;\n"
-           "  public void removeView(View v) {\n    if (!kids.remove(v)) return;\n    v.setParent(null);\n"
+           "  public void removeView(View v) {\n    if (!kids.remove(v)) return;\n    v.detach(); v.setParent(null);\n"
            "    Runnable h = onRemove;\n    onRemove = null;\n    if (h != null) h.run();\n  }\n"
-           "  public void removeAllViews() { for (View v : kids) v.setParent(null); kids.clear(); }\n"
+           "  public void removeAllViews() { for (View v : kids) { v.detach(); v.setParent(null); } kids.clear(); }\n"
            "  public boolean getClipChildren() { return clipC; }\n  public void setClipChildren(boolean b) { clipC "
            "= b; }\n"
            "  public boolean getClipToPadding() { return clipP; }\n  public void setClipToPadding(boolean b) { "
@@ -1562,12 +1572,12 @@
 ;; Return part 1 of the live JVM test runner (BackendReuseTest + JNI/numeric/image checks).
 (def- jvm-runner-part-1 () -> str
   (cat
-      (cat "package com.alien.touch.sdk;\nimport android.app.Activity; import android.content.Context; import "
-           "android.widget.FrameLayout;"
-           "\n")
+      "package com.alien.touch.sdk;\nimport android.app.Activity; import android.content.Context;\n"
+      "import android.widget.FrameLayout;\n"
       "import com.alien.touch.AlienNavTransition; import com.alien.touch.AlienViewBackend.PresentationEntry; import "
       "com.alien.touch.AmProtocol; import com.alien.touch.AlienGestureClassifier;\n"
-      "public final class SdkLeafJvmRunner {\n"
+      "import com.alien.touch.AlienNativeRegistries.*; import android.view.View;\n"
+      "import android.graphics.drawable.GradientDrawable;\npublic final class SdkLeafJvmRunner {\n"
       "  private static void chk(boolean ok, String m) { if (!ok) throw new AssertionError(\"FAIL: \" + m); }\n"
       "  public static void main(String[] args) {\n"
       "    if (args.length == 1 && args[0].equals(\"style\")) {\n"

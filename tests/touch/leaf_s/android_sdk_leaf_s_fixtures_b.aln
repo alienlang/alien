@@ -151,6 +151,7 @@
       "        if (k == 4 && (f & 2)) want = 4;\n"
       "        if (k == 5) want = h ? 6 : 5;\n"
       "        if (k == 6 && (f & 1)) want = 3;\n"
+      "        if (k == 18) want = 10;\n"
       "        assert(am_sdk_s_gesture_op(g, 13, 6, k, h, ep, f, 1, out) == (256 | want));\n"
       "        assert(!memcmp(g, ref.ts, sizeof ref.ts));\n"
       "        for (int j = 0; j < 4; ++j) {\n"
@@ -1097,6 +1098,8 @@
       "    try {\n"
       "      new TextMeasureCache();\n"
       "    } catch (UnsatisfiedLinkError e) {\n"
+      "      if (\"Incompatible SDK native, asset or clip plan\".equals(e.getMessage())\n"
+      "          && \"<clinit>\".equals(e.getStackTrace()[0].getMethodName())) return 201;\n"
       "      if (\"Incompatible SDK decoration plan\".equals(e.getMessage())\n"
       "          && \"<clinit>\".equals(e.getStackTrace()[0].getMethodName())) return 177;\n"
       "      if (\"Incompatible SDK animation plan\".equals(e.getMessage())\n"
@@ -1187,6 +1190,7 @@
       "    if (code == 0) code = depthProbe(ctx);\n"
       "    if (code == 0) code = publishTintProbe(ctx);\n"
       "    if (code == 0) code = reentryProbes(ctx);\n"
+      "    if (code == 0) code = androidQa(new Context());\n"
       "    return code;\n"
       "  }\n"
       (deco/jvm-decoration-probe)
@@ -1225,6 +1229,7 @@
       "      int touch = ref.bind(k, h, ep);\n"
       "      int want = touch == 0 || touch == 1 ? 1 + touch : 0;\n"
       "      if (k == AmProtocol.EV_SCROLL && (f & 1) != 0) want = 3;\n"
+      "      if (k == AmProtocol.EV_NATIVE_EVENT) want = 10;\n"
       "      if (k == AmProtocol.EV_TEXT_CHANGE && (f & 2) != 0) want = 4;\n"
       "      if (k == AmProtocol.EV_TOGGLE) want = h == 0 ? 5 : 6;\n"
       "      if (k == AmProtocol.EV_TAP) want = h != 0 ? 9 : (f & 4) == 0 ? 7 : 8;\n"
@@ -1562,9 +1567,9 @@
       (vec "host" "setImeOptions(arg)" "setImeOptions(0)" "63")
       (vec "host" "st.desiredFocused = on;" "st.desiredFocused = !on;" "65")
       (vec "leaf" "(> op 6)) (return -1)" "(> op 5)) (return -1)" "67")
-      (vec "leaf" "(bit-or 256 action)" "(bit-or 0 action)" "68")
+      (vec "leaf" "(bit-or 256 action)" "(bit-or (if (= kind 18) 256 0) action)" "68")
       (vec "leaf" "(bit-or 256 action)" "(bit-or 256 10)" "68")
-      (vec "leaf" "(bit-or 256 action)" "(bit-or 256 4)" "68")
+      (vec "leaf" "(bit-or 256 action)" "(bit-or 256 (if (= kind 18) 10 4))" "68")
       (vec "leaf" "(bit-and flags 1) 0)) 3)" "(bit-and flags 2) 0)) 3)" "69")
       (vec "leaf" "(if (!= handler 0) 6 5)" "(if (!= handler 0) 5 6)" "73")
       (vec "leaf" "(bit-and flags 4) 0) 8 7" "(bit-and flags 4) 0) 7 7" "77")

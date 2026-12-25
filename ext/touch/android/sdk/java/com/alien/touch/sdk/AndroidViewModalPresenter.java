@@ -107,6 +107,7 @@ final class AndroidViewModalPresenter {
     }
 
     void detachModalLayer() {
+        AndroidViewBackend.hideIme(modalLayer);
         int count = modalLayer.getChildCount();
         for (int i = 0; i < count; i++) {
             View child = modalLayer.getChildAt(i);
@@ -115,6 +116,7 @@ final class AndroidViewModalPresenter {
             }
         }
         for (Dialog dlg : activeSheetDialogs) {
+            AndroidViewBackend.hideIme(dlg.getCurrentFocus());
             try { dlg.dismiss(); } catch (RuntimeException ignored) {}
         }
         activeSheetDialogs.clear();

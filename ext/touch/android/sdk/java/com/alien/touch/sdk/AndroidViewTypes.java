@@ -60,7 +60,7 @@ final class AndroidViewTypes {
     static final int DIRTY_PIVOT = 1 << 6;
     static final int DIRTY_BACKGROUND = 1 << 7;
     static final int DIRTY_OUTLINE = 1 << 8;
-    static final int DIRTY_GROUP_CLIP = 1 << 9;
+    static final int DIRTY_GROUP_CLIP = TextMeasureCache.DIRTY_GROUP_CLIP;
     static final int DIRTY_ENABLED = 1 << 10;
     static final int DIRTY_DESCRIPTION = 1 << 11;
     static final int DIRTY_A11Y_DELEGATE = 1 << 12;
@@ -216,6 +216,7 @@ final class AndroidViewTypes {
         String committedText = "";
         boolean suppressCallback;
         boolean desiredFocused;
+        Runnable pendingIme;
     }
 
     static final class ToggleState {
@@ -239,14 +240,14 @@ final class AndroidViewTypes {
         AlienScrollView scrollView;
         TextFieldState textField;
         ToggleState toggle;
-        GradientDrawable bgDrawable;
+        GradientDrawable bgDrawable, borderDrawable;
         ValueAnimator transformAnimator;
         Runnable alphaEndAction;
         String nativeKind;
         String nativeConfig;
         View nativeHostedView;
         long mountGen;
-        long bindGen;
+        volatile long[] nativeBinding; // Fresh immutable handler/epoch pair per bind, also read by emitters.
         String assetId;
         String imageUri;
         String imagePlaceholder;
@@ -304,14 +305,14 @@ final class AndroidViewTypes {
             scrollView = null;
             textField = null;
             toggle = null;
-            bgDrawable = null;
+            bgDrawable = borderDrawable = null;
             transformAnimator = null;
             alphaEndAction = null;
             nativeKind = null;
             nativeConfig = "";
             nativeHostedView = null;
             mountGen = 0L;
-            bindGen = 0L;
+            nativeBinding = null;
             assetId = "";
             imageUri = "";
             imagePlaceholder = "";
@@ -519,7 +520,11 @@ final class AndroidViewTypes {
 
     /** Remove `v` from its current ViewGroup parent, if any. */
     static void detach(View v) {
-        if (v.getParent() instanceof ViewGroup) ((ViewGroup) v.getParent()).removeView(v);
+        if (v.getParent() instanceof ViewGroup) {
+            ViewGroup parent = (ViewGroup) v.getParent();
+            AndroidViewBackend.hideIme(v);
+            parent.removeView(v);
+        }
     }
 
     static void setScale(View v, float scale) {
