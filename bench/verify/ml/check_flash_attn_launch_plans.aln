@@ -1,0 +1,394 @@
+#!/usr/bin/env alien-run
+;;; Exact FlashAttention session plans from the shipped planner. Launches can only use kernels listed by the
+;;; production registry for the same configuration. Every block size, grid, split, shared memory size and
+;;; register ceiling below is a literal, and no expected value comes from a production geometry helper.
+;;; Every plan compiles under two kernel ID assignments that share no ID. Refused configurations go through
+;;; the registry and the planner. The SDPA rewrite and the standalone attention kernels are checked as well.
+(import ml.cuda_flash_attn_plan :as fa)
+(import ml.plan_pattern_fuse :as p)
+(import str :as s)
+
+;; PTX without comments. A block comment becomes a space, and an unterminated one hides the rest.
+(def- code ((ptx str) (acc (list str))) -> str
+  (let ((a (string-find ptx "//" 0)) (b (string-find ptx "/*" 0)) (n (len ptx)))
+    (cond ((and (fx< a 0) (fx< b 0)) (string-join (reverse (cons ptx acc)) ""))
+          ((or (fx< b 0) (and (fx>= a 0) (fx< a b)))
+           (let ((e (string-find ptx "\n" a))) (code (if (fx< e 0) "" (sub ptx e n)) (cons (sub ptx 0 a) acc))))
+          (t (let ((e (string-find ptx "*/" (fx+ b 2))))
+               (code (if (fx< e 0) "" (sub ptx (fx+ e 2) n)) (cons " " (cons (sub ptx 0 b) acc))))))))
+
+;; Lines that contain a directive, trimmed.
+(def- lines-with ((xs (list str)) (word str)) -> (list str)
+  (cond ((null xs) nil) ((s/contains (car xs) word) (cons (s/trim (car xs)) (lines-with (cdr xs) word))) (t (lines-with (cdr xs) word))))
+
+;; Header of one module, from the PTX alone: entry, target, block, register ceiling and shared memory.
+;; A directive that occurs twice shows up twice, so an extra entry or target cannot hide.
+(def- header ((ptx str)) -> str
+  (let ((ls (s/split-lines (code ptx nil))))
+    (string-join (append (lines-with ls ".entry") (append (lines-with ls ".target") (append (lines-with ls ".maxntid")
+      (append (lines-with ls ".maxnreg") (lines-with ls ".shared .align"))))) " | ")))
+
+;; Expected header. Zero shared bytes or a zero ceiling means that the directive has to be absent.
+(def- want-header ((name str) (threads i64) (smem i64) (reg i64)) -> str
+  (cat ".visible .entry " name "( | .target sm_80 | .maxntid " (str threads) ", 1, 1" (if (fx= reg 0) "" (cat " | .maxnreg " (str reg)))
+       (if (fx= smem 0) "" (cat " | .shared .align 16 .b8 fa_smem[" (str smem) "];"))))
+
+;; The launch guard of an attention kernel compares the block with the same thread count.
+(def- guarded-p ((ptx str) (threads i64)) -> bool
+  (s/contains (code ptx nil) (cat "  setp.ne.u32 %p125, %r190, " (str threads) ";")))
+
+;; One registry row: entry name, block, shared bytes and register ceiling.
+(struct Row (name str) (threads i64) (smem i64) (reg i64))
+
+;; Every live kernel has to match its expected row, in production order.
+(def- registry-p ((ks (list p/KSpec)) (rows (list Row))) -> bool
+  (cond
+    ((or (null ks) (null rows)) (and (null ks) (null rows)))
+    (t (let* ((k (car ks)) (r (car rows)) (ptx (p/kspec-ptx k)))
+         (and (equal (p/kspec-name k) (row-name r)) (fx= (p/kspec-threads k) (row-threads r))
+              (equal (header ptx) (want-header (row-name r) (row-threads r) (row-smem r) (row-reg r)))
+              (or (not (s/starts-with (row-name r) "alien_fa_")) (guarded-p ptx (row-threads r)))
+              (registry-p (cdr ks) (cdr rows)))))))
+
+;; Kernel IDs of the registered names. Names are hashed into the ID, so list position never decides it.
+(def- ids-of ((ks (list p/KSpec)) (base i64) (m (map str i64))) -> (map str i64)
+  (if (null ks) m (ids-of (cdr ks) base (put m (p/kspec-name (car ks)) (id-of (p/kspec-name (car ks)) base)))))
+
+;; ID of one entry name under an assignment.
+(def- id-of ((name str) (base i64)) -> i64 (fx+ base (hash-name name 0 7)))
+
+;; Position-weighted byte sum below 100,003.
+(def- hash-name ((name str) (i i64) (acc i64)) -> i64
+  (if (fx>= i (len name)) acc (hash-name name (fx+ i 1) (fxmod (fx+ (fx* acc 31) (byte name i)) 100003))))
+
+;; Register numbers follow from the op positions alone. Each expected op is "name line".
+(def- slots ((ops (list str)) (i i64) (m (map str i64))) -> (map str i64)
+  (if (null ops) m (slots (cdr ops) (fx+ i 1) (put m (car (s/split-ws (car ops))) i))))
+
+;; Replace $name in one token by its register, or @entry by its kernel ID.
+(def- resolve ((m (map str i64)) (base i64) (tok str)) -> str
+  (let ((q (s/split-str tok "$")))
+    (cond ((s/starts-with tok "@") (str (id-of (sub tok 1 (len tok)) base))) ((null (cdr q)) tok) (t (cat (car q) "r:" (str (get m (cadr q))))))))
+
+;; Resolve each token of an op.
+(def- resolve-all ((m (map str i64)) (base i64) (ts (list str))) -> (list str)
+  (if (null ts) nil (cons (resolve m base (car ts)) (resolve-all m base (cdr ts)))))
+
+;; Resolve every op and drop its symbolic name.
+(def- resolved ((m (map str i64)) (base i64) (ops (list str))) -> (list str)
+  (if (null ops) nil (cons (string-join (resolve-all m base (cdr (s/split-ws (car ops)))) " ") (resolved m base (cdr ops)))))
+
+;; Registers of the named ops.
+(def- regs-of ((m (map str i64)) (ns (list str))) -> (list i64)
+  (if (null ns) nil (cons (get m (car ns)) (regs-of m (cdr ns)))))
+
+;; Unsigned launch scalar.
+(def- u ((x i64)) -> str (cat " s:u32:" (str x)))
+
+;; An uninitialized buffer with an explicit element count.
+(def- alloc ((name str) (dt str) (n i64)) -> str (cat name " ALLOC " dt " " (str n) " UNINIT"))
+
+;; A complete launch record. Launch ops define no buffer, so their name is only a placeholder.
+(def- launch ((entry str) (x i64) (y i64) (threads i64) (args str)) -> str
+  (cat "_ KERNEL_LAUNCH @" entry " " (str x) " " (str y) " 1 " (str threads) " 1 1 0 " (str (len (s/split-ws args))) " " args))
+
+;; Matrix product with an epilogue: inputs, bias, extents, transposes and result type.
+(def- lt ((name str) (op str) (a str) (b str) (c str) (m i64) (n i64) (k i64) (tr str) (dt str)) -> str
+  (cat name " LT_GEMM " op " " a " " b " " c " " (str m) " " (str n) " " (str k) " " tr " " dt))
+
+;; Plain matrix product.
+(def- gemm ((name str) (a str) (b str) (m i64) (n i64) (k i64) (tr str)) -> str
+  (cat name " GEMM " a " " b " " (str m) " " (str n) " " (str k) " " tr))
+
+;; Integer i of a literal like "a:b:c" or "a b c".
+(def- num ((x str) (sep str) (i i64)) -> i64 !try (s/parse-uint (nth i (s/split-str x sep))))
+
+;; Column sum cascade. Stages are "x:y:rows-per-split" literals, and the last one is named dst.
+(def- colsum ((dst str) (dt str) (src str) (rows i64) (cols i64) (stages (list str))) -> (list str) !try
+  (let* ((g (car stages)) (y (num g ":" 1)) (last (null (cdr stages))) (out (if last dst (cat dst "." (str (len stages))))))
+    (cons (alloc out "f32" (fx* y cols))
+      (cons (launch (cat "alien_colsum_" dt) (num g ":" 0) y 256 (cat "r:" dt ":" src " w:f32:$" out (u rows) (u cols) (u (num g ":" 2))))
+        (if last nil (colsum dst "f32" (cat "$" out) y cols (cdr stages)))))))
+
+;; Stages i of the reduction literals.
+(def- stages ((trees (list str)) (i i64)) -> (list str) (s/split-ws (nth i trees)))
+
+;; Storage type of a precision name.
+(def- storage ((prec str)) -> str (car (s/split-str prec "-")))
+
+;; Entry suffix of one attention kernel.
+(def- shape-name ((dt str) (n i64) (d i64)) -> str (cat dt "_s" (str n) "_d" (str d)))
+
+;; Literals of one fixture: geo is "threads forward-bytes backward-bytes backward-registers", grids is
+;; "pack head pool", and scales is "attention mean".
+(struct Fix (label str) (prec sym) (train bool) (b i64) (s i64) (d i64) (v i64) (fu i64) (hid i64)
+  (geo str) (grids str) (scales str) (trees (list str)))
+
+;; Expected registry, in production order.
+(def- want-rows ((f Fix)) -> (list Row) !try
+  (let* ((dt (storage (str (fix-prec f)))) (f32 (equal dt "f32")) (train (fix-train f)) (d (fix-d f)) (n (fix-s f)) (g (fix-geo f))
+         (th (num g " " 0)) (tag (shape-name dt n d)) (b (if f32 "_b" "")))
+    (append
+      (list (make-row (cat "alien_emb_ln_fwd_" tag (if f32 "_f32_m" "_dt_m")) 256 (fx* 32 d) 0)
+            (make-row (cat "alien_fa_fwd_" tag (cond (train "_ml") (f32 "_mx") (t "_mxh")) b) th (num g " " 1) 0)
+            (make-row (cat "alien_res_mean_concat_" (if train "f32" dt) "_s1_2") 256 0 0))
+      (if (not train) nil
+        (append
+          (list (make-row (cat "alien_pack_qkv_f32_" dt) 256 0 0) (make-row "alien_bce_logits" 256 64 0)
+                (make-row "alien_session_head_dz" 256 0 0) (make-row "alien_slice_cols_f32" 256 0 0)
+                (make-row (cat "alien_fa_bwd_" tag "_p" b) th (num g " " 2) (num g " " 3))
+                (make-row (cat "alien_ln_bwd_emb_s" (str n) "_d" (str d) "_r") 256 (fx* 96 d) 0) (make-row "alien_colsum_f32" 256 0 0))
+          (if f32 nil (list (make-row (cat "alien_colsum_" dt) 256 0 0))))))))
+
+;; Forward ops shared by both plan kinds. Training stacks Q | K | V, and inference pools the inputs before V.
+(def- forward ((f Fix)) -> (list str) !try
+  (let* ((dt (storage (str (fix-prec f)))) (f32 (equal dt "f32")) (train (fix-train f)) (b (fix-b f)) (d (fix-d f)) (n (fix-s f)) (fu (fix-fu f))
+         (rows (fx* b n)) (w (fx* (if train 3 2) d)) (wq (if train "$wqkv" "qkw")) (bq (if train "$bqkv" "qkb")) (fdt (if train "f32" dt))
+         (adt (if train "f32" dt)) (tag (shape-name dt n d)) (q (cat "r:" dt ":$qkv")) (th (num (fix-geo f) " " 0)) (hid (fix-hid f)))
+    (append
+      (list (alloc "y" dt (fx* rows d)) (alloc "xm" "f32" (fx* b d))
+            (launch (cat "alien_emb_ln_fwd_" tag (if f32 "_f32_m" "_dt_m")) b 1 256
+              (cat "r:i64:ids r:f32:items r:f32:pos r:f32:lnw r:f32:lnb w:" dt ":$y w:f32:$xm" (u (fix-v f)) " s:f32:0x3727C5AC"))
+            (if f32 (gemm "qkv" "$y" wq rows w d "0 1") (lt "qkv" "bias" "$y" wq bq rows w d "0 1" dt))
+            (alloc "l" "f32" (if train rows 1)) (alloc "att" adt (fx* b d))
+            (launch (cat "alien_fa_fwd_" tag (cond (train "_ml") (f32 "_mx") (t "_mxh")) (if f32 "_b" "")) b 1 th
+              (cat q " " q " " (if train q (cat "r:" dt ":$y")) (if f32 (cat " r:f32:" bq) "") (if train " w:f32:$l" "") " w:" adt ":$att"
+                   (u 0) (u d) (u (if train (fx* 2 d) 0)) (u w) (if train "" (u d)) " s:f32:" (car (s/split-ws (fix-scales f))))))
+      (append (if train nil (list (lt "pv" "bias" "$att" "w2" "b2" b d d "0 1" adt)))
+        (list (lt "om" "bias" (if train "$att" "$pv") "w3" "b3" b d d "0 1" "f32")
+              (alloc "feat" fdt (fx* b (fx+ d fu)))
+              (launch (cat "alien_res_mean_concat_" fdt "_s1_2") b 1 256 (cat "r:f32:$xm r:f32:$om r:f32:user w:" fdt ":$feat" (u d) (u fu)))
+              (lt "h1" "relu_bias" "$feat" "h0w" "h0b" b hid (fx+ d fu) "0 1" fdt)
+              (lt "z" "bias" "$h1" "h1w" "h1b" b 1 hid "0 1" "f32"))))))
+
+;; Loss, head and pooled gradient ops.
+(def- head-backward ((f Fix)) -> (list str) !try
+  (let* ((b (fix-b f)) (d (fix-d f)) (w (fx+ d (fix-fu f))) (hid (fix-hid f)) (ts (fix-trees f)) (g (fix-grids f)))
+    (append
+      (list (alloc "loss" "f32" 1) (alloc "dz" "f32" b)
+            (launch "alien_bce_logits" 1 1 256 (cat "r:f32:$z r:f32:target w:f32:$loss w:f32:$dz" (u b)))
+            (alloc "dz1" "f32" (fx* b hid))
+            (launch "alien_session_head_dz" (num g " " 1) 1 256 (cat "r:f32:$dz r:f32:$h1 r:f32:h1w w:f32:$dz1" (u b) (u hid)))
+            (lt "gh1w" "none" "$dz" "$h1" "none" 1 hid b "1 0" "f32"))
+      (append (colsum "gh1b" "f32" "$dz" b 1 (stages ts 0))
+        (append (colsum "gh0b" "f32" "$dz1" b hid (stages ts 1))
+          (append
+            (list (lt "gh0w" "none" "$dz1" "$feat" "none" hid w b "1 0" "f32") (gemm "df" "$dz1" "h0w" b w hid "0 0")
+                  (alloc "dp" "f32" (fx* b d))
+                  (launch "alien_slice_cols_f32" (num g " " 2) 1 256 (cat "r:f32:$df w:f32:$dp" (u b) (u d) (u w))))
+            (append (colsum "g3b" "f32" "$dp" b d (stages ts 2))
+              (list (lt "g3w" "none" "$dp" "$att" "none" d d b "1 0" "f32") (gemm "da" "$dp" "w3" b d d "0 0")))))))))
+
+;; Attention, stacked projection, LayerNorm and embedding gradient ops.
+(def- attention-backward ((f Fix)) -> (list str) !try
+  (let* ((dt (storage (str (fix-prec f)))) (f32 (equal dt "f32")) (b (fix-b f)) (d (fix-d f)) (n (fix-s f)) (rows (fx* b n)) (w (fx* 3 d))
+         (ts (fix-trees f)) (q (cat "r:" dt ":$qkv")) (cols (cat (u 0) (u d) (u (fx* 2 d)) (u w))) (part (fx* 8 (fx* n d))))
+    (append
+      (list (alloc "dq" dt (fx* rows w))
+            (launch (cat "alien_fa_bwd_" (shape-name dt n d) "_p" (if f32 "_b" "")) b 1 (num (fix-geo f) " " 0)
+              (cat q " " q " " q " r:f32:$da r:f32:$l" (if f32 " r:f32:$bqkv" "") " w:" dt ":$dq" cols cols " s:f32:" (car (s/split-ws (fix-scales f)))))
+            (if f32 (gemm "gqw" "$dq" "$y" w d rows "1 0") (lt "gqw" "none" "$dq" "$y" "none" w d rows "1 0" "f32"))
+            (if f32 (gemm "dx" "$dq" "$wqkv" rows d w "0 0") (lt "dx" "none" "$dq" "$wqkv" "none" rows d w "0 0" "f32")))
+      (append (colsum "gqb" dt "$dq" rows w (stages ts 3))
+        (append
+          (list (cat "gi ALLOC f32 " (str (fx* (fix-v f) d))) (alloc "pp" "f32" part) (alloc "wp" "f32" part) (alloc "bp" "f32" part)
+                (launch (cat "alien_ln_bwd_emb_s" (str n) "_d" (str d) "_r") n 8 256
+                  (cat "r:i64:ids r:f32:items r:f32:pos r:f32:lnw r:f32:$dx r:f32:$dp w:f32:$gi w:f32:$pp w:f32:$wp w:f32:$bp" (u b) (u (fix-v f))
+                       " s:f32:0x3727C5AC s:f32:" (cadr (s/split-ws (fix-scales f))))))
+          (append (colsum "gp" "f32" "$pp" 8 (fx* n d) (stages ts 4))
+            (append (colsum "gw" "f32" "$wp" (fx* 8 n) d (stages ts 5)) (colsum "gb" "f32" "$bp" (fx* 8 n) d (stages ts 6)))))))))
+
+;; Complete expected plan.
+(def- want-ops ((f Fix)) -> (list str) !try
+  (if (not (fix-train f)) (forward f)
+    (let* ((dt (storage (str (fix-prec f)))) (d (fix-d f)) (n (fx* d d)))
+      (append
+        (list (alloc "wqkv" dt (fx* 3 n)) (alloc "bqkv" "f32" (fx* 3 d))
+              (launch (cat "alien_pack_qkv_f32_" dt) (num (fix-grids f) " " 0) 1 256
+                (cat "r:f32:w0 r:f32:w1 r:f32:w2 r:f32:b0 r:f32:b1 r:f32:b2 w:" dt ":$wqkv w:f32:$bqkv" (u n) (u d))))
+        (append (forward f) (append (head-backward f) (attention-backward f)))))))
+
+;; Output names and the ops that define them.
+(def- want-outs ((train bool)) -> (pair (list str) (list str))
+  (if train
+    (cons (list "loss" "items" "pos" "ln.w" "ln.b" "qkv.w" "qkv.b" "proj.3.w" "proj.3.b" "head.0.w" "head.0.b" "head.1.w" "head.1.b")
+          (list "loss" "gi" "gp" "gw" "gb" "gqw" "gqb" "g3w" "g3b" "gh0w" "gh0b" "gh1w" "gh1b"))
+    (cons (list "logits") (list "z"))))
+
+;; Named intermediate registers that the plan has to expose.
+(def- want-inner ((train bool)) -> (pair (list str) (list str))
+  (let ((ks (list "y" "xm" "qkv" "l" "att" "om" "feat" "h1" "z")))
+    (if train (cons (append ks (list "pv" "dpool" "datt")) (append ks (list "att" "dp" "da"))) (cons (cons "pv" ks) (cons "pv" ks)))))
+
+;; True when the map gives every key its expected register.
+(def- maps-p ((m (map str i64)) (ks (list str)) (rs (list i64))) -> bool
+  (or (null ks) (and (fx= (get-or m (car ks) -1) (car rs)) (maps-p m (cdr ks) (cdr rs)))))
+
+;; Distinct references for every production input key.
+(def- refs () -> (map str str)
+  (map "a.ids" "ids" "a.u" "user" "a.y" "target" "items" "items" "pos" "pos" "ln.w" "lnw" "ln.b" "lnb" "qk.w" "qkw" "qk.b" "qkb"
+       "proj.0.w" "w0" "proj.0.b" "b0" "proj.1.w" "w1" "proj.1.b" "b1" "proj.2.w" "w2" "proj.2.b" "b2" "proj.3.w" "w3" "proj.3.b" "b3"
+       "head.0.w" "h0w" "head.0.b" "h0b" "head.1.w" "h1w" "head.1.b" "h1b"))
+
+;; Every field of the plan under one ID assignment.
+(def- plan-p ((c p/SessCfg) (f Fix) (ops (list str)) (ks (list p/KSpec)) (base i64)) -> bool
+  (let* ((m (slots ops 0 (map))) (o (want-outs (fix-train f))) (i (want-inner (fix-train f))) (regs (regs-of m (cdr o)))
+         (r (p/session-flash-plan-compile! c (ids-of ks base (map)) (refs))))
+    (and (equal (p/sessplan-lines r) (resolved m base ops)) (equal (p/sessplan-out-regs r) regs) (equal (p/sessplan-out-names r) (car o))
+         (or (not (fix-train f)) (maps-p (p/sessplan-regs r) (car o) regs)) (maps-p (p/sessplan-regs r) (car i) (regs-of m (cdr i))))))
+
+;; Compile one configuration. Wrong metadata, a missing kernel, a wrong record and any other planner error
+;; are separate verdicts. Expected text is evaluated first, so an error here comes from the live planner.
+(def- plan ((label str) (prec sym) (train bool) (b i64) (n i64) (d i64) (v i64) (fu i64) (hid i64) (geo str) (grids str) (scales str) (trees (list str))) -> str !try
+  (let* ((f (make-fix label prec train b n d v fu hid geo grids scales trees)) (c (p/make-sesscfg prec train b n d v fu hid))
+         (rows (want-rows f)) (ops (want-ops f)) (r (xa-try (lambda () -> (list p/KSpec) (p/session-flash-kernels c)))) (ks (if (eq (at r 0) 'ok) (at r 1) nil))
+         (q (xa-try (lambda () -> bool (and (plan-p c f ops ks 701) (plan-p c f ops ks 500000))))))
+    (cat (if (registry-p ks rows) "" (cat " " label "/registry"))
+      (cond ((equal q (vec 'ok t)) "") ((eq (at q 0) 'ok) (cat " " label "/plan"))
+            ((s/contains (str (at q 1)) "kernel not loaded") (cat " " label "/kernel")) (t (cat " " label "/trap"))))))
+
+;; How one entry point treats a refused configuration: nothing for the expected admission error, open when it
+;; accepts the configuration, and trap for any other error.
+(def- refusal ((want str) (run (fn () bool !try))) -> str !try
+  (let ((r (xa-try run)))
+    (cond ((eq (at r 0) 'ok) "open") ((s/contains (str (at r 1)) want) "") (t "trap"))))
+
+;; Refused configuration at the predicate, the registry and the planner. Inputs are complete and every kernel
+;; name resolves, so only the admission check can reject it.
+(def- bad ((label str) (prec sym) (b i64) (n i64) (d i64) (v i64) (fu i64) (hid i64)) -> str !try
+  (let* ((c (p/make-sesscfg prec t b n d v fu hid))
+         (reg (refusal "session-flash-kernels: unsupported session plan" (lambda () -> bool (pairp (p/session-flash-kernels c)))))
+         (pl (refusal "session-flash-plan-compile!: unsupported session plan"
+               (lambda () -> bool (p/sessplan-p (p/session-flash-plan-compile! c (map) (refs)))))))
+    (cat (if (p/session-cfg-ok-p c) (cat " " label "/admitted") "") (if (equal reg "") "" (cat " " label "/registry"))
+         (if (equal pl "") "" (cat " " label "/plan")))))
+
+;; Exported attention kernels outside the session plan: the SDPA forward modes and the tensor backward.
+(def- kernel ((label str) (dir sym) (dt sym) (n i64) (d i64) (mode sym) (bias bool) (threads i64) (smem i64) (reg i64)) -> str !try
+  (let* ((name (cat "alien_fa_" (str dir) "_" (shape-name (str dt) n d) "_" (str mode) (if bias "_b" "")))
+         (r (xa-try (lambda () -> bool
+              (let ((ptx (fa/fa-ptx-module (list (if (eq dir 'fwd) (fa/fa-fwd-ptx dt n d mode bias) (fa/fa-bwd-ptx dt n d mode bias))))))
+                (and (equal (header ptx) (want-header name threads smem reg)) (guarded-p ptx threads)))))))
+    (cond ((equal r (vec 'ok t)) "") ((eq (at r 0) 'ok) (cat " " label "/registry")) (t (cat " " label "/trap")))))
+
+;; One generic attention window: scores, softmax chain and the product with V.
+(def- window ((q str) (k str) (v str) (b i64) (n i64) (d i64) (r i64)) -> (list str)
+  (let ((ref (lambda ((i i64)) -> str (cat "r:" (str (fx+ r i))))) (bn (cat (str b) " " (str n) " ")))
+    (list (cat "BMM " q " " k " " bn (str n) " " (str d) " 0 1") (cat "ALLOC f32 " (str (fx* b (fx* n n))))
+          (cat "KERNEL_LAUNCH 9 1 1 1 256 1 1 0 2 r:f32:" (funcall ref 0) " w:f32:" (funcall ref 1))
+          (cat "BMM " (funcall ref 1) " " v " " bn (str d) " " (str n) " 0 0"))))
+
+;; Only the chain ops of the window are certified.
+(def- certified ((line str)) -> bool (or (s/starts-with line "ALLOC ") (s/starts-with line "KERNEL_LAUNCH 9 ")))
+
+;; Rewrite the first window that applies.
+(def- fuse ((ls (list str)) (outs (list i64)) (dt sym) (kid i64)) -> (pair sym any) (p/plan-fuse-sdpa-lines ls outs dt kid 0.125 certified))
+
+;; Rewrite two stacked attention layers in turn. The second layer reads the first one's result, and every
+;; later register moves down by two for each rewritten window.
+(def- sdpa ((label str) (dt sym) (b i64) (n i64) (d i64) (threads i64) (elems i64)) -> str !try
+  (let* ((t1 (str dt)) (tail (lambda ((r i64)) -> str (cat "CAST f32 r:" (str r)))) (line (lambda ((kid i64) (q str) (k str) (v str) (o i64)) -> str
+           (cat "KERNEL_LAUNCH " (str kid) " " (str b) " 1 1 " (str threads) " 1 1 0 10 r:" t1 ":" q " r:" t1 ":" k " r:" t1 ":" v " w:" t1 ":r:" (str o)
+                (u 0) (u 0) (u 0) (u d) (u d) " s:f32:0x3E000000"))) (buf (cat "ALLOC " t1 " " (str elems) " UNINIT")) (cast (cat "CAST " t1 " p:0"))
+         (first-w (window "r:0" "p:1" "p:2" b n d 1)) (next-w (window "r:4" "r:0" "p:2" b n d 5))
+         (ls (cons cast (append first-w (append next-w (list (funcall tail 8))))))
+         (r (xa-try (lambda () -> bool
+              (let* ((a (fuse ls (list 4 8 9) dt 77)) (c (fuse (car (cdr a)) (cdr (cdr a)) dt 1234)))
+                (and (eq (car a) 'ok) (eq (car c) 'ok)
+                     (equal (cdr a) (cons (append (list cast buf (funcall line 77 "r:0" "p:1" "p:2" 1)) (append (window "r:1" "r:0" "p:2" b n d 3) (list (funcall tail 6)))) (list 1 6 7)))
+                     (equal (cdr c) (cons (list cast buf (funcall line 77 "r:0" "p:1" "p:2" 1) buf (funcall line 1234 "r:1" "r:0" "p:2" 3) (funcall tail 3)) (list 1 3 5)))))))))
+    (cond ((equal r (vec 'ok t)) "") ((eq (at r 0) 'ok) (cat " " label "/plan")) (t (cat " " label "/trap")))))
+
+;; A window outside the kernel envelope has to stay unfused. Apart from its shape it is the accepted window.
+(def- bad-sdpa ((label str) (dt sym) (b i64) (n i64) (d i64)) -> str !try
+  (let ((r (xa-try (lambda () -> (pair sym any) (fuse (cons "CAST f32 p:0" (window "r:0" "p:1" "p:2" b n d 1)) (list 4) dt 77)))))
+    (cond ((equal r (vec 'ok (cons 'none "no SDPA window"))) "") ((eq (at r 0) 'ok) (cat " " label "/plan")) (t (cat " " label "/trap")))))
+
+;; Boundary fixtures: 21 training plans and 5 inference plans. The odd shapes leave a partial MMA tile, a
+;; partial reduction split or a partial last block. The edge plans sit on one u32 admission limit each.
+(def- plans () -> (list str) !try
+  (list
+    (plan "unit" 'bf16 t 1 1 32 1 1 1 "32 5248 5312 0" "12 1 1" "0x3E3504F3 0x3F800000"
+          (list "1:1:1" "1:1:1" "1:1:1" "1:1:1" "1:1:8" "1:1:8" "1:1:8"))
+    (plan "odd" 'bf16 t 3 33 96 11 5 7 "96 16128 19392 136" "108 1 2" "0x3DD105EC 0x3CF83E10"
+          (list "1:1:3" "1:1:3" "1:1:3" "2:2:50 2:1:2" "13:1:8" "1:5:53 1:1:5" "1:5:53 1:1:5"))
+    (plan "wide" 'f16 t 5 64 256 20000 16 512 "128 38144 30208 136" "768 10 5" "0x3D800000 0x3C800000"
+          (list "1:1:5" "2:1:5" "1:1:5" "3:5:64 3:1:5" "64:1:8" "1:8:64 1:1:8" "1:8:64 1:1:8"))
+    (plan "s48" 'bf16 t 9 48 160 40 3 65 "96 16128 19392 136" "300 3 6" "0x3DA1E89B 0x3CAAAAAB"
+          (list "1:1:9" "1:1:9" "1:1:9" "2:7:62 2:1:7" "30:1:8" "1:6:64 1:1:6" "1:6:64 1:1:6"))
+    (plan "s32" 'f16-pure t 66 32 128 9 130 31 "64 18816 10752 0" "192 8 33" "0x3DB504F3 0x3D000000"
+          (list "1:2:33 1:1:2" "1:2:33 1:1:2" "1:2:33 1:1:2" "2:33:64 2:1:33" "16:1:8" "1:4:64 1:1:4" "1:4:64 1:1:4"))
+    (plan "s15" 'bf16-pure t 130 15 224 300 9 2 "32 5248 5312 0" "588 2 114" "0x3D88D677 0x3D888889"
+          (list "1:3:44 1:1:3" "1:3:44 1:1:3" "1:3:44 1:1:3" "3:31:63 3:1:31" "14:1:8" "1:2:60 1:1:2" "1:2:60 1:1:2"))
+    (plan "s16" 'f16 t 2 16 64 5 2 3 "32 9344 5312 0" "48 1 1" "0x3E000000 0x3D800000"
+          (list "1:1:2" "1:1:2" "1:1:2" "1:1:32" "4:1:8" "1:2:64 1:1:2" "1:2:64 1:1:2"))
+    (plan "batch" 'bf16 t 512 64 256 20000 16 512 "128 38144 30208 136" "768 1024 512" "0x3D800000 0x3C800000"
+          (list "1:8:64 1:1:8" "2:8:64 2:1:8" "1:8:64 1:1:8" "3:512:64 3:8:64 3:1:8" "64:1:8" "1:8:64 1:1:8" "1:8:64 1:1:8"))
+    (plan "strict" 'f32 t 7 33 128 50 3 300 "256 15808 28800 96" "192 9 4" "0x3DB504F3 0x3CF83E10"
+          (list "1:1:7" "2:1:7" "1:1:7" "2:4:58 2:1:4" "17:1:8" "1:5:53 1:1:5" "1:5:53 1:1:5"))
+    (plan "strict-16" 'f32 t 2 16 64 6 1 9 "256 5952 5760 64" "48 1 1" "0x3E000000 0x3D800000"
+          (list "1:1:2" "1:1:2" "1:1:2" "1:1:32" "4:1:8" "1:2:64 1:1:2" "1:2:64 1:1:2"))
+    (plan "strict-17" 'f32 t 17 17 192 31 8 100 "256 10880 15104 0" "432 7 13" "0x3D93CD3A 0x3D70F0F1"
+          (list "1:1:17" "1:1:17" "1:1:17" "3:5:58 3:1:5" "13:1:8" "1:3:46 1:1:3" "1:3:46 1:1:3"))
+    (plan "strict-64" 'f32 t 40 64 256 77 2 257 "256 20736 46592 128" "768 41 40" "0x3D800000 0x3C800000"
+          (list "1:1:40" "2:1:40" "1:1:40" "3:40:64 3:1:40" "64:1:8" "1:8:64 1:1:8" "1:8:64 1:1:8"))
+    (plan "grid-4095" 'bf16 t 1 1 32 2 1 1048320 "32 5248 5312 0" "12 4095 1" "0x3E3504F3 0x3F800000"
+          (list "1:1:1" "4095:1:1" "1:1:1" "1:1:1" "1:1:8" "1:1:8" "1:1:8"))
+    (plan "grid-4096" 'bf16 t 1 1 32 2 1 1048321 "32 5248 5312 0" "12 4096 1" "0x3E3504F3 0x3F800000"
+          (list "1:1:1" "4096:1:1" "1:1:1" "1:1:1" "1:1:8" "1:1:8" "1:1:8"))
+    (plan "grid-cap" 'f32 t 30000 2 64 3 4 100 "256 5952 5760 64" "48 4096 4096" "0x3E000000 0x3F000000"
+          (list "1:469:64 1:8:59 1:1:8" "1:469:64 1:8:59 1:1:8" "1:469:64 1:8:59 1:1:8" "1:938:64 1:15:63 1:1:15" "1:1:8" "1:1:16" "1:1:16"))
+    (plan "rows-cap" 'bf16 t 5000000 1 32 2 3 2 "32 5248 5312 0" "12 4096 4096" "0x3E3504F3 0x3F800000"
+          (list "1:65535:77 1:1024:64 1:16:64 1:1:16" "1:65535:77 1:1024:64 1:16:64 1:1:16" "1:65535:77 1:1024:64 1:16:64 1:1:16" "1:65535:77 1:1024:64 1:16:64 1:1:16" "1:1:8" "1:1:8" "1:1:8"))
+    (plan "packed-edge" 'bf16 t 44739242 1 32 2 1 2 "32 5248 5312 0" "12 4096 4096" "0x3E3504F3 0x3F800000"
+          (list "1:65535:683 1:1024:64 1:16:64 1:1:16" "1:65535:683 1:1024:64 1:16:64 1:1:16" "1:65535:683 1:1024:64 1:16:64 1:1:16" "1:65535:683 1:1024:64 1:16:64 1:1:16" "1:1:8" "1:1:8" "1:1:8"))
+    (plan "vocab-edge" 'f32 t 2 1 64 67108863 1 2 "256 5952 5760 64" "48 1 1" "0x3E000000 0x3F800000"
+          (list "1:1:2" "1:1:2" "1:1:2" "1:1:2" "1:1:8" "1:1:8" "1:1:8"))
+    (plan "user-edge" 'f32 t 1 3 64 2 4294966975 1 "256 5952 5760 64" "48 1 1" "0x3E000000 0x3EAAAAAB"
+          (list "1:1:1" "1:1:1" "1:1:1" "1:1:3" "1:1:8" "1:1:24" "1:1:24"))
+    (plan "loop-edge" 'bf16 t 8386559 1 32 20000 16 512 "32 5248 5312 0" "12 4096 4096" "0x3E3504F3 0x3F800000"
+          (list "1:65535:128 1:1024:64 1:16:64 1:1:16" "2:65535:128 2:1024:64 2:16:64 2:1:16" "1:65535:128 1:1024:64 1:16:64 1:1:16" "1:65535:128 1:1024:64 1:16:64 1:1:16" "1:1:8" "1:1:8" "1:1:8"))
+    (plan "hidden-edge" 'f16 t 1 4 32 2 1 130150524 "32 5248 5312 0" "12 4096 1" "0x3E3504F3 0x3E800000"
+          (list "1:1:1" "508401:1:1" "1:1:1" "1:1:4" "1:1:8" "1:1:32" "1:1:32"))
+    (plan "serve" 'f32 nil 3 33 128 11 5 7 "256 15808 0 0" "" "0x3DB504F3 0x3CF83E10"
+          nil)
+    (plan "serve-64" 'f32 nil 300 64 192 1000 7 64 "256 20736 0 0" "" "0x3D93CD3A 0x3C800000"
+          nil)
+    (plan "serve-bf16" 'bf16 nil 512 64 256 20000 16 512 "128 38144 0 0" "" "0x3D800000 0x3C800000"
+          nil)
+    (plan "serve-f16" 'f16 nil 2 1 32 3 1 1 "32 5248 0 0" "" "0x3E3504F3 0x3F800000"
+          nil)
+    (plan "serve-pure" 'bf16-pure nil 11 50 96 8 2 129 "128 21760 0 0" "" "0x3DD105EC 0x3CA3D70A"
+          nil)))
+
+;; Configurations just outside one admission limit each.
+(def- refusals () -> (list str) !try
+  (list (bad "rows-over" 'bf16 8 65 64 10 4 8) (bad "no-rows" 'bf16 8 0 64 10 4 8) (bad "width-over" 'f16 8 16 288 10 4 8)
+        (bad "width-odd" 'bf16 8 16 48 10 4 8) (bad "width-strict" 'f32 8 16 96 10 4 8) (bad "no-width" 'bf16 8 16 0 10 4 8)
+        (bad "type" 'f64 8 16 64 10 4 8) (bad "legacy-type" 'bf16-legacy 8 16 64 10 4 8) (bad "no-batch" 'bf16 0 16 64 10 4 8)
+        (bad "batch-over" 'bf16 2147483648 1 32 10 4 8) (bad "no-vocab" 'bf16 8 16 64 0 4 8) (bad "no-user" 'bf16 8 16 64 10 0 8)
+        (bad "no-hidden" 'bf16 8 16 64 10 4 0) (bad "packed-over" 'bf16 44739243 1 32 2 1 2) (bad "vocab-over" 'f32 2 1 64 67108864 1 2)
+        (bad "user-over" 'f32 1 3 64 2 4294966976 1) (bad "loop-over" 'bf16 8386560 1 32 20000 16 512)
+        (bad "hidden-over" 'f16 1 4 32 2 1 130150525)))
+
+;; Attention kernels that a caller launches by name.
+(def- kernels () -> (list str) !try
+  (list (kernel "o-64" 'fwd 'bf16 64 256 'o nil 128 38144 0) (kernel "o-33" 'fwd 'f16 33 160 'o nil 96 16128 0) (kernel "ol-17" 'fwd 'bf16 17 192 'ol nil 64 18816 0)
+        (kernel "o-strict" 'fwd 'f32 20 128 'o nil 256 13312 0)
+        (kernel "g-32" 'bwd 'bf16 32 128 'g nil 64 20992 112) (kernel "g-17" 'bwd 'f16 17 128 'g nil 64 20992 112) (kernel "g-32-wide" 'bwd 'bf16 32 160 'g nil 64 20992 0)
+        (kernel "g-48" 'bwd 'bf16 48 128 'g nil 96 31680 0) (kernel "p-33" 'bwd 'f16 33 64 'p nil 96 19392 136)
+        (kernel "g-strict-17" 'bwd 'f32 17 64 'g t 256 19712 80) (kernel "g-strict-64" 'bwd 'f32 64 64 'g t 256 46592 168)
+        (kernel "g-strict-33" 'bwd 'f32 33 64 'g t 256 28800 0) (kernel "g-strict-plain" 'bwd 'f32 17 64 'g nil 256 19712 0)
+        (kernel "p-strict-plain" 'bwd 'f32 16 64 'p nil 256 5760 0) (kernel "p-strict-50" 'bwd 'f32 50 64 'p t 256 46592 0)))
+
+;; SDPA rewrites over two stacked layers, and windows that have to stay unfused.
+(def- rewrites () -> (list str) !try
+  (list (sdpa "sdpa-odd" 'bf16 6 33 96 96 19008) (sdpa "sdpa-strict" 'f32 2 5 128 256 1280) (sdpa "sdpa-edge" 'f16 134217727 1 32 32 4294967264)
+        (bad-sdpa "sdpa-rows" 'bf16 8 65 64) (bad-sdpa "sdpa-width" 'bf16 8 16 48) (bad-sdpa "sdpa-strict-width" 'f32 8 16 96)
+        (bad-sdpa "sdpa-batch" 'bf16 0 16 64) (bad-sdpa "sdpa-over" 'f16 134217728 1 32) (bad-sdpa "sdpa-type" 'f64 8 16 64)))
+
+;; List every failed fixture so the fault gate can require the exact set.
+(def xa-cli-main () -> i64 (!io !try)
+  (let ((bad (string-join (append (plans) (append (refusals) (append (kernels) (rewrites)))) "")))
+    (if (equal bad "") (progn (print "[PASS] FlashAttention launch: 26 session plans, 18 refusals, 15 kernels, 9 rewrites") 0)
+      (progn (print (cat "[MISMATCH]" bad)) 1))))

@@ -1,0 +1,628 @@
+#!/usr/bin/env alien-run
+;;; FlashAttention launch geometry: confirm live plan mismatches, then refute each clean declaration's exact
+;;; quantified type against a fresh production extraction. Mixed modules pair clean boxed code with mutated
+;;; native code, so representation faults are tested apart from arithmetic faults.
+(import sh :as sh)
+(import str :as s)
+
+;; Source of the native sample. Five roots are private, so it runs on scratch modules that only add them to
+;; the export lists. Boxed roots see every dtype name, including two unsupported ones. Limits sit one below, on
+;; and above the largest admitted row count, and small shapes cover the whole kernel envelope and its edges.
+(def- sampler () -> str
+  (cat "(import ml.cuda_flash_attn_plan :as fa)\n(import ml.plan_pattern_fuse :as p)\n"
+    "(def- boundary ((i i64)) -> i64\n"
+    "  (let ((base (nth (fx/ i 256) (list -1152921504606846848 -4294967296 -1073741824 -4096 -512 -256 0 256 512 768 1024 1536 2048 4096 8192 16384\n"
+    "                                     32768 65536 1048576 4194304 16777216 134217728 536870912 1073741824 2147483648 3221225472 4294967296 8589934592\n"
+    "                                     1099511627776 281474976710656 576460752303423488 1152921504606846848))))\n"
+    "    (fx+ base (fx- (fxmod i 256) 128))))\n"
+    "(def- bit ((b bool)) -> str (if b \"1\" \"0\"))\n"
+    "(def- line ((i i64)) -> str\n"
+    "  (let* ((b (boundary i)) (d (boundary (fxmod (fx+ (fx* i 4051) 19) 8192))) (n (fx- (fxmod (fx* i 37) 69) 2)) (w (fx* 16 (fxmod (fx* i 5) 19)))\n"
+    "         (c (nth (fxmod i 4) (list 0 256 1048576 4294967295))) (r (fx+ (fx/ (fx- 4294967295 c) (if (fx< d 1) 1 d)) (fx- (fxmod i 3) 1)))\n"
+    "         (e (fxmod (fx/ i 5) 6)) (x (fxmod (fx/ i 7) 2)) (y (fxmod (fx/ i 11) 2)) (k (fxmod i 5)) (dt (nth k (list 'f32 'bf16 'f16 'f64 'none))))\n"
+    "    (string-join (list (str b) (str d) (str n) (str w) (str c) (str r) (str e) (str x) (str y) (str k)\n"
+    "      (str (fa/fa-sp b)) (str (fa/fa-sp n)) (bit (fa/fa-index-ok-p b d c)) (bit (fa/fa-index-ok-p r d c)) (str (fa/dc16 b (fx= x 1))) (str (fa/dc16 w nil))\n"
+    "      (str (fa/fa16-bwd-maxreg b d (fx= x 1))) (str (fa/fa16-bwd-maxreg (fx* 16 e) w (fx= x 1))) (str (fa/fa32-bwd-maxreg b d (fx= x 1) (fx= y 1)))\n"
+    "      (str (fa/fa32-bwd-maxreg n e (fx= x 1) (fx= y 1))) (str (fa/ln-bwd-nb)) (str (p/grid-of b)) (str (p/grid-of r))\n"
+    "      (bit (fa/fa-dt-ok-p dt)) (bit (fa/fa-shape-ok-p dt n w)) (bit (fa/fa-shape-ok-p dt b d)) (str (fa/fa-threads dt n)) (str (fa/fa-threads dt b))) \" \")))\n"
+    "(def- lines ((i i64) (acc (list str))) -> str (if (fx< i 0) (string-join acc \"\\n\") (lines (fx- i 1) (cons (line i) acc))))\n"
+    "(def xa-cli-main () -> i64 !io (print (lines 8191 nil)) 0)\n"))
+
+;; Run the sampler on the real definitions with wider exports.
+(def- sample! ((dir str)) -> str (!io !fs !exec !try)
+  (let* ((plan (read-file "lib/ml/plan_pattern_fuse.aln")) (attn (read-file "lib/ml/cuda_flash_attn_plan.aln")) (src (cat dir "/Sample.aln"))
+         (_p (write-file (cat dir "/lib/ml/plan_pattern_fuse.aln") (change plan "(export SessCfg " "(export grid-of SessCfg ")))
+         (_a (write-file (cat dir "/lib/ml/cuda_flash_attn_plan.aln") (change attn "(export fa-dt-ok-p " "(export dc16 fa16-bwd-maxreg fa32-bwd-maxreg fa-dt-ok-p ")))
+         (_s (write-file src (sampler))) (r (sh/exec-cmd (list "build/alien-run" "--lib-dir" (cat dir "/lib") src) "")))
+    (write-file (cat dir "/lib/ml/plan_pattern_fuse.aln") plan)
+    (write-file (cat dir "/lib/ml/cuda_flash_attn_plan.aln") attn)
+    (if (and (fx= (at r 0) 0) (equal (at r 2) "")) (s/trim (at r 1)) (error (cat "sampler: " (at r 1) (at r 2))))))
+
+;; No oracle arithmetic here: evaluate the exact definitions just built. The dtype roots only exist over boxed
+;; values, so they run on their boxed definitions under one concrete model. Reject a one-sided sample.
+(def- parity! ((dir str) (lean str)) -> bool (!io !fs !exec !try)
+  (let* ((file (cat dir "/Parity.lean")) (data (cat dir "/vectors")) (_v (write-file data (sample! dir)))
+         (_w (write-file file (cat
+           "import FlashAttnLaunchExtracted\nopen AlienPrelude FlashAttnLaunchExtracted\n" (model)
+           "def bit (b : Bool) : String := if b then \"1\" else \"0\"\n"
+           "def num (v : AVal) : String := match v with | AVal.int n => toString n | _ => \"boxed\"\n"
+           "def main (args : List String) : IO Unit := do\n"
+           "  let text <- IO.FS.readFile args.head!\n  let rows := text.splitOn \"\\n\"\n"
+           "  unless rows.length == 8192 do throw (IO.userError \"short sample\")\n  let mut admitted := 0\n  let mut shaped := 0\n"
+           "  for line in rows do\n    let xs := line.splitOn \" \"\n"
+           "    let v := (xs.take 10).map (fun x => Int64.ofInt x.toInt!)\n"
+           "    let b := v[0]!; let d := v[1]!; let s := v[2]!; let w := v[3]!; let c := v[4]!; let r := v[5]!; let e := v[6]!\n"
+           "    let x := v[7]! == 1; let y := v[8]! == 1\n"
+           "    let dt := AVal.sym ([\"f32\", \"bf16\", \"f16\", \"f64\", \"none\"][v[9]!.toInt.toNat]!)\n"
+           "    let n := fun (x : Int64) => toString x.toInt\n    let i := fun (x : Int64) => AVal.int x.toInt\n"
+           "    let ok := AlienNative.ml_cuda_flash_attn_plan_fa_index_ok_p r d c\n    if ok then admitted := admitted + 1\n"
+           "    let fit := aTruth (ml_cuda_flash_attn_plan_fa_shape_ok_p dt (i s) (i w))\n    if fit then shaped := shaped + 1\n"
+           "    let ys := [n (AlienNative.ml_cuda_flash_attn_plan_fa_sp b), n (AlienNative.ml_cuda_flash_attn_plan_fa_sp s),\n"
+           "      bit (AlienNative.ml_cuda_flash_attn_plan_fa_index_ok_p b d c), bit ok,\n"
+           "      n (AlienNative.ml_cuda_flash_attn_plan_dc16 b x), n (AlienNative.ml_cuda_flash_attn_plan_dc16 w false),\n"
+           "      n (AlienNative.ml_cuda_flash_attn_plan_fa16_bwd_maxreg b d x), n (AlienNative.ml_cuda_flash_attn_plan_fa16_bwd_maxreg (16 * e) w x),\n"
+           "      n (AlienNative.ml_cuda_flash_attn_plan_fa32_bwd_maxreg b d x y), n (AlienNative.ml_cuda_flash_attn_plan_fa32_bwd_maxreg s e x y),\n"
+           "      n AlienNative.ml_cuda_flash_attn_plan_ln_bwd_nb, n (AlienNative.ml_plan_pattern_fuse_grid_of b), n (AlienNative.ml_plan_pattern_fuse_grid_of r),\n"
+           "      bit (aTruth (ml_cuda_flash_attn_plan_fa_dt_ok_p dt)), bit fit, bit (aTruth (ml_cuda_flash_attn_plan_fa_shape_ok_p dt (i b) (i d))),\n"
+           "      num (ml_cuda_flash_attn_plan_fa_threads dt (i s)), num (ml_cuda_flash_attn_plan_fa_threads dt (i b))]\n"
+           "    unless ys == xs.drop 10 do throw (IO.userError (line ++ toString ys))\n"
+           "  unless 1000 < admitted && admitted < 7192 && 1000 < shaped && shaped < 7192 do\n"
+           "    throw (IO.userError s!\"one-sided sample: {admitted} {shaped}\")\n"
+           "  IO.println \"8192/8192\"\n")))
+         (r (sh/exec-timeout 300 (list (cons "LEAN_PATH" dir)) (list lean "-j1" "-DwarningAsError=true" "--run" file data) "")))
+    (if (and (fx= (at r 0) 0) (equal (at r 2) "") (equal (s/trim (at r 1)) "8192/8192"))
+      (progn (print "[PASS] Native/Lean parity: 8192 pairs x 10 roots") t) (error (cat "parity: " (at r 1) (at r 2))))))
+
+;; A concrete model of the unmodelled operations. Claims hold for every model, so one model refutes them.
+(def- model () -> str "instance : AValModel := AValModel.mk (fun _ v => v) (fun _ => false) (fun _ _ => false)\n")
+
+;; Source module, single edit, first live verdict, first broken proof and refutations. Arguments
+;; after | inhabit the clean premises when the refuting ones are only admitted by the fault.
+(def- cases () -> (list (tuple str str str str str (list str)))
+  (list
+    (vec "cuda_flash_attn_plan" "(fx* 16 (fx/ (fx+ s 15) 16))"
+      "(fx* 16 (fx/ s 16))" "unit/registry" "padded_exact"
+      (list "padded_exact 17" "padded_cover 17" "padded_cases 1" "padded_warp_rows 17 16" "padded_micro_rows 5 3"
+            "padded_tile_slot 17 40 16 0" "cap_half_pooled 33 128" "cap_half_tensor 17 128" "cap_strict_pooled 33" "padded_bridge 17"))
+    (vec "cuda_flash_attn_plan" "(fx* 16 (fx/ (fx+ s 15) 16))"
+      "(fx* 16 (fx+ (fx/ s 16) 1))" "wide/registry" "padded_exact"
+      (list "padded_least 16 16" "padded_idempotent 5" "padded_unchanged 32" "forward_shared_memory 64 64"))
+    (vec "cuda_flash_attn_plan" "(fx* 16 (fx/ (fx+ s 15) 16))"
+      "(fx+ s (fxmod s 16))" "unit/registry" "padded_exact"
+      (list "padded_growth 15 16" "threads_whole_warps \"bf16\" 1" "threads_fragment_rows \"f16\" 1 3" "threads_warp_tiles \"bf16\" 1"))
+    (vec "cuda_flash_attn_plan" "256 (fx* 2 (fa-sp s))))"
+      "256 (fx* 2 s)))" "unit/registry" "threads_eq"
+      (list "threads_half \"bf16\" 17" "threads_cover_rows \"f16\" 1 5" "threads_copy_share \"bf16\" 17 64"))
+    (vec "cuda_flash_attn_plan" "256 (fx* 2 (fa-sp s))))"
+      "128 (fx* 2 (fa-sp s))))" "strict/registry" "threads_eq"
+      (list "threads_strict 5"))
+    (vec "cuda_flash_attn_plan" "(fx>= s 1) (fx<= s 64) (fx>= d 32)"
+      "(fx>= s 1) (fx<= s 65) (fx>= d 32)" "rows-over/admitted" "shape_eq"
+      (list "shape_half_iff \"bf16\" 65 64"))
+    (vec "cuda_flash_attn_plan" "(fx>= s 1) (fx<= s 64) (fx>= d 32)"
+      "(fx>= s 2) (fx<= s 64) (fx>= d 32)" "unit/registry" "shape_eq"
+      (list "shape_fewer_rows \"f16\" 2 1 32"))
+    (vec "cuda_flash_attn_plan" "(fxmod d (if (eq dt 'f32) 64 32))"
+      "(fxmod d 32)" "width-strict/admitted" "shape_eq"
+      (list "shape_strict_iff 8 96"))
+    (vec "cuda_flash_attn_plan" "(fxmod d (if (eq dt 'f32) 64 32))"
+      "(fxmod d (if (eq dt 'f32) 64 128))" "unit/registry" "shape_eq"
+      (list "shape_strict_covers_half \"bf16\" 1 64"))
+    (vec "cuda_flash_attn_plan" "(fxmod d (if (eq dt 'f32) 64 32))"
+      "(fxmod d (if (eq dt 'f32) 64 4))" "width-odd/admitted" "shape_eq"
+      (list "shape_vector_stride \"bf16\" 1 36 1 | \"bf16\" 33 96 2" "shape_column_blocks \"f16\" 1 36 | \"f16\" 33 96"))
+    (vec "cuda_flash_attn_plan" "(or (eq dt 'f32) (eq dt 'bf16) (eq dt 'f16)))\n\n  ;; True when one CTA"
+      "(or (eq dt 'f32) (eq dt 'bf16) (eq dt 'f16) (eq dt 'f64)))\n\n  ;; True when one CTA" "sdpa-type/plan" "dtype_iff"
+      (list "dtype_iff \"f64\"" "shape_other_types \"f64\" 8 64"))
+    (vec "cuda_flash_attn_plan" "(fx/ (fx- 4294967295 cols) ld)"
+      "(fx/ (fx- 4294967296 cols) ld)" "vocab-over/admitted" "index_iff"
+      (list "index_iff 65536 65536 0" "index_address 65536 65536 0 65535 65535 | 3 5 7 2 4"
+            "index_row_block 65536 65536 0 0 65536 | 3 8 0 2 6" "index_most_rows 65536 0" "head_loop_guard 8386560 512 | 8386559 512"
+            "feature_loop_index 1 4294967040 0 4294967039 | 3 40 2 39"))
+    (vec "cuda_flash_attn_plan" "(fx/ (fx- 4294967295 cols) ld)"
+      "(fx/ (fx- 17179869183 cols) ld)" "packed-over/admitted" "index_iff"
+      (list "packed_slot 44739243 1 32 0 0 0 0 | 44739242 1 32 44739241 0 2 31" "pooled_loop_guard 134217728 1 32 | 44739242 1 32"))
+    (vec "cuda_flash_attn_plan" "(fx<= rows (fx/ (fx- 4294967295 cols) ld))"
+      "(fx< rows (fx/ (fx- 4294967295 cols) ld))" "packed-edge/registry" "index_iff"
+      (list "index_symmetric 65535 65536 0" "index_bridge 1 4294967295 0"))
+    (vec "cuda_flash_attn_plan" "(fx< cols 4294967296)"
+      "(fx< cols 1000)" "unit/registry" "index_iff"
+      (list "index_no_stride 5 1000" "index_extra_row 1 1000 0"))
+    (vec "cuda_flash_attn_plan" "(fx>= rows 0) (fx>= ld 0)"
+      "(fx<= rows 1000000) (fx>= ld 0)" "grid-4095/registry" "index_iff"
+      (list "index_negative (-1) 1 0"))
+    (vec "cuda_flash_attn_plan" "(fx>= rows 0) (fx>= ld 0)"
+      "(fx>= rows 0) (fx>= ld 33)" "unit/registry" "index_iff"
+      (list "index_smaller 1 64 0 1 32 0" "packed_narrower 1 1 32"))
+    (vec "cuda_flash_attn_plan" "(not (fx= 0 (fxmod d 64)))) 32 64)"
+      "(not (fx= 0 (fxmod d 32)))) 32 64)" "unit/registry" "block_exact"
+      (list "block_exact 96" "block_divides 96" "block_stages 32" "block_column 96 95" "block_bridge 96 false"))
+    (vec "cuda_flash_attn_plan" "(not (fx= 0 (fxmod d 64)))) 32 64)"
+      "(not (fx= 0 (fxmod d 64)))) 32 128)" "wide/registry" "block_exact"
+      (list "block_vectors 64"))
+    (vec "cuda_flash_attn_plan" "((and pooled (fx>= sp 48)) 136)"
+      "((and pooled (fx>= sp 32)) 136)" "s32/registry" "cap_half_exact"
+      (list "cap_half_exact 32 5 true" "cap_half_bridge 32 5 true"))
+    (vec "cuda_flash_attn_plan" "((and pooled (fx>= sp 48)) 136)"
+      "((and pooled (fx>= sp 48)) 260)" "odd/registry" "cap_half_exact"
+      (list "cap_half_valid 48 64 true"))
+    (vec "cuda_flash_attn_plan" "((fx= s 64) (if pooled 128 168))"
+      "((fx= s 64) (if pooled 168 128))" "strict-64/registry" "cap_strict_exact"
+      (list "cap_strict_exact 64 4 true true" "cap_strict_full 4 false true" "cap_strict_bridge 64 4 true true"))
+    (vec "cuda_flash_attn_plan" "((and pooled bias (fx= rm 1)) 64)"
+      "((and pooled (fx= rm 1)) 64)" "p-strict-plain/registry" "cap_strict_exact"
+      (list "cap_strict_unbiased 5 1 true"))
+    (vec "cuda_flash_attn_plan" "((and pooled bias (fx= rm 3)) 96)"
+      "((and pooled bias (fx= rm 3)) 100)" "strict/registry" "cap_strict_exact"
+      (list "cap_strict_valid 48 3 true true"))
+    (vec "cuda_flash_attn_plan" "(def ln-bwd-nb () -> i64 8)"
+      "(def ln-bwd-nb () -> i64 0)" "unit/plan" "split_rows"
+      (list "split_rows 3 1"))
+    (vec "cuda_flash_attn_plan" "(def ln-bwd-nb () -> i64 8)"
+      "(def ln-bwd-nb () -> i64 16)" "unit/plan" "split_rows"
+      (list "split_balance 1" "split_partials 1 64 0 0"))
+    (vec "plan_pattern_fuse" "(let ((g (fx/ (fx+ n 255) 256)))"
+      "(let ((g (fx/ n 256)))" "odd/plan" "grid_exact"
+      (list "grid_exact 257" "grid_cover 257" "grid_single 300" "grid_saturated 1048321" "grid_one_pass 257 256" "grid_bridge 257"))
+    (vec "plan_pattern_fuse" "((fx< g 1) 1)"
+      "((fx< g 2) 0)" "unit/plan" "grid_exact"
+      (list "grid_range 1" "grid_owner 5 0" "grid_empty 0"))
+    (vec "plan_pattern_fuse" "((fx> g 4096) 4096)"
+      "((fx> g 4096) 8192)" "grid-cap/plan" "grid_exact"
+      (list "grid_busy_blocks 1048833 8191 | 1048833 4095" "grid_loop_index 4293918720 4293918719"))
+    (vec "plan_pattern_fuse" "((fx> g 4096) 4096)"
+      "((fx> g 4096) 2048)" "grid-cap/plan" "grid_exact"
+      (list "grid_growth 1048576 1048577" "grid_passes 4294967295 4294967294"))))
+
+;; Fail closed on a missed or ambiguous anchor, including a declaration format change.
+(def- change ((src str) (old str) (new str)) -> str !try
+  (if (fx= (len (s/split-str src old)) 2) (s/replace-all src old new) (error (cat "non-unique anchor: " old))))
+
+;; Compile the same plan probe against either the live checkout or scratch modules.
+;; Return its verdict line, never a compile failure or an error outside the live planner.
+(def- probe! ((root str) (code i64)) -> str (!io !fs-ro !exec !try)
+  (let* ((probe "bench/verify/ml/check_flash_attn_launch_plans.aln")
+         (r (sh/exec-cmd (list "build/alien-run" "--lib-dir" (cat root "/lib") (cat root "/" probe)) "")) (msg (s/trim (at r 1))))
+    (if (and (fx= (at r 0) code) (equal (at r 2) "") (s/starts-with msg (if (fx= code 0) "[PASS] " "[MISMATCH] "))) msg
+      (error (cat "unexpected plan result: " msg (at r 2))))))
+
+;; Pin the fixture count so a deleted plan cannot pass unnoticed.
+(def- clean! ((root str)) -> bool (!io !fs-ro !exec !try)
+  (let ((msg (probe! root 0)))
+    (if (equal msg "[PASS] FlashAttention launch: 26 session plans, 18 refusals, 15 kernels, 9 rewrites") (progn (print msg) t) (error (cat "unexpected clean result: " msg)))))
+
+;; A scalar fault must break a live plan, kernel header or admission check, first at the expected fixture.
+(def- scalar! ((root str) (expected str)) -> bool (!io !fs-ro !exec !try)
+  (let ((msg (probe! root 1)))
+    (if (equal (nth 1 (s/split-ws msg)) expected) (progn (print (cat "[KILLED] live " expected)) t)
+      (error (cat "unexpected first verdict: " msg)))))
+
+;; Fixtures behind a group word, or nothing for a plain label.
+(def- group ((x str)) -> str
+  (cond ((equal x "half-train") "unit odd wide s48 s32 s15 s16 batch grid-4095 grid-4096 rows-cap packed-edge loop-edge hidden-edge")
+        ((equal x "strict-train") "strict strict-16 strict-17 strict-64 grid-cap vocab-edge user-edge")
+        ((equal x "strict-serve") "serve serve-64") ((equal x "half-serve") "serve-bf16 serve-f16 serve-pure")
+        ((equal x "half-kernels") "o-64 o-33 ol-17 g-32 g-17 g-32-wide g-48 p-33")
+        ((equal x "strict-kernels") "o-strict g-strict-17 g-strict-64 g-strict-33 g-strict-plain p-strict-plain p-strict-50") (t "")))
+
+;; Every fixture in probe order.
+(def- fixtures () -> (list str)
+  (s/split-ws (cat "unit odd wide s48 s32 s15 s16 batch strict strict-16 strict-17 strict-64 grid-4095 grid-4096 grid-cap rows-cap packed-edge vocab-edge user-edge "
+                   "loop-edge hidden-edge serve serve-64 serve-bf16 serve-f16 serve-pure rows-over no-rows width-over width-odd width-strict no-width type legacy-type "
+                   "no-batch batch-over no-vocab no-user no-hidden packed-over vocab-over user-over loop-over hidden-over o-64 o-33 ol-17 o-strict g-32 g-17 g-32-wide "
+                   "g-48 p-33 g-strict-17 g-strict-64 g-strict-33 g-strict-plain p-strict-plain p-strict-50 sdpa-odd sdpa-strict sdpa-edge sdpa-rows sdpa-width "
+                   "sdpa-strict-width sdpa-batch sdpa-over sdpa-type")))
+
+;; Fault, module, live-source anchor, replacement, and the exact fixtures for each failure kind.
+;; Admitted means that the predicate accepts a refused configuration, registry a wrong kernel list or header
+;; (or an open registry), kernel an unregistered launch, plan a wrong record (or an open planner), and trap an
+;; unexpected planner error. Group words stand for every fixture of that kind, and -name removes one.
+(def- wirings () -> (list (tuple str str str str (list str)))
+  (list
+    (vec "forward block fixed" "plan_pattern_fuse" "b 1 (fa/fa-threads dt s) (fa/fa-fwd-params dt m f32p)"
+      "b 1 256 (fa/fa-fwd-params dt m f32p)"
+      (list "plan half-train half-serve"))
+    (vec "forward grid axes" "plan_pattern_fuse" "(fa/fa-fwd-name dt s d m f32p) b 1"
+      "(fa/fa-fwd-name dt s d m f32p) 1 b"
+      (list "plan half-train strict-train strict-serve half-serve -unit -grid-4095 -grid-4096 -hidden-edge -user-edge"))
+    (vec "backward blocks from rows" "plan_pattern_fuse" "(fa/fa-bwd-name dt s d 'p f32p) b 1"
+      "(fa/fa-bwd-name dt s d 'p f32p) s 1"
+      (list "plan half-train strict-train -unit -grid-4095 -grid-4096 -strict-17"))
+    (vec "backward block for one head" "plan_pattern_fuse" "b 1 (fa/fa-threads dt s) (fa/fa-bwd-params dt 'p f32p)"
+      "b 1 (fa/fa-threads dt b) (fa/fa-bwd-params dt 'p f32p)"
+      (list "plan half-train -unit -s16 -grid-4095 -grid-4096 -hidden-edge"))
+    (vec "registry forward block" "plan_pattern_fuse" "(fa/fa-fwd-ptx dt s d m bias) (fa/fa-threads dt s))"
+      "(fa/fa-fwd-ptx dt s d m bias) 256)"
+      (list "registry half-train half-serve"))
+    (vec "registry backward block" "plan_pattern_fuse" "(fa/fa-bwd-ptx dt s d 'p bias) (fa/fa-threads dt s))"
+      "(fa/fa-bwd-ptx dt s d 'p bias) (fa/fa-threads dt d))"
+      (list "registry half-train"))
+    (vec "K offset at zero" "plan_pattern_fuse" "(cons \"koff\" (str d)) (cons \"voff\" (if train"
+      "(cons \"koff\" \"0\") (cons \"voff\" (if train"
+      (list "plan half-train strict-train strict-serve half-serve"))
+    (vec "V offset on K" "plan_pattern_fuse" "(if train (str (fx* 2 d)) \"0\")"
+      "(if train (str d) \"0\")"
+      (list "plan half-train strict-train"))
+    (vec "training stride for inference" "plan_pattern_fuse" "(cons \"ld\" (str (fx* nq d)))"
+      "(cons \"ld\" (str (fx* 3 d)))"
+      (list "plan strict-serve half-serve"))
+    (vec "pushed value stride" "plan_pattern_fuse" "(cons \"ldv\" (str d))"
+      "(cons \"ldv\" (str (fx* nq d)))"
+      (list "plan strict-serve half-serve"))
+    (vec "gradient offsets swapped" "plan_pattern_fuse" "(cons \"dkoff\" (str d)) (cons \"dvoff\" (str (fx* 2 d)))"
+      "(cons \"dkoff\" (str (fx* 2 d))) (cons \"dvoff\" (str d))"
+      (list "plan half-train strict-train"))
+    (vec "gradient stride of one projection" "plan_pattern_fuse" "(cons \"ldd\" (str (fx* 3 d)))"
+      "(cons \"ldd\" (str d))"
+      (list "plan half-train strict-train"))
+    (vec "packing blocks for one projection" "plan_pattern_fuse" "(fx/ (fx+ (fx* 3 (fx* d d)) 255) 256)"
+      "(fx/ (fx+ (fx* d d) 255) 256)"
+      (list "plan half-train strict-train"))
+    (vec "packing counts swapped" "plan_pattern_fuse" "(cons \"n\" (str (fx* d d))) (cons \"nb\" (str d))"
+      "(cons \"n\" (str d)) (cons \"nb\" (str (fx* d d)))"
+      (list "plan half-train strict-train"))
+    (vec "head blocks from rows" "plan_pattern_fuse" "(grid-of (fx* b hid))"
+      "(grid-of b)"
+      (list "plan half-train strict strict-17 strict-64 grid-cap -unit -odd -s16 -rows-cap -packed-edge -loop-edge"))
+    (vec "head blocks from width" "plan_pattern_fuse" "(grid-of (fx* b hid))"
+      "(grid-of hid)"
+      (list "plan half-train strict strict-17 strict-64 grid-cap -unit -odd -s16 -grid-4095 -grid-4096 -hidden-edge"))
+    (vec "pool blocks from feature width" "plan_pattern_fuse" "(grid-of (fx* b d))"
+      "(grid-of (fx* b (fx+ d fu)))"
+      (list "plan wide s32 s15 batch strict-17 strict-64 user-edge"))
+    (vec "pool stride without user features" "plan_pattern_fuse" "(cons \"ldi\" (str (fx+ d fu)))"
+      "(cons \"ldi\" (str d))"
+      (list "plan half-train strict-train"))
+    (vec "LayerNorm grid axes" "plan_pattern_fuse" "(fa/ln-bwd-emb-name s d t) s nb 256"
+      "(fa/ln-bwd-emb-name s d t) nb s 256"
+      (list "plan half-train strict-train"))
+    (vec "position partials unsplit" "plan_pattern_fuse" "(fx* nb (fx* s d))"
+      "(fx* s d)"
+      (list "plan half-train strict-train"))
+    (vec "LayerNorm partial rows unsplit" "plan_pattern_fuse" "(_cu/rref rwp) (fx* s nb) d)"
+      "(_cu/rref rwp) s d)"
+      (list "plan half-train strict-train"))
+    (vec "column sum splits floor" "plan_pattern_fuse" "(fx/ (fx+ rows 63) 64)"
+      "(fx/ rows 64)"
+      (list "plan odd s48 s32 s15 rows-cap packed-edge loop-edge strict strict-17 grid-cap"))
+    (vec "column sum grid limit" "plan_pattern_fuse" "(if (fx> ns0 65535) 65535 ns0)"
+      "(if (fx> ns0 65535) 65536 ns0)"
+      (list "plan rows-cap packed-edge loop-edge"))
+    (vec "column sum rows floor" "plan_pattern_fuse" "(fx/ (fx+ rows (fx- ns 1)) ns)"
+      "(fx/ rows ns)"
+      (list "plan odd s48 s15 rows-cap packed-edge loop-edge strict strict-17 grid-cap"))
+    (vec "column sum columns floor" "plan_pattern_fuse" "(gx (fx/ (fx+ cols 255) 256))"
+      "(gx (fx/ (fx+ cols 1) 256))"
+      (list "plan half-train strict-train"))
+    (vec "column sum type of partials" "plan_pattern_fuse" "(colsum-tree p2 kids 'f32"
+      "(colsum-tree p2 kids dt"
+      (list "plan half-train -unit -s16 -grid-4095 -grid-4096 -hidden-edge"))
+    (vec "column sum grid axes" "plan_pattern_fuse" "gx ns 256 (fa/colsum-params)"
+      "ns gx 256 (fa/colsum-params)"
+      (list "plan half-train strict-train -unit -vocab-edge -user-edge"))
+    (vec "column sum stops at two" "plan_pattern_fuse" "(if (fx= ns 1) p2"
+      "(if (fx<= ns 2) p2"
+      (list "plan odd s32 s15 s16 strict-16"))
+    (vec "item gradients not zeroed" "plan_pattern_fuse" "(fx* (sesscfg-v c) d) t)"
+      "(fx* (sesscfg-v c) d) nil)"
+      (list "plan half-train strict-train"))
+    (vec "inference bias product width" "plan_pattern_fuse" "wqkv bqkv bs (fx* nq d) d nil t dt)"
+      "wqkv bqkv bs (fx* 3 d) d nil t dt)"
+      (list "plan half-serve"))
+    (vec "log sums for one head" "plan_pattern_fuse" "(if train bs 1)"
+      "(if train b 1)"
+      (list "plan half-train strict-train -unit -grid-4095 -grid-4096 -rows-cap -packed-edge -loop-edge -vocab-edge"))
+    (vec "pushdown reads projections" "plan_pattern_fuse" "(_cu/rref (if train rq ry))"
+      "(_cu/rref rq)"
+      (list "plan strict-serve half-serve"))
+    (vec "training features in half precision" "plan_pattern_fuse" "(if (or (sesscfg-train c) (eq (session-dt (sesscfg-prec c)) 'f32)) 'f32"
+      "(if (eq (session-dt (sesscfg-prec c)) 'f32) 'f32"
+      (list "registry half-train" "plan half-train"))
+    (vec "half inference pools in f32" "plan_pattern_fuse" "(t 'mxh)"
+      "(t 'mx)"
+      (list "registry half-serve" "plan half-serve"))
+    (vec "mean scale dropped" "plan_pattern_fuse" "(plan-f32-scalar (f64/ 1.0 (f64 s)))"
+      "(plan-f32-scalar 1.0)"
+      (list "plan half-train strict-train -unit -grid-4095 -grid-4096 -rows-cap -packed-edge -loop-edge -vocab-edge"))
+    (vec "half column sum not registered" "plan_pattern_fuse" "(if (eq dt 'f32) nil (list (kspec (fa/colsum-name dt)"
+      "(if t nil (list (kspec (fa/colsum-name dt)"
+      (list "registry half-train" "kernel half-train"))
+    (vec "embedding registry block" "plan_pattern_fuse" "(fa/emb-ln-fwd-ptx dt s d (emb-outs c) t) 256)"
+      "(fa/emb-ln-fwd-ptx dt s d (emb-outs c) t) 128)"
+      (list "registry half-train strict-train strict-serve half-serve"))
+    (vec "strict registry without bias" "plan_pattern_fuse" "(bias (eq dt 'f32)) (m (fwd-mode c))"
+      "(bias nil) (m (fwd-mode c))"
+      (list "registry strict-train strict-serve" "kernel strict-train strict-serve"))
+    (vec "projection gradients swapped" "plan_pattern_fuse" "(cons \"qkv.w\" rdw) (cons \"qkv.b\" rdb)"
+      "(cons \"qkv.w\" rdb) (cons \"qkv.b\" rdw)"
+      (list "plan half-train strict-train"))
+    (vec "pooled gradient before projection" "plan_pattern_fuse" "(cons \"g\" (_cu/rref (get g \"datt\")))"
+      "(cons \"g\" (_cu/rref (get g \"dpool\")))"
+      (list "plan half-train strict-train"))
+    (vec "fixed kernel ID" "plan_pattern_fuse" "(get-or kids name -1)"
+      "(if (equal name \"alien_colsum_f32\") 509 (get-or kids name -1))"
+      (list "plan half-train strict-train"))
+    (vec "packed rows admitted at two projections" "plan_pattern_fuse" "(fa/fa-index-ok-p (fx* b s) (fx* 3 d) 0)"
+      "(fa/fa-index-ok-p (fx* b s) (fx* 2 d) 0)"
+      (list "admitted packed-over" "registry packed-over" "plan packed-over"))
+    (vec "vocabulary not admitted by width" "plan_pattern_fuse" "(fa/fa-index-ok-p v d 0)"
+      "(fa/fa-index-ok-p v 1 0)"
+      (list "admitted vocab-over" "registry vocab-over" "plan vocab-over"))
+    (vec "feature loop headroom dropped" "plan_pattern_fuse" "(fa/fa-index-ok-p b (fx+ d fu) 256)"
+      "(fa/fa-index-ok-p b (fx+ d fu) 0)"
+      (list "admitted user-over" "registry user-over" "plan user-over"))
+    (vec "head loop headroom dropped" "plan_pattern_fuse" "(fa/fa-index-ok-p b hid 1048576)"
+      "(fa/fa-index-ok-p b hid 0)"
+      (list "admitted loop-over" "registry loop-over" "plan loop-over"))
+    (vec "head loop headroom doubled" "plan_pattern_fuse" "(fa/fa-index-ok-p b hid 1048576)"
+      "(fa/fa-index-ok-p b hid 2097152)"
+      (list "registry loop-edge" "trap loop-edge"))
+    (vec "hidden weights without user features" "plan_pattern_fuse" "(fa/fa-index-ok-p hid (fx+ d fu) 0)"
+      "(fa/fa-index-ok-p hid d 0)"
+      (list "admitted hidden-over" "registry hidden-over" "plan hidden-over"))
+    (vec "empty batch admitted" "plan_pattern_fuse" "(fx>= b 1) (fx<= b 2147483647)"
+      "(fx>= b 0) (fx<= b 2147483647)"
+      (list "admitted no-batch" "registry no-batch" "plan no-batch"))
+    (vec "empty vocabulary admitted" "plan_pattern_fuse" "(fx>= v 1)"
+      "(fx>= v 0)"
+      (list "admitted no-vocab" "registry no-vocab" "plan no-vocab"))
+    (vec "no user features admitted" "plan_pattern_fuse" "(fx>= fu 1)"
+      "(fx>= fu 0)"
+      (list "admitted no-user" "registry no-user" "plan no-user"))
+    (vec "no hidden units admitted" "plan_pattern_fuse" "(fx>= hid 1)"
+      "(fx>= hid 0)"
+      (list "admitted no-hidden" "registry no-hidden" "plan no-hidden"))
+    (vec "shape axes swapped" "plan_pattern_fuse" "(fa/fa-shape-ok-p dt s d) (fx<= d 512)"
+      "(fa/fa-shape-ok-p dt d s) (fx<= d 512)"
+      (list "registry half-train strict-train strict-serve half-serve" "trap half-train strict-train strict-serve half-serve"))
+    (vec "rewrite block fixed" "plan_pattern_fuse" "(plan-kernel-line kid b 1 (fa/fa-threads dt s) args)"
+      "(plan-kernel-line kid b 1 256 args)"
+      (list "plan sdpa-odd sdpa-edge"))
+    (vec "rewrite buffer for one row" "plan_pattern_fuse" "(str (fx* (fx* b s) d))"
+      "(str (fx* b d))"
+      (list "plan sdpa-odd sdpa-strict"))
+    (vec "rewrite rows not admitted" "plan_pattern_fuse" "(fa/fa-index-ok-p (fx* b s) d 0)))))"
+      "(fa/fa-index-ok-p s d 0)))))"
+      (list "plan sdpa-over"))
+    (vec "rewrite empty batch" "plan_pattern_fuse" "(and (fx>= b 1) (fa/fa-shape-ok-p dt s d)"
+      "(and (fx>= b 0) (fa/fa-shape-ok-p dt s d)"
+      (list "plan sdpa-batch"))
+    (vec "rewrite shape type" "plan_pattern_fuse" "(fx>= b 1) (fa/fa-shape-ok-p dt s d) (fa/fa-index-ok-p"
+      "(fx>= b 1) (fa/fa-shape-ok-p 'bf16 s d) (fa/fa-index-ok-p"
+      (list "plan sdpa-strict-width sdpa-type"))
+    (vec "rewrite register shift" "plan_pattern_fuse" "(shift (fx- (fx- j i) 1))"
+      "(shift (fx- j i))"
+      (list "plan sdpa-odd sdpa-strict sdpa-edge"))
+    (vec "guard block fixed" "cuda_flash_attn_plan" "(chk-head (fa-threads dt s) s d)"
+      "(chk-head 256 s d)"
+      (list "registry half-train half-serve half-kernels"))
+    (vec "forward block from padded rows" "cuda_flash_attn_plan" "(head-r (fa-fwd-name dt s d mode nil) (decl-params ps) nthr smem"
+      "(head-r (fa-fwd-name dt s d mode nil) (decl-params ps) sp smem"
+      (list "registry half-train half-serve o-64 o-33 ol-17"))
+    (vec "half ceiling from raw rows" "cuda_flash_attn_plan" "(fa16-bwd-maxreg sp d pooled)) ps"
+      "(fa16-bwd-maxreg s d pooled)) ps"
+      (list "registry odd g-17 p-33"))
+    (vec "half ceiling ignores pooling" "cuda_flash_attn_plan" "(fa16-bwd-maxreg sp d pooled)) ps"
+      "(fa16-bwd-maxreg sp d nil)) ps"
+      (list "registry odd wide s48 s32 batch p-33"))
+    (vec "strict ceiling from padded rows" "cuda_flash_attn_plan" "(fa32-bwd-maxreg s rm pooled bias))"
+      "(fa32-bwd-maxreg sp rm pooled bias))"
+      (list "registry p-strict-50"))
+    (vec "strict ceiling flags swapped" "cuda_flash_attn_plan" "(fa32-bwd-maxreg s rm pooled bias))"
+      "(fa32-bwd-maxreg s rm bias pooled))"
+      (list "registry g-strict-17 g-strict-64"))
+    (vec "forward block width of the backward" "cuda_flash_attn_plan" "(dc (dc16 d nil))"
+      "(dc (dc16 d t))"
+      (list "registry wide s32 s16 batch serve-bf16 o-64 ol-17"))
+    (vec "forward tiles without padding" "cuda_flash_attn_plan" "(dc (dc16 d nil)) (pitch (fx+ dc 8))"
+      "(dc (dc16 d nil)) (pitch dc)"
+      (list "registry half-train half-serve o-64 o-33 ol-17"))
+    (vec "one warp of column sums" "cuda_flash_attn_plan" "(nw (fx/ nthr 32)) (nt (fx/ sp 8)) (dc 32)"
+      "(nw 1) (nt (fx/ sp 8)) (dc 32)"
+      (list "registry odd wide s48 s32 batch half-kernels -o-64 -o-33 -ol-17"))
+    (vec "LayerNorm shared memory for one sum" "cuda_flash_attn_plan" "256 (fx* 96 d))"
+      "256 (fx* 32 d))"
+      (list "registry half-train strict-train"))
+    (vec "target only in a comment" "cuda_flash_attn_plan" "\".target sm_80\""
+      "\".target sm_90 // .target sm_80\""
+      (list "registry half-train strict-train strict-serve half-serve half-kernels strict-kernels"))
+    (vec "entry only in a comment" "cuda_flash_attn_plan" "(cat \".visible .entry \" name \"(\")"
+      "(cat \"// .visible .entry \" name \"(\\n.visible .entry x\" name \"(\")"
+      (list "registry half-train strict-train strict-serve half-serve half-kernels strict-kernels"))
+    (vec "block directive fixed" "cuda_flash_attn_plan" "(cat \".maxntid \" (str threads)"
+      "(cat \".maxntid \" (str 256)"
+      (list "registry half-train half-serve half-kernels"))))
+
+;; Expand a fixture set, honoring the group words and exclusions.
+(def- in-set-p ((label str) (toks (list str)) (hit bool)) -> bool
+  (if (null toks) hit
+    (let ((x (car toks)))
+      (cond ((equal x (cat "-" label)) nil)
+            ((or (equal x label) (s/contains (cat " " (group x) " ") (cat " " label " "))) (in-set-p label (cdr toks) t))
+            (t (in-set-p label (cdr toks) hit))))))
+
+;; Verdicts for one fixture, in the order the probe reports kinds.
+(def- kinds-of ((label str) (rows (list str))) -> str
+  (if (null rows) ""
+    (let ((ws (s/split-ws (car rows))))
+      (cat (if (in-set-p label (cdr ws) nil) (cat " " label "/" (car ws)) "") (kinds-of label (cdr rows))))))
+
+;; Spell the complete verdict line exactly as the probe prints it.
+(def- verdicts ((labels (list str)) (rows (list str))) -> str
+  (if (null labels) "" (cat (kinds-of (car labels) rows) (verdicts (cdr labels) rows))))
+
+;; Every row must name fixtures that exist, or a typo would shrink the expected set.
+(def- known-p ((toks (list str)) (all (list str))) -> bool
+  (or (null toks) (and (or (not (equal (group (car toks)) "")) (member (car toks) all)
+                           (and (s/starts-with (car toks) "-") (member (sub (car toks) 1 (len (car toks))) all))) (known-p (cdr toks) all))))
+
+;; Recompile the caller with one fault and restore its clean bytes before the next.
+(def- wiring! ((dir str) (rows (list (tuple str str str str (list str))))) -> bool (!io !fs !exec !try)
+  (if (null rows) (clean! dir)
+    (let* ((row (car rows)) (src (cat "lib/ml/" (at row 1) ".aln")) (path (cat dir "/" src)) (original (read-file src))
+           (all (fixtures)) (sets (at row 4))
+           (_k (if (known-p (s/split-ws (string-join (map-tail sets) " ")) all) t (error (cat "unknown fixture in " (at row 0)))))
+           (_w (write-file path (change original (at row 2) (at row 3)))) (msg (probe! dir 1)))
+      (write-file path original)
+      (if (equal msg (cat "[MISMATCH]" (verdicts all sets)))
+        (print (cat "[KILLED] " (at row 0) ": " (string-join sets "; ")))
+        (error (cat "wrong fixtures for " (at row 0) ": " msg)))
+      (wiring! dir (cdr rows)))))
+
+;; Drop the failure kind from every set.
+(def- map-tail ((sets (list str))) -> (list str)
+  (if (null sets) nil (cons (string-join (cdr (s/split-ws (car sets))) " ") (map-tail (cdr sets)))))
+
+;; Use regular scratch copies for every mutation. The plan oracle never calls the mutated helpers.
+(def- check-wiring! ((dir str)) -> bool (!io !fs !exec !try)
+  (and (clean! ".") (clean! dir) (wiring! dir (wirings))))
+
+;; Compile isolated modules; neither a warning nor a timeout is evidence of a kill.
+(def- compile! ((lean str) (dir str) (name str) (src str)) -> bool (!fs !exec !try)
+  (let* ((path (cat dir "/" name)) (_w (write-file (cat path ".lean") src))
+         (r (sh/exec-timeout 300 (list (cons "LEAN_PATH" dir))
+              (list lean "-j1" "-DwarningAsError=true" (cat "--root=" dir) "-o" (cat path ".olean") (cat path ".lean")) "")))
+    (if (and (fx= (at r 0) 0) (equal (at r 1) "") (equal (at r 2) "")) t
+      (error (cat name ": " (at r 1) (at r 2))))))
+
+;; Return the exact quantified type and whether the bridge needs a model instance.
+;; Alpha-rename unused proof binders for the linter in the standalone forall.
+(def- signature ((proof str) (name str)) -> (tuple str str) !try
+  (let* ((tag (cat "\ntheorem " name " ")) (parts (s/split-str proof tag))
+         (body (if (fx= (len parts) 2) (nth 1 parts) (error (cat "missing or ambiguous claim: " name))))
+         (head (car (s/split-str body " := by"))) (pair (s/split-str head " :\n"))
+         (inst (if (s/starts-with head "[AValModel] ") "[AValModel] " "")))
+    (if (fx= (len pair) 2)
+      (vec inst (cat "forall " (s/replace-all (sub (car pair) (len inst) (len (car pair))) "(h" "(_h") ",\n" (nth 1 pair)))
+      (error (cat "expected a single statement delimiter: " name)))))
+
+;; Expose the fixnum bounds so decide can evaluate every premise.
+(def- unfolds () -> str "  try unfold Fix\n  try unfold alienInFix61I64\n  try unfold alienInFix61\n")
+
+;; Also inhabit every original premise in the clean module, not only in the
+;; refutation. The statement reader has normalized hypothesis binders to _h.
+(def- witnesses ((n i64)) -> str
+  (if (fx= n 0) "" (cat " (by\n    try unfold Fix\n    try unfold alienInFix61I64\n    try unfold alienInFix61\n    decide +kernel)" (witnesses (fx- n 1)))))
+
+;; Clean: Lean checks each type against the real declaration. Mutant: the exact same proposition implies
+;; False, witnessed by its concrete arguments. Reverting the specialized implication makes decide check the
+;; hypotheses as well. Boxed claims quantify over the model, which the concrete instance then supplies.
+(def- probes ((proof str) (apps (list str)) (mode str) (acc str)) -> str !try
+  (if (null apps) acc
+    (let* ((parts (s/split-str (car apps) " | ")) (app (car parts)) (name (car (s/split-ws app))) (sig (signature proof name))
+           (args (sub app (len name) (len app))) (safe (if (null (cdr parts)) args (cat " " (cadr parts))))
+           (inst (at sig 0)) (ty (at sig 1)) (every (if (equal inst "") ty (cat "forall " inst (sub ty 7 (len ty)))))
+           (p (cond
+                ((equal mode "clean") (cat "example " inst ": " ty " := FlashAttnLaunchProofs." name "\n"
+                   "example : True := by\n  have _w := FlashAttnLaunchProofs." name safe
+                   (witnesses (fx- (len (s/split-str ty "(_h")) 1)) "\n  trivial\n"))
+                ((not (eq (s/ends-with name "_bridge") (equal mode "bridge"))) "")
+                (t (cat "-- " app "\nexample (h : " every ") : False := by\n  specialize h" args
+                        "\n  revert h\n" (unfolds) "  decide +kernel\n")))))
+      (probes proof (cdr apps) mode (cat acc p)))))
+
+;; Require distinct, Lean-resolved names and the canonical gate's full count.
+(def- applications ((ms (list (tuple str str str str str (list str))))) -> (list str)
+  (if (null ms) nil (append (at (car ms) 5) (applications (cdr ms)))))
+
+;; Reject repeated names even if their concrete input lists differ.
+(def- unique-p ((apps (list str)) (seen (map str bool))) -> bool
+  (if (null apps) t
+    (let ((n (car (s/split-ws (car apps)))))
+      (and (not (has seen n)) (unique-p (cdr apps) (put seen n t))))))
+
+;; The extraction runner finds this minimal checkout by its regular verif_targets
+;; file. No source or olean in the working checkout is ever mutated.
+(def- extraction ((runner str) (dir str) (mode str) (module str)) -> (vec any) (!fs-ro !exec !try)
+  (sh/exec-in-dir dir (list (cons "ALIEN_TRUSTED_BIN_DIR" (sh/abs-path "build"))) (list runner mode module) ""))
+
+;; Extraction that has to succeed.
+(def- extract ((runner str) (dir str)) -> str (!fs-ro !exec !try)
+  (let ((r (extraction runner dir "--emit-crypto-extraction" "FlashAttnLaunchExtracted")))
+    (if (and (fx= (at r 0) 0) (s/contains (at r 1) "namespace AlienNative")) (at r 1)
+      (error (cat "FlashAttention extraction failed: " (at r 1) (at r 2))))))
+
+;; A clean module must also replay after the last fault.
+(def- replay! ((runner str) (dir str) (lean str) (proof str) (clean str)) -> bool (!fs !exec !try)
+  (if (not (equal (extract runner dir) clean)) (error "FlashAttention extraction drift")
+    (and (compile! lean dir "FlashAttnLaunchExtracted" clean) (compile! lean dir "FlashAttnLaunchProofs" proof))))
+
+;; Compile the fresh mutant and the checked refutations. A bridge divergence
+;; takes the complete native section from that same fresh extraction.
+(def- refute! ((dir str) (lean str) (pre str) (ext str) (body str)) -> bool (!fs !exec !try)
+  (or (equal body "") (and (compile! lean dir "FlashAttnLaunchExtracted" ext) (compile! lean dir "Refute" (cat pre body)))))
+
+;; The unchanged proofs must also fail inside the indicated declaration, not
+;; merely somewhere in the module. Only accept an ordinary Lean error exit.
+(def- fails-at-p ((dir str) (lean str) (proof str) (name str)) -> bool (!fs-ro !exec !try)
+  (let* ((path (cat dir "/FlashAttnLaunchProofs.lean"))
+         (r (sh/exec-timeout 300 (list (cons "LEAN_PATH" dir)) (list lean "-j1" "-DwarningAsError=true" (cat "--root=" dir) path) ""))
+         (out (s/split-str (cat (at r 1) (at r 2)) "FlashAttnLaunchProofs.lean:"))
+         (line (if (null (cdr out)) nil (s/parse-pos-int (car (s/split-str (nth 1 out) ":")))))
+         (i (string-find proof (cat "theorem " name " ") 0)) (j (string-find proof "\n\n" (fx+ i 1))))
+    (and (fx= (at r 0) 1) (not (null line)) (fx>= i 0) (fx> j i)
+         (fx> line (len (s/split-lines (sub proof 0 i)))) (fx<= line (len (s/split-lines (sub proof 0 j)))))))
+
+;; Replace the now false generated bridge of the split count by its checked negation in the mixed module.
+(def- auto-bridge! ((lean str) (dir str) (mixed str)) -> bool (!fs !exec !try)
+  (let* ((tag "theorem ml_cuda_flash_attn_plan_ln_bwd_nb_aval_bridge :")
+         (decl (car (s/split-str (nth 1 (s/split-str mixed tag)) "\n\n"))) (claim (car (s/split-str decl " := by"))))
+    (compile! lean dir "AutoRefute" (change mixed (cat tag decl) (cat "example : Not (" claim ") := by decide +kernel")))))
+
+;; Every row has to change a live plan or admission result as well as a checked proposition.
+(def- faults! ((runner str) (dir str) (lean str) (proof str) (pre str) (clean str)
+               (ms (list (tuple str str str str str (list str))))) -> bool (!io !fs !exec !try)
+  (if (null ms) (and (clean! dir) (replay! runner dir lean proof clean))
+    (let* ((m (car ms)) (src (cat "lib/ml/" (at m 0) ".aln")) (path (cat dir "/" src)) (original (read-file src))
+           (_w (write-file path (change original (at m 1) (at m 2)))) (_live (scalar! dir (at m 3)))
+           (ext (extract runner dir)) (_r (write-file path original)) (tag "namespace AlienNative")
+           (mixed (cat (car (s/split-str clean tag)) tag (nth 1 (s/split-str ext tag))))
+           (apps (at m 5)) (target (at m 4)))
+      (if (and (not (equal ext clean)) (refute! dir lean pre ext (probes proof apps "fault" ""))
+               (fails-at-p dir lean proof target)
+               (if (s/starts-with (at m 1) "(def ln-bwd-nb") (auto-bridge! lean dir mixed)
+                 (refute! dir lean pre mixed (probes proof apps "bridge" ""))))
+        (progn (print (cat "[KILLED] " target ": " (string-join apps "; "))) (faults! runner dir lean proof pre clean (cdr ms)))
+        (error (cat "not killed in " target))))))
+
+;; Seed regular files only, never links back into the checkout.
+(def- copy-files! ((dir str) (files (list str))) -> bool (!fs !try)
+  (if (null files) t
+    (progn (write-file (cat dir "/" (car files)) (read-file (car files))) (copy-files! dir (cdr files)))))
+
+;; Build one fresh registry runner, audit the proof census and seed the scratch tree.
+(def- run! ((dir str) (lean str)) -> i64 (!io !fs !exec !try)
+  (let* ((p "bench/verify/ml/FlashAttnLaunchProofs.lean") (proof (read-file p)) (apps (applications (cases)))
+         (r (sh/exec-cmd (list "build/alien-run" "--lib-dir" "lib" "--build-only" "bench/verify/run_verify.aln") ""))
+         (runner (s/trim (at r 1))) (scan (sh/exec-cmd (list runner "--scan-lean-file" p) ""))
+         (open-names "open AlienPrelude AlienTypedPrelude AlienSimp FlashAttnLaunchExtracted\n")
+         (pre (cat "import FlashAttnLaunchExtracted\nimport AlienSimp\n" open-names
+                   "namespace FlashAttnLaunchProofs\n" (nth 1 (s/split-str (car (s/split-str proof "private theorem")) open-names)) (model)))
+         (clean (read-file "bench/verify/ml/FlashAttnLaunchExtracted.lean")))
+    (if (not (and (fx= (at r 0) 0) (fx= (at scan 0) 0) (unique-p apps (map)) (fx= (len apps) 75)
+                  (equal (nth 2 (s/split-ws (at scan 1))) (str (len apps))))) (error "FlashAttention claim coverage mismatch")
+      (progn
+        (sh/mkdir-p (cat dir "/lib/ml")) (sh/mkdir-p (cat dir "/bench/verify/ml"))
+        (copy-files! dir (list "lib/common_util.aln" "lib/str.aln" "lib/ml/bin_codec.aln" "lib/ml/num.aln"
+                               "lib/ml/cuda_flash_attn_plan.aln" "lib/ml/plan_pattern_fuse.aln"
+                               "bench/verify/ml/check_flash_attn_launch_plans.aln" "bench/verify/verif_targets.aln"
+                               "bench/verify/ml/flash_attn_launch_roots.txt" "bench/verify/ml/FlashAttnLaunchExtracted.lean"))
+        (check-wiring! dir)
+        (compile! lean dir "AlienPrelude" (read-file "bench/verify/AlienPrelude.lean"))
+        (compile! lean dir "AlienTypedPrelude" (read-file "bench/verify/AlienTypedPrelude.lean"))
+        (compile! lean dir "AlienSimp" (read-file "bench/verify/AlienSimp.lean"))
+        (replay! runner dir lean proof clean)
+        (parity! dir lean)
+        (compile! lean dir "Claims" (cat "import FlashAttnLaunchProofs\n" open-names "open FlashAttnLaunchProofs\n" (model) (probes proof apps "clean" "")))
+        (faults! runner dir lean proof pre clean (cases))
+        (print (cat "[PASS] FlashAttention launch: " (str (len (cases))) " production faults; " (str (len apps)) " checked claims + 1 generated bridge; "
+                    (str (len (wirings))) " wiring faults; clean replay")) 0))))
+
+;; Honor the same Lean override as the other ML gates.
+(def xa-cli-main () -> i64 (!io !fs !exec !try)
+  (let* ((args (cdr (sys-argv)))
+         (lean (cond ((null args) (sh/find-lean))
+                     ((and (fx= (len args) 2) (equal (car args) "--lean") (sh/safe-exe-p (nth 1 args))) (nth 1 args))
+                     (t nil))))
+    (if (null lean) (error "FlashAttention fault gate needs Lean (optional --lean PATH)")
+      (sh/with-temp-dir "flash-attn-launch-faults" (lambda ((dir str)) -> i64 (run! dir lean))))))

@@ -717,14 +717,16 @@ If you already have a native `build/alien-compiler` (or set `BOOTSTRAP_BIN=/path
     tests across 21 buckets. Set `PDF_MUTANT_JOBS` to control parallelism (default `2`).
 - **`make verify-tv`:** Kernel-checks and `#print axioms`-audits all 8 Init-only Lean 4.36.0 Translation Validation kernel modules under [`bench/verify/tv/`](../bench/verify/tv/) (`TvSemantics`, `TvStage1`, `TvStage2`, `TvWasmDecode`, `TvStage3Wasm`, `TvElfObj`, `TvCompose`, `TvMutantsNeg`; 179 public / 501 total theorems, `0 sorry` (zero skipped proof steps inside Lean), standard axioms only; also run by `make verify` and `make check`; see [Translation Validation](translation-validation.md)).
 - **`make verify-acr` / `verify-ml` / `verify-moe` / `verify-diffusion` / `verify-crypto-lean` / `verify-crypto` / `verify-mvc` / `verify-wave6`:**
-  - `verify-acr` (`bench/verify/acr/*.lean`, 19 files), `verify-ml` (`bench/verify/ml/*.lean`, 17 files, 954 public / 1,028 total theorems,
+  - `verify-acr` (`bench/verify/acr/*.lean`, 19 files), `verify-ml` (`bench/verify/ml/*.lean`, 19 files, 1,030 public / 1,116 total theorems,
     including `ServingSafetyProofs.lean`, `RecSysProofs.lean`, the extracted RecSys serving,
     static and dynamic DCN-V2 launch helpers (74 public / 80 total theorems plus three generated
     bridges, 17 live training plans with 54 launches, and eight wiring faults), wide DCN-V2 geometry
     and Split-K workspace sizing (58 public / 72 total plus four generated bridges, 30 plans,
     27 scalar faults, 39 wiring faults and 8,192 native/Lean input pairs), fused DLRM training and
     inference launch geometry (84 public / 100 total plus ten generated bridges, 41 plans, 40 refused
-    configurations, 45 scalar faults, 110 wiring faults, 21 rejected slices and 8,192 input pairs), OCP MXFP/CDNA4 contracts
+    configurations, 45 scalar faults, 110 wiring faults, 21 rejected slices and 8,192 input pairs), FlashAttention
+    Session Ranker launch geometry (75 public / 87 total plus one generated bridge, 26 plans, 18 refused
+    configurations, 30 scalar faults, 71 wiring faults and 8,192 input pairs), OCP MXFP/CDNA4 contracts
     and their production-fault gates, and `PureAlnGpuProofs.lean` plus pure
     Lean+Alien `pure_aln_gpu_bridge_test.aln`), `verify-moe` (`bench/verify/moe/*.lean`, 4 Init-only Lean
     4.36.0 modules, 113 public / 113 total theorems covering AlienMoE router tie-break/NaN order,
@@ -1354,7 +1356,7 @@ If you already have a native `build/alien-compiler` (or set `BOOTSTRAP_BIN=/path
 - **`make check-perf-guard-coverage`:** Runs [`tools/scripts/check_perf_guard_coverage.aln`](../tools/scripts/check_perf_guard_coverage.aln) (also enforced from the trusted ref by `check_pre_push.aln` on `--staged` and `<base>..<head>` whenever any file is deleted or moved, or `bench/**`, shared workload sources outside `bench/`, `catalog.aln`, `perf_guard_verdict.aln`, or coverage-gate files change, with unanimous 3-LLM review required on manifest/gate edits): fails closed when a `bench/<suite>/` directory has no verified binding in [`coverage_manifest.sexp`](../bench/perf_guard/coverage_manifest.sexp). See the [coverage gate](../bench/perf_guard/README.md#benchmark-coverage-gate-make-check-perf-guard-coverage).
 - **`make check-lean-extraction`:** Runs
   [`bench/verify/check-lean-extraction.aln`](../bench/verify/check-lean-extraction.aln) (`~5-10 s` full
-  parallel across 152 deterministic checks; `< 0.2 s` targeted; **zero `lean` binary required**).
+  parallel across 153 deterministic checks; `< 0.2 s` targeted; **zero `lean` binary required**).
   Uses only `build/alien`, `build/alien-lean`, and `build/alien-run` to verify byte-exact freshness of all
   `alien-lean` `*Extracted.lean` / `*Contracts.lean` files, Typed Alien-S / OS extractions,
   `AlienOsWholeSystemCert.lean`, `AdspCertificates.lean`, `AlienPicPrivacyCert.lean`, browser SHA-256/caller

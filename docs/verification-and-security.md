@@ -784,13 +784,13 @@ a pin. Other changes to the layout of a Lean model may.
 ### Complete Lean 4 Verification Inventory
 
 Across `bench/verify/**/*.lean` (excluding negative refutation fixtures `*_neg_*.lean`),
-**431** Lean 4 proof files prove **17,220 public / 24,163 total deduplicated theorems** with
+**433** Lean 4 proof files prove **17,296 public / 24,251 total deduplicated theorems** with
 **`0 sorry`** and **`0 axiom`** (shared `alien-lean` prelude theorems live once in
 [`bench/verify/AlienPrelude.lean`](../bench/verify/AlienPrelude.lean); totals include private
 helpers).
 
 `make check-lean-extraction` runs the fast zero-Lean parallel extraction-drift gate
-([`bench/verify/check-lean-extraction.aln`](../bench/verify/check-lean-extraction.aln), `~5-10 s` across 152
+([`bench/verify/check-lean-extraction.aln`](../bench/verify/check-lean-extraction.aln), `~5-10 s` across 153
 deterministic checks covering 100% of `alien-lean`, `os_*_extract`, `os_whole_audit`, `audio_rt`,
 `mvc-privacy`, browser, and Web W7/W8 targets plus all `check*extraction.aln` scripts with fail-closed
 `--check-manifest` auditing, transitive `.aln` import closure, and `< 0.2 s` targeted `--trusted-mode`
@@ -927,10 +927,10 @@ the approved recovery process.
   - **Total Theorems:** 1,170
   - **Make Target / Notes:** `make verify-web-core`, `make verify-wave6`, `make verify-wave7`, `make verify-wave75`, `make verify-wave8` (via `verify-domains`)
 - **Alien-ML:**
-  - **Directory / Files:** [`bench/verify/ml/`](../bench/verify/ml/) (`ArenaPlanProofs`, `QuantBoundProofs`, `SpecDecodeProofs`, `ServingSafetyProofs`, `RecSysProofs`, `RecSysServingKernelExtracted`, `RecSysServingKernelProofs`, `OcpMxfpCdna4Extracted`, `OcpMxfpCdna4Proofs`, `DcnLaunchExtracted`, `DcnLaunchProofs`, `DcnWideExtracted`, `DcnWideProofs`, `DlrmLaunchExtracted`, `DlrmLaunchProofs`, `PureAlnGpuProofs`, `PureAlnGpuSm90aProofs`)
-  - **Files:** 17
-  - **Public Theorems:** 954
-  - **Total Theorems:** 1,028
+  - **Directory / Files:** [`bench/verify/ml/`](../bench/verify/ml/) (`ArenaPlanProofs`, `QuantBoundProofs`, `SpecDecodeProofs`, `ServingSafetyProofs`, `RecSysProofs`, `RecSysServingKernelExtracted`, `RecSysServingKernelProofs`, `OcpMxfpCdna4Extracted`, `OcpMxfpCdna4Proofs`, `DcnLaunchExtracted`, `DcnLaunchProofs`, `DcnWideExtracted`, `DcnWideProofs`, `DlrmLaunchExtracted`, `DlrmLaunchProofs`, `FlashAttnLaunchExtracted`, `FlashAttnLaunchProofs`, `PureAlnGpuProofs`, `PureAlnGpuSm90aProofs`)
+  - **Files:** 19
+  - **Public Theorems:** 1,030
+  - **Total Theorems:** 1,116
   - **DCN-V2 launch safety:** [`DcnLaunchProofs`](../bench/verify/ml/DcnLaunchProofs.lean) checks
     59 scalar properties and 15 conditional representation bridges (74 public / 80 total theorems).
     [`DcnLaunchExtracted`](../bench/verify/ml/DcnLaunchExtracted.lean) adds three generated bridges.
@@ -1002,6 +1002,30 @@ the approved recovery process.
     and newtypes generate. Several of these share a builtin's name. Three harmless edits must leave the
     extraction byte-identical, including a bare builtin beside an aliased import of the same name.
     List-valued grid wrappers are checked by the plans, not proved. PTX and GPU execution are not proved.
+  - **FlashAttention launch geometry:** [`FlashAttnLaunchProofs`](../bench/verify/ml/FlashAttnLaunchProofs.lean)
+    proves 69 properties and six conditional signed-fixnum bridges (75 public / 87 total).
+    [`FlashAttnLaunchExtracted`](../bench/verify/ml/FlashAttnLaunchExtracted.lean) adds one generated bridge.
+    The [ten roots](../bench/verify/ml/flash_attn_launch_roots.txt) are in `ml.cuda_flash_attn_plan` and
+    `ml.plan_pattern_fuse`. The exported Session Ranker registry `session-flash-kernels` and planner
+    `session-flash-plan-compile!` together reach all ten, and the SDPA rewrite `plan-fuse-sdpa-lines` reaches
+    five of them. No other library module calls these exports yet. The three roots that take a dtype symbol have no native companion, so their
+    theorems are stated over the boxed definitions.
+    The u32 index check accepts exactly the shapes with `rows * stride + offset` below 2^32. For an admitted
+    plan, every packed Q | K | V element stays inside its buffer, and the head and pooled gradient launches
+    never wrap their u32 loop index. Elementwise grids use 1 to 4,096 blocks, none of them idle, and reach
+    every element. Padded rows are the least multiple of 16, whole warps cover them, the 16-bit forward kernels
+    need at most 38,144 bytes of shared memory, and register ceilings are multiples of eight up to 168.
+    The [plan test](../bench/verify/ml/check_flash_attn_launch_plans.aln) checks complete operation lists,
+    outputs and named registers for 21 training and five inference plans under two kernel ID assignments that
+    share no ID, using only registered kernels. Entry, target, block, register ceiling and shared memory are
+    read from the PTX outside comments. It also checks 15 standalone attention kernels, 18 refused
+    configurations, three SDPA rewrites of two stacked layers and six windows that must stay unfused. Five
+    plans use the largest admitted value of one limit each.
+    The [fault gate](../bench/verify/ml/check_flash_attn_launch_mutants.aln) checks 8,192 native/Lean input
+    pairs, 30 live scalar faults and 71 planner, admission, registry or emitter faults. Each of the 71 must fail
+    an exact set of fixtures. It checks clean witnesses and refutes every public claim and the generated bridge.
+    Reduction splits written inline in the planner are checked by the plans, not proved. PTX and GPU
+    execution are not proved.
   - **Make Target / Notes:** `make verify-ml` (also run by `make verify`; includes pure Lean + Alien [`tests/ml/gpu/pure_aln_gpu_bridge_test.aln`](../tests/ml/gpu/pure_aln_gpu_bridge_test.aln) and [`tests/ml/pure_aln_gpu_sm90a_bridge_test.aln`](../tests/ml/pure_aln_gpu_sm90a_bridge_test.aln) Oracle 1 & 2 bridges; `RecSysServingKernelProofs` proves the typed mechanical extraction of the shipped `lib/ml/recsys_serving_contracts.aln` host contracts called by the serving pool, jagged attention planner, reload coordinator, sparse request validator, MXFP4 wrappers, tensor alignment, and double-buffered dataloader, with byte-exact extraction freshness and fifteen planted production faults, one per extracted function, killed by checked counterexamples in [`bench/verify/ml/check_recsys_serving_mutants.aln`](../bench/verify/ml/check_recsys_serving_mutants.aln); `OcpMxfpCdna4Proofs` (57 public / 76 total, plus 13 generated bridges in the extracted module) proves the typed mechanical extraction of the shipped `lib/ml/ocp_mxfp_cdna4_contracts.aln` scalars called by the OCP MXFP codec and the CDNA planner, including the UE8M0 NaN and clamp rules, the nibble pack/unpack bijection, 128 alignment, CTA row coverage, pairwise-disjoint LDS bank groups for every phase in the 4,096-lane domain on both gfx950 and gfx942 under the shipped eight-element skew, the LDS capacity check, uniform HIP priorities, and MFMA tile and K counts, with byte-exact extraction freshness and 28 planted shipped-source faults plus seven native-only bridge divergences, with a direct checked refutation of every one of the 57 public theorems, in [`bench/verify/ml/check_ocp_mxfp_cdna4_mutants.aln`](../bench/verify/ml/check_ocp_mxfp_cdna4_mutants.aln); GPU kernel execution isn't in scope)
 - **AlienMVC Safety:**
   - **Directory / Files:** [`bench/verify/mvc/AlienMvcSafety.lean`](../bench/verify/mvc/AlienMvcSafety.lean)
@@ -4281,9 +4305,9 @@ the approved recovery process.
     card-band admission, rounded division by 255, blending and exact gradient steps.
 - **Total:**
   - **Directory / Files:** `bench/verify/**/*.lean`
-  - **Files:** **431**
-  - **Public Theorems:** **17,220**
-  - **Total Theorems:** **24,163**
+  - **Files:** **433**
+  - **Public Theorems:** **17,296**
+  - **Total Theorems:** **24,251**
   - **Make Target / Notes:** **`0 sorry`, `0 axiom`**
 
 **Additional AlienWeb safety proofs:**
