@@ -1118,7 +1118,8 @@
                              (cat "__attribute__((noinline)) int c(int x){ return x+1; }\n"
                                "__attribute__((noinline)) int b(int x){ return c(x)+1; }\n"
                                "int a(int x){ return b(x)+1; }\n")))
-                      (rc (sh/exec-cmd (list gcc "-O0" "-c" src-c "-o" obj-c) "")))
+                      (rc (sh/exec-cmd (list gcc "-O0" "-fno-stack-protector"
+                                         "-c" src-c "-o" obj-c) "")))
                  (if (fx= (at rc 0) 0)
                    (chk-pass st "real(R4-M4): real gcc -O0 a -> b -> c %rbp chain PASSES WHOLE (0 false violations)"
                      (read-file obj-c) (sd/make-verifyopts 128 nil nil nil nil nil nil "" nil))
@@ -1463,7 +1464,8 @@
                (skip-chk st "real(R6-Fix4-clangO0): clang -O0 &local + struct-local PASSES WHOLE" "clang not found")
                (let* ((lc (cat tdir "/r6_loc_cl.c")) (lo (cat tdir "/r6_loc_clang.o"))
                       (_wl (write-file lc loc-src))
-                      (rl (sh/exec-cmd (list clang "-O0" "-c" lc "-o" lo) "")))
+                      (rl (sh/exec-cmd (list clang "-O0" "-fno-stack-protector"
+                                         "-c" lc "-o" lo) "")))
                  (if (fx= (at rl 0) 0)
                    (chk-pass st "real(R6-Fix4-clangO0): clang -O0 &local + struct-local PASSES WHOLE"
                      (read-file lo) (sd/default-verify-opts))
@@ -1904,7 +1906,8 @@
                (skip-chk st "real(R7-Fix4-clangO0): clang -O0 spilled int *p = &x; *p = 1 PASSES" "clang not found")
                (let* ((sc (cat tdir "/r7_sp_cl.c")) (so (cat tdir "/r7_sp_cl.o"))
                       (_w (write-file sc sp-src))
-                      (rc (sh/exec-cmd (list clang "-O0" "-c" sc "-o" so) "")))
+                      (rc (sh/exec-cmd (list clang "-O0" "-fno-stack-protector"
+                                         "-c" sc "-o" so) "")))
                  (if (fx= (at rc 0) 0)
                    (chk-pass st "real(R7-Fix4-clangO0): clang -O0 spilled int *p = &x; *p = 1 PASSES"
                      (read-file so) (sd/default-verify-opts))
@@ -2427,11 +2430,206 @@
                (skip-chk st "real(R9-OpusH1-clangArr): clang -O0 local array disp(%rbp,%rax,4) PASSES" "clang not found")
                (let* ((sc (cat tdir "/r9_arr_cl.c")) (so (cat tdir "/r9_arr_cl.o"))
                       (_w (write-file sc arr-src))
-                      (rc (sh/exec-cmd (list clang "-O0" "-c" sc "-o" so) "")))
+                      (rc (sh/exec-cmd (list clang "-O0" "-fno-stack-protector"
+                                         "-c" sc "-o" so) "")))
                  (if (fx= (at rc 0) 0)
                    (chk-pass st "real(R9-OpusH1-clangArr): clang -O0 local array disp(%rbp,%rax,4) PASSES"
                      (read-file so) (sd/default-verify-opts))
                    (chk st "real(R9-OpusH1-clangArr): compile" nil (at rc 2)))))))
+    st))
+
+;; Assert `verify-elf-bytes` fails with exact violation count `want-n` and substring `sub-msg`.
+(def- chk-viol-n ((st (list i64)) (lbl str) (elf str) (opts sd/VerifyOpts)
+                  (want-n i64) (sub-msg str)) -> (list i64) !io
+  (match (sd/verify-elf-bytes elf opts)
+    ((res/Err e) (chk st lbl nil (cat "unexpected parse-err: " e)))
+    ((res/Ok vr)
+     (let ((rep (sd/format-verify-report vr))
+           (nv (len (sd/verifyresult-violations vr))))
+       (chk st lbl (and (not (sd/verifyresult-ok vr)) (fx= nv want-n)
+                        (s/contains rep sub-msg)) rep)))))
+
+;; Build synthetic Ubuntu 24.04 GCC 13 `-O0 -fstack-protector-strong -fcf-protection=full`
+;; `put_s(&y, x)` ELF64 object (`chk-op` = 43 for `sub`, 51 for `xor`; `tail-chk` places
+;; `call __stack_chk_fail` at section end; `chk-bind` = 1 GLOBAL or 2 WEAK).
+(def- mk-ssp-put-obj ((chk-op i64) (tail-chk bool) (chk-bind i64)) -> str
+  (let* ((put-b (mk-bytes
+                  (list 243 15 30 250 85 72 137 229 72 137 125 248 72 137 117 240
+                    72 139 69 248 72 139 85 240 72 137 16 93 195)
+                  (strbuf-new 29)))
+         (f-pre (mk-bytes
+                  (list 243 15 30 250 85 72 137 229 72 131 236 32 72 137 125 232
+                    100 72 139 4 37 40 0 0 0 72 137 69 248 49 192 72 139 85 232
+                    72 141 69 240 72 137 214 72 137 199 232 0 0 0 0 72 139 69 240
+                    72 131 192 1 72 139 85 248 100 72 chk-op 20 37 40 0 0 0)
+                  (strbuf-new 71)))
+         (f-end (if tail-chk
+                  (mk-bytes (list 117 2 201 195 232 0 0 0 0) (strbuf-new 9))
+                  (mk-bytes (list 116 5 232 0 0 0 0 201 195) (strbuf-new 9))))
+         (f-b (cat f-pre f-end))
+         (chk-rel (if tail-chk 105 103)))
+    (build-elf64-obj (cat put-b f-b)
+      (list (make-symspec "put_s" 1 0 29 1 2) (make-symspec "f_s" 1 29 80 1 2)
+        (make-symspec "__stack_chk_fail" 0 0 0 chk-bind 0))
+      (list (make-relspec 75 1 4 -4) (make-relspec chk-rel 3 4 -4)) 1 62)))
+
+;; Synthetic Ubuntu 24.04 GCC 13 `-O0` SSP/CET regressions & adversarial checks.
+(def- run-gcc13-ssp-synth ((st (list i64))) -> (list i64) !io
+  (let* ((cap128 (sd/make-verifyopts 128 nil nil nil nil nil nil "" nil))
+         (cap128-ext (sd/make-verifyopts 128 nil nil nil t nil nil "" nil))
+         (cap64-ext (sd/make-verifyopts 64 nil nil nil t nil nil "" nil))
+         (req (sd/make-verifyopts -1 t nil nil nil nil nil "" nil))
+         ;; 1. Exact `endbr64` (`f3 0f 1e fa`) prefix hardening (reject LOCK/REX/66/67/F2/seg).
+         (cet-err "unsupported 0F 1E opcode")
+         (st (chk-viol st "neg(GCC13-CET1): bare 0f 1e fa without f3 rejected"
+               (mk-1fn "cet_nof3" (list 15 30 250 195)) cap128 cet-err))
+         (st (chk-viol st "neg(GCC13-CET2): LOCK+endbr64 (f0 f3 0f 1e fa) rejected"
+               (mk-1fn "cet_lk" (list 240 243 15 30 250 195)) cap128 cet-err))
+         (st (chk-viol st "neg(GCC13-CET3): REX+endbr64 (f3 48 0f 1e fa) rejected"
+               (mk-1fn "cet_rx" (list 243 72 15 30 250 195)) cap128 cet-err))
+         (st (chk-viol st "neg(GCC13-CET4): 66+endbr64 (66 f3 0f 1e fa) rejected"
+               (mk-1fn "cet_66" (list 102 243 15 30 250 195)) cap128 cet-err))
+         (st (chk-viol st "neg(GCC13-CET5): 67+endbr64 (67 f3 0f 1e fa) rejected"
+               (mk-1fn "cet_67" (list 103 243 15 30 250 195)) cap128 cet-err))
+         (st (chk-viol st "neg(GCC13-CET6): F2+endbr64 (f2 f3 0f 1e fa) rejected"
+               (mk-1fn "cet_f2" (list 242 243 15 30 250 195)) cap128 cet-err))
+         (st (chk-viol st "neg(GCC13-CET7): fs+endbr64 (64 f3 0f 1e fa) rejected"
+               (mk-1fn "cet_fs" (list 100 243 15 30 250 195)) cap128 cet-err))
+         (st (chk-viol st "neg(GCC13-CET8): endbr32 (f3 0f 1e fb) rejected"
+               (mk-1fn "cet_32" (list 243 15 30 251 195)) cap128 cet-err))
+         (st (chk-viol st "neg(GCC13-CET9): 1-pfx non-f3 (64 0f 1e fa) rejected"
+               (mk-1fn "cet_1p" (list 100 15 30 250 195)) cap128 cet-err))
+         (st (chk-viol st "neg(GCC13-CET10): dup f3 (f3 f3 0f 1e fa) rejected"
+               (mk-1fn "cet_2f3" (list 243 243 15 30 250 195)) cap128 cet-err))
+         (st (chk-viol st "neg(GCC13-CET11): truncated endbr64 (f3 0f 1e) rejected"
+               (mk-1fn "cet_tr" (list 243 15 30)) cap128 cet-err))
+         ;; 2. Synthetic GCC 13 `-O0` SSP `sub %fs:0x28` + `__stack_chk_fail` exact semantics.
+         (e-sub (mk-ssp-put-obj 43 nil 1))
+         (st (match (sd/verify-elf-bytes e-sub cap128)
+               ((res/Err e) (chk st "neg(GCC13-SSP1a): sub %fs:0x28 strict" nil e))
+               ((res/Ok vr)
+                (let ((ff (find-fn (sd/verifyresult-report vr) "f_s"))
+                      (fp (find-fn (sd/verifyresult-report vr) "put_s")))
+                  (chk st "neg(GCC13-SSP1a): synthetic SSP fails closed (viol=1, local=72B)"
+                    (and (not (sd/verifyresult-ok vr))
+                         (fx= (len (sd/verifyresult-violations vr)) 1)
+                         (not (null ff)) (sd/funcreport-reaches-external ff)
+                         (fx= (sd/funcreport-worst-stack-bytes ff) -1)
+                         (fx= (sd/funcreport-local-worst-bytes ff) 72)
+                         (not (null fp)) (not (sd/funcreport-reaches-external fp))
+                         (fx= (sd/funcreport-worst-stack-bytes fp) 24))
+                    (sd/format-verify-report vr))))))
+         (st (chk-pass st "pos(GCC13-SSP1b): synthetic SSP passes --allow-external-calls"
+               e-sub cap128-ext))
+         (st (chk-viol-n st "neg(GCC13-SSP1c): synthetic SSP still fails --max-bytes 64"
+               e-sub cap64-ext 1 "local worst-case stack 72B exceeds --max-bytes 64B"))
+         ;; 3. Synthetic `xor %fs:0x28` canary check variant.
+         (e-xor (mk-ssp-put-obj 51 nil 1))
+         (st (chk-viol-n st "neg(GCC13-SSP2a): xor %fs:0x28 SSP fails closed (viol=1)"
+               e-xor cap128 1 "external/weak call"))
+         (st (chk-pass st "pos(GCC13-SSP2b): xor %fs:0x28 SSP passes --allow-external-calls"
+               e-xor cap128-ext))
+         ;; 4. Cold-tail `call __stack_chk_fail`: strong noreturn passes, weak fails closed!
+         (st (chk-pass st "pos(GCC13-SSP3a): strong tail __stack_chk_fail pruned as noreturn"
+               (mk-ssp-put-obj 43 t 1) cap128-ext))
+         (st (chk-viol st "neg(GCC13-SSP3b): weak tail __stack_chk_fail not trusted noreturn"
+               (mk-ssp-put-obj 43 t 2) cap128-ext "falls through"))
+         ;; 5. `%fs:0x1f8` CANNOT spoof a `%gs:0x1f8` stack guard under `--require-guard`!
+         (e-fsg (build-elf64-obj
+                  (mk-bytes (list 100 72 59 36 37 248 1 0 0 15 134 0 0 0 0
+                              72 131 236 16 72 131 196 16 195) (strbuf-new 24))
+                  (list (make-symspec "fs_spoof" 1 0 24 1 2)
+                    (make-symspec "rt_sb_stack_err" 0 0 0 1 0))
+                  (list (make-relspec 11 2 4 -4)) 1 62))
+         (st (chk-viol st "neg(GCC13-FSG): cmp %fs:0x1f8,%rsp rejected under --require-guard"
+               e-fsg req "missing dominating"))
+         ;; 6. Escaping `lea 0(%rbp)` inside an SSP+CET function STILL fails closed!
+         (e-besc (build-elf64-obj
+                   (cat (mk-bytes (list 243 15 30 250 85 72 137 229 232 2 0 0 0 201 195)
+                          (strbuf-new 15))
+                     (mk-bytes (list 243 15 30 250 85 72 137 229 72 131 236 16
+                                 100 72 139 4 37 40 0 0 0 72 137 69 248 72 141 125 0
+                                 72 199 7 0 0 0 0 72 139 85 248 100 72 43 20 37 40 0 0 0
+                                 116 5 232 0 0 0 0 201 195) (strbuf-new 58)))
+                   (list (make-symspec "c_ssp" 1 0 15 1 2) (make-symspec "bad_ssp" 1 15 58 0 2)
+                     (make-symspec "__stack_chk_fail" 0 0 0 1 0))
+                   (list (make-relspec 67 3 4 -4)) 1 62))
+         (st (chk-viol st "neg(GCC13-ESC): SSP+CET does not mask lea 0(%rbp) escape"
+               e-besc cap128-ext "leave with unknown")))
+    st))
+
+;; Check one real SSP object: strict fails (`want-n`), `+ext` passes, `tight` fails.
+(def- chk-ssp-real-obj ((st (list i64)) (tag str) (bs str) (want-n i64) (tight i64))
+  -> (list i64) !io
+  (let* ((cap128 (sd/make-verifyopts 128 nil nil nil nil nil nil "" nil))
+         (cap128-ext (sd/make-verifyopts 128 nil nil nil t nil nil "" nil))
+         (cap-t (sd/make-verifyopts tight nil nil nil t nil nil "" nil))
+         (st (chk-viol-n st (cat tag " strict --max-bytes 128 fails closed (viol="
+                              (str want-n) ")") bs cap128 want-n "external/weak call"))
+         (st (chk-pass st (cat tag " passes --max-bytes 128 --allow-external-calls")
+               bs cap128-ext)))
+    (chk-viol st (cat tag " still fails tight --max-bytes " (str tight))
+      bs cap-t (cat "exceeds --max-bytes " (str tight) "B"))))
+
+;; Real Ubuntu 24.04 flag matrix (`-fstack-protector-strong -fcf-protection=full -fPIE`
+;; and `-fno-stack-protector -fcf-protection=full -fPIE`) for `put(&y, x)` and `a -> b -> c`.
+(def- run-gcc13-ssp-real ((st (list i64)) (tdir str)) -> (list i64) (!io !fs !fs-ro !exec)
+  (let* ((gcc (sh/which "gcc")) (clang (sh/which "clang"))
+         (cap128 (sd/make-verifyopts 128 nil nil nil nil nil nil "" nil))
+         (p-src (cat "__attribute__((noinline)) void put(long *p, long v){*p=v;}\n"
+                  "long f(long x){long y; put(&y,x); return y+1;}\n"))
+         (v-src (cat "__attribute__((noinline)) int c(volatile int *p){*p=*p+1; return *p;}\n"
+                  "__attribute__((noinline)) int b(int x){volatile int v=x; return c(&v);}\n"
+                  "int a(int x){return b(x)+1;}\n"))
+         (pc (cat tdir "/g13_put.c")) (vc (cat tdir "/g13_vol.c"))
+         (_wp (write-file pc p-src)) (_wv (write-file vc v-src))
+         (st (if (or (null gcc) (fx= (len gcc) 0))
+               (skip-chk
+                 (skip-chk st "real(GCC13-CET): gcc -O0 no-ssp+CET+PIE" "gcc not found")
+                 "real(GCC13-SSP): gcc -O0 ssp+CET+PIE" "gcc not found")
+               (let* ((pno (cat tdir "/g13_p_no.o")) (vno (cat tdir "/g13_v_no.o"))
+                      (pso (cat tdir "/g13_p_sp.o")) (vso (cat tdir "/g13_v_sp.o"))
+                      (r1 (sh/exec-cmd (list gcc "-O0" "-fno-stack-protector"
+                                         "-fcf-protection=full" "-fPIE" "-c" pc "-o" pno) ""))
+                      (r2 (sh/exec-cmd (list gcc "-O0" "-fno-stack-protector"
+                                         "-fcf-protection=full" "-fPIE" "-c" vc "-o" vno) ""))
+                      (r3 (sh/exec-cmd (list gcc "-O0" "-fstack-protector-strong"
+                                         "-fcf-protection=full" "-fPIE" "-c" pc "-o" pso) ""))
+                      (r4 (sh/exec-cmd (list gcc "-O0" "-fstack-protector-strong"
+                                         "-fcf-protection=full" "-fPIE" "-c" vc "-o" vso) ""))
+                      (st (if (fx= (at r1 0) 0)
+                            (chk-pass st "real(GCC13-CET-1a): gcc -O0 no-ssp+CET+PIE put(&y,x)"
+                              (read-file pno) cap128)
+                            (chk st "real(GCC13-CET-1a): compile" nil (at r1 2))))
+                      (st (if (fx= (at r2 0) 0)
+                            (chk-pass st "real(GCC13-CET-1b): gcc -O0 no-ssp+CET+PIE a->b->c"
+                              (read-file vno) cap128)
+                            (chk st "real(GCC13-CET-1b): compile" nil (at r2 2))))
+                      (st (if (fx= (at r3 0) 0)
+                            (chk-ssp-real-obj st "real(GCC13-SSP-1a): gcc put(&y,x)"
+                              (read-file pso) 1 16)
+                            (chk st "real(GCC13-SSP-1a): compile" nil (at r3 2))))
+                      (st (if (fx= (at r4 0) 0)
+                            (chk-ssp-real-obj st "real(GCC13-SSP-1b): gcc a->b->c"
+                              (read-file vso) 2 32)
+                            (chk st "real(GCC13-SSP-1b): compile" nil (at r4 2)))))
+                 st)))
+         (st (if (or (null clang) (fx= (len clang) 0))
+               (skip-chk st "real(GCC13-SSP-CL): clang -O0 ssp+CET+PIE" "clang not found")
+               (let* ((pso (cat tdir "/g13_cl_p_sp.o")) (vso (cat tdir "/g13_cl_v_sp.o"))
+                      (r1 (sh/exec-cmd (list clang "-O0" "-fstack-protector-strong"
+                                         "-fcf-protection=full" "-fPIE" "-c" pc "-o" pso) ""))
+                      (r2 (sh/exec-cmd (list clang "-O0" "-fstack-protector-strong"
+                                         "-fcf-protection=full" "-fPIE" "-c" vc "-o" vso) ""))
+                      (st (if (fx= (at r1 0) 0)
+                            (chk-ssp-real-obj st "real(GCC13-SSP-CL1a): clang put(&y,x)"
+                              (read-file pso) 1 16)
+                            (chk st "real(GCC13-SSP-CL1a): compile" nil (at r1 2))))
+                      (st (if (fx= (at r2 0) 0)
+                            (chk-ssp-real-obj st "real(GCC13-SSP-CL1b): clang a->b->c"
+                              (read-file vso) 2 32)
+                            (chk st "real(GCC13-SSP-CL1b): compile" nil (at r2 2)))))
+                 st))))
     st))
 
 ;; Main test runner entrypoint (exit 0 iff 0 failures).
@@ -2451,14 +2649,13 @@
          (st12 (run-r6-subpass-a st11))
          (st13 (run-r6-subpass-b st12))
          (st13b (run-r7-depth-rl-fix345 (run-r7-tcalias-fix2 (run-r7-tramp-fix1 st13))))
-         (st13c (run-r9-fixes (run-r8-fixes-bcd (run-r8-fix-a st13b))))
+         (st13c (run-gcc13-ssp-synth (run-r9-fixes (run-r8-fixes-bcd (run-r8-fix-a st13b)))))
          (st14 (sh/with-temp-dir "alien_sd_test_"
                  (lambda ((td str))
-                   (run-r9-real
-                     (run-r7-real
-                       (run-r6-subpass-b-real (run-r6-real (run-r5-real (run-r4-real-whole (run-real-tests st13c td) td) td) td) td)
-                       td)
-                     td))))
+                   (let* ((s1 (run-r4-real-whole (run-real-tests st13c td) td))
+                          (s2 (run-r6-subpass-b-real (run-r6-real (run-r5-real s1 td) td) td))
+                          (s3 (run-r9-real (run-r7-real s2 td) td)))
+                     (run-gcc13-ssp-real s3 td)))))
          (pass (at st14 0)) (fail (at st14 1)) (skp (at st14 2)))
     (print (cat "=== stack_depth test summary: PASS=" (str pass) " FAIL=" (str fail) " SKIP=" (str skp) " ==="))
     (if (fx= fail 0)
