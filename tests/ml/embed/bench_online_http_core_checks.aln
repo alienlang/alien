@@ -1,0 +1,699 @@
+;;; tests/ml/embed/bench_online_http_core_checks.aln -- Pure checks of bench/ml/embed/bench_online_http_core.aln, and the
+;;; embeddings and AE01 decoder of the mock server. Compiles with --caps none.
+;;; Expected JSON, frames, line splits, percentiles and results come from the Python program that the core replaces, and
+;;; from Python's json, struct and str.splitlines.
+
+(module bench_online_http_core_checks
+  (import bench_online_http_core :as core)
+  (import result :as res)
+  (import base64 :as b64)
+  (import binfmt_wire :only (sort-list))
+  (export core-checks ae01-texts embedding packed base64-json floats-json chunked)
+
+  (type StrList (list str))
+  (type I64List (list i64))
+
+  ;; Raise with a label at the first failed check.
+  (def- require ((ok bool) (label str)) -> bool
+    (if ok t (error (cat "bench_online_http_core: " label))))
+
+  ;; Require two equal texts.
+  (def- same ((got str) (want str) (label str)) -> bool
+    (require (equal got want) (cat label ": got\n" got "\ninstead of\n" want)))
+
+  ;; n copies of a text.
+  (def- copies ((s str) (n i64) (acc StrList)) -> str
+    (if (fx<= n 0) (bytes-concat acc) (copies s (fx- n 1) (cons s acc))))
+
+  ;; Two lowercase hexadecimal digits per byte from column i.
+  (def- hex ((s str) (i i64) (acc StrList)) -> str
+    (if (fx= i (len s))
+      (string-join (reverse acc) "")
+      (let ((b (byte s i)) (digit (lambda ((d i64)) -> str (sub "0123456789abcdef" d (fx+ d 1)))))
+        (hex s (fx+ i 1) (cons (cat (digit (fx/ b 16)) (digit (fxmod b 16))) acc)))))
+
+  ;; ---- Parts of the mock server ----
+
+  ;; Texts of the items from number i of an AE01 frame, or an error, by the rules of ext/ml/embed/embed_serve.aln.
+  (def- items-from ((s str) (items i64) (i i64) (acc StrList)) -> (res/Result StrList str)
+    (if (fx= i items)
+      (res/Ok (reverse acc))
+      (let* ((d (fx+ 16 (fx* 24 i))) (start (fx+ 16 (fx* 24 items))) (off (bytes-u32-at s (fx+ d 8))) (n (bytes-u32-at s (fx+ d 12))))
+        (if (or (not (fx= (bytes-u32-at s d) 0)) (fx= n 0) (fx> (fx+ off n) (fx- (len s) start)))
+          (res/Err "invalid item")
+          (items-from s items (fx+ i 1) (cons (sub s (fx+ start off) (fx+ (fx+ start off) n)) acc))))))
+
+  ;; Texts of an AE01 request, or an error.
+  (def ae01-texts ((s str)) -> (res/Result StrList str)
+    (cond ((or (fx< (len s) 16) (not (string-eq-at s 0 "AE01"))) (res/Err "invalid magic"))
+          ((or (not (fx= (bytes-u32-at s 4) 0)) (fx= (bytes-u32-at s 8) 0) (fx> (bytes-u32-at s 8) 256)
+               (not (fx= (fx+ (fx+ 16 (fx* 24 (bytes-u32-at s 8))) (bytes-u32-at s 12)) (len s))))
+           (res/Err "invalid header"))
+          (t (items-from s (bytes-u32-at s 8) 0 nil))))
+
+  ;; Embedding of a text with 16 values that binary32 holds exactly. shift changes the second one, as for another server.
+  (def embedding ((text str) (shift f64)) -> (vec f64)
+    (values-from (bytes-crc32c text 0 (len text)) shift 15 nil))
+  (def- values-from ((h i64) (shift f64) (i i64) (acc (list f64))) -> (vec f64)
+    (if (fx< i 0)
+      (apply vec acc)
+      (let ((x (f64/ (f64 (fx- (fxmod (fx+ h (fx* (fx* i i) 7919)) 512) 256)) 256.0)))
+        (values-from h shift (fx- i 1) (cons (cond ((fx= i 0) 1.0) ((fx= i 1) (f64+ x shift)) (t x)) acc)))))
+
+  ;; Little-endian binary32 values from number i.
+  (def packed ((v (vec f64)) (i i64) (out !strbuf)) -> str
+    (if (fx= i (len v)) (strbuf-to-str out) (packed v (fx+ i 1) (strbuf-push-f32! out (at v i)))))
+
+  ;; Response body of an OpenAI server with an embedding, which is JSON already.
+  (def- embedding-json ((value str)) -> str
+    (cat "{\"object\":\"list\",\"data\":[{\"object\":\"embedding\",\"index\":0,\"embedding\":" value "}]}"))
+  (def base64-json ((v (vec f64))) -> str
+    (embedding-json (cat "\"" (b64/base64-encode (packed v 0 (strbuf-new 64))) "\"")))
+  (def floats-json ((v (vec f64))) -> str
+    (embedding-json (cat "[" (string-join (number-texts v (fx- (len v) 1) nil) ",") "]")))
+  (def- number-texts ((v (vec f64)) (i i64) (acc StrList)) -> StrList
+    (if (fx< i 0) acc (number-texts v (fx- i 1) (cons (str (at v i)) acc))))
+
+  ;; Body in the chunked coding with chunks of n bytes.
+  (def chunked ((s str) (n i64) (i i64) (acc StrList)) -> str
+    (if (fx>= i (len s))
+      (bytes-concat (reverse (cons "0\r\n\r\n" acc)))
+      (let ((end (if (fx< (fx+ i n) (len s)) (fx+ i n) (len s))))
+        (chunked s n end (cons (cat (hex-number (fx- end i) "") ";x=1\r\n" (sub s i end) "\r\n") acc)))))
+  (def- hex-number ((n i64) (acc str)) -> str
+    (let ((next (cat (sub "0123456789ABCDEF" (fxmod n 16) (fx+ (fxmod n 16) 1)) acc))) (if (fx< n 16) next (hex-number (fx/ n 16) next))))
+
+  ;; ---- Command line ----
+
+  ;; Require an error for arguments.
+  (def- bad-args ((args StrList) (msg str)) -> bool
+    (match (core/parse-args args)
+      ((core/Bad got) (same got msg (string-join args " ")))
+      (_ (require nil (cat "accepted: " (string-join args " "))))))
+
+  ;; All settings as text.
+  (def- settings-text ((args StrList)) -> str
+    (match (core/parse-args args)
+      ((core/Settings p)
+       (string-join (list (core/plan-alien p) (core/plan-vllm p) (core/plan-model p) (core/plan-text-200 p) (core/plan-text-mixed p)
+                          (core/plan-cuda p) (str (core/plan-alien-port p)) (str (core/plan-vllm-port p)) (str (core/plan-ready p)) (core/plan-out p)) " "))
+      ((core/Help) "help")
+      ((core/Bad msg) (cat "bad: " msg))))
+
+  ;; Defaults, both forms of every option, help, and errors.
+  (def- check-args () -> bool
+    (progn
+      (same (settings-text nil)
+            (cat "./ext/ml/embed/alien-embed-serve vllm ./models/qwen3-embed-0.6b ./bench/ml/embed/data/text_200.txt "
+                 "./bench/ml/embed/data/text_mixed.txt ./ext/ml/embed:/usr/local/cuda/lib64 18081 18082 0 ./bench/ml/embed/online_http_results.json")
+            "defaults")
+      (same (settings-text (list "--alien-server" "a" "--vllm=-v" "--model-dir=-m" "--text-200" "t" "--text-mixed=x=y" "--cuda-libs" "c"
+                                 "--alien-port" "1" "--vllm-port=65535" "--ready-timeout" "86400" "--out=-o"))
+            "a -v ./-m t x=y c 1 65535 86400 -o" "all options")
+      (same (settings-text (list "--help")) "help" "help")
+      (same (settings-text (list "--out" "x" "-h")) "help" "short help")
+      (bad-args (list "--help" "--bogus") "unknown argument \"--bogus\"")
+      (bad-args (list "extra") "unknown argument \"extra\"")
+      (bad-args (list "--") "unknown argument \"--\"")
+      (bad-args (list "--help=1") "unknown argument \"--help=1\"")
+      (bad-args (list "--out" "a" "--out=b") "repeated option --out")
+      (bad-args (list "--out") "missing value of --out")
+      (bad-args (list "--out=") "missing value of --out")
+      (bad-args (list "--out" "") "missing value of --out")
+      (bad-args (list "--out" "--vllm") "missing value of --out")
+      (bad-args (list "--alien-port" "-1") "missing value of --alien-port")
+      (bad-ports (list "0" "65536" "-1" "+1" "1.0" " 1" "0x1" "18446744073709551617" "99999999999999999999999"))
+      (bad-args (list "--vllm-port" "x") "--vllm-port must be an integer from 1 to 65535")
+      (bad-args (list "--ready-timeout" "0") "--ready-timeout must be an integer from 1 to 86400")
+      (bad-args (list "--ready-timeout" "86401") "--ready-timeout must be an integer from 1 to 86400")
+      (bad-args (list "--model-dir" (bytes-byte 255)) "--model-dir is not valid UTF-8")
+      ;; --help / -h must never mask invalid option values.
+      (bad-args (list "--help" "--alien-port=99999") "--alien-port must be an integer from 1 to 65535")
+      (bad-args (list "--alien-port" "abc" "--help") "--alien-port must be an integer from 1 to 65535")
+      (bad-args (list "-h" "--vllm-port=0") "--vllm-port must be an integer from 1 to 65535")
+      (bad-args (list "--help" "--ready-timeout=0") "--ready-timeout must be an integer from 1 to 86400")
+      (bad-args (list "--help" "--model-dir" (bytes-byte 255)) "--model-dir is not valid UTF-8")
+      (bad-args (list "--help" "--out" "a\nb") "--out must not contain control characters")
+      ;; Pre-walk syntactic --out validation (controls, NUL, invalid UTF-8, trailing /, final . or ..).
+      (bad-args (list "--out" "a\nb") "--out must not contain control characters")
+      (bad-args (list "--out" "a\rb") "--out must not contain control characters")
+      (bad-args (list "--out" "a\tb") "--out must not contain control characters")
+      (bad-args (list "--out" (cat "a" (bytes-byte 0) "b")) "--out must not contain control characters")
+      (bad-args (list "--out" (cat "a" (bytes-byte 31) "b")) "--out must not contain control characters")
+      (bad-args (list "--out" (cat "a" (bytes-byte 127) "b")) "--out must not contain control characters")
+      (bad-args (list "--out" (bytes-byte 255)) "--out is not valid UTF-8")
+      (bad-args (list "--out" (cat (bytes-byte 237) (bytes-byte 160) (bytes-byte 128))) "--out is not valid UTF-8")
+      (bad-args (list "--out" "real/") "--out must name a file, not a directory")
+      (bad-args (list "--out" "/") "--out must name a file, not a directory")
+      (bad-args (list "--out" ".") "--out must name a file, not . or ..")
+      (bad-args (list "--out" "..") "--out must name a file, not . or ..")
+      (bad-args (list "--out" "real/.") "--out must name a file, not . or ..")
+      (bad-args (list "--out" "real/..") "--out must name a file, not . or ..")
+      (bad-args (list "--out" "/.") "--out must name a file, not . or ..")
+      (bad-args (list "--out" "/..") "--out must name a file, not . or ..")
+      (same (or (core/out-path-error "") "") "--out must not be empty" "empty out path")
+      (require (null (core/out-path-error (cat "out-" (bytes-byte 195) (bytes-byte 169) ".json"))) "valid UTF-8 out path")))
+  (def- bad-ports ((ports StrList)) -> bool
+    (or (null ports)
+        (progn (bad-args (list (cat "--alien-port=" (car ports))) "--alien-port must be an integer from 1 to 65535") (bad-ports (cdr ports)))))
+
+  ;; ---- Requests ----
+
+  ;; Corpora split like str.splitlines, with every line boundary and blank character.
+  (def- check-corpus () -> bool
+    (let* ((u (lambda ((a i64) (b i64) (c i64)) -> str (cat (bytes-byte a) (bytes-byte b) (bytes-byte c))))
+           (blank (cat " \t" (bytes-byte 194) (bytes-byte 160) (funcall u 227 128 128) (bytes-byte 31) (funcall u 225 154 128) (funcall u 226 128 131)
+                       (funcall u 226 128 175) (funcall u 226 129 159)))
+           (text (cat "a\n\nb\r\nc\rd" (bytes-byte 11) "e" (bytes-byte 12) "f" (bytes-byte 28) "g" (bytes-byte 29) "h" (bytes-byte 30) "i"
+                      (bytes-byte 194) (bytes-byte 133) "j" (funcall u 226 128 168) "k" (funcall u 226 128 169) blank "\nl \n"))
+           (lines (lambda ((s str)) -> str (match (core/corpus s) ((res/Ok xs) (string-join xs "|")) ((res/Err e) (cat "error " e))))))
+      (same (hex (sha256 text) 0 nil) "958bdcc09be8f8d7039ef6e98ff65bec89a4b0a72554c4d6eceebc187cb2f1b4" "corpus input")
+      (same (lines text) "a|b|c|d|e|f|g|h|i|j|k|l " "corpus lines")
+      (same (lines "one") "one" "no final newline")
+      (same (lines (cat (bytes-byte 194) (bytes-byte 134) "\n" (funcall u 226 128 167))) (cat (bytes-byte 194) (bytes-byte 134) "|" (funcall u 226 128 167)) "near boundaries")
+      (same (lines "") "error holds no text" "empty corpus")
+      (same (lines " \n\t\n") "error holds no text" "blank corpus")
+      (same (lines (cat "a" (bytes-byte 255))) "error is not valid UTF-8" "invalid corpus")))
+
+  ;; JSON bodies of json.dumps and frames of struct.pack.
+  (def- check-bodies () -> bool
+    (let ((e-acute (cat (bytes-byte 195) (bytes-byte 169))))
+      (same (core/json-body (cat "./m " e-acute) "base64"
+              (cat "q\"\\/" (bytes-byte 8) (bytes-byte 12) "\n\r\t" (bytes-byte 1) (bytes-byte 127) " " e-acute " " (bytes-byte 226) (bytes-byte 128) (bytes-byte 168)
+                   " " (bytes-byte 240) (bytes-byte 159) (bytes-byte 152) (bytes-byte 128)))
+            "{\"model\": \"./m \\u00e9\", \"input\": \"q\\\"\\\\/\\b\\f\\n\\r\\t\\u0001\\u007f \\u00e9 \\u2028 \\ud83d\\ude00\", \"encoding_format\": \"base64\"}"
+            "JSON body")
+      (same (match (core/ae01-frame (list "hi" (cat e-acute "!"))) ((res/Ok s) (hex s 0 nil)) ((res/Err e) e))
+            (cat "4145303100000000020000000500000000000000000400000000000002000000000000000000000000000000000400000200000003000000"
+                 "00000000000000006869c3a921") "AE01 frame")
+      (same (texts-of (core/ae01-request "one text")) "one text" "AE01 frame of one text")
+      (check-malformed (core/malformed-frames) (map))))
+  (def- texts-of ((frame str)) -> str
+    (match (ae01-texts frame) ((res/Ok xs) (string-join xs "|")) ((res/Err e) (cat "error " e))))
+
+  ;; All frames that must be rejected are different, and the independent decoder rejects them.
+  (def- check-malformed ((frames (list (pair str str))) (seen (map str bool))) -> bool
+    (if (null frames)
+      (require (fx= (map-len seen) 15) "number of malformed frames")
+      (let ((frame (cdr (car frames))))
+        (require (string-eq-at (texts-of frame) 0 "error ") (cat "decoder accepts " (car (car frames))))
+        (require (not (has seen frame)) (cat "repeated frame " (car (car frames))))
+        (check-malformed (cdr frames) (put seen frame t)))))
+
+  ;; Body of a request.
+  (def- body-of ((wire str)) -> str
+    (sub wire (fx+ (string-find wire "\r\n\r\n" 0) 4) (len wire)))
+
+  ;; Texts and requests of the loads: every client has its first request and then every clients-th one.
+  (def- check-loads () -> bool
+    (let* ((texts (list "t0" "t1" "t2" "t3" "t4")) (alien (core/alien-loads "m" texts (list "x"))) (vllm (core/vllm-loads "m" texts (list "x"))))
+      (same (load-keys alien nil) "alien_json_b64_200_c64 1024 alien_json_b64_mix_c64 1024 alien_json_flt_200_c64 512 alien_ae01_bin_200_c64 1024 alien_json_b64_200_c1 64" "loads of AlienEmbed")
+      (same (load-keys vllm nil) "vllm_json_b64_200_c64 1024 vllm_json_b64_mix_c64 1024 vllm_json_flt_200_c64 512 vllm_json_b64_200_c1 64" "loads of vLLM")
+      (same (car (core/worker-wires (nth 3 alien) 9 6))
+            (cat "POST /v1/embed/bin HTTP/1.1\r\nHost: 127.0.0.1:9\r\nAccept: */*\r\nAccept-Encoding: identity\r\nConnection: keep-alive\r\n"
+                 "Content-Type: application/x-alien-embed\r\nContent-Length: 42\r\n\r\n" (core/ae01-request "t1")) "AE01 wire")
+      (same (body-of (car (core/worker-wires (nth 2 vllm) 9 64))) "{\"model\": \"m\", \"input\": \"t4\", \"encoding_format\": \"float\"}" "JSON wire")
+      (same (core/get-request 80 "/health") "GET /health HTTP/1.1\r\nHost: 127.0.0.1:80\r\nAccept: */*\r\nAccept-Encoding: identity\r\nConnection: close\r\n\r\n" "GET")
+      (check-order 1 1) (check-order 5 1) (check-order 64 64) (check-order 1000 64) (check-order 7 10) (check-order 1024 64)))
+  (def- load-keys ((loads (list core/Load)) (acc StrList)) -> str
+    (if (null loads) (string-join (reverse acc) " ")
+      (load-keys (cdr loads) (cons (cat (core/load-key (car loads)) " " (str (core/load-requests (car loads)))) acc))))
+
+  ;; All clients together send request i with body i, in the order that they take turns.
+  (def- check-order ((requests i64) (clients i64)) -> bool
+    (let ((l (core/make-load "k" "/" "t" (number-bodies (fx- requests 1) nil) clients requests)))
+      (clients-from l requests clients 0 0)))
+  (def- number-bodies ((i i64) (acc StrList)) -> (vec str)
+    (if (fx< i 0) (apply vec acc) (number-bodies (fx- i 1) (cons (str i) acc))))
+  (def- clients-from ((l core/Load) (requests i64) (clients i64) (w i64) (count i64)) -> bool
+    (if (fx= w clients)
+      (require (fx= count requests) (cat "requests of " (str clients) " clients: " (str count)))
+      (let ((wires (core/worker-wires l 1 w)))
+        (same (body-of (car wires)) (str (fxmod w requests)) "first request")
+        (clients-from l requests clients (fx+ w 1) (fx+ count (turns (cdr wires) w clients 0))))))
+  (def- turns ((wires StrList) (i i64) (step i64) (n i64)) -> i64
+    (if (null wires) n (progn (same (body-of (car wires)) (str i) "turn") (turns (cdr wires) (fx+ i step) step (fx+ n 1)))))
+
+  ;; ---- Responses ----
+
+  ;; Result of a reader after input in pieces of n bytes from byte i on, and the end of the connection if it is still open.
+  (def- fed ((r core/Reader) (s str) (i i64) (n i64)) -> str
+    (if (fx>= i (len s))
+      (outcome (core/finish r))
+      (let ((end (if (fx< (fx+ i n) (len s)) (fx+ i n) (len s))))
+        (match (core/feed r (sub s i end))
+          ((core/More next) (fed next s end n))
+          (step (if (fx= end (len s)) (outcome step) (cat (outcome step) " before the end")))))))
+  (def- outcome ((s core/Step)) -> str
+    (match s
+      ((core/Done r) (cat (str (core/reply-status r)) (if (core/reply-reusable r) " open " " close ") (core/reply-body r)))
+      ((core/Fail e) (cat "error " e))
+      ((core/More _r) "more")))
+
+  ;; Result of input that is cut once at byte i.
+  (def- cut-at ((s str) (i i64)) -> str
+    (match (core/feed (core/reader-new) (sub s 0 i))
+      ((core/More next) (fed next s i (len s)))
+      (_ "complete before the end")))
+
+  ;; Require a result however the response is cut.
+  (def- response ((s str) (want str)) -> bool
+    (progn (same (fed (core/reader-new) s 0 (len s)) want (cat "response " (core/excerpt s)))
+           (same (fed (core/reader-new) s 0 1) want (cat "response byte by byte " (core/excerpt s)))
+           (cuts s want 1)))
+  (def- cuts ((s str) (want str) (i i64)) -> bool
+    (or (fx>= i (len s)) (progn (same (cut-at s i) want (cat "response cut at " (str i) " " (core/excerpt s))) (cuts s want (fx+ i 1)))))
+
+  ;; Require an error for a complete response.
+  (def- refused ((s str) (want str)) -> bool
+    (same (fed (core/reader-new) s 0 (len s)) (cat "error " want) (cat "response " (core/excerpt s))))
+
+  ;; Require some error, whose text belongs to the validator, in one piece and byte by byte.
+  (def- malformed ((s str)) -> bool
+    (progn (require (string-eq-at (fed (core/reader-new) s 0 (len s)) 0 "error ") (cat "accepted " (core/excerpt s)))
+           (require (string-eq-at (fed (core/reader-new) s 0 1) 0 "error ") (cat "accepted byte by byte " (core/excerpt s)))))
+
+  ;; Response with header fields and a body.
+  (def- http ((fields str) (body str)) -> str
+    (cat "HTTP/1.1 200 OK\r\n" fields "\r\n" body))
+
+  ;; Framing of bodies, connection reuse, interim responses, and malformed ones.
+  (def- check-responses () -> bool
+    (progn
+      (response (http "Content-Length: 5\r\n" "hello") "200 open hello")
+      (response (http "content-length:0\r\n" "") "200 open ")
+      (response (http "Content-Length: \t 2 \t\r\nConnection: x , \tClose\t \r\n" "hi") "200 close hi")
+      (response (http "Content-Length: 2\r\nConnection: keep-alive\r\nConnection: close\r\n" "hi") "200 close hi")
+      (response (http "Content-Length: 2\r\nConnection: closed, clos\r\nX: connection: close\r\n" "hi") "200 open hi")
+      (response (http (cat "Transfer-Encoding: chunked\r\n") (chunked "hello, chunked world" 7 0 nil)) "200 open hello, chunked world")
+      (response (http "" "to the end") "200 close to the end")
+      (response "HTTP/1.0 200 OK\r\nContent-Length: 2\r\n\r\nhi" "200 close hi")
+      (response "HTTP/1.0 200 OK\r\nContent-Length: 2\r\nConnection: Keep-Alive\r\n\r\nhi" "200 open hi")
+      (response "HTTP/1.1 400 Bad Request\r\nContent-Length: 3\r\n\r\nbad" "400 open bad")
+      (response "HTTP/1.1 204 No Content\r\n\r\n" "204 open ")
+      (response (cat "HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 103 Early Hints\r\nLink: a\r\n\r\n" (http "Content-Length: 1\r\n" "x")) "200 open x")
+      (refused (cat (copies "HTTP/1.1 100 Continue\r\n\r\n" 17 nil) (http "" "")) "too many interim responses")
+      (refused "HTTP/1.1 101 Switching Protocols\r\nUpgrade: x\r\n\r\n" "unexpected status 101")
+      (refused "" "connection closed without a response")
+      (refused "HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhell" "connection closed inside a response")
+      (refused "HTTP/1.1 200 OK\r\n" "connection closed inside a response")
+      (refused (http "Content-Length: 1\r\n" "xy") "bytes behind the response")
+      (refused (http "Transfer-Encoding: chunked\r\n" "0\r\n\r\nx") "bytes behind the response")
+      (refused (http "Transfer-Encoding: chunked\r\n" "0\r\nT: x\r\n\r\n") "trailer fields are not supported")
+      (refused (http "Transfer-Encoding: chunked\r\n" "1\r\nxy\r\n0\r\n\r\n") "chunk without its line end")
+      (refused (http "Transfer-Encoding: chunked\r\n" "x\r\n") "malformed chunk size")
+      (refused (http "Transfer-Encoding: chunked\r\n" "-1\r\nx\r\n") "malformed chunk size")
+      (refused (http "Transfer-Encoding: chunked\r\n" (cat "1" (copies " " 300 nil))) "malformed chunk size")
+      (refused (http "Transfer-Encoding: chunked\r\n" "4000001\r\n") "body is larger than 64 MiB")
+      (refused (http "Transfer-Encoding: chunked\r\n" "fffffffffffffffffffffffff\r\n") "malformed chunk size")
+      ;; 256-byte chunk-size line must succeed both whole and split between \r and \n (and at every cut); 257 must fail.
+      (let* ((line256 (cat "1;a=" (copies "x" 252 nil)))
+             (line257 (cat "1;a=" (copies "x" 253 nil)))
+             (ok256 (http "Transfer-Encoding: chunked\r\n" (cat line256 "\r\nz\r\n0\r\n\r\n")))
+             (bad257 (http "Transfer-Encoding: chunked\r\n" (cat line257 "\r\nz\r\n0\r\n\r\n")))
+             (split-cr (fx- (string-find ok256 "\r\nz\r\n" 0) -1)))
+        (require (fx= (len line256) 256) "256-byte chunk-size line length")
+        (same (cut-at ok256 split-cr) "200 open z" "256-byte chunk line split between CR and LF")
+        (same (fed (core/reader-new) ok256 0 (len ok256)) "200 open z" "256-byte chunk line whole")
+        (same (fed (core/reader-new) ok256 0 1) "200 open z" "256-byte chunk line byte by byte")
+        (refused bad257 "malformed chunk size")
+        (same (fed (core/reader-new) bad257 0 1) "error malformed chunk size before the end" "257-byte chunk line byte by byte"))
+      ;; Strict RFC 9110/9112 chunk extensions: valid forms (including RFC 9110 Section 5.6.4 quoted obs-text) accepted,
+      ;; unquoted obs-text and malformed/control forms rejected.
+      (response (http "Transfer-Encoding: chunked\r\n" "1;foo=bar\r\nz\r\n0\r\n\r\n") "200 open z")
+      (response (http "Transfer-Encoding: chunked\r\n" "1;foo\r\nz\r\n0\r\n\r\n") "200 open z")
+      (response (http "Transfer-Encoding: chunked\r\n" "1 ; foo = \"bar\\\"baz\\\\t\" ; qux = \"\"\r\nz\r\n0\r\n\r\n") "200 open z")
+      (response (http "Transfer-Encoding: chunked\r\n" "1;a=\"x\ty\"\r\nz\r\n0\r\n\r\n") "200 open z")
+      (response (http "Transfer-Encoding: chunked\r\n" (cat "1;a=\"" (bytes-byte 128) (bytes-byte 255) "\"\r\nz\r\n0\r\n\r\n")) "200 open z")
+      (response (http "Transfer-Encoding: chunked\r\n" (cat "1;a=\"\\" (bytes-byte 128) "\\" (bytes-byte 255) "\"\r\nz\r\n0\r\n\r\n")) "200 open z")
+      (response (http "Transfer-Encoding: chunked\r\n" (cat "1;a=1;b=\"" (bytes-byte 195) (bytes-byte 169) "\"\r\nz\r\n0\r\n\r\n")) "200 open z")
+      (refused (http "Transfer-Encoding: chunked\r\n" "1;=x\r\nz\r\n0\r\n\r\n") "malformed chunk size")
+      (refused (http "Transfer-Encoding: chunked\r\n" "1;\r\nz\r\n0\r\n\r\n") "malformed chunk size")
+      (refused (http "Transfer-Encoding: chunked\r\n" "1g\r\nz\r\n0\r\n\r\n") "malformed chunk size")
+      (refused (http "Transfer-Encoding: chunked\r\n" "1;a=;b\r\nz\r\n0\r\n\r\n") "malformed chunk size")
+      (refused (http "Transfer-Encoding: chunked\r\n" "1;foo \r\nz\r\n0\r\n\r\n") "malformed chunk size")
+      (refused (http "Transfer-Encoding: chunked\r\n" "1;foo=\r\nz\r\n0\r\n\r\n") "malformed chunk size")
+      (refused (http "Transfer-Encoding: chunked\r\n" "1;foo=bar \r\nz\r\n0\r\n\r\n") "malformed chunk size")
+      (refused (http "Transfer-Encoding: chunked\r\n" "1;foo=\"a\" \r\nz\r\n0\r\n\r\n") "malformed chunk size")
+      (refused (http "Transfer-Encoding: chunked\r\n" "1 \r\nz\r\n0\r\n\r\n") "malformed chunk size")
+      (refused (http "Transfer-Encoding: chunked\r\n" "1;foo=\"unterminated\r\nz\r\n0\r\n\r\n") "malformed chunk size")
+      (refused (http "Transfer-Encoding: chunked\r\n" (cat "1;" (bytes-byte 128) "=x\r\nz\r\n0\r\n\r\n")) "malformed chunk size")
+      (refused (http "Transfer-Encoding: chunked\r\n" (cat "1;a=" (bytes-byte 128) "\r\nz\r\n0\r\n\r\n")) "malformed chunk size")
+      (refused (http "Transfer-Encoding: chunked\r\n" (cat "1;a=b" (bytes-byte 255) "\r\nz\r\n0\r\n\r\n")) "malformed chunk size")
+      (refused (http "Transfer-Encoding: chunked\r\n" (cat "1;foo=bar" (bytes-byte 0) "\r\nz\r\n0\r\n\r\n")) "malformed chunk size")
+      (refused (http "Transfer-Encoding: chunked\r\n" (cat "1;foo=\"" (bytes-byte 1) "\"\r\nz\r\n0\r\n\r\n")) "malformed chunk size")
+      (refused (http "Transfer-Encoding: chunked\r\n" (cat "1;foo=\"\\" (bytes-byte 127) "\"\r\nz\r\n0\r\n\r\n")) "malformed chunk size")
+      (refused (http "Transfer-Encoding: chunked\r\n" (cat "1;" (bytes-byte 7) "=x\r\nz\r\n0\r\n\r\n")) "malformed chunk size")
+      (refused (http "Transfer-Encoding: chunked\r\n" (cat "1;foo=bar" (bytes-byte 31) "\r\nz\r\n0\r\n\r\n")) "malformed chunk size")
+      ;; Large Connection headers exercise linear token-in-p bounded to each header field end.
+      (let* ((many-conn (copies "Connection: keep-alive\r\n" 400 nil))
+             (pad (cat "X-Pad: " (copies "a" 40000 nil) "\r\n"))
+             (head-open (cat "HTTP/1.1 200 OK\r\n" many-conn pad "\r\n"))
+             (head-close (cat "HTTP/1.1 200 OK\r\n" many-conn pad "Connection: close\r\n\r\n"))
+             (many-tok (cat "HTTP/1.1 200 OK\r\nConnection: " (copies "keep-alive," 1000 nil) " close\r\n\r\n")))
+        (require (not (core/close-p head-open)) "many Connection headers without close")
+        (require (core/close-p head-close) "many Connection headers ending with close")
+        (require (core/close-p many-tok) "many comma-separated Connection tokens"))
+      (malformed (http "Content-Length: 1\r\nContent-Length: 2\r\n" "x"))
+      (malformed (http "Content-Length: 1\r\nTransfer-Encoding: chunked\r\n" "1\r\nx\r\n0\r\n\r\n"))
+      (malformed (http "Content-Length: 67108865\r\n" "x"))
+      (malformed (http "Content-Length: 18446744073709551617\r\n" "x"))
+      (malformed (http "Content-Length: +1\r\n" "x"))
+      (malformed (http "Content-Length : 1\r\n" "x"))
+      (malformed (http "X: a\r\n b\r\nContent-Length: 1\r\n" "x"))
+      (malformed (http (cat "X: " (bytes-byte 0) "\r\n") "x"))
+      (malformed "HTTP/2 200 OK\r\n\r\n")
+      (malformed "HTTP/1.1 99 X\r\n\r\n")
+      (malformed "<html>\r\n\r\n")
+      (require (and (core/close-p "HTTP/1.0 200 OK\r\n\r\n") (not (core/close-p "HTTP/1.1 200 OK\r\n\r\n"))) "default of a connection")))
+
+  ;; Response whose header section with its blank line has n bytes. Most of them are blanks around the value of one field.
+  (def- padded ((n i64)) -> str
+    (let ((fixed (len (http "Content-Length: 2\r\nX: y\r\n" ""))))
+      (http (cat "Content-Length: 2\r\nX: " (copies " " 100 nil) "y" (copies " \t" (fx/ (fx- (fx- n fixed) 100) 2) nil) (if (fx= (fxmod (fx- n fixed) 2) 1) " " "") "\r\n") "hi")))
+
+  ;; The limit of 64 KiB for a header section, wherever the blank line behind it is cut, and byte by byte.
+  (def- check-limits () -> bool
+    (progn
+      (require (fx= (len (padded 65536)) 65538) "size of the header section")
+      (each-cut 65535 "200 open hi" -5) (each-cut 65536 "200 open hi" -5) (each-cut 65537 "error header section is larger than 64 KiB" -5)
+      (same (fed (core/reader-new) (padded 65535) 0 1) "200 open hi" "65535 bytes one by one")
+      (same (fed (core/reader-new) (padded 65536) 0 1) "200 open hi" "65536 bytes one by one")
+      (require (string-eq-at (fed (core/reader-new) (padded 65537) 0 1) 0 "error header section is larger than 64 KiB") "65537 bytes one by one")
+      (refused (cat "HTTP/1.1 200 OK\r\nX: " (copies "a" 70000 nil)) "header section is larger than 64 KiB")))
+  (def- each-cut ((n i64) (want str) (i i64)) -> bool
+    (or (fx> i 0)
+        (let* ((s (padded n)) (cut (fx+ n i))
+               (got (match (core/feed (core/reader-new) (sub s 0 cut))
+                      ((core/More next) (fed next s cut (len s)))
+                      (step (outcome step)))))
+          (same got want (cat (str n) " bytes cut at " (str cut)))
+          (each-cut n want (fx+ i 1)))))
+
+  ;; ---- Embeddings ----
+
+  ;; Values of an embedding, or its error.
+  (def- shown ((r (res/Result (vec f64) str))) -> str
+    (match r ((res/Ok v) (string-join (number-texts v (fx- (len v) 1) nil) " ")) ((res/Err e) (cat "error " e))))
+
+  ;; AE01 response with header fields and values.
+  (def- ae01-response ((magic str) (flags i64) (items i64) (dim i64) (raw str)) -> str
+    (cat (strbuf-to-str (strbuf-push-u32! (strbuf-push-u32! (strbuf-push-u32! (strbuf-push-str! (strbuf-new 16) magic) flags) items) dim)) raw))
+
+  ;; Embeddings in all three formats, and malformed ones.
+  (def- check-embeddings () -> bool
+    (let* ((raw (packed (vec 0.5 -0.25 0.0 1.5) 0 (strbuf-new 16)))
+           (json (lambda ((value str) (want str)) -> bool (same (shown (core/json-embedding (embedding-json value))) want (cat "base64 " value))))
+           (body (lambda ((s str) (want str)) -> bool (same (shown (core/json-embedding s)) want s)))
+           (floats (lambda ((value str) (want str)) -> bool (same (shown (core/json-floats (embedding-json value))) want (cat "numbers " value))))
+           (binary (lambda ((s str) (want str)) -> bool (same (shown (core/ae01-embedding s)) want (cat "AE01 " (hex s 0 nil))))))
+      (json "\"AAAAPwAAgL4AAAAAAADAPw==\"" "0.5 -0.25 0.0 1.5")
+      (json "\"AACAPwAAwH8=\"" "error embedding is not finite")
+      (json "\"AACAPwAAgH8=\"" "error embedding is not finite")
+      (json "\"AAAA\"" "error embedding is not a whole number of binary32 values")
+      (json "\"\"" "error empty embedding")
+      (json "\"AAAAPwAAgL4AAAAAAADAPw=\"" "error base64: invalid base64 length")
+      (json "[0.5]" "error \"embedding\" is no string")
+      (json "null" "error \"embedding\" is no string")
+      (body "" "error not valid JSON: sjson: empty input")
+      (body "[]" "error \"data\" does not hold one object")
+      (body "{\"data\":[]}" "error \"data\" does not hold one object")
+      (body "{\"data\":[{},{}]}" "error \"data\" does not hold one object")
+      (body "{\"data\":[{}]}" "error \"data\"[0] has no \"embedding\"")
+      (body "{\"data\":[],\"data\":[]}" "error not valid JSON: sjson: duplicate object key at offset 11")
+      (body "{\"n\":18446744073709551616,\"data\":[]}" "error JSON has an integer beyond 64 bits")
+      (body "{\"data\":[{\"x\":[-9223372036854775809]}]}" "error JSON has an integer beyond 64 bits")
+      (floats "[0.5,-0.25,0,15e-1]" "0.5 -0.25 0.0 1.5")
+      (floats "[]" "error empty embedding")
+      (floats "[1,\"2\"]" "error \"embedding\" holds something else than numbers")
+      (floats "[1,null]" "error \"embedding\" holds something else than numbers")
+      (floats "\"AAAA\"" "error \"embedding\" is no array")
+      (require (string-eq-at (shown (core/json-floats (embedding-json "[1e999]"))) 0 "error not valid JSON: ") "infinite number")
+      (binary (ae01-response "AE01" 0 1 4 raw) "0.5 -0.25 0.0 1.5")
+      (binary (ae01-response "AE02" 0 1 4 raw) "error no AE01 header")
+      (binary "AE01" "error no AE01 header")
+      (binary (ae01-response "AE01" 1 1 4 raw) "error nonzero AE01 flags")
+      (binary (ae01-response "AE01" 0 2 2 raw) "error AE01 response is not for one item")
+      (binary (ae01-response "AE01" 0 1 3 raw) "error AE01 dimension does not match the size")
+      (binary (ae01-response "AE01" 0 1 4294967295 raw) "error AE01 dimension does not match the size")
+      (binary (ae01-response "AE01" 0 1 0 "") "error empty embedding")
+      (check-ready)))
+
+  ;; Lines about both servers. The norm of (3, 4) is 5, and its cosine with (4, 3) is 0.96.
+  (def- check-ready () -> bool
+    (let* ((v (vec 3.0 4.0)) (ae01 (lambda ((v (vec f64))) -> str (ae01-response "AE01" 0 1 (len v) (packed v 0 (strbuf-new 16)))))
+           (alien (lambda ((a (vec f64)) (b (vec f64)) (c (vec f64))) -> str
+                    (match (core/alien-ready-line (base64-json a) (funcall ae01 b) (floats-json c) 2481.0) ((res/Ok r) (car r)) ((res/Err e) e))))
+           (vllm (lambda ((v (vec f64)) (w (vec f64))) -> str (match (core/vllm-ready-line v (base64-json w) 0.0) ((res/Ok r) (car r)) ((res/Err e) e)))))
+      (same (alien v v v) "[AlienEmbed HTTP] READY! NVML HBM=2481 MB, dim=2, norm=5.000000, AE01-400-guard=OK\n" "line about AlienEmbed")
+      (same (alien v (vec 3.0 4.0000005) (vec 3.00003 4.00004)) (alien v v v) "values within the tolerance")
+      (same (alien v (vec 3.0 4.0001) v) "JSON base64 and AE01 binary vectors differ" "different AE01")
+      (same (alien v (vec 3.0 -4.0) v) "JSON base64 and AE01 binary vectors differ" "sign of AE01")
+      (same (alien v (vec 3.0 4.0 0.0) v) "JSON base64 and AE01 binary vectors differ" "dimension of AE01")
+      (same (alien v v (vec 3.0001 4.0)) "JSON base64 and JSON float vectors differ" "different numbers")
+      (same (alien (vec 0.0) (vec 0.0) (vec 0.0)) "the embedding is zero" "zero")
+      (same (vllm v (vec 4.0 3.0)) "[vLLM 0.35 HTTP] READY! NVML HBM=0 MB, Live HTTP cosine(AlienEmbed, vLLM)=0.960000\n" "line about vLLM")
+      (same (vllm v (vec 4.0 3.0 1.0)) "embeddings have 2 and 3 dimensions" "dimensions")
+      (same (vllm v (vec 0.0 0.0)) "an embedding is zero" "zero vLLM")
+      (require (f64= (core/norm (vec 3.0 -4.0)) 5.0) "norm")))
+
+  ;; ---- Statistics ----
+
+  ;; Pseudo-random numbers in descending index order from a linear congruential generator, all below m.
+  (def- noise ((n i64) (x i64) (m i64) (acc I64List)) -> I64List
+    (if (fx= n 0) acc (let ((next (fxmod (fx+ (fx* x 1103515245) 12345) 2147483648))) (noise (fx- n 1) next m (cons (fxmod (fx/ next 64) m) acc)))))
+
+  ;; Numbers from i down to 1, and up and down again.
+  (def- countdown ((i i64) (acc I64List)) -> I64List
+    (if (fx= i 0) (reverse acc) (countdown (fx- i 1) (cons i acc))))
+  (def- pipe ((i i64) (n i64) (acc I64List)) -> I64List
+    (if (fx= i n) acc (pipe (fx+ i 1) n (cons (if (fx< i (fx/ n 2)) i (fx- n i)) acc))))
+
+  ;; Every rank of a list equals that of a full sort.
+  (def- ranks ((xs I64List) (sorted I64List) (k i64)) -> bool
+    (or (null sorted) (progn (require (fx= (core/select xs k) (car sorted)) (cat "rank " (str k))) (ranks xs (cdr sorted) (fx+ k 1)))))
+  (def- check-ranks ((xs I64List)) -> bool
+    (ranks xs (sort-list xs (lambda ((a i64) (b i64)) -> bool (fx<= a b))) 0))
+
+  ;; Durations of the golden values.
+  (def- durations ((i i64) (acc I64List)) -> I64List
+    (if (fx= i 0) acc (durations (fx- i 1) (cons (fx+ (fx* (fxmod (fx* i 7919) 10007) 1000) i) acc))))
+
+  ;; Percentiles 0, 50, 95, 99 and 100 of n durations.
+  (def- percentiles ((n i64)) -> str
+    (let* ((ns (durations n nil)) (p (lambda ((q i64)) -> str (str (core/percentile ns q)))))
+      (string-join (list (p 0) (p 50) (p 95) (p 99) (p 100)) " ")))
+
+  ;; Selection against a sort, on large inputs that are bad for simple pivots, and percentiles of numpy.
+  (def- check-statistics () -> bool
+    (progn
+      (check-ranks (list 1)) (check-ranks (list 2 1)) (check-ranks (noise 5 1 9 nil)) (check-ranks (noise 6 2 9 nil))
+      (check-ranks (noise 101 3 1000000 nil)) (check-ranks (noise 257 4 3 nil)) (check-ranks (countdown 126 nil)) (check-ranks (pipe 0 130 nil))
+      (require (fx= (core/select (countdown 300001 nil) 150000) 150001) "median of a falling list")
+      (require (fx= (core/select (pipe 0 300000 nil) 299999) 150000) "largest of a pipe")
+      (require (fx= (core/select (noise 300000 5 1 nil) 7) 0) "equal numbers")
+      (same (percentiles 1) "7.919001 7.919001 7.919001 7.919001 7.919001" "percentiles of 1")
+      (same (percentiles 2) "5.831002 6.8750015 7.814601049999999 7.89812101 7.919001" "percentiles of 2")
+      (same (percentiles 3) "3.743003 5.831002 7.7102011 7.87724102 7.919001" "percentiles of 3")
+      (same (percentiles 7) "1.655004 5.831002 9.077503799999999 9.474704759999998 9.574005" "percentiles of 7")
+      (same (percentiles 64) "0.279043 5.282543 9.4854826 9.88152912 9.930024" "percentiles of 64")
+      (same (percentiles 1024) "0.009647 5.0083234999999995 9.50522895 9.89895339 9.997393" "percentiles of 1024")
+      (require (f64= (core/percentile nil 50) -1.0) "percentile of nothing")))
+
+  ;; Results in the layout of write_compact_json, and numbers in text like those of Python's format.
+  (def- check-report () -> bool
+    (let* ((a (core/stats-of (durations 64 nil) 3 123456789 2481.0)) (b (core/stats-of nil 64 1000000000 0.0))
+           (row (cat "{\"n_ok\":64,\"errors\":3,\"wall_s\":0.123456789,\"qps\":518.4000047174401,\"p50_ms\":5.282543,\"p95_ms\":9.4854826,"
+                     "\"p99_ms\":9.88152912,\"hbm_mb\":2481.0}"))
+           (fixed (lambda ((x f64) (want str)) -> bool (same (cat (core/fixed x 6) " " (core/fixed x 0)) want "number"))))
+      (same (core/results-json (list (cons "alien_a" a) (cons "alien_b" b)) 0.99987654321 (list (cons "vllm_a" a)))
+            (cat "{\n  \"alien_a\": " row ",\n"
+                 "  \"alien_b\": {\"n_ok\":0,\"errors\":64,\"wall_s\":1.0,\"qps\":0.0,\"p50_ms\":-1,\"p95_ms\":-1,\"p99_ms\":-1,\"hbm_mb\":0.0},\n"
+                 "  \"live_http_cosine_alien_vs_vllm\": 0.99987654321,\n  \"vllm_a\": " row "\n}\n") "results")
+      (same (core/console-json a)
+            "{\"n_ok\": 64, \"errors\": 3, \"wall_s\": 0.123456789, \"qps\": 518.4000047174401, \"p50_ms\": 5.282543, \"p95_ms\": 9.4854826, \"p99_ms\": 9.88152912, \"hbm_mb\": 2481.0}" "line for people")
+      (fixed 0.9999995 "1.000000 1") (fixed 0.9999985 "0.999999 1") (fixed 1.0 "1.000000 1") (fixed -0.25 "-0.250000 -0")
+      (fixed 0.0000005 "0.000000 0") (fixed 0.0000015 "0.000002 0") (fixed 123.4567895 "123.456789 123") (fixed 0.5 "0.500000 0")
+      (fixed 1.5 "1.500000 2") (fixed 2.5 "2.500000 2") (fixed 2481.0 "2481.000000 2481") (fixed 0.0 "0.000000 0")
+      ;; Exact binary64 ties-to-even for arbitrary places, -0.0 normalization, subnormals, large values, and 5e-7 boundary.
+      (let* ((neg-zero (f64* -1.0 0.0))
+             (min-sub (bits->f64 1))
+             (max-sub (bits->f64 4503599627370495))
+             (s-nz (core/stats-of (durations 2 nil) 0 1000000000 neg-zero))
+             (cos-nz (match (core/cosine (vec 1.0 0.0) (vec neg-zero 1.0)) ((res/Ok c) c) ((res/Err e) (error e))))
+             (cos-orth (match (core/cosine (vec 1.0 0.0) (vec 0.0 -1.0)) ((res/Ok c) c) ((res/Err e) (error e)))))
+        (require (not (= (f64->bits neg-zero) 0)) "neg-zero bit pattern")
+        (same (core/fixed 0.125 2) "0.12" "ties-to-even 0.125 places=2")
+        (same (core/fixed 0.375 2) "0.38" "ties-to-even 0.375 places=2")
+        (same (core/fixed neg-zero 6) "0.000000" "fixed -0.0 places=6")
+        (same (core/fixed neg-zero 0) "0" "fixed -0.0 places=0")
+        (same (core/fixed 9007199254740992.0 6) "9007199254740992.000000" "fixed 2^53 places=6")
+        (same (core/fixed 9007199254740992.0 0) "9007199254740992" "fixed 2^53 places=0")
+        (same (core/fixed 3.0e38 6) "300000000000000012135895401846682943488.000000" "fixed 3.0e38 places=6")
+        (same (core/fixed 3.0e38 0) "300000000000000012135895401846682943488" "fixed 3.0e38 places=0")
+        (same (core/fixed min-sub 6) "0.000000" "fixed min subnormal places=6")
+        (same (core/fixed min-sub 324) (cat "0." (copies "0" 323 nil) "5") "fixed min subnormal places=324")
+        (same (core/fixed max-sub 6) "0.000000" "fixed max subnormal places=6")
+        (same (core/fixed max-sub 310) (cat "0." (copies "0" 307 nil) "223") "fixed max subnormal places=310")
+        ;; [2^-23, 2^-11) near 5e-7 (kills 76 -> 72 shift clamp mutant).
+        (same (core/fixed 0.0000005 6) "0.000000" "fixed 5e-7")
+        (same (core/fixed 0.0000005000000001 6) "0.000001" "fixed just above 5e-7")
+        (same (core/fixed 0.0000006 6) "0.000001" "fixed 6e-7")
+        (same (core/fixed 0.000000476837158203125 6) "0.000000" "fixed 2^-21")
+        (same (core/fixed 0.00000095367431640625 6) "0.000001" "fixed 2^-20")
+        (same (core/fixed 0.00000011920928955078125 6) "0.000000" "fixed 2^-23 places=6")
+        (same (core/fixed 0.00000011920928955078125 7) "0.0000001" "fixed 2^-23 places=7")
+        (same (core/fixed 0.00048828125 6) "0.000488" "fixed 2^-11 places=6")
+        ;; -0.0 normalization in cosine and JSON encoders.
+        (require (= (f64->bits cos-nz) 0) "cosine normalizes -0.0")
+        (require (= (f64->bits cos-orth) 0) "cosine orthogonal +0.0")
+        (require (fx< (string-find (core/stats-json s-nz) "-0.0" 0) 0) "stats-json normalizes -0.0")
+        (require (fx< (string-find (core/console-json s-nz) "-0.0" 0) 0) "console-json normalizes -0.0")
+        (require (fx< (string-find (core/results-json (list (cons "a" s-nz)) neg-zero nil) "-0.0" 0) 0) "results-json normalizes -0.0"))))
+
+  ;; ---- Children and limits ----
+
+  ;; Answers of nvidia-smi, settings of the servers, and text for messages.
+  (def- check-children () -> bool
+    (let ((hbm (lambda ((s str)) -> str (let ((x (core/parse-hbm s))) (if (null x) "none" (str x))))))
+      (same (string-join (list (hbm "2481\n") (hbm "0") (hbm "") (hbm "\n") (hbm "1\n2\n") (hbm "[N/A]\n") (hbm "-1") (hbm " 1") (hbm "99999999999999999999")) " ")
+            "2481.0 0.0 none none none none none none none" "memory")
+      (match (core/parse-args (list "--model-dir" "M" "--cuda-libs" "L" "--alien-port" "7" "--vllm-port" "8"))
+        ((core/Settings p)
+         (same (string-join (core/alien-env p) " ")
+               "CUDA_VISIBLE_DEVICES=0 LD_LIBRARY_PATH=L AE_MODE=serve AE_PORT=7 AE_ACCEPTORS=4 ALIEN_ACR_WORKERS=16 AE_MODEL_DIR=M AE_TOK_FILE=M/qwen3.tiktoken" "AlienEmbed")
+         (same (string-join (append (core/vllm-env) (core/vllm-argv p)) " ")
+               (cat "CUDA_VISIBLE_DEVICES=0 serve M --runner pooling --dtype bfloat16 --max-num-batched-tokens 16384 --max-num-seqs 256 "
+                    "--no-enable-prefix-caching --gpu-memory-utilization 0.85 --port 8 --host 127.0.0.1") "vLLM"))
+        (_ (require nil "settings")))
+      (same (core/excerpt (cat " \n a\tb" (bytes-byte 27) "[1m" (bytes-byte 200) " \n")) "a b?[1m?" "excerpt")
+      (same (core/excerpt " \n ") "" "blank excerpt")))
+
+  ;; /proc/self/limits with a soft file size limit.
+  (def- limits ((soft str)) -> str
+    (cat "Limit                     Soft Limit           Hard Limit           Units     \nMax file size             " soft
+         "            unlimited            bytes     \nMax data size             unlimited            unlimited            bytes     \n"
+         "Max open files            128                  4096                 files     \n"))
+
+  ;; File size limits around a size and around 2^63, and positions of open files.
+  (def- check-size-limits () -> bool
+    (let* ((admits (lambda ((soft str) (size i64) (want bool)) -> bool (require (equal (core/limit-admits (limits soft) size) want) (cat "limit " soft " for " (str size)))))
+           (writes (lambda ((soft str) (info str) (size i64) (n i64) (want bool)) -> bool
+                     (require (equal (core/output-admits (limits soft) info size n) want) (cat "write under " soft " at " info)))))
+      (admits "unlimited" 1000 t) (admits "1000" 1000 t) (admits "999" 1000 nil) (admits "0" 0 t) (admits "0" 1 nil)
+      (admits "9223372036854775807" 1000 t) (admits "9223372036854775808" 1000 nil) (admits "18446744073709551614" 1000 nil)
+      (admits "x" 0 nil) (admits "-1" 0 nil)
+      (require (and (core/descriptors-admitted (limits "0") 128) (not (core/descriptors-admitted (limits "unlimited") 129)) (not (core/descriptors-admitted "" 1))) "descriptors")
+      (require (not (core/limit-admits "" 0)) "no limits")
+      (require (not (core/limit-admits "Max file size             1000" 0)) "cut limits")
+      (writes "100" "pos:\t90\nflags:\t0100001\n" 0 10 t) (writes "100" "pos:\t91\nflags:\t0100001\n" 0 10 nil)
+      (writes "100" "pos:\t0\nflags:\t0102001\n" 90 10 t) (writes "100" "pos:\t0\nflags:\t0102001\n" 91 10 nil)
+      (writes "100" "pos:\t0\nflags:\t0100001\n" 91 10 t) (writes "unlimited" "pos:\t5\nflags:\t02\n" 0 10 t)
+      (writes "unlimited" "flags:\t02\n" 0 1 nil) (writes "unlimited" "pos:\t0\n" 0 1 nil) (writes "unlimited" "pos:\t0\nflags:\t02" 0 1 nil)
+      (writes "unlimited" "pos:\t0\nflags:\t9\n" 0 1 nil) (writes "unlimited" "" 0 1 nil)
+      ;; Strict full-row /proc/self/limits checks (Max file size and Max open files).
+      (require (core/limit-admits "Max file size\tunlimited\tunlimited\tbytes\n" 1000) "tab-separated unlimited file size")
+      (require (core/limit-admits "Max file size\t100\t200\tbytes\t \n" 100) "tab-separated finite file size")
+      (require (not (core/limit-admits "Max file size\t100\t200\tbytes\n" 101)) "above finite soft file size")
+      (require (not (core/limit-admits "Max file size             unlimitedX           unlimited            bytes     \n" 0)) "unlimited trailing non-blank soft")
+      (require (not (core/limit-admits "Max file size             unlimited            unlimitedX           bytes     \n" 0)) "unlimited trailing non-blank hard")
+      (require (not (core/limit-admits "Max file size             unlimited            100                  bytes     \n" 0)) "unlimited soft with finite hard")
+      (require (not (core/limit-admits "Max file size             200                  100                  bytes     \n" 0)) "finite soft > hard")
+      (require (not (core/limit-admits "Max file size             100                  100                  bytes\r\n" 0)) "CRLF limits row")
+      (require (not (core/limit-admits "Max file size             100                  100                  bytes extra\n" 0)) "trailing garbage limits row")
+      (require (not (core/limit-admits "Max file size             100                  100                  files     \n" 0)) "wrong units file size")
+      (require (not (core/limit-admits "Max file size             100                  100\n" 0)) "missing units")
+      (require (not (core/limit-admits "Max file size             100\n" 0)) "missing hard and units")
+      (require (not (core/limit-admits "Max file size\n" 0)) "label only")
+      (require (not (core/limit-admits " Max file size             unlimited            unlimited            bytes     \n" 0)) "leading space unanchored")
+      (require (not (core/limit-admits "foo Max file size         unlimited            unlimited            bytes     \n" 0)) "prefix unanchored")
+      (require (not (core/limit-admits "Max file size2            unlimited            unlimited            bytes     \n" 0)) "no hws after label")
+      (require (not (core/limit-admits (cat (limits "unlimited") "Max file size             unlimited            unlimited            bytes     \n") 0)) "duplicate Max file size")
+      (require (not (core/limit-admits (cat (limits "unlimited") " Max file size             100                  100                  bytes     \n") 0)) "indented duplicate Max file size after")
+      (require (not (core/limit-admits (cat (limits "unlimited") "\tMax file size            100                  100                  bytes     \n") 0)) "tab-indented duplicate Max file size")
+      (require (not (core/limit-admits (cat " Max file size             100                  100                  bytes     \n" (limits "unlimited")) 0)) "indented duplicate Max file size before")
+      (require (not (core/limit-admits (cat (limits "unlimited") "Max data size unlimited unlimited bytes") 0)) "unterminated trailing line in limits")
+      ;; Unsigned 64-bit Linux rlim_t hard limits up to u64_max - 1 (18446744073709551614); reject >= u64_max and finite soft > INT64_MAX.
+      (require (core/limit-admits "Max file size             1048576              9223372036854775808  bytes     \n" 1048576) "u64 hard 2^63 admits soft")
+      (require (not (core/limit-admits "Max file size             1048576              9223372036854775808  bytes     \n" 1048577)) "u64 hard 2^63 rejects > soft")
+      (require (core/limit-admits "Max file size             4096                 18446744073709551614 bytes     \n" 4096) "u64 hard u64_max-1 admits soft")
+      (require (not (core/limit-admits "Max file size             4096                 18446744073709551614 bytes     \n" 4097)) "u64 hard u64_max-1 rejects > soft")
+      (require (core/limit-admits "Max file size             9223372036854775807  18446744073709551614 bytes     \n" 9223372036854775807) "INT64_MAX soft with u64_max-1 hard")
+      (require (not (core/limit-admits "Max file size             4096                 18446744073709551615 bytes     \n" 4096)) "reject hard == u64_max (RLIM_INFINITY)")
+      (require (not (core/limit-admits "Max file size             4096                 18446744073709551616 bytes     \n" 4096)) "reject hard > u64_max")
+      (require (not (core/limit-admits "Max file size             9223372036854775808  18446744073709551614 bytes     \n" 0)) "reject finite soft > INT64_MAX with u64 hard")
+      (require (not (core/limit-admits "Max file size             unlimited            9223372036854775808  bytes     \n" 0)) "reject unlimited soft with finite u64 hard")
+      (require (not (core/limit-admits "Max file size             unlimited            18446744073709551614 bytes     \n" 0)) "reject unlimited soft with u64_max-1 hard")
+      ;; Same strictness for Max open files ("files").
+      (require (core/descriptors-admitted "Max open files\t128\t4096\tfiles\n" 128) "tab-separated open files")
+      (require (core/descriptors-admitted "Max open files            128                  18446744073709551614 files     \n" 128) "open files u64_max-1 hard")
+      (require (not (core/descriptors-admitted "Max open files            128                  18446744073709551615 files     \n" 128)) "open files reject u64_max hard")
+      (require (not (core/descriptors-admitted (cat (limits "unlimited") " Max open files            128                  4096                 files     \n") 128)) "open files indented duplicate")
+      (require (not (core/descriptors-admitted "Max open files            unlimited            4096                 files     \n" 128)) "open files unlimited soft finite hard")
+      (require (not (core/descriptors-admitted "Max open files            4096                 128                  files     \n" 128)) "open files soft > hard")
+      (require (not (core/descriptors-admitted "Max open files            128                  4096                 bytes     \n" 128)) "open files wrong units")
+      (require (not (core/descriptors-admitted "Max open files            128                  4096                 files\r\n" 128)) "open files CRLF")
+      (require (not (core/descriptors-admitted "Max open files            128                  4096                 files extra\n" 128)) "open files trailing garbage")
+      (require (not (core/descriptors-admitted " Max open files           128                  4096                 files     \n" 128)) "open files unanchored")
+      (require (not (core/descriptors-admitted (cat (limits "unlimited") "Max open files            128                  4096                 files     \n") 128)) "duplicate Max open files")
+      (require (not (core/descriptors-admitted (cat (limits "unlimited") "truncated") 128)) "open files unterminated trailing line")
+      ;; Strict full-buffer /proc/self/fdinfo/<fd> checks.
+      (writes "unlimited" "flags: 0\npos:\t0\nflags:\t02\n" 0 1 nil)
+      (writes "unlimited" "pos: 0\npos:\t0\nflags:\t02\n" 0 1 nil)
+      (writes "unlimited" "pos:\t0\nflags:\t02\nflags: bad\n" 0 1 nil)
+      (writes "unlimited" "pos:\t0\nflags:\t02\npos: bad\n" 0 1 nil)
+      (writes "unlimited" "pos:\t0\nflags:\t02\npos:\t0\n" 0 1 nil)
+      (writes "unlimited" "pos:\t0\nflags:\t02\nflags:\t02\n" 0 1 nil)
+      (writes "unlimited" "pos:\t0\nflags:\t02\nmnt_id:\t9" 0 1 nil)
+      (writes "unlimited" "pos:\t0\r\nflags:\t02\n" 0 1 nil)
+      (writes "unlimited" "pos:\t0\nflags:\t02\r\n" 0 1 nil)
+      (writes "unlimited" "pos:\t\nflags:\t02\n" 0 1 nil)
+      (writes "unlimited" "pos:\t0\nflags:\t\n" 0 1 nil)
+      (writes "unlimited" " pos:\t0\nflags:\t02\n" 0 1 nil)
+      (writes "unlimited" "pos:\t0\n flags:\t02\n" 0 1 nil)
+      (writes "unlimited" "pos:\t0\nflags:\t02\n pos:\t0\n" 0 1 nil)
+      (writes "unlimited" "pos:\t0\nflags:\t02\n\tflags:\t02\n" 0 1 nil)
+      (writes "unlimited" "pos:\t0\nflags:\t040000000000\n" 0 1 nil)
+      (writes "unlimited" "pos:\t0\nflags:\t0777777777777777777777\n" 0 1 nil)
+      (writes "100" "pos:\t0\nflags:\t037777777777\n" 90 10 t)
+      (writes "100" "pos:\t0\nflags:\t037777777777\n" 91 10 nil)
+      (writes "100" "pos:\t90\nflags:\t037777775777\n" 95 10 t)
+      (writes "100" "pos:\t91\nflags:\t037777775777\n" 0 10 nil)))
+
+  ;; Row of /proc/<pid>/stat.
+  (def- row ((pid str) (name str) (state str) (parent str) (session str) (start str)) -> str
+    (cat pid " (" name ") " state " " parent " 5 " session " 0 -1 4194304 1 0 0 0 0 0 0 0 20 0 1 0 " start " 1000 1\n"))
+
+  ;; Processes of rows. The names of tagged ones start with "t".
+  (def- table ((rows (list (pair str str))) (acc (list core/Proc))) -> (list core/Proc)
+    (if (null rows) acc
+      (let ((p (core/parse-proc (cdr (car rows)))))
+        (table (cdr rows) (if (null p) acc (cons (if (equal (car (car rows)) "t") (core/tag p) p) acc))))))
+  (def- pids ((ps (list core/Proc)) (acc I64List)) -> str
+    (if (null ps)
+      (string-join (texts-of-numbers (sort-list acc (lambda ((a i64) (b i64)) -> bool (fx>= a b))) nil) " ")
+      (pids (cdr ps) (cons (int (core/proc-pid (car ps))) acc))))
+  (def- texts-of-numbers ((xs I64List) (acc StrList)) -> StrList
+    (if (null xs) acc (texts-of-numbers (cdr xs) (cons (str (car xs)) acc))))
+
+  ;; Rows with strange names, cut rows, and the processes that belong to a server.
+  (def- check-processes () -> bool
+    (let* ((nul (bytes-byte 0)) (entry "RUN=ab")
+           (ps (table (list (cons "" (row "1" "init" "S" "0" "1" "1")) (cons "" (row "10" "a) S 1 (b" "S" "1" "10" "50"))
+                            (cons "" (row "11" "child" "S" "10" "10" "51")) (cons "" (row "12" "other session" "S" "11" "12" "52"))
+                            (cons "t" (row "20" "daemon" "S" "1" "20" "53")) (cons "" (row "21" "its child" "R" "20" "21" "54"))
+                            (cons "" (row "30" "ended" "Z" "10" "10" "55")) (cons "" (row "31" "of the ended" "S" "30" "31" "56"))
+                            (cons "" (row "40" "stranger" "S" "1" "40" "57")) (cons "" "41 (cut) S 10")) nil)))
+      (same (pids (core/family ps "10") nil) "10 11 12 20 21 31" "processes of a server")
+      (same (pids (core/family ps "") nil) "20 21" "tagged processes")
+      (same (core/alive-start (row "7" "x y) Z" "S" "1" "7" "99")) "99" "start time")
+      (same (core/alive-start (row "7" "x" "Z" "1" "7" "99")) "" "ended process")
+      (require (and (null (core/parse-proc "")) (null (core/parse-proc "7 (x"))) "cut rows")
+      (require (and (core/tagged-p (cat "A=1" nul entry nul) entry) (core/tagged-p (cat entry nul) entry)) "tag")
+      (require (not (or (core/tagged-p (cat "XRUN=ab" nul) entry) (core/tagged-p (cat "RUN=abc" nul) entry) (core/tagged-p "" entry))) "no tag")))
+
+  ;; All pure checks.
+  (def core-checks () -> bool
+    (and (check-args) (check-corpus) (check-bodies) (check-loads) (check-responses) (check-limits) (check-embeddings) (check-statistics)
+         (check-report) (check-children) (check-size-limits) (check-processes)))
+)

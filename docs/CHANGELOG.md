@@ -6,6 +6,8 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
 
 ## Unreleased
 
+- The [online HTTP benchmark of AlienEmbed](ml-embed.md) against vLLM is now pure Alien and needs no Python client.
+  It checks malformed AE01 frames and embeddings strictly, and leaves no server behind, even after `SIGKILL`.
 - The [AlienServe HTTP/SSE benchmark harness](ml-serve.md) now runs in pure Alien (`bench_harness_core.aln` with
   `--caps none` and ACR runner `bench_harness.aln`), shrinking `bench_harness.py` in place to a 51-line
   `AutoTokenizer` prompt-sizing helper (with `--prompts-json` for zero-Python runs). It adds strict segmented
