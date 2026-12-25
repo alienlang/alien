@@ -4966,6 +4966,173 @@
                   (not (denc/dp-l6-eligible? 5 65536))
                   (not (denc/dp-l6-eligible? 7 65536)))))))
 
+;; ---------------------------------------------------------------------------
+;; Wave 7K: Mode 3 literal-only (maxl-d == 0, maxl-l >= 9), Mode 2 unboxed bc, and compacted sw-fast-inflate!
+;; ---------------------------------------------------------------------------
+
+;; Complete Mode-3 litlen lengths (Kraft sum = 1.0, maxl-l = 15, maxl-d = 0, primary EOB=9) with high-byte pairs & secondary codes.
+(def- w7k-m3-lens () -> !u8-vec
+  (w6-u8-sets (u8-vec-make 258 0)
+              (list (cons 255 1) (cons 0 2) (cons 128 3) (cons 254 4) (cons 129 5) (cons 130 6)
+                    (cons 131 7) (cons 132 8) (cons 256 9) (cons 134 10) (cons 135 11) (cons 136 12)
+                    (cons 137 13) (cons 138 14) (cons 139 15) (cons 133 15))))
+
+;; Appends n deterministic Mode-3 symbols (covering 1..15 bit codes and s2 >= 128 pairs) into bw and expected bytes sb.
+(def- w7k-m3-emit ((w Bw) (sb !strbuf) (ll &i32-vec) (i i64) (n i64)) -> (values Bw str)
+  (if (fx>= i n)
+    (values w (strbuf-to-str sb))
+    (let* ((r (fxmod i 16))
+           (s (cond ((fx= r 0) 255) ((fx= r 1) 128) ((fx= r 2) 0) ((fx= r 3) 254)
+                    ((fx= r 4) 136) ((fx= r 5) 137) ((fx= r 6) 138) ((fx= r 7) 139)
+                    ((fx= r 8) 135) ((fx= r 9) 134) ((fx= r 10) 133) ((fx= r 11) 132)
+                    ((fx= r 12) 129) ((fx= r 13) 130) ((fx= r 14) 131) (t 255))))
+      (w7k-m3-emit (w6-put-sym w ll s) (strbuf-push-byte! sb s) ll (fx+ i 1) n))))
+
+;; Builds a valid >= 512 B two-block Mode-3 raw DEFLATE stream (768 symbols + primary EOB + 16B tail block).
+(def- w7k-m3-stream () -> (values str str)
+  (let* (((lens !u8-vec) (w7k-m3-lens))
+         ((ll !i32-vec) (w6-canon-tbl lens 0 257))
+         (w0 (w6-put-dyn-hdr (bw0) 0 lens 257 1)))
+    (bind (w1 exp0) (w7k-m3-emit w0 (strbuf-new 1024) ll 0 768)
+      (let* ((w2 (w6-put-dyn-hdr (w6-put-sym w1 ll 256) 1 lens 257 1)))
+        (bind (w3 exp1) (w7k-m3-emit w2 (strbuf-new 64) ll 0 20)
+          (values (bdone (w6-put-sym w3 ll 256)) (cat exp0 exp1)))))))
+
+;; Verifies Mode-3 table selection (mode == 3), all-256 lit-pair fusion (s2 >= 128), and fuse-lit-pairs! idempotence.
+(def- w7k-m3-tab-ok? () -> bool
+  (let* (((lens !u8-vec) (w7k-m3-lens))
+         ((ll !i32-vec) (w6-canon-tbl lens 0 257))
+         ((t0 !i32-vec) (dinf/fused-build-tab! lens 257 1 (w6-canon-cnt lens 0 0 257 (i32-vec-make 16 0))
+                                               (i32-vec-make 16 0) 0 32768 (i32-vec-make 8192 0)))
+         ((t1 !i32-vec) (dinf/fuse-lit-pairs! t0 0))
+         ((t2 !i32-vec) (dinf/fuse-lit-pairs! (dinf/fuse-lit-pairs! (dinf/fused-build-tab! lens 257 1
+                                               (w6-canon-cnt lens 0 0 257 (i32-vec-make 16 0))
+                                               (i32-vec-make 16 0) 0 32768 (i32-vec-make 8192 0)) 0) 0))
+         (ep (i32-vec-ref t1 (w7g-slot ll 255 128)))
+         (ep2 (i32-vec-ref t1 (w7g-slot ll 128 254)))
+         (es (i32-vec-ref t1 (w7g-slot ll 136 255))))
+    (and (fx= (fxshr (i32-vec-ref t1 7133) 2) 3)
+         (fx= (fxand ep 192) 128) (fx= (fxand (fxshr ep 8) 65535) (fxor 255 (fxshl 128 8)))
+         (fx= (fxand ep 15) 4) (fx= (fxand (fxshr ep 24) 15) 1)
+         (fx= (fxand ep2 192) 128) (fx= (fxand (fxshr ep2 8) 65535) (fxor 128 (fxshl 254 8)))
+         (fx= (fxand ep2 15) 7) (fx= (fxand (fxshr ep2 24) 15) 3)
+         (fx= (fxand es 192) 64) (fx= (fxand es 15) 12) (fx= (fxand (fxshr es 24) 15) 0)
+         (w7g-same? t1 t2 0))))
+
+;; Builds >= 512 B malformed Mode-3 stream: kind=0 incomplete unused code (err -7), kind=1 match sym with maxl-d=0 (err -8).
+(def- w7k-m3-bad-stream ((kind i64)) -> str
+  (let* (((lens0 !u8-vec) (w7k-m3-lens))
+         ((lens !u8-vec) (if (fx= kind 0) (u8-vec-set lens0 139 0)
+                           (u8-vec-set (u8-vec-set (u8-vec-copy (u8-vec-make 259 0) 0 lens0 0 257) 139 0) 257 15)))
+         (nlen (if (fx= kind 0) 257 258))
+         ((ll !i32-vec) (w6-canon-tbl lens 0 nlen))
+         (w0 (w6-put-dyn-hdr (bw0) 1 lens nlen 1))
+         (w1 (w7g-put w0 ll (w7g-times (list 255 128 0 254 136 137 138 135) 90 (list 255))))
+         (w2 (if (fx= kind 0) (bput w1 32767 15) (w6-put-sym w1 ll 257))))
+    (bdone (w6-put-sym (w6-put-sym w2 ll 255) ll 256))))
+
+;; Checks that malformed Mode-3 streams (>= 512 B) reject with exact RFC 1951 errors (-10 incomplete, -8 bad dist, 7 unused).
+(def- w7k-m3-bad-ok? ((cx z/DeflateCtx)) -> bool
+  (let* ((b7 (w7k-m3-bad-stream 0))
+         (b8 (w7k-m3-bad-stream 1))
+         ((o7 !u8-vec) (z/deflate-decompress-into-ctx! b7 0 (len b7) (u8-vec-make 1024 0) 4096 cx))
+         ((o8 !u8-vec) (z/deflate-decompress-into-ctx! b8 0 (len b8) (u8-vec-make 1024 0) 4096 cx))
+         ((linc !u8-vec) (u8-vec-set (w7k-m3-lens) 139 0))
+         ((tinc !i32-vec) (dinf/fuse-lit-pairs!
+                            (dinf/fused-build-tab! linc 257 1 (w6-canon-cnt linc 0 0 257 (i32-vec-make 16 0))
+                                                   (i32-vec-make 16 0) 1 32768 (i32-vec-make 8192 0)) 0))
+         (raw-bad (cat (rep (bytes-byte 0) 16) (bytes-of (list 255 255 255 255))))
+         ((oi !u8-vec) (dinf/fused-run-block! raw-bad (len raw-bad) 0 0 0 (u8-vec-make 1024 0) 0 4096 tinc
+                                              (i32-vec-ref tinc 7133)))
+         (sti (u8-vec-u32-at oi (fx+ (fx- (u8-vec-len oi) 40) 20))))
+    (and (fx>= (len b7) 512) (fx>= (len b8) 512)
+         (fx= (fxshr (i32-vec-ref tinc 7133) 2) 3) (fx= sti 7)
+         (fx= (z/deflate-into-len o7) -10)
+         (err-is (z/deflate-decompress b7) "deflate: invalid literal/length code lengths")
+         (fx= (z/deflate-into-len o8) -8)
+         (err-is (z/deflate-decompress b8) "deflate: invalid distance code"))))
+
+;; Synthesizes an 8-byte-strided binary payload (5 pseudo-random + 3 fixed / 4 random + 4 fixed) hitting Mode 2 at L6/L9.
+(def- w7k-m2-payload ((sb !strbuf) (i i64) (n i64) (st i64)) -> str
+  (if (fx>= i n)
+    (strbuf-to-str sb)
+    (let* ((s1 (fxand (fx+ (fx* st 1103515245) 12345) 2147483647))
+           (s2 (fxand (fx+ (fx* s1 1103515245) 12345) 2147483647))
+           (s3 (fxand (fx+ (fx* s2 1103515245) 12345) 2147483647))
+           (s4 (fxand (fx+ (fx* s3 1103515245) 12345) 2147483647))
+           (s5 (fxand (fx+ (fx* s4 1103515245) 12345) 2147483647))
+           (b4 (if (fx= (fxand i 1) 0) (fxand (fxshr s5 16) 255) 68))
+           ((sb1 !strbuf) (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! sb
+                              (fxand (fxshr s1 16) 255)) (fxand (fxshr s2 16) 255))
+                              (fxand (fxshr s3 16) 255)) (fxand (fxshr s4 16) 255)))
+           ((sb2 !strbuf) (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! sb1 b4) 65) 66) 67)))
+      (w7k-m2-payload sb2 (fx+ i 1) n s5))))
+
+;; Builds a >= 512 B Mode-2 stream (has-short-dist? == t) with a dist=8 match at olen=4 (so < 0 bad-distance fallback).
+(def- w7k-m2-baddist-stream () -> str
+  (let* (((lens0 !u8-vec) (w6-u8-fill (u8-vec-make 265 0) 0 256 9))
+         ((lens !u8-vec) (w6-u8-sets lens0 (list (cons 256 3) (cons 257 2) (cons 258 3)
+                                                 (cons 259 4) (cons 260 4) (cons 261 4) (cons 262 4)
+                                                 (cons 263 2) (cons 264 1))))
+         ((ll !i32-vec) (w6-canon-tbl lens 0 259))
+         ((dl !i32-vec) (w6-canon-tbl lens 259 6))
+         (w0 (w6-put-dyn-hdr (bw0) 1 lens 259 6))
+         (w1 (w6-put-sym (w6-put-sym (w6-put-sym (w6-put-sym w0 ll 65) ll 66) ll 67) ll 68))
+         (w2 (bput (w6-put-sym (w6-put-sym w1 ll 257) dl 5) 1 1)))
+    (bdone (w6-put-sym (w7g-put w2 ll (w7g-times (list 65 66 67 68) 140 (list 65))) ll 256))))
+
+;; Builds a >= 512 B fixed-Huffman (BTYPE=1) raw stream exercising compacted 4x sw-fast-inflate!.
+(def- w7k-fixed-stream ((w Bw) (sb !strbuf) (i i64) (n i64)) -> (values str str)
+  (if (fx>= i n)
+    (values (bdone (bcode w 0 7)) (strbuf-to-str sb))
+    (let* ((a (fx+ 65 (fxmod i 26))) (b (fx+ 97 (fxmod (fx+ i 7) 26)))
+           (c (fx+ 48 (fxmod i 10))) (d (fx+ 65 (fxmod (fx+ i 13) 26)))
+           (w1 (bcode (bcode (bcode (bcode w (fx+ 48 a) 8) (fx+ 48 b) 8) (fx+ 48 c) 8) (fx+ 48 d) 8))
+           (w2 (if (fx> i 0) (bcode (bcode w1 1 7) 3 5) w1))
+           ((sb1 !strbuf) (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! sb a) b) c) d))
+           ((sb2 !strbuf) (if (fx> i 0) (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! sb1 a) b) c) sb1)))
+      (w7k-fixed-stream w2 sb2 (fx+ i 1) n))))
+
+;; Wave 7K: Mode 3 literal-only kernel, Mode 2 unboxed-bc loop, and compacted sw-fast-inflate! regression tests.
+(def- t-w7k ((tl Tally)) -> Tally
+  (let* ((cx (z/deflate-fixed-ctx))
+         (m2-raw (w7k-m2-payload (strbuf-new 4096) 0 512 1337))
+         (m2-c6 (z/deflate-compress-level m2-raw 6))
+         (m2-c9 (z/deflate-compress-level m2-raw 9))
+         (m2-bad (w7k-m2-baddist-stream)))
+    (bind (m3-c m3-exp) (w7k-m3-stream)
+      (bind (fx-c fx-exp) (w7k-fixed-stream (bput (bput (bw0) 1 1) 1 2) (strbuf-new 2048) 0 220)
+        (let* (((o-bad !u8-vec) (z/deflate-decompress-into-ctx! m2-bad 0 (len m2-bad) (u8-vec-make 1024 0) 4096 cx)))
+          (->> tl
+            (check "deflate w7k Mode 3 table, all-256 pairs, and idempotence" (w7k-m3-tab-ok?))
+            (check "deflate w7k Mode 3 >=512B roundtrip, cap sweep 328..640, sentinel, limit-1"
+                   (and (fx>= (len m3-c) 512)
+                        (ok-is (z/deflate-decompress m3-c) m3-exp)
+                        (w7i-cap-sweep-ok? m3-c m3-exp 328 640 cx)
+                        (w7i-into-ok? m3-c m3-exp (fx+ (len m3-exp) 328) t)
+                        (let* (((o-hi !u8-vec) (z/deflate-decompress-into-ctx! m3-c 0 (len m3-c) (u8-vec-make 2048 0) 4096 cx))
+                               (nhi (z/deflate-into-len o-hi)))
+                          (and (fx= nhi (len m3-exp)) (equal (dh/tvec->str o-hi nhi) m3-exp)))
+                        (w7i-limit-err-ok? m3-c m3-exp cx)))
+            (check "deflate w7k Mode 3 tail truncation sweep and malformed (-7/-8) errors"
+                   (and (w7i-trunc-sweep-ok? m3-c (fx- (len m3-c) 40) (fx- (len m3-c) 1) (len m3-exp) cx)
+                        (w7k-m3-bad-ok? cx)))
+            (check "deflate w7k Mode 2 >=512B cap sweep, sentinel, limit-1, trunc, bad-dist"
+                   (and (fx>= (len m2-c6) 512) (fx>= (len m2-c9) 512) (fx>= (len m2-bad) 512)
+                        (w7i-cap-sweep-ok? m2-c6 m2-raw 328 640 cx)
+                        (w7i-cap-sweep-ok? m2-c9 m2-raw 328 640 cx)
+                        (w7i-into-ok? m2-c6 m2-raw (fx+ (len m2-raw) 328) t)
+                        (w7i-limit-err-ok? m2-c6 m2-raw cx)
+                        (w7i-trunc-sweep-ok? m2-c6 (fx- (len m2-c6) 40) (fx- (len m2-c6) 1) (len m2-raw) cx)
+                        (fx= (z/deflate-into-len o-bad) -9)
+                        (err-is (z/deflate-decompress m2-bad) "deflate: invalid distance too far back")))
+            (check "deflate w7k fixed-Huffman sw-fast-inflate! roundtrip, limit-1, trunc"
+                   (and (fx>= (len fx-c) 512)
+                        (ok-is (z/deflate-decompress fx-c) fx-exp)
+                        (w7i-into-ok? fx-c fx-exp (fx+ (len fx-exp) 328) t)
+                        (w7i-limit-err-ok? fx-c fx-exp cx)
+                        (w7i-trunc-sweep-ok? fx-c (fx- (len fx-c) 40) (fx- (len fx-c) 1) (len fx-exp) cx)))))))))
+
 ;; Pure suite entry.
 (def main () -> str
   (let ((tl (->> (make-tally nil 0)
@@ -5022,7 +5189,8 @@
               (t-w7g-l1-sweep)
               (t-w7h)
               (t-w7i)
-              (t-w7j))))
+              (t-w7j)
+              (t-w7k))))
     (if (null (tally-fails tl))
       (cat "ALL_TESTS_PASSED " (str (tally-count tl)))
       (cat "FAIL: " (string-join (reverse (tally-fails tl)) "; ")))))
