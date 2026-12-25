@@ -129,12 +129,15 @@ build/alien-run --lib-dir lib tests/crypto/crypto_footgun_audit.aln --caps
   - **Separate pinned head-to-head measurements (outside `results.json` and `tls_results.json`):** `AES-256-GCM-SIV` **7,743 MB/s** (**22.6x** OpenSSL 3.5.9) and `SLH-DSA` (`1.22x-1.89x` OpenSSL 3.5.9).
 - **Zero-bloat opt-in Wasm32 parity:**
   [`tests/crypto/wasm32_crypto_test.aln`](../tests/crypto/wasm32_crypto_test.aln) verifies bit-exact SHA-256
-  and **23** crypto transcript digests (including OpenSSL-pinned `noise-aesgcm` with 32-bit carry,
-  arbitrary-IV AES-GCM, BLAKE2b, legacy SHA-1/HMAC-SHA1, streaming CBC/EtM, Signal XEdDSA, and BLAKE3 with
-  bounded chunked XOF reads and 32-bit carry seek) across native x86-64, `wasm32-web`, and `wasm32-wasi`
-  (Node & Bun) with minimal `.wasm` name-section shaking and default-build budgets (`crypto_sha256` `46 KB`,
-  `field25519` `85 KB`, HS256-only `webauth_hs256` `230 KB` with zero Ed25519/SHA-512/ECC symbols;
-  compact-stripped `195 KB` raw / `79 KB` gz9).
+  and **26** crypto transcript digests (including OpenSSL-pinned `noise-aesgcm` with 32-bit carry,
+  arbitrary-IV AES-GCM, BLAKE2b, legacy SHA-1/HMAC-SHA1, streaming CBC/EtM, Signal XEdDSA, BLAKE3 with
+  bounded chunked XOF reads and 32-bit carry seek, SLH-DSA-SHA2-128s, Argon2id/Argon2i with PHC,
+  Bech32/Bech32m, and X.509 CRL) across native x86-64, `wasm32-web`, and `wasm32-wasi`
+  (Node & Bun) with minimal `.wasm` name-section shaking and enforced default-build budgets
+  (`crypto_sha256` `25,263`/`25,497 B` vs `114,688 B` budget, `field25519` `74,741`/`74,979 B` vs
+  `153,600 B` budget, HS256-only `webauth_hs256` `202,020`/`202,271 B` vs `245,760 B` budget with zero
+  PQC/Argon2/Bech32/Ed25519/SHA-512/ECC symbols, and `full_crypto_driver` `1,398,858`/`1,399,189 B` vs
+  `1,572,864 B` budget for `wasm32-web`/`wasm32-wasi`).
 
 ---
 
@@ -144,7 +147,7 @@ build/alien-run --lib-dir lib tests/crypto/crypto_footgun_audit.aln --caps
 # Run all 8 verification steps (0 skips allowed in strict mode):
 VERIFY_CRYPTO_STRICT=1 VERIFY_JOBS=16 make verify-crypto
 # Verifies 33 Lean 4.36.0 files / 1,798 public theorems (1,402 crypto public), 11 OpenSSL/reference diff drivers, 3,926 CT-taint + 864 CT-leaf checks,
-# 7/7 live OpenSSL 3.5.9 libssl interop cases, Wasm32 parity (23 pins), and 39 pure --caps none modules (0 skips).
+# 7/7 live OpenSSL 3.5.9 libssl interop cases, Wasm32 parity (26 pins), and 39 pure --caps none modules (0 skips).
 ```
 
 For the full primitive-by-primitive assurance table, threat model, known gaps (including GC-string key lifetimes vs `SecretBuf` vaults), and external audit checklist, read [`crypto-audit-scope.md`](designs/crypto/crypto-audit-scope.md) and [`cryptography.md`](cryptography.md).
