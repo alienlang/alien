@@ -1,0 +1,186 @@
+#!/usr/bin/env alien-run
+;;; tools/scripts/pre_push/gate-test.aln -- Runs the whole check_pre_push.aln on small repositories to prove that the
+;;; directory density and pure-move checks are wired in. Run from the repository root by `check_pre_push.aln --self-test`.
+;;; Usage: tools/scripts/pre_push/gate-test.aln ALIEN_RUN ALIEN_FMT GATE_SCRIPT GATE_LIB
+(import sh :as sh)
+(import str :as s)
+
+;; Setup shell: `bad FILE N` writes an unformatted .aln file, `mk DIR N` writes N text files, `ci MSG...` commits.
+(def- shell-lib () -> str
+  (cat "set -eu; g() { git -c core.hooksPath=/dev/null -c commit.gpgsign=false \"$@\"; }; "
+       "bad() { mkdir -p \"$(dirname \"$1\")\"; printf '(def  f%s   ( )\\n -> i64\\n   %s )\\n' \"$2\" \"$2\" > \"$1\"; }; "
+       "mk() { mkdir -p \"$1\"; i=1; while [ $i -le $2 ]; do echo \"$1 $i\" > \"$1/f$i.txt\"; i=$((i+1)); done; }; "
+       "ci() { g add -A; m=\"$1\"; shift; for x in \"$@\"; do m=\"$m\n\n$x\"; done; printf '%b\\n' \"$m\" | g commit -q -F -; }; "
+       "new() { rm -f .git/shallow .git/info/grafts; cp .git/config.clean .git/config; for r in $(g replace -l); do g replace -d $r > /dev/null; done; g checkout -q -f -B work \"$1\"; g clean -fdq; }; "
+       "three='Reviewed-By: gemini-4-neon, claude-opus-5-6, gpt-6.3-astra (0C/0H/0M)'; one='Reviewed-By: claude-opus-5-6 (0C/0H/0M)'; "))
+
+;; Environment of every child: no user configuration, nothing inherited from a calling hook or gate, and the given toolchain.
+(def- child-env ((run str) (fmt str)) -> (list any)
+  (list (cons "GIT_CONFIG_GLOBAL" "/dev/null") (cons "GIT_CONFIG_NOSYSTEM" "1") (cons "GIT_DIR" nil) (cons "GIT_INDEX_FILE" nil) (cons "GIT_WORK_TREE" nil)
+        (cons "GIT_COMMON_DIR" nil) (cons "GIT_PREFIX" nil) (cons "GIT_OBJECT_DIRECTORY" nil) (cons "GIT_ALTERNATE_OBJECT_DIRECTORIES" nil)
+        (cons "GIT_NO_REPLACE_OBJECTS" nil) (cons "GIT_GRAFT_FILE" nil)        (cons "ALIEN_DIR_DENSITY_PR" "1") (cons "ALIEN_DIR_DENSITY_REVERT" nil) (cons "ALIEN_TRUSTED_RUN" run) (cons "ALIEN_TRUSTED_FMT" fmt)))
+
+;; Command of a case. Normally the gate with its arguments. `("hook" BASE)` feeds the real pre-push hook one update of main,
+;; `("cache" ARG...)` runs the gate with its script cache below a path that contains `=`, and `("same" ARG...)` compares the
+;; output of a run that restarts itself with one that need not.
+(def- case-argv ((td str) (gate (list str)) (args (list str))) -> (list str)
+  (cond
+    ((equal (car args) "hook")
+     (list "/bin/sh" "-c" (cat "printf 'refs/heads/work %s refs/heads/main %s\\n' \"$(git rev-parse HEAD)\" \"$(git rev-parse " (cadr args) ")\" | sh '" td "/.git/oldhook/pre-push' origin x")))
+    ((equal (car args) "cache") (cons "/usr/bin/env" (cons (cat "ALIEN_SCRIPT_CACHE=" td "/.git/release=trial") (append gate (cdr args)))))
+    ((equal (car args) "same")
+     (append (list "/bin/sh" "-c" "a=$(\"$@\" 2>&1; echo x); b=$(GIT_NO_REPLACE_OBJECTS=1 GIT_GRAFT_FILE=/dev/null \"$@\" 2>&1; echo x); [ \"$a\" = \"$b\" ] && echo \"same: $a\"" "sh")
+             (append gate (cdr args))))
+    (t (append gate args))))
+
+;; One case: #(label setup-script gate-arguments exit-code phrase).
+(def- run-cases ((env (list any)) (td str) (gate (list str)) (cs (list any)) (fails i64)) -> i64 (!io !exec)
+  (if (null cs)
+    fails
+    (let* ((c (car cs)) (e (sh/exec-in-dir td env (list "/bin/sh" "-c" (cat (shell-lib) (at c 1))) ""))
+           (r (if (fx= (at e 0) 0) (sh/exec-in-dir td env (case-argv td gate (at c 2)) "") (vec 99 "setup failed: " (at e 2)))) (out (cat (at r 1) (at r 2)))
+           (ok (and (fx= (at r 0) (at c 3)) (s/contains out (at c 4)))))
+      (print (if ok (cat "  [PASS] gate: " (at c 0)) (cat "  [FAIL] gate: " (at c 0) ": exit " (str (at r 0)) ", " out)))
+      (run-cases env td gate (cdr cs) (if ok fails (fx+ fails 1))))))
+
+;; An older installed hook: the real pre-push script beside a bundled gate from before this check, which accepts anything.
+(def- old-hook ((root str) (bin str)) -> str
+  (cat "h=.git/oldhook; mkdir -p $h/tools/scripts $h/lib; cp '" root "/.githooks/pre-push' $h/; echo '(def xa-cli-main () -> i64 0)' > $h/tools/scripts/check_pre_push.aln; "
+       "for b in alien-compiler alien alien-run alien-fmt alien-lean; do if [ -x '" bin "/'$b ]; then ln -s '" bin "/'$b $h/$b; else printf '#!/bin/sh\\nexit 1\\n' > $h/$b; chmod +x $h/$b; fi; done"))
+
+;; m0 has unformatted a/x.aln and a/y.aln, full/ with 50 files and big/ with 60, plus the library, scripts and budget that
+;; the gate reads. `old` is the same tree without the helpers, as an earlier main would be. m1 splits big/.
+(def- history ((root str)) -> str
+  (cat "g init -q -b work .; g config user.name T; g config user.email t@open.example; mkdir -p lib/devtools tools/scripts; cp '" root "'/lib/*.aln lib/; "
+       "cp '" root "/lib/devtools/ci_coverage.aln' lib/devtools/; "
+       "mkdir -p bench/perf_guard tools/scripts/perf_guard; cp '" root "/bench/perf_guard/budgets.json' bench/perf_guard/; cp '" root "/tools/scripts/perf_guard/catalog.aln' tools/scripts/perf_guard/; "
+       "bad a/x.aln 1; bad a/y.aln 2; mk full 50; mk big 60; mk ext/ml 1; ci old; g tag old; cp -R '" root "/tools/scripts/pre_push' tools/scripts/; "
+       "for f in check_pre_push perf_guard_tradeoff perf_guard_verdict; do cp '" root "/tools/scripts/'$f.aln tools/scripts/; done; ci m0; g tag m0; "
+       "mkdir big/t; for i in $(seq 21 60); do g mv big/f$i.txt big/t/; done; ci m1; g tag m1; cp .git/config .git/config.clean"))
+
+(def- staged ((tr str)) -> (list str) (list "--staged" "--trusted-ref" tr))
+(def- topic ((tr str)) -> (list str) (list "--base" tr "--head" "HEAD" "--trusted-ref" tr "--skip-review-trailer"))
+(def- to-pr ((tr str) (more (list str))) -> (list str) (append (list "--base" tr "--head" "HEAD" "--trusted-ref" tr "--pr") more))
+(def- skip () -> (list str) (list "--skip-review-trailer"))
+(def- to-main ((tr str)) -> (list str) (list "--base" tr "--head" "HEAD" "--trusted-ref" tr "--require-ff"))
+
+;; Moves with and without changed bytes, in commits, in the index and across several commits.
+(def- move-cases () -> (list any)
+  (list
+    (vec "an unformatted file moves unchanged" "new m0; mkdir n; g mv a/x.aln n/x.aln; ci a" (topic "m0") 0 "0 violations")
+    (vec "the same move passes when staged" "new m0; mkdir n; g mv a/x.aln n/x.aln" (staged "m0") 0 "0 violations")
+    (vec "a new unformatted file fails" "new m0; bad n/z.aln 3; ci a" (topic "m0") 1 "alien-fmt --check failed")
+    (vec "a move with one byte changed fails" "new m0; mkdir n; g mv a/x.aln n/x.aln; sed -i 's/f1/f7/' n/x.aln; ci a" (topic "m0") 1 "alien-fmt --check failed")
+    (vec "a staged move with one byte changed fails" "g reset -q --soft HEAD^" (staged "m0") 1 "alien-fmt --check failed")
+    (vec "one deletion with two unformatted copies fails" "new m0; mkdir n; g mv a/x.aln n/x.aln; cp n/x.aln n/w.aln; ci a" (topic "m0") 1 "alien-fmt --check failed")
+    (vec "one staged deletion with two unformatted copies fails" "g reset -q --soft HEAD^" (staged "m0") 1 "alien-fmt --check failed")
+    (vec "two identical files move together" "new m0; mkdir n; cp a/x.aln a/w.aln; ci b; g tag -f mw; g mv a/x.aln n/x.aln; g mv a/w.aln n/w.aln; ci a" (topic "mw") 0 "0 violations")
+    (vec "a copy that leaves the original fails" "new m0; mkdir n; cp a/x.aln n/x.aln; ci a" (topic "m0") 1 "alien-fmt --check failed")
+    (vec "a file created and deleted inside the range excuses nothing" "new m0; bad n/z.aln 3; ci a; mkdir o; g mv n/z.aln o/z.aln; ci b" (topic "m0") 1 "alien-fmt --check failed")
+    (vec "a file moved twice inside the range passes" "new m0; mkdir n o; g mv a/x.aln n/x.aln; ci a; g mv n/x.aln o/x.aln; ci b" (topic "m0") 0 "0 violations")
+    (vec "an unformatted .als file cannot become a .aln file unformatted" "new m0; bad a/z.aln 8; mv a/z.aln a/z.als; ci b; g tag -f als; g mv a/z.als a/z.aln; ci a" (topic "als") 1 "alien-fmt --check failed")
+    (vec "a .als copy beside a moved file does not use up the move" "new m0; mkdir n; g mv a/x.aln n/x.aln; cp n/x.aln n/a.als; ci a" (topic "m0") 0 "0 violations")
+    (vec "nor does it when staged" "g reset -q --soft HEAD^" (staged "m0") 0 "0 violations")
+    (vec "a file whose name only looks generated moves unchanged" "new m0; bad a/xa_air_rt_x64_tmpl_notes.aln 5; ci b; g tag -f gn; g mv a/xa_air_rt_x64_tmpl_notes.aln a/notes.aln; ci a" (topic "gn") 0 "0 violations")
+    (vec "it does when staged too" "g reset -q --soft HEAD^" (staged "gn") 0 "0 violations")
+    (vec "a generated shard that leaves its place must be formatted"
+         "new m0; mkdir src; for s in data num pal par sb sys; do echo '(def f () -> i64 1)' > src/xa_air_rt_x64_tmpl_$s.aln; done; bad src/xa_air_rt_x64_tmpl_core.aln 6; ci b; g tag -f gs; g mv src/xa_air_rt_x64_tmpl_core.aln a/core.aln; ci a"
+         (topic "gs") 1 "alien-fmt --check failed")
+    (vec "an earlier main without the helper keeps the strict rule" "new old; mkdir n; g mv a/x.aln n/x.aln; ci a" (topic "old") 1 "[PENDING] pure-moves.aln")))
+
+;; A change whose path names add up to more than a command line can hold (2 MB): 2,500 paths of about 950 bytes, 50 per folder.
+(def- large-cases () -> (list any)
+  (let ((big (cat "w=$(printf '%0230d' 0); p=\"$w/$w/$w\"; fill() { for d in $(seq 50); do mkdir -p \"$1/$p/$d\"; for i in $(seq 50); do printf \"$2\" $d $i > \"$1/$p/$d/$w$i.aln\"; done; done; }; "
+                  "many() { [ $(git diff --name-only --no-renames \"$1\" HEAD -- \"$2\" | wc -c) -gt 2097152 ]; }; ")))
+    (list
+      (vec "a move of more paths than a command line holds passes"
+           (cat "new m0; " big "fill l '(def  f%s_%s   ( )  -> i64 1 )\\n'; ci b; g tag -f large; g mv l n; ci a; many large n") (topic "large") 0 "0 violations")
+      (vec "as many new files are all format-checked" (cat "new m0; " big "fill n '(def f%s_%s () -> i64 1)\\n'; ci a; many m0 n") (topic "m0") 0 "0 violations")
+      (vec "and one unformatted file among them fails" (cat big "bad \"n/$p/50/${w}50.aln\" 9; ci b") (topic "m0") 1 "alien-fmt --check failed"))))
+
+;; The directory rule through each entry point of the gate.
+(def- density-cases () -> (list any)
+  (list
+    (vec "a 51st staged file fails" "new m0; echo x > full/x; g add -A" (staged "m0") 1 "full has 51 files, limit 50")
+    (vec "a 51st file on a topic push fails" "ci a" (topic "m0") 1 "full has 51 files, limit 50")
+    (vec "a 51st file on a push to main fails" "true" (to-main "m0") 1 "full has 51 files, limit 50")
+    (vec "the next commit that does not add to it only warns" "echo y > note; g add -A" (staged "m0") 0 "Earlier commits added them")
+    (vec "replacing a file in a directory at 50 passes" "new m0; g rm -q full/f1.txt; echo x > full/x; ci a" (to-main "m0") 0 "0 violations")
+    (vec "a listed directory over the limit only warns" "new m0; mk ext/ml 60; ci l; g tag -f wide; echo x > ext/ml/x; ci a" (topic "wide") 0 "[WARN] dir-density: ext/ml has 61 files")
+    (vec "a new folder below a listed directory fails at 51" "new m0; mk ext/ml/k 51; ci a" (topic "m0") 1 "ext/ml/k has 51 files, limit 50")
+    (vec "an earlier main without the check does not block" "new old; echo x > full/x; ci a" (topic "old") 0 "[PENDING] check-dir-density.aln")
+    (vec "a merge that keeps its own tree is still checked" "new m0; echo x > note; ci a; g merge -q --no-commit -s ours m1" (staged "m1") 1 "big has 60 files, limit 50 (20 at ")
+    (vec "a shallow clone without the merge base fails" "g merge --abort; new m0; echo x > full/x; ci a; g tag -f prev; echo y > note; ci b; g rev-parse prev > .git/shallow"
+         (list "--base" "prev" "--head" "HEAD" "--trusted-ref" "m0" "--skip-review-trailer") 1 "git fetch --unshallow")
+    (vec "so does one where the outer gate finds none" "true" (list "--base" "m0" "--head" "HEAD" "--trusted-ref" "m0" "--skip-review-trailer") 1 "This clone is shallow: run `git fetch --unshallow`")
+    (vec "a merge whose parents both have the count only warns"
+         "new m0; echo x > full/x; ci a; g tag -f both; echo l > l; ci l; g tag -f left; new both; echo r > r; ci r; g merge -q --no-commit --no-ff left" (staged "m0") 0 "Earlier commits added them")
+    (vec "a push that deletes the gate fails with an older installed hook" "g merge --abort; new m0; g update-ref refs/remotes/origin/main m0; g rm -q tools/scripts/check_pre_push.aln; ci \"d\n\n$three\"" (list "hook" "m0") 1
+         "forbidden deletion of tools/scripts/check_pre_push.aln")
+    (vec "so does one that turns a helper into a link" "new m0; ln -sf ../../../a/x.aln tools/scripts/pre_push/git_changes.aln; ci \"d\n\n$three\"" (list "hook" "m0") 1 "must stay a regular file: tools/scripts/pre_push/git_changes.aln")
+    (vec "that hook accepts an ordinary reviewed push" "new m0; echo '(def g () -> i64 1)' > a/g.aln; ci \"d\n\n$three\"" (list "hook" "m0") 0 "0 violations")))
+
+;; Undoing a split, and the reviews it needs.
+(def- revert-cases () -> (list any)
+  (let ((rv "tr=\"Dir-Density-Revert: $(g rev-parse m1)\"; new m1; g revert --no-commit m1; "))
+    (list
+      (vec "undoing a split without the trailer fails" (cat rv "ci r") (to-main "m1") 1 "see Dir-Density-Revert in docs/agents/review.md")
+      (vec "undoing a split with one review fails" (cat rv "ci r \"$tr\n$one\"") (to-main "m1") 1 "Reviewed-By")
+      (vec "undoing a split with three reviews passes" (cat rv "ci r \"$tr\n$three\"") (to-main "m1") 0 "may go back to their size")
+      (vec "a second reviewed commit in that push fails" "echo x > note; ci n \"$three\"" (to-main "m1") 1 "must be pushed to main alone")
+      (vec "three reviews on an empty commit do not cover the revert" (cat rv "ci r \"$one\"; g commit -q --allow-empty -m \"$(printf 'e\n\n%s\n%s' \"$tr\" \"$three\")\"") (to-main "m1") 1 "must be pushed to main alone")
+      (vec "one file more than before the split fails" (cat rv "echo x > big/x; ci r \"$tr\n$three\"") (to-main "m1") 1 "big has 61 files, limit 60, its size before the split")
+      (vec "an id that is not an ancestor fails" "new m0; echo z > z; ci z; z=$(g rev-parse HEAD); new m1; echo n > n; ci n \"Dir-Density-Revert: $z\n$three\"" (to-main "m1") 1 "is not on main")
+      (vec "a folded id is read whole" (cat rv "ci r \"Dir-Density-Revert:\n  $(g rev-parse m1)\n$three\"") (to-main "m1") 0 "may go back to their size")
+      (vec "a second, empty trailer fails" (cat rv "ci r \"$tr\nDir-Density-Revert:\n$three\"") (to-main "m1") 1 "must be pushed to main alone")
+      (vec "an empty trailer fails without growth" "new m1; echo x > note; ci n \"Dir-Density-Revert:\n$three\"" (to-main "m1") 1 "needs the full id of one commit")
+      (vec "extra words in the trailer give a topic push no room" (cat rv "ci r \"Dir-Density-Revert: see $(g rev-parse m1)\"") (topic "m1") 1 "big has 60 files, limit 50 (20 at ")
+      (vec "a later topic push keeps the split named earlier" (cat rv "ci r \"$tr\"; g tag -f pushed; echo x > note; ci n") (list "--base" "pushed" "--head" "HEAD" "--trusted-ref" "m1" "--skip-review-trailer") 0 "may go back to their size")
+      (vec "undoing a split passes when staged" rv (staged "m1") 0 "add this trailer to the commit")
+      (vec "a later commit on that branch passes" (cat rv "ci r \"$tr\"; echo x > note; g add -A") (staged "m1") 0 "Earlier commits added them")
+      (vec "naming the trailer in the text of another one needs no extra review" "new m0; echo '(def g () -> i64 1)' > a/g.aln; ci a \"$one\nTradeoff-Rationale: mentions dir-density-revert: in prose\"" (to-main "m0") 0 "0 violations"))))
+
+;; Pushes of a split revert through the real hook, from a repository whose own settings bend what Git shows.
+(def- settings-cases () -> (list any)
+  (let ((rv "tr=\"Dir-Density-Revert: $(g rev-parse m1)\"; g update-ref refs/remotes/origin/main m1; new m1; g revert --no-commit m1; ") (hook (list "hook" "m1"))
+        (odd "g config trailer.separators '=:'; g config trailer.review.key 'Reviewed-By: '; g config trailer.density.key 'Dir-Density-Revert: '; g config i18n.logOutputEncoding UTF-16LE; "))
+    (list
+      (vec "a script cache path with an equals sign works" "new m0; echo n > note; g add -A" (cons "cache" (staged "m0")) 0 "[PASS] check_pre_push (--staged): 1 staged file(s)")
+      (vec "the restart does not change what the gate prints" "true" (cons "same" (staged "m0")) 0 "same: ")
+      (vec "nor what it prints for a usage error" "true" (list "same" "--bogus") 0 "unknown or incomplete argument: --bogus")
+      (vec "a replace ref cannot lend its reviews to a commit"
+           (cat rv "ci r \"$tr\"; bad=$(g rev-parse HEAD); g replace \"$bad\" \"$(printf 'r\n\n%s\n%s\n' \"$tr\" \"$three\" | g commit-tree \"$bad^{tree}\" -p m1)\"") hook 1 "Reviewed-By")
+      (vec "a graft cannot raise the count before the split"
+           (cat rv "echo x > big/x; ci r \"$tr\n$three\"; w=$(echo w | g commit-tree 'HEAD^{tree}' -p m0); mkdir -p .git/info; echo \"$(g rev-parse m1) $w\" > .git/info/grafts") hook 1 "big has 61 files, limit 60, its size before the split")
+      (vec "another trailer cannot be renamed to Reviewed-By" (cat rv "ci r \"$tr\nRandom: ${three#*: }\"; g config trailer.random.key Reviewed-By") hook 1 "Reviewed-By")
+      (vec "another trailer cannot be renamed to Dir-Density-Revert" (cat rv "ci r \"Undo: ${tr#*: }\n$three\"; g config trailer.undo.key Dir-Density-Revert") hook 1 "big has 60 files, limit 50")
+      (vec "the separator setting cannot hide a revert from the review check" (cat rv "ci r \"$tr\"; g config trailer.separators '=:'") hook 1 "Reviewed-By")
+      (vec "a reviewed revert passes under all such settings, with comment character D" (cat rv "ci r '---' \"$tr\n$three\"; " odd "g config core.commentChar D") hook 0 "may go back to their size")
+      (vec "and with comment character R" "g config core.commentChar R" hook 0 "may go back to their size"))))
+
+;; Pull requests: `--pr` compares the merged result and leaves the review check to its own flags.
+(def- pr-cases () -> (list any)
+  (list
+    (vec "--pr with --skip-review-trailer needs no review" "new m0; mkdir -p tests; echo '(def g () -> i64 1)' > tests/g.aln; ci a" (to-pr "m0" (skip)) 0 "0 violations")
+    (vec "--pr alone still needs one" "true" (to-pr "m0" nil) 1 "missing git Reviewed-By")
+    (vec "--pr with one review passes" "g reset -q --soft HEAD^; ci a \"$one\"" (to-pr "m0" nil) 0 "0 violations")
+    (vec "--pr with --require-3-llm rejects one review" "true" (to-pr "m0" (list "--require-3-llm")) 1 "Reviewed-By")
+    (vec "--pr with --require-3-llm accepts three" "g reset -q --soft HEAD^; ci a \"$three\"" (to-pr "m0" (list "--require-3-llm")) 0 "0 violations")
+    (vec "--pr with --require-ff is a usage error" "true" (to-pr "m0" (list "--require-ff")) 2 "conflicting flags: --pr")
+    (vec "a pull request may not undo a split" "tr=\"Dir-Density-Revert: $(g rev-parse m1)\"; new m1; g revert --no-commit m1; ci r \"$tr\n$three\"" (to-pr "m1" (skip)) 1 "big has 60 files, limit 50")
+    (vec "a pull request that merges to 51 fails" "new m0; g rm -q full/f1.txt; ci d; g tag -f m49; echo b > full/b; ci e; g tag -f mb; new m49; echo x > full/x; ci a" (to-pr "mb" (skip)) 1 "full has 51 files, limit 50")
+    (vec "the same branch passes as a topic" "true" (topic "m49") 0 "0 violations")
+    (vec "no variable turns a topic push into a pull request" "new m0; echo x > full/x; ci a" (topic "m49") 1 "full has 51 files, limit 50")))
+
+;; Command line entry point.
+(def xa-cli-main () -> i64 (!io !fs-ro !exec)
+  (let ((a (cdr (sys-argv))) (td (sh/mktemp-dir "gate-test-")) (root (sh/cwd)))
+    (if (or (not (fx= (len a) 4)) (not (stringp td)) (not (stringp root)))
+      (progn (print-err "Usage: gate-test.aln ALIEN_RUN ALIEN_FMT GATE_SCRIPT GATE_LIB") 2)
+      (let* ((env (child-env (car a) (nth 1 a))) (e (sh/exec-in-dir td env (list "/bin/sh" "-c" (cat (shell-lib) (history root) "; " (old-hook root (sh/dirname (car a))))) ""))
+             (cases (append (move-cases) (append (large-cases) (append (density-cases) (append (revert-cases) (append (settings-cases) (pr-cases)))))))
+             (fails (if (fx= (at e 0) 0) (run-cases env td (list (car a) "--lib-dir" (nth 3 a) (nth 2 a)) cases 0)
+                      (progn (print (cat "  [FAIL] gate: history: " (at e 2))) 1)))
+             (_rm (sh/rm-rf td)))
+        (print (if (fx= fails 0) (cat "[PASS] pre-push gate-test: " (str (len cases)) " cases") (cat "[FAIL] pre-push gate-test: " (str fails) " failed")))
+        (if (fx= fails 0) 0 1)))))

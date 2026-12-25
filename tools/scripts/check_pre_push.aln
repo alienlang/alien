@@ -33,14 +33,17 @@
 ;;;   8. Targeted zero-Lean extraction-drift enforcement (`bench/verify/check-lean-extraction.aln`) whenever any
 ;;;      extracted .aln source, *Extracted.lean, *roots*.txt, check-*-extraction.aln, or tools/lean/** changes
 ;;;      (zero overhead on non-verified pushes; opt-in --verify-affected-lean or ALIEN_PRE_PUSH_VERIFY_LEAN=1)
-;;;   9. Non-blocking OSS Playground refresh step after a passing `--require-ff` main push (or standalone via
+;;;   9. Directory density (tools/scripts/pre_push/check-dir-density.aln): no directory grows past 50 direct files, or past its
+;;;      count on the comparison commit when that is higher. A revert of a split names it with `Dir-Density-Revert: <sha>`.
+;;;      Moved .aln files with unchanged bytes skip the format check (tools/scripts/pre_push/pure-moves.aln), one per deleted file
+;;;  10. Non-blocking OSS Playground refresh step after a passing `--require-ff` main push (or standalone via
 ;;;      `--notify-playground-deploy --base A --head B`) touching watched inputs: one `[NOTICE]` line, or the opt-in
 ;;;      detached `tools/scripts/deploy_oss_playground.aln --wait-for-main <sha>` deployer when
 ;;;      `ALIEN_AUTO_DEPLOY_PLAYGROUND=1` and remote `origin` (`--remote`, else the hook's `ALIEN_PUSH_REMOTE`), run from a
 ;;;      trusted `git archive` snapshot of origin/main (never on other remotes, --staged, --skip-review-trailer
 ;;;      topic pushes, commits already on origin/main, gh-pages commits, or recursive deploy pushes)
 ;;; Usage: tools/scripts/check_pre_push.aln [--base REV] [--head REV] [--trusted-ref REV] [--staged]
-;;;                                         [--require-ff] [--require-3-llm] [--skip-review-trailer]
+;;;                                         [--require-ff] [--require-3-llm] [--skip-review-trailer] [--pr]
 ;;;                                         [--verify-affected-lean] [--remote NAME] [--notify-playground-deploy] [--self-test]
 (import sh :as sh)
 (import str :as s)
@@ -231,7 +234,7 @@
                 "lib/mvc/auth_" "lib/mvc/privacy" "lib/mvc/session" "lib/mvc/test_acr" "lib/privacy/" "lib/audio_rt/cert"
                 "lib/browser/net_tab_access" "lib/browser/sec_" "lib/browser/verify_sec" "lib/browser/webauthn" "lib/browser/session"
                 "lib/web/" "lib/webauth" "lib/x509" "lib/security/" "lib/sandbox" "lib/tls" "lib/ssh"
-                ".githooks/" ".github/" "tools/ci/" "lib/perf_guard_" "lib/devtools/perf_guard_" "tools/scripts/perf_guard_" "tools/scripts/perf_guard/" "bench/perf_guard/devtools/perf_guard_" "tools/scripts/sync_doc_"))
+                ".githooks/" ".github/" "tools/ci/" "lib/perf_guard_" "lib/devtools/perf_guard_" "tools/scripts/perf_guard_" "tools/scripts/perf_guard/" "tools/scripts/pre_push/" "bench/perf_guard/devtools/perf_guard_" "tools/scripts/sync_doc_"))
         (and (or (s/starts-with lo "lib/os_") (s/starts-with lo "lib/os/"))
              (contains-any-p lo
                (list "_access" "/access" "_vault" "/vault" "_crypto" "/crypto" "_keystore" "/keystore" "_cert" "/cert"
@@ -503,14 +506,13 @@
   (let* ((n (len raw)) (lt (bytes-find-byte-in raw 0 n 60))
          (gt (if (fx>= lt 0) (bytes-find-byte-in raw (fx+ lt 1) n 62) -1)))
     (if (and (fx>= lt 0) (fx> gt lt)) (sub raw (fx+ lt 1) gt) "")))
-;; Parses `%P%n%T%n%ae%n%ce%n%(trailers:...)` output lines into #(parents tree-sha author-email committer-email trailers-raw), preserving raw email bytes.
+;; Parses `%P%n%T%n%ae%n%ce` output lines into #(parents tree-sha author-email committer-email), preserving raw email bytes.
 (def- parse-commit-meta-lines ((meta-ls (list str))) -> (vec any)
   (let ((n (len meta-ls)))
     (vec (if (fx>= n 1) (split-parent-shas (car meta-ls)) nil)
          (if (fx>= n 2) (s/trim (nth 1 meta-ls)) "")
          (if (fx>= n 3) (nth 2 meta-ls) "")
-         (if (fx>= n 4) (nth 3 meta-ls) "")
-         (if (fx>= n 5) (string-join (cdr (cdr (cdr (cdr meta-ls)))) (s/hex-to-bytes "1e")) ""))))
+         (if (fx>= n 4) (nth 3 meta-ls) ""))))
 ;; Fail-closed check of Git's effective staged Author & Committer identities via `git var GIT_{AUTHOR,COMMITTER}_IDENT` (rejecting unresolved lookup failures too).
 (def- check-staged-emails ((pats (list str)) (em-cfg (vec any)) (errs (list str))) -> (list str) (!io !exec !try)
   (let* ((ra (sh/exec-cmd (list "git" "var" "GIT_AUTHOR_IDENT") ""))
@@ -911,12 +913,16 @@
                                  (sp2 (if (fx>= sp1 0) (bytes-find-byte-in ln (fx+ sp1 1) tb 32) -1)))
                             (if (and (fx>= sp2 0) (fx< (fx+ sp2 1) tb)) (sub ln (fx+ sp2 1) tb) "")))))
               (parse-entry-records (cdr recs) is-staged (put modes path mode) (if (fx> (len sha) 0) (put shas path sha) shas)))))))))
-;; Fetches 6-digit modes AND exact 40-hex blob SHAs for ALL `paths` in ONE `--literal-pathspecs` Git call. Returns `#(ok modes-map shas-map)` (fails closed if git exits non-zero).
-(def- load-blob-entries ((head-sha str) (paths (list str))) -> (vec any) (!io !fs-ro !exec !try) (if (null paths)
-    (vec t (map) (map)) (let* ((is-staged (fx= (len head-sha) 0)) (cmd (if is-staged
-                  (append (list "git" "--literal-pathspecs" "ls-files" "--stage" "-z" "--") paths)
-                  (append (list "git" "--literal-pathspecs" "ls-tree" "-z" head-sha "--") paths))) (r (sh/exec-cmd cmd "")))
-      (if (fx= (at r 0) 0) (let ((ps (parse-entry-records (split-nul (at r 1)) is-staged (map) (map)))) (vec t (at ps 0) (at ps 1))) (vec nil (map) (map))))))
+;; Splits off the first paths that fit on one command line (at most about 500 KB, at least one path): `(batch . rest)`.
+(def- arg-batch ((paths (list str)) (room i64) (acc (list str))) -> (pair (list str) (list str))
+  (if (or (null paths) (and (pairp acc) (fx> (len (car paths)) room))) (cons (reverse acc) paths) (arg-batch (cdr paths) (fx- (fx- room (len (car paths))) 9) (cons (car paths) acc))))
+;; Fetches 6-digit modes AND exact 40-hex blob SHAs for ALL `paths` with `--literal-pathspecs` Git calls, one per argument batch. Returns `#(ok modes-map shas-map)` (fails closed if git exits non-zero).
+(def- load-blob-entries ((head-sha str) (paths (list str))) -> (vec any) (!io !fs-ro !exec !try) (load-entries-onto head-sha paths (map) (map)))
+(def- load-entries-onto ((head-sha str) (paths (list str)) (modes any) (shas any)) -> (vec any) (!io !fs-ro !exec !try)
+  (if (null paths) (vec t modes shas)
+    (let* ((is-staged (fx= (len head-sha) 0)) (b (arg-batch paths 500000 nil))
+           (r (sh/exec-cmd (append (if is-staged (list "git" "--literal-pathspecs" "ls-files" "--stage" "-z" "--") (list "git" "--literal-pathspecs" "ls-tree" "-z" head-sha "--")) (car b)) "")))
+      (if (fx= (at r 0) 0) (let ((ps (parse-entry-records (split-nul (at r 1)) is-staged modes shas))) (load-entries-onto head-sha (cdr b) (at ps 0) (at ps 1))) (vec nil (map) (map))))))
 ;; Builds `<40-hex-sha>\n` request buffer for `git cat-file --batch` (100% immune to newlines in filenames!).
 (def- build-sha-batch-stdin ((pairs (list any)) (acc (list str))) -> str (if (null pairs)
     (cat (s/join-nonempty (reverse acc) "\n") "\n") (build-sha-batch-stdin (cdr pairs) (cons (cdr (car pairs)) acc))))
@@ -1025,14 +1031,17 @@
         (let* ((dst (cat td "/" p)) (_mk (sh/mkdir-p (sh/dirname dst))) (wok (sh/write-atomic dst (get blobs p) nil)))
           (if (not wok) (stage-aln-blobs-loop head-sha td (cdr aln-files) blobs tmps (cons (cat "failed to stage blob for alien-fmt: " p) errs))
             (stage-aln-blobs-loop head-sha td (cdr aln-files) blobs (cons p tmps) errs)))))))
-;; Runs ONE batched `alien-fmt --check --` call inside temp dir td using preloaded `blobs` & trusted `alien-fmt`.
+;; Runs `alien-fmt --check --` over `rels` inside td, one call per argument batch, and returns the output of the failing calls, or "".
+(def- fmt-batches ((td str) (fmt-bin str) (rels (list str)) (acc str)) -> str (!io !fs-ro !exec !try)
+  (if (null rels) (s/trim acc) (let* ((b (arg-batch rels 500000 nil)) (fr (sh/exec-in-dir td nil (append (list fmt-bin "--check" "--") (car b)) "")))
+      (fmt-batches td fmt-bin (cdr b) (if (fx= (at fr 0) 0) acc (cat acc (at fr 1) "\n" (at fr 2) "\nalien-fmt exited with " (str (at fr 0)) "\n"))))))
+;; Runs batched `alien-fmt --check --` calls inside temp dir td using preloaded `blobs` & trusted `alien-fmt`.
 (def- run-batched-fmt-check ((head-sha str) (aln-files (list str)) (blobs any) (errs (list str))) -> (list str) (!io !fs-ro !fs !exec !try)
   (if (null aln-files) errs (let* ((cwd0 (sh/cwd)) (repo-cwd (if (stringp cwd0) cwd0 "."))
            (fmt-bin (resolve-fmt-bin repo-cwd)) (td (sh/mktemp-dir "prepush-fmt-"))
            (st (stage-aln-blobs-loop head-sha td aln-files blobs nil errs)) (e1 (at st 0)) (rels (at st 1))
-           (e2 (if (null rels) e1 (let ((fr (sh/exec-in-dir td nil (append (list fmt-bin "--check" "--") rels) ""))) (if (fx= (at fr 0) 0) e1
-                     (cons (cat "alien-fmt --check failed on committed/staged .aln blobs (run alien-fmt -i):\n"
-                                (s/trim (cat (at fr 1) "\n" (at fr 2)))) e1))))) (_rm (sh/rm-rf td))) e2)))
+           (out (fmt-batches td fmt-bin rels "")) (_rm (sh/rm-rf td)))
+      (if (equal out "") e1 (cons (cat "alien-fmt --check failed on committed/staged .aln blobs (run alien-fmt -i):\n" out) e1)))))
 ;; ===========================================================================
 ;; Hook-disabled, env-isolated, trusted-ref-pinned detached validators
 ;; ===========================================================================
@@ -1044,7 +1053,7 @@
          (base (list "GIT_ALTERNATE_OBJECT_DIRECTORIES" "GIT_CONFIG" "GIT_CONFIG_PARAMETERS" "GIT_CONFIG_COUNT"
                      "GIT_OBJECT_DIRECTORY" "GIT_DIR" "GIT_WORK_TREE" "GIT_IMPLICIT_WORK_TREE" "GIT_GRAFT_FILE"
                      "GIT_INDEX_FILE" "GIT_NO_REPLACE_OBJECTS" "GIT_REPLACE_REF_BASE" "GIT_PREFIX" "GIT_SHALLOW_FILE" "GIT_COMMON_DIR" "GIT_QUARANTINE_PATH"))
-         (dyn (if (fx= (at r 0) 0) (s/split-lines (at r 1)) nil))) (build-env-unset-args (append base dyn) nil)))
+         (dyn (if (fx= (at r 0) 0) (s/split-lines (at r 1)) nil))) (append (build-env-unset-args (append base dyn) nil) (list "GIT_NO_REPLACE_OBJECTS=1" "GIT_GRAFT_FILE=/dev/null"))))
 ;; Runs a git command with all hook-inherited GIT_* overrides stripped and hooks disabled (`-c core.hooksPath=/dev/null`).
 (def- clean-git-cmd ((env-pfx (list str)) (git-args (list str))) -> (vec any) (!io !fs-ro !exec !try)
   (sh/exec-cmd (append env-pfx (append (list "git" "-c" "core.hooksPath=/dev/null") git-args)) ""))
@@ -1620,39 +1629,60 @@
                                   (has-3llm bool) (has-rev bool) (need-3 bool) (valid-ids (map str bool)) (bud-raised bool) (acc (list str))) -> (list str)
   (if (null pols) acc (let ((pe (pgt/validate-commit-perf-trailers-bud (car pols) sha parents tree-s tmap has-3llm has-rev need-3 valid-ids bud-raised)))
       (validate-trailers-all-pols (cdr pols) sha parents tree-s tmap has-3llm has-rev need-3 valid-ids bud-raised (append (reverse pe) acc)))))
+;; The only reader of commit trailers: #(ok map) of commit -> its `Key: value` lines, empty values included. It reads the raw messages as UTF-8 and lets Git parse them outside the repository without any configuration, so local settings can neither add, rename nor hide a trailer. With a nonempty `key`, only commits whose message contains it are parsed.
+(def- parse-messages ((recs (list str)) (key str) (m (map str (list str)))) -> (vec any) (!fs-ro !exec)
+  (if (null recs) (vec t m) (let* ((r (car recs)) (nl (bytes-find-byte-in r 0 (len r) 10)) (msg (if (fx< nl 0) "" (sub r (fx+ nl 1) (len r)))))
+      (if (not (s/contains (ascii-lower msg) key)) (parse-messages (cdr recs) key m)
+        (let ((p (sh/exec-in-dir "/" (list (cons "GIT_DIR" nil) (cons "GIT_CONFIG_PARAMETERS" nil) (cons "GIT_CONFIG_COUNT" nil) (cons "GIT_CONFIG_NOSYSTEM" "1") (cons "GIT_CONFIG_GLOBAL" "/dev/null"))
+                   (list "git" "-c" "core.commentChar=#" "-c" "trailer.separators=:" "interpret-trailers" "--parse" "--no-divider") msg)))
+          (if (fx= (at p 0) 0) (parse-messages (cdr recs) key (put m (sub r 0 nl) (s/split-lines (at p 1)))) (vec nil m)))))))
+(def- read-trailers ((range (list str)) (key str)) -> (vec any) (!fs-ro !exec)
+  (let ((r (sh/exec-cmd (append (list "git" "-c" "core.hooksPath=/dev/null" "log" "-z" "--no-show-signature" "--encoding=UTF-8" "--format=%H%n%B") (append range (list "--"))) "")))
+    (if (fx= (at r 0) 0) (parse-messages (split-nul (at r 1)) key (make-map)) (vec nil (make-map)))))
+;; Keeps the commits that carry `Dir-Density-Revert`, as commit -> values. It both requires the three reviews and tells the density check about the split, so the two cannot disagree.
+(def- splits-of ((trailers (map str (list str)))) -> (map str (list str))
+  (map-fold (lambda ((m (map str (list str))) (sha str) (ls (list str))) -> (map str (list str))
+              (let ((kv (parse-kv-trailers-loop ls (make-map)))) (if (has kv "dir-density-revert") (put m sha (get kv "dir-density-revert")) m))) (make-map) trailers))
+;; The `Reviewed-By:` lines among `ls`, joined by ASCII RS 0x1E for the review checks.
+(def- review-lines ((ls (list str)) (acc str)) -> str
+  (cond ((null ls) acc) ((s/starts-with (ascii-lower (car ls)) "reviewed-by:") (review-lines (cdr ls) (cat acc (if (equal acc "") "" (s/hex-to-bytes "1e")) (car ls)))) (t (review-lines (cdr ls) acc))))
+;; `--split COMMIT VALUE` arguments for the density check.
+(def- split-args ((splits (map str (list str)))) -> (list str)
+  (map-fold (lambda ((a (list str)) (sha str) (vs (list str))) -> (list str) (split-values-onto sha vs a)) nil splits))
+(def- split-values-onto ((sha str) (vs (list str)) (acc (list str))) -> (list str)
+  (if (null vs) acc (split-values-onto sha (cdr vs) (cons "--split" (cons sha (cons (car vs) acc))))))
 ;; Validates EVERY introduced commit in `<base>..<head>` in topological parent-first order using per-ancestor policy & tight-abs state `pol-by-sha`, running unified per-commit budget replay symmetrically under ALL active pre-commit parent policies BEFORE trailer validation so real replay `bud-raised` enforces additive Tier B obligations on EVERY budget-raising commit and 2-parent merges satisfy ALL active parents' policies symmetrically.
-(def- check-commits-history ((shas (list str)) (skip-review bool) (force-3 bool) (pol-by-sha (map str any))
+(def- check-commits-history ((shas (list str)) (trailers (map str (list str))) (splits (map str (list str))) (skip-review bool) (force-3 bool) (pol-by-sha (map str any))
                              (last-act bool) (valid-ids (map str bool)) (tr-meta (vec any)) (pats (list str))
                              (em-cfg (vec any)) (errs (list str))) -> (pair bool (list str)) (!io !fs-ro !fs !exec !try) (if (null shas)
     (cons last-act errs) (let ((sha (s/trim (car shas)))) (if (fx= (len sha) 0)
-        (check-commits-history (cdr shas) skip-review force-3 pol-by-sha last-act valid-ids tr-meta pats em-cfg errs)
+        (check-commits-history (cdr shas) trailers splits skip-review force-3 pol-by-sha last-act valid-ids tr-meta pats em-cfg errs)
         (let* ((r1 (sh/exec-cmd (list "git" "-c" "core.quotepath=false" "diff-tree" "--ignore-submodules=none" "-m" "--first-parent"
-                           "--no-commit-id" "--no-renames" "--raw" "--no-abbrev" "-r" "-z" "--root" sha) "")) (r2 (sh/exec-cmd
-                     (list "git" "show" "-s" "--format=%(trailers:key=Reviewed-By,separator=%x1e)" sha) "")) (r2b (sh/exec-cmd (list "git" "show" "-s"
-                            "--format=%P%n%T%n%ae%n%ce%n%(trailers:key=Reviewed-By,key=Tradeoff,key=Tradeoff-Rationale,key=Perf-Exempt,key=Perf-Exempt-Confirmed,key=Perf-Policy-Change,key=Perf-Budget-Reconcile,key=Perf-Budget-Raise,key=Perf-Budget-Delete,key=Perf-Workload-Update,key=Perf-Profile-Rename,key=Maintainer-Approval,separator=%x1e)"
+                           "--no-commit-id" "--no-renames" "--raw" "--no-abbrev" "-r" "-z" "--root" sha) "")) (r2b (sh/exec-cmd (list "git" "show" "-s"
+                            "--encoding=UTF-8" "--format=%P%n%T%n%ae%n%ce"
                             sha) "")) (r3 (sh/exec-cmd (list "git" "-c" "core.quotepath=false" "diff-tree" "--ignore-submodules=none" "-m" "--first-parent" "-p" "--text"
                            "--no-commit-id" "--no-ext-diff" "--no-textconv" "--no-renames"
                            "--src-prefix=a/" "--dst-prefix=b/" "-U0" "--no-color" "--root" sha) ""))
                (r4 (sh/exec-cmd (list "git" "-c" "core.quotepath=false" "diff-tree" "--ignore-submodules=none" "-m" "--first-parent"
                            "--no-commit-id" "--no-renames" "--numstat" "-r" "-z" "--root" sha) "")))
-          (if (or (not (fx= (at r1 0) 0)) (not (fx= (at r2 0) 0)) (not (fx= (at r2b 0) 0)) (not (fx= (at r3 0) 0)) (not (fx= (at r4 0) 0)))
-            (check-commits-history (cdr shas) skip-review force-3 pol-by-sha last-act valid-ids tr-meta pats em-cfg (cons (cat "failed to inspect outgoing commit " sha) errs))
+          (if (or (not (fx= (at r1 0) 0)) (not (fx= (at r2b 0) 0)) (not (fx= (at r3 0) 0)) (not (fx= (at r4 0) 0)))
+            (check-commits-history (cdr shas) trailers splits skip-review force-3 pol-by-sha last-act valid-ids tr-meta pats em-cfg (cons (cat "failed to inspect outgoing commit " sha) errs))
             (let* ((rc (parse-raw-commit-z (split-nul (at r1 1)) nil nil nil nil nil nil)) (live (at rc 0)) (bpairs (at rc 3)) (gls (at rc 4)) (syms (at rc 5))
                    (bmap (if (null bpairs) (map) (read-git-blobs-batch bpairs)))
                    (e0 (check-blobs-nul-loop (cat "outgoing commit " sha) bpairs bmap
                          (check-commit-symlinks sha syms (check-commit-gitlinks sha gls (check-commit-blobs sha live errs)))))
                    (e1 (check-commit-binary-z sha (split-nul (at r4 1)) e0))
                    (e1b (scan-unified-diff (s/split-lines (at r3 1)) (cat "commit:" sha) nil nil nil nil t pats e1))
-                   (need-3 (or force-3 (at rc 2))) (any-code (or force-3 (at rc 1)))
-                   (tmsg (if (and skip-review (not force-3)) "" (check-review-trailer sha (at r2 1) any-code need-3)))
+                   (need-3 (or force-3 (at rc 2) (has splits sha))) (any-code (or force-3 (at rc 1)))
+                   (tls (if (has trailers sha) (get trailers sha) nil)) (rvs (review-lines tls ""))
+                   (tmsg (if (and skip-review (not force-3)) "" (check-review-trailer sha rvs any-code need-3)))
                    (e2a (if (fx> (len tmsg) 0) (cons tmsg e1b) e1b))
-                   (rev-ev (eval-review-trailers-loop (split-byte-loop (at r2 1) 30 0 (len (at r2 1)) nil) 0 0 0))
+                   (rev-ev (eval-review-trailers-loop (split-byte-loop rvs 30 0 (len rvs) nil) 0 0 0))
                    (has-3llm (and (at rev-ev 0) (fx= (at rev-ev 3) 7))) (has-rev (and (at rev-ev 0) (fx> (at rev-ev 2) 0)))
                    (cm (parse-commit-meta-lines (split-byte-loop (at r2b 1) 10 0 (len (at r2b 1)) nil)))
                    (parents (at cm 0)) (tree-s (at cm 1)) (ae-s (at cm 2)) (ce-s (at cm 3))
                    (e2 (check-commit-emails (cat "commit " sha) ae-s ce-s pats em-cfg e2a))
-                   (tr-raw (at cm 4))
-                   (tmap (parse-kv-trailers-loop (split-byte-loop tr-raw 30 0 (len tr-raw) nil) (make-map)))
+                   (tmap (parse-kv-trailers-loop tls (make-map)))
                    (pc-r (pgt/parse-perf-policy-changes (if (has tmap "perf-policy-change") (get tmap "perf-policy-change") nil) (make-map)))
                    (pm0 (merge-parent-states parents pol-by-sha nil "" (map "error" "absent") (make-map))) (p-pol0 (at pm0 2))
                    (p-pols (collect-active-parent-pols parents pol-by-sha nil))
@@ -1674,7 +1704,7 @@
                               (validate-trailers-all-pols eval-pols sha parents tree-s tmap has-3llm has-rev need-3 valid-ids bud-raised e4))
                              ((fx> (len parents) 2) (cons (cat "commit " sha ": octopus merges (> 2 parents) are rejected fail-closed") e4))
                              (t e4))) (pbs1 (put pol-by-sha sha (vec n-act n-ref n-pol n-tabs))))
-              (check-commits-history (cdr shas) skip-review force-3 pbs1 n-act valid-ids tr-meta1 pats em-cfg e5))))))))
+              (check-commits-history (cdr shas) trailers splits skip-review force-3 pbs1 n-act valid-ids tr-meta1 pats em-cfg e5))))))))
 ;; Builds sparse checkout path list for detached worktree checks when full docs checkout is not required.
 (def- sparse-wt-checkout-paths ((need-budget bool) (need-gpu bool)) -> (list str)
   (let ((p0 (if need-budget (list "bench/perf_guard") nil))) (if need-gpu (append p0 (list "ext/ml" "tools")) p0)))
@@ -1759,10 +1789,10 @@
                               (run-wt-lean-extract-check env-pfx td wt tr lib-abs run-abs bin-dir path-val all-paths verify-lean head-sha trusted-sha e3)))
                         (_wrm (clean-git-cmd env-pfx (list "worktree" "remove" "--force" wt))) (_rm (sh/rm-rf td))) e4))))))))))
 ;; Runs committed-range tool checks (`alien-fmt --check --` using preloaded blobs, plus trusted-ref detached checks).
-(def- run-committed-tool-checks ((trusted-sha str) (bud-base-sha str) (head-sha str) (live-paths (list str))
-                                 (del-paths (list str)) (all-paths (list str)) (blobs any) (layout sym)
+(def- run-committed-tool-checks ((trusted-sha str) (mb-sha str) (bud-base-sha str) (head-sha str) (live-paths (list str))
+                                 (del-paths (list str)) (all-paths (list str)) (blobs any) (base-layout sym) (layout sym)
                                  (budget-changed bool) (verify-lean bool) (errs (list str))) -> (list str) (!io !fs-ro !fs !exec !try)
-  (let* ((aln-files (filter-fmt-aln live-paths layout nil)) (e1 (run-batched-fmt-check head-sha aln-files blobs errs)) (bud "bench/perf_guard/budgets.json")
+  (let* ((aln-files (drop-pure-moves trusted-sha (list "--base" mb-sha "--head" head-sha) (filter-fmt-aln live-paths layout nil) del-paths base-layout)) (e1 (run-batched-fmt-check head-sha aln-files blobs errs)) (bud "bench/perf_guard/budgets.json")
          (e2 (if (contains-str-p del-paths bud) (cons (cat "forbidden deletion of " bud) e1) e1))
          (need-docs (any-doc-sync-trigger-p all-paths)) (need-gpu (any-pure-gpu-trigger-p all-paths))
          (need-lean-ext (any-lean-extract-trigger-p all-paths)) (need-budget (and (not (contains-str-p del-paths bud)) budget-changed)))
@@ -1921,19 +1951,45 @@
 ;; `env -u` prefix for the trusted archive: drops only the pathspec modes that would break its `:(glob)` (`git --literal-pathspecs commit` exports one to hooks) and keeps GIT_DIR so commits with a detached git dir still find the repo.
 (def- ci-cov-archive-env () -> (list str)
   (build-env-unset-args (list "GIT_LITERAL_PATHSPECS" "GIT_GLOB_PATHSPECS" "GIT_NOGLOB_PATHSPECS" "GIT_ICASE_PATHSPECS") nil))
-;; Runs tools/ci/check_ci_coverage.aln from a `trusted-sha` snapshot over the staged index (`rev == ""`) or commit `rev`, returning its errors. Archiving the engine here (never importing it) keeps hooks that extract only lib/ and tools/scripts working. The audited run keeps the inherited GIT_INDEX_FILE so partial commits see their real index.
-(def- run-trusted-ci-coverage ((trusted-sha str) (rev str)) -> (list str) (!io !fs-ro !fs !exec !try)
-  (let ((td (sh/mktemp-dir "prepush-cicov-")))
-    (if (not (stringp td)) (list "ci-coverage: trusted gate failed: cannot create a temporary directory (check TMPDIR)")
+;; Runs `script` from a `trusted-sha` snapshot of `paths` in the current repo and returns `#(rc out err)`. Archiving here (never importing) keeps hooks that extract only lib/ and tools/scripts working. The run keeps the inherited GIT_INDEX_FILE so partial commits see their real index.
+(def- run-trusted-script ((trusted-sha str) (paths (list str)) (script str) (args (list str))) -> (vec any) (!io !fs-ro !fs !exec !try)
+  (let ((td (sh/mktemp-dir "prepush-trusted-")))
+    (if (not (stringp td)) (vec 1 "" "cannot create a temporary directory (check TMPDIR)")
       (let* ((cwd0 (sh/cwd)) (repo-cwd (if (stringp cwd0) cwd0 ".")) (run-abs (resolve-run-bin repo-cwd)) (path-val (resolve-trusted-path repo-cwd run-abs)) (tf (cat td "/trusted.tar"))
-             (ra (clean-git-cmd (ci-cov-archive-env) (list "archive" "--format=tar" "-o" tf trusted-sha "--" ":(glob)lib/*.aln" "lib/devtools" "tools/ci")))
+             (ra (clean-git-cmd (ci-cov-archive-env) (append (list "archive" "--format=tar" "-o" tf trusted-sha "--" ":(glob)lib/*.aln") paths)))
              (rx (if (fx= (at ra 0) 0) (sh/exec-cmd (list "tar" "-xf" tf "-C" td) "") ra))
-             (rr (if (fx= (at rx 0) 0)
-                   (clean-exec-in-dir nil repo-cwd path-val (append (list run-abs "--lib-dir" (cat td "/lib") (cat td "/tools/ci/check_ci_coverage.aln"))
-                                                                    (if (fx= (len rev) 0) (list "--staged") (list "--rev" rev))))
-                   (vec 1 "" (cat "cannot archive tools/ci from trusted ref " trusted-sha " (run 'git fetch origin'): " (at rx 2)))))
-             (_rm (sh/rm-rf td)))
-        (cicov/gate-errs (if (fx= (len rev) 0) "staged" rev) (at rr 0) (at rr 1) (at rr 2))))))
+             (rr (if (fx= (at rx 0) 0) (clean-exec-in-dir nil repo-cwd path-val (append (list run-abs "--lib-dir" (cat td "/lib") (cat td "/" script)) args))
+                   (vec 1 "" (cat "cannot archive " script " from trusted ref " trusted-sha " (run 'git fetch origin'): " (at rx 2)))))
+             (_rm (sh/rm-rf td))) rr))))
+;; Audits CI coverage of the staged index (`rev == ""`) or commit `rev` with the trusted tools/ci engine, returning its errors.
+(def- run-trusted-ci-coverage ((trusted-sha str) (rev str)) -> (list str) (!io !fs-ro !fs !exec !try)
+  (let ((rr (run-trusted-script trusted-sha (list "lib/devtools" "tools/ci") "tools/ci/check_ci_coverage.aln" (if (fx= (len rev) 0) (list "--staged") (list "--rev" rev)))))
+    (cicov/gate-errs (if (fx= (len rev) 0) "staged" rev) (at rr 0) (at rr 1) (at rr 2))))
+;; Runs a trusted helper of tools/scripts/pre_push/. A trusted ref from before the helper gives exit code -1, which neither blocks nor excuses anything.
+(def- run-pre-push-helper ((trusted-sha str) (name str) (args (list str))) -> (vec any) (!io !fs-ro !fs !exec !try)
+  (let* ((p (cat "tools/scripts/pre_push/" name)) (st (git-tree-path-state trusted-sha p)))
+    (cond ((equal st "present") (run-trusted-script trusted-sha (list "tools/scripts/pre_push") p args))
+      ((equal st "absent") (print (cat "[PENDING] " name " is not on the trusted ref yet")) (vec -1 "" "")) (t (vec 1 "" (cat "git cannot inspect " p))))))
+;; Directory density: every directory stays at 50 direct files, or at its count on the comparison commit when that is higher.
+(def- check-dir-density ((trusted-sha str) (args (list str)) (errs (list str))) -> (list str) (!io !fs-ro !fs !exec !try)
+  (let* ((r (run-pre-push-helper trusted-sha "check-dir-density.aln" (append args (list "--trusted" trusted-sha)))) (out (s/trim (cat (at r 1) (at r 2)))))
+    (if (or (fx= (at r 0) -1) (and (fx= (at r 0) 0) (s/contains out "[PASS] check-dir-density "))) (progn (if (s/contains out "] dir-density: ") (print out) nil) errs)
+      (cons (cat "check-dir-density failed:\n" out) errs))))
+;; Removes every path of `gone` (a set) from `paths`, keeping their order.
+(def- drop-paths ((paths (list str)) (gone (map str bool)) (acc (list str))) -> (list str)
+  (if (null paths) (reverse acc) (drop-paths (cdr paths) gone (if (has gone (car paths)) acc (cons (car paths) acc)))))
+(def- path-set ((paths (list str)) (acc (map str bool))) -> (map str bool) (if (null paths) acc (path-set (cdr paths) (put acc (car paths) t))))
+;; Drops the added .aln files that are byte-identical moves (one per deleted file) from the format-check list. Any helper failure drops nothing.
+;; The helper reads two path sets from one file of NUL-terminated records, because a push can move more paths than a command line holds: `g` + each deleted file that was a generated shard on the comparison commit, so the format check never covered it, and `c` + each file that the check covers now.
+(def- path-recs ((tag str) (paths (list str)) (sb !strbuf)) -> !strbuf (if (null paths) sb (path-recs tag (cdr paths) (strbuf-push-byte! (strbuf-push-str! (strbuf-push-str! sb tag) (car paths)) 0))))
+(def- generated-only ((paths (list str)) (layout sym) (acc (list str))) -> (list str) (if (null paths) acc (generated-only (cdr paths) layout (if (generated-aln-p (car paths) layout) (cons (car paths) acc) acc))))
+(def- drop-pure-moves ((trusted-sha str) (args (list str)) (files (list str)) (dels (list str)) (base-layout sym)) -> (list str) (!io !fs-ro !fs !exec !try)
+  (if (or (null files) (null (filter-fmt-aln dels 'none nil))) files
+    (let* ((td (or (sh/mktemp-dir "prepush-moves-") "")) (pf (cat td "/paths")) (recs (strbuf-to-str (path-recs "c" files (path-recs "g" (generated-only dels base-layout nil) (strbuf-new 4096)))))
+           (r (if (and (fx> (len td) 0) (sh/write-atomic pf recs nil)) (run-pre-push-helper trusted-sha "pure-moves.aln" (append args (list "--paths" pf))) (vec 1 "" "cannot write the path list")))
+           (_rm (if (fx> (len td) 0) (sh/rm-rf td) nil)))
+      (cond ((and (fx= (at r 0) 0) (s/ends-with (at r 1) "[PASS] pure-moves\n")) (drop-paths files (path-set (split-nul (at r 1)) (make-map)) nil))
+        (t (progn (if (fx= (at r 0) -1) nil (print (cat "[WARN] pure-moves failed, so moved files are format-checked too: " (s/trim (at r 2))))) files))))))
 ;; Fail-closed CI target & test-domain coverage gate over staged index (`rev == ""`) or committed tree `rev`.
 ;; Activates whenever the target tree (or `trusted-sha`) carries `.github/workflows/multi-target.yml` or
 ;; `tools/ci/ci_test_allowlist.sexp` (preventing false positives in tiny synthetic git repos while failing closed
@@ -1976,6 +2032,20 @@
                  (pairp (run-ci-coverage-check z head nil mk nil)) (pairp (run-ci-coverage-check head z nil mk nil)) (pairp (run-ci-coverage-check z mt nil mk nil)) (null (run-ci-coverage-check mt mt nil mk nil))
                  (fx> (len (at rl 1)) 0) (equal (ci-cov-listing-state (vec 128 "" "fatal")) "error") (equal (ci-cov-listing-state (vec 0 "" "")) "absent"))
             "trusted-snapshot ci_coverage run audits HEAD & the index, skips only verified gate-free trees, survives --literal-pathspecs, and fails closed on empty trees & unreadable revisions" f2)))
+;; Self-tests of the tools/scripts/pre_push/ helpers and of this whole gate with them, plus trusted runs over HEAD, a ref without them and an unreadable ref. The minimal-archive child repeats only the trusted runs.
+(def- st-chk-pre-push-helpers ((fails i64)) -> i64 (!io !fs-ro !fs !exec !try)
+  (let* ((cwd0 (sh/cwd)) (repo-cwd (if (stringp cwd0) cwd0 ".")) (run-abs (resolve-run-bin repo-cwd)) (fmt (resolve-fmt-bin repo-cwd)) (head (resolve-commit-sha "HEAD")) (child (equal (sh/getenv-or "ALIEN_PRE_PUSH_NO_ARCHIVE_TEST" "") "1"))
+         (z "0000000000000000000000000000000000000000") (mt "4b825dc642cb6eb9a060e54bf8d69288fbee4904") (hh (list "--main" "--base" head "--head" head)) (bad (list "--main" "--base" z "--head" head))
+         (st (lambda ((name str) (args (list str)) (want str)) -> bool
+               (let ((r (clean-exec-in-dir nil repo-cwd (resolve-trusted-path repo-cwd run-abs) (append (list run-abs "--lib-dir" "lib" (cat "tools/scripts/pre_push/" name)) args))))
+                 (if (and (fx= (at r 0) 0) (s/contains (at r 1) want)) t (progn (print (cat (at r 1) (at r 2))) nil)))))
+         (f1 (if child fails (st-chk (and (st "check-dir-density.aln" (list "--self-test") "[PASS] check-dir-density self-test: ") (st "pure-moves.aln" (list "--self-test") "[PASS] pure-moves self-test"))
+                                     "directory density and pure-move helpers pass their self-tests" fails)))
+         (f2 (cond (child f1) ((not (sh/exec-p fmt)) (print "  [SKIP] whole-gate density and move cases: alien-fmt not found") f1)
+               (t (st-chk (st "gate-test.aln" (list run-abs fmt (cat repo-cwd "/tools/scripts/check_pre_push.aln") (cat repo-cwd "/lib")) "[PASS] pre-push gate-test: ") "the whole gate enforces directory density and excuses only byte-identical moves" f1)))))
+    (st-chk (and (null (check-dir-density mt hh nil)) (pairp (check-dir-density z hh nil)) (equal (drop-pure-moves mt hh (list "a.aln") (list "b.aln") 'none) (list "a.aln")) (equal (drop-pure-moves z hh (list "a.aln") (list "b.aln") 'none) (list "a.aln"))
+                 (or (not (equal (git-tree-path-state head "tools/scripts/pre_push/check-dir-density.aln") "present")) (and (null (check-dir-density head hh nil)) (pairp (check-dir-density head bad nil)))))
+            "trusted pre_push helpers do nothing on a ref without them and fail closed on unreadable refs" f2)))
 ;; Fast fail-closed pre-commit gate over staged index changes (`git diff --cached`). Resolves `--trusted-ref` (default `refs/remotes/origin/main`) UPFRONT before any success path or waiver, then batches `--literal-pathspecs` mode+SHA lookup (1 call) and SHA-verified `cat-file --batch` (1 call).
 (def- run-staged-gate ((trusted-ref str) (verify-lean-flag bool)) -> i64 (!io !fs-ro !fs !exec !try)
   (let* ((tr-name (if (fx> (len (s/trim trusted-ref)) 0) trusted-ref "refs/remotes/origin/main"))
@@ -1991,8 +2061,10 @@
           (let* ((ns (parse-name-status-z (split-nul (at r-ns 1)) nil nil nil nil)) (live-paths (at ns 0)) (del-paths (at ns 2)) (all-paths (at ns 3))
                  (e-em (check-staged-emails pats em-cfg nil)))
             (if (null all-paths)
-              (if (null e-em) (progn (print "[PASS] check_pre_push (--staged): 0 staged file(s)") 0)
-                (progn (print (cat "[FAIL] check_pre_push (--staged): " (str (len e-em)) " violation(s):")) (print-errs (reverse e-em))))
+              ;; A merge can keep the tree of HEAD (`merge -s ours`) and still bring back files that the other parent split away.
+              (let ((e-dd (if (fx= (at (sh/exec-cmd (list "git" "rev-parse" "--quiet" "--verify" "MERGE_HEAD") "") 0) 0) (check-dir-density tr-sha (list "--staged") e-em) e-em)))
+                (if (null e-dd) (progn (print "[PASS] check_pre_push (--staged): 0 staged file(s)") 0)
+                  (progn (print (cat "[FAIL] check_pre_push (--staged): " (str (len e-dd)) " violation(s):")) (print-errs (reverse e-dd)))))
               (let* ((base-layout (detect-tmpl-layout "HEAD")) (layout (detect-tmpl-layout ""))
                      (demoted (demoted-layout-shards "" base-layout layout live-paths))
                      (check-paths (append live-paths demoted))
@@ -2005,17 +2077,17 @@
                            e00)) (e1 (check-blob-paths-loop "" check-paths modes blobs layout e0))
                      (e2 (run-freeze-gate (split-nul (at r-st 1)) (split-nul (at r-rw 1)) blobs e1))
                      (e3 (scan-unified-diff (s/split-lines (at r-df 1)) "" nil nil nil nil nil pats e2))
-                     (e4 (run-batched-fmt-check "" (filter-fmt-aln check-paths layout nil) blobs e3)) (bud "bench/perf_guard/budgets.json")
+                     (e4 (run-batched-fmt-check "" (drop-pure-moves tr-sha (list "--staged") (filter-fmt-aln check-paths layout nil) del-paths base-layout) blobs e3)) (bud "bench/perf_guard/budgets.json")
                      (e5 (cond ((contains-str-p del-paths bud) (cons (cat "forbidden deletion of " bud) e4))
                            ((contains-str-p all-paths bud) (run-staged-budget-check tr-sha e4)) (t e4)))
                      (e6 (check-staged-tradeoff-policy tr-sha del-paths all-paths e5))
-                     (e6b (run-ci-coverage-check tr-sha "" del-paths all-paths e6))
+                     (e6b (check-dir-density tr-sha (list "--staged") (run-ci-coverage-check tr-sha "" del-paths all-paths e6)))
                      (e7 (run-staged-lean-extract-check tr-sha live-paths del-paths all-paths modes shas verify-lean e6b))
                      (errs (reverse (provenance-gate tr-sha "HEAD" ":index" nil e7)))) (if (null errs)
                   (progn (print (cat "[PASS] check_pre_push (--staged): " (str (len all-paths)) " staged file(s), 0 violations")) (loc-advisory-step "" "" t))
                   (progn (print (cat "[FAIL] check_pre_push (--staged): " (str (len errs)) " violation(s):")) (print-errs errs)))))))))))
 ;; Complete fail-closed pre-push gate over `<base>..<head>`. Pins validator code strictly via `--trusted-ref` (default `refs/remotes/origin/main`, FAILS CLOSED if unresolved -- never falls back to `--base` or candidate code!), batches mode+SHA & blob reads, and runs history/trailer checks first.
-(def- run-pre-push-gate ((base-rev str) (head-rev str) (trusted-ref str) (skip-review bool) (require-ff bool) (force-3 bool) (verify-lean-flag bool) (pg-hook bool) (remote str)) -> i64 (!io !fs-ro !fs !exec !try)
+(def- run-pre-push-gate ((base-rev str) (head-rev str) (trusted-ref str) (skip-review bool) (require-ff bool) (force-3 bool) (verify-lean-flag bool) (pg-hook bool) (remote str) (pr bool)) -> i64 (!io !fs-ro !fs !exec !try)
   (let* ((base0 (resolve-commit-sha base-rev)) (head-sha (resolve-commit-sha head-rev))
          (tr-name (if (fx> (len (s/trim trusted-ref)) 0) trusted-ref "refs/remotes/origin/main")) (trusted-sha (resolve-commit-sha tr-name))
          (verify-lean (or verify-lean-flag (equal (sh/getenv-or "ALIEN_PRE_PUSH_VERIFY_LEAN" "") "1"))))
@@ -2028,7 +2100,8 @@
             (progn (print (cat "check_pre_push: non-fast-forward push rejected (--require-ff): "
                                (sub base0 0 10) " is not an ancestor of " (sub head-sha 0 10))) 1)) ((and (not same-p) (fx= (at r-desc 0) 0))
             (progn (print (cat "check_pre_push: --base (" base-rev ") is a descendant of --head (" head-rev "); refuse empty/reversed range")) 1))
-           ((not (fx= (at r-mb 0) 0)) (progn (print (cat "check_pre_push: no common merge-base between " base-rev " and " head-rev)) 1))
+           ((not (fx= (at r-mb 0) 0)) (progn (print (cat "check_pre_push: no common merge-base between " base-rev " and " head-rev
+              (if (s/starts-with (at (sh/exec-cmd (list "git" "rev-parse" "--is-shallow-repository") "") 1) "true") ". This clone is shallow: run `git fetch --unshallow`, or `git fetch --deepen=N`" ""))) 1))
            (t (let* ((mb-sha (s/trim (at r-mb 1))) (bud-base (if require-ff base0 mb-sha)) (rng (cat base0 ".." head-sha))
                    (pats (build-ip-patterns (sh/getenv-or "ALIEN_EXTRA_IP_TOKENS" ""))) (em-cfg (load-email-guard-cfg)) (allow-readme (equal (sh/getenv-or "ALIEN_ALLOW_README" "") "1"))
                    (r-ns (sh/exec-cmd (list "git" "-c" "core.quotepath=false" "diff" "--ignore-submodules=none" "--no-ext-diff" "--no-renames" "-z" "--name-status" mb-sha head-sha "--") ""))
@@ -2060,16 +2133,19 @@
                        (trusted-has-tf (equal (at pol-r 0) "ok")) (vid-r (load-budget-tables-rev trusted-sha))
                        (vids (if (at vid-r 0) (budget-tables->id-set vid-r) (make-map))) (tight0 (if (at vid-r 0) (at vid-r 2) (make-map)))
                        (tr-meta (vec nil nil nil nil (make-map) "" (pgv/empty-cat-bkts) trusted-sha nil))
+                       ;; A topic keeps the splits it named in earlier pushes, so there the density check hears about every commit that main lacks.
+                       (tr-r (read-trailers (list head-sha (cat "^" base0)) "")) (tr-d (if (or require-ff (equal base0 trusted-sha)) tr-r (read-trailers (list head-sha (cat "^" trusted-sha)) "dir-density-revert")))
+                       (e3c (if (and (at tr-r 0) (at tr-d 0)) e3b (cons "cannot read the commit trailers (fail-closed)" e3b)))
                        (pbs0 (put (make-map) trusted-sha (vec trusted-has-tf (if trusted-has-tf trusted-sha "") pol tight0)))
-                       (hist-r (check-commits-history (s/split-lines (at r-lg 1)) skip-review force-3 pbs0 trusted-has-tf
-                                                      vids tr-meta pats em-cfg e3b)) (end-pol-act (car hist-r)) (e4 (cdr hist-r))
+                       (hist-r (check-commits-history (s/split-lines (at r-lg 1)) (at tr-r 1) (splits-of (at tr-r 1)) skip-review force-3 pbs0 trusted-has-tf
+                                                      vids tr-meta pats em-cfg e3c)) (end-pol-act (car hist-r)) (e4 (cdr hist-r))
                        ;; When Wave 2 policy is active, unified per-commit budget replay has already validated EVERY budget transition per-parent; only invoke legacy range-wide --check-budget-diff when pre-Wave-2 policy is absent.
                        (run-legacy-bud (and bud-changed (not end-pol-act)))
                        (e4b (if (and bud-changed end-pol-act (not (contains-str-p del-paths "bench/perf_guard/budgets.json"))
                                      (or (not (verify-regular-budget-blob-p bud-base)) (not (verify-regular-budget-blob-p head-sha))))
                               (cons "bench/perf_guard/budgets.json must be a regular git blob (symlinks/missing forbidden)" e4) e4))
-                       (e4c (run-ci-coverage-check trusted-sha head-sha del-paths all-paths e4b))
-                       (e5 (run-committed-tool-checks trusted-sha bud-base head-sha check-paths del-paths all-paths blobs layout run-legacy-bud verify-lean e4c))
+                       (e4c (check-dir-density trusted-sha (append (list (cond (require-ff "--main") (pr "--pr") (t "--topic")) "--base" base0 "--head" head-sha) (split-args (splits-of (at tr-d 1)))) (run-ci-coverage-check trusted-sha head-sha del-paths all-paths e4b)))
+                       (e5 (run-committed-tool-checks trusted-sha mb-sha bud-base head-sha check-paths del-paths all-paths blobs base-layout layout run-legacy-bud verify-lean e4c))
                        (errs (reverse (provenance-gate trusted-sha bud-base head-sha require-ff e5))))
                   (if (null errs) (progn (print (cat "[PASS] check_pre_push (" (sub bud-base 0 10) ".." (sub head-sha 0 10) "): "
                                   (str (len all-paths)) " changed file(s), 0 violations"))
@@ -2823,8 +2899,8 @@
                            (equal (parse-git-ident-email "Jane Doe < dev@open.example> 1700000000 +0000") " dev@open.example")
                            (equal (parse-git-ident-email "malformed") "")
                            (null (at cm-root 0)) (equal (at cm-root 1) "tree1") (equal (at cm-root 2) "dev@open.example")
-                           (equal (at cm-root 3) "123+alice@noreply.example") (equal (at cm-root 4) "")
-                           (fx= (len (at cm-tr 0)) 2) (equal (at cm-tr 3) "") (s/contains (at cm-tr 4) "Tradeoff: ok")
+                           (equal (at cm-root 3) "123+alice@noreply.example")
+                           (fx= (len (at cm-tr 0)) 2) (equal (at cm-tr 3) "")
                            (equal (at cm-trunc 2) "dev@open.example") (equal (at cm-trunc 3) ""))
                       "O(1) bounded %ae/%ce email guard enforces RFC syntax, fail-closed allowlists, git var ident, & redacted diagnostics" f4))
          (f5 (st-chk (and (has-unicode-dash-p (cat "a " em " b")) (has-unicode-dash-p (cat "a " en " b"))
@@ -2859,7 +2935,7 @@
                           (three-llm-path-p "tools/scripts/perf_guard/catalog.aln") (three-llm-path-p "bench/perf_guard/devtools/perf_guard_verdict.aln")
                           (three-llm-path-p "lib/devtools/ci_coverage.aln") (three-llm-path-p "tools/ci/ci_coverage.aln") (three-llm-path-p "tools/ci/check_ci_coverage.aln")
                           (three-llm-path-p "tools/ci/ci_test_allowlist.sexp") (three-llm-path-p ".github/workflows/multi-target.yml")
-                          (three-llm-path-p "tools/scripts/check_pre_push.aln") (three-llm-path-p "Makefile"))
+                          (three-llm-path-p "tools/scripts/check_pre_push.aln") (three-llm-path-p "tools/scripts/pre_push/dir_density.aln") (three-llm-path-p "Makefile"))
                      "3-LLM security scope covers os_boot_sig, os_hal_tpm, os_net_entropy_{host,hal}, os_*_access, web/*, perf_guard, ci_coverage, gate, proofs, & Makefile" f6))
          (f8 (st-chk-bench-exempt (st-chk (and (equal (check-review-trailer "a" "" nil nil) "") (fx> (len (check-review-trailer "a" "" t nil)) 0)
                           (fx> (len (check-review-trailer "a" "Reviewed-By:" t nil)) 0)
@@ -2878,28 +2954,10 @@
                           (equal (check-review-trailer "a" "Reviewed-By: gemini-4-neon, claude-opus-5-6, gpt-6-luna (0C/0H/0M)" t t) "")
                           (equal (check-review-trailer "a" "Reviewed-By: gemini-4-neon, claude-opus-5-6, gpt-6.1-sol (0C/0H/0M)" t t) ""))
                      "Reviewed-By: enforces exact 3-LLM designated panel on critical paths while allowing frontier IDs on standard code" f7)))
-         (f8b (st-chk (and (equal (doc-root-violation-msg "docs/README.md") "") (equal (doc-root-violation-msg "docs/CHANGELOG.md") "") (equal (doc-root-violation-msg "docs/designs/README.md") "") (equal (doc-root-violation-msg "docs/web.md") "") (equal (doc-root-violation-msg "docs/agent-roles/perf.md") "") (fx> (len (doc-root-violation-msg "docs/agent-roles-x/perf.md")) 0) (equal (doc-root-violation-msg "docs/designs/web/alien-web-wave8-design.md") "") (equal (doc-root-violation-msg "docs/reports/README.md") "") (equal (doc-root-violation-msg "docs/reports/audit-2026-12-23.md") "") (fx> (len (doc-root-violation-msg "docs/reports/BAD.md")) 0) (fx> (len (doc-root-violation-msg "docs/reports/sub/a.md")) 0) (fx> (len (doc-root-violation-msg "docs/reports/.md")) 0) (fx> (len (doc-root-violation-msg "docs/REPORTS/a.md")) 0) (fx> (len (doc-root-violation-msg "docs/reports/a.MD")) 0) (fx> (len (doc-root-violation-msg "docs/FOO-DESIGN.md")) 0) (fx> (len (doc-root-violation-msg "docs/foo.MD")) 0) (fx> (len (doc-root-violation-msg "docs/my_guide.md")) 0) (fx> (len (doc-root-violation-msg "docs/wave-t22.md")) 0) (fx> (len (doc-root-violation-msg "docs/phase2.md")) 0) (fx> (len (doc-root-violation-msg "docs/os-v2.md")) 0) (fx> (len (doc-root-violation-msg "docs/os-v5-spec.md")) 0) (fx> (len (doc-root-violation-msg "docs/designs/os/FOO.md")) 0) (fx> (len (doc-root-violation-msg "docs/designs/bogus/foo.md")) 0) (fx> (len (doc-root-violation-msg "docs/plans/wave-x-design.md")) 0) (md-table-line-p "note \\` <table><tr><td>x</td></tr></table> `" nil) (md-table-line-p "<div>` <table><tr><td>x</td></tr></table> `</div>" nil) (md-table-line-p "<table><tr><td>x</td></tr></table>" nil) (md-table-line-p "<table border=1>" nil) (md-table-line-p "note ` <table><tr><td>x</td></tr></table>" nil) (md-table-line-p "``a`b`` <table border=1>" nil) (md-table-line-p "see `x` then ` <table>" nil) (md-table-line-p "`<table><tr><td>x</td></tr></table>`" nil) (md-table-line-p "a <span title=x> <table><tr><td>x</td></tr></table> `" nil) (not (md-table-line-p "path `<table_dir>` and `<table_name>`" nil))) "doc-root/designs kebab guardrail & fail-closed HTML table tag check pass" f8)) (f9 (st-chk-legacy-archive (st-chk-tradeoff (st-chk-ci-coverage-staged (st-chk-ci-coverage f8b)))))) (print (if (fx= f9 0) "check_pre_push self-test: ALL PASSED" (cat "check_pre_push self-test: " (str f9) " FAILED"))) f9))
-;; Self-test verifying differential 5-bucket `catalog.aln` enrollment (`cur \ tr`): newly added `compile-catalog*` stems enroll BOTH `size.<stem>.bytes` and `compile.<stem>.insns`, comment-only edits enroll nothing, and `.gz9` is strictly host-only via `gz-outputs`.
-(def- st-chk-cat-enroll ((fails i64)) -> i64 !io
-  (let* ((base-s "(module catalog\n  (def- compile-catalog-v1 () -> (list any) (list (vec \"hello_o1_x64\")))\n  (def gz-outputs () -> (list str) (list \"hello_o1_wasm32\")))\n")
-         (add-s "(module catalog\n  (def- compile-catalog-v1 () -> (list any) (list (vec \"hello_o1_x64\") (vec \"hello2_o1_x64\")))\n  (def gz-outputs () -> (list str) (list \"hello_o1_wasm32\" \"demo_wasm32\")))\n")
-         (cmt-s (cat base-s ";; \"hello2_o1_x64\" \"demo_wasm32\"\n"))
-         (tr (pgv/scan-cat-reg-strs base-s 0 (len base-s) 0 -1 -1 (pgv/empty-cat-bkts)))
-         (cr (pgv/scan-cat-reg-strs add-s 0 (len add-s) 0 -1 -1 (pgv/empty-cat-bkts)))
-         (cm (pgv/scan-cat-reg-strs cmt-s 0 (len cmt-s) 0 -1 -1 (pgv/empty-cat-bkts))))
-    (st-chk (and (pgv/catalog-reg-enrolls-id-p cr tr "sizes" "size.hello2_o1_x64.bytes")
-                 (pgv/catalog-reg-enrolls-id-p cr tr "profile[h]" "compile.hello2_o1_x64.insns")
-                 (not (pgv/catalog-reg-enrolls-id-p cr tr "sizes" "size.hello2_o1_x64.gz9"))
-                 (not (pgv/catalog-reg-enrolls-id-p cr tr "profile[h]" "runtime.hello2_o1_x64.insns"))
-                 (pgv/catalog-reg-enrolls-id-p cr tr "goals" "size.demo_wasm32.gz9")
-                 (not (pgv/catalog-reg-enrolls-id-p cr tr "sizes" "size.demo_wasm32.gz9"))
-                 (not (pgv/catalog-reg-enrolls-id-p cr tr "abs_limit_bytes" "size.demo_wasm32.gz9"))
-                 (not (pgv/catalog-reg-enrolls-id-p cm tr "sizes" "size.hello2_o1_x64.bytes"))
-                 (not (pgv/catalog-reg-enrolls-id-p cm tr "goals" "compile.hello_o1_x64.gc_count")))
-            "differential 5-bucket catalog scanner enrolls new compile stems for size.* & compile.*, keeps .gz9 host-only, & rejects comment-only edits" fails)))
+         (f8b (st-chk (and (equal (doc-root-violation-msg "docs/README.md") "") (equal (doc-root-violation-msg "docs/CHANGELOG.md") "") (equal (doc-root-violation-msg "docs/designs/README.md") "") (equal (doc-root-violation-msg "docs/web.md") "") (equal (doc-root-violation-msg "docs/agent-roles/perf.md") "") (fx> (len (doc-root-violation-msg "docs/agent-roles-x/perf.md")) 0) (equal (doc-root-violation-msg "docs/designs/web/alien-web-wave8-design.md") "") (equal (doc-root-violation-msg "docs/reports/README.md") "") (equal (doc-root-violation-msg "docs/reports/audit-2026-12-23.md") "") (fx> (len (doc-root-violation-msg "docs/reports/BAD.md")) 0) (fx> (len (doc-root-violation-msg "docs/reports/sub/a.md")) 0) (fx> (len (doc-root-violation-msg "docs/reports/.md")) 0) (fx> (len (doc-root-violation-msg "docs/REPORTS/a.md")) 0) (fx> (len (doc-root-violation-msg "docs/reports/a.MD")) 0) (fx> (len (doc-root-violation-msg "docs/FOO-DESIGN.md")) 0) (fx> (len (doc-root-violation-msg "docs/foo.MD")) 0) (fx> (len (doc-root-violation-msg "docs/my_guide.md")) 0) (fx> (len (doc-root-violation-msg "docs/wave-t22.md")) 0) (fx> (len (doc-root-violation-msg "docs/phase2.md")) 0) (fx> (len (doc-root-violation-msg "docs/os-v2.md")) 0) (fx> (len (doc-root-violation-msg "docs/os-v5-spec.md")) 0) (fx> (len (doc-root-violation-msg "docs/designs/os/FOO.md")) 0) (fx> (len (doc-root-violation-msg "docs/designs/bogus/foo.md")) 0) (fx> (len (doc-root-violation-msg "docs/plans/wave-x-design.md")) 0) (md-table-line-p "note \\` <table><tr><td>x</td></tr></table> `" nil) (md-table-line-p "<div>` <table><tr><td>x</td></tr></table> `</div>" nil) (md-table-line-p "<table><tr><td>x</td></tr></table>" nil) (md-table-line-p "<table border=1>" nil) (md-table-line-p "note ` <table><tr><td>x</td></tr></table>" nil) (md-table-line-p "``a`b`` <table border=1>" nil) (md-table-line-p "see `x` then ` <table>" nil) (md-table-line-p "`<table><tr><td>x</td></tr></table>`" nil) (md-table-line-p "a <span title=x> <table><tr><td>x</td></tr></table> `" nil) (not (md-table-line-p "path `<table_dir>` and `<table_name>`" nil))) "doc-root/designs kebab guardrail & fail-closed HTML table tag check pass" f8)) (f9 (st-chk-legacy-archive (st-chk-tradeoff (st-chk-ci-coverage-staged (st-chk-pre-push-helpers (st-chk-ci-coverage f8b))))))) (print (if (fx= f9 0) "check_pre_push self-test: ALL PASSED" (cat "check_pre_push self-test: " (str f9) " FAILED"))) f9))
 ;; Self-test verifying a minimal gate archive (lib, check_pre_push.aln and its two perf_guard_* modules) runs `--self-test` without `tools/scripts/perf_guard/`.
 (def- st-chk-legacy-archive ((fails i64)) -> i64 (!io !fs-ro !fs !exec !try)
-  (let ((f0 (st-chk-cat-enroll fails)))
+  (let ((f0 (st-chk (pgv/catalog-scan-self-test) "differential 5-bucket catalog scanner enrolls new compile stems for size.* & compile.*, keeps .gz9 host-only, & rejects comment-only edits" fails)))
   (if (equal (sh/getenv-or "ALIEN_PRE_PUSH_NO_ARCHIVE_TEST" "") "1") f0
     (let* ((has-lib (sh/exec-cmd (list "git" "-c" "core.hooksPath=/dev/null" "cat-file" "-e" "HEAD:tools/scripts/perf_guard_tradeoff.aln") ""))
            (run-bin (cond ((sh/exec-p "build/alien-run") "build/alien-run")
@@ -2919,10 +2977,17 @@
   (let ((r (sh/exec-cmd (list "git" "-c" "core.hooksPath=/dev/null" "rev-parse" "--show-prefix") ""))) (and (fx= (at r 0) 0) (fx= (len (s/trim (at r 1))) 0))))
 ;; Main CLI entry point for check_pre_push.aln.
 (def xa-cli-main () -> i64 (!io !fs-ro !fs !exec !try)
-  (let* ((o (parse-cli (cdr (sys-argv)) "origin/main" "HEAD" "" nil nil nil nil nil nil nil "" nil nil))
+  ;; Restart once without replace refs and grafts, so that every Git call and helper sees the objects a push really sends (`git-unset-env-prefix` sets the same two again).
+  (if (and (equal (sh/getenv-or "GIT_NO_REPLACE_OBJECTS" "") "1") (equal (sh/getenv-or "GIT_GRAFT_FILE" "") "/dev/null")) (run-cli)
+    (let* ((r (sh/exec-env (list (cons "GIT_NO_REPLACE_OBJECTS" "1") (cons "GIT_GRAFT_FILE" "/dev/null")) (sys-argv) "")) (err (at r 2)) (n (len err)))
+      (write-stdout (at r 1)) (if (fx> n 0) (print-err (if (fx= (at err (fx- n 1)) 10) (sub err 0 (fx- n 1)) err)) nil) (at r 0))))
+;; Runs the parsed command. `--pr` only selects what the density check compares: the merged result with the base branch.
+(def- run-cli () -> i64 (!io !fs-ro !fs !exec !try)
+  (let* ((argv (cdr (sys-argv))) (pr (contains-str-p argv "--pr")) (o (parse-cli (drop-paths argv (put (make-map) "--pr" t) nil) "origin/main" "HEAD" "" nil nil nil nil nil nil nil "" nil nil))
          (remote (if (at o 13) (at o 12) (sh/getenv-or "ALIEN_PUSH_REMOTE" "")))) (cond ((not (at o 0))
        (progn (print (cat "check_pre_push: " (at o 10))) 2)) ((at o 8) (if (fx= (run-self-test) 0) 0 1))
+      ((and pr (or (at o 4) (at o 5) (at o 11))) (progn (print "check_pre_push: conflicting flags: --pr cannot be combined with --staged, --require-ff, or --notify-playground-deploy") 2))
       ((and (not (at o 11)) (not (at-repo-root-p))) (progn (print "[FAIL] check_pre_push: run it from the repository root (fail-closed)") 1))
       ((at o 4) (run-staged-gate (if (fx> (len (at o 3)) 0) (at o 3) "refs/remotes/origin/main") (at o 9)))
       ((at o 11) (playground-notify-only (at o 1) (at o 2) remote))
-      (t (run-pre-push-gate (at o 1) (at o 2) (at o 3) (at o 7) (at o 5) (at o 6) (at o 9) (at o 5) remote)))))
+      (t (run-pre-push-gate (at o 1) (at o 2) (at o 3) (at o 7) (at o 5) (at o 6) (at o 9) (at o 5) remote pr)))))

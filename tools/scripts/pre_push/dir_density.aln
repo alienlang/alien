@@ -1,0 +1,157 @@
+;;; tools/scripts/pre_push/dir_density.aln -- Pure rule and exception list of the directory density check.
+;;; The limit for a directory is the larger of 50 and its number of direct tracked files on the comparison commit.
+
+(module dir_density
+  (import str :as s)
+  (import git_changes :as gc)
+  (export exception-reason own-entries parse-exceptions grown-exceptions count-dirs over-limit raise-limits net-change growing any-added-p
+          unmerged-paths added-by-dir run-self-test)
+
+  ;; Most direct tracked files a directory may reach by growing.
+  (def- file-limit () -> i64 50)
+
+  ;; Directories over the limit that people still have to add files to: growth there is only a warning. Entries are exact
+  ;; names, so folders below them are not covered. An entry stops applying by itself once the directory is at or under
+  ;; the limit on the comparison commit. This list can only get shorter, and any change to it needs three reviews.
+  (def- split-exceptions () -> (list (pair str str))
+    (list
+      (cons "lib" "the library split has not started, so new modules have nowhere else to go")
+      (cons "lib/audio_rt" "the library split has not started, so new modules have nowhere else to go")
+      (cons "lib/browser" "the library split has not started, so new modules have nowhere else to go")
+      (cons "lib/db" "the library split has not started, so new modules have nowhere else to go")
+      (cons "lib/db_mobile" "the library split has not started, so new modules have nowhere else to go")
+      (cons "lib/dw" "the library split has not started, so new modules have nowhere else to go")
+      (cons "lib/ml" "the library split has not started, so new modules have nowhere else to go")
+      (cons "lib/mvc" "the library split has not started, so new modules have nowhere else to go")
+      (cons "lib/os" "the library split has not started, so new modules have nowhere else to go")
+      (cons "lib/touch" "the library split has not started, so new modules have nowhere else to go")
+      (cons "lib/web" "the library split has not started, so new modules have nowhere else to go")
+      (cons "ext/ml" "the kernel split has not started, so new kernels have nowhere else to go")
+      (cons "ext/ml/kernels" "the kernel split has not started, so new kernels have nowhere else to go")
+      (cons "ext/ml_mobile" "its split waits for kernel changes that are still open")
+      (cons "src/comp" "it is split last, because every compiler module list changes with it")
+      (cons "bench/ml" "its split into topic folders is in progress")
+      (cons "bench/verify" "its split into topic folders is in progress")
+      (cons "bench/verify/os" "its split into topic folders is in progress")
+      (cons "docs" "the documentation layout rule does not allow topic folders for guides yet")
+      (cons "docs/assets/bench" "its split is planned, and new charts have nowhere else to go until then")
+      (cons "docs/assets/bench/ml" "its split is planned, and new charts have nowhere else to go until then")
+      (cons "tests/acr" "its split into topic folders is in progress")
+      (cons "tests/acr/net" "its split into topic folders is in progress")))
+
+  ;; Reason why growth in `dir`, which had `base` files on the comparison commit, is only a warning, or "" when it fails.
+  (def- reason-loop ((xs (list (pair str str))) (dir str)) -> str
+    (cond ((null xs) "") ((equal (car (car xs)) dir) (cdr (car xs))) (t (reason-loop (cdr xs) dir))))
+  (def exception-reason ((dir str) (base i64)) -> str (if (fx> base (file-limit)) (reason-loop (split-exceptions) dir) ""))
+
+  ;; Names on this list, which stand in for the comparison commit when that has no list yet.
+  (def- names-of ((xs (list (pair str str))) (acc (list str))) -> (list str) (if (null xs) (reverse acc) (names-of (cdr xs) (cons (car (car xs)) acc))))
+  (def own-entries () -> (list str) (names-of (split-exceptions) nil))
+
+  ;; Collect the names of literal `(cons "directory" "reason")` forms into #(ok names); anything else makes ok nil.
+  (def- parse-entries (xs (acc (list str))) -> (vec any)
+    (cond
+      ((null xs) (vec t (reverse acc)))
+      ((not (pairp xs)) (vec nil nil))
+      (t
+       (let ((e (car xs)))
+         (if (and (pairp e) (eq (car e) 'cons) (pairp (cdr e)) (stringp (cadr e)) (pairp (cddr e)) (stringp (car (cddr e)))
+                  (fx> (len (car (cddr e))) 0) (null (cdr (cddr e))))
+           (parse-entries (cdr xs) (cons (cadr e) acc))
+           (vec nil nil))))))
+
+  ;; Body of the first `(def- split-exceptions () -> TYPE BODY)` among `forms`, or nil.
+  (def- find-list-body (forms) -> any
+    (cond
+      ((not (pairp forms)) nil)
+      ((and (pairp (car forms)) (eq (car (car forms)) 'def-) (fx= (len (car forms)) 6) (eq (cadr (car forms)) 'split-exceptions))
+       (nth 5 (car forms)))
+      (t (find-list-body (cdr forms)))))
+
+  ;; Read the listed names out of the source text of this file without running it: #(ok names).
+  (def parse-exceptions ((txt str)) -> (vec any) !try
+    (let ((r (xa-try (lambda () (parse-lisp txt)))))
+      (if (or (not (at r 0)) (not (pairp (at r 1))) (not (pairp (car (at r 1)))))
+        (vec nil nil)
+        (let ((body (find-list-body (car (at r 1)))))
+          (if (and (pairp body) (eq (car body) 'list)) (parse-entries (cdr body) nil) (vec nil nil))))))
+
+  ;; Names on `new` that are not on `old`. A list that only shrinks gives nil.
+  (def- listed-p ((olds (list str)) (p str)) -> bool
+    (cond ((null olds) nil) ((equal (car olds) p) t) (t (listed-p (cdr olds) p))))
+  (def grown-exceptions ((old (list str)) (new (list str)) (acc (list str))) -> (list str)
+    (cond
+      ((null new) (reverse acc))
+      ((listed-p old (car new)) (grown-exceptions old (cdr new) acc))
+      (t (grown-exceptions old (cdr new) (cons (car new) acc)))))
+
+  ;; Add `by` to the count of `k`.
+  (def- bump ((m (map str i64)) (k str) (by i64)) -> (map str i64) (put m k (fx+ by (if (has m k) (get m k) 0))))
+
+  ;; Direct tracked files per directory for a list of paths.
+  (def count-dirs ((paths (list str)) (m (map str i64))) -> (map str i64)
+    (if (null paths) m (count-dirs (cdr paths) (bump m (gc/dir-of (car paths)) 1))))
+
+  ;; Net change per directory. Only added and deleted paths move a count.
+  (def net-change ((cs (list any)) (m (map str i64))) -> (map str i64)
+    (if (null cs)
+      m
+      (let* ((c (car cs)) (st (at c 0)))
+        (net-change (cdr cs)
+          (cond ((equal st "A") (bump m (gc/dir-of (at c 5)) 1)) ((equal st "D") (bump m (gc/dir-of (at c 5)) -1)) (t m))))))
+
+  ;; Directories that end over their limit, sorted by name, as #(dir files-before files-after limit raised). `raised` is
+  ;; true once undoing a split set the limit.
+  (def- over-loop ((dirs (list str)) (base (map str i64)) (net (map str i64)) (acc (list any))) -> (list any)
+    (if (null dirs)
+      (reverse acc)
+      (let* ((d (car dirs)) (b (if (has base d) (get base d) 0)) (n (fx+ b (get net d))) (lim (if (fx> b (file-limit)) b (file-limit))))
+        (over-loop (cdr dirs) base net (if (fx> n lim) (cons (vec d b n lim nil) acc) acc)))))
+  (def over-limit ((base (map str i64)) (changes (list any))) -> (list any)
+    (let ((net (net-change changes (make-map))))
+      (over-loop (s/sort-strings (map-fold (lambda ((a (list str)) (k str) (v i64)) -> (list str) (cons k a)) nil net)) base net nil)))
+
+  ;; True when any path is added. Without one, no directory can grow.
+  (def any-added-p ((cs (list any))) -> bool (cond ((null cs) nil) ((equal (at (car cs) 0) "A") t) (t (any-added-p (cdr cs)))))
+
+  ;; Paths with unresolved index entries.
+  (def unmerged-paths ((cs (list any)) (acc (list str))) -> (list str)
+    (cond ((null cs) (reverse acc)) ((equal (at (car cs) 0) "U") (unmerged-paths (cdr cs) (cons (at (car cs) 5) acc))) (t (unmerged-paths (cdr cs) acc))))
+
+  ;; Raise the limits to `counts`, the files per directory just before a split, and drop the directories that now fit.
+  (def raise-limits ((over (list any)) (counts (map str i64)) (acc (list any))) -> (list any)
+    (if (null over)
+      (reverse acc)
+      (let* ((o (car over)) (c (if (has counts (at o 0)) (get counts (at o 0)) 0)))
+        (raise-limits (cdr over) counts
+          (cond ((fx<= (at o 2) c) acc) ((fx> c (at o 3)) (cons (vec (at o 0) (at o 1) (at o 2) c t) acc)) (t (cons o acc)))))))
+
+  ;; Add the directories whose net change is positive to `acc`.
+  (def growing ((net (map str i64)) (acc (map str bool))) -> (map str bool)
+    (map-fold (lambda ((a (map str bool)) (d str) (n i64)) -> (map str bool) (if (fx> n 0) (put a d t) a)) acc net))
+
+  ;; Added paths per directory, in one pass, newest first.
+  (def added-by-dir ((cs (list any)) (m (map str (list str)))) -> (map str (list str))
+    (if (null cs)
+      m
+      (let* ((p (at (car cs) 5)) (d (gc/dir-of p)))
+        (added-by-dir (cdr cs) (if (equal (at (car cs) 0) "A") (put m d (cons p (if (has m d) (get m d) nil))) m)))))
+
+  ;; Shorthand for a change record in the checks below.
+  (def- ch ((st str) (old str) (new str) (p str)) -> any (vec st "100644" "100644" old new p))
+
+  ;; Check the pure rule: limits, patterns, list parsing and the revert match. Returns t when every check holds.
+  (def run-self-test () -> bool !try
+    (let* ((base (put (put (make-map) "a" 50) "b" 60)) (own "(module dir_density (def- split-exceptions () -> (list any) (list (cons \"x\" \"r\") (cons \"y\" \"r\"))))"))
+      (and (null (over-limit base (list (ch "A" "0" "1" "b/x") (ch "D" "1" "0" "b/y") (ch "M" "1" "2" "a/x"))))
+           (fx= (len (over-limit base (list (ch "A" "0" "1" "a/x") (ch "A" "0" "1" "b/x")))) 2)
+           (null (over-limit base (list (ch "D" "1" "0" "b/x"))))
+           (not (equal (exception-reason "lib" 51) "")) (equal (exception-reason "lib" 50) "") (equal (exception-reason "lib/game" 90) "") (equal (exception-reason "tests/regress" 90) "")
+           (equal (at (parse-exceptions own) 1) (list "x" "y"))
+           (not (at (parse-exceptions "(module m (def- split-exceptions () -> any (append (list) (list))))") 0))
+           (not (at (parse-exceptions "(module m") 0)) (not (at (parse-exceptions "") 0))
+           (null (grown-exceptions (list "x" "y") (list "y") nil)) (equal (grown-exceptions (list "x" "y") (list "x/a" "y") nil) (list "x/a"))
+           (null (raise-limits (list (vec "d" 20 60 50 nil)) (put (make-map) "d" 60) nil))
+           (equal (raise-limits (list (vec "d" 20 61 50 nil) (vec "e" 0 51 50 nil)) (put (make-map) "d" 60) nil) (list (vec "d" 20 61 60 t) (vec "e" 0 51 50 nil)))
+           (equal (map-keys (growing (put (put (make-map) "a" 1) "b" 0) (make-map))) (list "a"))
+           (equal (get (added-by-dir (list (ch "A" "0" "1" "d/x") (ch "D" "1" "0" "d/y") (ch "A" "0" "1" "d/z")) (make-map)) "d") (list "d/z" "d/x"))))))

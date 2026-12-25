@@ -1,0 +1,209 @@
+;;; tools/scripts/pre_push/dir_density_test.aln -- Runs check-dir-density.aln on real Git repositories in a temp folder.
+;;; Every case states the exit code and a phrase the output must contain, so a pass for the wrong reason is caught.
+
+(module dir_density_test
+  (import sh :as sh)
+  (import str :as s)
+  (export run-scenarios)
+
+  ;; Setup shell shared by all cases: `mk DIR N PREFIX` writes N distinct files, `ci MSG...` commits everything, and
+  ;; `main REV` moves the local copy of origin/main. `splits VALUE...` says that
+  ;; HEAD carries these trailers, which check_pre_push.aln would read and pass on.
+  (def- shell-lib () -> str
+    (cat "set -eu; g() { git -c core.hooksPath=/dev/null -c commit.gpgsign=false \"$@\"; }; "
+         "mk() { mkdir -p \"$1\"; i=1; while [ $i -le $2 ]; do echo \"$1 $3 $i\" > \"$1/$3$i\"; i=$((i+1)); done; }; "
+         "ci() { g add -A; m=\"$1\"; shift; for x in \"$@\"; do m=\"$m\n\n$x\"; done; printf '%b\\n' \"$m\" | g commit -q --allow-empty -F -; }; "
+         "splits() { h=$(g rev-parse HEAD); for x in \"$@\"; do echo \"$h $x\" >> .git/splits; done; }; "
+         "main() { g update-ref refs/remotes/origin/main \"$1\"; }; new() { rm -f .git/shallow .git/splits; g checkout -q -f -B \"$1\" \"$2\"; g clean -fdq; }; "))
+
+  ;; Environment of every child: no user configuration, and nothing inherited that points at another repository.
+  (def- clean-env ((extra (list any))) -> (list any)
+    (append (list (cons "GIT_CONFIG_GLOBAL" "/dev/null") (cons "GIT_CONFIG_NOSYSTEM" "1") (cons "GIT_DIR" nil) (cons "GIT_INDEX_FILE" nil)
+                  (cons "GIT_WORK_TREE" nil) (cons "GIT_COMMON_DIR" nil) (cons "GIT_PREFIX" nil) (cons "GIT_OBJECT_DIRECTORY" nil)
+                  (cons "GIT_ALTERNATE_OBJECT_DIRECTORIES" nil) (cons "ALIEN_DIR_DENSITY_PR" nil) (cons "ALIEN_DIR_DENSITY_REVERT" nil))
+            extra))
+
+  ;; Run one setup script in the repository. Returns "" or its error output.
+  (def- setup ((td str) (body str)) -> str !exec
+    (let ((r (sh/exec-in-dir td (clean-env nil) (list "/bin/sh" "-c" (cat (shell-lib) body)) "")))
+      (if (fx= (at r 0) 0) "" (cat "setup failed: " (at r 1) (at r 2)))))
+
+  ;; Print one result and return the updated failure count.
+  (def- report ((ok bool) (label str) (detail str) (fails i64)) -> i64 !io
+    (if ok
+      (progn (print (cat "  [PASS] dir-density: " label)) fails)
+      (progn (print (cat "  [FAIL] dir-density: " label ": " detail)) (fx+ fails 1))))
+
+  ;; `--split` arguments for the lines that `splits` wrote, except when staged.
+  (def- split-args ((ls (list str))) -> (list str)
+    (if (or (null ls) (fx< (len (car ls)) 41)) nil (cons "--split" (cons (sub (car ls) 0 40) (cons (sub (car ls) 41 (len (car ls))) (split-args (cdr ls)))))))
+  (def- case-args ((td str) (args (list str))) -> (list str) (!fs-ro !try)
+    (if (equal (car args) "--staged") args (append args (split-args (s/split-lines (sh/read-file-or (cat td "/.git/splits") ""))))))
+
+  ;; One case: #(label setup-script environment arguments exit-code phrase).
+  (def- run-case ((self str) (td str) (c (vec any)) (fails i64)) -> i64 (!io !fs-ro !exec !try)
+    (let ((e (setup td (at c 1))))
+      (if (not (equal e ""))
+        (report nil (at c 0) e fails)
+        (let* ((r (sh/exec-in-dir td (clean-env (at c 2)) (cons self (case-args td (at c 3))) "")) (out (cat (at r 1) (at r 2))))
+          (report (and (fx= (at r 0) (at c 4)) (s/contains out (at c 5))) (at c 0) (cat "exit " (str (at r 0)) ", " out) fails)))))
+  (def- run-cases ((self str) (td str) (cs (list any)) (fails i64)) -> i64 (!io !fs-ro !exec !try)
+    (if (null cs) fails (run-cases self td (cdr cs) (run-case self td (car cs) fails))))
+
+  ;; Argument lists of the four modes. HEAD is the change; origin/main is the trusted ref.
+  (def- to-main () -> (list str) (list "--main" "--base" "origin/main" "--head" "HEAD" "--trusted" "origin/main"))
+  (def- to-topic () -> (list str) (list "--topic" "--base" "origin/main" "--head" "HEAD" "--trusted" "origin/main"))
+  (def- to-pr () -> (list str) (list "--pr" "--base" "origin/main" "--head" "HEAD" "--trusted" "origin/main"))
+  (def- to-index () -> (list str) (list "--staged" "--trusted" "origin/main"))
+
+  ;; History: m0 has full (50), near (49), big (60), and "sp ace" (50). m1 on main splits big into big/t,
+  ;; leaving 20, and edits one file it moves. m2 on main then edits a moved file, as later work would.
+  (def- history () -> str
+    (cat "g init -q -b work .; g config user.name T; g config user.email t@open.example; "
+         "mk full 50 f; mk near 49 f; mk big 60 f; mk 'sp ace' 50 f; echo r > root; ci m0; g tag m0; "
+         "mkdir big/t; i=21; while [ $i -le 60 ]; do g mv big/f$i big/t/f$i; i=$((i+1)); done; ci m1; g tag m1; "
+         "printf 'later work\\n' >> big/t/f30; ci m2; g tag m2; "
+         "g checkout -q -b na m0; echo a > near/a; ci a; g tag near-a; g checkout -q -b nb m0; echo b > near/b; ci b; g tag near-b; g checkout -q work; "))
+
+  ;; Growth, shrinking, new and renamed directories, and paths with spaces, on a push to main.
+  (def- main-cases () -> (list any)
+    (list
+      (vec "main: no change passes" "new work m0; main m0" nil (to-main) 0 "0 changed")
+      (vec "main: one file into a directory at 50 fails" "new work m0; main m0; echo x > full/x; ci a" nil (to-main) 1 "full has 51 files, limit 50 (50 at ")
+      (vec "main: 49 to 50 passes" "new work m0; main m0; echo x > near/x; ci a" nil (to-main) 0 "[PASS]")
+      (vec "main: growth of a directory already over fails" "new work m0; main m0; echo x > big/x; ci a" nil (to-main) 1 "big has 61 files, limit 60")
+      (vec "main: swapping a file in a directory already over passes" "new work m0; main m0; g rm -q big/f1; echo x > big/x; ci a" nil (to-main) 0 "[PASS]")
+      (vec "main: deletions pass while still over" "new work m0; main m0; g rm -q big/f1 big/f2; ci a" nil (to-main) 0 "[PASS]")
+      (vec "main: after a deletion the lower count is the limit" "new work m0; g rm -q big/f1; ci a; main HEAD; echo x > big/x; echo x > big/y; ci b" nil (to-main) 1 "limit 59")
+      (vec "main: a new directory with 50 passes" "new work m0; main m0; mk fresh 50 f; ci a" nil (to-main) 0 "[PASS]")
+      (vec "main: a new directory with 51 fails" "new work m0; main m0; mk fresh 51 f; ci a" nil (to-main) 1 "fresh has 51 files, limit 50 (0 at ")
+      (vec "main: renaming a directory over the limit fails" "new work m0; main m0; g mv big huge; ci a" nil (to-main) 1 "huge has 60 files, limit 50")
+      (vec "main: renaming a directory at the limit passes" "new work m0; main m0; g mv full other; ci a" nil (to-main) 0 "[PASS]")
+      (vec "main: a directory name with a space is counted" "new work m0; main m0; echo x > 'sp ace/a b'; ci a" nil (to-main) 1 "sp ace has 51 files")
+      (vec "main: a file name with a newline is one file" "new work m0; main m0; echo x > \"near/a\nb\"; ci a" nil (to-main) 0 "[PASS]")
+      (vec "main: the repository root counts as a directory" "new work m0; main m0; mk . 50 r; ci a" nil (to-main) 1 ". has 51 files")
+      (vec "main: growth and shrinking in one push is judged on the result" "new work m0; main m0; mk near 9 n; ci a; g rm -q near/n*; ci b" nil (to-main) 0 "[PASS]")
+      (vec "main: a listed directory only warns while it is over" "new work m0; mk lib/ml 60 c; ci s; main HEAD; echo x > lib/ml/x; ci a" nil (to-main) 0 "[WARN] dir-density: lib/ml has 61 files")
+      (vec "main: a listed directory that drops to 50 and grows again fails"
+           "new work m0; mk lib 60 c; ci s; g tag -f wide; for i in $(seq 51 60); do g rm -q lib/c$i; done; ci d; g tag -f fits; main fits; echo x > lib/x; ci a" nil (to-main) 1 "lib has 51 files, limit 50 (50 at ")
+      (vec "main: one that drops below 50 and grows past it fails" "new work fits; g rm -q -r lib; mk lib 40 c; ci s; main HEAD; mk lib 60 c; ci a" nil (to-main) 1 "lib has 60 files, limit 50 (40 at ")
+      (vec "staged: a listed directory that dropped to 50 fails too" "new work fits; main fits; echo x > lib/x; g add -A" nil (to-index) 1 "lib has 51 files, limit 50 (50 at ")
+      (vec "pr: a branch from before the drop fails once main fits" "new work wide; echo x > lib/x; ci a; main fits" nil (to-pr) 1 "lib has 51 files, limit 50 (50 at ")
+      (vec "main: a listed directory does not cover the folders below it" "new work m0; mk lib 60 c; ci s; main HEAD; mk lib/game 51 c; ci a" nil (to-main) 1 "lib/game has 51 files, limit 50 (0 at ")
+      (vec "main: a folder at 50 below a listed directory may not grow" "new work m0; mk lib/game 50 c; ci s; main HEAD; echo x > lib/game/x; ci a" nil (to-main) 1 "lib/game has 51 files, limit 50 (50 at ")
+      (vec "main: two branches that each fit but merge to 51 fail"
+           "new a m0; echo x > near/a; ci a; new b m0; echo x > near/b; ci b; main a; g merge -q -m m a" nil (to-main) 1 "near has 51 files, limit 50")))
+
+  ;; Topic pushes, merge commits, commits in progress and pull requests.
+  (def- branch-cases () -> (list any)
+    (list
+      (vec "topic: a branch from before the split passes" "new t m0; main m2; echo x > near/x; ci a" nil (to-topic) 0 "[PASS]")
+      (vec "topic: a branch from before the split may not grow it" "new t m0; main m2; echo x > big/x; ci a" nil (to-topic) 1 "limit 60")
+      (vec "topic: merging main in moves the comparison to main" "new t m0; main m2; echo x > note; ci a; g merge -q -m m m2; mk big 31 x; ci b" nil (to-topic) 1 "big has 51 files, limit 50 (20 at ")
+      (vec "topic: a merge that brings the old layout back fails" "new t m0; main m2; echo x > note; ci a; g merge -q -s ours -m m m2" nil (to-topic) 1 "big has 60 files, limit 50 (20 at ")
+      (vec "topic: a clean merge of main passes" "new t m0; main m2; echo x > note; ci a; g merge -q -m m m2" nil (to-topic) 0 "[PASS]")
+      (vec "topic: a branch without shared history compares with its remote" "main m2; g checkout -q --orphan pages; g rm -rfq .; mk p 60 f; ci a; g tag -f pages0; echo x > p/f1; ci b" nil
+           (list "--topic" "--base" "pages0" "--head" "HEAD" "--trusted" "origin/main") 0 "[PASS]")
+      (vec "staged: one file too many fails" "new work m0; main m0; echo x > full/x; g add -A" nil (to-index) 1 "full has 51 files, limit 50")
+      (vec "staged: only the index counts" "new work m0; main m0; echo x > full/x" nil (to-index) 0 "[PASS]")
+      (vec "staged: an intent-to-add path is not counted" "new work m0; main m0; echo x > full/x; g add -N full/x" nil (to-index) 0 "[PASS]")
+      (vec "staged: undoing a split that never reached main passes" "new work m1; main m0; g revert --no-commit HEAD" nil (to-index) 0 "[PASS]")
+      (vec "staged: a merge in progress is compared with main" "new t m0; main m2; echo x > note; ci a; g merge -q --no-commit -s ours m2" nil (to-index) 1 "big has 60 files, limit 50 (20 at ")
+      (vec "staged: a clean merge in progress passes" "g merge --abort; new t m0; main m2; echo x > note; ci a; g merge -q --no-commit m2" nil (to-index) 0 "[PASS]")
+      (vec "staged: unresolved index entries fail" "g merge --abort; new t m0; main m2; echo y > big/f30; ci a; g merge -q m2 || true" nil (to-index) 1 "unresolved merge conflicts in the index: big/f30")
+      (vec "pr: the merged result is judged, not the branch" "g merge --abort; new b m0; g rm -q near/f1; ci d; main b; new t m0; mk near 2 n; ci a; g rm -q near/f2; ci b" nil (to-pr) 0 "[PASS]")
+      (vec "pr: a stale branch that merges to 51 fails" "new b m0; echo x > near/b; ci d; main b; new t m0; echo x > near/a; ci a" nil (to-pr) 1 "near has 51 files, limit 50")
+      (vec "pr: the same branch passes as a topic" "true" nil (to-topic) 0 "[PASS]")
+      (vec "topic: no variable can turn the check into a pull request check"
+           "new b m0; g rm -q full/f1; ci d; main b; new t m0; echo x > full/x; ci a" (list (cons "ALIEN_DIR_DENSITY_PR" "1")) (to-topic) 1 "full has 51 files, limit 50")
+      (vec "pr: the same branch merges to 50 and passes" "true" nil (to-pr) 0 "[PASS]")
+      (vec "staged: earlier growth on the branch only warns" "new t m0; main m0; echo x > full/x; ci a; echo y > note; g add -A" nil (to-index) 0 "Earlier commits added them")
+      (vec "staged: replacing a file there still only warns" "g rm -q full/f1; echo y > full/y; g add -A" nil (to-index) 0 "Earlier commits added them")
+      (vec "staged: one more file there fails" "echo z > full/z; g add -A" nil (to-index) 1 "[FAIL] dir-density: full has 52 files, limit 50")
+      (vec "topic: that earlier growth fails the push" "true" nil (to-topic) 1 "[FAIL] dir-density: full has 51 files, limit 50")
+      (vec "shallow: a missing merge base fails"
+           "new t m0; main m0; echo x > full/x; ci a; g tag -f prev; echo y > note; ci b; g rev-parse prev > .git/shallow" nil
+           (list "--topic" "--base" "prev" "--head" "HEAD" "--trusted" "origin/main") 1 "this clone is shallow and lacks the history")
+      (vec "shallow: the same clone fails when staged" "echo z > z; g add -A" nil (to-index) 1 "this clone is shallow and lacks the history")
+      (vec "shallow: an empty boundary list fails" "new t m0; main m0; echo x > note; ci a; : > .git/shallow" nil (to-topic) 1 "this clone is shallow and lacks the history")
+      (vec "shallow: a boundary list named by GIT_SHALLOW_FILE counts" "rm .git/shallow; echo x > full/x; ci b; g tag -f prev; echo y > y; ci c; g rev-parse prev > .git/other" (list (cons "GIT_SHALLOW_FILE" ".git/other"))
+           (list "--topic" "--base" "prev" "--head" "HEAD" "--trusted" "origin/main") 1 "this clone is shallow and lacks the history")
+      (vec "shallow: a harmless cut in that list passes" "new t m0; main m0; echo x > note; ci a; g rev-parse m0 > .git/other" (list (cons "GIT_SHALLOW_FILE" ".git/other")) (to-topic) 0 "[PASS]")
+      (vec "shallow: an older merge base found by another path fails"
+           "new a m2; echo a > a; ci a; new t m0; main m2; echo b > b; ci b; g merge -q -m m a; g rev-parse a > .git/shallow; mk big 31 x; ci c" nil (to-topic) 1 "this clone is shallow and lacks the history")
+      (vec "shallow: with the full history the same branch fails on the count" "rm .git/shallow" nil (to-topic) 1 "big has 51 files, limit 50 (20 at ")
+      (vec "shallow: a cut at the merge base itself is fine" "new t m0; main m0; echo x > note; ci a; g rev-parse m0 > .git/shallow" nil (to-topic) 0 "[PASS]")
+      (vec "pr: a merge conflict fails" "new b m0; echo b > near/f1; ci d; main b; new t m0; echo a > near/f1; ci a" nil (to-pr) 1 "does not merge into its base branch: near/f1")
+      (vec "pr: a base other than the trusted ref fails" "main m1" nil (list "--pr" "--base" "m0" "--head" "HEAD" "--trusted" "origin/main") 1 "trusted base branch")
+      (vec "an unknown revision fails" "true" nil (list "--main" "--base" "nope" "--head" "HEAD" "--trusted" "origin/main") 1 "cannot resolve nope")
+      (vec "missing options are a usage error" "true" nil (list "--main") 2 "Usage:")))
+
+  ;; Undoing the split m1. `rv` reverts it on top of m2; `id` is its commit. Before m1, big had 60 files. gate-test.aln
+  ;; covers how the trailers are read and reviewed.
+  (def- rv () -> str "id=$(g rev-parse m1); new work m2; main m2; g revert --no-commit m1; ")
+  (def- revert-cases () -> (list any)
+    (list
+      (vec "revert: unnamed it fails, and the message names the way" (cat (rv) "ci r") nil (to-main) 1 "To undo a split, see Dir-Density-Revert in docs/agents/review.md")
+      (vec "revert: one commit that names the split passes" "splits \"$(g rev-parse m1)\"" nil (to-main) 0 "1 directories may go back to their size before the split")
+      (vec "revert: so does the topic push" "true" nil (to-topic) 0 "may go back to their size")
+      (vec "revert: a pull request gets no exception" "true" nil (to-pr) 1 "big has 60 files, limit 50 (20 at ")
+      (vec "revert: one file more than before the split fails" (cat (rv) "echo x > big/x; ci r; splits $id") nil (to-main) 1 "big has 61 files, limit 60, its size before the split (20 at ")
+      (vec "revert: on a topic push too" "true" nil (to-topic) 1 "big has 61 files, limit 60, its size before the split")
+      (vec "revert: another directory gets no room" (cat (rv) "echo x > full/x; ci r; splits $id") nil (to-main) 1 "full has 51 files, limit 50 (")
+      (vec "revert: a second commit in the push fails" (cat (rv) "ci r; splits $id; echo x > note; ci n") nil (to-main) 1 "must be pushed to main alone")
+      (vec "revert: the topic push of both passes" "true" nil (to-topic) 0 "may go back to their size")
+      (vec "revert: naming it on an empty commit after it fails" (cat (rv) "ci r; ci e; splits $id") nil (to-main) 1 "must be pushed to main alone")
+      (vec "revert: naming it for a commit outside the push fails" (cat (rv) "ci r; echo \"$(g rev-parse m2) $id\" > .git/splits") nil (to-main) 1 "must be pushed to main alone")
+      (vec "revert: two trailers fail" (cat (rv) "ci r; splits $id $id") nil (to-main) 1 "must be pushed to main alone")
+      (vec "revert: a second, empty trailer fails" (cat (rv) "ci r; splits $id ''") nil (to-main) 1 "must be pushed to main alone")
+      (vec "revert: an empty trailer fails" (cat (rv) "ci r; splits ''") nil (to-main) 1 "needs the full id of one commit")
+      (vec "revert: extra words fail" (cat (rv) "ci r; splits \"see $id\"") nil (to-main) 1 "needs the full id of one commit")
+      (vec "revert: they give a topic push no room" "true" nil (to-topic) 1 "big has 60 files, limit 50 (20 at ")
+      (vec "revert: a merge fails, even without growth" "id=$(g rev-parse m1); new side m0; main m2; echo s > s; ci s; g merge -q --no-ff -m m m2; splits $id" nil (to-main) 1 "must be pushed to main alone")
+      (vec "revert: a merge that is the only new commit fails" (cat (rv) "ci r; g reset -q --hard \"$(echo m | g commit-tree 'HEAD^{tree}' -p m2 -p m0)\"; splits $id") nil (to-main) 1 "must be pushed to main alone")
+      (vec "revert: an id that is not an ancestor fails" "new s m0; g rm -q big/f1; ci s; id=$(g rev-parse s); new work m2; main m2; ci r; splits $id" nil (to-main) 1 "is not on main")
+      (vec "revert: and it gives a topic push no room" "id=$(g rev-parse s); mk big 31 z; ci z; splits $id" nil (to-topic) 1 "A push to main will fail")
+      (vec "revert: a short id fails" "new work m2; main m2; ci r; splits \"$(g rev-parse --short m1)\"" nil (to-main) 1 "needs the full id")
+      (vec "revert: a commit that shrank nothing gives no room" (cat (rv) "ci r; splits \"$(g rev-parse m2)\"") nil (to-main) 1 "big has 60 files, limit 50 (20 at ")
+      (vec "revert: a split that was a merge counts from its first parent"
+           "new side m0; mkdir -p full/t; g mv full/f1 full/f2 full/t/; ci s; new work m0; echo q > q; ci q; g merge -q --no-ff -m land side; id=$(g rev-parse HEAD); mk full 1 n; mk full 1 o; ci fill; main HEAD; g rm -q full/n1 full/o1; g mv full/t/f1 full/t/f2 full/; ci r; splits $id"
+           nil (to-main) 0 "[PASS]")))
+
+  ;; Undoing the split while a commit is being made, and commits on top of it.
+  (def- staged-revert-cases () -> (list any)
+    (list
+      (vec "revert: staged, Git's own revert state is enough" (rv) nil (to-index) 0 "add this trailer to the commit: Dir-Density-Revert: ")
+      (vec "revert: staged, one file more than before the split fails" "echo x > big/x; g add -A" nil (to-index) 1 "big has 61 files, limit 60, its size before the split")
+      (vec "revert: staged without that state fails" (cat (rv) "rm -f .git/REVERT_HEAD") nil (to-index) 1 "big has 60 files")
+      (vec "revert: staged, the variable must name a full id" "true" (list (cons "ALIEN_DIR_DENSITY_REVERT" "m1")) (to-index) 1 "needs the full id")
+      (vec "revert: the next commit on that branch only warns" (cat (rv) "ci r; echo x > note; g add -A") nil (to-index) 0 "Earlier commits added them")
+      (vec "revert: but not when it adds to the directory" "echo x > big/x; g add -A" nil (to-index) 1 "big has 61 files")
+      (vec "merge: a count that both parents have only warns"
+           "new p m0; main m0; echo x > full/x; ci a; g tag -f both; echo l > l; ci l; g checkout -q -B q both; echo r > r; ci r; g merge -q --no-commit --no-ff p" nil (to-index) 0 "Earlier commits added them")
+      (vec "merge: a count above one parent fails" "g merge --abort; new p m0; echo x > full/x; ci a; new q m0; echo r > r; ci r; g merge -q --no-commit --no-ff p" nil (to-index) 1 "full has 51 files, limit 50")
+      (vec "merge: a count above both parents fails" "g merge --abort; new a near-a; g merge -q --no-commit --no-ff near-b" nil (to-index) 1 "near has 51 files, limit 50")
+      (vec "merge: with nothing over the limit it passes" "g merge --abort; new p m0; echo l > l; ci l; new q m0; echo r > r; ci r; g merge -q --no-commit --no-ff p" nil (to-index) 0 "[PASS]")))
+
+  ;; The exception list and the gate's own files. `ex LINES` writes a list file with those entries.
+  (def- list-cases () -> (list any)
+    (let ((ex "p=tools/scripts/pre_push; mkdir -p $p; ex() { echo \"(module dir_density (def- split-exceptions () -> (list any) (list $1)))\" > $p/dir_density.aln; }; "))
+      (list
+        (vec "list: introducing the list this check runs with passes" (cat "new work m0; main m0; " ex "ex '(cons \"lib\" \"r\") (cons \"lib/web\" \"r\")'; ci a") nil (to-main) 0 "[PASS]")
+        (vec "list: introducing it with another entry fails" (cat ex "ex '(cons \"tests/regress\" \"r\")'; ci b") nil (to-main) 1 "can only get shorter, new: tests/regress")
+        (vec "list: dropping an entry passes" (cat "new work m0; " ex "ex '(cons \"a\" \"r\") (cons \"b\" \"r\")'; ci a; main HEAD; ex '(cons \"b\" \"r\")'; ci b") nil (to-main) 0 "[PASS]")
+        (vec "list: a new entry fails" (cat ex "main HEAD; ex '(cons \"b\" \"r\") (cons \"c\" \"r\")'; ci c") nil (to-main) 1 "can only get shorter, new: c")
+        (vec "list: a new entry fails when staged" (cat ex "g reset -q --soft HEAD^") nil (to-index) 1 "can only get shorter, new: c")
+        (vec "list: an entry that is not plain text fails" (cat ex "ex '(more-entries)'; ci c") nil (to-main) 1 "cannot read the exception list")
+        (vec "list: turning a gate file into a link fails" (cat ex "echo n > $p/git_changes.aln; ci d; main HEAD; rm $p/git_changes.aln; ln -s ../../../root $p/git_changes.aln; ci e") nil (to-main) 1 "must stay a regular file: tools/scripts/pre_push/git_changes.aln")
+        (vec "list: deleting the gate itself fails" (cat ex "echo n > tools/scripts/check_pre_push.aln; ci d; main HEAD; g rm -q tools/scripts/check_pre_push.aln; ci e") nil (to-main) 1 "forbidden deletion of tools/scripts/check_pre_push.aln")
+        (vec "list: deleting a gate file fails" (cat ex "g rm -q -f $p/dir_density.aln; ci c") nil (to-main) 1 "forbidden deletion of tools/scripts/pre_push/dir_density.aln"))))
+
+  ;; Run every case against the program at `self`. Returns t when all of them hold.
+  (def run-scenarios ((self str)) -> bool (!io !fs-ro !exec !try)
+    (let ((td (sh/mktemp-dir "dir-density-")))
+      (if (not (stringp td))
+        (progn (print "  [FAIL] dir-density: cannot create a temporary directory") nil)
+        (let* ((e (setup td (history))) (cases (append (main-cases) (append (branch-cases) (append (revert-cases) (append (staged-revert-cases) (list-cases))))))
+               (fails (if (equal e "") (run-cases self td cases 0) (report nil "history" e 0))) (_rm (sh/rm-rf td)))
+          (print (if (fx= fails 0) (cat "[PASS] check-dir-density self-test: " (str (len cases)) " cases") (cat "[FAIL] check-dir-density self-test: " (str fails) " failed")))
+          (fx= fails 0))))))

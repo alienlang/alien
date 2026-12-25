@@ -1,0 +1,243 @@
+#!/usr/bin/env alien-run
+;;; tools/scripts/pre_push/check-dir-density.aln -- Keeps every directory at 50 direct tracked files or fewer.
+;;; A change fails when it leaves a directory over the larger of 50 and its count on the comparison commit.
+;;; check_pre_push.aln runs this from the trusted ref, so a change is never judged by its own copy.
+;;; Comparison commit and checked tree, per mode:
+;;;   --main     push to main: the commit main has now (--base), against --head
+;;;   --topic    topic push: the merge base of --trusted and --head (of --base and --head when a branch such as gh-pages
+;;;              shares no history with main), against --head
+;;;   --pr       pull request: the base branch (--base), against the merge of --base and --head. A failed merge fails.
+;;;   --staged   commit: the merge base of --trusted and the commit being made (HEAD plus any MERGE_HEAD), against the index.
+;;;              Only directories that end with more files than some parent has fail. The rest warn, and the push may fail.
+;;; A shallow clone that lacks the history to find the merge base fails.
+;;; Undoing a split: the limit of each directory rises to its count just before the split, and never further. Nothing checks
+;;; which files come back, so the reviewers judge that. This script reads no commit messages: check_pre_push.aln passes each
+;;; `Dir-Density-Revert: VALUE` trailer as `--split COMMIT VALUE`, from the same read that makes it ask for three reviews.
+;;; A push to main must then be that one commit, with one parent and one trailer. A topic push accepts any valid one, and
+;;; --pr accepts none. Before the commit exists, --staged takes the id from REVERT_HEAD or ALIEN_DIR_DENSITY_REVERT.
+;;; Usage: tools/scripts/pre_push/check-dir-density.aln (--main | --topic | --pr) --base REV --head REV --trusted REV
+;;;                                                     [--split COMMIT VALUE]... | --staged --trusted REV | --self-test
+(import sh :as sh)
+(import str :as s)
+(import git_changes :as gc)
+(import dir_density :as dd)
+(import dir_density_test :as ddt)
+
+;; Files of this gate. Losing one, or turning it into a link, would silently switch a check off.
+(def- gate-files () -> (list str)
+  (list "tools/scripts/check_pre_push.aln" "tools/scripts/pre_push/check-dir-density.aln" "tools/scripts/pre_push/dir_density.aln"
+        "tools/scripts/pre_push/dir_density_test.aln" "tools/scripts/pre_push/gate-test.aln" "tools/scripts/pre_push/git_changes.aln"
+        "tools/scripts/pre_push/pure-moves.aln"))
+(def- list-file () -> str "tools/scripts/pre_push/dir_density.aln")
+
+;; True when `x` is an element of `xs`.
+(def- member-p ((x str) (xs (list str))) -> bool (cond ((null xs) nil) ((equal x (car xs)) t) (t (member-p x (cdr xs)))))
+
+;; First `n` paths of a list, comma separated, with the number left out.
+(def- show-paths ((xs (list str)) (n i64) (acc str)) -> str
+  (cond
+    ((null xs) acc)
+    ((fx= n 0) (cat acc " and " (str (len xs)) " more"))
+    (t (show-paths (cdr xs) (fx- n 1) (if (equal acc "") (car xs) (cat acc ", " (car xs)))))))
+
+;; True when a shallow boundary cuts the history of `tips` that `cmp` does not contain ("" for all of it). The real merge
+;; base may then be missing, so whatever Git found instead must not be trusted. A boundary list that cannot be read counts
+;; as a cut.
+(def- any-line-in-p ((ls (list str)) (set (map str bool))) -> bool (cond ((null ls) nil) ((has set (car ls)) t) (t (any-line-in-p (cdr ls) set))))
+(def- line-set ((ls (list str)) (m (map str bool))) -> (map str bool) (if (null ls) m (line-set (cdr ls) (put m (car ls) t))))
+(def- history-cut-p ((tips (list str)) (cmp str)) -> bool (!fs-ro !exec !try)
+  (let ((r (gc/run-git (list "rev-parse" "--is-shallow-repository" "--git-path" "shallow"))))
+    (cond
+      ((not (at r 0)) t)
+      ((s/starts-with (at r 1) "false") nil)
+      (t
+       (let* ((l (gc/run-git (append (list "rev-list") (append tips (if (equal cmp "") nil (list (cat "^" cmp)))))))
+              (cuts (s/split-ws (sh/read-file-or (sh/getenv-or "GIT_SHALLOW_FILE" (cadr (s/split-lines (at r 1)))) ""))))
+         (or (not (at l 0)) (null cuts) (any-line-in-p (s/split-lines (at l 1)) (line-set cuts (make-map)))))))))
+
+;; Merge base of `a` with the commits `bs` (the parents of a commit being made) as #(error commit). The commit is "" when
+;; the histories are unrelated.
+(def- merge-base ((a str) (bs (list str))) -> (vec any) (!fs-ro !exec !try)
+  (let* ((r (gc/run-git (append (list "merge-base" a) bs))) (m (if (at r 0) (s/trim (at r 1)) "")))
+    (cond
+      ((fx> (at r 3) 1) (vec (cat "cannot read the history: " (at r 2)) ""))
+      ((history-cut-p (cons a bs) m)
+       (vec "this clone is shallow and lacks the history needed to find the comparison commit. Run `git fetch --unshallow`, or `git fetch --deepen=N`" ""))
+      (t (vec "" m)))))
+
+;; Resolve what to compare: #(error comparison-commit checked-tree tips). The tree "" is the index. Commits that
+;; `tips` reach and the comparison commit does not are the change.
+(def- no-plan ((msg str)) -> (vec any) (vec msg "" "" nil))
+(def- plan-merge ((base str) (head str)) -> (vec any) (!fs-ro !exec !try)
+  (let ((m (merge-base base (list head))))
+    (if (not (equal (at m 0) ""))
+      (no-plan (at m 0))
+      (let* ((r (gc/run-git (list "merge-tree" "--write-tree" "--name-only" "--no-messages" base head))) (ls (s/split-lines (at r 1))))
+        (cond
+          ((and (at r 0) (pairp ls) (fx>= (len (car ls)) 40)) (vec "" base (car ls) (list head)))
+          ((and (pairp ls) (pairp (cdr ls))) (no-plan (cat "the pull request does not merge into its base branch: " (show-paths (cdr ls) 5 ""))))
+          (t (no-plan (cat "cannot merge the pull request into its base branch: " (at r 2)))))))))
+(def- plan-topic ((base str) (head str) (trusted str)) -> (vec any) (!fs-ro !exec !try)
+  (let* ((m (merge-base trusted (list head))) (m2 (if (and (equal (at m 0) "") (equal (at m 1) "")) (merge-base base (list head)) m)))
+    (cond
+      ((not (equal (at m2 0) "")) (no-plan (at m2 0)))
+      ((equal (at m2 1) "") (no-plan "no common history with the base branch"))
+      (t (vec "" (at m2 1) head (list head))))))
+(def- plan-staged ((head str) (trusted str)) -> (vec any) (!fs-ro !exec !try)
+  (let ((p (gc/run-git (list "rev-parse" "--git-path" "MERGE_HEAD"))))
+    (if (not (at p 0))
+      (no-plan "cannot look for a merge in progress")
+      (let* ((mh (s/split-ws (sh/read-file-or (s/rstrip-nl (at p 1)) ""))) (tips (cons head mh)) (m (merge-base trusted tips)))
+        (vec (at m 0) (if (equal (at m 1) "") head (at m 1)) "" tips)))))
+(def- plan ((mode str) (base str) (head str) (trusted str)) -> (vec any) (!fs-ro !exec !try)
+  (let ((tr (gc/resolve-commit trusted)) (hd (gc/resolve-commit head)) (bs (if (equal mode "--staged") "-" (gc/resolve-commit base))))
+    (cond
+      ((or (equal tr "") (equal hd "") (equal bs "")) (no-plan (cat "cannot resolve " (cond ((equal tr "") trusted) ((equal hd "") head) (t base)))))
+      ((equal mode "--main") (vec "" bs hd (list hd)))
+      ((equal mode "--pr") (if (equal bs tr) (plan-merge bs hd) (no-plan "a pull request must be compared with the trusted base branch")))
+      ((equal mode "--topic") (plan-topic bs hd tr))
+      (t (plan-staged hd tr)))))
+
+;; Why `id` cannot name a split, or "". It must be the full id of a commit that has a parent and that the comparison commit
+;; already contains.
+(def- split-error ((id str) (cmp str)) -> str !exec
+  (cond
+    ((or (equal id "") (not (equal (gc/resolve-commit id) id))) (cat "Dir-Density-Revert needs the full id of one commit, got: " id))
+    ((not (at (gc/run-git (list "merge-base" "--is-ancestor" id cmp)) 0)) (cat "Dir-Density-Revert names " id ", which is not on main before this change"))
+    ((equal (gc/resolve-commit (cat id "^1")) "") (cat "Dir-Density-Revert names " id ", which has no parent"))
+    (t "")))
+
+;; Keep the valid ids of a topic push and warn about the others.
+(def- valid-ids ((splits (list (pair str str))) (cmp str) (acc (list str))) -> (list str) (!io !exec)
+  (if (null splits)
+    (reverse acc)
+    (let* ((id (cdr (car splits))) (e (split-error id cmp)))
+      (if (equal e "") nil (print (cat "[WARN] dir-density: " e ". A push to main will fail")))
+      (valid-ids (cdr splits) cmp (if (equal e "") (cons id acc) acc)))))
+
+;; The splits that this change may undo, as #(error ids).
+(def- split-ids ((mode str) (splits (list (pair str str))) (tips (list str)) (cmp str) (over (list any))) -> (vec any) (!io !exec)
+  (cond
+    ((or (equal mode "--pr") (and (null over) (not (equal mode "--main")))) (vec "" nil))
+    ((equal mode "--staged")
+     (let ((v (s/trim (sh/getenv-or "ALIEN_DIR_DENSITY_REVERT" ""))) (rh (gc/resolve-commit "REVERT_HEAD")))
+       (cond
+         ((not (equal v "")) (vec (split-error v cmp) (list v)))
+         ((or (equal rh "") (not (equal (split-error rh cmp) ""))) (vec "" nil))
+         (t (vec "" (list rh))))))
+    ((null splits) (vec "" nil))
+    ((equal mode "--topic") (vec "" (valid-ids splits cmp nil)))
+    (t
+     (let* ((r (gc/run-git (append (list "rev-list" "--parents") (append tips (list (cat "^" cmp) "--"))))) (ls (s/split-lines (s/trim (at r 1)))) (ps (if (pairp ls) (s/split-ws (car ls)) nil)))
+       (if (not (and (at r 0) (fx= (len ls) 1) (fx= (len ps) 2) (equal (car ps) (car (car splits))) (null (cdr splits))))
+         (vec "undoing a split must be pushed to main alone, as one commit with one parent and one Dir-Density-Revert trailer" nil)
+         (vec (split-error (cdr (car splits)) cmp) (list (cdr (car splits)))))))))
+
+;; Files per directory of a commit, as #(ok counts).
+(def- counts-at ((rev str)) -> (vec any) !exec
+  (let ((r (gc/run-git (list "ls-tree" "-r" "-z" "--name-only" "--full-tree" rev))))
+    (vec (at r 0) (if (at r 0) (dd/count-dirs (gc/split-nul (at r 1)) (make-map)) (make-map)))))
+
+;; Raise the limits to the counts just before each of the splits `ids`, as #(ok over).
+(def- allow-splits ((ids (list str)) (over (list any))) -> (vec any) !exec
+  (if (or (null ids) (null over))
+    (vec t over)
+    (let ((c (counts-at (cat (car ids) "^1"))))
+      (if (at c 0) (allow-splits (cdr ids) (dd/raise-limits over (at c 1) nil)) (vec nil over)))))
+
+;; Directories where the index has more files than some parent of the commit being made, as #(ok set).
+(def- raised-over ((parents (list str)) (acc (map str bool))) -> (vec any) !exec
+  (if (null parents)
+    (vec t acc)
+    (let ((r (gc/read-changes (car parents) "")))
+      (if (at r 0) (raised-over (cdr parents) (dd/growing (dd/net-change (at r 1) (make-map)) acc)) (vec nil acc)))))
+
+;; Judge each directory over its limit. `raised` holds the directories that this commit itself fills further, or nil when all
+;; growth fails. Prints one line per directory and returns the number that fail.
+(def- judge ((over (list any)) (added (map str (list str))) (raised any) (cmp str) (fails i64)) -> i64 !io
+  (if (null over)
+    fails
+    (let* ((o (car over)) (d (at o 0)) (b (at o 1)) (why (dd/exception-reason d b)) (old (and raised (not (has raised d))))
+           (msg (cat d " has " (str (at o 2)) " files, limit " (str (at o 3)) (if (at o 4) ", its size before the split" "") " (" (str b) " at " (sub cmp 0 10) "). Added: "
+                     (show-paths (reverse (get added d)) 5 ""))))
+      (print
+        (cond
+          ((not (equal why "")) (cat "[WARN] dir-density: " msg ". Allowed for now: " why))
+          (old (cat "[WARN] dir-density: " msg ". Earlier commits added them, and a push may fail"))
+          (t (cat "[FAIL] dir-density: " msg ". Put new files in a topic folder below it" (if (at o 4) "" ". To undo a split, see Dir-Density-Revert in docs/agents/review.md")))))
+      (judge (cdr over) added raised cmp (if (or old (not (equal why ""))) fails (fx+ fails 1))))))
+
+;; Text of the exception list at a commit, a tree or the index (""), as #(present text).
+(def- list-text ((rev str)) -> (vec any) !exec
+  (let ((r (gc/run-git (list "show" (cat rev ":" (list-file)))))) (vec (at r 0) (at r 1))))
+
+;; Reject a longer exception list, and a gate file that is deleted or no longer a regular file. Returns the number of failures.
+(def- check-gate-files ((cs (list any)) (cmp str) (tree str) (fails i64)) -> i64 (!io !exec !try)
+  (if (null cs)
+    fails
+    (let* ((c (car cs)) (p (at c 5)))
+      (check-gate-files (cdr cs) cmp tree
+        (cond
+          ((not (member-p p (gate-files))) fails)
+          ((equal (at c 0) "D") (print (cat "[FAIL] dir-density: forbidden deletion of " p)) (fx+ fails 1))
+          ((not (s/starts-with (at c 2) "100")) (print (cat "[FAIL] dir-density: must stay a regular file: " p)) (fx+ fails 1))
+          ((not (equal p (list-file))) fails)
+          (t
+           (let* ((old (list-text cmp)) (new (list-text tree)) (po (if (at old 0) (dd/parse-exceptions (at old 1)) (vec t (dd/own-entries))))
+                  (pn (dd/parse-exceptions (at new 1))) (grown (if (and (at po 0) (at pn 0)) (dd/grown-exceptions (at po 1) (at pn 1) nil) nil)))
+             (cond
+               ((not (and (at new 0) (at po 0) (at pn 0))) (print (cat "[FAIL] dir-density: cannot read the exception list in " p)) (fx+ fails 1))
+               ((pairp grown) (print (cat "[FAIL] dir-density: the exception list can only get shorter, new: " (show-paths grown 5 ""))) (fx+ fails 1))
+               (t fails)))))))))
+
+;; Print one failure and return the exit code.
+(def- fail ((msg str)) -> i64 !io (progn (print (cat "[FAIL] dir-density: " msg)) 1))
+
+;; Run the check in one mode. Any Git read that fails is a failure.
+(def- run-check ((mode str) (base str) (head str) (trusted str) (splits (list (pair str str)))) -> i64 (!io !fs-ro !exec !try)
+  (let* ((pl (plan mode base head trusted)) (cmp (at pl 1)) (tree (at pl 2)))
+    (if (not (equal (at pl 0) ""))
+      (fail (at pl 0))
+      (let* ((rc (gc/read-changes cmp tree)) (cs (at rc 1)) (um (dd/unmerged-paths cs nil)) (c (if (dd/any-added-p cs) (counts-at cmp) (vec t (make-map)))))
+        (cond
+          ((not (and (at rc 0) (at c 0))) (fail (cat "cannot compare with " cmp)))
+          ((pairp um) (fail (cat "unresolved merge conflicts in the index: " (show-paths um 5 ""))))
+          (t
+           (let* ((over (dd/over-limit (at c 1) cs)) (si (split-ids mode splits (at pl 3) cmp over)) (left (if (equal (at si 0) "") (allow-splits (at si 1) over) (vec t nil)))
+                  (used (fx< (len (at left 1)) (len over))) (raised (if (and (equal mode "--staged") (pairp (at left 1))) (raised-over (at pl 3) (make-map)) (vec t nil))))
+             (cond
+               ((not (equal (at si 0) "")) (fail (at si 0)))
+               ((not (and (at left 0) (at raised 0))) (fail "cannot read the commits to compare with"))
+               (t
+                (if used (print (cat "[NOTE] dir-density: " (str (fx- (len over) (len (at left 1)))) " directories may go back to their size before the split " (car (at si 1)))) nil)
+                (if (and used (equal mode "--staged")) (print (cat "[NOTE] dir-density: add this trailer to the commit: Dir-Density-Revert: " (car (at si 1)))) nil)
+                (if (fx> (check-gate-files cs cmp tree (judge (at left 1) (dd/added-by-dir (if (pairp (at left 1)) cs nil) (make-map)) (at raised 1) cmp 0)) 0)
+                  1
+                  (progn (print (cat "[PASS] check-dir-density " mode " (" (sub cmp 0 10) "): " (str (len cs)) " changed file(s)")) 0)))))))))))
+
+;; Read the options into #(mode base head trusted splits), with mode "" for a usage error. A split is (commit . value).
+(def- parse-args ((xs (list str)) (o (vec any))) -> (vec any)
+  (cond
+    ((null xs) o)
+    ((and (member-p (car xs) (list "--main" "--topic" "--pr" "--staged")) (equal (at o 0) "")) (parse-args (cdr xs) (vec (car xs) (at o 1) (at o 2) (at o 3) (at o 4))))
+    ((and (equal (car xs) "--base") (pairp (cdr xs))) (parse-args (cddr xs) (vec (at o 0) (cadr xs) (at o 2) (at o 3) (at o 4))))
+    ((and (equal (car xs) "--head") (pairp (cdr xs))) (parse-args (cddr xs) (vec (at o 0) (at o 1) (cadr xs) (at o 3) (at o 4))))
+    ((and (equal (car xs) "--trusted") (pairp (cdr xs))) (parse-args (cddr xs) (vec (at o 0) (at o 1) (at o 2) (cadr xs) (at o 4))))
+    ((and (equal (car xs) "--split") (pairp (cdr xs)) (pairp (cddr xs)))
+     (parse-args (cdr (cddr xs)) (vec (at o 0) (at o 1) (at o 2) (at o 3) (cons (cons (cadr xs) (car (cddr xs))) (at o 4)))))
+    (t (vec "" "" "" "" nil))))
+
+;; Command line entry point.
+(def xa-cli-main () -> i64 (!io !fs-ro !fs !exec !try)
+  (let* ((args (cdr (sys-argv))) (o (parse-args args (vec "" "" "HEAD" "" nil))) (mode (at o 0)))
+    (cond
+      ((and (pairp args) (equal (car args) "--self-test"))
+       (cond
+         ((not (dd/run-self-test)) (fail "the pure rule failed its self-test"))
+         ((ddt/run-scenarios (car (sys-argv))) 0)
+         (t 1)))
+      ((or (equal mode "") (equal (at o 3) "") (and (equal (at o 1) "") (not (equal mode "--staged"))))
+       (print-err (cat "Usage: check-dir-density.aln (--main | --topic | --pr) --base REV --head REV --trusted REV [--split COMMIT VALUE]..."
+                       " | --staged --trusted REV | --self-test"))
+       2)
+      (t (run-check mode (at o 1) (at o 2) (at o 3) (at o 4))))))

@@ -43,7 +43,8 @@ lives in [`AGENTS.md`](../AGENTS.md), the [role briefs](../AGENTS.md#role-playbo
   oracles/pins/budgets/proofs/source gated) and push invariants are enforced before push via
   `make check-pre-push` and `.githooks/pre-push` (`make install-hooks`; ready-to-copy base-controlled
   `pull_request_target` GitHub Actions template in
-  [`tools/ci/pre-push-gate.yml`](../tools/ci/pre-push-gate.yml) pending maintainer activation).
+  [`tools/ci/pre-push-gate.yml`](../tools/ci/pre-push-gate.yml) pending maintainer activation). The same gate
+  stops [directories from growing past 50 files](agents/review.md).
 - **Algorithmic Complexity (Big-O) gate:** Every adversarial code review explicitly audits diffs for avoidable asymptotic inefficiencies (`O(n^2) -> O(n)`, `O(n log n) -> O(n)`, `O(n) -> O(log n)`, and `O(n) -> O(1)`), rejecting quadratic string/buffer rebuilds, linear scans over lookup data, unnecessary full sorts, and missed `O(1)` structures unless justified for tiny fixed `n`.
 - **Two-speed performance iteration:** During active optimization blitzes, intermediate commits use lightweight diff reviews plus fast oracle, sanitizer, and benchmark checks; once a wave reaches its performance target, the consolidated state goes through full 3-model adversarial certification and proof gates.
 - **Workstream maturation sprints:** Maturation waves pair two coordinated tracks in parallel: a multi-provider adversarial audit hunting correctness, security, edge-case, proof, and documentation holes alongside a performance-optimization swarm that automatically winds down on diminishing returns, ending with a dedicated benchmark and documentation refresh.

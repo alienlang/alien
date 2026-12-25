@@ -1871,8 +1871,8 @@
   -> i64 (!io !fs !fs-ro !exec !try)
   (let* ((args (list "--trusted-mode" "--trusted-scripts-dir" root "--files" "bench/verify/check-lean-extraction.aln"))
          (error "duplicate or unknown suite: extra")
-         (helper (cat src "\n(def- unused () -> (list str) (list \"extra\" \"bench/verify/ExtraExtracted.lean\" "
-                      "\"lib/asn1_checked.aln\" \"bench/verify/extra_roots.txt\"))\n"))
+         (helper (cat src "\n(def- unused () -> (list str) (list \"extra\" \"bench/verify/extra/ExtraExtracted.lean\" "
+                      "\"lib/asn1_checked.aln\" \"bench/verify/extra/extra_roots.txt\"))\n"))
          (unused (cat src "\n(def- manifest-unused () -> (list CheckEntry) (list\n" entry "))\n"))
          (cases (list (vec helper args error "unused helper literals cannot register extra")
                       (vec unused args error "unreachable suite-entry cannot register extra")
@@ -1930,13 +1930,14 @@
   -> i64 (!io !fs !fs-ro !exec !try)
   (let* ((sc (sh/path-join wt "bench/verify/check-lean-extraction.aln")) (src (read-file sc))
          (table (sh/path-join wt "bench/verify/extraction_manifest.txt"))
-         (spec "bench/verify/extra_roots.txt") (out "bench/verify/ExtraExtracted.lean")
+         (spec "bench/verify/extra/extra_roots.txt") (out "bench/verify/extra/ExtraExtracted.lean")
          (anchor "    (suite-entry \"asn1-checked\"")
          (entry (cat "    (suite-entry \"extra\" \"roots\" \"-\"\n      (list \"" out "\")\n"
                      "      (list \"lib/asn1_checked.aln\" \"" spec "\") nil)\n"))
          (_sc (write-file sc (replace-once src anchor (cat entry anchor))))
          (_tab (write-file table (cat (read-file table) "extra|roots|" spec "|-\n")))
          (row (cat "ExtraExtracted|" out "|lib/asn1_checked.aln|asn1_checked/get-u8\n"))
+         (_dir (sh/mkdir-p (sh/path-join wt "bench/verify/extra")))
          (_spec (write-file (sh/path-join wt spec) row))
          (gen (gate-run wt env (sh/path-join wt "build/alien-run") (sh/path-join wt "lib") sc
                 (list "--suite" "extra" "--update")))
