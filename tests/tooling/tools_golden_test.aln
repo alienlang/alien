@@ -532,6 +532,9 @@
                        "  (print (probe-lines (str/split-lines (read-file (cadr (sys-argv))))"
                        "           nil))"
                        "  0)\n") "\n")))
+    (sys-mkdir (sh/path-join work "sync_doc_checks"))
+    (write-file (sh/path-join work "sync_doc_checks/tables.aln")
+      (read-file (sh/path-join root "tools/scripts/sync_doc_checks/tables.aln")))
     (write-file drv
       (cat (s/replace-all src "(def xa-cli-main" "(def probe-old-main") "\n" main))
     (write-file docs (tg-html-docs (tg-html-cases) nil))
