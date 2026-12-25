@@ -1,6 +1,7 @@
 ;;; Decode throughput and pre-allocation rejection gates. Timing is best of five runs.
 (import zstd :as z)
 (import zstd_huff :as zh)
+(import zstd_wksp :as zw)
 (import lz4 :as l)
 (import compress_bytes :as b)
 (import result :as r)
@@ -74,8 +75,42 @@
          ;; Single-seq frame with l=0, RLE OF=2 (v = 4 + 2 = 6 -> dist = 3), RLE ML=0 (m = 3):
          (fr256 (hex "28b52ffd00383d000000015400020006"))
          (ok-d256 (and (fx= (len d256m) 268435456)
-                       (match (z/decompress-dict fr256 d256m 1024 131072) ((r/Ok v) (equal v "DEF")) (_ nil)))))
-    (and ok-huff ok-grow64m ok-d256)))
+                       (match (z/decompress-dict fr256 d256m 1024 131072) ((r/Ok v) (equal v "DEF")) (_ nil))))
+         ;; Round-4 Neon LOW-1 + Round-6/7/8 Opus/Sol: `zw/wksp-four-x1-d9!` with `lbase = 134217720` (`2^27 - 8`),
+         ;; exact `256 MiB` `u8-vec` ceiling (`lbase = 268435300, n = 28 -> end-off = 268435328`), AND `256 MiB` input
+         ;; (`p = 268435446, end = 268435456 == 2^28` with 1-byte `0x7f` streams forcing `quad4-tails-u8` -> `u8-tail-loop` -> `f/bits-at` on `end`):
+         (hdr9 (cat (bytes-byte 200) (b/repeat-byte 0 32) (hex "9876543210")))
+         (ok-d9-hi (bind ((tr9 zh/Huff) (hp9 i64)) (zh/read-huff hdr9 0 (len hdr9))
+                     (let ((ht9 (zh/huff-tab tr9)))
+                       (if (or (fx< hp9 0) (null ht9))
+                         nil
+                         (let* ((st8 (cat (b/repeat-byte 0 7) (bytes-byte 128)))
+                                (sw (cat "X" (hex "080008000800") st8 st8 st8 st8))
+                                (st1 (bytes-byte 127))
+                                (sw1 (cat "X" (hex "010001000100") st1 st1 st1 st1))
+                                (b9 (zw/wksp-four-x1-d9! sw 1 (len sw) ht9 28 134217720 (u8-vec-make 134217764 255)))
+                                (b28 (zw/wksp-four-x1-d9! sw 1 (len sw) ht9 28 268435300 (u8-vec-make 268435456 255)))
+                                ((sb30 !strbuf) (strbuf-push-backref! (strbuf-push-byte! (strbuf-new 268435456) 65) 1 268435444))
+                                (s-big (strbuf-to-str (strbuf-push-str! sb30 sw1)))
+                                (b30 (zw/wksp-four-x1-d9! s-big 268435446 268435456 ht9 24 0 (u8-vec-make 256 255)))
+                                (sym0 (fxand (fxshr (i32-vec-ref ht9 0) 8) 255))
+                                (sym1 (fxand (fxshr (i32-vec-ref ht9 256) 8) 255)))
+                           (and (not (fx= sym0 sym1))
+                                (fx>= (u8-vec-len b9) 134217876)
+                                (fx= (u8-vec-ref b9 6) 255)
+                                (fx= (u8-vec-ref b9 134217720) sym0)
+                                (fx= (u8-vec-ref b9 134217734) sym0)
+                                (fx= (u8-vec-ref b9 134217747) sym0)
+                                (fx= (u8-vec-len b28) 268435456)
+                                (fx= (u8-vec-ref b28 0) 255)
+                                (fx= (u8-vec-ref b28 268435300) sym0)
+                                (fx= (u8-vec-ref b28 268435327) sym0)
+                                (fx= (u8-vec-len b30) 256)
+                                (fx= (u8-vec-ref b30 0) sym1)
+                                (fx= (u8-vec-ref b30 18) sym1)
+                                (fx= (u8-vec-ref b30 23) sym1)
+                                (fx= (u8-vec-ref b30 24) 255))))))))
+    (and ok-huff ok-grow64m ok-d256 ok-d9-hi)))
 
 ;; A tiny multi-block stream must stop at a custom cap before any RLE regeneration.
 (def zstd-scale () -> str !io

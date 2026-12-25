@@ -251,6 +251,7 @@
           (cons t hit)
           (cons nil fallback))))))
 
+;; Scans ldd output lines for the resolved libzstd shared object path.
 (def- find-ldd-zstd ((lines (list str))) -> str
   (cond
     ((null lines) "")
@@ -308,6 +309,76 @@
          "aarch64_o2_bytes" (len (sh/read-file-or a64-o2 ""))
          "wasm32_wasi_o2_strip_bytes" (len (sh/read-file-or w32-o2 "")))))
 
+;; Maximum / minimum sample in non-empty `(vec i64)` (returns `-1` on empty).
+(def- vec-max-i64 ((v vec) (i i64) (n i64) (acc i64)) -> i64
+  (if (fx>= i n) acc
+    (let ((x (at v i)))
+      (vec-max-i64 v (fx+ i 1) n (if (and (fixnump x) (fx> x acc)) x acc)))))
+
+(def- vec-min-i64 ((v vec) (i i64) (n i64) (acc i64)) -> i64
+  (if (fx>= i n) acc
+    (let ((x (at v i)))
+      (vec-min-i64 v (fx+ i 1) n (if (and (fixnump x) (fx< x acc)) x acc)))))
+
+;; True when every workload median beats or ties both C libzstd arms (`>= 1.00x`).
+(def- all-workloads-median-win? ((rows (list (map str any)))) -> bool
+  (if (null rows)
+    t
+    (let* ((r (car rows))
+           (rd (get-or r "alien_vs_dctx_ratio" 0.0))
+           (ra (get-or r "alien_vs_alloc_ratio" 0.0)))
+      (and (f64p rd) (f64p ra) (not (f64< rd 1.0)) (not (f64< ra 1.0))
+           (all-workloads-median-win? (cdr rows))))))
+
+;; True when every workload's Alien sample range lies strictly below both C arms (`max(alien) < min(c)`).
+(def- all-workloads-non-overlapping? ((rows (list (map str any)))) -> bool
+  (if (null rows)
+    t
+    (let* ((r (car rows))
+           (sa (get r "alien_samples_ns"))
+           (sd (get r "libzstd_dctx_samples_ns"))
+           (sl (get r "libzstd_alloc_samples_ns")))
+      (and (vecp sa) (vecp sd) (vecp sl)
+           (fx> (vec-len sa) 0) (fx> (vec-len sd) 0) (fx> (vec-len sl) 0)
+           (let* ((amax (vec-max-i64 sa 1 (vec-len sa) (at sa 0)))
+                  (dmin (vec-min-i64 sd 1 (vec-len sd) (at sd 0)))
+                  (lmin (vec-min-i64 sl 1 (vec-len sl) (at sl 0))))
+             (and (fx> amax 0) (fx< amax dmin) (fx< amax lmin)
+                  (all-workloads-non-overlapping? (cdr rows))))))))
+
+;; Classifies suite status: `"ok"` (9/9 non-overlapping sample wins), `"median-win"` (9/9 median wins with sample overlap), else `"active-wip"`.
+(def- suite-status ((rows (list (map str any)))) -> str
+  (cond
+    ((not (all-workloads-median-win? rows)) "active-wip")
+    ((all-workloads-non-overlapping? rows) "ok")
+    (t "median-win")))
+
+;; Formats `rows` as 4-space-indented one-line compact JSON objects.
+(def- encode-shallow-rows ((rows (list any)) (acc (list str))) -> (list str)
+  (if (null rows)
+    (reverse acc)
+    (let ((comma (if (null (cdr rows)) "" ",")))
+      (encode-shallow-rows (cdr rows) (cons (cat "    " (json/encode (car rows)) comma) acc)))))
+
+;; Formats `doc` in canonical 30-line shallow-compact JSON (`map-keys` sorted, 1-line `workloads` items).
+(def- encode-shallow-doc ((doc (map str any)) (rows (list any))) -> str
+  (let* ((ks (map-keys doc))
+         (step (lambda (self rem acc)
+                 (if (null rem)
+                   (reverse acc)
+                   (let* ((k (car rem))
+                          (comma (if (null (cdr rem)) "" ","))
+                          (pfx (cat "  " (json/encode k) ": ")))
+                     (if (equal k "workloads")
+                       (funcall self self (cdr rem)
+                         (cons (cat "  ]" comma)
+                               (append (reverse (encode-shallow-rows rows nil))
+                                       (cons (cat pfx "[") acc))))
+                       (funcall self self (cdr rem)
+                         (cons (cat pfx (json/encode (get doc k)) comma) acc)))))))
+         (lines (funcall step step ks nil)))
+    (cat "{\n" (string-join lines "\n") "\n}\n")))
+
 ;; Compiles workers, runs interleaved pinned rounds, and optionally writes JSON results.
 (def- run-bench ((repo str) (cpu str) (rounds i64) (iters i64) (warmup i64) (out-json str)) -> i64 (!io !fs-ro !fs !exec !try)
   (let ((alien (cat repo "/build/alien"))
@@ -346,7 +417,18 @@
                (print (cat "# load_after=" la))
                (if (fx> (len out-json) 0)
                  (let* ((sizes (measure-binary-sizes alien (cat repo "/lib") dir))
-                        (doc (map "schema" 1 "suite" "zstd" "status" "active-wip"
+                        (st (suite-status rows))
+                        (git-bin (sh/which "git"))
+                        (gsha0 (if (stringp git-bin)
+                                 (let ((gr (sh/exec-cmd (list git-bin "-C" repo "rev-parse" "--short=10" "HEAD") "")))
+                                   (if (fx= (at gr 0) 0) (s/trim (at gr 1)) "unknown"))
+                                 "unknown"))
+                        (gdirty (and (stringp git-bin) (not (equal gsha0 "unknown"))
+                                     (let ((sr (sh/exec-cmd (list git-bin "-C" repo "status" "--porcelain") "")))
+                                       (and (fx= (at sr 0) 0) (fx> (len (s/trim (at sr 1))) 0)))))
+                        (gsha (if gdirty (cat gsha0 "-dirty") gsha0))
+                        (doc (map "schema" 1 "suite" "zstd" "status" st
+                                  "timed_git_commit" gsha
                                   "timing_method" "in-process monotonic ns (balanced 3-arm rotated interleaved rounds pinned via taskset)"
                                   "cpu" (proc-field (s/split-lines (sh/read-file-or "/proc/cpuinfo" "")) "model name")
                                   "cpu_pin" cpu "rounds" rounds "iters" iters "warmup" warmup
@@ -356,7 +438,7 @@
                                   "load_before" lb "load_after" la
                                   "binary_sizes" sizes
                                   "workloads" (apply vec rows))))
-                   (if (not (sh/write-atomic out-json (cat (json/encode-pretty doc) "\n") 420))
+                   (if (not (sh/write-atomic out-json (encode-shallow-doc doc rows) 420))
                      (error (cat "failed to write " out-json))
                      (print (cat "[OK] wrote " out-json))))
                  nil)
