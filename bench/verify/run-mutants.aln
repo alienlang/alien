@@ -91,10 +91,15 @@
 (def- read-input ((path str)) -> str (!fs-ro !try)
   (if (suite-file? path) (sh/read-file-or path "") ""))
 
+;; Where a library file is stored today, or "" when the lookup refuses it (a link, or two candidates), so that the
+;; caller reports a missing input instead of stopping with a backtrace.
+(def- located ((rel str)) -> str (!fs-ro !try)
+  (let ((r (xa-try (lambda () (mp/locate "." rel))))) (if (eq (at r 0) 'ok) (at r 1) "")))
+
 ;; Wire uses an import-only entry. Do not let a sibling file shadow lib/ in staging.
 (def- sources ((libs (list str)) (dir str) (acc (map str str))) -> (map str str) (!fs-ro !try)
   (if (null libs) acc
-    (let* ((file (car libs)) (body (read-input (mp/locate "." (cat "lib/" file)))) (sibling (sh/path-join dir file)))
+    (let* ((file (car libs)) (body (read-input (located (cat "lib/" file)))) (sibling (sh/path-join dir file)))
       (if (or (equal body "") (and (not (equal dir "lib"))
                                (or (fs/symlink-ancestor-p sibling nil) (sh/file-p sibling))))
         (make-map)
@@ -103,13 +108,13 @@
 ;; Follow the engine's normalized imports once per module, without expanding the editable file set.
 (def- check-imports ((todo (list str)) (dir str) (seen (map str bool))) -> str (!fs-ro !try)
   (if (null todo) ""
-    (let* ((file (car todo)) (path (mp/locate "." (cat "lib/" file))) (sibling (sh/path-join dir file)))
+    (let* ((file (car todo)) (rel (cat "lib/" file)) (sibling (sh/path-join dir file)))
       (cond
         ((has seen file) (check-imports (cdr todo) dir seen))
         ((and (not (equal dir "lib")) (or (fs/symlink-ancestor-p sibling nil) (sh/file-p sibling)))
          (cat "shadowed import: " sibling))
-        (t (let ((body (read-input path)))
-             (if (equal body "") (cat "missing or linked import: " path)
+        (t (let ((body (read-input (located rel))))
+             (if (equal body "") (cat "missing or linked import: " rel)
                (check-imports (append (vm/extract-aln-imports body) (cdr todo)) dir (put seen file t)))))))))
 
 ;; Keep the mandatory shared prelude and allow at most one explicit extraction mode.
@@ -155,7 +160,7 @@
 (def- check-suite ((e Entry) (suite vm/MutantSuite)) -> str (!fs-ro !try)
   (let* ((key (Entry-key e)) (dir (directory e)) (ms (vm/MutantSuite-mutants suite))
          (wire (equal key "wire")) (mod (vm/MutantSuite-extracted-mod suite))
-         (src (if wire (cat dir "WireCheckedExtracted.entry.aln") (mp/locate "." (cat "lib/" (Entry-name e) ".aln"))))
+         (src (if wire (cat dir "WireCheckedExtracted.entry.aln") (located (cat "lib/" (Entry-name e) ".aln"))))
          (proof (vm/MutantSuite-proof-file suite)) (roots (cat dir key "_roots.txt"))
          (libs (vm/MutantSuite-copy-libs suite)) (guard (coverage key))
          (expected-libs (cond (wire (list "result.aln" "wasm_checked.aln" "hpack_checked.aln"))
