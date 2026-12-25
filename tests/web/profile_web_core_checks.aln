@@ -1,0 +1,273 @@
+;;; tests/web/profile_web_core_checks.aln -- Pure checks of bench/web/profile_web_core.aln, run by profile_web_test.aln with
+;;; --caps none: READY lines whole and in pieces of any size, workload names and arguments, /proc fields, the summary of
+;;; strace, stat rows, process trees, the saved list of processes, and the ranking of perf samples.
+;;; Usage: build/alien --lib-dir lib --lib-dir bench/web --strict-types -O2 --caps none \
+;;;          --file tests/web/profile_web_core_checks.aln --run main
+
+(import profile_web_core :as core)
+
+(type StrList (list str))
+(type Procs (list core/Proc))
+
+;; Raise with the name of the first check that fails.
+(def- ok ((what str) (cond-p bool)) -> bool
+  (or cond-p (error (cat "FAIL profile_web_core_checks: " what))))
+
+;; READY fields as text, or "nil".
+(def- ready-text ((line str) (mode str)) -> str
+  (let ((r (core/parse-ready line mode)))
+    (if (null r) "nil" (cat (str (core/ready-port r)) "," (core/ready-svc r) "," (core/ready-hash r)))))
+
+(def- check-ready () -> bool
+  (progn
+    (ok "READY at the start" (equal (core/ready-line "READY 80\n") "READY 80"))
+    (ok "READY after other lines" (equal (core/ready-line "warn\n\nREADY 81 7 9\nREADY 82\n") "READY 81 7 9"))
+    (ok "a READY line without its newline is not complete" (null (core/ready-line "warn\nREADY 8")))
+    (ok "no READY line" (and (null (core/ready-line "")) (null (core/ready-line "x READY 80\nREADYX 80\n ready 80\n"))))
+    (ok "HTTP needs only a port" (equal (ready-text "READY 80" "w1") "80,,"))
+    (ok "W3 ids" (equal (ready-text "READY 80 17 18446744073709551615\r" "w3") "80,17,18446744073709551615"))
+    (ok "W3 without ids" (and (equal (ready-text "READY 80" "w3") "nil") (equal (ready-text "READY 80 17" "w3") "nil")))
+    (ok "W3 with a malformed id" (equal (ready-text "READY 80 17 -p" "w3") "nil"))
+    (ok "the service id is a uint32"
+      (and (equal (ready-text "READY 80 4294967295 9" "w3") "80,4294967295,9") (equal (ready-text "READY 80 4294967296 9" "w3") "nil")
+           (equal (ready-text "READY 80 9999999999 9" "w3") "nil") (equal (ready-text "READY 80 10000000000 9" "w3") "nil")
+           (equal (ready-text "READY 80 0 0" "w3") "80,0,0") (equal (ready-text "READY 80 00004294967295 9" "w3") "80,00004294967295,9")))
+    (ok "the schema hash is a uint64"
+      (and (equal (ready-text "READY 80 17 18446744073709551616" "w3") "nil") (equal (ready-text "READY 80 17 18446744073709551609" "w3") "80,17,18446744073709551609")
+           (equal (ready-text "READY 80 17 99999999999999999999" "w3") "nil") (equal (ready-text "READY 80 17 100000000000000000000" "w3") "nil")
+           (equal (ready-text "READY 80 17 9999999999999999999" "w3") "80,17,9999999999999999999")))
+    (ok "ports" (and (equal (ready-text "READY 65535" "w1") "65535,,") (equal (ready-text "READY 65536" "w1") "nil")
+                     (equal (ready-text "READY 0" "w1") "nil") (equal (ready-text "READY -1" "w1") "nil")
+                     (equal (ready-text "READY" "w1") "nil") (equal (ready-text "READY 80x" "w1") "nil")
+                     (equal (ready-text "READY 99999999999999999999999" "w1") "nil")))))
+
+;; Result of feeding the chunks of a log to scan-ready: the READY line, or "nil" and the unfinished line.
+(def- scan-from ((chunks StrList) (tail core/Tail)) -> str
+  (if (null chunks)
+    (cat "nil:" (core/tail-text tail))
+    (let* ((r (core/scan-ready tail (car chunks))) (line (car r)))
+      (if (null line) (scan-from (cdr chunks) (cdr r)) line))))
+
+;; The same from the start of a log.
+(def- scan-text ((chunks StrList)) -> str
+  (scan-from chunks (core/no-tail)))
+
+;; Pieces of n bytes of a text from i on; the last one can be shorter.
+(def- pieces ((s str) (i i64) (n i64) (acc StrList)) -> StrList
+  (let ((end (fx+ i n)))
+    (if (fx>= end (len s)) (reverse (cons (sub s i (len s)) acc)) (pieces s end n (cons (sub s i end) acc)))))
+
+;; True when a log gives the expected READY line whole, in pieces of each size, and to ready-line.
+(def- same-line-p ((log str) (line str) (sizes (list i64))) -> bool
+  (if (null sizes)
+    (and (equal (core/ready-line log) line) (equal (scan-text (list log)) line))
+    (and (equal (scan-text (pieces log 0 (car sizes) nil)) line) (same-line-p log line (cdr sizes)))))
+
+;; True when a log gives the expected READY line for every split into two pieces at or after byte i.
+(def- same-splits-p ((log str) (line str) (i i64)) -> bool
+  (or (fx> i (len log))
+      (and (equal (scan-text (list (sub log 0 i) (sub log i (len log)))) line) (same-splits-p log line (fx+ i 1)))))
+
+;; Text of n blanks, for a power of two.
+(def- blanks ((n i64)) -> str
+  (if (fx<= n 1) " " (let ((half (blanks (fx/ n 2)))) (cat half half))))
+
+;; Text of n bytes "x", for a power of two.
+(def- xs ((n i64)) -> str
+  (if (fx<= n 1) "x" (let ((half (xs (fx/ n 2)))) (cat half half))))
+
+(def- check-scan () -> bool
+  (progn
+    (ok "a line in one piece" (equal (scan-text (list "warn\nREADY 80\nREADY 81\n")) "READY 80"))
+    (ok "a line in pieces" (equal (scan-text (list "warn\nRE" "" "ADY 8" "0" "\nmore")) "READY 80"))
+    (ok "only the unfinished line is kept" (equal (scan-text (list "a\nb\nc" "d\ne")) "nil:e"))
+    (ok "a line without its newline is not complete" (equal (scan-text (list "READY 80")) "nil:READY 80"))
+    (ok "READY in the middle of a line" (equal (scan-text (list "not " "READY 80\n" "x")) "nil:x"))
+    (ok "a long line that is no READY line stays another line" (equal (scan-text (list (xs 8192) "READY 80\n" "READY 81\n")) "READY 81"))
+    (ok "6 bytes of such a line are kept" (equal (scan-text (list "xx" (xs 8192) (xs 8192))) "nil:xxxxxx"))
+    (ok "every split of a short log"
+      (and (same-splits-p "warn\nREADYX\nREADY 80\nREADY 81\n" "READY 80" 0) (same-splits-p "READY   x42\nREADY 42\n" "READY   x42" 0)
+           (same-splits-p "READY \nREADY 42\n" "READY " 0) (same-splits-p "x\n\nREADY 70000\nREADY 42\n" "READY 70000" 0)))
+    (check-long-line 4096 (list 1 2 5 6 7 4095 4096 4097))
+    (check-long-line 131072 (list 4096 65535 65536 65537))))
+
+;; A malformed READY line with n blanks in front of its port stays malformed and hides the next line, in pieces of any size
+;; and also when it is cut right in front of the digits.
+(def- check-long-line ((n i64) (sizes (list i64))) -> bool
+  (let* ((gap (cat "READY " (blanks n))) (junk (cat gap "x42")) (large (cat gap "70000")) (good (cat gap "80")) (next "\nREADY 42\n"))
+    (ok "a long malformed line in pieces" (same-line-p (cat "warn\n" junk next) junk sizes))
+    (ok "a long line with a large port in pieces" (same-line-p (cat large next) large sizes))
+    (ok "a long line with only blanks in pieces" (same-line-p (cat gap next) gap sizes))
+    (ok "a long complete line in pieces" (same-line-p (cat good next) good sizes))
+    (ok "a cut in front of the digits"
+      (and (equal (scan-text (list (cat gap "x") (cat "42" next))) junk) (equal (scan-text (list (cat gap "7") "0000" next)) large)))
+    (ok "the long line has no port" (and (equal (ready-text junk "w1") "nil") (equal (ready-text large "w1") "nil") (equal (ready-text good "w1") "80,,")))))
+
+;; Mode, clients and requests of a workload name, or "nil".
+(def- spec-text ((name str)) -> str
+  (let ((w (core/workload-spec name)))
+    (if (null w) "nil" (string-join (list (core/workload-mode w) (str (core/workload-clients w)) (str (core/workload-reqs w))) " "))))
+
+;; Load generator arguments behind a READY line.
+(def- load-text ((mode str) (line str)) -> str
+  (let ((r (core/parse-ready line mode))) (if (null r) "nil" (string-join (core/loadgen-args mode r 32 1000) " "))))
+
+(def- check-workloads () -> bool
+  (progn
+    (ok "w1" (equal (spec-text "w1") "w1 64 500"))
+    (ok "w3" (equal (spec-text "W3") "w3 32 1000"))
+    (ok "w4" (equal (spec-text "w4") "w4 32 100"))
+    (ok "w8 and w8a" (and (equal (spec-text "w8") "w8 64 500") (equal (spec-text "W8A") "w8 64 500")))
+    (ok "invalid names" (and (equal (spec-text "w2") "nil") (equal (spec-text "") "nil") (equal (spec-text "w1 ") "nil")
+                             (equal (spec-text "-h") "nil")))
+    (ok "first unknown workload" (and (null (core/unknown-workload (list "w1" "w8a"))) (equal (core/unknown-workload (list "w1" "w9" "x")) "w9")))
+    (ok "first unknown target" (and (null (core/unknown-target (list "alien" "c"))) (equal (core/unknown-target (list "c" "go")) "go")))
+    (ok "server modes"
+      (and (equal (core/server-mode "w1" "alien") "http") (equal (core/server-mode "w3" "c") "alnr") (equal (core/server-mode "w4" "c") "http")
+           (equal (core/server-mode "w8" "alien") "kv") (equal (core/server-mode "w8" "c") "http")))
+    (ok "HTTP load arguments" (equal (load-text "w1" "READY 80 17 99") "w1 80 32 1000"))
+    (ok "W3 load arguments" (equal (load-text "w3" "READY 80 17 99") "w3 80 32 1000 17 99"))
+    (ok "request factor" (and (fx= (core/parse-scale "7") 7) (fx= (core/parse-scale "0") 3) (fx= (core/parse-scale "x") 3)
+                              (fx= (core/parse-scale "-1") 3) (fx= (core/parse-scale "9999999") 3)))))
+
+(def- status-text () -> str
+  (cat "Name:\tVmHWM: 1\nState:\tS (sleeping)\nTracerPid:\t4711\nVmPeak:\t  9 kB\nVmHWM:\t    6832 kB\nVmRSS:\t    6000 kB\n"
+       "Threads:\t8\nvoluntary_ctxt_switches:\t15\nnonvoluntary_ctxt_switches:\t2\n"))
+
+(def- check-proc-files () -> bool
+  (progn
+    (ok "status lines keep their text and order"
+      (equal (core/status-lines (status-text))
+        (list "[proc/status] VmHWM:\t    6832 kB" "[proc/status] VmRSS:\t    6000 kB" "[proc/status] Threads:\t8"
+              "[proc/status] voluntary_ctxt_switches:\t15" "[proc/status] nonvoluntary_ctxt_switches:\t2")))
+    (ok "io lines"
+      (equal (core/io-lines "rchar: 10\nwchar: 20\nsyscr: 3\nsyscw: 4\nread_bytes: 5\nwrite_bytes: 6\ncancelled_write_bytes: 0\n")
+        (list "[proc/io] rchar: 10" "[proc/io] wchar: 20" "[proc/io] syscr: 3" "[proc/io] syscw: 4")))
+    (ok "a process that is gone has no lines" (and (null (core/status-lines "")) (null (core/io-lines ""))))
+    (ok "tracer" (and (fx= (core/tracer-pid (status-text)) 4711) (fx= (core/tracer-pid "TracerPid:\t0\n") 0) (fx= (core/tracer-pid "") 0)
+                      (fx= (core/tracer-pid "Name:\tTracerPid: 5\n") 0)))
+    (ok "chomp" (and (equal (core/chomp "a\nb\r\n\n") "a\nb") (equal (core/chomp "\n") "") (equal (core/chomp "") "") (equal (core/chomp "a\n ") "a\n ")))
+    (ok "summary of strace with errors" (core/strace-summary-p (summary-of "100.00    0.000804          25        32         2 total\n")))
+    (ok "summary of strace without errors" (core/strace-summary-p (summary-of "100.00    0.000000           0         1           total\n")))
+    (ok "blank lines behind the summary" (core/strace-summary-p (cat (summary-of "100.00    0.000804          25        32         2 total\n") "\n  \n")))
+    (ok "text that ends in total is no summary"
+      (and (not (core/strace-summary-p "")) (not (core/strace-summary-p "total\n")) (not (core/strace-summary-p "incomplete: no total"))
+           (not (core/strace-summary-p "incomplete: no total\n")) (not (core/strace-summary-p (summary-of "incomplete: no total\n")))))
+    (ok "a summary without its total" (not (core/strace-summary-p (summary-of ""))))
+    (ok "the total needs the rule in front of it"
+      (and (not (core/strace-summary-p "100.00    0.000804          25        32         2 total\n"))
+           (not (core/strace-summary-p "% time\n100.00    0.000804          25        32         2 total\n"))
+           (not (core/strace-summary-p "------ -----\n100.00    0.000804          25        32         2 total\n"))
+           (not (core/strace-summary-p "------ ----------- ----------- --------- ----x---- -----\n100.00    0.000804          25        32         2 total\n"))))
+    (ok "each word of the total counts"
+      (null (good-totals
+              (list "100.00 0.000804 25 32 2 totals" "100.00 0.000804 25 32 2 subtotal" "100.00 0.000804 25 32 2" "100.00 0.000804 25 total"
+                    "100.00 0.000804 25 32 2 1 total" "100 0.000804 25 32 2 total" "x 0.000804 25 32 total" ".00 0.000804 25 32 total"
+                    "100. 0.000804 25 32 total" "100.0.0 0.000804 25 32 total" "100.00 804 25 32 total" "100.00 0.00x 25 32 total"
+                    "100.00 0.000804 2.5 32 total" "100.00 0.000804 25 -32 total" "100.00 0.000804 25 32 x total" "100.00 0.000804 25 32 total 2"))))))
+
+;; Output of strace -c with another last line.
+(def- summary-of ((last-line str)) -> str
+  (cat "% time     seconds  usecs/call     calls    errors syscall\n" (rule)
+       " 71.02    0.000571         571         1           execve\n  0.87    0.000007           3         2         1 arch_prctl\n" (rule) last-line))
+
+;; Rule of strace -c.
+(def- rule () -> str
+  "------ ----------- ----------- --------- --------- ----------------\n")
+
+;; Lines that make a complete summary.
+(def- good-totals ((ls StrList)) -> StrList
+  (cond ((null ls) nil) ((core/strace-summary-p (summary-of (cat (car ls) "\n"))) ls) (t (good-totals (cdr ls)))))
+
+;; Stat row of a process.
+(def- row ((pid i64) (name str) (state str) (ppid i64) (sid i64) (start i64)) -> str
+  (cat (str pid) " (" name ") " state " " (str ppid) " " (str pid) " " (str sid) " 0 -1 0 0 0 0 0 0 0 0 0 20 0 1 0 " (str start) " 99 7\n"))
+
+;; Parsed row; raises for a malformed one.
+(def- proc-of ((pid i64) (ppid i64) (sid i64) (start i64)) -> core/Proc
+  (or (core/parse-stat (row pid "x" "S" ppid sid start)) (error "FAIL profile_web_core_checks: row")))
+
+;; "pid ppid sid start dead" of a stat row, or "nil".
+(def- stat-text ((text str)) -> str
+  (let ((p (core/parse-stat text)))
+    (if (null p)
+      "nil"
+      (string-join (list (str (core/proc-pid p)) (str (core/proc-ppid p)) (str (core/proc-sid p)) (str (core/proc-start p))
+                         (if (core/proc-dead p) "dead" "live")) " "))))
+
+(def- check-stat () -> bool
+  (progn
+    (ok "plain row" (equal (stat-text (row 42 "srv" "S" 7 9 555)) "42 7 9 555 live"))
+    (ok "names with blanks and parentheses" (equal (stat-text (row 42 "a b) S 1 (c" "R" 7 9 555)) "42 7 9 555 live"))
+    (ok "zombie" (equal (stat-text (row 42 "x" "Z" 7 9 555)) "42 7 9 555 dead"))
+    (ok "cut and empty rows"
+      (and (equal (stat-text "") "nil") (equal (stat-text "42 (x) S 7 42 9 0") "nil") (equal (stat-text "42 (x") "nil") (equal (stat-text "x (y) S 1") "nil")))))
+
+;; Pids of a tree in ascending order.
+(def- tree-pids ((roots Procs) (all Procs)) -> str
+  (string-join (pids-from 0 200 (core/close-tree roots all) nil) " "))
+
+;; Pids below hi that occur in ps, counted from i.
+(def- pids-from ((i i64) (hi i64) (ps Procs) (acc StrList)) -> StrList
+  (if (fx>= i hi) (reverse acc) (pids-from (fx+ i 1) hi ps (if (core/has-pid ps i) (cons (str i) acc) acc))))
+
+(def- check-trees () -> bool
+  (let* ((root (proc-of 10 1 10 100))
+         ;; 11 is a child, 12 a grandchild, 13 an orphan in the session of 10, 14 a child of 12 in a session of its own.
+         (all (list (proc-of 14 12 14 130) (proc-of 13 1 10 125) (proc-of 12 11 10 120) root (proc-of 11 10 10 110)
+                    (proc-of 1 0 1 1) (proc-of 20 1 20 100) (proc-of 21 20 20 100)))
+         (without (list (proc-of 13 1 10 125) (proc-of 20 1 20 100)))
+         (reused (list (proc-of 10 1 10 500) (proc-of 11 10 10 510)))
+         (zombie (or (core/parse-stat (row 11 "x" "Z" 10 10 110)) root)))
+    (ok "children, grandchildren and session members" (equal (tree-pids (list root) all) "10 11 12 13 14"))
+    (ok "descendants of a child" (equal (tree-pids (list (proc-of 11 10 10 110)) all) "11 12 14"))
+    (ok "the session of an exited root" (equal (tree-pids (list root) without) "13"))
+    (ok "a recycled root pid selects nothing" (equal (tree-pids (list root) reused) ""))
+    (ok "a child older than its parent is no child" (equal (tree-pids (list root) (list root (proc-of 11 10 10 99))) "10"))
+    (ok "zombies are left out, their children are not"
+      (equal (tree-pids (list root) (list root zombie (proc-of 12 11 50 120))) "10 12"))
+    (ok "no roots" (null (core/close-tree nil all)))
+    (ok "a root that is listed twice counts once" (fx= (len (core/close-tree (list root root (proc-of 11 10 10 110)) all)) 5))
+    (ok "a younger session leader is no reason to follow an older process"
+      (equal (tree-pids (list root) (list root (proc-of 30 10 30 150) (proc-of 31 1 30 140) (proc-of 32 1 30 150))) "10 30 32"))
+    (ok "new processes" (equal (core/pid-words (core/new-procs (list root (proc-of 20 1 20 1)) (list root) nil) nil) (list "20")))))
+
+(def- check-saved () -> bool
+  (let* ((text (core/saved-text "RUN=7.8" (list (proc-of 10 1 10 100) (proc-of 11 10 10 110))))
+         (back (core/parse-saved "RUN=7.8" text)))
+    (ok "saved text" (or (equal text "RUN=7.8\n10 100\n11 110\n") (equal text "RUN=7.8\n11 110\n10 100\n")))
+    (ok "saved processes" (and (fx= (len back) 2) (core/has-pid back 10) (core/has-pid back 11)))
+    (ok "list of another run" (null (core/parse-saved "RUN=7.9" text)))
+    (ok "malformed lines never name a process"
+      (null (core/parse-saved "r" "r\n0 5\n1 5\n-1 5\n12\n12 x\n12 5 6\n99999999999999999999 5\n")))
+    (ok "an empty list" (null (core/parse-saved "r" "")))))
+
+(def- check-perf () -> bool
+  (let* ((syms (vec (cons 4096 "main") (cons 8192 "") (cons 12288 "handler")))
+         (raw (cat "  60 1000 [unknown] (/w/bench_web_alien)\n  20 2010 [unknown] (/w/bench_web_alien)\n"
+                   "  10 ffffffff81000010 [k] ([kernel.kallsyms])\n   5 ffffffff81000020 tcp_ack+0x1f ([kernel.kallsyms])\n"
+                   "   5 7f0012345678 memcpy (/lib/libc.so.6)\n  bad line\n 0 1000 x y\n 7 zz x y\n"))
+         (out (core/symbolize-perf raw syms)))
+    (ok "summary" (core/starts-with out "SUMMARY samples=5 user_alien=60.00% alien_rt_acr=20.00% kernel=15.00%\n"))
+    (ok "heaviest function first" (core/has-text out "kernel=15.00%\n 60.00%        1  main\n 20.00%        1  [alien-rt/acr@0x2000]\n"))
+    (ok "kernel and library names" (and (core/has-text (cat out "\n") "[kernel] tcp_ack\n") (core/has-text (cat out "\n") "memcpy (/lib/libc.so.6)\n")))
+    (ok "code in front of the first function" (core/has-text (core/symbolize-perf "1 10ff s /bench_web_alien\n" (vec (cons 8192 "f"))) "[alien-rt/acr@0x1000]"))
+    (ok "samples of one function add up"
+      (core/has-text (core/symbolize-perf "1 3000 s /bench_web_alien\n2 3fff s /bench_web_alien\n" syms) "100.00%        2  handler"))
+    (ok "a program path with blanks"
+      (core/starts-with (core/symbolize-perf "  1 1000 [unknown] (/w/one space/it's  two/bench_web_alien)\n  1 2000 [unknown] (/w/one space/bench_web_alien) \n" syms)
+        "SUMMARY samples=2 user_alien=50.00% alien_rt_acr=50.00% kernel=0.00%\n"))
+    (ok "names with blanks are kept"
+      (core/has-text (cat (core/symbolize-perf "1 7f00 operator new(unsigned long) (/lib/a  b.so)\n" syms) "\n") "  operator new(unsigned long) (/lib/a  b.so)\n"))
+    (ok "every byte of an address is checked"
+      (and (equal (core/symbolize-perf "1 zfffffff81000010 s (/bench_web_alien)\n" syms) "SUMMARY samples=0")
+           (equal (core/symbolize-perf "1 0x000000000001000 s (/bench_web_alien)\n" syms) "SUMMARY samples=0")
+           (equal (core/symbolize-perf "1 fffffffff8100001g s (/bench_web_alien)\n" syms) "SUMMARY samples=0")))
+    (ok "long addresses"
+      (and (core/has-text (core/symbolize-perf "1 0000000000001000 s (/bench_web_alien)\n" syms) "  main")
+           (core/has-text (core/symbolize-perf "1 ffffffff81000010 s (/bench_web_alien)\n" syms) "  handler")))
+    (ok "no samples" (equal (core/symbolize-perf "" syms) "SUMMARY samples=0"))))
+
+(def main () -> str
+  (progn (check-ready) (check-scan) (check-workloads) (check-proc-files) (check-stat) (check-trees) (check-saved) (check-perf)
+         "PASS profile_web_core_checks"))

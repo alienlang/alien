@@ -432,7 +432,18 @@ RUNS=3 ./build/alien-run --lib-dir lib bench/web/run_extended_bench.aln
 ./bench/web/profile_web.aln w1 w3 w4 w8a
 ```
 
-`run_web_bench.aln` needs Go for the load generator; the C and Node.js arms need `gcc` and `node`. `run_extended_bench.aln` needs `/usr/bin/go` for W2, W5 and W6 and `/usr/bin/node` for W7. `bench_w7_wasm.aln` accepts another Node.js program in `NODE_BIN`. `bench_w2b_h3.aln` needs only `build/alien`. `profile_web.aln` accepts `TARGETS`, `PROFILE_SCALE`, `WORK_DIR`, `SKIP_STRACE=1` and `SKIP_PERF_REC=1`. Each script prints `[SKIP] <check>: <tool> not found` for a missing tool instead of reporting a pass.
+`run_web_bench.aln` needs Go for the load generator; the C and Node.js arms need `gcc` and `node`. `run_extended_bench.aln` needs `/usr/bin/go` for W2, W5 and W6 and `/usr/bin/node` for W7. `bench_w7_wasm.aln` accepts another Node.js program in `NODE_BIN`. `bench_w2b_h3.aln` needs only `build/alien`. Each script prints `[SKIP] <check>: <tool> not found` for a missing tool instead of reporting a pass.
+
+`profile_web.aln` profiles each server in up to three passes, each with a fresh server: `perf stat` with memory and I/O counters from `/proc`, `strace -f -c`, and `perf record`. It accepts `TARGETS`, `PROFILE_SCALE`, `WORK_DIR`, `SKIP_STRACE=1` and `SKIP_PERF_REC=1`; see `--help`. The program exits 1 with the output of the failed program when a build, a server, a load, `perf` or `strace` fails, and when `strace` cannot attach. It never prints a section from a failed pass. A missing `perf` or `strace`, or a `perf` that may not count cycles, only skips its passes.
+
+`WORK_DIR` can hold other files. Links and FIFOs in place of an output are replaced and never followed or opened. A directory there, or a link that cannot be removed, is an error. Files that control a run are in a private directory `run.<id>`, which is removed at the end.
+
+All processes and temporary files of a run are removed when it ends, also after Ctrl-C, `timeout` or `SIGKILL`. The profiler finds processes in `/proc` in two ways:
+
+- By relationship: all descendants of the servers and tools it started, and all members of the sessions that these lead. This includes a process that has cleared its environment, as long as its parent or its session leads back to the run.
+- By tag: every process with `ALIEN_WEB_PROFILE_RUN=<id>` in its environment. This includes a daemon that has forked twice and called `setsid`.
+
+A process that has lost both is not found: one that has moved to a new session, whose parent has exited, and that has also removed the tag from its environment before the teardown. Finding it would need a cgroup or a child subreaper, which the profiler does not use.
 
 The three runners share [`web_bench_common.aln`](web_bench_common.aln) and list their settings with `--help`:
 

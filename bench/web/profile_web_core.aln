@@ -1,0 +1,550 @@
+;;; bench/web/profile_web_core.aln -- Pure core of profile_web.aln (compiles with --caps none):
+;;;   - workload names, server and load generator arguments, and READY lines
+;;;   - fields of /proc/<pid>/status and /proc/<pid>/io
+;;;   - /proc/<pid>/stat rows, process trees and the saved list of processes
+;;;   - symbolization and ranking of perf script samples
+;;; Process trees come from the parent and session ids in /proc/<pid>/stat. /proc/<pid>/task/<tid>/children needs
+;;; CONFIG_PROC_CHILDREN, which many kernels leave out, and a missing file there would look like "no children".
+
+(module profile_web_core
+  (import binfmt_wire :only (sort-list))
+  (export words lines starts-with has-text chomp
+          Workload make-workload workload-mode workload-clients workload-reqs workload-spec unknown-workload unknown-target parse-scale
+          server-mode loadgen-args
+          Ready ready-port ready-svc ready-hash ready-line Tail no-tail tail-text scan-ready parse-ready
+          status-lines io-lines tracer-pid strace-summary-p
+          Proc make-proc proc-pid proc-ppid proc-sid proc-start proc-dead parse-stat
+          has-pid new-procs close-tree saved-text parse-saved pid-words
+          Syms symbolize-perf)
+
+  (type StrList (list str))
+
+  ;; ---- Text ----
+
+  ;; Index of the first byte at or after i that is in seps, or the length of s.
+  (def- token-end ((s str) (i i64) (seps str)) -> i64
+    (if (or (fx>= i (len s)) (fx>= (bytes-find-byte seps 0 (byte s i)) 0)) i (token-end s (fx+ i 1) seps)))
+
+  ;; Non-empty pieces of s from i on, between the bytes of seps.
+  (def- tokens ((s str) (i i64) (seps str) (acc StrList)) -> StrList
+    (if (fx>= i (len s))
+      (reverse acc)
+      (let ((e (token-end s i seps)))
+        (tokens s (fx+ e 1) seps (if (fx= e i) acc (cons (sub s i e) acc))))))
+
+  ;; Words of s, separated by blanks and line ends.
+  (def words ((s str)) -> StrList
+    (tokens s 0 " \t\r\n" nil))
+
+  ;; Non-empty lines of s.
+  (def lines ((s str)) -> StrList
+    (tokens s 0 "\n" nil))
+
+  ;; True when s begins with prefix.
+  (def starts-with ((s str) (prefix str)) -> bool
+    (and (fx>= (len s) (len prefix)) (string-eq-at s 0 prefix)))
+
+  ;; True when s contains needle.
+  (def has-text ((s str) (needle str)) -> bool
+    (fx>= (string-find s needle 0) 0))
+
+  ;; End of s[0, n) without its trailing bytes of seps.
+  (def- text-end ((s str) (n i64) (seps str)) -> i64
+    (if (and (fx> n 0) (fx>= (bytes-find-byte seps 0 (byte s (fx- n 1))) 0)) (text-end s (fx- n 1) seps) n))
+
+  ;; s without its trailing line ends, like $(...) in a shell.
+  (def chomp ((s str)) -> str
+    (sub s 0 (text-end s (len s) "\r\n")))
+
+  ;; Index of the first byte at or after i that is no blank, or the length of s.
+  (def- blank-end ((s str) (i i64)) -> i64
+    (if (and (fx< i (len s)) (fx>= (bytes-find-byte " \t\r" 0 (byte s i)) 0)) (blank-end s (fx+ i 1)) i))
+
+  ;; Text behind the first n words of a line, without outer blanks. It keeps its inner blanks.
+  (def- after-words ((s str) (i i64) (n i64)) -> str
+    (let ((from (blank-end s i)))
+      (if (fx> n 0)
+        (after-words s (token-end s from " \t\r") (fx- n 1))
+        (sub s from (larger from (text-end s (len s) " \t\r"))))))
+
+  ;; Larger of two integers.
+  (def- larger ((a i64) (b i64)) -> i64
+    (if (fx> a b) a b))
+
+  ;; s padded with blanks on the left to at least width bytes.
+  (def- pad-left ((s str) (width i64)) -> str
+    (if (fx>= (len s) width) s (pad-left (cat " " s) width)))
+
+  ;; True when all bytes of s from i on are ASCII digits.
+  (def- digits-from ((s str) (i i64)) -> bool
+    (or (fx>= i (len s)) (and (fx>= (byte s i) 48) (fx<= (byte s i) 57) (digits-from s (fx+ i 1)))))
+
+  ;; Unsigned decimal integer of 1 to 18 digits, which always fits i64, or nil.
+  (def- parse-num ((s str)) -> (? i64)
+    (if (and (fx> (len s) 0) (fx<= (len s) 18) (digits-from s 0)) (int s) nil))
+
+  ;; True when the bytes of s from i on are at most those of max from k on. Both parts have the same length.
+  (def- digits-le ((s str) (i i64) (max str) (k i64)) -> bool
+    (cond ((fx>= k (len max)) t)
+          ((fx= (byte s i) (byte max k)) (digits-le s (fx+ i 1) max (fx+ k 1)))
+          (t (fx< (byte s i) (byte max k)))))
+
+  ;; Index of the first byte of s at or after i that is no "0", or the length of s.
+  (def- zeros-end ((s str) (i i64)) -> i64
+    (if (and (fx< i (len s)) (fx= (byte s i) 48)) (zeros-end s (fx+ i 1)) i))
+
+  ;; True for an unsigned decimal integer of at most max. The comparison is on text because i64 cannot hold every uint64.
+  (def- uint-p ((s str) (max str)) -> bool
+    (let* ((i (zeros-end s 0)) (n (fx- (len s) i)))
+      (and (fx> (len s) 0) (digits-from s 0) (or (fx< n (len max)) (and (fx= n (len max)) (digits-le s i max 0))))))
+
+  ;; ---- Workloads ----
+
+  ;; Load generator mode, client count and requests per client.
+  (struct Workload (mode str) (clients i64) (reqs i64))
+
+  ;; Workload of a command-line name, ignoring case, or nil. w8a is the report name of w8.
+  (def workload-spec ((name str)) -> (? Workload)
+    (let ((lo (string-downcase name)))
+      (cond
+        ((equal lo "w1") (make-workload "w1" 64 500))
+        ((equal lo "w3") (make-workload "w3" 32 1000))
+        ((equal lo "w4") (make-workload "w4" 32 100))
+        ((or (equal lo "w8") (equal lo "w8a")) (make-workload "w8" 64 500))
+        (t nil))))
+
+  ;; First name that is no workload, or nil.
+  (def unknown-workload ((names StrList)) -> (? str)
+    (cond ((null names) nil) ((null (workload-spec (car names))) (car names)) (t (unknown-workload (cdr names)))))
+
+  ;; First name that is no server to profile, or nil.
+  (def unknown-target ((names StrList)) -> (? str)
+    (cond ((null names) nil)
+          ((or (equal (car names) "alien") (equal (car names) "c")) (unknown-target (cdr names)))
+          (t (car names))))
+
+  ;; Positive request factor of at most 6 digits, or 3 for any other text.
+  (def parse-scale ((s str)) -> i64
+    (let ((n (if (fx<= (len s) 6) (parse-num s) nil)))
+      (if (or (null n) (fx< n 1)) 3 n)))
+
+  ;; Server mode for a workload. Only the Alien server has a separate key-value mode.
+  (def server-mode ((mode str) (target str)) -> str
+    (cond ((equal mode "w3") "alnr") ((and (equal mode "w8") (equal target "alien")) "kv") (t "http")))
+
+  ;; Load generator arguments. W3 also needs the service id and schema hash that the server announced.
+  (def loadgen-args ((mode str) (r Ready) (clients i64) (reqs i64)) -> StrList
+    (append (list mode (str (ready-port r)) (str clients) (str reqs))
+            (if (equal mode "w3") (list (ready-svc r) (ready-hash r)) nil)))
+
+  ;; ---- READY lines ----
+
+  ;; Port of a running server, with the service id and schema hash of W3 or "".
+  (struct Ready (port i64) (svc str) (hash str))
+
+  ;; First complete line of a log that begins with "READY ", or nil. The last line counts only with its newline, because
+  ;; the server may still be writing it.
+  (def ready-line ((log str)) -> (? str)
+    (first-ready log 0))
+
+  ;; First complete "READY " line at or after the line start i, or nil.
+  (def- first-ready ((log str) (i i64)) -> (? str)
+    (let ((end (if (fx>= i (len log)) -1 (bytes-find-byte log i 10))))
+      (cond ((fx< end 0) nil)
+            ((and (fx>= (fx- end i) 6) (string-eq-at log i "READY ")) (sub log i end))
+            (t (first-ready log (fx+ end 1))))))
+
+  ;; Unfinished last line of a log: its beginning, and the pieces behind that in reverse order. The pieces are joined only
+  ;; when the line ends, so a long line that arrives in many pieces takes linear time.
+  (struct Tail (head str) (pieces StrList))
+
+  ;; Tail at the start of a line.
+  (def no-tail () -> Tail
+    (make-tail "" nil))
+
+  ;; Text of an unfinished line. Of a line that does not begin with "READY " it is only the first 6 bytes.
+  (def tail-text ((tail Tail)) -> str
+    (string-join (cons (tail-head tail) (reverse (tail-pieces tail))) ""))
+
+  ;; Tail with more bytes of the same line. A line that begins with "READY " is kept whole, because parse-ready must see all
+  ;; of it. The first 6 bytes of any other line prove that it is another one.
+  (def- extend-tail ((tail Tail) (text str)) -> Tail
+    (let ((head (tail-head tail)))
+      (cond ((equal text "") tail)
+            ((fx< (len head) 6)
+             (let ((next (cat head text)))
+               (make-tail (if (or (fx< (len next) 6) (starts-with next "READY ")) next (sub next 0 6)) nil)))
+            ((starts-with head "READY ") (make-tail head (cons text (tail-pieces tail))))
+            (t tail))))
+
+  ;; Look for the READY line in new bytes of a log. tail is the unfinished line that the previous call returned, so no
+  ;; byte is searched twice. Returns the line or nil, and the new unfinished line. The result does not depend on where the
+  ;; log is split: it is the line that ready-line finds in the whole log.
+  (def scan-ready ((tail Tail) (chunk str)) -> (pair (? str) Tail)
+    (let ((nl (last-newline chunk (fx- (len chunk) 1))))
+      (if (fx< nl 0)
+        (cons nil (extend-tail tail chunk))
+        (cons (ready-line (cat (tail-text tail) (sub chunk 0 (fx+ nl 1))))
+              (extend-tail (no-tail) (sub chunk (fx+ nl 1) (len chunk)))))))
+
+  ;; Index of the last newline at or before i, or -1.
+  (def- last-newline ((s str) (i i64)) -> i64
+    (if (or (fx< i 0) (fx= (byte s i) 10)) i (last-newline s (fx- i 1))))
+
+  ;; Fields of a READY line for a workload, or nil when the port or an id that W3 needs is missing, malformed or too large.
+  ;; The service id is a uint32 and the schema hash a uint64.
+  (def parse-ready ((line str) (mode str)) -> (? Ready)
+    (let* ((ws (words line))
+           (port (if (and (not (null ws)) (equal (car ws) "READY") (not (null (cdr ws)))) (parse-num (cadr ws)) nil))
+           (ids (if (null port) nil (cddr ws))))
+      (cond
+        ((or (null port) (fx< port 1) (fx> port 65535)) nil)
+        ((not (equal mode "w3")) (make-ready port "" ""))
+        ((or (fx< (len ids) 2) (not (uint-p (car ids) "4294967295")) (not (uint-p (cadr ids) "18446744073709551615"))) nil)
+        (t (make-ready port (car ids) (cadr ids))))))
+
+  ;; ---- /proc/<pid>/status and /proc/<pid>/io ----
+
+  ;; Value text of the "key:" line, without outer blanks, or nil.
+  (def- key-value ((ls StrList) (key str)) -> (? str)
+    (cond ((null ls) nil)
+          ((starts-with (car ls) key) (string-join (words (sub (car ls) (len key) (len (car ls)))) " "))
+          (t (key-value (cdr ls) key))))
+
+  ;; True when a line begins with one of the keys.
+  (def- keyed-p ((line str) (keys StrList)) -> bool
+    (and (not (null keys)) (or (starts-with line (car keys)) (keyed-p line (cdr keys)))))
+
+  ;; Lines with one of the keys, in file order, each behind a report prefix.
+  (def- pick-lines ((ls StrList) (keys StrList) (prefix str) (acc StrList)) -> StrList
+    (if (null ls)
+      (reverse acc)
+      (pick-lines (cdr ls) keys prefix (if (keyed-p (car ls) keys) (cons (cat prefix (car ls)) acc) acc))))
+
+  ;; Report lines for memory, threads and context switches from the text of /proc/<pid>/status.
+  (def status-lines ((text str)) -> StrList
+    (pick-lines (lines text) (list "VmHWM:" "VmRSS:" "Threads:" "voluntary_ctxt_switches:" "nonvoluntary_ctxt_switches:")
+      "[proc/status] " nil))
+
+  ;; Report lines for bytes and system calls from the text of /proc/<pid>/io.
+  (def io-lines ((text str)) -> StrList
+    (pick-lines (lines text) (list "rchar:" "wchar:" "syscr:" "syscw:") "[proc/io] " nil))
+
+  ;; Pid of the tracer in the text of /proc/<pid>/status, 0 without one or when the line is missing.
+  (def tracer-pid ((text str)) -> i64
+    (let ((v (key-value (lines text) "TracerPid:")))
+      (or (if (null v) nil (parse-num v)) 0)))
+
+  ;; True for a complete summary of strace -c with LC_ALL=C: its last two lines are a rule and the total.
+  (def strace-summary-p ((text str)) -> bool
+    (let ((rows (rows-back (lines text) nil)))
+      (and (not (null rows)) (not (null (cdr rows))) (total-row-p (car rows)) (rule-row-p (cadr rows)))))
+
+  ;; Words of each line that is not blank, the last line first.
+  (def- rows-back ((ls StrList) (acc (list StrList))) -> (list StrList)
+    (if (null ls) acc (let ((ws (words (car ls)))) (rows-back (cdr ls) (if (null ws) acc (cons ws acc))))))
+
+  ;; True for the total of strace -c: % time, seconds, usecs/call, calls, errors if there were any, and "total".
+  (def- total-row-p ((ws StrList)) -> bool
+    (and (or (fx= (len ws) 5) (fx= (len ws) 6)) (decimal-p (car ws)) (decimal-p (cadr ws)) (counts-total-p (cddr ws))))
+
+  ;; True for integers in front of the last word "total".
+  (def- counts-total-p ((ws StrList)) -> bool
+    (if (null (cdr ws)) (equal (car ws) "total") (and (digits-from (car ws) 0) (counts-total-p (cdr ws)))))
+
+  ;; True for digits, a decimal point and digits.
+  (def- decimal-p ((s str)) -> bool
+    (let ((dot (bytes-find-byte s 0 46)))
+      (and (fx> dot 0) (fx< dot (fx- (len s) 1)) (digits-from (sub s 0 dot) 0) (digits-from s (fx+ dot 1)))))
+
+  ;; True for the rule of strace -c: a run of dashes for each of its six columns.
+  (def- rule-row-p ((ws StrList)) -> bool
+    (and (fx= (len ws) 6) (dashes-p ws)))
+
+  ;; True when all words consist of dashes.
+  (def- dashes-p ((ws StrList)) -> bool
+    (or (null ws) (and (fx= (skip-dashes (car ws) 0) (len (car ws))) (dashes-p (cdr ws)))))
+
+  ;; Index of the first byte at or after i that is no dash, or the length of s.
+  (def- skip-dashes ((s str) (i i64)) -> i64
+    (if (and (fx< i (len s)) (fx= (byte s i) 45)) (skip-dashes s (fx+ i 1)) i))
+
+  ;; ---- Processes ----
+
+  ;; One /proc/<pid>/stat row. start is the start time in clock ticks since boot, which with the pid identifies a process.
+  ;; dead marks a zombie.
+  (struct Proc (pid i64) (ppid i64) (sid i64) (start i64) (dead bool))
+  (type Procs (list Proc))
+
+  ;; Index of the last ')' at or before i, or -1.
+  (def- last-paren ((s str) (i i64)) -> i64
+    (if (or (fx< i 0) (fx= (byte s i) 41)) i (last-paren s (fx- i 1))))
+
+  ;; Number in a field of a row, or -1.
+  (def- num-at ((ws StrList) (i i64)) -> i64
+    (or (if (fx> (len ws) i) (parse-num (nth i ws)) nil) -1))
+
+  ;; Parse a stat row, or nil for a cut one. The command name may hold blanks and ')', so fields start after the last ')'.
+  (def parse-stat ((text str)) -> (? Proc)
+    (let* ((close (last-paren text (fx- (len text) 1)))
+           (pid (if (fx< close 0) -1 (num-at (words (sub text 0 close)) 0)))
+           (ws (if (fx< close 0) nil (words (sub text (fx+ close 1) (len text)))))
+           (ppid (num-at ws 1))
+           (sid (num-at ws 3))
+           (start (num-at ws 19)))
+      (if (or (fx< pid 1) (fx< ppid 0) (fx< sid 0) (fx< start 0))
+        nil
+        (make-proc pid ppid sid start (or (equal (car ws) "Z") (equal (car ws) "X"))))))
+
+  ;; True when ps holds a process with this pid.
+  (def has-pid ((ps Procs) (pid i64)) -> bool
+    (and (not (null ps)) (or (fx= (proc-pid (car ps)) pid) (has-pid (cdr ps) pid))))
+
+  ;; Processes of xs whose pid is not in ys, in front of acc.
+  (def new-procs ((xs Procs) (ys Procs) (acc Procs)) -> Procs
+    (without-pids xs (pid-set ys (map)) acc))
+
+  ;; Processes whose pid is not in a set.
+  (def- without-pids ((xs Procs) (pids Pids) (acc Procs)) -> Procs
+    (cond ((null xs) acc)
+          ((get-or pids (proc-pid (car xs)) nil) (without-pids (cdr xs) pids acc))
+          (t (without-pids (cdr xs) pids (cons (car xs) acc)))))
+
+  ;; Pids, and processes by a pid. The updates are in place, so each index of n processes takes O(n) time.
+  (type Pids (map i64 bool))
+  (type ByPid (map i64 Procs))
+
+  ;; Set of the pids of ps.
+  (def- pid-set ((ps Procs) (acc (!map i64 bool))) -> Pids
+    (if (null ps) acc (pid-set (cdr ps) (put acc (proc-pid (car ps)) t))))
+
+  ;; Add p to the processes under a pid.
+  (def- add-under ((acc (!map i64 Procs)) (pid i64) (p Proc)) -> (!map i64 Procs)
+    (let ((old (get-or acc pid nil))) (put acc pid (cons p old))))
+
+  ;; The relatives of each pid: its children and the members of the session with its id. A process is listed under at most
+  ;; two pids.
+  (def- relatives ((rows Procs) (acc (!map i64 Procs))) -> ByPid
+    (if (null rows)
+      acc
+      (let* ((p (car rows)) (ppid (proc-ppid p)) (sid (proc-sid p)))
+        (relatives (cdr rows) (if (fx= ppid sid) (add-under acc ppid p) (add-under (add-under acc ppid p) sid p))))))
+
+  ;; Rows whose pid is in a set, by pid.
+  (def- rows-by-pid ((rows Procs) (pids Pids) (acc (!map i64 Procs))) -> ByPid
+    (cond ((null rows) acc)
+          ((get-or pids (proc-pid (car rows)) nil) (rows-by-pid (cdr rows) pids (add-under acc (proc-pid (car rows)) (car rows))))
+          (t (rows-by-pid (cdr rows) pids acc))))
+
+  ;; Search state: processes whose relatives are not visited yet, the start time of each pid that was found, and the
+  ;; running processes.
+  (struct Search (todo Procs) (seen (map i64 i64)) (found Procs))
+
+  ;; State with one more process to visit; now is its row, or nil when it has exited. A zombie is not running.
+  (def- visit ((s Search) (p Proc) (now (? Proc))) -> Search
+    (make-search (cons p (search-todo s))
+                 (put (search-seen s) (proc-pid p) (proc-start p))
+                 (if (or (null now) (proc-dead now)) (search-found s) (cons now (search-found s)))))
+
+  ;; Start from the roots whose pid has not passed to another process. An exited root counts, because the session that it
+  ;; led can outlive it, and the kernel does not reuse the id of a live session. A root that is listed twice counts once.
+  (def- visit-roots ((roots Procs) (now ByPid) (s Search)) -> Search
+    (if (null roots)
+      s
+      (let* ((p (car roots)) (rows (get-or now (proc-pid p) nil)) (row (if (null rows) nil (car rows))))
+        (visit-roots (cdr roots) now
+          (if (and (or (null row) (fx= (proc-start row) (proc-start p))) (not (fx= (get-or (search-seen s) (proc-pid p) -1) (proc-start p))))
+            (visit s p row)
+            s)))))
+
+  ;; Visit the relatives of p that are new. None can be older than p, so a row with a recycled parent pid does not count.
+  (def- visit-relatives ((p Proc) (ps Procs) (s Search)) -> Search
+    (if (null ps)
+      s
+      (let ((q (car ps)))
+        (visit-relatives p (cdr ps)
+          (if (or (fx>= (get-or (search-seen s) (proc-pid q) -1) 0) (fx< (proc-start q) (proc-start p))) s (visit s q q))))))
+
+  ;; Visit until no process is left. Each list of relatives is read once for each process with that pid, so the time grows
+  ;; with the number of rows.
+  (def- search-tree ((s Search) (kin ByPid)) -> Procs
+    (let ((todo (search-todo s)))
+      (if (null todo)
+        (search-found s)
+        (let ((p (car todo)))
+          (search-tree
+            (visit-relatives p (get-or kin (proc-pid p) nil) (make-search (cdr todo) (search-seen s) (search-found s)))
+            kin)))))
+
+  ;; Running processes among the roots, all their descendants, and the members of the sessions that any of them leads.
+  ;; Sessions keep a process in the tree after its parent has exited.
+  (def close-tree ((roots Procs) (rows Procs)) -> Procs
+    (let ((now (rows-by-pid rows (pid-set roots (map)) (map))))
+      (search-tree (visit-roots roots now (make-search nil (map) nil)) (relatives rows (map)))))
+
+  ;; Pids as command arguments.
+  (def pid-words ((ps Procs) (acc StrList)) -> StrList
+    (if (null ps) acc (pid-words (cdr ps) (cons (str (proc-pid (car ps))) acc))))
+
+  ;; Text that lists processes of a run: its tag, then one "<pid> <start>" line each.
+  (def saved-text ((tag str) (ps Procs)) -> str
+    (cat tag "\n" (string-join (saved-rows ps nil) "")))
+
+  ;; One line for each process.
+  (def- saved-rows ((ps Procs) (acc StrList)) -> StrList
+    (if (null ps) acc (saved-rows (cdr ps) (cons (cat (str (proc-pid (car ps))) " " (str (proc-start (car ps))) "\n") acc))))
+
+  ;; Processes of a saved list, or nil when it belongs to another run. Malformed lines are skipped.
+  (def parse-saved ((tag str) (text str)) -> Procs
+    (let ((ls (lines text)))
+      (if (or (null ls) (not (equal (car ls) tag))) nil (parse-saved-rows (cdr ls) nil))))
+
+  ;; Processes of "<pid> <start>" lines.
+  (def- parse-saved-rows ((ls StrList) (acc Procs)) -> Procs
+    (if (null ls)
+      acc
+      (let* ((ws (words (car ls))) (pid (num-at ws 0)) (start (num-at ws 1)))
+        (parse-saved-rows (cdr ls)
+          (if (and (fx= (len ws) 2) (fx> pid 1) (fx>= start 0)) (cons (make-proc pid 0 0 start nil) acc) acc)))))
+
+  ;; ---- perf script samples ----
+
+  ;; Start address and name of each function in ascending order; "" is runtime code without a name.
+  (type Syms (vec (pair i64 str)))
+
+  ;; Weight and sample count of each function.
+  (type Weights (map str (pair i64 i64)))
+
+  ;; One ranked function.
+  (struct Row (name str) (weight i64) (count i64))
+
+  ;; Totals of a profile: weights by function, weight and samples in all, and weight in Alien, runtime and kernel code.
+  (struct Totals (fns Weights) (weight i64) (count i64) (user i64) (rt i64) (kernel i64))
+
+  ;; Where a sample was taken.
+  (data Place (User) (Runtime) (Kernel) (Other))
+
+  ;; One sample: weight, function name and place.
+  (struct Sample (weight i64) (name str) (place Place))
+
+  ;; Value of an ASCII hex digit, or -1.
+  (def- hex-val ((b i64)) -> i64
+    (cond ((and (fx>= b 48) (fx<= b 57)) (fx- b 48))
+          ((and (fx>= b 97) (fx<= b 102)) (fx- b 87))
+          ((and (fx>= b 65) (fx<= b 70)) (fx- b 55))
+          (t -1)))
+
+  ;; Value of the hex digits of s from i on, at most 2^60 - 1, or -1 at another byte.
+  (def- hex-loop ((s str) (i i64) (acc i64)) -> i64
+    (if (fx>= i (len s))
+      acc
+      (let ((d (hex-val (byte s i))))
+        (cond ((fx< d 0) -1)
+              ((fx>= acc 72057594037927936) (hex-loop s (fx+ i 1) 1152921504606846975))
+              (t (hex-loop s (fx+ i 1) (fx+ (fx* acc 16) d)))))))
+
+  ;; Address in hex, or -1 for malformed text. An address of kernel space, which has 16 digits, gives 2^60 - 1.
+  (def- parse-addr ((s str)) -> i64
+    (if (equal s "") -1 (hex-loop s 0 0)))
+
+  ;; Lowercase hex digits of n >= 0 in front of acc.
+  (def- fmt-hex ((n i64) (acc str)) -> str
+    (let* ((d (fxand n 15)) (out (cat (sub "0123456789abcdef" d (fx+ d 1)) acc)))
+      (if (fx< n 16) out (fmt-hex (fxshr n 4) out))))
+
+  ;; part/total as "12.34%".
+  (def- fmt-pct ((part i64) (total i64)) -> str
+    (if (fx<= total 0)
+      "0.00%"
+      (let ((bp (/ (* part 10000) total)))
+        (cat (str (/ bp 100)) "." (sub (str (+ 100 (mod bp 100))) 1 3) "%"))))
+
+  ;; Name for code without a function name: its 256-byte block.
+  (def- block-name ((ip i64)) -> str
+    (cat "[alien-rt/acr@0x" (fmt-hex (fx- ip (fxand ip 255)) "") "]"))
+
+  ;; Index of the last symbol in lo..hi that starts at or before ip. The symbol at lo must.
+  (def- sym-index ((syms Syms) (ip i64) (lo i64) (hi i64)) -> i64
+    (if (fx>= lo hi)
+      lo
+      (let ((mid (fx/ (fx+ lo (fx+ hi 1)) 2)))
+        (if (fx<= (car (at syms mid)) ip) (sym-index syms ip mid hi) (sym-index syms ip lo (fx- mid 1))))))
+
+  ;; Name of the function at an address of bench_web_alien.
+  (def- sym-name ((syms Syms) (ip i64)) -> str
+    (let ((n (vec-len syms)))
+      (cond ((fx= n 0) "[unknown]")
+            ((fx< ip (car (at syms 0))) (block-name ip))
+            (t (let ((name (cdr (at syms (sym-index syms ip 0 (fx- n 1)))))) (if (equal name "") (block-name ip) name))))))
+
+  ;; Sample in one "period ip symbol dso" line of perf script, or nil for any other line. The path of the dso can hold
+  ;; blanks, so it is all text behind the symbol.
+  (def- parse-sample ((line str) (syms Syms)) -> (? Sample)
+    (let ((ws (words line)))
+      (if (fx< (len ws) 4)
+        nil
+        (let* ((weight (num-at ws 0))
+               (ip (parse-addr (nth 1 ws)))
+               (sym (nth 2 ws))
+               (dso (after-words line 0 3)))
+          (cond
+            ((or (fx<= weight 0) (fx< ip 0)) nil)
+            ((has-text dso "bench_web_alien")
+             (let ((name (sym-name syms ip)))
+               (make-sample weight name (if (starts-with name "[alien-rt/acr") (Runtime) (User)))))
+            ((or (has-text dso "kernel.kallsyms") (has-text dso "vmlinux") (starts-with sym "[k]"))
+             (let ((p (string-find sym "+0x" 0)))
+               (make-sample weight (cat "[kernel] " (if (fx>= p 0) (sub sym 0 p) sym)) (Kernel))))
+            (t (make-sample weight (cat sym " " dso) (Other))))))))
+
+  ;; Totals with one more sample.
+  (def- add-sample ((t0 Totals) (s Sample)) -> Totals
+    (let* ((w (sample-weight s))
+           (old (get-or (totals-fns t0) (sample-name s) (cons 0 0)))
+           (fns (put (totals-fns t0) (sample-name s) (cons (fx+ (car old) w) (fx+ (cdr old) 1))))
+           (weight (fx+ (totals-weight t0) w))
+           (n (fx+ (totals-count t0) 1))
+           (u (totals-user t0)) (r (totals-rt t0)) (k (totals-kernel t0)))
+      (match (sample-place s)
+        ((User) (make-totals fns weight n (fx+ u w) r k))
+        ((Runtime) (make-totals fns weight n u (fx+ r w) k))
+        ((Kernel) (make-totals fns weight n u r (fx+ k w)))
+        ((Other) (make-totals fns weight n u r k)))))
+
+  ;; Totals over perf script lines.
+  (def- add-lines ((ls StrList) (syms Syms) (acc Totals)) -> Totals
+    (if (null ls)
+      acc
+      (let ((s (parse-sample (car ls) syms)))
+        (add-lines (cdr ls) syms (if (null s) acc (add-sample acc s))))))
+
+  ;; Unsorted row of each function.
+  (def- weight-rows ((names StrList) (fns Weights) (acc (list Row))) -> (list Row)
+    (if (null names)
+      acc
+      (let ((wc (get-or fns (car names) (cons 0 0))))
+        (weight-rows (cdr names) fns (cons (make-row (car names) (car wc) (cdr wc)) acc)))))
+
+  ;; Text lines of the first n rows.
+  (def- top-lines ((rows (list Row)) (total i64) (n i64) (acc StrList)) -> StrList
+    (if (or (null rows) (fx<= n 0))
+      (reverse acc)
+      (let ((r (car rows)))
+        (top-lines (cdr rows) total (fx- n 1)
+          (cons (cat (pad-left (fmt-pct (row-weight r) total) 7) "  " (pad-left (str (row-count r)) 7) "  " (row-name r)) acc)))))
+
+  ;; Summary line and the 25 heaviest functions of perf script output with the fields period, ip, sym and dso.
+  (def symbolize-perf ((raw str) (syms Syms)) -> str
+    (let* ((tot (add-lines (lines raw) syms (make-totals (map) 0 0 0 0 0)))
+           (total (totals-weight tot))
+           (rows (sort-list (weight-rows (map-keys (totals-fns tot)) (totals-fns tot) nil)
+                   (lambda ((a Row) (b Row)) -> bool (fx>= (row-weight a) (row-weight b))))))
+      (if (fx= total 0)
+        "SUMMARY samples=0"
+        (string-join
+          (cons (cat "SUMMARY samples=" (str (totals-count tot))
+                     " user_alien=" (fmt-pct (totals-user tot) total)
+                     " alien_rt_acr=" (fmt-pct (totals-rt tot) total)
+                     " kernel=" (fmt-pct (totals-kernel tot) total))
+                (top-lines rows total 25 nil))
+          "\n")))))

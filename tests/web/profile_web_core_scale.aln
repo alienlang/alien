@@ -1,0 +1,88 @@
+;;; tests/web/profile_web_core_scale.aln -- Timing checks of bench/web/profile_web_core.aln, run by profile_web_test.aln:
+;;; close-tree on a chain of 800 processes and on wide trees, chomp on long runs of line ends, and scan-ready on a READY
+;;; line that arrives in many pieces. Each result is compared with the known answer, and the best of several runs must stay below 5 ms, which quadratic code misses by far.
+;;; Usage: build/alien --lib-dir lib --lib-dir bench/web --strict-types -O2 \
+;;;          --file tests/web/profile_web_core_scale.aln --run main
+
+(import profile_web_core :as core)
+
+(type StrList (list str))
+(type Procs (list core/Proc))
+
+;; Chain of the processes i..n, each a child of the previous one. The rows alternate between both ends, so no order of the
+;; rows matches the order of the search.
+(def- chain ((i i64) (n i64) (front Procs) (back Procs)) -> Procs
+  (if (fx> i n)
+    (append front (reverse back))
+    (let ((p (core/make-proc i (fx- i 1) 5000000 i nil)))
+      (if (fx= (fxand i 1) 0) (chain (fx+ i 1) n (cons p front) back) (chain (fx+ i 1) n front (cons p back))))))
+
+;; Process 1 with n - 1 children, and as many processes that do not belong to it.
+(def- wide ((i i64) (n i64) (acc Procs)) -> Procs
+  (if (fx> i n)
+    acc
+    (wide (fx+ i 1) n
+      (cons (core/make-proc i (if (fx= i 1) 0 1) (if (fx= (fxand i 1) 0) 1 i) i nil) (cons (core/make-proc (fx+ i 1000000) 2000000 2000000 i nil) acc)))))
+
+;; Sum of the pids of ps, which tells the expected set from any other subset of the rows of the same size here.
+(def- pid-sum ((ps Procs) (acc i64)) -> i64
+  (if (null ps) acc (pid-sum (cdr ps) (fx+ acc (core/proc-pid (car ps))))))
+
+;; Smaller of two integers.
+(def- smaller ((a i64) (b i64)) -> i64
+  (if (fx< a b) a b))
+
+;; Best time in microseconds of k searches from process 1, which must find the processes 1..n.
+(def- tree-us ((rows Procs) (n i64) (k i64) (best i64)) -> i64 !io
+  (if (fx= k 0)
+    best
+    (let* ((t0 (sys-time-ns))
+           (found (core/close-tree (list (core/make-proc 1 0 1 1 nil)) rows))
+           (us (/ (- (sys-time-ns) t0) 1000)))
+      (if (not (and (fx= (len found) n) (fx= (pid-sum found 0) (fx/ (fx* n (fx+ n 1)) 2))))
+        (error (cat "FAIL profile_web_core_scale: wrong tree of " (str n) " processes")))
+      (tree-us rows n (fx- k 1) (smaller best us)))))
+
+;; Text of n line ends, for a power of two.
+(def- newlines ((n i64)) -> str
+  (if (fx<= n 1) "\n" (let ((half (newlines (fx/ n 2)))) (cat half half))))
+
+;; Best time in microseconds of k calls of chomp on a word behind which n line ends follow.
+(def- chomp-us ((text str) (k i64) (best i64)) -> i64 !io
+  (if (fx= k 0)
+    best
+    (let* ((t0 (sys-time-ns)) (out (core/chomp text)) (us (/ (- (sys-time-ns) t0) 1000)))
+      (if (not (equal out "word")) (error "FAIL profile_web_core_scale: wrong chomp"))
+      (chomp-us text (fx- k 1) (smaller best us)))))
+
+;; Text of n digits "0", for a power of two.
+(def- zeros ((n i64)) -> str
+  (if (fx<= n 1) "0" (let ((half (zeros (fx/ n 2)))) (cat half half))))
+
+;; Tail behind n copies of a piece.
+(def- fed ((tail core/Tail) (piece str) (n i64)) -> core/Tail
+  (if (fx= n 0) tail (fed (cdr (core/scan-ready tail piece)) piece (fx- n 1))))
+
+;; Best time in microseconds of k scans of a READY line of n pieces.
+(def- scan-us ((piece str) (n i64) (k i64) (best i64)) -> i64 !io
+  (if (fx= k 0)
+    best
+    (let* ((t0 (sys-time-ns))
+           (line (car (core/scan-ready (fed (cdr (core/scan-ready (core/no-tail) "READY ")) piece n) "\n")))
+           (us (/ (- (sys-time-ns) t0) 1000)))
+      (if (not (fx= (if (null line) 0 (len line)) (fx+ 6 (fx* n (len piece))))) (error "FAIL profile_web_core_scale: wrong READY line"))
+      (scan-us piece n (fx- k 1) (smaller best us)))))
+
+;; Report a time and fail when it reaches 5 ms.
+(def- report ((what str) (us i64)) -> str
+  (if (fx< us 5000) (cat what " " (str us) " us") (error (cat "FAIL profile_web_core_scale: " what " took " (str us) " us"))))
+
+(def main () -> str !io
+  (string-join
+    (list (report "chain of 800:" (tree-us (chain 1 800 nil nil) 800 20 1000000000))
+          (report "tree of 2000:" (tree-us (wide 1 2000 nil) 2000 20 1000000000))
+          (report "tree of 4000:" (tree-us (wide 1 4000 nil) 4000 20 1000000000))
+          (report "32 KiB of line ends:" (chomp-us (cat "word" (newlines 32768)) 20 1000000000))
+          (report "READY line in 4096 pieces:" (scan-us (zeros 128) 4096 20 1000000000))
+          "PASS profile_web_core_scale")
+    ", "))
