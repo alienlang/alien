@@ -8,7 +8,9 @@
 ;;;   (b) Traps beside deferred results release every worker, 50 times in a row.
 ;;;   (c) Stack overflow under `ulimit -s 512` while results are in flight unwinds to xa-try 50 times. An
 ;;;       unwind past a published copy job left workers writing into a reused heap (SIGSEGV).
-;;;   (d) 16 KiB x 4 deferred batches never lift the soft nursery (peak RSS bound).
+;;;   (d) Stack overflow on entry to a pmap or pfold job too large for the inline block releases its mapping.
+;;;   (e) The same jobs release their mapping when the caller's scratch heap cannot be mapped (ulimit -v sweep).
+;;;   (f) 16 KiB x 4 deferred batches never lift the soft nursery (peak RSS bound).
 
 (import sh :as sh)
 (import str :as s)
@@ -100,6 +102,31 @@
     "      (dives w (fx- k 1) (if good (fx+ ok 1) ok)))))\n"
     "(def- small ((w i64) (k i64) (ok i64)) -> i64\n"
     "  (if (fx= k 0) ok (small w (fx- k 1) (if (vec-ok 16384 k (mk w 16384 k) 0) (fx+ ok 1) ok))))\n"
+    ;; Jobs above 126 items (pfold: 126 chunks) own a mapped block that a trap on entry to the runner must release.
+    "(def- deep-job ((xs (list i64)) (fold bool)) -> i64 !actors\n"
+    "  (if fold (pfold (lambda ((x i64)) x) (lambda ((a i64) (b i64)) (fx+ a b)) 0 xs)\n"
+    "    (len (pmap (lambda ((i i64)) (fx+ i 1)) xs))))\n"
+    "(def- deep ((d i64) (xs (list i64)) (m i64) (fold bool)) -> i64 !actors\n"
+    "  (let* ((r (if (fx= (fxand d 15) m) (deep-job xs fold) 0))\n"
+    "         (s (deep (fx+ d 1) xs m fold)))\n"
+    "    (fx+ (fx+ r s) d)))\n"
+    "(def- deeps ((k i64) (xs (list i64)) (fold bool) (ok i64)) -> i64 (!try !actors)\n"
+    "  (if (fx= k 0) ok\n"
+    "    (let ((r (xa-try (lambda () (deep 0 xs (fxand k 15) fold)))))\n"
+    "      (deeps (fx- k 1) xs fold (if (and (eq (vec-ref r 0) 'err) (stringp (vec-ref r 1))\n"
+    "                                        (fx>= (string-find (vec-ref r 1) \"Stack overflow\" 0) 0)) (fx+ ok 1) ok)))))\n"
+    ;; Counts attempts of a large job that fail to map the caller's scratch heap.
+    "(def- nomem ((k i64) (xs (list i64)) (fold bool) (bad i64)) -> i64 (!try !actors)\n"
+    "  (if (fx= k 0) bad\n"
+    "    (let ((r (xa-try (lambda () (deep-job xs fold)))))\n"
+    "      (nomem (fx- k 1) xs fold (if (and (eq (vec-ref r 0) 'err) (stringp (vec-ref r 1))\n"
+    "                                        (fx>= (string-find (vec-ref r 1) \"pool error\" 0) 0)) (fx+ bad 1) bad)))))\n"
+    "(def- vm-kb ((xs (list str))) -> i64\n"
+    "  (cond ((null xs) -1)\n"
+    "        ((fx= (string-find (car xs) \"VmSize:\" 0) 0)\n"
+    "         (string-to-number (s/trim (sub (car xs) 7 (fx- (len (car xs)) 3)))))\n"
+    "        (t (vm-kb (cdr xs)))))\n"
+    "(def- status () -> (list str) !fs-ro (s/split-lines (read-file \"/proc/self/status\")))\n"
     "(def main () -> i64 (!actors !io !fs-ro !try)\n"
     "  (let* ((args (cli-args)) (cmd (car args)) (w (string-to-number (nth 1 args))))\n"
     "    (cond ((equal cmd \"sweep\")\n"
@@ -107,6 +134,14 @@
     "                                                         262144 524288 1048000 1048576))))))\n"
     "          ((equal cmd \"traps\") (print (cat \"TRAPS \" (str (traps w 50 0)))))\n"
     "          ((equal cmd \"dives\") (print (cat \"DIVES \" (str (dives w 50 0)))))\n"
+    "          ((or (equal cmd \"deep-pmap\") (equal cmd \"deep-pfold\"))\n"
+    "           (let* ((fold (equal cmd \"deep-pfold\")) (xs (id-list 0 (if fold 4096 127)))\n"
+    "                  (a (deeps 32 xs fold 0)) (v0 (vm-kb (status))) (b (deeps 128 xs fold 0)) (v1 (vm-kb (status))))\n"
+    "             (print (cat \"DEEP \" (str (fx+ a b)) \" flat=\" (if (and (fx> v0 0) (fx< (fx- v1 v0) 1024)) \"t\" (str (fx- v1 v0)))))))\n"
+    "          ((or (equal cmd \"nomem-pmap\") (equal cmd \"nomem-pfold\"))\n"
+    "           (let* ((fold (equal cmd \"nomem-pfold\")) (xs (id-list 0 w)) (a (nomem 4 xs fold 0)) (v0 (vm-kb (status)))\n"
+    "                  (b (nomem 60 xs fold 0)) (v1 (vm-kb (status))))\n"
+    "             (print (str (fx+ a b))) (print (str v0)) (print (str v1))))\n"
     "          (t (print (cat \"SMALL \" (str (small w 20000 0))))\n"
     "             (print (hwm-kb (s/split-lines (read-file \"/proc/self/status\"))))))\n"
     "    0))\n"))
@@ -142,6 +177,28 @@
     (print (cat "PASS " tag " lanes=4 SMALL 20000 VmHWM=" (str kb) " KiB"))
     0))
 
+;; Sweeps `ulimit -v` from `lim` to 28000 KiB over a job of `n` items with two lanes. VmSize must stay flat at every limit;
+;; returns how many limits failed all 64 attempts with at least 1 MiB of address space left for a leak to show in.
+(def- nomem-sweep ((bin str) (mode str) (n i64) (lim i64) (hits i64)) -> i64 !exec
+  (if (fx> lim 28000) hits
+    (let* ((r (sys-exec (list "/usr/bin/env" "ALIEN_POOL_MAX_WORKERS=2" "ALIEN_PAR_WORKERS=2" "/bin/sh" "-c"
+                              (cat "ulimit -v " (str lim) " && exec \"$@\"") "_" bin "--gc-size" "4194304"
+                              "--call" "main" "--" mode (str n)) ""))
+           (rows (if (fx= (nth 0 r) 0) (s/split-lines (nth 1 r)) nil)))
+      (if (fx< (len rows) 3)
+        (nomem-sweep bin mode n (fx+ lim 500) hits)
+        (let ((bad (s/parse-uint (nth 0 rows))) (v0 (s/parse-uint (nth 1 rows))) (v1 (s/parse-uint (nth 2 rows))))
+          (if (fx>= (fx- v1 v0) 256)
+            (error (cat mode " leaks when scratch cannot be mapped: ulimit -v " (str lim) " VmSize " (str v0) " -> " (str v1) " KiB")))
+          (nomem-sweep bin mode n (fx+ lim 500) (if (and (fx= bad 64) (fx>= (fx- lim v1) 1024)) (fx+ hits 1) hits)))))))
+
+;; Requires a flat sweep that really exercised the failure.
+(def- check-nomem ((bin str) (tag str) (mode str) (n i64)) -> i64 (!io !exec)
+  (let ((hits (nomem-sweep bin mode n 16000 0)))
+    (if (fx= hits 0) (error (cat tag " " mode ": no ulimit -v setting failed the scratch mapping")))
+    (print (cat "PASS " tag " " mode " items=" (str n) " VmSize flat (" (str hits) " failing limits)"))
+    0))
+
 ;; Runs the whole matrix for one optimization level.
 (def- check-level ((alien str) (td str) (src str) (opt str)) -> i64 (!io !exec)
   (let ((bin (sh/path-join td (cat "handoff" opt))) (gc64 (list "--gc-size" "65536")) (bcap (sh/path-join td (cat "handoff_cap" opt))))
@@ -159,6 +216,12 @@
     (expect bin opt 4 "traps" 0 nil "TRAPS 50")
     (repeat-dives bin opt 4 3)
     (expect bin opt 8 "dives" 512 gc64 "DIVES 50")
+    (expect bin opt 4 "deep-pmap" 512 nil "DEEP 160 flat=t")
+    (expect bin opt 8 "deep-pmap" 512 nil "DEEP 160 flat=t")
+    (expect bin opt 8 "deep-pmap" 512 gc64 "DEEP 160 flat=t")
+    (expect bin opt 8 "deep-pfold" 512 nil "DEEP 160 flat=t")
+    (check-nomem bin opt "nomem-pmap" 127)
+    (check-nomem bin opt "nomem-pfold" 4064)
     (check-small-rss bin opt)))
 
 ;; Runs one mode of the AArch64 build under qemu with a 512 KiB stack.

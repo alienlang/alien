@@ -3491,7 +3491,7 @@
                     (tpos (if (fx> (len taddr) 0) (string-find dtxt (cat "\n  " taddr ":\t") 0) -1))
                     (tnl (if (fx>= tpos 0) (string-find dtxt "\n" (fx+ tpos 1)) -1))
                     (tline (if (fx> tnl tpos) (sub dtxt (fx+ tpos 1) tnl) "")))
-               (and (fx>= cpos 0) (fx>= jpos 0) (fx>= (string-find tline "xor    %eax,%eax" 0) 0)))))
+               (and (fx>= cpos 0) (fx>= jpos 0) (fx>= (string-find tline "mov    $0x7,%eax" 0) 0)))))
          (m2 (parse-gc-stat (at x2 2) "MINOR="))
          (mo (parse-gc-stat (at xo 2) "MINOR="))
          (jo (parse-gc-stat (at xo 2) "MAJOR="))
