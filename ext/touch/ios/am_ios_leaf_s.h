@@ -74,6 +74,8 @@ int64_t am_uikit_s_photo_key(const uint8_t *k_base, int64_t k_len);
 int64_t am_uikit_s_ui_enum(int64_t sel, int64_t x);
 int64_t am_uikit_s_text_rev(int64_t text_rev, int64_t local_rev, int64_t len);
 int64_t am_uikit_s_a11y_role(const uint8_t *s_base, int64_t s_len);
+int64_t am_uikit_s_element(int64_t kind, int64_t mask, int64_t children, int64_t has_interactive_child,
+                           int64_t semantic, int64_t bindings);
 int64_t am_uikit_s_a11y_traits(int64_t cur, int64_t mask, int64_t hdr, int64_t sel, int64_t mode);
 int64_t am_uikit_s_deep_link(const uint8_t *r_base, int64_t r_len);
 int64_t am_uikit_s_deep_route(const uint8_t *r_base, int64_t r_len, const uint8_t *h_base, int64_t h_len);

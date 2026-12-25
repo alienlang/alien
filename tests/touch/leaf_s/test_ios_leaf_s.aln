@@ -84,12 +84,12 @@
         "am_ios_s_validate_misc" "am_ios_s_ammq_op" "am_ios_s_utf8_ok" "am_ios_s_valid_uri"
         "am_ios_s_dl_op" "am_ios_s_amev_write" "am_ios_s_event_op" "am_ios_s_present" "am_ios_s_modal_tag"))
 
-;; Return the 61 expected `am_uikit_s_*` leaf names of `ext/touch/ios/am_uikit_leaf_s.aln` (AMUIKitHost.m kernels).
+;; Return the 62 expected `am_uikit_s_*` leaf names of `ext/touch/ios/am_uikit_leaf_s.aln` (AMUIKitHost.m kernels).
 (def- expected-uikit-names () -> (list str)
   (list "am_uikit_s_q4"
         "am_uikit_s_weight_idx" "am_uikit_s_rgba_dark" "am_uikit_s_img_magic_ok" "am_uikit_s_utf8_clamp"
         "am_uikit_s_anim_dt_us" "am_uikit_s_anim_plan" "am_uikit_s_kb_inset" "am_uikit_s_scroll_offset"
-        "am_uikit_s_dismiss" "am_uikit_s_nav_plan"
+        "am_uikit_s_dismiss" "am_uikit_s_nav_plan" "am_uikit_s_element"
         "am_uikit_s_chrome_bits" "am_uikit_s_amef_next" "am_uikit_s_measure_pack"
         "am_uikit_s_photo_key" "am_uikit_s_ui_enum" "am_uikit_s_text_rev" "am_uikit_s_a11y_role"
         "am_uikit_s_a11y_traits" "am_uikit_s_deep_link" "am_uikit_s_pres_layout" "am_uikit_s_chrome_frame_v2"
@@ -407,6 +407,73 @@
         -1))
     (progn (print "[SKIP] test_ios_leaf_s (shared .so visibility): readelf not found") 1)))
 
+;; Substitute the two object getters and capture dispatch_async arguments in a one-turn C queue. Exercise the
+;; extracted loop with both injected failures and the live reconciler; a second outstanding retry is a test error.
+(def- receipt-loop ((host str)) -> str
+  (let* ((body (c-fn-body host "static void deliverReceipt("))
+         (a (s/replace-all body "vc.alienHost" "vc"))
+         (b (s/replace-all a "data.bytes" "data"))
+         (c (s/replace-all b "__weak " ""))
+         (d (s/replace-all c "dispatch_async(dispatch_get_main_queue(), ^{\n        deliverReceipt(" "enqueue("))
+         (e (s/replace-all d "\n      });" "")))
+    (cat
+      "typedef AmIosHost AMUIKitViewController; typedef const uint8_t NSData;\n"
+      "static struct Retry { AmIosHost *h; int kind; uint32_t id, ep; int32_t status; const uint8_t *p;\n"
+      "  uint16_t len; int flags; unsigned retries; } queued;\n"
+      "static int drains;\n"
+      "static void enqueue(AmIosHost *h, int kind, uint32_t id, uint32_t ep, int32_t status, const uint8_t *p,\n"
+      "                    uint16_t len, int flags, unsigned retries) {\n"
+      "  if (queued.h) abort();\n"
+      "  queued = (struct Retry){h,kind,id,ep,status,p,len,flags,retries};\n}\n"
+      (s/replace-all e "[vc dispatchCommittedEffects]" "++drains") "\n}\n"
+      "static void nextTurn(void) {\n"
+      "  struct Retry r=queued; queued.h=NULL;\n"
+      "  deliverReceipt(r.h,r.kind,r.id,r.ep,r.status,r.p,r.len,r.flags,r.retries);\n}\n")))
+
+;; Compile the shipped receipt loop with the real AMEV writer and injected turn failures. Check the exact
+;; quarantine wire identity, one attempt only, and both stale-at-entry and changed-during-turn epochs.
+(def- receipt-checks ((host str)) -> str
+  (cat
+    "struct AmIosHost { int mode, calls, retired, bad; uint8_t kind; };\n"
+    "static uint32_t epoch;\n"
+    "AmApp *am_ios_host_app(AmIosHost *h) { (void)h; return NULL; }\n"
+    "uint32_t am_app_committed_code_epoch(const AmApp *app) { (void)app; return epoch; }\n"
+    "uint32_t am_ios_host_view_epoch(const AmIosHost *h) { (void)h; return 17; }\n"
+    "uint32_t am_ios_host_frame_seq(const AmIosHost *h) { return 41 + h->calls; }\n"
+    "static int turn(AmIosHost *h) {\n"
+    "  if (++h->calls > 4) abort();\n"
+    "  if (h->mode == 4) return AM_ERR_BUSY;\n"
+    "  if (h->mode == 2) ++epoch;\n"
+    "  return h->mode == 0 ? AM_OK : AM_ERR_INVALID;\n}\n"
+    "int am_ios_host_step_raw(AmIosHost *h, const uint8_t *b, size_t n) {\n"
+    "  if (n != 64) abort();\n"
+    "  h->bad |= am_rd_u16(b+6) != (h->calls ? AM_EV_FLAG_QUARANTINE_ASYNC : 0) ||\n"
+    "    am_rd_u32(b+8) != 17 || am_rd_u32(b+12) != (uint32_t)(41+h->calls) || am_rd_u32(b+16) != 1 ||\n"
+    "    b[20] != h->kind || am_rd_u32(b+44) != 0x87654321U || am_rd_u32(b+52) != 9;\n"
+    "  if (!h->calls) { h->bad |= h->kind != AM_EV_TIMER; return turn(h); }\n"
+    "  ++h->retired; return h->mode == 3 ? turn(h) : AM_OK;\n}\n"
+    "int am_ios_host_send_effect_result(AmIosHost *h, uint32_t id, int32_t status, uint32_t ep,\n"
+    "                                   const uint8_t *p, uint16_t n, uint32_t ts) {\n"
+    "  h->bad |= h->kind != AM_EV_EFFECT_RESULT || id != 0x87654321U || status != -5 || ep != 9 ||\n"
+    "            !p || n != 1 || *p != 'x' || ts || h->calls;\n"
+    "  return turn(h);\n}\n"
+    (receipt-loop host)
+    "static int test_receipts(void) {\n"
+    "  for (int mode = 0; mode <= 3; ++mode) for (int i = 0; i < 2; ++i) {\n"
+    "    AmIosHost h = {.mode=mode, .kind=i ? AM_EV_EFFECT_RESULT : AM_EV_TIMER};\n"
+    "    epoch = 10; deliverReceipt(&h, h.kind, 1, 9, 0, NULL, 0, 0, 3); CHK(!h.calls, 121);\n"
+    "    epoch = 9; deliverReceipt(&h, h.kind, 0x87654321U, 9, -5, (const uint8_t *)\"x\", 1, 0, 3);\n"
+    "    CHK(!h.bad && h.calls == 1 + (mode == 3) && h.retired == (mode == 1 || mode == 3), 122);\n"
+    "  }\n"
+    "  for (int stale=0; stale<=1; ++stale) {\n"
+    "    AmIosHost h = {.kind=AM_EV_EFFECT_RESULT,.mode=4}; drains=0; epoch=9;\n"
+    "    deliverReceipt(&h,h.kind,1,9,0,NULL,0,0,3); epoch += stale;\n"
+    "    for (int j=0; j<(stale ? 1 : 3); ++j) {\n"
+    "      CHK(queued.h==&h && !queued.flags && queued.retries==2U-j, 123); nextTurn();\n"
+    "    }\n"
+    "    CHK(!queued.h && !drains && !h.retired && h.calls==(stale ? 1 : 4), 124);\n"
+    "  }\n  return 0;\n}\n"))
+
 ;; Unit test C source part 1: headers, hash index, rehash, grow_cap, pending scroll ops.
 (def- unit-c-part1 ((emit-hdr str)) -> str
   (cat
@@ -662,7 +729,8 @@
     "NULL, NULL, 4, em18) == -1, 100);\n"
     "  return 0;\n}\n\n"
     "int main(void) {\n"
-    "  int r = test_index_grow_pending(); if (r) return r;\n"
+    "  int r = test_receipts(); if (r) return r;\n"
+    "  r = test_index_grow_pending(); if (r) return r;\n"
     "  r = test_tree_children_and_lazy(); if (r) return r;\n"
     "  r = test_pass1_and_validators(); if (r) return r;\n"
     "  r = test_present();\n"
@@ -674,11 +742,13 @@
     "  return 0;\n}\n"))
 
 ;; C11 source for H1 realloc-OOM injection & retry regression test (decoded_ops + pending_scrolls).
-(def- oom-c-src () -> str
+(def- oom-c-src ((host str)) -> str
   (cat
     "#include <limits.h>\n#include <stdbool.h>\n#include <stdint.h>\n#include <stdio.h>\n#include <stdlib.h>\n#include "
     "<string.h>\n"
     "#include \"am_ios_reconciler.h\"\n#include \"AMUIKitMockRuntime.h\"\n"
+    "#include \"am_ios_leaf_s.h\"\n"
+    (receipt-loop host)
     "extern void *__real_realloc(void *ptr, size_t sz);\n"
     "static size_t g_fail_sz = 0; static int g_fail_hits = 0;\n"
     "void *__wrap_realloc(void *ptr, size_t sz) {\n"
@@ -689,20 +759,37 @@
     "static int apply_buf(AmIosHost *h, const uint8_t *buf, uint32_t len) {\n"
     "  AmPatchEnvelope env = {0}; env.patch_bytes = buf; env.patch_len = len;\n"
     "  bool need_reset = false; return am_ios_host_apply_patch(h, &env, &need_reset);\n}\n"
+    (reentry-callbacks) (oom-main)))
+
+;; The setter runs synchronously inside patch application, before the reconciler releases its busy guard.
+(def- reentry-callbacks () -> str
+  (cat
     "static const uint8_t DL_SCHEMA[3] = {0, 0, 2};\n"
     "static AmIosHost *g_dl_h = NULL; static int g_dl_cnt = 0, g_dl_reent = 0; static char g_dl_route[32];\n"
     "static int (*g_orig_str)(void *, uint32_t, uint16_t, const uint8_t *, uint16_t) = NULL;\n"
     "static int dl_init(AmExecCtx *c, AmVal *o) { (void)c; *o = am_val_from_i59(0); return AM_OK; }\n"
+    "static int completions, reject; static uint32_t first_id;\n"
     "static int dl_upd(AmExecCtx *ctx, AmVal st, AmVal ev, AmVal *out) {\n"
-    "  int err = 0; int64_t s = 0; am_val_get_i64(st, &s);\n"
-    "  if ((am_rt_struct_tag_of(ctx, ev, &err) & 0xFFFFU) == AM_EV_DEEP_LINK) {\n"
+    "  int err = 0; int64_t s = 0; am_val_get_i64(st, &s); AmVal effects=AM_NIL;\n"
+    "  int kind=am_rt_struct_tag_of(ctx, ev, &err) & 0xFFFFU;\n"
+    "  if (kind==AM_EV_EFFECT_RESULT) {\n"
+    "    ++completions; if (reject) return AM_ERR_INVALID;\n"
+    "    const uint8_t *p; uint32_t n; int64_t status;\n"
+    "    if (!am_val_get_str(ctx,am_rt_struct_get(ctx,ev,7,&err),&p,&n) || n!=2 || memcmp(p,\"ok\",2) ||\n"
+    "        !am_val_get_i64(am_rt_struct_get(ctx,ev,4,&err),&status) || status!=-5) abort();\n"
+    "  } else if (kind == AM_EV_DEEP_LINK) {\n"
+    "    if (g_dl_cnt==0 || g_dl_cnt==2) {\n"
+    "      static const uint8_t data[]=\"native.share\\n{}\";\n"
+    "      AmVal pl=am_rt_mk_str(ctx,data,sizeof(data)-1,&err), eff=am_rt_mk_effect(ctx,AM_EFF_NATIVE,pl,&err);\n"
+    "      effects=am_rt_mk_vec(ctx,&eff,1,&err);\n"
+    "    }\n"
     "    const uint8_t *sp = NULL; uint32_t sl = 0;\n"
     "    if (am_val_get_str(ctx, am_rt_struct_get(ctx, ev, 7, &err), &sp, &sl)) {\n"
     "      size_t cp = sl < 31U ? sl : 31U; memcpy(g_dl_route, sp, cp); g_dl_route[cp] = 0;\n"
     "    }\n"
     "    g_dl_cnt++;\n"
     "  }\n"
-    "  *out = am_rt_mk_pair(ctx, am_val_from_i59(s + 1), AM_NIL, &err); return err;\n}\n"
+    "  *out = am_rt_mk_pair(ctx, am_val_from_i59(s + 1), effects, &err); return err;\n}\n"
     "static int dl_view(AmExecCtx *ctx, AmVal st, AmVal *out) {\n"
     "  int err = 0; int64_t s = 0; am_val_get_i64(st, &s); AmVal sv[17];\n"
     "  for (int i = 0; i < 17; ++i) sv[i] = am_val_from_i59(0);\n"
@@ -717,7 +804,16 @@
     "  if (g_dl_cnt == 1 && !g_dl_reent && g_dl_h) {\n"
     "    g_dl_reent = 1; (void)am_ios_host_enqueue_deep_link(g_dl_h, (const uint8_t *)\"/second\", 7);\n"
     "  }\n"
-    "  return g_orig_str(ctx, nid, pid, u, n);\n}\n"
+    "  if (g_dl_cnt==2 && first_id) {\n"
+    "    uint32_t id=first_id; first_id=0;\n"
+    "    deliverReceipt(g_dl_h, AM_EV_EFFECT_RESULT, id, am_app_committed_code_epoch(am_ios_host_app(g_dl_h)),\n"
+    "                   -5, (const uint8_t *)\"ok\", 2, 0, 3);\n"
+    "  }\n"
+    "  return g_orig_str(ctx, nid, pid, u, n);\n}\n"))
+
+;; Drive OOM retries and reentrancy against the same mock host implementation used for runtime parity.
+(def- oom-main () -> str
+  (cat
     "int main(void) {\n"
     "  AmMockUIKit mock; am_mock_uikit_init(&mock);\n"
     "  AMUIKitOps ops = am_mock_uikit_ops();\n"
@@ -767,18 +863,32 @@
     "  /* 3) M1 regression: synchronous deep-link enqueue inside UIKit callback during drain must survive pop */\n"
     "  AmMockUIKit *m2 = (AmMockUIKit *)calloc(1, sizeof(*m2)); OCHK(m2 != NULL, 13); am_mock_uikit_init(m2);\n"
     "  AMUIKitOps o2 = am_mock_uikit_ops(); g_orig_str = o2.set_prop_str; o2.set_prop_str = reent_set_prop_str;\n"
-    "  AmIosHost *h2 = am_ios_host_create_with_config_profile(AM_PROFILE_WAVE3_V1, 0U, &o2, m2, &AM_SLAB_COMPACT);\n"
+    "  AmIosHost *h2 = am_ios_host_create_with_config_profile(AM_PROFILE_UI_V1, AM_CAP_NATIVE, &o2, m2,\n"
+    "                                                        &AM_SLAB_COMPACT);\n"
     "  OCHK(h2 != NULL, 14); g_dl_h = h2; g_dl_cnt = 0; g_dl_reent = 0; g_dl_route[0] = 0;\n"
     "  AmAotVTable vt = {0}; vt.abi_version = 1U; vt.schema_desc = DL_SCHEMA; vt.schema_desc_len = 3U;\n"
     "  vt.schema_hash = am_schema_hash(DL_SCHEMA, 3U); vt.fn_init = dl_init; vt.fn_update = dl_upd; vt.fn_view = "
     "dl_view;\n"
-    "  OCHK(am_app_register_aot(am_ios_host_app(h2), &vt) == AM_OK, 15);\n"
+    "  vt.cap_mask=AM_CAP_NATIVE; AmApp *app=am_ios_host_app(h2);\n"
+    "  OCHK(am_app_register_aot(app, &vt) == AM_OK, 15);\n"
     "  OCHK(am_ios_host_send_viewport_insets(h2, 6240, 12800, 0, 0, 0, 0, 0, 32, false, 10) == AM_OK, 16);\n"
     "  OCHK(am_ios_host_enqueue_deep_link(h2, (const uint8_t *)\"/first\", 6) == AM_OK, 17);\n"
     "  OCHK(am_ios_host_drain_deep_link(h2, 20) == AM_OK && g_dl_cnt == 1 && g_dl_reent == 1 && strcmp(g_dl_route, "
     "\"/first\") == 0 && am_ios_host_pending_deep_links(h2) == 1U, 18);\n"
+    "  OCHK(app->pending_async_count==1 && am_ios_host_ack_effects(h2)==AM_OK, 22);\n"
+    "  first_id=app->pending_async[0].id;\n"
     "  OCHK(am_ios_host_drain_deep_link(h2, 30) == AM_OK && g_dl_cnt == 2 && strcmp(g_dl_route, \"/second\") == 0 && "
     "am_ios_host_pending_deep_links(h2) == 0U, 19);\n"
+    "  OCHK(queued.h==h2 && !queued.flags && queued.retries==2 && app->pending_async_count==1, 23);\n"
+    "  OCHK(!completions && !drains && !first_id, 24); nextTurn();\n"
+    "  OCHK(!queued.h && completions==1 && drains==1 && app->pending_async_count==0, 25);\n"
+    "  OCHK(am_ios_host_enqueue_deep_link(h2,(const uint8_t *)\"/fail\",5)==AM_OK, 26);\n"
+    "  OCHK(am_ios_host_drain_deep_link(h2,40)==AM_OK && app->pending_async_count==1, 28);\n"
+    "  OCHK(am_ios_host_ack_effects(h2)==AM_OK, 29); reject=1;\n"
+    "  deliverReceipt(h2,AM_EV_EFFECT_RESULT,app->pending_async[0].id,am_app_committed_code_epoch(app),\n"
+    "                 0,NULL,0,0,3);\n"
+    "  OCHK(!queued.h && completions==2 && drains==2 && app->pending_async_count==0, 27);\n"
+    "  puts(\"[OK] test_ios_leaf_s (patch BUSY -> deferred result + failure quarantine, pending=0)\");\n"
     "  /* Easy Low: rejected live reload leaves caller AmLiveReloadReport untouched; accepted call zeroes it */\n"
     "  AmLiveReloadReport rep, want; memset(&rep, 0x5A, sizeof(rep)); want = rep;\n"
     "  OCHK(am_ios_host_hot_reload_live(h2, NULL, 0, 0, &rep) == AM_ERR_INVALID && memcmp(&rep, &want, sizeof(rep)) == "
@@ -811,7 +921,7 @@
     (if (not (equal os "Linux"))
       (progn (print "[SKIP] test_ios_leaf_s (realloc OOM wrap): -Wl,--wrap requires GNU/ELF linker") 1)
       (progn
-        (write-file src (oom-c-src))
+        (write-file src (oom-c-src (read-file (sh/path-join inc-ios "AMUIKitHost.m"))))
         (let* ((core (cons "ext/touch/ios/am_ios_reconciler.c" (mock-host-srcs)))
                (cpaths (prefix-paths root core))
                (core-os (ensure-core-leaves root wd t))
@@ -907,6 +1017,7 @@
                (r-so (if (fx= (at c99 0) 0) (check-shared-visibility cc root wd obj) -1))
                (src (sh/path-join wd "am_ios_leaf_unit.c"))
                (_ (write-file src (cat (unit-c-part1 hdr) (unit-c-part2) (unit-c-uri-shapes)
+                                       (receipt-checks (read-file (sh/path-join inc-ios "AMUIKitHost.m")))
                                        (ufxc/presentation-unit) (unit-c-part3))))
                (b-o2 (sh/path-join wd "am_ios_leaf_unit_o2"))
                (drv (sh/path-join wd "ios_unit.o"))
@@ -1123,6 +1234,7 @@
     "  if (str_eq(s, n, \"link\")) return 4;\n"
     "  if (str_eq(s, n, \"text\")) return 5;\n"
     "  if (str_eq(s, n, \"progress\") || str_eq(s, n, \"progressbar\")) return 6;\n"
+    "  if (str_eq(s, n, \"search\")) return 7;\n"
     "  return 0;\n"
     "}\n"
     "static uint64_t ref_traits(uint64_t t, int32_t x, uint64_t hd, uint64_t sl, int prop) {\n"
@@ -1317,6 +1429,12 @@
     "    while ((er = am_uikit_s_amef_next(ef, (int64_t)len, ec)) >= 0) {\n"
     "      CHK(len >= 16 && ec[6] == (int64_t)epoch, 37);\n"
     "      if (er == 0) continue;\n"
+    "      if (er >= 2) {\n"
+    "        CHK(ec[2] >= 24 && ec[0] == ec[2] + ec[4] && ec[0] <= (int64_t)len, 350);\n"
+    "        uint8_t k = ef[ec[2] - 4];\n"
+    "        CHK(er == 4 ? (k == 4 || k == 5) && !ec[3] : er <= 3 && k == (er == 2 ? 1 : 3), 350);\n"
+    "        continue; /* ref_amef logs native records only */\n"
+    "      }\n"
     "      CHK(ng + 4 <= 160, 37);\n"
     "      got[ng] = ec[1]; got[ng + 1] = ec[2]; got[ng + 2] = ec[3]; got[ng + 3] = ec[4];\n"
     "      ng += 4;\n"
@@ -1358,11 +1476,11 @@
     "  return 0;\n"
     "}\n"
     "static int t_w11_str(int64_t iters) {\n"
-    "  static const char *const R[8] = {\"button\", \"image\", \"header\", \"link\", \"text\", \"progress\",\n"
-    "                                   \"progressbar\", \"https://h.example/a/b\"};\n"
+    "  static const char *const R[] = {\"button\", \"image\", \"header\", \"link\", \"text\", \"progress\",\n"
+    "                                  \"progressbar\", \"search\", \"https://h.example/a/b\"};\n"
     "  static const char alpha[] = \"https:/?#%@:\\\\buttonimagehdrlkxpgsb.ex\";\n"
     "  uint8_t s[48];\n"
-    "  for (int r = 0; r < 8; r++) {\n"
+    "  for (size_t r = 0; r < sizeof R / sizeof R[0]; r++) {\n"
     "    size_t n = 0;\n"
     "    while (R[r][n] != 0) n++;\n"
     "    memcpy(s, R[r], n);\n"
@@ -1454,6 +1572,58 @@
     "  return 0;\n"
     "}\n"))
 
+;; Mixed, unaligned AMEF records, every truncation point, and all logical VoiceOver leaf states.
+(def- uikit-effects-checks () -> str
+  (cat
+    "static int t_effects(void) {\n"
+    "  const struct { uint8_t kind, len, action; int arg; const char *data; } cases[] = {\n"
+    "    {1, 3, 2, 500, \"500\"}, {4, 3, 4, 0, \"url\"}, {3, 9, 3, 3, \"selection\"}, {5, 0, 4, 0, \"\"},\n"
+    "    {2, 0, 0, 0, \"\"},\n"
+    "    {6, 6, 1, 3, \"svc\\n{}\"}, {1, 7, 2, 42, \" \\t042\\r\\n\"}, {3, 5, 3, 2, \"heavy\"},\n"
+    "    {1, 8, 2, 86400000, \"99999999\"}, {3, 6, 3, 1, \"medium\"}, {1, 0, 2, 0, \"\"},\n"
+    "    {1, 3, 2, 0, \"1 2\"}, {1, 9, 2, 0, \"123456789\"}, {3, 5, 3, 0, \"light\"},\n"
+    "    {3, 9, 3, 0, \"selectiox\"}, {1, 3, 2, 0, \"5\\0001\"}, {3, 0, 3, 0, \"\"},\n"
+    "    {1, 8, 2, 12345678, \"12345678\"}, {6, 2, 1, 1, \"x\\n\"}, {3, 6, 3, 0, \"mediuX\"}\n"
+    "  };\n"
+    "  enum { N = sizeof cases / sizeof cases[0] };\n"
+    "  uint8_t b[512] = {'A','M','E','F',1,0,0,0,4,3,2,1,N};\n"
+    "  int end[N + 1] = {16};\n"
+    "  for (int i = 0; i < N; ++i) {\n"
+    "    int p = end[i]; b[p] = (uint8_t)(i + 1); b[p+3] = 128; b[p+4] = cases[i].kind;\n"
+    "    b[p+6] = cases[i].len; memcpy(b+p+8, cases[i].data, cases[i].len);\n"
+    "    end[i+1] = p + 8 + cases[i].len;\n"
+    "  }\n"
+    "  for (int cut = 0; cut <= end[N]; ++cut) {\n"
+    "    int64_t ec[7] = {0};\n"
+    "    for (int i = 0; i < N && end[i+1] <= cut; ++i) {\n"
+    "      CHK(am_uikit_s_amef_next(b, cut, ec) == cases[i].action, 351);\n"
+    "      CHK(ec[0] == end[i+1] && ec[1] == INT64_C(2147483649) + i && ec[2] == end[i]+8, 352);\n"
+    "      CHK(!cases[i].action || ec[3] == cases[i].arg, 353);\n"
+    "      CHK(ec[4] == cases[i].len && ec[5] == N-1-i && ec[6] == 0x01020304, 354);\n"
+    "    }\n"
+    "    CHK(am_uikit_s_amef_next(b, cut, ec) == -1, 355);\n"
+    "  }\n"
+    "  for (int k = 0; k <= 12; ++k) for (int mask = 0; mask < 8; ++mask) {\n"
+    "    for (int label = 0; label <= 3; ++label) for (int bind = 0; bind <= 8; bind += 4) {\n"
+    "      int host = k == 8 || k == 9 || k == 12, control = k == 5 || k == 6 || k == 10;\n"
+    "      int protect = host || control || bind || label >= 2 || (mask & 3);\n"
+    "      int leaf = !host && (control || bind == 4 || k == 4 || label);\n"
+    "      CHK(am_uikit_s_element(k, mask, 0, 0, label, bind) == (mask < 4 ? 2*protect + leaf : 0), 356);\n"
+    "      CHK(am_uikit_s_element(k, mask, 2, 1, label, bind) == (mask < 4 ? 2 : 0), 357);\n"
+    "      int group = !host && (control || (bind == 4 && label && label != 3));\n"
+    "      for (int count=1; count<=3; ++count)\n"
+    "        CHK(am_uikit_s_element(k, mask, count, 0, label, bind) == (mask < 4 ? 2*protect + group : 0), 361);\n"
+    "    }\n"
+    "  }\n"
+    "  /* Chip text and the duplicate icon label can group; a nested button protects every ancestor. */\n"
+    "  int icon = am_uikit_s_element(7, 0, 0, 0, 1, 0), text = am_uikit_s_element(4, 0, 0, 0, 0, 0);\n"
+    "  CHK(am_uikit_s_element(0, 0, 1, icon >> 1, 2, 4) == 3, 362);\n"
+    "  CHK(am_uikit_s_element(0, 0, 1, text >> 1, 2, 4) == 3, 362);\n"
+    "  int button = am_uikit_s_element(5, 0, 1, 0, 0, 0);\n"
+    "  int wrapper = am_uikit_s_element(1, 0, 1, button >> 1, 0, 0);\n"
+    "  CHK(am_uikit_s_element(0, 0, 2, wrapper >> 1, 2, 4) == 2, 363);\n"
+    "  return 0;\n}\n"))
+
 ;; am_uikit_s_* parity driver C source (differential checks + fail-closed guards, part 2).
 (def- uikit-drv-chk-2 () -> str
   (cat
@@ -1534,6 +1704,7 @@
     "  int r = t_fp(FP_ITERS);\n"
     "  if (r == 0) r = t_int();\n"
     "  if (r == 0) r = t_bytes(BYTE_ITERS);\n"
+    "  if (r == 0) r = t_effects();\n"
     "  if (r == 0) r = t_nav(BYTE_ITERS);\n"
     "  if (r == 0) r = t_str(BYTE_ITERS);\n"
     "  if (r == 0) r = t_w11_int(BYTE_ITERS);\n"
@@ -1555,13 +1726,14 @@
     "  if (r == 0) r = t_w13t(BYTE_ITERS);\n"
     "  if (r == 0) r = t_write_plan();\n"
     "  if (r == 0) r = t_controls();\n"
+    "#ifdef AM_HOSTED_ABI\n  if (r == 0) r = t_accessibility();\n#endif\n"
     "  if (r != 0) return r;\n"
     "#ifdef HAVE_FMA_REF\n"
     "  out_s(\"[INFO] uikit_leaf_s rgba_dark: FMA-contracted luma differs on \");\n"
     "  out_i(g_fma_diff);\n"
     "  out_s(\" knife-edge colors (|luma - 0.28| <= 1 ulp)\\n\");\n"
     "#endif\n"
-    "  out_s(\"[PASS] uikit_leaf_s parity (61 leaves vs exact replaced ObjC/C math)\\n\");\n"
+    "  out_s(\"[PASS] uikit_leaf_s parity (62 leaves, UIKit parity and effects)\\n\");\n"
     "  return 0;\n"
     "}\n"))
 
@@ -1724,18 +1896,26 @@
                 (list 0 "" "")
                 (sh/exec-cmd (append (list cxx "-std=c++20" "-x" "c++") (append base (list tu))) ""))))
     (cond
-      ((not (and (fx= (len rp) 25) (fx= (len up) 61)))
-       (progn (print-err (cat "[FAIL] expected 25 + 61 declarations, got " (str (len rp)) " + " (str (len up)))) -1))
+      ((not (and (fx= (len rp) 25) (fx= (len up) 62)))
+       (progn (print-err (cat "[FAIL] expected 25 + 62 declarations, got " (str (len rp)) " + " (str (len up)))) -1))
       ((not (fx= miss 0))
        (progn (print-err (cat "[FAIL] leaf header: " (str miss) " prototype mismatch(es) in am_ios_leaf_s.h")) -1))
       ((not (and (fx= (at r99 0) 0) (fx= (at r11 0) 0) (fx= (at rxx 0) 0)))
        (progn (print-err (cat "[FAIL] leaf header redeclaration:\n" (at r99 2) (at r11 2) (at rxx 2))) -1))
-      (t (progn (print (cat "[OK] test_ios_leaf_s --emit-header == am_ios_leaf_s.h (25 reconciler + 61 UIKit, "
+      (t (progn (print (cat "[OK] test_ios_leaf_s --emit-header == am_ios_leaf_s.h (25 reconciler + 62 UIKit, "
                             (if (null cxx) "C99/C11)" "C99/C11/C++20)")))
                 (if (null cxx) (progn (print "[SKIP] C++20 header: clang++ not found") 1) 0))))))
 
+;; Extract only property writes that do not need UIKit's target/action and recognizer machinery.
+(def- accessibility-source ((m str)) -> str
+  (ufxc/accessibility-checks
+    (c-fn-body m "static void syncAccessibility(")
+    (c-span (c-fn-body m "static int ui_bind(") "int64_t gb = am_uikit_s_bind(" "  if (gb == 1)")
+    (c-span (c-fn-body m "static int ui_str(") "lb.text = x;" "\n    }")
+    (c-span (c-fn-body m "static int ui_i32(") "syncAccessibility(n);\n    if (n.kind == AM_VIEW_TEXT &&" "\n  }")))
+
 ;; Assemble the am_uikit_s_* parity driver for a prelude (hosted or freestanding).
-(def- uikit-drv-src ((prelude str)) -> str
+(def- uikit-drv-src ((prelude str) (accessibility str)) -> str
   (cat prelude (ufxb/uikit-drv-ref-1) (ufxb/uikit-drv-ref-2) (uikit-drv-ref-3) (uikit-drv-ref-4) (ufx/uikit-drv-ref-5)
        (ufx/uikit-drv-ref-6) (ufxb/uikit-wire-args-c) (ufx/uikit-drv-ref-7) (ufx/uikit-drv-ref-8) (ufx/uikit-drv-ref-9)
        (ufx/uikit-drv-ref-10) (ufx/uikit-drv-ref-11) (ufx/uikit-drv-ref-12) (ufx/uikit-drv-ref-13)
@@ -1743,7 +1923,7 @@
        (ufx/uikit-drv-ref-18) (ufxb/uikit-drv-ref-19) (ufxb/uikit-drv-ref-20) (ufxb/uikit-drv-ref-21)
        (ufxb/uikit-drv-ref-22) (ufxb/uikit-drv-ref-23) (ufxb/uikit-drv-ref-24)
        (ufxb/uikit-drv-ref-25) (ufxb/uikit-drv-ref-26) (ufxc/uikit-drv-ref-27) (ufxc/uikit-drv-ref-28)
-       (ufxc/uikit-write-checks) (ufxc/uikit-control-checks)
+       (ufxc/uikit-write-checks) (ufxc/uikit-control-checks) (uikit-effects-checks) accessibility
        (uikit-drv-chk-1) (uikit-drv-chk-2) (uikit-drv-chk-3) (uikit-drv-chk-4) (ufx/uikit-drv-chk-5)
        (ufx/uikit-drv-chk-6) (ufx/uikit-drv-chk-7) (ufx/uikit-drv-chk-8) (ufx/uikit-drv-chk-9) (ufx/uikit-drv-chk-10)
        (ufx/uikit-drv-chk-11) (ufx/uikit-drv-chk-12) (ufx/uikit-drv-chk-13) (ufx/uikit-drv-chk-14)
@@ -1767,8 +1947,9 @@
          (emit-h (sh/path-join wd (cat "am_uikit_leaf_s_" htgt ".h")))
          (full (sh/path-join wd "uikit_drv_full.c"))
          (lite (sh/path-join wd "uikit_drv_lite.c"))
-         (_a (write-file full (uikit-drv-src (uikit-drv-pre-host emit-h "1" "2000000" "400000"))))
-         (_b (write-file lite (uikit-drv-src (uikit-drv-pre-host emit-h "97" "40000" "20000"))))
+         (sync (accessibility-source (read-file (sh/path-join root "ext/touch/ios/AMUIKitHost.m"))))
+         (_a (write-file full (uikit-drv-src (uikit-drv-pre-host emit-h "1" "2000000" "400000") sync)))
+         (_b (write-file lite (uikit-drv-src (uikit-drv-pre-host emit-h "97" "40000" "20000") sync)))
          (flags (list "-std=c11" "-ffp-contract=off" "-Wall" "-Wextra" "-Werror" "-Wpedantic"
                       (cat "-I" (sh/path-join root "ext/touch/core")) (cat "-I" (sh/path-join root "ext/touch/ios"))))
          (b-o2 (sh/path-join wd "uikit_drv_o2"))
@@ -1831,6 +2012,23 @@
                              (at rr 1) ", stderr " err ")\n" (at rb 2) (at rl 2)))
              -1))))
 
+;; A skipped receipt, stale style, wrong delay or flattened subtree must trip its own assertion.
+(def- effect-mutants () -> (list (vec str))
+  (list (vec "lost timer" "351" "am_uikit_timer_ms b p plen)) (return 2)" "am_uikit_timer_ms b p plen)) (return 0)")
+        (vec "lost haptic" "351" "am_uikit_haptic b p plen)) (return 3)" "am_uikit_haptic b p plen)) (return 0)")
+        (vec "lost HTTP denial" "351" "(or (= kind 4) (= kind 5))" "(= kind 5)")
+        (vec "lost storage denial" "351" "(or (= kind 4) (= kind 5))" "(= kind 4)")
+        (vec "denial keeps stale delay" "350" "(ptr-put-i64! cur 3 0) (return 4)" "(return 4)")
+        (vec "timer place value" "353" "(* ms 10)" "(* ms 1)")
+        (vec "timer cap" "353" "86400000 ms" "86400001 ms")
+        (vec "haptic selection suffix" "353" "(= (at b (+ p 8)) 110)" "(= (at b (+ p 8)) 120)")
+        (vec "haptic medium length only" "353" "(and (= n 6) (= word 120351046788461))" "(= n 6)")
+        (vec "VoiceOver hidden" "356" "(!= (bit-and mask 4) 0) (return 0)" "(!= (bit-and mask 2) 0) (return 0)")
+        (vec "VoiceOver child button" "357" "(!= has_interactive_child 0)" "(> has_interactive_child 1)")
+        (vec "VoiceOver passive child" "361" "(!= has_interactive_child 0)" "(!= children 0)")
+        (vec "VoiceOver unnamed group" "361" "(= children 0) (= semantic 1)" "(>= children 0) (= semantic 1)")
+        (vec "VoiceOver role as name" "361" "(= semantic 2)) 3 2" "(>= semantic 2)) 3 2")))
+
 ;; Mutation gate over uikit-mutant-specs against the sampled hosted parity driver (compiled once to an object).
 (def- uikit-mutant-check ((root str) (alien str) (wd str) (cc str)) -> i64 (!io !fs !fs-ro !exec)
   (let* ((drv-o (sh/path-join wd "uikit_drv_lite_mut.o"))
@@ -1845,7 +2043,7 @@
        (progn (print-err (cat "[FAIL] uikit mutant driver build:\n" (at rc 2))) -1))
       ((fx< (uikit-mutant-baseline cc wd drv-o) 0) -1)
       ((not (fx= (leaf-mutant-loop alien cc wd src drv-o
-                                  (append (ufxb/uikit-mutant-specs)
+                                  (append (append (effect-mutants) (ufxb/uikit-mutant-specs))
                                           (append (ufxb/uikit-w13j-mutants)
                                                     (append (ufxb/uikit-w13n-mutants)
                                                             (append (ufxc/uikit-w13t-mutants)
@@ -1927,7 +2125,7 @@
       (let* ((drv (sh/path-join wd "uikit_drv_a64.c"))
              (exe (sh/path-join wd "uikit_drv_a64"))
              (emit-h (sh/path-join wd "am_uikit_leaf_s_aarch64-linux.h"))
-             (_w (write-file drv (uikit-drv-src (uikit-drv-pre-free emit-h "1" "500000" "200000")))))
+             (_w (write-file drv (uikit-drv-src (uikit-drv-pre-free emit-h "1" "500000" "200000") ""))))
         (uikit-build-run "uikit parity AArch64 freestanding (qemu-aarch64)"
                          (list clang "--target=aarch64-linux-gnu" "-std=c11" "-O2" "-ffp-contract=off" "-fno-math-errno"
                                "-Wall" "-Wextra" "-Werror" "-Wpedantic" "-ffreestanding" "-fno-builtin"
@@ -2096,11 +2294,100 @@
          (s/contains m "NSString *key = off ? [x substringFromIndex:off] : x;") (not (s/contains m "S(s + off"))
          (s/contains m "applyCachedPhoto(iv, k, YES, YES)"))))
 
+;; Match ordered statements inside one production method, not a similarly named helper or another event path.
+(def- host-order ((body str) (parts (list str)) (pos i64)) -> bool
+  (or (null parts)
+      (let ((i (string-find body (car parts) pos)))
+        (and (fx>= i 0) (host-order body (cdr parts) (fx+ i (len (car parts))))))))
+
+;; Check ownership and event wiring even on Linux without the Apple SDK.
+(def- effects-wired ((m str)) -> bool
+  (let ((drain (c-fn-body m "- (void)dispatchCommittedEffects {"))
+        (batch (c-fn-body m "- (void)dispatchBatch:")))
+    (and (host-order drain (list "am_ios_host_read_effects(" "|| !ef || !len) return;" "dataWithBytes:ef length:len"
+                                 "!copy || am_ios_host_ack_effects(" "|| len <= AM_AMEF_HDR_SIZE) return;"
+                                 "[vc dispatchBatch:copy]; } @finally { --vc->_effectBatches; }"
+                                 "if (++_effectBatches == 1) run();"
+                                 "else dispatch_async(dispatch_get_main_queue(), run);") 0)
+         (host-order batch (list "am_uikit_s_amef_next(b," "eid = (uint32_t)ec[1], codeEpoch = (uint32_t)ec[6]"
+                                 "if (er == 2 || er == 4)" "int32_t deny = er == 4 ? AM_ERR_POLICY_DENIED : 0;"
+                                 "dispatch_after(" "ec[3] * NSEC_PER_MSEC"
+                                 "deliverReceipt(weakSelf, deny ? AM_EV_EFFECT_RESULT : AM_EV_TIMER, eid, codeEpoch,"
+                                 "deny, nil, 0, 0, 3);" "continue;"
+                                 "if (er == 3)" "UIImpactFeedbackStyleLight, UIImpactFeedbackStyleMedium,"
+                                 "UIImpactFeedbackStyleHeavy" "if (ec[3] == 3)" "selectionChanged]"
+                                 "initWithStyle:styles[ec[3]]] impactOccurred]" "continue;" "b + ec[2]"
+                                 "onMain(^{" "if (completed) return;" "completed = YES;"
+                                 "deliverReceipt(weakSelf, AM_EV_EFFECT_RESULT, eid, codeEpoch, status,"
+                                 "d, len, 0, 3);") 0)
+         (host-order (c-fn-body m "static void deliverReceipt(")
+                     (list "NSData *data" "if (rc == AM_ERR_BUSY)" "__weak AMUIKitViewController *owner = vc;"
+                           "if (retries) dispatch_async(dispatch_get_main_queue(), ^{"
+                           "deliverReceipt(owner, kind, eid, epoch, status, data, len, flags, retries - 1);"
+                           "return;" "[vc dispatchCommittedEffects];" "flags = AM_EV_FLAG_QUARANTINE_ASYNC;") 0)
+         (host-order (c-fn-body m "- (int)sendViewportRequestReset:")
+                     (list "am_ios_host_send_viewport_reset" "[self dispatchCommittedEffects];"
+                           "am_ios_host_drain_deep_link(" "[self dispatchCommittedEffects];") 0)
+         (host-order (c-fn-body m "- (void)sampleScroll:(AMUIKitNode *)n retry:")
+                     (list "am_ios_host_send_scroll_provenance(" "if (rc == AM_OK) [self dispatchCommittedEffects];"
+                           "N(self, n.nodeId) != n") 0)
+         (host-order (c-fn-body m "- (void)controlChanged:")
+                     (list "am_ios_host_send_text_change(" "if (rc == AM_OK)" "[self dispatchCommittedEffects];"
+                           "if (N(self, n.nodeId) != n) return;") 0))))
+
+;; Verify both teardown paths, reset before pooling, and checkout/role/child transitions that restore accessibility.
+(def- reuse-wired ((m str)) -> bool
+  (and (host-order (c-fn-body m "static void detachNode(")
+                   (list "if (vc->_pendingFocus == n) vc->_pendingFocus = nil;" "UITextField *)v).delegate = nil;"
+                         "UIScrollView *)v).delegate = nil;" "if (v.isFirstResponder) [v resignFirstResponder];"
+                         "objc_setAssociatedObject(v, &nodeIdKey, nil" "[v removeFromSuperview];") 0)
+       (s/contains (c-fn-body m "static int ui_reset(") "detachNode(v, n);")
+       (host-order (c-fn-body m "static int ui_destroy(")
+                   (list "detachNode(v, n);" "resetPooledView(n.view, pool);" "[pl addObject:n.view];") 0)
+       (host-order (c-fn-body m "static void resetPooledView(")
+                   (list "v.gestureRecognizers = nil;" "image = nil;" "text = nil;"
+                         "v.transform = CGAffineTransformIdentity;"
+                         "v.alpha = 1;" "v.backgroundColor = v.tintColor = nil;" "ly.contents = nil;"
+                         "ly.cornerRadius = ly.borderWidth = ly.zPosition = 0;" "[ly removeAllAnimations];"
+                         "v.isAccessibilityElement = v.accessibilityElementsHidden = v.accessibilityViewIsModal = NO;"
+                         (cat "v.accessibilityLabel = v.accessibilityHint = "
+                              "v.accessibilityValue = v.accessibilityIdentifier = nil;")
+                         "v.accessibilityTraits = UIAccessibilityTraitNone;") 0)
+       (host-order (c-fn-body m "static int ui_create(")
+                   (list "popPooled(" "UIAccessibilityTraitStaticText" "UIAccessibilityTraitImage"
+                         "syncAccessibility(n);") 0)
+       (host-order (c-fn-body m "static int ui_insert(")
+                   (list "b.parent = a;" "a->_activeChildren += b->_active;" "syncAccessibility(a);") 0)
+       (host-order (c-fn-body m "static int ui_remove(")
+                   (list "a->_activeChildren -= b->_active;" "syncAccessibility(a);" "b.parent = nil;") 0)
+       (host-order (c-fn-body m "static void syncAccessibility(")
+                   (list "n = n.parent" "base = n->_intrinsic;" "if (role) base &= ~(UIAccessibilityTraitStaticText"
+                         "UIAccessibilityTraitButton" "UIAccessibilityTraitLink" "UIAccessibilityTraitImage"
+                         "UIAccessibilityTraitHeader" "UIAccessibilityTraitSearchField" "base |= role;"
+                         "PS_HAS(n, AM_PROP_ENABLED) && !PS_VAL(n, AM_PROP_ENABLED)" "UIAccessibilityTraitNotEnabled"
+                         "am_uikit_s_a11y_traits(base" "((UILabel *)child.view).text" "n.isIcon && !n->_role ? 1 : 2"
+                         "am_uikit_s_element(" "plan & 1;" "v.accessibilityLabel = (plan & 1) && name.length"
+                         "BOOL active = (plan & 2) != 0;" "if (active == n->_active) break;" "n->_active = active;"
+                         "if (active) ++parent->_activeChildren;" "else --parent->_activeChildren;") 0)
+       (host-order (c-fn-body m "static int ui_str(")
+                   (list "n->_label = x.length ? x : nil;" "syncAccessibility(n);" "n->_role = 0;"
+                         "n->_role = rt[row];" "syncAccessibility(n);") 0)
+       (host-order (c-fn-body m "static int ui_i32(")
+                   (list "p == AM_PROP_FOCUSED && x && PS_VAL(n, AM_PROP_FOCUSED)" "am_uikit_s_prop_state("
+                         "else v.userInteractionEnabled = b;\n    syncAccessibility(n);"
+                         "focusIfDesired(vc, n, NO);" "focusIfDesired(vc, n, YES);"
+                         "op == AM_PROP_A11Y_TRAITS) {" "syncAccessibility(n);") 0)
+       (host-order (c-fn-body m "static int ui_bind(")
+                   (list "if (hd && (ev != AM_EV_TAP || gb > 0)) n->_bindings |= 1U << ev;"
+                         "else n->_bindings &= ~(1U << ev);"
+                         "syncAccessibility(n);" "if (gb == 5) focusIfDesired(vc, n, NO);") 0)
+       (s/contains m "textFieldDidBeginEditing:(UITextField *)field { (void)field; _pendingFocus = nil; }")
+       (s/contains (c-fn-body m "- (void)viewDidAppear:") "focusIfDesired(self, _pendingFocus, NO);")))
+
 ;; Pin ui_i32's input flags and focus dispatch, and require the deep-link allowlist before encoding absoluteString.
 (def- prop-route-pinned ((m str) (h str)) -> bool
-  (and (s/contains m (cat "static void focusIfDesired(AMUIKitNode *n, BOOL direct) {\n"
-                          "  UITextField *tf = (UITextField *)n.view;\n"))
-       (s/contains m "else if (op == AM_PROP_FOCUSED) {\n    n.desiredFocused = b;\n    focusIfDesired(n, YES);\n")
+  (and (s/contains m "if (!vc || !n || (!direct && vc->_pendingFocus != n)) return;")
+       (s/contains m "else if (op == AM_PROP_FOCUSED) {\n    focusIfDesired(vc, n, YES);\n")
        (fx>= (s/index-of m "if (!_alienHost || !host || ![_allowedDeepLinkHostSet containsObject:host]) return NO;") 0)
        (fx< (s/index-of m "containsObject:host]) return NO;") (s/index-of m "NSString *raw = url.absoluteString;"))
        (s/contains m "am_uikit_s_prop_write(p, x, n.kind, n.chromeBits, ps | (ps == 2 && v.layer.animationKeys.count")
@@ -2158,7 +2445,10 @@
          (lk (sf-leaf-keys (read-file (sh/path-join ios "am_uikit_leaf_s.aln"))))
          (m (read-file (sh/path-join ios "AMUIKitHost.m")))
          (cache-ok (sf-cache-isolated h m))
-         (pins-ok (and (s/contains m "UIImageSymbolWeightMedium == 5")
+         (effects (effects-wired m))
+         (reuse (reuse-wired m))
+         (_ (print (cat "[CHECK] UIKit effects / reentry: " (str effects) ", VoiceOver / reuse / focus: " (str reuse))))
+         (pins-ok (and effects reuse (s/contains m "UIImageSymbolWeightMedium == 5")
                        (s/contains m "UIImageSymbolWeightSemibold == 6") (img-bytes-pinned m) (prop-route-pinned m h)
                        (w13e-pinned ios m h) (ufxc/uikit-w13t-pinned root))))
     (if (and (fx= (len lk) 27) cache-ok pins-ok)
@@ -2173,6 +2463,86 @@
                              (if pins-ok "ok" "missing")))
              -1))))
 
+;; Compose the capacity harness from the shipped receipt loop and the shipped head of dispatchBatch.
+(def- effect-capacity-src ((host str)) -> str
+  (ufxc/effect-capacity-c (receipt-loop host)
+                          (c-span (c-fn-body host "- (void)dispatchBatch:") "  int64_t ec[7] = {0}, er;"
+                                  "    if (er == 3) {")))
+
+;; Link one capacity harness and run it raw, so that signal deaths stay distinct from assertion exits.
+(def- effect-capacity-run ((cc str) (root str) (wd str) (tag str) (host str) (objs (list str))) -> (list any)
+  (!io !fs !exec)
+  (let* ((src (sh/path-join wd (cat "am_ios_effects_" tag ".c")))
+         (bin (sh/path-join wd (cat "am_ios_effects_" tag)))
+         (_ (write-file src (effect-capacity-src host)))
+         (cr (sh/exec-cmd (append (list cc "-std=c11" "-O1" "-Wall" "-Wextra" (if (equal tag "base") "-Werror" "-w")
+                                        (cat "-I" (sh/path-join root "ext/touch/core"))
+                                        (cat "-I" (sh/path-join root "ext/touch/ios")) src)
+                                  (append objs (list "-lpthread" "-lm" "-o" bin)))
+                          "")))
+    (if (fx= (at cr 0) 0) (ufxb/mutant-run-raw (list bin)) (list -1 "" (at cr 2)))))
+
+;; One capacity mutant (label, assertion id, "host" or "leaf", old, new). A leaf mutant is recompiled and replaces
+;; the pristine UIKit object `leaf`; 0 only when the harness exits with exactly that assertion.
+(def- effect-capacity-mutant ((root str) (wd str) (cc str) (host str) (objs (list str)) (leaf str) (sp (vec str))
+                              (i i64)) -> i64 (!io !fs !fs-ro !exec)
+  (let* ((in-leaf (equal (at sp 2) "leaf"))
+         (src (if in-leaf (read-file (sh/path-join root "ext/touch/ios/am_uikit_leaf_s.aln")) host))
+         (old (at sp 3))
+         (a (s/index-of src old))
+         (unique (and (fx>= a 0) (fx= a (s/last-index-of src old))))
+         (bad (if unique (s/replace-all src old (at sp 4)) src))
+         (tag (cat "mut" (str i)))
+         (m-aln (sh/path-join wd (cat "am_ios_effects_" tag ".aln")))
+         (m-o (sh/path-join wd (cat "am_ios_effects_" tag ".o")))
+         (_w (if in-leaf (write-file m-aln bad) nil))
+         (rb (if in-leaf
+               (sh/exec-cmd (list (sh/path-join root "build/alien") "--alien-s" "--hidden" "--target" (host-target)
+                                  "-O2" "--verify-ir" "--allow-fp-simd" "--file" m-aln "--out-obj" m-o) "")
+               (list 0 "" "")))
+         (rr (if (and unique (fx= (at rb 0) 0))
+               (effect-capacity-run cc root wd tag (if in-leaf host bad) (cons (if in-leaf m-o leaf) objs))
+               (list -1 "" "mutation site not unique or leaf build failed")))
+         (id (or (s/parse-pos-int (at sp 1)) -1)))
+    (if (and (fx= (at rr 0) id) (s/starts-with (at rr 2) (cat "EFFECT FAIL " (at sp 1) " ")))
+      (progn (print (cat "[OK] test_ios_leaf_s effect capacity mutant killed: " (at sp 0) " (" (s/trim (at rr 2)) ")"))
+             0)
+      (progn (print-err (cat "[FAIL] effect capacity mutant survived: " (at sp 0) " (exit " (str (at rr 0)) ") "
+                             (at rr 2) (at rb 2)))
+             -1))))
+
+;; Run the capacity mutants from index `i`; returns the number that survived.
+(def- effect-capacity-mutants ((root str) (wd str) (cc str) (host str) (objs (list str)) (leaf str)
+                               (xs (list (vec str))) (i i64) (bad i64)) -> i64 (!io !fs !fs-ro !exec)
+  (if (null xs)
+    bad
+    (effect-capacity-mutants root wd cc host objs leaf (cdr xs) (fx+ i 1)
+                             (fx+ bad (if (fx< (effect-capacity-mutant root wd cc host objs leaf (car xs) i) 0) 1 0)))))
+
+;; 257 HTTP turns, 257 storage turns and one mixed batch against the live reconciler and runtime, then mutants.
+(def- effect-capacity-check ((root str) (wd str) (cc str)) -> i64 (!io !fs !fs-ro !exec)
+  (let* ((host (read-file (sh/path-join root "ext/touch/ios/AMUIKitHost.m")))
+         (core (sh/path-join wd "am_ios_effects_core.o"))
+         (cr (sh/exec-cmd (append (list cc "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" "-r" "-nostdlib"
+                                        (cat "-I" (sh/path-join root "ext/touch/core"))
+                                        (cat "-I" (sh/path-join root "ext/touch/ios")))
+                                  (append (prefix-paths root (cons "ext/touch/ios/am_ios_reconciler.c"
+                                                                   (mock-host-srcs)))
+                                          (list "-o" core)))
+                          ""))
+         (objs (append (list core (sh/path-join wd (cat "am_ios_leaf_s_" (host-target) ".o")))
+                       (ensure-core-leaves root wd t)))
+         (leaf (sh/path-join wd (cat "am_uikit_leaf_s_" (host-target) ".o")))
+         (rr (if (fx= (at cr 0) 0)
+               (effect-capacity-run cc root wd "base" host (cons leaf objs))
+               (list -1 "" (at cr 2)))))
+    (cond
+      ((not (fx= (at rr 0) 0))
+       (progn (print-err (cat "[FAIL] effect capacity (exit " (str (at rr 0)) "):\n" (at rr 1) (at rr 2))) -1))
+      (t (progn (print (s/trim (at rr 1)))
+                (if (fx= (effect-capacity-mutants root wd cc host objs leaf (ufxc/effect-capacity-mutant-specs) 0 0) 0)
+                  0 -1))))))
+
 ;; Wave 10I am_uikit_leaf_s checks: AMC + SF header scans, 7 targets, AArch64 x18/x28, header + hosted + qemu parity,
 ;; ObjC.
 (def- run-uikit-checks ((root str) (alien str) (wd str)) -> i64 (!io !fs !fs-ro !exec)
@@ -2180,7 +2550,7 @@
          (s0 (let ((a (amc-header-scan root))) (if (fx< a 0) -1 (sf-header-scan root))))
          (specs (ios-targets))
          (names (leaf-set (expected-uikit-names) (map)))
-         (s1 (if (or (fx< s0 0) (not (fx= (len names) 61))) -1 (leaf-targets alien src wd specs names t)))
+         (s1 (if (or (fx< s0 0) (not (fx= (len names) 62))) -1 (leaf-targets alien src wd specs names t)))
          (d2 (if (fx< s1 0) -1 (audit-targets wd "am_uikit_leaf_s_" specs 0)))
          (cc (or (find-tool "clang") (find-tool "gcc")))
          (s2 (cond ((fx< d2 0) -1)
@@ -2194,13 +2564,17 @@
                     ((or (null cc) (equal (host-target) ""))
                      (progn (print "[SKIP] test_ios_leaf_s uikit mutation gate: no C compiler / unsupported host") 1))
                     (t (uikit-mutant-check root alien wd cc))))
-         (s2s (if (fx< s2m 0) -1
+         (s2e (cond ((fx< s2m 0) -1)
+                    ((or (null cc) (equal (host-target) ""))
+                     (progn (print "[SKIP] test_ios_leaf_s effect capacity: no C compiler / unsupported host") 1))
+                    (t (effect-capacity-check root wd cc))))
+         (s2s (if (fx< s2e 0) -1
                 (sheet/sheet-dismiss-check root wd (sh/path-join wd (cat "am_uikit_leaf_s_" (host-target) ".o")))))
          (s3 (if (fx< s2s 0) -1 (uikit-a64-parity root wd)))
          (s4 (if (fx< s3 0) -1 (uikit-objc-check root))))
-    (if (or (fx< s1 0) (fx< d2 0) (fx< s2 0) (fx< s2m 0) (fx< s2s 0) (fx< s3 0) (fx< s4 0))
+    (if (or (fx< s1 0) (fx< d2 0) (fx< s2 0) (fx< s2m 0) (fx< s2e 0) (fx< s2s 0) (fx< s3 0) (fx< s4 0))
       -1
-      (fx+ d2 (fx+ s2 (fx+ s2m (fx+ s2s (fx+ s3 s4))))))))
+      (fx+ d2 (fx+ s2 (fx+ s2m (fx+ s2e (fx+ s2s (fx+ s3 s4)))))))))
 
 ;; Entry point: 7-target am_ios_leaf_s audit + OOM/mock/ASan/Valgrind suite, then the Wave 10I 7-target
 ;; am_uikit_leaf_s audit with header parity and hosted + qemu-aarch64 differential parity.
@@ -2226,7 +2600,7 @@
             ((fx= (fx+ s1 (fx+ s1b (fx+ s2 (fx+ s3 s4)))) 0)
              (progn (print (cat "[PASS] test_ios_leaf_s (7 ELF64+Mach-O64 targets, 0 UND, 25 hidden, 0 x18/x28,"
                                 " 0 JUMP_SLOT, ASan/UBSan + Valgrind + OOM + mock parity + AArch64 C11;"
-                                " am_uikit_leaf_s 7 targets, 61 hidden, AMC + SF header scans,"
+                                " am_uikit_leaf_s 7 targets, 62 hidden, AMC + SF header scans,"
                                 " header + hosted + qemu parity)"))
                     (print "TOUCH_IOS_LEAF_S_OK") 0))
             (t (progn (print "[PASS-WITH-SKIPS] test_ios_leaf_s (14 target builds verified; see [SKIP] lines above)")

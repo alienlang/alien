@@ -9,7 +9,214 @@
   (import str :as s)
   (export uikit-drv-ref-27 uikit-drv-ref-28 uikit-drv-chk-21 uikit-w13t-pinned uikit-w13t-mutants
           uikit-w13t-host-mutants uikit-write-checks uikit-write-mutants uikit-write-host-mutants uikit-write-pins
-          uikit-control-checks presentation-unit presentation-mutants)
+          uikit-control-checks presentation-unit presentation-mutants accessibility-checks effect-capacity-c
+          effect-capacity-mutant-specs)
+
+  ;; Drive the production receipt loop and dispatchBatch head on a FIFO model of the main queue against the live
+  ;; reconciler. Only the ObjC queue hop is substituted; routing, identity, status and epoch come from production.
+  (def effect-capacity-c ((receipts str) (head str)) -> str
+    (let* ((a (s/replace-all head "__weak AMUIKitViewController *weakSelf = self;" ""))
+           (b (s/replace-all a "copy.length" "len"))
+           (c (s/replace-all b "am_ios_host_app(_alienHost)" "am_ios_host_app(h)"))
+           (d (s/replace-all c (cat "dispatch_after(dispatch_time(DISPATCH_TIME_NOW, ec[3] * NSEC_PER_MSEC), "
+                                    "dispatch_get_main_queue(), ^{\n        deliverReceipt(weakSelf, ")
+                             "post("))
+           (e (s/replace-all d "\n      });" "")))
+      (cat
+        "#include <stdio.h>\n#include <stdlib.h>\n#include <string.h>\n"
+        "#include \"am_ios_reconciler.h\"\n#include \"AMUIKitMockRuntime.h\"\n#include \"am_ios_leaf_s.h\"\n"
+        "#define nil NULL\n"
+        receipts
+        "static struct Post { int kind; uint32_t id, ep; int32_t status; } posts[8];\n"
+        "static int posted, haptics, timers, denied, want_n, mode, turn, rc;\n"
+        "static uint32_t want[8];\n"
+        "static AmApp *app;\n"
+        "static void fail(int id) {\n"
+        "  fprintf(stderr, \"EFFECT FAIL %d mode %d turn %d rc %d pending %u\\n\",\n"
+        "          id, mode, turn, rc, app->pending_async_count);\n"
+        "  exit(id);\n}\n"
+        "static void post(int kind, uint32_t id, uint32_t ep, int32_t status, const uint8_t *p, int len, int flags,\n"
+        "                 unsigned retries) {\n"
+        "  if (posted == 8 || p || len || flags || retries != 3) abort();\n"
+        "  posts[posted++] = (struct Post){kind, id, ep, status};\n}\n"
+        "static void dispatchBatch(AmIosHost *h, const uint8_t *b, size_t len) {\n"
+        e
+        "    if (er == 3) ++haptics;\n"
+        "    if (er == 1) post(AM_EV_EFFECT_RESULT, eid, codeEpoch, AM_ERR_POLICY_DENIED, NULL, 0, 0, 3);\n"
+        "  }\n}\n"
+        (effect-capacity-app)
+        (effect-capacity-main))))
+
+  ;; A live AOT app: each deep link emits one HTTP effect (mode 0), one storage effect (mode 1) or a mixed batch.
+  (def- effect-capacity-app () -> str
+    (cat
+      "static const uint8_t SCHEMA[3] = {0, 0, 2};\n"
+      "static int fx_init(AmExecCtx *c, AmVal *o) { (void)c; *o = am_val_from_i59(0); return AM_OK; }\n"
+      "static int fx_update(AmExecCtx *ctx, AmVal st, AmVal ev, AmVal *out) {\n"
+      "  static const struct { int kind; const char *s; } fx[] = {\n"
+      "    {AM_EFF_HTTP, \"https://example.invalid/\"}, {AM_EFF_STORAGE, \"k\"}, {AM_EFF_LOG, \"x\"},\n"
+      "    {AM_EFF_TIMER, \"0\"}, {AM_EFF_HAPTIC, \"light\"}, {AM_EFF_NATIVE, \"native.share\\n{}\"},\n"
+      "    {AM_EFF_HTTP, \"\"}};\n"
+      "  int err = 0; int64_t id = 0, status = 0; AmVal effects = AM_NIL, v[7];\n"
+      "  int kind = am_rt_struct_tag_of(ctx, ev, &err) & 0xFFFFU;\n"
+      "  if (kind == AM_EV_TIMER) ++timers;\n"
+      "  if (kind == AM_EV_EFFECT_RESULT) {\n"
+      "    const uint8_t *p; uint32_t n;\n"
+      "    if (!am_val_get_i64(am_rt_struct_get(ctx, ev, 3, &err), &id) ||\n"
+      "        !am_val_get_i64(am_rt_struct_get(ctx, ev, 4, &err), &status) ||\n"
+      "        !am_val_get_str(ctx, am_rt_struct_get(ctx, ev, 7, &err), &p, &n)) abort();\n"
+      "    if (status != AM_ERR_POLICY_DENIED || n || denied >= want_n || id != want[denied]) fail(93);\n"
+      "    ++denied;\n  }\n"
+      "  if (kind == AM_EV_DEEP_LINK) {\n"
+      "    int count = mode < 2 ? 1 : 7;\n"
+      "    for (int i = 0; i < count; ++i) {\n"
+      "      int j = mode < 2 ? mode : i;\n"
+      "      AmVal s = am_rt_mk_str(ctx, (const uint8_t *)fx[j].s, (uint32_t)strlen(fx[j].s), &err);\n"
+      "      v[i] = am_rt_mk_effect(ctx, fx[j].kind, s, &err);\n    }\n"
+      "    effects = am_rt_mk_vec(ctx, v, (uint32_t)count, &err);\n  }\n"
+      "  *out = am_rt_mk_pair(ctx, st, effects, &err); return err;\n}\n"
+      "static int fx_view(AmExecCtx *ctx, AmVal st, AmVal *out) {\n"
+      "  int err = 0; AmVal sv[17]; (void)st;\n"
+      "  for (int i = 0; i < 17; ++i) sv[i] = am_val_from_i59(0);\n"
+      "  sv[0] = sv[1] = sv[13] = am_val_from_i59(-1); sv[3] = sv[5] = am_val_from_i59(AM_Q4_COORD_MAX);\n"
+      "  sv[12] = am_val_from_i59(1); sv[14] = am_val_from_i59(3); sv[16] = am_val_from_i59(255);\n"
+      "  AmVal a[7] = {am_val_from_i59(AM_VIEW_BOX), am_val_from_i59(1), am_rt_mk_vec(ctx, sv, 0, &err), AM_NIL,\n"
+      "                AM_NIL, am_rt_mk_vec(ctx, sv, 17, &err), AM_NIL};\n"
+      "  *out = am_rt_mk_vnode(ctx, a, 7, &err); return err;\n}\n"))
+
+  ;; One turn: emit, snapshot and ack as dispatchCommittedEffects does, route, then drain the queued receipts.
+  ;; 257 turns exceed the 256 pending slots, so a single leaked slot per turn ends in AM_ERR_EFFECT_CAP.
+  (def- effect-capacity-main () -> str
+    (cat
+      "static void run_turn(AmIosHost *h) {\n"
+      "  const uint8_t *ef = NULL; uint32_t len = 0; uint8_t copy[512];\n"
+      "  rc = am_ios_host_enqueue_deep_link(h, (const uint8_t *)\"/fx\", 3);\n"
+      "  if (rc == AM_OK) rc = am_ios_host_drain_deep_link(h, (uint32_t)(20 + turn));\n"
+      "  if (rc != AM_OK) fail(91);\n"
+      "  if (am_ios_host_read_effects(h, &ef, &len) != AM_OK || !ef || len > sizeof copy) abort();\n"
+      "  memcpy(copy, ef, len);\n"
+      "  if (am_ios_host_ack_effects(h) != AM_OK) abort();\n"
+      "  want_n = denied = posted = 0;\n"
+      "  for (uint32_t p = AM_AMEF_HDR_SIZE; p < len; p += 8U + (copy[p + 6] | (uint32_t)copy[p + 7] << 8)) {\n"
+      "    int k = copy[p + 4];\n"
+      "    if (k == AM_EFF_HTTP || k == AM_EFF_STORAGE || k == AM_EFF_NATIVE) memcpy(&want[want_n++], copy + p, 4);\n"
+      "  }\n"
+      "  dispatchBatch(h, copy, len);\n"
+      "  for (int i = 0; i < posted; ++i) {\n"
+      "    deliverReceipt(h, posts[i].kind, posts[i].id, posts[i].ep, posts[i].status, NULL, 0, 0, 3);\n"
+      "    if (queued.h) nextTurn();\n  }\n}\n"
+      "int main(void) {\n"
+      "  static AmMockUIKit mock; am_mock_uikit_init(&mock); AMUIKitOps ops = am_mock_uikit_ops();\n"
+      "  AmAotVTable vt = {0}; vt.abi_version = 1U; vt.schema_desc = SCHEMA; vt.schema_desc_len = 3U;\n"
+      "  vt.schema_hash = am_schema_hash(SCHEMA, 3U); vt.cap_mask = 0x3FU;\n"
+      "  vt.fn_init = fx_init; vt.fn_update = fx_update; vt.fn_view = fx_view;\n"
+      "  for (mode = 0; mode < 3; ++mode) {\n"
+      "    AmIosHost *h = am_ios_host_create_with_config_profile(AM_PROFILE_UI_V1, 0x3FU, &ops, &mock,\n"
+      "                                                          &AM_SLAB_COMPACT);\n"
+      "    if (!h || am_app_register_aot(am_ios_host_app(h), &vt) != AM_OK ||\n"
+      "        am_ios_host_send_viewport_insets(h, 6240, 12800, 0, 0, 0, 0, 0, 32, false, 10) != AM_OK) abort();\n"
+      "    app = am_ios_host_app(h);\n"
+      "    int turns = mode < 2 ? 257 : 1, total = 0; drains = 0;\n"
+      "    for (turn = 1; turn <= turns; ++turn) { run_turn(h); total += denied; }\n"
+      "    uint32_t left = app->pending_async_count;\n"
+      "    if (mode < 2 && (left || total != 257 || drains != 257)) fail(92);\n"
+      "    if (mode == 2 && (left || total != 4 || drains != 5 || timers != 1 || haptics != 1)) fail(94);\n"
+      "    am_ios_host_destroy(h);\n  }\n"
+      "  puts(\"[OK] test_ios_leaf_s effect capacity (257 HTTP + 257 storage turns and a mixed batch: \"\n"
+      "       \"pending=0, 0 AM_ERR_EFFECT_CAP)\");\n"
+      "  return 0;\n}\n"))
+
+  ;; Each mutant restores one way to leak or misreport a denied receipt: (label, assertion, file, old, new).
+  (def effect-capacity-mutant-specs () -> (list (vec str))
+    (list (vec "host HTTP / storage route dropped" "91" "host" "if (er == 2 || er == 4) {" "if (er == 2) {")
+          (vec "denial sent as timer" "91" "host" "er == 4 ? AM_ERR_POLICY_DENIED : 0;" "er == 4 ? 0 : 0;")
+          (vec "denial status" "93" "host" "er == 4 ? AM_ERR_POLICY_DENIED : 0;" "er == 4 ? AM_ERR_UNAVAILABLE : 0;")
+          (vec "denial effect id" "91" "host" "eid, codeEpoch, deny," "eid + 1U, codeEpoch, deny,")
+          (vec "denial code epoch" "91" "host" "eid, codeEpoch, deny," "eid, codeEpoch + 1U, deny,")
+          (vec "timer denied as HTTP" "94" "host" "er == 4 ? AM_ERR_POLICY_DENIED : 0;"
+               "er ? AM_ERR_POLICY_DENIED : 0;")
+          (vec "denial drops the rest of the batch" "94" "host" "deny, nil, 0, 0, 3);\n      });\n      continue;"
+               "deny, nil, 0, 0, 3);\n      });\n      break;")
+          (vec "HTTP cursor skip" "91" "leaf" "(or (= kind 4) (= kind 5))" "(= kind 5)")
+          (vec "storage cursor skip" "91" "leaf" "(or (= kind 4) (= kind 5))" "(= kind 4)")))
+
+  ;; Run the host's sync, tap bookkeeping and caption refresh paths against C property storage. Only substitute
+  ;; Objective-C accessors and UIKit constants; all grouping, trait and ancestor decisions come from production.
+  (def accessibility-checks ((sync str) (bind str) (text str) (visibility str)) -> str
+    (let* ((body (cat sync "\n}\nstatic void tapBinding(AMUIKitNode *n, uint32_t hd) {\n"
+                      "  int ev = AM_EV_TAP; double gc[7];\n" bind "  syncAccessibility(n);\n}\n"
+                      "static void captionText(AMUIKitNode *n, const char *x) { UILabel *lb = n.view;\n" text "\n}\n"
+                      "static void captionMask(AMUIKitNode *n, int mask) { n->_ps[AM_PROP_A11Y_TRAITS] = mask;\n"
+                      visibility "\n}\n"))
+           (a (s/replace-all body "[v isKindOfClass:UIControl.class]" "v.control"))
+           (b (s/replace-all a "n->_role ?:" "n->_role ? n->_role :"))
+           (c (s/replace-all b "name.length" "(name && *name)"))
+           (d (s/replace-all c "PS_VAL(n," "PS_VAL(n->_ps,"))
+           (e (s/replace-all d "PS_HAS(n," "PS_HAS(n->_ps,"))
+           (f (s/replace-all e "." "->")))
+      (cat
+        "#define AMUIKitNode AccessibleNode\n"
+        "typedef int BOOL; typedef const char NSString; typedef uint64_t UIAccessibilityTraits;\n"
+        "enum { UIAccessibilityTraitStaticText=1, UIAccessibilityTraitButton=2, UIAccessibilityTraitLink=4,\n"
+        " UIAccessibilityTraitImage=8, UIAccessibilityTraitHeader=16, UIAccessibilityTraitSearchField=32,\n"
+        " UIAccessibilityTraitNotEnabled=64, UIAccessibilityTraitSelected=128 };\n"
+        "typedef struct { int control, enabled, accessibilityElementsHidden, isAccessibilityElement;\n"
+        " uint64_t accessibilityTraits; const char *text, *accessibilityLabel; } UIView, UIControl, UILabel;\n"
+        "typedef struct AMUIKitNode AMUIKitNode; struct AMUIKitNode {\n"
+        "  int kind, isIcon, _active, refreshControl; uint32_t _ps[33], _handlers[19], _bindings, _activeChildren;\n"
+        "  UIView *view; AMUIKitNode *parent; struct { int count; AMUIKitNode *firstObject; } children;\n"
+        "  const char *_label; uint64_t _role, _intrinsic;\n};\n"
+        (s/replace-all f "children->" "children.")
+        (accessibility-cases) "#undef AMUIKitNode\n")))
+
+  ;; Build concrete trees with passive content before binding. Verify transitions on the same nodes, not fresh ones.
+  (def- accessibility-cases () -> str
+    (cat
+      "static void attachChild(AMUIKitNode *p, AMUIKitNode *c) {\n"
+      "  c->parent = p; if (!p->children.count++) p->children.firstObject = c;\n"
+      "  p->_activeChildren += c->_active; syncAccessibility(p);\n}\n"
+      "static int t_accessibility(void) {\n"
+      "  const int kinds[] = {AM_VIEW_TEXT, AM_VIEW_BUTTON, AM_VIEW_TEXT_FIELD, AM_VIEW_TOGGLE, AM_VIEW_SPACER};\n"
+      "  const int intrinsic[] = {1,2,32,256,0};\n"
+      "  for (int i=0; i<5; ++i) {\n"
+      "    UIView v = {.enabled=1, .control=i>0 && i<4};\n"
+      "    AMUIKitNode n = {.kind=kinds[i], .view=&v, ._intrinsic=intrinsic[i] | 512};\n"
+      "    tapBinding(&n, 91);\n"
+      "    CHK(n._bindings == (i<2 ? 4U : 0U) && v.isAccessibilityElement == (i!=4), 364);\n"
+      "    CHK(v.accessibilityTraits == (512U | (i<2 ? 2U : (unsigned)intrinsic[i])), 365);\n"
+      "    n._role=4; syncAccessibility(&n); CHK(v.accessibilityTraits == (516U | (i==3 ? 256U : 0U)), 366);\n"
+      "    n._role=0; tapBinding(&n, 0);\n"
+      "    CHK(!n._bindings && v.accessibilityTraits == (512U | (unsigned)intrinsic[i]), 367);\n"
+      "  }\n"
+      "  for (int tree=0; tree<5; ++tree) {\n"
+      "    UIView views[5] = {0}; AMUIKitNode nodes[5] = {0};\n"
+      "    for (int j=0; j<5; ++j) nodes[j].view = &views[j];\n"
+      "    AMUIKitNode *p=nodes, *box=p+1, *icon=p+2, *title=p+3, *sub=p+4; UIView *v=p->view;\n"
+      "    icon->kind=AM_VIEW_IMAGE; icon->isIcon=tree!=3; icon->_label=tree==0 ? \"Menu\" : NULL;\n"
+      "    title->kind=sub->kind=AM_VIEW_TEXT; title->view->text=\"Home\"; sub->view->text=\"Details\";\n"
+      "    syncAccessibility(icon); syncAccessibility(title); syncAccessibility(sub);\n"
+      "    if (!tree) { p->_label=icon->_label; attachChild(p,icon); }\n"
+      "    if (tree==1) attachChild(p,title);\n"
+      "    if (tree==2) { attachChild(box,icon); attachChild(p,box); attachChild(p,title); }\n"
+      "    if (tree==3) { attachChild(p,icon); attachChild(p,title); attachChild(p,sub); }\n"
+      "    if (tree==4) { attachChild(box,title); attachChild(p,box); }\n"
+      "    tapBinding(p, 7); CHK(p->_active && v->isAccessibilityElement == (tree<2), 368);\n"
+      "    if (!tree) CHK(v->accessibilityLabel == icon->_label, 369);\n"
+      "    if (tree==1) {\n"
+      "      CHK(v->accessibilityLabel == title->view->text, 370); captionText(title, \"Next\");\n"
+      "      CHK(v->accessibilityLabel == title->view->text && *v->accessibilityLabel=='N', 371);\n"
+      "      captionMask(title,4); CHK(!v->isAccessibilityElement && !v->accessibilityLabel, 372);\n"
+      "      captionMask(title,0); CHK(v->isAccessibilityElement && v->accessibilityLabel, 373);\n"
+      "      captionText(title, \"\"); CHK(!v->isAccessibilityElement && !v->accessibilityLabel, 374);\n"
+      "    }\n"
+      "    if (tree>=2) {\n"
+      "      CHK(!v->accessibilityLabel && title->view->isAccessibilityElement, 375);\n"
+      "      p->_role=2; syncAccessibility(p); CHK(!v->isAccessibilityElement, 376);\n"
+      "      p->_label=\"Open\"; syncAccessibility(p); CHK(v->isAccessibilityElement, 377);\n"
+      "      tapBinding(title,8); CHK(!v->isAccessibilityElement && p->_activeChildren==1, 378);\n"
+      "      tapBinding(title,0); CHK(v->isAccessibilityElement && !p->_activeChildren, 379);\n"
+      "    }\n"
+      "  }\n  return 0;\n}\n"))
 
   ;; The reconciler must borrow exactly the title span, leave unused slots alone and publish only scalar root ids.
   (def presentation-unit () -> str
@@ -207,13 +414,16 @@
   (def uikit-write-pins ((m str) (p str)) -> bool
     (and (s/contains m (transform-adapter))
          (s/contains m "CGAffineTransform target = nodeTransform(n);")
-         (s/contains m (cat "  BOOL want = n.desiredFocused, visible = want && tf.window;\n"
-                            "  BOOL first = (want ? visible : direct) && tf.isFirstResponder;\n"
-                            "  int64_t action = am_uikit_s_focus(want, direct, visible, first);\n"
+         (s/contains m (cat "  BOOL want = PS_VAL(n, AM_PROP_FOCUSED), visible = tf.window && tf.enabled;\n"
+                            "  int64_t action = am_uikit_s_focus(want, direct, visible, tf.isFirstResponder);\n"
+                            "  if (want) vc->_pendingFocus = tf.isFirstResponder ? nil : n;\n"
+                            "  else if (vc->_pendingFocus == n) vc->_pendingFocus = nil;\n"
                             "  if (action == 1) [tf resignFirstResponder];\n"
-                            "  else if (action == 2) [tf becomeFirstResponder];\n"
-                            "  else if (action == 3) {\n    __weak AMUIKitNode *wn = n;\n"
-                            "    dispatch_async(dispatch_get_main_queue(), ^{ focusIfDesired(wn, NO); });\n"))
+                            "  if (action == 2 && [tf becomeFirstResponder] && vc->_pendingFocus == n) "
+                            "vc->_pendingFocus = nil;\n"
+                            "  if (direct && vc->_pendingFocus == n) {\n    __weak AMUIKitNode *wn = n;\n"
+                            "    __weak AMUIKitViewController *owner = vc;\n"
+                            "    dispatch_async(dispatch_get_main_queue(), ^{ focusIfDesired(owner, wn, NO); });\n"))
          (s/contains m "  if (r <= 0) return AM_OK;\n  int64_t op = r & 255, arg = r >> 16;")
          (s/contains m "  BOOL b = (r >> 8) & 1, alt = (r >> 9) & 1;")
          (s/contains m "  vc.suppressCallbacks = wasSuppressed || (r & 1024);")
@@ -231,7 +441,9 @@
          (s/contains p "button.tag = tag;")
          (s/contains p "    bindSheetDismissal(sp, vc, ep, i);\n") ;; executed by ios_uikit_leaf_s_sheet.aln
          (not (s/contains m "presentationControllerDidAttemptToDismiss"))
-         (s/contains m "v.accessibilityElementsHidden = b;\n    if (b) v.isAccessibilityElement = NO;")
+         (s/contains m "v.accessibilityElementsHidden = (mask & 4) != 0;")
+         (s/contains m "am_uikit_s_element(n.kind, mask, n.children.count, n->_activeChildren, semantic, n->_bindings)")
+         (s/contains m "v.isAccessibilityElement = plan & 1;")
          (s/contains p (cat "if (r != 2 || !presentNativeSheet(vc, n, i, ep))\n"
                             "      pushOverlay(vc, n, &es[i], i, route[i]);"))
          (s/contains p "BOOL nav = (r & 3) == 1;")
@@ -280,7 +492,11 @@
 
   ;; Kill host-model mistakes independently of mutations to the leaf source.
   (def uikit-write-host-mutants () -> (list (vec str))
-    (list (vec "nodeTransform translation order" "342" "(int32_t)xf[1], (int32_t)xf[2], (int32_t)xf[3]"
+    (list (vec "tap without UIKit route" "364" "ev != AM_EV_TAP || gb > 0" "ev != AM_EV_TAP || gb >= 0")
+          (vec "implicit tap keeps static text" "365" "if (role) base &=" "if (n->_role) base &=")
+          (vec "hidden chip caption" "372" "!child->view->accessibilityElementsHidden" "1")
+          (vec "chip caption refresh" "371" "lb->text = x;" "lb->text = x; return;")
+          (vec "nodeTransform translation order" "342" "(int32_t)xf[1], (int32_t)xf[2], (int32_t)xf[3]"
                "(int32_t)xf[2], (int32_t)xf[1], (int32_t)xf[3]")
           (vec "nodeTransform scale rotation order" "342" "(int32_t)xf[3], (int32_t)xf[0]);"
                "(int32_t)xf[0], (int32_t)xf[3]);")
