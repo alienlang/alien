@@ -1827,8 +1827,8 @@ def run_suite_oss_frameworks(lib1, lib2, l2_buf, prov, compile_ok: bool, out_dir
         "summary_vs_pytorch_strongest_cg": tally_strong,
         "cells": all_cells,
     }
-    # Canonical bench/ml/results_h100_oss_frameworks.json is owned exclusively by
-    # Pure-Alien bench/ml/bench_h100_oss_frameworks_collect_pure_aln.aln (Wave B single-writer cutover).
+    # Canonical results_h100_oss_frameworks.json is owned exclusively by
+    # Pure-Alien bench_h100_oss_frameworks_collect_pure_aln.aln (Wave B single-writer cutover).
     p = os.path.join(
         out_dir,
         "results_h100_oss_frameworks_legacy_batch2.json"

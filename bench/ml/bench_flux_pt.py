@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""PyTorch reference and baseline for bench/ml/bench_flux.aln (multi-language comparison baseline, AGENTS.md exception).
+"""PyTorch reference and baseline for bench_flux.aln (multi-language comparison baseline, AGENTS.md exception).
 
 Plain-PyTorch FLUX.1-schnell (no diffusers / transformers dependency): the 12B MMDiT (19 double-stream + 38
 single-stream blocks, AdaLN-Zero, QK RMSNorm, 3-axis RoPE), the 16-channel AutoencoderKL decoder, the
@@ -35,7 +35,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 from pathlib import Path
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[0]))
+sys.path[:0] = map(str, Path(__file__).resolve().parents[:2])
 from _bench_common import bytes_to_unicode, st_load, st_load_dir, st_save, time_cuda_events
 
 torch.backends.cuda.matmul.allow_tf32 = False

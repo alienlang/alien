@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """PyTorch 2.17 Whisper-Large-v3 reference and benchmark (TF32 disabled).
 
-Runs exact OpenAI/HF Whisper-Large-v3 (1.55B: 128-bin Log-Mel, 2x Conv1D+GELU,
+Runs OpenAI/HF Whisper-Large-v3 (1.55B: 128-bin Log-Mel, 2x Conv1D+GELU,
 32-layer bidirectional audio encoder, 32-layer causal+cross-attention decoder
 with precomputed static encoder cross-KV caches) in BF16 or FP16, supporting
 eager and torch.compile modes, real WAV transcription, parity dumps, and
@@ -26,7 +26,7 @@ torch.backends.cudnn.allow_tf32 = False
 
 import sys
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[0]))
+sys.path[:0] = map(str, Path(__file__).resolve().parents[:2])
 from _bench_common import bytes_to_unicode, write_compact_json
 
 

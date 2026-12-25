@@ -3,7 +3,7 @@
 
 Loads real HuggingFace Qwen3-VL-8B-Instruct safetensors shards directly without external
 `transformers` or `safetensors` packages, runs exact 27-layer ViT + DeepStack + 3D MRoPE
-+ 36-layer Qwen3-8B decoder (TF32 disabled), generates 5 crisp visual-reasoning test images,
++ 36-layer Qwen3-8B decoder (TF32 disabled), generates 5 visual-reasoning test images,
 saves reference ViT/DeepStack/teacher-forced tensors for Alien-ML parity checks, and measures
 Vision Encode, Multimodal TTFT, Decode tok/s (B=1, 8, 32 at S=512), and Peak VRAM.
 """
@@ -32,7 +32,7 @@ torch.backends.cudnn.allow_tf32 = False
 # ---------------------------------------------------------------------------
 from pathlib import Path
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[0]))
+sys.path[:0] = map(str, Path(__file__).resolve().parents[:2])
 from _bench_common import bytes_to_unicode as _bytes_to_unicode, write_compact_json
 
 

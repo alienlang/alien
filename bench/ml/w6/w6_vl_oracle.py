@@ -8,7 +8,7 @@ Builds transformers' Qwen3VLMoeForConditionalGeneration from DIR/config.json in 
 single file), applies the Alien runtime's W4A16 quantization to exactly the weights it quantizes (decoder q / k / v / o
 projections, every expert's gate / up / down matrix, LM head: symmetric INT4, f32 group-128 scales along the input
 dimension, scale = amax / 7, q = clamp(rint(w / scale), -8, 7)) and leaves the ViT, embeddings, norms and router as
-loaded. The RGB bytes go through the Qwen3-VL image preprocessing (bench/ml/bench_qwen3_vl_pt.py) and one teacher-forced
+loaded. The RGB bytes go through the Qwen3-VL image preprocessing (bench_qwen3_vl_pt.py) and one teacher-forced
 forward over prompt + tokens[:-1] yields the logits after the prompt and after each generated token. Each row is
 compared with the runtime's rows p0..p<n-1> of REF: greedy tokens must match and every row's max |diff| must stay within
 tol x that row's max |logit| (the test uses 5%: the runtime keeps activations in bf16, the oracle in fp32). Prints
@@ -26,7 +26,7 @@ from transformers import AutoConfig
 from transformers.models.qwen3_vl_moe.modeling_qwen3_vl_moe import Qwen3VLMoeForConditionalGeneration
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
-from bench_qwen3_vl_pt import preprocess_rgb_to_patches  # noqa: E402  (the Wave 5 HF-equivalent preprocessing)
+from bench_qwen3_vl_pt import preprocess_rgb_to_patches  # noqa: E402  (HF-equivalent preprocessing)
 
 
 def w4_fake(w):

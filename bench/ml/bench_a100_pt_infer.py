@@ -1,12 +1,11 @@
 #!/usr/bin/env python3
 """A100-80GB PyTorch Inference Reference, Parity Suite & Scorecard Builder (STRAT-4).
 
-Matched head-to-head PyTorch CUDA reference for Llama-3 1B, 3B, and 8B:
+Matched PyTorch CUDA reference for Llama-3 1B, 3B, and 8B:
   - Prefill (seq=128, 512) with SDPA/FlashAttention (enable_gqa=True)
   - Single-stream (B=1) and batched (B=8, 32) KV-cache decode with module-buffer KV caches
   - Execution engines:
-      * eager: eager PyTorch + SDPA
-      * cudagraph: eager ops captured in a static CUDA Graph
+      * eager: eager PyTorch + SDPA; cudagraph: eager ops captured in a static CUDA Graph
       * compile_cg (gpt-fast headline): torch.compile(mode="default") on module-buffer KV
         caches captured inside a manual CUDA Graph
   - Dtypes:
@@ -22,10 +21,10 @@ Matched head-to-head PyTorch CUDA reference for Llama-3 1B, 3B, and 8B:
   - Programmatic results_a100_infer.json aggregator (--mode merge) with full provenance
 
 Usage:
-  python3 bench/ml/bench_a100_pt_infer.py --mode bench --out-json pt_a100.json
-  python3 bench/ml/bench_a100_pt_infer.py --mode dump-parity --parity-dir ./parity_tmp
-  python3 bench/ml/bench_a100_pt_infer.py --mode check-parity --parity-dir ./parity_tmp
-  python3 bench/ml/bench_a100_pt_infer.py --mode merge --aln-run-groups 'aln_r0.json;aln_r1.json;aln_r2.json' \\
+  python3 bench_a100_pt_infer.py --mode bench --out-json pt_a100.json
+  python3 bench_a100_pt_infer.py --mode dump-parity --parity-dir ./parity_tmp
+  python3 bench_a100_pt_infer.py --mode check-parity --parity-dir ./parity_tmp
+  python3 bench_a100_pt_infer.py --mode merge --aln-run-groups 'aln_r0.json;aln_r1.json;aln_r2.json' \\
       --pt-run-groups 'pt_r0.json;pt_r1.json;pt_r2.json' --parity-json parity.json \\
       --out-json bench/ml/results/results_a100_infer.json
 """
@@ -68,6 +67,7 @@ except ImportError:
     triton = None  # type: ignore[assignment]
     tl = None  # type: ignore[assignment]
 
+D = os.path.relpath(os.path.dirname(os.path.abspath(__file__)))
 A100_HBM_PEAK_GBS = 2039.0
 A100_TC_BF16_PEAK_TFLOPS = 312.0
 A100_FP32_PEAK_TFLOPS = 19.5
@@ -1240,8 +1240,8 @@ def _sources_match_commit(commit: str) -> bool:
     """True when the bench/test sources on disk are byte-identical to the measured commit."""
     if not re.fullmatch(r"[0-9a-f]{40}", commit or ""):
         return False
-    for path in ("bench/ml/bench_a100_pt_vs_aln_infer.aln", "tests/ml/framework_parity/m13_a100_infer_parity_test.aln",
-                 "bench/ml/bench_a100_pt_infer.py"):
+    for path in (f"{D}/bench_a100_pt_vs_aln_infer.aln", "tests/ml/framework_parity/m13_a100_infer_parity_test.aln",
+                 f"{D}/bench_a100_pt_infer.py"):
         try:
             blob = subprocess.check_output(["git", "show", f"{commit}:{path}"], stderr=subprocess.DEVNULL)
         except Exception:
@@ -1473,15 +1473,15 @@ def merge_scorecard(
         "schema_version": 3,
         "suite": "a100_pt_vs_aln_inference",
         "provenance": {
-            "generated_by": "bench/ml/bench_a100_pt_infer.py --mode merge",
+            "generated_by": f"{D}/bench_a100_pt_infer.py --mode merge",
             "date_utc": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
             "git_commit": git_commit or _git_head_commit(),
             "git_branch": _cmd_out(["git", "rev-parse", "--abbrev-ref", "HEAD"]),
             "git_dirty": git_dirty,
             "sources_match_git_commit": _sources_match_commit(git_commit or _git_head_commit()),
             "script_sha256": {
-                "bench_a100_pt_infer.py": _file_sha256("bench/ml/bench_a100_pt_infer.py"),
-                "bench_a100_pt_vs_aln_infer.aln": _file_sha256("bench/ml/bench_a100_pt_vs_aln_infer.aln"),
+                "bench_a100_pt_infer.py": _file_sha256(f"{D}/bench_a100_pt_infer.py"),
+                "bench_a100_pt_vs_aln_infer.aln": _file_sha256(f"{D}/bench_a100_pt_vs_aln_infer.aln"),
                 "m13_a100_infer_parity_test.aln": _file_sha256("tests/ml/framework_parity/m13_a100_infer_parity_test.aln"),
             },
             "host": host_name,
@@ -1498,15 +1498,15 @@ def merge_scorecard(
             "ld_library_path_note": "On CUDA hosts where libcublas.so/libcuda.so live outside default loader paths, export LD_LIBRARY_PATH=<cuda_lib_dir>:$LD_LIBRARY_PATH for alien-ml-rt only (never for PyTorch, whose own RUNPATH libraries must win). Point it at the cuBLAS/cuBLASLt build PyTorch loads so aln_cublas_version == pt_cublas_version.",
             "reproduce_commands": {
                 "build_rt": "make ml-runtime",
-                "build_aln_bench": "./build/alien --file bench/ml/bench_a100_pt_vs_aln_infer.aln --lib-dir lib --bin build/bench_a100_aln -O2",
-                "parity_dump": "${ALIEN_TORCH_PYTHON:-python3} bench/ml/bench_a100_pt_infer.py --mode dump-parity --parity-dir $TMPDIR/a100_parity",
+                "build_aln_bench": "./build/alien --file " + D + "/bench_a100_pt_vs_aln_infer.aln --lib-dir lib --bin build/bench_a100_aln -O2",
+                "parity_dump": "${ALIEN_TORCH_PYTHON:-python3} " + D + "/bench_a100_pt_infer.py --mode dump-parity --parity-dir $TMPDIR/a100_parity",
                 "parity_aln": "./build/bench_a100_aln --call main -- --mode parity --parity-dir $TMPDIR/a100_parity --rt build/alien-ml-rt",
-                "parity_check": "${ALIEN_TORCH_PYTHON:-python3} bench/ml/bench_a100_pt_infer.py --mode check-parity --parity-dir $TMPDIR/a100_parity --out-json $TMPDIR/parity.json",
+                "parity_check": "${ALIEN_TORCH_PYTHON:-python3} " + D + "/bench_a100_pt_infer.py --mode check-parity --parity-dir $TMPDIR/a100_parity --out-json $TMPDIR/parity.json",
                 "bench_aln_3x": "for r in 0 1 2; do for m in llama3_1b llama3_3b llama3_8b; do ./build/bench_a100_aln --call main -- --mode bench --models $m --dtypes bf16,f32,w8a16,w4a16 --ctx-len 128 --iters 12 --rt build/alien-ml-rt --out-json $TMPDIR/aln_r${r}_$m.json; done; done",
-                "bench_pt_3x": "for r in 0 1 2; do for m in llama3_1b llama3_3b llama3_8b; do for dt in bf16 f32 w8a16 w4a16; do ${ALIEN_TORCH_PYTHON:-python3} bench/ml/bench_a100_pt_infer.py --mode bench --models $m --dtypes $dt --ctx-len 128 --iters 12 --seed 0 --out-json $TMPDIR/pt_r${r}_${m}_$dt.json; done; done; done",
+                "bench_pt_3x": "for r in 0 1 2; do for m in llama3_1b llama3_3b llama3_8b; do for dt in bf16 f32 w8a16 w4a16; do ${ALIEN_TORCH_PYTHON:-python3} " + D + "/bench_a100_pt_infer.py --mode bench --models $m --dtypes $dt --ctx-len 128 --iters 12 --seed 0 --out-json $TMPDIR/pt_r${r}_${m}_$dt.json; done; done; done",
                 "diag_classic_cublas": "for m in llama3_1b llama3_3b llama3_8b; do ALIEN_ML_NO_CUBLASLT_GEMM=1 ./build/bench_a100_aln --call main -- --mode bench --models $m --dtypes f32,bf16 --ctx-len 128 --iters 12 --rt build/alien-ml-rt --out-json $TMPDIR/diag_nolt_$m.json; done",
                 "wiring_ab": "build the pre-wiring bench from the parent commit as build/bench_a100_aln_base, then for i in 0 1 2; do for b in base new; do run --dtypes bf16 for llama3_1b and llama3_8b into $TMPDIR/ab_${b}_${i}_<model>.json; done; done",
-                "merge": "${ALIEN_TORCH_PYTHON:-python3} bench/ml/bench_a100_pt_infer.py --mode merge --aln-run-groups '<r0 per-model files>;<r1 ...>;<r2 ...>' --pt-run-groups '<r0 per-(model,dtype) files>;<r1 ...>;<r2 ...>' --parity-json $TMPDIR/parity.json --diag-nolt-jsons <diag files> --ab-base-groups <...> --ab-new-groups <...> --git-commit <measured commit> --out-json bench/ml/results/results_a100_infer.json",
+                "merge": "${ALIEN_TORCH_PYTHON:-python3} " + D + "/bench_a100_pt_infer.py --mode merge --aln-run-groups '<r0 per-model files>;<r1 ...>;<r2 ...>' --pt-run-groups '<r0 per-(model,dtype) files>;<r1 ...>;<r2 ...>' --parity-json $TMPDIR/parity.json --diag-nolt-jsons <diag files> --ab-base-groups <...> --ab-new-groups <...> --git-commit <measured commit> --out-json bench/ml/results/results_a100_infer.json",
             },
         },
         "hardware": {
