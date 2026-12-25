@@ -135,8 +135,9 @@ If you already have a native `build/alien-compiler` (or set `BOOTSTRAP_BIN=/path
     [`ext/ml/kernels/emit_ml_ptx.aln`](../ext/ml/kernels/emit_ml_ptx.aln)), Pure-Alien Vulkan SPIR-V 1.0
     overlays (`ext/ml/build/rt_vulkan_spirv_gen.h` + freestanding Typed Alien-S verifier
     `ext/ml/build/vulkan_spirv_leaves.o`, controlled independently by `ML_GEN_SPIRV ?= 1`, via
-    `--only vulkan-spirv`), and Pure-Alien Metal MSL overlays (`ext/ml/build/rt_metal_msl_gen.h`, controlled
-    independently by `ML_GEN_MSL ?= 1`, via `--only metal-msl`), and runs
+    [`emit_shaders_cli.aln`](../ext/ml/kernels/emit_shaders_cli.aln) `--only vulkan-spirv`), and Pure-Alien
+    Metal MSL overlays (`ext/ml/build/rt_metal_msl_gen.h`, controlled independently by `ML_GEN_MSL ?= 1`,
+    via the same script with `--only metal-msl`), and runs
     [`tools/scripts/pack-ptx.aln`](../tools/scripts/pack-ptx.aln) through `build/alien-run`, compiling both
     binaries from a generated overlay (`ext/ml/build/ptx_z/`, with `MANIFEST.txt` and the `rt_ptxz_pool.h`
     blob registry) in which every large embedded PTX literal is an LZMA blob;

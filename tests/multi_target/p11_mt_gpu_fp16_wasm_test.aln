@@ -710,7 +710,7 @@
            (gen-dir (cat tmp "/vk_gen"))
            (_md (sh/mkdir-p spv-dir))
            (_gd (sh/mkdir-p gen-dir))
-           (em (p11-run (list "build/alien-run" "--lib-dir" "lib" "ext/ml/kernels/emit_ml_ptx.aln"
+           (em (p11-run (list "build/alien-run" "--lib-dir" "lib" "ext/ml/kernels/emit_shaders_cli.aln"
                               "--only" "vulkan-spirv" "--out-dir" gen-dir)))
            (spv-o (cat gen-dir "/vulkan_spirv_leaves.o"))
            (el (if (fx= (nth 0 em) 0)

@@ -96,6 +96,36 @@
            (first-missing imp need-imp) (first-missing disp need-disp) (first-missing mdisp need-mdisp)
            (first-missing mtl need-mtl)))))
 
+;; Shader overlay emitter this suite runs and audits.
+(def- p10-shader-cli () -> str "ext/ml/kernels/emit_shaders_cli.aln")
+
+;; Modules the shader CLI may reach; the CUDA PTX emitter graph exhausts memory when compiled to an arm64 macOS object.
+(def- p10-shader-modules () -> (list str)
+  (list "emit_shaders_cli" "emit_ml_ptx_path" "emit_metal_msl" "emit_vulkan_spirv" "emit_vulkan_spirv_core" "sh" "str"))
+
+;; Names imported by forms, at top level or directly inside a module form, prepended to acc.
+(def- p10-imports ((forms any) (acc (list str))) -> (list str)
+  (if (not (pairp forms))
+    acc
+    (let ((f (car forms)))
+      (p10-imports (cdr forms)
+        (cond
+          ((not (pairp f)) acc)
+          ((and (eq (car f) 'import) (pairp (cdr f))) (cons (str (car (cdr f))) acc))
+          ((eq (car f) 'module) (p10-imports (cdr f) acc))
+          (t acc))))))
+
+;; First module outside p10-shader-modules reachable from todo, or "" when there is none. Resolves
+;; beside the CLI before lib/, as alien-run does; an unreadable source raises.
+(def- p10-foreign-import ((todo (list str)) (seen (list str))) -> str (!fs-ro !try)
+  (cond
+    ((null todo) "")
+    ((member (car todo) seen) (p10-foreign-import (cdr todo) seen))
+    ((not (member (car todo) (p10-shader-modules))) (car todo))
+    (t (let* ((k (cat "ext/ml/kernels/" (car todo) ".aln"))
+              (p (if (sh/file-p k) k (cat "lib/" (car todo) ".aln"))))
+         (p10-foreign-import (p10-imports (parse-lisp (read-file p)) (cdr todo)) (cons (car todo) seen))))))
+
 ;; Strict -c compile of one Vulkan source; returns "" on success or the diagnostic.
 (def- p10-cc-one ((cc str) (std str) (extra (list str)) (src str) (obj str)) -> str !exec
   (let ((r (p10-run (append (list cc std "-O2" "-Wall" "-Wextra" "-Werror" "-Iext/ml") extra (list "-c" src "-o" obj)))))
@@ -112,7 +142,7 @@
              (ar (cond ((sh/file-p "build/alien-run") "build/alien-run")
                        ((fx> (len (which-or-empty "alien-run")) 0) (which-or-empty "alien-run"))
                        (t "alien-run")))
-             (gr (p10-run (list ar "--lib-dir" "lib" "ext/ml/kernels/emit_ml_ptx.aln"
+             (gr (p10-run (list ar "--lib-dir" "lib" (p10-shader-cli)
                                 "--out-dir" gen-dir "--only" "vulkan-spirv"))))
         (if (fx= (nth 0 gr) 0) "" (cat (nth 1 gr) (nth 2 gr)))))))
 
@@ -167,7 +197,7 @@
          (vf (cond ((sh/file-p "build/alien-ir-verify") "build/alien-ir-verify")
                    ((fx> (len (which-or-empty "alien-ir-verify")) 0) (which-or-empty "alien-ir-verify"))
                    (t "alien-ir-verify")))
-         (gr (p10-run (list ar "--lib-dir" "lib" "ext/ml/kernels/emit_ml_ptx.aln"
+         (gr (p10-run (list ar "--lib-dir" "lib" (p10-shader-cli)
                             "--out-dir" gen-dir "--only" "vulkan-spirv")))
          (spv-o (cat gen-dir "/vulkan_spirv_leaves.o"))
          (vkops-o (cat gen-dir "/rt_vulkan_ops_leaves.o"))
@@ -588,15 +618,20 @@
       (let ((c3 (which-or-empty "cc"))) (if (fx> (len c3) 0) (list c3) nil))
       both)))
 
-;; Run every pillar in a private temporary directory and return the final state tuple.
+;; Run every pillar in a private temporary directory and return the final state tuple; a foreign shader CLI import stops
+;; the suite before that oversized compile starts.
 (def- p10-run-all ((tmp str)) -> any (!io !fs !fs-ro !exec !try)
   (let* ((ccs (p10-compilers))
          (cc (if (null ccs) "" (car ccs)))
-         (s0 (p10-audit-sources (list 0 0 0 0)))
-         (s1 (p10-test-c-builds s0 ccs tmp))
-         (s2 (p10-test-vulkan s1 ccs tmp))
-         (s3 (p10-test-android s2 tmp cc)))
-    (p10-test-darwin s3 tmp)))
+         (bad (p10-foreign-import (list (sh/basename (s/replace-all (p10-shader-cli) ".aln" ""))) nil))
+         (s0 (p10-check (p10-audit-sources (list 0 0 0 0)) (cat (p10-shader-cli) " reaches no CUDA PTX module")
+               (fx= (len bad) 0) (cat "foreign import " bad))))
+    (if (fx> (len bad) 0)
+      s0
+      (let* ((s1 (p10-test-c-builds s0 ccs tmp))
+             (s2 (p10-test-vulkan s1 ccs tmp))
+             (s3 (p10-test-android s2 tmp cc)))
+        (p10-test-darwin s3 tmp)))))
 
 ;; Entrypoint for the P10-MT1 Apple / Android / on-device ML verification suite.
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
