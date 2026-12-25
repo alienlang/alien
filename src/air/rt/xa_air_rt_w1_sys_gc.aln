@@ -1935,7 +1935,7 @@
         (if (u> raw 1048576) (ret 0))
         (ret (shl raw 12))))
     (parse-s "rt_w1s_env_max_heap" nil (i64) (attrs noguard no-tc)
-      "(routine \"rt_w1s_env_max_heap\" () -> (i64) (attrs noguard no-tc) (tailcall \"rt_w1s_env_parse_cap\" 0 4294967296))")
+      "(routine \"rt_w1s_env_max_heap\" () -> (i64) (attrs noguard no-tc) (tailcall \"rt_w1s_env_parse_cap\" 4294967296))")
     (routine "rt_w1s_max_heap_cap_tc" ((tc i64))
       ->
       (i64)

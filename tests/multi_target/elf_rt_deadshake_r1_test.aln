@@ -787,6 +787,71 @@
                   "acr-hnd-gc a64 qemu handle survives GC64K under --acr" (at eaha 1))))
             f1))))))
 
+;; ----------------------------------------------------------------------------
+;; Test 8: exact `ALIEN_MAX_HEAP` / `ALIEN_OLD_VA_CAP` parsing, observed through the old-gen ring reservation
+;; ----------------------------------------------------------------------------
+;; Parse lowercase hex digits of `s` from `i` into `acc`, stopping at the first non-hex byte.
+(def- hex-at ((s str) (i i64) (acc i64)) -> i64
+  (let* ((c (if (fx< i (len s)) (byte s i) 0))
+         (d (cond ((and (fx>= c 48) (fx<= c 57)) (fx- c 48)) ((and (fx>= c 97) (fx<= c 102)) (fx- c 87)) (t -1))))
+    (if (fx< d 0) acc (hex-at s (fx+ i 1) (fx+ (fx* acc 16) d)))))
+
+;; Sum the byte sizes of every unnamed or file mapping (no `[stack]`/`[vdso]`) in `/proc/self/maps` lines.
+(def- maps-total ((lines (list str)) (acc i64)) -> i64
+  (if (null lines) acc
+    (let* ((l (car lines)) (dash (string-find l "-" 0)))
+      (maps-total (cdr lines)
+        (if (or (fx< dash 1) (s/contains l "[")) acc
+          (fx+ acc (fx- (hex-at l (fx+ dash 1) 0) (hex-at l 0 0))))))))
+
+;; Run `bin` under exactly `env` (in order) and return its total mapping size, or -1 when it exits nonzero.
+(def- env-maps-total ((bin str) (qemu any) (env (list str))) -> i64 (!fs-ro !exec)
+  (let ((r (sh/exec-timeout 60 nil
+             (append (list "/usr/bin/env" "-i") env (if (stringp qemu) (list qemu) nil) (list bin "--gc-size" "65536")) "")))
+    (if (fx= (at r 0) 0) (maps-total (s/split-lines (at r 1)) 0) -1)))
+
+;; Cases `(want env...)`: want is `'unset`, `'off` (no ring), `'oom`, or the exact ring cap before page rounding.
+(def- env-cap-cases () -> (list any)
+  '((unset "APPLE=1") (unset "A=1" "ALIEN=0" "ALIEN_=0" "ALIEN_MA=1" "ALIEN_OL=0") (unset "B=1" "PATH=/bin" "aLIEN_OLD_VA_CAP=0")
+    (off "ALIEN_OLD_VA_CAP=0") (off "ALIEN_OLD_VA_CAP=000") (33554432 "ALIEN_OLD_VA_CAP=33554432")
+    (33554433 "ALIEN_OLD_VA_CAP=33554433") (1073741824 "ALIEN_OLD_VA_CAP=1073741825")
+    (1073741824 "ALIEN_OLD_VA_CAP=18446744073709551617")
+    (33554432 "APPLE=1" "ALIEN_OLD_VA_CA=0" "ALIEN_OLD_VA_CAPS=0" "ALIEN_OLD_HEAP=0" "Z=1" "ALIEN_OLD_VA_CAP=33554432" "ALIEN=0")
+    (unset "ALIEN_OLD_VA_CAP=") (unset "ALIEN_OLD_VA_CAPX=0") (unset "ALIEN_OLD_VA_CAP=64M") (unset "ALIEN_OLD_VA_CAP=-1")
+    (unset "ALIEN_OLD_VA_CAP= 0") (unset "ALIEN_OLD_VA_CAP=0x0") (unset "XALIEN_OLD_VA_CAP=0")
+    (off "ALIEN_MAX_HEAP=33554432") (oom "ALIEN_MAX_HEAP=1048576") (off "ALIEN_MAX_HEAP=18446744073709551617")
+    (off "APPLE=1" "ALIEN_MAX_HEA=0" "ALIEN_MAX_HEAPS=0" "ALIEN_MAX_VA_CAP=0" "ALIEN_MAX_HEAP=33554432")
+    (unset "ALIEN_MAX_HEAP=0") (unset "ALIEN_MAX_HEAP=") (unset "ALIEN_MAX_HEAPX=1048576") (unset "ALIEN_MAX_HEAP=64M")
+    (unset "ALIEN_MAX_HEAP=1048576x") (unset "XALIEN_MAX_HEAP=1048576") (off "ALIEN_OLD_VA_CAP=33554432" "ALIEN_MAX_HEAP=33554432")
+    (33554432 "ALIEN_MAX_HEAP=0" "ALIEN_OLD_VA_CAP=33554432") (33554432 "ALIEN_MAX_HEAP=bad" "ALIEN_OLD_VA_CAP=33554432")))
+
+;; Check every case against the unset, off, and 32 MiB baselines (two ring regions, `pg`-rounded caps).
+(def- chk-env-caps ((bin str) (qemu any) (pg i64) (base (vec i64)) (cs (list any)) (bad (list str))) -> (list str) (!fs-ro !exec)
+  (if (null cs) (reverse bad)
+    (let* ((want (car (car cs))) (env (cdr (car cs))) (got (env-maps-total bin qemu env))
+           (exp (cond ((eq want 'unset) (at base 0)) ((eq want 'off) (at base 1)) ((eq want 'oom) -1)
+                  (t (fx+ (at base 2) (fx* 2 (fx- (fxand (fx+ want (fx- pg 1)) (fx- 0 pg)) 33554432)))))))
+      (chk-env-caps bin qemu pg base (cdr cs)
+        (if (fx= got exp) bad (cons (cat (string-join env " ") " got=" (str got) " want=" (str exp)) bad))))))
+
+(def- test-env-cap-parse ((alien str) (qemu any) (wd str) (fail i64)) -> i64 (!io !fs !exec)
+  (let* ((src (sh/path-join wd "env_cap.aln")) (bx (sh/path-join wd "env_cap_x64")) (ba (sh/path-join wd "env_cap_a64")))
+    (write-file src
+      (cat "(def- build ((n i64) (acc (list i64))) -> (list i64) (if (fx<= n 0) acc (build (fx- n 1) (cons n acc))))\n"
+           "(def xa-cli-main () -> i64 (!io !fs-ro)\n"
+           "  (let ((l (build 60000 nil))) (print (read-file \"/proc/self/maps\")) (fx- (len l) 60000)))\n"))
+    (let* ((rx (compile-elf alien src bx '("-O2"))) (ra (compile-elf alien src ba '("-O2" "--target" "aarch64-linux")))
+           (run (lambda (bin q pg name f)
+                  (let* ((base (vec (env-maps-total bin q nil) (env-maps-total bin q '("ALIEN_OLD_VA_CAP=0"))
+                                    (env-maps-total bin q '("ALIEN_OLD_VA_CAP=33554432"))))
+                         (bad (chk-env-caps bin q pg base (env-cap-cases) nil)))
+                    (chk (and (fx< 0 (at base 1)) (fx< (at base 1) (at base 0)) (fx< (at base 0) (at base 2)) (null bad))
+                      (cat "rt_w1s_env_parse_cap exact " (str (len (env-cap-cases))) "-case env matrix " name)
+                      (cat (str base) " " (string-join bad "; ")) f))))
+           (f1 (chk (and (fx= (at rx 0) 0) (fx= (at ra 0) 0)) "env-cap x64/a64 compile" (cat (at rx 2) (at ra 2)) fail))
+           (f2 (run bx nil 4096 "x64" f1)))
+      (if (stringp qemu) (run ba qemu 16384 "a64 qemu" f2) f2))))
+
 (def xa-cli-main () -> i64 (!io !fs !exec)
   (let* ((alien "./build/alien")
          (qemu (find-qemu))
@@ -804,7 +869,8 @@
                     (test-bigint-soundness alien qemu wd)
                     (test-gc-and-a64-nosb alien qemu wd)
                     (test-io-env-and-lib alien qemu wd)
-                    (test-r4-try-sym-and-acr-hnd alien qemu wd))))
+                    (test-r4-try-sym-and-acr-hnd alien qemu wd)
+                    (test-env-cap-parse alien qemu wd))))
       (sh/rm-rf wd)
       (if (fx= fails 0)
         (progn (print "=== elf_rt_deadshake_r1_test: ALL PASSED (FAIL=0) ===") 0)
