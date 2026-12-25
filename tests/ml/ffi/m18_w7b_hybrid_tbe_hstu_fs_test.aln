@@ -2,16 +2,17 @@
 ;;; tests/ml/m18_w7b_hybrid_tbe_hstu_fs_test.aln
 ;;; Certification suite for Wave 7B freestanding Typed Alien-S leaves:
 ;;;   - ext/ml/kernels/rt_hybrid_tbe_leaves.aln (13 ht_as_* leaves for ext/ml/rt_hybrid_tbe.h)
-;;;   - ext/ml/kernels/rt_hstu_ops_leaves.aln   (9 hstu_as_* leaves for ext/ml/rt_hstu_ops.h)
+;;;   - ext/ml/kernels/rt_hstu_ops_leaves.aln   (9 hstu_as_* planner leaves)
+;;;   - ext/ml/kernels/rt_hstu_ops.aln          (9 hstu_as_* portable CPU leaves)
 ;;;
 ;;; Verifies:
 ;;;   1. Multi-target --strict-unpriv builds (x86-64-none ELF64, aarch64-none ELF64 & Mach-O 64),
-;;;      0 UND, 0 relocs, exact 13+9=22 GLOBAL HIDDEN exports across host & AArch64 ELF64,
+;;;      0 UND, 0 relocs, exact 13+9+9=31 GLOBAL HIDDEN exports across host & AArch64 ELF64,
 ;;;      batch selector isolation (--batch-w2 w7b vs w1b), mtime freshness on alien-ml-rt &
-;;;      libalien_ml_rt.{so,dylib}, local symbol presence, and 0/22 leaked dynsyms.
+;;;      libalien_ml_rt.{so,dylib}, local symbol presence, and 0/31 leaked dynsyms.
 ;;;   2. Fail-closed #error guards on rt_hybrid_tbe.h, rt_hstu_ops.h, and alien_ml_rt.c without W7B define.
 ;;;   3. Direct Pure-Alien C-ABI exhaustive leaf tests + adversarial negative-length / UINT64_MAX checks
-;;;      covering all 22 ht_as_* and hstu_as_* entrypoints (zero SIGILL traps).
+;;;      covering 22 TBE and planner entrypoints (m68 covers the 9 portable CPU leaves).
 ;;;   4. Full host C11 integration harness exercising rt_hybrid_tbe.h + rt_hstu_ops.h under:
 ;;;      - GCC -fstack-protector-all -D_FORTIFY_SOURCE=2 -O2 -Wall -Wextra -Werror
 ;;;      - Clang -fsanitize=undefined -fsanitize-trap=undefined -O1 -g -Wall -Wextra -Werror
@@ -34,7 +35,12 @@
         "ht_as_reserve_victims" "ht_as_resolve_commit" "ht_as_slots_init"
         "ht_as_stats_bytes" "ht_as_verify_qschedule"))
 
-;; Exact expected 9 hstu_as_* exported symbol names.
+;; Exact portable FP/SIMD symbols, separate from the integer planner object.
+(def- want-tile-syms () -> (list str)
+  (list "hstu_as_bias_base" "hstu_as_chunk_head" "hstu_as_norm" "hstu_as_qk" "hstu_as_reduce_chunks"
+        "hstu_as_reduce_stripe" "hstu_as_scores" "hstu_as_silu" "hstu_as_wv"))
+
+;; Exact expected 9 hstu_as_* planner symbol names.
 (def- want-hstu-syms () -> (list str)
   (list "hstu_as_build_fwd_tasks" "hstu_as_dense_bwd_plan" "hstu_as_dense_pair_off"
         "hstu_as_dense_wave_step" "hstu_as_geom" "hstu_as_parse_scratch_budget"
@@ -142,9 +148,10 @@
         (s3 (path-mtime "ext/ml/kernels/rt_hybrid_tbe_leaves.aln"))
         (s4 (path-mtime "ext/ml/kernels/rt_hstu_ops_leaves.aln"))
         (s5 (path-mtime "ext/ml/kernels/rt_w3_common_leaves.aln"))
-        (s6 (path-mtime "ext/ml/kernels/build_fs_leaf_obj.aln")))
+        (s6 (path-mtime "ext/ml/kernels/build_fs_leaf_obj.aln"))
+        (s7 (path-mtime "ext/ml/kernels/rt_hstu_ops.aln")))
     (or (fx<= mt 0) (fx<= s1 0) (fx<= s2 0) (fx<= s3 0) (fx<= s4 0) (fx<= s5 0) (fx<= s6 0)
-        (fx< mt s1) (fx< mt s2) (fx< mt s3) (fx< mt s4) (fx< mt s5) (fx< mt s6))))
+        (fx< mt s1) (fx< mt s2) (fx< mt s3) (fx< mt s4) (fx< mt s5) (fx< mt s6) (fx<= s7 0) (fx< mt s7))))
 
 ;; Collects all GLOBAL HIDDEN symbols from readelf -sW lines and fails closed on any non-HIDDEN GLOBAL.
 (def- collect-elf-globals! ((path str) (lines (list str)) (acc (list str))) -> (list str)
@@ -157,7 +164,7 @@
           (collect-elf-globals! path (cdr lines) (cons sym acc)))
         (collect-elf-globals! path (cdr lines) acc)))))
 
-;; Builds one W7B leaf with the W3 common prelude for a given target & format and verifies ELF64/Mach-O64 census.
+;; Match the W7B batch: only the portable tiles opt into FP/SIMD; integer leaves use the W3 prelude.
 ;; Returns (out-o . audited-p) so callers report exact ELF64 vs Mach-O64 census coverage honestly.
 (def- build-and-audit-target! ((tmp str) (src str) (stem str) (want (list str))
                                (tgt str) (fmt str)) -> (pair str bool) (!io !fs-ro !exec)
@@ -165,11 +172,12 @@
          (al (find-tool "alien"))
          (vf (find-tool "alien-ir-verify"))
          (out-o (sh/path-join tmp (cat stem "_" tgt "_" fmt ".o")))
-         (r (sh/exec-cmd (list ar "--lib-dir" "lib" "ext/ml/kernels/build_fs_leaf_obj.aln"
-                               "--prelude" "ext/ml/kernels/rt_w3_common_leaves.aln"
-                               "--src" src "--quoted-def" "auto" "--visibility" "hidden"
-                               "--target" tgt "--format" fmt
-                               "--out" out-o "--alien" al "--verifier" vf) "")))
+         (flags (if (equal src "ext/ml/kernels/rt_hstu_ops.aln") (list "--allow-fp-simd")
+                  (list "--prelude" "ext/ml/kernels/rt_w3_common_leaves.aln")))
+         (r (sh/exec-cmd (append (list ar "--lib-dir" "lib" "ext/ml/kernels/build_fs_leaf_obj.aln"
+                                       "--src" src "--quoted-def" "auto" "--visibility" "hidden"
+                                       "--target" tgt "--format" fmt
+                                       "--out" out-o "--alien" al "--verifier" vf) flags) "")))
     (wa/chk! (cat "build " out-o ": " (at r 1) (at r 2)) (fx= (at r 0) 0))
     (let ((audited (if (equal fmt "elf64")
                      (let ((nm (sh/which "nm")) (re (sh/which "readelf")))
@@ -246,7 +254,7 @@
            (assert-present-no-leak! path all-syms
              (collect-mac-nm-syms (s/split-lines (at ra 1)) (map))
              (collect-mac-nm-syms (s/split-lines (at rd 1)) (map)))
-           (print (cat "[OK] Artifact freshness + 22/22 local presence + 0/22 leaked dynsyms verified on " path))
+           (print (cat "[OK] Artifact freshness + 31/31 local presence + 0/31 leaked dynsyms verified on " path))
            t)))
       ((not (and (stringp nm) (stringp re)))
        (progn (print (cat "[SKIP] Runtime artifact symbol audit on " path ": nm or readelf not found")) t))
@@ -255,14 +263,14 @@
               (_rc (wa/chk! (cat "readelf -sW failed on " path ": " (at rs 2)) (fx= (at rs 0) 0)))
               (maps (collect-elf-rt-syms (s/split-lines (at rs 1)) 0 is-so (map) (map))))
          (assert-present-no-leak! path all-syms (car maps) (cdr maps))
-         (print (cat "[OK] Fresh " path ": 22/22 " (if is-so "LOCAL" "GLOBAL HIDDEN")
-                     " in .symtab, 0/22 in .dynsym (version-stripped)"))
+         (print (cat "[OK] Fresh " path ": 31/31 " (if is-so "LOCAL" "GLOBAL HIDDEN")
+                     " in .symtab, 0/31 in .dynsym (version-stripped)"))
          t)))))
 
-;; Verifies freshness, exact .symtab bindings, and 0/22 dynsym leaks on alien-ml-rt and libalien_ml_rt.{so,dylib}.
+;; Verifies freshness, exact .symtab bindings, and 0/31 dynsym leaks on alien-ml-rt and libalien_ml_rt.{so,dylib}.
 ;; Clean-checkout safe: reports [SKIP] if artifacts are not built yet; fails closed if present and stale/missing/leaking.
 (def- verify-artifacts-fresh-and-clean! ((is-darwin bool) (host-objs (list str))) -> bool (!io !fs-ro !exec)
-  (let ((all-syms (append (want-ht-syms) (want-hstu-syms)))
+  (let ((all-syms (append (want-ht-syms) (append (want-hstu-syms) (want-tile-syms))))
         (rt-bin "ext/ml/build/alien-ml-rt")
         (so (cond ((sh/file-p "ext/ml/build/libalien_ml_rt.so") "ext/ml/build/libalien_ml_rt.so")
                   ((sh/file-p "ext/ml/build/libalien_ml_rt.dylib") "ext/ml/build/libalien_ml_rt.dylib")
@@ -320,7 +328,7 @@
     (print "[OK] Fail-closed #error verified for rt_hybrid_tbe.h, rt_hstu_ops.h, and alien_ml_rt.c without W7B define")
     t))
 
-;; Direct Pure-Alien C-ABI driver declarations and helpers for all 22 Wave 7B leaves.
+;; Direct Pure-Alien C-ABI driver declarations and helpers for the 22 integer Wave 7B leaves.
 (def- driver-preamble () -> str
   (string-join
     (list
@@ -1499,9 +1507,18 @@
 ;; Compiles and runs the C11 host harness with GCC SSP, Clang trapping UBSan, and Valgrind Memcheck.
 (def- run-host-hardening-gates! ((tmp str)) -> bool (!io !fs !fs-ro !exec)
   (let* ((extra (rb/w2-leaf-flags "." tmp))
+         ;; Compile the emitted header in the same TU as the handwritten host declarations.
+         ;; Include it last so stdint.h does not preempt the runtime feature-test macros.
+         (emit (sh/exec-cmd (list "build/alien" "--alien-s" "--allow-fp-simd" "--hidden" "-O2" "--verify-ir"
+                                  "--file" "ext/ml/kernels/rt_hstu_ops.aln" "--quoted-def"
+                                  (cat "xa-hstu-matrix-src,xa-hstu-wv-src,xa-hstu-geometry-src,"
+                                       "xa-hstu-score-src,xa-hstu-silu-src,xa-hstu-reduce-src")
+                                  "--out-obj" (sh/path-join tmp "hstu_abi.o")
+                                  "--emit-header" (sh/path-join tmp "hstu_abi.h")) ""))
+         (_abi (wa/chk! (cat "HSTU ABI header: " (at emit 2)) (fx= (at emit 0) 0)))
          (csrc (sh/path-join tmp "w7b_host_harness.c"))
          (_w (write-file csrc (cat (host-harness-src) "\n" (host-harness-r10-src) "\n"
-                                   (host-harness-r11-src) "\n" (host-harness-hstu-src))))
+                                   (host-harness-r11-src) "\n" (host-harness-hstu-src) "\n#include \"hstu_abi.h\"\n")))
          (gcc (sh/which "gcc"))
          (clang (sh/which "clang"))
          (vg (sh/which "valgrind")))
@@ -1550,27 +1567,33 @@
                                   (hs-x64-r (build-and-audit-target! tmp "ext/ml/kernels/rt_hstu_ops_leaves.aln" "hstu" (want-hstu-syms) "x86-64-none" "elf64"))
                                   (hs-a64-r (build-and-audit-target! tmp "ext/ml/kernels/rt_hstu_ops_leaves.aln" "hstu" (want-hstu-syms) "aarch64-none" "elf64"))
                                   (hs-mac-r (build-and-audit-target! tmp "ext/ml/kernels/rt_hstu_ops_leaves.aln" "hstu" (want-hstu-syms) "aarch64-none" "macho64"))
-                                  (elf-all-audited (and (cdr ht-x64-r) (cdr ht-a64-r) (cdr hs-x64-r) (cdr hs-a64-r)))
+                                  (tiles "ext/ml/kernels/rt_hstu_ops.aln")
+                                  (ts-x64-r (build-and-audit-target! tmp tiles "tiles" (want-tile-syms) "x86-64-none" "elf64"))
+                                  (ts-a64-r (build-and-audit-target! tmp tiles "tiles" (want-tile-syms) "aarch64-none" "elf64"))
+                                  (ts-mac-r (build-and-audit-target! tmp tiles "tiles" (want-tile-syms) "aarch64-none" "macho64"))
+                                  (elf-all-audited (and (cdr ht-x64-r) (cdr ht-a64-r) (cdr hs-x64-r) (cdr hs-a64-r)
+                                                        (cdr ts-x64-r) (cdr ts-a64-r)))
                                   (w7b-r (rb/emit-ptx-overlays-into "." tmp "w7b"))
-                                  (_bchk (wa/chk! "--batch-w2 w7b includes -DALIEN_ML_HAVE_W7B_LEAVES + 2 .o files"
+                                  (_bchk (wa/chk! "--batch-w2 w7b includes -DALIEN_ML_HAVE_W7B_LEAVES + 3 .o files"
                                                   (and (eq (car w7b-r) 'ok)
-                                                       (fx= (length (cdr w7b-r)) 3)
+                                                       (fx= (length (cdr w7b-r)) 4)
+                                                       (s/ends-with (nth 3 (cdr w7b-r)) "/rt_hstu_ops.o")
                                                        (equal (nth 0 (cdr w7b-r)) "-DALIEN_ML_HAVE_W7B_LEAVES"))))
                                   (w1b-r (rb/emit-ptx-overlays-into "." tmp "w1b"))
                                   (_neg-b (wa/chk! "--batch-w2 w1b must NOT emit -DALIEN_ML_HAVE_W7B_LEAVES"
                                                    (and (eq (car w1b-r) 'ok)
                                                         (null (member "-DALIEN_ML_HAVE_W7B_LEAVES" (cdr w1b-r))))))
                                   (_p1 (if elf-all-audited
-                                         (print "[OK] Multi-target --strict-unpriv exact 22-name census passed across x86-64 ELF64, aarch64 ELF64, and aarch64 Mach-O64 (13 ht_as_* + 9 hstu_as_*, 0 UND, 0 relocs)")
-                                         (print "[SKIP] ELF64 exact 22-name census skipped (missing nm/readelf); aarch64 Mach-O64 LC_SYMTAB + LC_SEGMENT_64 audited")))
+                                         (print "[OK] Multi-target --strict-unpriv exact 31-name census passed across x86-64 ELF64, aarch64 ELF64, and aarch64 Mach-O64 (13 ht_as_* + 18 hstu_as_*, 0 UND, 0 relocs)")
+                                         (print "[SKIP] ELF64 exact 31-name census skipped (missing nm/readelf); aarch64 Mach-O64 LC_SYMTAB + LC_SEGMENT_64 audited")))
                                   (arch (s/trim (at (sh/exec-cmd (list "uname" "-m") "") 1)))
                                   (os (s/trim (at (sh/exec-cmd (list "uname" "-s") "") 1)))
                                   (is-a64 (or (equal arch "aarch64") (equal arch "arm64")))
                                   (is-darwin (equal os "Darwin"))
                                   (host-objs (cond
-                                               ((and is-a64 is-darwin) (list (car ht-mac-r) (car hs-mac-r)))
-                                               (is-a64 (list (car ht-a64-r) (car hs-a64-r)))
-                                               (t (list (car ht-x64-r) (car hs-x64-r)))))
+                                               ((and is-a64 is-darwin) (list (car ht-mac-r) (car hs-mac-r) (car ts-mac-r)))
+                                               (is-a64 (list (car ht-a64-r) (car hs-a64-r) (car ts-a64-r)))
+                                               (t (list (car ht-x64-r) (car hs-x64-r) (car ts-x64-r)))))
                                   (_art (verify-artifacts-fresh-and-clean! is-darwin host-objs))
                                   (cc (or (sh/which "cc") (sh/which "gcc") (sh/which "clang"))))
                              (if (not (stringp cc))
