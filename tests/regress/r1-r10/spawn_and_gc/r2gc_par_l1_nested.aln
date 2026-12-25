@@ -1,7 +1,7 @@
 ;; regress: modes=o1,o2,gc64k,eval
-;; R2-2: a par-let nested inside a pool task runs as an L1 job whose teardown clears rt_pool_l1_job and then waits for
-;; rt_pool_l1_helpers to drain (a Dekker handshake with the helpers' xadd + load); the portable runtime now publishes
-;; the clear with an atomic xchg. Many nested rounds must still produce exact results.
+;; R2-2: a par-let nested inside a pool task runs as an L1 job whose teardown clears its active-slot bit (atomic xband)
+;; and per-slot active pointer (atomic xchg) and then waits for per-slot helpers to drain (a Dekker handshake with the
+;; helpers' xadd + load). Many nested rounds must still produce exact results.
 (def leaf (i j) (+ (* i 10) j))
 (def inner (i)
   (par-let ((a (leaf i 1)) (b (leaf i 2)) (c (leaf i 3)))
