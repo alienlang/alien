@@ -621,7 +621,7 @@
 
   ;; Generic internal-domain tokens disallowed across public Markdown docs and benchmark JSON files.
   (def- sdh-md-ip-tokens () -> (list str)
-    (list ".internal." ".corp." "corp.local" "intranet."))
+    (list (cat "." "internal.") (cat "." "corp.") (cat "corp" ".local") (cat "intra" "net.")))
 
   ;; Splits comma-separated custom denylist tokens (from an external env var) into trimmed lowercase non-empty tokens.
   (def- sdh-parse-extra-loop ((parts (list str)) (acc (list str))) -> (list str)

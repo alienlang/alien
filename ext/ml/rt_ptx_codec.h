@@ -1,6 +1,6 @@
 /* ext/ml/rt_ptx_codec.h -- Packed-PTX decoder and transparent cuModuleLoadDataEx interception for alien-ml-rt.
  *
- * `make ml-runtime` runs tools/scripts/pack-ptx.aln, which replaces every large embedded PTX string literal of
+ * `make ml-runtime` runs pack-ptx.aln, which replaces every large embedded PTX string literal of
  * the ext/ml headers with a packed blob in a generated overlay (ext/ml/build/ptx_z/), and compiles the overlay with
  * `-include ext/ml/rt_ptx_codec.h`. The sources on disk stay unchanged. A packed blob is
  *
