@@ -63,7 +63,7 @@
           (let* ((use-typed (or (target-typed tg) (typed-check-p (target-lean tg) rewrite)))
                  (base (list tool "--file" expanded "--roots" (target-roots tg) "--module" (target-module tg)
                              "--import-prelude"))
-                 (args (append base (if use-typed (list "--typed") nil) (list "--out" output)))
+                 (args (append base (list (if use-typed "--typed" "--untyped") "--out" output)))
                  (r2 (sh/exec-cmd args "")))
             (if (fx= (at r2 0) 0)
               (compare-lean tg (sh/read-file-or output "") rewrite)

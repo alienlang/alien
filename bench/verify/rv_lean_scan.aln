@@ -22,6 +22,7 @@
           qualify
           name-in-scope
           header-toks
+          header-end
           def-toks
           cmd-toks
           code-digest
@@ -29,6 +30,7 @@
           decl-kind-p
           def-kind-p
           prefix-toks
+          reserved-words
           ident-tok-p
           open-tok-p
           close-tok-p
@@ -160,14 +162,18 @@
     (let ((h (bytes-find-byte txt i 10)))
       (if (or (fx< h 0) (fx>= h e)) k (count-nl txt (fx+ h 1) e (fx+ k 1)))))
 
-  ;; Literal stand-in: a quoted digest, so statements still distinguish different literals. A resource option named
-  ;; inside an interpolation hole is code, so its name stays visible.
-  (def- push-lit ((txt str) (i i64) (e i64) (holes bool) (acc (list str))) -> (list str)
+  ;; Literal stand-in: a quoted digest of the body, so statements still distinguish different literals. kind goes in front
+  ;; when the same body between plain quotes would mean something else, and two spellings of one value stay equal. A resource
+  ;; option named inside an interpolation hole is code, so its name stays visible.
+  (def- push-lit ((txt str) (i i64) (e i64) (kind str) (holes bool) (acc (list str))) -> (list str)
     (let* ((body (sub txt i e))
            (mark (if (and holes (or (s/contains body "maxHeartbeats") (s/contains body "maxRecDepth")))
                    " maxHeartbeats "
                    "")))
-      (push-nl (count-nl txt i e 0) (cons (cat "\"" (crypto/sha256-hex body) "\"" mark) acc))))
+      (push-nl (count-nl txt i e 0) (cons (cat "\"" kind (crypto/sha256-hex body) "\"" mark) acc))))
+
+  ;; Kind of a raw string: a backslash in it is not an escape.
+  (def- raw-kind ((body str)) -> str (if (s/contains body "\\") "raw:" ""))
 
   ;; End of a string body from i (index of the closing quote), or -1 when unclosed.
   (def- str-close ((txt str) (i i64) (n i64)) -> i64
@@ -259,7 +265,7 @@
           (if (or (fx< q 0) (not (or gap (after-open-p txt i))))
             nil
             (let ((e (fx+ q (len close-tok))))
-              (lex txt e n e t (push-lit txt (fx+ h 1) q nil (cons (sub txt p i) acc))))))
+              (lex txt e n e t (push-lit txt (fx+ h 1) q (raw-kind (sub txt (fx+ h 1) q)) nil (cons (sub txt p i) acc))))))
         (lex txt (ident-end txt i n) n p nil acc))))
 
   ;; Lex the string literal opened at i. Unbalanced braces mean an interpolation hole could hold the closing quote.
@@ -269,7 +275,7 @@
       (if (fx= b -2)
         nil
         (lex txt (fx+ q 1) n (fx+ q 1) t
-          (push-lit txt (fx+ i 1) q (fx= b 0) (cons (sub txt p i) acc))))))
+          (push-lit txt (fx+ i 1) q "" (fx= b 0) (cons (sub txt p i) acc))))))
 
   ;; Lex a quote at i: a char literal at a token start, a token byte elsewhere, and a rejection when both readings fit.
   (def- lex-quote ((txt str) (i i64) (n i64) (p i64) (gap bool) (acc (list str))) -> (? str)
@@ -277,7 +283,7 @@
       (cond
         ((fx< e 0) (lex txt (fx+ i 1) n p nil acc))
         ((or gap (after-open-p txt i))
-         (lex txt e n e t (push-lit txt (fx+ i 1) (fx- e 1) nil (cons (sub txt p i) acc))))
+         (lex txt e n e t (push-lit txt (fx+ i 1) (fx- e 1) "char:" nil (cons (sub txt p i) acc))))
         (t nil))))
 
   ;; Main lexer loop. p marks the start of the pending verbatim slice; gap is Lean's `whitespace` state. Returns nil on
@@ -304,7 +310,7 @@
           ((fx= c 39) (lex-quote txt i n p gap acc))
           ((and (fx= c 96) (id-first-p txt (fx+ i 1) n))
            (let ((e (ident-end txt (fx+ i 1) n)))
-             (lex txt e n e nil (push-lit txt (fx+ i 1) e nil (cons (sub txt p i) acc)))))
+             (lex txt e n e nil (push-lit txt (fx+ i 1) e "name:" nil (cons (sub txt p i) acc)))))
           ((digit-p c)
            (let ((e (number-end txt i n)))
              (if (or (id-first-p txt e n) (fx<= e i)) nil (lex txt e n p nil acc))))
@@ -318,10 +324,10 @@
     (let ((c (lex raw 0 (len raw) 0 t nil)))
       (if (or (null c) (unreal-p c 0 (len c) 0 (extension-kinds) "")) nil c)))
 
-  ;; Commands that can teach Lean a new reading of later commands.
+  ;; Commands that can teach Lean a new reading of later commands, or that move the next one to another namespace.
   (def- extension-kinds () -> (map str bool)
     (key-set '("macro" "macro_rules" "syntax" "elab" "elab_rules" "declare_syntax_cat" "run_cmd" "run_elab" "run_meta"
-               "initialize" "builtin_initialize")
+               "initialize" "builtin_initialize" "with_weak_namespace")
              (map)))
 
   ;; Attributes that register a parser, elaborator, macro or eliminator, so that existing text can get a new meaning.
@@ -346,7 +352,8 @@
         ((equal tk "macro") (not (null (member prev '("[" "," "local" "scoped")))))
         (t (and (s/contains tk "_") (has (extension-attrs) tk))))))
 
-  ;; True iff the code from i holds text whose declarations may not exist for Lean. `#exit` ends the file early,
+  ;; True iff the code from i holds text whose declarations may not exist for Lean. `#exit` ends the file early, `#widget` is
+  ;; a command only with `import Lean`,
   ;; `#guard_msgs` can swallow the error of a failed declaration, a declaration keyword inside brackets is syntax quoted by
   ;; a macro, and a new command syntax or elaborator can discard the declaration after it. Tactic macros are harmless. d is
   ;; the bracket depth and prev the token before i.
@@ -356,8 +363,9 @@
         nil
         (let* ((e (tok-end c j n)) (b (byte c j)))
           (cond
+            ((soft-word-p (sub c j e)) t)
             ((fx= b 35)
-             (let ((tk (sub c j e))) (or (equal tk "#exit") (s/starts-with tk "#guard_msgs") (unreal-p c e n d exts tk))))
+             (let ((tk (sub c j e))) (or (equal tk "#exit") (equal tk "#guard_msgs") (equal tk "#widget") (unreal-p c e n d exts tk))))
             ((in-range b 97 122)
              (cond
                ((and (fx> j 0) (fx= (byte c (fx- j 1)) 46)) (unreal-p c e n d exts "."))
@@ -369,6 +377,12 @@
             (t
              (let ((tk (norm-tok c j e)))
                (unreal-p c e n (cond ((open-tok-p tk) (fx+ d 1)) ((close-tok-p tk) (if (fx> d 0) (fx- d 1) 0)) (t d)) exts tk))))))))
+
+  ;; Keywords of this scanner that Lean also takes as names, so a statement could mention one and seem to end there. `lemma`
+  ;; belongs to Mathlib, and the real command is spelled `reset_grind_attrs%`. A longer name that ends in one counts as well,
+  ;; because it declares or finds the short one.
+  (def- soft-word-p ((tk str)) -> bool
+    (or (equal tk "lemma") (equal tk "reset_grind_attrs") (s/ends-with tk ".lemma") (s/ends-with tk ".reset_grind_attrs")))
 
   ;; True iff the macro whose keyword ends at i defines a tactic: `: tactic =>` comes before its body.
   (def- tactic-macro-p ((c str) (i i64) (n i64) (prev str)) -> bool
@@ -395,14 +409,21 @@
       ((and (fx<= (fx+ i (len (car xs))) n) (string-eq-at c i (car xs))) (len (car xs)))
       (t (symbol-len c i n (cdr xs)))))
 
-  ;; End of the token at non-blank index i.
+  ;; Commands of Lean 4.36 that start with `#`, from its parser table, and the prefix of several.
+  (def- hash-commands () -> (list str)
+    '("#check_assertions" "#check_failure" "#check_simp" "#check_tactic_failure" "#check_tactic" "#check" "#discr_tree_key" "#discr_tree_simp_key"
+      "#dump_async_env_state" "#eval!" "#eval" "#exit" "#grind_lint" "#guard_expr" "#guard_msgs" "#guard_panic" "#guard" "#import_path" "#info_trees"
+      "#print" "#reduce" "#show_deprecated_modules" "#synth" "#time" "#version" "#where" "#widget" "#with_exporting"))
+
+  ;; End of the token at non-blank index i. Like Lean, take the longest `#` command, else `#` alone: the literal `0#n` is
+  ;; three tokens, so nothing named after a `#` escapes the checks.
   (def tok-end ((c str) (i i64) (n i64)) -> i64
     (let ((b (byte c i)))
       (cond
         ((id-first-p c i n) (ident-end c i n))
         ((digit-p b) (let ((e (number-end c i n))) (if (fx> e i) e (fx+ i 1))))
         ((fx= b 34) (let ((q (bytes-find-byte c (fx+ i 1) 34))) (if (fx< q 0) n (fx+ q 1))))
-        ((and (fx= b 35) (id-first-p c (fx+ i 1) n)) (ident-end c (fx+ i 1) n))
+        ((fx= b 35) (fx+ i (if (id-first-p c (fx+ i 1) n) (let ((k (symbol-len c i n (hash-commands)))) (if (fx> k 0) k 1)) 1)))
         ((or (fx= b 60) (fx= b 124) (fx= b 58) (fx= b 45) (fx= b 61) (fx= b 47) (fx= b 92))
          (let ((k (symbol-len c i n (symbols)))) (fx+ i (if (fx> k 0) k 1))))
         (t (fx+ i (cp-len c i n))))))
@@ -470,8 +491,14 @@
     (key-set '("theorem" "lemma" "def" "abbrev" "structure" "class" "inductive" "opaque" "instance" "example" "axiom"
                "namespace" "section" "end" "mutual" "import" "open" "export" "universe" "variable" "set_option"
                "attribute" "notation" "infix" "infixl" "infixr" "prefix" "postfix" "macro" "macro_rules" "syntax"
-               "elab" "elab_rules" "declare_syntax_cat" "initialize" "builtin_initialize" "include" "omit" "run_cmd")
+               "elab" "elab_rules" "declare_syntax_cat" "initialize" "builtin_initialize" "include" "omit" "run_cmd"
+               "unlock_limits" "with_weak_namespace" "seal" "unseal" "coinductive" "simproc" "dsimproc" "simproc_decl"
+               "dsimproc_decl" "cbv_simproc" "cbv_simproc_decl" "grind_propagator" "grind_pattern" "norm_cast_add_elim"
+               "reset_grind_attrs")
              (map)))
+
+  ;; Every command keyword and declaration modifier above.
+  (def reserved-words () -> (map str bool) (key-set (map-keys (modifiers)) (command-kinds)))
 
   ;; Insert every string into a set.
   (def- key-set ((xs (list str)) (m (map str bool))) -> (map str bool)
@@ -621,7 +648,7 @@
 
   ;; Keywords that bind a local value before a body.
   (def let-tok-p ((tk str)) -> bool
-    (or (equal tk "let") (equal tk "have") (equal tk "letI") (equal tk "haveI")))
+    (or (equal tk "let") (equal tk "have") (equal tk "letI") (equal tk "haveI") (equal tk "let_fun") (equal tk "let_tmp") (equal tk "let_delayed")))
 
   ;; True iff tk is an operator or separator that always continues the term around it. c1 is the byte after tk.
   (def- infix-tok-p ((tk str) (c1 i64)) -> bool
@@ -732,6 +759,10 @@
   ;; Statement tokens of a theorem command, from after its name up to its proof.
   (def header-toks ((c str) (cmd any)) -> (list str)
     (car (statement-loop c (cmd-hdr cmd) (cmd-end cmd) 0 nil nil "" nil)))
+
+  ;; Offset where the proof of a theorem command starts.
+  (def header-end ((c str) (cmd any)) -> i64
+    (cdr (statement-loop c (cmd-hdr cmd) (cmd-end cmd) 0 nil nil "" nil)))
 
   ;; Header and body tokens of a definition command. The body starts with `:=`, `|` or `where` and stops before a
   ;; termination hint; it is empty when the command has none.

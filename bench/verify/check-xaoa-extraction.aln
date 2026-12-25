@@ -32,7 +32,7 @@
 (def- xaoa-argv ((tool str) (src str) (out str) (raw str) (update bool)) -> (list str)
   (let ((typed-check-p (and (not update) (s/contains raw "\nimport AlienTypedPrelude\n"))))
     (append (list tool "--file" src "--roots" (xaoa-roots) "--module" "XaoaCheckedProof")
-            (if typed-check-p (list "--typed") nil) (list "--import-prelude" "--out" out))))
+            (list (if typed-check-p "--typed" "--untyped")) (list "--import-prelude" "--out" out))))
 
 ;; Compare fresh `build/alien-lean` extraction against `bench/verify/xaoa_checked_proof.lean` (or update with `--update`).
 (def- run-check ((lean-bin str) (dir str) (update bool)) -> i64 (!io !fs !exec !try)

@@ -22,6 +22,7 @@
           has-limit-sites-p
           obligations-preserved-p
           has-weak-theorem-p
+          refresh-safe-p
           debt-prune-p
           link-count
           link-count-inline
@@ -90,7 +91,8 @@
 
   ;; ---- One analysis per file ----
   ;; #(digest sites ids code commands declared) or nil when the file does not lex unambiguously, when it shows
-  ;; declarations Lean may never add, or when a resource option appears anywhere but on a live canonical line.
+  ;; declarations Lean may never add, or when a resource option appears anywhere but on a live canonical line. `unlock_limits`
+  ;; lifts every limit at once, so it is never allowed.
 
   ;; Value of a canonical `set_option maxHeartbeats N in` line (or the unscoped form), as (kind scope . N), else nil.
   (def- limit-line ((ln str))
@@ -177,7 +179,7 @@
                      (split-limits (s/split-char raw 10) (s/split-char code0 10) 0 0 nil nil nil)
                      (vec raw code0 nil)))
                (code (at sp 1)))
-          (if (or (s/contains code "maxHeartbeats") (s/contains code "maxRecDepth"))
+          (if (or (s/contains code "maxHeartbeats") (s/contains code "maxRecDepth") (s/contains code "unlock_limits"))
             nil
             (let* ((cmds (ls/commands code))
                    (decls (declared cmds (map))))
@@ -373,22 +375,33 @@
 
   ;; ---- Debt pruning ----
 
-  ;; Comparison key of a command: theorems by statement, everything else by its whole text. Scope brackets and axiom
-  ;; audits yield nil because other checks cover them.
-  (def- prune-key ((code str) (c any)) -> (? str)
-    (let ((k (ls/cmd-kind c)))
-      (cond
-        ((or (equal k "namespace") (equal k "section") (equal k "end") (equal k "#print")) nil)
-        ((ls/theorem-kind-p k)
-         (cat k " " (if (ls/cmd-private c) "private " "") (ls/cmd-name c) " "
-              (crypto/sha256-hex (string-join (ls/header-toks code c) " "))))
-        (t (cat k " " (ls/cmd-path c) " " (ls/cmd-name c) " " (ls/code-digest code (ls/cmd-start c) (ls/cmd-end c)))))))
+  ;; Comparison key of a command: its place and its exact text, apart from spaces at the end of a line. Only the proof of a
+  ;; repairable theorem may change.
+  (def- prune-key ((code str) (c any)) -> str
+    (let ((r (repairable-p code c)))
+      (cat (ls/cmd-kind c) " " (ls/cmd-path c) " " (ls/cmd-name c) " "
+           (text-digest code (ls/cmd-start c) (if r (ls/header-end code c) (text-end code (ls/cmd-end c)))) (if r " := _" ""))))
 
-  ;; Commands whose removal can only drop facts. Removing `open`, `variable` or `notation` could change what a kept
-  ;; statement means, so those must stay.
-  (def- droppable-p ((c any)) -> bool
-    (let ((k (ls/cmd-kind c)))
-      (or (ls/decl-kind-p k) (s/starts-with k "#") (not (null (member k '("import" "attribute" "mutual")))))))
+  ;; True iff the proof of theorem c may differ from the old one: the statement plainly ends at `:=`, without a construct
+  ;; that has a `:=` or `|` of its own, and the proof declares nothing, admits nothing and holds no literal, which may hide a term.
+  (def- repairable-p ((code str) (c any)) -> bool
+    (let ((h (ls/header-end code c)) (ts (all-toks code c)))
+      (and (ls/theorem-kind-p (ls/cmd-kind c)) (fx< (fx+ h 1) (len code)) (equal (sub code h (fx+ h 2)) ":=")
+           (not (any-key-p (ls/header-toks code c) (str-set (append (binding-words) '("let" "have" "letI" "haveI" "fun" "match" "by" "do")) (map))))
+           (not (any-key-p ts (str-set '("where" "rec") (map)))) (not (banned-p ts (unproved-words))) (not (literal-p ts)))))
+
+  ;; Rare terms with a `:=` of their own. `let_` is what is left of the spelling of `let_fun` with a lambda.
+  (def- binding-words () -> (list str) '("let_fun" "let_" "let_tmp" "let_delayed" "let_mvar" "let_expr" "calc"))
+
+  ;; Digest of code[i..e) without spaces at the end of its lines.
+  (def- text-digest ((code str) (i i64) (e i64)) -> str
+    (crypto/sha256-hex (string-join (trimmed (s/split-char (sub code i e) 10) nil) "\n")))
+
+  ;; Commands whose removal can only drop facts and names. Anything else could change what a kept statement means, such as
+  ;; an `instance`, `attribute`, `open` or `end`, or stands for something the file assumes or models, so it must stay.
+  (def- droppable-p ((code str) (c any)) -> bool
+    (and (not (null (member (ls/cmd-kind c) '("theorem" "def" "abbrev" "#print" "#check" "#eval" "#reduce"))))
+         (not (banned-p (ls/prefix-toks code c) (str-set '("default_instance") (map))))))
 
   ;; Skip droppable old commands until one matches key, returning (rest . dropped public theorem names), or 'none.
   (def- drop-until ((code str) (olds (list any)) (key str) (gone (list str)))
@@ -396,8 +409,8 @@
       'none
       (let* ((c (car olds)) (k (prune-key code c)))
         (cond
-          ((and k (equal k key)) (cons (cdr olds) gone))
-          ((and k (not (droppable-p c))) 'none)
+          ((equal k key) (cons (cdr olds) gone))
+          ((not (droppable-p code c)) 'none)
           (t (drop-until code (cdr olds) key (add-gone c gone)))))))
 
   ;; Record a dropped public theorem.
@@ -408,18 +421,12 @@
   (def- prune-walk ((ocode str) (olds (list any)) (ncode str) (news (list any)) (gone (list str)))
     (if (null news)
       (if (null-tail-p ocode olds) (tail-gone olds gone) 'none)
-      (let ((k (prune-key ncode (car news))))
-        (if (null k)
-          (prune-walk ocode olds ncode (cdr news) gone)
-          (let ((r (drop-until ocode olds k gone)))
-            (if (eq r 'none) 'none (prune-walk ocode (car r) ncode (cdr news) (cdr r))))))))
+      (let ((r (drop-until ocode olds (prune-key ncode (car news)) gone)))
+        (if (eq r 'none) 'none (prune-walk ocode (car r) ncode (cdr news) (cdr r))))))
 
   ;; True iff every remaining old command may be dropped.
   (def- null-tail-p ((code str) (olds (list any))) -> bool
-    (cond
-      ((null olds) t)
-      ((and (prune-key code (car olds)) (not (droppable-p (car olds)))) nil)
-      (t (null-tail-p code (cdr olds)))))
+    (or (null olds) (and (droppable-p code (car olds)) (null-tail-p code (cdr olds)))))
 
   ;; Public theorem names in the dropped tail.
   (def- tail-gone ((olds (list any)) (gone (list str))) -> (list str)
@@ -432,15 +439,169 @@
       ((has gone (car xs)) (without (cdr xs) gone acc))
       (t (without (cdr xs) gone (cons (car xs) acc)))))
 
-  ;; True iff new-raw only prunes old-raw: at least one public theorem is gone, every kept statement and definition is
-  ;; unchanged and in order, nothing is new, and each kept theorem keeps its axiom audit.
+  ;; Short names of the definitions ks that new lacks.
+  (def- dropped-names ((ks (list str)) (new (map str any)) (m (map str bool))) -> (map str bool)
+    (cond
+      ((null ks) m)
+      ((has new (car ks)) (dropped-names (cdr ks) new m))
+      (t (dropped-names (cdr ks) new (put m (sub (car ks) (fx+ 1 (s/last-index-of (car ks) ".")) (len (car ks))) t)))))
+
+  ;; True iff some token has a component in m.
+  (def- names-any-p ((ts (list str)) (m (map str any))) -> bool
+    (and (pairp ts) (or (any-key-p (s/split-char (car ts) 46) m) (names-any-p (cdr ts) m))))
+
+  ;; True iff some string is a key of m.
+  (def- any-key-p ((xs (list str)) (m (map str any))) -> bool
+    (and (pairp xs) (or (has m (car xs)) (any-key-p (cdr xs) m))))
+
+  ;; True iff no command names anything in m.
+  (def- none-named-p ((code str) (cmds (list any)) (m (map str any))) -> bool
+    (or (null cmds) (and (not (names-any-p (all-toks code (car cmds)) m)) (none-named-p code (cdr cmds) m))))
+
+  ;; True iff code names a rare command anywhere. The scanner takes it for a part of the command above, which could then go
+  ;; or stay without it.
+  (def- rare-p ((code str)) -> bool
+    (names-any-p (ls/prefix-toks code (vec "" "" nil 0 (len code) 0 (len code) "")) (str-set (rare-commands) (map))))
+
+  ;; Digest of the text before the first command, such as the header `module`.
+  (def- lead-digest ((code str) (cmds (list any))) -> str
+    (ls/code-digest code 0 (if (null cmds) (len code) (ls/cmd-start (car cmds)))))
+
+  ;; True iff new-raw only prunes old-raw: at least one public theorem is gone, everything kept is unchanged and in order,
+  ;; nothing is new, and each kept theorem keeps its axiom audit. No dropped definition is named by what is left, not even
+  ;; in a literal, because the name could then mean something of another module.
   (def debt-prune-p ((old-raw str) (new-raw str)) -> bool
     (let ((old (analyze old-raw)) (new (analyze new-raw)))
       (if (or (null old) (null new) (null (id-seal (at new 2))))
         nil
-        (let ((gone (prune-walk (at old 3) (at old 4) (at new 3) (at new 4) nil)))
+        (let* ((oc (at old 3)) (nc (at new 3)) (ns (at new 4)) (gone (prune-walk oc (at old 4) nc ns nil))
+               (lost (dropped-names (map-keys (definitions (at old 4) (map))) (definitions ns (map)) (map))))
           (and (pairp gone)
-               (equal (at new 2) (without (at old 2) (str-set gone (map)) nil)))))))
+               (equal (lead-digest oc (at old 4)) (lead-digest nc ns))
+               (equal (at new 2) (without (at old 2) (str-set gone (map)) nil))
+               (not (rare-p oc)) (not (rare-p nc))
+               (or (null (map-keys lost)) (and (none-named-p nc ns lost) (not (s/contains nc "\"")))))))))
+
+  ;; ---- Unproved text ----
+
+  ;; Tokens of a whole command, its prefixes and keyword included.
+  (def- all-toks ((code str) (c any)) -> (list str)
+    (append (ls/prefix-toks code c) (cons (ls/cmd-kind c) (ls/cmd-toks code c))))
+
+  ;; Words that can admit something, trust compiled code, lift a limit or set an option, since `debug` options turn proofs
+  ;; into `sorry`. `grind +trace` closes a goal that it cannot prove. The last one is the end-of-proof sign U+220E, another spelling of `try?`.
+  (def- unproved-words () -> (map str bool)
+    (put (str-set '("sorry" "sorryAx" "admit" "stop" "impossible" "axiom" "opaque" "unsafe" "native" "native_decide" "bv_decide" "bv_decide_push" "bv_check"
+                    "config" "DecideConfig" "trace" "unlock_limits" "set_option" "debug" "byAsSorry" "proofAsSorry" "terminalTacticsAsSorry" "skipKernelTC")
+           (map))
+         (s/hex-to-bytes "e2888e") t))
+
+  ;; True iff some token is a word of bad, alone or as the last part of a qualified name, or a word that ends in `?` like
+  ;; the tactics that search for a proof and may leave a hole. The placeholder `?_` is fine.
+  (def- banned-p ((ts (list str)) (bad (map str any))) -> bool
+    (and (pairp ts)
+         (let* ((tk (car ts)) (d (s/last-index-of tk ".")))
+           (or (has bad tk) (and (fx> (len tk) 1) (s/ends-with tk "?")) (and (fx>= d 0) (has bad (sub tk (fx+ d 1) (len tk)))) (banned-p (cdr ts) bad)))))
+
+  ;; ---- Generated refresh ----
+  ;; Lean reads a file from the top, so text that stays the same down to the last theorem or axiom audit keeps every
+  ;; statement, proof and context before it. Only the tail below may change, and it holds nothing but definitions,
+  ;; theorems, audits and scopes.
+
+  ;; Every other command of Lean 4.36, from its parser table and, for `add_decl_doc` and `aux_def`, its grammar. Together with `ls/reserved-words` they may not start in a tail.
+  (def- rare-commands () -> (list str)
+    '("add_decl_doc" "aux_def" "assert_not_exists" "assert_not_imported" "binder_predicate" "builtin_cbv_simproc" "builtin_cbv_simproc_decl" "builtin_cbv_simproc_pattern"
+      "builtin_dsimproc" "builtin_dsimproc_decl" "builtin_grind_propagator" "builtin_simproc" "builtin_simproc_decl" "builtin_simproc_pattern"
+      "cbv_simproc_pattern" "declare_bitwise_int_theorems" "declare_bitwise_uint_theorems" "declare_command_config_elab"
+      "declare_command_config_elab_legacy" "declare_config_elab" "declare_config_elab_legacy" "declare_core_config_elab"
+      "declare_decidable_int_quantifiers" "declare_decidable_uint_quantifiers" "declare_eval_bin" "declare_eval_bin_bitwise"
+      "declare_eval_bin_bool_pred" "declare_int_theorems" "declare_simp_like_tactic" "declare_sint_simprocs" "declare_term_config_elab"
+      "declare_uint_simprocs" "declare_uint_theorems" "def_eval_config_item" "deprecated_module" "deprecated_syntax" "docs_to_verso" "elab_stx_quot"
+      "gen_injective_theorems" "grind_annotated" "init_grind_norm" "init_quot" "recall" "recommended_spelling" "register_builtin_option"
+      "register_error_explanation" "register_grind_attr" "register_label_attr" "register_linter_set" "register_option" "register_simp_attr"
+      "register_sym_dsimp" "register_sym_simp" "register_sym_simp_attr" "register_tactic_tag" "register_try?_tactic" "reprove" "run_elab" "run_meta"
+      "set_library_suggestions" "show_panel_widgets" "simproc_pattern" "tactic_extension" "test_extern" "unif_hint"))
+
+  ;; Words that no tail may hold: unproved ones, local declarations, rare binders, and every command but the few that a tail consists of.
+  (def- tail-bans () -> (map str bool)
+    (drop-keys '("def" "theorem" "namespace" "section" "end" "private" "protected")
+      (str-set (append (map-keys (unproved-words)) (cons "where" (cons "rec" (append (binding-words) (append (rare-commands) (map-keys (ls/reserved-words))))))) (map))))
+
+  ;; Last theorem or `#print` among commands, or best when there is none.
+  (def- last-obligation ((cmds (list any)) (best any)) -> any
+    (cond
+      ((null cmds) best)
+      ((or (ls/theorem-kind-p (ls/cmd-kind (car cmds))) (equal (ls/cmd-kind (car cmds)) "#print")) (last-obligation (cdr cmds) (car cmds)))
+      (t (last-obligation (cdr cmds) best))))
+
+  ;; Offset just past the last byte of code[0..e) that is not blank.
+  (def- text-end ((code str) (e i64)) -> i64
+    (if (and (fx> e 0) (fx= (ls/skip-ws code (fx- e 1) e) e)) (text-end code (fx- e 1)) e))
+
+  ;; Offset of line k in txt, from the line start i, or the length when there are fewer lines.
+  (def- line-offset ((txt str) (k i64) (i i64)) -> i64
+    (let ((h (if (fx= k 0) i (bytes-find-byte txt i 10))))
+      (cond ((fx= k 0) i) ((fx< h 0) (len txt)) (t (line-offset txt (fx- k 1) (fx+ h 1))))))
+
+  ;; Lines without their trailing spaces.
+  (def- trimmed ((ls (list str)) (acc (list str))) -> (list str)
+    (if (null ls) (reverse acc) (trimmed (cdr ls) (cons (sub (car ls) 0 (space-start (car ls) (len (car ls)))) acc))))
+
+  ;; Start of the run of spaces that ends at e.
+  (def- space-start ((ln str) (e i64)) -> i64
+    (if (and (fx> e 0) (fx= (byte ln (fx- e 1)) 32)) (space-start ln (fx- e 1)) e))
+
+  ;; First k lines of txt without trailing spaces, which only a literal could notice.
+  (def- head-lines ((txt str) (k i64)) -> (list str) (trimmed (s/split-char (sub txt 0 (line-offset txt k 0)) 10) nil))
+
+  ;; True iff c may stand in a tail. It lies inside the namespace own and declares names only there, so it cannot take over
+  ;; a name of another file, and nothing follows the `end` of own.
+  (def- tail-command-p ((code str) (c any) (own str) (bad (map str any))) -> bool
+    (let ((k (ls/cmd-kind c)) (pre (ls/prefix-toks code c)) (args (ls/cmd-toks code c)))
+      (and (s/starts-with (cat (ls/cmd-path c) ".") (cat own "."))
+           (not (banned-p (all-toks code c) bad)) (not (literal-p args))
+           (cond
+             ((or (equal k "def") (ls/theorem-kind-p k))
+              (and (all-keys-p pre (str-set '("private" "protected") (map))) (s/starts-with (ls/cmd-name c) (cat own "."))))
+             ((equal k "#print") (and (null pre) (fx= (len args) 2) (equal (car args) "axioms")))
+             (t (and (null pre) (fx<= (len args) 1) (not (null (member k '("namespace" "section" "end"))))))))))
+
+  ;; True iff ts holds a string or character literal. An interpolated one could run any term, and `dbg_trace` needs no `!`.
+  (def- literal-p ((ts (list str))) -> bool
+    (and (pairp ts) (or (s/starts-with (car ts) "\"") (literal-p (cdr ts)))))
+
+  ;; True iff the text of code from off is made of tail commands only. The first one starts there, so nothing continues
+  ;; the command above.
+  (def- tail-safe-p ((code str) (cmds (list any)) (off i64) (own str) (bad (map str any))) -> bool
+    (cond
+      ((and (pairp cmds) (fx< (ls/cmd-start (car cmds)) off)) (tail-safe-p code (cdr cmds) off own bad))
+      ((not (fx= (ls/skip-ws code off (len code)) (if (null cmds) (len code) (ls/cmd-start (car cmds))))) nil)
+      ((null cmds) t)
+      (t (and (tail-command-p code (car cmds) own bad) (tail-safe-p code (cdr cmds) (ls/cmd-end (car cmds)) own bad)))))
+
+  ;; Commands with every `private` flag cleared, so that checks of public theorems see all of them.
+  (def- exposed ((cmds (list any)) (acc (list any))) -> (list any)
+    (if (null cmds)
+      (reverse acc)
+      (let ((c (car cmds)))
+        (exposed (cdr cmds) (cons (vec (at c 0) (at c 1) nil (at c 3) (at c 4) (at c 5) (at c 6) (at c 7)) acc)))))
+
+  ;; True iff no theorem of raw is weak, private ones included.
+  (def- all-strong-p ((raw str)) -> bool
+    (let ((a (analyze raw)))
+      (and a (null (map-keys (facts-of (vec (at a 0) (at a 1) (at a 2) (at a 3) (exposed (at a 4) nil) (at a 5)) (meaning-of a)))))))
+
+  ;; True iff new-raw, the generated file of module own, only refreshes old-raw: both are the same down to the last theorem
+  ;; or audit of old-raw, have a safe tail below, and new-raw states nothing weak. Raw lines cover comments and code lines cover the
+  ;; exact text of literals, so only spaces at the end of a line may differ.
+  (def refresh-safe-p ((old-raw str) (new-raw str) (own str)) -> bool
+    (let* ((oc (ls/strip old-raw)) (nc (ls/strip new-raw)) (os (if (null oc) nil (ls/commands oc))) (c (last-obligation os nil)))
+      (if (or (null oc) (null nc) (null c) (equal own ""))
+        nil
+        (let* ((k (fx+ 1 (ls/count-nl oc 0 (text-end oc (ls/cmd-end c)) 0))) (bad (tail-bans)))
+          (and (equal (head-lines old-raw k) (head-lines new-raw k)) (equal (head-lines oc k) (head-lines nc k))
+               (tail-safe-p oc os (line-offset oc k 0) own bad) (tail-safe-p nc (ls/commands nc) (line-offset nc k 0) own bad)
+               (all-strong-p new-raw))))))
 
   ;; ---- Coupling ----
 
@@ -722,7 +883,7 @@
                                ((not reg-ok) "missing, hidden, or symlinked path component")
                                ((not raw) "non-regular or executable .lean file")
                                ((and (not new) (has-untracked-limit-p raw))
-                                "untracked, zero, or non-canonical maxHeartbeats/maxRecDepth, ambiguous Lean lexing, or `#exit`/`#guard_msgs`/quoted declarations")
+                                "untracked, zero, or non-canonical maxHeartbeats/maxRecDepth, ambiguous Lean lexing, or `#exit`/`#guard_msgs`/`unlock_limits`/`with_weak_namespace`/quoted declarations")
                                ((not new) "duplicate or invalid #print axioms obligation ID")
                                ((not (equal (cadr old) (car new))) "obligation ID mismatch with proof_value.lock")
                                (t "file surface or resource sites do not match proof_value.lock"))))
@@ -1044,6 +1205,21 @@
             (cons "plain variables are fine" (obligations-preserved-p (cat "import AlienPrelude\nimport CrdtSec\n" old) (cat "import AlienPrelude\nimport CrdtSec\nvariable [AValModel] (k : Nat) {C : Type} [JoinSemilattice C]\n" old) nil))
             (cons "generated file may change" (obligations-preserved-p old "theorem b1 : otherVal = 7 := rfl\n" t)))))
 
+  ;; Every word starts a command of its own, so it never counts as part of the definition above.
+  (def- starts-command-p ((ws (list str))) -> bool
+    (or (null ws) (and (fx= (len (ls/commands (cat "def d : Nat := 1\n" (car ws) " x\n"))) 2) (starts-command-p (cdr ws)))))
+
+  ;; A `#` starts a command only in front of a name that Lean reserves. `0#n` is a bit vector literal inside its statement.
+  (def- cases-hash () -> (list any)
+    (let* ((kinds (lambda ((x str)) -> i64 (len (ls/commands (cat "theorem t : v = 1 := rfl\n" x "\n"))))) (weak (lambda ((h str)) -> bool (has-weak-theorem-p (cat "theorem t (n : Nat) (x : BitVec n) : " h " := y\n")))))
+      (list (cons "hash: literal keeps the statement whole" (weak "x = 0#n \\/ True")) (cons "hash: literal with a name of Mathlib" (weak "x = 0#find \\/ True")) (cons "hash: literal in a sound statement" (not (weak "x = 0#n")))
+            (cons "hash: literal with a field" (weak "x = 0#n.succ \\/ True")) (cons "hash: commands" (and (fx= (kinds "#print axioms t") 2) (fx= (kinds "#eval! v") 2) (fx= (kinds "#check_failure v") 2) (fx= (kinds "#synth S") 2)))
+            (cons "hash: longest command wins like in Lean" (fx= (kinds "#print_val") 2)) (cons "hash: name of Mathlib starts nothing" (and (fx= (kinds "#find v") 1) (fx= (kinds "#lint") 1) (fx= (kinds "#align a b") 1)))
+            (cons "literal: same body, other value" (and (not (equal (ls/strip "def s := \"a\\n\"\n") (ls/strip "def s := r\"a\\n\"\n"))) (not (equal (ls/strip "def s := f 'a'\n") (ls/strip "def s := f \"a\"\n"))) (not (equal (ls/strip "def s := f `a\n") (ls/strip "def s := f \"a\"\n")))))
+            (cons "literal: other spelling, same value" (and (equal (ls/strip "def s := \"a\"\n") (ls/strip "def s := r\"a\"\n")) (equal (ls/strip "def s := r\"a\\n\"\n") (ls/strip "def s := r#\"a\\n\"#\n"))))
+            (cons "literal: a value equal to itself stays weak" (has-weak-theorem-p "theorem t : \"a\" = r\"a\" := rfl\n")) (cons "literal: raw value equal to itself stays weak" (has-weak-theorem-p "theorem t : r\"a\\n\" = r#\"a\\n\"# := rfl\n"))
+            (cons "hash: sorry behind a literal" (not (refresh-safe-p "namespace G\ntheorem a : v = 1 := id\nend G\n" "namespace G\ntheorem a : v = 1 := id\ndef w : Nat := (0#sorry).toNat\nend G\n" "G"))))))
+
   ;; Theorems that the text shows but Lean never adds.
   (def- cases-unreal () -> (list any)
     (let* ((th "theorem b1 : demoVal = 1 := rfl\n") (gone (lambda ((new str)) (not (obligations-preserved-p "theorem b1 : demoVal = 1 := rfl\n" new nil)))))
@@ -1056,7 +1232,18 @@
             (cons "command macro that drops its argument" (gone (cat "macro \"skip\" c:command : command => `(section)\nskip " th)))
             (cons "macro_rules" (gone (cat "macro_rules | `(x) => `(y)\n" th)))
             (cons "elab" (gone (cat "elab \"skip\" c:command : command => pure ()\nskip " th)))
+            (cons "unlock_limits" (gone (cat "unlock_limits\n" th)))
+            (cons "with_weak_namespace" (gone (cat "with_weak_namespace Other " th)))
+            (cons "limits and namespaces in a comment are fine" (obligations-preserved-p th (cat "-- unlock_limits with_weak_namespace\n" th) nil))
+            (cons "definition named lemma cuts a statement" (gone (cat "def _root_.lemma : Nat := 1\ntheorem b1 : demoVal = 1 /\\ f\n  lemma = 2 := x\n")))
+            (cons "definition named lemma inside brackets" (gone (cat th "theorem c : (id lemma) = 1 := x\n")))
+            (cons "definition named reset_grind_attrs inside brackets" (gone (cat th "theorem c : (id reset_grind_attrs) = 1 := x\n")))
+            (cons "qualified definition named lemma" (gone (cat "def _root_.lemma : Nat := 1\n" th)))
+            (cons "field named reset_grind_attrs" (gone (cat th "def g (s : S) := s.reset_grind_attrs\n")))
+            (cons "#widget" (gone (cat th "#widget w\n")))
             (cons "tactic macro is fine" (obligations-preserved-p th (cat "macro \"tac\" : tactic => `(tactic| omega)\n" th) nil))
+            (cons "simplifier, grind and sealing commands"
+              (starts-command-p '("seal" "unseal" "coinductive" "simproc" "dsimproc" "simproc_decl" "dsimproc_decl" "cbv_simproc" "cbv_simproc_decl" "grind_propagator" "grind_pattern" "norm_cast_add_elim")))
             (cons "#exit in a comment is fine" (obligations-preserved-p th (cat "-- #exit\n" th) nil))
             (cons "field named like a keyword is fine" (obligations-preserved-p th (cat th "def g (s : S) := (s.instance)\n") nil)))))
 
@@ -1105,7 +1292,109 @@
             (cons "dropped context" (not (ok (cat "namespace D\ndef m : Nat := 3\n" a pa z))))
             (cons "new notation" (not (ok (cat h "local notation \"m\" => 3\n" a pa z))))
             (cons "kept without audit" (not (ok (cat h a z))))
+            (cons "prune with a repaired proof" (ok (cat h "theorem a : m = 3 := by decide\n" pa z)))
+            (cons "prune beside an old sorry" (debt-prune-p (cat h "theorem a : m = 3 := sorry\n" b pa pb z) (cat h "theorem a : m = 3 := sorry\n" pa z)))
+            (cons "prune one of two equal theorems" (debt-prune-p (cat h a a pa z) (cat h a z)))
+            (cons "prune that adds protected" (not (ok (cat h "protected " a pa z))))
+            (cons "prune that adds private" (not (ok (cat h "private " a pa z))))
+            (cons "prune that drops an attribute" (not (ok (cat h "theorem b : m + 0 = 3 := rfl\n" pb z))))
+            (cons "prune that brings sorry" (not (ok (cat h "theorem a : m = 3 := sorry\n" pa z))))
+            (cons "prune that brings native_decide" (not (ok (cat h "theorem a : m = 3 := by native_decide\n" pa z))))
+            (cons "prune that brings stop" (not (ok (cat h "theorem a : m = 3 := by stop rfl\n" pa z))))
+            (cons "prune that brings a search tactic" (not (ok (cat h "theorem a : m = 3 := by exact?\n" pa z))))
+            (cons "prune that hides sorry in a literal" (not (ok (cat h "theorem a : m = 3 := dbg_trace \"{(sorry : Nat)}\"; rfl\n" pa z))))
+            (cons "prune that lifts limits" (not (ok (cat h "unlock_limits\n" a pa z))))
+            (cons "prune with a placeholder" (ok (cat h "theorem a : m = 3 := by refine ?_; rfl\n" pa z)))
+            (cons "prune that brings the end-of-proof sign" (not (ok (cat h "theorem a : m = 3 := by " (qed) "\n" pa z))))
+            (cons "prune that brings byAsSorry" (not (ok (cat h "set_option debug.byAsSorry true in\n" a pa z))))
+            (cons "prune that brings any option" (not (ok (cat h "theorem a : m = 3 := by\n  set_option autoImplicit true in rfl\n" pa z))))
+            (cons "prune that brings terminalTacticsAsSorry" (not (ok (cat h "theorem a : m = 3 := by\n  set_option debug.terminalTacticsAsSorry true in omega\n" pa z))))
             (cons "moved namespace" (not (ok (cat "namespace E\ndef m : Nat := 3\nvariable (k : Nat)\n" a pa "end E\n")))))))
+
+  ;; One case per text in xs: old with that text added to its tail is no refresh.
+  (def- refused ((xs (list str)) (old str) (acc (list any))) -> (list any)
+    (if (null xs)
+      (reverse acc)
+      (refused (cdr xs) old
+        (cons (cons (cat "refresh: no tail with " (s/replace-all (car xs) "\n" " ")) (not (refresh-safe-p old (s/replace-all old "end G\n" (cat (car xs) "\nend G\n")) "G"))) acc))))
+
+  ;; The end-of-proof sign U+220E.
+  (def- qed () -> str (s/hex-to-bytes "e2888e"))
+
+  ;; Tail texts that admit something, change context, or start any command but the few allowed ones.
+  (def- bad-tails () -> (list str)
+    (list "axiom ax : v = 2" "opaque w : Nat" "def w : Fin 0 := sorry" "def w : Fin 0 := _root_.sorryAx _" "theorem t : v < 2 := by admit" "theorem t : v < 2 := by stop rfl"
+          "theorem t : v < 2 := by impossible by rfl" "theorem t : v < 2 := by native_decide" "theorem t : v < 2 := by decide +native" "theorem t : v < 2 := by decide (config := { kernel := true })"
+          "def w : Lean.Meta.DecideConfig := x" "theorem t : v < 2 := by bv_decide" "theorem t : v < 2 := by apply?" "theorem t : v < 2 := by exact?" "theorem t : v < 2 := by grind?" "theorem t : v < 2 := by bv_decide?"
+          "theorem t : v < 2 := by simp?" "theorem t : v < 2 := by grind +trace" "theorem t : v < 2 := by lia +trace" "theorem t : v < 2 := by grind => finish +trace"
+          "def w : Nat := let_fun f := 1; f" (cat "def w : Nat := let_" (s/hex-to-bytes "cebb") " f := 1; f") "def w : Nat := let_tmp f := 1; f" "def w : Nat := let_delayed f := 1; f" "def w : Nat := let_mvar% ?f := 1; 2" "def w : Nat := let_expr f a := x | 1; 2" "theorem t : v < 2 := calc v < 2 := x"
+          "def w : Nat := 1\naux_def w2 : Nat := 1" (cat "theorem t : v < 2 := " (qed)) (cat "theorem t : v < 2 := by " (qed)) "def lemma : Nat := 1" "def _root_.G.reset_grind_attrs : Nat := 1\ntheorem t : reset_grind_attrs = 1 := rfl" "def w : Nat := x where x : Nat := 1" "def w : Nat := let rec x : Nat := 1; x" "def w : String := s!\"{(sorry : Nat)}\"" "def w : String := s! \"{(sorry : Nat)}\"" "def w : Nat := dbg_trace \"{(sorry : Nat)}\"; 1"
+          "set_option debug.skipKernelTC true" "set_option debug.skipKernelTC true in\ntheorem t : v < 2 := x" "theorem t : v < 2 := by\n  set_option debug.skipKernelTC true in decide" "attribute [-simp] Nat.add_zero" "@[instance] def w : LE Nat := x" "@[simp] theorem t : v < 2 := x"
+          "def Al := HAdd Nat Nat Nat\nlocal instance : Al := x" "local notation \"v\" => 2" "open Other" "open Other in\ndef w : Nat := 1" "variable (m : Nat)" "universe u" "import Other" "structure W where\n  h : 0 = 1" "inductive W where\n  | w" "coinductive W : Prop where\n  | w"
+          "abbrev w : Nat := 1" "unsafe def w : Nat := 1" "partial def w : Nat := w" "noncomputable def w : Nat := 1" "mutual\ndef w : Nat := 1\nend" "def w : Nat := 1\n  unlock_limits" "with_weak_namespace Other def w : Nat := 1" "seal v" "unseal v" "simproc w (_) := x" "dsimproc w (_) := x"
+          "simproc_decl w (_) := x" "cbv_simproc w (_) := x" "grind_propagator w (v) := x" "grind_pattern a => v" "norm_cast_add_elim v" "reset_grind_attrs%" "def w : Nat := 1\ninit_grind_norm x" "def w : Nat := 1\ngen_injective_theorems% W" "def w : Nat := 1\nrecall v" "def w : Nat := 1\nunif_hint (n : Nat) := n"
+          "#eval v" "#print v" "#print axioms" "#print instances LE" "private theorem idle : True := trivial" "theorem idle : True := trivial" "end G\nnamespace Other\ndef w : Nat := 1\nend Other\nnamespace G" "def _root_.w : Nat := 1"
+          "end G\n#print axioms a\nnamespace G" "end G\nnamespace Wake\n#print axioms a\nend Wake\nnamespace G" "end G\nsection\nend\nnamespace G" "def lemma : Nat := 1\ntheorem t : (id lemma) = 1 := rfl"))
+
+  ;; A generated file with one change, judged by `refresh-safe-p`. ok judges a whole text, swap a replacement, more a tail.
+  (def- cases-refresh () -> (list any)
+    (let* ((h "import AlienPrelude\nnamespace G\nset_option linter.unusedVariables false\nopen AlienPrelude\nvariable (n : Nat)\ndef v : Nat := 1\n")
+           (a "@[simp] theorem a : n + v = n + 1 := by  \n  rfl\n") (b "private theorem b {k : Nat} : k + v < k + 2 := x\n") (c "protected theorem c : v = 1 := rfl\n") (e "theorem e : f \"p  \nq\" = v := x\n") (p "#print axioms a\n")
+           (u "namespace N\ndef u : Nat := 2\nend N\n") (z "end G\n") (w "def w : Nat := 2\n") (old (cat h a b c e e p u z)) (ok (lambda ((new str)) (refresh-safe-p old new "G")))
+           (more (lambda ((x str)) (ok (cat h a b c e e p u x z)))) (swap (lambda ((x str) (y str)) (ok (s/replace-all old x y)))) (bad (lambda ((label str) (r bool)) (cons (cat "refresh: " label) (not r))))
+           (one (cat h "theorem a : v = 1 := id\n")) (grows (lambda ((a str) (b str)) (refresh-safe-p a b "G"))))
+      (append
+        (list (cons "refresh: unchanged" (ok old)) (cons "refresh: new definition" (more w)) (cons "refresh: changed tail definition" (swap "u : Nat := 2" "u : Nat := 1 + 1")) (cons "refresh: tail definition dropped" (swap u ""))
+              (cons "refresh: new theorem and audit" (more "private theorem t : v < 2 := by decide\n#print axioms t\n")) (cons "refresh: own scope" (more "namespace H.I\ndef w : Nat := 2\nsection\ntheorem t : v < 2 := x\nend\nend H.I\n"))
+              (cons "refresh: recursive definition" (more "def w (k : Nat) : Nat := if k = 0 then 0 else w (k - 1)\ntermination_by k\ndecreasing_by omega\n")) (cons "refresh: comment is no code" (more "/- sorry axiom {x} \"s\" -/\ndef w : Nat := 2\n"))
+              (cons "refresh: trailing space dropped" (swap "by  \n" "by\n")) (cons "refresh: trailing space added" (swap "open AlienPrelude\n" "open AlienPrelude \n"))
+              (bad "trailing space in a literal" (swap "\"p  \n" "\"p\n")) (bad "literal reworded" (swap "\nq\"" "\nr\"")) (bad "comment added above a theorem" (swap "theorem e" "-- @alien-proof: extracted\ntheorem e")) (bad "comment changed" (grows (cat "-- p\n" old) (cat "-- q\n" old))) (bad "leading space" (swap "  rfl" "   rfl")) (bad "carriage returns" (swap "\n" "\r\n"))
+              (bad "variable type" (swap "(n : Nat)" "(n : Fin 1)")) (bad "strict implicit binder" (swap "{k : Nat}" (cat (s/hex-to-bytes "e2a683") "k : Nat" (s/hex-to-bytes "e2a684")))) (bad "open added" (swap "open AlienPrelude\n" "open AlienPrelude\nopen Other\n"))
+              (bad "open added on one theorem" (swap "protected" "open Other in\nprotected")) (bad "protected dropped" (swap "protected " "")) (bad "private dropped" (swap "private " "")) (bad "attribute dropped" (swap "@[simp] " "")) (bad "other option value" (swap "ables false" "ables true"))
+              (bad "one of two equal theorems dropped" (ok (cat h a b c e p u z))) (bad "theorem dropped" (ok (cat h a b e e p u z))) (bad "theorems reordered" (ok (cat h a c b e e p u z))) (bad "theorem reworded" (swap "v = 1" "v < 9")) (bad "audit dropped" (swap p ""))
+              (bad "theorem hidden by a comment" (swap c (cat "/- " c "-/\n"))) (bad "frozen definition changed" (swap "v : Nat := 1" "v : Nat := 0 + 1")) (bad "definition added above a theorem" (ok (cat h w a b c e e p u z)))
+              (bad "tail definition moved above a theorem" (ok (cat h u a b c e e p z))) (bad "stop in a kept proof" (swap "  rfl" "  stop rfl")) (bad "search tactic in a kept proof" (swap "  rfl" "  grind?")) (bad "limits lifted above a theorem" (ok (cat h "unlock_limits\n" a b c e e p u z)))
+              (bad "namespace switched above a theorem" (swap "protected theorem" "with_weak_namespace Other protected theorem")) (bad "text before the first command" (ok (cat "module\n" old))))
+        (append
+          (list (cons "refresh: last command is a theorem" (grows (cat one z) (cat one w z))) (bad "last proof continued" (grows (cat one z) (cat one "    x\n" z))) (bad "tail on the line of the last theorem" (grows (cat one z) (s/replace-all (cat one w z) "id\ndef" "id def")))
+                (cons "refresh: placeholder in a new proof" (more "theorem t : v < 2 := by refine ?_; decide\n")) (bad "nothing below its own end" (ok (cat old "section\nend\n"))) (bad "audit below its own end" (ok (cat old "#print axioms a\n")))
+                (bad "another module" (refresh-safe-p (cat one z) (cat one w z) "Other")) (bad "a module of longer name" (refresh-safe-p (cat one z) (cat one w z) "G2")) (bad "no module" (refresh-safe-p "theorem a : v = 1 := id\n" "theorem a : v = 1 := id\nsection\nend\n" ""))
+                (cons "refresh: long run of spaces" (ok (s/replace-all old "by  \n" (cat "by" (s/repeat " " 200000) "\n"))))
+                (bad "no theorem at all" (grows (cat h z) (cat h w z))) (bad "weak theorem already there" (grows (cat h "theorem a : True := x\n" z) (cat h "theorem a : True := x\n" w z)))
+                (bad "old tail that sets context" (grows (cat one "attribute [simp] v\n" z) (cat one w z))) (bad "old tail that sets context, kept" (grows (cat one "attribute [simp] v\n" z) (cat one "attribute [simp] v\n" w z))))
+          (refused (bad-tails) old nil)))))
+
+  ;; What stays after a prune must mean the same. ok drops the theorem x from pre x keep post, after replacing a by b.
+  (def- cases-prune-scope () -> (list any)
+    (let* ((x "theorem x : m < 9 := by decide\n#print axioms x\n") (keep "theorem keep {a b : Nat} : a + m <= b + a + m := by omega\n") (h "namespace D\ndef m : Nat := 3\n")
+           (ok (lambda ((pre str) (post str) (a str) (b str)) (debt-prune-p (cat pre x keep post) (s/replace-all (cat pre keep post) a b)))) (no (lambda ((label str) (r bool)) (cons (cat "prune: " label) (not r)))))
+      (list (cons "prune: plain" (ok h "end D\n" "" "")) (cons "prune: unused definition too" (ok (cat h "def u : Nat := 1\n") "end D\n" "def u : Nat := 1\n" "")) (cons "prune: trailing spaces" (ok h "end D\n" "omega\n" "omega  \n"))
+            (no "strict implicit binder" (ok h "end D\n" "{a b : Nat}" (cat (s/hex-to-bytes "e2a683") "a b : Nat" (s/hex-to-bytes "e2a684")))) (no "strict implicit binder of a definition" (ok (cat h "def f {k : Nat} : Nat := k\n") "end D\n" "{k : Nat}" (cat (s/hex-to-bytes "e2a683") "k : Nat" (s/hex-to-bytes "e2a684"))))
+            (no "theorem moved with _root_" (ok h "end D\n" "theorem keep {a b : Nat} : a + m <= b + a + m := by omega\n" "namespace Wake\ntheorem _root_.D.keep {a b : Nat} : a + m <= b + a + m := by omega\nend Wake\n"))
+            (no "attribute dropped" (ok h "attribute [simp] keep\nend D\n" "attribute [simp] keep\n" "")) (no "instance dropped" (ok (cat h "instance (priority := 10000) : LE Nat := w\n") "end D\n" "instance (priority := 10000) : LE Nat := w\n" ""))
+            (no "definition with the default_instance attribute dropped" (ok (cat h "@[simp, default_instance] def w : LE Nat := y\n") "end D\n" "@[simp, default_instance] def w : LE Nat := y\n" "")) (no "derived instance dropped" (ok (cat h "deriving instance LE for S\n") "end D\n" "deriving instance LE for S\n" ""))
+            (no "import dropped" (ok (cat "import CrdtSec\n" h) "end D\n" "import CrdtSec\n" "")) (no "definition named by a kept theorem dropped" (ok h "end D\n" "def m : Nat := 3\n" ""))
+            (no "definition named with a field dropped" (ok (cat h "def p : Nat := 1\ndef q : Nat := p.succ\n") "end D\n" "def p : Nat := 1\n" "")) (no "type opened by a kept command dropped" (ok (cat h "inductive T where\n  | leaf\nopen T\n") "end D\n" "inductive T where\n  | leaf\n" ""))
+            (no "open reaches a kept theorem" (ok (cat h "section\nopen Other\n") "end D\n" "omega\nend D" "omega\nend\nend D")) (no "scope end moved below a kept theorem" (debt-prune-p (cat h "section\nopen Other\n" x "end\n" keep "end D\n") (cat h "section\nopen Other\n" keep "end\nend D\n")))
+            (no "option scope moved below a kept theorem" (debt-prune-p (cat h "section\nset_option autoImplicit true\n" x "end\n" keep "end D\n") (cat h "section\nset_option autoImplicit true\n" keep "end\nend D\n")))
+            (no "header module" (ok h "end D\n" "namespace D\n" "module\nnamespace D\n")) (no "unknown command first" (ok h "end D\n" "namespace D\n" "binder_predicate x \" >< \" y:term => `(x)\nnamespace D\n"))
+            (no "rare command first, unquoted" (ok h "end D\n" "namespace D\n" "init_quot\nnamespace D\n")) (no "unif_hint" (ok h "end D\n" "omega\n" "omega\nunif_hint (n : Nat) |- n =?= n\n")) (no "add_decl_doc" (ok h "end D\n" "omega\n" "omega\n/-- d -/ add_decl_doc keep\n"))
+            (no "rare command after an audit" (ok h "#print axioms keep\nend D\n" "axioms keep\n" "axioms keep\ninit_quot\n")) (no "rare command beside a dropped theorem" (debt-prune-p (cat h x "add_decl_doc keep\n" keep "end D\n") (cat h keep "end D\n")))
+            (no "rare command beside a dropped definition" (ok (cat h "def u : Nat := 1\nunif_hint (n : Nat) |- n =?= n\n") "end D\n" "def u : Nat := 1\nunif_hint (n : Nat) |- n =?= n\n" "")) (no "rare command kept in the header" (debt-prune-p (cat "init_quot\n" h x keep "end D\n") (cat "init_quot\n" h keep "end D\n")))
+            (no "aux_def" (ok h "end D\n" "omega\n" "omega\naux_def w : Nat := 1\n")) (no "raw string for a string" (ok (cat h "def s : String := \"a\\n\"\n") "end D\n" "\"a\\n\"" "r\"a\\n\"")) (no "string for a raw string with a hash" (ok (cat h "def s : String := r#\"a\\n\"#\n") "end D\n" "r#\"a\\n\"#" "\"a\\n\""))
+            (no "character for a string" (ok (cat h "def s := f \"a\"\n") "end D\n" "\"a\"" "'a'")) (cons "prune: raw string kept" (ok (cat h "def s : String := r#\"a\\n\"#\n") "end D\n" "" ""))
+            (no "text after an audit" (ok h "#print axioms keep\nend D\n" "axioms keep\n" "axioms keep keep\n"))
+            (no "audit moved above its theorem" (debt-prune-p (cat h x keep "#print axioms keep\nend D\n") (cat h "#print axioms keep\n" keep "end D\n"))) (cons "prune: query dropped" (ok (cat h "#check m\n#eval m\n") "end D\n" "#check m\n#eval m\n" ""))
+            (no "statement behind let_delayed" (ok (cat h "theorem q : let_delayed f : Nat := 1; f = m := rfl\n") "end D\n" "f = m := rfl" "True := trivial")) (no "statement behind a matching let" (ok (cat h "theorem q : let f | 0 => 1 | _ => 2; f m = 2 := rfl\n") "end D\n" "f m = 2" "f m = f m"))
+            (no "statement behind let_fun" (ok (cat h "theorem q : let_fun f := 1; f = m := rfl\n") "end D\n" "f = m := rfl" "True := trivial")) (no "statement behind let_tmp" (ok (cat h "theorem q : let_tmp f := 1; f = m := rfl\n") "end D\n" "f = m := rfl" "True := trivial"))
+            (no "statement behind let_fun with a lambda" (ok (cat h "theorem q : let_" (s/hex-to-bytes "cebb") " f := 1; f = m := rfl\n") "end D\n" "f = m := rfl" "True := trivial")) (no "statement behind let_mvar%" (ok (cat h "theorem q : let_mvar% ?f := 1; m = 3 := rfl\n") "end D\n" "m = 3 := rfl" "True := trivial"))
+            (no "statement behind let_expr" (ok (cat h "theorem q : let_expr f a := 1 | m = 4; m = 3 := rfl\n") "end D\n" "m = 3 := rfl" "True := trivial")) (no "statement behind calc" (ok (cat h "theorem q : calc m ~ 3 := m = 3 := rfl\n") "end D\n" ":= m = 3 := rfl" ":= True := trivial"))
+            (no "trace in a repaired proof" (ok h "end D\n" "by omega" "by grind +trace")) (no "proof repaired below a let" (ok (cat h "theorem q : let f := 1; f = m := rfl\n") "end D\n" "f = m := rfl" "f = m := by decide")) (no "proof repaired below match arms" (ok (cat h "theorem q : m = 3\n  | rfl => rfl\n") "end D\n" "=> rfl" "=> x"))
+            (no "where in a repaired proof" (ok h "end D\n" "by omega" "by omega where spill : Nat := 42")) (no "let rec in a repaired proof" (ok h "end D\n" "by omega" "by let rec spill : Nat := 42; omega")) (no "rare word in a repaired proof" (ok h "end D\n" "by omega" "by omega init_quot"))
+            (cons "prune: proof with where kept" (ok (cat h "theorem q : m = 3 := r where r := rfl\n") "end D\n" "" "")) (no "definition named in a kept literal dropped" (ok (cat h "def u : Nat := 1\ndef msg : String := s!\"{u}\"\n") "end D\n" "def u : Nat := 1\n" ""))
+            (cons "prune: theorem dropped beside a literal" (ok (cat h "def msg : String := s!\"{m}\"\n") "end D\n" "" "")) (no "axiom dropped" (ok (cat h "axiom ax : 1 = 1\n") "end D\n" "axiom ax : 1 = 1\n" "")) (no "example dropped" (ok (cat h "example : 1 = 1 := rfl\n") "end D\n" "example : 1 = 1 := rfl\n" ""))
+            (no "structure dropped" (ok (cat h "structure S where\n  a : Nat\n") "end D\n" "structure S where\n  a : Nat\n" "")) (no "opaque dropped" (ok (cat h "opaque o : Nat\n") "end D\n" "opaque o : Nat\n" ""))
+            (no "let of a definition joined with the next line" (ok (cat h "def g : Nat :=\n  let f := m\n  (f)\n") "end D\n" "m\n  (f)" "m (f)")))))
 
   ;; An extraction link is a public, non-trivial statement about an imported definition.
   (def- cases-links () -> (list any)
@@ -1525,7 +1814,7 @@
 
   ;; Exercise every structural rule and report each failing case by name.
   (def self-test () -> i64 !io
-    (let* ((groups (list (cases-surface) (cases-lexer) (cases-sites) (cases-weak) (cases-wrapped) (cases-reduced) (cases-preserved) (cases-unreal) (cases-obligations) (cases-prune) (cases-links) (cases-dropped) (cases-assumed) (cases-local) (cases-context) (cases-credit) (cases-trivial) (cases-instances) (cases-simplified) (cases-collections) (cases-hollow) (cases-fields) (cases-witness) (cases-choice) (cases-closed) (cases-regrouped) (cases-chains)))
+    (let* ((groups (list (cases-surface) (cases-lexer) (cases-sites) (cases-weak) (cases-wrapped) (cases-reduced) (cases-preserved) (cases-unreal) (cases-hash) (cases-obligations) (cases-prune) (cases-prune-scope) (cases-refresh) (cases-links) (cases-dropped) (cases-assumed) (cases-local) (cases-context) (cases-credit) (cases-trivial) (cases-instances) (cases-simplified) (cases-collections) (cases-hollow) (cases-fields) (cases-witness) (cases-choice) (cases-closed) (cases-regrouped) (cases-chains)))
            (all (append-all groups nil))
            (bad (failing all 0)))
       (if (fx= bad 0)
