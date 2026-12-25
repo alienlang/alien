@@ -25,7 +25,9 @@
            (via (lambda ((x any)) (get (get (get x "result") "v") "via"))))
       (map "r1Via" (funcall via a) "shown1" (get a "shown") "r1Aborted" (aborted a)
            "r2Via" (funcall via b) "r3Via" (funcall via c) "shown3" (get c "shown") "r4Via" (funcall via d)
-           "r5a" (get e "result") "r5b" (get f "result") "r5bAborted" (aborted f))))
+           "r5a" (get e "result") "r5b" (get f "result") "r5bAborted" (aborted f)
+           ;; No proxy to try: report the direct failure instead of waiting forever.
+           "r5c" (get (r/rpc h (vec "race" (vec) (vec) "direct fetch failed" (j/json-bool nil))) "result"))))
 
   ;; Each pair specifies the size and fill byte of a ReadableStream chunk.
   (def- streams ((h r/Host)) -> (map str any) !exec

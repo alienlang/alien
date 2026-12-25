@@ -5,6 +5,16 @@ const TE = new TextEncoder(), TD = new TextDecoder(), SLOTS = ["frame", "json", 
 class Ptr { constructor(v) { this.v = v; } }
 const toWasmArg = (x) => (x instanceof Ptr ? x.v : typeof x === "bigint" ? x : BigInt(Math.trunc(Number(x) || 0)));
 
+// encodeInto stops at a whole scalar, within the cap.
+export function boundedUtf8(value, cap) {
+  const s = String(value || ""), buf = new Uint8Array(Math.min(cap, s.length * 3));
+  return buf.subarray(0, TE.encodeInto(s, buf).written);
+}
+export function requireMedia(w, fn) {
+  if (typeof w?.e?.[fn] !== "function") throw new Error(`ERR_NOSYS: ${fn} requires alien_browser_media.wasm`);
+  return w;
+}
+
 export class AlienWasm {
   constructor(exports) {
     this.e = exports; this.resetGen = 0; this.onFatal = this.img = null;

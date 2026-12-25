@@ -1,0 +1,59 @@
+;;; Exercise the same pure routing and write planner used by the lazy web shell.
+(import browser_demo_logic :as demo)
+(import browser.storage_alienfs :as fs)
+(import result :as res)
+
+;; Compare the slot-prefixed wire output to the independent storage codec.
+(def- parity? ((gen i64) (boot i64) (last-a bool) (payload str)) -> bool
+  (match (fs/alienfs-opfs-encode (fx+ gen 1) boot payload)
+    ((res/Err _) nil)
+    ((res/Ok expected)
+     (and (equal (demo/frame (fx+ gen 1) boot payload) expected)
+          (equal (demo/encode-next gen boot last-a payload 0) (cat (if last-a "b" "a") expected))))))
+
+;; Mutated writes must leave the older slot readable and never corrupt its generation.
+(def- recovery? ((mode i64) (payload str)) -> bool
+  (let* ((prior (demo/frame 7 2 "old")) (plan (demo/encode-next 7 2 t payload mode))
+         (raw (sub plan 1 (len plan))))
+    (and (fx= (byte plan 0) 98) (equal raw (demo/fault (demo/frame 8 2 payload) mode))
+         (not (res/ok-p (fs/alienfs-opfs-decode raw)))
+         (match (fs/alienfs-opfs-select-ab prior raw)
+           ((res/Err _) nil)
+           ((res/Ok frame) (fx= (fs/opfsframe-gen frame) 7))))))
+
+;; Exercise the exact byte quota and identity limits, including a frame with no payload.
+(def- bounds? () -> bool
+  (let* ((top (demo/max-id)) (full (bytes-from-tvec (u8-vec-make 262112 120) 0 262112)))
+    (and (fx= (len (demo/frame top top "")) 32) (equal (demo/frame 0 0 (cat full "!")) "")
+         (equal (demo/frame -1 0 "") "") (equal (demo/frame 0 (fx+ top 1) "") "")
+         (equal (demo/encode-next top 0 nil "" 0) "") (equal (demo/encode-next -1 0 nil "" 0) "")
+         (fx= (len (demo/encode-next 0 1 nil full 0)) (fx+ (demo/max-frame) 1)))))
+
+;; A long suffix exercises constant-stack scanning with Wasm tail calls disabled.
+(def- routes? () -> bool
+  (and (equal (demo/builtin-kind "about:pdf") "pdf") (equal (demo/builtin-kind "about:audio") "audio")
+       (equal (demo/builtin-kind "about:pdf/") "") (equal (demo/builtin-kind "https://aml://home") "")
+       (equal (demo/builtin-kind "") "") (equal (demo/builtin-kind "aml:/") "")
+       (equal (demo/builtin-kind "aml:/home") "")
+       (equal (demo/builtin-kind "aml://") "home") (equal (demo/builtin-kind "aml://newtab//") "home")
+       (equal (demo/builtin-kind "aml://html-js-demo/") "html-js-demo")
+       (equal (demo/builtin-kind "aml://dashboard") "aml") (equal (demo/builtin-kind "aml://aml-demo/") "aml")
+       (equal (demo/builtin-kind "aml://newtab/path") "not-found") (equal (demo/builtin-kind "aml://home?x") "not-found")
+       (equal (demo/builtin-kind (cat "aml://home" (bytes-from-tvec (u8-vec-make 65536 47) 0 65536))) "home")))
+
+;; Selection returns exactly the winning decoded bytes, with a one-byte tag. B wins ties.
+(def- slots? () -> bool
+  (let* ((a (demo/frame 0 1 "left")) (b (demo/frame 0 2 "right"))
+         (bad (demo/fault b 2)) (winner (cdr (demo/decode b))))
+    (and (fx= (len winner) 25) (equal (sub winner 20 25) "right") (fx= (bytes-u32-at winner 8) 2)
+         (equal (demo/select-ab a b) (cat (bytes-byte 2) winner))
+         (equal (demo/select-ab a bad) (cat (bytes-byte 1) (cdr (demo/decode a))))
+         (equal (demo/select-ab "" bad) "") (fx= (car (demo/decode bad)) -1))))
+
+;; Each nonzero return identifies a distinct failing family on native and Wasm.
+(def main () -> i64
+  (cond ((not (routes?)) 1) ((not (bounds?)) 2)
+        ((not (parity? 0 0 nil "")) 3)
+        ((not (parity? 4503599627370494 4294967297 t (cat (bytes-byte 0) "A" (bytes-byte 255)))) 4)
+        ((not (recovery? 1 "new")) 5) ((not (recovery? 2 "new")) 6)
+        ((not (recovery? 3 "new")) 7) ((not (recovery? 3 "")) 8) ((not (slots?)) 9) (t 0)))

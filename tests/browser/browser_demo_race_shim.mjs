@@ -3,8 +3,10 @@
 import fs from "node:fs";
 import { spawn } from "node:child_process";
 import { createInterface } from "node:readline";
-import { isDeepStrictEqual } from "node:util";
+import { isDeepStrictEqual, promisify } from "node:util";
+import assert from "node:assert/strict";
 import * as demo from "../../examples/alien_browser/web/browser_demo.mjs";
+import { watchLoad } from "../../examples/alien_browser/web/browser_v18_guards.mjs";
 import * as persist from "../../examples/alien_browser/web/browser_persist_alienfs.mjs";
 import * as reader from "../../examples/alien_browser/web/browser_reader_ai.mjs";
 
@@ -12,10 +14,11 @@ const [, , binary, ...paths] = process.argv;
 const modules = new Map(), instances = new Map(), objects = new Map();
 const enc = new TextEncoder(), dec = new TextDecoder();
 const bytes = i => fs.readFileSync(paths[i]);
-function instance(id) {
-  if (!instances.has(id)) throw new Error(`no instance: ${id}`);
-  return instances.get(id);
+function lookup(map, id) {
+  assert(map.has(id), `missing reference: ${id}`);
+  return map.get(id);
 }
+const instance = id => lookup(instances, id);
 function revive(_, x) {
   if (!x || typeof x !== "object") return x;
   if (Object.hasOwn(x, "$wasm")) return instance(x.$wasm);
@@ -25,13 +28,10 @@ function revive(_, x) {
   if (Object.hasOwn(x, "$base64")) return Uint8Array.from(Buffer.from(x.$base64, "base64"));
   if (Object.hasOwn(x, "$json")) return JSON.parse(x.$json);
   if (Object.hasOwn(x, "$number")) return Number(x.$number);
-  if (Object.hasOwn(x, "$ref")) {
-    if (!objects.has(x.$ref)) throw new Error(`no object: ${x.$ref}`);
-    return objects.get(x.$ref);
-  }
+  if (Object.hasOwn(x, "$ref")) return lookup(objects, x.$ref);
   return x;
 }
-// Only create a new slot. Never clobber a caller's profile on a bad argv.
+// Never clobber a caller's profile on a bad argv.
 let binaryFd;
 function blob(data) {
   binaryFd ??= fs.openSync(binary, "wx", 0o600);
@@ -39,7 +39,7 @@ function blob(data) {
   let offset = 0;
   while (offset < data.byteLength) {
     const n = fs.writeSync(binaryFd, data, offset, data.byteLength - offset, offset);
-    if (!n) throw new Error("short binary write");
+    assert(n, "short binary write");
     offset += n;
   }
   return offset;
@@ -52,9 +52,8 @@ async function capture(fn) {
 // Preserve synchronous promise settlement order between explicit tick boundaries.
 async function race(names, events, initial, parent) {
   const controls = new Map(), shown = [], ac = parent ? new AbortController() : null;
-  const start = ({ name }, signal, emit) => new Promise((resolve, reject) => {
-    controls.set(name, { signal, resolve, reject, emit });
-  });
+  const start = ({ name }, signal, emit) => new Promise((resolve, reject) =>
+    controls.set(name, { signal, resolve, reject, emit }));
   const result = capture(() => demo.raceProxyAttempts(names.map(name => ({ name })), start,
     item => shown.push(item.via), ac?.signal ?? null, initial ? new Error(initial) : null));
   for (const [op, via, html] of events) {
@@ -93,10 +92,8 @@ async function fetchHtml(url, html, init, message) {
   let calls = 0;
   try {
     globalThis.fetch = async () => new Response(html, init);
-    const result = await demo.fetchUrlHtml(url, null, null, () => {
-      calls++; return Promise.reject(new Error(message));
-    }, () => null);
-    return { calls, html: result.html };
+    const r = await demo.fetchUrlHtml(url, null, null, async () => { calls++; throw new Error(message); }, () => null);
+    return { calls, html: r.html };
   } finally { globalThis.fetch = original; }
 }
 function resetField(state, html) {
@@ -162,7 +159,7 @@ function invoke(w, mode, name, args, cap, max) {
             if (!p) throw new Error("resize failed");
             n = Number(w.e.browser_js_realm_read_last_out_v15(p, BigInt(cap)));
           }
-          if (n <= 0 || n > cap) throw new Error(`${name}: invalid JSON length ${n}`);
+          assert(n > 0 && n <= cap, `${name}: invalid JSON length ${n}`);
           return JSON.parse(dec.decode(new Uint8Array(w.e.memory.buffer, p, n)));
         } finally { if (p) w.e.alien_wasm_free(p, cap); }
       }
@@ -170,7 +167,7 @@ function invoke(w, mode, name, args, cap, max) {
     }
   });
 }
-// A suspended WebAudio context. Alien controls when navigation, close and resume occur.
+// A suspended WebAudio context, driven by Alien.
 let pending, resolveResume, ctx, buf, started = 0, closed = 0;
 async function audio(op, rate, frames) {
   switch (op) {
@@ -187,6 +184,7 @@ async function audio(op, rate, frames) {
   }
 }
 const apis = { demo, persist, reader };
+const hosts = { audio, race, stream, fetch: fetchHtml, reset: resetField, commit, mock: mockWasm };
 let backend;
 async function handle([op, ...a]) {
   const [x, y, z, arg] = a;
@@ -200,7 +198,7 @@ async function handle([op, ...a]) {
     case "validate": {
       const candidate = await demo[x](y, arg);
       if (candidate === null) return false;
-      if (!candidate?.inst?.exports) throw new Error(`invalid ${x} candidate`);
+      assert(candidate?.inst?.exports, `invalid ${x} candidate`);
       if (z) instances.set(z, new demo.AlienWasm(candidate.inst.exports));
       return true;
     }
@@ -208,7 +206,7 @@ async function handle([op, ...a]) {
     case "call": {
       if (y === "repaint") {
         const w = instance(x), cap = a[4];
-        if (!w.frame.ptr || !Number.isSafeInteger(cap) || cap < 0 || cap > w.frame.cap) throw new Error("invalid repaint capacity");
+        assert(w.frame.ptr && Number.isSafeInteger(cap) && cap >= 0 && cap <= w.frame.cap, "invalid repaint capacity");
         const args = [...arg.map(BigInt), w.frame.ptr, BigInt(cap)];
         const t = performance.now(), n = w.e[z](...args);
         return [Number(n), performance.now() - t];
@@ -221,7 +219,6 @@ async function handle([op, ...a]) {
       const d = demo[x](y, z, arg);
       return d && { w: d.w, h: d.h, size: blob(d.rgba) };
     }
-    case "audio": return audio(...a);
     case "bind": persist.setPersistMediaWasm(x); reader.setReaderAiMediaWasm(x); return true;
     case "api": return apis[x][y](...z);
     case "catch": return capture(() => apis[x][y](...z));
@@ -239,10 +236,9 @@ async function handle([op, ...a]) {
     case "remember": objects.set(x, y); return true;
     case "frame": objects.set(x, persist.encodeOpfsFrame(...y)); return true;
     case "slot": {
-      const result = persist.selectAbSlot(...a);
-      if (result === null) return null;
-      if (result?.slot !== "a" && result?.slot !== "b") throw new Error("invalid OPFS slot result");
-      return result.slot;
+      const r = persist.selectAbSlot(...a);
+      assert(r === null || /^[ab]$/.test(r.slot));
+      return r && r.slot;
     }
     case "backend": backend = new persist.MemAbPersistBackend(x); return true;
     case "save": await backend.save(...a); return true;
@@ -250,39 +246,39 @@ async function handle([op, ...a]) {
       const r = await backend.load(); return r && { gen: r.gen, txt: dec.decode(r.payload) };
     }
     case "url": return new URL(x).href;
-    case "race": return race(...a);
-    case "stream": return stream(...a);
-    case "fetch": return fetchHtml(...a);
-    case "reset": return resetField(...a);
-    case "commit": return commit(...a);
-    case "mock": return mockWasm(...a);
-    default: throw new Error(`unknown request: ${op}`);
+    default:
+      if (Object.hasOwn(hosts, op)) return hosts[op](...a);
+      throw new Error(`unknown request: ${op}`);
   }
 }
 
 // Kill a synchronous Wasm hang from a separate Node process, without GNU timeout.
 function supervise(args) {
-  const worker = spawn(process.execPath, [process.argv[1], ...args], { stdio: "inherit" });
-  let expired = false;
-  const timer = setTimeout(() => { expired = true; worker.kill("SIGKILL"); }, 180000);
+  const worker = spawn(process.execPath, [process.argv[1], ...args], { stdio: "inherit", timeout: 180000, killSignal: "SIGKILL" });
   for (const signal of ["SIGINT", "SIGTERM"]) process.once(signal, () => worker.kill("SIGKILL"));
   worker.once("error", e => { fs.writeSync(2, `${e.message}\n`); process.exit(1); });
-  worker.once("exit", status => { clearTimeout(timer); process.exit(expired ? 124 : status ?? 1); });
+  worker.once("exit", (status, signal) => process.exit(status ?? (signal === "SIGKILL" ? 124 : 1)));
 }
 
 // Await each write, including the final acknowledgement, before exiting even if
 // browser code left timers or MessagePorts open. Never turn an exception into EOF success.
 async function serve() {
+  const doc = { loadGen: 1 }, state = { doc, navSeq: 0 }, live = watchLoad(state, doc);
+  state.navSeq += 2; assert(live(), "navigate + Stop must not cancel script boot");
+  state.doc = { ...doc }; assert(!live());
+  state.doc = doc; doc.loadGen++; assert(!live());
+  for (const k of ["Idb", "MemAb", "OpfsAb"])
+    await assert.rejects(Object.assign(new persist[k + "PersistBackend"](), { _enqueue: assert.fail }).update(), TypeError);
   const lines = createInterface({ input: process.stdin, crlfDelay: Infinity });
-  const write = data => new Promise((resolve, reject) => process.stdout.write(data, e => e ? reject(e) : resolve()));
+  const write = promisify(process.stdout.write.bind(process.stdout));
   try {
     for await (const line of lines) {
       const request = JSON.parse(line, revive);
-      if (!Array.isArray(request)) throw new Error("expected request array");
+      assert(Array.isArray(request));
       const stop = request.length === 1 && request[0] === "shutdown";
       const deadline = setTimeout(() => { throw new Error(`stalled request: ${request[0]}`); }, 15000);
       const value = stop ? "bye" : await handle(request);
-      if (value === undefined) throw new Error(`missing result: ${request[0]}`);
+      assert.notEqual(value, undefined, `missing result: ${request[0]}`);
       await write(JSON.stringify(value) + "\n");
       clearTimeout(deadline);
       if (stop) break;

@@ -1,6 +1,6 @@
 ;;; Zero-capability browser shell logic shared by the Wasm bridge and native tests.
 (module browser_demo_logic
-  (export max-frame max-id frame encode-next decode select-ab fault corpus-counts)
+  (export max-frame max-id frame encode-next decode select-ab fault corpus-counts builtin-kind)
   (import browser.storage_alienfs :as fs)
   (import json :as json)
 
@@ -91,4 +91,24 @@
     (if (or (fx< gen 0) (fx>= gen (max-id))) ""
       (let ((raw (frame (fx+ gen 1) boot payload)))
         (if (fx= (len raw) 0) "" (cat (if last-a "b" "a") (fault raw mode))))))
+
+  ;; Drop trailing slashes without the quadratic backtracking of /\/+$/ on long paths.
+  (def- path-end ((url str) (end i64)) -> i64
+    (requires (and (<= 6 end) (<= end (len url))))
+    (decreases end)
+    (if (and (fx> end 6) (fx= (byte url (fx- end 1)) 47))
+      (path-end url (fx- end 1)) end))
+
+  ;; Only exact local routes may bypass the normal URL audit. Case folding is
+  ;; handled by the URL bar before dispatch; arbitrary about: pages are not local.
+  (def builtin-kind ((url str)) -> str
+    (cond
+      ((equal url "about:pdf") "pdf")
+      ((equal url "about:audio") "audio")
+      ((or (fx< (len url) 6) (not (string-eq-at url 0 "aml://"))) "")
+      (t (let ((k (sub url 6 (path-end url (len url)))))
+           (cond ((or (equal k "") (equal k "home") (equal k "newtab")) "home")
+                 ((equal k "html-js-demo") "html-js-demo")
+                 ((or (equal k "aml-demo") (equal k "dashboard")) "aml")
+                 (t "not-found"))))))
 )

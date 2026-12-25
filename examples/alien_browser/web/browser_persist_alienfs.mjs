@@ -1,18 +1,16 @@
 // examples/alien_browser/web/browser_persist_alienfs.mjs -- Lazy AlienFS AOSOPFS1 A/B Persistence Bridge
 // Castagnoli CRC-32C, AOSOPFS1 framing, A/B selection, and fault mutation run in alien_browser_media.wasm.
 
+import { requireMedia } from "./browser_wasm_host.mjs?v=18.2";
 export const ACC_MAX_ID = 4503599627370495, OPFS_HDR_LEN = 28, OPFS_CRC_LEN = 4, OPFS_OVERHEAD = 32, MAX_ORIGIN_BYTES = 262144;
 const NAME_RE = /^[A-Za-z0-9._-]+$/, EMPTY_U8 = new Uint8Array(0);
 const FAULT_MODES = { truncate: 1n, "flip-crc": 2n, "flip-payload": 3n };
 let boundMediaWasm = null;
 export const setPersistMediaWasm = (mw) => { boundMediaWasm = mw || null; };
 
-const needWasm = (mw, fn) => {
-  const w = mw || boundMediaWasm;
-  if (!w?.e || typeof w.e[fn] !== "function") throw new Error(`ERR_NOSYS: ${fn} requires alien_browser_media.wasm`);
-  return w;
-};
+const needWasm = (mw, fn) => requireMedia(mw || boundMediaWasm, fn);
 const checkName = (n, label) => { if (typeof n !== "string" || !NAME_RE.test(n)) throw new RangeError(`ERR_ARG: invalid ${label}`); };
+const requireUpdate = (fn) => { if (typeof fn !== "function") throw new TypeError("update callback must be a function"); };
 const toByteView = (x) => {
   if (x instanceof Uint8Array) return x;
   if (ArrayBuffer.isView(x)) return new Uint8Array(x.buffer, x.byteOffset, x.byteLength);
@@ -39,8 +37,7 @@ export function crc32c(bytes, offset = 0, len = undefined, mw = null) {
   if (!Number.isSafeInteger(offset) || offset < 0 || offset > u.byteLength || !Number.isSafeInteger(n) || n < 0 || n > u.byteLength - offset) {
     throw new RangeError("ERR_ARG: crc32c bounds");
   }
-  const slice = offset === 0 && n === u.byteLength ? u : u.subarray(offset, offset + n);
-  const rc = needWasm(mw, "browser_media_opfs_crc32c").callStrRc("browser_media_opfs_crc32c", [slice]);
+  const fn = "browser_media_opfs_crc32c", rc = needWasm(mw, fn).callStrRc(fn, [u.subarray(offset, offset + n)]);
   if (rc < 0) throw new RangeError("ERR_ARG: crc32c input rejected");
   return rc >>> 0;
 }
@@ -53,8 +50,8 @@ function checkedPayload(gen, bootId, bytes) {
 }
 export function encodeOpfsFrame(gen, bootId, payloadBytes, mw = null) {
   const payload = checkedPayload(gen, bootId, payloadBytes), total = OPFS_OVERHEAD + payload.byteLength;
-  const w = needWasm(mw, "browser_media_opfs_encode");
-  const out = w.withStrings([payload], (p) => w.callRawBytes("browser_media_opfs_encode", [BigInt(gen), BigInt(bootId), ...p], w.json, total, MAX_ORIGIN_BYTES));
+  const fn = "browser_media_opfs_encode", w = needWasm(mw, fn);
+  const out = w.withStrings([payload], (p) => w.callRawBytes(fn, [BigInt(gen), BigInt(bootId), ...p], w.json, total, MAX_ORIGIN_BYTES));
   if (!out || out.byteLength !== total) throw new Error("ERR_IO: AOSOPFS1 encode failed");
   return out;
 }
@@ -100,7 +97,8 @@ class AbPersistBase {
     return { slot: String.fromCharCode(out[0]), gen, frame: out.slice(1) };
   }
   load() { return this._enqueue(() => this._loadUnlocked()); }
-  update(transformFn) {
+  async update(transformFn) {
+    requireUpdate(transformFn);
     return this._enqueue(async () => {
       const cur = await this._loadUnlocked(), payload = await transformFn(cur ? cur.payload : null);
       if (payload == null) return null;
@@ -179,7 +177,8 @@ export class IdbPersistBackend extends AbPersistBase {
     });
   }
   load() { return this._txGet("readonly", null, (cur, _s, setRes) => setRes(cur)); }
-  update(transformFn) {
+  async update(transformFn) {
+    requireUpdate(transformFn);
     return this._txGet("readwrite", { durability: "strict" }, (cur, store, setRes, reject) => {
       const nextPayload = transformFn(cur ? cur.payload : null);
       if (nextPayload == null) { setRes(null); return; }
