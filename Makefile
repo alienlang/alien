@@ -4171,10 +4171,11 @@ verify-tv-x86: build/alien-compiler build/alien build/alien-run
 	fi; \
 	[ -n "$$LEAN_BIN" ] || { echo "ERROR: lean 4.36.0 not found in PATH or ~/.elan" >&2; exit 1; }; \
 	"$$LEAN_BIN" --version | grep -Eq 'version 4\.36\.0([,[:space:]]|$$)' || { echo "ERROR: verify-tv-x86 requires Lean 4.36.0, found $$("$$LEAN_BIN" --version)" >&2; exit 1; }; \
-	for req in $(TV_X86_LEAN_FILES); do \
+	for req in $(TV_X86_LEAN_FILES) bench/verify/tv/x86/check-x64-tv-parity.aln; do \
 		[ -f "$$req" ] || { echo "ERROR: missing $$req" >&2; exit 1; }; \
 	done; \
 	./bench/verify/run_verify.aln --lean "$$LEAN_BIN" --verify-acr-file bench/verify/tv/x86/X64MutantsNeg.lean
+	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" build/alien-run --lib-dir lib bench/verify/tv/x86/check-x64-tv-parity.aln --check
 
 # Run Wave 2A H1 x86-64 differential codec, unmodified real-ELF, runtime-premise, and 40-vector silicon parity tests.
 test-tv-x86: build/alien-compiler build/alien build/alien-run build/alien-ir-verify

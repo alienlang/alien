@@ -1543,12 +1543,12 @@
       (xa-be-x64-pn-def-lbls (cdr xs) (if (fx= (car ins) 0) (put m (nth 1 ins) (cdr xs)) m)))))
 
 ;; True when external jump/call target `tgt` is a known SysV/Alien callee whose entry never reads `r11`
-;; (excludes `rt_tail_guard*`, `rt_err_i64_r11`, local labels, and unknown custom trampolines).
+;; (excludes `rt_tail_guard*`, `rt_err_i64_r*`, local labels, and unknown custom trampolines).
 (def xa-be-x64-ext-kills-r11-p (tgt lbl-m)
   (and (stringp tgt) (not (has lbl-m tgt))
        (not (equal tgt "rt_tail_guard"))
        (not (equal tgt "rt_tail_guard_chk"))
-       (not (equal tgt "rt_err_i64_r11")) (not (xa-be-x64-pa-rt-p tgt))
+       (not (string-eq-at tgt 0 "rt_err_i64_r")) (not (xa-be-x64-pa-rt-p tgt))
        (or (and (fx>= (len tgt) 4) (string-eq-at tgt 0 "xfn_"))
            (and (fx>= (len tgt) 3) (string-eq-at tgt 0 "rt_"))
            (and (fx>= (len tgt) 6) (string-eq-at tgt 0 "__air_")))))

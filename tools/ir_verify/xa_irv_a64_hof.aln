@@ -1590,7 +1590,7 @@
 (def- xav-amir-fpx-multi-wr ((iv vec) (i i64) (n i64) (seen map) (mw any) (hc any)) -> (values any any)
   (if (fx>= i n) (values mw hc)
     (let ((ins (at iv i)))
-      (if (and (fx= (car ins) 3) (fx= (xav-i1 ins) 5) (fixnump (xav-i2 ins)))
+      (if (and (or (fx= (car ins) 3) (fx= (car ins) 142)) (fx= (xav-i1 ins) 5) (fixnump (xav-i2 ins)))
         (bind (s1 m1 h1) (xav-pt-mark-wr-span (xav-i2 ins) 8 seen mw hc) (xav-amir-fpx-multi-wr iv (fx+ i 1) n s1 m1 h1))
         (xav-amir-fpx-multi-wr iv (fx+ i 1) n seen mw hc)))))
 
@@ -1722,7 +1722,7 @@
   (let* ((ins (at iv i)) (op (car ins)) (cc0 (at st 3)) (hc-slot (fx+ (fx* ntot 3) 1)) (hc0 (at states hc-slot)))
     (bind (st1 hc1) (xav-amir-fpx-step-hc st ins hc0)
       (let* (((s0a (!vec any)) (if (eq hc1 hc0) states (put states hc-slot hc1)))
-             ((states (!vec any)) (if (and revisit (fx= op 3) (fx= (xav-i1 ins) 5) (fixnump (xav-i2 ins)))
+             ((states (!vec any)) (if (and revisit (or (fx= op 3) (fx= op 142)) (fx= (xav-i1 ins) 5) (fixnump (xav-i2 ins)))
                                     (xav-fpx-mark-mw s0a ntot (xav-i2 ins) 8) s0a)))
         (cond
           ((fx= op 21) states)

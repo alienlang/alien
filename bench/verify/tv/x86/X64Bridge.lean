@@ -1,3 +1,5 @@
+-- @alien-proof: pinned-model
+-- @alien-diff-harness: bench/verify/tv/x86/check-x64-tv-parity.aln
 /-
   Alien Translation Validation: Layer-3A Concrete x86-64 ELF64 Stage-3 Bridge
   ===========================================================================
@@ -502,7 +504,7 @@ private def stackOpOfInst : X64Inst → StackOp
     if m.base == Reg64.rsp then .writeRspMem (signExtend32ToInt m.disp.toNat) 1
     else if m.base == Reg64.rbp then .writeRbpMem (signExtend32ToInt m.disp.toNat) 1
     else .none
-  | .movSIBStore64 m _ | .movSIBStore32 m _ | .movSIBStore8 m _ | .aluIdxMR64 _ m _ =>
+  | .movSIBStore64 m _ | .movSIBStore32 m _ | .movSIBStore16 m _ | .movSIBStore8 m _ | .aluIdxMR64 _ m _ =>
     if m.base == Reg64.rsp || m.base == Reg64.rbp then .writeRspSib else .none
   | .aluRR64 op d _ =>
     match op with
@@ -1171,7 +1173,7 @@ private def checkWrSlowInst : X64Inst → Bool
   | .jccRel8 _ _ | .jccRel32 _ _ | .jmpRel8 _ | .jmpRel32 _ | .ret | .nop _ => true
   -- Explicitly FORBIDDEN: ALL memory stores, ALL `gs:[*]` stores, stack ops, calls, indirect jumps, `div32`, `pause`
   | .movMR64 _ _ | .movMR32 _ _ | .movMR16 _ _ | .movMR8 _ _ | .movMI64 _ _
-  | .movSIBStore64 _ _ | .movSIBStore32 _ _ | .movSIBStore8 _ _ | .movRipStore _ _
+  | .movSIBStore64 _ _ | .movSIBStore32 _ _ | .movSIBStore16 _ _ | .movSIBStore8 _ _ | .movRipStore _ _
   | .aluIdxMR64 _ _ _ | .gsStore64 _ _ | .gsStoreImm64 _ _
   | .pushReg _ | .popReg _ | .pushImm8 _ | .pushImm32 _ | .leave
   | .callRel32 _ | .callReg _ | .jmpReg _ | .div32 _ | .pause => false
@@ -2157,7 +2159,7 @@ private def stepInitNonTerm (initDataIdx : InitDataIndex) (pc : BitVec 64) (len 
   | .movMR8  addr _ => stepInitFrameStore st addr 1
   -- Explicitly FORBIDDEN stores: ALL `gs:[*]` writes, ALL SIB/RMW stores
   | .gsStore64 _ _ | .gsStoreImm64 _ _
-  | .movSIBStore64 _ _ | .movSIBStore32 _ _ | .movSIBStore8 _ _
+  | .movSIBStore64 _ _ | .movSIBStore32 _ _ | .movSIBStore16 _ _ | .movSIBStore8 _ _
   | .aluIdxMR64 _ _ _ => none
   -- Pure register-writing ALU / moves / loads / address computations / bit-ops / shifts
   | .movRR32 d _ | .movImm32Z d _ | .movImmSext32 d _ | .movImm64 d _
@@ -2742,7 +2744,7 @@ def x64ReadsReg (r : Reg64) (ins : X64Inst) : Bool :=
   | .movMR64 a s | .movMR32 a s | .movMR16 a s | .movMR8 a s => a.base == r || s == r
   | .movSIBLoad64 _ a | .movSIBLoad32 _ a | .movZX8SIB64 _ a | .movZX16SIB64 _ a
   | .movSXDSIB64 _ a | .leaSIB64 _ a | .leaSIB32 _ a => a.base == r || a.idx == r
-  | .movSIBStore64 a s | .movSIBStore32 a s | .movSIBStore8 a s | .aluIdxMR64 _ a s =>
+  | .movSIBStore64 a s | .movSIBStore32 a s | .movSIBStore16 a s | .movSIBStore8 a s | .aluIdxMR64 _ a s =>
     a.base == r || a.idx == r || s == r
   | .cqo => r == Reg64.rax
   | .leave => r == Reg64.rbp
@@ -2986,6 +2988,13 @@ def checkMemWrite (fn : X64MirFn) (st : BlockExecState) (ins : X64Inst) :
       if checkHeapSibBound st a 4 bound 0 then some (st.fs, st.stackInit, st.extraSafe, st.savedCalleeRegs, st.prov) else none
     | .rawHeapPtrInit bound =>
       if checkHeapSibBound st a 4 bound 8 then some (st.fs, st.stackInit, st.extraSafe, st.savedCalleeRegs, st.prov) else none
+    | _ => none
+  | .movSIBStore16 a _ =>
+    match provGet st.prov a.base with
+    | .rawHeapPtrUninit bound =>
+      if checkHeapSibBound st a 2 bound 0 then some (st.fs, st.stackInit, st.extraSafe, st.savedCalleeRegs, st.prov) else none
+    | .rawHeapPtrInit bound =>
+      if checkHeapSibBound st a 2 bound 8 then some (st.fs, st.stackInit, st.extraSafe, st.savedCalleeRegs, st.prov) else none
     | _ => none
   | .movSIBStore8 a _ =>
     match provGet st.prov a.base with
@@ -5992,7 +6001,7 @@ private theorem stepAlignedInst_store_writesMem_ok (symIdx : SymIndex) (symTbl :
     (h : stepAlignedInst symIdx symTbl prof fn wit st0 step nextStep? = some st1)
     (hStore : match step.elfIns with
       | .movMR64 .. | .movMR32 .. | .movMR16 .. | .movMR8 .. | .movMI64 ..
-      | .movSIBStore64 .. | .movSIBStore32 .. | .movSIBStore8 .. | .aluIdxMR64 ..
+      | .movSIBStore64 .. | .movSIBStore32 .. | .movSIBStore16 .. | .movSIBStore8 .. | .aluIdxMR64 ..
       | .gsStore64 .. | .gsStoreImm64 .. | .movRipStore .. => True
       | _ => False) :
     ∃ res, checkMemWrite fn st0 step.elfIns = some res := by
@@ -7255,20 +7264,13 @@ private theorem stepX64_congr_flags (hw : CpuFeatures) (ins : X64Inst) (len : Na
       | (cases mem.readU16 (isStackBase a.base) ((regs a.base).val + ((regs a.idx).val <<< a.sc.toNat) + BitVec.signExtend 64 a.disp) <;> first | rfl | exact hFlPres _ _ rfl rfl rfl rfl rfl)
       | (cases mem.readU8  (isStackBase a.base) ((regs a.base).val + ((regs a.idx).val <<< a.sc.toNat) + BitVec.signExtend 64 a.disp) <;> first | rfl | exact hFlPres _ _ rfl rfl rfl rfl rfl)
       | exact hFlPres _ _ rfl rfl rfl rfl rfl
-  | movSIBStore64 a s =>
-    dsimp only [stepX64, evalSibDisp]; cases (regs s).isDefined <;> simp only [↓reduceIte, Bool.not_true, Bool.not_false, Bool.false_eq_true]
-    · trivial
-    · cases ((regs a.base).isDefined && (regs a.idx).isDefined) <;> simp only [↓reduceIte, Bool.false_eq_true]
-      · trivial
-      · cases mem.writeBytes _ _ _ <;> first | rfl | exact hFlPres _ _ rfl rfl rfl rfl rfl
-  | movSIBStore32 a s =>
-    dsimp only [stepX64, evalSibDisp]; cases (regs s).isLow32Defined <;> simp only [↓reduceIte, Bool.not_true, Bool.not_false, Bool.false_eq_true]
-    · trivial
-    · cases ((regs a.base).isDefined && (regs a.idx).isDefined) <;> simp only [↓reduceIte, Bool.false_eq_true]
-      · trivial
-      · cases mem.writeBytes _ _ _ <;> first | rfl | exact hFlPres _ _ rfl rfl rfl rfl rfl
-  | movSIBStore8 a s =>
-    dsimp only [stepX64, evalSibDisp]; cases (regs s).isLow8Defined <;> simp only [↓reduceIte, Bool.not_true, Bool.not_false, Bool.false_eq_true]
+  | movSIBStore64 a s | movSIBStore32 a s | movSIBStore16 a s | movSIBStore8 a s =>
+    dsimp only [stepX64, evalSibDisp]
+    first
+    | (cases (regs s).isDefined <;> simp only [ite_true, ite_false, eq_self, Bool.not_true, Bool.not_false, Bool.false_eq_true])
+    | (cases (regs s).isLow32Defined <;> simp only [ite_true, ite_false, eq_self, Bool.not_true, Bool.not_false, Bool.false_eq_true])
+    | (cases (regs s).isLow16Defined <;> simp only [ite_true, ite_false, eq_self, Bool.not_true, Bool.not_false, Bool.false_eq_true])
+    | (cases (regs s).isLow8Defined <;> simp only [ite_true, ite_false, eq_self, Bool.not_true, Bool.not_false, Bool.false_eq_true])
     · trivial
     · cases ((regs a.base).isDefined && (regs a.idx).isDefined) <;> simp only [↓reduceIte, Bool.false_eq_true]
       · trivial
@@ -7553,13 +7555,14 @@ private theorem stepX64_congr_r11 (hw : CpuFeatures) (ins : X64Inst) (len : Nat)
       | (cases mem.readU16 (isStackBase a.base) ((regs2 a.base).val + ((regs2 a.idx).val <<< a.sc.toNat) + BitVec.signExtend 64 a.disp) <;> first | rfl | exact hSet1 d _ _ _ _)
       | (cases mem.readU8  (isStackBase a.base) ((regs2 a.base).val + ((regs2 a.idx).val <<< a.sc.toNat) + BitVec.signExtend 64 a.disp) <;> first | rfl | exact hSet1 d _ _ _ _)
       | exact hSet1 d _ _ _ _
-  | movSIBStore64 a s | movSIBStore32 a s | movSIBStore8 a s =>
+  | movSIBStore64 a s | movSIBStore32 a s | movSIBStore16 a s | movSIBStore8 a s =>
     obtain ⟨hbiF, hsF⟩ := hOrF _ _ hNoR11; obtain ⟨hbF, hiF⟩ := hOrF _ _ hbiF
     have hb := hNe a.base hbF; have hi := hNe a.idx hiF; have hs := hNe s hsF
     dsimp only [stepX64, evalSibDisp]; simp only [hb, hi, hs]
     first
     | (cases (regs2 s).isDefined <;> simp only [↓reduceIte, Bool.not_true, Bool.not_false, Bool.false_eq_true])
     | (cases (regs2 s).isLow32Defined <;> simp only [↓reduceIte, Bool.not_true, Bool.not_false, Bool.false_eq_true])
+    | (cases (regs2 s).isLow16Defined <;> simp only [ite_true, ite_false, eq_self, Bool.not_true, Bool.not_false, Bool.false_eq_true])
     | (cases (regs2 s).isLow8Defined <;> simp only [↓reduceIte, Bool.not_true, Bool.not_false, Bool.false_eq_true])
     · trivial
     · cases ((regs2 a.base).isDefined && (regs2 a.idx).isDefined) <;> simp only [↓reduceIte, Bool.false_eq_true]
@@ -8192,6 +8195,8 @@ theorem stepX64_no_ub (prof hw : CpuFeatures) (abs : BlockExecState) (ins : X64I
       dsimp only [stepX64]; rw [hAll s, hSD a]; dsimp only; cases st.mem.writeBytes _ _ _ <;> simp
     | movSIBStore32 a s =>
       dsimp only [stepX64]; rw [hL32 s, hSD a]; dsimp only; cases st.mem.writeBytes _ _ _ <;> simp
+    | movSIBStore16 a s =>
+      dsimp only [stepX64]; rw [hL16 s, hSD a]; dsimp only; cases st.mem.writeBytes _ _ _ <;> simp
     | movSIBStore8 a s =>
       dsimp only [stepX64]; rw [hL8 s, hSD a]; dsimp only; cases st.mem.writeBytes _ _ _ <;> simp
     | movRipLoad _ _ => dsimp only [stepX64]; cases st.mem.readU64 false _ <;> simp
@@ -8342,13 +8347,13 @@ private theorem checkTcStoreTransfer_allowed (ins : X64Inst) (off width : Nat)
   rename_i _ hAllow
   cases hc : tcIntervalAllowed off width <;> simp_all
 
-/-- Single unified lemma: every instruction outside the 17 memory/TC store/push/call opcodes
+/-- Single unified lemma: every instruction outside the 18 memory/TC store/push/call opcodes
     leaves `st.mem` completely unchanged on `.ok m'`. -/
 private theorem stepX64_nonstore_preserves_mem (hw : CpuFeatures) (ins : X64Inst) (len : Nat)
     (st m' : X64State)
     (hNonStore : match ins with
       | .movMR64 .. | .movMR32 .. | .movMR16 .. | .movMR8 .. | .movMI64 ..
-      | .movSIBStore64 .. | .movSIBStore32 .. | .movSIBStore8 .. | .aluIdxMR64 ..
+      | .movSIBStore64 .. | .movSIBStore32 .. | .movSIBStore16 .. | .movSIBStore8 .. | .aluIdxMR64 ..
       | .movRipStore .. | .callRel32 .. | .callReg .. | .pushReg .. | .pushImm8 .. | .pushImm32 ..
       | .gsStore64 .. | .gsStoreImm64 .. => False
       | _ => True)
@@ -8364,12 +8369,12 @@ private theorem stepX64_nonstore_preserves_mem (hw : CpuFeatures) (ins : X64Inst
             (split at hOk <;> first | (cases hOk; rfl) | cases hOk |
               (split at hOk <;> first | (cases hOk; rfl) | cases hOk)))))
 
-/-- Unified characterization for the 14 linear-memory `writeBytes` instructions. -/
+/-- Unified characterization for the 15 linear-memory `writeBytes` instructions. -/
 private theorem stepX64_writeBytes_only_bytes (hw : CpuFeatures) (ins : X64Inst) (len : Nat)
     (st m' : X64State)
     (hWb : match ins with
       | .movMR64 .. | .movMR32 .. | .movMR16 .. | .movMR8 .. | .movMI64 ..
-      | .movSIBStore64 .. | .movSIBStore32 .. | .movSIBStore8 .. | .aluIdxMR64 ..
+      | .movSIBStore64 .. | .movSIBStore32 .. | .movSIBStore16 .. | .movSIBStore8 .. | .aluIdxMR64 ..
       | .movRipStore .. | .callRel32 .. | .callReg .. | .pushReg .. | .pushImm8 .. | .pushImm32 .. => True
       | _ => False)
     (hOk : stepX64 hw st ins len = .ok m') :
@@ -8463,7 +8468,7 @@ theorem stepX64_preserves_jit_zero
         exact ⟨(writeTc64_disjoint_preserves_readTc64 st.mem m1 off 296#32 _ hW hLt (by decide) hDisj296).trans h296,
                (writeTc64_disjoint_preserves_readTc64 st.mem m1 off 304#32 _ hW hLt (by decide) hDisj304).trans h304⟩
   | movMR64 _ _ | movMR32 _ _ | movMR16 _ _ | movMR8 _ _ | movMI64 _ _
-  | movSIBStore64 _ _ | movSIBStore32 _ _ | movSIBStore8 _ _ | aluIdxMR64 _ _ _
+  | movSIBStore64 _ _ | movSIBStore32 _ _ | movSIBStore16 _ _ | movSIBStore8 _ _ | aluIdxMR64 _ _ _
   | movRipStore _ _ | callRel32 _ | callReg _ | pushReg _ | pushImm8 _ | pushImm32 _ =>
     rw [hi] at hOk
     obtain ⟨stk, ea, bs, hW⟩ := stepX64_writeBytes_only_bytes hw _ aStep.len st m' trivial hOk
@@ -8490,7 +8495,7 @@ theorem stepX64_preserves_rx (img : Elf64Image) (hw : CpuFeatures) (ins : X64Ins
     ∀ a : BitVec 64, elfBaseVA ≤ a.toNat → a.toNat < img.rxMappedEndVA → m'.mem.bytes a = img.readImageByte a := by
   cases ins with
   | movMR64 _ _ | movMR32 _ _ | movMR16 _ _ | movMR8 _ _ | movMI64 _ _
-  | movSIBStore64 _ _ | movSIBStore32 _ _ | movSIBStore8 _ _ | aluIdxMR64 _ _ _
+  | movSIBStore64 _ _ | movSIBStore32 _ _ | movSIBStore16 _ _ | movSIBStore8 _ _ | aluIdxMR64 _ _ _
   | movRipStore _ _ | callRel32 _ | callReg _ | pushReg _ | pushImm8 _ | pushImm32 _ =>
     obtain ⟨stk, ea, bs, hW⟩ := stepX64_writeBytes_only_bytes hw _ len st m' trivial hOk
     intro a h1 h2
@@ -8832,6 +8837,32 @@ theorem stepX64_preserves_rwConst
       cases hW : st.mem.writeBytes (isStackBase a.base) ((st.regs a.base).val + ((st.regs a.idx).val <<< a.sc.toNat) + BitVec.signExtend 64 a.disp) (encodeU32LE ((st.regs s).val.extractLsb' 0 32)) with
       | error _ => rw [hW] at hOk; cases hOk
       | ok m1 => rw [hW] at hOk; cases hOk; exact rwConst_sib_store_ok img symTbl dataSpec hw abs st hMatch a 4 _ m1 bnd 8 (by simp [encodeU32LE]) (Or.inr hPv) hSib hW
+    | _ => simp only [hPv] at hCM; cases hCM
+  | movSIBStore16 a s =>
+    cases stepAlignedInst_store_writesMem_ok symIdx symTbl prof fn wit abs abs1 aStep nextStep? hStep (by rw [hi]; trivial) with
+    | intro _ hCM =>
+    rw [hi] at hCM hOk; dsimp only [checkMemWrite] at hCM
+    cases hPv : provGet abs.prov a.base with
+    | rawHeapPtrUninit bnd =>
+      simp only [hPv, Option.ite_none_right_eq_some] at hCM
+      cases hCM with
+      | intro hSib _ =>
+      dsimp only [stepX64, evalSibDisp] at hOk
+      cases hs : (st.regs s).isLow16Defined <;> simp only [hs, Bool.not_true, Bool.not_false, Bool.false_eq_true, ite_true, ite_false, eq_self] at hOk; . cases hOk
+      cases hbi : ((st.regs a.base).isDefined && (st.regs a.idx).isDefined) <;> simp only [hbi, Bool.false_eq_true, ite_true, ite_false, eq_self] at hOk; . cases hOk
+      cases hW : st.mem.writeBytes (isStackBase a.base) ((st.regs a.base).val + ((st.regs a.idx).val <<< a.sc.toNat) + BitVec.signExtend 64 a.disp) (encodeU16LE ((st.regs s).val.extractLsb' 0 16)) with
+      | error _ => rw [hW] at hOk; cases hOk
+      | ok m1 => rw [hW] at hOk; cases hOk; exact rwConst_sib_store_ok img symTbl dataSpec hw abs st hMatch a 2 _ m1 bnd 0 (by simp [encodeU16LE]) (Or.inl hPv) hSib hW
+    | rawHeapPtrInit bnd =>
+      simp only [hPv, Option.ite_none_right_eq_some] at hCM
+      cases hCM with
+      | intro hSib _ =>
+      dsimp only [stepX64, evalSibDisp] at hOk
+      cases hs : (st.regs s).isLow16Defined <;> simp only [hs, Bool.not_true, Bool.not_false, Bool.false_eq_true, ite_true, ite_false, eq_self] at hOk; . cases hOk
+      cases hbi : ((st.regs a.base).isDefined && (st.regs a.idx).isDefined) <;> simp only [hbi, Bool.false_eq_true, ite_true, ite_false, eq_self] at hOk; . cases hOk
+      cases hW : st.mem.writeBytes (isStackBase a.base) ((st.regs a.base).val + ((st.regs a.idx).val <<< a.sc.toNat) + BitVec.signExtend 64 a.disp) (encodeU16LE ((st.regs s).val.extractLsb' 0 16)) with
+      | error _ => rw [hW] at hOk; cases hOk
+      | ok m1 => rw [hW] at hOk; cases hOk; exact rwConst_sib_store_ok img symTbl dataSpec hw abs st hMatch a 2 _ m1 bnd 8 (by simp [encodeU16LE]) (Or.inr hPv) hSib hW
     | _ => simp only [hPv] at hCM; cases hCM
   | movSIBStore8 a s =>
     have ⟨_, hCM⟩ := stepAlignedInst_store_writesMem_ok symIdx symTbl prof fn wit abs abs1 aStep nextStep? hStep (by rw [hi]; trivial)
@@ -9292,7 +9323,7 @@ private theorem stepX64_untouched_reg (hw : CpuFeatures) (ins : X64Inst) (len : 
   | cmpMI16_i8 _ _ | cmpMI16_i16 _ _ | cmpMI8 _ _
   | testRI8 _ _ | testRI32 _ _ | btRR64 _ _ | btRI64 _ _ | gsCmpStk _
   | movMR64 _ _ | movMR32 _ _ | movMR16 _ _ | movMR8 _ _ | movMI64 _ _
-  | movSIBStore64 _ _ | movSIBStore32 _ _ | movSIBStore8 _ _ | aluIdxMR64 _ _ _
+  | movSIBStore64 _ _ | movSIBStore32 _ _ | movSIBStore16 _ _ | movSIBStore8 _ _ | aluIdxMR64 _ _ _
   | movRipStore _ _ | gsStore64 _ _ | gsStoreImm64 _ _ | jccRel8 _ _ | jccRel32 _ _ =>
     dsimp only [stepX64] at hOk
     repeat (any_goals first | (cases hOk <;> rfl) | (split at hOk))
@@ -10792,6 +10823,22 @@ private theorem stepX64_memWrite_preserves_protected
       | ok mem' =>
         rw [hW] at hOk; cases hOk
         exact hProtected stk _ _ mem' hW (fun k hk => hSibDisj a 4 ea stk (by omega) (by omega) hEv hMemOk k (by rw [hLen32] at hk; exact hk))
+  | movSIBStore16 a src =>
+    unfold checkMemWrite at hMemOk; dsimp only at hMemOk
+    dsimp only [stepX64] at hOk
+    split at hOk; . cases hOk
+    cases hEv : evalSibDisp st a with
+    | none => rw [hEv] at hOk; cases hOk
+    | some p =>
+      rw [hEv] at hOk
+      cases p with
+      | mk ea stk =>
+      dsimp only at hOk
+      cases hW : st.mem.writeBytes stk ea (encodeU16LE ((st.regs src).val.extractLsb' 0 16)) with
+      | error _ => rw [hW] at hOk; cases hOk
+      | ok mem' =>
+        rw [hW] at hOk; cases hOk
+        exact hProtected stk _ _ mem' hW (fun k hk => hSibDisj a 2 ea stk (by omega) (by omega) hEv hMemOk k (by rw [hLen16] at hk; exact hk))
   | movSIBStore8 a src =>
     unfold checkMemWrite at hMemOk; dsimp only at hMemOk
     dsimp only [stepX64] at hOk
@@ -11469,6 +11516,7 @@ private theorem checkMemWrite_prov_sub (fn : X64MirFn) (abs : BlockExecState) (i
         (some (BitVec.signExtend 64 imm32)) none hMW
     | movSIBStore64 a _ => exact hHandleSib a 8 hMW
     | movSIBStore32 a _ => exact hHandleSib a 4 hMW
+    | movSIBStore16 a _ => exact hHandleSib a 2 hMW
     | movSIBStore8 a _ => exact hHandleSib a 1 hMW
     | aluIdxMR64 _ a _ => exact hHandleSib a 8 hMW
     | gsStore64 off src =>
@@ -11631,6 +11679,7 @@ private theorem checkMemWrite_preserves_frame (fn : X64MirFn) (abs : BlockExecSt
       (some (BitVec.signExtend 64 imm32)) none hMW
   | movSIBStore64 a _ => exact hHandleSibF a 8 hMW
   | movSIBStore32 a _ => exact hHandleSibF a 4 hMW
+  | movSIBStore16 a _ => exact hHandleSibF a 2 hMW
   | movSIBStore8 a _ => exact hHandleSibF a 1 hMW
   | aluIdxMR64 _ a _ => exact hHandleSibF a 8 hMW
   | gsStore64 off src =>
@@ -11684,7 +11733,7 @@ private theorem stepX64_untouched_rsp (hw : CpuFeatures) (ins : X64Inst) (len : 
   | cmpMI16_i8 _ _ | cmpMI16_i16 _ _ | cmpMI8 _ _
   | testRI8 _ _ | testRI32 _ _ | btRR64 _ _ | btRI64 _ _ | gsCmpStk _
   | movMR64 _ _ | movMR32 _ _ | movMR16 _ _ | movMR8 _ _ | movMI64 _ _
-  | movSIBStore64 _ _ | movSIBStore32 _ _ | movSIBStore8 _ _ | aluIdxMR64 _ _ _
+  | movSIBStore64 _ _ | movSIBStore32 _ _ | movSIBStore16 _ _ | movSIBStore8 _ _ | aluIdxMR64 _ _ _
   | movRipStore _ _ | gsStore64 _ _ | gsStoreImm64 _ _ | jccRel8 _ _ | jccRel32 _ _ =>
     dsimp only [stepX64] at hOk
     repeat (any_goals first | (cases hOk <;> rfl) | (split at hOk))

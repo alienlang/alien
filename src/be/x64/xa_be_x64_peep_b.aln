@@ -624,10 +624,12 @@
         ((or (xa-be-x64-sp-mentions-reg-p ins 5) (xa-be-x64-sp-mentions-reg-p ins 4)) nil)
         (t (xa-be-x64-sp-scan-rbp (cdr xs) bad-m offs-m))))))
 
-;; True when `ins` uses GPR `r` in any explicit operand position (conservative `t` on unknown ops).
+;; True when `ins` uses GPR `r` in any explicit operand position (conservative `t` on unknown ops and `rt_err_i64_r*`).
 (def- xa-be-x64-sp-mentions-reg-p (ins r)
   (case (car ins)
-    ((0 5 6 7 8 9 20 21 50 51 52 75 186 191 267) nil)
+    ((0 20 21 50 51 52 75 186 191 267) nil)
+    ((5 6) (and (stringp (nth 2 ins)) (string-eq-at (nth 2 ins) 0 "rt_err_i64_r")))
+    ((7 8 9) (and (stringp (nth 1 ins)) (string-eq-at (nth 1 ins) 0 "rt_err_i64_r")))
     ((1 2 14 22 23 24 25 26 27 28 29 30 37 38 56 69 77 78 135 139 143 163 189 245 261 279 280 281 282 283 284 288 388 405)
      (or (fx= (nth 1 ins) r) (fx= (nth 2 ins) r)))
     ((3 39 72 73 74 136 144 146 147 440 441 442 443 444 445 446) (or (fx= (nth 1 ins) r) (fx= (nth 3 ins) r)))
@@ -1203,7 +1205,8 @@
                 (xa-be-x64-sp-reg-dead-bfs v n lbl-m r save-off-m rest vis1)
                 nil))
              ((and (or (fx= op 7) (fx= op 8) (fx= op 9)) (xa-be-x64-noreturn-rt-p (nth 1 ins)))
-              (xa-be-x64-sp-reg-dead-bfs v n lbl-m r save-off-m rest vis1))
+              (if (string-eq-at (nth 1 ins) 0 "rt_err_i64_r") nil
+                (xa-be-x64-sp-reg-dead-bfs v n lbl-m r save-off-m rest vis1)))
              ((or (fx= op 7) (fx= op 8))
               (let ((tgt (if (has lbl-m (nth 1 ins)) (get lbl-m (nth 1 ins)) -1)))
                 (if (fx< tgt 0) nil
@@ -1211,7 +1214,7 @@
              ((or (fx= op 5) (fx= op 6))
               (let ((tgt (nth 2 ins)))
                 (cond
-                  ((xa-be-x64-noreturn-rt-p tgt)
+                  ((and (xa-be-x64-noreturn-rt-p tgt) (not (string-eq-at tgt 0 "rt_err_i64_r")))
                    (xa-be-x64-sp-reg-dead-bfs v n lbl-m r save-off-m (cons (fx+ i 1) rest) vis1))
                   ((has lbl-m tgt)
                    (xa-be-x64-sp-reg-dead-bfs v n lbl-m r save-off-m (cons (get lbl-m tgt) (cons (fx+ i 1) rest)) vis1))

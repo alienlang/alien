@@ -1,3 +1,5 @@
+-- @alien-proof: pinned-model
+-- @alien-diff-harness: bench/verify/tv/x86/check-x64-tv-parity.aln
 /-
   X64Decode.lean -- Clean-room Lean 4.36.0 (Init-only) ByteTree and canonical x86-64 decoder.
 
@@ -274,8 +276,11 @@ def decodeGS : List UInt8 → Option (X64Inst × Nat)
 /-- Decode `0x66` operand-size-prefixed body after optional REX. -/
 def decode66Body (hasRex : Bool) (rx : Rex) (pfxLen : Nat) : List UInt8 → Option (X64Inst × Nat)
   | 0x89 :: tail =>
-    if rx.w || rx.x || (hasRex && !rx.r && !rx.b) then none else match decodeMemTail false rx.b tail with
-    | some (regLo, .baseDisp a, mLen, _) => some (.movMR16 a (Reg64.ofHiLo rx.r regLo), pfxLen + 1 + mLen) | _ => none
+    if rx.w || (hasRex && !rx.r && !rx.x && !rx.b) then none else match decodeMemTail rx.x rx.b tail with
+    | some (regLo, .baseDisp a, mLen, _) =>
+      if rx.x then none else some (.movMR16 a (Reg64.ofHiLo rx.r regLo), pfxLen + 1 + mLen)
+    | some (regLo, .sibDisp a, mLen, _) => some (.movSIBStore16 a (Reg64.ofHiLo rx.r regLo), pfxLen + 1 + mLen)
+    | none => none
   | 0x83 :: tail =>
     if rx.w || rx.x || rx.r || (hasRex && !rx.b) then none else match decodeMemTail false rx.b tail with
     | some (7#3, .baseDisp a, mLen, i0 :: _) => some (.cmpMI16_i8 a (BitVec.ofNat 8 i0.toNat), pfxLen + 1 + mLen + 1)

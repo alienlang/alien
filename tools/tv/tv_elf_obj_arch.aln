@@ -179,13 +179,13 @@
   ;; Missing/unreadable shards return `'infra` (exit 3); hash mismatches fail closed `'reject` (exit 1).
   (def- tmpl-shard-sha-pin ((nm str)) -> str
     (cond
-      ((equal nm "core") "54b08c2d8213e34bcd70e14b1e676d9dd7661f8ac618f9cf180ba681e2d3763e")
-      ((equal nm "num")  "6f1130f43ac5dc97c0bd855d20c7291ea24c6ea6e93e61bd98b3e78526ad12c8")
-      ((equal nm "data") "dee770d7f3bb87af9a4c34d391bb0f3e65f75b3fa713569808d4ca39ec3087df")
-      ((equal nm "sys")  "ed9fc92eaa0a9b011720bb1cafa904fcf2c4a33cf7997e865ca58e7a042a6e14")
+      ((equal nm "core") "24920ba47b2d2d8b1232e7ef31c05bee99877af1375f165cfb5cd7ec0fe54e40")
+      ((equal nm "num")  "da6fdb0c1755020427e71e29a3f00b68ae1f4dff1819d0ca8b598ff60a93d08a")
+      ((equal nm "data") "74e77538c39e916f6e86d0643656e0f44cd33c2d043b1a55325a8161a40c6dd6")
+      ((equal nm "sys")  "0b2132257f199183feb69ad7ec206d7160c22783239ec284fff02bae636c256b")
       ((equal nm "sb")   "aadc1552a9d899607589f8bb671bb60eb067f82834baf83da98adfa08780cb7d")
-      ((equal nm "par")  "a74d188d80dca7550c93b40edde21dee58cfc4b7a22d8000fd6cb8b966d46261")
-      ((equal nm "pal")  "d49dbff72b15a7d9fce296ebc9d5c897353e5d6dd144355ccd3a25577d1b07eb")
+      ((equal nm "par")  "1ef01e24638e8cf7df05cb728d73051851188cdfa5bf359f43d698a89d1212f3")
+      ((equal nm "pal")  "859baf55c1e8f1a288ce128d5d5b8ee846384762f4c9caed4e21704113c2b6fe")
       (t "")))
 
   (def tmpl-shards-pinned-sha256 () -> str

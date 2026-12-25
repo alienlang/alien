@@ -268,11 +268,11 @@
     (wac-width o "rt_pal_sys_futex" "rt_acr_win_futex" "4d89c841b904000000")
     (wac-width o "rt_acr_win_sys_futex" "rt_acr_win_futex" "4d89c841b908000000")
     (wac-check (wac-at text (wac-start o "rt_acr_win_snapshot") "4883fe080f84030000008b07c3488b07c3") "DWORD/QWORD snapshot")
-    ;; WAIT_BITSET_PRIVATE (137) skips relative conversion. Both routes forward the original width.
-    (let* ((rel (wac-edge o "rt_acr_win_futex" relative 233 nil)) (abs-pc (wac-target text (- rel 13))))
-      (wac-check (and (wac-at text (- rel 22) "4881fe890000000f84") (= abs-pc (+ rel 5))
-                      (wac-at text (- rel 9) "4889c64889ca4c89c9") (wac-at text abs-pc "4889c64889ca4c89c9")
-                      (wac-edge-at o (+ abs-pc 9) 233 (get (at o 1) until))) "absolute deadline dispatch"))
+    ;; WAIT_BITSET_PRIVATE (137) skips relative conversion; ns already sits in rdx, and both routes forward width.
+    (let* ((rel (wac-edge o "rt_acr_win_futex" relative 233 nil)) (abs-pc (wac-target text (- rel 10))))
+      (wac-check (and (wac-at text (- rel 29) "48baffffffffffffff7f4881fe890000000f84") (= abs-pc (+ rel 5))
+                      (wac-at text (- rel 6) "4889c64c89c9") (wac-at text abs-pc "4889c64c89c9")
+                      (wac-edge-at o (+ abs-pc 6) 233 (get (at o 1) until))) "absolute deadline dispatch"))
     (let ((base (wac-edge o relative "rt_acr_now_ns" 232 nil)) (tail (wac-edge o relative until 233 nil)))
       ;; Saturating addition: compare the interval to INT64_MAX - now and select now + ns or the cap.
       (wac-check (and (< base tail) (wac-at text (+ base 5) "48b9ffffffffffffff7f4829c1")

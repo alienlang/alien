@@ -2816,7 +2816,7 @@
   (if (null vs) sp
     (let* ((v (car vs)) (u (get ptr-m (cat "ubv:" v))) (lk (if (pairp u) (get lbb (car u)) nil)))
       (xa-air-r2rb-export-ubv (cdr vs) ptr-m lbb
-        (if (null lk) sp (put (put (put sp (cat "ub|" v) (cons lk (cdr u))) (cat v "@ge0") t) (cat "f57u|" v) t))))))
+        (if (null lk) sp (put (put (put sp (cons 'ub v) (cons lk (cdr u))) (cons 'ge0 v) t) (cons 'f57u v) t))))))
 ;; True when `0 <= idx <= hi` (`hi = len - W`) is proven by `xa-air-opt-dp-eff-ub` in `ptr-m`.
 (def- xa-air-r2rb-span-ok-p (idx hi ptr-m def-m len-m) -> bool
   (let* ((lb0 (get ptr-m (cat "lb:" hi)))

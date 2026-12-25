@@ -2301,7 +2301,9 @@
         (xa-air-uiv2-wl-emit (cdr ps) (fx+ j 1) hbid body-set blocks idom pc-st valtbl fn pairs alive dead-m av-m dep-m edv only-pos acc)
         (let* ((any-v (xa-air-uiv2-any-val-p (get dep-m pn) alive dead-m (has av-m pn)))
                (rg (xa-air-opt-kb-param-rng (xa-air-v-param-facts p)))
-               (f60-r (cond ((and (pairp rg) (>= (car rg) 0) (<= (cdr rg) 144115188075855871)) (cons 'nn57 pc-st))
+               (f60-r (cond ((and (pairp rg) (>= (car rg) 0) (<= (cdr rg) 1073741823)) (cons 'nn30 pc-st))
+                            ((and (pairp rg) (>= (car rg) 0) (<= (cdr rg) 144115188075855871)) (cons 'nn57 pc-st))
+                            ((and (pairp rg) (>= (car rg) -1073741823) (<= (cdr rg) 1073741823)) (cons 'f30 pc-st))
                             ((and (pairp rg) (>= (car rg) -144115188075855871) (<= (cdr rg) 144115188075855871)) (cons 'f57 pc-st))
                             ((and (pairp rg) (>= (car rg) -288230376151711744) (<= (cdr rg) 288230376151711743)) (cons t pc-st))
                             (t (let ((r (xa-air-uiv2-infer-f60-pc (vec-ref edv j) pn hbid body-set blocks idom pc-st valtbl fn edv)))
@@ -2367,14 +2369,11 @@
                         (i2 (xa-air-mk-i2 un "i64" "l.sar" (xa-air-vop bn) '(imm-i 3))))
                    (xa-air-uiv2-rw-ea (cdr ea) (fx+ j 1) b sel-pos sel-nm valtbl blocks idom (cdr fr2) pidx1 cf-p
                      (cons (xa-air-vop un) acc) (cons i2 (cons i1 adds))))))))))))))
-;; `xa-air-uiv2-apply-hdr` materializes `val` re-tags only in exit/cold blocks that use `p` directly, splits critical
-;; multi-target entry edges onto `uiv2_edg_*` blocks named by the monotonic cursor `edg-nid`, and hoists `l.val.bits(fix)`.
-;; Dominance invariant: `hr`/`hc` inspect only original blocks `hbid`/`body-ks` (0..nb-1) where no trampoline-defined
-;; SSA var appears; `pre-b = idom(hbid)` dominates every original predecessor `b` of `hbid` and thus dominates every
-;; entry trampoline; `rw-blks` does not query `idom`/`euler`; `xa-air-opt-rebuild-fn` refreshes `blkidx`/`valtbl` for `new-blks`.
-
-;; Rewrite header params, prepend `l.shl`, drop `(l.val.bits p)` into `subst`, hoist invariant fixnum bits out of `H`,
-;; and sync entry/signature param facts. Returns `(list fn' f60-1 nid1)`.
+;; Rewrite header params, prepend `l.shl`, drop `(l.val.bits p)` into `subst`, materialize `val` re-tags ONLY inside
+;; exit/cold blocks that use `p` directly, split critical multi-target entry edges onto `uiv2_edg_*` blocks threading
+;; monotonic `edg-nid`, and hoist invariant `l.val.bits(fix)` in `H`. Returns `(list fn' f60-1 nid1)`.
+;; Dominance invariant: `hr`/`hc` inspect only original blocks `0..nb-1`; `pre-b = idom(hbid)` dominates every entry
+;; trampoline; `rw-blks` does not query `idom`/`euler`; `xa-air-opt-rebuild-fn` refreshes `blkidx`/`valtbl` for `new-blks`.
 (def- xa-air-uiv2-apply-hdr (fn (blocks vec) (hbid i64) hname body-set body-ks sel valtbl idom euler f60-m (edg-nid i64))
   (let* ((nb (vec-len blocks)) (sm (xa-air-uiv2-build-sel sel (map) (map) (map) nil f60-m))
          (sel-pos (nth 0 sm)) (sel-nm (nth 1 sm)) (shl-by-p (nth 2 sm)) (prep (nth 3 sm)) (f60-1 (nth 4 sm))

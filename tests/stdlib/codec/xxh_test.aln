@@ -1,0 +1,154 @@
+;;; tests/stdlib/codec/xxh_test.aln -- Exact bit-for-bit XXH64 and XXH64-low regression suite across 0..131072 B, alignments 0..63, seeds, str & u8-vec.
+
+(def- p1 () -> int 11400714785074694791)
+(def- p2 () -> int 14029467366897019727)
+(def- p3 () -> int 1609587929392839161)
+(def- p4 () -> int 9650029242287828579)
+(def- p5 () -> int 2870177450012600261)
+
+;; Reads an unsigned 32-bit little-endian word from s at byte offset p using only byte accesses.
+(def- ref-le32 ((s str) (p i64)) -> i64
+  (fxor (fxor (byte s p) (fxshl (byte s (fx+ p 1)) 8))
+        (fxor (fxshl (byte s (fx+ p 2)) 16) (fxshl (byte s (fx+ p 3)) 24))))
+
+;; Reads an unsigned 64-bit little-endian word from s at byte offset p using only byte accesses.
+(def- ref-le64 ((s str) (p i64)) -> int
+  (u64-or (ref-le32 s p) (u64-shl (ref-le32 s (fx+ p 4)) 32)))
+
+;; Official XXH64 single-lane round: rotl64(acc + inp * P2, 31) * P1.
+(def- ref-round ((acc int) (inp int)) -> int
+  (u64* (u64-rotl (u64+ acc (u64* inp (p2))) 31) (p1)))
+
+;; Official XXH64 accumulator merge round.
+(def- ref-merge ((acc int) (v int)) -> int
+  (u64+ (u64* (u64-xor acc (ref-round 0 v)) (p1)) (p4)))
+
+;; Processes 32-byte stripes [p..end) in the reference XXH64 oracle.
+(def- ref-stripes ((s str) (p i64) (end i64) (v1 int) (v2 int) (v3 int) (v4 int)) -> (pair i64 int)
+  (if (fx> (fx+ p 32) end)
+    (let* ((h0 (u64+ (u64+ (u64-rotl v1 1) (u64-rotl v2 7))
+                     (u64+ (u64-rotl v3 12) (u64-rotl v4 18))))
+           (h1 (ref-merge (ref-merge (ref-merge (ref-merge h0 v1) v2) v3) v4)))
+      (cons p h1))
+    (ref-stripes s (fx+ p 32) end
+      (ref-round v1 (ref-le64 s p))
+      (ref-round v2 (ref-le64 s (fx+ p 8)))
+      (ref-round v3 (ref-le64 s (fx+ p 16)))
+      (ref-round v4 (ref-le64 s (fx+ p 24))))))
+
+;; Processes 8-byte tail words in the reference XXH64 oracle.
+(def- ref-tail8 ((s str) (p i64) (end i64) (h int)) -> (pair i64 int)
+  (if (fx> (fx+ p 8) end)
+    (cons p h)
+    (let* ((k1 (ref-round 0 (ref-le64 s p)))
+           (hn (u64+ (u64* (u64-rotl (u64-xor h k1) 27) (p1)) (p4))))
+      (ref-tail8 s (fx+ p 8) end hn))))
+
+;; Processes 1-byte tail bytes in the reference XXH64 oracle.
+(def- ref-tail1 ((s str) (p i64) (end i64) (h int)) -> int
+  (if (fx>= p end)
+    h
+    (ref-tail1 s (fx+ p 1) end (u64* (u64-rotl (u64-xor h (u64* (byte s p) (p5))) 11) (p1)))))
+
+;; Pure byte-at-a-time XXH64 reference oracle over s[start..end) with arbitrary integer seed.
+(def- ref-xxh64 ((s str) (start i64) (end i64) (seed int)) -> int
+  (let* ((n (fx- end start))
+         (sd (u64 seed))
+         (st (if (fx>= n 32)
+               (ref-stripes s start end
+                 (u64+ (u64+ sd (p1)) (p2))
+                 (u64+ sd (p2))
+                 sd
+                 (u64- sd (p1)))
+               (cons start (u64+ sd (p5)))))
+         (t8 (ref-tail8 s (car st) end (u64+ (cdr st) n)))
+         (p4-pos (car t8))
+         (h4 (if (fx<= (fx+ p4-pos 4) end)
+               (u64+ (u64* (u64-rotl (u64-xor (cdr t8) (u64* (ref-le32 s p4-pos) (p1))) 23) (p2)) (p3))
+               (cdr t8)))
+         (p1-pos (if (fx<= (fx+ p4-pos 4) end) (fx+ p4-pos 4) p4-pos))
+         (ht (ref-tail1 s p1-pos end h4))
+         (a1 (u64* (u64-xor ht (u64-shr ht 33)) (p2)))
+         (a2 (u64* (u64-xor a1 (u64-shr a1 29)) (p3))))
+    (u64-xor a2 (u64-shr a2 32))))
+
+;; Deterministic pseudo-random byte buffer of length n.
+(def- build-str-loop ((i i64) (n i64) (st i64) (sb !strbuf)) -> str
+  (if (fx>= i n)
+    (strbuf-to-str sb)
+    (let ((ns (fxand (fx+ (fx* st 1103515245) 12345) 2147483647)))
+      (build-str-loop (fx+ i 1) n ns (strbuf-push-byte! sb (fxand (fxshr ns 11) 255))))))
+
+;; Copies s[0..n) into a fresh u8-vec.
+(def- str-to-u8-loop ((s str) (i i64) (n i64) (v !u8-vec)) -> u8-vec
+  (if (fx>= i n) v (str-to-u8-loop s (fx+ i 1) n (u8-vec-set v i (byte s i)))))
+
+;; Verifies bytes-xxh64 and bytes-xxh64-low on both str and u8-vec against ref-xxh64, failing closed on mismatch.
+(def- check-span ((s str) (v &u8-vec) (off i64) (n i64) (seed int) (acc int)) -> int
+  (let* ((end (fx+ off n))
+         (want (ref-xxh64 s off end seed))
+         (want-lo (u64-and want 4294967295))
+         (hs64 (bytes-xxh64 s off end seed))
+         (hslo (bytes-xxh64-low s off end seed))
+         (hv64 (bytes-xxh64 v off end seed))
+         (hvlo (bytes-xxh64-low v off end seed)))
+    (if (and (= hs64 want) (= hv64 want) (= hslo want-lo) (= hvlo want-lo))
+      (u64-xor (u64-rotl acc 7) want)
+      (error (cat "XXH64 mismatch at off=" (str off) " n=" (str n) " seed=" (str seed)
+                  " want=" (str want) " hs64=" (str hs64) " hv64=" (str hv64)
+                  " hslo=" (str hslo) " hvlo=" (str hvlo))))))
+
+;; Checks every contiguous length [len-i..max-len] at offset (len-i mod 64) and varied seeds.
+(def- sweep-dense-lens ((s str) (v &u8-vec) (len-i i64) (max-len i64) (seeds (vec int)) (acc int)) -> int
+  (if (fx> len-i max-len)
+    acc
+    (let* ((off (fxand len-i 63))
+           (sd (vec-ref seeds (fxmod len-i (vec-len seeds))))
+           (a1 (check-span s v off len-i sd acc)))
+      (sweep-dense-lens s v (fx+ len-i 1) max-len seeds a1))))
+
+;; Checks all 64 alignments (0..63) for one target length n across rotating seeds.
+(def- sweep-align64 ((s str) (v &u8-vec) (off i64) (n i64) (seeds (vec int)) (acc int)) -> int
+  (if (fx>= off 64)
+    acc
+    (let ((sd (vec-ref seeds (fxmod (fx+ off n) (vec-len seeds)))))
+      (sweep-align64 s v (fx+ off 1) n seeds (check-span s v off n sd acc)))))
+
+;; Runs full 0..63 alignment sweeps across a list of critical chunk/stripe/tail lengths.
+(def- sweep-align-list ((s str) (v &u8-vec) (ns (list i64)) (seeds (vec int)) (acc int)) -> int
+  (if (null ns)
+    acc
+    (sweep-align-list s v (cdr ns) seeds (sweep-align64 s v 0 (car ns) seeds acc))))
+
+;; Checks large lengths up to 131072 across multiple alignments and seeds.
+(def- sweep-large ((s str) (v &u8-vec) (ns (list i64)) (offs (list i64)) (cur-offs (list i64))
+                   (seeds (vec int)) (si i64) (acc int)) -> int
+  (cond
+    ((null ns) acc)
+    ((null cur-offs) (sweep-large s v (cdr ns) offs offs seeds si acc))
+    (t (let ((sd (vec-ref seeds (fxmod si (vec-len seeds)))))
+         (sweep-large s v ns offs (cdr cur-offs) seeds (fx+ si 1)
+           (check-span s v (car cur-offs) (car ns) sd acc))))))
+
+;; Entrypoint verifying official KATs, all lengths 0..580, all alignments 0..63, seeds, and lengths up to 131072.
+(def- run-xxh-suite () -> str
+  (let* ((tot (fx+ 131072 64))
+         (s (build-str-loop 0 tot 987654321 (strbuf-new tot)))
+         (v (str-to-u8-loop s 0 tot (u8-vec-make tot 0)))
+         (seeds (vec 0 1 42 2654435761 -1 2305843009213693953 11400714785074694791 18446744073709551615))
+         (_k0 (if (= (bytes-xxh64 "" 0 0 0) 17241709254077376921) 0 (error "KAT empty seed=0 failed")))
+         (_k1 (if (= (bytes-xxh64 "a" 0 1 0) (ref-xxh64 "a" 0 1 0)) 0 (error "KAT 1B failed")))
+         (a0 (sweep-dense-lens s v 0 580 seeds 0))
+         (a1 (sweep-align-list s v
+               (list 0 1 7 8 15 16 31 32 33 63 64 65 127 128 129 191 192 193
+                     255 256 257 287 288 289 319 320 321 383 384 385 447 448 449 511 512 513 1024 4391)
+               seeds a0))
+         (a2 (sweep-large s v
+               (list 2047 2048 2049 4095 4096 4097 8192 16384 32768 65535 65536 65537
+                     98304 131007 131008 131040 131071 131072)
+               (list 0 1 7 19 31 63) (list 0 1 7 19 31 63) seeds 0 a1)))
+    (cat "XXH64_OK digest=" (str a2))))
+
+(def xa-cli-main () -> i64 !io
+  (print (run-xxh-suite))
+  0)

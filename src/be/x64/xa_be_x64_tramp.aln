@@ -2892,6 +2892,7 @@
           (cond
             ((and (or (fx= op 7) (fx= op 9)) (xa-be-x64-noreturn-rt-p (nth 1 ins)))
              (cond ((or (fx= r 4) (fx= r 5)) nil)
+                   ((and (fx>= (len (nth 1 ins)) 12) (string-eq-at (nth 1 ins) 0 "rt_err_i64_r")) nil)
                    ((and (not (xa-be-x64-noreturn-rt0-p (nth 1 ins))) (or (fx= r 1) (fx= r 2) (fx= r 6) (fx= r 7) (fx= r 8) (fx= r 9))) nil)
                    ((null wl) t)
                    (t (xa-be-x64-pp-hi32-dead-wl-u r (car wl) (cdr wl) seen lt-m single-ret-p f1))))
