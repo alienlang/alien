@@ -1135,6 +1135,13 @@
         (list "--strict-types" "--verify-ir")
         "BENCH_HISTORY_TESTS_PASSED"
         (all-modes))
+      (run-modes repo-dir
+        alien
+        "bench_history_mc_a64 --strict-types --verify-ir"
+        "tests/tooling/bench_history_mc_a64_test.aln"
+        (list "--strict-types" "--verify-ir")
+        "BENCH_HISTORY_MC_A64_PASSED"
+        (all-modes))
       (run-modes-call repo-dir
         alien
         "verify_mutants pure suite"
