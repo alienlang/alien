@@ -26,7 +26,7 @@
   "hardware_legs": {
     "kvm_stage1_boot": {"budget_bytes":458752,"min_us":70151.68,"ok":true,"p50_us":70526.78,"p95_us":71194.99,"peak_working_mem_bytes":149632,"runs":15,"timing_scope":"guest_exec_only"},
     "nor_flash_readback": "not run: no physical SPI-NOR benchmark adapter",
-    "tpm2_hw_commands": "not run in bench-alienboot: live TCG libtpms v0.9+ simulator L1..L11 runs in make verify-alienboot (tests/run_os_keystore_tpm_sim_test.aln); physical discrete TPM hardware pending"
+    "tpm2_hw_commands": "not run in bench-alienboot: live TCG libtpms v0.9+ simulator L1..L11 runs in make verify-alienboot (tests/os/boot/run_os_keystore_tpm_sim_test.aln); physical discrete TPM hardware pending"
   },
   "native_x64": {
     "aosa1_decode_us": {"batch":200,"p50":0.26,"p50_ns":260.59,"p99":0.33,"p99_ns":331.0,"samples":50},

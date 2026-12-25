@@ -535,7 +535,7 @@
              (iv-cts (sh/exec-cmd (list irv "--arch" "aarch64" "--file" ct-p "--ct-check" "adc-ct:1x" "--ct-level" "b") ""))
              (iv-qh (sh/exec-cmd (list irv "--lib-dir" "lib" "--file" "tests/stdlib/math/linalg_test.aln") ""))
              (iv-ym (sh/exec-cmd (list irv "--lib-dir" "lib" "--file" "lib/data/yaml.aln") ""))
-             (iv-hl (sh/exec-cmd (list irv "--lib-dir" "lib" "--file" "tests/run_os_hal_core_test.aln") ""))
+             (iv-hl (sh/exec-cmd (list irv "--lib-dir" "lib" "--file" "tests/os/hal/run_os_hal_core_test.aln") ""))
              (iv-nt (sh/exec-cmd (list irv "--lib-dir" "lib" "--arch" "aarch64" "--file" "lib/num/rational.aln") ""))
              (iv-dr (sh/exec-cmd (list irv "--lib-dir" "lib" "--arch" "aarch64" "--file" "tests/stdlib/math/decimal_rational_test.aln") "")))
         (fx+ f0
@@ -544,7 +544,7 @@
                         "AArch64 CT-check rejects secret-carry adc-ct branch (Level B)" (cat (at iv-cts 1) (at iv-cts 2)))
                     (fx+ (ck (fx= (at iv-qh 0) 0) "standalone x86-64 IRV on tests/stdlib/math/linalg_test.aln (share-cmp-tails lea+tag guard)" (cat (at iv-qh 1) (at iv-qh 2)))
                          (fx+ (ck (fx= (at iv-ym 0) 0) "standalone x86-64 IRV on lib/data/yaml.aln (cse TLS/MV + merge-tails)" (cat (at iv-ym 1) (at iv-ym 2)))
-                              (fx+ (ck (fx= (at iv-hl 0) 0) "standalone x86-64 IRV on tests/run_os_hal_core_test.aln (cse call-arg literal)" (cat (at iv-hl 1) (at iv-hl 2)))
+                              (fx+ (ck (fx= (at iv-hl 0) 0) "standalone x86-64 IRV on tests/os/hal/run_os_hal_core_test.aln (cse call-arg literal)" (cat (at iv-hl 1) (at iv-hl 2)))
                                    (fx+ (ck (fx= (at iv-nt 0) 0) "standalone AArch64 IRV on lib/num/rational.aln (A-CSP parity)" (cat (at iv-nt 1) (at iv-nt 2)))
                                         (ck (fx= (at iv-dr 0) 0) "standalone AArch64 IRV on tests/stdlib/math/decimal_rational_test.aln (bigint + A-CSP parity)" (cat (at iv-dr 1) (at iv-dr 2))))))))))))))
 

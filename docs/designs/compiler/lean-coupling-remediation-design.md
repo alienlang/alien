@@ -1415,7 +1415,7 @@ clients import the smaller foundation and all original live obligations still pa
 **DELETE** (116 lines). Anchor: `kernel_never_acquires_vault_store` at line 76.
 
 - Target: `lib/os/vault_broker.aln`.
-- Existing check: `tests/os/run_os_vault_broker_test.aln`.
+- Existing check: `tests/os/vault/run_os_vault_broker_test.aln`.
 - Stalled flush and lock-fence cases exist. The lock DAG proves its declared order, not runtime acquisition.
   Add interleaved unlock, stalled flush and fence operations; require stale lease denial before release and
   no post-fence publish. Retire `Obl_LockDag` explicitly without dropping live receipt and lease obligations.

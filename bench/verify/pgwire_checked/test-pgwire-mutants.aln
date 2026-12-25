@@ -664,7 +664,7 @@
            (lp (list (cons "LEAN_PATH" (if (= phase 4) base (cat oln ":" base)))))
            (alien (sh/abs-path "build/alien"))
            (spec (case phase
-                   (0 (vec id (list alien "--lib-dir" lib "--file" "tests/pgwire_checked_test.aln"
+                   (0 (vec id (list alien "--lib-dir" lib "--file" "tests/stdlib/checked/pgwire_checked_test.aln"
                                     "--strict-types" "--caps" "none" "-O1" "--bin" bin) nil nil 120))
                    (1 (vec id (list bin "--call" "main") nil nil 30))
                    (2 (vec id (list alien "--expand-macros" "--file" entry "--lib-dir" lib "--out" exp) nil nil 120))
@@ -732,7 +732,7 @@
       (t (sh/with-temp-dir "pgwire-mutants"
            (lambda ((dir str))
              (let* ((base (sh/path-join dir "base"))
-                    (live (sh/exec-cmd (list "build/alien" "--lib-dir" "lib" "--file" "tests/pgwire_checked_test.aln"
+                    (live (sh/exec-cmd (list "build/alien" "--lib-dir" "lib" "--file" "tests/stdlib/checked/pgwire_checked_test.aln"
                                              "--strict-types" "--caps" "none" "-O1" "--run" "main") "")))
                (cond
                  ((not (and (= (at live 0) 0) (s/contains (at live 1) "PGWIRE_CHECKED_OK ALL_TESTS_PASSED")

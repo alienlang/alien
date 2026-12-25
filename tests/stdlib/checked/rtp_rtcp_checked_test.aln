@@ -1,0 +1,788 @@
+;;; tests/stdlib/checked/rtp_rtcp_checked_test.aln -- RFC 3550 / RFC 8285 / RFC 5761 RTP + RTCP
+;;; Checked Codec Validator, Canonical RTP Encoder, 0xAA-Canary
+;;; Non-Zero-wp/pay_off Safety, Zero-Alloc Reuse & Multi-Target Test Suite
+;;; (`--caps none --strict-types --fail-on-opt-fallback`).
+;;; Clean-room checked-wire pattern inspired by anthropics/rattle
+;;; (https://github.com/anthropics/rattle, Anthropic PBC, Apache-2.0).
+
+(import rtp_rtcp_checked :as rtp)
+
+;; Maximum signed 61-bit Alien fixnum for cap-boundary overflow tests.
+(def- max-fx () -> i64 1152921504606846975)
+
+;; Write a 16-bit big-endian integer at out[p..p+2).
+(def- set-be16 ((out !u8-vec) (p i64) (v i64)) -> !u8-vec
+  (u8-vec-set (u8-vec-set out p (fxand (fxshr v 8) 255)) (fx+ p 1) (fxand v 255)))
+
+;; Write a 32-bit big-endian integer at out[p..p+4).
+(def- set-be32 ((out !u8-vec) (p i64) (v i64)) -> !u8-vec
+  (u8-vec-set
+    (u8-vec-set
+      (u8-vec-set
+        (u8-vec-set out p (fxand (fxshr v 24) 255))
+        (fx+ p 1) (fxand (fxshr v 16) 255))
+      (fx+ p 2) (fxand (fxshr v 8) 255))
+    (fx+ p 3) (fxand v 255)))
+
+;; Copy n bytes from src[sp..sp+n) into dst[dp..dp+n).
+(def- copy-bytes ((dst !u8-vec) (dp i64) (src &u8-vec) (sp i64) (i i64) (n i64)) -> !u8-vec
+  (if (fx>= i n)
+    dst
+    (copy-bytes (u8-vec-set dst (fx+ dp i) (u8-vec-ref src (fx+ sp i))) dp src sp (fx+ i 1) n)))
+
+;; True when a[ao..ao+n) equals b[bo..bo+n) byte for byte.
+(def- u8-span-eq? ((a &u8-vec) (ao i64) (b &u8-vec) (bo i64) (i i64) (n i64)) -> bool
+  (cond
+    ((fx>= i n) t)
+    ((not (fx= (u8-vec-ref a (fx+ ao i)) (u8-vec-ref b (fx+ bo i)))) nil)
+    (t (u8-span-eq? a ao b bo (fx+ i 1) n))))
+
+;; True when every byte in v[i..end) equals val.
+(def- u8-all-eq? ((v &u8-vec) (i i64) (end i64) (val i64)) -> bool
+  (cond
+    ((fx>= i end) t)
+    ((not (fx= (u8-vec-ref v i) val)) nil)
+    (t (u8-all-eq? v (fx+ i 1) end val))))
+
+;; True when every i64 slot in v[i..n) equals val.
+(def- i64-all-eq? ((v &i64-vec) (i i64) (n i64) (val i64)) -> bool
+  (cond
+    ((fx>= i n) t)
+    ((not (fx= (i64-vec-ref v i) val)) nil)
+    (t (i64-all-eq? v (fx+ i 1) n val))))
+
+;; Fill dst[0..n) with a deterministic non-trivial test payload byte pattern.
+(def- make-payload ((n i64) (i i64) (dst !u8-vec)) -> !u8-vec
+  (if (fx>= i n) dst (make-payload n (fx+ i 1) (u8-vec-set dst i (fxand (fx+ (fx* i 41) 13) 255)))))
+
+;; Build a basic RTP v2 packet with configurable flags, CC, M, PT, seq, ts, ssrc, and total size.
+(def- build-rtp-hdr ((total i64) (ver i64) (p i64) (x i64) (cc i64)
+                     (m i64) (pt i64) (seq i64) (ts i64) (ssrc i64)) -> !u8-vec
+  (let* (((b0 !u8-vec) (u8-vec-make total 0))
+         (byte0 (fxor (fxor (fxor (fxshl ver 6) (fxshl p 5)) (fxshl x 4)) cc))
+         (byte1 (fxor (fxshl m 7) pt))
+         ((b1 !u8-vec) (u8-vec-set (u8-vec-set b0 0 byte0) 1 byte1))
+         ((b2 !u8-vec) (set-be16 b1 2 seq))
+         ((b3 !u8-vec) (set-be32 b2 4 ts)))
+    (set-be32 b3 8 ssrc)))
+
+;; Build an RTCP sub-packet header at off inside dst.
+(def- write-rtcp-hdr ((dst !u8-vec) (off i64) (ver i64) (p i64) (rc i64)
+                      (pt i64) (len-words i64)) -> !u8-vec
+  (let* ((byte0 (fxor (fxor (fxshl ver 6) (fxshl p 5)) rc))
+         ((b1 !u8-vec) (u8-vec-set (u8-vec-set dst off byte0) (fx+ off 1) pt)))
+    (set-be16 b1 (fx+ off 2) len-words)))
+
+;; 1. Test valid RTP packets, CSRCs, RFC 8285 1-byte (0xBEDE) & 2-byte (0x1000) extensions,
+;;    opaque extensions, padding, RFC 5761 mux, and metadata slot accuracy.
+(def- test-rtp-valid-and-ext () -> bool
+  (let* (;; Plain RTP with 2 CSRCs (header=20B) + 12B payload = 32B
+         ((r-csrc !u8-vec) (build-rtp-hdr 32 2 0 0 2 1 96 1234 567890 305419896))
+         ((m0 !i64-vec) (rtp/rtp-rtcp-validate-into r-csrc 0 32 1 256 16 16 1500 (rtp/rtp-meta-new)))
+         (ok-csrc (and (fx= (rtp/rtp-meta-rc m0) 1) (fx= (i64-vec-ref m0 1) 96)
+                       (fx= (i64-vec-ref m0 2) 1234) (fx= (i64-vec-ref m0 3) 567890)
+                       (fx= (i64-vec-ref m0 4) 305419896) (fx= (i64-vec-ref m0 5) 20)
+                       (fx= (i64-vec-ref m0 6) 20) (fx= (i64-vec-ref m0 7) 12)
+                       (fx= (i64-vec-ref m0 8) 0) (fx= (i64-vec-ref m0 9) 0)))
+         ;; RTP with RFC 8285 one-byte (0xBEDE) ext: 12B hdr + 4B ext hdr + 8B ext data + 10B pay = 34B
+         ;; Ext data at [16..24): [0x11, 0xAA, 0xBB] (id=1,len=2), [0x00] (pad),
+         ;; [0x20, 0xCC] (id=2,len=1), [0xF0] (id=15 terminator), [0x99] (ignored after term)
+         ((r-1b0 !u8-vec) (build-rtp-hdr 34 2 0 1 0 0 111 42 999 777))
+         ((r-1b1 !u8-vec) (set-be16 (set-be16 r-1b0 12 48862) 14 2))
+         ((r-1b2 !u8-vec) (u8-vec-set (u8-vec-set (u8-vec-set r-1b1 16 17) 17 170) 18 187))
+         ((r-1b3 !u8-vec) (u8-vec-set (u8-vec-set (u8-vec-set r-1b2 19 0) 20 32) 21 204))
+         ((r-1b !u8-vec) (u8-vec-set (u8-vec-set r-1b3 22 240) 23 153))
+         ((m1 !i64-vec) (rtp/rtp-validate-into r-1b 0 34 1 64 4 1500 (rtp/rtp-meta-new)))
+         (ok-1b (and (fx= (rtp/rtp-meta-rc m1) 1) (fx= (i64-vec-ref m1 5) 24)
+                     (fx= (i64-vec-ref m1 6) 24) (fx= (i64-vec-ref m1 7) 10)
+                     (fx= (i64-vec-ref m1 8) 2) (fx= (i64-vec-ref m1 9) 0)))
+         ;; RTP with RFC 8285 two-byte (0x1000) ext: 12B hdr + 4B ext hdr + 8B ext data + 4B pay = 28B
+         ;; Ext data at [16..24): [0x01, 0x02, 0x11, 0x22] (id=1,len=2), [0x00] (pad),
+         ;; [0x05, 0x00] (id=5,len=0), [0x00] (pad)
+         ((r-2b0 !u8-vec) (build-rtp-hdr 28 2 0 1 0 0 63 7 8 9))
+         ((r-2b1 !u8-vec) (set-be16 (set-be16 r-2b0 12 4096) 14 2))
+         ((r-2b2 !u8-vec) (u8-vec-set (u8-vec-set (u8-vec-set (u8-vec-set r-2b1 16 1) 17 2) 18 17) 19 34))
+         ((r-2b !u8-vec) (u8-vec-set (u8-vec-set (u8-vec-set (u8-vec-set r-2b2 20 0) 21 5) 22 0) 23 0))
+         ((m2 !i64-vec) (rtp/rtp-validate-into r-2b 0 28 1 64 4 1500 (rtp/rtp-meta-new)))
+         (ok-2b (and (fx= (rtp/rtp-meta-rc m2) 1) (fx= (i64-vec-ref m2 5) 24)
+                     (fx= (i64-vec-ref m2 7) 4) (fx= (i64-vec-ref m2 8) 2)))
+         ;; Opaque RFC 3550 extension (profile 0x1010 = 4112 and 0xABCD = 43981), 1 word = 4B
+         ((r-op0 !u8-vec) (build-rtp-hdr 24 2 0 1 0 0 96 1 2 3))
+         ((r-op !u8-vec) (set-be16 (set-be16 r-op0 12 43981) 14 1))
+         ((r-op1010 !u8-vec) (set-be16 (set-be16 (build-rtp-hdr 24 2 0 1 0 0 96 1 2 3) 12 4112) 14 1))
+         ((m3 !i64-vec) (rtp/rtp-validate-into r-op 0 24 0 64 0 1500 (rtp/rtp-meta-new)))
+         ((m3b !i64-vec) (rtp/rtp-validate-into r-op1010 0 24 0 64 0 1500 (rtp/rtp-meta-new)))
+         (ok-op (and (fx= (rtp/rtp-meta-rc m3) 1) (fx= (i64-vec-ref m3 5) 20)
+                     (fx= (i64-vec-ref m3 7) 4) (fx= (i64-vec-ref m3 8) 0)
+                     (fx= (rtp/rtp-meta-rc m3b) 1) (fx= (i64-vec-ref m3b 8) 0)))
+         ;; RTP with valid zero padding: 12B hdr + 6B payload + 4B pad ([0,0,0,4]) = 22B
+         ((r-pad0 !u8-vec) (build-rtp-hdr 22 2 1 0 0 0 96 10 20 30))
+         ((r-pad !u8-vec) (u8-vec-set r-pad0 21 4))
+         ((m4 !i64-vec) (rtp/rtp-validate-into r-pad 0 22 9 64 4 1500 (rtp/rtp-meta-new)))
+         (ok-pad (and (fx= (rtp/rtp-meta-rc m4) 1) (fx= (i64-vec-ref m4 7) 6)
+                      (fx= (i64-vec-ref m4 9) 4)))
+         ;; RTP with non-zero padding byte: OK without flag 8, -6 with flag 8, -6 with flag 4
+         ((r-nzp !u8-vec) (u8-vec-set (u8-vec-set (build-rtp-hdr 22 2 1 0 0 0 96 10 20 30) 19 77) 21 4))
+         ;; Embedded at non-zero offset off=5 inside 40B buffer
+         ((emb !u8-vec) (copy-bytes (u8-vec-make 40 255) 5 r-csrc 0 0 32))
+         ((m5 !i64-vec) (rtp/rtp-rtcp-validate-into emb 5 32 0 64 4 8 1500 (rtp/rtp-meta-new))))
+    (and
+      ok-csrc ok-1b ok-2b ok-op ok-pad
+      (rtp/rtp-rtcp-valid? r-nzp 0 22 0 64 4 8 1500)
+      (fx= (rtp/rtp-rtcp-validate r-nzp 0 22 8 64 4 8 1500) -6)
+      (fx= (rtp/rtp-rtcp-validate r-nzp 0 22 4 64 4 8 1500) -6)
+      (fx= (rtp/rtp-meta-rc m5) 1)
+      (fx= (i64-vec-ref m5 6) 25)
+      (fx= (i64-vec-ref m5 7) 12)
+      ;; MAX_FIXNUM caps do not overflow
+      (fx= (rtp/rtp-rtcp-validate r-csrc 0 32 0 (max-fx) (max-fx) (max-fx) (max-fx)) 1))))
+
+;; 2. Test valid RTCP compound packets (SR, RR, SDES with CNAME & alignment, BYE, APP,
+;;    RTPFB, PSFB, XR blocks, AVB, RSI, padding, strict RFC 3550 s6.1 compound).
+(def- test-rtcp-valid-compound () -> bool
+  (let* (;; Strict compound: SR (28B, RC=0) + SDES (16B, SC=1, CNAME "alice" -> 4+4+7+1=16B) +
+         ;; BYE (12B, SC=1 + 4B pad [0,0,0,4], P=1 on last pkt) = 56B
+         ((c0 !u8-vec) (u8-vec-make 56 0))
+         ((c1 !u8-vec) (set-be32 (write-rtcp-hdr c0 0 2 0 0 200 6) 4 305419896))
+         ;; SDES at off=28: 4B hdr (len=3 -> 16B) + 4B SSRC + type=1 len=5 "alice" + type=0 END
+         ((c2 !u8-vec) (set-be32 (write-rtcp-hdr c1 28 2 0 1 202 3) 32 305419896))
+         ((c3 !u8-vec) (u8-vec-set (u8-vec-set c2 36 1) 37 5))
+         ((c4 !u8-vec) (u8-vec-set (u8-vec-set (u8-vec-set c3 38 97) 39 108) 40 105))
+         ((c5 !u8-vec) (u8-vec-set (u8-vec-set (u8-vec-set c4 41 99) 42 101) 43 0))
+         ;; BYE at off=44: P=1, SC=1, len=2 -> 12B (4B hdr + 4B SSRC + 4B zero pad [0,0,0,4])
+         ((c6 !u8-vec) (set-be32 (write-rtcp-hdr c5 44 2 1 1 203 2) 48 305419896))
+         ((c !u8-vec) (u8-vec-set c6 55 4))
+         ((m0 !i64-vec) (rtp/rtp-rtcp-validate-into c 0 56 25 64 4 8 1500 (rtp/rtp-meta-new)))
+         (ok-strict (and (fx= (rtp/rtp-meta-rc m0) 2) (fx= (i64-vec-ref m0 1) 200)
+                         (fx= (i64-vec-ref m0 2) 3) (fx= (i64-vec-ref m0 3) 1)
+                         (fx= (i64-vec-ref m0 4) 305419896) (fx= (i64-vec-ref m0 5) 12)
+                         (fx= (i64-vec-ref m0 6) 0) (fx= (i64-vec-ref m0 7) 56)
+                         (fx= (i64-vec-ref m0 8) 1) (fx= (i64-vec-ref m0 9) 4)))
+         ;; Compound exercising RR (32B, RC=1) + SDES (16B, CNAME "bob!" + END + 1 zero pad) +
+         ;; APP (12B) + RTPFB FMT=1 NACK (16B) + PSFB PLI FMT=1 (12B) +
+         ;; RFC 3611 s4.1.1 XR Loss RLE (24B: non-zero SSRC 0x11223344 + 16B BT=1 Loss RLE block) +
+         ;; AVB (8B) + RFC 5760 s7.1.1/s7.1.12 RSI (28B: 20B fixed hdr + 8B SRBT=12 sub-report) = 148B
+         ((a0 !u8-vec) (u8-vec-make 148 0))
+         ((a1 !u8-vec) (write-rtcp-hdr a0 0 2 0 1 201 7))
+         ((a2 !u8-vec) (write-rtcp-hdr a1 32 2 0 1 202 3))
+         ((a3 !u8-vec) (u8-vec-set (u8-vec-set (u8-vec-set a2 40 1) 41 4) 42 98))
+         ((a4 !u8-vec) (write-rtcp-hdr a3 48 2 0 0 204 2))
+         ((a5 !u8-vec) (write-rtcp-hdr a4 60 2 0 1 205 3))
+         ((a6 !u8-vec) (write-rtcp-hdr a5 76 2 0 1 206 2))
+         ;; XR at off=88 (24B, len=5): non-zero SSRC=0x11223344 at [92..96),
+         ;; Loss RLE block BT=1 at off=96 (16B, block_len=3): source SSRC=0x22334455,
+         ;; begin_seq=100, end_seq=110, run chunk=0x400A (10 receipts), terminating 0x0000 chunk.
+         ((a7 !u8-vec) (set-be32 (write-rtcp-hdr a6 88 2 0 0 207 5) 92 287454020))
+         ((a8a !u8-vec) (set-be32 (set-be16 (u8-vec-set a7 96 1) 98 3) 100 573785173))
+         ((a8 !u8-vec) (set-be16 (set-be16 (set-be16 a8a 104 100) 106 110) 108 16394))
+         ;; AVB at off=112 (8B, len=1)
+         ((a9 !u8-vec) (write-rtcp-hdr a8 112 2 0 0 208 1))
+         ;; RFC 5760 s7.1.1/s7.1.12 RSI at off=120 (28B, len=6): 20B fixed header
+         ;; (4B common + 4B dist SSRC + 4B summarized SSRC + 8B NTP timestamp) +
+         ;; 8B Group & Average Packet Size sub-report at off=140 (SRBT=12, len=2, avg=1200, group=42).
+         ((a10a !u8-vec) (set-be32 (set-be32 (write-rtcp-hdr a9 120 2 0 0 209 6) 124 287454020) 128 1432778632))
+         ((a10 !u8-vec) (set-be32 (set-be32 a10a 132 3786539009) 136 65538))
+         ((a !u8-vec) (set-be32 (set-be16 (u8-vec-set (u8-vec-set a10 140 12) 141 2) 142 1200) 144 42))
+         ((m1 !i64-vec) (rtp/rtcp-validate-into a 0 148 16 16 1500 (rtp/rtp-meta-new)))
+         ;; BYE with optional reason string ("bye" -> rlen=3, 4+4+4=12B)
+         ((bye0 !u8-vec) (write-rtcp-hdr (u8-vec-make 12 0) 0 2 0 1 203 2))
+         ((bye !u8-vec) (u8-vec-set bye0 8 3))
+         ;; Empty SDES (SC=0, 4B)
+         ((sdes0 !u8-vec) (write-rtcp-hdr (u8-vec-make 4 0) 0 2 0 0 202 0)))
+    (and
+      ok-strict
+      (fx= (rtp/rtp-meta-rc m1) 2)
+      (fx= (i64-vec-ref m1 1) 201)
+      (fx= (i64-vec-ref m1 2) 8)
+      (fx= (i64-vec-ref m1 3) 0)
+      (fx= (i64-vec-ref m1 8) 1)
+      (fx= (rtp/rtp-rtcp-validate bye 0 12 0 64 4 8 1500) 2)
+      (fx= (rtp/rtp-rtcp-validate sdes0 0 4 0 64 4 8 1500) 2))))
+
+;; 3. Test deterministic error codes -1..-6 (args, short meta, truncation, version,
+;;    CSRC/RFC5761, extensions, padding underflow).
+(def- test-errors-1-to-6 () -> bool
+  (let* (((ok-rtp !u8-vec) (build-rtp-hdr 16 2 0 0 0 0 96 1 2 3))
+         ;; Short meta clearing for lengths 0, 1, 5, 9
+         ((sm0 !i64-vec) (rtp/rtp-rtcp-validate-into ok-rtp 0 16 0 64 4 8 1500 (i64-vec-make 0 7)))
+         ((sm5 !i64-vec) (rtp/rtp-rtcp-validate-into ok-rtp 0 16 0 64 4 8 1500 (i64-vec-make 5 7)))
+         ((sm9 !i64-vec) (rtp/rtp-validate-into ok-rtp 0 16 0 64 4 1500 (i64-vec-make 9 7)))
+         ;; -2: truncated packets
+         ((tr3 !u8-vec) (u8-vec-make 3 128))
+         ((tr11 !u8-vec) (u8-vec-make 11 128))
+         ;; -3: invalid version (V=0, V=1, V=3)
+         ((v1-rtp !u8-vec) (build-rtp-hdr 16 1 0 0 0 0 96 1 2 3))
+         ((v3-rtcp !u8-vec) (write-rtcp-hdr (u8-vec-make 28 0) 0 3 0 0 200 6))
+         ;; -4: CSRC overflow (CC=2 needs 20B, only 16B) & RFC 5761 PT 64..95
+         ((bad-csrc !u8-vec) (build-rtp-hdr 16 2 0 0 2 0 96 1 2 3))
+         ((mux-pt64 !u8-vec) (build-rtp-hdr 16 2 0 0 0 0 64 1 2 3))
+         ((mux-pt95 !u8-vec) (build-rtp-hdr 16 2 0 0 0 0 95 1 2 3))
+         ;; -5: extension errors
+         ((ext-trunc4 !u8-vec) (build-rtp-hdr 14 2 0 1 0 0 96 1 2 3))
+         ((ext-over !u8-vec) (set-be16 (set-be16 (build-rtp-hdr 20 2 0 1 0 0 96 1 2 3) 12 48862) 14 2))
+         ;; 1-byte ext element overrun (id=1, len=5 -> needs 6B, only 4B ext)
+         ((ext-1b-over !u8-vec) (u8-vec-set (set-be16 (set-be16 (build-rtp-hdr 20 2 0 1 0 0 96 1 2 3) 12 48862) 14 1) 16 20))
+         ;; 2-byte ext element overrun (id=1, len=4 -> needs 6B, only 4B ext)
+         ((ext-2b-over !u8-vec) (u8-vec-set (u8-vec-set (set-be16 (set-be16 (build-rtp-hdr 20 2 0 1 0 0 96 1 2 3) 12 4096) 14 1) 16 1) 17 4))
+         ;; 2-byte ext truncated at 1 byte remaining ([0x00, 0x00, 0x00, 0x01])
+         ((ext-2b-trunc !u8-vec) (u8-vec-set (set-be16 (set-be16 (build-rtp-hdr 20 2 0 1 0 0 96 1 2 3) 12 4096) 14 1) 19 1))
+         ;; Valid 1-byte ext with 2 elements to test max-ext-elems & FORBID-EXTENSIONS & max-ext-bytes
+         ((ext-ok !u8-vec) (u8-vec-set (u8-vec-set (set-be16 (set-be16 (build-rtp-hdr 20 2 0 1 0 0 96 1 2 3) 12 48862) 14 1) 16 16) 18 32))
+         ;; -6: RTP padding underflow (pad=0, pad>rem, rem=0) & RTCP bad padding
+         ((pad-zero !u8-vec) (build-rtp-hdr 16 2 1 0 0 0 96 1 2 3))
+         ((pad-over !u8-vec) (u8-vec-set (build-rtp-hdr 16 2 1 0 0 0 96 1 2 3) 15 5))
+         ((pad-empty !u8-vec) (build-rtp-hdr 12 2 1 0 0 0 96 1 2 3))
+         ((rtcp-pad-unalign !u8-vec) (u8-vec-set (write-rtcp-hdr (u8-vec-make 32 0) 0 2 1 0 200 7) 31 3))
+         ((rtcp-pad-zero !u8-vec) (write-rtcp-hdr (u8-vec-make 32 0) 0 2 1 0 200 7))
+         ((rtcp-pad-short !u8-vec) (write-rtcp-hdr (u8-vec-make 4 0) 0 2 1 0 202 0)))
+    (and
+      ;; -1 bad args / flags / caps / short meta
+      (not (rtp/rtp-flags-valid? -1))
+      (rtp/rtp-flags-valid? 0)
+      (rtp/rtp-flags-valid? 31)
+      (not (rtp/rtp-flags-valid? 32))
+      (fx= (rtp/rtp-rtcp-validate ok-rtp 0 16 32 64 4 8 1500) -1)
+      (fx= (rtp/rtp-rtcp-validate ok-rtp -1 16 0 64 4 8 1500) -1)
+      (fx= (rtp/rtp-rtcp-validate ok-rtp 0 17 0 64 4 8 1500) -1)
+      (fx= (rtp/rtp-rtcp-validate ok-rtp 0 16 0 -1 4 8 1500) -1)
+      (fx= (rtp/rtp-rtcp-validate ok-rtp 0 16 0 64 -1 8 1500) -1)
+      (fx= (rtp/rtp-rtcp-validate ok-rtp 0 16 0 64 4 0 1500) -1)
+      (fx= (rtp/rtp-rtcp-validate ok-rtp 0 16 0 64 4 8 -1) -1)
+      (fx= (rtp/rtp-meta-rc sm0) -1)
+      (i64-all-eq? sm5 0 5 -1)
+      (i64-all-eq? sm9 0 9 -1)
+      ;; -2 truncation
+      (fx= (rtp/rtp-rtcp-validate tr3 0 3 0 64 4 8 1500) -2)
+      (fx= (rtp/rtp-rtcp-validate tr11 0 11 0 64 4 8 1500) -2)
+      ;; -3 version
+      (fx= (rtp/rtp-rtcp-validate v1-rtp 0 16 0 64 4 8 1500) -3)
+      (fx= (rtp/rtp-rtcp-validate v3-rtcp 0 28 0 64 4 8 1500) -3)
+      ;; -4 CSRC & RFC 5761 (auto-demux always forces mux; dedicated rtp-validate-into honors flags)
+      (fx= (rtp/rtp-rtcp-validate bad-csrc 0 16 0 64 4 8 1500) -4)
+      (fx= (rtp/rtp-meta-rc (rtp/rtp-validate-into mux-pt64 0 16 0 64 4 1500 (rtp/rtp-meta-new))) 1)
+      (fx= (rtp/rtp-meta-rc (rtp/rtp-validate-into mux-pt64 0 16 1 64 4 1500 (rtp/rtp-meta-new))) -4)
+      (fx= (rtp/rtp-rtcp-validate mux-pt64 0 16 0 64 4 8 1500) -4)
+      (fx= (rtp/rtp-rtcp-validate mux-pt64 0 16 1 64 4 8 1500) -4)
+      (fx= (rtp/rtp-rtcp-validate mux-pt95 0 16 0 64 4 8 1500) -4)
+      (fx= (rtp/rtp-rtcp-validate mux-pt95 0 16 1 64 4 8 1500) -4)
+      ;; -5 extensions
+      (fx= (rtp/rtp-rtcp-validate ext-trunc4 0 14 0 64 4 8 1500) -5)
+      (fx= (rtp/rtp-rtcp-validate ext-over 0 20 0 64 4 8 1500) -5)
+      (fx= (rtp/rtp-rtcp-validate ext-1b-over 0 20 0 64 4 8 1500) -5)
+      (fx= (rtp/rtp-rtcp-validate ext-2b-over 0 20 0 64 4 8 1500) -5)
+      (fx= (rtp/rtp-rtcp-validate ext-2b-trunc 0 20 0 64 4 8 1500) -5)
+      (fx= (rtp/rtp-rtcp-validate ext-ok 0 20 2 64 4 8 1500) -5)
+      (fx= (rtp/rtp-rtcp-validate ext-ok 0 20 0 2 4 8 1500) -5)
+      (fx= (rtp/rtp-rtcp-validate ext-ok 0 20 0 64 1 8 1500) -5)
+      (fx= (rtp/rtp-rtcp-validate ext-ok 0 20 0 64 2 8 1500) 1)
+      ;; -6 padding
+      (fx= (rtp/rtp-rtcp-validate pad-zero 0 16 0 64 4 8 1500) -6)
+      (fx= (rtp/rtp-rtcp-validate pad-over 0 16 0 64 4 8 1500) -6)
+      (fx= (rtp/rtp-rtcp-validate pad-empty 0 12 0 64 4 8 1500) -6)
+      (fx= (rtp/rtp-rtcp-validate rtcp-pad-unalign 0 32 0 64 4 8 1500) -6)
+      (fx= (rtp/rtp-rtcp-validate rtcp-pad-zero 0 32 0 64 4 8 1500) -6)
+      (fx= (rtp/rtp-rtcp-validate rtcp-pad-short 0 4 0 64 4 8 1500) -6))))
+
+;; 4. Test deterministic error codes -7..-11 (RTCP PT/len, SR/RR & strict compound,
+;;    SDES/BYE/APP/FB/XR, max-rtcp-pkts, max-payload) and rtp-err-msg coverage.
+(def- test-errors-7-to-11 () -> bool
+  (let* (;; -7: unknown PT (199, 210 via dedicated rtcp-validate-into), overrun, trailing partial bytes
+         ((pt199 !u8-vec) (write-rtcp-hdr (u8-vec-make 12 0) 0 2 0 0 199 2))
+         ((pt210 !u8-vec) (write-rtcp-hdr (u8-vec-make 12 0) 0 2 0 0 210 2))
+         ((rtcp-over !u8-vec) (write-rtcp-hdr (u8-vec-make 24 0) 0 2 0 0 200 6))
+         ((rtcp-trail !u8-vec) (write-rtcp-hdr (u8-vec-make 30 0) 0 2 0 0 200 6))
+         ;; -8: SR RC=1 needs 52B (given 28B), RR RC=1 needs 32B (given 8B)
+         ((sr-short !u8-vec) (write-rtcp-hdr (u8-vec-make 28 0) 0 2 0 1 200 6))
+         ((rr-short !u8-vec) (write-rtcp-hdr (u8-vec-make 8 0) 0 2 0 1 201 1))
+         ;; -8: strict compound violations (SDES first; SR without SDES CNAME; P=1 on non-final pkt)
+         ((sdes-first !u8-vec) (u8-vec-set (u8-vec-set (write-rtcp-hdr (u8-vec-make 16 0) 0 2 0 1 202 3) 8 1) 9 2))
+         ((sr-only !u8-vec) (write-rtcp-hdr (u8-vec-make 28 0) 0 2 0 0 200 6))
+         ;; SR(P=1, 32B) + SDES(CNAME, 12B) = 44B
+         ((p-nonfinal0 !u8-vec) (u8-vec-set (write-rtcp-hdr (u8-vec-make 44 0) 0 2 1 0 200 7) 31 4))
+         ((p-nonfinal !u8-vec) (u8-vec-set (u8-vec-set (write-rtcp-hdr p-nonfinal0 32 2 0 1 202 2) 40 1) 41 1))
+         ;; -9: SDES missing END, non-zero alignment pad, BYE reason overrun, APP<12, RTPFB<12, XR overrun
+         ((sdes-noend !u8-vec) (u8-vec-set (u8-vec-set (write-rtcp-hdr (u8-vec-make 12 0) 0 2 0 1 202 2) 8 1) 9 2))
+         ((sdes-nzpad !u8-vec) (u8-vec-set (u8-vec-set (u8-vec-set (write-rtcp-hdr (u8-vec-make 12 0) 0 2 0 1 202 2) 8 0) 9 1) 10 0))
+         ((bye-over !u8-vec) (u8-vec-set (write-rtcp-hdr (u8-vec-make 12 0) 0 2 0 1 203 2) 8 5))
+         ((app-short !u8-vec) (write-rtcp-hdr (u8-vec-make 8 0) 0 2 0 0 204 1))
+         ((fb-short !u8-vec) (write-rtcp-hdr (u8-vec-make 8 0) 0 2 0 1 205 1))
+         ((xr-over !u8-vec) (set-be16 (write-rtcp-hdr (u8-vec-make 12 0) 0 2 0 0 207 2) 10 2))
+         ;; -10: sub-packet cap exceeded (2 sub-packets with max-rtcp-pkts=1)
+         ((two-rr !u8-vec) (write-rtcp-hdr (write-rtcp-hdr (u8-vec-make 16 0) 0 2 0 0 201 1) 8 2 0 0 201 1))
+         ;; -11: RTP and RTCP payload > max-payload
+         ((rtp-big !u8-vec) (build-rtp-hdr 32 2 0 0 0 0 96 1 2 3)))
+    (and
+      (fx= (rtp/rtp-meta-rc (rtp/rtcp-validate-into pt199 0 12 0 8 1500 (rtp/rtp-meta-new))) -7)
+      (fx= (rtp/rtp-meta-rc (rtp/rtcp-validate-into pt210 0 12 0 8 1500 (rtp/rtp-meta-new))) -7)
+      (fx= (rtp/rtp-rtcp-validate rtcp-over 0 24 0 64 4 8 1500) -7)
+      (fx= (rtp/rtp-rtcp-validate rtcp-trail 0 30 0 64 4 8 1500) -7)
+      (fx= (rtp/rtp-rtcp-validate sr-short 0 28 0 64 4 8 1500) -8)
+      (fx= (rtp/rtp-rtcp-validate rr-short 0 8 0 64 4 8 1500) -8)
+      (fx= (rtp/rtp-rtcp-validate sdes-first 0 16 16 64 4 8 1500) -8)
+      (fx= (rtp/rtp-rtcp-validate sr-only 0 28 16 64 4 8 1500) -8)
+      (fx= (rtp/rtp-rtcp-validate p-nonfinal 0 44 16 64 4 8 1500) -8)
+      (fx= (rtp/rtp-rtcp-validate p-nonfinal 0 44 0 64 4 8 1500) 2)
+      (fx= (rtp/rtp-rtcp-validate sdes-noend 0 12 0 64 4 8 1500) -9)
+      (fx= (rtp/rtp-rtcp-validate sdes-nzpad 0 12 0 64 4 8 1500) -9)
+      (fx= (rtp/rtp-rtcp-validate bye-over 0 12 0 64 4 8 1500) -9)
+      (fx= (rtp/rtp-rtcp-validate app-short 0 8 0 64 4 8 1500) -9)
+      (fx= (rtp/rtp-rtcp-validate fb-short 0 8 0 64 4 8 1500) -9)
+      (fx= (rtp/rtp-rtcp-validate xr-over 0 12 0 64 4 8 1500) -9)
+      (fx= (rtp/rtp-rtcp-validate two-rr 0 16 0 64 4 1 1500) -10)
+      (fx= (rtp/rtp-rtcp-validate two-rr 0 16 0 64 4 2 1500) 2)
+      (fx= (rtp/rtp-rtcp-validate rtp-big 0 32 0 64 4 8 19) -11)
+      (fx= (rtp/rtp-rtcp-validate rtp-big 0 32 0 64 4 8 20) 1)
+      (fx= (rtp/rtp-rtcp-validate two-rr 0 16 0 64 4 8 15) -11)
+      (fx> (len (rtp/rtp-err-msg -1)) 0)
+      (fx> (len (rtp/rtp-err-msg -12)) 0)
+      (fx> (len (rtp/rtp-err-msg -99)) 0))))
+
+;; 5. Test canonical RTP encoder (-12), 0xAA canary non-zero-wp & non-zero-pay_off safety,
+;;    payload byte fidelity, and full roundtrip through rtp-validate-into & rtp-rtcp-validate-into.
+(def- test-encoder-and-canary () -> bool
+  (let* ((pay (make-payload 90 0 (u8-vec-make 90 0)))
+         ;; Encode 64 bytes from pay[7..71) at wp=19 into 120-byte 0xAA canary buffer (out=76B -> [19..95))
+         ((dst0 !u8-vec) (u8-vec-make 120 170))
+         ((dst1 !u8-vec) (rtp/rtp-encode-into 1 111 45678 123456789 3735928559 pay 7 64 dst0 19))
+         ;; Validate encoded slice at off=19, len=76 via BOTH rtp-validate-into and rtp-rtcp-validate-into
+         ((m0 !i64-vec) (rtp/rtp-validate-into dst1 19 76 7 0 0 1500 (rtp/rtp-meta-new)))
+         ((m1 !i64-vec) (rtp/rtp-rtcp-validate-into dst1 19 76 31 0 0 8 1500 (rtp/rtp-meta-new)))
+         (ok-val (and (fx= (rtp/rtp-meta-rc m0) 1) (fx= (rtp/rtp-meta-rc m1) 1)
+                      (fx= (i64-vec-ref m1 1) 111) (fx= (i64-vec-ref m1 2) 45678)
+                      (fx= (i64-vec-ref m1 3) 123456789) (fx= (i64-vec-ref m1 4) 3735928559)
+                      (fx= (i64-vec-ref m1 5) 12) (fx= (i64-vec-ref m1 6) 31)
+                      (fx= (i64-vec-ref m1 7) 64) (fx= (i64-vec-ref m1 8) 0)
+                      (fx= (i64-vec-ref m1 9) 0)))
+         ;; Verify 0xAA canaries outside [19..95) untouched AND payload bytes at [31..95) == pay[7..71)
+         (ok-canary (and (u8-all-eq? dst1 0 19 170)
+                         (u8-all-eq? dst1 95 120 170)
+                         (u8-span-eq? dst1 31 pay 7 0 64)))
+         ;; Error -12 leaves dst completely untouched (all 0xAA)
+         ((short-dst !u8-vec) (rtp/rtp-encode-into 0 96 1 2 3 pay 0 64 (u8-vec-make 75 170) 0))
+         ((bad-pt !u8-vec) (rtp/rtp-encode-into 0 128 1 2 3 pay 0 64 (u8-vec-make 90 170) 0))
+         ((bad-mk !u8-vec) (rtp/rtp-encode-into 2 96 1 2 3 pay 0 64 (u8-vec-make 90 170) 0))
+         ((bad-seq !u8-vec) (rtp/rtp-encode-into 0 96 65536 2 3 pay 0 64 (u8-vec-make 90 170) 0))
+         ((bad-span !u8-vec) (rtp/rtp-encode-into 0 96 1 2 3 pay 50 50 (u8-vec-make 90 170) 0))
+         ;; Allocating convenience encoder
+         (enc (rtp/rtp-encode 1 111 45678 123456789 3735928559 pay 7 64))
+         (enc-bad (rtp/rtp-encode 0 128 1 2 3 pay 0 64)))
+    (and
+      (fx= (rtp/rtp-encode-size 64) 76)
+      (fx= (rtp/rtp-encode-size 0) 12)
+      (fx= (rtp/rtp-encode-size -1) -12)
+      (fx= (rtp/rtp-encode-size (max-fx)) -12)
+      (fx= (rtp/rtp-encode-check 1 111 45678 123456789 3735928559 pay 7 64 76 0) 76)
+      (fx= (rtp/rtp-encode-check 1 111 45678 123456789 3735928559 pay 7 64 75 0) -12)
+      (fx= (rtp/rtp-encode-check 2 111 1 2 3 pay 0 10 40 0) -12)
+      (fx= (rtp/rtp-encode-check 0 128 1 2 3 pay 0 10 40 0) -12)
+      (fx= (rtp/rtp-encode-check 0 96 65536 2 3 pay 0 10 40 0) -12)
+      (fx= (rtp/rtp-encode-check 0 96 1 -1 3 pay 0 10 40 0) -12)
+      (fx= (rtp/rtp-encode-check 0 96 1 2 -1 pay 0 10 40 0) -12)
+      ok-val ok-canary
+      (u8-all-eq? short-dst 0 75 170)
+      (u8-all-eq? bad-pt 0 90 170)
+      (u8-all-eq? bad-mk 0 90 170)
+      (u8-all-eq? bad-seq 0 90 170)
+      (u8-all-eq? bad-span 0 90 170)
+      (fx= (u8-vec-len enc) 76)
+      (u8-span-eq? enc 0 dst1 19 0 76)
+      (fx= (u8-vec-len enc-bad) 0))))
+
+;; 6. RFC 8285 0x1001..0x100F appbits & 1-byte ID=0 nonzero-len stop,
+;;    RFC 5761 192..223 demux window, BYE exact alignment & null padding, RSI >= 20B,
+;;    RTPFB FMT=1 >= 16B, strict non-empty CNAME, and early O(1) RTCP max-payload preflight.
+(def- test-extension-and-body-conformance () -> bool
+  (let* (;; RFC 8285 two-byte appbits 0x1001 (4097) & 0x100F (4111): valid 2 elems + overrun -5
+         ((r2-a0 !u8-vec) (set-be16 (set-be16 (build-rtp-hdr 28 2 0 1 0 0 96 1 2 3) 12 4097) 14 2))
+         ((r2-a1 !u8-vec) (u8-vec-set (u8-vec-set (u8-vec-set (u8-vec-set r2-a0 16 1) 17 2) 18 17) 19 34))
+         ((r2-a !u8-vec) (u8-vec-set (u8-vec-set (u8-vec-set (u8-vec-set r2-a1 20 0) 21 5) 22 0) 23 0))
+         ((r2-f0 !u8-vec) (set-be16 (set-be16 (build-rtp-hdr 28 2 0 1 0 0 96 1 2 3) 12 4111) 14 2))
+         ((r2-f1 !u8-vec) (u8-vec-set (u8-vec-set (u8-vec-set (u8-vec-set r2-f0 16 1) 17 2) 18 17) 19 34))
+         ((r2-f !u8-vec) (u8-vec-set (u8-vec-set (u8-vec-set (u8-vec-set r2-f1 20 0) 21 5) 22 0) 23 0))
+         ((ma !i64-vec) (rtp/rtp-validate-into r2-a 0 28 0 64 4 1500 (rtp/rtp-meta-new)))
+         ((mf !i64-vec) (rtp/rtp-validate-into r2-f 0 28 0 64 4 1500 (rtp/rtp-meta-new)))
+         ((r2-a-ov !u8-vec) (u8-vec-set (u8-vec-set (set-be16 (set-be16 (build-rtp-hdr 20 2 0 1 0 0 96 1 2 3) 12 4097) 14 1) 16 1) 17 4))
+         ((r2-f-ov !u8-vec) (u8-vec-set (u8-vec-set (set-be16 (set-be16 (build-rtp-hdr 20 2 0 1 0 0 96 1 2 3) 12 4111) 14 1) 16 1) 17 4))
+         ;; RFC 8285 one-byte ID=0 with non-zero len nibble (0x01, 0x0F): immediate stop (elems=1, ignore tail)
+         ((r1-stop1 !u8-vec) (u8-vec-set (u8-vec-set (u8-vec-set (set-be16 (set-be16 (build-rtp-hdr 24 2 0 1 0 0 96 1 2 3) 12 48862) 14 1) 16 16) 17 99) 18 1))
+         ((r1-stopf !u8-vec) (u8-vec-set (u8-vec-set (u8-vec-set (u8-vec-set (set-be16 (set-be16 (build-rtp-hdr 24 2 0 1 0 0 96 1 2 3) 12 48862) 14 1) 16 16) 17 99) 18 15) 19 255))
+         ((ms1 !i64-vec) (rtp/rtp-validate-into r1-stop1 0 24 0 64 4 1500 (rtp/rtp-meta-new)))
+         ((msf !i64-vec) (rtp/rtp-validate-into r1-stopf 0 24 0 64 4 1500 (rtp/rtp-meta-new)))
+         ;; RFC 5761 192..223 auto-demux: unsupported RTCP PTs (192, 199, 211, 223) fail closed -7
+         ((dm192 !u8-vec) (write-rtcp-hdr (u8-vec-make 16 0) 0 2 0 0 192 3))
+         ((dm199 !u8-vec) (write-rtcp-hdr (u8-vec-make 16 0) 0 2 0 0 199 3))
+         ((dm211 !u8-vec) (write-rtcp-hdr (u8-vec-make 16 0) 0 2 0 0 211 3))
+         ((dm223 !u8-vec) (write-rtcp-hdr (u8-vec-make 16 0) 0 2 0 0 223 3))
+         ;; Dedicated rtp-validate-into accepts M=1, PT=64 (b1=192) when flags=0 and rejects -4 when flags=1
+         ((rtp-m1-64 !u8-vec) (build-rtp-hdr 16 2 0 0 0 1 64 1 2 3))
+         ;; BYE optional reason: valid aligned (rlen=2 + 1 zero byte -> 12B), trailing garbage (16B -> -9),
+         ;; and non-zero alignment byte with flags=0 (byte[11]=1 -> -9)
+         ((bye-ok !u8-vec) (u8-vec-set (u8-vec-set (u8-vec-set (write-rtcp-hdr (u8-vec-make 12 0) 0 2 0 1 203 2) 8 2) 9 104) 10 105))
+         ((bye-r0 !u8-vec) (write-rtcp-hdr (u8-vec-make 12 0) 0 2 0 1 203 2))
+         ((bye-garb !u8-vec) (u8-vec-set (write-rtcp-hdr (u8-vec-make 16 0) 0 2 0 1 203 3) 8 2))
+         ((bye-nz !u8-vec) (u8-vec-set (u8-vec-set (write-rtcp-hdr (u8-vec-make 12 0) 0 2 0 1 203 2) 8 2) 11 1))
+         ;; RSI (PT 209) framing-envelope minimum boundary test: 8/12/16B -> -9, 20B -> 2
+         ((rsi8 !u8-vec) (write-rtcp-hdr (u8-vec-make 8 0) 0 2 0 0 209 1))
+         ((rsi12 !u8-vec) (write-rtcp-hdr (u8-vec-make 12 0) 0 2 0 0 209 2))
+         ((rsi16 !u8-vec) (write-rtcp-hdr (u8-vec-make 16 0) 0 2 0 0 209 3))
+         ((rsi20 !u8-vec) (write-rtcp-hdr (u8-vec-make 20 0) 0 2 0 0 209 4))
+         ;; RTPFB FMT=1 (NACK): 12B -> -9, 16B -> 2; RTPFB FMT=2: 12B -> 2; PSFB PLI FMT=1: 12B -> 2
+         ((nack12 !u8-vec) (write-rtcp-hdr (u8-vec-make 12 0) 0 2 0 1 205 2))
+         ((nack16 !u8-vec) (write-rtcp-hdr (u8-vec-make 16 0) 0 2 0 1 205 3))
+         ((fb-fmt2 !u8-vec) (write-rtcp-hdr (u8-vec-make 12 0) 0 2 0 2 205 2))
+         ((pli12 !u8-vec) (write-rtcp-hdr (u8-vec-make 12 0) 0 2 0 1 206 2))
+         ;; Strict compound zero-length CNAME: SR(28B) + SDES(12B: type=1, len=0, END=0, pad=0) = 40B
+         ((zcn0 !u8-vec) (write-rtcp-hdr (write-rtcp-hdr (u8-vec-make 40 0) 0 2 0 0 200 6) 28 2 0 1 202 2))
+         ((zcn !u8-vec) (u8-vec-set zcn0 36 1))
+         ;; Early O(1) RTCP max-payload preflight: malformed (bad PT 210 / bad BYE) + over-cap -> -11,
+         ;; while bad version + over-cap -> -3 and short < 4B + cap=0 -> -2
+         ((over-bad-pt !u8-vec) (write-rtcp-hdr (u8-vec-make 12 0) 0 2 0 0 210 2))
+         ((over-bad-ver !u8-vec) (write-rtcp-hdr (u8-vec-make 12 0) 0 1 0 0 200 2)))
+    (and
+      (fx= (rtp/rtp-meta-rc ma) 1) (fx= (i64-vec-ref ma 8) 2)
+      (fx= (rtp/rtp-meta-rc mf) 1) (fx= (i64-vec-ref mf 8) 2)
+      (fx= (rtp/rtp-rtcp-validate r2-a-ov 0 20 0 64 4 8 1500) -5)
+      (fx= (rtp/rtp-rtcp-validate r2-f-ov 0 20 0 64 4 8 1500) -5)
+      (fx= (rtp/rtp-meta-rc ms1) 1) (fx= (i64-vec-ref ms1 8) 1)
+      (fx= (rtp/rtp-meta-rc msf) 1) (fx= (i64-vec-ref msf 8) 1)
+      (fx= (rtp/rtp-rtcp-validate dm192 0 16 0 64 4 8 1500) -7)
+      (fx= (rtp/rtp-rtcp-validate dm199 0 16 0 64 4 8 1500) -7)
+      (fx= (rtp/rtp-rtcp-validate dm211 0 16 0 64 4 8 1500) -7)
+      (fx= (rtp/rtp-rtcp-validate dm223 0 16 0 64 4 8 1500) -7)
+      (fx= (rtp/rtp-meta-rc (rtp/rtp-validate-into rtp-m1-64 0 16 0 64 4 1500 (rtp/rtp-meta-new))) 1)
+      (fx= (rtp/rtp-meta-rc (rtp/rtp-validate-into rtp-m1-64 0 16 1 64 4 1500 (rtp/rtp-meta-new))) -4)
+      (fx= (rtp/rtp-rtcp-validate bye-ok 0 12 0 64 4 8 1500) 2)
+      (fx= (rtp/rtp-rtcp-validate bye-r0 0 12 0 64 4 8 1500) 2)
+      (fx= (rtp/rtp-rtcp-validate bye-garb 0 16 0 64 4 8 1500) -9)
+      (fx= (rtp/rtp-rtcp-validate bye-nz 0 12 0 64 4 8 1500) -9)
+      (fx= (rtp/rtp-rtcp-validate rsi8 0 8 0 64 4 8 1500) -9)
+      (fx= (rtp/rtp-rtcp-validate rsi12 0 12 0 64 4 8 1500) -9)
+      (fx= (rtp/rtp-rtcp-validate rsi16 0 16 0 64 4 8 1500) -9)
+      (fx= (rtp/rtp-rtcp-validate rsi20 0 20 0 64 4 8 1500) 2)
+      (fx= (rtp/rtp-rtcp-validate nack12 0 12 0 64 4 8 1500) -9)
+      (fx= (rtp/rtp-rtcp-validate nack16 0 16 0 64 4 8 1500) 2)
+      (fx= (rtp/rtp-rtcp-validate fb-fmt2 0 12 0 64 4 8 1500) 2)
+      (fx= (rtp/rtp-rtcp-validate pli12 0 12 0 64 4 8 1500) 2)
+      (fx= (rtp/rtp-rtcp-validate zcn 0 40 0 64 4 8 1500) 2)
+      (fx= (rtp/rtp-rtcp-validate zcn 0 40 16 64 4 8 1500) -8)
+      (fx= (rtp/rtp-meta-rc (rtp/rtcp-validate-into over-bad-pt 0 12 0 8 8 (rtp/rtp-meta-new))) -11)
+      (fx= (rtp/rtp-rtcp-validate over-bad-pt 0 12 0 64 4 8 8) -11)
+      (fx= (rtp/rtp-meta-rc (rtp/rtcp-validate-into bye-garb 0 16 0 8 8 (rtp/rtp-meta-new))) -11)
+      (fx= (rtp/rtp-meta-rc (rtp/rtcp-validate-into over-bad-ver 0 12 0 8 8 (rtp/rtp-meta-new))) -3)
+      (fx= (rtp/rtp-meta-rc (rtp/rtcp-validate-into over-bad-ver 0 3 0 8 0 (rtp/rtp-meta-new))) -2))))
+
+;; 6b. RTCP RC=16/31 header decoding, meta[4] first-SSRC guard on 4B BYE
+;;     (both trailing buffer bytes and compound BYE+RR), exact meta[6] at non-zero off,
+;;     exact-boundary RTP extension caps & empty 4B ext, and explicit R004..R069 boundaries.
+(def- test-header-and-extension-boundaries () -> bool
+  (let* (;; Short RR with RC=16 and RC=31 must reject with -8 (pins 5-bit RC decode)
+         ((rr-rc16 !u8-vec) (write-rtcp-hdr (u8-vec-make 8 0) 0 2 0 16 201 1))
+         ((rr-rc31 !u8-vec) (write-rtcp-hdr (u8-vec-make 8 0) 0 2 0 31 201 1))
+         ;; 4-byte BYE (SC=0, 80 cb 00 00) inside 8-byte buffer with 0xDEADBEEF tail;
+         ;; span length = 4 -> rc=2 and meta[4] = 0 (NOT 0xDEADBEEF = 3735928559).
+         ((bye4-tail0 !u8-vec) (write-rtcp-hdr (u8-vec-make 8 0) 0 2 0 0 203 0))
+         ((bye4-tail !u8-vec) (set-be32 bye4-tail0 4 3735928559))
+         ((m-b4 !i64-vec) (rtp/rtcp-validate-into bye4-tail 0 4 0 8 1500 (rtp/rtp-meta-new)))
+         ;; Compound 4-byte BYE (SC=0) followed by valid 8-byte RR (SSRC 0x11223344) ->
+         ;; rc=2, meta[2]=2, meta[4]=0 (NOT reading RR header 0x80C90001), meta[5]=8, meta[6]=0, meta[7]=12.
+         ((bye-rr0 !u8-vec) (write-rtcp-hdr (u8-vec-make 12 0) 0 2 0 0 203 0))
+         ((bye-rr !u8-vec) (set-be32 (write-rtcp-hdr bye-rr0 4 2 0 0 201 1) 8 287454020))
+         ((m-br !i64-vec) (rtp/rtp-rtcp-validate-into bye-rr 0 12 0 64 4 8 1500 (rtp/rtp-meta-new)))
+         ;; Embedded RTCP at non-zero off=5 pins exact meta[6] = 5 and meta[7] = 12
+         ((emb-rtcp !u8-vec) (copy-bytes (u8-vec-make 24 255) 5 bye-rr 0 0 12))
+         ((m-emb !i64-vec) (rtp/rtcp-validate-into emb-rtcp 5 12 0 8 1500 (rtp/rtp-meta-new)))
+         ;; Empty 4-byte RTP extension header (16B RTP with X=1, 0xBEDE, len_words=0)
+         ((rtp-ext0 !u8-vec) (set-be16 (set-be16 (build-rtp-hdr 16 2 0 1 0 0 96 1 2 3) 12 48862) 14 0))
+         ((m-ext0 !i64-vec) (rtp/rtp-validate-into rtp-ext0 0 16 0 0 0 0 (rtp/rtp-meta-new)))
+         ;; 1-byte ext exact byte fit (1+3=4B -> 1) and exact 1-byte overrun (1+4=5B -> -5)
+         ((ext1-fit !u8-vec) (u8-vec-set (set-be16 (set-be16 (build-rtp-hdr 20 2 0 1 0 0 96 1 2 3) 12 48862) 14 1) 16 18))
+         ((ext1-ov1 !u8-vec) (u8-vec-set (set-be16 (set-be16 (build-rtp-hdr 20 2 0 1 0 0 96 1 2 3) 12 48862) 14 1) 16 19))
+         ;; 2-byte ext exact byte fit (2+2=4B -> 1), exact 1-byte overrun (2+3=5B -> -5),
+         ;; and exact 2-element cap (max-ext-elems=2 -> 1, max-ext-elems=1 -> -5)
+         ((ext2-fit !u8-vec) (u8-vec-set (u8-vec-set (set-be16 (set-be16 (build-rtp-hdr 20 2 0 1 0 0 96 1 2 3) 12 4096) 14 1) 16 1) 17 2))
+         ((ext2-ov1 !u8-vec) (u8-vec-set (u8-vec-set (set-be16 (set-be16 (build-rtp-hdr 20 2 0 1 0 0 96 1 2 3) 12 4096) 14 1) 16 1) 17 3))
+         ((ext2-two0 !u8-vec) (set-be16 (set-be16 (build-rtp-hdr 20 2 0 1 0 0 96 1 2 3) 12 4096) 14 1))
+         ((ext2-two !u8-vec) (u8-vec-set (u8-vec-set ext2-two0 16 1) 18 2))
+         ;; R004, R011, R012, R015, R047, R052, R053, R054, R060, R063, R065, R069 boundary fixtures
+         ((plain-rtp !u8-vec) (build-rtp-hdr 12 2 0 0 0 0 96 1 2 3))
+         ((tr3-badv !u8-vec) (u8-vec-make 3 0))
+         ((rtcp-pad-ok !u8-vec) (u8-vec-set (write-rtcp-hdr (u8-vec-make 12 0) 0 2 1 0 201 2) 11 4))
+         ((sr-24 !u8-vec) (write-rtcp-hdr (u8-vec-make 24 0) 0 2 0 0 200 5))
+         ((rr-4 !u8-vec) (write-rtcp-hdr (u8-vec-make 4 0) 0 2 0 0 201 0))
+         ((avb-4 !u8-vec) (write-rtcp-hdr (u8-vec-make 4 0) 0 2 0 0 208 0))
+         ((psfb-8 !u8-vec) (write-rtcp-hdr (u8-vec-make 8 0) 0 2 0 1 206 1))
+         ((sdes-short-chk !u8-vec) (write-rtcp-hdr (u8-vec-make 4 0) 0 2 0 1 202 0))
+         ((sdes-trail4 !u8-vec) (write-rtcp-hdr (u8-vec-make 16 0) 0 2 0 1 202 3))
+         ((xr-4 !u8-vec) (write-rtcp-hdr (u8-vec-make 4 0) 0 2 0 0 207 0))
+         ((xr-8-ok !u8-vec) (set-be32 (write-rtcp-hdr (u8-vec-make 8 0) 0 2 0 0 207 1) 4 287454020)))
+    (and
+      ;; Report counts and first-packet metadata
+      (fx= (rtp/rtp-meta-rc (rtp/rtcp-validate-into rr-rc16 0 8 0 8 1500 (rtp/rtp-meta-new))) -8)
+      (fx= (rtp/rtp-meta-rc (rtp/rtcp-validate-into rr-rc31 0 8 0 8 1500 (rtp/rtp-meta-new))) -8)
+      (fx= (rtp/rtp-meta-rc m-b4) 2)
+      (fx= (i64-vec-ref m-b4 1) 203)
+      (fx= (i64-vec-ref m-b4 4) 0)
+      (fx= (i64-vec-ref m-b4 6) 0)
+      (fx= (rtp/rtp-meta-rc m-br) 2)
+      (fx= (i64-vec-ref m-br 2) 2)
+      (fx= (i64-vec-ref m-br 4) 0)
+      (fx= (i64-vec-ref m-br 5) 8)
+      (fx= (i64-vec-ref m-br 6) 0)
+      (fx= (i64-vec-ref m-br 7) 12)
+      (fx= (rtp/rtp-meta-rc m-emb) 2)
+      (fx= (i64-vec-ref m-emb 4) 0)
+      (fx= (i64-vec-ref m-emb 6) 5)
+      (fx= (i64-vec-ref m-emb 7) 12)
+      ;; Exact-boundary RTP extension acceptance & empty 4B ext
+      (fx= (rtp/rtp-meta-rc m-ext0) 1)
+      (fx= (i64-vec-ref m-ext0 5) 16)
+      (fx= (i64-vec-ref m-ext0 6) 16)
+      (fx= (i64-vec-ref m-ext0 7) 0)
+      (fx= (i64-vec-ref m-ext0 8) 0)
+      (fx= (rtp/rtp-meta-rc (rtp/rtp-validate-into ext1-fit 0 20 0 4 1 0 (rtp/rtp-meta-new))) 1)
+      (fx= (rtp/rtp-meta-rc (rtp/rtp-validate-into ext1-fit 0 20 0 3 1 0 (rtp/rtp-meta-new))) -5)
+      (fx= (rtp/rtp-meta-rc (rtp/rtp-validate-into ext1-ov1 0 20 0 4 4 0 (rtp/rtp-meta-new))) -5)
+      (fx= (rtp/rtp-meta-rc (rtp/rtp-validate-into ext2-fit 0 20 0 4 1 0 (rtp/rtp-meta-new))) 1)
+      (fx= (rtp/rtp-meta-rc (rtp/rtp-validate-into ext2-ov1 0 20 0 4 4 0 (rtp/rtp-meta-new))) -5)
+      (fx= (rtp/rtp-meta-rc (rtp/rtp-validate-into ext2-two 0 20 0 4 2 0 (rtp/rtp-meta-new))) 1)
+      (fx= (rtp/rtp-meta-rc (rtp/rtp-validate-into ext2-two 0 20 0 4 1 0 (rtp/rtp-meta-new))) -5)
+      ;; Explicit R004, R011, R012, R015, R047, R052, R053, R054, R060, R063, R065, R069 regressions
+      (fx= (rtp/rtp-meta-rc (rtp/rtp-validate-into plain-rtp 12 0 0 64 4 1500 (rtp/rtp-meta-new))) -2)
+      (fx= (rtp/rtp-encode-check 0 96 1 2 3 plain-rtp 12 0 12 0) 12)
+      (fx= (rtp/rtp-meta-rc (rtp/rtp-validate-into plain-rtp 0 12 0 -1 4 1500 (rtp/rtp-meta-new))) -1)
+      (fx= (rtp/rtp-meta-rc (rtp/rtcp-validate-into rtcp-pad-ok 0 12 0 0 1500 (rtp/rtp-meta-new))) -1)
+      (fx= (rtp/rtp-rtcp-validate tr3-badv 0 3 0 64 4 8 1500) -2)
+      (fx= (rtp/rtp-meta-rc (rtp/rtcp-validate-into rtcp-pad-ok 0 12 0 8 1500 (rtp/rtp-meta-new))) 2)
+      (fx= (rtp/rtp-meta-rc (rtp/rtcp-validate-into rtcp-pad-ok 0 12 4 8 1500 (rtp/rtp-meta-new))) -6)
+      (fx= (rtp/rtp-meta-rc (rtp/rtcp-validate-into sr-24 0 24 0 8 1500 (rtp/rtp-meta-new))) -8)
+      (fx= (rtp/rtp-meta-rc (rtp/rtcp-validate-into rr-4 0 4 0 8 1500 (rtp/rtp-meta-new))) -8)
+      (fx= (rtp/rtp-meta-rc (rtp/rtcp-validate-into avb-4 0 4 0 8 1500 (rtp/rtp-meta-new))) -9)
+      (fx= (rtp/rtp-meta-rc (rtp/rtcp-validate-into psfb-8 0 8 0 8 1500 (rtp/rtp-meta-new))) -9)
+      (fx= (rtp/rtp-meta-rc (rtp/rtcp-validate-into sdes-short-chk 0 4 0 8 1500 (rtp/rtp-meta-new))) -9)
+      (fx= (rtp/rtp-meta-rc (rtp/rtcp-validate-into sdes-trail4 0 16 0 8 1500 (rtp/rtp-meta-new))) -9)
+      (fx= (rtp/rtp-meta-rc (rtp/rtcp-validate-into xr-4 0 4 0 8 1500 (rtp/rtp-meta-new))) -9)
+      (fx= (rtp/rtp-meta-rc (rtp/rtcp-validate-into xr-8-ok 0 8 0 8 1500 (rtp/rtp-meta-new))) 2))))
+
+;; Helper to build an SDES packet with n 8-byte valid chunks (4B SSRC + CNAME "a" + END).
+(def- fill-sdes-chunks ((dst !u8-vec) (off i64) (i i64) (n i64)) -> !u8-vec
+  (if (fx>= i n)
+    dst
+    (let* ((p (fx+ off (fx* i 8)))
+           ((d1 !u8-vec) (set-be32 dst p (fx+ 1000 i)))
+           ((d2 !u8-vec) (u8-vec-set (u8-vec-set (u8-vec-set d1 (fx+ p 4) 1) (fx+ p 5) 1) (fx+ p 6) 97)))
+      (fill-sdes-chunks (u8-vec-set d2 (fx+ p 7) 0) off (fx+ i 1) n))))
+
+;; 6c. RFC 3550 s12 reserved PT 72-73 (M=0/1) & adjacent valid PTs 71/74/96,
+;;     2-block XR valid & 2nd-block overrun/truncation, SC=2 & SC=31 SDES chunks (saw-cname
+;;     propagation & malformed 2nd/31st chunk), padded 1-byte/2-byte extensions (pad skip & cap),
+;;     flags=12 & flags=16 policy tests, exact rtp-err-msg strings -1..-12, and padded BYE.
+(def- test-packet-policies () -> bool
+  (let* ((pay (make-payload 16 0 (u8-vec-make 16 0)))
+         ;; PT 72 & 73 with BOTH marker=0 and marker=1 rejected everywhere
+         ((p72-m0 !u8-vec) (build-rtp-hdr 16 2 0 0 0 0 72 1 2 3))
+         ((p72-m1 !u8-vec) (build-rtp-hdr 16 2 0 0 0 1 72 1 2 3))
+         ((p73-m0 !u8-vec) (build-rtp-hdr 16 2 0 0 0 0 73 1 2 3))
+         ((p73-m1 !u8-vec) (build-rtp-hdr 16 2 0 0 0 1 73 1 2 3))
+         ((d-72-0 !u8-vec) (rtp/rtp-encode-into 0 72 1 2 3 pay 0 4 (u8-vec-make 32 170) 4))
+         ((d-72-1 !u8-vec) (rtp/rtp-encode-into 1 72 1 2 3 pay 0 4 (u8-vec-make 32 170) 4))
+         ((d-73-0 !u8-vec) (rtp/rtp-encode-into 0 73 1 2 3 pay 0 4 (u8-vec-make 32 170) 4))
+         ((d-73-1 !u8-vec) (rtp/rtp-encode-into 1 73 1 2 3 pay 0 4 (u8-vec-make 32 170) 4))
+         (ok-pt72-73
+           (and
+             (fx= (rtp/rtp-encode-check 0 72 1 2 3 pay 0 4 32 4) -12)
+             (fx= (rtp/rtp-encode-check 1 72 1 2 3 pay 0 4 32 4) -12)
+             (fx= (rtp/rtp-encode-check 0 73 1 2 3 pay 0 4 32 4) -12)
+             (fx= (rtp/rtp-encode-check 1 73 1 2 3 pay 0 4 32 4) -12)
+             (u8-all-eq? d-72-0 0 32 170)
+             (u8-all-eq? d-72-1 0 32 170)
+             (u8-all-eq? d-73-0 0 32 170)
+             (u8-all-eq? d-73-1 0 32 170)
+             (fx= (u8-vec-len (rtp/rtp-encode 0 72 1 2 3 pay 0 4)) 0)
+             (fx= (u8-vec-len (rtp/rtp-encode 1 73 1 2 3 pay 0 4)) 0)
+             (fx= (rtp/rtp-meta-rc (rtp/rtp-validate-into p72-m0 0 16 0 64 4 1500 (rtp/rtp-meta-new))) -4)
+             (fx= (rtp/rtp-meta-rc (rtp/rtp-validate-into p72-m1 0 16 0 64 4 1500 (rtp/rtp-meta-new))) -4)
+             (fx= (rtp/rtp-meta-rc (rtp/rtp-validate-into p73-m0 0 16 0 64 4 1500 (rtp/rtp-meta-new))) -4)
+             (fx= (rtp/rtp-meta-rc (rtp/rtp-validate-into p73-m1 0 16 0 64 4 1500 (rtp/rtp-meta-new))) -4)
+             (fx= (rtp/rtp-meta-rc (rtp/rtp-validate-into p72-m0 0 16 1 64 4 1500 (rtp/rtp-meta-new))) -4)
+             (fx= (rtp/rtp-meta-rc (rtp/rtp-validate-into p73-m1 0 16 1 64 4 1500 (rtp/rtp-meta-new))) -4)
+             (fx= (rtp/rtp-rtcp-validate p72-m0 0 16 0 64 4 8 1500) -4)
+             (fx= (rtp/rtp-rtcp-validate p73-m0 0 16 0 64 4 8 1500) -4)
+             (fx< (rtp/rtp-rtcp-validate p72-m1 0 16 0 64 4 8 1500) 0)
+             (fx< (rtp/rtp-rtcp-validate p73-m1 0 16 0 64 4 8 1500) 0)))
+         ;; Adjacent valid PTs 71, 74, and 96 with marker=0 and marker=1
+         ((e71-0 !u8-vec) (rtp/rtp-encode 0 71 10 20 30 pay 0 4))
+         ((e71-1 !u8-vec) (rtp/rtp-encode 1 71 11 21 31 pay 0 4))
+         ((e74-0 !u8-vec) (rtp/rtp-encode 0 74 12 22 32 pay 0 4))
+         ((e74-1 !u8-vec) (rtp/rtp-encode 1 74 13 23 33 pay 0 4))
+         ((e96-0 !u8-vec) (rtp/rtp-encode 0 96 14 24 34 pay 0 4))
+         ((e96-1 !u8-vec) (rtp/rtp-encode 1 96 15 25 35 pay 0 4))
+         (ok-adj-pts
+           (and
+             (fx= (rtp/rtp-encode-check 0 71 10 20 30 pay 0 4 16 0) 16)
+             (fx= (rtp/rtp-encode-check 1 71 11 21 31 pay 0 4 16 0) 16)
+             (fx= (rtp/rtp-encode-check 0 74 12 22 32 pay 0 4 16 0) 16)
+             (fx= (rtp/rtp-encode-check 1 74 13 23 33 pay 0 4 16 0) 16)
+             (fx= (rtp/rtp-encode-check 0 96 14 24 34 pay 0 4 16 0) 16)
+             (fx= (rtp/rtp-encode-check 1 96 15 25 35 pay 0 4 16 0) 16)
+             (fx= (rtp/rtp-meta-rc (rtp/rtp-validate-into e71-0 0 16 0 64 4 1500 (rtp/rtp-meta-new))) 1)
+             (fx= (rtp/rtp-meta-rc (rtp/rtp-validate-into e71-1 0 16 0 64 4 1500 (rtp/rtp-meta-new))) 1)
+             (fx= (rtp/rtp-meta-rc (rtp/rtp-validate-into e74-0 0 16 0 64 4 1500 (rtp/rtp-meta-new))) 1)
+             (fx= (rtp/rtp-meta-rc (rtp/rtp-validate-into e74-1 0 16 0 64 4 1500 (rtp/rtp-meta-new))) 1)
+             (fx= (rtp/rtp-meta-rc (rtp/rtp-validate-into e71-0 0 16 1 64 4 1500 (rtp/rtp-meta-new))) -4)
+             (fx= (rtp/rtp-meta-rc (rtp/rtp-validate-into e74-1 0 16 1 64 4 1500 (rtp/rtp-meta-new))) -4)
+             (fx= (rtp/rtp-rtcp-validate e96-0 0 16 0 64 4 8 1500) 1)
+             (fx= (rtp/rtp-rtcp-validate e96-1 0 16 1 64 4 8 1500) 1)))
+         ;; 2-block XR valid (24B: 8B hdr+SSRC + 8B BT=1 + 8B BT=4),
+         ;; 1st-valid + 2nd-overrun (24B: block2 len=2 -> 12B > 8B rem -> -9),
+         ;; and 1st-valid + 2nd-truncated-hdr (20B: 8B + 8B block1 + 4B block2 claiming 8B -> -9)
+         ((xr2-ok0 !u8-vec) (set-be32 (write-rtcp-hdr (u8-vec-make 24 0) 0 2 0 0 207 5) 4 287454020))
+         ((xr2-ok !u8-vec) (set-be16 (u8-vec-set (set-be16 (u8-vec-set xr2-ok0 8 1) 10 1) 16 4) 18 1))
+         ((xr2-ov0 !u8-vec) (set-be32 (write-rtcp-hdr (u8-vec-make 24 0) 0 2 0 0 207 5) 4 287454020))
+         ((xr2-ov !u8-vec) (set-be16 (u8-vec-set (set-be16 (u8-vec-set xr2-ov0 8 1) 10 1) 16 4) 18 2))
+         ((xr2-tr0 !u8-vec) (set-be32 (write-rtcp-hdr (u8-vec-make 20 0) 0 2 0 0 207 4) 4 287454020))
+         ((xr2-tr !u8-vec) (set-be16 (u8-vec-set (set-be16 (u8-vec-set xr2-tr0 8 1) 10 1) 16 4) 18 1))
+         (ok-xr2
+           (and
+             (fx= (rtp/rtp-meta-rc (rtp/rtcp-validate-into xr2-ok 0 24 0 8 1500 (rtp/rtp-meta-new))) 2)
+             (fx= (rtp/rtp-meta-rc (rtp/rtcp-validate-into xr2-ov 0 24 0 8 1500 (rtp/rtp-meta-new))) -9)
+             (fx= (rtp/rtp-meta-rc (rtp/rtcp-validate-into xr2-tr 0 20 0 8 1500 (rtp/rtp-meta-new))) -9)))
+         ;; SDES SC=2 (CNAME chunk 1 + NAME chunk 2 under strict flag 16 -> 2;
+         ;; valid 2-chunk CNAME -> 2; malformed 2nd chunk -> -9) and SC=31 (valid & truncated)
+         ;; Compound SR (28B) + SDES SC=2 (20B: 4B hdr + 8B chunk1 CNAME "a" + 8B chunk2 NAME "b") = 48B
+         ((sc2-cn0 !u8-vec) (write-rtcp-hdr (write-rtcp-hdr (u8-vec-make 48 0) 0 2 0 0 200 6) 28 2 0 2 202 4))
+         ((sc2-cn1 !u8-vec) (u8-vec-set (u8-vec-set (u8-vec-set sc2-cn0 36 1) 37 1) 38 97))
+         ((sc2-cn !u8-vec) (u8-vec-set (u8-vec-set (u8-vec-set sc2-cn1 44 2) 45 1) 46 98))
+         ;; Valid 2-chunk CNAME SDES (20B standalone)
+         ((sc2-both !u8-vec) (fill-sdes-chunks (write-rtcp-hdr (u8-vec-make 20 0) 0 2 0 2 202 4) 4 0 2))
+         ;; Malformed 2nd chunk (chunk1 valid 8B, chunk2 item len=9 overruns)
+         ((sc2-bad2 !u8-vec) (u8-vec-set (fill-sdes-chunks (write-rtcp-hdr (u8-vec-make 20 0) 0 2 0 2 202 4) 4 0 2) 17 9))
+         ;; SC=31: 31 valid 8-byte chunks = 4 + 248 = 252B (len=62); and malformed 31st chunk
+         ((sc31-ok !u8-vec) (fill-sdes-chunks (write-rtcp-hdr (u8-vec-make 252 0) 0 2 0 31 202 62) 4 0 31))
+         ((sc31-bad !u8-vec) (u8-vec-set (fill-sdes-chunks (write-rtcp-hdr (u8-vec-make 252 0) 0 2 0 31 202 62) 4 0 31) 249 9))
+         (ok-sdes-multi
+           (and
+             (fx= (rtp/rtp-meta-rc (rtp/rtcp-validate-into sc2-cn 0 48 16 8 1500 (rtp/rtp-meta-new))) 2)
+             (fx= (rtp/rtp-meta-rc (rtp/rtcp-validate-into sc2-both 0 20 0 8 1500 (rtp/rtp-meta-new))) 2)
+             (fx= (rtp/rtp-meta-rc (rtp/rtcp-validate-into sc2-bad2 0 20 0 8 1500 (rtp/rtp-meta-new))) -9)
+             (fx= (rtp/rtp-meta-rc (rtp/rtcp-validate-into sc31-ok 0 252 0 8 1500 (rtp/rtp-meta-new))) 2)
+             (fx= (rtp/rtp-meta-rc (rtp/rtcp-validate-into sc31-bad 0 252 0 8 1500 (rtp/rtp-meta-new))) -9)))
+         ;; Padded 1-byte and 2-byte extensions (pad skip preserves elems & enforces cap)
+         ;; 1-byte ext [0x00, 0x10, 0xAA, 0x00] -> 1 elem (valid at cap=1); [0x00, 0x10, 0xAA, 0x20, 0xBB, 0x00, 0x00, 0x00] -> 2 elems (-5 at cap=1)
+         ((p1-one !u8-vec) (u8-vec-set (u8-vec-set (set-be16 (set-be16 (build-rtp-hdr 20 2 0 1 0 0 96 1 2 3) 12 48862) 14 1) 17 16) 18 170))
+         ((p1-two0 !u8-vec) (set-be16 (set-be16 (build-rtp-hdr 24 2 0 1 0 0 96 1 2 3) 12 48862) 14 2))
+         ((p1-two !u8-vec) (u8-vec-set (u8-vec-set (u8-vec-set (u8-vec-set p1-two0 17 16) 18 170) 19 32) 20 187))
+         ;; 2-byte ext [0x00, 0x01, 0x01, 0xAA] -> 1 elem (valid at cap=1); [0x00, 0x01, 0x01, 0xAA, 0x02, 0x01, 0xBB, 0x00] -> 2 elems (-5 at cap=1)
+         ((p2-one !u8-vec) (u8-vec-set (u8-vec-set (u8-vec-set (set-be16 (set-be16 (build-rtp-hdr 20 2 0 1 0 0 96 1 2 3) 12 4096) 14 1) 17 1) 18 1) 19 170))
+         ((p2-two0 !u8-vec) (set-be16 (set-be16 (build-rtp-hdr 24 2 0 1 0 0 96 1 2 3) 12 4096) 14 2))
+         ((p2-two !u8-vec) (u8-vec-set (u8-vec-set (u8-vec-set (u8-vec-set (u8-vec-set p2-two0 17 1) 18 1) 20 2) 21 1) 22 187))
+         (ok-ext-pad
+           (and
+             (fx= (rtp/rtp-meta-rc (rtp/rtp-validate-into p1-one 0 20 0 64 1 1500 (rtp/rtp-meta-new))) 1)
+             (fx= (rtp/rtp-meta-rc (rtp/rtp-validate-into p1-two 0 24 0 64 1 1500 (rtp/rtp-meta-new))) -5)
+             (fx= (rtp/rtp-meta-rc (rtp/rtp-validate-into p1-two 0 24 0 64 2 1500 (rtp/rtp-meta-new))) 1)
+             (fx= (rtp/rtp-meta-rc (rtp/rtp-validate-into p2-one 0 20 0 64 1 1500 (rtp/rtp-meta-new))) 1)
+             (fx= (rtp/rtp-meta-rc (rtp/rtp-validate-into p2-two 0 24 0 64 1 1500 (rtp/rtp-meta-new))) -5)
+             (fx= (rtp/rtp-meta-rc (rtp/rtp-validate-into p2-two 0 24 0 64 2 1500 (rtp/rtp-meta-new))) 1)))
+         ;; flag-set? policy unit tests for flags=12 (4|8) and flags=16
+         ((pt64-rtp !u8-vec) (build-rtp-hdr 16 2 0 0 0 0 64 1 2 3))
+         ((pad-rtp !u8-vec) (u8-vec-set (u8-vec-set (build-rtp-hdr 20 2 1 0 0 0 96 1 2 3) 17 99) 19 4))
+         (ok-flags
+           (and
+             (fx= (rtp/rtp-meta-rc (rtp/rtp-validate-into pt64-rtp 0 16 12 64 4 1500 (rtp/rtp-meta-new))) 1)
+             (fx= (rtp/rtp-meta-rc (rtp/rtp-validate-into p1-one 0 20 12 64 4 1500 (rtp/rtp-meta-new))) 1)
+             (fx= (rtp/rtp-meta-rc (rtp/rtp-validate-into pad-rtp 0 20 12 64 4 1500 (rtp/rtp-meta-new))) -6)
+             (fx= (rtp/rtp-meta-rc (rtp/rtcp-validate-into sc2-both 0 20 12 8 1500 (rtp/rtp-meta-new))) 2)
+             (fx= (rtp/rtp-meta-rc (rtp/rtp-validate-into pt64-rtp 0 16 16 64 4 1500 (rtp/rtp-meta-new))) 1)
+             (fx= (rtp/rtp-meta-rc (rtp/rtp-validate-into p1-one 0 20 16 64 4 1500 (rtp/rtp-meta-new))) 1)
+             (fx= (rtp/rtp-meta-rc (rtp/rtp-validate-into pad-rtp 0 20 16 64 4 1500 (rtp/rtp-meta-new))) 1)
+             (fx= (rtp/rtp-meta-rc (rtp/rtcp-validate-into sc2-both 0 20 16 8 1500 (rtp/rtp-meta-new))) -8)))
+         ;; Exact rtp-err-msg strings for -1..-12 and default else
+         (ok-err-msgs
+           (and
+             (equal (rtp/rtp-err-msg -1) "rtp_rtcp: bad arguments, bounds, flags, caps, or undersized meta")
+             (equal (rtp/rtp-err-msg -2) "rtp_rtcp: truncated RTP (<12 B) or RTCP (<4 B) packet")
+             (equal (rtp/rtp-err-msg -3) "rtp_rtcp: invalid RTP/RTCP version (!= 2)")
+             (equal (rtp/rtp-err-msg -4) "rtp_rtcp: RTP CSRC bounds overflow or reserved/forbidden PT (72..73 / RFC 5761 64..95)")
+             (equal (rtp/rtp-err-msg -5) "rtp_rtcp: malformed, truncated, or forbidden RTP header extension")
+             (equal (rtp/rtp-err-msg -6) "rtp_rtcp: invalid, underflow, forbidden, or non-zero padding")
+             (equal (rtp/rtp-err-msg -7) "rtp_rtcp: unknown RTCP PT, length overrun, or trailing partial bytes")
+             (equal (rtp/rtp-err-msg -8) "rtp_rtcp: malformed RTCP SR/RR bounds or RFC 3550 s6.1 compound violation")
+             (equal (rtp/rtp-err-msg -9) "rtp_rtcp: malformed RTCP SDES, BYE, APP, RTPFB/PSFB, XR, or AVB/RSI block")
+             (equal (rtp/rtp-err-msg -10) "rtp_rtcp: RTCP compound sub-packet count exceeds max-rtcp-pkts")
+             (equal (rtp/rtp-err-msg -11) "rtp_rtcp: payload length exceeds max-payload")
+             (equal (rtp/rtp-err-msg -12) "rtp_rtcp: encoder invalid arguments or destination buffer too small")
+             (equal (rtp/rtp-err-msg -99) "rtp_rtcp: malformed")))
+         ;; Padded empty BYE: nonzero outer padding is rejected only under flag 8.
+         ((hdr !u8-vec) (write-rtcp-hdr (u8-vec-make 8 0) 0 2 1 0 203 1))
+         ((bye !u8-vec) (set-be32 hdr 4 3735928324))
+         ((mb !i64-vec) (rtp/rtcp-validate-into bye 0 8 0 8 1500 (rtp/rtp-meta-new))))
+    (and ok-pt72-73 ok-adj-pts ok-xr2 ok-sdes-multi ok-ext-pad ok-flags ok-err-msgs
+      (fx= (rtp/rtp-meta-rc mb) 2)
+      (fx= (i64-vec-ref mb 1) 203)
+      (fx= (i64-vec-ref mb 4) 0)
+      (fx= (i64-vec-ref mb 9) 4)
+      (fx= (rtp/rtp-meta-rc (rtp/rtcp-validate-into bye 0 8 8 8 1500 (rtp/rtp-meta-new))) -6))))
+
+;; BYE reason 03 62 79 65 is not a source, with or without outer padding.
+;; For SC=1 the SSRC 11 22 33 44 precedes the same reason.
+(def- test-bye-reason-ssrc () -> bool
+  (let* ((reason 56785253)
+         ((empty !u8-vec) (set-be32 (write-rtcp-hdr (u8-vec-make 8 0) 0 2 0 0 203 1) 4 reason))
+         ((padded !u8-vec) (u8-vec-set (set-be32 (write-rtcp-hdr (u8-vec-make 12 0) 0 2 1 0 203 2) 4 reason) 11 4))
+         ((one !u8-vec) (set-be32 (set-be32 (write-rtcp-hdr (u8-vec-make 12 0) 0 2 0 1 203 2) 4 287454020) 8 reason))
+         ((m0 !i64-vec) (rtp/rtcp-validate-into empty 0 8 0 8 1500 (rtp/rtp-meta-new)))
+         ((mp !i64-vec) (rtp/rtp-rtcp-validate-into padded 0 12 0 64 4 8 1500 (rtp/rtp-meta-new)))
+         ((m1 !i64-vec) (rtp/rtcp-validate-into one 0 12 0 8 1500 (rtp/rtp-meta-new))))
+    (and (fx= (rtp/rtp-meta-rc m0) 2) (fx= (i64-vec-ref m0 4) 0)
+         (fx= (rtp/rtp-meta-rc mp) 2) (fx= (i64-vec-ref mp 4) 0) (fx= (i64-vec-ref mp 9) 4)
+         (fx= (rtp/rtp-meta-rc m1) 2) (fx= (i64-vec-ref m1 4) 287454020))))
+
+;; 7. Zero-alloc steady-state reuse loop & GC probe entrypoint.
+(def- reuse-loop ((rtcp &u8-vec) (rlen i64) (pay &u8-vec) (plen i64) (rem i64)
+                  (meta !i64-vec) (dst !u8-vec) (acc i64)) -> i64
+  (if (fx<= rem 0)
+    acc
+    (let* (((d1 !u8-vec) (rtp/rtp-encode-into 1 96 (fxand rem 65535) 1000 42 pay 0 plen dst 4))
+           ((m1 !i64-vec) (rtp/rtp-rtcp-validate-into d1 4 (fx+ 12 plen) 1 64 8 8 1500 meta))
+           (rc1 (rtp/rtp-meta-rc m1))
+           ((m2 !i64-vec) (rtp/rtcp-validate-into rtcp 0 rlen 16 8 1500 m1))
+           (rc2 (rtp/rtp-meta-rc m2)))
+      (reuse-loop rtcp rlen pay plen (fx- rem 1) m2 d1 (fx+ acc (fx+ rc1 rc2))))))
+
+;; Build a 40-byte strict RTCP SR + SDES(CNAME) compound fixture for the zero-alloc reuse probe.
+(def- build-probe-rtcp () -> !u8-vec
+  (let* (((c0 !u8-vec) (u8-vec-make 40 0))
+         ((c1 !u8-vec) (write-rtcp-hdr c0 0 2 0 0 200 6))
+         ((c2 !u8-vec) (write-rtcp-hdr c1 28 2 0 1 202 2)))
+    (u8-vec-set (u8-vec-set (u8-vec-set c2 36 1) 37 1) 38 97)))
+
+;; Verify 2,000 encode/validate reuse iterations succeed without allocating per call.
+(def- test-zero-alloc-reuse () -> bool
+  (let* ((rtcp (build-probe-rtcp))
+         (pay (make-payload 64 0 (u8-vec-make 64 0)))
+         ((meta !i64-vec) (rtp/rtp-meta-new))
+         ((dst !u8-vec) (u8-vec-make 96 0)))
+    (fx= (reuse-loop rtcp 40 pay 64 2000 meta dst 0) 6000)))
+
+;; Zero-alloc GC-stats probe entrypoint (0 B steady-state allocation across n iterations).
+(def gc-probe ((n i64)) -> i64
+  (let* ((rtcp (build-probe-rtcp))
+         (pay (make-payload 64 0 (u8-vec-make 64 0)))
+         ((meta !i64-vec) (rtp/rtp-meta-new))
+         ((dst !u8-vec) (u8-vec-make 96 0)))
+    (reuse-loop rtcp 40 pay 64 n meta dst 0)))
+
+;; Run all rtp_rtcp_checked conformance, boundary, canary, and zero-alloc reuse test suites.
+(def main () -> str
+  (cond
+    ((not (test-rtp-valid-and-ext)) (error "rtp_rtcp_checked_test: valid RTP/ext failed"))
+    ((not (test-rtcp-valid-compound)) (error "rtp_rtcp_checked_test: valid RTCP compound failed"))
+    ((not (test-errors-1-to-6)) (error "rtp_rtcp_checked_test: errors -1..-6 failed"))
+    ((not (test-errors-7-to-11)) (error "rtp_rtcp_checked_test: errors -7..-11 failed"))
+    ((not (test-encoder-and-canary)) (error "rtp_rtcp_checked_test: encoder/canary failed"))
+    ((not (test-extension-and-body-conformance)) (error "rtp_rtcp_checked_test: extension/body conformance failed"))
+    ((not (test-header-and-extension-boundaries)) (error "rtp_rtcp_checked_test: header/extension boundaries failed"))
+    ((not (test-packet-policies)) (error "rtp_rtcp_checked_test: packet policies failed"))
+    ((not (test-bye-reason-ssrc)) (error "rtp_rtcp_checked_test: BYE reason SSRC failed"))
+    ((not (test-zero-alloc-reuse)) (error "rtp_rtcp_checked_test: zero-alloc reuse failed"))
+    (t "RTP_RTCP_CHECKED_OK ALL_TESTS_PASSED")))

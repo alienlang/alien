@@ -1,6 +1,6 @@
 ;; regress: modes=o1,o2,gc64k,eval,a64
 ;; Maps evacuated out of with-arena keep structural equality and lookup parity when used directly or nested inside
-;; vectors/pairs as map keys (AIR-H/AIR-L parity also verified in tests/run_air_m2_selftest.aln).
+;; vectors/pairs as map keys (AIR-H/AIR-L parity also verified in tests/air/run_air_m2_selftest.aln).
 (struct Pt (x i64) (y i64))
 (struct Fp (x f64) (y f64))
 

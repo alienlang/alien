@@ -2,7 +2,7 @@
 ;;; examples/alien_os/hal/build_hal.aln -- shared HW-HAL build driver (docs/ALIEN-OS-HW-HAL-DESIGN.md Section 3.1)
 ;;;
 ;;; Builds each base, board and optional profile closure from its manifest in
-;;; tests/os/run_os_hal_modularity_test.aln and reports linked probe sizes:
+;;; tests/os/hal/run_os_hal_modularity_test.aln and reports linked probe sizes:
 ;;;   - native ELF (relocatable ELF64 with symbols): .text, .rodata, .data and .bss of three synthetic import
 ;;;     probes (an empty program, the profile's system modules, and system plus HAL roots), giving the HAL delta and
 ;;;     the whole-system delta of the probes, plus the linked-symbol audit of the profile probe: no symbol of a
@@ -541,7 +541,7 @@
 (def xa-cli-main () -> i64 (!io !fs-ro !fs !exec !try)
   (let* ((args (cdr (sys-argv))) (cwd0 (sh/cwd))
          (root (arg-val args "--root" (if (null cwd0) "." cwd0)))
-         (mf (arg-val args "--manifest" (sh/path-join root "tests/os/run_os_hal_modularity_test.aln")))
+         (mf (arg-val args "--manifest" (sh/path-join root "tests/os/hal/run_os_hal_modularity_test.aln")))
          (only (arg-val args "--profile" "")) (wasm (not (mem "--no-wasm" args)))
          (ps (if (sh/file-p mf) (manifest-data (read-file mf) "hal-profiles") nil)))
     (cond ((not (sh/file-p (sh/path-join root "build/alien")))

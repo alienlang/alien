@@ -19,13 +19,13 @@ Every bus driver in `ahal-3` is a pure (`--caps none`) control-plane transducer 
 
 ## Raw Flash Read-Only Policy (v1)
 
-Per Section 6.2 of the design, raw flash is read-only in v1. Neither `os_hal_spinor` nor `os_hal_spinand` exports program, erase, or non-volatile register-write entry points, every emitted SPI frame is checked against a read-only allowlist, and the `T0` linked-symbol bans in [`tests/os/run_os_hal_modularity_test.aln`](../../../tests/os/run_os_hal_modularity_test.aln) enforce zero write symbols.
+Per Section 6.2 of the design, raw flash is read-only in v1. Neither `os_hal_spinor` nor `os_hal_spinand` exports program, erase, or non-volatile register-write entry points, every emitted SPI frame is checked against a read-only allowlist, and the `T0` linked-symbol bans in [`tests/os/hal/run_os_hal_modularity_test.aln`](../../../tests/os/hal/run_os_hal_modularity_test.aln) enforce zero write symbols.
 
 ## Running the Suites
 
 ```sh
 # Run the embedded bus and read-only raw-flash suite directly:
-build/alien-run --lib-dir lib tests/os/run_alienhal_bus_test.aln
+build/alien-run --lib-dir lib tests/os/hal/run_alienhal_bus_test.aln
 
 # Run the full HW-HAL core, modularity, platform and bus suites:
 make test-os-hal

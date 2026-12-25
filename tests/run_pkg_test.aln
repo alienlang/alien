@@ -1145,7 +1145,7 @@
       (run-modes repo-dir
         alien
         "perf_guard_tradeoff --verify-ir"
-        "tests/perf_guard_tradeoff_test.aln"
+        "tests/tooling/perf_guard_tradeoff_test.aln"
         (list "--verify-ir" "--lib-dir" "tools/scripts" "--lib-dir" "bench/perf_guard")
         "PERF_GUARD_TRADEOFF_TESTS_PASSED"
         (all-modes)))))
@@ -1338,9 +1338,9 @@
     (list "gzip_checked" "tests/stdlib/codec/gzip_checked_test.aln" "GZIP_CHECKED_OK ALL_TESTS_PASSED")
     (list "zstd_checked" "tests/stdlib/codec/zstd_checked_test.aln" "ZSTD_CHECKED_OK ALL_TESTS_PASSED")
     (list "lz4_checked" "tests/stdlib/codec/lz4_checked_test.aln" "LZ4_CHECKED_OK ALL_TESTS_PASSED")
-    (list "bzip2_checked" "tests/bzip2_checked_test.aln" "BZIP2_CHECKED_OK ALL_TESTS_PASSED")
-    (list "xz_checked" "tests/xz_checked_test.aln" "XZ_CHECKED_OK ALL_TESTS_PASSED")
-    (list "snappy_checked" "tests/snappy_checked_test.aln" "SNAPPY_CHECKED_OK ALL_TESTS_PASSED")
+    (list "bzip2_checked" "tests/stdlib/checked/bzip2_checked_test.aln" "BZIP2_CHECKED_OK ALL_TESTS_PASSED")
+    (list "xz_checked" "tests/stdlib/checked/xz_checked_test.aln" "XZ_CHECKED_OK ALL_TESTS_PASSED")
+    (list "snappy_checked" "tests/stdlib/checked/snappy_checked_test.aln" "SNAPPY_CHECKED_OK ALL_TESTS_PASSED")
     (list "png_checked" "tests/stdlib/media/png_checked_test.aln" "PNG_CHECKED_OK ALL_TESTS_PASSED")
     (list "wav_checked" "tests/stdlib/media/wav_checked_test.aln" "WAV_CHECKED_OK ALL_TESTS_PASSED")
     (list "flac_checked" "tests/stdlib/media/flac_checked_test.aln" "FLAC_CHECKED_OK ALL_TESTS_PASSED")
@@ -2598,14 +2598,14 @@
 ;; -O2 --fail-on-opt-fallback, AArch64 QEMU, and Wasm32 compact.
 (def run-sqlite-checked ((repo-dir str) (alien str) (tmp-dir str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs !fs-ro !exec)
   (->> tally
-    (run-modes repo-dir alien "sqlite_checked --strict-types --caps none" "tests/sqlite_checked_test.aln"
+    (run-modes repo-dir alien "sqlite_checked --strict-types --caps none" "tests/stdlib/checked/sqlite_checked_test.aln"
       (list "--strict-types" "--caps" "none") "SQLITE_CHECKED_OK ALL_TESTS_PASSED" (all-modes))
     (run-marker-check repo-dir "sqlite_checked -O2 --fail-on-opt-fallback"
       (list alien "-O2" "--check-only" "--strict-types" "--caps" "none" "--fail-on-opt-fallback" "--lib-dir" "lib"
             "--file" "lib/sqlite_checked.aln")
       nil nil)
-    (run-pure-a64 repo-dir alien tmp-dir "sqlite_checked" "tests/sqlite_checked_test.aln")
-    (run-pure-wasm32-compact repo-dir alien tmp-dir "sqlite_checked" "tests/sqlite_checked_test.aln")))
+    (run-pure-a64 repo-dir alien tmp-dir "sqlite_checked" "tests/stdlib/checked/sqlite_checked_test.aln")
+    (run-pure-wasm32-compact repo-dir alien tmp-dir "sqlite_checked" "tests/stdlib/checked/sqlite_checked_test.aln")))
 
 ;; Runs the live system git differential oracle in every mode; [SKIP] (git missing) passes through uncounted.
 (def run-git-oracle-modes ((repo-dir str) (alien str) modes (tally (pair i64 i64))) -> (pair i64 i64) (!io !exec)
@@ -2982,7 +2982,7 @@
       (let* ((bin (sh/path-join tmp-dir "ttf_checked_real_o2"))
              (t1 (run-marker-check repo-dir "ttf_checked real-system-font build -O2"
                    (list alien "-O2" "--strict-types" "--caps" "none" "--lib-dir" "lib"
-                         "--file" "tests/ttf_checked_test.aln" "--bin" bin) nil nil tally)))
+                         "--file" "tests/stdlib/checked/ttf_checked_test.aln" "--bin" bin) nil nil tally)))
         (if (sh/file-p bin)
           (run-marker-check repo-dir "ttf_checked real-system-font DejaVuSans.ttf (flags=31) + lib/ttf.aln interop"
             (list bin "--call" "real-system-font" "--file-arg" font)
@@ -2993,7 +2993,7 @@
 ;; --fail-on-opt-fallback, AArch64, Wasm32 compact, and DejaVuSans.ttf real-font interop.
 (def run-ttf-checked ((repo-dir str) (alien str) (tmp-dir str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs !fs-ro !exec)
   (->> tally
-    (run-checked-codec repo-dir alien tmp-dir "ttf_checked" "tests/ttf_checked_test.aln" "TTF_CHECKED_OK ALL_TESTS_PASSED")
+    (run-checked-codec repo-dir alien tmp-dir "ttf_checked" "tests/stdlib/checked/ttf_checked_test.aln" "TTF_CHECKED_OK ALL_TESTS_PASSED")
     (run-ttf-checked-real-font repo-dir alien tmp-dir)))
 
 ;; Runs tests/stdlib/media/gif_oracle_test.aln in one mode, passing [SKIP] through uncounted when go is absent.
@@ -4382,8 +4382,8 @@
         "GATE_S_STRUCTURE_PASS:" (o2))))
     (sec "png" run-png) (only "png_checked" '((rat run-named-checked-codec "png_checked")))
     ;; Section jpeg: zero-caps strict compile of jpeg, pure suite across all modes and AArch64, plus fixture/bomb/scale gate.
-    (sec "jpeg" '((rat run-pdf-compiles ("jpeg")) (ra run-modes "jpeg --strict-types --caps none" "tests/jpeg_test.aln" strict "ALL_TESTS_PASSED" all)
-      (rat run-pure-a64 "jpeg" "tests/jpeg_test.aln")
+    (sec "jpeg" '((rat run-pdf-compiles ("jpeg")) (ra run-modes "jpeg --strict-types --caps none" "tests/stdlib/media/jpeg_test.aln" strict "ALL_TESTS_PASSED" all)
+      (rat run-pure-a64 "jpeg" "tests/stdlib/media/jpeg_test.aln")
       (ra run-modes "image_scale JPEG fixtures (incl. 256x256 prog 4:2:0), DRI/H3 gates" "tests/stdlib/media/image_scale_test.aln"
         ("--strict-types" "--caps" "io,fs" "--args" "(\"jpeg\")") "JPEG_SCALE_OK" (o2))
       (ra run-opt-fallback-dual "jpeg_color" "lib/jpeg_color.aln") (ra run-opt-fallback-dual "jpeg_thumb" "lib/jpeg_thumb.aln")))
@@ -4832,35 +4832,35 @@
     (sec "ssh_checked" '((rat run-checked-codec "ssh_checked" "tests/stdlib/net/ssh_checked_test.aln" "SSH_CHECKED_OK ALL_TESTS_PASSED")))
     (sec "elf_checked" '((rat run-checked-codec "elf_checked" "tests/stdlib/codec/elf_checked_test.aln" "ELF_CHECKED_OK ALL_TESTS_PASSED")))
     ;; Section pe_checked: checked Microsoft PE32/PE32+ COFF anti-CVE codec conformance on x86-64, AArch64, and Wasm32 compact.
-    (sec "pe_checked" '((rat run-checked-codec "pe_checked" "tests/pe_checked_test.aln" "PE_CHECKED_OK ALL_TESTS_PASSED")))
+    (sec "pe_checked" '((rat run-checked-codec "pe_checked" "tests/stdlib/checked/pe_checked_test.aln" "PE_CHECKED_OK ALL_TESTS_PASSED")))
     ;; Section macho_checked: checked Apple Mach-O 64-bit (LE/BE) & Universal Fat anti-CVE loader codec conformance
     ;; across -O1/-O2/GC64K, -O2 --fail-on-opt-fallback, AArch64, and Wasm32 compact.
-    (sec "macho_checked" '((ra run-modes "macho_checked --strict-types --caps none" "tests/macho_checked_test.aln" strict
+    (sec "macho_checked" '((ra run-modes "macho_checked --strict-types --caps none" "tests/stdlib/checked/macho_checked_test.aln" strict
                              "MACHO_CHECKED_OK ALL_TESTS_PASSED" all)
       (r run-marker-check "macho_checked -O2 --fail-on-opt-fallback"
         (alien "-O2" "--check-only" "--strict-types" "--caps" "none" "--fail-on-opt-fallback" "--lib-dir" "lib" "--file"
-          "tests/macho_checked_test.aln") nil nil)
-      (rat run-pure-a64 "macho_checked" "tests/macho_checked_test.aln") (rat run-pure-wasm32-compact "macho_checked" "tests/macho_checked_test.aln")))
+          "tests/stdlib/checked/macho_checked_test.aln") nil nil)
+      (rat run-pure-a64 "macho_checked" "tests/stdlib/checked/macho_checked_test.aln") (rat run-pure-wasm32-compact "macho_checked" "tests/stdlib/checked/macho_checked_test.aln")))
     ;; Section ogg_checked: checked RFC 3533 Ogg anti-CVE codec conformance on x86-64, AArch64, and Wasm32 compact.
-    (sec "ogg_checked" '((ra run-modes "ogg_checked --strict-types --caps none" "tests/ogg_checked_test.aln" strict "OGG_CHECKED_OK ALL_TESTS_PASSED" all)
+    (sec "ogg_checked" '((ra run-modes "ogg_checked --strict-types --caps none" "tests/stdlib/checked/ogg_checked_test.aln" strict "OGG_CHECKED_OK ALL_TESTS_PASSED" all)
       (r run-marker-check "ogg_checked -O2 --fail-on-opt-fallback"
         (alien "-O2" "--check-only" "--strict-types" "--caps" "none" "--fail-on-opt-fallback" "--lib-dir" "lib" "--file" "lib/ogg_checked.aln") nil
         nil)
-      (rat run-pure-a64 "ogg_checked" "tests/ogg_checked_test.aln") (rat run-pure-wasm32-compact "ogg_checked" "tests/ogg_checked_test.aln")))
+      (rat run-pure-a64 "ogg_checked" "tests/stdlib/checked/ogg_checked_test.aln") (rat run-pure-wasm32-compact "ogg_checked" "tests/stdlib/checked/ogg_checked_test.aln")))
     ;; Section mp4_checked: checked ISO/IEC 14496-12 ISO BMFF / MP4 anti-CVE codec conformance on x86-64, AArch64, and Wasm32 compact.
-    (sec "mp4_checked" '((rat run-checked-codec "mp4_checked" "tests/mp4_checked_test.aln" "MP4_CHECKED_OK ALL_TESTS_PASSED")))
+    (sec "mp4_checked" '((rat run-checked-codec "mp4_checked" "tests/stdlib/checked/mp4_checked_test.aln" "MP4_CHECKED_OK ALL_TESTS_PASSED")))
     ;; Section pcap_checked: checked libpcap 2.4 / PCAPNG 1.0 anti-CVE codec conformance on x86-64, AArch64, and Wasm32 compact.
-    (sec "pcap_checked" '((rat run-checked-codec "pcap_checked" "tests/pcap_checked_test.aln" "PCAP_CHECKED_OK ALL_TESTS_PASSED")))
-    (sec "net_pkt_checked" '((rat run-checked-codec "net_pkt_checked" "tests/net_pkt_checked_test.aln" "NET_PKT_CHECKED_OK ALL_TESTS_PASSED")))
-    (sec "pgwire_checked" '((rat run-checked-codec "pgwire_checked" "tests/pgwire_checked_test.aln" "PGWIRE_CHECKED_OK ALL_TESTS_PASSED")))
+    (sec "pcap_checked" '((rat run-checked-codec "pcap_checked" "tests/stdlib/checked/pcap_checked_test.aln" "PCAP_CHECKED_OK ALL_TESTS_PASSED")))
+    (sec "net_pkt_checked" '((rat run-checked-codec "net_pkt_checked" "tests/stdlib/checked/net_pkt_checked_test.aln" "NET_PKT_CHECKED_OK ALL_TESTS_PASSED")))
+    (sec "pgwire_checked" '((rat run-checked-codec "pgwire_checked" "tests/stdlib/checked/pgwire_checked_test.aln" "PGWIRE_CHECKED_OK ALL_TESTS_PASSED")))
     ;; Section rtp_rtcp_checked: checked RFC 3550/8285/5761 RTP + RTCP codec conformance on x86-64, AArch64, and Wasm32 compact.
-    (sec "rtp_rtcp_checked" '((rat run-checked-codec "rtp_rtcp_checked" "tests/rtp_rtcp_checked_test.aln" "RTP_RTCP_CHECKED_OK ALL_TESTS_PASSED")))
-    (sec "brotli_checked" '((rat run-checked-codec "brotli_checked" "tests/brotli_checked_test.aln" "BROTLI_CHECKED_OK ALL_TESTS_PASSED")))
+    (sec "rtp_rtcp_checked" '((rat run-checked-codec "rtp_rtcp_checked" "tests/stdlib/checked/rtp_rtcp_checked_test.aln" "RTP_RTCP_CHECKED_OK ALL_TESTS_PASSED")))
+    (sec "brotli_checked" '((rat run-checked-codec "brotli_checked" "tests/stdlib/checked/brotli_checked_test.aln" "BROTLI_CHECKED_OK ALL_TESTS_PASSED")))
     ;; Section tiff_checked: checked TIFF 6.0 & EXIF IFD cycle-free hardened codec conformance on x86-64, AArch64, and Wasm32 compact.
-    (sec "tiff_checked" '((rat run-checked-codec "tiff_checked" "tests/tiff_checked_test.aln" "TIFF_CHECKED_OK ALL_TESTS_PASSED")))
-    (sec "parquet_checked" '((rat run-checked-codec "parquet_checked" "tests/parquet_checked_test.aln" "PARQUET_CHECKED_OK ALL_TESTS_PASSED")))
+    (sec "tiff_checked" '((rat run-checked-codec "tiff_checked" "tests/stdlib/checked/tiff_checked_test.aln" "TIFF_CHECKED_OK ALL_TESTS_PASSED")))
+    (sec "parquet_checked" '((rat run-checked-codec "parquet_checked" "tests/stdlib/checked/parquet_checked_test.aln" "PARQUET_CHECKED_OK ALL_TESTS_PASSED")))
     ;; Section ebml_checked: checked RFC 8794 EBML v1 & Matroska/WebM anti-CVE codec conformance on x86-64, AArch64, and Wasm32 compact.
-    (sec "ebml_checked" '((rat run-checked-codec "ebml_checked" "tests/ebml_checked_test.aln" "EBML_CHECKED_OK ALL_TESTS_PASSED")))
+    (sec "ebml_checked" '((rat run-checked-codec "ebml_checked" "tests/stdlib/checked/ebml_checked_test.aln" "EBML_CHECKED_OK ALL_TESTS_PASSED")))
     ;; Section peg: zero-caps strict compiles of text.peg_syntax/text.peg_opt/text.peg_fast/text.peg_vm/text.peg,
     ;; dual-target --opt-notes --fail-on-opt-fallback, deterministic self-hosting/JSON-oracle/LR suite,
     ;; FastPlan optimization & security regressions (x86-64/AArch64/Wasm32 compact with --verify-ir & strict marker checks),

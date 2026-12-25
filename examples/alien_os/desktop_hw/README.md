@@ -104,8 +104,8 @@ chmod 0700 "$WORK_DIR"
   --work-dir "$WORK_DIR" --save-ppm-dir "$WORK_DIR/ppms" --require-kvm
 
 # 3. Run the 10-group bare-metal KVM desktop test suite (fails closed on missing /dev/kvm)
-./build/alien-run --lib-dir lib tests/os/run_os_desktop_hw_kvm_test.aln --require-kvm
+./build/alien-run --lib-dir lib tests/os/desktop/run_os_desktop_hw_kvm_test.aln --require-kvm
 
 # 4. Run the companion pure T3-HW adapter unit suite
-./build/alien-run --lib-dir lib tests/os/run_os_desktop_hw_test.aln
+./build/alien-run --lib-dir lib tests/os/desktop/run_os_desktop_hw_test.aln
 ```

@@ -147,4 +147,4 @@ The approved v1.20 TPM 2.0 NV inventory (`lib/os/keystore_tpm_wire.aln`) defines
   - `lib/os/wasm_opfs_env.aln` (standalone `T3-Wasm` OPFS envelope leaf, cap `250` LOC): imports ONLY `result`, `os.sys`, `crypto_safe`.
 - **Small additive v1 helper exports (`lib/os/boot_sig.aln` stays 0 B untouched!)**:
   - `lib/os/keystore.aln`: `ks-cap-mint-user`, `ks-cap-attenuate-user`, `ks-cap-mint-admin-pkg`, `ks-cap-revoke-dom`, `ks-dom-has-live-cap-p`, `ks-gate-use-and-burn`, `ks-broker-dsk-derive`.
-- **Verification suite**: `tests/os/run_os_bpk_m5_test.aln` (wired into `make verify-alienboot`) plus updated M1/M2 modularity allowlists & closure bans in `tests/os/run_os_bpk_modularity_test.aln` proving `0 B` crypto/code added to `Stage 1`, `T0`, `T1`, `T2-noTPM`, and `bpk_wasm.aln` and `CRYPTO_HITS = 0`.
+- **Verification suite**: `tests/os/boot/run_os_bpk_m5_test.aln` (wired into `make verify-alienboot`) plus updated M1/M2 modularity allowlists & closure bans in `tests/os/boot/run_os_bpk_modularity_test.aln` proving `0 B` crypto/code added to `Stage 1`, `T0`, `T1`, `T2-noTPM`, and `bpk_wasm.aln` and `CRYPTO_HITS = 0`.

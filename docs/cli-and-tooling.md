@@ -119,7 +119,7 @@ If you already have a native `build/alien-compiler` (or set `BOOTSTRAP_BIN=/path
   zero external network or DNS calls; typical warm-build target at `QUICK_TEST_JOBS=4` is ~2 to 3 minutes
   wall time and ~1.5 GiB peak process RSS).
 - **`make test-mt`:** Runs multi-target smoke checks (swarm selftest, seeded multi-target differential oracle, Win64 SIMD spill, and native macOS host/SDK checks on Darwin).
-- **`make test-air-m5a`:** Runs [`tests/run_air_m5a_selftest.aln`](../tests/run_air_m5a_selftest.aln) (`air-m5a-selftest`): verifies all 79 AArch64 AIR M5A checks including the 34 offline parity fixtures under [`tests/air_m5a_parity/`](../tests/air_m5a_parity/) and NEON execution fixture under [`tests/air_m5a_neon/`](../tests/air_m5a_neon/).
+- **`make test-air-m5a`:** Runs [`tests/air/run_air_m5a_selftest.aln`](../tests/air/run_air_m5a_selftest.aln) (`air-m5a-selftest`): verifies all 79 AArch64 AIR M5A checks including the 34 offline parity fixtures under [`tests/air_m5a_parity/`](../tests/air_m5a_parity/) and NEON execution fixture under [`tests/air_m5a_neon/`](../tests/air_m5a_neon/).
 - **`make test-darwin-full`:** On Apple Silicon macOS hosts, runs a cold bootstrap verifying byte-exact Stage-2 == Stage-3 Mach-O objects, `alien-test --only 0`, `make render-src`, and portable `build/alien-test` suites.
 - **`make test-lib` / `test-lib-fast`:**
   - Runs the [`lib/`](../lib/) package, scripting, and cross-library suites ([`./tests/run_pkg_test.aln`](../tests/run_pkg_test.aln) `all`: full mode runs `-O1`, `-O2`, and 64 KiB heap; `test-lib-fast` runs parallel `--fast` omitting `-O1` duplicates; pass `--shard K N` with `0 <= K < N <= 64` for deterministic round-robin section sharding), plus Lean 4 extraction of [`path`](api-reference.md#path-libpathaln).
@@ -499,7 +499,7 @@ If you already have a native `build/alien-compiler` (or set `BOOTSTRAP_BIN=/path
     safety from 4 concrete `witness_*` theorems including `"123456789" -> 0xCBF43926`; ARM64 (XZ Utils
     5.4.0, `0x0A`) and RISC-V (XZ Utils 5.6.0, `0x0B`) filters are intentionally rejected under XZ File
     Format v1.0.4 (`-8`); Lean proves CRC-32 range/step/rejection + the concrete vector while executable
-    bit-level CRC-32 parity is checked by `tests/xz_checked_test.aln` and `run-mutants.aln --suite xz`;
+    bit-level CRC-32 parity is checked by `tests/stdlib/checked/xz_checked_test.aln` and `run-mutants.aln --suite xz`;
     full LZMA2 range decompression and CRC-64/SHA-256 payload verification live in
     [`lib/compress/xz.aln`](../lib/compress/xz.aln)).
   - `verify-xaoa-checked` pins Lean 4.36.0 and verifies byte-identical mechanical `alien-lean` extraction of all 30 pure roots from [`tools/xao_linker/xa_xao_checked.aln`](../tools/xao_linker/xa_xao_checked.aln) into [`bench/verify/xaoa_checked_proof.lean`](../bench/verify/xaoa_checked_proof.lean) (29 public / 34 total Init-only theorems covering the 124-byte / 28-section `XAOA` header, zeroed relocation slots 11/12 with opaque preserved slots 13..24, inductive contiguous `fspan`/`dspan`/Section-27 `xis_use` partitions with honoured alignment, `.text`-only executable targets with four-byte alignment on AArch64, and strictly half-open `XREL2` framing; `0 sorry`, 100% `#print axioms`-audited, plus a 10-mutant real-production kill gate).
@@ -797,21 +797,21 @@ If you already have a native `build/alien-compiler` (or set `BOOTSTRAP_BIN=/path
 - **`make verify-hw-leaves`:** Runs [`./tools/scripts/verify_hw_leaves.aln`](../tools/scripts/verify_hw_leaves.aln) `--full --with-lean`: compiles [`bench/verify/run_verify.aln`](../bench/verify/run_verify.aln) once per invocation, audits all 12 registered dual-body hardware-leaf families across `crypto`, `audio_rt`, `media_mobile`, `ml`, and `alien_s` (file existence, single-source wired live runners, live non-comment probe symbols with ISO C11 trigraph decoding and line splicing, single-pass `O(N)` lexical Lean 4 admission scan plus canonical `--scan-lean-file`), runs 57 planted-fault negative mutation self-tests plus 16 positive/skip controls (including Init-only `import Std` and weakened `isErr` definition-pin rejection on `DualBodyLeafContract.lean`, AVX2-without-FMA / partial-hit / identical-dispatch regressions, and a live mutated-binary isolated `ALIEN_NO_AVX2=1` regression), executes sanitized-environment multi-tier HW-vs-portable A/B parity across all 12 families (verifying live HW execution telemetry and host `/proc/cpuinfo` ISA flags on `crypto-aead-gcm-siv`, `media-simd-r5`, `audio-rt-dsp`, `ml-cpu-fused-quant`, and `alien-s-rt-bytes`, and checking host `/proc/cpuinfo` ISA flags with `[SKIP]` fallback on the other 7 families), and kernel-checks [`bench/verify/alien_s/DualBodyLeafContract.lean`](../bench/verify/alien_s/DualBodyLeafContract.lean) (20 public theorems + 9 core definition pins, Init-only imports, `0 sorry`, standard axioms only, using one resolved `sh/find-lean` binary; see [Dual-Body Verified Hardware Leaves](verified-hardware-leaves.md)).
 - **`make verify-os-capstone`:** Runs [`tests/os/run_os_capstone_verify_test.aln`](../tests/os/run_os_capstone_verify_test.aln) `--require-lean`: checks 0-drift extraction of `ExtractedUnified.lean`, emits and verifies all 4 `C11..C13` extracted pure decision-model leaves through `build/alien-ir-verify --strict-unpriv` on both x86-64 and AArch64, verifies structural 1-to-1 `CAP_SVC_TABLE`/`CAP_POLICY_C5_SUMMARY`/`CAP_NET_GRANTS` and `kabi_kernel.aln` `OBJ_*` (`0..14` + `OBJ_DOM`) parity, scans and compiles [`bench/verify/os/OsCapstoneBridge.lean`](../bench/verify/os/OsCapstoneBridge.lean) (**100 public / 120 total** Init-only theorems covering `C1..C10` kernel-linked leaves, direct Boot Stage-1 `AOSC`/`AOSSLOT1`/Root-3/egress & `IpcDesc32` proofs, `C4b` AlienNet leaf parity, `C5` policy join + `OBJ_KEYSTORE = 14` disjointness, `C6a`/`C6b` consent & export admission with post-burn/replay and mutation witnesses, `C7` dial/export SSRF impossibility, `C8..C10` vTPM 2.0 / KeystoreCap / AOSKBLK1 CoW / C-PQ1 hybrid signature soundness, `A64-C8..C11` `AOSFLR1` pure dual-mirror selection model, extracted `a64_pte_*` three-state algebraic disjointness, sequential ASID/generation slot model, floor-advance admission predicate invariants, and `C11..C13` extracted pure decision-model leaves: `C11` `cap_v21_afs_flow_admit` modeling [`docs/designs/os/alien-fs-hw-storage-design.md`](designs/os/alien-fs-hw-storage-design.md) Section 2.2 store-fence / client-op gating in `kcapstone_afs.inc` and the [`docs/designs/os/alien-fs-proven-access-design.md`](designs/os/alien-fs-proven-access-design.md) Section 3.1 write-down / sink-confinement / reply taint-fold half (not full Rule A3(a)-(d)), `C12` `cap_aosw1_snap_admit` as an abstract whole-OS provenance decision model complementing [`tools/os_whole_audit.aln`](../tools/os_whole_audit.aln) (`os-wc-coherent-p` / `os-wc-epoch-step-ok`) and `capstone_tpm2_leaves.aln`/`capstone_tpm_leaves.aln` PCR-12 closure invariants, and `C13` `cap_a64_boot_admit` / `cap_a64_quarantine_latch` mirroring `examples/alien_os/unified_a64/{kernel_a64.c,virtio_mmio_a64.c}` Slot A/B, `AOSFLR1`, and permanent Stage-1 DMA fault-quarantine latching) with `lean -DwarningAsError=true`, and audits `#print axioms` 1-to-1 on every public theorem (also run by `make verify` and `make check`; see [AlienOS Capstone V2 Integration Design](designs/os/alien-os-capstone-design.md)).
 - **`make test-os-capstone-v21`:** Runs
-  [`tests/os/run_os_capstone_v21_test.aln`](../tests/os/run_os_capstone_v21_test.aln) `--require-kvm`:
+  [`tests/os/capstone/run_os_capstone_v21_test.aln`](../tests/os/capstone/run_os_capstone_v21_test.aln) `--require-kvm`:
   verifies the AlienOS Capstone V2.1 live KVM vTPM 2.0 CRB MMIO transport, CLI validation, 12-command wire
   builder & HMAC round-trip checks, S0->S6 provisioning & cold reboot, CRB transport spike, NEG-10a..NEG-13
   fault injection, KeystoreCap & AES-256-GCM-SIV AOSKBLK1 CoW lifecycle, real in-guest
   `CAPSTONE_PQ_STAGE1=1` ML-DSA-65 hybrid signatures (`NEG-13`), CAP-B4 timings, and
   `tools/os_capstone_pack.aln --verify-fs-region --aosk-key`.
 - **`make test-os-capstone-pq`:** Runs
-  [`tests/os/run_os_capstone_v21_test.aln`](../tests/os/run_os_capstone_v21_test.aln) `--pq --require-kvm`:
+  [`tests/os/capstone/run_os_capstone_v21_test.aln`](../tests/os/capstone/run_os_capstone_v21_test.aln) `--pq --require-kvm`:
   builds `unified_pq.elf` (`CAPSTONE_PQ_STAGE1=1`) linked against the `--strict-unpriv`-verified
   `mldsa65-leaf.x64.S` (`20/20` leaves, `0` SSE/AVX/MMX/x87 instructions, link-time fail-closed gate without
   the PQ leaf) and executes the full live KVM `NEG-13` real-leaf matrix (positive S0->S6 + cold S6 reboot,
   PCR 13 `pq_stage1_active=1`, `bad_sig_flip`, `bad_pq_sig`, `bad_pq_ctx`, `wrong_role_only`, `dup_key_vv`,
   `dup_key_vi`, unchanged `TPM_H_CTR_SVN`, and `mixed_role`).
 - **`make test-os-capstone-aosw1`:** Runs
-  [`tests/os/run_os_capstone_aosw1_test.aln`](../tests/os/run_os_capstone_aosw1_test.aln) `--require-kvm`:
+  [`tests/os/capstone/run_os_capstone_aosw1_test.aln`](../tests/os/capstone/run_os_capstone_aosw1_test.aln) `--require-kvm`:
   builds fresh `unified.elf`, `kvm_unified`, and all 6 Ring-3 Capstone ELFs in an auto-cleaned temporary
   directory, boots live 4-vCPU Capstone KVM (`V1 --floor-file` and `V2.1 --tpm-file`), parses live
   transcript fields (`svn`, `floor`, `space3_oid`, V2.1 `eff_svn`/`tpm` provisioning, VirtIO IRQ counters,
@@ -820,9 +820,9 @@ If you already have a native `build/alien-compiler` (or set `BOOTSTRAP_BIN=/path
   [`tools/os_whole_audit.aln`](../tools/os_whole_audit.aln) for 0-error acceptance, deterministic manifest
   generation, and fail-closed `ERR_WOS_*` rejection on rollback, TPM tamper, downgrade, containment, flow,
   device ceiling, and stale-epoch mutations.
-- **`make test-os-capstone-aosw3`:** Runs [`tests/os/run_os_capstone_aosw3_test.aln`](../tests/os/run_os_capstone_aosw3_test.aln) with `--require-kvm`. It boots and cold-reboots a 4-vCPU Capstone V2.1 guest, binds a digest of the local TPM boot transcript to an `AOSW3` manifest with static V3 policy, checks deterministic certificate emission for that manifest, and verifies exact rejection codes for the negative manifests. This does not attest runtime enforcement of the V3 policy.
+- **`make test-os-capstone-aosw3`:** Runs [`tests/os/capstone/run_os_capstone_aosw3_test.aln`](../tests/os/capstone/run_os_capstone_aosw3_test.aln) with `--require-kvm`. It boots and cold-reboots a 4-vCPU Capstone V2.1 guest, binds a digest of the local TPM boot transcript to an `AOSW3` manifest with static V3 policy, checks deterministic certificate emission for that manifest, and verifies exact rejection codes for the negative manifests. This does not attest runtime enforcement of the V3 policy.
 - **`make test-os-capstone-aosw4`:** Runs
-  [`tests/os/run_os_capstone_aosw4_test.aln`](../tests/os/run_os_capstone_aosw4_test.aln) with
+  [`tests/os/capstone/run_os_capstone_aosw4_test.aln`](../tests/os/capstone/run_os_capstone_aosw4_test.aln) with
   `--require-kvm`. It boots and cold-reboots a 4-vCPU Capstone V2.1 guest (verifying export content replay,
   `space3_oid` 1->2, and persisted TPM state hashes), runs
   [`tools/os_whole_audit.aln`](../tools/os_whole_audit.aln) `--require-v4` with independent host pins
@@ -830,9 +830,9 @@ If you already have a native `build/alien-compiler` (or set `BOOTSTRAP_BIN=/path
   byte-exact certificate emission and row-deletion rejection, kernel-verifies all 3 emitted Lean 4.36.0
   theorems (`wos_v4_digest_and_anchor_pinned`, `wos_v4_boot_step_sound`, `wos_v4_domains_all_closed`), and
   verifies all 17 hostile mutation cases.
-- **`make test-os-capstone-dyn-pkg`:** Runs [`tests/os/run_os_capstone_dyn_pkg_test.aln`](../tests/os/run_os_capstone_dyn_pkg_test.aln) with `--require-kvm`: verifies dynamic signed package admission, install, and execution over the live 4-vCPU Capstone V2.1 guest.
+- **`make test-os-capstone-dyn-pkg`:** Runs [`tests/os/capstone/run_os_capstone_dyn_pkg_test.aln`](../tests/os/capstone/run_os_capstone_dyn_pkg_test.aln) with `--require-kvm`: verifies dynamic signed package admission, install, and execution over the live 4-vCPU Capstone V2.1 guest.
 - **`make test-os-uk-web`:** Runs [the web conformance suite](../tests/os/run_os_uk_web_test.aln) with `--require-kvm`. It compares [AlienWeb on AlienOS](../bench/alien_os/uk_web/README.md) with Linux for HTTP and key-value requests, tests multi-queue and GC isolation, and checks the standalone Typed Alien-S server in poll and halt modes with offloads enabled and disabled.
-- **`make test-alienfs`:** Runs [`tests/run_alienfs_test.aln`](../tests/run_alienfs_test.aln): verifies AlienFS golden vectors, HAL D1/D2(`i..l`), NOR crash/rollover, CoW/PolicyFloor/GC, broker sink-16 & transport handoffs, fast append-only logs, Stage-2 compaction, `FsService` coordinator, and the AlienPic T1 demo.
+- **`make test-alienfs`:** Runs [`tests/os/fs/run_alienfs_test.aln`](../tests/os/fs/run_alienfs_test.aln): verifies AlienFS golden vectors, HAL D1/D2(`i..l`), NOR crash/rollover, CoW/PolicyFloor/GC, broker sink-16 & transport handoffs, fast append-only logs, Stage-2 compaction, `FsService` coordinator, and the AlienPic T1 demo.
 - **`make test-alienfs-hw-storage`:** Runs
   [`tests/run_alienfs_hw_storage_test.aln`](../tests/run_alienfs_hw_storage_test.aln). It first compiles
   both opt-in modules for real (not just `--check-only`) with `--caps none --strict-types` and runs a
@@ -856,7 +856,7 @@ If you already have a native `build/alien-compiler` (or set `BOOTSTRAP_BIN=/path
   (`--require-silicon-qual`) and full 4-profile bare-metal QEMU TCG execution (`--require-baremetal-qemu`)
   remain separate fail-closed Layer-2 deployment flags; unknown flags exit `2`.
 - **`make test-alienfs-modularity`:**
-  - Runs [`tests/run_os_fs_modularity_test.aln`](../tests/run_os_fs_modularity_test.aln)
+  - Runs [`tests/os/fs/run_os_fs_modularity_test.aln`](../tests/os/fs/run_os_fs_modularity_test.aln)
     (`--require-git-base`): verifies compiler-exact 6-profile transitive import closures (`T0`, `T1`,
     `T1-Enc`, `T2`, `T3-Wasm`, `T3-HW`) plus the Desktop FS / sync roots (`T3-Wasm-Desktop`, `T2-Sync`,
     `T3-HW-Sync`) and per-module import/LOC boundaries for `os.fs_desktop` and `os.fs_net_sync`, negative
@@ -864,8 +864,8 @@ If you already have a native `build/alien-compiler` (or set `BOOTSTRAP_BIN=/path
     git diff/status check), and linked x86-64 ELF + `wasm32-web` artifact deltas via
     [`examples/alien_os/embedded/build_embedded.aln`](../examples/alien_os/embedded/build_embedded.aln).
   - Override the comparison base via `ALIENFS_MODULARITY_BASE_REF=<ref>` (defaults to `origin/main`; requires a usable merge base in Git checkouts; source archives without `.git` skip only the Git audit unless an explicit base ref is set).
-- **`make test-alienfs-extensions`:** Runs [`tests/run_alienfs_extensions_test.aln`](../tests/run_alienfs_extensions_test.aln): verifies the opt-in AlienFS extensions (`os.fs_crypto`, `os.fs_crypto_aosk`, `os.fs_query`, `os.fs_sync`, `os.fs_compat`).
-- **`make test-alienfs-desktop-sync`:** Runs [`tests/run_alienfs_desktop_sync_test.aln`](../tests/run_alienfs_desktop_sync_test.aln) (runs Node >= 24 Wasm32 E2E automatically when supported Node is present, printing `[SKIP]` when Node is absent or `< 24`; pass `ALIEN_REQUIRE_NODE=1 ... --require-node` to fail closed):
+- **`make test-alienfs-extensions`:** Runs [`tests/os/fs/run_alienfs_extensions_test.aln`](../tests/os/fs/run_alienfs_extensions_test.aln): verifies the opt-in AlienFS extensions (`os.fs_crypto`, `os.fs_crypto_aosk`, `os.fs_query`, `os.fs_sync`, `os.fs_compat`).
+- **`make test-alienfs-desktop-sync`:** Runs [`tests/os/fs/run_alienfs_desktop_sync_test.aln`](../tests/os/fs/run_alienfs_desktop_sync_test.aln) (runs Node >= 24 Wasm32 E2E automatically when supported Node is present, printing `[SKIP]` when Node is absent or `< 24`; pass `ALIEN_REQUIRE_NODE=1 ... --require-node` to fail closed):
   - A source-level strict-typing gate on [`lib/os/fs_desktop.aln`](../lib/os/fs_desktop.aln) and [`lib/os/fs_net_sync.aln`](../lib/os/fs_net_sync.aln) (zero explicit `any`, fully typed `def`/`def-`/`lambda`/`struct` forms, self-tested against a planted violation) plus `--caps none --check-only`. The compiler's own `--strict-types` pass stops at legacy `any` fields in imported dependencies, so it cannot certify these modules by itself.
   - Pure Desktop AlienFS lifecycle, revocation, quarantine, and media mount fixtures.
   - `AOSYNC1` codecs and the independent receiver state machines (unsolicited, pipelined, and partial-EOF frames, FINAL placement, multi-fragment manifest continuity).
@@ -896,11 +896,11 @@ If you already have a native `build/alien-compiler` (or set `BOOTSTRAP_BIN=/path
   [`bench/alien_os/alienfs_results.json`](../bench/alien_os/alienfs_results.json) and
   `bench/alien_os/alienfs_bench_{light,dark}.svg`.
 - **`make verify-alienfs`:**
-  - Runs [`tests/run_os_access_test.aln`](../tests/run_os_access_test.aln) `--require-lean`,
+  - Runs [`tests/os/fs/run_os_access_test.aln`](../tests/os/fs/run_os_access_test.aln) `--require-lean`,
     `make test-alienfs`, `make test-alienfs-extensions`,
-    [`tests/run_alienfs_wasm_test.aln`](../tests/run_alienfs_wasm_test.aln),
+    [`tests/os/fs/run_alienfs_wasm_test.aln`](../tests/os/fs/run_alienfs_wasm_test.aln),
     [`bench/alien_os/alienfs_bench.aln`](../bench/alien_os/alienfs_bench.aln) `--check`, **and**
-    [`tests/run_os_fs_modularity_test.aln`](../tests/run_os_fs_modularity_test.aln) (passing `--base-ref`
+    [`tests/os/fs/run_os_fs_modularity_test.aln`](../tests/os/fs/run_os_fs_modularity_test.aln) (passing `--base-ref`
     only when `ALIENFS_MODULARITY_BASE_REF` is set; see
     [AlienFS & Proven Access Specification](designs/os/alien-fs-proven-access-design.md)).
   - Verifies runtime parity for `A1..A16` / `W1..W6c`, `AOSP1`/`AOSBS1` golden digests, byte-exact freshness
@@ -947,9 +947,9 @@ If you already have a native `build/alien-compiler` (or set `BOOTSTRAP_BIN=/path
   unlock/`UV=1` Passkeys (`create()` + `get()`), `AOSVLTSYNC1`/`AOSRLY1` & `AOSVLTSYNC2` hybrid
   `ML-KEM-768 + ML-DSA-65` multi-device sync (`lib/os/vault_{import,hw_uv,sync,sync_relay,pq_sync}.aln`),
   70+ single-check mutants, 8-suite byte-mutation fuzzer
-  ([`tests/os/run_os_vault_fuzz_test.aln`](../tests/os/run_os_vault_fuzz_test.aln)), independent OpenSSL
+  ([`tests/os/vault/run_os_vault_fuzz_test.aln`](../tests/os/vault/run_os_vault_fuzz_test.aln)), independent OpenSSL
   3.5.9 interop, 0 B headless/Stage-1/Browser-Cold modularity
-  ([`tests/os/run_os_vault_modularity_test.aln`](../tests/os/run_os_vault_modularity_test.aln)), and 15
+  ([`tests/os/vault/run_os_vault_modularity_test.aln`](../tests/os/vault/run_os_vault_modularity_test.aln)), and 15
   Init-only Lean 4.36.0 proof files under [`bench/verify/vault/`](../bench/verify/vault/)
   (`OsVaultExtracted`, `OsVaultLockDag`, `AlienOsVaultCert`, `OsVaultSafety`, `OsVaultObligations`,
   `OsVaultSmExtracted`, `OsVaultStateSafety`, `OsVaultV2Extracted`, `OsVaultV2Safety`,
@@ -961,8 +961,8 @@ If you already have a native `build/alien-compiler` (or set `BOOTSTRAP_BIN=/path
   [AlienKey v2.1 PQ Hybrid Amendment](designs/os/alien-os-vault-v2-pq-design.md)).
 - **`make verify-alienboot`:**
   - Runs [`tests/os/run_os_boot_access_test.aln`](../tests/os/run_os_boot_access_test.aln) `--require-lean`,
-    [`tests/os/run_os_boot_sm_test.aln`](../tests/os/run_os_boot_sm_test.aln) `--require-lean`, and
-    [`tests/os/run_os_boot_m5_sm_test.aln`](../tests/os/run_os_boot_m5_sm_test.aln) `--require-lean`: checks
+    [`tests/os/boot/run_os_boot_sm_test.aln`](../tests/os/boot/run_os_boot_sm_test.aln) `--require-lean`, and
+    [`tests/os/boot/run_os_boot_m5_sm_test.aln`](../tests/os/boot/run_os_boot_m5_sm_test.aln) `--require-lean`: checks
     all Appendix D witnesses against the 24 decision roots of
     [`lib/os/boot_access.aln`](../lib/os/boot_access.aln), stateful extraction of
     [`lib/os/boot_sm.aln`](../lib/os/boot_sm.aln) (`OsBootSmExtracted.lean`) backing 68 theorems across
@@ -973,27 +973,27 @@ If you already have a native `build/alien-compiler` (or set `BOOTSTRAP_BIN=/path
     across `os.boot_ctl`, `os.boot_commit`, `os.keystore`, `os.init`, `os.keystore_user`, `os.pkg_install`,
     and `os.boot_ops_v2`).
   - Verifies `AlienOsBootCert.lean` freshness against [`lib/os/boot_cert.aln`](../lib/os/boot_cert.aln) and all 4 Init-only Lean modules (`OsBootAccessExtracted`, `OsBootAccessSafety`, `OsBootAccessObligations`, `AlienOsBootCert`; `--alienfs-extract` regenerates extracted AlienOS modules in place).
-  - Runs [`tests/os/run_os_bpk_codec_test.aln`](../tests/os/run_os_bpk_codec_test.aln): Appendix C boot-pkg codec vectors ([`os.boot_codec`](../lib/os/boot_codec.aln), [`os.boot_blob`](../lib/os/boot_blob.aln), [`os.boot_sig`](../lib/os/boot_sig.aln), [`os.boot_kdf`](../lib/os/boot_kdf.aln), [`os.boot_policy`](../lib/os/boot_policy.aln)), BlobRef parity, hybrid signature/framing negatives, KDF parity, v1 fixture, and [`tools/scripts/alien-pkg.aln`](../tools/scripts/alien-pkg.aln) end to end.
-  - Runs [`tests/os/run_os_vboot_test.aln`](../tests/os/run_os_vboot_test.aln):
+  - Runs [`tests/os/boot/run_os_bpk_codec_test.aln`](../tests/os/boot/run_os_bpk_codec_test.aln): Appendix C boot-pkg codec vectors ([`os.boot_codec`](../lib/os/boot_codec.aln), [`os.boot_blob`](../lib/os/boot_blob.aln), [`os.boot_sig`](../lib/os/boot_sig.aln), [`os.boot_kdf`](../lib/os/boot_kdf.aln), [`os.boot_policy`](../lib/os/boot_policy.aln)), BlobRef parity, hybrid signature/framing negatives, KDF parity, v1 fixture, and [`tools/scripts/alien-pkg.aln`](../tools/scripts/alien-pkg.aln) end to end.
+  - Runs [`tests/os/boot/run_os_vboot_test.aln`](../tests/os/boot/run_os_vboot_test.aln):
     [`lib/os/boot_ctl.aln`](../lib/os/boot_ctl.aln) (Appendix C/B.7 checks, ledgers, selection table, Stage
     1 and kernel transitions, dual-mirror crash cuts, `BootBackend` over `SimMedia` NOR fault injection,
     `FloorPort`, and anchor-copy planner) plus [`lib/os/keystore_be.aln`](../lib/os/keystore_be.aln) and
     [`lib/os/keystore_sim.aln`](../lib/os/keystore_sim.aln) (Section 6.6 writer table, checked 64-bit
     unsigned counter math, freshness prepare/commit, and indeterminate freeze reconciliation).
-  - Runs [`tests/os/run_os_keystore_tpm_s1_test.aln`](../tests/os/run_os_keystore_tpm_s1_test.aln):
+  - Runs [`tests/os/boot/run_os_keystore_tpm_s1_test.aln`](../tests/os/boot/run_os_keystore_tpm_s1_test.aln):
     [`lib/os/keystore_tpm_wire.aln`](../lib/os/keystore_tpm_wire.aln) and
     [`lib/os/keystore_tpm_s1.aln`](../lib/os/keystore_tpm_s1.aln) (Appendix B.12 pinned NV Names for
     163/179/195-byte profiles, CS-7 `KDFa` and `ct-eq` HMAC verify, Section 6.2 (i)-(v), 10-step `PROVISION`
     crash cuts, and `Unseal` + PCR 12 close over an in-process TPM 2.0 emulator; live external `libtpms`
     certification runs in `run_os_keystore_tpm_sim_test.aln` and `run_os_bpk_m5_tpm_sim_test.aln` below).
-  - Runs [`tests/os/run_os_stage1_commit_test.aln`](../tests/os/run_os_stage1_commit_test.aln): Appendix B.13 `BootHandoff`/secret-page codecs, Section 6.5 static `ET_EXEC` ELF64 admission, [`lib/os/boot_commit.aln`](../lib/os/boot_commit.aln) (`StoreStatusWord`, `HealthToken`, `C2..C6`/`R0`, phase-2 formatter), and [`examples/alien_os/boot_stage1/stage1.aln`](../examples/alien_os/boot_stage1/stage1.aln) end-to-end Steps 0..10.
-  - Runs [`tests/os/run_os_keystore_tpm_test.aln`](../tests/os/run_os_keystore_tpm_test.aln) and
-    [`tests/os/run_os_keystore_test.aln`](../tests/os/run_os_keystore_test.aln):
+  - Runs [`tests/os/boot/run_os_stage1_commit_test.aln`](../tests/os/boot/run_os_stage1_commit_test.aln): Appendix B.13 `BootHandoff`/secret-page codecs, Section 6.5 static `ET_EXEC` ELF64 admission, [`lib/os/boot_commit.aln`](../lib/os/boot_commit.aln) (`StoreStatusWord`, `HealthToken`, `C2..C6`/`R0`, phase-2 formatter), and [`examples/alien_os/boot_stage1/stage1.aln`](../examples/alien_os/boot_stage1/stage1.aln) end-to-end Steps 0..10.
+  - Runs [`tests/os/boot/run_os_keystore_tpm_test.aln`](../tests/os/boot/run_os_keystore_tpm_test.aln) and
+    [`tests/os/boot/run_os_keystore_test.aln`](../tests/os/boot/run_os_keystore_test.aln):
     [`lib/os/keystore_tpm.aln`](../lib/os/keystore_tpm.aln) runtime TPM 2.0 `MODE-VENDOR` sessions, pacing,
     hostile-transport freeze, and `os.hal_rot_drv` bridge, plus
     [`lib/os/keystore.aln`](../lib/os/keystore.aln) `KeystoreCap` broker, opaque `crypto_safe` key
     hierarchy, Root 21/`ONESHOT`, `BootOutcome`, and Section 8.6 `AoskAnchor`/genesis.
-  - Runs [`tests/os/run_os_init_test.aln`](../tests/os/run_os_init_test.aln):
+  - Runs [`tests/os/boot/run_os_init_test.aln`](../tests/os/boot/run_os_init_test.aln):
     [`lib/os/boot_policy.aln`](../lib/os/boot_policy.aln) +
     [`lib/os/boot_policy_wire.aln`](../lib/os/boot_policy_wire.aln) authoritative
     `AOSP1`/`AOSN1`/`AOSH1`/`AOSD1` companion decoders and cross-policy validators,
@@ -1003,15 +1003,15 @@ If you already have a native `build/alien-compiler` (or set `BOOTSTRAP_BIN=/path
     `X19-M7`/`Z19-M3` decoder binding, resource broker, and `alien-pkg` companion/`--strict-runtime` checks.
   - Runs
     [`bench/verify/os/run_boot_protocol_model_check.aln`](../bench/verify/os/run_boot_protocol_model_check.aln)
-    `--check`, [`tests/os/run_os_bpk_fuzz_test.aln`](../tests/os/run_os_bpk_fuzz_test.aln),
-    [`tests/os/run_os_bpk_tcb_mir_test.aln`](../tests/os/run_os_bpk_tcb_mir_test.aln),
+    `--check`, [`tests/os/boot/run_os_bpk_fuzz_test.aln`](../tests/os/boot/run_os_bpk_fuzz_test.aln),
+    [`tests/os/boot/run_os_bpk_tcb_mir_test.aln`](../tests/os/boot/run_os_bpk_tcb_mir_test.aln),
     [`tests/run_os_bpk_ota_tls_test.aln`](../tests/run_os_bpk_ota_tls_test.aln),
-    [`tests/os/run_os_bpk_real_validation_test.aln`](../tests/os/run_os_bpk_real_validation_test.aln),
-    [`tests/run_os_keystore_tpm_sim_test.aln`](../tests/run_os_keystore_tpm_sim_test.aln),
-    [`tests/os/run_os_bpk_m5_tpm_sim_test.aln`](../tests/os/run_os_bpk_m5_tpm_sim_test.aln),
-    [`tests/os/run_os_bpk_kvm_test.aln`](../tests/os/run_os_bpk_kvm_test.aln),
-    [`tests/os/run_os_bpk_spine_test.aln`](../tests/os/run_os_bpk_spine_test.aln), and
-    [`tests/os/run_os_bpk_m5_test.aln`](../tests/os/run_os_bpk_m5_test.aln): exhaustive 5-protocol BFS
+    [`tests/os/boot/run_os_bpk_real_validation_test.aln`](../tests/os/boot/run_os_bpk_real_validation_test.aln),
+    [`tests/os/boot/run_os_keystore_tpm_sim_test.aln`](../tests/os/boot/run_os_keystore_tpm_sim_test.aln),
+    [`tests/os/boot/run_os_bpk_m5_tpm_sim_test.aln`](../tests/os/boot/run_os_bpk_m5_tpm_sim_test.aln),
+    [`tests/os/boot/run_os_bpk_kvm_test.aln`](../tests/os/boot/run_os_bpk_kvm_test.aln),
+    [`tests/os/boot/run_os_bpk_spine_test.aln`](../tests/os/boot/run_os_bpk_spine_test.aln), and
+    [`tests/os/boot/run_os_bpk_m5_test.aln`](../tests/os/boot/run_os_bpk_m5_test.aln): exhaustive 5-protocol BFS
     crash/power-cut model checker with mutant gates (`boot_protocol_model_evidence.json`), 12-decoder seeded
     binary fuzzer + C11 differential wire parity, core TCB `build/alien-ir-verify` MIR gate, live loopback
     TLS 1.3 `AOSUPD1` OTA-to-`BootCommitSvc` E2E, live Node v24 Wasm32 `AOSKW1` OPFS/WebCrypto (`AES-GCM`) +
@@ -1023,7 +1023,7 @@ If you already have a native `build/alien-compiler` (or set `BOOTSTRAP_BIN=/path
     [`lib/os/init_ui_bridge.aln`](../lib/os/init_ui_bridge.aln), 2-module Wasm32 handoff, compiled native
     `build/alien-pkg` v1 + post-v1 `inspect`/`install-verify`/`rotate-pub`/`ota-stage`/`board-qual` CLI),
     and post-v1 unit/integration suites.
-  - Runs [`tests/os/run_os_bpk_modularity_test.aln`](../tests/os/run_os_bpk_modularity_test.aln) (accepts
+  - Runs [`tests/os/boot/run_os_bpk_modularity_test.aln`](../tests/os/boot/run_os_bpk_modularity_test.aln) (accepts
     `--no-build` and `--base-ref <ref>`, rejecting invalid flags; override via
     `BPK_MODULARITY_BASE_REF=<ref>`): Section 2.1 LOC caps and `try-parse-lisp` AST direct-import
     allowlists, recursive Section 2.2/2.3 closure rules across `Stage1`/`T0`/`T1-offline`/`T1-udp`/`T2-HOST`
@@ -1062,26 +1062,26 @@ If you already have a native `build/alien-compiler` (or set `BOOTSTRAP_BIN=/path
   - Runs [`tests/os/run_os_dev_access_test.aln`](../tests/os/run_os_dev_access_test.aln) `--require-lean`: verifies runtime parity of all 28 roots of [`lib/os/dev_access.aln`](../lib/os/dev_access.aln) with `H1..H27` (117 witnesses, 112,000 mutation and 136,432 exhaustive checks, Root 1 parity with `os-acc-chain-alive`), the `V1..V12` validator, `AOSH1` digests, `AlienOsDevCert.lean` freshness, and the `DevOutcome` ABI ([`lib/os/dev.aln`](../lib/os/dev.aln)).
   - Audits all 4 Init-only Lean 4 modules (`OsDevAccessExtracted`, `OsDevAccessSafety`, `OsDevAccessObligations`, `AlienOsDevCert`; regenerate via `--alienhal-extract`) and runs 12 negative mutation tests.
   - Then runs pure HW-HAL suites
-    [`tests/os/run_alienhal_platform_test.aln`](../tests/os/run_alienhal_platform_test.aln),
-    [`tests/run_os_hal_core_test.aln`](../tests/run_os_hal_core_test.aln),
-    [`tests/os/run_alienhal_rot_test.aln`](../tests/os/run_alienhal_rot_test.aln),
-    [`tests/os/run_alienhal_bus_test.aln`](../tests/os/run_alienhal_bus_test.aln),
-    [`tests/os/run_alienhal_brokers_test.aln`](../tests/os/run_alienhal_brokers_test.aln) (model-first
-    time/power brokers), [`tests/os/run_alienhal_flash_test.aln`](../tests/os/run_alienhal_flash_test.aln)
+    [`tests/os/hal/run_alienhal_platform_test.aln`](../tests/os/hal/run_alienhal_platform_test.aln),
+    [`tests/os/hal/run_os_hal_core_test.aln`](../tests/os/hal/run_os_hal_core_test.aln),
+    [`tests/os/hal/run_alienhal_rot_test.aln`](../tests/os/hal/run_alienhal_rot_test.aln),
+    [`tests/os/hal/run_alienhal_bus_test.aln`](../tests/os/hal/run_alienhal_bus_test.aln),
+    [`tests/os/hal/run_alienhal_brokers_test.aln`](../tests/os/hal/run_alienhal_brokers_test.aln) (model-first
+    time/power brokers), [`tests/os/hal/run_alienhal_flash_test.aln`](../tests/os/hal/run_alienhal_flash_test.aln)
     (v1 read-only raw-flash reader, `boot-slot-read`, and Section 6.5 RAM `FsBackend`),
-    [`tests/os/run_alienhal_auth_rng_test.aln`](../tests/os/run_alienhal_auth_rng_test.aln) (Roughtime
+    [`tests/os/hal/run_alienhal_auth_rng_test.aln`](../tests/os/hal/run_alienhal_auth_rng_test.aln) (Roughtime
     draft-12, quorum, Root 14 X.509, `os.rng` SP 800-90B/DRBG, consented power transitions and `T3-Wasm`
-    host bridge), [`tests/os/run_alienhal_drivers_test.aln`](../tests/os/run_alienhal_drivers_test.aln)
+    host bridge), [`tests/os/hal/run_alienhal_drivers_test.aln`](../tests/os/hal/run_alienhal_drivers_test.aln)
     (NVMe, overwritable `FsBackend`, joint NIC `LinkBackend` fault-join, xHCI, HID, `inputd`, and
     sensors/capture permits/speaker),
-    [`tests/os/run_alienhal_integration_test.aln`](../tests/os/run_alienhal_integration_test.aln) (4-leg
+    [`tests/os/hal/run_alienhal_integration_test.aln`](../tests/os/hal/run_alienhal_integration_test.aln) (4-leg
     cross-subsystem integration across `os.input`/`os.consent`, `os.net_*`, `os.keystore_tpm*`, and
-    `os.fs_*`), [`tests/os/run_os_hal_capstone_a64_test.aln`](../tests/os/run_os_hal_capstone_a64_test.aln)
+    `os.fs_*`), [`tests/os/hal/run_os_hal_capstone_a64_test.aln`](../tests/os/hal/run_os_hal_capstone_a64_test.aln)
     (Capstone Unified AArch64 `CAPSTONE-A64-V1` 13-leaf Typed Alien-S GICv3/VirtIO-MMIO MIR/provenance/live
     `qemu-aarch64` parity and full Tier-2 EL1 kernel link gate; pass
     `OS_HAL_A64_ARGS="--require-a64-user --require-a64-link"` to fail closed on missing optional AArch64
     tools), and
-    [`tests/os/run_os_hal_freestanding_t0_test.aln`](../tests/os/run_os_hal_freestanding_t0_test.aln)
+    [`tests/os/hal/run_os_hal_freestanding_t0_test.aln`](../tests/os/hal/run_os_hal_freestanding_t0_test.aln)
     (bare-metal `x86-64-none` and `aarch64-none` `T0` freestanding ELF64 builder
     [`examples/alien_os/hal/t0_freestanding_build.aln`](../examples/alien_os/hal/t0_freestanding_build.aln),
     `.text <= 24 KiB`, `.rodata+.data+.bss <= 8 KiB`, mechanical static stack `<= 4 KiB`, `0`
@@ -1101,26 +1101,26 @@ If you already have a native `build/alien-compiler` (or set `BOOTSTRAP_BIN=/path
     [`lib/os/hal_sim_flash.aln`](../lib/os/hal_sim_flash.aln),
     [`lib/os/hal_nvme.aln`](../lib/os/hal_nvme.aln), [`lib/os/hal_sim_dev.aln`](../lib/os/hal_sim_dev.aln),
     and `lib/os/hal_{xhci,hid,inputd,sensor}.aln` (`--caps none`), and runs
-    [`tests/run_os_hal_core_test.aln`](../tests/run_os_hal_core_test.aln),
-    [`tests/os/run_alienhal_platform_test.aln`](../tests/os/run_alienhal_platform_test.aln),
-    [`tests/os/run_alienhal_rot_test.aln`](../tests/os/run_alienhal_rot_test.aln),
-    [`tests/os/run_alienhal_bus_test.aln`](../tests/os/run_alienhal_bus_test.aln),
-    [`tests/os/run_alienhal_brokers_test.aln`](../tests/os/run_alienhal_brokers_test.aln) (model-first
-    time/power brokers), [`tests/os/run_alienhal_flash_test.aln`](../tests/os/run_alienhal_flash_test.aln)
+    [`tests/os/hal/run_os_hal_core_test.aln`](../tests/os/hal/run_os_hal_core_test.aln),
+    [`tests/os/hal/run_alienhal_platform_test.aln`](../tests/os/hal/run_alienhal_platform_test.aln),
+    [`tests/os/hal/run_alienhal_rot_test.aln`](../tests/os/hal/run_alienhal_rot_test.aln),
+    [`tests/os/hal/run_alienhal_bus_test.aln`](../tests/os/hal/run_alienhal_bus_test.aln),
+    [`tests/os/hal/run_alienhal_brokers_test.aln`](../tests/os/hal/run_alienhal_brokers_test.aln) (model-first
+    time/power brokers), [`tests/os/hal/run_alienhal_flash_test.aln`](../tests/os/hal/run_alienhal_flash_test.aln)
     (v1 read-only raw-flash reader, `boot-slot-read`, and Section 6.5 RAM `FsBackend`),
-    [`tests/os/run_alienhal_auth_rng_test.aln`](../tests/os/run_alienhal_auth_rng_test.aln),
-    [`tests/os/run_alienhal_drivers_test.aln`](../tests/os/run_alienhal_drivers_test.aln) (NVMe,
+    [`tests/os/hal/run_alienhal_auth_rng_test.aln`](../tests/os/hal/run_alienhal_auth_rng_test.aln),
+    [`tests/os/hal/run_alienhal_drivers_test.aln`](../tests/os/hal/run_alienhal_drivers_test.aln) (NVMe,
     overwritable `FsBackend`, joint NIC `LinkBackend` fault-join, xHCI, HID, `inputd`, and sensors/capture
     permits/speaker), and
-    [`tests/os/run_alienhal_integration_test.aln`](../tests/os/run_alienhal_integration_test.aln)
+    [`tests/os/hal/run_alienhal_integration_test.aln`](../tests/os/hal/run_alienhal_integration_test.aln)
     (cross-subsystem integration across desktop input/consent, networking `LinkBackend`/entropy,
     Root-of-Trust TPM/OTP/keystore, and AlienFS NVMe/RamFs storage).
-  - Runs [`tests/os/run_os_hal_leaf_test.aln`](../tests/os/run_os_hal_leaf_test.aln) (`BusOp` codec, `HalDmaWin` packer, 15 unprivileged and 20 x86-64 / 21 AArch64 privileged Typed Alien-S leaves verified with `alien-ir-verify --strict-unpriv` / `xa-air-verify-mod-opts`, zero-safepoint AIR checks, `hal_a64_dma_sync` mutants, live x86-64 and `qemu-aarch64` MMIO/watchdog/DMA/counter/PIO/FwCall legs; `i6300ESB` refused via `EXEC-ERR-NOSYS`).
-  - Runs [`tests/os/run_os_hal_modularity_test.aln`](../tests/os/run_os_hal_modularity_test.aln) (manifests,
+  - Runs [`tests/os/hal/run_os_hal_leaf_test.aln`](../tests/os/hal/run_os_hal_leaf_test.aln) (`BusOp` codec, `HalDmaWin` packer, 15 unprivileged and 20 x86-64 / 21 AArch64 privileged Typed Alien-S leaves verified with `alien-ir-verify --strict-unpriv` / `xa-air-verify-mod-opts`, zero-safepoint AIR checks, `hal_a64_dma_sync` mutants, live x86-64 and `qemu-aarch64` MMIO/watchdog/DMA/counter/PIO/FwCall legs; `i6300ESB` refused via `EXEC-ERR-NOSYS`).
+  - Runs [`tests/os/hal/run_os_hal_modularity_test.aln`](../tests/os/hal/run_os_hal_modularity_test.aln) (manifests,
     recursive import closures, forbidden imports, native ELF / `wasm32-web` probe sizes and symbol audits of
     [`examples/alien_os/hal/build_hal.aln`](../examples/alien_os/hal/build_hal.aln), and rename-aware
     zero-crypto-edit check; not part of `make verify`),
-    [`tests/os/run_os_hal_freestanding_t0_test.aln`](../tests/os/run_os_hal_freestanding_t0_test.aln)
+    [`tests/os/hal/run_os_hal_freestanding_t0_test.aln`](../tests/os/hal/run_os_hal_freestanding_t0_test.aln)
     (bare-metal `x86-64-none` + `aarch64-none` `T0` freestanding ELF64 footprint, stack, MIR, provenance,
     and live parity suite), and [`bench/alien_os/alienhal_bench.aln`](../bench/alien_os/alienhal_bench.aln)
     `--check` (JSON schema, Light/Dark SVGs, and live Alien vs. C11 parity). See
@@ -1141,11 +1141,11 @@ If you already have a native `build/alien-compiler` (or set `BOOTSTRAP_BIN=/path
 - **`make verify-interlock`:** Runs [`tests/os/run_interlock_verify_test.aln`](../tests/os/run_interlock_verify_test.aln) `--require-lean`: kernel-checks the Init-only hardware sensor-interlock FSM proofs in [`bench/verify/interlock/InterlockFsm.lean`](../bench/verify/interlock/InterlockFsm.lean) (**8 public / 12 total** theorems, `#print axioms` audited), compiled-vs-Lean 288-entry transition-table parity, and a one-byte tamper gate (also run by `make verify`).
 - **`make verify-os-ui`:**
   - Runs [`tests/run_os_ui_access_test.aln`](../tests/run_os_ui_access_test.aln) `--require-lean`,
-    [`tests/os/run_os_ui_hw_sm_test.aln`](../tests/os/run_os_ui_hw_sm_test.aln) `--require-lean`,
-    [`tests/os/run_os_ui_proto_sm_test.aln`](../tests/os/run_os_ui_proto_sm_test.aln) `--require-lean`,
-    [`tests/os/run_os_ui_media_comp_sm_test.aln`](../tests/os/run_os_ui_media_comp_sm_test.aln)
-    `--require-lean`, [`tests/os/run_os_ui_v2_sm_test.aln`](../tests/os/run_os_ui_v2_sm_test.aln)
-    `--require-lean`, and [`tests/os/run_os_ui_end2end_test.aln`](../tests/os/run_os_ui_end2end_test.aln)
+    [`tests/os/desktop/run_os_ui_hw_sm_test.aln`](../tests/os/desktop/run_os_ui_hw_sm_test.aln) `--require-lean`,
+    [`tests/os/desktop/run_os_ui_proto_sm_test.aln`](../tests/os/desktop/run_os_ui_proto_sm_test.aln) `--require-lean`,
+    [`tests/os/desktop/run_os_ui_media_comp_sm_test.aln`](../tests/os/desktop/run_os_ui_media_comp_sm_test.aln)
+    `--require-lean`, [`tests/os/desktop/run_os_ui_v2_sm_test.aln`](../tests/os/desktop/run_os_ui_v2_sm_test.aln)
+    `--require-lean`, and [`tests/os/desktop/run_os_ui_end2end_test.aln`](../tests/os/desktop/run_os_ui_end2end_test.aln)
     `--require-lean`: evaluates 34 Appendix D witnesses, boundary/differential/fuzz mutations of the 18
     desktop roots in [`lib/os/ui_access.aln`](../lib/os/ui_access.aln), `AOSD1` and Appendix B.2 vectors of
     [`lib/os/ui_profiles.aln`](../lib/os/ui_profiles.aln), `AlienOsDesktopCert.lean` freshness
@@ -1158,17 +1158,17 @@ If you already have a native `build/alien-compiler` (or set `BOOTSTRAP_BIN=/path
     ([`lib/os/ui_v2_sm.aln`](../lib/os/ui_v2_sm.aln)) state-machine roots.
   - Verifies all 17 Lean 4 modules (`OsUiAccess{Extracted,Safety,Obligations}`, `AlienOsDesktopCert`, `OsUiHwSm{Extracted,Safety}`, `OsUiProtoSm{Extracted,Safety}`, `OsUiMediaSm{Extracted,Safety}`, `OsUiCompositor{Extracted,Safety}`, `OsUiSessionSm{Extracted,Safety}`, `OsUiV2Sm{Extracted,Safety}`, and `AlienOsDesktopEndToEnd`, **573 public / 750 total** theorems, `0 sorry`) via `run_verify.aln --verify-acr-file`, plus gate negatives and semantic mutations (see [AlienOS Desktop Shell Specification](designs/os/alien-os-desktop-shell-design.md) and [Desktop Shell V2 Design](designs/os/alien-os-desktop-v2-design.md)).
 - **`make test-os-desktop`:** Runs [`tests/run_os_ui_access_test.aln`](../tests/run_os_ui_access_test.aln)
-  (Lean gate optional), [`tests/os/run_os_ui_hw_sm_test.aln`](../tests/os/run_os_ui_hw_sm_test.aln) (33-root
+  (Lean gate optional), [`tests/os/desktop/run_os_ui_hw_sm_test.aln`](../tests/os/desktop/run_os_ui_hw_sm_test.aln) (33-root
   wrapper state-machine parity + Lean gate optional),
-  [`tests/os/run_os_ui_proto_sm_test.aln`](../tests/os/run_os_ui_proto_sm_test.aln) (19-root Section
+  [`tests/os/desktop/run_os_ui_proto_sm_test.aln`](../tests/os/desktop/run_os_ui_proto_sm_test.aln) (19-root Section
   3.3/4.2/7.7 protocol state-machine parity + Lean gate optional),
-  [`tests/run_os_desktop_test.aln`](../tests/run_os_desktop_test.aln) (`DISP`, `INPUT`, `WM`, `SHELL`,
+  [`tests/os/desktop/run_os_desktop_test.aln`](../tests/os/desktop/run_os_desktop_test.aln) (`DISP`, `INPUT`, `WM`, `SHELL`,
   `LOCK`, `MOD`, `JSON-LITE`),
-  [`tests/os/run_os_desktop_svc_test.aln`](../tests/os/run_os_desktop_svc_test.aln) (`CONSENT`, `PICKER`,
+  [`tests/os/desktop/run_os_desktop_svc_test.aln`](../tests/os/desktop/run_os_desktop_svc_test.aln) (`CONSENT`, `PICKER`,
   `MEDIA`, `SYS`, `LOCK`, `DISP` fences, `INSPECT`, `MOD`, `HARDENING`),
-  [`tests/os/run_os_desktop_hw_test.aln`](../tests/os/run_os_desktop_hw_test.aln) (`P3`, `P7`, `P6`,
+  [`tests/os/desktop/run_os_desktop_hw_test.aln`](../tests/os/desktop/run_os_desktop_hw_test.aln) (`P3`, `P7`, `P6`,
   `LOCK`/`P8`/`KS`, `MOD`),
-  [`tests/os/run_os_desktop_hw_kvm_test.aln`](../tests/os/run_os_desktop_hw_kvm_test.aln) (Appendix B.5
+  [`tests/os/desktop/run_os_desktop_hw_kvm_test.aln`](../tests/os/desktop/run_os_desktop_hw_kvm_test.aln) (Appendix B.5
   `T3-HW` profile vector, VirtIO-GPU PPM verifier, and live `1280x800` `/dev/kvm` Ring-3 CR3 isolation,
   LAPIC preemption, TPM 2.0 CRB NV anti-rollback, and VirtIO-Input pointer confinement checks when
   `/dev/kvm` is accessible),
@@ -1178,7 +1178,7 @@ If you already have a native `build/alien-compiler` (or set `BOOTSTRAP_BIN=/path
   `--live-browser` adds real Chromium),
   [`examples/alien_os/desktop/apps/test_desktop_apps.aln`](../examples/alien_os/desktop/apps/test_desktop_apps.aln),
   [`examples/alien_os/desktop/render_showcase_gif.aln`](../examples/alien_os/desktop/render_showcase_gif.aln)
-  `--check`, [`tests/run_alienfs_desktop_sync_test.aln`](../tests/run_alienfs_desktop_sync_test.aln) (runs
+  `--check`, [`tests/os/fs/run_alienfs_desktop_sync_test.aln`](../tests/os/fs/run_alienfs_desktop_sync_test.aln) (runs
   Node >= 24 E2E when available, skipping honestly otherwise; `make test-os-desktop-browser` requires Node +
   Chromium), and
   [`examples/alien_os/desktop/build_desktop.aln`](../examples/alien_os/desktop/build_desktop.aln) +
@@ -2906,7 +2906,7 @@ the kernel's companion-policy bindings (`AOSP1`, `AOSN1`, `AOSD1`, `AOSH1`):
 - **Device facts**:
   - Uncommitted rotations require `--lineage` (Stage 1 `lineage_id`), profiles without `--rotation` (or spec `rotation 0`) accept only the embedded epoch-1 anchors, and recovery releases carry no device-store binding.
   - History rows are `kind class schema_epoch release_seq aosu1 spaces`; `--history` requires an earlier matching row, while `--first-release` starts a new kind/class lineage.
-- **Tests**: `make verify-alienboot` runs [`tests/os/run_os_bpk_codec_test.aln`](../tests/os/run_os_bpk_codec_test.aln) and [`tests/os/run_os_init_test.aln`](../tests/os/run_os_init_test.aln), which exercise the tool end to end including companion policy files and `--strict-runtime`.
+- **Tests**: `make verify-alienboot` runs [`tests/os/boot/run_os_bpk_codec_test.aln`](../tests/os/boot/run_os_bpk_codec_test.aln) and [`tests/os/boot/run_os_init_test.aln`](../tests/os/boot/run_os_init_test.aln), which exercise the tool end to end including companion policy files and `--strict-runtime`.
 
 ### Alien-ML Serving Launcher (`tools/scripts/alien-ml-serve.aln`)
 
@@ -3033,12 +3033,12 @@ All major subsystem and formal-verification runners support parallel execution a
   - **Additional Audits:** Dispatch/ISA/FMA/shipped-object/FP-env/footprint audits, container/plan validators (C vs Alien parity on prefix/TENSORS/PLAN/MEMPLAN fixtures), validator mutation self-check, and faulting guard canaries.
   - **Parallelism & Tier Knobs:** `MLM_TEST_JOBS=4`, `MLM_TEST_ARGS=--full` (or `--fast` for `-O2` only), `LLD`, `WASM_LD`, `LLVM_OBJDUMP`.
 - **`make test-os-hal`:**
-  - **Runner / Behavior:** `tests/run_os_hal_core_test.aln`, `tests/os/run_os_hal_leaf_test.aln`,
-    `tests/os/run_os_hal_modularity_test.aln`, `tests/os/run_alienhal_platform_test.aln`,
-    `tests/os/run_alienhal_rot_test.aln`, `tests/os/run_alienhal_bus_test.aln`,
-    `tests/os/run_alienhal_brokers_test.aln`, `tests/os/run_alienhal_flash_test.aln`,
-    `tests/os/run_alienhal_auth_rng_test.aln`, `tests/os/run_alienhal_drivers_test.aln`,
-    `tests/os/run_alienhal_integration_test.aln`, `tests/os/run_os_hal_capstone_a64_test.aln` (optional
+  - **Runner / Behavior:** `tests/os/hal/run_os_hal_core_test.aln`, `tests/os/hal/run_os_hal_leaf_test.aln`,
+    `tests/os/hal/run_os_hal_modularity_test.aln`, `tests/os/hal/run_alienhal_platform_test.aln`,
+    `tests/os/hal/run_alienhal_rot_test.aln`, `tests/os/hal/run_alienhal_bus_test.aln`,
+    `tests/os/hal/run_alienhal_brokers_test.aln`, `tests/os/hal/run_alienhal_flash_test.aln`,
+    `tests/os/hal/run_alienhal_auth_rng_test.aln`, `tests/os/hal/run_alienhal_drivers_test.aln`,
+    `tests/os/hal/run_alienhal_integration_test.aln`, `tests/os/hal/run_os_hal_capstone_a64_test.aln` (optional
     `OS_HAL_A64_ARGS` such as `--require-a64-user --require-a64-link`), and
     `bench/alien_os/alienhal_bench.aln --check` (HW-HAL core API, layer-1 leaves, profile closures,
     firmware-table/Arm64 platform, Root-of-Trust / `BOOT-STAGE1` TPM CRB/TIS and OTP, embedded bus/read-only
@@ -3060,7 +3060,7 @@ All major subsystem and formal-verification runners support parallel execution a
   - **Runner / Behavior:** `tests/run_os_capstone_test.aln --require-kvm` (AlienOS Capstone certified boot, `FloorPort`, two-cut quiescence reaper, `IpcDesc32` / `ReplyTicket`, AlienFS-on-VirtIO-Blk persistence, and `NEG-1`/`NEG-2`/`NEG-3`/`NEG-7D`/`NEG-8` live 4-vCPU `/dev/kvm` suite)
   - **Parallelism & Tier Knobs:** none
 - **`make test-os-capstone-aosw1`:**
-  - **Runner / Behavior:** `tests/os/run_os_capstone_aosw1_test.aln --require-kvm` (Parses live 4-vCPU Capstone V1 + V2.1 KVM transcripts (`svn`, `floor`, `oid`, V2.1 `eff_svn`/`tpm`, rollback/tamper markers) and combines them with the verified Capstone policy model into `AOSW1`/`AOSWS1` artifacts audited by `tools/os_whole_audit.aln`)
+  - **Runner / Behavior:** `tests/os/capstone/run_os_capstone_aosw1_test.aln --require-kvm` (Parses live 4-vCPU Capstone V1 + V2.1 KVM transcripts (`svn`, `floor`, `oid`, V2.1 `eff_svn`/`tpm`, rollback/tamper markers) and combines them with the verified Capstone policy model into `AOSW1`/`AOSWS1` artifacts audited by `tools/os_whole_audit.aln`)
   - **Parallelism & Tier Knobs:** none
 - **`make test-os-unified-a64`:**
   - **Runner / Behavior:** `tests/os/run_os_unified_a64_test.aln --require-a64-user` (AlienOS Unified AArch64 Tier-1 `--strict-unpriv` MIR verification, byte-for-byte provenance, bit-for-bit x86-64 vs `qemu-aarch64` leaf parity, Tier-2 freestanding `EM_AARCH64` compile gate, and `A64-T8` honest gating)

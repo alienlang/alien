@@ -48,7 +48,7 @@ Adds anchored Unix-socket control (`O_NOFOLLOW` `validate_safe_dir`, `0600` bind
 
 #### 2.3.3 AArch64 `T3-HW` Freestanding Leaf Emission & Parity Harness
 
-Emits AArch64 AAPCS64 ELF64 objects for all 11 freestanding leaves verified under `qemu-aarch64` (`tests/os/run_os_desktop_hw_a64_test.aln`) for ABI register mapping, 16-byte stack alignment, callee-saved preservation, and exact pixel parity.
+Emits AArch64 AAPCS64 ELF64 objects for all 11 freestanding leaves verified under `qemu-aarch64` (`tests/os/desktop/run_os_desktop_hw_a64_test.aln`) for ABI register mapping, 16-byte stack alignment, callee-saved preservation, and exact pixel parity.
 
 ### 2.4 Pillar C: Opt-In Live Hardware Camera/Mic, Compiled `lib/audio_rt` DSP, and `AlienTerm`
 
@@ -68,7 +68,7 @@ Runs on canonical `dom=4` (`<= 64` Wasm pages / 4 MiB, `TC1` ABI, zero JS `eval`
 
 ## 3. Formal Verification & Proof Plan (Init-Only Lean 4.36.0)
 
-Extracts 13 pure zero-import scalar guards from `lib/os/ui_v2_sm.aln` into `bench/verify/os/OsUiV2SmExtracted.lean` and proves **93 public theorems** in `bench/verify/os/OsUiV2SmSafety.lean` (`V2-T1..V2-T6` composing with `OsBootAccessExtracted` and `OsUiAccessExtracted`, `0 sorry`, wired into `make verify-os-ui` and `make verify`), backed by wrapper trace suite `V2-T7` and `>= 14` semantic mutation kills in `tests/os/run_os_ui_v2_sm_test.aln`.
+Extracts 13 pure zero-import scalar guards from `lib/os/ui_v2_sm.aln` into `bench/verify/os/OsUiV2SmExtracted.lean` and proves **93 public theorems** in `bench/verify/os/OsUiV2SmSafety.lean` (`V2-T1..V2-T6` composing with `OsBootAccessExtracted` and `OsUiAccessExtracted`, `0 sorry`, wired into `make verify-os-ui` and `make verify`), backed by wrapper trace suite `V2-T7` and `>= 14` semantic mutation kills in `tests/os/desktop/run_os_ui_v2_sm_test.aln`.
 
 ---
 
@@ -80,4 +80,4 @@ Lazy bundle caps (`alien_pkg_verify.wasm <= 160 KiB`, `alien_audio_dsp.unshared.
 
 ## 5. Wave Plan and Named Verification Gates
 
-All three waves (`V2-1`, `V2-2`, `V2-3`) landed on `main` and pass `tests/os/run_os_ui_v2_sm_test.aln --require-lean`, `tests/run_os_desktop_test.aln`, `tests/os/run_os_desktop_hw_kvm_test.aln --require-kvm`, `tests/os/run_os_desktop_hw_a64_test.aln`, and `tests/web/desktop_e2e_test.aln --require-browser`.
+All three waves (`V2-1`, `V2-2`, `V2-3`) landed on `main` and pass `tests/os/desktop/run_os_ui_v2_sm_test.aln --require-lean`, `tests/os/desktop/run_os_desktop_test.aln`, `tests/os/desktop/run_os_desktop_hw_kvm_test.aln --require-kvm`, `tests/os/desktop/run_os_desktop_hw_a64_test.aln`, and `tests/web/desktop_e2e_test.aln --require-browser`.

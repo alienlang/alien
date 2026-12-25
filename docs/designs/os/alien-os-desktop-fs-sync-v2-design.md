@@ -18,7 +18,7 @@ Track 4 surfaces live AlienFS capabilities of `lib/os/fs_desktop.aln`, `lib/os/f
 
 - **0 edits to `src/`**; **0 edits to `lib/crypto*` (`CRYPTO_HITS = 0`)**: the transitive closure of `lib/os/fs_sync.aln` (`result`, `ct`, `os.access`, `os.fs_wire`, `os.fs_log`, `os.fs_store`, `os.fs_core`), `lib/os/fs_sim.aln`, `lib/os/access_profiles.aln`, `lib/os/ui_json_lite.aln`, `lib/ct.aln` (0 imports, constant-time byte compare) has zero `lib/crypto*` modules and uses only builtin `sha256`.
 - **0 edits to `lib/os/ui_svc*.aln` or `examples/alien_os/desktop/desktop_wasm.aln`:** **`0 B` delta on `alien_os_desktop.wasm`** (exact `18` exports, `<= 490,024 B` gzip cap, pinned `AOSD1` digest `a7a2cdab...`). **0 edits to `examples/alien_os/desktop/apps/*`** (TC1 worker contract unchanged).
-- **0 edits to `lib/os/fs_*.aln`** (reused read-only); new demo logic lives in opt-in `lib/os/fs_sync_demo.aln`, excluded from `T0`, `T1`, `T1-Enc`, Stage-1 (`0 B` delta, `tests/run_os_fs_modularity_test.aln`).
+- **0 edits to `lib/os/fs_*.aln`** (reused read-only); new demo logic lives in opt-in `lib/os/fs_sync_demo.aln`, excluded from `T0`, `T1`, `T1-Enc`, Stage-1 (`0 B` delta, `tests/os/fs/run_os_fs_modularity_test.aln`).
 - **0 edits to `examples/alien_os/desktop/web/desktop_fs_bridge.mjs`** (`374 LOC <= 380 LOC`); **0 CSP relaxations in `examples/alien_os/desktop/web/index.html`** (`default-src 'none'; script-src 'self' 'wasm-unsafe-eval' blob:; connect-src 'self'; ...` byte-for-byte).
 
 ### 1.2 Machine-Verified Kernel and Host Seams (Exact Line Citations)
@@ -48,7 +48,7 @@ Track 4 surfaces live AlienFS capabilities of `lib/os/fs_desktop.aln`, `lib/os/f
 <a id="2-pure-sync-demo-engine-libos_fs_sync_demoaln-and-lazy-wasm32-shell-fs_sync_wasmaln"></a>
 ## 2. Pure Sync Demo Engine (`lib/os/fs_sync_demo.aln`) and Lazy Wasm32 Shell (`fs_sync_wasm.aln`)
 
-- **`lib/os/fs_sync_demo.aln`** (`--caps none --strict-types`, zero `!ffi`, `<= 540 LOC`): pure immutable dual-store state machine, multi-chunk Merkle export/import/ACK lifecycle, all four probes; unit-tested natively in `tests/run_alienfs_desktop_sync_test.aln`.
+- **`lib/os/fs_sync_demo.aln`** (`--caps none --strict-types`, zero `!ffi`, `<= 540 LOC`): pure immutable dual-store state machine, multi-chunk Merkle export/import/ACK lifecycle, all four probes; unit-tested natively in `tests/os/fs/run_alienfs_desktop_sync_test.aln`.
 - **`examples/alien_os/desktop/fs_sync_wasm.aln`** (`<= 140 LOC`): thin `!ffi` Wasm32 linear-memory C-ABI wrapper delegating every command to the demo module.
 
 ### 2.1 Unified 6-Export Wasm 1.0 ABI and Atomic State Publication
@@ -127,7 +127,7 @@ Track 4 surfaces live AlienFS capabilities of `lib/os/fs_desktop.aln`, `lib/os/f
 - New `lib/os/fs_sync_demo.aln` (zero `crypto*`, `0 B` on `T0`/`T1`/`T1-Enc`/Stage-1) and `examples/alien_os/desktop/fs_sync_wasm.aln` -> `alien_fs_sync.wasm` (built by `build_desktop.aln`: `0` imports, `1` memory `32..512` pages, exact 6 exports, `<= 250 KiB` gz9, pinned under `"fs_sync"` in `desktop_manifest.json`; `alien_os_desktop.wasm` keeps `0 B` delta, `18` exports, `AOSD1`).
 - New browser files (Section 3): zero DOM HTML sinks, zero `eval`/`Function`. Host: `index.html` adds `#btn-fs-lab` and `#fs-lab-panel` (CSP unchanged); `desktop_host.mjs` `+~32 LOC` (`1,024 -> ~1,056 LOC <= 1,500 LOC` cap) wiring `this.fsSync`, cleanup via `hideDrawersImpl` and `onUiFenceClear`, the drawer toggle, loopback `getFsSyncState` (`getFsSync` under `test_harness=1`); `desktop.css` `+~80 LOC`.
 - `examples/alien_os/desktop/build_desktop.aln` / `examples/alien_os/desktop/publish_pages.aln` verify `alien_fs_sync.wasm` (`0` import sections, `1` memory, 6 exports, `<= 250 KiB` gz9) and cross-pin `manifest.fs_sync` against `pages_sha256.json`; `required-files`: `27 -> 30` (+`alien_fs_sync.wasm`, +`desktop_fs_sync_bridge.mjs`, +`desktop_fs_lab_ui.mjs`); `required-web-assets`: `16 -> 18`.
-- Docs/tests: index `docs/designs/os/alien-os-desktop-fs-sync-v2-design.md` in `docs/README.md` (`[ORPHAN-DOC]`); only the `pagesJson.files` pin (`27 -> 30`) changes in `tests/web/desktop_e2e_static.aln`; new tests live in wired suites (`tests/run_alienfs_desktop_sync_test.aln` via `tools/xa_run_tests.aln`; `tests/web/desktop_fs_sync_e2e.aln` from it and `Makefile`).
+- Docs/tests: index `docs/designs/os/alien-os-desktop-fs-sync-v2-design.md` in `docs/README.md` (`[ORPHAN-DOC]`); only the `pagesJson.files` pin (`27 -> 30`) changes in `tests/web/desktop_e2e_static.aln`; new tests live in wired suites (`tests/os/fs/run_alienfs_desktop_sync_test.aln` via `tools/xa_run_tests.aln`; `tests/web/desktop_fs_sync_e2e.aln` from it and `Makefile`).
 
 ## 5. Security Invariants Summary
 
@@ -138,11 +138,11 @@ Track 4 surfaces live AlienFS capabilities of `lib/os/fs_desktop.aln`, `lib/os/f
 
 ## 6. Verification Plan
 
-- **Native unit suite (`tests/run_alienfs_desktop_sync_test.aln`, in `tools/xa_run_tests.aln`):** Round 1 (`nodes_sent = 1, leaves_sent = 3, cids_reused = 0`) and Round 2 after `put_a("notes_r2.md", ..., syncable: true)` (`cids_reused = 4, leaves_sent = 1, nodes_sent = 0`).
+- **Native unit suite (`tests/os/fs/run_alienfs_desktop_sync_test.aln`, in `tools/xa_run_tests.aln`):** Round 1 (`nodes_sent = 1, leaves_sent = 3, cids_reused = 0`) and Round 2 after `put_a("notes_r2.md", ..., syncable: true)` (`cids_reused = 4, leaves_sent = 1, nodes_sent = 0`).
   - Untainted HWM: `put_a(..., syncable: false)` then `export_delta` still exports `welcome.md`, `roadmap.md`, `filtered_local_only >= 2`, zero secrets on Node B; digest parity `os-fs-sync-manifest-digest mf == sha256(os-fs-sync-encode-manifest mf)`.
   - Separated ACK: `export_delta` -> `import_b` (`applied_unacked`) -> `export_delta` refused (`ERR_PRECONDITION`) -> `put_a` + `delete_a` -> `ack_a` (`idle`) -> next export carries the `put_a` and a `SyncDeleteTombstone`.
   - Probes with positive control (`control_ok: true`): `tamper_blob` MUST be exact `ERR_CORRUPT` (fail on `ERR_CAS` or any other), `forged_channel` exact `ERR_RIGHTS`, `replay_stale` exact `ERR_CAS`, `oneshot_burn` exact `ERR_ONESHOT` on BOTH 2nd export and `fetch-blob`; assert `probe_target_unchanged == true` AND `live_unchanged == true`.
-- **Build & hygiene:** `./build/alien-run --lib-dir lib examples/alien_os/desktop/publish_pages.aln --out-dir /tmp/afs-pages-v2` (30 pinned files, CSP, offline URL, 6-export + gzip9); `tests/run_os_fs_modularity_test.aln` (`0 B` on `T0`/`T1`/`T1-Enc`/Stage-1); `make check-test-hygiene`; `tools/scripts/sync-doc-links.aln --check`.
+- **Build & hygiene:** `./build/alien-run --lib-dir lib examples/alien_os/desktop/publish_pages.aln --out-dir /tmp/afs-pages-v2` (30 pinned files, CSP, offline URL, 6-export + gzip9); `tests/os/fs/run_os_fs_modularity_test.aln` (`0 B` on `T0`/`T1`/`T1-Enc`/Stage-1); `make check-test-hygiene`; `tools/scripts/sync-doc-links.aln --check`.
 - **Pure-Alien + Node v24 E2E (`tests/web/desktop_e2e_test.aln`, `tests/web/desktop_fs_sync_e2e.aln`, `tests/web/desktop_vault_e2e_test.aln`):**
   - CoW: put -> `afs_snapshot` -> mutate + `afs_delete` -> `afs_rollback` -> deleted file resurrected and persists across cold reload.
   - Paused-queue fences (3 cases): pause `beginWriteIntent`, then (a) lock -> unlock (`authEpoch` advance), (b) drawer close / UI-only fence (`uiGen` advance, `authEpoch` unchanged), (c) `expiresAtMs` expiry; resume -> `ERR_LOCKED` / `ERR_STALE`, zero kernel mutation, intent cleared, mount stays `writable`.

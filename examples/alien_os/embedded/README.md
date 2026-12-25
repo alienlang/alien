@@ -4,7 +4,7 @@ Standalone pure `--caps none` embedded targets and automated modularity verifica
 
 ## 6 Deployable Profiles and Strict Import Boundaries
 
-Lower tiers never transitively import higher tiers. Every profile boundary is enforced by recursive `parse-lisp` import-closure checks and negative forbidden-import probes in [`tests/run_os_fs_modularity_test.aln`](../../../tests/run_os_fs_modularity_test.aln).
+Lower tiers never transitively import higher tiers. Every profile boundary is enforced by recursive `parse-lisp` import-closure checks and negative forbidden-import probes in [`tests/os/fs/run_os_fs_modularity_test.aln`](../../../tests/os/fs/run_os_fs_modularity_test.aln).
 
 - **T0 (`embedded-min`)**: [`embedded_min.aln`](embedded_min.aln)
   - Direct imports: `os_sys` and `os_access` only (transitive closure: `os_access`, `os_sys`, `result`, `str`).
@@ -43,7 +43,7 @@ make test-alienfs-modularity
 # Override comparison base on single-branch/fork checkouts using the target merge branch or exact
 # pre-PR base commit (requires non-shallow history with a merge base; never use HEAD~1 on multi-commit branches):
 make test-alienfs-modularity ALIENFS_MODULARITY_BASE_REF=upstream/main
-./build/alien-run --lib-dir lib tests/run_os_fs_modularity_test.aln --require-git-base
+./build/alien-run --lib-dir lib tests/os/fs/run_os_fs_modularity_test.aln --require-git-base
 ```
 
 The suite verifies:

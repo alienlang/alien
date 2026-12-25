@@ -1,0 +1,545 @@
+;;; tests/stdlib/checked/xz_checked_test.aln -- XZ File Format v1.0.4 Anti-CVE Checked Codec,
+;;; Exact CRC-32, VLI, Index, Block Header, Filter Chain, Stream Padding,
+;;; 0..9-Slot Meta Clearing, 0xAA Non-Zero-wp Encoder Canary, Zero-Alloc Reuse,
+;;; & Bidirectional lib/compress/xz.aln + lib/compress/xz_encode.aln Interop Test Suite
+;;; (`--caps none --strict-types`).
+;;; Clean-room checked-wire pattern inspired by anthropics/rattle
+;;; (https://github.com/anthropics/rattle, Anthropic PBC, Apache-2.0).
+
+(import result :as res)
+(import compress.codec_limits :as lim)
+(import compress.xz :as xz_prod)
+(import xz_checked :as xz)
+
+;; Copy byte string s into !u8-vec starting at index i.
+(def- str-to-u8-loop ((out !u8-vec) (s str) (i i64) (n i64)) -> !u8-vec
+  (if (fx>= i n) out (str-to-u8-loop (u8-vec-set out i (byte s i)) s (fx+ i 1) n)))
+
+;; Convert byte string s into a u8-vec.
+(def- u8-str ((s str)) -> u8-vec
+  (str-to-u8-loop (u8-vec-make (len s) 0) s 0 (len s)))
+
+;; Copy src[soff..soff+n) into dst[doff..doff+n).
+(def- copy-bytes ((dst !u8-vec) (doff i64) (src &u8-vec) (soff i64) (i i64) (n i64)) -> !u8-vec
+  (if (fx>= i n)
+    dst
+    (copy-bytes (u8-vec-set dst (fx+ doff i) (u8-vec-ref src (fx+ soff i))) doff src soff (fx+ i 1) n)))
+
+;; Extract buf[off..off+n) as a str for lib/compress/xz.aln interop.
+(def- u8-slice-str ((buf &u8-vec) (off i64) (n i64)) -> str
+  (bytes-from-tvec (copy-bytes (u8-vec-make n 0) 0 buf off 0 n) 0 n))
+
+;; Fill a u8-vec of length n with deterministic bytes (i * 37 + 13) & 255.
+(def- mk-pattern-loop ((out !u8-vec) (i i64) (n i64)) -> !u8-vec
+  (if (fx>= i n)
+    out
+    (mk-pattern-loop (u8-vec-set out i (fxand (fx+ (fx* i 37) 13) 255)) (fx+ i 1) n)))
+
+;; Build a deterministic n-byte binary test payload.
+(def- mk-pattern ((n i64)) -> u8-vec
+  (mk-pattern-loop (u8-vec-make n 0) 0 n))
+
+;; Compare two u8-vecs byte-for-byte over [i..n).
+(def- u8-eq-loop ((a &u8-vec) (b &u8-vec) (i i64) (n i64)) -> bool
+  (cond
+    ((fx>= i n) t)
+    ((not (fx= (u8-vec-ref a i) (u8-vec-ref b i))) nil)
+    (t (u8-eq-loop a b (fx+ i 1) n))))
+
+;; True iff a and b have identical length and bytes.
+(def- u8-eq? ((a &u8-vec) (b &u8-vec)) -> bool
+  (and (fx= (u8-vec-len a) (u8-vec-len b)) (u8-eq-loop a b 0 (u8-vec-len a))))
+
+;; Write little-endian u32 v at out[p..p+4).
+(def- set-le32 ((out !u8-vec) (p i64) (v i64)) -> !u8-vec
+  (u8-vec-set
+    (u8-vec-set
+      (u8-vec-set (u8-vec-set out p (fxand v 255)) (fx+ p 1) (fxand (fxshr v 8) 255))
+      (fx+ p 2) (fxand (fxshr v 16) 255))
+    (fx+ p 3) (fxand (fxshr v 24) 255)))
+
+;; Clone u8-vec and set one byte at idx to val.
+(def- with-byte ((src &u8-vec) (idx i64) (val i64)) -> u8-vec
+  (let ((n (u8-vec-len src)))
+    (u8-vec-set (copy-bytes (u8-vec-make n 0) 0 src 0 0 n) idx val)))
+
+;; Clone u8-vec and append k bytes filled with val.
+(def- with-suffix ((src &u8-vec) (k i64) (val i64)) -> u8-vec
+  (let ((n (u8-vec-len src)))
+    (copy-bytes (u8-vec-make (fx+ n k) val) 0 src 0 0 n)))
+
+;; Clone src and write recomputed IEEE CRC-32 of src[dpos..dpos+dlen) at crc-pos.
+(def- patch-crc32 ((src &u8-vec) (crc-pos i64) (dpos i64) (dlen i64)) -> u8-vec
+  (let ((n (u8-vec-len src))
+        (c (xz/xz-crc32 src dpos dlen)))
+    (set-le32 (copy-bytes (u8-vec-make n 0) 0 src 0 0 n) crc-pos c)))
+
+;; Build a minimal valid 32-byte 0-block XZ stream for check-type in {0, 1, 4, 10}.
+(def- mk-empty-xz ((check-type i64)) -> u8-vec
+  (let* (((b0 !u8-vec) (u8-vec-make 32 0))
+         ((b1 !u8-vec) (u8-vec-set (u8-vec-set (u8-vec-set (u8-vec-set (u8-vec-set b0 0 253) 1 55) 2 122) 3 88) 4 90))
+         ((b2 !u8-vec) (u8-vec-set b1 7 check-type))
+         ((b3 !u8-vec) (u8-vec-set (set-le32 b2 24 1) 29 check-type))
+         (raw (u8-vec-set (u8-vec-set b3 30 89) 31 90))
+         (p1 (patch-crc32 raw 8 6 2))
+         (p2 (patch-crc32 p1 16 12 4)))
+    (patch-crc32 p2 20 24 6)))
+
+;; Verify every slot 0..len(m)-1 equals -1.
+(def- all-neg1? ((m &i64-vec) (i i64) (n i64)) -> bool
+  (cond
+    ((fx>= i n) t)
+    ((not (fx= (i64-vec-ref m i) -1)) nil)
+    (t (all-neg1? m (fx+ i 1) n))))
+
+;; Test 0..9-slot dirty 777 meta clearing on both xz-validate-header-into and xz-validate-into.
+(def- test-short-meta-loop ((buf &u8-vec) (k i64)) -> bool
+  (if (fx>= k 10)
+    t
+    (let* (((m0 !i64-vec) (xz/xz-validate-header-into buf 0 (u8-vec-len buf) 0 (i64-vec-make k 777)))
+           ((m1 !i64-vec) (xz/xz-validate-into buf 0 (u8-vec-len buf) 0 16 65536 65536 (i64-vec-make k 777))))
+      (if (and (fx= (xz/xz-meta-rc m0) -1) (all-neg1? m0 0 k)
+               (fx= (xz/xz-meta-rc m1) -1) (all-neg1? m1 0 k))
+        (test-short-meta-loop buf (fx+ k 1))
+        nil))))
+
+;; Test primitives (CRC-32, check sizes, dict sizes, flags) and -1..-4, -10, -11 error codes.
+(def- test-primitives-and-header-footer () -> bool
+  (let* ((empty (u8-str ""))
+         (digits (u8-str "123456789"))
+         (s0 (mk-empty-xz 0))
+         (s1 (mk-empty-xz 1))
+         (s4 (mk-empty-xz 4))
+         (s10 (mk-empty-xz 10))
+         ;; Valid header-only parse on s4
+         ((mh !i64-vec) (xz/xz-validate-header-into s4 0 12 2 (xz/xz-meta-new)))
+         ;; Error -2: bad magic, truncated <32B, missing footer magic
+         (bad-magic (with-byte s1 0 252))
+         (bad-fmagic (with-byte s1 31 88))
+         ;; Error -3: header flag byte0!=0, upper nibble byte1!=0, bad check type 2, bad header CRC, bad footer CRC, footer flags mismatch
+         (bad-hf0 (with-byte s1 6 1))
+         (bad-hf1 (with-byte s1 7 16))
+         (bad-hct (with-byte s1 7 2))
+         (bad-hcrc (with-byte s1 8 (fxxor (u8-vec-ref s1 8) 1)))
+         (bad-fcrc (with-byte s1 20 (fxxor (u8-vec-ref s1 20) 1)))
+         (bad-fflg (patch-crc32 (with-byte s1 29 4) 20 24 6))
+         ;; Error -4: backward_size=0 (4B < 8B), backward_size too big (points before pos+12), Index byte0!=0
+         (bad-bs0 (patch-crc32 (set-le32 (copy-bytes (u8-vec-make 32 0) 0 s1 0 0 32) 24 0) 20 24 6))
+         (bad-bsbig (patch-crc32 (set-le32 (copy-bytes (u8-vec-make 32 0) 0 s1 0 0 32) 24 5) 20 24 6))
+         (bad-idx0 (with-byte s1 12 1))
+         ;; Error -11 & valid Stream Padding: 4B zero pad OK, 8B zero pad OK, 2B zero pad -11, non-zero trailing -11 (OK w/ FLAG-ALLOW-TRAILING)
+         (pad4 (with-suffix s1 4 0))
+         (pad8 (with-suffix s1 8 0))
+         (pad2 (with-suffix s1 2 0))
+         (trail (with-suffix s1 5 88))
+         ((mp !i64-vec) (xz/xz-validate-into pad8 0 40 0 16 65536 65536 (xz/xz-meta-new))))
+    (and
+      ;; IEEE CRC-32 vectors
+      (fx= (xz/xz-crc32 empty 0 0) 0)
+      (fx= (xz/xz-crc32 digits 0 9) 3421780262)
+      (fx= (xz/xz-crc32 digits -1 1) -1)
+      (fx= (xz/xz-crc32 digits 5 5) -1)
+      ;; Check sizes & dict sizes
+      (fx= (xz/xz-check-size 0) 0) (fx= (xz/xz-check-size 1) 4)
+      (fx= (xz/xz-check-size 4) 8) (fx= (xz/xz-check-size 10) 32)
+      (fx= (xz/xz-check-size 2) -1) (fx= (xz/xz-check-size -1) -1)
+      (fx= (xz/xz-dict-size 0) 4096) (fx= (xz/xz-dict-size 1) 6144)
+      (fx= (xz/xz-dict-size 12) 262144) (fx= (xz/xz-dict-size 40) 4294967295)
+      (fx= (xz/xz-dict-size -1) -1) (fx= (xz/xz-dict-size 41) -1)
+      ;; Flags
+      (xz/xz-flags-valid? 0) (xz/xz-flags-valid? 7)
+      (not (xz/xz-flags-valid? -1)) (not (xz/xz-flags-valid? 8))
+      ;; 0..9-slot meta clearing
+      (test-short-meta-loop s1 0)
+      ;; Header-only parse
+      (fx= (xz/xz-meta-rc mh) 12) (fx= (i64-vec-ref mh 1) 4) (fx= (i64-vec-ref mh 7) 8)
+      (fx= (xz/xz-meta-rc (xz/xz-validate-header-into s0 0 12 2 (xz/xz-meta-new))) -10)
+      (fx= (xz/xz-meta-rc (xz/xz-validate-header-into s1 0 11 0 (xz/xz-meta-new))) -2)
+      ;; Valid empty streams for all 4 check types
+      (fx= (xz/xz-validate s0 0 32 0 0 0 0) 32)
+      (fx= (xz/xz-validate s1 0 32 2 0 0 0) 32)
+      (fx= (xz/xz-validate s4 0 32 2 0 0 0) 32)
+      (fx= (xz/xz-validate s10 0 32 2 0 0 0) 32)
+      ;; -1 invalid args/bounds/flags/caps
+      (fx= (xz/xz-validate s1 -1 32 0 1 1 1) -1)
+      (fx= (xz/xz-validate s1 10 5 0 1 1 1) -1)
+      (fx= (xz/xz-validate s1 0 33 0 1 1 1) -1)
+      (fx= (xz/xz-validate s1 0 32 8 1 1 1) -1)
+      (fx= (xz/xz-validate s1 0 32 0 -1 1 1) -1)
+      (fx= (xz/xz-validate s1 0 32 0 1 -1 1) -1)
+      (fx= (xz/xz-validate s1 0 32 0 1 1 -1) -1)
+      ;; -2 magic / truncated / footer magic
+      (fx= (xz/xz-validate s1 0 31 0 1 1 1) -2)
+      (fx= (xz/xz-validate bad-magic 0 32 0 1 1 1) -2)
+      (fx= (xz/xz-validate bad-fmagic 0 32 0 1 1 1) -2)
+      ;; -3 header/footer flags & CRC-32
+      (fx= (xz/xz-validate bad-hf0 0 32 0 1 1 1) -3)
+      (fx= (xz/xz-validate bad-hf1 0 32 0 1 1 1) -3)
+      (fx= (xz/xz-validate bad-hct 0 32 0 1 1 1) -3)
+      (fx= (xz/xz-validate bad-hcrc 0 32 0 1 1 1) -3)
+      (fx= (xz/xz-validate bad-fcrc 0 32 0 1 1 1) -3)
+      (fx= (xz/xz-validate bad-fflg 0 32 0 1 1 1) -3)
+      ;; -4 backward_size; bad-idx0 turns byte 12 into a corrupt Block Header -> -7
+      (fx= (xz/xz-validate bad-bs0 0 32 0 1 1 1) -4)
+      (fx= (xz/xz-validate bad-bsbig 0 32 0 1 1 1) -4)
+      (fx= (xz/xz-validate bad-idx0 0 32 0 1 1 1) -7)
+      ;; -10 FLAG-REQUIRE-CHECK with Check Type 0
+      (fx= (xz/xz-validate s0 0 32 2 1 1 1) -10)
+      ;; -11 Stream Padding & trailing data
+      (fx= (xz/xz-validate pad4 0 36 0 1 1 1) 36)
+      (fx= (xz/xz-meta-rc mp) 40) (fx= (i64-vec-ref mp 6) 32) (fx= (i64-vec-ref mp 9) 1)
+      (fx= (xz/xz-validate pad2 0 34 0 1 1 1) -11)
+      (fx= (xz/xz-validate pad2 0 34 1 1 1 1) 32)
+      (fx= (xz/xz-validate trail 0 37 0 1 1 1) -11)
+      (fx= (xz/xz-validate trail 0 37 1 1 1 1) 32))))
+
+;; Build a synthetic 1-block XZ stream with customizable Block Header bytes (12B),
+;; 4B payload+pad, 4B Check (CRC-32), Index (12B), and Footer (12B) = 52 B total.
+(def- mk-custom-1blk ((bf i64) (b2 i64) (b3 i64) (b4 i64) (b5 i64) (b6 i64) (b7 i64)
+                      (bpad-val i64) (idx-unp i64) (idx-unc i64)) -> u8-vec
+  (let* (((b0 !u8-vec) (u8-vec-make 52 0))
+         ;; Stream Header [0..12): CRC-32 check
+         ((b1 !u8-vec) (u8-vec-set (u8-vec-set (u8-vec-set (u8-vec-set (u8-vec-set b0 0 253) 1 55) 2 122) 3 88) 4 90))
+         ((b2v !u8-vec) (u8-vec-set b1 7 1))
+         ;; Block Header [12..24): size=2 (12B), bf, b2..b7, CRC32
+         ((b3v !u8-vec) (u8-vec-set (u8-vec-set (u8-vec-set (u8-vec-set b2v 12 2) 13 bf) 14 b2) 15 b3))
+         ((b4v !u8-vec) (u8-vec-set (u8-vec-set (u8-vec-set (u8-vec-set b3v 16 b4) 17 b5) 18 b6) 19 b7))
+         ;; Compressed [24..25) = 0x00, Block Padding [25..28) = bpad-val, Check [28..32) = 0
+         ((b5v !u8-vec) (u8-vec-set (u8-vec-set (u8-vec-set b4v 25 bpad-val) 26 bpad-val) 27 bpad-val))
+         ;; Index [32..40): 00 01 idx-unp idx-unc + CRC32 (for values < 128)
+         ((b6v !u8-vec) (u8-vec-set (u8-vec-set (u8-vec-set b5v 33 1) 34 idx-unp) 35 idx-unc))
+         ;; Footer [40..52): CRC32 + backward_size=1 + flags(0,1) + "YZ"
+         ((b7v !u8-vec) (u8-vec-set (set-le32 b6v 44 1) 49 1))
+         (raw (u8-vec-set (u8-vec-set b7v 50 89) 51 90))
+         (p1 (patch-crc32 raw 8 6 2))
+         (p2 (patch-crc32 p1 20 12 8))
+         (p3 (patch-crc32 p2 36 32 4)))
+    (patch-crc32 p3 40 44 6)))
+
+;; Test Index errors (-5, -6), Block Header (-7), Filter Chain (-8), and Block/Index desync (-9).
+(def- test-index-block-and-filter-errors () -> bool
+  (let* (;; Valid 1-block baseline: bf=0, LZMA2(33,1,0), unp=17 (12+1+4), unc=0
+         (ok1 (mk-custom-1blk 0 33 1 0 0 0 0 0 17 0))
+         ;; Valid with Declared Compressed_Size=1 & Uncompressed_Size=0 (bf=192): [14]=1, [15]=0, [16]=33, [17]=1, [18]=0
+         (ok-cu (mk-custom-1blk 192 1 0 33 1 0 0 0 17 0))
+         ((mcu !i64-vec) (xz/xz-validate-into ok-cu 0 52 0 16 1024 65536 (xz/xz-meta-new)))
+         ;; Valid Delta(3,1,5) + LZMA2(33,1,0): bf=1 (2 filters), [14]=3,[15]=1,[16]=5,[17]=33,[18]=1,[19]=0
+         (ok-delta (mk-custom-1blk 1 3 1 5 33 1 0 0 17 0))
+         ((md !i64-vec) (xz/xz-validate-into ok-delta 0 52 0 16 1024 65536 (xz/xz-meta-new)))
+         ;; Valid x86 BCJ(4,0) + LZMA2(33,1,0): bf=1 (2 filters), [14]=4,[15]=0,[16]=33,[17]=1,[18]=0
+         (ok-bcj (mk-custom-1blk 1 4 0 33 1 0 0 0 17 0))
+         ((mb !i64-vec) (xz/xz-validate-into ok-bcj 0 52 0 16 1024 65536 (xz/xz-meta-new)))
+         ;; Error -5: Index CRC mismatch, non-zero Index padding, non-minimal VLI in Index
+         (bad-icrc (with-byte ok1 36 (fxxor (u8-vec-ref ok1 36) 1)))
+         (bad-ipad (patch-crc32 (with-byte (mk-empty-xz 1) 14 1) 16 12 4))
+         (bad-ivli (patch-crc32 (u8-vec-set (u8-vec-set (copy-bytes (u8-vec-make 32 0) 0 (mk-empty-xz 1) 0 0 32) 13 128) 14 0) 16 12 4))
+         ;; Error -6: record_count > max-blocks, unpadded < 5, sum_padded != avail, total_uncomp > max-uncomp
+         (bad-unp4 (mk-custom-1blk 0 33 1 0 0 0 0 0 4 0))
+         (bad-sum (mk-custom-1blk 0 33 1 0 0 0 0 0 16 0))
+         (sz100 (xz/xz-encode-raw-size 100))
+         (ok-u100 (xz/xz-encode-raw-into (mk-pattern 100) 0 100 (u8-vec-make sz100 0) 0))
+         ;; Forged Index claiming unc=100 while actual LZMA2 stream is empty (unc=0) -> -9
+         (bad-forged-unc (mk-custom-1blk 0 33 1 0 0 0 0 0 17 100))
+         ;; Error -7: Block Header size==0 (becomes Index indicator w/ bad pad -> -5), reserved flags 0x3C, bad Block Header CRC, non-zero Block Header padding
+         (bad-bh0 (with-byte ok1 12 0))
+         (bad-bhres (mk-custom-1blk 4 33 1 0 0 0 0 0 17 0))
+         (bad-bhcrc (with-byte ok1 20 (fxxor (u8-vec-ref ok1 20) 1)))
+         (bad-bhpad (mk-custom-1blk 0 33 1 0 0 0 99 0 17 0))
+         ;; Error -8: unknown filter 0x99, final != LZMA2 (Delta), LZMA2 props_len=2, dict_prop=41, dict bomb (>cap), FLAG-FORBID-BCJ
+         (bad-f-unk (mk-custom-1blk 0 153 1 0 0 0 0 0 17 0))
+         (bad-f-final (mk-custom-1blk 0 3 1 0 0 0 0 0 17 0))
+         (bad-f-plen (mk-custom-1blk 0 33 2 0 0 0 0 0 17 0))
+         (bad-f-prop41 (mk-custom-1blk 0 33 1 41 0 0 0 0 17 0))
+         (dict-256k (mk-custom-1blk 0 33 1 12 0 0 0 0 17 0))
+         ;; Error -9: Compressed_Size mismatch (decl 2 vs actual 1), Uncompressed_Size mismatch (decl 5 vs actual 0), non-zero Block padding
+         (bad-csize (mk-custom-1blk 192 2 0 33 1 0 0 0 17 0))
+         (bad-usize (mk-custom-1blk 192 1 5 33 1 0 0 0 17 0))
+         (bad-bpad (mk-custom-1blk 0 33 1 0 0 0 0 7 17 0)))
+    (and
+      ;; Valid baselines
+      (fx= (xz/xz-validate ok1 0 52 0 16 1024 65536) 52)
+      (fx= (xz/xz-meta-rc mcu) 52) (fx= (i64-vec-ref mcu 4) 4096) (fx= (i64-vec-ref mcu 9) 6)
+      (fx= (xz/xz-meta-rc md) 52) (fx= (i64-vec-ref md 8) 0) (fx= (i64-vec-ref md 9) 8)
+      (fx= (xz/xz-meta-rc mb) 52) (fx= (i64-vec-ref mb 8) 1) (fx= (i64-vec-ref mb 9) 16)
+      ;; -5 Index errors
+      (fx= (xz/xz-validate bad-icrc 0 52 0 16 1024 65536) -5)
+      (fx= (xz/xz-validate bad-ipad 0 32 0 16 1024 65536) -5)
+      (fx= (xz/xz-validate bad-ivli 0 32 0 16 1024 65536) -5)
+      ;; -6 Index bomb caps
+      (fx= (xz/xz-validate ok1 0 52 0 0 1024 65536) -6)
+      (fx= (xz/xz-validate bad-unp4 0 52 0 16 1024 65536) -6)
+      (fx= (xz/xz-validate bad-sum 0 52 0 16 1024 65536) -6)
+      (fx= (xz/xz-validate ok-u100 0 sz100 0 16 99 65536) -6)
+      (fx= (xz/xz-validate ok-u100 0 sz100 0 16 100 65536) sz100)
+      (fx= (xz/xz-validate bad-forged-unc 0 52 0 16 1024 65536) -9)
+      ;; -7 Block Header errors (bad-bh0 turns byte 12 into Index indicator -> -5)
+      (fx= (xz/xz-validate bad-bh0 0 52 0 16 1024 65536) -5)
+      (fx= (xz/xz-validate bad-bhres 0 52 0 16 1024 65536) -7)
+      (fx= (xz/xz-validate bad-bhcrc 0 52 0 16 1024 65536) -7)
+      (fx= (xz/xz-validate bad-bhpad 0 52 0 16 1024 65536) -7)
+      ;; -8 Filter Chain & dict bomb & FLAG-FORBID-BCJ (allows Delta 0x03, forbids BCJ 0x04..0x09)
+      (fx= (xz/xz-validate bad-f-unk 0 52 0 16 1024 65536) -8)
+      (fx= (xz/xz-validate bad-f-final 0 52 0 16 1024 65536) -8)
+      (fx= (xz/xz-validate bad-f-plen 0 52 0 16 1024 65536) -8)
+      (fx= (xz/xz-validate bad-f-prop41 0 52 0 16 1024 65536) -8)
+      (fx= (xz/xz-validate dict-256k 0 52 0 16 1024 262143) -8)
+      (fx= (xz/xz-validate dict-256k 0 52 0 16 1024 262144) 52)
+      (fx= (xz/xz-validate ok-delta 0 52 4 16 1024 65536) 52)
+      (fx= (xz/xz-validate ok-delta 0 52 7 16 1024 65536) 52)
+      (fx= (xz/xz-validate ok-bcj 0 52 4 16 1024 65536) -8)
+      (fx= (xz/xz-validate ok-bcj 0 52 7 16 1024 65536) -8)
+      ;; -9 Block/Index desync
+      (fx= (xz/xz-validate bad-csize 0 52 0 16 1024 65536) -9)
+      (fx= (xz/xz-validate bad-usize 0 52 0 16 1024 65536) -9)
+      (fx= (xz/xz-validate bad-bpad 0 52 0 16 1024 65536) -9))))
+
+;; Test encoder 0xAA non-zero-wp canary, -1/-12 errors, AND real bidirectional lib/compress/xz.aln interop.
+(def- test-encoder-and-xz-interop () -> bool
+  (let* ((empty (u8-str ""))
+         (msg (u8-str "Hello, XZ v1!"))
+         (pat256 (mk-pattern 256))
+         (pat70k (mk-pattern 70000))
+         ;; 1. Forward interop: xz-encode-raw-into -> 0xAA non-zero-wp -> xz_checked + lib/compress/xz.aln decode!
+         (sz0 (xz/xz-encode-raw-size 0))
+         (b0 (xz/xz-encode-raw-into empty 0 0 (u8-vec-make (fx+ sz0 10) 170) 5))
+         (d0 (xz_prod/xz-decode (u8-slice-str b0 5 sz0)))
+         (sz1 (xz/xz-encode-raw-size 13))
+         (b1 (xz/xz-encode-raw-into msg 0 13 (u8-vec-make (fx+ sz1 14) 170) 7))
+         (d1 (xz_prod/xz-decode (u8-slice-str b1 7 sz1)))
+         (sz2 (xz/xz-encode-raw-size 256))
+         (b2 (xz/xz-encode-raw-into pat256 0 256 (u8-vec-make (fx+ sz2 12) 170) 6))
+         (d2 (xz_prod/xz-decode (u8-slice-str b2 6 sz2)))
+         ;; Multi-chunk (> 65536 B) payload!
+         (sz70 (xz/xz-encode-raw-size 70000))
+         (b70 (xz/xz-encode-raw-into pat70k 0 70000 (u8-vec-make (fx+ sz70 16) 170) 8))
+         ((m70 !i64-vec) (xz/xz-validate-into b70 8 (fx+ 8 sz70) 6 16 100000 65536 (xz/xz-meta-new)))
+         (d70 (xz_prod/xz-decode (u8-slice-str b70 8 sz70)))
+         ;; 2. Encoder error codes -1 & -12 leave 0xAA dst untouched
+         (small-dst (xz/xz-encode-raw-into msg 0 13 (u8-vec-make (fx- sz1 1) 170) 0))
+         (bad-wp-dst (xz/xz-encode-raw-into msg 0 13 (u8-vec-make 100 170) -1))
+         ;; 3. Reverse interop: lib/compress/xz_encode.aln (all 4 check types + multi-block) -> xz_checked PASS!
+         (raw1k (u8-slice-str (mk-pattern 1024) 0 1024))
+         (lopt (lim/default-limits))
+         (e-none (xz_prod/xz-encode-opts "" 0 0 256 lopt))
+         (e-crc32 (xz_prod/xz-encode-opts "hello world" 1 0 256 lopt))
+         (e-crc64 (xz_prod/xz-encode-opts raw1k 4 12 256 lopt))
+         (e-sha256 (xz_prod/xz-encode-opts raw1k 10 12 512 lopt))
+         (u-none (u8-str (if (res/ok-p e-none) (res/ok-val e-none) "")))
+         (u-crc32 (u8-str (if (res/ok-p e-crc32) (res/ok-val e-crc32) "")))
+         (u-crc64 (u8-str (if (res/ok-p e-crc64) (res/ok-val e-crc64) "")))
+         (u-sha256 (u8-str (if (res/ok-p e-sha256) (res/ok-val e-sha256) "")))
+         ((mn !i64-vec) (xz/xz-validate-into u-none 0 (u8-vec-len u-none) 0 16 4096 65536 (xz/xz-meta-new)))
+         ((mc32 !i64-vec) (xz/xz-validate-into u-crc32 0 (u8-vec-len u-crc32) 6 16 4096 65536 (xz/xz-meta-new)))
+         ((mc64 !i64-vec) (xz/xz-validate-into u-crc64 0 (u8-vec-len u-crc64) 6 16 4096 262144 (xz/xz-meta-new)))
+         ((msha !i64-vec) (xz/xz-validate-into u-sha256 0 (u8-vec-len u-sha256) 6 16 4096 262144 (xz/xz-meta-new))))
+    (and
+      ;; 0xAA prefix & suffix canaries untouched
+      (fx= (u8-vec-ref b0 0) 170) (fx= (u8-vec-ref b0 4) 170) (fx= (u8-vec-ref b0 (fx+ 5 sz0)) 170)
+      (fx= (u8-vec-ref b1 0) 170) (fx= (u8-vec-ref b1 6) 170) (fx= (u8-vec-ref b1 (fx+ 7 sz1)) 170)
+      (fx= (u8-vec-ref b70 0) 170) (fx= (u8-vec-ref b70 7) 170) (fx= (u8-vec-ref b70 (fx+ 8 sz70)) 170)
+      ;; Self-validation of encoded streams
+      (xz/xz-valid? b0 5 (fx+ 5 sz0) 6 16 1024 65536)
+      (xz/xz-valid? b1 7 (fx+ 7 sz1) 6 16 1024 65536)
+      (xz/xz-valid? b2 6 (fx+ 6 sz2) 6 16 1024 65536)
+      (fx= (xz/xz-meta-rc m70) (fx+ 8 sz70))
+      (fx= (i64-vec-ref m70 1) 1) (fx= (i64-vec-ref m70 2) 1)
+      (fx= (i64-vec-ref m70 3) 70000) (fx= (i64-vec-ref m70 4) 4096) (fx= (i64-vec-ref m70 7) 4)
+      ;; Forward interop: lib/compress/xz.aln decodes ALL 4 encoded streams byte-exact!
+      (res/ok-p d0) (equal (res/ok-val d0) "")
+      (res/ok-p d1) (equal (res/ok-val d1) "Hello, XZ v1!")
+      (res/ok-p d2) (equal (res/ok-val d2) (u8-slice-str pat256 0 256))
+      (res/ok-p d70) (equal (res/ok-val d70) (u8-slice-str pat70k 0 70000))
+      ;; Encoder -1 & -12 checks + dst untouched
+      (fx= (xz/xz-encode-raw-check -1 100 0) -1)
+      (fx= (xz/xz-encode-raw-check 13 100 -1) -1)
+      (fx= (xz/xz-encode-raw-check 13 (fx- sz1 1) 0) -12)
+      (fx= (xz/xz-encode-raw-check 13 sz1 0) sz1)
+      (u8-eq? small-dst (u8-vec-make (fx- sz1 1) 170))
+      (u8-eq? bad-wp-dst (u8-vec-make 100 170))
+      ;; Reverse interop: xz_checked validates ALL 4 lib/compress/xz_encode.aln streams!
+      (fx= (xz/xz-meta-rc mn) (u8-vec-len u-none)) (fx= (i64-vec-ref mn 1) 0) (fx= (i64-vec-ref mn 2) 0)
+      (fx= (xz/xz-meta-rc mc32) (u8-vec-len u-crc32)) (fx= (i64-vec-ref mc32 1) 1) (fx= (i64-vec-ref mc32 3) 11)
+      (fx= (xz/xz-meta-rc mc64) (u8-vec-len u-crc64))
+      (fx= (i64-vec-ref mc64 1) 4) (fx= (i64-vec-ref mc64 2) 4) (fx= (i64-vec-ref mc64 3) 1024)
+      (fx= (i64-vec-ref mc64 4) 262144) (fx= (i64-vec-ref mc64 7) 8)
+      (fx= (xz/xz-meta-rc msha) (u8-vec-len u-sha256))
+      (fx= (i64-vec-ref msha 1) 10) (fx= (i64-vec-ref msha 2) 2) (fx= (i64-vec-ref msha 3) 1024)
+      (fx= (i64-vec-ref msha 7) 32))))
+
+;; Spin zero-alloc encode + validate for n iterations reusing buf and meta.
+(def- spin-zero-alloc ((i i64) (n i64) (src &u8-vec) (buf !u8-vec) (meta !i64-vec)) -> !i64-vec
+  (if (fx>= i n)
+    meta
+    (let* ((sz (xz/xz-encode-raw-size (u8-vec-len src)))
+           ((b1 !u8-vec) (xz/xz-encode-raw-into src 0 (u8-vec-len src) buf 0))
+           ((m1 !i64-vec) (xz/xz-validate-into b1 0 sz 6 16 65536 65536 meta)))
+      (spin-zero-alloc (fx+ i 1) n src b1 m1))))
+
+;; Zero-alloc GC-stats probe entrypoint (n iterations of XZ encode + validate reuse).
+(def gc-probe ((n i64)) -> i64
+  (let* ((src (mk-pattern 64))
+         (sz (xz/xz-encode-raw-size 64))
+         ((buf !u8-vec) (u8-vec-make sz 170))
+         ((meta !i64-vec) (xz/xz-meta-new))
+         ((m1 !i64-vec) (spin-zero-alloc 0 n src buf meta)))
+    (xz/xz-meta-rc m1)))
+
+;; Concatenate two u8-vecs.
+(def- concat-u8 ((a &u8-vec) (b &u8-vec)) -> u8-vec
+  (let* ((na (u8-vec-len a))
+         (nb (u8-vec-len b))
+         ((d0 !u8-vec) (copy-bytes (u8-vec-make (fx+ na nb) 0) 0 a 0 0 na)))
+    (copy-bytes d0 na b 0 0 nb)))
+
+;; Build a 1-block XZ stream with a 16-byte Block Header containing BCJ prefilter (fid, plen=4, start_offset=off) + LZMA2(dict=0).
+;; Layout: StreamHdr[0..12), BlockHdr[12..28), LZMA2 0x00[28..29)+pad[29..32), CRC32[32..36), Index[36..44), Footer[44..56) = 56B.
+(def- mk-bcj-offset-stream ((fid i64) (off i64)) -> u8-vec
+  (let* (((b0 !u8-vec) (u8-vec-make 56 0))
+         ((b1 !u8-vec) (u8-vec-set (u8-vec-set (u8-vec-set (u8-vec-set (u8-vec-set b0 0 253) 1 55) 2 122) 3 88) 4 90))
+         ((b2 !u8-vec) (u8-vec-set b1 7 1))
+         ;; Block Header [12..28): size=3 (16B), bf=1 (2 filters), fid, plen=4, le32(off), LZMA2(33,1,0), pad=0, CRC32@24
+         ((b3 !u8-vec) (u8-vec-set (u8-vec-set (u8-vec-set (u8-vec-set b2 12 3) 13 1) 14 fid) 15 4))
+         ((b4 !u8-vec) (set-le32 b3 16 off))
+         ((b5 !u8-vec) (u8-vec-set (u8-vec-set (u8-vec-set b4 20 33) 21 1) 22 0))
+         ;; Index [36..44): 00 01 unp=21 (16+1+4) unc=0 + CRC32@40
+         ((b6 !u8-vec) (u8-vec-set (u8-vec-set (u8-vec-set b5 37 1) 38 21) 39 0))
+         ;; Footer [44..56): CRC32@44 + backward_size=1 + flags(0,1) + "YZ"
+         ((b7 !u8-vec) (u8-vec-set (set-le32 b6 48 1) 53 1))
+         (raw (u8-vec-set (u8-vec-set b7 54 89) 55 90))
+         (p1 (patch-crc32 raw 8 6 2))
+         (p2 (patch-crc32 p1 24 12 12))
+         (p3 (patch-crc32 p2 40 36 4)))
+    (patch-crc32 p3 44 48 6)))
+
+;; Build Opus poly_d: 2-block XZ stream where block 1 has dict prop=0 (4 KiB) and block 2 has
+;; dict prop=37 (1.5 GiB), followed by a forged 1-record Index covering both blocks + valid Footer.
+;; Layout: SH[0..12), B1[12..32) (20B), B2[32..52) (20B), Index[52..60) (1 rec: unp=37, unc=0), Footer[60..72) = 72B.
+(def- mk-poly-d () -> u8-vec
+  (let* (((b0 !u8-vec) (u8-vec-make 72 0))
+         ((b1 !u8-vec) (u8-vec-set (u8-vec-set (u8-vec-set (u8-vec-set (u8-vec-set b0 0 253) 1 55) 2 122) 3 88) 4 90))
+         ((b2 !u8-vec) (u8-vec-set b1 7 1))
+         ;; Block 1 [12..32): hsz=12, bf=0, LZMA2(33,1,0), data=0x00, pad=3B, crc=4B
+         ((b3 !u8-vec) (u8-vec-set (u8-vec-set (u8-vec-set (u8-vec-set b2 12 2) 13 0) 14 33) 15 1))
+         ;; Block 2 [32..52): hsz=12, bf=0, LZMA2(33,1,37 = 1.5 GiB dict!), data=0x00, pad=3B, crc=4B
+         ((b4 !u8-vec) (u8-vec-set (u8-vec-set (u8-vec-set (u8-vec-set (u8-vec-set b3 32 2) 33 0) 34 33) 35 1) 36 37))
+         ;; Forged 1-record Index [52..60): 00 01 unp=37 (padded=40 == avail) unc=0 + CRC32@56
+         ((b5 !u8-vec) (u8-vec-set (u8-vec-set (u8-vec-set b4 53 1) 54 37) 55 0))
+         ;; Footer [60..72): CRC32@60 + backward_size=1 + flags(0,1) + "YZ"
+         ((b6 !u8-vec) (u8-vec-set (set-le32 b5 64 1) 69 1))
+         (raw (u8-vec-set (u8-vec-set b6 70 89) 71 90))
+         (p1 (patch-crc32 raw 8 6 2))
+         (p2 (patch-crc32 p1 20 12 8))
+         (p3 (patch-crc32 p2 40 32 8))
+         (p4 (patch-crc32 p3 56 52 4)))
+    (patch-crc32 p4 60 64 6)))
+
+;; Build Opus poly_a: 1-block XZ stream whose LZMA2 chunk claims 2 MiB uncompressed (ctrl=0xFF, u_len=2097152, c_len=1)
+;; while its forged Index claims unc=0 (with valid CRCs everywhere).
+(def- mk-poly-a () -> u8-vec
+  (let* (((b0 !u8-vec) (u8-vec-make 56 0))
+         ((b1 !u8-vec) (u8-vec-set (u8-vec-set (u8-vec-set (u8-vec-set (u8-vec-set b0 0 253) 1 55) 2 122) 3 88) 4 90))
+         ((b2 !u8-vec) (u8-vec-set b1 7 1))
+         ;; Block Header [12..24): size=2 (12B), bf=0, LZMA2(33,1,0)
+         ((b3 !u8-vec) (u8-vec-set (u8-vec-set (u8-vec-set b2 12 2) 14 33) 15 1))
+         ;; LZMA2 chunk [24..32): ctrl=0xFF (has props, u_len = (31<<16|0xFFFF)+1 = 2097152), c_len=1, props=93, 1B payload, 0x00 end = 8B
+         ((b4 !u8-vec) (u8-vec-set (u8-vec-set (u8-vec-set (u8-vec-set (u8-vec-set b3 24 255) 25 255) 26 255) 27 0) 28 0))
+         ((b5 !u8-vec) (u8-vec-set b4 29 93))
+         ;; Check [32..36), Forged Index [36..48): 00 01 unp=24 (12+8+4) unc=0 + pad + CRC32@44
+         ((b6 !u8-vec) (u8-vec-set (u8-vec-set (u8-vec-set b5 37 1) 38 24) 39 0))
+         ;; Footer [48..60): CRC32@48 + backward_size=2 (12B? Wait Index is 8B at 36..44, Footer at 44..56 -> let's use 56B!)
+         ((b7 !u8-vec) (u8-vec-set (set-le32 b6 48 1) 53 1))
+         (raw (u8-vec-set (u8-vec-set b7 54 89) 55 90))
+         (p1 (patch-crc32 raw 8 6 2))
+         (p2 (patch-crc32 p1 20 12 8))
+         (p3 (patch-crc32 p2 40 36 4)))
+    (patch-crc32 p3 44 48 6)))
+
+;; Test Round-2 security seals: FLAG-ALLOW-TRAILING (trailing XX / YZ / concatenated streams),
+;; Opus poly_a / poly_c / poly_d, Sol M2 BCJ alignment, ARM64/RISC-V rejection, and LZMA2 chunk errors.
+(def- test-r2-security-seal () -> bool
+  (let* ((s1 (mk-empty-xz 1))
+         (s4 (mk-empty-xz 4))
+         (pad4 (u8-vec-make 4 0))
+         ;; Trailing XX and trailing YZ suffixes
+         (s1-xx (concat-u8 s1 (u8-str "\x01\x02\x03\x04XX")))
+         (s1-yz (concat-u8 s1 (u8-str "\x01\x02\x03\x04YZ")))
+         ;; Concatenated streams: same check, different check, and with 4B zero padding between
+         (cat-same (concat-u8 s1 s1))
+         (cat-diff (concat-u8 s1 s4))
+         (cat-pad (concat-u8 (concat-u8 s1 pad4) s4))
+         ;; Opus poly_c: valid stream1 (4 KiB dict) + hidden concatenated stream2 (prop=37, 1.5 GiB dict)
+         (s-bigdict (mk-custom-1blk 0 33 1 37 0 0 0 0 17 0))
+         (poly-c (concat-u8 s1 s-bigdict))
+         ;; Opus poly_a (2 MiB LZMA2 bomb + forged unc=0 Index) & poly_d (2-block stream w/ block2 prop=37 + forged 1-rec Index)
+         (poly-a (mk-poly-a))
+         (poly-d (mk-poly-d))
+         ;; Sol M2: BCJ start-offset alignment (XZ v1.0.4 s5.3.2) + ARM64 (0x0A) & RISC-V (0x0B)
+         (bcj-x86-1 (mk-bcj-offset-stream 4 1))
+         (bcj-ppc-4 (mk-bcj-offset-stream 5 4))
+         (bcj-ppc-2 (mk-bcj-offset-stream 5 2))
+         (bcj-ia64-16 (mk-bcj-offset-stream 6 16))
+         (bcj-ia64-8 (mk-bcj-offset-stream 6 8))
+         (bcj-arm-4 (mk-bcj-offset-stream 7 4))
+         (bcj-arm-2 (mk-bcj-offset-stream 7 2))
+         (bcj-armt-2 (mk-bcj-offset-stream 8 2))
+         (bcj-armt-1 (mk-bcj-offset-stream 8 1))
+         (bcj-sparc-4 (mk-bcj-offset-stream 9 4))
+         (bcj-sparc-1 (mk-bcj-offset-stream 9 1))
+         (bcj-arm64 (mk-bcj-offset-stream 10 0))
+         (bcj-riscv (mk-bcj-offset-stream 11 0))
+         ;; LZMA2 chunk errors: invalid control byte 0x05 -> -9, invalid lc/lp/pb 225 -> -9
+         (ok1 (mk-custom-1blk 0 33 1 0 0 0 0 0 17 0))
+         (bad-ctrl (with-byte ok1 24 5))
+         (bad-props (with-byte poly-a 29 225)))
+    (and
+      ;; FLAG-ALLOW-TRAILING on trailing XX and trailing YZ
+      (fx= (xz/xz-validate s1-xx 0 (u8-vec-len s1-xx) 0 16 1024 65536) -11)
+      (fx= (xz/xz-validate s1-xx 0 (u8-vec-len s1-xx) 1 16 1024 65536) 32)
+      (fx= (xz/xz-validate s1-yz 0 (u8-vec-len s1-yz) 0 16 1024 65536) -11)
+      (fx= (xz/xz-validate s1-yz 0 (u8-vec-len s1-yz) 1 16 1024 65536) 32)
+      ;; Concatenated streams: step cleanly across member 1 -> member 2
+      (fx= (xz/xz-validate cat-same 0 64 0 16 1024 65536) -11)
+      (fx= (xz/xz-validate cat-same 0 64 1 16 1024 65536) 32)
+      (fx= (xz/xz-validate cat-same 32 64 1 16 1024 65536) 64)
+      (fx= (xz/xz-validate cat-diff 0 64 1 16 1024 65536) 32)
+      (fx= (xz/xz-validate cat-diff 32 64 1 16 1024 65536) 64)
+      (fx= (xz/xz-validate cat-pad 0 68 1 16 1024 65536) 36)
+      (fx= (xz/xz-validate cat-pad 36 68 1 16 1024 65536) 68)
+      ;; Opus poly_a: rejected -6 under 1 MiB cap, rejected -9 (forged Index) even under 4 MiB cap!
+      (fx= (xz/xz-validate poly-a 0 56 0 16 1048576 65536) -6)
+      (fx= (xz/xz-validate poly-a 0 56 0 16 4194304 65536) -9)
+      ;; Opus poly_c: rejected -11 without ALLOW-TRAILING; with ALLOW-TRAILING stops at 32 and stream2 rejected -8!
+      (fx= (xz/xz-validate poly-c 0 (u8-vec-len poly-c) 0 16 1024 65536) -11)
+      (fx= (xz/xz-validate poly-c 0 (u8-vec-len poly-c) 1 16 1024 65536) 32)
+      (fx= (xz/xz-validate poly-c 32 (u8-vec-len poly-c) 1 16 1024 65536) -8)
+      ;; Opus poly_d: rejected -8 (dict bomb on block 2), and rejected -9 (forged 1-rec Index) even with 4 GiB dict cap!
+      (fx= (xz/xz-validate poly-d 0 72 0 16 1024 65536) -8)
+      (fx= (xz/xz-validate poly-d 0 72 0 16 1024 4294967295) -9)
+      ;; Sol M2: BCJ start-offset alignment
+      (fx= (xz/xz-validate bcj-x86-1 0 56 0 16 1024 65536) 56)
+      (fx= (xz/xz-validate bcj-ppc-4 0 56 0 16 1024 65536) 56)
+      (fx= (xz/xz-validate bcj-ppc-2 0 56 0 16 1024 65536) -8)
+      (fx= (xz/xz-validate bcj-ia64-16 0 56 0 16 1024 65536) 56)
+      (fx= (xz/xz-validate bcj-ia64-8 0 56 0 16 1024 65536) -8)
+      (fx= (xz/xz-validate bcj-arm-4 0 56 0 16 1024 65536) 56)
+      (fx= (xz/xz-validate bcj-arm-2 0 56 0 16 1024 65536) -8)
+      (fx= (xz/xz-validate bcj-armt-2 0 56 0 16 1024 65536) 56)
+      (fx= (xz/xz-validate bcj-armt-1 0 56 0 16 1024 65536) -8)
+      (fx= (xz/xz-validate bcj-sparc-4 0 56 0 16 1024 65536) 56)
+      (fx= (xz/xz-validate bcj-sparc-1 0 56 0 16 1024 65536) -8)
+      ;; XZ 5.4+ filters ARM64 (0x0A) & RISC-V (0x0B) intentionally rejected (-8)
+      (fx= (xz/xz-validate bcj-arm64 0 56 0 16 1024 65536) -8)
+      (fx= (xz/xz-validate bcj-riscv 0 56 0 16 1024 65536) -8)
+      ;; LZMA2 chunk errors
+      (fx= (xz/xz-validate bad-ctrl 0 52 0 16 1024 65536) -9)
+      (fx= (xz/xz-validate bad-props 0 56 0 16 4194304 65536) -9))))
+
+;; Main test suite entry point.
+(def main () -> str
+  (cond
+    ((not (test-primitives-and-header-footer)) (error "xz_checked_test: primitives / header / footer failed"))
+    ((not (test-index-block-and-filter-errors)) (error "xz_checked_test: index / block / filter errors failed"))
+    ((not (test-encoder-and-xz-interop)) (error "xz_checked_test: encoder / lib/compress/xz interop failed"))
+    ((not (test-r2-security-seal)) (error "xz_checked_test: R2 security seal tests failed"))
+    ((not (fx= (gc-probe 500) (xz/xz-encode-raw-size 64))) (error "xz_checked_test: zero-alloc spin failed"))
+    (t "XZ_CHECKED_OK ALL_TESTS_PASSED")))

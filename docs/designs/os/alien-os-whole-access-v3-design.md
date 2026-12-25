@@ -13,7 +13,7 @@ V2 (`AOSW2`, `lib/os/whole_access.aln`) composed seven kernels (`os.access`, `os
 - **AlienKey Vault V2 Portability, COSE Hardware Unlock, UV=1 Passkeys & `AOSVLTSYNC1` Sync** ([`lib/os/vault_v2_access.aln`](../../../lib/os/vault_v2_access.aln), 218 LOC; `bench/verify/vault/OsVaultV2Safety.lean`).
 - **Desktop Shell V2 Clipboard (`SYSTGT-CLIPBOARD = 8`), `TC-STORE` App Store (`dom 64..99`) & `MediaSlotState`** ([`lib/os/ui_v2_sm.aln`](../../../lib/os/ui_v2_sm.aln), 451 LOC; `OsUiV2SmSafety.lean`).
 
-V3 (`AOSW3`) composes all **11 AlienOS decision kernels** in one pure scalar layer (`WC-ROOT-COUNT-V3 = 44`, Roots `34..44`), proves `W10..W12` in Init-only Lean 4.36.0 (`0 sorry`, `0` user axioms, `-DwarningAsError=true`), extends `tools/os_whole_audit.aln` via the zero-crypto shard `lib/os/whole_audit_v3.aln` (`(aosw3 (version 3) ...)`, `--require-v3`, `aosw3_digest`), and adds the live Capstone KVM test `tests/os/run_os_capstone_aosw3_test.aln`.
+V3 (`AOSW3`) composes all **11 AlienOS decision kernels** in one pure scalar layer (`WC-ROOT-COUNT-V3 = 44`, Roots `34..44`), proves `W10..W12` in Init-only Lean 4.36.0 (`0 sorry`, `0` user axioms, `-DwarningAsError=true`), extends `tools/os_whole_audit.aln` via the zero-crypto shard `lib/os/whole_audit_v3.aln` (`(aosw3 (version 3) ...)`, `--require-v3`, `aosw3_digest`), and adds the live Capstone KVM test `tests/os/capstone/run_os_capstone_aosw3_test.aln`.
 
 **Hard non-negotiable boundaries:**
 
@@ -208,7 +208,7 @@ Matches `tools/os_whole_audit.aln` (`(aosw1 ...)` and `(aosw2 ...)`). Top-level 
   5. `anchor:<mode>,<lowercase_64hex_or_empty>;`
   - `aosw3_digest = sha256("AOSW3:" || aosw2_digest || ":" || canonical-v3-spec)` via builtin `sha256` (zero crypto imports); tested for permutation invariance (reordered `tcp-srv-cap` / `clipboard-doms` / `store-doms` give identical `aosw3_digest`) and single-field sensitivity (any V3 field flip changes it). Stripping V3 sections and relabeling as `(aosw2 (version 2) ...)` is rejected by `--require-v3` and by `AOSWS1` digest binding.
 
-### 6.2 Live Capstone KVM Boot + `AOSW3` Policy Audit Gate (`tests/os/run_os_capstone_aosw3_test.aln`)
+### 6.2 Live Capstone KVM Boot + `AOSW3` Policy Audit Gate (`tests/os/capstone/run_os_capstone_aosw3_test.aln`)
 
 - **Honest scope:** boots the real 4-vCPU KVM Capstone `unified.elf` V2.1 (`--tpm-file`, pinned deterministic TPM state file) to capture live Stage-1 -> init -> blk/files/display/nic + KeystoreCap + `AOSKBLK1` + cold-reboot SVN/OID/anchor provenance, hashes the live V2.1 TPM anchor transcript to bind `boot-anchor.aoshf-agg1-digest` (mode `2`) to that exact boot.
   - It combines that digest with declared V3 IPv6/TCP-Srv/Vault-V2/UI-V2 policy rows in a canonical `(aosw3 (version 3) ...)` manifest (labeled live-KVM-boot-provenance + static-V3-policy audit).
