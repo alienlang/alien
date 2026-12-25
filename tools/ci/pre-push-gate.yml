@@ -51,6 +51,8 @@ jobs:
           make bootstrap
           NO_RENDER=1 make build/alien-run build/alien-fmt build/alien-lean
 
+      # --pr makes the directory density check judge the merge of this PR into its base, and fail when that merge has
+      # conflicts. A stale PR could otherwise pass here and still push a directory past 50 files.
       - name: Run trusted Pure-Alien gate against PR git object range
         run: |
           ./build/alien-run --lib-dir lib tools/scripts/check_pre_push.aln --self-test
@@ -58,4 +60,4 @@ jobs:
             --base "${{ github.event.pull_request.base.sha }}" \
             --head "${{ github.event.pull_request.head.sha }}" \
             --trusted-ref "${{ github.event.pull_request.base.sha }}" \
-            --skip-review-trailer
+            --skip-review-trailer --pr

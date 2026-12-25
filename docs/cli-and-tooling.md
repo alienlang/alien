@@ -1411,7 +1411,8 @@ If you already have a native `build/alien-compiler` (or set `BOOTSTRAP_BIN=/path
   `check-lean-extraction.aln --files-file ...` whenever any `.lean`, `lib/`, `bench/verify/`, extractor, or
   certificate source changes; ready-to-copy base-controlled `pull_request_target` workflow template in
   [`tools/ci/pre-push-gate.yml`](../tools/ci/pre-push-gate.yml) pending maintainer `.github/workflows/`
-  activation). Validates staged (`--staged`) or committed blobs and outgoing history for zero binary blobs,
+  activation). Stops [directories from growing past 50 files](agents/review.md) and validates staged
+  (`--staged`) or committed blobs and outgoing history for zero binary blobs,
   zero net non-`.aln` growth per frozen top-level tree (outside narrow exemptions), zero OSS leak patterns
   (supporting optional `ALIEN_EXTRA_IP_TOKENS`), zero Unicode em/en dashes or Markdown/HTML tables (with
   exact-line `README-ICON-TABLE` enforcement), batched mode/blob lookup and path-preserving

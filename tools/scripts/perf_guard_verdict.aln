@@ -4,7 +4,7 @@
           mul-div limit-of tighten-below delta-bp fmt-bp median row-limit budget-of profile-metrics load-budgets budgets-from-text validate-budgets emit-budgets
           build-rows make-row verdict-at gate1-limit ratchet-value load-baseline-map baseline-mode-of baseline-pc-lib-os-solo-p check-baseline-coverage baseline-examples-scope-err has-ext-loc-metric-p shared-ext-loc-metric-p baseline-ext-scope-err
           check-budget-diff check-budget-diff-files check-workloads check-workloads-meta check-workloads-complete check-orphans strict-check
-          ratchet ratchet-filtered rows-still-pass-p cas-tools-ok-p maybe-ratchet scan-cat-reg-strs empty-cat-bkts catalog-reg-enrolls-id-p)
+          ratchet ratchet-filtered rows-still-pass-p cas-tools-ok-p maybe-ratchet scan-cat-reg-strs empty-cat-bkts catalog-reg-enrolls-id-p catalog-scan-self-test)
   (import sh :as sh)
   (import str :as s)
   (import sjson :as js)
@@ -191,6 +191,23 @@
                                                          ".cg_d1m" ".ps_per_call" ".add1_ps" ".mix_ps" ".alien_insns"))))
                       (ht-ok (or gz-ok cp-ok rt-ok)))
                  (and (fx> (len stem) 0) (cond (is-sz-sec sz-ok) (is-pr-sec ht-ok) (t (or sz-ok ht-ok)))))))))
+  ;; Self-test verifying differential 5-bucket `catalog.aln` enrollment (`cur \ tr`): newly added `compile-catalog*` stems enroll BOTH `size.<stem>.bytes` and `compile.<stem>.insns`, comment-only edits enroll nothing, and `.gz9` is strictly host-only via `gz-outputs`.
+  (def catalog-scan-self-test () -> bool
+    (let* ((base-s "(module catalog\n  (def- compile-catalog-v1 () -> (list any) (list (vec \"hello_o1_x64\")))\n  (def gz-outputs () -> (list str) (list \"hello_o1_wasm32\")))\n")
+           (add-s "(module catalog\n  (def- compile-catalog-v1 () -> (list any) (list (vec \"hello_o1_x64\") (vec \"hello2_o1_x64\")))\n  (def gz-outputs () -> (list str) (list \"hello_o1_wasm32\" \"demo_wasm32\")))\n")
+           (cmt-s (cat base-s ";; \"hello2_o1_x64\" \"demo_wasm32\"\n"))
+           (tr (scan-cat-reg-strs base-s 0 (len base-s) 0 -1 -1 (empty-cat-bkts)))
+           (cr (scan-cat-reg-strs add-s 0 (len add-s) 0 -1 -1 (empty-cat-bkts)))
+           (cm (scan-cat-reg-strs cmt-s 0 (len cmt-s) 0 -1 -1 (empty-cat-bkts))))
+      (and (catalog-reg-enrolls-id-p cr tr "sizes" "size.hello2_o1_x64.bytes")
+                   (catalog-reg-enrolls-id-p cr tr "profile[h]" "compile.hello2_o1_x64.insns")
+                   (not (catalog-reg-enrolls-id-p cr tr "sizes" "size.hello2_o1_x64.gz9"))
+                   (not (catalog-reg-enrolls-id-p cr tr "profile[h]" "runtime.hello2_o1_x64.insns"))
+                   (catalog-reg-enrolls-id-p cr tr "goals" "size.demo_wasm32.gz9")
+                   (not (catalog-reg-enrolls-id-p cr tr "sizes" "size.demo_wasm32.gz9"))
+                   (not (catalog-reg-enrolls-id-p cr tr "abs_limit_bytes" "size.demo_wasm32.gz9"))
+                   (not (catalog-reg-enrolls-id-p cm tr "sizes" "size.hello2_o1_x64.bytes"))
+                   (not (catalog-reg-enrolls-id-p cm tr "goals" "compile.hello_o1_x64.gc_count")))))
   ;; Converts a vector to a list preserving element order.
   (def- vec-to-list ((v any)) -> (list any) (vec-to-list-at v (fx- (len v) 1) nil))
   ;; Backward index loop of vec-to-list.
@@ -556,7 +573,7 @@
   ;; Reads real Git trailers (%(trailers:only,unfold)) in <base-ref>..HEAD so commit-body examples cannot waive. Returns "" when base-ref is HEAD (never inheriting HEAD's own trailers on working-tree diff).
   (def- git-range-commit-msgs ((base-ref str) (budgets-path str)) -> str (!fs-ro !exec !try)
     (if (equal base-ref "HEAD") "" (let ((r (sh/exec-cmd (list "git" "-C" (git-dir-of (sh/abs-path budgets-path))
-                                  "log" "--format=%(trailers:only,unfold)" (cat base-ref "..HEAD")) ""))) (if (fx= (at r 0) 0) (at r 1) ""))))
+                                  "-c" "trailer.separators=:" "log" "--format=%(trailers:only,unfold)" (cat base-ref "..HEAD")) ""))) (if (fx= (at r 0) 0) (at r 1) ""))))
   ;; True when str contains a valid non-empty raise trailer: Perf-Budget-Raise: <key> <old>-><new> <non-empty reason> where key matches id (or sec.id for section-qualified keys), old == bv, and new == hv.
   (def- raise-waived-p ((waiver str) (sec str) (id str) (bv i64) (hv i64)) -> bool (if (equal (s/trim waiver) "") nil
       (raise-lines-p (s/split-lines waiver) sec id (cat (str bv) "->" (str hv)))))

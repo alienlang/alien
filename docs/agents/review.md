@@ -104,6 +104,22 @@ Every reviewer MUST actively audit and reject (`REQUEST_CHANGES` as HIGH or MEDI
     Markdown/HTML tables, `alien-fmt` drift, LOC caps, unapproved `budgets.json` raises, and direct
     `README.md` edits/deletions at `git commit` time.
   - `.githooks/pre-push` (`--require-ff`): enforces fast-forward pushes, outgoing history IP/blob checks, base-pinned detached-worktree doc/budget checks, and strict per-trailer `Reviewed-By:` validation on pushes to `main`. (`make check-pre-push` runs the self-test plus `PRE_PUSH_BASE..HEAD` validation locally; `.githooks/pre-push` adds `--require-ff` on push.)
+- **At most 50 files per directory:** both hooks run [`check-dir-density.aln`](../../tools/scripts/pre_push/check-dir-density.aln).
+  A change fails when it leaves a directory over the larger of 50 and its count of direct tracked files on the comparison commit.
+  - The comparison commit is the remote's current commit for a push to `main`, and the merge base with `main` for a topic push or a commit.
+    In pull request CI the merged result is compared with the base branch.
+  - Growth only warns in the exact directories listed in [`dir_density.aln`](../../tools/scripts/pre_push/dir_density.aln), while they are over
+    50. Folders below them are not covered. That list can only get shorter.
+  - A commit fails only for directories that end with more files than its parent has. A merge fails when that holds for any of its parents.
+    Other growth on the branch warns, and the push may fail. A shallow clone that lacks the comparison commit fails too: run `git fetch --unshallow`.
+  - To undo a split, push one commit alone to `main`, with one parent, all three reviews and `Dir-Density-Revert: <full id of the split commit>`.
+    - Each directory may then grow back to its count just before the split, but not further. Put files added since then in a topic folder.
+    - Nothing checks which files come back. Reviewers must confirm that the commit only undoes the split.
+    - For `git commit`, set `ALIEN_DIR_DENSITY_REVERT` to the same id if Git is not already in a revert.
+- **What the hooks are for:** they catch mistakes and unreviewed pushes. They are not a defense against someone who controls their own machine, since
+  `--no-verify` does the same.
+- **Moving an unformatted file:** a `.aln` file that is byte-identical to one deleted in the same change skips the format check
+  ([`pure-moves.aln`](../../tools/scripts/pre_push/pure-moves.aln)). One deleted file covers one added file. Any edit needs a formatted file.
 - **3-LLM Enforcement, Narrow Exemption & CI Template:** External PRs and wave consolidations pass
   `--require-3-llm` to [`tools/scripts/check_pre_push.aln`](../../tools/scripts/check_pre_push.aln).
   Regular `100644` text-only generated benchmark refreshes under `bench/` matching the explicit positive

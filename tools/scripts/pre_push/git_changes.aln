@@ -1,0 +1,49 @@
+;;; tools/scripts/pre_push/git_changes.aln -- Git reads shared by the pre-push helper checks in this folder.
+;;; Helpers run from the trusted archive that check_pre_push.aln makes, so they may import only lib/ and this folder.
+
+(module git_changes
+  (import sh :as sh)
+  (import str :as s)
+  (export run-git dir-of split-nul read-changes resolve-commit)
+
+  ;; Run Git with hooks disabled and return #(ok stdout stderr exit-code).
+  (def run-git ((args (list str))) -> (vec any) !exec
+    (let ((r (sh/exec-cmd (append (list "git" "-c" "core.hooksPath=/dev/null") args) "")))
+      (vec (fx= (at r 0) 0) (at r 1) (s/trim (at r 2)) (at r 0))))
+
+  ;; Directory of a repository path. The repository root is ".".
+  (def- dir-loop ((p str) (i i64)) -> str
+    (cond ((fx< i 0) ".") ((fx= (at p i) 47) (sub p 0 i)) (t (dir-loop p (fx- i 1)))))
+  (def dir-of ((p str)) -> str (dir-loop p (fx- (len p) 1)))
+
+  ;; Split NUL-terminated Git output into its non-empty records.
+  (def- split-nul-loop ((txt str) (i i64) (n i64) (acc (list str))) -> (list str)
+    (if (fx>= i n)
+      (reverse acc)
+      (let* ((z (bytes-find-byte-in txt i n 0)) (e (if (fx< z 0) n z)))
+        (split-nul-loop txt (fx+ e 1) n (if (fx> e i) (cons (sub txt i e) acc) acc)))))
+  (def split-nul ((txt str)) -> (list str) (split-nul-loop txt 0 (len txt) nil))
+
+  ;; Parse `--raw -z --no-renames` records into #(ok changes). A change is #(status old-mode new-mode old-oid new-oid path).
+  ;; Any other record shape makes ok nil.
+  (def- parse-raw ((recs (list str)) (acc (list any))) -> (vec any)
+    (if (null recs)
+      (vec t (reverse acc))
+      (let ((f (s/split-char (car recs) 32)))
+        (if (or (not (fx= (len f) 5)) (not (s/starts-with (car f) ":")) (not (fx= (len (nth 4 f)) 1)) (null (cdr recs)))
+          (vec nil nil)
+          (parse-raw (cddr recs) (cons (vec (nth 4 f) (sub (car f) 1 (len (car f))) (nth 1 f) (nth 2 f) (nth 3 f) (cadr recs)) acc))))))
+
+  ;; Changes from commit or tree `from` to `to`, or to the index when `to` is "". Unmerged paths appear with status U, and
+  ;; intent-to-add paths do not appear.
+  (def read-changes ((from str) (to str)) -> (vec any) !exec
+    (let* ((opts (list "-r" "--raw" "--no-abbrev" "-z" "--ignore-submodules=none" "--no-relative" "--no-renames"))
+           (r (run-git (if (fx= (len to) 0)
+                         (append (list "diff-index" "--cached" "--ita-invisible-in-index") (append opts (list from "--")))
+                         (append (list "diff-tree") (append opts (list from to "--")))))))
+      (if (at r 0) (parse-raw (split-nul (at r 1)) nil) (vec nil nil))))
+
+  ;; Full object id of the commit that `rev` names, or "" when there is none.
+  (def resolve-commit ((rev str)) -> str !exec
+    (let ((r (run-git (list "rev-parse" "--verify" "--quiet" "--end-of-options" (cat rev "^{commit}")))))
+      (if (at r 0) (s/trim (at r 1)) ""))))

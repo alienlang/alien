@@ -17,6 +17,8 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
 - Moved more of the [audio studio](audio-dsp.md) out of JavaScript: parameter, routing and meter math now runs in
   pure-Alien Wasm, controls and the WebAudio graph are declared in the `.aln` page generator, and
   [media studio](media.md) reset text moved into `.aln` HTML attributes.
+- Added a [pre-push check](../tools/scripts/pre_push/check-dir-density.aln) that stops directories from growing past 50 files.
+  Moving a file without changing its bytes no longer requires formatting it first.
 
 - The [GPU training scorecard](designs/ml/alien-train-gpu-design.md) now formats A100 and H100 results in pure Alien.
   It rejects unsafe public labels and non-finite metrics before replacing an output file.
