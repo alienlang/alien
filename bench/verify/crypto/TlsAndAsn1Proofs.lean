@@ -1,3 +1,4 @@
+-- @alien-proof: design-spec
 /-
   TlsAndAsn1Proofs: Hand-modeled protocol and parser safety proofs for Alien's TLS 1.3 (RFC 8446),
   QUIC (RFC 9001), ASN.1 DER (X.690), and RSA PKCS#1 v1.5 / RSA-PSS (RFC 8017) stack.

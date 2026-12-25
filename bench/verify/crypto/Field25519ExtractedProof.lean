@@ -1,3 +1,4 @@
+-- @alien-proof: extracted
 /-
   Field25519ExtractedProof: [Extracted Source Bridge] for the GF(2^255 - 19) arithmetic of
   `lib/crypto_field25519.aln`.

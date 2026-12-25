@@ -1,3 +1,4 @@
+-- @alien-proof: extracted
 /-
   MlDsaNttExtractedProof: [Extracted Source Bridge] for the FIPS 204 ML-DSA core of
   `lib/crypto_mldsa_ntt.aln` (`q = 8380417`).

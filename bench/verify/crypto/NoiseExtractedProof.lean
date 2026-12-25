@@ -1,3 +1,4 @@
+-- @alien-proof: extracted
 import NoiseExtracted
 
 /-!
