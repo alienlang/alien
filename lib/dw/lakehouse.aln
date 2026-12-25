@@ -725,18 +725,72 @@
           (sub idx (fx+ eqp 1) lend)
           (catalog-index-get idx next-p n tname)))))
 
-  ;; Replace `tname`'s line in catalog index string with `tname=new-val\n`.
-  (def- catalog-index-put ((idx str) (pos i64) (n i64) (tname str) (new-val str) (found bool) (acc (list str))) -> str
+  ;; Write `tname=new-val\n` into sb.
+  (def- push-index-entry ((sb !strbuf) (tname str) (new-val str)) -> !strbuf
+    (let* (((sb1 !strbuf) (strbuf-push-str! sb tname))
+           ((sb2 !strbuf) (strbuf-push-byte! sb1 61))
+           ((sb3 !strbuf) (strbuf-push-str! sb2 new-val)))
+      (strbuf-push-byte! sb3 10)))
+
+  ;; Continue replacing duplicate `tname=...` lines into sb, flushing unchanged runs as slices.
+  (def- catalog-index-put-dup ((idx str) (pos i64) (n i64) (run-start i64)
+                                (tname str) (tlen i64) (new-val str) (sb !strbuf)) -> str
     (if (fx>= pos n)
-      (let ((out (if found acc (cons (cat tname "=" new-val "\n") acc))))
-        (bytes-concat (reverse out)))
+      (let* (((sb1 !strbuf) (if (fx< run-start n) (strbuf-push-slice! sb idx run-start n) sb))
+             ((sb2 !strbuf) (if (and (fx< run-start n) (not (fx= (byte idx (fx- n 1)) 10)))
+                              (strbuf-push-byte! sb1 10)
+                              sb1)))
+        (strbuf-to-str sb2))
       (let* ((nl (bytes-find-byte idx pos 10))
              (lend (if (fx< nl 0) n nl))
              (next-p (if (fx< lend n) (fx+ lend 1) n))
              (eqp (bytes-find-byte idx pos 61)))
-        (if (and (fx> eqp pos) (fx< eqp lend) (equal (sub idx pos eqp) tname))
-          (catalog-index-put idx next-p n tname new-val t (cons (cat tname "=" new-val "\n") acc))
-          (catalog-index-put idx next-p n tname new-val found (cons (cat (sub idx pos lend) "\n") acc))))))
+        (if (and (fx> eqp pos) (fx< eqp lend) (fx= (fx- eqp pos) tlen) (string-eq-at idx pos tname))
+          (let* (((sb1 !strbuf) (if (fx> pos run-start) (strbuf-push-slice! sb idx run-start pos) sb))
+                 ((sb2 !strbuf) (push-index-entry sb1 tname new-val)))
+            (catalog-index-put-dup idx next-p n next-p tname tlen new-val sb2))
+          (catalog-index-put-dup idx next-p n run-start tname tlen new-val sb)))))
+
+  ;; Replace every `tname=...` line with `tname=new-val\n` (appending when absent), using contiguous slice
+  ;; copies and one exact-sized buffer on the common 0- or 1-match path.
+  (def- catalog-index-put-scan ((idx str) (pos i64) (n i64) (tname str) (tlen i64)
+                                 (new-val str) (mstart i64) (mend i64)) -> str
+    (if (fx>= pos n)
+      (let ((vlen (len new-val)))
+        (if (fx< mstart 0)
+          (let* ((need-nl (and (fx> n 0) (not (fx= (byte idx (fx- n 1)) 10))))
+                 (tot (fx+ n (fx+ (if need-nl 1 0) (fx+ tlen (fx+ vlen 2)))))
+                 ((sb0 !strbuf) (strbuf-new tot))
+                 ((sb1 !strbuf) (if (fx> n 0) (strbuf-push-slice! sb0 idx 0 n) sb0))
+                 ((sb2 !strbuf) (if need-nl (strbuf-push-byte! sb1 10) sb1)))
+            (strbuf-to-str (push-index-entry sb2 tname new-val)))
+          (let* ((need-nl (and (fx< mend n) (not (fx= (byte idx (fx- n 1)) 10))))
+                 (tot (fx+ mstart (fx+ tlen (fx+ vlen (fx+ 2 (fx+ (fx- n mend) (if need-nl 1 0)))))))
+                 ((sb0 !strbuf) (strbuf-new tot))
+                 ((sb1 !strbuf) (if (fx> mstart 0) (strbuf-push-slice! sb0 idx 0 mstart) sb0))
+                 ((sb2 !strbuf) (push-index-entry sb1 tname new-val))
+                 ((sb3 !strbuf) (if (fx< mend n) (strbuf-push-slice! sb2 idx mend n) sb2))
+                 ((sb4 !strbuf) (if need-nl (strbuf-push-byte! sb3 10) sb3)))
+            (strbuf-to-str sb4))))
+      (let* ((nl (bytes-find-byte idx pos 10))
+             (lend (if (fx< nl 0) n nl))
+             (next-p (if (fx< lend n) (fx+ lend 1) n))
+             (eqp (bytes-find-byte idx pos 61)))
+        (if (and (fx> eqp pos) (fx< eqp lend) (fx= (fx- eqp pos) tlen) (string-eq-at idx pos tname))
+          (if (fx< mstart 0)
+            (catalog-index-put-scan idx next-p n tname tlen new-val pos next-p)
+            (let* ((cap (fx+ n (fx+ tlen (fx+ (len new-val) 16))))
+                   ((sb0 !strbuf) (strbuf-new cap))
+                   ((sb1 !strbuf) (if (fx> mstart 0) (strbuf-push-slice! sb0 idx 0 mstart) sb0))
+                   ((sb2 !strbuf) (push-index-entry sb1 tname new-val))
+                   ((sb3 !strbuf) (if (fx> pos mend) (strbuf-push-slice! sb2 idx mend pos) sb2))
+                   ((sb4 !strbuf) (push-index-entry sb3 tname new-val)))
+              (catalog-index-put-dup idx next-p n next-p tname tlen new-val sb4)))
+          (catalog-index-put-scan idx next-p n tname tlen new-val mstart mend)))))
+
+  ;; Replace `tname`'s line in catalog index string with `tname=new-val\n`.
+  (def- catalog-index-put ((idx str) (tname str) (new-val str)) -> str
+    (catalog-index-put-scan idx 0 (len idx) tname (len tname) new-val -1 -1))
 
   ;; Parse Raft head pointer value `"<ver>:<manifest_key>"` into (pair ver key).
   (def- parse-head-val ((v str)) -> (res/Result (pair i64 str) s/DwErr)
@@ -970,7 +1024,7 @@
                                     ((res/Ok nmbs)
                                      (let* ((new-mkey (manifest-key tname next-ver nonce nmbs))
                                             (new-hval (cat (str next-ver) ":" new-mkey))
-                                            (new-idx (catalog-index-put old-idx 0 (len old-idx) tname new-hval nil nil)))
+                                            (new-idx (catalog-index-put old-idx tname new-hval)))
                                        (match (dw-s3-put (dwraftcatalog-s3 rc) new-mkey nmbs)
                                          ((res/Err e) (res/Err e))
                                          ((res/Ok _)
