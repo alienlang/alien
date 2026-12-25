@@ -1,0 +1,331 @@
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/multi_target
+;;; tests/multi_target/optimizer/w4qc_late_i32_range_fuse_test.aln -- One branch per `i32` range check of a store at -O2.
+;;;   1. The hot functions of two loops which store unbounded values into an i32-vec have only fused range checks on each target, though
+;;;      each check fails into a cold retry of the store: `movsxd` on x86-64, `sxtw` on AArch64 and `i64.extend32_s` on Wasm32, then one
+;;;      compare and one branch. x86-64 needs the late fusion for it, as programs of at least 64 functions skip `r5` there. The other
+;;;      targets always run `r5`, which fuses these checks with the same AIR-L, so the late fusion finds none left. The self-test
+;;;      `xa-air-opt-w4qc-late-range-selftest` covers the late fusion of their AIR-L. The AIR-L of -O1 and -Os has no fused check.
+;;;   2. Every target and level prints what alien-eval prints, for values around both ends of i32 and at both ends of 61 and 64 bits. Which
+;;;      stores trap, and with which message, is also checked against results which need no compiler.
+;;;   3. alien-ir-verify accepts the program for both native targets, and -g leaves the code of -O2 unchanged on each target.
+;;; Set BASE_ALIEN to the `alien` of a build without the late fusion to also compare the objects of -O0, -O1, -Os and --wasm-compact
+;;; byte for byte, and the same hot functions at -O2: on x86-64 they must have two-branch checks, and on the other targets the same code.
+;;; Without BASE_ALIEN these checks are skips, which REQUIRE_BASE=1 or ALIEN_NO_SKIP=1 turns into failures. REQUIRE_BASE=0 always
+;;; permits them.
+
+(import str :as s)
+(import sh :as sh)
+(import mt_test_helpers :only (ck cstr elf-find-sec env-or find-js-rt find-qemu-a64-or-nil join-path no-skip-mode-p
+                               rd-u16 rd-u32 rd-u64 run-cmd wasm-uleb))
+
+;; Append to `acc` the functions `p<i> .. p<n - 1>`, each of which calls the one before, so that the program has at least `n`.
+(def- fillers ((i i64) (n i64) (acc str)) -> str
+  (if (fx>= i n) acc
+    (let ((k (str i)))
+      (fillers (fx+ i 1) n (cat acc "(def- p" k " ((x i64)) -> i64 (if (fx> x " k ") (p" (str (fx- i 1)) " (fx- x 7)) (fx+ x " k ")))\n")))))
+
+;; Return the values which the program stores: around both ends of i32, and at both ends of i64, which has 61 bits here.
+(def- vals () -> (list i64)
+  (list -1152921504606846976 -9007199254740993 -4294967297 -4294967296 -2147483718 -2147483650 -2147483649 -2147483648 -2147483647 -2147483646 -1 0 1
+    2147483577 2147483578 2147483645 2147483646 2147483647 2147483648 2147483649 4294967295 4294967296 1152921504606846975))
+
+;; Return the whole program. `walk` stores `x` and `x + d` in each step, and then steps `x` by `d`. `scale` stores `2 * k + m`.
+(def- fixture-src () -> str
+  (cat "(def- p0 ((x i64)) -> i64 x)\n" (fillers 1 64 "")
+    "(def- tr (th) -> str (!try !dyn) (let ((r (xa-try th))) (if (eq (at r 0) 'ok) (str (at r 1)) (cat \"E:\" (str (at r 1))))))
+(def- walk ((v !i32-vec) (x i64) (d i64) (i i64) (n i64) (acc i64)) -> i64
+  (if (fx>= i n) (fx+ acc (i32-vec-ref v 0))
+    (let* (((a !i32-vec) (i32-vec-set v (fxand i 63) x)) (y (fx+ x d)) ((b !i32-vec) (i32-vec-set a (fxand (fx+ i 7) 63) y))
+           (s (fx+ (i32-vec-ref b (fxand i 63)) (i32-vec-ref b (fxand (fx+ i 7) 63)))))
+      (walk b y d (fx+ i 1) n (fxxor (fx* (fxand acc 65535) 31) s)))))
+(def- scale ((v !i32-vec) (w i32-vec) (k i64) (m i64) (i i64) (n i64)) -> i64
+  (if (fx>= i n) (fx+ (i32-vec-ref v 1) (i32-vec-ref v 5))
+    (let* ((c (fx+ (fx* (i32-vec-ref w (fxand i 63)) k) m)) ((a !i32-vec) (i32-vec-set v (fxand i 63) c))) (scale a w k m (fx+ i 1) n))))
+(def- w ((x i64) (d i64) (n i64)) -> str (!try !dyn) (tr (lambda () (walk (i32-vec-make 64 3) x d 0 n 5))))
+(def- c ((k i64) (m i64) (n i64)) -> str (!try !dyn) (tr (lambda () (scale (i32-vec-make 64 3) (i32-vec-make 64 2) k m 0 n))))
+(def- rows (xs (acc (list str))) -> str (!try !dyn)
+  (if (null xs) (string-join (reverse acc) \"/\")
+    (let ((x (car xs))) (rows (cdr xs) (cons (string-join (list (w x 0 1) (w x 1 2) (w x -1 2) (w x 1 70) (c 0 x 3) (c 1 x 9) (c x 0 9)) \"|\") acc)))))
+(def- end (x) -> str (!try !dyn) (tr (lambda () (i32-vec-ref (i32-vec-set (i32-vec-make 64 3) 0 x) 0))))
+(def run-all () -> str (!try !dyn)
+  (cat (str (p63 1000)) \"/\" (end -9223372036854775808) \"/\" (end 9223372036854775807) \"/\" (rows (list " (string-join (strs-of (vals) nil) " ") ") nil)))
+(def xa-cli-main () -> i64 (!io !try !dyn) (print (run-all)) 0)\n"))
+
+;; Return the decimal strings of `xs` after the reversed `acc`.
+(def- strs-of (xs (acc (list str))) -> (list str) (if (null xs) (reverse acc) (strs-of (cdr xs) (cons (str (car xs)) acc))))
+
+;; Report a check which cannot run because of `why`: a failure if `strict`, else 1000000, so that a sum counts skips and failures.
+(def- skip ((lbl str) (why str) (strict bool)) -> i64 !io
+  (if strict (ck nil lbl why) (progn (print (cat "[SKIP] " lbl ": " why)) 1000000)))
+
+;; True when a missing BASE_ALIEN is a failure. REQUIRE_BASE=0 lets a run without skips of tools do without a second compiler.
+(def- need-base-p () -> bool (!io !exec)
+  (let ((r (env-or "REQUIRE_BASE" ""))) (or (equal r "1") (and (not (equal r "0")) (no-skip-mode-p)))))
+
+;; Return the AIR-L of `src` at the level `lvl`, or "" on failure.
+(def- air-text ((alien str) (src str) (work str) (lvl str)) -> str (!fs-ro !exec)
+  (let ((o (join-path work (cat "case" lvl ".air")))) (if (car (run-cmd (list alien "--file" src lvl "--emit-air-l" "--out" o))) (read-file o) "")))
+
+;; Verify the AIR and machine code of `src` for `arch` with the compiler beside `alien`.
+(def- check-irv ((alien str) (src str) (arch str)) -> i64 (!io !fs-ro !exec)
+  (let* ((c (cat alien "-compiler")) (comp (if (sh/exec-p c) c (env-or "COMPILER" "build/alien-compiler")))
+         (r (run-cmd (list (env-or "IRV" "build/alien-ir-verify") "--compiler" comp "--arch" arch "--file" src))))
+    (ck (and (car r) (s/contains (cdr r) "IR-VERIFY PASS")) (cat "alien-ir-verify --arch " arch) (cdr r))))
+
+;; Return the section `.text` of the ELF64 object `b`, or "".
+(def- elf-text ((b str)) -> str
+  (let* ((so (rd-u64 b 40)) (sn (rd-u16 b 60)) (sh (fx+ so (fx* 64 (rd-u16 b 62)))) (st (rd-u64 b (fx+ sh 24)))
+         (i (elf-find-sec b so sn st (fx+ st (rd-u64 b (fx+ sh 32))) 0 ".text" 0)) (h (fx+ so (fx* 64 i))))
+    (if (fx< i 0) "" (sub b (rd-u64 b (fx+ h 24)) (fx+ (rd-u64 b (fx+ h 24)) (rd-u64 b (fx+ h 32)))))))
+
+;; Return the code section of the Wasm module `b` from the section at `p` on, or "".
+(def- wasm-text ((b str) (p i64)) -> str
+  (if (fx>= p (len b)) ""
+    (let* ((r (wasm-uleb b (fx+ p 1) 0 0)) (e (fx+ (cdr r) (car r)))) (if (fx= (byte b p) 10) (sub b (cdr r) e) (wasm-text b e)))))
+
+;; Compile `src` for `target` with `opts`. Return `(object . code)`, both "" on failure.
+(def- build-obj ((alien str) (src str) (work str) (target str) (opts (list str))) -> (pair str str) (!fs-ro !exec)
+  (let* ((o (join-path work "case.o")) (r (run-cmd (append (list alien "--file" src "--target" target "--out-obj" o) opts))) (b (if (car r) (read-file o) "")))
+    (cons b (cond ((not (car r)) "") ((equal target "wasm32-wasi") (wasm-text b 8)) (t (elf-text b))))))
+
+;; Check that the objects of `alien` for each list of options in `ls` equal those of `base`, if there is one.
+(def- check-same ((alien str) (base str) (src str) (work str) (target str) (ls (list (list str))) (fails i64)) -> i64 (!io !fs-ro !exec)
+  (if (null ls) fails
+    (let ((lbl (cat target " " (string-join (car ls) " ") ": same object as BASE_ALIEN")))
+      (check-same alien base src work target (cdr ls)
+        (fx+ fails
+          (if (equal base "") (skip lbl "BASE_ALIEN not set" (need-base-p))
+            (let ((o (car (build-obj alien src work target (car ls))))) (ck (and (fx> (len o) 0) (equal o (car (build-obj base src work target (car ls))))) lbl "objects differ"))))))))
+
+;; Return the code of each symbol `i..n` of the table at `so` whose name starts with `pre`, or equals it if `whole`, after `acc`.
+(def- sym-codes ((b str) (so i64) (st i64) (i i64) (n i64) (pre str) (whole bool) (acc (list str))) -> (list str)
+  (if (fx>= i n) acc
+    (let* ((e (fx+ so (fx* i 24))) (nm (cstr b (fx+ st (rd-u32 b e)) (len b))) (sh (fx+ (rd-u64 b 40) (fx* 64 (rd-u16 b (fx+ e 6))))))
+      (if (not (and (if whole (equal nm pre) (s/starts-with nm pre)) (fx< (rd-u16 b (fx+ e 6)) (rd-u16 b 60)))) (sym-codes b so st (fx+ i 1) n pre whole acc)
+        (let ((at (fx+ (fx- (rd-u64 b (fx+ e 8)) (rd-u64 b (fx+ sh 16))) (rd-u64 b (fx+ sh 24)))))
+          (sym-codes b so st (fx+ i 1) n pre whole (cons (sub b at (fx+ at (rd-u64 b (fx+ e 16)))) acc)))))))
+
+;; Return `sym-codes` for all symbols of the ELF64 program `b`, or nil without a symbol table.
+(def- elf-codes ((b str) (pre str) (whole bool)) -> (list str)
+  (let* ((so (if (fx< (len b) 64) 0 (rd-u64 b 40))) (i (if (fx= so 0) -1 (elf-find-sec b so (rd-u16 b 60) 0 0 2 "" 0))))
+    (if (fx< i 0) nil
+      (let* ((h (fx+ so (fx* i 64))) (l (fx+ so (fx* 64 (rd-u32 b (fx+ h 40))))))
+        (sym-codes b (rd-u64 b (fx+ h 24)) (rd-u64 b (fx+ l 24)) 0 (fx/ (rd-u64 b (fx+ h 32)) 24) pre whole nil)))))
+
+;; Return the offset after the LEB128 integer at `p`.
+(def- leb-end ((b str) (p i64)) -> i64 (if (fx< (byte b p) 128) (fx+ p 1) (leb-end b (fx+ p 1))))
+
+;; Return the offset after the `n` imports at `p`, or -1 if one is not a function. So `n` is also the number of imported functions.
+(def- imports-end ((b str) (p i64) (n i64)) -> i64
+  (if (fx= n 0) p
+    (let* ((m (wasm-uleb b p 0 0)) (f (wasm-uleb b (fx+ (cdr m) (car m)) 0 0)) (k (fx+ (cdr f) (car f)))) (if (fx= (byte b k) 0) (imports-end b (leb-end b (fx+ k 1)) (fx- n 1)) -1))))
+
+;; Return the index of the function named `want` among the `n` pairs of index and name at `p`, or -1.
+(def- name-index ((b str) (p i64) (n i64) (want str)) -> i64
+  (if (fx= n 0) -1
+    (let* ((k (wasm-uleb b p 0 0)) (l (wasm-uleb b (cdr k) 0 0)) (e (fx+ (cdr l) (car l)))) (if (equal (sub b (cdr l) e) want) (car k) (name-index b e (fx- n 1) want)))))
+
+;; Return the body `i` of the code section, whose bodies start at `p`.
+(def- wasm-body ((b str) (p i64) (i i64)) -> str
+  (let* ((l (wasm-uleb b p 0 0)) (e (fx+ (cdr l) (car l)))) (if (fx= i 0) (sub b (cdr l) e) (wasm-body b e (fx- i 1)))))
+
+;; Return the code of the function `want` of the Wasm module `b` as a list of one string, or nil. The sections from `p` on follow the
+;; number `im` of imported functions and the offset `cp` of the first body. The names come first in the custom section `name`.
+(def- wasm-codes ((b str) (p i64) (im i64) (cp i64) (want str)) -> (list str)
+  (if (fx>= p (len b)) nil
+    (let* ((r (wasm-uleb b (fx+ p 1) 0 0)) (q (cdr r)) (e (fx+ q (car r))) (id (byte b p)) (c (wasm-uleb b q 0 0)))
+      (cond ((fx= id 2) (if (fx= (imports-end b (cdr c) (car c)) e) (wasm-codes b e (car c) cp want) nil))
+            ((fx= id 10) (wasm-codes b e im (cdr c) want))
+            ((and (fx= id 0) (fx> cp 0) (fx= (byte b q) 4) (equal (sub b (fx+ q 1) (fx+ q 5)) "name") (fx= (byte b (fx+ q 5)) 1))
+             (let* ((n (wasm-uleb b (cdr (wasm-uleb b (fx+ q 6) 0 0)) 0 0)) (i (name-index b (cdr n) (car n) want))) (if (fx< i im) nil (list (wasm-body b cp (fx- i im))))))
+            (t (wasm-codes b e im cp want))))))
+
+;; Return the length of the ModRM operand at `i`, with its SIB byte and displacement.
+(def- modrm-len ((b str) (i i64)) -> i64
+  (let* ((m (byte b i)) (md (fxshr m 6)) (rm (fxand m 7)))
+    (cond ((fx= md 3) 1) ((fx= md 1) (if (fx= rm 4) 3 2)) ((fx= md 2) (if (fx= rm 4) 6 5)) ((fx= rm 5) 5)
+          ((fx= rm 4) (if (fx= (fxand (byte b (fx+ i 1)) 7) 5) 6 2)) (t 1))))
+
+;; True when the word at `i` is an end of the range of i32 inside body length `n`.
+(def- end-p ((b str) (i i64) (n i64)) -> bool (and (fx<= (fx+ i 4) n) (let ((v (rd-u32 b i))) (or (fx= v 2147483648) (fx= v 2147483647)))))
+
+;; True when the x86-64 code at `i` compares a 64-bit register or slot with an end of i32: `REX.W 81 /7 imm32` or `REX.W 3d imm32`.
+(def- x64-two-p ((b str) (i i64) (n i64)) -> bool
+  (and (fx<= (fx+ i 6) n) (fx= (fxand (byte b i) 248) 72)
+       (or (and (fx= (byte b (fx+ i 1)) 61) (end-p b (fx+ i 2) n))
+           (and (fx= (byte b (fx+ i 1)) 129) (fx= (fxand (byte b (fx+ i 2)) 56) 56) (end-p b (fx+ (fx+ i 2) (modrm-len b (fx+ i 2))) n)))))
+
+;; True when the x86-64 code at `i` is `movsxd d, r32`, a 64-bit `cmp` of the register `d` with another one, and a complete `je` or `jne`.
+(def- x64-fused-p ((b str) (i i64) (n i64)) -> bool
+  (let* ((r (byte b i)) (m (byte b (fx+ i 2))) (d (fx+ (fxand (fxshr m 3) 7) (fxshl (fxand r 4) 1))) (r2 (byte b (fx+ i 3))) (o2 (byte b (fx+ i 4))) (m2 (byte b (fx+ i 5))) (j (byte b (fx+ i 6))))
+    (and (fx<= (fx+ i 8) n) (fx= (fxand r 248) 72) (fx= (byte b (fx+ i 1)) 99) (fx>= m 192) (fx= (fxand r2 248) 72) (or (fx= o2 57) (fx= o2 59)) (fx>= m2 192)
+         (or (fx= d (fx+ (fxand (fxshr m2 3) 7) (fxshl (fxand r2 4) 1))) (fx= d (fx+ (fxand m2 7) (fxshl (fxand r2 1) 3))))
+         (or (fx= (fxand j 254) 116) (and (fx<= (fx+ i 12) n) (fx= j 15) (fx= (fxand (byte b (fx+ i 7)) 254) 132))))))
+
+;; True when the AArch64 instruction at `i` loads an end of i32 into a 64-bit register, which a `cmp` with it needs.
+(def- a64-two-p ((b str) (i i64) (n i64)) -> bool
+  (and (fx<= (fx+ i 4) n) (let ((v (fxand (rd-u32 b i) 4294967264))) (or (fx= v 2992735200) (fx= v 2990570464)))))
+
+;; True when the AArch64 code at `i` is `sxtw d, w`, a 64-bit `cmp` of `d` with a register, which may be shifted, and `b.eq` or `b.ne`.
+(def- a64-fused-p ((b str) (i i64) (n i64)) -> bool
+  (let* ((v (rd-u32 b i)) (d (fxand v 31)) (c (rd-u32 b (fx+ i 4))) (j (rd-u32 b (fx+ i 8))))
+    (and (fx<= (fx+ i 12) n) (fx= (fxand v 4294966272) 2470476800) (fx= (fxand c 4280287263) 3942645791) (or (fx= d (fxand (fxshr c 5) 31)) (fx= d (fxand (fxshr c 16) 31)))
+         (fx= (fxand j 4278190110) 1409286144))))
+
+;; True when the Wasm code at `i` is `i64.const` of an end of i32.
+(def- wasm-two-p ((b str) (i i64) (n i64)) -> bool
+  (and (fx<= (fx+ i 6) n) (fx= (byte b i) 66)
+       (let ((v (rd-u32 b (fx+ i 1))) (z (byte b (fx+ i 5)))) (or (and (fx= v 2155905152) (fx= z 120)) (and (fx= v 4294967295) (fx= z 7))))))
+
+;; True when the Wasm code at `i` is `i64.extend32_s`, perhaps a `local.tee`, a `local.get`, perhaps a shift by 3, and `i64.eq` or `i64.ne`.
+(def- wasm-fused-p ((b str) (i i64) (n i64)) -> bool
+  (and (fx< (fx+ i 1) n) (fx= (byte b i) 196)
+       (let ((g (if (fx= (byte b (fx+ i 1)) 34) (leb-end b (fx+ i 2)) (fx+ i 1))))
+         (and (fx< (fx+ g 1) n) (fx= (byte b g) 32)
+              (let* ((h (leb-end b (fx+ g 1))) (k (if (and (fx< (fx+ h 3) n) (fx= (byte b h) 66) (fx= (byte b (fx+ h 1)) 3) (fx= (byte b (fx+ h 2)) 135)) (fx+ h 3) h)))
+                (and (fx< k n) (or (fx= (byte b k) 81) (fx= (byte b k) 82))))))))
+
+;; Return `(two . fused)` for the code `b` of `target` from `i` up to `n`: the compares with an end of i32, and the fused checks.
+(def- count-checks ((b str) (target str) (i i64) (n i64) (two i64) (fused i64)) -> (pair i64 i64)
+  (if (fx>= i n) (cons two fused)
+    (let* ((x (equal target "x86_64-linux")) (a (equal target "aarch64-linux"))
+           (w (cond (x (x64-two-p b i n)) (a (a64-two-p b i n)) (t (wasm-two-p b i n))))
+           (f (cond (x (x64-fused-p b i n)) (a (a64-fused-p b i n)) (t (wasm-fused-p b i n)))))
+      (count-checks b target (fx+ i (if a 4 1)) n (if w (fx+ two 1) two) (if f (fx+ fused 1) fused)))))
+
+;; Return `count-checks` for each function body of `cs`, alone and strictly within its real length `n`. Trailing zeros keep
+;; fixed-width reads in bounds while every matcher enforces full instruction containment against `n`.
+(def- counts-of ((cs (list str)) (target str) (acc (list (pair i64 i64)))) -> (list (pair i64 i64))
+  (if (null cs) (reverse acc)
+    (counts-of (cdr cs) target (cons (count-checks (cat (car cs) (s/hex-to-bytes (s/repeat "00" 32))) target 0 (len (car cs)) 0 0) acc))))
+
+;; Convert each hexadecimal body in `hs` to bytes, in order, after the reversed `acc`.
+(def- hex-bodies ((hs (list str)) (acc (list str))) -> (list str)
+  (if (null hs) (reverse acc) (hex-bodies (cdr hs) (cons (s/hex-to-bytes (car hs)) acc))))
+
+;; Return `n` copies of `v` before `acc`.
+(def- rep-pair ((n i64) (v (pair i64 i64)) (acc (list (pair i64 i64)))) -> (list (pair i64 i64))
+  (if (fx<= n 0) acc (rep-pair (fx- n 1) v (cons v acc))))
+
+;; Check the counters on hexadecimal bodies of `target`: `two` ends with the second compare, `f1`+`f2` is one complete fused check
+;; (not counted across split halves), every body in `ok` is one complete fused check, and every truncated body in `tr` counts zero.
+(def- check-counter ((target str) (two str) (f1 str) (f2 str) (ok (list str)) (tr (list str))) -> i64 !io
+  (let ((r (counts-of (hex-bodies (append (list two (cat f1 f2) f1 f2) (append ok tr)) nil) target nil))
+        (w (append (list (cons 2 0) (cons 0 1) (cons 0 0) (cons 0 0)) (rep-pair (len ok) (cons 0 1) (rep-pair (len tr) (cons 0 0) nil)))))
+    (ck (equal r w) (cat target ": the counters find complete forms and reject truncated tails") (str r))))
+
+;; Return the code of the functions of `src` built with `opts` whose symbols start with `pre`, or equal it if `whole`, by symbol order.
+(def- hot-codes ((alien str) (src str) (work str) (target str) (opts (list str)) (pre str) (whole bool)) -> (list str) (!fs-ro !exec)
+  (let* ((o (join-path work "hot.bin")) (wasm-p (equal target "wasm32-wasi")) (r (run-cmd (append (list alien "--file" src "--target" target "-g" (if wasm-p "--out-obj" "--bin") o) opts))))
+    (cond ((not (car r)) nil) (wasm-p (wasm-codes (read-file o) 8 0 0 pre)) (t (reverse (elf-codes (read-file o) pre whole))))))
+
+;; True when `hs`, the bodies with the counts `cs`, are as many as `ms`, none is empty, and each has no compare with an end of i32 and at
+;; least as many fused checks as its number in `ms`. Unrolled loops have more.
+(def- each-fused-p ((hs (list str)) (cs (list (pair i64 i64))) (ms (list i64))) -> bool
+  (if (or (null hs) (null ms)) (and (null hs) (null ms))
+    (and (fx> (len (car hs)) 0) (fx= (car (car cs)) 0) (fx>= (cdr (car cs)) (car ms)) (each-fused-p (cdr hs) (cdr cs) (cdr ms)))))
+
+;; True when each body of `hs` with the counts `cs` has at least two compares with an end of i32 for each check in `ms`, and fewer fused
+;; checks than the same function of the other compiler, whose counts are `c1`.
+(def- each-two-p ((hs (list str)) (cs (list (pair i64 i64))) (c1 (list (pair i64 i64))) (ms (list i64))) -> bool
+  (if (or (null hs) (null c1) (null ms)) (and (null hs) (null c1) (null ms))
+    (and (fx> (len (car hs)) 0) (fx>= (car (car cs)) (fx* 2 (car ms))) (fx< (cdr (car cs)) (cdr (car c1))) (each-two-p (cdr hs) (cdr cs) (cdr c1) (cdr ms)))))
+
+;; Check that each hot function of `pre` has at least its number in `ms` of fused checks and no compare with an end of i32. The program of
+;; BASE_ALIEN must have the same functions: with two-branch checks if `late`, else, where `r5` fuses all, with the same code.
+(def- check-hot ((alien str) (src str) (work str) (target str) (opts (list str)) (pre str) (whole bool) (ms (list i64)) (late bool)) -> i64 (!io !fs-ro !exec)
+  (let* ((base (env-or "BASE_ALIEN" "")) (h (hot-codes alien src work target opts pre whole)) (c (counts-of h target nil)) (lbl (cat target " " (string-join opts " ") " " pre))
+         (lb (cat lbl (if late ": BASE_ALIEN has two-branch checks there" ": same code as BASE_ALIEN, whose r5 fuses all"))))
+    (+ (ck (each-fused-p h c ms) (cat lbl ": only fused checks in each function") (str (list ms c)))
+       (if (equal base "") (skip lb "BASE_ALIEN not set" (need-base-p))
+         (let* ((h0 (hot-codes base src work target opts pre whole)) (c0 (counts-of h0 target nil)))
+           (ck (if late (each-two-p h0 c0 c ms) (and (fx> (len h0) 0) (equal h h0))) lb (str (list ms c0 c))))))))
+
+;; Check the counters, and the hot code of both loops on each target. `walk` stores twice in each step and `scale` once. On AArch64 both
+;; loops are lambdas of the top level, `walk` first.
+(def- check-hots ((alien str) (src str) (work str)) -> i64 (!io !fs-ro !exec)
+  (let ((x "x86_64-linux") (a "aarch64-linux") (w "wasm32-wasi") (o2 (list "-O2")) (oc (list "-O2" "--wasm-compact")))
+    (+ (check-counter x "4881fe0000008048817dd0ffffff7f" "4863de4839f3" "0f8512340000"
+         (list "4863de4839f37504" "4863de4839f30f8500000000")
+         (list "4863de4839f30f85" "4863de4839f30f85123400" "4863de4839f375"))
+       (check-counter a "e18361b2e27b40b2" "237c40937f0001eb" "41090054" nil (list "237c40937f0001eb410900"))
+       (check-counter w "42808080807842ffffffff07" "c4220320" "0152" nil (list "c422032001"))
+       (check-hot alien src work x o2 "walk.lambda" nil (list 2) t) (check-hot alien src work x o2 "scale" t (list 1) t)
+       (check-hot alien src work a o2 "toplevel.lambda" nil (list 2 1) nil)
+       (check-hot alien src work w o2 "walk__pwf" t (list 2) nil) (check-hot alien src work w o2 "scale__pwf" t (list 1) nil)
+       (check-hot alien src work w oc "walk__pwf" t (list 2) nil) (check-hot alien src work w oc "scale__pwf" t (list 1) nil))))
+
+;; Check whether the AIR-L at the level `lvl` has fused checks, as `want` says.
+(def- check-air ((alien str) (src str) (work str) (lvl str) (want bool)) -> i64 (!io !fs-ro !exec)
+  (let ((a (air-text alien src work lvl)))
+    (ck (and (s/contains a "(func walk") (if (s/contains a "(= (_r5rc_") want (not want))) (cat "AIR-L " lvl (if want ": fused checks" ": no fused check")) (str (len a)))))
+
+;; Check the code of one target: -g changes no code, and the levels which do not run the late fusion match `BASE_ALIEN`.
+(def- check-target ((alien str) (src str) (work str) (target str)) -> i64 (!io !fs-ro !exec)
+  (let ((o2 (cdr (build-obj alien src work target (list "-O2")))) (og (cdr (build-obj alien src work target (list "-O2" "-g")))) (wasm-p (equal target "wasm32-wasi")))
+    (+ (ck (and (fx> (len o2) 0) (equal o2 og)) (cat target " -O2 -g: same code as -O2") (cat (str (len o2)) " and " (str (len og)) " bytes"))
+       (check-same alien (env-or "BASE_ALIEN" "") src work target
+         (append (list (list "-O0") (list "-O1") (list "-Os")) (if wasm-p (list (list "-O2" "--wasm-compact") (list "-Os" "--wasm-compact")) nil)) 0))))
+
+;; Run `src` on `target` with each list of options in `ls` behind the command `pre`, and compare its output with `want`.
+(def- check-runs ((alien str) (src str) (work str) (target str) (pre (list str)) (ls (list (list str))) (want str) (fails i64)) -> i64 (!io !exec)
+  (if (null ls) fails
+    (let* ((bin (join-path work "case.bin")) (out (if (equal target "wasm32-wasi") "--out-obj" "--bin"))
+           (b (run-cmd (append (list alien "--file" src "--target" target out bin) (car ls)))) (r (if (car b) (run-cmd (append pre (list bin))) b)))
+      (check-runs alien src work target pre (cdr ls) want
+        (fx+ fails (ck (and (car r) (equal (s/trim (cdr r)) want)) (cat target " " (string-join (car ls) " ") ": output") (s/trunc (cdr r) 400 "...")))))))
+
+;; Return a Node.js WASI host for a program which only writes.
+(def- wasm-host () -> str
+  "import fs from 'fs';let m;const w={fd_write(f,v,c,r){const d=new DataView(m.buffer);let t=0;for(let i=0;i<c;i++){
+const p=d.getUint32(v+i*8,true),l=d.getUint32(v+i*8+4,true);fs.writeSync(f,new Uint8Array(m.buffer,p,l));t+=l;}d.setUint32(r,t,true);return 0;},proc_exit(c){process.exit(c);}};
+const x=new Proxy(w,{get:(t,k)=>k in t?t[k]:()=>0});
+const {instance}=await WebAssembly.instantiate(fs.readFileSync(process.argv[2]),{wasi_snapshot_preview1:x});m=instance.exports.memory;instance.exports._start();\n")
+
+;; True when `n` is outside of the range of i32.
+(def- out-p ((n i64)) -> bool (or (fx< n -2147483648) (fx> n 2147483647)))
+
+;; Return which of the seven calls for `x` trap: T for a trap and a dot for a result.
+(def- want-row ((x i64)) -> str
+  (let ((t (lambda ((a i64) (b i64)) (if (or (out-p a) (out-p b)) "T" "."))))
+    (cat (t x x) (t x (fx+ x 2)) (t x (fx- x 2)) (t x (fx+ x 70)) (t x x) (t (fx+ x 2) (fx+ x 2)) (let ((d (* 2 x))) (if (or (< d -2147483648) (> d 2147483647)) (if (or (= x -1152921504606846976) (= x 1152921504606846975)) "." "T") ".")))))
+
+;; Return the same for the printed results `cs`: ? for a trap with another message.
+(def- got-row ((cs (list str)) (acc str)) -> str
+  (cond ((null cs) acc) ((equal (s/trim (car cs)) "E:i32 element out of range (expected -2147483648..2147483647)") (got-row (cdr cs) (cat acc "T")))
+        (t (got-row (cdr cs) (cat acc (if (s/contains (car cs) "E:") "?" "."))))))
+
+;; Count the rows `rs` of alien-eval which differ from `want-row` for `xs`, plus `n`.
+(def- bad-rows ((rs (list str)) (xs (list i64)) (n i64)) -> i64
+  (if (or (null rs) (null xs)) (fx+ n (fx+ (len rs) (len xs)))
+    (bad-rows (cdr rs) (cdr xs) (if (equal (got-row (s/split-char (car rs) "|") "") (want-row (car xs))) n (fx+ n 1)))))
+
+;; Check the output of alien-eval against results which need no compiler. The first two rows are for the ends of 64 bits.
+(def- check-eval ((out str)) -> i64 !io
+  (let ((rs (s/split-char out "/")))
+    (if (fx< (len rs) 4) (ck nil "alien-eval prints a row per value" out)
+      (+ (ck (equal (nth 0 rs) "559") "alien-eval: calls all functions" (nth 0 rs))
+         (ck (and (s/starts-with (got-row (s/split-char (nth 1 rs) "|") "") "T") (s/starts-with (got-row (s/split-char (nth 2 rs) "|") "") "T")) "alien-eval: both ends of 64 bits trap" (nth 1 rs))
+         (ck (fx= (bad-rows (cdr (cdr (cdr rs))) (vals) 0) 0) "alien-eval: exactly the values outside of i32 trap" out)))))
+
+;; Compare all targets and levels with alien-eval.
+(def- run-suite ((alien str) (work str)) -> i64 (!io !fs-ro !fs !exec)
+  (let* ((src (join-path work "w4qc.aln")) (_ (write-file src (fixture-src))) (js (join-path work "host.mjs")) (_2 (write-file js (wasm-host)))
+         (ev (run-cmd (list (env-or "EVAL" "build/alien-eval") "--eval-file" src "--call" "run-all" "--raw"))) (want (s/trim (cdr ev)))
+         (qemu (find-qemu-a64-or-nil)) (nd (find-js-rt "NODE" "node")) (levels (list (list "-O0") (list "-O1") (list "-Os") (list "-O2"))))
+    (+ (ck (car ev) "alien-eval runs" want) (check-eval want) (check-air alien src work "-O2" t) (check-air alien src work "-O1" nil) (check-air alien src work "-Os" nil) (check-hots alien src work)
+       (check-irv alien src "x86-64") (check-irv alien src "aarch64")
+       (check-target alien src work "x86_64-linux") (check-target alien src work "aarch64-linux") (check-target alien src work "wasm32-wasi")
+       (check-runs alien src work "x86_64-linux" nil levels want 0)
+       (if (null qemu) (skip "AArch64 output" "qemu-aarch64 not found" (no-skip-mode-p)) (check-runs alien src work "aarch64-linux" (list qemu) levels want 0))
+       (if (null nd) (skip "Wasm32 output" "node not found" (no-skip-mode-p))
+         (check-runs alien src work "wasm32-wasi" (list nd js) (append levels (list (list "-O2" "--wasm-compact"))) want 0)))))
+
+;; Run natively on x86-64 Linux only, inside a scratch directory.
+(def xa-cli-main () -> i64 (!io !fs-ro !fs !exec !try)
+  (if (not (equal (cdr (run-cmd (list "uname" "-sm"))) "Linux x86_64"))
+    (progn (print "[SKIP] w4qc_late_i32_range_fuse_test: host is not x86-64 Linux") 0)
+    (let* ((r (sh/with-temp-dir "w4qc_" (lambda ((work str)) (run-suite (env-or "ALIEN" "build/alien") work)))) (f (fxmod r 1000000)) (n (fx/ r 1000000)))
+      (print (cat "w4qc_late_i32_range_fuse_test: "
+               (cond ((fx> f 0) (cat "FAILED " (str f))) ((fx> n 0) (cat "PASSED-WITH-SKIPS (" (str n) " skipped)")) (t "ALL PASSED"))))
+      (if (fx= f 0) 0 1))))

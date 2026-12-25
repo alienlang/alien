@@ -1267,8 +1267,15 @@
               (let* ((b1 (xa-air-his-apply-blks blks 0 nb (nth 0 hit) (nth 1 hit) (nth 2 hit) (nth 3 hit) nil))
                      (f1 (xa-air-opt-l-cfg-simp-dce (xa-air-opt-rebuild-fn fn b1))))
                 (if (xa-air-opt-loop-fn-ok-p f1) f1 fn)))))))))
-;; Skip CFG-changing polish on `ptw_*` guards but still fold bit ops and shift chains.
-;; Cold wrappers bypass the entire `-O2` polish sequence.
+;; Fuse the two-branch `i32` range checks which unboxing or inlining exposed after `r5`, also those which fail into cold `ptw_*`
+;; blocks, at non-compact `-O2`. In at most 64 blocks, first elide the provable ones, as that analysis costs more in larger functions.
+(def- xa-air-opt-l-late-range-fn (fn)
+  (if (or (not (xa-air-sbce-o2-noncompact-p fn)) (xa-air-v-has-attr-p (xa-air-fn-attrs fn) "ptw-wrap")) fn
+    (let* ((c (xa-air-r5rf-cands fn))
+           (f1 (if (or (null c) (fx> (vec-len (xa-air-fn-blocks fn)) 64)) fn (xa-air-opt-r2h-i32-elide-fn fn))))
+      (xa-air-r5rf-apply f1 (if (eq f1 fn) c (xa-air-r5rf-cands f1))))))
+;; Skip CFG-changing polish on `ptw_*` guards, except the late `i32` range elision and fusion, but still fold bit ops and
+;; shift chains. Cold wrappers bypass the entire `-O2` polish sequence.
 (def xa-air-opt-o2-final-polish-fn (fn)
   (let* ((blks (xa-air-fn-blocks fn)) (nb (if (vecp blks) (vec-len blks) 0)))
     (if (or (fx= nb 0) (not (xa-air-o2-only-fn-p fn)) (xa-air-ptw-cold-wrap-p fn))
@@ -1287,7 +1294,7 @@
                       xa-air-opt-r2-urange-fold-fn
                       xa-air-opt-o2-guard-fold-fn
                       xa-air-opt-split-packed-phi-fn)))))
-        (xa-air-opt-rshift-chain-fn (xa-air-opt-bitop-fold-fn fb))))))
+        (xa-air-opt-l-late-range-fn (xa-air-opt-rshift-chain-fn (xa-air-opt-bitop-fold-fn fb)))))))
 ;; Map `xa-air-opt-o2-final-polish-fn` across module functions `fns` (zero-alloc no-op on non-`-O2` functions).
 (def xa-air-opt-o2-final-polish-fns (fns acc)
   (if (null fns) (reverse acc)
