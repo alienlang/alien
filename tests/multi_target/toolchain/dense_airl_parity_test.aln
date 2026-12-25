@@ -324,9 +324,10 @@
         (let* ((site (sub l (fx+ p (len key)) q)) (nv (parse-uint-at l (fx+ q 3) 0)) (old (get hits site)))
           (s0-hits-lines (cdr ls) (if (and (numberp old) (fx>= old nv)) hits (put hits site nv))))))))
 
-;; Exact pinned set (24 sites) of pre-existing constructors (outside the Lane B scope) that the T2 workload rows
+;; Exact pinned set (25 sites) of pre-existing constructors (outside the Lane B scope) that the T2 workload rows
 ;; (bigcfg / EH / Richards / Json at -O1 and -O2) take above 256 under Stage-0. The observed hit set must EQUAL it: a
-;; new site or a stale entry fails, so it only ever shrinks.
+;; new site or a stale entry fails. `xa-be-x64-crf-demote-one#0` is hit by `close-empty-cold__pwf` in Json at -O2 (388
+;; instructions), whose bounds checks are cloned under one 64-wide window guard.
 (def- s0-allow-w () -> (list str)
   (list "xa_air_ra.aln:xa-air-ra-loop-depths#0" "xa_air_ra.aln:xa-air-ra-loop-depths#1"
         "xa_air_ra_alloc.aln:xa-air-ra-ls-run#0" "xa_air_ra_alloc.aln:xa-air-ra-raw-pressure-maxp#0"
@@ -337,14 +338,15 @@
         "xa_air_ra_live.aln:xa-air-ra-rngd-build#0" "xa_air_ra_live.aln:xa-air-ra-xq-context#0"
         "xa_be_x64_isel_a.aln:xa-be-x64-live-vids#0" "xa_be_x64_isel_c.aln:xa-be-x64-mv-fwd-run#0"
         "xa_be_x64_isel_c.aln:xa-be-x64-mv-fwd-run#1" "xa_be_x64_isel_c.aln:xa-be-x64-mv-fwd-run#2"
+        "xa_be_x64_opts_a2.aln:xa-be-x64-crf-demote-one#0"
         "xa_be_x64_peep.aln:xa-be-x64-peep-label-info-r2#0" "xa_be_x64_term.aln:xa-be-x64-count-fn-uses#0"
         "xa_comp_effclaim.aln:xa-air-r24-try-disp#0" "xa_comp_mod_b.aln:xa-par-pack-cacc#3"
         "xa_comp_vecn_lin.aln:xa-air-ra-loop-spine#0" "xa_comp_vecn_lin.aln:xa-air-ra-loop-spine#1"
         "xa_comp_vecn_lin.aln:xa-air-ra-loop-spine#2" "xa_ir_asm_enc.aln:xa-stream-resolve-rels#0"))
 
 ;; Exact pinned set (29 sites) of pre-existing constructors (outside the Lane B scope) that the Stage-0-sim self-compile
-;; of `build/xa_compiler_all.aln` takes above 256: 23 workload sites (all of `s0-allow-w` but `xa-air-r24-try-disp#0`)
-;; plus 6 self-compile-only RA / x86-64 / object-writer sites. The observed hit set must EQUAL it.
+;; of `build/xa_compiler_all.aln` takes above 256: 24 workload sites (all of `s0-allow-w` but `xa-air-r24-try-disp#0`)
+;; plus 5 self-compile-only RA / object-writer sites. The observed hit set must EQUAL it.
 (def- s0-allow-s () -> (list str)
   (list "xa_air_ra.aln:xa-air-ra-loop-depths#0" "xa_air_ra.aln:xa-air-ra-loop-depths#1"
         "xa_air_ra_alloc.aln:xa-air-ra-ls-run#0" "xa_air_ra_alloc.aln:xa-air-ra-raw-pressure-maxp#0"

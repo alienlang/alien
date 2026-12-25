@@ -8458,7 +8458,7 @@
   (cond ((null ns) t) ((not (xa-dense-st-cyclic-at (car ns))) nil) (t (xa-dense-st-cyclic-all-p (cdr ns)))))
 
 ;; `nb`-block fixture for the EH edge policies: `b0` holds `h.case (blk b1)` and jumps to `b2`, `b1` joins `b2`, the
-;; chain returns at `b{nb-2}` (which, with `back-p`, also holds `h.case (blk b1)`: an `h.case`-only back edge), and
+;; chain returns at `b{nb-2}` (which, with `back-p`, also holds `h.case (blk b1)`: a loop closed only by `h.case`), and
 ;; `b{nb-1}` is an unreachable `"handler"` root (so `has-hnd` holds).
 (def- xa-dense-st-hc-blks ((nb i64) back-p)
   (let* ((ch (xa-dense-st-mk-chain 0 (fx- nb 1) -1 nil)) (hc (xa-air-mk-inst nil "h.case" (list (list 'blk-ref "b1" nil)) nil nil nil))
@@ -8471,13 +8471,17 @@
 ;; Elements `v[i..n)` as a list.
 (def- xa-dense-st-v2l ((v vec) (i i64) (n i64) acc) (if (fx>= i n) (reverse acc) (xa-dense-st-v2l v (fx+ i 1) n (cons (vec-ref v i) acc))))
 
-;; Edge policies agree across representations at `nb`: the cyclicity precheck ignores `h.case` edges (an `h.case`-only
-;; back edge is acyclic, so nil) exactly like the dense builder, and RPO-only reachability follows `h.case` targets
-;; whenever `has-hnd` holds (`b1` reached only through `h.case`; the handler root stays unreachable).
+;; Edge policies agree across representations at `nb`. When `has-hnd` holds, `h.case` arms are edges for reachability,
+;; cyclicity and predecessors alike: a loop closed only by `h.case` is cyclic, its target `b1` has exactly the two
+;; dispatch blocks as predecessors and `b0` as immediate dominator, and the CFG without that back edge is acyclic. The
+;; handler root stays unreachable.
 (def- xa-dense-st-hc-policy-at ((nb i64)) -> bool
   (let* ((bi (put (xa-dense-st-mk-bidx 0 (fx- nb 1) (map)) "hb" (fx- nb 1)))
-         (cy (xa-dense-st-hc-blks nb t)) (ro (xa-air-opt-blks-rpo-only (xa-dense-st-hc-blks nb nil) bi)))
-    (and (null (xa-air-opt-pri-if-cyclic cy bi)) (fx= (xa-list-len ro) (fx- nb 1)) (fx= (car ro) 0) (not (null (member 1 ro))))))
+         (ac (xa-dense-st-hc-blks nb nil)) (ro (xa-air-opt-blks-rpo-only ac bi)) (pri (xa-air-opt-pri-if-cyclic (xa-dense-st-hc-blks nb t) bi))
+         (pv (if (null pri) nil (car pri))) (ps (if (null pri) nil (xa-air-opt-dp-preds-at pv 1))))
+    (and (null (xa-air-opt-pri-if-cyclic ac bi)) (fx= (xa-list-len ro) (fx- nb 1)) (fx= (car ro) 0) (not (null (member 1 ro)))
+         (pairp pri) (fx= (xa-list-len (nth 1 pri)) (fx- nb 1)) (fx= (xa-list-len ps) 2) (not (null (member 0 ps))) (not (null (member (fx- nb 2) ps)))
+         (equal (xa-air-opt-dp-idom-at (nth 2 pri) 1) 0))))
 
 ;; LB-S-1 boundaries: native `nb = 32,766 .. 32,769`, Stage-0 `nb = 253 .. 257` (every listed size), and the shared EH
 ;; edge policies on both sides of the cap.
