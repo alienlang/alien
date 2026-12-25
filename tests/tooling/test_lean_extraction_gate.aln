@@ -75,6 +75,7 @@
 (def- seed-wt-baseline ((root str) (wt str)) -> str (!io !fs !fs-ro !exec !try)
   (let* ((files (list "bench/verify/check-lean-extraction.aln"
                       "bench/verify/lean_extract_manifest_ast.aln"
+                      "bench/verify/rv_layout.aln"
                       "bench/verify/extraction_manifest.txt"
                       "tools/scripts/check_pre_push.aln"
                       "tools/scripts/gen-w7-vectors.aln"
@@ -1668,6 +1669,54 @@
               (not (sh/exists-p flat)))
       "audit accepts the flat AlienNet layout alone and rejects neither" f1)))
 
+;; Move every file that the bench/verify split moves to the other one of its two folders in wt.
+(def- flip-layout ((wt str)) -> any (!io !fs-ro !exec !try)
+  (sh/exec-in-dir wt nil (list "/bin/sh" "-c"
+    (cat "set -eu; cd bench/verify; mkdir -p neg contracts os/net os/ui; "
+         "flip() { new=$1 old=$2; shift 2; from=$old to=$new; if [ -e contracts/contracts_demo.lean ]; then from=$new to=$old; fi; "
+         "for p; do for f in $from/$p.lean; do git mv \"$f\" $to/; done; done; }; "
+         "flip neg . 't15_*' 't18_*' 't18a_*'; flip os/net os 'OsNet*' AlienOsNetCert AlienOsWlCert; "
+         "flip os/ui os 'OsUi*' AlienOsDesktopCert AlienOsDesktopEndToEnd; "
+         "if [ -e contracts/contracts_demo.lean ]; then git mv contracts/contracts_demo.* .; else git mv contracts_demo.* contracts/; fi")) ""))
+
+;; Path that a file has in wt, given its path in the new layout and in the old one.
+(def- flipped ((wt str) (new str) (old str)) -> str !fs-ro (if (sh/file-p (sh/path-join wt new)) new old))
+
+;; Run the trusted checks of the contract example, whose source is src, and of the TCP module on wt.
+(def- split-layout-run ((root str) (wt str) (runner str) (env (list (pair str (? str)))) (src str)) -> (vec any) (!io !fs-ro !exec !try)
+  (trusted-gate-run wt env runner (sh/path-join root "lib") (sh/path-join root "bench/verify/check-lean-extraction.aln") root
+    (list "--files" (cat src ",lib/os/net_tcp_access.aln"))))
+
+;; True iff that run fails while file p has an extra line.
+(def- split-drift-p ((root str) (wt str) (runner str) (env (list (pair str (? str)))) (src str) (p str)) -> bool (!io !fs !fs-ro !exec !try)
+  (let* ((f (sh/path-join wt p)) (txt (read-file f)) (_w (write-file f (cat txt "-- drift\n")))
+         (r (split-layout-run root wt runner env src)) (_b (write-file f txt)))
+    (not (fx= (at r 0) 0))))
+
+;; The trusted checker finds the proofs that the bench/verify split moves in either layout: branches made before the move are
+;; judged by a checker from after it. It runs their checks, neither deferring them nor missing a drift.
+(def- run-split-layout-checks ((root str) (wt str) (base-sha str) (runner str)
+                               (env (list (pair str (? str)))) (fails i64))
+  -> i64 (!io !fs !fs-ro !exec !try)
+  (let* ((_r0 (git-in wt (list "reset" "--hard" "-q" base-sha)))
+         (bv "bench/verify/") (at-new (cat bv "contracts/")) (r-flip (flip-layout wt))
+         (src (flipped wt (cat at-new "contracts_demo.aln") (cat bv "contracts_demo.aln")))
+         (demo (flipped wt (cat at-new "contracts_demo.lean") (cat bv "contracts_demo.lean")))
+         (tcp (flipped wt (cat bv "os/net/" "OsNetTcpExtracted.lean") (cat bv "os/" "OsNetTcpExtracted.lean")))
+         (r-ok (split-layout-run root wt runner env src)) (out (combined-out r-ok))
+         (bad-demo (split-drift-p root wt runner env src demo)) (bad-tcp (split-drift-p root wt runner env src tcp))
+         (_r1 (git-in wt (list "reset" "--hard" "-q" base-sha)))
+         ;; Only the source moves: its proof must not be taken from the other folder.
+         (lone (flipped wt (cat at-new "contracts_demo.aln") (cat bv "contracts_demo.aln")))
+         (dst (if (s/starts-with lone at-new) (cat bv "contracts_demo.aln") (cat at-new "contracts_demo.aln")))
+         (_d (sh/mkdir-p (sh/path-join wt at-new))) (_m (git-in wt (list "mv" lone dst)))
+         (r-lone (split-layout-run root wt runner env (cat lone "," dst)))
+         (_r2 (git-in wt (list "reset" "--hard" "-q" base-sha)))
+         (fails (chk (and (fx= (at r-flip 0) 0) (not (fx= (at r-lone 0) 0))) "trusted checker rejects a contract source that moved without its proof" fails))
+         (f1 (chk (and (fx= (at r-ok 0) 0) (not (s/contains out "[TRUST-DEFER] contracts-demo")) (not (s/contains out "[TRUST-DEFER] os-net-tcp")))
+               (cat "trusted checker runs the checks of moved files in the other layout: " (if (fx= (at r-ok 0) 0) "rc=0" out)) fails)))
+    (chk (and bad-demo bad-tcp) "trusted checker sees a drift of moved files in the other layout" f1)))
+
 ;; In trusted mode an absent watched path that the candidate manifest still names is
 ;; reported missing, never deferred.
 (def- run-trusted-missing-watched-check ((root str) (wt str) (base-sha str) (runner str)
@@ -1725,6 +1774,7 @@
     (run-git-fifo-check root wt runner no-lean-env)
     (run-git-scan-fail-check root wt runner no-lean-env)
     (run-os-net-dual-layout-checks root wt base-sha runner no-lean-env)
+    (run-split-layout-checks root wt base-sha runner no-lean-env)
     (run-audit-edge-checks root wt base-sha runner no-lean-env)
     (run-worktree-and-ws-symlink-checks root wt base-sha runner no-lean-env)
     (run-multi-error-and-defer-symlink-checks root wt base-sha runner no-lean-env)
@@ -1750,11 +1800,15 @@
          (_mv1 (git-in wt (list "mv" "bench/verify/check-lean-extraction.aln" "tools/scripts/check-lean-extraction.aln")))
          (_mv1b (git-in wt (list "mv" "bench/verify/lean_extract_manifest_ast.aln"
                                  "tools/scripts/lean_extract_manifest_ast.aln")))
+         ;; run_verify.aln stays and needs this module as well.
+         (_cp1 (write-file (sh/path-join wt "tools/scripts/rv_layout.aln") (read-file (sh/path-join wt "bench/verify/rv_layout.aln"))))
+         (_cp1b (git-in wt (list "add" "tools/scripts/rv_layout.aln")))
          (_c1 (git-commit wt "test@alien.invalid" "test: pre-move trusted-ref layout"))
          (pre-sha (s/trim (at (git-in wt (list "rev-parse" "HEAD")) 1)))
          (_mv2 (git-in wt (list "mv" "tools/scripts/check-lean-extraction.aln" "bench/verify/check-lean-extraction.aln")))
          (_mv2b (git-in wt (list "mv" "tools/scripts/lean_extract_manifest_ast.aln"
                                  "bench/verify/lean_extract_manifest_ast.aln")))
+         (_mv2c (git-in wt (list "rm" "-q" "tools/scripts/rv_layout.aln")))
          (_c2 (git-commit wt "test@alien.invalid" "test: move check-lean-extraction to bench/verify"))
          (r-tr (gate-run wt no-lean-env runner lib-dir pp-sc
                  (list "--base" pre-sha "--head" "HEAD" "--trusted-ref" pre-sha "--skip-review-trailer")))
@@ -2118,7 +2172,7 @@
          (tr (sh/path-join (sh/dirname wt) "untyped")) (script (sh/path-join tr rel))
          (runner (sh/path-join root "build/alien-run")) (lib-dir (sh/path-join root "lib"))
          (_mk (sh/mkdir-p (sh/dirname script)))
-         (_copy (seed-copy-files root tr (list "bench/verify/lean_extract_manifest_ast.aln" "bench/verify/run_verify.aln")))
+         (_copy (seed-copy-files root tr (list "bench/verify/lean_extract_manifest_ast.aln" "bench/verify/rv_layout.aln" "bench/verify/run_verify.aln")))
          (src (s/replace-all (read-file sc) (cat entry "\"typed\"") (cat entry "\"-\"")))
          (raw (s/replace-all (read-file table) (cat row "typed") (cat row "-")))
          (_base (write-file script src)) (_raw (write-file table raw))

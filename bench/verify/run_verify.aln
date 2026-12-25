@@ -13,6 +13,7 @@
 (import rv_pins :as rvp)
 (import rv_w7_vectors :as rvw7)
 (import rv_w8_vectors :as rvw8)
+(import rv_layout :as lay)
 (import rv_provenance :as rvprov)
 (import rv_proof_value :as pv)
 
@@ -5154,6 +5155,12 @@
 ;; The crypto bridge entry named exactly nm, or nil.
 (def rv-crypto-module-entry (nm)
   (rv-crypto-module-find nm (rv-crypto-modules)))
+
+;; Module entry with the path that its file has in tree root (see rv_layout.aln).
+(def rv-entry-at (root entry) !fs-ro
+  (if (or (null root) (null entry))
+    entry
+    (vec-append (vec (at entry 0) (at entry 1) (lay/home-in (lay/tree-layout root) (at entry 2))) (vec-drop entry 3))))
 
 ;; Linear lookup behind rv-crypto-module-entry.
 (def rv-crypto-module-find (nm entries)
@@ -14845,7 +14852,7 @@
 
 ;; Check one registered extraction without invoking Lean or maintaining a second copy of its source manifest.
 (def rv-run-crypto-extraction-check (root mod emit) (!io !fs !exec !try)
-  (let ((entry (rv-crypto-module-entry mod)))
+  (let ((entry (rv-entry-at root (rv-crypto-module-entry mod))))
     (cond
       ((null root) (progn (print-err "ERROR: could not locate the Alien repository root") 1))
       ((or (null entry) (not (rv-crypto-generated-p (at entry 1))))
