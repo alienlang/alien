@@ -287,6 +287,27 @@
         (op7-loop fs slot pls (fx+ i 1) n
                   (fx+ acc (superblock-sb-seq (fsstore-sb (fsoutcome-store o)))))))))
 
+;; Time `n` threaded 1 KiB replacements of objects 101..108 in a populated store, one sample each. The ring is large enough that none of them compacts,
+;; as SQLite3 does not checkpoint during its INSERT OR REPLACE over 8 rotating keys in alienfs_rivals_c.c.
+(def- replace-put-samples ((st FsStore) (slot i64) (pls (vec str)) (i i64) (n i64) (acc (list f64))) -> (pair FsStore (list f64)) !io
+  (if (fx>= i n) (cons st acc)
+    (let* ((pl (at pls (fxmod i (len pls))))
+           (t0 (sys-time-ns))
+           (o (os-fs-update st slot 3 (fx+ 5000 i) 1 (fx+ 101 (fxand i 7)) (acc/CLS-PUBLIC) (acc/SINK-LOCAL) 0 nil (map) pl))
+           (dt (fx- (sys-time-ns) t0)))
+      (if (os-fs-outcome-ok-p o)
+        (replace-put-samples (fsoutcome-store o) slot pls (fx+ i 1) n (cons (f64 dt) acc))
+        (error (cat "replace-put failed at " (str i) ": " (fsoutcome-err o)))))))
+
+;; Measure the replacement put on 100 other 1 KiB objects plus the 8 replaced ones: 16 warm-ups, then 100 samples.
+(def- measure-replace-put () -> (map str any) !io
+  (let* ((pr (init-ram-store-tier "nat-bench-rp" 2 17039360 262144 262144 262144)) (slot (cdr pr))
+         (pls (make-payloads-1k 0 128 (vec)))
+         (w (replace-put-samples (populate-1k-objs (car pr) slot 0 108) slot pls 0 16 nil))
+         (xs (cdr (replace-put-samples (car w) slot pls 16 116 nil))))
+    (map "p50_ns" (list-pct xs 50) "p99_ns" (list-pct xs 99) "p99_kind" "per_op"
+         "samples" (len xs) "batch" 1 "space_objects" 108)))
+
 ;; Loop helper for op8: os-fs-snapshot-create (measured at 10-obj and 100-obj Space sizes).
 (def- op8-loop ((fs FsStore) (slot i64) (i i64) (n i64) (acc i64)) -> i64
   (if (fx>= i n)
@@ -324,7 +345,7 @@
 (def- sample-loop ((name str) (fn (fn (i64) i64)) (batch i64) (k i64) (chk (fn (i64 i64) bool))
                    (acc (list f64)) (sink i64)) -> (pair (list f64) i64) !io
   (if (fx<= k 0)
-    (cons (stats/sort-f64 acc) sink)
+    (cons acc sink)
     (let* ((t0 (sys-time-ns))
            (rv (fn batch))
            (dt (fx- (sys-time-ns) t0)))
@@ -338,9 +359,8 @@
                   (tgt-p50 i64) (tgt-p99 i64) (chk (fn (i64 i64) bool))) -> (map str any) !io
   (let* ((s0 (warmup-loop name fn batch warm chk 0))
          (pr (sample-loop name fn batch samples chk nil s0))
-         (sorted (car pr))
-         (p50 (stats/round2 (stats/pct-f64 sorted 50 100)))
-         (p99 (stats/round2 (stats/pct-f64 sorted 99 100)))
+         (p50 (stats/round2 (list-pct (car pr) 50)))
+         (p99 (stats/round2 (list-pct (car pr) 99)))
          (kind (if (fx= batch 1) "per_op" "batch_mean"))
          (m (map "p50_ns" p50 "p99_ns" p99
                  "p50_us" (stats/round2 (f64/ p50 1000.0)) "p99_us" (stats/round2 (f64/ p99 1000.0))
@@ -413,7 +433,7 @@
          "log_flush_write_amp" (stats/round2 (f64/ (f64 fl-phys-bytes) 1024.0))
          "log_flush_write_amp_includes_aosb" (jbool t)
          "log_flush_write_amp_note"
-         "physical programmed bytes (log record + padding + dual AOSB superblock slots) / 1024 B newly durable entry payload"
+         "programmed bytes (log record, padding, dual AOSB slots) / 1024 B new entry payload"
          "log_flush_clean_noop_bytes" noop-bytes
          "log_flush_clean_noop" (if (fx= noop-bytes 0) "0 B / noop" (cat (str noop-bytes) " B"))
          "nor_commits_measured" 100
@@ -525,6 +545,7 @@
          (mq (measure-op "query_tag_100obj" (lambda ((n i64)) -> i64 (query-tag-loop st-q idx-q slot-q 0 n 0)) 200 5 100 50000 150000 eq20))
          (mvrs (put (measure-op "volatile_read_snap_100obj" (lambda ((n i64)) -> i64 (read-snap-loop st-snap-100 slot-snap-100 0 n 0)) 2000 5 100 1000 3000 eq32)
                     "space_objects" 100))
+         (mrp (measure-replace-put))
          (wear (bench-nor-wear))
          (out (map "native_x86_64_o2"
                    (map "target" "x86-64 -O2"
@@ -534,7 +555,8 @@
                                    "op7_inline_put_1k" m7 "op8_snapshot_10obj" m8-10
                                    "op8_snapshot_100obj" m8-100 "op9_replay_100x1k" m9)
                         "query_tag_100obj" mq
-                        "volatile_read_snap_100obj" mvrs)
+                        "volatile_read_snap_100obj" mvrs
+                        "replace_put_1k_108obj" mrp)
                    "durability_wear" wear)))
     (print (json/stringify out))
     0))
@@ -641,7 +663,7 @@
          (res-m (parse-json-or-die raw "bench/alien_os/alienfs_results.json")))
     (write-file "bench/alien_os/alienfs_bench_light.svg" (render-svg nil res-m))
     (write-file "bench/alien_os/alienfs_bench_dark.svg" (render-svg t res-m))
-    (print "[OK] Regenerated bench/alien_os/alienfs_bench_{light,dark}.svg from alienfs_results.json")
+    (print "[OK] Regenerated alienfs_bench_{light,dark}.svg")
     0))
 
 ;; Ordered list of all 10 required AlienFS operation keys in `native_x86_64_o2.ops` and `wasm32_node.ops`.
@@ -651,35 +673,39 @@
         "op7_inline_put_1k" "op8_snapshot_10obj" "op8_snapshot_100obj"
         "op9_replay_100x1k"))
 
-;; Validate one operation entry in `ops` for positive p50, p99 >= p50, >= 100 samples, p99_kind, and targets.
+;; True iff `x` is a positive integer, or its decimal text (the Wasm32 harness writes BigInt sinks as strings).
+(def- pos-int-p ((x any)) -> bool
+  (let ((n (if (stringp x) (string-to-number x) x))) (and (fixnump n) (fx> n 0))))
+
+;; True iff `m` is a complete measurement: exactly 100 samples of `batch` ops (any batch when 0), 0 < p50 <= p99 < inf, the
+;; matching sampling kind, and a positive sink unless `sink` is nil. Every native, Wasm32 and auxiliary record goes through this.
+(def- record-ok-p ((m any) (batch i64) (sink bool)) -> bool
+  (and (mapp m)
+       (let ((p50 (num-f64 (get-or m "p50_ns" 0))) (p99 (num-f64 (get-or m "p99_ns" 0))) (bat (get-or m "batch" 0)))
+         (and (finite-pos-p p50) (finite-pos-p p99) (not (f64< p99 p50))
+              (equal (get-or m "samples" 0) 100) (fixnump bat) (fx>= bat 1) (or (fx= batch 0) (fx= bat batch))
+              (equal (get-or m "p99_kind" "") (if (fx= bat 1) "per_op" "batch_mean"))
+              (or (not sink) (pos-int-p (get-or m "sink" 0)))))))
+
+;; Validate one operation entry in `ops`: a complete record, microsecond fields that follow
+;; from the nanosecond ones, and met flags that follow from the targets.
 (def- check-op-entry ((suite str) (k str) (ops (map str any))) -> bool !io
-  (if (or (not (has ops k)) (not (mapp (get ops k))))
-    (progn (print-err (cat "[FAIL] " suite " missing op " k)) nil)
-    (let* ((m (get ops k))
-           (p50 (num-f64 (get-or m "p50_ns" 0)))
-           (p99 (num-f64 (get-or m "p99_ns" 0)))
-           (samp (get-or m "samples" 0))
-           (bat (get-or m "batch" 0))
-           (kind (get-or m "p99_kind" ""))
-           (want-kind (if (fx= bat 1) "per_op" "batch_mean"))
-           (tp50 (get-or m "target_p50_ns" 0))
-           (tp50-m (get-or m "target_p50_met" nil))
-           (tp99 (get-or m "target_p99_ns" 0))
-           (tp99-m (get-or m "target_p99_met" nil))
-           (rb-ok (or (not (equal k "op5_log_read_range_4k")) (fx= (get-or m "read_bytes" 0) 4096)))
-           (ok (and (f64> p50 0.0)
-                    (not (f64< p99 p50))
-                    (fixnump samp) (fx>= samp 100)
-                    (fixnump bat) (fx>= bat 1)
-                    (equal kind want-kind)
-                    (fixnump tp50) (fx> tp50 0)
-                    (json/json-bool-p tp50-m)
-                    (eq (json/json-true-p tp50-m) (f64< p50 (f64 tp50)))
-                    (fixnump tp99) (fx> tp99 0)
-                    (json/json-bool-p tp99-m)
-                    (eq (json/json-true-p tp99-m) (f64< p99 (f64 tp99)))
-                    rb-ok)))
-      (if ok t (progn (print-err (cat "[FAIL] " suite "." k " failed latency/sample/target check")) nil)))))
+  (let ((m (get-or ops k nil)))
+    (if (and (record-ok-p m 0 t)
+             (stat-derived-p m "p50") (stat-derived-p m "p99")
+             (or (not (s/starts-with k "op8")) (equal (get-or m "space_objects" 0) (if (equal k "op8_snapshot_10obj") 10 100)))
+             (or (not (equal k "op5_log_read_range_4k")) (equal (get-or m "read_bytes" 0) 4096)))
+      t (progn (print-err (cat "[FAIL] " suite "." k " invalid")) nil))))
+
+;; True iff `a` is `b` rounded to two decimals (both harnesses round, but not identically at ties).
+(def- near-p ((a f64) (b f64)) -> bool
+  (and (f64< (f64- a b) 0.0051) (f64< (f64- b a) 0.0051)))
+
+;; True iff percentile `q` of record `m` has a positive target, and its met flag and microsecond value both follow from its nanoseconds.
+(def- stat-derived-p ((m (map str any)) (q str)) -> bool
+  (let ((ns (num-f64 (get m (cat q "_ns")))) (tgt (get-or m (cat "target_" q "_ns") 0)) (met (get-or m (cat "target_" q "_met") nil)))
+    (and (pos-int-p tgt) (json/json-bool-p met) (eq (json/json-true-p met) (f64< ns (num-f64 tgt)))
+         (near-p (num-f64 (get-or m (cat q "_us") -1)) (f64/ ns 1000.0)))))
 
 ;; Validate all required operation keys inside one suite's `ops` map.
 (def- check-all-ops ((suite str) (ops (map str any)) (ks (list str))) -> bool !io
@@ -688,43 +714,46 @@
     ((check-op-entry suite (car ks) ops) (check-all-ops suite ops (cdr ks)))
     (t nil)))
 
-;; Validate one embedded footprint tier entry (`t0`, `t1`, `t1_enc`) has valid target fields.
+;; Annotate every measured footprint tier with its Section 6.2 targets.
+(def- annotate-fp ((fp (map str any))) -> (map str any)
+  (annotate-fp-tier (annotate-fp-tier (annotate-fp-tier fp "t0" 12288 16384) "t1" 131072 98304) "t1_enc" 393216 393216))
+
+;; True iff each `<k>_delta` of tier `tm` equals its `<k>_bytes` minus the baseline's.
+(def- deltas-ok-p ((tm (map str any)) (base (map str any)) (ks (list str))) -> bool
+  (or (null ks)
+      (let* ((bk (cat (car ks) "_bytes")) (x (get-or tm bk nil)) (y (get-or base bk nil)))
+        (and (fixnump x) (fixnump y) (fx> x 0) (equal (get-or tm (cat (car ks) "_delta") nil) (fx- x y)) (deltas-ok-p tm base (cdr ks))))))
+
+;; Validate one footprint tier (`t0`, `t1`, `t1_enc`): deltas follow from the byte counts, and targets and met flags from both.
 (def- check-fp-tier ((fp (map str any)) (k str)) -> bool !io
-  (if (or (not (has fp k)) (not (mapp (get fp k))))
-    (progn (print-err (cat "[FAIL] footprint missing tier " k)) nil)
-    (let* ((tm (get fp k))
-           (tgz (get-or tm "target_gz_bytes" 0))
-           (tmet (get-or tm "target_met" nil))
-           (gzd (get-or tm "wasm_gz_delta" -1))
-           (ttxt (get-or tm "target_text_bytes" 0))
-           (txtd (get-or tm "text_os_delta" -1))
-           (want (and (fx>= gzd 0) (fx<= gzd tgz) (fx>= txtd 0) (fx<= txtd ttxt)))
-           (ok (and (fixnump tgz) (fx> tgz 0)
-                    (fixnump ttxt) (fx> ttxt 0)
-                    (json/json-bool-p tmet)
-                    (eq (json/json-true-p tmet) want))))
-      (if ok t (progn (print-err (cat "[FAIL] footprint." k " failed target_gz_bytes/target_met check")) nil)))))
+  (let ((tm (get-or fp k nil)) (base (get-or fp "baseline" nil)))
+    (or (and (mapp tm) (mapp base) (deltas-ok-p tm base (list "elf" "text_all" "text_os" "text_user" "wasm" "wasm_gz"))
+             (equal (json/stringify (get (annotate-fp fp) k)) (json/stringify tm)))
+        (progn (print-err (cat "[FAIL] footprint." k " invalid")) nil))))
 
-;; True iff `m` is a {p50, p99} latency map with 0 < p50 <= p99.
-(def- s2-stat-ok-p ((m any)) -> bool
-  (and (mapp m) (has m "p50") (has m "p99")
-       (f64> (num-f64 (get m "p50")) 0.0) (not (f64< (num-f64 (get m "p99")) (num-f64 (get m "p50"))))))
+;; True iff `v` is a vector of one positive number per repeat.
+(def- repeat-vec-ok-p ((v any)) -> bool
+  (and (vecp v) (fx= (len v) (s2-repeat-count)) (all-pos-p v 0)))
 
-;; Validate one `s2_vs_c11_o3.leaves` entry: iterations, >= 20 samples, stats, ratio and <= 1x flag.
+;; True iff every element of `v` from `i` on is a positive number.
+(def- all-pos-p ((v (vec any)) (i i64)) -> bool
+  (or (fx>= i (len v)) (and (finite-pos-p (num-f64 (at v i))) (all-pos-p v (fx+ i 1)))))
+
+;; True iff a[i] <= b[i] for every index from `i` on.
+(def- ordered-p ((a (vec any)) (b (vec any)) (i i64)) -> bool
+  (or (fx>= i (len a)) (and (not (f64> (num-f64 (at a i)) (num-f64 (at b i)))) (ordered-p a b (fx+ i 1)))))
+
+;; Validate one `s2_vs_c11_o3.leaves` entry: counts, positive ordered repeats, and every derived field recomputed from them.
 (def- s2-leaf-ok-p ((lv (map str any)) (sp (vec str))) -> bool !io
-  (let ((m (get-or lv (at sp 0) nil)))
-    (if (and (mapp m) (s2-stat-ok-p (get-or m "s2_ns" nil)) (s2-stat-ok-p (get-or m "c11_o3_ns" nil)))
-      (let* ((s50 (num-f64 (get (get m "s2_ns") "p50")))
-             (c50 (num-f64 (get (get m "c11_o3_ns") "p50")))
-             (ratio (num-f64 (get-or m "s2_over_c11_p50" -1)))
-             (flag (get-or m "s2_le_1x_c11" nil))
-             (ok (and (fixnump (get-or m "iters" nil)) (fx= (get m "iters") (get (s2-iters) (at sp 2)))
-                      (fixnump (get-or m "samples" nil)) (fx>= (get m "samples") 20)
-                      (not (f64> (f64- ratio (stats/round2 (f64/ s50 c50))) 0.011))
-                      (not (f64< (f64- ratio (stats/round2 (f64/ s50 c50))) -0.011))
-                      (json/json-bool-p flag) (eq (json/json-true-p flag) (not (f64> s50 c50))))))
-        (if ok t (progn (print-err (cat "[FAIL] s2_vs_c11_o3.leaves." (at sp 0) " failed iters/samples/ratio/flag check")) nil)))
-      (progn (print-err (cat "[FAIL] s2_vs_c11_o3.leaves." (at sp 0) " missing or invalid s2_ns/c11_o3_ns")) nil))))
+  (let* ((m (get-or lv (at sp 0) nil)) (rp (if (mapp m) (get-or m "repeats" nil) nil)))
+    (or (and (mapp m) (mapp rp)
+             (fixnump (get-or m "iters" nil)) (fx= (get m "iters") (get (s2-iters) (at sp 2)))
+             (fixnump (get-or m "samples" nil)) (fx= (get m "samples") (s2-samples))
+             (repeat-vec-ok-p (get-or rp "s2_p50" nil)) (repeat-vec-ok-p (get-or rp "c11_p50" nil))
+             (repeat-vec-ok-p (get-or rp "s2_p99" nil)) (repeat-vec-ok-p (get-or rp "c11_p99" nil))
+             (ordered-p (get rp "s2_p50") (get rp "s2_p99") 0) (ordered-p (get rp "c11_p50") (get rp "c11_p99") 0)
+             (equal (json/stringify (s2-leaf-summary m)) (json/stringify m)))
+        (progn (print-err (cat "[FAIL] s2_vs_c11_o3.leaves." (at sp 0) " invalid")) nil))))
 
 ;; Validate every leaf entry of `lv` for `specs`.
 (def- s2-leaves-ok-p ((lv (map str any)) (specs (list (vec str)))) -> bool !io
@@ -743,7 +772,8 @@
            (hdr-ok (and (equal (get-or s2m "schema" "") "alienfs-s2-vs-c11-v1")
                         (equal (get-or s2m "s2_source" "") "bench/alien_os/alienfs_s2_leaves.aln")
                         (equal (get-or s2m "c_source" "") "bench/alien_os/alienfs_c_ref.c")
-                        (equal (get-or s2m "percentile_formula" "") "idx=(n-1)*num/den")))
+                        (equal (get-or s2m "percentile_formula" "") "idx=(n-1)*num/den")
+                        (json/json-true-p (get-or s2m "cpu_pinned" nil))))
            (mir-ok (and (mapp mir) (json/json-true-p (get-or mir "pass" nil))
                         (fx= (get-or mir "x86_64_fns" -1) nfn) (fx= (get-or mir "aarch64_fns" -1) nfn)
                         (fx= (get-or mir "unchecked_ops" -1) 0)))
@@ -753,9 +783,9 @@
                         (json/json-true-p (get-or par "s2_matches_c11" nil))
                         (json/json-true-p (get-or par "tampered_fixture_rejects" nil)))))
       (cond
-        ((not hdr-ok) (print-err "[FAIL] s2_vs_c11_o3 schema/source/percentile header invalid") nil)
-        ((not mir-ok) (print-err "[FAIL] s2_vs_c11_o3.mir_strict_unpriv must pass 7/7 x86-64 and AArch64 with 0 unchecked ops") nil)
-        ((not par-ok) (print-err "[FAIL] s2_vs_c11_o3.parity probes/negative_probes/booleans invalid") nil)
+        ((not hdr-ok) (print-err "[FAIL] s2_vs_c11_o3 header invalid") nil)
+        ((not mir-ok) (print-err "[FAIL] s2_vs_c11_o3.mir_strict_unpriv must pass 7/7 on both targets") nil)
+        ((not par-ok) (print-err "[FAIL] s2_vs_c11_o3.parity invalid") nil)
         ((not (mapp lv)) (print-err "[FAIL] s2_vs_c11_o3.leaves missing") nil)
         (t (s2-leaves-ok-p lv (s2-leaf-specs)))))))
 
@@ -770,55 +800,39 @@
 (def- finite-pos-p ((x f64)) -> bool
   (and (f64> x 0.0) (f64< x 1e18)))
 
-;; Return true iff rival measurement map m has finite positive p50_ns and positive sink.
-(def- rival-op-ok-p ((m any)) -> bool
-  (and (mapp m) (has m "p50_ns") (finite-pos-p (num-f64 (get m "p50_ns")))
-       (has m "sink") (fx> (get m "sink") 0)))
+;; Validate the `rivals_vs_sqlite3` section: an honest skip, or ratios that all recompute from the stored pairs, whose medians
+;; must also match the published records on both sides.
+(def- rivals-section-ok-p ((rm any) (nat (map str any))) -> bool !io
+  (or (and (mapp rm)
+           (if (has rm "status")
+             (and (equal rm (map "status" "skipped" "reason" (get-or rm "reason" ""))) (fx> (len (get-or rm "reason" "")) 0))
+             (let ((sm (get-or rm "sqlite3_mem" nil)) (sw (get-or rm "sqlite3_wal_sync_normal" nil)) (pp (get-or rm "pairs" nil)))
+               (and (equal (get-or rm "schema" "") "alienfs-rivals-sqlite3-v1") (mapp sm) (mapp sw) (mapp pp)
+                    (member (get-or rm "wal_dir_kind" "") (list "tmpfs" "disk")) (equal (get-or rm "samples" 0) 100)
+                    (pairs-ok-p (get-or pp "sqlite3_mem" nil) sm (sqlite-mem-ops) t)
+                    (pairs-ok-p (get-or pp "sqlite3_wal_sync_normal" nil) sw (sqlite-wal-ops) t)
+                    (pairs-ok-p (get-or pp "alienfs" nil) (car (flat-native (list nat))) (compared-ops) nil)
+                    (equal (json/stringify (rivals-compare rm)) (json/stringify rm))))))
+      (progn (print-err "[FAIL] rivals_vs_sqlite3 invalid") nil)))
 
-;; Validate required `rivals_vs_sqlite3` section (either honest skip or full matched SQLite3 telemetry).
-(def- rivals-section-ok-p ((rm any)) -> bool !io
-  (cond
-    ((not (mapp rm))
-     (progn (print-err "[FAIL] missing rivals_vs_sqlite3 section") nil))
-    ((equal (get-or rm "status" "") "skipped")
-     (fx> (len (get-or rm "reason" "")) 0))
-    (t
-     (let ((sm (get-or rm "sqlite3_mem" nil))
-           (sw (get-or rm "sqlite3_wal_sync_normal" nil))
-           (sp (get-or rm "speedup_vs_sqlite3" nil))
-           (ds (get-or rm "different_semantics_comparisons" nil))
-           (wk (get-or rm "wal_dir_kind" "")))
-       (and (equal (get-or rm "schema" "") "alienfs-rivals-sqlite3-v1")
-            (equal (get-or rm "c_source" "") "bench/alien_os/alienfs_rivals_c.c")
-            (or (equal wk "tmpfs") (equal wk "disk"))
-            (mapp sm) (mapp sw) (mapp sp) (mapp ds)
-            (rival-op-ok-p (get-or sm "hot_read_4k" nil))
-            (rival-op-ok-p (get-or sm "inline_put_1k" nil))
-            (rival-op-ok-p (get-or sm "snapshot_100obj_table_copy" nil))
-            (rival-op-ok-p (get-or sm "query_tag_100obj" nil))
-            (rival-op-ok-p (get-or sw "inline_put_1k" nil))
-            (rival-op-ok-p (get-or sw "wal_read_snapshot_100obj" nil))
-            (rival-op-ok-p (get-or sw "cold_reopen_100x1k" nil))
-            (finite-pos-p (num-f64 (get-or sp "hot_read_4k_vs_mem" 0.0)))
-            (finite-pos-p (num-f64 (get-or sp "inline_put_1k_vs_mem" 0.0)))
-            (finite-pos-p (num-f64 (get-or sp "snapshot_100obj_vs_wal_read_snap" 0.0)))
-            (finite-pos-p (num-f64 (get-or sp "volatile_read_snap_100obj_vs_wal_read_snap" 0.0)))
-            (finite-pos-p (num-f64 (get-or sp "query_tag_100obj_vs_mem" 0.0)))
-            (finite-pos-p (num-f64 (get-or sp "inline_put_1k_vs_wal_sync_normal" 0.0)))
-            (finite-pos-p (num-f64 (get-or ds "snapshot_100obj_vs_mem_table_copy" 0.0)))
-            (mapp (get-or rm "gap_analysis" nil)))))))
+;; True iff each op in `ks` has one positive p50 per pair in `pp`, and its published record in `ops` carries their median, a
+;; finite p99 no lower than that, and (when `sink` is set) proof that rows were really processed.
+(def- pairs-ok-p ((pp any) (ops (map str any)) (ks (list str)) (sink bool)) -> bool
+  (or (null ks)
+      (let ((v (if (mapp pp) (get-or pp (car ks) nil) nil)) (o (get-or ops (car ks) nil)))
+        (and (vecp v) (fx= (len v) (pair-count)) (all-pos-p v 0) (mapp o)
+             (f64= (vec-pct v 50) (num-f64 (get-or o "p50_ns" 0)))
+             (finite-pos-p (num-f64 (get-or o "p99_ns" 0))) (not (f64< (num-f64 (get o "p99_ns")) (num-f64 (get o "p50_ns"))))
+             (or (not sink) (fx> (get-or o "sink" 0) 0))
+             (pairs-ok-p pp ops (cdr ks) sink)))))
 
-;; Validate native `query_tag_100obj` auxiliary op (positive finite p50/p99 and exact 20-hit sink across 105x200 batches).
-(def- query-op-ok-p ((nat (map str any))) -> bool !io
-  (let ((q (get-or nat "query_tag_100obj" nil)))
-    (if (and (mapp q)
-             (finite-pos-p (num-f64 (get-or q "p50_ns" 0.0)))
-             (finite-pos-p (num-f64 (get-or q "p99_ns" 0.0)))
-             (fx= (get-or q "samples" 0) 100)
-             (fx= (get-or q "batch" 0) 200)
-             (fx= (get-or q "sink" 0) 420000))
-      t
-      (progn (print-err "[FAIL] native_x86_64_o2.query_tag_100obj missing or invalid") nil))))
+;; Validate the auxiliary native records with their exact batch sizes, sinks and populations.
+(def- aux-ok-p ((nat (map str any))) -> bool !io
+  (let ((q (get-or nat "query_tag_100obj" nil)) (v (get-or nat "volatile_read_snap_100obj" nil)) (r (get-or nat "replace_put_1k_108obj" nil)))
+    (or (and (check-op-entry "native" "query_tag_100obj" nat) (equal (get q "batch") 200) (equal (get q "sink") 420000)
+             (check-op-entry "native" "volatile_read_snap_100obj" nat) (equal (get v "batch") 2000) (equal (get v "sink") 6720000) (equal (get-or v "space_objects" 0) 100)
+             (record-ok-p r 1 nil) (equal (get-or r "space_objects" 0) 108))
+        (progn (print-err "[FAIL] native auxiliary record invalid") nil))))
 
 ;; Validate latency, footprint, wear and target invariants before rendering or publishing.
 (def- check-results-schema ((res-m (map str any)) (strict bool)) -> bool !io
@@ -850,47 +864,40 @@
       ((not (and (mapp fp) (check-fp-tier fp "t0") (check-fp-tier fp "t1") (check-fp-tier fp "t1_enc"))) nil)
       ((not (valid-bare-footprint fp strict)) (print-err "[FAIL] invalid or missing freestanding footprint records") nil)
       ((not t3-ok) (print-err "[FAIL] footprint.t3_wasm missing or invalid") nil)
-      ((not wear-ok) (print-err "[FAIL] durability_wear failed exact 100-commit/AOSB schema check") nil)
+      ((not wear-ok) (print-err "[FAIL] durability_wear failed its 100-commit check") nil)
       ((not (s2-section-ok-p (get-or res-m "s2_vs_c11_o3" nil))) nil)
-      ((not (query-op-ok-p nat)) nil)
-      ((not (rivals-section-ok-p (get-or res-m "rivals_vs_sqlite3" nil))) nil)
+      ((not (aux-ok-p nat)) nil)
+      ((not (rivals-section-ok-p (get-or res-m "rivals_vs_sqlite3" nil) nat)) nil)
       (t t))))
+
+;; True iff the SVG at `path` is well formed and byte-identical to `want`.
+(def- svg-current-p ((path str) (want str)) -> bool (!io !fs-ro)
+  (let ((got (read-file path)))
+    (cond ((not (svg-xml-valid-p got)) (print-err (cat "[FAIL] invalid SVG: " path)) nil)
+          ((not (equal want got)) (print-err (cat "[DRIFT] stale SVG: " path)) nil)
+          (t t))))
 
 ;; Verify JSON schema/targets/invariants plus well-formed XML, responsive dimensions, and byte-exact SVGs.
 (def- run-check ((strict bool)) -> i64 (!io !fs !fs-ro !exec !try)
   (let* ((raw (read-file "bench/alien_os/alienfs_results.json"))
          (res-m (parse-json-or-die raw "bench/alien_os/alienfs_results.json")))
-    (if (not (check-results-schema res-m strict))
-      1
-      (let* ((want-l (render-svg nil res-m))
-             (want-d (render-svg t res-m))
-             (got-l (read-file "bench/alien_os/alienfs_bench_light.svg"))
-             (got-d (read-file "bench/alien_os/alienfs_bench_dark.svg")))
-        (cond
-          ((not (svg-xml-valid-p got-l))
-           (print-err "[FAIL] bench/alien_os/alienfs_bench_light.svg failed XML/width/viewBox validation")
-           1)
-          ((not (svg-xml-valid-p got-d))
-           (print-err "[FAIL] bench/alien_os/alienfs_bench_dark.svg failed XML/width/viewBox validation")
-           1)
-          ((not (equal want-l got-l))
-           (print-err "[DRIFT] bench/alien_os/alienfs_bench_light.svg differs from alienfs_results.json")
-           1)
-          ((not (equal want-d got-d))
-           (print-err "[DRIFT] bench/alien_os/alienfs_bench_dark.svg differs from alienfs_results.json")
-           1)
-          ((null (sh/which "gcc"))
-           (print "[PASS-WITH-SKIPS] alienfs_results.json schema/targets/invariants & SVGs verified; live S2 vs C11 gate [SKIP]: gcc not found")
-           0)
-          (t
-           (let ((err (sh/with-temp-dir "alienfs_s2chk_"
-                        (lambda ((tdir str)) -> str (get (s2-live-gate tdir) "err")))))
-             (if (equal err "")
-               (progn
-                 (print "[PASS] alienfs_results.json schema/targets/invariants & alienfs_bench_{light,dark}.svg verified")
-                 (print "[PASS] s2_vs_c11_o3: Alien == C11 == S2 parity, negative + tamper probes, 7/7 x86-64 & AArch64 --strict-unpriv MIR")
-                 0)
-               (progn (print-err (cat "[FAIL] s2_vs_c11_o3 live gate: " err)) 1)))))))))
+    (cond
+      ((not (check-results-schema res-m strict)) 1)
+      ((not (and (svg-current-p "bench/alien_os/alienfs_bench_light.svg" (render-svg nil res-m))
+                 (svg-current-p "bench/alien_os/alienfs_bench_dark.svg" (render-svg t res-m))))
+       1)
+      ((null (sh/which "gcc"))
+       (print "[PASS-WITH-SKIPS] results and SVGs verified; S2 vs C11 gate [SKIP]: gcc not found")
+       0)
+      (t
+       (let ((err (sh/with-temp-dir "alienfs_s2chk_"
+                    (lambda ((tdir str)) -> str (get (s2-live-gate tdir) "err")))))
+         (if (equal err "")
+           (progn
+             (print "[PASS] alienfs_results.json and SVGs verified")
+             (print "[PASS] s2_vs_c11_o3: Alien == C11 == S2 parity, negative + tamper probes, 7/7 x86-64 & AArch64 --strict-unpriv MIR")
+             0)
+           (progn (print-err (cat "[FAIL] s2_vs_c11_o3 live gate: " err)) 1)))))))
 
 ;; Format one summary table line for operation `key`.
 (def- print-op-summary ((label str) (k str) (n-ops (map str any)) (w-ops (map str any))) -> i64 !io
@@ -958,6 +965,75 @@
 ;; ---------------------------------------------------------------------------
 ;; Typed Alien-S S2 vs C11 -O3 data-plane leaves (alienfs_s2_leaves.aln vs alienfs_c_ref.c)
 ;; ---------------------------------------------------------------------------
+
+;; Return per-CPU [id busy total] tick rows from /proc/stat text.
+(def- cpu-tick-rows ((lines (list str)) (acc (list (vec i64)))) -> (list (vec i64))
+  (if (null lines)
+    (reverse acc)
+    (let ((c (s/split-ws (s/trim (car lines)))))
+      (if (or (fx< (len c) 9) (not (s/starts-with (at c 0) "cpu")) (equal (at c 0) "cpu"))
+        (cpu-tick-rows (cdr lines) acc)
+        (let* ((num (lambda ((i i64)) -> i64 (int (at c i))))
+               (idle (fx+ (funcall num 4) (funcall num 5)))
+               (busy (fx+ (fx+ (fx+ (funcall num 1) (funcall num 2)) (funcall num 3))
+                          (fx+ (fx+ (funcall num 6) (funcall num 7)) (funcall num 8)))))
+          (cpu-tick-rows (cdr lines)
+            (cons (vec (int (sub (at c 0) 3 (len (at c 0)))) busy (fx+ busy idle)) acc)))))))
+
+;; Mark every CPU in the ranges `rs` (for example "0-3" and "8") as allowed.
+(def- add-cpu-ranges ((rs (list str)) (acc (map i64 bool))) -> (map i64 bool)
+  (if (null rs) acc
+    (let* ((e (s/split-str (s/trim (car rs)) "-")) (lo (int (car e))))
+      (add-cpu-ranges (cdr rs) (mark-cpus lo (if (null (cdr e)) lo (int (car (cdr e)))) acc)))))
+
+;; Mark CPUs lo..hi as allowed.
+(def- mark-cpus ((lo i64) (hi i64) (acc (map i64 bool))) -> (map i64 bool)
+  (if (fx> lo hi) acc (mark-cpus (fx+ lo 1) hi (put acc lo t))))
+
+;; Read this process's allowed CPUs from /proc/self/status lines.
+(def- allowed-cpus ((lines (list str))) -> (map i64 bool)
+  (cond ((null lines) (map))
+        ((s/starts-with (car lines) "Cpus_allowed_list:") (add-cpu-ranges (s/split-str (sub (car lines) 18 (len (car lines))) ",") (map)))
+        (t (allowed-cpus (cdr lines)))))
+
+;; Insert (busy . cpu) into ascending list `xs`, keeping at most `n` entries.
+(def- insert-top ((x (pair i64 i64)) (xs (list (pair i64 i64))) (n i64)) -> (list (pair i64 i64))
+  (cond ((fx<= n 0) nil)
+        ((null xs) (list x))
+        ((fx< (car x) (car (car xs))) (cons x (insert-top (car xs) (cdr xs) (fx- n 1))))
+        (t (cons (car xs) (insert-top x (cdr xs) (fx- n 1))))))
+
+;; One pass over two tick snapshots: the 5 least busy allowed CPUs, by busy per-mille.
+(def- least-busy ((a (list (vec i64))) (b (list (vec i64))) (ok (map i64 bool)) (top (list (pair i64 i64)))) -> (list (pair i64 i64))
+  (if (or (null a) (null b)) top
+    (let* ((x (car a)) (y (car b)) (dt (fx- (at y 2) (at x 2))))
+      (least-busy (cdr a) (cdr b) ok
+        (if (and (fx= (at x 0) (at y 0)) (has ok (at x 0)) (fx> dt 0))
+          (insert-top (cons (fx/ (fx* 1000 (fx- (at y 1) (at x 1))) dt) (at x 0)) top 5) top)))))
+
+;; Time a fixed coreutils checksum on each candidate CPU and return the fastest (-1 if none can be bound).
+(def- calibrated-cpu ((top (list (pair i64 i64))) (best i64) (best-ns i64)) -> i64 (!io !exec)
+  (if (null top) best
+    (let* ((cpu (cdr (car top))) (t0 (sys-time-ns))
+           (r (sh/exec-cmd (list "taskset" "-c" (str cpu) "sha256sum" "build/alien-compiler") ""))
+           (dt (fx- (sys-time-ns) t0)))
+      (if (and (fx= (at r 0) 0) (or (fx< best 0) (fx< dt best-ns)))
+        (calibrated-cpu (cdr top) cpu dt)
+        (calibrated-cpu (cdr top) best best-ns)))))
+
+;; Lines of a /proc file, read by a child so no size is assumed.
+(def- proc-lines ((path str)) -> (list str) !exec
+  (s/split-lines (at (sh/exec-cmd (list "cat" path) "") 1)))
+
+;; Return an argv prefix binding a child to one lightly loaded CPU, failing when none can be bound. Idle vCPUs can still share a
+;; busy physical core, so the 5 least busy over 200 ms are ranked by unrelated checksum work, never by a benchmark result.
+(def- pinned-cpu-prefix () -> (list str) (!io !exec)
+  (let* ((ok (allowed-cpus (proc-lines "/proc/self/status")))
+         (a (cpu-tick-rows (proc-lines "/proc/stat") nil))
+         (_ (sh/exec-cmd (list "sleep" "0.2") ""))
+         (b (cpu-tick-rows (proc-lines "/proc/stat") nil))
+         (cpu (calibrated-cpu (least-busy a b ok nil) -1 0)))
+    (if (fx>= cpu 0) (list "taskset" "-c" (str cpu)) (error "no CPU could be bound"))))
 
 ;; Batch sizes shared by the S2 *_bench leaves and alienfs_c_ref.c (checked against its parity JSON).
 (def- s2-iters () -> (map str i64)
@@ -1488,149 +1564,287 @@
          "mir_x64" mx "mir_a64" ma "unchecked" unchecked
          "probes" (len (map-keys want)) "neg_probes" (len (s2-neg-keys)))))
 
-;; Prepend `k` S2 ELF per-op samples (elapsed ns / iters) to `acc`.
-(def- s2-elf-samples ((elf str) (fix str) (k i64) (n i64) (acc (list f64))) -> (list f64) !exec
-  (if (fx<= k 0) acc
-    (let* ((r (sh/exec-cmd (list elf) fix))
-           (el (if (fx= (at r 0) 0) (string-to-number (s/trim (at r 1))) -1)))
-      (if (not (and (fixnump el) (fx> el 0)))
-        (error (cat "S2 leaf ELF failed (" elf "): exit " (str (at r 0))))
-        (s2-elf-samples elf fix (fx- k 1) n (cons (f64/ (f64 el) (f64 n)) acc))))))
+;; Rounds and per-round samples of each S2/C11 leaf; every sample is one fresh process on each side.
+;; All samples of a round share one CPU, so host preemption arrives in clusters and p99 (11th worst of 1,000) varies
+;; between runs. The rounds are therefore split into repeats, each with its own p99, and a verdict needs all to agree.
+(def- s2-repeat-count () -> i64 5)
+(def- s2-round-count () -> i64 125)
+(def- s2-round-samples () -> i64 8)
 
-;; Append parsed JSON f64 samples `v` to `acc`.
-(def- json-f64s ((v any) (i i64) (acc (list f64))) -> (list f64)
-  (if (fx>= i (len v)) acc (json-f64s v (fx+ i 1) (cons (f64 (at v i)) acc))))
+;; Run one fresh S2 leaf process (untimed warm-up batch, then one timed batch) and return ns/op.
+(def- s2-sample ((pre (list str)) (elf str) (fix str) (n i64)) -> f64 !exec
+  (let* ((r (sh/exec-cmd (append pre (list elf)) fix))
+         (el (if (fx= (at r 0) 0) (string-to-number (s/trim (at r 1))) -1)))
+    (if (and (fixnump el) (fx> el 0))
+      (f64/ (f64 el) (f64 n))
+      (error (cat "S2 leaf ELF failed (" elf "): exit " (str (at r 0)))))))
 
-;; Prepend 4 fresh-process S2 samples of every leaf in `specs` to `st`.
-(def- s2-round-s2 ((specs (list (vec str))) (tdir str) (fix str) (st (map str (list f64)))) -> (map str (list f64)) !exec
+;; Run one fresh C11 leaf process with the same warm-up and timed batch shape and return ns/op.
+(def- c11-sample ((pre (list str)) (gate (map str any)) (leaf str)) -> f64 !exec
+  (let* ((r (sh/exec-cmd (append pre (list (get gate "cbin") "--fixture" (get gate "fix_path")
+                                           "--only" leaf "--samples" "1" "--raw")) ""))
+         (p (if (fx= (at r 0) 0) (json/parse (s/trim (at r 1))) (error (cat "C11 bench failed: " (at r 2))))))
+    (if (not (car p)) (error "C11 bench JSON parse failed")
+      (let ((v (f64 (at (get (cdr p) leaf) 0)))) (if (f64> v 0.0) v (error (cat "C11 leaf time not positive: " leaf)))))))
+
+;; Prepend `k` alternating S2/C11 samples of leaf `sp` to `st`, swapping which side runs first each time (`flip` sets the first).
+(def- s2-leaf-samples ((k i64) (flip i64) (sp (vec str)) (pre (list str)) (gate (map str any)) (tdir str)
+                       (st (map str (list f64)))) -> (map str (list f64)) !exec
+  (if (fx<= k 0) st
+    (let* ((leaf (at sp 0)) (sk (cat "s2_" leaf)) (ck (cat "c_" leaf))
+           (elf (sh/path-join tdir (at sp 1))) (n (get (s2-iters) (at sp 2)))
+           (c-first (fx= (fxand (fx+ k flip) 1) 0))
+           (c0 (if c-first (c11-sample pre gate leaf) 0.0))
+           (s1 (s2-sample pre elf (get gate "fix") n))
+           (c1 (if c-first c0 (c11-sample pre gate leaf))))
+      (s2-leaf-samples (fx- k 1) flip sp pre gate tdir
+        (put (put st sk (cons s1 (get-or st sk nil))) ck (cons c1 (get-or st ck nil)))))))
+
+;; Sample every leaf in `specs` once per round on that round's CPU.
+(def- s2-round ((specs (list (vec str))) (flip i64) (pre (list str)) (gate (map str any)) (tdir str)
+                (st (map str (list f64)))) -> (map str (list f64)) !exec
   (if (null specs) st
-    (let* ((sp (car specs)) (k (cat "s2_" (at sp 0))))
-      (s2-round-s2 (cdr specs) tdir fix
-        (put st k (s2-elf-samples (sh/path-join tdir (at sp 1)) fix 4 (get (s2-iters) (at sp 2)) (get-or st k nil)))))))
+    (s2-round (cdr specs) flip pre gate tdir (s2-leaf-samples (s2-round-samples) flip (car specs) pre gate tdir st))))
 
-;; Prepend the C11 raw samples of every leaf in `specs` (from parsed bench JSON `cm`) to `st`.
-(def- s2-round-c ((specs (list (vec str))) (cm (map str any)) (st (map str (list f64)))) -> (map str (list f64))
-  (if (null specs) st
-    (let ((k (cat "c_" (at (car specs) 0))))
-      (s2-round-c (cdr specs) cm (put st k (json-f64s (get cm (at (car specs) 0)) 0 (get-or st k nil)))))))
-
-;; Run `r` interleaved rounds (4 runs of every S2 ELF, then 4 C11 samples per leaf) into `st`.
-(def- s2-rounds ((r i64) (gate (map str any)) (tdir str) (st (map str (list f64)))) -> (map str (list f64)) !exec
+;; Run `r` rounds, each on a freshly chosen CPU that both sides of every leaf share; odd rounds start with the other side.
+(def- s2-rounds ((r i64) (gate (map str any)) (tdir str) (st (map str (list f64)))) -> (map str (list f64)) (!io !fs-ro !exec)
   (if (fx<= r 0) st
-    (let* ((st1 (s2-round-s2 (s2-leaf-specs) tdir (get gate "fix") st))
-           (cr (sh/exec-cmd (list (get gate "cbin") "--fixture" (get gate "fix_path") "--samples" "4" "--raw") ""))
-           (cp (if (fx= (at cr 0) 0) (json/parse (s/trim (at cr 1))) (error (cat "C11 bench failed: " (at cr 2)))))
-           (cm (if (car cp) (cdr cp) (error "C11 bench JSON parse failed"))))
-      (s2-rounds (fx- r 1) gate tdir (s2-round-c (s2-leaf-specs) cm st1)))))
+    (s2-rounds (fx- r 1) gate tdir (s2-round (s2-leaf-specs) (fxand r 1) (pinned-cpu-prefix) gate tdir st))))
 
-;; Build one leaf's S2 vs C11 result map from raw samples.
-(def- s2-leaf-result ((sp (vec str)) (st (map str (list f64)))) -> (map str any)
-  (let* ((ss (stats/sort-f64 (get st (cat "s2_" (at sp 0)))))
-         (cs (stats/sort-f64 (get st (cat "c_" (at sp 0)))))
-         (s50 (stats/round2 (stats/pct-f64 ss 50 100))) (c50 (stats/round2 (stats/pct-f64 cs 50 100))))
-    (map "iters" (get (s2-iters) (at sp 2)) "samples" (len ss)
-         "s2_ns" (map "p50" s50 "p99" (stats/round2 (stats/pct-f64 ss 99 100)))
-         "c11_o3_ns" (map "p50" c50 "p99" (stats/round2 (stats/pct-f64 cs 99 100)))
-         "s2_over_c11_p50" (stats/round2 (f64/ s50 (if (f64> c50 0.0) c50 1.0)))
-         "s2_le_1x_c11" (jbool (not (f64> s50 c50))))))
+;; Run `k` full repeats and return each one's raw samples.
+(def- s2-repeats ((k i64) (gate (map str any)) (tdir str) (acc (list (map str (list f64))))) -> (list (map str (list f64))) (!io !fs-ro !exec)
+  (if (fx<= k 0) (reverse acc)
+    (s2-repeats (fx- k 1) gate tdir (cons (s2-rounds (s2-round-count) gate tdir (map)) acc))))
+
+;; Value at 0-based rank `k` of `xs` in ascending order, by three-way quickselect (expected linear time, no full sort).
+(def- rank-f64 ((xs (list f64)) (k i64)) -> f64
+  (let ((p (nth (fx/ (len xs) 2) xs)))
+    (bind (lo n-lo n-eq hi) (split-at-pivot xs p nil 0 0 nil)
+      (cond ((fx< k n-lo) (rank-f64 lo k))
+            ((fx< k (fx+ n-lo n-eq)) p)
+            (t (rank-f64 hi (fx- k (fx+ n-lo n-eq))))))))
+
+;; Split `xs` into values below, equal to and above `p`.
+(def- split-at-pivot ((xs (list f64)) (p f64) (lo (list f64)) (n-lo i64) (n-eq i64) (hi (list f64))) -> (values (list f64) i64 i64 (list f64))
+  (cond ((null xs) (values lo n-lo n-eq hi))
+        ((f64< (car xs) p) (split-at-pivot (cdr xs) p (cons (car xs) lo) (fx+ n-lo 1) n-eq hi))
+        ((f64> (car xs) p) (split-at-pivot (cdr xs) p lo n-lo n-eq (cons (car xs) hi)))
+        (t (split-at-pivot (cdr xs) p lo n-lo (fx+ n-eq 1) hi))))
+
+;; Percentile `p` of `xs` with the shared index rule (n-1)*p/100.
+(def- list-pct ((xs (list f64)) (p i64)) -> f64
+  (rank-f64 xs (fx/ (fx* (fx- (len xs) 1) p) 100)))
+
+;; Percentile `p` of one side's samples for key `k` in every repeat.
+(def- repeat-pcts ((reps (list (map str (list f64)))) (k str) (p i64) (acc (vec f64))) -> (vec f64)
+  (if (null reps) acc (repeat-pcts (cdr reps) k p (vec-push acc (list-pct (get (car reps) k) p)))))
+
+;; Count repeats where `a` is strictly below `b`.
+(def- strict-wins ((a (vec any)) (b (vec any)) (i i64) (n i64)) -> i64
+  (if (fx>= i (len a)) n (strict-wins a b (fx+ i 1) (if (f64< (num-f64 (at a i)) (num-f64 (at b i))) (fx+ n 1) n))))
+
+;; "ahead" or "behind" only when every repeat strictly agrees; anything else, ties included, is "inconclusive".
+(def- s2-verdict ((s (vec any)) (c (vec any))) -> str
+  (cond ((fx= (strict-wins s c 0 0) (len s)) "ahead") ((fx= (strict-wins c s 0 0) (len s)) "behind") (t "inconclusive")))
+
+;; Build one leaf's S2 vs C11 result map from per-repeat percentiles; each headline value is the median over repeats.
+(def- s2-leaf-result ((sp (vec str)) (reps (list (map str (list f64))))) -> (map str any)
+  (let* ((sk (cat "s2_" (at sp 0))) (ck (cat "c_" (at sp 0)))
+         (rp (map "s2_p50" (repeat-pcts reps sk 50 (vec)) "c11_p50" (repeat-pcts reps ck 50 (vec))
+                  "s2_p99" (repeat-pcts reps sk 99 (vec)) "c11_p99" (repeat-pcts reps ck 99 (vec)))))
+    (s2-leaf-summary (map "iters" (get (s2-iters) (at sp 2)) "samples" (s2-samples) "repeats" rp))))
+
+;; Samples per side of each leaf over all repeats.
+(def- s2-samples () -> i64 (fx* (s2-repeat-count) (fx* (s2-round-count) (s2-round-samples))))
+
+;; Add every derived field to leaf map `m`, computed only from its stored repeats.
+(def- s2-leaf-summary ((m (map str any))) -> (map str any)
+  (let* ((rp (get m "repeats")) (s5 (get rp "s2_p50")) (c5 (get rp "c11_p50")) (s9 (get rp "s2_p99")) (c9 (get rp "c11_p99"))
+         (s50 (vec-pct s5 50)) (c50 (vec-pct c5 50)))
+    (put (put (put (put (put (put m "s2_ns" (map "p50" s50 "p99" (vec-pct s9 50))) "c11_o3_ns" (map "p50" c50 "p99" (vec-pct c9 50)))
+                        "s2_over_c11_p50" (stats/round2 (f64/ s50 c50)))
+                   "s2_le_1x_c11" (jbool (not (f64> s50 c50))))
+              "p50_verdict" (s2-verdict s5 c5))
+         "p99_verdict" (s2-verdict s9 c9))))
 
 ;; Collect per-leaf result maps for `specs` into `m`.
-(def- s2-leaf-results ((specs (list (vec str))) (st (map str (list f64))) (m (map str any))) -> (map str any)
+(def- s2-leaf-results ((specs (list (vec str))) (reps (list (map str (list f64)))) (m (map str any))) -> (map str any)
   (if (null specs) m
-    (s2-leaf-results (cdr specs) st (put m (at (car specs) 0) (s2-leaf-result (car specs) st)))))
+    (s2-leaf-results (cdr specs) reps (put m (at (car specs) 0) (s2-leaf-result (car specs) reps)))))
 
-;; Safe ratio `num / den` failing loudly if `den` is non-positive or non-finite.
-(def- strict-ratio ((label str) (num f64) (den f64)) -> f64
-  (if (not (and (finite-pos-p num) (finite-pos-p den)))
-    (error (cat "alienfs_rivals: invalid non-positive/non-finite metric for " label))
-    (stats/round2 (f64/ num den))))
+;; Ratio `num / den`, failing if either side is non-positive or non-finite.
+(def- strict-ratio ((num f64) (den f64)) -> f64
+  (if (and (finite-pos-p num) (finite-pos-p den)) (stats/round2 (f64/ num den)) (error "invalid metric")))
 
-;; Compile and run honest matched-workload SQLite3 rival benchmarks; only missing gcc or libsqlite3 skips.
-(def- run-rivals-vs-sqlite3 ((n-ops (map str any)) (afs-q-ns f64) (afs-vrs-ns f64)) -> (map str any) (!io !fs !fs-ro !exec !try)
-  (let* ((gcc-bin (sh/which "gcc"))
-         (cd (sh/cwd))
-         (c-src (if (null cd) "bench/alien_os/alienfs_rivals_c.c" (sh/path-join cd "bench/alien_os/alienfs_rivals_c.c"))))
-    (if (null gcc-bin)
-      (progn
-        (print-err "[SKIP] alienfs_rivals: gcc not found")
-        (map "status" "skipped" "reason" "gcc not found"))
-      (sh/with-temp-dir "alienfs_rivals_"
-        (lambda ((tdir str)) -> (map str any)
-          (let* ((probe-c (sh/path-join tdir "probe_sql.c"))
-                 (probe-bin (sh/path-join tdir "probe_sql"))
-                 (_ (write-file probe-c "#include <sqlite3.h>\nint main(void){return sqlite3_libversion()==0;}\n"))
-                 (pr (sh/exec-cmd (list gcc-bin probe-c "-lsqlite3" "-o" probe-bin) ""))
-                 (perr (at pr 2)))
-            (if (not (fx= (at pr 0) 0))
-              (if (or (s/contains perr "sqlite3.h") (s/contains perr "lsqlite3"))
-                (progn
-                  (print-err "[SKIP] alienfs_rivals: libsqlite3 not found")
-                  (map "status" "skipped" "reason" "libsqlite3 development headers/library not found"))
-                (error (cat "alienfs_rivals: toolchain probe failed (not missing libsqlite3): " perr)))
-              (let* ((rbin (sh/path-join tdir "alienfs_rivals"))
-                     (rc (sh/exec-cmd (list gcc-bin "-O3" "-std=c11" "-Wall" "-Wextra" "-Werror"
-                                            c-src "-lsqlite3" "-o" rbin) "")))
-                (if (not (fx= (at rc 0) 0))
-                  (error (cat "alienfs_rivals_c.c compile failed: " (at rc 2)))
-                  (let ((rr (sh/exec-cmd (list rbin "--samples" "100") "")))
-                    (if (not (fx= (at rr 0) 0))
-                      (error (cat "alienfs_rivals execution failed (exit " (str (at rr 0)) "): " (at rr 2)))
-                      (let* ((m (parse-json-or-die (s/trim (at rr 1)) "alienfs_rivals JSON"))
-                             (sm (get m "sqlite3_mem")) (sw (get m "sqlite3_wal_sync_normal"))
-                             (afs-rd (op-p50-ns n-ops "op3_hot_blob_read_4k"))
-                             (afs-cold (op-p50-ns n-ops "op6_cold_blob_read_4k"))
-                             (afs-put (op-p50-ns n-ops "op7_inline_put_1k"))
-                             (afs-sn (op-p50-ns n-ops "op8_snapshot_100obj"))
-                             (afs-rep (op-p50-ns n-ops "op9_replay_100x1k"))
-                             (sq-rd (num-f64 (get (get sm "hot_read_4k") "p50_ns")))
-                             (sq-mput (num-f64 (get (get sm "inline_put_1k") "p50_ns")))
-                             (sq-sn-cp (num-f64 (get (get sm "snapshot_100obj_table_copy") "p50_ns")))
-                             (sq-q (num-f64 (get (get sm "query_tag_100obj") "p50_ns")))
-                             (sq-wput (num-f64 (get (get sw "inline_put_1k") "p50_ns")))
-                             (sq-wsnap (num-f64 (get (get sw "wal_read_snapshot_100obj") "p50_ns")))
-                             (sq-wrep (num-f64 (get (get sw "cold_reopen_100x1k") "p50_ns")))
-                             (wk (get-or m "wal_dir_kind" "disk"))
-                             (q-per-hit (f64/ afs-q-ns 20.0)))
-                        (put (put (put (put (put (put (put (put m "c_source" "bench/alien_os/alienfs_rivals_c.c")
-                                                           "c_flags" "-O3 -std=c11 -lsqlite3")
-                                                      "alienfs_query_tag_100obj_p50_ns" (stats/round2 afs-q-ns))
-                                                 "alienfs_volatile_read_snap_100obj_p50_ns" (stats/round2 afs-vrs-ns))
-                                            "method_note"
-                                            (cat "AlienFS runs on 4 KiB sparse RAM backend (no-op flush) with SHA-256 + Radix-16 Merkle + CRC-32C + dual-mirror AOSB + Proven Access; SQLite3 :memory: runs in-RAM without cryptographic hashing; SQLite3 WAL (synchronous=NORMAL, no per-commit fsync) runs on " wk " with 100 samples each. Both dual-mirror AOSB-encoded CoW snapshot (snapshot_100obj, volatile sparse RAM readback) and opaque volatile O(1) CoW metadata ReadView pin (volatile_read_snap_100obj, zero media write; rows queried via Root-13/PolicyFloor/Root-9 os-fs-query-exec-on-view) are reported against SQLite3 prepared WAL read-mark acquisition (BEGIN / SELECT 1 LIMIT 1 / COMMIT). SQLite3 100-row table copy is reported separately under different_semantics_comparisons."))
-                                       "speedup_vs_sqlite3"
-                                       (map "hot_read_4k_vs_mem" (strict-ratio "hot_read_4k_vs_mem" sq-rd afs-rd)
-                                            "inline_put_1k_vs_mem" (strict-ratio "inline_put_1k_vs_mem" sq-mput afs-put)
-                                            "snapshot_100obj_vs_wal_read_snap" (strict-ratio "snapshot_100obj_vs_wal_read_snap" sq-wsnap afs-sn)
-                                            "volatile_read_snap_100obj_vs_wal_read_snap" (strict-ratio "volatile_read_snap_100obj_vs_wal_read_snap" sq-wsnap afs-vrs-ns)
-                                            "query_tag_100obj_vs_mem" (strict-ratio "query_tag_100obj_vs_mem" sq-q afs-q-ns)
-                                            "inline_put_1k_vs_wal_sync_normal" (strict-ratio "inline_put_1k_vs_wal_sync_normal" sq-wput afs-put)))
-                                  "different_semantics_comparisons"
-                                  (map "snapshot_100obj_vs_mem_table_copy" (strict-ratio "snapshot_100obj_vs_mem_table_copy" sq-sn-cp afs-sn)
-                                       "snapshot_table_copy_note" "AlienFS pins O(1) Merkle root vs SQLite3 INSERT...SELECT materializing 100 rows"
-                                       "replay_100x1k_vs_wal_reopen_note"
-                                       (cat "AlienFS verifies 100 SHA-256 CIDs + Radix-16 Merkle roots + CRC-32C (" (stats/fmt2 (f64/ afs-rep 1000000.0))
-                                            " ms) vs SQLite3 post-close checkpointed reopen + B-tree integrity_check without cryptographic hashing (" (stats/fmt2 (f64/ sq-wrep 1000000.0)) " ms)")))
-                             "gap_analysis"
-                             (map "inline_put_1k_vs_mem"
-                                  (cat "Measured live run: op7_inline_put_1k=" (stats/fmt2 (f64/ afs-put 1000.0)) " us (op8 dual-mirror AOSB publish=" (stats/fmt2 (f64/ afs-sn 1000.0)) " us, op6 single cold SHA-256 read=" (stats/fmt2 (f64/ afs-cold 1000.0)) " us) vs unhashed SQLite3 :memory: insert=" (stats/fmt2 (f64/ sq-mput 1000.0)) " us and SQLite3 WAL=" (stats/fmt2 (f64/ sq-wput 1000.0)) " us; AlienFS performs 3x SHA-256 (BlobRef leaf + ObjectMeta + SpaceRoot) + AOSLOG1 CRC-32C + 3x 4 KiB CoW page splice + dual-mirror AOSB readback verification.")
-                                  "query_tag_100obj_vs_mem"
-                                  (cat "Measured live run: query_tag_100obj=" (stats/fmt2 (f64/ afs-q-ns 1000.0)) " us (" (stats/fmt2 q-per-hit) " ns/hit across 20 matching rows with pre-sorted postings, Root-13 visibility, PolicyFloor overlay, and Root-9 HWM provenance merge) vs unverified SQLite3 :memory: B-tree index scan=" (stats/fmt2 (f64/ sq-q 1000.0)) " us.")))))))))))))))
+;; Compile the SQLite3 rival into `tdir`; returns (path . "") or (nil . skip-reason). Only missing gcc or libsqlite3 skips.
+(def- build-rivals ((tdir str)) -> (pair (? str) str) (!io !fs !fs-ro !exec)
+  (let ((gcc-bin (sh/which "gcc")))
+    (if (null gcc-bin) (cons nil "gcc not found")
+      (let* ((probe-c (sh/path-join tdir "probe_sql.c"))
+             (_ (write-file probe-c "#include <sqlite3.h>\nint main(void){return sqlite3_libversion()==0;}\n"))
+             (pr (sh/exec-cmd (list gcc-bin probe-c "-lsqlite3" "-o" (sh/path-join tdir "probe_sql")) ""))
+             (perr (at pr 2)))
+        (if (not (fx= (at pr 0) 0))
+          (if (or (s/contains perr "sqlite3.h") (s/contains perr "lsqlite3"))
+            (cons nil "libsqlite3 not found")
+            (error (cat "alienfs_rivals: probe failed: " perr)))
+          (let* ((rbin (sh/path-join tdir "alienfs_rivals"))
+                 (rc (sh/exec-cmd (list gcc-bin "-O3" "-std=c11" "-Wall" "-Wextra" "-Werror"
+                                        "bench/alien_os/alienfs_rivals_c.c" "-lsqlite3" "-o" rbin) "")))
+            (if (fx= (at rc 0) 0) (cons rbin "") (error (cat "alienfs_rivals build failed: " (at rc 2))))))))))
 
-;; Run the live gate plus 10 interleaved timing rounds and return the `s2_vs_c11_o3` JSON section.
+;; Run the prebuilt rival on the CPU prefix `pre` and return its JSON text, or "" when it was skipped.
+(def- run-rivals ((pre (list str)) (rbin (? str))) -> str !exec
+  (if (null rbin) ""
+    (let ((rr (sh/exec-cmd (append pre (list rbin "--samples" "100")) "")))
+      (if (fx= (at rr 0) 0) (s/trim (at rr 1))
+        (error (cat "alienfs_rivals execution failed (exit " (str (at rr 0)) "): " (at rr 2)))))))
+
+;; Number of AlienFS/SQLite3 pairs; odd, so every median is a value that was measured.
+(def- pair-count () -> i64 15)
+
+;; Run `k` pairs, each on a freshly chosen CPU with both sides back to back, swapping who starts; each result is
+;; (native . SQLite3) whatever the order, with "" for a skipped SQLite3.
+(def- run-pairs ((k i64) (nbin str) (rbin (? str)) (acc (list (pair str str)))) -> (list (pair str str)) (!io !exec)
+  (if (fx<= k 0) (reverse acc)
+    (let* ((pre (pinned-cpu-prefix)) (sql-first (fx= (fxand k 1) 0))
+           (r0 (if sql-first (run-rivals pre rbin) ""))
+           (nr (sh/exec-cmd (append pre (list nbin "--native-worker")) ""))
+           (rv (if sql-first r0 (run-rivals pre rbin))))
+      (if (fx= (at nr 0) 0)
+        (run-pairs (fx- k 1) nbin rbin (cons (cons (s/trim (at nr 1)) rv) acc))
+        (error (cat "native -O2 worker failed: " (at nr 1) (at nr 2)))))))
+
+;; One side of every pair: the native worker's text when `first`, otherwise SQLite3's.
+(def- pair-side ((ps (list (pair str str))) (first bool)) -> (list str)
+  (if (null ps) nil (cons (if first (car (car ps)) (cdr (car ps))) (pair-side (cdr ps) first))))
+
+;; Collect op `k`'s record from every map in `ms`.
+(def- op-records ((ms (list (map str any))) (k str)) -> (list (map str any))
+  (if (null ms) nil (cons (get (car ms) k) (op-records (cdr ms) k))))
+
+;; p50 of every record.
+(def- record-p50s ((rs (list (map str any))) (acc (vec f64))) -> (vec f64)
+  (if (null rs) acc (record-p50s (cdr rs) (vec-push acc (num-f64 (get (car rs) "p50_ns"))))))
+
+;; Copy the numbers of `v` into a list.
+(def- num-list ((v (vec any)) (i i64)) -> (list f64)
+  (if (fx>= i (len v)) nil (cons (num-f64 (at v i)) (num-list v (fx+ i 1)))))
+
+;; Percentile `p` of the numbers in `v`.
+(def- vec-pct ((v (vec any)) (p i64)) -> f64
+  (list-pct (num-list v 0) p))
+
+;; First record whose p50 is `x`.
+(def- record-at ((rs (list (map str any))) (x f64)) -> (map str any)
+  (if (or (null (cdr rs)) (f64= (num-f64 (get (car rs) "p50_ns")) x)) (car rs) (record-at (cdr rs) x)))
+
+;; For each op in `ks`, keep the whole record with the median p50 across `ms`.
+(def- median-ops ((ks (list str)) (ms (list (map str any))) (m (map str any))) -> (map str any)
+  (if (null ks) m
+    (let ((rs (op-records ms (car ks))))
+      (median-ops (cdr ks) ms (put m (car ks) (record-at rs (vec-pct (record-p50s rs (vec)) 50)))))))
+
+;; For each op in `ks`, list its p50 in every pair, in run order.
+(def- pair-p50s ((ks (list str)) (ms (list (map str any))) (m (map str any))) -> (map str any)
+  (if (null ks) m (pair-p50s (cdr ks) ms (put m (car ks) (record-p50s (op-records ms (car ks)) (vec))))))
+
+;; Take section `k` of every map.
+(def- sections ((ms (list (map str any))) (k str)) -> (list (map str any))
+  (if (null ms) nil (cons (get (car ms) k) (sections (cdr ms) k))))
+
+;; Combine the native workers' results into one section of median-p50 records.
+(def- merge-native ((ms (list (map str any)))) -> (map str any)
+  (let ((aux (list "query_tag_100obj" "volatile_read_snap_100obj" "replace_put_1k_108obj")))
+    (put (median-ops aux ms (map "target" (get (car ms) "target")))
+         "ops" (median-ops (required-op-keys) (sections ms "ops") (map)))))
+
+;; Flatten one native section so every compared op sits at the top level.
+(def- flat-native ((ms (list (map str any)))) -> (list (map str any))
+  (if (null ms) nil
+    (let ((m (car ms)))
+      (cons (put (put (put (get m "ops") "query_tag_100obj" (get m "query_tag_100obj")) "volatile_read_snap_100obj" (get m "volatile_read_snap_100obj"))
+                 "replace_put_1k_108obj" (get m "replace_put_1k_108obj"))
+            (flat-native (cdr ms))))))
+
+;; Parse every JSON text in one side of the pairs.
+(def- parse-all ((xs (list str)) (what str)) -> (list (map str any))
+  (if (null xs) nil (cons (parse-json-or-die (car xs) what) (parse-all (cdr xs) what))))
+
+;; Compared ratios: (result-section name alien-op sqlite-section sqlite-op).
+(def- ratio-specs () -> (list (vec str))
+  (let ((sp "speedup_vs_sqlite3") (ds "different_semantics_comparisons") (me "sqlite3_mem") (wa "sqlite3_wal_sync_normal"))
+    (list (vec sp "hot_read_4k_vs_mem" "op3_hot_blob_read_4k" me "hot_read_4k")
+          (vec sp "replace_put_1k_vs_mem" "replace_put_1k_108obj" me "inline_put_1k")
+          (vec sp "replace_put_1k_vs_wal_sync_normal" "replace_put_1k_108obj" wa "inline_put_1k")
+          (vec sp "snapshot_100obj_vs_wal_read_snap" "op8_snapshot_100obj" wa "wal_read_snapshot_100obj")
+          (vec sp "volatile_read_snap_100obj_vs_wal_read_snap" "volatile_read_snap_100obj" wa "wal_read_snapshot_100obj")
+          (vec sp "query_tag_100obj_vs_mem" "query_tag_100obj" me "query_tag_100obj")
+          (vec ds "first_create_1k_vs_mem" "op7_inline_put_1k" me "inline_put_1k")
+          (vec ds "first_create_1k_vs_wal_sync_normal" "op7_inline_put_1k" wa "inline_put_1k")
+          (vec ds "snapshot_100obj_vs_mem_table_copy" "op8_snapshot_100obj" me "snapshot_100obj_table_copy")
+          (vec ds "replay_100x1k_vs_wal_reopen" "op9_replay_100x1k" wa "cold_reopen_100x1k"))))
+
+;; SQLite3 / AlienFS time for every pair, rounded.
+(def- pair-ratios ((sq (vec any)) (al (vec any)) (i i64) (acc (vec f64))) -> (vec f64)
+  (if (fx>= i (len al)) acc
+    (pair-ratios sq al (fx+ i 1) (vec-push acc (strict-ratio (num-f64 (at sq i)) (num-f64 (at al i)))))))
+
+;; Add median, lowest and highest pair ratio for each spec, computed only from the stored per-pair medians `pp`.
+(def- add-ratios ((specs (list (vec str))) (pp (map str any)) (m (map str any))) -> (map str any)
+  (if (null specs) m
+    (let* ((sp (car specs)) (v (pair-ratios (get (get pp (at sp 3)) (at sp 4)) (get (get pp "alienfs") (at sp 2)) 0 (vec)))
+           (sec (get-or m (at sp 0) (map))))
+      (add-ratios (cdr specs) pp
+        (put m (at sp 0) (put sec (at sp 1) (map "median" (vec-pct v 50) "min" (vec-pct v 0) "max" (vec-pct v 100))))))))
+
+;; Build the rivals_vs_sqlite3 section from every pair's JSON, or an honest skip.
+(def- rivals-section ((raws (list str)) (skip str) (nats (list (map str any)))) -> (map str any) !io
+  (if (equal (car raws) "")
+    (progn (print-err (cat "[SKIP] alienfs_rivals: " skip)) (map "status" "skipped" "reason" skip))
+    (let* ((rs (parse-all raws "alienfs_rivals JSON")) (r0 (car rs))
+           (mem (sections rs "sqlite3_mem")) (wal (sections rs "sqlite3_wal_sync_normal")))
+      (rivals-compare
+        (put (put (put r0 "sqlite3_mem" (median-ops (sqlite-mem-ops) mem (map)))
+                  "sqlite3_wal_sync_normal" (median-ops (sqlite-wal-ops) wal (map)))
+             "pairs" (map "alienfs" (pair-p50s (compared-ops) (flat-native nats) (map))
+                          "sqlite3_mem" (pair-p50s (sqlite-mem-ops) mem (map))
+                          "sqlite3_wal_sync_normal" (pair-p50s (sqlite-wal-ops) wal (map))))))))
+
+;; Ops measured by the SQLite3 rival in memory and in WAL mode, and the AlienFS ops they are compared with.
+(def- sqlite-mem-ops () -> (list str) (list "hot_read_4k" "inline_put_1k" "snapshot_100obj_table_copy" "query_tag_100obj"))
+(def- sqlite-wal-ops () -> (list str) (list "inline_put_1k" "wal_read_snapshot_100obj" "cold_reopen_100x1k"))
+(def- compared-ops () -> (list str)
+  (list "op3_hot_blob_read_4k" "op7_inline_put_1k" "op8_snapshot_100obj" "op9_replay_100x1k" "query_tag_100obj" "volatile_read_snap_100obj" "replace_put_1k_108obj"))
+
+;; Attach sources, note and all ratios to section `m`; every ratio comes from `m`'s stored pairs.
+(def- rivals-compare ((m (map str any))) -> (map str any)
+  (add-ratios (ratio-specs) (get m "pairs")
+    (put (put (put (put (put m "c_source" "bench/alien_os/alienfs_rivals_c.c") "c_flags" "-O3 -std=c11 -lsqlite3")
+                   "speedup_vs_sqlite3" (map)) "different_semantics_comparisons" (map))
+         "method_note"
+         (cat "AlienFS: sparse RAM backend, no-op flush, SHA-256, CRC-32C, dual-mirror AOSB. SQLite3: no hashing; WAL synchronous=NORMAL, no per-commit fsync. "
+              "After both builds, each pair runs both on one taskset CPU, alternating who starts; ratios are SQLite3 / AlienFS p50 per pair and each record is from its median-p50 pair. "
+              "replace_put_1k replaces 8 rotating ids beside 100 objects; neither side compacts or checkpoints while timed. "
+              "first_create_1k is op7, a first create in an empty Space, vs that SQLite3 replacement. "
+              "volatile_read_snap only pins a view; the SQLite3 read mark also reads one row. SQLite3 replay does no hashing."))))
+
+;; Run the live gate plus the interleaved timing rounds and return the `s2_vs_c11_o3` JSON section.
 (def- run-s2-vs-c11 () -> (map str any) (!io !fs !fs-ro !exec !try)
   (sh/with-temp-dir "alienfs_s2_"
     (lambda ((tdir str)) -> (map str any)
       (let* ((gate (s2-live-gate tdir))
              (_ (if (equal (get gate "err") "") t (error (cat "alienfs_bench S2 gate: " (get gate "err")))))
-             (_w (s2-rounds 1 gate tdir (map)))
-             (st (s2-rounds 10 gate tdir (map)))
-             (leaves (s2-leaf-results (s2-leaf-specs) st (map))))
+             (reps (s2-repeats (s2-repeat-count) gate tdir nil))
+             (leaves (s2-leaf-results (s2-leaf-specs) reps (map))))
         (map "schema" "alienfs-s2-vs-c11-v1"
              "s2_source" "bench/alien_os/alienfs_s2_leaves.aln"
              "c_source" "bench/alien_os/alienfs_c_ref.c"
              "c_compiler" "gcc" "c_flags" "-O3 -std=c11 -fno-ipa-cp -fno-ipa-sra (noipa leaves)"
              "target" "x86-64" "percentile_formula" "idx=(n-1)*num/den"
-             "method" "per-op ns = timed batch / iters after one untimed warm-up batch; 10 rounds x 4 fresh S2 ELF runs interleaved with 4 C11 samples; identical 8,192 B lib-encoded fixture"
+             "cpu_pinned" (jbool t)
+             "method" (cat "fresh process per sample: warm-up batch, then timed batch; " (str (s2-repeat-count)) " x " (str (s2-round-count)) " x " (str (s2-round-samples))
+                           " repeats x rounds x samples per side; percentiles are of batch means, headline values are medians over repeats; S2 and C11 alternate; a round shares one taskset CPU; no sample dropped; verdicts need every repeat to agree")
              "mir_strict_unpriv" (map "pass" (jbool t) "x86_64_fns" (get gate "mir_x64")
                                       "aarch64_fns" (get gate "mir_a64") "unchecked_ops" (get gate "unchecked"))
              "parity" (map "probes" (get gate "probes") "negative_probes" (get gate "neg_probes")
@@ -1645,7 +1859,8 @@
       (print (cat "S2 " k " | S2 p50/p99=" (stats/fmt2 (num-f64 (get (get m "s2_ns") "p50"))) "/"
                   (stats/fmt2 (num-f64 (get (get m "s2_ns") "p99"))) " ns | C11 -O3 p50/p99="
                   (stats/fmt2 (num-f64 (get (get m "c11_o3_ns") "p50"))) "/" (stats/fmt2 (num-f64 (get (get m "c11_o3_ns") "p99")))
-                  " ns | S2/C11=" (stats/fmt2 (num-f64 (get m "s2_over_c11_p50"))) "x"))
+                  " ns | S2/C11=" (stats/fmt2 (num-f64 (get m "s2_over_c11_p50")))
+                  "x | p50 " (get m "p50_verdict") ", p99 " (get m "p99_verdict")))
       (print-s2-summary lv (cdr specs)))))
 
 ;; Keep publishable prior evidence when a hosted refresh or missing tool would erase it.
@@ -1679,8 +1894,8 @@
                       (nc (sh/exec-cmd (list "./build/alien" "-O2" "--no-macro-cache" "--lib-dir" "lib"
                                              "--file" "bench/alien_os/alienfs_bench.aln" "--out-elf" nbin) ""))
                       (_ (if (fx= (at nc 0) 0) t (error (cat "native -O2 build failed: " (at nc 1) (at nc 2)))))
-                      (nr (sh/exec-cmd (list nbin "--native-worker") ""))
-                      (_ (if (fx= (at nr 0) 0) t (error (cat "native -O2 worker failed: " (at nr 1) (at nr 2)))))
+                      (rb (build-rivals tdir))
+                      (prs (run-pairs (pair-count) nbin (car rb) nil))
                       (wc (sh/exec-cmd (list "./build/alien" "--target" "wasm32-web" "--lib" "-O2"
                                              "--wasm-strip" "--wasm-max-pages" "4096"
                                              "--no-macro-cache" "--lib-dir" "lib"
@@ -1689,24 +1904,22 @@
                       (wr (sh/exec-cmd (list node-bin "bench/alien_os/alienfs_bench_wasm.mjs" wbin) ""))
                       (_ (if (fx= (at wr 0) 0) t (error (cat "wasm32 node run failed: " (at wr 1) (at wr 2)))))
                       (t3m (measure-t3-wasm node-bin tdir)))
-                 (map "nat_json" (s/trim (at nr 1)) "wasm_json" (s/trim (at wr 1)) "t3_wasm" t3m)))))
-         (nat-wrap (parse-json-or-die (get ext "nat_json") "native worker JSON"))
+                 (map "pairs" prs "wasm_json" (s/trim (at wr 1)) "t3_wasm" t3m "rival_skip" (cdr rb))))))
+         (nat-wraps (parse-all (pair-side (get ext "pairs") t) "native worker JSON"))
+         (nats (sections nat-wraps "native_x86_64_o2"))
          (wasm-m (parse-json-or-die (get ext "wasm_json") "wasm32 node JSON"))
-         (fp1 (annotate-fp-tier (annotate-fp-tier (annotate-fp-tier fp0 "t0" 12288 16384) "t1" 131072 98304)
-                                "t1_enc" 393216 393216))
+         (fp1 (annotate-fp fp0))
          (fp-m (put fp1 "t3_wasm" (get ext "t3_wasm")))
-         (s2-m (run-s2-vs-c11))
-         (nat-m (get nat-wrap "native_x86_64_o2"))
+         (nat-m (merge-native nats))
          (n-ops0 (get nat-m "ops"))
-         (afs-q-ns (num-f64 (get (get nat-m "query_tag_100obj") "p50_ns")))
-         (afs-vrs-ns (num-f64 (get (get nat-m "volatile_read_snap_100obj") "p50_ns")))
-         (rivals-m (run-rivals-vs-sqlite3 n-ops0 afs-q-ns afs-vrs-ns))
+         (rivals-m (rivals-section (pair-side (get ext "pairs") nil) (get ext "rival_skip") nats))
+         (s2-m (run-s2-vs-c11))
          (res-m (map "schema" "alienfs-bench-v1"
-                     "native_x86_64_o2" (get nat-wrap "native_x86_64_o2")
+                     "native_x86_64_o2" nat-m
                      "wasm32_node" wasm-m
                      "embedded_cortex_m33" (map "status" "skipped"
                                                 "reason" "Cortex-M33 hardware unavailable on hosted x86-64 runner")
-                     "durability_wear" (get nat-wrap "durability_wear")
+                     "durability_wear" (get (car nat-wraps) "durability_wear")
                      "footprint" fp-m
                      "s2_vs_c11_o3" s2-m
                      "rivals_vs_sqlite3" rivals-m))
@@ -1726,6 +1939,8 @@
     (print-op-summary "op8_snapshot_10obj   " "op8_snapshot_10obj" n-ops w-ops)
     (print-op-summary "op8_snapshot_100obj  " "op8_snapshot_100obj" n-ops w-ops)
     (print-op-summary "op9_replay_100x1k    " "op9_replay_100x1k" n-ops w-ops)
+    (print (cat "replace_put_1k       | Native p50/p99=" (stats/fmt2 (f64/ (op-p50-ns nat-m "replace_put_1k_108obj") 1000.0)) "/"
+                (stats/fmt2 (f64/ (num-f64 (get (get nat-m "replace_put_1k_108obj") "p99_ns")) 1000.0)) " us"))
     (print-s2-summary (get s2-m "leaves") (s2-leaf-specs))
     (print "[SKIP] cortex_m33: Cortex-M33 hardware unavailable on hosted x86-64 runner")
     (print (cat "FOOTPRINT wasm_gz_delta: T0=+" (fmt-kib0 (fp-gz-delta fp-m "t0"))
