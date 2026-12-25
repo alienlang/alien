@@ -19,11 +19,8 @@
 ;;; ABSENT (ENOENT, ENOTDIR, or a non-directory intermediate segment) falls through to <lib-dir>; a symlinked module file, a
 ;;; symlinked intermediate directory, a module path that is not a regular file (for example a directory named `dep.aln`),
 ;;; or any other `lstat` failure (ELOOP, EACCES) is a hard error and NEVER falls through, so a dangling local symlink cannot
-;;; be shadowed by a lib module. The lstat-failure rule is deliberately STRICTER than `alien --check-only`, which maps a
-;;; failed `lstat` (EACCES, ELOOP) to "absent" and falls through to <lib-dir>: a build rule must never record a dependency
-;;; list for a module the walker could not actually examine, so it fails closed instead (for example an unsearchable local
-;;; `acc/` directory with a valid `<lib-dir>/acc/b.aln` fails here while the compiler accepts it). The --lib-dir root itself
-;;; is validated by `alien-run --lib-dir`, which the Makefile always passes the same value. Local hits print as `mod.aln`;
+;;; be shadowed by a lib module: a build rule must never record a dependency list for a module it could not examine.
+;;; <lib-dir> is searched with the lookup every Alien tool shares, topic folders included. Local hits print as `mod.aln`;
 ;;; lib hits print as `<lib-dir>/mod.aln`.
 ;;;
 ;;; Make splits prerequisites on whitespace and treats several other bytes specially, so <lib-dir> and every root must be
@@ -35,6 +32,7 @@
 ;;; argument exits non-zero with ONE `moe_deps: <path>: ...` diagnostic line on stderr and nothing on stdout, so a build
 ;;; rule can never silently lose a dependency edge.
 
+(import devtools.mod_path :as mp)
 (import sh :as sh)
 (import str :as s)
 
@@ -247,11 +245,13 @@
         (t (probe-segs nxt (cdr segs)))))))
 
 ;; Resolves module nm: the current directory first, then lib. Only an ABSENT local candidate falls through to lib; a local
-;; symlink, directory, or `lstat` failure stays an error. Returns the tagged pair of probe-segs.
+;; symlink, directory, or `lstat` failure stays an error. lib is searched as every Alien tool does.
 (def- resolve-mod ((nm str) (lib str)) -> (pair sym str) (!fs-ro !try)
   (let* ((segs (s/split-str nm "."))
          (r1 (probe-segs "" segs)))
-    (if (eq (car r1) 'missing) (probe-segs lib segs) r1)))
+    (if (not (eq (car r1) 'missing)) r1
+      (let ((r (cdr (mp/find-module (mp/open-search "" (list lib)) nm))))
+        (match r ((mp/Found p) (cons 'ok p)) (_ (let ((why (mp/stop-text r))) (if why (cons 'err why) (cons 'missing "")))))))))
 
 ;; Marks path seen and pushes it on walk state st = #(worklist seen-set discovered-reversed); returns the new state.
 (def- push-path ((path str) (st any)) -> any

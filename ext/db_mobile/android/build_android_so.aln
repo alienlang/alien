@@ -4,6 +4,7 @@
 ;;; Prints [SKIP] and exits 0 when Android NDK is absent or adm_core.h is not yet present.
 ;;; Usage: ./ext/db_mobile/android/build_android_so.aln [--profile local|core|search|full] [--with-seal] [--api 26..99] [--out path/libaliendb_mobile.so]
 
+(import devtools.mod_path :as mp)
 (import cli :as cli)
 (import sh :as sh)
 (import str :as s)
@@ -149,7 +150,7 @@
          (lib-dir (sh/path-join root "lib"))
          (core-dir (sh/path-join root "ext/db_mobile/core"))
          (android-dir (sh/path-join root "ext/db_mobile/android"))
-         (entry-aln (sh/path-join root (cat "lib/db_mobile/profile_" profile "_native.aln")))
+         (entry-aln (sh/path-join root (mp/locate root (cat "lib/db_mobile/profile_" profile "_native.aln"))))
          (hc-aln (sh/path-join root "lib/db_mobile/host_codec_native.aln"))
          (leaf-aln (sh/path-join root "lib/db_mobile/adm_core_leaf_s.aln"))
          (sleaf-aln (sh/path-join root "lib/db_mobile/adm_store_leaf_s.aln"))
@@ -286,7 +287,7 @@
                       (core-dir (sh/path-join root "ext/db_mobile/core"))
                       (alien-bin (sh/path-join root "build/alien"))
                       (ir-verify-bin (sh/path-join root "build/alien-ir-verify"))
-                      (entry-aln (sh/path-join root (cat "lib/db_mobile/profile_" profile "_native.aln")))
+                      (entry-aln (sh/path-join root (mp/locate root (cat "lib/db_mobile/profile_" profile "_native.aln"))))
                       (hc-aln (sh/path-join root "lib/db_mobile/host_codec_native.aln"))
                       (leaf-aln (sh/path-join root "lib/db_mobile/adm_core_leaf_s.aln"))
                       (sleaf-aln (sh/path-join root "lib/db_mobile/adm_store_leaf_s.aln"))

@@ -6,6 +6,7 @@
 ;;; digest-verified AMDP v1 live reload on ext/touch/core (AM_PROFILE_UI_V1, AM_SLAB_FEED), and
 ;;; rasterizes every frame directly from the committed laid-out AmTreeHdr/AmTNode tree at 640x480.
 
+(import devtools.mod_path :as mp)
 (import result :as res)
 (import sh :as sh)
 (import str :as s)
@@ -107,8 +108,8 @@
       (mod-to-lib-loop mod (fx+ i 1) n (strbuf-push-byte! sb (if (fx= b 46) 47 b))))))
 
 ;; Map a dotted module identifier to lib/<path>.aln.
-(def- mod-to-lib-path ((mod str)) -> str
-  (mod-to-lib-loop mod 0 (len mod) (strbuf-push-str! (strbuf-new (fx+ (len mod) 8)) "lib/")))
+(def- mod-to-lib-path ((mod str)) -> str !fs-ro
+  (mp/locate "." (mod-to-lib-loop mod 0 (len mod) (strbuf-push-str! (strbuf-new (fx+ (len mod) 8)) "lib/"))))
 
 ;; Collect inline (module <name> ...) declarations and (import <mod> ...) targets in one file (including nested module bodies).
 (def- collect-file-mods-imports ((forms (list sx/SExpr)) (lmods (map str bool)) (imps (list str)))
@@ -143,7 +144,8 @@
         (_ (collect-file-mods-imports rest lmods imps))))))
 
 ;; Resolve external (import <mod> ...) names to lib/<path>.aln while skipping same-file inline modules.
-(def- resolve-ext-imports ((imps (list str)) (lmods (map str bool)) (acc (list str))) -> (list str)
+(def- resolve-ext-imports ((imps (list str)) (lmods (map str bool)) (acc (list str))) -> (list str) !fs-ro
+
   (if (null imps) acc
     (let ((mod (car imps)))
       (if (has lmods (sx/ascii-lower mod))
@@ -151,7 +153,8 @@
         (resolve-ext-imports (cdr imps) lmods (cons (mod-to-lib-path mod) acc))))))
 
 ;; Collect external lib/<path>.aln import targets from parsed One-Reader S-expression forms, ignoring same-file inline modules.
-(def- extract-imports-forms ((forms (list sx/SExpr))) -> (list str)
+(def- extract-imports-forms ((forms (list sx/SExpr))) -> (list str) !fs-ro
+
   (let ((mi (collect-file-mods-imports forms (map) nil)))
     (resolve-ext-imports (cdr mi) (car mi) nil)))
 

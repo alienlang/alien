@@ -8,6 +8,7 @@
 ;;; alignment) when ANDROID_NDK_HOME / ANDROID_NDK is set. Missing optional toolchains print [SKIP].
 ;;; Usage: size_report.aln [--check]
 
+(import devtools.mod_path :as mp)
 (import sh :as sh)
 (import str :as s)
 
@@ -168,7 +169,7 @@
     (if (and (fx= (at l 0) 0) (sh/file-p out)) (len (read-file out)) -1)))
 
 ;; Compile the three integer leaves once per platform. Only speech and full profiles link Whisper.
-(def- build-wt ((dir str) (tag str) (target str) (minos str)) -> (list str) !exec
+(def- build-wt ((dir str) (tag str) (target str) (minos str)) -> (list str) (!exec !fs-ro)
   (list (build-wt-one dir tag target minos "tok") (build-wt-one dir tag target minos "xxh64")
         (build-wt-one dir tag target minos "whisper")))
 
@@ -176,10 +177,10 @@
 (def- runtime-int ((wt (list str))) -> (list str) (list (car wt) (cadr wt)))
 
 ;; Use the shipping size mode and require successful IR verification before any measurement.
-(def- build-wt-one ((dir str) (tag str) (target str) (minos str) (name str)) -> str !exec
+(def- build-wt-one ((dir str) (tag str) (target str) (minos str) (name str)) -> str (!exec !fs-ro)
   (let* ((out (cat dir "/" name "_" tag ".o"))
          (args (list "build/alien" "--alien-s" "--target" target "--hidden" "-Os" "--verify-ir"
-                     "--file" (cat "lib/ml_mobile_" name "_native.aln")
+                     "--file" (mp/locate "." (cat "lib/ml_mobile_" name "_native.aln"))
                      "--quoted-def" (cat "xa-mlm-" name (if (equal name "xxh64") "-e11-src" "-e9-src")) "--out-obj" out))
          (r (sh/exec-cmd (if (equal minos "") args (append args (list "--minos" minos))) "")))
     (if (fx= (at r 0) 0) out (error (cat name " " target ": " (at r 1) (at r 2))))))

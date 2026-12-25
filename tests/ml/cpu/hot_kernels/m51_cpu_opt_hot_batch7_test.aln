@@ -1,4 +1,5 @@
 ;;; Serving and planner CPU regressions. Run from the repository root with build/alien --run main.
+(import devtools.mod_path :as mp)
 (import sh :as sh)
 (import str :as s)
 (import sjson :as j)
@@ -122,7 +123,7 @@
 ;; Fail closed on annotation drift even in the transport outside the isolated CPU probe.
 (def- gates ((specs (list any)) (dir str)) -> bool (!io !exec !fs !fs-ro)
   (if (null specs) t
-    (let* ((sp (car specs)) (name (car sp)) (path (cat "lib/ml/" name ".aln")) (src (read-file path)))
+    (let* ((sp (car specs)) (name (car sp)) (path (mp/locate "." (cat "lib/ml/" name ".aln"))) (src (read-file path)))
       (check (cat name " directive count") (fx= (len (s/split-str src ";; @opt-hot")) (len sp)))
       (gate path sp)
       (if (equal name "serve_gpu") (gpu-cpu src dir sp) t)

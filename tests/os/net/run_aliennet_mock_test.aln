@@ -15,6 +15,7 @@
 ;;;   3. Closure & purity checks: alien_browser_chrome (--caps none --strict-types, only
 ;;;      os.net_client/os.net_abi/result) and net_wasm / net_wasm_mock disjoint closures.
 
+(import devtools.mod_path :as mp)
 (import net_test_helpers :only (ck section sum-at))
 (import result :as res)
 (import str :as s)
@@ -1179,7 +1180,7 @@
     (let ((m (car queue)))
       (if (mem-str m seen)
         (walk-closure (cdr queue) seen)
-        (let* ((p (cat "lib/" (s/replace-all m "." "/") ".aln"))
+        (let* ((p (mp/locate "." (cat "lib/" (s/replace-all m "." "/") ".aln")))
                (next (if (sh/file-p p) (direct-imports-of p) nil)))
           (walk-closure (append (cdr queue) next) (cons m seen)))))))
 

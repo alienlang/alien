@@ -12,6 +12,7 @@
 ;;; confinement with Root 7 differential parity against lib/os/ui_access.aln (Group 8).
 ;;; Usage: build/alien-run --lib-dir lib --lib-dir tests/os tests/os/desktop/run_os_desktop_hw_kvm_test.aln [--require-kvm] [--work-dir DIR]
 
+(import devtools.mod_path :as mp)
 (import sh :as sh)
 (import str :as s)
 (import result :as res)
@@ -77,9 +78,7 @@
 (def- resolve-mod-in-dirs ((m str) (dirs (list str))) -> str !fs-ro
   (if (null dirs)
     ""
-    (let* ((rel (s/replace-all m "." "/"))
-           (cand (cat (car dirs) "/" rel ".aln")))
-      (if (sh/file-p cand) cand (resolve-mod-in-dirs m (cdr dirs))))))
+    (or (mp/module-file (car dirs) m) (resolve-mod-in-dirs m (cdr dirs)))))
 
 ;; Compute full transitive AST import closure failing closed on parse errors or unresolved imports.
 (def- closure-ast-loop ((work (list str)) (dirs (list str)) (seen (map str bool)))

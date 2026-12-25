@@ -4,14 +4,15 @@
 ;;; See lean_mutant_harness.aln for the gate. Each script receives `h : TargetClaim`, the statement frozen in
 ;;; bench/verify/media/MediaContract.txt, over definitions regenerated from the edited production source.
 
+(import devtools.mod_path :as mp)
 (import lean_mutant_harness :as lm)
 
 ;; One mutant of lib/<file>.aln whose generated definition is <file>_<root>_typed.
-(def- mut ((id str) (file str) (root str) (thm str) (needle str) (repl str) (helpers (list str)) (args str)) -> lm/Case
-  (lm/make-Case id (cat "lib/" file ".aln") thm (cat file "_" root "_typed") needle repl helpers (cat "refute_by h " args " ..")))
+(def- mut ((id str) (file str) (root str) (thm str) (needle str) (repl str) (helpers (list str)) (args str)) -> lm/Case !fs-ro
+  (lm/make-Case id (mp/locate "." (cat "lib/" file ".aln")) thm (cat file "_" root "_typed") needle repl helpers (cat "refute_by h " args " ..")))
 
 ;; Dimension, PNG, JPEG, EXIF, WebP encoder and metadata mutants.
-(def- cases-a () -> (list lm/Case)
+(def- cases-a () -> (list lm/Case) !fs-ro
   (list
     (mut "m01_media_geom_dim_cap" "media_geom" "max_dim_cap" "p4_check_dims_code_exact"
       "(def- max-dim-cap () -> i64 1048576)"
@@ -46,7 +47,7 @@
       "(fx<= cnt 256)\n         (fx>= seq 1)" nil "1 256")))
 
 ;; Tile, thumbnail, GIF, BMP and WebP decoder mutants.
-(def- cases-b () -> (list lm/Case)
+(def- cases-b () -> (list lm/Case) !fs-ro
   (list
     (mut "m09_media_tile_roi_valid" "media_tile_geom" "roi_valid_p" "p19_roi_contained"
       "(fx>= rw 1) (fx<= rw (fx- iw rx))"
@@ -85,7 +86,7 @@
     (lm/make-Slot "lib/webp_lossless_geom.aln" (list "webp_lossless_geom_vp8l_dims_ok_p_typed"))))
 
 ;; Adding zero to a duration changes the extraction but not the claim; m07's counterexample must not refute it.
-(def- refactor () -> lm/Control
+(def- refactor () -> lm/Control !fs-ro
   (lm/make-Control
     (mut "refactor_anim_duration_add_zero" "webp_anim_enc_geom" "anim_duration_ok_p" "p17_anim_duration_u24"
       "(and (fx>= dur 0) (fx<= dur 16777215))" "(and (fx>= (fx+ dur 0) 0) (fx<= dur 16777215))" nil "16777216")

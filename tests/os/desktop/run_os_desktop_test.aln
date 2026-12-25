@@ -44,6 +44,7 @@
 ;;;   derivation, Wave R0 LOC caps, exact desktop import boundaries, T0..T2 zero-desktop isolation, parser
 ;;;   exclusion and forbidden-import negatives.
 
+(import devtools.mod_path :as mp)
 (import result :as res)
 (import str :as s)
 (import sh :as sh)
@@ -2029,8 +2030,9 @@
   (or (null pats) (and (not (s/contains s (car pats))) (no-pat-in-s s (cdr pats)))))
 
 ;; Convert module name "a.b" to relative path "lib/a/b.aln".
-(def- mod-to-path ((m str)) -> str
-  (cat "lib/" (s/replace-all m "." "/") ".aln"))
+(def- mod-to-path ((m str)) -> str !fs-ro
+
+  (mp/locate "." (cat "lib/" (s/replace-all m "." "/") ".aln")))
 
 ;; Read a repo-relative file under root (returns "" if absent).
 (def- rd-rel ((root str) (rel str)) -> str (!fs-ro)

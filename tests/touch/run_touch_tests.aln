@@ -2,6 +2,7 @@
 ;;; Consolidated AlienTouch Wave 1 and Wave 2 verification runner.
 ;;; Every generated artifact stays under the caller-provided scratch directory.
 
+(import devtools.mod_path :as mp)
 (import sh :as sh)
 (import str :as s)
 (import touch_native_support)
@@ -487,11 +488,11 @@
           "-cp" classes "com.alien.touch.AndroidBridgeHardening" counter)))
 
 ;; Compile each pure module as a library object with no static capabilities.
-(def- pure-loop ((mods (list str)) (dir str) (fails i64)) -> i64 (!io !exec)
+(def- pure-loop ((mods (list str)) (dir str) (fails i64)) -> i64 (!io !exec !fs-ro)
   (if (null mods)
     fails
     (let* ((name (car mods))
-           (src (cat "lib/touch/" name ".aln"))
+           (src (mp/locate "." (cat "lib/touch/" name ".aln")))
            (obj (cat dir "/" name ".o"))
            (f (+ fails
                 (run (cat "strict pure compile: " name)
@@ -501,10 +502,11 @@
       (pure-loop (cdr mods) dir f))))
 
 ;; Map module basenames to their checked source paths.
-(def- module-paths ((names (list str))) -> (list str)
+(def- module-paths ((names (list str))) -> (list str) !fs-ro
+
   (if (null names)
     nil
-    (cons (cat "lib/touch/" (car names) ".aln")
+    (cons (mp/locate "." (cat "lib/touch/" (car names) ".aln"))
           (module-paths (cdr names)))))
 
 ;; Treat git-grep rc=1 as a clean absence, while failing on matches or tool errors.
@@ -522,7 +524,8 @@
 ;; List every mobile-adjacent .aln source file under lib/touch,
 ;; examples/touch, tests/touch, bench/touch, and bench/touch/workloads
 ;; so alien-fmt --check enforces formatting on the full surface (Neon L1).
-(def- all-mobile-aln-files () -> (list str)
+(def- all-mobile-aln-files () -> (list str) !fs-ro
+
   (append
     (module-paths (pure-touch-modules))
     (list
@@ -667,7 +670,7 @@
       "examples/touch/emit_arm64.aln")))
 
 ;; Enforce formatting and isolation from the default compiler/runtime surface.
-(def- hygiene ((dir str)) -> i64 (!io !exec)
+(def- hygiene ((dir str)) -> i64 (!io !exec !fs-ro)
   (let* ((fmt-files (all-mobile-aln-files))
          (f1 (run "alien-fmt mobile modules"
                (append (list "build/alien-fmt" "--check") fmt-files)))
@@ -676,7 +679,7 @@
                (list "git" "grep" "-n" "-E"
                      "#include[[:space:]]*[<\"](src/|\\.\\./\\.\\./src/|xa_)"
                      "--" "ext/touch")))
-         (core-paths (list "--" "src" ":(glob)lib/*.aln"))
+         (core-paths (list "--" "src" ":(glob)lib/*.aln" ":(glob)lib/*_mods/*.aln"))
          (f3 (audit-absent
                "touch is absent from embedded compiler and core lib"
                (append (list "git" "grep" "-n" "exp\\.mobile") core-paths)))

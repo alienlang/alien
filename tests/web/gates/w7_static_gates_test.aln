@@ -1,4 +1,6 @@
 ;;; Source-only import isolation plus native and WebAssembly builds of Battery 1 pure modules.
+(import devtools.mod_path :as mp)
+
 ;; Print a module's forms individually so the same reader can consume each declaration.
 (def- forms-source ((forms (list sym)) (acc str)) -> str
   (if (null forms) acc (forms-source (cdr forms) (cat acc (format-sexp (car forms)) "\n"))))
@@ -20,7 +22,7 @@
       (source-name s (fx+ hit 1) (cat acc (sub s p hit) "/")))))
 
 ;; Module names resolve to library paths as they do in the compiler's library search.
-(def- source-path ((name str)) -> str (cat "lib/" (source-name name 0 "") ".aln"))
+(def- source-path ((name str)) -> str !fs-ro (mp/locate "." (cat "lib/" (source-name name 0 "") ".aln")))
 
 ;; Match module namespaces at their ASCII prefix.
 (def- starts ((s str) (prefix str)) -> bool (string-eq-at s 0 prefix))
@@ -117,7 +119,7 @@
       (if (null bad) (check-crypto (cdr modules)) (error (cat "FAIL: Wave 7 crypto boundary in " m ": " bad))))))
 
 ;; Require a valid output from both backends, retaining diagnostics on failure.
-(def- build-targets ((m str) (opt str)) -> bool !exec
+(def- build-targets ((m str) (opt str)) -> bool (!exec !fs-ro)
   (let* ((driver (cat "set -eu\n"
                  "command -v mktemp >/dev/null; command -v rm >/dev/null; test -x ./build/alien\n"
                  "dir=$(mktemp -d); trap 'rm -rf -- \"$dir\"' EXIT\n"
@@ -128,7 +130,7 @@
       (error (cat "FAIL: pure build " m "\n" (nth 1 ret) (nth 2 ret))))))
 
 ;; Keep build work sequential and temporary artifacts private.
-(def- build-all ((xs (list str)) (opt str)) -> bool !exec
+(def- build-all ((xs (list str)) (opt str)) -> bool (!exec !fs-ro)
   (or (null xs) (and (build-targets (car xs) opt) (build-all (cdr xs) opt))))
 
 ;; Count complete trace records for the actual gzip encoder, never a mock of the decision path.

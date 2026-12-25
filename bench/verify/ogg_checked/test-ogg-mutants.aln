@@ -24,6 +24,7 @@
 ;;;
 ;;; Clean-room pattern inspired by anthropics/rattle
 ;;; (https://github.com/anthropics/rattle, Anthropic PBC, Apache-2.0).
+(import devtools.mod_path :as mp)
 (import sh :as sh)
 (import str :as s)
 (import ogg_checked :as o)
@@ -121,7 +122,7 @@
   (if (null files)
     t
     (let* ((f (car files))
-           (body (sh/read-file-or (sh/path-join "lib" f) "")))
+           (body (sh/read-file-or (mp/locate "." (cat "lib/" f)) "")))
       (if (or (fx= (len body) 0) (not (sh/write-atomic (sh/path-join dst-dir f) body 420)))
         nil
         (copy-lib-files (cdr files) dst-dir)))))

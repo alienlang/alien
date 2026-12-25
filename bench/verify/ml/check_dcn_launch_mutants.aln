@@ -4,6 +4,7 @@
 ;;; macro expansion, qualified roots, dependency closure and the typed prelude.
 ;;; For bridges we pair the clean AVal side with the faulty native namespace:
 ;;; changing both sides together would test agreement of two identical mistakes.
+(import devtools.mod_path :as mp)
 (import sh :as sh)
 (import str :as s)
 
@@ -84,7 +85,7 @@
 
 ;; Eight faults outside the scalar slice exercise forward, prep and dX wiring.
 (def- wiring! ((dir str) (module str) (old str) (new str) (expected str)) -> bool (!io !fs !exec !try)
-  (let* ((src (cat "lib/ml/cuda_dcn_tc_" module ".aln")) (path (cat dir "/" src)) (original (read-file src)))
+  (let* ((src (mp/locate "." (cat "lib/ml/cuda_dcn_tc_" module ".aln"))) (path (cat dir "/" src)) (original (read-file src)))
     (write-file path (change original old new))
     (plans! dir expected)
     (write-file path original) t))
@@ -190,7 +191,7 @@
 (def- faults! ((runner str) (dir str) (lean str) (proof str) (pre str) (clean str)
                (ms (list (tuple str str str str (list str))))) -> bool (!io !fs !exec !try)
   (if (null ms) (replay! runner dir lean proof clean)
-    (let* ((m (car ms)) (src (cat "lib/ml/" (at m 0) ".aln")) (path (cat dir "/" src)) (original (read-file src))
+    (let* ((m (car ms)) (src (mp/locate "." (cat "lib/ml/" (at m 0) ".aln"))) (path (cat dir "/" src)) (original (read-file src))
            (_w (write-file path (change original (at m 1) (at m 2)))) (ext (extract runner dir))
            (_live (if (equal (at m 1) (alignment)) (plans! dir (if (equal (at m 0) "cuda_dcn_tc_gemm") "static 1x7" "dynamic 1x7")) t))
            (_r (write-file path original))
@@ -207,9 +208,9 @@
         (error (cat "not killed in " target))))))
 
 ;; Seed regular files only, never links back into the checkout.
-(def- copy-files! ((dir str) (files (list str))) -> bool (!fs !try)
+(def- copy-files! ((dir str) (files (list str))) -> bool (!fs !exec !try)
   (if (null files) t
-    (progn (write-file (cat dir "/" (car files)) (read-file (car files))) (copy-files! dir (cdr files)))))
+    (progn (sh/mkdir-p (sh/dirname (cat dir "/" (car files)))) (write-file (cat dir "/" (car files)) (read-file (car files))) (copy-files! dir (cdr files)))))
 
 ;; Build one fresh registry runner, audit the proof census and seed the scratch tree.
 (def- run! ((dir str) (lean str)) -> i64 (!io !fs !exec !try)
@@ -224,7 +225,7 @@
                   (equal (nth 2 (s/split-ws (at scan 1))) (str (len apps))))) (error "DCN claim coverage mismatch")
       (progn
         (sh/mkdir-p (cat dir "/lib/ml")) (sh/mkdir-p (cat dir "/bench/verify/ml"))
-        (copy-files! dir (list "lib/common_util.aln" "lib/str.aln" "lib/ml/cuda_attn_util.aln" "lib/ml/cuda_dcn_tc_gemm.aln"
+        (copy-files! dir (list "lib/TOPIC-FOLDERS" "lib/common_util.aln" "lib/str.aln" "lib/ml/cuda_attn_util.aln" "lib/ml/cuda_dcn_tc_gemm.aln"
                                "lib/ml/cuda_dcn_tc_dyn.aln" "lib/ml/cuda_dcn_tc_bwd.aln" "lib/ml/cuda_dcn_tc_wide.aln"
                                "lib/ml/cuda_dcn_tc_dw.aln" "bench/verify/ml/check_dcn_launch_plans.aln"
                                "bench/verify/verif_targets.aln" "bench/verify/ml/dcn_launch_roots.txt" "bench/verify/ml/DcnLaunchExtracted.lean"))

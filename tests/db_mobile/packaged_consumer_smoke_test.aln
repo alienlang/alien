@@ -8,6 +8,7 @@
 ;;;     aarch64-apple-ios (Mach-O 64-bit) via build/alien.
 ;;; (4) Optional host-tool checks (swiftc -parse, kotlinc, xcodebuild, Android NDK), preserving every [SKIP] line.
 
+(import devtools.mod_path :as mp)
 (import sh :as sh)
 (import str :as s)
 (import result :as res)
@@ -1972,7 +1973,7 @@
 (def- check-one-profile-targets ((root str) (wd str) (prof str)) -> i64 (!io !fs-ro !exec)
   (let* ((alien-bin (sh/path-join root "build/alien"))
          (lib-dir (sh/path-join root "lib"))
-         (entry (sh/path-join root (cat "lib/db_mobile/profile_" prof "_native.aln")))
+         (entry (sh/path-join root (mp/locate root (cat "lib/db_mobile/profile_" prof "_native.aln"))))
          (and-o (sh/path-join wd (cat prof "_android.o")))
          (ios-o (sh/path-join wd (cat prof "_ios.o")))
          (r1 (sh/exec-cmd (list alien-bin "--target" "aarch64-linux-android" "--strict-types" "--strict-c-abi"

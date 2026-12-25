@@ -6,6 +6,7 @@
 ;;; and TC1 wasm32-web --wasm-import-memory binary schema verification.
 ;;; Specification: docs/ALIEN-OS-DESKTOP-SHELL-DESIGN.md Sections 3.1, 9.4, 10.4, 11.2, 11.3.
 
+(import devtools.mod_path :as mp)
 (import result :as res)
 (import str :as s)
 (import sh :as sh)
@@ -510,7 +511,7 @@
 (def- mod-to-path ((m str)) -> str !fs-ro
   (let* ((rel (cat (s/replace-all m "." "/") ".aln"))
          (p1 (cat "examples/alien_os/desktop/apps/" rel))
-         (p2 (cat "lib/" rel)))
+         (p2 (mp/locate "." (cat "lib/" rel))))
     (cond ((sh/file-p p1) p1) ((sh/file-p p2) p2) (t ""))))
 
 ;; Walk transitive import closure via BFS, returning all reachable module names.

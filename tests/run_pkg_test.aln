@@ -423,6 +423,7 @@
 ;;; Every suite runs at -O1, -O2 and GC64K (-O1/-O2; os: the -O1 binary). [SKIP] lines printed by a suite
 ;;; (missing optional tools) are passed through and never counted as passes.
 
+(import devtools.mod_path :as mp)
 (import elf :as elf)
 (import result :as res)
 (import str :as s)
@@ -430,7 +431,7 @@
 (import testkit :as tk)
 
 ;; Map a canonical dotted lib module name (e.g. series.kalman) to its lib/ source path.
-(def lib-mod-path ((m str)) -> str (cat "lib/" (s/replace-all m "." "/") ".aln"))
+(def lib-mod-path ((m str)) -> str !fs-ro (mp/locate "." (cat "lib/" (s/replace-all m "." "/") ".aln")))
 
 ;; Return a non-empty environment variable value or nil when unset or empty.
 (def env-nonempty-nil (name) !exec
@@ -2472,7 +2473,7 @@
               (list qemu bin "--gc-size" "4194304" "--call" "mem-chunks-rss") nil "PDF_R68_RSS_OK chunks")))))))
 
 ;; Compiles each listed lib module with --caps none --strict-types -O2.
-(def run-pdf-compiles ((repo-dir str) (alien str) (tmp-dir str) (mods (list str)) (tally (pair i64 i64))) -> (pair i64 i64) (!io !exec)
+(def run-pdf-compiles ((repo-dir str) (alien str) (tmp-dir str) (mods (list str)) (tally (pair i64 i64))) -> (pair i64 i64) (!io !exec !fs-ro)
   (if (null mods) tally
     (run-pdf-compiles repo-dir alien tmp-dir (cdr mods)
       (run-marker-check repo-dir (cat (car mods) " compiles with --caps none --strict-types -O2")
@@ -2966,13 +2967,13 @@
               (t (progn (print "[FAIL] audio oracle corpus generation") (print (s/rstrip-nl out)) (cons (car tally) (fx+ (cdr tally) 1)))))))))
 
 ;; Checks that one text.search / text.bm25 / ann.hnsw module compiles with --caps none --strict-types -O2.
-(def- search-core-check ((repo-dir str) (alien str) (tmp-dir str) (name str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !exec)
+(def- search-core-check ((repo-dir str) (alien str) (tmp-dir str) (name str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !exec !fs-ro)
   (run-marker-check repo-dir (cat name " compiles with --caps none --strict-types -O2")
     (list alien "--caps" "none" "--strict-types" "-O2" "--lib-dir" "lib" "--file" (lib-mod-path name)
           "--bin" (sh/path-join tmp-dir (cat name "_core"))) nil nil tally))
 
 ;; Checks that one xlsx* module compiles with --caps none --strict-types -O2.
-(def- xlsx-core-check ((repo-dir str) (alien str) (tmp-dir str) (name str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !exec)
+(def- xlsx-core-check ((repo-dir str) (alien str) (tmp-dir str) (name str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !exec !fs-ro)
   (run-marker-check repo-dir (cat name " compiles with --caps none --strict-types -O2")
     (list alien "--caps" "none" "--strict-types" "-O2" "--lib-dir" "lib" "--file" (lib-mod-path name)
           "--bin" (sh/path-join tmp-dir (cat name "_core"))) nil nil tally))
@@ -3202,8 +3203,7 @@
           t1)))))
 
 ;; Compiles each named lib module with --caps none --strict-types -O2.
-(def- scicomp-compiles ((repo-dir str) (alien str) (tmp-dir str) (mods (list str)) (tally (pair i64 i64))) -> (pair i64 i64)
-    (!io !exec)
+(def- scicomp-compiles ((repo-dir str) (alien str) (tmp-dir str) (mods (list str)) (tally (pair i64 i64))) -> (pair i64 i64) (!io !exec !fs-ro)
   (if (null mods)
     tally
     (scicomp-compiles repo-dir alien tmp-dir (cdr mods)

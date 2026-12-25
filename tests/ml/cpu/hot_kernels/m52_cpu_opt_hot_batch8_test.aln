@@ -1,4 +1,5 @@
 ;;; CPU-only regression tests for GPU lowering and kernel generation. No driver or device required.
+(import devtools.mod_path :as mp)
 (import sh :as sh)
 (import sjson :as j)
 (import ml.num :as num)
@@ -29,9 +30,10 @@
         '("cuda_dlrm_train_fused" "dlrm-train-splits-for" "emit-di-vec-fmas" "emit-relu-bwd-lanes")))
 
 ;; Run the compiler with a private scratch root so leaks cannot be hidden by unrelated jobs.
-(def- jobs ((xs (list any)) (dir str)) -> (list any)
+(def- jobs ((xs (list any)) (dir str)) -> (list any) !fs-ro
+
   (if (null xs) nil
-    (let* ((m (car (car xs))) (path (cat "lib/ml/" m ".aln"))
+    (let* ((m (car (car xs))) (path (mp/locate "." (cat "lib/ml/" m ".aln")))
            (args (list "./build/alien" "--lib-dir" "lib" "--file" path "-O2" "--check-only" "--fail-on-opt-fallback" "--json")))
       (cons (vec m args (list (cons "TMPDIR" dir)) nil 180) (jobs (cdr xs) dir)))))
 

@@ -10,6 +10,7 @@
 
 (module lean_source_manifest
   (import sh :as sh)
+  (import devtools.mod_path :as mp)
   (import str :as s)
   (export Source make-Source Source-file Family make-Family canon reviewed-roots review-target review-family)
 
@@ -172,7 +173,7 @@
   ;; Review every source of a target, collecting struct layouts, then its extracted definitions.
   (def- review-loop ((root str) (srcs (list Source)) (layouts Names) (acc (list str))) -> (pair Names (list str)) (!fs-ro !try)
     (if (null srcs) (cons layouts acc)
-      (let ((f (read-source (sh/read-file-or (sh/path-join root (Source-file (car srcs))) ""))))
+      (let ((f (read-source (sh/read-file-or (sh/path-join root (mp/locate root (Source-file (car srcs)))) ""))))
         (if (null f) (review-loop root (cdr srcs) layouts (cons (cat "cannot parse " (Source-file (car srcs))) acc))
           (review-loop root (cdr srcs) (add-words (map-keys (Surface-layouts f)) layouts) (review-source (car srcs) f acc))))))
 
@@ -184,22 +185,22 @@
           (blame "reviewed roots missing from the extraction"
             (absent (prefixed names prefix nil) (add-words defs (make-map)) (make-map) nil) (cdr r))))))
 
-  ;; Paths of the family's files among directory entries.
+  ;; Names of the family's files among package entries, without their topic folder.
   (def- members ((names (list str)) (fam Family) (acc (list str))) -> (list str)
-    (cond ((null names) acc)
-          ((and (s/starts-with (car names) (Family-prefix fam)) (s/ends-with (car names) ".aln"))
-           (members (cdr names) fam (cons (car names) acc)))
-          (t (members (cdr names) fam acc))))
+    (if (null names) acc
+      (let ((n (sh/basename (car names))))
+        (members (cdr names) fam
+          (if (and (s/starts-with n (Family-prefix fam)) (s/ends-with n ".aln")) (cons n acc) acc)))))
 
   ;; File names of the listed sources that live in the family directory.
   (def- listed ((files (list str)) (dir str) (acc Names)) -> Names
     (cond ((null files) acc)
-          ((equal (sh/dirname (car files)) dir) (listed (cdr files) dir (put acc (sh/basename (car files)) t)))
+          ((equal (sh/dirname (mp/flat-path (car files))) dir) (listed (cdr files) dir (put acc (sh/basename (car files)) t)))
           (t (listed (cdr files) dir acc))))
 
   ;; Problems of a source family: files nobody listed, and outside entries that are gone or are also sources.
   (def review-family ((root str) (fam Family) (files (list str))) -> (list str) (!fs-ro !try)
-    (let* ((found (members (sys-readdir (sh/path-join root (Family-dir fam))) fam nil)) (srcs (listed files (Family-dir fam) (make-map)))
+    (let* ((found (members (mp/package-files (sh/path-join root (Family-dir fam))) fam nil)) (srcs (listed files (Family-dir fam) (make-map)))
            (outside (reasoned (Family-outside fam) (make-map))))
       (blame (cat "unreviewed source files in " (Family-dir fam)) (absent found srcs outside nil)
         (blame "excluded source files that no longer exist" (absent (map-keys outside) (add-words found (make-map)) (make-map) nil)

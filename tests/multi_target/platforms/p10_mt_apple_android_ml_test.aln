@@ -7,6 +7,7 @@
 ;;; relocations, GNU-stack and header hygiene, the `--link-shared` soname / noexecstack / text linker argv, and the
 ;;; aarch64-darwin Mach-O object export table. Honors --no-skip, ALIEN_NO_SKIP=1 and CI=1.
 
+(import devtools.mod_path :as mp)
 (import fs_safe :as fs_safe)
 (import sh :as sh)
 (import str :as s)
@@ -152,7 +153,7 @@
     ((member (car todo) seen) (p10-foreign-import (cdr todo) seen))
     ((not (member (car todo) (p10-shader-modules))) (car todo))
     (t (let* ((k (cat "ext/ml/kernels/" (car todo) ".aln"))
-              (p (if (sh/file-p k) k (cat "lib/" (car todo) ".aln"))))
+              (p (if (sh/file-p k) k (mp/locate "." (cat "lib/" (car todo) ".aln")))))
          (p10-foreign-import (p10-imports (parse-lisp (read-file p)) (cdr todo)) (cons (car todo) seen))))))
 
 ;; Strict -c compile of one Vulkan source; returns "" on success or the diagnostic.

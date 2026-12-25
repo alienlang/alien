@@ -23,6 +23,7 @@
 ;;;   --require-packed  fail when a built alien-ml-rt or libalien_ml_rt.so carries no packed PTX
 ;;;   --check           exit 1 when any footprint exceeds its budget or a tracked file is missing (default: report only)
 ;;;   ALIEN_ML_SIZE_GIT optional env var overriding the `git` executable path (default: "git")
+(import devtools.mod_path :as mp)
 (import sh :as sh)
 (import str :as s)
 (import ml_guard.ptx_scan :as ptx)
@@ -345,7 +346,7 @@
       (build-aln-dir-tables (cdr alns) (put imps-by rel (nth 5 a)) (put by-dir ed (cons rel prev))))))
 ;; Loads and memoizes `(list ok-p mods imps ovf-p has-ptx)` for a `--lib-dir lib` module at `lib-dir/<ir>` so `.aln` reachability follows `ext/ml/<ed>/emitter -> lib/<mod> -> ext/ml/<ed>/helper` AND lets PTX originating in `lib/` seed local `ext/ml/` reachability without charging `lib/` bytes (Sol R49 H3 + Sol R50 H3!).
 (def- load-lib-aln-mod ((lib-dir str) (ir str) (lib-cache (map str any))) -> (pair (list any) (map str any)) (!fs-ro !try)
-  (if (has lib-cache ir) (cons (get lib-cache ir) lib-cache) (let* ((full (sh/path-join lib-dir ir))
+  (if (has lib-cache ir) (cons (get lib-cache ir) lib-cache) (let* ((full (sh/path-join lib-dir (mp/locate-in lib-dir ir)))
            (sr (xa-try (lambda () -> any (sys-stat full)))))
       (if (or (not (eq (at sr 0) 'ok)) (null (at sr 1)) (not (reg-stat-p (at sr 1))))
         (let ((e (list nil nil nil nil nil))) (cons e (put lib-cache ir e)))

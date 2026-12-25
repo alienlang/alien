@@ -1,4 +1,5 @@
 ;;; CPU-only regressions for Hopper and AdamW PTX generation plus plan and index builders.
+(import devtools.mod_path :as mp)
 (import sh :as sh)
 (import sjson :as j)
 (import str :as s)
@@ -27,9 +28,10 @@
         '("plan_sparse_batch" "emb-direct-toks" "gnorm-ref-toks" "rwad-ref-toks")))
 
 ;; Run the compiler with a private scratch root so leaks cannot be hidden by unrelated jobs.
-(def- jobs ((xs (list any)) (dir str)) -> (list any)
+(def- jobs ((xs (list any)) (dir str)) -> (list any) !fs-ro
+
   (if (null xs) nil
-    (let* ((m (car (car xs))) (path (cat "lib/ml/" m ".aln"))
+    (let* ((m (car (car xs))) (path (mp/locate "." (cat "lib/ml/" m ".aln")))
            (args (list "./build/alien" "--lib-dir" "lib" "--file" path "-O2" "--check-only" "--fail-on-opt-fallback" "--json")))
       (cons (vec m args (list (cons "TMPDIR" dir)) nil 180) (jobs (cdr xs) dir)))))
 

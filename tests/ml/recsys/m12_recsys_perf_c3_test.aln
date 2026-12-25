@@ -26,6 +26,7 @@
 ;;;   build/alien -O1 --lib-dir lib --file tests/ml/recsys/m12_recsys_perf_c3_test.aln --run main
 ;;; Optional env: ALIEN_ML_RT_BIN=<path-to-daemon> (e.g. a Clang ASan+UBSan build).
 
+(import devtools.mod_path :as mp)
 (import str :as strx)
 (import sh :as sh)
 (import sjson :as sjson)
@@ -197,7 +198,8 @@
 
 ;; Conses onto acc the lib path of each ml.recsys_serve* module named by an import form,
 ;; descending into module bodies.
-(def- serve-imports ((forms any) (acc (list str))) -> (list str)
+(def- serve-imports ((forms any) (acc (list str))) -> (list str) !fs-ro
+
   (if (not (pairp forms))
     acc
     (let ((f (car forms)))
@@ -206,7 +208,7 @@
         ((eq (car f) 'module) (serve-imports (cdr forms) (serve-imports (cdr (cdr f)) acc)))
         ((and (eq (car f) 'import) (strx/starts-with (str (car (cdr f))) "ml.recsys_serve"))
          (let ((m (str (car (cdr f)))))
-           (serve-imports (cdr forms) (cons (cat "lib/ml/" (sub m 3 (len m)) ".aln") acc))))
+           (serve-imports (cdr forms) (cons (mp/locate "." (cat "lib/ml/" (sub m 3 (len m)) ".aln")) acc))))
         (t (serve-imports (cdr forms) acc))))))
 
 ;; Collects the todo sources plus every ml.recsys_serve* module in their import closure;

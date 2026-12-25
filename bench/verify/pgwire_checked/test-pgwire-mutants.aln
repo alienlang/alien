@@ -2,6 +2,7 @@
 ;;; PostgreSQL v3.0 production mutation gate. Uses the RTP/RTCP runner conventions
 ;;; and Parquet-style isolated proof controls, with independent runtime assertions.
 ;;; Checked-codec methodology inspired by https://github.com/anthropics/rattle.
+(import devtools.mod_path :as mp)
 (import sh :as sh)
 (import str :as s)
 
@@ -192,7 +193,7 @@
   (if (null files)
     t
     (let* ((f (car files))
-           (body (sh/read-file-or (sh/path-join "lib" f) "")))
+           (body (sh/read-file-or (mp/locate "." (cat "lib/" f)) "")))
       (if (or (fx= (len body) 0) (not (sh/write-atomic (sh/path-join dst-dir f) body 420)))
         nil
         (copy-lib-files (cdr files) dst-dir)))))

@@ -5,6 +5,7 @@
 ;;;   - ext/ml/kernels/rt_cuda_kernels_leaves.aln (ck_as_*)
 ;;;   - ext/ml/kernels/rt_cuda_xform_leaves.aln (xf_as_*)
 
+(import devtools.mod_path :as mp)
 (import sh :as sh)
 (import str :as s)
 (import ml.runtime_build :as rtbuild)
@@ -315,6 +316,13 @@
       "    (c-free b) (c-free o) (c-free a1) (c-free a2) (c-free pl))"
       "  (print \"[OK] Direct C-ABI rt_cuda_xform leaves (19 xf_as_* functions)\") t)")
     "\n"))
+
+;; Copies library inputs into the scratch checkout td under their logical paths.
+(def- stage-lib-inputs! ((td str) (deps (list str))) -> bool (!fs !fs-ro !exec)
+  (or (null deps)
+      (progn (sh/mkdir-p (sh/dirname (cat td "/" (car deps))))
+             (write-file (cat td "/" (car deps)) (read-file (mp/locate "." (car deps))))
+             (stage-lib-inputs! td (cdr deps)))))
 
 ;; Hostile negative tests & scale tests (4097+ pool, min-heap trim, HT bounds, cmdline/ldcache/smem/launch/xform).
 (def- driver-hostile-src () -> str
@@ -634,6 +642,7 @@
              (fbld (sh/path-join frep "build"))
              (tbin (sh/path-join tmp "tool_bin"))
              (_m1 (sh/mkdir-p fsrc)) (_m2 (sh/mkdir-p fbld)) (_m3 (sh/mkdir-p tbin))
+             (_m4 (stage-lib-inputs! frep (rtbuild/rt-lib-inputs nil)))
              (_w0 (write-file (sh/path-join fsrc "alien_ml_rt.c") "int main(void){return 0;}\n"))
              (_w1 (write-file (sh/path-join tbin "alien") "#!/bin/sh\nexit 0\n"))
              (_w2 (write-file (sh/path-join tbin "alien-compiler") "comp-v1\n"))

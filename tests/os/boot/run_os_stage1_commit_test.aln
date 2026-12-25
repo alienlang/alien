@@ -11,6 +11,7 @@
 ;;;      and Section 8.6/8.7 phase-2 formatter (genesis table at BA-MAX-ID, pin-first AOSFB1 + exact object CID checks).
 ;;;   4. Transitive S-expr import closure + os.sys trap-absence audit + --caps none + E2E stage1_test.aln.
 
+(import devtools.mod_path :as mp)
 (import str :as s)
 (import sh :as sh)
 (import result :as res)
@@ -746,7 +747,7 @@
   (if (null queue) (reverse seen)
     (let ((m (car queue)))
       (if (mem-str m seen) (transitive-closure (cdr queue) seen)
-        (let* ((p (cat "lib/" (s/replace-all m "." "/") ".aln"))
+        (let* ((p (mp/locate "." (cat "lib/" (s/replace-all m "." "/") ".aln")))
                (src (if (sh/exists-p p) (read-file p) ""))
                (ds (if (fx> (len src) 0) (direct-imports src) (res/Ok nil)))
                (next (if (res/ok-p ds) (res/ok-val ds) nil)))

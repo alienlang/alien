@@ -153,13 +153,14 @@
         (has-forbidden-import-go? clean 0 n))))
 
 ;; Verify every contract name in `xs` has a real non-comment, non-string call site `([mod/]fn ...)`
-;; in `lib/browser/*.aln` or `examples/alien_browser/*.aln` outside `verify_sec*.aln`.
+;; in `lib/browser/` (topic folders included) or `examples/alien_browser/*.aln` outside `verify_sec*.aln`.
 (def- check-callers ((xs (list str))) -> bool (!io !exec)
   (if (null xs)
     t
     (let* ((fn (car xs))
            ;; Strip Alien string literals and `;` comments via sed before checking for live `([mod/]fn ...)` calls!
-           (cmd (cat "for f in lib/browser/*.aln examples/alien_browser/*.aln; do "
+           (cmd (cat "for d in lib/browser lib/browser/*_mods; do [ ! -e \"$d\" ] || ls \"$d\" > /dev/null || exit 1; done; "
+                     "for f in lib/browser/*.aln lib/browser/*_mods/*.aln examples/alien_browser/*.aln; do [ -f \"$f\" ] || continue; "
                      "case \"$f\" in *verify_sec.aln|*verify_sec_v18.aln) continue ;; esac; "
                      "sed -E 's/\"([^\"\\\\]|\\\\.)*\"/\"\"/g; s/;.*$//' \"$f\" "
                      "| grep -qE '\\(([a-zA-Z0-9_-]+/)?" fn "([[:space:]]|\\)|$)' && exit 0; "

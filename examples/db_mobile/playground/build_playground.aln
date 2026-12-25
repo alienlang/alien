@@ -4,6 +4,7 @@
 ;;; profile_seal.wasm, playground_core.wasm, and web_codec.wasm into a fresh staging directory, verifies the exact
 ;;; 13-file bundle, and atomically replaces --out-dir (refusing symlinks). index.html is generated here.
 
+(import devtools.mod_path :as mp)
 (import cli :as cli)
 (import json :as json)
 (import sh :as sh)
@@ -134,7 +135,7 @@
                        (prof str) (gz-bin (? str))) -> (tuple i64 str i64) (!io !fs-ro !exec !try)
   (compile-wasm-module canon-root alien-bin stage-dir
                        (cat "profile_" prof)
-                       (cat "lib/db_mobile/profile_" prof ".aln")
+                       (mp/locate "." (cat "lib/db_mobile/profile_" prof ".aln"))
                        (cat "profile_" prof ".wasm")
                        "-O1"
                        "16"

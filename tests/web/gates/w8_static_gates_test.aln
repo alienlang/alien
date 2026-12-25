@@ -9,6 +9,8 @@
 ;;;   build/alien --caps fs-ro --strict-types -O2 --lib-dir lib --file tests/web/gates/w8_static_gates_test.aln --run main
 ;;; main returns 42 when every gate holds (each failing gate raises "FAIL: <label>").
 
+(import devtools.mod_path :as mp)
+
 ;; Fail loudly with a descriptive message if ok is nil.
 (def- chk ((label str) (ok bool)) -> bool (if ok t (error (cat "FAIL: " label))))
 
@@ -25,9 +27,9 @@
 ;; The U+2014 byte sequence.
 (def- em-dash () -> str (cat (bytes-byte 226) (bytes-byte 128) (bytes-byte 148)))
 
-;; The .aln sources of directory dir, as paths.
+;; The .aln sources of package directory dir and its topic folders, as paths.
 (def- aln-files ((dir str)) -> (list str) !fs-ro
-  (let ((xs (sys-readdir dir))) (if (pairp xs) (aln-filter dir xs nil) (error (cat "FAIL: cannot list " dir)))))
+  (aln-filter dir (mp/package-files dir) nil))
 
 ;; Paths of the names of xs ending in .aln.
 (def- aln-filter ((dir str) (xs (list str)) (acc (list str))) -> (list str)

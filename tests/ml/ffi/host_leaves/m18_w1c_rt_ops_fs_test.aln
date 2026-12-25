@@ -1068,6 +1068,8 @@
 (def- copy-build-lib! ((libdir str) (src str)) -> bool (!io !fs !fs-ro !exec)
   (sh/mkdir-p (sh/path-join libdir "ml"))
   (run-ok! "copy ml.runtime_build imports" (list "cp" "lib/str.aln" "lib/sh.aln" "lib/san_probe.aln" libdir))
+  (sh/mkdir-p (sh/path-join libdir "devtools"))
+  (write-file (sh/path-join libdir "devtools/mod_path.aln") (read-file "lib/devtools/mod_path.aln"))
   (write-file (sh/path-join libdir "ml/runtime_build.aln") src))
 
 ;; Daemon fingerprint (compute-rt-src-hash of this checkout) computed by ml.runtime_build loaded from libdir.

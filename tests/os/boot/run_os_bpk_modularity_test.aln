@@ -17,6 +17,7 @@
 ;;;       fixtures (renames, edit, untracked, tab-path, ambig ref, short main, assume-unchanged, ignored, mixed bpk+crypto).
 ;;; Usage: tests/os/boot/run_os_bpk_modularity_test.aln [--no-build] [--base-ref <ref>]
 
+(import devtools.mod_path :as mp)
 (import str :as s)
 (import sh :as sh)
 (import result :as res)
@@ -119,7 +120,7 @@
 ;; Resolve module name m under root/lib/ or root/lib/exp/; returns "" if unresolved.
 (def- resolve-mod-path ((root str) (m str)) -> str !fs-ro
   (let* ((rel (mod-to-rel m))
-         (p1 (sh/path-join root (cat "lib/" rel ".aln"))))
+         (p1 (sh/path-join root (mp/locate root (cat "lib/" rel ".aln")))))
     (if (sh/file-p p1) p1
       (let ((p2 (sh/path-join root (cat "lib/exp/" rel ".aln"))))
         (if (sh/file-p p2) p2 "")))))
@@ -1179,7 +1180,7 @@
             (and (put-file (sh/path-join dir ".git/info/exclude") "lib/crypto_ign.aln\n")
                  (put-file (sh/path-join dir "lib/crypto_ign.aln") "(module crypto_ign)\n")))
            ((equal mode "mixed-bpk")
-            (and (put-file (sh/path-join dir "lib/os/boot_access.aln") "(module os.boot_access)\n")
+            (and (put-file (sh/path-join dir (mp/flat-path "lib/os/boot_access.aln")) "(module os.boot_access)\n")
                  (put-file (sh/path-join dir "lib/crypto_fix.aln") "(module crypto_fix)\n;; mixed\n")))
            (t nil)))))
 

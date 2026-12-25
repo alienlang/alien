@@ -23,6 +23,7 @@
 ;;; Exit status 0 iff every existing closure builds natively, wasm32-web profiles build where the toolchain works,
 ;;; and every artifact passes its audit.
 
+(import devtools.mod_path :as mp)
 (import str :as s)
 (import sh :as sh)
 
@@ -130,7 +131,7 @@
 ;; Members of ms whose lib/<m>.aln exists (present = t) or not (present = nil).
 (def- on-disk ((root str) (ms (list any)) (present bool) (acc (list any))) -> (list any) (!fs-ro !exec)
   (cond ((null ms) (reverse acc))
-        ((eq (sh/file-p (sh/path-join root (cat "lib/" (s/replace-all (car ms) "." "/") ".aln"))) present)
+        ((eq (sh/file-p (sh/path-join root (mp/locate root (cat "lib/" (s/replace-all (car ms) "." "/") ".aln")))) present)
          (on-disk root (cdr ms) present (cons (car ms) acc)))
         (t (on-disk root (cdr ms) present acc))))
 

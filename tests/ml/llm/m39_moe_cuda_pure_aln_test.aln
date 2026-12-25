@@ -29,6 +29,7 @@
 
 (import sh :as sh)
 (import str :as sx)
+(import devtools.mod_path :as mp)
 (import ml_llm_test_helpers :only (count-sub has? resolve-cands resolve-tool))
 (import ml_llm_pure_helpers :only (ins-asc))
 
@@ -873,11 +874,11 @@
          (clean (sh/exec-timeout 60 nil (list "make" "-n" "-C" moe "clean" "ALIEN_RUN=/nonexistent/alien-run") "")))
     (check! "up-to-date build does not rebuild amoe_host_engine.o" (not (dry-run-rebuilds-p moe nil)))
     (check! "editing lib/ml/ptx_emit_sm80.aln (single-line transitive import) rebuilds amoe_host_engine.o"
-            (dry-run-rebuilds-p moe (list "-W" (sh/path-join lib "ml/ptx_emit_sm80.aln"))))
+            (dry-run-rebuilds-p moe (list "-W" (sh/path-join (sh/cwd) (mp/locate "." "lib/ml/ptx_emit_sm80.aln")))))
     (check! "touching local zz_dep.aln, reached only via a MULTILINE (import\n zz_dep) in amoe_launch.aln, rebuilds amoe_host_engine.o"
             (dry-run-rebuilds-p moe (list "-W" "zz_dep.aln")))
     (check! "touching lib/gpu_bank_sm90a.aln, reached only via the MULTILINE gpu_verify_sm90a import, rebuilds amoe_host_engine.o"
-            (dry-run-rebuilds-p moe (list "-W" (sh/path-join lib "gpu_bank_sm90a.aln"))))
+            (dry-run-rebuilds-p moe (list "-W" (sh/path-join (sh/cwd) (mp/locate "." "lib/gpu_bank_sm90a.aln")))))
     (check! "a module named only inside a comment (zz_decoy.aln) is NOT a dependency"
             (not (dry-run-rebuilds-p moe (list "-W" "zz_decoy.aln"))))
     (check! "a build goal fails LOUDLY when the closure walker cannot run (no silently dropped deps)"
@@ -903,7 +904,7 @@
     (check! (cat "MOE_PTX_CLOSURE (emit_moe_ptx.aln + ptxas_check.aln) contains lib/sh.aln and lib/str.aln: " ptx)
             (and (has? ptx "emit_moe_ptx.aln") (has? ptx (sh/path-join lib "sh.aln")) (has? ptx (sh/path-join lib "str.aln"))))
     (check! (cat "MOE_ENG_CLOSURE walks the engine edges (local and lib): " eng)
-            (and (has? eng "amoe_launch.aln") (has? eng "zz_dep.aln") (has? eng (sh/path-join lib "ml/ptx_emit_sm80.aln"))))
+            (and (has? eng "amoe_launch.aln") (has? eng "zz_dep.aln") (has? eng (sh/path-join (sh/cwd) (mp/locate "." "lib/ml/ptx_emit_sm80.aln")))))
     (check! "MOE_ENG_CLOSURE never contains lib/sh.aln or lib/str.aln"
             (and (not (has? eng (sh/path-join lib "sh.aln"))) (not (has? eng (sh/path-join lib "str.aln")))))
     (check! "a ptx-check-only invocation skips the engine walk" (equal eng-in-ptx ""))
@@ -1174,9 +1175,7 @@
 
 ;; An unsearchable local directory makes lstat of acc/b.aln fail with EACCES even though a VALID lib fallback libfx/acc/b.aln
 ;; exists: moe_deps.aln fails closed with one clean line (skipped when running as root, which bypasses permission checks).
-;; This is a deliberate, documented difference: `alien --check-only` maps the failed lstat to "absent" and falls through to
-;; the lib module (asserted here so a compiler change is noticed), whereas a build rule must never record a dependency list
-;; for a module it could not examine. The mode is restored before any assertion.
+;; The compiler stops on the failed lstat as well. The mode is restored before any assertion.
 (def- check-walker-eacces ((fx str)) -> i64 (!io !fs-ro !fs-rw !exec)
   (let* ((c (stage-case fx "eacces" "(import acc.b :as ab)"))
          (uid (sx/trim (at (sh/exec-timeout 15 nil (list "id" "-u") "") 1))))
@@ -1188,12 +1187,12 @@
         (check! "moe_deps.aln fails closed when lstat hits EACCES, even with a valid lib fallback" (not (fx= (at r 0) 0)))
         (check! (cat "EACCES failure prints nothing on stdout and one clean diagnostic line: " (at r 1) (at r 2))
                 (and (equal (at r 1) "") (one-diag-p (at r 2))))
-        (check! (cat "documented difference: alien --check-only falls through to the lib module after a failed lstat: " (at a 1) (at a 2))
-                (fx= (at a 0) 0))
+        (check! (cat "alien --check-only stops after a failed lstat too: " (at a 1) (at a 2))
+                (and (not (fx= (at a 0) 0)) (has? (at a 2) "cannot inspect the path of module")))
         0))))
 
 ;; A real ELOOP: --lib-dir `a` is a symlink cycle (a -> b, b -> a), so after the absent local candidate falls through to lib,
-;; lstat of a/dep.aln fails with ELOOP. moe_deps.aln fails closed (empty stdout, ONE `moe_deps:` line) and never treats it as absent.
+;; the root itself is refused as a symlink. moe_deps.aln fails closed (empty stdout, ONE `moe_deps:` line) and never treats it as absent.
 (def- check-walker-eloop ((fx str)) -> i64 (!io !fs-ro !fs-rw !exec)
   (let* ((c (stage-case fx "eloop" "(import dep :as d)"))
          (_1 (run-in c (list "ln" "-s" "b" "a"))) (_2 (run-in c (list "ln" "-s" "a" "b")))
@@ -1203,7 +1202,7 @@
             (and (not (fx= (at pre 0) 0)) (has? (at pre 2) "Too many levels of symbolic links")))
     (check! "moe_deps.aln fails closed on an ELOOP lstat" (not (fx= (at r 0) 0)))
     (check! (cat "ELOOP failure prints nothing on stdout and one clean `moe_deps:` line: " (at r 1) (at r 2))
-            (and (equal (at r 1) "") (one-diag-p (at r 2)) (has? (at r 2) "cannot lstat")))
+            (and (equal (at r 1) "") (one-diag-p (at r 2)) (has? (at r 2) "refusing symlinked module path")))
     0))
 
 ;; The import-syntax cases (text, why): each is validated BEFORE inline-module names are filtered and must fail closed.
@@ -1309,7 +1308,8 @@
          (_c (check! "stage the stamp fixture"
                (and (fx= (at (sh/exec-timeout 30 nil (list "cp" (sh/path-join cwd "ext/ml/moe/Makefile") (sh/path-join cwd "ext/ml/moe/moe_deps.aln")
                                                            (sh/path-join cwd "ext/ml/moe/amoe_exports.map") fx) "") 0) 0)
-                    (fx= (at (sh/exec-timeout 30 nil (list "cp" (sh/path-join cwd "lib/sh.aln") (sh/path-join cwd "lib/str.aln") lib) "") 0) 0))))
+                    (fx= (at (sh/exec-timeout 30 nil (list "cp" (sh/path-join cwd "lib/sh.aln") (sh/path-join cwd "lib/str.aln") lib) "") 0) 0)
+                    (put-file! fx "lib_MOE_DEPS_FAILED/devtools/mod_path.aln" (read-file "lib/devtools/mod_path.aln")))))
          (_w (progn (write-file (sh/path-join fx "amoe_host_engine.aln") (stamp-engine-src))
                     (write-file (sh/path-join fx "zz_val.aln") (stamp-val-src 11))
                     (write-file (sh/path-join fx "main.c")
@@ -1317,7 +1317,7 @@
          (b1 (stamp-make fx lib)) (v1 (stamp-probe fx cc))
          (_o (backdate! (list (sh/path-join fx "Makefile") (sh/path-join fx "moe_deps.aln") (sh/path-join fx "amoe_exports.map")
                               (sh/path-join fx "amoe_host_engine.aln") (sh/path-join fx "zz_val.aln") (sh/path-join lib "zz_val.aln")
-                              (sh/path-join lib "sh.aln") (sh/path-join lib "str.aln") stamp)))
+                              (sh/path-join lib "sh.aln") (sh/path-join lib "str.aln") (sh/path-join lib "devtools/mod_path.aln") stamp)))
          (b2 (stamp-make fx lib)) (m2 (nth 1 (sys-stat stamp)))
          (_d (sys-unlink (sh/path-join fx "zz_val.aln")))
          (b3 (stamp-make fx lib)) (v3 (stamp-probe fx cc)) (m3 (nth 1 (sys-stat stamp)))

@@ -10,6 +10,7 @@
 ;;; To accept a change: compare it with the mirror, rerun the mutants, and record the digest that the complaint prints.
 
 (module render_closure
+  (import devtools.mod_path :as mp)
   (import sh :as sh)
   (import str :as s)
   (import crypto :as crypto)
@@ -189,10 +190,11 @@
           ((and (pairp (car forms)) (equal (str (car (car forms))) "module")) (cdr (cdr (car forms))))
           (t (module-body (cdr forms)))))
 
-  ;; Parsed file below root, cached by its relative path. An unreadable file has no forms, so its pins fail.
+  ;; Parsed file below root, cached by its logical path; a topic folder is not part of it. An unreadable file has no forms,
+  ;; so its pins fail.
   (def- source-of ((root str) (path str) (cache (map str Source))) -> (pair Source (map str Source)) (!fs-ro !try)
     (if (has cache path) (cons (get cache path) cache)
-      (let* ((body (module-body (at (try-parse-lisp (sh/read-file-or (sh/path-join root path) "")) 1)))
+      (let* ((body (module-body (at (try-parse-lisp (sh/read-file-or (sh/path-join root (mp/locate root (mp/flat-path path))) "")) 1)))
              (src (make-Source (index-forms body (map)) (index-imports body (map)))))
         (cons src (put cache path src)))))
 

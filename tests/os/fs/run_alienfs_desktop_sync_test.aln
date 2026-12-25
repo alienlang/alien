@@ -16,6 +16,7 @@
 ;;;   3. Node >= 24 Wasm32 Desktop Persistence E2E (tests/web/desktop_fs_sync_e2e.aln) incl. the optional real-browser gate
 ;;;      (web_fs_persist.mjs --self-test runs in tests/os/fs/run_alienfs_wasm_test.aln).
 
+(import devtools.mod_path :as mp)
 (import result :as res)
 (import sh :as sh)
 (import str :as s)
@@ -1010,7 +1011,7 @@
          (plant (parse-lisp "(module m (def f ((a i64) b) -> (vec any) a) (struct S (x i64) y))"))
          (ok (chk (fx= (len (strict-viol-list plant "plant" nil)) 3) "strict gate self-test must flag planted any, untyped param, and untyped field" t))
          (chk1 (lambda ((m str)) -> bool
-                 (let* ((path (sh/path-join lib-dir (cat (s/replace-all m "." "/") ".aln"))) (forms (parse-lisp (read-file path))) (viol (strict-viol-list forms m nil)) (nd (count-defs forms 0))
+                 (let* ((path (or (mp/module-file lib-dir m) m)) (forms (parse-lisp (read-file path))) (viol (strict-viol-list forms m nil)) (nd (count-defs forms 0))
                         (r (sh/exec-cmd (list alien-bin "--caps" "none" "--check-only" "--lib-dir" lib-dir "--file" path) "")))
                    (and (chk (null viol) (cat m " strict-typing violations: " (string-join viol "; ")) t)
                         (chk (fx>= nd 60) (cat m " strict scan saw only " (str nd) " defs") t)

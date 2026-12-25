@@ -23,6 +23,7 @@
 ;;;      detection off and both endpoints of a rename classified, and committed and staged rename fixtures.
 ;;; Usage: run_os_hal_modularity_test.aln [--no-build] (skips the builds of item 5).
 
+(import devtools.mod_path :as mp)
 (import str :as s)
 (import sh :as sh)
 (import os_test_helpers :only (ck))
@@ -300,8 +301,9 @@
   (cond ((null rows) nil) ((equal (car (car rows)) m) (car rows)) (t (module-row m (cdr rows)))))
 
 ;; Source path of module m under lib (a "/" or "." in m names a subdirectory).
-(def- mod-path ((root str) (m str)) -> str
-  (sh/path-join root (cat "lib/" (s/replace-all m "." "/") ".aln")))
+(def- mod-path ((root str) (m str)) -> str !fs-ro
+
+  (sh/path-join root (mp/locate root (cat "lib/" (s/replace-all m "." "/") ".aln"))))
 
 ;; Import names of source text: every (import X ...) at top level or directly in a (module ...) form.
 (def- imports-of ((text str)) -> (list any)
@@ -801,7 +803,7 @@
 (def- copy-mods ((root str) (lib str) (ms (list any))) -> bool (!fs !fs-ro !exec)
   (cond ((null ms) t)
         ((let ((rel (cat (s/replace-all (car ms) "." "/") ".aln")))
-           (and (sh/mkdir-p (sh/dirname (sh/path-join lib rel))) (put-file (sh/path-join lib rel) (read-file (sh/path-join root (cat "lib/" rel))))))
+           (and (sh/mkdir-p (sh/dirname (sh/path-join lib rel))) (put-file (sh/path-join lib rel) (read-file (sh/path-join root (mp/locate root (cat "lib/" rel)))))))
          (copy-mods root lib (cdr ms)))
         (t nil)))
 

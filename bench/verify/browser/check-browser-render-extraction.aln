@@ -15,6 +15,7 @@
 ;;;   (5) Byte-exact build/alien-lean extraction of bench/verify/browser/BrowserRenderMathExtracted.lean;
 ;;;   (6) Unless --update is given, every library definition those functions reach has the form recorded in render_closure.aln.
 
+(import devtools.mod_path :as mp)
 (import sh :as sh)
 (import str :as s)
 (import render_closure :as rc)
@@ -121,7 +122,7 @@
 
 ;; Parse one Alien module file into ModInfo.
 (def- load-mod ((path str)) -> ModInfo (!fs-ro !try)
-  (let ((raw (sh/read-file-or path "")))
+  (let ((raw (sh/read-file-or (mp/locate "." (mp/flat-path path)) "")))
     (if (fx= (len raw) 0)
       (make-modinfo nil nil (map) (map))
       (load-mod-forms (parse-lisp raw)))))

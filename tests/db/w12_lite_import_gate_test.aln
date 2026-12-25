@@ -9,6 +9,8 @@
 ;;; Run with: ALIEN_MACRO_CACHE=... build/alien --strict-types -O2 --lib-dir lib \
 ;;;             --file tests/db/w12_lite_import_gate_test.aln --run main
 
+(import devtools.mod_path :as mp)
+
 ;; Trim trailing ASCII whitespace (\n, \r, space, tab) from s up to length n.
 (def- trim-end ((s str) (n i64)) -> str
   (if (fx<= n 0)
@@ -106,8 +108,9 @@
     (t (split-lines-loop s start (fx+ i 1) n acc))))
 
 ;; Convert a path like "lib/db/aql.aln" into its full module name "db.aql".
-(def- path->mod-name ((path str)) -> str
-  (let* ((p1 (if (starts-with-p path "lib/db/") (sub path (len "lib/db/") (len path)) path))
+(def- path->mod-name ((path0 str)) -> str
+  (let* ((path (mp/flat-path path0))
+         (p1 (if (starts-with-p path "lib/db/") (sub path (len "lib/db/") (len path)) path))
          (p2 (if (ends-with-p p1 ".aln") (sub p1 0 (fx- (len p1) 4)) p1)))
     (cat "db." p2)))
 
@@ -481,10 +484,14 @@
                             (progn (print (cat "  [FAIL] run embed_lite_c aarch64-linux QEMU C11 harness: " (at ra 2))) (fx+ f1 1)))))))))
          f2)))))
 
+;; Module files among the entries of lib/db/, topic folders included.
+(def- db-sources ((es (list str)) (acc (list str))) -> (list str)
+  (if (null es) (reverse acc)
+    (let ((n (len (car es)))) (db-sources (cdr es) (if (and (fx> n 4) (equal (sub (car es) (fx- n 4) n) ".aln")) (cons (cat "lib/db/" (car es)) acc) acc)))))
+
 ;; Entry point: run unit regressions, strict allowlist import-graph gate, and E2E lite Wasm & C-ABI checks.
 (def main () -> i64 (!io !fs !fs-ro !exec)
-  (let* ((ls-r (sys-exec (list "sh" "-c" "ls lib/db/*.aln") ""))
-         (paths (split-lines-loop (at ls-r 1) 0 0 (len (at ls-r 1)) nil))
+  (let* ((paths (db-sources (mp/package-files "lib/db") nil))
          (g (build-graph-loop paths (map)))
          (cores (core-lite-modules))
          (_ (print "=== Wave 12-0 Import-Graph Gate Unit Regressions ==="))

@@ -10,6 +10,7 @@
 ;;;      opt-in touch_kit_scroll.mjs <= 12 KiB raw / 3.5 KiB gz9).
 ;;;   5. Pay-for-what-you-import .aot.wasm ladder (theme-only <= 8 KiB / 4 KiB gz9; nav+forms+list <= 28 KiB / 12 KiB gz9).
 
+(import devtools.mod_path :as mp)
 (import result :as res)
 (import sh :as sh)
 (import str :as s)
@@ -150,7 +151,7 @@
         (if (fx>= (len out) 64) (sub out 0 64) ""))
       "")))
 
-;; Copy top-level .aln modules and lib/touch/ into dst-lib (excluding touch_kit, avoiding symlinks rejected by xa_cli).
+;; Copy top-level .aln modules, their topic folders and lib/touch/ into dst-lib (excluding touch_kit, avoiding symlinks rejected by xa_cli).
 (def- copy-lib-entries ((real-lib str) (dst-lib str) (names (list str))) -> bool (!fs-ro !exec)
   (if (null names)
     t
@@ -160,7 +161,7 @@
       (cond
         ((or (equal nm "touch_kit") (equal nm ".") (equal nm ".."))
          (copy-lib-entries real-lib dst-lib (cdr names)))
-        ((or (equal nm "touch") (and (s/ends-with nm ".aln") (sh/file-p src)))
+        ((or (equal nm "touch") (equal nm "TOPIC-FOLDERS") (mp/topic-p nm) (and (s/ends-with nm ".aln") (sh/file-p src)))
          (let ((r (sh/exec-cmd (list "cp" "-r" "--" src dst) "")))
            (if (fx= (at r 0) 0) (copy-lib-entries real-lib dst-lib (cdr names)) nil)))
         (t (copy-lib-entries real-lib dst-lib (cdr names)))))))

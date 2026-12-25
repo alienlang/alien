@@ -14,6 +14,7 @@
 ;;; Run from repo root:
 ;;;   build/alien -O1 --lib-dir lib --file tests/ml/gpu/m10_ptx_hygiene_test.aln --run main
 
+(import devtools.mod_path :as mp)
 (import str :as s)
 (import sh :as sh)
 (import fs_safe :as fs-safe)
@@ -163,10 +164,10 @@
                       (not (null (member "-lm" cmd)))
                       (not (null (member "-ldl" cmd)))
                       (not (null (member "-lpthread" cmd))))))
-  (let* ((entries (sys-readdir "lib/ml"))
+  (let* ((entries (mp/package-files "lib/ml"))
          (cnt (scan-ml-hygiene-loop "lib/ml" entries 0)))
     (assert-true "lib/ml has >= 75 .aln modules" (fx>= cnt 75))
-    (print (cat "[PASS] gate1_hygiene: " (str cnt) " lib/ml/*.aln files (0 !dyn, 0 em dashes)"))
+    (print (cat "[PASS] gate1_hygiene: " (str cnt) " lib/ml .aln files (0 !dyn, 0 em dashes)"))
     t))
 
 ;; ---------------------------------------------------------------------------

@@ -23,6 +23,7 @@
 ;;;   alien-mcp.aln --self-test             run pure, security, compiler, and Lean checks
 ;;;   alien-mcp.aln --help                  show usage and exit 0
 
+(import devtools.mod_path :as mp)
 (import json :as json)
 (import jtools.jsonrpc :as rpc)
 (import path :as path)
@@ -1019,8 +1020,10 @@
       ((not (null err1)) err1)
       (sib-reg nil)
       (t
-       (let ((chk (check-path-allowed env (sh/path-join (sh/path-join (Env-repo env) "lib") f))))
-         (if (null (car chk)) (cat "manifest referenced path rejected: " (cdr chk)) nil))))))
+       (let ((p (xa-try (lambda () (mp/locate (Env-repo env) (cat "lib/" f))))))
+         (if (not (eq (at p 0) 'ok)) (cat "manifest referenced path rejected: outside allowed roots: " (str (at p 1)))
+           (let ((chk (check-path-allowed env (sh/path-join (Env-repo env) (at p 1)))))
+             (if (null (car chk)) (cat "manifest referenced path rejected: " (cdr chk)) nil))))))))
 
 ;; Validates one copy-libs or mutant edit file path across both lexical and canonical source dirs (matching verify_mutants.aln).
 (def- check-mutant-ref-path ((env Env) (src-dirs (pair str str)) (f str)) -> (? str) (!fs-ro !exec !try)

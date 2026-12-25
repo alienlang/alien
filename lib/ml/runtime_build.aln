@@ -3,11 +3,12 @@
 ;;; only a compiler that san_probe proved can compile, link and run sanitized code.
 
 (module ml.runtime_build
+  (import devtools.mod_path :as mp)
   (import str :as s)
   (import sh :as sh)
   (import san_probe :as sp)
   (export build-daemon san-cc-for prepare-ptx-overlays emit-ptx-overlays emit-ptx-overlays-into w2-leaf-flags build-w5a-leaves w5a-leaf-flags
-          build-c1-leaf-objs c1-leaf-flags compute-rt-src-hash cpu-leaf-link-flags cpu-leaf-link-flags-at cpu-leaf-cache-key cpu-leaf-defs cpu-leaf-objs overlay-compile-flags with-cpu-leaves)
+          build-c1-leaf-objs c1-leaf-flags compute-rt-src-hash rt-lib-inputs cpu-leaf-link-flags cpu-leaf-link-flags-at cpu-leaf-cache-key cpu-leaf-defs cpu-leaf-objs overlay-compile-flags with-cpu-leaves)
 
   ;; True iff directory entry e is a runtime *.{c,h,m} source.
   (def- c-source-ext-p ((e str)) -> bool
@@ -24,6 +25,29 @@
     (if (null files) (reverse acc)
       (let ((e (hash-file-entry (cat pfx (car files)) (sh/path-join base-dir (car files)))))
         (hash-rt-sources-loop base-dir pfx (cdr files) (if (stringp e) (cons (str e) acc) acc)))))
+
+  ;; Library files whose content is part of the daemon key, by logical path.
+  (def rt-lib-inputs ((gen-ptx-p bool)) -> (list str)
+    (append
+      (list "lib/common_util.aln" "lib/ml/math_pure.aln" "lib/ml/cuda_gemm_sym.aln" "lib/ml/cuda_ptx_util.aln")
+      (if gen-ptx-p
+        (list "lib/crypto.aln" "lib/crypto_ecc_vm.aln" "lib/crypto_field25519.aln" "lib/crypto_hash.aln"
+              "lib/crypto_scalar25519.aln" "lib/ml/bin_codec.aln" "lib/ml/num.aln" "lib/ml/gpu_ir.aln"
+              "lib/ml/gpu_verify_v2.aln" "lib/ml/ptx_emit.aln" "lib/ml/ptx_emit_sm80.aln" "lib/ml/ptx_opt.aln"
+              "lib/ml/ptx_parse.aln" "lib/ml/ptx_verify_isa.aln" "lib/ml/ptx_verify_o2.aln" "lib/ml/gpu_math.aln"
+              "lib/ptx_emit_cabi.aln" "lib/ptx_emit_cabi_sm100.aln" "lib/ptx_emit_cabi_verify.aln" "lib/result.aln"
+              "lib/sh.aln" "lib/str.aln")
+        nil)))
+
+  ;; Hashes library inputs under their logical path, wherever their topic folder is. A missing input is an error, because
+  ;; leaving it out would reuse a stale daemon.
+  (def- hash-lib-deps ((root0 str) (deps (list str))) -> (list str) (!fs-ro !exec)
+    (let ((root (or (sh/realpath root0) root0))) (hash-located root deps (mp/locate-all root deps))))
+
+  (def- hash-located ((root str) (deps (list str)) (files (list str))) -> (list str) !fs-ro
+    (if (null deps) nil
+      (let ((e (hash-file-entry (car deps) (sh/path-join root (car files)))))
+        (cons (if (stringp e) (str e) (error (cat "ML runtime build input is missing: " (car deps)))) (hash-located root (cdr deps) (cdr files))))))
 
   ;; Resolves symlinks on a binary path and canonicalizes its parent directory via POSIX cd -P.
   (def- resolve-real-file ((path str) (hops i64)) -> str (!fs-ro !exec)
@@ -136,19 +160,7 @@
            (c-h-files (s/sort-strings (keep-if c-source-ext-p entries nil)))
            (kdir (sh/path-join src-dir "kernels"))
            (k-files (if (sh/dir-p kdir) (s/sort-strings (keep-if (lambda ((e str)) -> bool (s/ends-with e ".aln")) (sys-readdir kdir) nil)) nil))
-           (base-deps (list "lib/common_util.aln" "lib/ml/math_pure.aln"
-                            "lib/ml/cuda_gemm_sym.aln" "lib/ml/cuda_ptx_util.aln"))
-           (ptx-deps (if gen-ptx-p
-                       (list "lib/crypto.aln" "lib/crypto_ecc_vm.aln" "lib/crypto_field25519.aln"
-                             "lib/crypto_hash.aln" "lib/crypto_scalar25519.aln"
-                             "lib/ml/bin_codec.aln" "lib/ml/num.aln" "lib/ml/gpu_ir.aln"
-                             "lib/ml/gpu_verify_v2.aln" "lib/ml/ptx_emit.aln" "lib/ml/ptx_emit_sm80.aln"
-                             "lib/ml/ptx_opt.aln" "lib/ml/ptx_parse.aln" "lib/ml/ptx_verify_isa.aln" "lib/ml/ptx_verify_o2.aln"
-                             "lib/ml/gpu_math.aln" "lib/ptx_emit_cabi.aln"
-                             "lib/ptx_emit_cabi_sm100.aln" "lib/ptx_emit_cabi_verify.aln"
-                             "lib/result.aln" "lib/sh.aln" "lib/str.aln")
-                       nil))
-           (lib-deps (append base-deps ptx-deps))
+           (lib-deps (rt-lib-inputs gen-ptx-p))
            (mode-tag (cat (if asan-p
                             "rt-v6:asan=1:no-recover:-march=native-ffp-contract=off"
                             "rt-v6:asan=0:-O3-march=native-ffp-contract=off")
@@ -159,7 +171,7 @@
            (parts (cons mode-tag
                         (append (hash-rt-sources-loop src-dir "" c-h-files nil)
                                 (hash-rt-sources-loop kdir "kernels/" k-files nil)
-                                (hash-rt-sources-loop repo-root "" lib-deps nil)
+                                (hash-lib-deps repo-root lib-deps)
                                 (leaf-tool-entries (leaf-toolchain repo-root))))))
       (s/bytes-to-hex (sha256 (string-join parts "\n")))))
 

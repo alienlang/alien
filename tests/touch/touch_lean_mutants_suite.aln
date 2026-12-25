@@ -2,15 +2,16 @@
 ;;; Run through touch_lean_mutants_test.aln. Each script receives `h : TargetClaim`, the statement frozen in
 ;;; bench/verify/touch/TouchExtractedContract.txt, over definitions regenerated from the edited production source.
 
+(import devtools.mod_path :as mp)
 (import lean_mutant_harness :as lm)
 
 ;; One mutant of lib/touch/<file>.aln whose generated definition is touch_<file>_<root>_typed.
-(def- mut ((id str) (file str) (root str) (thm str) (needle str) (repl str) (args str)) -> lm/Case
-  (lm/make-Case id (cat "lib/touch/" file ".aln") thm (cat "touch_" file "_" root "_typed") needle repl nil
+(def- mut ((id str) (file str) (root str) (thm str) (needle str) (repl str) (args str)) -> lm/Case !fs-ro
+  (lm/make-Case id (mp/locate "." (cat "lib/touch/" file ".aln")) thm (cat "touch_" file "_" root "_typed") needle repl nil
                 (cat "refute_by h " args " ..")))
 
 ;; Layout geometry and protocol admission mutants.
-(def- cases-a () -> (list lm/Case)
+(def- cases-a () -> (list lm/Case) !fs-ro
   (list
     (mut "m01_layout_mirror_omit_width" "layout_v2" "layout_mirror_rtl_x" "t30_layout_mirror_rtl_x_involutive"
       "(fx- (fx- container-w x) w)" "(fx- container-w x)" "100 10 20")
@@ -31,7 +32,7 @@
       "((or (= profile 0) (= profile 1)) 31)\n      ((= profile 2) 31)" "0 0")))
 
 ;; ARM64 instruction encoder mutants.
-(def- cases-b () -> (list lm/Case)
+(def- cases-b () -> (list lm/Case) !fs-ro
   (list
     (mut "m08_arm64_add_imm_opcode" "aot_arm64_enc" "ins_add_imm" "t23_ins_add_sub_imm_u32_and_distinct"
       "(fxor 2432696320 (fxor (fxshl (fxand imm12 4095) 10) (fxor (fxshl rn 5) rd)))"
@@ -58,7 +59,8 @@
       (list "touch_layout_v2_layout_mirror_rtl_x_typed" "touch_layout_v2_varlist_clamp_height_typed" "touch_layout_v2_lv2_len_typed"))))
 
 ;; Adding zero to the mirrored coordinate changes the extraction but not the claim; m02's counterexample must not refute it.
-(def- refactor () -> lm/Control
+(def- refactor () -> lm/Control !fs-ro
+
   (lm/make-Control
     (mut "refactor_layout_mirror_add_zero" "layout_v2" "layout_mirror_rtl_x" "t30_layout_mirror_rtl_x_involutive"
       "(fx- (fx- container-w x) w)" "(fx+ (fx- (fx- container-w x) w) 0)" "100 10 20")

@@ -16,6 +16,7 @@
 ;;;      checking `text_all_bytes`, `text_user_bytes`, and `text_os_bytes` (`baseline == 0 < T0 < T1`),
 ;;;      ELF/Wasm monotonicity, and [SKIP] propagation.
 
+(import devtools.mod_path :as mp)
 (import result :as res)
 (import sh :as sh)
 (import str :as s)
@@ -206,7 +207,11 @@
                       (let ((p2 (res/ok-val r2)))
                         (if (not (null p2))
                           (res/Ok p2)
-                          (res/Err (cat "unresolved import '" m "' (searched " entry-dir " and " lib-dir ")")))))))))))))))
+                          (let* ((r3 (cdr (mp/find-module (mp/open-search "" (list lib-dir)) m))) (stop (mp/stop-text r3)))
+                            (match r3
+                              ((mp/Found p3) (res/Ok p3))
+                              (_ (res/Err (if stop stop
+                                            (cat "unresolved import '" m "' (searched " entry-dir " and " lib-dir ")")))))))))))))))))))
 
 ;; True iff byte `c` is a valid leading character of a dotted module segment (`[A-Za-z_]`, mirroring `xa_cli_bundle.aln:869`).
 (def- mod-seg-start-p ((c i64)) -> bool
@@ -368,7 +373,7 @@
 ;; or explicit example-owned `os_shell` / `os_kernel` under `<ex-dir>/<m>.aln`).
 (def- canonical-mod-path-p ((lib-dir str) (ex-dir str) (m str) (p str)) -> bool !fs-ro
   (let ((cp (trim-trailing-slash (sh/abs-path p))))
-    (or (equal cp (trim-trailing-slash (sh/abs-path (sh/path-join lib-dir (cat (string-join (s/split-char m 46) "/") ".aln")))))
+    (or (equal cp (trim-trailing-slash (sh/abs-path (sh/path-join lib-dir (mp/locate-in lib-dir (cat (string-join (s/split-char m 46) "/") ".aln"))))))
         (and (or (equal m "os_shell") (equal m "os_kernel"))
              (equal cp (trim-trailing-slash (sh/abs-path (sh/path-join ex-dir (cat m ".aln")))))))))
 
@@ -961,7 +966,7 @@
     (let* ((sp (car specs))
            (mn (at sp 0))
            (lib-dir (sh/path-join root "lib"))
-           (p (sh/path-join lib-dir (cat (s/replace-all mn "." "/") ".aln"))))
+           (p (sh/path-join lib-dir (mp/locate-in lib-dir (cat (s/replace-all mn "." "/") ".aln")))))
       (audit-mod-bounds-loop alien-bin root (cdr specs) (check-one-s21-mod alien-bin lib-dir p mn (at sp 1) (at sp 2) ok quiet) quiet))))
 
 ;; Loop over optional `(vec mod allowed-direct max-loc)` specs auditing every present module (rejecting invalid roots).
@@ -971,7 +976,7 @@
     (let* ((sp (car specs))
            (mn (at sp 0))
            (lib-dir (sh/path-join root "lib"))
-           (p (sh/path-join lib-dir (cat (s/replace-all mn "." "/") ".aln")))
+           (p (sh/path-join lib-dir (mp/locate-in lib-dir (cat (s/replace-all mn "." "/") ".aln"))))
            (pr (probe-optional-root p)))
       (cond
         ((res/err-p pr)
