@@ -46,6 +46,78 @@
             (if (fx= (len verifier) 0) nil (list verifier)))
     nil))
 
+;; Forms (def- NAME ...) of the builder with a name in names.
+(def- builder-defs ((forms list) (names (list sym))) -> list
+  (cond
+    ((null forms) nil)
+    ((and (eq (car (car forms)) 'def-) (member (cadr (car forms)) names))
+     (cons (car forms) (builder-defs (cdr forms) names)))
+    (t (builder-defs (cdr forms) names))))
+
+;; Print forms one per line.
+(def- forms-text ((forms list)) -> str
+  (if (null forms) "" (cat (str (car forms)) "\n" (forms-text (cdr forms)))))
+
+;; Program that runs the builder's own message table and MIR inventory code. It compares the table of the real host
+;; modules and of a small fixture with a list scan, cuts every text back out of K3_TEXT by its id, and requires less
+;; than 28x the time for 8x the distinct entries (a list scan takes at least 44x). Each sample times both sizes back to
+;; back, so that a busy host slows both.
+(def- dedup-probe () -> list
+  '((def- scan-texts ((texts (list str)) (acc (list str))) -> (list str)
+      (if (null texts) (reverse acc)
+        (scan-texts (cdr texts) (if (member (car texts) acc) acc (cons (car texts) acc)))))
+    (def- ids-ok ((texts (list str)) (ids map) (joined str)) -> bool
+      (or (null texts)
+          (let* ((id (get-or ids (car texts) -1)) (off (fxshr id 12)))
+            (and (fx>= id 0) (equal (sub joined off (fx+ off (fxand id 4095))) (car texts))
+                 (ids-ok (cdr texts) ids joined)))))
+    (def- table-ok ((forms list)) -> bool
+      (let ((texts (host-texts forms)))
+        (and (equal texts (scan-texts (reverse (msg-texts forms nil)) nil))
+             (ids-ok texts (msg-ids texts 0 (map)) (bytes-concat texts)))))
+    (def- msg-forms ((n i64) (acc list)) -> list
+      (if (fx= n 0) acc (msg-forms (fx- n 1) (cons (list 'leaf (list 'msg "text " (str n))) acc))))
+    (def- mir-forms ((n i64) (acc list)) -> list
+      (if (fx= n 0) acc (mir-forms (fx- n 1) (cons (list (cat "xfn_leaf" (str n))) acc))))
+    (def- names-of ((entries list)) -> (list str) (mir-names entries "xfn_" (make-map) nil))
+    (def- run-ns ((mir bool) (forms list) (n i64)) -> i64 !io
+      (let* ((t0 (sys-time-ns)) (got (length (if mir (names-of forms) (host-texts forms)))) (ns (fx- (sys-time-ns) t0)))
+        (if (fx= got n) ns (error "K3 dedup lost or repeated a distinct entry"))))
+    (def- best-ns ((mir bool) (few list) (many list) (tries i64) (a i64) (b i64)) -> (list i64) !io
+      (if (fx= tries 0) (list a b)
+        (let* ((x (run-ns mir few 512)) (y (run-ns mir many 4096)))
+          (best-ns mir few many (fx- tries 1) (if (fx< x a) x a) (if (fx< y b) y b)))))
+    (def- scaling ((mir bool)) -> (list i64) !io
+      (best-ns mir (if mir (mir-forms 512 nil) (msg-forms 512 nil)) (if mir (mir-forms 4096 nil) (msg-forms 4096 nil))
+        200 1000000000000 1000000000000))
+    (def- linear-p ((ns (list i64))) -> bool (fx< (cadr ns) (fx* 28 (car ns))))
+    (def xa-cli-main () -> i64 (!io !fs-ro)
+      (let* ((small '((msg "b") (x (msg "a" "1") (msg "b")) (msg "") (msg "a1") y ((msg "c") msg "b") (msg "c")))
+             (real (host-forms "bench/alien_os/kvm_md" (host-modules))) (fresh (msg-forms 512 nil))
+             (order (and (equal (host-texts small) (list "b" "a1" "" "c"))
+                         (equal (host-texts (list fresh fresh)) (host-texts fresh))
+                         (table-ok small) (table-ok real)))
+             (names (and (equal (names-of '(("xfn_b") ("xfn_a"))) (list "a" "b"))
+                         (null (names-of '(("xfn_b") ("xfn_a") ("xfn_b"))))))
+             (texts-ns (scaling nil)) (names-ns (scaling t))
+             (ok (and order names (linear-p texts-ns) (linear-p names-ns))))
+        (print (cat (if ok "K3-DEDUP PASS" "K3-DEDUP FAIL") " real=" (str (length (host-texts real)))
+                    " order=" (str order) " names=" (str names)
+                    " texts-ns=" (str texts-ns) " names-ns=" (str names-ns)))
+        (if ok 0 1)))))
+
+;; Check that the builder finds repeated messages and MIR names in linear time without changing the message table.
+(def- check-dedup ((work str)) -> sym (!fs-ro !fs !exec !io)
+  (let* ((src (read-file "bench/alien_os/kvm_md/kvm_md_build.aln")) (path (cat work "/dedup_probe.aln"))
+         (defs (builder-defs (parse-lisp (sub src (string-find src "\n" 0) (len src)))
+                 '(mir-names host-modules host-forms msg-text all-strings-p msg-texts distinct-texts host-texts
+                   msg-ids))))
+    (write-file path (forms-text (cons '(import str :as s) (append defs (dedup-probe)))))
+    (let* ((r (sh/exec-timeout 120 nil (list "./build/alien-run" "-O2" "--lib-dir" "lib" path) nil))
+           (out (s/trim (cat (at r 1) (at r 2)))))
+      (report (and (fx= (at r 0) 0) (s/starts-with out "K3-DEDUP PASS "))
+              "kvm_md_build.aln message table and MIR names (first-appearance order, ids, 8x entries < 28x time)" out))))
+
 ;; Verify both emitted 20-leaf MIR dumps directly with build/alien-ir-verify --strict-unpriv.
 (def- check-direct-mir ((work str)) -> (list sym) (!fs-ro !exec !io)
   (let* ((v "./build/alien-ir-verify")
@@ -972,6 +1044,7 @@
                      (check-direct-mir work)
                      (list (check-mir-gate work b-out)
                            (check-stale-cleanup work)
+                           (check-dedup work)
                            (check-policy-unit work "K3"))
                      (check-malformed-elfs work)
                      (list (check-cli-args work))

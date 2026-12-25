@@ -45,6 +45,9 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
   partial count. Compare results with `equal`, not `fx=`. ETS tables also survive overloaded clients,
   and killing an actor blocked in `force` or on a socket now ends it promptly.
 
+- Made message and MIR-name deduplication in the [K3 KVM builder](../bench/alien_os/kvm_md/kvm_md_build.aln) linear
+  instead of quadratic: 4,096 distinct messages take 0.22 ms instead of 20.7 ms. Every build output is byte-identical.
+
 ## Daily Entries (Newest First)
 
 - **[2026-12-24](changelog/2026-12-24.md)** (460 commits):
