@@ -962,7 +962,7 @@ ML_HOPPER_SOC_SRCS := $(ML_RT_DIR)/rt_cuda_hopper_soc.c
 ML_HSOC_LEAVES_O := $(ML_RT_BUILD)/rt_hopper_soc_leaves.o
 ML_HSOC_ALN_SRCS := lib/common_util.aln lib/ml/cuda_ptx_util.aln lib/sh.aln lib/ml/cuda_hopper_sm90a_isa.aln $(wildcard $(ML_RT_DIR)/hopper/hopper_*.aln) $(ML_RT_DIR)/hopper/emit_hopper_soc_ptx.aln
 ML_HSOC_PTX_C := $(ML_RT_BUILD)/rt_cuda_hopper_soc_ptx.c
-ML_KERNEL_ALN_SRCS := lib/common_util.aln lib/crypto.aln lib/crypto_ecc_vm.aln lib/crypto_field25519.aln lib/crypto_hash.aln lib/crypto_scalar25519.aln lib/ml/bin_codec.aln lib/ml/math_pure.aln lib/ml/num.aln lib/ml/cuda_gemm_sym.aln lib/ml/cuda_ptx_util.aln lib/ml/gpu_ir.aln lib/ml/gpu_verify_v2.aln lib/ml/ptx_emit.aln lib/ml/ptx_emit_sm80.aln lib/ml/ptx_opt.aln lib/ml/ptx_parse.aln lib/ml/ptx_verify_isa.aln lib/ml/ptx_verify_o2.aln lib/ml/gpu_math.aln lib/ptx_emit_cabi.aln lib/ptx_emit_cabi_sm100.aln lib/ptx_emit_cabi_verify.aln lib/result.aln lib/sh.aln lib/str.aln $(wildcard $(ML_RT_DIR)/kernels/*.aln)
+ML_KERNEL_ALN_SRCS := lib/common_util.aln lib/crypto.aln lib/crypto_ecc_vm.aln lib/crypto_field25519.aln lib/crypto_hash.aln lib/crypto_scalar25519.aln lib/ml/bin_codec.aln lib/ml/math_pure.aln lib/ml/num.aln lib/ml/cuda_gemm_sym.aln lib/ml/cuda_ptx_util.aln lib/ml/gpu_ir.aln lib/ml/gpu_verify_v2.aln lib/ml/ptx_emit.aln lib/ml/ptx_emit_sm80.aln lib/ml/ptx_opt.aln lib/ml/ptx_parse.aln lib/ml/ptx_verify_isa.aln lib/ml/ptx_verify_o2.aln lib/ml/gpu_math.aln lib/ptx_emit_cabi.aln lib/ptx_emit_cabi_sm100.aln lib/ptx_emit_cabi_verify.aln lib/result.aln lib/sh.aln lib/str.aln $(filter-out %/emit_shaders_cli.aln,$(wildcard $(ML_RT_DIR)/kernels/*.aln))
 ML_GEN_PTX_NAMES := rt_cuda_gemm_sym_ptx.h rt_cublaslt_fp8_ptx.h rt_cuda_swish_ln_ptx.h rt_cuda_jagged_bmm_attn_ptx.h rt_cuda_sm90a_wgmma_ptx.h \
 	rt_nccl_p2p_ptx.h rt_dist_shm_dma_ptx.h rt_cublaslt_silu_ptx.h rt_dist_oneshot_mm_ptx.h rt_cuda_8gpu_scale_ptx.h \
 	rt_cuda_kernels_ptx.h rt_cuda_recsys_v2_ptx.h rt_cuda_recsys_ptx.h rt_cuda_lora_ptx.h rt_cuda_paged_attn_ptx.h \
@@ -986,7 +986,9 @@ ML_GEN_PTX_NAMES := rt_cuda_gemm_sym_ptx.h rt_cublaslt_fp8_ptx.h rt_cuda_swish_l
 	rt_cuda_quant_w4_turbo_ptx.h rt_cuda_kimi_fp8_ptx.h rt_cuda_kv_quant_ptx.h rt_cuda_elastic_tbe_ptx.h rt_cuda_optim_ptx.h
 ML_GEN_PTX_HEADERS := $(addprefix $(ML_RT_BUILD)/,$(ML_GEN_PTX_NAMES))
 ML_GEN_PTX_STAMP := $(ML_RT_BUILD)/.gen_ptx_stamp
-ML_SPIRV_ALN_SRCS := lib/common_util.aln lib/sh.aln $(ML_RT_DIR)/kernels/emit_vulkan_spirv_core.aln $(ML_RT_DIR)/kernels/emit_vulkan_spirv.aln $(ML_RT_DIR)/kernels/emit_ml_ptx.aln
+# Full import closure of emit_shaders_cli.aln, which writes both shader headers.
+ML_SHADER_CLI_ALN_SRCS := lib/sh.aln lib/str.aln $(addprefix $(ML_RT_DIR)/kernels/,emit_shaders_cli.aln emit_ml_ptx_path.aln \
+	emit_vulkan_spirv_core.aln emit_vulkan_spirv.aln emit_metal_msl.aln)
 ML_GEN_SPIRV_HEADER := $(ML_RT_BUILD)/rt_vulkan_spirv_gen.h
 ML_SPV_LEAVES_O := $(ML_RT_BUILD)/vulkan_spirv_leaves.o
 ML_DLPACK_LEAVES_O := $(ML_RT_BUILD)/rt_dlpack_leaves.o
@@ -1198,7 +1200,6 @@ ML_W4_COMMON_OBJS := $(ML_W4_LEAVES_OBJS) $(ML_W7A_LEAVES_OBJS) $(ML_W7B_LEAVES_
 	$(ML_W9C_LEAVES_OBJS) $(ML_W8B_CUDA_CORE_LEAVES_OBJS) $(ML_W8A_CUBLAS_LEAVES_OBJS) $(ML_W8C_DIST_LEAVES_OBJS) $(ML_C9E_LEAVES_OBJS)
 ML_C7A_RT_LIB_LEAVES_O := $(ML_RT_BUILD)/rt_lib_ffi_leaves.o
 ML_C7A_RT_LIB_LEAVES_OBJS := $(ML_C7A_RT_LIB_LEAVES_O)
-ML_MSL_ALN_SRCS := lib/common_util.aln lib/sh.aln $(ML_RT_DIR)/kernels/emit_metal_msl.aln $(ML_RT_DIR)/kernels/emit_ml_ptx.aln
 ML_GEN_MSL_HEADER := $(ML_RT_BUILD)/rt_metal_msl_gen.h
 ML_RT_HEADERS := $(wildcard $(ML_RT_DIR)/*.h)
 ML_RT_CFLAGS ?= -O2
@@ -1472,25 +1473,25 @@ $(ML_GEN_PTX_HEADERS): $(ML_GEN_PTX_STAMP)
 	fi
 
 # Emits Pure-Alien Vulkan SPIR-V 1.0 shader + opcode-LUT overlay independently of CUDA PTX overlays.
-$(ML_GEN_SPIRV_HEADER): $(ML_SPIRV_ALN_SRCS) Makefile | build/alien build/alien-run
+$(ML_GEN_SPIRV_HEADER): $(ML_SHADER_CLI_ALN_SRCS) Makefile | build/alien build/alien-run
 	@set -eu; \
 	$(ML_CHECK_NO_SYMLINK_BUILD_SH); \
 	if [ -L "$@" ]; then echo "ERROR: symlinked generated SPIR-V header refused: $@" >&2; exit 1; fi; \
 	mkdir -p "$(ML_RT_BUILD_ABS)"; \
 	d="$(ML_RT_BUILD_ABS)"; \
 	$(SCRIPT_CACHE_SH); TMPDIR="$$d" PATH="$(TOOL_PATH)" build/alien-run --lib-dir lib \
-		$(ML_RT_DIR)/kernels/emit_ml_ptx.aln --out-dir "$$d" --only vulkan-spirv; \
+		$(ML_RT_DIR)/kernels/emit_shaders_cli.aln --out-dir "$$d" --only vulkan-spirv; \
 	touch "$@"
 
 # Emits Pure-Alien Metal Shading Language (MSL) library overlay independently of CUDA PTX overlays.
-$(ML_GEN_MSL_HEADER): $(ML_MSL_ALN_SRCS) Makefile | build/alien build/alien-run
+$(ML_GEN_MSL_HEADER): $(ML_SHADER_CLI_ALN_SRCS) Makefile | build/alien build/alien-run
 	@set -eu; \
 	$(ML_CHECK_NO_SYMLINK_BUILD_SH); \
 	if [ -L "$@" ]; then echo "ERROR: symlinked generated MSL header refused: $@" >&2; exit 1; fi; \
 	mkdir -p "$(ML_RT_BUILD_ABS)"; \
 	d="$(ML_RT_BUILD_ABS)"; \
 	$(SCRIPT_CACHE_SH); TMPDIR="$$d" PATH="$(TOOL_PATH)" build/alien-run --lib-dir lib \
-		$(ML_RT_DIR)/kernels/emit_ml_ptx.aln --out-dir "$$d" --only metal-msl; \
+		$(ML_RT_DIR)/kernels/emit_shaders_cli.aln --out-dir "$$d" --only metal-msl; \
 	touch "$@"
 
 # Preprocesses both runtime translation units with the exact build flags and packs their PTX literals into the

@@ -383,7 +383,7 @@
     (let* ((spv-dir (cat tmp "/spv_gen"))
            (_mk (sh/mkdir-p spv-dir))
            (ar (if (sh/file-p "build/alien-run") "build/alien-run" "alien-run"))
-           (cg (sys-exec (list ar "--lib-dir" "lib" "ext/ml/kernels/emit_ml_ptx.aln"
+           (cg (sys-exec (list ar "--lib-dir" "lib" "ext/ml/kernels/emit_shaders_cli.aln"
                                "--out-dir" spv-dir "--only" "vulkan-spirv") ""))
            (d-obj (cat tmp "/rt_vk_disp_and.o"))
            (o-obj (cat tmp "/rt_vk_ops_and.o"))

@@ -1530,7 +1530,7 @@ jobs:
             xcodebuild -downloadComponent MetalToolchain
           fi
           xcrun -sdk macosx metal --version
-          build/alien-run --lib-dir lib ext/ml/kernels/emit_ml_ptx.aln --out-dir build --only metal-msl
+          build/alien-run --lib-dir lib ext/ml/kernels/emit_shaders_cli.aln --out-dir build --only metal-msl
           build/alien-run --lib-dir lib ext/ml/kernels/build_fs_leaf_obj.aln --repo . \
             --src ext/ml/kernels/w5a_metal_dw_recsys_leaves.aln --quoted-def xa-w5a-metal-dw-recsys-leaves-src \
             --visibility hidden --platform macos --minos 14.0 --out build/w5a_metal_dw_recsys_leaves.o --alien build/alien --verifier build/alien-ir-verify

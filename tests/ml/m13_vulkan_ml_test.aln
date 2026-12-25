@@ -92,7 +92,7 @@
          (vf (cond ((sh/file-p "build/alien-ir-verify") "build/alien-ir-verify")
                    ((not (null (sh/which "alien-ir-verify"))) (str (sh/which "alien-ir-verify")))
                    (t "alien-ir-verify"))))
-    (checked! timer "120" (list ar "--lib-dir" "lib" "ext/ml/kernels/emit_ml_ptx.aln"
+    (checked! timer "120" (list ar "--lib-dir" "lib" "ext/ml/kernels/emit_shaders_cli.aln"
                                 "--out-dir" gen-dir "--only" "vulkan-spirv"))
     (checked! timer "120" (list ar "--lib-dir" "lib" "ext/ml/kernels/build_fs_leaf_obj.aln"
                                 "--src" "ext/ml/kernels/vulkan_spirv_leaves.aln"

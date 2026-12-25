@@ -163,7 +163,7 @@ static inline const char *rt_metal_kernel_name(int idx) {
 }
 
 /* Embedded Metal Shading Language (MSL) library generated from Pure Alien
- * (ext/ml/kernels/emit_metal_msl.aln via ext/ml/kernels/emit_ml_ptx.aln --only metal-msl).
+ * (ext/ml/kernels/emit_metal_msl.aln via emit_shaders_cli.aln --only metal-msl).
  * Compiled on macOS with fastMathEnabled = NO for strict IEEE-754 parity; the
  * simdgroup_matrix section is dropped by defining ALIEN_NO_SIMDGROUP_MATRIX. */
 #if !defined(ALIEN_ML_NO_GEN_MSL) && defined(ALIEN_ML_HAVE_GENERATED_MSL)

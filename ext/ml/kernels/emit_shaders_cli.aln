@@ -1,0 +1,49 @@
+;;; ext/ml/kernels/emit_shaders_cli.aln -- Standalone Vulkan SPIR-V / Metal MSL overlay generator for ext/ml/.
+;;;
+;;; Writes the same bytes as emit_ml_ptx.aln for the two shader selectors without importing any CUDA PTX emitter,
+;;; so the Vulkan suites, the Makefile shader header rules and the macOS Metal CI step compile 7 modules.
+;;; Usage:
+;;;   alien-run --lib-dir lib ext/ml/kernels/emit_shaders_cli.aln --out-dir DIR [--only vulkan-spirv|metal-msl|shaders]
+
+(import emit_vulkan_spirv :as vkspv)
+(import emit_metal_msl :as msl)
+(import emit_ml_ptx_path :as pth)
+
+;; Parses --out-dir DIR and optional --only NAME (default "shaders") in either order into (out-dir . only);
+;; nil on a missing, empty, flag-like, duplicate, or unknown argument.
+(def- parse-args ((args (list str)) (out-dir (? str)) (only (? str))) -> (? (pair str str))
+  (if (null args)
+    (if (stringp out-dir) (cons out-dir (if (stringp only) only "shaders")) nil)
+    (let* ((flag (car args))
+           (rest (cdr args))
+           (val (if (null rest) "" (car rest))))
+      (cond
+        ((or (fx= (len val) 0) (fx= (byte val 0) 45)) nil)
+        ((and (equal flag "--out-dir") (null out-dir)) (parse-args (cdr rest) val only))
+        ((and (equal flag "--only") (null only)
+              (or (equal val "vulkan-spirv") (equal val "metal-msl") (equal val "shaders")))
+         (parse-args (cdr rest) out-dir val))
+        (t nil)))))
+
+;; Writes overlay fname into dir when only selects name or "shaders"; reports and returns nil on a failed write.
+(def- emit-one ((dir str) (only str) (name str) (fname str) (content-fn (fn () str))) -> bool (!io !fs !fs-ro !try)
+  (cond
+    ((not (or (equal only name) (equal only "shaders"))) t)
+    ((pth/write-if-changed "emit_shaders_cli" dir fname (funcall content-fn)) t)
+    (t (progn (print-err (cat "emit_shaders_cli: failed writing " fname)) nil))))
+
+;; CLI entrypoint: exit 0 when every selected overlay is written, else 1.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !try)
+  (let ((parsed (parse-args (cdr (sys-argv)) nil nil)))
+    (if (null parsed)
+      (progn (print-err "usage: emit_shaders_cli.aln --out-dir DIR [--only vulkan-spirv|metal-msl|shaders]") 1)
+      (let ((only (cdr parsed))
+            (dir (pth/validate-out-dir (car parsed))))
+        (cond
+          ((null dir)
+           (progn (print-err (cat "emit_shaders_cli: refusing unsafe or symlinked output directory: " (car parsed))) 1))
+          ((not (pth/ensure-safe-dir "emit_shaders_cli" dir)) 1)
+          ((and (emit-one dir only "vulkan-spirv" "rt_vulkan_spirv_gen.h" (lambda () -> str (vkspv/emit-vulkan-spirv-header)))
+                (emit-one dir only "metal-msl" "rt_metal_msl_gen.h" (lambda () -> str (msl/emit-metal-msl-header))))
+           0)
+          (t 1))))))
