@@ -1,0 +1,151 @@
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir bench/ml/train --lib-dir tests/ml/train
+;;; Run from the repository root. The formatter itself must not depend on any repository paths.
+(import sh :as sh)
+(import format_dual_scorecard_core_checks :as checks)
+
+;; Stop on the first failure, including setup failures and timeout exits.
+(def- require ((ok bool) (label str)) -> bool (if ok t (error (cat "scorecard test: " label))))
+
+;; Keep paths as argv elements throughout; no shell interpolation of fixture names.
+(def- setup ((argv (list str))) -> bool !exec
+  (let ((r (sh/exec-cmd argv "")))
+    (require (fx= (at r 0) 0) (cat (string-join argv " ") ": " (at r 2)))))
+
+;; Bound every subprocess (including FIFO probes), remove the script path and vary the locale.
+(def- invoke ((cwd str) (command (list str)) (args (list str))) -> (tuple i64 str str) !exec
+  (sh/exec-in-dir cwd nil
+    (append '("timeout" "-k" "2" "15" "env" "-u" "ALIEN_SCRIPT_PATH" "LC_ALL=en_DK.utf8") (append command args)) ""))
+
+;; Check both streams. A timeout, a crash, or a noisy successful file write is never a pass.
+(def- expect ((cwd str) (command (list str)) (args (list str)) (status i64) (stdout str)) -> bool !exec
+  (let ((r (invoke cwd command args)))
+    (require (and (fx= (at r 0) status) (equal (at r 1) stdout) (equal (equal (at r 2) "") (fx= status 0)))
+             (cat (string-join args " ") " from " cwd ": " (format-sexp r)))))
+
+;; Test parser status before opening any file, including flags that look like values.
+(def- syntax ((dir str) (cmd (list str)) (cases (list (list str)))) -> bool !exec
+  (if (null cases) t
+    (and (expect dir cmd (car cases) 2 "") (syntax dir cmd (cdr cases)))))
+
+;; Each special path must be rejected on both sides. Check that the output leaf survives too.
+(def- special ((dir str) (cmd (list str)) (input str) (names (list str))) -> bool (!exec !fs-ro)
+  (if (null names) t
+    (let* ((path (sh/path-join dir (car names))) (st (sys-lstat path)))
+      (and (require (not (null st)) path) (expect dir cmd (list "--a100" path) 1 "")
+           (expect dir cmd (list "--a100" input "--out" path) 1 "")
+           (require (equal (sys-lstat path) st) (cat "changed output leaf " path))
+           (special dir cmd input (cdr names))))))
+
+;; Wait for the only reader to exit before exec, so even a one-byte write hits EPIPE.
+(def- stdout-errors ((dir str) (cmd (list str)) (args (list str)) (prefix str)) -> bool !exec
+  (let* ((full (append '("sh" "-c" "set -eu; exec \"$@\" >/dev/full" "sh") cmd))
+         (pipe (append '("bash" "-c" "set -eu; exec > >(exit 0); wait \"$!\"; exec \"$@\"" "bash") cmd))
+         (failure (vec 1 "" (cat prefix "Cannot write to stdout\n"))))
+    (and (require (equal (invoke dir full args) failure) "stdout ENOSPC")
+         (require (equal (invoke dir pipe args) failure) "stdout EPIPE"))))
+
+;; Scan hidden entries too; a failed directory listing is not an empty directory.
+(def- clean ((names (list str))) -> bool
+  (or (null names) (and (not (string-eq-at (car names) 0 ".scorecard.")) (clean (cdr names)))))
+
+;; Check every failing publication independently, including identity of the old inode.
+(def- failed-write ((dir str) (cmd (list str)) (args (list str)) (out str) (msg str)) -> bool (!exec !fs-ro)
+  (let* ((before (sys-lstat out)) (r (invoke dir cmd args)))
+    (and (require (equal r (vec 1 "" (cat msg "\n"))) (cat (string-join cmd " ") ": " (format-sexp r)))
+         (require (and (equal (sys-lstat out) before) (equal (read-file out) "untouched")) "destination changed")
+         (let ((names (sys-readdir-result dir)))
+           (require (and (not (fixnump names)) (clean names)) "temporary output leaked")))))
+
+;; Set the soft limit in bytes, leaving the hard limit alone. A signal exit is not exit 1.
+(def- limited ((cmd (list str)) (size str)) -> (list str)
+  (append (list "env" "--default-signal=XFSZ" "prlimit" (cat "--fsize=" size ":") "--") cmd))
+
+;; Hold fdatasync open while the temporary name is replaced by a link to the target. The formatter must
+;; neither publish nor remove the replacement; exit 99 reports a missing one.
+(def- substituted ((cmd (list str)) (dir str) (target str) (link str)) -> (list str)
+  (append (list "bash" "-c" (cat "set -eu; dir=$1 target=$2 link=$3; shift 3; \"$@\" & "
+                                 "until tmp=$(compgen -G \"$dir/.scorecard.*\"); do kill -0 \"$!\"; sleep 0.01; done; "
+                                 "ln \"$link\" -- \"$target\" \"$tmp\"; rc=0; wait \"$!\" || rc=$?; "
+                                 "[ \"$tmp\" -ef \"$target\" ] || exit 99; rm -- \"$tmp\"; exit \"$rc\"")
+                "bash" dir target link "strace" "-qq" "-o" "/dev/null" "-e" "inject=fdatasync:delay_enter=3000000")
+          cmd))
+
+;; Inject ENOSPC after creation to exercise unlink independently of the size preflight. Hide procfs with
+;; ENOENT to check that an unknown limit is an error, and use finite limits above the largest file offset.
+(def- write-errors ((dir str) (cmd (list str)) (args (list str)) (out str) (victim str)) -> bool (!exec !fs-ro)
+  (let ((limit "Output exceeds file size limit")
+        (publish (cat "Cannot publish regular non-symlink output (requires readable non-symlink ancestor directories): " out))
+        (fail (append '("env" "--ignore-signal=XFSZ" "strace" "-qq" "-o" "/dev/null" "-e" "inject=pwrite64:error=ENOSPC") cmd))
+        (hidden (append '("strace" "--quiet=all" "-o" "/dev/null" "-P" "/proc/self/limits"
+                          "-e" "inject=stat,statx,newfstatat,openat:error=ENOENT") cmd)))
+    (and (failed-write dir (limited cmd "0") args out limit)
+         (failed-write dir (limited cmd "16") args out limit)
+         (failed-write dir (limited cmd (str (fx- (len (checks/snapshot)) 1))) args out limit)
+         (failed-write dir (limited cmd "9223372036854775808") args out limit)
+         (failed-write dir (limited cmd "18446744073709551614") args out limit)
+         (failed-write dir (limited hidden "0") args out "Cannot check output file size limit")
+         (failed-write dir fail args out publish)
+         (failed-write dir (substituted cmd dir victim "-sf") args out publish)
+         (failed-write dir (substituted cmd dir victim "-f") args out publish))))
+
+;; Check permission bits directly for both creation and atomic replacement.
+(def- public-mode ((path str)) -> bool !fs-ro
+  (require (fx= (fxand (nth 2 (sys-lstat path)) 4095) 420) (cat "expected 0644: " path)))
+
+;; Hard links distinguish replacing the requested directory entry from truncating its inode.
+(def- files ((dir str) (cmd (list str)) (input str)) -> bool (!exec !fs-ro !fs !try)
+  (let* ((out (sh/path-join dir "out ' card.md")) (victim (sh/path-join dir "victim"))
+         (missing (sh/path-join dir "missing")) (large (sh/path-join dir "too-big"))
+         (args (list "--a100" input "--out" out))
+         (masked (append '("sh" "-c" "set -eu; umask 022; exec \"$@\"" "sh") cmd)))
+    (and (require (sh/write-atomic victim "untouched" nil) "victim setup")
+         (setup (list "chmod" "644" victim)) (setup (list "ln" victim out))
+         (setup (list "ln" "-s" victim (sh/path-join dir "link")))
+         (setup (list "ln" "-s" input (sh/path-join dir "valid-link")))
+         (setup (list "ln" "-s" dir (sh/path-join dir "parent-link")))
+         (setup (list "ln" "-s" missing (sh/path-join dir "dangling")))
+         (setup (list "ln" "-s" "loop" (sh/path-join dir "loop")))
+         (setup (list "mkfifo" (sh/path-join dir "pipe")))
+         (setup (list "mkdir" (sh/path-join dir "directory")))
+         (setup (list "truncate" "-s" "16777217" large))
+         (special dir cmd input '("valid-link" "link" "dangling" "loop" "pipe" "directory"))
+         (expect dir cmd (list "--a100" input "--out" "parent-link/victim") 1 "")
+         (expect dir cmd (list "--a100" input "--out" "parent-link/directory/../victim") 1 "")
+         (let ((r (invoke dir cmd (list "--a100" large))))
+           (require (and (fx= (at r 0) 1) (fx>= (string-find (at r 2) "16 MiB" 0) 0)) "size cap before decode")) (expect dir cmd (list "--h100" missing) 1 "")
+         (expect dir cmd '("--a100" "/dev/null") 1 "")
+         (expect dir cmd (list "--a100" input "--h100" victim "--out" out) 1 "")
+         (require (and (not (sh/exists-p missing)) (equal (read-file out) "untouched")) "failed render changed output")
+         (write-errors dir cmd args out victim)
+         (public-mode out) (expect dir (limited masked (str (len (checks/snapshot)))) args 0 "") (public-mode out)
+         (expect dir (limited masked "9223372036854775807") (list "--a100" input "--out" "directory//../missing") 0 "") (public-mode missing)
+         (require (and (equal (read-file missing) (checks/snapshot)) (equal (read-file out) (checks/snapshot))
+                       (equal (read-file victim) "untouched")) "atomic replacement"))))
+
+;; Build a separate CLI ELF even when the harness itself runs through alien-run.
+(def- exercise ((repo str) (dir str)) -> bool (!io !exec !fs-ro !fs !try)
+  (let* ((exe (sh/path-join dir "scorecard ' elf")) (cmd (list exe)) (input (sh/path-join dir "test ' data.json"))
+         (src "bench/ml/train/format_dual_scorecard.aln") (args (list "--a100" input))
+         (runner (list "build/alien-run" "--lib-dir" "lib" "--lib-dir" "bench/ml/train" src))
+         (stdout (cat (checks/snapshot) "\n")) (help (list "--help")))
+    (and (setup (list "build/alien" "--lib-dir" "lib" "--lib-dir" "bench/ml/train" "--strict-types" "-O2" "--verify-ir" "--file" src "--bin" exe))
+         (require (sh/write-atomic input (checks/sample) nil) "input setup")
+         (expect repo cmd args 0 stdout) (expect (sh/path-join repo "bench/ml") cmd args 0 stdout)
+         (expect "/" cmd (list (cat "--a100=" input)) 0 stdout)
+         (expect repo runner args 0 stdout)
+         (stdout-errors repo runner args "alien-run: error: ") (stdout-errors dir cmd args "")
+         (expect dir cmd nil 1 "") (expect dir cmd '("--out" "only") 1 "")
+         (syntax dir cmd '(("--bogus") ("--out" "--a100") ("--a100" "--h100") ("--help" "--bogus")
+                           ("--a100") ("--out") ("--h100" "x" "positional") ("--a100" "a" "--a100" "b")))
+         (let ((h (invoke dir cmd help)))
+           (require (and (fx= (at h 0) 0) (fx>= (string-find (at h 1) "--h100" 0) 0) (equal (at h 2) "")) "help"))
+         (files dir cmd input))))
+
+;; A missing certified fixture or OS utility is a failure, not a skipped test.
+(def xa-cli-main () -> i64 (!io !exec !fs-ro !fs !try)
+  (let ((repo (sh/cwd)))
+    (if (and (not (null repo)) (checks/checks)
+             (checks/certified (read-file "bench/ml/train/results.json") (read-file "bench/ml/train/results_h100.json")
+                               (read-file "bench/ml/train/results_h100_fp8.json"))
+             (sh/with-temp-dir "scorecard" (lambda ((dir str)) -> bool (exercise repo dir))))
+      (progn (print "ML_DUAL_SCORECARD_ALL_PASSED") 0) 1)))

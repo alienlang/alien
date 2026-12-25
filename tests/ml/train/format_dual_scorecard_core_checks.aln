@@ -1,0 +1,149 @@
+;;; Pure scorecard goldens and hostile JSON cases. No external reference implementation at test time.
+(module format_dual_scorecard_core_checks
+  (export checks certified sample snapshot)
+  (import format_dual_scorecard_core :as card)
+  (import sjson :as j)
+
+  ;; Fail at the first unexpected result with a case-specific diagnostic.
+  (def- require ((ok bool) (label str)) -> bool (if ok t (error (cat "scorecard: " label))))
+
+  ;; Quote names through the JSON codec so control characters reach the actual allowlist.
+  (def- gpu ((name str)) -> str (cat "{\"hardware\":{\"gpu_name\":" (j/encode name) "}}"))
+
+  ;; Keep a complete measurement row while mutating exactly one field at a time.
+  (def- measured ((median str) (speed str) (ci str) (alien-host str) (pt-host str)) -> str
+    (cat "{\"alien\":{\"tok_per_s\":{\"median\":999.99},\"step_ms\":{\"median\":" median "},"
+         "\"mfu_pct\":{\"median\":0.125},\"cold_start_s\":{\"median\":0},\"host_submit_us\":{\"median\":" alien-host "},\"driver_delta_gib\":2},"
+         "\"pytorch_chunked_compiled\":{\"tok_per_s\":{\"median\":1.25},\"step_ms\":{\"median\":0.375},"
+         "\"mfu_pct\":{\"median\":20},\"cold_start_clean_s\":3,\"host_submit_us\":{\"median\":" pt-host "},"
+         "\"nvml_source\":\"nvidia_smi\",\"nvml_peak_gib\":1.875},\"speedup_vs_pt_chunked\":" speed ",\"speedup_block_ci95\":" ci "}"))
+
+  ;; Use an ordinary finite host ratio unless testing the division itself.
+  (def- row ((median str) (speed str) (ci str)) -> str (measured median speed ci "2" "2469"))
+
+  ;; One workload, an omitted slot and an ignored key exercise the publication boundary.
+  (def- partial ((w str)) -> str
+    (cat "{\"hardware\":{\"gpu_name\":\"NVIDIA Tesla A100-SXM4-80GB\",\"compute_cap\":\"8.0\",\"sm_arch\":\"unknown\"},"
+         "\"protocol\":{\"pt_compile_mode\":\"eager\"},\"workloads\":{\"ignored\":{},\"W1_1B_full\":" w "}}"))
+
+  ;; Shared fixture for CLI tests of both output paths.
+  (def sample () -> str (partial (row "2.675" "1.0625" "[1,1.1875]")))
+
+  ;; Exact file bytes: ties to even, carry into a new group, zero denominator and negative delta.
+  (def snapshot () -> str
+    (cat "## GPU Benchmark Scorecard (A100 sm_80)\n\n"
+         "### NVIDIA Tesla A100-SXM4-80GB (sm_80, unknown BF16 peak)\n"
+         "- Protocol: BF16, 0 balanced ABBA/BAAB blocks, 0 warmup, 0 timed steps, PyTorch compile mode `eager`.\n"
+         "- `W1_1B_full`: Alien `1,000.0 tok/s` (`2.67 ms`, MFU `0.12%`, cold `0.00 s`, host `2.0 us`, driver delta `2.000 GiB`) vs "
+         "PyTorch eager `1.2 tok/s` (`0.38 ms`, MFU `20.00%`, clean cold `3.00 s`, NVML `1.875 GiB`): "
+         "speedup `1.062x` (CI95 `[1.000, 1.188]`), cold start N/A, `-0.12 GiB` (NVML minus driver delta), `1,234.5x` host submit ratio.\n"))
+
+  ;; A workload-free Hopper result still has a complete FP8 protocol header.
+  (def- hopper () -> bool
+    (let* ((h (cat "{\"hardware\":{\"gpu_name\":\"NVIDIA H100 80GB HBM3\",\"total_vram_gib\":80,\"peak_fp8_tflops\":1978.8},"
+                   "\"protocol\":{\"fp8\":true,\"blocks\":2,\"warmup_steps\":5,\"timed_steps\":10}}"))
+           (text (cat "## GPU Benchmark Scorecard (H100 sm_90a)\n\n### NVIDIA H100 80GB HBM3 (sm_90a, 80.0 GiB, 1978.8 TFLOPS FP8 dense peak)\n"
+                      "- Protocol: Hopper FP8 (E4M3/E5M2 dynamic tensorwise vs torchao Float8), 2 balanced ABBA/BAAB blocks, "
+                      "5 warmup, 10 timed steps, PyTorch compile mode `default`.\n")))
+      (require (equal (card/scorecard nil h) (cons t text)) "Hopper snapshot")))
+
+  ;; Assert rejection, never a partially formatted scorecard.
+  (def- reject ((text str)) -> bool (require (not (car (card/scorecard text nil))) (cat "accepted " text)))
+
+  ;; Exercise case-insensitive prefixes, boundaries, MIG, punctuation and both literal UTF-8 dashes.
+  (def- bad-names ((names (list str))) -> bool
+    (if (null names) t (and (reject (gpu (car names))) (bad-names (cdr names)))))
+
+  ;; One invalid member at the top level (or a malformed known workload) must fail closed.
+  (def- bad-fields ((fields (list str))) -> bool
+    (if (null fields) t
+      (and (reject (cat "{\"hardware\":{\"gpu_name\":\"A100\"}," (car fields) "}")) (bad-fields (cdr fields)))))
+
+  ;; Check optional hardware fields independently of workload validation.
+  (def- bad-hardware ((fields (list str))) -> bool
+    (if (null fields) t
+      (and (reject (cat "{\"hardware\":{\"gpu_name\":\"A100\"," (car fields) "}}")) (bad-hardware (cdr fields)))))
+
+  ;; Each malformed number is exercised in nested, scalar, and CI positions.
+  (def- bad-metrics ((xs (list str))) -> bool
+    (if (null xs) t
+      (let ((x (car xs)))
+        (and (reject (partial (row x "1" "null"))) (reject (partial (row "1" x "null")))
+             (reject (partial (row "1" "1" (cat "[1," x "]"))))
+             (bad-metrics (cdr xs))))))
+
+  ;; Build 10^350 as a bare integer, not an exponent token or a quoted string.
+  (def- huge ((n i64) (xs (list str))) -> str
+    (if (fx= n 0) (cat "1" (string-join xs "")) (huge (fx- n 1) (cons "0000000000" xs))))
+
+  ;; Exactly five PyTorch compile modes are publishable.
+  (def- modes ((xs (list str))) -> bool
+    (if (null xs) t
+      (let* ((mode (car xs)) (text (cat "{\"hardware\":{\"gpu_name\":\"nViDiA   tEsLa PG509_x\"},\"protocol\":{\"pt_compile_mode\":\"" mode "\"}}"))
+             (r (card/scorecard text nil)))
+        (and (require (and (car r) (fx>= (string-find (cdr r) (cat "`" mode "`") 0) 0)) mode) (modes (cdr xs))))))
+
+  ;; Keep the parser checks independent of filesystem errors and argument ordering.
+  (def- bad-args ((cases (list (list str)))) -> bool
+    (if (null cases) t
+      (and (require (has (card/parse-args (car cases)) "error") (string-join (car cases) " ")) (bad-args (cdr cases)))))
+
+  ;; Construct literal UTF-8, keeping the source itself ASCII-only.
+  (def- dash ((last i64)) -> str
+    (strbuf-to-str (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! (strbuf-new 3) 226) 128) last)))
+
+  ;; Valid edge values exercise signed zero, the smallest subnormal and full-width integers.
+  (def- edges () -> bool
+    (let* ((r (card/scorecard (partial (row "-0.0" "5e-324" "[9007199254740995,1e30]")) nil))
+           (text (cdr r)))
+      (require (and (car r) (fx>= (string-find text "`-0.00 ms`" 0) 0)
+                    (fx>= (string-find text "speedup `0.000x` (CI95 `[9007199254740996.000, 1000000000000000019884624838656.000]`)" 0) 0))
+               "binary64 edges")))
+
+  ;; Both medians are finite and valid separately, but their host submit ratio overflows.
+  (def- overflow () -> bool
+    (and (require (car (card/scorecard (partial (measured "1" "1" "null" "1e-308" "1e-308")) nil)) "finite host ratio")
+         (reject (partial (measured "1" "1" "null" "1e-308" "1e308")))))
+
+  ;; Aggregate pure checks, including JSON type confusion, non-finite integers and misplaced GPUs.
+  (def checks () -> bool
+    (let ((big (huge 35 nil)))
+      (and (require (equal (card/scorecard (sample) nil) (cons t (snapshot))) "Ampere snapshot") (hopper) (edges) (overflow)
+           (modes '("eager" "default" "reduce-overhead" "max-autotune" "max-autotune-no-cudagraphs"))
+           (require (car (card/scorecard (gpu "PG509") (gpu "H100-SXM"))) "inferred SM")
+           (require (not (car (card/scorecard nil (gpu "A100")))) "Ampere in Hopper slot")
+           (require (not (car (card/scorecard nil (gpu "Tesla H100")))) "Tesla Hopper")
+           (bad-names (list "" "H100" "A1000" "Not A100" "V100" "A100/" "A100 MiG 1g" "A100+" "A100 H200" "A100 B200"
+                            "A100 |" "A100 <" "A100 >" "A100 `" "A100 HtTpS://x" "A100 HTTP://x" "A100\tX"
+                            (cat "A100 " (dash 147)) (cat "A100 " (dash 148)) (cat "A100 " big)))
+           (bad-hardware '("\"sm_arch\":\"sm_90a\"" "\"sm_arch\":\"sm_8\"" "\"sm_arch\":\"sm_8000\"" "\"sm_arch\":\"SM_80\""
+                           "\"sm_arch\":\"sm_80a\"" "\"sm_arch\":false" "\"compute_cap\":\"9.0\"" "\"compute_cap\":9.0"
+                           "\"total_vram_gib\":-1" "\"peak_bf16_tflops\":true"))
+           (bad-fields '("\"protocol\":[]" "\"workloads\":false" "\"protocol\":{\"blocks\":true}" "\"protocol\":{\"warmup_steps\":-1}"
+                         "\"protocol\":{\"timed_steps\":2.5}" "\"protocol\":{\"fp8\":1}" "\"protocol\":{\"pt_compile_mode\":\"Eager\"}"))
+           (bad-metrics (list big (cat "-" big) "1e309" "-1e309" "NaN" "Infinity" "-Infinity" "true" "false" "null" "-1" "\"2\"" "[]" "{}"))
+           (reject (partial "{}")) (reject (partial (row "1" "1" "[1]")))
+           (reject (partial (row "1" "1" "[1,2,3]"))) (reject (partial (row "1" "1" "false"))) (reject (cat "{\"hardware\":{\"gpu_name\":\"A100\"},\"x\":[" big "]}"))
+           (reject "{}") (reject "[]") (reject "null") (reject "1") (reject "false") (reject "\"A100\"") (reject "{") (reject "{}{}")
+           (reject "{\"hardware\":{\"gpu_name\":\"A100\",\"gpu_name\":\"A100\"}}")
+           (bad-args '(("--bogus") ("--help" "--bogus") ("--out" "--a100") ("--a100" "--h100") ("--h100") ("--out=")
+                       ("--a100" "x" "extra") ("--a100" "a" "--a100" "b") ("--out" "x" "--out" "y")))
+           (require (not (car (card/scorecard nil nil))) "missing inputs"))))
+
+  ;; Encode only 32 digest bytes to compare complete certified scorecards without duplicating pages of output.
+  (def- hex ((bs str) (i i64) (acc (list str))) -> str
+    (if (fx= i (len bs)) (string-join (reverse acc) "")
+      (let* ((digits "0123456789abcdef") (b (byte bs i)) (hi (fx/ b 16)) (lo (fxmod b 16)))
+        (hex bs (fx+ i 1) (cons (sub digits lo (fx+ lo 1)) (cons (sub digits hi (fx+ hi 1)) acc))))))
+
+  ;; Frozen file-byte snapshots cover all five workloads, both VRAM sources and all FP8 caveats.
+  (def- golden ((a (? str)) (h (? str)) (digest str)) -> bool
+    (let ((r (card/scorecard a h))) (require (and (car r) (equal (hex (sha256 (cdr r)) 0 nil) digest)) digest)))
+
+  ;; These fixtures are versioned with the training benchmarks, not generated during testing.
+  (def certified ((a str) (h str) (f str)) -> bool
+    (and (golden a nil "2b7ba7e344fe723b77ec213364eed73a9c8156d70434f7702e52ecfb7778f5a5")
+         (golden nil h "a7f084d5d4a7e9f193b3d8f6c5d278d0bd8868dc8ac20e409c12c106f1f5dd84")
+         (golden nil f "c930566997fc6145481f88645727519bbd912df377e87873ff4f405fde273362")
+         (golden a f "87df6363fa34b1996776d0b320784ce64a71a49dc1e18bb985d7d86adfe4d4c2")))
+)

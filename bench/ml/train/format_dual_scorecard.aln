@@ -1,0 +1,119 @@
+#!/usr/bin/env alien-run
+;;; Format certified ABBA results without shelling out or depending on the working directory.
+;;;
+;;; Publication contract for --out: this process is the only writer in a trusted output directory.
+;;; renameat2 operates on names, not descriptors, so no check can exclude a hostile process that swaps
+;;; the temporary name after the final identity check. Every directory from the root (or the current
+;;; directory for a relative path) through the output directory must be readable and searchable, and must
+;;; not be a symlink: fd-openat has no O_PATH mode, so the walk opens each one for reading.
+(import format_dual_scorecard_core :as card)
+(import sh :as sh)
+
+;; Never follow a leaf symlink. Only ENOENT is acceptable for a new output.
+(def- regular ((dir i64) (path str) (missing bool)) -> bool !fs-ro
+  (let ((st (fd-fstatat dir path 1)))
+    (if (vecp st) (fx= (fxand (at st 3) 61440) 32768) (and missing (equal st -2)))))
+
+;; The fd flags enforce NOFOLLOW, NONBLOCK and REGONLY even if the leaf changed since fstatat.
+;; Use the descriptor size and a one-byte growth probe; never allocate from unchecked metadata.
+(def- read-slot ((path str)) -> (? str) (!fs-ro !fs !try)
+  (cond ((equal path "") nil)
+        ((not (regular -100 path nil)) (error (cat "Expected regular non-symlink input: " path)))
+        (t (let ((fd (fd-open path 448 0)))
+             (if (fx< fd 0) (error (cat "Cannot open input: " path))
+               (let* ((r (xa-try (lambda () -> str
+                           (let ((size (fd-size fd)))
+                             (if (or (not (fixnump size)) (fx< size 0) (fx> size 16777216))
+                               (error "Invalid input size (16 MiB limit)")
+                               (let ((text (fd-pread fd (fx+ size 1) 0)))
+                                 (if (and (stringp text) (fx= (len text) size)) text (error "Short or changed input"))))))))
+                      (_ (fd-close fd)))
+                 (if (eq (at r 0) 'ok) (at r 1) (error (cat path ": " (str (at r 1)))))))))))
+
+;; Skip padding before the first column (soft limit), not the second (hard limit). Linux raises SIGXFSZ
+;; for every write under a finite limit above the signed 64-bit offset maximum, so reject those too.
+(def- fits-soft ((limits str) (i i64) (size i64)) -> bool
+  (cond ((fx>= i (len limits)) nil)
+        ((fx= (byte limits i) 32) (fits-soft limits (fx+ i 1) size))
+        ((string-eq-at limits i "unlimited") t)
+        (t (let ((end (string-find limits " " i)))
+             (and (fx> end i)
+                  (let ((lim (string-to-number (sub limits i end))))
+                    (and (>= lim size) (<= lim 9223372036854775807))))))))
+
+;; Linux can deliver fatal SIGXFSZ before pwrite returns. Check before creating a sibling. An unreadable
+;; limit is an error unless the host is positively identified as macOS, which has no procfs.
+(def- fits-limit ((size i64)) -> bool (!fs-ro !try)
+  (let ((r (xa-try (lambda () -> str (read-file "/proc/self/limits")))) (key "Max file size"))
+    (if (eq (at r 0) 'ok)
+      (let ((i (string-find (at r 1) key 0)))
+        (and (fx>= i 0) (fits-soft (at r 1) (fx+ i (len key)) size)))
+      (or (and (null (sys-lstat "/proc/self"))
+               (regular -100 "/System/Library/CoreServices/SystemVersion.plist" nil))
+          (error "Cannot check output file size limit")))))
+
+;; Walk once, opening each component with DIRECTORY|NOFOLLOW (CLOEXEC is implicit).
+;; Transfer ownership of the last descriptor to the caller; never collapse a symlink/.. pair.
+(def- walk ((dir i64) (path str) (i i64)) -> i64 !fs
+  (let ((slash (string-find path "/" i)))
+    (cond ((or (fx< dir 0) (fx< slash 0)) dir)
+          ((fx= slash i) (walk dir path (fx+ i 1)))
+          (t (let ((next (unwind-protect (fd-openat dir (sub path i slash) 576 0) (fd-close dir))))
+               (walk next path (fx+ slash 1)))))))
+
+;; Compare the temporary name with the open descriptor. The open descriptor pins the inode number, so a
+;; replacement file cannot reuse it.
+(def- owned ((dir i64) (tmp str) (fd i64)) -> bool !fs-ro
+  (let ((own (fd-fstat fd)) (st (fd-fstatat dir tmp 1)))
+    (and (vecp own) (vecp st) (fx= (fxand (at st 3) 61440) 32768)
+         (equal (at st 0) (at own 0)) (equal (at st 1) (at own 1)))))
+
+;; Create an exclusive sibling (WRONLY|CREAT|EXCL|NOFOLLOW, 0644 subject to umask).
+;; Keep every operation relative to the pinned directory. Rename or unlink the sibling only while its name
+;; still refers to our inode; a substituted entry is left in place. Close after the rename: fdatasync has
+;; already reported any write-back error.
+(def- publish-at ((dir i64) (leaf str) (text str)) -> bool (!fs !fs-ro !try)
+  (and (regular dir leaf t)
+       (let* ((tmp (cat ".scorecard." (sh/rand-hex 12))) (fd (fd-openat dir tmp 77 420)))
+         (if (fx< fd 0) nil
+           (unwind-protect
+             (let ((r (xa-try (lambda () -> bool
+                        (and (fx= (fd-pwrite fd text 0) (len text)) (fx= (fd-fdatasync fd) 0) (regular dir leaf t)
+                             (owned dir tmp fd) (fx= (fd-renameat2 dir tmp dir leaf 0) 0))))))
+               (or (and (eq (at r 0) 'ok) (at r 1))
+                   (progn (if (owned dir tmp fd) (fd-unlinkat dir tmp 0) 0) nil)))
+             (fd-close fd))))))
+
+;; An absolute path starts at root; a relative path starts at the current directory.
+(def- publish ((path str) (text str)) -> bool (!fs !fs-ro !try)
+  (and (not (fx= (byte path (fx- (len path) 1)) 47))
+       (let* ((root (if (fx= (byte path 0) 47) "/" ".")) (dir (walk (fd-open root 576 0) path 0)))
+         (and (fx>= dir 0) (unwind-protect (publish-at dir (sh/basename path) text) (fd-close dir))))))
+
+;; Unlike print, write-stdout checks every byte, including the final newline.
+(def- emit ((text str)) -> i64 (!io !try)
+  (let ((r (xa-try (lambda () -> bool (write-stdout (cat text "\n"))))))
+    (if (and (eq (at r 0) 'ok) (at r 1)) 0 (progn (print-err "Cannot write to stdout") 1))))
+
+;; Stdout includes an extra newline; --out receives exactly the file bytes from the core.
+(def- run ((opts (map str str))) -> i64 (!io !fs !fs-ro !try)
+  (let* ((a (read-slot (map-get-or opts "--a100" ""))) (h (read-slot (map-get-or opts "--h100" "")))
+         (result (card/scorecard a h)) (text (cdr result)) (out (map-get-or opts "--out" "")))
+    (cond ((not (car result)) (print-err text) 1)
+          ((equal out "") (emit text))
+          ((not (fits-limit (len text))) (print-err "Output exceeds file size limit") 1)
+          ((publish out text) 0)
+          (t (print-err (cat "Cannot publish regular non-symlink output (requires readable non-symlink ancestor directories): " out)) 1))))
+
+;; Syntax errors exit 2; data and I/O errors exit 1.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !try)
+  (let ((opts (card/parse-args (cdr (sys-argv)))))
+    (cond ((has opts "error") (print-err (get opts "error")) 2)
+          ((has opts "help")
+           (emit (cat "usage: format_dual_scorecard.aln [-h] [--a100 A100] [--h100 H100] [--out OUT]\n\n"
+                       "  -h, --help   show this help message and exit\n"
+                       "  --a100 A100  Path to A100 (sm_80) results JSON\n"
+                       "  --h100 H100  Path to H100 (sm_90a) results JSON\n"
+                       "  --out OUT    Optional output Markdown path (defaults to stdout)")))
+          (t (let ((r (xa-try (lambda () -> i64 (run opts)))))
+               (if (eq (at r 0) 'ok) (at r 1) (progn (print-err (str (at r 1))) 1)))))))
