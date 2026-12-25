@@ -628,9 +628,29 @@
     -1
     (list (fbody nil (list 32 0 17 1 0)) (fbody nil (i32c 11)) (fbody nil (i64c 12)) (fbody nil (list 32 0 19 1 0))) nil))
 
-;; Globals, start function and exceptions.
+;; Keep fixture exports callable in engines without a host v128 type: spill the vector and return two i64s.
+(def- lane-case ((label str) (ops (list i64)) (want str)) -> Case
+  (make-case label (fmod nil (list 126 126) nil (append (i32c 0) ops (list 253 11 4 0 65 0 41 3 0 65 8 41 3 0)))
+    "f" nil want))
+
+;; v128.const, low word first in each lane.
+(def- lane-bits ((lo0 i64) (hi0 i64) (lo1 i64) (hi1 i64)) -> (list i64)
+  (append (list 253 12) (le32 lo0) (le32 hi0) (le32 lo1) (le32 hi1)))
+
+;; Globals, start function, exceptions and SIMD lanes.
 (def- state-cases () -> (list Case)
   (list
+    (lane-case "i64x2.splat preserves high bits" (append (f64c 2309737967 4275878552) (list 189 253 18))
+      "i64:-8526495038839145832 i64:-8526495038839145832")
+    (lane-case "f64x2.add independent lanes"
+      (append (lane-bits 0 1072693248 0 3221225472) (lane-bits 0 1073741824 0 1071644672) (list 253 240 1))
+      "i64:4613937818241073152 i64:-4613937818241073152")
+    (lane-case "f64x2.sub order and low words"
+      (append (lane-bits 9 0 0 3221225472) (lane-bits 3 0 0 1071644672) (list 253 241 1))
+      "i64:6 i64:-4610560118520545280")
+    (lane-case "f64x2.add negative zero and signaling NaN"
+      (append (lane-bits 0 2147483648 17 2146435072) (lane-bits 0 2147483648 0 0) (list 253 240 1))
+      "i64:-9223372036854775808 i64:9221120237041090577")
     (make-case "start function" (wmod (list (ft nil nil) (ft nil (list 127))) nil (list 0 1) nil nil nil (list (append (list 127 1) (i32c 0) (list 11)))
                                   (list (ex "f" 0 1)) 0 nil -1 (list (fbody nil (append (i32c 7) (list 36 0))) (fbody nil (list 35 0))) nil)
       "f" nil "i32:7")
@@ -881,7 +901,13 @@
     (vc "memory.init unknown segment" (passive-mod (append (i32c 0) (i32c 0) (i32c 0) (list 252 8 1 0) (i32c 0))) nil
       "unknown data segment 1")
     (vc "v128 global unsupported" (raw (sec 6 (append (list 1 123 0 253 12) (bytes16) (list 11)))) nil "unsupported")
-    (vc "SIMD splat unsupported" (fmod0 nil nil nil (append (i32c 1) (list 253 15 26))) nil "unsupported")
+    (vc "i8x16.splat unsupported" (fmod0 nil nil nil (append (i32c 1) (list 253 15 26))) nil "unsupported")
+    (vc "i64x2.splat needs i64" (fmod0 nil nil nil (list 65 1 253 18 26)) nil "expected i64, got i32")
+    (vc "f64x2.add needs two vectors" (fmod0 nil nil nil (list 66 0 253 18 253 240 1 26)) nil "type mismatch")
+    (vc "f64x2.sub rejects scalar left" (fmod0 nil nil nil (list 66 0 66 1 253 18 253 241 1 26)) nil "expected v128, got i64")
+    (vc "f64x2.sub rejects scalar right" (fmod0 nil nil nil (list 66 0 253 18 66 1 253 241 1 26)) nil "expected v128, got i64")
+    (vc "SIMD dead code" (fmod0 nil nil nil (list 0 253 18 253 240 1 26)) t "")
+    (vcm "mvp rejects i64x2.splat" (fmod0 nil nil nil (list 66 1 253 18 26)) nil "illegal opcode")
     (vc "funcref local unsupported" (fmod0 nil nil (list 112) nil) nil "unsupported")
     (vc "table.get unsupported" (fmod0 nil nil nil (append (i32c 0) (list 37 0 26))) nil "unsupported")))
 
@@ -1048,6 +1074,7 @@
 (def- t-limits ((tl Tally)) -> Tally
   (let* ((loop-mod (multi-mod (list (ft nil nil)) (list 0) (list (fbody nil (list 3 64 12 0 11)))))
          (add-mod (multi-mod (list (ft nil (list 127))) (list 0) (list (fbody nil (append (i32c 1) (i32c 2) (list 106))))))
+         (pair-mod (fmod0 nil (list 123) nil (list 66 5 253 18 66 3 253 18 253 241 1)))
          (rec-mod (multi-mod (list (ft (list 127) (list 127))) (list 0) (list (fbody nil (list 32 0 69 4 127 65 0 5 32 0 65 1 107 16 0 11)))))
          (inf-rec (multi-mod (list (ft nil nil)) (list 0) (list (fbody nil (list 16 0)))))
          (fat-mod (multi-mod (list (ft nil (list 127))) (list 0) (list (fbody (repeat-local 200 nil) (i32c 3)))))
@@ -1061,6 +1088,9 @@
         (match (w/wasm-invoke-fuel (inst-of add-mod (map)) "f0" nil 1000) ((r/Ok o) (str (w/wasmoutcome-fuel o))) ((r/Err e) e)))
       (ck "fuel exactly enough" "i32:3" (out-str (w/wasm-invoke-fuel (inst-of add-mod (map)) "f0" nil 4)))
       (ck "fuel one short" "wasm: out of fuel" (out-str (w/wasm-invoke-fuel (inst-of add-mod (map)) "f0" nil 3)))
+      (ck "SIMD fuel exactly enough" "v128:0x00000000000000020000000000000002"
+        (out-str (w/wasm-invoke-fuel (inst-of pair-mod (map)) "f" nil 6)))
+      (ck "SIMD fuel one short" "wasm: out of fuel" (out-str (w/wasm-invoke-fuel (inst-of pair-mod (map)) "f" nil 5)))
       (ck "infinite recursion exhausts the stack" "wasm: call stack exhausted" (out-str (w/wasm-invoke (inst-of inf-rec (map)) "f0" nil)))
       (ck "custom max-depth" "wasm: call stack exhausted"
         (run-with (w/wasmconfig-with-max-depth cfg 10) rec-mod (list (w/wasm-i32 20))))
