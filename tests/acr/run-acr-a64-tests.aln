@@ -376,6 +376,10 @@
     (append
       (list (lib-step "t42_acr_sessions" "4" 120 st (list (cons "ALIEN_ACR_MAX_LIVE" "256")) " MAX_LIVE=256" quiet))
       (lib-steps "4" 180 st (list "t38_acr_quic_h3" "t63_acr_quic_rfc9001") quiet)
+      ;; Production callers of the proved decision rules (bench/verify/acr/).
+      (lib-steps "4" 240 st (list "t77_acr_raft_callers" "t78_acr_quic_callers" "t79_acr_h2_recv_flow"
+                                  "t80_acr_wire_state_callers")
+        quiet)
       (lib-steps "4" 240 st (list "t64_acr_quic_pq_hw_aead" "t_w11d_quic_gso_qpack_ku") quiet)
       (lib-steps "4" 180 st (list "t45_acr_hot_reload") quiet)
       (list (lib-step "t46_acr_rt_qos" "4" 180 (list "--acr-rt-qos" "--strict-types")
@@ -422,7 +426,8 @@
       (list (lib-step "t_r47_acr_uring_close_release" "4" 180 nil uring " io_uring=1" skip))
       (lib-steps "4" 180 nil (list "t_r16_acr_madvise_inward") skip)
       ;; Self re-exec on a host without binfmt_misc: env exits 126, not 127, and the fixture must try qemu.
-      (list (nobinfmt-step "t_r16_acr_madvise_inward" 180) (nobinfmt-step "t_r28_acr_idle_reclaim" 180))
+      (list (nobinfmt-step "t_r16_acr_madvise_inward" 180) (nobinfmt-step "t_r28_acr_idle_reclaim" 180)
+            (nobinfmt-step "t_w11e_raft_wal_membership" 180))
       ;; t_r16_acr_tcp_rbuf: per-worker TCP receive scratch regions across workers, parks, host threads and sizes.
       (lib-steps "4" 180 nil (list "t_w9d_cblk_msg_leak" "t_w9b_runtime_perf" "t_r16_acr_tcp_rbuf") skip)
       (lib-steps "4" 240 st (list "t_w9e_tls_perf") skip)

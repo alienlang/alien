@@ -1,0 +1,169 @@
+;;; tests/acr/net/t80_acr_wire_state_callers.aln -- HTTP target, replicated register and restart-window decisions in use
+;;; The rules behind these decisions are proved, but a caller can still drop their answer. Each check fails when one
+;;; such caller is broken:
+;;;   1. An HTTP/1.1 request target must not hold a space, a control character or DEL: a CR LF in it would end the
+;;;      request line and start a header or a second request of the attacker's choice (RFC 9112 Sections 3 and 11.2).
+;;;      Every client entry point must refuse such a target before it sends anything. Cleaning the target and sending
+;;;      the rest is not enough, since the server would then answer for a resource the caller did not name. The peer
+;;;      here answers every request it gets, so a missing guard shows up as an answer.
+;;;   2. A last-writer-wins register keeps the write with the highest (timestamp, replica), whichever order writes
+;;;      arrive in. A multi-value register drops a value whose vector clock another one covers, also when the counts in
+;;;      the covering clock add up to more than a number can hold.
+;;;   3. A supervisor gives up once more than max-restarts restarts fall into its window, also when the window is so
+;;;      long that its length in nanoseconds does not fit a number.
+
+(import acr_crdt :as crdt)
+(import acr_http :as http)
+(import acr_http_client :as hc)
+(import acr_http_pool :as pool)
+(import acr_supervisor :as sup)
+(import acr_tls :as tls)
+(import result)
+
+;; Abort with label unless ok holds.
+(def- check ((label str) (ok bool)) -> bool
+  (if ok t (error (cat "t80_acr_wire_state_callers FAIL: " label))))
+
+;; Require a value or fail.
+(def- (must a) ((label str) (v (? a))) -> a
+  (if (null v) (error (cat "t80_acr_wire_state_callers FAIL: " label)) v))
+
+;; ---------------------------------------------------------------------------
+;; 1. HTTP request line
+;; ---------------------------------------------------------------------------
+
+;; Targets that no request may carry, with the reason each one is here.
+(def- bad-targets () -> (list (pair str str))
+  (list (cons "space" "/a b") (cons "tab" "/a\tb") (cons "CR LF header" "/a\r\nX-Evil: 1")
+        (cons "CR LF request" "/ HTTP/1.1\r\nHost: x\r\n\r\nGET /admin") (cons "bare LF" "/a\nb") (cons "NUL" (cat "/a" (bytes-byte 0)))
+        (cons "DEL" (cat "/a" (bytes-byte 127))) (cons "leading space" " /a")))
+
+;; Host names that no request may carry.
+(def- bad-hosts () -> (list (pair str str))
+  (list (cons "trailing space" "127.0.0.1 ") (cons "leading space" " 127.0.0.1") (cons "CR LF" "127.0.0.1\r\nX-Evil: 1")
+        (cons "DEL" (cat "127.0.0.1" (bytes-byte 127))) (cons "empty" "")))
+
+;; Require ask to answer for the good value and to refuse every bad one. ask is t when the peer answered.
+(def- (guarded !e) ((who str) (good str) (bad (list (pair str str))) (ask (fn (str) bool !e))) -> bool !e
+  (check (cat who " accepts " good) (ask good))
+  (refused who bad ask))
+
+;; Require ask to refuse every value of bad.
+(def- (refused !e) ((who str) (bad (list (pair str str))) (ask (fn (str) bool !e))) -> bool !e
+  (or (null bad)
+      (progn
+        (check (cat who " refuses " (car (car bad))) (not (ask (cdr (car bad)))))
+        (refused who (cdr bad) ask))))
+
+;; Clients over plain TCP.
+(def- test-plain () -> bool (!io !fs-ro !actors !try)
+  (let* ((srv (http/acr-http-serve 0 (lambda (req) (http/acr-http-text 200 "served")))) (port (http/acr-http-port srv))
+         (idle (http/acr-http-pool-start 2 5000)) (p (pool/http-pool-new (pool/http-pool-default-opts))))
+    (guarded "acr-http-request target" "/a" (bad-targets)
+      (lambda ((x str)) (not (null (http/acr-http-request "127.0.0.1" port "GET" x (map) "" 3000)))))
+    (guarded "acr-http-request host" "127.0.0.1" (bad-hosts)
+      (lambda ((x str)) (not (null (http/acr-http-request x port "GET" "/a" (map) "" 3000)))))
+    (guarded "acr-http-pool-request target" "/a" (bad-targets)
+      (lambda ((x str)) (not (null (http/acr-http-pool-request idle "127.0.0.1" port "GET" x (map) "" 3000)))))
+    (guarded "acr-http-pool-request host" "127.0.0.1" (bad-hosts)
+      (lambda ((x str)) (not (null (http/acr-http-pool-request idle x port "GET" "/a" (map) "" 3000)))))
+    (guarded "http-pool-request target" "/a" (bad-targets)
+      (lambda ((x str)) (not (null (pool/http-pool-request p "http" "127.0.0.1" port "GET" x (map) "")))))
+    (guarded "http-pool-request host" "127.0.0.1" (bad-hosts)
+      (lambda ((x str)) (not (null (pool/http-pool-request p "http" x port "GET" "/a" (map) "")))))
+    (guarded "http-pool-request-pinned-ex target" "/a" (bad-targets)
+      (lambda ((x str))
+        (match (pool/http-pool-request-pinned-ex p "http" (pool/http-pool-dial "127.0.0.1" "t80.example.test" "" (map)) port
+                 "GET" x (map) "" (pool/http-pool-req-opts-default 3000))
+          ((Ok _) t) ((Err _) nil))))
+    (check "stop the plain peer" (and (pool/http-pool-close p) (http/acr-http-pool-stop idle) (http/acr-http-stop srv)))))
+
+;; Clients over pinned TLS 1.3.
+(def- test-tls () -> bool (!io !fs-ro !actors !try)
+  (let* ((cp (tls/acr-tls-self-signed-cert)) (pub (must "certificate key" (tls/acr-tls-cert-pubkey (car cp))))
+         (srv (http/acr-https-serve 0 (lambda (req) (http/acr-http-text 200 "served")) (car cp) (cdr cp)))
+         (port (http/acr-http-port srv)))
+    (guarded "acr-https-fetch-pinned target" "/a" (bad-targets)
+      (lambda ((x str)) (not (null (http/acr-https-fetch-pinned "127.0.0.1" port "GET" x (map) "" pub 5000)))))
+    (guarded "acr-https-fetch-pinned host" "127.0.0.1" (bad-hosts)
+      (lambda ((x str)) (not (null (http/acr-https-fetch-pinned x port "GET" "/a" (map) "" pub 5000)))))
+    (guarded "https-fetch-dial-impl target" "/a" (bad-targets)
+      (lambda ((x str)) (not (null (hc/https-fetch-dial-impl "127.0.0.1" port "t80.example.test" "GET" x (map) "" (map 'pin pub) 5000)))))
+    (guarded "acr-https-session-request target" "/a" (bad-targets)
+      (lambda ((x str))
+        (match (http/acr-https-session-request (must "session" (http/acr-https-connect-pinned "127.0.0.1" port pub 5000))
+                 "GET" x (map) "" 5000)
+          (nil nil) (r (http/acr-https-session-close (car r)) t))))
+    (guarded "acr-https-connect-pinned host" "127.0.0.1" (bad-hosts)
+      (lambda ((x str)) (match (http/acr-https-connect-pinned x port pub 5000) (nil nil) (s (http/acr-https-session-close s) t))))
+    (check "stop the TLS peer" (http/acr-http-stop srv))))
+
+;; ---------------------------------------------------------------------------
+;; 2. Replicated registers
+;; ---------------------------------------------------------------------------
+
+;; Value, timestamp and replica of a register as text.
+(def- show ((r crdt/LWWRegister)) -> str (cat (crdt/lww-get r) "@" (str (crdt/lww-ts r)) "/" (crdt/lww-replica r)))
+
+;; Merge of two registers as tagged values, the form that gossip exchanges.
+(def- gossip ((a crdt/LWWRegister) (b crdt/LWWRegister)) -> str
+  (match (crdt/crdt-merge (crdt/CrdtLWW a) (crdt/CrdtLWW b)) ((crdt/CrdtLWW r) (show r)) (_ "another variant")))
+
+;; Local writes and merges of tagged values.
+(def- test-lww () -> bool
+  (let ((r (crdt/lww-new "old" 10 "b")) (new (crdt/lww-new "new" 11 "a")) (tie (crdt/lww-new "tie" 10 "c")))
+    (check "a later write wins" (equal (show (crdt/lww-set r "new" 11 "a")) "new@11/a"))
+    (check "an earlier write is dropped" (equal (show (crdt/lww-set r "late" 9 "z")) "old@10/b"))
+    (check "the higher replica wins a tie" (equal (show (crdt/lww-set r "tie" 10 "c")) "tie@10/c"))
+    (check "the lower replica loses a tie" (equal (show (crdt/lww-set r "tie" 10 "a")) "old@10/b"))
+    (check "gossip keeps the later write" (and (equal (gossip r new) "new@11/a") (equal (gossip new r) "new@11/a")))
+    (check "gossip breaks a tie the same way" (and (equal (gossip r tie) "tie@10/c") (equal (gossip tie r) "tie@10/c")))))
+
+;; Multi-value register decoded from its wire form.
+(def- mv ((wire str)) -> crdt/MVRegister (must (cat "register " wire) (crdt/mvreg-decode wire)))
+
+;; Write A has clock {r: 2^60 - 1} and write B has {r: 2^60 - 1, s: 1}, so B replaces A although the sum of its clock does not
+;; fit a number. C and D are concurrent with both.
+(def- test-mvreg-clock-sum () -> bool
+  (let* ((ac (crdt/mvreg-merge (mv "MV1;1;1;1:r1152921504606846975;1:A") (mv "MV1;1;1;1:t1;1:C")))
+         (bd (crdt/mvreg-merge (mv "MV1;1;2;1:r1152921504606846975;1:s1;1:B") (mv "MV1;1;1;1:u1;1:D")))
+         (vals (crdt/mvreg-get (crdt/mvreg-merge ac bd))))
+    (check (cat "the replaced value is gone and the others stay: " (string-join vals " "))
+      (and (fx= (len vals) 3) (pairp (member "B" vals)) (pairp (member "C" vals)) (pairp (member "D" vals))))
+    (check "merging the other way agrees" (equal (crdt/mvreg-get (crdt/mvreg-merge bd ac)) vals))))
+
+;; ---------------------------------------------------------------------------
+;; 3. Supervisor restart window
+;; ---------------------------------------------------------------------------
+
+;; Child that fails at once.
+(def- failing-child () -> i64 (error "t80 child"))
+
+;; Number of restarts before a supervisor with the given window in seconds gives up on a child that always fails, or -1
+;; when it is still restarting it after 20 times.
+(def- restarts-until-give-up ((window i64)) -> i64 (!io !actors)
+  (let ((s (sup/start-supervisor-typed-opts 'one-for-one (list (sup/acr-child-spec 'c failing-child)) 3 window)))
+    (count-restarts s 0)))
+
+;; Count restart notices up to the final one.
+(def- (count-restarts m) ((s (pid m)) (n i64)) -> i64 !actors
+  (if (fx> n 20) (progn (sup/exit-actor s 'kill) -1)
+    (recv-match
+      ((cons 'sup-max-restarts _) n)
+      ((cons 'child-restarted _) (count-restarts s (fx+ n 1)))
+      ((:after 5000) -2))))
+
+;; The window counts restarts up to the longest one a caller can ask for.
+(def- test-restart-window () -> bool (!io !actors)
+  (check "60 s window" (fx= (restarts-until-give-up 60) 3))
+  (check "3 * 10^9 s window" (fx= (restarts-until-give-up 3000000000) 3)))
+
+;; Entry point.
+(def xa-cli-main () -> i64 (!io !fs-ro !actors !try)
+  (test-plain)
+  (test-tls)
+  (test-lww)
+  (test-mvreg-clock-sum)
+  (test-restart-window)
+  (print "PASS t80_acr_wire_state_callers: request-line=ok lww=ok mvreg=ok restart-window=ok")
+  0)

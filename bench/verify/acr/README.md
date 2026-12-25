@@ -567,6 +567,46 @@ Scope: steps are atomic under sequential consistency. The mailbox spinlocks prov
 - **One reactor shard per waiter.** The reactor is sharded by fd number. A waiter is linked only in its fd's shard, and `rt_acr_reactor_cancel_where` visits every shard under that shard's lock, so cancelling one waiter is still the single atomic `cancelReactor` step.
 - **Gate wiring.** `make verify` depends on `make verify-acr`, which runs `./bench/verify/run_verify.aln --verify-acr-file` on every `bench/verify/acr/*.lean`: first the proof-gate scan (forbidden escape hatches such as `sorry`, `axiom`, `native_decide`, the `trace "msg"` printer and the zero-warning suggestion printers such as `simp?`, `exact?` and `recall?`, the import/attribute/`set_option` allowlists on whole identifier tokens, so `[1][0]!set_option` and the focusing-dot `.set_option` are checked too, and no `macro`), then `lean -DwarningAsError=true`, which must exit 0. Every public theorem across all 35 files is axiom-audited with `#print axioms` (either inline in the file or appended by `--verify-acr-file`), and Lean's output must be exactly those line-anchored reports with only `propext`, `Classical.choice` and `Quot.sound`, and no other line (it also fails if any of the 35 files is missing). `bench/verify/run_verify.aln` does not otherwise run these files. `make verify-acr` then runs [`check-acr-extraction.aln`](../app_bind/check-acr-extraction.aln). It compares the extractions with the shipped source, finds the callers of the extracted functions in `lib/` and `examples/`, compares them with [the pinned text](../app_bind/live_callers.sexp), and plants 89 faults in the source, each of which must make Lean refute the claims it names. Eight controls, edits that Lean proves to change nothing, must not be refuted. The pins are an alarm for edits, moves and new callers. They are no proof that a caller acts on the answer. [`test-bind-gates.aln`](../app_bind/test-bind-gates.aln) attacks that gate.
 
+## Native tests of the callers
+
+The proofs stop at the extracted functions, and the pinned text of a caller does not show what the caller does with the
+answer. Native tests do. Each of the 187 pinned calls of the ACR functions was broken in up to six ways, 473 faults in all:
+the answer negated or fixed, one of the arguments in its place, or plain addition instead of the one that stops at 2^60 - 1.
+The tests in [`tests/acr/`](../../../tests/acr/) and [`tests/web/`](../../../tests/web/) caught 371 of them, at least one
+for 169 calls and all of them for 129.
+
+[`t77_acr_raft_callers`](../../../tests/acr/net/distribution/t77_acr_raft_callers.aln),
+[`t78_acr_quic_callers`](../../../tests/acr/net/quic/t78_acr_quic_callers.aln),
+[`t79_acr_h2_recv_flow`](../../../tests/acr/net/http2/t79_acr_h2_recv_flow.aln) and
+[`t80_acr_wire_state_callers`](../../../tests/acr/net/t80_acr_wire_state_callers.aln) were written for this.
+
+Those faults change pinned calls only. Where the header of a proof file leaves something else to a named test, at least one
+fault was planted there too, such as a window that is not debited or a vote that is not on disk, and the named test fails.
+
+**No test notices any of the faults** in 18 calls, all of them in QUIC:
+
+- **CUBIC growth between losses:** `cubic-scale-div` (4 calls), `cubic-ca-ack` (the elapsed time and one product) and
+  `cubic-west-inc`. The tests cover slow start and the cut after a loss, not the size of this growth.
+- **Lifetime of the old keys after a key update:** `commit-1rtt-ku` (2).
+- **How long a client waits for its own connection actor:** `quic-accept`, `quic-accept-stream`, `quic-stream-rpc` and
+  `quic-connect-cipher` add 5 s to the caller's limit.
+- **Code that no shipped connection uses:** `cc-on-ack` (4), the NewReno rule, and `unmask-short-cipher`.
+
+**Some faults go unnoticed** in 40 calls. By reading the code:
+
+- **Only a slower path or a later step:** `raft-append-entries` (`merge-code`), `broadcast-put-fast`,
+  `append-reply-voters` (`voters-has`), `writer-emit-block` and `sanitize-wire-atom` fall back to general code.
+  `node-handle-put-append` (`fpa-round`, `fpa-commit`) and `note-ack` wait for the next heartbeat. A batch of 1 in
+  `bounded-chan-new` returns credit more often.
+- **A second check decides the same:** `acr-https-connect-pinned` and `https-fetch-pinned-impl` parse the host again.
+- **Small excess that no test measures:** if `next-packet` always sends, `cubic-burst-cap` still holds a flush to the
+  window or one packet. If `cubic-burst-cap` ignores the bytes in flight, `next-packet` still stops at the window.
+- **Unreachable in HTTP/2:** a peer that keeps to 16,384-octet frames gets its credit back before the window can run out,
+  so neither the four `recv-over-p` calls nor a window that is not debited (`recv-win-next`, 4) makes a difference.
+- **Different only near 2^60:** plain addition and subtraction in the byte counters, deadlines and window arithmetic of
+  QUIC, in 20 calls. Some of them hide one more fault: the round trip added to the elapsed time in `cubic-ca-ack`, the
+  wait limit of `quic-stream-recv`, and the totals over several streams of the test hook `stream-totals-map` (3 calls).
+
 ## Reproduce
 
 From the repository root:

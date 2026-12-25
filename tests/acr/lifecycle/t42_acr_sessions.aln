@@ -181,6 +181,42 @@
     (check (eq (s/session-close peer) t) "credited session close")
     (check (null (recv-timeout 0)) "no stale ack or DOWN after credited session")))
 
+;; Send items i..n-1, as branch choices when choice is set and as data otherwise.
+(def- give-n ((peer (s/SessionPeer i64 i64)) (choice bool) (i i64) (n i64)) -> bool !actors
+  (cond ((not choice) (send-n-session peer i n))
+        ((fx>= i n) t)
+        (t (check (s/session-select peer (fx= (fxand i 1) 1)) "credited session choice") (give-n peer choice (fx+ i 1) n))))
+
+;; Take items i..n-1 from give-n.
+(def- take-n ((peer (s/SessionPeer i64 i64)) (choice bool) (i i64) (n i64)) -> bool !actors
+  (cond ((not choice) (recv-n-session peer i n))
+        ((fx>= i n) t)
+        (t (let ((arm (s/session-offer peer)))
+             (check (and (s/offer-p arm) (eq (s/offer-right arm) (fx= (fxand i 1) 1))) "credited session choice in order")
+             (take-n peer choice (fx+ i 1) n)))))
+
+;; Take n items, then hold on for 50 ms, tell the sender when that ends, and take the rest up to total.
+(def- hold-session ((p (s/SessionPeer i64 i64)) (sender (pid i64)) (choice bool) (n i64) (total i64)) -> bool (!actors !io)
+  (take-n p choice 0 n)
+  (let ((release (fx+ (sys-time-ns) 50000000)))
+    (send sender release)
+    (wait-until release)
+    (take-n p choice n total)))
+
+;; Acknowledgements of data and of branch choices give back exactly what was taken. After eight items a lane of two is
+;; full with two more, so the next send cannot complete before the peer reads on.
+(def- test-session-exact-credit ((choice bool)) -> bool (!actors !io)
+  (let* (((me (pid i64)) (self))
+         (peer (s/session-spawn-bounded 2 (lambda ((p (s/SessionPeer i64 i64))) -> bool (hold-session p me choice 8 11)))))
+    (give-n peer choice 0 10)
+    (let ((release (recv-match (r :when (fixnump r) r) ((:after 10000) -1))))
+      (check (fx> release 0) "session peer holds on")
+      (check (give-n peer choice 10 11) "session send past the held peer")
+      (check (fx>= (sys-time-ns) release)
+        (cat "session acknowledgement of " (if choice "a choice" "data") " gave back more than was taken")))
+    (check (eq (s/session-close peer) t) "held session close")
+    (check (null (recv-timeout 0)) "no stale ack after held session")))
+
 ;; Verify a session worker observes SessionClosed 'error when its owner crashes.
 (def- test-worker-sees-owner-crash () -> bool !actors
   (let* (((report-to (pid sym)) (self))
@@ -291,6 +327,33 @@
     (check (write-stream ch stop) "normal channel join")
     (check (null (recv-timeout 0)) "no stale credit or DOWN")))
 
+;; Take items i..n-1, each after a pause in which the producer runs out of credit. Then hold on for 50 ms, tell the
+;; producer when that ends, and read the rest.
+(def- slow-then-hold ((reader (s/BoundedReceiver i64)) (producer (pid i64)) (i i64) (n i64)) -> bool (!actors !io)
+  (if (fx< i n)
+    (progn
+      (wait-until (fx+ (sys-time-ns) 5000000))
+      (check (fx= (reply (s/bounded-chan-recv reader)) i) "FIFO item after a pause")
+      (slow-then-hold reader producer (fx+ i 1) n))
+    (let ((release (fx+ (sys-time-ns) 50000000)))
+      (send producer release)
+      (wait-until release)
+      (check-stream reader i))))
+
+;; A send that had to wait for credit spends one like any other. After eight of them the producer has as many items out as
+;; the capacity, so the next send cannot complete before the receiver reads on.
+(def- test-credit-after-waits ((capacity i64)) -> bool (!actors !io)
+  (let* (((me (pid i64)) (self))
+         (ch (s/bounded-chan-new capacity (lambda ((reader (s/BoundedReceiver i64))) -> bool (slow-then-hold reader me 0 8))))
+         (next (fx+ capacity 8)))
+    (send-checked ch 0 next "send with a slow receiver")
+    (let ((release (recv-match (r :when (fixnump r) r) ((:after 10000) -1))))
+      (check (fx> release 0) "receiver holds on")
+      (check (eq (s/bounded-chan-send ch next) t) "send past the held receiver")
+      (check (fx>= (sys-time-ns) release) "a send that waited did not spend its credit"))
+    (check (write-stream ch (fx+ next 1)) "normal join after waits")
+    (check (null (recv-timeout 0)) "no stale credit after waits")))
+
 ;; A return without consuming EOF must not masquerade as a successful close.
 (def- ignore-stream ((_reader (s/BoundedReceiver i64))) -> bool t)
 
@@ -317,6 +380,19 @@
     (check (closed-bool (s/bounded-chan-send ch 4) 'error) "send after SessionClosed does not hang")
     (check (closed-bool (s/bounded-chan-close ch) 'error) "close after SessionClosed does not hang")
     (check (null (recv-timeout 0)) "no stale credit after crash and close")))
+
+;; Leave the producer waiting for credit, then crash without taking anything.
+(def- crash-later ((_reader (s/BoundedReceiver i64))) -> bool !io
+  (wait-until (fx+ (sys-time-ns) 50000000))
+  (error "intentional crash with a waiting producer"))
+
+;; A producer that is already waiting for credit when the consumer dies is told so.
+(def- test-crash-while-waiting () -> bool (!actors !io)
+  (let ((ch (s/bounded-chan-new 1 crash-later)))
+    (check (eq (s/bounded-chan-send ch 1) t) "send into the free slot")
+    (check (closed-bool (s/bounded-chan-send ch 2) 'error) "waiting send reports the crash")
+    (check (closed-bool (s/bounded-chan-close ch) 'error) "close after the crash")
+    (check (null (recv-timeout 0)) "no stale message after a crash while waiting")))
 
 ;; Read exactly 4 items and crash to test DOWN delivery under ALIEN_ACR_MAX_MBOX=4.
 (def- read4-and-crash ((reader (s/BoundedReceiver i64)) (i i64)) -> bool !actors
@@ -802,13 +878,18 @@
   (test-wrong-step)
   (test-session-close-clean)
   (test-session-credit-backpressure)
+  (test-session-exact-credit nil)
+  (test-session-exact-credit t)
   (test-session-half-duplex-mbox4)
   (test-worker-sees-owner-crash)
   (test-non-owner)
   (test-credit 1)
   (test-credit 4)
+  (test-credit-after-waits 1)
+  (test-credit-after-waits 4)
   (test-early-exit)
   (test-credit-crash)
+  (test-crash-while-waiting)
   (test-full-mbox-crash)
   (test-producer-crash-wakes-consumer)
   (test-cap1-atomic-handoff)

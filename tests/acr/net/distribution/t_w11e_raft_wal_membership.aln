@@ -11,7 +11,9 @@
 (import acr_raft :as raft)
 (import acr_raft_store :as rs)
 (import result)
+(import sh :as sh)
 (import acr_actor_helpers :only (sleep-ms))
+(import acr_test_helpers :as th)
 
 ;; Fail loudly with a diagnostic message when ok is nil.
 (def- check ((label str) (ok bool)) -> bool !io
@@ -303,6 +305,140 @@
         (equal (raft/raft-kv-get c2 "d0" 3000) "val-d0"))
       (check "h1 stop c2" (raft/raft-cluster-stop c2)))
     t))
+
+;; A granted vote is on disk before the candidate hears of it (Raft Section 5.1, Figure 2: votedFor is persistent). Two
+;; nodes, so each needs the other's vote. The leader restarts as a follower during a partition, in which the other node's
+;; disk stops taking hard state. That node may then neither grant nor stand, and nobody can lead. Once the disk works, the
+;; vote that made the new leader is in the voter's files when the voter dies.
+(def- test-vote-on-disk-before-reply ((base-dir str)) -> bool (!io !fs !exec !actors !try)
+  (let* ((dir (fresh-dir base-dir "/vote2")) (c (raft/raft-start-persistent 2 dir)) (l0 (raft/raft-await-leader c 5000)) (o (fx- 1 l0))
+         (block (cat (rs/raft-store-node-dir dir o) "/meta.bin.tmp")))
+    (check "vote: first leader" (fx>= l0 0))
+    (check "vote: partition" (raft/raft-partition c (list l0) (list o)))
+    (check "vote: restart the leader" (and (raft/raft-kill-node c l0) (raft/raft-restart-node c l0)))
+    (check "vote: block the other disk" (block-path block 200))
+    (let ((st (raft/raft-node-state c l0)))
+      (check "vote: heal" (raft/raft-heal c))
+      (check "vote: the working node stands twice"
+        (await-term c l0 (fx+ (if (null st) 1000 (raft/raftnodestate-term st)) 2) 8000))
+      (check "vote: no leader without a vote on disk" (fx< (raft/raft-await-leader c 600) 0))
+      (xa-try (lambda () (sys-exec (list "rm" "-rf" "--" block) "")))
+      (let* ((l (raft/raft-await-leader c 8000)) (voter (fx- 1 l)))
+        (check "vote: leader once the disk works" (fx>= l 0))
+        (check "vote: stop the voter" (raft/raft-kill-node c voter))
+        (let ((st (raft/raft-node-state c voter)))
+          (if (null st) (error "FAIL vote: no state of the voter")
+            (match (rs/raft-store-recover-dir (rs/raft-store-node-dir dir voter) (list 0 1))
+              ((Err e) (error (cat "FAIL vote: recovery: " e)))
+              ((Ok rec)
+               (check "vote: the voter chose the leader" (equal (raft/raftnodestate-voted-for st) l))
+               (check "vote: its term is on disk" (fx= (rs/raftrecovered-term rec) (raft/raftnodestate-term st)))
+               (check "vote: its vote is on disk" (equal (rs/raftrecovered-voted-for rec) l)))))))
+      (check "vote: stop" (raft/raft-cluster-stop c)))))
+
+;; Send msg to the store and require its acknowledgement.
+(def- store-ok ((st (pid rs/RaftStoreMsg)) (msg rs/RaftStoreMsg)) -> bool !actors
+  (send st msg)
+  (check "seed store" (recv-match ((rs/StoreAck ok _) ok) ((rs/StoreRecRes r) (result/ok-p r)) ((:after 5000) nil))))
+
+;; Write hard state and log entries for replica id with the voters vs, as an earlier run would have left them.
+(def- seed-node ((st (pid rs/RaftStoreMsg)) (id i64) (term i64) (vs (list i64)) (es (list rs/WalEntry))) -> bool !actors
+  (let ((me (self)))
+    (store-ok st (rs/StoreInitNode id vs me))
+    (store-ok st (rs/StoreSaveMeta id term nil vs vs me))
+    (if (null es) t (store-ok st (rs/StoreAppend id es me)))))
+
+;; Vote for candidate 0 that voter id holds in memory: 1 when it is on disk too, 0 when it gave none.
+(def- vote-on-disk ((c raft/RaftCluster) (dir str) (id i64)) -> i64 (!io !fs !actors !try)
+  (check "known term: stop a voter" (raft/raft-kill-node c id))
+  (let ((st (raft/raft-node-state c id)))
+    (if (or (null st) (not (equal (raft/raftnodestate-voted-for st) 0))) 0
+      (match (rs/raft-store-recover-dir (rs/raft-store-node-dir dir id) (list 0 1 2))
+        ((Err e) (error (cat "FAIL known term: recovery: " e)))
+        ((Ok rec)
+         (check "known term: the term is on disk" (fx= (rs/raftrecovered-term rec) (raft/raftnodestate-term st)))
+         (check "known term: the vote is on disk" (equal (rs/raftrecovered-voted-for rec) 0))
+         1)))))
+
+;; The same for a vote in a term that the voter knows already, where only the vote is new. Nodes 1 and 2 start in term 5
+;; without a vote. Node 0 starts in term 4 and is the first to stand, so it asks for votes in term 5. On a busy host
+;; another node may stand first, which proves nothing, so that run is repeated.
+(def- test-vote-in-known-term ((base-dir str) (tries i64)) -> bool (!io !fs !exec !actors !try)
+  (let* ((dir (fresh-dir base-dir (cat "/vote3_" (str tries)))) (vs (list 0 1 2)) (st (rs/raft-store-actor-start dir)))
+    (seed-node st 0 4 vs nil) (seed-node st 1 5 vs nil) (seed-node st 2 5 vs nil)
+    (store-ok st (rs/StoreShutdown (self)))
+    (let* ((c (raft/raft-start-persistent 3 dir)) (l (raft/raft-await-leader c 8000))
+           (seen (and (fx= l 0) (fx= (term-of c 0) 5)))
+           (votes (if seen (fx+ (vote-on-disk c dir 1) (vote-on-disk c dir 2)) 0)))
+      (check "known term: stop" (raft/raft-cluster-stop c))
+      (cond (seen (check "known term: a voter chose the leader" (fx> votes 0)))
+            ((fx> tries 1) (test-vote-in-known-term base-dir (fx- tries 1)))
+            (t (error "FAIL known term: node 0 never led in term 5"))))))
+
+;; Write values from number i on until one is refused; return the number acknowledged, at most n.
+(def- fill-disk ((c raft/RaftCluster) (i i64) (n i64) (val str)) -> i64 !actors
+  (if (or (fx>= i n) (not (raft/raft-kv-put c (cat "f" (str i)) val 1500))) i (fill-disk c (fx+ i 1) n val)))
+
+;; True when es holds a write of key.
+(def- wal-has ((es (list rs/WalEntry)) (key str)) -> bool
+  (cond ((null es) nil) ((equal (rs/walentry-key (car es)) key) t) (t (wal-has (cdr es) key))))
+
+;; Body of the process that test-full-disk starts with a limit on file sizes. Two nodes, so each write needs both disks.
+;; Node 1 cannot lead, because node 0 has an entry more, and its log file is 120 KB longer, so it is full first.
+(def- run-full-disk ((dir str)) -> i64 (!io !fs !actors !try)
+  (let* ((vs (list 0 1)) (st (rs/raft-store-actor-start dir)) (me (self)) (pad (repeat-str "p" 60000 "")))
+    (seed-node st 0 1 vs (list (rs/make-walentry 1 1 'put "first" "1" "")))
+    (seed-node st 1 1 vs (list (rs/make-walentry 1 1 'put "pad" pad "")))
+    (store-ok st (rs/StoreTruncate 1 0 me))
+    (store-ok st (rs/StoreAppend 1 (list (rs/make-walentry 1 1 'put "pad" pad "")) me))
+    (store-ok st (rs/StoreTruncate 1 0 me))
+    (store-ok st (rs/StoreShutdown me))
+    (let* ((c (raft/raft-start-persistent 2 dir)) (l (raft/raft-await-leader c 8000))
+           (n (fill-disk c 0 100 (repeat-str "v" 4000 ""))))
+      (check "full disk: node 0 leads" (fx= l 0))
+      (check "full disk: some writes fit" (fx> n 0))
+      (check "full disk: stop" (raft/raft-cluster-stop c))
+      (match (rs/raft-store-recover-dir (rs/raft-store-node-dir dir 1) vs)
+        ((Err e) (error (cat "FAIL full disk: recovery: " e)))
+        ((Ok rec)
+         (check "full disk: an acknowledged write is on both disks"
+           (wal-has (rs/raftrecovered-entries rec) (cat "f" (str (fx- n 1)))))))
+      (check "full disk: a write was refused" (fx< n 100))
+      (print "FULL-DISK-OK")
+      0)))
+
+;; An accepted entry is on disk before the leader hears of it, and one that could not be written is not accepted. The
+;; follower's log reaches a limit on file sizes, which only a process of its own can have. SIGXFSZ is ignored there, so
+;; the write fails instead of ending the process.
+;; The shell returns 126 for a foreign program that the kernel cannot start; QEMU then runs it.
+(def- run-limited ((prog (list str)) (dir str)) -> (pair i64 str) (!io !exec)
+  (let ((r (sys-exec (append (list "/bin/sh" "-c" "trap '' XFSZ; ulimit -f 500 || exit 9; exec \"$@\"" "_")
+                       (append prog (list "--full-disk" dir))) "")))
+    (cons (at r 0) (cat (at r 1) (at r 2)))))
+
+(def- test-full-disk ((base-dir str)) -> bool (!io !fs !exec !try)
+  (let* ((exe (car (sys-argv))) (dir (fresh-dir base-dir "/full2")) (r0 (run-limited (list exe) dir))
+         (q (if (or (fx= (car r0) 126) (fx= (car r0) 127)) (th/find-qemu) nil))
+         (r (if (null q) r0 (run-limited (list q exe) dir))))
+    (check (cat "full disk: rc=" (str (car r)) " " (cdr r))
+      (and (fx= (car r) 0) (fx>= (string-find (cdr r) "FULL-DISK-OK" 0) 0)))))
+
+;; Term of replica id, or -1.
+(def- term-of ((c raft/RaftCluster) (id i64)) -> i64 !actors
+  (let ((st (raft/raft-node-state c id))) (if (null st) -1 (raft/raftnodestate-term st))))
+
+;; Create a directory at path, where a store writes a file for a moment now and then. Up to n attempts.
+(def- block-path ((path str) (n i64)) -> bool (!fs !actors)
+  (or (sh/mkdir-p path)
+      (and (fx> n 0) (progn (sleep-ms 5) (block-path path (fx- n 1))))))
+
+;; Wait up to ms for replica id to reach term.
+(def- await-term ((c raft/RaftCluster) (id i64) (term i64) (ms i64)) -> bool !actors
+  (let ((st (raft/raft-node-state c id)))
+    (cond
+      ((and (not (null st)) (fx>= (raft/raftnodestate-term st) term)) t)
+      ((fx<= ms 0) nil)
+      (t (sleep-ms 20) (await-term c id term (fx- ms 20))))))
 
 ;; Verify H3: §6 uncommitted membership change rolls back cleanly even across crash + restart before healing.
 (def- test-h3-rollback-across-restart ((base-dir str)) -> bool (!io !fs !actors !try)
@@ -778,8 +914,8 @@
       (check "wal recovery rejects unknown command tag" ok-rej))
     t))
 
-;; Entry point.
-(def xa-cli-main () -> i64 (!io !fs !exec !actors !try)
+;; Run every case in a directory of its own.
+(def- run-all () -> i64 (!io !fs !exec !actors !try)
   (let* ((base (cat "/tmp/alien_w11e_raft_" (str (sys-time-ns))))
          (_ (xa-try (lambda () (sys-mkdir base)))))
     (test-wal-corruption-unit base)
@@ -793,6 +929,9 @@
     (test-raft-replicate-u60-wrap-regress base)
     (test-raft-u60-append-cap-regress)
     (test-h1-durability-errors base)
+    (test-vote-on-disk-before-reply base)
+    (test-vote-in-known-term base 10)
+    (test-full-disk base)
     (test-h3-rollback-across-restart base)
     (test-m4-removed-server-no-disruption)
     (test-targeted-write-after-failover base)
@@ -801,3 +940,8 @@
     (xa-try (lambda () (sys-exec (list "rm" "-rf" "--" base) "")))
     (print "PASS t_w11e_raft_wal_membership: wal+crc32c+rwl2+chained-crc+scaled-scan+torn-tail+forged-tail+mid-corrupt-reject+h1-durability+h3-rollback+m4-lease+targeted-failover+snapshot+cold-restart+overlap-reject+add-voters+remove-leader")
     0))
+
+;; Entry point: every case, or with --full-disk only the body of test-full-disk.
+(def xa-cli-main () -> i64 (!io !fs !exec !actors !try)
+  (let ((argv (sys-argv)))
+    (if (and (fx= (len argv) 3) (equal (nth 1 argv) "--full-disk")) (run-full-disk (nth 2 argv)) (run-all))))

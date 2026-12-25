@@ -1,0 +1,212 @@
+;;; tests/acr/net/http2/t79_acr_h2_recv_flow.aln -- HTTP/2 receive accounting, audited by the sending peer
+;;; A scripted peer sends DATA to the server and then, on a second connection, to the client. It keeps the books that
+;;; RFC 9113 Section 6.9 asks a sender to keep and checks the receiver against them, for stream and connection:
+;;;   - A receiver returns only credit it was given, so no window may exceed its initial 65,535 octets (Section 6.9.2).
+;;;     Returning the same octets twice lets a peer send more than the receiver agreed to hold.
+;;;   - A receiver that consumes everything must keep returning credit, or a sender that obeys the windows stops for
+;;;     good.
+;;;   - Padding counts (Section 6.9.1).
+;;; The other direction too: a peer that returns no credit must not get more than the initial window, over all streams
+;;; together and also when every body fits one frame (Section 6.9.1).
+;;; Each frame is followed by a PING. The receiver answers frames in order, so its PING ACK proves that every
+;;; WINDOW_UPDATE for that frame has arrived. The checks therefore do not depend on timing.
+
+(import acr_net :as net)
+(import acr_h2 :as h2)
+(import acr_h2_hpack :as hp)
+(import acr_pure_helpers :only (repeat-to))
+
+;; Abort with label unless ok holds.
+(def- check ((label str) (ok bool)) -> bool
+  (if ok t (error (cat "t79_acr_h2_recv_flow FAIL: " label))))
+
+;; The sender's books: unread input, octets sent, windows left on the connection and the stream.
+(struct Books (buf str) (sent i64) (conn i64) (stream i64))
+
+;; Big-endian 31-bit integer at the start of p.
+(def- u31 ((p str)) -> i64
+  (fxor (fxshl (fxand (byte p 0) 127) 24) (fxor (fxshl (byte p 1) 16) (fxor (fxshl (byte p 2) 8) (byte p 3)))))
+
+;; buf and the next bytes that fd delivers. Fails with label at EOF or after 5 s of silence.
+(def- more ((fd i64) (buf str) (label str)) -> str !io
+  (let ((chunk (net/acr-tcp-read-opt fd 65536 5000)))
+    (if (or (null chunk) (fx= (len chunk) 0)) (error (cat "t79_acr_h2_recv_flow FAIL: " label)) (cat buf chunk))))
+
+;; Send bytes on fd or fail.
+(def- put-bytes ((fd i64) (who str) (bytes str)) -> bool !io
+  (check (cat who ": write") (not (null (net/acr-tcp-write-opt fd bytes 5000)))))
+
+;; Books after a WINDOW_UPDATE of inc octets on sid. A window that passes its initial size got credit nobody gave.
+(def- credit ((bk Books) (who str) (sid i64) (inc i64)) -> Books
+  (let ((bk1 (if (fx= sid 0) (books-with-conn bk (fx+ (books-conn bk) inc)) (books-with-stream bk (fx+ (books-stream bk) inc)))))
+    (check (cat who ": increment is positive") (fx> inc 0))
+    (check (cat who ": connection window " (str (books-conn bk1)) " is above 65535 after " (str (books-sent bk)) " octets")
+      (fx<= (books-conn bk1) 65535))
+    (check (cat who ": stream window " (str (books-stream bk1)) " is above 65535 after " (str (books-sent bk)) " octets")
+      (fx<= (books-stream bk1) 65535))
+    bk1))
+
+;; Read until the PING ACK, booking every WINDOW_UPDATE on the way. Any reset or GOAWAY fails.
+(def- sync ((fd i64) (who str) (bk Books)) -> Books !io
+  (match (h2/acr-h2-decode-frame (books-buf bk) 16384)
+    ((h2/H2FrameOk f rest)
+     (let ((ft (h2/h2frame-ftype f)) (bk1 (books-with-buf bk rest)) (p (h2/h2frame-payload f)))
+       (cond
+         ((and (fx= ft 6) (fx= (fxand (h2/h2frame-flags f) 1) 1)) bk1)
+         ((fx= ft 8) (sync fd who (credit bk1 who (h2/h2frame-stream-id f) (u31 p))))
+         (t (check (cat who ": frame type " (str ft) " after " (str (books-sent bk)) " octets") (and (not (fx= ft 3)) (not (fx= ft 7))))
+            (sync fd who bk1)))))
+    ((h2/H2FrameNeedMore)
+     (sync fd who (books-with-buf bk (more fd (books-buf bk) (cat who ": no PING ACK after " (str (books-sent bk)) " octets")))))
+    (_ (error (cat "t79_acr_h2_recv_flow FAIL: " who ": malformed frame")))))
+
+;; DATA payload of n octets for flow control. When padded, 200 of them are padding and one is the pad length.
+(def- payload ((n i64) (padded bool)) -> str
+  (if padded (cat (bytes-byte 200) (repeat-to "d" (fx- n 201)) (repeat-to (bytes-byte 0) 200)) (repeat-to "d" n)))
+
+;; Send one DATA frame of n octets on stream 1 and a PING, then settle the books.
+(def- send-data ((fd i64) (who str) (n i64) (padded bool) (bk Books)) -> Books !io
+  (check (cat who ": the connection window stalls at " (str (books-conn bk)) " after " (str (books-sent bk)) " octets")
+    (fx>= (books-conn bk) n))
+  (check (cat who ": the stream window stalls at " (str (books-stream bk)) " after " (str (books-sent bk)) " octets")
+    (fx>= (books-stream bk) n))
+  (put-bytes fd who (cat (h2/acr-h2-encode-frame 0 (if padded 8 0) 1 (payload n padded)) (h2/acr-h2-frame-ping "t79-ping" nil)))
+  (sync fd who (make-books (books-buf bk) (fx+ (books-sent bk) n) (fx- (books-conn bk) n) (fx- (books-stream bk) n))))
+
+;; send-data k times.
+(def- send-many ((fd i64) (who str) (n i64) (padded bool) (k i64) (bk Books)) -> Books !io
+  (if (fx<= k 0) bk (send-many fd who n padded (fx- k 1) (send-data fd who n padded bk))))
+
+;; Body octets that send-body transfers: all of its payloads less 201 octets per padded frame.
+(def- body-octets () -> i64 (fx- 505001 (fx* 40 201)))
+
+;; Send 505,001 octets of DATA, more than seven windows, in frames that reach a WINDOW_UPDATE threshold of any usual
+;; size both exactly and in uneven steps. Empty frames must not bring a WINDOW_UPDATE of zero. The last frame ends the
+;; stream.
+(def- send-body ((fd i64) (who str) (buf str)) -> bool !io
+  (let* ((b0 (send-many fd who 0 nil 1 (make-books buf 0 65535 65535)))
+         (b1 (send-many fd who 0 nil 1 (send-many fd who 16384 nil 8 b0)))
+         (b2 (send-many fd who 5000 nil 40 b1))
+         (b3 (send-many fd who 1201 t 40 b2))
+         (b4 (send-many fd who 16383 nil 7 b3))
+         (left (fx- 505001 (books-sent b4))))
+    (check (cat who ": last frame fits") (and (fx> left 0) (fx<= left 16384)))
+    (check (cat who ": windows for the last frame") (and (fx>= (books-conn b4) left) (fx>= (books-stream b4) left)))
+    (put-bytes fd who (h2/acr-h2-encode-frame 0 1 1 (repeat-to "d" left)))))
+
+;; HEADERS frame without END_STREAM on stream 1.
+(def- headers ((pairs (list (pair str str)))) -> str
+  (h2/acr-h2-encode-frame 1 4 1 (car (h2/acr-h2-hpack-encode (h2/acr-h2-hpack-new 4096) pairs nil))))
+
+;; Payload of the first DATA frame on stream 1.
+(def- first-data ((fd i64) (buf str)) -> str !io
+  (match (h2/acr-h2-decode-frame buf 16384)
+    ((h2/H2FrameOk f rest) (if (fx= (h2/h2frame-ftype f) 0) (h2/h2frame-payload f) (first-data fd rest)))
+    ((h2/H2FrameNeedMore)
+     (first-data fd (more fd buf "server sent no response")))
+    (_ "malformed frame")))
+
+;; Require the descriptor or fail.
+(def- must-fd ((fd (? i64)) (label str)) -> i64
+  (if (null fd) (error (cat "t79_acr_h2_recv_flow FAIL: " label)) fd))
+
+;; The server receives a request body from the scripted peer and answers with its length.
+(def- test-server () -> bool (!io !actors)
+  (let ((srv (h2/acr-h2-serve 0 (lambda ((req h2/H2ReqMap)) -> h2/H2RespMap (h2/acr-h2-response 200 (map) (str (len (h2/acr-h2-req-body req))))))))
+    (if (null srv) (error "t79_acr_h2_recv_flow FAIL: server start")
+      (let ((fd (must-fd (net/acr-tcp-connect-opt "127.0.0.1" (h2/acr-h2-port srv) 5000) "server connect")))
+        (put-bytes fd "server" (cat (h2/acr-h2-preface) (h2/acr-h2-frame-settings nil)
+          (headers (list (cons ":method" "POST") (cons ":path" "/") (cons ":scheme" "http") (cons ":authority" "t79")))))
+        (send-body fd "server" "")
+        (let ((r (first-data fd "")))
+          (check (cat "server got the whole body: " r) (equal r (str (body-octets)))))
+        (net/acr-tcp-close fd)
+        (h2/acr-h2-stop srv)))))
+
+;; Read the client's preface and frames up to its request HEADERS and return what follows them.
+(def- after-request ((fd i64) (buf str) (skip i64)) -> str !io
+  (let ((body (if (fx>= (len buf) skip) (sub buf skip (len buf)) "")))
+    (match (h2/acr-h2-decode-frame body 16384)
+      ((h2/H2FrameOk f rest) (if (fx= (h2/h2frame-ftype f) 1) rest (after-request fd rest 0)))
+      (_ (after-request fd (more fd buf "client sent no request") skip)))))
+
+;; Status and body length of one GET through the client under test, sent to parent as status * 10^9 + length, or -1.
+(def- client-actor ((port i64) (parent (pid i64))) -> i64 (!io !actors)
+  (let ((cli (h2/acr-h2-connect "127.0.0.1" port)))
+    (send parent
+      (if (null cli) -1
+        (match (h2/acr-h2-request-timeout cli "GET" "/" (map) "" 20000)
+          ((h2/H2Ok status _h body _s _t) (fx+ (fx* status 1000000000) (len body)))
+          (_ -1))))
+    (if (null cli) nil (h2/acr-h2-close cli))
+    0))
+
+;; The client, in an actor of its own, receives a response body from the scripted peer.
+(def- test-client () -> bool (!io !actors)
+  (let ((lp (net/acr-tcp-listen-opt 0)) ((me (pid i64)) (self)))
+    (if (null lp) (error "t79_acr_h2_recv_flow FAIL: listen")
+      (let* ((_c (spawn client-actor (list (cdr lp) me)))
+             (fd (must-fd (net/acr-tcp-accept-opt (car lp) 5000) "accept"))
+             (rest (after-request fd "" 24)))
+        (put-bytes fd "client" (cat (h2/acr-h2-frame-settings nil) (headers (list (cons ":status" "200")))))
+        (send-body fd "client" rest)
+        (let ((got (recv-match (r r) ((:after 20000) -2))))
+          (check (cat "client got the whole body: " (str got)) (fx= got (fx+ 200000000000 (body-octets)))))
+        (net/acr-tcp-close fd)
+        (net/acr-tcp-close (car lp))))))
+
+;; ---------------------------------------------------------------------------
+;; The sending side
+;; ---------------------------------------------------------------------------
+
+;; Request HEADERS for n GETs on the streams sid, sid + 2 and so on. enc is the encoder's table.
+(def- gets ((sid i64) (n i64) (enc hp/HpackCtx) (acc strbuf)) -> str
+  (if (fx<= n 0) (strbuf-to-str acc)
+    (let ((e (h2/acr-h2-hpack-encode enc
+               (list (cons ":method" "GET") (cons ":path" "/") (cons ":scheme" "http") (cons ":authority" "t79")) nil)))
+      (gets (fx+ sid 2) (fx- n 1) (cdr e) (strbuf-push-str! acc (h2/acr-h2-encode-frame 1 5 sid (car e)))))))
+
+;; What the peer has seen: unread input, response HEADERS and DATA octets.
+(struct Seen (buf str) (heads i64) (octets i64))
+
+;; Read frames until heads responses have started and octets octets of DATA have come, or, when ping is set, until a PING
+;; ACK. More DATA than cap fails at once.
+(def- receive ((fd i64) (sn Seen) (heads i64) (octets i64) (ping bool) (cap i64)) -> Seen !io
+  (check (cat "server sent " (str (seen-octets sn)) " octets into a window of " (str cap)) (fx<= (seen-octets sn) cap))
+  (if (and (not ping) (fx>= (seen-heads sn) heads) (fx>= (seen-octets sn) octets)) sn
+    (match (h2/acr-h2-decode-frame (seen-buf sn) 16384)
+      ((h2/H2FrameOk f rest)
+       (let ((ft (h2/h2frame-ftype f)) (sn1 (seen-with-buf sn rest)))
+         (cond
+           ((and ping (fx= ft 6) (fx= (fxand (h2/h2frame-flags f) 1) 1)) sn1)
+           ((fx= ft 0) (receive fd (seen-with-octets sn1 (fx+ (seen-octets sn1) (len (h2/h2frame-payload f)))) heads octets ping cap))
+           ((fx= ft 1) (receive fd (seen-with-heads sn1 (fx+ (seen-heads sn1) 1)) heads octets ping cap))
+           (t (check (cat "server sends no frame of type " (str ft)) (and (not (fx= ft 3)) (not (fx= ft 7))))
+              (receive fd sn1 heads octets ping cap)))))
+      ((h2/H2FrameNeedMore)
+       (receive fd (seen-with-buf sn (more fd (seen-buf sn) (cat "server stopped at " (str (seen-octets sn)) " octets"))) heads octets ping cap))
+      (_ (error "t79_acr_h2_recv_flow FAIL: server: malformed frame")))))
+
+;; Twenty responses of 8,192 octets each, for a peer with a connection window of 65,535 octets that returns no credit.
+;; Every one fits its stream window and one frame, so only the connection window can hold them back. The server must
+;; stop after exactly 65,535 octets. Credit for the rest then brings the rest.
+(def- test-send-window () -> bool (!io !actors)
+  (let ((srv (h2/acr-h2-serve 0 (lambda ((_req h2/H2ReqMap)) -> h2/H2RespMap (h2/acr-h2-response 200 (map) (repeat-to "r" 8192))))))
+    (if (null srv) (error "t79_acr_h2_recv_flow FAIL: server start")
+      (let ((fd (must-fd (net/acr-tcp-connect-opt "127.0.0.1" (h2/acr-h2-port srv) 5000) "server connect")))
+        (put-bytes fd "server" (cat (h2/acr-h2-preface) (h2/acr-h2-frame-settings nil) (gets 1 20 (h2/acr-h2-hpack-new 4096) (strbuf-new 2048))))
+        (let ((full (receive fd (make-seen "" 0 0) 20 65535 nil 65535)))
+          (put-bytes fd "server" (h2/acr-h2-frame-ping "t79-full" nil))
+          (let ((still (receive fd full 0 0 t 65535)))
+            (put-bytes fd "server" (h2/acr-h2-frame-window-update 0 98305))
+            (check "credit brings the rest" (fx= (seen-octets (receive fd still 20 163840 nil 163840)) 163840))))
+        (net/acr-tcp-close fd)
+        (h2/acr-h2-stop srv)))))
+
+;; Entry point.
+(def xa-cli-main () -> i64 (!io !actors)
+  (test-server)
+  (test-client)
+  (test-send-window)
+  (print "PASS t79_acr_h2_recv_flow: server=505001 client=505001 octets, windows never above 65535, sent=65535 without credit")
+  0)

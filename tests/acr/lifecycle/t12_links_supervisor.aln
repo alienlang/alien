@@ -296,13 +296,17 @@
 ;; Phase 5: verify sliding restart-intensity window (exceeding max-restarts exits supervisor cleanly;
 ;; restarts spaced beyond max-seconds window succeed).
 (def- test-phase5-sliding-window ((me pid)) -> bool (!io !actors !dyn)
-  ;; 5a: max-restarts=2 within 5s -> 2 restarts succeed, 3rd rapid crash exits supervisor cleanly.
+  ;; 5a: max-restarts=2 within 5s -> 2 restarts succeed, 3rd rapid crash exits supervisor cleanly and kills the
+  ;; siblings on both sides of the child that crashed.
   (let* ((specs-a (list (list 'wasib named-worker (list me 'wasib))
-                        (list 'wa0 named-worker (list me 'wa0))))
+                        (list 'wa0 named-worker (list me 'wa0))
+                        (list 'walast named-worker (list me 'walast))))
          (sup-a (acr_supervisor/start-supervisor-opts 'one-for-one specs-a 2 5))
          (_ms (monitor sup-a))
          (sib-a (await-worker-start 'wasib "phase5a-sib-initial"))
          (_msib (monitor sib-a))
+         (last-a (await-worker-start 'walast "phase5a-last-initial"))
+         (_mlast (monitor last-a))
          (p1 (await-worker-start 'wa0 "phase5a-wa0-initial"))
          (_c1 (send p1 'crash))
          (p2 (await-worker-start 'wa0 "phase5a-wa0-restart-1"))
@@ -313,10 +317,12 @@
                     ((list 'sup-max-restarts cid dp cnt) :when (and (eq cid 'wa0) (equal dp p3)) (cons t cnt))
                     ((:after 5000) nil)))
          (sup-normal (await-normal-down-p sup-a "phase5a-sup-down"))
-         (sib-normal (await-normal-down-p sib-a "phase5a-sib-killed")))
+         (sib-normal (await-normal-down-p sib-a "phase5a-sib-killed"))
+         (last-normal (await-normal-down-p last-a "phase5a-last-killed")))
     (assert-ok "phase5a-max-restarts-notified" (and (pairp max-msg) (fx= (cdr max-msg) 2)))
     (assert-ok "phase5a-sup-clean-exit" sup-normal)
-    (assert-ok "phase5a-sib-non-normal" (not sib-normal)))
+    (assert-ok "phase5a-sib-non-normal" (not sib-normal))
+    (assert-ok "phase5a-last-non-normal" (not last-normal)))
   ;; 5b: max-restarts=1 within 1s -> 1st crash restarts, sleep 1150ms > 1s window, 2nd crash ALSO succeeds!
   (let* ((specs-b (list (list 'wb0 named-worker (list me 'wb0))))
          (sup-b (acr_supervisor/start-supervisor-opts 'one-for-one specs-b 1 1))

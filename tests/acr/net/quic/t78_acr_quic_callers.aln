@@ -1,0 +1,362 @@
+;;; tests/acr/net/quic/t78_acr_quic_callers.aln -- QUIC path budget, RTT, loss and packet number decisions through their callers
+;;; The rules in lib/acr_quic_wire.aln are proved, but a caller can still pass them the wrong value or drop their
+;;; answer. Each check fails when one such caller is broken. Expected values are worked out from the RFCs:
+;;;   1. An unvalidated path gets at most 3 times the bytes received from it, counted over all datagrams, and its
+;;;      PATH_CHALLENGE is padded to 1200 bytes whenever that budget allows (RFC 9000 Sections 8.1 and 8.2.1).
+;;;   2. RTT samples move the smoothed RTT and its variation, and with them the probe timeout (RFC 9002 Sections 5.3,
+;;;      6.2.1).
+;;;   3. A packet is lost 3 packets below the largest acknowledged one or once it is old enough (RFC 9002 Section 6.1).
+;;;      Losses and acknowledgements of packets sent before the last congestion event change the window no further (RFC 9002
+;;;      Section 7.3.2).
+;;;   4. A packet number far above the largest acknowledged one is sent in enough bytes to be recovered (RFC 9000
+;;;      Section 17.1, with the numbers of Appendix A.2), in Handshake packets and in both 1-RTT send paths.
+;;;   5. Dropping the Initial and Handshake keys takes their packets out of the bytes in flight (RFC 9002 Section 6.4).
+;;;      A relay loses the client's retransmitted Initial packet, so that one is still in flight when the keys go. It
+;;;      takes out nothing else: 1-RTT packets that are in flight at that moment still count against the window.
+;;;   6. Reading frees exactly what was read, on the stream and on the connection (RFC 9000 Section 4.2).
+;;;   7. Counters at the top of the number range stop there. One that wrapped below zero would lift a limit.
+
+(import acr_net :as net)
+(import acr_quic :as q)
+(import acr_quic_cc :as qcc)
+(import acr_quic_crypto :as qc)
+(import acr_quic_tx :as qtx)
+(import acr_quic_wire :as w)
+(import acr_actor_helpers :only (sleep-ms))
+
+;; Abort with label unless ok holds.
+(def- check ((label str) (ok bool)) -> bool
+  (if ok t (error (cat "t78_acr_quic_callers FAIL: " label))))
+
+;; Require a to equal want.
+(def- same ((label str) (got i64) (want i64)) -> bool
+  (check (cat label ": got " (str got) ", want " (str want)) (fx= got want)))
+
+;; Offline endpoint configuration: 1 MiB connection window, 256 KiB stream windows.
+(def- cfg () -> q/QuicConfig (q/make-quicconfig "" "" "t78" 0 30000 1048576 262144 100))
+
+;; ---------------------------------------------------------------------------
+;; 1. Migration path budget
+;; ---------------------------------------------------------------------------
+
+;; 1-RTT packet pn of total length n: a PING padded with PADDING, under the keys of quic-debug-mig.
+(def- path-pkt ((pn i64) (n i64)) -> str
+  (let* ((k (q/quic-derive-keys (sha256 "acr_quic debug mig")))
+         (bare (len (q/quic-protect-short "ourscid1" pn -1 (q/quic-encode-frames (list (q/FPing) (q/FPadding 100))) k)))
+         (p (q/quic-protect-short "ourscid1" pn -1
+              (q/quic-encode-frames (list (q/FPing) (q/FPadding (fx+ 100 (fx- n bare))))) k)))
+    (same "test packet length" (len p) n)
+    p))
+
+;; Packets numbered from pn with the lengths ns, all arriving from one new address.
+(def- from-new-address ((pn i64) (ns (list i64)) (acc (list (pair str (pair str i64))))) -> (list (pair str (pair str i64)))
+  (if (null ns) (reverse acc)
+    (from-new-address (fx+ pn 1) (cdr ns) (cons (cons (path-pkt pn (car ns)) (cons "10.0.0.2" 5000)) acc))))
+
+;; Length of the probe that waits to be sent after datagrams of the lengths ns arrived from a new address.
+(def- probe-after ((ns (list i64))) -> i64
+  (let ((v (s-int (nth 5 (q/quic-debug-mig (cfg) (sha256 "t78 path") (from-new-address 1 ns nil))))))
+    (check "a probe is waiting" (fx> v 0))
+    v))
+
+;; Value of a decimal string.
+(def- s-int ((s str)) -> i64 (s-int-from s 0 0))
+;; s-int from offset i on.
+(def- s-int-from ((s str) (i i64) (acc i64)) -> i64
+  (if (fx>= i (len s)) acc (s-int-from s (fx+ i 1) (fx+ (fx* acc 10) (fx- (byte s i) 48)))))
+
+;; A full probe needs 400 received bytes, plus a third of what was sent before.
+(def- test-path-budget () -> bool
+  (let ((small (probe-after (list 150))))
+    (check "150 bytes allow at most 450" (fx<= small 450))
+    (same "400 bytes allow a full probe" (probe-after (list 400)) 1200)
+    (check "399 bytes do not" (fx< (probe-after (list 399)) 1200))
+    ;; The second datagram brings the total to 150 + 500, so 1950 - small bytes are left, which is above 1200.
+    (check "the first probe leaves room" (fx>= (fx- (fx* 3 650) small) 1200))
+    (same "received bytes add up over datagrams" (probe-after (list 150 500)) 1200)
+    ;; 350 bytes allow 1050 in all, and 600 allow 1800. No single datagram here allows 1200.
+    (check "150 and 200 bytes are not enough" (fx< (probe-after (list 150 200)) 1200))
+    (same "150, 200 and 250 bytes are" (probe-after (list 150 200 250)) 1200)
+    ;; 430 bytes allow 1290, and a 1200-byte probe uses them up. 60 more bytes allow 270 in all.
+    (check "sent bytes count against the path" (fx<= (probe-after (list 430 60)) (fx- (fx* 3 490) 1200)))
+    ;; Another 60 bytes allow 3 * 550 in all, still less than two full probes.
+    (check "sent bytes add up over probes" (fx<= (probe-after (list 430 60 60)) (fx- (fx* 3 550) 1200)))))
+
+;; ---------------------------------------------------------------------------
+;; 2. RTT estimate and probe timeout
+;; ---------------------------------------------------------------------------
+
+;; Nanoseconds in n tenths of a millisecond.
+(def- tenths ((n i64)) -> i64 (fx* n 100000))
+
+;; Require the estimate cc to have this smoothed RTT and variation, in tenths of a millisecond, and the timeouts that
+;; follow: srtt + 4 * rttvar, plus the 5 ms max_ack_delay for 1-RTT packets only.
+(def- rtt-is ((label str) (cc w/QCong) (srtt i64) (rttvar i64)) -> bool
+  (same (cat label ": smoothed RTT") (w/qcong-srtt cc) (tenths srtt))
+  (same (cat label ": variation") (w/qcong-rttvar cc) (tenths rttvar))
+  (same (cat label ": handshake PTO") (w/pto-period cc 1) (tenths (fx+ srtt (fx* 4 rttvar))))
+  (same (cat label ": 1-RTT PTO") (w/pto-period cc 2) (tenths (fx+ 50 (fx+ srtt (fx* 4 rttvar))))))
+
+;; Samples of 80, 160 and 80 ms. First: srtt 80, rttvar 40. Second: rttvar 3/4 * 40 + 1/4 * 80 = 50, srtt 7/8 * 80 + 1/8
+;; * 160 = 90. Third: rttvar 3/4 * 50 + 1/4 * 10 = 40, srtt 7/8 * 90 + 1/8 * 80 = 88.75.
+(def- test-rtt-estimate () -> bool
+  (let* ((c1 (qcc/cubic-rtt-update (qcc/cubic-new-cong) (tenths 800)))
+         (c2 (qcc/cubic-rtt-update c1 (tenths 1600)))
+         (c3 (qcc/cubic-rtt-update c2 (tenths 800))))
+    (rtt-is "first sample" c1 800 400)
+    (rtt-is "second sample" c2 900 500)
+    (same "third sample: smoothed RTT" (w/qcong-srtt c3) 88750000)
+    (same "third sample: variation" (w/qcong-rttvar c3) (tenths 400))))
+
+;; Probe deadline of a connection with packets 0..3 sent at 10..13 ns, after separate ACKs of the packets below acked at
+;; now.
+(def- deadline-after-acks ((acked i64) (now i64)) -> i64
+  (let ((r (q/quic-debug-acks (cfg) 4 1 (single-acks 0 acked nil) now 0)))
+    (same "no connection error" (nth 0 r) -1)
+    (same "packets left in flight" (nth 1 r) (fx- 4 acked))
+    (nth 9 r)))
+
+;; ACK frames for packets i .. n - 1, one each.
+(def- single-acks ((i i64) (n i64) (acc (list q/QFrame))) -> (list q/QFrame)
+  (if (fx>= i n) (reverse acc) (single-acks (fx+ i 1) n (cons (q/FAck 0 (list (cons i i))) acc))))
+
+;; The same through a connection. Both samples are 80 ms (to 1 ns), so the variation falls from 40 to 30 ms and the
+;; timeout from 80 + 160 + 5 to 80 + 120 + 5 ms. It runs from the send time of packet 3. Rounding may cost a few ns.
+(def- test-rtt-in-connection () -> bool
+  (let ((d1 (deadline-after-acks 1 80000010)) (d2 (deadline-after-acks 2 80000010)))
+    (check (cat "PTO after one sample: " (str d1)) (and (fx> d1 245000000) (fx< d1 245000020)))
+    (check (cat "PTO after two samples: " (str d2)) (and (fx> d2 205000000) (fx< d2 205000020)))))
+
+;; ---------------------------------------------------------------------------
+;; 3. Loss thresholds
+;; ---------------------------------------------------------------------------
+
+;; Packets lo .. pn, highest first, packet i sent at time 100 * i.
+(def- sent-down ((pn i64) (lo i64) (acc (list (w/QSent i64)))) -> (list (w/QSent i64))
+  (if (fx< pn lo) (reverse acc) (sent-down (fx- pn 1) lo (cons (w/make-qsent pn (fx* 100 pn) 1200 nil) acc))))
+
+;; Packet numbers of ps in order as decimal digits.
+(def- pns ((ps (list (w/QSent i64))) (acc i64)) -> i64
+  (if (null ps) acc (pns (cdr ps) (fx+ (fx* acc 10) (w/qsent-pn (car ps))))))
+
+;; Packets 1..8 with 9 acknowledged.
+(def- test-loss-thresholds () -> bool
+  (let ((ps (sent-down 8 1 nil)))
+    (same "3 or more below the largest acknowledged" (pns (w/lost-packets ps 9 -1 nil) 0) 654321)
+    (same "sent at or before the cutoff" (pns (w/lost-packets ps 9 700 nil) 0) 7654321)
+    (same "just after the cutoff" (pns (w/lost-packets ps 9 699 nil) 0) 654321)
+    (same "neither" (pns (w/lost-packets (sent-down 8 7 nil) 9 0 nil) 0) 0)))
+
+;; A window of 100,000 bytes loses 30 percent for the loss of a packet sent at 500 ns, seen at 1,000 ns. The next loss counts
+;; only for a packet sent after that, and so does an acknowledgement.
+(def- test-one-cut-per-event () -> bool
+  (let* ((c1 (qcc/cubic-on-loss (cong 100000 50000) 500 1000)) (late (qcc/cubic-on-loss c1 1000 2000)) (next (qcc/cubic-on-loss c1 1001 2000))
+         (old (qcc/cubic-on-ack c1 (w/make-qsent 7 1000 1200 (list 0)) 2000)))
+    (same "the first loss cuts the window" (w/qcong-cwnd c1) 70000)
+    (same "a loss from before the event does not" (w/qcong-cwnd late) 70000)
+    (same "a loss from after it does" (w/qcong-cwnd next) 49000)
+    (same "an acknowledgement from before the event frees its bytes" (w/qcong-bif old) 48800)
+    (same "and does not grow the window" (w/qcong-cwnd old) 70000)
+    (check "one from after it does" (fx> (w/qcong-cwnd (slow-start-ack c1)) 70000))))
+;; State after the acknowledgement of a packet sent after the event, in slow start.
+(def- slow-start-ack ((c w/QCong)) -> w/QCong
+  (qcc/cubic-on-ack (w/qcong-with-ssthresh c 1000000) (w/make-qsent 9 1001 1200 (list 0)) 2000))
+
+;; ---------------------------------------------------------------------------
+;; 4. Packet number length
+;; ---------------------------------------------------------------------------
+
+;; Packet number that the receiver, which has seen up to la, recovers from a packet pn sent after la was acknowledged.
+;; kind is 0 for a Handshake packet, 1 for a 1-RTT packet and 2 for a 1-RTT packet under keys held in secret slots.
+(def- recovered ((kind i64) (pn i64) (la i64)) -> i64
+  (let* ((sec (sha256 "t78 pn")) (k (q/quic-derive-keys sec)) (ping (q/quic-encode-frames (list (q/FPing) (q/FPadding 20))))
+         (ku (qtx/sku-init (qc/cipher-chacha20-poly1305) sec sec))
+         (pkt (cond ((fx= kind 0) (q/quic-protect-long 2 "ourscid1" "peerscid" "" pn la ping k))
+                    ((fx= kind 1) (q/quic-protect-short "ourscid1" pn la ping k))
+                    (t (qtx/sku-protect-1rtt ku "ourscid1" pn la ping nil))))
+         (h (q/quic-parse-header pkt 8)))
+    (if (null h) (error "t78_acr_quic_callers FAIL: header")
+      (let ((got (if (fx= kind 2) (qtx/skuopenres-pn (qtx/sku-unprotect-1rtt ku pkt (q/qhdr-pnoff h) (q/qhdr-end h) la))
+                   (let ((r (q/quic-unprotect pkt h k la))) (if (null r) -1 (q/qpacket-pn r))))))
+        (qtx/sku-wipe! ku)
+        got))))
+
+;; Largest acknowledged 0xabe8b3: 0xac5c02 needs 2 bytes and 0xace8fe needs 3. The last one needs 4.
+(def- pn-length ((kind i64) (who str)) -> bool
+  (same (cat who ": next packet") (recovered kind 11266228 11266227) 11266228)
+  (same (cat who ": 0xac5c02") (recovered kind 11295746 11266227) 11295746)
+  (same (cat who ": 0xace8fe") (recovered kind 11331838 11266227) 11331838)
+  (same (cat who ": 10,000,000 ahead") (recovered kind 21266227 11266227) 21266227))
+
+;; Every send path, and a padded path probe, which must fill 1200 bytes and no more whatever its number takes.
+(def- test-packet-numbers () -> bool
+  (pn-length 0 "Handshake packet")
+  (pn-length 1 "1-RTT packet")
+  (pn-length 2 "1-RTT packet, slot keys")
+  (let* ((sec (sha256 "t78 pad")) (ku (qtx/sku-init (qc/cipher-chacha20-poly1305) sec sec)))
+    (same "probe with a 1-byte number" (len (qtx/sku-protect-1rtt ku "ourscid1" 11266228 11266227 "x" t)) 1200)
+    (same "probe with a 3-byte number" (len (qtx/sku-protect-1rtt ku "ourscid1" 11331838 11266227 "x" t)) 1200)
+    (qtx/sku-wipe! ku)
+    t))
+
+;; ---------------------------------------------------------------------------
+;; 5. Bytes in flight once the handshake keys are gone
+;; ---------------------------------------------------------------------------
+
+;; A datagram with its sender, as acr-udp-recv-from-opt returns it.
+(type Dgram (pair str (pair str (list i64))))
+
+;; Next datagram on fd within 5 ms, or nil.
+(def- next-dgram ((fd i64)) -> (? Dgram) !io (net/acr-udp-recv-from-opt fd 4096 5))
+
+;; Send the datagrams ds on fd to port, in order.
+(def- send-all ((fd i64) (port i64) (ds (list str))) -> bool !io
+  (or (null ds) (progn (net/acr-udp-send-to-opt fd "127.0.0.1" port (car ds) 0) (send-all fd port (cdr ds)))))
+
+;; Relay between a client on cfd and the server behind sfd at port sport. The client's first datagram passes. The
+;; server's answers are held back in held until the client sends again (its probe timeout), and that second datagram is
+;; lost. After that everything passes. n counts the client's datagrams and cport is its port.
+(def- relay ((cfd i64) (sfd i64) (sport i64) (cport i64) (n i64) (held (list str))) -> sym (!io !actors)
+  (let* ((up (next-dgram cfd)) (down (next-dgram sfd)) (n1 (if (null up) n (fx+ n 1)))
+         (cport1 (if (null up) cport (car (cdr (cdr up))))) (held1 (if (null down) held (cons (car down) held))))
+    (if (or (null up) (fx= n1 2)) t (send-all sfd sport (list (car up))))
+    (if (fx< n1 2) t (send-all cfd cport1 (reverse held1)))
+    (recv-match ('stop 'stopped) ((:after 0) (relay cfd sfd sport cport1 n1 (if (fx< n1 2) held1 nil))))))
+
+;; Bytes in flight of c once it is idle, waiting at most ms for zero.
+(def- idle-bif ((c q/QuicConn) (ms i64)) -> i64 (!io !actors)
+  (let ((st (q/quic-stats c)))
+    (cond
+      ((null st) -1)
+      ((or (fx= (q/quicstats-bif st) 0) (fx<= ms 0)) (q/quicstats-bif st))
+      (t (sleep-ms 20) (idle-bif c (fx- ms 20))))))
+
+;; Connect to listener l through port, exchange one stream and let both sides go idle. Everything sent is then
+;; acknowledged or belongs to a dropped key.
+(def- idle-after-exchange ((l q/QuicListener) (pub str) (port i64)) -> bool (!io !actors !fs-ro)
+  (let* ((c (q/quic-connect "127.0.0.1" port (q/quic-client-config pub "t78") 10000)) (sc (q/quic-accept l 10000)))
+    (if (or (null c) (null sc)) (error "t78_acr_quic_callers FAIL: connect")
+      (let ((s (q/quic-open-stream c t)) (st (q/quic-stats c)))
+        (check "send" (q/quic-stream-send c s "hello" t))
+        (same "server stream" (q/quic-accept-stream sc 5000) s)
+        (check "the client's first Initial packet was sent again" (and (not (null st)) (fx>= (q/quicstats-retx st) 1)))
+        (same "client bytes in flight" (idle-bif c 3000) 0)
+        (same "server bytes in flight" (idle-bif sc 3000) 0)
+        (q/quic-close c 0 "")))))
+
+;; idle-after-exchange through the relay.
+(def- test-key-discard () -> bool (!io !actors !fs-ro)
+  (let* ((id (q/quic-new-identity)) (l (q/quic-listen "127.0.0.1" 0 (q/quic-server-config id "t78")))
+         (cb (net/acr-udp-bind-opt "127.0.0.1" 0)) (sb (net/acr-udp-bind-opt "127.0.0.1" 0)))
+    (if (or (null l) (null cb) (null sb)) (error "t78_acr_quic_callers FAIL: setup")
+      (let ((r (spawn relay (list (car cb) (car sb) (q/quic-listener-port l) 0 0 nil))))
+        (idle-after-exchange l (q/quicidentity-pub id) (cdr cb))
+        (check "listener close" (q/quic-listener-close l))
+        (send r 'stop)
+        (sleep-ms 30)
+        (and (net/acr-udp-close (car cb)) (net/acr-udp-close (car sb)))))))
+
+;; True for a datagram that starts with a 1-RTT packet. Initial and Handshake packets have a long header.
+(def- one-rtt-p ((d Dgram)) -> bool (and (fx> (len (car d)) 0) (fx< (byte (car d) 0) 128)))
+
+;; Relay that loses every 1-RTT datagram of the client. It keeps those of the server, one of which holds HANDSHAKE_DONE,
+;; until the client has sent five, and tells owner when it lets them go. Everything else passes. n counts the client's
+;; 1-RTT datagrams.
+(def- one-way-relay ((owner (pid sym)) (cfd i64) (sfd i64) (sport i64) (cport i64) (n i64) (held (list str))) -> sym (!io !actors)
+  (let* ((up (next-dgram cfd)) (down (next-dgram sfd)) (lost (and (not (null up)) (one-rtt-p up))) (n1 (if lost (fx+ n 1) n))
+         (cport1 (if (null up) cport (car (cdr (cdr up))))) (held1 (if (or (null down) (not (one-rtt-p down))) held (cons (car down) held))))
+    (if (or (null up) lost) t (send-all sfd sport (list (car up))))
+    (if (or (null down) (one-rtt-p down)) t (send-all cfd cport1 (list (car down))))
+    (let ((go (and (fx>= n1 5) (pairp held1))))
+      (if go (progn (send-all cfd cport1 (reverse held1)) (send owner 'released)) t)
+      (recv-match ('stop 'stopped) ((:after 0) (one-way-relay owner cfd sfd sport cport1 n1 (if go nil held1)))))))
+
+;; Smallest number of bytes in flight of c over k looks, 20 ms apart.
+(def- least-bif ((c q/QuicConn) (k i64) (least i64)) -> i64 (!io !actors)
+  (let* ((st (q/quic-stats c)) (b (if (null st) -1 (q/quicstats-bif st))) (m (if (fx< b least) b least)))
+    (if (fx<= k 0) m (progn (sleep-ms 20) (least-bif c (fx- k 1) m)))))
+
+;; The client sends 8,000 bytes that never arrive, and learns that the handshake is over while they are in flight. Dropping
+;; the Handshake keys must not make it forget them. Probes replace what they resend, so the number hardly moves.
+(def- test-key-discard-keeps-data () -> bool (!io !actors !fs-ro)
+  (let* ((id (q/quic-new-identity)) (l (q/quic-listen "127.0.0.1" 0 (q/quic-server-config id "t78")))
+         (cb (net/acr-udp-bind-opt "127.0.0.1" 0)) (sb (net/acr-udp-bind-opt "127.0.0.1" 0)) ((me (pid sym)) (self)))
+    (if (or (null l) (null cb) (null sb)) (error "t78_acr_quic_callers FAIL: setup")
+      (let* ((r (spawn one-way-relay (list me (car cb) (car sb) (q/quic-listener-port l) 0 0 nil)))
+             (c (q/quic-connect "127.0.0.1" (cdr cb) (q/quic-client-config (q/quicidentity-pub id) "t78") 10000)))
+        (if (null c) (error "t78_acr_quic_callers FAIL: connect through the one-way relay")
+          (progn
+            (check "send" (q/quic-stream-send c (q/quic-open-stream c t) (filled 8000 "0123456789") nil))
+            (check "the server's answer is let through" (recv-match ('released t) ((:after 10000) nil)))
+            (let ((least (least-bif c 10 1000000)))
+              (check (cat "lost data stays in flight: " (str least)) (fx>= least 6000)))
+            (q/quic-close c 0 "")
+            (check "listener close" (q/quic-listener-close l))
+            (send r 'stop)
+            (sleep-ms 30)
+            (and (net/acr-udp-close (car cb)) (net/acr-udp-close (car sb)))))))))
+;; First n bytes of x repeated.
+(def- filled ((n i64) (x str)) -> str (if (fx>= (len x) n) (sub x 0 n) (filled n (cat x x))))
+
+;; ---------------------------------------------------------------------------
+;; 6. Receive limits
+;; ---------------------------------------------------------------------------
+
+;; Limits that the frames fs announce: the stream limit times 10^9 plus the connection limit.
+(def- limits ((fs (list q/QFrame)) (acc i64)) -> i64
+  (if (null fs) acc
+    (limits (cdr fs)
+      (match (car fs) ((q/FMaxStreamData _ v) (fx+ acc (fx* 1000000000 v))) ((q/FMaxData v) (fx+ acc v)) (_ acc)))))
+
+;; An application that has read 600,000 bytes frees that much of the windows of cfg, so each new limit is what was read plus
+;; the window: 600000 + 262144 and 600000 + 1048576 (RFC 9000 Section 4.2). More would promise memory that is not there.
+(def- test-receive-limits () -> bool
+  (same "limits after 600,000 bytes" (limits (q/quic-debug-abort (cfg) t nil 600000) 0) 862144001648576))
+
+;; ---------------------------------------------------------------------------
+;; 7. The top of the number range
+;; ---------------------------------------------------------------------------
+
+;; Largest number a counter can hold.
+(def- top () -> i64 1152921504606846975)
+
+;; Path with the given received and sent byte counts.
+(def- path ((rx i64) (tx i64)) -> qcc/QPath (qcc/make-qpath "10.0.0.2" 5000 "challenge" rx tx 0 "" "secret" 0))
+
+;; Slow start state with the given window and bytes in flight.
+(def- cong ((cwnd i64) (bif i64)) -> w/QCong
+  (w/qcong-with-bif (w/qcong-with-ssthresh (w/qcong-with-cwnd (qcc/cubic-new-cong) cwnd) (top)) bif))
+
+;; Counts that reach the top neither wrap nor go below zero.
+(def- test-number-range () -> bool
+  (check "received bytes stay counted" (qcc/path-amp-ok (qcc/path-add-rx (path (top) 0) 1200) 1200))
+  (check "sent bytes stay counted" (not (qcc/path-amp-ok (qcc/path-add-tx (path 1200 (top)) 1200) 1200)))
+  (let ((c (qcc/cubic-on-ack (cong (fx- (top) 600) 1000) (w/make-qsent 1 1000 1200 (list 0)) 2000)))
+    (check "the window does not wrap" (fx>= (w/qcong-cwnd c) (fx- (top) 600)))
+    (same "bytes in flight do not go below zero" (w/qcong-bif c) 0))
+  ;; 700 bytes below the top, 800 are read. Both limits then stand at the top, 65536 more would not fit.
+  (let* ((at (fx- (top) 700)) (st (w/qstream-with-rx-read (w/new-stream 0 0 (fx+ at 100)) at))
+         (r (w/flow-consume-credit st (flow-at at) 65536 65536 800)))
+    (same "stream bytes read" (w/qstream-rx-read (w/creditres-st r)) (top))
+    (same "connection bytes read" (w/qflow-rx-read (w/creditres-fl r)) (top))
+    (same "stream limit" (w/qstream-rx-max (w/creditres-st r)) (top))
+    (same "connection limit" (w/qflow-rx-max-data (w/creditres-fl r)) (top))))
+
+;; Connection flow state with read bytes consumed and 100 more allowed.
+(def- flow-at ((read i64)) -> w/QFlow
+  (w/make-qflow 0 0 (fx+ read 100) read read 0 0 0 0 0 0 0 0 0 100 100 0 0 2 nil nil 1200))
+
+;; Entry point.
+(def xa-cli-main () -> i64 (!io !actors !fs-ro)
+  (test-path-budget)
+  (test-rtt-estimate)
+  (test-rtt-in-connection)
+  (test-loss-thresholds)
+  (test-one-cut-per-event)
+  (test-packet-numbers)
+  (test-key-discard)
+  (test-key-discard-keeps-data)
+  (test-receive-limits)
+  (test-number-range)
+  (print "PASS t78_acr_quic_callers: path-budget=ok rtt=ok loss=ok packet-numbers=ok key-discard=ok limits=ok range=ok")
+  0)
