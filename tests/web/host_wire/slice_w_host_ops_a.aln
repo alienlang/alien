@@ -1,6 +1,6 @@
 ;;; Install the wire reference, codec imports and deterministic clock.
 
-(module slice_w_host_ops_a
+(module host_wire.slice_w_host_ops_a
   (export protocol-init fixture-init)
   (import web_bridge :as b)
 

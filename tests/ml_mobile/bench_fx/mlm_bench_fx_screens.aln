@@ -5,8 +5,8 @@
 ;;; eviction/VMA audit, HugeTLB ht, F_around 2 MiB & 32 MiB, Apple soft_faults==1, XNU REV4/5/6), shader-cache
 ;;; & R1 calibration, and ELF/Python engine_sha256 manifests (docs/ALIEN-ML-MOBILE-BENCH-DESIGN.md, Sec 3.3, 3.4, 4).
 
-(module mlm_bench_fx_screens
-  (import mlm_bench_fx_base :as fb)
+(module bench_fx.mlm_bench_fx_screens
+  (import bench_fx.mlm_bench_fx_base :as fb)
   (import sh :as sh)
   (import sjson :as sj)
   (export run-screens-and-manifest-fixtures)

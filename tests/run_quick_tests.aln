@@ -228,7 +228,7 @@
              (results (sh/run-parallel jobs job-list))
              (tally1 (report-results results 0 0 0))
              (db-job (list (vec (vec "db/run_all_db_tests" (list "AlienDB summary:" " passed, 0 failed, "))
-                                (list runner "--lib-dir" "lib" "tests/db/run_all_db_tests.aln" "--jobs" (str jobs)
+                                (list runner "--lib-dir" "lib" "--lib-dir" "tools/scripts" "tests/db/run_all_db_tests.aln" "--jobs" (str jobs)
                                       "--skip-lean-mutants")
                                 env root 180)))
              (db-res (sh/run-parallel 1 db-job))

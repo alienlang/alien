@@ -214,22 +214,23 @@
 
 ;; The pure-Alien ml_mobile tests/ml_mobile/<stem>.aln harness objects as (stem flags caps), in build order.
 (def- mlm-rt-rows () -> (list (list any))
-  (list (list "rt_ffi_e2e" (list "--strict-types") "ffi,io")
-        (list "rt_kernel_unit" (list "--strict-types") "ffi,io,fs-ro")
-        (list "rt_runtime_alien" (list "--strict-types") "ffi,io,fs-ro,actors")
-        (list "rt_runtime_state" (list "--strict-types") "ffi,io,fs")
-        (list "rt_fenv_test" (list "-Os" "--strict-types" "--verify-ir") "ffi,io")
-        (list "rt_format_harness" (list "-O2" "--strict-types" "--verify-ir") "ffi,io")
-        (list "rt_tok_harness" (list "-O2" "--strict-types" "--verify-ir") "ffi,io")
-        (list "rt_vision_e2e" (list "-O2" "--strict-types") "ffi,io")
-        (list "rt_speech_e2e" (list "-O2" "--strict-types") "ffi,io")))
+  (list (list "runtime/rt_ffi_e2e" (list "--strict-types") "ffi,io")
+        (list "runtime/rt_kernel_unit" (list "--strict-types") "ffi,io,fs-ro")
+        (list "runtime/rt_runtime_alien" (list "--strict-types") "ffi,io,fs-ro,actors")
+        (list "runtime/rt_runtime_state" (list "--strict-types") "ffi,io,fs")
+        (list "harness/rt_fenv_test" (list "-Os" "--strict-types" "--verify-ir") "ffi,io")
+        (list "harness/rt_format_harness" (list "-O2" "--strict-types" "--verify-ir") "ffi,io")
+        (list "harness/rt_tok_harness" (list "-O2" "--strict-types" "--verify-ir") "ffi,io")
+        (list "runtime/rt_vision_e2e" (list "-O2" "--strict-types") "ffi,io")
+        (list "runtime/rt_speech_e2e" (list "-O2" "--strict-types") "ffi,io")))
 
-;; Compile job for one pure-Alien ml_mobile harness object mlm_<stem>.o (shared across sanitizer tiers).
+;; Compile job for one pure-Alien ml_mobile harness object mlm_<name>.o, where name is the file name of stem (shared
+;; across sanitizer tiers).
 (def- mlm-rt-spec ((wd str) (stem str) (flags (list str)) (caps str)) -> any !exec
-  (vec (cat "ml_mobile " stem ".o build")
+  (vec (cat "ml_mobile " (sh/basename stem) ".o build")
        (append (list "build/alien" "--target" (dbm-host-target))
                (append flags (list "--caps" caps "--lib-dir" "lib" "--file" (cat "tests/ml_mobile/" stem ".aln")
-                                   "--out-obj" (sh/path-join wd (cat "mlm_" stem ".o")))))
+                                   "--out-obj" (sh/path-join wd (cat "mlm_" (sh/basename stem) ".o")))))
        nil nil 300))
 
 ;; Compile jobs for every mlm-rt-rows harness object, in order, followed by tail.

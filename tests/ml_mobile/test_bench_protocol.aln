@@ -10,11 +10,11 @@
 ;;; --no-ff merge bypass tests, and all 187+ Section 4 fixtures.
 ;;; Usage: test_bench_protocol.aln [--fast|--full] [--from-gen-charts] SCRATCH_DIR
 
-(import mlm_bench_fx_base :as fb)
-(import mlm_bench_fx_cohorts :as fcoh)
-(import mlm_bench_fx_pairing :as fpair)
-(import mlm_bench_fx_quality :as fqual)
-(import mlm_bench_fx_screens :as fscr)
+(import bench_fx.mlm_bench_fx_base :as fb)
+(import bench_fx.mlm_bench_fx_cohorts :as fcoh)
+(import bench_fx.mlm_bench_fx_pairing :as fpair)
+(import bench_fx.mlm_bench_fx_quality :as fqual)
+(import bench_fx.mlm_bench_fx_screens :as fscr)
 (import mlm_test_common :as tc)
 (import sh :as sh)
 (import sjson :as sj)

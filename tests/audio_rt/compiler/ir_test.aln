@@ -1,5 +1,5 @@
 ;;; tests/audio_rt/compiler/ir_test.aln -- audio_rt.ir tests (pure: passes --caps none --strict-types)
-;;; Run with: build/alien --lib-dir lib --file tests/audio_rt/compiler/ir_test.aln --run main -O2 --caps none --strict-types
+;;; Run with: build/alien --lib-dir lib --lib-dir tests/audio_rt --file tests/audio_rt/compiler/ir_test.aln --run main -O2 --caps none --strict-types
 ;;; main returns 0 when every group passes, else the 1-based index of the first failing group.
 
 (import audio_rt.ir :as ir)

@@ -1,0 +1,136 @@
+;;; tools/scripts/test_tree.aln -- Fail-closed listing of a test directory and its subject folders
+;;; Usage: (import test_tree :as tt)   ; with --lib-dir tools/scripts
+;;; A runner that skips what it cannot list still passes, so every listing here is a pair (paths . errors), and a caller
+;;; must fail when errors is not nil. Paths are relative to the listed directory and sorted. Nothing is followed or
+;;; skipped: an unreadable directory, a symlink or other special file and an empty folder are errors, dot names included.
+
+(module test_tree
+  (import sh :as sh)
+  (import str :as s)
+  (export walk tree suites listed by-name report)
+
+  ;; Sorted (paths . errors).
+  (type Listing (pair (list str) (list str)))
+
+  ;; What path p is by one no-follow lstat: "dir", "file", or why it is neither. sys-lstat raises on EACCES and ELOOP.
+  (def- kind ((p str)) -> str (!fs-ro !try)
+    (let ((r (xa-try (lambda () (sys-lstat p)))))
+      (cond
+        ((not (eq (at r 0) 'ok)) "cannot be inspected")
+        ((null (at r 1)) "missing")
+        (t (let ((ty (fxand (nth 2 (at r 1)) 61440)))
+             (cond ((fx= ty 16384) "dir") ((fx= ty 32768) "file") ((fx= ty 40960) "symlink") (t "special file")))))))
+
+  ;; Names without "." and "..".
+  (def- entries ((names (list str)) (acc (list str))) -> (list str)
+    (cond ((null names) acc)
+          ((or (equal (car names) ".") (equal (car names) "..")) (entries (cdr names) acc))
+          (t (entries (cdr names) (cons (car names) acc)))))
+
+  ;; Add the entry at absolute path p, called rel, and everything below it to acc.
+  (def- visit ((p str) (rel str) (acc Listing)) -> Listing (!fs-ro !try)
+    (let ((k (kind p)))
+      (cond
+        ((equal k "file") (cons (cons rel (car acc)) (cdr acc)))
+        ((not (equal k "dir")) (cons (car acc) (cons (cat rel ": " k) (cdr acc))))
+        (t (let ((r (sys-readdir-result p)))
+             (if (not (or (null r) (pairp r)))
+               (cons (car acc) (cons (cat rel ": unreadable directory (errno " (str r) ")") (cdr acc)))
+               (let ((names (entries r nil)))
+                 (if (null names)
+                   (cons (car acc) (cons (cat rel ": empty directory") (cdr acc)))
+                   (visit-all p (if (equal rel ".") "" (cat rel "/")) names acc)))))))))
+
+  ;; Visit each name of directory p; prefix is its relative path with a slash.
+  (def- visit-all ((p str) (prefix str) (names (list str)) (acc Listing)) -> Listing (!fs-ro !try)
+    (if (null names)
+      acc
+      (visit-all p prefix (cdr names) (visit (sh/path-join p (car names)) (cat prefix (car names)) acc))))
+
+  ;; Every file at any depth below dir, which must itself be a directory.
+  (def walk ((dir str)) -> Listing (!fs-ro !try)
+    (let ((r (if (equal (kind dir) "file") (cons nil (list ".: not a directory")) (visit dir "." (cons nil nil)))))
+      (cons (s/sort-strings (car r)) (s/sort-strings (cdr r)))))
+
+  ;; The errors of files deeper than one folder, and of files ending in suffix whose file name another one already has.
+  (def- layout-errors ((files (list str)) (suffix str) (seen (map str str)) (acc (list str))) -> (list str)
+    (if (null files)
+      (reverse acc)
+      (let* ((f (car files)) (name (sh/basename f)) (dup (and (s/ends-with f suffix) (has seen name))))
+        (layout-errors (cdr files) suffix (if (s/ends-with f suffix) (put seen name f) seen)
+          (cond
+            ((fx> (len (s/split-char f "/")) 2) (cons (cat f ": nested more than one folder deep") acc))
+            (dup (cons (cat f ": same file name as " (get seen name)) acc))
+            (t acc))))))
+
+  ;; The files of dir and its folders, one level deep. File names ending in suffix must be unique across the folders.
+  (def tree ((dir str) (suffix str)) -> Listing (!fs-ro !try)
+    (let ((w (walk dir)))
+      (cons (car w) (append (cdr w) (layout-errors (car w) suffix (make-map) nil)))))
+
+  ;; The folder of a relative path, "" for the listed directory itself.
+  (def- folder ((f str)) -> str (if (s/contains f "/") (sh/dirname f) ""))
+
+  ;; Split files into suites and errors: a file that suite? accepts in a support folder is an error unless shared names it.
+  (def- pick ((files (list str)) (suite? (fn (str) bool)) (support (list str)) (shared (list str)) (acc Listing)) -> Listing
+    (cond
+      ((null files) (cons (reverse (car acc)) (reverse (cdr acc))))
+      ((or (member (car files) shared) (not (funcall suite? (car files)))) (pick (cdr files) suite? support shared acc))
+      ((member (folder (car files)) support)
+       (pick (cdr files) suite? support shared
+         (cons (car acc) (cons (cat (car files) ": a suite in a folder without suites is never run") (cdr acc)))))
+      (t (pick (cdr files) suite? support shared (cons (cons (car files) (car acc)) (cdr acc))))))
+
+  ;; The set of the folders of files.
+  (def- folders ((files (list str)) (acc (map str bool))) -> (map str bool)
+    (if (null files) acc (folders (cdr files) (put acc (folder (car files)) t))))
+
+  ;; One error for each folder that is neither support nor the folder of a suite.
+  (def- barren ((names (list str)) (with (map str bool)) (support (list str))) -> (list str)
+    (cond ((null names) nil)
+          ((or (equal (car names) "") (member (car names) support) (has with (car names))) (barren (cdr names) with support))
+          (t (cons (cat (car names) ": folder without a suite") (barren (cdr names) with support)))))
+
+  ;; The files of dir and its folders that suite? accepts (it gets the relative path). Every folder must hold one unless
+  ;; it is named in support, and there none may, except the paths in shared that only look like suites. A new subject folder
+  ;; needs no registration.
+  (def suites ((dir str) (suite? (fn (str) bool)) (support (list str)) (shared (list str))) -> Listing (!fs-ro !try)
+    (let* ((w (tree dir ".aln")) (p (pick (car w) suite? support shared (cons nil nil)))
+           (names (s/sort-strings (map-keys (folders (car w) (make-map))))))
+      (cons (car p) (append (cdr w) (append (cdr p) (barren names (folders (car p) (make-map)) support))))))
+
+  ;; The set of xs.
+  (def- set-of ((xs (list str)) (acc (map str bool))) -> (map str bool)
+    (if (null xs) acc (set-of (cdr xs) (put acc (car xs) t))))
+
+  ;; Each of xs outside set, followed by why.
+  (def- outside ((xs (list str)) (set (map str bool)) (why str)) -> (list str)
+    (cond ((null xs) nil)
+          ((has set (car xs)) (outside (cdr xs) set why))
+          (t (cons (cat (car xs) why) (outside (cdr xs) set why)))))
+
+  ;; w with one more error for each file that want does not list and each path of want that is not a file.
+  (def listed ((w Listing) (want (list str))) -> Listing
+    (cons (car w)
+          (append (cdr w) (append (outside (car w) (set-of want (make-map)) ": not listed")
+                                  (outside want (set-of (car w) (make-map)) ": listed but missing")))))
+
+  ;; Map each file name to its path.
+  (def- names-of ((files (list str)) (ext str) (acc (map str str))) -> (map str str)
+    (cond ((null files) acc)
+          ((s/ends-with (car files) ext) (names-of (cdr files) ext (put acc (sh/basename (car files)) (car files))))
+          (t (names-of (cdr files) ext acc))))
+
+  ;; Look each name up in m.
+  (def- paths-of ((names (list str)) (m (map str str))) -> (list str)
+    (if (null names) nil (cons (get m (car names)) (paths-of (cdr names) m))))
+
+  ;; The files ending in ext in order of their file names, as if they were all in one directory.
+  (def by-name ((files (list str)) (ext str)) -> (list str)
+    (let ((m (names-of files ext (make-map))))
+      (paths-of (s/sort-strings (map-keys m)) m)))
+
+  ;; Print each error of label as a [FAIL] line and return how many there are.
+  (def report ((label str) (errors (list str))) -> i64 !io
+    (if (null errors) 0
+      (progn (print (cat "[FAIL] " label ": " (car errors))) (fx+ 1 (report label (cdr errors)))))))

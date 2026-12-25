@@ -1,0 +1,180 @@
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tools/scripts --lib-dir tests/media
+;;; tests/tooling/test_tree_test.aln -- Negative tests of tools/scripts/test_tree.aln and of the runners that list with it
+;;; Usage: build/alien-run --lib-dir lib --lib-dir tools/scripts --lib-dir tests/media tests/tooling/test_tree_test.aln
+;;; Each case damages a scratch tree in one way that used to drop tests without a word, and the listing, a real runner or
+;;; the golden media inventory must fail and name the damage. Permission cases are skipped when no mode denies this user.
+
+(import golden_set :as gs)
+(import sh :as sh)
+(import str :as s)
+(import test_tree :as tt)
+
+;; Print [PASS] or [FAIL] for one check, with what was seen on failure, and return the failure count.
+(def- chk ((ok bool) (label str) (seen str)) -> i64 !io
+  (if ok
+    (progn (print (cat "[PASS] " label)) 0)
+    (progn (print (cat "[FAIL] " label ": " seen)) 1)))
+
+;; Run a shell script in dir with args as "$1" and on, raising when it fails. Paths go in args, never into the script, since
+;; a checkout path may hold a space.
+(def- shell ((dir str) (script str) (args (list str))) -> i64 !exec
+  (let ((r (sh/exec-in-dir dir nil (append (list "/bin/sh" "-ec" script "sh") args) "")))
+    (if (fx= (at r 0) 0) 0 (error (cat "test_tree_test setup failed: " script ": " (at r 2))))))
+
+;; One damage: label, shell script run in the test directory, expected text, and whether it needs enforced modes.
+(type Case (tuple str str str bool))
+
+;; Damage to a tree with a_test.aln, x/b_test.aln and the shared file fx/shared.aln.
+(def- tree-cases () -> (list Case)
+  (list (vec "an unlistable folder" "chmod 111 x" "x: unreadable directory" t)
+        (vec "a folder without any permission" "chmod 000 x" "x: unreadable directory" t)
+        (vec "a folder whose files cannot be inspected" "chmod 444 x" "x/b_test.aln: cannot be inspected" t)
+        (vec "a symlinked folder" "ln -s x y" "y: symlink" nil)
+        (vec "a symlinked test" "ln -s x/b_test.aln c_test.aln" "c_test.aln: symlink" nil)
+        (vec "a dangling symlink" "ln -s nowhere y" "y: symlink" nil)
+        (vec "a FIFO" "mkfifo c_test.aln" "c_test.aln: special file" nil)
+        (vec "an empty folder" "mkdir y" "y: empty directory" nil)
+        (vec "an empty hidden folder" "mkdir .y" ".y: empty directory" nil)
+        (vec "a folder without a suite" "mkdir y; echo > y/helper.aln" "y: folder without a suite" nil)
+        (vec "two tests with one file name" "cp a_test.aln x/a_test.aln" "x/a_test.aln: same file name as a_test.aln" nil)
+        (vec "a test two folders deep" "mkdir x/deep; echo > x/deep/c_test.aln" "x/deep/c_test.aln: nested" nil)
+        (vec "a file in place of the directory" "rm -r ../t; echo > ../t" ".: not a directory" nil)
+        (vec "a test in a shared folder" "echo > fx/c_test.aln" "fx/c_test.aln: a suite in a folder without suites" nil)
+        (vec "a missing directory" "rm -r ../t" ".: missing" nil)))
+
+;; The damage every runner is tried with; its tree has a_ok_test.aln and x/b_ok_test.aln.
+(def- runner-cases () -> (list Case)
+  (list (vec "an unlistable folder" "chmod 111 x" "x: unreadable directory" t)
+        (vec "a symlinked folder" "ln -s x y" "y: symlink" nil)
+        (vec "an empty folder" "mkdir y" "y: empty directory" nil)
+        (vec "two tests with one file name" "cp a_ok_test.aln x/a_ok_test.aln" "x/a_ok_test.aln: same file name" nil)))
+
+;; Damage to a copy of tests/data/media.
+(def- golden-cases () -> (list Case)
+  (list (vec "a large file named like a golden folder" "head -c 1048576 /dev/zero > png_formats/png_filters" "png_formats/png_filters: not listed" nil)
+        (vec "a nested folder named like a golden folder" "mkdir png_filters/png_formats; echo > png_filters/png_formats/junk.png"
+             "png_filters/png_formats/junk.png: nested" nil)
+        (vec "an emptied golden folder" "rm png_filters/*" "png_filters: empty directory" nil)
+        (vec "a symlinked golden folder" "mv png_filters ../pf; ln -s ../pf png_filters" "png_filters: symlink" nil)
+        (vec "an unlistable golden folder" "chmod 111 png_filters" "png_filters: unreadable directory" t)
+        (vec "a second copy of a vector" "cp png_filters/png_filter_up_ct0_bd1.png ." "same file name as" nil)
+        (vec "a symlinked copy of a vector" "ln -s png_filters/png_filter_up_ct0_bd1.png ." "png_filter_up_ct0_bd1.png: symlink" nil)
+        (vec "a deleted vector" "rm vp8l_1x1.webp" "vp8l_1x1.webp: listed but missing" nil)
+        (vec "a vector in the wrong folder" "mv png_filters/png_filter_up_ct0_bd1.png ." "png_filter_up_ct0_bd1.png: not listed" nil)))
+
+;; Rebuild dir with the script make, given args, run a case's damage in it, and return the text observe reports.
+(def- (damaged !e) ((dir str) (make str) (args (list str)) (damage str) (observe (fn () str !e))) -> str (!exec !e)
+  (let* ((up (sh/dirname dir)) (name (sh/basename dir))
+         (_ (shell up (cat "[ ! -d " name " ] || chmod -R u+rwx " name "; rm -rf " name " pf; mkdir " name) nil))
+         (_m (shell dir make args)) (_d (shell dir damage nil)))
+    (funcall observe)))
+
+;; Try every case: observe must report its expected text.
+(def- (try-cases !e) ((what str) (cases (list Case)) (denies bool) (dir str) (make str) (args (list str)) (observe (fn () str !e))) -> i64 (!io !exec !e)
+  (if (null cases)
+    0
+    (let* ((c (car cases)) (label (cat what " rejects " (at c 0))))
+      (fx+ (if (and (at c 3) (not denies))
+             (progn (print (cat "[SKIP] " label ": file modes do not deny this user")) 0)
+             (let ((seen (damaged dir make args (at c 1) observe)))
+               (chk (s/contains seen (at c 2)) label seen)))
+           (try-cases what (cdr cases) denies dir make args observe)))))
+
+;; The errors of a scratch tree, one per line.
+(def- tree-errors ((dir str)) -> str (!fs-ro !try)
+  (string-join (cdr (tt/suites dir (lambda ((p str)) -> bool (s/ends-with p "_test.aln")) (list "fx") (list "fx/shared_test.aln"))) "\n"))
+
+;; The listing itself: an intact tree has no errors, and each damage has one.
+(def- check-tree ((work str) (denies bool)) -> i64 (!io !fs-ro !exec !try)
+  (let* ((dir (sh/path-join work "t"))
+         (make "mkdir x fx; echo > a_test.aln; echo > x/b_test.aln; echo > x/helper.aln; echo > fx/shared.aln; echo > fx/shared_test.aln")
+         (seen (damaged dir make nil ":" (lambda () -> str (tree-errors dir))))
+         (found (car (tt/suites dir (lambda ((p str)) -> bool (s/ends-with p "_test.aln")) (list "fx") (list "fx/shared_test.aln")))))
+    (fx+ (chk (and (equal seen "") (equal found (list "a_test.aln" "x/b_test.aln"))) "test_tree lists an intact tree" seen)
+         (try-cases "test_tree" (tree-cases) denies dir make nil (lambda () -> str (tree-errors dir))))))
+
+;; Output that starts with "accepted", or holds what is only printed after the listing, reduced to that word: naming the
+;; damage and then going on is not a rejection.
+(def- rejection ((out str) (later str)) -> str (if (or (s/starts-with out "accepted") (s/contains out later)) "accepted" out))
+
+;; The output of the runner tests/family/script of checkout root, copied into the miniature checkout mini, preceded by
+;; "accepted" when it exits 0. The variable keeps the AlienDB Mobile runner from starting itself again with --no-wasm.
+(def- run-runner ((root str) (mini str) (family str) (script str) (args (list str))) -> str !exec
+  (let ((r (sh/exec-in-dir mini (list (cons "DB_MOBILE_NO_WASM" "1"))
+             (append (list (sh/path-join root "build/alien-run") "--lib-dir" (sh/path-join root "lib")
+                           "--lib-dir" (sh/path-join root "tools/scripts") (cat mini "/tests/" family "/" script))
+                     args) "")))
+    (cat (if (fx= (at r 0) 0) "accepted\n" "") (at r 1) (at r 2))))
+
+;; One runner, copied from the checkout from into the miniature one: a damaged tree must stop it and name the damage. ok is
+;; what it prints once it accepts the layout, and more adds the family's own files to the intact tree.
+(def- check-runner ((root str) (from str) (mini str) (denies bool) (family str) (script str) (args (list str)) (more str)
+                    (cases (list Case)) (ok str))
+    -> i64 (!io !exec)
+  (let* ((dir (cat mini "/tests/" family))
+         (src (list (cat from "/tests/" family "/" script)))
+         (make (cat "mkdir x; cp \"$1\" .; echo '(def main () -> i64 0)' > a_ok_test.aln;"
+                    " cp a_ok_test.aln x/b_ok_test.aln; cp a_ok_test.aln run_db_tests.aln; " more))
+         (seen (damaged dir make src ":" (lambda () -> str (run-runner root mini family script args)))))
+    (fx+ (chk (s/contains seen ok) (cat script " lists an intact tree") seen)
+         (try-cases script cases denies dir make src (lambda () -> str (rejection (run-runner root mini family script args) ok))))))
+
+;; The runners that list their own directory. The audio and mobile ML runners stop at the intact miniature tree too, for
+;; want of the suites and sources they name, but only after they accept its layout.
+(def- check-runners ((root str) (work str) (denies bool)) -> i64 (!io !exec)
+  ;; Both checkouts have a space in their path. The first stands in for this one, whose path the test cannot choose.
+  (let* ((from (sh/path-join work "a checkout")) (mini (sh/path-join work "mini repo"))
+         (_ (shell work (cat "mkdir \"$2\" \"$3\"; ln -s \"$1/build\" \"$2/build\"; ln -s \"$2/build\" \"$3/build\"; "
+                             "for t in db/run_all_db_tests db_mobile/run_db_mobile_tests audio_rt/run_audio_rt_tests ml_mobile/run_ml_mobile_tests; do "
+                             "mkdir -p \"$2/tests/${t%/*}\"; cp \"$1/tests/$t.aln\" \"$2/tests/$t.aln\"; done; mkdir \"$3/tests\"; "
+                             "for d in lib ext bench bench/verify examples; do mkdir -p \"$3/$d/ml_mobile\"; echo > \"$3/$d/ml_mobile/a.txt\"; done")
+                   (list root from mini))))
+    (fx+ (check-runner root from mini denies "db" "run_all_db_tests.aln" (list "--filter" "_ok_" "--jobs" "2")
+                       "mkdir fixtures; echo > fixtures/chaos_disk.aln; echo > fixtures/embed_c_abi_harness.aln"
+                       (cons (vec "a suite with a free name among the fixtures" "cp a_ok_test.aln fixtures/storage_seal.aln"
+                                  "fixtures/storage_seal.aln: a suite in a folder without suites" nil)
+                             (runner-cases))
+                       "2 passed, 0 failed")
+         (fx+ (check-runner root from mini denies "db_mobile" "run_db_mobile_tests.aln" (list "--no-wasm" "--filter" "_ok_" "--jobs" "2")
+                            "" (runner-cases) "AlienDB Mobile x summary: 1 passed, 0 failed")
+              (fx+ (check-runner root from mini denies "audio_rt" "run_audio_rt_tests.aln" (list "--jobs" "2") "" (runner-cases) "not in the manifest")
+                   ;; Its folders may be of any depth and repeat names, so only the first three cases apply.
+                   (check-runner root from mini denies "ml_mobile" "run_ml_mobile_tests.aln" (list "--suite" "size" (sh/path-join work "mlm"))
+                                 "d=../../examples/ml_mobile; rm -rf $d; mkdir $d; echo > $d/a.txt"
+                                 (list (at-case 0) (at-case 1) (at-case 2)
+                                       (vec "a file in place of a source directory" "d=../../examples/ml_mobile; rm -r $d; echo > $d"
+                                            "examples/ml_mobile: .: not a directory" nil))
+                                 "at check-size"))))))
+
+;; The i-th runner case.
+(def- at-case ((i i64)) -> Case (nth i (runner-cases)))
+
+;; The golden inventory's errors, plus "accepted" when the benchmark's listing of the same directory does not raise.
+(def- golden-errors ((dir str)) -> str (!fs-ro !try)
+  (let ((r (xa-try (lambda () (gs/golden-files dir ".png")))))
+    (cat (if (eq (at r 0) 'ok) "accepted\n" "") (string-join (cdr (gs/golden-set dir)) "\n"))))
+
+;; The golden set: the checked-in one is intact and listed in file name order, and each damage fails both users.
+(def- check-golden ((root str) (work str) (denies bool)) -> i64 (!io !fs-ro !exec !try)
+  (let* ((src (sh/path-join work "golden source")) (dir (sh/path-join work "golden"))
+         (_ (shell work "cp -R \"$1/tests/data/media\" \"$2\"" (list root src)))
+         (pngs (gs/golden-files src ".png")) (names (map-basename pngs)))
+    (fx+ (chk (null (cdr (gs/golden-set src))) "the golden set is intact" (golden-errors src))
+         (fx+ (chk (and (fx> (len names) 60) (equal names (s/sort-strings names))) "golden files come in file name order" (string-join names " "))
+              (try-cases "the golden inventory" (golden-cases) denies dir "cp -R \"$1/.\" ." (list src)
+                (lambda () -> str (rejection (golden-errors dir) "accepted")))))))
+
+;; The file name of each path.
+(def- map-basename ((ps (list str))) -> (list str)
+  (if (null ps) nil (cons (sh/basename (car ps)) (map-basename (cdr ps)))))
+
+;; Run every group in one scratch directory, which stays removable whatever the cases did to its modes.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
+  (let* ((script (or (sh/getenv "ALIEN_SCRIPT_PATH") "")) (root (sh/dirname (sh/dirname (sh/dirname script)))))
+    (sh/with-temp-dir "test-tree"
+      (lambda ((work str)) -> i64
+        (let* ((_ (shell work "mkdir -m 000 denied" nil)) (denies (numberp (sys-readdir-result (sh/path-join work "denied"))))
+               (fails (fx+ (check-tree work denies) (fx+ (check-runners root work denies) (check-golden root work denies))))
+               (_c (shell work "chmod -R u+rwx ." nil)))
+          (print (if (fx= fails 0) "[PASS] test_tree_test: every damaged tree was rejected" (cat "[FAIL] test_tree_test: " (str fails) " check(s)")))
+          (if (fx= fails 0) 0 1))))))

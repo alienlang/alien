@@ -1,9 +1,10 @@
-#!/usr/bin/env alien-run
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tools/scripts --lib-dir tests/media
 ;;; bench/media/run.aln -- mobile media benchmark runner and oracle evidence job (design Sections 7.2, 7.4, 9, 10.2).
 ;;; Usage: run.aln <scratch> [rounds] [cpu] | --oracles [--prebuilt-only] <scratch> | --golden <scratch> <out> | --self-test
 ;;; Pinned C sources are fetched once, SHA-256 verified, and built in <scratch>/deps (or ALIEN_MEDIA_DEPS_DIR).
 ;;; Timed runs require passing oracle evidence, plain + ASan/UBSan parity, and rotated rounds on a pinned CPU.
 
+(import golden_set :as gs)
 (import sh :as sh)
 (import str :as s)
 (import report_stats :as stats)
@@ -1804,8 +1805,8 @@
                           (append (tel-of (divergence-files root ml ".webp" nil) "webp" "divergence/" nil)
                                   (append (tel-of (numbered (sh/path-join dir "png") ".png" 0 2000 nil) "png" "mutant-png/" nil)
                                           (append (tel-of (numbered (sh/path-join dir "webp") ".webp" 0 2000 nil) "webp" "mutant-webp/" nil)
-                                                  (append (tel-of (files-with (sh/path-join root "tests/data/media") ".png") "png" "golden/" nil)
-                                                          (append (tel-of (files-with (sh/path-join root "tests/data/media") ".webp") "webp" "golden/" nil)
+                                                  (append (tel-of (gs/golden-files (sh/path-join root "tests/data/media") ".png") "png" "golden/" nil)
+                                                          (append (tel-of (gs/golden-files (sh/path-join root "tests/data/media") ".webp") "webp" "golden/" nil)
                                                                   (append (tel-of (files-with (sh/path-join scratch "acceptance") ".png") "png" "acceptance/" nil)
                                                                           (append (tel-of (in-dir fx (report-files) nil) "png" "report/" nil)
                                                                                   (list (list "fragmented-idat/photo1080_small_idat.png" "png" (sh/path-join fx "photo1080_small_idat.png"))
@@ -1962,7 +1963,7 @@
        (let* ((env (append (if (fx> (len dep-ov) 0) (list (cons "ALIEN_MEDIA_DEPS_DIR" dep-ov)) nil)
                            (if (fx> (len scc-ov) 0) (list (cons "ALIEN_MEDIA_SAN_CC" scc-ov)) nil)))
               (t0 (tools-of (or (sh/cwd) ".")))
-              (r (sh/exec-in-dir "." env (append (list (alien-run-of t0) "--lib-dir" "lib" "bench/media/run.aln") args) "")))
+              (r (sh/exec-in-dir "." env (append (list (alien-run-of t0) "--lib-dir" "lib" "--lib-dir" "tools/scripts" "--lib-dir" "tests/media" "bench/media/run.aln") args) "")))
          (if (fx> (len (at r 1)) 0) (print (s/trim (at r 1))) nil)
          (if (fx> (len (at r 2)) 0) (print-err (s/trim (at r 2))) nil)
          (at r 0)))

@@ -1,6 +1,6 @@
 ;;; Drive the dev WebSocket client, reload refusals and replay.
 
-(module slice_w_host_ops_c
+(module host_wire.slice_w_host_ops_c
   (export dev-init worker-init)
   (import web_bridge :as b)
 

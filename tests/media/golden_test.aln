@@ -10,6 +10,7 @@
 ;;; Run: build/alien --strict-types --caps io,fs --lib-dir lib --file tests/media/golden_test.aln --run main
 
 (import result :as res)
+(import golden_paths :as gp)
 (import image :as img)
 (import image_codec :as c)
 (import png :as png)
@@ -101,7 +102,7 @@
 
 ;; Returns "" when Alien reproduces the oracle decode, else a one-line reason.
 (def- check-golden ((g Golden)) -> str (!io !fs-ro)
-  (let ((raw (read-file (cat (golden-dir) (golden-file g)))))
+  (let ((raw (read-file (gp/golden-path (golden-file g)))))
     (match (decode-golden g raw)
       ((res/Err e) (cat (golden-file g) ": Alien rejected an oracle-accepted file: " e))
       ((res/Ok im)
@@ -172,7 +173,7 @@
     (let* ((g (car gs)))
       (if (not (equal (golden-kind g) "png"))
         (filters-of (cdr gs) acc)
-        (let* ((m (filter-mask (read-file (cat (golden-dir) (golden-file g)))))
+        (let* ((m (filter-mask (read-file (gp/golden-path (golden-file g)))))
                (forced (field-int (detail (golden-details g) "filter"))))
           (cond
             ((and (fx< m 0) (fx>= forced 0)) (cons -1 (golden-file g)))
@@ -316,9 +317,9 @@
 (def- deflate-labels ((gs (list Golden))) -> str (!fs-ro)
   (cond ((null gs) "")
         ((and (equal (golden-kind (car gs)) "png") (fx> (len (detail (golden-details (car gs)) "deflate")) 0)
-              (not (equal (deflate-label (read-file (cat (golden-dir) (golden-file (car gs))))) (detail (golden-details (car gs)) "deflate"))))
+              (not (equal (deflate-label (read-file (gp/golden-path (golden-file (car gs))))) (detail (golden-details (car gs)) "deflate"))))
          (cat (golden-file (car gs)) ": deflate label " (detail (golden-details (car gs)) "deflate") " differs from the file ("
-              (deflate-label (read-file (cat (golden-dir) (golden-file (car gs))))) ")"))
+              (deflate-label (read-file (gp/golden-path (golden-file (car gs))))) ")"))
         (t (deflate-labels (cdr gs)))))
 
 ;; True when some golden row's key label equals x exactly.
@@ -343,7 +344,7 @@
 
 ;; The total size of every golden file.
 (def- corpus-bytes ((gs (list Golden)) (n i64)) -> i64 (!fs-ro)
-  (if (null gs) n (corpus-bytes (cdr gs) (fx+ n (len (read-file (cat (golden-dir) (golden-file (car gs)))))))))
+  (if (null gs) n (corpus-bytes (cdr gs) (fx+ n (len (read-file (gp/golden-path (golden-file (car gs)))))))))
 
 ;; The coverage-critical files: (file sha256 transforms cache maxlen). Every VP8L vector is bound to the SHA-256 of its
 ;; bytes and to the transform, color-cache, and longest-code labels the bench oracle job derived from libwebp's own
@@ -376,7 +377,7 @@
   (cond ((null bs) (unbound-webp gs (bound-files)))
         ((not (listed gs (nth 0 (car bs)))) (cat "coverage: " (nth 0 (car bs)) " is missing from the manifest"))
         ((not (labels-match gs (car bs))) (cat "coverage: " (nth 0 (car bs)) "'s labels differ from those verified on its bytes"))
-        ((not (equal (hex-of (sha256 (read-file (cat (golden-dir) (nth 0 (car bs)))))) (nth 1 (car bs))))
+        ((not (equal (hex-of (sha256 (read-file (gp/golden-path (nth 0 (car bs)))))) (nth 1 (car bs))))
          (cat "coverage: " (nth 0 (car bs)) " differs from the bytes its labels were verified on"))
         (t (bound-ok gs (cdr bs)))))
 

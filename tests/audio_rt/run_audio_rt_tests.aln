@@ -1,8 +1,8 @@
-#!/usr/bin/env alien-run
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tools/scripts
 ;;; tests/audio_rt/run_audio_rt_tests.aln -- runner for the audio_rt suites and Lean gate (docs/ALIEN-AUDIO-DSP-DESIGN.md)
-;;; Usage: build/alien-run --lib-dir lib tests/audio_rt/run_audio_rt_tests.aln [--jobs N] [--filter SUBSTR]
+;;; Usage: build/alien-run --lib-dir lib --lib-dir tools/scripts tests/audio_rt/run_audio_rt_tests.aln [--jobs N] [--filter SUBSTR]
 ;;;          [--fast | --full] [--lean-only] [--require-lean]
-;;; Suites: the manifest below lists every tests/audio_rt/*_test.aln (an unlisted or missing suite fails the run).
+;;; Suites: the manifest below lists every *_test.aln under tests/audio_rt/ (an unlisted or missing suite fails the run).
 ;;; A pure suite runs its `main` with --caps none --strict-types -O2 and must print exactly 0; each runs in its own
 ;;; temporary directory, in parallel. Child [SKIP] lines are kept, and a run with skips is PASSED-WITH-SKIPS.
 ;;; Lean gate (section 6.4): the model must follow the source rules, declare every required theorem, and match the
@@ -17,6 +17,7 @@
 (import sh :as sh)
 (import str :as s)
 (import testkit :as tk)
+(import test_tree :as tt)
 (import audio_rt.cert :as cert)
 (import audio_rt.cert_emit :as ce)
 (import audio_rt.ir :as ir)
@@ -28,30 +29,30 @@
 
 ;; Pure suites run with --caps none --strict-types -O2; effect suites invoke host toolchains.
 (def- pure-suites () -> (list str)
-  (list "cert_test.aln" "ir_test.aln" "layout_test.aln" "bounds_test.aln" "check_test.aln" "work_test.aln"
-        "f32_exact_test.aln" "eval_test.aln" "sched_test.aln" "c11_test.aln" "lower_test.aln"
-        "voice_alloc_test.aln" "manifest_test.aln" "wasm_test.aln" "wasm_audit_test.aln" "w2_nodes_test.aln"
-        "xfade_feedback_test.aln" "a64_enc_test.aln" "a64_test.aln" "a64_audit_test.aln" "spectral_test.aln"
-        "vad_test.aln" "ns_test.aln" "voice2_test.aln" "opt_p21_test.aln" "x64_enc_test.aln" "x64_audit_test.aln"
+  (list "compiler/cert_test.aln" "compiler/ir_test.aln" "compiler/layout_test.aln" "compiler/bounds_test.aln" "compiler/check_test.aln" "compiler/work_test.aln"
+        "compiler/f32_exact_test.aln" "compiler/eval_test.aln" "compiler/sched_test.aln" "compiler/c11_test.aln" "compiler/lower_test.aln"
+        "dsp/voice_alloc_test.aln" "compiler/manifest_test.aln" "compiler/wasm_test.aln" "compiler/wasm_audit_test.aln" "compiler/w2_nodes_test.aln"
+        "compiler/xfade_feedback_test.aln" "compiler/a64_enc_test.aln" "compiler/a64_test.aln" "compiler/a64_audit_test.aln" "dsp/spectral_test.aln"
+        "dsp/vad_test.aln" "dsp/ns_test.aln" "dsp/voice2_test.aln" "opt_p21_test.aln" "compiler/x64_enc_test.aln" "compiler/x64_audit_test.aln"
         "rnn_vad_test.aln"))
 
 ;; Effectful suites (toolchain audits, differential oracles, web worklet gate, bench parity, and Linux RT harness).
 (def- effect-suites () -> (list str)
-  (list "c11_oracle_test.aln" "linux_rt_test.aln" "wasm_oracle_test.aln" "web_worklet_test.aln"
-        "bench_parity_test.aln" "bench_wasm_runner_test.aln" "a64_enc_clang_test.aln" "a64_oracle_test.aln" "a64_c11_audit_test.aln"
-        "native_shim_test.aln" "native_leaf_s_test.aln" "platform_cert_test.aln" "spectral_oracle_test.aln" "vad_parity_test.aln"
-        "ns_parity_test.aln" "voice2_parity_test.aln" "duplex_shim_test.aln" "fuzz_ir_test.aln"
-        "spatial_studio_test.aln" "x64_oracle_test.aln" "rnn_vad_parity_test.aln" "studio_test.aln" "cross_pillar_test.aln"
-        "synth_p3_test.aln" "x64_coff_test.aln" "plugin_shim_test.aln" "opus_test.aln" "opus_parity_test.aln" "rnnoise_test.aln" "rnnoise_parity_test.aln"))
+  (list "compiler/c11_oracle_test.aln" "linux_rt_test.aln" "wasm_oracle_test.aln" "web_worklet_test.aln"
+        "compiler/bench_parity_test.aln" "bench_wasm_runner_test.aln" "compiler/a64_enc_clang_test.aln" "compiler/a64_oracle_test.aln" "compiler/a64_c11_audit_test.aln"
+        "native_shim_test.aln" "native_leaf_s_test.aln" "platform_cert_test.aln" "dsp/spectral_oracle_test.aln" "dsp/vad_parity_test.aln"
+        "dsp/ns_parity_test.aln" "dsp/voice2_parity_test.aln" "duplex_shim_test.aln" "compiler/fuzz_ir_test.aln"
+        "studio/spatial_studio_test.aln" "compiler/x64_oracle_test.aln" "dsp/rnn_vad_parity_test.aln" "studio/studio_test.aln" "studio/cross_pillar_test.aln"
+        "studio/synth_p3_test.aln" "compiler/x64_coff_test.aln" "plugin_shim_test.aln" "opus_test.aln" "dsp/opus_parity_test.aln" "dsp/rnnoise_test.aln" "dsp/rnnoise_parity_test.aln"))
 
 ;; Heavy toolchain / million-quantum / upstream-comparator parity suites skipped only under `--fast`.
 (def- heavy-suites () -> (list str)
-  (list "web_worklet_test.aln" "bench_parity_test.aln" "bench_wasm_runner_test.aln" "a64_oracle_test.aln"
-        "x64_oracle_test.aln"
-        "vad_parity_test.aln" "ns_parity_test.aln" "voice2_parity_test.aln" "rnn_vad_parity_test.aln"
-        "rnnoise_parity_test.aln" "fuzz_ir_test.aln"))
+  (list "web_worklet_test.aln" "compiler/bench_parity_test.aln" "bench_wasm_runner_test.aln" "compiler/a64_oracle_test.aln"
+        "compiler/x64_oracle_test.aln"
+        "dsp/vad_parity_test.aln" "dsp/ns_parity_test.aln" "dsp/voice2_parity_test.aln" "dsp/rnn_vad_parity_test.aln"
+        "dsp/rnnoise_parity_test.aln" "compiler/fuzz_ir_test.aln"))
 
-;; The suite manifest: every tests/audio_rt/*_test.aln, in run order.
+;; The suite manifest: every *_test.aln under tests/audio_rt/, by path, in run order.
 (def- suites () -> (list str) (append (pure-suites) (effect-suites)))
 
 ;; Declare CLI options for the audio_rt test runner.
@@ -72,7 +73,7 @@
     (t (let ((p (sh/dirname dir)))
          (if (or (equal p dir) (equal p "")) nil (find-root p))))))
 
-;; The *_test.aln names in a directory listing that are not in the manifest.
+;; The *_test.aln paths in a listing that are not in the manifest.
 (def- unlisted ((names (list str)) (acc (list str))) -> (list str)
   (cond ((null names) (reverse acc))
         ((and (s/ends-with (car names) "_test.aln") (null (member (car names) (suites))))
@@ -95,9 +96,11 @@
          (eff (not (null (member name (effect-suites)))))
          (cli (not (null (member name (cli-suites)))))
          (fpath (sh/path-join root (cat "tests/audio_rt/" name)))
+         ;; Suites in folders import the shared helpers of tests/audio_rt/.
+         (libs (list "--lib-dir" (sh/path-join root "lib") "--lib-dir" (sh/path-join root "tests/audio_rt")))
          (base-cmd (if cli
-                     (list (sh/path-join root "build/alien-run") "--no-cache" "--lib-dir" (sh/path-join root "lib") fpath)
-                     (list (sh/path-join root "build/alien") "--lib-dir" (sh/path-join root "lib") "--file" fpath "--run" "main" "-O2")))
+                     (append (list (sh/path-join root "build/alien-run") "--no-cache") (append libs (list fpath)))
+                     (append (cons (sh/path-join root "build/alien") libs) (list "--file" fpath "--run" "main" "-O2"))))
          (cmd (if (or eff cli) base-cmd (append base-cmd (list "--caps" "none" "--strict-types"))))
          (env (list (cons "PATH" path-env) (cons "TMPDIR" dir) (cons "HOME" home)
                     (cons "ALIEN_AUDIO_RT_ROOT" root))))
@@ -159,7 +162,7 @@
   (cond ((null names) (reverse acc))
         ((and fast-only (not (null (member (car names) (heavy-suites)))))
          (select (cdr names) filt fast-only acc))
-        ((or (equal filt "") (s/contains (car names) filt))
+        ((or (equal filt "") (s/contains (sh/basename (car names)) filt))
          (select (cdr names) filt fast-only (cons (car names) acc)))
         (t (select (cdr names) filt fast-only acc))))
 
@@ -921,9 +924,11 @@
 ;; Run the manifest check, the suites (unless lean-only) and the Lean gate; returns the exit code.
 (def- run-all ((root str) (jobs i64) (filt str) (fast-only bool) (lean-only bool) (require-lean bool)) -> i64
     (!io !fs !fs-ro !exec !actors !try)
-  (let* ((orphans (unlisted (sys-readdir (sh/path-join root "tests/audio_rt")) nil))
+  (let* ((listing (tt/suites (sh/path-join root "tests/audio_rt") (lambda ((p str)) -> bool (s/ends-with p "_test.aln")) nil nil))
+         (orphans (unlisted (car listing) nil))
          (gone (missing root (suites) nil)))
     (cond
+      ((fx> (tt/report "audio_rt: tests/audio_rt" (cdr listing)) 0) 1)
       ((not (null orphans)) (progn (print-err (cat "[FAIL] audio_rt: suite not in the manifest: " (car orphans))) 1))
       ((not (null gone)) (progn (print-err (cat "[FAIL] audio_rt: manifest suite is missing: " (car gone))) 1))
       (t

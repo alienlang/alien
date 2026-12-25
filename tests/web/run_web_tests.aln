@@ -31,7 +31,7 @@
     ((equal dir (sh/dirname dir)) nil)
     (t (web-root (sh/dirname dir)))))
 
-;; Set per-suite timeouts around compilation and execution together.
+;; Set per-suite timeouts around compilation and execution together. A name is a path under tests/web/ without .aln.
 (def- aln-job-opt ((root str) (name str) (opt str) (flags (list str)) (entry str) (marker str) (env (? web-env)) (secs i64)) -> web-job
   (vec (vec (cat name ".aln" (if (equal opt "-O2") "" (cat " " opt))) marker)
        (append (list (sh/path-join root "build/alien") "--lib-dir" "lib" "--strict-types" opt)
@@ -49,7 +49,7 @@
 ;; Run the Battery 1 semantic regressions with and without the optimizer.
 (def- w7-pure-jobs ((root str) (names (list str))) -> (list web-job)
   (if (null names) nil
-    (let* ((name (car names)) (marker (cat "PASS " name)))
+    (let* ((name (car names)) (marker (cat "PASS " (sh/basename name))))
       (cons (pure-job root name marker)
         (cons (aln-job-opt root name "-O1" (list "--caps" "none") "main" marker nil 120)
           (w7-pure-jobs root (cdr names)))))))
@@ -63,34 +63,34 @@
 
 ;; Pure suites and the upload memory check (which only needs a procfs read).
 (def- pure-jobs ((root str)) -> (list web-job)
-  (append (w7-pure-jobs root (list "w7_http_cond_pure_test" "w7_compress_pure_test"
-                                 "w7_compress_req_pure_test" "w7_static_conformance_test"
-                                 "w8_brotli_pure_test" "w8_compress_stream_pure_test"
-                                 "w8_client_pure_test"))
-    (list (gc64k-pure-job root "w8_brotli_pure_test" "PASS w8_brotli_pure_test")
-        (gc64k-pure-job root "w8_compress_stream_pure_test" "PASS w8_compress_stream_pure_test")
-        (gc64k-pure-job root "w8_client_pure_test" "PASS w8_client_pure_test")
-        (pure-job root "pure_web_test" "42")
-        (pure-job root "auth_test" "0")
-        (pure-job root "otel_test" "0")
-        (pure-job root "openapi_oidc_test" "0")
+  (append (w7-pure-jobs root (list "pure/w7_http_cond_pure_test" "pure/w7_compress_pure_test"
+                                 "pure/w7_compress_req_pure_test" "pure/w7_static_conformance_test"
+                                 "pure/w8_brotli_pure_test" "pure/w8_compress_stream_pure_test"
+                                 "pure/w8_client_pure_test"))
+    (list (gc64k-pure-job root "pure/w8_brotli_pure_test" "PASS w8_brotli_pure_test")
+        (gc64k-pure-job root "pure/w8_compress_stream_pure_test" "PASS w8_compress_stream_pure_test")
+        (gc64k-pure-job root "pure/w8_client_pure_test" "PASS w8_client_pure_test")
+        (pure-job root "pure/pure_web_test" "42")
+        (pure-job root "pure/auth_test" "0")
+        (pure-job root "pure/otel_test" "0")
+        (pure-job root "pure/openapi_oidc_test" "0")
         (pure-job root "webhook_pure_test" "0")
-        (pure-job root "upload_test" "0")
-        (aln-job root "upload_mem_test" (list "--caps" "fs-ro") "main" "UPLOAD_MEM_OK grew_kib=" nil 120)
-        (aln-job root "am_web_ref_test" (list "--caps" "fs-ro,io") "main" "[PASS] am_web_ref_test:" nil 120)
-        (pure-job root "html_perf_test" "42")
-        (pure-job root "static_bundle_range_test" "0")
-        (pure-job root "fuzz_w7_hostile_test" "1500")
-        (pure-job root "fuzz_w8_hostile_test" "42")
-        (aln-job-opt root "fuzz_w8_hostile_test" "-O1" (list "--caps" "none") "main" "42" nil 120)
-        (gc64k-pure-job root "fuzz_w8_hostile_test" "42")
-        (pure-job root "w7_cache_ratelimit_pure_test" "0")
-        (aln-job-opt root "w7_cache_ratelimit_pure_test" "-O1" (list "--caps" "none") "main" "0" nil 120)
-        (aln-job root "h1_engine_test" (list "--caps" "try") "main" "PASS h1_engine_test" nil 120)
-        (aln-job-opt root "h1_engine_test" "-O1" (list "--caps" "try") "main" "PASS h1_engine_test" nil 120)
-        (aln-job root "h1_engine_test" (list "--caps" "try" "--gc-size" "65536") "main" "PASS h1_engine_test" nil 120)
+        (pure-job root "pure/upload_test" "0")
+        (aln-job root "pure/upload_mem_test" (list "--caps" "fs-ro") "main" "UPLOAD_MEM_OK grew_kib=" nil 120)
+        (aln-job root "pure/am_web_ref_test" (list "--caps" "fs-ro,io") "main" "[PASS] am_web_ref_test:" nil 120)
+        (pure-job root "pure/html_perf_test" "42")
+        (pure-job root "pure/static_bundle_range_test" "0")
+        (pure-job root "fuzz/fuzz_w7_hostile_test" "1500")
+        (pure-job root "fuzz/fuzz_w8_hostile_test" "42")
+        (aln-job-opt root "fuzz/fuzz_w8_hostile_test" "-O1" (list "--caps" "none") "main" "42" nil 120)
+        (gc64k-pure-job root "fuzz/fuzz_w8_hostile_test" "42")
+        (pure-job root "pure/w7_cache_ratelimit_pure_test" "0")
+        (aln-job-opt root "pure/w7_cache_ratelimit_pure_test" "-O1" (list "--caps" "none") "main" "0" nil 120)
+        (aln-job root "pure/h1_engine_test" (list "--caps" "try") "main" "PASS h1_engine_test" nil 120)
+        (aln-job-opt root "pure/h1_engine_test" "-O1" (list "--caps" "try") "main" "PASS h1_engine_test" nil 120)
+        (aln-job root "pure/h1_engine_test" (list "--caps" "try" "--gc-size" "65536") "main" "PASS h1_engine_test" nil 120)
         ;; The Autobahn suite throws on failure and returns a growing case count.
-        (pure-job root "fuzz_ws_autobahn_test" ""))))
+        (pure-job root "fuzz/fuzz_ws_autobahn_test" ""))))
 
 ;; Run the normal ACR regressions with the entrypoint each suite exports.
 (def- acr-job ((root str) (name str) (entry str) (marker str)) -> web-job
@@ -98,7 +98,7 @@
 
 ;; Keep live and timing-sensitive suites out of the parallel wave.
 (def- acr-jobs ((root str)) -> (list web-job)
-  (list (vec (vec "deploy_oss_playground_test.aln" "[PASS] deploy_oss_playground_test: all checks passed")
+  (list (vec (vec "gates/deploy_oss_playground_test.aln" "[PASS] deploy_oss_playground_test: all checks passed")
              (list (sh/path-join root "build/alien-run") "--lib-dir" "lib" "tests/web/gates/deploy_oss_playground_test.aln")
              nil root 180)
         ;; Benchmark runners of bench/web; prints [SKIP] for its live runs when Go is missing.
@@ -109,60 +109,60 @@
         (vec (vec "bench_playground_runner_test.aln" "PASS bench_playground_runner_test")
              (list (sh/path-join root "build/alien-run") "--lib-dir" "lib" "tests/web/bench_playground_runner_test.aln")
              nil root 600)
-        (aln-job root "w7_static_gates_test" (list "--caps" "fs-ro,exec") "main" "PASS w7_static_gates_test" nil 600)
-        (aln-job-opt root "w7_static_gates_test" "-O1" (list "--caps" "fs-ro,exec") "main-o1" "PASS w7_static_gates_test" nil 300)
-        (aln-job root "w8_verify_neg_test" (list "--caps" "io,fs,fs-ro,exec") "main" "PASS w8_verify_neg_test" nil 240)
-        (aln-job-opt root "w8_verify_neg_test" "-O1" (list "--caps" "io,fs,fs-ro,exec") "main" "PASS w8_verify_neg_test" nil 240)
-        (aln-job root "w8_static_gates_test" (list "--caps" "fs-ro") "main" "42" nil 120)
-        (acr-job root "acr_web_test" "main" "42")
-        (acr-job root "proxy_unified_test" "main" "PASS proxy_unified_test")
-        (acr-job root "w7_compress_acr_test" "main" "PASS w7_compress_acr_test")
-        (aln-job-opt root "w7_compress_acr_test" "-O1" (list "--acr") "main" "PASS w7_compress_acr_test" nil 120)
-        (acr-job root "w8_compress_acr_test" "main" "PASS w8_compress_acr_test")
-        (aln-job-opt root "w8_compress_acr_test" "-O1" (list "--acr") "main" "PASS w8_compress_acr_test" nil 180)
+        (aln-job root "gates/w7_static_gates_test" (list "--caps" "fs-ro,exec") "main" "PASS w7_static_gates_test" nil 600)
+        (aln-job-opt root "gates/w7_static_gates_test" "-O1" (list "--caps" "fs-ro,exec") "main-o1" "PASS w7_static_gates_test" nil 300)
+        (aln-job root "gates/w8_verify_neg_test" (list "--caps" "io,fs,fs-ro,exec") "main" "PASS w8_verify_neg_test" nil 240)
+        (aln-job-opt root "gates/w8_verify_neg_test" "-O1" (list "--caps" "io,fs,fs-ro,exec") "main" "PASS w8_verify_neg_test" nil 240)
+        (aln-job root "gates/w8_static_gates_test" (list "--caps" "fs-ro") "main" "42" nil 120)
+        (acr-job root "server/acr_web_test" "main" "42")
+        (acr-job root "server/proxy_unified_test" "main" "PASS proxy_unified_test")
+        (acr-job root "server/w7_compress_acr_test" "main" "PASS w7_compress_acr_test")
+        (aln-job-opt root "server/w7_compress_acr_test" "-O1" (list "--acr") "main" "PASS w7_compress_acr_test" nil 120)
+        (acr-job root "server/w8_compress_acr_test" "main" "PASS w8_compress_acr_test")
+        (aln-job-opt root "server/w8_compress_acr_test" "-O1" (list "--acr") "main" "PASS w8_compress_acr_test" nil 180)
         (acr-job root "w75_transport_rfc_test" "main" "PASS w75_transport_rfc_test")
         (aln-job-opt root "w75_transport_rfc_test" "-O1" (list "--acr") "main" "PASS w75_transport_rfc_test" nil 180)
-        (acr-job root "w8_pool_ex_acr_test" "main" "PASS w8_pool_ex_acr_test")
+        (acr-job root "server/w8_pool_ex_acr_test" "main" "PASS w8_pool_ex_acr_test")
         ;; Real-browser AlienLive checks; prints [SKIP] w8_browser_test: headless browser not found when none is on PATH.
-        (aln-job root "w8_browser_test" nil "main" "PASS w8_browser_test" nil 120)
-        (aln-job-opt root "w8_pool_ex_acr_test" "-O1" (list "--acr") "main" "PASS w8_pool_ex_acr_test" nil 120)
-        (aln-job root "w8_client_acr_test" (list "--acr") "main" "PASS w8_client_acr_test"
+        (aln-job root "server/w8_browser_test" nil "main" "PASS w8_browser_test" nil 120)
+        (aln-job-opt root "server/w8_pool_ex_acr_test" "-O1" (list "--acr") "main" "PASS w8_pool_ex_acr_test" nil 120)
+        (aln-job root "server/w8_client_acr_test" (list "--acr") "main" "PASS w8_client_acr_test"
           (list (cons "ALIEN_WEB_CLIENT_ALLOW_LOOPBACK_TEST" "1")) 120)
-        (aln-job-opt root "w8_client_acr_test" "-O1" (list "--acr") "main" "PASS w8_client_acr_test"
+        (aln-job-opt root "server/w8_client_acr_test" "-O1" (list "--acr") "main" "PASS w8_client_acr_test"
           (list (cons "ALIEN_WEB_CLIENT_ALLOW_LOOPBACK_TEST" "1")) 120)
-        (aln-job root "w8_client_acr_test" (list "--acr") "main-no-env" "0"
+        (aln-job root "server/w8_client_acr_test" (list "--acr") "main-no-env" "0"
           (list (cons "ALIEN_WEB_CLIENT_ALLOW_LOOPBACK_TEST" "0")) 120)
-        (acr-job root "w7_cache_ratelimit_acr_test" "main" "0")
-        (aln-job-opt root "w7_cache_ratelimit_acr_test" "-O1" (list "--acr") "main" "0" nil 120)
-        (acr-job root "ws_devhost_test" "main" "0")
-        (aln-job root "webhook_acr_test" (list "--acr") "main" "PASS webhook_acr_test"
+        (acr-job root "server/w7_cache_ratelimit_acr_test" "main" "0")
+        (aln-job-opt root "server/w7_cache_ratelimit_acr_test" "-O1" (list "--acr") "main" "0" nil 120)
+        (acr-job root "server/ws_devhost_test" "main" "0")
+        (aln-job root "server/webhook_acr_test" (list "--acr") "main" "PASS webhook_acr_test"
           (list (cons "ALIEN_WEBHOOK_ALLOW_LOOPBACK_TEST" "1")) 120)
-        (aln-job root "webhook_acr_test" (list "--acr") "main-no-env" "0"
+        (aln-job root "server/webhook_acr_test" (list "--acr") "main-no-env" "0"
           (list (cons "ALIEN_WEBHOOK_ALLOW_LOOPBACK_TEST" "0")) 120)
-        (acr-job root "h3_server_test" "xa-cli-main" "PASS h3_server_test:")
+        (acr-job root "server/h3_server_test" "xa-cli-main" "PASS h3_server_test:")
         (acr-job root "tls_perf_test" "xa-cli-main" "")
-        (acr-job root "data_perf_test" "main" "42")
-        (acr-job root "cdc_perf_test" "main" "42")
-        (acr-job root "perf_http_alnr_test" "main" "PASS: HTTP/1.1 and ALNR buffered pipelines")
-        (acr-job root "slice_w_dev_reload_test" "main" "slice_w_dev_reload_test: ALL PASS")
-        (acr-job root "r101_web_typing_regress_test" "xa-cli-main" "PASS r101_web_typing_regress_test:")
-        (acr-job root "r101_h3_target_regress_test" "xa-cli-main" "PASS r101_h3_target_regress_test:")
-        (acr-job root "r101_cdc_columns_regress_test" "main" "42")
-        (acr-job root "r103_cdc_evict_regress_test" "main" "42")
-        (acr-job root "fuzz_ws_html_builder_test" "main" "PASS: WebSocket, SSE, HTML and socket lifecycle")
-        (acr-job root "fuzz_wave5_adversarial_test" "main" "PASS fuzz_wave5_adversarial_test")
-        (acr-job root "fuzz_w7_adversarial_test" "main" "PASS fuzz_w7_adversarial_test")
-        (aln-job-opt root "fuzz_w7_adversarial_test" "-O1" (list "--acr") "main" "PASS fuzz_w7_adversarial_test" nil 120)
-        (aln-job root "fuzz_webhook_adversarial_test" (list "--acr") "main" "PASS fuzz_webhook_adversarial_test"
+        (acr-job root "server/data_perf_test" "main" "42")
+        (acr-job root "server/cdc_perf_test" "main" "42")
+        (acr-job root "server/perf_http_alnr_test" "main" "PASS: HTTP/1.1 and ALNR buffered pipelines")
+        (acr-job root "server/slice_w_dev_reload_test" "main" "slice_w_dev_reload_test: ALL PASS")
+        (acr-job root "server/r101_web_typing_regress_test" "xa-cli-main" "PASS r101_web_typing_regress_test:")
+        (acr-job root "server/r101_h3_target_regress_test" "xa-cli-main" "PASS r101_h3_target_regress_test:")
+        (acr-job root "server/r101_cdc_columns_regress_test" "main" "42")
+        (acr-job root "server/r103_cdc_evict_regress_test" "main" "42")
+        (acr-job root "fuzz/fuzz_ws_html_builder_test" "main" "PASS: WebSocket, SSE, HTML and socket lifecycle")
+        (acr-job root "fuzz/fuzz_wave5_adversarial_test" "main" "PASS fuzz_wave5_adversarial_test")
+        (acr-job root "fuzz/fuzz_w7_adversarial_test" "main" "PASS fuzz_w7_adversarial_test")
+        (aln-job-opt root "fuzz/fuzz_w7_adversarial_test" "-O1" (list "--acr") "main" "PASS fuzz_w7_adversarial_test" nil 120)
+        (aln-job root "fuzz/fuzz_webhook_adversarial_test" (list "--acr") "main" "PASS fuzz_webhook_adversarial_test"
           (list (cons "ALIEN_WEBHOOK_ALLOW_LOOPBACK_TEST" "1")) 120)
-        (aln-job root "dst_chaos_test" (list "--acr") "main" "42" (list (cons "ALIEN_ACR_SIM_SEED" "1")) 120)))
+        (aln-job root "server/dst_chaos_test" (list "--acr") "main" "42" (list (cons "ALIEN_ACR_SIM_SEED" "1")) 120)))
 
 ;; Full mode adds the longer fuzzers and pins the full 20-workload DST sweep.
 (def- full-jobs ((root str)) -> (list web-job)
-  (list (pure-job root "fuzz_proto_huff_test" "42")
+  (list (pure-job root "fuzz/fuzz_proto_huff_test" "42")
         (aln-job root "fuzz_smuggling_test" (list "--acr") "main" "42" nil 240)
-        (aln-job root "fuzz_http_diff_test" (list "--acr") "xa-cli-main" "[PASS] fuzz_http_diff:" nil 180)
-        (aln-job root "dst_stress_20seed_test" (list "--acr") "main" "ALL DST 20-SEED STRESS TESTS PASSED (20 seeds)"
+        (aln-job root "fuzz/fuzz_http_diff_test" (list "--acr") "xa-cli-main" "[PASS] fuzz_http_diff:" nil 180)
+        (aln-job root "server/dst_stress_20seed_test" (list "--acr") "main" "ALL DST 20-SEED STRESS TESTS PASSED (20 seeds)"
                  (list (cons "ALIEN_ACR_SIM_SEED" "1") (cons "DST_ROUNDS" "20")) 240)))
 
 ;; Build and own the server within the timed command's process group, including on client failure.

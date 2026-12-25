@@ -3,8 +3,8 @@
 ;;; runtime_params pins, MLX 256-token capacity, ExecuTorch delegate qualification, and Light/Dark
 ;;; 386-wide responsive SVG cards (docs/ALIEN-ML-MOBILE-BENCH-DESIGN.md, Sections 3.1, 3.2.4, and 4).
 
-(module mlm_bench_fx_pairing
-  (import mlm_bench_fx_base :as fb)
+(module bench_fx.mlm_bench_fx_pairing
+  (import bench_fx.mlm_bench_fx_base :as fb)
   (import sh :as sh)
   (import sjson :as sj)
   (import str :as s)

@@ -1,5 +1,6 @@
 #!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tools/scripts
-;;; tests/db_mobile/run_db_mobile_tests.aln -- Parallel runner for the AlienDB Mobile suites in tests/db_mobile/
+;;; tests/db_mobile/run_db_mobile_tests.aln -- Parallel runner for the AlienDB Mobile suites in tests/db_mobile/ and its
+;;; folders. Suites of one folder run in parallel, folders one after another.
 ;;; Usage: build/alien-run --lib-dir lib --lib-dir tools/scripts tests/db_mobile/run_db_mobile_tests.aln [--jobs N] [--filter S] [--no-wasm]
 ;;;        [--require-lean]
 ;;; The suite rules (pure versus shebang script suites, per-suite temporary directories, fail-closed result checks,
@@ -10,6 +11,7 @@
 (import sh :as sh)
 (import str :as s)
 (import testkit :as tk)
+(import test_tree :as tt)
 (import suite_runner :as sr)
 
 ;; Declare CLI options for the AlienDB Mobile test runner.
@@ -43,14 +45,30 @@
     (if (not (equal (at r 2) "")) (print-err (s/rstrip-nl (at r 2))) 0)
     (at r 0)))
 
-;; File name of the Lean semantic mutant suite, which runs as its own job after the directory's *_test.aln suites.
+;; File name of the Lean semantic mutant suite, which runs as its own job after the *_test.aln suites.
 (def- lean-suite () -> str "db_mobile_lean_mutants_suite.aln")
 
-;; True when a *_test.aln file of the directory matches the filter.
-(def- any-suite? ((names (list str)) (filt str)) -> bool
-  (and (pairp names)
-       (or (and (s/ends-with (car names) "_test.aln") (or (equal filt "") (s/contains (car names) filt)))
-           (any-suite? (cdr names) filt))))
+;; The folders under tests/db_mobile that hold shared drivers and data but no suite.
+(def- support-folders () -> (list str) (list "c_core" "playground" "web_sdk"))
+
+;; The set of the folders ("" for tests/db_mobile itself) of the suite paths whose file name contains filt.
+(def- matching-folders ((paths (list str)) (filt str) (acc (map str bool))) -> (map str bool)
+  (if (null paths)
+    acc
+    (let* ((p (car paths)) (hit (or (equal filt "") (s/contains (sh/basename p) filt))))
+      (matching-folders (cdr paths) filt (if hit (put acc (if (s/contains p "/") (sh/dirname p) "") t) acc)))))
+
+;; Run the suites of every folder in turn, natively or as wasm32 programs, and return the first nonzero exit code (0 when
+;; all pass). A failing folder does not stop the later ones.
+(def- run-folders ((root str) (folders (list str)) (wasm? bool) (filt str) (jobs i64) (flags (list str)) (rc i64)) -> i64
+    (!io !fs !fs-ro !exec !actors !try)
+  (if (null folders)
+    rc
+    (let* ((sub (car folders))
+           (dir (if (equal sub "") "tests/db_mobile" (cat "tests/db_mobile/" sub)))
+           (label (cat "AlienDB Mobile" (if (equal sub "") "" (cat " " sub)) (if wasm? " (wasm32)" "")))
+           (r (if wasm? (sr/run-wasm-suite-dir root dir label filt jobs flags) (sr/run-suite-dir root dir label filt jobs flags))))
+      (run-folders root (cdr folders) wasm? filt jobs flags (if (fx= rc 0) r rc)))))
 
 ;; Value of the `KEY=digits` field in a summary line, or "" when it is missing or not a number.
 (def- field ((line str) (key str)) -> str
@@ -103,8 +121,14 @@
   (let* ((flags (list "-O2" "--caps" "none" "--strict-types")) (filt (get opts "filter")) (jobs (get opts "jobs"))
          (need (or (get opts "require-lean") (equal (sh/getenv "ALIEN_REQUIRE_LEAN") "1")))
          (lean-p (or (equal filt "") (s/contains (lean-suite) filt)))
-         (lean-only (and lean-p (not (any-suite? (sys-readdir (sh/path-join root "tests/db_mobile")) filt))))
-         (native (if lean-only 0 (sr/run-suite-dir root "tests/db_mobile" "AlienDB Mobile" filt jobs flags)))
+         (listing (tt/suites (sh/path-join root "tests/db_mobile") (lambda ((p str)) -> bool (s/ends-with p "_test.aln"))
+                             (support-folders) nil))
+         (broken (tt/report "AlienDB Mobile: tests/db_mobile" (cdr listing)))
+         (found (s/sort-strings (map-keys (matching-folders (car listing) filt (make-map)))))
+         (lean-only (and lean-p (null found)))
+         ;; Without a match, the runner of the directory itself reports the failure.
+         (folders (if (null found) (list "") found))
+         (native (cond ((fx> broken 0) 1) (lean-only 0) (t (run-folders root folders nil filt jobs flags 0))))
          (mutants (if (and (fx= native 0) lean-p) (run-lean-job root jobs need) 0)))
     (cond
       ((not (fx= native 0)) native)
@@ -112,7 +136,7 @@
       ((or lean-only (null (sh/sys-which "timeout"))) 0)
       (native-only
        (progn (print (cat "[SKIP] AlienDB Mobile (wasm32): skipped by " (if (get opts "fast") "--fast" "--no-wasm"))) 0))
-      (t (sr/run-wasm-suite-dir root "tests/db_mobile" "AlienDB Mobile (wasm32)" filt jobs flags)))))
+      (t (run-folders root folders t filt jobs flags 0)))))
 
 ;; CLI entrypoint: resolve the checkout from the selected script first (the working directory only as a fallback).
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !actors !try)

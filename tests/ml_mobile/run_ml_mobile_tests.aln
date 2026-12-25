@@ -1,4 +1,4 @@
-#!/usr/bin/env alien-run
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tools/scripts
 ;;; tests/ml_mobile/run_ml_mobile_tests.aln -- the ml_mobile domain runner (docs/ALIEN-ML-MOBILE-DESIGN.md,
 ;;; Section 10.2). It checks tests/ml_mobile/manifest.txt against the files on disk, runs every registered
 ;;; suite as its own child process through sh/run-parallel, each in its own scratch directory, prints every
@@ -8,6 +8,7 @@
 
 (import sh :as sh)
 (import str :as s)
+(import test_tree :as tt)
 
 ;; The suites this runner implements, in report order; the manifest's suites: line must list exactly these.
 (def- suite-ids () -> (list str)
@@ -161,26 +162,19 @@
 (def- owned-dirs () -> (list str)
   (list "lib/ml_mobile" "ext/ml_mobile" "tests/ml_mobile" "bench/ml_mobile" "bench/verify/ml_mobile" "examples/ml_mobile"))
 
-;; Recursively collect the relative paths of the regular files under abs-dir, skipping dot entries.
-(def- walk-entries ((abs-dir str) (rel str) (entries (list str)) (acc (list str))) -> (list str) !fs-ro
-  (if (null entries)
-    acc
-    (let* ((e (car entries))
-           (child-abs (sh/path-join abs-dir e))
-           (child-rel (cat rel (cat "/" e))))
-      (cond
-        ((or (equal e ".") (equal e "..")) (walk-entries abs-dir rel (cdr entries) acc))
-        ((sh/dir-p child-abs)
-         (walk-entries abs-dir rel (cdr entries) (walk-entries child-abs child-rel (sys-readdir child-abs) acc)))
-        (t (walk-entries abs-dir rel (cdr entries) (cons child-rel acc)))))))
+;; Prepend dir to each path.
+(def- under ((dir str) (fs (list str))) -> (list str)
+  (if (null fs) nil (cons (sh/path-join dir (car fs)) (under dir (cdr fs)))))
 
-;; The sorted relative paths of every file under the given directories (absent directories add none).
-(def- walk-dirs ((dirs (list str))) -> (list str) !fs-ro
+;; The sorted relative paths of every file under the given directories. Raises on anything it cannot list, so a skipped
+;; folder never passes the fmt, size or pure suite.
+(def- walk-dirs ((dirs (list str))) -> (list str) (!fs-ro !try)
   (if (null dirs)
     nil
-    (s/sort-strings
-      (append (if (sh/dir-p (car dirs)) (walk-entries (car dirs) (car dirs) (sys-readdir (car dirs)) nil) nil)
-              (walk-dirs (cdr dirs))))))
+    (let ((w (tt/walk (car dirs))))
+      (if (null (cdr w))
+        (s/sort-strings (append (under (car dirs) (car w)) (walk-dirs (cdr dirs))))
+        (error (cat "[FAIL] cannot list " (car dirs) ": " (string-join (cdr w) "; ")))))))
 
 ;; Keep the paths with the given suffix.
 (def- with-suffix ((paths (list str)) (suffix str)) -> (list str)
@@ -207,7 +201,7 @@
         "lib/ml_mobile_tok_native.aln" "lib/ml_mobile_xxh64_native.aln"))
 
 ;; Build the verification-only contracts just as strictly as the runtime and benchmark modules.
-(def- run-pure ((dir str)) -> i64 (!io !fs-ro !exec)
+(def- run-pure ((dir str)) -> i64 (!io !fs-ro !exec !try)
   (let* ((lib-mods (append (with-suffix (walk-dirs (list "lib/ml_mobile")) ".aln")
                            (flat-modules)))
          (bench-mods (keep-bench-pure (with-suffix (walk-dirs (list "bench/ml_mobile")) ".aln"))))
@@ -295,7 +289,7 @@
         (progn (print-err (cat "[FAIL] strict build " (cat m (cat ": " (at r 2))))) (pure-loop (cdr mods) dir (fx+ fails 1)))))))
 
 ;; The fmt suite: alien-fmt --check on every .aln this program owns. Returns the failure count.
-(def- run-fmt () -> i64 (!io !fs-ro !exec)
+(def- run-fmt () -> i64 (!io !fs-ro !exec !try)
   (if (not (sh/exec-p "build/alien-fmt"))
     (progn (print "[SKIP] alien-fmt --check: build/alien-fmt not found") 0)
     (let* ((files (append (with-suffix (walk-dirs (owned-dirs)) ".aln")
@@ -567,7 +561,7 @@
 
 ;; The size suite over every owned source (lib/ function caps are Phase 0's), after its canaries. Returns the
 ;; failure count.
-(def- run-size ((dir str)) -> i64 (!io !fs !fs-ro)
+(def- run-size ((dir str)) -> i64 (!io !fs !fs-ro !try)
   (let* ((canary-fails (size-canaries dir))
          (files (append (flat-modules)
                         (walk-dirs (owned-dirs))))
@@ -584,7 +578,7 @@
   (if (null paths) fails (size-loop (cdr paths) (fx+ fails (check-size (car paths))))))
 
 ;; Run one in-process suite; its failure count becomes the exit status (1 on any failure).
-(def- run-suite ((id str) (dir str)) -> i64 (!io !fs !fs-ro !exec)
+(def- run-suite ((id str) (dir str)) -> i64 (!io !fs !fs-ro !exec !try)
   (let* ((_ (sh/mkdir-p dir))
          (fails (cond
                  ((equal id "manifest") (run-manifest))

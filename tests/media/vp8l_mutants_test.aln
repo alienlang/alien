@@ -7,6 +7,7 @@
 ;;; Run: build/alien --strict-types --caps io,fs --lib-dir lib --file tests/media/vp8l_mutants_test.aln --run main
 
 (import result :as res)
+(import golden_paths :as gp)
 (import image :as img)
 (import media_mutant_helpers :as mh)
 (import webp_lossless :as webp)
@@ -138,7 +139,7 @@
   (cond
     ((null vs) (cons (list (str (nth 0 acc)) (str (nth 1 acc)) (str (nth 2 acc)) "") lines))
     ((fx> mode 3) (limit-cases (cdr vs) (cdr labs) 0 acc lines))
-    (t (let* ((src (read-file (cat (mh/golden-dir) (nth 0 (car vs))))) (r (webp/webp-lossless-decode (table-limit src (car labs) mode)))
+    (t (let* ((src (read-file (gp/golden-path (nth 0 (car vs))))) (r (webp/webp-lossless-decode (table-limit src (car labs) mode)))
               (why (limit-outcome mode r)) (ln (cat "limit " (nth 0 (car vs)) "." (str mode) " " (mh/outcome-line 0 r))))
          (if (fx> (len why) 0)
            (cons (list "0" "0" "0" (cat (nth 0 (car vs)) " mode " (str mode) ": " why)) lines)

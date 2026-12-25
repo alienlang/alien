@@ -1,0 +1,17 @@
+;;; tests/media/golden_paths.aln -- Where the golden media vectors of tests/data/media live
+
+(module golden_paths
+  (export golden-dir golden-rel golden-path)
+
+  ;; The golden vector directory.
+  (def golden-dir () -> str "tests/data/media/")
+
+  ;; The path of a golden manifest file under the golden directory: the PNG format matrix and the per-filter PNGs have a
+  ;; folder each, everything else is at the top.
+  (def golden-rel ((name str)) -> str
+    (cond ((string-eq-at name 0 "png_ct") (cat "png_formats/" name))
+          ((string-eq-at name 0 "png_filter_") (cat "png_filters/" name))
+          (t name)))
+
+  ;; The repository path of a golden manifest file.
+  (def golden-path ((name str)) -> str (cat (golden-dir) (golden-rel name))))

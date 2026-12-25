@@ -38,7 +38,7 @@ bytes across a bounds-checked bridge (disjoint input/output spans, temporary spa
 as one thin SDK / DOM call (synchronous ops resume in the same turn, and any step that is not exactly `{s, op}` or
 `{done}` fails closed), and applies patches through one fail-closed `buildTree` (per-namespace HTML and SVG tag
 allowlists, per-tag attribute allowlists, no `on*`, `style`, `srcdoc`, or `javascript:` / `vbscript:` / `data:` values,
-and text never parsed as HTML). `tests/db_mobile/playground_{core,ctrl}_suite.aln` check the pure modules natively,
+and text never parsed as HTML). `tests/db_mobile/playground/playground_{core,ctrl}_suite.aln` check the pure modules natively,
 driving every step machine and action script with scripted op results.
 
 ## Live Panels

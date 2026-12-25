@@ -1,7 +1,7 @@
 /* Minimal C++17 parameterized fl_ftz MSL shader bridge for Pure-Alien rt_msl_ftz_emu.aln.
  * Instantiates verbatim MSL_FILE with binary32 replaced by FtzF32 governed by the 5-tuple config. */
 #define MSL_BRIDGE_COMMON_IMPL 1
-#include "msl_tg_rt.h"
+#include "msl/msl_tg_rt.h"
 #include <type_traits>
 
 namespace ftz_rt {

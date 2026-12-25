@@ -456,7 +456,7 @@
                     "account_events_10k" "engagement_events_40k" "recsys_pretrained" "alienpic_agent_llm_q8")))
          (_ (check-no-sealed-packs (sys-readdir (sh/path-join dist "packs"))))
          (_ (chk (sh/file-p (sh/path-join root "tests/web/alienpic_data/alienpic_ml_sealed_test.alndw"))
-                 "Offline sealed test pack must exist in tests/web/"))
+                 "Offline sealed test pack must exist in tests/web/alienpic_data/"))
          (_ (check-files-exist (sh/path-join dist "assets/brand")
               (list "alien-lockup-dark.svg" "alien-lockup-light.svg"
                     "alien-web-icon.svg" "alien-web-icon-dark.svg"

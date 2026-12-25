@@ -7,8 +7,8 @@
 ;;; exact K \ {schedule} decode join, status=stale, and identical-engine lock
 ;;; (docs/ALIEN-ML-MOBILE-BENCH-DESIGN.md, Sections 3.5 & 4).
 
-(module mlm_bench_fx_cohorts
-  (import mlm_bench_fx_base :as fb)
+(module bench_fx.mlm_bench_fx_cohorts
+  (import bench_fx.mlm_bench_fx_base :as fb)
   (import sh :as sh)
   (import sjson :as sj)
   (export run-cohort-and-exec-fixtures)
