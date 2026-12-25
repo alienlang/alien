@@ -3,8 +3,8 @@
 ;;;   1. --check-contracts, 2. --trace <fn>|'*', 3. --profile / --profile-json / ALIEN_PROFILE_JSON=1 (incl. >=160-fn
 ;;;      fused parallel builds and JSON symbol escaping), 4. runtime CLI driver flags (--aln-manifest, REPL,
 ;;;      --format-program, --compile-daemon xa-daemon-* hooks, unknown/invalid flag exit 2), 5. x86-64 XAO via
-;;;      alien-link / --xao-cache (incl. the whole compiler linked through XAO), 6. stage0_vm.c --bootstrap-entry and
-;;;      the in-VM defmacro expander,
+;;;      alien-link / --xao-cache (tests/multi_target/compiler_fast_xao_test.aln links the whole compiler),
+;;;   6. stage0_vm.c --bootstrap-entry and the in-VM defmacro expander,
 ;;;   7. the warm AF_UNIX daemon: `--fast` served byte-identically to cold builds, protocol refusals, and --daemon-dir
 ;;;      symlink guards.
 ;;; AArch64 runs need qemu-aarch64 and the stage0_vm.c checks need cc; each prints [SKIP] when its tool is missing.
@@ -626,30 +626,6 @@
     ((equal (car xs) (car (cdr xs))) (dup-names (cdr xs) (if (and (pairp acc) (equal (car acc) (car xs))) acc (cons (car xs) acc))))
     (t (dup-names (cdr xs) acc))))
 
-;; Read the module list from Makefile `COMPILER_MODULES := $(addprefix src/,...)` or `$(addprefix src/xa_,...)`.
-(def- compiler-modules (repo) (!fs-ro !try)
-  (let ((hit (find-modules-line (s/split-lines (sh/read-file-or (sh/path-join repo "Makefile") "")))))
-    (if (null hit)
-      nil
-      (let* ((i-xa (s/index-of hit "src/xa_,"))
-             (i-s (s/index-of hit "src/,"))
-             (en (s/last-index-of hit ")")))
-        (cond
-          ((fx>= i-xa 0) (map-src-pfx (s/split-ws (sub hit (fx+ i-xa 8) en)) "src/xa_" nil))
-          ((fx>= i-s 0) (map-src-pfx (s/split-ws (sub hit (fx+ i-s 5) en)) "src/" nil))
-          (t nil))))))
-
-;; Find the `COMPILER_MODULES :=` line among Makefile lines.
-(def- find-modules-line (lines)
-  (cond
-    ((null lines) nil)
-    ((s/starts-with (car lines) "COMPILER_MODULES :=") (car lines))
-    (t (find-modules-line (cdr lines)))))
-
-;; Prefix each module entry with `pfx`.
-(def- map-src-pfx (xs pfx acc)
-  (if (null xs) (reverse acc) (map-src-pfx (cdr xs) pfx (cons (cat pfx (car xs)) acc))))
-
 ;; Run section 5 checks on the shared private cache.
 (def- section-xao (ctx fail) (!io !fs !exec !try)
   (let* ((w (ctx-w ctx))
@@ -747,32 +723,8 @@
          (f8 (chk (and (not (fx= (at rc1 0) 0)) (not (fx= (at rc2 0) 0))
                        (s/contains (both rc1) "Invalid --target") (s/contains (both rc2) "Unknown argument: --backend"))
                   "alien-link rejects an unknown --target and the removed --backend flag"
-                  (cat (both rc1) (both rc2)) f7b))
-         (f8b (check-xao-bt-suite ctx cache f8))
-         (mods (compiler-modules repo)))
-    (if (null mods)
-      (chk nil "read COMPILER_MODULES from Makefile" "" f8b)
-      (let* ((cman (wpath ctx "compiler.manifest"))
-             (_wc (write-file cman (s/join-nonempty (map-join-repo repo mods nil) "\n")))
-             (fast (wpath ctx "alien-compiler-fast-air"))
-             (rf (run (list link "--compiler" comp "--cache-dir" cache "--workers" "4"
-                            "--manifest" cman "--out-elf" fast)))
-             (hf (wpath ctx "hello_from_fast_air"))
-             (rh (if (fx= (at rf 0) 0)
-                   (run (list fast "--call" "xa-compile-air-m4b-elf-packed" "--aln-file-arg" hello "--out-elf" hf))
-                   rf))
-             (oh (if (fx= (at rh 0) 0) (run (list hf "--call" "demo")) rh)))
-        (chk (and (fx= (at oh 0) 0) (equal (at oh 1) (at oh-e 1)))
-             (cat "whole compiler (" (str (list-count mods 0)) " modules) linked via XAO7 compiles and runs hello_pure demo")
-             (cat (both rf) (both rh) (both oh)) f8b)))))
-
-;; Prefix each repository-relative module path with the repository root, one per manifest line.
-(def- map-join-repo (repo xs acc)
-  (if (null xs) (reverse acc) (map-join-repo repo (cdr xs) (cons (sh/path-join repo (car xs)) acc))))
-
-;; Count list elements without relying on compiler-internal helpers.
-(def- list-count (xs n)
-  (if (null xs) n (list-count (cdr xs) (fx+ n 1))))
+                  (cat (both rc1) (both rc2)) f7b)))
+    (check-xao-bt-suite ctx cache f8)))
 
 ;; ============================================================================
 ;; Section 6: tools/bootstrap/stage0_vm.c --bootstrap-entry / ALIEN_BOOTSTRAP_ENTRY
