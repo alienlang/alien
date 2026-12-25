@@ -20,8 +20,7 @@
           eval-relu-flat eval-silu-flat eval-unary-flat flat-mm-args
           to-int normalize-scalar eval-gather-loop concat-outer-loop eval-tril-mask-loop)
 
-  ;; Constructors, capture and both validation paths derive the same hint from checked shapes.
-  ;; Bound each factor before multiplying and divide the vector budget across batches first.
+  ;; Constructors, capture and both validation paths derive the same hint from checked shapes. Bound each factor before multiplying and divide the vector budget across batches first.
   (def flat-mm-args ((op sym) (odt sym) (sa any) (sb any) (osh any)) -> any
     (let* ((batched (eq op 'bmm)) (rank (if batched 3 2)))
       (if (and (or batched (eq op 'matmul)) (or (eq odt 'f32) (eq odt 'f64))
@@ -149,8 +148,7 @@
              (nv (eval-cast-flt dt (f64* dv scale))))
         (eval-scale-row dst-off scale dt (fx+ j 1) d (pvec-set dst (fx+ dst-off j) nv)))))
 
-  ;; Rejects a first CSR offset outside [0, l] as the runtime does, which also covers B = 0 where
-  ;; no per-bag check runs.
+  ;; Rejects a first CSR offset outside [0, l] as the runtime does, which also covers B = 0 where no per-bag check runs.
   (def- eval-check-first-offset ((opv any) (l i64) (who str)) -> bool
     (let ((o0 (pure-buf-ref opv 0)))
       (if (or (not (fixnump o0)) (fx< o0 0) (fx> o0 l))
@@ -372,8 +370,7 @@
               (dst1 (eval-argsort-write sorted base 0 inner dst)))
          (eval-argsort-loop pv o outer (fx+ inr 1) inner alen dt desc-p dst1)))))
 
-  ;; Binary search bucket index for one scalar x against sorted boundaries bpv.
-  ;; Floats use torch's negated compares (go right iff not (b > x) / not (b >= x)) so NaN boundaries match torch.bucketize.
+  ;; Binary search bucket index for one scalar x against sorted boundaries bpv. Floats use torch's negated compares (go right iff not (b > x) / not (b >= x)) so NaN boundaries match torch.bucketize.
   (def- eval-bsearch ((x any) (bpv any) (lo i64) (hi i64) (dt sym) (right-p bool)) -> i64
     (if (fx>= lo hi)
       lo
@@ -421,8 +418,7 @@
       ((fx= norm-mode 1) (if (fx> lb 0) (f64/ 1.0 (f64 lb)) 0.0))
       (t 1.0)))
 
-  ;; Returns the bias row offset for (b, h): h * (2*max_S - 1) for Toeplitz (bias-h 1|H), or the
-  ;; dense (Bb, Hb, max_S, max_S) slice start encoded as -(start) - 1 for dense codes bias-h < 0.
+  ;; Returns the bias row offset for (b, h): h * (2*max_S - 1) for Toeplitz (bias-h 1|H), or the dense (Bb, Hb, max_S, max_S) slice start encoded as -(start) - 1 for dense codes bias-h < 0.
   (def- eval-hstu-bias-row-off ((bias-h i64) (b i64) (h i64) (nh i64) (max-s i64) (blen i64)) -> i64
     (if (fx< bias-h 0)
       (let* ((code (fx- (fx- 0 bias-h) 1))
@@ -511,8 +507,7 @@
              (u (if (< m 0) (+ m 18446744073709551616) m)))
         (if (>= u 9223372036854775808) (- u 18446744073709551616) u))))
 
-  ;; Truncates a float toward zero and saturates it into [lo, hi], mapping NaN to 0.
-  ;; Matches the runtime CAST's float-to-integer saturation and PTX cvt.rzi saturation.
+  ;; Truncates a float toward zero and saturates it into [lo, hi], mapping NaN to 0. Matches the runtime CAST's float-to-integer saturation and PTX cvt.rzi saturation.
   (def- f64-to-int-sat ((x f64) (lo i64) (hi i64)) -> i64
     (cond
       ((num/f64-nan-p x) 0)
@@ -1290,8 +1285,7 @@
                         (f64* inv (f64- (f64- (f64* (f64-vec-ref dy64 j) (f64-vec-ref w64 j)) c1)
                                         (f64* (f64-vec-ref xh64 j) c2)))))))
 
-  ;; L1-resident AVX2 LayerNorm backward row driver writing dx, dw, db directly into !f32-vec out.
-  ;; tmp[0..3]=inv, tmp[4..7]=mu, tmp[8..9]=(s1, s2).
+  ;; L1-resident AVX2 LayerNorm backward row driver writing dx, dw, db directly into !f32-vec out. tmp[0..3]=inv, tmp[4..7]=mu, tmp[8..9]=(s1, s2).
   (def- ln-bwd-avx2-rows ((dyv f32-vec) (xv f32-vec) (w64 f64-vec) (r i64) (m i64) (d i64) (md i64)
                           (eps f64) (has-b bool) (sub i64) (end-sub i64)
                           (tmp !f64-vec) (xh64 !f64-vec) (dy64 !f64-vec) (dx64 !f64-vec)
@@ -1858,8 +1852,7 @@
                  (_o (eval-check-first-offset opv l "padded-to-jagged")))
             (eval-jp-loop nil (car pvs) opv 0 bsz ml d l init))))))
 
-  ;; Non-acyclic list element accessor matching exact base semantics:
-  ;; i=0 -> car, i=1 -> cadr, i=-4 -> optional 5th elem (tbe psw), else -> built-in at (nil on dotted tails).
+  ;; Non-acyclic list element accessor matching exact base semantics: i=0 -> car, i=1 -> cadr, i=-4 -> optional 5th elem (tbe psw), else -> built-in at (nil on dotted tails).
   (def- k-at ((xs any) (i i64)) -> any
     (cond
       ((fx= i 0) (car xs))
@@ -1942,8 +1935,7 @@
     (let ((psw (k-at pvs -4)))
       (eval-tbe-fwd-pv (car pvs) (cadr pvs) (at pvs 2) (at pvs 3) psw (car args) (cadr args) (at args 2) (at args 3))))
 
-  ;; Non-acyclic op-name dispatcher for remaining reference ops (heavy fused ops dispatch via opt-in kernels,
-  ;; preserving exact malformed-attrs & dotted-tail validation parity for raw make-op-tensor-raw nodes).
+  ;; Non-acyclic op-name dispatcher for remaining reference ops (heavy fused ops dispatch via opt-in kernels, preserving exact malformed-attrs & dotted-tail validation parity for raw make-op-tensor-raw nodes).
   (def eval-fused-op-node ((op sym) (pvs (list any)) (shapes (list (list i64))) (dtypes (list sym))
                            (attrs any) (dt sym) (tag str)) -> any
     (if (fx< (len tag) 0)

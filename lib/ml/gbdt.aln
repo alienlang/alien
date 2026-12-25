@@ -60,9 +60,7 @@
     (quant QuantSpec)
     (trees (vec ObliviousTree)))
 
-  ;; ---------------------------------------------------------------------------
   ;; Deterministic LCG PRNG & iterative bottom-up merge sort for quantiles
-  ;; ---------------------------------------------------------------------------
 
   ;; True iff x is finite (neither NaN nor +/-Inf).
   (def- f64-finite-p ((x f64)) -> bool
@@ -291,9 +289,7 @@
         (let (((out !i64-vec) (i64-vec-make (fx* d n) 0)))
           (quant-cols-loop x (quantspec-cuts spec) out n d n-cuts 0)))))
 
-  ;; ---------------------------------------------------------------------------
   ;; Gradients, Hessians, base score, and oblivious histogram splitting
-  ;; ---------------------------------------------------------------------------
 
   ;; Validate every entry of v[0..n) is finite (and >= 0 when nonneg, in [0, 1] when unit); returns max |v[i]|.
   (def- scan-validate-f64 ((v f64-vec) (i i64) (n i64) (nonneg bool) (unit bool) (msg str) (mx f64)) -> f64
@@ -538,8 +534,7 @@
                 (values sa (f64+ la (mp/log t0)))
                 (values 0 0.0)))))))))
 
-  ;; Exact overflow- and underflow-free Newton split gain in signed-log domain (sign, log|gain|).
-  ;; Uses Delta = (sg^2 / m) * ((M/dp)*(g1 - g2*q)^2 - (l2/dp)*(g1^2 + g2^2*q)) with m = min(dl, dr).
+  ;; Exact overflow- and underflow-free Newton split gain in signed-log domain (sign, log|gain|). Uses Delta = (sg^2 / m) * ((M/dp)*(g1 - g2*q)^2 - (l2/dp)*(g1^2 + g2^2*q)) with m = min(dl, dr).
   (def- split-gain-slog ((gl f64) (hl f64) (gr f64) (hr f64) (l2 f64)) -> (values i64 f64)
     (let* ((dl (f64+ hl l2))
            (dr (f64+ hr l2))
@@ -610,8 +605,7 @@
              (dg (f64- (f64+ (f64* gl (f64/ gl (f64+ hl l2))) (f64* gr (f64/ gr (f64+ hr l2)))) base-s)))
         (add-gains-simd pgh nb lg lh l2 base-s (fx+ b 1) bhi (f64-vec-set gains b (f64+ (f64-vec-ref gains b) dg))))))
 
-  ;; Evaluates all leaves' Newton split gains reusing pre-allocated pgh scratch via 8-wide AVX-512 add-gains-simd (0 per-col alloc).
-  ;; Early-skips leaves with lh < 2*min-h (no split can satisfy both child min-child-hess bounds; 0-ULP exact).
+  ;; Evaluates all leaves' Newton split gains reusing pre-allocated pgh scratch via 8-wide AVX-512 add-gains-simd (0 per-col alloc). Early-skips leaves with lh < 2*min-h (no split can satisfy both child min-child-hess bounds; 0-ULP exact).
   (def- eval-col-leaves ((gh &f64-vec) (lg &f64-vec) (lh &f64-vec) (pgh !f64-vec)
                          (gains !f64-vec) (nb i64) (l2 f64) (min-h f64)
                          (lf i64) (n-leaves i64)) -> !f64-vec
@@ -805,8 +799,7 @@
   (def- pow2 ((k i64) (acc i64)) -> i64
     (if (fx<= k 0) acc (fxshl acc k)))
 
-  ;; Normalize extreme gradient magnitudes (>1e50 or <1e-50) into [-1, 1] using precomputed max mg
-  ;; so g^2 / (h + l2) stays finite even beside very small normalized Hessians.
+  ;; Normalize extreme gradient magnitudes (>1e50 or <1e-50) into [-1, 1] using precomputed max mg so g^2 / (h + l2) stays finite even beside very small normalized Hessians.
   (def- normalize-grad ((gv f64-vec) (mg f64) (n i64)) -> vec
     (if (and (f64> mg 0.0) (or (f64> mg 1e50) (f64< mg 1e-50)))
       (vec (scale-f64-div gv (f64-vec-make n 0.0) mg 0 n) mg)
@@ -868,8 +861,7 @@
                   (mant (if (fixnump m0) m0 1)))
              (bits->f64 (fxshl 1 (fx- 63 (i64-clz mant))))))))))
 
-  ;; Scale weights by exact power-of-two (max-w > 1 via pow2-ceil, 0 < max-w < 0.5 via pow2-floor)
-  ;; so max-w stays in [0.5, 2], keeping in-range Newton steps bit-identical, and floor min-h at 5e-324.
+  ;; Scale weights by exact power-of-two (max-w > 1 via pow2-ceil, 0 < max-w < 0.5 via pow2-floor) so max-w stays in [0.5, 2], keeping in-range Newton steps bit-identical, and floor min-h at 5e-324.
   (def- normalize-weights ((w f64-vec) (n i64) (max-w f64) (l2 f64) (min-h f64)) -> vec
     (let* ((s (cond ((f64> max-w 1.0) (pow2-ceil max-w))
                     ((and (f64> max-w 0.0) (f64< max-w 0.5)) (pow2-floor max-w))
@@ -927,9 +919,7 @@
     (let* ((sc (validate-fit-inputs y w n d cfg t)) (_ (validate-margin-vec "gbdt-fit-margin" base-margin n)))
       (gbdt-fit-core x y w n d base-margin 0.0 (at sc 1) cfg)))
 
-  ;; ---------------------------------------------------------------------------
   ;; Prediction
-  ;; ---------------------------------------------------------------------------
 
   ;; Precomputes column offsets feats[lvl] * n once per oblivious tree (eliminates depth*n multiplies per tree).
   (def- build-foffs ((feats i64-vec) (n i64) (i i64) (d i64) (dst !i64-vec)) -> i64-vec
@@ -1217,11 +1207,7 @@
              (_lx (if (not (matrix-len-ok-p (f64-vec-len x) n (gbdtmodel-n-features model)))
                     (error "gbdt-predict: length != n*d") 0)))
         (gbdt-predict-margin model x n (f64-vec-make n (gbdtmodel-base-score model))))))
-  ;; ---------------------------------------------------------------------------
-  ;; Asymmetric Leaf-Wise Best-First Histogram GBDT (LightGBM-style)
-  ;; Reuses the exact same column-major QuantSpec and 2nd-order Newton objectives.
-  ;; Internal nodes have feat >= 0 and children (left, right); leaves have feat = -1.
-  ;; ---------------------------------------------------------------------------
+  ;; Asymmetric Leaf-Wise Best-First Histogram GBDT (LightGBM-style) Reuses the exact same column-major QuantSpec and 2nd-order Newton objectives. Internal nodes have feat >= 0 and children (left, right); leaves have feat = -1.
 
   (defstruct LeafTree
     (n-nodes i64)
@@ -1611,8 +1597,7 @@
         (lw-grow-loop ctx trees rows tmp feat bin left right nstart nend ng nh ci1 cg1 hp2
           (if ovf1 0 hsz2) ovf1 n-nodes n-leaves -2 -1 -1 rng))))
 
-  ;; Grows a leaf-wise tree up to max-leaves with O(|leaf|) row slices, O(log L) heap (cs=1), or lazy col cache (cs<1).
-  ;; Passing bn0 = -2 selects the next winning leaf; bn0 >= -1 applies a split returned by lw-lazy-scan.
+  ;; Grows a leaf-wise tree up to max-leaves with O(|leaf|) row slices, O(log L) heap (cs=1), or lazy col cache (cs<1). Passing bn0 = -2 selects the next winning leaf; bn0 >= -1 applies a split returned by lw-lazy-scan.
   (def- lw-grow-loop ((ctx LwCtx) (trees (!vec LeafTree)) (rows !i64-vec) (tmp !i64-vec)
                       (feat !i64-vec) (bin !i64-vec) (left !i64-vec) (right !i64-vec) (nstart !i64-vec) (nend !i64-vec)
                       (ng !f64-vec) (nh !f64-vec) (ci !i64-vec) (cg-v !f64-vec) (hp !i64-vec)

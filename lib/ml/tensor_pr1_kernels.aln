@@ -610,8 +610,7 @@
          (or (and (not audio) (null (cddr xs)))
              (and (pairp (cddr xs)) (ten/tensor-p (at xs 2)) (null (cdr (cddr xs)))))))
 
-  ;; Raw conv1d/conv2d nodes obey their constructors' rules, because expansion assumes all of them: f32
-  ;; inputs and bias, exact attrs layout, channels, kernel fit, and only the supported stride/group shapes.
+  ;; Raw conv1d/conv2d nodes obey their constructors' rules, because expansion assumes all of them: f32 inputs and bias, exact attrs layout, channels, kernel fit, and only the supported stride/group shapes.
   (def check-conv ((op sym) (ins any) (a any) (dt sym)) -> bool
     (let* ((n (if (eq op 'conv2d-f32) 4 3)) (good (deferred-inputs-p ins nil))
            (xs (if good (ten/tensor-shape (car ins)) nil)) (ws (if good (ten/tensor-shape (cadr ins)) nil))
@@ -1443,8 +1442,7 @@
            (fx= (kern/pure-buf-len (car bufs)) (ten/tensor-numel (car ts)))
            (flat-bufs-p (cdr bufs) (cdr ts)))))
 
-  ;; Share the primitive evaluator's schema and identity checks, then check the materialized
-  ;; buffers before entering a packed kernel. A memo hit only needs the first step.
+  ;; Share the primitive evaluator's schema and identity checks, then check the materialized buffers before entering a packed kernel. A memo hit only needs the first step.
   (def eval-flat ((x ten/Tensor) (spec any) (ins any)) -> any
     (ten/check-flat-hint x spec)
     (let ((args (at spec 2)) (bufs (if (eq ins 'validate) nil (ten/ml-eval-bufs ins nil))))

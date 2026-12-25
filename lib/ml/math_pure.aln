@@ -44,12 +44,9 @@
           activation-apply
           activation-apply-n)
 
-  ;; ---------------------------------------------------------------------------
   ;; Error-free transformations and exact power-of-two scaling (FMA + u64)
-  ;; ---------------------------------------------------------------------------
 
-  ;; Inline exact rounding error a + b - s of s = fl(a + b) for arbitrary magnitudes (Knuth two-sum); the arguments
-  ;; must be variables or literals. Each operand sits beside another f64 expression, so raw f64 parameters stay raw.
+  ;; Inline exact rounding error a + b - s of s = fl(a + b) for arbitrary magnitudes (Knuth two-sum); the arguments must be variables or literals. Each operand sits beside another f64 expression, so raw f64 parameters stay raw.
   (defmacro add-err (a b s)
     `(f64+ (f64- ,a (f64- ,s (f64- ,s ,a))) (f64- ,b (f64- ,s ,a))))
 
@@ -84,29 +81,23 @@
   (defmacro tab-f64 (tab off)
     `(bytes-f64-at ,tab ,off))
 
-  ;; Kernel constant i stored after exp-tab's entries: 0 and 1 are ln2/128 head and tail, 2..5 the e^r - 1
-  ;; coefficients of r^2..r^5, 6 is 1/128, 7..11 the 2^r - 1 coefficients of r..r^5.
+  ;; Kernel constant i stored after exp-tab's entries: 0 and 1 are ln2/128 head and tail, 2..5 the e^r - 1 coefficients of r^2..r^5, 6 is 1/128, 7..11 the 2^r - 1 coefficients of r..r^5.
   (defmacro exp-c (tab i)
     `(tab-f64 ,tab ,(fx+ 2048 (fx* 8 i))))
 
-  ;; Kernel constant i stored after log-tab's entries: 0 and 1 the ln2 head and tail, 2 is -0.5,
-  ;; 3..9 the ln(1 + r) coefficients of r^3..r^9.
+  ;; Kernel constant i stored after log-tab's entries: 0 and 1 the ln2 head and tail, 2 is -0.5, 3..9 the ln(1 + r) coefficients of r^3..r^9.
   (defmacro log-c (tab i)
     `(tab-f64 ,tab ,(fx+ 3072 (fx* 8 i))))
 
-  ;; Kernel constant i stored after log2-tab's entries: 0 and 1 are (1/ln2) head and tail,
-  ;; 2..9 the log2(1 + r) - r/ln2 coefficients of r^2..r^9.
+  ;; Kernel constant i stored after log2-tab's entries: 0 and 1 are (1/ln2) head and tail, 2..9 the log2(1 + r) - r/ln2 coefficients of r^2..r^9.
   (defmacro log2-c (tab i)
     `(tab-f64 ,tab ,(fx+ 3072 (fx* 8 i))))
 
-  ;; Kernel constant i stored after trig-tab's quadrant weights: 0..5 the sin kernel coefficients of r^5..r^15,
-  ;; 6 -1/6, 7 1.0, 8 0.5, 9..14 the cos kernel coefficients of r^4..r^14, 15 and 16 the 33-bit pi/2
-  ;; head and tail, 17 1e-7.
+  ;; Kernel constant i stored after trig-tab's quadrant weights: 0..5 the sin kernel coefficients of r^5..r^15, 6 -1/6, 7 1.0, 8 0.5, 9..14 the cos kernel coefficients of r^4..r^14, 15 and 16 the 33-bit pi/2 head and tail, 17 1e-7.
   (defmacro trig-c (tab i)
     `(tab-f64 ,tab ,(fx+ 64 (fx* 8 i))))
 
-  ;; Packs words into one little-endian byte-string literal at expansion time: an exact integer as its low 64 bits,
-  ;; an f64 literal as its IEEE-754 bit pattern.
+  ;; Packs words into one little-endian byte-string literal at expansion time: an exact integer as its low 64 bits, an f64 literal as its IEEE-754 bit pattern.
   (defmacro pack-words (&rest ws)
     (let ((pack (lambda (self ws acc)
                   (if (null ws)
@@ -114,8 +105,7 @@
                     (self self (cdr ws) (cons (bytes-u64 (if (f64p (car ws)) (f64->bits (car ws)) (car ws))) acc))))))
       (pack pack ws nil)))
 
-  ;; 2^(j/128) for j in [0, 128): (relative tail, unscaled value) pairs, 16 bytes per entry, then the constants of
-  ;; the exp and exp2 kernels (read by exp-c).
+  ;; 2^(j/128) for j in [0, 128): (relative tail, unscaled value) pairs, 16 bytes per entry, then the constants of the exp and exp2 kernels (read by exp-c).
   (defmacro exp-tab ()
     `(pack-words 0 4607182418800017408 4367149474599452526 4607206872900645685 13578739988850859101
                  4607231459784622177 13587463954133116625 4607256180172947333 4363093389540324883 4607281034790536564
@@ -174,8 +164,7 @@
                  0.008333335903143963 0.0078125 0.6931471805599453 0.24022650695908904 0.05550410866481858
                  0.009618132104672786 0.0013333562301214013))
 
-  ;; Per z subinterval i in [0, 128): (1/c, log(c) on a 2^-42 grid, log(c) tail), 24 bytes per entry, then
-  ;; the constants of log and log-hilo (read by log-c).
+  ;; Per z subinterval i in [0, 128): (1/c, log(c) on a 2^-42 grid, log(c) tail), 24 bytes per entry, then the constants of log and log-hilo (read by log-c).
   (defmacro log-tab ()
     `(pack-words
                  4609223112381169664 13823775933108236288 4390532062848492973 4609187928009080832 13823678820212621312 13636488387076104170 4609152743636992000 13823581180957282304 13599309057873668944
@@ -223,8 +212,7 @@
                  4604789881497976832 4599233303918358528 4402333870771846492 4604754697125888000 4599329380938149888 13636023881179194348 0.6931471805598903 5.497923018708371e-14 -0.5
                  0.3333333333333333 -0.2500000000000004 0.19999999999951887 -0.16666666658179508 0.14285718142223283 -0.12500526929740027 0.11034287539688199))
 
-  ;; Per z subinterval i in [0, 128): (1/c, log2(c) on a 2^-42 grid, log2(c) tail), 24 bytes per entry, then
-  ;; the constants of log2 (read by log2-c).
+  ;; Per z subinterval i in [0, 128): (1/c, log2(c) on a 2^-42 grid, log2(c) tail), 24 bytes per entry, then the constants of log2 (read by log2-c).
   (defmacro log2-tab ()
     `(pack-words
                  4609223112381169664 13826403567241652224 4410681065033084533 4609187928009080832 13826333515095197696 13627135336725728758 4609152743636992000 13826263083260459008 13633859264643241179
@@ -280,12 +268,9 @@
                  3571407 2607881 12013382 4155038 6285869 7677882 13102053 15825725 473591 9065106 15363067 6271263
                  9264392 5636912 4652155 7056368 13614112 10155062 1944035 9527646 15080200))
 
-  ;; ---------------------------------------------------------------------------
   ;; Exponentials: 128-entry table, Cody-Waite ln2/128 reduction, degree-5 FMA minimax (exp, exp2, pow, tanh, erf)
-  ;; ---------------------------------------------------------------------------
 
-  ;; Fast straight-line e^(x + xt) given precomputed ks = x*(128/ln2) + 1.5*2^52 and ki = bits(ks) for |x| < 670.13:
-  ;; 128-entry table with degree-5 parallel Estrin polynomial (<= 0.51 ULP) and fused 2^top exponent scaling.
+  ;; Fast straight-line e^(x + xt) given precomputed ks = x*(128/ln2) + 1.5*2^52 and ki = bits(ks) for |x| < 670.13: 128-entry table with degree-5 parallel Estrin polynomial (<= 0.51 ULP) and fused 2^top exponent scaling.
   (defmacro exp-fast-from (x ks ki xt)
     `(let* ((tab# (exp-tab))
             (kd# (f64- ,ks 6755399441055744.0))
@@ -341,8 +326,7 @@
                         (f64* (f64* r2# r2#) (f64+ (exp-c tab# 4) (f64* (exp-c tab# 5) r#))))))
        ,body))
 
-  ;; Returns (sc + sc * tmp) * 2^top with one rounding, overflowing to +inf and rounding subnormal results once
-  ;; at their own precision; callers pass unscaled sc >= 2^-18 (a table value, or mul-exp's m / 1024 share).
+  ;; Returns (sc + sc * tmp) * 2^top with one rounding, overflowing to +inf and rounding subnormal results once at their own precision; callers pass unscaled sc >= 2^-18 (a table value, or mul-exp's m / 1024 share).
   (def- exp-finish ((sc f64) (tmp f64) (top i64)) -> f64
     (cond
       ((and (fx>= top -968) (fx<= top 1022))
@@ -376,8 +360,7 @@
       ((f64= x x) (exp-core x 0.0))
       (t (f64+ x x))))
 
-  ;; e^x with IEEE-754 special cases: NaN propagates, +inf above 709.7827, +0.0 below -745.1332. Checks |k| < 123750
-  ;; (|x| < 670.13) directly on ki = bits(ks) so the range guard reuses the reduction movq and falls through to exp-fast.
+  ;; e^x with IEEE-754 special cases: NaN propagates, +inf above 709.7827, +0.0 below -745.1332. Checks |k| < 123750 (|x| < 670.13) directly on ki = bits(ks) so the range guard reuses the reduction movq and falls through to exp-fast.
   ;; @opt-hot
   (def- exp-k ((x f64)) -> f64
     (let* ((ks (f64+ (f64* 184.6649652337873 x) 6755399441055744.0))
@@ -419,8 +402,7 @@
                       (f64* (f64* r2 r2) (f64+ (exp-c tab 10) (f64* (exp-c tab 11) r))))))
       (exp-finish sc tmp top)))
 
-  ;; 2^x with IEEE-754 special cases: NaN propagates, +inf from 1024, +0.0 at or below -1075; |x| < 968
-  ;; (x^2 < 937024, exact) runs in one branch-free straight-line block with normal s * tmp.
+  ;; 2^x with IEEE-754 special cases: NaN propagates, +inf from 1024, +0.0 at or below -1075; |x| < 968 (x^2 < 937024, exact) runs in one branch-free straight-line block with normal s * tmp.
   (def- exp2-k ((x f64)) -> f64
     (cond
       ((f64< (f64* x x) 937024.0) (exp2-fast x none))
@@ -436,12 +418,9 @@
   (def exp ((x f64)) -> f64
     (let ((y (exp-k x))) y))
 
-  ;; ---------------------------------------------------------------------------
   ;; Logarithms: 128-entry tables with exact FMA r = z/c - 1, FMA minimax, ~2^-66 double-double for pow
-  ;; ---------------------------------------------------------------------------
 
-  ;; Evaluates ln(x * 2^ka) to <= 0.51 ULP for positive normal x (bit pattern b, top 32 bits hi32):
-  ;; 32-bit exponent/bucket extraction avoids 64-bit movabs and single-FMA r = fma(z, invc, -1.0) avoids cancellation.
+  ;; Evaluates ln(x * 2^ka) to <= 0.51 ULP for positive normal x (bit pattern b, top 32 bits hi32): 32-bit exponent/bucket extraction avoids 64-bit movabs and single-FMA r = fma(z, invc, -1.0) avoids cancellation.
   (defmacro log-normal (b hi32 ka)
     `(let* ((tab# (log-tab))
             (t32# (fx+ ,hi32 1703936))
@@ -539,12 +518,9 @@
   (def log2 ((x f64)) -> f64
     (let ((y (log2-k x))) y))
 
-  ;; ---------------------------------------------------------------------------
   ;; Power function pow(x, y) = e^(y ln x) with a ~2^-66 double-double logarithm and FMA exp tail
-  ;; ---------------------------------------------------------------------------
 
-  ;; Binds normalized double-double hi + lo = ln(x * 2^ka) (~2^-66 relative) for positive normal x (b, hi32),
-  ;; then evaluates body. r = fma(z, invc, -1.0) is exact and r2lo = fma(r, r, -r2) gives the exact quadratic tail.
+  ;; Binds normalized double-double hi + lo = ln(x * 2^ka) (~2^-66 relative) for positive normal x (b, hi32), then evaluates body. r = fma(z, invc, -1.0) is exact and r2lo = fma(r, r, -r2) gives the exact quadratic tail.
   (defmacro log-hilo (b hi32 ka hi lo body)
     `(let* ((tab# (log-tab))
             (t32# (fx+ ,hi32 1703936))
@@ -674,14 +650,11 @@
         (pow-body bx (u64->fx hx) 0 y)
         (pow-any x y))))
 
-  ;; Computes x^y to <= 0.53 ULP in f64 following full IEEE-754 / C99 special-case semantics; like glibc, a
-  ;; signaling NaN yields a quiet NaN even where C99 gives pow(x, +-0) = pow(1, y) = 1.
+  ;; Computes x^y to <= 0.53 ULP in f64 following full IEEE-754 / C99 special-case semantics; like glibc, a signaling NaN yields a quiet NaN even where C99 gives pow(x, +-0) = pow(1, y) = 1.
   (def pow ((x f64) (y f64)) -> f64
     (let ((r (pow-k x y))) r))
 
-  ;; ---------------------------------------------------------------------------
   ;; Trigonometric functions: minimax kernels on [-pi/4, pi/4], Cody-Waite and Payne-Hanek reductions
-  ;; ---------------------------------------------------------------------------
 
   ;; Inline sin(r + dr) for |r| <= pi/4 and |dr| <= ulp(r): degree-15 odd minimax kernel in Estrin form.
   (defmacro sin-kern (tab r dr)
@@ -696,8 +669,7 @@
                       (f64+ (f64* (f64* v# z#) p#)
                             (f64* ,dr (f64- (trig-c ,tab 7) (f64* (trig-c ,tab 8) z#))))))))
 
-  ;; Inline cos(r + dr) for |r| <= pi/4 and |dr| <= ulp(r): degree-16 even minimax kernel in Estrin form
-  ;; with an exact 1 - r^2/2 split.
+  ;; Inline cos(r + dr) for |r| <= pi/4 and |dr| <= ulp(r): degree-16 even minimax kernel in Estrin form with an exact 1 - r^2/2 split.
   (defmacro cos-kern (tab r dr)
     `(let* ((z# (f64* ,r ,r))
             (z2# (f64* z# z#))
@@ -710,8 +682,7 @@
        (f64+ w# (f64+ (f64- (f64- (trig-c ,tab 7) w#) hz#)
                       (f64- (f64* q# z2#) (f64* ,r ,dr))))))
 
-  ;; Sin and cos weights (+1 0), (0 +1), (-1 0), (0 -1) of quadrants 0..3 (16 bytes per quadrant), then the trig
-  ;; kernel constants (read by trig-c / bytes-f64-at starting at byte 64).
+  ;; Sin and cos weights (+1 0), (0 +1), (-1 0), (0 -1) of quadrants 0..3 (16 bytes per quadrant), then the trig kernel constants (read by trig-c / bytes-f64-at starting at byte 64).
   (defmacro trig-tab ()
     (let ((pack (lambda (self ws acc)
                   (if (null ws)
@@ -782,8 +753,7 @@
     (f64+ (f64* (f64 c) (bits->f64 (u64-shl (fx- 975 r0) 52)))
           (f64* (f64 d) (bits->f64 (u64-shl (fx- 951 r0) 52)))))
 
-  ;; Finishes Payne-Hanek: tt holds 2 integer and 52 fraction bits of x 2/pi mod 4 and s1 + s2 the next bits;
-  ;; rounds to the nearest quadrant, multiplies the signed fraction by pi/2 in double-double and evaluates.
+  ;; Finishes Payne-Hanek: tt holds 2 integer and 52 fraction bits of x 2/pi mod 4 and s1 + s2 the next bits; rounds to the nearest quadrant, multiplies the signed fraction by pi/2 in double-double and evaluates.
   (def- ph-finish ((tt i64) (t1 f64) (s2 f64) (shift i64) (neg bool) (tag str)) -> f64
     (if (fx< (len tag) 0)
       (ph-finish tt t1 s2 shift neg tag)
@@ -803,8 +773,7 @@
              (v (quad-kern (fxand (fx+ kq shift) 3) rh (f64+ (f64- p rh) lo))))
         (if neg (f64* -1.0 v) v))))
 
-  ;; Payne-Hanek reduction of x = m 2^e (m a 53-bit integer, e >= -32) against 10 chunks of 2/pi in 24-bit
-  ;; fixnum limbs: chunk i0 = floor((e - 2)/24) is the first whose product is not a multiple of 4.
+  ;; Payne-Hanek reduction of x = m 2^e (m a 53-bit integer, e >= -32) against 10 chunks of 2/pi in 24-bit fixnum limbs: chunk i0 = floor((e - 2)/24) is the first whose product is not a multiple of 4.
   (def- ph-reduce ((m i64) (e i64) (shift i64) (neg bool)) -> f64
     (let* ((tab (twoopi-tab))
            (idx (fx/ (fx+ e 46) 24))
@@ -849,10 +818,10 @@
       ((f64< x 0.0) (ph-scale (f64* -1.0 x) shift (fx= shift 0)))
       (t (ph-scale x shift nil))))
 
-  ;; @opt-hot
   ;; sin (shift 0) or cos (shift 1) of x: direct small-angle kernel for |x| < 0.25 (z < 0.0625, matching tanh-k's
   ;; small-angle threshold so uniform wider-range workloads stay >92% branch-predictable while small-angle control/
   ;; kinematics loops skip Cody-Waite + quadrant select), and 1-call branchless Cody-Waite + quad-kern-m for |x| < 2^20.
+  ;; @opt-hot
   (def- trig-k ((x f64) (shift i64)) -> f64
     (let ((z (f64* x x)))
       (cond
@@ -888,11 +857,9 @@
   (def cos ((x f64)) -> f64
     (let ((y (trig-k x 1))) y))
 
-  ;; Inline bit-exact sincos for angles with x^2 < 0.6168502750680848, sharing trig-tab at expansion time.
-  ;; Falls back to ml.math_pure/cos and ml.math_pure/sin at |x| >= pi/4.
+  ;; Inline bit-exact sincos for angles with x^2 < 0.6168502750680848, sharing trig-tab at expansion time. Falls back to ml.math_pure/cos and ml.math_pure/sin at |x| >= pi/4.
   (defmacro with-oct0-sincos-m (c s x body)
-    ;; Largest passing |x| is 0.7853981633974482 where (2/pi)*|x| = 0.49999999999999994 < 0.5 (always q=0, kd=0, dr=+0.0).
-    ;; Byte offsets 64..176 equal 64 + 8 * (trig-c index) for slots 0..14 of trig-tab.
+    ;; Largest passing |x| is 0.7853981633974482 where (2/pi)*|x| = 0.49999999999999994 < 0.5 (always q=0, kd=0, dr=+0.0). Byte offsets 64..176 equal 64 + 8 * (trig-c index) for slots 0..14 of trig-tab.
     (let ((tab (trig-tab)))
       `(let* ((x# ,x) (z# (f64* x# x#)))
          (cond
@@ -913,8 +880,7 @@
               (let ((,c c#) (,s s#)) ,body)))
            (t (let ((,c (ml.math_pure/cos x#)) (,s (ml.math_pure/sin x#))) ,body))))))
 
-  ;; Inline bit-exact sincos sharing ONE polynomial across oct0 (|x|<pi/4) and Cody-Waite (|x|<2^20) + out-of-line slow-body.
-  ;; Eliminates duplicate polynomial Wasm32 bloat while skipping Cody-Waite on >50% of RoPE lanes and preserving pwf!
+  ;; Inline bit-exact sincos sharing ONE polynomial across oct0 (|x|<pi/4) and Cody-Waite (|x|<2^20) + out-of-line slow-body. Eliminates duplicate polynomial Wasm32 bloat while skipping Cody-Waite on >50% of RoPE lanes and preserving pwf!
   (defmacro with-sincos-split-m (c s x body slow-body)
     (let ((tab (trig-tab)))
       `(let* ((x# ,x) (z0# (f64* x# x#)))
@@ -955,8 +921,7 @@
                  (let ((,c c#) (,s s#)) ,body))
                ,slow-body))))))
 
-  ;; Inline bit-exact sincos fast path via one 2-part Cody-Waite reduction; runs cold-body on large/near-multiple
-  ;; angles so hot affine loops can exit via a cold tail call with zero PWF-killing calls in the hot loop body.
+  ;; Inline bit-exact sincos fast path via one 2-part Cody-Waite reduction; runs cold-body on large/near-multiple angles so hot affine loops can exit via a cold tail call with zero PWF-killing calls in the hot loop body.
   (defmacro with-sincos-fast-m (c s x fast-body cold-body)
     (let ((tab (trig-tab)))
       `(let* ((x# ,x) (z0# (f64* x# x#)))
@@ -996,19 +961,15 @@
                  (let ((,c c#) (,s s#)) ,fast-body))
                ,cold-body))))))
 
-  ;; Inline bit-exact sincos via one 2-part Cody-Waite reduction and one shared sin/cos kernel evaluation.
-  ;; Shares trig-tab at expansion time (offsets 64 + 8 * trig-c index); cold fallback calls ml.math_pure/cos and sin.
+  ;; Inline bit-exact sincos via one 2-part Cody-Waite reduction and one shared sin/cos kernel evaluation. Shares trig-tab at expansion time (offsets 64 + 8 * trig-c index); cold fallback calls ml.math_pure/cos and sin.
   (defmacro with-sincos-m (c s x body)
     `(let ((x0# ,x))
        (ml.math_pure/with-sincos-fast-m ,c ,s x0# ,body
          (let ((,c (ml.math_pure/cos x0#)) (,s (ml.math_pure/sin x0#))) ,body))))
 
-  ;; ---------------------------------------------------------------------------
   ;; Hyperbolic tangent and reciprocal square root
-  ;; ---------------------------------------------------------------------------
 
-  ;; tanh(ax) for ax in [0.25, 19.5): (1 - E) / (1 + E) with E = e^(-2 ax) as a double-double, single reciprocal
-  ;; division plus single-FMA residual refinement for <= 0.56 ULP.
+  ;; tanh(ax) for ax in [0.25, 19.5): (1 - E) / (1 + E) with E = e^(-2 ax) as a double-double, single reciprocal division plus single-FMA residual refinement for <= 0.56 ULP.
   (def- tanh-mid ((ax f64)) -> f64
     (exp-scaled (f64* -2.0 ax) none e0 tmp
       (let* ((e1 (f64* e0 tmp))
@@ -1023,8 +984,7 @@
              (rem (f64- (f64+ (f64-fma (f64- 0.0 q) dh nh) nl) (f64* q dl))))
         (f64+ q (f64* rem inv)))))
 
-  ;; tanh(x): x below 2^-27, a degree-17 odd minimax below 0.25, exp-based to 19.5 and +-1 beyond;
-  ;; magnitude and sign travel through u64 bitcasts with zero sign branch, zero sqrt and zero division.
+  ;; tanh(x): x below 2^-27, a degree-17 odd minimax below 0.25, exp-based to 19.5 and +-1 beyond; magnitude and sign travel through u64 bitcasts with zero sign branch, zero sqrt and zero division.
   (def- tanh-k ((x f64)) -> f64
     (let ((z (f64* x x)))
       (cond
@@ -1055,14 +1015,11 @@
       ((f64= x x) (f64/ 0.0 0.0))
       (t (f64+ x x))))
 
-  ;; Computes reciprocal square root 1/sqrt(x) (correctly rounded sqrt, then one division: <= 1.5 ULP) with IEEE-754
-  ;; special cases.
+  ;; Computes reciprocal square root 1/sqrt(x) (correctly rounded sqrt, then one division: <= 1.5 ULP) with IEEE-754 special cases.
   (def rsqrt ((x f64)) -> f64
     (let ((y (rsqrt-k x))) y))
 
-  ;; ---------------------------------------------------------------------------
   ;; Logistic sigmoid with a double-double denominator (sigmoid, silu, gelu-tanh)
-  ;; ---------------------------------------------------------------------------
 
   ;; Branch-free 1 / (1 + e^-(vh + vl)) for |vh| < 40 via Knuth two-sum and single-FMA refinement (<= 0.51 ULP).
   (defmacro sig-mid-body (vh vl)
@@ -1076,8 +1033,7 @@
               (rem# (f64- (f64-fma (f64- 0.0 q#) dh# 1.0) (f64* q# dl#))))
          (f64+ q# (f64* q# rem#)))))
 
-  ;; sigmoid(vh + vl) for non-NaN vh (|vl| below ulp(vh)): 1.0 from 45, branch-free 1/(1+e^-v) on (-45, 45),
-  ;; e^v below -45 (1/(1+e^-v) = e^v to 2^-64 there) and +0.0 at or below -746.
+  ;; sigmoid(vh + vl) for non-NaN vh (|vl| below ulp(vh)): 1.0 from 45, branch-free 1/(1+e^-v) on (-45, 45), e^v below -45 (1/(1+e^-v) = e^v to 2^-64 there) and +0.0 at or below -746.
   (def- sigmoid-dd ((vh f64) (vl f64)) -> f64
     (cond
       ((f64< (f64* vh vh) 2025.0) (sig-mid-body vh vl))
@@ -1097,8 +1053,7 @@
   (def sigmoid ((x f64)) -> f64
     (let ((y (sigmoid-k x))) y))
 
-  ;; m e^(vh + vl) for 0 < m < 1024 and vh in [-760, -40], where the result may be subnormal: m / 1024 joins the
-  ;; table scale (top + 10 compensates), so exp-finish rounds the product once instead of rounding e^v first.
+  ;; m e^(vh + vl) for 0 < m < 1024 and vh in [-760, -40], where the result may be subnormal: m / 1024 joins the table scale (top + 10 compensates), so exp-finish rounds the product once instead of rounding e^v first.
   (def- mul-exp ((m f64) (vh f64) (vl f64)) -> f64
     (exp-parts vh vl sc tmp top (exp-finish (f64* sc (f64* m 0.0009765625)) tmp (fx+ top 10))))
 
@@ -1387,9 +1342,7 @@
   (def gelu-tanh ((x f64)) -> f64
     (let ((y (gelu-tanh-k x))) y))
 
-  ;; ---------------------------------------------------------------------------
   ;; Error function erf(x) and the scaled complementary function erfcx(t) = e^(t^2) erfc(t)
-  ;; ---------------------------------------------------------------------------
 
   ;; Degree-8 polynomial with ascending coefficients c0..c8 at the variable x in Estrin form.
   (defmacro estrin8 (x c0 c1 c2 c3 c4 c5 c6 c7 c8)
@@ -1455,8 +1408,7 @@
                    (horner-f64 q s# 0.011984493112863797 0.013637070815394284 0.12617116076820467 0.07182860713627413
                      0.5403977923185325 0.10642090738994439 1.0)))))
 
-  ;; erf(x): NaN propagates, rational kernels below 1.25, 1 - erfc to 6 and +-1 from 6; magnitude and sign
-  ;; travel through u64 bitcasts with zero sign branch, zero sqrt and zero division; [0.84375, 4) runs inline.
+  ;; erf(x): NaN propagates, rational kernels below 1.25, 1 - erfc to 6 and +-1 from 6; magnitude and sign travel through u64 bitcasts with zero sign branch, zero sqrt and zero division; [0.84375, 4) runs inline.
   (def- erf-k ((x f64)) -> f64
     (let ((z (f64* x x)))
       (cond
@@ -1494,9 +1446,7 @@
   (def erf ((x f64)) -> f64
     (let ((y (erf-k x))) y))
 
-  ;; ---------------------------------------------------------------------------
   ;; Neural network activation functions (sigmoid, silu, gelu-exact, gelu-tanh)
-  ;; ---------------------------------------------------------------------------
 
   ;; gelu-exact(x) for finite x below -1/sqrt(2): 0.5 x erfc(-x/sqrt(2)) with t = -x/sqrt(2) in double-double.
   (def- gelu-neg ((x f64)) -> f64
@@ -1523,14 +1473,11 @@
       ((f64< x -0.7071067811865476) (gelu-neg x))
       (t (f64* (f64* 0.5 x) (f64+ 1.0 (erf-up (f64* x 0.7071067811865476)))))))
 
-  ;; Computes exact GELU activation 0.5 * x * (1 + erf(x / sqrt(2))) to <= 7 ULP, avoiding negative-tail
-  ;; cancellation.
+  ;; Computes exact GELU activation 0.5 * x * (1 + erf(x / sqrt(2))) to <= 7 ULP, avoiding negative-tail cancellation.
   (def gelu-exact ((x f64)) -> f64
     (let ((y (gelu-exact-k x))) y))
 
-  ;; ---------------------------------------------------------------------------
   ;; Activation selector (closed singleton union, exhaustive dispatch)
-  ;; ---------------------------------------------------------------------------
 
   ;; Pointwise activations selectable by symbol; a typo or a missing arm is a compile error.
   (type Activation (or 'identity 'relu 'sigmoid 'tanh 'silu 'gelu 'gelu-tanh))
@@ -1542,8 +1489,7 @@
       ((f64> x 0.0) x)
       (t 0.0)))
 
-  ;; Applies the selected activation kernel to one value (unboxed); gelu is the exact erf form. Every arm quiets
-  ;; a signaling NaN (identity through x * 1), matching the arithmetic copy of activation-apply-n.
+  ;; Applies the selected activation kernel to one value (unboxed); gelu is the exact erf form. Every arm quiets a signaling NaN (identity through x * 1), matching the arithmetic copy of activation-apply-n.
   (def- act-k ((act Activation) (x f64)) -> f64
     (case act
       ((identity) (f64* x 1.0))
