@@ -374,6 +374,8 @@ Alien provides 29 portable storage I/O builtins shared across AlienDB and AlienD
 - **`WalSyncBuffered`** (opt-in): a 32 KiB userspace buffer flushed when full, on a `sync=true` override, and on `wal-writer-flush`, checkpoint and close. Up to 32 KiB of acknowledged commits can be lost on `SIGKILL`.
 - **`WalSyncAlways`**: `pwrite` + `fdatasync` per commit, power-loss durable; comparable to LevelDB 1.23 `sync=true`.
 - **Fencing**: every writer operation returns `WalWriteOk` or `WalWriteErr` with a fenced writer, and generation-tagged tokens stop a stale handle from writing after a fence (Lean section 25). The `WalDb` handle (`wal-db-create`, `wal-db-put-row-checked`, `wal-db-flush-checked`, `wal-db-checkpoint-checked`, `wal-db-close`) builds on it.
+  - **Checkpoint contract**: a successful checkpoint retires every handle from before it, so continue only with the returned handle. A checkpoint needs 1 free mapping slot (of 256 per process). Without one it fails before changing any file and the handle stays usable. A checkpoint that fails after claiming LOCK fences its handle and releases LOCK immediately, so the database can be reopened at once.
+  - **Close contract**: a close and a checkpoint of the same handle exclude each other. `wal-db-close` returns `Ok t` once the WAL is closed and LOCK is free, or `Ok nil`, touching no file, if the handle was already closed or retired.
 - Covered by [`tests/db/w11_wal_buf_test.aln`](../tests/db/w11_wal_buf_test.aln); benchmarked in [section 11](db-internals.md#fast-kv-wal-relational-wal--opt-in-jsonb-containment).
 
 ### Opt-In Fast KV WAL (`db.wal_fast`)
