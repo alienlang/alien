@@ -115,7 +115,7 @@
          (nm (sh/which "nm"))
          (_nm (chk! "nm tool is required for .so/.dylib symbol leak audit" (stringp nm)))
          (leaf-syms (collect-all-obj-globals (str nm) darwin-p objs nil))
-         (_cnt (chk! "expected 69 defined global leaf symbols across W3C .o files" (fx= (len leaf-syms) 69)))
+         (_cnt (chk! "expected 77 defined global leaf symbols across W3C .o files" (fx= (len leaf-syms) 77)))
          (ar (find-tool "alien-run"))
          (adir (sh/path-join tmp "so_audit"))
          (_md (sh/mkdir-p adir))
@@ -213,7 +213,6 @@
       "(extern-c p2p-tmo \"p2p_as_parse_timeout_ms\" ((s c-ptr) (n i64) (d i64)) -> i64)"
       "(extern-c p2p-wd \"p2p_as_wait_decision\" ((el i64) (tm i64) (es i64) (nw i64) (ae i64)) -> i64)"
       "(extern-c p2p-ag \"p2p_as_ag_validate_counts\" ((c c-ptr) (cn i64) (wr i64) (m i64) (o c-ptr) (on i64)) -> i64)"
-      "(extern-c p2p-rs \"p2p_as_rs_chunk_bounds\" ((n i64) (j i64) (w i64) (o c-ptr) (on i64)) -> i64)"
       "(extern-c p2p-sr \"p2p_as_sendrecv_validate\" ((wr i64) (sp i64) (rp i64) (sr i64) (rn i64)) -> i64)"
       "(extern-c p2p-sl \"p2p_as_split_local_validate\" ((p i64) (n i64) (c i64) (a i64)) -> i64)"
       "(extern-c p2p-sp \"p2p_as_split_plan\" ((k c-ptr) (kn i64) (wp i64) (c i64) (b c-ptr) (bn i64)) -> i64)"
@@ -234,7 +233,16 @@
       "(extern-c p2p-wh \"p2p_as_wait_slot_has\" ((s c-ptr) (sn i64) (ns i64) (mb i64) (sp i64)) -> i64)"
       "(extern-c p2p-wa \"p2p_as_wait_slot_add\" ((s c-ptr) (sn i64) (ns i64) (mw i64) (sp i64)) -> i64)"
       "(extern-c p2p-cp \"p2p_as_comm_plan\" ((i c-ptr) (in i64) (s c-ptr) (sn i64) (o c-ptr) (on i64)) -> i64)"
-      "(extern-c p2p-av \"p2p_as_comm_a2av_plan\" ((i c-ptr) (in i64) (s c-ptr) (sn i64) (o c-ptr) (on i64)) -> i64)"
+      "(extern-c p2p-wire \"p2p_as_async_plan\" ((q c-ptr) (qn i64) (s c-ptr) (sn i64) (r c-ptr) (rn i64) (o c-ptr) (on i64)) -> i64)"
+      "(extern-c p2p-uid \"p2p_as_split_uid\" ((u c-ptr) (un i64) (w i64) (l i64) (o c-ptr) (on i64)) -> i64)"
+      "(extern-c p2p-geom \"p2p_as_gather_geometry\" ((w i64) (r i64) (n i64) (dt i64) (o c-ptr) (on i64)) -> i64)"
+      "(extern-c p2p-shards \"p2p_as_shards\" ((c c-ptr) (cn i64) (w i64) (n i64) (dt i64) (rs i64) (o c-ptr) (on i64)) -> i64)"
+      "(extern-c p2p-grace \"p2p_as_grace\" ((ms i64) (flags i64)) -> i64)"
+      "(extern-c p2p-vote \"p2p_as_topo_vote\" ((w i64) (nat i64) (ok i64) (opt c-ptr) (len i64)) -> i64)"
+      "(extern-c p2p-route \"p2p_as_route\" ((q c-ptr) (qn i64) (w c-ptr) (wn i64) (op c-ptr) (on i64)) -> i64)"
+      "(extern-c p2p-info \"p2p_as_info\" ((pg c-ptr) (pn i64) (k i64) (a i64) (b i64) (l i64) (o c-ptr) (on i64)) -> i64)"
+      "(extern-c p2p-track \"p2p_as_track\" ((pg c-ptr) (pn i64) (slot i64) (stream i64) (mode i64)) -> i64)"
+      "(extern-c p2p-resize \"p2p_as_resize\" ((need i64) (s i64) (r i64)) -> i64)"
       "(def- chk! ((msg str) (ok bool)) -> bool !io (if ok t (error (cat \"FAIL: \" msg))))"
       "(def- put-str! ((p int) (off i64) (s str) (i i64)) -> i64 !ffi"
       "  (if (fx>= i (len s)) off (progn (ffi-write-u8 p (fx+ off i) (byte s i)) (put-str! p off s (fx+ i 1)))))")
@@ -429,14 +437,61 @@
       "    (ffi-write-i64 ain 120 1) (ffi-write-i64 ain 128 0) (ffi-write-i64 ain 136 1) (ffi-write-i64 ain 144 1)"
       "    (ffi-write-i64 ain 152 131072) (ffi-write-i64 ain 160 10) (ffi-write-i64 ain 168 40) (ffi-write-i64 ain 176 0)"
       "    (ffi-write-i64 ain 184 1) (ffi-write-i64 ain 192 0) (ffi-write-i64 ain 200 1) (ffi-write-i64 ain 208 2)"
-      "    (ffi-write-i64 spl 0 3) (ffi-write-i64 spl 8 5) (ffi-write-i64 spl 16 3) (ffi-write-i64 spl 24 7)"
-      "    (chk! \"p2p a2av plan ok\" (and (fx= (p2p-av ain 216 spl 32 aout 4160) 0)"
-      "                                  (fx= (ffi-read-i64-fx aout 24) 1) (fx= (ffi-read-i64-fx aout 32) 1)"
-      "                                  (fx= (ffi-read-i64-fx aout 56) 20) (fx= (ffi-read-i64-fx aout 72) 3)))"
+      "    (ffi-write-i64 spl 0 3) (ffi-write-i64 spl 8 5)"
+      "    (plans! ain spl aout)"
       "    (c-free sb) (c-free kv) (c-free spb) (c-free gm) (c-free li) (c-free lo)"
       "    (c-free st) (c-free ain) (c-free spl) (c-free aout))"
-      "  (print \"[OK] Direct C-ABI NCCL P2P leaves (25 p2p_as_* functions)\") t)"
+      "  (print \"[OK] Direct C-ABI NCCL P2P leaves (33 p2p_as_* functions)\") t)"
       "(def main () -> i64 (!io !ffi) (test-hostred!) (test-scale8!) (test-oneshot!) (test-p2p!) (print \"W3C_DIRECT_CABI_OK\") 0)")
+    "\n"))
+
+;; Exercise the extended planners at their C ABI, including failure-before-write and compact pitch.
+(def- driver-p2p-plans () -> str
+  (string-join
+    (list
+      "(def- plans! ((q int) (s int) (o int)) -> bool (!io !ffi)"
+      "  (let ((r (c-calloc 1 16)) (pg (c-calloc 1 1600)) (ids (c-calloc 2 128)))"
+      "    (ffi-write-i64 r 0 3) (ffi-write-i64 r 8 7)"
+      "    (chk! \"wire short\" (fx= (p2p-wire q 216 s 16 r 16 o 191) -20))"
+      "    (chk! \"wire exact\" (and (fx= (p2p-wire q 216 s 16 r 16 o 192) 64) (fx= (ffi-read-i64-fx o 16) 9)"
+      "      (fx= (ffi-read-i64-fx o 24) 1) (fx= (ffi-read-i64-fx o 32) 1) (fx= (ffi-read-i64-fx o 56) 20) (fx= (ffi-read-i64-fx o 104) 2) (fx= (ffi-read-i64-fx o 136) 5)"
+      "      (fx= (ffi-read-i64-fx o 152) 7) (fx= (ffi-read-i64-fx o 168) 3) (fx= (ffi-read-i64-fx o 184) 3)))"
+      "    (ffi-write-i64 q 168 39) (chk! \"short output slot\" (fx= (p2p-wire q 216 s 16 r 16 o 192) -26))"
+      "    (ffi-write-i64 q 168 40) (ffi-write-i64 r 0 4) (ffi-write-i64 r 8 6)"
+      "    (chk! \"self mismatch\" (fx= (p2p-wire q 216 s 16 r 16 o 192) -25))"
+      "    (ffi-write-i64 q 0 2) (ffi-write-i64 q 160 8) (ffi-write-i64 q 40 0)"
+      "    (chk! \"equal wire\" (and (fx= (p2p-wire q 216 s 0 r 0 o 128) 0) (fx= (ffi-read-i64-fx o 112) 4)))"
+      "    (ffi-write-i64 q 0 4) (ffi-write-i64 q 40 1)"
+      "    (chk! \"reduce wire\" (and (fx= (p2p-wire q 216 s 0 r 0 o 128) 0) (fx= (ffi-read-i64-fx o 56) 16)))"
+      "    (chk! \"shards empty root\" (and (fx= (p2p-shards s 0 4 2 0 1 o 96) 2) (fx= (ffi-read-i64-fx o 0) 1)"
+      "      (fx= (ffi-read-i64-fx o 24) 3) (fx= (ffi-read-i64-fx o 32) 4)))"
+      "    (chk! \"shards sum\" (and (fx= (p2p-shards s 16 2 8 0 0 o 48) 2) (fx= (ffi-read-i64-fx o 32) 12)"
+      "      (fx= (p2p-shards s 16 2 7 0 0 o 48) -1) (fx= (p2p-shards s 16 2 8 0 0 o 47) -1)))"
+      "    (chk! \"gather geometry\" (and (fx= (p2p-geom 8 7 3 2 o 32) 0) (fx= (ffi-read-i64-fx o 8) 84)"
+      "      (fx= (ffi-read-i64-fx o 24) 96) (fx= (p2p-geom 8 8 3 2 o 32) -1)))"
+      "    (ffi-write-u8 ids 255 42)"
+      "    (chk! \"split uid\" (and (fx= (p2p-uid ids 256 2 0 o 128) 0) (fx= (p2p-uid ids 256 2 1 o 128) 1)"
+      "      (fx= (p2p-uid ids 255 2 1 o 128) -1) (fx= (p2p-uid ids 256 2 -1 o 128) -1) (fx= (ffi-read-u8 o 127) 42)))"
+      "    (chk! \"grace\" (and (fx= (p2p-grace -1 32) 0) (fx= (p2p-grace 199 32) 99) (fx= (p2p-grace 200 32) 40)"
+      "      (fx= (p2p-grace 200 40) 5) (fx= (p2p-grace 1 0) 5000)))"
+      "    (put-str! s 0 \"10\" 0)"
+      "    (chk! \"PCIe votes\" (and (fx= (p2p-vote 2 0 1 s 1) 2) (fx= (p2p-vote 2 0 1 s 2) 1)"
+      "      (fx= (p2p-vote 3 0 1 s 0) 2) (fx= (p2p-vote 3 1 1 s 0) 0) (fx= (p2p-vote 3 0 0 s 0) 0)))"
+      "    (ffi-write-i64 q 0 2) (ffi-write-i64 q 24 5) (ffi-write-i64 q 32 71)"
+      "    (chk! \"recv route\" (and (fx= (p2p-route q 96 s 0 r 0) 2) (fx= (ffi-read-i64-fx q 24) -1)"
+      "      (fx= (ffi-read-i64-fx q 32) 5) (fx= (ffi-read-i64-fx q 64) 71)))"
+      "    (ffi-write-i64 q 0 13) (put-str! s 0 \"bf16\" 0) (put-str! r 0 \"mean\" 0)"
+      "    (chk! \"wire then op\" (and (fx= (p2p-route q 96 s 1 r 1) -1) (fx= (p2p-route q 96 s 4 r 1) -2)"
+      "      (fx= (p2p-route q 96 s 4 r 4) 13) (fx= (ffi-read-i64-fx q 32) 4) (fx= (ffi-read-i64-fx q 40) 1)"
+      "      (fx= (ffi-read-i64-fx q 72) 4)))"
+      "    (ffi-write-u8 pg 168 1) (ffi-write-u8 pg 169 1) (ffi-write-i32 pg 388 5) (ffi-write-i64 pg 416 7)"
+      "    (chk! \"info flags\" (and (fx= (p2p-info pg 1600 2 21 22 0 o 64) 2) (fx= (ffi-read-i64-fx o 8) 2)"
+      "      (fx= (ffi-read-i64-fx o 48) 22) (fx= (p2p-info pg 1600 3 0 1 2 o 64) 3) (fx= (ffi-read-i64-fx o 56) 21474836481)))"
+      "    (chk! \"check before commit\" (and (fx= (p2p-track pg 1600 7 0 1) 1) (fx= (ffi-read-u8 pg 509) 0)"
+      "      (fx= (p2p-track pg 1600 7 0 2) 1) (fx= (p2p-track pg 1600 7 0 0) 1) (fx= (p2p-track pg 1600 8 0 2) -1)"
+      "      (fx= (p2p-track pg 1599 7 1 2) -1) (fx= (ffi-read-u8 pg 509) 128) (fx= (ffi-read-u8 pg 1543) 1)))"
+      "    (chk! \"stage reuse\" (and (fx= (p2p-resize 257 512 512) 0) (fx= (p2p-resize 257 511 512) 512) (fx= (p2p-resize -1 0 0) -1)))"
+      "    (c-free r) (c-free pg) (c-free ids) t))")
     "\n"))
 
 ;; C11 Clang trapping UBSan host-integration & bit-exact parity harness across all 4 headers.
@@ -452,7 +507,9 @@
       "  return (uint16_t)((u + 0x7fffu + ((u >> 16) & 1u)) >> 16);"
       "}"
       "static void w3c_seeded_fuzz(void);"
+      "static void w3c_p2p_parity(void);"
       "int main(void) {"
+      "  w3c_p2p_parity();"
       "  /* 1. Bit-exact IEEE-754 RNE BF16 parity across 16,384 edge + PRNG bit patterns. */"
       "  uint32_t rng = 0x9e3779b9u;"
       "  for (int i = 0; i < 16384; ++i) {"
@@ -570,7 +627,103 @@
       "}")
     "\n"))
 
-;; Seeded hostile C-ABI fuzz helper covering ALL 69 W3C leaves with SIGILL handler and alarm watchdog.
+;; Check the W3C -> W8D -> NCCL boundary using actual C records and asymmetric three-rank transfers.
+(def- ubsan-xfers-src () -> str
+  (string-join
+    (list
+      "static int mode, sent, received, groups, inject;"
+      "static ncclResult_t begin_x(void) { assert(!groups); ++groups; return ncclSuccess; }"
+      "static ncclResult_t end_x(void) { assert(groups == 1); ++groups; return ncclSuccess; }"
+      "static ncclResult_t send_x(const void *p, size_t n, ncclDataType_t dt, int to, ncclComm_t c, CUstream s) {"
+      "  assert(c && !s && dt == ncclFloat32 && groups == 1 && sent < 2 && sent == received);"
+      "  assert(to == (mode ? 2*sent : 2-2*sent) && n == (mode == 3 ? 1u+to : 2u));"
+      "  assert((uintptr_t)p == 4096u + (mode == 3 ? 6u : 8u)*to); ++sent; return inject ? 1 : ncclSuccess;"
+      "}"
+      "static ncclResult_t recv_x(void *p, size_t n, ncclDataType_t dt, int from, ncclComm_t c, CUstream s) {"
+      "  assert(c && !s && dt == ncclFloat32 && groups == 1 && sent == received+1);"
+      "  assert(from == 2*received && n == (mode == 3 ? 3u-from : 2u));"
+      "  assert((uintptr_t)p == 8192u + (mode == 3 ? 10u : 8u)*from); ++received; return ncclSuccess;"
+      "}"
+      "static void check_xfers(RtDistGroup *pg) {"
+      "  g_nccl_p2p.ncclGroupStart = begin_x; g_nccl_p2p.ncclGroupEnd = end_x; g_nccl_p2p.ncclSend = send_x; g_nccl_p2p.ncclRecv = recv_x;"
+      "  RtP2pA2avIn q = {{2,3,1,3,0,0,1,1,1,1,2}, {{4096,6,24,DT_F32,1,0,1,1},{8192,6,24,DT_F32,1,0,1,2}}};"
+      "  int64_t r[3] = {3,2,1}, counts[3] = {1,2,3}; RtP2pWire a; RtP2pTransfers plan;"
+      "  for (mode = 0; mode <= 3; ++mode) {"
+      "    if (mode == 2) continue; q.in.kind = mode == 3 ? 3 : 2;"
+      "    /* Simulate a changing caller: writing validation results overwrites the source counts. */"
+      "    memcpy((uint8_t *)&a + 40, counts, 24);"
+      "    int64_t len = p2p_as_async_plan((uint8_t *)&q,sizeof(q),(uint8_t *)&a + 40,24,(uint8_t *)r,24,(uint8_t *)&a,sizeof(a));"
+      "    assert(len == (mode == 3 ? 96 : 0) && a.out.ndt == ncclFloat32 && a.meta[0] == (mode == 3 ? 3u : 1u));"
+      "    if (!mode) a.meta[0] = 0;"
+      "    assert(w8d_p2p_build_a2a_ops((uint8_t *)a.meta,64,(uint8_t *)a.splits,len,(uint8_t *)&plan,sizeof(plan)) == 2);"
+      "    assert(plan.bytes == 8 && plan.src == (mode == 3 ? 4100 : 4104) && plan.dst == (mode == 3 ? 8204 : 8200));"
+      "    for (inject = 0; inject <= 1; ++inject) {"
+      "      groups = sent = received = 0;"
+      "      assert(rt_p2p_xfers(pg,plan.ops,plan.n,a.out.ndt,NULL,mode == 3) == !inject);"
+      "      assert(groups == 2 && sent == (inject ? 1 : 2) && received == (inject ? 0 : 2));"
+      "    }"
+      "  }"
+      "  q.in.kind = 4; q.in.world = 1; q.in.rank = 0; q.slots[0].nbytes = 64;"
+      "  assert(!p2p_as_async_plan((uint8_t *)&q,sizeof(q),NULL,0,NULL,0,(uint8_t *)&a,sizeof(a)) && a.meta[7] == 24);"
+      "}")
+    "\n"))
+
+;; Compare actual C layouts and widened floor arithmetic. Mock a nonmember's three parent collectives.
+(def- ubsan-p2p-src () -> str
+  (string-join
+    (list
+      "static int votes, reject_peer;"
+      "static ncclResult_t vote(const void *src, void *dst, size_t n, ncclDataType_t dt, ncclComm_t comm, CUstream s) {"
+      "  assert(!s && comm && src == dst); ++votes; int32_t *p = dst;"
+      "  if (votes == 1) { assert(dt == ncclInt32 && n == 2 && p[0] == -1); p[2] = 2; p[3] = 0; }"
+      "  else if (votes == 2) { assert(dt == ncclUint8 && n == 128); memset((uint8_t *)dst + n, 1, n); }"
+      "  else { assert(votes == 3 && dt == ncclInt32 && n == 1 && p[0] == 1); p[1] = !reject_peer; }"
+      "  return ncclSuccess;"
+      "}"
+      "static void w3c_p2p_parity(void) {"
+      "  RtP2pShard rows[256]; RtP2pGather g; int64_t counts[256];"
+      "  for (int w = 1; w <= 256; ++w) {"
+      "    int64_t sizes[] = {0, 1, w-1, w, 2*w+1, INT64_MAX};"
+      "    for (int k = 0; k < 6; ++k) {"
+      "      int64_t n = sizes[k]; int nr = 0;"
+      "      int64_t rc = p2p_as_shards(NULL, 0, w, n, DT_U8, 1, (uint8_t *)rows, sizeof(rows));"
+      "      for (int j = 0; j < w; ++j) {"
+      "        uint64_t lo = (__uint128_t)n*j/w, hi = (__uint128_t)n*(j+1)/w; counts[j] = hi-lo;"
+      "        if (hi > lo) { assert(nr < rc && rows[nr].root == j && rows[nr].offset == lo && rows[nr].count == hi-lo); ++nr; }"
+      "      }"
+      "      assert(rc == nr); RtP2pShard ag[256];"
+      "      assert(p2p_as_shards((uint8_t *)counts, w*8, w, n, DT_U8, 0, (uint8_t *)ag, sizeof(ag)) == nr);"
+      "      assert(!memcmp(ag, rows, nr*sizeof(*rows)));"
+      "    }"
+      "    assert(!p2p_as_gather_geometry(w,w-1,128,DT_I64,(uint8_t *)&g,sizeof(g)));"
+      "    assert(g.offset == 1024u*(w-1) && g.chunk == 1024 && g.numel == w*128 && g.bytes == 1024u*w);"
+      "  }"
+      "  assert(p2p_as_shards(NULL,0,2,INT64_MAX,DT_F32,1,(uint8_t *)rows,sizeof(rows)) == -1);"
+      "  assert(p2p_as_gather_geometry(2,0,INT64_MAX,DT_U8,(uint8_t *)&g,sizeof(g)) == -1);"
+      "  assert(p2p_as_gather_geometry(1,0,INT64_MAX,DT_I64,(uint8_t *)&g,sizeof(g)) == -1);"
+      "  assert(p2p_as_resize(INT64_MAX,-1,-1) == -1 && p2p_as_grace(INT64_MAX,32) == INT64_MAX/5);"
+      "  for (int i = 0; i <= 5001; ++i) {"
+      "    int grace = i < 200 ? i/2 : i/5; assert(p2p_as_grace(i,32) == grace && p2p_as_grace(i,40) == (grace < 5 ? grace : 5));"
+      "  }"
+      "  RtDistGroup *pg = &g_dist_groups[0]; pg->active = pg->is_nccl = true; pg->nccl_comm = (ncclComm_t)pg; pg->world_size = 2;"
+      "  int64_t info[8]; pg->fx_graph_ok = UINT32_MAX;"
+      "  for (int k = 0; k <= 3; ++k) {"
+      "    assert(p2p_as_info((uint8_t *)pg,sizeof(*pg),k,4,5,6,(uint8_t *)info,sizeof(info)) == k);"
+      "    assert(info[k == 0 ? 0 : k == 2 ? 2 : 1] == 2); if (k == 3) assert((uint64_t)info[7] == UINT64_C(0xffffffff00000000));"
+      "  }"
+      "  RtState *st = calloc(1,sizeof(*st)); assert(st); g_nccl_p2p.tried = g_nccl_p2p.p2p_ok = true; g_nccl.ncclAllGather = vote;"
+      "  check_xfers(pg);"
+      "  for (reject_peer = 0; reject_peer < 2; ++reject_peer) {"
+      "    char ec[64] = {0}, eb[256]; int rank, world; votes = 0;"
+      "    assert(rt_nccl_split(st,0,1,-1,0,&rank,&world,ec,eb,sizeof(eb)) == !reject_peer);"
+      "    assert(votes == 3 && rank == -1 && !world && !g_dist_groups[1].active && !st->active_handles);"
+      "    if (reject_peer) assert(!strcmp(ec,\"ERR_DIST_PEER_REJECTED\"));"
+      "  }"
+      "  rt_host_pool_drain(st); free(st); memset(pg,0,sizeof(*pg)); memset(&g_nccl_p2p,0,sizeof(g_nccl_p2p)); g_nccl.ncclAllGather = NULL;"
+      "}")
+    "\n"))
+
+;; Seeded hostile C-ABI fuzz helper covering ALL 77 W3C leaves with SIGILL handler and alarm watchdog.
 (def- ubsan-fuzz-src () -> str
   (string-join
     (list
@@ -611,7 +764,7 @@
       "    (void)os_as_after_exchange_needed(b, l1); (void)os_as_blocks(a, c); (void)os_as_ts_blocks(a, c);"
       "    (void)os_as_eligible(b, l1); (void)os_as_twoshot(b, l1, a, c, d); (void)os_as_tmo_ns(a, c); (void)os_as_pg_info_why(a, c, d);"
       "    (void)p2p_as_parse_timeout_ms(b, l1, a); (void)p2p_as_wait_decision(a, c, d, w3c_pick(&seed), w3c_pick(&seed));"
-      "    (void)p2p_as_ag_validate_counts(b, l1, a, c, o, l2); (void)p2p_as_rs_chunk_bounds(a, c, d, o, l2);"
+      "    (void)p2p_as_ag_validate_counts(b, l1, a, c, o, l2);"
       "    (void)p2p_as_sendrecv_validate(a, c, d, w3c_pick(&seed), w3c_pick(&seed));"
       "    (void)p2p_as_split_local_validate(a, c, d, w3c_pick(&seed)); (void)p2p_as_split_plan(b, l1, a, c, o, l2);"
       "    (void)p2p_as_uid_is_zero(b, l1); (void)p2p_as_find_not_ready(b, l1, a); (void)p2p_as_dev_ranges_overlap(a, c, d, w3c_pick(&seed));"
@@ -620,7 +773,12 @@
       "    (void)p2p_as_ar_all_ok(b, l1, a, c); (void)p2p_as_ar_eligible(b, l1); (void)p2p_as_ar_launch_plan(b, l1, o, l2);"
       "    (void)p2p_as_parse_redop(b, l1); (void)p2p_as_parse_wire_prec(b, l1); (void)p2p_as_cast_grid(a, c, d);"
       "    (void)p2p_as_wait_slot_has(b, l1, a, c, d); (void)p2p_as_wait_slot_add(o, l2, a, c, d);"
-      "    (void)p2p_as_comm_plan(b, l1, o, l2, w, l3); (void)p2p_as_comm_a2av_plan(b, l1, o, l2, w, l3);"
+      "    (void)p2p_as_comm_plan(b, l1, o, l2, w, l3);"
+      "    (void)p2p_as_split_uid(b, l1, a, c, w, l3); (void)p2p_as_gather_geometry(a, c, d, 0, w, l3);"
+      "    (void)p2p_as_shards(b, l1, a, c, 0, d, w, l3); (void)p2p_as_grace(a, c); (void)p2p_as_resize(a, c, d);"
+      "    (void)p2p_as_topo_vote(a, c, d, b, l1); (void)p2p_as_route(w, l3, b, l1, o, l2);"
+      "    (void)p2p_as_info(b, l1, a, c, d, 1, w, l3); (void)p2p_as_track(w, l3, a, c, d);"
+      "    (void)p2p_as_async_plan(b, l1, o, l2, o, l2, w, l3);"
       "  }"
       "  alarm(0);"
       "}")
@@ -640,7 +798,7 @@
            (_w2 (chk! (cat "build Wave 2 leaves for UBSan host: " (str (cdr w2r))) (eq (car w2r) 'ok)))
            (csrc (sh/path-join tmp "w3c_ubsan.c"))
            (exe (sh/path-join tmp "w3c_ubsan"))
-           (_w (write-file csrc (cat (ubsan-harness-src) "\n" (ubsan-fuzz-src))))
+           (_w (write-file csrc (cat (ubsan-harness-src) "\n" (ubsan-xfers-src) "\n" (ubsan-p2p-src) "\n" (ubsan-fuzz-src))))
            (cr (sh/exec-cmd (append (list (str clang) "-std=c11" "-O1" "-g" "-ffp-contract=off" "-fno-fast-math"
                                           "-Wall" "-Wextra" "-Werror" "-fsanitize=undefined" "-fsanitize-trap=undefined"
                                           "-DALIEN_ML_HAVE_W3A_LEAVES" "-DALIEN_ML_HAVE_W3B_LEAVES"
@@ -679,7 +837,7 @@
                               (drv-src (sh/path-join tmp "w3c_drv.aln"))
                               (drv-o (sh/path-join tmp "w3c_drv.o"))
                               (drv-exe (sh/path-join tmp "w3c_drv"))
-                              (_w (write-file drv-src (cat (driver-preamble) "\n" (driver-hr-s8-src) "\n" (driver-os-p2p-src) "\n")))
+                              (_w (write-file drv-src (cat (driver-preamble) "\n" (driver-hr-s8-src) "\n" (driver-p2p-plans) "\n" (driver-os-p2p-src) "\n")))
                               (_fc (check-fail-closed-without-flag! (str cc) tmp))
                               (cr (sh/exec-cmd (list al "-O2" "--lib-dir" "lib" "--file" drv-src "--out-obj" drv-o) ""))
                               (_c1 (chk! (cat "compile direct C-ABI driver: " (at cr 1) (at cr 2)) (fx= (at cr 0) 0)))

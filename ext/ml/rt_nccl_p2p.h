@@ -1,174 +1,58 @@
 #ifndef ALIEN_ML_RT_NCCL_P2P_H
 #define ALIEN_ML_RT_NCCL_P2P_H
 
-/* rt_nccl_p2p.h -- NCCL point-to-point and multi-group extensions for alien-ml-rt.
- *
- *  - DIST_SEND / DIST_RECV / DIST_SENDRECV: ncclSend/ncclRecv always issued inside
- *    ncclGroupStart/ncclGroupEnd, so simultaneous bidirectional exchanges (1F1B
- *    pipeline steady state, ring shifts) can never deadlock on stream ordering.
- *  - DIST_ALLTOALL: grouped all-to-all (W-1 send/recv pairs + local self copy).
- *  - DIST_SPLIT: 2D-mesh sub-communicators.  ncclCommSplit only exists in
- *    NCCL >= 2.18, so the split is emulated over the parent communicator: an
- *    in-place ncclAllGather of (color, key), then of each sub-group leader's
- *    ncclUniqueId, then one ncclCommInitRank per rank.  No extra TCP ports.
- *  - Uneven-count NCCL ALLGATHER / REDUCESCATTER (floor shards used by ZeRO-1 and
- *    FSDP when numel % W != 0) via grouped ncclBroadcast / ncclReduce.
- *  - Bounded NCCL completion waits: cuStreamQuery polling with the group timeout
- *    plus ncclCommGetAsyncError; on expiry the communicator is aborted with
- *    ncclCommAbort and the RPC fails with ERR_DIST_TIMEOUT instead of hanging.
- *    Like the TCP backend, DIST_INIT timeout_ms bounds every collective of the group;
- *    ALIEN_ML_NCCL_TIMEOUT_MS overrides it for NCCL waits (0 = unbounded, legacy).
- *    Teardown has one hard cap (at most 5 s) including recovery. Isolated NCCL
- *    and capture DMA reserve the last min(5 ms, half the time left) for cancellation.
- *  - Eager P2P pre-connection: NCCL 2.10 connects send/recv lazily inside the
- *    host-blocking ncclGroupEnd, which no stream wait can bound.  Groups of up to
- *    RT_NCCL_PRECONNECT_MAX_WORLD ranks therefore exchange one element with every
- *    peer right after ncclCommInitRank (all ranks are known present then), so later
- *    P2P and all-to-all calls only ever block on the stream, where the timeout applies.
- *
- * All optional NCCL entry points are resolved lazily from the already-loaded
- * libnccl handle, so older/mock NCCL libraries keep working for the base verbs.
- * Included at the end of rt_dist.h (the guard makes direct inclusion safe too). */
-
+/* NCCL P2P and mesh collectives. W3C validates and plans; W8D lowers transfers,
+ * parses verbs and snapshots resources. Keep ownership, driver calls and fences here.
+ * Group send/recv pairs to avoid stream-order deadlock. Preconnect small groups
+ * at init: a stream watchdog cannot bound lazy setup inside ncclGroupEnd. */
 #include "rt_dist.h"
 #include <stddef.h>
 
+#ifndef ALIEN_ML_HAVE_W8D_NCCL_TP_EP_LEAVES
+#error "rt_nccl_p2p.h requires -DALIEN_ML_HAVE_W8D_NCCL_TP_EP_LEAVES + rt_w8d_nccl_tp_ep_leaves_a.o"
+#endif
+#ifndef ALIEN_ML_HAVE_W3C_LEAVES
+#error "rt_nccl_p2p.h requires -DALIEN_ML_HAVE_W3C_LEAVES + rt_nccl_p2p_leaves.o"
+#endif
 #define NCCL_P2P_SEND_RECV 1
 #define NCCL_ALL_TO_ALL 1
 #define RT_NCCL_SPLIT_NOCOLOR (-1)
 #define RT_CUDA_ERROR_NOT_READY 600
 #define RT_NCCL_UID_BYTES ((int64_t)sizeof(ncclUniqueId))
 #define RT_NCCL_PRECONNECT_MAX_WORLD 16
-
 #define RT_P2P_AR_CTAS 8u
 #define RT_CU_IPC_MEM_LAZY_ENABLE_PEER_ACCESS 0x1u
 #define RT_CU_P2P_ATTR_NATIVE_ATOMIC 3
 #define RT_CU_MEMHOSTREGISTER_DEVICEMAP 0x2u
 
-typedef struct {
-    int64_t ptr, numel, nbytes, dtype, is_cuda, flags, present, slot_id;
-} RtP2pSlotDesc;
-_Static_assert(sizeof(RtP2pSlotDesc) == 64 && offsetof(RtP2pSlotDesc, ptr) == 0 &&
-                   offsetof(RtP2pSlotDesc, numel) == 8 && offsetof(RtP2pSlotDesc, nbytes) == 16 &&
-                   offsetof(RtP2pSlotDesc, dtype) == 24 && offsetof(RtP2pSlotDesc, is_cuda) == 32 &&
-                   offsetof(RtP2pSlotDesc, flags) == 40 && offsetof(RtP2pSlotDesc, present) == 48 &&
-                   offsetof(RtP2pSlotDesc, slot_id) == 56,
-               "RtP2pSlotDesc layout");
-typedef struct {
-    int64_t nm, sub_rank, leader_rank, bad_peer;
-    int32_t members[RT_DIST_MAX_WORLD];
-    int32_t tmp[RT_DIST_MAX_WORLD];
-} RtP2pSplitBuf;
-_Static_assert(sizeof(RtP2pSplitBuf) == 2080 && offsetof(RtP2pSplitBuf, nm) == 0 &&
-                   offsetof(RtP2pSplitBuf, sub_rank) == 8 && offsetof(RtP2pSplitBuf, leader_rank) == 16 &&
-                   offsetof(RtP2pSplitBuf, bad_peer) == 24 && offsetof(RtP2pSplitBuf, members) == 32 &&
-                   offsetof(RtP2pSplitBuf, tmp) == 1056,
-               "RtP2pSplitBuf layout");
-typedef struct {
-    int64_t total, uniform, bad_rank;
-} RtP2pAgOut;
-_Static_assert(sizeof(RtP2pAgOut) == 24 && offsetof(RtP2pAgOut, total) == 0 && offsetof(RtP2pAgOut, uniform) == 8 &&
-                   offsetof(RtP2pAgOut, bad_rank) == 16,
-               "RtP2pAgOut layout");
-typedef struct {
-    int64_t req_max_bytes, cta_stride, sender_stride, total_bytes, shm_bytes;
-} RtP2pArGeom;
-_Static_assert(sizeof(RtP2pArGeom) == 40 && offsetof(RtP2pArGeom, req_max_bytes) == 0 &&
-                   offsetof(RtP2pArGeom, cta_stride) == 8 && offsetof(RtP2pArGeom, sender_stride) == 16 &&
-                   offsetof(RtP2pArGeom, total_bytes) == 24 && offsetof(RtP2pArGeom, shm_bytes) == 32,
-               "RtP2pArGeom layout");
-typedef struct {
-    int64_t all_api_ok, all_already_ready, err_code, err_rank;
-    int32_t all_devs[RT_DIST_MAX_WORLD];
-} RtP2pArAgreeBuf;
-_Static_assert(sizeof(RtP2pArAgreeBuf) == 1056 && offsetof(RtP2pArAgreeBuf, all_api_ok) == 0 &&
-                   offsetof(RtP2pArAgreeBuf, all_already_ready) == 8 && offsetof(RtP2pArAgreeBuf, err_code) == 16 &&
-                   offsetof(RtP2pArAgreeBuf, err_rank) == 24 && offsetof(RtP2pArAgreeBuf, all_devs) == 32,
-               "RtP2pArAgreeBuf layout");
-typedef struct {
-    int64_t all_topo_ok, all_nvlink, use_shm, pad0;
-} RtP2pArTopoOut;
-_Static_assert(sizeof(RtP2pArTopoOut) == 32 && offsetof(RtP2pArTopoOut, all_topo_ok) == 0 &&
-                   offsetof(RtP2pArTopoOut, all_nvlink) == 8 && offsetof(RtP2pArTopoOut, use_shm) == 16 &&
-                   offsetof(RtP2pArTopoOut, pad0) == 24,
-               "RtP2pArTopoOut layout");
-typedef struct {
-    int64_t p2p_ready, is_shm, world, rank, dtype, red_op, in_cuda, numel, nbytes, max_bytes;
-} RtP2pArPlanIn;
-_Static_assert(sizeof(RtP2pArPlanIn) == 80 && offsetof(RtP2pArPlanIn, p2p_ready) == 0 &&
-                   offsetof(RtP2pArPlanIn, is_shm) == 8 && offsetof(RtP2pArPlanIn, world) == 16 &&
-                   offsetof(RtP2pArPlanIn, rank) == 24 && offsetof(RtP2pArPlanIn, dtype) == 32 &&
-                   offsetof(RtP2pArPlanIn, red_op) == 40 && offsetof(RtP2pArPlanIn, in_cuda) == 48 &&
-                   offsetof(RtP2pArPlanIn, numel) == 56 && offsetof(RtP2pArPlanIn, nbytes) == 64 &&
-                   offsetof(RtP2pArPlanIn, max_bytes) == 72,
-               "RtP2pArPlanIn layout");
-typedef struct {
-    int64_t is_shm, world, dtype, red_op, numel, nbytes, cta_stride, in_ptr, out_ptr;
-} RtP2pArLaunchIn;
-_Static_assert(sizeof(RtP2pArLaunchIn) == 72 && offsetof(RtP2pArLaunchIn, is_shm) == 0 &&
-                   offsetof(RtP2pArLaunchIn, world) == 8 && offsetof(RtP2pArLaunchIn, dtype) == 16 &&
-                   offsetof(RtP2pArLaunchIn, red_op) == 24 && offsetof(RtP2pArLaunchIn, numel) == 32 &&
-                   offsetof(RtP2pArLaunchIn, nbytes) == 40 && offsetof(RtP2pArLaunchIn, cta_stride) == 48 &&
-                   offsetof(RtP2pArLaunchIn, in_ptr) == 56 && offsetof(RtP2pArLaunchIn, out_ptr) == 64,
-               "RtP2pArLaunchIn layout");
-typedef struct {
-    int64_t fn_id, nctas, nthreads, cshift, nv_or_n, is_generic;
-} RtP2pArLaunchOut;
-_Static_assert(sizeof(RtP2pArLaunchOut) == 48 && offsetof(RtP2pArLaunchOut, fn_id) == 0 &&
-                   offsetof(RtP2pArLaunchOut, nctas) == 8 && offsetof(RtP2pArLaunchOut, nthreads) == 16 &&
-                   offsetof(RtP2pArLaunchOut, cshift) == 24 && offsetof(RtP2pArLaunchOut, nv_or_n) == 32 &&
-                   offsetof(RtP2pArLaunchOut, is_generic) == 40,
-               "RtP2pArLaunchOut layout");
-typedef struct {
-    int64_t kind, world, rank, arg_world, ev_slot, wire_bf16, p2p_ok, has_d2d_async, st_is_cuda, in_h, out_h;
-} RtP2pCommIn;
-_Static_assert(sizeof(RtP2pCommIn) == 88 && offsetof(RtP2pCommIn, kind) == 0 && offsetof(RtP2pCommIn, world) == 8 &&
-                   offsetof(RtP2pCommIn, rank) == 16 && offsetof(RtP2pCommIn, arg_world) == 24 &&
-                   offsetof(RtP2pCommIn, ev_slot) == 32 && offsetof(RtP2pCommIn, wire_bf16) == 40 &&
-                   offsetof(RtP2pCommIn, p2p_ok) == 48 && offsetof(RtP2pCommIn, has_d2d_async) == 56 &&
-                   offsetof(RtP2pCommIn, st_is_cuda) == 64 && offsetof(RtP2pCommIn, in_h) == 72 &&
-                   offsetof(RtP2pCommIn, out_h) == 80,
-               "RtP2pCommIn layout");
-typedef struct {
-    int64_t err_code, err_aux, ndt, do_cast, need_p2p, send_tot, recv_tot, stage_bytes;
-} RtP2pCommOut;
-_Static_assert(sizeof(RtP2pCommOut) == 64 && offsetof(RtP2pCommOut, err_code) == 0 &&
-                   offsetof(RtP2pCommOut, err_aux) == 8 && offsetof(RtP2pCommOut, ndt) == 16 &&
-                   offsetof(RtP2pCommOut, do_cast) == 24 && offsetof(RtP2pCommOut, need_p2p) == 32 &&
-                   offsetof(RtP2pCommOut, send_tot) == 40 && offsetof(RtP2pCommOut, recv_tot) == 48 &&
-                   offsetof(RtP2pCommOut, stage_bytes) == 56,
-               "RtP2pCommOut layout");
-typedef struct {
-    RtP2pCommIn in;
-    RtP2pSlotDesc slots[2];
-} RtP2pA2avIn;
-_Static_assert(sizeof(RtP2pA2avIn) == 216 && offsetof(RtP2pA2avIn, in) == 0 && offsetof(RtP2pA2avIn, slots) == 88,
-               "RtP2pA2avIn layout");
-typedef struct {
-    RtP2pCommOut out;
-    int64_t send_off[RT_DIST_MAX_WORLD];
-    int64_t recv_off[RT_DIST_MAX_WORLD];
-} RtP2pA2avOut;
-_Static_assert(sizeof(RtP2pA2avOut) == 4160 && offsetof(RtP2pA2avOut, out) == 0 &&
-                   offsetof(RtP2pA2avOut, send_off) == 64 && offsetof(RtP2pA2avOut, recv_off) == 2112,
-               "RtP2pA2avOut layout");
+/* Pin the size and each field, including unused fields between consumed offsets. */
+#define P2P_SIZE(t,n) _Static_assert(sizeof(t) == (n), #t " size")
+#define P2P_AT(t,f,n) (offsetof(t,f) == (n))
+#define P2P_LAYOUT(t,n,...) _Static_assert(sizeof(t) == (n) && (__VA_ARGS__), #t " layout")
+#define P2P_IN(x) (const uint8_t *)&(x), (int64_t)sizeof(x)
+#define P2P_OUT(x) (uint8_t *)&(x), (int64_t)sizeof(x)
+#define P2P_STR(x) (const uint8_t *)(x), (int64_t)((x) ? strlen(x) : 0)
 
-#ifndef ALIEN_ML_HAVE_W8D_NCCL_TP_EP_LEAVES
-#error "rt_nccl_p2p.h requires -DALIEN_ML_HAVE_W8D_NCCL_TP_EP_LEAVES + rt_w8d_nccl_tp_ep_leaves_a.o"
-#endif
-
+typedef struct { int64_t ptr, numel, nbytes, dtype, is_cuda, flags, present, slot_id; } RtP2pSlotDesc;
+typedef struct { int64_t nm, sub_rank, leader_rank, bad_peer; int32_t members[256], tmp[256]; } RtP2pSplitBuf;
+typedef struct { int64_t total, uniform, bad_rank; } RtP2pAgOut;
+typedef struct { int64_t req_max_bytes, cta_stride, sender_stride, total_bytes, shm_bytes; } RtP2pArGeom;
+typedef struct { int64_t all_api_ok, all_already_ready, err_code, err_rank; int32_t all_devs[256]; } RtP2pArAgreeBuf;
+typedef struct { int64_t all_topo_ok, all_nvlink, use_shm, pad0; } RtP2pArTopoOut;
+typedef struct { int64_t p2p_ready, is_shm, world, rank, dtype, red_op, in_cuda, numel, nbytes, max_bytes; } RtP2pArPlanIn;
+typedef struct { int64_t is_shm, world, dtype, red_op, numel, nbytes, cta_stride, in_ptr, out_ptr; } RtP2pArLaunchIn;
+typedef struct { int64_t fn_id, nctas, nthreads, cshift, nv_or_n, is_generic; } RtP2pArLaunchOut;
+typedef struct { int64_t kind, world, rank, arg_world, ev_slot, wire_bf16, p2p_ok, has_d2d_async, st_is_cuda, in_h, out_h; } RtP2pCommIn;
+typedef struct { int64_t err_code, err_aux, ndt, do_cast, need_p2p, send_tot, recv_tot, stage_bytes; } RtP2pCommOut;
+typedef struct { RtP2pCommIn in; RtP2pSlotDesc slots[2]; } RtP2pA2avIn;
+typedef struct { RtP2pCommOut out; uint64_t meta[8]; int64_t splits[4 * RT_DIST_MAX_WORLD]; } RtP2pWire;
+typedef struct { int64_t root; uint64_t offset, count; } RtP2pShard;
+typedef struct { int64_t numel; uint64_t offset, chunk, bytes; } RtP2pGather;
 #ifndef ALIEN_ML_RT_W8D_SPAN_DEFINED
 #define ALIEN_ML_RT_W8D_SPAN_DEFINED 1
-typedef struct {
-    uint32_t off, slen;
-} RtW8dSpan;
-_Static_assert(sizeof(RtW8dSpan) == 8 && offsetof(RtW8dSpan, off) == 0 && offsetof(RtW8dSpan, slen) == 4,
-               "RtW8dSpan layout");
+typedef struct { uint32_t off, slen; } RtW8dSpan;
 #endif
-
-typedef struct {
-    int64_t vid, pg_id, seq, a0, a1, a2, h0, h1, aux0, aux1, ntoks, err_code;
-} RtW8dP2pReq;
+typedef struct { int64_t vid, pg_id, seq, a0, a1, a2, h0, h1, aux0, aux1, ntoks, err_code; } RtW8dP2pReq;
 typedef struct {
     int64_t flags, timeout_ms;
     uint64_t last_stream, order_ev, shm_host, shm_bytes, self_ptr;
@@ -184,145 +68,136 @@ typedef struct {
     int64_t had_stream, aborted, timeout_ms, n_done;
     uint64_t ev_done[RT_NCCL_COMM_EV_SLOTS];
 } RtW8dP2pCommFree;
-typedef struct {
-    int64_t peer;
-    uint64_t send_ptr;
-    int64_t send_cnt;
-    uint64_t recv_ptr;
-    int64_t recv_cnt;
-} RtW8dP2pXfer;
+typedef struct { int64_t peer; uint64_t send_ptr; int64_t send_cnt; uint64_t recv_ptr; int64_t recv_cnt; } RtW8dP2pXfer;
+typedef struct { uint64_t dst, src, bytes, n; RtW8dP2pXfer ops[RT_DIST_MAX_WORLD]; } RtP2pTransfers;
 
-_Static_assert(sizeof(RtW8dP2pReq) == 96 && offsetof(RtW8dP2pReq, vid) == 0 && offsetof(RtW8dP2pReq, pg_id) == 8 &&
-                   offsetof(RtW8dP2pReq, seq) == 16 && offsetof(RtW8dP2pReq, a0) == 24 &&
-                   offsetof(RtW8dP2pReq, a1) == 32 && offsetof(RtW8dP2pReq, a2) == 40 &&
-                   offsetof(RtW8dP2pReq, h0) == 48 && offsetof(RtW8dP2pReq, h1) == 56 &&
-                   offsetof(RtW8dP2pReq, aux0) == 64 && offsetof(RtW8dP2pReq, aux1) == 72 &&
-                   offsetof(RtW8dP2pReq, ntoks) == 80 && offsetof(RtW8dP2pReq, err_code) == 88 &&
-                   sizeof(RtW8dP2pTear) == 128 && offsetof(RtW8dP2pTear, flags) == 0 &&
-                   offsetof(RtW8dP2pTear, timeout_ms) == 8 && offsetof(RtW8dP2pTear, last_stream) == 16 &&
-                   offsetof(RtW8dP2pTear, order_ev) == 24 && offsetof(RtW8dP2pTear, shm_host) == 32 &&
-                   offsetof(RtW8dP2pTear, shm_bytes) == 40 && offsetof(RtW8dP2pTear, self_ptr) == 48 &&
-                   offsetof(RtW8dP2pTear, n_peers) == 56 && offsetof(RtW8dP2pTear, peers) == 64 &&
-                   sizeof(RtW8dP2pUnload) == 288 && offsetof(RtW8dP2pUnload, p2p_mod) == 0 &&
-                   offsetof(RtW8dP2pUnload, bf16_cast_mod) == 8 && offsetof(RtW8dP2pUnload, dev_gen) == 16 &&
-                   offsetof(RtW8dP2pUnload, ctrl_host) == 144 && offsetof(RtW8dP2pUnload, n_dev) == 272 &&
-                   offsetof(RtW8dP2pUnload, n_ctrl) == 280 && sizeof(RtW8dP2pCommFree) == 128 &&
-                   offsetof(RtW8dP2pCommFree, bf16_send) == 0 && offsetof(RtW8dP2pCommFree, bf16_recv) == 8 &&
-                   offsetof(RtW8dP2pCommFree, ev_ready) == 16 && offsetof(RtW8dP2pCommFree, comm_stream) == 24 &&
-                   offsetof(RtW8dP2pCommFree, had_stream) == 32 && offsetof(RtW8dP2pCommFree, aborted) == 40 &&
-                   offsetof(RtW8dP2pCommFree, timeout_ms) == 48 && offsetof(RtW8dP2pCommFree, n_done) == 56 &&
-                   offsetof(RtW8dP2pCommFree, ev_done) == 64 && sizeof(RtW8dP2pXfer) == 40 &&
-                   offsetof(RtW8dP2pXfer, peer) == 0 && offsetof(RtW8dP2pXfer, send_ptr) == 8 &&
-                   offsetof(RtW8dP2pXfer, send_cnt) == 16 && offsetof(RtW8dP2pXfer, recv_ptr) == 24 &&
-                   offsetof(RtW8dP2pXfer, recv_cnt) == 32,
-               "W8D P2P flat struct layout mismatch");
-_Static_assert(sizeof(RtDistGroup) == 1600 && sizeof(g_dist_groups) == 25600 && offsetof(RtDistGroup, active) == 0 &&
-                   offsetof(RtDistGroup, aborted) == 1 && offsetof(RtDistGroup, is_nccl) == 2 &&
-                   offsetof(RtDistGroup, pg_id) == 4 && offsetof(RtDistGroup, rank) == 8 &&
-                   offsetof(RtDistGroup, world_size) == 12 && offsetof(RtDistGroup, timeout_ms) == 16 &&
-                   offsetof(RtDistGroup, auth_token) == 20 && sizeof(((RtDistGroup *)0)->auth_token) == 128 &&
-                   offsetof(RtDistGroup, send_fd) == 148 && offsetof(RtDistGroup, recv_fd) == 152 &&
-                   offsetof(RtDistGroup, nccl_comm) == 160 && offsetof(RtDistGroup, p2p_ar_ready) == 168 &&
-                   offsetof(RtDistGroup, p2p_is_shm) == 169 && offsetof(RtDistGroup, p2p_all_nvlink) == 170 &&
-                   offsetof(RtDistGroup, p2p_gen) == 172 && offsetof(RtDistGroup, p2p_max_bytes) == 176 &&
-                   offsetof(RtDistGroup, p2p_slot_stride) == 184 && offsetof(RtDistGroup, p2p_cta_stride) == 192 &&
-                   offsetof(RtDistGroup, p2p_self_ptr) == 200 && offsetof(RtDistGroup, p2p_peer_ptrs) == 208 &&
-                   offsetof(RtDistGroup, p2p_shm_host) == 272 && offsetof(RtDistGroup, p2p_shm_bytes) == 280 &&
-                   offsetof(RtDistGroup, p2p_last_stream) == 288 && offsetof(RtDistGroup, p2p_has_last_stream) == 296 &&
-                   offsetof(RtDistGroup, p2p_order_ev) == 304 && offsetof(RtDistGroup, owner) == 376 &&
-                   offsetof(RtDistGroup, nccl_comm_stream) == 416 &&
-                   offsetof(RtDistGroup, nccl_ev_compute_ready) == 424 && offsetof(RtDistGroup, nccl_ev_done) == 432 &&
-                   offsetof(RtDistGroup, nccl_ev_done_recorded) == 496 &&
-                   offsetof(RtDistGroup, nccl_last_done_slot_plus1) == 504 &&
-                   offsetof(RtDistGroup, nccl_compute_waited) == 508 && offsetof(RtDistGroup, nccl_waited_mask) == 509 &&
-                   offsetof(RtDistGroup, nccl_waited_streams) == 512 &&
-                   sizeof(((RtDistGroup *)0)->nccl_waited_streams[0]) == 128 &&
-                   offsetof(RtDistGroup, nccl_waited_nstreams) == 1536 &&
-                   offsetof(RtDistGroup, bf16_send_buf) == 1544 && offsetof(RtDistGroup, bf16_send_cap) == 1552 &&
-                   offsetof(RtDistGroup, bf16_recv_buf) == 1560 && offsetof(RtDistGroup, bf16_recv_cap) == 1568 &&
-                   offsetof(RtDistGroup, fn_f32_to_bf16) == 1576 && offsetof(RtDistGroup, fn_bf16_to_f32) == 1584 &&
-                   offsetof(RtDistGroup, ptx_group_caps) == 1592 && offsetof(RtDistGroup, fallback_streams) == 1596 &&
-                   RT_MAX_DIST_GROUPS == 16 &&
-                   RT_DIST_MAX_WORLD == 256 && RT_P2P_AR_MAX_WORLD == 8 && RT_P2P_AR_CTAS == 8u &&
-                   RT_NCCL_COMM_EV_SLOTS == 8 && RT_CUDA_ERROR_NOT_READY == 600 && DT_F32 == 0 && DT_F64 == 1 &&
-                   DT_I32 == 2 && DT_U32 == 3 && DT_I64 == 4 && DT_U64 == 5 && DT_BOOL == 6 && DT_F16 == 7 &&
-                   DT_BF16 == 8 && DT_U8 == 9 && ncclUint8 == 1 && ncclInt32 == 2 && ncclUint32 == 3 &&
-                   ncclInt64 == 4 && ncclUint64 == 5 && ncclFloat16 == 6 && ncclFloat32 == 7 && ncclFloat64 == 8 &&
-                   ncclBfloat16 == 9,
-               "W8D RtDistGroup layout and constants mismatch");
+/* A short field notation keeps the byte offsets next to the target type. */
+#define P(t,f,n) P2P_AT(RtP2p##t,f,n)
+P2P_LAYOUT(RtP2pSlotDesc,64, P(SlotDesc,ptr,0) && P(SlotDesc,numel,8) && P(SlotDesc,nbytes,16) && P(SlotDesc,dtype,24) &&
+    P(SlotDesc,is_cuda,32) && P(SlotDesc,flags,40) && P(SlotDesc,present,48) && P(SlotDesc,slot_id,56));
+P2P_LAYOUT(RtP2pSplitBuf,2080, P(SplitBuf,nm,0) && P(SplitBuf,sub_rank,8) && P(SplitBuf,leader_rank,16) &&
+    P(SplitBuf,bad_peer,24) && P(SplitBuf,members,32) && P(SplitBuf,tmp,1056));
+P2P_LAYOUT(RtP2pAgOut,24, P(AgOut,total,0) && P(AgOut,uniform,8) && P(AgOut,bad_rank,16));
+P2P_LAYOUT(RtP2pArGeom,40, P(ArGeom,req_max_bytes,0) && P(ArGeom,cta_stride,8) && P(ArGeom,sender_stride,16) &&
+    P(ArGeom,total_bytes,24) && P(ArGeom,shm_bytes,32));
+P2P_LAYOUT(RtP2pArAgreeBuf,1056, P(ArAgreeBuf,all_api_ok,0) && P(ArAgreeBuf,all_already_ready,8) &&
+    P(ArAgreeBuf,err_code,16) && P(ArAgreeBuf,err_rank,24) && P(ArAgreeBuf,all_devs,32));
+P2P_LAYOUT(RtP2pArTopoOut,32, P(ArTopoOut,all_topo_ok,0) && P(ArTopoOut,all_nvlink,8) && P(ArTopoOut,use_shm,16) && P(ArTopoOut,pad0,24));
+P2P_LAYOUT(RtP2pArPlanIn,80, P(ArPlanIn,p2p_ready,0) && P(ArPlanIn,is_shm,8) && P(ArPlanIn,world,16) && P(ArPlanIn,rank,24) &&
+    P(ArPlanIn,dtype,32) && P(ArPlanIn,red_op,40) && P(ArPlanIn,in_cuda,48) && P(ArPlanIn,numel,56) && P(ArPlanIn,nbytes,64) && P(ArPlanIn,max_bytes,72));
+P2P_LAYOUT(RtP2pArLaunchIn,72, P(ArLaunchIn,is_shm,0) && P(ArLaunchIn,world,8) && P(ArLaunchIn,dtype,16) && P(ArLaunchIn,red_op,24) &&
+    P(ArLaunchIn,numel,32) && P(ArLaunchIn,nbytes,40) && P(ArLaunchIn,cta_stride,48) && P(ArLaunchIn,in_ptr,56) && P(ArLaunchIn,out_ptr,64));
+P2P_LAYOUT(RtP2pArLaunchOut,48, P(ArLaunchOut,fn_id,0) && P(ArLaunchOut,nctas,8) && P(ArLaunchOut,nthreads,16) &&
+    P(ArLaunchOut,cshift,24) && P(ArLaunchOut,nv_or_n,32) && P(ArLaunchOut,is_generic,40));
+P2P_LAYOUT(RtP2pCommIn,88, P(CommIn,kind,0) && P(CommIn,world,8) && P(CommIn,rank,16) && P(CommIn,arg_world,24) &&
+    P(CommIn,ev_slot,32) && P(CommIn,wire_bf16,40) && P(CommIn,p2p_ok,48) && P(CommIn,has_d2d_async,56) &&
+    P(CommIn,st_is_cuda,64) && P(CommIn,in_h,72) && P(CommIn,out_h,80));
+P2P_LAYOUT(RtP2pCommOut,64, P(CommOut,err_code,0) && P(CommOut,err_aux,8) && P(CommOut,ndt,16) && P(CommOut,do_cast,24) &&
+    P(CommOut,need_p2p,32) && P(CommOut,send_tot,40) && P(CommOut,recv_tot,48) && P(CommOut,stage_bytes,56));
+P2P_LAYOUT(RtP2pA2avIn,216, P(A2avIn,in,0) && P(A2avIn,slots,88));
+P2P_LAYOUT(RtP2pWire,8320, P(Wire,out,0) && P(Wire,meta,64) && P(Wire,splits,128));
+P2P_LAYOUT(RtP2pShard,24, P(Shard,root,0) && P(Shard,offset,8) && P(Shard,count,16));
+P2P_LAYOUT(RtP2pGather,32, P(Gather,numel,0) && P(Gather,offset,8) && P(Gather,chunk,16) && P(Gather,bytes,24));
+P2P_LAYOUT(RtP2pTransfers,10272, P(Transfers,dst,0) && P(Transfers,src,8) && P(Transfers,bytes,16) && P(Transfers,n,24) && P(Transfers,ops,32));
+#undef P
+P2P_SIZE(ncclUniqueId,128);
+P2P_LAYOUT(RtW8dSpan,8, P2P_AT(RtW8dSpan,off,0) && P2P_AT(RtW8dSpan,slen,4));
+#define F(t,f,n) P2P_AT(RtW8dP2p##t,f,n)
+P2P_LAYOUT(RtW8dP2pReq,96, F(Req,vid,0) && F(Req,pg_id,8) && F(Req,seq,16) && F(Req,a0,24) && F(Req,a1,32) && F(Req,a2,40) &&
+    F(Req,h0,48) && F(Req,h1,56) && F(Req,aux0,64) && F(Req,aux1,72) && F(Req,ntoks,80) && F(Req,err_code,88));
+P2P_LAYOUT(RtW8dP2pTear,128, F(Tear,flags,0) && F(Tear,timeout_ms,8) && F(Tear,last_stream,16) && F(Tear,order_ev,24) &&
+    F(Tear,shm_host,32) && F(Tear,shm_bytes,40) && F(Tear,self_ptr,48) && F(Tear,n_peers,56) && F(Tear,peers,64));
+P2P_LAYOUT(RtW8dP2pUnload,288, F(Unload,p2p_mod,0) && F(Unload,bf16_cast_mod,8) && F(Unload,dev_gen,16) &&
+    F(Unload,ctrl_host,144) && F(Unload,n_dev,272) && F(Unload,n_ctrl,280));
+P2P_LAYOUT(RtW8dP2pCommFree,128, F(CommFree,bf16_send,0) && F(CommFree,bf16_recv,8) && F(CommFree,ev_ready,16) &&
+    F(CommFree,comm_stream,24) && F(CommFree,had_stream,32) && F(CommFree,aborted,40) && F(CommFree,timeout_ms,48) &&
+    F(CommFree,n_done,56) && F(CommFree,ev_done,64));
+P2P_LAYOUT(RtW8dP2pXfer,40, F(Xfer,peer,0) && F(Xfer,send_ptr,8) && F(Xfer,send_cnt,16) && F(Xfer,recv_ptr,24) && F(Xfer,recv_cnt,32));
+#undef F
+#define G(f,n) P2P_AT(RtDistGroup,f,n)
+P2P_LAYOUT(RtDistGroup,1600, sizeof(g_dist_groups) == 25600 && G(active,0) && G(aborted,1) && G(is_nccl,2) && G(pg_id,4) &&
+    G(rank,8) && G(world_size,12) && G(timeout_ms,16) && G(auth_token,20) && sizeof(((RtDistGroup *)0)->auth_token) == 128 &&
+    G(send_fd,148) && G(recv_fd,152) && G(nccl_comm,160) && G(p2p_ar_ready,168) && G(p2p_is_shm,169) && G(p2p_all_nvlink,170) &&
+    G(p2p_gen,172) && G(p2p_max_bytes,176) && G(p2p_slot_stride,184) && G(p2p_cta_stride,192) && G(p2p_self_ptr,200) &&
+    G(p2p_peer_ptrs,208) && G(p2p_shm_host,272) && G(p2p_shm_bytes,280) && G(p2p_last_stream,288) && G(p2p_has_last_stream,296) &&
+    G(p2p_order_ev,304) && G(owner,376) && G(fx_graph_ok,388) && G(nccl_comm_stream,416) && G(nccl_ev_compute_ready,424) &&
+    G(nccl_ev_done,432) && G(nccl_ev_done_recorded,496) && G(nccl_last_done_slot_plus1,504) && G(nccl_compute_waited,508) &&
+    G(nccl_waited_mask,509) && G(nccl_waited_streams,512) && sizeof(((RtDistGroup *)0)->nccl_waited_streams[0]) == 128 &&
+    G(nccl_waited_nstreams,1536) && G(bf16_send_buf,1544) && G(bf16_send_cap,1552) && G(bf16_recv_buf,1560) && G(bf16_recv_cap,1568) &&
+    G(fn_f32_to_bf16,1576) && G(fn_bf16_to_f32,1584) && G(ptx_group_caps,1592) && G(fallback_streams,1596));
+#undef G
+#undef P2P_SIZE
+#undef P2P_LAYOUT
+#undef P2P_AT
+_Static_assert(RT_MAX_DIST_GROUPS == 16 && RT_DIST_MAX_WORLD == 256 && RT_P2P_AR_MAX_WORLD == 8 && RT_P2P_AR_CTAS == 8u &&
+    RT_NCCL_COMM_EV_SLOTS == 8 && RT_CUDA_ERROR_NOT_READY == 600 && DT_F32 == 0 && DT_F64 == 1 && DT_I32 == 2 && DT_U32 == 3 &&
+    DT_I64 == 4 && DT_U64 == 5 && DT_BOOL == 6 && DT_F16 == 7 && DT_BF16 == 8 && DT_U8 == 9 && ncclUint8 == 1 && ncclInt32 == 2 &&
+    ncclUint32 == 3 && ncclInt64 == 4 && ncclUint64 == 5 && ncclFloat16 == 6 && ncclFloat32 == 7 && ncclFloat64 == 8 &&
+    ncclBfloat16 == 9, "W3C/W8D constants");
 
-extern int64_t w8d_p2p_parse_dispatch(const uint8_t *flat, int64_t flen, const uint8_t *spans, int64_t slen,
-                                      uint8_t *req, int64_t rlen);
-extern int64_t w8d_p2p_poll_step(int64_t cu_res, int64_t elapsed, int64_t timeout, int64_t it, int64_t mode);
-extern int64_t w8d_p2p_clear_cuda_syms(uint8_t *api, int64_t alen);
-extern int64_t w8d_p2p_clear_last_stream(uint8_t *groups, int64_t glen, int64_t owner_ptr, int64_t stream_ptr);
-extern int64_t w8d_p2p_order_before_graph(const uint8_t *groups, int64_t glen, int64_t owner_ptr, int64_t stream_ptr,
-                                          uint8_t *out_evs, int64_t elen);
-extern int64_t w8d_p2p_ar_collect_teardown(uint8_t *pg, int64_t plen, int64_t phase_flags, uint8_t *out, int64_t olen);
-extern int64_t w8d_p2p_unload_collect(uint8_t *api, int64_t alen, uint8_t *out, int64_t olen);
-extern int64_t w8d_p2p_ar_commit_group(uint8_t *pg, int64_t plen, const uint8_t *cfg, int64_t clen,
-                                       const uint8_t *peers, int64_t prlen);
-extern int64_t w8d_p2p_ar_pack_params(const uint8_t *pg, int64_t plen, const uint8_t *lo, int64_t lolen,
-                                      const uint8_t *meta, int64_t mlen, uint8_t *out_args, int64_t olen);
-extern int64_t w8d_p2p_ar_stream_plan(const uint8_t *pg, int64_t plen, const uint8_t *slots, int64_t slen,
-                                      uint8_t *out, int64_t olen);
-extern int64_t w8d_p2p_comm_collect_free(uint8_t *pg, int64_t plen, int64_t phase, uint8_t *out, int64_t olen);
-extern int64_t w8d_p2p_comm_sync_plan(const uint8_t *groups, int64_t glen, int64_t owner_ptr, int64_t cur_stream,
-                                      int64_t flags, uint8_t *out, int64_t olen);
-extern int64_t w8d_p2p_build_a2a_ops(const uint8_t *meta, int64_t mlen, const uint8_t *splits_offs, int64_t solen,
-                                     uint8_t *out, int64_t olen);
-extern int64_t w8d_p2p_split_init_group(uint8_t *dst_pg, int64_t dlen, const uint8_t *src_pg, int64_t slen,
-                                        const uint8_t *meta, int64_t mlen);
-extern int64_t w8d_p2p_fmt_info(int64_t kind, const uint8_t *args, int64_t alen, const uint8_t *extra, int64_t elen,
-                                uint8_t *out, int64_t olen);
-extern int64_t w8d_p2p_comm_slot_ctrl(uint8_t *pg, int64_t plen, int64_t slot, int64_t mode);
+/* Each slice flattens to two ABI words. */
+#define P2P_RO const uint8_t *, int64_t
+#define P2P_RW uint8_t *, int64_t
+extern int64_t w8d_p2p_parse_dispatch(P2P_RO, P2P_RO, P2P_RW);
+extern int64_t w8d_p2p_poll_step(int64_t, int64_t, int64_t, int64_t, int64_t);
+extern int64_t w8d_p2p_clear_cuda_syms(P2P_RW);
+extern int64_t w8d_p2p_clear_last_stream(P2P_RW, int64_t, int64_t);
+extern int64_t w8d_p2p_order_before_graph(P2P_RO, int64_t, int64_t, P2P_RW);
+extern int64_t w8d_p2p_ar_collect_teardown(P2P_RW, int64_t, P2P_RW);
+extern int64_t w8d_p2p_unload_collect(P2P_RW, P2P_RW);
+extern int64_t w8d_p2p_ar_commit_group(P2P_RW, P2P_RO, P2P_RO);
+extern int64_t w8d_p2p_ar_pack_params(P2P_RO, P2P_RO, P2P_RO, P2P_RW);
+extern int64_t w8d_p2p_ar_stream_plan(P2P_RO, P2P_RO, P2P_RW);
+extern int64_t w8d_p2p_comm_collect_free(P2P_RW, int64_t, P2P_RW);
+extern int64_t w8d_p2p_comm_sync_plan(P2P_RO, int64_t, int64_t, int64_t, P2P_RW);
+extern int64_t w8d_p2p_build_a2a_ops(P2P_RO, P2P_RO, P2P_RW);
+extern int64_t w8d_p2p_split_init_group(P2P_RW, P2P_RO, P2P_RO);
+extern int64_t w8d_p2p_fmt_info(int64_t, P2P_RO, P2P_RO, P2P_RW);
+extern int64_t w8d_p2p_comm_slot_ctrl(P2P_RW, int64_t, int64_t);
+extern int64_t p2p_as_parse_timeout_ms(P2P_RO, int64_t);
+extern int64_t p2p_as_wait_decision(int64_t, int64_t, int64_t, int64_t, int64_t);
+extern int64_t p2p_as_ag_validate_counts(P2P_RO, int64_t, int64_t, P2P_RW);
+extern int64_t p2p_as_sendrecv_validate(int64_t, int64_t, int64_t, int64_t, int64_t);
+extern int64_t p2p_as_split_local_validate(int64_t, int64_t, int64_t, int64_t);
+extern int64_t p2p_as_split_plan(P2P_RO, int64_t, int64_t, P2P_RW);
+extern int64_t p2p_as_uid_is_zero(P2P_RO);
+extern int64_t p2p_as_find_not_ready(P2P_RO, int64_t);
+extern int64_t p2p_as_dev_ranges_overlap(int64_t, int64_t, int64_t, int64_t);
+extern int64_t p2p_as_shm_path_ok(P2P_RO);
+extern int64_t p2p_as_align_up_256(int64_t);
+extern int64_t p2p_as_ar_clamp_geom(int64_t, int64_t, P2P_RW);
+extern int64_t p2p_as_ar_agree_check(P2P_RO, int64_t, P2P_RW);
+extern int64_t p2p_as_ar_topo_decide(P2P_RO, int64_t, P2P_RW);
+extern int64_t p2p_as_ar_all_ok(P2P_RO, int64_t, int64_t);
+extern int64_t p2p_as_ar_eligible(P2P_RO);
+extern int64_t p2p_as_ar_launch_plan(P2P_RO, P2P_RW);
+extern int64_t p2p_as_parse_redop(P2P_RO);
+extern int64_t p2p_as_parse_wire_prec(P2P_RO);
+extern int64_t p2p_as_cast_grid(int64_t, int64_t, int64_t);
+extern int64_t p2p_as_wait_slot_has(P2P_RO, int64_t, int64_t, int64_t);
+extern int64_t p2p_as_wait_slot_add(P2P_RW, int64_t, int64_t, int64_t);
+extern int64_t p2p_as_comm_plan(P2P_RO, P2P_RO, P2P_RW);
+extern int64_t p2p_as_split_uid(P2P_RO, int64_t, int64_t, P2P_RW);
+extern int64_t p2p_as_gather_geometry(int64_t, int64_t, int64_t, int64_t, P2P_RW);
+extern int64_t p2p_as_shards(P2P_RO, int64_t, int64_t, int64_t, int64_t, P2P_RW);
+extern int64_t p2p_as_grace(int64_t, int64_t);
+extern int64_t p2p_as_topo_vote(int64_t, int64_t, int64_t, P2P_RO);
+extern int64_t p2p_as_route(P2P_RW, P2P_RO, P2P_RO);
+extern int64_t p2p_as_info(P2P_RO, int64_t, int64_t, int64_t, int64_t, P2P_RW);
+extern int64_t p2p_as_track(P2P_RW, int64_t, int64_t, int64_t);
+extern int64_t p2p_as_resize(int64_t, int64_t, int64_t);
+extern int64_t p2p_as_async_plan(P2P_RO, P2P_RO, P2P_RO, P2P_RW);
+#undef P2P_RO
+#undef P2P_RW
 
-#ifndef ALIEN_ML_HAVE_W3C_LEAVES
-#error "rt_nccl_p2p.h requires -DALIEN_ML_HAVE_W3C_LEAVES + rt_nccl_p2p_leaves.o"
-#endif
-extern int64_t p2p_as_parse_timeout_ms(const uint8_t *s, int64_t n, int64_t dflt);
-extern int64_t p2p_as_wait_decision(int64_t elapsed, int64_t timeout, int64_t err_since, int64_t now,
-                                    int64_t async_err);
-extern int64_t p2p_as_ag_validate_counts(const uint8_t *counts, int64_t cn, int64_t w_rank, int64_t mine, uint8_t *out,
-                                         int64_t on);
-extern int64_t p2p_as_rs_chunk_bounds(int64_t numel, int64_t j, int64_t w, uint8_t *out, int64_t on);
-extern int64_t p2p_as_sendrecv_validate(int64_t w_rank, int64_t sp, int64_t rp, int64_t sdt_rdt, int64_t rnumel);
-extern int64_t p2p_as_split_local_validate(int64_t parent_id, int64_t new_id, int64_t color, int64_t new_active);
-extern int64_t p2p_as_split_plan(const uint8_t *kv, int64_t kvn, int64_t w_pr, int64_t color, uint8_t *buf, int64_t bn);
-extern int64_t p2p_as_uid_is_zero(const uint8_t *uid, int64_t un);
-extern int64_t p2p_as_find_not_ready(const uint8_t *readies, int64_t rn, int64_t w);
-extern int64_t p2p_as_dev_ranges_overlap(int64_t a0, int64_t an, int64_t b0, int64_t bn);
-extern int64_t p2p_as_shm_path_ok(const uint8_t *path, int64_t pn);
-extern int64_t p2p_as_align_up_256(int64_t n);
-extern int64_t p2p_as_ar_clamp_geom(int64_t req_max_bytes, int64_t w, uint8_t *out, int64_t on);
-extern int64_t p2p_as_ar_agree_check(const uint8_t *agree, int64_t an, int64_t w, uint8_t *buf, int64_t bn);
-extern int64_t p2p_as_ar_topo_decide(const uint8_t *topo, int64_t tn, int64_t w, uint8_t *out, int64_t on);
-extern int64_t p2p_as_ar_all_ok(const uint8_t *buf, int64_t bn, int64_t w, int64_t stride);
-extern int64_t p2p_as_ar_eligible(const uint8_t *in, int64_t in_n);
-extern int64_t p2p_as_ar_launch_plan(const uint8_t *in, int64_t in_n, uint8_t *out, int64_t on);
-extern int64_t p2p_as_parse_redop(const uint8_t *s, int64_t n);
-extern int64_t p2p_as_parse_wire_prec(const uint8_t *s, int64_t n);
-extern int64_t p2p_as_cast_grid(int64_t src, int64_t dst, int64_t n);
-extern int64_t p2p_as_wait_slot_has(const uint8_t *streams, int64_t sn, int64_t nstreams, int64_t mask_bit,
-                                    int64_t stream_ptr);
-extern int64_t p2p_as_wait_slot_add(uint8_t *streams, int64_t sn, int64_t nstreams, int64_t mask_and_write,
-                                    int64_t stream_ptr);
-extern int64_t p2p_as_comm_plan(const uint8_t *in, int64_t in_n, const uint8_t *slots, int64_t sln, uint8_t *out,
-                                int64_t on);
-extern int64_t p2p_as_comm_a2av_plan(const uint8_t *ins, int64_t inn, const uint8_t *sp, int64_t spn, uint8_t *oo,
-                                     int64_t oon);
+static inline void *rt_p2p_slot_ptr(const RtSlot *s) {
+    return s->is_cuda ? (void *)(uintptr_t)s->dev_ptr : s->host_ptr;
+}
 
-static inline void rt_p2p_fill_slot(RtP2pSlotDesc *d, const RtSlot *s) {
-    memset(d, 0, sizeof(*d));
-    if (!s) return;
-    d->ptr = s->is_cuda ? (int64_t)(uint64_t)s->dev_ptr : (int64_t)(uintptr_t)s->host_ptr;
-    d->numel = s->numel;
-    d->nbytes = (int64_t)(uint64_t)s->nbytes;
-    d->dtype = (int64_t)s->dtype;
-    d->is_cuda = s->is_cuda ? 1 : 0;
-    d->flags = (s->is_mmap ? 1 : 0) | (s->is_kv_pool ? 2 : 0);
-    d->present = 1;
-    d->slot_id = (int64_t)(uintptr_t)s;
+static inline RtP2pSlotDesc rt_p2p_slot(const RtSlot *s) {
+    if (!s) return (RtP2pSlotDesc){0};
+    return (RtP2pSlotDesc){(intptr_t)rt_p2p_slot_ptr(s), s->numel, (int64_t)s->nbytes, s->dtype, s->is_cuda,
+                           s->is_mmap | (s->is_kv_pool << 1), 1, (intptr_t)s};
 }
 
 typedef struct {
@@ -383,25 +258,13 @@ _Static_assert(sizeof(RtNcclP2pApi) == 728 && offsetof(RtNcclP2pApi, cu_tried) =
                    offsetof(RtNcclP2pApi, fn_bf16_to_f32) == 720,
                "W8D RtNcclP2pApi layout mismatch");
 
-/* -------------------------------------------------------------------------
- * Built-in PTX 7.0 Direct NVLink/PCIe Push-Based One-Shot AllReduce Kernels
- *
- * Each CTA b in 0..7 pushes its local input slice via 128-bit posted writes
- * into every peer's local inbox[slot][rank], syncs CTA-to-CTA via device-resident
- * monotonic generation flags (zero host sync, 100% CUDA Graph capture+replay safe),
- * and reduces exclusively from local HBM2e (zero remote PCIe reads!).
- * Every kernel compiles with 0 B stack and 0 B spills on sm_80/sm_90.
- * ------------------------------------------------------------------------- */
-
-/* Pure-Alien PTX emitted into build-time overlay rt_nccl_p2p_ptx.h
- * by ext/ml/kernels/emit_ml_ptx.aln (source: ext/ml/kernels/emit_nccl_p2p.aln). */
 #ifdef ALIEN_ML_HAVE_GENERATED_PTX
 #include "rt_nccl_p2p_ptx.h"
 #endif
 
 /* Clears all cached optional CUDA driver symbols (used on dlclose and before switching driver DSOs). */
 static void rt_nccl_p2p_clear_cuda_syms(void) {
-    (void)w8d_p2p_clear_cuda_syms((uint8_t *)&g_nccl_p2p, (int64_t)sizeof(g_nccl_p2p));
+    (void)w8d_p2p_clear_cuda_syms(P2P_OUT(g_nccl_p2p));
 }
 
 static void rt_nccl_p2p_on_cuda_dlclose(void *dl_handle) {
@@ -411,18 +274,14 @@ static void rt_nccl_p2p_on_cuda_dlclose(void *dl_handle) {
 
 /* Resolves optional NCCL/CUDA entry points once per loaded DSO; never fails the base NCCL load. */
 static void rt_nccl_p2p_resolve(RtState *st) {
+#define P2P_SYM(fn) {&g_nccl_p2p.fn, #fn, NULL}
+#define P2P_V2(fn) {&g_nccl_p2p.fn, #fn "_v2", #fn}
     if (!g_nccl_p2p.tried && g_nccl.loaded && g_nccl.dl_handle) {
         void *h = g_nccl.dl_handle;
         g_nccl_p2p.tried = true;
         static const RtDistDlSym nsyms[] = {
-            {&g_nccl_p2p.ncclSend, "ncclSend", NULL},
-            {&g_nccl_p2p.ncclRecv, "ncclRecv", NULL},
-            {&g_nccl_p2p.ncclGroupStart, "ncclGroupStart", NULL},
-            {&g_nccl_p2p.ncclGroupEnd, "ncclGroupEnd", NULL},
-            {&g_nccl_p2p.ncclReduce, "ncclReduce", NULL},
-            {&g_nccl_p2p.ncclCommAbort, "ncclCommAbort", NULL},
-            {&g_nccl_p2p.ncclCommGetAsyncError, "ncclCommGetAsyncError", NULL},
-            {&g_nccl_p2p.ncclGetVersion, "ncclGetVersion", NULL}};
+            P2P_SYM(ncclSend), P2P_SYM(ncclRecv), P2P_SYM(ncclGroupStart), P2P_SYM(ncclGroupEnd),
+            P2P_SYM(ncclReduce), P2P_SYM(ncclCommAbort), P2P_SYM(ncclCommGetAsyncError), P2P_SYM(ncclGetVersion)};
         /* Only Send, Recv, GroupStart and GroupEnd are required. */
         g_nccl_p2p.p2p_ok = (rt_dist_dl_load(h, nsyms, sizeof(nsyms) / sizeof(*nsyms)) & 15u) == 15u;
         int v = 0;
@@ -434,31 +293,15 @@ static void rt_nccl_p2p_resolve(RtState *st) {
         g_nccl_p2p.cu_tried = true;
         g_nccl_p2p.cu_dl_handle = st->cu.dl_handle;
         static const RtDistDlSym csyms[] = {
-            {&g_nccl_p2p.cuStreamQuery, "cuStreamQuery", NULL},
-            {&g_nccl_p2p.cuEventQuery, "cuEventQuery", NULL},
-            {&g_nccl_p2p.cuStreamWaitEvent, "cuStreamWaitEvent", NULL},
-            {&g_nccl_p2p.cuDeviceCanAccessPeer, "cuDeviceCanAccessPeer", NULL},
-            {&g_nccl_p2p.cuDeviceGetP2PAttribute, "cuDeviceGetP2PAttribute", NULL},
-            {&g_nccl_p2p.cuIpcGetMemHandle, "cuIpcGetMemHandle", NULL},
-            {&g_nccl_p2p.cuIpcOpenMemHandle, "cuIpcOpenMemHandle_v2", "cuIpcOpenMemHandle"},
-            {&g_nccl_p2p.cuIpcCloseMemHandle, "cuIpcCloseMemHandle", NULL},
-            {&g_nccl_p2p.cuMemHostRegister, "cuMemHostRegister_v2", "cuMemHostRegister"},
-            {&g_nccl_p2p.cuMemHostGetDevicePointer, "cuMemHostGetDevicePointer_v2", "cuMemHostGetDevicePointer"},
-            {&g_nccl_p2p.cuMemHostUnregister, "cuMemHostUnregister", NULL},
-            {&g_nccl_p2p.cuMemHostAlloc, "cuMemHostAlloc", NULL},
-            {&g_nccl_p2p.cuMemFreeHost, "cuMemFreeHost", NULL},
-            {&g_nccl_p2p.cuCtxGetStreamPriorityRange, "cuCtxGetStreamPriorityRange", NULL},
-            {&g_nccl_p2p.cuStreamCreateWithPriority, "cuStreamCreateWithPriority", NULL}};
+            P2P_SYM(cuStreamQuery), P2P_SYM(cuEventQuery), P2P_SYM(cuStreamWaitEvent), P2P_SYM(cuDeviceCanAccessPeer),
+            P2P_SYM(cuDeviceGetP2PAttribute), P2P_SYM(cuIpcGetMemHandle), P2P_V2(cuIpcOpenMemHandle),
+            P2P_SYM(cuIpcCloseMemHandle), P2P_V2(cuMemHostRegister), P2P_V2(cuMemHostGetDevicePointer),
+            P2P_SYM(cuMemHostUnregister), P2P_SYM(cuMemHostAlloc), P2P_SYM(cuMemFreeHost),
+            P2P_SYM(cuCtxGetStreamPriorityRange), P2P_SYM(cuStreamCreateWithPriority)};
+#undef P2P_SYM
+#undef P2P_V2
         (void)rt_dist_dl_load(st->cu.dl_handle, csyms, sizeof(csyms) / sizeof(*csyms));
     }
-}
-
-static inline void *rt_p2p_slot_ptr(const RtSlot *s) {
-    return s->is_cuda ? (void *)(uintptr_t)s->dev_ptr : s->host_ptr;
-}
-
-static inline void *rt_p2p_ptr_off(void *base, size_t off) {
-    return (void *)((uint8_t *)base + off);
 }
 
 /* Aborts (not destroys) a group's NCCL communicator: safe with operations in flight.
@@ -485,8 +328,7 @@ static int64_t rt_teardown_remaining(void) {
 
 /* Leave abort grace inside the same deadline for both the drain and peer barrier. */
 static int64_t rt_abort_grace(int64_t ms) {
-    if (ms <= 1) return 0;
-    return ms < 200 ? ms / 2 : ms / 5;
+    return p2p_as_grace(ms, 32);
 }
 
 /* Bounded CUDA stream/event polling loop driven by w8d_p2p_poll_step.
@@ -631,497 +473,302 @@ static RtDistGroup *rt_p2p_group(RtState *st, int pg_id, char *errcode, char *er
     return pg;
 }
 
-/* Allocates a scratch slot and fills it from host memory (device or host session). */
-static int rt_p2p_scratch(RtState *st, RtDtype dt, int64_t numel, const void *init, size_t init_off,
-                          size_t init_bytes, char *errcode, char *errbuf, size_t errsz) {
-    uint64_t h = 0;
-    int slot = rt_alloc_slot(st, dt, numel, &h, errbuf, errsz);
-    if (slot < 0) {
-        strcpy(errcode, st->poisoned ? "ERR_SESSION_POISONED" : "ERR_OOM");
-        return -1;
-    }
+/* A failed enqueue may have submitted work. Drain before returning any owned slot;
+ * a failed wait has already applied the appropriate abort/poison policy. */
+static bool rt_p2p_finish(RtState *st, RtDistGroup *pg, bool launched, const char *what, const char *failure,
+                          int slot, uint64_t *out, char *ec, char *eb, size_t cap) {
+    if (!launched) rt_nccl_abort_drain(st, pg);
+    else if (rt_nccl_wait(st, pg, what, ec, eb, cap)) return true;
+    if (slot >= 0) rt_free_slot_idx(st, slot);
+    if (out) *out = 0;
+    return !launched && rt_dist_errf(ec, eb, cap, st->poisoned ? "ERR_SESSION_POISONED" : "ERR_DIST_NCCL", "%s", failure);
+}
+
+static int rt_p2p_alloc(RtState *st, RtDtype dt, int64_t n, uint64_t *out, char *ec, char *eb, size_t cap) {
+    int slot = rt_alloc_slot(st, dt, n, out, eb, cap);
+    if (slot < 0) strcpy(ec, st->poisoned ? "ERR_SESSION_POISONED" : "ERR_OOM");
+    return slot;
+}
+
+/* Order pageable uploads on the session stream: a nonblocking stream need not wait for legacy HtoD. */
+static int rt_p2p_scratch(RtState *st, RtDtype dt, int64_t n, const void *src, size_t off, size_t bytes,
+                          char *ec, char *eb, size_t cap) {
+    int slot = rt_p2p_alloc(st, dt, n, NULL, ec, eb, cap);
+    if (slot < 0 || !src || !bytes) return slot;
     RtSlot *s = &st->slots[slot];
-    if (init && init_bytes > 0) {
-        if (s->is_cuda) {
-            /* A pageable legacy-stream HtoD can return before its DMA lands, and a non-blocking
-             * session stream (STREAM_SET) does not wait for it: order the upload on that stream. */
-            CUresult cr = st->cu.cuMemcpyHtoDAsync_v2
-                ? st->cu.cuMemcpyHtoDAsync_v2(s->dev_ptr + init_off, init, init_bytes, st->cu.stream)
-                : st->cu.cuMemcpyHtoD_v2(s->dev_ptr + init_off, init, init_bytes);
-            if (cr != CUDA_SUCCESS) {
-                rt_free_slot_idx(st, slot);
-                rt_op_errf(errcode, errbuf, errsz, "ERR_CUDA", "cuMemcpyHtoD_v2 failed for NCCL scratch"); return -1;
-            }
-        } else {
-            memcpy((uint8_t *)s->host_ptr + init_off, init, init_bytes);
-        }
+    if (!s->is_cuda) memcpy((uint8_t *)s->host_ptr + off, src, bytes);
+    else if ((st->cu.cuMemcpyHtoDAsync_v2 ? st->cu.cuMemcpyHtoDAsync_v2(s->dev_ptr + off, src, bytes, st->cu.stream)
+                                          : st->cu.cuMemcpyHtoD_v2(s->dev_ptr + off, src, bytes)) != CUDA_SUCCESS) {
+        rt_free_slot_idx(st, slot);
+        rt_op_errf(ec, eb, cap, "ERR_CUDA", "cuMemcpyHtoD_v2 failed for NCCL scratch");
+        return -1;
     }
     return slot;
 }
 
-/* Copies a (synchronized) scratch slot back to host memory. */
-static bool rt_p2p_scratch_read(RtState *st, int slot, void *dst, size_t nbytes,
-                                char *errcode, char *errbuf, size_t errsz) {
-    RtSlot *s = &st->slots[slot];
-    if (nbytes == 0) return true;
-    if (s->is_cuda) {
-        if (st->cu.cuMemcpyDtoH_v2(dst, s->dev_ptr, nbytes) != CUDA_SUCCESS) return rt_dist_errf(errcode, errbuf, errsz, "ERR_CUDA", "cuMemcpyDtoH_v2 failed for NCCL scratch");
-    } else {
-        memcpy(dst, s->host_ptr, nbytes);
-    }
-    return true;
-}
+static inline CUstream rt_p2p_stream(RtState *st) { return st && st->is_cuda ? st->cu.stream : NULL; }
 
-/* In-place ncclAllGather of `per_rank` elements per rank over pg into host `out`
- * (W * per_rank * es bytes), with this rank's contribution taken from `mine`. */
+/* In-place metadata exchange. Peers are already entering the collective on local allocation failure. */
 static bool rt_nccl_host_allgather(RtState *st, RtDistGroup *pg, RtDtype dt, ncclDataType_t ndt,
-                                   int64_t per_rank, const void *mine, void *out,
-                                   char *errcode, char *errbuf, size_t errsz) {
-    int W = pg->world_size;
-    size_t es = rt_dtype_size(dt);
-    size_t chunk = (size_t)per_rank * es;
-    int slot = rt_p2p_scratch(st, dt, per_rank * (int64_t)W, mine, chunk * (size_t)pg->rank, chunk,
-                              errcode, errbuf, errsz);
-    if (slot < 0) {
-        /* Peers are entering this collective: abort so this rank's comm cannot drift out of step. */
+                                   int64_t n, const void *mine, void *out, char *ec, char *eb, size_t cap) {
+    RtP2pGather g;
+    if (p2p_as_gather_geometry(pg->world_size, pg->rank, n, dt, P2P_OUT(g))) {
         rt_nccl_abort_comm(pg);
-        return false;
+        return rt_dist_errf(ec, eb, cap, "ERR_INVALID_ARG", "NCCL metadata size overflow");
     }
-    void *base = rt_p2p_slot_ptr(&st->slots[slot]);
-    CUstream stream = (st && st->is_cuda) ? st->cu.stream : NULL;
-    if (g_nccl.ncclAllGather(rt_p2p_ptr_off(base, chunk * (size_t)pg->rank), base, (size_t)per_rank,
-                             ndt, pg->nccl_comm, stream) != ncclSuccess) {
-        rt_nccl_abort_drain(st, pg);
-        rt_free_slot_idx(st, slot);
-        return rt_dist_errf(errcode, errbuf, errsz, st->poisoned ? "ERR_SESSION_POISONED" : "ERR_DIST_NCCL", "ncclAllGather (metadata exchange) failed");
-    }
-    if (!rt_nccl_wait(st, pg, "ncclAllGather metadata exchange", errcode, errbuf, errsz)) {
-        rt_free_slot_idx(st, slot);
-        return false;
-    }
-    bool ok = rt_p2p_scratch_read(st, slot, out, chunk * (size_t)W, errcode, errbuf, errsz);
+    int slot = rt_p2p_scratch(st, dt, g.numel, mine, g.offset, g.chunk, ec, eb, cap);
+    if (slot < 0) { rt_nccl_abort_comm(pg); return false; }
+    RtSlot *s = &st->slots[slot];
+    uint8_t *base = rt_p2p_slot_ptr(s);
+    bool ok = g_nccl.ncclAllGather(base + g.offset, base, n, ndt, pg->nccl_comm, rt_p2p_stream(st)) == ncclSuccess;
+    if (!rt_p2p_finish(st, pg, ok, "ncclAllGather metadata exchange", "ncclAllGather (metadata exchange) failed",
+                       slot, NULL, ec, eb, cap)) return false;
+    if (g.bytes && !s->is_cuda) memcpy(out, base, g.bytes);
+    else if (g.bytes && st->cu.cuMemcpyDtoH_v2(out, s->dev_ptr, g.bytes) != CUDA_SUCCESS)
+        ok = rt_dist_errf(ec, eb, cap, "ERR_CUDA", "cuMemcpyDtoH_v2 failed for NCCL scratch");
     rt_free_slot_idx(st, slot);
     return ok;
 }
 
-/* -------------------------------------------------------------------------
- * Uneven-count NCCL collectives (called from rt_dist.h NCCL branches)
- * ------------------------------------------------------------------------- */
-
-/* Rank-order NCCL all-gather that tolerates different per-rank counts. The caller has
- * already exchanged every rank's count (rt_dist_allgather's NCCL schedule preflight, which
- * also checks seq/op/dtype agreement); uses ncclAllGather when uniform, else grouped
- * ncclBroadcast. */
 static inline CUresult rt_p2p_d2d(RtState *st, CUdeviceptr dst, CUdeviceptr src, size_t nbytes, CUstream stream) {
     if (st->cu.cuMemcpyDtoDAsync_v2) return st->cu.cuMemcpyDtoDAsync_v2(dst, src, nbytes, stream);
     return st->cu.cuMemcpyDtoD_v2 ? st->cu.cuMemcpyDtoD_v2(dst, src, nbytes) : (CUresult)1;
 }
 
-static bool rt_nccl_allgather_counts(RtState *st, RtDistGroup *pg, RtSlot *in, ncclDataType_t ndt,
-                                     const int64_t *counts, uint64_t *out_h,
-                                     char *errcode, char *errbuf, size_t errsz) {
-    int W = pg->world_size, r = pg->rank;
-    size_t es = rt_dtype_size(in->dtype);
-    rt_nccl_p2p_resolve(st);
-    RtP2pAgOut ago = {0};
-    int64_t agrc = p2p_as_ag_validate_counts((const uint8_t *)counts, (int64_t)((size_t)W * sizeof(int64_t)),
-                                             (int64_t)W | ((int64_t)r << 16), in->numel, (uint8_t *)&ago,
-                                             (int64_t)sizeof(ago));
-    if (agrc < 0) {
-        rt_nccl_abort_comm(pg);
-        return rt_dist_errf(errcode, errbuf, errsz, "ERR_DIST_SCHEDULE_MISMATCH",
-                            agrc == -1 ? "allgather peer count invalid (rank %" PRId64 ")"
-                                       : "allgather count exchange corrupted",
-                            ago.bad_rank);
+/* Both uneven collectives visit all nonempty roots even after a driver error. Always close a started group. */
+static bool rt_p2p_shards(RtState *st, RtDistGroup *pg, RtSlot *in, RtSlot *out, ncclDataType_t dt,
+                          ncclRedOp_t op, const int64_t *counts) {
+    RtP2pShard rows[RT_DIST_MAX_WORLD];
+    int w = pg->world_size;
+    int64_t n = p2p_as_shards((const uint8_t *)counts, counts ? (int64_t)w * 8 : 0, w,
+                              counts ? out->numel : in->numel, in->dtype, !counts, P2P_OUT(rows));
+    if (n < 0 || g_nccl_p2p.ncclGroupStart() != ncclSuccess) return false;
+    CUstream stream = rt_p2p_stream(st);
+    uint8_t *base = rt_p2p_slot_ptr(counts ? out : in), *local = rt_p2p_slot_ptr(counts ? in : out);
+    bool ok = true;
+    for (int64_t i = 0; i < n; ++i) {
+        int root = (int)rows[i].root;
+        void *p = base + rows[i].offset, *q = root == pg->rank ? local : p;
+        ncclResult_t rc = counts ? g_nccl.ncclBroadcast(q, p, rows[i].count, dt, root, pg->nccl_comm, stream)
+                                 : g_nccl_p2p.ncclReduce(p, q, rows[i].count, dt, op, root, pg->nccl_comm, stream);
+        if (rc != ncclSuccess) ok = false;
     }
-    bool uniform = ago.uniform != 0;
-    if (!uniform && (!g_nccl_p2p.p2p_ok || !g_nccl.ncclBroadcast)) {
-        rt_nccl_abort_comm(pg);
-        return rt_dist_errf(errcode, errbuf, errsz, "ERR_DIST_NCCL",
-                            "uneven NCCL allgather needs ncclGroupStart/ncclGroupEnd");
-    }
-    int out_slot = rt_alloc_slot(st, in->dtype, ago.total, out_h, errbuf, errsz);
-    if (out_slot < 0) {
-        /* Peers already passed the count exchange and are entering the data phase. */
-        rt_nccl_abort_comm(pg);
-        strcpy(errcode, st->poisoned ? "ERR_SESSION_POISONED" : "ERR_OOM");
-        return false;
-    }
-    const void *sb = rt_p2p_slot_ptr(in);
-    void *rb = rt_p2p_slot_ptr(&st->slots[out_slot]);
-    CUstream stream = (st && st->is_cuda) ? st->cu.stream : NULL;
-    bool ok = uniform ? (g_nccl.ncclAllGather(sb, rb, (size_t)in->numel, ndt, pg->nccl_comm, stream) == ncclSuccess)
-                      : (g_nccl_p2p.ncclGroupStart() == ncclSuccess);
-    if (!uniform && ok) {
-        size_t off = 0;
-        for (int j = 0; j < W; ++j) {
-            void *dst = rt_p2p_ptr_off(rb, off);
-            if (counts[j] > 0 &&
-                g_nccl.ncclBroadcast((j == r) ? sb : dst, dst, (size_t)counts[j], ndt, j, pg->nccl_comm, stream) !=
-                    ncclSuccess)
-                ok = false;
-            off += (size_t)counts[j] * es;
-        }
-        if (g_nccl_p2p.ncclGroupEnd() != ncclSuccess) ok = false;
-    }
-    if (!ok) {
-        rt_nccl_abort_drain(st, pg);
-        rt_free_slot_idx(st, out_slot);
-        return rt_dist_errf(errcode, errbuf, errsz, st->poisoned ? "ERR_SESSION_POISONED" : "ERR_DIST_NCCL",
-                            uniform ? "ncclAllGather failed" : "grouped ncclBroadcast allgather failed");
-    }
-    if (!rt_nccl_wait(st, pg, uniform ? "ncclAllGather" : "uneven allgather", errcode, errbuf, errsz)) {
-        rt_free_slot_idx(st, out_slot);
-        return false;
-    }
-    return true;
+    return g_nccl_p2p.ncclGroupEnd() == ncclSuccess && ok;
 }
 
-/* NCCL reduce-scatter onto floor shards [r*N/W, (r+1)*N/W) when N % W != 0:
- * one grouped ncclReduce per destination rank (same bytes as a ring RS). */
+static bool rt_nccl_allgather_counts(RtState *st, RtDistGroup *pg, RtSlot *in, ncclDataType_t dt,
+                                     const int64_t *counts, uint64_t *out, char *ec, char *eb, size_t cap) {
+    rt_nccl_p2p_resolve(st);
+    RtP2pAgOut a = {0};
+    int w = pg->world_size;
+    int64_t rc = p2p_as_ag_validate_counts((const uint8_t *)counts, (int64_t)w * 8,
+                                           w | ((uint64_t)pg->rank << 16), in->numel, P2P_OUT(a));
+    if (rc < 0 || (!a.uniform && (!g_nccl_p2p.p2p_ok || !g_nccl.ncclBroadcast))) {
+        rt_nccl_abort_comm(pg);
+        if (rc < 0) return rt_dist_errf(ec, eb, cap, "ERR_DIST_SCHEDULE_MISMATCH",
+            rc == -1 ? "allgather peer count invalid (rank %" PRId64 ")" : "allgather count exchange corrupted", a.bad_rank);
+        return rt_dist_errf(ec, eb, cap, "ERR_DIST_NCCL", "uneven NCCL allgather needs ncclGroupStart/ncclGroupEnd");
+    }
+    int slot = rt_p2p_alloc(st, in->dtype, a.total, out, ec, eb, cap);
+    if (slot < 0) { rt_nccl_abort_comm(pg); return false; }
+    RtSlot *dst = &st->slots[slot];
+    bool ok = a.uniform ? g_nccl.ncclAllGather(rt_p2p_slot_ptr(in), rt_p2p_slot_ptr(dst), in->numel, dt,
+                                               pg->nccl_comm, rt_p2p_stream(st)) == ncclSuccess
+                        : rt_p2p_shards(st, pg, in, dst, dt, ncclSum, counts);
+    return rt_p2p_finish(st, pg, ok, a.uniform ? "ncclAllGather" : "uneven allgather",
+                         a.uniform ? "ncclAllGather failed" : "grouped ncclBroadcast allgather failed", slot, NULL, ec, eb, cap);
+}
+
 static bool rt_nccl_reducescatter_uneven(RtState *st, RtDistGroup *pg, RtSlot *in, RtSlot *out,
-                                         ncclDataType_t ndt, ncclRedOp_t nop,
-                                         char *errcode, char *errbuf, size_t errsz) {
+                                         ncclDataType_t dt, ncclRedOp_t op, char *ec, char *eb, size_t cap) {
     rt_nccl_p2p_resolve(st);
-    if (!g_nccl_p2p.p2p_ok || !g_nccl_p2p.ncclReduce) return rt_dist_errf(errcode, errbuf, errsz, "ERR_INVALID_ARG", "NCCL reducescatter with numel %% world_size != 0 needs ncclReduce + groups");
-    int W = pg->world_size;
-    int r = pg->rank;
-    size_t es = rt_dtype_size(in->dtype);
-    void *sb = rt_p2p_slot_ptr(in);
-    void *rb = rt_p2p_slot_ptr(out);
-    CUstream stream = (st && st->is_cuda) ? st->cu.stream : NULL;
+    if (!g_nccl_p2p.p2p_ok || !g_nccl_p2p.ncclReduce)
+        return rt_dist_errf(ec, eb, cap, "ERR_INVALID_ARG", "NCCL reducescatter with numel %% world_size != 0 needs ncclReduce + groups");
+    return rt_p2p_finish(st, pg, rt_p2p_shards(st, pg, in, out, dt, op, NULL), "uneven reducescatter",
+                         "grouped ncclReduce reducescatter failed", -1, NULL, ec, eb, cap);
+}
+
+/* -1 disables one direction. Unlike an all-to-all, still attempt the receive after a failed send. */
+static bool rt_nccl_sendrecv(RtState *st, int id, int sp, uint64_t h, int rp, RtDtype dt, int64_t n,
+                             uint64_t *out, char *ec, char *eb, size_t cap) {
+    *out = 0;
+    RtDistGroup *pg = rt_p2p_group(st, id, ec, eb, cap);
+    if (!pg || !rt_nccl_comm_order_sync_op(st, pg, ec, eb, cap)) return false;
+    RtSlot *in = sp >= 0 ? rt_lookup_handle(st, h) : NULL;
+    int64_t types = p2p_as_sendrecv_validate(pg->world_size | ((uint64_t)pg->rank << 16), sp, rp,
+                                             (in ? in->dtype : DT_BOOL) | ((uint64_t)dt << 16), n);
+    if (types == -1) return rt_dist_errf(ec, eb, cap, "ERR_INVALID_ARG", "invalid P2P peers send=%d recv=%d (rank %d of %d)",
+                                        sp, rp, pg->rank, pg->world_size);
+    if (sp >= 0 && !in) return rt_dist_errf(ec, eb, cap, "ERR_STALE_HANDLE", "stale send handle");
+    if (types < 0) return rt_dist_errf(ec, eb, cap, "ERR_INVALID_ARG", "unsupported NCCL P2P dtype or negative recv numel");
+    int slot = rp < 0 ? -1 : rt_p2p_alloc(st, dt, n, out, ec, eb, cap);
+    if (rp >= 0 && slot < 0) { *out = 0; return false; }
+    CUstream stream = rt_p2p_stream(st);
     bool ok = g_nccl_p2p.ncclGroupStart() == ncclSuccess;
     if (ok) {
-        for (int j = 0; j < W; ++j) {
-            int64_t sn[2] = {0, 0};
-            (void)p2p_as_rs_chunk_bounds(in->numel, j, W, (uint8_t *)sn, 16);
-            if (sn[1] <= 0) continue;
-            void *src = rt_p2p_ptr_off(sb, (size_t)sn[0] * es);
-            void *dst = (j == r) ? rb : src;
-            if (g_nccl_p2p.ncclReduce(src, dst, (size_t)sn[1], ndt, nop, j, pg->nccl_comm, stream) != ncclSuccess)
-                ok = false;
-        }
+        if (in && g_nccl_p2p.ncclSend(rt_p2p_slot_ptr(in), in->numel, (ncclDataType_t)(types & 65535), sp,
+                                      pg->nccl_comm, stream) != ncclSuccess) ok = false;
+        if (rp >= 0 && g_nccl_p2p.ncclRecv(rt_p2p_slot_ptr(&st->slots[slot]), n, (ncclDataType_t)(types >> 16), rp,
+                                           pg->nccl_comm, stream) != ncclSuccess) ok = false;
         if (g_nccl_p2p.ncclGroupEnd() != ncclSuccess) ok = false;
     }
-    if (!ok) {
-        rt_nccl_abort_drain(st, pg); /* The caller frees out next. */
-        return rt_dist_errf(errcode, errbuf, errsz, st->poisoned ? "ERR_SESSION_POISONED" : "ERR_DIST_NCCL", "grouped ncclReduce reducescatter failed");
-    }
-    return rt_nccl_wait(st, pg, "uneven reducescatter", errcode, errbuf, errsz);
+    return rt_p2p_finish(st, pg, ok, "ncclSend/ncclRecv", "grouped ncclSend/ncclRecv failed", slot, out, ec, eb, cap);
 }
 
-/* -------------------------------------------------------------------------
- * P2P SEND / RECV / SENDRECV and grouped ALL-TO-ALL
- * ------------------------------------------------------------------------- */
+/* W8D packs the ring's distinct send and receive peers into one word. Variable splits use the same peer. */
+static bool rt_p2p_xfers(RtDistGroup *pg, const RtW8dP2pXfer *ops, uint64_t n, ncclDataType_t dt, CUstream s, bool variable) {
+    if (!n) return true;
+    if (g_nccl_p2p.ncclGroupStart() != ncclSuccess) return false;
+    bool ok = true;
+    for (uint64_t i = 0; ok && i < n; ++i) {
+        const RtW8dP2pXfer *x = &ops[i];
+        int to = x->peer & 65535, from = variable ? to : (int)(x->peer >> 16);
+        if (x->send_cnt > 0 && g_nccl_p2p.ncclSend((void *)(uintptr_t)x->send_ptr, x->send_cnt, dt, to, pg->nccl_comm, s) != ncclSuccess) ok = false;
+        if (ok && x->recv_cnt > 0 && g_nccl_p2p.ncclRecv((void *)(uintptr_t)x->recv_ptr, x->recv_cnt, dt, from, pg->nccl_comm, s) != ncclSuccess) ok = false;
+    }
+    return g_nccl_p2p.ncclGroupEnd() == ncclSuccess && ok;
+}
 
-/* Grouped send to send_peer and/or receive from recv_peer (-1 disables a side). */
-static bool rt_nccl_sendrecv(RtState *st, int pg_id, int send_peer, uint64_t in_h,
-                             int recv_peer, RtDtype rdt, int64_t rnumel, uint64_t *out_h,
-                             char *errcode, char *errbuf, size_t errsz) {
-    *out_h = 0;
-    RtDistGroup *pg = rt_p2p_group(st, pg_id, errcode, errbuf, errsz);
-    if (!pg) return false;
-    if (!rt_nccl_comm_order_sync_op(st, pg, errcode, errbuf, errsz)) return false;
-    int W = pg->world_size;
-    RtSlot *in = send_peer >= 0 ? rt_lookup_handle(st, in_h) : NULL;
-    int64_t sv = p2p_as_sendrecv_validate((int64_t)W | ((int64_t)pg->rank << 16), send_peer, recv_peer,
-                                          (in ? (int64_t)in->dtype : (int64_t)DT_BOOL) | ((int64_t)rdt << 16), rnumel);
-    if (sv == -1)
-        return rt_dist_errf(errcode, errbuf, errsz, "ERR_INVALID_ARG",
-                            "invalid P2P peers send=%d recv=%d (rank %d of %d)", send_peer, recv_peer, pg->rank, W);
-    if (send_peer >= 0 && !in) return rt_dist_errf(errcode, errbuf, errsz, "ERR_STALE_HANDLE", "stale send handle");
-    if (sv < 0)
-        return rt_dist_errf(errcode, errbuf, errsz, "ERR_INVALID_ARG",
-                            "unsupported NCCL P2P dtype or negative recv numel");
-    ncclDataType_t sdt = (ncclDataType_t)(sv & 65535), ndt = (ncclDataType_t)(sv >> 16);
-    int out_slot = -1;
-    RtSlot *out = NULL;
-    if (recv_peer >= 0) {
-        out_slot = rt_alloc_slot(st, rdt, rnumel, out_h, errbuf, errsz);
-        if (out_slot < 0) {
-            *out_h = 0;
-            strcpy(errcode, st->poisoned ? "ERR_SESSION_POISONED" : "ERR_OOM");
-            return false;
-        }
-        out = &st->slots[out_slot];
-    }
-    CUstream stream = (st && st->is_cuda) ? st->cu.stream : NULL;
-    bool ok = g_nccl_p2p.ncclGroupStart() == ncclSuccess;
-    if (ok) {
-        if (in && g_nccl_p2p.ncclSend(rt_p2p_slot_ptr(in), (size_t)in->numel, sdt, send_peer,
-                                      pg->nccl_comm, stream) != ncclSuccess)
-            ok = false;
-        if (out && g_nccl_p2p.ncclRecv(rt_p2p_slot_ptr(out), (size_t)rnumel, ndt, recv_peer,
-                                       pg->nccl_comm, stream) != ncclSuccess)
-            ok = false;
-        if (g_nccl_p2p.ncclGroupEnd() != ncclSuccess) ok = false;
-    }
-    if (!ok) {
-        rt_nccl_abort_drain(st, pg);
-        if (out_slot >= 0) rt_free_slot_idx(st, out_slot);
-        *out_h = 0;
-        return rt_dist_errf(errcode, errbuf, errsz, st->poisoned ? "ERR_SESSION_POISONED" : "ERR_DIST_NCCL", "grouped ncclSend/ncclRecv failed");
-    }
-    if (!rt_nccl_wait(st, pg, "ncclSend/ncclRecv", errcode, errbuf, errsz)) {
-        if (out_slot >= 0) rt_free_slot_idx(st, out_slot);
-        *out_h = 0;
+/* A borrowed destination must never be freed, even when a partially submitted exchange fails. */
+static bool rt_nccl_alltoall(RtState *st, int id, int64_t seq, uint64_t h, uint64_t dst, uint64_t *result,
+                             char *ec, char *eb, size_t cap) {
+    *result = 0;
+    RtDistGroup *pg = rt_p2p_group(st, id, ec, eb, cap);
+    if (!pg || !rt_nccl_comm_order_sync_op(st, pg, ec, eb, cap)) return false;
+    int w = pg->world_size, slot = -1;
+    RtSlot *in = rt_lookup_handle(st, h), *out = dst ? rt_lookup_handle(st, dst) : NULL;
+    RtP2pSlotDesc ds[] = {rt_p2p_slot(in), rt_p2p_slot(out)};
+    RtP2pCommIn q = {1, w, pg->rank, w, 0, 0, 1, 1, st->is_cuda, (int64_t)h, (int64_t)dst};
+    RtP2pCommOut a;
+    int64_t rc = p2p_as_comm_plan(P2P_IN(q), P2P_IN(ds), P2P_OUT(a));
+    if (rc == -1 || rc == -5) return rt_dist_errf(ec, eb, cap, "ERR_STALE_HANDLE", "stale all-to-all handle");
+    if (rc < 0) return rt_dist_errf(ec, eb, cap, "ERR_INVALID_ARG", "invalid all-to-all dtype, shape, device, or overlap");
+    DistPreflight pf = {id, 7, seq, in->numel, (int32_t)in->dtype, 0};
+    if (!dist_nccl_preflight(st, pg, &pf, true, NULL, ec, eb, cap)) {
+        if (st->poisoned) strcpy(ec, "ERR_SESSION_POISONED");
         return false;
     }
-    return true;
-}
-
-/* Executes a w8d_p2p_build_a2a_ops transfer schedule (grouped ncclSend/ncclRecv).
- * Returns true on ncclSuccess across all peers, false on any NCCL failure. */
-static bool rt_p2p_exec_nccl_xfers(RtDistGroup *pg, const RtW8dP2pXfer *ops, int64_t n_ops, ncclDataType_t ndt,
-                                   CUstream stream, bool split_to_from) {
-    if (n_ops <= 0) return true;
-    bool ok = (g_nccl_p2p.ncclGroupStart() == ncclSuccess);
-    if (ok) {
-        for (int64_t i = 0; ok && i < n_ops; ++i) {
-            int to = split_to_from ? (int)(ops[i].peer & 65535) : (int)ops[i].peer;
-            int fr = split_to_from ? (int)(ops[i].peer >> 16) : (int)ops[i].peer;
-            if (ops[i].send_cnt > 0 &&
-                g_nccl_p2p.ncclSend((const void *)(uintptr_t)ops[i].send_ptr, (size_t)ops[i].send_cnt, ndt, to,
-                                    pg->nccl_comm, stream) != ncclSuccess)
-                ok = false;
-            if (ok && ops[i].recv_cnt > 0 &&
-                g_nccl_p2p.ncclRecv((void *)(uintptr_t)ops[i].recv_ptr, (size_t)ops[i].recv_cnt, ndt, fr,
-                                    pg->nccl_comm, stream) != ncclSuccess)
-                ok = false;
-        }
-        if (g_nccl_p2p.ncclGroupEnd() != ncclSuccess) ok = false;
-    }
-    return ok;
-}
-
-/* Grouped all-to-all: chunk p of the input goes to rank p, chunk p of the output
- * comes from rank p (numel must be divisible by world_size). When dst_h != 0, writes
- * directly into caller-owned distinct buffer dst_h (for CUDA Graph consumers). */
-static bool rt_nccl_alltoall(RtState *st, int pg_id, int64_t seq, uint64_t in_h, uint64_t dst_h, uint64_t *out_h,
-                             char *errcode, char *errbuf, size_t errsz) {
-    *out_h = 0;
-    RtDistGroup *pg = rt_p2p_group(st, pg_id, errcode, errbuf, errsz);
-    if (!pg || !rt_nccl_comm_order_sync_op(st, pg, errcode, errbuf, errsz)) return false;
-    int W = pg->world_size, r = pg->rank, owned_slot = -1;
-    RtSlot *in = rt_lookup_handle(st, in_h), *out = dst_h != 0 ? rt_lookup_handle(st, dst_h) : NULL;
-    RtP2pSlotDesc ds[2];
-    rt_p2p_fill_slot(&ds[0], in);
-    rt_p2p_fill_slot(&ds[1], out);
-    RtP2pCommIn cin = {1, W, r, W, 0, 0, 1, 1, st->is_cuda ? 1 : 0, (int64_t)in_h, (int64_t)dst_h};
-    RtP2pCommOut cout = {0};
-    int64_t prc = p2p_as_comm_plan((const uint8_t *)&cin, (int64_t)sizeof(cin), (const uint8_t *)ds,
-                                   (int64_t)sizeof(ds), (uint8_t *)&cout, (int64_t)sizeof(cout));
-    if (prc < 0)
-        return rt_dist_errf(errcode, errbuf, errsz,
-                            (prc == -1 || prc == -5) ? "ERR_STALE_HANDLE" : "ERR_INVALID_ARG",
-                            (prc == -1 || prc == -5) ? "stale all-to-all handle"
-                                                     : "invalid all-to-all dtype, shape, device, or overlap");
-    DistPreflight npf = {pg_id, 7, seq, in->numel, (int32_t)in->dtype, 0};
-    if (!dist_nccl_preflight(st, pg, &npf, true, NULL, errcode, errbuf, errsz)) {
-        if (st->poisoned) strcpy(errcode, "ERR_SESSION_POISONED");
-        return false;
-    }
-    if (dst_h != 0)
-        *out_h = dst_h;
+    if (dst) *result = dst;
     else {
-        owned_slot = rt_alloc_slot(st, in->dtype, in->numel, out_h, errbuf, errsz);
-        if (owned_slot < 0) {
-            strcpy(errcode, st->poisoned ? "ERR_SESSION_POISONED" : "ERR_OOM");
-            goto fail_abort;
+        slot = rt_p2p_alloc(st, in->dtype, in->numel, result, ec, eb, cap);
+        if (slot < 0) goto abort;
+        out = &st->slots[slot];
+    }
+    RtP2pTransfers p;
+    uint64_t meta[8] = {0, w, pg->rank, (uintptr_t)rt_p2p_slot_ptr(in), (uintptr_t)rt_p2p_slot_ptr(out),
+                        rt_dtype_size(in->dtype), a.send_tot, 0};
+    if (w8d_p2p_build_a2a_ops(P2P_IN(meta), NULL, 0, P2P_OUT(p)) < 0) {
+        rt_dist_errf(ec, eb, cap, "ERR_INVALID_ARG", "all-to-all transfer plan overflow");
+        goto abort;
+    }
+    CUstream s = rt_p2p_stream(st);
+    if (p.bytes && !out->is_cuda) memcpy((void *)(uintptr_t)p.dst, (void *)(uintptr_t)p.src, p.bytes);
+    else if (p.bytes) {
+        CUresult cr = rt_p2p_d2d(st, p.dst, p.src, p.bytes, s);
+        if (cr != CUDA_SUCCESS) {
+            rt_dist_errf(ec, eb, cap, "ERR_CUDA", "all-to-all self-chunk copy failed: %d", (int)cr);
+            goto abort;
         }
-        out = &st->slots[owned_slot];
     }
-    struct {
-        uint64_t hdr[4];
-        RtW8dP2pXfer ops[RT_DIST_MAX_WORLD];
-    } plan;
-    uint64_t meta[8] = {0, (uint64_t)W, (uint64_t)r, (uint64_t)(uintptr_t)rt_p2p_slot_ptr(in),
-                        (uint64_t)(uintptr_t)rt_p2p_slot_ptr(out), (uint64_t)rt_dtype_size(in->dtype),
-                        (uint64_t)cout.send_tot, 0};
-    if (w8d_p2p_build_a2a_ops((const uint8_t *)meta, 64, NULL, 0, (uint8_t *)&plan, (int64_t)sizeof(plan)) < 0) {
-        rt_dist_errf(errcode, errbuf, errsz, "ERR_INVALID_ARG", "all-to-all transfer plan overflow");
-        goto fail_abort;
-    }
-    CUstream stream = (st && st->is_cuda) ? st->cu.stream : NULL;
-    /* Local chunk: device-to-device copy on the session stream (ordered before NCCL). */
-    if (plan.hdr[2] > 0) {
-        if (out->is_cuda) {
-            CUresult cr = rt_p2p_d2d(st, (CUdeviceptr)plan.hdr[0], (CUdeviceptr)plan.hdr[1], (size_t)plan.hdr[2], stream);
-            if (cr != CUDA_SUCCESS) {
-                rt_dist_errf(errcode, errbuf, errsz, "ERR_CUDA", "all-to-all self-chunk copy failed: %d", (int)cr);
-                goto fail_abort;
-            }
-        } else
-            memcpy((void *)(uintptr_t)plan.hdr[0], (const void *)(uintptr_t)plan.hdr[1], (size_t)plan.hdr[2]);
-    }
-    if (W > 1 && !rt_p2p_exec_nccl_xfers(pg, plan.ops, (int64_t)plan.hdr[3], (ncclDataType_t)cout.ndt, stream, true)) {
-        rt_nccl_abort_drain(st, pg);
-        rt_dist_errf(errcode, errbuf, errsz, st->poisoned ? "ERR_SESSION_POISONED" : "ERR_DIST_NCCL",
-                     "grouped all-to-all ncclSend/ncclRecv failed");
-        goto fail_free;
-    }
-    if (!rt_nccl_wait(st, pg, "all-to-all", errcode, errbuf, errsz)) goto fail_free;
-    return true;
-fail_abort:
-    if (W > 1) rt_nccl_abort_comm(pg);
-fail_free:
-    if (owned_slot >= 0) rt_free_slot_idx(st, owned_slot);
-    *out_h = 0;
+    return rt_p2p_finish(st, pg, rt_p2p_xfers(pg, p.ops, p.n, (ncclDataType_t)a.ndt, s, false), "all-to-all",
+                         "grouped all-to-all ncclSend/ncclRecv failed", slot, result, ec, eb, cap);
+abort:
+    if (w > 1) rt_nccl_abort_comm(pg);
+    if (slot >= 0) rt_free_slot_idx(st, slot);
+    *result = 0;
     return false;
 }
 
-/* -------------------------------------------------------------------------
- * DIST_SPLIT: 2D-mesh sub-communicators over a parent NCCL group
- * ------------------------------------------------------------------------- */
-
-/* Eagerly connects P2P channels to every peer (one grouped 1-element exchange) so that
- * NCCL's lazy, host-blocking connection setup happens while all ranks are present. */
-static bool rt_nccl_preconnect(RtState *st, RtDistGroup *pg, char *errcode, char *errbuf, size_t errsz) {
+static bool rt_nccl_preconnect(RtState *st, RtDistGroup *pg, char *ec, char *eb, size_t cap) {
     rt_nccl_p2p_resolve(st);
-    int W = pg->world_size;
-    if (W <= 1 || W > RT_NCCL_PRECONNECT_MAX_WORLD || !g_nccl_p2p.p2p_ok || !pg->nccl_comm) return true;
-    int32_t one = pg->rank;
-    int slot = rt_p2p_scratch(st, DT_I32, (int64_t)W + 1, &one, 0, sizeof(one), errcode, errbuf, errsz);
+    int w = pg->world_size;
+    if (w <= 1 || w > RT_NCCL_PRECONNECT_MAX_WORLD || !g_nccl_p2p.p2p_ok || !pg->nccl_comm) return true;
+    int32_t rank = pg->rank;
+    int slot = rt_p2p_scratch(st, DT_I32, w + 1, &rank, 0, sizeof(rank), ec, eb, cap);
     if (slot < 0) return false;
-    uint64_t base = (uint64_t)(uintptr_t)rt_p2p_slot_ptr(&st->slots[slot]);
-    struct {
-        uint64_t hdr[4];
-        RtW8dP2pXfer ops[RT_NCCL_PRECONNECT_MAX_WORLD];
-    } plan;
-    uint64_t meta[8] = {2, (uint64_t)W, (uint64_t)pg->rank, base, base, 4, 1, 0};
-    CUstream stream = (st && st->is_cuda) ? st->cu.stream : NULL;
-    bool ok = w8d_p2p_build_a2a_ops((const uint8_t *)meta, 64, NULL, 0, (uint8_t *)&plan, (int64_t)sizeof(plan)) >= 0 &&
-              rt_p2p_exec_nccl_xfers(pg, plan.ops, (int64_t)plan.hdr[3], ncclInt32, stream, true);
-    if (!ok) {
-        /* Abort and drain before the scratch slot returns to the pool. */
-        rt_nccl_abort_drain(st, pg);
-        rt_free_slot_idx(st, slot);
-        return rt_dist_errf(errcode, errbuf, errsz, st->poisoned ? "ERR_SESSION_POISONED" : "ERR_DIST_NCCL",
-                            "NCCL P2P pre-connection failed");
-    }
-    bool waited = rt_nccl_wait(st, pg, "NCCL P2P pre-connection", errcode, errbuf, errsz);
+    uintptr_t base = (uintptr_t)rt_p2p_slot_ptr(&st->slots[slot]);
+    uint64_t meta[8] = {2, w, rank, base, base, 4, 1, 0};
+    struct { uint64_t hdr[4]; RtW8dP2pXfer ops[RT_NCCL_PRECONNECT_MAX_WORLD]; } p;
+    bool ok = w8d_p2p_build_a2a_ops(P2P_IN(meta), NULL, 0, P2P_OUT(p)) >= 0 &&
+              rt_p2p_xfers(pg, p.ops, p.hdr[3], ncclInt32, rt_p2p_stream(st), false);
+    if (!rt_p2p_finish(st, pg, ok, "NCCL P2P pre-connection", "NCCL P2P pre-connection failed", slot, NULL, ec, eb, cap)) return false;
     rt_free_slot_idx(st, slot);
-    return waited;
+    return true;
 }
 
-/* Collective over parent_id: ranks with equal color >= 0 form new group new_id,
- * ordered by (key, parent rank).  color -1 participates but joins no group.  Every
- * local failure that can happen before ncclCommInitRank is detected first and folded
- * into the (color, key) exchange as color -2, so all ranks fail together instead of
- * leaving peers blocked in the exchange or in ncclCommInitRank. */
-static bool rt_nccl_split(RtState *st, int parent_id, int new_id, int color, int key,
-                          int *out_rank, int *out_world,
-                          char *errcode, char *errbuf, size_t errsz) {
-    *out_rank = -1;
-    *out_world = 0;
-    RtDistGroup *parent = rt_p2p_group(st, parent_id, errcode, errbuf, errsz);
+/* All ranks exchange local failures as color -2 before attempting communicator creation. */
+static bool rt_nccl_split(RtState *st, int parent_id, int id, int color, int key, int *rank, int *world,
+                          char *ec, char *eb, size_t cap) {
+    *rank = -1;
+    *world = 0;
+    RtDistGroup *parent = rt_p2p_group(st, parent_id, ec, eb, cap);
     if (!parent) return false;
-    int W = parent->world_size, pr = parent->rank;
-    char local_err[160] = {0};
-    int64_t lrc = p2p_as_split_local_validate(
-        parent_id, new_id, color, rt_dist_slot_taken(new_id));
-    if (lrc < 0)
-        snprintf(local_err, sizeof(local_err),
-                 lrc == -1 ? "split new_pg %d out of range or equal to parent"
-                           : (lrc == -2 ? "split color must be >= -1" : "split new_pg %d already active"),
-                 new_id);
-    else if (color >= 0 && st && st->is_cuda && st->cu.loaded && st->cu.cuCtxSetCurrent && st->cu.ctx &&
-             st->cu.cuCtxSetCurrent(st->cu.ctx) != CUDA_SUCCESS)
-        snprintf(local_err, sizeof(local_err), "cuCtxSetCurrent failed before split");
-    uint8_t *uids = (uint8_t *)malloc((size_t)W * sizeof(ncclUniqueId));
-    if (!uids && !local_err[0]) snprintf(local_err, sizeof(local_err), "split uid buffer alloc failed");
-    int32_t kv_mine[2] = {local_err[0] ? (RT_NCCL_SPLIT_NOCOLOR - 1) : (int32_t)color, (int32_t)key};
-    int32_t kv[2 * RT_DIST_MAX_WORLD];
-    if (!rt_nccl_host_allgather(st, parent, DT_I32, ncclInt32, 2, kv_mine, kv, errcode, errbuf, errsz)) {
+    int w = parent->world_size, pr = parent->rank;
+    int64_t rc = p2p_as_split_local_validate(parent_id, id, color, rt_dist_slot_taken(id));
+    const char *local = rc == -1 ? "split new_pg %d out of range or equal to parent" :
+                        rc == -2 ? "split color must be >= -1" : rc < 0 ? "split new_pg %d already active" : NULL;
+    if (!local && color >= 0 && st && st->is_cuda && st->cu.loaded && st->cu.cuCtxSetCurrent && st->cu.ctx &&
+        st->cu.cuCtxSetCurrent(st->cu.ctx) != CUDA_SUCCESS) local = "cuCtxSetCurrent failed before split";
+    ncclUniqueId *uids = malloc((size_t)w * sizeof(*uids));
+    if (!uids && !local) local = "split uid buffer alloc failed";
+    int32_t mine[2] = {local ? RT_NCCL_SPLIT_NOCOLOR - 1 : color, key}, kv[2 * RT_DIST_MAX_WORLD];
+    bool ok = rt_nccl_host_allgather(st, parent, DT_I32, ncclInt32, 2, mine, kv, ec, eb, cap);
+    if (!ok || local) {
         free(uids);
-        return false;
+        return ok && rt_dist_errf(ec, eb, cap, "ERR_INVALID_ARG", local, id);
     }
-    if (local_err[0]) {
+    RtP2pSplitBuf plan = {0};
+    rc = p2p_as_split_plan(P2P_IN(kv), w | ((uint64_t)pr << 16), color, P2P_OUT(plan));
+    if (rc < 0) {
         free(uids);
-        return rt_dist_errf(errcode, errbuf, errsz, "ERR_INVALID_ARG", "%s", local_err);
+        if (rc == -2) rt_nccl_abort_comm(parent);
+        return rt_dist_errf(ec, eb, cap, "ERR_DIST_SCHEDULE_MISMATCH", rc == -1 ? "parent rank %" PRId64 " rejected DIST_SPLIT"
+                                                                                 : "split exchange lost this rank's color", plan.bad_peer);
     }
-    RtP2pSplitBuf sbuf = {0};
-    int64_t sprc = p2p_as_split_plan((const uint8_t *)kv, (int64_t)((size_t)(2 * W) * sizeof(int32_t)),
-                                     (int64_t)W | ((int64_t)pr << 16), color, (uint8_t *)&sbuf, (int64_t)sizeof(sbuf));
-    if (sprc < 0) {
-        free(uids);
-        if (sprc == -2) rt_nccl_abort_comm(parent);
-        return rt_dist_errf(errcode, errbuf, errsz, "ERR_DIST_SCHEDULE_MISMATCH",
-                            sprc == -1 ? "parent rank %" PRId64 " rejected DIST_SPLIT"
-                                       : "split exchange lost this rank's color",
-                            sbuf.bad_peer);
-    }
-    int nm = (int)sbuf.nm, sub_rank = (int)sbuf.sub_rank, leader_rank = (int)sbuf.leader_rank;
     ncclUniqueId my_uid = {0}, uid = {0};
-    if (color >= 0 && sub_rank == 0 && g_nccl.ncclGetUniqueId(&my_uid) != ncclSuccess) memset(&my_uid, 0, sizeof(my_uid));
-    if (!rt_nccl_host_allgather(st, parent, DT_U8, ncclUint8, RT_NCCL_UID_BYTES, &my_uid, uids, errcode, errbuf,
-                                errsz)) {
-        free(uids);
-        return false;
-    }
-    if (color < 0) {
-        free(uids);
-        return true;
-    }
-    memcpy(&uid, uids + (size_t)leader_rank * sizeof(ncclUniqueId), sizeof(uid));
-    free(uids);
+    if (plan.sub_rank == 0 && g_nccl.ncclGetUniqueId(&my_uid) != ncclSuccess) memset(&my_uid, 0, sizeof(my_uid));
+    ok = rt_nccl_host_allgather(st, parent, DT_U8, ncclUint8, RT_NCCL_UID_BYTES, &my_uid, uids, ec, eb, cap);
     int32_t ready = 1, readies[RT_DIST_MAX_WORLD];
-    const char *nr_code = NULL;
-    char nr_msg[160] = {0};
-    if (p2p_as_uid_is_zero((const uint8_t *)&uid, (int64_t)sizeof(uid))) {
-        ready = 0;
-        nr_code = "ERR_DIST_NCCL";
-        snprintf(nr_msg, sizeof(nr_msg), "sub-group leader (parent rank %d) failed ncclGetUniqueId", leader_rank);
-    } else if (rt_dist_fault_take(RT_DIST_FAULT_UID_DROP, pr)) {
-        ready = 0;
-        memset(&uid, 0, sizeof(uid));
-        nr_code = "ERR_DIST_FAULT_INJECTED";
-        snprintf(nr_msg, sizeof(nr_msg), "fault injected (uid_drop): parent rank %d dropped its sub-group uid", pr);
+    if (ok && color >= 0) ready = p2p_as_split_uid((const uint8_t *)uids, w * RT_NCCL_UID_BYTES, w, plan.leader_rank, P2P_OUT(uid)) == 1;
+    free(uids);
+    if (!ok) return false;
+    bool dropped = color >= 0 && ready && rt_dist_fault_take(RT_DIST_FAULT_UID_DROP, pr);
+    if (dropped) { ready = 0; memset(&uid, 0, sizeof(uid)); }
+    /* Even nonmembers must join the parent's final readiness vote. */
+    if (!rt_nccl_host_allgather(st, parent, DT_I32, ncclInt32, 1, &ready, readies, ec, eb, cap)) return false;
+    int bad = (int)p2p_as_find_not_ready(P2P_IN(readies), w);
+    if (!ready || bad >= 0) {
+        if (dropped) return rt_dist_errf(ec, eb, cap, "ERR_DIST_FAULT_INJECTED",
+            "fault injected (uid_drop): parent rank %d dropped its sub-group uid", pr);
+        if (!ready) return rt_dist_errf(ec, eb, cap, "ERR_DIST_NCCL",
+            "sub-group leader (parent rank %d) failed ncclGetUniqueId", (int)plan.leader_rank);
+        return rt_dist_errf(ec, eb, cap, "ERR_DIST_PEER_REJECTED",
+            "parent rank %d did not confirm its sub-group uid; DIST_SPLIT aborted cleanly", bad);
     }
-    if (!rt_nccl_host_allgather(st, parent, DT_I32, ncclInt32, 1, &ready, readies, errcode, errbuf, errsz)) return false;
-    int not_ready = (int)p2p_as_find_not_ready((const uint8_t *)readies, (int64_t)((size_t)W * sizeof(int32_t)), W);
-    if (not_ready >= 0) {
-        if (nr_code) return rt_dist_errf(errcode, errbuf, errsz, nr_code, "%s", nr_msg);
-        return rt_dist_errf(errcode, errbuf, errsz, "ERR_DIST_PEER_REJECTED",
-                            "parent rank %d did not confirm its sub-group uid; DIST_SPLIT aborted cleanly", not_ready);
-    }
-    if (rt_dist_fault_take(RT_DIST_FAULT_GO_SKIP, pr))
-        return rt_dist_errf(errcode, errbuf, errsz, "ERR_DIST_FAULT_INJECTED",
-                            "fault injected (go_skip): parent rank %d skipped split ncclCommInitRank", pr);
+    if (color < 0) return true;
+    if (rt_dist_fault_take(RT_DIST_FAULT_GO_SKIP, pr)) return rt_dist_errf(ec, eb, cap, "ERR_DIST_FAULT_INJECTED",
+        "fault injected (go_skip): parent rank %d skipped split ncclCommInitRank", pr);
     ncclComm_t comm = NULL;
-    if (g_nccl.ncclCommInitRank(&comm, nm, uid, sub_rank) != ncclSuccess || !comm) {
-        /* A failed init can still hand back a partially built communicator. */
+    int nm = (int)plan.nm, r = (int)plan.sub_rank;
+    if (g_nccl.ncclCommInitRank(&comm, nm, uid, r) != ncclSuccess || !comm) {
         if (comm) {
             rt_nccl_p2p_resolve(st);
             if (g_nccl_p2p.ncclCommAbort) (void)g_nccl_p2p.ncclCommAbort(comm);
             else if (g_nccl.ncclCommDestroy) (void)g_nccl.ncclCommDestroy(comm);
         }
-        return rt_dist_errf(errcode, errbuf, errsz, "ERR_DIST_NCCL",
-                            "split ncclCommInitRank(%d ranks, sub-rank %d) failed", nm, sub_rank);
+        return rt_dist_errf(ec, eb, cap, "ERR_DIST_NCCL", "split ncclCommInitRank(%d ranks, sub-rank %d) failed", nm, r);
     }
-    RtDistGroup *pg = &g_dist_groups[new_id];
-    uint64_t smeta[7] = {(uint64_t)(uintptr_t)g_rt_reg_owner,
-                         (uint64_t)new_id,
-                         (uint64_t)sub_rank,
-                         (uint64_t)nm,
-                         (uint64_t)(uintptr_t)comm,
-                         (st && st->cu.dist_bf16_cast_mod) ? (uint64_t)(uintptr_t)st->cu.dist_fn_f32_to_bf16 : 0,
-                         (st && st->cu.dist_bf16_cast_mod) ? (uint64_t)(uintptr_t)st->cu.dist_fn_bf16_to_f32 : 0};
-    (void)w8d_p2p_split_init_group((uint8_t *)pg, (int64_t)sizeof(*pg), (const uint8_t *)parent,
-                                   (int64_t)sizeof(*parent), (const uint8_t *)smeta, 56);
-    if (!rt_nccl_preconnect(st, pg, errcode, errbuf, errsz)) {
-        rt_nccl_abort_comm(pg);
-        return false;
-    }
+    RtDistGroup *pg = &g_dist_groups[id];
+    bool cast = st && st->cu.dist_bf16_cast_mod;
+    uint64_t meta[] = {(uintptr_t)g_rt_reg_owner, id, r, nm, (uintptr_t)comm,
+                       cast ? (uintptr_t)st->cu.dist_fn_f32_to_bf16 : 0, cast ? (uintptr_t)st->cu.dist_fn_bf16_to_f32 : 0};
+    (void)w8d_p2p_split_init_group(P2P_OUT(*pg), P2P_IN(*parent), P2P_IN(meta));
+    if (!rt_nccl_preconnect(st, pg, ec, eb, cap)) { rt_nccl_abort_comm(pg); return false; }
     pg->active = true;
-    *out_rank = sub_rank;
-    *out_world = nm;
+    *rank = r;
+    *world = nm;
     return true;
 }
-
-/* -------------------------------------------------------------------------
- * Direct NVLink/PCIe P2P One-Shot Small-Message AllReduce Runtime
- * ------------------------------------------------------------------------- */
 
 #ifdef ALIEN_ML_HAVE_GENERATED_PTX
 static bool rt_p2p_load_mod(RtState *st, const char *what, const char *ptx, const char *const *knames,
@@ -1257,9 +904,7 @@ static bool rt_p2p_handoff(RtState *st, RtDistGroup *pg, CUstream stream, char *
 static bool rt_p2p_ar_order_before_graph(RtState *st, CUstream stream, char *errcode, char *errbuf, size_t errsz) {
     if (!st || !st->is_cuda || !st->cu.loaded || st->cu.is_capturing) return true;
     uint64_t items[RT_MAX_DIST_GROUPS][3];
-    int64_t n = w8d_p2p_order_before_graph((const uint8_t *)g_dist_groups, (int64_t)sizeof(g_dist_groups),
-                                           (int64_t)(uintptr_t)g_rt_reg_owner, (int64_t)(uintptr_t)stream,
-                                           (uint8_t *)items, (int64_t)sizeof(items));
+    int64_t n = w8d_p2p_order_before_graph(P2P_IN(g_dist_groups), (intptr_t)g_rt_reg_owner, (intptr_t)stream, P2P_OUT(items));
     if (n < 0)
         return rt_dist_errf(errcode, errbuf, errsz, "ERR_NO_CUDA",
                             "CUDA event wait unavailable to order prior P2P stream");
@@ -1302,8 +947,7 @@ static void rt_p2p_ar_unload_mod(RtState *st) {
     bool cap_blocked = st && (st->cu.is_capturing || st->cu.capture_stuck);
     bool can_cu = rt_can_drain(st);
     RtW8dP2pUnload ul;
-    (void)w8d_p2p_unload_collect((uint8_t *)&g_nccl_p2p, (int64_t)sizeof(g_nccl_p2p), (uint8_t *)&ul,
-                                 (int64_t)sizeof(ul));
+    (void)w8d_p2p_unload_collect(P2P_OUT(g_nccl_p2p), P2P_OUT(ul));
     for (int64_t i = 0; i < ul.n_dev; ++i)
         if (can_cu && st->cu.cuMemFree_v2) (void)st->cu.cuMemFree_v2((CUdeviceptr)ul.dev_gen[i]);
     for (int64_t i = 0; i < ul.n_ctrl; ++i) {
@@ -1338,9 +982,7 @@ static bool rt_p2p_bounded_wait(RtState *st, RtDistGroup *pg, CUstream stream, C
     if (!g_rt_teardown_deadline_ms && (ev ? !g_nccl_p2p.cuEventQuery : !g_nccl_p2p.cuStreamQuery))
         return rt_dist_errf(errcode, errbuf, errsz, "ERR_NO_CUDA", "bounded %s requires CUDA query API", what);
     int cu_err = 0;
-    int64_t elapsed = 0, grace_ms = (flags & 32) ? rt_abort_grace(timeout_ms) : 5000;
-    /* Fenced NCCL needs no arena wakeup. Keep its cancellation window inside the cap. */
-    if ((flags & 8) && grace_ms > 5) grace_ms = 5;
+    int64_t elapsed = 0, grace_ms = p2p_as_grace(timeout_ms, flags);
     int64_t p1_ms = (flags & 32) ? timeout_ms - grace_ms : timeout_ms;
     int rc = rt_p2p_poll_cu(stream, ev, p1_ms, (flags & 16) ? 1 : 0, &cu_err, &elapsed);
     if (rc == -1) {
@@ -1548,7 +1190,7 @@ static bool rt_p2p_ar_try_init_shm(RtState *st, RtDistGroup *pg, const RtP2pArGe
     if (!g_nccl_p2p.cuMemHostRegister || !g_nccl_p2p.cuMemHostGetDevicePointer || !g_nccl_p2p.cuMemHostUnregister)
         return true;
     int W = pg->world_size, r = pg->rank;
-    size_t shm_bytes = ((size_t)gm->total_bytes + 4095u) & ~(size_t)4095u;
+    size_t shm_bytes = (size_t)gm->shm_bytes;
     typedef struct { int32_t ok; char path[64]; } ShmNameRec;
     ShmNameRec mine = {0}, all_names[RT_P2P_AR_MAX_WORLD] = {0};
     if (r == 0) {
@@ -1623,6 +1265,32 @@ static void rt_p2p_ar_activate_ctrl(RtState *st, RtDistGroup *pg) {
     }
 }
 
+/* Assemble diagnostic inputs without reading another owner's control block. */
+static bool rt_p2p_info(RtState *st, int id, int kind, char *payload, size_t size) {
+    const RtDistGroup *pg = &g_dist_groups[id];
+    int64_t args[8], a = 0, b = 0, live = 0;
+    char extra[320];
+    size_t n = 0;
+    if (kind == 2) {
+        uint32_t *ch = g_nccl_p2p.ctrl_host[id];
+        if (ch) {
+            a = __atomic_load_n(&ch[1], __ATOMIC_ACQUIRE);
+            b = __atomic_load_n(&ch[2], __ATOMIC_ACQUIRE);
+        }
+    } else if (kind == 3) {
+        rt_nccl_p2p_resolve(st);
+        a = g_nccl_p2p.version;
+        b = g_nccl_p2p.p2p_ok;
+        for (int i = 0; i < RT_MAX_DIST_GROUPS; ++i) live += rt_dist_group_live(i);
+        memset(extra, 0, sizeof(extra));
+        rt_os_pg_info(st, pg, extra, sizeof(extra));
+        n = strlen(extra);
+    }
+    if (p2p_as_info(P2P_IN(*pg), kind, a, b, live, P2P_OUT(args)) < 0) return false;
+    (void)w8d_p2p_fmt_info(kind, P2P_IN(args), (const uint8_t *)extra, n, (uint8_t *)payload, size);
+    return true;
+}
+
 /* Collective initialization of the symmetric CUDA IPC P2P AllReduce arena over pg.
  * Agrees readiness, max_bytes, and transport across all ranks; fails closed on mismatches.
  * Gracefully falls back to NCCL (p2p=0) on single-GPU, non-CUDA, mock, or non-P2P topologies. */
@@ -1679,16 +1347,10 @@ static bool rt_p2p_ar_init(RtState *st, int pg_id, size_t req_max_bytes,
             local_nvlink = 0;
     }
     if (local_ok && !rt_p2p_ar_ensure_mod(st, errcode, errbuf, errsz)) local_ok = 0;
-    /* On PCIe PHB topologies (native_atomic == 0):
-     * - For W >= 3 GPUs, all-to-all GPU->GPU PCIe P2P saturates the CPU root complex, so
-     *   Zero-Copy Host-Pinned SHM (DEVICEMAP/DDIO) wins.
-     * - For W == 2 GPUs with cuDeviceCanAccessPeer == 1, direct PCIe IPC push (1 posted write,
-     *   0 remote reads) beats Host-SHM by 7..32 us across 4KB..512KB; fall back to SHM w2_v4 when
-     *   canAccessPeer == 0 or ALIEN_ML_P2P_SHM_W2=1 is explicitly requested. */
-    const char *env_shm_w2 = getenv("ALIEN_ML_P2P_SHM_W2");
-    int32_t shm_ok_l = !local_nvlink && W >= 2 && self_cu_ok && rt_p2p_ar_ensure_mod(st, errcode, errbuf, errsz);
-    int32_t pref_shm = shm_ok_l && (W >= 3 || (W == 2 && env_shm_w2 && strcmp(env_shm_w2, "1") == 0));
-    int32_t topo_mine[3] = {local_ok, local_nvlink, pref_shm ? 2 : shm_ok_l}, topo_all[3 * RT_DIST_MAX_WORLD] = {0};
+    const char *opt = getenv("ALIEN_ML_P2P_SHM_W2");
+    bool shm = !local_nvlink && self_cu_ok && rt_p2p_ar_ensure_mod(st, errcode, errbuf, errsz);
+    int32_t topo_mine[] = {local_ok, local_nvlink, (int32_t)p2p_as_topo_vote(W, local_nvlink, shm, P2P_STR(opt))};
+    int32_t topo_all[3 * RT_P2P_AR_MAX_WORLD];
     if (!rt_nccl_host_allgather(st, pg, DT_I32, ncclInt32, 3, topo_mine, topo_all, errcode, errbuf, errsz)) return false;
     RtP2pArTopoOut tout = {0};
     (void)p2p_as_ar_topo_decide((const uint8_t *)topo_all, W * sizeof(topo_mine), W, (uint8_t *)&tout, sizeof(tout));
@@ -1744,28 +1406,18 @@ static bool rt_p2p_ar_init(RtState *st, int pg_id, size_t req_max_bytes,
     (void)w8d_p2p_ar_commit_group((uint8_t *)pg, sizeof(*pg), (const uint8_t *)cm, 64,
                                   (const uint8_t *)peers, sizeof(peers));
     rt_p2p_ar_activate_ctrl(st, pg);
-ready_fmt: {
-    int64_t fa[8] = {pg->p2p_is_shm ? 1 : 0, pg->world_size, (int64_t)pg->p2p_max_bytes,
-                     pg->p2p_all_nvlink ? 1 : 0};
-    (void)w8d_p2p_fmt_info(1, (const uint8_t *)fa, 64, NULL, 0, (uint8_t *)payload, (int64_t)payload_sz);
-    return true;
-}
-fallback: {
-    int64_t fa[8] = {W, pg->is_nccl ? 1 : 0};
-    (void)w8d_p2p_fmt_info(0, (const uint8_t *)fa, 64, NULL, 0, (uint8_t *)payload, (int64_t)payload_sz);
-    return true;
-}
+ready_fmt:
+    return rt_p2p_info(st, pg_id, 1, payload, payload_sz);
+fallback:
+    return rt_p2p_info(st, pg_id, 0, payload, payload_sz);
 }
 
 /* True iff pg can execute this AllReduce on the direct P2P one-shot PTX fast path. */
 static bool rt_p2p_ar_eligible(const RtDistGroup *pg, const RtSlot *in, int red_op) {
     if (!pg || !in) return false;
-    RtP2pArPlanIn q = {pg->p2p_ar_ready ? 1 : 0, pg->p2p_is_shm ? 1 : 0,
-                       pg->world_size,           pg->rank,
-                       (int64_t)in->dtype,       red_op,
-                       in->is_cuda ? 1 : 0,      in->numel,
-                       (int64_t)in->nbytes,      (int64_t)pg->p2p_max_bytes};
-    return p2p_as_ar_eligible((const uint8_t *)&q, (int64_t)sizeof(q)) != 0;
+    RtP2pArPlanIn q = {pg->p2p_ar_ready, pg->p2p_is_shm, pg->world_size, pg->rank, in->dtype, red_op,
+                       in->is_cuda, in->numel, (int64_t)in->nbytes, (int64_t)pg->p2p_max_bytes};
+    return p2p_as_ar_eligible(P2P_IN(q)) != 0;
 }
 
 static bool rt_capture_group(RtState *st, unsigned i, uint64_t gen, bool p2p, char *ec, char *eb, size_t es) {
@@ -1796,11 +1448,10 @@ static bool rt_p2p_ar_launch_on_stream(RtState *st, RtDistGroup *pg,
     if (!rt_p2p_ar_check_ctrl_error(pg, errcode, errbuf, errsz)) return false;
     if (!g_nccl_p2p.p2p_mod && !rt_p2p_ar_ensure_mod(st, errcode, errbuf, errsz)) return false;
     CUdeviceptr in_p = in->dev_ptr, out_p = out->dev_ptr;
-    RtP2pArLaunchIn lin = {
-        pg->p2p_is_shm ? 1 : 0,      pg->world_size, (int64_t)in->dtype, red_op, in->numel, (int64_t)in->nbytes,
-        (int64_t)pg->p2p_cta_stride, (int64_t)in_p,  (int64_t)out_p};
-    RtP2pArLaunchOut lo = {0};
-    if (p2p_as_ar_launch_plan((const uint8_t *)&lin, (int64_t)sizeof(lin), (uint8_t *)&lo, (int64_t)sizeof(lo)) != 0)
+    RtP2pArLaunchIn lin = {pg->p2p_is_shm, pg->world_size, in->dtype, red_op, in->numel, (int64_t)in->nbytes,
+                           (int64_t)pg->p2p_cta_stride, (int64_t)in_p, (int64_t)out_p};
+    RtP2pArLaunchOut lo;
+    if (p2p_as_ar_launch_plan(P2P_IN(lin), P2P_OUT(lo)))
         return rt_dist_errf(errcode, errbuf, errsz, "ERR_INVALID_ARG",
                             "P2P one-shot AllReduce requires 16-byte aligned CUDA device slots");
     if (st->cu.is_capturing && pg->p2p_has_last_stream && pg->p2p_last_stream != stream)
@@ -1814,9 +1465,7 @@ static bool rt_p2p_ar_launch_on_stream(RtState *st, RtDistGroup *pg,
                         (tmo_ms > 0) ? (uint64_t)tmo_ms * 1000000ULL : 0ULL,
                         (uint64_t)(uint32_t)red_op, (uint64_t)sc_bits, 0};
     uint64_t kargs[21] = {0};
-    int64_t nargs = w8d_p2p_ar_pack_params((const uint8_t *)pg, (int64_t)sizeof(*pg), (const uint8_t *)&lo,
-                                           (int64_t)sizeof(lo), (const uint8_t *)meta, (int64_t)sizeof(meta),
-                                           (uint8_t *)kargs, (int64_t)sizeof(kargs));
+    int64_t nargs = w8d_p2p_ar_pack_params(P2P_IN(*pg), P2P_IN(lo), P2P_IN(meta), P2P_OUT(kargs));
     if (nargs < 0)
         return rt_dist_errf(errcode, errbuf, errsz, "ERR_INVALID_ARG", "P2P AllReduce param pack failed");
     void *params[21];
@@ -1848,102 +1497,68 @@ static bool rt_nccl_before_launch(RtState *st, RtDistGroup *pg, char *ec, char *
     return true;
 }
 
-/* Capture-safe, zero-host-sync AllReduce on active compute stream st->cu.stream.
- * Uses direct P2P one-shot PTX for small eligible payloads and falls back seamlessly to NCCL. */
-static bool rt_p2p_allreduce_stream(RtState *st, int pg_id, uint64_t in_h, uint64_t out_h,
-                                    const char *op_str, char *payload, size_t payload_sz,
-                                    char *errcode, char *errbuf, size_t errsz) {
-    RtDistGroup *pg = rt_dist_get_group(pg_id, errcode, errbuf, errsz);
+/* Capture-safe on the active compute stream. Never fall back after an attempted launch. */
+static bool rt_p2p_allreduce_stream(RtState *st, int id, uint64_t ih, uint64_t oh, const char *op,
+                                    char *payload, size_t size, char *ec, char *eb, size_t cap) {
+    RtDistGroup *pg = rt_dist_get_group(id, ec, eb, cap);
     if (!pg) return false;
-    if (!g_nccl.loaded)
-        return rt_dist_errf(errcode, errbuf, errsz, "ERR_UNSUPPORTED",
-                            "DIST_P2P_ALLREDUCE requires an active nccl process group");
+    const char *unsupported = "DIST_P2P_ALLREDUCE requires an active nccl process group";
+    if (!g_nccl.loaded) return rt_dist_errf(ec, eb, cap, "ERR_UNSUPPORTED", "%s", unsupported);
     if (!st || !st->is_cuda || !st->cu.loaded)
-        return rt_dist_errf(errcode, errbuf, errsz, "ERR_NO_CUDA", "DIST_P2P_ALLREDUCE requires --backend cuda");
-    int64_t rop_p = p2p_as_parse_redop((const uint8_t *)(op_str ? op_str : ""), op_str ? (int64_t)strlen(op_str) : 0);
-    if (rop_p < 0)
-        return rt_dist_errf(errcode, errbuf, errsz, "ERR_INVALID_ARG", "unsupported P2P allreduce op: %s", op_str);
-    int red_op = (int)(rop_p & 255);
-    ncclRedOp_t nop = (ncclRedOp_t)(rop_p >> 8);
-    RtSlot *in = rt_lookup_handle(st, in_h), *out = rt_lookup_handle(st, out_h);
-    RtP2pSlotDesc ds[2];
-    rt_p2p_fill_slot(&ds[0], in);
-    rt_p2p_fill_slot(&ds[1], out);
-    int64_t rt_pl[4] = {0};
-    int64_t prc = w8d_p2p_ar_stream_plan((const uint8_t *)pg, (int64_t)sizeof(*pg), (const uint8_t *)ds,
-                                         (int64_t)sizeof(ds), (uint8_t *)rt_pl, 32);
-    if (prc == -1)
-        return rt_dist_errf(errcode, errbuf, errsz, "ERR_UNSUPPORTED",
-                            "DIST_P2P_ALLREDUCE requires an active nccl process group");
-    if (prc == -2) return rt_dist_errf(errcode, errbuf, errsz, "ERR_STALE_HANDLE", "stale handle in DIST_P2P_ALLREDUCE");
-    if (prc < 0)
-        return rt_dist_errf(errcode, errbuf, errsz, "ERR_INVALID_ARG",
-                            prc == -4 ? "unsupported dtype in DIST_P2P_ALLREDUCE"
-                                      : "DIST_P2P_ALLREDUCE requires matching CUDA slots");
-    CUstream stream = st->cu.stream;
-    if (rt_pl[0] == 0) {
-        snprintf(payload, payload_sz, "noop");
-        return true;
-    }
-    if (rt_pl[0] == 1 || rt_pl[0] == 2) {
-        if (rt_pl[0] == 1 && (st->cu.cuMemcpyDtoDAsync_v2 || st->cu.cuMemcpyDtoD_v2)) {
-            CUresult cr = rt_p2p_d2d(st, out->dev_ptr, in->dev_ptr, (size_t)rt_pl[2], stream);
-            if (cr != CUDA_SUCCESS)
-                return rt_dist_errf(errcode, errbuf, errsz, "ERR_CUDA", "local copy failed in DIST_P2P_ALLREDUCE: %d",
-                                    (int)cr);
+        return rt_dist_errf(ec, eb, cap, "ERR_NO_CUDA", "DIST_P2P_ALLREDUCE requires --backend cuda");
+    int64_t rop = p2p_as_parse_redop(P2P_STR(op));
+    if (rop < 0) return rt_dist_errf(ec, eb, cap, "ERR_INVALID_ARG", "unsupported P2P allreduce op: %s", op);
+    RtSlot *in = rt_lookup_handle(st, ih), *out = rt_lookup_handle(st, oh);
+    RtP2pSlotDesc ds[] = {rt_p2p_slot(in), rt_p2p_slot(out)};
+    int64_t plan[4];
+    int64_t rc = w8d_p2p_ar_stream_plan(P2P_IN(*pg), P2P_IN(ds), P2P_OUT(plan));
+    if (rc == -1) return rt_dist_errf(ec, eb, cap, "ERR_UNSUPPORTED", "%s", unsupported);
+    if (rc == -2) return rt_dist_errf(ec, eb, cap, "ERR_STALE_HANDLE", "stale handle in DIST_P2P_ALLREDUCE");
+    if (rc < 0) return rt_dist_errf(ec, eb, cap, "ERR_INVALID_ARG", rc == -4 ? "unsupported dtype in DIST_P2P_ALLREDUCE"
+                                                                           : "DIST_P2P_ALLREDUCE requires matching CUDA slots");
+    CUstream s = st->cu.stream;
+    const char *route = plan[0] ? "local" : "noop";
+    if (plan[0] == 1 && (st->cu.cuMemcpyDtoDAsync_v2 || st->cu.cuMemcpyDtoD_v2)) {
+        CUresult cr = rt_p2p_d2d(st, out->dev_ptr, in->dev_ptr, plan[2], s);
+        if (cr != CUDA_SUCCESS) return rt_dist_errf(ec, eb, cap, "ERR_CUDA", "local copy failed in DIST_P2P_ALLREDUCE: %d", (int)cr);
+    } else if (plan[0] == 3 && rt_p2p_ar_eligible(pg, in, rop & 255)) {
+        if (!rt_p2p_ar_launch_on_stream(st, pg, in, out, rop & 255, s, ec, eb, cap)) return false;
+        route = "p2p";
+    } else if (plan[0] == 3) {
+        if (!rt_nccl_before_launch(st, pg, ec, eb, cap)) return false;
+        ncclResult_t nr = g_nccl.ncclAllReduce(rt_p2p_slot_ptr(in), rt_p2p_slot_ptr(out), in->numel,
+                                               (ncclDataType_t)plan[1], (ncclRedOp_t)(rop >> 8), pg->nccl_comm, s);
+        rt_track_done(st, s);
+        if (nr != ncclSuccess) {
+            if (!st->cu.is_capturing) rt_nccl_abort_comm(pg);
+            return rt_dist_errf(ec, eb, cap, "ERR_DIST_NCCL", "ncclAllReduce fallback failed in DIST_P2P_ALLREDUCE");
         }
-        snprintf(payload, payload_sz, "local");
-        return true;
+        route = "nccl";
     }
-    if (rt_p2p_ar_eligible(pg, in, red_op)) {
-        if (!rt_p2p_ar_launch_on_stream(st, pg, in, out, red_op, stream, errcode, errbuf, errsz)) return false;
-        snprintf(payload, payload_sz, "p2p");
-        return true;
-    }
-    if (!rt_nccl_before_launch(st, pg, errcode, errbuf, errsz)) return false;
-    ncclResult_t nr = g_nccl.ncclAllReduce((const void *)(uintptr_t)in->dev_ptr, (void *)(uintptr_t)out->dev_ptr,
-                                           (size_t)in->numel, (ncclDataType_t)rt_pl[1], nop, pg->nccl_comm, stream);
-    rt_track_done(st, stream);
-    if (nr != ncclSuccess) {
-        if (!st->cu.is_capturing) rt_nccl_abort_comm(pg);
-        return rt_dist_errf(errcode, errbuf, errsz, "ERR_DIST_NCCL",
-                            "ncclAllReduce fallback failed in DIST_P2P_ALLREDUCE");
-    }
-    snprintf(payload, payload_sz, "nccl");
+    snprintf(payload, size, "%s", route);
     return true;
 }
 
-/* -------------------------------------------------------------------------
- * Dedicated NCCL Communication Stream, Event Handoff & BF16 Wire Compression
- * ------------------------------------------------------------------------- */
-
-/* RT_CUDA_DIST_BF16_CAST_PTX is emitted alongside RT_CUDA_P2P_AR_PTX in rt_nccl_p2p_ptx.h. */
-
-/* Ensures the context-owned BF16 wire cast PTX module is loaded once per RtState CUDA context
- * and binds its entrypoints onto pg (so DIST_SPLIT children reuse the already-loaded module without
- * any second cuModuleLoadDataEx that could fail locally on a subset of ranks). */
+/* Bind the context-owned BF16 module once; split children reuse it without another fallible load. */
 static bool rt_nccl_comm_ensure_bf16_mod(RtState *st, RtDistGroup *pg,
                                          char *errcode, char *errbuf, size_t errsz) {
     if (!pg) return rt_dist_errf(errcode, errbuf, errsz, "ERR_INVALID_ARG", "BF16 wire cast requires a live process group");
     if (!st || !st->is_cuda || !st->cu.loaded || !st->cu.cuModuleLoadDataEx || !st->cu.cuModuleGetFunction) return rt_dist_errf(errcode, errbuf, errsz, "ERR_NO_CUDA", "CUDA module API unavailable for BF16 wire cast");
-    if (st->cu.dist_bf16_cast_mod && st->cu.dist_fn_f32_to_bf16 && st->cu.dist_fn_bf16_to_f32) {
-        pg->fn_f32_to_bf16 = st->cu.dist_fn_f32_to_bf16;
-        pg->fn_bf16_to_f32 = st->cu.dist_fn_bf16_to_f32;
-        return true;
-    }
+    if (!st->cu.dist_bf16_cast_mod || !st->cu.dist_fn_f32_to_bf16 || !st->cu.dist_fn_bf16_to_f32) {
 #ifndef ALIEN_ML_HAVE_GENERATED_PTX
-    return rt_dist_errf(errcode, errbuf, errsz, "ERR_NO_CUDA", "BF16 wire cast: built without generated PTX overlay");
+        return rt_dist_errf(errcode, errbuf, errsz, "ERR_NO_CUDA", "BF16 wire cast: built without generated PTX overlay");
 #else
-    static const char *const knames[] = {"alien_dist_f32_to_bf16", "alien_dist_bf16_to_f32"};
-    CUfunction fns[2] = {NULL, NULL};
-    if (!rt_p2p_load_mod(st, "BF16 wire cast", RT_CUDA_DIST_BF16_CAST_PTX, knames, 2, fns,
-                         &st->cu.dist_bf16_cast_mod, errcode, errbuf, errsz)) return false;
-    st->cu.dist_fn_f32_to_bf16 = fns[0];
-    st->cu.dist_fn_bf16_to_f32 = fns[1];
-    pg->fn_f32_to_bf16 = fns[0];
-    pg->fn_bf16_to_f32 = fns[1];
-    return true;
+        static const char *const knames[] = {"alien_dist_f32_to_bf16", "alien_dist_bf16_to_f32"};
+        CUfunction fns[2] = {NULL, NULL};
+        if (!rt_p2p_load_mod(st, "BF16 wire cast", RT_CUDA_DIST_BF16_CAST_PTX, knames, 2, fns,
+                             &st->cu.dist_bf16_cast_mod, errcode, errbuf, errsz)) return false;
+        st->cu.dist_fn_f32_to_bf16 = fns[0];
+        st->cu.dist_fn_bf16_to_f32 = fns[1];
 #endif
+    }
+    pg->fn_f32_to_bf16 = st->cu.dist_fn_f32_to_bf16;
+    pg->fn_bf16_to_f32 = st->cu.dist_fn_bf16_to_f32;
+    return true;
 }
 
 /* Fail-closed group-agreed BF16 wire cast gate for async collectives.
@@ -1987,19 +1602,8 @@ static void rt_nccl_comm_abort_drain(RtState *st, RtDistGroup *pg) {
  * and when do_write is true records exact per-stream wait tracking on comm_done event `slot`. */
 static inline bool rt_nccl_slot_track_stream(RtDistGroup *pg, int slot, CUstream stream, bool do_write, char *errcode,
                                              char *errbuf, size_t errsz) {
-    uint8_t bit = (uint8_t)(1u << slot);
-    int64_t n = p2p_as_wait_slot_add((uint8_t *)pg->nccl_waited_streams[slot], 128, pg->nccl_waited_nstreams[slot],
-                                     (int64_t)(pg->nccl_waited_mask & bit) | (do_write ? (1LL << 16) : 0),
-                                     (int64_t)(uintptr_t)stream);
-    if (n < 0)
-        return rt_dist_errf(errcode, errbuf, errsz, "ERR_INVALID_ARG",
-                            "too many distinct streams waiting on comm slot %d (max 16)", slot);
-    if (do_write) {
-        pg->nccl_waited_nstreams[slot] = (uint8_t)n;
-        pg->nccl_waited_mask |= bit;
-        pg->nccl_compute_waited = true;
-    }
-    return true;
+    return p2p_as_track(P2P_OUT(*pg), slot, (intptr_t)stream, do_write ? 2 : 1) >= 0 ||
+           rt_dist_errf(errcode, errbuf, errsz, "ERR_INVALID_ARG", "too many distinct streams waiting on comm slot %d (max 16)", slot);
 }
 
 static inline bool rt_nccl_slot_can_track_stream(const RtDistGroup *pg, int slot, CUstream stream, char *ec, char *eb,
@@ -2013,9 +1617,7 @@ static inline bool rt_nccl_mark_slot_waited(RtDistGroup *pg, int slot, CUstream 
 
 /* Returns true iff `stream` explicitly waited on comm_done event `slot`. */
 static inline bool rt_nccl_slot_waited_by_stream(const RtDistGroup *pg, int slot, CUstream stream) {
-    return p2p_as_wait_slot_has((const uint8_t *)pg->nccl_waited_streams[slot], 128, pg->nccl_waited_nstreams[slot],
-                                (int64_t)(pg->nccl_waited_mask & (uint8_t)(1u << slot)),
-                                (int64_t)(uintptr_t)stream) != 0;
+    return p2p_as_track(P2P_OUT(*pg), slot, (intptr_t)stream, 0) == 1;
 }
 
 /* Bounded drain of active per-PG nccl_comm_stream(s) honoring pg->timeout_ms.
@@ -2028,9 +1630,8 @@ static bool rt_dist_sync_comm_streams(RtState *st, bool abort_on_timeout, bool o
     if (st->poisoned) return rt_dist_errf(errcode, errbuf, errsz, "ERR_SESSION_POISONED", "session is poisoned");
     rt_nccl_p2p_resolve(st);
     int64_t items[RT_MAX_DIST_GROUPS * RT_NCCL_COMM_EV_SLOTS][3];
-    int64_t n = w8d_p2p_comm_sync_plan((const uint8_t *)g_dist_groups, (int64_t)sizeof(g_dist_groups),
-                                       (int64_t)(uintptr_t)g_rt_reg_owner, (int64_t)(uintptr_t)st->cu.stream,
-                                       only_waited ? 1 : 0, (uint8_t *)items, (int64_t)sizeof(items));
+    int64_t n = w8d_p2p_comm_sync_plan(P2P_IN(g_dist_groups), (intptr_t)g_rt_reg_owner, (intptr_t)st->cu.stream,
+                                       only_waited, P2P_OUT(items));
     for (int64_t k = 0; k < n; ++k) {
         RtDistGroup *pg = &g_dist_groups[items[k][0]];
         int s = (int)items[k][1];
@@ -2128,11 +1729,10 @@ static bool rt_nccl_comm_ensure_stream(RtState *st, RtDistGroup *pg, char *errco
 
 static bool rt_nccl_comm_ensure_bf16_bufs(RtState *st, RtDistGroup *pg, size_t need_bytes,
                                           char *errcode, char *errbuf, size_t errsz) {
-    if (need_bytes == 0) return true;
-    int64_t a64 = p2p_as_align_up_256((int64_t)need_bytes);
+    int64_t a64 = p2p_as_resize(need_bytes, pg->bf16_send_cap, pg->bf16_recv_cap);
+    if (!a64) return true;
     if (a64 < 0) return rt_dist_errf(errcode, errbuf, errsz, "ERR_INVALID_ARG", "BF16 comm staging size overflow");
     size_t aligned = (size_t)a64;
-    if (pg->bf16_send_cap >= aligned && pg->bf16_recv_cap >= aligned) return true;
     if (!st->cu.cuMemAlloc_v2 || !st->cu.cuMemFree_v2)
         return rt_dist_errf(errcode, errbuf, errsz, "ERR_NO_CUDA", "cuMemAlloc_v2 unavailable for BF16 comm staging");
     /* Bounded drain before releasing old staging buffers so no in-flight kernel aliases them
@@ -2141,23 +1741,19 @@ static bool rt_nccl_comm_ensure_bf16_bufs(RtState *st, RtDistGroup *pg, size_t n
         !rt_nccl_comm_drain_bounded(st, pg, pg->timeout_ms > 0 ? (int64_t)pg->timeout_ms : 30000, true, errcode, errbuf,
                                     errsz))
         return false;
-    CUdeviceptr *bs[2] = {&pg->bf16_send_buf, &pg->bf16_recv_buf};
-    size_t *cs[2] = {&pg->bf16_send_cap, &pg->bf16_recv_cap};
-    for (int i = 0; i < 2; ++i) {
-        if (*bs[i]) (void)st->cu.cuMemFree_v2(*bs[i]);
-        *bs[i] = 0;
-        *cs[i] = 0;
-    }
+    if (pg->bf16_send_buf) (void)st->cu.cuMemFree_v2(pg->bf16_send_buf);
+    if (pg->bf16_recv_buf) (void)st->cu.cuMemFree_v2(pg->bf16_recv_buf);
+    pg->bf16_send_buf = pg->bf16_recv_buf = 0;
+    pg->bf16_send_cap = pg->bf16_recv_cap = 0;
     CUdeviceptr nb[2] = {0, 0};
     if (st->cu.cuMemAlloc_v2(&nb[0], aligned) != CUDA_SUCCESS || !nb[0] ||
         st->cu.cuMemAlloc_v2(&nb[1], aligned) != CUDA_SUCCESS || !nb[1]) {
         if (nb[0]) (void)st->cu.cuMemFree_v2(nb[0]);
         return rt_dist_errf(errcode, errbuf, errsz, "ERR_OOM", "OOM allocating BF16 comm staging (%zu bytes)", aligned);
     }
-    for (int i = 0; i < 2; ++i) {
-        *bs[i] = nb[i];
-        *cs[i] = aligned;
-    }
+    pg->bf16_send_buf = nb[0];
+    pg->bf16_recv_buf = nb[1];
+    pg->bf16_send_cap = pg->bf16_recv_cap = aligned;
     return true;
 }
 
@@ -2170,15 +1766,6 @@ static bool rt_nccl_comm_launch_cast(RtState *st, CUfunction fn, CUdeviceptr src
     CUresult r = st->cu.cuLaunchKernel(fn, blocks, 1u, 1u, 256u, 1u, 1u, 0u, stream, params, NULL);
     if (r != CUDA_SUCCESS)
         return rt_dist_errf(errcode, errbuf, errsz, "ERR_CUDA", "BF16 wire cast kernel launch failed (%d)", (int)r);
-    return true;
-}
-
-static bool rt_nccl_comm_parse_wire_prec(const char *s, bool *out_bf16, char *errcode, char *errbuf, size_t errsz) {
-    int64_t r = p2p_as_parse_wire_prec((const uint8_t *)(s ? s : ""), s ? (int64_t)strlen(s) : 0);
-    if (r < 0)
-        return rt_dist_errf(errcode, errbuf, errsz, "ERR_INVALID_ARG",
-                            "invalid wire precision '%s' (expected f32, native, or bf16)", s);
-    *out_bf16 = (r != 0);
     return true;
 }
 
@@ -2211,7 +1798,7 @@ static inline bool rt_nccl_dev_ranges_overlap(CUdeviceptr a0, size_t an, CUdevic
     return p2p_as_dev_ranges_overlap((int64_t)a0, (int64_t)an, (int64_t)b0, (int64_t)bn) != 0;
 }
 
-/* Maps p2p_as_comm_plan / p2p_as_comm_a2av_plan negative error codes to exact runtime errcode/errbuf. */
+/* Map asynchronous planner failures to runtime error classes. */
 static bool rt_nccl_comm_plan_fail(int64_t rc, const char *verb, char *errcode, char *errbuf, size_t errsz) {
     static const char *const codes[25] = {
         [1] = "ERR_STALE_HANDLE", [11] = "ERR_SHAPE", [12] = "ERR_SHAPE", [13] = "ERR_NO_CUDA",
@@ -2220,123 +1807,79 @@ static bool rt_nccl_comm_plan_fail(int64_t rc, const char *verb, char *errcode, 
     return rt_dist_errf(errcode, errbuf, errsz, ec, "%s validation failed (%" PRId64 ")", verb, rc);
 }
 
-/* Shared preamble + execution for ALLTOALL_ASYNC (kind=2), ALLTOALLV_ASYNC (kind=3), ALLREDUCE_ASYNC (kind=4):
- *   - Enforces CUDA Graph capture safety (dist_reject_capture).
- *   - Uses compute->comm GPU event handoff (nccl_ev_compute_ready), ev_slot reset, and records nccl_ev_done[ev_slot].
- *   - Performs stream-ordered local self-slice D2D copy and grouped ncclSend/ncclRecv for remote peers.
- *   - Collective contract: callers must ensure pairwise split/dtype symmetry across all ranks. */
+/* The compute handoff and old slot retirement must precede any work on the dedicated stream.
+ * Every failure after submission drains that stream before returning to the caller. */
 static bool rt_nccl_comm_run_async(RtState *st, int pg_id, int kind, const char *verb, uint64_t in_h, uint64_t out_h,
-                                   int world_size, const int64_t *send_splits, const int64_t *recv_splits,
-                                   ncclRedOp_t nop, bool wire_bf16, int ev_slot, char *errcode, char *errbuf,
-                                   size_t errsz) {
-    RtDistGroup *pg = rt_comm_slot(st, pg_id, ev_slot, errcode, errbuf, errsz);
-    if (!pg || !rt_nccl_comm_ensure_stream(st, pg, errcode, errbuf, errsz)) return false;
-    int W = pg->world_size;
-    if (kind == 3 && (!send_splits || !recv_splits || world_size != W || W <= 0 || W > RT_DIST_MAX_WORLD))
-        return rt_dist_errf(errcode, errbuf, errsz, "ERR_INVALID_ARG", "%s invalid world_size or NULL splits", verb);
+                                   int world, const int64_t *send, const int64_t *recv, ncclRedOp_t op, bool bf16,
+                                   int slot, char *ec, char *eb, size_t cap) {
+    RtDistGroup *pg = rt_comm_slot(st, pg_id, slot, ec, eb, cap);
+    if (!pg || !rt_nccl_comm_ensure_stream(st, pg, ec, eb, cap)) return false;
     RtSlot *in = rt_lookup_handle(st, in_h), *out = rt_lookup_handle(st, out_h);
-    RtP2pA2avIn ain = {.in = {kind, W, pg->rank, W, ev_slot, wire_bf16 ? 1 : 0,
-                              kind == 4 ? 1 : (g_nccl_p2p.p2p_ok ? 1 : 0),
-                              kind == 4 ? 1 : (st->cu.cuMemcpyDtoDAsync_v2 ? 1 : 0), 1, (int64_t)in_h, (int64_t)out_h}};
-    rt_p2p_fill_slot(&ain.slots[0], in);
-    rt_p2p_fill_slot(&ain.slots[1], out);
-    int64_t so_pack[4 * RT_DIST_MAX_WORLD];
-    RtP2pA2avOut aout = {0};
-    int64_t rc;
-    if (kind == 3) {
-        memcpy(so_pack, send_splits, (size_t)W * sizeof(int64_t));
-        memcpy(so_pack + W, recv_splits, (size_t)W * sizeof(int64_t));
-        rc = p2p_as_comm_a2av_plan((const uint8_t *)&ain, (int64_t)sizeof(ain), (const uint8_t *)so_pack,
-                                   (int64_t)((size_t)(2 * W) * sizeof(int64_t)), (uint8_t *)&aout,
-                                   (int64_t)sizeof(aout));
-        memcpy(so_pack + 2 * W, aout.send_off, (size_t)W * sizeof(int64_t));
-        memcpy(so_pack + 3 * W, aout.recv_off, (size_t)W * sizeof(int64_t));
-    } else
-        rc = p2p_as_comm_plan((const uint8_t *)&ain.in, (int64_t)sizeof(ain.in), (const uint8_t *)ain.slots,
-                              (int64_t)sizeof(ain.slots), (uint8_t *)&aout.out, (int64_t)sizeof(aout.out));
-    if (rc < 0) return rt_nccl_comm_plan_fail(rc, verb, errcode, errbuf, errsz);
-    const RtP2pCommOut *cout = &aout.out;
-    bool do_cast = cout->do_cast != 0;
-    if (do_cast && cout->stage_bytes > 0 &&
-        (!rt_nccl_comm_require_bf16_group(st, pg, errcode, errbuf, errsz) ||
-         !rt_nccl_comm_ensure_bf16_bufs(st, pg, (size_t)(uint64_t)cout->stage_bytes, errcode, errbuf, errsz)))
-        return false;
+    int w = pg->world_size;
+    RtP2pA2avIn q = {{kind, w, pg->rank, world, slot, bf16, g_nccl_p2p.p2p_ok, !!st->cu.cuMemcpyDtoDAsync_v2,
+                       1, (int64_t)in_h, (int64_t)out_h}, {rt_p2p_slot(in), rt_p2p_slot(out)}};
+    RtP2pWire a;
+    int64_t bytes = (int64_t)world * 8;
+    int64_t len = p2p_as_async_plan(P2P_IN(q), (const uint8_t *)send, bytes, (const uint8_t *)recv, bytes, P2P_OUT(a));
+    if (len == -20) return rt_dist_errf(ec, eb, cap, "ERR_INVALID_ARG", "%s invalid world_size or NULL splits", verb);
+    if (len < 0) return rt_nccl_comm_plan_fail(len, verb, ec, eb, cap);
+    if (a.out.stage_bytes) {
+        if (!rt_nccl_comm_require_bf16_group(st, pg, ec, eb, cap) ||
+            !rt_nccl_comm_ensure_bf16_bufs(st, pg, a.out.stage_bytes, ec, eb, cap)) return false;
+        a.meta[3] = pg->bf16_send_buf;
+        a.meta[4] = pg->bf16_recv_buf;
+    }
     CUstream cs = pg->nccl_comm_stream;
     if (st->cu.cuEventRecord(pg->nccl_ev_compute_ready, st->cu.stream) != CUDA_SUCCESS ||
         st->cu.cuStreamWaitEvent(cs, pg->nccl_ev_compute_ready, 0u) != CUDA_SUCCESS)
-        return rt_dist_errf(errcode, errbuf, errsz, "ERR_CUDA", "%s compute_ready handoff failed", verb);
-    if (w8d_p2p_comm_slot_ctrl((uint8_t *)pg, (int64_t)sizeof(*pg), ev_slot, 2) > 0) {
-        if (!rt_comm_wait(st, pg, ev_slot, pg->timeout_ms > 0 ? pg->timeout_ms : 30000, true, errcode, errbuf, errsz))
-            return false;
-        (void)w8d_p2p_comm_slot_ctrl((uint8_t *)pg, (int64_t)sizeof(*pg), ev_slot, 0);
+        return rt_dist_errf(ec, eb, cap, "ERR_CUDA", "%s compute_ready handoff failed", verb);
+    int64_t ms = pg->timeout_ms > 0 ? pg->timeout_ms : 30000;
+    if (w8d_p2p_comm_slot_ctrl(P2P_OUT(*pg), slot, 2) > 0) {
+        if (!rt_comm_wait(st, pg, slot, ms, true, ec, eb, cap)) return false;
+        (void)w8d_p2p_comm_slot_ctrl(P2P_OUT(*pg), slot, 0);
     }
-    int64_t stot = cout->send_tot, rtot = cout->recv_tot;
-    if (stot > 0 || rtot > 0) {
-        CUdeviceptr sb = do_cast ? pg->bf16_send_buf : in->dev_ptr, rb = do_cast ? pg->bf16_recv_buf : out->dev_ptr;
-        ncclDataType_t wndt = do_cast ? ncclBfloat16 : (ncclDataType_t)cout->ndt;
-        int64_t es = do_cast ? 2 : (int64_t)rt_dtype_size(in->dtype);
-        if (do_cast && stot > 0 &&
-            !rt_nccl_comm_launch_cast(st, pg->fn_f32_to_bf16, in->dev_ptr, sb, (uint64_t)stot, cs, errcode, errbuf,
-                                      errsz))
+    uint64_t n = a.out.send_tot, m = a.out.recv_tot;
+    CUdeviceptr sb = a.meta[3], rb = a.meta[4];
+    ncclDataType_t dt = (ncclDataType_t)a.out.ndt;
+    if (a.out.do_cast && n && !rt_nccl_comm_launch_cast(st, pg->fn_f32_to_bf16, in->dev_ptr, sb, n, cs, ec, eb, cap)) goto fail;
+    if (kind != 4 && (n || m)) {
+        RtP2pTransfers p;
+        if (w8d_p2p_build_a2a_ops(P2P_IN(a.meta), (const uint8_t *)a.splits, len, P2P_OUT(p)) < 0) {
+            rt_dist_errf(ec, eb, cap, "ERR_INVALID_ARG", "%s transfer plan overflow", verb);
             goto fail;
-        if (kind == 4) {
-            if (W == 1) {
-                if (sb != rb) {
-                    size_t nb = do_cast ? (size_t)stot * 2u : in->nbytes;
-                    CUresult cr = CUDA_SUCCESS;
-                    if (st->cu.cuMemcpyDtoDAsync_v2)
-                        cr = st->cu.cuMemcpyDtoDAsync_v2(rb, sb, nb, cs);
-                    else if (st->cu.cuMemcpyDtoD_v2) {
-                        int64_t cap = pg->timeout_ms > 0 ? (int64_t)pg->timeout_ms : 30000;
-                        if (!rt_nccl_comm_drain_bounded(st, pg, cap, true, errcode, errbuf, errsz)) return false;
-                        cr = st->cu.cuMemcpyDtoD_v2(rb, sb, nb);
-                    } else {
-                        rt_dist_errf(errcode, errbuf, errsz, "ERR_NO_CUDA", "%s requires cuMemcpyDtoDAsync_v2", verb);
-                        goto fail;
-                    }
-                    if (cr != CUDA_SUCCESS) {
-                        rt_dist_errf(errcode, errbuf, errsz, "ERR_CUDA", "%s W=1 copy failed (%d)", verb, (int)cr);
-                        goto fail;
-                    }
-                }
-            } else if (g_nccl.ncclAllReduce((const void *)(uintptr_t)sb, (void *)(uintptr_t)rb, (size_t)stot, wndt, nop,
-                                            pg->nccl_comm, cs) != ncclSuccess) {
-                rt_dist_errf(errcode, errbuf, errsz, "ERR_DIST_NCCL", "%s ncclAllReduce failed", verb);
-                goto fail;
-            }
-        } else {
-            struct {
-                uint64_t hdr[4];
-                RtW8dP2pXfer ops[RT_DIST_MAX_WORLD];
-            } plan;
-            uint64_t meta[8] = {(uint64_t)(kind == 3 ? 3 : 1), (uint64_t)W, (uint64_t)pg->rank, (uint64_t)sb,
-                                (uint64_t)rb, (uint64_t)es, (uint64_t)(kind == 3 ? 0 : stot / (int64_t)W), 0};
-            if (w8d_p2p_build_a2a_ops((const uint8_t *)meta, 64, (const uint8_t *)so_pack,
-                                      kind == 3 ? (int64_t)((size_t)(4 * W) * sizeof(int64_t)) : 0, (uint8_t *)&plan,
-                                      (int64_t)sizeof(plan)) < 0)
-                goto fail;
-            if (plan.hdr[2] > 0 &&
-                st->cu.cuMemcpyDtoDAsync_v2((CUdeviceptr)plan.hdr[0], (CUdeviceptr)plan.hdr[1], (size_t)plan.hdr[2],
-                                            cs) != CUDA_SUCCESS) {
-                rt_dist_errf(errcode, errbuf, errsz, "ERR_CUDA", "%s local copy failed", verb);
-                goto fail;
-            }
-            if ((kind == 3 ? cout->need_p2p != 0 : W > 1) &&
-                !rt_p2p_exec_nccl_xfers(pg, plan.ops, (int64_t)plan.hdr[3], wndt, cs, kind != 3)) {
-                rt_dist_errf(errcode, errbuf, errsz, "ERR_DIST_NCCL", "%s NCCL grouped send/recv failed", verb);
-                goto fail;
-            }
         }
-        if (do_cast && rtot > 0 &&
-            !rt_nccl_comm_launch_cast(st, pg->fn_bf16_to_f32, rb, out->dev_ptr, (uint64_t)rtot, cs, errcode, errbuf,
-                                      errsz))
+        if (p.bytes && st->cu.cuMemcpyDtoDAsync_v2(p.dst, p.src, p.bytes, cs) != CUDA_SUCCESS) {
+            rt_dist_errf(ec, eb, cap, "ERR_CUDA", "%s local copy failed", verb);
             goto fail;
-    }
-    if (st->cu.cuEventRecord(pg->nccl_ev_done[ev_slot], cs) != CUDA_SUCCESS) {
-        rt_dist_errf(errcode, errbuf, errsz, "ERR_CUDA", "cuEventRecord comm_done[%d] failed", ev_slot);
+        }
+        if (!rt_p2p_xfers(pg, p.ops, p.n, dt, cs, kind == 3)) {
+            rt_dist_errf(ec, eb, cap, "ERR_DIST_NCCL", "%s NCCL grouped send/recv failed", verb);
+            goto fail;
+        }
+    } else if (n && w == 1 && sb != rb) {
+        if (!st->cu.cuMemcpyDtoDAsync_v2) {
+            if (!st->cu.cuMemcpyDtoD_v2) {
+                rt_dist_errf(ec, eb, cap, "ERR_NO_CUDA", "%s requires cuMemcpyDtoDAsync_v2", verb);
+                goto fail;
+            }
+            if (!rt_nccl_comm_drain_bounded(st, pg, ms, true, ec, eb, cap)) return false;
+        }
+        CUresult cr = rt_p2p_d2d(st, rb, sb, a.meta[7], cs);
+        if (cr != CUDA_SUCCESS) {
+            rt_dist_errf(ec, eb, cap, "ERR_CUDA", "%s W=1 copy failed (%d)", verb, (int)cr);
+            goto fail;
+        }
+    } else if (n && w > 1 && g_nccl.ncclAllReduce((void *)(uintptr_t)sb, (void *)(uintptr_t)rb, n, dt, op,
+                                                  pg->nccl_comm, cs) != ncclSuccess) {
+        rt_dist_errf(ec, eb, cap, "ERR_DIST_NCCL", "%s ncclAllReduce failed", verb);
         goto fail;
     }
-    (void)w8d_p2p_comm_slot_ctrl((uint8_t *)pg, (int64_t)sizeof(*pg), ev_slot, 3);
+    if (a.out.do_cast && m && !rt_nccl_comm_launch_cast(st, pg->fn_bf16_to_f32, rb, out->dev_ptr, m, cs, ec, eb, cap)) goto fail;
+    if (st->cu.cuEventRecord(pg->nccl_ev_done[slot], cs) != CUDA_SUCCESS) {
+        rt_dist_errf(ec, eb, cap, "ERR_CUDA", "cuEventRecord comm_done[%d] failed", slot);
+        goto fail;
+    }
+    (void)w8d_p2p_comm_slot_ctrl(P2P_OUT(*pg), slot, 3);
     return true;
 fail:
     rt_nccl_comm_abort_drain(st, pg);
@@ -2378,147 +1921,91 @@ static size_t rt_w8d_pack_toks(const char *verb, char **toks, int ntoks, int max
     return pos;
 }
 
-/* -------------------------------------------------------------------------
- * Wire dispatch (0 = not a P2P verb, 1 = OK with payload, -1 = error)
- * ------------------------------------------------------------------------- */
-
+/* W8D checks arity before optional token access. Unknown verbs fall through to the next dispatcher. */
 RT_NOINLINE static int rt_nccl_p2p_try_dispatch(RtState *st, const char *verb, char **toks, int ntoks,
-                                                char *payload, size_t payload_sz, char *errcode, char *errbuf,
-                                                size_t errsz) {
-    if (strncmp(verb, "DIST_", 5) != 0) return 0;
+                                                char *payload, size_t size, char *ec, char *eb, size_t cap) {
+    if (strncmp(verb, "DIST_", 5)) return 0;
     payload[0] = '\0';
     uint8_t flat[384];
     RtW8dSpan spans[12] = {0};
-    size_t flen = rt_w8d_pack_toks(verb, toks, ntoks, 12, flat, sizeof(flat), spans);
-    RtW8dP2pReq req = {.ntoks = ntoks};
-    int64_t vid = w8d_p2p_parse_dispatch(flat, (int64_t)flen, (const uint8_t *)spans, (int64_t)sizeof(spans),
-                                         (uint8_t *)&req, (int64_t)sizeof(req));
-    if (vid == 0) return 0;
-    if (vid < 0) {
-        rt_op_errf(errcode, errbuf, errsz, "ERR_PARSE", "%s invalid argument count or format", verb);
+    size_t n = rt_w8d_pack_toks(verb, toks, ntoks, 12, flat, sizeof(flat), spans);
+    RtW8dP2pReq q = {.ntoks = ntoks};
+    int v = (int)w8d_p2p_parse_dispatch(flat, n, P2P_IN(spans), P2P_OUT(q));
+    if (!v) return 0;
+    if (v < 0) {
+        rt_op_errf(ec, eb, cap, "ERR_PARSE", "%s invalid argument count or format", verb);
         return -1;
     }
-    int pg_id = (int)req.pg_id;
-    uint64_t out_h = 0;
-    switch ((int)vid) {
-    case 1:
-    case 2:
-    case 3:
-        if (!rt_nccl_sendrecv(st, pg_id, vid == 2 ? -1 : (int)req.a0, vid == 2 ? 0 : (uint64_t)req.h0,
-                              vid == 1 ? -1 : (int)(vid == 2 ? req.a0 : req.a1),
-                              vid == 1 ? DT_F32 : (RtDtype)req.a2, vid == 1 ? 0 : (vid == 2 ? req.a1 : req.aux0),
-                              &out_h, errcode, errbuf, errsz))
-            return -1;
-        snprintf(payload, payload_sz, "%" PRIu64, vid == 1 ? UINT64_C(0) : out_h);
-        return 1;
+    int id = (int)q.pg_id;
+    uint64_t h = 0;
+    RtDistGroup *pg;
+    switch (v) {
+    case 1: case 2: case 3:
+        if (p2p_as_route(P2P_OUT(q), NULL, 0, NULL, 0) < 0 ||
+            !rt_nccl_sendrecv(st, id, q.a0, q.h0, q.a1, (RtDtype)q.a2, q.aux0, &h, ec, eb, cap)) return -1;
+        break;
     case 4:
-        if (!rt_nccl_alltoall(st, pg_id, req.seq, (uint64_t)req.h0, (uint64_t)req.h1, &out_h, errcode, errbuf, errsz))
-            return -1;
-        snprintf(payload, payload_sz, "%" PRIu64, out_h);
-        return 1;
+        if (!rt_nccl_alltoall(st, id, q.seq, q.h0, q.h1, &h, ec, eb, cap)) return -1;
+        break;
     case 5: {
-        int sub_rank = -1, sub_world = 0;
-        if (!rt_nccl_split(st, pg_id, (int)req.a0, (int)req.a1, (int)req.a2, &sub_rank, &sub_world, errcode, errbuf,
-                           errsz))
-            return -1;
-        snprintf(payload, payload_sz, "%d %d %d", sub_rank >= 0 ? (int)req.a0 : -1, sub_rank, sub_world);
+        int rank, world;
+        if (!rt_nccl_split(st, id, q.a0, q.a1, q.a2, &rank, &world, ec, eb, cap)) return -1;
+        snprintf(payload, size, "%d %d %d", rank >= 0 ? (int)q.a0 : -1, rank, world);
         return 1;
     }
-    case 6:
-        return rt_p2p_ar_init(st, pg_id, (size_t)(uint64_t)req.a0, payload, payload_sz, errcode, errbuf, errsz) ? 1 : -1;
-    case 7:
-    case 16: {
-        if (!rt_dist_group_live(pg_id)) {
-            rt_op_errf(errcode, errbuf, errsz, "ERR_INVALID_ARG", "invalid or inactive pg_id %d", pg_id);
+    case 6: return rt_p2p_ar_init(st, id, (size_t)q.a0, payload, size, ec, eb, cap) ? 1 : -1;
+    case 7: case 16:
+        if (!rt_dist_group_live(id)) {
+            rt_op_errf(ec, eb, cap, "ERR_INVALID_ARG", "invalid or inactive pg_id %d", id);
             return -1;
         }
-        const RtDistGroup *pg = &g_dist_groups[pg_id];
-        if (vid == 7) {
-            uint32_t *ch = g_nccl_p2p.ctrl_host[pg_id];
-            int64_t fa[8] = {pg->p2p_ar_ready ? 1 : 0, pg->p2p_ar_ready ? (pg->p2p_is_shm ? 2 : 1) : 0, pg->world_size,
-                             pg->rank, (int64_t)pg->p2p_max_bytes,
-                             ch ? (int64_t)__atomic_load_n(&ch[1], __ATOMIC_ACQUIRE) : 0,
-                             ch ? (int64_t)__atomic_load_n(&ch[2], __ATOMIC_ACQUIRE) : 0, 0};
-            (void)w8d_p2p_fmt_info(2, (const uint8_t *)fa, 64, NULL, 0, (uint8_t *)payload, (int64_t)payload_sz);
-        } else {
-            rt_nccl_p2p_resolve(st);
-            int live = 0;
-            for (int i = 0; i < RT_MAX_DIST_GROUPS; ++i) live += rt_dist_group_live(i) ? 1 : 0;
-            char osb[320] = {0};
-            rt_os_pg_info(st, pg, osb, sizeof(osb));
-            int64_t fa[8] = {pg->rank, pg->world_size, pg->is_nccl ? 1 : 0, pg->aborted ? 1 : 0, g_nccl_p2p.version,
-                             g_nccl_p2p.p2p_ok ? 1 : 0, live,
-                             (int64_t)((uint64_t)(pg->nccl_comm_stream ? 1u : 0u) | ((uint64_t)pg->fx_graph_ok << 32))};
-            (void)w8d_p2p_fmt_info(3, (const uint8_t *)fa, 64, (const uint8_t *)osb, (int64_t)strlen(osb),
-                                   (uint8_t *)payload, (int64_t)payload_sz);
+        return rt_p2p_info(st, id, v == 7 ? 2 : 3, payload, size) ? 1 : -1;
+    case 8: return rt_p2p_allreduce_stream(st, id, q.h0, q.h1, toks[6], payload, size, ec, eb, cap) ? 1 : -1;
+    case 9: case 11:
+        if (dist_reject_capture(st, ec, eb, cap) || !(pg = rt_dist_get_group(id, ec, eb, cap))) return -1;
+        if (v == 9) {
+            if (!rt_p2p_ar_free_group(st, pg, true, 0, ec, eb, cap)) return -1;
+            break;
         }
-        return 1;
-    }
-    case 8:
-        return rt_p2p_allreduce_stream(st, pg_id, (uint64_t)req.h0, (uint64_t)req.h1, toks[6], payload, payload_sz,
-                                       errcode, errbuf, errsz)
-                   ? 1
-                   : -1;
+        if (!rt_nccl_comm_ensure_stream(st, pg, ec, eb, cap)) return -1;
+        {
+            char code[32], msg[128];
+            bool bf = rt_nccl_comm_require_bf16_group(st, pg, code, msg, sizeof(msg));
+            snprintf(payload, size, "ready=1 bf16=%d", bf);
+            return 1;
+        }
     case 10: {
-        int kind = RT_DIST_FAULT_NONE, frank = -1;
-        if (!rt_dist_fault_parse(toks[3], &kind, &frank)) {
-            rt_op_errf(errcode, errbuf, errsz, "ERR_PARSE", "DIST_FAULT expects valid fault spec");
+        int kind = RT_DIST_FAULT_NONE, rank = -1;
+        if (!rt_dist_fault_parse(toks[3], &kind, &rank)) {
+            rt_op_errf(ec, eb, cap, "ERR_PARSE", "DIST_FAULT expects valid fault spec");
             return -1;
         }
         g_dist_fault.armed_kind = kind;
-        g_dist_fault.armed_rank = frank;
-        snprintf(payload, payload_sz, "armed=%s", toks[3]);
+        g_dist_fault.armed_rank = rank;
+        snprintf(payload, size, "armed=%s", toks[3]);
         return 1;
     }
-    case 11: {
-        if (dist_reject_capture(st, errcode, errbuf, errsz)) return -1;
-        RtDistGroup *pg = rt_dist_get_group(pg_id, errcode, errbuf, errsz);
-        if (!pg || !rt_nccl_comm_ensure_stream(st, pg, errcode, errbuf, errsz)) return -1;
-        char ec[32], eb[128];
-        bool bf16_ok = (!pg->is_nccl || (pg->ptx_group_caps & RT_DIST_CAP_BF16_CAST) != 0u) &&
-                       rt_nccl_comm_ensure_bf16_mod(st, pg, ec, eb, sizeof(eb));
-        snprintf(payload, payload_sz, "ready=1 bf16=%d", bf16_ok ? 1 : 0);
-        return 1;
-    }
-    case 12:
-    case 13: {
-        bool wire_bf16 = false;
-        if (req.aux0 && !rt_nccl_comm_parse_wire_prec(toks[vid == 12 ? 6 : 7], &wire_bf16, errcode, errbuf, errsz))
+    case 12: case 13: {
+        const char *wire = q.aux0 ? toks[v == 12 ? 6 : 7] : "", *op = v == 13 ? toks[4] : "";
+        int64_t rc = p2p_as_route(P2P_OUT(q), P2P_STR(wire), P2P_STR(op));
+        if (rc < 0) {
+            rt_op_errf(ec, eb, cap, "ERR_INVALID_ARG", rc == -1 ? "invalid wire precision '%s' (expected f32, native, or bf16)"
+                                                               : "DIST_ALLREDUCE_ASYNC invalid op '%s'", rc == -1 ? wire : op);
             return -1;
-        ncclRedOp_t nop = ncclSum;
-        if (vid == 13) {
-            int64_t rop = p2p_as_parse_redop((const uint8_t *)toks[4], (int64_t)strlen(toks[4]));
-            if (rop < 0) {
-                rt_op_errf(errcode, errbuf, errsz, "ERR_INVALID_ARG", "DIST_ALLREDUCE_ASYNC invalid op '%s'", toks[4]);
-                return -1;
-            }
-            nop = (ncclRedOp_t)(rop >> 8);
         }
-        if (!rt_nccl_comm_run_async(st, pg_id, vid == 12 ? 2 : 4, verb, (uint64_t)req.h0, (uint64_t)req.h1, 0, NULL,
-                                    NULL, nop, wire_bf16, (int)req.a0, errcode, errbuf, errsz))
-            return -1;
-        snprintf(payload, payload_sz, "0");
-        return 1;
+        if (!rt_nccl_comm_run_async(st, id, q.a1, verb, q.h0, q.h1, 0, NULL, NULL, (ncclRedOp_t)q.aux1,
+                                    q.a2 != 0, q.a0, ec, eb, cap)) return -1;
+        break;
     }
-    case 9:
-    case 14:
-    case 15: {
-        bool ok = false;
-        if (vid == 9) {
-            RtDistGroup *pg = dist_reject_capture(st, errcode, errbuf, errsz)
-                                  ? NULL
-                                  : rt_dist_get_group(pg_id, errcode, errbuf, errsz);
-            ok = pg && rt_p2p_ar_free_group(st, pg, true, 0, errcode, errbuf, errsz);
-        } else
-            ok = vid == 14 ? rt_nccl_comm_wait(st, pg_id, (int)req.a0, errcode, errbuf, errsz)
-                           : rt_nccl_comm_sync(st, pg_id, errcode, errbuf, errsz);
-        if (!ok) return -1;
-        snprintf(payload, payload_sz, "0");
-        return 1;
+    case 14: if (!rt_nccl_comm_wait(st, id, q.a0, ec, eb, cap)) return -1; break;
+    case 15: if (!rt_nccl_comm_sync(st, id, ec, eb, cap)) return -1; break;
+    default: return 0;
     }
-    default:
-        return 0;
-    }
+    snprintf(payload, size, "%" PRIu64, h);
+    return 1;
 }
 
+#undef P2P_STR
+#undef P2P_IN
+#undef P2P_OUT
 #endif /* ALIEN_ML_RT_NCCL_P2P_H */
