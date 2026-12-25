@@ -248,38 +248,49 @@
   (def- rd-u16 ((s str) (off i64)) -> i64 (bytes-u16be-at s off))
   ;; Read unsigned 32-bit big-endian integer at offset off in s.
   (def- rd-u32 ((s str) (off i64)) -> i64 (bytes-u32be-at s off))
-  ;; Scalar/8B tail for csum-sum-le-u64-lp over remaining < 64 bytes in validated s[i..end).
-  (def- csum-sum-le-tail ((s str) (i i64) (end i64) (lo int) (hi int)) -> int
-    (cond
-      ((fx<= (fx+ i 8) end)
-       (let ((w (bytes-u64-at s i)))
-         (csum-sum-le-tail s (fx+ i 8) end (u64+ lo (u64-and w 4294967295)) (u64+ hi (u64-shr w 32)))))
-      ((fx<= (fx+ i 4) end) (csum-sum-le-tail s (fx+ i 4) end (u64+ lo (bytes-u32-at s i)) hi))
-      ((fx<= (fx+ i 2) end) (csum-sum-le-tail s (fx+ i 2) end (u64+ lo (bytes-u16-at s i)) hi))
-      ((fx< i end) (u64+ (u64+ lo hi) (byte s i)))
-      (t (u64+ lo hi))))
-  ;; Single-branch 64B (4x2 u64, zero-spill!) zero-BCE LE checksum loop (coalesced 0..63 check + zero stack spills!).
-  (def- csum-sum-le-u64-lp ((s str) (i i64) (end i64) (lo int) (hi int)) -> int
+  ;; Straight-line non-recursive pure-i64 32B/16B/8B/4B/2B/1B tail for < 64 bytes in validated s[i..end).
+  (def- csum-sum-le-tail ((s str) (i i64) (end i64) (acc i64)) -> i64
+    (bind ((i1 i64) (a1 i64))
+      (if (fx<= (fx+ i 32) end)
+        (values (fx+ i 32)
+          (fx+ acc
+            (fx+ (fx+ (fx+ (bytes-u32-at s i) (bytes-u32-at s (fx+ i 4)))
+                      (fx+ (bytes-u32-at s (fx+ i 8)) (bytes-u32-at s (fx+ i 12))))
+                 (fx+ (fx+ (bytes-u32-at s (fx+ i 16)) (bytes-u32-at s (fx+ i 20)))
+                      (fx+ (bytes-u32-at s (fx+ i 24)) (bytes-u32-at s (fx+ i 28)))))))
+        (values i acc))
+      (bind ((i2 i64) (a2 i64))
+        (if (fx<= (fx+ i1 16) end)
+          (values (fx+ i1 16)
+            (fx+ a1 (fx+ (fx+ (bytes-u32-at s i1) (bytes-u32-at s (fx+ i1 4)))
+                         (fx+ (bytes-u32-at s (fx+ i1 8)) (bytes-u32-at s (fx+ i1 12))))))
+          (values i1 a1))
+        (bind ((i3 i64) (a3 i64))
+          (if (fx<= (fx+ i2 8) end)
+            (values (fx+ i2 8) (fx+ a2 (fx+ (bytes-u32-at s i2) (bytes-u32-at s (fx+ i2 4)))))
+            (values i2 a2))
+          (let* ((a4 (if (fx<= (fx+ i3 4) end) (fx+ a3 (bytes-u32-at s i3)) a3))
+                 (i4 (if (fx<= (fx+ i3 4) end) (fx+ i3 4) i3))
+                 (a5 (if (fx<= (fx+ i4 2) end) (fx+ a4 (bytes-u16-at s i4)) a4))
+                 (i5 (if (fx<= (fx+ i4 2) end) (fx+ i4 2) i4)))
+            (if (fx< i5 end) (fx+ a5 (byte s i5)) a5))))))
+  ;; Pure-i64 NOGC-leaf 64B (16x u32, 4-way tree, zero u64/boxing/tag-check!) LE checksum loop (sum < 2^54 for <= 16 MiB).
+  (def- csum-sum-le-u64-lp ((s str) (i i64) (end i64) (acc i64)) -> i64
     (if (fx<= (fx+ i 64) end)
-      (let* ((w0 (bytes-u64-at s i)) (w1 (bytes-u64-at s (fx+ i 8)))
-             (l1 (u64+ lo (u64+ (u64-and w0 4294967295) (u64-and w1 4294967295))))
-             (h1 (u64+ hi (u64+ (u64-shr w0 32) (u64-shr w1 32))))
-             (w2 (bytes-u64-at s (fx+ i 16))) (w3 (bytes-u64-at s (fx+ i 24)))
-             (l2 (u64+ l1 (u64+ (u64-and w2 4294967295) (u64-and w3 4294967295))))
-             (h2 (u64+ h1 (u64+ (u64-shr w2 32) (u64-shr w3 32))))
-             (w4 (bytes-u64-at s (fx+ i 32))) (w5 (bytes-u64-at s (fx+ i 40)))
-             (l3 (u64+ l2 (u64+ (u64-and w4 4294967295) (u64-and w5 4294967295))))
-             (h3 (u64+ h2 (u64+ (u64-shr w4 32) (u64-shr w5 32))))
-             (w6 (bytes-u64-at s (fx+ i 48))) (w7 (bytes-u64-at s (fx+ i 56))))
-        (csum-sum-le-u64-lp s (fx+ i 64) end
-          (u64+ l3 (u64+ (u64-and w6 4294967295) (u64-and w7 4294967295)))
-          (u64+ h3 (u64+ (u64-shr w6 32) (u64-shr w7 32)))))
-      (csum-sum-le-tail s i end lo hi)))
-  ;; Accumulate little-endian 32-bit words over s[i..end) using 32B unboxed u64 loads (sum < 2^56 for <= 16 MiB).
+      (let* ((a0 (fx+ (fx+ (bytes-u32-at s i) (bytes-u32-at s (fx+ i 4)))
+                      (fx+ (bytes-u32-at s (fx+ i 8)) (bytes-u32-at s (fx+ i 12)))))
+             (a1 (fx+ (fx+ (bytes-u32-at s (fx+ i 16)) (bytes-u32-at s (fx+ i 20)))
+                      (fx+ (bytes-u32-at s (fx+ i 24)) (bytes-u32-at s (fx+ i 28)))))
+             (a2 (fx+ (fx+ (bytes-u32-at s (fx+ i 32)) (bytes-u32-at s (fx+ i 36)))
+                      (fx+ (bytes-u32-at s (fx+ i 40)) (bytes-u32-at s (fx+ i 44)))))
+             (a3 (fx+ (fx+ (bytes-u32-at s (fx+ i 48)) (bytes-u32-at s (fx+ i 52)))
+                      (fx+ (bytes-u32-at s (fx+ i 56)) (bytes-u32-at s (fx+ i 60))))))
+        (csum-sum-le-u64-lp s (fx+ i 64) end (fx+ acc (fx+ (fx+ a0 a1) (fx+ a2 a3)))))
+      (csum-sum-le-tail s i end acc)))
+  ;; Accumulate little-endian 32-bit words over s[i..end) using pure-i64 64B strides (sum < 2^54 for <= 16 MiB).
   (def- csum-sum-le-chunk ((s str) (i i64) (end i64) (acc i64)) -> i64
     (if (and (fx>= i 0) (fx<= end (len s)))
-      (let ((u (u64->i64 (csum-sum-le-u64-lp s i end (u64-or acc 0) 0))))
-        (if (fixnump u) u 0))
+      (csum-sum-le-u64-lp s i end acc)
       acc))
   ;; Fold a < 2^58 little-endian one's-complement sum into a big-endian 16-bit sum (0..65535).
   (def- csum-le-to-be16 ((le i64)) -> i64
@@ -310,9 +321,10 @@
                 (fx+ (bytes-u32-at src-ip 4) (bytes-u32-at src-ip 0)))
            (fx+ (fx+ (bytes-u32-at dst-ip 12) (bytes-u32-at dst-ip 8))
                 (fx+ (bytes-u32-at dst-ip 4) (bytes-u32-at dst-ip 0))))))
-  ;; Accumulate IPv4/IPv6 pseudo-header + s[0..slen) + extra BE16 sum in one LE chunk pass for slen <= 16 MiB.
-  (def- tcp-csum-fast ((family i64) (src-ip str) (dst-ip str) (tlen i64) (s str) (slen i64) (extra i64)) -> i64
-    (let ((ip-le (tcp-ip-le-sum family src-ip dst-ip))
+  ;; 6-GP-arg zero-TLS-spill IPv4/IPv6 pseudo-header + s[0..len) + extra BE16 sum in one LE chunk pass for len <= 16 MiB.
+  (def- tcp-csum-fast ((family i64) (src-ip str) (dst-ip str) (tlen i64) (s str) (extra i64)) -> i64
+    (let ((slen (len s))
+          (ip-le (tcp-ip-le-sum family src-ip dst-ip))
           (pt (if (fx= family 4)
                 (fx+ (fx+ 6 (fxand tlen 65535)) extra)
                 (fx+ (fx+ 6 (fx+ (fxand (fxshr tlen 16) 65535) (fxand tlen 65535))) extra))))
@@ -324,7 +336,7 @@
   (def os-net-tcp-checksum-v4 ((src-ip str) (dst-ip str) (tcp-bytes str)) -> i64
     (let ((tlen (len tcp-bytes)))
       (if (and (fx= (len src-ip) 4) (fx= (len dst-ip) 4) (fx<= tlen 67108852))
-        (tcp-csum-fast 4 src-ip dst-ip tlen tcp-bytes tlen 0)
+        (tcp-csum-fast 4 src-ip dst-ip tlen tcp-bytes 0)
         (let ((pseudo (cat src-ip dst-ip (b2 0 6) (u16-be tlen) tcp-bytes)))
           (l2/l2l3-inet-checksum pseudo 0 (len pseudo))))))
 
@@ -332,7 +344,7 @@
   (def os-net-tcp-checksum-v6 ((src-ip str) (dst-ip str) (tcp-bytes str)) -> i64
     (let ((tlen (len tcp-bytes)))
       (if (and (fx= (len src-ip) 16) (fx= (len dst-ip) 16) (fx<= tlen 67108824))
-        (tcp-csum-fast 6 src-ip dst-ip tlen tcp-bytes tlen 0)
+        (tcp-csum-fast 6 src-ip dst-ip tlen tcp-bytes 0)
         (let ((pseudo (cat src-ip dst-ip (u32-be tlen) (b4 0 0 0 6) tcp-bytes)))
           (l2/l2l3-inet-checksum pseudo 0 (len pseudo))))))
   ;; Parse TCP options (accepting only EOL=0, NOP=1, MSS kind=2 len=4; skipping others safely).
@@ -361,29 +373,20 @@
       (cond
         ((fx< rlen (TCP-HDR-MIN-LEN)) (res/Err "ERR_NET_PROTO"))
         ((and (fx= family 4) (fx> rlen 65535)) (res/Err "ERR_NET_PROTO"))
-        ((and (fx= family 4) (or (not (fx= (len src-ip) 4)) (not (fx= (len dst-ip) 4))))
-         (res/Err "ERR_ARG"))
-        ((and (fx= family 6) (or (not (fx= (len src-ip) 16)) (not (fx= (len dst-ip) 16))))
-         (res/Err "ERR_ARG"))
+        ((and (fx= family 4) (or (not (fx= (len src-ip) 4)) (not (fx= (len dst-ip) 4)))) (res/Err "ERR_ARG"))
+        ((and (fx= family 6) (or (not (fx= (len src-ip) 16)) (not (fx= (len dst-ip) 16)))) (res/Err "ERR_ARG"))
         ((and (not (fx= family 4)) (not (fx= family 6))) (res/Err "ERR_ARG"))
-        ((and (fx= family 6) (fx> rlen 67108824))
-         (error "String length limit exceeded (limit 67108864 bytes)\n"))
+        ((and (fx= family 6) (fx> rlen 67108824)) (error "String length limit exceeded (limit 67108864 bytes)\n"))
         (t
-         (let* ((w3 (rd-u32 raw 12))
-                (doff-flags (fxshr w3 16))
-                (doff (fxand (fxshr doff-flags 12) 15))
-                (hdr-len (fxshl doff 2))
-                (resv (fxand doff-flags (TCP-FLAG-RESERVED-MASK)))
-                (flags (fxand doff-flags 63))
-                (w4 (rd-u32 raw 16))
-                (urg (fxand w4 65535)))
+         (let* ((w3 (rd-u32 raw 12)) (doff-flags (fxshr w3 16))
+                (doff (fxand (fxshr doff-flags 12) 15)) (hdr-len (fxshl doff 2))
+                (resv (fxand doff-flags (TCP-FLAG-RESERVED-MASK))) (flags (fxand doff-flags 63))
+                (w4 (rd-u32 raw 16)) (urg (fxand w4 65535)))
            (cond
              ((or (fx< doff 5) (fx> doff 15) (fx> hdr-len rlen)) (res/Err "ERR_NET_PROTO"))
              ((not (fx= resv 0)) (res/Err "ERR_NET_PROTO"))
-             ((or (not (fx= (fxand flags (TCP-FLAG-URG)) 0)) (not (fx= urg 0)))
-              (res/Err "ERR_NET_PROTO"))
-             ((not (fx= (tcp-csum-fast family src-ip dst-ip rlen raw rlen 0) 0))
-              (res/Err "ERR_NET_PROTO"))
+             ((or (not (fx= (fxand flags (TCP-FLAG-URG)) 0)) (not (fx= urg 0))) (res/Err "ERR_NET_PROTO"))
+             ((not (fx= (tcp-csum-fast family src-ip dst-ip rlen raw 0) 0)) (res/Err "ERR_NET_PROTO"))
              (t
               (match (if (fx= hdr-len 20) (res/Ok -1) (parse-tcp-opts raw 20 hdr-len -1))
                 ((res/Err e) (res/Err e))
@@ -393,10 +396,9 @@
                              (fxshr w0 16) (fxand w0 65535) (rd-u32 raw 4) (rd-u32 raw 8)
                              doff flags (fxand w3 65535) (fxshr w4 16) urg mss-opt
                              (if (fx= hdr-len rlen) "" (sub raw hdr-len rlen))))))))))))))
-  ;; Inline pure-fixnum hardware bswap32 macro (zero call, enables straight-line strbuf-push-u32! coalescing!).
+  ;; Inline pure-fixnum hardware bswap32 macro (zero call, zero redundant u64-or/u64-and).
   (defmacro bswap32-m (v)
-    `(let ((bw# (u64->i64 (u64-and (u64-shr (u64-bswap (u64-or ,v 0)) 32) 4294967295))))
-       (if (fixnump bw#) bw# 0)))
+    `(let ((bw# (u64->i64 (u64-shr (u64-bswap ,v) 32)))) (if (fixnump bw#) bw# 0)))
   ;; Push a big-endian u16 into !strbuf.
   (def- push-be16! ((sb !strbuf) (v i64)) -> !strbuf
     (strbuf-push-u16! sb (fxor (fxand (fxshr v 8) 255) (fxshl (fxand v 255) 8))))
@@ -427,12 +429,12 @@
                        (and (fx= (len src-ip) 4) (fx= (len dst-ip) 4))
                        (and (fx= (len src-ip) 16) (fx= (len dst-ip) 16)))))
       (if (and canon-ip (fx<= tlen pseudo-lim))
-        (let* ((csum (tcp-csum-fast family src-ip dst-ip tlen payload plen hsum))
+        (let* ((csum (tcp-csum-fast family src-ip dst-ip tlen payload hsum))
                (b0 (bswap32-m (fxor (fxshl sp 16) dp)))
                (b1 (bswap32-m seq32))
                (b2 (bswap32-m ack32))
                (b3 (bswap32-m (fxor (fxshl doff-flags 16) w16)))
-               (b4 (bswap32-m (fxshl csum 16)))
+               (b4 (fxor (fxand (fxshr csum 8) 255) (fxshl (fxand csum 255) 8)))
                ((sb0 !strbuf) (strbuf-new (fx+ tlen 1)))
                ((sb5 !strbuf) (strbuf-push-u32! (strbuf-push-u32! (strbuf-push-u32! (strbuf-push-u32! (strbuf-push-u32! sb0 b0) b1) b2) b3) b4))
                ((sb !strbuf) (if has-mss (strbuf-push-u32! sb5 (bswap32-m (fxor 33816576 m16))) sb5)))
