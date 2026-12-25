@@ -607,7 +607,7 @@
          ((res/Err _e) (bad "JWT signing failed"))
          ((res/Ok sig) (res/Ok (cat input "." (crypto/base64url-nopad-encode sig))))))))
 
-  ;; Require strict JOSE header JSON and reject unsupported critical extensions. The header this module signs is accepted by in-place prefix comparison without allocating a header slice.
+  ;; Require strict JOSE header JSON and reject unsupported critical extensions and untrusted RFC 8725 key headers (jku/jwk/x5u/x5c). The header this module signs is accepted by in-place prefix comparison without allocating a header slice.
   (def- jwt-header-slice-p ((token str) (d1 i64) (algorithm str)) -> bool
     (let ((expected (jwt-header-b64 algorithm)))
       (or (and (fx= d1 (len expected)) (string-eq-at token 0 expected))
@@ -616,7 +616,11 @@
             ((res/Ok text)
              (let* ((parsed (json/parse-unique text)) (hdr (cdr parsed)))
                (and (car parsed) (mapp hdr) (equal (get hdr "alg") algorithm)
-                    (not (has hdr "crit")) (not (has hdr "b64")))))))))
+                    (not (has hdr "crit")) (not (has hdr "b64"))
+                    (not (has hdr "jku")) (not (has hdr "jwk"))
+                    (not (has hdr "x5u")) (not (has hdr "x5c"))
+                    (let ((rk (get hdr "kid"))) (or (null rk) (stringp rk)))
+                    (let ((rt (get hdr "typ"))) (or (null rt) (stringp rt))))))))))
 
   ;; Decode claims only after authentication, then apply caller policy.
   (def- jwt-claims ((encoded str) (opts JwtVerifyOpts)) -> (res/Result str str)

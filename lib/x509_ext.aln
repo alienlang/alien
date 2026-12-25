@@ -633,13 +633,13 @@
                            (val (sub raw (tlv-val-start base) (tlv-val-end base)))
                            (nxt (tlv-next st)))
                       (case tag
-                        (1 (if (or cons? (fx> (len val) 320) (not (ia5-no-nul? val 0 (len val))))
+                        (1 (if (or cons? (not (valid-email-subtree? val)))
                              (r/Err "x509_ext: invalid email in NameConstraints")
                              (parse-subtrees-loop raw nxt end (fx- left 1) dns ips (cons val emails) uris unsup)))
-                        (2 (if (or cons? (fx> (len val) 253) (not (ia5-no-nul? val 0 (len val))))
+                        (2 (if (or cons? (not (valid-dns-constraint? val)))
                              (r/Err "x509_ext: invalid DNS in NameConstraints")
                              (parse-subtrees-loop raw nxt end (fx- left 1) (cons val dns) ips emails uris unsup)))
-                        (6 (if (or cons? (fx> (len val) 2048) (not (ia5-no-nul? val 0 (len val))))
+                        (6 (if (or cons? (not (valid-dns-subtree? val)))
                              (r/Err "x509_ext: invalid URI in NameConstraints")
                              (parse-subtrees-loop raw nxt end (fx- left 1) dns ips emails (cons val uris) unsup)))
                         (7 (let ((vl (len val)))
@@ -964,6 +964,75 @@
 
   ;; 4. RFC 5280 Section 4.2.1.10 NameConstraints Enforcement
 
+  ;; Check that a NameConstraints DNS/URI subtree is a valid non-empty domain or host (optional single leading '.'), rejecting empty, '.', trailing '.', '..', wildcards, or empty labels.
+  (def- valid-dns-subtree? ((s str)) -> bool
+    (let ((n (len s)))
+      (if (or (fx<= n 0) (fx> n 253) (not (ia5-no-nul? s 0 n)))
+        nil
+        (let* ((body (if (fx= (byte s 0) 46) (sub s 1 n) s))
+               (bn (len body)))
+          (and (fx> bn 0)
+               (not (fx= (byte body 0) 46))
+               (not (fx= (byte body (fx- bn 1)) 46))
+               (fx< (string-find body ".." 0) 0)
+               (fx< (bytes-find-byte body 0 42) 0)
+               (fx>= (count-valid-labels (bytes-ascii-downcase body) 0 bn 0 0 t) 1))))))
+
+  ;; Check that a NameConstraints dNSName constraint is either empty (RFC 5280 s4.2.1.10 matches all DNS names) or a valid DNS subtree.
+  (def- valid-dns-constraint? ((s str)) -> bool
+    (or (fx= (len s) 0) (valid-dns-subtree? s)))
+
+  ;; Check that an exact-mailbox constraint local-part contains only printable non-whitespace ASCII (0x21..0x7E) excluding '"' and '\'.
+  (def- valid-email-local? ((s str) (i i64) (end i64)) -> bool
+    (if (fx>= i end)
+      t
+      (let ((b (byte s i)))
+        (and (fx>= b 33) (fx<= b 126) (not (fx= b 34)) (not (fx= b 92))
+             (valid-email-local? s (fx+ i 1) end)))))
+
+  ;; Check that a NameConstraints rfc822Name subtree is either a valid single-@ mailbox or a valid DNS subtree.
+  (def- valid-email-subtree? ((s str)) -> bool
+    (let ((n (len s)))
+      (if (or (fx<= n 0) (fx> n 320) (not (ia5-no-nul? s 0 n)))
+        nil
+        (let ((at (bytes-find-byte s 0 64)))
+          (if (fx< at 0)
+            (valid-dns-subtree? s)
+            (and (email-single-at? s)
+                 (valid-email-local? s 0 at)
+                 (not (fx= (byte s (fx+ at 1)) 46))
+                 (valid-dns-subtree? (sub s (fx+ at 1) n))))))))
+
+  ;; True iff every dNSName constraint in xs satisfies valid-dns-constraint?.
+  (def- all-dns-constraints-valid? ((xs (list str))) -> bool
+    (cond
+      ((null xs) t)
+      ((valid-dns-constraint? (car xs)) (all-dns-constraints-valid? (cdr xs)))
+      (t nil)))
+
+  ;; True iff every URI subtree constraint in xs satisfies valid-dns-subtree?.
+  (def- all-dns-subtrees-valid? ((xs (list str))) -> bool
+    (cond
+      ((null xs) t)
+      ((valid-dns-subtree? (car xs)) (all-dns-subtrees-valid? (cdr xs)))
+      (t nil)))
+
+  ;; True iff every email constraint in xs satisfies valid-email-subtree?.
+  (def- all-email-subtrees-valid? ((xs (list str))) -> bool
+    (cond
+      ((null xs) t)
+      ((valid-email-subtree? (car xs)) (all-email-subtrees-valid? (cdr xs)))
+      (t nil)))
+
+  ;; True iff every DNS, URI, and email subtree in nc is well-formed.
+  (def- nc-subtrees-valid? ((nc NameConstraints)) -> bool
+    (and (all-dns-constraints-valid? (nameconstraints-permitted-dns nc))
+         (all-dns-constraints-valid? (nameconstraints-excluded-dns nc))
+         (all-dns-subtrees-valid? (nameconstraints-permitted-uris nc))
+         (all-dns-subtrees-valid? (nameconstraints-excluded-uris nc))
+         (all-email-subtrees-valid? (nameconstraints-permitted-emails nc))
+         (all-email-subtrees-valid? (nameconstraints-excluded-emails nc))))
+
   ;; Check whether a lowercased DNS/host name falls within an RFC 5280 constraint subtree. When strict-host is true (rfc822Name / URI per RFC 5280 4.2.1.10), a constraint without a leading dot matches only that exact host, not subdomains.
   (def- dns-in-subtree? ((name str) (constraint str) (for-excluded bool) (strict-host bool)) -> bool
     (let* ((n (strip-fqdn-dot (bytes-ascii-downcase name)))
@@ -971,6 +1040,7 @@
            (cl (len c)) (nl (len n)))
       (cond
         ((fx= cl 0) t)
+        ((or (fx= (byte c (fx- cl 1)) 46) (fx>= (string-find c ".." 0) 0)) for-excluded)
         ((and (not strict-host) for-excluded (string-eq-at n 0 "*."))
          (let ((base (sub n 2 nl)))
            (or (dns-in-subtree? base c nil nil)
@@ -1034,7 +1104,7 @@
       (t (last-byte-index s (fx- i 1) b))))
 
   ;; Check whether an RFC 822 email matches a NameConstraints email subtree (exact mailbox or strict host/domain). Exact mailbox constraints keep local-part case-sensitive (RFC 5280 4.2.1.10) and fold only the domain after the last '@'.
-  (def- email-in-subtree? ((email str) (constraint str)) -> bool
+  (def- email-in-subtree? ((email str) (constraint str) (for-excluded bool)) -> bool
     (let ((at-c (last-byte-index constraint (len constraint) 64))
           (at-e (last-byte-index email (len email) 64)))
       (cond
@@ -1043,14 +1113,14 @@
          (and (equal (sub email 0 at-e) (sub constraint 0 at-c))
               (equal (bytes-ascii-downcase (sub email (fx+ at-e 1) (len email)))
                      (bytes-ascii-downcase (sub constraint (fx+ at-c 1) (len constraint))))))
-        (t (dns-in-subtree? (sub email (fx+ at-e 1) (len email)) constraint nil t)))))
+        (t (dns-in-subtree? (sub email (fx+ at-e 1) (len email)) constraint for-excluded t)))))
 
   ;; Test whether email matches any email constraint in cs.
-  (def- any-email-sub? ((email str) (cs (list str))) -> bool
+  (def- any-email-sub? ((email str) (cs (list str)) (for-excluded bool)) -> bool
     (cond
       ((null cs) nil)
-      ((email-in-subtree? email (car cs)) t)
-      (t (any-email-sub? email (cdr cs)))))
+      ((email-in-subtree? email (car cs) for-excluded) t)
+      (t (any-email-sub? email (cdr cs) for-excluded))))
 
   ;; Extract DNS hostname from an absolute URI for RFC 5280 4.2.1.10 NameConstraints URI checking. Rejects relative URIs, percent-encoded host spellings, and IP literals.
   (def- uri-host-only ((u str)) -> (? str)
@@ -1092,7 +1162,15 @@
            (r/Err "x509: IP address not permitted by NameConstraints"))
           (t (check-nc-ips (cdr ips) perm excl))))))
 
-  ;; Check all email addresses against one NameConstraints record. Reject oversized DN/SAN emails (> 320 B) and quoted/escaped local-parts (" / \) when email constraints apply.
+  ;; True iff em has exactly one '@' with non-empty local-part and non-empty domain (prevents multi-@ parser differentials).
+  (def- email-single-at? ((em str)) -> bool
+    (let* ((n (len em))
+           (first-at (bytes-find-byte em 0 64)))
+      (and (fx> first-at 0)
+           (fx< (fx+ first-at 1) n)
+           (fx< (bytes-find-byte em (fx+ first-at 1) 64) 0))))
+
+  ;; Check all email addresses against one NameConstraints record. Reject oversized DN/SAN emails (> 320 B), quoted/escaped local-parts (" / \), and malformed/multi-@ addresses when email constraints apply.
   (def- check-nc-emails ((emails (list str)) (perm (list str)) (excl (list str))) -> (r/Result bool str)
     (if (or (null emails) (and (null perm) (null excl)))
       (r/Ok t)
@@ -1102,9 +1180,11 @@
            (r/Err "x509: email exceeds 320-byte limit under NameConstraints"))
           ((or (fx>= (bytes-find-byte em 0 34) 0) (fx>= (bytes-find-byte em 0 92) 0))
            (r/Err "x509: quoted or escaped email local-part unsupported under NameConstraints"))
-          ((and (not (null excl)) (any-email-sub? em excl))
+          ((and (not (null excl)) (any-email-sub? em excl t))
            (r/Err (cat "x509: email excluded by NameConstraints: " em)))
-          ((and (not (null perm)) (not (any-email-sub? em perm)))
+          ((not (email-single-at? em))
+           (r/Err "x509: malformed or multi-@ email unsupported under NameConstraints"))
+          ((and (not (null perm)) (not (any-email-sub? em perm nil)))
            (r/Err (cat "x509: email not permitted by NameConstraints: " em)))
           (t (check-nc-emails (cdr emails) perm excl))))))
 
@@ -1115,7 +1195,7 @@
       (let ((h (uri-host-only (car uris))))
         (cond
           ((null h) (r/Err "x509: URI missing host under NameConstraints"))
-          ((and (not (null excl)) (any-dns-sub? h excl nil t))
+          ((and (not (null excl)) (any-dns-sub? h excl t t))
            (r/Err (cat "x509: URI host excluded by NameConstraints: " h)))
           ((and (not (null perm)) (not (any-dns-sub? h perm nil t)))
            (r/Err (cat "x509: URI host not permitted by NameConstraints: " h)))
@@ -1138,12 +1218,14 @@
           (or (fx> (bytes-find-byte cn 0 46) 0)
               (and (fx> (len c) 0) (fx>= (count-valid-labels c 0 (len c) 0 0 t) 1)))))))
 
-  ;; Enforce one CA's NameConstraints against a certificate's SANs (and CN / emailAddress DN fallback when absent). Unsupported subtree types (directoryName, otherName, ...) in either permitted or excluded fail closed.
+  ;; Enforce one CA's NameConstraints against a certificate's SANs (and CN / emailAddress DN fallback when absent). Unsupported or malformed subtree types in either permitted or excluded fail closed.
   (def x509-check-name-constraints ((nc NameConstraints) (leaf X509Cert)) -> (r/Result bool str)
     (cond
       ((not (nameconstraints-present? nc)) (r/Ok t))
       ((nameconstraints-has-unsupported-subtree? nc)
        (r/Err "x509: NameConstraints contains unsupported subtree type"))
+      ((not (nc-subtrees-valid? nc))
+       (r/Err "x509: NameConstraints contains malformed DNS, URI, or email subtree"))
       (t
        (let* ((san (x509extensions-san (x509cert-extensions leaf)))
               (raw-dns (subjectaltname-dns-names san))
