@@ -5,6 +5,7 @@
   (roots-module "WsCheckedExtracted")
   (extracted-mod "WsCheckedExtracted")
   (proof-file "bench/verify/ws_checked/WsCheckedProof.lean")
+  (extract-args ("--typed" "--import-prelude"))
   (mutants (
     ("W01_ws_op_allow_3" "ws_opcode_allowlist_exact"
       "(or (= op 0) (= op 1) (= op 2) (= op 8) (= op 9) (= op 10))"

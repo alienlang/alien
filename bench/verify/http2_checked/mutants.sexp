@@ -5,6 +5,7 @@
   (roots-module "Http2CheckedExtracted")
   (extracted-mod "Http2CheckedExtracted")
   (proof-file "bench/verify/http2_checked/Http2CheckedProof.lean")
+  (extract-args ("--typed" "--import-prelude"))
   (mutants (
     ("H01_preface_byte_19" "http2_preface_byte_exact" "((= idx 19) 77)" "((= idx 19) 78)")
     ("H02_preface_len_23" "http2_preface_exact"
@@ -21,7 +22,7 @@
       "((= sid 0) -3)\n        ((< flen lead) -2)\n        ((and padded (> (+ lead (get-u8 buf pos)) flen)) -3)\n        ((and prio"
       "((= sid -1) -3)\n        ((< flen lead) -2)\n        ((and padded (> (+ lead (get-u8 buf pos)) flen)) -3)\n        ((and prio")
     ("H09_headers_self_dep" "http2_headers_frame_exact"
-      "((and prio (= (get-u31be buf (+ pos pad-hdr)) sid)) -3)" "((and nil prio (= (get-u31be buf (+ pos pad-hdr)) sid)) -3)")
+      "((and prio (= (get-u31be buf (+ pos pad-hdr)) sid)) -3)" "((and (not t) prio (= (get-u31be buf (+ pos pad-hdr)) sid)) -3)")
     ("H10_headers_pad_overflow" "http2_headers_frame_exact"
       "((and padded (> (+ lead (get-u8 buf pos)) flen)) -3)\n        ((and prio"
       "((and padded (> (+ lead (get-u8 buf pos)) (+ flen 1))) -3)\n        ((and prio")

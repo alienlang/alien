@@ -6,6 +6,7 @@
   (roots-module "SshCheckedExtracted")
   (extracted-mod "SshCheckedExtracted")
   (proof-file "bench/verify/ssh_checked/SshCheckedProof.lean")
+  (extract-args ("--typed" "--import-prelude"))
   (mutants (
     ("S01_flags_allow_neg1" "ssh_flags_valid_iff" "(and (>= flags 0) (<= flags 31))" "(and (>= flags -1) (<= flags 31))")
     ("S02_flags_allow_32" "ssh_flags_valid_iff" "(and (>= flags 0) (<= flags 31))" "(and (>= flags 0) (<= flags 32))")
@@ -175,7 +176,7 @@
     ("S82_pubkey_reject_ssh_rsa" "ssh_pubkey_accepts_ssh_rsa_rejects_rsa_sha2"
       "((match-ssh-rsa? buf p n) 3)" "((match-ssh-rsa? buf p n) -12)")
     ("S83_sig_allow_legacy_ssh_rsa_no_flag" "ssh_sig_rejects_legacy_ssh_rsa_without_flag"
-      "((match-ssh-rsa? buf p n) (if (bit-set? flags 8) 3 -12))" "((match-ssh-rsa? buf p n) 3)")
+      "((match-ssh-rsa? buf p n) (if (bit-set? flags 8) 3 -12))" "((match-ssh-rsa? buf p n) (if (bit-set? flags 8) 3 3))")
     ("S84_sig_reject_rsa_sha2" "ssh_sig_rejects_legacy_ssh_rsa_without_flag"
       "((match-rsa-sha2? buf p n) 3)" "((match-rsa-sha2? buf p n) -12)")
     ("S85_etm_aead_const_wrong" "ssh_packet_etm_aead_alignment"

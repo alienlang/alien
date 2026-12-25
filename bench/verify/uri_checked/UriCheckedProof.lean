@@ -1794,7 +1794,6 @@ theorem uri_size_helpers_61bit_overflow_exact :
     uri_checked_uri_encode_origin_size_typed 5 10 65536 0 (-1) (-1) = -1 := by
   decide
 
-set_option maxRecDepth 4096 in
 /-- Canonical uppercase percent-encoder soundness: exact length, canonical `%XX` output, unreserved preservation,
     undersized-buffer rejection (`-5`), and unchanged `dst` on error. -/
 theorem uri_pct_encode_canonical_exact :
@@ -1871,7 +1870,6 @@ theorem uri_end_to_end_structural_validation :
         99, 111, 109, 47, 112, 117, 98] 0 23 63 4096 = 5 := by
   decide +kernel
 
-set_option maxRecDepth 4096 in
 /-- Exact checked origin encoder round-trip & 12-slot recovery: encoding via `uri-encode-origin-into` and validating
     with `uri-validate-into` recovers the exact scheme, host, port, path, query, and fragment metadata slots. -/
 theorem uri_encode_origin_roundtrip_recovery :

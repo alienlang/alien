@@ -5,6 +5,7 @@
   (roots-module "QuicCheckedExtracted")
   (extracted-mod "QuicCheckedExtracted")
   (proof-file "bench/verify/quic_checked/QuicCheckedProof.lean")
+  (extract-args ("--typed" "--import-prelude"))
   (mutants (
     ("Q01_u62_valid_hi_cap" "quic_u62_valid_iff"
       "(<= hi 1073741823) (>= lo 0) (<= lo 4294967295))" "(<= hi 1073741824) (>= lo 0) (<= lo 4294967295))")
@@ -30,7 +31,7 @@
       "(cond ((= raw-type 1) 1) ((= raw-type 2) 1) ((= raw-type 3) 2) (t 3))")
     ("Q13_short_hdr_fixed_bit" "quic_validate_short_hdr_exact"
       "((>= b0 128) -4)\n           ((not (= (mod (/ b0 64) 2) 1)) -5)"
-      "((>= b0 128) -4)\n           ((and nil (not (= (mod (/ b0 64) 2) 1))) -5)")
+      "((>= b0 128) -4)\n           ((and (not t) (not (= (mod (/ b0 64) 2) 1))) -5)")
     ("Q14_short_hdr_dcid_20" "quic_validate_short_hdr_exact"
       "((or (< dcid-len 0) (> dcid-len 20)) -6)" "((or (< dcid-len 0) (> dcid-len 21)) -6)")
     ("Q15_long_hdr_fixed_bit" "quic_validate_long_hdr_rejects_form_fixed_cid"
@@ -61,11 +62,11 @@
     ("Q27_max_streams_2p60" "quic_scan_max_streams_rejects_over_2p60"
       "((quic-u62-le-2p60? (varint-hi buf pos) (varint-lo buf pos)) p1)" "(t p1)")
     ("Q28_new_cid_retire_seq" "quic_scan_new_cid_enforces_retire_and_cid_len"
-      "((not (quic-u62-le? rhi rlo shi slo)) -11)" "((and nil (not (quic-u62-le? rhi rlo shi slo))) -11)")
+      "((not (quic-u62-le? rhi rlo shi slo)) -11)" "((and (not t) (not (quic-u62-le? rhi rlo shi slo))) -11)")
     ("Q29_new_cid_len_range" "quic_scan_new_cid_enforces_retire_and_cid_len"
       "((or (< clen 1) (> clen 20)) -6)" "((or (< clen 0) (> clen 20)) -6)")
     ("Q30_new_token_zero_len" "quic_scan_new_token_rejects_zero_len"
-      "((and (= lhi 0) (= llo 0)) -9)" "((and nil (= lhi 0) (= llo 0)) -9)")
+      "((and (= lhi 0) (= llo 0)) -9)" "((and (not t) (= lhi 0) (= llo 0)) -9)")
     ("Q31_unknown_frame_accept" "quic_scan_frame_rejects_unknown"
       "((= ft 29) (scan-close-frame buf p0 end strict-minimal nil check-utf8))\n            (t -13)"
       "((= ft 29) (scan-close-frame buf p0 end strict-minimal nil check-utf8))\n            (t p0)")

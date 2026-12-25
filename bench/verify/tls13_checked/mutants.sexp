@@ -5,6 +5,7 @@
   (roots-module "Tls13CheckedExtracted")
   (extracted-mod "Tls13CheckedExtracted")
   (proof-file "bench/verify/tls13_checked/Tls13CheckedProof.lean")
+  (extract-args ("--typed" "--import-prelude"))
   (mutants (
     ("T01_rec_type_allow_24" "tls13_record_type_valid_exact"
       "(or (= ctype 20) (= ctype 21) (= ctype 22) (= ctype 23))" "(or (= ctype 20) (= ctype 21) (= ctype 22) (= ctype 23) (= ctype 24))")
@@ -14,9 +15,9 @@
     ("T04_hostname_allow_del" "tls13_hostname_byte_exact" "(and (>= b 33) (<= b 126))" "(and (>= b 33) (<= b 127))")
     ("T05_hrr_random_word0_corrupt" "tls13_hrr_random_iff"
       "(= (get-u32be buf rpos) 3475090804)" "(= (get-u32be buf rpos) 3475090805)")
-    ("T06_seen_has_allow_neg" "tls13_seen_set_has_exact" "((< key 0) t)" "((< key 0) nil)")
-    ("T07_seen_has_allow_65536" "tls13_seen_set_has_exact" "((> key 65535) t)" "((> key 65535) nil)")
-    ("T08_seen_has_small_vec" "tls13_seen_set_has_exact" "((< slen 2187) t)" "((< slen 2187) nil)")
+    ("T06_seen_has_allow_neg" "tls13_seen_set_has_exact" "((< key 0) t)" "((< key 0) (not t))")
+    ("T07_seen_has_allow_65536" "tls13_seen_set_has_exact" "((> key 65535) t)" "((> key 65535) (not t))")
+    ("T08_seen_has_small_vec" "tls13_seen_set_has_exact" "((< slen 2187) t)" "((< slen 2187) (not t))")
     ("T09_seen_clear_short" "tls13_seen_clear_empty" "(seen-clear-loop st 0 2187)" "(seen-clear-loop st 0 2186)")
     ("T10_rec_bad_ctype_err_code" "tls13_validate_record_bad_ctype_err"
       "((not (tls13-record-type-valid? ctype)) -2)" "((not (tls13-record-type-valid? ctype)) -3)")

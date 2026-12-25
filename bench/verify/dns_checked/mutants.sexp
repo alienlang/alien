@@ -5,6 +5,7 @@
   (roots-module "DnsCheckedExtracted")
   (extracted-mod "DnsCheckedExtracted")
   (proof-file "bench/verify/dns_checked/DnsCheckedProof.lean")
+  (extract-args ("--typed" "--import-prelude"))
   (mutants (
     ("D01_dns_tag_64" "dns_label_tag_partition"
       "(if (or (< b 0) (> b 255)) -1 (/ b 64))" "(if (or (< b 0) (> b 255)) -1 (/ b 128))")
@@ -33,7 +34,7 @@
       "((or (= ptr cur) (= ptr p0) (= ptr p1)) -5)\n           ((< ptr 12) -4)\n           ((> ptr msg-len) -4)")
     ("D11_dns_ptr_fwd" "dns_name_ptr_guards"
       "((or (= ptr cur) (= ptr p0) (= ptr p1)) -5)\n           ((< ptr 12) -4)\n           ((>= ptr msg-len) -4)\n           ((and (not allow-fwd) (>= ptr cur)) -5)"
-      "((or (= ptr cur) (= ptr p0) (= ptr p1)) -5)\n           ((< ptr 12) -4)\n           ((>= ptr msg-len) -4)\n           ((and nil (>= ptr cur)) -5)")
+      "((or (= ptr cur) (= ptr p0) (= ptr p1)) -5)\n           ((< ptr 12) -4)\n           ((>= ptr msg-len) -4)\n           ((and (not t) (>= ptr cur)) -5)")
     ("D12_dns_ptr_hops" "dns_name_ptr_guards"
       "((or (= ptr cur) (= ptr p0) (= ptr p1)) -5)\n           ((< ptr 12) -4)\n           ((>= ptr msg-len) -4)\n           ((and (not allow-fwd) (>= ptr cur)) -5)\n           ((> nhops max-hops) -6)"
       "((or (= ptr cur) (= ptr p0) (= ptr p1)) -5)\n           ((< ptr 12) -4)\n           ((>= ptr msg-len) -4)\n           ((and (not allow-fwd) (>= ptr cur)) -5)\n           ((> nhops (+ max-hops 1)) -6)")
@@ -41,7 +42,7 @@
       "((> nw 254) (DnsNameRes 0 -1 hops -7))\n                  (t (dns-read-name-fast-loop"
       "((> nw 255) (DnsNameRes 0 -1 hops -7))\n                  (t (dns-read-name-fast-loop")
     ("D14_dns_ptr_self_loop" "dns_name_ptr_guards"
-      "((or (= ptr cur) (= ptr p0) (= ptr p1)) -5)" "((or nil (= ptr p0) (= ptr p1)) -5)")
+      "((or (= ptr cur) (= ptr p0) (= ptr p1)) -5)" "((or (not t) (= ptr p0) (= ptr p1)) -5)")
     ("D15_dns_q_span_4" "dns_question_bounds_and_truncation"
       "((not (ce/check-lit-span end p1 4)) (DnsQuestionRes 0 0 0 -1 -1))"
       "((not (ce/check-lit-span end p1 2)) (DnsQuestionRes 0 0 0 -1 -1))")

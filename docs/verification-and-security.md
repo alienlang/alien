@@ -620,7 +620,7 @@ Every detail below defines what a Lean 4 theorem over extracted Alien code **doe
 ### Complete Lean 4 Verification Inventory
 
 Across `bench/verify/**/*.lean` (excluding negative refutation fixtures `*_neg_*.lean`),
-**416** Lean 4 proof files prove **15,609 public / 22,278 total deduplicated theorems** with
+**416** Lean 4 proof files prove **15,658 public / 22,327 total deduplicated theorems** with
 **`0 sorry`** and **`0 axiom`** (shared `alien-lean` prelude theorems live once in
 [`bench/verify/AlienPrelude.lean`](../bench/verify/AlienPrelude.lean); totals include private
 helpers).
@@ -1451,8 +1451,8 @@ promotion into `.github/workflows/multi-target.yml`).
 - **Checked Wasm32 & HPACK/HTTP/2 Wire Codecs (`bench/verify/wire_checked/`):**
   - **Directory / Files:** [`bench/verify/wire_checked/`](../bench/verify/wire_checked/) (`WireCheckedExtracted`, `WireCheckedProof`)
   - **Files:** 2
-  - **Public Theorems:** 31
-  - **Total Theorems:** 69
+  - **Public Theorems:** 33
+  - **Total Theorems:** 71
   - **Make Target / Notes:** `make verify-wire-checked` (also run by `make verify` and `make check`;
     pins Lean 4.36.0 and checks byte-identical `alien-lean` extraction of all 55 production roots from
     [`lib/wasm_checked.aln`](../lib/wasm_checked.aln) and
@@ -1480,8 +1480,8 @@ promotion into `.github/workflows/multi-target.yml`).
 - **Checked RFC 1035 / EDNS0 DNS Wire Codec (`bench/verify/dns_checked/`):**
   - **Directory / Files:** [`bench/verify/dns_checked/`](../bench/verify/dns_checked/) (`DnsCheckedExtracted`, `DnsCheckedProof`)
   - **Files:** 2
-  - **Public Theorems:** 38
-  - **Total Theorems:** 92
+  - **Public Theorems:** 42
+  - **Total Theorems:** 96
   - **Make Target / Notes:** `make verify-dns-checked` (also run by `make verify` and `make check`;
     pins Lean 4.36.0 and checks byte-identical `alien-lean` extraction of all 57 production roots from
     [`lib/dns_checked.aln`](../lib/dns_checked.aln) reusing `codec_emit/check-lit-span` via
@@ -1515,8 +1515,8 @@ promotion into `.github/workflows/multi-target.yml`).
 - **Checked RFC 6455 WebSocket Wire Codec (`bench/verify/ws_checked/`):**
   - **Directory / Files:** [`bench/verify/ws_checked/`](../bench/verify/ws_checked/) (`WsCheckedExtracted`, `WsCheckedProof`)
   - **Files:** 2
-  - **Public Theorems:** 24
-  - **Total Theorems:** 57
+  - **Public Theorems:** 29
+  - **Total Theorems:** 62
   - **Make Target / Notes:** `make verify-ws-checked` (also run by `make verify` and `make check`;
     pins Lean 4.36.0 and checks byte-identical `alien-lean` extraction of all 27 production roots from
     [`lib/ws_checked.aln`](../lib/ws_checked.aln) reusing `codec_emit/check-lit-span` via
@@ -1581,13 +1581,13 @@ promotion into `.github/workflows/multi-target.yml`).
 - **Checked RFC 9000 / RFC 9369 / RFC 8999 QUIC Wire Codec (`bench/verify/quic_checked/`):**
   - **Directory / Files:** [`bench/verify/quic_checked/`](../bench/verify/quic_checked/) (`QuicCheckedExtracted`, `QuicCheckedProof`)
   - **Files:** 2
-  - **Public Theorems:** 46
-  - **Total Theorems:** 89
+  - **Public Theorems:** 52
+  - **Total Theorems:** 95
   - **Make Target / Notes:** `make verify-quic-checked` (also run by `make verify` and `make check`;
     pins Lean 4.36.0 and checks byte-identical `alien-lean` extraction of all 55 production roots from
     [`lib/quic_checked.aln`](../lib/quic_checked.aln) via
     [`check-lean-extraction.aln --suite quic-checked`](../bench/verify/check-lean-extraction.aln), Init-only Lean
-    4.36.0 proofs (41 public / 84 total in `QuicCheckedProof.lean` plus 5 extracted `*_spec` theorems in
+    4.36.0 proofs (41 public / 84 total in `QuicCheckedProof.lean` plus 5 `*_spec` and 6 `*_aval_bridge` theorems in
     `QuicCheckedExtracted.lean`) covering 62-bit two-limb arithmetic validity, comparison, overflow-checked
     addition, `2^60` cap, and non-underflowing subtraction (`quic_u62_valid_iff`, `quic_u62_le_iff_val`,
     `quic_u62_add_fits_iff_val`, `quic_u62_le_2p60_iff_val`, `quic_u62_sub_no_underflow`), RFC 9000 Section
@@ -1627,13 +1627,13 @@ promotion into `.github/workflows/multi-target.yml`).
 - **Checked RFC 8446 TLS 1.3 Wire Codec (`bench/verify/tls13_checked/`):**
   - **Directory / Files:** [`bench/verify/tls13_checked/`](../bench/verify/tls13_checked/) (`Tls13CheckedExtracted`, `Tls13CheckedProof`)
   - **Files:** 2
-  - **Public Theorems:** 65
-  - **Total Theorems:** 137
+  - **Public Theorems:** 70
+  - **Total Theorems:** 142
   - **Make Target / Notes:** `make verify-tls13-checked` (also run by `make verify` and `make check`;
     pins Lean 4.36.0 and checks byte-identical `alien-lean` extraction of all 71 production roots from
     [`lib/tls13_checked.aln`](../lib/tls13_checked.aln) reusing `codec_emit/check-lit-span` via
     [`check-lean-extraction.aln --suite tls13-checked`](../bench/verify/check-lean-extraction.aln), Init-only Lean
-    4.36.0 proofs (52 public / 124 total in `Tls13CheckedProof.lean` plus 13 extracted `*_spec` theorems in
+    4.36.0 proofs (52 public / 124 total in `Tls13CheckedProof.lean` plus 13 `*_spec` and 5 `*_aval_bridge` theorems in
     `Tls13CheckedExtracted.lean`) covering record/handshake/hostname/HRR-random predicate exactness
     (`tls13_record_type_valid_exact`, `tls13_hs_type_valid_exact`, `tls13_hostname_byte_exact`,
     `tls13_hrr_random_iff`), reusable 2,187-word `!i64-vec` scratch with dual 65,580-bit extension + group
@@ -1675,13 +1675,13 @@ promotion into `.github/workflows/multi-target.yml`).
 - **Checked RFC 9113 HTTP/2 Wire Codec (`bench/verify/http2_checked/`):**
   - **Directory / Files:** [`bench/verify/http2_checked/`](../bench/verify/http2_checked/) (`Http2CheckedExtracted`, `Http2CheckedProof`)
   - **Files:** 2
-  - **Public Theorems:** 60
-  - **Total Theorems:** 94
+  - **Public Theorems:** 62
+  - **Total Theorems:** 96
   - **Make Target / Notes:** `make verify-http2-checked` (also run by `make verify` and `make check`;
     pins Lean 4.36.0 and checks byte-identical `alien-lean` extraction of all 33 production roots from
     [`lib/http2_checked.aln`](../lib/http2_checked.aln) via
     [`check-lean-extraction.aln --suite http2-checked`](../bench/verify/check-lean-extraction.aln), Init-only Lean
-    4.36.0 proofs (55 public / 89 total in `Http2CheckedProof.lean` plus 5 extracted `*_spec` theorems in
+    4.36.0 proofs (55 public / 89 total in `Http2CheckedProof.lean` plus 5 `*_spec` and 2 `*_aval_bridge` theorems in
     `Http2CheckedExtracted.lean`) covering `MAX_FRAME_SIZE` `[16384..16777215]` exactness
     (`http2_valid_max_frame_size_exact`), 24-byte RFC 9113 connection preface matching and encoding
     (`http2_preface_byte_exact`, `http2_preface_exact`, `http2_encode_preface_valid`), SETTINGS mod-6
@@ -1898,13 +1898,13 @@ promotion into `.github/workflows/multi-target.yml`).
 - **Checked RFC 3986 URI/URL & Anti-SSRF Codec (`bench/verify/uri_checked/`):**
   - **Directory / Files:** [`bench/verify/uri_checked/`](../bench/verify/uri_checked/) (`UriCheckedExtracted`, `UriCheckedProof`)
   - **Files:** 2
-  - **Public Theorems:** 52
-  - **Total Theorems:** 95
+  - **Public Theorems:** 62
+  - **Total Theorems:** 105
   - **Make Target / Notes:** `make verify-uri-checked` (also run by `make verify` and `make check`;
     pins Lean 4.36.0 and checks byte-identical `alien-lean` extraction of all 85 production roots from
     [`lib/uri_checked.aln`](../lib/uri_checked.aln) via
     [`check-lean-extraction.aln --suite uri-checked`](../bench/verify/check-lean-extraction.aln), Init-only Lean
-    4.36.0 proofs (38 public / 81 total in `UriCheckedProof.lean` plus 14 extracted `*_spec` theorems in
+    4.36.0 proofs (38 public / 81 total in `UriCheckedProof.lean` plus 14 `*_spec` and 10 `*_aval_bridge` theorems in
     `UriCheckedExtracted.lean`). **Universal theorems:** metadata error clearing, flags `0..31` bounds,
     direct `-into` soundness, wrapper propagation, cap monotonicity, reused-metadata overwrite independence
     and nonzero-offset span bounds, and 61-bit fixnum range safety (`uri_meta_fail_clears_all_spans`,
@@ -2114,13 +2114,13 @@ promotion into `.github/workflows/multi-target.yml`).
 - **Checked RFC 4251/4253/4252/5656/8332/8709 SSHv2 Anti-CVE Codec (`bench/verify/ssh_checked/`):**
   - **Directory / Files:** [`bench/verify/ssh_checked/`](../bench/verify/ssh_checked/) (`SshCheckedExtracted`, `SshCheckedProof`)
   - **Files:** 2
-  - **Public Theorems:** 39
-  - **Total Theorems:** 52
+  - **Public Theorems:** 54
+  - **Total Theorems:** 67
   - **Make Target / Notes:** `make verify-ssh-checked` (also run by `make verify` and `make check`;
     pins Lean 4.36.0 and checks byte-identical `alien-lean` extraction of all 103 production roots from
     [`lib/ssh_checked.aln`](../lib/ssh_checked.aln) via
     [`check-lean-extraction.aln --suite ssh-checked`](../bench/verify/check-lean-extraction.aln), Init-only Lean
-    4.36.0 proofs (33 public / 46 total in `SshCheckedProof.lean` plus 6 extracted `*_spec` theorems in
+    4.36.0 proofs (33 public / 46 total in `SshCheckedProof.lean` plus 6 `*_spec` and 15 `*_aval_bridge` theorems in
     `SshCheckedExtracted.lean`). **Universal theorems:** `flags`/block-size/MAC-length bounds, 61-bit
     bounded addition, metadata init and stale-slot clearing, Terrapin (CVE-2023-48795) strict-KEX message
     allowlist and disallowed-message rejection, binary packet oversize/alignment/ETM-AEAD-alignment/padding
@@ -3854,8 +3854,8 @@ promotion into `.github/workflows/multi-target.yml`).
 - **Total:**
   - **Directory / Files:** `bench/verify/**/*.lean`
   - **Files:** **416**
-  - **Public Theorems:** **15,609**
-  - **Total Theorems:** **22,278**
+  - **Public Theorems:** **15,658**
+  - **Total Theorems:** **22,327**
   - **Make Target / Notes:** **`0 sorry`, `0 axiom`**
 
 **Additional AlienWeb safety proofs:**
