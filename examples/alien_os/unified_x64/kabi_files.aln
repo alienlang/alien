@@ -1,0 +1,116 @@
+;;; examples/alien_os/unified_x64/kabi_files.aln -- Ring-3 AlienFS service (dom_id = 3) ABI tables: store
+;;; constants, on-heap state and FSM contexts shared with the Typed Alien-S modules
+;;; capstone_ufiles_{store,mount,rpc,v21}_s.aln, and the C view of the emitted service helpers.
+
+(module kabi_files
+  (import kabi_pins :as p)
+  (import kabi_render :as r)
+  (export files-abi-h files-structs)
+
+  ;; Region-3 geometry, store capacities and object-metadata offsets (OM_*).
+  (def- files-consts () -> (list (list str))
+    '(
+    ("R3_BASE_LBA" "1026u") ("R3_BLOCKS" "1022u")
+    ("AFS_MAX_OBJS" "200u")  ;; 16 + 120 + 64 live entries
+    ("AFS_MAX_META" "360u") ("AFS_SP3_META" "168u") ("AFS_MAX_SNAPS" "4u") ("AFS_SNAP_ENTS" "64u")
+    ("AFS_MAX_FLOORS" "512u") ("AFS_MAX_BLOBS" "512u") ("AFS_CKPT_MAX" "32768u")
+    ("AFS_FRAME_MAX" "(32u + 16384u)") ("AFS_HEAP_BASE" "(U_HEAP + 16ull * 4096ull)") ("OM_OID" "0u")
+    ("OM_CID" "8u") ("OM_TYPE" "40u") ("OM_CLS" "42u") ("OM_SEALED" "43u") ("OM_SINKS" "44u")
+    ("OM_FOREIGN" "45u") ("OM_PEP" "46u") ("OM_OWNER" "54u") ("OM_SIZE" "62u") ("OM_LLEN" "94u")
+    ("OM_LABEL" "96u") ("PEND_CAP" "8u") ("BLK_OK" "1") ("KS_BUF_VA" "(U_HEAP + 16384ull)")
+    ("V21_MAX_LIVE_BLKS" "24u") ("V21_MAX_CKPT_PARTS" "9u")))
+
+  ;; Service state: (name size (offset "C declaration") ...).
+  (def files-structs () -> (list (list any))
+    '(
+    ("afs_obj" 376 (0 "u8 used") (1 "u8 sid") (2 "u16 meta_len") (4 "u32 res") (8 "u64 oid") (16 "u8 meta[360]"))
+    ("afs_snap" 11000 (0 "u8 used") (1 "u8 name_len") (2 "u16 n") (4 "u32 res") (8 "u64 snap_id")
+     (16 "u64 space_gen") (24 "u8 root[32]") (56 "u8 name[64]") (120 "u16 mlen[64]") (248 "u8 metas[64][168]"))
+    ("afs_floor" 24 (0 "u8 used") (1 "u8 sid") (2 "u8 cls") (3 "u8 sinks") (4 "u8 foreign") (5 "u8 sealed")
+     (6 "u16 res") (8 "u64 oid") (16 "u64 pep"))
+    ("afs_blob" 48 (0 "u8 used") (1 "u8 res[3]") (4 "u32 len") (8 "u64 off") (16 "u8 cid[32]"))
+    ("afs_space" 216 (0 "u8 present") (1 "u8 name_len") (2 "u8 min_cls") (3 "u8 sync_en") (4 "u8 root_meta")
+     (5 "u8 root_max_cls") (6 "u8 remint") (7 "u8 res0") (8 "u16 root_ops") (10 "u16 root_types")
+     (12 "u16 root_sinks") (14 "u16 max_snaps") (16 "u32 chunk") (20 "u32 max_objs") (24 "u32 max_ckpt")
+     (32 "u64 owner") (40 "u64 gen") (48 "u64 soq") (56 "u64 next_oid") (64 "u64 obj_epoch")
+     (72 "u64 max_bytes") (80 "u64 max_snap_bytes") (88 "u8 name[64]") (152 "u8 prev_root[32]")
+     (184 "u8 root[32]"))
+    ("afs_core" 156936 (0 "struct afs_space sp[4]") (864 "struct afs_obj objs[200]")
+     (76064 "struct afs_snap snaps[4]") (120064 "struct afs_floor floors[512]")
+     (132352 "struct afs_blob blobs[512]") (156928 "u32 blob_n") (156932 "u32 res"))
+    ("afs_heap" 379472 (0 "struct afs_core cur") (156936 "struct afs_core bak") (313872 "u8 ckpt[32768]")
+     (346640 "u8 frame[16416]") (363056 "u8 pad[16416]"))
+    ("pend_msg" 40 (0 "i64 msg") (8 "u64 rdx") (16 "u64 pva") (24 "u64 sgen") (32 "u64 rtok"))
+    ("st_ctx" 18288 (0 "u64 m[24]") (192 "u64 rx_oid[201]") (1800 "u8 rx_hash[201][32]")
+     (8232 "u8 rx_buf[17][520]") (17072 "u64 rx_stk[17][6]") (17888 "u8 tmp[400]"))
+    ("sb_scan" 144 (0 "int has_inv") (4 "int conflict") (8 "int torn_after") (12 "int any_torn")
+     (16 "i64 v_idx") (24 "i64 hi_nb") (32 "u64 max_seq") (40 "u8 raw[100]"))
+    ("mt_ctx" 768 (0 "u64 m[20]") (160 "struct sb_scan b0") (304 "struct sb_scan b1") (448 "u8 b32[4][32]")
+     (576 "u8 er[4][32]") (704 "u64 tmp[8]"))
+    ("pubop" 56
+     (0 "u8 kind")  ;; 0 = none, 1 = BLOB + COMMIT, 2 = COMMIT, 3 = SNAP_OP
+     (1 "u8 rtype") (8 "u64 sid") (16 "const u8 *blob") (24 "u32 blob_len") (32 "const u8 *blob_cid")
+     (40 "const u8 *meta_pl") (48 "u32 meta_len"))
+    ("pub_ctx" 15048 (0 "u64 m[42]") (336 "u8 blk[4096]") (4432 "u8 sizes[256]") (4688 "u8 sb_raw[100]")
+     (4788 "u8 uuid[16]") (4804 "u32 pad0") (4808 "const u8 *cids[512]") (8904 "u32 lens[512]")
+     (10952 "u64 locs[512]"))
+    ("req" 96 (0 "u16 op") (2 "u16 plen") (4 "u32 src") (8 "u64 op_id") (16 "u64 rtok") (24 "const u8 *pl")
+     (32 "struct afs_ticket_prov prov"))
+    ("fold" 24 (0 "u64 cls") (8 "u64 fgn") (16 "u64 sinks"))
+    ("v21_blk_ref" 40 (0 "u8 used") (1 "u8 lba") (2 "u16 res") (4 "u32 bseq") (8 "u32 wctr") (16 "u64 bgen")
+     (24 "u8 tag[16]"))
+    ("v21_state" 1344 (0 "struct v21_blk_ref blobs[24]") (960 "struct v21_blk_ref ckpts[9]") (1320 "u64 ks_cap")
+     (1328 "u64 cur_gen") (1336 "u32 next_bseq") (1340 "u32 ckpt_n"))
+    ("v21_pub" 1640 (0 "struct v21_blk_ref blobs[24]") (960 "struct v21_blk_ref ckpts[9]") (1320 "u64 m[16]")
+     (1448 "u64 used_bseq[4]") (1480 "u64 used_lba[4]") (1512 "u8 new_cids[2][32]") (1576 "u32 new_lens[2]")
+     (1584 "u8 blob_src[24]") (1608 "u8 sb_root[32]"))
+    ("v21_ops_ctx" 1528 (0 "u64 m[24]") (192 "struct v21_blk_ref dir[24]") (1152 "u8 sb_sp[192]")
+     (1344 "u8 b32[96]") (1440 "u8 ckpt_seen[16]") (1456 "u64 ckpt_st[4]") (1488 "u64 sb_hdr[5]"))
+    ("rpc_ctx" 4528 (0 "u64 m[32]") (256 "u64 h[6]") (304 "u64 pol[4]") (336 "u64 st[4]") (368 "struct req req")
+     (464 "struct fold f") (488 "u8 cid[32]") (520 "u8 data[4008]"))))
+
+  ;; Syscall and FSM call wrappers.
+  (def- files-macros () -> (list (list str))
+    '(
+    ("sys0(n)" "sys6((n), 0, 0, 0, 0, 0)") ("sys1(n, a)" "sys6((n), (a), 0, 0, 0, 0)")
+    ("sys2(n, a, b)" "sys6((n), (a), (b), 0, 0, 0)") ("sys3(n, a, b, c)" "sys6((n), (a), (b), (c), 0, 0)")
+    ("reply_err(r, err, out)" "((void)files_reply((r)->rtok, (r)->op, (err), (out), (r)->op_id, 0, 0, 0, 0, 0))")
+    ("reply_ok(r, out, pln, pl, dg, dc)"
+     "((void)files_reply((r)->rtok, (r)->op, CAP_ERR_OK, (out), (r)->op_id, (pln), (pl), (dg), (dc), 1))")
+    ("grant_for(dom, sid)" "cap_fs_grant((dom), (sid))")
+    ("fold_desc(f, op)" "afs_desc((op), (u32)(f)->cls, (u32)(f)->fgn, (u32)(f)->sinks)")
+    ("refuse_clean(r, err)" "((void)files_fsm(2, (r), 0, 0, 0, 0, 0, 0, (err), 0))")
+    ("begin_mutation(r, ab)" "((int)files_fsm(0, (r), 0, 0, 0, 0, 0, 0, (ab), 0))")
+    ("run_publication(r, op, bc, bl, pm, rl, rep)"
+     "((void)files_fsm(1, (r), (op), (bc), (bl), (pm), (rl), (rep), 0, 0))")
+    ("fold_init(f, g)" "(*(f) = (struct fold){0, 0, (g) ? (g)->sink_mask : 0})")))
+
+  ;; Pure-Alien Ring-3 helpers (x64_uapp_rt.o, x64_ufiles.o).
+  (def- files-protos () -> (list str)
+    '("i64 sys6(i64, u64, u64, u64, u64, u64)"
+      "i64 cap_sys_send(u64, u64, u64, u64, u64 *)"
+      "i64 cap_sys_keystore(u64, u64, u64, u64, u64 *)"
+      "i64 cap_sys_recv(int, u64 *, u64 *, u64 *, u64 *)"
+      "void u_memset(void *, u8, size_t)"
+      "void u_memcpy(void *, const void *, size_t)"
+      "i64 files_fsm(u64, const struct req *, struct pubop *, const u8 *, u32, const u8 *, u16, const u8 *,
+         u32, u64 *)"
+      "i64 files_reply(u64, u16, u16, u64, u64, u16, const u8 *, u64, u64, u64)"
+      "int rebuild_sp3_index(void)"
+      "int verify_policy_view(void)"
+      "int obj_check(u32, const struct cap_fs_grant_row *, u64, const u8 *, u64, u64)"
+      "int mutate_ok(const struct req *, const struct cap_fs_grant_row *, u64, u64, u64, u64, u64, u64, u64,
+         u64, u64, u64, u64)"
+      "void eff_policy(u64, const u8 *, u64 *, u64 *, u64 *, u64 *)"
+      "void fold_add(struct fold *, u64, const u8 *)"
+      "void sp3_advance_root(void)"
+      "u32 count_visible(u32, u64, u64, struct fold *)"
+      "u32 enc_commit(const u8 *, u16, u64)"))
+
+  ;; C view of the Files service (after capstone_policy_tables.h).
+  (def files-abi-h () -> str
+    (r/header "ALIENOS_FILES_ABI_H"
+      (list "#include \"unified_abi.h\"\n\nstruct cap_fs_grant_row;\n"
+            (r/consts (files-consts)) (r/pins (p/files-pins)) (r/structs (files-structs))
+            (r/objects '(("struct pend_msg g_pend[8]" 320))) (r/protos (files-protos))
+            (r/macros (files-macros))))))

@@ -4,7 +4,7 @@
 ;;; Compiled with --target x86-64-none / aarch64-none --alien-s -Os --verify-ir
 ;;; (0 undefined symbols, 0 SIMD/x87, <= 16 flattened ABI parameter words).
 
-;; Kernel AlienFS reservation state (184 B, pinned by _Static_assert in kcapstone_afs.inc).
+;; Kernel AlienFS reservation state (184 B, pinned in kabi_kernel.aln).
 (struct-layout AfsResv
   (active u8) (issued u8) (canceled u8) (prov_broken u8)
   (mask u32)
@@ -27,7 +27,7 @@
   (dev_flushes_ok u32)
   (dev_unflushed u8) (dev_failed u8) (pad2 u16) (pad3 u32))
 
-;; Kernel AlienFS non-atomic metadata state (96 B, pinned by _Static_assert in kcapstone_afs.inc).
+;; Kernel AlienFS non-atomic metadata state (96 B, pinned in kabi_kernel.aln).
 (struct-layout AfsMeta
   (fence_gen u64)
   (store_gen u64)
@@ -40,7 +40,7 @@
   (frontier_clean u8) (rec_dev_unflushed u8) (rec_dev_failed u8) (pad0 u8)
   (r0 u64) (r1 u64) (r2 u64) (r3 u64))
 
-;; Kernel AlienFS reply fold output (48 B, pinned by _Static_assert in kcapstone.c).
+;; Kernel AlienFS reply fold output (48 B, pinned in kabi_kernel.aln).
 (struct-layout AfsFold
   (apply u32) (cls u32) (fhwm u32) (sinks u32)
   (settle_frontier u32) (pad0 u32)
@@ -58,7 +58,7 @@
   (rep_len u16)
   (res1 u32))
 
-;; Kernel CAP32_OP_TICKET_PROV output struct (64 B, pinned in capstone_ipc.h).
+;; Kernel CAP32_OP_TICKET_PROV output struct (64 B, pinned in kabi_spec.aln).
 (struct-layout AfsTicketProv
   (caller_id u32) (space_id u32)
   (caller_gen u64)
@@ -1441,3 +1441,28 @@
                 (and (!= fence 0) (!= (field-get AfsMeta recover_gen meta 0) gen)))
           (return -1))))
     (return 0)))
+
+;; Row of the signed C5 policy summary (CAP_POLICY_C5_SUMMARY, 12 B): which domains hold GPU, input and
+;; NetBroker authority under the primary and the negative-probe manifests.
+(struct-layout C5PolicyRow
+  (dom_id u32) (has_gpu u8) (has_inp u8) (has_netbroker_primary u8) (has_netbroker_neg u8)
+  (net_grant_count u8) (pad0 u8) (pad1 u8) (pad2 u8))
+
+;; Effective spawn capability mask of `dom_id`: the caller's mask (its GPU and input bits already come from
+;; the signed service table) with the NetBroker endpoint bit (20) replaced by the C5 summary's verdict, which
+;; only exists in wave-3 mode. `neg` selects the negative-probe manifest column.
+(def kafs_s_policy_capmask ((c5 (slice u8)) (capmask i64) (dom_id i64) (wave3 i64) (neg i64)) -> i64
+  (let* ((cm i64 (bit-and (bit-and capmask 0xffffffff) (bit-not 0x100000)))
+         (n i64 (len c5))
+         (off i64 0))
+    (if (or (= wave3 0) (slice-null? c5))
+      (return cm))
+    (while (<= off (- n (sizeof C5PolicyRow)))
+      (if (= (field-get C5PolicyRow dom_id c5 off) dom_id)
+        (if (!= (if (!= neg 0)
+                  (field-get C5PolicyRow has_netbroker_neg c5 off)
+                  (field-get C5PolicyRow has_netbroker_primary c5 off))
+                0)
+          (set! cm (bit-or cm 0x100000))))
+      (set! off (+ off (sizeof C5PolicyRow))))
+    (return cm)))

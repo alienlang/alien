@@ -9,7 +9,7 @@
 ;;;      leaves (`cap_v21_afs_flow_admit`, `cap_aosw1_snap_admit`, `cap_a64_boot_admit`,
 ;;;      `cap_a64_quarantine_latch`) through `build/alien-ir-verify --strict-unpriv` on x86-64 and AArch64.
 ;;;   5. Manifest & kernel ObjectTable 1-to-1 parity check against `os_capstone_pack.aln --emit-policy-header`,
-;;;      `kernel.h`, and `kcapstone.h`.
+;;;      and the Ring-0 constant table `kabi_kernel.aln` (rendered into the kernel's C view).
 ;;;   6. Static anti-cheating audit: 0 forbidden tokens (incl. `@[`), strict import allowlist, 0 em/en dashes,
 ;;;      exact theorem counts (92 public / 112 total), all 92 C1..C13 headline theorems present.
 ;;;   7. With `lean`: compiles all 3 modules with `lean -DwarningAsError=true`, asserts
@@ -308,13 +308,17 @@
         (seen acc)
         (t -1)))))
 
-;; Parse a `#define NAME <val>` integer from header text, or -1 if absent.
-(def- parse-c-define-int ((hdr str) (name str)) -> i64
-  (let* ((pat (cat "#define " name " "))
+;; Parse a `("NAME" "<val>")` integer row from the kabi_kernel.aln constant table, or -1 when the row is absent or its
+;; value is not exactly one decimal literal with an optional `u` suffix.
+(def- parse-abi-row-int ((hdr str) (name str)) -> i64
+  (let* ((pat (cat "(\"" name "\" \""))
          (idx (s/index-of hdr pat)))
     (if (fx< idx 0)
       -1
-      (parse-uint (s/trim (sub hdr (fx+ idx (len pat)) (len hdr))) 0 0 nil))))
+      (let* ((from (fx+ idx (len pat)))
+             (v (sub hdr from (string-find hdr "\"" from)))
+             (n (parse-uint v 0 0 nil)))
+        (if (or (equal v (str n)) (equal v (cat (str n) "u"))) n -1)))))
 
 ;; Parse a Lean `def <name> : Nat := <val>` integer from Lean source, or -1 if absent.
 (def- parse-lean-nat ((src str) (name str)) -> i64
@@ -331,43 +335,42 @@
     ((fx>= (s/index-of (car lines) needle) 0) (car lines))
     (t (find-line-sub (cdr lines) needle))))
 
-;; Verify all fixed `OBJ_*` constants in `kernel.h`/`kcapstone.h` match `OsCapstoneBridge.lean`.
-(def- check-obj-id-parity ((kh str) (kch str) (lean str)) -> str
-  (let* ((pairs (list (vec "OBJ_CONSOLE" "objConsole" 0)
-                      (vec "OBJ_SPAWN" "objSpawn" 0)
-                      (vec "OBJ_BLK" "objBlk" 0)
-                      (vec "OBJ_NET" "objNet" 0)
-                      (vec "OBJ_IRQ_BLK" "objIrqBlk" 0)
-                      (vec "OBJ_IRQ_NET" "objIrqNet" 0)
-                      (vec "OBJ_DMA" "objDma" 0)
-                      (vec "OBJ_SHARED" "objShared" 0)
-                      (vec "OBJ_NETBROKER" "objNetbroker" 0)
-                      (vec "OBJ_KIND_NETBROKER" "objKindNetbroker" 0)
-                      (vec "OBJ_CONSENT" "objConsent" 1)
-                      (vec "OBJ_GPU" "objGpu" 1)
-                      (vec "OBJ_INP" "objInp" 1)
-                      (vec "OBJ_FLOOR" "objFloor" 1)
-                      (vec "OBJ_KEYSTORE" "objKeystore" 1)))
-         (err (check-obj-id-loop pairs kh kch lean)))
+;; Verify all fixed `OBJ_*` constants in `kabi_kernel.aln` match `OsCapstoneBridge.lean`.
+(def- check-obj-id-parity ((kabi str) (lean str)) -> str
+  (let* ((pairs (list (vec "OBJ_CONSOLE" "objConsole")
+                      (vec "OBJ_SPAWN" "objSpawn")
+                      (vec "OBJ_BLK" "objBlk")
+                      (vec "OBJ_NET" "objNet")
+                      (vec "OBJ_IRQ_BLK" "objIrqBlk")
+                      (vec "OBJ_IRQ_NET" "objIrqNet")
+                      (vec "OBJ_DMA" "objDma")
+                      (vec "OBJ_SHARED" "objShared")
+                      (vec "OBJ_NETBROKER" "objNetbroker")
+                      (vec "OBJ_KIND_NETBROKER" "objKindNetbroker")
+                      (vec "OBJ_CONSENT" "objConsent")
+                      (vec "OBJ_GPU" "objGpu")
+                      (vec "OBJ_INP" "objInp")
+                      (vec "OBJ_FLOOR" "objFloor")
+                      (vec "OBJ_KEYSTORE" "objKeystore")))
+         (err (check-obj-id-loop pairs kabi lean)))
     (cond
       ((not (equal err "")) err)
-      ((fx< (s/index-of kh "#define OBJ_DOM(d) (16 + (d))") 0) "kernel.h missing OBJ_DOM(d) = 16 + d")
+      ((fx< (s/index-of kabi "(\"OBJ_DOM(d)\" \"(16 + (d))\")") 0) "kabi_kernel.aln missing OBJ_DOM(d) = 16 + d")
       ((fx< (s/index-of lean "def objDom (d : Nat) : Nat := 16 + d") 0) "OsCapstoneBridge.lean missing objDom")
       (t ""))))
 
-;; Helper loop checking each `(c-name lean-name which-hdr)` entry.
-(def- check-obj-id-loop ((ps (list (vec any))) (kh str) (kch str) (lean str)) -> str
+;; Helper loop checking each `(abi-name lean-name)` entry.
+(def- check-obj-id-loop ((ps (list (vec any))) (kabi str) (lean str)) -> str
   (if (null ps)
     ""
     (let* ((e (car ps))
            (cname (at e 0))
            (lname (at e 1))
-           (hdr (if (fx= (at e 2) 0) kh kch))
-           (cv (parse-c-define-int hdr cname))
+           (cv (parse-abi-row-int kabi cname))
            (lv (parse-lean-nat lean lname)))
       (if (and (fx>= cv 0) (fx= cv lv))
-        (check-obj-id-loop (cdr ps) kh kch lean)
-        (cat "OBJ parity mismatch for " cname "/" lname ": C=" (str cv) " Lean=" (str lv))))))
+        (check-obj-id-loop (cdr ps) kabi lean)
+        (cat "OBJ parity mismatch for " cname "/" lname ": ABI=" (str cv) " Lean=" (str lv))))))
 
 ;; Find the first line in `lines` after a line containing `section` that contains `sub`.
 (def- find-line-after ((lines (list str)) (section str) (sub str) (seen bool)) -> str
@@ -376,6 +379,11 @@
     ((not seen) (find-line-after (cdr lines) section sub (fx>= (s/index-of (car lines) section) 0)))
     ((fx>= (s/index-of (car lines) sub) 0) (car lines))
     (t (find-line-after (cdr lines) section sub t))))
+
+;; True when the first `n` flag columns are exactly `0u` or `1u` (the kernel leaf treats any nonzero value as set).
+(def- c5-flags-canonical-p ((cols (list str)) (n i64)) -> bool
+  (or (fx= n 0)
+      (and (pairp cols) (not (null (member (s/trim (car cols)) '("0u" "1u")))) (c5-flags-canonical-p (cdr cols) (fx- n 1)))))
 
 ;; Check one domain row between `CAP_SVC_TABLE`/`CAP_DOMAIN_UNTRUSTED`/`CAP_POLICY_C5_SUMMARY` and `OsCapstoneBridge.lean`.
 (def- check-one-dom-policy ((dom i64) (pol-lines (list str)) (pol-raw str) (lean-lines (list str))) -> str
@@ -406,6 +414,7 @@
               (c-mask-gpu (fx>= (s/index-of c-mask "(1u << 11)") 0))
               (c-mask-inp (fx>= (s/index-of c-mask "(1u << 12)") 0))
               (c5p (s/split-char c5-ln ","))
+              (c5-canon (c5-flags-canonical-p (cdr c5p) 4))
               (c-gpu (fx= (parse-uint (s/trim (nth 1 c5p)) 0 0 nil) 1))
               (c-inp (fx= (parse-uint (s/trim (nth 2 c5p)) 0 0 nil) 1))
               (c-nb-pri (fx= (parse-uint (s/trim (nth 3 c5p)) 0 0 nil) 1))
@@ -434,6 +443,10 @@
            ((not l-inp-ok) (cat "Lean hasInp mismatch for dom " (str dom)))
            ((not l-nb-ok) (cat "Lean hasNetBrokerEp mismatch for dom " (str dom)))
            ((not l-ng-ok) (cat "Lean netGrantCount mismatch for dom " (str dom)))
+           ((not c5-canon) (cat "CAP_POLICY_C5_SUMMARY flag is not 0u or 1u for dom " (str dom)))
+           ;; capstoneNegProbePolicy = capstonePrimaryPolicy ++ [alien-ai (13)]: only domain 13 may differ.
+           ((and (not (fx= dom 13)) (not (eq c-nb-pri c-nb-neg)))
+            (cat "primary and negative-probe NetBroker authority differ for dom " (str dom)))
            ((and (fx= dom 13) c-nb-pri) "alien-ai (13) unexpectedly has primary NetBroker ep")
            (t "")))))))
 
@@ -481,17 +494,26 @@
           (progn (print-err (cat "[FAIL] os_capstone_pack --emit-policy-header: " (at res 1) (at res 2))) nil)
           (let* ((pol (sh/read-file-or hdr ""))
                  (pol-lines (s/split-lines pol))
-                 (kh (sh/read-file-or "examples/alien_os/unified_x64/kernel.h" ""))
-                 (kch (sh/read-file-or "examples/alien_os/unified_x64/kcapstone.h" ""))
+                 (kabi (sh/read-file-or "examples/alien_os/unified_x64/kabi_kernel.aln" ""))
                  (kc (sh/read-file-or "examples/alien_os/unified_x64/kcapstone.c" ""))
-                 (knb (sh/read-file-or "examples/alien_os/unified_x64/knetbroker.c" ""))
+                 (kafs (sh/read-file-or "examples/alien_os/unified_x64/capstone_kafs_s.aln" ""))
+                 (knb (sh/read-file-or "examples/alien_os/unified_x64/x64_kcap_emit.aln" ""))
+                 (kc3 (sh/read-file-or "examples/alien_os/unified_x64/x64_kcap3_emit.aln" ""))
                  (lean (sh/read-file-or (sh/path-join src-dir "OsCapstoneBridge.lean") ""))
                  (lean-lines (s/split-lines lean))
-                 (kc-ok (and (fx>= (s/index-of kc "if (capmask & (1u << CAP_GPU))") 0)
-                             (fx>= (s/index-of kc "if (capmask & (1u << CAP_INP))") 0)
-                             (fx>= (s/index-of kc "CAP_POLICY_C5_SUMMARY[ci].has_netbroker_neg") 0)))
-                 (knb-ok (and (fx>= (s/index-of knb "CAP_NET_GRANTS[i]") 0)
-                              (fx< (s/index-of knb "g_net_grants") 0)))
+                 ;; The spawn mask leaf reads the generated C5 rows (its GPU/INP bits come from CAP_SVC_TABLE).
+                 (kc-ok (and (fx>= (s/index-of kc "CAP_SVC_TABLE,") 0)
+                             (fx>= (s/index-of kc "CAP_TBL(CAP_POLICY_C5_SUMMARY)}") 0)
+                             (fx>= (s/index-of kc3 "\"kkeystore_syscall\" \"kafs_s_policy_capmask\")))") 0)
+                             (fx>= (s/index-of kc3 "(a/x-ld64-rip (a/RDI) (fx+ eb 27) 16) (a/x-ld64-rip (a/RSI) (fx+ eb 27) 24)") 0)
+                             (fx>= (s/index-of kc3 "(a/x-call-sym (fx+ eb 90)) (a/x-mov32-rr (a/RAX) (a/RAX))") 0)
+                             (fx>= (s/index-of kafs "(field-get C5PolicyRow has_netbroker_neg c5 off)") 0)
+                             (fx>= (s/index-of kafs "(field-get C5PolicyRow has_netbroker_primary c5 off)") 0)))
+                 (knb-ok (and (fx>= (s/index-of kc "g_nb_cfg[2] = {CAP_NET_GRANTS, (const void *)(uintptr_t)CAP_NET_GRANTS_LEN}") 0)
+                              (fx>= (s/index-of knb "(a/tag-syms (list \"g_nb_cfg\") t)") 0)
+                              (fx>= (s/index-of knb "(a/x-ld64-rip (a/RCX) cfg 0) (a/x-add-rr (a/RCX) (a/RDI))") 0)
+                              (fx>= (s/index-of knb "(a/x-ld32 (a/RAX) (a/RCX) 16)") 0)
+                              (fx>= (s/index-of knb "(a/lbl \"nb_grant_cap_zones\")") 0)))
                  (svc-n (count-c-table-rows pol-lines "CAP_SVC_TABLE[]" nil 0))
                  (c5-n (count-c-table-rows pol-lines "CAP_POLICY_C5_SUMMARY[]" nil 0))
                  (ng-n (count-c-table-rows pol-lines "CAP_NET_GRANTS[]" nil 0))
@@ -499,11 +521,11 @@
                  (lean-pri-n (count-lean-dom-rows lean-lines "def capstonePrimaryPolicy" nil 0))
                  (lean-neg-n (count-lean-dom-rows lean-lines "def capstoneNegProbePolicy" nil 0))
                  (lean-n (fx+ lean-pri-n lean-neg-n))
-                 (obj-err (check-obj-id-parity kh kch lean))
+                 (obj-err (check-obj-id-parity kabi lean))
                  (dom-err (check-all-dom-policies (list 3 6 14 40 46 13) pol-lines pol lean-lines)))
             (cond
-              ((not kc-ok) (progn (print-err "[FAIL] C5 kcapstone.c does not drive GPU/INP/NetBroker from policy tables") nil))
-              ((not knb-ok) (progn (print-err "[FAIL] C5 knetbroker.c must consume CAP_NET_GRANTS (no hand-coded g_net_grants)") nil))
+              ((not kc-ok) (progn (print-err "[FAIL] C5 kafs_s_policy_capmask is not driven by the generated policy tables") nil))
+              ((not knb-ok) (progn (print-err "[FAIL] C5 nb_grant_cap_zones must consume CAP_NET_GRANTS (no hand-coded grants)") nil))
               ((not (fx= svc-n 7)) (progn (print-err (cat "[FAIL] C5 CAP_SVC_TABLE row count != 7: " (str svc-n))) nil))
               ((not (fx= c5-n 6)) (progn (print-err (cat "[FAIL] C5 CAP_POLICY_C5_SUMMARY row count != 6: " (str c5-n))) nil))
               ((not (fx= ng-n 1)) (progn (print-err (cat "[FAIL] C5 CAP_NET_GRANTS row count != 1: " (str ng-n))) nil))
@@ -511,7 +533,7 @@
               ((not (fx= lean-n 6)) (progn (print-err (cat "[FAIL] C5 Lean capstoneNegProbePolicy row count != 6: " (str lean-n))) nil))
               ((not (equal obj-err "")) (progn (print-err (cat "[FAIL] C5 OBJ parity: " obj-err)) nil))
               ((not (equal dom-err "")) (progn (print-err (cat "[FAIL] C5 policy parity: " dom-err)) nil))
-              (t (progn (print "[PASS] C5 manifest, kcapstone.c, knetbroker.c & kernel.h/kcapstone.h OBJ_* 1-to-1 parity (6 domains + 1 net grant + 14 OBJ_* constants + OBJ_DOM)") t)))))))))
+              (t (progn (print "[PASS] C5 manifest, kcapstone.c, spawn/grant leaves & kabi_kernel.aln OBJ_* 1-to-1 parity (6 domains + 1 net grant + 14 OBJ_* constants + OBJ_DOM)") t)))))))))
 
 ;; Run `bench/verify/run_verify.aln --scan-lean-file` on `OsCapstoneBridge.lean`.
 (def- run-canonical-scan ((runner str) (src-dir str)) -> bool (!io !fs !exec !try)

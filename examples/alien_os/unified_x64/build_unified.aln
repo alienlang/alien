@@ -10,7 +10,10 @@
 
 (import sh :as sh)
 (import str :as s)
+(import kabi_spec :as abi)
+(import kvm_uapi_locks :as uapi)
 (import x64_el0_emit :as el0)
+(import x64_entry_emit :as entry)
 (import x64_fspol_emit :as fspol)
 (import x64_kshim_emit :as kshim)
 (import x64_kcore_emit :as kcore)
@@ -54,7 +57,8 @@
         "capstone-fs-leaves.x64.airdump" "capstone-fs-leaves.a64.airdump" "capstone-fs-leaves.o" "capstone_fs_leaves.h"
         "capstone-fs-leaves.a64.elf" "capstone-fs-leaves.a64.elf.b2" "capstone-fs-leaves.a64.elf.map"
         "capstone-fs-leaves.a64.S"
-        "capstone_policy_tables.h" "user_start.o" "user_fpu.o"
+        "capstone_policy_tables.h" "unified_abi.h" "kernel_abi.h" "files_abi.h" "policy_abi.h"
+        "kernel_leaves.h" "files_leaves.h" "kvm_uapi_probe.c" "user_start.o" "user_fpu.o"
         "u_bench.o" "u_fpu.o" "u_spawner.o" "u_child.o" "u_irqio.o" "u_mover.o" "u_rogue.o" "bench.elf" "fpu.elf"
         "spawner.elf" "child.elf" "irqio.elf" "mover.elf" "rogue.elf"
         "u_cap_init.o" "u_cap_blk.o" "u_cap_files.o" "u_cap_probe.o" "u_cap_display.o" "u_cap_alienpic.o"
@@ -598,12 +602,20 @@
                (let ((va (verify-dump verifier a-path t (want-leaf-fns) "AArch64")))
                  (if (fx> (len va) 0) va (isa-gate work verifier)))))))))))
 
+;; True when WORKDIR holds any linked kernel image.
+(def- has-kernel-elf-p ((work str)) -> bool !fs-ro
+  (or (sh/file-p (cat work "/unified.elf")) (sh/file-p (cat work "/unified_pq.elf"))
+      (sh/file-p (cat work "/unified_test.elf")) (sh/file-p (cat work "/unified_pq_test.elf"))))
+
 ;; Prints the gate verdict; checks legacy (60/60 + 6/6), Capstone (60/60), AlienFS (24/24) and aux leaves when present.
+;; A linked kernel makes every gate mandatory, whichever artifacts are missing.
 (def- report-gate ((work str) (verifier str) (require-cap bool)) -> bool (!fs-ro !exec !io)
-  (let* ((do-cap (or require-cap (has-capstone-artifacts work)))
-         (do-fs (or require-cap (has-fs-artifacts work)))
-         (do-aux (or require-cap (has-aux-artifacts work)))
-         (do-link (and do-fs (sh/file-p (cat work "/cap_files.elf"))))
+  (let* ((linked (has-kernel-elf-p work))
+         (all (or require-cap linked))
+         (do-cap (or all (has-capstone-artifacts work)))
+         (do-fs (or all (has-fs-artifacts work)))
+         (do-aux (or all (has-aux-artifacts work)))
+         (do-link (and do-fs (or linked (sh/file-p (cat work "/cap_files.elf")))))
          (why-leg (mir-gate work verifier))
          (why-cap (if (and (fx= (len why-leg) 0) do-cap) (capstone-mir-gate work verifier) why-leg))
          (why-fs (if (and (fx= (len why-cap) 0) do-fs) (fs-mir-gate work verifier) why-cap))
@@ -740,11 +752,11 @@
                 (cons (cat st ".elf.map")
                   (cons (cat st ".elf") acc))))))))))
 
-;; Expand each Typed Alien-S spec into its `.o` and `.a64.o` filenames in O(N).
+;; Expand each Typed Alien-S spec into its `.o`, `.a64.o` and `.h` filenames in O(N).
 (def- expand-typed-s-files ((specs (list (vec str))) (acc (list str))) -> (list str)
   (if (null specs) (reverse acc)
     (let ((st (at (car specs) 1)))
-      (expand-typed-s-files (cdr specs) (cons (cat st ".a64.o") (cons (cat st ".o") acc))))))
+      (expand-typed-s-files (cdr specs) (cons (cat st ".h") (cons (cat st ".a64.o") (cons (cat st ".o") acc)))))))
 
 ;; Additional auxiliary leaf artifacts and intermediate C objects cleaned before emission and on failure.
 (def- aux-outputs () -> (list str)
@@ -758,7 +770,7 @@
           "x64_kcap_test_shims.o" "x64_knb_shims.o" "x64_knb_test_shims.o"
           "x64_ktpm.o" "x64_ktpm_test.o" "x64_ktpm_pq_test.o"
           "x64_kdom_fsm.o" "x64_kks_fsm.o" "x64_kks_fsm_test.o"
-          "x64_knb_fsm.o" "x64_knb_fsm_test.o"
+          "x64_knb_fsm.o" "x64_knb_fsm_test.o" "x64_r3_bench.o"
           "k_knetbroker_c.o" "k_knetbroker_c_test.o"
           "k_kcapstone_c_test.o" "k_kcapstone_c_pq_test.o")))
 
@@ -1277,16 +1289,6 @@
             (cat elf-name " " sym " RX bytes differ from verified " stem ".elf"))
            (t "")))))))
 
-;; Verifies that a symbol is ABSENT from an ELF image (fail-closed anti-leak check for test-only leaves in release).
-(def- aux-linked-sym-absent ((work str) (elf-name str) (sym str)) -> str !fs-ro
-  (let ((raw (if (sh/file-p (cat work "/" elf-name)) (read-file (cat work "/" elf-name)) "")))
-    (if (fx< (len raw) 64) ""
-      (let* ((sh (elf-shdrs raw (rd-le raw 40 8) (rd-le raw 60 2) nil))
-             (st (elf-symtab sh))
-             (strh (if (and (fx= (at st 0) 2) (fx< (at st 3) (length sh))) (nth (at st 3) sh) (vec 0 0 0 0 0)))
-             (s (elf-sym raw st strh 1 sym)))
-        (if (fx>= (at s 0) 0) (cat elf-name " unexpectedly contains test-only symbol " sym) "")))))
-
 ;; Runs exact linked RX-byte audits across a list of (elf-name stem sym check-user) entries when the ELF exists.
 (def- aux-linked-audit-list ((work str) (items (list (list any)))) -> str !fs-ro
   (if (null items) ""
@@ -1324,17 +1326,42 @@
     (let ((sp (car specs)))
       (push-elf-audit-specs elf (cdr specs) (cons (cons elf sp) acc)))))
 
-;; Verify none of `syms` appears in any release kernel ELF in `elfs`.
-(def- check-test-syms-absent ((work str) (elfs (list str)) (syms (list str))) -> str !fs-ro
-  (if (null syms) ""
-    (let ((e (check-one-sym-absent-elfs work elfs (car syms))))
-      (if (fx> (len e) 0) e (check-test-syms-absent work elfs (cdr syms))))))
+;; Objects linked only into the test kernels.
+(def- test-only-objs () -> (list str)
+  (append (kcap-test-leaf-objs)
+          (list "x64_kks_v21_test.o" "capstone-nb-test-leaves.o" "capstone-ks-test-leaves.o" "capstone-tpm-test-leaves.o")))
 
-;; Verify symbol `sym` is absent from every ELF in `elfs`.
-(def- check-one-sym-absent-elfs ((work str) (elfs (list str)) (sym str)) -> str !fs-ro
-  (if (null elfs) ""
-    (let ((e (aux-linked-sym-absent work (car elfs) sym)))
-      (if (fx> (len e) 0) e (check-one-sym-absent-elfs work (cdr elfs) sym)))))
+;; Adds each symbol table entry of `raw` with binding >= `min-bind` (1 = global) that is defined in a section to `m`.
+(def- elf-defined-loop ((raw str) (off i64) (end i64) (stro i64) (strend i64) (min-bind i64) (m (map str bool))) -> (map str bool)
+  (if (fx> (fx+ off 24) end) m
+    (elf-defined-loop raw (fx+ off 24) end stro strend min-bind
+      (if (or (fx< (fxshr (byte raw (fx+ off 4)) 4) min-bind) (fx= (rd-le raw (fx+ off 6) 2) 0)) m
+        (put m (elf-cstr raw (fx+ stro (rd-le raw off 4)) strend) t)))))
+
+;; Names of the symbols defined in ELF64 file `name` of WORKDIR; empty when it is missing or has no symbol table.
+(def- elf-defined-syms ((work str) (name str) (min-bind i64)) -> (map str bool) !fs-ro
+  (let ((raw (if (sh/file-p (cat work "/" name)) (read-file (cat work "/" name)) "")))
+    (if (fx< (len raw) 64) (map)
+      (let* ((sh (elf-shdrs raw (rd-le raw 40 8) (rd-le raw 60 2) nil)) (st (elf-symtab sh)))
+        (if (or (fx= (at st 2) 0) (fx>= (at st 3) (length sh))) (map)
+          (let ((strh (nth (at st 3) sh)))
+            (elf-defined-loop raw (at st 1) (fx+ (at st 1) (at st 2)) (at strh 1) (fx+ (at strh 1) (at strh 2)) min-bind (map))))))))
+
+;; First of `syms` whose presence in `have` is not `want`, or "".
+(def- first-mismatch ((syms (list str)) (have (map str bool)) (want bool)) -> str
+  (cond ((null syms) "") ((eq (has have (car syms)) want) (first-mismatch (cdr syms) have want)) (t (car syms))))
+
+;; Checks the global symbols of each test-only object: all present in the test kernel (so a stale object list cannot make
+;; the ban vacuous) and none in either release kernel, not even as a local symbol. "" on pass.
+(def- check-test-objs ((work str) (objs (list str)) (tst (map str bool)) (rel (map str bool)) (pq (map str bool))) -> str !fs-ro
+  (if (null objs) ""
+    (let* ((o (car objs)) (syms (map-keys (elf-defined-syms work o 1)))
+           (lost (first-mismatch syms tst t)) (leak (first-mismatch syms rel nil)) (leak-pq (first-mismatch syms pq nil)))
+      (cond ((null syms) (cat "test-only object " o " is missing or defines no global symbol"))
+            ((fx> (len lost) 0) (cat "unified_test.elf lacks symbol " lost " of test-only object " o))
+            ((fx> (len leak) 0) (cat "unified.elf contains symbol " leak " of test-only object " o))
+            ((fx> (len leak-pq) 0) (cat "unified_pq.elf contains symbol " leak-pq " of test-only object " o))
+            (t (check-test-objs work (cdr objs) tst rel pq))))))
 
 ;; Runs all linked auxiliary RX-byte audits across unified*.elf, 15 Ring-3 ELFs, and kvm_unified plus anti-leak checks.
 (def- aux-linked-all ((work str)) -> str !fs-ro
@@ -1360,10 +1387,14 @@
                           nil)
                         (list (list "kvm_unified" "kvm-vmm-leaves" "kvm_vmm_leaves" nil))))
          (e1 (aux-linked-audit-list work items)))
-    (if (fx> (len e1) 0) e1
-      (check-test-syms-absent work (list "unified.elf" "unified_pq.elf")
-        (list "capstone_nb_test_leaves" "capstone_ks_test_leaves"
-              "capstone_kcap_test_leaves" "capstone_tpm_test_leaves")))))
+    (cond
+      ((fx> (len e1) 0) e1)
+      ;; Before the kernels are linked (and in the leaf-only --check-mir fixtures) there is nothing to audit. Once any
+      ;; kernel exists the test kernel must too: it is the control that keeps the ban meaningful.
+      ((not (has-kernel-elf-p work)) "")
+      (t
+       (check-test-objs work (test-only-objs) (elf-defined-syms work "unified_test.elf" 0)
+                        (elf-defined-syms work "unified.elf" 0) (elf-defined-syms work "unified_pq.elf" 0))))))
 
 ;; Ordered auxiliary MIR gate specs: #(stem sym sec exports label summary-tag).
 (def- aux-gate-specs () -> (list (vec any))
@@ -1402,7 +1433,8 @@
 (def- check-aux-linked ((work str)) -> bool (!fs-ro !io)
   (let ((err (aux-linked-all work)))
     (if (fx= (len err) 0)
-      (progn (print "CAPSTONE-AUX-LINK PASS unified*.elf+15-ring3-elfs+kvm_unified rx-bytes=17/17 release-zero-test-leaves=ok") t)
+      (progn (print (cat "CAPSTONE-AUX-LINK PASS unified*.elf+15-ring3-elfs+kvm_unified rx-bytes=17/17 test-only-objs="
+                         (str (length (test-only-objs))) " absent-from-release=ok")) t)
       (progn (print-err (cat "FAIL: linked auxiliary leaf audit: " err)) nil))))
 
 ;; Format ` <tag>=<n>/<n>` summary segments for `aux-gate-pass-line` in O(N).
@@ -1471,7 +1503,7 @@
         "capstone-kcap-test-leaves.o" "capstone-kt-w1-s.o" "capstone-kt-w2-s.o"
         "capstone-kt-w3-s.o" "capstone-kt-w3b-s.o" "capstone-kt-afs-ops-s.o"
         "capstone-kt-afs-v21-s.o" "capstone-kt-afs-auth-s.o" "capstone-kt-afs-drv-s.o"
-        "capstone-kt-afs-smp-s.o"))
+        "capstone-kt-afs-smp-s.o" "x64_r3_bench.o"))
 
 ;; Kernel C units (with the policy header generated before the Ring-3 services), assembly entry, embedded bench image
 ;; and verified Alien-S leaf blobs, linked by kernel.ld.
@@ -1511,9 +1543,7 @@
                  "capstone-fs-cabi.o" "capstone-kafs-s.o" "x64_fspol.o" "x64_kcore_shims.o"
                  "x64_kdom_fsm.o" "x64_kcap_shims.o" "x64_kcap2.o" "x64_kcap3.o")
            "k_kdomain.o")
-         (build-unit-with-leaves work cc ld "knetbroker" "k_knetbroker_c.o"
-                                 (list "x64_knb_shims.o" "x64_knb_fsm.o" "capstone-nb-leaves.o")
-                                 "k_knetbroker.o" nil)
+         (link-reloc work ld (list "x64_knb_shims.o" "x64_knb_fsm.o" "capstone-nb-leaves.o") "k_knetbroker.o")
          (kshim/emit-ktpm-obj (cat work "/x64_ktpm.o") nil 1)
          (kshim/emit-ktpm-obj (cat work "/x64_ktpm_test.o") t 1)
          (link-reloc work ld (list "x64_ktpm.o" "capstone-tpm-leaves.o") "k_ktpm.o")
@@ -1522,22 +1552,21 @@
                      "k_kkeystore.o")
          (ktest/emit-kcap-test-shims-obj (cat work "/x64_kcap_test_shims.o"))
          (ktest/emit-kks-v21-test-obj (cat work "/x64_kks_v21_test.o"))
+         (entry/emit-r3-ks-bench-obj (cat work "/x64_r3_bench.o"))
          (build-unit-with-leaves work cc ld "kcapstone" "k_kcapstone_c_test.o"
                                  (kcap-test-leaf-objs)
                                  "k_kcapstone_test.o" (list "-DCAPSTONE_W1_TESTS"))
-         (build-unit-with-leaves work cc ld "knetbroker" "k_knetbroker_c_test.o"
-                                 (list "x64_knb_test_shims.o" "x64_knb_fsm_test.o"
-                                       "capstone-nb-leaves.o" "capstone-nb-test-leaves.o")
-                                 "k_knetbroker_test.o"
-                                 (list "-DCAPSTONE_W1_TESTS"))
+         (link-reloc work ld (list "x64_knb_test_shims.o" "x64_knb_fsm_test.o"
+                                   "capstone-nb-leaves.o" "capstone-nb-test-leaves.o")
+                     "k_knetbroker_test.o")
          (link-reloc work ld (list "x64_ktpm_test.o" "capstone-tpm-leaves.o" "capstone-tpm-test-leaves.o")
                      "k_ktpm_test.o")
          (link-reloc work ld (list "x64_kks_test_shims.o" "x64_kks_fsm_test.o" "x64_kks_v21_test.o"
                                    "capstone-ks-leaves.o" "capstone-ks-aead-leaves.o"
                                    "capstone-ks-test-leaves.o")
                      "k_kkeystore_test.o")
-         (run-ok (list cc "-m64" "-c" (src "entry.S") "-o" (cat work "/entry.o")) 120)
-         (run-ok (list as "--64" "-I" work "-o" (cat work "/user_images.o") (src "user_images.S")) 120)
+         (entry/emit-entry-obj (cat work "/entry.o"))
+         (entry/emit-user-images-obj (cat work "/bench.elf") (cat work "/user_images.o"))
          (as-stems work as (list "unified-leaves" "unified-isa" "capstone-leaves"))
          (link-kernel-elf work ld "unified.elf" (unit-objs work rel-units) tail-objs)
          (link-kernel-elf work ld "unified_test.elf" (unit-objs work base-units)
@@ -1839,7 +1868,7 @@
     ((and (pairp (cdr parts)) (x86-insn-prefix-p (car parts))) (strip-x86-prefixes (cdr parts)))
     (t parts)))
 
-;; Exact 16/32-bit real/protected-mode bootstrap symbols in entry.S whose legacy opcodes/GDT bytes
+;; Exact 16/32-bit real/protected-mode bootstrap symbols in x64_entry_emit.aln whose legacy opcodes/GDT bytes
 ;; decode as `(bad)` when `objdump -d` disassembles the ELF64 kernel in 64-bit mode.
 (def- legacy-boot-sym-p ((sym str)) -> bool
   (not (null (member sym (list "<boot32>:" "<ap_tramp_start>:" "<ap_tramp32>:" "<ap_gdt>:" "<ap_gdt_end>:")))))
@@ -2051,7 +2080,16 @@
         (write-file (cat work "/disk.map") (cat (string-join (cdr placed) "\n") "\n"))
         t))))
 
-;; Host programs: Pure-Alien VMM + verified freestanding VMM leaves linked with thin KVM/CRB C shims, and Linux baseline.
+;; Compiles the Linux UAPI lock probe (kvm_uapi_locks.aln) against the host headers; it emits no VMM code.
+(def- check-uapi-locks ((work str) (cc str)) -> bool (!fs-ro !fs !io !exec)
+  (let ((probe (cat work "/kvm_uapi_probe.c")))
+    (progn
+      (write-file probe (uapi/uapi-probe-c))
+      (if (run-ok (list cc "-std=c11" "-Wall" "-Wextra" "-Werror" "-pthread" "-fsyntax-only" probe) 60)
+        (progn (print (cat "KVM-UAPI-LOCK PASS locks=" (str (uapi/uapi-lock-count)) " attach=160B")) t)
+        nil))))
+
+;; Host programs: Pure-Alien VMM + verified freestanding VMM leaves + emitted host shims (zero C), and the C Linux baseline.
 (def- build-host ((work str) (cc str) (as str) (req-simd bool)) -> bool (!fs-ro !fs !io !exec)
   (let ((aln-o (cat work "/kvm_unified_aln.o"))
         (vmm-o (cat work "/kvm-vmm-leaves.o"))
@@ -2063,9 +2101,8 @@
          (run-ok (list "build/alien" "--lib" "-O2" "--strict-types" "--lib-dir" "examples/alien_os/unified_x64"
                        "--out-obj" aln-o "--file" (src "kvm_unified_main.aln"))
                  120)
-         (run-ok (list cc "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" "-pthread" aln-o vmm-o shm-o
-                       (src "kvm_unified.c") "-lm" "-o" (cat work "/kvm_unified"))
-                 120)
+         (check-uapi-locks work cc)
+         (run-ok (list cc "-pthread" aln-o vmm-o shm-o "-lm" "-o" (cat work "/kvm_unified")) 120)
          (run-ok (list cc "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" (src "linux_baseline.c")
                        "-o" (cat work "/linux_baseline"))
                  120))))
@@ -2095,7 +2132,7 @@
   (let ((x64-o (cat work "/" out-stem ".o"))
         (a64-o (cat work "/" out-stem ".a64.o")))
     (and (run-ok (list "build/alien" "--target" "x86-64-none" "--alien-s" "-Os" "--verify-ir"
-                       "--file" (src src-name) "--out-obj" x64-o)
+                       "--file" (src src-name) "--out-obj" x64-o "--emit-header" (cat work "/" out-stem ".h"))
                  120)
          (run-ok (list "build/alien" "--target" "aarch64-none" "--alien-s" "-Os" "--verify-ir"
                        "--file" (src src-name) "--out-obj" a64-o)
@@ -2108,6 +2145,51 @@
     (let ((sp (car specs)))
       (and (build-typed-s-one work (at sp 0) (at sp 1) (at sp 2) req-simd)
            (build-typed-s-loop work (cdr specs) req-simd)))))
+
+;; Prototype lines of a compiler-emitted leaf header with `void *` slices, so C passes struct pointers directly.
+(def- leaf-proto-lines ((lines (list str)) (acc (list str))) -> str
+  (cond
+    ((null lines) (bytes-concat (reverse acc)))
+    ((s/starts-with (car lines) "int64_t ")
+     (leaf-proto-lines (cdr lines) (cons "\n" (cons (s/replace-all (car lines) "uint8_t *" "void *") acc))))
+    (t (leaf-proto-lines (cdr lines) acc))))
+
+;; Concatenated prototypes of the leaf headers `stems` in WORKDIR.
+(def- leaf-protos ((work str) (stems (list str)) (acc str)) -> str !fs-ro
+  (if (null stems) acc
+    (leaf-protos work (cdr stems)
+      (cat acc (leaf-proto-lines (s/split-lines (read-file (cat work "/" (car stems) ".h"))) nil)))))
+
+;; Requires every struct offset and size compiled into the standalone Typed Alien-S modules to equal the ABI tables.
+;; The exact totals stop a rename from silently dropping a field out of the check: 208 matched, and 40 padding or
+;; split-array words without a C member of their own.
+(def- check-leaf-layouts ((work str) (idx (map str str)) (specs (list (vec str))) (n i64) (u i64)) -> bool (!fs-ro !io)
+  (if (null specs)
+    (let ((msg (cat "matched=" (str n) " unmatched=" (str u))))
+      (if (and (fx= n 208) (fx= u 40)) (progn (print (cat "ABI-LEAF-LAYOUT PASS " msg " drift=0")) t)
+        (progn (print-err (cat "FAIL: ABI leaf layout totals changed: " msg)) nil)))
+    (let ((r (abi/leaf-layout-drift idx (s/split-lines (read-file (cat work "/" (at (car specs) 1) ".h"))))))
+      (if (equal (at r 2) "") (check-leaf-layouts work idx (cdr specs) (fx+ n (at r 0)) (fx+ u (at r 1)))
+        (progn (print-err (cat "FAIL: ABI layout drift in " (at (car specs) 0) ": " (str (at r 2)))) nil)))))
+
+;; Renders every C view into WORKDIR: the kabi_*.aln ABI headers and the prototypes of the standalone Typed
+;; Alien-S modules, taken from the compiler's own --emit-header output.
+(def- build-abi-headers ((work str)) -> bool (!fs-ro !fs)
+  (progn
+    (abi/emit-abi-headers work)
+    (write-file (cat work "/files_leaves.h")
+      (leaf-protos work (list "capstone-ufiles-store-s" "capstone-ufiles-mount-s" "capstone-ufiles-rpc-s"
+                              "capstone-ufiles-v21-s")
+                   "#pragma once\n#include <stdint.h>\n"))
+    (write-file (cat work "/kernel_leaves.h")
+      (cat (leaf-protos work (list "capstone-kafs-s") "#pragma once\n#include <stdint.h>\n")
+           "#ifdef CAPSTONE_W1_TESTS\n"
+           (leaf-protos work (list "capstone-kt-w1-s" "capstone-kt-w2-s" "capstone-kt-w3-s" "capstone-kt-w3b-s"
+                                   "capstone-kt-afs-ops-s" "capstone-kt-afs-v21-s" "capstone-kt-afs-auth-s"
+                                   "capstone-kt-afs-drv-s" "capstone-kt-afs-smp-s")
+                        "")
+           "#endif\n"))
+    t))
 
 ;; Build and dual-arch MIR-verify all standalone Typed Alien-S modules linked into cap_files.elf, k_kdomain.o, and test kernels.
 (def- build-typed-s-mods ((work str) (req-simd bool)) -> bool (!fs-ro !fs !io !exec)
@@ -2130,8 +2212,8 @@
       ((not (sh/sys-which "timeout")) (print "[SKIP] unified build: timeout not found") 77)
       ((and (build-leaves work)
             (report-gate work "build/alien-ir-verify" t)
-            (run-ok (list cc "-m64" "-c" (src "user_start.S") "-o" (cat work "/user_start.o")) 120)
-            (run-ok (list cc "-m64" "-c" (src "user_fpu.S") "-o" (cat work "/user_fpu.o")) 120)
+            (entry/emit-user-start-obj (cat work "/user_start.o"))
+            (entry/emit-user-fpu-obj (cat work "/user_fpu.o"))
             (run-ok (list as "--64" "-I" work "-o" (cat work "/capstone-uprog-leaves.o") (cat work "/capstone-uprog-leaves.S"))
                     120)
             (build-user work ld (user-kinds) 0)
@@ -2146,6 +2228,8 @@
                     120)
             (check-zero-simd-target (cat work "/capstone-fs-cabi.o") "" "fs.cabi" t req-simd)
             (build-typed-s-mods work req-simd)
+            (check-leaf-layouts work (abi/leaf-layout-index) (typed-s-specs) 0 0)
+            (build-abi-headers work)
             (run-ok (list "build/alien-run" "--lib-dir" "lib" "tools/os_capstone_pack.aln"
                           "--emit-policy-header" (cat work "/capstone_policy_tables.h"))
                     120)

@@ -4,7 +4,7 @@
 ;;; examples/alien_os/smp_net_x64/net_emit.aln (scheduler core, LAPIC/IPI and TLB shootdown) by build_unified.aln.
 ;;; The leaves added here cover W^X user page tables, ELF64 header policy, attenuated cross-domain capability
 ;;; grants, IPC descriptor receive, virtqueues, the virtio-mmio v2 block and net drivers and the IOAPIC.
-;;; Layout constants (`K-...`) mirror unified.h and unified_abi.h; xa-sn-subst expands them.
+;;; Layout constants (`K-...`) mirror kabi_spec.aln; xa-sn-subst expands them.
 
 ;; Layout constants of the unified leaves, appended to the shared smp_net table (scheduler, LAPIC).
 (def xa-uk-consts ()

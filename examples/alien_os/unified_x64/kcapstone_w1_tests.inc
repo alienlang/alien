@@ -3,47 +3,6 @@
  * Typed Alien-S (capstone_kt_w1_s.aln); C retains only cross-file helpers, locks/atomics, and
  * single-shot syscall dispatch. */
 
-extern i64 kt_w1_mem_op(i64 op, u8 *buf, i64 blen, i64 a0);
-extern i64 kt_w1_ticket_op(u8 *ctx, i64 clen, u8 *tkt, i64 tlen, const u8 *fown, i64 flen,
-                           const u8 *down, i64 dlen, i64 now_ns, i64 next_tok);
-extern i64 kt_w1_step(u8 *ctx, i64 clen, u8 *doms, i64 dlen, const u8 *st, i64 stlen, const u8 *kcs,
-                      i64 kcslen);
-
-struct kt_w1_ctx {
-  u64 pc, mode;
-  i64 rc;
-  u64 out1, out2, out3;
-  u64 a0, a1, a2, a3, a4, a5;
-  u64 r[24];
-  u8 str_buf[160];
-  u8 ring[528];
-  u8 ent[32];
-  u8 out_ent[32];
-  u8 buf[128];
-};
-
-_Static_assert(
-    sizeof(struct kt_w1_ctx) == 1168 && offsetof(struct kt_w1_ctx, rc) == 16 &&
-        offsetof(struct kt_w1_ctx, a0) == 48 && offsetof(struct kt_w1_ctx, r) == 96 &&
-        offsetof(struct kt_w1_ctx, str_buf) == 288 && offsetof(struct kt_w1_ctx, ring) == 448 &&
-        offsetof(struct kt_w1_ctx, ent) == 976 && offsetof(struct kt_w1_ctx, out_ent) == 1008 &&
-        offsetof(struct kt_w1_ctx, buf) == 1040 && sizeof(struct cap_ipc_env) == 72 &&
-        sizeof(struct svc_ready_obs) == 104 && offsetof(struct svc_ready_obs, deps) == 8 &&
-        sizeof(struct reply_ticket) == 208 &&
-        offsetof(struct reply_ticket, req_prov_pending) == 72 &&
-        offsetof(struct reply_ticket, pending_obj_cls) == 73 && sizeof(struct dom) == 1256 &&
-        offsetof(struct dom, used) == 72 && offsetof(struct dom, end) == 80 &&
-        offsetof(struct dom, exit_code) == 84 && offsetof(struct dom, quarantined) == 396 &&
-        offsetof(struct dom, dom_gen) == 400 && offsetof(struct dom, ready_ver) == 408 &&
-        offsetof(struct dom, dom_sinks_ceil) == 432 && offsetof(struct dom, ring32) == 456 &&
-        offsetof(struct kcap_state, aosu1_svn) == 32 &&
-        offsetof(struct kcap_state, multi_caller) == 48 && ST_LEN == 8192 && ST_DOM(1) == 256 &&
-        D_STATE == 0 && CAP_BLK == 2 && BLK_OP_STATUS == 2 && AOS_EAGAIN == -11 &&
-        SYS_MEM_UNMAP == 1 && REPLY_TICKET_SHARED == 56u && REPLY_TICKET_QUOTA == 8u &&
-        G_POOL_FRAMES == 4096u && G_DMA_USER_FRAMES == 768u && U_MOVE == 0x40180000ull &&
-        U_DMA == 0x40190000ull,
-    "kt_w1_ctx/dom/kcap_state/reply_ticket ABI mismatch with capstone_kt_w1_s.aln");
-
 static u64 test_count_free_locked(i64 kind) {
   u64 rf = spin_lock_irqsave(&frame_lock);
   u64 n = (u64)(kind == 0 ? kt_w1_mem_op(0, frame_owner, sizeof frame_owner, G_POOL_FRAMES)

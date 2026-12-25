@@ -1,0 +1,338 @@
+;;; examples/alien_os/unified_x64/kabi_spec.aln -- Single source of truth for the unified_x64 ABI
+;;; constants and layouts, and the renderer of the C views that the remaining effect-loop C units
+;;; compile against. build_unified.aln renders the views into WORKDIR (nothing generated is checked in):
+;;;   unified_abi.h  guest layout, the stable Layer-0 syscall ABI (kernel, Ring-3 programs and the
+;;;                  `--target x86-64-alienos` PAL), the Capstone IPC registry and syscall structs
+;;;   kernel_abi.h   Ring-0 constants, state layouts, objects and prototypes (kabi_kernel.aln)
+;;;   files_abi.h    Ring-3 AlienFS service layouts and prototypes (kabi_files.aln)
+;;;   policy_abi.h   layout locks over the generated capstone_policy_tables.h
+;;; Every struct row pins its size and every field its offset: the renderer emits one _Static_assert per
+;;; struct covering all of them, and kabi_pins.aln pins the constant values, so a C view that drifts from the
+;;; emitters or the Alien-S leaves fails to compile.
+;;; The views carry what C still uses plus the registry; constants that only .aln code spells (virtio-mmio register
+;;; offsets, queue and mailbox lengths, the TSS selector, the guest MAC) live with that code.
+;;; Typed Alien-S `struct-layout` / `--emit-struct-defs` cannot emit these yet (no array fields).
+;;;
+;;; SYSCALL convention: RAX = number, arguments in RDI, RSI, RDX, R10, R8, R9; RCX and R11 are clobbered.
+;;; RAX returns a non-negative result or a negative AOS_E* error. IPC receive also returns the sender in
+;;; RDX and the moved-page address (0 when none) in R8. All capability arguments are CapTable slot
+;;; indices. At entry a domain gets RDI/RSI/RDX = spawn arguments, R9 = AOS_HW_* bits, RSP = U_STACK_TOP.
+
+(module kabi_spec
+  (import kabi_files :as fl)
+  (import kabi_kernel :as kn)
+  (import kabi_pins :as p)
+  (import kabi_render :as r)
+  (export abi-const emit-abi-headers leaf-layout-index leaf-layout-drift)
+
+  ;; Guest layout shared by the kernel, its Alien-S leaves (kernel_emit.aln K- constants) and the kvm_unified
+  ;; VMM: guest-physical map, devices, scheduler table and trap frame.
+  (def- hw-consts () -> (list (list str))
+    '(
+    ;; Guest physical map (identity-mapped by the kernel)
+    ("G_RAM_SIZE" "0x4000000ull")  ;; 64 MiB
+    ("G_AP_TRAMP" "0x8000ull")  ;; SIPI vector 0x08
+    ("G_PVH_INFO" "0x6000ull") ("G_BOOT_INFO" "0x6200ull") ("G_BOOT_INFO_FLAG_CAPSTONE" "1u")
+    ("G_BOOT_INFO_FLAG_FLOOR" "2u") ("G_BOOT_INFO_FLAG_TPM" "4u") ("G_PVH_END" "0x7000ull")
+    ("G_POOL" "0x1000000ull")  ;; 4096 frames for page tables and user pages
+    ("G_POOL_FRAMES" "4096u")
+    ("G_DMA" "0x2000000ull")  ;; four strictly disjoint per-device DMA apertures (0x3D9000 < 0x400000)
+    ;; 1. VirtIO-Blk aperture: [+0x000000, +0x344000)
+    ("G_DMA_BLKQ" "(G_DMA + 0x000000ull)")  ;; 4 KiB virtqueue region
+    ("G_DMA_STAGE" "(G_DMA + 0x001000ull)")  ;; 256 KiB kernel ELF/boot staging buffer
+    ("G_DMA_STAGE_LEN" "0x40000ull")
+    ("G_DMA_R3_BOUNCE" "(G_DMA + 0x041000ull)")  ;; 4 KiB kernel-owned Region-3 DMA write bounce page
+    ("G_DMA_USER" "(G_DMA + 0x044000ull)")  ;; 3 MiB pinned frames handed to domains (ends +0x344000)
+    ("G_DMA_USER_FRAMES" "768u")
+    ;; 2. VirtIO-Net aperture: [+0x344000, +0x385000)
+    ("G_DMA_NETQ" "(G_DMA + 0x344000ull)")  ;; dedicated 4 KiB virtqueue page
+    ("G_DMA_NETRX" "(G_DMA_NETQ + 0x000ull)")
+    ("G_DMA_NET_POOL" "(G_DMA + 0x345000ull)")  ;; 256 KiB kernel-owned NIC pool (64 x 4 KiB, ends +0x385000)
+    ("G_DMA_NET_POOL_FRAMES" "64u")
+    ;; 3. VirtIO-GPU aperture: [+0x385000, +0x3D7000)
+    ("G_DMA_GPU_CMD" "(G_DMA + 0x386000ull)")  ;; 2 KiB command buffer
+    ("G_DMA_GPU_FB" "(G_DMA + 0x387000ull)")  ;; 256 KiB client/scanout FB (ends +0x3C7000)
+    ("G_DMA_GPU_OVL" "(G_DMA + 0x3C7000ull)")  ;; 64 KiB kernel trusted overlay band (ends +0x3D7000)
+    ;; 4. VirtIO-Input aperture: [+0x3D7000, +0x3D9000)
+    ("G_DMA_INP_EVT" "(G_DMA + 0x3D8000ull)")  ;; 4 KiB event buffer (ends +0x3D9000)
+    ("G_VNET_MMIO" "0xd0000000ull") ("G_VBLK_MMIO" "0xd0001000ull") ("G_VGPU_MMIO" "0xd0002000ull")
+    ("G_VINP_MMIO" "0xd0003000ull") ("G_VDEV_MMIO_SIZE" "0x200ull") ("G_FLOOR_MMIO" "0xd0004000ull")
+    ("G_FLOOR_MMIO_SIZE" "0x100ull") ("G_TPM_CRB_MMIO" "0xd0005000ull") ("G_TPM_CRB_SIZE" "0x1000ull")
+    ("TPM_CRB_DATA_BUFFER_SIZE" "3968u") ("FLOOR_REG_CUR_SVN" "0x08u") ("FLOOR_REG_STATUS" "0x0cu")
+    ("FLOOR_REG_ADVANCE" "0x10u") ("FLOOR_STATUS_OK" "0u")
+    ;; Interrupt controllers and the NMI/#MC shutdown port
+    ("G_IOAPIC" "0xfec00000ull") ("G_LAPIC" "0xfee00000ull") ("G_SHUTDOWN_PORT" "0x604")
+    ("G_SHUTDOWN_NMI" "0x2002")
+    ;; IOAPIC pins and interrupt vectors
+    ("GSI_BLK" "16") ("GSI_NET" "17") ("GSI_GPU" "18") ("GSI_INP" "19") ("MAX_CPUS" "4") ("VEC_TIMER" "0x30")
+    ("VEC_SHOOT" "0x40") ("VEC_KICK" "0x41") ("VEC_BLK" "0x50") ("VEC_NET" "0x51") ("VEC_GPU" "0x52")
+    ("VEC_INP" "0x53")
+    ("VEC_SYSCALL" "0x80")  ;; pseudo vector recorded in SYSCALL frames
+    ("VEC_SPURIOUS" "0xff")
+    ;; VirtIO-GPU 2D (320x200 ARGB8888, rows 168..199 reserved for kernel trusted overlay)
+    ("VGPU_W" "320u") ("VGPU_H" "200u") ("VGPU_CLIENT_H" "168u") ("VGPU_OVL_H" "(VGPU_H - VGPU_CLIENT_H)")
+    ;; 32-slot capability flags (virtio_gpu_input.aln)
+    ("CAP32_LEN" "1024") ("CAP32_FLAG_LIVE" "1u") ("CAP32_FLAG_ONESHOT" "2u")
+    ;; Virtqueue region (kernel_emit.aln vq_* leaves): 8 entries per queue
+    ("VQ_N" "8") ("VQ_USED" "256")
+    ;; virtio-mmio v2 registers
+    ("VIRTIO_NET_HDR_SIZE" "12")
+    ;; Scheduler table (sched_* leaves shared with smp_net_x64/net_emit.aln)
+    ("ST_LEN" "8192") ("ST_ND" "16") ("ST_STOP" "6144") ("D_STATE" "0") ("D_CTX" "80") ("P_CUR" "0")
+    ("P_CR2" "40") ("DS_RUNNABLE" "1") ("DS_RUNNING" "2") ("DS_BLOCKED" "4") ("DS_DYING" "6")
+    ;; Trap frame: 22 quadwords (r15..rax, vector, error, rip, cs, rflags, rsp, ss)
+    ("CTX_BYTES" "176") ("F_R15" "0") ("F_R14" "1") ("F_R13" "2") ("F_R12" "3") ("F_R11" "4") ("F_R10" "5")
+    ("F_R9" "6") ("F_R8" "7") ("F_RBP" "8") ("F_RDI" "9") ("F_RSI" "10") ("F_RDX" "11") ("F_RCX" "12")
+    ("F_RBX" "13") ("F_RAX" "14") ("F_VEC" "15") ("F_ERR" "16") ("F_RIP" "17") ("F_CS" "18") ("F_RFLAGS" "19")
+    ("F_RSP" "20") ("F_SS" "21")
+    ;; Selectors (SYSCALL/SYSRET layout: STAR = 0x23 << 48 | 0x18 << 32)
+    ("USEL_DATA" "0x2b") ("USEL_CODE" "0x33")))
+
+  ;; The stable Layer-0 syscall ABI: numbers, errors, rights, well-known slots and the user address window.
+  (def- syscall-consts () -> (list (list str))
+    '(
+    ;; Syscall numbers 0..19
+    ("SYS_MEM_ALLOC_PAGES" "0")  ;; (va, npages) map zeroed RW/NX frames in [U_HEAP, U_HEAP_END) -> npages
+    ("SYS_MEM_UNMAP" "1")  ;; (va, npages) unmap heap or received U_MOVE pages -> npages (EBUSY: undelivered)
+    ("SYS_DMA_ALLOC_PINNED" "2")  ;; (dma_cap, va) map one pinned DMA-aperture frame in [U_DMA, U_DMA_END) -> 0
+    ("SYS_CAP_DERIVE" "3")  ;; (src_slot, dst_slot, rights_mask) attenuated copy (needs GRANT) -> rights
+    ("SYS_CAP_REVOKE" "4")  ;; (slot) drop the slot; as object owner bump the epoch (revoke-all) -> 0
+    ("SYS_CAP_INSPECT" "5")  ;; (slot) -> (object_id << 32) | rights
+    ("SYS_IPC_SEND_MOVE" "6")  ;; (dst_cap, msg, page_va) send a word, optionally moving one heap page -> 0
+    ("SYS_IPC_RECV" "7")  ;; (self_cap) non-blocking -> msg (RDX = sender, R8 = moved page VA)
+    ("SYS_IPC_WAIT" "8")  ;; (self_cap) blocking receive, same results as SYS_IPC_RECV
+    ("SYS_DOMAIN_SPAWN" "9")  ;; (spawn_cap, image_index, cap_mask) spawn from the in-memory image table -> dom
+    ("SYS_DOMAIN_KILL" "10")  ;; (dom_cap) kill the domain named by a capability holding AOS_R_KILL -> 0
+    ("SYS_IRQ_REGISTER" "11")  ;; (irq_cap) bind the device IRQ to the caller and unmask it -> 0
+    ("SYS_IRQ_ACK" "12")  ;; (irq_cap) acknowledge: unmask the IOAPIC pin again -> 0
+    ("SYS_CLOCK_NS" "13")  ;; () monotonic nanoseconds since boot
+    ("SYS_YIELD" "14")  ;; () give up the rest of the quantum -> 0
+    ("SYS_CONSOLE_WRITE" "15")  ;; (console_cap, va, len <= 256) -> len
+    ("SYS_EXIT" "16")  ;; (code) never returns
+    ("SYS_IRQ_WAIT" "17")  ;; (irq_cap) block until an interrupt is pending -> pending count consumed
+    ("SYS_DOMAIN_SPAWN_ELF" "18")  ;; (spawn_cap, sector, byte_len, cap_mask) load an ELF64 from VirtIO-Blk -> dom
+    ("SYS_BLK_IO" "19")  ;; (dev_cap, op, arg, va) VirtIO block or net I/O on a pinned DMA page
+    ("SYS_CAP32_OP" "20")  ;; Capstone Cap32 / consent-ticket / SpaceEpoch control
+    ("SYS_GPU_COMMIT" "21")  ;; (gpu_cap, band, rect_xy, rect_wh, buf_va) -> i64
+    ("SYS_INP_RECV" "22")  ;; (inp_cap, out_va, flags) -> i64
+    ("SYS_DOM_IDENT" "23")  ;; (out_va) -> i64
+    ("SYS_FLOOR_OP" "24")  ;; (floor_cap, op) -> (RAX: i64, RDX: OutcomeCode)
+    ("SYS_DOMAIN_SPAWN_CERT" "25")  ;; (spawn_cap, dom_id) -> (slot_idx << 52) | dom_gen
+    ("SYS_SVC_READY" "26")  ;; (dep_obs_va, store_gen) -> ready_ver
+    ("SYS_KEYSTORE_OP" "27")  ;; (ks_cap, op, arg1, arg2, buf_va, buf_len) -> (RAX: i64, RDX: OutcomeCode)
+    ("SYS_COUNT" "28")
+    ;; SYS_BLK_IO operations (the capability's object selects the block or net device)
+    ("BLK_OP_READ" "0")  ;; arg = sector: read 4 KiB into the pinned page at va (asynchronous)
+    ("BLK_OP_WRITE" "1")  ;; arg = sector: write 4 KiB from the pinned page at va (asynchronous)
+    ("BLK_OP_STATUS" "2")  ;; -> 1 done, AOS_EAGAIN pending, AOS_EIO device error
+    ("NET_OP_RX_POST" "3")  ;; arg = buffer bytes (1526..4096): post the pinned page as the receive buffer
+    ("NET_OP_TX" "4")  ;; arg = bytes (26..1526: 12-byte virtio_net_hdr + frame): transmit the pinned page
+    ("NET_OP_RX_POLL" "5")  ;; -> received bytes (header + frame) or AOS_EAGAIN
+    ("BLK_OP_FLUSH" "6")  ;; VirtIO-Blk flush (fdatasync)
+    ("NET_OP_TX_IDX" "7")  ;; Capstone kernel-pool NIC TX slot submission
+    ("NET_OP_RX_IDX" "8")  ;; Capstone kernel-pool NIC RX slot submission
+    ("BLK_OP_INIT" "9")  ;; Capstone post-reset VirtIO-Blk bring-up + VIRTIO_BLK_F_FLUSH
+    ;; Errors
+    ("AOS_EPERM" "-1") ("AOS_EAGAIN" "-11") ("AOS_ENOMEM" "-12") ("AOS_EFAULT" "-14") ("AOS_EBUSY" "-16")
+    ("AOS_EINVAL" "-22") ("AOS_ENOSYS" "-38") ("AOS_ENOEXEC" "-8") ("AOS_EIO" "-5")
+    ("AOS_ERR_MOVED" "-116")  ;; linear page already moved away (tombstone)
+    ("AOS_ESTALE" "-117")  ;; dead/respawned dom_gen, stale ticket, or epoch drift
+    ("AOS_EREVOKED" "-118")  ;; burned/revoked Cap32 or expired/cancelled ticket
+    ("AOS_ETPM_FAULT" "-119")  ;; TPM CRB transport/timeout/dirsync fault
+    ("AOS_ETPM_TAMPER" "-120")  ;; TPM HMAC/policy/prefix-lattice tamper
+    ("AOS_EAOSK_STALE" "-121")  ;; stale SVN, AOSK anchor, or reservation
+    ("AOS_EPQ_SIG" "-122")  ;; post-quantum Stage-1 signature failure
+    ("AOS_EKEY_SEALED" "-123")  ;; TPM_H_SEED sealed after PCR 12 closure
+    ;; Capability rights (CapSlot.rights)
+    ("AOS_R_USE" "1") ("AOS_R_WRITE" "2") ("AOS_R_SEND" "4") ("AOS_R_RECV" "8") ("AOS_R_KILL" "16")
+    ("AOS_R_GRANT" "32")
+    ;; Well-known CapTable slots (cap_mask bit k grants slot k at spawn)
+    ("CAP_CONSOLE" "0") ("CAP_SPAWN" "1") ("CAP_BLK" "2") ("CAP_NET" "3") ("CAP_IRQ_BLK" "4")
+    ("CAP_IRQ_NET" "5") ("CAP_DMA" "6") ("CAP_SHARED" "7")
+    ("CAP_SELF" "8")  ;; own endpoint: RECV
+    ("CAP_PARENT" "9")  ;; parent (or shell-chosen peer) endpoint: SEND
+    ("CAP_CHILD" "10")  ;; last spawned child: SEND | KILL
+    ("CAP_GPU" "11")  ;; VirtIO-GPU 2D capability (display TCB)
+    ("CAP_INP" "12")  ;; VirtIO-Input capability (display TCB)
+    ("CAP_FLOOR" "13")  ;; FloorPort anti-rollback capability (init)
+    ("CAP_KEYSTORE" "14")  ;; KeystoreCap broker capability (init / files)
+    ("CAP_SLOTS" "32")
+    ;; Feature bits passed in R9 at entry
+    ("AOS_HW_AVX" "1") ("AOS_HW_XSAVE" "2")
+    ;; User address window: one 2 MiB leaf page table at 1 GiB
+    ("U_LO" "0x40000000ull")
+    ("U_ELF_HI" "0x40100000ull")  ;; PT_LOAD segments must lie in [U_LO, U_ELF_HI)
+    ("U_CTRL" "0x40080000ull")  ;; first data page of the test programs (counters, results)
+    ("U_HEAP" "0x40100000ull") ("U_HEAP_END" "0x40180000ull")
+    ("U_MOVE" "0x40180000ull")  ;; moved IPC pages arrive in 16 slots here
+    ("U_MOVE_END" "0x40190000ull") ("U_DMA" "0x40190000ull") ("U_DMA_END" "0x401a0000ull")
+    ("U_SHARED" "0x401a0000ull")  ;; the shootdown probe page
+    ("U_STACK_LO" "0x401fc000ull")  ;; 16 KiB zeroed stack
+    ("U_STACK_TOP" "0x40200000ull") ("U_HI" "0x40200000ull")))
+
+  ;; Capstone domain IDs, service endpoints, outcomes, SYS_CAP32_OP / SYS_KEYSTORE_OP operations, wire errors
+  ;; and the closed service opcode registry.
+  (def- ipc-consts () -> (list (list str))
+    '(
+    ;; Canonical Policy Domain IDs (Section 2.1)
+    ("DOM_KERNEL" "1u") ("DOM_INIT" "2u") ("DOM_FILES" "3u") ("DOM_ALIEN_PIC" "6u") ("DOM_PROBE" "9u")
+    ("DOM_ALIEN_AI" "13u") ("DOM_DISPLAY" "14u") ("DOM_BLK_DRV" "40u") ("DOM_NIC_DRV" "46u")
+    ;; Kernel-provisioned service endpoint CapTable slots (16..31)
+    ("CAP_EP_BLK_DRV" "16u") ("CAP_EP_FILES" "17u") ("CAP_EP_DISPLAY" "18u") ("CAP_EP_NETBROKER" "20u")
+    ;; Typed OutcomeCode (Section 4.3)
+    ("OUTCOME_CLEAN_NONE" "0u") ("OUTCOME_COMMITTED" "1u") ("OUTCOME_SPENT_INDETERMINATE" "2u")
+    ("OUTCOME_ISSUED_INDETERMINATE" "3u")
+    ;; SYS_FLOOR_OP operations
+    ("FLOOR_OP_ADVANCE" "1u")
+    ;; SYS_CAP32_OP operations (Section 4.1)
+    ("CAP32_OP_TICKET_CREATE" "0u") ("CAP32_OP_MINT" "1u") ("CAP32_OP_REVOKE" "2u")
+    ("CAP32_OP_SNAPSHOT_EGRESS" "3u") ("CAP32_OP_SPACE_MUT_BEGIN" "4u") ("CAP32_OP_SPACE_MUT_END" "5u")
+    ("CAP32_OP_SPACE_MUT_RECOVER" "6u") ("CAP32_OP_SNAPSHOT_SPACE_EPOCH" "7u")
+    ("CAP32_OP_STORE_FENCE" "8u")  ;; Files only: latch the kernel store fence (all Spaces odd + needs-reconcile)
+    ("CAP32_OP_TICKET_PROV" "9u")  ;; Files only: kernel-authenticated admission snapshot of a live client ticket
+    ("CAP32_OP_POLICY_INFO" "10u")  ;; Files only: signed AOSP1 / AOSBS1 digests and policy version
+    ;; Files only: BEGIN of a ticketed client publication (aux = struct afs_mut_plan VA)
+    ("CAP32_OP_SPACE_MUT_PLAN" "11u")
+    ;; SPACE_MUT_BEGIN / END / RECOVER Space-set form: arg = CAP32_SPACE_SET | (bit sid for sid in 1..3). BEGIN
+    ;; is the maintenance reservation (aux 0: mount repair, compaction); a client mutation reserves through
+    ;; SPACE_MUT_PLAN. END takes the committed AOSB.sb_seq in aux (0 = clean abort).
+    ("CAP32_SPACE_SET" "0x100u") ("CAP32_SPACES_ALL" "(CAP32_SPACE_SET | 14u)")
+    ;; Files reply policy descriptor (R8 of a Files reply send): valid bit, opcode echo, effective class,
+    ;; foreign origin and object_sinks & grant_sinks folded over the whole visible projection. Zero on error
+    ;; replies and non-read opcodes.
+    ("AFS_DESC_VALID" "(1ull << 63)")
+    ;; Canonical 28-code wire IPC error registry (1-based index into lib/os/sys.aln err-codes)
+    ("CAP_ERR_OK" "0u") ("CAP_ERR_ARG" "1u") ("CAP_ERR_RIGHTS" "3u") ("CAP_ERR_REVOKED" "4u")
+    ("CAP_ERR_STALE" "5u") ("CAP_ERR_STATE" "7u") ("CAP_ERR_PERM" "9u") ("CAP_ERR_ENOENT" "10u")
+    ("CAP_ERR_EXIST" "11u") ("CAP_ERR_QUOTA" "13u") ("CAP_ERR_RO" "14u") ("CAP_ERR_DST" "16u")
+    ("CAP_ERR_SIZE" "17u") ("CAP_ERR_LIMIT" "18u") ("CAP_ERR_NOSYS" "19u") ("CAP_ERR_CORRUPT" "21u")
+    ("CAP_ERR_DEV_FAULT" "24u") ("CAP_ERR_DEV_TIMEOUT" "25u") ("CAP_ERR_NET_RESET" "26u")
+    ("CAP_ERR_NET_TIMEOUT" "27u") ("CAP_ERR_NET_PROTO" "28u")
+    ;; Closed service opcode registry (Section 4.2)
+    ("OP_BLK_PING" "0x00ffu") ("OP_FS_STAT" "0x0100u") ("OP_FS_READ" "0x0101u") ("OP_FS_CREATE" "0x0102u")
+    ("OP_FS_WRITE" "0x0103u") ("OP_FS_LIST" "0x0104u") ("OP_FS_BROKER_FETCH" "0x0105u")
+    ("OP_FS_PICKER_LIST" "0x0106u") ("OP_FS_DELETE" "0x0107u")
+    ("OP_FS_ATTACH_KEYSTORE" "0x0107u")  ;; V2.1 bootstrap only: DOM_INIT -> DOM_FILES while ready_ver == 0 (8 B cap)
+    ("OP_FS_SNAP_CREATE" "0x0108u") ("OP_FS_SNAP_DELETE" "0x0109u") ("OP_FS_SNAP_READ" "0x010au")
+    ("OP_UI_SUBMIT_DL" "0x0200u") ("OP_UI_CONSENT_REQ" "0x0201u") ("OP_UI_CONSENT_TICKET_NOTIFY" "0x0202u")
+    ("OP_UI_POLL_GESTURE" "0x0203u") ("OP_NET_UDP_DIAL_SEND" "0x0300u") ("OP_NET_CONSENT_UDP_SEND" "0x0301u")
+    ("OP_NET_RECV" "0x0302u") ("OP_BLK_READ_4K" "0x0400u") ("OP_BLK_WRITE_4K" "0x0401u")
+    ("OP_BLK_FLUSH" "0x0402u") ("OP_NIC_TX_RX_CTRL" "0x0403u")
+    ;; IPC msg word flags & bit helpers
+    ("IPC_MSG_IS_REPLY" "(1ull << 62)") ("IPC_FLAG_RAW_4K" "1u") ("IPC_FLAG_ONEWAY" "2u")
+    ;; Naturally aligned 72-byte moved-page IPC envelope header
+    ("CAP_IPC_MAGIC_LE" "0x3143504943534f41ull")  ;; "AOSCIPC1"
+    ;; Wave-2 SYS_CAP32_OP & SYS_INP_RECV naturally aligned ABI structs (Section 4.1)
+    ;; SYS_KEYSTORE_OP opcodes, masks and OutcomeCode returned in RDX (V2.1 Section 2.4)
+    ("KS_OP_COUNTER_READ" "1u") ("KS_OP_CAP_MINT" "3u") ("KS_OP_AOSK_RECONCILE" "5u")
+    ("KS_OP_AOSK_RESERVE" "6u") ("KS_OP_AOSK_SEAL_BLOCK" "7u") ("KS_OP_AOSK_UNSEAL_BLOCK" "8u")
+    ("KS_OP_AOSK_STAGE_ROOT" "9u") ("KS_OP_AOSK_COMMIT" "10u") ("KS_OP_AOSK_ABORT" "11u")
+    ("KS_OP_AOSK_GENESIS" "12u") ("KS_OP_MASK_INIT" "((1u << 1) | (1u << 2) | (1u << 3) | (1u << 4))")
+    ("KS_OP_MASK_R3" "0x3fe0u")  ;; bits 5..13: every Region-3 (AOSK) operation
+    ("KS_OP_MASK_ALL" "(KS_OP_MASK_INIT | KS_OP_MASK_R3)") ("BOOT_OK" "0u") ("BOOT_ERR_CLEAN" "1u")
+    ("BOOT_COMMITTED_REPAIR" "3u")))
+
+  ;; Boot info and the naturally aligned IPC / syscall structs: (name size (offset "C declaration") ...).
+  (def- ipc-structs () -> (list (list any))
+    '(
+    ("boot_info_cap" 88
+     (0 "uint8_t magic[8]")  ;; "AOSBI1\0\0"
+     (8 "uint32_t version")  ;; 1
+     (12 "uint32_t flags")  ;; bit 0 = capstone mode, bit 1 = floor_present
+     (16 "uint64_t kernel_size") (24 "uint8_t kernel_sha256[32]") (56 "uint64_t test_mode")
+     (64 "uint64_t floor_init_svn") (72 "uint64_t reserved[2]"))
+    ("afs_ticket_prov" 64 (0 "uint32_t caller_id") (4 "uint32_t space_id") (8 "uint64_t caller_gen")
+     (16 "uint64_t dom_hwm") (24 "uint64_t dom_fhwm") (32 "uint64_t dom_sinks_ceil") (40 "uint64_t space_epoch")
+     (48 "uint64_t store_gen") (56 "uint64_t grant_ver"))
+    ("afs_mut_plan" 176
+     (0 "uint64_t rtok")  ;; live mutation ticket addressed to this Files generation
+     (8 "uint64_t base_store_gen")  ;; committed AOSB.sb_seq the plan was built on (END must install base + 1)
+     (16 "uint32_t grant_ver")  ;; signed policy version Files authorized against
+     (20 "uint16_t opcode")  ;; ticket opcode
+     (22 "uint8_t new_cls")  ;; published object class (create / write), else 0
+     (23 "uint8_t new_fgn")  ;; published foreign-origin flag (create / write), else 0
+     (24 "uint8_t new_sinks")  ;; published object sinks (create / write), else 0
+     (25 "uint8_t res0")
+     (26 "uint16_t rep_len")  ;; staged success reply payload length (<= 48)
+     (28 "uint32_t res1")
+     (32 "uint8_t req_digest[32]")  ;; sha256 of the request payload
+     (64 "uint8_t base_root[32]")  ;; committed Space-3 root the plan was built on (the kernel's retained root)
+     (96 "uint8_t new_root[32]")  ;; Space-3 root END installs (equal to base_root for snapshot operations)
+     (128 "uint8_t rep[48]"))  ;; staged success reply payload
+    ("afs_policy_info" 72 (0 "uint32_t version") (4 "uint32_t grants") (8 "uint8_t aosp1[32]")
+     (40 "uint8_t aosbs1[32]"))
+    ("dom_ident_dep" 24 (0 "uint32_t dep_dom_id") (4 "uint32_t res") (8 "uint64_t dep_dom_gen")
+     (16 "uint64_t dep_ready_ver"))
+    ("dom_ident_out" 136 (0 "uint64_t boot_id") (8 "uint64_t dom_id") (16 "uint64_t dom_gen")
+     (24 "uint64_t ready_ver") (32 "uint32_t dep_count") (36 "uint32_t res") (40 "struct dom_ident_dep deps[4]"))
+    ("svc_ready_obs" 104 (0 "uint32_t dep_count") (4 "uint32_t res") (8 "struct dom_ident_dep deps[4]"))
+    ("cap_ipc_env" 72 (0 "uint64_t magic") (8 "uint16_t version") (10 "uint16_t opcode")
+     (12 "uint16_t err_code") (14 "uint16_t flags") (16 "uint32_t src_dom_id") (20 "uint32_t reserved2")
+     (24 "uint64_t src_dom_gen") (32 "uint64_t cap32_handle") (40 "uint64_t arg0") (48 "uint64_t arg1")
+     (56 "uint64_t arg2") (64 "uint64_t arg3"))
+    ("consent_ticket_req" 120 (0 "uint32_t req_dom_id") (4 "uint32_t owner_dom_id") (8 "uint64_t req_dom_gen")
+     (16 "uint64_t space_id") (24 "uint64_t obj_id") (32 "uint64_t obj_ver") (40 "uint64_t expiry_ms")
+     (48 "uint64_t presented_egress_epoch") (56 "uint32_t obj_meta_epoch") (60 "uint32_t sink")
+     (64 "uint32_t dest_ip") (68 "uint16_t dest_port") (70 "uint16_t proto") (72 "uint32_t ev_m_gen")
+     (76 "uint32_t reserved") (80 "uint64_t picker_space_epoch") (88 "uint8_t photo_cid[32]"))
+    ("cap32_mint_req" 96 (0 "uint64_t ticket_id") (8 "uint32_t dst_dom_id") (12 "uint32_t obj_meta_epoch")
+     (16 "uint64_t dst_dom_gen") (24 "uint64_t space_id") (32 "uint64_t obj_id") (40 "uint64_t obj_ver")
+     (48 "uint64_t expiry_ms") (56 "uint32_t sink") (60 "uint32_t dest_ip") (64 "uint8_t photo_cid[32]"))
+    ("egress_snapshot" 32 (0 "uint64_t egress_epoch") (8 "uint32_t dest_ip") (12 "uint16_t dest_port")
+     (14 "uint16_t proto") (16 "uint32_t zone_mask") (20 "uint32_t max_req_bytes") (24 "uint32_t flags")
+     (28 "uint32_t ev_m_gen"))
+    ("cap_inp_event" 32 (0 "uint16_t type") (2 "uint16_t code") (4 "uint32_t value") (8 "uint64_t t_us")
+     (16 "uint64_t in_seq") (24 "uint64_t overflow_cnt"))))
+
+  ;; Wire bit-packing helpers of x64_fspol.o.
+  (def- ipc-protos () -> (list str)
+    (list "u64 afs_desc(u16 op, u32 cls, u32 foreign, u32 sinks)"
+          "u64 cap_msg_req_env(u16 op, u16 payload_len, u16 req_tag)"
+          "u64 cap_msg_rep_env(u16 op, u16 err_code, u16 payload_len, u16 req_tag)"
+          "u64 cap_msg_blk_raw_req(u16 op, u32 lba30)"
+          "u64 cap_msg_blk_rep(u16 op, u16 err_code, u32 raw_flag, u32 outcome)"))
+
+  ;; Exact integer value of a plain-literal ABI constant; traps on an unknown or non-literal name.
+  (def abi-const ((name str)) -> i64
+    (let ((v (r/lookup-int name (append (hw-consts) (append (syscall-consts) (ipc-consts))))))
+      (if (null v) (error (cat "kabi_spec: no integer ABI constant " name)) v)))
+
+  ;; C tag of every `struct-layout` in the standalone Typed Alien-S modules, keyed by its --emit-header name; `tag+N`
+  ;; marks a leaf struct that covers exactly the first N bytes of the C struct. `<struct>.<field>` keys name the C
+  ;; member behind a renamed leaf field.
+  (def- leaf-struct-names () -> (map str str)
+    (map "afsresv" "afs_resv" "afsmeta" "afs_meta" "afsfold" "afs_fold" "afsmutplanhdr" "afs_mut_plan+32"
+         "afsticketprov" "afs_ticket_prov" "c5policyrow" "cap_c5_policy_row" "w1ctx" "kt_w1_ctx+96" "w2ctx" "kt_w2_ctx+96"
+         "sbscanhdr" "sb_scan+40" "mtobjhdr" "afs_obj+16" "mtfloor" "afs_floor" "mtblobhdr" "afs_blob+16"
+         "mtblobhdr.blen" "len" "mtsnaphdr" "afs_snap+24" "mtspacehdr" "afs_space+88" "afsobjhdr" "afs_obj+16"
+         "afsfloor" "afs_floor" "afsblobhdr" "afs_blob+16" "afsblobhdr.blen" "len" "afssnaphdr" "afs_snap+24"
+         "afsspacehdr" "afs_space+88"))
+
+  ;; Size and offset index of every ABI struct, for leaf-layout-drift.
+  (def leaf-layout-index () -> (map str str)
+    (r/struct-index (append (ipc-structs) (append (kn/shared-structs) (fl/files-structs))) (map)))
+
+  ;; Cross-checks the `struct-layout` offsets and sizes of one compiler-emitted leaf header (`--emit-header`)
+  ;; against the ABI tables: #(matched unmatched first-drift). An unknown leaf struct is a drift.
+  (def leaf-layout-drift ((idx (map str str)) (lines (list str))) -> (vec any)
+    (r/leaf-drift lines (leaf-struct-names) idx 0 0))
+
+  ;; Shared C view of the guest layout, syscall ABI and IPC structs.
+  (def- unified-abi-h () -> str
+    (r/header "ALIENOS_UNIFIED_ABI_H"
+      (list "#include <stddef.h>\n#include <stdint.h>\n\n"
+            "typedef int64_t i64;\ntypedef uint64_t u64;\ntypedef uint32_t u32;\n"
+            "typedef uint16_t u16;\ntypedef uint8_t u8;\n\n"
+            (r/consts (hw-consts))
+            (r/macros '(("ST_DOM(d)" "((d) * 256)") ("ST_CPU(c)" "(4096 + (c) * 256)")))
+            (r/consts (syscall-consts)) (r/consts (ipc-consts)) (r/pins (p/shared-pins))
+            (r/structs (ipc-structs)) (r/protos (ipc-protos)))))
+
+  ;; Writes the four C views into `dir`.
+  (def emit-abi-headers ((dir str)) -> bool !fs
+    (progn
+      (write-file (cat dir "/unified_abi.h") (unified-abi-h))
+      (write-file (cat dir "/kernel_abi.h") (kn/kernel-abi-h))
+      (write-file (cat dir "/files_abi.h") (fl/files-abi-h))
+      (write-file (cat dir "/policy_abi.h") (kn/policy-abi-h))
+      t)))

@@ -1,6 +1,6 @@
 ;;; Pure-Alien KVM VM creator, guest RAM mapper, CPUID configurator, PVH loader, and BSP initializer.
 ;;; Runs strictly on the host main thread before vCPU/I/O pthreads launch; all Linux x86-64 KVM
-;;; ioctl numbers and struct layouts are compile-time _Static_assert verified in kvm_unified.c.
+;;; ioctl numbers and struct layouts are compile-time _Static_assert verified by kvm_uapi_locks.aln.
 
 (module kvm_unified_kvm
   (export KvmStartRes make-KvmStartRes KvmStartRes-rc KvmStartRes-stop-fd KvmStartRes-host-net-fd KvmStartRes-ctrl

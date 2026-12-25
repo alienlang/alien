@@ -1,6 +1,6 @@
 ;;; examples/alien_os/unified_x64/x64_kcap_emit.aln -- Pure-Alien EM_X86_64 Ring-0 object emitter
 ;;; for x64_kcap_shims.o (kcapstone.c release shims), x64_kks_shims.o / x64_kks_test_shims.o
-;;; (kkeystore.c shims), and x64_knb_shims.o / x64_knb_test_shims.o (knetbroker.c shims).
+;;; (keystore shims), and x64_knb_shims.o / x64_knb_test_shims.o (NetBroker shims).
 ;;; 0 SIMD/x87, 0 red-zone.
 
 (module x64_kcap_emit
@@ -419,17 +419,17 @@
       (a/write-elf-obj-ro out-path (str (at lnk 0)) "" (str (at lnk 1)) syms 2)))
 
   ;; ============================================================================
-  ;; 3. knetbroker.c shims (x64_knb_shims.o / x64_knb_test_shims.o)
+  ;; 3. NetBroker shims (x64_knb_shims.o / x64_knb_test_shims.o)
   ;; ============================================================================
-  ;; Release exports (3): nb_scrub_slot_mask, netbroker_ipc_in, netbroker_ctl
+  ;; Release exports (4): nb_scrub_slot_mask, netbroker_ipc_in, netbroker_ctl, nb_grant_cap_zones
   ;; Test exports (+3): nb_test_ctrl, nb_test_nic_state, nb_test_tx_hold_state
-  ;; Ext base eb = (if is-test 8 5):
+  ;; Ext base eb = (if is-test 9 6); g_nb_cfg is the last extern (index `cfg`):
   ;;   +0=memset +1=nb_run_fsm (+2=net_slot_lock +3=frame_lock +4=spin_lock
   ;;   +5=spin_lock_irqsave +6=spin_unlock_irqrestore +7=g_nb +8=knb5_op
   ;;   +9=knb_test_leaf_ctrl +10=kdev_dir)
 
-  ;; Emit release NetBroker shims (nb_scrub_slot_mask, netbroker_ipc_in, netbroker_ctl).
-  (def- knb-rel-fns ((eb i64)) -> (list any)
+  ;; Emit release NetBroker shims (nb_scrub_slot_mask, netbroker_ipc_in, netbroker_ctl, nb_grant_cap_zones).
+  (def- knb-rel-fns ((eb i64) (cfg i64)) -> (list any)
     (list
       ;; nb_scrub_slot_mask(rdi=mask)
       (a/lbl "nb_scrub_slot_mask")
@@ -465,7 +465,16 @@
                 72 199 68 36 40 0 0 0 0 72 199 68 36 48 0 0 0 0
                 137 255 72 131 199 10 72 137 230 49 210 49 201))
       (a/x-call-sym (fx+ eb 1))
-      (a/bs (list 72 131 196 56 195))))
+      (a/bs (list 72 131 196 56 195))
+
+      ;; nb_grant_cap_zones(rdi=i) -> cap_zones of signed net grant i, or 2 (public only) out of range.
+      ;; g_nb_cfg = #(CAP_NET_GRANTS, CAP_NET_GRANTS_LEN); 52-byte rows with cap_zones at +16.
+      (a/lbl "nb_grant_cap_zones")
+      (a/x-mov-imm (a/RAX) 2)
+      (a/x-ld64-rip (a/RCX) cfg 8) (a/x-cmp-rr (a/RDI) (a/RCX)) (a/x-jae "ngz_r")
+      (a/x-imul-rri (a/RDI) (a/RDI) 52) (a/x-ld64-rip (a/RCX) cfg 0) (a/x-add-rr (a/RCX) (a/RDI))
+      (a/x-ld32 (a/RAX) (a/RCX) 16)
+      (a/lbl "ngz_r") (a/x-ret)))
 
   ;; Emit test-only NetBroker shims (nb_test_ctrl, nb_test_nic_state, nb_test_tx_hold_state).
   (def- knb-test-fns ((eb i64)) -> (list any)
@@ -539,12 +548,12 @@
 
   ;; Emit x64_knb_shims.o (is-test=nil) or x64_knb_test_shims.o (is-test=t).
   (def emit-knb-shims-obj ((out-path str) (is-test bool)) -> bool !fs
-    (let* ((eb (if is-test 8 5))
-           (lnk (a/asm-link (a/x-concat (list (knb-rel-fns eb)
+    (let* ((eb (if is-test 9 6))
+           (lnk (a/asm-link (a/x-concat (list (knb-rel-fns eb (fx+ eb (if is-test 11 2)))
                                              (if is-test (knb-test-fns eb) nil)
                                              (list (a/lbl "nb_end"))))))
            (lbls (at lnk 2))
-           (exp-names (append (list "nb_scrub_slot_mask" "netbroker_ipc_in" "netbroker_ctl")
+           (exp-names (append (list "nb_scrub_slot_mask" "netbroker_ipc_in" "netbroker_ctl" "nb_grant_cap_zones")
                               (if is-test (list "nb_test_ctrl" "nb_test_nic_state" "nb_test_tx_hold_state") nil)
                               (list "nb_end")))
            (ext-rel (a/tag-syms (list "memset" "nb_run_fsm") nil))
@@ -554,5 +563,7 @@
                                          (list "knb5_op" "knb_test_leaf_ctrl" "kdev_dir"))))
            (syms (append (list (vec "" 0 0 0 0 0) (vec "" 0 3 2 0 0))
                          (a/fn-syms-from-lbls exp-names lbls nil)
-                         (a/build-ext-syms (if is-test (append ext-rel ext-tst) ext-rel) nil))))
+                         (a/build-ext-syms (append (if is-test (append ext-rel ext-tst) ext-rel)
+                                                   (a/tag-syms (list "g_nb_cfg") t))
+                                           nil))))
       (a/write-elf-obj-ro out-path (str (at lnk 0)) "" (str (at lnk 1)) syms 2))))

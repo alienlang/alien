@@ -563,7 +563,7 @@ section plumbing), `--allow-fp-simd`.
     full clobber set `x0..x18`.
   - **`(x64-syscall0 nr a0 a1 a2 a3 a4 a5) -> i64`** on `--target x86-64-none --allow-syscall`,
     scalar-only projection of the live AlienOS Ring-3 `syscall` ABI
-    ([`examples/alien_os/unified_x64/unified_abi.h`](../../../examples/alien_os/unified_x64/unified_abi.h#L4-L8) (lines 4-8)):
+    ([`examples/alien_os/unified_x64/kabi_spec.aln`](../../../examples/alien_os/unified_x64/kabi_spec.aln)):
     nr in `rax`, args in `rdi, rsi, rdx, r10, r8, r9`, returns `rax` (discarding secondary IPC outputs
     `rdx`/`r8`), full clobber set `rax, rdi, rsi, rdx, r10, r8, r9, rcx, r11`, omitted trailing args
     zero-filled. (Multi-return IPC projections remain a deferred follow-up via `let-mv`.)
@@ -693,9 +693,9 @@ and Ring-0 stack-pivot/wipe veneers
 ([`examples/alien_os/boot_stage1/stage1_kvm_entry.S`](../../../examples/alien_os/boot_stage1/stage1_kvm_entry.S) (lines 8-24),
 [`examples/alien_os/boot_stage1/stage1_kvm_entry.S`](../../../examples/alien_os/boot_stage1/stage1_kvm_entry.S) (lines 39-70)),
 bare LSTAR `syscall_entry` stack-switch trampolines, paranoid IST NMI/`#MC`/`#DB` vectors
-([`examples/alien_os/unified_x64/entry.S`](../../../examples/alien_os/unified_x64/entry.S) (lines 189-222)),
+([`examples/alien_os/unified_x64/x64_entry_emit.aln`](../../../examples/alien_os/unified_x64/x64_entry_emit.aln)),
 context-switch/rewritten-frame `trap_dispatch` veneers
-([`examples/alien_os/unified_x64/entry.S`](../../../examples/alien_os/unified_x64/entry.S) (lines 257-304)),
+([`examples/alien_os/unified_x64/x64_entry_emit.aln`](../../../examples/alien_os/unified_x64/x64_entry_emit.aln)),
 and AArch64 nested EL0 exception veneers
 ([`examples/alien_os/unified_a64/entry_a64.S`](../../../examples/alien_os/unified_a64/entry_a64.S) (lines 316-348)).
 
@@ -709,7 +709,7 @@ and AArch64 nested EL0 exception veneers
   - **Dedicated state-transfer ABI and ordered architectural effects:** To prevent register allocation,
     scheduling, or callees from corrupting the FP/vector state being saved or keeping values live across
     a restore (matching handwritten wrappers at
-    [`examples/alien_os/unified_x64/entry.S`](../../../examples/alien_os/unified_x64/entry.S) (lines 367-386)),
+    [`examples/alien_os/unified_x64/x64_entry_emit.aln`](../../../examples/alien_os/unified_x64/x64_entry_emit.aln)),
     `x64-fxsave64!`, `x64-fxrstor64!`, `x64-xsave64!`, and `x64-xrstor64!` are restricted strictly to
     **machine-level call-free, integer-only leaves** marked `(attrs fpu-state-transfer)` (zero FP/vector
     values or ops, and zero `call-leaf`, `extern-c`, `call-fn-ptr`, or compiler-inserted helper calls)

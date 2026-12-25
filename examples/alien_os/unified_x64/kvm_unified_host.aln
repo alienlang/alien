@@ -1,6 +1,6 @@
 ;;; Pure-Alien POSIX host I/O, locking, getrandom, and event-loop polling helpers for kvm_unified.
 ;;; Runs strictly on the host main thread; all Linux x86-64 UAPI constants and struct offsets are
-;;; compile-time _Static_assert verified in kvm_unified.c.
+;;; compile-time _Static_assert verified by kvm_uapi_locks.aln.
 
 (module kvm_unified_host
   (export

@@ -1,7 +1,7 @@
 ;;; Pure-Alien multi-threaded VMM coroutine host-effect executor, vCPU KVM_RUN loop,
 ;;; worker thread entry, VM bind, and VM shutdown for kvm_unified (--lib per-thread TC).
 ;;; All Linux x86-64 POSIX/KVM/UAPI constants and VmAttach offsets are compile-time
-;;; _Static_assert verified in kvm_unified.c.
+;;; _Static_assert verified by kvm_uapi_locks.aln.
 
 (module kvm_unified_vmm_exec
   (export vm-bind vm-finish vmm-exec worker-main vcpu-main)

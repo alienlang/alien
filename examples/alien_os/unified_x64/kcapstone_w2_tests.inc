@@ -3,53 +3,6 @@
  * Test logic, RPC/poll loops, struct scans, and per-mode FSMs live in freestanding MIR-verified
  * Typed Alien-S (capstone_kt_w2_s.aln); C retains only locks/atomics and primitive syscalls. */
 
-extern i64 kt_w2_mem_op(i64 op, u8 *buf, i64 blen, i64 a0, i64 a1);
-extern i64 kt_w2_step(u8 *ctx, i64 clen, u8 *pg, i64 pglen, const u8 *doms, i64 dlen, u8 *cap32,
-                      i64 c32len, const u8 *caps, i64 capslen, u8 *kcs, i64 kcslen);
-
-struct kt_w2_ctx {
-  u64 pc, mode;
-  i64 rc;
-  u64 out1, out2, out3;
-  u64 a0, a1, a2, a3, a4, a5;
-  u64 r[24];
-  u8 str_buf[192];
-  u8 pl[32];
-  u8 rx[256];
-  u8 eg[32];
-  u8 treq[120];
-  u8 mreq[96];
-  u8 cid[32];
-  u8 tbl[1024];
-  u64 sr[16];
-};
-
-_Static_assert(
-    sizeof(struct kt_w2_ctx) == 2200 && offsetof(struct kt_w2_ctx, rc) == 16 &&
-        offsetof(struct kt_w2_ctx, a0) == 48 && offsetof(struct kt_w2_ctx, r) == 96 &&
-        offsetof(struct kt_w2_ctx, str_buf) == 288 && offsetof(struct kt_w2_ctx, pl) == 480 &&
-        offsetof(struct kt_w2_ctx, rx) == 512 && offsetof(struct kt_w2_ctx, eg) == 768 &&
-        offsetof(struct kt_w2_ctx, treq) == 800 && offsetof(struct kt_w2_ctx, mreq) == 920 &&
-        offsetof(struct kt_w2_ctx, cid) == 1016 && offsetof(struct kt_w2_ctx, tbl) == 1048 &&
-        offsetof(struct kt_w2_ctx, sr) == 2072 && sizeof(struct cap_ipc_env) == 72 &&
-        offsetof(struct cap_ipc_env, arg3) == 64 && sizeof(struct egress_snapshot) == 32 &&
-        offsetof(struct egress_snapshot, ev_m_gen) == 28 &&
-        sizeof(struct consent_ticket_req) == 120 &&
-        offsetof(struct consent_ticket_req, picker_space_epoch) == 80 &&
-        offsetof(struct consent_ticket_req, photo_cid) == 88 &&
-        sizeof(struct cap32_mint_req) == 96 && offsetof(struct cap32_mint_req, photo_cid) == 64 &&
-        offsetof(struct dom, inp_wait) == 436 && offsetof(struct dom, inp_restarted) == 440 &&
-        offsetof(struct dom, inp_deadline_ns) == 448 && offsetof(struct cap_inp_event, type) == 0 &&
-        offsetof(struct cap_inp_event, code) == 2 && U_HEAP + 100ull * PG == 0x40164000ull &&
-        CAPS_DOM == 1024 && VGPU_W == 320u && VGPU_CLIENT_H == 168u && VGPU_OVL_H == 32u &&
-        CAP32_LEN == 1024 && OBJ_CONSENT == 9u && CAP32_FLAG_LIVE == 1u &&
-        CAP32_FLAG_ONESHOT == 2u && sizeof(struct consent_bind) == 112 &&
-        offsetof(struct kcap_state, ev_m_gen) == 184 &&
-        offsetof(struct kcap_state, live_egress_epoch) == 280 &&
-        offsetof(struct kcap_state, space_epoch) + 2 * sizeof(u64) == 304 &&
-        offsetof(struct kcap_state, space_needs_reconcile) + 2 == 322,
-    "kt_w2_ctx/dom/egress/consent/cap32 ABI mismatch with capstone_kt_w2_s.aln");
-
 _Noreturn void capstone_run_w2_test(u64 mode) {
   static struct kt_w2_ctx c;
   static u8 pg[4096];

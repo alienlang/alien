@@ -71,7 +71,7 @@ It then signals `nic_drv` via one-way `OP_NIC_TX_RX_CTRL`, verifies `"AOSRCPT1"`
 
 ## 4. Public ABI / Wire Contract & Error Semantics
 
-### 4.1 Layer-0 Syscall & Capability Extensions (`examples/alien_os/unified_x64/unified_abi.h`)
+### 4.1 Layer-0 Syscall & Capability Extensions (`examples/alien_os/unified_x64/kabi_spec.aln`)
 
 Preserves legacy syscalls `0..19` and adds syscalls `20..26` (`SYS_COUNT = 27`), well-known cap slots `CAP_GPU = 11`, `CAP_INP = 12`, `CAP_FLOOR = 13`, and kernel-provisioned service `SEND` caps `16..31` (including `CAP_EP_NETBROKER` -> `OBJ_NETBROKER = 8`).
 

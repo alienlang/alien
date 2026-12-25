@@ -1,0 +1,503 @@
+;;; examples/alien_os/unified_x64/x64_entry_emit.aln -- Pure-Alien EM_X86_64 object emitter for the
+;;; irreducible hardware entry stubs of unified_x64 (0 assembler inputs):
+;;;   entry.o:       Xen PVH 32-bit entry, the real-mode AP trampoline, the uniform 22-quadword trap
+;;;                  frame stubs (SWAPGS decided by the entry and exit CS), the SYSCALL entry with its
+;;;                  SYSRETQ fast path (non-canonical RCX falls back to IRETQ), the fatal NMI/#MC paths
+;;;                  and the per-domain XSAVE/FXSAVE helpers.
+;;;   user_start.o:  Ring-3 entry of every unified test program.
+;;;   user_fpu.o:    the live XMM/YMM/x87 preemption stress kernel.
+;;;   user_images.o: the in-memory image table of SYS_DOMAIN_SPAWN.
+;;;   x64_r3_bench.o: the CPL=3 SYS_KEYSTORE_OP benchmark stub that the test kernels copy to a user page.
+;;; Typed Alien-S cannot express these yet: it has no 16/32-bit code, no context-switching trap frame
+;;; (hw-isr frames are read-only), no SYSCALL entry attribute, no GS-independent NMI/#MC stub, and
+;;; its fpu-state-transfer leaves must re-run CPUID (a VM exit) on every context switch.
+
+(module x64_entry_emit
+  (import x64_asm_lib :as a)
+  (import kabi_spec :as k)
+  (export emit-entry-obj emit-user-start-obj emit-user-fpu-obj emit-user-images-obj emit-r3-ks-bench-obj)
+
+  ;; 32/64-bit mode instructions without a shared x64_asm_lib constructor.
+  (def- i-cld () -> str (a/bs '(252)))
+  (def- i-swapgs () -> str (a/bs '(15 1 248)))
+  (def- i-iretq () -> str (a/bs '(72 207)))
+  (def- i-sysretq () -> str (a/bs '(72 15 7)))
+  (def- i-syscall () -> str (a/bs '(15 5)))
+  (def- i-ud2 () -> str (a/bs '(15 11)))
+  (def- i-mov-ax ((v i64)) -> str (cat (a/bs '(102 184)) (a/u16le v)))
+  (def- i-mov-dx ((v i64)) -> str (cat (a/bs '(102 186)) (a/u16le v)))
+  (def- i-mov-eax ((v i64)) -> str (a/x-mov-imm32 184 v))
+  (def- i-mov-ecx ((v i64)) -> str (a/x-mov-imm32 185 v))
+  (def- i-mov-edx ((v i64)) -> str (a/x-mov-imm32 186 v))
+  (def- i-xor-eax () -> str (a/x-zero (a/RAX)))
+  (def- i-xor-ebp () -> str (a/x-zero (a/RBP)))
+  (def- i-test32 ((r i64)) -> str (a/bs (list 133 (fxor 192 (fx* r 9)))))
+  (def- i-push-i8 ((v i64)) -> str (a/bs (list 106 v)))
+  ;; `testb $3, off(%rsp)`: the RPL of a saved CS selector.
+  (def- i-test-rpl ((off i64)) -> str (a/bs (list 246 68 36 off 3)))
+
+  ;; Loads the flat data selector 0x10 into DS, ES and SS (identical bytes in 32-bit and 64-bit mode).
+  (def- load-data-segs () -> str
+    (cat (i-mov-ax 16) (a/bs '(142 216 142 192 142 208))))
+
+  ;; Pushes known RFLAGS (AC = DF = IF = TF = NT = 0, IOPL 0) and loads them.
+  (def- known-rflags () -> str (cat (i-push-i8 2) (a/x-popfq)))
+
+  ;; Symbols of entry.o in table order: (name . section), section 0 = undefined, locals first.
+  ;; Sections: 1 .text, 2 .data, 3 .bss, 4 .note.Xen, 5 .text.boot, 6 .ap_tramp.
+  (def- entry-locals () -> (list (pair str i64))
+    '(("boot_gdt_ptr" . 2) ("bsp_boot_stack_top" . 3) ("boot_reject" . 5) ("enter_long_mode32" . 5)
+      ("boot64" . 5) ("boot_reject_msg" . 2) ("ap_gdt_ptr" . 6) ("ap_tramp32" . 6)
+      ("ap_boot_stack_top" . 3) ("ap_gdt" . 6) ("ap_gdt_end" . 6) ("trap_common" . 1) ("trap_return" . 1)
+      ("boot_gdt" . 2) ("boot_gdt_end" . 2)))
+
+  ;; Interrupt vectors with a stub, in emission order; every one is a global `isr_<vec>`.
+  (def- isr-vecs () -> (list i64)
+    '(0 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 19 20 21 48 64 65 80 81 82 83 255))
+
+  ;; Vectors whose hardware frame already carries an error code.
+  (def- isr-err-p ((v i64)) -> bool (not (null (member v '(8 10 11 12 13 14 17 21)))))
+
+  ;; `(isr_<vec> . 1)` symbol rows.
+  (def- isr-syms ((vs (list i64)) (acc (list (pair str i64)))) -> (list (pair str i64))
+    (if (null vs) (reverse acc) (isr-syms (cdr vs) (cons (cons (cat "isr_" (str (car vs))) 1) acc))))
+
+  ;; Global and undefined symbols of entry.o.
+  (def- entry-globals () -> (list (pair str i64))
+    (append '(("boot32" . 5) ("boot_info" . 2) ("kernel_pml4" . 3) ("kernel_pdpt" . 3) ("kernel_pd" . 3)
+              ("kernel_pd_mmio" . 3) ("kstack_top0" . 3) ("ap64" . 5) ("kstacks" . 3)
+              ("ap_tramp_start" . 6) ("isr_1" . 1) ("isr_2" . 1) ("isr_18" . 1) ("isr_other" . 1)
+              ("syscall_entry" . 1) ("fpu_save_area" . 1) ("fpu_restore_area" . 1)
+              ("kernel_main" . 0) ("ap_main" . 0) ("trap_dispatch" . 0) ("syscall_dispatch" . 0))
+            (isr-syms (isr-vecs) nil)))
+
+  ;; Name -> symbol-table index (index 0 is the null symbol).
+  (def- sym-index ((rows (list (pair str i64))) (i i64) (m (map str i64))) -> (map str i64)
+    (if (null rows) m (sym-index (cdr rows) (fx+ i 1) (put m (car (car rows)) i))))
+
+  ;; R_X86_64_32 reference `op imm32/disp32 = sym + add` for 32-bit code.
+  (def- ref32 ((op (list i64)) (sx (map str i64)) (nm str) (add i64)) -> any
+    (a/sym-rel-bs op (get sx nm) 10 add))
+
+  ;; `movl $(src + 3), dst + off`: one Present|Write page-table entry in 32-bit code.
+  (def- pte32 ((sx (map str i64)) (dst str) (off i64) (src str)) -> (list any)
+    (list (ref32 '(199 5) sx dst off) (ref32 nil sx src 3)))
+
+  ;; Fills 512 PDEs at `tbl` with 2 MiB steps from `first` (flags included), using local label `l`.
+  (def- fill-pd32 ((sx (map str i64)) (tbl str) (first i64) (l str)) -> (list any)
+    (list (ref32 '(191) sx tbl 0) (i-mov-eax first) (i-mov-ecx 512)
+          (a/lbl l)
+          (a/bs '(137 7))                        ;; mov %eax, (%edi)
+          (a/bs '(5 0 0 32 0))                   ;; add $0x200000, %eax
+          (a/bs '(131 199 8))                    ;; add $8, %edi
+          (a/x-loop8 l)))
+
+  ;; BSP: PVH entry in flat 32-bit protected mode, EBX = hvm_start_info.
+  (def- boot32-code ((sx (map str i64))) -> (list any)
+    (a/x-concat
+      (list
+        (list
+          (a/lbl "boot32")
+          (a/x-cli) (i-cld)
+          (ref32 '(46 15 1 21) sx "boot_gdt_ptr" 0)      ;; lgdt %cs:boot_gdt_ptr
+          ;; ljmp $0x08 to the next instruction, boot32 + 17: a separate symbol here would end the 16/32-bit
+          ;; range that the zero-SIMD audit of build_unified.aln recognizes by the boot32 symbol.
+          (ref32 '(234) sx "boot32" 17) (a/u16le 8)
+          (load-data-segs)
+          (ref32 '(188) sx "bsp_boot_stack_top" 0)       ;; mov $bsp_boot_stack_top, %esp
+          (known-rflags)
+          (cat (a/bs '(129 251)) (a/u32le 4096)) (a/x-br 2 "boot_reject")   ;; cmp $0x1000, %ebx; jb
+          (cat (a/bs '(129 251)) (a/u32le (fx- (k/abi-const "G_PVH_END") 64)))
+          (a/x-br 3 "boot_reject")                       ;; jae: hvm_start_info must end below G_PVH_END
+          (cat (a/bs '(129 59)) (a/u32le 862897528)) (a/x-br 5 "boot_reject")  ;; cmpl $0x336ec578, (%ebx)
+          (ref32 '(137 29) sx "boot_info" 0)             ;; mov %ebx, boot_info
+          ;; PML4[0] -> PDPT; PDPT[0] -> 1 GiB of global 2 MiB supervisor pages (demoted to 4 KiB W^X
+          ;; pages for the kernel image by protect_kernel); PDPT[3] -> the uncached 3..4 GiB window.
+          (i-xor-eax)
+          (ref32 '(191) sx "kernel_pml4" 0) (i-mov-ecx 4096) (a/bs '(243 171)))   ;; rep stosl
+        (pte32 sx "kernel_pml4" 0 "kernel_pdpt")
+        (pte32 sx "kernel_pdpt" 0 "kernel_pd")
+        (pte32 sx "kernel_pdpt" 24 "kernel_pd_mmio")
+        (fill-pd32 sx "kernel_pd" 387 "pd_ram")          ;; P | W | PS | G
+        (fill-pd32 sx "kernel_pd_mmio" 3221225627 "pd_mmio")   ;; 3 GiB | P | W | PWT | PCD | PS
+        (list (a/x-call-lbl "enter_long_mode32")
+              (ref32 '(234) sx "boot64" 0) (a/u16le 24)))))   ;; ljmp $0x18, $boot64
+
+  ;; Shared by the BSP and every AP: PAE|PGE|OSFXSR|OSXMMEXCPT paging on the kernel tables, EFER.LME|NXE,
+  ;; CR0 = PG|WP|NE|MP|PE with EM and TS clear (cpu_init adds OSXSAVE/XCR0, SMEP/SMAP and PCID).
+  ;; `boot_reject` prints the reason on COM1 and halts.
+  (def- long-mode-code ((sx (map str i64))) -> (list any)
+    (list
+      (a/lbl "enter_long_mode32")
+      (i-mov-eax 1696) (a/x-mov-to-cr 4 (a/RAX))
+      (ref32 '(184) sx "kernel_pml4" 0) (a/x-mov-to-cr 3 (a/RAX))
+      (i-mov-ecx 3221225600) (a/bs '(15 50))             ;; rdmsr EFER
+      (cat (a/bs '(13)) (a/u32le 2304)) (a/bs '(15 48))  ;; or $0x900, %eax; wrmsr
+      (a/x-mov-from-cr 0 (a/RAX))
+      (cat (a/bs '(37)) (a/u32le 2684354547))            ;; and $0x9ffffff3: clear CD, NW, TS, EM
+      (cat (a/bs '(13)) (a/u32le 2147549219))            ;; or $0x80010023: PG | WP | NE | MP | PE
+      (a/x-mov-to-cr 0 (a/RAX))
+      (a/x-ret)
+      (a/lbl "boot_reject")
+      (ref32 '(190) sx "boot_reject_msg" 0)
+      (a/lbl "rej_next") (i-mov-dx 1021)                 ;; COM1 line status
+      (a/lbl "rej_wait") (a/bs '(236 168 32)) (a/x-br 4 "rej_wait")   ;; in; test $0x20, %al; jz
+      (a/bs '(172 132 192)) (a/x-br 4 "rej_halt")        ;; lodsb; test %al, %al; jz
+      (i-mov-dx 1016) (a/bs '(238)) (a/x-br -1 "rej_next")   ;; out %al, (%dx)
+      (a/lbl "rej_halt") (a/x-cli) (a/x-hlt) (a/x-br -1 "rej_halt")))
+
+  ;; 64-bit entries: the BSP calls kernel_main; an AP indexes its 16 KiB kernel stack by LAPIC id and
+  ;; enters ap_main(apic_id), or parks when the id is outside MAX_CPUS.
+  (def- boot64-code ((sx (map str i64))) -> (list any)
+    (let ((segs (cat (load-data-segs) (i-xor-eax) (a/bs '(142 224 142 232)))))   ;; FS = GS = 0
+      (list
+        (a/lbl "boot64") segs
+        (a/x-lea-rip (a/RSP) (get sx "kstack_top0") 0)
+        (i-xor-ebp) (a/x-call-sym (get sx "kernel_main")) (i-ud2)
+        (a/lbl "ap64") segs
+        (a/x-mov-imm64 (a/RBX) (fx+ (k/abi-const "G_LAPIC") 32))
+        (a/x-ld32 (a/RDI) (a/RBX) 0)
+        (a/bs '(193 239 24))                             ;; shr $24, %edi
+        (a/bs (list 131 255 (k/abi-const "MAX_CPUS")))   ;; cmp $MAX_CPUS, %edi
+        (a/x-br 3 "ap_park")
+        (a/x-lea-rip (a/RSP) (get sx "kstacks") 0)
+        (a/x-mov32-rr (a/RAX) (a/RDI)) (a/bs '(255 192)) ;; inc %eax
+        (a/x-shl-ri (a/RAX) 14) (a/x-add-rr (a/RSP) (a/RAX))
+        (i-xor-ebp) (a/x-call-sym (get sx "ap_main"))
+        (a/lbl "ap_park") (a/x-cli) (a/x-hlt) (a/x-br -1 "ap_park"))))
+
+  ;; Flat 32-bit code, data and 64-bit code descriptors after the null entry (`acc` pre-sets Accessed).
+  (def- gdt4 ((acc i64)) -> str
+    (cat (a/zero-bytes 8)
+         (cat (a/bs (list 255 255 0 0 0 (fx+ 154 acc) 207 0))
+              (cat (a/bs (list 255 255 0 0 0 (fx+ 146 acc) 207 0))
+                   (a/bs (list 255 255 0 0 0 (fx+ 154 acc) 175 0))))))
+
+  ;; AP startup trampoline (SIPI vector 0x08, real mode at 0x0800:0000); APs start one at a time.
+  (def- ap-tramp-code ((sx (map str i64))) -> (list any)
+    (list
+      (a/lbl "ap_tramp_start")
+      (a/x-cli) (i-cld) (a/bs '(49 192 142 216))         ;; xor %ax, %ax; mov %ax, %ds
+      (a/bs '(102 15 1 22)) (a/sym-rel16 (get sx "ap_gdt_ptr") 0)   ;; lgdtl ap_gdt_ptr
+      (a/x-mov-from-cr 0 (a/RAX)) (a/bs '(102 131 200 1)) (a/x-mov-to-cr 0 (a/RAX))   ;; CR0.PE = 1
+      (ref32 '(102 234) sx "ap_tramp32" 0) (a/u16le 8)   ;; ljmpl $0x08, $ap_tramp32
+      (a/lbl "ap_tramp32")
+      (load-data-segs)
+      (ref32 '(188) sx "ap_boot_stack_top" 0)
+      (known-rflags)
+      (a/sym-rel-bs '(232) (get sx "enter_long_mode32") 2 -4)
+      (ref32 '(234) sx "ap64" 0) (a/u16le 24)            ;; ljmp $0x18, $ap64
+      (a/bs '(15 31 64 0))                               ;; 8-byte alignment of the GDT
+      (a/lbl "ap_gdt") (gdt4 1)
+      (a/lbl "ap_gdt_end")
+      (a/lbl "ap_gdt_ptr") (a/u16le 31) (ref32 nil sx "ap_gdt" 0)))
+
+  ;; `outw port, code; cli; hlt` loop: a lock-free, GS-independent shutdown that is safe even inside the
+  ;; SWAPGS window of another entry stub.
+  (def- fatal-stub ((nm str) (code i64) (l str)) -> (list any)
+    (list (a/lbl nm) (i-mov-dx (k/abi-const "G_SHUTDOWN_PORT")) (i-mov-ax code) (a/x-outw) (a/x-cli)
+          (a/lbl l) (a/x-hlt) (a/x-br -1 l)))
+
+  ;; `push $vec` in its shortest sign-extended form.
+  (def- push-vec ((v i64)) -> str
+    (if (fx< v 128) (i-push-i8 v) (cat (a/bs '(104)) (a/u32le v))))
+
+  ;; One trap stub: a zero error code when the CPU pushed none, the vector, then trap_common.
+  (def- isr-stub ((nm str) (v i64)) -> (list any)
+    (list (a/lbl nm) (if (isr-err-p v) "" (i-push-i8 0)) (push-vec v) (a/x-br -1 "trap_common")))
+
+  ;; All table-driven trap stubs.
+  (def- isr-stubs ((vs (list i64)) (acc (list (list any)))) -> (list any)
+    (if (null vs) (a/x-concat (reverse acc))
+      (isr-stubs (cdr vs) (cons (isr-stub (cat "isr_" (str (car vs))) (car vs)) acc))))
+
+  ;; Push and pop orders of the 15 GPRs (r15 ends at frame offset 0).
+  (def- gpr-order () -> (list i64) '(0 3 1 2 6 7 5 8 9 10 11 12 13 14 15))
+  (def- push-gprs ((rs (list i64)) (acc str)) -> str
+    (if (null rs) acc (push-gprs (cdr rs) (cat acc (a/x-push (car rs))))))
+  (def- pop-gprs ((rs (list i64)) (acc str)) -> str
+    (if (null rs) acc (pop-gprs (cdr rs) (cat acc (a/x-pop (car rs))))))
+  ;; Restores the 15 GPRs and drops the vector and error quadwords.
+  (def- restore-gprs () -> str (cat (pop-gprs (reverse (gpr-order)) "") (a/x-add-ri (a/RSP) 16)))
+
+  ;; #DB (IST4): a single-step trap raised on the first SYSCALL instruction (user TF=1, FMASK cleared TF)
+  ;; arrives in Ring 0 before SWAPGS. Return to the entry stub untouched; the user's TF comes back with
+  ;; SYSRET and the next user instruction raises an ordinary Ring-3 #DB.
+  (def- isr-db ((sx (map str i64))) -> (list any)
+    (list (a/lbl "isr_1")
+          (a/x-push (a/RAX))
+          (a/x-lea-rip (a/RAX) (get sx "syscall_entry") 0)
+          (a/bs '(72 57 68 36 8))                        ;; cmp %rax, 8(%rsp)
+          (a/x-pop (a/RAX))
+          (a/x-br 5 "db_trap")
+          (i-test-rpl 8) (a/x-br 5 "db_trap")
+          (i-iretq)
+          (a/lbl "db_trap") (i-push-i8 0) (i-push-i8 1) (a/x-br -1 "trap_common")))
+
+  ;; Every vector builds r15..rax, vector, error, rip, cs, rflags, rsp, ss. The entry CS decides SWAPGS on
+  ;; the way in; the (possibly rewritten) frame's CS decides it on the way out, so a switch between a
+  ;; Ring-3 domain and the CPU's Ring-0 idle context keeps GS consistent.
+  (def- trap-common ((sx (map str i64))) -> (list any)
+    (list (a/lbl "trap_common")
+          (i-test-rpl 24) (a/x-br 4 "tc_in") (i-swapgs)
+          (a/lbl "tc_in")
+          (push-gprs (gpr-order) "")
+          (a/x-pushfq) (a/bs '(72 129 36 36 255 255 251 255)) (a/x-popfq)   ;; RFLAGS.AC clear (SMAP)
+          (i-cld) (a/x-mov-rr (a/RDI) (a/RSP)) (a/x-call-sym (get sx "trap_dispatch"))
+          (a/lbl "trap_return")
+          (restore-gprs)
+          (i-test-rpl 8) (a/x-br 4 "tc_out") (i-swapgs)
+          (a/lbl "tc_out") (i-iretq)))
+
+  ;; `mov %rsp, %gs:off`, `mov %gs:off, %rsp` and `pushq %gs:off`.
+  (def- gs-abs ((op (list i64)) (off i64)) -> str (cat (a/bs op) (a/u32le off)))
+
+  ;; SYSCALL: gs:16 = per-CPU kernel stack top, gs:24 = user RSP scratch. The stub builds the same trap
+  ;; frame (RIP = RCX, RFLAGS = R11, CS/SS = user selectors, vector VEC_SYSCALL). syscall_dispatch
+  ;; returns 1 only when the same domain resumes with a validated user return state; the stub re-checks
+  ;; RCX canonicality before SYSRETQ (CVE-2012-0217) and otherwise returns through IRETQ (domain
+  ;; switch, block or exit).
+  (def- syscall-entry ((sx (map str i64))) -> (list any)
+    (let ((rip-off (fx* 8 (k/abi-const "F_RIP"))))
+      (list (a/lbl "syscall_entry")
+            (i-swapgs)
+            (gs-abs '(101 72 137 36 37) 24)
+            (gs-abs '(101 72 139 36 37) 16)
+            (i-push-i8 (k/abi-const "USEL_DATA")) (gs-abs '(101 255 52 37) 24)
+            (a/x-push (a/R11)) (i-push-i8 (k/abi-const "USEL_CODE")) (a/x-push (a/RCX))
+            (i-push-i8 0) (push-vec (k/abi-const "VEC_SYSCALL"))
+            (push-gprs (gpr-order) "")
+            (i-cld) (a/x-mov-rr (a/RDI) (a/RSP)) (a/x-call-sym (get sx "syscall_dispatch"))
+            (i-test32 (a/RAX)) (a/x-br 4 "trap_return")
+            (a/x-ld64 (a/RAX) (a/RSP) rip-off) (a/x-shr-ri (a/RAX) 47)
+            (a/x-br 5 "trap_return")                     ;; non-canonical or kernel-half RIP: never SYSRET
+            (restore-gprs)
+            (a/x-ld64 (a/RCX) (a/RSP) 0)                 ;; RIP
+            (a/x-ld64 (a/R11) (a/RSP) 16)                ;; RFLAGS
+            (a/x-ld64 (a/RSP) (a/RSP) 24)                ;; user RSP
+            (i-swapgs) (i-sysretq))))
+
+  ;; One 64-byte aligned per-domain area transfer; ESI = 1 selects XSAVE/XRSTOR of every enabled
+  ;; component (`xop`), 0 selects FXSAVE/FXRSTOR (`fop`).
+  (def- fpu-xfer ((nm str) (xop i64) (fop i64)) -> (list any)
+    (let ((l (cat nm "_fx")))
+      (list (a/lbl nm) (i-test32 (a/RSI)) (a/x-br 4 l)
+            (i-mov-eax 4294967295) (i-mov-edx 4294967295)
+            (a/bs (list 72 15 174 xop)) (a/x-ret)
+            (a/lbl l) (a/bs (list 72 15 174 fop)) (a/x-ret))))
+
+  ;; The complete .text stream of entry.o.
+  (def- entry-text ((sx (map str i64))) -> (list any)
+    (a/x-concat
+      (list (fatal-stub "isr_2" (k/abi-const "G_SHUTDOWN_NMI") "nmi_halt")
+            (fatal-stub "isr_18" 8193 "mc_halt")
+            (isr-db sx)
+            (isr-stubs (isr-vecs) nil)
+            (list (a/lbl "isr_other") (i-push-i8 0) (push-vec 256) (a/x-br -1 "trap_common"))
+            (trap-common sx)
+            (syscall-entry sx)
+            (fpu-xfer "fpu_save_area" 39 7)
+            (fpu-xfer "fpu_restore_area" 47 15))))
+
+  ;; Boot GDT, its pseudo-descriptor, the saved hvm_start_info pointer and the rejection message.
+  (def- entry-data ((sx (map str i64))) -> (list any)
+    (list (a/lbl "boot_gdt") (gdt4 0)
+          (a/lbl "boot_gdt_end")
+          (a/lbl "boot_gdt_ptr") (a/u16le 31) (ref32 nil sx "boot_gdt" 0)
+          (a/lbl "boot_info") (a/zero-bytes 4)
+          (a/lbl "boot_reject_msg") "AlienOS unified: bad PVH boot info\n" (a/zero-bytes 1)))
+
+  ;; .bss size: 4 page tables, two 1 KiB boot stacks (padded to a page) and one 16 KiB kernel stack per CPU.
+  (def- entry-bss-size () -> i64 (fx+ 20480 (fx* 16384 (k/abi-const "MAX_CPUS"))))
+
+  ;; .bss symbol offsets.
+  (def- entry-bss () -> (map str i64)
+    (map "kernel_pml4" 0 "kernel_pdpt" 4096 "kernel_pd" 8192 "kernel_pd_mmio" 12288
+         "bsp_boot_stack_top" 17408 "ap_boot_stack_top" 18432 "kstacks" 20480 "kstack_top0" 36864))
+
+  ;; #(name bind NOTYPE section value 0) symbol tuples from the per-section label maps.
+  (def- entry-sym-rows ((rows (list (pair str i64))) (bind i64) (maps (vec any)) (acc (list (vec any))))
+    -> (list (vec any))
+    (if (null rows) acc
+      (let* ((nm (car (car rows)))
+             (sec (cdr (car rows)))
+             (v (if (fx= sec 0) 0 (get (at maps sec) nm))))
+        (entry-sym-rows (cdr rows) bind maps (cons (vec nm bind 0 sec v 0) acc)))))
+
+  ;; Emit entry.o.
+  (def emit-entry-obj ((out-path str)) -> bool !fs
+    (let* ((sx (sym-index (append (entry-locals) (entry-globals)) 1 (map)))
+           (tx (a/asm-link (entry-text sx)))
+           (da (a/asm-link (entry-data sx)))
+           (bt (a/asm-link (a/x-concat (list (boot32-code sx) (long-mode-code sx) (boot64-code sx)))))
+           (ap (a/asm-link (ap-tramp-code sx)))
+           (nt (a/asm-link (list (a/u32le 4) (a/u32le 4) (a/u32le 18) "Xen" (a/zero-bytes 1)
+                                 (ref32 nil sx "boot32" 0))))   ;; XEN_ELFNOTE_PHYS32_ENTRY
+           (maps (vec (map) (at tx 2) (at da 2) (entry-bss) (map) (at bt 2) (at ap 2)))
+           (syms (append (list (vec "" 0 0 0 0 0))
+                         (append (reverse (entry-sym-rows (entry-locals) 0 maps nil))
+                                 (reverse (entry-sym-rows (entry-globals) 1 maps nil))))))
+      (a/write-elf-secs out-path
+        (list (vec ".text" 1 6 1 (at tx 0) (at tx 1))
+              (vec ".data" 1 3 8 (at da 0) (at da 1))
+              (vec ".bss" 8 3 4096 (entry-bss-size) "")
+              (vec ".note.Xen" 7 2 4 (at nt 0) (at nt 1))
+              (vec ".text.boot" 1 6 1 (at bt 0) (at bt 1))
+              (vec ".ap_tramp" 1 6 8 (at ap 0) (at ap 1)))
+        syms (fx+ 1 (length (entry-locals))))))
+
+  ;; `movdqu` between %xmm<i> and disp(%base): op 111 loads, op 127 stores.
+  (def- movdqu ((op i64) (i i64) (base i64) (disp i64)) -> str
+    (cat (a/bs '(243)) (cat (if (fx>= i 8) (a/bs '(68)) "") (cat (a/bs (list 15 op)) (vec-mem i base disp)))))
+
+  ;; ModRM + displacement of [base + disp] for vector register `i` (base is never RSP/R12).
+  (def- vec-mem ((i i64) (base i64) (disp i64)) -> str
+    (let ((rm (fx+ (fx* 8 (fxand i 7)) base)))
+      (cond ((fx= disp 0) (a/bs (list rm)))
+            ((fx< disp 128) (a/bs (list (fx+ 64 rm) disp)))
+            (t (cat (a/bs (list (fx+ 128 rm))) (a/u32le disp))))))
+
+  ;; `vextractf128 $1, %ymm<i>, disp(%base)`: the upper YMM half.
+  (def- yext ((i i64) (base i64) (disp i64)) -> str
+    (cat (a/bs (list 196 (if (fx>= i 8) 99 227) 125 25)) (cat (vec-mem i base disp) (a/bs '(1)))))
+
+  ;; `vinsertf128 $1, disp(%base), %ymm<i>, %ymm<i>`.
+  (def- yins ((i i64) (base i64) (disp i64)) -> str
+    (cat (a/bs (list 196 (if (fx>= i 8) 99 227) (fx+ 5 (fx* 8 (fx- 15 i))) 24))
+         (cat (vec-mem i base disp) (a/bs '(1)))))
+
+  ;; `paddd %xmm<i+1 mod 16>, %xmm<i>`.
+  (def- paddd-next ((i i64)) -> str
+    (let* ((s (fxand (fx+ i 1) 15))
+           (rex (fx+ (if (fx>= i 8) 4 0) (if (fx>= s 8) 1 0))))
+      (cat (a/bs '(102)) (cat (if (fx= rex 0) "" (a/bs (list (fx+ 64 rex))))
+                              (a/bs (list 15 254 (fx+ 192 (fx+ (fx* 8 (fxand i 7)) (fxand s 7)))))))))
+
+  ;; Concatenates (f i) for i in 0..15.
+  (def- all16 ((f (fn (i64) str)) (i i64) (acc str)) -> str
+    (if (fx>= i 16) acc (all16 f (fx+ i 1) (cat acc (f i)))))
+
+  ;; Moves XMM0..15 (op 111 = load, 127 = store) from or to 16-byte lanes at `base`.
+  (def- xmm-lanes ((op i64) (base i64)) -> str
+    (all16 (lambda ((i i64)) -> str (movdqu op i base (fx* 16 i))) 0 ""))
+
+  ;; Stores the YMM upper halves to 16-byte lanes at base + 256.
+  (def- ymm-save ((base i64)) -> str
+    (all16 (lambda ((i i64)) -> str (yext i base (fx+ 256 (fx* 16 i)))) 0 ""))
+
+  ;; Ring-3 entry of every unified test program: snapshot the inherited vector/x87 state (XMM0..15, YMM
+  ;; upper halves when R9 & AOS_HW_AVX, MXCSR, FCW) before anything else runs, then call
+  ;; user_main(rdi, rsi, rdx) and exit with its result.
+  (def emit-user-start-obj ((out-path str)) -> bool !fs
+    (let ((lk (a/asm-link
+                (list (a/lbl "user_entry")
+                      (a/x-lea-rip (a/RAX) 2 0)
+                      (xmm-lanes 127 (a/RAX))
+                      (cat (a/bs '(73 247 193)) (a/u32le (k/abi-const "AOS_HW_AVX"))) (a/x-br 4 "ue_noavx")
+                      (ymm-save (a/RAX))
+                      (a/lbl "ue_noavx")
+                      (cat (a/bs '(15 174 152)) (a/u32le 512))   ;; stmxcsr 512(%rax)
+                      (cat (a/bs '(217 184)) (a/u32le 516))      ;; fnstcw 516(%rax)
+                      (a/x-st64 (a/RAX) 520 (a/R9))
+                      (a/x-and-ri (a/RSP) -16)
+                      (a/x-call-sym 3)
+                      (a/x-mov-rr (a/RDI) (a/RAX))
+                      (i-mov-eax (k/abi-const "SYS_EXIT"))
+                      (i-syscall) (i-ud2)))))
+      (a/write-elf-secs out-path
+        (list (vec ".text.start" 1 6 1 (at lk 0) (at lk 1)) (vec ".bss" 8 3 64 528 ""))
+        (list (vec "" 0 0 0 0 0) (vec "user_entry" 1 0 1 0 0) (vec "entry_fpu" 1 0 2 0 0) (vec "user_main" 1 0 0 0 0))
+        1)))
+
+  ;; fpu_stress(state, iters, avx, seed) -> x87 result. Keeps XMM0..XMM15 (and, when avx != 0, distinct YMM
+  ;; upper-half witnesses) live in registers across `iters` rounds of a PADDD chain while x87 ST(0) counts
+  ;; up from `seed`, with a delay per round so LAPIC preemption lands mid-computation. state: 16 x 16-byte
+  ;; lanes, then 16 x 16-byte upper halves; the final registers are written back to it.
+  (def emit-user-fpu-obj ((out-path str)) -> bool !fs
+    (let ((lk (a/asm-link
+                (list (a/lbl "fpu_stress")
+                      (xmm-lanes 111 (a/RDI))
+                      (a/x-test-rr (a/RDX) (a/RDX)) (a/x-br 4 "fs_run")
+                      (all16 (lambda ((i i64)) -> str (yins i (a/RDI) (fx+ 256 (fx* 16 i)))) 0 "")
+                      (a/lbl "fs_run")
+                      (a/x-push (a/RCX))
+                      (a/bs '(219 227 217 232 223 44 36))        ;; fninit; fld1; fildq (%rsp)
+                      (a/lbl "fs_round")
+                      (all16 paddd-next 0 "")
+                      (a/bs '(216 193))                          ;; fadd %st(1), %st
+                      (i-mov-eax 256)
+                      (a/lbl "fs_delay") (a/bs '(255 200)) (a/x-br 5 "fs_delay")   ;; dec %eax; jnz
+                      (a/bs '(72 255 206)) (a/x-br 5 "fs_round")                   ;; dec %rsi; jnz
+                      (a/bs '(223 60 36 221 216))                ;; fistpq (%rsp); fstp %st(0)
+                      (a/x-pop (a/RAX))
+                      (xmm-lanes 127 (a/RDI))
+                      (a/x-test-rr (a/RDX) (a/RDX)) (a/x-br 4 "fs_ret")
+                      (ymm-save (a/RDI))
+                      (a/lbl "fs_ret") (a/x-ret)))))
+      (a/write-elf-secs out-path (list (vec ".text" 1 6 1 (at lk 0) (at lk 1)))
+        (list (vec "" 0 0 0 0 0) (vec "fpu_stress" 1 0 1 0 0)) 1)))
+
+  ;; The in-memory image table of SYS_DOMAIN_SPAWN: the bench ELF, embedded verbatim with its headers.
+  (def emit-user-images-obj ((elf-path str) (out-path str)) -> bool (!fs-ro !fs)
+    (let ((img (read-file elf-path)))
+      (a/write-elf-secs out-path (list (vec ".rodata" 1 2 16 img ""))
+        (list (vec "" 0 0 0 0 0) (vec "img_bench" 1 0 1 0 0) (vec "img_bench_end" 1 0 1 (len img) 0)) 1)))
+
+  ;; Serialized `rax = tsc` (clobbers RDX).
+  (def- rdtsc64 () -> str
+    (bytes-concat (list (a/x-lfence) (a/x-rdtsc) (a/x-shl-ri (a/RDX) 32) (a/x-or-rr (a/RAX) (a/RDX)))))
+
+  ;; Records status `v` at ctl+80 and joins the SYS_EXIT(1) path.
+  (def- bench-fail ((l str) (v i64)) -> (list any)
+    (list (a/lbl l) (a/x-st64-imm (a/RBX) 80 v) (a/x-br -1 "b_exit1")))
+
+  ;; Ring-3 CAP-B4 stub, entered with RDI = ctl: +0 ks_cap, +8 op, +16 buf_va, +24 buf_len, +32 warmup, +40 iters,
+  ;; +48 mode (0 = COUNTER_READ, 1 = SEAL_BLOCK), +56 tx_token, +64 expected effective_svn; results: +72
+  ;; sum_cycles, +80 status, +88 measured count. RBX = ctl, RBP = buf, R12 = i, R13 = warmup + iters, R14 = sum.
+  (def- r3-bench-code () -> (list any)
+    (a/x-concat
+      (list
+        (list
+          (a/x-mov-rr (a/RBX) (a/RDI)) (a/x-ld64 (a/RBP) (a/RBX) 16) (a/x-zero (a/R12))
+          (a/x-ld64 (a/R13) (a/RBX) 32) (a/bs '(76 3 107 40)) (a/x-zero (a/R14))   ;; add 40(%rbx), %r13
+          (a/lbl "b_next")
+          (a/x-cmp-rr (a/R12) (a/R13)) (a/x-br 3 "b_done")
+          (a/bs '(72 131 123 48 0)) (a/x-br 5 "b_seal")          ;; cmpq $0, 48(%rbx)
+          (a/x-st64-imm (a/RBP) 0 0) (a/x-br -1 "b_call")        ;; zero the dst qword before copyout
+          (a/lbl "b_seal")                                       ;; 24-byte seal header
+          (a/x-ld64 (a/RAX) (a/RBX) 56) (a/x-st64 (a/RBP) 0 (a/RAX))
+          (a/x-st32 (a/RBP) 8 (a/R12)) (a/x-st32-imm (a/RBP) 12 0)
+          (a/x-st32-imm (a/RBP) 16 4032) (a/x-st32-imm (a/RBP) 20 0)
+          (a/lbl "b_call")
+          (a/x-ld64 (a/RDI) (a/RBX) 0) (a/x-ld64 (a/RSI) (a/RBX) 8) (a/x-zero (a/R10))
+          (a/x-mov-rr (a/R8) (a/RBP)) (a/x-ld64 (a/R9) (a/RBX) 24)
+          (rdtsc64) (a/x-mov-rr (a/R15) (a/RAX)) (a/x-lfence)
+          (a/x-zero (a/RDX)) (i-mov-eax (k/abi-const "SYS_KEYSTORE_OP")) (i-syscall)
+          (a/x-mov-rr (a/RCX) (a/RAX)) (a/x-mov-rr (a/R11) (a/RDX))
+          (rdtsc64) (a/x-lfence) (a/x-sub-rr (a/RAX) (a/R15))
+          (a/x-test-rr (a/RCX) (a/RCX)) (a/x-br 5 "b_rc")        ;; fail closed on rc != 0
+          (a/x-test-rr (a/R11) (a/R11)) (a/x-br 5 "b_outcome")   ;; fail closed on outcome != BOOT_OK
+          (a/bs '(72 131 123 48 0)) (a/x-br 5 "b_vseal")
+          (a/x-ld64 (a/RCX) (a/RBP) 0) (a/bs '(72 59 75 64)) (a/x-br 5 "b_data")   ;; cmp 64(%rbx), %rcx
+          (a/x-br -1 "b_count")
+          (a/lbl "b_vseal")
+          (cat (a/bs '(72 185)) "AOSKBLK1") (a/bs '(72 57 77 0)) (a/x-br 5 "b_data")   ;; cmp %rcx, 0(%rbp)
+          (a/bs '(68 57 101 32)) (a/x-br 5 "b_data")             ;; cmp %r12d, 32(%rbp): block_seq == i
+          (a/lbl "b_count")
+          (a/bs '(76 59 99 32)) (a/x-br 2 "b_step")              ;; cmp 32(%rbx), %r12; jb: warm-up round
+          (a/x-add-rr (a/R14) (a/RAX)) (a/bs '(72 255 67 88))    ;; incq 88(%rbx)
+          (a/lbl "b_step") (a/bs '(73 255 196)) (a/x-br -1 "b_next")   ;; inc %r12
+          (a/lbl "b_done")
+          (a/x-st64 (a/RBX) 72 (a/R14)) (a/x-st64-imm (a/RBX) 80 0)
+          (a/x-zero (a/RDI)) (i-mov-eax (k/abi-const "SYS_EXIT")) (i-syscall) (i-ud2))
+        (bench-fail "b_rc" 1)
+        (bench-fail "b_outcome" 2)
+        (list (a/lbl "b_data") (a/x-st64-imm (a/RBX) 80 3)
+              (a/lbl "b_exit1") (a/bs '(72 199 199 1 0 0 0))     ;; mov $1, %rdi
+              (i-mov-eax (k/abi-const "SYS_EXIT")) (i-syscall) (i-ud2)))))
+
+  ;; Emit x64_r3_bench.o: the stub bytes in .rodata (never executed in place) and their end marker.
+  (def emit-r3-ks-bench-obj ((out-path str)) -> bool !fs
+    (let ((code (str (at (a/asm-link (r3-bench-code)) 0))))
+      (a/write-elf-secs out-path (list (vec ".rodata" 1 2 16 code ""))
+        (list (vec "" 0 0 0 0 0) (vec "r3_ks_bench_start" 1 0 1 0 0) (vec "r3_ks_bench_end" 1 0 1 (len code) 0)) 1))))

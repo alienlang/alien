@@ -682,7 +682,7 @@ promotion into `.github/workflows/multi-target.yml`).
     Init-only Lean 4.36.0 compositional bridge over `ExtractedUnified` + `UnifiedRefinementProofs` covering
     `C1..C10` kernel-linked leaves, direct Boot Stage-1 `AOSC`/`AOSSLOT1`/Root-3/egress & `IpcDesc32`
     proofs, `C4b` AlienNet parity, `C5` structural policy join with live
-    `CAP_SVC_TABLE`/`CAP_NET_GRANTS`/[`kernel.h`](../examples/alien_os/unified_x64/kernel.h) `OBJ_*`
+    `CAP_SVC_TABLE`/`CAP_NET_GRANTS`/[`kabi_kernel.aln`](../examples/alien_os/unified_x64/kabi_kernel.aln) `OBJ_*`
     parity + `OBJ_KEYSTORE = 14`, `C6a`/`C6b` consent & export admission with post-burn/replay + mutation
     witnesses, `C7` dial/export SSRF impossibility, `C8..C10` vTPM 2.0 / KeystoreCap / AOSKBLK1 CoW / C-PQ1
     hybrid signature soundness, `A64-C8..C11` `AOSFLR1` pure dual-mirror selection model, extracted
