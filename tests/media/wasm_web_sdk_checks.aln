@@ -1,0 +1,482 @@
+;;; tests/media/wasm_web_sdk_checks.aln -- Web SDK gate of the Wasm32 media promotion suite (wasm_parity_test.aln).
+;;; Builds the decode and full SDK modules, ratchets their sizes, audits emitted-Wasm reachability with two negative
+;;; controls, and drives the Web SDK suite plus the generated Studio dist on every available engine.
+
+(module wasm_web_sdk_checks
+  (import sh :as sh)
+  (import str :as s)
+  (export run-web-sdk-check)
+
+  ;; Checks stripped raw and gzip -9n size ratchets for one Wasm32 SDK module; skips gzip if absent.
+  (def- check-wasm-size-ratchet ((label str) (wasm-path str) (max-raw i64) (max-gz i64)) -> i64 (!io !fs-ro !exec)
+    (let ((raw-sz (sh/file-size wasm-path)))
+      (cond
+        ((< raw-sz 0)
+         (progn (print (cat "[FAIL] web sdk size ratchet (" label "): missing " wasm-path)) 1))
+        ((> raw-sz max-raw)
+         (progn (print (cat "[FAIL] web sdk raw size ratchet (" label "): " (str raw-sz)
+                            " B > " (str max-raw) " B")) 1))
+        (t
+         (let ((gz-bin (sh/which "gzip")))
+           (if (not gz-bin)
+             (progn
+               (print (cat "[SKIP] web sdk gzip ratchet (" label "): gzip not found (raw="
+                           (str raw-sz) " B <= " (str max-raw) " B)"))
+               0)
+             (let ((gz-r (sh/exec-cmd (list gz-bin "-9nc" wasm-path) "")))
+               (if (not (= (at gz-r 0) 0))
+                 (progn (print (cat "[FAIL] web sdk gzip ratchet (" label "): gzip failed")) 1)
+                 (let ((gz-sz (len (at gz-r 1))))
+                   (if (> gz-sz max-gz)
+                     (progn (print (cat "[FAIL] web sdk gzip9 size ratchet (" label
+                                        "): " (str gz-sz) " B > " (str max-gz) " B")) 1)
+                     (progn
+                       (print (cat "[PASS] web sdk size ratchet (" label "): raw=" (str raw-sz)
+                                   " B <= " (str max-raw) " B, gzip9=" (str gz-sz) " B <= " (str max-gz) " B"))
+                       0)))))))))))
+
+  ;; JS helper for W13-D Section 6.2 emitted-Wasm non-custom-section identity & call-graph reachability audit.
+  (def- wasm-reach-audit-js-src () -> str
+    (cat (wasm-reach-parse-js) (wasm-reach-modes-js)))
+
+  ;; JS section, name and call-graph readers of the reachability audit.
+  (def- wasm-reach-parse-js () -> str
+    (cat "const fs = require('fs');\n"
+         "function uleb(b, p) { let r = 0, s = 0; while (true) { const x = b[p++]; r |= (x & 127) << s; if ((x & 128) "
+         "=== 0) return [r >>> 0, p]; s += 7; } }\n"
+         "function skipLeb(b, p) { while (b[p++] & 128) {} return p; }\n"
+         "function splitSections(b) {\n"
+         "  const secs = []; let p = 8;\n"
+         "  while (p < b.length) { const id = b[p++]; const [sz, q] = uleb(b, p); secs.push({ id, start: q, end: q + "
+         "sz, payload: b.subarray(q, q + sz) }); p = q + sz; }\n"
+         "  return secs;\n"
+         "}\n"
+         "function verifyNonCustomIdentical(bS, bU) {\n"
+         "  const ncS = splitSections(bS).filter(s => s.id !== 0), ncU = splitSections(bU).filter(s => s.id !== 0);\n"
+         "  if (ncS.length !== ncU.length) throw new Error('non-custom section count mismatch: ' + ncS.length + ' vs ' "
+         "+ ncU.length);\n"
+         "  for (let i = 0; i < ncS.length; i++) {\n"
+         "    if (ncS[i].id !== ncU[i].id) throw new Error('non-custom section id mismatch at ' + i + ': ' + ncS[i].id "
+         "+ ' vs ' + ncU[i].id);\n"
+         "    if (Buffer.compare(ncS[i].payload, ncU[i].payload) !== 0) throw new Error('non-custom section ' + "
+         "ncS[i].id + ' bytes differ');\n"
+         "  }\n"
+         "}\n"
+         "function readNames(bU) {\n"
+         "  const names = new Map();\n"
+         "  for (const s of splitSections(bU)) {\n"
+         "    if (s.id !== 0) continue;\n"
+         "    const b = s.payload; const [nl, nq] = uleb(b, 0);\n"
+         "    if (Buffer.from(b.subarray(nq, nq + nl)).toString('utf8') !== 'name') continue;\n"
+         "    let c = nq + nl; while (c < b.length) { const sid = b[c++]; const [ssz, sq] = uleb(b, c); c = sq; const "
+         "send = c + ssz;\n"
+         "      if (sid === 1) { const [cnt, mq] = uleb(b, c); let m = mq;\n"
+         "        for (let i = 0; i < cnt; i++) { const [fi, iq] = uleb(b, m); const [fl, lq] = uleb(b, iq);\n"
+         "          names.set(fi, Buffer.from(b.subarray(lq, lq + fl)).toString('utf8')); m = lq + fl; } }\n"
+         "      c = send; }\n"
+         "  }\n"
+         "  return names;\n"
+         "}\n"
+         "function skipConstExpr(b, k) {\n"
+         "  while (true) { const op = b[k++]; if (op === 0x0b) return k;\n"
+         "    if (op === 0x41 || op === 0x42 || op === 0x23 || op === 0xd2) k = skipLeb(b, k);\n"
+         "    else if (op === 0x43) k += 4; else if (op === 0x44) k += 8; else if (op === 0xd0) k += 1;\n"
+         "    else throw new Error('const expr op 0x' + op.toString(16)); }\n"
+         "}\n"
+         "function walkReachable(bS) {\n"
+         "  let nImpFn = 0; const roots = [], edges = [];\n"
+         "  for (const s of splitSections(bS)) {\n"
+         "    const b = s.payload;\n"
+         "    if (s.id === 2) { const [n, q0] = uleb(b, 0); let c = q0;\n"
+         "      for (let i = 0; i < n; i++) { const [l1, a1] = uleb(b, c); c = a1 + l1; const [l2, a2] = uleb(b, c); c "
+         "= a2 + l2;\n"
+         "        const k = b[c++]; if (k === 0) { nImpFn++; c = skipLeb(b, c); }\n"
+         "        else if (k === 1) { c++; const fl = b[c++]; c = skipLeb(b, c); if (fl & 1) c = skipLeb(b, c); }\n"
+         "        else if (k === 2) { const fl = b[c++]; c = skipLeb(b, c); if (fl & 1) c = skipLeb(b, c); }\n"
+         "        else if (k === 3) { c += 2; } } }\n"
+         "    else if (s.id === 7) { const [n, q0] = uleb(b, 0); let c = q0;\n"
+         "      for (let i = 0; i < n; i++) { const [nl, a1] = uleb(b, c); c = a1 + nl; const kind = b[c++]; const "
+         "[idx, a2] = uleb(b, c); c = a2;\n"
+         "        if (kind === 0) roots.push(idx); } }\n"
+         "    else if (s.id === 8) { const [idx] = uleb(b, 0); roots.push(idx); }\n"
+         "    else if (s.id === 9) { const [n, q0] = uleb(b, 0); let c = q0;\n"
+         "      for (let i = 0; i < n; i++) { const [fl, a0] = uleb(b, c); c = a0;\n"
+         "        if (fl === 0) { c = skipConstExpr(b, c); const [cnt, a1] = uleb(b, c); c = a1; for (let j = 0; j < "
+         "cnt; j++) { const [fi, a2] = uleb(b, c); c = a2; roots.push(fi); } }\n"
+         "        else if (fl === 1 || fl === 3) { c++; const [cnt, a1] = uleb(b, c); c = a1; for (let j = 0; j < cnt; "
+         "j++) { const [fi, a2] = uleb(b, c); c = a2; roots.push(fi); } }\n"
+         "        else if (fl === 2) { c = skipLeb(b, c); c = skipConstExpr(b, c); c++; const [cnt, a1] = uleb(b, c); "
+         "c = a1; for (let j = 0; j < cnt; j++) { const [fi, a2] = uleb(b, c); c = a2; roots.push(fi); } }\n"
+         "        else throw new Error('unsupported elem flags=' + fl); } }\n"
+         "    else if (s.id === 10) { const [n, q0] = uleb(b, 0); let c = q0;\n"
+         "      for (let i = 0; i < n; i++) { const [bs, q1] = uleb(b, c); const be = q1 + bs; const [nd, q2] = "
+         "uleb(b, q1); let lp = q2;\n"
+         "        for (let d = 0; d < nd; d++) { const [, q3] = uleb(b, lp); lp = q3 + 1; }\n"
+         "        const calls = []; let k = lp;\n"
+         "        while (k < be) { const op = b[k++];\n"
+         "          if (op === 0x00 || op === 0x01 || op === 0x05 || op === 0x0b || op === 0x0f || op === 0x19 || op "
+         "=== 0x1a || op === 0x1b || op === 0xd1 || (op >= 0x45 && op <= 0xc4)) {}\n"
+         "          else if (op === 0x02 || op === 0x03 || op === 0x04 || op === 0x06) { const bt = b[k]; k = (bt & "
+         "0x80) ? skipLeb(b, k) : k + 1; }\n"
+         "          else if (op === 0x10 || op === 0x12 || op === 0xd2) { const [fi, nk] = uleb(b, k); k = nk; "
+         "calls.push(fi); }\n"
+         "          else if (op === 0x07 || op === 0x08 || op === 0x09 || op === 0x0c || op === 0x0d || op === 0x18 || "
+         "(op >= 0x20 && op <= 0x26) || op === 0x3f || op === 0x40 || op === 0x41 || op === 0x42) k = skipLeb(b, k);\n"
+         "          else if (op === 0x0e) { const [tc, tq] = uleb(b, k); k = tq; for (let t = 0; t <= tc; t++) k = "
+         "skipLeb(b, k); }\n"
+         "          else if (op === 0x11 || op === 0x13 || (op >= 0x28 && op <= 0x3e)) { k = skipLeb(b, skipLeb(b, "
+         "k)); }\n"
+         "          else if (op === 0x1c) { const [vc, vq] = uleb(b, k); k = vq + vc; }\n"
+         "          else if (op === 0xd0) k += 1; else if (op === 0x43) k += 4; else if (op === 0x44) k += 8;\n"
+         "          else if (op === 0xfc) { const [sub, sq] = uleb(b, k); k = sq;\n"
+         "            if (sub === 8 || sub === 10 || sub === 12 || sub === 14) k = skipLeb(b, skipLeb(b, k));\n"
+         "            else if (sub === 9 || sub === 11 || sub === 13 || sub === 15 || sub === 16 || sub === 17) k = "
+         "skipLeb(b, k);\n"
+         "            else if (sub > 7) throw new Error('unknown 0xfc sub=' + sub); }\n"
+         "          else if (op === 0xfd) { const [sub, sq] = uleb(b, k); k = sq;\n"
+         "            if ((sub <= 11) || sub === 92 || sub === 93) k = skipLeb(b, skipLeb(b, k));\n"
+         "            else if (sub === 12 || sub === 13) k += 16;\n"
+         "            else if ((sub >= 21 && sub <= 34)) k += 1;\n"
+         "            else if (sub >= 84 && sub <= 91) { k = skipLeb(b, skipLeb(b, k)) + 1; } }\n"
+         "          else throw new Error('unknown wasm opcode 0x' + op.toString(16)); }\n"
+         "        if (k !== be) throw new Error('body decode desync');\n"
+         "        edges.push(calls); c = be; } }\n"
+         "  }\n"
+         "  const seen = new Set(roots), q = [...roots];\n"
+         "  while (q.length > 0) { const fi = q.pop(); const bi = fi - nImpFn;\n"
+         "    if (bi >= 0 && bi < edges.length) { for (const t of edges[bi]) { if (!seen.has(t)) { seen.add(t); "
+         "q.push(t); } } } }\n"
+         "  return seen;\n"
+         "}\n"))
+
+  ;; JS command-line modes of the reachability audit: mutate-export-test, forbid and require.
+  (def- wasm-reach-modes-js () -> str
+    (cat "const [mode, pS, pU, ...targets] = process.argv.slice(2);\n"
+         "const bS = fs.readFileSync(pS), bU = fs.readFileSync(pU);\n"
+         "if (mode === 'mutate-export-test') {\n"
+         "  const mut = Buffer.from(bS);\n"
+         "  const expSec = splitSections(mut).find(s => s.id === 7);\n"
+         "  if (!expSec || expSec.payload.length < 3) { console.error('missing export section'); process.exit(1); }\n"
+         "  mut[expSec.start + 2] ^= 0x01;\n"
+         "  let caught = false; try { verifyNonCustomIdentical(mut, bU); } catch (e) { caught = "
+         "String(e.message).includes('section 7'); }\n"
+         "  if (!caught) { console.error('mutate-export-test did NOT fail on section 7'); process.exit(1); }\n"
+         "  console.log('MUTATE_EXPORT_NEG_OK'); process.exit(0);\n"
+         "}\n"
+         "verifyNonCustomIdentical(bS, bU);\n"
+         "const names = readNames(bU), reach = walkReachable(bS);\n"
+         "const reachNames = new Set(); for (const fi of reach) { const nm = names.get(fi); if (nm) "
+         "reachNames.add(nm); }\n"
+         "function checkStoredEof(bW) {\n"
+         "  const ex = new WebAssembly.Instance(new WebAssembly.Module(bW), {}).exports; ex.alien_lib_init();\n"
+         "  const ip = Number(ex.alien_wasm_alloc(128)) >>> 0, lp = Number(ex.alien_wasm_alloc(56)) >>> 0;\n"
+         "  const op = Number(ex.alien_wasm_alloc(128)) >>> 0, mp = Number(ex.alien_wasm_alloc(24)) >>> 0, ep = "
+         "Number(ex.alien_wasm_alloc(128)) >>> 0;\n"
+         "  const dv = new DataView(ex.memory.buffer, lp, 56);\n"
+         "  [4096n, 4096n, 8388608n, 33554432n, 2048n, 8388608n, (8388608n << 32n) | 1n].forEach((v, i) => "
+         "dv.setBigUint64(i * 8, v, true));\n"
+         "  const run = (hx, rcWant, msgWant) => {\n"
+         "    const p = Buffer.from(hx, 'hex'); new Uint8Array(ex.memory.buffer, ip, p.length).set(p);\n"
+         "    const rc = ex.amm_wasm_decode(ip, BigInt(p.length), lp, op, 128n, mp);\n"
+         "    const el = Number(ex.amm_wasm_last_error_copy(ep, 128n));\n"
+         "    const msg = Buffer.from(ex.memory.buffer, ep, el).toString('utf8');\n"
+         "    if (rc !== rcWant || msg !== msgWant) throw new Error('stored-eof mismatch: rc=' + rc + ' msg=' + msg);\n"
+         "  };\n"
+         "  run('89504e470d0a1a0a0000000d49484452000000010000000108000000003a7e9b5500000007494441547801010300fcffe75351"
+         "af0000000049454e44ae426082', -4n, 'png: deflate: unexpected end of stream');\n"
+         "  run('89504e470d0a1a0a0000000d49484452000000010000000108000000003a7e9b550000000a494441547801010300fcff000000"
+         "7ca7aff30000000049454e44ae426082', -3n, 'png: deflate: output exceeds limit');\n"
+         "}\n"
+         "if (mode === 'forbid') {\n"
+         "  for (const t of targets) { if (reachNames.has(t)) { console.error('FORBIDDEN_REACHABLE: ' + t); "
+         "process.exit(1); } }\n"
+         "  if (targets.length > 1) checkStoredEof(bS);\n"
+         "  console.log('REACH_FORBID_OK reachable=' + reach.size + ' checked=' + targets.length);\n"
+         "} else if (mode === 'require') {\n"
+         "  for (const t of targets) { if (!reachNames.has(t)) { console.error('REQUIRED_MISSING: ' + t); "
+         "process.exit(1); } }\n"
+         "  checkStoredEof(bS);\n"
+         "  console.log('REACH_REQUIRE_OK reachable=' + reach.size + ' checked=' + targets.length);\n"
+         "} else { console.error('bad mode ' + mode); process.exit(2); }\n"))
+
+  ;; Compiles one Wasm32 SDK module with exact build_web.aln flags, optionally omitting --wasm-strip.
+  (def- build-sdk-wasm-opt ((alien str) (src str) (out-path str) (strip bool)) -> i64 (!exec !fs-ro)
+    (let* ((base (list alien "--lib-dir" "lib" "--target" "wasm32-web" "--lib"
+                       "--strict-types" "--strict-c-abi"
+                       "--wasm-min-pages" "16" "--wasm-max-pages" "4096" "--wasm-compact"))
+           (cmd (append base (if strip
+                               (list "--wasm-strip" "--file" src "--out-obj" out-path)
+                               (list "--file" src "--out-obj" out-path))))
+           (r (sh/exec-cmd cmd "")))
+      (at r 0)))
+
+  ;; Runs W13-D Section 6.2 emitted-Wasm non-custom-section identity & call-graph reachability audit
+  ;; + 2 negative self-tests.
+  (def- run-wasm-reach-audit ((alien str) (tmp str) (dist str) (node-st (pair str str)) (bun-st (pair str str)))
+    -> i64 (!io !fs !fs-ro !exec)
+    (let ((eng (cond ((equal (car node-st) "ok") (cdr node-st))
+                     ((equal (car bun-st) "ok") (cdr bun-st))
+                     (t ""))))
+      (if (fx= (len eng) 0)
+        (progn (print "[SKIP] wasm32 reachability audit: no node/bun runtime found") 0)
+        (let* ((js (sh/path-join tmp "wasm_reach_audit.js")) (_ (write-file js (wasm-reach-audit-js-src)))
+               (dec-s (sh/path-join dist "alien_media_decode.wasm"))
+               (full-s (sh/path-join dist "alien_media_full.wasm"))
+               (dec-u (sh/path-join tmp "alien_media_decode_unstripped.wasm"))
+               (full-u (sh/path-join tmp "alien_media_full_unstripped.wasm"))
+               (neg-src (sh/path-join tmp "neg1_enc_leak.aln"))
+               (neg-s (sh/path-join tmp "neg1_enc_leak.wasm"))
+               (neg-u (sh/path-join tmp "neg1_enc_leak_unstripped.wasm"))
+               (_ (write-file neg-src
+                    (cat "(import result :as res)\n(import image :as img)\n(import jpeg_enc :as je)\n"
+                         "(def leak-call () -> i64\n"
+                         "  (match (img/image-make 8 8 3 8 (u8-vec-make 192 128)) ((res/Err _) -1)\n"
+                         "    ((res/Ok im) (match (je/jpeg-encode-opts im (je/jpeg-enc-opts 75 'y420 nil 0 65536)) "
+                         "((res/Err _) -2) ((res/Ok s) (len s))))))\n"
+                         "(export-c \"leak_call\" leak-call () -> i64)\n")))
+               (b1 (build-sdk-wasm-opt alien "lib/media_ffi_decode_wasm.aln" dec-u nil))
+               (b2 (build-sdk-wasm-opt alien "lib/media_ffi_full_wasm.aln" full-u nil))
+               (b3 (build-sdk-wasm-opt alien neg-src neg-s t)) (b4 (build-sdk-wasm-opt alien neg-src neg-u nil))
+               (targets (list "rt_r5_fdct8x8_hw" "rt_w1r5_fdct8x8" "jpeg_enc/jpeg-encode-opts"
+                              "media_tile/media-decode-region" "media_meta/media-extract-meta"
+                              "webp_vp8_tile/vp8-decode-yuv-prefix")))
+          (if (or (not (= b1 0)) (not (= b2 0)) (not (= b3 0)) (not (= b4 0)))
+            (progn (print "[FAIL] wasm32 reachability audit: unstripped/neg1 build failed") 1)
+            (let* ((r-dec (sh/exec-cmd (append (list eng js "forbid" dec-s dec-u) targets) ""))
+                   (r-full (sh/exec-cmd (append (list eng js "require" full-s full-u) targets) ""))
+                   (r-neg1 (sh/exec-cmd (list eng js "forbid" neg-s neg-u "jpeg_enc/jpeg-encode-opts") ""))
+                   (r-neg2 (sh/exec-cmd (list eng js "mutate-export-test" dec-s dec-u) "")))
+              (cond
+                ((not (= (at r-dec 0) 0))
+                 (progn (print (cat "[FAIL] wasm32 reachability audit (decode forbid): "
+                                    (s/trim (cat (at r-dec 2) (at r-dec 1))))) 1))
+                ((not (= (at r-full 0) 0))
+                 (progn (print (cat "[FAIL] wasm32 reachability audit (full require): "
+                                    (s/trim (cat (at r-full 2) (at r-full 1))))) 1))
+                ((or (= (at r-neg1 0) 0)
+                     (not (s/contains (at r-neg1 2) "FORBIDDEN_REACHABLE: jpeg_enc/jpeg-encode-opts")))
+                 (progn (print (cat "[FAIL] wasm32 reachability audit (neg1 leak did not fail closed): "
+                                    (s/trim (cat (at r-neg1 2) (at r-neg1 1))))) 1))
+                ((not (= (at r-neg2 0) 0))
+                 (progn (print (cat "[FAIL] wasm32 reachability audit (neg2 export mutation): "
+                                    (s/trim (cat (at r-neg2 2) (at r-neg2 1))))) 1))
+                (t (progn (print (cat "[PASS] wasm32 Section 6.2 emitted-Wasm non-custom-section identity + "
+                                      "reachability + stored-eof ABI audit"))
+                          0)))))))))
+
+  ;; Count non-overlapping occurrences of `needle` in `hay` starting at byte `from`.
+  (def- count-substr ((hay str) (needle str) (from i64) (n i64)) -> i64
+    (let ((i (string-find hay needle from)))
+      (if (fx< i 0) n (count-substr hay needle (fx+ i (len needle)) (fx+ n 1)))))
+
+  ;; True when every byte of `x` from index `i` is 7-bit ASCII.
+  (def- all-ascii-from ((x str) (i i64)) -> bool
+    (cond ((fx>= i (len x)) t) ((fx> (byte x i) 127) nil) (t (all-ascii-from x (fx+ i 1)))))
+
+  ;; First element id in `ids` with no `id="..."` attribute in `html`, or "" when all are present.
+  (def- first-missing-id ((html str) (ids (list str))) -> str
+    (cond ((null ids) "") ((not (s/contains html (cat "id=\"" (car ids) "\""))) (car ids))
+          (t (first-missing-id html (cdr ids)))))
+
+  ;; Strip all `<!-- ... -->` HTML comments; returns `(cons t active-html)` or `(cons nil "")` on unclosed comment.
+  (def- strip-html-comments ((html str) (pos i64) (acc (list str))) -> (pair bool str)
+    (let ((i (string-find html "<!--" pos)))
+      (if (fx< i 0)
+        (cons t (string-join (reverse (cons (substring html pos (len html)) acc)) ""))
+        (let ((j (string-find html "-->" (fx+ i 4))))
+          (if (fx< j 0)
+            (cons nil "")
+            (strip-html-comments html (fx+ j 3) (cons (substring html pos i) acc)))))))
+
+  ;; Pure verdict on a generated Studio <OUT_DIR>/index.html: "" when valid, else the first failure reason.
+  ;; Strips HTML comments first so commented-out <script>/<link> tags or DOM ids can never satisfy checks.
+  (def- studio-index-verdict ((html str)) -> str
+    (let ((st (strip-html-comments html 0 nil)))
+      (if (not (car st))
+        "unclosed HTML comment"
+        (let* ((active (cdr st))
+               (missing (first-missing-id active
+                                          (list "wasm-status" "probe-badge" "latency-badge"
+                                                "file-input" "drop-zone" "preview-canvas"
+                                                "meta-source" "meta-dims" "thumb-detail"
+                                                "crop-detail" "auto-orient-toggle" "meta-xmp-preview"
+                                                "encode-format" "quality-slider"
+                                                "encode-btn" "download-btn" "enc-bytes" "error-banner"))))
+          (cond
+            ((not (s/starts-with html "<!DOCTYPE html>\n")) "missing <!DOCTYPE html> prologue")
+            ((not (all-ascii-from html 0)) "non-ASCII byte in markup")
+            ((fx> (len missing) 0) (cat "missing DOM id " missing))
+            ((not (fx= (count-substr active "<script" 0 0) 1)) "expected exactly one active <script> tag")
+            ((or (s/contains active "<template") (s/contains active "<noscript") (s/contains active "<textarea"))
+             "inert container in markup")
+            ((not (s/contains active "<script type=\"module\" src=\"./studio.mjs\"></script>\n</body>"))
+             "entry script not direct child before </body>")
+            ((not (s/contains active "<link rel=\"stylesheet\" href=\"./studio.css\">"))
+             "missing active ./studio.css stylesheet")
+            ((or (s/contains active "http:") (s/contains active "https:") (s/contains active "=\"//"))
+             "external URL in markup")
+            (t ""))))))
+
+  ;; Inline ESM probe: serves <OUT_DIR> over HTTP, verifies active <script> tag, boots studio.mjs to Wasm32 Ready.
+  (def- studio-http-boot-js () -> str
+    (cat
+      "import http from 'node:http'; import fs from 'node:fs'; import path from 'node:path'; import { pathToFileURL } "
+      "from 'node:url';\n"
+      "const dir = process.argv[2]; const mime = { '.html':'text/html', '.mjs':'text/javascript', '.css':'text/css', "
+      "'.wasm':'application/wasm' };\n"
+      "const hits = new Set();\n"
+      "const srv = http.createServer((req, res) => {\n"
+      "  const rel = (req.url || '/').split('?')[0].replace(/^\\/+/, '') || 'index.html';\n"
+      "  const fp = path.resolve(dir, rel);\n"
+      "  if (!fp.startsWith(path.resolve(dir) + path.sep) || !fs.existsSync(fp)) { res.statusCode = 404; "
+      "res.end('404'); return; }\n"
+      "  hits.add('/' + rel); res.setHeader('Connection', 'close'); res.setHeader('Content-Type', "
+      "mime[path.extname(fp)] || 'application/octet-stream'); res.end(fs.readFileSync(fp));\n"
+      "});\n"
+      "await new Promise((r) => srv.listen(0, '127.0.0.1', r));\n"
+      "const base = 'http://127.0.0.1:' + srv.address().port;\n"
+      "try {\n"
+      "  const hr = await fetch(base + '/index.html'); if (!hr.ok) throw new Error('HTTP ' + hr.status);\n"
+      "  const raw = await hr.text(); if (/<!--(?![\\s\\S]*?-->)/.test(raw)) throw new Error('unclosed comment');\n"
+      "  const active = raw.replace(/<!--[\\s\\S]*?-->/g, '');\n"
+      "  if (/<(template|noscript|textarea)\\b/i.test(active)) throw new Error('inert container wrapping script');\n"
+      "  const ms = [...active.matchAll(/<script\\s+type=\"module\"\\s+src=\"([^\"]+)\"><\\/script>\\s*<\\/body>/g)];\n"
+      "  if (ms.length !== 1 || (active.match(/<script\\b/gi) || []).length !== 1) throw new Error('expected 1 active "
+      "direct-body module script');\n"
+      "  const cssR = await fetch(base + '/studio.css'); if (!cssR.ok) throw new Error('studio.css HTTP ' + "
+      "cssR.status);\n"
+      "  const els = new Map(); let puts = 0;\n"
+      "  const mkEl = (id) => ({ id, textContent: '', value: id === 'encode-format' ? '1' : '82', checked: true, "
+      "hidden: true, disabled: false, className: '', style: {}, width: 1, height: 1, dataset: {},\n"
+      "    classList: { toggle() {}, remove() {} }, addEventListener() {}, click() {}, remove() {}, appendChild() {},\n"
+      "    getContext: () => ({ clearRect() {}, putImageData() { puts++; } }) });\n"
+      "  const getEl = (id) => { if (!els.has(id)) els.set(id, mkEl(id)); return els.get(id); };\n"
+      "  const mkBtns = (k, vs) => vs.map((v) => Object.assign(mkEl('b_' + k + '_' + v), { dataset: { [k]: String(v) } "
+      "}));\n"
+      "  const qs = { '.sample-btn': mkBtns('sample', ['exif6', 'gradient']), '.preset-btn': mkBtns('preset', [0, 1]), "
+      "'.thumb-btn': mkBtns('scale', [1, 2]), '.crop-btn': mkBtns('crop', ['full']) };\n"
+      "  globalThis.ImageData = class ImageData { constructor(d, w, h) { this.data = d; this.width = w; this.height = "
+      "h; } };\n"
+      "  globalThis.window = { addEventListener() {} };\n"
+      "  globalThis.document = { getElementById: getEl, querySelectorAll: (s) => qs[s] || [], createElement: mkEl, "
+      "body: { appendChild() {} } };\n"
+      "  const origFetch = globalThis.fetch;\n"
+      "  globalThis.fetch = (u, o) => origFetch(typeof u === 'string' && !/^https?:/.test(u) ? new URL(u, base + "
+      "'/index.html').href : u, o);\n"
+      "  await import(pathToFileURL(path.resolve(dir, ms[0][1])).href);\n"
+      "  const dead = Date.now() + 15000;\n"
+      "  while (Date.now() < dead && !(getEl('wasm-status').textContent.startsWith('Wasm32 Ready (') && puts > 0)) "
+      "await new Promise((r) => setTimeout(r, 20));\n"
+      "  const st = getEl('wasm-status').textContent, err = getEl('error-banner').textContent;\n"
+      "  if (!st.startsWith('Wasm32 Ready (') || puts < 1 || err) throw new Error('boot failed: status=' + st + ' "
+      "puts=' + puts + ' err=' + err);\n"
+      "  if (!hits.has('/alien_media_full.wasm') || !hits.has('/studio_core.wasm')) throw new Error('missing wasm HTTP "
+      "fetch');\n"
+      "  console.log('HTTP_BOOT_OK ' + st + ' puts=' + puts);\n"
+      "} finally { srv.closeAllConnections?.(); srv.close(); }\n"))
+
+  ;; First name in `files` that is not a regular file under `dir`, or "" when all are present.
+  (def- first-missing-file ((dir str) (files (list str))) -> str !fs-ro
+    (cond ((null files) "") ((not (sh/file-p (sh/path-join dir (car files)))) (car files))
+          (t (first-missing-file dir (cdr files)))))
+
+  ;; Verify build_studio.aln emitted a self-contained <OUT_DIR> (generated index.html + negative control
+  ;; + live HTTP boot).
+  (def- check-studio-dist ((tmp str) (sdist str) (eng str)) -> i64 (!io !fs !fs-ro !exec)
+    (let ((absent (first-missing-file sdist (list "index.html" "studio.mjs" "studio.css" "index.mjs"
+                                                  "alien_media_full.wasm" "studio_core.wasm"))))
+      (if (fx> (len absent) 0)
+        (progn (print (cat "[FAIL] studio dist: missing " absent)) 1)
+        (let* ((raw-html (read-file (sh/path-join sdist "index.html")))
+               (v (studio-index-verdict raw-html))
+               (stag "<script type=\"module\" src=\"./studio.mjs\"></script>")
+               (si (string-find raw-html stag 0))
+               (neg-html (if (fx>= si 0)
+                           (cat (substring raw-html 0 si) "<!-- " stag " -->"
+                                (substring raw-html (fx+ si (len stag)) (len raw-html)))
+                           raw-html))
+               (tpl-html (if (fx>= si 0)
+                           (cat (substring raw-html 0 si) "<template>" stag "</template>"
+                                (substring raw-html (fx+ si (len stag)) (len raw-html)))
+                           raw-html))
+               (v-neg (studio-index-verdict neg-html))
+               (v-tpl (studio-index-verdict tpl-html)))
+          (cond
+            ((fx> (len v) 0) (progn (print (cat "[FAIL] studio dist index.html: " v)) 1))
+            ((fx= (len v-neg) 0) (progn (print "[FAIL] studio dist: commented-out <script> tag was not rejected") 1))
+            ((fx= (len v-tpl) 0)
+             (progn (print "[FAIL] studio dist: <template>-wrapped inert <script> tag was not rejected") 1))
+            ((not (equal (read-file (sh/path-join sdist "studio.mjs")) (read-file "examples/media/studio/studio.mjs")))
+             (progn (print "[FAIL] studio dist: studio.mjs differs from examples/media/studio/studio.mjs") 1))
+            ((not (equal (read-file (sh/path-join sdist "studio.css")) (read-file "examples/media/studio/studio.css")))
+             (progn (print "[FAIL] studio dist: studio.css differs from examples/media/studio/studio.css") 1))
+            (t
+             (let* ((probe (sh/path-join tmp "studio_http_boot_probe.mjs"))
+                    (_ (write-file probe (studio-http-boot-js)))
+                    (hb (sh/exec-cmd (list eng probe sdist) "")))
+               (if (not (= (at hb 0) 0))
+                 (progn (print (cat "[FAIL] studio dist HTTP boot: " (s/trim (cat (at hb 2) (at hb 1))))) 1)
+                 (progn
+                   (print (cat "[PASS] studio dist: active index.html + commented-script neg-ctrl + "
+                               (s/trim (at hb 1)))) 0)))))))))
+
+  ;; Builds Studio v2 via build_studio.aln (8192-page heap) into tmp and runs examples/media/studio/e2e_test.mjs.
+  (def- run-studio-e2e-check ((alien str) (tmp str) (node-st (pair str str)) (bun-st (pair str str)))
+    -> i64 (!io !fs !fs-ro !exec)
+    (let ((eng (cond ((equal (car node-st) "ok") (cdr node-st)) ((equal (car bun-st) "ok") (cdr bun-st)) (t ""))))
+      (if (fx= (len eng) 0)
+        (progn (print "[SKIP] studio e2e_test.mjs: no node/bun runtime found") 0)
+        (let* ((sdist (sh/path-join tmp "studio_e2e_dist")) (_ (sh/mkdir-p sdist))
+               (sb (sh/exec-cmd (list "build/alien-run" "--lib-dir" "lib"
+                                      "examples/media/studio/build_studio.aln" sdist alien) "")))
+          (if (not (= (at sb 0) 0))
+            (progn (print (cat "[FAIL] studio build_studio.aln: " (s/trim (cat (at sb 2) (at sb 1))))) 1)
+            (let ((f-dist (check-studio-dist tmp sdist eng))
+                  (r (sh/exec-cmd (list eng "examples/media/studio/e2e_test.mjs" sdist) "")))
+              (if (= (at r 0) 0)
+                (progn (print (cat "[PASS] studio e2e_test.mjs: " (s/trim (at r 1)))) f-dist)
+                (progn (print (cat "[FAIL] studio e2e_test.mjs: " (s/trim (cat (at r 2) (at r 1)))))
+                       (fx+ f-dist 1)))))))))
+
+  ;; Builds zero-import Wasm32 SDK modules and runs tests/media/web_sdk_suite.aln on available engines.
+  ;; Returns (list fail-count runtime-verified): runtime-verified is 1 when the suites passed on an engine, else 0.
+  (def run-web-sdk-check ((alien str) (tmp str) (node-st (pair str str)) (bun-st (pair str str)))
+    -> (list i64) (!io !fs !fs-ro !exec)
+    (let* ((dist (sh/path-join tmp "web_sdk_dist")) (_ (sh/mkdir-p dist))
+           (b (sh/exec-cmd (list "build/alien-run" "--lib-dir" "lib"
+                                 "ext/media_mobile/web/build_web.aln" dist alien) "")))
+      (if (not (= (at b 0) 0))
+        (progn (print (cat "[FAIL] web sdk build_web.aln: " (s/trim (at b 2)))) (list 1 0))
+        (let* ((f-sz (+ (check-wasm-size-ratchet "decode" (sh/path-join dist "alien_media_decode.wasm") 656000 256000)
+                        (check-wasm-size-ratchet "full" (sh/path-join dist "alien_media_full.wasm") 1363000 538000)))
+               (f-reach (if (= f-sz 0) (run-wasm-reach-audit alien tmp dist node-st bun-st) 0)))
+          (cond
+            ((not (= (+ f-sz f-reach) 0)) (list (+ f-sz f-reach) 0))
+            ((and (not (equal (car node-st) "ok")) (not (equal (car bun-st) "ok")))
+             (progn (print "[SKIP] web sdk web_sdk_suite.aln: no node/bun runtime found (build-only verified)")
+                    (list 0 0)))
+            (t
+             (let* ((has-node (equal (car node-st) "ok")) (has-bun (equal (car bun-st) "ok"))
+                    (synth (sh/path-join tmp "web_sdk_synth")) (_ (sh/mkdir-p synth))
+                    (es (sh/exec-cmd (list "build/alien-run" "--lib-dir" "lib"
+                                           "tests/media/sdk_contract_test.aln" "--emit-synth" synth) ""))
+                    (f-es (if (= (at es 0) 0) 0
+                            (progn (print (cat "[FAIL] web sdk synth emit: " (s/trim (cat (at es 2) (at es 1))))) 1)))
+                    (run1 (lambda ((eng (pair str str)) (nm str))
+                            (if (not (equal (car eng) "ok"))
+                              (progn (print (cat "[SKIP] web sdk " nm ": runtime unavailable")) 0)
+                              (let ((r (sh/exec-cmd (list "build/alien-run" "--lib-dir" "lib"
+                                                          "tests/media/web_sdk_suite.aln"
+                                                          "--engine" (cdr eng) dist synth) "")))
+                                (if (and (= (at r 0) 0) (s/contains (at r 1) "AMM_WEB_SDK_ALL_OK")) 0
+                                  (progn
+                                    (print (cat "[FAIL] web sdk " nm ": " (s/trim (cat (at r 2) (at r 1))))) 1))))))
+                    (f-e2e (run-studio-e2e-check alien tmp node-st bun-st))
+                    (f (if (not (= f-es 0)) f-es (+ (+ (run1 node-st "node") (run1 bun-st "bun")) f-e2e)))
+                    (eng-label (cond ((and has-node has-bun) "node+bun") (has-node "node") (t "bun"))))
+               (if (= f 0)
+                 (progn
+                   (print (cat "[PASS] ext/media_mobile/web SDK (decode+full, 0 imports, 22/28 exports, raw+bridge) on "
+                               eng-label))
+                   (list 0 1))
+                 (list f 0))))))))))
