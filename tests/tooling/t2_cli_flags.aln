@@ -1891,7 +1891,7 @@
          (f6 (chk (and (not (fx= (at r-sfx 0) 0)) (not (sh/file-p (sh/path-join sreal-sub "out.wasm"))))
                   "emit-game-sfx refuses symlinked ancestor directory" f5))
          (r-sfx-flag (sh/exec-env env-base (list alien-run "--lib-dir" "lib" "tools/scripts/games/emit-game-sfx.aln" "--bogus-flag") ""))
-         (r-hyg-flag (sh/exec-env env-base (list alien-run "--lib-dir" "lib" "tools/scripts/check-test-hygiene.aln" "--bogus-flag") ""))
+         (r-hyg-flag (sh/exec-env env-base (list alien-run "--lib-dir" "lib" "--lib-dir" "tests/acr" "tools/scripts/check-test-hygiene.aln" "--bogus-flag") ""))
          (f6b (chk (and (fx= (at r-sfx-flag 0) 2) (not (sh/exists-p "--bogus-flag"))
                         (fx= (at r-hyg-flag 0) 2))
                    "emit-game-sfx and check-test-hygiene fail closed (exit 2) on unknown flags" f6))
@@ -2502,7 +2502,8 @@
          (_t (hyg-read (sh/path-join root "tools/xa_run_tests.aln"))))
     (and (hyg-safe-p (sh/path-join root "tests/acr/net")) (sh/dir-p (sh/path-join root "tests/acr/net")))))
 
-;; Copy only real files and directories into a fresh private tree. Never reproduce links (even hard links).
+;; Copy only real files and directories into a fresh private tree. Never reproduce links (even hard links). Leave out
+;; the compiler caches that alien --auto-xao may have left next to a source.
 (def- hyg-copy ((root str) (repo str) (names (list str)) (mode sym)) -> bool (!fs !try)
   (if (null names) t
     (let* ((src (sh/path-join root (car names))) (dst (sh/path-join repo (car names)))
@@ -2510,6 +2511,7 @@
            (kind (if st (fxand (nth 2 st) 61440) 0)))
       (and (hyg-safe-p dst) (null (sys-lstat dst)) (sh/mkdir-p (sh/dirname dst))
            (cond
+             ((and (eq mode 'entries) (fx= kind 16384) (equal (car names) ".alien_xao_cache")) t)
              ((and (not (eq mode 'files)) (fx= kind 16384))
               (let ((children (sys-readdir-result src)))
                 (and (not (numberp children)) (sys-mkdir dst) (hyg-copy src dst children 'entries))))
@@ -2522,7 +2524,7 @@
 ;; Only the listed files and five input trees are needed by the wiring audit. Never reuse a partial seed.
 (def- hyg-seed-tree ((root str) (repo str)) -> bool (!fs !try)
   (let ((files (list "Makefile" "tools/xa_run_tests.aln" "bench/verify/run_verify.aln" "tests/crypto/run_verify_crypto.aln"
-                     ".github/workflows/multi-target.yml" "tools/ci/multi-target.yml"
+                     ".github/workflows/multi-target.yml" "tools/ci/multi-target.yml" ".github/workflows/windows-acr.yml"
                      "tests/web/run_web_tests.aln" "tests/browser/run_browser_tests.aln" "tests/mvc/run_mvc_tests.aln"
                      "tests/audio_rt/run_audio_rt_tests.aln" "tests/media/run_media_tests.aln"
                      "tests/multi_target/toolchain/compiler_concat_test.aln" "tests/multi_target/platforms/phase2b_apple_test.aln"
@@ -2541,7 +2543,8 @@
 ;; One fault boundary for seeding and running each group. A failed seed never invokes the probe.
 (def- hyg-group ((alien-run str) (tdir str) (name str) (env-base (list (pair str str))) (fail i64)) -> i64 (!io !fs !exec !try)
   (let* ((repo (sh/path-join tdir name)) (root (sh/cwd))
-         (cmd (list alien-run "--lib-dir" (sh/path-join root "lib") (sh/path-join root "tools/scripts/check-test-hygiene.aln")))
+         (cmd (list alien-run "--lib-dir" (sh/path-join root "lib") "--lib-dir" (sh/path-join root "tests/acr")
+                    (sh/path-join root "tools/scripts/check-test-hygiene.aln")))
          (r (xa-try (lambda ()
                       (cond
                         ((not (and (stringp root) (hyg-seed-tree root repo))) (error "unsafe or incomplete seed"))
@@ -2610,7 +2613,236 @@
               (fx= (at hook-r 0) 1) (s/contains (at hook-r 2) "t_zz_hook_missing")
               (fx= (at r-clean 0) 0))
          "check-test-hygiene rejects unregistered ACR stems in AArch64 step tables and shared hook cases"
-         checked)))
+         (run-hygiene-acr-folder-checks repo cmd plan env-base checked))))
+
+;; Faults in the ACR fixture folders as #(name do undo hygiene-text preflight-text), run by /bin/sh in the scratch tree.
+;; An empty text means that only the other checker looks for the fault.
+(def- hyg-acr-faults () -> (list (vec str))
+  (let ((away "mv tests/acr/ets tests/ets_away") (back "rm -rf tests/acr/ets; mv tests/ets_away tests/acr/ets")
+        (f "t74_acr_ets_packed.aln"))
+    (list
+      (vec "unlisted subfolder" "mkdir tests/acr/net/extra" "rmdir tests/acr/net/extra"
+           "tests/acr/net: 'extra' unexpected subfolder" "tests/acr/net/extra: unexpected subfolder")
+      (vec "subfolder of a leaf folder" (cat "mkdir tests/acr/ets/sub; mv tests/acr/ets/" f " tests/acr/ets/sub/")
+           (cat "mv tests/acr/ets/sub/" f " tests/acr/ets/; rmdir tests/acr/ets/sub")
+           "tests/acr/ets: 'sub' unexpected subfolder" "t74_acr_ets_packed: missing (in no fixture folder)")
+      (vec "missing folder" away "mv tests/ets_away tests/acr/ets"
+           "tests/acr/ets: missing or not a real (non-symlink) directory" "tests/acr/ets: missing directory")
+      (vec "empty folder" (cat away "; mkdir tests/acr/ets") back
+           "tests/acr/ets: empty fixture folder" "tests/acr/ets: empty fixture folder")
+      (vec "symlinked folder" (cat away "; ln -s ../ets_away tests/acr/ets") back
+           "tests/acr/ets: missing or not a real (non-symlink) directory" "tests/acr/ets: not a real directory")
+      (vec "symlinked parent folder" "mv tests/acr/net tests/outside; ln -s ../outside tests/acr/net; echo x > tests/outside/http/other-tree-sentinel.txt"
+           "rm tests/acr/net tests/outside/http/other-tree-sentinel.txt; mv tests/outside tests/acr/net"
+           "tests/acr/net/http: not checked, because its parent folder failed"
+           "tests/acr/net/http: not checked, because its parent folder failed")
+      (vec "symlinked fixture" (cat "mv tests/acr/ets/" f " tests/f_away; ln -s ../../f_away tests/acr/ets/" f)
+           (cat "mv -f tests/f_away tests/acr/ets/" f)
+           (cat "tests/acr/ets: '" f "' not a regular non-symlink file") (cat "tests/acr/ets/" f ": not a regular non-symlink file"))
+      (vec "same name in two folders" (cat "cp tests/acr/ets/" f " tests/acr/net/http/") (cat "rm tests/acr/net/http/" f)
+           (cat "'" f "' also present in tests/acr/ets/") (cat f ": present in both tests/acr/ets/" f " and tests/acr/net/http/" f))
+      (vec "unregistered fixture in a subfolder" "echo '(def main () 0)' > tests/acr/memory/t_zz_stray.aln" "rm tests/acr/memory/t_zz_stray.aln"
+           "tests/acr/memory: 't_zz_stray.aln' not registered" "tests/acr/memory/t_zz_stray.aln: not registered")
+      (vec "unregistered fixture in tests/acr" "echo '(def main () 0)' > tests/acr/t_zz_stray.aln" "rm tests/acr/t_zz_stray.aln"
+           "tests/acr: 't_zz_stray.aln' not registered" "tests/acr/t_zz_stray.aln: not registered")
+      (vec "unknown file" "echo x > tests/acr/net/tls/notes.txt" "rm tests/acr/net/tls/notes.txt"
+           "tests/acr/net/tls: 'notes.txt' not an .aln fixture" "tests/acr/net/tls/notes.txt: not an .aln fixture")
+      (vec "hidden folder" "mkdir tests/acr/ets/.cache" "rmdir tests/acr/ets/.cache"
+           "tests/acr/ets: '.cache' hidden entry" "tests/acr/ets/.cache: hidden entry")
+      (vec "symlink named like the compiler cache" "ln -s ../net tests/acr/ets/.alien_xao_cache" "rm tests/acr/ets/.alien_xao_cache"
+           "tests/acr/ets: '.alien_xao_cache' hidden entry" "tests/acr/ets/.alien_xao_cache: hidden entry")
+      (vec "missing helper" "mv tests/acr/acr_net_helpers.aln tests/h_away" "mv tests/h_away tests/acr/acr_net_helpers.aln"
+           "'acr_net_helpers' is in no fixture folder" "acr_net_helpers: missing (in no fixture folder)")
+      (vec "direct fixture that no runner names"
+           "cp tests/acr/run-acr-tests.aln tests/r_away; sed 's/\"t_w13b_tree_shake\"/\"t64_acr_dwarf_caps\"/' tests/r_away > tests/acr/run-acr-tests.aln"
+           "mv tests/r_away tests/acr/run-acr-tests.aln"
+           "'t_w13b_tree_shake' unwired (no scheduled list holds it, and its runner never resolves it)" ""))))
+
+;; A fault that runs setup, rewrites the registry with the sed script edit, and ends with cleanup. Both checkers must
+;; print want, or want-p from the preflight when that is not nil.
+(def- hyg-reg-fault ((name str) (setup str) (edit str) (cleanup str) (want str) (want-p (? str))) -> (vec str)
+  (let ((reg "tests/acr/acr_fixture_registry.aln"))
+    (vec name (cat setup "; cp " reg " tests/reg_away; sed '" edit "' tests/reg_away > " reg)
+         (cat "mv tests/reg_away " reg "; " cleanup) want (if (null want-p) want want-p))))
+
+;; Faults in the lists of the ACR fixture registry. The first three move real fixtures out of tests/acr, so only the
+;; check of the folder path can notice them: through "..", through a link below testdata/, and by an absolute path.
+(def- hyg-acr-list-faults () -> (list (vec str))
+  (let ((out "mkdir tests/outside; mv tests/acr/codegen tests/outside/real") (ets "s|\"tests/acr/ets\"|")
+        (in "mv tests/outside/real tests/acr/codegen; rm -rf tests/outside") (f "t74_acr_ets_packed.aln")
+        (none "true") (unsafe "unsafe ACR fixture folder: "))
+    (list
+      (hyg-reg-fault "folder outside through .." out "s|\"tests/acr/codegen\"|\"tests/acr/../outside/real\"|" in
+        (cat unsafe "tests/acr/../outside/real") nil)
+      (hyg-reg-fault "folder outside through a link below testdata"
+        (cat out "; mkdir tests/acr/testdata/side; ln -s ../../../outside tests/acr/testdata/side/alias")
+        "s|\"tests/acr/codegen\"|\"tests/acr/testdata/side/alias/real\"|" (cat in "; rm -rf tests/acr/testdata/side")
+        "listed without its parent before it: tests/acr/testdata/side/alias/real" nil)
+      (hyg-reg-fault "absolute folder outside" (cat "mkdir tests/outside; mv tests/acr/ets/" f " tests/outside/")
+        (cat ets "& \"'\"$PWD\"'/tests/outside\"|") (cat "mv tests/outside/" f " tests/acr/ets/; rm -rf tests/outside")
+        (cat unsafe "/") nil)
+      (hyg-reg-fault "testdata as a folder" none (cat ets "& \"tests/acr/testdata\"|") none
+        "testdata cannot be an ACR fixture folder" nil)
+      (hyg-reg-fault "folder below testdata" "mkdir tests/acr/testdata/sub"
+        (cat ets "& \"tests/acr/testdata\" \"tests/acr/testdata/sub\"|") "rmdir tests/acr/testdata/sub"
+        "listed without its parent before it: tests/acr/testdata/sub" nil)
+      (hyg-reg-fault "folder with a . part" none (cat ets "\"tests/acr/./ets\"|") none (cat unsafe "tests/acr/./ets") nil)
+      (hyg-reg-fault "folder with //" none (cat ets "\"tests/acr//ets\"|") none (cat unsafe "tests/acr//ets") nil)
+      (hyg-reg-fault "folder with a trailing slash" none (cat ets "\"tests/acr/ets/\"|") none (cat unsafe "tests/acr/ets/") nil)
+      (hyg-reg-fault "folder with a backslash" none (cat ets "\"tests/acr/ets\\\\\\\\x\"|") none (cat unsafe "tests/acr/ets\\x") nil)
+      (hyg-reg-fault "folder listed twice" none (cat ets "& &|") none "duplicate ACR fixture folder: tests/acr/ets" nil)
+      (hyg-reg-fault "tests/acr listed twice" none (cat ets "& \"tests/acr\"|") none
+        "duplicate ACR fixture folder: tests/acr" nil)
+      (hyg-reg-fault "tests/acr not listed" none "s|(list \"tests/acr\"$|(list|" none
+        "tests/acr is not listed as an ACR fixture folder" nil)
+      (hyg-reg-fault "parent folder not listed" none "/\"tests\\/acr\\/net\"$/d" none
+        "listed without its parent before it: tests/acr/net/http" nil)
+      (hyg-reg-fault "folder removed from the list" none "/\"tests\\/acr\\/ets\"/d" none
+        "tests/acr: 'ets' unexpected subfolder" "tests/acr/ets: unexpected subfolder")
+      (hyg-reg-fault "numbered fixture listed as a support file" "echo '(def main () 0)' > tests/acr/t05_new.aln"
+        "s|\"t_perf_acr_compile\"))$|\"t_perf_acr_compile\" \"t05_new\"))|" "rm tests/acr/t05_new.aln"
+        "ACR support file named like a fixture: t05_new" nil)
+      (hyg-reg-fault "hidden support file" "echo '(def main () 0)' > tests/acr/.ghost.aln"
+        "s|\"t_perf_acr_compile\"))$|\"t_perf_acr_compile\" \".ghost\"))|" "rm tests/acr/.ghost.aln"
+        "tests/acr: '.ghost.aln' hidden entry" "tests/acr/.ghost.aln: hidden entry")
+      (hyg-reg-fault "hidden registered fixture" "echo '(def main () 0)' > tests/acr/net/http/.fixture.aln"
+        "s|\"t16_acr_http\"$|& \".fixture\"|" "rm tests/acr/net/http/.fixture.aln"
+        "tests/acr/net/http: '.fixture.aln' hidden entry" "tests/acr/net/http/.fixture.aln: hidden entry")
+      (hyg-reg-fault "fixture in both an x64 list and the AArch64-only list" none
+        "s|^    (list))$|    (list \"t16_acr_http\"))|" none "t16_acr_http: in both an x64 list and a64-only-fixtures" "")
+      (hyg-reg-fault "AArch64-only fixture that its runner never resolves" "echo '(def main () 0)' > tests/acr/ets/t_zz_a64.aln"
+        "s|^    (list))$|    (list \"t_zz_a64\"))|" "rm tests/acr/ets/t_zz_a64.aln" "'t_zz_a64' unwired" "")
+      ;; run-acr-tests.aln only compares this name, to choose extra cells. The AArch64 runner does run it, but that must
+      ;; not hide the lost x86-64 runs. The preflight does not check wiring.
+      (vec "direct fixture that the runner only compares"
+           "cp tests/acr/acr_fixture_registry.aln tests/reg_away; sed '/\"t70_acr_tcp_pin_close_stress\"/d; s|\"t_w13b_tree_shake\"|& \"t70_acr_tcp_pin_close_stress\"|' tests/reg_away > tests/acr/acr_fixture_registry.aln"
+           "mv tests/reg_away tests/acr/acr_fixture_registry.aln"
+           "'t70_acr_tcp_pin_close_stress' unwired (no scheduled list holds it, and its runner never resolves it)" ""))))
+
+;; A fault made by the sed script edit in the Windows workflow, which only the hygiene gate checks.
+(def- hyg-yml-fault ((name str) (edit str) (want str)) -> (vec str)
+  (let ((yml ".github/workflows/windows-acr.yml"))
+    (vec name (cat "cp " yml " tests/yml_away; sed '" edit "' tests/yml_away > " yml) (cat "mv tests/yml_away " yml) want "")))
+
+;; Faults in the inputs of the Windows workflow, and a Windows-only fixture in the AArch64 runner.
+(def- hyg-acr-yml-faults () -> (list (vec str))
+  (let ((bad "is not the path of an ACR fixture") (yml "windows-acr.yml: input '") (a64 "tests/acr/run-acr-a64-tests.aln")
+        (x64 "tests/acr/run-acr-tests.aln"))
+    (list
+      (hyg-yml-fault "missing path in the Windows workflow" "s|tests/acr/scheduler/t09_work|tests/acr/moved/t09_work|"
+        (cat yml "tests/acr/moved/t09_work_stealing.aln' " bad))
+      (hyg-yml-fault "path from another folder in the Windows workflow" "s|tests/acr/scheduler/t09_work|../&|"
+        (cat yml "../tests/acr/scheduler/t09_work_stealing.aln' " bad))
+      (hyg-yml-fault "built path in the Windows workflow" "s|tests/acr/t01_basic_ping_pong.aln|\"tests/acr/$name.aln\"|"
+        (cat yml "\"tests/acr/$name.aln\"' " bad))
+      (hyg-yml-fault "Windows test commented out in the workflow" "s|tests/acr/win64/win64_fiber_abi.aln|# &|"
+        (cat yml "# tests/acr/win64/win64_fiber_abi.aln' " bad))
+      (hyg-yml-fault "Windows test only mentioned in the workflow"
+        "/win64_fiber_abi.aln/d; s|ls -lR stage|echo tests/acr/win64/win64_fiber_abi.aln; &|"
+        "'win64_fiber_abi' not built by .github/workflows/windows-acr.yml")
+      (hyg-yml-fault "Windows object builder not built" "/^ *cat build.xa_compiler_all.aln/d"
+        "windows-acr.yml: must build win64_acr_build exactly once as the object builder")
+      (hyg-yml-fault "live runner built as a test instead"
+        "s|--file tests/acr/win64/win64_acr_live|--file tests/acr/t01_basic_ping_pong|; s|tests/acr/win64/win64_fiber_abi.aln$|&\\ntests/acr/win64/win64_acr_live.aln|"
+        "windows-acr.yml: must build win64_acr_live exactly once as the live runner")
+      (hyg-yml-fault "live runner also built as a test" "s|tests/acr/win64/win64_fiber_abi.aln$|&\\ntests/acr/win64/win64_acr_live.aln|"
+        "windows-acr.yml: sources must not list win64_acr_live, which has its own build step")
+      (vec "missing Windows workflow" "mv .github/workflows/windows-acr.yml tests/yml_away" "mv tests/yml_away .github/workflows/windows-acr.yml"
+           ".github/workflows/windows-acr.yml: missing, unreadable or not a regular file" "")
+      (vec "Windows-only list in the Linux runner"
+           (cat "cp " x64 " tests/r_away; sed 's|(reg/x64-core-fixtures)|(append & (reg/win64-fixtures))|' tests/r_away > " x64)
+           (cat "mv tests/r_away " x64) "tests/acr/run-acr-tests.aln: uses win64-fixtures" "")
+      (vec "Windows-only fixture in the AArch64 runner"
+           (cat "cp " a64 " tests/r_away; sed 's|(bin-step \"t01_basic_ping_pong\" \"O1\"|(bin-step \"win64_fiber_abi\" \"O1\" nil w2 60) &|' tests/r_away > " a64)
+           (cat "mv tests/r_away " a64) "names unregistered or Windows-only fixture(s): win64_fiber_abi" ""))))
+
+;; Links above the fixture folders. Only checkers from another tree can get this far, because alien-run refuses to load
+;; a script through a link.
+(def- hyg-acr-top-faults () -> (list (vec str))
+  (list
+    (vec "symlinked tests folder" "mv tests real_tests; ln -s real_tests tests" "rm tests; mv real_tests tests"
+         "tests: missing or not a real (non-symlink) directory" "tests: not a real directory")
+    (vec "symlinked tests/acr folder" "mv tests/acr real_acr; ln -s ../real_acr tests/acr" "rm tests/acr; mv real_acr tests/acr"
+         "tests/acr: missing or not a real (non-symlink) directory" "tests/acr: not a real directory")))
+
+;; Valid changes as #(name do undo): both checkers must still pass.
+(def- hyg-acr-valid-changes () -> (list (vec str))
+  (let ((reg "tests/acr/acr_fixture_registry.aln") (a64 "tests/acr/run-acr-a64-tests.aln") (f "t37_acr_observer.aln"))
+    (list
+      (vec "compiler cache folders" "mkdir tests/acr/.alien_xao_cache tests/acr/ets/.alien_xao_cache; echo x > tests/acr/ets/.alien_xao_cache/m.xao"
+           "rm -r tests/acr/.alien_xao_cache tests/acr/ets/.alien_xao_cache")
+      (vec "listed folder whose name exists elsewhere"
+           (cat "cp " reg " tests/reg_away; mkdir tests/acr/observer/net; mv tests/acr/observer/" f " tests/acr/observer/net/; "
+                "sed 's|\"tests/acr/observer\"|& \"tests/acr/observer/net\"|' tests/reg_away > " reg)
+           (cat "mv tests/reg_away " reg "; mv tests/acr/observer/net/" f " tests/acr/observer/; rmdir tests/acr/observer/net"))
+      (vec "AArch64-only fixture that its runner resolves"
+           (cat "cp " reg " tests/reg_away; cp " a64 " tests/r_away; echo '(def main () 0)' > tests/acr/ets/t_zz_a64.aln; "
+                "sed 's|^    (list))$|    (list \"t_zz_a64\"))|' tests/reg_away > " reg "; "
+                "sed 's|(bin-step \"t01_basic_ping_pong\" \"O1\"|(bin-step \"t_zz_a64\" \"O1\" nil w2 60) &|' tests/r_away > " a64)
+           (cat "mv tests/reg_away " reg "; mv tests/r_away " a64 "; rm tests/acr/ets/t_zz_a64.aln")))))
+
+;; True when both the hygiene gate and the runner preflight pass in repo.
+(def- hyg-acr-both-pass-p (repo cmd plan env-base) -> bool !exec
+  (and (fx= (at (sh/exec-in-dir repo env-base cmd "") 0) 0) (fx= (at (sh/exec-in-dir repo env-base plan "") 0) 0)))
+
+;; Run the hygiene gate and the runner preflight in repo. True when each fails with its own exit code and text. Neither may name a
+;; file that it could only reach through a link.
+(def- hyg-acr-both-fail-p (repo cmd plan env-base (want-h str) (want-p str)) -> bool !exec
+  (let ((h (sh/exec-in-dir repo env-base cmd "")) (p (if (equal want-p "") nil (sh/exec-in-dir repo env-base plan ""))))
+    (and (fx= (at h 0) 1) (s/contains (at h 2) want-h) (not (s/contains (at h 2) "sentinel"))
+         (or (null p) (and (fx= (at p 0) 2) (s/contains (at p 2) want-p) (not (s/contains (at p 2) "sentinel")))))))
+
+;; Apply, check and undo each fault, or valid change when it has no texts, returning the names of those that got the
+;; wrong verdict (or were not undone).
+(def- hyg-acr-fault-loop (repo cmd plan env-base (faults (list (vec str))) (bad (list str))) -> (list str) !exec
+  (if (null faults)
+    (reverse bad)
+    (let* ((f (car faults))
+           (do-r (sh/exec-in-dir repo env-base (list "/bin/sh" "-ec" (at f 1)) ""))
+           (hit (and (fx= (at do-r 0) 0) (if (fx= (len f) 3)
+                                               (hyg-acr-both-pass-p repo cmd plan env-base)
+                                               (hyg-acr-both-fail-p repo cmd plan env-base (at f 3) (at f 4)))))
+           (un-r (sh/exec-in-dir repo env-base (list "/bin/sh" "-ec" (at f 2)) "")))
+      (hyg-acr-fault-loop repo cmd plan env-base (cdr faults) (if (and hit (fx= (at un-r 0) 0)) bad (cons (at f 0) bad))))))
+
+;; Give tests/acr/ets the permissions mode, then check that both checkers fail with want-h and want-p. Root ignores
+;; permissions, so there both must pass instead: the folder is then really read.
+(def- hyg-acr-locked-p (repo cmd plan env-base (mode str) (want-h str) (want-p str)) -> bool (!fs-ro !fs !exec !try)
+  (let* ((dir (sh/path-join repo "tests/acr/ets")) (_c (sh/chmod mode dir))
+         (open-p (sh/exec-in-dir repo env-base (list "/bin/sh" "-c" "ls -l tests/acr/ets/t74_acr_ets_packed.aln") ""))
+         (ok (if (fx= (at open-p 0) 0)
+               (hyg-acr-both-pass-p repo cmd plan env-base)
+               (hyg-acr-both-fail-p repo cmd plan env-base want-h want-p)))
+         (_r (sh/chmod "700" dir)))
+    ok))
+
+;; True when a copy of tests/acr leaves out a compiler cache but still refuses a link with that name.
+(def- hyg-acr-copy-drops-cache-p ((repo str)) -> bool (!fs !exec !try)
+  (let* ((cache (sh/path-join repo "tests/acr/.alien_xao_cache")) (out (sh/path-join repo "tests/copied")) (dirs (list "tests/acr"))
+         (ok (and (sh/mkdir-p cache) (sys-mkdir out) (hyg-copy repo out dirs 'dirs)
+                  (null (sys-lstat (sh/path-join out "tests/acr/.alien_xao_cache"))) (sh/rm-rf cache) (sh/rm-rf out)
+                  (fx= (at (sh/exec-cmd (list "ln" "-s" "net" cache) "") 0) 0) (sys-mkdir out)))
+         (refused (and ok (not (hyg-copy repo out dirs 'dirs)))))
+    (and (sys-unlink cache) (sh/rm-rf out) refused)))
+
+;; Verify that the hygiene gate and the runner preflight reject every fault in the ACR fixture folders, and accept the
+;; tree again once the faults are gone.
+(def- run-hygiene-acr-folder-checks (repo cmd plan env-base fail) -> i64 (!io !fs-ro !fs !exec !try)
+  (let* ((faults (append (hyg-acr-faults) (append (hyg-acr-list-faults) (hyg-acr-yml-faults))))
+         (trusted (list (car cmd) "--lib-dir" (nth 2 cmd) (sh/path-join (nth 4 cmd) "run-acr-darwin-tests.aln") "--list"))
+         (bad (hyg-acr-fault-loop repo cmd trusted env-base (hyg-acr-top-faults)
+                (reverse (hyg-acr-fault-loop repo cmd plan env-base faults nil))))
+         (f1 (chk (null bad)
+                  (cat "ACR hygiene and runner preflight reject " (str (fx+ (length faults) (length (hyg-acr-top-faults)))) " fixture folder faults"
+                       (if (null bad) "" (cat "; missed: " (string-join bad ", ")))) fail))
+         (list-ok (hyg-acr-locked-p repo cmd plan env-base "000" "tests/acr/ets: cannot list directory (errno 13)"
+                    "tests/acr/ets: cannot list directory (errno 13)"))
+         (stat-ok (hyg-acr-locked-p repo cmd plan env-base "400" "tests/acr/ets: 't74_acr_ets_packed.aln' cannot lstat"
+                    "tests/acr/ets/t74_acr_ets_packed.aln: cannot lstat"))
+         (f2 (chk (and list-ok stat-ok) "ACR hygiene and runner preflight reject an unreadable fixture folder" f1)))
+    (chk (and (null (hyg-acr-fault-loop repo cmd plan env-base (hyg-acr-valid-changes) nil)) (hyg-acr-both-pass-p repo cmd plan env-base)
+              (hyg-acr-copy-drops-cache-p repo))
+         "ACR hygiene and runner preflight accept valid changes, and the fixture folders once every fault is undone" f2)))
 
 ;; Backdate the disposable victim: even a transient rewrite followed by restoring identical bytes changes its mtime.
 (def- hyg-refuses-link ((root str) (link str) (victim str) (leaf str)) -> bool (!fs !exec !try !io)

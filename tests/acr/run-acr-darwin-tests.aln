@@ -1,8 +1,8 @@
 #!/usr/bin/env alien-run
 ;;; Native Apple Silicon ACR fixture matrix: -O1/-O2, W=1/W=4, t01..t59 plus t61.
 ;;; It runs the numbered fixtures registered in tests/acr/acr_fixture_registry.aln, each resolved to its one regular
-;;; source in tests/acr/ or tests/acr/net/; a missing, duplicated, invalid or unregistered fixture fails the run
-;;; (exit 2). Fixture builds add --lib-dir tests/acr so the fixtures in tests/acr/net/ can import the shared helpers.
+;;; source in the fixture folders listed there; a missing, duplicated, invalid or unregistered fixture fails the run
+;;; (exit 2). Fixture builds add --lib-dir tests/acr so fixtures in the subfolders can import the shared helpers.
 ;;; Run from the repo root with a native `build/alien` and GNU gtimeout (brew install coreutils):
 ;;;   build/alien-run --lib-dir lib tests/acr/run-acr-darwin-tests.aln -- [--only t61] [--strict]
 ;;; `--objects-only` cross-compiles the matrix without linking or running Mach-O (also on Linux).
@@ -39,15 +39,6 @@
     ((let ((file (cat (car stems) ".aln"))) (and (numbered-p file) (or (equal needle "") (s/contains file needle))))
      (collect-fixtures (cdr stems) needle (cons (car stems) acc)))
     (t (collect-fixtures (cdr stems) needle acc))))
-
-;; Report numbered fixture files in a validated listing that the index does not hold (they would silently never run).
-(def- unregistered-numbered ((files StrList) (idx reg/FixtureIndex) (acc StrList)) -> StrList
-  (cond
-    ((null files) (if (null acc) nil (s/sort-strings acc)))
-    ((and (numbered-p (car files)) (not (has idx (sub (car files) 0 (fx- (len (car files)) 4)))))
-     (unregistered-numbered (cdr files) idx
-       (cons (cat (car files) ": numbered fixture not registered in tests/acr/acr_fixture_registry.aln") acc)))
-    (t (unregistered-numbered (cdr files) idx acc))))
 
 ;; Match the compiler rejection to its actual invariant, not simply a nonzero exit.
 (def- reject-reason ((name str)) -> str
@@ -254,7 +245,7 @@
 (def- drive ((opts Config)) -> i64 (!io !fs !exec !try)
   (let* ((pf (reg/preflight))
          (idx (at pf 1))
-         (problems (if (null (at pf 0)) (unregistered-numbered (append (at pf 3) (at pf 4)) idx nil) (at pf 0)))
+         (problems (at pf 0))
          (names (if (null problems) (collect-fixtures (at pf 2) (get opts "only") nil) nil)))
     (cond
       ((not (null problems))

@@ -69,7 +69,7 @@
   (def mk-tally ((si i64) (sn i64) (idx (map str bool))) -> Tally
     (vec 0 0 0 0 0 si sn idx))
 
-  ;; The trusted import roots for fixture builds: lib/, then tests/acr/ so the fixtures in tests/acr/net/ can import the
+  ;; The trusted import roots for fixture builds: lib/, then tests/acr/ so fixtures in its subfolders can import the
   ;; shared acr_*_helpers modules (the compiler searches the fixture's own directory first).
   (def fixture-lib-dirs () -> (list str)
     (list "--lib-dir" "lib" "--lib-dir" "tests/acr"))

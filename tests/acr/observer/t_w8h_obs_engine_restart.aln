@@ -2,7 +2,7 @@
 ;;; reachable through the existing Observer handle, HTTP API, and WebSocket stream, must not leak a second
 ;;; ready handshake (or supervisor notices) into the starter's mailbox, and the HTTP/WS Host checks must
 ;;; refuse an explicitly empty HTTP/1.1 Host and a non-loopback WebSocket Host without Origin.
-;;; Run: build/alien --acr --strict-types --lib-dir lib --file tests/acr/observer/t_w8h_obs_engine_restart.aln --bin /tmp/t
+;;; Run: build/alien --acr --strict-types --lib-dir lib --lib-dir tests/acr --file tests/acr/observer/t_w8h_obs_engine_restart.aln --bin /tmp/t
 
 (import acr_net :as net)
 (import acr_ws :as ws)

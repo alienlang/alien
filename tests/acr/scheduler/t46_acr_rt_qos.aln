@@ -20,9 +20,9 @@
 ;;;      sub-millisecond probe spin, dead brokers reporting Closed, and trapped environ reads.
 ;;; Build and run (both modes, x86-64 -O1/-O2, GC64K via `--gc-size 65536`, ALIEN_ACR_WORKERS=1/4,
 ;;; and AArch64 with --target aarch64-linux under qemu-aarch64):
-;;;   build/alien --acr --acr-rt-qos --strict-types --lib-dir lib --file tests/acr/scheduler/t46_acr_rt_qos.aln --bin B
+;;;   build/alien --acr --acr-rt-qos --strict-types --lib-dir lib --lib-dir tests/acr --file tests/acr/scheduler/t46_acr_rt_qos.aln --bin B
 ;;;   T46_EXPECT=flag B
-;;;   build/alien --acr --strict-types --lib-dir lib --file tests/acr/scheduler/t46_acr_rt_qos.aln --bin B
+;;;   build/alien --acr --strict-types --lib-dir lib --lib-dir tests/acr --file tests/acr/scheduler/t46_acr_rt_qos.aln --bin B
 ;;;   T46_EXPECT=env ALIEN_ACR_RT_QOS=1 B
 
 (import acr_qos :as qos)

@@ -45,17 +45,31 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p stage/o1 stage/o2 build/expanded
-          tests=(
-            win64_fiber_abi win64_wait_races win64_dirty_cancel win64_winsock_reactor
-            t01_basic_ping_pong t02_cpu_hog_fairness t03_forced_budget1_stress t04_recv_match_timers
-            t05_monitor_crash_isolation t06_first_class_bclos t07_multicore_mn_scale t09_work_stealing
-            t12_links_supervisor t15_acr_par_future t15_small_stack_deep_equal t16_guard_headroom
-            t27_large_frame_stack_guard
+          # Full literal paths: check-test-hygiene.aln fails when one of them does not exist.
+          sources=(
+            tests/acr/win64/win64_fiber_abi.aln
+            tests/acr/win64/win64_wait_races.aln
+            tests/acr/win64/win64_dirty_cancel.aln
+            tests/acr/win64/win64_winsock_reactor.aln
+            tests/acr/t01_basic_ping_pong.aln
+            tests/acr/t02_cpu_hog_fairness.aln
+            tests/acr/t03_forced_budget1_stress.aln
+            tests/acr/t04_recv_match_timers.aln
+            tests/acr/t05_monitor_crash_isolation.aln
+            tests/acr/t06_first_class_bclos.aln
+            tests/acr/t07_multicore_mn_scale.aln
+            tests/acr/scheduler/t09_work_stealing.aln
+            tests/acr/lifecycle/t12_links_supervisor.aln
+            tests/acr/scheduler/t15_acr_par_future.aln
+            tests/acr/memory/t15_small_stack_deep_equal.aln
+            tests/acr/memory/t16_guard_headroom.aln
+            tests/acr/memory/t27_large_frame_stack_guard.aln
           )
-          for name in "${tests[@]}"; do
+          for src in "${sources[@]}"; do
+            name=$(basename "$src" .aln)
             # The builder takes one file, so resolve imports first.
-            build/alien --lib-dir lib --expand-macros \
-              --file "tests/acr/$name.aln" --out "build/expanded/$name.aln"
+            build/alien --lib-dir lib --lib-dir tests/acr --expand-macros \
+              --file "$src" --out "build/expanded/$name.aln"
             for opt in 1 2; do
               build/win64-acr-build --call xa-acr-win64-live-build -- \
                 --file "build/expanded/$name.aln" --out-obj "stage/o$opt/$name.obj" "-O$opt"

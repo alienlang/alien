@@ -1233,11 +1233,13 @@
 ;;; Section 6: Dual-Path Script Resolution & Example / Verification Helpers
 ;;; ============================================================================
 
-;; Import roots of a test in a tests/multi_target/ or tests/compiler/ subfolder, whose shared helpers stay in the parent.
+;; Import roots of a test in a tests/multi_target/ or tests/compiler/ subfolder, whose shared helpers stay in the parent,
+;; and of the test hygiene gate, which imports the ACR fixture registry.
 (def- xrt-test-lib-dirs ((aln-rel str)) -> xrt-str-list
   (cond
     ((s/starts-with aln-rel "tests/multi_target/") (list "--lib-dir" "lib" "--lib-dir" "tests/multi_target"))
     ((s/starts-with aln-rel "tests/compiler/") (list "--lib-dir" "lib" "--lib-dir" "tests/compiler"))
+    ((equal aln-rel "tools/scripts/check-test-hygiene.aln") (list "--lib-dir" "lib" "--lib-dir" "tests/acr"))
     (t nil)))
 
 ;; Build argv invoking a ported executable Alien script through build/alien-run.

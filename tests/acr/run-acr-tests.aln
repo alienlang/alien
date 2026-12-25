@@ -509,8 +509,8 @@
            (bin (sh/path-join work-dir (nth 4 mode)))
            (c (sh/exec-timeout 120 nil
                 (append (list alien-cli "--acr") (nth 1 mode)
-                        (list "--strict-types" "--compiler" acr-comp "--lib-dir" "lib" (nth 0 mode)
-                              "--file" (fixture-src tly "t46_acr_rt_qos") "--bin" bin))
+                        (list "--strict-types" "--compiler" acr-comp) (fixture-lib-dirs)
+                        (list (nth 0 mode) "--file" (fixture-src tly "t46_acr_rt_qos") "--bin" bin))
                 ""))
            (next (if (fx= (at c 0) 0)
                    (run-rt-qos-cell (run-rt-qos-cell tly tag bin 1 env verbose) tag bin 4 env verbose)
@@ -939,5 +939,5 @@
                  2)
                (progn
                  (print (cat "[INFO] Preflight: " (str (len (at pf 2)))
-                             " ACR fixture sources resolved in tests/acr/ or tests/acr/net/"))
+                             " ACR fixture sources resolved in " (str (len (reg/fixture-dirs))) " folders of tests/acr/"))
                  (run-in-work-dir opts (at pf 1)))))))))))

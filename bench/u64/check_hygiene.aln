@@ -289,7 +289,7 @@
          (links (gate root (list "tools/scripts/sync-doc-links.aln" "--check"))))
     (if (not (fx= links 0))
       (fail "sync-doc-links.aln --check failed" links)
-      (let ((wiring (gate root (list "tools/scripts/check-test-hygiene.aln"))))
+      (let ((wiring (gate root (list "--lib-dir" "tests/acr" "tools/scripts/check-test-hygiene.aln"))))
         (if (not (fx= wiring 0))
           (fail "check-test-hygiene.aln failed" wiring)
           (scan-with-denylist root sha))))))
