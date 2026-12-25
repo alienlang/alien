@@ -18,7 +18,7 @@
     (rgba u8-vec))
 
   ;; Allocate a zeroed affine RGBA buffer of w*h*4 bytes (empty if dimensions invalid or > 64M px).
-  (def buf-make ((w i64) (h i64)) -> !u8-vec
+  (def- buf-make ((w i64) (h i64)) -> !u8-vec
     (if (or (fx<= w 0) (fx<= h 0) (fx> w 65536) (fx> h 65536) (fx> (fx* w h) 67108864))
       (u8-vec-make 0 0)
       (u8-vec-make (fx* (fx* w h) 4) 0)))
@@ -63,7 +63,7 @@
 
   ;; Horizontal pixel inset for rounded corner of radius `rad` at vertical offset `row` from corner edge.
   ;; Uses exact 61-bit integer math for rad <= 1073741823 and pure-integer right-shift scaling for larger radii.
-  (def rrect-inset ((rad i64) (row i64)) -> i64
+  (def- rrect-inset ((rad i64) (row i64)) -> i64
     (cond
       ((or (fx<= rad 0) (fx>= row rad) (fx< row 0)) 0)
       ((fx> rad 1073741823)
@@ -121,7 +121,7 @@
         (blit-rows-xy! b1 w (fx+ y 1) y1 x0 x1 rx0 ry0 rw rh src sw sh))))
 
   ;; Clipped nearest-neighbor RGBA bitmap blit from raw u8-vec into integer pixel rect [rx0, rx0+rw) x [ry0, ry0+rh).
-  (def blit-bitmap-xy! ((buf !u8-vec) (w i64) (h i64) (clip sc/ClipRect)
+  (def- blit-bitmap-xy! ((buf !u8-vec) (w i64) (h i64) (clip sc/ClipRect)
                         (rx0 i64) (ry0 i64) (rw i64) (rh i64)
                         (src u8-vec) (sw i64) (sh i64)) -> !u8-vec
     (let* ((rx1 (fx+ rx0 rw)) (ry1 (fx+ ry0 rh))

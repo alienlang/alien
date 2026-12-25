@@ -92,11 +92,21 @@
     (PaintRadialLut cx cy r fx fy lut spread))
 
   ;; Integer pixel clip rectangle [x0, x1) x [y0, y1).
-  (struct ClipRect
-    (x0 i64)
-    (y0 i64)
-    (x1 i64)
-    (y1 i64))
+  (struct ClipRectData (x0 i64) (y0 i64) (x1 i64) (y1 i64) (_b bool))
+  ;; Public alias for `ClipRectData`.
+  (type ClipRect ClipRectData)
+  ;; Construct a `ClipRect` (`[x0, x1) x [y0, y1)`).
+  (def- make-cliprect ((x0 i64) (y0 i64) (x1 i64) (y1 i64)) -> ClipRect (make-cliprectdata x0 y0 x1 y1 nil))
+  ;; Predicate for `ClipRect`.
+  (def- (cliprect-p a) ((x a)) -> bool (cliprectdata-p x))
+  ;; Left clip edge `x0`.
+  (def- cliprect-x0 ((c ClipRect)) -> i64 (cliprectdata-x0 c))
+  ;; Top clip edge `y0`.
+  (def- cliprect-y0 ((c ClipRect)) -> i64 (cliprectdata-y0 c))
+  ;; Right clip edge `x1`.
+  (def- cliprect-x1 ((c ClipRect)) -> i64 (cliprectdata-x1 c))
+  ;; Bottom clip edge `y1`.
+  (def- cliprect-y1 ((c ClipRect)) -> i64 (cliprectdata-y1 c))
 
   ;; Constructs a ClipRect.
   (def clip-rect ((x0 i64) (y0 i64) (x1 i64) (y1 i64)) -> ClipRect

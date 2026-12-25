@@ -19,10 +19,10 @@
   (import browser.paint_band :as pb)
   (import browser.paint_fx :as fx)
   ;; HitRegion interactive kind codes.
-  (def HIT-ACTION () -> i64 0)
-  (def HIT-LINK () -> i64 1)
-  (def HIT-INPUT () -> i64 2)
-  (def HIT-SCROLL () -> i64 3)
+  (def- HIT-ACTION () -> i64 0)
+  (def- HIT-LINK () -> i64 1)
+  (def- HIT-INPUT () -> i64 2)
+  (def- HIT-SCROLL () -> i64 3)
   ;; Immutable flat DisplayList paint & hit-test commands submitted from tab -> compositor.
   (data DisplayCmd (DFillRect (rect lay/RectQ4) (rgba i64)) (DFillRoundedRect (rect lay/RectQ4) (radius-q4 i64) (rgba i64))
     (DStrokeRect (rect lay/RectQ4) (width-q4 i64) (rgba i64))
@@ -35,29 +35,29 @@
     (hits (list HitEntry)))
   ;; Re-export BitmapAsset from browser.bitmap_types (100% type-identical, zero external API churn).
   (type BitmapAsset bt/BitmapAsset)
-  (def make-bitmapasset ((asset-id i64) (owner-dom str) (owner-gen i64) (w i64) (h i64) (rgba u8-vec)) -> BitmapAsset
+  (def- make-bitmapasset ((asset-id i64) (owner-dom str) (owner-gen i64) (w i64) (h i64) (rgba u8-vec)) -> BitmapAsset
     (bt/make-bitmapasset asset-id owner-dom owner-gen w h rgba))
-  (def bitmapasset-p ((v BitmapAsset)) -> bool (bt/bitmapasset-p v))
-  (def bitmapasset-asset-id ((v BitmapAsset)) -> i64 (bt/bitmapasset-asset-id v))
-  (def bitmapasset-owner-dom ((v BitmapAsset)) -> str (bt/bitmapasset-owner-dom v))
-  (def bitmapasset-owner-gen ((v BitmapAsset)) -> i64 (bt/bitmapasset-owner-gen v))
-  (def bitmapasset-w ((v BitmapAsset)) -> i64 (bt/bitmapasset-w v))
-  (def bitmapasset-h ((v BitmapAsset)) -> i64 (bt/bitmapasset-h v))
-  (def bitmapasset-rgba ((v BitmapAsset)) -> u8-vec (bt/bitmapasset-rgba v))
+  (def- bitmapasset-p ((v BitmapAsset)) -> bool (bt/bitmapasset-p v))
+  (def- bitmapasset-asset-id ((v BitmapAsset)) -> i64 (bt/bitmapasset-asset-id v))
+  (def- bitmapasset-owner-dom ((v BitmapAsset)) -> str (bt/bitmapasset-owner-dom v))
+  (def- bitmapasset-owner-gen ((v BitmapAsset)) -> i64 (bt/bitmapasset-owner-gen v))
+  (def- bitmapasset-w ((v BitmapAsset)) -> i64 (bt/bitmapasset-w v))
+  (def- bitmapasset-h ((v BitmapAsset)) -> i64 (bt/bitmapasset-h v))
+  (def- bitmapasset-rgba ((v BitmapAsset)) -> u8-vec (bt/bitmapasset-rgba v))
   ;; Internal Okasaki two-list FIFO queue representation backing GlyphCache for O(1) amortized enqueue and eviction.
   (struct GlyphCacheRec (entries (map str str)) (front (list str)) (back (list str)) (bytes i64) (max-entries i64)
     (max-bytes i64))
   ;; Owner-namespaced full-SHA-256 bounded FIFO glyph cache.
   (type GlyphCache GlyphCacheRec)
   ;; Construct empty bounded FIFO glyph cache from BrowserLimits.
-  (def glyph-cache-new ((limits lim/BrowserLimits)) -> GlyphCache (let ((l (lim/browser-clamp-limits limits)))
+  (def- glyph-cache-new ((limits lim/BrowserLimits)) -> GlyphCache (let ((l (lim/browser-clamp-limits limits)))
       (make-glyphcacherec (map) nil nil 0 (lim/browserlimits-max-glyph-cache-entries l)
                           (lim/browserlimits-max-glyph-cache-bytes l))))
   ;; Build full-SHA-256 owner-namespaced cache key (prevents cross-origin cache collisions & probes).
   (def- glyph-key ((owner-dom str) (owner-gen i64) (font-sha256 str) (cp i64) (size-q4 i64)) -> str
     (cat (cat (cat (cat (cat (cat (cat (cat owner-dom "|") (str owner-gen)) "|") font-sha256) "|") (str cp)) "|") (str size-q4)))
   ;; Look up cached glyph payload bytes, or nil on miss.
-  (def glyph-cache-lookup ((gc GlyphCache) (owner-dom str) (owner-gen i64) (font-sha256 str) (cp i64) (size-q4 i64)) -> (? str)
+  (def- glyph-cache-lookup ((gc GlyphCache) (owner-dom str) (owner-gen i64) (font-sha256 str) (cp i64) (size-q4 i64)) -> (? str)
     (get-or (glyphcacherec-entries gc) (glyph-key owner-dom owner-gen font-sha256 cp size-q4) nil))
   ;; Evict oldest FIFO entries from the two-list queue until cache fits within max-entries and max-bytes.
   (def- glyph-evict-loop ((entries (map str str)) (front (list str)) (back (list str)) (bytes i64)
@@ -69,7 +69,7 @@
               (new-b (if (fx>= bytes (len old-v)) (fx- bytes (len old-v)) 0)))
          (glyph-evict-loop new-e (cdr front) back new-b need-bytes max-e max-b)))))
   ;; Insert a glyph bitmap into the owner-namespaced FIFO glyph cache in O(1) amortized time.
-  (def glyph-cache-insert ((gc GlyphCache) (owner-dom str) (owner-gen i64) (font-sha256 str)
+  (def- glyph-cache-insert ((gc GlyphCache) (owner-dom str) (owner-gen i64) (font-sha256 str)
                            (cp i64) (size-q4 i64) (bitmap str)) -> GlyphCache
     (let* ((k (glyph-key owner-dom owner-gen font-sha256 cp size-q4)) (bn (len bitmap))) (cond
         ((fx> bn (glyphcacherec-max-bytes gc)) gc) ((has (glyphcacherec-entries gc) k) gc) (t
@@ -79,16 +79,16 @@
            (make-glyphcacherec e1 (at ev 1) (cons k (at ev 2)) b1
                                (glyphcacherec-max-entries gc) (glyphcacherec-max-bytes gc)))))))
   ;; Re-export pure visual effects from browser.paint_fx.
-  (def paint-alpha-rect! ((buf !u8-vec) (w i64) (h i64) (clip r/ClipRect)
+  (def- paint-alpha-rect! ((buf !u8-vec) (w i64) (h i64) (clip r/ClipRect)
                           (x0 i64) (y0 i64) (x1 i64) (y1 i64) (rgba i64) (opacity i64)) -> !u8-vec
     (fx/paint-alpha-rect! buf w h clip x0 y0 x1 y1 rgba opacity))
-  (def paint-linear-gradient! ((buf !u8-vec) (w i64) (h i64) (clip r/ClipRect) (x0 i64) (y0 i64) (x1 i64) (y1 i64)
+  (def- paint-linear-gradient! ((buf !u8-vec) (w i64) (h i64) (clip r/ClipRect) (x0 i64) (y0 i64) (x1 i64) (y1 i64)
                                (rgba0 i64) (rgba1 i64) (vertical? bool)) -> !u8-vec
     (fx/paint-linear-gradient! buf w h clip x0 y0 x1 y1 rgba0 rgba1 vertical?))
-  (def paint-box-shadow! ((buf !u8-vec) (w i64) (h i64) (clip r/ClipRect) (x0 i64) (y0 i64) (x1 i64) (y1 i64) (rad i64)
+  (def- paint-box-shadow! ((buf !u8-vec) (w i64) (h i64) (clip r/ClipRect) (x0 i64) (y0 i64) (x1 i64) (y1 i64) (rad i64)
                           (dx i64) (dy i64) (blur-px i64) (spread-px i64) (rgba i64)) -> !u8-vec
     (fx/paint-box-shadow! buf w h clip x0 y0 x1 y1 rad dx dy blur-px spread-px rgba))
-  (def paint-rounded-rect-aa! ((buf !u8-vec) (w i64) (h i64) (clip r/ClipRect) (x0 i64) (y0 i64) (x1 i64) (y1 i64) (rad i64)
+  (def- paint-rounded-rect-aa! ((buf !u8-vec) (w i64) (h i64) (clip r/ClipRect) (x0 i64) (y0 i64) (x1 i64) (y1 i64) (rad i64)
                                (fill-rgba i64) (stroke-rgba i64)) -> !u8-vec
     (fx/paint-rounded-rect-aa! buf w h clip x0 y0 x1 y1 rad fill-rgba stroke-rgba))
   ;; Q4 saturation helpers (`q4c` inline for tiny 3-insn clamp; `q4-end` out-of-line to avoid 29 copies).
@@ -166,18 +166,15 @@
                             (t (prepend-boxes cs rest1)))))
               (emit-work-go work1 owned-bm cull? vy0 vy1 a5)))))))
   ;; Build a flat DisplayCmd list from a LayoutBox tree (without bitmap bindings, O(1) Wasm32 stack).
-  (def build-display-list ((root lay/LayoutBox)) -> (list DisplayCmd) (reverse (emit-work-go (list root) (map) nil 0 0 nil)))
+  (def- build-display-list ((root lay/LayoutBox)) -> (list DisplayCmd) (reverse (emit-work-go (list root) (map) nil 0 0 nil)))
   ;; Build a flat DisplayCmd list emitting DDrawBitmap for every NK-IMG/NK-SVG node present in owned-bm.
-  (def build-display-list-with-bitmaps ((root lay/LayoutBox) (owned-bm (map i64 bool))) -> (list DisplayCmd)
+  (def- build-display-list-with-bitmaps ((root lay/LayoutBox) (owned-bm (map i64 bool))) -> (list DisplayCmd)
     (reverse (emit-work-go (list root) owned-bm nil 0 0 nil)))
   ;; Updates 2-bit vertical ink-hull mask for one LayoutBox against rows `[vy0, vy1)` (bit 0: top < vy1, bit 1: bot > vy0).
   (def- box-self-ink ((bx lay/LayoutBox) (vy0 i64) (vy1 i64) (acc i64)) -> i64
     (let* ((r (lay/layoutbox-rect bx)) (st (lay/layoutbox-style bx)) (bw (ast/computedstyle-border-w-q4 st))
-           (ry (lay/rectq4-y r))
-           (b0 (if (or (not (fx= (fxand acc 1) 0)) (fx< (if (fx= bw 0) ry (q4c (fx- ry bw))) vy1)) 1 0))
-           (b1 (if (or (not (fx= (fxand acc 2) 0))
-                       (and (fx>= ry vy1) (fx> vy1 vy0) (fx>= (lay/rectq4-h r) 0) (fx>= bw 0)))
-                 2
+           (ry (lay/rectq4-y r)) (b0 (if (or (not (fx= (fxand acc 1) 0)) (fx< (q4c (fx- ry bw)) vy1)) 1 0))
+           (b1 (if (not (fx= (fxand acc 2) 0)) 2
                  (let* ((y1-box (q4-end ry (fx+ (lay/rectq4-h r) bw)))
                         (lines (lay/layoutbox-lines bx))
                         (y1 (if (or (fx> y1-box vy0) (null lines)) y1-box
@@ -207,7 +204,7 @@
     (if (null cur) (if (null stk) nil (box-has-above? (car stk) (cdr stk) vy1))
       (let* ((bx (car cur)) (rst (cdr cur)) (st (lay/layoutbox-style bx))
              (ry (lay/rectq4-y (lay/layoutbox-rect bx))) (bw (ast/computedstyle-border-w-q4 st)))
-        (if (fx< (if (fx= bw 0) ry (q4c (fx- ry bw))) vy1) t
+        (if (fx< (q4c (fx- ry bw)) vy1) t
           (let ((raw-cs (lay/layoutbox-children bx)))
             (if (null raw-cs)
               (box-has-above? rst stk vy1)
@@ -219,7 +216,7 @@
                   ((and (null (cdr cs)) (null (lay/layoutbox-children (car cs))))
                    (let* ((c0 (car cs)) (cy (lay/rectq4-y (lay/layoutbox-rect c0)))
                           (cbw (ast/computedstyle-border-w-q4 (lay/layoutbox-style c0))))
-                     (if (fx< (if (fx= cbw 0) cy (q4c (fx- cy cbw))) vy1) t (box-has-above? rst stk vy1))))
+                     (if (fx< (q4c (fx- cy cbw)) vy1) t (box-has-above? rst stk vy1))))
                   ((null rst) (box-has-above? cs stk vy1))
                   (t (box-has-above? cs (cons rst stk) vy1))))))))))
   ;; True iff LayoutBox `cb` or any unclipped descendant intersects vertical viewport `[vy0, vy1)` (O(1) zero-alloc on hit/leaf).
@@ -235,7 +232,7 @@
     (if (null cs) rev (let ((cb (car cs))) (collect-visible-rev (cdr cs) vy0 vy1
           (if (box-visible? cb vy0 vy1) (cons cb rev) rev)))))
   ;; Viewport-culled DisplayList builder: sound against unclipped overflowing text & descendants (O(1) Wasm32 stack).
-  (def build-display-list-visible ((root lay/LayoutBox) (owned-bm (map i64 bool)) (vp lay/RectQ4)) -> (list DisplayCmd)
+  (def- build-display-list-visible ((root lay/LayoutBox) (owned-bm (map i64 bool)) (vp lay/RectQ4)) -> (list DisplayCmd)
     (let ((vy0 (lay/rectq4-y vp)) (vy1 (q4-end (lay/rectq4-y vp) (lay/rectq4-h vp))))
       (reverse (emit-work-go (list root) owned-bm t vy0 vy1 nil))))
   ;; Validate submitted DisplayList inside compositor: unpoppable root viewport clip via verify_sec/sec-clip-depth-step,
@@ -269,7 +266,7 @@
                 (validate-dl-loop rst depth clip-stk c1 max-cmds owned-bitmaps max-action-id hs1))))
            (_ (validate-dl-loop rst depth clip-stk c1 max-cmds owned-bitmaps max-action-id hits)))))))
   ;; Validate a submitted DisplayList and produce a committed ValidatedFrame.
-  (def compositor-validate-display-list ((owner-dom str) (owner-gen i64) (nav-token i64)
+  (def- compositor-validate-display-list ((owner-dom str) (owner-gen i64) (nav-token i64)
                                          (viewport lay/RectQ4) (cmds (list DisplayCmd))
                                          (owned-bitmaps (map i64 bool)) (max-action-id i64)
                                          (limits lim/BrowserLimits)) -> (res/Result ValidatedFrame str)
@@ -283,10 +280,10 @@
       (let* ((h (car hs)) (rc (hitentry-rect h)) (rx (lay/rectq4-x rc)) (ry (lay/rectq4-y rc)))
         (if (and (fx>= x rx) (fx< x (fx+ rx (lay/rectq4-w rc))) (fx>= y ry) (fx< y (fx+ ry (lay/rectq4-h rc)))) h
           (hit-loop (cdr hs) x y)))))
-  (def compositor-hit-test ((frame ValidatedFrame) (x-q4 i64) (y-q4 i64)) -> (? HitEntry)
+  (def- compositor-hit-test ((frame ValidatedFrame) (x-q4 i64) (y-q4 i64)) -> (? HitEntry)
     (hit-loop (validatedframe-hits frame) x-q4 y-q4))
   ;; Register a decoded RGBA bitmap from decode -> compositor with strict job-owner & size verification.
-  (def compositor-register-bitmap ((asset-id i64) (owner-dom str) (owner-gen i64)
+  (def- compositor-register-bitmap ((asset-id i64) (owner-dom str) (owner-gen i64)
                                    (w i64) (h i64) (rgba u8-vec) (owner-used-bytes i64)
                                    (limits lim/BrowserLimits)) -> (res/Result BitmapAsset str)
     (let ((l (lim/browser-clamp-limits limits))) (cond
@@ -317,7 +314,7 @@
               ((DPopClip) (fx/hash-all-tiles! hs 0 total 7))
               (_ hs))))
         (tile-hash-cmds-pass! (cdr cmds) hs1 nx ny total))))
-  (def compositor-tile-hashes ((frame ValidatedFrame) (w-px i64) (h-px i64)) -> (vec i64)
+  (def- compositor-tile-hashes ((frame ValidatedFrame) (w-px i64) (h-px i64)) -> (vec i64)
     (let* ((nx (if (fx<= w-px 0) 0 (fxshr (fx+ w-px 255) 8)))
            (ny (if (fx<= h-px 0) 0 (fxshr (fx+ h-px 255) 8))) (tot (fx* nx ny))) (if (fx<= tot 0) (vec)
         (let* (((h0 !i64-vec) (i64-vec-make tot 2166136261))
@@ -731,7 +728,7 @@
   (def- full-clip? ((rc r/ClipRect) (w-px i64) (h-px i64)) -> bool
     (and (fx= (r/cliprect-x0 rc) 0) (fx= (r/cliprect-y0 rc) 0) (fx= (r/cliprect-x1 rc) w-px) (fx= (r/cliprect-y1 rc) h-px)))
   ;; Reference DisplayList rasterizer (bypasses zero-overdraw band coalescing, used for bit-exact differential oracle).
-  (def compositor-paint-into-buf-ref! ((buf !u8-vec) (frame ValidatedFrame) (w-px i64) (h-px i64) (bg-rgba i64)
+  (def- compositor-paint-into-buf-ref! ((buf !u8-vec) (frame ValidatedFrame) (w-px i64) (h-px i64) (bg-rgba i64)
                                        (font (? ttf/TtfFont)) (bitmaps (map i64 BitmapAsset)) (limits lim/BrowserLimits)) -> !u8-vec
     (let ((l (lim/browser-clamp-limits limits)))
       (if (not (buf-vp-ok? (u8-vec-len buf) w-px h-px (lim/browserlimits-max-viewport-pixels l))) buf
@@ -744,7 +741,7 @@
   (def- clamp-max-vp-px ((limits lim/BrowserLimits)) -> i64
     (let ((v (lim/browserlimits-max-viewport-pixels limits))) (cond ((fx< v 1) 1) ((fx> v 8294400) 8294400) (t v))))
   ;; Zero-allocation swapchain paint with optional pre-warmed TrueType GlyphAtlas.
-  (def compositor-paint-into-buf-atlas! ((buf !u8-vec) (frame ValidatedFrame) (w-px i64) (h-px i64) (bg-rgba i64)
+  (def- compositor-paint-into-buf-atlas! ((buf !u8-vec) (frame ValidatedFrame) (w-px i64) (h-px i64) (bg-rgba i64)
                                          (font (? ttf/TtfFont)) (atlas (? ga/GlyphAtlas))
                                          (bitmaps (map i64 BitmapAsset)) (limits lim/BrowserLimits)) -> !u8-vec
     (let ((max-px (clamp-max-vp-px limits)))
@@ -758,7 +755,7 @@
                                    (fx/clear-rect-buf! buf w-px h-px (r/clip-full w-px h-px) 0 0 w-px h-px bg-rgba))))
               (run-paint-cmds! cmds b1 w-px h-px font atlas lut bitmaps root-clip)))))))
   ;; Paint overlay DisplayCmds directly on top of an existing rendered `!u8-vec` WITHOUT clearing prior pixels.
-  (def compositor-paint-overlay-buf! ((buf !u8-vec) (frame ValidatedFrame) (w-px i64) (h-px i64)
+  (def- compositor-paint-overlay-buf! ((buf !u8-vec) (frame ValidatedFrame) (w-px i64) (h-px i64)
                                       (font (? ttf/TtfFont)) (bitmaps (map i64 BitmapAsset))
                                       (limits lim/BrowserLimits)) -> !u8-vec
     (if (not (buf-vp-ok? (u8-vec-len buf) w-px h-px (clamp-max-vp-px limits))) buf
@@ -767,12 +764,12 @@
         (run-paint-cmds! cmds buf w-px h-px font at (ga/make-glyph3x5-lut) bitmaps root-clip))))
   ;; Zero-allocation swapchain paint directly into an existing affine !u8-vec framebuffer.
   ;; Enforces viewport pixel budget and buffer byte-length bounds before any write (H2 fix).
-  (def compositor-paint-into-buf! ((buf !u8-vec) (frame ValidatedFrame) (w-px i64) (h-px i64) (bg-rgba i64)
+  (def- compositor-paint-into-buf! ((buf !u8-vec) (frame ValidatedFrame) (w-px i64) (h-px i64) (bg-rgba i64)
                                    (font (? ttf/TtfFont)) (bitmaps (map i64 BitmapAsset))
                                    (limits lim/BrowserLimits)) -> !u8-vec
     (compositor-paint-into-buf-atlas! buf frame w-px h-px bg-rgba font nil bitmaps limits))
   ;; Rasterize a ValidatedFrame with registered bitmaps using fast memcpy span clears & blits.
-  (def compositor-paint-rgba-with-bitmaps ((frame ValidatedFrame) (w-px i64) (h-px i64) (bg-rgba i64)
+  (def- compositor-paint-rgba-with-bitmaps ((frame ValidatedFrame) (w-px i64) (h-px i64) (bg-rgba i64)
                                            (font (? ttf/TtfFont)) (bitmaps (map i64 BitmapAsset))
                                            (limits lim/BrowserLimits)) -> (res/Result r/Canvas str)
     (let ((l (lim/browser-clamp-limits limits)))
@@ -782,14 +779,14 @@
                ((b2 !u8-vec) (compositor-paint-into-buf! b0 frame w-px h-px bg-rgba font bitmaps l)))
           (res/Ok (r/buf-to-canvas b2 w-px h-px rlim))))))
   ;; Rasterize a ValidatedFrame into an RGBA raster Canvas respecting max_viewport_pixels.
-  (def compositor-paint-rgba ((frame ValidatedFrame) (w-px i64) (h-px i64) (bg-rgba i64)
+  (def- compositor-paint-rgba ((frame ValidatedFrame) (w-px i64) (h-px i64) (bg-rgba i64)
                               (font (? ttf/TtfFont)) (limits lim/BrowserLimits)) -> (res/Result r/Canvas str)
     (compositor-paint-rgba-with-bitmaps frame w-px h-px bg-rgba font (map) limits))
   ;; Count how many 256x256 tile hashes changed between prev and next frames.
   (def- count-dirty-go ((prev (vec i64)) (next (vec i64)) (i i64) (n i64) (acc i64)) -> i64 (if (fx>= i n) acc
       (let ((same? (and (fx< i (len prev)) (fx= (at prev i) (at next i)))))
         (count-dirty-go prev next (fx+ i 1) n (if same? acc (fx+ acc 1))))))
-  (def compositor-count-dirty-tiles ((prev (vec i64)) (next (vec i64))) -> i64 (count-dirty-go prev next 0 (len next) 0))
+  (def- compositor-count-dirty-tiles ((prev (vec i64)) (next (vec i64))) -> i64 (count-dirty-go prev next 0 (len next) 0))
   ;; Push a DisplayCmd into every tile bucket in [tx0..tx1] x [ty0..ty1] in-place via affine !vec (O(1) per tile).
   (def- tile-bin-rect ((bks (!vec (list DisplayCmd))) (cmd DisplayCmd) (nx i64)
                        (tx i64) (ty i64) (tx0 i64) (tx1 i64) (ty1 i64)) -> (!vec (list DisplayCmd)) (cond ((fx> ty ty1) bks)
@@ -874,7 +871,7 @@
         (_ (prewarm-tile-runs (cdr cmds) fg bg lut seen acc (fx- rem 1))))))
   ;; Build a 256x256 spatial tile command index once per ValidatedFrame (exact command & clip-stack equivalence)
   ;; along with cached 128-entry Glyph3x5 LUT, pre-warmed scanline color spans, and 10-row `u8-vec-blit-2d` text runs.
-  (def compositor-build-tile-grid ((frame ValidatedFrame) (w-px i64) (h-px i64)) -> TileGrid
+  (def- compositor-build-tile-grid ((frame ValidatedFrame) (w-px i64) (h-px i64)) -> TileGrid
     (let ((lut (ga/make-glyph3x5-lut))) (if (or (fx<= w-px 0) (fx<= h-px 0) (fx> w-px 16384) (fx> h-px 16384))
         (make-tilegrid 0 0 (vec) lut 0 "" (vec) -1 "" "" "" nil)
         (let* ((nx (lim/lim-fxd (fx+ w-px 255) 256)) (ny (lim/lim-fxd (fx+ h-px 255) 256)) (tot (fx* nx ny))
@@ -924,7 +921,7 @@
           (dirty-tile-loop! b2 cmds tgrid w h max-px bg-rgba vp-bg font lut bitmaps rcx0 rcy0 rcx1 rcy1 prev next
             nx tot (fx+ idx 1))))))
   ;; Fast dirty-tile repaint using pre-built spatial TileGrid (O(tile_cmds) per dirty tile, zero LUT/span/clip alloc).
-  (def compositor-paint-dirty-tiles-indexed! ((buf !u8-vec) (frame ValidatedFrame) (tgrid TileGrid)
+  (def- compositor-paint-dirty-tiles-indexed! ((buf !u8-vec) (frame ValidatedFrame) (tgrid TileGrid)
                                               (prev-hashes (vec i64)) (next-hashes (vec i64))
                                               (w-px i64) (h-px i64) (bg-rgba i64)
                                               (font (? ttf/TtfFont)) (bitmaps (map i64 BitmapAsset))
@@ -938,22 +935,22 @@
                (gl (tilegrid-lut tgrid)) (lut (if (fx= (i64-vec-len gl) 128) gl (i64-vec-make 0 0))))
           (dirty-tile-loop! buf cmds use-grid w-px h-px max-px bg-rgba vp-bg font lut bitmaps
                             (r/cliprect-x0 rc) (r/cliprect-y0 rc) (r/cliprect-x1 rc) (r/cliprect-y1 rc) prev-hashes next-hashes nx (fx* nx ny) 0)))))
-  (def compositor-paint-dirty-tiles! ((buf !u8-vec) (frame ValidatedFrame) (prev-hashes (vec i64))
+  (def- compositor-paint-dirty-tiles! ((buf !u8-vec) (frame ValidatedFrame) (prev-hashes (vec i64))
                                       (next-hashes (vec i64)) (w-px i64) (h-px i64) (bg-rgba i64)
                                       (font (? ttf/TtfFont)) (bitmaps (map i64 BitmapAsset))
                                       (limits lim/BrowserLimits)) -> !u8-vec
     (compositor-paint-dirty-tiles-indexed! buf frame (make-tilegrid 0 0 (vec) (i64-vec-make 0 0) 0 "" (vec) -1 "" "" "" nil)
       prev-hashes next-hashes w-px h-px bg-rgba font bitmaps limits))
   ;; Encode an RGBA Canvas to PNG bytes via adaptive row filtering + Z_FILTERED level 6 (bit-identical to `r/canvas-to-png`, avoids pulling in non-filtered deflate encoders).
-  (def canvas-to-png-adaptive ((cv r/Canvas)) -> (res/Result str str)
+  (def- canvas-to-png-adaptive ((cv r/Canvas)) -> (res/Result str str)
     (penc/png-encode-adaptive-raw (r/canvas-width cv) (r/canvas-height cv) 4 8 'rgba (r/canvas-pixels cv) (vec-make 0 (u8-vec-make 0 0)) 0 6))
   ;; Rasterize a ValidatedFrame with registered bitmaps directly to PNG bytes.
-  (def compositor-paint-png-with-bitmaps ((frame ValidatedFrame) (w-px i64) (h-px i64) (bg-rgba i64)
+  (def- compositor-paint-png-with-bitmaps ((frame ValidatedFrame) (w-px i64) (h-px i64) (bg-rgba i64)
                                           (font (? ttf/TtfFont)) (bitmaps (map i64 BitmapAsset))
                                           (limits lim/BrowserLimits)) -> (res/Result str str)
     (match (compositor-paint-rgba-with-bitmaps frame w-px h-px bg-rgba font bitmaps limits) ((res/Err e) (res/Err e))
       ((res/Ok cv) (canvas-to-png-adaptive cv))))
   ;; Rasterize a ValidatedFrame directly to PNG bytes via raster/canvas-to-png.
-  (def compositor-paint-png ((frame ValidatedFrame) (w-px i64) (h-px i64) (bg-rgba i64)
+  (def- compositor-paint-png ((frame ValidatedFrame) (w-px i64) (h-px i64) (bg-rgba i64)
                              (font (? ttf/TtfFont)) (limits lim/BrowserLimits)) -> (res/Result str str)
     (compositor-paint-png-with-bitmaps frame w-px h-px bg-rgba font (map) limits)))

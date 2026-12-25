@@ -23,7 +23,7 @@
   ;; Reuses shifted rows ONLY when `doc-gen`, `dpr-q4`, `dark`, `bw`, `bh` match, `has-overlay?` is false,
   ;; `has-bg-fixed?` is false, `composed-reach == 0` (or interior dependencies verified unchanged), and
   ;; `(delta-css * dpr-q4) mod 16 == 0` with `0 < |dy-px| < bh`. Otherwise forces full-frame repaint.
-  (def v18-scroll-shift-plan ((same-env bool) (has-overlay bool) (has-bg-fixed bool) (reach i64)
+  (def- v18-scroll-shift-plan ((same-env bool) (has-overlay bool) (has-bg-fixed bool) (reach i64)
                               (old-sy i64) (new-sy i64) (dpr-q4 i64) (bh i64)) -> ScrollPlanV18
     (let* ((dy (if (or (not same-env) has-overlay has-bg-fixed (not (fx= reach 0))
                        (fx< dpr-q4 16) (fx> dpr-q4 64) (fx<= bh 0) (fx> bh 1600)
@@ -67,7 +67,7 @@
     (if (fx<= r 1073741823) (lim/lim-fxd (fx* r fn) fd) (sc-bs r fn fd 0 fn)))
 
   ;; Normalize four per-corner circular radii per CSS Backgrounds 3 sec. 4.5 `f = min(L / S)` into a `PaintRRectV18`.
-  (def v18-norm-radii-p ((x i64) (y i64) (bw i64) (bh i64) (tl i64) (tr i64) (br i64) (bl i64)) -> PaintRRectV18
+  (def- v18-norm-radii-p ((x i64) (y i64) (bw i64) (bh i64) (tl i64) (tr i64) (br i64) (bl i64)) -> PaintRRectV18
     (let* ((cx (clxy x)) (cy (clxy y)) (w (cl1g bw)) (h (cl1g bh))
            (rtl (cl-rad tl)) (rtr (cl-rad tr)) (rbr (cl-rad br)) (rbl (cl-rad bl))
            (sw (_cu/imax (fx+ rtl rtr) (fx+ rbl rbr))) (sh (_cu/imax (fx+ rtl rbl) (fx+ rtr rbr))))
@@ -88,7 +88,7 @@
               (mul-le? dx dx (fx- r dy) (fx+ r dy)))))))
 
   ;; Exact zero-shift Q16 point-in-rounded-rect predicate for `PaintRRectV18`.
-  (def v18-point-in-rrect-p-q16? ((rr PaintRRectV18) (px-q16 i64) (py-q16 i64)) -> bool
+  (def- v18-point-in-rrect-p-q16? ((rr PaintRRectV18) (px-q16 i64) (py-q16 i64)) -> bool
     (match rr
       ((PaintRRectV18 rx ry rw0 rh0 tl tr br bl)
        (if (or (fx<= (_cu/imin rw0 rh0) 0)
@@ -102,12 +102,12 @@
                 (corner-ok? rx2 ry2 br) (corner-ok? lx ry2 bl)))))))
 
   ;; Zero-alloc CSS Backgrounds 3 sec. 4.5 uniform circular corner radius normalizer matching `v18-norm-radii-p`.
-  (def v18-norm-rad-u ((bw i64) (bh i64) (r i64)) -> i64
+  (def- v18-norm-rad-u ((bw i64) (bh i64) (r i64)) -> i64
     (let ((w (cl1g bw)) (h (cl1g bh)))
       (if (or (fx<= w 0) (fx<= h 0) (fx<= r 0)) 0 (_cu/imin r (fxshr (_cu/imin w h) 1)))))
 
   ;; Zero-alloc uniform-radius discrete rounded-rect membership test matching `v15-rrect-row-inset` and `fill-rrect!` bit-for-bit.
-  (def v18-point-in-rrect-u? ((bx i64) (by i64) (bw i64) (bh i64) (r i64) (x i64) (y i64)) -> bool
+  (def- v18-point-in-rrect-u? ((bx i64) (by i64) (bw i64) (bh i64) (r i64) (x i64) (y i64)) -> bool
     (let ((w (cl1g bw)) (h (cl1g bh)) (lx (fx- x (clxy bx))) (ly (fx- y (clxy by))))
       (and (fx> w 0) (fx> h 0) (fx>= lx 0) (fx< lx w) (fx>= ly 0) (fx< ly h)
            (let ((rad (v18-norm-rad-u w h r)))
@@ -123,7 +123,7 @@
         (shift-rows-down-go! b1 stride sy dy k))))
 
   ;; Overlap-safe reverse row shift (dst-y > src-y) for upward scroll-shift pixel reuse (bounds-checked at entry).
-  (def v18-shift-rows-down! ((buf !u8-vec) (stride i64) (sy i64) (dy i64) (rem i64)) -> !u8-vec
+  (def- v18-shift-rows-down! ((buf !u8-vec) (stride i64) (sy i64) (dy i64) (rem i64)) -> !u8-vec
     (if (or (fx<= rem 0) (fx<= stride 0) (fx< sy 0) (fx< dy 0) (fx= sy dy))
       buf
       (let ((max-rows (lim/lim-fxd (u8-vec-len buf) stride)))

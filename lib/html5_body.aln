@@ -7,23 +7,23 @@
   (import html5_tags :as tg)
 
   ;; Inserts an HTML element for a start tag token using the arena token-attribute buffer.
-  (def ins ((m !i64-vec) (ps d/ParseSrc) (t0 i64)) -> !i64-vec
+  (def- ins ((m !i64-vec) (ps d/ParseSrc) (t0 i64)) -> !i64-vec
     (d/insert-element-p m ps t0 0 t))
 
   ;; Inserts an implied/empty HTML element with zero attributes (preserving any pending start tag's token attributes).
-  (def ins-empty ((m !i64-vec) (ps d/ParseSrc) (t0 i64)) -> !i64-vec
+  (def- ins-empty ((m !i64-vec) (ps d/ParseSrc) (t0 i64)) -> !i64-vec
     (d/insert-element-p m ps t0 0 nil))
 
   ;; Inserts an element whose text is tokenized in state ts (1 RCDATA, 2 RAWTEXT, 3 script data, 4 PLAINTEXT) and
   ;; switches to the text insertion mode (13.2.6.2), except for PLAINTEXT which never ends.
-  (def raw-text ((m !i64-vec) (ps d/ParseSrc) (t0 i64) (ts i64)) -> !i64-vec
+  (def- raw-text ((m !i64-vec) (ps d/ParseSrc) (t0 i64) (ts i64)) -> !i64-vec
     (let* (((m1 !i64-vec) (ins m ps t0))
            (mode (d/reg m1 mode))
            ((m2 !i64-vec) (d/set-reg (d/set-reg m1 tstate ts) last t0)))
       (if (fx= ts 4) m2 (d/set-reg (d/set-reg m2 omode mode) mode (d/md text)))))
 
   ;; Stores 1 in res when a template element is on the stack of open elements.
-  (def template-on-stack ((m !i64-vec)) -> !i64-vec
+  (def- template-on-stack ((m !i64-vec)) -> !i64-vec
     (let* ((top (fx- (d/reg m sp) 1))
            ((m1 !i64-vec) (d/last-tag-index m (tg/tag template) top))
            (i (d/reg m1 res)))
@@ -31,7 +31,7 @@
 
   ;; Stores 1 in res when the parser is parsing template contents (13.2.4.4): a template element is on the stack of open
   ;; elements or the fragment context element is a template.
-  (def parsing-template ((m !i64-vec)) -> !i64-vec
+  (def- parsing-template ((m !i64-vec)) -> !i64-vec
     (let* (((m1 !i64-vec) (template-on-stack m)) (ctx (d/reg m1 ctx)))
       (if (and (fx= (d/reg m1 res) 0) (fx= (d/reg m1 frag) 1) (fx>= ctx 0) (d/is-tag? m1 ctx (tg/tag template)))
         (d/set-reg m1 res 1) m1)))
@@ -239,7 +239,7 @@
     (d/tattr-is-ci? m ps "type" "hidden"))
 
   ;; Dispatches start tags in body, part one (structure, lists, forms and formatting).
-  (def body-start ((m !i64-vec) (ps d/ParseSrc) (t0 i64) (self i64)) -> !i64-vec
+  (def- body-start ((m !i64-vec) (ps d/ParseSrc) (t0 i64) (self i64)) -> !i64-vec
     (tg/tag-case t0
       ((html) (start-html m ps))
       ((base basefont bgsound link meta noframes script style template title) (d/set-use m (d/md in-head)))
@@ -332,7 +332,7 @@
           (if html? (d/set-redo m2) m2)))))
 
   ;; Dispatches end tags in body.
-  (def body-end ((m !i64-vec) (ps d/ParseSrc) (t0 i64)) -> !i64-vec
+  (def- body-end ((m !i64-vec) (ps d/ParseSrc) (t0 i64)) -> !i64-vec
     (tg/tag-case t0
       ((template) (d/set-use m (d/md in-head)))
       ((body) (end-body m nil))
@@ -373,7 +373,7 @@
     (if (fx> (d/reg m tmn) 0) (d/set-use m (d/md in-template)) (d/set-reg m done 1)))
 
   ;; The in body insertion mode (13.2.6.4.7). For start tags, src carries the self-closing flag.
-  (def body-mode ((m !i64-vec) (ps d/ParseSrc) (k i64) (t0 i64) (src i64) (a i64) (b i64))
+  (def- body-mode ((m !i64-vec) (ps d/ParseSrc) (k i64) (t0 i64) (src i64) (a i64) (b i64))
     -> !i64-vec
     (cond
       ((fx= k (d/tt chars)) (body-chars m ps src a b))

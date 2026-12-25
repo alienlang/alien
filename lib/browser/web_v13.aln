@@ -769,7 +769,7 @@
                                                (t nil))))
                                 (cons (fxor (fxshl (fx+ rp 1) 16) qd) tr))
                               (cons (fxor (fxshl n 16) qd) (if ev? "" nil))))
-                          (let* ((k (lim/tbl-u8 ";open-quote=01;no-open-quote=02;close-quote=03;no-close-quote=04;" fn))
+                          (let* ((k (lim/tbl-idx ";;open-quote;no-open-quote;close-quote;no-close-quote;" fn -1))
                                  (qd1 (cond ((or (fx= k 1) (fx= k 2)) (fx+ qd 1)) ((or (fx< k 3) (fx<= qd 0)) qd) (t (fx- qd 1))))
                                  )
                             (cons (fxor qd1 (fxshl e 16)) (cond ((fx<= k 0) nil) ((not ev?) "") ((fx= k 1) (ka (quote-at qs qd))) ((not (fx= k 3)) "") (t (kd (quote-at qs qd1))))))))))
@@ -1014,7 +1014,7 @@
   ;; --- Typography V13 ---
   ;; Parse CSS `white-space`: 0 = normal, 1 = nowrap, 2 = pre / pre-wrap / pre-line / break-spaces.
   (def- v13-parse-white-space ((v str)) -> i64
-    (let ((k (lim/tbl-u8 ";nowrap=01;pre=02;pre-wrap=02;pre-line=02;break-spaces=02;" (css/css-fast-lo (css/css-trim v))))) (if (fx> k 0) k 0)))
+    (lim/tbl-idx ";;nowrap;pre,pre-wrap,pre-line,break-spaces;" (css/css-fast-lo (css/css-trim v)) 0))
   ;; Parse CSS `text-decoration`: 0 = none, 1 = underline, 2 = line-through.
   (def- v13-parse-text-decoration ((v str)) -> i64
     (let ((s (bytes-ascii-downcase (css/css-trim v))))

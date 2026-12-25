@@ -508,7 +508,7 @@ zscr:1D4CF zwj:200D zwnj:200C")
   ;; Matches the longest named reference at s[i..n) (i just after `&`), returning (values cp1 cp2 consumed) where
   ;; cp2 is 0 for single-scalar names and consumed (including any `;`) is 0 when nothing matches; indexes are
   ;; clamped to s.
-  (def html-entity-match ((s str) (i int) (n int)) -> (values i64 i64 i64)
+  (def- html-entity-match ((s str) (i int) (n int)) -> (values i64 i64 i64)
     (let* ((i1 (clamp-int i 0 (len s))) (n1 (clamp-int n i1 (len s))) (r (entity-match s i1 n1)))
       (values (fxand r 2097151) (fxand (fxshr r 21) 2097151) (fxshr r 42))))
 
@@ -623,7 +623,7 @@ zscr:1D4CF zwj:200D zwnj:200C")
   ;; Decodes a numeric reference with i just after `&#`, returning (values scalar consumed) where consumed counts
   ;; from i through an optional `;` and is 0 without digits. NUL, surrogates and values past U+10FFFF become U+FFFD;
   ;; indexes are clamped to s.
-  (def html-numeric-ref ((s str) (i int) (n int)) -> (values i64 i64)
+  (def- html-numeric-ref ((s str) (i int) (n int)) -> (values i64 i64)
     (let* ((i1 (clamp-int i 0 (len s))) (n1 (clamp-int n i1 (len s))) (r (numeric-ref s i1 n1)) (used (fxand r 4294967295)))
       (if (fx= used 0) (values -1 0) (values (fxshr r 32) used))))
 
@@ -642,7 +642,7 @@ zscr:1D4CF zwj:200D zwnj:200C")
 
   ;; Appends the UTF-8 encoding of scalar cp to an affine builder; anything that is not a scalar value (negative,
   ;; past U+10FFFF, a surrogate or a wide integer) is written as U+FFFD.
-  (def html-push-utf8 ((sb !strbuf) (cp int)) -> !strbuf
+  (def- html-push-utf8 ((sb !strbuf) (cp int)) -> !strbuf
     (let ((v (if (fixnump cp) cp -1)))
       (push-utf8 sb (if (or (fx< v 0) (fx> v 1114111) (and (fx>= v 55296) (fx<= v 57343))) 65533 v))))
 
@@ -661,14 +661,14 @@ zscr:1D4CF zwj:200D zwnj:200C")
                (fxor (fxshl (fxor 128 (fxand (fxshr cp 6) 63)) 16) (fxshl (fxor 128 (fxand cp 63)) 24)))))))
 
   ;; True when s[a..b) contains `&` or NUL for i64 bounds clamped to s (avoids polymorphic BigInt compare).
-  (def html-ref-needs-decode-i64? ((s str) (a i64) (b i64)) -> bool
+  (def- html-ref-needs-decode-i64? ((s str) (a i64) (b i64)) -> bool
     (let* ((n (len s))
            (a1 (cond ((fx< a 0) 0) ((fx> a n) n) (t a)))
            (b1 (cond ((fx< b a1) a1) ((fx> b n) n) (t b))))
       (fx< (special-end s a1 b1) b1)))
 
   ;; True when s[a..b) contains `&` or NUL, the only bytes the reference decoder rewrites (the range is clamped to s).
-  (def html-ref-needs-decode? ((s str) (a int) (b int)) -> bool
+  (def- html-ref-needs-decode? ((s str) (a int) (b int)) -> bool
     (let* ((a1 (clamp-int a 0 (len s))) (b1 (clamp-int b a1 (len s))))
       (fx< (special-end s a1 b1) b1)))
 
@@ -716,7 +716,7 @@ zscr:1D4CF zwj:200D zwnj:200C")
                  (decode-loop s nx b attr (push-pair sb1 (fxand cps 2097151) (fxshr cps 21))))))))))
 
   ;; Decodes character references in s[a..b) for i64 bounds clamped to s (avoids polymorphic BigInt compare).
-  (def html-decode-refs-i64 ((s str) (a i64) (b i64) (attr bool)) -> str
+  (def- html-decode-refs-i64 ((s str) (a i64) (b i64) (attr bool)) -> str
     (let* ((n (len s))
            (a1 (cond ((fx< a 0) 0) ((fx> a n) n) (t a)))
            (b1 (cond ((fx< b a1) a1) ((fx> b n) n) (t b))))
@@ -724,7 +724,7 @@ zscr:1D4CF zwj:200D zwnj:200C")
 
   ;; Decodes character references in s[a..b) (attribute rules when attr is true) and replaces NUL with U+FFFD; the
   ;; range is clamped to s.
-  (def html-decode-refs ((s str) (a int) (b int) (attr bool)) -> str
+  (def- html-decode-refs ((s str) (a int) (b int) (attr bool)) -> str
     (let* ((a1 (clamp-int a 0 (len s))) (b1 (clamp-int b a1 (len s))))
       (strbuf-to-str (decode-loop s a1 b1 attr (strbuf-new (fx+ (fx- b1 a1) 8))))))
 
@@ -1087,7 +1087,7 @@ zscr:1D4CF zwj:200D zwnj:200C")
                         (decode-buf-loop (ent-cold-apply sb1 s j b attr ck) s (ent-cold-next s j b attr ck) b attr)))))))))))))
 
   ;; Decodes NUL-free s[i..b) directly into sb with first `&` at j0 via compact u64 SWAR decode-buf-loop.
-  (def html-decode-into-buf ((sb !strbuf) (s str) (i i64) (b i64) (j0 i64) (attr bool)) -> !strbuf
+  (def- html-decode-into-buf ((sb !strbuf) (s str) (i i64) (b i64) (j0 i64) (attr bool)) -> !strbuf
     (if (and (fx>= j0 i) (fx> (fx- j0 i) 15))
       (decode-buf-loop (strbuf-push-slice! sb s i j0) s j0 b attr)
       (decode-buf-loop sb s i b attr)))
@@ -1329,7 +1329,7 @@ zscr:1D4CF zwj:200D zwnj:200C")
         (t (decode-u8-loop d1 p1 s end b attr)))))
 
   ;; Strictly zero-alloc PTW (__pwf)-eligible bounded slice decoder into !u8-vec pool dst (sets dst[4..8)=1<<31 if grow needed, else 0).
-  (def html-decode-into-u8-fast ((dst !u8-vec) (p0 i64) (s str) (i i64) (b i64) (attr bool)) -> !u8-vec
+  (def- html-decode-into-u8-fast ((dst !u8-vec) (p0 i64) (s str) (i i64) (b i64) (attr bool)) -> !u8-vec
     (if (fx< p0 0) (html-decode-into-u8-fast dst 0 s i b attr)
       (let* ((slen (len s))
              (b1 (cond ((fx< b 0) 0) ((fx> b slen) slen) (t b)))
@@ -1345,7 +1345,7 @@ zscr:1D4CF zwj:200D zwnj:200C")
 
   ;; Decodes NUL-free s[i..b) into !u8-vec pool dst (current offset stored in dst[0..4); returns updated dst).
   ;; Reserves 1.25x the input: &nGt;/&nLt; (5 bytes) decode to 6 UTF-8 bytes, the only expanding references.
-  (def html-decode-into-u8 ((dst !u8-vec) (s str) (i i64) (b i64) (j0 i64) (attr bool)) -> !u8-vec
+  (def- html-decode-into-u8 ((dst !u8-vec) (s str) (i i64) (b i64) (j0 i64) (attr bool)) -> !u8-vec
     (let* ((p0 (u8-vec-u32-at dst 0))
            (need (fx+ p0 (fx+ (fx- b i) (fx+ (fxshr (fx- b i) 2) 32))))
            (cap (u8-vec-len dst))
@@ -1469,7 +1469,7 @@ zscr:1D4CF zwj:200D zwnj:200C")
   ;; @opt-hot
   ;; Fused strictly zero-alloc PTW (__pwf)-eligible prefix-copy + first-entity entrypoint handing off to `decode-lt-swar`;
   ;; returns status (1<<30)|j for cold entity or <8B tail (resumed zero-alloc by html-decode-until-lt-cold) or (1<<31)|i for grow.
-  (def html-decode-until-lt-fast ((dst !u8-vec) (p i64) (s str) (i i64) (amp i64) (n i64)) -> !u8-vec
+  (def- html-decode-until-lt-fast ((dst !u8-vec) (p i64) (s str) (i i64) (amp i64) (n i64)) -> !u8-vec
     (if (fx< amp 0)
       (decode-lt-swar dst p s i (fx- 0 amp) n)
       (let* ((d (fx- amp i)) (c0 (u8-vec-len dst)))
@@ -1495,7 +1495,7 @@ zscr:1D4CF zwj:200D zwnj:200C")
 
   ;; Strictly zero-alloc self-tail-recursive PTW (__pwf)-eligible cold entity / <8B tail continuation loop (O(1) Wasm32 stack!).
   ;; Stops only when finished (st < 1<<30) or when pool capacity doubling is needed (st >= 1<<31).
-  (def html-decode-until-lt-cold ((d1 !u8-vec) (s str) (n i64)) -> !u8-vec
+  (def- html-decode-until-lt-cold ((d1 !u8-vec) (s str) (n i64)) -> !u8-vec
     (let* ((slen (len s))
            (n1 (cond ((fx< n 0) 0) ((fx> n slen) slen) (t n)))
            (st (u8-vec-u32-at d1 4))
@@ -1519,7 +1519,7 @@ zscr:1D4CF zwj:200D zwnj:200C")
   ;; Strictly self-tail-recursive pool-grow + cold-entity resumption loop (O(1) stack on Wasm32 --wasm-no-tail-call!).
   ;; When amp0 >= 0 (known first `&` from fast-path scan), reserves exact (amp0 - i0) + 64 in ONE grow and bulk-copies
   ;; [i0..amp0) via u8-copy-raw instead of repeatedly doubling and rescanning a multi-MiB prefix.
-  (def html-decode-until-lt-resume ((d0 !u8-vec) (s str) (amp0 i64) (n i64)) -> !u8-vec
+  (def- html-decode-until-lt-resume ((d0 !u8-vec) (s str) (amp0 i64) (n i64)) -> !u8-vec
     (let* ((slen (len s)) (n1 (cond ((fx< n 0) 0) ((fx> n slen) slen) (t n)))
            ((d1 !u8-vec) (html-decode-until-lt-cold d0 s n1))
            (st (u8-vec-u32-at d1 4)) (p1 (u8-vec-u32-at d1 0)))
@@ -1533,7 +1533,7 @@ zscr:1D4CF zwj:200D zwnj:200C")
           (html-decode-until-lt-resume d2 s -1 n1)))))
 
   ;; Decodes NUL-free text s[i..n) up to first `<` (or slice end n) in ONE pass with O(1) Wasm32 stack.
-  (def html-decode-until-lt ((dst !u8-vec) (s str) (i i64) (amp i64) (n i64)) -> !u8-vec
+  (def- html-decode-until-lt ((dst !u8-vec) (s str) (i i64) (amp i64) (n i64)) -> !u8-vec
     (let ((slen (len s)) (p0 (u8-vec-u32-at dst 0)))
       (if (and (fx>= i 0) (fx<= i amp) (fx< amp n) (fx<= n slen))
         (let (((d1 !u8-vec) (html-decode-until-lt-fast dst p0 s i amp n)))
@@ -1585,7 +1585,7 @@ zscr:1D4CF zwj:200D zwnj:200C")
 
   ;; Single-pass decode + sanitizer-escape of NUL/CR/0xC2-free s[i..b) directly into sb (first `&` at j0),
   ;; bounded by cap; esc-mode controls plain-span checks (0 none, 1 `>` only, 2 `>`/`<`/`"`).
-  (def html-decode-esc-into-buf ((sb !strbuf) (s str) (i i64) (b i64) (j0 i64) (attr? bool) (esc-mode i64) (cap i64))
+  (def- html-decode-esc-into-buf ((sb !strbuf) (s str) (i i64) (b i64) (j0 i64) (attr? bool) (esc-mode i64) (cap i64))
     -> !strbuf
     (if (or (fx>= i b) (fx> (strbuf-len sb) cap)) sb
       (let* ((j (if (fx>= j0 0) j0 (find-amp-in s i b)))

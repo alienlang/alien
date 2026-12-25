@@ -257,7 +257,7 @@
       (t (d/set-use m (d/md in-body)))))
 
   ;; Single exported table-mode dispatcher (keeps all 7 handlers private def- with zero per-mode ABI checks).
-  (def table-mode ((mode i64) (m !i64-vec) (ps d/ParseSrc) (k i64) (t0 i64) (src i64) (a i64) (b i64)) -> !i64-vec
+  (def- table-mode ((mode i64) (m !i64-vec) (ps d/ParseSrc) (k i64) (t0 i64) (src i64) (a i64) (b i64)) -> !i64-vec
     (case mode
       ((8) (in-table-mode m ps k t0 src a b))
       ((9) (in-table-text-mode m ps k src a b))

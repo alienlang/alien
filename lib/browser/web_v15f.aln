@@ -130,7 +130,7 @@ i))
   (def- to-dir-mask ((ws (list str)) (m i64) (cnt i64)) -> i64
     (cond ((null ws) (if (and (fx> cnt 0) (fx<= cnt 2)) m -2))
           ((fx>= cnt 2) -2)
-          (t (let ((b (c4/c4-tab-k "|top=1|right=2|bottom=4|left=8|" (hd ws) 0)))
+          (t (let* ((k0 (lim/tbl-idx ";top;right;bottom;left;" (hd ws) -1)) (b (if (fx< k0 0) 0 (fxshl 1 k0))))
                (if (or (fx= b 0) (not (fx= (fxand m (if (or (fx= b 1) (fx= b 4)) 5 10)) 0))) -2
                  (to-dir-mask (tl ws) (fxor m b) (fx+ cnt 1)))))))
   ;; Resolve stop position `tk` against gradient-line length `ll` (CSS px) into biased `pos + 76800001` (`768000` units = 100%), or `-1` when unresolvable
@@ -188,7 +188,7 @@ i))
   (def- grad-fn-kind ((nm str)) -> i64
     (let* ((n (len nm)) (wk? (and (fx>= n 8) (string-eq-at nm 0 "-webkit-")))
            (i0 (if (not wk?) 0 8)) (i1 (if (or (fx> 10 (fx- n i0)) (not (string-eq-at nm i0 "repeating-"))) i0 (fx+ i0 10)))
-           (k (c4/c4-tab-k "|linear-gradient=1|conic-gradient=3|cross-fade=6|image=5|image-set=7|radial-gradient=2|" (if (not (fx= i1 0)) (sub nm i1 n) nm) 0)))
+           (k (lim/tbl-idx ";;linear-gradient;radial-gradient;conic-gradient;;image;cross-fade;image-set;" (if (not (fx= i1 0)) (sub nm i1 n) nm) 0)))
       (cond ((or (and wk? (or (fx= k 5) (fx= k 3))) (and (fx> i1 i0) (fx>= k 5))) 0) ((and wk? (fx= k 1)) 4) (t k))))
   ;; Classify a CSS gradient position/angle/zero token: `0`=invalid, `1`=len (or `%`-free math fn), `2`=angle, `3`=bare zero, `4`=pct (or `%`-bearing math fn).
   ;; Math functions beyond the px evaluator (`<angle-percentage>` mixes, `infinity`, `/ 0`) are typed by the units they mention.
@@ -215,7 +215,7 @@ i))
   ;; Consume valid CSS Color 4 `in <colorspace> [<hue-interp> hue]` prefix at `ts` (after `"in"`) and tail-call `grad-pre-go`.
   (def- eat-in-cs ((ts (list str)) (gk i64) (rem (list str))) -> bool
     (if (null ts) nil
-      (let* ((r1 (tl ts)) (csk (c4/c4-tab-k "|srgb=1|srgb-linear=1|prophoto-rgb=1|a98-rgb=1|xyz-d65=1|hsl=2|display-p3=1|hwb=2|oklch=2|rec2020=1|oklab=1|xyz-d50=1|lab=1|xyz=1|lch=2|" (hd ts) 0)))
+      (let* ((r1 (tl ts)) (csk (lim/tbl-idx ";;srgb,srgb-linear,prophoto-rgb,a98-rgb,xyz-d65,display-p3,rec2020,oklab,xyz-d50,lab,xyz;hsl,hwb,oklch,lch;" (hd ts) 0)))
         (if (fx= csk 0) nil
           (grad-pre-go
             (if (and (not (null r1)) (fx= csk 2) (not (null (tl r1)))
@@ -224,7 +224,7 @@ i))
             gk t rem)))))
   ;; Classify `<bg-position>` atom: `1`=X-kw (`left|right`), `2`=Y-kw (`top|bottom`), `3`=`center`, `4`=`<length-percentage>`, `0`=other.
   (def- bg-pos-kind ((tk str)) -> i64
-    (let ((kw (c4/c4-tab-k "|left=1|right=1|top=2|bottom=2|center=3|" tk 0)))
+    (let ((kw (lim/tbl-idx ";;left,right;top,bottom;center;" tk 0)))
       (if (fx> kw 0) kw (let ((k (grad-pos-kind tk))) (if (or (fx= k 1) (fx>= k 3)) 4 0)))))
   ;; True when base-5 `<bg-position>` token sequence `ps` is a valid CSS Backgrounds 3 1..4-value position (if `fin?`, rejects prefix-only `top <len>` = `14`).
   (def- pos-seq-ok? ((ps i64) (fin? bool)) -> bool
@@ -248,7 +248,7 @@ i))
         ((null ts) (and (fx> st 0) ok?))
         ((lim/lim-se? (ka ts) "at") (and ok? (bg-pos-list? (kd ts) 0)))
         ((fx>= st 8) nil)
-        (t (let* ((t0 (ka ts)) (kw (c4/c4-tab-k "|farthest-side=3|circle=1|farthest-corner=3|closest-side=3|closest-corner=3|ellipse=2|" t0 0))
+        (t (let* ((t0 (ka ts)) (kw (lim/tbl-idx ";;circle;ellipse;farthest-side,farthest-corner,closest-side,closest-corner;" t0 0))
                   (c (if (fx> kw 0) (fx- kw 1)
                        (let ((pk (grad-pos-kind t0)))
                          (if (and (or (fx= pk 1) (fx>= pk 3)) (nonneg-tok? t0)) (if (fx= pk 4) 4 3) -1)))))
@@ -288,7 +288,7 @@ i))
               ((lim/lim-se? (hd xs) "in srgb")
                (if (fx= (len xs) 3) -1 (mix-go (tl xs) 0 0 nil)))
               (t
-               (let ((h (c4/c4-tab-k "|in hsl=1|in hsl shorter hue=1|in hsl increasing hue=5|in hsl decreasing hue=7|in hsl longer hue=3|" (hd xs) 0)))
+               (let ((h (lim/tbl-idx ";;in hsl,in hsl shorter hue;;in hsl longer hue;;in hsl increasing hue;;in hsl decreasing hue;" (hd xs) 0)))
                  (if (or (not (fx= (len xs) 3)) (fx= h 0)) -1
                    (let ((b (col-cc (at xs 2))) (a (col-cc (at xs 1)))) (if (or (fx< a 0) (fx< b 0)) -1 (stop-lerp a b 1 2 (fxshl h 4)))))))))))))
   ;; Fold mix items `(rgba . pct)` pairwise into `c` of accumulated weight `w`, weighting items without a percentage (`-1`) by `d` (CSS Color 5 n-ary mix order).
@@ -401,7 +401,7 @@ i))
       (if (not (fx= c -1))
         (if (and last? (fx= (fxand fc 2) 0)) (bg-st (fxor (fxshl (fx+ c 2) 24) (fxand fc 16777215)) 2 0 t gr0) nil)
         (let* ((rp (fxand 3 (fxshr fc 3)))
-               (kw (c4/c4-tab-k "|local=1|repeat-y=2|round=3|repeat-x=2|fixed=1|scroll=1|repeat=3|no-repeat=3|space=3|border-box=4|padding-box=4|content-box=4|" tk 0))
+               (kw (lim/tbl-idx ";;local,fixed,scroll;repeat-y,repeat-x;round,repeat,no-repeat,space;border-box,padding-box,content-box;" tk 0))
                (ad (cond ((and (fx= kw 1) (fx= 0 (fxand fc 4))) 4)
                          ((and (fx= rp 0) (fx= kw 2)) 16)
                          ((and (fx= kw 3) (or (fx= rp 0) (and (fx= rp 1) (fx= pr 2)))) 8)
@@ -429,7 +429,7 @@ i))
                 nil
                 (let* ((pk (if short? (bg-pos-kind tk) 0))
                        (sz? (or (fx= sl 1) (and (fx= sl 3) (fx= pr 3))))
-                       (sk (if sz? (c4/c4-tab-k "|cover=1|contain=1|auto=2|" tk 0) 0))
+                       (sk (if sz? (lim/tbl-idx ";;cover,contain;auto;" tk 0) 0))
                        (e0 (fx> (fxand fc 1) 0)))
                   (cond
                     ((and (fx= pr 1) (fx= ps 14) (fx= pk 0)) nil)
@@ -480,10 +480,11 @@ i))
   (def- pre-go ((ts (list str)) (k i64) (ang i64)) -> i64
     (if (null ts) (fxor k (fxshl ang 20))
       (let* ((w (hd ts)) (r (tl ts))
-             (o (lim/tbl-u8 ";shorter=00;circle=16;top=01;left=08;bottom=04;hue=00;ellipse=00;closest-corner=00;farthest-corner=00;farthest-side=32;right=02;to=00;closest-side=96;longer=97;increasing=98;decreasing=99;" w)))
+             (ix (lim/tbl-idx ";shorter,hue,ellipse,closest-corner,farthest-corner,to;top;right;bottom;left;circle;farthest-side;closest-side;longer;increasing;decreasing;" w -1))
+             (o (cond ((fx< ix 0) -1) ((fx>= ix 7) (fx+ ix 89)) ((fx= ix 0) 0) (t (fxshl 1 (fx- ix 1))))))
         (cond ((fx>= o 0) (pre-go r (fxor k (if (fx> o 96) (fxshl (fx* (fx- o 96) 2) 4) (fxshl o 8))) ang))
               ((and (lim/lim-se? w "in") (not (null r)))
-               (let ((cs (c4/c4-tab-k "|hsl=1|hwb=8|lch=8|oklch=8|" (hd r) 0))) (pre-go (tl r) (fxor (if (fx= cs 8) (fxand k -129) k) (fxshl cs 4)) ang)))
+               (let ((cs (lim/tbl-idx ";;hsl;;;;;;;hwb,lch,oklch;" (hd r) 0))) (pre-go (tl r) (fxor (if (fx= cs 8) (fxand k -129) k) (fxshl cs 4)) ang)))
               (t (let ((ext? (fx> (fxand k 8) 0)) (ud (if (fx= (fxand k 3) 1) (c4/c4-angle-udeg w) -1)))
                    (cond ((fx< ud 0) (if ext? (fxor (fxand k -129) (fxor (fxshl ang 20) 128)) -1))
                          ((and (not ext?) (not (exact-zero? w)) (not (fx= (fx- (len w) 3) (string-find w "deg" 0)))) -1)

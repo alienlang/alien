@@ -64,6 +64,12 @@
 (import browser.web_v16_sel :as wsel)
 (import browser.web_v16_fx :as w16fx)
 (import browser.web_engine_core :as we)
+(import browser.web_v18_bidi :as b18)
+(import browser.web_v18_rrect :as r18)
+(import browser.paint_fx :as pfx)
+(import raster_scan :as rs)
+(import browser.aml_parse :as amlp)
+(import browser.aml_ast :as amla)
 (import browser.web_v10 :as w10)
 (import browser.js_vm :as js)
 (import browser.web_wasm_bridge :as wb)
@@ -3198,9 +3204,9 @@
                       (fx= (ws/sty-fs (ws/apply-decls (ws/root-style nil) (list (css/make-cssdecl "font" (cat "2em " r99-fpad "sans-serif") nil)) 800)) 32)
                       (fx= (ws/sty-fs (ws/apply-decls (ws/root-style nil) (list (css/make-cssdecl "font" (cat "200% " r99-fpad "sans-serif") nil)) 800)) 32)))
          (r99-t64 (rep-str "37px " 64 (strbuf-new 340)))
-         (r99-gtr (and (fx= (ws/sg (ws/apply-decls (ws/root-style nil) (list (css/make-cssdecl "grid-template-rows" (cat r99-t64 "37px") nil)) 800) "gtr" -1) -2)
-                       (fx= (ws/sg (ws/apply-decls (ws/root-style nil) (list (css/make-cssdecl "grid-template-rows" (cat r99-t64 "@@bogus") nil)) 800) "gtr" -1) -1)
-                       (fx= (ws/sg (ws/apply-decls (ws/root-style nil) (list (css/make-cssdecl "grid-template-rows" (cat r99-t64 "repeat(") nil)) 800) "gtr" -1) -1)))
+         (r99-gtr (and (fx= (ws/ig (ws/apply-decls (ws/root-style nil) (list (css/make-cssdecl "grid-template-rows" (cat r99-t64 "37px") nil)) 800) 114 -1) -2)
+                       (fx= (ws/ig (ws/apply-decls (ws/root-style nil) (list (css/make-cssdecl "grid-template-rows" (cat r99-t64 "@@bogus") nil)) 800) 114 -1) -1)
+                       (fx= (ws/ig (ws/apply-decls (ws/root-style nil) (list (css/make-cssdecl "grid-template-rows" (cat r99-t64 "repeat(") nil)) 800) 114 -1) -1)))
          (r99-bsu (car (render-rgba (cat "<!doctype html><style>body{margin:0}:root{--bg:#00aa44;--bd:#d2d2d2;--rd:6px;--bw:1px}.row{display:flex;flex-wrap:wrap}.row>*{max-width:100%}.col-auto{flex:0 0 auto}.card{--c1:var(--bg);--c2:var(--bd);--c3:calc(var(--rd) - var(--bw));background:var(--c1);border:1px solid var(--c2);height:4px}</style><ul>" (mk-li-uniq 0 300 (strbuf-new 10000)) "</ul><div class='row'>" (mk-bs-uniq 0 1000 (strbuf-new 90000)) "</div><div class='card' style='position:fixed;top:0;left:0;width:20px;height:20px'></div>") 40 40 lims)))
          (p (check (and r99-pr r99-sh-eq r99-fn r99-gtr
                         (fx= (funcall px-w r99-bgi-ok 60 15 15) 16777215)
@@ -3216,10 +3222,10 @@
          (r100-f1 (ws/apply-decls (ws/root-style nil) (list (css/make-cssdecl "font" (cat "20px " r99-fpad "sans-serif") nil) (css/make-cssdecl "font-size" "bogus" nil)) 800))
          (r100-f2 (ws/apply-decls (ws/root-style nil) (list (css/make-cssdecl "font-weight" "bold" nil) (css/make-cssdecl "font" "20px sans-serif" nil)) 800))
          (r100-t70 (rep-str "37px " 70 (strbuf-new 360)))
-         (r100-gtr (and (fx= (ws/sg (ws/apply-decls (ws/root-style nil) (list (css/make-cssdecl "grid-template-rows" (cat r100-t70 "nonsense") nil)) 800) "gtr" -1) -1)
-                        (fx= (ws/sg (ws/apply-decls (ws/root-style nil) (list (css/make-cssdecl "grid-template-rows" (cat r100-t70 "repeat(bogus)") nil)) 800) "gtr" -1) -1)
-                        (fx= (ws/sg (ws/apply-decls (ws/root-style nil) (list (css/make-cssdecl "grid-template-rows" (cat r100-t70 "repeat(auto-fill, 10px) repeat(auto-fill, 10px)") nil)) 800) "gtr" -1) -1)
-                        (fx= (ws/sg (ws/apply-decls (ws/root-style nil) (list (css/make-cssdecl "grid-template-rows" (cat r100-t70 "[a\\@b] 37px") nil)) 800) "gtr" -1) -2)))
+         (r100-gtr (and (fx= (ws/ig (ws/apply-decls (ws/root-style nil) (list (css/make-cssdecl "grid-template-rows" (cat r100-t70 "nonsense") nil)) 800) 114 -1) -1)
+                        (fx= (ws/ig (ws/apply-decls (ws/root-style nil) (list (css/make-cssdecl "grid-template-rows" (cat r100-t70 "repeat(bogus)") nil)) 800) 114 -1) -1)
+                        (fx= (ws/ig (ws/apply-decls (ws/root-style nil) (list (css/make-cssdecl "grid-template-rows" (cat r100-t70 "repeat(auto-fill, 10px) repeat(auto-fill, 10px)") nil)) 800) 114 -1) -1)
+                        (fx= (ws/ig (ws/apply-decls (ws/root-style nil) (list (css/make-cssdecl "grid-template-rows" (cat r100-t70 "[a\\@b] 37px") nil)) 800) 114 -1) -2)))
          (r100-pr (and (fx= (w14/v14-progress-pct "1e-9999999" "1") 0) (fx= (w14/v14-progress-pct "0e-9999999" "1") 0)
                        (fx= (w14/v14-progress-pct "1e-999999999999" "1") 0) (fx= (w14/v14-progress-pct "1e-320" "3e-320") 33)
                        (fx= (w14/v14-progress-pct "1.0182246271681087e+307" "3.511119404027961e+307") 29)
@@ -3251,7 +3257,7 @@
          (r101-sh-cc (car (render-rgba "<!doctype html><style>body{margin:0;background:#fff}div{margin:16px;width:30px;height:30px;background:#eee;color:#0000ff;box-shadow:0 0 0 3px currentcolor}</style><div></div>" 80 80 lims)))
          (r101-sh-calc (car (render-rgba "<!doctype html><style>body{margin:0;background:#fff}div{margin:16px;width:30px;height:30px;background:#eee;color:#0000ff;box-shadow:calc(2px + 2px) 4px 8px rgba(0,0,0,.4)}</style><div></div>" 80 80 lims)))
          (r101-sh-pct (car (render-rgba "<!doctype html><style>body{margin:0;background:#fff}div{margin:16px;width:30px;height:30px;background:#eee;color:#0000ff;box-shadow:0 0 50% #ff0000}</style><div></div>" 80 80 lims)))
-         (r101-par24 (ws/sp (ws/root-style nil) "fs" 24))
+         (r101-par24 (ws/ip (ws/root-style nil) 9 24))
          (r101-f-neg (ws/apply-decls (ws/root-style nil) (list (css/make-cssdecl "font" "20px sans-serif" nil) (css/make-cssdecl "font-size" "-5px" nil)) 800))
          (r101-f-var (ws/apply-decls r101-par24 (list (css/make-cssdecl "font-size" "20px" nil) (css/make-cssdecl "font-size" "var(--undef)" nil)) 800))
          (r101-f-nfam (ws/apply-decls (ws/root-style nil) (list (css/make-cssdecl "font-weight" "bold" nil) (css/make-cssdecl "font" "20px" nil)) 800))
@@ -4076,19 +4082,19 @@
          (s9f (ws/apply-decls (ws/root-style nil) (css/css-parse-decls-fast "flex:1;flex:var(--u);flex-grow:2;flex-grow:var(--u);flex-basis:50px;flex-basis:var(--u);flex-direction:column;flex-direction:var(--u);flex-wrap:wrap;flex-wrap:var(--u);flex-flow:column wrap;flex-flow:var(--u)") 800))
          (s9g (ws/apply-decls (ws/root-style nil) (css/css-parse-decls-fast "grid-template:10px / 20px;grid-template:var(--u);grid-template-columns:10px 20px;grid-template-columns:var(--u);grid-row:2/3;grid-row:var(--u);grid-column:2/span 2;grid-column:var(--u);grid-column-start:2;grid-column-start:var(--u);grid-area:a;grid-area:var(--u)") 800))
          (s9m (ws/apply-decls (ws/root-style nil) (css/css-parse-decls-fast "aspect-ratio:2/1;aspect-ratio:var(--u);margin-inline:20px;margin-inline:var(--u);margin-block:20px;margin-block:var(--u);padding-inline:20px;padding-inline:var(--u);padding-block:20px;padding-block:var(--u)") 800))
-         (p (check (and (fx= (ws/sg0 s9f "grow") 0) (fx= (ws/sg1 s9f "fb") -1) (fx= (ws/sg0 s9f "fbp") 0) (fx= (ws/sg0 s9f "fdir") 0) (fx= (ws/sg0 s9f "wrap") 0)
-                        (fx= (len (ws/svar s9g " __v19_gt")) 0) (fx= (len (ws/svar s9g " __v19_gtc")) 0) (fx= (len (ws/svar s9g " __v19_gr")) 0)
-                        (fx= (len (ws/svar s9g " __v19_gc")) 0) (fx= (len (ws/svar s9g " __v19_ga")) 0) (fx= (ws/sg s9g "span" 1) 1)
-                        (fx= (ws/sg0 s9m "ar") 0) (fx= (len (ws/svar s9m " __v17_ar")) 0)
-                        (fx= (ws/sg0 s9m "ml") 0) (fx= (ws/sg0 s9m "mr") 0) (fx= (ws/sg0 s9m "mt") 0) (fx= (ws/sg0 s9m "mb") 0)
-                        (fx= (ws/sg0 s9m "pl") 0) (fx= (ws/sg0 s9m "pr") 0) (fx= (ws/sg0 s9m "pt") 0) (fx= (ws/sg0 s9m "pb") 0))
+         (p (check (and (fx= (ws/ig0 s9f 23) 0) (fx= (ws/ig1 s9f 110) -1) (fx= (ws/ig0 s9f 111) 0) (fx= (ws/ig0 s9f 27) 0) (fx= (ws/ig0 s9f 28) 0)
+                        (fx= (len (ws/smeta s9g 21)) 0) (fx= (len (ws/smeta s9g 22)) 0) (fx= (len (ws/smeta s9g 26)) 0)
+                        (fx= (len (ws/smeta s9g 28)) 0) (fx= (len (ws/smeta s9g 25)) 0) (fx= (ws/ig s9g 113 1) 1)
+                        (fx= (ws/ig0 s9m 152) 0) (fx= (len (ws/smeta s9m 6)) 0)
+                        (fx= (ws/ig0 s9m 75) 0) (fx= (ws/ig0 s9m 73) 0) (fx= (ws/ig0 s9m 72) 0) (fx= (ws/ig0 s9m 74) 0)
+                        (fx= (ws/ig0 s9m 79) 0) (fx= (ws/ig0 s9m 77) 0) (fx= (ws/ig0 s9m 76) 0) (fx= (ws/ig0 s9m 78) 0))
                    "w8r4-iacvt-17-flex-grid-aspect-logical-box-props" p))
          ;; 8. Fix 10 (M2/M3/M4): `make-trrect` pct API, `translateX(calc(50% + 2px))`, and strict 3-component `transform-origin`.
          (ok10a (bind (x y w h) (w14/v14-tr-rect 80 80 40 20 (w14/make-trrect 80 80 40 20 0 0 100 100)) (and (fx= x 80) (fx= y 80) (fx= w 40) (fx= h 20))))
          (ok10b (bind (x y w h) (w14/v14-tr-rect 80 80 40 20 (w14/make-trrect 80 80 40 20 0 0 200 200)) (and (fx= x 60) (fx= y 70) (fx= w 80) (fx= h 40))))
          (r10c (w14/v14-apply-transform-rect 80 80 40 20 (cdr (w14/v14-parse-transform-ctx "translateX(calc(50% + 2px))" 800 600 16 -1 -1))))
          (s10d (ws/apply-decls (ws/root-style nil) (css/css-parse-decls-fast "transform-origin:bottom right;transform-origin:left top 40%;transform-origin:left top banana;transform-origin:left top 1px 2px") 800))
-         (p (check (and ok10a ok10b (fx= (at r10c 0) 102) (equal (ws/svar s10d " __v16_xfo") "bottom right"))
+         (p (check (and ok10a ok10b (fx= (at r10c 0) 102) (equal (ws/smeta s10d 3) "bottom right"))
                    "w8r4-transforms-trrect-pct-calc-and-origin-validation" p))
          ;; 9. Fix 11: `@supports` rejects all 11 invalid Astra M5 cases and accepts all 6 valid cases.
          (p (check (and (not (css/css-supports-matches? "(padding:-1px)")) (not (css/css-supports-matches? "(border-top:bogus)"))
@@ -4144,11 +4150,11 @@
          (p (check (not (null (find-box-by-bg (we/webpage-boxes pg-m2) 0 (len (we/webpage-boxes pg-m2)) 16711935)))
                    "w8r5-full-engine-external-sheet-isolation" p))
          ;; 4. Opus M3: `flex` accepts basis-first and intrinsic keywords (`max-content`/`min-content`/`fit-content`).
-         (f-ok (and (fx= (ws/sg0 (ws/apply-decls (ws/root-style nil) (css/css-parse-decls-fast "flex: auto 1") 400) "grow") 1000)
-                    (fx= (ws/sg1 (ws/apply-decls (ws/root-style nil) (css/css-parse-decls-fast "flex: 100px 1") 400) "fb") 100)
-                    (fx= (ws/sg1 (ws/apply-decls (ws/root-style nil) (css/css-parse-decls-fast "flex: 1 1 max-content") 400) "fb") -2)
-                    (fx= (ws/sg1 (ws/apply-decls (ws/root-style nil) (css/css-parse-decls-fast "flex: 1 1 min-content") 400) "fb") -2)
-                    (fx= (ws/sg1 (ws/apply-decls (ws/root-style nil) (css/css-parse-decls-fast "flex: 1 1 fit-content") 400) "fb") -2)))
+         (f-ok (and (fx= (ws/ig0 (ws/apply-decls (ws/root-style nil) (css/css-parse-decls-fast "flex: auto 1") 400) 23) 1000)
+                    (fx= (ws/ig1 (ws/apply-decls (ws/root-style nil) (css/css-parse-decls-fast "flex: 100px 1") 400) 110) 100)
+                    (fx= (ws/ig1 (ws/apply-decls (ws/root-style nil) (css/css-parse-decls-fast "flex: 1 1 max-content") 400) 110) -2)
+                    (fx= (ws/ig1 (ws/apply-decls (ws/root-style nil) (css/css-parse-decls-fast "flex: 1 1 min-content") 400) 110) -2)
+                    (fx= (ws/ig1 (ws/apply-decls (ws/root-style nil) (css/css-parse-decls-fast "flex: 1 1 fit-content") 400) 110) -2)))
          (p (check f-ok "w8r5-flex-basis-first-and-intrinsic-keywords" p))
          ;; 5. Astra M1: `var()` never manufactures whitespace around `calc()` operators (`+`/`-`).
          (p (check (and (fx= (gbw "<style>body{margin:0}:root{--n:25px}div{height:10px;background:#00ff00;width:calc(var(--n)+var(--n))}</style><div></div>") 400)
@@ -4721,6 +4727,738 @@
                    "w8r18-v17-decimal-calc-q-unit" p)))
     p))
 
+;; Wave 7 WebKit parity regression reftests: subgrid, stretch, contain-intrinsic-size, floats/clearance,
+;; self-collapsing margins, run-in, relpos tables, overflow:clip, bidi, 3D transforms, background-clip, Values 4 (22 checks).
+(def- run-wave7-webkit-parity ((lims lim/BrowserLimits) (p0 i64)) -> i64 (!io)
+  (let* ((p p0)
+         ;; 1. CSS Subgrid columns inherit parent explicit column track sizes (`40px 60px`).
+         (p (check-wpt "w7-subgrid-columns-inherit-tracks" nil
+              "<!doctype html><html><body style=\"margin:0;background:#fff\"><div style=\"display:grid;grid-template-columns:40px 60px;width:100px\"><div style=\"grid-column:1 / span 2;display:grid;grid-template-columns:subgrid\"><div style=\"height:20px;background:#008000\"></div><div style=\"height:20px;background:#0000ff\"></div></div></div></body></html>"
+              "<!doctype html><html><body style=\"margin:0;background:#fff\"><div style=\"display:flex\"><div style=\"width:40px;height:20px;background:#008000\"></div><div style=\"width:60px;height:20px;background:#0000ff\"></div></div></body></html>"
+              lims p))
+         ;; 2. CSS Sizing 4 `width: stretch` fills containing block minus margins.
+         (p (check-wpt "w7-sizing4-width-stretch" nil
+              "<!doctype html><html><body style=\"margin:0;background:#fff\"><div style=\"width:120px\"><div style=\"width:stretch;margin:0 10px;height:20px;background:#008000\"></div></div></body></html>"
+              "<!doctype html><html><body style=\"margin:0;background:#fff\"><div style=\"margin-left:10px;width:100px;height:20px;background:#008000\"></div></body></html>"
+              lims p))
+         ;; 3. CSS Sizing 4 `height: stretch` fills definite containing block height.
+         (p (check-wpt "w7-sizing4-height-stretch" nil
+              "<!doctype html><html><body style=\"margin:0;background:#fff\"><div style=\"width:60px;height:80px\"><div style=\"width:40px;height:stretch;background:#008000\"></div></div></body></html>"
+              "<!doctype html><html><body style=\"margin:0;background:#fff\"><div style=\"width:40px;height:80px;background:#008000\"></div></body></html>"
+              lims p))
+         ;; 4. `contain: size; contain-intrinsic-size: 50px 30px` sizes empty block without being skipped as self-collapsing.
+         (p (check-wpt "w7-contain-intrinsic-size-empty-block" nil
+              "<!doctype html><html><body style=\"margin:0;background:#fff\"><div style=\"contain:size;contain-intrinsic-size:50px 30px;width:50px;background:#008000\"></div></body></html>"
+              "<!doctype html><html><body style=\"margin:0;background:#fff\"><div style=\"width:50px;height:30px;background:#008000\"></div></body></html>"
+              lims p))
+         ;; 5. Self-collapsing zero-height block passes through CSS2.1 §8.3.1 margin collapse (`max(20, 30) = 30`).
+         (p (check-wpt "w7-css2-self-collapsing-margin-passthrough" nil
+              "<!doctype html><html><body style=\"margin:0;background:#fff\"><div style=\"width:40px;height:20px;margin-bottom:20px;background:#008000\"></div><div style=\"margin:15px 0\"></div><div style=\"width:40px;height:20px;margin-top:30px;background:#0000ff\"></div></body></html>"
+              "<!doctype html><html><body style=\"margin:0;background:#fff\"><div style=\"width:40px;height:20px;background:#008000\"></div><div style=\"width:40px;height:20px;margin-top:30px;background:#0000ff\"></div></body></html>"
+              lims p))
+         ;; 6. Empty `aspect-ratio: 1` div is NOT skipped by self-collapsing pass-through.
+         (p (check-wpt "w7-empty-aspect-ratio-not-self-collapsing" nil
+              "<!doctype html><html><body style=\"margin:0;background:#fff\"><div style=\"width:40px;aspect-ratio:1;background:#008000\"></div></body></html>"
+              "<!doctype html><html><body style=\"margin:0;background:#fff\"><div style=\"width:40px;height:40px;background:#008000\"></div></body></html>"
+              lims p))
+         ;; 7. CSS2 `clear: left` clears a preceding left float (`y = 40`).
+         (p (check-wpt "w7-css2-float-clear-left" nil
+              "<!doctype html><html><body style=\"margin:0;background:#fff\"><div style=\"width:120px\"><div style=\"float:left;width:40px;height:40px;background:#008000\"></div><div style=\"clear:left;width:40px;height:20px;background:#0000ff\"></div></div></body></html>"
+              "<!doctype html><html><body style=\"margin:0;background:#fff\"><div style=\"width:40px;height:40px;background:#008000\"></div><div style=\"width:40px;height:20px;background:#0000ff\"></div></body></html>"
+              lims p))
+         ;; 8. CSS2 `display: run-in` merges inline into following block box.
+         (p (check-wpt "w7-css2-display-run-in" nil
+              "<!doctype html><html><body style=\"margin:0;background:#fff\"><div style=\"display:run-in;color:#008000\">Hi </div><div style=\"color:#008000\">there</div></body></html>"
+              "<!doctype html><html><body style=\"margin:0;background:#fff\"><div style=\"color:#008000\">Hi there</div></body></html>"
+              lims p))
+         ;; 9. Table `tr` `position: relative; left: 20px; top: 10px` shifts row cells.
+         (p (check-wpt "w7-relpos-table-row" nil
+              "<!doctype html><html><body style=\"margin:0;background:#fff\"><table style=\"border-spacing:0\"><tr style=\"position:relative;left:20px;top:10px\"><td style=\"width:40px;height:20px;padding:0;background:#008000\"></td></tr></table></body></html>"
+              "<!doctype html><html><body style=\"margin:0;background:#fff\"><div style=\"margin:10px 0 0 20px;width:40px;height:20px;background:#008000\"></div></body></html>"
+              lims p))
+         ;; 10. `overflow: clip` clips overflowing child cleanly without scrollbars.
+         (p (check-wpt "w7-overflow-clip-box" nil
+              "<!doctype html><html><body style=\"margin:0;background:#fff\"><div style=\"width:40px;height:30px;overflow:clip\"><div style=\"width:80px;height:60px;background:#008000\"></div></div></body></html>"
+              "<!doctype html><html><body style=\"margin:0;background:#fff\"><div style=\"width:40px;height:30px;background:#008000\"></div></body></html>"
+              lims p))
+         ;; 11. `unicode-bidi: bidi-override; direction: rtl` reverses ASCII character order (`abc` -> `cba`).
+         (p (check-wpt "w7-unicode-bidi-override-rtl" nil
+              "<!doctype html><html><body style=\"margin:0;background:#fff\"><div style=\"direction:rtl;unicode-bidi:bidi-override;color:#008000\">abc</div></body></html>"
+              "<!doctype html><html><body style=\"margin:0;background:#fff\"><div style=\"direction:rtl;color:#008000\">cba</div></body></html>"
+              lims p))
+         ;; 12. U+00AD soft hyphen is stripped in non-breaking text (`foo\u00ADbar` == `foobar`).
+         (p (check-wpt "w7-soft-hyphen-strip" nil
+              "<!doctype html><html><body style=\"margin:0;background:#fff\"><div style=\"color:#008000\">foo&#x00AD;bar</div></body></html>"
+              "<!doctype html><html><body style=\"margin:0;background:#fff\"><div style=\"color:#008000\">foobar</div></body></html>"
+              lims p))
+         ;; 13. CSS Transforms 2: `rotateY(180deg)` with `backface-visibility: hidden` culls the box completely.
+         (p (check-wpt "w7-transforms2-backface-hidden-culls" nil
+              "<!doctype html><html><body style=\"margin:0;background:#fff\"><div style=\"width:40px;height:40px;background:#008000\"></div><div style=\"width:40px;height:40px;background:#ff0000;transform:rotateY(180deg);backface-visibility:hidden\"></div></body></html>"
+              "<!doctype html><html><body style=\"margin:0;background:#fff\"><div style=\"width:40px;height:40px;background:#008000\"></div></body></html>"
+              lims p))
+         ;; 14. CSS Transforms 2: `scale(0)` culls a zero-area transformed element.
+         (p (check-wpt "w7-transforms2-scale-zero-culls" nil
+              "<!doctype html><html><body style=\"margin:0;background:#fff\"><div style=\"width:40px;height:40px;background:#008000\"></div><div style=\"width:40px;height:40px;background:#ff0000;transform:scale(0)\"></div></body></html>"
+              "<!doctype html><html><body style=\"margin:0;background:#fff\"><div style=\"width:40px;height:40px;background:#008000\"></div></body></html>"
+              lims p))
+         ;; 15. Individual `translate: 20px 10px` property offsets box identically to `transform: translate(20px, 10px)`.
+         (p (check-wpt "w7-transforms2-individual-translate" nil
+              "<!doctype html><html><body style=\"margin:0;background:#fff\"><div style=\"width:40px;height:20px;background:#008000;translate:20px 10px\"></div></body></html>"
+              "<!doctype html><html><body style=\"margin:0;background:#fff\"><div style=\"margin:10px 0 0 20px;width:40px;height:20px;background:#008000\"></div></body></html>"
+              lims p))
+         ;; 16. `background-clip: content-box` clips background to content area inside padding & border.
+         (p (check-wpt "w7-background-clip-content-box" nil
+              "<!doctype html><html><body style=\"margin:0;background:#fff\"><div style=\"width:40px;height:20px;padding:10px;background:#008000;background-clip:content-box\"></div></body></html>"
+              "<!doctype html><html><body style=\"margin:0;background:#fff\"><div style=\"margin:10px 0 0 10px;width:40px;height:20px;background:#008000\"></div></body></html>"
+              lims p))
+         ;; 17. `background-clip: padding-box` clips background inside border (excludes border area).
+         (p (check-wpt "w7-background-clip-padding-box" nil
+              "<!doctype html><html><body style=\"margin:0;background:#fff\"><div style=\"width:40px;height:20px;border:10px solid transparent;background:#008000;background-clip:padding-box\"></div></body></html>"
+              "<!doctype html><html><body style=\"margin:0;background:#fff\"><div style=\"margin:10px 0 0 10px;width:40px;height:20px;background:#008000\"></div></body></html>"
+              lims p))
+         ;; 18. CSS Values 4 `Q` unit (`40Q` = `37.795px` -> `37px` under certified `Int.tdiv` Q16 semantics).
+         (p (check-wpt "w7-values4-quarter-mm-q-unit" nil
+              "<!doctype html><html><body style=\"margin:0;background:#fff\"><div style=\"width:40Q;height:20px;background:#008000\"></div></body></html>"
+              "<!doctype html><html><body style=\"margin:0;background:#fff\"><div style=\"width:37px;height:20px;background:#008000\"></div></body></html>"
+              lims p))
+         ;; 19. CSS Values 4 `lh` unit (`line-height: 25px; height: 2lh` -> `50px`).
+         (p (check-wpt "w7-values4-lh-unit" nil
+              "<!doctype html><html><body style=\"margin:0;background:#fff\"><div style=\"width:40px;line-height:25px;height:2lh;background:#008000\"></div></body></html>"
+              "<!doctype html><html><body style=\"margin:0;background:#fff\"><div style=\"width:40px;height:50px;background:#008000\"></div></body></html>"
+              lims p))
+         ;; 20. CSS Values 4 `calc(50% + 10px)` resolves against parent width (`100px` -> `60px`).
+         (p (check-wpt "w7-values4-parent-calc-percent" nil
+              "<!doctype html><html><body style=\"margin:0;background:#fff\"><div style=\"width:100px\"><div style=\"width:calc(50% + 10px);height:20px;background:#008000\"></div></div></body></html>"
+              "<!doctype html><html><body style=\"margin:0;background:#fff\"><div style=\"width:60px;height:20px;background:#008000\"></div></body></html>"
+              lims p))
+         ;; 21. Universal namespace selector `*|div` matches HTML elements cleanly.
+         (p (check-wpt "w7-selectors-universal-namespace" nil
+              "<!doctype html><html><head><style>*|div{width:40px;height:20px;background:#008000}</style></head><body style=\"margin:0;background:#fff\"><div></div></body></html>"
+              "<!doctype html><html><body style=\"margin:0;background:#fff\"><div style=\"width:40px;height:20px;background:#008000\"></div></body></html>"
+              lims p))
+         ;; 22. `all: unset` resets non-inherited props while preserving `direction` & `unicode-bidi` per CSS Cascade 5 §3.1.
+         (p (check-wpt "w7-cascade-all-preserves-unicode-bidi" nil
+              "<!doctype html><html><head><style>div{direction:rtl;unicode-bidi:bidi-override;background:#ff0000;all:unset;display:block;color:#008000}</style></head><body style=\"margin:0;background:#fff\"><div>abc</div></body></html>"
+              "<!doctype html><html><body style=\"margin:0;background:#fff\"><div style=\"direction:rtl;color:#008000\">cba</div></body></html>"
+              lims p)))
+    p))
+
+;; Wave 7 Adversarial Audit Regression Checks (11 checks: self-collapse edge cases, mixed-sign margins, bidi plaintext/all-inherit, subgrid override, contain gating, overflow:clip BFC, standalone scale, *|div specificity).
+(def- run-wave7-audit-regressions ((lims lim/BrowserLimits) (p0 i64)) -> i64 !io
+  (let* ((p p0)
+         ;; 1. `contain-intrinsic-size` without size containment does NOT inflate auto height.
+         (p (check-wpt "w7a-contain-intrinsic-no-contain" nil
+              "<!doctype html><html><body style=\"margin:0;background:#fff\"><div style=\"contain-intrinsic-size:50px 30px;width:50px;background:#ff0000\"></div><div style=\"width:50px;height:20px;background:#008000\"></div></body></html>"
+              "<!doctype html><html><body style=\"margin:0;background:#fff\"><div style=\"width:50px;height:20px;background:#008000\"></div></body></html>"
+              lims p))
+         ;; 2. `<hr>` and blockified `<img alt>` are never dropped as self-collapsing empty blocks.
+         (r-hr (render-rgba "<!doctype html><html><body style=\"margin:0;background:#fff\"><hr><img alt=\"Hi\" style=\"display:block\"></body></html>" 400 200 lims))
+         (p (check (fx>= (len (we/webpage-boxes (cdr r-hr))) 2) "w7a-hr-and-block-img-rendered" p))
+         ;; 3. Empty block with `min-height: 50%` and non-zero margin is not dropped by self-collapse fast path.
+         (p (check-wpt "w7a-min-height-pct-not-self-collapsed" nil
+              "<!doctype html><html><body style=\"margin:0;background:#fff\"><div style=\"height:100px\"><div style=\"width:40px;min-height:50%;margin:10px 0;background:#008000\"></div></div></body></html>"
+              "<!doctype html><html><body style=\"margin:0;background:#fff\"><div style=\"width:40px;height:50px;margin:10px 0;background:#008000\"></div></body></html>"
+              lims p))
+         ;; 4. Empty block with `min-height: stretch` and non-zero margin is not dropped by self-collapse fast path.
+         (p (check-wpt "w7a-min-height-stretch-not-self-collapsed" nil
+              "<!doctype html><html><body style=\"margin:0;background:#fff\"><div style=\"height:80px\"><div style=\"width:40px;min-height:stretch;margin:10px 0;background:#008000\"></div></div></body></html>"
+              "<!doctype html><html><body style=\"margin:0;background:#fff\"><div style=\"width:40px;height:80px;margin:10px 0;background:#008000\"></div></body></html>"
+              lims p))
+         ;; 5. CSS 2.1 §8.3.1 mixed-sign margin collapse: +20, -10 (self-collapsing), +30 -> max(20,30) + (-10) = 20px.
+         (p (check-wpt "w7a-mixed-sign-margin-collapse" nil
+              "<!doctype html><html><body style=\"margin:0;background:#fff\"><div style=\"width:40px;height:20px;margin-bottom:20px;background:#008000\"></div><div style=\"margin-top:-10px;margin-bottom:0\"></div><div style=\"width:40px;height:20px;margin-top:30px;background:#0000ff\"></div></body></html>"
+              "<!doctype html><html><body style=\"margin:0;background:#fff\"><div style=\"width:40px;height:20px;background:#008000\"></div><div style=\"width:40px;height:20px;margin-top:20px;background:#0000ff\"></div></body></html>"
+              lims p))
+         ;; 6. Inline `unicode-bidi: bidi-override` inside `unicode-bidi: plaintext` block reverses text cleanly.
+         (p (check-wpt "w7a-plaintext-inline-bidi-override" nil
+              "<!doctype html><html><body style=\"margin:0;background:#fff\"><div style=\"unicode-bidi:plaintext;color:#008000\"><span style=\"direction:rtl;unicode-bidi:bidi-override\">abc</span></div></body></html>"
+              "<!doctype html><html><body style=\"margin:0;background:#fff\"><div style=\"color:#008000\">cba</div></body></html>"
+              lims p))
+         ;; 7. `all: inherit` does NOT inherit parent's `unicode-bidi` per CSS Cascade 5 §3.1.
+         (p (check-wpt "w7a-all-inherit-skips-unicode-bidi" nil
+              "<!doctype html><html><body style=\"margin:0;background:#fff\"><div style=\"direction:rtl;unicode-bidi:bidi-override;color:#008000\"><div style=\"all:inherit;direction:ltr\">abc</div></div></body></html>"
+              "<!doctype html><html><body style=\"margin:0;background:#fff\"><div style=\"color:#008000\">abc</div></body></html>"
+              lims p))
+         ;; 8. Later explicit `grid-template-rows` overrides earlier `grid-template-rows: subgrid`.
+         (p (check-wpt "w7a-subgrid-row-overridden-by-explicit" nil
+              "<!doctype html><html><body style=\"margin:0;background:#fff\"><div style=\"display:grid;grid-template-rows:60px;width:40px\"><div style=\"display:grid;grid-template-rows:subgrid;grid-template-rows:20px\"><div style=\"background:#008000\"></div></div></div></body></html>"
+              "<!doctype html><html><body style=\"margin:0;background:#fff\"><div style=\"width:40px;height:20px;background:#008000\"></div></body></html>"
+              lims p))
+         ;; 9. `overflow: clip` does NOT establish a BFC (box starts at x=0 behind preceding left float).
+         (p (check-wpt "w7a-overflow-clip-not-bfc" nil
+              "<!doctype html><html><body style=\"margin:0;background:#fff\"><div style=\"width:120px\"><div style=\"float:left;width:40px;height:20px;background:#0000ff\"></div><div style=\"overflow:clip;width:80px;height:20px;background:#008000\"></div></div></body></html>"
+              "<!doctype html><html><body style=\"margin:0;background:#fff\"><div style=\"width:80px;height:20px;background:#008000\"><div style=\"width:40px;height:20px;background:#0000ff\"></div></div></body></html>"
+              lims p))
+         ;; 10. Standalone `scale: 0` culls a zero-area transformed element.
+         (p (check-wpt "w7a-standalone-scale-zero-culls" nil
+              "<!doctype html><html><body style=\"margin:0;background:#fff\"><div style=\"width:40px;height:40px;background:#008000\"></div><div style=\"width:40px;height:40px;background:#ff0000;scale:0\"></div></body></html>"
+              "<!doctype html><html><body style=\"margin:0;background:#fff\"><div style=\"width:40px;height:40px;background:#008000\"></div></body></html>"
+              lims p))
+         ;; 11. Universal namespace selector `*|div` has type specificity (0,0,1), tying and winning after `div`.
+         (p (check-wpt "w7a-universal-ns-type-specificity" nil
+              "<!doctype html><html><head><style>div{width:40px;height:20px;background:#ff0000}*|div{background:#008000}</style></head><body style=\"margin:0;background:#fff\"><div></div></body></html>"
+              "<!doctype html><html><body style=\"margin:0;background:#fff\"><div style=\"width:40px;height:20px;background:#008000\"></div></body></html>"
+              lims p)))
+    p))
+
+;; Helper: insert `n` staggered 1px left floats at `y=0` with bottoms `n, n-1, ..., 1` into `FltState`.
+(def- w7r2-add-flts ((i i64) (n i64) (fs (? b18/FltState))) -> (? b18/FltState)
+  (if (fx>= i n) fs (w7r2-add-flts (fx+ i 1) n (b18/v18-flt-add fs i (fx+ i 1) 0 (fx- n i) 1))))
+
+;; Helper: find first box with exact text `t` in `xs` and return its Y coordinate (`-1` if absent).
+(def- w7r2-box-y ((xs (vec we/WebBox)) (i i64) (t str)) -> i64
+  (if (fx>= i (len xs)) -1
+    (let ((x (at xs i))) (if (equal (we/webbox-text x) t) (we/webbox-y x) (w7r2-box-y xs (fx+ i 1) t)))))
+
+;; Wave 7 Round-2 adversarial audit regressions (9 checks: O(log F)/O(N) float heap & 66-float non-overlap,
+;; Arabic logical-order shaping before bidi, preformatted inline bidi-override in plaintext, overflow:clip
+;; self-collapse, independent contain/content-visibility bits, composed individual transforms + none reset,
+;; deferred AML named-style interning under max-styles=1, and 30-bit ScrollPlanV18 fallback height).
+(def- run-wave7-r2-audit-regressions ((lims lim/BrowserLimits) (p i64)) -> i64 !io
+  (let* (;; 1. 66 staggered 1px left floats at y=0 -> full-width right float clears all 66 at (0, 66).
+         (pt66 (b18/v18-flt-q (w7r2-add-flts 0 66 nil) 0 0 100 100 2))
+         (p (check (and (fx= (fx- (fxand pt66 536870911) 268435456) 0) (fx= (fx- (fxshr pt66 29) 268435456) 66))
+              "w7r2-66-staggered-floats-no-overlap" p))
+         ;; 2. O(N) scaling sanity: 250 sequential (float + <p>) pairs render all 250 text boxes cleanly.
+         (h250 (cat "<!doctype html><body style=\"margin:0\"><div style=\"width:800px\">"
+                 (cat (rep-str "<div style=\"float:left;width:5px;height:3px\"></div><p style=\"margin:0\">x</p>" 250 (strbuf-new 20000)) "</div></body>")))
+         (pg250 (we/web-render-page-nojs "https://wpt.local/t.html" h250 "" (map) (map) "" 800 600 nil nil nil nil nil nil nil lims nil (map) nil 0 nil 1))
+         (p (check (fx= (len (we/webpage-boxes pg250)) 250) "w7r2-250-float-p-pairs-linear" p))
+         ;; 3. Normal Arabic lam-alef stays in logical order (bpx=0) so paint shapes the ligature before bidi.
+         (ar-html (cat "<!doctype html><body style=\"margin:0\"><div>"
+                    (cat (bytes-byte 217) (cat (bytes-byte 132) (cat (bytes-byte 216) (cat (bytes-byte 167) "</div></body>"))))))
+         (ar-pg (we/web-render-page-nojs "https://wpt.local/t.html" ar-html "" (map) (map) "" 200 200 nil nil nil nil nil nil nil lims nil (map) nil 0 nil 1))
+         (ar-b (at (we/webpage-boxes ar-pg) 0))
+         (p (check (and (fx= (byte (we/webbox-text ar-b) 0) 217) (fx= (byte (we/webbox-text ar-b) 1) 132) (fx= (we/webbox-bdr-px ar-b) 0))
+              "w7r2-arabic-logical-before-shape" p))
+         ;; 4. Preformatted inline bidi-override inside unicode-bidi:plaintext reverses once and marks pre-vis (bpx=1).
+         (pre-html (cat "<!doctype html><body style=\"margin:0\"><div style=\"unicode-bidi:plaintext\"><span style=\"direction:rtl;unicode-bidi:bidi-override;white-space:pre\">"
+                     (cat (bytes-byte 215) (cat (bytes-byte 144) (cat (bytes-byte 215) (cat (bytes-byte 145) "</span></div></body>"))))))
+         (pre-pg (we/web-render-page-nojs "https://wpt.local/t.html" pre-html "" (map) (map) "" 200 200 nil nil nil nil nil nil nil lims nil (map) nil 0 nil 1))
+         (pre-b (at (we/webpage-boxes pre-pg) 0))
+         (p (check (and (fx= (byte (we/webbox-text pre-b) 0) 215) (fx= (byte (we/webbox-text pre-b) 1) 145) (fx= (we/webbox-bdr-px pre-b) 1))
+              "w7r2-pre-inline-override-single-reverse" p))
+         ;; 5. overflow:clip on empty middle block does not block CSS 2.1 §8.3.1 self-collapse.
+         (mc0 (we/web-render-page-nojs "https://wpt.local/t.html" "<!doctype html><body style=\"margin:0\"><div style=\"height:1px;margin-bottom:20px\"></div><div style=\"margin-top:-10px\"></div><div style=\"margin-top:30px\">Next</div></body>" "" (map) (map) "" 400 200 nil nil nil nil nil nil nil lims nil (map) nil 0 nil 1))
+         (mc1 (we/web-render-page-nojs "https://wpt.local/t.html" "<!doctype html><body style=\"margin:0\"><div style=\"height:1px;margin-bottom:20px\"></div><div style=\"margin-top:-10px;overflow:clip\"></div><div style=\"margin-top:30px\">Next</div></body>" "" (map) (map) "" 400 200 nil nil nil nil nil nil nil lims nil (map) nil 0 nil 1))
+         (p (check (fx= (w7r2-box-y (we/webpage-boxes mc0) 0 "Next") (w7r2-box-y (we/webpage-boxes mc1) 0 "Next"))
+              "w7r2-overflow-clip-allows-self-collapse" p))
+         ;; 6. contain:size survives content-visibility:visible; content-visibility:auto does not force size containment.
+         (cv1 (ws/apply-decls (ws/root-style nil) (list (css/make-cssdecl "contain" "size" nil) (css/make-cssdecl "content-visibility" "visible" nil)) 800))
+         (cv2 (ws/apply-decls (ws/root-style nil) (list (css/make-cssdecl "content-visibility" "auto" nil)) 800))
+         (p (check (and (fx= (fxand (ws/ig0 cv1 165) 3) 3) (fx= (fxand (ws/ig0 cv2 165) 3) 0) (not (fx= (ws/ig0 cv2 166) 2)))
+              "w7r2-contain-cvis-independent-bits" p))
+         ;; 7. transform + scale compose in CSS order; scale:none clears only scale.
+         (xf1 (ws/apply-decls (ws/root-style nil) (list (css/make-cssdecl "transform" "translate(10px)" nil) (css/make-cssdecl "scale" "2" nil)) 800))
+         (xf2 (ws/apply-decls (ws/root-style nil) (list (css/make-cssdecl "scale" "2" nil) (css/make-cssdecl "scale" "none" nil)) 800))
+         (p (check (and (equal (ws/smeta xf1 2) "scale(2) translate(10px)") (fx= (ws/ig0 xf1 133) 20) (fx= (ws/ig0 xf1 137) 200)
+                        (equal (ws/smeta xf2 2) "") (fx= (ws/ig0 xf2 132) 0))
+              "w7r2-individual-transform-compose-and-none" p))
+         ;; 8. AML local override of named :style does not charge unused named style against max-styles=1.
+         (alims (i64-vec-set lims 6 1))
+         (aml-ok (match (amlp/aml-parse-opts "(aml 1 (head (title \"t\") (caps none) (theme (style s (w 20px)))) (view (page :style s :w 40px)))" alims)
+                   ((res/Ok d) (fx= (len (amla/amldoc-styles d)) 1)) ((res/Err _) nil)))
+         (p (check aml-ok "w7r2-aml-override-single-style-budget" p))
+         ;; 9. ScrollPlanV18 fallback preserves full 30-bit dirty-y1 at bh=32768 without 15-bit wrap.
+         (sp32 (r18/v18-scroll-shift-plan nil nil nil 0 0 10 16 32768))
+         (p (check (and (not (r18/scrollplanv18-reuse sp32)) (fx= (r18/scrollplanv18-dirty-y0 sp32) 0) (fx= (r18/scrollplanv18-dirty-y1 sp32) 32768))
+              "w7r2-scrollplan-fallback-32768-nowrap" p)))
+    p))
+
+;; Helper: staggered overlapping left floats `(0, i+1, 0, n-i)` + monotonic band queries returning sum of `le`.
+(def- w7r3-qstag ((i i64) (n i64) (fs (? b18/FltState)) (acc i64)) -> i64
+  (if (fx>= i n) acc (let ((le (fx- (fxand (car (b18/v18-flt-band-h fs i 1 0 20000 0)) 536870911) 268435456))) (w7r3-qstag (fx+ i 1) n fs (fx+ acc le)))))
+
+;; Helper: render quick 200x200 HTML snippet with optional external CSS and return its `WebBox` vector.
+(def- w7r3-boxes ((lims lim/BrowserLimits) (h str) (ec str) (w i64)) -> (vec we/WebBox)
+  (we/webpage-boxes (we/web-render-page-nojs "https://wpt.local/t.html" (cat "<!doctype html><body style=\"margin:0\">" h) ec (map) (map) "" w 200 nil nil nil nil nil nil nil lims nil (map) nil 0 nil 1)))
+
+;; Wave 7 Round-3 adversarial audit regressions (14 checks: O(N log N) dual-heap staggered float queries,
+;; per-line float band drop & full-width recovery after <br>, stylesheet display:flow-root BFC,
+;; content-visibility:hidden skip & contain:size auto-h collapse, column-flex cis-eff gating,
+;; normal LTR vs plaintext RTL bidi base, multiline & multi-span RTL bidi-override, floated span & <td>
+;; transforms, 2D rotate:90deg + composed rotateY(60)x2 backface cull + calc() angle guard,
+;; CSS-wide initial/unset resets + background shorthand clip reset + rlh root line-height,
+;; plain multi-row subgrid inheritance, and rrect-inset(4,3)/(8,7) parity).
+(def- run-wave7-r3-audit-regressions ((lims lim/BrowserLimits) (p i64)) -> i64 !io
+  (let* (;; 1. 2000 staggered overlapping floats + 2000 band queries (sum = 2000*2001/2 = 2001000).
+         (p (check (fx= (w7r3-qstag 0 2000 (w7r2-add-flts 0 2000 nil) 0) 2001000) "w7r3-dual-heap-staggered-2k" p))
+         ;; 2. Narrow float band drops first unbreakable word below float; <br> line after float regains x=0.
+         (b-drop (w7r3-boxes lims "<div style=\"width:400px\"><div style=\"float:left;width:385px;height:20px\"></div>Lorem ipsum</div>" "" 400))
+         (b-br (w7r3-boxes lims "<div style=\"width:200px\"><div style=\"float:left;width:40px;height:10px\"></div>First<br>Second</div>" "" 200))
+         (p (check (and (fx= (we/webbox-x (at b-drop 0)) 0) (fx= (we/webbox-y (at b-drop 0)) 20)
+                        (fx= (we/webbox-x (at b-br 0)) 40) (fx= (we/webbox-x (at b-br 1)) 0)) "w7r3-per-line-float-band" p))
+         ;; 3. Stylesheet display:flow-root establishes BFC and traps inner float.
+         (b-fr (w7r3-boxes lims "<div class=\"b\"><div style=\"float:left;width:40px;height:50px\"></div></div><div>After</div>" ".b{display:flow-root}" 200))
+         (p (check (and (fx= (we/webbox-x (at b-fr 0)) 0) (fx= (we/webbox-y (at b-fr 0)) 50)) "w7r3-stylesheet-flow-root-bfc" p))
+         ;; 4. content-visibility:hidden skips descendants; contain:size collapses auto height to 0.
+         (b-ch (w7r3-boxes lims "<div style=\"content-visibility:hidden\"><div style=\"height:50px;background:red\">Hidden</div></div><div>After</div>" "" 200))
+         (b-cs (w7r3-boxes lims "<div style=\"contain:size\"><div style=\"height:50px\"></div></div><div>After</div>" "" 200))
+         (p (check (and (fx= (len b-ch) 1) (equal (we/webbox-text (at b-ch 0)) "After") (fx= (we/webbox-y (at b-ch 0)) 0)
+                        (fx= (we/webbox-y (at b-cs 0)) 0)) "w7r3-cvis-hidden-and-contain-size" p))
+         ;; 5. Column flex gates contain-intrinsic-height via cis-eff (0px / 100px without contain:size).
+         (b-flx (w7r3-boxes lims "<div style=\"display:flex;flex-direction:column;height:100px\"><div style=\"contain-intrinsic-height:60px;background:red\"></div><div style=\"flex-grow:1;background:blue\"></div></div>" "" 200))
+         (p (check (and (fx= (we/webbox-h (at b-flx 0)) 0) (fx= (we/webbox-h (at b-flx 1)) 100)) "w7r3-col-flex-cis-eff-gating" p))
+         ;; 6. Normal LTR keeps digits on right; direction:rtl unicode-bidi:plaintext uses P2/P3 first-strong.
+         (heb (cat (bytes-byte 215) (cat (bytes-byte 144) (cat (bytes-byte 215) (bytes-byte 145)))))
+         (nltr (b18/v18-bidi-line (cat heb " 123") nil 0)) (prtl (b18/v18-bidi-line (cat "abc " heb) t 5))
+         (p (check (and (fx= (byte nltr (fx- (len nltr) 1)) 51) (fx= (byte prtl 0) 97)) "w7r3-bidi-normal-ltr-and-plaintext-rtl" p))
+         ;; 7. Multiline pre/wrap inline bidi-override preserves line order; multi-span RTL override reverses visual run order.
+         (b-po (w7r3-boxes lims "<span style=\"direction:rtl;unicode-bidi:bidi-override;white-space:pre\">abc\ndef</span>" "" 200))
+         (b-so (w7r3-boxes lims "<div style=\"direction:rtl;unicode-bidi:bidi-override\">abc<span style=\"color:red\">def</span></div>" "" 200))
+         (p (check (and (equal (we/webbox-text (at b-po 0)) "cba") (equal (we/webbox-text (at b-po 1)) "fed")
+                        (equal (we/webbox-text (at b-so 0)) "fed") (equal (we/webbox-text (at b-so 1)) "cba")
+                        (fx< (we/webbox-x (at b-so 0)) (we/webbox-x (at b-so 1)))) "w7r3-multiline-and-multispan-override" p))
+         ;; 8. Floated span and <td> keep CSS transforms.
+         (b-ft (w7r3-boxes lims "<span style=\"float:left;width:40px;height:20px;background:green;transform:translateX(50px)\"></span>" "" 200))
+         (b-td (w7r3-boxes lims "<table style=\"border-spacing:0\"><tr><td style=\"padding:0;width:20px;height:20px;background:green;transform:translateX(50px)\"></td></tr></table>" "" 200))
+         (p (check (and (fx= (we/webbox-x (at b-ft 0)) 50) (fx= (we/webbox-x (at b-td 0)) 50)) "w7r3-floated-span-and-td-transform" p))
+         ;; 9. Standalone rotate:90deg swaps 40x20 -> 20x40; rotateY(60deg) rotateY(60deg) culls backface; calc() angle safe.
+         (b-r90 (w7r3-boxes lims "<div style=\"width:40px;height:20px;background:green;rotate:90deg\"></div>" "" 200))
+         (b-ry2 (w7r3-boxes lims "<div style=\"width:40px;height:20px;background:green;backface-visibility:hidden;transform:rotateY(60deg) rotateY(60deg)\"></div>" "" 200))
+         (rcalc (cdr (w14/v14-parse-transform-ctx "rotateX(calc(90deg))" 200 200 16 40 20)))
+         (p (check (and (fx= (we/webbox-w (at b-r90 0)) 20) (fx= (we/webbox-h (at b-r90 0)) 40)
+                        (fx= (we/webbox-opacity (at b-ry2 0)) 0) (fx= (w14/transform2d-sy-pct rcalc) 100)) "w7r3-rotate-compose-and-calc-guard" p))
+         ;; 10. CSS-wide initial/unset resets for scale, contain, unicode-bidi, background-clip.
+         (b-si (w7r3-boxes lims "<div style=\"width:40px;height:20px;background:red;scale:0;scale:initial\"></div>" "" 200))
+         (sun (ws/apply-decls (ws/root-style nil) (list (css/make-cssdecl "contain" "size" nil) (css/make-cssdecl "contain" "unset" nil)
+                (css/make-cssdecl "unicode-bidi" "bidi-override" nil) (css/make-cssdecl "unicode-bidi" "unset" nil)
+                (css/make-cssdecl "background-clip" "content-box" nil) (css/make-cssdecl "background-clip" "initial" nil)) 800))
+         (p (check (and (fx= (we/webbox-opacity (at b-si 0)) 255) (fx= (ws/ig0 sun 165) 0) (fx= (ws/ig0 sun 42) 0) (fx= (ws/ig0 sun 43) 0))
+              "w7r3-css-wide-keyword-resets" p))
+         ;; 11. background shorthand resets background-clip and parses `<color> content-box`.
+         (sbg1 (ws/apply-decls (ws/root-style nil) (list (css/make-cssdecl "background-clip" "padding-box" nil) (css/make-cssdecl "background" "#008000" nil)) 800))
+         (sbg2 (ws/apply-decls (ws/root-style nil) (list (css/make-cssdecl "background" "#008000 content-box" nil)) 800))
+         (p (check (and (fx= (ws/ig0 sbg1 43) 0) (fx= (ws/ig0 sbg2 43) 2)) "w7r3-background-shorthand-clip" p))
+         ;; 12. 1rlh honors html { line-height: 30px }.
+         (b-rlh (w7r3-boxes lims "<div style=\"height:1rlh;background:green\"></div>" "html{line-height:30px}" 200))
+         (p (check (fx= (we/webbox-h (at b-rlh 0)) 30) "w7r3-rlh-root-line-height" p))
+         ;; 13. Plain multi-row subgrid inherits parent 20px 30px tracks without position/border/gap hacks.
+         (b-sg (w7r3-boxes lims "<div style=\"display:grid;grid-template-rows:20px 30px;width:50px\"><div style=\"display:grid;grid-row:1/3;grid-template-rows:subgrid\"><div style=\"background:green\"></div><div style=\"background:blue\"></div></div></div>" "" 200))
+         (p (check (and (fx= (we/webbox-h (at b-sg 0)) 20) (fx= (we/webbox-y (at b-sg 1)) 20) (fx= (we/webbox-h (at b-sg 1)) 30)) "w7r3-plain-multirow-subgrid" p))
+         ;; 14. rrect-inset(4,3) and rrect-inset(8,7) match base lookup (0).
+         (p (check (and (fx= (pfx/rrect-inset 4 3) 0) (fx= (pfx/rrect-inset 8 7) 0)) "w7r3-rrect-inset-4-8-parity" p)))
+    p))
+
+;; Helper: build `n` staggered floats `[i, i+100)` (`x1 = i+1`) for below-`mtop` monotonic scaling check.
+(def- w7r4-mkf ((i i64) (n i64) (fs (? b18/FltState))) -> (? b18/FltState)
+  (if (fx>= i n) fs (w7r4-mkf (fx+ i 1) n (b18/v18-flt-add fs 0 (fx+ i 1) i (fx+ i 100) 1))))
+
+;; Helper: repeat string `s` `n` times into `!strbuf`.
+(def- w7r4-rep ((s str) (n i64) (sb !strbuf)) -> str
+  (if (fx<= n 0) (strbuf-to-str sb) (w7r4-rep s (fx- n 1) (strbuf-push-str! sb s))))
+
+;; Wave 7 Round-4 adversarial audit regressions (14 checks: wrapped/cleared/overflow-parent float retention,
+;; below-mtop & BFC float scaling, row-flex min-height auto expansion, nowrap float band drop,
+;; inline RTL override across whitespace, plaintext P2/P3 alignment & multi-span RTL ordering,
+;; transform rotate+translate composition order & signed rotate3d cancel, inline-block content-visibility:hidden,
+;; contain:layout/strict BFC isolation, contain:size + aspect-ratio, CSS-wide resets + all:unset 1rlh,
+;; ordinary subgrid named lines, and background shorthand last-box-token clip).
+(def- run-wave7-r4-audit-regressions ((lims lim/BrowserLimits) (p i64)) -> i64 !io
+  (let* (;; 1. Two wrapped 200x40 floats + Hi -> Hi at (0, 80); 3 cleared 60x24 floats + 3 paragraphs -> all at x=60.
+         (b1 (w7r3-boxes lims "<div style=\"width:200px\"><div style=\"float:left;width:200px;height:40px;background:red\"></div><div style=\"float:left;width:200px;height:40px;background:blue\"></div>Hi</div>" "" 200))
+         (b2 (w7r3-boxes lims "<div style=\"width:200px\"><div style=\"float:left;clear:left;width:60px;height:24px\"></div><div style=\"float:left;clear:left;width:60px;height:24px\"></div><div style=\"float:left;clear:left;width:60px;height:24px\"></div><p style=\"margin:0\">aa</p><p style=\"margin:0\">bb</p><p style=\"margin:0\">cc</p></div>" "" 200))
+         (p (check (and (fx= (we/webbox-x (at b1 2)) 0) (fx= (we/webbox-y (at b1 2)) 80)
+                        (fx= (we/webbox-x (at b2 0)) 60) (fx= (we/webbox-x (at b2 1)) 60) (fx= (we/webbox-x (at b2 2)) 60))
+              "w7r4-wrapped-and-cleared-float-retention" p))
+         ;; 2. Definite-height overflowing parent preserves active float for following sibling.
+         (b3 (w7r3-boxes lims "<div style=\"width:200px\"><div style=\"float:left;width:60px;height:100px\"></div><div style=\"height:20px\"><div style=\"height:80px\">inner</div></div><div>sib</div></div>" "" 200))
+         (p (check (and (fx= (we/webbox-x (at b3 1)) 60) (fx= (we/webbox-y (at b3 1)) 20)) "w7r4-overflow-parent-float-rewind" p))
+         ;; 3. Below-mtop monotonic scaling (2000 floats, sum = 2001000) & 2k floats + 2k BFC blocks.
+         (sm (w7r3-qstag 0 2000 (w7r4-mkf 0 2000 nil) 0))
+         (h-bfc (cat (w7r4-rep "<div style=\"float:left;width:0;height:1px\"></div>" 1000 (strbuf-new 40000))
+                     (w7r4-rep "<div style=\"overflow:hidden;height:1px\"></div>" 1000 (strbuf-new 40000))))
+         (p (check (and (fx= sm 2001000) (fx= (len (w7r3-boxes lims h-bfc "" 200)) 0)) "w7r4-float-below-mtop-and-bfc-scaling" p))
+         ;; 4. Row flex min-height does not clamp taller content.
+         (b4 (w7r3-boxes lims "<div style=\"display:flex;min-height:30px;width:40px\"><div>two lines of text</div></div><div>after</div>" "" 200))
+         (p (check (fx>= (we/webbox-y (at b4 (fx- (len b4) 1))) 48) "w7r4-row-flex-min-height-no-clamp" p))
+         ;; 5. white-space:nowrap probes full run width beside narrow float.
+         (b5 (w7r3-boxes lims "<div style=\"width:200px\"><div style=\"float:left;width:100px;height:100px\"></div><div style=\"white-space:nowrap\">Lorem ipsum dolor</div></div>" "" 200))
+         (p (check (and (fx= (we/webbox-x (at b5 0)) 0) (fx= (we/webbox-y (at b5 0)) 100)) "w7r4-nowrap-float-band-probe" p))
+         ;; 6. Inline RTL bidi-override preserves ordering across collapsible whitespace + child spans.
+         (b6 (w7r3-boxes lims "<span style=\"direction:rtl;unicode-bidi:bidi-override\">ab <b>cd</b></span>" "" 200))
+         (p (check (and (equal (we/webbox-text (at b6 0)) "dc") (equal (we/webbox-text (at b6 1)) " ba")
+                        (fx< (we/webbox-x (at b6 0)) (we/webbox-x (at b6 1)))) "w7r4-inline-override-space-order" p))
+         ;; 7. unicode-bidi:plaintext resolves P2/P3 alignment and multi-span RTL visual order.
+         (b7 (w7r3-boxes lims "<div style=\"width:200px;direction:rtl;unicode-bidi:plaintext;text-align:start\">abc</div>" "" 200))
+         (h1 (cat (bytes-byte 215) (cat (bytes-byte 144) (cat (bytes-byte 215) (bytes-byte 145)))))
+         (h2 (cat (bytes-byte 215) (cat (bytes-byte 146) (cat (bytes-byte 215) (bytes-byte 147)))))
+         (b8 (w7r3-boxes lims (cat "<div style=\"width:200px;unicode-bidi:plaintext\"><span style=\"color:red\">" (cat h1 (cat "</span> <span style=\"color:blue\">" (cat h2 "</span></div>")))) "" 200))
+         (p (check (and (fx= (we/webbox-x (at b7 0)) 0) (fx= (we/webbox-fg-rgba (at b8 0)) 65535)
+                        (fx< (we/webbox-x (at b8 0)) (we/webbox-x (at b8 1)))) "w7r4-plaintext-align-and-multispan" p))
+         ;; 8. Transform rotate+translate order & signed rotate3d cancellation.
+         (b9a (w7r3-boxes lims "<div style=\"width:40px;height:20px;margin:50px;background:red;transform:rotate(90deg) translateX(10px)\"></div>" "" 200))
+         (b9b (w7r3-boxes lims "<div style=\"width:40px;height:20px;margin:50px;background:red;transform:translateX(10px) rotate(90deg)\"></div>" "" 200))
+         (b9c (w7r3-boxes lims "<div style=\"width:40px;height:20px;background:red;backface-visibility:hidden;transform:rotate3d(-1,0,0,45deg) rotateX(45deg)\"></div>" "" 200))
+         (p (check (and (fx= (we/webbox-x (at b9a 0)) 60) (fx= (we/webbox-y (at b9a 0)) 50)
+                        (fx= (we/webbox-x (at b9b 0)) 70) (fx= (we/webbox-y (at b9b 0)) 40)
+                        (fx= (we/webbox-opacity (at b9c 0)) 255)) "w7r4-transform-order-and-signed-r3d" p))
+         ;; 9. Inline-block content-visibility:hidden skips descendants and reserves intrinsic size.
+         (b10 (w7r3-boxes lims "<div style=\"display:inline-block;content-visibility:hidden;contain-intrinsic-size:50px 25px\">Hidden</div>After" "" 200))
+         (p (check (and (fx= (len b10) 1) (equal (we/webbox-text (at b10 0)) "After") (fx= (we/webbox-x (at b10 0)) 50)) "w7r4-ib-cvis-hidden" p))
+         ;; 10. contain:strict and contain:layout establish BFC isolating floats.
+         (b11a (w7r3-boxes lims "<div style=\"contain:strict\"><div style=\"float:left;width:40px;height:50px\"></div></div>After" "" 200))
+         (b11b (w7r3-boxes lims "<div style=\"contain:layout\"><div style=\"float:left;width:40px;height:50px\"></div></div>After" "" 200))
+         (p (check (and (fx= (we/webbox-x (at b11a 0)) 0) (fx= (we/webbox-x (at b11b 0)) 0)) "w7r4-contain-layout-strict-bfc" p))
+         ;; 11. contain:size honors explicit aspect-ratio.
+         (b12 (w7r3-boxes lims "<div style=\"contain:size;aspect-ratio:2;width:100px;background:red\"></div>After" "" 200))
+         (p (check (and (fx= (we/webbox-h (at b12 0)) 50) (fx= (we/webbox-y (at b12 1)) 50)) "w7r4-contain-size-aspect-ratio" p))
+         ;; 12. CSS-wide resets (contain-intrinsic-height, backface-visibility, grid-template-rows, all:unset + 1rlh).
+         (b13a (w7r3-boxes lims "<div style=\"content-visibility:hidden;contain-intrinsic-height:30px;contain-intrinsic-height:initial;background:red\"></div>After" "" 200))
+         (b13b (w7r3-boxes lims "<div style=\"width:40px;height:20px;background:red;backface-visibility:hidden;backface-visibility:initial;transform:rotateY(180deg)\"></div>" "" 200))
+         (b13c (w7r3-boxes lims "<div style=\"all:unset;display:block;height:1rlh;background:green\"></div>" "html{line-height:30px}" 200))
+         (b13d (w7r3-boxes lims "<div style=\"display:grid;grid-template-rows:20px 30px\"><div style=\"display:grid;grid-row:1/3;grid-template-rows:subgrid;grid-template-rows:initial\"><div style=\"height:10px;background:green\"></div></div></div>" "" 200))
+         (p (check (and (fx= (we/webbox-y (at b13a 1)) 0) (fx= (we/webbox-opacity (at b13b 0)) 255)
+                        (fx= (we/webbox-h (at b13c 0)) 30) (fx= (we/webbox-h (at b13d 0)) 10)) "w7r4-css-wide-resets-and-all-rlh" p))
+         ;; 13. Ordinary subgrid inherits named grid lines from parent template.
+         (b14 (w7r3-boxes lims "<div style=\"display:grid;grid-template-columns:[foo] 40px [bar] 60px [baz];width:100px\"><div style=\"grid-column:1/3;display:grid;grid-template-columns:subgrid\"><div style=\"grid-column:foo/bar;height:20px;background:green\"></div></div></div>" "" 200))
+         (p (check (and (fx= (we/webbox-x (at b14 0)) 0) (fx= (we/webbox-w (at b14 0)) 40)) "w7r4-subgrid-inherited-line-names" p))
+         ;; 14. background shorthand respects two-box-token order (last token = clip).
+         (s15a (ws/apply-decls (ws/root-style nil) (list (css/make-cssdecl "background" "red content-box padding-box" nil)) 800))
+         (s15b (ws/apply-decls (ws/root-style nil) (list (css/make-cssdecl "background" "red padding-box border-box" nil)) 800))
+         (p (check (and (fx= (ws/ig0 s15a 43) 1) (fx= (ws/ig0 s15b 43) 0)) "w7r4-bg-shorthand-box-order" p)))
+    p))
+
+;; Wave 7 Round-5 adversarial audit regressions (10 checks: O(log Y) repeated float rewind scaling,
+;; height-aware stepped-float BFC + wrapped-line avoidance, cross-element nowrap float drop,
+;; plaintext paragraph soft-wrap alignment, RTL plaintext L2 contiguous-LTR run order,
+;; 2D affine matrix transform composition, grid-template shorthand + longhand resets,
+;; decorated inline-block content-visibility:hidden, contain:paint BFC, and background url() box-token guard).
+(def- run-wave7-r5-audit-regressions ((lims lim/BrowserLimits) (p i64)) -> i64 !io
+  (let* (;; 1. Repeated float rewinds: 2k tall floats + 2k overflowing height:0 two-line blocks stay O(N log Y).
+         (h-rw (cat (w7r4-rep "<div style=\"float:left;width:1px;height:9000px\"></div>" 2000 (strbuf-new 120000))
+                    (w7r4-rep "<div style=\"height:0\">a<br>b</div>" 2000 (strbuf-new 80000))))
+         (p (check (fx= (len (w7r3-boxes lims h-rw "" 200)) 4000) "w7r5-repeated-float-rewind-scaling" p))
+         ;; 2. Stepped floats [0,30,w=60] + [30,90,w=120]: height:80px BFC & wrapped line 2 both avoid float 2.
+         (sf "<div style=\"float:left;width:60px;height:30px;background:#f00\"></div><div style=\"float:left;clear:left;width:120px;height:60px;background:#0f0\"></div>")
+         (b2a (w7r3-boxes lims (cat "<div style=\"width:200px\">" (cat sf "<div style=\"overflow:hidden;height:80px;background:#00f\"></div></div>")) "p{margin:0}" 200))
+         (b2b (w7r3-boxes lims (cat "<div style=\"width:200px\">" (cat sf "<p>one two three four five six seven eight nine ten</p></div>")) "p{margin:0}" 200))
+         (p (check (and (fx= (we/webbox-x (at b2a 2)) 120) (fx= (we/webbox-w (at b2a 2)) 80)
+                        (or (fx>= (we/webbox-x (at b2b 3)) 120) (fx>= (we/webbox-y (at b2b 3)) 90)))
+              "w7r5-stepped-float-height-band" p))
+         ;; 3. white-space:nowrap across nested <span> probes full run width beside narrow float.
+         (b3 (w7r3-boxes lims "<div style=\"width:200px\"><div style=\"float:left;width:100px;height:100px\"></div><div style=\"white-space:nowrap\">Lorem <span>ipsum</span> dolor</div></div>" "" 200))
+         (p (check (and (fx= (we/webbox-x (at b3 0)) 0) (fx= (we/webbox-y (at b3 0)) 100)) "w7r5-nowrap-cross-element-float" p))
+         ;; 4. unicode-bidi:plaintext retains paragraph RTL alignment across soft wraps.
+         (heb (cat (bytes-byte 215) (cat (bytes-byte 144) (cat (bytes-byte 215) (cat (bytes-byte 145) (cat (bytes-byte 215) (bytes-byte 146)))))))
+         (b4 (w7r3-boxes lims (cat "<div style=\"unicode-bidi:plaintext;text-align:start;width:48px\">" (cat heb " abc</div>")) "" 200))
+         (p (check (and (fx> (we/webbox-x (at b4 0)) 0) (fx> (we/webbox-x (at b4 1)) 0)) "w7r5-plaintext-soft-wrap-align" p))
+         ;; 5. RTL plaintext preserves LTR order of adjacent styled LTR spans (UAX #9 L2).
+         (b5 (w7r3-boxes lims (cat "<div style=\"unicode-bidi:plaintext;text-align:start;width:200px\">" (cat heb " <span style=\"color:red\">foo</span><span style=\"color:blue\">bar</span></div>")) "" 200))
+         (p (check (and (equal (we/webbox-text (at b5 0)) "foo") (equal (we/webbox-text (at b5 1)) "bar")
+                        (fx< (we/webbox-x (at b5 0)) (we/webbox-x (at b5 1)))) "w7r5-plaintext-rtl-l2-ltr-runs" p))
+         ;; 6. 2D affine matrix transform composition (rotate*matrix == rotate*translate; rotate*scale*tx != scale*rotate*tx).
+         (t1 (w7r3-boxes lims "<div style=\"width:40px;height:20px;margin:50px;background:red;transform:rotate(90deg) matrix(1,0,0,1,10,0)\"></div>" "" 200))
+         (t2 (w7r3-boxes lims "<div style=\"width:40px;height:20px;margin:50px;background:red;transform:rotate(90deg) scaleX(2) translateX(10px)\"></div>" "" 200))
+         (t3 (w7r3-boxes lims "<div style=\"width:40px;height:20px;margin:50px;background:red;transform:scaleX(2) rotate(90deg) translateX(10px)\"></div>" "" 200))
+         (t4 (w7r3-boxes lims "<div style=\"width:40px;height:20px;margin:50px;background:red;transform:rotate(90deg) scale(2,1) translateX(20px)\"></div>" "" 200))
+         (p (check (and (fx= (we/webbox-x (at t1 0)) 60) (fx= (we/webbox-y (at t1 0)) 50)
+                        (fx= (we/webbox-w (at t2 0)) 20) (fx= (we/webbox-h (at t2 0)) 80)
+                        (fx= (we/webbox-w (at t3 0)) 40) (fx= (we/webbox-h (at t3 0)) 40)
+                        (fx= (we/webbox-y (at t4 0)) 60)) "w7r5-affine-transform-composition" p))
+         ;; 7. grid-template-columns/rows:initial override shorthand grid-template without resurrecting cleared axis.
+         (g1 (w7r3-boxes lims "<div style=\"display:grid;width:200px;grid-template:30px / 40px 60px;grid-template-columns:initial\"><div style=\"background:red\">a</div></div>" "" 200))
+         (g2 (w7r3-boxes lims "<div style=\"display:grid;width:200px;grid-template:30px / 40px 60px;grid-template-rows:initial\"><div style=\"background:red\">a</div></div>" "" 200))
+         (p (check (and (fx= (we/webbox-w (at g1 0)) 200) (fx= (we/webbox-h (at g1 0)) 30)
+                        (fx= (we/webbox-w (at g2 0)) 40) (fx= (we/webbox-h (at g2 0)) 24)) "w7r5-grid-longhand-reset-vs-shorthand" p))
+         ;; 8. Decorated inline-block with content-visibility:hidden stays inline and ignores hidden text width.
+         (c1 (w7r3-boxes lims "<span style=\"display:inline-block;content-visibility:hidden;contain-intrinsic-size:50px 25px;background:red\">Hidden</span>After" "" 200))
+         (c2 (w7r3-boxes lims "<div style=\"display:inline-block;content-visibility:hidden;padding:12px;background:red\">Hidden long text</div>After" "" 200))
+         (p (check (and (fx= (we/webbox-x (at c1 1)) 50) (fx= (we/webbox-y (at c1 1)) 0)
+                        (fx= (we/webbox-w (at c2 0)) 24) (fx= (we/webbox-x (at c2 1)) 24)) "w7r5-ib-cvis-hidden-decorated" p))
+         ;; 9. contain:paint establishes BFC isolating inner floats.
+         (b9 (w7r3-boxes lims "<div style=\"contain:paint\"><div style=\"float:left;width:40px;height:50px\"></div></div>After" "" 200))
+         (p (check (and (fx= (we/webbox-x (at b9 0)) 0) (fx= (we/webbox-y (at b9 0)) 50)) "w7r5-contain-paint-bfc" p))
+         ;; 10. background shorthand ignores box keywords inside url(...).
+         (su1 (ws/apply-decls (ws/root-style nil) (list (css/make-cssdecl "background" "red url(content-box.png)" nil)) 800))
+         (su2 (ws/apply-decls (ws/root-style nil) (list (css/make-cssdecl "background" "red url(padding-box)" nil)) 800))
+         (p (check (and (fx= (ws/ig0 su1 43) 0) (fx= (ws/ig0 su2 43) 0)) "w7r5-bg-shorthand-url-guard" p)))
+    p))
+
+;; Build N descending-height 1px floats for staircase float-search regression.
+(def- w7r6-stair ((n i64) (i i64) (sb !strbuf)) -> str
+  (if (fx>= i n) (strbuf-to-str sb)
+    (w7r6-stair n (fx+ i 1) (strbuf-push-str! sb (cat "<div style=\"float:left;width:1px;height:" (cat (str (fx- n i)) "px\"></div>"))))))
+
+;; Round-6 audit regressions (staircase O(log Y) seg-fit, O(N) RTL ord-runs + EN digits, right-float x0<=0 bias,
+;; flex-shrink:0 wide items, pointer:coarse, stepped-float auto-height BFC retry, plaintext br/newline/bmode,
+;; nowrap after br, affine matrix/singularity, cv-hidden border/margin/opacity, contain:paint clip, quoted URL, initial w/h).
+(def- run-wave7-r6-audit-regressions ((lims lim/BrowserLimits) (p i64)) -> i64 !io
+  (let* (;; 1. Full-width right float (x0=0) and negative-left right float drop BFC below float instead of 1px overlap.
+         (b1a (w7r3-boxes lims "<div style=\"float:right;width:100%;height:40px\"></div><div style=\"overflow:hidden\">text here</div>" "" 400))
+         (b1b (w7r3-boxes lims "<div style=\"float:right;width:420px;margin-left:-20px;height:40px\"></div><div style=\"overflow:hidden\">ok</div>" "" 400))
+         (p (check (and (fx= (we/webbox-y (at b1a 0)) 40) (fx= (we/webbox-x (at b1a 0)) 0) (fx= (we/webbox-y (at b1b 0)) 40)) "w7r6-rfloat-x0-le-0-bias" p))
+         ;; 2. flex-shrink:0 item wider than container preserves explicit width.
+         (b2 (w7r3-boxes lims "<div style=\"display:flex;width:200px\"><div style=\"flex-shrink:0;width:250px;height:20px;background:red\">a</div></div>" "" 400))
+         (p (check (fx= (we/webbox-w (at b2 0)) 250) "w7r6-flex-shrink0-wide-item" p))
+         ;; 3. pointer:coarse is false while pointer:fine is true.
+         (p (check (and (equal (w12/css-eval-media-sheets "@media (pointer:coarse){.a{color:red}}" 800 600 nil) "")
+                        (fx>= (string-find (w12/css-eval-media-sheets "@media (pointer:fine){.b{color:blue}}" 800 600 nil) "blue" 0) 0)) "w7r6-pointer-coarse-false" p))
+         ;; 4. Auto-height BFC beside stepped floats retries at actual height and avoids float 2.
+         (b4 (w7r3-boxes lims "<div style=\"float:left;width:60px;height:30px\"></div><div style=\"float:left;clear:left;width:120px;height:60px\"></div><div style=\"overflow:hidden;background:lime\">a<br>b<br>c</div>" "" 200))
+         (p (check (and (fx= (we/webbox-x (at b4 0)) 120) (fx= (we/webbox-w (at b4 0)) 80) (fx= (we/webbox-h (at b4 0)) 72)) "w7r6-stepped-float-auto-height-bfc" p))
+         ;; 5. Plaintext blank <br><br>, nested <span><br></span>, pre-wrap \n, and child span bmode clearing.
+         (heb (cat (bytes-byte 215) (cat (bytes-byte 144) (cat (bytes-byte 215) (cat (bytes-byte 145) (cat (bytes-byte 215) (bytes-byte 146)))))))
+         (b5a (w7r3-boxes lims "<div style=\"unicode-bidi:plaintext\">A<br><br>B</div>" "" 200))
+         (b5b (w7r3-boxes lims (cat "<div style=\"unicode-bidi:plaintext\"><span>" (cat heb "<br>abc</span></div>")) "" 200))
+         (b5c (w7r3-boxes lims (cat "<div style=\"unicode-bidi:plaintext;white-space:pre-wrap;width:300px\">" (cat heb "\nabc def</div>")) "" 300))
+         (b5d (w7r3-boxes lims (cat "<div style=\"unicode-bidi:plaintext\">Hello <span style=\"color:red\">" (cat heb " 123</span></div>")) "" 300))
+         (p (check (and (fx= (we/webbox-y (at b5a 1)) 48) (fx> (we/webbox-x (at b5b 0)) 100) (fx= (we/webbox-x (at b5b 1)) 0)
+                        (fx> (we/webbox-x (at b5c 0)) 200) (fx= (we/webbox-x (at b5c 1)) 0) (fx= (we/webbox-bdr-px (at b5d 1)) 0)) "w7r6-plaintext-para-breaks-and-bmode" p))
+         ;; 6. nowrap probes every forced-break segment against floats; RTL UAX #9 numeric runs reverse across space (34 12) and keep adjacent order (1234).
+         (b6a (w7r3-boxes lims "<div style=\"float:left;width:100px;height:100px\"></div><div style=\"white-space:nowrap\">x<br>Lorem <span>ipsum</span> dolor</div>" "" 200))
+         (b6b (w7r3-boxes lims (cat "<div style=\"unicode-bidi:plaintext\">" (cat heb " <span style=\"color:red\">12</span> <span style=\"color:blue\">34</span></div>")) "" 200))
+         (b6c (w7r3-boxes lims (cat "<div style=\"unicode-bidi:plaintext\">" (cat heb " <span style=\"color:red\">12</span><span style=\"color:blue\">34</span></div>")) "" 200))
+         (p (check (and (fx= (we/webbox-x (at b6a 1)) 0) (fx= (we/webbox-y (at b6a 1)) 100)
+                        (equal (we/webbox-text (at b6b 0)) "34") (equal (we/webbox-text (at b6b 1)) "12")
+                        (fx< (we/webbox-x (at b6b 0)) (we/webbox-x (at b6b 1)))
+                        (equal (we/webbox-text (at b6c 0)) "12") (equal (we/webbox-text (at b6c 1)) "34")
+                        (fx< (we/webbox-x (at b6c 0)) (we/webbox-x (at b6c 1)))) "w7r6-nowrap-after-br-and-rtl-nums" p))
+         ;; 7. Affine composition: rotate*scaleX*rotate, matrix 90deg swap, singular matrix(0,...) opacity=0.
+         (b7a (w7r3-boxes lims "<div style=\"width:40px;height:20px;background:red;transform:rotate(90deg) scaleX(2) rotate(-90deg)\"></div>" "" 200))
+         (b7b (w7r3-boxes lims "<div style=\"width:40px;height:20px;background:red;transform:matrix(0,1,-1,0,0,0)\"></div>" "" 200))
+         (b7c (w7r3-boxes lims "<div style=\"width:40px;height:20px;background:red;transform:matrix(0,0,0,0,0,0)\"></div>" "" 200))
+         (p (check (and (fx= (we/webbox-w (at b7a 0)) 40) (fx= (we/webbox-h (at b7a 0)) 40)
+                        (fx= (we/webbox-w (at b7b 0)) 20) (fx= (we/webbox-h (at b7b 0)) 40)
+                        (fx= (we/webbox-opacity (at b7c 0)) 0)) "w7r6-affine-diagonal-and-singular-matrix" p))
+         ;; 8. Decorated content-visibility:hidden inline-block preserves border/margin/opacity; contain:paint clips pixels.
+         (b8a (w7r3-boxes lims "<span style=\"display:inline-block;content-visibility:hidden;width:20px;height:10px;border:4px solid red;margin:5px\">x</span>" "" 200))
+         (b8b (w7r3-boxes lims "<span style=\"display:inline-block;content-visibility:hidden;width:20px;height:10px;background:red;opacity:0\">x</span>" "" 200))
+         (r8c (render-rgba "<!doctype html><html><body style=\"margin:0;background:#fff\"><div style=\"width:50px;height:20px;contain:paint\"><div style=\"width:100px;height:50px;background:red\"></div></div></body></html>" 200 200 lims))
+         (p (check (and (fx= (we/webbox-x (at b8a 0)) 5) (fx= (we/webbox-w (at b8a 0)) 28) (fx= (we/webbox-bdr-px (at b8a 0)) 4)
+                        (fx= (len b8b) 0) (fx= (len (we/webpage-clips (cdr r8c))) 1)
+                        (fx= (u8-vec-ref (car r8c) 24300) 255) (fx= (u8-vec-ref (car r8c) 24301) 255)) "w7r6-cvh-deco-and-contain-paint-clip" p))
+         ;; 9. Quoted URL background keyword guard and width/height:initial reset to auto.
+         (su9 (ws/apply-decls (ws/root-style nil) (list (css/make-cssdecl "background" "red url('x content-box y.png')" nil)) 800))
+         (b9 (w7r3-boxes lims "<div style=\"width:100px;width:initial;height:50px;height:initial;background:red\">a</div>" "" 200))
+         (p (check (and (fx= (ws/ig0 su9 43) 0) (fx= (we/webbox-w (at b9 0)) 200) (fx= (we/webbox-h (at b9 0)) 24)) "w7r6-quoted-url-bgclip-and-initial-wh" p))
+         ;; 10. O(log Y) descending staircase float search & O(N) RTL neutral-run resolution.
+         (h10a (cat (w7r6-stair 512 0 (strbuf-new 32768))
+                    (w7r4-rep "<div style=\"height:0\"><span style=\"display:inline-block;width:200px;height:1px\"></span></div>" 512 (strbuf-new 65536))))
+         (h10b (cat "<div style=\"unicode-bidi:plaintext;white-space:nowrap\">"
+                    (cat heb (cat "a" (cat (w7r4-rep "<b>.</b><i>,</i>" 2000 (strbuf-new 65536)) "z</div>")))))
+         (p (check (and (fx= (len (w7r3-boxes lims h10a "" 200)) 0) (fx= (len (w7r3-boxes lims h10b "" 400)) 4001)) "w7r6-staircase-and-rtl-neutral-linear" p)))
+    p))
+
+;; Build nested `d`-deep auto-height BFC stepped-float HTML verifying O(N) relayout budget (no 2^d DoS).
+(def- w7r7-nest-bfc ((d i64)) -> str
+  (if (fx<= d 0) "<div style=\"height:40px;background:red\">leaf</div>"
+    (cat "<div style=\"overflow:hidden\"><div style=\"float:left;width:10px;height:25px\"></div><div style=\"float:left;clear:left;width:60px;height:40px\"></div>"
+         (cat (w7r7-nest-bfc (fx- d 1)) "</div>"))))
+
+;; Build `n` alternating left/right 101px floats (`alt?=t`) or 10px/190px 1px left comb floats (`alt?=nil`).
+(def- w7r7-flt-str ((n i64) (i i64) (alt? bool) (sb !strbuf)) -> str
+  (if (fx>= i n) (strbuf-to-str sb)
+    (let ((odd? (fx= (fxand i 1) 1)))
+      (w7r7-flt-str n (fx+ i 1) alt?
+        (strbuf-push-str! sb
+          (if alt?
+            (if odd? "<div style=\"float:right;clear:both;width:101px;height:1px\"></div>" "<div style=\"float:left;clear:both;width:101px;height:1px\"></div>")
+            (if odd? "<div style=\"float:left;clear:left;width:190px;height:1px\"></div>" "<div style=\"float:left;clear:left;width:10px;height:1px\"></div>")))))))
+
+;; Round-7 adversarial audit regressions: float min/max-width, bounded KBfcRetry, 3-float staircase, <br> <br>, nested pre-wrap, 2D reflection backface, <br clear>, alternating/comb O(log Y) floats, escaped url(\)), lh inherit, and UAX #9 W7/N1/N2.
+(def- run-wave7-r7-audit-regressions ((lims lim/BrowserLimits) (p i64)) -> i64 !io
+  (let* (;; 1. Floats with explicit width honor min-width / max-width in exclusion tracking.
+         (b1a (w7r3-boxes lims "<div style=\"float:left;width:20px;min-width:80px;height:50px;background:red\"></div>text" "" 200))
+         (b1b (w7r3-boxes lims "<div style=\"float:right;width:100%;max-width:60px;height:50px;background:red\"></div>" "" 200))
+         (b1c (w7r3-boxes lims "<div style=\"float:left;width:100%;max-width:60px;height:50px;background:red\"></div><div style=\"float:left;width:100%;max-width:60px;height:50px;background:blue\"></div>" "" 200))
+         (p (check (and (fx= (we/webbox-w (at b1a 0)) 80) (fx= (we/webbox-x (at b1a 1)) 80)
+                        (fx= (we/webbox-x (at b1b 0)) 140) (fx= (we/webbox-x (at b1c 0)) 0) (fx= (we/webbox-x (at b1c 1)) 60)) "w7r7-float-minmax-width" p))
+         ;; 2. Nested 20-deep auto-height BFC beside stepped floats stays bounded via LRf relayout budget.
+         (b2 (w7r3-boxes lims (w7r7-nest-bfc 20) "" 400))
+         (p (check (fx>= (len b2) 1) "w7r7-kbfc-retry-depth20-linear" p))
+         ;; 3. Auto-height BFC beside 3-float staircase converges cleanly with zero overlap.
+         (b3 (w7r3-boxes lims "<div style=\"float:left;width:40px;height:30px;background:blue\"></div><div style=\"float:left;clear:left;width:130px;height:30px;background:yellow\"></div><div style=\"float:left;clear:left;width:160px;height:40px;background:red\"></div><div style=\"overflow:hidden;background:lime\">abc def ghi jkl mno pqr stu vwx</div>" "" 200))
+         (p (check (and (fx= (we/webbox-x (at b3 3)) 160) (fx= (we/webbox-w (at b3 3)) 40)) "w7r7-kbfc-retry-3float-stepped" p))
+         ;; 4. Plaintext <br> <br> preserves blank line.
+         (b4 (w7r3-boxes lims "<div style=\"unicode-bidi:plaintext\">A<br> <br>B</div>" "" 200))
+         (p (check (fx= (we/webbox-y (at b4 1)) 48) "w7r7-br-space-br-blank-line" p))
+         ;; 5. Nested <span><span style="white-space:pre-wrap"> splits paragraphs with per-line plaintext direction.
+         (heb (cat (bytes-byte 215) (cat (bytes-byte 144) (cat (bytes-byte 215) (cat (bytes-byte 145) (cat (bytes-byte 215) (bytes-byte 146)))))))
+         (b5 (w7r3-boxes lims (cat "<div style=\"unicode-bidi:plaintext\"><span><span style=\"white-space:pre-wrap\">" (cat heb "\nabc</span></span></div>")) "" 200))
+         (p (check (and (fx> (we/webbox-x (at b5 0)) 100) (fx= (we/webbox-x (at b5 1)) 0)) "w7r7-nested-prewrap-plaintext" p))
+         ;; 6. 2D reflections stay visible under backface-visibility:hidden while rotateY(180deg) scaleX(-1) hides.
+         (b6a (w7r3-boxes lims "<div style=\"width:40px;height:20px;background:red;transform:matrix(-1,0,0,1,0,0);backface-visibility:hidden\"></div>" "" 200))
+         (b6b (w7r3-boxes lims "<div style=\"width:40px;height:20px;background:red;transform:scaleX(-1);backface-visibility:hidden\"></div>" "" 200))
+         (b6c (w7r3-boxes lims "<div style=\"width:40px;height:20px;background:red;transform:rotateY(180deg) scaleX(-1);backface-visibility:hidden\"></div>" "" 200))
+         (p (check (and (fx= (we/webbox-opacity (at b6a 0)) 255) (fx= (we/webbox-opacity (at b6b 0)) 255) (fx= (we/webbox-opacity (at b6c 0)) 0)) "w7r7-backface-2d-reflection" p))
+         ;; 7. <br clear="all"> and <br style="clear:both"> clear floats.
+         (b7a (w7r3-boxes lims "<div style=\"float:left;width:50px;height:50px;background:blue\"></div>hi<br clear=\"all\"><div style=\"height:10px;background:red\"></div>" "" 200))
+         (b7b (w7r3-boxes lims "<div style=\"float:left;width:50px;height:50px;background:blue\"></div>hi<br style=\"clear:both\"><div style=\"height:10px;background:red\"></div>" "" 200))
+         (p (check (and (fx= (we/webbox-y (at b7a 2)) 50) (fx= (we/webbox-y (at b7b 2)) 50)) "w7r7-br-clear-all-and-both" p))
+         ;; 8. Alternating left/right floats (h=1) and 1px-tooth left comb floats (h=2) run in O(N log Y).
+         (h8a (cat (w7r7-flt-str 256 0 t (strbuf-new 20000))
+                   (w7r4-rep "<div style=\"height:0\"><span style=\"display:inline-block;width:200px;height:1px\"></span></div>" 256 (strbuf-new 30000))))
+         (h8b (cat (w7r7-flt-str 256 0 nil (strbuf-new 20000))
+                   (w7r4-rep "<div style=\"height:0\"><div style=\"overflow:hidden;width:100px;height:2px;background:red\"></div></div>" 256 (strbuf-new 30000))))
+         (b8b (w7r3-boxes lims h8b "" 200))
+         (p (check (and (fx= (len (w7r3-boxes lims h8a "" 200)) 0) (fx= (len b8b) 256) (fx= (we/webbox-y (at b8b 0)) 256)) "w7r7-alt-lr-and-comb-floats-olog" p))
+         ;; 9. Escaped \) inside unquoted url(...) ignores content-box, and height:2lh;height:inherit clears deferred lh.
+         (su9 (ws/apply-decls (ws/root-style nil) (list (css/make-cssdecl "background" "red url(a\\)content-box)" nil)) 800))
+         (b9 (w7r3-boxes lims "<div style=\"height:50px\"><div style=\"height:2lh;height:inherit;background:red\"></div></div>" "" 200))
+         (p (check (and (fx= (ws/ig0 su9 43) 0) (fx= (we/webbox-h (at b9 0)) 50)) "w7r7-url-escaped-rparen-and-lh-inherit" p))
+         ;; 10. UAX #9 W7/N1/N2: RTL `heb abc 12` and `heb 12 abc` both match FriBidi visual order `abc 12 heb`.
+         (b10a (w7r3-boxes lims (cat "<div style=\"unicode-bidi:plaintext\">" (cat heb " <span style=\"color:red\">abc</span> <span style=\"color:blue\">12</span></div>")) "" 200))
+         (b10b (w7r3-boxes lims (cat "<div style=\"unicode-bidi:plaintext\">" (cat heb " <span style=\"color:red\">12</span> <span style=\"color:blue\">abc</span></div>")) "" 200))
+         (p (check (and (equal (we/webbox-text (at b10a 0)) "abc") (equal (we/webbox-text (at b10a 1)) "12")
+                        (equal (we/webbox-text (at b10b 0)) "abc") (equal (we/webbox-text (at b10b 1)) "12")) "w7r7-rtl-en-mixed-with-ltr" p))
+         ;; 11. 3px/10px comb floats & clipped [50,150) alternating floats run in O(N log Y) with exact placement.
+         (h11a (cat (w7r4-rep "<div style=\"float:left;clear:left;width:10px;height:2px\"></div><div style=\"float:left;clear:left;width:190px;height:1px\"></div>" 128 (strbuf-new 20000))
+                    (w7r4-rep "<div style=\"height:0\"><div style=\"overflow:hidden;width:100px;height:3px;background:red\"></div></div>" 256 (strbuf-new 30000))))
+         (b11a (w7r3-boxes lims h11a "" 200))
+         (q11b (w7r8-alt-clipped 0 256 nil))
+         (s11b (w7r8-alt-query 256 q11b 0))
+         (p (check (and (fx= (len b11a) 256) (fx= (we/webbox-y (at b11a 0)) 384) (fx= s11b 65536)) "w7r8-comb3-and-clipped-float-band-scaling" p))
+         ;; 12. 6-float stepped staircase converges to exact non-overlapping BFC (x=200, y=0, w=40).
+         (h12 (cat "<div style=\"float:left;clear:left;width:10px;height:85px;background:red\"></div><div style=\"float:left;clear:left;width:50px;height:25px;background:red\"></div><div style=\"float:left;clear:left;width:90px;height:25px;background:red\"></div><div style=\"float:left;clear:left;width:130px;height:40px;background:red\"></div><div style=\"float:left;clear:left;width:165px;height:75px;background:red\"></div><div style=\"float:left;clear:left;width:200px;height:80px;background:red\"></div><div style=\"overflow:hidden;background:lime\">"
+                   (cat (w7r4-rep "abc " 24 (strbuf-new 128)) "</div>")))
+         (b12 (w7r3-boxes lims h12 "" 240))
+         (p (check (and (fx= (we/webbox-x (at b12 6)) 200) (fx= (we/webbox-y (at b12 6)) 0) (fx= (we/webbox-w (at b12 6)) 40)) "w7r8-6float-bfc-staircase-no-overlap" p))
+         ;; 13. 11-float staircase genuinely exhausting rc<8 retry budget commits full-width clear-of-floats fallback at (0, 1435, 420, 240).
+         (h13 (cat "<div style=\"float:left;clear:left;width:12px;height:235px;background:red\"></div><div style=\"float:left;clear:left;width:46px;height:24px;background:red\"></div><div style=\"float:left;clear:left;width:80px;height:24px;background:red\"></div><div style=\"float:left;clear:left;width:114px;height:48px;background:red\"></div><div style=\"float:left;clear:left;width:148px;height:24px;background:red\"></div><div style=\"float:left;clear:left;width:182px;height:72px;background:red\"></div><div style=\"float:left;clear:left;width:216px;height:48px;background:red\"></div><div style=\"float:left;clear:left;width:250px;height:96px;background:red\"></div><div style=\"float:left;clear:left;width:284px;height:144px;background:red\"></div><div style=\"float:left;clear:left;width:318px;height:240px;background:red\"></div><div style=\"float:left;clear:left;width:352px;height:480px;background:red\"></div><div style=\"overflow:hidden;background:lime\">"
+                   (cat (w7r4-rep "abc " 120 (strbuf-new 512)) "</div>")))
+         (b13 (w7r3-boxes lims h13 "" 420))
+         (p (check (and (fx= (we/webbox-x (at b13 11)) 0) (fx= (we/webbox-y (at b13 11)) 1435) (fx= (we/webbox-w (at b13 11)) 420) (fx= (we/webbox-h (at b13 11)) 240)) "w7r8-11float-bfc-exhaust-safe-fallback" p))
+         ;; 14. RTL numeric ordering across styled trailing/leading whitespace boundaries matches FriBidi (34 12 heb), adjacent stays 1234 heb.
+         (b14a (w7r3-boxes lims (cat "<div style=\"unicode-bidi:plaintext\">" (cat heb " <span style=\"color:red\">12 </span><span style=\"color:blue\">34</span></div>")) "" 200))
+         (b14b (w7r3-boxes lims (cat "<div style=\"unicode-bidi:plaintext\">" (cat heb " <span style=\"color:red\">12</span><span style=\"color:blue\"> 34</span></div>")) "" 200))
+         (b14c (w7r3-boxes lims (cat "<div style=\"unicode-bidi:plaintext\">" (cat heb " <span style=\"color:red\">12</span><span style=\"color:blue\">34</span></div>")) "" 200))
+         (p (check (and (equal (we/webbox-text (at b14a 0)) "34") (equal (we/webbox-text (at b14a 1)) "12") (fx< (we/webbox-x (at b14a 0)) (we/webbox-x (at b14a 1)))
+                        (equal (we/webbox-text (at b14b 0)) "34") (equal (we/webbox-text (at b14b 1)) "12") (fx< (we/webbox-x (at b14b 0)) (we/webbox-x (at b14b 1)))
+                        (equal (we/webbox-text (at b14c 0)) "12") (equal (we/webbox-text (at b14c 1)) "34") (fx< (we/webbox-x (at b14c 0)) (we/webbox-x (at b14c 1))))
+                   "w7r8-rtl-styled-space-numeric-order" p))
+         ;; 15. Alternating 1px left/right floats + h=2 BFCs pruned jointly via rq-mv (clears at y=255 where last single-side row + empty row fit).
+         (b15 (w7r3-boxes lims (cat (w7r4-rep "<div style=\"float:left;clear:both;width:101px;height:1px\"></div><div style=\"float:right;clear:both;width:101px;height:1px\"></div>" 128 (strbuf-new 2048))
+                                    (w7r4-rep "<div style=\"height:0\"><div style=\"overflow:hidden;width:95px;height:2px;background:#00ff00\"></div></div>" 256 (strbuf-new 2048))) "" 200))
+         (p (check (and (fx= (len b15) 256) (fx= (we/webbox-y (at b15 0)) 255)) "w7r9-alt-lr-h2-comb-pruning" p))
+         ;; 16. Auto-width BFC with min-width (content-box & border-box) avoids overlapping right float by clearing below it.
+         (b16a (w7r3-boxes lims "<div style=\"float:right;width:100px;height:60px;background:red\"></div><div style=\"overflow:hidden;min-width:150px;background:lime\">abc</div>" "" 200))
+         (b16b (w7r3-boxes lims "<div style=\"float:right;width:100px;height:60px;background:red\"></div><div style=\"overflow:hidden;min-width:150px;padding:0 10px;box-sizing:border-box;background:lime\">abc</div>" "" 200))
+         (p (check (and (fx= (we/webbox-x (at b16a 1)) 0) (fx= (we/webbox-y (at b16a 1)) 60) (fx= (we/webbox-w (at b16a 1)) 200)
+                        (fx= (we/webbox-x (at b16b 1)) 0) (fx= (we/webbox-y (at b16b 1)) 60) (fx= (we/webbox-w (at b16b 1)) 200))
+                   "w7r9-auto-bfc-min-width-clears-float" p))
+         ;; 17. Mixed-width [101,6,101] alternating 1px left/right floats + h=2 BFCs pruned via correlated 2D run table `ct` + `m2`.
+         (b17 (w7r3-boxes lims (cat (w7r4-rep "<div style=\"float:left;clear:both;width:101px;height:1px\"></div><div style=\"float:right;clear:both;width:6px;height:1px\"></div><div style=\"float:left;clear:both;width:101px;height:1px\"></div><div style=\"float:right;clear:both;width:101px;height:1px\"></div><div style=\"float:left;clear:both;width:6px;height:1px\"></div><div style=\"float:right;clear:both;width:101px;height:1px\"></div>" 64 (strbuf-new 4096))
+                                    (w7r4-rep "<div style=\"height:0\"><div style=\"overflow:hidden;width:95px;height:2px;background:#00ff00\"></div></div>" 384 (strbuf-new 4096))) "" 200))
+         (p (check (and (fx= (len b17) 384) (fx= (we/webbox-y (at b17 0)) 383)) "w7r10-mixed-width-alt-lr-h2-comb" p))
+         ;; 18. Explicit-height BFC honors resolved min-height & border-box vertical padding during float avoidance (zero overlap).
+         (b18a (w7r3-boxes lims "<div style=\"float:left;width:20px;height:24px;background:red\"></div><div style=\"float:left;clear:left;width:120px;height:60px;background:red\"></div><div style=\"overflow:hidden;width:90px;height:10px;min-height:60px;background:lime\"></div>" "" 200))
+         (b18b (w7r3-boxes lims "<div style=\"float:left;width:20px;height:24px;background:red\"></div><div style=\"float:left;clear:left;width:120px;height:60px;background:red\"></div><div style=\"overflow:hidden;width:90px;height:10px;padding:20px 0;box-sizing:border-box;background:lime\"></div>" "" 200))
+         (p (check (and (fx= (we/webbox-x (at b18a 2)) 0) (fx= (we/webbox-y (at b18a 2)) 84) (fx= (we/webbox-h (at b18a 2)) 60)
+                        (fx= (we/webbox-x (at b18b 2)) 0) (fx= (we/webbox-y (at b18b 2)) 84) (fx= (we/webbox-h (at b18b 2)) 40))
+                   "w7r10-bfc-min-height-and-bb-pad-clears-float" p)))
+    p))
+
+;; Build `n` alternating `(20,120)/(80,180)` left+right floats in `b18/FltState` for clipped `[50,150)` scaling check.
+(def- w7r8-alt-clipped ((y i64) (n i64) (q (? b18/FltState))) -> (? b18/FltState)
+  (if (fx>= y n) q
+    (let* ((l (if (fx= (fxand y 1) 0) 20 80)) (r (fx+ l 100)) (i (fx+ y 1)))
+      (w7r8-alt-clipped i n (b18/v18-flt-add (b18/v18-flt-add q 0 l y i 1) r 200 y i 2)))))
+
+;; Issue `i` clipped `[50,150)` `h=1` float-band queries with widths `95..100` against `q`, returning summed `ny`.
+(def- w7r8-alt-query ((i i64) (q (? b18/FltState)) (acc i64)) -> i64
+  (if (fx<= i 0) acc
+    (w7r8-alt-query (fx- i 1) q (fx+ acc (cdr (b18/v18-flt-band-h q 0 1 50 100 (fx+ 95 (fxmod i 6))))))))
+
+;; Build `n` 1px rows with 32 distinct left/right float widths summing to 108px (`w = 30 + (i mod 32)`, `rw = 108 - w`).
+(def- w7r12-32w-h1 ((i i64) (n i64) (q (? b18/FltState))) -> (? b18/FltState)
+  (if (fx>= i n) q
+    (let* ((w (fx+ 30 (fxand i 31))) (rw (fx- 108 w)) (j (fx+ i 1)))
+      (w7r12-32w-h1 j n (b18/v18-flt-add (b18/v18-flt-add q 0 w i j 1) (fx- 200 rw) 200 i j 2)))))
+
+;; Issue `i` `h=1` width-95 float-band queries against 32-width `q`, returning summed `ny`.
+(def- w7r12-32w-q ((i i64) (q (? b18/FltState)) (h i64) (acc i64)) -> i64
+  (if (fx<= i 0) acc (w7r12-32w-q (fx- i 1) q h (fx+ acc (cdr (b18/v18-flt-band-h q 0 h 0 200 95))))))
+
+;; Build `m` 3-row `[a, 108-a, 0]` triplets (`a = 61 - (j mod 32)`) for 32-width `h=3` correlated pruning check.
+(def- w7r12-32w-h3-html ((j i64) (m i64) (sb !strbuf)) -> str
+  (if (fx>= j m) (strbuf-to-str sb)
+    (let* ((a (fx- 61 (fxand j 31))) (rw (fx- 108 a)))
+      (w7r12-32w-h3-html (fx+ j 1) m
+        (strbuf-push-str! sb (cat "<div style=\"float:left;clear:both;width:" (str a) "px;height:1px\"></div>"
+                                  "<div style=\"float:right;clear:both;width:" (str rw) "px;height:1px\"></div>"
+                                  "<div style=\"float:left;clear:both;width:0px;height:1px\"></div>"))))))
+
+;; Build `n` alternating 1px one-sided floats (`L=110` even, `R=110` odd) for H1 non-quadratic pruning check.
+(def- w7r14-alt1 ((i i64) (n i64) (q (? b18/FltState))) -> (? b18/FltState)
+  (if (fx>= i n) q
+    (let ((q1 (if (fx= (fxand i 1) 0) (b18/v18-flt-add q 0 110 i (fx+ i 1) 1) (b18/v18-flt-add q 90 200 i (fx+ i 1) 2))))
+      (w7r14-alt1 (fx+ i 1) n q1))))
+
+;; Build `n` `(20,60)/(90,20)` rows followed by uniform `chmax(L, 50)` over `[0, n)` for Segment Tree Beats exactness check.
+(def- w7r14-m1 ((i i64) (n i64) (q (? b18/FltState))) -> (? b18/FltState)
+  (if (fx>= i n) (b18/v18-flt-add q 0 50 0 n 1)
+    (let* ((ev? (fx= (fxand i 1) 0)) (lw (if ev? 20 90)) (rw (if ev? 60 20))
+           (q1 (b18/v18-flt-add (b18/v18-flt-add q 0 lw i (fx+ i 1) 1) (fx- 200 rw) 200 i (fx+ i 1) 2)))
+      (w7r14-m1 (fx+ i 1) n q1))))
+
+;; Build `n` rows repeating the 16-row 9-width left-float pattern (`105,106,116..176`) for `gl` independent pruning check.
+(def- w7r15-9w ((i i64) (n i64) (q (? b18/FltState))) -> (? b18/FltState)
+  (if (fx>= i n) q
+    (let* ((u (fxand i 15)) (w (cond ((fx= u 0) 105) ((fx> u 8) 176) (t (fx+ 96 (fx* u 10))))))
+      (w7r15-9w (fx+ i 1) n (b18/v18-flt-add q 0 w i (fx+ i 1) 1)))))
+
+;; Build alternating `(1, 16000)` left floats then apply `n-1` full-range partial `chmax(L, i)` updates (`O(N)` lazy check).
+(def- w7r15-pchmax ((i i64) (n i64) (init? bool) (q (? b18/FltState))) -> (? b18/FltState)
+  (cond
+    ((and init? (fx>= i n)) (w7r15-pchmax 2 n nil q))
+    (init? (w7r15-pchmax (fx+ i 1) n t (b18/v18-flt-add q 0 (if (fx= (fxand i 1) 0) 1 16000) i (fx+ i 1) 1)))
+    ((fx> i n) q)
+    (t (w7r15-pchmax (fx+ i 1) n nil (b18/v18-flt-add q 0 i 0 n 1)))))
+
+;; Wave 7 Round-12..15 regressions (32w, w=16384 clip-xy, alt/clip/M1/9w/lazy-chmax floats, table/auto-BFC).
+(def- run-wave7-r12-audit-regressions ((lims lim/BrowserLimits) (p0 i64)) -> i64 (!io)
+  (let* ((p p0)
+         (q1 (w7r12-32w-h1 0 1024 nil))
+         (s1 (w7r12-32w-q 1024 q1 1 0))
+         (p (check (fx= s1 1048576) "w7r12-32width-h1-correlated-pruning" p))
+         (h3 (cat (w7r12-32w-h3-html 0 128 (strbuf-new 8192))
+                  (w7r4-rep "<div style=\"height:0\"><div style=\"overflow:hidden;width:95px;height:3px;background:#00ff00\"></div></div>" 128 (strbuf-new 4096))))
+         (b3 (w7r3-boxes lims h3 "" 200))
+         (p (check (and (fx= (len b3) 128) (fx= (we/webbox-y (at b3 0)) 382)) "w7r12-32width-h3-correlated-pruning" p))
+         ;; Regression: 15-bit clip-xy packing at exact w=16384 boundary across paint_fx blitters.
+         (cl16 (rs/make-cliprect 0 0 16384 2))
+         (n16 (fx* 16384 8))
+         (v16a (pfx/fill-rect-buf! (u8-vec-make n16 0) 16384 2 cl16 0 0 16384 2 -16776961))
+         (v16b (pfx/clear-rect-buf! (u8-vec-make n16 0) 16384 2 cl16 0 0 16384 2 16711935))
+         (v16c (pfx/paint-alpha-rect! (u8-vec-make n16 0) 16384 2 cl16 0 0 16384 2 65535 255))
+         (v16d (pfx/paint-linear-gradient! (u8-vec-make n16 0) 16384 2 cl16 0 0 16384 2 -16776961 65535 nil))
+         (v16e (pfx/paint-rounded-rect-aa! (u8-vec-make n16 0) 16384 2 cl16 0 0 16384 2 0 16711935 0))
+         (lo16 (fx- n16 4))
+         (p (check (and (fx= (u8-vec-ref v16a 0) 255) (fx= (u8-vec-ref v16a lo16) 255)
+                        (fx= (u8-vec-ref v16b 1) 255) (fx= (u8-vec-ref v16b (fx+ lo16 1)) 255)
+                        (fx= (u8-vec-ref v16c 2) 255) (fx= (u8-vec-ref v16c (fx+ lo16 2)) 255)
+                        (fx= (u8-vec-ref v16d 0) 255) (fx= (u8-vec-ref v16d (fx+ lo16 2)) 255)
+                        (fx= (u8-vec-ref v16e 1) 255) (fx= (u8-vec-ref v16e (fx+ lo16 1)) 255))
+                   "w7r13-paint-fx-16384-clip-xy" p))
+         ;; Round-14 H1: alternating one-sided (L=110/R=110) & scaled clipped [50,150) float pruning.
+         (qa14 (w7r14-alt1 0 1024 nil))
+         (sa14 (w7r12-32w-q 1024 qa14 1 0))
+         (qc14 (w7r8-alt-clipped 0 1024 nil))
+         (sc14 (w7r8-alt-query 1024 qc14 0))
+         (p (check (and (fx= sa14 1048576) (fx= sc14 1048576)) "w7r14-alt1-and-clip-scaled" p))
+         ;; Round-14 M1: Segment Tree Beats preserves exact correlated pruning after uniform chmax(L, 50).
+         (qm14 (w7r14-m1 0 1024 nil))
+         (sm14 (w7r12-32w-q 1024 qm14 1 0))
+         (p (check (fx= sm14 1048576) "w7r14-lazy-beats-exact-m1" p))
+         ;; Round-14 H2: explicit-height table honors intrinsic cell height during float avoidance (zero overlap).
+         (ht14 (w7r3-boxes lims "<body style=\"margin:0\"><div style=\"float:left;width:20px;height:24px\"></div><div style=\"float:left;clear:left;width:120px;height:60px\"></div><table style=\"border-spacing:0;width:90px;height:10px;background:lime\"><tr><td style=\"padding:0;height:60px;background:blue\"></td></tr></table></body>" "" 200))
+         (p (check (and (fx= (we/webbox-x (at ht14 0)) 0) (fx= (we/webbox-y (at ht14 0)) 84) (fx= (we/webbox-h (at ht14 0)) 60))
+                   "w7r14-explicit-h-table-clears-floats" p))
+         ;; Round-14 M2: auto-height BFC uses conservative initial probe so short content lands at earliest valid slot.
+         (hm14 (w7r3-boxes lims "<body style=\"margin:0\"><div style=\"float:left;width:20px;height:10px;background:red\"></div><div style=\"float:left;clear:left;width:120px;height:60px;background:red\"></div><div style=\"overflow:hidden;width:90px;background:lime\"><div style=\"height:5px\"></div></div></body>" "" 200))
+         (p (check (and (fx= (we/webbox-x (at hm14 2)) 20) (fx= (we/webbox-y (at hm14 2)) 0) (fx= (we/webbox-h (at hm14 2)) 5))
+                   "w7r14-auto-h-bfc-earliest-slot" p))
+         ;; Round-15 H1: 9-width 16-row left-float sequence pruned via independent `gl` (non-quadratic h=2, w=95).
+         (q9w (w7r15-9w 0 1024 nil))
+         (s9w (w7r12-32w-q 1024 q9w 2 0))
+         (p (check (fx= s9w 1048576) "w7r15-9width-h2-gl-pruning" p))
+         ;; Round-15 M1: 1,023 full-range partial `chmax(L, i)` updates stay O(log Y) lazy without subtree descent.
+         (qpc (w7r15-pchmax 0 1024 t nil))
+         (p (check (fx= (cdr (b18/v18-flt-band-h qpc 0 1 0 200 10)) 1024) "w7r15-lazy-partial-chmax-linear" p)))
+    p))
+
+
 (def main () -> i64 (!io !try)
   (let* ((lims (lim/browser-default-limits))
          (p 0)
@@ -4756,6 +5494,15 @@
          (p (run-wave6-webkit-parity lims p))
          (p (run-wave6-r2-parity lims p))
          (p (run-wave6-r3-parity lims p))
+         (p (run-wave7-webkit-parity lims p))
+         (p (run-wave7-audit-regressions lims p))
+         (p (run-wave7-r2-audit-regressions lims p))
+         (p (run-wave7-r3-audit-regressions lims p))
+         (p (run-wave7-r4-audit-regressions lims p))
+         (p (run-wave7-r5-audit-regressions lims p))
+         (p (run-wave7-r6-audit-regressions lims p))
+         (p (run-wave7-r7-audit-regressions lims p))
+         (p (run-wave7-r12-audit-regressions lims p))
          (p (run-wave8-webkit-parity lims p))
          (p (run-wave8-r3-parity lims p))
          (p (run-wave8-r4-parity lims p))
