@@ -688,6 +688,7 @@
                     (run-bin-zero (cat tmp "/tjs10") "--call main") " && "
                     "./build/alien --lib-dir lib -O1 --check-contracts --file tests/browser/test_browser_js_w10.aln --bin " tmp "/tjs10_c && "
                     (run-bin-zero (cat tmp "/tjs10_c") "--call main") " && "
+                    "for o in -O2 '-O1 --check-contracts'; do ./build/alien --lib-dir lib $o --strict-types --file tests/browser/test_browser_w10b_js.aln --bin " tmp "/tw10b && out=$(" tmp "/tw10b) && printf '%s\\n' \"$out\" | grep -qxF 'W10B_JS_OK' || exit 1; done && "
                     "./build/alien --lib-dir lib -O2 --strict-types --file tests/browser/test_browser_render_math.aln --bin " tmp "/trm && "
                     (run-bin-zero (cat tmp "/trm") "--call main") " && "
                     "./build/alien --lib-dir lib -O2 --strict-types --file tests/browser/test_browser_w9c_raster.aln --bin " tmp "/tw9c && "

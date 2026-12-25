@@ -34,16 +34,14 @@
   ;; Okasaki two-list FIFO queue with O(1) tracked length.
   (struct StrQueueV18 (front (list str)) (back (list str)) (qlen i64))
 
+  ;; Pending work: microtasks, active timers with their heap, rAFs, observers and their count, and total queued bytes.
+  (struct EvWork (ms StrQueueV18) (ta (map i64 TimerTaskV18)) (th TimerHeapV18) (rs StrQueueV18)
+    (obs (list d18/MutObsV18)) (olen i64) (qb i64))
+  ;; Identity an event loop is bound to for life: storage partition, log lines, and navigation/realm fences.
+  (struct EvBind (storage d18/StorageIsoV18) (logs (list str)) (nav-seq i64) (realm-inc i64) (realm-gen i64))
   ;; Deterministic V18 event loop with O(1) amortized FIFO queues and O(log N) binary min-heap timers.
-  (data EventLoopV18
-    (EvLoop18
-      (now-ms i64) (next-id i64) (steps-used i64)
-      (nav-fuel-used i64) (terminated bool) (nesting-depth i64)
-      (micros StrQueueV18) (tactive (map i64 TimerTaskV18)) (theap TimerHeapV18)
-      (rafs StrQueueV18)
-      (observers (list d18/MutObsV18)) (obs-len i64)
-      (storage d18/StorageIsoV18) (logs (list str))
-      (nav-seq i64) (realm-inc i64) (realm-gen i64) (queued-bytes i64)))
+  (struct EvLoop (now i64) (nid i64) (steps i64) (fuel i64) (term bool) (nest i64) (work EvWork) (bind EvBind))
+  (type EventLoopV18 EvLoop)
 
   ;; Empty StrQueueV18 constant constructor.
   (def- sq-empty () -> StrQueueV18 (make-strqueuev18 nil nil 0))
@@ -60,11 +58,6 @@
         ((null b) (cons nil (sq-empty)))
         (t (let ((rf (reverse b)))
              (cons (car rf) (make-strqueuev18 (cdr rf) nil (if (fx> n 0) (fx- n 1) 0))))))))
-
-  ;; Materialize a StrQueueV18 into a FIFO `(list str)`.
-  (def- sq-to-list ((q StrQueueV18)) -> (list str)
-    (let ((f (strqueuev18-front q)) (b (strqueuev18-back q)))
-      (cond ((null b) f) ((null f) (reverse b)) (t (append f (reverse b))))))
 
   ;; Strict HTML5 timer priority comparison: earlier `due-ms`, then lower registration `id`.
   (def- timer-less? ((a TimerTaskV18) (b TimerTaskV18)) -> bool
@@ -141,54 +134,32 @@
                           (observers (list d18/MutObsV18)) (storage d18/StorageIsoV18) (logs (list str))
                           (nav-seq i64) (realm-inc i64) (realm-gen i64) (queued-bytes i64)) -> EventLoopV18
     (let ((ti (if (null timers) (cons (map) (th-empty)) (build-timers-init timers (map) (th-empty)))))
-      (EvLoop18 now-ms next-id steps-used nav-fuel-used terminated nesting-depth
-                (make-strqueuev18 micros nil (len micros)) (car ti) (cdr ti)
-                (make-strqueuev18 rafs nil (len rafs))
-                observers (len observers) storage logs nav-seq realm-inc realm-gen queued-bytes)))
+      (make-evloop now-ms next-id steps-used nav-fuel-used terminated nesting-depth
+        (make-evwork (make-strqueuev18 micros nil (len micros)) (car ti) (cdr ti) (make-strqueuev18 rafs nil (len rafs))
+          observers (len observers) queued-bytes)
+        (make-evbind storage logs nav-seq realm-inc realm-gen))))
 
-  ;; Polymorphic predicate returning true iff `x` is an EventLoopV18 value.
-  (def (eventloopv18-p a) ((x a)) -> bool (evloop18-p x))
-
-  ;; Current monotonic virtual clock in milliseconds.
-  (def eventloopv18-now-ms ((ev EventLoopV18)) -> i64 (match ev ((EvLoop18 v _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _) v)))
-  ;; Next monotonic timer/observer ID.
-  (def eventloopv18-next-id ((ev EventLoopV18)) -> i64 (match ev ((EvLoop18 _ v _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _) v)))
-  ;; Drain steps executed in the current turn.
-  (def eventloopv18-steps-used ((ev EventLoopV18)) -> i64 (match ev ((EvLoop18 _ _ v _ _ _ _ _ _ _ _ _ _ _ _ _ _ _) v)))
-  ;; Cumulative navigation fuel consumed.
-  (def eventloopv18-nav-fuel-used ((ev EventLoopV18)) -> i64 (match ev ((EvLoop18 _ _ _ v _ _ _ _ _ _ _ _ _ _ _ _ _ _) v)))
-  ;; Permanent StepFatal termination latch.
-  (def eventloopv18-terminated ((ev EventLoopV18)) -> bool (match ev ((EvLoop18 _ _ _ _ v _ _ _ _ _ _ _ _ _ _ _ _ _) v)))
-  ;; Active HTML5 timer nesting depth.
-  (def eventloopv18-nesting-depth ((ev EventLoopV18)) -> i64 (match ev ((EvLoop18 _ _ _ _ _ v _ _ _ _ _ _ _ _ _ _ _ _) v)))
-  ;; Pending microtask sources in FIFO order.
-  (def- eventloopv18-micros ((ev EventLoopV18)) -> (list str) (match ev ((EvLoop18 _ _ _ _ _ _ q _ _ _ _ _ _ _ _ _ _ _) (sq-to-list q))))
-  ;; Active scheduled timers in ascending registration ID order.
+  ;; Current monotonic virtual clock in milliseconds, next timer/observer ID, drain steps executed in the current turn,
+  ;; cumulative navigation fuel, permanent StepFatal termination latch, and active HTML5 timer nesting depth.
+  (def eventloopv18-now-ms ((ev EventLoopV18)) -> i64 (evloop-now ev))
+  (def eventloopv18-next-id ((ev EventLoopV18)) -> i64 (evloop-nid ev))
+  (def eventloopv18-steps-used ((ev EventLoopV18)) -> i64 (evloop-steps ev))
+  (def eventloopv18-nav-fuel-used ((ev EventLoopV18)) -> i64 (evloop-fuel ev))
+  (def eventloopv18-terminated ((ev EventLoopV18)) -> bool (evloop-term ev))
+  (def eventloopv18-nesting-depth ((ev EventLoopV18)) -> i64 (evloop-nest ev))
+  ;; Active scheduled timers in ascending registration ID order, observers in registration order, the bound storage
+  ;; handle, and total queued task bytes across microtasks, timers, rAFs, and observer records.
   (def eventloopv18-timers ((ev EventLoopV18)) -> (list TimerTaskV18)
-    (match ev ((EvLoop18 _ _ _ _ _ _ _ ta _ _ _ _ _ _ _ _ _ _)
-               (if (fx= (len ta) 0) nil (collect-timers-ord ta (map-keys ta) nil)))))
-  ;; Pending rAF callback sources in FIFO order.
-  (def- eventloopv18-rafs ((ev EventLoopV18)) -> (list str) (match ev ((EvLoop18 _ _ _ _ _ _ _ _ _ q _ _ _ _ _ _ _ _) (sq-to-list q))))
-  ;; Registered MutationObservers in registration order.
-  (def eventloopv18-observers ((ev EventLoopV18)) -> (list d18/MutObsV18) (match ev ((EvLoop18 _ _ _ _ _ _ _ _ _ _ v _ _ _ _ _ _ _) v)))
-  ;; Origin-isolated storage handle bound to this event loop.
-  (def eventloopv18-storage ((ev EventLoopV18)) -> d18/StorageIsoV18 (match ev ((EvLoop18 _ _ _ _ _ _ _ _ _ _ _ _ v _ _ _ _ _) v)))
-  ;; Retained event loop log lines.
-  (def- eventloopv18-logs ((ev EventLoopV18)) -> (list str) (match ev ((EvLoop18 _ _ _ _ _ _ _ _ _ _ _ _ _ v _ _ _ _) v)))
-  ;; Bound navigation sequence fence.
-  (def- eventloopv18-nav-seq ((ev EventLoopV18)) -> i64 (match ev ((EvLoop18 _ _ _ _ _ _ _ _ _ _ _ _ _ _ v _ _ _) v)))
-  ;; Bound realm incarnation fence.
-  (def- eventloopv18-realm-inc ((ev EventLoopV18)) -> i64 (match ev ((EvLoop18 _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ v _ _) v)))
-  ;; Bound realm generation fence.
-  (def- eventloopv18-realm-gen ((ev EventLoopV18)) -> i64 (match ev ((EvLoop18 _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ v _) v)))
-  ;; Total queued task bytes across microtasks, timers, rAFs, and observer records.
-  (def eventloopv18-queued-bytes ((ev EventLoopV18)) -> i64 (match ev ((EvLoop18 _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ v) v)))
+    (let ((ta (ev-ta ev))) (if (fx= (len ta) 0) nil (collect-timers-ord ta (map-keys ta) nil))))
+  (def eventloopv18-observers ((ev EventLoopV18)) -> (list d18/MutObsV18) (evwork-obs (evloop-work ev)))
+  (def eventloopv18-storage ((ev EventLoopV18)) -> d18/StorageIsoV18 (evbind-storage (evloop-bind ev)))
+  (def eventloopv18-queued-bytes ((ev EventLoopV18)) -> i64 (evwork-qb (evloop-work ev)))
 
   ;; Create a new EventLoopV18 bound to an origin partition and navigation/incarnation/generation fence.
   (def v18-sched-new-bound ((top-site str) (origin str) (priv bool) (sess bool)
                             (nav-seq i64) (realm-inc i64) (realm-gen i64)) -> EventLoopV18
-    (EvLoop18 0 1 0 0 nil 0 (sq-empty) (map) (th-empty) (sq-empty) nil 0
-              (d18/v18-storage-new top-site origin priv sess) nil nav-seq realm-inc realm-gen 0))
+    (make-evloop 0 1 0 0 nil 0 (no-work)
+      (make-evbind (d18/v18-storage-new top-site origin priv sess) nil nav-seq realm-inc realm-gen)))
 
   ;; Create a new unbound EventLoopV18 for an origin partition.
   (def v18-sched-new ((top-site str) (origin str) (priv bool) (sess bool)) -> EventLoopV18
@@ -229,31 +200,39 @@
                   0 0 0 0 0
                   0 0 0 1 0) 1))))
 
-  ;; Update EventLoopV18 core queue and byte fields in O(1), clamping negative queued-bytes to 0.
-  (def- ev-upd-q ((ev EventLoopV18) (now i64) (nid i64) (steps i64) (fuel i64) (term bool) (nest i64)
-                  (ms StrQueueV18) (ta (map i64 TimerTaskV18)) (th TimerHeapV18) (rs StrQueueV18)
-                  (obs (list d18/MutObsV18)) (olen i64) (qb i64)) -> EventLoopV18
-    (match ev
-      ((EvLoop18 _ _ _ _ _ _ _ _ _ _ _ _ st logs nseq rinc rgen _)
-       (EvLoop18 now nid steps fuel term nest ms ta th rs obs olen st logs nseq rinc rgen
-                 (if (fx< qb 0) 0 qb)))))
+  ;; `ev` with new counters and pending work, keeping its identity.
+  (def- ev-set ((ev EventLoopV18) (now i64) (nid i64) (steps i64) (fuel i64) (term bool) (nest i64) (w EvWork)) -> EventLoopV18
+    (make-evloop now nid steps fuel term nest w (evloop-bind ev)))
+  ;; `ev` with pending work `w`, and `ev` with cumulative navigation fuel `fuel`.
+  (def- ev-work ((ev EventLoopV18) (w EvWork)) -> EventLoopV18
+    (ev-set ev (evloop-now ev) (evloop-nid ev) (evloop-steps ev) (evloop-fuel ev) (evloop-term ev) (evloop-nest ev) w))
+  (def- ev-fuel ((ev EventLoopV18) (fuel i64)) -> EventLoopV18
+    (ev-set ev (evloop-now ev) (evloop-nid ev) (evloop-steps ev) fuel (evloop-term ev) (evloop-nest ev) (ev-w ev)))
+  ;; `ev` with pending work `w` after allocating its next timer/observer ID.
+  (def- ev-next-id ((ev EventLoopV18) (w EvWork)) -> EventLoopV18
+    (ev-set ev (evloop-now ev) (fx+ (evloop-nid ev) 1) (evloop-steps ev) (evloop-fuel ev) (evloop-term ev) (evloop-nest ev) w))
+  ;; `ev` with step count, nesting depth and pending work replaced (one drain step).
+  (def- ev-turn ((ev EventLoopV18) (steps i64) (nest i64) (w EvWork)) -> EventLoopV18
+    (ev-set ev (evloop-now ev) (evloop-nid ev) steps (evloop-fuel ev) (evloop-term ev) nest w))
+  ;; Pending work with the byte total clamped at zero, with only its timers, queues or observers replaced, and with no work.
+  (def- work ((ms StrQueueV18) (ta (map i64 TimerTaskV18)) (th TimerHeapV18) (rs StrQueueV18)
+              (obs (list d18/MutObsV18)) (olen i64) (qb i64)) -> EvWork
+    (make-evwork ms ta th rs obs olen (if (fx< qb 0) 0 qb)))
+  (def- work-timers ((w EvWork) (ta (map i64 TimerTaskV18)) (th TimerHeapV18) (qb i64)) -> EvWork
+    (work (evwork-ms w) ta th (evwork-rs w) (evwork-obs w) (evwork-olen w) qb))
+  (def- work-queues ((w EvWork) (ms StrQueueV18) (rs StrQueueV18) (qb i64)) -> EvWork
+    (work ms (evwork-ta w) (evwork-th w) rs (evwork-obs w) (evwork-olen w) qb))
+  (def- work-obs ((w EvWork) (obs (list d18/MutObsV18)) (olen i64) (qb i64)) -> EvWork
+    (work (evwork-ms w) (evwork-ta w) (evwork-th w) (evwork-rs w) obs olen qb))
+  (def- no-work () -> EvWork (make-evwork (sq-empty) (map) (th-empty) (sq-empty) nil 0 0))
 
-  ;; Return internal microtask Okasaki queue in O(1).
-  (def- ev-ms ((ev EventLoopV18)) -> StrQueueV18 (match ev ((EvLoop18 _ _ _ _ _ _ q _ _ _ _ _ _ _ _ _ _ _) q)))
-  ;; Return internal active timer map in O(1).
-  (def- ev-ta ((ev EventLoopV18)) -> (map i64 TimerTaskV18) (match ev ((EvLoop18 _ _ _ _ _ _ _ ta _ _ _ _ _ _ _ _ _ _) ta)))
-  ;; Return internal timer min-heap in O(1).
-  (def- ev-th ((ev EventLoopV18)) -> TimerHeapV18 (match ev ((EvLoop18 _ _ _ _ _ _ _ _ th _ _ _ _ _ _ _ _ _) th)))
-  ;; Return internal rAF Okasaki queue in O(1).
-  (def- ev-rs ((ev EventLoopV18)) -> StrQueueV18 (match ev ((EvLoop18 _ _ _ _ _ _ _ _ _ q _ _ _ _ _ _ _ _) q)))
-  ;; Return tracked observer count in O(1).
-  (def- ev-olen ((ev EventLoopV18)) -> i64 (match ev ((EvLoop18 _ _ _ _ _ _ _ _ _ _ _ ol _ _ _ _ _ _) ol)))
-
-  ;; Update EventLoopV18 core fields while preserving existing queued-bytes.
-  (def- ev-upd ((ev EventLoopV18) (now i64) (nid i64) (steps i64) (fuel i64) (term bool) (nest i64)
-                (ms StrQueueV18) (ta (map i64 TimerTaskV18)) (th TimerHeapV18) (rs StrQueueV18)
-                (obs (list d18/MutObsV18)) (olen i64)) -> EventLoopV18
-    (ev-upd-q ev now nid steps fuel term nest ms ta th rs obs olen (eventloopv18-queued-bytes ev)))
+  ;; O(1) readers of the pending work (`ev-w` drops a negative byte total that a caller-built loop may carry).
+  (def- ev-w ((ev EventLoopV18)) -> EvWork
+    (let ((w (evloop-work ev))) (if (fx< (evwork-qb w) 0) (work-timers w (evwork-ta w) (evwork-th w) 0) w)))
+  (def- ev-ms ((ev EventLoopV18)) -> StrQueueV18 (evwork-ms (evloop-work ev)))
+  (def- ev-ta ((ev EventLoopV18)) -> (map i64 TimerTaskV18) (evwork-ta (evloop-work ev)))
+  (def- ev-rs ((ev EventLoopV18)) -> StrQueueV18 (evwork-rs (evloop-work ev)))
+  (def- ev-olen ((ev EventLoopV18)) -> i64 (evwork-olen (evloop-work ev)))
 
   ;; Check whether adding `add` bytes stays within single-task and aggregate queued-byte caps.
   (def- charge-qb-ok? ((ev EventLoopV18) (add i64)) -> bool
@@ -269,10 +248,7 @@
               (not (sched-gate-ok? ev (fx+ (strqueuev18-qlen ms) 1) (len (ev-ta ev))
                      (strqueuev18-qlen (ev-rs ev)) (ev-olen ev) 4 (eventloopv18-steps-used ev))))
         (res/Err "ERR_QUOTA: microtask queue cap (128), byte cap (256 KiB), or fuel budget exceeded")
-        (res/Ok (ev-upd-q ev (eventloopv18-now-ms ev) (eventloopv18-next-id ev) (eventloopv18-steps-used ev)
-                  (eventloopv18-nav-fuel-used ev) (eventloopv18-terminated ev) (eventloopv18-nesting-depth ev)
-                  (sq-push ms src) (ev-ta ev) (ev-th ev) (ev-rs ev) (eventloopv18-observers ev) (ev-olen ev)
-                  (fx+ (eventloopv18-queued-bytes ev) sl))))))
+        (res/Ok (ev-work ev (work-queues (evloop-work ev) (sq-push ms src) (ev-rs ev) (fx+ (eventloopv18-queued-bytes ev) sl)))))))
 
   ;; Schedule timer in O(log N) with clamped delay `[0, 86,400,000]` and HTML5 4 ms floor on BOTH delay & repeating interval when `nesting > 5`.
   (def v18-sched-set-timeout ((ev EventLoopV18) (src str) (delay-ms i64) (interval-ms i64))
@@ -291,13 +267,9 @@
                      (strqueuev18-qlen (ev-rs ev)) (ev-olen ev) d (eventloopv18-steps-used ev))))
         (res/Err "ERR_QUOTA: timer queue cap (64), byte cap (256 KiB), ID cap, or fuel budget exceeded")
         (let ((task (make-timertaskv18 tid (sat-add-nonneg (eventloopv18-now-ms ev) d) iv src nil nest
-                      (eventloopv18-nav-seq ev) (eventloopv18-realm-inc ev))))
+                      (evbind-nav-seq (evloop-bind ev)) (evbind-realm-inc (evloop-bind ev)))))
           (res/Ok (cons tid
-                    (ev-upd-q ev (eventloopv18-now-ms ev) (fx+ tid 1) (eventloopv18-steps-used ev)
-                      (eventloopv18-nav-fuel-used ev) (eventloopv18-terminated ev) (eventloopv18-nesting-depth ev)
-                      (ev-ms ev) (put ta tid task) (th-push (ev-th ev) task) (ev-rs ev)
-                      (eventloopv18-observers ev) (ev-olen ev)
-                      (fx+ (eventloopv18-queued-bytes ev) sl))))))))
+                    (ev-next-id ev (work-timers (evloop-work ev) (put ta tid task) (th-push (evwork-th (evloop-work ev)) task) (fx+ (eventloopv18-queued-bytes ev) sl)))))))))
 
   ;; Cancel timer `tid` in O(1) amortized via active-map deletion and bounded lazy heap compaction.
   (def v18-sched-clear-timer ((ev EventLoopV18) (tid i64)) -> EventLoopV18
@@ -306,12 +278,9 @@
         ev
         (let* ((freed (len (timertaskv18-src (get ta tid))))
                (ta1 (del ta tid))
-               (th0 (ev-th ev))
+               (th0 (evwork-th (evloop-work ev)))
                (th1 (if (fx> (timerheapv18-sz th0) (fx* 2 (fx+ (len ta1) 16))) (th-rebuild ta1) th0)))
-          (ev-upd-q ev (eventloopv18-now-ms ev) (eventloopv18-next-id ev) (eventloopv18-steps-used ev)
-            (eventloopv18-nav-fuel-used ev) (eventloopv18-terminated ev) (eventloopv18-nesting-depth ev)
-            (ev-ms ev) ta1 th1 (ev-rs ev) (eventloopv18-observers ev) (ev-olen ev)
-            (fx- (eventloopv18-queued-bytes ev) freed))))))
+          (ev-work ev (work-timers (evloop-work ev) ta1 th1 (fx- (eventloopv18-queued-bytes ev) freed)))))))
 
   ;; Enqueue a requestAnimationFrame callback in O(1) while enforcing queue, byte, and fuel caps.
   (def v18-sched-enqueue-raf ((ev EventLoopV18) (src str)) -> (res/Result EventLoopV18 str)
@@ -320,10 +289,7 @@
               (not (sched-gate-ok? ev (strqueuev18-qlen (ev-ms ev)) (len (ev-ta ev))
                      (fx+ (strqueuev18-qlen rs) 1) (ev-olen ev) 4 (eventloopv18-steps-used ev))))
         (res/Err "ERR_QUOTA: rAF queue cap (16), byte cap (256 KiB), or fuel budget exceeded")
-        (res/Ok (ev-upd-q ev (eventloopv18-now-ms ev) (eventloopv18-next-id ev) (eventloopv18-steps-used ev)
-                  (eventloopv18-nav-fuel-used ev) (eventloopv18-terminated ev) (eventloopv18-nesting-depth ev)
-                  (ev-ms ev) (ev-ta ev) (ev-th ev) (sq-push rs src) (eventloopv18-observers ev) (ev-olen ev)
-                  (fx+ (eventloopv18-queued-bytes ev) sl))))))
+        (res/Ok (ev-work ev (work-queues (evloop-work ev) (ev-ms ev) (sq-push rs src) (fx+ (eventloopv18-queued-bytes ev) sl)))))))
 
   ;; Register a MutationObserver (cap <= 16) while tracking observer count in O(1).
   (def v18-sched-add-observer ((ev EventLoopV18) (target str) (cb str) (attrs bool) (child-list bool) (subtree bool))
@@ -337,11 +303,8 @@
               (not (sched-gate-ok? ev (strqueuev18-qlen (ev-ms ev)) (len (ev-ta ev))
                      (strqueuev18-qlen (ev-rs ev)) (fx+ ol 1) 4 (eventloopv18-steps-used ev))))
         (res/Err "ERR_QUOTA: MutationObserver cap (16), byte cap (256 KiB), ID cap, or fuel budget exceeded")
-        (res/Ok (ev-upd-q ev (eventloopv18-now-ms ev) (fx+ nid 1) (eventloopv18-steps-used ev)
-                  (eventloopv18-nav-fuel-used ev) (eventloopv18-terminated ev) (eventloopv18-nesting-depth ev)
-                  (ev-ms ev) (ev-ta ev) (ev-th ev) (ev-rs ev)
-                  (append obs (list (d18/v18-mut-obs-new nid target cb attrs child-list subtree))) (fx+ ol 1)
-                  (fx+ (eventloopv18-queued-bytes ev) bl))))))
+        (res/Ok (ev-next-id ev
+                  (work-obs (evloop-work ev) (append obs (list (d18/v18-mut-obs-new nid target cb attrs child-list subtree))) (fx+ ol 1) (fx+ (eventloopv18-queued-bytes ev) bl)))))))
 
   ;; Subtree ancestry check: matches exact target, explicit ancestor list, or path-prefixed descendant (`obs + "/..."`).
   (def- mut-target-matches? ((obs-t str) (rec-t str) (anc (list str)) (subtree bool)) -> bool
@@ -373,9 +336,7 @@
         ev
         (let* ((rec (d18/make-mutrecordv18 kind target attr old-val))
                (nr (notify-obs-go (eventloopv18-observers ev) rec ancestors rbytes (eventloopv18-queued-bytes ev) nil)))
-          (ev-upd-q ev (eventloopv18-now-ms ev) (eventloopv18-next-id ev) (eventloopv18-steps-used ev)
-            (eventloopv18-nav-fuel-used ev) (eventloopv18-terminated ev) (eventloopv18-nesting-depth ev)
-            (ev-ms ev) (ev-ta ev) (ev-th ev) (ev-rs ev) (car nr) (ev-olen ev) (cdr nr))))))
+          (ev-work ev (work-obs (evloop-work ev) (car nr) (ev-olen ev) (cdr nr)))))))
 
   (def v18-sched-notify-mutation ((ev EventLoopV18) (kind str) (target str) (attr str) (old-val str)) -> EventLoopV18
     (v18-sched-notify-mutation-in ev kind target nil attr old-val))
@@ -383,17 +344,14 @@
   ;; Advance monotonic virtual clock by clamped `delta-ms in [0, 86,400,000]`, saturating at 2^60 - 1.
   (def v18-sched-advance-ms ((ev EventLoopV18) (delta-ms i64)) -> EventLoopV18
     (let ((d (_cu/clampi delta-ms 0 (V18-MAX-DELAY-MS))))
-      (ev-upd ev (sat-add-nonneg (eventloopv18-now-ms ev) d) (eventloopv18-next-id ev) (eventloopv18-steps-used ev)
-        (eventloopv18-nav-fuel-used ev) (eventloopv18-terminated ev) (eventloopv18-nesting-depth ev)
-        (ev-ms ev) (ev-ta ev) (ev-th ev) (ev-rs ev) (eventloopv18-observers ev) (ev-olen ev))))
+      (ev-set ev (sat-add-nonneg (evloop-now ev) d) (evloop-nid ev) (evloop-steps ev) (evloop-fuel ev) (evloop-term ev) (evloop-nest ev) (ev-w ev))))
 
   ;; Mark an EventLoopV18 permanently halted (`terminated = t`) while charging cumulative navigation fuel
   ;; (and clearing all pending queues + queued-bytes so no further callbacks can ever fire on a fatal/stale realm).
   (def- halt-ev ((ev EventLoopV18) (charge i64)) -> EventLoopV18
     (let* ((used (sat-add-nonneg (eventloopv18-nav-fuel-used ev) charge))
            (capped (if (fx> used (V18-NAV-FUEL-BUDGET)) (V18-NAV-FUEL-BUDGET) used)))
-      (ev-upd-q ev (eventloopv18-now-ms ev) (eventloopv18-next-id ev) (eventloopv18-steps-used ev)
-        capped t (eventloopv18-nesting-depth ev) (sq-empty) (map) (th-empty) (sq-empty) nil 0 0)))
+      (ev-set ev (evloop-now ev) (evloop-nid ev) (evloop-steps ev) capped t (evloop-nest ev) (no-work))))
 
   ;; Verify realm origin matches event loop's bound origin when the realm carries an explicit origin.
   (def- realm-origin-ok? ((ev EventLoopV18) (realm vm/JsRealm)) -> bool
@@ -421,11 +379,7 @@
             (match (vm/js-exec-source js5 realm lims)
               ((res/Err e) (res/Err (cons (halt-ev ev (V18-TURN-FUEL-COST)) e)))
               ((res/Ok pr)
-               (res/Ok (cons (ev-upd ev (eventloopv18-now-ms ev) (eventloopv18-next-id ev)
-                               (eventloopv18-steps-used ev) next-used (eventloopv18-terminated ev)
-                               (eventloopv18-nesting-depth ev)
-                               (ev-ms ev) (ev-ta ev) (ev-th ev) (ev-rs ev)
-                               (eventloopv18-observers ev) (ev-olen ev))
+               (res/Ok (cons (ev-fuel ev next-used)
                              (cdr pr)))))))))))
 
   (struct MutFlushRes (ev EventLoopV18) (obs (list d18/MutObsV18)) (realm vm/JsRealm) (steps i64))
@@ -453,10 +407,7 @@
            (res/Err (cons (halt-ev ev (V18-TURN-FUEL-COST)) "ERR_FUEL: V18 event loop 128-step drain budget exceeded")))
           (t
            (let* ((freed (sum-mut-rec-bytes recs 0))
-                  (ev-f (ev-upd-q ev (eventloopv18-now-ms ev) (eventloopv18-next-id ev) (eventloopv18-steps-used ev)
-                          (eventloopv18-nav-fuel-used ev) (eventloopv18-terminated ev) (eventloopv18-nesting-depth ev)
-                          (ev-ms ev) (ev-ta ev) (ev-th ev) (ev-rs ev)
-                          (eventloopv18-observers ev) (ev-olen ev) (fx- (eventloopv18-queued-bytes ev) freed))))
+                  (ev-f (ev-work ev (work-obs (evloop-work ev) (eventloopv18-observers ev) (ev-olen ev) (fx- (eventloopv18-queued-bytes ev) freed)))))
              (match (exec-one-js ev-f (d18/mutobsv18-cb o1) realm lims)
                ((res/Err e) (res/Err e))
                ((res/Ok pr) (flush-mut-obs (car pr) (cdr obs) (cdr pr) lims (fx+ steps 1) (cons o1 acc))))))))))
@@ -486,104 +437,73 @@
                  (vec top (put ta tid t2) (th-push th1 t2)))
                (vec top (del ta tid) th1))))))))
 
+  ;; Halt a loop whose next ready callback would exceed the per-drain step cap.
+  (def- step-cap-err ((ev EventLoopV18)) -> (res/Result (pair EventLoopV18 vm/JsRealm) (pair EventLoopV18 str))
+    (res/Err (cons (halt-ev ev (V18-TURN-FUEL-COST)) "ERR_FUEL: V18 event loop 128-step drain cap reached")))
+
   ;; Deterministic bounded drain: microtasks -> MutationObservers -> due timers -> rAF.
   ;; Checks budget only when another callback is actually ready (so exactly 128 callbacks drain cleanly without StepFatal).
   (def- drain-go ((ev EventLoopV18) (realm vm/JsRealm) (lims lim/BrowserLimits) (run-raf? bool))
       -> (res/Result (pair EventLoopV18 vm/JsRealm) (pair EventLoopV18 str))
-    (let ((steps (eventloopv18-steps-used ev))
-          (ms0 (ev-ms ev)))
+    (let* ((steps (evloop-steps ev)) (w (ev-w ev)) (ms0 (evwork-ms w)))
       (cond
-        ((eventloopv18-terminated ev)
-         (res/Err (cons ev "ERR_TERMINATED: realm permanently halted")))
+        ((evloop-term ev) (res/Err (cons ev "ERR_TERMINATED: realm permanently halted")))
         ((fx> (strqueuev18-qlen ms0) 0)
-         (if (fx>= steps (V18-MAX-DRAIN-STEPS))
-           (res/Err (cons (halt-ev ev (V18-TURN-FUEL-COST)) "ERR_FUEL: V18 event loop 128-step drain cap reached"))
-           (let* ((mp (sq-pop ms0))
-                  (m (car mp))
-                  (ms1 (cdr mp)))
+         (if (fx>= steps (V18-MAX-DRAIN-STEPS)) (step-cap-err ev)
+           (let* ((mp (sq-pop ms0)) (m (car mp)))
              (if (null m)
-               (drain-go (ev-upd ev (eventloopv18-now-ms ev) (eventloopv18-next-id ev) steps
-                           (eventloopv18-nav-fuel-used ev) (eventloopv18-terminated ev) (eventloopv18-nesting-depth ev)
-                           ms1 (ev-ta ev) (ev-th ev) (ev-rs ev) (eventloopv18-observers ev) (ev-olen ev))
-                         realm lims run-raf?)
-               (let ((ev1 (ev-upd-q ev (eventloopv18-now-ms ev) (eventloopv18-next-id ev) (fx+ steps 1)
-                            (eventloopv18-nav-fuel-used ev) (eventloopv18-terminated ev) (eventloopv18-nesting-depth ev)
-                            ms1 (ev-ta ev) (ev-th ev) (ev-rs ev)
-                            (eventloopv18-observers ev) (ev-olen ev) (fx- (eventloopv18-queued-bytes ev) (len m)))))
-                 (match (exec-one-js ev1 m realm lims)
-                   ((res/Err e) (res/Err e))
-                   ((res/Ok pr) (drain-go (car pr) (cdr pr) lims run-raf?))))))))
+               (drain-go (ev-work ev (work-queues w (cdr mp) (evwork-rs w) (evwork-qb w))) realm lims run-raf?)
+               (match (exec-one-js (ev-turn ev (fx+ steps 1) (evloop-nest ev)
+                                     (work-queues w (cdr mp) (evwork-rs w) (fx- (evwork-qb w) (len m)))) m realm lims)
+                 ((res/Err e) (res/Err e))
+                 ((res/Ok pr) (drain-go (car pr) (cdr pr) lims run-raf?)))))))
         (t
-         (match (flush-mut-obs ev (eventloopv18-observers ev) realm lims steps nil)
+         (match (flush-mut-obs ev (evwork-obs w) realm lims steps nil)
            ((res/Err e) (res/Err e))
            ((res/Ok mf)
-            (let* ((ev-m (mutflushres-ev mf)) (obs1 (mutflushres-obs mf))
-                   (r1 (mutflushres-realm mf)) (st1 (mutflushres-steps mf))
-                   (ev2 (ev-upd ev-m (eventloopv18-now-ms ev-m) (eventloopv18-next-id ev-m) st1
-                          (eventloopv18-nav-fuel-used ev-m) (eventloopv18-terminated ev-m) (eventloopv18-nesting-depth ev-m)
-                          (ev-ms ev-m) (ev-ta ev-m) (ev-th ev-m) (ev-rs ev-m) obs1 (ev-olen ev-m)))
-                   (pt (pop-ready-timer (ev-ta ev2) (ev-th ev2) (eventloopv18-now-ms ev2)))
-                   (tk (at pt 0))
-                   (rs2 (ev-rs ev2)))
+            (let* ((em (mutflushres-ev mf)) (r1 (mutflushres-realm mf)) (st1 (mutflushres-steps mf)) (wm (ev-w em)) (qb (evwork-qb wm))
+                   (ev2 (ev-turn em st1 (evloop-nest em) wm)) ;; Halts below report the observer callbacks too.
+                   (pt (pop-ready-timer (evwork-ta wm) (evwork-th wm) (evloop-now ev2))) (tk (at pt 0))
+                   (w2 (work-timers (work-obs wm (mutflushres-obs mf) (evwork-olen wm) qb) (at pt 1) (at pt 2) qb))
+                   (rs2 (evwork-rs w2)))
               (cond
                 ((not (null tk))
                  (cond
-                   ((or (not (fx= (timertaskv18-nav-seq tk) (eventloopv18-nav-seq ev2)))
-                        (not (fx= (timertaskv18-realm-inc tk) (eventloopv18-realm-inc ev2))))
+                   ((or (not (fx= (timertaskv18-nav-seq tk) (evbind-nav-seq (evloop-bind ev2))))
+                        (not (fx= (timertaskv18-realm-inc tk) (evbind-realm-inc (evloop-bind ev2)))))
                     (res/Err (cons (halt-ev ev2 0) "ERR_STALE_REALM: timer task nav/incarnation mismatch")))
-                   ((fx>= st1 (V18-MAX-DRAIN-STEPS))
-                    (res/Err (cons (halt-ev ev2 (V18-TURN-FUEL-COST)) "ERR_FUEL: V18 event loop 128-step drain cap reached")))
+                   ((fx>= st1 (V18-MAX-DRAIN-STEPS)) (step-cap-err ev2))
                    (t
-                    (let* ((rearmed? (fx> (timertaskv18-interval-ms tk) 0))
-                           (qb2 (if rearmed? (eventloopv18-queued-bytes ev2)
-                                  (fx- (eventloopv18-queued-bytes ev2) (len (timertaskv18-src tk)))))
-                           (ev3 (ev-upd-q ev2 (eventloopv18-now-ms ev2) (eventloopv18-next-id ev2) (fx+ st1 1)
-                                  (eventloopv18-nav-fuel-used ev2) (eventloopv18-terminated ev2) (timertaskv18-nesting tk)
-                                  (ev-ms ev2) (at pt 1) (at pt 2) rs2 obs1 (ev-olen ev2) qb2)))
-                      (match (exec-one-js ev3 (timertaskv18-src tk) r1 lims)
+                    (let* ((src (timertaskv18-src tk)) (freed (if (fx> (timertaskv18-interval-ms tk) 0) 0 (len src))))
+                      (match (exec-one-js (ev-turn ev2 (fx+ st1 1) (timertaskv18-nesting tk)
+                                            (work-timers w2 (at pt 1) (at pt 2) (fx- qb freed))) src r1 lims)
                         ((res/Err e) (res/Err e))
                         ((res/Ok pr) (drain-go (car pr) (cdr pr) lims run-raf?)))))))
                 ((and run-raf? (fx> (strqueuev18-qlen rs2) 0))
-                 (if (fx>= st1 (V18-MAX-DRAIN-STEPS))
-                   (res/Err (cons (halt-ev ev2 (V18-TURN-FUEL-COST)) "ERR_FUEL: V18 event loop 128-step drain cap reached"))
-                   (let* ((rp (sq-pop rs2))
-                          (cb (car rp))
-                          (rs3 (cdr rp)))
+                 (if (fx>= st1 (V18-MAX-DRAIN-STEPS)) (step-cap-err ev2)
+                   (let* ((rp (sq-pop rs2)) (cb (car rp)))
                      (if (null cb)
-                       (drain-go (ev-upd ev2 (eventloopv18-now-ms ev2) (eventloopv18-next-id ev2) st1
-                                   (eventloopv18-nav-fuel-used ev2) (eventloopv18-terminated ev2) 0
-                                   (ev-ms ev2) (at pt 1) (at pt 2) rs3 obs1 (ev-olen ev2))
-                                 r1 lims run-raf?)
-                       (let ((ev3 (ev-upd-q ev2 (eventloopv18-now-ms ev2) (eventloopv18-next-id ev2) (fx+ st1 1)
-                                    (eventloopv18-nav-fuel-used ev2) (eventloopv18-terminated ev2) 0
-                                    (ev-ms ev2) (at pt 1) (at pt 2) rs3 obs1 (ev-olen ev2)
-                                    (fx- (eventloopv18-queued-bytes ev2) (len cb)))))
-                         (match (exec-one-js ev3 cb r1 lims)
-                           ((res/Err e) (res/Err e))
-                           ((res/Ok pr) (drain-go (car pr) (cdr pr) lims run-raf?))))))))
+                       (drain-go (ev-turn ev2 st1 0 (work-queues w2 (evwork-ms w2) (cdr rp) qb)) r1 lims run-raf?)
+                       (match (exec-one-js (ev-turn ev2 (fx+ st1 1) 0 (work-queues w2 (evwork-ms w2) (cdr rp) (fx- qb (len cb)))) cb r1 lims)
+                         ((res/Err e) (res/Err e))
+                         ((res/Ok pr) (drain-go (car pr) (cdr pr) lims run-raf?)))))))
                 ;; Reset `nesting-depth` back to 0 when the turn finishes so subsequent top-level turns do not inherit timer nesting.
-                (t (res/Ok (cons (ev-upd ev2 (eventloopv18-now-ms ev2) (eventloopv18-next-id ev2) st1
-                                   (eventloopv18-nav-fuel-used ev2) (eventloopv18-terminated ev2) 0
-                                   (ev-ms ev2) (at pt 1) (at pt 2) rs2 obs1 (ev-olen ev2))
-                                 r1)))))))))))
+                (t (res/Ok (cons (ev-turn ev2 st1 0 w2) r1)))))))))))
 
   ;; Drain pending microtasks, MutationObservers, due timers, and (when `run-raf?`) queued rAF callbacks.
   (def v18-sched-drain ((ev EventLoopV18) (realm vm/JsRealm) (lims lim/BrowserLimits) (run-raf? bool))
       -> (res/Result (pair EventLoopV18 vm/JsRealm) (pair EventLoopV18 str))
     (if (not (realm-origin-ok? ev realm))
       (res/Err (cons (halt-ev ev 0) "ERR_STALE_REALM: event loop origin does not match JsRealm origin"))
-      (let ((ev0 (ev-upd ev (eventloopv18-now-ms ev) (eventloopv18-next-id ev) 0
-                   (eventloopv18-nav-fuel-used ev) (eventloopv18-terminated ev) (eventloopv18-nesting-depth ev)
-                   (ev-ms ev) (ev-ta ev) (ev-th ev) (ev-rs ev) (eventloopv18-observers ev) (ev-olen ev))))
-        (drain-go ev0 realm (lim/browser-clamp-limits lims) run-raf?))))
+      (drain-go (ev-turn ev 0 (evloop-nest ev) (ev-w ev)) realm (lim/browser-clamp-limits lims) run-raf?)))
 
   ;; Navigation/incarnation/generation-fenced drain (fails closed and clears queues on any mismatch).
   (def v18-sched-drain-fenced ((ev EventLoopV18) (realm vm/JsRealm) (lims lim/BrowserLimits) (run-raf? bool)
                                (exp-nav i64) (exp-inc i64) (exp-gen i64))
       -> (res/Result (pair EventLoopV18 vm/JsRealm) (pair EventLoopV18 str))
-    (if (or (not (fx= (eventloopv18-nav-seq ev) exp-nav))
-            (not (fx= (eventloopv18-realm-inc ev) exp-inc))
-            (not (fx= (eventloopv18-realm-gen ev) exp-gen)))
+    (if (or (not (fx= (evbind-nav-seq (evloop-bind ev)) exp-nav))
+            (not (fx= (evbind-realm-inc (evloop-bind ev)) exp-inc))
+            (not (fx= (evbind-realm-gen (evloop-bind ev)) exp-gen)))
       (res/Err (cons (halt-ev ev 0) "ERR_STALE_REALM: navigation/incarnation/generation fence mismatch"))
       (v18-sched-drain ev realm lims run-raf?)))
 
@@ -593,14 +513,4 @@
     (let ((cl (lim/browser-clamp-limits lims)))
       (match (exec-one-js ev src realm cl)
         ((res/Err e) (res/Err e))
-        ((res/Ok pr) (v18-sched-drain (car pr) (cdr pr) cl run-raf?)))))
-
-  ;; Navigation/incarnation/generation-fenced eval+drain (fails closed and clears queues on any mismatch).
-  (def- v18-sched-eval-fenced ((ev EventLoopV18) (src str) (realm vm/JsRealm) (lims lim/BrowserLimits) (run-raf? bool)
-                              (exp-nav i64) (exp-inc i64) (exp-gen i64))
-      -> (res/Result (pair EventLoopV18 vm/JsRealm) (pair EventLoopV18 str))
-    (if (or (not (fx= (eventloopv18-nav-seq ev) exp-nav))
-            (not (fx= (eventloopv18-realm-inc ev) exp-inc))
-            (not (fx= (eventloopv18-realm-gen ev) exp-gen)))
-      (res/Err (cons (halt-ev ev 0) "ERR_STALE_REALM: navigation/incarnation/generation fence mismatch"))
-      (v18-sched-eval ev src realm lims run-raf?))))
+        ((res/Ok pr) (v18-sched-drain (car pr) (cdr pr) cl run-raf?))))))

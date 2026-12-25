@@ -1,5 +1,5 @@
 ;;; lib/browser/js_compile_emit.aln -- Lexer and flat-register bytecode emitter/lowering for Legacy JS.
-;;; Pure and statically typed (--caps none --strict-types), no host imports. Shares lexical helpers with `browser.js_builtins`.
+;;; Pure and statically typed (--caps none --strict-types).
 ;;; Produces raw 4-word-per-instruction bytecode buffers consumed and verified by `browser.js_compile`.
 
 (module browser.js_compile_emit
@@ -46,13 +46,21 @@
   (def safe-int? ((v i64)) -> bool
     (and (fx>= v -4503599627370495) (fx<= v 4503599627370495)))
 
-  ;; Internal token representation for fast single-pass bytecode compilation.
+  ;; Token for single-pass bytecode compilation. `kind` is TK-*, or for a symbol its packed little-endian bytes (`sc`);
+  ;; `n` is an integer's value, or an identifier's keyword code (0 for an ordinary name).
   (struct JTok (kind i64) (s str) (n i64))
   (def- TK-EOF () -> i64 0)
   (def- TK-ID () -> i64 1)
   (def- TK-INT () -> i64 2)
   (def- TK-STR () -> i64 3)
-  (def- TK-SYM () -> i64 4)
+  ;; Keyword codes: 1 let, 2 var, 3 while, 4 for, 5 if, 6 document, 7 else, 8 any other reserved name.
+  ;; Code 0 in this table rejects names whose dynamic semantics or exact errors belong to js_vm.
+  (def- kw-code ((nm str)) -> i64
+    (lim/tbl-u8 ";let=01;var=02;while=03;for=04;if=05;document=06;else=07;return=08;throw=08;new=08;this=08;eval=00;Function=00;innerHTML=00;outerHTML=00;insertAdjacentHTML=00;write=00;__proto__=00;constructor=00;prototype=00;function=00;try=00;catch=00;fetch=00;classList=00;addEventListener=00;querySelector=00;querySelectorAll=00;console=00;true=00;false=00;null=00;undefined=00;const=00;" nm))
+  ;; Packed little-endian byte code of symbol literal `s` (1 to 3 bytes), computed at compile time.
+  (defmacro sc (s)
+    (let ((n (len s)))
+      (+ (byte s 0) (if (> n 1) (* 256 (byte s 1)) 0) (if (> n 2) (* 65536 (byte s 2)) 0))))
 
   ;; Internal compiler state (immutable list builders finalized once into flat i64-vec).
   (struct CState
@@ -71,7 +79,7 @@
   ;; Scan non-negative integer digits; returns -1 on float/decimal or overflow.
   (def- scan-int ((s str) (i i64) (n i64) (acc i64)) -> (pair i64 i64)
     (cond
-      ((and (fx< i n) (bi/jdigit? (lim/lim-b-at s i)))
+      ((and (fx< i n) (bi/fg-dig? (lim/lim-b-at s i)))
        (let ((nxt (fx+ (fx* acc 10) (fx- (lim/lim-b-at s i) 48))))
          (if (fx> nxt 4503599627370495)
            (cons -1 0)
@@ -96,19 +104,11 @@
         (let ((c (lim/lim-b-at s i)))
           (cond
             ((bi/jalpha? c)
-             (let* ((e (bi/scan-ident s (fx+ i 1) n))
-                    (nm (sub s i e)))
-               ;; Bail on overlong/forbidden/dynamic identifiers so js_vm produces exact SyntaxError/SecurityError or dynamic semantics.
-               ;; The shortest excluded name is `try`. Skip the lookup for short loop variables.
-               (if (or (fx> (fx- e i) 4096)
-                       (and (fx>= (fx- e i) 3)
-                            (lim/tbl-has?
-                              ";eval;Function;innerHTML;outerHTML;insertAdjacentHTML;write;__proto__;constructor;prototype;function;try;catch;fetch;classList;addEventListener;querySelector;querySelectorAll;console;true;false;null;undefined;const;"
-                              nm)))
-                 nil
-                 (lex-loop s e n (cons (make-jtok (TK-ID) nm 0) acc)))))
-            ((bi/jdigit? c)
-             (if (and (fx= c 48) (fx< (fx+ i 1) n) (bi/jdigit? (lim/lim-b-at s (fx+ i 1))))
+             (let* ((e (bi/scan-ident s (fx+ i 1) n)) (nm (sub s i e)) (kw (if (fx= (fx- e i) 1) -1 (kw-code nm))))
+               (if (or (fx> (fx- e i) 4096) (fx= kw 0)) nil
+                 (lex-loop s e n (cons (make-jtok (TK-ID) nm (if (fx< kw 0) 0 kw)) acc)))))
+            ((bi/fg-dig? c)
+             (if (and (fx= c 48) (fx< (fx+ i 1) n) (bi/fg-dig? (lim/lim-b-at s (fx+ i 1))))
                nil
                (let ((pr (scan-int s i n 0)))
                  (if (fx< (car pr) 0)
@@ -119,45 +119,40 @@
                (if (fx< e 0)
                  nil
                  (lex-loop s (fx+ e 1) n (cons (make-jtok (TK-STR) (sub s (fx+ i 1) e) 0) acc)))))
-            ((and (fx< (fx+ i 1) n) (fx= (lim/lim-b-at s (fx+ i 1)) 61) (fx>= (bytes-find-byte "=!<>" 0 c) 0))
-             (let ((e (fx+ i (if (and (fx< (fx+ i 2) n) (fx= (lim/lim-b-at s (fx+ i 2)) 61) (or (fx= c 61) (fx= c 33))) 3 2))))
-               (lex-loop s e n (cons (make-jtok (TK-SYM) (sub s i e) 0) acc))))
-            ((fx>= (bytes-find-byte "+-*<>=(){};." 0 c) 0)
-             (lex-loop s (fx+ i 1) n (cons (make-jtok (TK-SYM) (sub s i (fx+ i 1)) 0) acc)))
-            (t nil))))))
+            ((fx< (bytes-find-byte "=<>!+-*(){};." 0 c) 0) nil)
+            (t
+             (let* ((eq2 (and (fx< (fx+ i 1) n) (fx= (lim/lim-b-at s (fx+ i 1)) 61) (or (fx= c 33) (and (fx>= c 60) (fx<= c 62)))))
+                    (eq3 (and eq2 (fx< (fx+ i 2) n) (fx= (lim/lim-b-at s (fx+ i 2)) 61) (or (fx= c 61) (fx= c 33)))))
+               (if (and (fx= c 33) (not eq2)) nil
+                 (lex-loop s (fx+ i (cond (eq3 3) (eq2 2) (t 1))) n
+                   (cons (make-jtok (cond (eq3 (fx+ c 4013312)) (eq2 (fx+ c 15616)) (t c)) "" 0) acc))))))))))
 
-  ;; Look ahead without copying the entire compiler state. Offsets are nonnegative constants.
-  (def- peek-tok ((st CState) (offset i64)) -> JTok
-    (let ((ts (cstate-toks st)) (p (fx+ (cstate-pos st) offset)))
+  ;; Token `k` places past the compiler cursor, or TK-EOF past the end.
+  (def- peek ((st CState) (k i64)) -> JTok
+    (let ((ts (cstate-toks st)) (p (fx+ (cstate-pos st) k)))
       (if (fx< p (len ts)) (at ts p) (make-jtok (TK-EOF) "" 0))))
+  (def- cur-tok ((st CState)) -> JTok (peek st 0))
 
-  ;; Current token, or TK-EOF past the end.
-  (def- cur-tok ((st CState)) -> JTok (peek-tok st 0))
-
-  ;; Rebuild the state with a new cursor, register count and status.
-  (def- with-cursor ((st CState) (pos i64) (n-regs i64) (ok bool)) -> CState
-    (make-cstate (cstate-toks st) pos (cstate-var-map st) (cstate-var-list st) (cstate-var-reg-list st) n-regs
-      (cstate-strs st) (cstate-n-strs st) (cstate-ins st) (cstate-n-ins st) ok))
-
-  ;; Rebuild the state with new reversed instruction words, instruction count and status.
-  (def- with-code ((st CState) (ins (list i64)) (n-ins i64) (ok bool)) -> CState
-    (make-cstate (cstate-toks st) (cstate-pos st) (cstate-var-map st) (cstate-var-list st) (cstate-var-reg-list st)
-      (cstate-n-regs st) (cstate-strs st) (cstate-n-strs st) ins n-ins ok))
-
-  ;; Consume an entire matched sequence with just one state update.
-  (def- adv-by ((st CState) (count i64)) -> CState
-    (with-cursor st (fx+ (cstate-pos st) count) (cstate-n-regs st) (cstate-ok st)))
-
-  ;; Consume a single token.
-  (def- adv ((st CState)) -> CState (adv-by st 1))
+  ;; Advance compiler cursor by `k` tokens (`adv` by one).
+  (def- adv-n ((st CState) (k i64)) -> CState
+    (make-cstate (cstate-toks st) (fx+ (cstate-pos st) k) (cstate-var-map st) (cstate-var-list st)
+      (cstate-var-reg-list st) (cstate-n-regs st) (cstate-strs st) (cstate-n-strs st) (cstate-ins st) (cstate-n-ins st) (cstate-ok st)))
+  (def- adv ((st CState)) -> CState (adv-n st 1))
 
   ;; Mark compiler state as failed to trigger AST fallback.
-  (def- fail-c ((st CState)) -> CState (with-cursor st (cstate-pos st) (cstate-n-regs st) nil))
+  (def- fail-c ((st CState)) -> CState
+    (make-cstate (cstate-toks st) (cstate-pos st) (cstate-var-map st) (cstate-var-list st)
+      (cstate-var-reg-list st) (cstate-n-regs st) (cstate-strs st) (cstate-n-strs st) (cstate-ins st) (cstate-n-ins st) nil))
+
+  ;; `st` with instruction words `ins` (reversed) and their instruction count.
+  (def- with-ins ((st CState) (ins (list i64)) (n-ins i64)) -> CState
+    (make-cstate (cstate-toks st) (cstate-pos st) (cstate-var-map st) (cstate-var-list st) (cstate-var-reg-list st)
+      (cstate-n-regs st) (cstate-strs st) (cstate-n-strs st) ins n-ins (cstate-ok st)))
 
   ;; Emit one 4-word instruction; fails closed when n-ins reaches 4096 (prevents unbounded compile blowup).
   (def- emit4 ((st CState) (op i64) (dst i64) (a i64) (b i64)) -> CState
     (if (or (not (cstate-ok st)) (fx>= (cstate-n-ins st) 4096)) (fail-c st)
-      (with-code st (cons b (cons a (cons dst (cons op (cstate-ins st))))) (fx+ (cstate-n-ins st) 1) t)))
+      (with-ins st (cons b (cons a (cons dst (cons op (cstate-ins st))))) (fx+ (cstate-n-ins st) 1))))
 
   ;; Intern a string constant and return (updated-state . string-id).
   (def- intern-str ((st CState) (s str)) -> (pair CState i64)
@@ -167,8 +162,8 @@
 
   ;; Allocate or reuse a register slot for named variable nm (capped at 64 registers).
   (def- alloc-var ((st CState) (nm str)) -> (pair CState i64)
-    (let* ((vm (cstate-var-map st)) (prev (get-or vm nm -1)))
-      (if (fx>= prev 0) (cons st prev)
+    (let ((vm (cstate-var-map st)))
+      (if (has vm nm) (cons st (get vm nm))
         (let ((r (cstate-n-regs st)))
           (if (fx>= r 64) (cons (fail-c st) 0)
             (cons (make-cstate (cstate-toks st) (cstate-pos st) (put vm nm r) (cons nm (cstate-var-list st))
@@ -177,21 +172,21 @@
   ;; Allocate a fresh temporary register slot (capped at 64 registers).
   (def- alloc-tmp ((st CState)) -> (pair CState i64)
     (let ((r (cstate-n-regs st)))
-      (if (fx>= r 64) (cons (fail-c st) 0) (cons (with-cursor st (cstate-pos st) (fx+ r 1) (cstate-ok st)) r))))
+      (if (fx>= r 64) (cons (fail-c st) 0)
+        (cons (make-cstate (cstate-toks st) (cstate-pos st) (cstate-var-map st) (cstate-var-list st) (cstate-var-reg-list st)
+                (fx+ r 1) (cstate-strs st) (cstate-n-strs st) (cstate-ins st) (cstate-n-ins st) (cstate-ok st)) r))))
 
-  ;; Token kind/text predicates and symbol consumer.
-  (def- tok-sym? ((t0 JTok) (s str)) -> bool (and (fx= (jtok-kind t0) (TK-SYM)) (equal (jtok-s t0) s)))
+  ;; Token predicates, statement-end test, register lookup and symbol consumers (`c` is an `sc` code).
   (def- tok-id? ((t0 JTok) (s str)) -> bool (and (fx= (jtok-kind t0) (TK-ID)) (equal (jtok-s t0) s)))
-  (def- expect-sym ((st CState) (s str)) -> CState (if (tok-sym? (cur-tok st) s) (adv st) (fail-c st)))
-
-  ;; A statement may end at `;`, at the closing brace of its block, or at EOF.
-  (def- stmt-end? ((tk JTok)) -> bool
-    (or (tok-sym? tk ";") (tok-sym? tk "}") (fx= (jtok-kind tk) (TK-EOF))))
-
-  ;; Finish a statement: consume an optional semicolon, or fail on trailing tokens.
+  (def- end-tok? ((t0 JTok)) -> bool (let ((k (jtok-kind t0))) (or (fx= k (sc ";")) (fx= k (sc "}")) (fx= k (TK-EOF)))))
+  (def- kw? ((t0 JTok) (k i64)) -> bool (and (fx= (jtok-kind t0) (TK-ID)) (fx= (jtok-n t0) k)))
+  (def- var-reg ((st CState) (t0 JTok)) -> i64
+    (if (fx= (jtok-kind t0) (TK-ID)) (get-or (cstate-var-map st) (jtok-s t0) -1) -1))
+  (def- cur? ((st CState) (c i64)) -> bool (fx= (jtok-kind (cur-tok st)) c))
+  (def- expect-sym ((st CState) (c i64)) -> CState (if (cur? st c) (adv st) (fail-c st)))
+  ;; Consume an optional `;` when the statement ends here; otherwise fail over to js_vm.
   (def- end-stmt ((st CState)) -> CState
-    (let ((tk (cur-tok st)))
-      (cond ((not (stmt-end? tk)) (fail-c st)) ((tok-sym? tk ";") (adv st)) (t st))))
+    (cond ((cur? st (sc ";")) (adv st)) ((end-tok? (cur-tok st)) st) (t (fail-c st))))
 
   ;; Compile primary integer expression into destination register `dst` (depth-capped at 64).
   (def- comp-prim ((st CState) (dst i64) (depth i64)) -> CState
@@ -200,19 +195,13 @@
       (let ((tk (cur-tok st)))
         (cond
           ((fx= (jtok-kind tk) (TK-INT)) (emit4 (adv st) (OP-LOADI) dst (jtok-n tk) 0))
-          ((fx= (jtok-kind tk) (TK-ID))
-           (let ((vr (get-or (cstate-var-map st) (jtok-s tk) -1)))
-             (if (fx>= vr 0)
-               (emit4 (adv st) (OP-MOV) dst vr 0)
-               (fail-c st))))
-          ((tok-sym? tk "(")
-           (let ((st1 (comp-add (adv st) dst (fx+ depth 1))))
-             (expect-sym st1 ")")))
+          ((fx>= (var-reg st tk) 0) (emit4 (adv st) (OP-MOV) dst (var-reg st tk) 0))
+          ((fx= (jtok-kind tk) (sc "(")) (expect-sym (comp-add (adv st) dst (fx+ depth 1)) (sc ")")))
           (t (fail-c st))))))
 
   ;; Compile multiplicative expression (`*`) into `dst`.
   (def- comp-mul-tail ((st CState) (dst i64) (depth i64)) -> CState
-    (if (and (cstate-ok st) (tok-sym? (cur-tok st) "*"))
+    (if (and (cstate-ok st) (cur? st (sc "*")))
       (let* ((pr (alloc-tmp (adv st)))
              (st1 (comp-prim (car pr) (cdr pr) depth))
              (st2 (emit4 st1 (OP-MUL) dst dst (cdr pr))))
@@ -229,11 +218,9 @@
       st
       (let ((tk (cur-tok st)))
         (cond
-          ((or (tok-sym? tk "+") (tok-sym? tk "-"))
-           (let* ((is-add (lim/lim-se? (jtok-s tk) "+"))
-                  (st1 (adv st))
-                  (ntk (cur-tok st1)))
-             (if (and (fx= (jtok-kind ntk) (TK-INT)) (not (tok-sym? (peek-tok st1 1) "*")))
+          ((or (fx= (jtok-kind tk) (sc "+")) (fx= (jtok-kind tk) (sc "-")))
+           (let* ((is-add (fx= (jtok-kind tk) (sc "+"))) (st1 (adv st)) (ntk (cur-tok st1)))
+             (if (and (fx= (jtok-kind ntk) (TK-INT)) (not (fx= (jtok-kind (peek st1 1)) (sc "*"))))
                (let ((imm (if is-add (jtok-n ntk) (fx- 0 (jtok-n ntk)))))
                  (comp-add-tail (emit4 (adv st1) (OP-ADDI) dst dst imm) dst depth))
                (let* ((pr (alloc-tmp st1))
@@ -251,184 +238,174 @@
     (if (or (not (cstate-ok st)) (fx> depth 64))
       (fail-c st)
       (let* ((st1 (comp-add st dst depth))
-             (tk (cur-tok st1)))
-        (if (and (cstate-ok st1) (fx= (jtok-kind tk) (TK-SYM)))
-          (let ((op (cond
-                      ((lim/lim-se? (jtok-s tk) "<") (OP-LT))
-                      ((lim/lim-se? (jtok-s tk) "<=") (OP-LE))
-                      ((lim/lim-se? (jtok-s tk) ">") (OP-GT))
-                      ((lim/lim-se? (jtok-s tk) ">=") (OP-GE))
-                      ((or (lim/lim-se? (jtok-s tk) "==") (lim/lim-se? (jtok-s tk) "===")) (OP-EQ))
-                      ((or (lim/lim-se? (jtok-s tk) "!=") (lim/lim-se? (jtok-s tk) "!==")) (OP-NE))
-                      (t 0))))
-            (if (fx= op 0)
-              st1
-              (let* ((pr (alloc-tmp (adv st1)))
-                     (st2 (comp-add (car pr) (cdr pr) depth)))
-                (emit4 st2 op dst dst (cdr pr)))))
-          st1))))
+             (op (case (jtok-kind (cur-tok st1))
+                   ((60) (OP-LT)) ((15676) (OP-LE)) ((62) (OP-GT)) ((15678) (OP-GE))
+                   ((15677 4013373) (OP-EQ)) ((15649 4013345) (OP-NE)) (else 0))))
+        (if (or (fx= op 0) (not (cstate-ok st1))) st1
+          (let ((pr (alloc-tmp (adv st1))))
+            (emit4 (comp-add (car pr) (cdr pr) depth) op dst dst (cdr pr)))))))
 
-  ;; Tail-recursive patch of jump target `val` at offset `pos-from-head` in reverse `ins` list (zero stack overflow!).
+  ;; Tail-recursive patch of jump target `val` at offset `pos-from-head` in reverse `ins` list (one shared-tail copy).
   (def- patch-list-go ((xs (list i64)) (pos-from-head i64) (val i64) (acc (list i64))) -> (list i64)
     (cond
       ((null xs) (reverse acc))
       ((fx= pos-from-head 0) (lim/lim-rev-cat acc (cons val (cdr xs))))
-      (t (patch-list-go (cdr xs) (fx- pos-from-head 1) val (cons (car xs) acc)))))
+      (t
+       (patch-list-go (cdr xs) (fx- pos-from-head 1) val (cons (car xs) acc)))))
 
   ;; Patch operand slot `slot` of instruction `ins-pc` with `val`.
   (def- patch-ins ((st CState) (ins-pc i64) (slot i64) (val i64)) -> CState
-    (let* ((total-words (fxshl (cstate-n-ins st) 2))
-           (word-idx (fx+ (fxshl ins-pc 2) slot))
-           (from-head (fx- (fx- total-words 1) word-idx)))
-      (with-code st (patch-list-go (cstate-ins st) from-head val nil) (cstate-n-ins st) (cstate-ok st))))
+    (let ((n (cstate-n-ins st)))
+      (with-ins st (patch-list-go (cstate-ins st) (fx- (fx- (fxshl (fx- n ins-pc) 2) slot) 1) val nil) n)))
 
   ;; A bare variable can be formatted in place instead of copying its register to a temporary.
   (def- dom-var-reg ((st CState) (depth i64)) -> i64
-    (let ((tk (cur-tok st)))
-      (if (and (cstate-ok st) (fx<= depth 64) (fx= (jtok-kind tk) (TK-ID)) (stmt-end? (peek-tok st 1)))
-        (get-or (cstate-var-map st) (jtok-s tk) -1) -1)))
+    (if (and (cstate-ok st) (fx<= depth 64) (end-tok? (peek st 1))) (var-reg st (cur-tok st)) -1))
 
-  ;; Emit direct DOM formatting for a known variable and consume the optional semicolon.
-  (def- comp-dom-var ((st CState) (id i64) (prefix i64) (r i64)) -> CState
-    (end-stmt (emit4 (adv st) (OP-DOM-VAR) id prefix r)))
+  ;; Emit DOM opcode `op` and require the end of the statement after its operands.
+  (def- comp-dom-end ((st CState) (op i64) (id i64) (a i64) (b i64)) -> CState
+    (if (end-tok? (cur-tok st)) (end-stmt (emit4 st op id a b)) (fail-c st)))
 
   ;; Compile a prefixed integer RHS; only a single arithmetic term is eligible for string addition.
   (def- comp-dom-prefix ((st CState) (id i64) (prefix i64) (depth i64)) -> CState
     (let ((r (dom-var-reg st depth)))
-      (if (fx>= r 0) (comp-dom-var st id prefix r)
+      (if (fx>= r 0) (comp-dom-end (adv st) (OP-DOM-VAR) id prefix r)
         (let ((tmp (alloc-tmp st)))
-          (end-stmt (emit4 (comp-mul (car tmp) (cdr tmp) depth) (OP-DOM-PREFIX-INT) id prefix (cdr tmp)))))))
+          (comp-dom-end (comp-mul (car tmp) (cdr tmp) depth) (OP-DOM-PREFIX-INT) id prefix (cdr tmp))))))
 
   ;; Compile `document.getElementById("id").textContent = ("prefix" + expr | "str" | expr);`.
   (def- comp-dom-stmt ((st0 CState) (depth i64)) -> CState
-    (let* ((st1 (expect-sym (adv st0) "."))
-           (st2 (if (tok-id? (cur-tok st1) "getElementById") (adv st1) (fail-c st1)))
-           (st3 (expect-sym st2 "("))
-           (id-tk (cur-tok st3))
-           (st4 (if (fx= (jtok-kind id-tk) (TK-STR)) (adv st3) (fail-c st3)))
-           (st5 (expect-sym st4 ")"))
-           (st6 (expect-sym st5 "."))
-           (st7 (if (tok-id? (cur-tok st6) "textContent") (adv st6) (fail-c st6)))
-           (st8 (expect-sym st7 "=")))
-      (if (not (cstate-ok st8))
-        st8
-        (let* ((idp (intern-str st8 (jtok-s id-tk)))
-               (st9 (car idp)) (id-sid (cdr idp))
-               (rtk (cur-tok st9)))
+    (let* ((ok (and (fx= (jtok-kind (peek st0 1)) (sc ".")) (tok-id? (peek st0 2) "getElementById")
+                    (fx= (jtok-kind (peek st0 3)) (sc "(")) (fx= (jtok-kind (peek st0 4)) (TK-STR))
+                    (fx= (jtok-kind (peek st0 5)) (sc ")")) (fx= (jtok-kind (peek st0 6)) (sc "."))
+                    (tok-id? (peek st0 7) "textContent") (fx= (jtok-kind (peek st0 8)) (sc "=")))))
+      (if (not ok)
+        (fail-c st0)
+        (let* ((idp (intern-str (adv-n st0 9) (jtok-s (peek st0 4))))
+               (st9 (car idp)) (id-sid (cdr idp)) (d1 (fx+ depth 1))
+               (rtk (cur-tok st9)) (vr (dom-var-reg st9 d1)))
           (cond
-            ((and (fx= (jtok-kind rtk) (TK-STR)) (tok-sym? (peek-tok st9 1) "+"))
-             (let ((pp (intern-str (adv-by st9 2) (jtok-s rtk))))
-               (comp-dom-prefix (car pp) id-sid (cdr pp) (fx+ depth 1))))
             ((fx= (jtok-kind rtk) (TK-STR))
-             (let ((pp (intern-str (adv st9) (jtok-s rtk))))
-               (end-stmt (emit4 (car pp) (OP-DOM-STR) id-sid (cdr pp) 0))))
-            ((fx>= (dom-var-reg st9 (fx+ depth 1)) 0)
-             (comp-dom-var st9 id-sid -1 (dom-var-reg st9 (fx+ depth 1))))
+             (let* ((plus? (fx= (jtok-kind (peek st9 1)) (sc "+"))) (pp (intern-str (adv-n st9 (if plus? 2 1)) (jtok-s rtk))))
+               (if plus? (comp-dom-prefix (car pp) id-sid (cdr pp) d1) (comp-dom-end (car pp) (OP-DOM-STR) id-sid (cdr pp) 0))))
+            ((fx>= vr 0) (comp-dom-end (adv st9) (OP-DOM-VAR) id-sid -1 vr))
             (t
              ;; Pure integer arithmetic only; comparison results bail to JS boolean semantics.
              (let ((tp (alloc-tmp st9)))
-               (end-stmt (emit4 (comp-add (car tp) (cdr tp) (fx+ depth 1)) (OP-DOM-INT) id-sid (cdr tp) 0)))))))))
+               (comp-dom-end (comp-add (car tp) (cdr tp) d1) (OP-DOM-INT) id-sid (cdr tp) 0))))))))
 
   ;; Compile `{ stmt* }` block (depth-capped at 64).
   (def- comp-block ((st CState) (depth i64)) -> CState
     (if (fx> depth 64)
       (fail-c st)
-      (comp-block-loop (expect-sym st "{") (fx+ depth 1))))
+      (comp-block-loop (expect-sym st (sc "{")) (fx+ depth 1))))
 
   ;; Compile statements inside `{ ... }` until closing `}`.
   (def- comp-block-loop ((st CState) (depth i64)) -> CState
     (cond
       ((not (cstate-ok st)) st)
-      ((tok-sym? (cur-tok st) "}") (adv st))
-      ((fx= (jtok-kind (cur-tok st)) (TK-EOF)) (fail-c st))
+      ((cur? st (sc "}")) (adv st))
+      ((cur? st (TK-EOF)) (fail-c st))
       (t (comp-block-loop (comp-stmt st depth) depth))))
 
-  ;; Check whether compiled loop body (exactly 2 instructions at `j-pc + 1`, `j-pc + 2`)
-  ;; is `[OP-ADD acc acc iv]; [OP-ADDI iv iv 1]` with `acc != iv`.
+  ;; Rest of `xs` after the words `want`, or nil when it does not start with them.
+  (def- after-words ((xs (list i64)) (want (list i64))) -> (list i64)
+    (cond ((null want) xs) ((or (null xs) (not (fx= (car xs) (car want)))) nil) (t (after-words (cdr xs) (cdr want)))))
+
+  ;; Fuse a compiled loop body (exactly 2 instructions at `j-pc + 1`, `j-pc + 2`) of the form
+  ;; `[OP-ADD acc acc iv]; [OP-ADDI iv iv 1]` with `acc != iv`, together with its OP-JGE-I, into OP-LOOP-ADD1.
   (def- try-fuse-add1 ((st4 CState) (j-pc i64) (vr i64) (lim-v i64)) -> (? CState)
     (if (not (and (cstate-ok st4) (fx= (cstate-n-ins st4) (fx+ j-pc 3)) (safe-int? lim-v)))
       nil
-      (let* ((xs (cstate-ins st4))
-             (b2 (nth 0 xs)) (a2 (nth 1 xs)) (d2 (nth 2 xs)) (op2 (nth 3 xs))
-             (b1 (nth 4 xs)) (a1 (nth 5 xs)) (d1 (nth 6 xs)) (op1 (nth 7 xs)))
-        (if (and (fx= op1 (OP-ADD)) (fx= d1 a1) (fx= b1 vr) (not (fx= d1 vr))
-                 (fx= op2 (OP-ADDI)) (fx= d2 vr) (fx= a2 vr) (fx= b2 1))
-          (let ((tail12 (cdr (cdr (cdr (cdr (cdr (cdr (cdr (cdr (cdr (cdr (cdr (cdr xs))))))))))))))
-            (emit4 (with-code st4 tail12 j-pc t) (OP-LOOP-ADD1) d1 vr lim-v))
-          nil))))
+      (let* ((xs (cstate-ins st4)) (acc (nth 5 xs))
+             (tl (if (fx= acc vr) nil (after-words xs (list 1 vr vr (OP-ADDI) vr acc acc (OP-ADD) 0 lim-v vr (OP-JGE-I))))))
+        ;; An earlier instruction defined `vr`, so a match always leaves a non-empty rest.
+        (if (null tl) nil
+          (emit4 (with-ins st4 tl j-pc) (OP-LOOP-ADD1) acc vr lim-v)))))
 
-  ;; Compile `cond) { ... }` behind a jump taken when cond is false. Return the state and that jump's index.
-  (def- comp-guarded ((st CState) (depth i64)) -> (pair CState i64)
-    (let* ((tp (alloc-tmp st)) (st1 (expect-sym (comp-expr (car tp) (cdr tp) (fx+ depth 1)) ")")))
-      (cons (comp-block (emit4 st1 (OP-JFALSE) (cdr tp) 0 0) (fx+ depth 1)) (cstate-n-ins st1))))
-
-  ;; Compile a counted loop body after `iv < lim`. A nonnegative step is the `for` update; -1 means none.
-  (def- comp-counted ((st CState) (loop-pc i64) (vr i64) (lim-v i64) (step i64) (depth i64)) -> CState
-    (let* ((j-pc (cstate-n-ins st))
-           (st1 (comp-block (emit4 st (OP-JGE-I) vr lim-v 0) (fx+ depth 1)))
-           (st2 (if (fx< step 0) st1 (emit4 st1 (OP-ADDI) vr vr step)))
-           (super (try-fuse-add1 st2 j-pc vr lim-v)))
-      (if (not (null super))
-        super
-        (let ((st3 (emit4 st2 (OP-JMP) 0 loop-pc 0)))
-          (patch-ins st3 j-pc 3 (cstate-n-ins st3))))))
-
-  ;; Register of iv when the next four tokens are `iv < INT close` and iv is a known variable, else -1.
-  (def- counted-reg ((st CState) (close str)) -> i64
-    (let ((iv (cur-tok st)))
-      (if (and (cstate-ok st) (fx= (jtok-kind iv) (TK-ID)) (tok-sym? (peek-tok st 1) "<")
-               (fx= (jtok-kind (peek-tok st 2)) (TK-INT)) (tok-sym? (peek-tok st 3) close))
-        (get-or (cstate-var-map st) (jtok-s iv) -1) -1)))
+  ;; True when the tokens after the cursor's variable are `< imm` followed by symbol `c`.
+  (def- lt-imm? ((st CState) (c i64)) -> bool
+    (and (fx= (jtok-kind (peek st 1)) (sc "<")) (fx= (jtok-kind (peek st 2)) (TK-INT)) (fx= (jtok-kind (peek st 3)) c)))
 
   ;; Compile `while (var < imm) { ... }` (OP-LOOP-ADD1 or fused OP-JGE-I fast path) or general `while`.
   (def- comp-while ((st0 CState) (depth i64)) -> CState
     (if (fx> depth 64)
       (fail-c st0)
-      (let* ((st1 (expect-sym (adv st0) "("))
+      (let* ((st1 (expect-sym (adv st0) (sc "(")))
              (loop-pc (cstate-n-ins st1))
-             (vr (counted-reg st1 ")")))
-        (if (fx>= vr 0)
-          (comp-counted (adv-by st1 4) loop-pc vr (jtok-n (peek-tok st1 2)) -1 depth)
-          (let* ((body (comp-guarded st1 depth))
-                 (st2 (emit4 (car body) (OP-JMP) 0 loop-pc 0)))
-            (patch-ins st2 (cdr body) 2 (cstate-n-ins st2)))))))
+             (vr (var-reg st1 (cur-tok st1))))
+        (if (and (fx>= vr 0) (lt-imm? st1 (sc ")")))
+          (let* ((lim-v (jtok-n (peek st1 2)))
+                 (st2 (adv-n st1 4))
+                 (j-pc (cstate-n-ins st2))
+                 (st3 (emit4 st2 (OP-JGE-I) vr lim-v 0))
+                 (st4 (comp-block st3 (fx+ depth 1)))
+                 (super (try-fuse-add1 st4 j-pc vr lim-v)))
+            (if (not (null super))
+              super
+              (let ((st5 (emit4 st4 (OP-JMP) 0 loop-pc 0)))
+                (patch-ins st5 j-pc 3 (cstate-n-ins st5)))))
+          (let* ((tp (alloc-tmp st1))
+                 (st2 (expect-sym (comp-expr (car tp) (cdr tp) (fx+ depth 1)) (sc ")")))
+                 (j-pc (cstate-n-ins st2))
+                 (st3 (emit4 st2 (OP-JFALSE) (cdr tp) 0 0))
+                 (st4 (comp-block st3 (fx+ depth 1)))
+                 (st5 (emit4 st4 (OP-JMP) 0 loop-pc 0)))
+            (patch-ins st5 j-pc 2 (cstate-n-ins st5)))))))
 
   ;; Compile `for` init clause: strictly allows ONLY `;`, `var ID = expr;`, or `ID = expr;`.
   ;; Bails on `for (let ...)` (JS block scoping/shadowing) and arbitrary statements.
   (def- comp-for-init ((st1 CState) (depth i64)) -> CState
-    (let ((tk (cur-tok st1)))
+    (let* ((tk (cur-tok st1)) (var? (kw? tk 2)) (vt (if var? (peek st1 1) tk)))
       (cond
-        ((tok-sym? tk ";") (adv st1))
-        ((tok-id? tk "var")
-         (let* ((st2 (adv st1))
-                (ntk (cur-tok st2))
-                (vname (jtok-s ntk)))
-           (if (or (not (fx= (jtok-kind ntk) (TK-ID))) (reserved-var? vname))
-             (fail-c st2)
-             (expect-sym (comp-init-rhs (expect-sym (adv st2) "=") vname (fx+ depth 1)) ";"))))
-        ((and (fx= (jtok-kind tk) (TK-ID)) (not (reserved-var? (jtok-s tk)))
-              (has (cstate-var-map st1) (jtok-s tk)))
-         (expect-sym
-           (comp-assign (expect-sym (adv st1) "=") (get (cstate-var-map st1) (jtok-s tk)) (fx+ depth 1)) ";"))
-        (t (fail-c st1)))))
+        ((fx= (jtok-kind tk) (sc ";")) (adv st1))
+        ((or (not (fx= (jtok-kind tk) (TK-ID))) (not (fx= (jtok-kind vt) (TK-ID))) (not (fx= (jtok-n vt) 0))
+             (and (not var?) (fx< (var-reg st1 vt) 0)))
+         (fail-c st1))
+        (t
+         (let* ((tp (alloc-tmp (expect-sym (adv-n st1 (if var? 2 1)) (sc "="))))
+                (st3 (comp-add (car tp) (cdr tp) (fx+ depth 1)))
+                (vp (alloc-var st3 (jtok-s vt))))
+           (expect-sym (emit4 (car vp) (OP-MOV) (cdr vp) (cdr tp) 0) (sc ";")))))))
 
   ;; Compile `for (init; iv < lim; iv = iv + step) { body }` with function-scoped `var`/assignment init only.
   (def- comp-for ((st0 CState) (depth i64)) -> CState
     (if (fx> depth 64)
       (fail-c st0)
-      (let* ((st (comp-for-init (expect-sym (adv st0) "(") (fx+ depth 1)))
-             (iv (jtok-s (cur-tok st))) (vr (counted-reg st ";")) (step (peek-tok st 8)))
-        (if (and (fx>= vr 0) (tok-id? (peek-tok st 4) iv) (tok-sym? (peek-tok st 5) "=") (tok-id? (peek-tok st 6) iv)
-                 (tok-sym? (peek-tok st 7) "+") (fx= (jtok-kind step) (TK-INT)) (tok-sym? (peek-tok st 9) ")"))
-          (comp-counted (adv-by st 10) (cstate-n-ins st) vr (jtok-n (peek-tok st 2)) (jtok-n step) depth)
-          (fail-c st)))))
+      (let* ((st-init (comp-for-init (expect-sym (adv st0) (sc "(")) (fx+ depth 1)))
+             (loop-pc (cstate-n-ins st-init)) (nm (jtok-s (cur-tok st-init)))
+             (vr (if (cstate-ok st-init) (var-reg st-init (cur-tok st-init)) -1)))
+        (if (or (fx< vr 0) (not (lt-imm? st-init (sc ";"))))
+          (fail-c st-init)
+          (let* ((lim-v (jtok-n (peek st-init 2)))
+                 (step (peek st-init 8))
+                 (step-ok? (and (tok-id? (peek st-init 4) nm) (fx= (jtok-kind (peek st-init 5)) (sc "="))
+                                (tok-id? (peek st-init 6) nm) (fx= (jtok-kind (peek st-init 7)) (sc "+"))
+                                (fx= (jtok-kind step) (TK-INT)) (fx= (jtok-kind (peek st-init 9)) (sc ")")))))
+            (if (not step-ok?)
+              (fail-c st-init)
+              (let* ((st-body-pos (adv-n st-init 10))
+                     (j-pc (cstate-n-ins st-body-pos))
+                     (st3 (emit4 st-body-pos (OP-JGE-I) vr lim-v 0))
+                     (st4 (comp-block st3 (fx+ depth 1)))
+                     (st5 (emit4 st4 (OP-ADDI) vr vr (jtok-n step)))
+                     (super (try-fuse-add1 st5 j-pc vr lim-v)))
+                (if (not (null super))
+                  super
+                  (let ((st6 (emit4 st5 (OP-JMP) 0 loop-pc 0)))
+                    (patch-ins st6 j-pc 3 (cstate-n-ins st6)))))))))))
 
   ;; Compile `if (cond) { ... } [else { ... }]`.
   (def- comp-if ((st0 CState) (depth i64)) -> CState
     (if (fx> depth 64)
       (fail-c st0)
-      (let* ((body (comp-guarded (expect-sym (adv st0) "(") depth)) (st4 (car body)) (j-pc (cdr body)))
-        (if (tok-id? (cur-tok st4) "else")
+      (let* ((st1 (expect-sym (adv st0) (sc "(")))
+             (tp (alloc-tmp st1))
+             (st2 (expect-sym (comp-expr (car tp) (cdr tp) (fx+ depth 1)) (sc ")")))
+             (j-pc (cstate-n-ins st2))
+             (st3 (emit4 st2 (OP-JFALSE) (cdr tp) 0 0))
+             (st4 (comp-block st3 (fx+ depth 1))))
+        (if (kw? (cur-tok st4) 7)
           (let* ((j-end (cstate-n-ins st4))
                  (st5 (emit4 st4 (OP-JMP) 0 0 0))
                  (st6 (patch-ins st5 j-pc 2 (cstate-n-ins st5)))
@@ -436,78 +413,55 @@
             (patch-ins st7 j-end 2 (cstate-n-ins st7)))
           (patch-ins st4 j-pc 2 (cstate-n-ins st4))))))
 
-  ;; Evaluate an initializer in a temporary, then bind it. `for` always uses this form, so the register
-  ;; and instruction caps keep choosing the same fallback programs.
-  (def- comp-init-rhs ((st CState) (name str) (depth i64)) -> CState
-    (let* ((tp (alloc-tmp st)) (rhs (comp-add (car tp) (cdr tp) depth)) (vp (alloc-var rhs name)))
-      (emit4 (car vp) (OP-MOV) (cdr vp) (cdr tp) 0)))
-
-  ;; Assign through a temporary so the right-hand side can read the old value.
-  (def- comp-assign ((st CState) (vr i64) (depth i64)) -> CState
-    (let ((tp (alloc-tmp st)))
-      (emit4 (comp-add (car tp) (cdr tp) depth) (OP-MOV) vr (cdr tp) 0)))
-
   ;; Bind bare integer literals directly. General initializers still need a temporary for self-references.
   (def- comp-decl-rhs ((st CState) (name str) (depth i64)) -> CState
     (let ((tk (cur-tok st)))
-      (if (and (cstate-ok st) (fx<= depth 64) (fx= (jtok-kind tk) (TK-INT)) (stmt-end? (peek-tok st 1)))
+      (if (and (cstate-ok st) (fx<= depth 64) (fx= (jtok-kind tk) (TK-INT)) (end-tok? (peek st 1)))
         (let ((vp (alloc-var (adv st) name))) (emit4 (car vp) (OP-LOADI-DECL) (cdr vp) (jtok-n tk) 0))
-        (comp-init-rhs st name depth))))
+        (let* ((tp (alloc-tmp st)) (rhs (comp-add (car tp) (cdr tp) depth)) (vp (alloc-var rhs name)))
+          (emit4 (car vp) (OP-MOV) (cdr vp) (cdr tp) 0)))))
 
-  ;; Names with host or language meaning cannot be captured by JBC variable slots.
-  (def- reserved-var? ((nm str)) -> bool
-    (lim/tbl-has? ";if;else;while;for;let;var;document;return;throw;new;this;" nm))
+  ;; Compile the right-hand side of `nm = ...` into register `vr`, folding `nm + imm` and `nm + var` in place.
+  ;; Any other expression goes through a fresh temporary so it can read the old value (zero self-aliasing).
+  (def- comp-assign ((st CState) (nm str) (vr i64) (depth i64)) -> CState
+    (let* ((a2 (peek st 2)) (r2 (var-reg st a2))
+           (self+? (and (tok-id? (cur-tok st) nm) (fx= (jtok-kind (peek st 1)) (sc "+")) (end-tok? (peek st 3)))))
+      (cond
+        ((and self+? (fx= (jtok-kind a2) (TK-INT))) (emit4 (adv-n st 3) (OP-ADDI) vr vr (jtok-n a2)))
+        ((and self+? (fx>= r2 0)) (emit4 (adv-n st 3) (OP-ADD) vr vr r2))
+        (t (let ((tp (alloc-tmp st))) (emit4 (comp-add (car tp) (cdr tp) (fx+ depth 1)) (OP-MOV) vr (cdr tp) 0))))))
 
   ;; Compile one JS statement (`let`/`var`, assignment, `while`, `if`, or `document.getElementById(...).textContent =`).
+  ;; Reserved names bail to js_vm; nested-block declarations compile with UNDEF-SENTINEL tracking.
   (def- comp-stmt ((st CState) (depth i64)) -> CState
     (if (or (not (cstate-ok st)) (fx> depth 64))
       (fail-c st)
-      (let ((tk (cur-tok st)))
-        (cond
-          ((tok-sym? tk ";") (adv st))
-          ((or (tok-id? tk "let") (tok-id? tk "var"))
-           (let* ((st1 (adv st))
-                  (ntk (cur-tok st1))
-                  (vname (jtok-s ntk)))
-             ;; Bail to js_vm on reserved names; nested-block declarations compile with UNDEF-SENTINEL tracking.
-             (if (or (not (fx= (jtok-kind ntk) (TK-ID)))
-                     (reserved-var? vname))
-               (fail-c st1)
-               ;; Nonliteral initializers use a temporary so `let x = ... x ...` cannot alias x.
-               (end-stmt (comp-decl-rhs (expect-sym (adv st1) "=") vname (fx+ depth 1))))))
-          ((tok-id? tk "while") (comp-while st (fx+ depth 1)))
-          ((tok-id? tk "for") (comp-for st (fx+ depth 1)))
-          ((tok-id? tk "if") (comp-if st (fx+ depth 1)))
-          ((tok-id? tk "document") (comp-dom-stmt st (fx+ depth 1)))
-          ((fx= (jtok-kind tk) (TK-ID))
-           (let* ((nm (jtok-s tk))
-                  (vm (cstate-var-map st)) (vr (get-or vm nm -1)))
-             (if (fx< vr 0)
-               (fail-c st)
-               (let* ((st1 (expect-sym (adv st) "="))
-                      (a0 (cur-tok st1))
-                      (a2 (peek-tok st1 2))
-                      (self-add? (and (tok-id? a0 nm) (tok-sym? (peek-tok st1 1) "+") (stmt-end? (peek-tok st1 3)))))
-                 (end-stmt
-                   (cond
-                     ((and self-add? (fx= (jtok-kind a2) (TK-INT)))
-                      (emit4 (adv-by st1 3) (OP-ADDI) vr vr (jtok-n a2)))
-                     ((and self-add? (fx= (jtok-kind a2) (TK-ID)) (has vm (jtok-s a2)))
-                      (emit4 (adv-by st1 3) (OP-ADD) vr vr (get vm (jtok-s a2))))
-                     (t (comp-assign st1 vr (fx+ depth 1)))))))))
-          (t (fail-c st))))))
+      (let* ((tk (cur-tok st)) (d1 (fx+ depth 1)))
+        (if (not (fx= (jtok-kind tk) (TK-ID)))
+          (expect-sym st (sc ";"))
+          (case (jtok-n tk)
+            ((0) (let ((vr (var-reg st tk)))
+                   (if (fx< vr 0) (fail-c st)
+                     (end-stmt (comp-assign (expect-sym (adv st) (sc "=")) (jtok-s tk) vr depth)))))
+            ((1 2) (let ((ntk (peek st 1)))
+                     (if (not (and (fx= (jtok-kind ntk) (TK-ID)) (fx= (jtok-n ntk) 0))) (fail-c st)
+                       (end-stmt (comp-decl-rhs (expect-sym (adv-n st 2) (sc "=")) (jtok-s ntk) d1)))))
+            ((3) (comp-while st d1))
+            ((4) (comp-for st d1))
+            ((5) (comp-if st d1))
+            ((6) (comp-dom-stmt st d1))
+            (else (fail-c st)))))))
 
   ;; Compile all top-level statements and append trailing OP-HALT.
   (def- comp-all-stmts ((st CState)) -> CState
     (cond
       ((not (cstate-ok st)) st)
-      ((fx= (jtok-kind (cur-tok st)) (TK-EOF)) (emit4 st (OP-HALT) 0 0 0))
+      ((cur? st (TK-EOF)) (emit4 st (OP-HALT) 0 0 0))
       (t (comp-all-stmts (comp-stmt st 0)))))
 
-  ;; Fill backwards from the emitter's newest-first lists, without allocating reversed copies.
-  (def- pack-reversed! ((xs (list i64)) (v !i64-vec) (end i64)) -> i64-vec
-    (if (null xs) v
-      (let ((i (fx- end 1))) (pack-reversed! (cdr xs) (i64-vec-set v i (car xs)) i))))
+  ;; Convert list of words into flat `i64-vec` in O(N).
+  (def- list-to-i64vec! ((xs (list i64)) (v !i64-vec) (i i64)) -> i64-vec
+    (if (null xs) v (list-to-i64vec! (cdr xs) (i64-vec-set v i (car xs)) (fx+ i 1))))
 
   ;; Compile eligible Legacy JS source into raw `(code n-ins n-regs var-names var-regs strs)`, or `nil` on fallback.
   (def compile-to-raw ((src str)) -> (? (tuple i64-vec i64 i64 (vec str) i64-vec (vec str)))
@@ -519,11 +473,10 @@
           (if (not (cstate-ok st1))
             nil
             (let* ((n-ins (cstate-n-ins st1))
-                   (nw (fxshl n-ins 2))
-                   (cv (pack-reversed! (cstate-ins st1) (i64-vec-make nw 0) nw))
+                   (words (reverse (cstate-ins st1)))
+                   (cv (list-to-i64vec! words (i64-vec-make (fxshl n-ins 2) 0) 0))
                    (vnames (apply vec (reverse (cstate-var-list st1))))
-                   (nv (len vnames))
-                   (vrv (pack-reversed! (cstate-var-reg-list st1) (i64-vec-make nv 0) nv)))
+                   (vrl (reverse (cstate-var-reg-list st1)))
+                   (vrv (list-to-i64vec! vrl (i64-vec-make (len vnames) 0) 0)))
               (vec cv n-ins (cstate-n-regs st1) vnames vrv
-                   (apply vec (reverse (cstate-strs st1))))))))))
-)
+                   (apply vec (reverse (cstate-strs st1)))))))))))
