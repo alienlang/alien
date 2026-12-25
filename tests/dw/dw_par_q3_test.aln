@@ -1,16 +1,21 @@
-;;; tests/dw/dw_par_q3_test.aln -- Focused parity & edge tests for dw-par-q3-topn
-;;; Covers empty table, dense positive paths (small and medium spans <= 131072, odd-row chunks,
-;;; few and many rows per key, base-k 0, positive and negative), 1/2/3/4/8/16 worker counts,
-;;; large k (> 64, 4096, full span), non-positive dense path (including unseen-slot seen bitmap),
-;;; forward-looking strict-float-det on vs off parity, Tier-2 parallel non-fallback,
-;;; and both Tier-2 Phase-1 and Phase-2 overflow fallbacks.
-;;; Values are multiples of 0.25 so every f64 sum is exact and results compare with exact f64=.
+;;; tests/dw/dw_par_q3_test.aln -- Parity, determinism & edge tests for the parallel DW group-bys
+;;; Q3 parity against the serial engine at T=1/2/3/4/8/16: empty and one-lane tables, dense positive
+;;; and general paths, both 65,536-slot tiles up to max-i61 and down to min-i61, large k, Tier-2
+;;; hash tables, both overflow fallbacks and a probe cluster that wraps past the table end.
+;;; Lane-order witnesses for Q2, Q3 and Q4 put cancellation terms at lane edges, so the fixed tree,
+;;; the linear fold and the reversed lane order all give different sums.
+;;; Special values (NaN payloads, -0.0, infinities, NULLs) must match bit for bit at every width.
+;;; Key counts at and one past each hash-table limit must pick the tree or the serial fold alike at
+;;; every width. Any k over 150,000 sparse keys is a prefix of one full ranking, at heap speed.
+;;; Nullable tables of 4M and 8M rows must aggregate under a 32 and a 16 MiB heap.
 
 (import dw.schema :as s)
 (import dw.column :as c)
 (import dw.exec_agg :as ea)
+(import dw.exec_join :as ej)
 (import dw.exec_par :as ep)
 (import dw_test_helpers :as th)
+(import sh :as sh)
 
 ;; Build schema (uid i64, amt f64) for Q3 tests.
 (def- q3-schema () -> s/DwSchema
@@ -32,7 +37,8 @@
                ((and neg (fx= (fxmod g 3) 0)) (f64- 0.0 raw))
                ((and neg (fx= (fxmod g 5) 0)) 0.0)
                (t raw))))
-      (fill-dense-chunk g0 (fx+ i 1) n base span neg (i64-vec-set kv i k) (f64-vec-set av i v)))))
+      (fill-dense-chunk g0 (fx+ i 1) n base span neg (i64-vec-set kv i k)
+                        (f64-vec-set av i v)))))
 
 ;; Build a single-stripe table with nch chunks of ch-rows rows each.
 (def- make-dense-tbl ((sc s/DwSchema) (nch i64) (ch-rows i64) (base i64) (span i64) (neg bool)
@@ -52,7 +58,8 @@
     (let* ((g (fx+ g0 i))
            (k (fx* (fxmod g mod-n) stride))
            (v (f64* (f64 (fx+ 1 (fxmod g 32))) 0.5)))
-      (fill-sparse-chunk g0 (fx+ i 1) n stride mod-n (i64-vec-set kv i k) (f64-vec-set av i v)))))
+      (fill-sparse-chunk g0 (fx+ i 1) n stride mod-n (i64-vec-set kv i k)
+                         (f64-vec-set av i v)))))
 
 ;; Build a sparse single-stripe table forcing span > 131072 (Tier-2 path).
 (def- make-sparse-tbl ((sc s/DwSchema) (nch i64) (ch-rows i64) (stride i64) (mod-n i64)
@@ -61,7 +68,8 @@
     (c/dw-table-from-stripes sc
       (pvec-push (pvec-empty) (c/dw-stripe-from-chunks (i64-vec-make 0 0) sc acc 0)))
     (let ((ch (fill-sparse-chunk (fx* ci ch-rows) 0 ch-rows stride mod-n
-                                 (i64-vec-make ch-rows 0) (s/dw-make-f64-vec-mut ch-rows 0.0))))
+                                 (i64-vec-make ch-rows 0)
+                                 (s/dw-make-f64-vec-mut ch-rows 0.0))))
       (make-sparse-tbl sc nch ch-rows stride mod-n (fx+ ci 1) (pvec-push acc ch)))))
 
 ;; Check exact key order and exact f64= sum equality between two Top-K lists.
@@ -74,7 +82,8 @@
               (f64= (cdr pa) (cdr pb))
               (topk-eq (cdr a) (cdr b)))))))
 
-;; Assert non-empty reference (for k > 0) and dw-par-q3-topn parity across 1, 2, 3, 4, 8, and 16 workers.
+;; Assert non-empty reference (for k > 0) and dw-par-q3-topn parity across 1, 2, 3, 4, 8, and
+;; 16 workers.
 (def- parity-ok ((sbbf i64-vec) (cfg s/DwExecConfig) (tbl c/DwTable) (k i64)) -> bool (!actors)
   (let ((ref (ea/dw-exec-radix-group-topn sbbf cfg tbl 0 1 k)))
     (and (if (fx> k 0) (not (null ref)) (null ref))
@@ -92,8 +101,479 @@
                 (ea/dw-exec-radix-group-topn sbbf cfg-ns tbl 0 1 k))
        (parity-ok sbbf cfg-ns tbl k)))
 
-;; Run all Q3 parallel edge and parity tests.
-(def main () -> i64 (!io !actors)
+;; Build one real stripe, including zone maps for dense and hash path selection.
+(def- stripe-table ((sc s/DwSchema) (rows (list c/DwChunk))) -> c/DwTable
+  (let ((st (c/dw-stripe-from-chunks (i64-vec-make 0 0) sc (s/dw-pvec-from-list rows) 0)))
+    (c/dw-table-from-stripes sc (pvec-push (pvec-empty) st))))
+
+;; A Q3 chunk of n rows sharing one key and value.
+(def- block ((n i64) (key i64) (v f64)) -> c/DwChunk
+  (c/make-dwchunk n (s/dw-pvec-from-list
+    (list (c/ChunkI64 (i64-vec-make n key) nil) (c/ChunkF64 (s/dw-make-f64-vec n v) nil)))))
+
+;; An events chunk of n rows in group 0 for DirectArray and all star-join probes.
+(def- event-block ((n i64) (v f64)) -> c/DwChunk
+  (c/make-dwchunk n (s/dw-pvec-from-list
+    (list (c/ChunkI64 (i64-vec-make n 1) nil) (c/ChunkI64 (i64-vec-make n -1) nil)
+          (c/ChunkI32 (i32-vec-make n 0) nil) (c/ChunkF64 (s/dw-make-f64-vec n v) nil)))))
+
+;; n chunks in ascending order: a one-row chunk at every (index key . value) term and a shared
+;; 2,048-row padding chunk everywhere else. Terms are sorted by index.
+(def- place ((i i64) (n i64) (pad c/DwChunk) (terms (list (pair i64 c/DwChunk)))
+             (acc (list c/DwChunk))) -> (list c/DwChunk)
+  (cond ((fx>= i n) (reverse acc))
+        ((and terms (fx= (car (car terms)) i))
+         (place (fx+ i 1) n pad (cdr terms) (cons (cdr (car terms)) acc)))
+        (t (place (fx+ i 1) n pad terms (cons pad acc)))))
+
+;; Exact bit equality, so NaN payloads and the sign of zero count.
+(def- same ((a f64) (b f64)) -> bool (= (f64->bits a) (f64->bits b)))
+
+;; Exact key order and bit equality between two Top-K lists.
+(def- topk-same ((a (list (pair i64 f64))) (b (list (pair i64 f64)))) -> bool
+  (if (or (null a) (null b)) (and (null a) (null b))
+    (and (fx= (car (car a)) (car (car b))) (same (cdr (car a)) (cdr (car b)))
+         (topk-same (cdr a) (cdr b)))))
+
+;; Every thread count returns exactly want.
+(def- q3-all ((ts (list i64)) (b i64-vec) (cfg s/DwExecConfig) (tbl c/DwTable) (k i64)
+              (want (list (pair i64 f64)))) -> bool (!actors)
+  (or (null ts)
+      (and (topk-same want (ep/dw-par-q3-topn b cfg tbl 0 1 k (car ts)))
+           (q3-all (cdr ts) b cfg tbl k want))))
+
+;; Thread counts below, at and above every lane count.
+(def- widths () -> (list i64) (list 1 2 3 4 8 16 64))
+
+;; Eight lanes over 72 chunks hold 9 each. Over 75 chunks they hold 9 or 10. Lane 0 has a, lane 1
+;; has b at both edges, lane 2 starts with c and lane 3 has d. The runner-up sits in lane 5.
+(def- q3-terms ((key i64) (a f64) (b0 f64) (b1 f64) (c0 f64) (d f64) (rival f64))
+               -> (list (pair i64 c/DwChunk))
+  (list (cons 4 (block 1 key a)) (cons 9 (block 1 key b0)) (cons 17 (block 1 key b1))
+        (cons 18 (block 1 key c0)) (cons 35 (block 1 key d)) (cons 50 (block 1 -1 rival))))
+
+;; The tree result ranks key first. The linear fold gives another order, and mirroring the chunks
+;; reverses the lane order and gives a third sum. An inert lane layout would fail both checks.
+(def- q3-order-ok ((b i64-vec) (cfg s/DwExecConfig) (key i64) (terms (list (pair i64 c/DwChunk)))
+                   (rival f64) (tree f64) (linear f64) (mirror f64)) -> bool (!actors)
+  (let* ((sc (q3-schema)) (pad (block 2048 1 0.00000095367431640625))
+         (even (place 0 72 pad terms nil))
+         (rank (lambda ((v f64)) -> (list (pair i64 f64))
+                 (if (f64> v rival) (list (cons key v) (cons -1 rival))
+                   (list (cons -1 rival) (cons key v)))))
+         (te (stripe-table sc even)))
+    (and (not (same tree linear)) (not (same tree mirror))
+         (q3-all (widths) b cfg te 2 (funcall rank tree))
+         (q3-all (widths) b cfg (stripe-table sc (place 0 75 pad terms nil)) 2
+                 (funcall rank tree))
+         (q3-all (widths) b cfg (stripe-table sc (reverse even)) 2 (funcall rank mirror))
+         (topk-same (ea/dw-exec-radix-group-topn b cfg te 0 1 2) (funcall rank linear)))))
+
+;; Cancellation: ((1e16 + 2) - 1e16) + 1 = 3 by lanes, 1 linearly and 2 with lanes reversed.
+(def- q3-cancel-ok ((b i64-vec) (cfg s/DwExecConfig) (key i64)) -> bool (!actors)
+  (q3-order-ok b cfg key (q3-terms key 10000000000000000.0 1.0 1.0 -10000000000000000.0 1.0 2.5)
+               2.5 3.0 1.0 2.0))
+
+;; Positive rounding, where lane 2 adds two ones at once: 1e16 + 2 by lanes, 1e16 linearly and
+;; 1e16 + 4 with lanes reversed.
+(def- q3-round-ok ((b i64-vec) (cfg s/DwExecConfig) (key i64)) -> bool (!actors)
+  (let* ((big 10000000000000000.0) (one (block 1 key 1.0)))
+    (q3-order-ok b cfg key
+                 (list (cons 4 (block 1 key big)) (cons 17 one) (cons 18 one) (cons 26 one)
+                       (cons 50 (block 1 -1 big)))
+                 big 10000000000000002.0 big 10000000000000004.0)))
+
+;; Cover the one-tile, two-tile and hash paths of the general and positive kernels.
+(def- test-order ((b i64-vec) (cfg s/DwExecConfig)) -> bool (!actors)
+  (and (q3-cancel-ok b cfg 100) (q3-cancel-ok b cfg 65535) (q3-cancel-ok b cfg 200000)
+       (q3-round-ok b cfg 100) (q3-round-ok b cfg 65535) (q3-round-ok b cfg 200000)))
+
+;; Budgets below the lane tables and non-strict T=1 use the serial fold. Non-strict T>1 does not.
+(def- test-config ((b i64-vec) (cfg s/DwExecConfig) (loose s/DwExecConfig)) -> bool (!actors)
+  (let* ((big 10000000000000000.0) (key 200000)
+         (tbl (stripe-table (q3-schema)
+                (place 0 72 (block 2048 1 0.00000095367431640625)
+                       (q3-terms key big 1.0 1.0 (f64- 0.0 big) 1.0 2.5) nil)))
+         (lin (list (cons -1 2.5) (cons key 1.0))) (tree (list (cons key 3.0) (cons -1 2.5)))
+         (tight (s/make-dwexecconfig 2097152 8388608 50000000 10000000 305419896 t nil 1))
+         (small (s/make-dwexecconfig 65536 268435456 50000000 10000000 305419896 t nil 1)))
+    (and (q3-all (widths) b tight tbl 2 lin) (q3-all (widths) b small tbl 2 lin)
+         (q3-all (list 1) b loose tbl 2 lin) (q3-all (list 2 8) b loose tbl 2 tree)
+         (q3-all (widths) b cfg tbl 0 nil) (q3-all (widths) b cfg tbl -1 nil))))
+
+;; Keys at both ends of a range and on both sides of the tile boundary, in two or eight lanes.
+(def- tile-ok ((b i64-vec) (cfg s/DwExecConfig) (lo i64) (span i64) (n i64) (v f64))
+              -> bool (!actors)
+  (let* ((hi (+ lo (fx- span 1)))
+         (terms (list (cons 0 (block 1 hi v)) (cons 5 (block 1 (+ lo 65535) 3.0))
+                      (cons 9 (block 1 (+ lo 65536) 4.0)) (cons (fx- n 1) (block 1 hi 1.5))))
+         (tbl (stripe-table (q3-schema)
+                            (place 0 n (block 2048 lo 0.00000095367431640625) terms nil))))
+    (and (parity-ok b cfg tbl 1) (parity-ok b cfg tbl 8))))
+
+;; Last tiles end at max-i61 and first tiles start at min-i61, for spans of 65,537 and 131,072.
+(def- tiles-ok ((b i64-vec) (cfg s/DwExecConfig) (n i64) (v f64)) -> bool (!actors)
+  (let ((mx (s/DW-I61-MAX)) (mn (s/DW-I61-MIN)))
+    (and (tile-ok b cfg (- mx 65536) 65537 n v) (tile-ok b cfg (- mx 131071) 131072 n v)
+         (tile-ok b cfg mn 65537 n v) (tile-ok b cfg mn 131072 n v))))
+
+;; A negative term picks the general kernel and a positive one the fused kernel.
+(def- test-tiles ((b i64-vec) (cfg s/DwExecConfig)) -> bool (!actors)
+  (and (tiles-ok b cfg 21 7.0) (tiles-ok b cfg 21 -7.0)
+       (tiles-ok b cfg 72 7.0) (tiles-ok b cfg 72 -7.0)))
+
+;; Same values and counts, bit for bit.
+(def- groups-same ((a (pair i64-vec f64-vec)) (b (pair i64-vec f64-vec)) (i i64)) -> bool
+  (or (fx>= i (i64-vec-len (car a)))
+      (and (fx= (i64-vec-ref (car a) i) (i64-vec-ref (car b) i))
+           (same (f64-vec-ref (cdr a) i) (f64-vec-ref (cdr b) i))
+           (groups-same a b (fx+ i 1)))))
+
+;; Inputs for all four DirectArray and star-join kernels: DirectArray, u8, i32 and hash probes.
+(struct Star (b i64-vec) (cfg s/DwExecConfig) (e c/DwTable) (u c/DwTable) (h c/DwTable) (cap i64))
+(def- run-group ((x Star) (kind i64) (w i64)) -> (pair i64-vec f64-vec) (!actors)
+  (let ((b (star-b x)) (cfg (star-cfg x)) (e (star-e x)) (u (star-u x)) (cap (star-cap x)))
+    (cond ((fx= kind 0) (ep/dw-par-q2 e 2 3 cap w))
+          ((fx= kind 1) (ep/dw-par-q4-star-join b cfg e u 0 1 3 0 1 2 0 0 cap w))
+          ((fx= kind 2) (ep/dw-par-q4-star-join b cfg e u 0 1 3 0 1 2 0 0 256 w))
+          (t (ep/dw-par-q4-star-join b cfg e (star-h x) 0 1 3 0 1 2 0 0 cap w)))))
+
+;; Every kernel and thread count matches its own T=1 result.
+(def- groups-stable ((x Star) (kind i64) (ts (list i64))) -> bool (!actors)
+  (cond ((fx> kind 3) t)
+        ((null ts) (groups-stable x (fx+ kind 1) (widths)))
+        (t (let ((one (run-group x kind 1)))
+             (and (groups-same one (run-group x kind (car ts)) 0)
+                  (groups-stable x kind (cdr ts)))))))
+
+;; Group 0 holds n rows summing to v in every kernel at T=1.
+(def- groups-are ((x Star) (kind i64) (n i64) (v f64)) -> bool (!actors)
+  (or (fx> kind 3)
+      (let ((r (run-group x kind 1)))
+        (and (fx= (i64-vec-ref (car r) 0) n) (same (f64-vec-ref (cdr r) 0) v)
+             (groups-are x (fx+ kind 1) n v)))))
+
+;; Dimension rows uid -> segment 0 for the given keys. A distant second key forces hash lookup.
+(def- dimension ((key i64)) -> c/DwChunk
+  (c/make-dwchunk 1 (s/dw-pvec-from-list
+    (list (c/ChunkI64 (i64-vec-make 1 key) nil) (c/ChunkI32 (i32-vec-make 1 0) nil)
+          (c/ChunkI32 (i32-vec-make 1 1) nil)))))
+
+;; Events and users schemas with nullable-capable columns.
+(def- events-schema () -> s/DwSchema
+  (th/schema-or-err "events"
+    (list (s/make-dwcoldef "ts" (s/DwI64) nil) (s/make-dwcoldef "uid" (s/DwI64) t)
+          (s/make-dwcoldef "seg" (s/DwI32) t) (s/make-dwcoldef "v" (s/DwF64) t))))
+(def- users-schema () -> s/DwSchema
+  (th/schema-or-err "users"
+    (list (s/make-dwcoldef "uid" (s/DwI64) nil) (s/make-dwcoldef "seg" (s/DwI32) nil)
+          (s/make-dwcoldef "tier" (s/DwI32) nil))))
+
+;; n event chunks with cancellation terms at a, b, c, d and e, the edges of lanes 0..3.
+(def- group-order-ok ((sb i64-vec) (cfg s/DwExecConfig) (loose s/DwExecConfig) (n i64) (a i64)
+                      (b i64) (c1 i64) (d i64) (e i64) (even bool)) -> bool (!actors)
+  (let* ((big 10000000000000000.0) (one (event-block 1 1.0)) (rows (fx+ (fx* (fx- n 5) 2048) 5))
+         (chs (place 0 n (event-block 2048 0.0)
+                (list (cons a (event-block 1 big)) (cons b one) (cons c1 one)
+                      (cons d (event-block 1 (f64- 0.0 big))) (cons e one)) nil))
+         (u (stripe-table (users-schema) (list (dimension -1))))
+         (h (stripe-table (users-schema) (list (dimension -1) (dimension 100000000))))
+         (tbl (stripe-table (events-schema) chs))
+         (x (make-star sb cfg tbl u h 1))
+         (rev (make-star sb cfg (stripe-table (events-schema) (reverse chs)) u h 1))
+         (free (make-star sb loose tbl u h 1))
+         (lin (lambda ((r (pair i64-vec f64-vec))) -> bool (same (f64-vec-ref (cdr r) 0) 1.0))))
+    (and (groups-are x 0 rows 3.0) (groups-stable x 0 (widths))
+         (or (not even) (and (groups-are rev 0 rows 2.0) (groups-stable rev 0 (widths))))
+         ;; The linear engines and non-strict T=1 cancel to one, so lanes really are crossed.
+         (same (f64-vec-ref (vec-ref (th/ok-or-err (ea/dw-exec-q2-direct-i32 tbl 2 3 1)) 1) 0) 1.0)
+         (funcall lin (ej/dw-exec-q4-star-join sb cfg tbl u 0 1 3 0 1 2 0 0 1))
+         (funcall lin (run-group free 1 1)) (funcall lin (run-group free 3 1))
+         (groups-same (run-group x 1 1) (run-group free 1 2) 0))))
+
+;; Eight lanes of three chunks, sixteen lanes of four and sixteen uneven lanes. Rows below a huge
+;; capacity stay on one lane.
+(def- test-groups ((b i64-vec) (cfg s/DwExecConfig) (loose s/DwExecConfig)) -> bool (!actors)
+  (let* ((tiny (stripe-table (events-schema) (list (event-block 3 0.25) (event-block 5 0.5))))
+         (one (ep/dw-par-q2 tiny 2 3 100000 1)))
+    (and (group-order-ok b cfg loose 24 1 3 5 6 11 t)
+         (group-order-ok b cfg loose 64 1 4 7 8 15 t)
+         (group-order-ok b cfg loose 75 1 4 8 9 17 nil)
+         (fx= (i64-vec-ref (car one) 0) 8) (same (f64-vec-ref (cdr one) 0) 3.25)
+         (fx= (i64-vec-len (car one)) 100000)
+         (groups-same one (ep/dw-par-q2 tiny 2 3 100000 16) 0))))
+
+;; Row value by key class. Keys 0-7 are special and the rest are inexact decimals.
+(def- special ((key i64) (g i64) (early bool)) -> f64
+  (cond ((fx= key 0) (if (fx= (fxmod g 7) 0) (s/dw-f64-nan) 1.5))
+        ((fx= key 1) (s/dw-f64-neg-zero))
+        ((fx= key 2) (if early 0.1 (s/dw-f64-inf)))
+        ((fx= key 3) (if early 0.1 (s/dw-f64-ninf)))
+        ((fx= key 4) (if early (s/dw-f64-inf) (s/dw-f64-ninf)))
+        ((fx= key 5) (bits->f64 (if early 9221120237041090561 9221120237041090562)))
+        ((fx= key 6) (bits->f64 9218868437227405313))
+        ((fx= key 7) (if early (s/dw-f64-neg-zero) 0.0))
+        (t (f64* (f64 (fx- (fxmod (fx* g 7919) 10007) 5000)) 0.1))))
+
+;; One events chunk: 16 keys times stride. Rows of key 6 beyond the first are NULL when nulls is
+;; set, leaving a lone signaling NaN. So are every fifth amount and seventh key of keys 8-15.
+(def- special-chunk ((g0 i64) (i i64) (n i64) (early bool) (stride i64) (nulls bool)
+                     (tv !i64-vec) (kv !i64-vec) (gv !i32-vec) (av !f64-vec) (kbm !i64-vec)
+                     (abm !i64-vec)) -> c/DwChunk
+  (if (fx>= i n)
+    (let ((kb (if nulls kbm nil)))
+      (c/make-dwchunk n (s/dw-pvec-from-list
+        (list (c/ChunkI64 tv nil) (c/ChunkI64 kv kb) (c/ChunkI32 gv kb)
+              (c/ChunkF64 av (if nulls abm nil))))))
+    (let* ((g (fx+ g0 i)) (key (fxmod g 16)))
+      (special-chunk g0 (fx+ i 1) n early stride nulls (i64-vec-set tv i g)
+                     (i64-vec-set kv i (fx* key stride)) (i32-vec-set gv i key)
+                     (f64-vec-set av i (special key g early))
+                     (c/dw-valid-set kbm i (and (not (and (fx= key 6) (fx> g 6)))
+                                                (or (fx< key 8) (not (fx= (fxmod g 7) 0)))))
+                     (c/dw-valid-set abm i (or (fx< key 8) (not (fx= (fxmod g 5) 0))))))))
+
+;; 75 chunks whose first half and second half hold different special values.
+(def- special-chunks ((ci i64) (stride i64) (nulls bool) (acc (list c/DwChunk)))
+                     -> (list c/DwChunk)
+  (if (fx>= ci 75) (reverse acc)
+    (special-chunks (fx+ ci 1) stride nulls
+      (cons (special-chunk (fx* ci 2048) 0 2048 (fx< ci 37) stride nulls (i64-vec-make 2048 0)
+                           (i64-vec-make 2048 0) (i32-vec-make 2048 0)
+                           (s/dw-make-f64-vec-mut 2048 0.0)
+                           (i64-vec-make (c/dw-valid-words 2048) 0)
+                           (i64-vec-make (c/dw-valid-words 2048) 0)) acc))))
+
+;; Dimension with segment = key for the 16 special keys.
+(def- special-users ((i i64) (stride i64) (acc (list c/DwChunk))) -> (list c/DwChunk)
+  (if (fx< i 0) acc
+    (special-users (fx- i 1) stride
+      (cons (c/make-dwchunk 1 (s/dw-pvec-from-list
+              (list (c/ChunkI64 (i64-vec-make 1 (fx* i stride)) nil)
+                    (c/ChunkI32 (i32-vec-make 1 i) nil) (c/ChunkI32 (i32-vec-make 1 1) nil))))
+            acc))))
+
+;; Sum of a key in a full Top-K list, or 12345.0 when absent.
+(def- sum-of ((xs (list (pair i64 f64))) (key i64)) -> f64
+  (cond ((null xs) 12345.0) ((fx= (car (car xs)) key) (cdr (car xs)))
+        (t (sum-of (cdr xs) key))))
+
+;; Q3 classes survive at T=1 and every width returns the same bits.
+(def- special-q3-ok ((b i64-vec) (cfg s/DwExecConfig) (tbl c/DwTable) (stride i64)) -> bool
+                    (!actors)
+  (let* ((one (ep/dw-par-q3-topn b cfg tbl 1 3 16 1))
+         (at-key (lambda ((key i64)) -> f64 (sum-of one (fx* key stride)))))
+    (and (fx= (len one) 16) (s/dw-f64-nan-p (funcall at-key 0))
+         (f64= (funcall at-key 1) 0.0) (same (funcall at-key 2) (s/dw-f64-inf))
+         (same (funcall at-key 3) (s/dw-f64-ninf)) (s/dw-f64-nan-p (funcall at-key 4))
+         (s/dw-f64-nan-p (funcall at-key 5)) (s/dw-f64-nan-p (funcall at-key 6))
+         (f64= (funcall at-key 7) 0.0)
+         (special-q3-all b cfg tbl one (widths)))))
+(def- special-q3-all ((b i64-vec) (cfg s/DwExecConfig) (tbl c/DwTable)
+                      (want (list (pair i64 f64))) (ts (list i64))) -> bool (!actors)
+  (or (null ts)
+      (and (topk-same want (ep/dw-par-q3-topn b cfg tbl 1 3 16 (car ts)))
+           (topk-same (list (car want)) (ep/dw-par-q3-topn b cfg tbl 1 3 1 (car ts)))
+           (special-q3-all b cfg tbl want (cdr ts)))))
+
+;; Dense and hash keys, with and without NULL keys and amounts, over every kernel.
+(def- special-ok ((b i64-vec) (cfg s/DwExecConfig) (stride i64) (nulls bool)) -> bool (!actors)
+  (let* ((e (stripe-table (events-schema) (special-chunks 0 stride nulls nil)))
+         (u (stripe-table (users-schema) (special-users 15 stride nil)))
+         (x (make-star b cfg e u u 16)))
+    (and (special-q3-ok b cfg e stride) (groups-stable x 0 (widths))
+         (same (f64-vec-ref (cdr (run-group x 1 1)) 2) (s/dw-f64-inf)))))
+
+;; Finite positive sums that overflow to +Inf in the fused kernel, tied by key.
+(def- test-special ((b i64-vec) (cfg s/DwExecConfig)) -> bool (!actors)
+  (let* ((inf (s/dw-f64-inf)) (mx 1.0e308)
+         (tbl (stripe-table (q3-schema)
+                (place 0 72 (block 2048 1 0.5)
+                  (list (cons 4 (block 1 9 inf)) (cons 9 (block 1 7 mx)) (cons 30 (block 1 7 mx))
+                        (cons 50 (block 1 5 mx))) nil))))
+    (and (q3-all (widths) b cfg tbl 3 (list (cons 7 inf) (cons 9 inf) (cons 5 mx)))
+         (special-ok b cfg 1 nil) (special-ok b cfg 1 t)
+         (special-ok b cfg 100000 nil) (special-ok b cfg 100000 t))))
+
+;; Occupancy wanted per 65,536-slot home: two keys at 22868..32767, one at 0..199 and 42668 up.
+;; Linear probing then fills every slot from 22868 through the table end and on to slot 199.
+(def- wanted ((home i64)) -> i64
+  (cond ((fx< home 200) 1) ((fx< home 22868) 0) ((fx< home 32768) 2) ((fx< home 42668) 0)
+        (t 1)))
+(def- cluster-keys ((x i64) (left i64) (got !u8-vec) (acc (list i64))) -> (list i64)
+  (if (fx= left 0) acc
+    (let* ((k (fx* x 3)) (home (fxand (s/dw-fast-hash-i64 305419896 k) 65535))
+           (n (u8-vec-ref got home)))
+      (if (fx< n (wanted home))
+        (cluster-keys (fx+ x 1) (fx- left 1) (u8-vec-set got home (fx+ n 1)) (cons k acc))
+        (cluster-keys (fx+ x 1) left got acc)))))
+
+;; The scan of home range [0..32768) runs through that cluster back to its own first slots, which
+;; it must not merge twice. The scan of [32768..65536) reads part of the same cluster and must
+;; skip every key whose home is in the other range. All 42,868 keys share lane 0 and sum to one.
+(def- test-wrap ((b i64-vec) (cfg s/DwExecConfig)) -> bool (!actors)
+  (let* ((n 42868) (ks (i64-vec-from-list (cluster-keys 0 n (u8-vec-make 65536 0) nil)))
+         (ch (c/make-dwchunk n (s/dw-pvec-from-list
+               (list (c/ChunkI64 ks nil) (c/ChunkF64 (s/dw-make-f64-vec n 1.0) nil)))))
+         (tbl (stripe-table (q3-schema) (list ch (block 1 -1 0.5))))
+         (want (ea/dw-exec-radix-group-topn b cfg tbl 0 1 300)))
+    (and (fx= (len want) 300) (q3-all (list 1 2 8) b cfg tbl 300 want))))
+
+;; The next left keys from 3x on whose home slot in a 65,536-slot table is in [lo..hi).
+(def- range-keys ((x i64) (left i64) (lo i64) (hi i64) (acc (list i64))) -> (list i64)
+  (if (fx= left 0) acc
+    (let* ((k (fx* x 3)) (home (fxand (s/dw-fast-hash-i64 305419896 k) 65535)))
+      (if (and (fx>= home lo) (fx< home hi))
+        (range-keys (fx+ x 1) (fx- left 1) lo hi (cons k acc))
+        (range-keys (fx+ x 1) left lo hi acc)))))
+
+;; One 0.5 row per key.
+(def- key-chunk ((ks (list i64))) -> c/DwChunk
+  (let ((n (len ks)))
+    (c/make-dwchunk n (s/dw-pvec-from-list
+      (list (c/ChunkI64 (i64-vec-from-list ks) nil) (c/ChunkF64 (s/dw-make-f64-vec n 0.5) nil))))))
+
+;; n rows of key w: two ones, then zeros.
+(def- ones-chunk ((n i64) (w i64)) -> c/DwChunk
+  (c/make-dwchunk n (s/dw-pvec-from-list
+    (list (c/ChunkI64 (i64-vec-make n w) nil)
+          (c/ChunkF64 (f64-vec-set (f64-vec-set (s/dw-make-f64-vec-mut n 0.0) 0 1.0) 1 1.0) nil)))))
+
+;; Key w sums to 1e16 + 2 over lanes, where its two ones add up first, and to 1e16 in one fold.
+(def- fold-ok ((b i64-vec) (cfg s/DwExecConfig) (w i64) (chs (list c/DwChunk)) (tree bool)) -> bool
+              (!actors)
+  (q3-all (widths) b cfg (stripe-table (q3-schema) chs) 1
+          (list (cons w (if tree 10000000000000002.0 10000000000000000.0)))))
+
+;; All keys of ks but the first fit in the lane tables and all of them overflow one. Every width
+;; must change from the tree to the serial fold at the same key. The table has pads + 3 chunks.
+(def- limit-ok ((b i64-vec) (cfg s/DwExecConfig) (ks (list i64)) (pads i64) (rows i64)) -> bool
+               (!actors)
+  (let* ((w (car (cdr ks)))
+         (rest (cons (block 1 w 10000000000000000.0)
+                     (cons (ones-chunk rows w) (place 0 pads (block rows w 0.0) nil nil)))))
+    (and (fold-ok b cfg w (cons (key-chunk (cdr ks)) rest) t)
+         (fold-ok b cfg w (cons (key-chunk ks) rest) nil))))
+
+;; n more lanes of 18,750 new keys each.
+(def- key-lanes ((i i64) (n i64) (pad c/DwChunk) (acc (list c/DwChunk))) -> (list c/DwChunk)
+  (if (fx>= i n) (reverse acc)
+    (key-lanes (fx+ i 1) n pad
+               (cons pad (cons (key-chunk (range-keys (fx* i 18750) 18750 0 65536 nil)) acc)))))
+
+;; 45,875 keys fill one lane table. 22,937 fill the home-slot range of one merge partition, for
+;; two ranges and for the middle one of three, whose edges are no power of two. 150,000 keys
+;; over eight lanes fit everywhere and make the one-table form at T=1 grow twice.
+(def- test-limits ((b i64-vec) (cfg s/DwExecConfig)) -> bool (!actors)
+  (let ((big (block 1 0 10000000000000000.0)) (ones (block 2 0 1.0))
+        (low (range-keys 1 22938 0 32768 nil)))
+    (and (limit-ok b cfg (range-keys 1 45876 0 65536 nil) 5 20000)
+         ;; 12,000 keys of the other range make the one table grow before this range fills up.
+         (limit-ok b cfg (cons (car low) (append (range-keys 1 12000 32768 65536 nil) (cdr low)))
+                   1 8000)
+         (limit-ok b cfg (range-keys 1 22938 32768 65536 nil) 1 8000)
+         (limit-ok b cfg (range-keys 1 22938 21845 43690 nil) 0 45000)
+         (fold-ok b cfg 0 (append (key-lanes 0 1 big nil) (key-lanes 1 2 ones nil)
+                                  (key-lanes 2 8 (block 1 3 0.0) nil)) t))))
+
+;; 2,000 rows from g0, one per key, stride 10,007. Eight keys in 4,096 take a special value and
+;; the rest share about 10,000 values, so NaNs, infinities, signed zeros and plain sums all tie.
+(def- sparse-special-chunk ((g0 i64) (i i64) (early bool) (kv !i64-vec) (av !f64-vec)) -> c/DwChunk
+  (if (fx>= i 2000)
+    (c/make-dwchunk 2000 (s/dw-pvec-from-list (list (c/ChunkI64 kv nil) (c/ChunkF64 av nil))))
+    (let ((g (fx+ g0 i)))
+      (sparse-special-chunk g0 (fx+ i 1) early (i64-vec-set kv i (fx* g 10007))
+                            (f64-vec-set av i (special (fxmod g 4096) g early))))))
+(def- sparse-special-chunks ((ci i64) (acc (list c/DwChunk))) -> (list c/DwChunk)
+  (if (fx< ci 0) acc
+    (sparse-special-chunks (fx- ci 1)
+      (cons (sparse-special-chunk (fx* ci 2000) 0 (fx< ci 37) (i64-vec-make 2000 0)
+                                  (s/dw-make-f64-vec-mut 2000 0.0)) acc))))
+
+;; Strict (sum DESC, key ASC) order with NaN first, written without the engine's comparator.
+(def- ranked ((xs (list (pair i64 f64)))) -> bool
+  (or (null xs) (null (cdr xs))
+      (let* ((a (car xs)) (b (car (cdr xs))) (na (s/dw-f64-nan-p (cdr a)))
+             (nb (s/dw-f64-nan-p (cdr b))))
+        (and (or (and na (not nb)) (and (not na) (not nb) (f64> (cdr a) (cdr b)))
+                 (and (or (and na nb) (f64= (cdr a) (cdr b))) (< (car a) (car b))))
+             (ranked (cdr xs))))))
+(def- take-kv ((xs (list (pair i64 f64))) (k i64) (acc (list (pair i64 f64))))
+              -> (list (pair i64 f64))
+  (if (or (null xs) (fx<= k 0)) (reverse acc) (take-kv (cdr xs) (fx- k 1) (cons (car xs) acc))))
+
+;; Every k is the same prefix of the full ranking at T=1, 2 and 8.
+(def- prefixes-ok ((ks (list i64)) (b i64-vec) (cfg s/DwExecConfig) (tbl c/DwTable)
+                   (full (list (pair i64 f64)))) -> bool (!actors)
+  (or (null ks)
+      (and (q3-all (list 1 2 8) b cfg tbl (car ks) (take-kv full (car ks) nil))
+           (prefixes-ok (cdr ks) b cfg tbl full))))
+
+;; Ranking every key at T=1 stays within 10x of the serial engine, which ranks with a heap. Sorted
+;; insertion is over 200x slower here. Three tries absorb scheduling noise.
+(def- rank-fast ((tries i64) (b i64-vec) (cfg s/DwExecConfig) (tbl c/DwTable)) -> bool
+                (!io !actors)
+  (let* ((t0 (sys-time-ns)) (n1 (len (ea/dw-exec-radix-group-topn b cfg tbl 0 1 150000)))
+         (t1 (sys-time-ns)) (n2 (len (ep/dw-par-q3-topn b cfg tbl 0 1 150000 1)))
+         (t2 (sys-time-ns)))
+    (cond ((not (and (fx= n1 150000) (fx= n2 150000))) nil)
+          ((fx< (fx- t2 t1) (fx* 10 (fx- t1 t0))) t)
+          ((fx<= tries 1) (print "slow rank: " (fx- t2 t1) " ns, serial " (fx- t1 t0)) nil)
+          (t (rank-fast (fx- tries 1) b cfg tbl)))))
+
+;; 150,000 keys grow the one table twice, to 262,144 slots. Both sides of k = 64, where sorted
+;; insertion gives way to the heap, must agree with one full ranking.
+(def- test-large-k ((b i64-vec) (cfg s/DwExecConfig)) -> bool (!io !actors)
+  (let* ((tbl (stripe-table (q3-schema) (sparse-special-chunks 74 nil)))
+         (full (ep/dw-par-q3-topn b cfg tbl 0 1 150000 1)))
+    (and (fx= (len full) 150000) (ranked full)
+         (prefixes-ok (list 1 20 64 65 1000 10000 20000 150000 200000) b cfg tbl full)
+         (rank-fast 3 b cfg tbl))))
+
+;; n rows alternating between keys 5 and 5e9 with amount 0.5. Every 2,048th key from row 7 on is
+;; NULL over a poisoned slot, and so is the amount of every 2,048th row from row 8 on.
+(def- sparse-null-chunk ((i i64) (n i64) (kv !i64-vec) (av !f64-vec) (kbm !i64-vec) (abm !i64-vec))
+                        -> c/DwChunk
+  (if (fx>= i n)
+    (c/make-dwchunk n (s/dw-pvec-from-list (list (c/ChunkI64 kv kbm) (c/ChunkF64 av abm))))
+    (let* ((m (fxand i 2047)) (k-ok (not (fx= m 7))) (v-ok (not (fx= m 8))))
+      (sparse-null-chunk (fx+ i 1) n
+        (i64-vec-set kv i (if k-ok (if (fx= (fxand i 1) 0) 5 5000000000) i))
+        (f64-vec-set av i (if v-ok 0.5 (s/dw-f64-nan)))
+        (c/dw-valid-set kbm i k-ok) (c/dw-valid-set abm i v-ok)))))
+
+;; nc references to one nullable chunk of n rows, a multiple of 2,048 plus an even tail over 8,
+;; return the exact sums at every width in ts. mem is the query memory budget.
+(def- nulls-ok ((nc i64) (n i64) (mem i64) (ts (list i64))) -> bool (!actors)
+  (let* ((ch (sparse-null-chunk 0 n (i64-vec-make n 0) (s/dw-make-f64-vec-mut n 0.0)
+                                (i64-vec-make (c/dw-valid-words n) 0)
+                                (i64-vec-make (c/dw-valid-words n) 0)))
+         (tbl (stripe-table (q3-schema) (place 0 nc ch nil nil)))
+         (cfg (s/make-dwexecconfig 2097152 mem 50000000 10000000 305419896 t nil 1))
+         (v (f64* 0.5 (f64 (fx* nc (fx- (fxshr n 1) (fxshr (fx+ n 2047) 11)))))))
+    (q3-all ts (s/dw-sbbf-make-table) cfg tbl 3 (list (cons 5 v) (cons 5000000000 v)))))
+
+;; Entry points for test-heap. The rows compact to 64 MiB and 128 MiB, and one large chunk alone to
+;; 16 MiB, so only a scan that holds one window of a nullable chunk at a time fits.
+(def heap-32m () -> str (!actors)
+  (if (and (nulls-ok 2048 2048 8388608 (list 1 2 8)) (nulls-ok 4 1048576 268435456 (list 1 8)))
+    "HEAP_OK" "BAD"))
+(def heap-16m () -> str (!actors)
+  (if (and (nulls-ok 4096 2048 8388608 (list 2 8)) (nulls-ok 4096 2048 268435456 (list 1 2 8)))
+    "HEAP_OK" "BAD"))
+
+;; Run fn of this binary with a 64 KiB nursery under a hard heap cap.
+(def- capped-ok ((fn-name str) (cap str)) -> bool (!io !exec)
+  (let* ((r (sh/exec-cmd (list "/usr/bin/env" (cat "ALIEN_MAX_HEAP=" cap) (car (sys-argv))
+                               "--gc-size" "65536" "--call" fn-name) ""))
+         (ok (and (fx= (at r 0) 0) (fx>= (string-find (at r 1) "HEAP_OK" 0) 0))))
+    (if (not ok) (print fn-name " under " cap ": " r) nil)
+    ok))
+(def- test-heap () -> bool (!io !exec)
+  (and (capped-ok "heap-32m" "33554432") (capped-ok "heap-16m" "16777216")))
+
+;; Run all parallel edge and parity tests.
+(def main () -> i64 (!io !exec !actors)
   (let* ((sc (q3-schema))
          (sbbf (s/dw-sbbf-make-table))
          (cfg (s/dw-default-config))
@@ -103,54 +583,85 @@
                         (null (ep/dw-par-q3-topn sbbf cfg empty-tbl 0 1 10 2))
                         (null (ep/dw-par-q3-topn sbbf cfg empty-tbl 0 1 10 4))
                         (null (ep/dw-par-q3-topn sbbf cfg empty-tbl 0 1 10 8))))
-         ;; 2. Dense positive small spans (base-k == 0 and offset, odd-row tail, k == 0, k > span)
-         (tbl-sm0 (make-dense-tbl sc 16 1024 0 1024 nil 0 (pvec-empty)))
-         (tbl-sm5 (make-dense-tbl sc 16 1024 500 512 nil 0 (pvec-empty)))
-         (tbl-odd (make-dense-tbl sc 4 1023 0 1024 nil 0 (pvec-empty)))
-         (ok-sm (and (parity-ok sbbf cfg tbl-sm0 15)
+         ;; 2. Dense positive small spans at 1, 2, 4 and 8 lanes (base-k == 0 and offset, odd-row
+         ;; tail, k == 0, k > span)
+         (tbl-one (make-dense-tbl sc 16 1024 0 1024 nil 0 (pvec-empty)))
+         (tbl-sm0 (make-dense-tbl sc 130 1024 0 1024 nil 0 (pvec-empty)))
+         (tbl-sm5 (make-dense-tbl sc 66 1024 500 512 nil 0 (pvec-empty)))
+         (tbl-odd (make-dense-tbl sc 35 1023 0 1024 nil 0 (pvec-empty)))
+         (ok-sm (and (parity-ok sbbf cfg tbl-one 15)
+                     (parity-ok sbbf cfg tbl-sm0 15)
                      (parity-ok sbbf cfg tbl-sm0 0)
                      (parity-ok sbbf cfg tbl-sm5 15)
                      (parity-ok sbbf cfg tbl-sm5 600)
                      (parity-ok sbbf cfg tbl-odd 1024)))
-         ;; 3. Dense positive medium spans (16 chunks of 2048 rows, span = 16384 <= 131072)
+         ;; 3. Dense positive medium spans (16 or 66 chunks of 2048 rows, span = 16384)
          (tbl-md (make-dense-tbl sc 16 2048 0 16384 nil 0 (pvec-empty)))
-         (tbl-md-off (make-dense-tbl sc 16 2048 100 16384 nil 0 (pvec-empty)))
+         (tbl-md-off (make-dense-tbl sc 66 2048 100 16384 nil 0 (pvec-empty)))
          (ok-md (and (parity-ok sbbf cfg tbl-md 20)
                      (parity-ok sbbf cfg tbl-md-off 20)))
          ;; 4. Dense positive medium span with fewer chunks than workers
-         (tbl-few (make-dense-tbl sc 2 2048 0 16384 nil 0 (pvec-empty)))
+         (tbl-few (make-dense-tbl sc 2 20480 0 16384 nil 0 (pvec-empty)))
          (ok-few (parity-ok sbbf cfg tbl-few 10))
-         ;; 5. Dense non-positive values (including full-span k = 16384 to verify zero/neg sums and seen bitmap)
-         (tbl-neg-sm (make-dense-tbl sc 8 1024 0 512 t 0 (pvec-empty)))
-         (tbl-neg-md (make-dense-tbl sc 8 1024 0 16384 t 0 (pvec-empty)))
+         ;; 5. Dense non-positive values (including full-span k = 16384 to verify zero/neg sums
+         ;; and seen bitmap)
+         (tbl-neg-sm (make-dense-tbl sc 66 1024 0 512 t 0 (pvec-empty)))
+         (tbl-neg-md (make-dense-tbl sc 130 1024 0 16384 t 0 (pvec-empty)))
          (ok-neg (and (parity-ok sbbf cfg tbl-neg-sm 15)
                       (parity-ok sbbf cfg tbl-neg-md 15)
                       (parity-ok sbbf cfg tbl-neg-md 16384)))
-         ;; 6. High-cardinality Tier-2 non-fallback (span > 131072, 2000 distinct keys)
-         (tbl-t2-ok (make-sparse-tbl sc 8 2048 10000 2000 0 (pvec-empty)))
-         (ok-t2 (parity-ok sbbf cfg tbl-t2-ok 20))
-         ;; 7. High-cardinality Tier-2 Phase-1 overflow (50000 keys/worker at T=3 > ml1=45875, P2 fits)
-         ;;    and Phase-2 overflow fallback (100000 distinct keys, > ml2=22937 at T=3/4)
-         (tbl-t2-p1 (make-sparse-tbl sc 75 2000 -4 50000 0 (pvec-empty)))
+         ;; 6. High-cardinality Tier-2 non-fallback (span > 131072). All 20,000 keys at 30% load
+         ;; straddle the partition edges, and a full ranking shows any lost or doubled key.
+         (tbl-t2-ok (make-sparse-tbl sc 66 2048 10000 2000 0 (pvec-empty)))
+         (tbl-t2-all (make-sparse-tbl sc 66 2048 10007 20000 0 (pvec-empty)))
+         (ok-t2 (and (parity-ok sbbf cfg tbl-t2-ok 20) (parity-ok sbbf cfg tbl-t2-all 20000)))
+         ;; 7. Phase 1 exceeds 45,875 keys per lane. Phase 2 distributes 100,000
+         ;; keys over four logical partitions, exceeding the 22,937-key limit.
+         (tbl-t2-p1 (make-sparse-tbl sc 200 2000 -4 50000 0 (pvec-empty)))
          (tbl-t2-ovf (make-sparse-tbl sc 50 2000 4 100000 0 (pvec-empty)))
          (ok-t2-ovf (and (parity-ok sbbf cfg tbl-t2-p1 20)
                          (parity-ok sbbf cfg tbl-t2-ovf 20)))
-         ;; 8. Many rows per key (128 chunks, 8 workers, rows = 16x span), negative base-k, and large k (> 64, 4096, k = span)
+         ;; 8. Many rows per key (128 chunks, 8 workers, rows = 16x span), negative base-k, and
+         ;; large k (> 64, 4096, k = span)
          (tbl-hi (make-dense-tbl sc 128 2048 0 16384 nil 0 (pvec-empty)))
-         (tbl-negk (make-dense-tbl sc 16 1024 -500 512 nil 0 (pvec-empty)))
+         (tbl-negk (make-dense-tbl sc 34 1024 -500 512 nil 0 (pvec-empty)))
          (ok-hi (and (parity-ok sbbf cfg tbl-hi 20) (parity-ok sbbf cfg tbl-hi 4096)))
          (ok-negk (and (parity-ok sbbf cfg tbl-negk 15) (parity-ok sbbf cfg tbl-negk 512)))
          (ok-bigk (and (parity-ok sbbf cfg tbl-md 65) (parity-ok sbbf cfg tbl-md 4096)
                        (parity-ok sbbf cfg tbl-md 16384)))
-         ;; 9. Forward-looking guard: strict-float-det off must match default strict serial and parallel results
+         ;; 9. Forward-looking guard: strict-float-det off must match default strict serial and
+         ;; parallel results
          (cfg-ns (s/make-dwexecconfig 2097152 268435456 50000000 10000000 305419896 nil nil 1))
          (ok-ns (and (cross-cfg-ok sbbf cfg cfg-ns tbl-md 20)
                      (cross-cfg-ok sbbf cfg cfg-ns tbl-hi 20)
                      (cross-cfg-ok sbbf cfg cfg-ns tbl-neg-md 15)))
-         (all-ok (and ok-empty ok-sm ok-md ok-few ok-neg ok-t2 ok-t2-ovf ok-hi ok-negk ok-bigk ok-ns)))
+         ;; 10. Many small chunks stay on eight lanes. Each key merges once per lane.
+         (many (and
+                 (parity-ok sbbf cfg (make-dense-tbl sc 1024 128 0 32 nil 0 (pvec-empty)) 8)
+                 (parity-ok sbbf cfg (make-dense-tbl sc 2048 64 0 32 t 0 (pvec-empty)) 8)
+                 (parity-ok sbbf cfg (make-dense-tbl sc 4096 32 0 32 nil 0 (pvec-empty)) 8)
+                 (parity-ok sbbf cfg (make-sparse-tbl sc 4096 32 1000 2000 0 (pvec-empty)) 8)))
+         ;; 11. Fixed-tree reduction order, edge tiles, special values and config routing.
+         (top (test-order sbbf cfg))
+         (tiles (test-tiles sbbf cfg))
+         (groups (test-groups sbbf cfg cfg-ns))
+         (specials (test-special sbbf cfg))
+         (config (test-config sbbf cfg cfg-ns))
+         (wrap (test-wrap sbbf cfg))
+         (limits (test-limits sbbf cfg))
+         (large-k (test-large-k sbbf cfg))
+         ;; 12. Nullable chunks of one, several and partial windows, then under a capped heap.
+         (nulls (and (nulls-ok 72 2048 268435456 (widths)) (nulls-ok 30 6000 268435456 (widths))
+                     (nulls-ok 72 2048 8388608 (widths)) (nulls-ok 30 6000 8388608 (widths))
+                     (nulls-ok 30 6000 1048576 (widths)) (test-heap)))
+         (all-ok (and ok-empty ok-sm ok-md ok-few ok-neg ok-t2 ok-t2-ovf ok-hi ok-negk
+                      ok-bigk ok-ns many top tiles groups specials config wrap limits
+                      large-k nulls)))
     (print "empty=" ok-empty " sm=" ok-sm " md=" ok-md " few=" ok-few
            " neg=" ok-neg " t2=" ok-t2 " t2_ovf=" ok-t2-ovf " hi=" ok-hi " negk=" ok-negk
-           " bigk=" ok-bigk " nostrict=" ok-ns)
+           " bigk=" ok-bigk " nostrict=" ok-ns " many=" many " top=" top " tiles=" tiles
+           " groups=" groups " specials=" specials " config=" config " wrap=" wrap
+           " limits=" limits " large_k=" large-k " nulls=" nulls)
     (if all-ok
       (progn (print "DW_PAR_Q3_OK ALL_TESTS_PASSED") 0)
       (error "DW_PAR_Q3_FAIL"))))
