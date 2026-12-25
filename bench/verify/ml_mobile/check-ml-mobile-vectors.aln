@@ -1,13 +1,13 @@
-#!/usr/bin/env alien-run
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir bench/verify
 ;;; bench/verify/ml_mobile/check-ml-mobile-vectors.aln -- Live .pins provenance audit and differential
 ;;; vector harness linking MlMobile{Quant,Layout,Plan,Vision}Proofs.lean to live lib/ml_mobile/*.aln modules.
 ;;;
 ;;; Verifies (fail closed, zero `lean` binary required):
 ;;;   1. Full structure of `bench/verify/ml_mobile/theorems.txt` (unique valid `lean_version: version X.Y.Z,
 ;;;      commit <hex>` header, 3-token 64-hex obligation lines, no duplicates, canonical 8 ml_mobile Lean
-;;;      files only, exact per-file obligation counts totaling 82).
-;;;   2. Every non-generated ml_mobile proof file carries exactly one `-- @alien-proof: pinned-model`
-;;;      and exactly one `-- @alien-pins: <path>` within its first 30 lines.
+;;;      files only, exact per-file obligation counts totaling 97).
+;;;   2. Quant and layout are extracted, plan and vision pinned-model. Each proof retains exactly
+;;;      one `-- @alien-pins: <path>` within its first 30 lines.
 ;;;   3. Every .pins file parses strictly as `(ml-mobile-pin ...)` with no unknown or duplicate fields,
 ;;;      matches `theorems.txt`'s Lean version, matches the exact SHA-256 of the normalized LF contents
 ;;;      of its Lean file, agrees with live constants derived from `lib/ml_mobile/*.aln`, and verifies
@@ -15,18 +15,23 @@
 ;;;      `piece-sha256`, the hash of the live `ampk_view_piece` production slice, checked fail closed.
 ;;;   4. Live differential vectors compare executable formulas, bounds, multi-block parity, and ties
 ;;;      from `MlMobile{Quant,Layout,Plan}Proofs.lean` directly against `lib/ml_mobile/{ref_numerics,
-;;;      kernels_q8,ref_layout,ampk_defs,ampk_plan_check,ref_sample,verify_quant,verify_layout,
-;;;      verify_plan}.aln`. Vision compares the paired contracts to ref_vision and independent
+;;;      kernels_q8,ref_layout,ampk_defs,ampk_plan_check,ref_sample}.aln` and the local verify_*.aln
+;;;      modules. Vision compares the paired contracts to ref_vision and independent
 ;;;      boundaries; the Lean manifest additionally replays the pinned native leaf.
 ;;;
-;;; Usage: check-ml-mobile-vectors.aln [--check | --self-test]
+;;; Usage: check-ml-mobile-vectors.aln [--check | --self-test | --emit-replay] [--require-native]
 
 (import crypto :as crypto)
+(import obligation_ids :as ids)
+(import native_bounds :as bounds)
 (import sh :as sh)
 (import str :as s)
+(import verify_ml_anchors :as anchors)
+(import verify_ml_anchor_cases :as cases)
 (import ml_mobile.ampk_check :as ac)
 (import ml_mobile.ampk_defs :as ad)
 (import ml_mobile.ampk_plan_check :as ap)
+(import ml_mobile.ampk_plan_ops_check :as ops)
 (import ml_mobile.kernels_q8 :as kq8)
 (import ml_mobile.ref_layout :as rl)
 (import ml_mobile.ref_numerics :as rn)
@@ -43,7 +48,7 @@
 ;; Vision pins cover both the entire native leaf and the extractable contract.
 (def- vision-lean-path () -> str "bench/verify/ml_mobile/MlMobileVisionProofs.lean")
 
-;; Canonical (lean-file, pins-file) pairs for the pinned-model proof files.
+;; Both extracted and pinned-model proofs retain independent domain pins.
 (def- pinned-pairs () -> (list (pair str str))
   (list
     (cons "bench/verify/ml_mobile/MlMobileQuantProofs.lean"
@@ -54,14 +59,14 @@
           "bench/verify/ml_mobile/MlMobilePlanProofs.pins")
     (cons (vision-lean-path) "bench/verify/ml_mobile/MlMobileVisionProofs.pins")))
 
-;; Exact expected obligation counts per canonical ml_mobile Lean file in bench/verify/ml_mobile/theorems.txt (total 82).
+;; Exact expected obligation counts per canonical ml_mobile Lean file in bench/verify/ml_mobile/theorems.txt (total 97).
 (def- manifest-expected-counts () -> (list (pair str i64))
   (list
-    (cons "bench/verify/ml_mobile/MlMobileQuantContracts.lean" 1)
-    (cons "bench/verify/ml_mobile/MlMobileLayoutContracts.lean" 1)
+    (cons "bench/verify/ml_mobile/MlMobileQuantTypedExtracted.lean" 6)
+    (cons "bench/verify/ml_mobile/MlMobileLayoutTypedExtracted.lean" 1)
     (cons "bench/verify/ml_mobile/MlMobilePlanContracts.lean" 6)
-    (cons "bench/verify/ml_mobile/MlMobileQuantProofs.lean" 22)
-    (cons "bench/verify/ml_mobile/MlMobileLayoutProofs.lean" 12)
+    (cons "bench/verify/ml_mobile/MlMobileQuantProofs.lean" 28)
+    (cons "bench/verify/ml_mobile/MlMobileLayoutProofs.lean" 16)
     (cons "bench/verify/ml_mobile/MlMobilePlanProofs.lean" 21)
     (cons "bench/verify/ml_mobile/MlMobileVisionContracts.lean" 7)
     (cons (vision-lean-path) 12)))
@@ -172,7 +177,7 @@
               ver
               "")))))))
 
-;; Strictly validate theorems.txt (unique valid lean_version, canonical 8 files only, exact 82 obligations).
+;; Strictly validate theorems.txt (unique valid lean_version, canonical 8 files only, exact 97 obligations).
 (def- parse-theorems-manifest ((raw str)) -> (pair bool str)
   (let ((exp-map (manifest-expected-map (manifest-expected-counts) (map))))
     (parse-manifest-loop (s/split-lines (normalize-lf raw)) 1 "" (map) (map) exp-map 0)))
@@ -185,8 +190,8 @@
       (cond
         ((fx= (len ver) 0) (cons nil "theorems.txt missing valid lean_version: line"))
         ((not (null cerr)) (cons nil cerr))
-        ((not (fx= cnt 82))
-         (cons nil (cat "theorems.txt total obligation count mismatch: got " (str cnt) ", expected 82")))
+        ((not (fx= cnt 97))
+         (cons nil (cat "theorems.txt total obligation count mismatch: got " (str cnt) ", expected 97")))
         (t (cons t ver))))
     (let ((tr (s/trim (car lines))))
       (cond
@@ -202,8 +207,8 @@
          (let ((ws (s/split-ws tr)))
            (if (not (fx= (len ws) 3))
              (cons nil (cat "theorems.txt malformed entry at line " (str lno)))
-             (let* ((fp (car ws))
-                    (tn (cadr ws))
+             (let* ((id (ids/resolve (car ws) (cadr ws)))
+                    (fp (car id)) (tn (cdr id))
                     (sh (car (cdr (cdr ws))))
                     (key (cat fp ":" tn)))
                (cond
@@ -230,22 +235,6 @@
              (cons nil acc)
              (parse-const-map (cdr entries) (put acc k v))))
          (cons nil acc))))))
-
-;; Parse `(model-constants (sym fixnum "lean-snippet") ...)` into (ok . (list #(name val snippet))), rejecting dotted tails.
-(def- parse-model-consts ((entries any) (seen (map str bool)) (acc (list (vec any))))
-  -> (pair bool (list (vec any)))
-  (cond
-    ((null entries) (cons t (reverse acc)))
-    ((not (pairp entries)) (cons nil nil))
-    (t
-     (let ((e (car entries)))
-       (if (and (proper-list-len-p e 3) (symbolp (car e))
-                (fixnump (cadr e)) (stringp (car (cdr (cdr e)))))
-         (let ((k (str (car e))) (v (fx+ (cadr e) 0)) (snip (car (cdr (cdr e)))))
-           (if (or (has seen k) (fx= (len snip) 0))
-             (cons nil nil)
-             (parse-model-consts (cdr entries) (put seen k t) (cons (vec k v snip) acc))))
-         (cons nil nil))))))
 
 ;; Index top-level fields of `(ml-mobile-pin ...)`, rejecting dotted lists, unknown fields, and duplicate keys.
 (def- collect-pin-fields ((fields any) (seen (map str any))) -> (pair bool any)
@@ -296,12 +285,10 @@
                   ((and (has fm "piece-sha256") (not (sha256-hex-p piece))) (cons nil "invalid piece-sha256"))
                   ((not has-pc) (cons nil "missing pinned-constants"))
                   ((not has-mc) (cons nil "missing model-constants"))
-                  (t (let ((cm (parse-const-map (get fm "pinned-constants") (map)))
-                           (mc (parse-model-consts (get fm "model-constants") (map) nil)))
-                       (cond
-                         ((not (car cm)) (cons nil "invalid, dotted, non-fixnum, or duplicate entry in pinned-constants"))
-                         ((not (car mc)) (cons nil "invalid, dotted, non-fixnum, or duplicate entry in model-constants"))
-                         (t (cons t (vec lver psha lfile harn (cdr cm) (cdr mc) piece)))))))))))))))
+                  (t (let ((cm (parse-const-map (get fm "pinned-constants") (map))))
+                       (if (not (car cm))
+                         (cons nil "invalid, dotted, non-fixnum, or duplicate entry in pinned-constants")
+                         (cons t (vec lver psha lfile harn (cdr cm) (get fm "model-constants") piece))))))))))))))
 
 ;; Check exact key-set and value equality of pinned-constants map cm against live-derived expectations.
 (def- verify-consts ((cm (map str i64)) (want (list (pair str i64)))) -> (pair bool str)
@@ -319,96 +306,6 @@
         ((not (fx= (get cm k) live))
          (cons nil (cat "pinned constant mismatch for " k ": pinned=" (str (get cm k)) " live=" (str live))))
         (t (verify-consts-loop cm (cdr want)))))))
-
-;; True iff byte c is an ASCII identifier/number character [0-9A-Za-z_].
-(def- ascii-ident-char-p ((c i64)) -> bool
-  (or (and (fx>= c 48) (fx<= c 57))
-      (and (fx>= c 65) (fx<= c 90))
-      (and (fx>= c 97) (fx<= c 122))
-      (fx= c 95)))
-
-;; True iff tok appears in hay[lo..hi) bounded on both sides in hay by non-[0-9A-Za-z_] characters.
-(def- has-bounded-int-in-slice ((hay str) (lo i64) (hi i64) (tok str) (from i64)) -> bool
-  (let ((idx (string-find hay tok from))
-        (tlen (len tok))
-        (hlen (len hay)))
-    (cond
-      ((or (fx< idx 0) (fx> (fx+ idx tlen) hi)) nil)
-      (t
-       (let* ((left-ok (or (fx= idx 0) (not (ascii-ident-char-p (byte hay (fx- idx 1))))))
-              (end (fx+ idx tlen))
-              (right-ok (or (fx>= end hlen) (not (ascii-ident-char-p (byte hay end))))))
-         (if (and left-ok right-ok)
-           t
-           (has-bounded-int-in-slice hay lo hi tok (fx+ idx 1))))))))
-
-;; Identifier-led anchors must start at a Lean token, not a suffix such as n in bn.
-;; Allow only whitespace and opening delimiters before the canonical identifiers.
-(def- snippet-carries-token-in-src ((lean-norm str) (snip str) (tok str) (from i64)) -> bool
-  (let ((idx (string-find lean-norm snip from)))
-    (cond
-      ((fx< idx 0) nil)
-      ((and (or (= idx 0) (not (ascii-ident-char-p (byte snip 0)))
-                (let ((c (byte lean-norm (- idx 1)))) (or (<= c 32) (= c 40) (= c 91) (= c 123))))
-            (has-bounded-int-in-slice lean-norm idx (fx+ idx (len snip)) tok idx)) t)
-      (t (snippet-carries-token-in-src lean-norm snip tok (fx+ idx 1))))))
-
-;; Exact canonical (key . "{N}"-anchor-template) list for each proof file (fails closed on unknown paths).
-(def- expected-model-const-anchors ((lean-file str)) -> (pair bool (list (pair str str)))
-  (cond
-    ((equal lean-file "bench/verify/ml_mobile/MlMobileQuantProofs.lean")
-     (cons t (list
-               (cons "q6-k-superblock-max" "-{N} <= sumInt 16 (fun k => scales k * q6kSubblockDot q qa k)")
-               (cons "q4-k-superblock-max" "-{N} <= sumInt 8 (fun i => sc i * isum i)")
-               (cons "q4-k-min-max" "-{N} <= sumInt 8 (fun i => m i * bsum i)"))))
-    ((equal lean-file "bench/verify/ml_mobile/MlMobileLayoutProofs.lean")
-     (cons t (list
-               (cons "span-align" "def spanAlign : Nat := {N}")
-               (cons "span-max-size" "def spanMaxSize : Nat := {N}"))))
-    ((equal lean-file (vision-lean-path))
-     (cons t (list (cons "axis-limit" "n <= {N}") (cons "target-limit" "bn <= {N}")
-                   (cons "tap-limit" "km <= {N}") (cons "float-limit" "out <= {N}"))))
-    ((equal lean-file "bench/verify/ml_mobile/MlMobilePlanProofs.lean")
-     (cons t (list
-               (cons "attn-tile-len" "min {N} (L - {N} * t)")
-               (cons "i8mm-stack-cap" "i8mmPathStack frame p <= {N}"))))
-    (t (cons nil nil))))
-
-;; Index parsed model-constants entries into map name -> #(name val snip).
-(def- index-model-consts ((mcs (list (vec any))) (acc (map str (vec any)))) -> (map str (vec any))
-  (if (null mcs)
-    acc
-    (index-model-consts (cdr mcs) (put acc (at (car mcs) 0) (car mcs)))))
-
-;; Verify exact model-constants key set, canonical Lean anchor template, and bounded numeric token in Lean source.
-(def- verify-model-consts ((mcs (list (vec any))) (want-anchors (list (pair str str))) (lean-norm str)) -> (pair bool str)
-  (if (not (fx= (len mcs) (len want-anchors)))
-    (cons nil (cat "model-constants count mismatch: pinned=" (str (len mcs)) " expected=" (str (len want-anchors))))
-    (verify-model-consts-loop (index-model-consts mcs (map)) want-anchors lean-norm)))
-
-;; Loop checking each required model-constant matches its exact canonical `{N}` anchor template and Lean source token.
-(def- verify-model-consts-loop ((mm (map str (vec any))) (want-anchors (list (pair str str))) (lean-norm str)) -> (pair bool str)
-  (if (null want-anchors)
-    (cons t "ok")
-    (let* ((k (car (car want-anchors)))
-           (tmpl (cdr (car want-anchors))))
-      (if (not (has mm k))
-        (cons nil (cat "missing model-constant: " k))
-        (let* ((e (get mm k))
-               (v (at e 1))
-               (tok (str v))
-               (snip (at e 2))
-               (want-snip (s/replace-all tmpl "{N}" tok)))
-          (cond
-            ((not (equal snip want-snip))
-             (cons nil (cat "model-constant " k " snippet does not match canonical Lean anchor: got '" snip "', expected '" want-snip "'")))
-            ((not (has-bounded-int-in-slice snip 0 (len snip) tok 0))
-             (cons nil (cat "model-constant " k " snippet does not contain complete integer token " tok)))
-            ((not (s/contains lean-norm snip))
-             (cons nil (cat "model-constant " k " snippet not found in Lean source: " snip)))
-            ((not (snippet-carries-token-in-src lean-norm snip tok 0))
-             (cons nil (cat "model-constant " k " value " tok " is truncated against Lean source token or identifier")))
-            (t (verify-model-consts-loop mm (cdr want-anchors) lean-norm))))))))
 
 ;; ---- Shared O(N) byte/vector helpers ----
 
@@ -653,16 +550,15 @@
   (let* ((norm (normalize-lf lean-raw))
          (lines (s/split-lines norm))
          (got-sha (crypto/sha256-hex norm))
+         (tag (if (or (equal lean-file (plan-lean-path)) (equal lean-file (vision-lean-path)))
+                "-- @alien-proof: pinned-model" "-- @alien-proof: extracted"))
          (parsed (parse-pins pins-raw))
-         (lcr (live-consts-for lean-file))
-         (mar (expected-model-const-anchors lean-file)))
+         (lcr (live-consts-for lean-file)))
     (cond
       ((not (car lcr)) (cons nil (cdr lcr)))
-      ((not (car mar)) (cons nil (cat "unknown lean-file (no model-constant anchors): " lean-file)))
       ((not (fx= (count-head-prefix lines 30 "-- @alien-proof:" 0) 1))
        (cons nil (cat lean-file ": expected exactly one '-- @alien-proof:' header in first 30 lines")))
-      ((not (line-in-head-p lines 30 "-- @alien-proof: pinned-model"))
-       (cons nil (cat lean-file ": missing '-- @alien-proof: pinned-model' in first 30 lines")))
+      ((not (line-in-head-p lines 30 tag)) (cons nil (cat lean-file ": missing '" tag "' in first 30 lines")))
       ((not (fx= (count-head-prefix lines 30 "-- @alien-pins:" 0) 1))
        (cons nil (cat lean-file ": expected exactly one '-- @alien-pins:' header in first 30 lines")))
       ((not (line-in-head-p lines 30 (cat "-- @alien-pins: " pins-file)))
@@ -678,7 +574,7 @@
               (cm (at pv 4))
               (mcs (at pv 5))
               (cres (verify-consts cm (cdr lcr)))
-              (mres (verify-model-consts mcs (cdr mar) norm)))
+              (mres (anchors/check lean-file (anchors/masked-code norm) mcs)))
          (cond
            ((not (equal lver manifest-ver))
             (cons nil (cat pins-file ": lean-version '" lver "' != theorems.txt '" manifest-ver "'")))
@@ -692,7 +588,7 @@
                  (fx> (len (at pv 6)) 0))
             (cons nil (cat pins-file ": unexpected piece-sha256")))
            ((not (car cres)) (cons nil (cat pins-file ": " (cdr cres))))
-           ((not (car mres)) (cons nil (cat pins-file ": " (cdr mres))))
+           ((eq (car mres) 'err) (cons nil (cat pins-file ": " (cdr mres))))
            (t (cons t (cat pins-file " verified (sha256=" (sub got-sha 0 12) "...)")))))))))
 
 ;; Bind the arithmetic model's differential replay to the production decoder and scanner, not other PLAN leaves.
@@ -708,6 +604,67 @@
        (cons nil "piece-sha256 mismatch for the ampk_view_piece production slice"))
       (t (cons t "ok")))))
 
+;; Extract whole groups ending at the last named definition's blank line. Missing markers fail the pin.
+(def- source-group ((src str) (first str) (last str) (trim i64)) -> str
+  (let* ((lo (string-find src first 0)) (at-last (if (fx< lo 0) -1 (string-find src last lo)))
+         (hi (if (fx< at-last 0) -1 (string-find src "\n\n" at-last))))
+    (if (and (fx> hi (fx+ lo trim))
+             (or (fx= trim 0) (and (fx= trim 2) (equal (sub src (fx- hi 2) hi) "))"))))
+      (sub src lo (fx- hi trim)) "")))
+
+;; Only byte access, arithmetic, selected type ids, geometry and section lookup. Exclude tokenizer and sort code.
+(def- defs-source ((src str)) -> str
+  (let ((p (string-find src "  (def prefix-bytes " 0)) (q (string-find src "  (def dt-q4-0 " 0)))
+    (if (or (fx< p 0) (fx< q 0) (fx< (string-find src "\n" p) 0) (fx< (string-find src "\n" q) 0)) ""
+      (cat (source-group src "  (def u16 " "  (def member-p " 0) "\n"
+           (sub src p (string-find src "\n" p)) "\n" (sub src q (string-find src "\n" q)) "\n"
+           (source-group src "  (def dt-q4-k " "  (def has-kind " 0) "\n"))))
+
+;; Drop only the two closing parentheses of the quoted generator list and enclosing producer.
+(def- tensor-source ((src str)) -> str
+  (cat (source-group src "    (def ampk_view_check " "    (def ampk_view_check " 2) "\n"
+       (source-group src "    (struct-layout Span " "    (def ampk_view_tensors " 2)))
+
+;; Bind the exact production closure as well as the proof-file digests and live constants in .pins.
+(def- source-pins () -> (list (pair str str))
+  (list
+    (cons "ml_mobile/ref_numerics" "52c86672a9ceeda543b00aaca65bad2043ac65239cf6e79d7623e9a8bb087392")
+    (cons "ml/bin_codec" "87c536e6ee3e1dd8812b5956a0dcb4af45dbdd599a9a8bed333a5cbe267a1a4b")
+    (cons "ml/num" "d39a18ca5629e88761bc84e744cbd86ee1851b0c6833381d488326c669c28cc7")
+    (cons "ml_mobile/kernels_q8" "5fa74d73195b8c1dd5f754db4ff455b4b4fa47d0ca7d3248cecb548cb6047818")
+    (cons "ml_mobile/ref_layout" "df79936ba473dbdf4d2a655b67361ac17d09d549058c950d4cec63e15a604e6d")
+    (cons "ml_mobile/ampk_check" "e05fb47e977eba21e797df4ff251eb2bd6f79fa2b0c6bf6914b48568324e6676")
+    (cons "ml_mobile/ampk_defs" "08c873c778a51ed6975930f96cd8504782ca35319bbbad49e5ac5ac0bddb02ff")))
+
+;; Pin the exact same Typed Alien-S text that is compiled by the live differential.
+(def- native-pins () -> (list (pair str str))
+  (list (cons "ext/ml_mobile/ampk_view_s.aln" "155374edf36483d07abb98c914f021719fa46a8d221b9aa3aa328f82ac269f1b")
+        (cons "lib/ml_mobile_host_native.aln" "5f66685778afb3927122c5e36b3cf99cf7648f0d326df112480e6b8604fa00ea")))
+
+;; Pin Q8 through q8-0-dot-row-bits and all its callees, excluding unrelated GEMV and unpacked i32 paths.
+(def- pinned-source ((path str) (src str)) -> str
+  (cond
+    ((equal path "lib/ml_mobile/kernels_q8.aln")
+     (let ((end (string-find src "  ;; Row loop for q8-0-gemv!" 0))) (if (fx> end 0) (sub src 0 end) "")))
+    ((equal path "lib/ml_mobile/ampk_defs.aln") (defs-source src))
+    ((equal path "ext/ml_mobile/ampk_view_s.aln") (tensor-source src))
+    ((equal path "lib/ml_mobile_host_native.aln")
+     (source-group src "(def ampk_pool_e11_plan " "(def ampk_pool_e11_plan " 2))
+    (t src)))
+
+;; Report every missing or drifted input before failing. Never execute unpinned native code.
+(def- check-sources ((xs (list (pair str str)))) -> i64 (!fs-ro !io !try)
+  (if (null xs)
+    0
+    (let* ((key (car (car xs)))
+           (path (if (s/ends-with key ".aln") key (cat "lib/" key ".aln")))
+           (src (pinned-source path (normalize-lf (sh/read-file-or path ""))))
+           (ok (equal (crypto/sha256-hex src) (cdr (car xs)))))
+      (if (not ok) (print-err (cat "[FAIL] production digest mismatch: " path)) nil)
+      (if (and (fx= (check-sources (cdr xs)) 0) ok)
+        0
+        1))))
+
 ;; Frame both normalized sources with fixed-width hashes, so moving the boundary cannot preserve the pin.
 (def- audit-vision-pin ((pins str) (native str) (contract str)) -> (pair bool str)
   (let* ((p (parse-pins pins))
@@ -715,7 +672,7 @@
     (if (and (car p) (equal (at (cdr p) 6) (crypto/sha256-hex key)))
       (cons t "ok") (cons nil "piece-sha256 mismatch for vision native leaf or contract"))))
 
-;; Audit all committed pinned-model pairs from disk, returning failure count.
+;; Audit all committed proof/pin pairs from disk, returning failure count.
 (def- check-all-pins ((pairs (list (pair str str))) (manifest-ver str)) -> i64 (!io !fs-ro !try)
   (if (null pairs)
     0
@@ -735,7 +692,7 @@
                      ((equal lf (plan-lean-path)) (audit-piece-pin pins (read-file "ext/ml_mobile/ampk_view_s.aln")))
                      ((equal lf (vision-lean-path))
                       (audit-vision-pin pins (read-file "lib/ml_mobile_vision_native.aln")
-                                       (read-file "lib/ml_mobile/verify_vision.aln")))
+                                       (read-file "bench/verify/ml_mobile/verify_vision.aln")))
                      (t a)))
                 (r (if (car p) a p)))
            (if (car r)
@@ -782,7 +739,8 @@
            (hi-shift (to-i8 (fxand x 240)))
            (want-lo (fx* 16 (fx- (fxand v 15) 8)))
            (want-hi (fx* 16 (fx- (fxshr v 4) 8))))
-      (if (and (fx= lo-shift want-lo) (fx= hi-shift want-hi))
+      (if (and (fx= lo-shift want-lo) (fx= hi-shift want-hi)
+               (fx= (vq/q4-xor-lo v) lo-shift) (fx= (vq/q4-xor-hi v) hi-shift))
         (check-live-q4-xor-loop wq (fx+ v 1))
         nil))))
 
@@ -854,7 +812,8 @@
   (if (fx>= b nb)
     t
     (let ((isum (kq8/q8-0-block-isum wv (fx+ (fx* b 34) 2) av (fx+ (fx* b 36) 4))))
-      (if (and (fx>= isum -520192) (fx<= isum 520192))
+      (if (and (fx>= isum -520192) (fx<= isum 520192) (vq/q8-acc-ok isum)
+               (vq/smmla-acc-ok 4 isum))
         (check-q8-blocks-isum wv av (fx+ b 1) nb)
         nil))))
 
@@ -884,7 +843,7 @@
   (if (fx>= j 16)
     (let ((stored-bsum (le16-signed (u8-vec-ref a8 (fx+ ao 2)) (u8-vec-ref a8 (fx+ ao 3)))))
       (cons (and (fx= bsum stored-bsum)
-                 (fx= s-corr (fx- s-raw (fx* 8 bsum)))
+                 (fx= s-corr (vq/relaxed-dot s-raw stored-bsum))
                  (fx>= s-corr -32512) (fx<= s-corr 32512)
                  (fx>= (fx* 16 s-corr) -520192) (fx<= (fx* 16 s-corr) 520192))
             s-corr))
@@ -941,6 +900,12 @@
                     (fx+ s0 (fx* (fxand b 15) alo))
                     (fx+ s1 (fx* (fxshr b 4) ahi))))))
 
+;; Select the three header columns and compare both outputs with the independent packed-word path.
+(def- fields-match ((v u8-vec) (off i64) (j i64) (sm (pair i64 i64))) -> bool
+  (let* ((k (fx+ off (fxmod j 4))) (p (u8-vec-ref v (fx+ k 8))))
+    (and (fx= (car sm) (vq/q4k-scale j (u8-vec-ref v k) p))
+         (fx= (cdr sm) (vq/q4k-min j (u8-vec-ref v (fx+ k 4)) p)))))
+
 ;; Compute exact Q4_K superblock (S . M) at byte offsets (qo, ao) using branchless 3x-u32 unpack & B5..B8 bounds.
 (def- q4k-branchless-sm-at ((q4k u8-vec) (qo i64) (a256 u8-vec) (ao i64) (p i64) (acc-s i64) (acc-m i64))
   -> (pair bool (pair i64 i64))
@@ -957,7 +922,8 @@
                             (u8-vec-ref a256 (fx+ (fx+ ao 5) (fx* 2 i0)))))
            (b1 (le16-signed (u8-vec-ref a256 (fx+ (fx+ ao 4) (fx* 2 i1)))
                             (u8-vec-ref a256 (fx+ (fx+ ao 5) (fx* 2 i1))))))
-      (if (and (fx>= (car sm0) 0) (fx<= (car sm0) 63) (fx>= (cdr sm0) 0) (fx<= (cdr sm0) 63)
+      (if (and (fields-match q4k (fx+ qo 4) i0 sm0) (fields-match q4k (fx+ qo 4) i1 sm1)
+               (fx>= (car sm0) 0) (fx<= (car sm0) 63) (fx>= (cdr sm0) 0) (fx<= (cdr sm0) 63)
                (fx>= (car sm1) 0) (fx<= (car sm1) 63) (fx>= (cdr sm1) 0) (fx<= (cdr sm1) 63)
                (fx>= d0 -60960) (fx<= d0 60960) (fx>= d1 -60960) (fx<= d1 60960))
         (q4k-branchless-sm-at q4k qo a256 ao (fx+ p 1)
@@ -996,10 +962,11 @@
            (hi (fxand (fxshr (u8-vec-ref q6k (fx+ qho j)) shh-b) 3))
            (u6 (fxor lo (fxshl hi 4)))
            (a (to-i8 (u8-vec-ref a256 (fx+ ao j)))))
-      (q6k-sub16-bsum-check q6k qlo qho a256 ao shl-b shh-b (fx+ j 1)
-                            (fx+ s-sig (fx* (fx- u6 32) a))
-                            (fx+ s-u6 (fx* u6 a))
-                            (fx+ bsum a)))))
+      (if (fx= (vq/q6k-signed lo hi) (fx- u6 32))
+        (q6k-sub16-bsum-check q6k qlo qho a256 ao shl-b shh-b (fx+ j 1)
+                              (fx+ s-sig (fx* (vq/q6k-signed lo hi) a))
+                              (fx+ s-u6 (fx* u6 a)) (fx+ bsum a))
+        (cons nil 0)))))
 
 ;; Verify one 128-element half of Q6_K via bsum16 identity, returning (ok . half-sum).
 (def- q6k-half-check ((q6k u8-vec) (ql0 i64) (qh0 i64) (sc0 i64) (a256 u8-vec) (a0 i64) (is i64) (acc i64))
@@ -1101,6 +1068,104 @@
          (fx= (rn/f32-bits wp) (rn/f32-bits (rn/dot-q6-k-a8-256 q6ext (cdr ap) 1)))
          (fx= (rn/f32-bits wn) (rn/f32-bits (rn/dot-q6-k-a8-256 q6ext (cdr an) 1))))))
 
+;; Single active A8_256 lane and its matching bsum, with a unit scale for exact integer probes.
+(def- impulse ((j i64)) -> (list i64)
+  (let ((n (fx* 32 j)) (k (fx* 2 j)))
+    (append (list 0 0 128 63)
+            (repeat-byte k 0 (cons 1 (repeat-byte (fx- 15 k) 0
+              (repeat-byte n 0 (cons 1 (repeat-byte (fx- 255 n) 0 nil)))))))))
+
+;; Replay the same integer inputs and live observables through the kernel-checked typed definitions.
+(def- probe ((emit bool) (call str) (actual i64) (want i64)) -> bool !io
+  (if emit (print (cat "#guard ml_mobile_verify_" call " == (" (str want) ")")) nil)
+  (fx= actual want))
+
+;; Boolean replay also checks the reject path, never just soundness on accepted inputs.
+(def- predicate ((emit bool) (call str) (actual bool) (want bool)) -> bool !io
+  (if emit (print (cat "#guard ml_mobile_verify_" call " == " (if want "true" "false"))) nil)
+  (equal actual want))
+
+;; Keep the exact float comparison and report which isolated field disagreed with the typed model.
+(def- check-field ((name str) (j i64) (got f64) (want i64)) -> bool !io
+  (if (f64= got (f64 want)) t
+    (let ((value (if (f64= got (f64 (f64->int got))) (str (f64->int got)) (str got))))
+      (print-err (cat "[FAIL] Q4_K " name "[" (str j) "]: got " value ", expected " (str want))) nil)))
+
+;; One field at a time: isolate scale or minimum by zeroing the other FP16 multiplier.
+(def- probe-k ((emit bool) (s (list i64)) (j i64)) -> bool !io
+  (if (fx= j 8) t
+    (let* ((k (fxmod j 4)) (a (at s k)) (b (at s (fx+ k 4))) (p (at s (fx+ k 8)))
+           (w (append s (repeat-byte 128 17 nil))) (act (impulse j))
+           (sc (rn/dot-q4-k-a8-256 (append (list 0 60 0 0) w) act 1))
+           (mn (rn/dot-q4-k-a8-256 (append (list 0 0 0 60) w) act 1))
+           (sv (vq/q4k-scale j a p)) (mv (vq/q4k-min j b p)))
+      (and (check-field "scale" j sc sv) (check-field "min" j mn (fx- 0 mv))
+           (probe emit (cat "quant_q4k_scale_typed " (str j) " " (str a) " " (str p)) sv (f64->int sc))
+           (probe emit (cat "quant_q4k_min_typed " (str j) " " (str b) " " (str p)) mv (fx- 0 (f64->int mn)))
+           (probe-k emit s (fx+ j 1))))))
+
+;; The second header isolates b8 bit 3 at scale 4. The third complements the original header
+;; so every bit in every split scale and minimum is observed both set and clear.
+(def- probe-headers ((emit bool)) -> bool !io
+  (and (probe-k emit (list 0 63 128 255 255 128 63 0 240 15 85 170) 0)
+       (probe-k emit (list 0 63 128 255 255 128 63 0 248 15 85 170) 0)
+       (probe-k emit (list 255 192 127 0 0 127 192 255 15 240 170 85) 0)))
+
+;; Recompile the real dot product under the script's private import root, never from a stale cache.
+(def- q4-run ((dir str) (src str) (want str)) -> bool (!io !fs !exec)
+  (write-file (cat dir "/ml_mobile/ref_numerics.aln") src)
+  (let ((r (sh/exec-cmd (list "build/alien-run" "--no-cache" "--lib-dir" "lib" (cat dir "/bit.aln")) "")))
+    (if (and (fx= (at r 0) 0) (equal (s/trim (at r 1)) want)) t
+      (progn (print-err (cat "[FAIL] Q4_K scale[4] expected " want ": " (at r 1) (at r 2))) nil))))
+
+;; Remove just bit 3 of scale 4, preserving its source byte and all other fields. Check clean again.
+(def- q4-fault ((dir str)) -> bool (!io !fs !fs-ro !exec)
+  (let* ((src (read-file "lib/ml_mobile/ref_numerics.aln")) (needle "(fxand b8 15)")
+         (w (append (list 0 60 0 0 0 63 128 255 255 128 63 0 248 15 85 170) (repeat-byte 128 17 nil)))
+         (want (vq/q4k-scale 4 0 248)))
+    (sh/mkdir-p (cat dir "/ml_mobile"))
+    (write-file (cat dir "/bit.aln")
+      (cat "(import ml_mobile.ref_numerics :as rn)\n(def xa-cli-main () -> i64 !io\n"
+           "  (print (f64->int (rn/dot-q4-k-a8-256 '" (str w) " '" (str (impulse 4)) " 1))) 0)\n"))
+    (if (and (fx= want 8) (fx= (len (s/split-str src needle)) 2) (q4-run dir src (str want))
+             (q4-run dir (s/replace-all src needle "(fxand b8 7)") "0") (q4-run dir src (str want)))
+      (progn (print "[PASS] Q4_K bit 3 rejected: scale[4] got 0, expected 8") t) nil)))
+
+;; Exercise every signed code with a nonzero sub-block scale through the actual Q6_K dot.
+(def- probe-six ((emit bool) (u i64)) -> bool !io
+  (if (fx= u 64) t
+    (let* ((lo (fxand u 15)) (hi (fxshr u 4))
+           (w (cons lo (repeat-byte 127 0 (cons hi (repeat-byte 63 0 (repeat-byte 16 1 (list 0 60)))))))
+           (got (rn/dot-q6-k-a8-256 w (impulse 0) 1)) (q (vq/q6k-signed lo hi)))
+      (and (f64= got (f64 q)) (fx= q (fx- u 32))
+           (probe emit (cat "quant_q6k_signed_typed " (str lo) " " (str hi)) q (f64->int got))
+           (probe-six emit (fx+ u 1))))))
+
+;; Zero unused lanes so the live block kernel computes the exact prefix. Reject one past both signs.
+(def- probe-acc ((emit bool) (steps i64) (pos bool)) -> bool !io
+  (let* ((n (fx* steps 8)) (w (list->u8-vec (repeat-byte 32 128 nil)))
+         (a (list->u8-vec (repeat-byte n (if pos 129 127) (repeat-byte (fx- 32 n) 0 nil))))
+         (acc (kq8/q8-0-block-isum w 0 a 0)) (bad (fx+ acc (if pos 1 -1)))
+         (call (cat "quant_smmla_acc_ok_typed " (str steps) " (")))
+    (and (fx= acc (fx* n (if pos 16256 -16256)))
+         (predicate emit (cat call (str acc) ")") (vq/smmla-acc-ok steps acc) t)
+         (predicate emit (cat call (str bad) ")") (vq/smmla-acc-ok steps bad) nil)
+         (predicate emit (cat "quant_q8_acc_ok_typed (" (str acc) ")") (vq/q8-acc-ok acc) t)
+         (predicate emit (cat "quant_q8_acc_ok_typed (" (str bad) ")") (vq/q8-acc-ok bad) (fx< steps 4))
+         (if (fx= steps 4) t (probe-acc emit (fx+ steps 1) pos)))))
+
+;; A real Layout 2 pack and unit-scale Q4_0 dot with maximal negative activation sum.
+(def- probe-four ((emit bool)) -> bool !io
+  (let* ((q (repeat-byte 16 240 nil)) (w (append (list 0 60) q))
+         (a (append (list 0 60 32 240) (repeat-byte 32 129 nil)))
+         (got (rn/dot-q4-0-a8-32 w a 1))
+         (packed (car (rl/pack-layout2-q4-0 (make-const-str 18 240) 1 1)))
+         (x (byte packed 0)))
+    (and (probe emit "quant_q4_xor_lo_typed 240" (vq/q4-xor-lo 240) (to-i8 (fxand 255 (fxshl x 4))))
+         (probe emit "quant_q4_xor_hi_typed 240" (vq/q4-xor-hi 240) (to-i8 (fxand 240 x)))
+         (f64= got 2032.0)
+         (probe emit "quant_relaxed_dot_typed (-30480) (-4064)" (vq/relaxed-dot -30480 -4064) (f64->int got)))))
+
 ;; Run all MlMobileQuantProofs live differential vectors against lib/ml_mobile quant modules.
 (def- run-quant-vectors () -> i64 !io
   (let* ((ok-xor (check-live-q4-xor-256))
@@ -1108,9 +1173,7 @@
          (ok-q4 (check-q4-suite (list 1 2 3)))
          (ok-k (check-k-multiblock-suite (list 1 2 3)))
          (ok-ext (check-q6k-extremal-bound))
-         (kv-off (vq/kv-row-index-bound 3 1 2 17 8 4 64 128 8192 32768 65536 524288))
-         (ok-kv (fx= kv-off (fx+ (fx* 3 65536) (fx+ (fx* 1 32768) (fx+ (fx* 2 8192) (fx* 17 128))))))
-         (all-ok (and ok-xor ok-q8 ok-q4 ok-k ok-ext ok-kv)))
+         (all-ok (and ok-xor ok-q8 ok-q4 ok-k ok-ext)))
     (if all-ok
       (progn (print "[PASS] quant vectors: live Q4_0 XOR-256 & nb=1..3, Q8_0 parity/bounds, Q4_K/Q6_K nb=1..3 & +/-133169152 extremal, KV") 0)
       (progn (print-err "[FAIL] quant vectors: differential mismatch against lib/ml_mobile quant modules") 1))))
@@ -1161,7 +1224,11 @@
             (inv (lean-interleave-inv r-fac c-wid bq nb idx))
             (roff (fx+ (fx* (fx+ (fx* r nb) b) blk-b) (fx+ 2 i)))
             (want (fxxor (byte raw roff) xmask)))
-       (if (and (fx= (at inv 0) r) (fx= (at inv 1) b) (fx= (at inv 2) i)
+       (if (and (fx= (vl/interleave-idx r-fac c-wid bq nb r b i) idx)
+                (fx= (vl/interleave-inv-r r-fac c-wid bq nb idx) r)
+                (fx= (vl/interleave-inv-b r-fac bq nb idx) b)
+                (fx= (vl/interleave-inv-i r-fac c-wid bq idx) i)
+                (fx= (at inv 0) r) (fx= (at inv 1) b) (fx= (at inv 2) i)
                 (fx= (byte wq idx) want))
          (verify-packed-bytes raw wq ws rows nb blk-b bq r-fac c-wid xmask r b (fx+ i 1))
          nil)))))
@@ -1214,7 +1281,8 @@
            (e (lean-slice-end tid nt total))
            (q (fx/ total nt))
            (w (fx- e b)))
-      (if (and (fx= b prev-end) (fx<= b e) (fx>= w q) (fx<= w (fx+ q 1)))
+      (if (and (fx= b (vl/thread-rg-begin tid nt total)) (fx= e (vl/thread-rg-end tid nt total))
+               (fx= b prev-end) (fx<= b e) (fx>= w q) (fx<= w (fx+ q 1)))
         (check-slice-cover (fx+ tid 1) nt total e)
         nil))))
 
@@ -1232,6 +1300,171 @@
           (check-valid-layouts (cdr dts))
           nil)))))
 
+;; (base, size, offset, bytes, first failure). Exercise both a full 1 GiB tensor and its final cache line.
+(def- spans () -> (list (vec i64))
+  (list (vec 0 1073741824 0 1073741824 0) (vec 0 1073741824 1073741760 64 0)
+        (vec 0 16384 0 16384 0) (vec 16384 16384 32704 64 0)
+        (vec 16384 16384 32704 68 66) (vec 16384 16384 16320 64 66)
+        (vec 0 1073758208 0 64 67) (vec 0 16383 0 64 67) (vec 1 16384 64 64 67)
+        (vec 8192 16384 8192 64 67) (vec 0 8192 0 64 67) (vec 0 0 0 64 67)))
+
+;; Serialize once per input shape for both validators. A preceding span ends exactly at base.
+(def- tensor-section ((base i64) (size i64) (off i64) (bytes i64)) -> str
+  (let ((idx (if (fx> base 0) 1 0)))
+    (cat (ad/le32 1) (ad/le32 (fx+ idx 1)) (ad/zeros 16) (ad/le32 1) (ad/le32 idx) (ad/le32 (fx/ bytes 4))
+         (ad/le32 1) (ad/le32 1) (ad/le32 1) (ad/le64 off) (ad/le64 bytes) (ad/zeros 16)
+         (if (fx= idx 1) (cat (ad/le64 0) (ad/le64 base)) "") (ad/le64 base) (ad/le64 size))))
+
+;; Compare the pure result with an independent verdict before emitting the Lean predicate.
+(def- probe-span ((emit bool) (base i64) (size i64) (off i64) (bytes i64) (code i64)) -> bool !io
+  (let* ((sec (tensor-section base size off bytes))
+         (v (ac/check-tensors sec (len sec) (fx+ base size)))
+         (call (cat "layout_span_cover_typed " (str base) " " (str size) " " (str off) " " (str bytes))))
+    (and (fx= (ac/verdict-check v) code)
+         (predicate emit call (vl/span-cover base size off bytes) (ac/v-ok-p v)))))
+
+;; Iterate the same cases used for native tensor validation.
+(def- probe-spans ((emit bool) (xs (list (vec i64)))) -> bool !io
+  (if (null xs) t
+    (let ((x (car xs)))
+      (and (probe-span emit (at x 0) (at x 1) (at x 2) (at x 3) (at x 4)) (probe-spans emit (cdr xs))))))
+
+;; Locate a single marker independently of the index formula, including the last partial group.
+(def- probe-offset ((emit bool)) -> bool !io
+  (let* ((raw (cat (ad/zeros 611) (make-const-str 1 1)))
+         (packed (car (rl/pack-layout2-q8-0 raw 9 2)))
+         (idx (find-non-bg packed 0 (len packed) 0)) (x (str idx)))
+    (and (fx>= idx 0)
+         (probe emit "layout_interleave_idx_typed 8 8 32 2 8 1 31" (vl/interleave-idx 8 8 32 2 8 1 31) idx)
+         (probe emit (cat "layout_interleave_inv_r_typed 8 8 32 2 " x) (vl/interleave-inv-r 8 8 32 2 idx) 8)
+         (probe emit (cat "layout_interleave_inv_b_typed 8 32 2 " x) (vl/interleave-inv-b 8 32 2 idx) 1)
+         (probe emit (cat "layout_interleave_inv_i_typed 8 8 32 " x) (vl/interleave-inv-i 8 8 32 idx) 31))))
+
+;; Locate the full FP16 marker in the real packed scale stream, not in the quantization stream.
+(def- probe-scale ((emit bool) (rp i64) (rg i64) (lane i64) (b i64)) -> bool !io
+  (let* ((rows (fx* 2 rp)) (total (fx* 2 rows)) (size (fx* 2 total))
+         (off (fx* 34 (+ (* 2 (+ (* rg rp) lane)) b))) (mark (ad/le16 15360))
+         (raw (cat (ad/zeros off) mark (ad/zeros (- (* total 34) off 2))))
+         (stream (cdr (if (fx= rp 4) (rl/pack-layout1-q8-0 raw rows 2) (rl/pack-layout2-q8-0 raw rows 2))))
+         (i (string-find stream mark 0))
+         (call (cat "layout_scale_index_bound_typed " (str rg) " " (str lane) " " (str b) " 2 " (str rp)
+                    " 2 " (str rows) " " (str total) " " (str size))))
+    (and (fx= (len stream) size) (fx>= i 0) (fx= (fxmod i 2) 0)
+         (equal stream (cat (ad/zeros i) mark (ad/zeros (- size i 2))))
+         (probe emit call (vl/scale-index-bound rg lane b 2 rp 2 rows total size) (fx/ i 2)))))
+
+;; META kind 1, embedding 512, eight query heads and two KV heads of width 64. Four queries per
+;; KV head need 2080 bytes before rounding, distinguishing 32-byte from 64-byte alignment.
+(def- probe-scratch ((emit bool)) -> bool !io
+  (let* ((prefix (cat (ad/zeros (ad/meta-offset)) (ad/le32 1) (ad/zeros 40) (ad/le32 512) (ad/le32 0)
+                      (ad/le32 8) (ad/le32 2) (ad/le32 64) (ad/zeros 448)))
+         (got (ops/per-thread-scratch prefix))
+         (want (vp/scratch-fits 1 4 64 2080 512 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 2080 2080)))
+    (if (not (fx= got want))
+      (progn (print-err (cat "[FAIL] production scratch: got " (str got) ", expected " (str want))) nil)
+      (probe emit "plan_scratch_fits_typed 1 4 64 2080 512 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 2080 2080" want got))))
+
+;; Exercise first, interior and last scales for both pack widths and the live scratch high-water mark.
+(def- probe-bounds ((emit bool)) -> bool !io
+  (and (bounds/row-guards emit 0)
+       (probe-scale emit 4 0 0 0) (probe-scale emit 4 1 2 0) (probe-scale emit 4 1 3 1)
+       (probe-scale emit 8 0 0 0) (probe-scale emit 8 0 3 1) (probe-scale emit 8 1 7 1)
+       (probe-scratch emit)))
+
+;; Compare both half-open endpoints with the packed return from the production static scheduling leaf.
+(def- pool-case ((total i64) (nt i64) (tid i64)) -> str
+  (let ((b (vl/thread-rg-begin tid nt total)) (e (vl/thread-rg-end tid nt total)))
+    (cat "  (if (!= (call-leaf ampk_pool_e11_plan " (str total) " " (str nt) " " (str tid)
+         " 0) (bit-or " (str b) " (shl " (str e) " 32))) (return (fail-exit)))\n")))
+
+;; Materialize the same little-endian section in zeroed native scratch, without allocating the weights.
+(def- section-stores ((sec str) (buf str) (i i64) (acc (list str))) -> str
+  (if (fx>= i (len sec)) (bytes-concat (reverse acc))
+    (let ((v (ad/u32 sec i)))
+      (section-stores sec buf (fx+ i 4)
+        (if (fx= v 0) acc (cons (cat "  (put-u32! " buf " " (str i) " " (str v) ")\n") acc))))))
+
+;; Compare the full packed native verdict, including the failing record index, not just acceptance.
+(def- tensor-cases ((xs (list (vec i64))) (i i64) (acc (list str))) -> str
+  (if (null xs) (bytes-concat (reverse acc))
+    (let* ((x (car xs)) (buf (cat "sec" (str i))) (w (fx+ (at x 0) (at x 1)))
+           (sec (tensor-section (at x 0) (at x 1) (at x 2) (at x 3)))
+           (v (ac/check-tensors sec (len sec) w))
+           (want (fx+ (ac/verdict-check v) (fx* 256 (ac/verdict-where v))))
+           (body (cat "  (local-buf " buf " " (str (len sec)) ")\n" (section-stores sec buf 0 nil)
+                      "  (let ((rc i64 (call-leaf ampk_view_tensors " buf " " (str w) ")))\n"
+                      "    (if (!= rc " (str want) ") (return (fail-exit))))\n")))
+      (tensor-cases (cdr xs) (fx+ i 1) (cons body acc)))))
+
+;; Only called after matching both Linux and a supported machine type.
+(def- exit-call ((arm bool) (status str)) -> str
+  (if arm (cat "(a64-svc0 93 " status " 0 0 0)") (cat "(x64-syscall0 60 " status ")")))
+
+;; Return both endpoints of (10,3,0) in the exit byte. Guard against truncation and reserve 41 for failure.
+(def- native-run ((dir str) (leaves str) (arm bool) (cases str)) -> i64 (!fs !exec !io)
+  (let* ((src (cat dir "/probe.aln")) (exe (cat dir "/probe")) (bad (exit-call arm "41"))
+         (_ (write-file src (cat leaves "\n(def check () -> i64\n" (s/replace-all cases "(fail-exit)" bad)
+                                 "  (let* ((p i64 (call-leaf ampk_pool_e11_plan 10 3 0 0))\n"
+                                 "         (b i64 (bit-and p 4294967295)) (e i64 (shr p 32)))\n"
+                                 "    (if (or (> b 10) (> e 10)) (return " bad "))\n"
+                                 "    (return " (exit-call arm "(bit-or (shl b 4) e)") ")))\n")))
+         (r (sh/exec-cmd (list "build/alien" "--target" (if arm "aarch64-none" "x86-64-none")
+                               "--allow-syscall" "--file" src "--out-elf" exe "--entry" "check") "")))
+    (cond
+      ((not (fx= (at r 0) 0)) (print-err (cat (at r 1) (at r 2))) -1)
+      ((not (sh/chmod "+x" exe)) -1)
+      (t (at (sh/exec-cmd (list exe) "") 0)))))
+
+;; Recheck the actual compiler input, including on the manifest's separate --emit-replay invocation.
+(def- read-leaf ((pin (pair str str))) -> str (!fs-ro !try)
+  (let* ((path (car pin)) (body (pinned-source path (normalize-lf (sh/read-file-or path "")))))
+    (if (equal (crypto/sha256-hex body) (cdr pin)) body "")))
+
+;; Dropping the remainder changes [0,4) to [0,3); relaxing tid admits the first invalid worker;
+;; a smaller ceiling rejects the exact 1 GiB input with rule 67. Replay clean after all mutants.
+(def- check-native ((dir str) (arm bool)) -> i64 (!fs-ro !fs !io !exec !try)
+  (let* ((tensor (read-leaf (car (native-pins)))) (pool (read-leaf (cadr (native-pins))))
+         (leaves (cat tensor "\n" pool)) (mut (s/replace-all pool "(if (< tid r) 1 0)" "0"))
+         (small (s/replace-all tensor "(u>= (- size 1) 1073741824)" "(u>= (- size 1) 1073741823)"))
+         (inclusive (s/replace-all pool "(u< tid nt)" "(u<= tid nt)"))
+         (invalid (cat "  (if (!= (call-leaf ampk_pool_e11_plan 10 3 3 0) 0) (return (fail-exit)))\n"
+                       "  (if (!= (call-leaf ampk_pool_e11_plan 10 3 4 0) 0) (return (fail-exit)))\n"))
+         (cases (cat invalid (pool-case 10 3 1) (pool-case 10 3 2) (pool-case 2 4 3)
+                     (pool-case 0 64 63) (pool-case 4294967295 64 63) (tensor-cases (spans) 0 nil)))
+         (ceiling (tensor-cases (list (car (spans))) 0 nil))
+         (reject (s/replace-all ceiling "(!= rc 0)" "(!= rc 67)")))
+    (if (or (equal pool mut) (equal pool inclusive) (equal tensor small) (equal ceiling reject)) -1
+      (let ((clean (native-run dir leaves arm cases)))
+        (if (and (fx= clean 4) (fx= (native-run dir mut arm "") 3)
+                 (fx= (native-run dir inclusive arm invalid) 41)
+                 (fx= (native-run dir (cat small "\n" pool) arm reject) clean)
+                 (fx= (native-run dir leaves arm cases) clean)) clean -1)))))
+
+;; A failed uname probe is never a license to run a foreign executable.
+(def- uname ((flag str)) -> str !exec
+  (let ((r (sh/exec-cmd (list "uname" flag) "")))
+    (if (fx= (at r 0) 0) (s/trim (at r 1)) "unknown")))
+
+;; Shared replay corpus. The manifest evaluates the emitted guards against private contract snapshots.
+(def- replay-cases ((emit bool) (endpoints i64)) -> bool !io
+  (if emit (print (cat "import MlMobileQuantTypedExtracted\nimport MlMobileLayoutTypedExtracted\n"
+                       "import MlMobilePlanContracts\nimport MlMobilePlanProofs\n"
+                       "open MlMobileQuantTypedExtracted MlMobileLayoutTypedExtracted MlMobilePlanContracts")) nil)
+  (and (probe-bounds emit) (probe-four emit) (probe-headers emit) (probe-six emit 0)
+       (probe-acc emit 0 t) (probe-acc emit 0 nil)
+       (not (vq/smmla-acc-ok -1 0)) (not (vq/smmla-acc-ok 5 0))
+       (probe-offset emit)
+       (fx= (vl/interleave-inv-r 8 0 32 2 0) -1)
+       (fx= (vl/interleave-inv-b 8 32 0 0) -1)
+       (fx= (vl/interleave-inv-i 8 8 0 0) -1)
+       (probe emit "layout_thread_rg_begin_typed 0 3 10" (vl/thread-rg-begin 0 3 10) (fxshr endpoints 4))
+       (probe emit "layout_thread_rg_end_typed 0 3 10" (vl/thread-rg-end 0 3 10) (fxand endpoints 15))
+       (probe emit "layout_thread_rg_begin_typed 1 3 10" (vl/thread-rg-begin 1 3 10) 4)
+       (probe emit "layout_thread_rg_end_typed 1 3 10" (vl/thread-rg-end 1 3 10) 7)
+       (probe-spans emit (spans))
+       (not (vl/span-cover -16384 16384 -16384 1)) (not (vl/span-cover 0 16384 64 -1))
+       (not (vl/span-cover 0 16384 16383 2)) (vl/span-cover 0 16384 16383 1)))
+
 ;; Run all MlMobileLayoutProofs live differential vectors against lib/ml_mobile layout modules.
 (def- run-layout-vectors () -> i64 !io
   (let* ((ok-l1q4 (and (check-one-interleave 5 2 18 16 4 16 136 rl/pack-layout1-q4-0 rl/unpack-layout1-q4-0)
@@ -1245,7 +1478,9 @@
                        (check-slice-cover 0 1 13 0)
                        (check-slice-cover 0 4 13 0)
                        (check-slice-cover 0 7 65 0)
-                       (check-slice-cover 0 16 5 0)))
+                       (check-slice-cover 0 16 5 0)
+                       (check-slice-cover 0 64 0 0)
+                       (check-slice-cover 0 64 4294967295 0)))
          (ok-vl (check-valid-layouts (list 0 1 2 8 12 14)))
          (all-ok (and ok-l1q4 ok-l1q8 ok-l2q4 ok-l2q8 ok-l3 ok-part ok-vl)))
     (if all-ok
@@ -1373,7 +1608,7 @@
       (progn (print "[PASS] plan vectors: align-up 64..65536, masked/chunk4+tie argmax & NaN, regions-fit/scratch-fits/KV contracts") 0)
       (progn (print-err "[FAIL] plan vectors: differential mismatch against lib/ml_mobile plan/sampler modules") 1))))
 
-;; ---- Self-tests (positive + 26 fail-closed negative provenance/pin/manifest fixtures) ----
+;; ---- Self-tests (positive and fail-closed negative provenance/pin/manifest fixtures) ----
 
 ;; Assert a negative fixture fails closed with the expected diagnostic substring.
 (def- expect-pin-fail ((label str) (res (pair bool str)) (want str)) -> i64 !io
@@ -1395,13 +1630,13 @@
 ;; Run first 7 negative provenance/header/pin fixtures against MlMobileQuantProofs.
 (def- run-neg-fixtures-a ((qf str) (qp str) (q-raw str) (p-raw str) (mver str)) -> i64 !io
   (let* ((f1 (expect-mutated-fail "1 (missing @alien-proof header)" q-raw
-               "-- @alien-proof: pinned-model" "-- no tag"
+               "-- @alien-proof: extracted" "-- no tag"
                (lambda ((s0 str)) (audit-pin-pair qf s0 qp p-raw mver))
                "expected exactly one '-- @alien-proof:' header"))
          (f2 (expect-mutated-fail "2 (wrong @alien-proof tier)" q-raw
-               "-- @alien-proof: pinned-model" "-- @alien-proof: design-spec"
+               "-- @alien-proof: extracted" "-- @alien-proof: design-spec"
                (lambda ((s0 str)) (audit-pin-pair qf s0 qp p-raw mver))
-               "missing '-- @alien-proof: pinned-model'"))
+               "missing '-- @alien-proof: extracted'"))
          (f3 (expect-pin-fail "3 (duplicate @alien-proof header)"
                (audit-pin-pair qf (cat "-- @alien-proof: design-spec\n" q-raw) qp p-raw mver)
                "expected exactly one '-- @alien-proof:' header"))
@@ -1481,24 +1716,27 @@
                 (expect-pin-fail "18 (empty model-constants fails exact key-set check)"
                   (audit-pin-pair qf q-raw qp empty-mc-pins mver)
                   "model-constants count mismatch")))
-         (f19 (expect-mutated-fail "19 (truncated numeric prefix in model-constants)" p-raw
-                "(q6-k-superblock-max 133169152 \"-133169152 <= sumInt 16 (fun k => scales k * q6kSubblockDot q qa k)\")"
+         (q6 (cat "(q6-k-superblock-max 133169152 "
+                  "\"-133169152 <= sumInt 16 (fun k => scales k * q6kSubblockDot q qa k)\")"))
+         (f19 (expect-mutated-fail "19 (truncated numeric prefix in model-constants)" p-raw q6
                 "(q6-k-superblock-max 1331691 \"-1331691\")"
                 (lambda ((p0 str)) (audit-pin-pair qf q-raw qp p0 mver))
                 "does not match canonical Lean anchor"))
-         (f20 (expect-mutated-fail "20 (unbound snippet 'sumInt 16' fails canonical anchor)" p-raw
-                "(q6-k-superblock-max 133169152 \"-133169152 <= sumInt 16 (fun k => scales k * q6kSubblockDot q qa k)\")"
+         (f20 (expect-mutated-fail "20 (unbound snippet 'sumInt 16' fails canonical anchor)" p-raw q6
                 "(q6-k-superblock-max 16 \"sumInt 16\")"
                 (lambda ((p0 str)) (audit-pin-pair qf q-raw qp p0 mver))
                 "does not match canonical Lean anchor"))
-         (f21-pin (expect-mutated-fail "21 (identifier-embedded digits 'bsum32' fail anchor)" p-raw
-                    "(q6-k-superblock-max 133169152 \"-133169152 <= sumInt 16 (fun k => scales k * q6kSubblockDot q qa k)\")"
+         (f21-pin (expect-mutated-fail "21 (identifier-embedded digits 'bsum32' fail anchor)" p-raw q6
                     "(q6-k-superblock-max 32 \"bsum32\")"
                     (lambda ((p0 str)) (audit-pin-pair qf q-raw qp p0 mver))
                     "does not match canonical Lean anchor"))
-         (f21-tok (if (and (not (has-bounded-int-in-slice "bsum32" 0 6 "32" 0))
-                           (not (has-bounded-int-in-slice "a32_b" 0 5 "32" 0))
-                           (not (snippet-carries-token-in-src (normalize-lf q-raw) "-1331691" "1331691" 0)))
+         (f21-tok (if (and (not (anchors/bounded? "bsum32" "32" 0))
+                           (not (anchors/bounded? "a32_b" "32" 0))
+                           (not (anchors/bounded? "bn <= 64" "n <= 64" 0))
+                           (not (anchors/bounded? "bnt <= 64" "nt <= 64" 0))
+                           (not (anchors/bounded? "nt <= 64x" "nt <= 64" 0))
+                           (anchors/bounded? "bnt <= 64 (nt <= 64)" "nt <= 64" 0)
+                           (not (anchors/bounded? (normalize-lf q-raw) "-1331691" 0)))
                     0
                     (progn (print-err "[FAIL] self-test 21 (non-ident numeric boundary helper)") 1))))
     (fx+ f14 (fx+ f15 (fx+ f16 (fx+ f17 (fx+ f18 (fx+ f19 (fx+ f20 (fx+ f21-pin f21-tok))))))))))
@@ -1519,6 +1757,46 @@
     (if (car ok)
       (fx+ f22 f23)
       (progn (print-err (cat "[FAIL] self-test 22/23 positive control: " (cdr ok))) 1))))
+
+;; Give each decoy a matching full-file hash, so rejection must come from the scoped anchor check.
+(def- anchor-decoy ((pair (pair str str)) (mver str) (old str) (new str) (decoy str) (why str)) -> i64 (!io !fs-ro)
+  (let* ((raw (normalize-lf (read-file (car pair)))) (pins (read-file (cdr pair)))
+         (edited (cat raw "\n" decoy "\n"))
+         (updated (s/replace-all pins (crypto/sha256-hex raw) (crypto/sha256-hex edited))))
+    (expect-mutated-fail decoy updated old new
+      (lambda ((p str)) (audit-pin-pair (car pair) edited (cdr pair) p mver)) why)))
+
+;; Replace one real declaration in memory, refresh its digest, then require the specific failure.
+(def- anchor-cases ((pair (pair str str)) (mver str) (raw str) (pins str) (xs (list (vec str))) (bad i64))
+  -> i64 !io
+  (if (null xs) bad
+    (let* ((x (car xs)) (label (at x 0)) (why (at x 3)) (edited (s/replace-all raw (at x 1) (at x 2)))
+           (updated (s/replace-all pins (crypto/sha256-hex raw) (crypto/sha256-hex edited)))
+           (r (audit-pin-pair (car pair) edited (cdr pair) updated mver))
+           (err (cond
+                  ((or (equal edited raw) (equal updated pins)) (print-err (cat "[FAIL] no edit: " label)) 1)
+                  ((not (equal why "")) (expect-pin-fail label r why))
+                  ((car r) 0)
+                  (t (print-err (cat "[FAIL] " label ": " (cdr r))) 1))))
+      (anchor-cases pair mver raw pins (cdr xs) (fx+ bad err)))))
+
+;; Run the same rehashed mutations as the provenance checker against all four live proof files.
+(def- anchor-tests ((mver str)) -> i64 (!io !fs-ro)
+  (let* ((pairs (pinned-pairs)) (q (car pairs)) (l (cadr pairs)) (p (at pairs 2))
+         (a (anchor-cases l mver (normalize-lf (read-file (car l))) (read-file (cdr l)) (cases/layout) 0))
+         (b (anchor-cases p mver (normalize-lf (read-file (car p))) (read-file (cdr p)) (cases/plan) a))
+         (v (at pairs 3))
+         (qn (anchor-cases q mver (normalize-lf (read-file (car q))) (read-file (cdr q)) (cases/quant) b))
+         (vn (anchor-cases v mver (normalize-lf (read-file (car v))) (read-file (cdr v)) (cases/vision) qn))
+         (c (anchor-decoy q mver "q8-acc-limit 520192 \"-520192 <= acc /\\\\ acc <= 520192)\""
+              "q8-acc-limit 520191 \"-520191 <= acc /\\\\ acc <= 520191)\""
+              "-- q8-acc-limit -520191 <= acc /\\ acc <= 520191)"
+              "q8-acc-limit missing from theorem extracted_acc_intervals"))
+         (src (cat "theorem row_partition_cover (nt : Nat) -- nt <= 63\n"
+                   "  /- /- nested -/ nt <= 63 -/ (s : String) : \"a\\\"nt <= 63\" = s := by\n"))
+         (clean (anchors/masked-code src)))
+    (if (and (s/contains clean "(s : String)") (not (s/contains clean "nt <= 63")))
+      (fx+ vn c) (progn (print-err "[FAIL] Lean comment/string masking") 1))))
 
 ;; Check both clipped edges, an interior span, a rejected capacity and the extreme upscale.
 (def- vision-axis ((n i64) (bn i64) (o i64) (km i64)) -> bool
@@ -1584,14 +1862,14 @@
   (let* ((pf "bench/verify/ml_mobile/MlMobileVisionProofs.pins") (pins (read-file pf))
          (lf (vision-lean-path)) (proof (read-file lf))
          (native (read-file "lib/ml_mobile_vision_native.aln"))
-         (contract (read-file "lib/ml_mobile/verify_vision.aln")))
+         (contract (read-file "bench/verify/ml_mobile/verify_vision.aln")))
     (+ (expect-mutated-fail "24 (native Q22 drift)" native "(shr v 22)" "(shr v 21)"
          (lambda ((m str)) (audit-vision-pin pins m contract)) "piece-sha256 mismatch")
        (expect-mutated-fail "25 (contract Q22 drift)" contract "(/ v 4194304)" "(/ v 2097152)"
          (lambda ((m str)) (audit-vision-pin pins native m)) "piece-sha256 mismatch")
        (expect-mutated-fail "26 (n is not a suffix match for bn)" pins
          "(axis-limit 4096 \"n <= 4096\")" "(axis-limit 16777216 \"n <= 16777216\")"
-         (lambda ((m str)) (audit-pin-pair lf proof pf m mver)) "axis-limit value 16777216 is truncated"))))
+         (lambda ((m str)) (audit-pin-pair lf proof pf m mver)) "axis-limit missing from theorem axis_taps"))))
 
 ;; Run positive live checks plus 26 fail-closed negative provenance/pin/manifest fixtures.
 (def- run-self-tests ((manifest-ver str)) -> i64 (!io !fs-ro !try)
@@ -1604,39 +1882,66 @@
          (na (run-neg-fixtures-a qf qp q-raw p-raw manifest-ver))
          (nb (run-neg-fixtures-b qf qp q-raw p-raw manifest-ver))
          (nc (run-neg-fixtures-c qf qp q-raw p-raw manifest-ver))
-         (nd (run-neg-fixtures-d manifest-ver))
+         (nd (fx+ (run-neg-fixtures-d manifest-ver) (anchor-tests manifest-ver)))
          (bad (+ p-ok v-ok na nb nc nd (vision-pin-fixtures manifest-ver))))
     (if (fx= bad 0)
-      (print "[PASS] check-ml-mobile-vectors self-test: 4 pins + live quant/layout/plan/vision vectors + 26 negative fixtures passed")
+      (print "[PASS] check-ml-mobile-vectors self-test: 4 pins + live vectors + 26 negative fixtures + anchor tests")
       nil)
     bad))
 
-;; Standalone CLI entry point (`--check` or `--self-test`).
-(def xa-cli-main () -> i64 (!io !fs-ro !try)
-  (let* ((args (cdr (sys-argv)))
-         (self-t (equal args (list "--self-test")))
-         (check-p (or (null args) (equal args (list "--check"))))
-         (mf-path "bench/verify/ml_mobile/theorems.txt"))
+;; Keep replay stdout exclusively for Lean. Unsupported hosts still run all pure comparisons.
+(def- run-checks ((self-t bool) (emit bool) (result i64) (skipped bool)) -> i64 (!io !fs-ro !try)
+  (let* ((mf (sh/read-file-or "bench/verify/ml_mobile/theorems.txt" ""))
+         (parsed (parse-theorems-manifest mf)))
     (cond
-      ((equal args (list "--help"))
-       (progn (print "usage: check-ml-mobile-vectors.aln [--check | --self-test]") 0))
-      ((not (or check-p self-t))
-       (progn (print-err "usage: check-ml-mobile-vectors.aln [--check | --self-test]") 2))
-      ((not (sh/file-p mf-path))
-       (progn (print-err (cat "[FAIL] missing manifest: " mf-path)) 1))
-      (t
-       (let ((mres (parse-theorems-manifest (read-file mf-path))))
-         (if (not (car mres))
-           (progn (print-err (cat "[FAIL] " (cdr mres))) 1)
-           (let* ((mver (cdr mres))
-                  (bad (if self-t
-                         (run-self-tests mver)
-                         (fx+ (check-all-pins (pinned-pairs) mver)
-                              (run-live-vectors)))))
-             (if (fx= bad 0)
-               (progn
-                 (if (not self-t)
-                   (print "[PASS] ml_mobile vectors: manifest + 4 .pins + live quant/layout/plan/vision differential vectors verified")
-                   nil)
-                 0)
-               1))))))))
+      ((fx= result -1) (print-err "[FAIL] native pool/tensor differential or semantic mutant") 1)
+      ((not (car parsed)) (print-err (cat "[FAIL] " (cdr parsed))) 1)
+      ((not (replay-cases emit (if (fx= result -2) (lean-slice-end 0 3 10) result))) (print-err "[FAIL] differential replay") 1)
+      (t (let ((bad (cond (emit 0) (self-t (run-self-tests (cdr parsed)))
+                          (t (fx+ (check-all-pins (pinned-pairs) (cdr parsed))
+                                  (run-live-vectors))))))
+           (cond ((not (fx= bad 0)) 1)
+                 (skipped (print-err "[PASS-WITH-SKIPS] ml_mobile vectors: native checks incomplete") 0)
+                 (emit 0)
+                 (t (print "[PASS] ml_mobile vectors: KV, scale, scratch, stack, tensor and pool checks")
+                    0)))))))
+
+;; Only Linux x86-64 and AArch64 can run the freestanding syscall probes.
+(def- supported? ((os str) (arch str)) -> bool
+  (and (equal os "Linux") (or (equal arch "aarch64") (equal arch "x86_64"))))
+
+;; Skip only LLVM-dependent checks. Still run the Alien pool/tensor leaves and Q4_K controls on Linux.
+(def- run-host ((os str) (arch str) (required bool) (self bool) (emit bool)) -> i64 (!fs-ro !fs !io !exec !try)
+  (let ((tag (if required "[FAIL]" "[SKIP]")) (arm (equal arch "aarch64")))
+    (if (not (supported? os arch))
+      (progn (print-err (cat tag " native differential: unsupported host " os "/" arch))
+             (if required 1 (run-checks self emit -2 t)))
+      (let* ((tools (bounds/tools)) (missing (bounds/missing tools)) (skip (not (equal missing ""))))
+        (if skip (print-err (cat tag " KV_WRITE and I8MM: " missing " not found")) nil)
+        (if (and required skip) 1
+          (sh/with-temp-dir "mlm-native"
+            (lambda ((dir str))
+              (let ((stack (if skip "" (bounds/run dir arm self emit tools))))
+                (cond
+                  ((and (not skip) (equal stack "")) (print-err "[FAIL] production KV or I8MM differential") 1)
+                  ((and self (not (q4-fault dir))) (print-err "[FAIL] Q4_K semantic mutation") 1)
+                  (t (let ((rc (run-checks self emit (check-native dir arm) skip)))
+                       (if (and emit (not skip) (fx= rc 0)) (print stack) nil) rc)))))))))))
+
+;; Fail closed on source drift on every host, including optional non-Linux runs.
+(def xa-cli-main () -> i64 (!io !fs-ro !fs !exec !try)
+  (let* ((args (cdr (sys-argv))) (required (not (null (member "--require-native" args))))
+         (mode (cond ((not required) args) ((equal (car args) "--require-native") (cdr args)) (t (list (car args)))))
+         (emit (equal mode (list "--emit-replay")))
+         (self-t (equal mode (list "--self-test")))
+         (force (or (equal (sh/getenv "MLM_REQUIRE_NATIVE") "1") (equal (sh/getenv "GITHUB_JOB") "lean-verify")))
+         (usage "usage: check-ml-mobile-vectors.aln [--check | --self-test | --emit-replay] [--require-native] | --native-flag"))
+    (cond
+      ((equal args (list "--help")) (print usage) 0)
+      ((equal args (list "--native-flag"))
+       (if (or force (and (supported? (uname "-s") (uname "-m")) (equal (bounds/missing (bounds/tools)) "")))
+         (print "--require-native") nil) 0)
+      ((or (not (or (null mode) (equal mode (list "--check")) emit self-t))
+           (not (fx= (len args) (fx+ (len mode) (if required 1 0))))) (print-err usage) 2)
+      ((not (fx= (check-sources (append (source-pins) (native-pins))) 0)) 1)
+      (t (run-host (uname "-s") (uname "-m") (or required force) self-t emit)))))

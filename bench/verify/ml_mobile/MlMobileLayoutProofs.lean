@@ -1,12 +1,13 @@
--- @alien-proof: pinned-model
+-- @alien-proof: extracted
 -- @alien-pins: bench/verify/ml_mobile/MlMobileLayoutProofs.pins
 /-
   MlMobileLayoutProofs.lean -- Wave 1 + Wave 2 + Wave 4 weight layout bijections, size formulas,
   static row-group thread partition proofs and 16 KiB-aligned no-copy span cover proof
   (docs/ALIEN-ML-MOBILE-DESIGN.md, Sections 4.3, 7.6, 10.1 and Appendix B14..B16, B18..B20).
 
-  Self-contained Init-only Lean 4 (no imports, 0 sorry, 0 axiom, standard axioms only).
+  The typed specifications are extracted from bench/verify/ml_mobile/verify_layout.aln.
 -/
+import MlMobileLayoutTypedExtracted
 
 namespace MlMobileLayoutProofs
 
@@ -392,5 +393,45 @@ theorem rg_batch_qk_4r_weight_bounds (nRg nb stride baseOff fieldBytes rg r s of
     (hoff : off < fieldBytes) :
     baseOff + (rg * 4 + r) * (nb * stride) + s * stride + off < (4 * nRg) * (nb * stride) := by
   have := mla (show rg * 4 + r < 4 * nRg by omega) (mla hs (show baseOff + off < stride by omega)); omega
+
+open MlMobileLayoutTypedExtracted
+
+/-- Floor arithmetic on the extracted integer coordinates gives the exact natural byte offset. -/
+theorem extracted_interleave_idx (R C Bq nb r b i : Nat) (hr : 0 < R) (hc : 0 < C) :
+    ml_mobile_verify_layout_interleave_idx_typed R C Bq nb r b i (by omega) (by omega) =
+      (interleaveIdx R C Bq nb r b i : Int) := by
+  simp only [ml_mobile_verify_layout_interleave_idx_typed, interleaveIdx, Int.natCast_add,
+    Int.natCast_mul, Int.ofNat_fdiv, Int.ofNat_fmod]
+
+/-- All three extracted projections agree even on offsets in padding rows. -/
+theorem extracted_interleave_inv (R C Bq nb idx : Nat)
+    (hr : 0 < R) (hc : 0 < C) (hq : 0 < Bq) (hn : 0 < nb) :
+    let p := interleaveInv R C Bq nb idx
+    ml_mobile_verify_layout_interleave_inv_r_typed R C Bq nb idx = (p.1 : Int) /\
+    ml_mobile_verify_layout_interleave_inv_b_typed R Bq nb idx = (p.2.1 : Int) /\
+    ml_mobile_verify_layout_interleave_inv_i_typed R C Bq idx = (p.2.2 : Int) := by
+  have ht : (R : Int) * Bq > 0 := Int.mul_pos (by omega) (by omega)
+  have hk : (R : Int) * C > 0 := Int.mul_pos (by omega) (by omega)
+  simp only [ml_mobile_verify_layout_interleave_inv_r_typed, ml_mobile_verify_layout_interleave_inv_b_typed,
+    ml_mobile_verify_layout_interleave_inv_i_typed, interleaveInv, Int.natCast_add, Int.natCast_mul,
+    Int.ofNat_fdiv, Int.ofNat_fmod, ht, hk, show (C : Int) > 0 by omega, show (nb : Int) > 0 by omega,
+    decide_true, Bool.and_self, reduceDIte, and_self]
+
+/-- Both endpoints agree for all thread counts, including empty slices. -/
+theorem extracted_thread_partition (tid nt total : Nat) (hn : 0 < nt) :
+    ml_mobile_verify_layout_thread_rg_begin_typed tid nt total (by omega) = (sliceBegin tid nt total : Int) /\
+    ml_mobile_verify_layout_thread_rg_end_typed tid nt total (by omega) = (sliceEnd tid nt total : Int) := by
+  simp only [ml_mobile_verify_layout_thread_rg_end_typed, ml_mobile_verify_layout_thread_rg_begin_typed,
+    sliceEnd, sliceBegin, Int.natCast_add, Int.natCast_mul, <- Int.ofNat_fdiv, <- Int.ofNat_fmod, Int.ofNat_lt]
+  split <;> simp
+
+/-- The single-entry predicate checks precisely the local premises of span_cover, not table ordering. -/
+theorem extracted_span_cover (s : WeightSpan) (off bytes : Nat) :
+    ml_mobile_verify_layout_span_cover_typed s.offset s.size off bytes = true <->
+      s.offset % spanAlign = 0 /\ s.size % spanAlign = 0 /\ 0 < s.size /\ s.size <= spanMaxSize /\
+      arrayInSpan off bytes s := by
+  simp only [ml_mobile_verify_layout_span_cover_typed, Bool.and_eq_true, decide_eq_true_eq,
+    Int.fmod_eq_emod, spanAlign, spanMaxSize, arrayInSpan]
+  omega
 
 end MlMobileLayoutProofs

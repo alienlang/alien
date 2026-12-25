@@ -2,7 +2,8 @@
 ;;; Pins the exact Lean 4 toolchain version, the SHA-256 of the entire normalized LF contents of
 ;;; `bench/verify/ml_mobile/MlMobilePlanProofs.lean` (stored under `prefix-sha256` for schema
 ;;; compatibility with `AlienWebWave7Safety.pins`, as this file has no generated vector marker),
-;;; live constants derived from `lib/ml_mobile/{ampk_check,ampk_defs,ampk_plan_check,ref_sample,verify_plan}.aln`,
+;;; live constants derived from `lib/ml_mobile/{ampk_check,ampk_defs,ampk_plan_check,ref_sample}.aln`
+;;; and `bench/verify/ml_mobile/verify_plan.aln`,
 ;;; and C/model-only constants checked against the Lean source text by `check-ml-mobile-vectors.aln`.
 ;;; `piece-sha256` binds the trimmed `xa-mlm-piece-src` slice of `ext/ml_mobile/ampk_view_s.aln`
 ;;; (Section 7.8), replayed against whitespaceEnd by tests/ml_mobile/mlm_view.aln.

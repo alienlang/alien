@@ -8,7 +8,7 @@
 
 (ml-mobile-pin
   (lean-version "4.36.0")
-  (prefix-sha256 "8ea33eb09d738ee89e32a1626461bd67916ab13ccdda5f1e96a2c8909a591e03")
+  (prefix-sha256 "325f45e4cec5125de5c7e174b77b52ee5f723b1e8c37c37723136fd73017007f")
   (lean-file "bench/verify/ml_mobile/MlMobileLayoutProofs.lean")
   (vector-harness "bench/verify/ml_mobile/check-ml-mobile-vectors.aln")
   (pinned-constants
@@ -27,5 +27,7 @@
     (q6-k-scale-bytes 18)
     (value-limit 281474976710656))
   (model-constants
+    ;; Bound to the row_partition_cover statement, not its proof or documentation.
+    (thread-limit 64 "(_hnt64 : nt <= 64)")
     (span-align 16384 "def spanAlign : Nat := 16384")
     (span-max-size 1073741824 "def spanMaxSize : Nat := 1073741824")))

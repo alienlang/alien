@@ -3619,10 +3619,14 @@
   (list
     (vec "AlienPrelude" 'prelude "bench/verify/AlienPrelude.lean" nil nil)
     ;; Optional paired imports in mobile proofs must also pass the isolated --verify-acr-file gate.
-    (vec "MlMobileQuantContracts" 'extracted-typed "bench/verify/ml_mobile/MlMobileQuantContracts.lean" "lib/ml_mobile/verify_quant.aln" nil)
-    (vec "MlMobileLayoutContracts" 'extracted-typed "bench/verify/ml_mobile/MlMobileLayoutContracts.lean" "lib/ml_mobile/verify_layout.aln" nil)
-    (vec "MlMobilePlanContracts" 'extracted-typed "bench/verify/ml_mobile/MlMobilePlanContracts.lean" "lib/ml_mobile/verify_plan.aln" nil)
-    (vec "MlMobileVisionContracts" 'extracted-typed "bench/verify/ml_mobile/MlMobileVisionContracts.lean" "lib/ml_mobile/verify_vision.aln" nil)
+    (vec "MlMobileQuantTypedExtracted" 'extracted-typed "bench/verify/ml_mobile/MlMobileQuantTypedExtracted.lean"
+      "bench/verify/ml_mobile/verify_quant.aln" nil)
+    (vec "MlMobileLayoutTypedExtracted" 'extracted-typed "bench/verify/ml_mobile/MlMobileLayoutTypedExtracted.lean"
+      "bench/verify/ml_mobile/verify_layout.aln" nil)
+    (vec "MlMobilePlanContracts" 'extracted-typed "bench/verify/ml_mobile/MlMobilePlanContracts.lean"
+      "bench/verify/ml_mobile/verify_plan.aln" nil)
+    (vec "MlMobileVisionContracts" 'extracted-typed "bench/verify/ml_mobile/MlMobileVisionContracts.lean"
+      "bench/verify/ml_mobile/verify_vision.aln" nil)
     (vec "RecSysServingKernelExtracted" 'extracted-typed "bench/verify/ml/RecSysServingKernelExtracted.lean"
          "lib/ml/recsys_serving_contracts.aln" nil)
     (vec "DcnLaunchExtracted" 'extracted-typed "bench/verify/ml/DcnLaunchExtracted.lean"
@@ -5161,8 +5165,8 @@
       (equal root "AlienOSModel")
       (equal root "ExtractedUnified")
       (equal root "UnifiedRefinementProofs")
-      (equal root "MlMobileQuantContracts")
-      (equal root "MlMobileLayoutContracts")
+      (equal root "MlMobileQuantTypedExtracted")
+      (equal root "MlMobileLayoutTypedExtracted")
       (equal root "MlMobilePlanContracts")
       (equal root "MlMobileVisionContracts")
       (equal root "OsVaultSmExtracted")

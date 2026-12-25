@@ -1,0 +1,205 @@
+;;; Shared Lean model pins for the provenance gate and the mobile differential harness.
+(module verify_ml_anchors
+  (import crypto :as crypto)
+  (import str :as s)
+  (import verify_mutants :as vm)
+  (export masked-code check bounded?)
+
+  ;; Carry the mutation engine's lexer state across lines, including the raw delimiter width.
+  (def- mask-lines ((lines (list str)) (depth i64) (quoted bool) (hashes i64) (acc (list str))) -> str
+    (if (null lines)
+      (if (or quoted (fx>= hashes 0) (fx> depth 0)) "" (string-join (reverse acc) "\n"))
+      (let ((ln (car lines)))
+        (bind ((code str) (d i64) (q bool) (h i64))
+          (vm/strip-lean-line-loop ln 0 (len ln) depth quoted hashes nil (strbuf-new (len ln)))
+          (mask-lines (cdr lines) d q h (cons code acc))))))
+
+  ;; Never search raw Lean text for declarations or their values.
+  (def masked-code ((src str)) -> str
+    (mask-lines (s/split-lines src) 0 nil -1 nil))
+
+  ;; Reject identifier and dotted-name continuations on either side of a snippet.
+  (def- boundary? ((src str) (i i64)) -> bool
+    (or (fx< i 0) (fx>= i (len src))
+        (let ((c (byte src i)))
+          (not (or (and (fx>= c 48) (fx<= c 57)) (and (fx>= c 65) (fx<= c 90))
+                   (and (fx>= c 97) (fx<= c 122)) (fx>= c 128) (member c (list 95 39 63 33 46)))))))
+
+  ;; The audited subset has no identifier-bang macros. Reject them even across trivia before a
+  ;; literal. The masker preserves the prefix, unlike bangs inside literals and comments.
+  (def- bang-token? ((code str) (from i64)) -> bool
+    (let ((i (bytes-find-byte code from 33)))
+      (and (fx>= i 0)
+           (or (and (not (boundary? code (fx- i 1)))
+                    (or (fx= (fx+ i 1) (len code)) (not (fx= (byte code (fx+ i 1)) 61))))
+               (bang-token? code (fx+ i 1))))))
+
+  ;; Internal numeral boundaries are fixed by the canonical template. Check exposed edges in situ.
+  (def bounded? ((src str) (snip str) (from i64)) -> bool
+    (let ((i (string-find src snip from)))
+      (and (fx>= i 0) (fx> (len snip) 0)
+           (or (and (boundary? src (fx- i 1)) (boundary? src (fx+ i (len snip))))
+               (bounded? src snip (fx+ i 1))))))
+
+  ;; A literal Nat definition must match the whole declaration, not a prefix of its RHS.
+  (def- nat-anchor ((key str) (name str)) -> (vec str)
+    (vec key (cat "def " name) (cat "def " name " : Nat := {N}")))
+
+  ;; Independent of the rehashable .pins files: SHA-256 of each complete masked statement from
+  ;; `theorem` through the outer `:=`, joining whitespace-separated tokens with one ASCII space.
+  (def- statement-pin ((decl str)) -> str
+    (cond
+      ((equal decl "theorem extracted_acc_intervals")
+       "283b8d8d1b397355a790c35c3869737e6c3b3bbbae8c25603b9819180106796a")
+      ((equal decl "theorem q6_k_superblock_bound")
+       "67f3a8bb36ed9431c767ae81819de1f720acfc22288194ce0fe76a62aa4e2cb4")
+      ((equal decl "theorem q4_k_superblock_bound")
+       "baa85e0d76a35bcdd9e6a2506e7e7bee5bf72fd29861e2ce9ef02bf354ad16b0")
+      ((equal decl "theorem q4_k_min_bound")
+       "8cf342fb3824a35715bf5079fbf036d8c497ff52c1b4851ff5a2d68f75adfa7e")
+      ((equal decl "theorem row_partition_cover")
+       "620f19092668ccf0ddacff1f3737edfb642be03df4686e2c03e9f3dff870f219")
+      ((equal decl "theorem axis_taps")
+       "aedf17578c2c6859caacbd749e7dbdfe59908ceca4ea3e63febaaf213cba62b4")
+      ((equal decl "theorem norm_buffers")
+       "5ae8b1303e6f869e02ae39e9c0a206aee211bbe7e51acbda0dc12e8ca4382248")
+      ((equal decl "theorem i8mm_dag_call_chain_stack_bound")
+       "5c0c2a80d7677032c73410568f27cb0a384ceb285a5632e4a6cfc1fd25f45440")
+      (t "")))
+
+  ;; Neither the declaration nor its template may be chosen by the pins being audited.
+  (def- anchors ((file str)) -> (list (vec str))
+    (cond
+      ((equal file "bench/verify/ml_mobile/MlMobileQuantProofs.lean")
+       (list (vec "q8-acc-limit" "theorem extracted_acc_intervals" "-{N} <= acc /\\ acc <= {N})")
+             (vec "smmla-steps" "theorem extracted_acc_intervals" "0 <= s /\\ s <= {N} /\\ -(s * (8 * 128 * 127))")
+             (vec "q6-k-superblock-max" "theorem q6_k_superblock_bound"
+               "-{N} <= sumInt 16 (fun k => scales k * q6kSubblockDot q qa k)")
+             (vec "q4-k-superblock-max" "theorem q4_k_superblock_bound" "-{N} <= sumInt 8 (fun i => sc i * isum i)")
+             (vec "q4-k-min-max" "theorem q4_k_min_bound" "-{N} <= sumInt 8 (fun i => m i * bsum i)")))
+      ((equal file "bench/verify/ml_mobile/MlMobileLayoutProofs.lean")
+       (list (vec "thread-limit" "theorem row_partition_cover" "(_hnt64 : nt <= {N})")
+             (nat-anchor "span-align" "spanAlign") (nat-anchor "span-max-size" "spanMaxSize")))
+      ((equal file "bench/verify/ml_mobile/MlMobileVisionProofs.lean")
+       (list (vec "axis-limit" "theorem axis_taps" "n <= {N}" ")")
+             (vec "target-limit" "theorem axis_taps" "bn <= {N}" ")")
+             (vec "tap-limit" "theorem axis_taps" "km <= {N}" ")")
+             (vec "float-limit" "theorem norm_buffers" "out <= {N}" ")")))
+      ((equal file "bench/verify/ml_mobile/MlMobilePlanProofs.lean")
+       (list (vec "attn-tile-len" "def tileLen" "min {N} (L - {N} * t)")
+             (vec "i8mm-stack-cap" "theorem i8mm_dag_call_chain_stack_bound" "i8mmPathStack frame p <= {N}" " :=")))
+      ((equal file "bench/verify/ml/PureAlnGpuSm90aProofs.lean")
+       (list (nat-anchor "sm90a-target-code" "sm90aTargetCode") (nat-anchor "hopper-subp-regs" "hopperSubpRegs")
+             (nat-anchor "hopper-max-ctas-per-sm" "hopperMaxCtasPerSm")
+             (nat-anchor "hopper-max-warps-per-sm" "hopperMaxWarpsPerSm")
+             (nat-anchor "hopper-smem-optin-max" "hopperSmemOptinMax")
+             (nat-anchor "wgmma-desc-addr-limit" "wgmmaDescAddrLimit")
+             (nat-anchor "wgmma-max-wait-group" "wgmmaMaxWaitGroup") (nat-anchor "max-barrier-id" "maxBarrierId")
+             (nat-anchor "full-warp-mask" "fullWarpMask") (nat-anchor "max-i64-extent" "maxI64Extent")))
+      (t nil)))
+
+  ;; These files use one command per line, named namespaces and unqualified public declarations.
+  ;; Fail closed on ambiguous scope commands, quoted names and unbalanced ends.
+  (def- scope-lines ((lines (list str)) (ns str) (stack (list str)) (acc (list str))) -> (list str)
+    (if (null lines) (if (null stack) (reverse acc) nil)
+      (let* ((ln (car lines)) (ws (s/split-ws ln)) (kw (if (null ws) "" (car ws)))
+             (active (and (pairp stack) (null (cdr stack)) (equal (car stack) ns))))
+        (cond
+          ((null ws) (scope-lines (cdr lines) ns stack acc))
+          ((or (member "namespace" (cdr ws)) (member "end" (cdr ws))
+               (member "section" ws) (member "mutual" ws)) nil)
+          ((equal kw "namespace")
+           (if (fx= (len ws) 2) (scope-lines (cdr lines) ns (cons (cadr ws) stack) (cons ln acc)) nil))
+          ((equal kw "end")
+           (if (and (pairp stack) (fx= (len ws) 2) (equal (cadr ws) (car stack)))
+             (scope-lines (cdr lines) ns (cdr stack) (cons ln acc)) nil))
+          (t (scope-lines (cdr lines) ns stack (if active (cons ln acc) acc)))))))
+
+  ;; Blank and comment-only lines are already gone. Nothing indented can terminate a pinned RHS.
+  (def- command-next? ((lines (list str))) -> bool
+    (or (null lines)
+        (let* ((ln (car lines)) (i (string-find ln " " 0)))
+          (or (member ln (list "end" "section" "mutual")) (s/starts-with ln "@[") (s/starts-with ln "#")
+              (and (fx> i 0)
+                   (member (sub ln 0 i)
+                     (list "def" "theorem" "lemma" "private" "protected" "structure" "inductive" "abbrev"
+                           "namespace" "end" "open" "section" "mutual" "class" "instance" "example"
+                           "set_option" "attribute")))))))
+
+  ;; Default arguments may contain assignments across lines. The two vision statements also
+  ;; have leading let bindings; include those assignments and their entire bodies in the seal.
+  (def- statement ((lines (list str)) (dp i64) (db i64) (dc i64) (acc (list str))) -> str
+    (if (null lines) ""
+      (let* ((ln (car lines)) (cmd (vm/next-lean-command ln (if (null acc) (len "theorem ") 0))))
+        (bind ((i i64) (p i64) (b i64) (c i64)) (vm/find-top-assign ln 0 (len ln) dp db dc)
+          (cond
+            ((or (and (pairp acc) (not (s/starts-with ln " ")))
+                 (and (fx>= cmd 0) (or (fx< i 0) (fx< cmd i))) (s/contains ln "|")) "")
+            ((or (fx< i 0) (member "let" (s/split-ws (sub ln 0 i))))
+             (statement (cdr lines) p b c (cons ln acc)))
+            (t (let ((raw (string-join (reverse (cons (sub ln 0 (fx+ i 2)) acc)) " ")))
+                 (string-join (s/split-ws raw) " "))))))))
+
+  ;; The only nonliteral definition pinned here is tileLen, whose RHS occupies one indented line.
+  (def- declaration ((lines (list str)) (decl str) (found str)) -> str
+    (cond
+      ((null lines) found)
+      ((not (s/starts-with (car lines) (cat decl " "))) (declaration (cdr lines) decl found))
+      ((not (equal found "")) "")
+      (t (let ((body (cond
+                       ((s/starts-with decl "theorem ") (statement lines 0 0 0 nil))
+                       ((equal decl "def tileLen")
+                        (if (and (equal (s/trim (car lines)) "def tileLen (L t : Nat) : Nat :=")
+                                 (pairp (cdr lines)) (s/starts-with (cadr lines) " ")
+                                 (command-next? (cdr (cdr lines))))
+                          (s/trim (cadr lines)) ""))
+                       ((command-next? (cdr lines)) (s/trim (car lines)))
+                       (t ""))))
+           (if (equal body "") "" (declaration (cdr lines) decl body))))))
+
+  ;; Bind the registered snippet to the exact signed expression, binder list and conclusion.
+  ;; A new file hash and an unchanged occurrence inside a weakened theorem are insufficient.
+  (def- verify ((want (list (vec str))) (pins (map str (pair str str))) (lines (list str)))
+    (if (null want) (cons 'ok (len pins))
+      (let* ((a (car want)) (key (at a 0)) (decl (at a 1)) (p (get-or pins key (cons "" "")))
+             (snip (cdr p)) (body (declaration lines decl "")))
+        (cond
+          ((not (has pins key)) (cons 'err (cat "missing model-constant: " key)))
+          ((not (equal snip (s/replace-all (at a 2) "{N}" (car p))))
+           (cons 'err (cat "model-constant " key " snippet does not match canonical Lean anchor")))
+          ((not (if (s/starts-with decl "def ") (equal body snip)
+                  (and (bounded? body (cat snip (if (fx> (len a) 3) (at a 3) "")) 0)
+                       (equal (crypto/sha256-hex body) (statement-pin decl)))))
+           (cons 'err (cat "model-constant " key " missing from " decl ": " snip)))
+          (t (verify (cdr want) pins lines))))))
+
+  ;; Accept only proper triples. The GPU model alone needs a non-fixnum upper bound.
+  (def- collect ((xs any) (gpu bool) (pins (map str (pair str str))))
+    (cond
+      ((null xs) (cons 'ok pins))
+      ((not (pairp xs)) (cons 'err "model-constants has dotted tail"))
+      (t (let ((e (car xs)))
+           (if (and (pairp e) (symbolp (car e)) (pairp (cdr e)) (pairp (cdr (cdr e))) (null (cdr (cdr (cdr e))))
+                    (or (fixnump (cadr e)) (and gpu (numberp (cadr e)) (not (f64p (cadr e)))))
+                    (stringp (car (cdr (cdr e)))))
+             (let ((key (str (car e))))
+               (if (has pins key) (cons 'err (cat "duplicate model-constant: " key))
+                 (collect (cdr xs) gpu (put pins key (cons (str (cadr e)) (car (cdr (cdr e))))))))
+             (cons 'err "malformed model-constants entry"))))))
+
+  ;; Select the namespace from the trusted file catalog, never from a declaration in the model.
+  (def check ((file str) (code str) (entries any))
+    (let* ((want (anchors file)) (gpu (equal file "bench/verify/ml/PureAlnGpuSm90aProofs.lean"))
+           (parsed (collect entries gpu (map))))
+      (cond
+        ((null want) (cons 'err (cat "unknown lean-file: " file)))
+        ((bang-token? code 0) (cons 'err "unsupported identifier-bang in Lean model"))
+        ((s/contains code "dbg_trace") (cons 'err "unsupported dbg_trace interpolation in Lean model"))
+        ((s/contains code "#exit") (cons 'err "unsupported #exit in Lean model"))
+        ((s/contains code (strbuf-to-str (strbuf-push-byte! (strbuf-push-byte! (strbuf-new 2) 194) 171)))
+         (cons 'err "unsupported quoted identifier in model"))
+        ((eq (car parsed) 'err) parsed)
+        ((not (fx= (len (cdr parsed)) (len want))) (cons 'err "model-constants count mismatch"))
+        (t (let ((ns (if gpu "AlienML.PureAlnGpuSm90a" (sub file (len "bench/verify/ml_mobile/") (fx- (len file) 5)))))
+             (verify want (cdr parsed) (scope-lines (s/split-lines code) ns nil nil)))))))
+)

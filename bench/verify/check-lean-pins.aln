@@ -8,6 +8,8 @@
 (import sh :as sh)
 (import crypto :as crypto)
 (import rv_mk_wiring :as mkw)
+(import verify_ml_anchors :as anchors)
+(import verify_ml_anchor_cases :as cases)
 
 ;; Canonical pinned Lean 4 toolchain specification.
 (def- canonical-lean-toolchain () -> str
@@ -1426,39 +1428,6 @@
              (validate-ml-pinned-consts (cdr entries) (put seen nm t) (fx+ cnt 1))))
          (cons 'err "malformed entry in pinned-constants (expected (sym int))"))))))
 
-;; Do not accept a suffix of an identifier or a prefix of a number as the pinned anchor.
-(def- ml-anchor-p ((src str) (snip str) (from i64)) -> bool
-  (let* ((i (string-find src snip from)) (end (+ i (len snip))))
-    (cond
-      ((< i 0) nil)
-      ((and (or (= i 0) (not (id-byte-p (byte snip 0))) (not (lean-ident-prev-p (byte src (- i 1)))))
-            (or (= end (len src)) (not (id-byte-p (byte snip (- (len snip) 1))))
-                (not (lean-ident-prev-p (byte src end))))) t)
-      (t (ml-anchor-p src snip (+ i 1))))))
-
-;; A snippet must match whole identifiers and numeric tokens in the pinned source.
-(def- validate-ml-model-consts ((entries any) (lean-norm str) (seen (map str bool)) (cnt i64))
-  (cond
-    ((null entries)
-     (if (fx> cnt 0) (cons 'ok cnt) (cons 'err "model-constants must be non-empty")))
-    ((not (pairp entries))
-     (cons 'err "model-constants has dotted tail"))
-    (t
-     (let ((e (car entries)))
-       (if (and (pairp e) (proper-list-p e) (fx= (length e) 3) (symbolp (car e))
-                (numberp (car (cdr e))) (not (f64p (car (cdr e))))
-                (stringp (car (cdr (cdr e)))))
-         (let ((nm (str (car e)))
-               (snip (car (cdr (cdr e)))))
-           (cond
-             ((has seen nm)
-              (cons 'err (cat "duplicate constant name in model-constants: " nm)))
-             ((and (fx> (len snip) 0) (ml-anchor-p lean-norm snip 0))
-              (validate-ml-model-consts (cdr entries) lean-norm (put seen nm t) (fx+ cnt 1)))
-             (t
-              (cons 'err (cat "model-constants snippet missing from Lean file: " snip)))))
-         (cons 'err "malformed entry in model-constants (expected (sym int \"snippet\"))"))))))
-
 ;; Only the ml_mobile vector harness checks piece-sha256, so no other manifest may carry it.
 (def- mlm-piece-ok-p ((piece any) (vharn str)) -> bool
   (or (null piece)
@@ -1496,7 +1465,7 @@
                    rd
                    (let* ((norm (at rd 1))
                           (fc1 (at rd 2))
-                          (code (mask-lean-loop norm 0 (len norm) 0 0 0 nil))
+                          (code (anchors/masked-code norm))
                           (got-sha (crypto/sha256-hex norm)))
                      (cond
                        ((fx= (len (s/trim code)) 0)
@@ -1508,7 +1477,7 @@
                           (if (not (eq (at dr 0) 'ok))
                             (vec 'err (cat pins-rel ": " (at dr 1)) (at dr 2))
                             (let ((pc (validate-ml-pinned-consts pconsts (map) 0))
-                                  (mc (validate-ml-model-consts mconsts norm (map) 0)))
+                                  (mc (anchors/check lfile code mconsts)))
                               (cond
                                 ((not (eq (car pc) 'ok)) (vec 'err (cat pins-rel ": " (cdr pc)) (at dr 2)))
                                 ((not (eq (car mc) 'ok)) (vec 'err (cat pins-rel ": " (cdr mc)) (at dr 2)))
@@ -2792,14 +2761,62 @@
          (v "bench/verify/ml_mobile/check-ml-mobile-vectors.aln")
          (res (lambda (ok) (cons (if ok 'ok 'err) "mlm-piece-ok-p")))
          (f0 (+ (assert-selftest "ml piece-sha256 under the ml_mobile harness" (res (mlm-piece-ok-p h v)) t)
-                (assert-selftest "negative: n must not match bn" (res (ml-anchor-p "bn <= 16777216" "n <= 16777216" 0)) nil)
-                (assert-selftest "negative: reject numeric prefix" (res (ml-anchor-p "n <= 4096" "n <= 409" 0)) nil)))
+                (assert-selftest "negative: n must not match bn"
+                  (res (anchors/bounded? "bn <= 16777216" "n <= 16777216" 0)) nil)
+                (assert-selftest "negative: reject numeric prefix"
+                  (res (anchors/bounded? "n <= 4096" "n <= 409" 0)) nil)))
          (f1 (fx+ f0 (assert-selftest "negative: short piece-sha256 rejected" (res (mlm-piece-ok-p (sub h 1 64) v)) nil))))
     (fx+ f1 (assert-selftest "negative: piece-sha256 under another harness rejected"
                              (res (mlm-piece-ok-p h "diff_check.aln")) nil))))
 
+;; Rehash each fixture on disk. Only the intended diagnostic counts, never a stale pin or wiring error.
+(def- mlm-cases ((root str) (file str) (raw str) (model str) (xs (list (vec str))) (bad i64))
+  -> i64 (!io !fs !exec)
+  (if (null xs) bad
+    (let* ((x (car xs)) (why (at x 3)) (src (s/replace-all raw (at x 1) (at x 2)))
+           (pins (cat "(ml-mobile-pin (lean-version \"4.36.0\") (lean-file \"" file "\")\n"
+                      " (prefix-sha256 \"" (crypto/sha256-hex src) "\") (vector-harness \"diff_check.aln\")\n"
+                      " (pinned-constants (q 1)) " model))
+           (_l (write-file (sh/path-join root file) src))
+           (_p (write-file (sh/path-join root "model.pins") pins))
+           (r (verify-one-pins root "model.pins" file))
+           (ok (and (not (equal raw src))
+                    (if (equal why "") (eq (car r) 'ok) (and (eq (car r) 'err) (s/contains (cdr r) why)))))
+           (err (assert-selftest (cat "ml_mobile rehashed: " (at x 0))
+                  (if ok (cons 'ok "verified") (cons 'err (cat "expected " why ", got " (str (cdr r))))) t)))
+      (mlm-cases root file raw model (cdr xs) (fx+ bad err)))))
+
+;; A clean rehash must pass first: a stale seal must not make a negative fixture pass vacuously.
+(def- mlm-fixtures ((repo str) (root str) (kind str) (xs (list (vec str))) (bad i64)) -> i64 (!io !fs !fs-ro !exec)
+  (let* ((base (cat "bench/verify/ml_mobile/MlMobile" kind "Proofs")) (file (cat base ".lean"))
+         (raw (normalize-lf (read-file (sh/path-join repo file))))
+         (pins (read-file (sh/path-join repo (cat base ".pins")))) (i (string-find pins "(model-constants" 0))
+         (control (vec (cat kind " comment control") "namespace MlMobile" "-- comment\nnamespace MlMobile" "")))
+    (if (fx< i 0) (progn (print-err (cat "[FAIL] missing model constants: " file)) (fx+ bad 1))
+      (mlm-cases root file raw (sub pins i (len pins)) (cons control xs) bad))))
+
+;; Use the same real headers as the vector harness, but rehash and check them on disk.
+(def- run-mlm-anchor-selftests ((tmp str)) -> i64 (!io !fs !fs-ro !exec)
+  (let* ((root (sh/path-join tmp "mlm"))
+         (found (find-repo-root (sh/dirname (or (sh/getenv "ALIEN_SCRIPT_PATH") "."))))
+         (repo (str (or found (sh/cwd))))
+         (_dir (sh/mkdir-p (sh/path-join root "bench/verify/ml_mobile")))
+         (_tc (write-file (sh/path-join root "lean-toolchain") "leanprover/lean4:v4.36.0\n"))
+         (_mk (write-file (sh/path-join root "Makefile")
+                (cat ".PHONY: verify verify-demo\nverify: verify-demo\nverify-demo:\n"
+                     "\t@set -e; build/alien-run --lib-dir lib diff_check.aln\n")))
+         (_dh (write-file (sh/path-join root "diff_check.aln")
+                (cat "(def targets () (list \"bench/verify/ml_mobile/MlMobileLayoutProofs.lean\" "
+                     "\"bench/verify/ml_mobile/MlMobilePlanProofs.lean\" "
+                     "\"bench/verify/ml_mobile/MlMobileQuantProofs.lean\" "
+                     "\"bench/verify/ml_mobile/MlMobileVisionProofs.lean\"))\n")))
+         (a (mlm-fixtures repo root "Layout" (cases/layout) 0))
+         (b (mlm-fixtures repo root "Plan" (cases/plan) a))
+         (c (mlm-fixtures repo root "Quant" (cases/quant) b)))
+    (mlm-fixtures repo root "Vision" (cases/vision) c)))
+
 ;; Run built-in positive and negative tamper unit tests in an isolated temp directory.
-(def- run-self-test () -> i64 (!io !fs !exec)
+(def- run-self-test () -> i64 (!io !fs !fs-ro !exec)
   (let ((tmp (sh/mktemp-dir "check_lean_pins_st")))
     (if (null tmp)
       (progn (print-err "[FAIL] check-lean-pins --self-test: failed to create temp dir") 1)
@@ -2869,10 +2886,10 @@
              (f10 (fx+ f9 (run-mk-var-selftests tmp)))
              (f11 (fx+ f10 (run-mk-r14-selftests tmp)))
              (f12 (fx+ f11 (run-dbm-pin-selftests tmp)))
-             (f13 (fx+ f12 (run-mlm-piece-selftests)))
+             (f13 (fx+ f12 (fx+ (run-mlm-piece-selftests) (run-mlm-anchor-selftests tmp))))
              (_rm (sh/rm-rf tmp)))
         (if (fx= f13 0)
-          (progn (print "[PASS] check-lean-pins --self-test: 142/142 checks passed") 0)
+          (progn (print "[PASS] check-lean-pins --self-test: 177/177 checks passed") 0)
           (progn (print-err (cat "[FAIL] check-lean-pins --self-test: " (str f13) " failure(s)")) 1))))))
 
 ;; Parse CLI arguments into #(root expect-lean all-p st-p req-lean help-p paths err-msg).

@@ -146,8 +146,18 @@ All CPU tiers match `lib/ml_mobile/ref_*.aln` bit-for-bit on successful calls.
 
 ### 10.1 Proofs
 
-- **Extracted contracts:** `lib/ml_mobile/verify_{quant,layout,plan}.aln` and [`verify_vision.aln`](../../../lib/ml_mobile/verify_vision.aln) extract via `alien-lean --typed --import-prelude` to `bench/verify/ml_mobile/MlMobile{Quant,Layout,Plan,Vision}Contracts.lean`.
+- **Extracted contracts:** In [`bench/verify/ml_mobile/`](../../../bench/verify/ml_mobile/),
+  `alien-lean --typed --import-prelude` translates `verify_{quant,layout}.aln` into
+  `MlMobile{Quant,Layout}TypedExtracted.lean` and `verify_{plan,vision}.aln` into
+  `MlMobile{Plan,Vision}Contracts.lean`.
 - **Hand-written proofs:** `bench/verify/ml_mobile/MlMobile{Quant,Layout,Plan}Proofs.lean` cover nonlinear products, block sums and layout bijections.
+  Quant and Layout import their paired typed contracts. The gate replays the same operands in the `Int` and
+  `Int64` views. It checks B17 against packed FP16 scale positions and B34 against `per-thread-scratch`
+  on the same META fields. Linux x86-64 and AArch64 also run native pool and tensor boundary checks.
+  With Clang and `ld.lld`, the gate compares B13 offsets with live `ampk_op_elem` KV writes and evaluates
+  `i8mmPathStack` using conservative frame sizes from Clang's AArch64 `-fstack-usage` reports.
+  These LLVM checks are mandatory in `lean-verify` CI and with `MLM_REQUIRE_NATIVE=1`. They cover the
+  declared call paths, not arbitrary machine code.
   - [`MlMobileVisionProofs.lean`](../../../bench/verify/ml_mobile/MlMobileVisionProofs.lean) imports `MlMobileVisionContracts` and its typed prelude to prove signed resize rounding and tensor bounds.
   - AArch64 and Wasm SIMD rows of at least 4 bytes use C `vi_vrow4_simd`, outside the `ampk_vis_e10_vrow` ring proof.
 - **Fail-closed gate (`make verify-ml-mobile`):** Requires `lean`, checks byte-exact extraction freshness and verifies `0 sorry` (zero skipped proof steps inside Lean). It audits `#print axioms _root_.<name>` across all 8 files against `bench/verify/ml_mobile/theorems.txt` via `./bench/verify/run_verify.aln --verify-acr-file`. Linux x86-64 requires native vision replay with the [Pure Alien ELF linker](../../../bench/alien_os/uk_web/uk_elf_link.aln).

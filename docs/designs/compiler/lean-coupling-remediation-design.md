@@ -1534,8 +1534,8 @@ without charging their lines to the decision totals. Apply the removal transacti
   in `check-lean-extraction.aln`, `run_verify.aln` roots, required names and imports, `OS_TYPED_EXTRACT_LEAN_FILES`,
   `run_os_typed_verify.aln`, `verify-os`, `verify-os-typed-extract` and the formal runner's native and Lean jobs.
   Keep any independently useful verifier fixture explicitly test-only, not a production extraction.
-- **Mobile ML owner, Waves B and C2:** `bench/verify/ml_mobile/MlMobile{Layout,Plan,Quant}Contracts.lean`
-  (2,588 + 2,720 + 2,588 = 7,896 lines) come from `lib/ml_mobile/verify_{layout,plan,quant}.aln`, with zero
+- **Mobile ML owner, Waves B and C2:** `MlMobile{Layout,Quant}TypedExtracted.lean` and
+  `MlMobilePlanContracts.lean` come from `bench/verify/ml_mobile/verify_{layout,plan,quant}.aln`, with zero
   production callers. In B demonstrate actual allocator, planning and quantization callers using the extracted
   decisions, with live kills, or default to retirement in C2. No dummy calls. Test real offsets, overlap,
   scratch limits and KV and scale indices against widened arithmetic under `test-ml-mobile`; catch one-past-end

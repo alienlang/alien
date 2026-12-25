@@ -147,10 +147,6 @@ lib/ml_mobile/jni_native.aln pure,mobile,fmt,size
 lib/ml_mobile/open_native.aln pure,builds,runtime,wasm,metal_emu,metal_host,speech,vision,fmt
 lib/ml_mobile/metal_native.aln pure,builds,runtime,wasm,metal_emu,metal_host,speech,vision,fmt
 lib/ml_mobile/metal_qual.aln pure,metal_host,fmt
-lib/ml_mobile/verify_quant.aln pure,fmt
-lib/ml_mobile/verify_layout.aln pure,fmt
-lib/ml_mobile/verify_plan.aln pure,fmt
-lib/ml_mobile/verify_vision.aln pure,fmt
 lib/ml_mobile/safetensors_stream.aln pure,packer,mobile,wasm,vision,fmt
 lib/ml_mobile/ref_vision.aln pure,vision,fmt
 lib/ml_mobile/packer_vision.aln pure,packer,mobile,wasm,vision,fmt

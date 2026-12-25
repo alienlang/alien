@@ -1,0 +1,221 @@
+;;; Production KV stores and compiler-reported AArch64 stack frames for the mobile proof replay.
+(module native_bounds
+  (import ml_mobile.ampk_defs :as ad)
+  (import ml_mobile.ref_numerics :as rn)
+  (import ml_mobile.verify_quant :as vq)
+  (import sh :as sh)
+  (import str :as s)
+  (export tools missing run row-guards)
+
+  ;; The only C boundary is the private ampk_model ABI. Pass both calls through the real dispatcher,
+  ;; including its plan/view lookups, conversion and store. The final extra row is allocated, not UB.
+  (def- caller () -> str
+    (cat "#include \"ampk_rt_internal.h\"\n"
+         "extern void finish(uintptr_t, uint64_t, int64_t);\n"
+         "static ampk_model m; static float x[256]; static uint8_t kv[2048+64], meta[256];\n"
+         "static uint8_t plan[AMPK_PLAN_HEADER+64], mem[AMPK_MEMPLAN_HEADER+32];\n"
+         "#ifdef __x86_64__\n__attribute__((force_align_arg_pointer))\n#endif\n"
+         "void start(void) {\n"
+         "  const uint32_t v[3] = {0,1,0}; uint8_t *a = plan + AMPK_PLAN_HEADER;\n"
+         "  for (unsigned i=0;i<256;i++) x[i]=(float)(i+1);\n"
+         "  for (unsigned i=0;i<sizeof kv;i++) kv[i]=0xa5;\n"
+         "  m.pi.meta=meta; m.plan_sec=plan; m.memplan_sec=mem; m.r2_static=(uint8_t*)x; m.r3_kv=kv;\n"
+         "  m.eff_threads=1; m.eff_ctx=m.lay.eff_ctx=4;\n"
+         "  m.lay.kv_row_bytes=64; m.lay.kv_head_stride=256; m.lay.kv_side_stride=512;\n"
+         "  m.lay.kv_layer_stride=1024;\n"
+         "  ampk_store_u32(meta+AMPK_M_HEAD_DIM,32); ampk_store_u32(meta+AMPK_M_KV_HEADS,2);\n"
+         "  ampk_store_u32(meta+AMPK_M_KV_FORMAT,AMPK_DT_F16);\n"
+         "  ampk_store_u32(a+AMPK_V_STRIDE,256); ampk_store_u32(a+32+AMPK_V_STRIDE,256);\n"
+         "  ampk_store_u32(a+32+AMPK_V_OFFSET,512);\n"
+         "  int rc=ampk_op_elem(&m,AMPK_OP_KV_WRITE,0,v,0,0,0,1);\n"
+         "  if (!rc) rc=ampk_op_elem(&m,AMPK_OP_KV_WRITE,0,v,1,0,2,2);\n"
+         "  finish((uintptr_t)kv,sizeof kv,rc);\n}\n"))
+
+  ;; Return the entire post-state, including embedded zeroes. Short writes and operator errors fail.
+  (def- writer ((arm bool)) -> str
+    (cat "(def finish ((addr i64) (n i64) (rc i64)) -> i64\n"
+         "  (let* ((written i64 " (if arm "(a64-svc0 64 1 addr n 0)" "(x64-syscall0 1 1 addr n)") ")\n"
+         "         (status i64 (if (and (= rc 0) (= written n)) 0 42)))\n"
+         "    (return " (if arm "(a64-svc0 93 status 0 0 0)" "(x64-syscall0 60 status)") ")))\n"))
+
+  ;; Accept a numeric LLVM major, not other drivers such as clang-cl, clang-format or GNU ld.
+  (def- major ((name str) (base str)) -> i64
+    (let ((n (if (s/starts-with name (cat base "-")) (s/parse-pos-int (sub name (fx+ (len base) 1) (len name))) nil)))
+      (if (fixnump n) n 0)))
+
+  ;; SDK aliases may traverse untrusted directories. In that case execute only the trusted final
+  ;; binary, restoring LLD's argv[0] via its sibling ld.lld if and only if both name the same file.
+  (def- canonical-driver ((real str) (multi bool)) -> (? str) (!fs-ro !exec)
+    (let ((exe (if multi (sh/path-join (sh/dirname real) "ld.lld") real)))
+      (and (sh/safe-exe-p exe) (equal (sh/realpath exe) real) exe)))
+
+  ;; Reject aliases to other linkers, including GNU ld. Never invoke a compiler driver to link.
+  (def- driver ((path str) (base str) (explicit bool)) -> (? str) (!fs-ro !exec)
+    (and (sh/file-p path) (sh/exec-p path)
+         (let* ((real (sh/realpath path)) (name (sh/basename real))
+                (multi (and (equal base "ld.lld") (or (equal name "lld") (fx> (major name "lld") 0)))))
+           (and real (or multi (equal name base) (fx> (major name base) 0))
+                (if (or explicit (sh/safe-exe-p path)) path (canonical-driver real multi))))))
+
+  ;; Pick the highest executable major in the first matching directory, independent of readdir order.
+  (def- versioned ((dir str) (base str) (xs (list str)) (best i64) (hit (? str))) -> (? str) (!fs-ro !exec)
+    (if (null xs) hit
+      (let* ((n (major (car xs) base)) (p (and (fx> n best) (driver (sh/path-join dir (car xs)) base nil))))
+        (versioned dir base (cdr xs) (if p n best) (or p hit)))))
+
+  ;; sh/which also searches system directories outside PATH. A Lean-only PATH must stay Lean-only.
+  (def- search ((dirs (list str)) (base str) (name str)) -> (? str) (!fs-ro !exec !try)
+    (if (null dirs) nil
+      (let ((d (car dirs)))
+        (or (and (s/starts-with d "/") (sh/dir-p d)
+                 (if (equal name "") (versioned d base (sys-readdir d) 0 nil)
+                   (driver (sh/path-join d name) base nil)))
+            (search (cdr dirs) base name)))))
+
+  ;; Explicit tool paths may point into an SDK outside PATH. Ignore unrelated CC and LLD values.
+  (def- override ((dirs (list str)) (base str) (path str)) -> (? str) (!fs-ro !exec !try)
+    (let ((name (sh/basename path)))
+      (and (or (equal name base) (fx> (major name base) 0))
+           (cond ((s/starts-with path "/") (driver path base t))
+                 ((equal path name) (search dirs base name)) (t nil)))))
+
+  ;; Use the same discovery for Make's preflight and each independent vector invocation.
+  (def tools () -> (pair str str) (!fs-ro !exec !try)
+    (let ((dirs (s/split-char (sh/getenv-or "PATH" "") 58)))
+      (cons (or (override dirs "clang" (sh/getenv-or "MLM_CLANG" ""))
+                (override dirs "clang" (sh/getenv-or "CC" ""))
+                (search dirs "clang" "clang") (search dirs "clang" "") "")
+            (or (override dirs "ld.lld" (sh/getenv-or "LLD" ""))
+                (search dirs "ld.lld" "ld.lld") (search dirs "ld.lld" "") ""))))
+
+  ;; Missing tools are optional only before compilation begins.
+  (def missing ((pair (pair str str))) -> str
+    (cond ((equal (car pair) "") "clang") ((equal (cdr pair) "") "ld.lld") (t "")))
+
+  ;; Never treat a tool failure, diagnostic or crash as evidence of a semantic mismatch.
+  (def- build ((args (list str))) -> bool (!io !exec)
+    (let ((r (sh/exec-cmd args "")))
+      (if (fx= (at r 0) 0) t
+        (progn (print-err (cat "[FAIL] native bounds: " (car args) ": " (at r 1) (at r 2))) nil))))
+
+  ;; The row worker also dispatches activations. Link its real freestanding math dependency, not stubs.
+  (def- prepare ((dir str) (arm bool) (cc str)) -> bool (!io !fs !exec)
+    (let* ((out (cat dir "/finish.aln")) (entry (cat dir "/entry.c"))
+           (args (list "build/alien" "--alien-s" "--target" (if arm "aarch64-none" "x86-64-none") "-Os")))
+      (write-file out (writer arm))
+      (write-file entry (caller))
+      (and (build (append args (list "--allow-syscall" "--file" out "--out-obj" (cat dir "/finish.o"))))
+           (build (append args (list "--allow-fp-simd" "--file" "lib/ml_mobile_math_native.aln" "--quoted-def"
+                                     "xa-mlm-math-e10-src" "--out-obj" (cat dir "/math.o"))))
+           (build (list cc "-std=c11" "-O2" "-ffreestanding" "-fno-stack-protector" "-Iext/ml_mobile"
+                        "-c" entry "-o" (cat dir "/entry.o"))))))
+
+  ;; Compile the whole translation unit from the same snapshot for clean, mutant and restored runs.
+  (def- execute ((dir str) (cc str) (ld str) (text str)) -> str (!io !fs !exec)
+    (let ((src (cat dir "/ampk_ops_text.c")) (obj (cat dir "/ops.o")) (exe (cat dir "/kv")))
+      (write-file src text)
+      (if (and (build (list cc "-std=c11" "-O2" "-ffp-contract=off" "-ffreestanding" "-fno-stack-protector"
+                             "-ffunction-sections" "-fdata-sections" "-Iext/ml_mobile" "-c" src "-o" obj))
+               (build (list ld "-static" "--gc-sections" "--threads=1" "-e" "start" (cat dir "/entry.o")
+                            obj (cat dir "/math.o") (cat dir "/finish.o") "-o" exe)))
+        (let ((r (sh/exec-cmd (list exe) "")))
+          (if (and (fx= (at r 0) 0) (fx= (len (at r 1)) 2112)) (at r 1)
+            (progn (print-err (cat "[FAIL] KV_WRITE exit=" (str (at r 0)) ", bytes=" (str (len (at r 1))))) "")))
+        "")))
+
+  ;; Walk physical slots, independent of the stride expression. The first layer writes position 0,
+  ;; the last layer writes positions 2 and 3. All gaps and the extra slot must remain 0xa5.
+  (def- row ((slot i64) (i i64) (acc (list str))) -> str
+    (let* ((pos (fxmod slot 4)) (r (if (fx< slot 16) (if (fx= pos 0) 0 -1) (fx- pos 2)))
+           (base (fx+ (fx* (fxmod (fx/ slot 8) 2) 128) (fx+ (fx* r 64) (fx* (fxmod (fx/ slot 4) 2) 32)))))
+      (if (fx= i 32) (bytes-concat (reverse acc))
+        (let ((h (if (or (fx= slot 32) (fx< r 0)) 42405 (rn/f32-to-f16-bits (f64 (+ base i 1))))))
+          (row slot (fx+ i 1) (cons (ad/le16 h) acc))))))
+
+  ;; Include the byte immediately after the final head, not just the last legal offset.
+  (def- expected ((slot i64) (acc (list str))) -> str
+    (if (fx= slot 33) (bytes-concat (reverse acc))
+      (expected (fx+ slot 1) (cons (row slot 0 nil) acc))))
+
+  ;; The same twelve complete rows compared with the production buffer must pass both Lean views.
+  (def row-guards ((emit bool) (slot i64)) -> bool !io
+    (if (fx= slot 32) t
+      (let* ((l (fx/ slot 16)) (s (fxmod (fx/ slot 8) 2)) (h (fxmod (fx/ slot 4) 2)) (p (fxmod slot 4))
+             (off (fx* slot 64)) (active (if (fx= l 0) (fx= p 0) (fx>= p 2))))
+        (if (and active emit)
+          (print (cat "#guard ml_mobile_verify_quant_kv_row_index_bound_typed " (str l) " " (str s) " " (str h)
+                      " " (str p) " 2 2 4 64 256 512 1024 2048 == " (str off))) nil)
+        (and (or (not active) (fx= off (vq/kv-row-index-bound l s h p 2 2 4 64 256 512 1024 2048)))
+             (row-guards emit (fx+ slot 1))))))
+
+  ;; A kill must be the exact one-row shift, including the last value row in the guard. Never
+  ;; change any RoPE or embedding subscript, or let a stale binary satisfy the restored check.
+  (def- stores ((dir str) (cc str) (ld str) (text str) (self bool)) -> bool (!io !fs !exec)
+    (let* ((want (expected 0 nil)) (clean (execute dir cc ld text))
+           (old "(c->pos + r) * m->lay.kv_row_bytes") (new "(c->pos + r + 1u) * m->lay.kv_row_bytes"))
+      (cond
+        ((not (equal clean want))
+         (print-err (if (and (fx= (len clean) 2112) (not (equal (sub clean 2048 2112) (row 32 0 nil))))
+                      "[FAIL] KV_WRITE: sentinel overwritten at byte 2048 (one past eff_ctx)"
+                      "[FAIL] KV_WRITE: cache bytes or offsets differ from the FP16 row oracle")) nil)
+        ((not self) t)
+        ((not (fx= (len (s/split-str text old)) 2)) (print-err "[FAIL] ambiguous KV_WRITE mutation site") nil)
+        (t (let ((fault (execute dir cc ld (s/replace-all text old new))))
+             (if (and (equal fault (cat (row 32 0 nil) (sub want 0 2048))) (equal (execute dir cc ld text) want))
+               (progn (print "[PASS] KV_WRITE +1 rejected: sentinel overwritten at byte 2048 (one past eff_ctx)") t)
+               (progn (print-err "[FAIL] expected exact KV_WRITE +1 fault and clean restoration") nil)))))))
+
+  ;; Conservative tier charges: maximum of the disjoint large cores, sum all other frames by tier.
+  ;; Reject missing, dynamic or malformed compiler output rather than treating it as a zero-byte leaf.
+  (def- frames ((lines (list str)) (dp bool) (acc (vec i64))) -> (vec i64)
+    (if (null lines) acc
+      (let ((ws (s/split-ws (car lines))))
+        (cond
+          ((null ws) (frames (cdr lines) dp acc))
+          ((not (and (fx= (len ws) 3) (equal (at ws 2) "static"))) (vec -1))
+          (t (let* ((name (car (reverse (s/split-char (car ws) ":")))) (n (s/parse-uint (cadr ws)))
+                    (tier (cond (dp 4) ((s/ends-with name "_core") 0) ((s/ends-with name "_single") 2)
+                                ((s/starts-with name "ampk_dot_") 1) (t 3)))
+                    (prev (at acc tier)))
+               (if (or (not (fixnump n)) (fx> n 8192)) (vec -1)
+                 (let ((next (if (fx= tier 0) (if (fx> n prev) n prev) (fx+ n prev))))
+                   (frames (cdr lines) dp (put acc tier next))))))))))
+
+  ;; Measure actual freestanding AArch64 objects even when the host running the gate is x86-64.
+  (def- measure ((dir str) (cc str) (dp bool) (acc (vec i64))) -> (vec i64) (!io !fs-ro !exec !try)
+    (let* ((name (if dp "dotprod" "i8mm")) (path (cat dir "/" name))
+           (march (if dp "-march=armv8.2-a+dotprod" "-march=armv8.2-a+dotprod+i8mm")))
+      (if (build (list cc "--target=aarch64-linux-gnu" march "-O2" "-ffreestanding" "-ffp-contract=off"
+                       "-fno-stack-protector" "-fstack-usage" "-c" (cat "ext/ml_mobile/ampk_tier_" name ".c")
+                       "-o" (cat path ".o")))
+        (frames (s/split-lines (sh/read-file-or (cat path ".su") "")) dp acc) (vec -1))))
+
+  ;; Exercise the proved path evaluator with measured inputs, including the mutually exclusive fallback.
+  (def- stack-guards ((f (vec i64)) (core i64) (dp i64)) -> str
+    (cat "-- I8MM\nopen MlMobilePlanProofs\ndef frame : I8mmTier -> Nat\n"
+         "  | .core => " (str (at f 0)) "\n  | .wrapper => " (str (at f 1)) "\n  | .single => " (str (at f 2))
+         "\n  | .helper => " (str (at f 3)) "\n  | .dotprod => " (str (at f 4)) "\n  | .leaf => 0\n"
+         "#guard i8mmPathStack frame [.wrapper, .single, .core, .helper, .leaf] == " (str core) "\n"
+         "#guard i8mmPathStack frame [.wrapper, .single, .dotprod, .leaf] == " (str dp) "\n"
+         "example (p : List I8mmTier) (hv : i8mmValidPath p) : i8mmPathStack frame p <= 8192 :=\n"
+         "  i8mm_dag_call_chain_stack_bound frame (frame .core) rfl (by decide) (by decide) (by decide) p hv\n"))
+
+  ;; Check the actual probe ceiling, not just a constant duplicated in the model.
+  (def- stack ((dir str) (cc str) (text str) (emit bool)) -> str (!io !fs-ro !exec !try)
+    (let* ((i (measure dir cc nil (vec 0 0 0 0 0)))
+           (f (if (fx= (len i) 5) (measure dir cc t i) i)))
+      (if (or (not (fx= (len f) 5)) (fx<= (at f 0) 0) (fx<= (at f 4) 0)
+              (not (s/contains text "\n#define AMPK_BATCH_KERNEL_STACK_BOUND 8192u\n"))) ""
+        (let* ((front (fx+ (at f 1) (at f 2))) (rest (fx+ front (at f 3))) (core (fx+ rest (at f 0)))
+               (dp (fx+ front (at f 4))))
+          (if (or (fx> core 8192) (fx> rest 4096) (fx> (at f 4) 4096)) ""
+            (progn
+              (if emit nil (print (cat "[PASS] KV_WRITE 12 rows + guard; I8MM core/fallback stack "
+                                       (str core) "/" (str dp) " bytes <= 8192")))
+              (stack-guards f core dp)))))))
+
+  ;; Return the Lean appendix only after both live checks, never on a build error or partial run.
+  (def run ((dir str) (arm bool) (self bool) (emit bool) (pair (pair str str))) -> str (!fs !fs-ro !io !exec !try)
+    (let ((cc (car pair)) (text (read-file "ext/ml_mobile/ampk_ops_text.c")))
+      (if (and (prepare dir arm cc) (stores dir cc (cdr pair) text self)) (stack dir cc text emit) "")))
+)

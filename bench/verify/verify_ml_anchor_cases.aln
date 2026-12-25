@@ -1,0 +1,85 @@
+;;; Shared mutations for the on-disk provenance checker and the in-memory differential checker.
+(module verify_ml_anchor_cases
+  (export layout plan quant vision)
+
+  ;; Replace the real definition, never append a second one. With masking or scoping disabled
+  ;; the only apparent declaration must be complete, including a valid following command.
+  (def- span ((label str) (replacement str)) -> (vec str)
+    (vec label "def spanAlign : Nat := 16384" replacement "span-align missing from def spanAlign"))
+
+  ;; A valid model plus an interpolation must still be rejected, even across comments and newlines.
+  (def- interpolation ((label str) (replacement str)) -> (vec str)
+    (vec label "def spanAlign : Nat := 16384" replacement "unsupported identifier-bang"))
+
+  ;; Place a complete binder in the wrong part of the file, not just a numeric prefix.
+  (def- thread ((label str) (replacement str)) -> (vec str)
+    (vec label "(_hnt64 : nt <= 64)" replacement "thread-limit missing from theorem row_partition_cover"))
+
+  ;; The target statement must stop before the arm or command, even at continuation indentation.
+  (def- equation ((label str) (tail str)) -> (vec str)
+    (vec label "theorem row_partition_cover "
+      (cat "theorem row_partition_cover (nt : Nat) : nt <= 63 -> True" tail
+           "\n  private theorem other (nt : Nat) (_hnt64 : nt <= 64) : nt <= 64 := _hnt64\n"
+           "theorem original_cover ")
+      "thread-limit missing from theorem row_partition_cover"))
+
+  ;; Each case has a label, a unique needle, its replacement and the required diagnostic (empty for success).
+  (def layout () -> (list (vec str))
+    (let ((d "def spanAlign : Nat := 16384") (h "(_hnt64 : nt <= 64)") (weak "(_hnt64 : nt <= 65)"))
+      (list
+        (thread "line comment" (cat "-- " h "\n    " weak))
+        (thread "nested comment" (cat "/- /- nested -/ " h " -/ " weak))
+        (thread "plain string" (cat "(_s : \"" h "\" = \"\") " weak))
+        (thread "widened bound" "(_hnt64 : nt <= 64 * 2)")
+        (thread "nested decoy binder" "(_actual : nt <= 32) (_decoy : forall (_hnt64 : nt <= 64), True)")
+        (vec "implicit interpolation" d (cat d "\nexample : True := by dbg_trace \"{\"; trivial")
+          "unsupported dbg_trace interpolation")
+        (vec "trailing exit" "end MlMobileLayoutProofs" "end MlMobileLayoutProofs #exit" "unsupported #exit")
+        (equation "other theorem" " := by trivial")
+        (equation "indented equation arm" "\n  | _ => trivial")
+        (equation "inline equation arm" " | _ => trivial")
+        (equation "indented command" "")
+        (equation "binder inside arm" (cat "\n  | " h " => by have later := True.intro; trivial"))
+        (span "raw string" (cat "private def noise : String := r#\"\"\n" d "\n-- \"\"#"))
+        (span "wrong namespace" (cat "namespace Decoy\n" d "\nend Decoy"))
+        (span "doc comment decoy" (cat "/--/\n" d "\n-- -/"))
+        (span "indented subtraction" (cat d "\n  - 8192"))
+        (span "column-zero subtraction" (cat d "\n\n- 8192"))
+        (span "end prefix" (cat d "\nendPlus 6"))
+        (interpolation "interpolated string" (cat "private def noise := s!\"{\"\n" d "\n\"}\""))
+        (interpolation "interpolated namespace"
+          (cat "end MlMobileLayoutProofs\nnamespace Decoy\nprivate def noise := s!\"{\"\n"
+               "end Decoy\nnamespace MlMobileLayoutProofs\n\"}\"\n" d "\n"
+               "private def more := s!\"{\"\nend MlMobileLayoutProofs\nnamespace Decoy\n\"}\"\n"
+               "end Decoy\nnamespace MlMobileLayoutProofs"))
+        (interpolation "custom raw interpolation" (cat "#check custom! /- gap -/\n  r##\"x\"##\n" d))
+        (interpolation "format interpolation" (cat "#check f!\"x\"\n" d))
+        (interpolation "message interpolation" (cat "#check m! -- gap\n  \"x\"\n" d))
+        (vec "doc close and ordinary bangs" d
+          (cat "#check (true!=false)\n#check !false\n#check \"f!\"\n/--/ s! /- m! -/ -/\n" d) ""))))
+
+  ;; Both additional arithmetic and a local shadow can change the value of the pinned tile length.
+  (def plan () -> (list (vec str))
+    (let ((rhs "  min 64 (L - 64 * t)") (why "attn-tile-len missing from def tileLen"))
+      (list (vec "tile addition" rhs (cat rhs "\n  + 999") why)
+            (vec "tile where" rhs (cat rhs "\nwhere\n  min (_ _ : Nat) : Nat := 0") why)
+            (vec "stack bound" "i8mmPathStack frame p <= 8192 :=" "i8mmPathStack frame p <= 8192 * 2 :="
+              "i8mm-stack-cap missing from theorem i8mm_dag_call_chain_stack_bound")
+            (vec "disjoined stack bound" "i8mmPathStack frame p <= 8192 :="
+              "True \\/ i8mmPathStack frame p <= 8192 :="
+              "i8mm-stack-cap missing from theorem i8mm_dag_call_chain_stack_bound")
+            (vec "default argument assignment" "(hv : i8mmValidPath p) :\n    i8mmPathStack frame p <= 8192 := by"
+              (cat "(hv : i8mmValidPath p) (h : i8mmPathStack frame p <= 8192)\n"
+                   "    (x : i8mmPathStack frame p <= 8192 := h) : True := trivial")
+              "i8mm-stack-cap missing from theorem i8mm_dag_call_chain_stack_bound"))))
+
+  ;; A suffix match on sumInt ignores a unary minus on the second occurrence.
+  (def quant () -> (list (vec str))
+    (let ((upper "sumInt 8 (fun i => m i * bsum i) <= 2048256 :="))
+      (list (vec "negated upper sum" upper (cat "-" upper) "q4-k-min-max missing from theorem q4_k_min_bound"))))
+
+  ;; All three axis constants share one complete statement, checked starting with axis-limit.
+  (def vision () -> (list (vec str))
+    (list (vec "zeroed left operand" "(hm : 0 < km /\\ km <= 16385)" "(hm : 0 < km /\\ 0 * km <= 16385)"
+            "axis-limit missing from theorem axis_taps")))
+)
